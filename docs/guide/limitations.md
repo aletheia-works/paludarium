@@ -24,6 +24,9 @@ still follow 7.0 and are moving to master
 - **32-bit x86, AVX, AVX-512, MMX**: out of scope. `CPUID` reports MMX because
   glibc requires it, but its instructions stop with `SIGILL`, as do the SSE and
   SSE2 ones that use MMX registers (`CVTPI2PS`, `MOVQ2DQ`, `PSHUFW` and the like).
+- **SSE3, SSSE3, SSE4.1 and SSE4.2**: `CPUID` does not report them, and only
+  some of their instructions are implemented. A program built to need them does
+  not run: Bun does not start, as it needs SSE4.2.
 - **The last bit of x87's transcendental instructions**: `FSIN`, `FCOS`,
   `FSINCOS`, `FPTAN`, `FPATAN`, `F2XM1`, `FYL2X` and `FYL2XP1` give the correctly
   rounded result of what Intel's and AMD's CPUs compute (the four that take an
@@ -162,6 +165,11 @@ still follow 7.0 and are moving to master
   (e955f14fa846) and refuse one past `INT_MAX` (`EINVAL`, afdf35cfae0d), where 7.0 shows the first as
   a large number and cuts the second to 32 bits. Unit tests check these; the differential tests do not compare
   them.
+- **Where Linux 7.0 differs in `sched_setattr` and `seccomp`**: these follow
+  Linux master, and the unit tests alone check them. A utilization clamp past
+  1024 other than -1 is `EINVAL` (8127ec8458df; 7.0 takes the other negative
+  ones), and `SECCOMP_IOCTL_NOTIF_ADDFD` takes an `O_PATH` descriptor
+  (54971c806194; 7.0 gives `EBADF`).
 - **`/proc/<pid>/map_files`, in part**: a link of a mapping that is not of
   an ordinary file (shared anonymous memory, System V shared memory, a
   hugetlbfs file, a ring of `io_uring` or AIO, a BPF map) is not followed
@@ -294,7 +302,7 @@ still follow 7.0 and are moving to master
 - **The rest of `/proc`, in part**: only the process directories and a few
   system files are made (see [features](./features)). The other system files
   (`/proc/interrupts`, `/proc/kallsyms`, the files of `/proc/sys` but for the ones of `fs`,
-  `kernel` and `net` it has and `vm/drop_caches`, `vm/max_map_count`,
+  `kernel`, `net` and `user` it has and `vm/drop_caches`, `vm/max_map_count`,
   `vm/admin_reserve_kbytes`, `vm/mmap_min_addr`, `vm/overcommit_kbytes`, `vm/overcommit_memory`, `vm/overcommit_ratio`,
   `vm/unprivileged_userfaultfd` and `vm/user_reserve_kbytes`, ...) and the other names in
   the reader's own directory (`stack`, `attr`, ...) are `ENOENT`, as in
@@ -1738,11 +1746,13 @@ still follow 7.0 and are moving to master
   mounted, or moved with `move_mount`, on the generated `/proc` itself.
   Once Linux's checks before them pass, any other mount on or a move of
   the generated `/proc` or `/dev` (or a file in them, but for `/dev/shm`
-  and what is below it), a read-only proc file system, `nosymfollow` on a
+  and what is below it), `nosymfollow` on a
   proc file system or on a bind mount of what is generated in `/proc` or
   `/dev` (or with `mount_setattr` on a tree that has one), proc's own
-  options (`hidepid`, `gid`, `subset`), and a bind mount of a descriptor's link to a file no path
-  names, give `EOPNOTSUPP`, so a program
+  options (`hidepid`, `gid`, `subset`), a bind mount or `open_tree`'s copy of a descriptor's link to a file no path
+  names, `open_tree`'s copy of a link itself in `/proc` or `/dev`
+  (`AT_SYMLINK_NOFOLLOW`), and a namespace with `/proc` or `/dev` as its
+  root (`OPEN_TREE_NAMESPACE`), give `EOPNOTSUPP`, so a program
   learns they are not supported, as does a mount of a file of another file
   system, or of a tmpfs, on a file or directory in a proc file system that
   `mount` made on `/proc`. Made at another place, such a mount shows there,
@@ -1769,14 +1779,15 @@ still follow 7.0 and are moving to master
   `/proc/sys/fs/binfmt_misc`: a bind mount of `/proc` or `/dev` (or a
   directory in them) still shows what is generated in those directories,
   and what is in `/dev/shm`, where Linux shows their empty mount points,
-  and with `MS_REC` takes no mount along. In a namespace of a less
+  and with `MS_REC` takes no mount along; `open_tree`'s copy of them is
+  the same, with `AT_RECURSIVE`. In a namespace of a less
   privileged owner a bind mount of `/dev` without `MS_REC` is `EINVAL`,
   as Linux refuses it for its locked `/dev/shm`, but one of `/proc` or
   `/dev/pts` is made, where Linux refuses it for its locked mounts below
   (`EINVAL`); with `MS_REC` each is made, as on Linux. Once
   `/dev/shm` is unmounted, its name is not found there (`ENOENT`) nor
   listed in `/dev`, where Linux shows devtmpfs's empty directory. A file system context makes
-  only a tmpfs, as `mount` does, and logs no message but those of its
+  only a tmpfs, a BPF and a proc file system, as `mount` does, and logs no message but those of its
   parameters and of a reconfiguration; one of a superblock from start-up
   takes only the common flags (`ro`, `sync`, ...). A context keeps its
   superblock by its mount, so once that mount is gone its
@@ -1876,10 +1887,11 @@ still follow 7.0 and are moving to master
   `security.capability` value is `EINVAL` (0f4a9e682f7f), which 7.0 stores.
   The differential tests do not compare these; unit tests cover them. A
   socket's `system.sockprotoname`, which both have, is missing here.
-- **Landlock**: ABI version 9 is the newest there; what versions 10 to 12 add
-  in Linux master is missing. Linux 7.0 has version 8, so unit tests cover
-  version 9's `LANDLOCK_ACCESS_FS_RESOLVE_UNIX` (ae97330d1bd6), not the
-  differential tests. The logging flags are
+- **Landlock**: ABI version 10 is the newest there; what versions 11 and 12
+  add in Linux master is missing. Linux 7.0 has version 8, so unit tests cover
+  version 9's `LANDLOCK_ACCESS_FS_RESOLVE_UNIX` (ae97330d1bd6) and version
+  10's UDP rights (9a8ed15ce224, e61247a2e694) and quiet masks
+  (29752205db5f), not the differential tests. The logging flags are
   taken, but nothing is logged. As in Linux master (c2fe8b60b8e4),
   `landlock_restrict_self` checks its flags (`EINVAL`) before the thread's
   privileges (`EPERM`), where Linux 7.0 does the opposite; a unit test covers
@@ -2086,8 +2098,17 @@ still follow 7.0 and are moving to master
   them); and `pid_for_children` opens a PID namespace that has no process
   yet (a3bdc23ba8ea, 7.0 gives `ENOENT`). The differential tests do not
   compare these; unit tests cover them.
-- **Namespaces**: a user namespace has no
-  `user.max_*` limits, and the `/proc` files
+- **Namespaces**: `/proc/sys/user` has the limits on namespaces only, not
+  `max_inotify_instances`, `max_inotify_watches`, `max_fanotify_groups` and
+  `max_fanotify_marks`: the machine's limits in `/proc/sys/fs` hold for a
+  user in every user namespace. The first user namespace's limits start from
+  the 4 GiB `sysinfo` reports, not the host's memory. A network, PID or user
+  namespace stops counting as soon as nothing keeps it, where Linux may take
+  a moment more; a file opened with the credentials of a user namespace does
+  not keep that namespace counted, as it does on Linux. A bind mount of a
+  `/proc/<pid>/ns` file shows the namespace that task is in at the time, and
+  keeps none, where Linux's stays on the namespace it was made of and keeps
+  it. The `/proc` files
   of a process that is not dumpable belong to root of the first namespace,
   where Linux gives them to root of the process's own when it maps one. A network
   namespace has no interface but its loopback and the veth ends requests

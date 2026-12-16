@@ -725,8 +725,9 @@ master の動作を確かめており、本物のカーネルとは比べてい�
   作ります。Linux のホストからマウントしたディレクトリにも作ります（[制限](./limitations)）。
   そのため、すでにあるパスは、宛先のないシンボリックリンクでも `EADDRINUSE` です。
   `getsockname` は、0 で終えたパスを返します。パスへの接続と送信は、`unix_find_bsd` と
-  同じく、ファイルの inode でソケットを見つけます。シンボリックリンクを通しても、
-  `rename` のあとでも見つかりますが、ファイルを `unlink` したあとは見つかりません。
+  同じく、ファイルの inode でソケットを見つけます。シンボリックリンクや `/proc` のリンク
+  （`/proc/self/fd/3`、`/proc/<pid>/cwd/name`）を通しても、`rename` のあとでも見つかります。
+  ファイルを `unlink` したあとは、それを持つディスクリプタを通したときだけ見つかります。
   ソケットのファイルでないもの、ソケットが閉じたファイル（ファイルは残ります）は
   `ECONNREFUSED`、種類の違うソケットは `EPROTOTYPE` です。ソケットファイルを開くと
   `ENXIO` で、`readdir` はそれを `DT_SOCK` と示します。
@@ -1753,8 +1754,8 @@ master の動作を確かめており、本物のカーネルとは比べてい�
   写せなければ `EFAULT` です。
 
 - `pidfd_getfd` はフラグを取らず（`EINVAL`）、pidfd を取り（`EBADF`）、そのプロセスに上と
-  同じくアタッチできることを求めます（`EPERM`）。終わったプロセスは回収の前でも後でも
-  `ESRCH`、そのプロセスにないディスクリプタは `EBADF` です。写しは開いたファイル記述を
+  同じくアタッチできることを求めます（`EPERM`）。終わったプロセス（回収の前でも後でも）と、
+  ほかのスレッドを残して先頭のスレッドが終わったプロセスは `ESRCH`、そのプロセスにないディスクリプタは `EBADF` です。写しは開いたファイル記述を
   共有し、空いている最小の番号を close-on-exec で得ます（`RLIMIT_NOFILE` に達すれば
   `EMFILE`）。
 
@@ -1777,8 +1778,8 @@ master の動作を確かめており、本物のカーネルとは比べてい�
   （`0xffffffff` は問い合わせだけです）。新しいスレッドとプロセスはそれを継ぎ、
   `execve` は `READ_IMPLIES_EXEC` を、set-ID のプログラムなら `PER_CLEAR_ON_SETID` も
   落として保ちます。Linux と同じく、3 つの設定はゲストに見えるものを変えます。
-  `PER_LINUX32` なら `uname` は `i686` と、`UNAME26` なら 2.6 のリリース（`2.6.` にマイナーバージョン + 60 を続けたもの）と
-  答え、`READ_IMPLIES_EXEC` なら `mmap` と `mprotect` は読めるマッピングを実行もできる
+  `PER_LINUX32` なら `uname` は `i686` と、`UNAME26` なら 2.6 のリリース（`2.6.N`。
+  N はマイナーバージョンに 60 を足した数で、`2.6.64`）と答え、`READ_IMPLIES_EXEC` なら `mmap` と `mprotect` は読めるマッピングを実行もできる
   ようにします。Linux の `load_elf_binary` と同じく、さらに 2 つは次の `execve` で
   効きます。`ADDR_COMPAT_LAYOUT` なら、アドレスを決めないマッピング（インタープリターも）
   を、上から下ではなく `TASK_UNMAPPED_BASE`（アドレス空間の 3 分の 1）から上に置きます。
@@ -2834,7 +2835,8 @@ master の動作を確かめており、本物のカーネルとは比べてい�
   マウント名前空間では、すでに丸ごと見えている proc ファイルシステムが要り、新しいものはその
   ロックされた読み出し専用とアクセス時刻のフラグを保ち、そのロックを受け継ぎます
   （`mount_too_revealing`、`EPERM`）。最後に、呼び出し元の名前空間のマウントにある（`EINVAL`）
-  ディレクトリ（`ENOTDIR`）が要ります。カーネル自身の `/proc` の上にも重ねられ、`umount2` で
+  ディレクトリ（`ENOTDIR`）が要ります。読み出し専用でマウントするか、スーパーブロックを
+  読み出し専用にすると（オプション `ro`）、ファイルに書き込むどの呼び出しも `EROFS` です。カーネル自身の `/proc` の上にも重ねられ、`umount2` で
   また外せます。Linux の `proc_get_tree` が毎回作るのと同じく、マウントごとに自分の
   スーパーブロックとデバイスを持ち、マウントしたプロセスの PID 名前空間を見せます
   （`proc_init_fs_context`）。その名前空間のプロセスをそこでの番号の順に並べ、`/proc/<n>` と
@@ -3029,7 +3031,8 @@ master の動作を確かめており、本物のカーネルとは比べてい�
   （`AT_RECURSIVE` があれば、バインドマウントと同じく下のマウントも）を、自分だけの
   木として返します。この木にはどのパスからも mountinfo からも届かず、`move_mount`
   でつながなければディスクリプタを最後に閉じたときになくなります。ディスクリプタからの
-  パスは写しの中に入り、`..` はその根にとどまります。`OPEN_TREE_NAMESPACE` には
+  パスは写しの中に入り、`..` はその根にとどまります。`/proc` と `/dev` に生成されるものは、
+  ディレクトリもファイルも、バインドマウントが見せるとおりに写します。`OPEN_TREE_NAMESPACE` には
   呼び出し元のユーザー名前空間での `CAP_SYS_ADMIN` が要り（パスを探す前に
   `EPERM`）、そのユーザー名前空間が持つ新しいマウント名前空間のディスクリプタを
   返します（Linux master の `create_new_namespace`）。`/proc/<pid>/ns/mnt` を開いた
@@ -4608,9 +4611,10 @@ master の動作を確かめており、本物のカーネルとは比べてい�
   Linux の `proc_fd_link` と同じく、そのディスクリプタを見てよい読み手なら同じように
   たどり（見てはいけなければ `EACCES`）、プロセスが終わった後は `ENOENT` です。絶対パスを取るファイルの呼び出しはこう扱います（`RESOLVE_*` フラグ付きの
   `openat2` は自身の解決の中で扱います）。`execve` も同じで、`/proc/self/fd/3/program` は
-  ディスクリプタ 3 が持つディレクトリの中の `program` を動かします。`/proc` のディスクリプタや
-  `/proc` の中の作業ディレクトリからの相対パス、`..` やシンボリックリンクで `/proc` に入るパス、
-  Unix ソケットのアドレスは扱いません。最後の名前であるリンクは、その名前を作る、消す、名前を
+  ディスクリプタ 3 が持つディレクトリの中の `program` を動かします。Unix ソケットのアドレスの
+  パスも同じで、シンボリックリンクで `/proc` に入るパスも扱います。ほかの呼び出しでは、
+  シンボリックリンクや `..` で `/proc` に入るパスは扱いません。`/proc` のディスクリプタや
+  `/proc` の中の作業ディレクトリからの相対パスも扱いません。最後の名前であるリンクは、その名前を作る、消す、名前を
   変える呼び出し（`mkdir`、`mknod`、`symlink`、`link`、`unlink`、`rmdir`、`rename`、
   `O_CREAT` 付きの `open`）では、末尾にスラッシュがあっても飛び越えません。Linux の親までの
   探索と同じく、呼び出しはリンクそのものを見つけます。`mkdir("/proc/self/fd/0/")` は
@@ -4619,7 +4623,7 @@ master の動作を確かめており、本物のカーネルとは比べてい�
   上のものです。
 
 - `/proc` にあるのは、ほかには `/proc/cpuinfo`（後述）、`/proc/key-users` と `/proc/keys`（前述）、`/proc/loadavg`、`/proc/locks`（前述）、`/proc/meminfo`、`/proc/stat`、`/proc/uptime`、`/proc/version` などほかのシステムのファイル（後述）、`/proc/net`、`/proc/sysvipc`（後述）、
-  `fs`、`kernel`、`net`、`vm` だけを持つ `/proc/sys`（後述）、
+  `fs`、`kernel`、`net`、`user`、`vm` だけを持つ `/proc/sys`（後述）、
   プロセスごとのディレクトリと、自分のプロセスのものです。`/proc/<pid>` は、その中のものを相対的に開けて、それらを並べる
   ディレクトリです。`/proc/self` はそこへの
   シンボリックリンク（0777、サイズ 0）で、`readlink` で PID になります。`lstat` と、
@@ -5202,6 +5206,25 @@ master の動作を確かめており、本物のカーネルとは比べてい�
   ファイルへの書き込みで `hostname` か `domainname` が変わると、開いたファイルごとに最初の
   ポーリングが、`POLLOUT` のない `POLLIN`、`POLLRDNORM`、`POLLERR`、`POLLPRI` を返します。
   見たかどうかは `dup` と子で共有します。それを見張る epoll のポーリングも、見たことになります。
+
+- `/proc/sys/user` には、各ユーザーが持てる名前空間の数の上限が、開いたプロセスのユーザー
+  名前空間ごとにあります。`max_cgroup_namespaces`、`max_ipc_namespaces`、
+  `max_mnt_namespaces`、`max_net_namespaces`、`max_pid_namespaces`、
+  `max_time_namespaces`、`max_user_namespaces`、`max_uts_namespaces` で、0 から `INT_MAX`
+  までです（それ以外は `EINVAL`）。最初のユーザー名前空間では、`sysinfo` が示す 4 GiB の
+  マシンと同じく 16384、新しい名前空間では `INT_MAX` で始まります。root のモード 0644 の
+  ファイルに見えますが、書くために開けるのはその名前空間で `CAP_SYS_RESOURCE` を持つ者だけで、
+  root でもなければ開けません（`EACCES`）。
+
+  新しい名前空間は、それを持つユーザー名前空間で、作った者（実効ユーザー ID）の分として
+  数えます。その上の各ユーザー名前空間では、1 つ下の名前空間を作ったユーザーの分として
+  数えます。どれかがすでに上限なら、`unshare`、`clone`、`clone3` は `ENOSPC` で、どの数も
+  元のままです。数から外れるのは、名前空間を保つ最後のものがなくなったときです。保つのは、
+  タスク、`/proc/<pid>/ns` のファイルの記述子、その名前空間が持つか親である名前空間です。ネットワーク名前空間ではソケット、IPC 名前空間では共有メモリーの
+  セグメントのマッピング、PID とユーザーの名前空間では、終わってまだ待たれていないタスクも
+  保ちます。ほかの種類は、親がタスクの終わりを知る前に外れます。どこにも付いていないマウントの木
+  （`fsmount` と、`OPEN_TREE_CLONE` を付けた `open_tree` が作るもの）も、付けるか最後の記述子を
+  閉じるまで、マウント名前空間として数えます（上限では `ENOSPC`）。
 
 - `/proc/sys/vm` にあるのは `admin_reserve_kbytes`、`drop_caches`、`max_map_count`、`mmap_min_addr`、
   `overcommit_kbytes`、`overcommit_memory`、`overcommit_ratio`、`unprivileged_userfaultfd`、
@@ -6581,7 +6604,8 @@ master の動作を確かめており、本物のカーネルとは比べてい�
   "program's hash doesn't match map's excl_prog_hash"（`EACCES`）です。`BPF_PROG_BIND_MAP` は
   Linux と同じくハッシュを比べません。呼べるのは
   `bpf_map_lookup_elem`、`bpf_map_update_elem`、`bpf_map_delete_elem` で、R1 にマップ
-  （"R1 type=%s expected=map_ptr"、`EACCES`）、キーと値はスタックかマップの値に、その大きさに
+  （"R1 type=%s expected=map_ptr"。0 か null かもしれないポインタなら、ポインタが必要なほかの
+  引数と同じく "Possibly NULL pointer passed to trusted R1"。どちらも `EACCES`）、キーと値はスタックかマップの値に、その大きさに
   収まるように置きます。呼び出しのあと R1 から R5 はなくなり、R0 が結果です。
   `BPF_F_RDONLY_PROG` を付けて作ったマップの更新と削除は "write into map forbidden"
   （`EACCES`）です。`bpf_map_push_elem` も呼べ、これは値を読みます。`bpf_map_pop_elem` と
@@ -6697,7 +6721,9 @@ master の動作を確かめており、本物のカーネルとは比べてい�
   値にあるバッファ、そしてその大きさを渡します。大きさは 1 から 2^29 - 1 で、バッファに
   収まらなければなりません。検証器が値を知らない大きさは、取りうる最大の値がバッファに
   収まればよく、そのときバッファのバイトはすべて不明になります（どれも Linux 7.0 の行で
-  `EACCES`、フレームの先に出るバッファは `EINVAL`。master はその後に助言の行を足します）。`bpf_get_socket_cookie` と `bpf_get_socket_uid` にはコンテキストを、
+  `EACCES`、フレームの先に出るバッファは `EINVAL`。master と同じく、その後に
+  "R3 and R4 memory, len pair leads to invalid memory access" の行が続きますが、master の助言の
+  行はありません）。`bpf_get_socket_cookie` と `bpf_get_socket_uid` にはコンテキストを、
   `bpf_get_netns_cookie` にはコンテキストか 0 を渡します（"R1 type=%s expected=ctx"、
   `EACCES`）。引数のないヘルパーは、`bpf_ktime_get_ns`、`bpf_ktime_get_boot_ns`、
   `bpf_ktime_get_coarse_ns`、`bpf_ktime_get_tai_ns`、`bpf_get_prandom_u32`、
@@ -8213,8 +8239,8 @@ TCP のソケットは、ゲスト自身のループバックの上で Linux と
   システムにあります（`EXDEV`）。Linux 6.10 以降は、呼び出し元と違う資格情報で
   開いたファイルへの `AT_EMPTY_PATH` を、`CAP_DAC_READ_SEARCH` がなければ断ります
   （`ENOENT`）が、paludarium はこれを確かめません。
-- Landlock は、スレッドがアクセスできるファイルの階層と TCP のポート、ドメインの外で
-  届くものを、ABI バージョン 9 と errata 1〜5 の範囲で制限します。
+- Landlock は、スレッドがアクセスできるファイルの階層と TCP と UDP のポート、ドメインの外で
+  届くものを、ABI バージョン 10 と errata 1〜5 の範囲で制限します。
   `landlock_create_ruleset`（バージョンと errata の問い合わせを含む）、
   `LANDLOCK_RULE_PATH_BENEATH` と `LANDLOCK_RULE_NET_PORT` の `landlock_add_rule`、
   `landlock_restrict_self`（`no_new_privs` か `CAP_SYS_ADMIN` が要ります）に対応し、
@@ -8232,7 +8258,14 @@ TCP のソケットは、ゲスト自身のループバックの上で Linux と
   ファイルの権利を扱わない層は、`REFER` を求めません。
   TCP のソケットの `bind` にはそのポートの `LANDLOCK_ACCESS_NET_BIND_TCP` が、`connect`
   には `CONNECT_TCP` が要ります。その前に、Linux と同じくアドレスを確かめます。
-  UDP と、`AF_UNSPEC` への `connect` は確かめません。unix ソケットのファイルを指定した
+  `AF_UNSPEC` への `connect` は確かめません。UDP のソケットの `bind` には
+  `LANDLOCK_ACCESS_NET_BIND_UDP` が、`connect` とアドレスを指定した送信には
+  `LANDLOCK_ACCESS_NET_CONNECT_SEND_UDP` が要ります。まだポートのないソケットは、接続や
+  送信（アドレスの有無によらず）のときにポートを受け取るので、ポート 0 の `BIND_UDP` も
+  要ります。`AF_UNSPEC` のアドレスへのデータグラムは、IPv4 のソケットからは IPv4 の
+  アドレスへのものとして扱い、IPv6 のソケットからは断ります（`EACCES`）。ルールセットの
+  `quiet_*` のマスクと `LANDLOCK_ADD_RULE_QUIET` のルールは、引数を確かめるだけです。拒否を
+  記録しないので、ほかには何も変わりません。unix ソケットのファイルを指定した
   接続と送信には、そのファイルについての `LANDLOCK_ACCESS_FS_RESOLVE_UNIX` が要ります
   （`EACCES`）。同じドメインか、その内側のドメインのスレッドが作ったソケットには要りません。ホワイトアウト（`mknod` が
   キャラクタデバイス 0 として作り、`RENAME_WHITEOUT` が残すもの）には `MAKE_REG` が
@@ -8293,7 +8326,7 @@ TCP のソケットは、ゲスト自身のループバックの上で Linux と
   もので、乱数から始まる ID、スレッドの ID、`seccomp_data` が渡ります）、
   `SECCOMP_IOCTL_NOTIF_SEND` が値、エラー、または呼び出しをそのまま行わせる
   `SECCOMP_USER_NOTIF_FLAG_CONTINUE` で答えるまで待ちます。その間に
-  `SECCOMP_IOCTL_NOTIF_ADDFD` は、リスナー側のファイルを、待っているスレッドの
+  `SECCOMP_IOCTL_NOTIF_ADDFD` は、リスナー側のファイル（Linux の master と同じく `O_PATH` のものも）を、待っているスレッドの
   空いているいちばん小さいディスクリプターか指定のディスクリプターに入れさせます。
   `SECCOMP_ADDFD_FLAG_SEND` なら、呼び出しはそのディスクリプターを返します。
   `SECCOMP_IOCTL_NOTIF_ID_VALID` と `SECCOMP_IOCTL_NOTIF_SET_FLAGS` は Linux と

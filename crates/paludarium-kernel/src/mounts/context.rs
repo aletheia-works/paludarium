@@ -635,6 +635,9 @@ fn fsmount(c: &mut Context<'_>, fd: u64, flags: u64, attrs: u64) -> Result<u64, 
     };
     state.phase = Phase::AwaitingReconf;
     drop(state);
+    // Refused only now (`ENOSPC`), so the mount goes and the context is
+    // cleaned then too.
+    pin.keep_while_detached(super::count_detached(c)?);
     let cloexec = if flags & FSMOUNT_CLOEXEC != 0 {
         O_CLOEXEC
     } else {

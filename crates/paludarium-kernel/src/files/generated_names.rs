@@ -20,6 +20,7 @@ use paludarium_types::Errno;
 const DIRECTORY: u32 = 0o040000;
 const TYPE: u32 = 0o170000;
 const EBUSY: Errno = Errno(16);
+const EROFS: Errno = Errno(30);
 const EXDEV: Errno = Errno(18);
 const ENOTEMPTY: Errno = Errno(39);
 const RENAME_NOREPLACE: u32 = 1;
@@ -206,6 +207,21 @@ fn directory(c: &Context<'_>, name: &Name) -> Result<FileStat, Errno> {
     Ok(stat)
 }
 
+/// `EROFS` for a name the call reached through a read-only mount of the
+/// files the kernel generates, whose names then stay as they are.
+fn writable_mount(c: &Context<'_>, name: &Name) -> Result<(), Errno> {
+    // A walk by the directory's own path has not looked for a mount yet.
+    let of_dir = || c.files.generated_flags(&name.dir);
+    let flags = of_dir().or_else(|| {
+        c.files.through_generated(&name.dir, true)?;
+        of_dir()
+    });
+    match flags {
+        Some((_, true)) => Err(EROFS),
+        _ => Ok(()),
+    }
+}
+
 /// The lookup of the name in its directory: its file, none for one that is
 /// not there in `/dev` (a negative dentry), and `ENOENT` in `/proc`, whose
 /// lookups find only what is there.
@@ -291,6 +307,7 @@ fn removed(c: &Context<'_>, name: &Name, directory_call: bool) -> Result<(), Err
         (Last::DotDot, true) => return Err(ENOTEMPTY),
         (Last::Root, true) => return Err(EBUSY),
     }
+    writable_mount(c, name)?;
     let victim = looked_up(c, name)?.ok_or(Errno::ENOENT)?;
     // `do_unlinkat`'s trailing slash, once the name is found.
     if !directory_call && name.trailing {
@@ -358,6 +375,7 @@ fn made(c: &Context<'_>, name: &Name, directory_call: bool, request: u64) -> Res
     if name.trailing && !directory_call {
         return Err(Errno::ENOENT);
     }
+    writable_mount(c, name)?;
     landlock_name(c, &name.path, request)?;
     // `may_create_dentry`, then devpts has no operation to make a name.
     allowed(c, &name.dir, &dir, MAY_WRITE | MAY_EXEC)?;
@@ -399,6 +417,7 @@ pub(crate) fn link_to(c: &Context<'_>, old: &[u8], raw: &[u8], p: &[u8]) -> Opti
         if name.trailing {
             return Err(Errno::ENOENT);
         }
+        writable_mount(c, &name)?;
         if holder_of(old) != Some(name.holder) {
             return Err(EXDEV);
         }
@@ -620,6 +639,7 @@ fn renamed(
             EBUSY
         });
     }
+    writable_mount(c, old)?;
     // `__start_renaming`'s lookups.
     let old_file = looked_up(c, old)?.ok_or(Errno::ENOENT)?;
     let new_file = looked_up(c, new)?;
@@ -723,6 +743,7 @@ pub(crate) fn open_create(c: &Context<'_>, raw: &[u8], p: &[u8], flags: u32) -> 
         if name.holder == Holder::Proc {
             return Err(Errno::ENOENT);
         }
+        writable_mount(c, &name)?;
         landlock_name(c, &name.path, crate::landlock::MAKE_REG)?;
         allowed(c, &name.dir, &dir, MAY_WRITE | MAY_EXEC)?;
         Err(if name.holder == Holder::Devpts {

@@ -35,7 +35,8 @@ fn runner_ready() {
 
 /// `cases!` below is the only list of the process cases. Its entries are
 /// sorted by test name, and no test name or (mode, guest) is there twice; every
-/// line of it is an entry or a comment, so that none is read past.
+/// line of it is an entry or a comment, so that none is read past. An entry
+/// marked `latest` has a comment above it, and the test prints their names.
 #[test]
 fn cases_are_listed_once_in_order() {
     let source = include_str!("diff_processes.rs");
@@ -46,13 +47,33 @@ fn cases_are_listed_once_in_order() {
         .split_once("\n    );\n")
         .expect("no `    );` line after `cases!(`")
         .0;
-    // `name => ("mode", "binary"),` or `..., root),`.
+    // `name => ("mode", "binary"),`, or `..., root),`, `..., latest),` or both.
     let parse = |line: &'static str| {
         let (name, rest) = line.trim_start().split_once(" => (\"")?;
         let (mode, rest) = rest.split_once("\", \"")?;
-        let (binary, root) = rest.split_once('"')?;
-        (root == ")," || root == ", root),").then_some((name, (mode, binary)))
+        let (binary, marks) = rest.split_once('"')?;
+        ["),", ", root),", ", latest),", ", root, latest),"]
+            .contains(&marks)
+            .then_some((name, (mode, binary)))
     };
+    let mut latest = Vec::new();
+    let mut above = "";
+    for line in list.lines() {
+        if !line.trim_start().starts_with("//") && line.ends_with(", latest),") {
+            let name = parse(line).map_or(line, |(name, _)| name);
+            assert!(
+                above.trim_start().starts_with("//"),
+                "{name}: the line above a `latest` case says what only Linux master has"
+            );
+            latest.push(name);
+        }
+        above = line;
+    }
+    println!(
+        "{} cases must match only on the latest kernel: {}",
+        latest.len(),
+        latest.join(" ")
+    );
     let entries: Vec<_> = list
         .lines()
         .filter(|line| !line.trim_start().starts_with("//"))
@@ -78,7 +99,7 @@ fn cases_are_listed_once_in_order() {
 
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 mod linux {
-    use paludarium::{Config, Session, testing::RecordingHost};
+    use paludarium::{Config, ExitStatus, Session, testing::RecordingHost};
     use paludarium_harness::bounded::{bounded, in_child};
     use paludarium_harness::{Outcome, TIMEOUT, compare, run_native_within, workspace_root};
     use std::sync::{Arc, Mutex, OnceLock};
@@ -181,7 +202,51 @@ mod linux {
         values.map(|(_, value)| value).join(" ")
     }
 
-    fn case(test: &str, mode: &str, binary: &str, as_root: bool) {
+    /// Whether this is the kernel a `latest` case must match: the nightly
+    /// job's (ci/latest-kernel/run-suites.sh says so).
+    fn on_the_latest_kernel() -> bool {
+        std::env::var_os("PALUDARIUM_LATEST_KERNEL").is_some()
+    }
+
+    /// What is wrong with a `latest` case on an older kernel: it must run to
+    /// its end on both sides, and differ. One that no longer differs is an
+    /// ordinary case now, and one that stops early shows nothing.
+    fn older_kernel_problem(native: &Outcome, emulated: &Outcome) -> Option<String> {
+        for (side, outcome) in [("native", native), ("emulated", emulated)] {
+            if outcome.status != ExitStatus::Exited(0) || !outcome.stderr.is_empty() {
+                return Some(format!(
+                    "a `latest` case must run to its end on this kernel too: {side} {:?}, stderr {:?}",
+                    outcome.status,
+                    String::from_utf8_lossy(&outcome.stderr)
+                ));
+            }
+        }
+        (native.stdout == emulated.stdout).then(|| {
+            "this kernel gives what Linux master does: take the `latest` mark off the case".into()
+        })
+    }
+
+    #[test]
+    fn latest_cases_must_differ_on_an_older_kernel() {
+        let outcome = |stdout: &str, stderr: &str, code| Outcome {
+            stdout: stdout.into(),
+            stderr: stderr.into(),
+            status: ExitStatus::Exited(code),
+            elapsed: Duration::ZERO,
+        };
+        let problem = |native, emulated| older_kernel_problem(&native, &emulated);
+        assert_eq!(problem(outcome("a", "", 0), outcome("b", "", 0)), None);
+        let same = problem(outcome("a", "", 0), outcome("a", "", 0)).unwrap();
+        assert!(same.contains("take the `latest` mark off"), "{same}");
+        let native = problem(outcome("a", "", 1), outcome("b", "", 0)).unwrap();
+        assert!(native.contains("native Exited(1)"), "{native}");
+        let emulated = problem(outcome("a", "", 0), outcome("b", "x", 0)).unwrap();
+        assert!(emulated.contains("emulated Exited(0)"), "{emulated}");
+    }
+
+    fn case(test: &str, mode: &str, binary: &str, marks: &[&str]) {
+        let as_root = marks.contains(&"root");
+        let latest = marks.contains(&"latest");
         static FIXTURE: Mutex<()> = Mutex::new(());
         let _fixture = FIXTURE
             .lock()
@@ -431,6 +496,13 @@ mod linux {
                 emulated.stdout,
                 session.termination_detail()
             );
+            if latest && !on_the_latest_kernel() {
+                if let Some(problem) = older_kernel_problem(&native, &emulated) {
+                    panic!("{problem}");
+                }
+                println!("{mode}: differs from this older kernel, as its `latest` mark says");
+                return;
+            }
             if let Err(error) = compare(&native, &emulated) {
                 eprintln!(
                     "{mode}: emulated stderr: {}",
@@ -443,22 +515,25 @@ mod linux {
     /// One test a case: its name, the guest's mode and the guest. `root` runs
     /// Linux's side as root, through sudo when the tests do not run as root, as
     /// the emulator's guest starts as root; the line above an entry says why
-    /// where it needs saying. The entries are sorted by name, one a line, so
+    /// where it needs saying. `latest` marks a case of what only Linux master
+    /// has: it must match on the latest kernel (nightly), and on an older one
+    /// it runs too and must differ. The line above it says what it is that
+    /// only master has, and the guest has no row an older kernel could match:
+    /// another difference in it would go unseen there. After `root`, if both.
+    /// The entries are sorted by name, one a line, so
     /// that two branches that add cases seldom add them at the same place.
     macro_rules! cases {
-        ($($name:ident => ($mode:literal, $binary:literal $(, $root:ident)?)),* $(,)?) => {$(
+        ($($name:ident => ($mode:literal, $binary:literal $(, $mark:ident)*)),* $(,)?) => {$(
             #[test]
             fn $name() {
                 case(
                     concat!("linux::", stringify!($name)),
                     $mode,
                     $binary,
-                    cases!(@root $($root)?),
+                    &[$(stringify!($mark)),*],
                 );
             }
         )*};
-        (@root) => { false };
-        (@root root) => { true };
     }
     cases!(
         aio_calls => ("aio-calls", "aio"),
@@ -756,6 +831,9 @@ mod linux {
         multicast_groups6 => ("multicast-groups6", "multicast-groups6", root),
         // Makes network namespaces, and its checks depend on CAP_SYS_ADMIN.
         multicast_sources => ("multicast-sources", "multicast-sources", root),
+        // Makes user namespaces, which Ubuntu leaves without capabilities for
+        // a user that is not root.
+        namespace_limits => ("namespace-limits", "namespace-limits", root),
         // Makes network namespaces, and its checks depend on CAP_SYS_ADMIN.
         net_dev_counters => ("net-dev-counters", "net-dev-counters", root),
         // Makes network namespaces, and its checks depend on CAP_SYS_ADMIN.
@@ -1173,6 +1251,7 @@ mod linux {
         // Makes user namespaces, then becomes an unprivileged user.
         processes_proc_cgroup_ids => ("proc-cgroup-ids", "process", root),
         processes_proc_children => ("proc-children", "process"),
+        processes_proc_copy => ("proc-copy", "process", root),
         processes_proc_cover => ("proc-cover", "process", root),
         processes_proc_cpuinfo => ("proc-cpuinfo", "process"),
         // Reads links from a chroot of its own mount namespace.
@@ -1327,6 +1406,7 @@ mod linux {
         processes_socket_cookies => ("socket-cookies", "process", root),
         processes_socket_credentials => ("socket-credentials", "process"),
         processes_socket_flags => ("socket-flags", "process"),
+        processes_socket_links => ("socket-links", "socket-links"),
         processes_socket_oob => ("socket-oob", "process"),
         processes_socket_options => ("socket-options", "process"),
         // Changes IDs as root.

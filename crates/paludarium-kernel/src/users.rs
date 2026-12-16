@@ -99,6 +99,9 @@ pub(crate) struct Users {
     /// (`set_userns_rlimit_max` of `UCOUNT_RLIMIT_MSGQUEUE`).
     msgqueue_max: u64,
     maps: Mutex<Maps>,
+    /// How many namespaces each of its users may have; the first one's are
+    /// its machine's ([`crate::namespace_counts::Ledger::limit`]).
+    pub(crate) limits: crate::namespace_counts::Limits,
 }
 
 impl Users {
@@ -125,9 +128,11 @@ impl Namespace {
         self.users.parent.is_none()
     }
     /// A new user namespace in `parent`, made by a thread with `creds`, as
-    /// Linux's `create_user_ns`: `ENOSPC` past [`MAX_DEPTH`], `EPERM` when
-    /// the thread's effective IDs have no mapping in `parent`.
+    /// Linux's `create_user_ns`: `ENOSPC` past [`MAX_DEPTH`] and for a user
+    /// at its limit in `ledger`, then `EPERM` when the thread's effective
+    /// IDs have no mapping in `parent`.
     pub(crate) fn new_user(
+        ledger: &Arc<crate::namespace_counts::Ledger>,
         parent: &Arc<Namespace>,
         inode: u32,
         creds: &Credentials,
@@ -136,6 +141,7 @@ impl Namespace {
         if parent.users.depth > MAX_DEPTH {
             return Err(ENOSPC);
         }
+        let counted = ledger.count(crate::namespaces::Kind::User, parent, creds.euid)?;
         if parent.id_of(Ids::User, creds.euid).is_none()
             || parent.id_of(Ids::Group, creds.egid).is_none()
         {
@@ -151,8 +157,9 @@ impl Namespace {
                 setgroups_denied: parent.maps().setgroups_denied,
                 ..Maps::default()
             }),
+            limits: crate::namespace_counts::Limits::default(),
         };
-        Ok(Namespace::user(inode, users))
+        Ok(Namespace::user(inode, users, Some(counted)))
     }
     /// The ID that `kernel` (an ID of the first namespace) is here
     /// (`from_kuid`): `None` when the namespace does not map it, and for
@@ -563,7 +570,8 @@ mod tests {
     #[test]
     fn nobody_shows_as_the_overflow_id_where_65534_is_mapped() {
         let root = Credentials::default();
-        let ns = Namespace::new_user(first(), 0xF000_1000, &root, u64::MAX).unwrap();
+        let ns =
+            Namespace::new_user(&Arc::default(), first(), 0xF000_1000, &root, u64::MAX).unwrap();
         ns.write_map(Ids::User, b"0 65534 1", &root, &root).unwrap();
         assert_eq!(ns.shown(Ids::User, OVERFLOW), 0);
         assert_eq!(ns.shown(Ids::User, INVALID), OVERFLOW);
@@ -574,7 +582,8 @@ mod tests {
     #[test]
     fn project_ids_are_mapped_by_anyone_once() {
         let root = Credentials::default();
-        let ns = Namespace::new_user(first(), 0xF000_1100, &root, u64::MAX).unwrap();
+        let ns =
+            Namespace::new_user(&Arc::default(), first(), 0xF000_1100, &root, u64::MAX).unwrap();
         let powerless = Credentials {
             permitted: 0,
             effective: 0,

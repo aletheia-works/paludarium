@@ -837,7 +837,9 @@ kernel.
   path that exists, a dangling symbolic link too, is `EADDRINUSE`, and
   `getsockname` gives the path ended with a 0. A connect or send to a path
   finds the socket by its file's inode, as `unix_find_bsd`: through
-  symbolic links and after a `rename`, not once the file is unlinked;
+  symbolic links and the links of `/proc` (`/proc/self/fd/3`,
+  `/proc/<pid>/cwd/name`) and after a `rename`, and once the file is
+  unlinked only by a descriptor that holds it;
   `ECONNREFUSED` for a file that is no socket or whose socket has closed
   (the file stays), `EPROTOTYPE` for a socket of another type. A socket
   file opens nothing (`ENXIO`), and `readdir` gives it `DT_SOCK`.
@@ -2009,10 +2011,10 @@ kernel.
 
 - `pidfd_getfd` takes no flags (`EINVAL`) and a pidfd (`EBADF`), and needs
   the caller to be allowed to attach to its process as above (`EPERM`); a
-  process that has exited, reaped or not, is `ESRCH`, and a descriptor it
-  does not have `EBADF`. The copy shares the open file description and
-  gets the lowest free number, close-on-exec (`EMFILE` at
-  `RLIMIT_NOFILE`).
+  process that has exited, reaped or not, or one whose leader has ended while
+  other threads go on, is `ESRCH`, and a descriptor it does not have `EBADF`.
+  The copy shares the open file description and gets the lowest free number,
+  close-on-exec (`EMFILE` at `RLIMIT_NOFILE`).
 
 - Whether a caller may read or attach to a thread of another process is
   decided as Linux's `__ptrace_may_access` with the capability module and
@@ -2036,9 +2038,10 @@ kernel.
   inherit it, and `execve` keeps it but for `READ_IMPLIES_EXEC`, and
   `PER_CLEAR_ON_SETID` for a set-ID program. Three settings change what the
   guest sees, as on Linux: `PER_LINUX32` makes `uname` report `i686`,
-  `UNAME26` a 2.6 release (`2.6.` and 60 more than the minor version), and `READ_IMPLIES_EXEC` makes what
-  `mmap` and `mprotect` map readable executable too. Two more take effect at
-  the next `execve`, as Linux's `load_elf_binary` applies them:
+  `UNAME26` a 2.6 release (`2.6.N`, with N the minor version plus 60:
+  `2.6.64`), and `READ_IMPLIES_EXEC` makes what `mmap` and `mprotect` map
+  readable executable too. Two more take effect at the next `execve`, as
+  Linux's `load_elf_binary` applies them:
   `ADDR_COMPAT_LAYOUT` places mappings without a fixed address, the
   interpreter's too, upward from `TASK_UNMAPPED_BASE` (a third of the address
   space) instead of down from the top, and `MMAP_PAGE_ZERO` maps page 0
@@ -3357,7 +3360,9 @@ kernel.
   already there whole, whose locked read-only and access-time flags the new
   one keeps and whose locks it takes (`mount_too_revealing`, `EPERM`); then
   a directory (`ENOTDIR`) whose mount is in the caller's namespace
-  (`EINVAL`). It may go on the kernel's own `/proc` too, on top of it, and
+  (`EINVAL`). Mounted read-only, or with a read-only superblock (the
+  option `ro`), it refuses every call that writes one of its files
+  (`EROFS`). It may go on the kernel's own `/proc` too, on top of it, and
   `umount2` takes it away again. Each mount is a superblock of its own,
   with a device of its own, as Linux's `proc_get_tree` makes one every
   time, and shows the PID namespace of the process that mounted it
@@ -3579,7 +3584,8 @@ kernel.
   bind mount copies them) in a tree of its own, which no path and no
   mountinfo reaches, and which goes with the descriptor's last close
   unless `move_mount` attached it. A path from the descriptor goes into
-  the copy, and `..` stays at its root. With `OPEN_TREE_NAMESPACE`, which
+  the copy, and `..` stays at its root. What is generated in `/proc` and
+  `/dev`, a directory or a file, is copied as a bind mount shows it. With `OPEN_TREE_NAMESPACE`, which
   needs `CAP_SYS_ADMIN` in the caller's user namespace (`EPERM`, before
   the lookup), it gives a descriptor of a new mount namespace that user
   namespace owns (Linux master's `create_new_namespace`), as
@@ -5455,9 +5461,10 @@ kernel.
   once the process has ended, it is `ENOENT`. The file calls
   that take an absolute path do this (`openat2` with `RESOLVE_*` flags in its
   own walk), and so does `execve` (`/proc/self/fd/3/program` runs `program`
-  in the directory descriptor 3 holds); a path relative to a descriptor of
-  `/proc` or to a working directory there, one whose `..` or symbolic link
-  leads into `/proc`, and a Unix socket's address do not. A link that is the
+  in the directory descriptor 3 holds) and the path of a Unix socket's
+  address, by a symbolic link that leads into `/proc` too; for the other
+  calls such a path, one whose `..` leads into `/proc`, and one relative to a
+  descriptor of `/proc` or to a working directory there do not. A link that is the
   last name is not jumped through by the calls that make, remove or rename
   that name (`mkdir`, `mknod`, `symlink`, `link`, `unlink`, `rmdir`,
   `rename` and an `open` with `O_CREAT`), even with a trailing slash. They
@@ -5469,7 +5476,7 @@ kernel.
 
 - The other `/proc` entries are `/proc/cpuinfo` (below), `/proc/key-users` and `/proc/keys` (above), `/proc/loadavg`, `/proc/locks` (above),
   `/proc/meminfo`, `/proc/stat`, `/proc/uptime`, `/proc/version` and the other system files (below), `/proc/net` and `/proc/sysvipc` (below), `/proc/sys` with only
-  `fs`, `kernel`, `net` and `vm` in it (below), a directory per process, and this process's own: `/proc/<pid>`, a
+  `fs`, `kernel`, `net`, `user` and `vm` in it (below), a directory per process, and this process's own: `/proc/<pid>`, a
   directory its entries can be opened relative to and that lists them, and `/proc/self`, a
   symbolic link to it (0777, size 0) that `readlink` resolves to the PID:
   `lstat`, and `fstatat` or `statx` with `AT_SYMLINK_NOFOLLOW`, give the
@@ -6164,6 +6171,28 @@ kernel.
   namespace, the first poll of each open file description gives `POLLIN`,
   `POLLRDNORM`, `POLLERR` and `POLLPRI` and no `POLLOUT`. A `dup` and a child
   share what it has seen, and a poll of an epoll that watches it is one too.
+
+- `/proc/sys/user` has the limits of the opener's user namespace on how many
+  namespaces each user may have: `max_cgroup_namespaces`,
+  `max_ipc_namespaces`, `max_mnt_namespaces`, `max_net_namespaces`,
+  `max_pid_namespaces`, `max_time_namespaces`, `max_user_namespaces` and
+  `max_uts_namespaces`, from 0 to `INT_MAX` (`EINVAL`). The first user
+  namespace's are 16384 at first, as on a machine with the 4 GiB `sysinfo`
+  reports, and a new one's `INT_MAX`. They show as root's files of mode
+  0644, but whoever has `CAP_SYS_RESOURCE` in the namespace may open them to
+  write, and nobody else, root neither (`EACCES`).
+
+  A new namespace counts for its maker (the effective user ID) in the user
+  namespace that owns it, and in each one above for the user who made the one
+  below it. Where one of them has its limit already, `unshare`, `clone` and
+  `clone3` are `ENOSPC` and leave every count as it was. A namespace stops
+  counting when the last thing that keeps it goes: a task, a descriptor of its
+  `/proc/<pid>/ns` file, a namespace it owns or is the parent of, for a network namespace a socket, for an IPC namespace a mapping
+  of a shared memory segment, and for a PID or user namespace a task that has
+  ended but is not yet waited for. The others go before the task's parent can
+  learn that it ended. A mount tree that is attached nowhere, as `fsmount` and
+  `open_tree` with `OPEN_TREE_CLONE` make it, counts as a mount namespace too
+  (`ENOSPC`), until it is attached or its last descriptor closes.
 
 - `/proc/sys/vm` has `admin_reserve_kbytes`, `drop_caches`, `max_map_count`, `mmap_min_addr`,
   `overcommit_kbytes`, `overcommit_memory`, `overcommit_ratio`,
@@ -7837,7 +7866,9 @@ kernel.
   (`EACCES`). `BPF_PROG_BIND_MAP` compares no hash, as on Linux. It may
   call
   `bpf_map_lookup_elem`, `bpf_map_update_elem` and `bpf_map_delete_elem`
-  with the map in R1 ("R1 type=%s expected=map_ptr", `EACCES`) and the key
+  with the map in R1 ("R1 type=%s expected=map_ptr", or "Possibly NULL
+  pointer passed to trusted R1" for a 0 or a pointer that may be null, as
+  of any argument that must be a pointer; `EACCES`) and the key
   and value on the stack or in a map's value, their sizes within it; R1 to
   R5 are gone after a call, and R0 is its result. An update or delete of
   a map made with `BPF_F_RDONLY_PROG` is "write into map forbidden"
@@ -7981,8 +8012,9 @@ kernel.
   the stack or in a writable map value and its size, from 1 to 2^29 - 1
   and, if the verifier does not know it, the buffer holding its greatest
   value, whose bytes are then all unknown (each with Linux 7.0's line,
-  `EACCES`, or `EINVAL` for a buffer past the frame; master adds lines of
-  advice after it); `bpf_get_socket_cookie` and
+  `EACCES`, or `EINVAL` for a buffer past the frame; as in master,
+  "R3 and R4 memory, len pair leads to invalid memory access" follows,
+  without master's advice); `bpf_get_socket_cookie` and
   `bpf_get_socket_uid` of the context, `bpf_get_netns_cookie` of the
   context or 0 ("R1 type=%s expected=ctx", `EACCES`); and the helpers of
   no arguments: `bpf_ktime_get_ns`, `bpf_ktime_get_boot_ns`,
@@ -9767,8 +9799,8 @@ one only with an `--allow-net`.
   (`EXDEV`). Linux 6.10 and later also refuse `AT_EMPTY_PATH` for a file
   opened with other credentials than the caller's, without
   `CAP_DAC_READ_SEARCH` (`ENOENT`); this is not checked.
-- Landlock restricts a thread's access to file hierarchies and TCP ports and
-  what it may reach outside its domain, at ABI version 9 with errata 1 to 5:
+- Landlock restricts a thread's access to file hierarchies and TCP and UDP
+  ports and what it may reach outside its domain, at ABI version 10 with errata 1 to 5:
   `landlock_create_ruleset` (and its version and errata queries),
   `landlock_add_rule` with `LANDLOCK_RULE_PATH_BENEATH` and
   `LANDLOCK_RULE_NET_PORT`, and `landlock_restrict_self` (which needs
@@ -9786,7 +9818,15 @@ one only with an `--allow-net`.
   (`EXDEV`); a layer that handles no file right does not ask for it. A TCP
   socket's `bind` needs `LANDLOCK_ACCESS_NET_BIND_TCP` and its
   `connect` `CONNECT_TCP` for the port, with Linux's checks of the address
-  first; UDP and `connect` to `AF_UNSPEC` are not checked. Connecting or
+  first; `connect` to `AF_UNSPEC` is not checked. A UDP socket's `bind` needs
+  `LANDLOCK_ACCESS_NET_BIND_UDP`, and its `connect` and a send to an address
+  `LANDLOCK_ACCESS_NET_CONNECT_SEND_UDP`. One that has no port yet takes one
+  as it connects or sends, with or without an address, which needs
+  `BIND_UDP` for port 0. A datagram to an `AF_UNSPEC` address counts as one
+  to IPv4's from an IPv4 socket, and is refused from an IPv6 one (`EACCES`).
+  Rights in a ruleset's `quiet_*` masks and rules with
+  `LANDLOCK_ADD_RULE_QUIET` are checked and change nothing, as denials are
+  not logged. Connecting or
   sending to a unix socket by its file needs `LANDLOCK_ACCESS_FS_RESOLVE_UNIX`
   for the file (`EACCES`), unless a thread of the same domain or of one below
   it made the socket. A whiteout, which
@@ -9852,7 +9892,8 @@ one only with an `--allow-net`.
   `SECCOMP_IOCTL_NOTIF_SEND` answers it with a value, an error or
   `SECCOMP_USER_NOTIF_FLAG_CONTINUE`, which runs it. Meanwhile
   `SECCOMP_IOCTL_NOTIF_ADDFD` has the waiting thread install one of the
-  listener's files, at its lowest free descriptor or at the one asked for,
+  listener's files (an `O_PATH` one too, as Linux master does), at its lowest
+  free descriptor or at the one asked for,
   and with `SECCOMP_ADDFD_FLAG_SEND` the call returns that descriptor;
   `SECCOMP_IOCTL_NOTIF_ID_VALID` and `SECCOMP_IOCTL_NOTIF_SET_FLAGS` answer as
   Linux. The listener polls readable while a call waits to be taken, writable

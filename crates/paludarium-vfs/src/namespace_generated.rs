@@ -95,6 +95,15 @@ impl GeneratedFs {
     fn refused<T>(&self, error: Errno) -> Result<T, Errno> {
         Err(if self.0.shallow { Errno::ENOENT } else { error })
     }
+    /// Whether `path`, at `place`, is a name a walk goes through alone, and
+    /// the one the kernel itself finds the file by (`/proc/x` in a proc
+    /// file system mounted on `/proc`): whoever asks here, once the kernel
+    /// found none, finds none, as in the kernel's own `/proc`.
+    pub(super) fn only_a_name(&self, path: &[u8], place: &[u8]) -> bool {
+        self.0.backing.is_none()
+            && path != self.0.path.as_slice()
+            && place == joined(&self.0.base, path)
+    }
     /// The file system that holds the names the kernel does not make
     /// ([`GeneratedSource::backing`]), if any.
     fn backing(&self) -> Option<&dyn FileSystem> {
@@ -253,6 +262,37 @@ impl HostFs for GeneratedFs {
 }
 impl FileSystem for GeneratedFs {}
 
+/// What a mount its user cannot change holds another mount of the same files
+/// to, so that the new one is no way around it.
+struct Terms {
+    /// It is read-only for good, or its file system is read-only.
+    read_only: bool,
+    /// The access-time flags it cannot change, if so.
+    atime: Option<u32>,
+}
+impl Terms {
+    fn of(e: &Entry) -> Self {
+        let locked = |lock| e.locks & lock != 0;
+        Self {
+            read_only: locked(mount_flags::LOCK_READONLY) || e.read_only().superblock,
+            atime: locked(mount_flags::LOCK_ATIME).then_some(e.flags & mount_flags::ATIME),
+        }
+    }
+    /// Whether a mount with `flags` is within them.
+    fn kept_by(&self, flags: u32) -> bool {
+        (!self.read_only || flags & mount_flags::READONLY != 0)
+            && self
+                .atime
+                .is_none_or(|atime| atime == flags & mount_flags::ATIME)
+    }
+    /// The locks that hold a new mount to them.
+    fn locks(&self) -> u32 {
+        let lock = |held, lock| if held { lock } else { 0 };
+        lock(self.read_only, mount_flags::LOCK_READONLY)
+            | lock(self.atime.is_some(), mount_flags::LOCK_ATIME)
+    }
+}
+
 impl NamespacedFs {
     /// `do_loopback` of a file the kernel generates onto the resolved
     /// `target`: the new mount shows `source`, a file on a file and a
@@ -272,39 +312,10 @@ impl NamespacedFs {
         let to = self.walk(&entries, target, true, false, true)?;
         let parent = self.entry(&entries, &to);
         let directory = source.stat.mode & S_IFMT == S_IFDIR;
-        // `has_locked_children`: what is mounted below a directory, locked
-        // in a namespace of a less privileged owner, stays covered (`EINVAL`
-        // without `MS_REC`, which takes nothing along here).
-        if directory && !recurse {
-            let base = source.machine_path(b"/");
-            if entries
-                .iter()
-                .any(|e| e.locked && e.point != base && within(&e.point, &base))
-            {
-                return Err(Errno::EINVAL);
-            }
-        }
+        let locks = Self::copied_locks(&entries, &source, recurse)?;
         // Only a copy that can be made is held against its place.
         if directory != self.is_directory(&entries, &to)? {
             return Err(Errno::ENOTDIR);
-        }
-        // `clone_mnt` keeps the flags' locks of the mount it copies, the
-        // one of `/dev` or `/proc` from start-up, which a namespace of a
-        // less privileged owner has, as all it copied, which stay locked
-        // where they are (`EINVAL` to unmount).
-        let mut locks = 0;
-        if entries.iter().any(|e| e.locked) {
-            locks |= mount_flags::LOCK_ATIME;
-            for (flag, lock) in [
-                (mount_flags::READONLY, mount_flags::LOCK_READONLY),
-                (mount_flags::NODEV, mount_flags::LOCK_NODEV),
-                (mount_flags::NOSUID, mount_flags::LOCK_NOSUID),
-                (mount_flags::NOEXEC, mount_flags::LOCK_NOEXEC),
-            ] {
-                if source.flags & flag != 0 {
-                    locks |= lock;
-                }
-            }
         }
         let group = if parent.group == 0 {
             0
@@ -317,6 +328,61 @@ impl NamespacedFs {
             Ok(())
         })
     }
+    /// The flags' locks a copy of the kernel's own mount with `source` on it
+    /// has: those of a namespace whose owner has fewer privileges, where
+    /// each mount copied from another is locked. There, a mount below a
+    /// directory must come along (`recurse`), or the copy would show what
+    /// it covers (`EINVAL`).
+    fn copied_locks(
+        entries: &[Entry],
+        source: &GeneratedSource,
+        recurse: bool,
+    ) -> Result<u32, Errno> {
+        if source.stat.mode & S_IFMT == S_IFDIR && !recurse {
+            let base = source.machine_path(b"/");
+            if entries
+                .iter()
+                .any(|e| e.locked && e.point != base && within(&e.point, &base))
+            {
+                return Err(Errno::EINVAL);
+            }
+        }
+        Ok(if entries.iter().any(|e| e.locked) {
+            lock_flags(source.flags, 0)
+        } else {
+            0
+        })
+    }
+    /// `open_tree`'s copy (`OPEN_TREE_CLONE`) of the file or directory
+    /// `source` the kernel generates, where its own mounts hold it: a mount
+    /// in a detached tree of its own, as [`Self::clone_tree`] makes one of
+    /// any other, with `recurse` as for [`Self::bind_generated`]. Its path
+    /// and the pin that keeps it.
+    pub fn clone_generated(
+        &self,
+        source: GeneratedSource,
+        recurse: bool,
+    ) -> Result<(Vec<u8>, MountPin), Errno> {
+        self.swept();
+        let locks = Self::copied_locks(&self.table.snapshot(), &source, recurse)?;
+        let entry = self.generated_entry(source, 0, Vec::new(), locks, 0);
+        let (point, pin, _) = self.detached_alone(entry)?;
+        Ok((point, pin))
+    }
+    /// Puts `entry` in the table as a detached tree of its own: its path,
+    /// the pin that keeps it and its ID.
+    fn detached_alone(&self, mut entry: Entry) -> Result<(Vec<u8>, MountPin, u64), Errno> {
+        let id = entry.id();
+        entry.parent = id;
+        entry.point = [&b"/\0"[..], id.to_string().as_bytes()].concat();
+        let point = entry.point.clone();
+        let pin = MountPin::new(&entry.token, false);
+        self.table.update(|entries| {
+            entries.push(entry);
+            Ok(())
+        })?;
+        Ok((point, pin, id))
+    }
     /// `do_add_mount` of a new file system the kernel generates the files
     /// of (`mount -t proc`), `source` its root, on the directory at the
     /// resolved `path`, on top of what is there, the kernel's own `/proc`
@@ -326,12 +392,14 @@ impl NamespacedFs {
     /// superblock with a device of its own, as `proc_get_tree` makes one
     /// every time, which it gives as its
     /// [`GeneratedSource::instance`] and returns. The device stays taken.
+    /// With `read_only` the superblock is.
     pub fn mount_generated(
         &self,
         path: &[u8],
         mut source: GeneratedSource,
         from: Vec<u8>,
         locks: u32,
+        read_only: bool,
     ) -> Result<u64, Errno> {
         self.swept();
         let entries = self.table.snapshot();
@@ -351,6 +419,11 @@ impl NamespacedFs {
         let device = source.device;
         let mut entry = self.generated_entry(source, parent.id(), loc.path.clone(), locks, group);
         entry.source = from;
+        entry
+            .token
+            .state
+            .read_only
+            .store(read_only, Ordering::SeqCst);
         let tree = vec![entry];
         let spreads = self.propagated(&entries, parent, &loc.path, &tree, &BTreeSet::new());
         self.attached(tree, spreads)?;
@@ -360,13 +433,15 @@ impl NamespacedFs {
     /// (`fsopen("proc")`), `source` its root: a mount in a detached tree of
     /// its own, as [`Self::mount_detached`] makes one, showing `from` as its
     /// source and keeping the flags' locks `locks`; a new superblock with a
-    /// device of its own, as [`Self::mount_generated`] gives one. Its path,
+    /// device of its own, as [`Self::mount_generated`] gives one, read-only
+    /// with `read_only`. Its path,
     /// the pin that keeps it, its ID and its device.
     pub fn mount_detached_generated(
         &self,
         mut source: GeneratedSource,
         from: Vec<u8>,
         locks: u32,
+        read_only: bool,
     ) -> Result<(Vec<u8>, MountPin, u64, u64), Errno> {
         self.swept();
         let minor = Numbers::take(&self.table.numbers.minors, 1);
@@ -375,58 +450,40 @@ impl NamespacedFs {
         let device = source.device;
         let mut entry = self.generated_entry(source, 0, Vec::new(), locks, 0);
         entry.source = from;
-        let id = entry.id();
-        entry.parent = id;
-        entry.point = [&b"/\0"[..], id.to_string().as_bytes()].concat();
-        let point = entry.point.clone();
-        let pin = MountPin::new(&entry.token, false);
-        self.table.update(|entries| {
-            entries.push(entry);
-            Ok(())
-        })?;
+        entry
+            .token
+            .state
+            .read_only
+            .store(read_only, Ordering::SeqCst);
+        let (point, pin, id) = self.detached_alone(entry)?;
         Ok((point, pin, id, device))
     }
-    /// `mnt_already_visible`: whether the table has a mount of the whole
-    /// of a generated file system of type `kind` (its root at that file
-    /// system's root) whose locked flags a new one with the mount flags
-    /// `flags` keeps (read-only, the access-time ones), and the flags'
-    /// locks it has, which the new mount takes. A mount that a locked one
-    /// covers part of is not wholly there: none of the generated
-    /// directories is one Linux leaves empty for a mount
-    /// (`is_empty_dir_inode`). A namespace whose owner is not the first
-    /// user namespace mounts a new one only then (`mount_too_revealing`).
+    /// The flags' locks a new generated file system of type `kind` with the
+    /// mount flags `flags` takes in a namespace whose owner is not the first
+    /// user namespace, where it may show nothing its user does not see
+    /// already: those of a mount of the whole of such a file system that
+    /// nothing locked covers a part of, and whose terms
+    /// ([`Terms`]) `flags` keeps. `None` without one.
     #[must_use]
     pub fn fully_visible(&self, kind: &str, flags: u32) -> Option<u32> {
-        use mount_flags as mnt;
         let entries = self.table.snapshot();
-        entries.iter().find_map(|e| {
-            let Backing::Generated(fs) = &e.backing else {
-                return None;
-            };
-            if fs.0.kind != kind || e.root != b"/" || detached(&e.point) {
-                return None;
-            }
-            let covered = entries
-                .iter()
-                .any(|child| child.parent == e.id() && child.id() != e.id() && child.locked);
-            if covered {
-                return None;
-            }
-            if e.locks & mnt::LOCK_READONLY != 0 && flags & mnt::READONLY == 0 {
-                return None;
-            }
-            if e.locks & mnt::LOCK_ATIME != 0 && e.flags & mnt::ATIME != flags & mnt::ATIME {
-                return None;
-            }
-            Some(
-                e.locks
-                    & (mnt::LOCK_READONLY
-                        | mnt::LOCK_NODEV
-                        | mnt::LOCK_NOSUID
-                        | mnt::LOCK_NOEXEC
-                        | mnt::LOCK_ATIME),
-            )
-        })
+        let covered: BTreeSet<u64> = entries
+            .iter()
+            .filter(|e| e.locked && e.parent != e.id())
+            .map(|e| e.parent)
+            .collect();
+        let whole = |e: &&Entry| {
+            matches!(&e.backing, Backing::Generated(fs) if fs.0.kind == kind)
+                && e.root == b"/"
+                && !detached(&e.point)
+                && !covered.contains(&e.id())
+        };
+        entries
+            .iter()
+            .filter(whole)
+            .map(Terms::of)
+            .find(|terms| terms.kept_by(flags))
+            .map(|terms| terms.locks())
     }
     /// The mount of the generated file `source` on mount `parent` at
     /// `point`, with the flags' locks `locks`, in peer group `group`.

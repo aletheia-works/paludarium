@@ -1236,7 +1236,14 @@ mod credentials_tests {
         use crate::namespaces::Namespace;
         use crate::users::{Ids, UserNs, first};
         let root = Credentials::default();
-        let ns = Namespace::new_user(first(), 0xF000_2000, &root, u64::MAX).unwrap();
+        let ns = Namespace::new_user(
+            &std::sync::Arc::default(),
+            first(),
+            0xF000_2000,
+            &root,
+            u64::MAX,
+        )
+        .unwrap();
         ns.write_map(Ids::User, b"0 1000 1", &root, &root).unwrap();
         ns.write_map(Ids::Group, b"0 1000 1", &root, &root).unwrap();
         // User 1000 in a namespace of its own, with every capability there.
@@ -1280,7 +1287,8 @@ mod credentials_tests {
         let root = Credentials::default();
         // Kernel IDs 1000 to 1009 in the outer namespace, 1001 alone in the
         // inner one.
-        let outer = Namespace::new_user(first(), 0xF000_3000, &root, u64::MAX).unwrap();
+        let outer =
+            Namespace::new_user(&Arc::default(), first(), 0xF000_3000, &root, u64::MAX).unwrap();
         outer
             .write_map(Ids::User, b"0 1000 10", &root, &root)
             .unwrap();
@@ -1299,7 +1307,8 @@ mod credentials_tests {
             user: UserNs(Arc::clone(&outer)),
             ..root.clone()
         };
-        let inner = Namespace::new_user(&outer, 0xF000_3001, &in_outer, u64::MAX).unwrap();
+        let inner =
+            Namespace::new_user(&Arc::default(), &outer, 0xF000_3001, &in_outer, u64::MAX).unwrap();
         inner
             .write_map(Ids::User, b"0 1 1", &in_outer, &in_outer)
             .unwrap();

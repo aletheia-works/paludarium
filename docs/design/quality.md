@@ -28,6 +28,10 @@ is older than master (Linux 7.0 when this was written). So:
   than a differential test. Once the runner's kernel has master's behaviour,
   the row goes into the comparison.
 
+- A feature that only master has can instead have a case of its own, marked
+  `latest` in the `cases!` list, which must match on the newest tagged kernel
+  ([The latest kernel](#the-latest-kernel)).
+
 Every night the differential tests also run on the newest tagged Linux, which is
 close to master ([The latest kernel](#the-latest-kernel)).
 
@@ -62,14 +66,18 @@ CI run produces them afresh on an x86-64 Linux runner.
 
 - The emulated side of the program cases runs on a virtual clock
   (`RecordingHost`): a sleep or a timed wait jumps it to its deadline after
-  up to 10 ms of real time (no more than the wait itself) for a wake-up from
-  another thread, so a signal another process sends just as a long sleep
-  starts still comes before the sleep ends, as on Linux. The clock is
-  shared by every process and thread of the guest, so one that sleeps moves
-  the time another one sees. A case therefore prints no times, and compares
-  how long a wait took only when no other process or thread sleeps
-  meanwhile. To wait for another process, it uses a pipe or a descriptor
-  to wait on without a timeout, not a sleep.
+  10 ms of real time (no more than the wait itself) for a wake-up from
+  another thread. They are five rounds of 2 ms, and a round goes on until
+  every other guest thread has run, waited or ended in it, for at most 5
+  seconds in all, so a loaded machine that stops a thread for longer does
+  not make the clock jump over what it was about to do. A signal another
+  process sends just as a long sleep starts therefore still comes before the
+  sleep ends, as on Linux, unless that process runs for some 10 ms first.
+  The clock is shared by every process and thread of the guest, so one that
+  sleeps moves the time another one sees. A case therefore prints no times,
+  and compares how long a wait took only when no other process or thread
+  sleeps meanwhile. To wait for another process, it uses a pipe or a
+  descriptor to wait on without a timeout, not a sleep.
 
 - The core-dump case needs Linux to keep the kernel's default `core_pattern`
   (`core`, with `core_uses_pid` 0). CI sets it with `sysctl`; elsewhere the
@@ -223,10 +231,11 @@ release candidates included, rather than the runner's kernel
 (`latest-kernel.yml`). The kernel is Ubuntu's mainline build of the tag, with no
 patches of Ubuntu's; `ci/latest-kernel/kernel.json` pins its version, URLs and
 SHA-256, which are checked before it is used. The pin moves to a newer tag every
-week, in a pull request. As a runner cannot change its own kernel, both the native and the emulated side run in a virtual machine under KVM,
-set up as the `differential` job sets up the runner. Without KVM the job fails,
-as a CPU that QEMU emulates is not evidence. The native JIT's comparison and
-coverage do not run there.
+week, in a pull request. As a runner cannot change its own kernel, both the
+native and the emulated side run in a virtual machine under KVM, set up as the
+`differential` job sets up the runner. Without KVM the job fails, as a CPU that
+QEMU emulates is not evidence. The native JIT's comparison and coverage do not
+run there.
 
 `ci/latest-kernel/known-differences.txt` names the cases that differ there, one
 a line with a short reason. It is a list of work left to do, not a way to skip
@@ -242,6 +251,18 @@ tests:
 A listed case is compared only as a whole: while it is in the list, another
 difference in the same case goes unseen there. The runner's kernel still checks
 it on every pull request.
+
+A case of `diff_processes` marked `latest` is one only this job compares, for what
+only Linux master has:
+
+- It runs on the runner's kernel too, in every pull request. There it must run to
+  its end on both sides and differ; once that kernel gives the same, the case
+  fails until its mark is taken off. So no case leaves the comparison for good.
+- A difference in it beside the expected one goes unseen there. So its guest has
+  only rows that need master; a row an older kernel can match goes in an
+  ordinary case.
+- The line above it in the list says what only master has, and the summary of the
+  `differential` job names every such case.
 
 `ci-ok` does not need this job. A failure is reported as the other nightly checks'
 are, in the Issue that `nightly.yml` opens, which names the job. The job's summary
@@ -518,8 +539,9 @@ pull request the `differential-jit` job also runs the differential tests with
 `PALUDARIUM_TEST_JIT=1`. The guests of `diff_core`, `diff_instructions`,
 `parallel_instructions`, `diff_signals_time`, `diff_terminal`,
 `diff_encodings`, `diff_network`, `diff_files` and `diff_processes` then run
-with every block compiled the first time it runs, while the thread that runs
-it waits (and the test host's virtual clock does not jump over what others
+with every block compiled: the first time it runs, the instruction it starts
+with alone, and from the second time on the whole block, so that both are
+compared. The thread that runs it waits (and the test host's virtual clock does not jump over what others
 sleep for), and those of `diff_events` and `diff_threads` with the command's
 `--jit=1`, which compiles in the background. The cases that call the
 interpreter itself rather than run a guest program run as without it. The

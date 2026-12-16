@@ -456,6 +456,9 @@ pub(crate) struct Network {
     /// The user namespace that owns its network namespace, whose
     /// `CAP_NET_ADMIN` changes it; none for the first one's.
     owner: Option<Arc<crate::namespaces::Namespace>>,
+    /// Its network namespace's place in its maker's count, which its sockets
+    /// keep too.
+    counted: OnceLock<Arc<crate::namespace_counts::Counted>>,
     /// Whose the files of its `/proc/net` are: that namespace's root as it
     /// was mapped when the network namespace was made, else the first's
     /// (`proc_net_ns_init`).
@@ -513,6 +516,7 @@ impl Network {
             sockets: Mutex::default(),
             made: Mutex::new(Vec::new()),
             owner: None,
+            counted: OnceLock::new(),
             proc_owner: (0, 0),
             tcp_metrics: Arc::default(),
             mib: Arc::default(),
@@ -540,6 +544,10 @@ impl Network {
             expired: Mutex::new(Vec::new()),
             ..Self::new(NetworkPolicy::default())
         }
+    }
+    /// Its namespace counts as `counted`, as long as anything holds this.
+    pub(crate) fn counts_as(&self, counted: &Arc<crate::namespace_counts::Counted>) {
+        let _ = self.counted.set(Arc::clone(counted));
     }
     /// Its namespace's cookie (`net_cookie`).
     pub(crate) fn cookie(&self) -> u64 {
@@ -5687,13 +5695,46 @@ impl InetSocket {
         options.device = device;
         self.ports().set_device(&self.this, device);
     }
-    /// Landlock's `socket_bind` and `socket_connect` hooks, which only a TCP
-    /// socket meets.
-    fn landlock(&self, c: &Context<'_>, raw: &[u8], request: u64) -> Result<(), Errno> {
-        if self.datagram {
-            return Ok(());
+    /// What Landlock has to say to this socket's use of the address `raw`.
+    /// A UDP socket that connects to one takes a port too.
+    fn landlock(
+        &self,
+        c: &Context<'_>,
+        raw: &[u8],
+        what: crate::landlock::Names,
+    ) -> Result<(), Errno> {
+        let kind = (self.datagram, self.family == Family::V6);
+        crate::landlock::socket(c, kind, raw, what)?;
+        if what == crate::landlock::Names::Connect && !raw.starts_with(&[0, 0]) {
+            self.landlock_port(c)?;
         }
-        crate::landlock::socket(c, self.family == Family::V6, raw, request)
+        Ok(())
+    }
+    /// The same of the port a UDP socket without one takes as it connects or
+    /// sends.
+    fn landlock_port(&self, c: &Context<'_>) -> Result<(), Errno> {
+        if self.datagram && self.lock().bound.is_none() {
+            crate::landlock::any_udp_port(c)?;
+        }
+        Ok(())
+    }
+    /// The same of a send to the address `to`, if any, with `flags`: a TCP
+    /// socket's is a connect with `MSG_FASTOPEN`, and else nothing to it.
+    pub(crate) fn landlock_send(
+        &self,
+        c: &Context<'_>,
+        to: Option<&[u8]>,
+        flags: u64,
+    ) -> Result<(), Errno> {
+        const MSG_FASTOPEN: u64 = 0x2000_0000;
+        match to {
+            Some(to) if self.datagram => self.landlock(c, to, crate::landlock::Names::Send)?,
+            Some(to) if flags & MSG_FASTOPEN != 0 => {
+                self.landlock(c, to, crate::landlock::Names::Connect)?;
+            }
+            _ => {}
+        }
+        self.landlock_port(c)
     }
     /// `bind` of a TCP or UDP socket, with Linux's checks in its order
     /// (`__inet_bind`, `__inet6_bind`). The guest's own addresses are the
@@ -7912,15 +7953,17 @@ fn parse_address(family: Family, raw: &[u8]) -> Result<Option<SocketAddr>, Errno
 /// The address `raw` that a send of `len` bytes names, if any, as the
 /// protocol checks it: TCP passes over it, and UDP sends to no port 0. UDP
 /// binds a port first, which stays though the send then fails
-/// (`inet_send_prepare`). An IPv4
+/// (`inet_send_prepare`), once Landlock allows the send. An IPv4
 /// socket takes `AF_UNSPEC` as its own family, for old programs. An IPv6
 /// one takes an IPv4 address, unless `IPV6_V6ONLY`, and `AF_UNSPEC` as no
 /// address.
 fn destination(
+    c: &Context<'_>,
     socket: &InetSocket,
     raw: Option<&[u8]>,
     (len, flags): (usize, u64),
 ) -> Result<Option<SocketAddr>, Errno> {
+    socket.landlock_send(c, raw, flags)?;
     if !socket.datagram {
         return Ok(None);
     }
@@ -8085,7 +8128,7 @@ pub(crate) fn dispatch(
         // bind, to the guest's own addresses
         49 => {
             let raw = read_raw(c, a[1], a[2])?;
-            socket.landlock(c, &raw, crate::landlock::BIND_TCP)?;
+            socket.landlock(c, &raw, crate::landlock::Names::Bind)?;
             let may_serve = c
                 .process
                 .credentials
@@ -8115,7 +8158,7 @@ pub(crate) fn dispatch(
             } else {
                 None
             };
-            let to = destination(socket, name.as_deref(), (len, a[3]))?;
+            let to = destination(c, socket, name.as_deref(), (len, a[3]))?;
             let mut bytes = vec![0; len];
             c.mem
                 .read(GuestAddr(a[1]), &mut bytes)
@@ -8163,7 +8206,7 @@ pub(crate) fn dispatch(
                 .read(GuestAddr(header.control), &mut control)
                 .map_err(|_| Errno::EFAULT)?;
             let len = header.iov.iter().map(|&(_, len)| len).sum();
-            let to = destination(socket, name.as_deref(), (len, a[2]))?;
+            let to = destination(c, socket, name.as_deref(), (len, a[2]))?;
             let mut bytes = Vec::new();
             header.memory().gather(c, &mut bytes)?;
             // One that more may be added to is copied, as `__ip_append_data`
@@ -8367,7 +8410,7 @@ pub(crate) fn connect_raw(
     raw: &[u8],
     nowait: bool,
 ) -> Result<u64, Errno> {
-    socket.landlock(c, raw, crate::landlock::CONNECT_TCP)?;
+    socket.landlock(c, raw, crate::landlock::Names::Connect)?;
     if !socket.datagram {
         return socket.connect(c, parse_address(socket.family, raw)?, nowait);
     }

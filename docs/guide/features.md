@@ -8759,7 +8759,8 @@ kernel.
   real user ID of its thread that exited, which needs the same permission of
   that thread over the thread that set the signal. For a receiver of another
   user namespace, the `si_uid` of `kill` is the sender's ID as the receiver's
-  namespace shows it, as in Linux master. That of `tkill`, `tgkill` and
+  namespace shows it, as in Linux master, also before the sender's `uid_map`
+  is written. That of `tkill`, `tgkill` and
   `pidfd_send_signal` is the ID the sender's namespace shows, read in that
   namespace again, as Linux's `send_signal_locked` does: a sender whose own ID
   its namespace does not map yet (before its `uid_map`) gives the overflow ID.

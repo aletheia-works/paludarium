@@ -58,6 +58,7 @@ mod diag;
 pub(crate) mod extack;
 mod generic;
 mod inet_diag;
+mod link_groups;
 mod nsid;
 mod veth;
 pub(crate) use veth::{ioctl_flags as veth_ioctl_flags, peers_gone, set_up as veth_set_up};
@@ -244,6 +245,7 @@ const RTM_MAX: u16 = 123;
 const AF_INET: u8 = 2;
 const AF_BRIDGE: u8 = 7;
 const AF_INET6: u8 = 10;
+const AF_PACKET: u8 = 17;
 const IFLA_ADDRESS: u16 = 1;
 const IFLA_BROADCAST: u16 = 2;
 const IFLA_IFNAME: u16 = 3;
@@ -1244,6 +1246,9 @@ impl NetlinkSocket {
                     &mut answer,
                     &target,
                 ),
+                (RTM_GETMULTICAST, AF_PACKET) => {
+                    link_groups::dump(network, payload, (seq, port), &mut answer, &target)
+                }
                 // `inet6_dump_ifacaddr`, IPv6's alone.
                 (RTM_GETANYCAST, AF_INET6) => anycast_dump(
                     network,

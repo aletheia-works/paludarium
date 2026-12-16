@@ -4915,6 +4915,14 @@ kernel.
     IPv4 settings and before its IPv6 ones; an address's solicited-node
     group as the request that adds or removes the address is done, which
     Linux joins by its work shortly after.
+    One of `AF_PACKET`, of Linux master (v7.0 has none), as `dev_mc_dump`,
+    gives the link-layer addresses that `/proc/net/dev_mcast` lists, each
+    device's by index, in the order they came: the link's scope, the
+    address (`IFA_MULTICAST`), its users (`IFA_MC_USERS`) and no flag
+    (`IFA_FLAGS`), a named namespace's with its ID first. Its request is
+    checked in full on any socket, strict or not: `EINVAL` for a short
+    header, for a prefix length, flags or a scope, and for an attribute
+    but `IFA_TARGET_NETNSID`; `ENODEV` for a device there is not.
   - **Notifications:** a socket is a member of the groups `bind` names
     (they replace its first 32) and those `NETLINK_ADD_MEMBERSHIP` adds,
     of `RTNLGRP_*` 1 to 39 (`EINVAL` for 0 or one past them; the

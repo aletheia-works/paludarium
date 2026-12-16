@@ -232,8 +232,9 @@ paludarium は、まだ若いプロジェクトです。次のことは、今は
   UDP-Lite は Linux master と同じくありません。`IPPROTO_UDPLITE` のソケットは `EPROTONOSUPPORT` で、
   `/proc/net/udplite` も、`sockstat`、`sockstat6`、`snmp`、`snmp6` のその行もありませんが、Linux v7.0 には
   どれもあります。差分テストは 7.0 で動くのでそれらの行を除き、単体テストで確かめます。`SIOCADDMULTI` と `SIOCDELMULTI` には対応していないので、`dev_mcast` にあるのは
-  デバイスのグループが対応づくアドレスだけで、グローバルなものはありません。Linux master にある、
-  そのアドレスの `RTM_GETMULTICAST` のダンプ（`AF_PACKET`）にも対応していません。ネットワークのないセッションのファイルには、
+  デバイスのグループが対応づくアドレスだけで、グローバルなものはありません。
+  そのアドレスの `RTM_GETMULTICAST` のダンプ（`AF_PACKET`）も同じです。このダンプは Linux master にあり、
+  v7.0 にはありません（`EOPNOTSUPP`）。ネットワークのないセッションのファイルには、
   デバイスもインターネットのソケットもありません。ソケットのカーネル内のアドレスは 0、参照の数は
   種類ごとに同じ値、まだ届いていないデータグラムとメッセージが占めるメモリは 0 で、TCP の接続の
   `pingpong` を含む `quick` も 0 です。確認応答を待つ間のタイマーは示しません。`netlink` には、ポートが 0 である
@@ -1740,8 +1741,7 @@ paludarium は、まだ若いプロジェクトです。次のことは、今は
   ソケット（`AF_PACKET`）もないので、ゲストからは見えないものです。経路の検索は
   エニーキャストのアドレスの経路（`RTN_ANYCAST`）を飛ばしますが、Linux は見つけます。その
   アドレスの検索（`RTM_GETROUTE`）はその接頭辞の経路を返し、そこへのパケットはその経路の
-  とおりに出ていきますが、Linux は受け取ります。Linux の master のリンク層のグループ
-  （`AF_PACKET`、`dev_mc_dump`）の `RTM_GETMULTICAST` は `EOPNOTSUPP` です。
+  とおりに出ていきますが、Linux は受け取ります。
   組を通る接続は、端が
   落ちても、消えても、移っても、使っていたアドレスや経路が消えても続きます。Linux では
   パケットが止まります。ARP にも近隣探索にも誰も答えないアドレスへの接続は、connect

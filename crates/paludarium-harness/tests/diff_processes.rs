@@ -779,6 +779,9 @@ mod linux {
         keys_sysctl => ("keys-sysctl", "keys", root),
         // Sets up keyrings as root and becomes other users.
         keys_threads => ("keys-threads", "keys", root),
+        // Linux master's RTM_GETMULTICAST dump of AF_PACKET (ebff14be20c3); makes a
+        // network namespace with a veth pair (CAP_SYS_ADMIN, CAP_NET_ADMIN).
+        link_groups => ("link-groups", "link-groups", root, latest),
         // Makes network namespaces, and its checks depend on CAP_SYS_ADMIN.
         mapped_source => ("mapped-source", "mapped-source", root),
         // Makes IPC and network namespaces of its own, for the namespace's default limits, and

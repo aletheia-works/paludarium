@@ -287,8 +287,9 @@ still follow 7.0 and are moving to master
   them all; the differential tests, which run on 7.0, leave those lines out
   and unit tests check them. `SIOCADDMULTI` and `SIOCDELMULTI` are not supported, so
   `dev_mcast` has only the addresses the devices' groups map to, none of
-  them global; nor is the `RTM_GETMULTICAST` dump of those addresses
-  (`AF_PACKET`) that Linux master has. A session with no network has files of no device and no
+  them global, and so has the `RTM_GETMULTICAST` dump of them
+  (`AF_PACKET`), which Linux master has and v7.0 has not (`EOPNOTSUPP`).
+  A session with no network has files of no device and no
   Internet socket. Of a socket, its address in the kernel is 0, its
   references are the same for each of a kind, the memory its unsent
   datagrams and messages take is 0, and so is a TCP connection's `quick` with
@@ -2171,8 +2172,6 @@ still follow 7.0 and are moving to master
   (`RTN_ANYCAST`), where Linux's finds it: a lookup of one
   (`RTM_GETROUTE`) gives the route of its prefix, and a packet to one
   goes out as that route takes it, where Linux takes it in.
-  `RTM_GETMULTICAST` of Linux master's
-  link-layer groups (`AF_PACKET`, `dev_mc_dump`) is `EOPNOTSUPP`.
   A connection across a pair goes on after an end goes down, goes or moves,
   or the address or route it took goes, where Linux's packets stop. A connection to an address nobody answers ARP or neighbour discovery for fails
   3 seconds after each connect, where Linux's attempts made while the

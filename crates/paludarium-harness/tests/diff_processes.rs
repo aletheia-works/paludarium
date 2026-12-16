@@ -829,6 +829,8 @@ mod linux {
         multicast_groups6 => ("multicast-groups6", "multicast-groups6", root),
         // Makes network namespaces, and its checks depend on CAP_SYS_ADMIN.
         multicast_sources => ("multicast-sources", "multicast-sources", root),
+        // Makes namespaces and mounts, which need CAP_SYS_ADMIN.
+        namespace_files => ("namespace-files", "namespace-files", root),
         // Makes user namespaces, which Ubuntu leaves without capabilities for
         // a user that is not root.
         namespace_limits => ("namespace-limits", "namespace-limits", root),

@@ -1679,7 +1679,8 @@ kernel.
   a thread of it (`CLONE_VM`, `vfork`) stamps what it maps and unmaps as
   itself, and an exit or `exec` closes the VMAs only when no other process
   uses the space, as the last of them. `shmdt` takes every piece of the
-  attachment that `munmap` and the others left. A segment removed with `IPC_RMID` while attached keeps its ID, is
+  attachment that `munmap` and the others left, of a segment of an IPC
+  namespace the thread has left too. A segment removed with `IPC_RMID` while attached keeps its ID, is
   found by no key, and goes at its last detach. `SHM_LOCK` checks the owner
   and `RLIMIT_MEMLOCK` as Linux does.
   `SHM_HUGETLB` makes a segment of hugetlbfs, whose pool is empty (see
@@ -3421,6 +3422,14 @@ kernel.
   directory, so it shows what the kernel generates there, `..` at the
   mount's root leaves it, and a working directory there is the mount's
   place, which `getcwd` names (a missing name is `ENOENT` to `chdir` too).
+  A mount of a namespace's file (`/proc/<pid>/ns`, or a descriptor of one
+  through `/proc/self/fd`) is nsfs's, as `ip netns` and `unshare` make them
+  to keep a namespace: it keeps the namespace and shows it, whatever the
+  tasks it was found through do, and its root in mountinfo is the file's
+  name (`net:[...]`). Nobody, root neither, may write or change that file,
+  by the link in `ns` too (`EPERM`). A mount namespace's own file or an older one's takes
+  none (`EINVAL`, and `ELOOP` as `move_mount` attaches one), and a new mount
+  namespace takes no copy of a mount of one, as they would keep each other.
   In a proc file system `mount` made, at another place or on `/proc` of a
   namespace or of a root `pivot_root` took, each file and directory takes
   such a mount too, as container runtimes make them: `/dev/null` over a
@@ -3849,8 +3858,9 @@ kernel.
   opens it, before its first process too. That process, the first child of
   any thread whose children it numbers, is its init, numbered 1. A
   second `CLONE_NEWPID` while the children have a new one is `EINVAL`, and so
-  is a thread then, which would be numbered apart from its process; a
-  namespace more than Linux's 32 levels below the first is
+  is a thread then, which would be numbered apart from its process, and one
+  where the thread's own PID namespace is neither its user namespace's nor
+  one's above that; a namespace more than Linux's 32 levels below the first is
   `ENOSPC`. A process or thread has a number in its namespace and in each
   one that namespace is in, and a process sees the others as its namespace
   numbers them: a process outside it is 0, and a number it has not handed
@@ -6187,7 +6197,7 @@ kernel.
   below it. Where one of them has its limit already, `unshare`, `clone` and
   `clone3` are `ENOSPC` and leave every count as it was. A namespace stops
   counting when the last thing that keeps it goes: a task, a descriptor of its
-  `/proc/<pid>/ns` file, a namespace it owns or is the parent of, for a network namespace a socket, for an IPC namespace a mapping
+  `/proc/<pid>/ns` file, a mount of that file, a namespace it owns or is the parent of, for a network namespace a socket, for an IPC namespace a mapping
   of a shared memory segment, and for a PID or user namespace a task that has
   ended but is not yet waited for. The others go before the task's parent can
   learn that it ended. A mount tree that is attached nowhere, as `fsmount` and

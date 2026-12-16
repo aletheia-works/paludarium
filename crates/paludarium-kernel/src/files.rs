@@ -272,6 +272,7 @@ fn first_table(
         stat: crate::proc::directory_stat(),
         flags: flags(b"/proc"),
         shallow: true,
+        mount_namespace: None,
         instance: 0,
         kept: None,
         backing: None,
@@ -284,6 +285,7 @@ fn first_table(
         stat: crate::devices::directory_stat(),
         flags: flags(b"/dev"),
         shallow: true,
+        mount_namespace: None,
         instance: 0,
         kept: None,
         backing: Some(dev_names.clone()),
@@ -2560,6 +2562,35 @@ pub(crate) fn mount_directory(c: &Context<'_>, ptr: u64) -> Result<Option<Vec<u8
     }
     Ok(found)
 }
+/// The namespace whose file `d` holds.
+fn held_namespace(d: &Descriptor) -> Option<&Arc<crate::namespaces::Namespace>> {
+    let file = d
+        .file
+        .as_any()?
+        .downcast_ref::<crate::namespaces::NamespaceFile>()?;
+    Some(&file.namespace)
+}
+/// The namespace whose file is at the generated path `p`: the one a mount
+/// shows there, or with `follow` the one a task's link in `ns` leads to.
+fn namespace_at(
+    c: &Context<'_>,
+    p: &[u8],
+    follow: bool,
+) -> Result<Option<Arc<crate::namespaces::Namespace>>, Errno> {
+    if p.starts_with(crate::namespaces::MOUNTED) {
+        return Ok(c.group.namespaces(c.tid).mounted_at(p));
+    }
+    match task_path(c, p) {
+        Some(path) if follow && let crate::proc::TaskEntry::Namespace(entry) = path.entry => {
+            let task = tasks::find(c, &path)?;
+            tasks::check(c, &task, path.entry)?;
+            tasks::namespace(&task, entry)
+                .map(Some)
+                .ok_or(Errno::ENOENT)
+        }
+        _ => Ok(None),
+    }
+}
 /// What a bind mount, or `open_tree`'s copy, of the file the kernel
 /// generates at `raw` from `dir` shows, in `/dev` or `/proc`, its links
 /// followed (`/proc/self` to the caller's own directory), the last one with
@@ -2578,16 +2609,28 @@ pub(crate) fn generated_source(
     let (dir, raw) = match (raw.is_empty(), dir as i32 == -100) {
         (false, _) => (dir, raw),
         (true, true) => (here, b".".to_vec()),
-        (true, false) => (here, c.files.descriptor(dir)?.path),
+        (true, false) => {
+            let d = c.files.descriptor(dir)?;
+            if let Some(namespace) = held_namespace(&d) {
+                return Ok(namespace.mounted());
+            }
+            (here, d.path)
+        }
     };
     let follow = follow || raw.ends_with(b"/");
     let p = lookup(c, dir, raw, follow)?.0;
     let p = match followed(c, &p, follow)? {
         Some(Followed::Path { path, .. }) => path,
-        Some(Followed::File(_)) => return Err(Errno::EOPNOTSUPP),
+        Some(Followed::File(d)) => {
+            let namespace = held_namespace(&d).ok_or(Errno::EOPNOTSUPP)?;
+            return Ok(namespace.mounted());
+        }
         None => p,
     };
     let p = paludarium_vfs::normalize_path(&p)?;
+    if let Some(namespace) = namespace_at(c, &p, follow)? {
+        return Ok(namespace.mounted());
+    }
     if !follow
         && generated_stat(c, &p, false)?.is_some_and(|(stat, ..)| stat.mode & 0o170000 == 0o120000)
     {
@@ -2617,6 +2660,7 @@ pub(crate) fn generated_source(
         stat,
         flags,
         shallow: false,
+        mount_namespace: None,
         instance: view.as_ref().map_or(0, |view| view.device),
         kept: view.map(|view| view.kept_again()),
         // A bind of `/dev` shows the kernel's own names only, not the ones
@@ -2641,6 +2685,7 @@ pub(crate) fn proc_root(
         stat,
         flags,
         shallow: false,
+        mount_namespace: None,
         // The device and the instance the mount gives it.
         instance: 0,
         kept: Some(crate::proc_mounts::View::kept(pid)),
@@ -10603,6 +10648,12 @@ fn open_path(
             }
             crate::devices::Entry::Link(target) => return open_path(c, target, flags, mode),
         }
+    } else if let Some(namespace) = namespace_at(c, p, false)? {
+        // The namespace a mount shows here, whose file is no link.
+        if flags & 0o300 == 0o300 {
+            return Err(Errno::EEXIST);
+        }
+        Arc::new(opened_namespace(c, namespace, flags)?)
     } else if let Some(table) = crate::proc::mount_table(p) {
         // The zombie leader's directory, once the leader has ended, has no
         // `nsproxy`, whose mounts Linux's `mounts_open_common` refuses.
@@ -10662,7 +10713,7 @@ fn open_path(
             if flags & O_DIRECTORY != 0 {
                 return Err(Errno::ENOTDIR);
             }
-            let file = crate::namespaces::NamespaceFile::new(namespace, flags);
+            let file = opened_namespace(c, namespace, flags)?;
             return Ok((Arc::new(file), p.to_vec()));
         }
         if let (crate::proc::TaskEntry::NetFile(file), Some(stat)) = (path.entry, file_stat) {
@@ -12253,8 +12304,12 @@ fn named_target(h: &Holder, d: &Descriptor) -> Result<Vec<u8>, Errno> {
         return Ok(queue.link_target());
     }
     // A namespace file names its namespace, as its link in `ns` reads.
-    if let Some(file) = any.and_then(|v| v.downcast_ref::<crate::namespaces::NamespaceFile>()) {
-        return Ok(file.namespace.link());
+    // One opened on a mount of it has the mount's place.
+    if let Some(namespace) = held_namespace(d) {
+        return Ok(match &d.shown {
+            Some(place) if d.path.starts_with(crate::namespaces::MOUNTED) => place.clone(),
+            _ => namespace.link(),
+        });
     }
     // `anon_inode_getfd("inotify", ...)` names it without brackets.
     if any.is_some_and(|v| v.is::<crate::inotify::Instance>()) {
@@ -12761,6 +12816,14 @@ fn generated_stat_of_last(
     path: &[u8],
     follow: bool,
 ) -> Result<Option<(FileStat, u64, u32)>, Errno> {
+    if path == crate::namespaces::MOUNTED {
+        let device = crate::namespaces::DEVICE;
+        return Ok(Some((crate::proc::directory_stat(), device, BLOCK_SIZE)));
+    }
+    if let Some(namespace) = namespace_at(c, path, false)? {
+        let stat = crate::namespaces::file_stat(&namespace);
+        return Ok(Some((stat, crate::namespaces::DEVICE, BLOCK_SIZE)));
+    }
     // Under another process's directory or `task`: ENOENT for what is not
     // there, rather than whatever a mounted directory holds at the path.
     if let Some(task_path) = task_path(c, path) {
@@ -13014,6 +13077,21 @@ fn own_open_check(c: &Context<'_>, p: &[u8], flags: u32) -> Result<(), Errno> {
         return Ok(());
     }
     crate::permissions::permission(&c.process.credentials, &stat, open_mask(flags))
+}
+/// The file of `namespace` as an open with `flags` gives it, which its mode
+/// lets anyone read and nobody may write or truncate (`EPERM`).
+fn opened_namespace(
+    c: &Context<'_>,
+    namespace: Arc<crate::namespaces::Namespace>,
+    flags: u32,
+) -> Result<crate::namespaces::NamespaceFile, Errno> {
+    if flags & O_PATH == 0 {
+        let creds = &c.process.credentials;
+        let stat = crate::namespaces::file_stat(&namespace);
+        crate::permissions::permission(creds, &stat, open_mask(flags))?;
+        attributes::may_open(creds, &stat, flags)?;
+    }
+    Ok(crate::namespaces::NamespaceFile::new(namespace, flags))
 }
 /// What an open with `flags` asks of a file's mode: to read, to write, or
 /// both.

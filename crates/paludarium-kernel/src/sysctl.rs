@@ -149,8 +149,8 @@
 //! 0644, which whoever has `CAP_SYS_RESOURCE` in that user namespace may
 //! open to write and nobody else, root neither.
 //!
-//! Each of the other files is the opener's IPC namespace's ([`crate::mqueue::Limits`]),
-//! so a new namespace shows Linux's defaults again. A read gives the value
+//! Each file of `/proc/sys/fs/mqueue` is the opener's IPC namespace's
+//! ([`crate::mqueue::Limits`]), so a new namespace shows Linux's defaults again. A read gives the value
 //! and a newline from the start of the file, nothing from elsewhere; a
 //! write at the start sets it as Linux's `proc_dointvec_minmax` reads one
 //! `int` (spaces, an optional `-`, digits in base 10, or 16 after `0x` or 8

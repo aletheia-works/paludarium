@@ -12265,6 +12265,113 @@ mod namespace_counts {
         assert_eq!((a.made(Kind::Net), a.made(Kind::Ipc)), (1, 1));
     }
 
+    /// A mount of a namespace's file keeps it counted, shows it once the
+    /// task has left it, and lets it go as it is unmounted.
+    #[test]
+    fn a_mount_of_its_file_keeps_a_namespace_counted() {
+        let mut a = Task::first();
+        assert_eq!(a.unshare(CLONE_NEWUTS), 0);
+        let inode = |t: &mut Task, path: &str| {
+            let path = t.path(path);
+            assert_eq!(t.call(4, &[path, DATA + 0x400]), 0);
+            t.2.read_u64(GuestAddr(DATA + 0x408)).unwrap()
+        };
+        let first = inode(&mut a, "/proc/self/ns/uts");
+        let file = a.path("/at");
+        let fd = a.call(2, &[file, 0o101, 0o600]);
+        assert_eq!(a.call(3, &[fd]), 0);
+        a.2.write(GuestAddr(DATA), b"/at\0/proc/self/ns/uts\0")
+            .unwrap();
+        assert_eq!(a.call(165, &[DATA + 4, DATA, 0, 0x1000]), 0);
+        assert_eq!(a.unshare(CLONE_NEWUTS), 0);
+        assert_eq!(a.made(Kind::Uts), 2);
+        assert_eq!(inode(&mut a, "/at"), first);
+        assert_ne!(inode(&mut a, "/proc/self/ns/uts"), first);
+        let at = a.path("/at");
+        assert_eq!(a.call(166, &[at, 0]), 0);
+        assert_eq!(a.made(Kind::Uts), 1);
+    }
+
+    /// Root neither writes a namespace's file nor changes it: open, access,
+    /// truncate, chmod and chown by its link.
+    #[test]
+    fn nobody_writes_a_namespace_s_file() {
+        let mut a = Task::first();
+        for (nr, args) in [
+            (2, [1, 0]),
+            (2, [0o1000, 0]),
+            (21, [2, 0]),
+            (76, [0, 0]),
+            (90, [0o600, 0]),
+            (92, [1, 1]),
+        ] {
+            let link = a.path("/proc/self/ns/uts");
+            let got = a.call(nr, &[link, args[0], args[1]]);
+            assert_eq!(got, e(Errno::EPERM), "{nr} {args:?}");
+        }
+        let link = a.path("/proc/self/ns/uts");
+        assert_eq!(a.call(21, &[link, 4]), 0);
+    }
+
+    /// `shmdt` finds a segment whose IPC namespace the task has left, and
+    /// one whose namespace only the mapping keeps.
+    #[test]
+    fn shmdt_takes_a_segment_of_a_namespace_left() {
+        let mut a = Task::first();
+        assert_eq!(a.unshare(CLONE_NEWIPC), 0);
+        let id = a.call(29, &[0, 4096, 0o1600]);
+        let at = a.call(30, &[id, 0, 0]);
+        assert_eq!(at % 4096, 0, "{}", at as i64);
+        assert_eq!(a.unshare(CLONE_NEWIPC), 0);
+        assert_eq!(a.made(Kind::Ipc), 2);
+        assert_eq!(a.call(67, &[at]), 0);
+        assert_eq!(a.made(Kind::Ipc), 1);
+        assert_eq!(a.call(67, &[at]), e(Errno::EINVAL));
+    }
+
+    /// `open_tree` copies a mount of a mount namespace's file but with
+    /// `OPEN_TREE_DROP_MNTNS_MOUNTS`, and a new namespace takes none.
+    #[test]
+    fn a_mount_of_a_mount_namespace_s_file_is_left_out_of_new_namespaces() {
+        let mut a = Task::first();
+        for dir in ["/on", "/to"] {
+            let dir = a.path(dir);
+            assert_eq!(a.call(83, &[dir, 0o755]), 0);
+        }
+        a.2.write(GuestAddr(DATA), b"/on\0tmpfs\0").unwrap();
+        assert_eq!(a.call(165, &[DATA + 4, DATA, DATA + 4, 0]), 0);
+        let file = a.path("/on/ns");
+        let fd = a.call(2, &[file, 0o101, 0o600]);
+        assert_eq!(a.call(3, &[fd]), 0);
+        let mut newer = a.clone(CLONE_NEWNS);
+        let link = format!("/on/ns\0/proc/{}/ns/mnt\0", newer.1.tid);
+        a.2.write(GuestAddr(DATA), link.as_bytes()).unwrap();
+        assert_eq!(a.call(165, &[DATA + 7, DATA, 0, 0x1000]), 0);
+        newer.exit();
+        let shown = |t: &mut Task, path: &str| {
+            let path = t.path(path);
+            assert_eq!(t.call(4, &[path, DATA + 0x400]), 0);
+            // Its mode: a namespace's file is read-only.
+            t.2.read_u64(GuestAddr(DATA + 0x418)).unwrap() as u32 & 0o777 == 0o444
+        };
+        assert!(shown(&mut a, "/on/ns"));
+        // open_tree's AT_RECURSIVE | OPEN_TREE_CLONE, and with the flag.
+        let here = -100i64 as u64;
+        for (flags, kept) in [(0x8001, true), (0x8005, false)] {
+            let on = a.path("/on");
+            let tree = a.call(428, &[here, on, flags]);
+            assert!(tree < 1024, "{}", tree as i64);
+            a.2.write(GuestAddr(DATA), b"\0/to\0").unwrap();
+            assert_eq!(a.call(429, &[tree, DATA, here, DATA + 1, 4]), 0);
+            assert_eq!(shown(&mut a, "/to/ns"), kept, "{flags:#x}");
+            let to = a.path("/to");
+            assert_eq!(a.call(166, &[to, 2]), 0);
+        }
+        let mut b = a.clone(CLONE_NEWNS);
+        assert!(!shown(&mut b, "/on/ns"));
+        assert!(shown(&mut a, "/on/ns"));
+    }
+
     /// A detached mount tree counts as a mount namespace until its
     /// descriptor closes or it is attached, and a namespace that
     /// `OPEN_TREE_NAMESPACE` makes until its descriptor closes. At the limit

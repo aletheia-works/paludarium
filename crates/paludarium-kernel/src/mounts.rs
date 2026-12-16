@@ -470,12 +470,13 @@ fn open_tree(c: &mut Context<'_>, dfd: u64, ptr: u64, flags: u64) -> Result<u64,
         return crate::files::open_at(c, dir, raw, O_PATH | nofollow | cloexec, 0, 0);
     }
     let recurse = flags & AT_RECURSIVE != 0;
+    let drops = flags & OPEN_TREE_DROP_MNTNS_MOUNTS != 0;
     let (point, pin) = match found {
         Some(found) => {
             let admit = || Ok(count_detached(c)? as Arc<dyn std::any::Any + Send + Sync>);
             c.files
                 .namespaced()
-                .clone_tree(&found, follow, recurse, admit)?
+                .clone_tree(&found, follow, (recurse, drops), admit)?
         }
         None => {
             let generated = crate::files::generated_source(c, dfd, raw, follow)?;
@@ -837,6 +838,11 @@ fn bind(
     let source = source.filter(|s| !s.is_empty()).ok_or(Errno::EINVAL)?;
     let Some(found) = crate::files::mount_path(c, source.clone(), true)? else {
         let generated = crate::files::generated_source(c, AT_FDCWD, source, true)?;
+        // A mount namespace would keep itself, or one that keeps it, through
+        // a mount of the file of one no newer than it.
+        if generated.mount_namespace.is_some_and(|of| of <= ns.id()) {
+            return Err(Errno::EINVAL);
+        }
         lock_mount(refused)?;
         if !check_mnt(c, ns) {
             return Err(Errno::EINVAL);

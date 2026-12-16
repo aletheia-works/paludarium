@@ -1705,9 +1705,7 @@ still follow 7.0 and are moving to master
     (`smaps`' `Referenced`), as there are no LRU lists here, where Linux
     counts the pages on its active lists, which it moves pages between as it
     ages them.
-  - `shmdt` finds the attachments of the segments of the thread's IPC
-    namespace only, where Linux detaches one made before `setns` or
-    `unshare` moved the thread to another. An `mprotect`, `mlock`,
+  - An `mprotect`, `mlock`,
     `madvise`, `mseal` or `userfaultfd` registration that gives part of an
     attachment back the flags of the piece next to it makes a piece of its
     own, which counts as an attachment, where recent Linux moves the
@@ -2105,10 +2103,7 @@ still follow 7.0 and are moving to master
   the 4 GiB `sysinfo` reports, not the host's memory. A network, PID or user
   namespace stops counting as soon as nothing keeps it, where Linux may take
   a moment more; a file opened with the credentials of a user namespace does
-  not keep that namespace counted, as it does on Linux. A bind mount of a
-  `/proc/<pid>/ns` file shows the namespace that task is in at the time, and
-  keeps none, where Linux's stays on the namespace it was made of and keeps
-  it. The `/proc` files
+  not keep that namespace counted, as it does on Linux. The `/proc` files
   of a process that is not dumpable belong to root of the first namespace,
   where Linux gives them to root of the process's own when it maps one. A network
   namespace has no interface but its loopback and the veth ends requests

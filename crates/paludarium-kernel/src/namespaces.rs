@@ -425,6 +425,38 @@ impl Namespace {
     pub(crate) fn owner_shared(&self) -> Arc<Namespace> {
         Arc::clone(self.owner.as_ref().unwrap_or(crate::users::first()))
     }
+    /// Whether it, a user namespace, is `other` or nested in it.
+    fn is_user_within(&self, other: &Namespace) -> bool {
+        let mut at = self;
+        loop {
+            if at.id() == other.id() {
+                return true;
+            }
+            match at.users.parent() {
+                Some(parent) => at = parent,
+                None => return false,
+            }
+        }
+    }
+    /// What a bind mount of its file shows: the namespace itself, which the
+    /// mount keeps, whatever task the file was found through.
+    pub(crate) fn mounted(self: &Arc<Self>) -> paludarium_vfs::GeneratedSource {
+        paludarium_vfs::GeneratedSource {
+            kind: "nsfs",
+            device: DEVICE,
+            base: MOUNTED.to_vec(),
+            path: [&b"/"[..], &self.link()].concat(),
+            stat: file_stat(self),
+            flags: 0,
+            shallow: false,
+            mount_namespace: (self.kind == Kind::Mnt).then(|| self.id()),
+            instance: 0,
+            kept: Some(paludarium_vfs::Kept(
+                Arc::clone(self) as Arc<dyn std::any::Any + Send + Sync>
+            )),
+            backing: None,
+        }
+    }
     /// What its link in `/proc/<pid>/ns` reads, as Linux's `ns_get_name`.
     pub(crate) fn link(&self) -> Vec<u8> {
         format!("{}:[{}]", self.kind.name(), self.inode).into_bytes()
@@ -956,6 +988,12 @@ impl Namespaces {
         all.sort_by_key(|ns| ns.id());
         all
     }
+    /// The namespace a mount shows at `path`, where the kernel finds it
+    /// ([`MOUNTED`]).
+    pub(crate) fn mounted_at(&self, path: &[u8]) -> Option<Arc<Namespace>> {
+        let link = path.strip_prefix(MOUNTED)?.strip_prefix(b"/")?;
+        self.all().into_iter().find(|ns| ns.link() == link)
+    }
     /// The mount namespaces there are that have their mounts.
     pub(crate) fn mount_namespaces(&self) -> Vec<Arc<Namespace>> {
         let mut all = self.all();
@@ -992,8 +1030,9 @@ impl Namespaces {
     /// a new UTS namespace starts with a copy of the names, and new time and
     /// PID namespaces are the ones children take, made from the ones they
     /// took before. A new PID namespace is `EINVAL` while the children
-    /// already take another than the thread's own, and `ENOSPC` beyond
-    /// [`MAX_PID_LEVEL`]. The new ones are `owner`'s, the user namespace of
+    /// already take another than the thread's own, or where the thread's is
+    /// not of `owner` or a user namespace above it, as after `setns` into
+    /// another user namespace, and `ENOSPC` beyond [`MAX_PID_LEVEL`]. The new ones are `owner`'s, the user namespace of
     /// the thread that makes them, and count for `maker`, its effective
     /// user, which may be at its limit of any (`ENOSPC`). The first refusal
     /// in Linux's order of the kinds is the one told, and lets go of those
@@ -1022,6 +1061,9 @@ impl Namespaces {
                 return Err(Errno::EINVAL);
             }
             // The level Linux gives the new one, the first being 0.
+            if !owner.is_user_within(self.pid.owner()) {
+                return Err(Errno::EINVAL);
+            }
             if self.pid.pids.depth + 1 > MAX_PID_LEVEL {
                 return Err(Errno(28)); // ENOSPC
             }
@@ -1110,6 +1152,9 @@ impl NamespaceFile {
 }
 /// The device of namespace files, as Linux's nsfs has its own.
 pub(crate) const DEVICE: u64 = crate::files::Internal::Nsfs.device();
+/// Where the kernel finds the file of a namespace a bind mount shows, by
+/// what its link reads: a name no path a program gives can have.
+pub(crate) const MOUNTED: &[u8] = b"/proc/\0ns";
 /// The `stat` of a namespace file: a 0444 regular file of no size, whose
 /// inode is the namespace's number.
 pub(crate) fn file_stat(namespace: &Namespace) -> FileStat {
@@ -1117,6 +1162,7 @@ pub(crate) fn file_stat(namespace: &Namespace) -> FileStat {
         mode: 0o100_444,
         links: 1,
         inode: u64::from(namespace.inode),
+        attributes: crate::files::attributes::FS_IMMUTABLE_FL,
         ..FileStat::default()
     }
 }

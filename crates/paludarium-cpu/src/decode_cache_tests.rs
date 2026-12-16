@@ -1,9 +1,15 @@
 //! How a [`DecodeCache`] keeps blocks and grows.
 use super::*;
 
-/// Two addresses in the same slot at every size up to [`MAX_ENTRIES`].
+/// Three addresses in the same slot at every size up to [`MAX_ENTRIES`]: one
+/// more than that slot and the one beside it hold.
 const FIRST: u64 = 0;
 const SECOND: u64 = 1 << 40;
+const THIRD: u64 = 1 << 41;
+/// The `i`th address of the three in turn, so that each finds the other two.
+fn turn(i: u64) -> u64 {
+    [FIRST, SECOND, THIRD][(i % 3) as usize]
+}
 
 fn nop(rip: u64) -> Instruction {
     paludarium_decoder::decode(&[0x90], GuestAddr(rip)).unwrap()
@@ -15,14 +21,14 @@ fn lone(code: &mut Code, rip: u64) -> Result<(), ExitReason> {
     Ok(())
 }
 
-/// Decodes that each find the other address in their slot, until they
-/// make up a window. The first after the room for instructions is emptied
-/// finds an empty slot instead.
+/// Decodes that each find the other two addresses in their slots, until
+/// they make up a window. The first two after the room for instructions is
+/// emptied find an empty slot instead.
 fn collide(cache: &mut DecodeCache) {
     let start = cache.growth.window_start;
     let mut i = 0;
     while cache.growth.window_start == start {
-        let rip = if i % 2 == 0 { FIRST } else { SECOND };
+        let rip = turn(i);
         cache.put(rip, 1, nop(rip));
         i += 1;
     }
@@ -32,10 +38,12 @@ fn collide(cache: &mut DecodeCache) {
 fn the_addresses_share_a_slot_at_every_size() {
     let mut mask = INITIAL_ENTRIES as u64 - 1;
     while mask < MAX_ENTRIES as u64 {
-        assert_eq!(
-            DecodeCache::slot_in(mask, FIRST),
-            DecodeCache::slot_in(mask, SECOND)
-        );
+        for other in [SECOND, THIRD] {
+            assert_eq!(
+                DecodeCache::slot_in(mask, FIRST),
+                DecodeCache::slot_in(mask, other)
+            );
+        }
         mask = mask * 2 + 1;
     }
 }
@@ -56,17 +64,95 @@ fn frequent_collisions_double_the_cache_and_keep_its_entries() {
     assert_eq!(cache.mask, INITIAL_ENTRIES as u64 * 2 - 1);
     let found = |rip| cache.get_with_hint(rip, 1).map(|(_, i, _)| i);
     assert_eq!(found(other), Some(nop(other)));
-    assert_eq!(found(FIRST), Some(nop(FIRST)));
+    let of_three = [FIRST, SECOND, THIRD].map(|rip| found(rip) == Some(nop(rip)));
+    assert_eq!(of_three.iter().filter(|&&kept| kept).count(), 2);
+}
+
+#[test]
+fn two_blocks_of_one_slot_both_stay() {
+    let mut cache = DecodeCache::new();
+    let decodes = std::cell::Cell::new(0);
+    let mut look = |rip, generation| {
+        let block = cache.block(rip, generation, |code| {
+            decodes.set(decodes.get() + 1);
+            lone(code, rip)
+        });
+        let instructions = cache.code.instructions[block.unwrap()].to_vec();
+        assert_eq!(instructions, vec![nop(rip)]);
+        // Where the JIT and the growing of blocks look for it.
+        let slot = cache.slots[cache.slot(rip)];
+        assert!(slot.holds(rip, generation));
+        decodes.get()
+    };
+    for _ in 0..3 {
+        assert!(look(FIRST, 1) <= 2);
+        assert_eq!(look(SECOND, 1), 2);
+    }
+    // The one used longer ago makes room for a third.
+    assert_eq!(look(THIRD, 1), 3);
+    assert_eq!(look(SECOND, 1), 3);
+    assert_eq!(look(FIRST, 1), 4);
+    // A block of another generation is never found, in either slot.
+    assert_eq!(look(SECOND, 2), 5);
+    assert_eq!(look(FIRST, 2), 6);
+    assert_eq!(look(SECOND, 2), 6);
+}
+
+#[test]
+fn a_block_keeps_its_compiled_code_when_it_changes_slots() {
+    let mut cache = DecodeCache::new();
+    let code: std::sync::Arc<dyn compile::CompiledBlock> = std::sync::Arc::new(Stub);
+    cache.compiled = vec![code];
+    cache.put(FIRST, 1, nop(FIRST));
+    let slot = cache.slot(FIRST);
+    cache.slots[slot].compiled = 1;
+    cache.put(SECOND, 1, nop(SECOND));
+    assert_eq!(cache.slots[slot].compiled, 0);
+    assert!(cache.block(FIRST, 1, |code| lone(code, FIRST)).is_ok());
+    assert_eq!(cache.slots[slot].compiled, 1);
+    assert_eq!(cache.slots[slot ^ 1].compiled, 0);
+}
+
+#[test]
+fn growing_keeps_both_blocks_of_every_slot() {
+    if MAX_ENTRIES == INITIAL_ENTRIES {
+        return;
+    }
+    let mut cache = DecodeCache::new();
+    // Blocks of the same and of neighbouring slots, which part or stay
+    // together when the cache doubles.
+    let size = INITIAL_ENTRIES as u64;
+    let rips: Vec<u64> = (0..100)
+        .step_by(2)
+        .flat_map(|rip| {
+            [
+                rip,
+                if rip % 4 == 0 {
+                    rip + size
+                } else {
+                    rip + SECOND
+                },
+            ]
+        })
+        .collect();
+    for &rip in &rips {
+        cache.put(rip, 1, nop(rip));
+    }
+    cache.grow();
+    for &rip in &rips {
+        let found = cache.get_with_hint(rip, 1).map(|(_, i, _)| i);
+        assert_eq!(found, Some(nop(rip)), "{rip:#x}");
+    }
 }
 
 #[test]
 fn rare_collisions_leave_the_cache_as_it_is() {
     let mut cache = DecodeCache::new();
-    for i in 0..=Growth::window(INITIAL_ENTRIES) {
+    for i in 0..=Growth::window(INITIAL_ENTRIES) + 2 {
         for _ in 0..GROWTH_RATIO {
             cache.lookup();
         }
-        let rip = if i % 2 == 0 { FIRST } else { SECOND };
+        let rip = turn(i);
         cache.put(rip, 1, nop(rip));
     }
     cache.lookup();
@@ -125,11 +211,11 @@ fn the_interpreter_grows_the_cache_it_misses() {
     }
     let mut cache = DecodeCache::new();
     let decodes = std::cell::Cell::new(0);
-    // Each lookup finds the other address in its slot, until they make up
-    // a window, and one more grows the cache.
+    // Each lookup but the first two takes the place of one of the other two
+    // addresses, until they make up a window, and one more grows the cache.
     let mut lookups = 0;
     while cache.slots.len() == INITIAL_ENTRIES {
-        let rip = if lookups % 2 == 0 { FIRST } else { SECOND };
+        let rip = turn(lookups);
         lookups += 1;
         let block = cache.block(rip, 1, |code| {
             decodes.set(decodes.get() + 1);

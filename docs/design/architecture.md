@@ -63,7 +63,10 @@ branch does not end a block. The interpreter looks up a block only when the
 next instruction is not the next one of the current block: after a branch, a
 system call or a fault, at the end of the block, or when the code generation
 has moved on. Falling through from one instruction to the next needs no
-lookup. With the WebAssembly JIT the loop walks the blocks in the same way,
+lookup. Two blocks whose addresses share a slot of the cache both stay: the one
+used last is in that slot and the other in the slot beside it, where a lookup
+looks second, and they change places when that one is found. With the
+WebAssembly JIT the loop walks the blocks in the same way,
 and offers each instruction to the JIT before running it, unless the JIT has
 turned that instruction down while its block has been cached.
 

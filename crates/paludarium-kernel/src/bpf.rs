@@ -119,15 +119,10 @@ pub(crate) mod flag {
     pub const RDONLY_PROG: u32 = 1 << 7;
     pub const WRONLY_PROG: u32 = 1 << 8;
     pub const MMAPABLE: u32 = 1 << 10;
-    pub const PRESERVE_ELEMS: u32 = 1 << 11;
     pub const INNER_MAP: u32 = 1 << 12;
     pub const TOKEN_FD: u32 = 1 << 16;
     pub const ACCESS: u32 = RDONLY | RDONLY_PROG | WRONLY | WRONLY_PROG;
-    pub const ARRAY: u32 = NUMA_NODE | MMAPABLE | ACCESS | PRESERVE_ELEMS | INNER_MAP;
-    pub const HASH: u32 = NO_PREALLOC | NO_COMMON_LRU | NUMA_NODE | ACCESS | ZERO_SEED;
-    pub const QUEUE_STACK: u32 = NUMA_NODE | ACCESS;
-    pub const BLOOM: u32 = NUMA_NODE | ZERO_SEED | ACCESS;
-    pub const LPM: u32 = NO_PREALLOC | NUMA_NODE | ACCESS;
+    pub const HASH: u32 = NO_PREALLOC | NUMA_NODE | ACCESS | ZERO_SEED;
 }
 
 /// The element flags: `BPF_ANY`, `BPF_NOEXIST`, `BPF_EXIST`, `BPF_F_LOCK`,
@@ -701,10 +696,18 @@ pub(crate) fn name(field: &[u8]) -> Result<[u8; 16], Errno> {
 /// What a descriptor that must be one kind of BPF object is, for one that
 /// is not: `EBADF` for no descriptor, `EINVAL` for another file
 /// (`bpf_token_get_from_fd`, `btf_get_by_fd`).
-fn not_an_object(c: &Context<'_>, fd: u32) -> Errno {
+pub(crate) fn not_an_object(c: &Context<'_>, fd: u32) -> Errno {
     match c.files.descriptor(u64::from(fd)) {
         Ok(_) => Errno::EINVAL,
         Err(e) => e,
+    }
+}
+
+/// The error of the first of `faults` that there is.
+pub(crate) fn first(faults: &[(bool, Errno)]) -> Result<(), Errno> {
+    match faults.iter().find(|(there, _)| *there) {
+        Some((_, errno)) => Err(*errno),
+        None => Ok(()),
     }
 }
 
@@ -719,14 +722,6 @@ struct Wanted {
     flags: u32,
     extra: u64,
     node: i32,
-}
-
-impl Wanted {
-    /// Whether programs are kept to one way of access at most.
-    fn one_program_access(&self) -> bool {
-        let both = flag::RDONLY_PROG | flag::WRONLY_PROG;
-        self.flags & both != both
-    }
 }
 
 /// `BPF_MAP_CREATE`: says what is wrong with the attributes in `log`, whose
@@ -813,7 +808,8 @@ fn build(c: &mut Context<'_>, attr: &[u8]) -> Result<Map, Refusal> {
         extra: word(attr, 64),
         node: node_of(attr),
     };
-    fits_type(c, wanted)?;
+    let limits = Limits::of(wanted.kind).ok_or(Errno::EINVAL)?;
+    wanted.fits(c, &limits)?;
     // A map offloaded to a device needs one that takes it: none does.
     if half(attr, 44) != 0 {
         return Err(Errno::EINVAL.into());
@@ -823,7 +819,7 @@ fn build(c: &mut Context<'_>, attr: &[u8]) -> Result<Map, Refusal> {
         let errno = not_an_object(c, half(attr, 76));
         return Err(Refusal::new(errno, "Invalid map_token_fd.\n"));
     }
-    let mut map = empty(c, wanted, half(attr, 20))?;
+    let mut map = empty(c, wanted, &limits, half(attr, 20))?;
     // What the map is called and who may use it, once there is room for it.
     map.name = name(&attr[28..44]).map_err(|errno| Refusal::new(errno, "Invalid map_name.\n"))?;
     if attr[52..64].iter().any(|&b| b != 0) {
@@ -848,112 +844,131 @@ fn build(c: &mut Context<'_>, attr: &[u8]) -> Result<Map, Refusal> {
 
 const BAD_HASH_SIZE: &str = "Invalid excl_prog_hash_size.\n";
 
-/// Whether the map's type takes such sizes and flags.
-fn fits_type(c: &Context<'_>, wanted: Wanted) -> Result<(), Errno> {
-    let Wanted {
-        kind,
-        key_size,
-        value_size,
-        max_entries,
-        flags,
-        node,
-        ..
-    } = wanted;
-    // The map type's `map_alloc_check`.
-    match kind {
-        TYPE_ARRAY | TYPE_ARRAY_OF_MAPS => {
-            // fd_array_map_alloc_check: a value is a descriptor, and a
-            // program reads or writes it either way.
-            if kind == TYPE_ARRAY_OF_MAPS
-                && (value_size != 4 || flags & (flag::RDONLY_PROG | flag::WRONLY_PROG) != 0)
-            {
-                return Err(Errno::EINVAL);
-            }
-            if max_entries == 0
-                || key_size != 4
-                || value_size == 0
-                || flags & !flag::ARRAY != 0
-                || !wanted.one_program_access()
-            {
-                return Err(Errno::EINVAL);
-            }
-            // Only an array is mapped or made an inner map's template.
-            if kind != TYPE_ARRAY && flags & (flag::MMAPABLE | flag::INNER_MAP) != 0 {
-                return Err(Errno::EINVAL);
-            }
-            if flags & flag::PRESERVE_ELEMS != 0 {
-                return Err(Errno::EINVAL);
-            }
-            if value_size > i32::MAX as u32 {
-                return Err(E2BIG);
-            }
-        }
-        TYPE_HASH | TYPE_LRU_HASH | TYPE_HASH_OF_MAPS => {
-            // fd_htab_map_alloc_check: a value is a descriptor.
-            if kind == TYPE_HASH_OF_MAPS && value_size != 4 {
-                return Err(Errno::EINVAL);
-            }
-            let lru = kind == TYPE_LRU_HASH;
-            if flags & flag::ZERO_SEED != 0 && !c.process.credentials.capable(CAP_SYS_ADMIN) {
-                return Err(Errno::EPERM);
-            }
-            if flags & !flag::HASH != 0 || !wanted.one_program_access() {
-                return Err(Errno::EINVAL);
-            }
-            // BPF_F_NO_COMMON_LRU is for LRU maps only.
-            if !lru && flags & flag::NO_COMMON_LRU != 0 {
-                return Err(Errno::EINVAL);
-            }
-            // An LRU hash is always preallocated.
-            if lru && flags & flag::NO_PREALLOC != 0 {
-                return Err(ENOTSUPP);
-            }
-            // Lists of their own for each CPU are on no one NUMA node.
-            if flags & flag::NO_COMMON_LRU != 0 && node != NO_NODE {
-                return Err(Errno::EINVAL);
-            }
-            if max_entries == 0 || key_size == 0 || value_size == 0 {
-                return Err(Errno::EINVAL);
-            }
-            // KMALLOC_MAX_SIZE, 4 MiB with SLUB on x86-64, less the largest
-            // element's header, an LRU hash's, whatever the type.
-            if u64::from(key_size) + u64::from(value_size) >= (1 << 22) - LRU_ELEMENT {
-                return Err(E2BIG);
-            }
-        }
-        // queue_stack_map_alloc_check, as Linux master has it, with its
-        // check that the elements fit in 32 bits (7.0 does not check it).
-        TYPE_QUEUE | TYPE_STACK => {
-            if max_entries == 0
-                || key_size != 0
-                || value_size == 0
-                || flags & !flag::QUEUE_STACK != 0
-                || !wanted.one_program_access()
-            {
-                return Err(Errno::EINVAL);
-            }
-            if value_size > 1 << 22 || max_entries >= u32::MAX / value_size {
-                return Err(E2BIG);
-            }
-        }
-        // bloom_map_alloc_check; the rest it checks once allowed.
-        TYPE_BLOOM_FILTER => {
-            if value_size > 1 << 22 {
-                return Err(E2BIG);
-            }
-        }
-        // A trie has no `map_alloc_check`: `trie_alloc` checks it below.
-        TYPE_LPM_TRIE => {}
-        // No ops for it here.
-        _ => return Err(Errno::EINVAL),
+/// What a type of map takes of its attributes.
+struct Limits {
+    flags: u32,
+    key: std::ops::RangeInclusive<u32>,
+    value: std::ops::RangeInclusive<u32>,
+    /// The bits `map_extra` may have.
+    extra: u64,
+    /// Whether the type is looked at only once the caller may make it.
+    late: bool,
+}
+
+impl Limits {
+    /// Of `kind`, `None` where there are no such maps here.
+    fn of(kind: u32) -> Option<Self> {
+        use flag::{ACCESS, INNER_MAP, MMAPABLE, NO_COMMON_LRU, NO_PREALLOC, NUMA_NODE};
+        // A descriptor is 4 bytes, whatever it stands for.
+        let (any, descriptor) = (1..=u32::MAX, 4..=4);
+        let (flags, key, value) = match kind {
+            TYPE_ARRAY => (NUMA_NODE | ACCESS | MMAPABLE | INNER_MAP, 4..=4, any),
+            // A program reads and writes what such a map holds as it likes.
+            TYPE_ARRAY_OF_MAPS => (NUMA_NODE | flag::RDONLY | flag::WRONLY, 4..=4, descriptor),
+            TYPE_HASH => (flag::HASH, any.clone(), any),
+            TYPE_HASH_OF_MAPS => (flag::HASH, any, descriptor),
+            TYPE_LRU_HASH => (flag::HASH | NO_COMMON_LRU, any.clone(), any),
+            TYPE_QUEUE | TYPE_STACK => (NUMA_NODE | ACCESS, 0..=0, any),
+            TYPE_BLOOM_FILTER => (NUMA_NODE | ACCESS | flag::ZERO_SEED, 0..=0, any),
+            TYPE_LPM_TRIE => (
+                NUMA_NODE | ACCESS | NO_PREALLOC,
+                LPM_KEY_MIN..=LPM_KEY_MAX,
+                1..=LPM_VALUE_MAX,
+            ),
+            _ => return None,
+        };
+        Some(Self {
+            flags,
+            key,
+            value,
+            // A bloom filter's number of hashes.
+            extra: if kind == TYPE_BLOOM_FILTER { 0xf } else { 0 },
+            late: matches!(kind, TYPE_BLOOM_FILTER | TYPE_LPM_TRIE),
+        })
     }
-    Ok(())
+
+    /// Whether the type takes the flags. No map keeps programs from both
+    /// ways of access at once.
+    fn take_flags(&self, wanted: &Wanted) -> bool {
+        let neither = flag::RDONLY_PROG | flag::WRONLY_PROG;
+        wanted.flags & !self.flags == 0 && wanted.flags & neither != neither
+    }
+
+    fn take_sizes(&self, wanted: &Wanted) -> bool {
+        self.key.contains(&wanted.key_size)
+            && self.value.contains(&wanted.value_size)
+            && wanted.max_entries != 0
+            && wanted.extra & !self.extra == 0
+    }
+}
+
+impl Wanted {
+    /// Whether the type takes such attributes: the first error of those
+    /// that are wrong.
+    fn fits(&self, c: &Context<'_>, limits: &Limits) -> Result<(), Errno> {
+        if limits.late {
+            return if self.is_huge() { Err(E2BIG) } else { Ok(()) };
+        }
+        let seedless = self.is_hash() && self.flags & flag::ZERO_SEED != 0;
+        let lru = self.kind == TYPE_LRU_HASH;
+        // Lists of their own for each CPU are on no one NUMA node.
+        let lists_on_node = self.flags & flag::NO_COMMON_LRU != 0 && self.node != NO_NODE;
+        let faults = [
+            (
+                self.kind == TYPE_HASH_OF_MAPS && !limits.value.contains(&self.value_size),
+                Errno::EINVAL,
+            ),
+            (
+                seedless && !c.process.credentials.capable(CAP_SYS_ADMIN),
+                Errno::EPERM,
+            ),
+            (!limits.take_flags(self), Errno::EINVAL),
+            (lru && self.flags & flag::NO_PREALLOC != 0, ENOTSUPP),
+            (lists_on_node || !limits.take_sizes(self), Errno::EINVAL),
+            (self.is_huge(), E2BIG),
+        ];
+        first(&faults)
+    }
+
+    fn is_hash(&self) -> bool {
+        matches!(self.kind, TYPE_HASH | TYPE_LRU_HASH | TYPE_HASH_OF_MAPS)
+    }
+
+    /// Whether an element is larger than one can be, or a queue's elements
+    /// are together, which Linux master counts in 32 bits (7.0 does not
+    /// look).
+    fn is_huge(&self) -> bool {
+        // The most the kernel allocates at once, with SLUB on x86-64.
+        const MOST: u32 = 1 << 22;
+        match self.kind {
+            TYPE_ARRAY | TYPE_ARRAY_OF_MAPS => self.value_size > i32::MAX as u32,
+            TYPE_QUEUE | TYPE_STACK => {
+                self.value_size > MOST
+                    || u32::MAX
+                        .checked_div(self.value_size)
+                        .is_some_and(|most| self.max_entries >= most)
+            }
+            TYPE_BLOOM_FILTER => self.value_size > MOST,
+            // A trie's limits say it.
+            TYPE_LPM_TRIE => false,
+            // The room is an LRU hash's, the largest, for every hash.
+            _ => {
+                u64::from(self.key_size) + u64::from(self.value_size)
+                    >= u64::from(MOST) - LRU_ELEMENT
+            }
+        }
+    }
 }
 
 /// The map itself, with nothing in it and no name, where the caller may
 /// make one of its type and the machine has room for it. `inner_fd` is the
 /// template of the maps it holds, if it holds maps.
-fn empty(c: &mut Context<'_>, wanted: Wanted, inner_fd: u32) -> Result<Map, Errno> {
+fn empty(
+    c: &mut Context<'_>,
+    wanted: Wanted,
+    limits: &Limits,
+    inner_fd: u32,
+) -> Result<Map, Errno> {
     let Wanted {
         kind,
         key_size,
@@ -963,20 +978,15 @@ fn empty(c: &mut Context<'_>, wanted: Wanted, inner_fd: u32) -> Result<Map, Errn
         extra: map_extra,
         node,
     } = wanted;
-    if c.processes.sysctls.unprivileged_bpf_disabled() != 0 && !bpf_capable(c) {
-        return Err(Errno::EPERM);
-    }
-    // The privileged map types, which need CAP_BPF even where any user
-    // may make maps.
-    if matches!(
+    // Any user may make the others, if the machine lets them make maps.
+    let for_anyone = matches!(
         kind,
-        TYPE_LRU_HASH | TYPE_LPM_TRIE | TYPE_QUEUE | TYPE_STACK | TYPE_BLOOM_FILTER
-    ) && !bpf_capable(c)
-    {
+        TYPE_ARRAY | TYPE_HASH | TYPE_ARRAY_OF_MAPS | TYPE_HASH_OF_MAPS
+    ) && c.processes.sysctls.unprivileged_bpf_disabled() == 0;
+    if !for_anyone && !bpf_capable(c) {
         return Err(Errno::EPERM);
     }
-    // array_of_map_alloc and htab_of_map_alloc: the template of the maps
-    // it holds, before the array or hash itself.
+    // What the maps it holds are like comes before its own room.
     let inner = if matches!(kind, TYPE_ARRAY_OF_MAPS | TYPE_HASH_OF_MAPS) {
         Some(template(c, inner_fd)?)
     } else {
@@ -994,29 +1004,11 @@ fn empty(c: &mut Context<'_>, wanted: Wanted, inner_fd: u32) -> Result<Map, Errn
     {
         return Err(E2BIG);
     }
-    // bloom_map_alloc: no key, a value, entries, its flags, and the
-    // number of hashes in map_extra's low four bits.
-    if kind == TYPE_BLOOM_FILTER
-        && (key_size != 0
-            || value_size == 0
-            || max_entries == 0
-            || flags & !flag::BLOOM != 0
-            || !wanted.one_program_access()
-            || map_extra & !0xf != 0)
-    {
-        return Err(Errno::EINVAL);
-    }
-    // trie_alloc: entries, `BPF_F_NO_PREALLOC` (which it must have), its
-    // flags, a key of a prefix length and 1 to 256 bytes, and a value of 1
-    // byte up to what one `kmalloc` holds with the node and its data.
-    if kind == TYPE_LPM_TRIE
-        && (max_entries == 0
-            || flags & flag::NO_PREALLOC == 0
-            || flags & !flag::LPM != 0
-            || !wanted.one_program_access()
-            || !(LPM_KEY_MIN..=LPM_KEY_MAX).contains(&key_size)
-            || value_size == 0
-            || value_size > LPM_VALUE_MAX)
+    if limits.late
+        && !(limits.take_flags(&wanted)
+            && limits.take_sizes(&wanted)
+            // A trie is never allocated first, and must be told so.
+            && (kind != TYPE_LPM_TRIE || flags & flag::NO_PREALLOC != 0))
     {
         return Err(Errno::EINVAL);
     }

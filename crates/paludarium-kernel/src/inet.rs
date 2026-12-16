@@ -8028,7 +8028,8 @@ pub(crate) fn dispatch(
             let len = crate::sockets::user_buffer(a[1], a[2])?;
             let segments = [(a[1], len)];
             if a[3] & MSG_ERRQUEUE != 0 {
-                let (count, _, name) = receive_error(c, socket, &segments)?;
+                let (count, _, name) =
+                    receive_error(c, socket, crate::files::Memory::Guest(&segments))?;
                 if a[4] != 0 {
                     write_address(c, &name, a[4], a[5])?;
                 }
@@ -8038,7 +8039,12 @@ pub(crate) fn dispatch(
             let mut bytes = vec![0; len];
             let (received, faulted) = receive_in_part(c, file, socket, &mut bytes, a[3], room)?;
             if a[3] & MSG_TRUNC == 0 || socket.datagram {
-                fault_copied(c, &segments, &bytes, (received.count, room, faulted))?;
+                fault_copied(
+                    c,
+                    crate::files::Memory::Guest(&segments),
+                    &bytes,
+                    (received.count, room, faulted),
+                )?;
             }
             if a[4] != 0 {
                 let address = received
@@ -8074,7 +8080,7 @@ pub(crate) fn dispatch(
         47 => {
             let header = crate::sockets::received_header(c, a[1])?;
             if a[2] & MSG_ERRQUEUE != 0 {
-                let (count, error, name) = receive_error(c, socket, &header.iov)?;
+                let (count, error, name) = receive_error(c, socket, header.memory())?;
                 if header.has_name {
                     let at = header.name.map_or(0, |(at, _)| at);
                     write_address(c, &name, at, a[1] + 8)?;
@@ -8112,13 +8118,13 @@ pub(crate) fn dispatch(
                 return Ok(count as u64);
             }
             let total = header.iov.iter().map(|(_, len)| len).sum::<usize>();
-            let room = crate::sockets::room_of(c, &header.iov);
+            let room = header.memory().room(c);
             let mut bytes = Vec::new();
             bytes.try_reserve(total).map_err(|_| Errno::ENOMEM)?;
             bytes.resize(total, 0);
             let (received, faulted) = receive_in_part(c, file, socket, &mut bytes, a[2], room)?;
             if a[2] & MSG_TRUNC == 0 || socket.datagram {
-                fault_copied(c, &header.iov, &bytes, (received.count, room, faulted))?;
+                fault_copied(c, header.memory(), &bytes, (received.count, room, faulted))?;
             }
             let mut flags = 0u32;
             if socket.datagram && received.length > received.count {
@@ -8356,13 +8362,12 @@ fn clear_errors(s: &mut State) {
 fn receive_error(
     c: &mut Context<'_>,
     socket: &InetSocket,
-    segments: &[(u64, usize)],
+    memory: crate::files::Memory<'_>,
 ) -> Result<(usize, QueuedError, Vec<u8>), Errno> {
     let mut error = socket.take_queued_error().ok_or(Errno::EAGAIN)?;
-    let total = segments.iter().map(|(_, len)| len).sum::<usize>();
-    let count = total.min(error.bytes.len());
-    let room = crate::sockets::room_of(c, segments);
-    fault_copied(c, segments, &error.bytes, (count, room, room < count))?;
+    let count = memory.total().min(error.bytes.len());
+    let room = memory.room(c);
+    fault_copied(c, memory, &error.bytes, (count, room, room < count))?;
     if error.origin == ErrorOrigin::Timestamping {
         let named = error.device != 0
             && (socket.family == Family::V6 || socket.options().timestamps.packet_messages());
@@ -8494,21 +8499,26 @@ pub(crate) fn read_in_part(
     bytes.resize(len, 0);
     let flags = if nowait { MSG_DONTWAIT } else { 0 };
     let (received, faulted) = receive_in_part(c, file, socket, &mut bytes, flags, room)?;
-    fault_copied(c, segments, &bytes, (received.count, room, faulted))?;
+    fault_copied(
+        c,
+        crate::files::Memory::Guest(segments),
+        &bytes,
+        (received.count, room, faulted),
+    )?;
     Ok(received.count as u64)
 }
-/// Copies out what a read put in `bytes` to `segments`: with `faulted`
+/// Copies out what a read put in `bytes` to `memory`: with `faulted`
 /// ([`receive_in_part`]), the `room` bytes before the fault and then
 /// `EFAULT`; else the `count` bytes it took, `EFAULT` should a page have
 /// gone since.
 fn fault_copied(
     c: &Context<'_>,
-    segments: &[(u64, usize)],
+    memory: crate::files::Memory<'_>,
     bytes: &[u8],
     (count, room, faulted): (usize, usize, bool),
 ) -> Result<(), Errno> {
     let n = if faulted { room } else { count };
-    if crate::sockets::scatter_in_part(c, segments, &bytes[..n]) < n || faulted {
+    if memory.scatter_in_part(c, &bytes[..n]) < n || faulted {
         return Err(Errno::EFAULT);
     }
     Ok(())

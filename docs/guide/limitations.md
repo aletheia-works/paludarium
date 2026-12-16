@@ -1228,9 +1228,9 @@ still follow 7.0 and are moving to master
   having more goes on at once however many times in a row, where Linux
   requeues it after 32 (`MULTISHOT_MAX_RETRY`), letting other task work
   run first. A send or a receive with
-  `IORING_RECVSEND_FIXED_BUF` is `EINVAL`, as on Linux 7.0, the kernel the
-  differential tests run on; Linux master moves the bytes of a registered
-  buffer. This follows master once the test runners' kernel does. A
+  `IORING_RECVSEND_FIXED_BUF` moves the bytes of a registered buffer, as on
+  Linux master; on Linux 7.0, the kernel the differential tests run on, it is
+  `EINVAL`, so only unit tests cover it. A
   send's or a bind's address is read again as it runs, so a request before
   it in its link that writes there changes it, and an `IORING_OP_RECV` with
   `MSG_WAITALL` does not fail its link for ancillary data it has no room

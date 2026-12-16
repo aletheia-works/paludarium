@@ -755,3 +755,61 @@ fn mctp_sockets_bind_route_tag_and_keep_tags() {
         ],
     );
 }
+
+/// An io_uring send goes from a registered buffer and a receive into one,
+/// with `IORING_RECVSEND_FIXED_BUF`, as on Linux master. No line of the
+/// guest has it: Linux 7.0 refuses the flag.
+#[test]
+fn mctp_sockets_take_a_registered_buffer() {
+    const SEND: u8 = 26;
+    const RECV: u8 = 27;
+    let mut e = Env::new();
+    assert_eq!(e.call(UNSHARE, [0x4000_0000, 0, 0, 0, 0, 0]), 0);
+    let ctl = e.call(SOCKET, [16, SOCK_RAW, 0, 0, 0, 0]);
+    e.address(BIND, ctl, &[16, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0], 12);
+    e.mctp_address(ctl, 9);
+    let to = e.socket(SOCK_DGRAM, 0);
+    assert_eq!(e.address(BIND, to, &mctp_name(1, 9, 1, 0), 12), 0);
+    let from = e.socket(SOCK_DGRAM, 0);
+    // A ring of 4 entries, and a buffer whose pages another mapping shows.
+    e.put(ANSWER, &[0; 120]);
+    let ring = e.call(425, [4, ANSWER, 0, 0, 0, 0]);
+    let array = u64::from(e.word(ANSWER + 64));
+    let cqes = u64::from(e.word(ANSWER + 100));
+    let rings = e.call(9, [0, 0x1000, 3, 1, ring as u64, 0]) as u64;
+    let sqes = e.call(9, [0, 0x1000, 3, 1, ring as u64, 0x1000_0000]) as u64;
+    let memfd = e.call(319, [LEN, 0, 0, 0, 0, 0]) as u64;
+    assert_eq!(e.call(77, [memfd, 0x1000, 0, 0, 0, 0]), 0);
+    let buf = e.call(9, [0, 0x1000, 3, 1, memfd, 0]) as u64;
+    let seen = e.call(9, [0, 0x1000, 3, 1, memfd, 0]) as u64;
+    e.put(buf, b"registered");
+    e.put(IOV, &buf.to_le_bytes());
+    e.put(IOV + 8, &0x1000u64.to_le_bytes());
+    assert_eq!(e.call(427, [ring as u64, 0, IOV, 1, 0, 0]), 0);
+    assert_eq!(e.call(9, [buf, 0x1000, 3, 0x32, u64::MAX, 0]), buf as i64);
+    e.put(NAME, &mctp_name(1, 9, 1, 8));
+    for (i, (opcode, fd, at, name, len)) in [
+        (SEND, from, buf, (NAME, 12u16), 10u32),
+        (RECV, to, buf + 0x100, (0, 0), 64),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let i = i as u64;
+        let mut sqe = [0; 64];
+        sqe[0] = opcode;
+        sqe[2] = 1 << 2;
+        sqe[4..8].copy_from_slice(&(fd as i32).to_le_bytes());
+        sqe[8..16].copy_from_slice(&name.0.to_le_bytes());
+        sqe[16..24].copy_from_slice(&at.to_le_bytes());
+        sqe[24..28].copy_from_slice(&len.to_le_bytes());
+        sqe[44..46].copy_from_slice(&name.1.to_le_bytes());
+        e.put(sqes + 64 * i, &sqe);
+        e.put(rings + array + 4 * i, &(i as u32).to_le_bytes());
+        e.put(rings + 4, &(i as u32 + 1).to_le_bytes());
+        assert_eq!(e.call(426, [ring as u64, 1, 1, 1, 0, 0]), 1);
+        assert_eq!(e.word(rings + cqes + 16 * i + 8) as i32, 10, "{opcode}");
+    }
+    assert_eq!(e.get(seen + 0x100, 11), b"registered\0");
+    assert_eq!(e.get(buf, 10), [0; 10]);
+}

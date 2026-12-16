@@ -4892,7 +4892,7 @@ pub(crate) enum Memory<'a> {
 }
 
 impl Memory<'_> {
-    fn total(&self) -> usize {
+    pub(crate) fn total(&self) -> usize {
         match self {
             Memory::Guest(segments)
             | Memory::Pinned {
@@ -4948,8 +4948,28 @@ impl Memory<'_> {
         };
         all && done == len
     }
+    /// How many of its bytes can be written before the first page that
+    /// cannot: all of pinned pages.
+    pub(crate) fn room(&self, c: &Context<'_>) -> usize {
+        match self {
+            Memory::Guest(segments) => crate::sockets::room_of(c, segments),
+            Memory::Pinned { .. } => self.total(),
+        }
+    }
+    /// Stores `bytes` from the start, up to the page that faults; returns
+    /// how many it wrote.
+    pub(crate) fn scatter_in_part(&self, c: &Context<'_>, bytes: &[u8]) -> usize {
+        match self {
+            Memory::Guest(segments) => crate::sockets::scatter_in_part(c, segments, bytes),
+            Memory::Pinned { .. } => {
+                let bytes = &bytes[..bytes.len().min(self.total())];
+                self.store(c.mem, 0, bytes);
+                bytes.len()
+            }
+        }
+    }
     /// Stores `bytes` from the start.
-    fn scatter(&self, c: &Context<'_>, bytes: &[u8]) -> Result<(), Errno> {
+    pub(crate) fn scatter(&self, c: &Context<'_>, bytes: &[u8]) -> Result<(), Errno> {
         match self {
             Memory::Guest(segments) => scatter(c, segments, bytes),
             Memory::Pinned { .. } => {

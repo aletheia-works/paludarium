@@ -7130,16 +7130,8 @@ pub(crate) fn dispatch(
                 Some((at, len)) => Some(address(&crate::inet::read_raw(c, at, len as u64)?)?),
                 None => None,
             };
-            let total = header.iov.iter().map(|(_, len)| len).sum::<usize>();
             let mut bytes = Vec::new();
-            bytes.try_reserve(total).map_err(|_| Errno::ENOMEM)?;
-            for &(base, len) in &header.iov {
-                let start = bytes.len();
-                bytes.resize(start + len, 0);
-                c.mem
-                    .read(GuestAddr(base), &mut bytes[start..])
-                    .map_err(|_| Errno::EFAULT)?;
-            }
+            header.memory().gather(c, &mut bytes)?;
             send(c, socket, &bytes, a[2], to, sender)
         }
         45 => {
@@ -7174,7 +7166,7 @@ pub(crate) fn dispatch(
                 group,
                 nsid,
             } = receive(c, file, socket, &mut bytes, a[2])?;
-            crate::files::scatter(c, &header.iov, &bytes[..n])?;
+            header.memory().scatter(c, &bytes[..n])?;
             if header.has_name {
                 let name = encode_address(from, group_mask(group));
                 if let Some((at, room)) = header.name {

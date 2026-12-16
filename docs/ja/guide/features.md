@@ -2178,7 +2178,12 @@ master の動作を確かめており、本物のカーネルとは比べてい�
   進行中の接続は、ソケットにエラーがあればそのエラーで、接続できれば 0 で完了します。Linux master と
   同じく、受信は `IORING_RECVSEND_POLL_FIRST` で待つ前にソケットかどうかを調べ（`ENOTSOCK`）、
   非ブロッキングのソケットの接続が `EAGAIN`（AF_UNIX のリスナーのバックログがいっぱい）なら、
-  それで完了します。Linux 7.0 はソケットを待ってからやり直します。
+  それで完了します。Linux 7.0 はソケットを待ってからやり直します。これも Linux master と同じく、
+  `IORING_RECVSEND_FIXED_BUF` を付けた `IORING_OP_SEND` と `IORING_OP_RECV` は、`buf_index` が指す
+  登録したバッファーのバイトを動かします。バッファーは実行するときに、ソケットを調べて
+  `IORING_RECVSEND_POLL_FIRST` で待ったあとに探し、そこにないか、範囲がはみ出せば `EFAULT` です。
+  メッセージ、選んだバッファー、バンドル、ベクターの送信、マルチショットの受信とは組み合わせられません
+  （`EINVAL`）。
 
 - `IORING_OP_SEND_ZC` と `_SENDMSG_ZC` は、`IORING_OP_SEND` と `_SENDMSG` と同じく送り、
   それぞれのチェックを加えます（`io_send_zc_prep`、`io_send_zc`、`io_sendmsg_zc`）。
@@ -2317,7 +2322,8 @@ master の動作を確かめており、本物のカーネルとは比べてい�
   フラグでは、スロットごとに `iovec` の代わりに `struct io_uring_regbuf_desc` を取ります。中身は
   `iovec` と同じく調べるメモリーか空で、フラグ、予約した語、記述子は持てません（`EINVAL`）。更新か登録の解除（最後のスロットから）
   でスロットを離れたバッファーは、何も持たなくなったときに、0 でなければタグを結果 0 の完了の
-  `user_data` として投稿し、RLIMIT_MEMLOCK のページを返します。固定バッファーの転送と
+  `user_data` として投稿し、RLIMIT_MEMLOCK のページを返します。固定バッファーの転送、
+  `IORING_RECVSEND_FIXED_BUF` の送受信、
   `IORING_NOP_FIXED_BUFFER` の NOP は、完了を投稿するまでバッファーを持ちます。ゼロコピーの送信は、
   通知を投稿するまで持ちます。失敗した登録は
   タグを投稿しません。`IORING_OP_READ_FIXED` と `_WRITE_FIXED` は、ファイルを

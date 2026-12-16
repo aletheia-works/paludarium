@@ -2548,12 +2548,19 @@ kernel.
   Linux master has it, a receive checks for a socket (`ENOTSOCK`) before
   `IORING_RECVSEND_POLL_FIRST` waits, and a nonblocking socket's connect
   that gives `EAGAIN` (an AF_UNIX listener's full backlog) completes with
-  it, where Linux 7.0 waits for the socket and tries again.
+  it, where Linux 7.0 waits for the socket and tries again. With
+  `IORING_RECVSEND_FIXED_BUF`, also Linux master's, an `IORING_OP_SEND` or
+  `IORING_OP_RECV` moves the bytes of the registered buffer `buf_index`
+  names: the request looks for it as it runs, after the socket and
+  `IORING_RECVSEND_POLL_FIRST`, and no buffer there, or a range that leaves
+  it, is `EFAULT`. A message, a selected buffer, a bundle, a vectored send
+  and a multishot receive cannot have one (`EINVAL`).
 
 - `IORING_OP_SEND_ZC` and `_SENDMSG_ZC` send as `IORING_OP_SEND` and
   `_SENDMSG` do, with checks of their own (`io_send_zc_prep`,
   `io_send_zc`, `io_sendmsg_zc`):
-  - First, a `__pad2` or `IOSQE_CQE_SKIP_SUCCESS` is `EINVAL`, and `IOSQE_BUFFER_SELECT` is `EOPNOTSUPP`.
+  - First, a `__pad2` or `IOSQE_CQE_SKIP_SUCCESS` is `EINVAL`, and
+    `IOSQE_BUFFER_SELECT` is `EOPNOTSUPP`.
   - Past those, the preparation makes a notification, which every later
     failure posts too. A flag other than `IORING_RECVSEND_POLL_FIRST`,
     `_FIXED_BUF`, `IORING_SEND_ZC_REPORT_USAGE` and
@@ -2721,7 +2728,8 @@ kernel.
   buffer that leaves its slot, by an update or as the buffers are unregistered
   (the last slot first), posts its tag, if not 0, as the `user_data` of a
   completion of 0 once nothing holds it, and gives its RLIMIT_MEMLOCK
-  pages back. A fixed transfer, or a NOP with `IORING_NOP_FIXED_BUFFER`,
+  pages back. A fixed transfer, a send or a receive with
+  `IORING_RECVSEND_FIXED_BUF`, or a NOP with `IORING_NOP_FIXED_BUFFER`,
   holds its buffer until its completion is posted, and a zero-copy send until
   its notification is. A failed registration
   posts no tag. `IORING_OP_READ_FIXED` and

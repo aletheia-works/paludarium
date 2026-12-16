@@ -39331,11 +39331,11 @@ static void pcov_cover(const char *what, const char *base) {
     printf(" umount=%d", procm_result(umount2(path, MNT_DETACH)));
     pcov_read("", base, "version");
 }
-static int pcov_first(int pivoted) {
+static int pcov_first(const char *base, int pivoted) {
     const unsigned long quiet = MS_NOSUID | MS_NODEV | MS_NOEXEC;
-    char base[] = "/tmp/proc-cover-XXXXXX", path[300];
+    char path[300];
     if (mount(NULL, "/", NULL, MS_REC | MS_PRIVATE, NULL)) return 81;
-    if (!mkdtemp(base) || mount("tmpfs", base, "tmpfs", 0, NULL)) return 82;
+    if (mount("tmpfs", base, "tmpfs", 0, NULL)) return 82;
     snprintf(path, sizeof path, "%s/proc", base);
     mkdir(path, 0755);
     if (mount("proc", path, "proc", quiet, NULL)) return 83;
@@ -39366,6 +39366,11 @@ static int pcov_first(int pivoted) {
 }
 static int proc_cover_case(void) {
     for (int pivoted = 0; pivoted < 2; pivoted++) {
+        /* Made and removed here: musl names it after the time and the thread
+           ID, which is 1 in each child, and the tests' clock may not pass
+           between the two, so the second would find only the first's name. */
+        char base[] = "/tmp/proc-cover-XXXXXX";
+        if (!mkdtemp(base)) return 1;
         fflush(stdout);
         pid_t child = fork();
         if (child == 0) {
@@ -39378,13 +39383,14 @@ static int proc_cover_case(void) {
             snprintf(map, sizeof map, "0 %d 1", gid);
             mt_write("/proc/self/gid_map", map);
             pid_t inner = fork();
-            if (inner == 0) _exit(pcov_first(pivoted));
+            if (inner == 0) _exit(pcov_first(base, pivoted));
             int status = 0;
             waitpid(inner, &status, 0);
             _exit(WIFEXITED(status) ? WEXITSTATUS(status) : 92);
         }
         int status = 0;
         waitpid(child, &status, 0);
+        rmdir(base);
         printf("status=%d\n", WIFEXITED(status) ? WEXITSTATUS(status) : -1);
     }
     return 0;

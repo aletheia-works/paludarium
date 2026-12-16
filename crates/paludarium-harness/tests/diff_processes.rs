@@ -1325,6 +1325,7 @@ mod linux {
         processes_socket_cookies => ("socket-cookies", "process", root),
         processes_socket_credentials => ("socket-credentials", "process"),
         processes_socket_flags => ("socket-flags", "process"),
+        processes_socket_links => ("socket-links", "socket-links"),
         processes_socket_oob => ("socket-oob", "process"),
         processes_socket_options => ("socket-options", "process"),
         // Changes IDs as root.

@@ -837,7 +837,9 @@ kernel.
   path that exists, a dangling symbolic link too, is `EADDRINUSE`, and
   `getsockname` gives the path ended with a 0. A connect or send to a path
   finds the socket by its file's inode, as `unix_find_bsd`: through
-  symbolic links and after a `rename`, not once the file is unlinked;
+  symbolic links and the links of `/proc` (`/proc/self/fd/3`,
+  `/proc/<pid>/cwd/name`) and after a `rename`, and once the file is
+  unlinked only by a descriptor that holds it;
   `ECONNREFUSED` for a file that is no socket or whose socket has closed
   (the file stays), `EPROTOTYPE` for a socket of another type. A socket
   file opens nothing (`ENXIO`), and `readdir` gives it `DT_SOCK`.
@@ -5455,9 +5457,10 @@ kernel.
   once the process has ended, it is `ENOENT`. The file calls
   that take an absolute path do this (`openat2` with `RESOLVE_*` flags in its
   own walk), and so does `execve` (`/proc/self/fd/3/program` runs `program`
-  in the directory descriptor 3 holds); a path relative to a descriptor of
-  `/proc` or to a working directory there, one whose `..` or symbolic link
-  leads into `/proc`, and a Unix socket's address do not. A link that is the
+  in the directory descriptor 3 holds) and the path of a Unix socket's
+  address, by a symbolic link that leads into `/proc` too; for the other
+  calls such a path, one whose `..` leads into `/proc`, and one relative to a
+  descriptor of `/proc` or to a working directory there do not. A link that is the
   last name is not jumped through by the calls that make, remove or rename
   that name (`mkdir`, `mknod`, `symlink`, `link`, `unlink`, `rmdir`,
   `rename` and an `open` with `O_CREAT`), even with a trailing slash. They

@@ -16,6 +16,7 @@ const FTRUNCATE: u64 = 77;
 const MKDIR: u64 = 83;
 const RENAME: u64 = 82;
 const LINK: u64 = 86;
+const UNLINK: u64 = 87;
 const SYMLINK: u64 = 88;
 const SETXATTR: u64 = 188;
 const RENAMEAT2: u64 = 316;
@@ -592,6 +593,12 @@ fn a_socket_file_is_resolved_only_where_a_rule_allows_it() {
     }
     assert_eq!(e.two(SYMLINK, "/tmp/shut/s", "/tmp/open/link"), 0);
     e.make("/tmp/shut/file");
+    // Descriptors of both directories and of sockets' files there, one of
+    // them removed.
+    e.serve(STREAM, "/tmp/shut/gone");
+    let [open, shut, held, gone] = ["/tmp/open", "/tmp/shut", "/tmp/shut/s", "/tmp/shut/gone"]
+        .map(|path| e.on(OPEN, path, [O_PATH, 0]));
+    assert_eq!(e.on(UNLINK, "/tmp/shut/gone", [0, 0]), 0);
     let before = e.unix(DGRAM);
     let (at, len) = e.address(0x50, "/tmp/shut/d");
     assert_eq!(e.call(CONNECT, [before, at, len, 0, 0]), 0);
@@ -623,6 +630,17 @@ fn a_socket_file_is_resolved_only_where_a_rule_allows_it() {
             let sent = if want == 0 { 1 } else { want };
             assert_eq!(e.sends(socket, path), sent, "{path}");
         }
+    }
+    // A link of /proc leads past no rule.
+    for (link, want) in [
+        (format!("{open}/s"), 0),
+        (format!("{shut}/s2"), 0),
+        (format!("{shut}/s"), EACCES),
+        (held.to_string(), EACCES),
+        (gone.to_string(), EACCES),
+    ] {
+        let path = format!("/proc/self/fd/{link}");
+        assert_eq!(e.connects(STREAM, &path), want, "{path}");
     }
     // One connected before looks up no file.
     assert_eq!(e.send(before, at, [0, 0]), 1);

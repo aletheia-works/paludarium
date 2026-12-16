@@ -9297,7 +9297,10 @@ one only with an `--allow-net`.
   port leaves none out, but a connection to a loopback port a guest socket
   holds is refused on the guest's loopback, not sent to the host), with
   Linux's checks in
-  its order: `EADDRNOTAVAIL` for another address, `EINVAL` once bound,
+  its order: `EADDRNOTAVAIL` for another address (of IPv4; an IPv6 one's
+  comes after the next two), `EACCES` for a port from 1 to 1023 without
+  `CAP_NET_BIND_SERVICE` in the user namespace of the network one (Linux's
+  first `ip_unprivileged_port_start`), `EINVAL` once bound,
   `EADDRINUSE` for a port another socket holds on an address both cover (a
   listener's, a connection it accepted, a client's), unless both set
   `SO_REUSEADDR` and the other does not listen, or both set
@@ -9400,7 +9403,8 @@ one only with an `--allow-net`.
   first, and among equals the last to bind, or of those sharing the port
   with `SO_REUSEPORT` the one the same hash picks, past those connected; one
   that connects from another address leaves them. A socket that sends unbound
-  takes an ephemeral port on every address; one that connects takes one
+  takes an ephemeral port on every address, even when the send then fails
+  (`inet_send_prepare`); one that connects takes one
   first, even when the connect then fails (`ENETUNREACH` for an IPv4 peer
   of an `IPV6_V6ONLY` socket, or the host's error when it has no route
   there), on the source address of the route to its peer: the loopback's
@@ -9413,7 +9417,13 @@ one only with an `--allow-net`.
   peer's address too (`sk_v6_daddr`), which `sock_diag` tells with port 0: it
   takes an IPv6 datagram from that address alone, one to a group too
   (`__udp_v6_is_mcast_sock`), and any IPv4 one, until it
-  connects again. A datagram holds up to 65507 bytes over IPv4 and 65527 over
+  connects again. A send names an address as the socket's family checks it:
+  port 0 is `EINVAL`. An IPv4 socket takes `AF_UNSPEC` as `AF_INET`, and
+  another family is `EAFNOSUPPORT`. An IPv6 one sends and connects to an
+  `AF_INET` address too, which its names show IPv4-mapped (with
+  `IPV6_V6ONLY` the send is `ENETUNREACH`, the connect `EAFNOSUPPORT`);
+  `AF_UNSPEC` names no address for a send, and another family is `EINVAL`.
+  TCP's sends pass over the address. A datagram holds up to 65507 bytes over IPv4 and 65527 over
   IPv6 (`EMSGSIZE`), may be empty, and is cut to the reader's buffer
   (`MSG_TRUNC`); `FIONREAD` gives the first one's length. Each takes of the
   receive buffer what x86-64 Linux 7.0 counts as its `sk_buff`'s

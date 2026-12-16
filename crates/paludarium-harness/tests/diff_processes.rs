@@ -632,6 +632,8 @@ mod linux {
         hw_probe_fxsave => ("hw-probe-fxsave", "single-step"),
         hw_probe_maskmovdqu => ("hw-probe-maskmovdqu", "single-step"),
         hw_probe_x87 => ("hw-probe-x87", "single-step"),
+        // Makes a network namespace with `lo` up (CAP_SYS_ADMIN, CAP_NET_ADMIN).
+        inet_address => ("inet-address", "inet-address", root),
         // Makes network namespaces, and its checks depend on CAP_SYS_ADMIN.
         inet_diag_device => ("inet-diag-device", "inet-diag-device", root),
         inotify_calls => ("inotify-calls", "inotify"),

@@ -63,6 +63,11 @@ const EPROTONOSUPPORT: Errno = Errno(93);
 const ESOCKTNOSUPPORT: Errno = Errno(94);
 const EOPNOTSUPP: Errno = Errno(95);
 const EAFNOSUPPORT: Errno = Errno(97);
+const EACCES: Errno = Errno(13);
+const CAP_NET_BIND_SERVICE: u64 = 1 << 10;
+/// The first port any user may bind: `net.ipv4.ip_unprivileged_port_start`
+/// as Linux starts it, which has no file here.
+const FIRST_OPEN_PORT: u16 = 1024;
 const EADDRNOTAVAIL: Errno = Errno(99);
 const ENETUNREACH: Errno = Errno(101);
 const ECONNABORTED: Errno = Errno(103);
@@ -4804,6 +4809,11 @@ impl InetSocket {
         }
         Ok(())
     }
+    /// Binds a port if the socket has none ([`Self::autobind`]).
+    fn take_port(&self) -> Result<(), Errno> {
+        let options = *self.options();
+        self.autobind(&mut self.lock(), &options).map(|_| ())
+    }
     /// This socket's address, with a port bound now on every address, or
     /// on the one the guest kept, if it had none (Linux's `inet_autobind`).
     fn autobind(&self, s: &mut State, options: &Options) -> Result<SocketAddr, Errno> {
@@ -4930,6 +4940,9 @@ impl InetSocket {
     ) -> Result<usize, Errno> {
         let options = *self.options();
         let mut s = self.lock();
+        // Its port comes first, before it has an address
+        // (`inet_send_prepare`).
+        let sport = self.autobind(&mut s, &options)?.port();
         let connected = to.is_none();
         let to = to.or(s.peer).ok_or(EDESTADDRREQ)?;
         let sendable = |s: &mut State| match s.error.take() {
@@ -4959,9 +4972,6 @@ impl InetSocket {
         {
             self.mapped_source(bound)?;
         }
-        // Its port comes before its route, which hashes it
-        // (`inet_send_prepare`).
-        let sport = self.autobind(&mut s, &options)?.port();
         // Then sendmsg's control messages, by the destination's family
         // (`udp_sendmsg`, `udpv6_sendmsg`).
         let control = DatagramControl::read(
@@ -5689,8 +5699,11 @@ impl InetSocket {
     /// (`__inet_bind`, `__inet6_bind`). The guest's own addresses are the
     /// loopback's and the unspecified one, and the IPv4 multicast and
     /// broadcast ones Linux takes too; any other is `EADDRNOTAVAIL`. Port 0
-    /// takes an ephemeral port.
-    fn bind(&self, raw: &[u8]) -> Result<u64, Errno> {
+    /// takes an ephemeral port, and one below [`FIRST_OPEN_PORT`] needs
+    /// `CAP_NET_BIND_SERVICE` in the network namespace's user namespace
+    /// (`may_serve`), or is `EACCES`.
+    fn bind(&self, raw: &[u8], may_serve: bool) -> Result<u64, Errno> {
+        let barred = |port: u16| port != 0 && port < FIRST_OPEN_PORT && !may_serve;
         let mut options = *self.options();
         let mut s = self.lock();
         let taken = |s: &State| s.bound.is_some() || s.stream.is_some();
@@ -5712,10 +5725,14 @@ impl InetSocket {
                 if !own(ip) {
                     return Err(EADDRNOTAVAIL);
                 }
+                let port = u16::from_be_bytes([raw[2], raw[3]]);
+                if barred(port) {
+                    return Err(EACCES);
+                }
                 if taken(&s) {
                     return Err(Errno::EINVAL);
                 }
-                SocketAddr::from((ip, u16::from_be_bytes([raw[2], raw[3]])))
+                SocketAddr::from((ip, port))
             }
             Family::V6 => {
                 if raw.len() < 24 {
@@ -5731,7 +5748,13 @@ impl InetSocket {
                 let scope = raw
                     .get(24..28)
                     .map_or(0, |b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]));
-                if (ip.is_multicast() && !self.datagram) || taken(&s) {
+                if ip.is_multicast() && !self.datagram {
+                    return Err(Errno::EINVAL);
+                }
+                if barred(port) {
+                    return Err(EACCES);
+                }
+                if taken(&s) {
                     return Err(Errno::EINVAL);
                 }
                 let device = options.device;
@@ -7821,18 +7844,6 @@ pub(crate) fn linger(c: &mut Context<'_>, file: &Arc<dyn FileHandle>) {
     }
 }
 
-/// Reads a socket address of `len` bytes at `at` for `socket`, as
-/// `move_addr_to_kernel` (EINVAL past 128 bytes, EFAULT) and the protocol's
-/// checks: `None` for `AF_UNSPEC`, EINVAL when too short, EAFNOSUPPORT for
-/// another family. An IPv6 socket takes IPv4-mapped addresses.
-fn read_address(
-    c: &Context<'_>,
-    socket: &InetSocket,
-    at: u64,
-    len: u64,
-) -> Result<Option<SocketAddr>, Errno> {
-    parse_address(socket.family, &read_raw(c, at, len)?)
-}
 /// The `len` bytes of a socket address at `at`, as `move_addr_to_kernel`.
 pub(crate) fn read_raw(c: &Context<'_>, at: u64, len: u64) -> Result<Vec<u8>, Errno> {
     let len = usize::try_from(len as u32 as i32)
@@ -7845,42 +7856,124 @@ pub(crate) fn read_raw(c: &Context<'_>, at: u64, len: u64) -> Result<Vec<u8>, Er
         .map_err(|_| Errno::EFAULT)?;
     Ok(raw)
 }
-fn parse_address(family: Family, raw: &[u8]) -> Result<Option<SocketAddr>, Errno> {
-    if raw.len() < 2 {
+/// The family a socket address starts with, if it holds one.
+fn family_of(raw: &[u8]) -> Option<u16> {
+    Some(u16::from_le_bytes([*raw.first()?, *raw.get(1)?]))
+}
+/// The address and port of a `sockaddr_in`, whatever its family says:
+/// EINVAL when too short.
+fn ipv4_of(raw: &[u8]) -> Result<SocketAddrV4, Errno> {
+    if raw.len() < 16 {
         return Err(Errno::EINVAL);
     }
-    let port = |raw: &[u8]| u16::from_be_bytes([raw[2], raw[3]]);
-    match (u16::from_le_bytes([raw[0], raw[1]]), family) {
-        (AF_UNSPEC, _) => Ok(None),
-        (AF_INET, Family::V4) => {
-            if raw.len() < 16 {
-                return Err(Errno::EINVAL);
-            }
-            let ip = Ipv4Addr::new(raw[4], raw[5], raw[6], raw[7]);
-            Ok(Some(SocketAddr::V4(SocketAddrV4::new(ip, port(raw)))))
-        }
-        (AF_INET6, Family::V6) => {
-            if raw.len() < 24 {
-                return Err(Errno::EINVAL);
-            }
-            let mut octets = [0; 16];
-            octets.copy_from_slice(&raw[8..24]);
-            let ip = Ipv6Addr::from(octets);
-            let scope = if raw.len() >= 28 {
-                u32::from_le_bytes([raw[24], raw[25], raw[26], raw[27]])
-            } else {
-                0
-            };
-            let flow = u32::from_be_bytes([raw[4], raw[5], raw[6], raw[7]]);
-            Ok(Some(SocketAddr::V6(SocketAddrV6::new(
-                ip,
-                port(raw),
-                flow,
-                scope,
-            ))))
-        }
-        _ => Err(EAFNOSUPPORT),
+    let ip = Ipv4Addr::new(raw[4], raw[5], raw[6], raw[7]);
+    Ok(SocketAddrV4::new(ip, u16::from_be_bytes([raw[2], raw[3]])))
+}
+/// The address, port, flow label and scope ID of a `sockaddr_in6`, whatever
+/// its family says: EINVAL when too short, and no scope ID from the old,
+/// shorter one.
+fn ipv6_of(raw: &[u8]) -> Result<SocketAddrV6, Errno> {
+    if raw.len() < 24 {
+        return Err(Errno::EINVAL);
     }
+    let mut octets = [0; 16];
+    octets.copy_from_slice(&raw[8..24]);
+    let scope = raw
+        .get(24..28)
+        .map_or(0, |b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]));
+    Ok(SocketAddrV6::new(
+        Ipv6Addr::from(octets),
+        u16::from_be_bytes([raw[2], raw[3]]),
+        u32::from_be_bytes([raw[4], raw[5], raw[6], raw[7]]),
+        scope,
+    ))
+}
+/// An IPv4 address as an IPv6 socket has it.
+fn mapped(address: SocketAddrV4) -> SocketAddr {
+    SocketAddr::from((address.ip().to_ipv6_mapped(), address.port()))
+}
+/// The address `raw` that a socket of `family` connects to: `None` for
+/// `AF_UNSPEC`, EINVAL when too short, then EAFNOSUPPORT for another family.
+/// An IPv6 socket takes IPv4-mapped addresses.
+fn parse_address(family: Family, raw: &[u8]) -> Result<Option<SocketAddr>, Errno> {
+    let named = family_of(raw).ok_or(Errno::EINVAL)?;
+    if named == AF_UNSPEC {
+        return Ok(None);
+    }
+    let (address, own) = match family {
+        Family::V4 => (SocketAddr::V4(ipv4_of(raw)?), AF_INET),
+        Family::V6 => (SocketAddr::V6(ipv6_of(raw)?), AF_INET6),
+    };
+    if named != own {
+        return Err(EAFNOSUPPORT);
+    }
+    Ok(Some(address))
+}
+/// The address `raw` that a send of `len` bytes names, if any, as the
+/// protocol checks it: TCP passes over it, and UDP sends to no port 0. UDP
+/// binds a port first, which stays though the send then fails
+/// (`inet_send_prepare`). An IPv4
+/// socket takes `AF_UNSPEC` as its own family, for old programs. An IPv6
+/// one takes an IPv4 address, unless `IPV6_V6ONLY`, and `AF_UNSPEC` as no
+/// address.
+fn destination(
+    socket: &InetSocket,
+    raw: Option<&[u8]>,
+    (len, flags): (usize, u64),
+) -> Result<Option<SocketAddr>, Errno> {
+    if !socket.datagram {
+        return Ok(None);
+    }
+    socket.take_port()?;
+    let Some(raw) = raw else {
+        return Ok(None);
+    };
+    let named = family_of(raw);
+    // What `udp_sendmsg` checks before the address.
+    let over_ipv4 = || {
+        if len > 65_535 {
+            return Err(EMSGSIZE);
+        }
+        if flags & MSG_OOB != 0 {
+            return Err(EOPNOTSUPP);
+        }
+        Ok(())
+    };
+    let to = match (socket.family, named) {
+        (Family::V4, _) => {
+            over_ipv4()?;
+            let to = ipv4_of(raw)?;
+            if named != Some(AF_INET) && named != Some(AF_UNSPEC) {
+                return Err(EAFNOSUPPORT);
+            }
+            SocketAddr::V4(to)
+        }
+        (Family::V6, Some(AF_UNSPEC)) => return Ok(None),
+        (Family::V6, Some(family @ (AF_INET | AF_INET6))) => {
+            let six = if family == AF_INET6 {
+                Some(ipv6_of(raw)?)
+            } else {
+                None
+            };
+            // One to an IPv4 address goes as an IPv4 socket's, after
+            // IPV6_V6ONLY's check.
+            if six.is_none_or(|to| to.ip().to_ipv4_mapped().is_some()) {
+                if socket.options().v6_only {
+                    return Err(ENETUNREACH);
+                }
+                over_ipv4()?;
+            }
+            match six {
+                Some(to) => SocketAddr::V6(to),
+                None => mapped(ipv4_of(raw)?),
+            }
+        }
+        (Family::V6, _) => return Err(Errno::EINVAL),
+    };
+    if to.port() == 0 {
+        return Err(Errno::EINVAL);
+    }
+    Ok(Some(to))
 }
 /// `address` as a `sockaddr_in` or `sockaddr_in6` of `family`: an IPv6
 /// socket names an IPv4 address IPv4-mapped.
@@ -7993,7 +8086,11 @@ pub(crate) fn dispatch(
         49 => {
             let raw = read_raw(c, a[1], a[2])?;
             socket.landlock(c, &raw, crate::landlock::BIND_TCP)?;
-            socket.bind(&raw)
+            let may_serve = c
+                .process
+                .credentials
+                .capable_in(CAP_NET_BIND_SERVICE, socket.network.owner());
+            socket.bind(&raw, may_serve)
         }
         // listen
         50 => socket.listen(a[1]),
@@ -8013,11 +8110,12 @@ pub(crate) fn dispatch(
         55 => get_option(c, socket, a),
         44 => {
             let len = crate::sockets::user_buffer(a[1], a[2])?;
-            let to = if a[4] != 0 {
-                read_address(c, socket, a[4], a[5])?
+            let name = if a[4] != 0 {
+                Some(read_raw(c, a[4], a[5])?)
             } else {
                 None
             };
+            let to = destination(socket, name.as_deref(), (len, a[3]))?;
             let mut bytes = vec![0; len];
             c.mem
                 .read(GuestAddr(a[1]), &mut bytes)
@@ -8051,8 +8149,8 @@ pub(crate) fn dispatch(
         }
         46 => {
             let header = crate::sockets::message_header(c, a[1], false)?;
-            let to = match header.name {
-                Some((at, len)) => read_address(c, socket, at, len as u64)?,
+            let name = match header.name {
+                Some((at, len)) => Some(read_raw(c, at, len as u64)?),
                 None => None,
             };
             // ____sys_sendmsg: a control buffer past INT_MAX, or one that
@@ -8064,6 +8162,8 @@ pub(crate) fn dispatch(
             c.mem
                 .read(GuestAddr(header.control), &mut control)
                 .map_err(|_| Errno::EFAULT)?;
+            let len = header.iov.iter().map(|&(_, len)| len).sum();
+            let to = destination(socket, name.as_deref(), (len, a[2]))?;
             let mut bytes = Vec::new();
             header.memory().gather(c, &mut bytes)?;
             // One that more may be added to is copied, as `__ip_append_data`
@@ -8268,7 +8368,25 @@ pub(crate) fn connect_raw(
     nowait: bool,
 ) -> Result<u64, Errno> {
     socket.landlock(c, raw, crate::landlock::CONNECT_TCP)?;
-    socket.connect(c, parse_address(socket.family, raw)?, nowait)
+    if !socket.datagram {
+        return socket.connect(c, parse_address(socket.family, raw)?, nowait);
+    }
+    // An IPv6 one takes an IPv4 address too (`__ip6_datagram_connect`).
+    let address = if socket.family == Family::V6 && family_of(raw) == Some(AF_INET) {
+        if socket.options().v6_only {
+            Err(EAFNOSUPPORT)
+        } else {
+            ipv4_of(raw).map(|address| Some(mapped(address)))
+        }
+    } else {
+        parse_address(socket.family, raw)
+    };
+    if address.is_err() && family_of(raw).is_some() {
+        // `inet_dgram_connect` binds a port before the protocol looks at
+        // the address.
+        socket.take_port()?;
+    }
+    socket.connect(c, address?, nowait)
 }
 /// What fits of a packet in ICMP's error: 576 bytes of IPv4 less its
 /// header and ICMP's (`icmp_send`), or IPv6's minimum MTU less its header
@@ -10534,6 +10652,8 @@ mod tests {
             &Ipv4Addr::new(192, 0, 2, 1).to_ipv6_mapped().octets()
         );
         assert_eq!(parse_address(Family::V4, &mapped), Err(EAFNOSUPPORT));
+        assert_eq!(parse_address(Family::V4, &mapped[..15]), Err(Errno::EINVAL));
+        assert_eq!(parse_address(Family::V6, &raw), Err(Errno::EINVAL));
         assert_eq!(parse_address(Family::V4, &raw[..8]), Err(Errno::EINVAL));
         assert_eq!(parse_address(Family::V6, &mapped[..20]), Err(Errno::EINVAL));
         assert_eq!(parse_address(Family::V6, &[0, 0]), Ok(None));

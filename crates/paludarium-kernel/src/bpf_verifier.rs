@@ -3919,14 +3919,53 @@ fn added(insn: Insn, link: Link, before: Scalar, by: Scalar) -> Link {
     }
 }
 
-/// `adjust_ptr_min_max_vals` of a pointer and a scalar (`scalar` is the
-/// destination when `scalar_is_dst`), for a privileged loader, refusing
-/// what 7.0 or master refuses, but for an operation that is neither an
-/// addition nor a subtraction: as in master, its result is a number the
-/// verifier does not know, of any pointer that may be moved. A known scalar moves the fixed offset; one
-/// the verifier does not know moves a value's, a stack's or the context's
-/// variable offset, by the facts [`Scalar::moved`] has of the operation.
+/// What an operation of a pointer and a scalar gives (`scalar` is the
+/// destination when `scalar_is_dst`), for a privileged loader. Only a 64-bit
+/// sum or difference is still a pointer ([`moved_pointer`]); a 32-bit sum is
+/// refused, and all else is a number the verifier does not know, as in
+/// master (7.0 refuses what is neither sum nor difference).
+///
+/// That is safe whatever the number is: it is no address to any later
+/// check, and a privileged loader may have a pointer's bits as a number
+/// anyway, by a 32-bit difference. What may not be moved may not be made a
+/// number either, but for that difference.
 fn pointer_math(
+    insn: Insn,
+    ptr: Ptr,
+    base: i32,
+    scalar: Scalar,
+    scalar_is_dst: bool,
+) -> Checked<Reg> {
+    let dst = insn.dst;
+    let adds_nothing = insn.op() == alu::ADD && scalar.known() == Some(0);
+    let fixed_in_place = match ptr {
+        Ptr::MaybeNull(..) => Some(", null-check it first"),
+        Ptr::Map(_) if !adds_nothing => Some(""),
+        _ => None,
+    };
+    match (insn.op(), insn.class() == class::ALU64, fixed_in_place) {
+        (alu::SUB, false, _) => Ok(UNKNOWN),
+        (alu::ADD, false, _) => refuse(
+            EACCES,
+            format!("R{dst} 32-bit pointer arithmetic prohibited"),
+        ),
+        (_, _, Some(advice)) => refuse(
+            EACCES,
+            format!(
+                "R{dst} pointer arithmetic on {} prohibited{advice}",
+                ptr.name()
+            ),
+        ),
+        (alu::ADD | alu::SUB, true, None) => moved_pointer(insn, ptr, base, scalar, scalar_is_dst),
+        _ => Ok(UNKNOWN),
+    }
+}
+
+/// `ptr` at `base` with `scalar` added to it or taken from it. A known
+/// scalar moves the fixed offset; one the verifier does not know moves a
+/// value's, a stack's or the context's variable offset, by the facts
+/// [`Scalar::moved`] has of the operation.
+fn moved_pointer(
     insn: Insn,
     ptr: Ptr,
     base: i32,
@@ -3935,36 +3974,6 @@ fn pointer_math(
 ) -> Checked<Reg> {
     let op = insn.op();
     let dst = insn.dst;
-    let number = !matches!(op, alu::ADD | alu::SUB);
-    if insn.class() != class::ALU64 && !number {
-        if op == alu::SUB {
-            return Ok(UNKNOWN);
-        }
-        return refuse(
-            EACCES,
-            format!("R{dst} 32-bit pointer arithmetic prohibited"),
-        );
-    }
-    if let Ptr::MaybeNull(..) = ptr {
-        return refuse(
-            EACCES,
-            format!(
-                "R{dst} pointer arithmetic on {} prohibited, null-check it first",
-                ptr.name()
-            ),
-        );
-    }
-    if let Ptr::Map(_) = ptr
-        && !(scalar.known() == Some(0) && op == alu::ADD)
-    {
-        return refuse(
-            EACCES,
-            format!("R{dst} pointer arithmetic on {} prohibited", ptr.name()),
-        );
-    }
-    if number {
-        return Ok(UNKNOWN);
-    }
     let var = match ptr {
         Ptr::Value(_, var) | Ptr::Stack(_, var) | Ptr::Ctx(var) => var,
         _ => FIXED,
@@ -6948,6 +6957,38 @@ mod tests {
             refused(&inner(12, &[i(0x07, 1, 0, 0, 8)])),
             eacces("R1 pointer arithmetic on map_ptr prohibited")
         );
+        // What each operation makes of either, 64-bit or not. Only a 32-bit
+        // difference is a number, and only the map plus 0 is still the map.
+        let wide = "32-bit pointer arithmetic prohibited";
+        let null = "pointer arithmetic on map_ptr_or_null prohibited, null-check it first";
+        let map = "pointer arithmetic on map_ptr prohibited";
+        let on = |r: i32, line: &str| eacces(&format!("R{r} {line}"));
+        for imm in [0, 3] {
+            for op in [alu::ADD, alu::SUB, alu::MUL, alu::AND, alu::XOR, alu::LSH] {
+                for class in [class::ALU, class::ALU64] {
+                    let insn = |r: u8| [i(class | op, r, 0, 0, imm)];
+                    let (or_null, checked) = (unchecked(&insn(0)), inner(12, &insn(1)));
+                    match (op, class) {
+                        (alu::ADD, class::ALU) => {
+                            assert_eq!(refused(&or_null), on(0, wide));
+                            assert_eq!(refused(&checked), on(1, wide));
+                        }
+                        (alu::SUB, class::ALU) => {
+                            ok(&or_null);
+                            ok(&checked);
+                        }
+                        _ => {
+                            assert_eq!(refused(&or_null), on(0, null));
+                            if op == alu::ADD && imm == 0 {
+                                ok(&checked);
+                            } else {
+                                assert_eq!(refused(&checked), on(1, map));
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
 
     #[test]

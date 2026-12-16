@@ -501,16 +501,50 @@ struct Numbers {
     reboot: Option<i32>,
 }
 impl Numbers {
-    /// The next number below `pid_max` that no task has ([`next_number`]),
-    /// as `idr_alloc_cyclic` skips those `set_tid` took; `EAGAIN` when
-    /// there is none.
-    fn next_free(&mut self, pid_max: u32) -> Result<u32, Errno> {
-        let number = next_number(self.last, pid_max, |number| {
-            self.by_number.contains_key(&number)
-        })
-        .ok_or(Errno::EAGAIN)?;
-        self.last = number;
-        Ok(number)
+    /// The number a new task is to have: `wanted`, which `set_tid` gives, or
+    /// the next free one below `pid_max` ([`next_number`]; `EAGAIN` when
+    /// there is none). `EEXIST` for a wanted one that a task has, and
+    /// `EINVAL` for one other than 1 while there is no init. The numbering
+    /// starts at 1 until there is, whatever was picked for a task that then
+    /// failed.
+    fn pick(&mut self, wanted: Option<u32>, pid_max: u32) -> Result<u32, Errno> {
+        if self.init.is_none() {
+            self.last = 0;
+        }
+        let used = |number| self.by_number.contains_key(&number);
+        if let Some(number) = wanted {
+            return if used(number) {
+                Err(Errno::EEXIST)
+            } else if number != 1 && self.init.is_none() {
+                Err(Errno::EINVAL)
+            } else {
+                Ok(number)
+            };
+        }
+        self.last = next_number(self.last, pid_max, used).ok_or(Errno::EAGAIN)?;
+        Ok(self.last)
+    }
+}
+/// The numbers picked for a task about to be made in the nested PID
+/// namespaces it joins, from its own out, which stay locked until it has
+/// them ([`Seats::fill`]). Dropped, they leave no task: only the numbers
+/// handed out in turn have moved on.
+pub(crate) struct Seats<'a>(Vec<(std::sync::MutexGuard<'a, Numbers>, u32)>);
+impl Seats<'_> {
+    /// Whether each namespace still takes tasks: not once its init has
+    /// exited.
+    pub(crate) fn open(&self) -> bool {
+        self.0.iter().all(|(numbers, _)| !numbers.closed)
+    }
+    /// Gives task `id` its numbers; one numbered 1 is the init there.
+    pub(crate) fn fill(self, id: u32) {
+        for (mut numbers, number) in self.0 {
+            numbers.by_task.insert(id, number);
+            numbers.by_number.insert(number, id);
+            if number == 1 {
+                numbers.init = Some(id);
+            }
+        }
     }
 }
 impl Namespace {
@@ -635,58 +669,35 @@ impl Namespace {
         levels.reverse();
         levels
     }
-    /// Gives task `id` a number in this PID namespace and in each one it is
-    /// in but the first, as Linux's `alloc_pid`: the numbers of `set_tid`
-    /// (`clone3`'s), from this namespace out, then the next free one below
-    /// each other's `pid_max` (`EAGAIN` when there is none). `EEXIST` for a
-    /// number of `set_tid` that is taken, then `ENOMEM` when the init of any
-    /// of them has exited (as in Linux master, since b64a9f67e082), and the
-    /// first task of a namespace is its init. On a failure it has no number
-    /// in any, and a namespace with no init yet still gives 1 next.
-    pub(crate) fn enter(&self, id: u32, set_tid: &[u32]) -> Result<(), Errno> {
-        if self.is_first() {
-            return Ok(());
-        }
-        {
-            let mut numbers = self.numbers();
-            if numbers.init.is_none() {
-                numbers.last = 0;
-            }
-        }
-        let mut at = self;
-        let mut level = 0;
-        while let Some(parent) = &at.pids.parent {
-            let mut numbers = at.numbers();
-            let number = match set_tid.get(level) {
-                Some(&number) if numbers.by_number.contains_key(&number) => Err(Errno::EEXIST),
-                Some(&number) => Ok(number),
-                None => numbers.next_free(at.pid_max()),
-            };
-            let number = match number {
-                Ok(number) => number,
-                Err(error) => {
-                    drop(numbers);
-                    self.leave(id);
-                    return Err(error);
-                }
-            };
-            numbers.by_task.insert(id, number);
-            numbers.by_number.insert(number, id);
-            drop(numbers);
-            at = parent;
-            level += 1;
-        }
-        let levels = self.levels();
-        if levels.iter().any(|level| level.numbers().closed) {
-            self.leave(id);
+    /// Picks a new task's numbers in this PID namespace and each one it is in
+    /// but the first: those `wanted`, from this one out, and then the next
+    /// free ones ([`Numbers::pick`]).
+    pub(crate) fn seats(&self, wanted: &[u32]) -> Result<Seats<'_>, Errno> {
+        let wanted = wanted
+            .iter()
+            .copied()
+            .map(Some)
+            .chain(std::iter::repeat(None));
+        std::iter::successors(Some(self), |space| space.pids.parent.as_deref())
+            .filter(|space| !space.is_first())
+            .zip(wanted)
+            .map(|(space, wanted)| {
+                let mut numbers = space.numbers();
+                let number = numbers.pick(wanted, space.pid_max())?;
+                Ok((numbers, number))
+            })
+            .collect::<Result<_, _>>()
+            .map(Seats)
+    }
+    /// Makes `id` a task here, as [`crate::processes::Processes::allocate_in`]
+    /// does.
+    #[cfg(test)]
+    pub(crate) fn enter(&self, id: u32, wanted: &[u32]) -> Result<(), Errno> {
+        let seats = self.seats(wanted)?;
+        if !seats.open() {
             return Err(Errno::ENOMEM);
         }
-        for level in levels {
-            let mut numbers = level.numbers();
-            if numbers.by_task.get(&id) == Some(&1) {
-                numbers.init = Some(id);
-            }
-        }
+        seats.fill(id);
         Ok(())
     }
     /// Forgets task `id`, which is gone, in this PID namespace and in each
@@ -1156,7 +1167,11 @@ mod tests {
         // 1 in the new namespace, and one taken in the other.
         assert_eq!(inner.pid.enter(8, &[1, 1]), Err(Errno::EEXIST));
         assert_eq!(inner.pid.init(), None);
-        inner.pid.numbers().last = 1;
+        // 1 picked in turn, and then none free in the other.
+        outer.pid.set_pid_max(2);
+        assert_eq!(inner.pid.enter(8, &[]), Err(Errno::EAGAIN));
+        assert_eq!(inner.pid.number(8), 0);
+        outer.pid.set_pid_max(PID_MAX);
         inner.pid.enter(9, &[]).unwrap();
         assert_eq!((inner.pid.number(9), inner.pid.init()), (1, Some(9)));
     }

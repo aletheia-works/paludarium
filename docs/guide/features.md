@@ -7646,7 +7646,8 @@ kernel.
   `delegate_maps`, `delegate_progs` and `delegate_attachs` take names of
   Linux master's UAPI enums (in any case, without their `BPF_`,
   `BPF_MAP_TYPE_` or `BPF_PROG_TYPE_` prefix), numbers (`EINVAL`, `ERANGE`)
-  or `any`, joined by `:`, and need `CAP_SYS_ADMIN` (`EPERM`); mountinfo
+  or `any`, joined by `:`, each adding its bits, and need `CAP_SYS_ADMIN`
+  (`EPERM`); mountinfo
   shows them as `bpf_show_options` does, by name, `any` or in hex, after
   the mount root's owner and mode as they are now (a `chmod` or `chown` of
   it shows). Its

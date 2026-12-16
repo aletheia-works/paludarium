@@ -367,6 +367,16 @@ fn map_create_refuses_each_attribute_linux_refuses() {
         ),
         einval
     );
+    // Node 0, the one there is, and NUMA_NO_NODE, which is any node, so
+    // that an LRU hash may have lists of each CPU's own with it.
+    let on =
+        |kind: u32, flags: u32, node: u32| map(kind, 4, 8, 4, flags | F_NUMA_NODE).half(24, node);
+    make(&mut k, &mut t, &m, on(ARRAY, 0, 0));
+    make(&mut k, &mut t, &m, on(ARRAY, 0, !0));
+    make(&mut k, &mut t, &m, on(LRU_HASH, F_NO_COMMON_LRU, !0));
+    for (kind, flags, node) in [(ARRAY, 0, !0 - 1), (LRU_HASH, F_NO_COMMON_LRU, 0)] {
+        assert_eq!(create(&mut k, &mut t, &m, on(kind, flags, node)), einval);
+    }
     assert_eq!(create(&mut k, &mut t, &m, map(1000, 4, 8, 4, 0)), einval);
     // BTF: a key's type without a value's, a vmlinux value's type for a
     // map that is no struct_ops, and a descriptor that is not BTF.

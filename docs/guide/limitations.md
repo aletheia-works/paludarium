@@ -1115,7 +1115,9 @@ still follow 7.0 and are moving to master
   bytes, a structure that runs into an unmapped page is `EFAULT` with
   nothing written, and a part of `hash` that is not 0 (a length from 89 to
   95 bytes) asks for a SHA-256 and is `EINVAL`. The unit tests cover these,
-  not the differential tests.
+  not the differential tests. So too a number in a BPF file system's
+  `delegate_*` option: it adds to the names before it, as on master
+  (4151f3558d6e), where the test machines' Linux 7.0 forgets them.
 - **Virtual CPUs**: a thread that has registered `rseq` runs on a virtual
   CPU, not on a CPU of the host's, so the CPU its area and `getcpu` show is
   not where the host runs it, and `/proc/<pid>/stat` shows CPU 0. Its

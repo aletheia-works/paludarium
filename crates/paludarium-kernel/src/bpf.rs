@@ -380,6 +380,8 @@ pub(crate) struct Map {
     flags: u32,
     /// `map_extra`, which only the types `TYPES_WITH_EXTRA` names may have.
     extra: u64,
+    /// The NUMA node it was asked to be on, [`NO_NODE`] for any.
+    node: i32,
     name: [u8; 16],
     id: u32,
     /// The table that holds the ID, which gives it back when the map goes.
@@ -716,6 +718,7 @@ struct Wanted {
     max_entries: u32,
     flags: u32,
     extra: u64,
+    node: i32,
 }
 
 impl Wanted {
@@ -746,10 +749,22 @@ fn create(c: &mut Context<'_>, attr: &[u8], log: &Log) -> Result<u64, Errno> {
     new_fd(c, map, access)
 }
 
+/// `NUMA_NO_NODE`: any node's memory will do.
+const NO_NODE: i32 = -1;
+
+/// The NUMA node a map is asked to be on. `numa_node` counts only with
+/// `BPF_F_NUMA_NODE`, and may say [`NO_NODE`] even then.
+fn node_of(attr: &[u8]) -> i32 {
+    if half(attr, 16) & flag::NUMA_NODE == 0 {
+        return NO_NODE;
+    }
+    half(attr, 24).cast_signed()
+}
+
 /// The first thing wrong with the attributes of a map whatever its type
 /// holds, as the log says it. All are `EINVAL`.
 fn misfit(attr: &[u8]) -> Option<&'static str> {
-    let (kind, flags, node) = (half(attr, 0), half(attr, 16), half(attr, 24));
+    let kind = half(attr, 0);
     let (key_type, value_type, kernel_type) = (half(attr, 52), half(attr, 56), half(attr, 60));
     let faults = [
         // Past excl_prog_hash_size, the command's last member.
@@ -773,7 +788,7 @@ fn misfit(attr: &[u8]) -> Option<&'static str> {
         ),
         // There is one NUMA node, 0.
         (
-            flags & flag::NUMA_NODE != 0 && node != 0,
+            !matches!(node_of(attr), NO_NODE | 0),
             "Invalid numa_node.\n",
         ),
         (kind >= TYPE_MAX, "Invalid map_type.\n"),
@@ -796,6 +811,7 @@ fn build(c: &mut Context<'_>, attr: &[u8]) -> Result<Map, Refusal> {
         max_entries: half(attr, 12),
         flags: flags & !flag::TOKEN_FD,
         extra: word(attr, 64),
+        node: node_of(attr),
     };
     fits_type(c, wanted)?;
     // A map offloaded to a device needs one that takes it: none does.
@@ -840,6 +856,7 @@ fn fits_type(c: &Context<'_>, wanted: Wanted) -> Result<(), Errno> {
         value_size,
         max_entries,
         flags,
+        node,
         ..
     } = wanted;
     // The map type's `map_alloc_check`.
@@ -892,7 +909,7 @@ fn fits_type(c: &Context<'_>, wanted: Wanted) -> Result<(), Errno> {
                 return Err(ENOTSUPP);
             }
             // Lists of their own for each CPU are on no one NUMA node.
-            if flags & flag::NO_COMMON_LRU != 0 && flags & flag::NUMA_NODE != 0 {
+            if flags & flag::NO_COMMON_LRU != 0 && node != NO_NODE {
                 return Err(Errno::EINVAL);
             }
             if max_entries == 0 || key_size == 0 || value_size == 0 {
@@ -944,6 +961,7 @@ fn empty(c: &mut Context<'_>, wanted: Wanted, inner_fd: u32) -> Result<Map, Errn
         max_entries,
         flags,
         extra: map_extra,
+        node,
     } = wanted;
     if c.processes.sysctls.unprivileged_bpf_disabled() != 0 && !bpf_capable(c) {
         return Err(Errno::EPERM);
@@ -1027,6 +1045,7 @@ fn empty(c: &mut Context<'_>, wanted: Wanted, inner_fd: u32) -> Result<Map, Errn
         max_entries,
         flags,
         extra: map_extra,
+        node,
         name: [0; 16],
         id: 0,
         ids: Arc::clone(&c.processes.bpf_maps),
@@ -2064,8 +2083,8 @@ impl Map {
     /// (`check_ptr_to_map_access`), up to the end of its name, laid out as
     /// the verifier describes it: the type, the sizes, `max_entries`,
     /// `map_extra`, the flags it keeps (`bpf_map_flags_retain_permanent`),
-    /// the ID, `numa_node` (`NUMA_NO_NODE` unless `BPF_F_NUMA_NODE` names
-    /// node 0, the only one) and the name, after the SHA-256 that was last
+    /// the ID, `numa_node` ([`NO_NODE`], or 0, the only node, where the
+    /// map asked for it) and the name, after the SHA-256 that was last
     /// asked for. No map has BTF; the pointers, which the verifier lets no
     /// program load, are 0.
     pub(crate) fn prog_struct(&self) -> [u8; MAP_MEMBERS_END] {
@@ -2082,12 +2101,7 @@ impl Map {
         put("map_extra", &self.extra.to_le_bytes());
         put("map_flags", &self.flags.to_le_bytes());
         put("id", &self.id.to_le_bytes());
-        let node: i32 = if self.flags & flag::NUMA_NODE != 0 {
-            0
-        } else {
-            -1
-        };
-        put("numa_node", &node.to_le_bytes());
+        put("numa_node", &self.node.to_le_bytes());
         put("name", &self.name);
         out
     }
@@ -3319,6 +3333,11 @@ mod tests {
             max_entries,
             flags,
             extra: 0,
+            node: if flags & flag::NUMA_NODE == 0 {
+                NO_NODE
+            } else {
+                0
+            },
             name: [0; 16],
             id,
             ids: Arc::clone(ids),

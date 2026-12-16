@@ -6430,7 +6430,7 @@ master の動作を確かめており、本物のカーネルとは比べてい�
   `delegate_cmds`、`delegate_maps`、`delegate_progs`、`delegate_attachs` は、Linux master の
   UAPI の列挙の名前（大文字小文字を問わず、`BPF_`、`BPF_MAP_TYPE_`、`BPF_PROG_TYPE_` の
   接頭辞を除いたもの）、数（`EINVAL`、`ERANGE`）、`any` を `:` でつないで受け取り、
-  `CAP_SYS_ADMIN` を求めます（`EPERM`）。mountinfo は `bpf_show_options` と同じく、マウントの
+  それぞれのビットを足し合わせます。`CAP_SYS_ADMIN` を求めます（`EPERM`）。mountinfo は `bpf_show_options` と同じく、マウントの
   ルートの今の所有者とモード（`chmod` や `chown` のあとのもの）に続けて、名前、`any`、16 進数で
   見せます。`statfs` は `BPF_FS_MAGIC` で、大きさも inode もなく、
   マウントし直しはスーパーブロックのフラグだけを変えます。どちらのコマンドも自分のフラグ

@@ -286,6 +286,8 @@ static int case_calls(void) {
     a = map_attr(TYPE_ARRAY, 4, 8, 4, F_NUMA_NODE);
     a.numa_node = 5000;
     create("numa node", a);
+    a.numa_node = -1;
+    create("any numa node", a);
     a = map_attr(TYPE_ARRAY, 4, 8, 4, 0);
     a.map_extra = 1;
     create("extra", a);
@@ -787,6 +789,9 @@ static int case_lru(void) {
     create("lru no prealloc", map_attr(TYPE_LRU_HASH, 4, 8, 4, F_NO_PREALLOC));
     create("lru no common lru numa", map_attr(TYPE_LRU_HASH, 4, 8, 4, F_NO_COMMON_LRU | F_NUMA_NODE));
     create("lru numa", map_attr(TYPE_LRU_HASH, 4, 8, 4, F_NUMA_NODE));
+    union attr any = map_attr(TYPE_LRU_HASH, 4, 8, 4, F_NO_COMMON_LRU | F_NUMA_NODE);
+    any.numa_node = -1;
+    create("lru no common lru any numa", any);
     create("lru key 0", map_attr(TYPE_LRU_HASH, 0, 8, 4, 0));
     create("lru entries 0", map_attr(TYPE_LRU_HASH, 4, 8, 0, 0));
     create("lru mmapable", map_attr(TYPE_LRU_HASH, 4, 8, 4, F_MMAPABLE));

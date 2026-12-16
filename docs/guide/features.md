@@ -496,7 +496,9 @@ kernel.
   06074fbbf092), `CLOSE_RANGE_EXCEPT` acts on the descriptors outside the
   range instead, and `CLOSE_RANGE_CLOEXEC_ONLY` closes only those that are
   close-on-exec; with `CLOSE_RANGE_CLOEXEC` it is `EINVAL`. Unknown flags and
-  `first` above `last` give `EINVAL`.
+  `first` above `last` give `EINVAL`. As in Linux, it closes the files from
+  the highest descriptor down, and so do the end of the last task with the
+  table and `execve` with the close-on-exec ones.
 
 - Every system call reads its arguments at the width of the C type Linux
   declares them with, as Linux's syscall wrappers cast the registers before

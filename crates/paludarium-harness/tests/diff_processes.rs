@@ -630,6 +630,7 @@ mod linux {
         // Makes network namespaces, and its checks depend on CAP_SYS_ADMIN.
         inet_diag_device => ("inet-diag-device", "inet-diag-device", root),
         inotify_calls => ("inotify-calls", "inotify"),
+        inotify_close_order => ("inotify-close-order", "inotify"),
         inotify_content => ("inotify-content", "inotify"),
         inotify_directory => ("inotify-directory", "inotify"),
         inotify_exec => ("inotify-exec", "inotify"),

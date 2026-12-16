@@ -16189,6 +16189,25 @@ mod inotify {
         assert_eq!(f.ret(3, &[fd]), 0);
         n
     }
+    /// The files `close_range` closes go from the highest number down,
+    /// whatever order they were opened in.
+    #[test]
+    fn close_range_closes_the_highest_descriptor_first() {
+        let mut f = fixture();
+        let top = put(&f, DATA + 0x400, b"/");
+        let numbers = [(b"/a", 12), (b"/b", 14), (b"/c", 11), (b"/d", 13)];
+        for (name, number) in numbers {
+            let fd = f.ret(2, &[put(&f, DATA + 0x800, name), 0o102, 0o644]);
+            assert_eq!(f.ret(33, &[fd, number]), number);
+            assert_eq!(f.ret(3, &[fd]), 0);
+        }
+        let ifd = f.ret(INIT1, &[IN_NONBLOCK]);
+        // IN_CLOSE_WRITE
+        assert_eq!(f.ret(ADD, &[ifd, top, 8]), 1);
+        assert_eq!(f.ret(436, &[11, 14, 0]), 0);
+        let names: Vec<_> = events(&mut f, ifd).into_iter().map(|e| e.3).collect();
+        assert_eq!(names, [b"b", b"d", b"a", b"c"]);
+    }
     #[test]
     fn the_last_mapping_of_an_unlinked_file_lets_it_go() {
         let mut f = fixture();

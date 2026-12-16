@@ -1056,7 +1056,8 @@ impl Files {
     /// files the table held (`put_files_struct`), deciding that with the
     /// release itself so that two tasks ending together cannot both miss it.
     /// That last task also gets the table's number, whose record locks then
-    /// go (`locks_remove_posix` of each file `close_files` closes).
+    /// go (`locks_remove_posix` of each file `close_files` closes). The files
+    /// are in the order Linux closes them, from the highest descriptor down.
     pub(crate) fn release_descriptors(&mut self) -> (Option<u64>, Vec<Descriptor>) {
         let fds = std::mem::replace(&mut self.fds, Arc::new(Mutex::new(BTreeMap::new())));
         let table = std::mem::replace(&mut self.table, Arc::new(Table::new()));
@@ -1068,6 +1069,7 @@ impl Files {
                     .into_inner()
                     .unwrap_or_else(PoisonError::into_inner)
                     .into_values()
+                    .rev()
                     .collect();
                 (Some(table.0), descriptors)
             },
@@ -1100,17 +1102,21 @@ impl Files {
     }
     /// Takes out the descriptors marked close-on-exec, for exec to close,
     /// when no other task shares this table; one that does keeps the files
-    /// open in it, as Linux's `unshare_files` gives exec a copy first.
+    /// open in it, as Linux's `unshare_files` gives exec a copy first. They
+    /// are in the order to close them, from the highest descriptor down.
     pub(crate) fn take_close_on_exec(&self) -> Vec<Descriptor> {
         if Arc::strong_count(&self.fds) != 1 {
             return Vec::new();
         }
-        self.fds
+        let mut closed: Vec<_> = self
+            .fds
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .extract_if(.., |_, descriptor| descriptor.cloexec)
             .map(|(_, descriptor)| descriptor)
-            .collect()
+            .collect();
+        closed.reverse();
+        closed
     }
     /// The table exec goes on with: its own copy of a shared one
     /// ([`Self::unshared`]), without the descriptors marked close-on-exec.
@@ -4352,9 +4358,10 @@ fn close_range(c: &mut Context<'_>, a: [u64; 6]) -> Result<u64, Errno> {
     let closed = fds
         .extract_if(.., |&n, d| range.selects(n, d.cloexec))
         .collect::<Vec<_>>();
-    // The closed files are released only after the table is unlocked.
+    // The closed files are released only after the table is unlocked, from
+    // the highest descriptor down.
     drop(fds);
-    for descriptor in closed.into_iter().map(|(_, d)| d) {
+    for (_, descriptor) in closed.into_iter().rev() {
         crate::record_locks::closed(c, &descriptor);
         crate::mqueue::closed(c, &descriptor);
         crate::dnotify::closed(c, &descriptor);
@@ -9356,6 +9363,30 @@ mod files_tests {
         assert_eq!(f.release_descriptors().0, None);
         assert_ne!(f.table(), table);
         assert_eq!(shared.release_descriptors().0, Some(table));
+    }
+    /// A task that ends and an exec close the highest descriptor first.
+    #[test]
+    fn descriptors_closed_together_go_from_the_highest_down() {
+        let fs = MemFs::new();
+        let mut f = Files::default();
+        for (fd, path, cloexec) in [
+            (4, b"/a", true),
+            (9, b"/b", false),
+            (2, b"/c", true),
+            (7, b"/d", true),
+            (3, b"/e", false),
+        ] {
+            f.fill(
+                fd,
+                Descriptor {
+                    cloexec,
+                    ..d(&fs, path)
+                },
+            );
+        }
+        let paths = |of: Vec<Descriptor>| of.into_iter().map(|d| d.path).collect::<Vec<_>>();
+        assert_eq!(paths(f.take_close_on_exec()), [b"/d", b"/a", b"/c"]);
+        assert_eq!(paths(f.release_descriptors().1), [b"/b", b"/e"]);
     }
     #[test]
     fn exec_takes_the_close_on_exec_descriptors_of_a_table_of_its_own() {

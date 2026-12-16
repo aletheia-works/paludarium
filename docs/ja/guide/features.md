@@ -435,7 +435,9 @@ master の動作を確かめており、本物のカーネルとは比べてい�
   06074fbbf092）と同じく、`CLOSE_RANGE_EXCEPT` は代わりに範囲の外のディスクリプタを扱い、
   `CLOSE_RANGE_CLOEXEC_ONLY` は close-on-exec のものだけを閉じます。後者を
   `CLOSE_RANGE_CLOEXEC` と一緒に渡すと `EINVAL` です。未知のフラグや `last` より
-  大きい `first` は `EINVAL` です。
+  大きい `first` は `EINVAL` です。ファイルは Linux と同じく、番号の大きいディスクリプタから
+  順に閉じます。表を使う最後のタスクが終わるときと、`execve` が close-on-exec のものを
+  閉じるときも同じです。
 
 - どのシステムコールも、引数を Linux が宣言している C の型の幅で読みます。Linux の
   システムコールの入口が、呼び出しの前にレジスタをその型にキャストするのと同じです。

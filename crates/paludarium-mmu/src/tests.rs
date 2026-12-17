@@ -2574,6 +2574,40 @@ fn a_fill_over_a_guard_of_a_full_shmem_file_is_enomem_and_one_cached_is_eexist()
 }
 
 #[test]
+fn a_shmem_fill_without_memory_for_its_page_charges_nothing_to_the_file() {
+    // Memory for one page, which the first fill takes.
+    let meter = Arc::new(MemoryMeter::new(PAGE_SIZE));
+    let m = AddressSpace::new().with_memory_meter(Arc::clone(&meter));
+    let len = 2 * PAGE_SIZE;
+    let file = Tmpfs::new(len, 2, true);
+    let pages = SharedPages::new().with_source(file.clone());
+    let at = m
+        .map_shared(None, len, Prot::READ_WRITE, MappingKind::File)
+        .unwrap();
+    m.share_pages(at, len, &pages, 0, SharedWrites::Allowed)
+        .unwrap();
+    let view = m.view();
+    let end = at.0 + len;
+    view.userfault_register(at.0, end, 7, Userfault::MISSING)
+        .unwrap();
+    assert_eq!(
+        view.userfault_fill(at.0, end, at.0, Some(b"a"), false),
+        Ok(())
+    );
+    // Linux allocates the folio before it adds the page to the file
+    // (`__mfill_atomic_pte`): the file keeps its hole, and the mount
+    // nothing for it.
+    let second = at.0 + PAGE_SIZE;
+    for bytes in [Some(&b"b"[..]), None] {
+        assert_eq!(
+            view.userfault_fill(at.0, end, second, bytes, false),
+            Err(Errno::ENOMEM)
+        );
+        assert_eq!(file.held(), [0]);
+    }
+}
+
+#[test]
 fn faults_bring_shmem_pages_into_their_file_or_are_bus_errors() {
     let m = AddressSpace::new();
     let mut byte = [0];

@@ -8232,6 +8232,19 @@ impl AddressSpaceData {
         let poisoned = self.poisoned(page);
         let marked = self.uffd_markers.contains(page);
         let zero_page = bytes.is_none() && !file && shared.is_none();
+        // A file's page needs its bytes, zeros too: one without would be
+        // read from the file. They come first, as `__mfill_atomic_pte`
+        // allocates the folio before it adds the page to the file, so that
+        // nothing is charged to the mount for a page that cannot be had.
+        let contents = match bytes {
+            Some(bytes) => Some(
+                FrameBytes::new(self.meter.as_ref(), || page_words(bytes)).ok_or(Errno::ENOMEM)?,
+            ),
+            None if file => Some(
+                FrameBytes::new(self.meter.as_ref(), || page_words(&[])).ok_or(Errno::ENOMEM)?,
+            ),
+            None => None,
+        };
         if shared.is_some_and(|shared| shared.pages.has(page.wrapping_add(shared.shift)))
             || (file && shared.is_some() && self.shmem_holds(page))
         {
@@ -8263,17 +8276,6 @@ impl AddressSpaceData {
             }
             return Err(Errno::EEXIST);
         }
-        // A file's page needs its bytes, zeros too: one without would be
-        // read from the file.
-        let contents = match bytes {
-            Some(bytes) => Some(
-                FrameBytes::new(self.meter.as_ref(), || page_words(bytes)).ok_or(Errno::ENOMEM)?,
-            ),
-            None if file => Some(
-                FrameBytes::new(self.meter.as_ref(), || page_words(&[])).ok_or(Errno::ENOMEM)?,
-            ),
-            None => None,
-        };
         let mut entry = self.page(page, prot);
         if file && shared.is_none() {
             entry = Page {

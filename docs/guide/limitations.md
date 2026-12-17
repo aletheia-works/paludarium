@@ -724,19 +724,14 @@ still follow 7.0 and are moving to master
   page. A regular file's write that gives `EFAULT` with nothing written
   leaves its times and set-user-ID and set-group-ID bits as they were,
   where Linux has already updated the times and cleared the bits. A
-  `read` of a netlink or MCTP socket gives `EFAULT` even when the
-  data would not reach that page, where Linux succeeds. One of a stream of
-  the host's (standard input, or a FIFO or a device of a mounted directory),
-  which takes nothing back, asks only for the bytes before that page, and
-  with none there gives `EFAULT` without reading, where Linux's read of a
-  stream at its end is 0. aio's `IOCB_CMD_PREAD` and
-  `IOCB_CMD_PREADV` of a regular file give `EFAULT`, where Linux reads up
-  to the page. A netlink or MCTP `recvmsg` gives `EFAULT` before it takes
-  a message, even one too short to reach the page or with none queued
-  (`EAGAIN` on Linux), and leaves the message queued. Each of these
-  `EFAULT`s counts one `page-faults`, as a copy that faults does, where
+  `read` of a stream of the host's (standard input, or a FIFO or a device
+  of a mounted directory), which takes nothing back, asks only for the
+  bytes before that page, and with none there gives `EFAULT` without
+  reading, where Linux's read of a stream at its end is 0. aio's
+  `IOCB_CMD_PREAD` and `IOCB_CMD_PREADV` of a regular file give `EFAULT`,
+  where Linux reads up to the page. Each of these `EFAULT`s counts one `page-faults`, as a copy that faults does, where
   Linux counts none when it does not fault (`/dev/null`, a read whose data
-  does not reach the page, `recvmsg`).
+  does not reach the page).
 - **Two answers of AF_UNIX sockets that Linux 7.0 gives otherwise**: they
   follow Linux master, so the differential tests leave them out and unit
   tests check them. `SO_PEERPIDFD` with a length under 4 is `EINVAL`

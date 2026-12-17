@@ -902,9 +902,10 @@ pub(crate) fn dispatch(
             bytes.try_reserve(len).map_err(|_| Errno::ENOMEM)?;
             bytes.resize(len, 0);
             let (n, length, name) = receive(c, file, socket, &mut bytes, a[3])?;
-            c.mem
-                .write(GuestAddr(a[1]), &bytes[..n])
-                .map_err(|_| Errno::EFAULT)?;
+            // The message is taken: a copy that faults loses it.
+            if c.copy_out(a[1], &bytes[..n]) < n {
+                return Err(Errno::EFAULT);
+            }
             if a[4] != 0 {
                 crate::inet::write_address(c, &name, a[4], a[5])?;
             }
@@ -914,13 +915,17 @@ pub(crate) fn dispatch(
             if a[2] & MSG_CMSG_COMPAT != 0 {
                 return Err(Errno::EINVAL);
             }
-            let header = crate::sockets::message_header(c, a[1], true)?;
+            // `mctp_recvmsg` takes the message and then copies it out up to
+            // the page that faults (`EFAULT`, the message lost).
+            let header = crate::sockets::received_header(c, a[1])?;
             let total = header.iov.iter().map(|(_, len)| len).sum::<usize>();
             let mut bytes = Vec::new();
             bytes.try_reserve(total).map_err(|_| Errno::ENOMEM)?;
             bytes.resize(total, 0);
             let (n, length, name) = receive(c, file, socket, &mut bytes, a[2])?;
-            header.memory().scatter(c, &bytes[..n])?;
+            if header.memory().scatter_in_part(c, &bytes[..n]) < n {
+                return Err(Errno::EFAULT);
+            }
             if header.has_name {
                 if let Some((at, room)) = header.name {
                     let n = room.min(name.len());
@@ -961,6 +966,29 @@ fn receive(
     crate::files::wait_for_read_until(c, file, dontwait, wait, || {
         socket.receive(buf, flags & MSG_PEEK != 0)
     })
+}
+/// A `read` of an MCTP socket into `segments`, not every page of which can
+/// be written ([`crate::files`]'s `read_faulting`): as `mctp_recvmsg`, it
+/// takes the next message and copies it out up to the page that faults,
+/// `EFAULT` when the message reaches that page, which loses it. With
+/// `nowait` it does not wait (`RWF_NOWAIT`).
+pub(crate) fn read_in_part(
+    c: &mut Context<'_>,
+    file: &Arc<dyn FileHandle>,
+    segments: &[(u64, usize)],
+    nowait: bool,
+) -> Result<u64, Errno> {
+    let socket = of(file).ok_or(Errno::EBADF)?;
+    let total = segments.iter().map(|&(_, len)| len).sum::<usize>();
+    let mut bytes = Vec::new();
+    bytes.try_reserve(total).map_err(|_| Errno::ENOMEM)?;
+    bytes.resize(total, 0);
+    let flags = if nowait { MSG_DONTWAIT } else { 0 };
+    let (n, _, _) = receive(c, file, socket, &mut bytes, flags)?;
+    if crate::sockets::scatter_in_part(c, segments, &bytes[..n]) < n {
+        return Err(Errno::EFAULT);
+    }
+    Ok(n as u64)
 }
 /// Reads the `int` of a setsockopt (`EINVAL` for fewer than 4 bytes).
 fn option_int(c: &Context<'_>, at: u64, len: u64) -> Result<i32, Errno> {
@@ -1060,7 +1088,7 @@ fn get_option(c: &mut Context<'_>, socket: &MctpSocket, a: [u64; 6]) -> Result<u
             16 | 34 | 76 | 83 | 86 | 87 => return Err(EOPNOTSUPP),
             77 => return Err(crate::sockets::no_peer_pidfd(room)),
             17 => crate::sockets::NO_PEER_CREDENTIALS.to_vec(),
-            59 => return Err(Errno(61)),
+            59 => return Err(crate::sockets::ENODATA),
             57 | 71 => crate::sockets::cookie_option(
                 name as u32,
                 room,

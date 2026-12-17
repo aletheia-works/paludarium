@@ -45236,6 +45236,36 @@ int main(int argc, char **argv) {
             mctp_receive(b, MSG_OOB, 100, "9 oob");
             mctp_receive(b, 0, 2, "9 short");
             mctp_receive(b, 0, 100, "9 empty");
+            {
+                /* Into 2 bytes before a page that cannot be written: the
+                   message is taken, its first bytes copied, and then EFAULT
+                   loses it, unless MSG_PEEK keeps it. To peer 50, whose
+                   owned tags no other part takes. */
+                long page = sysconf(_SC_PAGESIZE);
+                char *two = mmap(NULL, 2 * page, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+                mprotect(two + page, page, PROT_NONE);
+                char *at = two + page - 2;
+                struct mctp_name to50 = mctp_name(0, 50, 1, 8);
+                mctp_send(c, &to50, sizeof to50, 5, "fault peek");
+                long r = netns_result(recv(a, at, 5, MSG_PEEK | MSG_DONTWAIT));
+                printf("fault peek: recv=%ld '%.2s'\n", r, at);
+                memset(at, 0, 2);
+                r = netns_result(read(a, at, 5));
+                printf("fault read: read=%ld '%.2s'\n", r, at);
+                mctp_receive(a, 0, 100, "fault read left");
+                mctp_send(c, &to50, sizeof to50, 5, "fault recvmsg");
+                memset(at, 0, 2);
+                struct iovec iov = {at, 5};
+                struct msghdr m = {.msg_iov = &iov, .msg_iovlen = 1};
+                r = netns_result(recvmsg(a, &m, MSG_DONTWAIT));
+                printf("fault recvmsg: recvmsg=%ld '%.2s'\n", r, at);
+                mctp_receive(a, 0, 100, "fault recvmsg left");
+                mctp_send(c, &to50, sizeof to50, 2, "fault fits");
+                memset(at, 0, 2);
+                r = netns_result(read(a, at, 5));
+                printf("fault fits: read=%ld '%.2s'\n", r, at);
+                munmap(two, 2 * page);
+            }
             name.type = 1;
             mctp_send(c, &name, sizeof name, 7, "to 9 again");
             mctp_receive(b, MSG_TRUNC, 2, "9 truncated");

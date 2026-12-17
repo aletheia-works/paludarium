@@ -3630,12 +3630,15 @@ pub(crate) fn with_option_length<T>(len: i32, f: impl FnOnce() -> T) -> (T, i32)
 /// asked for.
 pub(crate) const NO_PEER_CREDENTIALS: [u8; 12] =
     [0, 0, 0, 0, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff];
+/// `ENODATA`: `SO_PEERGROUPS` and `SO_PEERPIDFD` of a socket that records
+/// no peer.
+pub(crate) const ENODATA: Errno = Errno(61);
 /// `SO_PEERPIDFD` of a socket that records no peer process, as all but
 /// AF_UNIX: `EINVAL` for `room` too short for a pidfd's number (Linux
 /// master since fa827805a629; 7.0 looked for the peer first), else
 /// `ENODATA`.
 pub(crate) fn no_peer_pidfd(room: usize) -> Errno {
-    if room < 4 { Errno::EINVAL } else { Errno(61) }
+    if room < 4 { Errno::EINVAL } else { ENODATA }
 }
 /// `getsockopt`'s `*len` at `at` (EFAULT), or the length
 /// [`with_option_length`] keeps.

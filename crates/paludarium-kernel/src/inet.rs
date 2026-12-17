@@ -9826,7 +9826,7 @@ fn get_option(c: &mut Context<'_>, socket: &InetSocket, a: [u64; 6]) -> Result<u
         (1, 77) => return Err(crate::sockets::no_peer_pidfd(room)),
         (1, 17) => crate::sockets::NO_PEER_CREDENTIALS.to_vec(),
         // `SO_PEERGROUPS`: no peer's credentials (`ENODATA`).
-        (1, 59) => return Err(Errno(61)),
+        (1, 59) => return Err(crate::sockets::ENODATA),
         // `IP_MSFILTER` and `MCAST_MSFILTER`.
         (0, 41 | 48) => return sources::get4(c, socket, name, (at, len_at, room)),
         (41, 48) if socket.family == Family::V6 => {

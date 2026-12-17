@@ -2355,6 +2355,33 @@ fn a_link_s_own_descriptor_shows_its_status_now() {
     assert_eq!(f.ret(94, &[DATA + 0x10, 1234, 1235]), 0);
     assert_eq!(fstat(&mut f).1, 1234);
 }
+/// A link renamed or removed after its `O_PATH | O_NOFOLLOW` open is still
+/// the descriptor's: `fstat` shows it as it is now, as Linux reads its
+/// inode, with no name left once it is removed.
+#[test]
+fn a_moved_or_removed_link_s_descriptor_shows_its_status_now() {
+    let mut f = fixture();
+    f.mem.write(GuestAddr(DATA), b"/file\0").unwrap();
+    f.mem.write(GuestAddr(DATA + 0x10), b"/link\0").unwrap();
+    f.mem.write(GuestAddr(DATA + 0x20), b"/moved\0").unwrap();
+    assert_eq!(f.ret(88, &[DATA, DATA + 0x10]), 0);
+    let link = f.ret(2, &[DATA + 0x10, 0o10000000 | 0o400000, 0]);
+    let fstat = |f: &mut Fixture| {
+        assert_eq!(f.ret(5, &[link, DATA + 0x400]), 0);
+        let mut st = [0u8; 144];
+        f.mem.read(GuestAddr(DATA + 0x400), &mut st).unwrap();
+        (
+            u64::from_le_bytes(st[16..24].try_into().unwrap()),
+            u32::from_le_bytes(st[24..28].try_into().unwrap()) & 0o170000,
+            u32::from_le_bytes(st[28..32].try_into().unwrap()),
+        )
+    };
+    assert_eq!(f.ret(82, &[DATA + 0x10, DATA + 0x20]), 0);
+    assert_eq!(f.ret(94, &[DATA + 0x20, 1234, 1235]), 0);
+    assert_eq!(fstat(&mut f), (1, 0o120000, 1234));
+    assert_eq!(f.ret(87, &[DATA + 0x20]), 0);
+    assert_eq!(fstat(&mut f), (0, 0o120000, 1234));
+}
 #[test]
 fn proc_fd_links_open_again_or_refuse() {
     let mut f = fixture();

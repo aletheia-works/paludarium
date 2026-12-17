@@ -63,13 +63,16 @@ impl HostFs for MemFs {
         };
         let node = t.node(id)?;
         let mut n = lock(&node);
-        if matches!(n.kind, Kind::Symlink(_)) {
+        // A symbolic link itself opens only as a path (`O_PATH |
+        // O_NOFOLLOW`), whose `fstat` reads the link's inode however it is
+        // renamed or removed since.
+        const O_PATH: u32 = 0o10000000;
+        if matches!(n.kind, Kind::Symlink(_)) && flags & (O_PATH | 131072) != O_PATH | 131072 {
             return Err(Errno(40));
         }
         // A socket file opens no file, as Linux's `no_open` (ENXIO); the
         // kernel opens a FIFO as a pipe before it comes here. With O_PATH
         // either opens, as only a path.
-        const O_PATH: u32 = 0o10000000;
         if matches!(n.kind, Kind::Special) && flags & O_PATH == 0 {
             return Err(Errno(6));
         }

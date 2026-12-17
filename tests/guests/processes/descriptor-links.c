@@ -387,6 +387,31 @@ static void below(void) {
     rmdir(top);
 }
 
+// A symbolic link opened with O_PATH | O_NOFOLLOW is the link itself:
+// renamed or removed, its descriptor's fstat shows it as it is now.
+static void link_moved(void) {
+    char top[] = "/tmp/descriptor-moved-XXXXXX", l[64], m[64];
+    need(mkdtemp(top) ? 0 : -1, "mkdtemp");
+    snprintf(l, sizeof l, "%s/link", top);
+    snprintf(m, sizeof m, "%s/moved", top);
+    need(symlink("target", l), "symlink");
+    int fd = open(l, O_PATH | O_NOFOLLOW);
+    need(fd, "open");
+    struct stat st;
+    need(rename(l, m), "rename");
+    struct timespec ts[2] = {{5, 0}, {6, 0}};
+    need(utimensat(AT_FDCWD, m, ts, AT_SYMLINK_NOFOLLOW), "utimensat");
+    fstat(fd, &st);
+    printf("moved link: kind %o, links %ld, the time %ld\n", st.st_mode & S_IFMT,
+           (long)st.st_nlink, st.st_mtime < 100 ? (long)st.st_mtime : 100L);
+    need(unlink(m), "unlink");
+    fstat(fd, &st);
+    printf("removed link: kind %o, links %ld, the time %ld\n", st.st_mode & S_IFMT,
+           (long)st.st_nlink, st.st_mtime < 100 ? (long)st.st_mtime : 100L);
+    close(fd);
+    rmdir(top);
+}
+
 // A pidfd's link opened with O_PATH is a descriptor of its path alone,
 // which none of the calls that take a pidfd takes (`fdget`'s EBADF), and
 // whose fdinfo shows no process; one opened to read is a pidfd again.
@@ -469,5 +494,6 @@ int main(void) {
     printf("ended %d\n", status);
     below();
     pidfd_path();
+    link_moved();
     return 0;
 }

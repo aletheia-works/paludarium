@@ -8924,9 +8924,12 @@ pub(crate) const O_PATH: u32 = 0o10000000;
 pub(crate) struct LinkPath {
     stat: FileStat,
     target: LinkTarget,
-    /// A link of a file system, at this path: its status is read there
-    /// while the path names it, as Linux's `fstat` reads the link's inode.
+    /// A link of a file system, at this path: its status is read from the
+    /// link itself, which the file system opened as a path, as Linux's
+    /// `fstat` reads the link's inode, or, on a file system that opens no
+    /// link, at the path while it names the link.
     node: Option<(Arc<dyn FileSystem>, Vec<u8>)>,
+    itself: Option<Arc<dyn FileHandle>>,
 }
 /// Where a [`LinkPath`] points.
 enum LinkTarget {
@@ -8948,6 +8951,7 @@ impl LinkPath {
                 stat: c.files.dev_nodes.stat(crate::devices::Entry::Link(target)),
                 target: LinkTarget::Fixed(target.to_vec()),
                 node: None,
+                itself: None,
             }));
         }
         // Its inode is of the process that opened it: a forked child reads
@@ -8969,6 +8973,7 @@ impl LinkPath {
                     stat: crate::proc::link_stat(d.file.flags()),
                     target: LinkTarget::Task(pinned()),
                     node: None,
+                    itself: None,
                 }));
             }
             Some(
@@ -8980,6 +8985,7 @@ impl LinkPath {
                     stat: own_stat(c, crate::proc::self_link_stat()),
                     target: LinkTarget::Task(pinned()),
                     node: None,
+                    itself: None,
                 }));
             }
             _ => {}
@@ -8989,6 +8995,7 @@ impl LinkPath {
                 stat: crate::proc::self_link_stat(),
                 target: LinkTarget::OwnProcess,
                 node: None,
+                itself: None,
             }));
         }
         if let Some(path) = task_path(c, p) {
@@ -9003,6 +9010,7 @@ impl LinkPath {
                         stat: crate::proc::self_link_stat(),
                         target: LinkTarget::Task(p.to_vec()),
                         node: None,
+                        itself: None,
                     }))
                 }
                 None => Ok(None),
@@ -9016,6 +9024,10 @@ impl LinkPath {
             Ok(stat) if stat.mode & 0o170000 == 0o120000 => Ok(Some(Self {
                 stat,
                 target: LinkTarget::Fixed(fs.readlink(p)?),
+                itself: fs
+                    .open(p, O_PATH | 0o400000, 0)
+                    .ok()
+                    .filter(|link| link.stat().is_ok_and(|now| now.inode == stat.inode)),
                 node: Some((fs, p.to_vec())),
             })),
             _ => Ok(None),
@@ -9052,6 +9064,9 @@ impl FileHandle for LinkPath {
         Err(Errno::EBADF)
     }
     fn stat(&self) -> Result<FileStat, Errno> {
+        if let Some(link) = &self.itself {
+            return link.stat();
+        }
         if let Some((fs, path)) = &self.node
             && let Ok(now) = fs.metadata(path, false)
             && now.inode == self.stat.inode

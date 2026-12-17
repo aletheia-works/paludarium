@@ -5587,7 +5587,8 @@ kernel.
   cannot change (`EOPNOTSUPP`), `chdir` finds no directory (`ENOTDIR`),
   `truncate` no regular file (`EINVAL`) and `execve` gives `ELOOP`.
   `fstat` of such a descriptor shows the link as it is now, with a time or
-  an owner set on it since the open, as Linux reads the link's inode.
+  an owner set on it since the open, as Linux reads the link's inode, also
+  once the link is renamed or removed (with no link left).
 
 - Inside a path, a link in `/proc/self/fd` (or `/dev/fd`), `/proc/self/cwd`
   and `/proc/self/exe` is jumped through as Linux's `nd_jump_link` does:

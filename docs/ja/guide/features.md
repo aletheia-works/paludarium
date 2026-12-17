@@ -5867,12 +5867,13 @@ master の動作を確かめており、本物のカーネルとは比べてい�
   `ENOTDIR`）。ソケットは Linux と同じく `ENXIO` です。eventfd、epoll、timerfd、
   signalfd、inotify のインスタンスも、Linux がその無名 inode を `no_open` で開くので
   `ENXIO` です。何も開かない `O_PATH` なら、そのソケットや inode そのもののディスクリプタに
-  なり、`O_DIRECTORY` なら `ENOTDIR` です。pidfd は、root が開いたときと同じく、そのプロセスの
-  別の記述として開きます（pidfs は自分の `open` を持ちません）。アクセスは開いたときの
-  もので、`O_NONBLOCK` も自分で持ち、プロセスが回収された後でも開けます。Linux は先に
-  inode のモード（root の 0600、pidfd は 0700）を確かめるので、ほかのユーザーは
-  `EACCES` になりますが、paludarium は root と同じように開きます。Linux 以外のホストからマウントした
-  ディレクトリの消されたファイルは、Linux なら開けますが、ここでは `ENXIO` です。
+  なり、`O_DIRECTORY` なら `ENOTDIR` です。pidfd は、root が開いたときと同じく、
+  そのプロセスの別の記述として開きます（pidfs は自分の `open` を持ちません）。
+  アクセスは開いたときのもので、`O_NONBLOCK` も自分で持ち、プロセスが回収された後でも
+  開けます。Linux は先に inode のモード（root の 0600、pidfd は 0700）を確かめるので、
+  ほかのユーザーは `EACCES` になりますが、paludarium は root と同じように開きます。
+  Linux 以外のホストからマウントしたディレクトリの消されたファイルは、Linux なら
+  開けますが、ここでは `ENXIO` です。
 
 - `/dev`（モード 0755）は、メモリのデバイスと、Linux のシステムがそこに置くリンクと、
   疑似端末の `ptmx` と `pts`（後述）を持ち、それだけを並べます。ゲストが `/dev` の下に作ったファイルは、開いたり `stat`

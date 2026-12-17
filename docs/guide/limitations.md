@@ -2410,7 +2410,7 @@ still follow 7.0 and are moving to master
   master since 9cc6bac1bebf and 45d2b37a37ab (an update's on the clock of
   the timeout it updates since dad82eb1805d). Linux 7.0, the kernel the
   differential tests run on, takes it on the first namespace's clocks, so
-  only unit tests check it.
+  only unit tests and the comparison on the latest kernel check it.
   The first PID namespace's `pid_max` starts at 4194304,
   Linux's highest, whatever the host's is. A message queue that goes with
   a registration its process left (it ended while another shared its

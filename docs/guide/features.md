@@ -6985,14 +6985,14 @@ kernel.
   gives `ENXIO`, as on Linux, and so do an eventfd, an epoll, a timerfd, a
   signalfd and an inotify instance, whose anonymous inode Linux opens with
   `no_open`; `O_PATH`, which opens nothing, gives a descriptor of the
-  socket or the inode itself, and `O_DIRECTORY` gives `ENOTDIR`. A pidfd
-  opens as another description of its process, as root opens it (pidfs
-  has no `open` of its own): with the access it is opened with and
-  `O_NONBLOCK` of its own, even after the process is reaped. Linux checks
-  the inode's mode first, root's 0600 (0700 for a pidfd), so another user
-  gets `EACCES`; paludarium opens it as for root. A removed file of a
-  directory mounted from a host other than Linux, which Linux can open,
-  gives `ENXIO` here.
+  socket or the inode itself, and `O_DIRECTORY` gives `ENOTDIR`, as for a
+  pipe and a pidfd. A pidfd opens as another description of its process,
+  as root opens it (pidfs has no `open` of its own): with the access it is
+  opened with and `O_NONBLOCK` of its own, even after the process is
+  reaped. Linux checks the inode's mode first, root's 0600 (0700 for a
+  pidfd), so another user gets `EACCES`; paludarium opens it as for root.
+  A removed file of a directory mounted from a host other than Linux,
+  which Linux can open, gives `ENXIO` here.
 
 - `/dev` (mode 0755) holds the memory devices, the links Linux systems
   keep there and the pseudo-terminals' `ptmx` and `pts` (below), and lists

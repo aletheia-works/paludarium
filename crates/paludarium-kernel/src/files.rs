@@ -11280,6 +11280,9 @@ fn reopen_descriptor(
         return Ok((result?, d.path.clone()));
     }
     match stat.mode & 0o170000 {
+        // A file no path names is no directory: a pipe, a pidfd, a socket or
+        // an anonymous inode.
+        _ if d.path.is_empty() && flags & 0o200000 != 0 => Err(Errno::ENOTDIR),
         // A pipe or a standard stream: a description of its own, which
         // checks the access it is opened with.
         0o010000 if d.path.is_empty() => Ok((d.file.reopen(flags)?, Vec::new())),
@@ -11289,9 +11292,8 @@ fn reopen_descriptor(
         _ if crate::mqueue::is_queue(&*d.file) => {
             Ok((crate::mqueue::reopened(c, &d.file, flags)?, d.path.clone()))
         }
-        // The rest of the files no path names: a socket or an anonymous
-        // inode is no directory, and `O_PATH` asks nothing of its open.
-        _ if d.path.is_empty() && flags & 0o200000 != 0 => Err(Errno::ENOTDIR),
+        // The rest of the files no path names, a socket or an anonymous
+        // inode: `O_PATH` asks nothing of its open.
         _ if d.path.is_empty() && flags & O_PATH != 0 => {
             Ok((PathOnly::of(Arc::clone(&d.file), flags), Vec::new()))
         }

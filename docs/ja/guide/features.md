@@ -5867,8 +5867,9 @@ master の動作を確かめており、本物のカーネルとは比べてい�
   `ENOTDIR`）。ソケットは Linux と同じく `ENXIO` です。eventfd、epoll、timerfd、
   signalfd、inotify のインスタンスも、Linux がその無名 inode を `no_open` で開くので
   `ENXIO` です。何も開かない `O_PATH` なら、そのソケットや inode そのもののディスクリプタに
-  なり、`O_DIRECTORY` なら `ENOTDIR` です。pidfd は、root が開いたときと同じく、
-  そのプロセスの別の記述として開きます（pidfs は自分の `open` を持ちません）。
+  なり、`O_DIRECTORY` なら、パイプや pidfd と同じく `ENOTDIR` です。pidfd は、
+  root が開いたときと同じく、そのプロセスの別の記述として開きます（pidfs は
+  自分の `open` を持ちません）。
   アクセスは開いたときのもので、`O_NONBLOCK` も自分で持ち、プロセスが回収された後でも
   開けます。Linux は先に inode のモード（root の 0600、pidfd は 0700）を確かめるので、
   ほかのユーザーは `EACCES` になりますが、paludarium は root と同じように開きます。

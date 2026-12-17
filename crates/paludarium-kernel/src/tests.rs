@@ -2318,6 +2318,13 @@ fn proc_fd_links_open_again_or_refuse() {
     assert!(held < 1 << 32, "{held:#x}");
     assert_eq!(f.ret(3, &[held]), 0);
     assert_eq!(f.ret(3, &[sock]), 0);
+    // Nor is a pidfd a directory.
+    let pid = f.ret(39, &[]);
+    let pidfd = f.ret(434, &[pid, 0]);
+    let link = format!("/proc/self/fd/{pidfd}\0");
+    f.mem.write(GuestAddr(path), link.as_bytes()).unwrap();
+    assert_eq!(f.ret(2, &[path, 0o200000]), errno(Errno::ENOTDIR));
+    assert_eq!(f.ret(3, &[pidfd]), 0);
     // A symbolic link's own descriptor: not followed again (ELOOP), and no
     // directory first (ENOTDIR).
     f.mem.write(GuestAddr(buf + 128), b"/tmp/to-x\0").unwrap();

@@ -45130,6 +45130,21 @@ int main(int argc, char **argv) {
             printf(" %d", value);
             printf(" protocol=%ld", netns_result(getsockopt(a, SOL_SOCKET, SO_PROTOCOL, &value, &len)));
             printf(" %d\n", value);
+            /* SO_PASSCRED, SO_PASSSEC, SO_PASSPIDFD and SO_PASSRIGHTS,
+               which Linux takes only on AF_UNIX (and netlink the first
+               two): EOPNOTSUPP both ways, after the int setsockopt needs.
+               SO_PEERPIDFD finds no peer process. */
+            const int unix_only[] = {16, 34, 76, 83};
+            for (int i = 0; i < 4; i++) {
+                int one = 1;
+                long set = netns_result(setsockopt(a, SOL_SOCKET, unix_only[i], &one, sizeof one));
+                long shorter = netns_result(setsockopt(a, SOL_SOCKET, unix_only[i], &one, 2));
+                len = sizeof value;
+                long get = netns_result(getsockopt(a, SOL_SOCKET, unix_only[i], &value, &len));
+                printf("option %d=%ld %ld %ld\n", unix_only[i], set, shorter, get);
+            }
+            len = sizeof value;
+            printf("peer pidfd=%ld\n", netns_result(getsockopt(a, SOL_SOCKET, 77, &value, &len)));
             printf("fionread=%ld\n", netns_result(ioctl(a, FIONREAD, &value)));
             printf("ioctl other=%ld\n", netns_result(ioctl(a, 0x89e5, &value)));
             /* Sends that go nowhere: no address, or none to reach. */

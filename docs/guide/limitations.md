@@ -743,6 +743,14 @@ still follow 7.0 and are moving to master
   (fa827805a629), where 7.0 makes the pidfd and gives part of its number;
   `SIOCATMARK` on a datagram or packet socket is `EOPNOTSUPP`
   (d119775f2bad), where 7.0.0 answers 0.
+- **`SO_PEERPIDFD` and the thread pidfd options of other sockets**: inet,
+  netlink and MCTP sockets record no peer process, so their `SO_PEERPIDFD`
+  is `ENODATA`, but `EINVAL` with a length under 4 (fa827805a629), where
+  Linux 7.0 gives `ENODATA`. They refuse `SO_PASSPIDFD_THREAD` and
+  `SO_PEERPIDFD_THREAD` with `EOPNOTSUPP` (be3a5e06b9a1, e10899b2a0),
+  where 7.0, which has neither, gives `ENOPROTOOPT`. These follow Linux
+  master, so unit tests check them; the differential tests compare only
+  `SO_PEERPIDFD` with a length of 4 or more.
 - **The thread pidfds of AF_UNIX sockets**: `SO_PASSPIDFD_THREAD`,
   `SCM_PIDFD_THREAD` and `SO_PEERPIDFD_THREAD` follow Linux master
   (be3a5e06b9a1, e10899b2a0); Linux 7.0, the CI runners' kernel, has none

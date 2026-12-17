@@ -4374,7 +4374,9 @@ master の動作を確かめており、本物のカーネルとは比べてい�
     入ってきたインターフェースを示しますが、それは 0（なし）です。
   - **そのほか:** `getsockname`、`getpeername`、`listen`、`accept`、`shutdown`、`socketpair` は
     `EOPNOTSUPP` です。`SOL_SOCKET` と `SOL_MCTP` 以外のレベルの `setsockopt` と
-    `getsockopt` は `EINVAL` です。
+    `getsockopt` は `EINVAL` です。Linux が AF_UNIX でしか受けない `SO_PASSCRED`、`SO_PASSSEC`、
+    `SO_PASSPIDFD`、`SO_PASSRIGHTS` は、設定も取得も `EOPNOTSUPP` です。ソケットに相手の
+    プロセスがないので、`SO_PEERPIDFD` は `ENODATA` です。
 
 - マシンの NUMA ノードは、ノード 0 の 1 つだけです。`set_mempolicy` と `mbind` は、
   Linux 6.9 のすべてのモードとそのフラグを受け付け、ノードのマスクを Linux と同じように

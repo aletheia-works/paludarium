@@ -5207,6 +5207,9 @@ kernel.
   - **Others:** `getsockname`, `getpeername`, `listen`, `accept`,
     `shutdown` and `socketpair` are `EOPNOTSUPP`; `setsockopt` and
     `getsockopt` of a level but `SOL_SOCKET` and `SOL_MCTP` are `EINVAL`.
+    `SO_PASSCRED`, `SO_PASSSEC`, `SO_PASSPIDFD` and `SO_PASSRIGHTS`, which
+    Linux takes only on AF_UNIX, are `EOPNOTSUPP` both ways, and
+    `SO_PEERPIDFD` is `ENODATA`, as the socket has no peer process.
 
 - The machine has one NUMA node, node 0. `set_mempolicy` and `mbind` take
   every mode Linux 6.9 has, with its flags, and check the node mask as Linux

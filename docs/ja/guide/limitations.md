@@ -601,6 +601,12 @@ paludarium は、まだ若いプロジェクトです。次のことは、今は
   比べず、ユニットテストで確かめています。4 未満の長さの `SO_PEERPIDFD` は `EINVAL` です
   （fa827805a629）。7.0 は pidfd を作り、番号の一部を渡します。データグラムとパケットの
   ソケットの `SIOCATMARK` は `EOPNOTSUPP` です（d119775f2bad）。7.0.0 は 0 と答えます。
+- **ほかのソケットの `SO_PEERPIDFD` とスレッドの pidfd のオプション**：inet・netlink・MCTP の
+  ソケットは相手のプロセスを記録しないので、`SO_PEERPIDFD` は `ENODATA` です。ただし長さが
+  4 未満なら `EINVAL` です（fa827805a629）。Linux 7.0 は `ENODATA` を返します。
+  `SO_PASSPIDFD_THREAD` と `SO_PEERPIDFD_THREAD` は `EOPNOTSUPP` で断ります（be3a5e06b9a1、
+  e10899b2a0）。どちらもない 7.0 は `ENOPROTOOPT` を返します。これらは Linux master に従うので、
+  ユニットテストで確かめています。差分テストが比べるのは、長さが 4 以上の `SO_PEERPIDFD` だけです。
 - **AF_UNIX のソケットのスレッドの pidfd**：`SO_PASSPIDFD_THREAD`・`SCM_PIDFD_THREAD`・
   `SO_PEERPIDFD_THREAD` は Linux master に従います（be3a5e06b9a1、e10899b2a0）。CI の
   ランナーのカーネルの Linux 7.0 にはどれもなく、これらのオプションを `ENOPROTOOPT` で

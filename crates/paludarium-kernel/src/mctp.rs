@@ -976,7 +976,10 @@ fn option_int(c: &Context<'_>, at: u64, len: u64) -> Result<i32, Errno> {
 /// `setsockopt`: `SO_SNDBUF` and `SO_RCVBUF` (doubled, as Linux keeps
 /// them), `SO_RCVTIMEO`, and `SOL_MCTP`'s `MCTP_OPT_ADDR_EXT` of an `int`
 /// exactly (`EINVAL`), as `mctp_setsockopt`, which takes no other level
-/// (`EINVAL`). Any other option is `ENOPROTOOPT`.
+/// (`EINVAL`). `SO_PASSCRED`, `SO_PASSSEC`, `SO_PASSPIDFD`,
+/// `SO_PASSPIDFD_THREAD` and `SO_PASSRIGHTS` are, after the `int` they
+/// need, `EOPNOTSUPP`, as Linux takes them only on AF_UNIX (and the first
+/// two on netlink). Any other option is `ENOPROTOOPT`.
 fn set_option(c: &mut Context<'_>, socket: &MctpSocket, a: [u64; 6]) -> Result<u64, Errno> {
     let (level, name, at, len) = (a[1] as u32 as u64, a[2] as u32 as u64, a[3], a[4]);
     match (level, name) {
@@ -1000,6 +1003,10 @@ fn set_option(c: &mut Context<'_>, socket: &MctpSocket, a: [u64; 6]) -> Result<u
                 s.receive_buffer = (value * 2).max(MIN_RECEIVE_BUFFER);
             }
         }
+        (SOL_SOCKET, 16 | 34 | 76 | 83 | 86) => {
+            option_int(c, at, len)?;
+            return Err(EOPNOTSUPP);
+        }
         (SOL_SOCKET, _) => return Err(ENOPROTOOPT),
         (SOL_MCTP, MCTP_OPT_ADDR_EXT) => {
             if len as u32 != 4 {
@@ -1016,6 +1023,9 @@ fn set_option(c: &mut Context<'_>, socket: &MctpSocket, a: [u64; 6]) -> Result<u
 /// `getsockopt`: what [`set_option`] keeps, and `SO_TYPE`, `SO_ERROR`,
 /// `SO_PROTOCOL` and `SO_DOMAIN`. `MCTP_OPT_ADDR_EXT` wants room for an
 /// `int` exactly (`EINVAL`) and writes no length, as `mctp_getsockopt`.
+/// The options [`set_option`] refuses as AF_UNIX's are `EOPNOTSUPP`, as is
+/// `SO_PEERPIDFD_THREAD`, and `SO_PEERPIDFD` finds no peer process
+/// ([`crate::sockets::no_peer_pidfd`]).
 fn get_option(c: &mut Context<'_>, socket: &MctpSocket, a: [u64; 6]) -> Result<u64, Errno> {
     let (level, name, at, len_at) = (a[1] as u32 as u64, a[2] as u32 as u64, a[3], a[4]);
     let len = crate::sockets::option_length(c, len_at)?;
@@ -1045,6 +1055,8 @@ fn get_option(c: &mut Context<'_>, socket: &MctpSocket, a: [u64; 6]) -> Result<u
             7 => s.send_buffer.to_le_bytes().to_vec(),
             8 => s.receive_buffer.to_le_bytes().to_vec(),
             39 => (AF_MCTP as i32).to_le_bytes().to_vec(),
+            16 | 34 | 76 | 83 | 86 | 87 => return Err(EOPNOTSUPP),
+            77 => return Err(crate::sockets::no_peer_pidfd(room)),
             57 | 71 => crate::sockets::cookie_option(
                 name as u32,
                 room,

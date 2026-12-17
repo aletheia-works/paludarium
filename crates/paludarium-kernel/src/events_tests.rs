@@ -1174,6 +1174,58 @@ fn an_inet_socket_refuses_the_thread_pidfd_options() {
         assert_eq!(f.ret(55, [fd, 1, name, DATA, DATA + 8, 0]), refused);
     }
 }
+/// `getsockopt` of `SOL_SOCKET`'s `name` with `*len` set to `len` and the
+/// value's 8 bytes 0xaa: the result, `*len`, and the value's two words.
+fn peer_option(f: &mut Fixture, fd: u64, name: u64, len: u32) -> (u64, u32, u32, u32) {
+    let mut bytes = [0xaa; 16];
+    bytes[..4].copy_from_slice(&len.to_le_bytes());
+    f.mem.write(GuestAddr(DATA + 0x200), &bytes).unwrap();
+    let got = f.ret(55, [fd, 1, name, DATA + 0x208, DATA + 0x200, 0]);
+    f.mem.read(GuestAddr(DATA + 0x200), &mut bytes).unwrap();
+    let word = |at: usize| u32::from_le_bytes(bytes[at..at + 4].try_into().unwrap());
+    (got, word(0), word(8), word(12))
+}
+/// Sockets but AF_UNIX record no peer process: their `SO_PEERPIDFD` is
+/// `ENODATA`, or `EINVAL` with a length too short for a pidfd's number, and
+/// writes nothing (Linux master since fa827805a629; 7.0 gives `ENODATA`).
+/// Netlink and MCTP refuse the AF_UNIX-only thread options as inet does
+/// (Linux master since be3a5e06b9a1 and e10899b2a098; 7.0 has none).
+#[test]
+fn other_sockets_have_no_peer_pidfd() {
+    let mut f = network_fixture(&["127.0.0.1:80"]);
+    let refused = Errno(95).to_syscall_return();
+    for (family, kind, protocol) in [(2, 1, 0), (2, 2, 0), (10, 1, 0), (16, 3, 0), (45, 2, 0)] {
+        let fd = f.ret(41, [family, kind, protocol, 0, 0, 0]);
+        assert!((fd as i64) >= 0, "family {family}");
+        let untouched = |len| (len, 0xaaaa_aaaa, 0xaaaa_aaaa);
+        for len in 0..4 {
+            let (got, a, b, c) = peer_option(&mut f, fd, 77, len);
+            assert_eq!(got, Errno::EINVAL.to_syscall_return(), "family {family}");
+            assert_eq!((a, b, c), untouched(len));
+        }
+        for len in [4, 8] {
+            let (got, a, b, c) = peer_option(&mut f, fd, 77, len);
+            assert_eq!(got, Errno(61).to_syscall_return(), "family {family}");
+            assert_eq!((a, b, c), untouched(len));
+        }
+        if family == 2 || family == 10 {
+            continue;
+        }
+        f.mem.write(GuestAddr(DATA), &1u32.to_le_bytes()).unwrap();
+        assert_eq!(f.ret(54, [fd, 1, 86, DATA, 4, 0]), refused);
+        assert_eq!(
+            f.ret(54, [fd, 1, 86, DATA, 2, 0]),
+            Errno::EINVAL.to_syscall_return()
+        );
+        for name in [86, 87] {
+            assert_eq!(
+                peer_option(&mut f, fd, name, 4).0,
+                refused,
+                "family {family} option {name}"
+            );
+        }
+    }
+}
 /// `SIOCATMARK` is of streams alone, which have an out-of-band byte (Linux
 /// master since d119775f2bad).
 #[test]

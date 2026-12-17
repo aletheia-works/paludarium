@@ -1346,6 +1346,42 @@ fn a_detached_mount_needs_a_mount_namespace() {
     assert_eq!(run(Some(NEWUTS)), denied);
 }
 
+/// `fsmount` with `FSMOUNT_NAMESPACE` makes a mount namespace for the
+/// caller, after the mount: a domain that does not leave it one is `EPERM`,
+/// which uses the context up all the same, and the limit on mount
+/// namespaces is looked at first (`ENOSPC`).
+#[test]
+fn fsmount_s_namespace_needs_a_mount_namespace() {
+    const EPERM: i64 = -1;
+    const EBUSY: i64 = -16;
+    const ENOSPC: i64 = -28;
+    const FSMOUNT_NAMESPACE: u64 = 2;
+    let run = |allowed: Option<u64>, limit: Option<&str>| {
+        let mut e = Env::new();
+        if let Some(limit) = limit {
+            let path = "/proc/sys/user/max_mnt_namespaces";
+            assert_eq!(e.writes(path, limit), limit.len() as i64);
+        }
+        let kind = e.put(0, "tmpfs");
+        let context = e.call(FSOPEN, [kind, 0, 0, 0, 0]);
+        assert!(context >= 0, "{context}");
+        let context = context as u64;
+        assert_eq!(e.call(FSCONFIG, [context, 6, 0, 0, 0]), 0);
+        if let Some(allowed) = allowed {
+            e.keep_namespaces(allowed);
+        }
+        [
+            e.call(FSMOUNT, [context, FSMOUNT_NAMESPACE, 0, 0, 0]),
+            e.call(FSMOUNT, [context, FSMOUNT_NAMESPACE, 0, 0, 0]),
+        ]
+        .map(|got| got.min(0))
+    };
+    assert_eq!(run(None, None), [0, EBUSY]);
+    assert_eq!(run(Some(NEWNS), None), [0, EBUSY]);
+    assert_eq!(run(Some(NEWUTS), None), [EPERM, EBUSY]);
+    assert_eq!(run(Some(NEWUTS), Some("0")), [ENOSPC, EBUSY]);
+}
+
 /// A namespace that asks for a capability needs both permissions, a user
 /// namespace only its type.
 #[test]

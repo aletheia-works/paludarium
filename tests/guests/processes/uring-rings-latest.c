@@ -189,7 +189,6 @@ static void completions(void) {
     drop(&r);
 }
 
-/* <linux/io_uring/query.h>, which musl has not. */
 /* Resizes to `sq` submissions and, unless 0, `cq` completions, and maps the
  * new queues if that worked. */
 static long resize(struct ring *r, uint32_t sq, uint32_t cq) {

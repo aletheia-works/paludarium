@@ -319,11 +319,17 @@ def self_test():
     listed = "workflows: [" + ", ".join(f"'{n}'" for n in WATCHED) + "]"
     if listed not in follower:
         raise AssertionError(f"rerun-unacquired.yml does not follow {listed}")
-    # The nightly's report takes a cancelled job as a missed check only once
-    # nothing reruns it any more.
+    # The nightly's report takes a job no runner took as a missed check only
+    # once nothing reruns it any more, so its number follows MAX_EXTRA. This
+    # looks for the condition as nightly.yml writes it: one that only changed
+    # its spacing or brackets is changed here too.
     last = f"contains(needs.*.result, 'cancelled') && github.run_attempt > {MAX_EXTRA})"
     if last not in (WORKFLOWS / "nightly.yml").read_text(encoding="utf-8"):
-        raise AssertionError(f"nightly.yml does not report after attempt {MAX_EXTRA + 1}")
+        raise AssertionError(
+            f"nightly.yml's report has no `{last}`: it must report a night whose jobs"
+            f" no runner took from attempt {MAX_EXTRA + 1} on, the last of MAX_EXTRA reruns;"
+            " if only the writing of the condition changed, change it in this check too"
+        )
     print(
         f"ci-rerun ready: {len(cases)} cases, {len(replacements)} replacements,"
         f" {len(GATES)} gate and {len(WATCHED)} workflows checked"

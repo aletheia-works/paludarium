@@ -6,7 +6,8 @@
 # A failure opens an Issue to be fixed (a later failing night comments on it) and the
 # next passing night closes it; it never blocks a merge. When the only failures are
 # jobs no runner took, rerun-unacquired.yml reruns them, at most twice, and the
-# report runs again with them; a night still incomplete then opens an Issue too.
+# report runs again with them; a night still incomplete then opens an Issue too, as
+# does, at once, a job that ran into its time limit, which GitHub also cancels.
 # Actions are pinned by commit SHA and the default token is read-only; only the
 # reporting job may write Issues.
 name: Nightly
@@ -37,19 +38,21 @@ jobs:
 
   report:
     needs: [fuzz, quality, latest-kernel]
-    # A night with a cancelled job neither opens nor closes anything while
-    # rerun-unacquired.yml can still rerun it. Its last attempt is the third
-    # (ci-rerun.py's MAX_EXTRA, whose self-test checks this number).
+    # A night with a cancelled job closes nothing, and opens an Issue only when the
+    # job ran into its time limit or rerun-unacquired.yml reruns it no more.
     if: >-
       always() &&
       github.repository_owner == 'aletheia-works' &&
       (contains(needs.*.result, 'failure') ||
-       (contains(needs.*.result, 'cancelled') && github.run_attempt > 2) ||
+       contains(needs.*.result, 'cancelled') ||
        (needs.fuzz.result == 'success' && needs.quality.result == 'success' &&
         needs.latest-kernel.result == 'success'))
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
+      # The jobs that were cancelled, and why (their annotations).
+      actions: read
+      checks: read
       issues: write
     env:
       GH_TOKEN: ${{ github.token }}
@@ -64,17 +67,41 @@ jobs:
               (.title | startswith("Nightly checks failed")))] | map(.number) | sort | join(" ")')
           echo "numbers=$numbers" >> "$GITHUB_OUTPUT"
 
+      # GitHub cancels a job at its time limit as it does one no runner took or one a
+      # person stopped; only its annotation tells. Such a job ran, so nothing reruns it.
+      - name: Find the jobs that ran into their time limit
+        id: timed-out
+        if: contains(needs.*.result, 'failure') || contains(needs.*.result, 'cancelled')
+        run: |
+          cancelled=$(gh api --paginate \
+            "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/attempts/$GITHUB_RUN_ATTEMPT/jobs?per_page=100" \
+            --jq '.jobs[] | select(.conclusion == "cancelled") | [.id, .name] | @tsv')
+          names=
+          while IFS=$'\t' read -r id name; do
+            [ -n "$id" ] || continue
+            notes=$(gh api "repos/$GITHUB_REPOSITORY/check-runs/$id/annotations" --jq '.[].message')
+            if [[ "$notes" == *"exceeded the maximum execution time"* ]]; then
+              names+="${names:+, }$name"
+            fi
+          done <<< "$cancelled"
+          echo "names=$names" >> "$GITHUB_OUTPUT"
+
+      # The third attempt is the last: ci-rerun.py's MAX_EXTRA is 2, and its self-test
+      # looks for the line with that number here, as it is written.
       # One Issue per failure streak: a later failing night comments on it.
       - name: Open an Issue, or comment on the open one
-        if: contains(needs.*.result, 'failure') || contains(needs.*.result, 'cancelled')
+        if: >-
+          contains(needs.*.result, 'failure') || steps.timed-out.outputs.names != '' ||
+          (contains(needs.*.result, 'cancelled') && github.run_attempt > 2)
         env:
           NUMBERS: ${{ steps.open.outputs.numbers }}
           NEEDS: ${{ toJSON(needs) }}
+          TIMED_OUT: ${{ steps.timed-out.outputs.names }}
         run: |
           with() { jq -r --arg result "$1" '[to_entries[] | select(.value.result == $result) | .key] | join(", ")' <<< "$NEEDS"; }
           failed=$(with failure)
           cancelled=$(with cancelled)
-          body="${failed:+These nightly checks failed: $failed. }${cancelled:+These did not finish, as a job of theirs was cancelled or no runner took it: $cancelled. }$RUN_URL"
+          body="${failed:+These nightly checks failed: $failed. }${cancelled:+These did not finish, as a job of theirs was cancelled or no runner took it: $cancelled. }${TIMED_OUT:+These jobs ran into their time limit: $TIMED_OUT. }$RUN_URL"
           case "$failed" in
             *latest-kernel*)
               body+=$'\n\n'"latest-kernel: the summary at that link names the cases that differ from \`ci/latest-kernel/known-differences.txt\`, or says that a suite or the virtual machine stopped early."

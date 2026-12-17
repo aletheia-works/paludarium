@@ -490,7 +490,9 @@ failure was a flake.
 
 A nightly run whose jobs no runner took opens no Issue while they can still be
 rerun. After the second rerun, a night still without them opens one, or
-comments on the open one, and names the check that did not finish.
+comments on the open one, and names the check that did not finish. GitHub also
+cancels a job that runs into its time limit. Such a job is not rerun, and the
+Issue names it the same night. A night a person cancels is not reported.
 
 Before a guest program is built, its dependencies must pass `cargo deny`
 under the root policy. Only aube, ripgrep and coreutils have exceptions.

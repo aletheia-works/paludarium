@@ -522,8 +522,7 @@ paludarium は、まだ若いプロジェクトです。次のことは、今は
   `getrandom`、`readlink`、`getdents`、`getdents64`、`bpf` のテスト実行、検証器のログ、マップの
   検索、次のキー、検索して削除、バッチ、AF_UNIX のソケットの `getsockopt` と、その `read`、
   `readv` のデータ、`recv`、`recvfrom`、`recvmsg` のデータ、アドレス、制御メッセージ、inet の
-  ソケットの `getsockopt`、
-  受け取ったデータ、アドレス、`get_mempolicy` のノードマスク
+  ソケットの `getsockopt`、受け取ったデータ、アドレス、`get_mempolicy` のノードマスク
   （マシンのノードより先の 0 が先）、ノードを渡さない `move_pages` の状態（16 個ずつ）、`fcntl` の
   `F_GETLK` と `F_OFD_GETLK` のロックは、Linux の `copy_to_user` と同じく、フォールトするページの
   前までを書きます。ロックは先に丸ごと読み込むので、一部が見えるのは、書けないが読めるページの
@@ -532,8 +531,7 @@ paludarium は、まだ若いプロジェクトです。次のことは、今は
   `GET_SYSCALL_INFO`、`GET_RSEQ_CONFIGURATION` も同じです。`PEEK*`、`PEEKUSER`、`GETEVENTMSG`、
   `ARCH_PRCTL` の `GET_FS` と `GET_GS` は値を一つ書く（`put_user`）ので、丸ごと書くか何も書かないかです。
   `keyctl` の `READ`、`DESCRIBE`、`CAPABILITIES`（能力の後の 0 は二番目）も、フォールトするページの
-  前までを書きます。
-  `msgrcv` と `mq_timedreceive` のメッセージ、`msgctl`、`semctl`（`GETALL` の値も）、
+  前までを書きます。`msgrcv` と `mq_timedreceive` のメッセージ、`msgctl`、`semctl`（`GETALL` の値も）、
   `shmctl`、`mq_getsetattr` の構造体、aio のイベント、io_uring のセットアップのパラメーター、
   プローブ、バッファーリングの状態、登録したリングの記述子、seccomp の通知の大きさと受け取った
   通知、`UFFDIO_API` の返答、`listmount` の ID、`statmount` の文字列とそのあとの構造体（文字列で

@@ -633,16 +633,15 @@ still follow 7.0 and are moving to master
   `bpf`'s test runs, verifier log, map lookups, next keys, lookups and
   deletes and batches, AF_UNIX sockets' `getsockopt`, the data of their
   `read` and `readv`, the data, addresses and control messages of their
-  `recv`, `recvfrom` and `recvmsg`, inet
-  sockets' `getsockopt`, received data and addresses, `get_mempolicy`'s
-  node mask (its zeros past the machine's nodes first),
-  the statuses of `move_pages` without nodes (16 at a time), and the lock
-  of `fcntl`'s `F_GETLK` and `F_OFD_GETLK` write the part before the page
-  that faults, as Linux's `copy_to_user` does. The lock is read in whole
-  first, so only a page that cannot be written but can be read shows its
-  part. So do `ptrace`'s `GETREGS`, `GETFPREGS`, `GETREGSET` (whose length
-  is not written back then), `GETSIGINFO`, `PEEKSIGINFO` (which gives the
-  number copied before the one that faults), `GETSIGMASK`,
+  `recv`, `recvfrom` and `recvmsg`, inet sockets' `getsockopt`, received
+  data and addresses, `get_mempolicy`'s node mask (its zeros past the
+  machine's nodes first), the statuses of `move_pages` without nodes (16 at
+  a time), and the lock of `fcntl`'s `F_GETLK` and `F_OFD_GETLK` write the
+  part before the page that faults, as Linux's `copy_to_user` does. The lock
+  is read in whole first, so only a page that cannot be written but can be
+  read shows its part. So do `ptrace`'s `GETREGS`, `GETFPREGS`, `GETREGSET`
+  (whose length is not written back then), `GETSIGINFO`, `PEEKSIGINFO`
+  (which gives the number copied before the one that faults), `GETSIGMASK`,
   `GET_SYSCALL_INFO` and `GET_RSEQ_CONFIGURATION`; its `PEEK*`, `PEEKUSER`,
   `GETEVENTMSG` and `ARCH_PRCTL`'s `GET_FS` and `GET_GS` store one value
   (`put_user`), whole or not at all. The same goes for `keyctl`'s `READ`,
@@ -655,52 +654,50 @@ still follow 7.0 and are moving to master
   strings and then its struct (a fault in the strings leaving the struct
   unwritten), the ID `PERF_EVENT_IOC_ID` gives, and a perf event's `read`
   and `readv`, which are then `EFAULT`, after `ENOSPC` for a buffer smaller
-  than the read format, before the buffer is looked at.
-  A `read` or `readv` of a signal file, an eventfd or a timerfd takes what
-  it reads before it copies it out, as Linux's does, `readv` into its
-  buffers in turn as into one, so what meets that page is lost: a signal
-  file gives the whole records before the one that faults, a timerfd the
-  bytes of its count it copied, each `EFAULT` for none, and an eventfd is
-  `EFAULT`.
-  The values Linux stores in one go (`put_user`), such as `msgrcv`'s type,
+  than the read format, before the buffer is looked at. A `read` or `readv`
+  of a signal file, an eventfd or a timerfd takes what it reads before it
+  copies it out, as Linux's does, `readv` into its buffers in turn as into
+  one, so what meets that page is lost: a signal file gives the whole
+  records before the one that faults, a timerfd the bytes of its count it
+  copied, each `EFAULT` for none, and an eventfd is `EFAULT`. The values
+  Linux stores in one go (`put_user`), such as `msgrcv`'s type,
   `mq_timedreceive`'s priority, `io_setup`'s context, `lsm_list_modules`'
   IDs and `UFFDIO_REGISTER`'s ioctls, are written whole or not at all there
   and here alike. So do `read`, `readv`, `pread64` and `preadv` of a pipe or
   a regular file, `/proc`'s included, giving the bytes copied and moving the
-  file position by them alone; a seq file keeps the rest for the next
-  read. `/proc`'s `mem` and `pagemap` and `/proc/sys`'s files give `EFAULT`
-  before reading and keep their position. When nothing fits, a
-  `/proc` file of size 0 reads one byte to learn whether any is left and
-  then gives it back, so another thread reading the same description at
-  that moment can see its position step back; Linux holds the position
-  (`f_pos_lock`) for the whole read. The structs of `clock_gettime`,
-  `clock_getres`, `nanosleep`'s remaining time, `getitimer` and
-  `setitimer`, `timer_gettime` and `timer_settime`, `timerfd_gettime` and
-  `timerfd_settime`, `rt_sigaction`, `sigaltstack`, the timeouts that
-  `select` and `recvmmsg` write back, the host terminal's `TCGETS` and
-  `TIOCGWINSZ`, a pseudo-terminal's termios, termio and winsize (`TCGETS`,
-  `TCGETS2`, `TCGETA`, `TIOCGLCKTRMIOS`, `TIOCGWINSZ`), `F_GETOWN_EX`'s
-  `f_owner_ex`, `prlimit`'s and `getrlimit`'s old limits, the rusage of
-  `wait4` and `waitid`, `capget`'s sets, `gettimeofday`'s timezone,
-  `getrusage`, `times`, `sysinfo`, `uname`, `sched_getparam`,
-  `sched_getattr` (whose larger buffer's tail is cleared first, as
-  `copy_struct_to_user` does), `sched_rr_get_interval`,
+  file position by them alone; a seq file keeps the rest for the next read.
+  `/proc`'s `mem` and `pagemap` and `/proc/sys`'s files give `EFAULT` before
+  reading and keep their position. When nothing fits, a `/proc` file of size
+  0 reads one byte to learn whether any is left and then gives it back, so
+  another thread reading the same description at that moment can see its
+  position step back; Linux holds the position (`f_pos_lock`) for the whole
+  read. The structs of `clock_gettime`, `clock_getres`, `nanosleep`'s
+  remaining time, `getitimer` and `setitimer`, `timer_gettime` and
+  `timer_settime`, `timerfd_gettime` and `timerfd_settime`, `rt_sigaction`,
+  `sigaltstack`, the timeouts that `select` and `recvmmsg` write back, the
+  host terminal's `TCGETS` and `TIOCGWINSZ`, a pseudo-terminal's termios,
+  termio and winsize (`TCGETS`, `TCGETS2`, `TCGETA`, `TIOCGLCKTRMIOS`,
+  `TIOCGWINSZ`), `F_GETOWN_EX`'s `f_owner_ex`, `prlimit`'s and `getrlimit`'s
+  old limits, the rusage of `wait4` and `waitid`, `capget`'s sets,
+  `gettimeofday`'s timezone, `getrusage`, `times`, `sysinfo`, `uname`,
+  `sched_getparam`, `sched_getattr` (whose larger buffer's tail is cleared
+  first, as `copy_struct_to_user` does), `sched_rr_get_interval`,
   `sched_getaffinity`, the old mask of `rt_sigprocmask`, `rt_sigpending`,
   `rt_sigtimedwait`'s siginfo, `adjtimex` and `clock_adjtime`,
-  `timer_create`'s ID, `mincore`'s vector, `modify_ldt`'s read, the
-  structs of `stat` and its kin, `statx`, `statfs`, `fstatfs`, `ustat`,
-  `cachestat`, `name_to_handle_at`'s handle, `FS_IOC_FSGETXATTR` and
-  `file_getattr` (a larger struct's rest cleared first, `EFAULT` before the
-  struct when that faults), and the values and lists of the `getxattr` and
-  `listxattr` calls are copied up to that page too. `gettimeofday`'s
-  timeval, `time`, `getcpu`, `arch_prctl`'s `ARCH_GET_FS` and
-  `ARCH_GET_GS`, `wait4`'s status, `waitid`'s siginfo fields (leaving the
-  bytes between them), `get_robust_list`, `getresuid`, `getresgid`,
-  `getgroups` and `name_to_handle_at`'s mount ID (which, when it faults,
-  leaves the handle unwritten) write each field whole or not at all, as
-  `put_user` does. Other kinds of file, and most other calls, write their
-  output whole or not at all, so one that faults leaves the part before the
-  fault unwritten, where Linux has written it.
+  `timer_create`'s ID, `mincore`'s vector, `modify_ldt`'s read, the structs
+  of `stat` and its kin, `statx`, `statfs`, `fstatfs`, `ustat`, `cachestat`,
+  `name_to_handle_at`'s handle, `FS_IOC_FSGETXATTR` and `file_getattr` (a
+  larger struct's rest cleared first, `EFAULT` before the struct when that
+  faults), and the values and lists of the `getxattr` and `listxattr` calls
+  are copied up to that page too. `gettimeofday`'s timeval, `time`,
+  `getcpu`, `arch_prctl`'s `ARCH_GET_FS` and `ARCH_GET_GS`, `wait4`'s
+  status, `waitid`'s siginfo fields (leaving the bytes between them),
+  `get_robust_list`, `getresuid`, `getresgid`, `getgroups` and
+  `name_to_handle_at`'s mount ID (which, when it faults, leaves the handle
+  unwritten) write each field whole or not at all, as `put_user` does. Other
+  kinds of file, and most other calls, write their output whole or not at
+  all, so one that faults leaves the part before the fault unwritten, where
+  Linux has written it.
 - **A socket read that faults**: TCP data waiting to be read counts as one segment, as loopback's
   small segments coalesce (`tcp_try_coalesce`), so a read that faults takes
   none of it, where Linux takes the segments it did not join before the

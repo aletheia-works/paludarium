@@ -370,6 +370,11 @@ static void below(void) {
                 below_one("rename back", label, rename(other, name));
                 below_one("link", label, link(name, other));
                 below_one("unlink link", label, unlink(other));
+                // The other name of the call is plain: the same text as the
+                // first one has after the link, or another.
+                below_one("link to its path", label, link(name, f));
+                snprintf(other, sizeof other, "%s/other", d);
+                below_one("link to another path", label, link(name, other));
                 snprintf(other, sizeof other, "%s/name/", at);
                 below_one("stat with a slash", label, stat(other, &st));
                 snprintf(other, sizeof other, "%s/../d/name", at);

@@ -202,10 +202,11 @@ pub struct Files {
     host: Option<Arc<dyn paludarium_host::Host>>,
     /// The thread these files make open file descriptions for.
     pub(crate) opener: Opener,
-    /// The paths the current call read that went through a magic link,
-    /// each with the length of the part the last link led to, where their
-    /// walk goes on from ([`Self::jumped`]). Emptied as each call begins.
-    jumps: std::cell::RefCell<Vec<(Vec<u8>, usize)>>,
+    /// The paths the current call read, each with the length of the part
+    /// the last magic link on the way led to, where its walk goes on from,
+    /// or none when it went through no such link ([`Self::jumped`]).
+    /// Emptied as each call begins.
+    jumps: std::cell::RefCell<Vec<(Vec<u8>, Option<usize>)>>,
 }
 /// The thread whose credentials the open file descriptions it makes take,
 /// as Linux's `alloc_file` takes `current_cred()`: its group, and its ID,
@@ -919,14 +920,15 @@ impl Files {
     /// Where the walk of `path`, as the current call read it, goes on from
     /// a magic link on the way (`/proc/self/fd/3/name`): the length of the
     /// part the link led to, whose directories above it Linux's walk does
-    /// not search, as it jumps to the file itself (`nd_jump_link`).
+    /// not search, as it jumps to the file itself (`nd_jump_link`). None
+    /// when the call also read the same path with no such link, which only
+    /// the text tells apart: both are then walked from where they begin.
     pub(crate) fn jumped(&self, path: &[u8]) -> Option<usize> {
-        let jumps = self.jumps.borrow();
-        jumps
-            .iter()
-            .rev()
-            .find(|(p, _)| p == path)
-            .map(|&(_, at)| at)
+        let mut landed = None;
+        for (_, at) in self.jumps.borrow().iter().filter(|(p, _)| p == path) {
+            landed = Some((*at)?);
+        }
+        landed
     }
     /// Forgets the paths the last call read ([`Self::jumped`]).
     pub(crate) fn call_begins(&mut self) {
@@ -2160,9 +2162,7 @@ fn through_to_name(c: &Context<'_>, p: Vec<u8>) -> Result<Vec<u8>, Errno> {
     };
     through.extend_from_slice(&p[end..]);
     // The walk goes on from where a magic link led, as [`path`]'s does.
-    if let Some(at) = landed {
-        c.files.jumps.borrow_mut().push((through.clone(), at));
-    }
+    c.files.jumps.borrow_mut().push((through.clone(), landed));
     Ok(through)
 }
 /// [`path`], or [`name_path`] for an open that may make the file
@@ -2191,9 +2191,7 @@ fn through_magic_links(c: &Context<'_>, mut p: Vec<u8>) -> Result<Vec<u8>, Errno
     // How much of `p` the last link led to.
     let mut landed = None;
     let done = |p: Vec<u8>, landed: Option<usize>| {
-        if let Some(at) = landed {
-            c.files.jumps.borrow_mut().push((p.clone(), at));
-        }
+        c.files.jumps.borrow_mut().push((p.clone(), landed));
         Ok(p)
     };
     for _ in 0..40 {

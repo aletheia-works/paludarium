@@ -3223,6 +3223,12 @@ fn a_walk_below_a_descriptor_does_not_search_the_directories_above_it() {
     let to = put(&mut f, 0x100, made.as_bytes());
     assert_eq!(f.ret(82, &[from, to]), 0);
     assert_eq!(f.ret(82, &[to, from]), 0);
+    // A second path of the call that names its file plainly is walked from
+    // the root, the same text as the first one or not.
+    let plain = put(&mut f, 0x100, b"/top/d/name");
+    assert_eq!(f.ret(86, &[from, plain]), eacces);
+    let plain = put(&mut f, 0x100, b"/top/d/other");
+    assert_eq!(f.ret(86, &[from, plain]), eacces);
     let back = format!("/proc/self/fd/{held}/../d/name");
     let at = put(&mut f, 0, back.as_bytes());
     assert_eq!(f.ret(4, &[at, stat]), eacces);

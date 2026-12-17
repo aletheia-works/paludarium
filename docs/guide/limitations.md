@@ -1539,6 +1539,12 @@ still follow 7.0 and are moving to master
     or a memfd (`#!/proc/self/fd/3`) is `ENOENT`, where Linux runs it. Such a
     file runs as the program itself. The first program's script takes no
     interpreter through the links of `/proc` either.
+  - A call that reads one path through a descriptor's link
+    (`/proc/self/fd/3/name`) and another that names the same file by the
+    same text (`link("/proc/self/fd/3/name", "/top/d/name")`, with 3 on
+    `/top/d`) searches the directories above the descriptor's for both, so
+    the first may be `EACCES` where Linux searches from the descriptor's
+    directory alone; the second is searched from the root, as on Linux.
   - A fault of a `memfd_secret` page takes the faulting process's
     `RLIMIT_MEMLOCK` as of its last system call (its creator's before
     one), and the pages count only `memfd_secret` files and `io_uring`'s

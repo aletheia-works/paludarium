@@ -746,6 +746,13 @@ still follow 7.0 and are moving to master
   (fa827805a629), where 7.0 makes the pidfd and gives part of its number;
   `SIOCATMARK` on a datagram or packet socket is `EOPNOTSUPP`
   (d119775f2bad), where 7.0.0 answers 0.
+- **The thread pidfds of AF_UNIX sockets**: `SO_PASSPIDFD_THREAD`,
+  `SCM_PIDFD_THREAD` and `SO_PEERPIDFD_THREAD` follow Linux master
+  (be3a5e06b9a1, e10899b2a0); Linux 7.0, the CI runners' kernel, has none
+  of them and refuses the options with `ENOPROTOOPT`, nor does it keep apart
+  stream data that different threads wrote. The differential tests compare them only
+  on the latest kernel's job (`unix-thread-pidfds`), not on 7.0, and unit
+  tests check them.
 - **The out-of-band byte of a blocking AF_UNIX stream send**: once a
   `MSG_OOB` send's data has gone, Linux's `queue_oob` waits for room in the
   send buffer before it takes the last byte. Here the byte does not wait:

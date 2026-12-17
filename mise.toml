@@ -72,14 +72,16 @@ run = "cargo build --release --locked"
 description = "Unit tests of every crate, and the check of the process cases' list (Linux, macOS, Windows)"
 # The harness's tests/ need Linux, so of them only the check of the `cases!`
 # list runs here: it reads the source alone. CI runs it in `differential`.
+# mise gives the arguments after `--` (`mise run test -- --no-fail-fast`) to
+# the last command only, so that is the one of every crate.
 run = [
+  "cargo test --locked -p paludarium-harness --test diff_processes -- --exact cases_are_listed_once_in_order",
+  "cargo test --locked -p paludarium-harness --lib",
   '''
 PALUDARIUM_TEST_NODE="${PALUDARIUM_TEST_NODE:-$(command -v node)}" cargo test --locked \
   -p paludarium-types -p paludarium-decoder -p paludarium-mmu -p paludarium-cpu -p paludarium-loader \
   -p paludarium-vfs -p paludarium-kernel -p paludarium-host -p paludarium-jit -p paludarium-runtime -p paludarium
 ''',
-  "cargo test --locked -p paludarium-harness --lib",
-  "cargo test --locked -p paludarium-harness --test diff_processes -- --exact cases_are_listed_once_in_order",
 ]
 
 [tasks."test:diff"]

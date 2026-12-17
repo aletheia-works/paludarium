@@ -1006,10 +1006,8 @@ fn a_write_of_an_unreadable_buffer_goes_as_far_as_the_file_reads_it() {
         ..Iocb::default()
     };
     for (fd, buf, res) in [
-        // /dev/null takes it all without reading a byte, and /dev/full
-        // refuses it all, as their write and writev do.
+        // /dev/null takes it all without reading a byte.
         (null, bad, 0x2000),
-        (full, bad, -28),
         // A random device and a regular file take what comes before the
         // page that faults, or nothing (`EFAULT`).
         (urandom, edge, 0x1000),
@@ -1022,6 +1020,10 @@ fn a_write_of_an_unreadable_buffer_goes_as_far_as_the_file_reads_it() {
         let direct = f.ret(1, &[fd, buf, 0x2000]) as i64;
         assert_eq!(direct, res, "write {fd} {buf:#x}");
     }
+    // /dev/full refuses it all, without reading it, to write; aio has no
+    // write of it (no `write_iter`).
+    assert_eq!(f.ret(1, &[full, bad, 16]), errno(Errno(28)));
+    assert_eq!(f.submit(ctx, write(full, bad)), errno(Errno::EINVAL));
     f.mem
         .write(GuestAddr(DATA + 0x200), &bad.to_le_bytes())
         .unwrap();

@@ -16,6 +16,7 @@
 #include <sys/sem.h>
 #include <sys/shm.h>
 #include <sys/syscall.h>
+#include <sys/uio.h>
 #include <unistd.h>
 
 static long result(long r) { return r < 0 ? -errno : r; }
@@ -287,6 +288,106 @@ static int case_uring(void) {
     return 0;
 }
 
+/* An io_uring submission entry, as <linux/io_uring.h> has it. */
+struct sqe {
+    uint8_t opcode, flags;
+    uint16_t ioprio;
+    int32_t fd;
+    uint64_t off, addr;
+    uint32_t len, rw_flags;
+    uint64_t user_data, pad[3];
+};
+#define IORING_OP_WRITE 23
+
+/* One IORING_OP_WRITE of `len` bytes at `buf` to `fd` at offset 0, on a
+ * ring of its own, waited for: its result. */
+static long ring_write(int fd, const void *buf, uint32_t len) {
+    struct io_uring_params p = {0};
+    int ring = (int)syscall(SYS_io_uring_setup, 1L, &p);
+    if (ring < 0) return -1000;
+    /* sq_off: head, tail, ring_mask, ring_entries, flags, dropped, array;
+     * cq_off: ... cqes at 5. One mapping holds both rings. */
+    size_t sq_len = p.sq_off[6] + p.sq_entries * 4, cq_len = p.cq_off[5] + p.cq_entries * 16;
+    size_t rings_len = sq_len > cq_len ? sq_len : cq_len;
+    char *rings = mmap(NULL, rings_len, PROT_READ | PROT_WRITE, MAP_SHARED, ring, 0);
+    struct sqe *sqes = mmap(NULL, p.sq_entries * sizeof(struct sqe), PROT_READ | PROT_WRITE,
+                            MAP_SHARED, ring, 0x10000000);
+    long res = -1001;
+    if (rings != MAP_FAILED && sqes != MAP_FAILED) {
+        sqes[0] = (struct sqe){.opcode = IORING_OP_WRITE, .fd = fd, .addr = (uintptr_t)buf,
+                               .len = len, .user_data = 1};
+        ((uint32_t *)(rings + p.sq_off[6]))[0] = 0;
+        __atomic_store_n((uint32_t *)(rings + p.sq_off[1]), 1, __ATOMIC_RELEASE);
+        long n = syscall(SYS_io_uring_enter, ring, 1L, 1L, 1L, NULL, 0L);
+        res = n == 1 ? ((int32_t *)(rings + p.cq_off[5]))[2] : -1002;
+    }
+    if (rings != MAP_FAILED) munmap(rings, rings_len);
+    if (sqes != MAP_FAILED) munmap(sqes, p.sq_entries * sizeof(struct sqe));
+    close(ring);
+    return res;
+}
+
+/* One IOCB_CMD_PWRITE of `len` bytes at `buf` to `fd` at offset 0, waited
+ * for: its result, or io_submit's error. */
+static long aio_one(unsigned long ctx, int fd, const void *buf, size_t len) {
+    struct iocb cb = {.data = 1, .opcode = 1, .fildes = (uint32_t)fd, .buf = (uintptr_t)buf,
+                      .nbytes = len};
+    struct iocb *list[1] = {&cb};
+    long r = syscall(SYS_io_submit, ctx, 1L, list);
+    if (r != 1) return r < 0 ? -errno : -1003;
+    struct io_event event;
+    if (syscall(SYS_io_getevents, ctx, 1L, 1L, &event, NULL) != 1) return -1004;
+    return event.res;
+}
+
+/* Writes from a buffer that runs into a page it cannot read, by write, writev,
+ * aio and io_uring: /dev/null and /dev/zero take every byte without reading
+ * one, /dev/full refuses them (ENOSPC; aio has no write of it, EINVAL), and
+ * /dev/urandom and a regular file take the bytes before the page that
+ * cannot be read, EFAULT when there are none. */
+static int case_write(void) {
+    long page = sysconf(_SC_PAGESIZE);
+    /* The second page is PROT_NONE rather than unmapped, so that no mapping
+     * made later (aio's ring, io_uring's) takes its place. */
+    char *two = mmap(NULL, 2 * page, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (two == MAP_FAILED) return 81;
+    memset(two, 0xaa, page);
+    char *end = two + page;
+    if (mprotect(end, page, PROT_NONE)) return 81;
+    char path[] = "/tmp/copy-out-write-XXXXXX";
+    int file = mkstemp(path);
+    if (file < 0) return 82;
+    unlink(path);
+    unsigned long ctx = 0;
+    if (syscall(SYS_io_setup, 4L, &ctx)) return 83;
+    static const char *const names[] = {"/dev/null", "/dev/zero", "/dev/full", "/dev/urandom",
+                                        "file"};
+    for (int i = 0; i < 5; i++) {
+        int fd = i < 4 ? open(names[i], O_WRONLY) : file;
+        if (fd < 0) return 84;
+        /* A readable page and then the unmapped one, or only that one. */
+        for (int none = 0; none < 2; none++) {
+            char *at = none ? end : end - page;
+            size_t len = 2 * (size_t)page;
+            struct iovec v = {at, len};
+#define FRESH() (fd == file && (ftruncate(file, 0) || lseek(file, 0, SEEK_SET)) ? exit(85) : (void)0)
+            FRESH();
+            printf("%s %s write=%ld", names[i], none ? "none" : "part", result(write(fd, at, len)));
+            FRESH();
+            printf(" writev=%ld", result(writev(fd, &v, 1)));
+            FRESH();
+            printf(" aio=%ld", aio_one(ctx, fd, at, len));
+            FRESH();
+            printf(" io_uring=%ld\n", ring_write(fd, at, (uint32_t)len));
+#undef FRESH
+        }
+        if (fd != file) close(fd);
+    }
+    syscall(SYS_io_destroy, ctx);
+    close(file);
+    return 0;
+}
+
 int main(int argc, char **argv) {
     const char *mode = argc > 1 ? argv[1] : "";
     alarm(20);
@@ -296,5 +397,6 @@ int main(int argc, char **argv) {
     if (!strcmp(mode, "copy-out-msg")) return case_msg();
     if (!strcmp(mode, "copy-out-sem")) return case_sem();
     if (!strcmp(mode, "copy-out-shm")) return case_shm();
+    if (!strcmp(mode, "copy-out-write")) return case_write();
     return 99;
 }

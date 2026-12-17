@@ -248,7 +248,8 @@ kernel.
   `/dev/random`'s and `/dev/urandom`'s, the bytes before the page that
   faults (`EFAULT` when that is nothing). `/dev/null` and `/dev/zero` take
   every byte without reading one, and `/dev/full` refuses them all
-  (`ENOSPC`), wherever the buffer points.
+  (`ENOSPC`), wherever the buffer points; aio has no write of `/dev/full`
+  (`EINVAL`), as it has no `write_iter`.
 
 - Extended attributes stay with a file in memory, through hard links and
   renames and after its last name is gone. As on Linux, `user.*` is for regular

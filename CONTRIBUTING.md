@@ -72,7 +72,8 @@ in its place by test name, with `root` when Linux's side must run as root and a
 comment above saying why. A case of what only Linux master has is marked
 `latest`, with a comment above saying what that is; see "The latest kernel" in
 [docs/design/quality.md](docs/design/quality.md#the-latest-kernel). A test
-fails when the list is out of order or holds a case twice. A guest of its own
+fails when the list is out of order or holds a case twice, and
+`mise run test` runs it on every OS. A guest of its own
 is a new `.c` file there; `build.sh` builds each one with the flags they share,
 so it needs no line of its own.
 `lint:all` also checks that the system-call tables of the features pages, in

@@ -24,7 +24,7 @@ lists what an agent needs first.
 | Task | Use |
 |---|---|
 | `mise run lint:all` | All formatters and linters (read-only); `lint:all:fix` applies the fixes |
-| `mise run test` | Unit tests of every crate |
+| `mise run test` | Unit tests of every crate, and the check of the `cases!` list |
 | `mise run build`, `mise run wasm:build` | The command, and the npm package's `paludarium.wasm` |
 | `mise run test:diff`, `test:diff:jit`, `coverage`, `fuzz <target>` | x86-64 Linux only; elsewhere `mise run linux-dev -- <command>` |
 | `mise run linux-dev-compare` | The differential tests in that container, listing only results that differ from main's (reference, not evidence) |

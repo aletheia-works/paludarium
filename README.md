@@ -51,7 +51,7 @@ Within mise, `target/release` is on `PATH`.
 
 | Task | What it runs |
 |---|---|
-| `mise run test` | Unit tests of every crate (Linux, macOS, Windows) |
+| `mise run test` | Unit tests of every crate, and the check of the process cases' list (Linux, macOS, Windows) |
 | `mise run test:diff` | Differential tests (x86-64 Linux only) |
 | `mise run test:diff:jit` | The same, with the native JIT in [the suites that use it](docs/design/quality.md#the-native-jit) (x86-64 Linux only) |
 | `mise run coverage` | The core and workspace line-coverage gates of CI; each fails under 80 % (x86-64 Linux) |

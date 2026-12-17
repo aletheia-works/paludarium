@@ -170,7 +170,8 @@ CI run produces them afresh on an x86-64 Linux runner.
 
 - The `cases!` list of `diff_processes` is the only list of the process cases,
   and the tests are made from it, so a listed case always runs. A test checks
-  that the list is sorted by test name and holds no case twice.
+  that the list is sorted by test name and holds no case twice; it needs no
+  Linux, and `mise run test` runs it too.
 
 - `scripts/ci-changes.py --self-test`, which every pull request runs, checks
   that each differential test of `crates/paludarium-harness/tests` runs

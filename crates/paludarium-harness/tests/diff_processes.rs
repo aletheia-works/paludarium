@@ -37,6 +37,7 @@ fn runner_ready() {
 /// sorted by test name, and no test name or (mode, guest) is there twice; every
 /// line of it is an entry or a comment, so that none is read past. An entry
 /// marked `latest` has a comment above it, and the test prints their names.
+/// `mise run test` runs this one by its name, on every OS.
 #[test]
 fn cases_are_listed_once_in_order() {
     let source = include_str!("diff_processes.rs");

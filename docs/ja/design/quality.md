@@ -159,7 +159,8 @@ paludarium の正しさは、「本物の x86-64 Linux と同じ結果になる�
 
 - プロセスのケースの一覧は `diff_processes` の `cases!` だけで、テストはこの一覧から
   作られます。そのため、載せたケースは必ず動きます。一覧がテスト名の順に並び、
-  同じケースが二度ないことをテストで確かめます。
+  同じケースが二度ないことをテストで確かめます。このテストは Linux でなくても動き、
+  `mise run test` も実行します。
 
 - すべてのプルリクエストで動く `scripts/ci-changes.py --self-test` が、
   `crates/paludarium-harness/tests` の差分テストがどれもどこかで動くかを確かめます。

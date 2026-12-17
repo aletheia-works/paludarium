@@ -102,15 +102,16 @@ impl SocketXattrs {
         Ok(())
     }
 }
-/// What `fchmod` and `fchown` change on the inode of a pipe or a socket, as
-/// Linux's `simple_setattr` keeps them: the mode, whose file type stays, and
-/// the owner and group.
+/// What `fchmod`, `fchown` and `futimens` change on the inode of a pipe or
+/// a socket, as Linux's `simple_setattr` keeps them: the mode, whose file
+/// type stays, the owner and group, and the modification time.
 struct Attributes(Mutex<Owned>);
 #[derive(Clone, Copy)]
 struct Owned {
     mode: u32,
     uid: u32,
     gid: u32,
+    mtime_ns: i128,
 }
 impl Attributes {
     fn new(mode: u32) -> Self {
@@ -118,18 +119,25 @@ impl Attributes {
             mode,
             uid: 0,
             gid: 0,
+            mtime_ns: 0,
         }))
     }
     fn lock(&self) -> std::sync::MutexGuard<'_, Owned> {
         self.0.lock().unwrap_or_else(PoisonError::into_inner)
     }
     fn stat(&self, inode: u64) -> FileStat {
-        let Owned { mode, uid, gid } = *self.lock();
+        let Owned {
+            mode,
+            uid,
+            gid,
+            mtime_ns,
+        } = *self.lock();
         FileStat {
             inode,
             mode,
             uid,
             gid,
+            mtime_ns,
             links: 1,
             ..FileStat::default()
         }
@@ -145,6 +153,11 @@ impl Attributes {
         let mut a = self.lock();
         a.uid = uid.unwrap_or(a.uid);
         a.gid = gid.unwrap_or(a.gid);
+    }
+    /// The access time is not kept, as no file's is here.
+    fn set_times(&self, mtime: Option<i128>) {
+        let mut a = self.lock();
+        a.mtime_ns = mtime.unwrap_or(a.mtime_ns);
     }
 }
 #[cfg(test)]
@@ -564,6 +577,7 @@ impl PipeEnd {
             Some(node) => {
                 let attributes = Attributes::new(node.mode);
                 attributes.set_owner(Some(node.uid), Some(node.gid));
+                attributes.set_times(Some(node.mtime_ns));
                 (node.inode, Arc::new(attributes))
             }
             None => (reader.inode, Arc::new(Attributes::new(0o010600))),
@@ -1157,6 +1171,10 @@ impl FileHandle for PipeEnd {
     }
     fn set_owner(&self, uid: Option<u32>, gid: Option<u32>) -> Result<(), Errno> {
         self.attributes.set_owner(uid, gid);
+        Ok(())
+    }
+    fn set_times(&self, _: Option<i128>, mtime: Option<i128>) -> Result<(), Errno> {
+        self.attributes.set_times(mtime);
         Ok(())
     }
     fn truncate(&self, _: u64) -> Result<(), Errno> {
@@ -5901,6 +5919,10 @@ impl FileHandle for SocketPairEnd {
     }
     fn set_owner(&self, uid: Option<u32>, gid: Option<u32>) -> Result<(), Errno> {
         self.attributes.set_owner(uid, gid);
+        Ok(())
+    }
+    fn set_times(&self, _: Option<i128>, mtime: Option<i128>) -> Result<(), Errno> {
+        self.attributes.set_times(mtime);
         Ok(())
     }
     fn truncate(&self, _: u64) -> Result<(), Errno> {

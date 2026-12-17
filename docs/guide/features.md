@@ -5471,7 +5471,10 @@ kernel.
   which gives a symbolic link `EOPNOTSUPP` since its mode cannot change, and
   `AT_EMPTY_PATH`; glibc's `lchmod` calls it first. `stat` reports only the modification time, with access
   and change times of 0; the host still records both times it is given for a
-  file in a mounted directory. The umask is shared by threads, as `CLONE_FS` shares it on
+  file in a mounted directory. A pipe and a socket keep the modification
+  time `futimens` gives them, or `utimensat` through the descriptor's link,
+  as Linux's `simple_setattr` does; a socket's is 0 until then, as
+  `sock_alloc` leaves it. The umask is shared by threads, as `CLONE_FS` shares it on
   Linux. `fsync` and `fdatasync` succeed on files and directories and give
   `EINVAL` on pipes, sockets and terminals; `fadvise64` is accepted as a hint
   (`EINVAL` for a negative offset or length).

@@ -152,9 +152,8 @@ static void changes(const char *p, int fd, int kind) {
         out("the owner is another again", st.st_uid == 1236);
     }
     out("chown back", chown(p, held.st_uid, held.st_gid));
-    // The times of a pipe's, a socket's and a link's own file are kept
-    // otherwise here.
-    if (kind != PIPE && kind != SOCKET && kind != LINK) {
+    // The times of a link's own file are kept otherwise here.
+    if (kind != LINK) {
         struct timespec ts[2] = {{5, 0}, {6, 0}};
         struct timeval tv[2] = {{7, 0}, {8, 0}};
         struct utimbuf ut = {9, 10};

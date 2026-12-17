@@ -1206,6 +1206,55 @@ fn the_chown_family_sets_owners_and_clears_set_id_bits() {
     f.mem.read(GuestAddr(DATA + 0x300 + 20), &mut sx).unwrap();
     assert_eq!(sx, [11, 0, 0, 0, 12, 0, 0, 0]);
 }
+/// A pipe's and a socket's modification time is what `futimens`, or
+/// `utimensat` through the descriptor's link, gives it, as
+/// `simple_setattr` keeps it on Linux's pipefs and sockfs inodes.
+#[test]
+fn futimens_sets_a_pipe_s_and_a_socket_s_modification_time() {
+    let mut f = fixture();
+    f.kernel = Kernel::new(f.host.clone()).with_network(crate::NetworkPolicy::new());
+    let times = DATA + 0x300;
+    let set = |f: &mut Fixture, seconds: u64| {
+        let mut b = Vec::new();
+        for v in [0, 0, seconds, 7] {
+            b.extend_from_slice(&u64::to_le_bytes(v));
+        }
+        f.mem.write(GuestAddr(times), &b).unwrap();
+    };
+    let mtime = |f: &mut Fixture, fd: u64| {
+        assert_eq!(f.ret(5, &[fd, DATA + 0x400]), 0, "fstat {fd}");
+        let mut b = [0; 16];
+        f.mem.read(GuestAddr(DATA + 0x400 + 88), &mut b).unwrap();
+        (
+            i64::from_le_bytes(b[..8].try_into().unwrap()),
+            i64::from_le_bytes(b[8..].try_into().unwrap()),
+        )
+    };
+    assert_eq!(f.ret(22, &[DATA + 0x500]), 0);
+    let mut ends = [0; 8];
+    f.mem.read(GuestAddr(DATA + 0x500), &mut ends).unwrap();
+    let pipe = u64::from(u32::from_le_bytes(ends[..4].try_into().unwrap()));
+    let other = u64::from(u32::from_le_bytes(ends[4..].try_into().unwrap()));
+    let unix = f.ret(41, &[1, 1, 0]);
+    let inet = f.ret(41, &[2, 2, 0]);
+    let netlink = f.ret(41, &[16, 3, 0]);
+    for fd in [pipe, unix, inet, netlink] {
+        // A socket starts with none (`sock_alloc`).
+        if fd != pipe {
+            assert_eq!(mtime(&mut f, fd), (0, 0), "{fd}");
+        }
+        set(&mut f, 6);
+        assert_eq!(f.ret(280, &[fd, 0, times, 0]), 0, "{fd}");
+        assert_eq!(mtime(&mut f, fd), (6, 7), "{fd}");
+        let link = format!("/proc/self/fd/{fd}\0");
+        f.mem.write(GuestAddr(DATA), link.as_bytes()).unwrap();
+        set(&mut f, 10);
+        assert_eq!(f.ret(280, &[(-100i64) as u64, DATA, times, 0]), 0, "{fd}");
+        assert_eq!(mtime(&mut f, fd), (10, 7), "{fd}");
+    }
+    // Both ends of a pipe are one inode.
+    assert_eq!(mtime(&mut f, other), (10, 7));
+}
 #[test]
 fn utimensat_sets_modification_times_as_linux_checks_them() {
     let mut f = fixture();

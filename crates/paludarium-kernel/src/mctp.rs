@@ -430,6 +430,9 @@ pub(crate) struct MctpSocket {
     mode: AtomicU32,
     uid: AtomicU32,
     gid: AtomicU32,
+    /// The modification time `futimens` gives it; 0 until then, as
+    /// `sock_alloc` leaves it.
+    mtime: Mutex<i128>,
     state: Mutex<State>,
 }
 
@@ -448,6 +451,7 @@ pub(crate) fn socket(c: &Context<'_>, a: [u64; 6]) -> Result<Arc<dyn FileHandle>
         flags: AtomicU32::new(2 | (kind & NONBLOCK)),
         inode: crate::files::anonymous_inode(),
         mode: AtomicU32::new(0o140777),
+        mtime: Mutex::new(0),
         uid: AtomicU32::new(credentials.fsuid),
         gid: AtomicU32::new(credentials.fsgid),
         state: Mutex::new(State {
@@ -801,6 +805,7 @@ impl FileHandle for MctpSocket {
             mode: self.mode.load(Ordering::SeqCst),
             uid: self.uid.load(Ordering::SeqCst),
             gid: self.gid.load(Ordering::SeqCst),
+            mtime_ns: *self.mtime.lock().unwrap_or_else(PoisonError::into_inner),
             links: 1,
             ..FileStat::default()
         })
@@ -816,6 +821,14 @@ impl FileHandle for MctpSocket {
         }
         if let Some(gid) = gid {
             self.gid.store(gid, Ordering::SeqCst);
+        }
+        Ok(())
+    }
+    /// `sockfs_setattr` keeps the modification time; the access time is
+    /// not kept, as no file's is here.
+    fn set_times(&self, _: Option<i128>, mtime: Option<i128>) -> Result<(), Errno> {
+        if let Some(mtime) = mtime {
+            *self.mtime.lock().unwrap_or_else(PoisonError::into_inner) = mtime;
         }
         Ok(())
     }
@@ -1229,6 +1242,7 @@ mod tests {
             flags: AtomicU32::new(2),
             inode: 1,
             mode: AtomicU32::new(0o140777),
+            mtime: Mutex::new(0),
             uid: AtomicU32::new(0),
             gid: AtomicU32::new(0),
             state: Mutex::new(State {

@@ -34,8 +34,8 @@ impl Interest {
         self.reported(self.file.upgrade()?.readiness().ok()?)
     }
     /// Its file, polled, is at `generations`: a changed `/proc/sys` name
-    /// or list of mounts wakes it anew, so what it reported before is no longer held against
-    /// an edge.
+    /// or list of mounts wakes it anew, so what it reported before is no
+    /// longer held against an edge.
     fn hear(&mut self, file: &dyn FileHandle, generations: (u64, u64)) {
         let tells = file.as_any().is_some_and(crate::sysctl::is_file) || crate::seq::tells(file);
         if generations != self.seen && tells {

@@ -3034,20 +3034,6 @@ impl NamespacedFs {
         }
         out
     }
-    /// How many mounts the peer group of mount `id` has, in every
-    /// namespace; 0 for a mount in none.
-    fn members(&self, id: u64) -> usize {
-        let entries = self.table.snapshot();
-        let group = Self::by_id(&entries, id).map_or(0, |e| e.group);
-        if group == 0 {
-            return 0;
-        }
-        let count = |t: &Arc<dyn Listed>| {
-            let entries = t.table().snapshot();
-            entries.iter().filter(|e| e.group == group).count()
-        };
-        self.table.numbers.tables().iter().map(count).sum()
-    }
     /// `do_change_type` of mount `id`, and with `recurse` of each mount on
     /// it (`change_mnt_propagation`). A shared one is in a peer group,
     /// a new one if it was in none (`invent_group_ids`), and is no longer
@@ -3081,8 +3067,6 @@ impl NamespacedFs {
                     (e.group == 0).then(|| self.table.new_group())
                 })
                 .flatten();
-            // Its peers may be in other namespaces.
-            let peers = self.members(id) > 1;
             self.table.update(|entries| {
                 let Some(at) = entries.iter().position(|e| e.id() == id) else {
                     return Ok(());
@@ -3096,15 +3080,13 @@ impl NamespacedFs {
                     e.unbindable = false;
                     return Ok(());
                 }
-                // The master it then has: a peer, or its own.
+                // A slave follows the peers it leaves, in any namespace. With
+                // none left, `left` gives it the master it had.
                 let mut master = e.master;
                 if group != 0 {
                     e.group = 0;
-                    if !peers {
-                        left = Some((group, e.master));
-                    } else {
-                        master = group;
-                    }
+                    left = Some((group, e.master));
+                    master = group;
                 }
                 match kind {
                     Propagation::Slave => e.master = master,

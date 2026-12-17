@@ -1157,6 +1157,49 @@ fn a_short_length_gets_no_pidfd_of_the_peer() {
     assert_eq!(ask(pair, 8), (0, 4, alone as u32 + 1));
     assert_eq!(ask(alone, 4).0, Errno(61).to_syscall_return());
 }
+/// A socket that passes pidfds looks at the room left for `SCM_PIDFD`
+/// before at the message's sender, as Linux's `scm_pidfd_recv`: a message
+/// that carried none (sent while neither end passed credentials) is still
+/// `MSG_CTRUNC` read with too little room, and has no `SCM_PIDFD` with
+/// enough.
+#[test]
+fn too_little_room_for_a_pidfd_is_cut_with_no_sender_too() {
+    let mut f = Fixture::new();
+    assert_eq!(f.ret(53, [1, 2, 0, DATA, 0, 0]), 0);
+    let mut raw = [0; 8];
+    f.mem.read(GuestAddr(DATA), &mut raw).unwrap();
+    let end = |i: usize| u64::from(u32::from_le_bytes(raw[i..i + 4].try_into().unwrap()));
+    let (a, b) = (end(0), end(4));
+    f.mem.write(GuestAddr(DATA + 0x100), b"ab").unwrap();
+    for at in [0, 1] {
+        assert_eq!(f.ret(1, [a, DATA + 0x100 + at, 1, 0, 0, 0]), 1);
+    }
+    f.mem
+        .write(GuestAddr(DATA + 0x110), &1u32.to_le_bytes())
+        .unwrap();
+    assert_eq!(f.ret(54, [b, 1, 76, DATA + 0x110, 4, 0]), 0);
+    for (room, cut) in [(16u64, 8u64), (64, 0)] {
+        let header = [0, 0, DATA + 0x280, 1, DATA + 0x300, room, 0];
+        f.mem
+            .write(
+                GuestAddr(DATA + 0x200),
+                &header.map(u64::to_le_bytes).concat(),
+            )
+            .unwrap();
+        f.mem
+            .write(
+                GuestAddr(DATA + 0x280),
+                &[DATA + 0x2c0, 4].map(u64::to_le_bytes).concat(),
+            )
+            .unwrap();
+        assert_eq!(f.ret(47, [b, DATA + 0x200, 0x40, 0, 0, 0]), 1);
+        let mut words = [0; 16];
+        f.mem.read(GuestAddr(DATA + 0x228), &mut words).unwrap();
+        let word = |i: usize| u64::from_le_bytes(words[i..i + 8].try_into().unwrap());
+        // msg_controllen: nothing used; msg_flags.
+        assert_eq!((word(0), word(8) & 0xffff_ffff), (0, cut));
+    }
+}
 /// An inet socket refuses `SO_PASSPIDFD_THREAD` both ways, and
 /// `SO_PEERPIDFD_THREAD`, which only an AF_UNIX socket records (Linux master
 /// since be3a5e06b9a1 and e10899b2a098).
@@ -1172,6 +1215,58 @@ fn an_inet_socket_refuses_the_thread_pidfd_options() {
             .write(GuestAddr(DATA + 8), &4u32.to_le_bytes())
             .unwrap();
         assert_eq!(f.ret(55, [fd, 1, name, DATA, DATA + 8, 0]), refused);
+    }
+}
+/// `getsockopt` of `SOL_SOCKET`'s `name` with `*len` set to `len` and the
+/// value's 8 bytes 0xaa: the result, `*len`, and the value's two words.
+fn peer_option(f: &mut Fixture, fd: u64, name: u64, len: u32) -> (u64, u32, u32, u32) {
+    let mut bytes = [0xaa; 16];
+    bytes[..4].copy_from_slice(&len.to_le_bytes());
+    f.mem.write(GuestAddr(DATA + 0x200), &bytes).unwrap();
+    let got = f.ret(55, [fd, 1, name, DATA + 0x208, DATA + 0x200, 0]);
+    f.mem.read(GuestAddr(DATA + 0x200), &mut bytes).unwrap();
+    let word = |at: usize| u32::from_le_bytes(bytes[at..at + 4].try_into().unwrap());
+    (got, word(0), word(8), word(12))
+}
+/// Sockets but AF_UNIX record no peer process: their `SO_PEERPIDFD` is
+/// `ENODATA`, or `EINVAL` with a length too short for a pidfd's number, and
+/// writes nothing (Linux master since fa827805a629; 7.0 gives `ENODATA`).
+/// Netlink and MCTP refuse the AF_UNIX-only thread options as inet does
+/// (Linux master since be3a5e06b9a1 and e10899b2a098; 7.0 has none).
+#[test]
+fn other_sockets_have_no_peer_pidfd() {
+    let mut f = network_fixture(&["127.0.0.1:80"]);
+    let refused = Errno(95).to_syscall_return();
+    for (family, kind, protocol) in [(2, 1, 0), (2, 2, 0), (10, 1, 0), (16, 3, 0), (45, 2, 0)] {
+        let fd = f.ret(41, [family, kind, protocol, 0, 0, 0]);
+        assert!((fd as i64) >= 0, "family {family}");
+        let untouched = |len| (len, 0xaaaa_aaaa, 0xaaaa_aaaa);
+        for len in 0..4 {
+            let (got, a, b, c) = peer_option(&mut f, fd, 77, len);
+            assert_eq!(got, Errno::EINVAL.to_syscall_return(), "family {family}");
+            assert_eq!((a, b, c), untouched(len));
+        }
+        for len in [4, 8] {
+            let (got, a, b, c) = peer_option(&mut f, fd, 77, len);
+            assert_eq!(got, Errno(61).to_syscall_return(), "family {family}");
+            assert_eq!((a, b, c), untouched(len));
+        }
+        if family == 2 || family == 10 {
+            continue;
+        }
+        f.mem.write(GuestAddr(DATA), &1u32.to_le_bytes()).unwrap();
+        assert_eq!(f.ret(54, [fd, 1, 86, DATA, 4, 0]), refused);
+        assert_eq!(
+            f.ret(54, [fd, 1, 86, DATA, 2, 0]),
+            Errno::EINVAL.to_syscall_return()
+        );
+        for name in [86, 87] {
+            assert_eq!(
+                peer_option(&mut f, fd, name, 4).0,
+                refused,
+                "family {family} option {name}"
+            );
+        }
     }
 }
 /// `SIOCATMARK` is of streams alone, which have an out-of-band byte (Linux

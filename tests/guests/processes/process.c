@@ -24618,6 +24618,45 @@ static int unix_thread_pidfds_case(void) {
     return 0;
 }
 
+/* A socket that passes pidfds looks at the room left for SCM_PIDFD before
+   at the message's sender, as scm_pidfd_recv: messages sent while neither
+   end passed credentials carry none, yet one read with less room than an
+   SCM_PIDFD message takes is MSG_CTRUNC; one read with enough has none. A
+   message sent after carries one, cut alike. */
+static int unix_pidfd_no_room_case(void) {
+    int pair[2], on = 1;
+    if (socketpair(AF_UNIX, SOCK_DGRAM, 0, pair)) return 200;
+    if (send(pair[0], "a", 1, 0) != 1 || send(pair[0], "b", 1, 0) != 1) return 201;
+    if (setsockopt(pair[1], SOL_SOCKET, SO_PASSPIDFD, &on, sizeof on)) return 202;
+    if (send(pair[0], "c", 1, 0) != 1 || send(pair[0], "d", 1, 0) != 1) return 203;
+    const size_t rooms[] = {CMSG_LEN(sizeof(int)) - 1, CMSG_SPACE(sizeof(int)),
+                            CMSG_LEN(sizeof(int)) - 1, CMSG_SPACE(sizeof(int))};
+    for (int i = 0; i < 4; i++) {
+        char data[4] = {0};
+        union { struct cmsghdr align; char bytes[64]; } control;
+        struct iovec iov = {data, sizeof data - 1};
+        struct msghdr m = {.msg_iov = &iov, .msg_iovlen = 1, .msg_control = control.bytes,
+                           .msg_controllen = rooms[i]};
+        long got = recvmsg(pair[1], &m, MSG_DONTWAIT);
+        printf("room=%zu got=%ld data=%s flags=%#x controllen=%zu", rooms[i], got, data,
+               (unsigned)m.msg_flags, (size_t)m.msg_controllen);
+        for (struct cmsghdr *c = CMSG_FIRSTHDR(&m); c; c = CMSG_NXTHDR(&m, c)) {
+            printf(" type=%d", c->cmsg_type);
+            if (c->cmsg_type == SCM_PIDFD) {
+                int pidfd;
+                memcpy(&pidfd, CMSG_DATA(c), sizeof pidfd);
+                printf(",%s", pidfd >= 0 ? "pidfd" : "error");
+                if (pidfd >= 0) close(pidfd);
+            }
+        }
+        printf("\n");
+    }
+    close(pair[0]);
+    close(pair[1]);
+    fflush(stdout);
+    return 0;
+}
+
 /* What is sent to a connection its listener has not accepted yet carries
    the sender's credentials though neither end passes them: the receiver has
    no socket yet to ask for them. A child sends and is reaped, this process
@@ -41962,9 +42001,9 @@ static int time_offsets_case(void) {
    clock_nanosleep, timer_settime, timerfd_settime and the futex waits. Each
    wait is to 50 ms from now on the waiter's clock, or to a time past, and a
    SIGALRM after 3 s ends one that waits on another clock. Only whether
-   each ended in time, and how, is compared. io_uring's absolute timeouts
-   are left out: they take the offsets since Linux 7.1, and the CI runners'
-   kernels differ there. */
+   each ended in time, and how, is compared. io_uring's absolute times
+   take the offsets since Linux 7.1, which the CI runners' 7.0 kernels do
+   not, and are in uring-time-latest.c. */
 static void ow_alarm(int sig) { (void)sig; }
 static long long ow_at(clockid_t id, long long from_now) { return to_clock(id) + from_now; }
 static struct timespec ow_ts(long long ns) {
@@ -45130,6 +45169,21 @@ int main(int argc, char **argv) {
             printf(" %d", value);
             printf(" protocol=%ld", netns_result(getsockopt(a, SOL_SOCKET, SO_PROTOCOL, &value, &len)));
             printf(" %d\n", value);
+            /* SO_PASSCRED, SO_PASSSEC, SO_PASSPIDFD and SO_PASSRIGHTS,
+               which Linux takes only on AF_UNIX (and netlink the first
+               two): EOPNOTSUPP both ways, after the int setsockopt needs.
+               SO_PEERPIDFD finds no peer process. */
+            const int unix_only[] = {16, 34, 76, 83};
+            for (int i = 0; i < 4; i++) {
+                int one = 1;
+                long set = netns_result(setsockopt(a, SOL_SOCKET, unix_only[i], &one, sizeof one));
+                long shorter = netns_result(setsockopt(a, SOL_SOCKET, unix_only[i], &one, 2));
+                len = sizeof value;
+                long get = netns_result(getsockopt(a, SOL_SOCKET, unix_only[i], &value, &len));
+                printf("option %d=%ld %ld %ld\n", unix_only[i], set, shorter, get);
+            }
+            len = sizeof value;
+            printf("peer pidfd=%ld\n", netns_result(getsockopt(a, SOL_SOCKET, 77, &value, &len)));
             printf("fionread=%ld\n", netns_result(ioctl(a, FIONREAD, &value)));
             printf("ioctl other=%ld\n", netns_result(ioctl(a, 0x89e5, &value)));
             /* Sends that go nowhere: no address, or none to reach. */
@@ -51417,6 +51471,7 @@ int main(int argc, char **argv) {
         return 0;
     }
     if (!strcmp(mode, "unix-embryo-credentials")) return unix_embryo_credentials_case();
+    if (!strcmp(mode, "unix-pidfd-no-room")) return unix_pidfd_no_room_case();
     if (!strcmp(mode, "unix-pidfd-reaped")) return unix_pidfd_reaped_case();
     if (!strcmp(mode, "unix-pidfd-thread")) return unix_pidfd_thread_case();
     if (!strcmp(mode, "unix-thread-pidfds")) return unix_thread_pidfds_case();

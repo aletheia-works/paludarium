@@ -3277,9 +3277,17 @@ fn access(c: &Context<'_>, dir: u64, ptr: u64, mode: u64, flags: u64) -> Result<
         };
         (stat, p, follow)
     };
-    // Executing a regular file on a `noexec` mount (`path_noexec`).
-    if mode & 1 != 0 && stat.mode & 0o170000 == 0o100000 && mount_says(c.files, &at, ST_NOEXEC) {
-        return Err(Errno::EACCES);
+    // Executing a regular file on a `noexec` mount (`path_noexec`): the
+    // mount of the file a link in `/proc/self/fd` leads to, not `/proc`'s.
+    if mode & 1 != 0 && stat.mode & 0o170000 == 0o100000 {
+        let mounted_at = match followed(c, &at, follow)? {
+            Some(Followed::Path { path, .. }) => path,
+            Some(Followed::File(d)) => d.path,
+            None => at.clone(),
+        };
+        if mount_says(c.files, &mounted_at, ST_NOEXEC) {
+            return Err(Errno::EACCES);
+        }
     }
     match crate::sysctl::entry(c, &at) {
         Some(crate::sysctl::Entry::User(_)) => crate::sysctl::user_access(&creds, mode)?,

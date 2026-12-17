@@ -1,9 +1,9 @@
 //! io_uring's BPF filters (`IORING_REGISTER_BPF_FILTER`), a ring's and a
-//! task's, as Linux 7.0's `io_uring/bpf_filter.c` has them: classic BPF
+//! task's, as Linux master's `io_uring/bpf_filter.c` has them: classic BPF
 //! programs, checked as seccomp's are, that a request of their operation
 //! runs once it is prepared. Each sees a `struct io_uring_bpf_ctx`: the
-//! request's `user_data`, operation and flags, and for an open or a socket
-//! what it opens. The request goes on only if every program of its
+//! request's `user_data`, operation and flags, for an open or a socket
+//! what it opens, and for a connection where it goes. The request goes on only if every program of its
 //! operation gives something other than 0; else it fails with `EACCES`.
 
 use std::sync::Arc;
@@ -81,6 +81,7 @@ fn pdu_size(opcode: u8) -> u8 {
     match opcode {
         fs::OP_OPENAT | fs::OP_OPENAT2 => 24,
         net::OP_SOCKET => 12,
+        net::OP_CONNECT => 24,
         _ => 0,
     }
 }
@@ -202,6 +203,8 @@ impl Filters {
                     for (i, value) in args.into_iter().enumerate() {
                         ctx[16 + 4 * i..20 + 4 * i].copy_from_slice(&value.to_le_bytes());
                     }
+                } else if let Some(args) = net::connect_args(work) {
+                    ctx[16..].copy_from_slice(&args);
                 }
             }
             _ => {}

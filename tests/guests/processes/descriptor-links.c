@@ -97,9 +97,7 @@ static void reads(const char *p, int fd, int kind) {
     out("statfs, of /proc", r < 0 ? r : fs.f_type == 0x9fa0);
     out("access R", access(p, R_OK));
     out("access W", access(p, W_OK));
-    // A memfd is made without execute permission there.
-    if (kind != MEMFD)
-        out("access X", access(p, X_OK));
+    out("access X", access(p, X_OK));
     opened("open R", open(p, O_RDONLY | O_NONBLOCK));
     opened("open W", open(p, O_WRONLY | O_NONBLOCK));
     opened("open NOFOLLOW", open(p, O_RDONLY | O_NOFOLLOW | O_NONBLOCK));

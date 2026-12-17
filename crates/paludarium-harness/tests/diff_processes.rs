@@ -619,6 +619,10 @@ mod linux {
         bpf_prog_classic => ("bpf-prog-classic", "bpf-prog", root),
         // Its maps need CAP_BPF.
         bpf_prog_context => ("bpf-prog-context", "bpf-prog", root),
+        // Its map needs CAP_BPF. Master takes the context for a helper's memory
+        // of a BPF_PROG_TYPE_SYSCALL program (ae5ef001aa), and so lists it in
+        // the types a memory argument may have.
+        bpf_prog_context_memory => ("bpf-prog-context-memory", "bpf-prog", root, latest),
         // Its maps need CAP_BPF.
         bpf_prog_corpus => ("bpf-prog-corpus", "bpf-prog", root),
         // Its maps need CAP_BPF.
@@ -1562,6 +1566,7 @@ mod linux {
         processes_unix_peercred => ("unix-peercred", "process"),
         // unshare(CLONE_NEWPID) needs CAP_SYS_ADMIN.
         processes_unix_pid_namespace => ("unix-pid-namespace", "process", root),
+        processes_unix_pidfd_no_room => ("unix-pidfd-no-room", "process"),
         processes_unix_pidfd_reaped => ("unix-pidfd-reaped", "process"),
         // SCM_CREDENTIALS that names a thread needs CAP_SYS_ADMIN.
         processes_unix_pidfd_thread => ("unix-pidfd-thread", "process", root),
@@ -1718,6 +1723,8 @@ mod linux {
         // Makes a network namespace with `lo` up (CAP_SYS_ADMIN, CAP_NET_ADMIN).
         uring_send_zc => ("uring-send-zc", "uring-zc", root),
         uring_thread_exit => ("uring-thread-exit", "uring-thread-exit"),
+        // Only Linux master takes io_uring's absolute times on the time namespace's clocks; making the namespace needs CAP_SYS_ADMIN.
+        uring_time_latest => ("uring-time-latest", "uring-time-latest", root, latest),
         uring_waitid => ("uring-waitid", "uring-waitid"),
         // Only Linux master zeros the rest of a 32-byte completion that is no request's, and refuses one to a ring of 16-byte ones.
         uring_wide_latest => ("uring-wide-latest", "uring-rings-latest", latest),

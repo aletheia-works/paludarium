@@ -5365,12 +5365,20 @@ fn wait(
     let deadline = arg
         .timeout
         .map(|time| {
-            // As in Linux 7.0, not moved by the caller's time namespace
-            // offsets (master's 45d2b37a37ab moves it).
             if flags & ENTER_ABS_TIMER == 0 {
                 time.wrapping_add(start)
-            } else {
+            } else if time < 0 {
                 time
+            } else {
+                // An absolute time is on the ring's clock as the caller's
+                // time namespace reads it, as in Linux master.
+                let id = if clock == paludarium_host::ClockId::Boottime {
+                    7
+                } else {
+                    1
+                };
+                let offsets = crate::syscalls::time_offsets(c);
+                crate::namespaces::host_time(offsets, id, time as u64) as i64
             }
         })
         .filter(|end| *end != i64::MAX);

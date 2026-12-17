@@ -385,6 +385,10 @@ master の動作を確かめており、本物のカーネルとは比べてい�
   `EBUSY` になり、書き込みを封じた memfd の共有マッピングは書き込めるようにできません
   （`EACCES`）。実行できる memfd への `F_SEAL_EXEC` も書き込みを封じるので、そのときは
   Linux 7.1 以降と同じく `EBUSY` になります（それより前のカーネルはシールを加えます）。
+  memfd は tmpfs のファイルとして、時刻を実時間の時計から取り、`user.*`・`trusted.*`・
+  `security.*` の拡張属性を持ちます。カーネル自身のマウントには上限がないので、その容量にも上限はありません。
+  `/proc/self/fd` のリンクを通した `truncate` や属性の呼び出しは、その memfd 自身に
+  届きます。
 
 - `memfd_secret` は、Linux の secretmem と同じファイルを作ります。中身のない通常の
   ファイルで、モードは 0600、リンクは 1 つ、読み書き用に開いていて、`/proc/self/fd` と
@@ -3446,7 +3450,15 @@ master の動作を確かめており、本物のカーネルとは比べてい�
     `NETLINK_GET_STRICT_CHK` を設定できます。Linux の `netlink_setsockopt` と同じく、
     `int` より短い値は 0 です。`NETLINK_PKTINFO` を付けると、`recvmsg` はデータグラムの
     グループ（ソケット自身のポートに来たものは 0）を `SOL_NETLINK` の `NETLINK_PKTINFO`
-    制御メッセージで返し、入らなければ `MSG_CTRUNC` を立てます。`NETLINK_BROADCAST_ERROR`
+    制御メッセージで返し、入らなければ `MSG_CTRUNC` を立てます。Linux の `sk_may_scm_recv` が
+    netlink に認めるので、`SO_PASSCRED` と `SO_PASSSEC`（`int`。短ければ `EINVAL`）も
+    設定できます。前者を付けると、`recvmsg` は送り手の資格情報を `SCM_CREDENTIALS` 制御
+    メッセージで返します。カーネルからのメッセージではすべて 0 です。ほかのソケットからのものでは、
+    送り手の PID 名前空間での送ったときのプロセス ID と、実ユーザー ID と実グループ ID を、
+    受け手のユーザー名前空間での値で返します。データグラムにはセキュリティ ID がないので、後者で
+    `SCM_SECURITY` が付くことはありません。どちらかを付けて制御バッファーなしで `recvmsg` すると、
+    `MSG_CTRUNC` を立てます。ソケットに相手はいないので、`SO_PEERCRED` はプロセス 0 と ID -1 で、
+    `SO_PEERGROUPS` と `SO_PEERPIDFD` は `ENODATA` です。`NETLINK_BROADCAST_ERROR`
     は覚えるだけです。ここでは届かなかった通知を誰かに伝えることがないからです。
     受信バッファーがいっぱいのときにカーネルから来た
     メッセージは捨て、次の受信で `ENOBUFS` を返します。そのあとソケットは、Linux の
@@ -4397,7 +4409,8 @@ master の動作を確かめており、本物のカーネルとは比べてい�
     `EOPNOTSUPP` です。`SOL_SOCKET` と `SOL_MCTP` 以外のレベルの `setsockopt` と
     `getsockopt` は `EINVAL` です。Linux が AF_UNIX でしか受けない `SO_PASSCRED`、`SO_PASSSEC`、
     `SO_PASSPIDFD`、`SO_PASSRIGHTS` は、設定も取得も `EOPNOTSUPP` です。ソケットに相手の
-    プロセスがないので、`SO_PEERPIDFD` は `ENODATA` です。
+    プロセスがないので、`SO_PEERPIDFD` と `SO_PEERGROUPS` は `ENODATA` で、`SO_PEERCRED` はプロセス 0 と
+    ID -1 です。
 
 - マシンの NUMA ノードは、ノード 0 の 1 つだけです。`set_mempolicy` と `mbind` は、
   Linux 6.9 のすべてのモードとそのフラグを受け付け、ノードのマスクを Linux と同じように
@@ -5921,7 +5934,10 @@ master の動作を確かめており、本物のカーネルとは比べてい�
   root が開いたときと同じく、そのプロセスの別の記述として開きます（pidfs は
   自分の `open` を持ちません）。
   アクセスは開いたときのもので、`O_NONBLOCK` も自分で持ち、プロセスが回収された後でも
-  開けます。Linux は先に inode のモード（root の 0600、pidfd は 0700）を確かめるので、
+  開けます。`O_PATH` で開くとパスだけのディスクリプタになり、pidfd を取る呼び出し
+  （`pidfd_send_signal`、`waitid` の `P_PIDFD`、`pidfd_getfd`、`process_madvise`、
+  `process_mrelease`、`setns`、`ioctl`）はそれを `EBADF` で断り、その fdinfo は
+  プロセスを示しません。Linux は先に inode のモード（root の 0600、pidfd は 0700）を確かめるので、
   ほかのユーザーは `EACCES` になりますが、paludarium は root と同じように開きます。
   Linux 以外のホストからマウントしたディレクトリの消されたファイルは、Linux なら
   開けますが、ここでは `ENXIO` です。

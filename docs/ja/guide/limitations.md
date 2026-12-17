@@ -117,6 +117,12 @@ paludarium は、まだ若いプロジェクトです。次のことは、今は
   ここと master では不正なディスクリプタの `EBADF` が先です）。また、そうした `preadv` と
   `pwritev` を `/proc/<pid>/io` で数えません。差分テストはこれを比べず、単体テストで
   確かめています。
+- **読み込み専用で開いた `/dev/zero` の共有マッピング**：Linux master（d3ed3a40951c から）と
+  同じく shmem のメモリーなので、読むとページが入り（`Rss` が 4 kB）、`maps` での名前は
+  `/dev/zero (deleted)` です。CI のランナーの Linux 7.0 は匿名メモリーを割り当て、読んでも
+  ゼロページが見えるだけで（`Rss` は 0）、名前は `/dev/zero` です。差分テストが比べるのは、
+  書き込めるようにはならないという両方に共通するところだけで、残りは単体テストで確かめて
+  います。
 - **シグナル、`mq_notify`、`socketpair` で Linux 7.0 と違うところ**：どれも Linux の master に
   従い、7.0 と違うところは単体テストだけで確かめています。別のユーザー名前空間のプロセスへの
   `kill` は、送り手の `uid_map` を書く前でも、`si_uid` に送り手の本当のユーザー ID を見せます
@@ -129,6 +135,14 @@ paludarium は、まだ若いプロジェクトです。次のことは、今は
   （f9e450420da2 から）と同じく、どのファイルにも入ります。CI のランナーの Linux 7.0 では
   fs-verity のあるファイルシステムだけです。差分テストは `stx_attributes` だけを比べ、
   マスクは単体テストで確かめています。ここに fs-verity のファイルはありません。
+- **満杯の tmpfs で、ファイルにあるページへの `userfaultfd` の詰め込み**：
+  マウントが満杯の shmem のファイルを共有で張ったマッピングに `UFFDIO_COPY` や
+  `UFFDIO_ZEROPAGE` をすると、ファイルのページキャッシュに既にあるページは、Linux の master と
+  同じく `EEXIST` になります。master は、ページをマウントに数える前にページキャッシュを
+  見るためです。CI の Linux 7.0 は先に数えるので `ENOMEM` です。master の順はソース
+  （`__mfill_atomic_pte`、`shmem_mfill_filemap_add`）を読んで決めたもので、master のカーネルでは
+  動かしていません。差分テストで比べるのは、どちらも `ENOMEM` になる guard と穴だけで、
+  ファイルにあるページは単体テストで確かめています。
 - **pidfd で Linux 7.0 と違うところ**：どれも Linux の master に従い、7.0 と違うところは
   単体テストだけで確かめています。`PIDFD_GET_INFO` は master の 88 バイトの構造体を埋めます。
   `coredump_code` が `supported_mask` の前にあります（701f7f4fbabb。7.0 の構造体は 80 バイトで、
@@ -607,7 +621,7 @@ paludarium は、まだ若いプロジェクトです。次のことは、今は
   `SO_PASSPIDFD_THREAD` と `SO_PEERPIDFD_THREAD` は `EOPNOTSUPP` で断ります（be3a5e06b9a1、
   e10899b2a0）。どちらもない 7.0 は `ENOPROTOOPT` を返します。これらは Linux master に従うので、
   ユニットテストで確かめています。差分テストが比べるのは、長さが 4 以上の `SO_PEERPIDFD` だけです。
-- **AF_UNIX のリスナーと、データグラムとパケットのソケットでの `SO_INQ`**：Linux master
+- **AF_UNIX のデータグラムとパケットのソケットと、受け付けたソケットでの `SO_INQ`**：Linux master
   （de1c489b57c1）はソケットの種類より先に長さを見るので、4 バイト以外は `EINVAL` です。
   CI のランナーのカーネルの Linux 7.0 は、そこでは先に `ENOPROTOOPT` で断ります。リスナーが
   受け付けたソケットは、Linux master と同じくリスナーの `SO_INQ` を引き継ぎます（0359338fd8cf）。
@@ -1265,9 +1279,6 @@ paludarium は、まだ若いプロジェクトです。次のことは、今は
     `link("/proc/self/fd/3/name", "/top/d/name")`）は、両方でディスクリプタのディレクトリ
     より上も検索するので、1 つ目が `EACCES` になることがあります。Linux はディスクリプタの
     ディレクトリから先だけを検索します。2 つ目は Linux と同じくルートから検索します。
-  - `/proc/self/fd` の pidfd のリンクを `O_PATH` で開くと、ふつうの pidfd になり、
-    pidfd の呼び出し（`pidfd_send_signal` や `waitid` の `P_PIDFD` など）がそれを
-    受け付けます。Linux ではパスだけのディスクリプタになり、それらは `EBADF` で断ります。
   - `memfd_secret` のページのフォールトは、フォールトしたプロセスの最後のシステムコールの
     ときの `RLIMIT_MEMLOCK` で決めます（システムコールの前は、作ったプロセスのものです）。
     数えるのは `memfd_secret` のファイルのページと `io_uring` の登録したバッファー、バッファーのリング、領域だけです。

@@ -3668,6 +3668,11 @@ pub(crate) fn with_option_length<T>(len: i32, f: impl FnOnce() -> T) -> (T, i32)
     drop(restore);
     (out, left)
 }
+/// `SO_PEERCRED` of a socket that records no peer, as all but AF_UNIX:
+/// process 0 and IDs of -1 (`cred_to_ucred` with none), cut to the room
+/// asked for.
+pub(crate) const NO_PEER_CREDENTIALS: [u8; 12] =
+    [0, 0, 0, 0, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff];
 /// `SO_PEERPIDFD` of a socket that records no peer process, as all but
 /// AF_UNIX: `EINVAL` for `room` too short for a pidfd's number (Linux
 /// master since fa827805a629; 7.0 looked for the peer first), else

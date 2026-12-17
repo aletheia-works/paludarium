@@ -390,6 +390,16 @@ fn mctp_sockets_bind_route_tag_and_keep_tags() {
     }
     let (r, _, _) = e.getsockopt(a, SOL_SOCKET, 77, 4);
     e.say(format!("peer pidfd={r}"));
+    e.put(VALUE, &[0xf9; 12]);
+    e.put(LEN, &12u32.to_le_bytes());
+    let r = e.call(GETSOCKOPT, [a as u64, SOL_SOCKET, 17, VALUE, LEN, 0]);
+    let ids: Vec<i32> = (0..3).map(|i| e.word(VALUE + 4 * i) as i32).collect();
+    let len = e.word(LEN);
+    let (groups, _, _) = e.getsockopt(a, SOL_SOCKET, 59, 12);
+    e.say(format!(
+        "peercred={r} {} {} {} len={len} peergroups={groups}",
+        ids[0], ids[1], ids[2]
+    ));
     let r = e.call(IOCTL, [a as u64, 0x541b, VALUE, 0, 0, 0]);
     e.say(format!("fionread={r}"));
     let r = e.call(IOCTL, [a as u64, 0x89e5, VALUE, 0, 0, 0]);
@@ -639,6 +649,7 @@ fn mctp_sockets_bind_route_tag_and_keep_tags() {
             "option 76=-95 -22 -95",
             "option 83=-95 -22 -95",
             "peer pidfd=-61",
+            "peercred=0 0 -1 -1 len=12 peergroups=-61",
             "fionread=-22",
             "ioctl other=-22",
             "send no address=-89",

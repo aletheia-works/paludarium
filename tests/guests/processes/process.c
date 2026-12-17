@@ -25564,6 +25564,25 @@ static int gn_map(const char *path, int flags, int prot) {
     close(fd);
     return r;
 }
+/* Whether smaps shows `flag` among the VmFlags of the mapping at `at`. */
+static int gn_flag(void *at, const char *flag) {
+    char start[32], line[512], want[8];
+    snprintf(start, sizeof start, "%lx-", (unsigned long)at);
+    snprintf(want, sizeof want, " %s", flag);
+    FILE *smaps = fopen("/proc/self/smaps", "r");
+    if (!smaps) return -1;
+    int in = 0, found = -1;
+    while (fgets(line, sizeof line, smaps)) {
+        if (!strncmp(line, start, strlen(start))) in = 1;
+        else if (in && !strncmp(line, "VmFlags:", 8)) {
+            line[strcspn(line, "\n")] = ' ';
+            found = strstr(line, want) && strstr(line, want)[strlen(want)] == ' ';
+            break;
+        }
+    }
+    fclose(smaps);
+    return found;
+}
 static int generated_noexec_case(void) {
     printf("proc exec=%d shared=%d read=%d\n", gn_map("/proc/self/status", MAP_PRIVATE, PROT_READ | PROT_EXEC),
            gn_map("/proc/self/status", MAP_SHARED, PROT_READ | PROT_EXEC),
@@ -25579,6 +25598,20 @@ static int generated_noexec_case(void) {
     int r = m == MAP_FAILED ? -1 : mprotect(m, 4096, PROT_READ | PROT_EXEC) ? -errno : 0;
     printf("dev mprotect agrees=%d\n", r == (dev_noexec ? -EACCES : 0));
     if (m != MAP_FAILED) munmap(m, 4096);
+    close(zero);
+    /* Shared, of /dev/zero open only for reading: do_mmap clears
+       VM_SHARED and VM_MAYWRITE, so nothing makes it writable. What it
+       shows is left out: Linux 7.0 maps anonymous memory there and master
+       shmem (d3ed3a4095), with another Rss and name in smaps. */
+    zero = open("/dev/zero", O_RDONLY);
+    m = mmap(NULL, 4096, PROT_READ, MAP_SHARED, zero, 0);
+    if (m == MAP_FAILED) return 90;
+    int sh = gn_flag(m, "sh"), mw = gn_flag(m, "mw"), ms = gn_flag(m, "ms");
+    int writable = mprotect(m, 4096, PROT_READ | PROT_WRITE) ? -errno : 0;
+    int removed = madvise(m, 4096, MADV_REMOVE) ? -errno : 0;
+    printf("dev shared read-only sh=%d mw=%d ms=%d mprotect=%d remove=%d\n", sh, mw, ms, writable,
+           removed);
+    munmap(m, 4096);
     close(zero);
     char file[] = "/tmp/paludarium-noexec-XXXXXX";
     int fd = mkstemp(file);
@@ -45375,6 +45408,13 @@ int main(int argc, char **argv) {
             }
             len = sizeof value;
             printf("peer pidfd=%ld\n", netns_result(getsockopt(a, SOL_SOCKET, 77, &value, &len)));
+            /* SO_PEERCRED: process 0 and IDs of -1; SO_PEERGROUPS ENODATA. */
+            int peer[3] = {-7, -7, -7};
+            len = sizeof peer;
+            long cred = netns_result(getsockopt(a, SOL_SOCKET, 17, peer, &len));
+            printf("peercred=%ld %d %d %d len=%u", cred, peer[0], peer[1], peer[2], len);
+            len = sizeof peer;
+            printf(" peergroups=%ld\n", netns_result(getsockopt(a, SOL_SOCKET, 59, peer, &len)));
             printf("fionread=%ld\n", netns_result(ioctl(a, FIONREAD, &value)));
             printf("ioctl other=%ld\n", netns_result(ioctl(a, 0x89e5, &value)));
             /* Sends that go nowhere: no address, or none to reach. */

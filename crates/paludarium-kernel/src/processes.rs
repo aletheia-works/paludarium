@@ -3370,11 +3370,7 @@ impl Waitid {
             2 if id == 0 => Wanted::Pgid(processes.pgid(parent)?),
             3 if id >= 0 => {
                 let d = files.descriptor(id as u64)?;
-                let pidfd = d
-                    .file
-                    .as_any()
-                    .and_then(|any| any.downcast_ref::<PidFd>())
-                    .ok_or(Errno::EBADF)?;
+                let pidfd = pidfd_of(&*d.file).ok_or(Errno::EBADF)?;
                 nonblocking = u64::from(d.file.flags()) & PIDFD_NONBLOCK != 0;
                 Wanted::Pid(pidfd.target())
             }
@@ -3481,6 +3477,16 @@ pub(crate) fn write_siginfo(
             .map_err(|_| Errno::EFAULT)?;
     }
     Ok(())
+}
+
+/// The pidfd `file` is, if it is one opened for more than its path: an
+/// `O_PATH` descriptor of a pidfd's link in `/proc` is no pidfd to the
+/// calls that take one, as Linux's `fdget` does not take it (`EBADF`).
+pub(crate) fn pidfd_of(file: &dyn FileHandle) -> Option<&PidFd> {
+    if file.flags() & crate::files::O_PATH != 0 {
+        return None;
+    }
+    file.as_any()?.downcast_ref::<PidFd>()
 }
 
 /// A pidfd (`pidfd_open`): readable once its process has exited, and hung
@@ -4731,6 +4737,10 @@ impl Kernel {
         use crate::namespaces::{self as ns, Kind};
         let flags = a[1];
         let d = self.files.descriptor(a[0])?;
+        // `fdget` takes no `O_PATH` descriptor, of a namespace or a pidfd.
+        if d.file.flags() & crate::files::O_PATH != 0 {
+            return Err(Errno::EBADF);
+        }
         let any = d.file.as_any();
         let (flags, theirs) =
             if let Some(file) = any.and_then(|v| v.downcast_ref::<ns::NamespaceFile>()) {
@@ -4739,7 +4749,7 @@ impl Kernel {
                     return Err(Errno::EINVAL);
                 }
                 (kind, Err(file.namespace.clone()))
-            } else if let Some(pidfd) = any.and_then(|v| v.downcast_ref::<PidFd>()) {
+            } else if let Some(pidfd) = pidfd_of(&*d.file) {
                 if flags == 0 || flags & !ns::ALL != 0 {
                     return Err(Errno::EINVAL);
                 }
@@ -5563,11 +5573,7 @@ impl Kernel {
             return Err(Errno::EINVAL);
         }
         let d = self.files.descriptor(u64::from(a[0] as u32))?;
-        let pidfd = d
-            .file
-            .as_any()
-            .and_then(|any| any.downcast_ref::<PidFd>())
-            .ok_or(Errno::EBADF)?;
+        let pidfd = pidfd_of(&*d.file).ok_or(Errno::EBADF)?;
         let target = a[1] as u32;
         // The task it names, a thread with `PIDFD_THREAD`, as Linux's
         // `pidfd_getfd` finds it (`PIDTYPE_PID`), whose process's table the
@@ -5636,11 +5642,7 @@ impl Kernel {
             None
         } else {
             let d = self.files.descriptor(u64::from(pidfd as u32))?;
-            let pidfd = d
-                .file
-                .as_any()
-                .and_then(|any| any.downcast_ref::<PidFd>())
-                .ok_or(Errno::EBADF)?;
+            let pidfd = pidfd_of(&*d.file).ok_or(Errno::EBADF)?;
             if pidfd.target() == self.process.pid {
                 None
             } else {
@@ -5791,11 +5793,7 @@ impl Kernel {
             PIDFD_SELF_THREAD | PIDFD_SELF_THREAD_GROUP => self.process.pid,
             _ => {
                 let d = self.files.descriptor(u64::from(a[0] as u32))?;
-                d.file
-                    .as_any()
-                    .and_then(|any| any.downcast_ref::<PidFd>())
-                    .ok_or(Errno::EBADF)?
-                    .target()
+                pidfd_of(&*d.file).ok_or(Errno::EBADF)?.target()
             }
         };
         match self.processes.will_free_memory(pid) {
@@ -6016,11 +6014,7 @@ impl Kernel {
             PIDFD_SELF_THREAD_GROUP => (self.process.pid, PIDFD_SIGNAL_THREAD_GROUP),
             _ => {
                 let d = self.files.descriptor(u64::from(a[0] as u32))?;
-                let pidfd = d
-                    .file
-                    .as_any()
-                    .and_then(|any| any.downcast_ref::<PidFd>())
-                    .ok_or(Errno::EBADF)?;
+                let pidfd = pidfd_of(&*d.file).ok_or(Errno::EBADF)?;
                 let scope = if pidfd.flags() & PIDFD_THREAD as u32 == 0 {
                     PIDFD_SIGNAL_THREAD_GROUP
                 } else {

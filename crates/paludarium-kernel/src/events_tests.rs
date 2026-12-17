@@ -1269,6 +1269,133 @@ fn other_sockets_have_no_peer_pidfd() {
         }
     }
 }
+/// `recvmsg` of a netlink socket into 256 bytes, with a control buffer of
+/// 64 bytes or none: the result, `msg_flags` and the control messages.
+fn netlink_receive(f: &mut Fixture, fd: u64, control: bool) -> (u64, u32, Vec<u8>) {
+    let header = DATA + 0x400;
+    let mut fields = [0u64; 7];
+    fields[2] = DATA + 0x480;
+    fields[3] = 1;
+    if control {
+        fields[4] = DATA + 0x500;
+        fields[5] = 64;
+    }
+    let raw: Vec<u8> = fields.iter().flat_map(|v| v.to_le_bytes()).collect();
+    f.mem.write(GuestAddr(header), &raw).unwrap();
+    let iov: Vec<u8> = [DATA + 0x800, 256]
+        .iter()
+        .flat_map(|v| v.to_le_bytes())
+        .collect();
+    f.mem.write(GuestAddr(DATA + 0x480), &iov).unwrap();
+    let got = f.ret(47, [fd, header, 0, 0, 0, 0]);
+    let mut back = [0; 56];
+    f.mem.read(GuestAddr(header), &mut back).unwrap();
+    let used = u64::from_le_bytes(back[40..48].try_into().unwrap());
+    let flags = u32::from_le_bytes(back[48..52].try_into().unwrap());
+    let mut controls = vec![0; used as usize];
+    f.mem.read(GuestAddr(DATA + 0x500), &mut controls).unwrap();
+    (got, flags, controls)
+}
+/// An `SCM_CREDENTIALS` control message of `ids`.
+fn credentials_message(ids: [u32; 3]) -> Vec<u8> {
+    let mut m = 28u64.to_le_bytes().to_vec();
+    m.extend(1i32.to_le_bytes());
+    m.extend(2i32.to_le_bytes());
+    for id in ids {
+        m.extend(id.to_le_bytes());
+    }
+    m.resize(32, 0);
+    m
+}
+/// Netlink takes `SO_PASSCRED` and `SO_PASSSEC` (`sk_may_scm_recv`): with
+/// the first, each `recvmsg` tells its sender's credentials, all 0 for the
+/// kernel's and the sending process's for another socket's (`scm_recv`);
+/// with either and no control buffer, `MSG_CTRUNC`.
+#[test]
+fn netlink_passes_credentials() {
+    let mut f = network_fixture(&["127.0.0.1:80"]);
+    let fd = f.ret(41, [16, 3, 0, 0, 0, 0]);
+    f.mem.write(GuestAddr(DATA), &1u32.to_le_bytes()).unwrap();
+    for name in [16, 34] {
+        assert_eq!(int_option(&mut f, fd, 1, name), (0, 0));
+        assert_eq!(f.ret(54, [fd, 1, name, DATA, 4, 0]), 0);
+        assert_eq!(int_option(&mut f, fd, 1, name), (0, 1));
+    }
+    let noop: Vec<u8> = [
+        16u32.to_le_bytes(),
+        [1, 0, 5, 0],
+        1u32.to_le_bytes(),
+        [0; 4],
+    ]
+    .concat();
+    f.mem.write(GuestAddr(DATA + 0x100), &noop).unwrap();
+    // The kernel's acknowledgement; `SO_PASSSEC` adds nothing to it.
+    assert_eq!(f.ret(44, [fd, DATA + 0x100, 16, 0, 0, 0]), 16);
+    let (got, flags, controls) = netlink_receive(&mut f, fd, true);
+    assert_eq!((got, flags), (36, 0));
+    assert_eq!(controls, credentials_message([0, 0, 0]));
+    for (credentials, security) in [(1u32, 0u32), (0, 1)] {
+        f.mem
+            .write(GuestAddr(DATA), &credentials.to_le_bytes())
+            .unwrap();
+        assert_eq!(f.ret(54, [fd, 1, 16, DATA, 4, 0]), 0);
+        f.mem
+            .write(GuestAddr(DATA), &security.to_le_bytes())
+            .unwrap();
+        assert_eq!(f.ret(54, [fd, 1, 34, DATA, 4, 0]), 0);
+        assert_eq!(f.ret(44, [fd, DATA + 0x100, 16, 0, 0, 0]), 16);
+        let (got, flags, controls) = netlink_receive(&mut f, fd, false);
+        assert_eq!((got, flags, controls.len()), (36, 8, 0));
+    }
+    // Another socket's datagram carries its process and real IDs.
+    f.mem.write(GuestAddr(DATA), &1u32.to_le_bytes()).unwrap();
+    assert_eq!(f.ret(54, [fd, 1, 16, DATA, 4, 0]), 0);
+    f.mem
+        .write(GuestAddr(DATA + 0x200), &12u32.to_le_bytes())
+        .unwrap();
+    assert_eq!(f.ret(51, [fd, DATA + 0x204, DATA + 0x200, 0, 0, 0]), 0);
+    let mut name = [0; 12];
+    f.mem.read(GuestAddr(DATA + 0x204), &mut name).unwrap();
+    let other = f.ret(41, [16, 3, 0, 0, 0, 0]);
+    assert_eq!(
+        f.ret(44, [other, DATA + 0x100, 16, 0, DATA + 0x204, 12]),
+        16
+    );
+    let (pid, uid, gid) = (f.ret(39, [0; 6]), f.ret(102, [0; 6]), f.ret(104, [0; 6]));
+    let (got, flags, controls) = netlink_receive(&mut f, fd, true);
+    assert_eq!((got, flags), (16, 0));
+    assert_eq!(
+        controls,
+        credentials_message([pid as u32, uid as u32, gid as u32])
+    );
+}
+/// No socket but AF_UNIX has a peer's credentials: `SO_PEERCRED` is
+/// process 0 and IDs of -1 in the room asked for, and `SO_PEERGROUPS`
+/// `ENODATA` (`cred_to_ucred`, `sk_get_peer_cred`).
+#[test]
+fn other_sockets_have_no_peer_credentials() {
+    let mut f = network_fixture(&["127.0.0.1:80"]);
+    for (family, kind) in [(2, 1), (2, 2), (10, 1), (16, 3), (45, 2)] {
+        let fd = f.ret(41, [family, kind, 0, 0, 0, 0]);
+        for (room, words) in [(16u32, 3), (12, 3), (8, 2)] {
+            let mut bytes = [0xaa; 24];
+            bytes[..4].copy_from_slice(&room.to_le_bytes());
+            f.mem.write(GuestAddr(DATA + 0x200), &bytes).unwrap();
+            assert_eq!(f.ret(55, [fd, 1, 17, DATA + 0x208, DATA + 0x200, 0]), 0);
+            f.mem.read(GuestAddr(DATA + 0x200), &mut bytes).unwrap();
+            let mut expected = [0xaa; 24];
+            expected[..4].copy_from_slice(&(4 * words as u32).to_le_bytes());
+            expected[8..8 + 4 * words]
+                .copy_from_slice(&crate::sockets::NO_PEER_CREDENTIALS[..4 * words]);
+            assert_eq!(bytes, expected, "family {family} room {room}");
+        }
+        assert_eq!(
+            peer_option(&mut f, fd, 59, 64).0,
+            Errno(61).to_syscall_return(),
+            "family {family}"
+        );
+    }
+}
 /// `SIOCATMARK` is of streams alone, which have an out-of-band byte (Linux
 /// master since d119775f2bad).
 #[test]

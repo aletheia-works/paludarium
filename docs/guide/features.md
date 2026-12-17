@@ -441,7 +441,12 @@ kernel.
   while a shared mapping that may write shows the memfd, and a shared mapping
   of a memfd sealed against writes cannot become writable (`EACCES`).
   `F_SEAL_EXEC` on an executable memfd, which seals writes too, gives `EBUSY`
-  then as well, as since Linux 7.1; earlier kernels add the seals.
+  then as well, as since Linux 7.1; earlier kernels add the seals. As a
+  tmpfs file, a memfd takes its times from the realtime clock and keeps
+  `user.*`, `trusted.*` and `security.*` extended attributes, with no
+  limit on their room, as the kernel's own mount has none, and a
+  `truncate` or an attribute call through its link in `/proc/self/fd`
+  reaches the memfd itself.
 
 - `memfd_secret` makes a file as Linux's secretmem does: regular, empty,
   mode 0600 and one link, open for reading and writing, `/secretmem
@@ -4072,7 +4077,17 @@ kernel.
     `netlink_setsockopt`, a value shorter than an `int` is 0. With
     `NETLINK_PKTINFO`, `recvmsg` gives each datagram's group (0 for one
     to the socket's own port) in a `SOL_NETLINK` `NETLINK_PKTINFO` control
-    message, or `MSG_CTRUNC` when it does not fit.
+    message, or `MSG_CTRUNC` when it does not fit. `SO_PASSCRED` and
+    `SO_PASSSEC` (an `int`, `EINVAL` for less) can be set too, as Linux's
+    `sk_may_scm_recv` lets netlink have them: with the first, `recvmsg`
+    gives the sender's credentials in an `SCM_CREDENTIALS` control message,
+    all 0 for the kernel's messages, and for another socket's the process
+    ID as the sender's PID namespace numbered it and its real user and
+    group IDs, as the receiver's user namespace shows them; a datagram has
+    no security ID, so the second adds no `SCM_SECURITY`. With either and
+    no control buffer, `recvmsg` sets `MSG_CTRUNC`. The socket has no peer:
+    `SO_PEERCRED` is process 0 and IDs of -1, and `SO_PEERGROUPS` and
+    `SO_PEERPIDFD` are `ENODATA`.
     `NETLINK_BROADCAST_ERROR` is only kept, as no notification here tells
     anyone that it was not delivered. A message from the kernel that
     finds the receive buffer full is dropped, with `ENOBUFS` for the next
@@ -5233,7 +5248,8 @@ kernel.
     `getsockopt` of a level but `SOL_SOCKET` and `SOL_MCTP` are `EINVAL`.
     `SO_PASSCRED`, `SO_PASSSEC`, `SO_PASSPIDFD` and `SO_PASSRIGHTS`, which
     Linux takes only on AF_UNIX, are `EOPNOTSUPP` both ways, and
-    `SO_PEERPIDFD` is `ENODATA`, as the socket has no peer process.
+    `SO_PEERPIDFD` and `SO_PEERGROUPS` are `ENODATA`, and `SO_PEERCRED`
+    process 0 and IDs of -1, as the socket has no peer.
 
 - The machine has one NUMA node, node 0. `set_mempolicy` and `mbind` take
   every mode Linux 6.9 has, with its flags, and check the node mask as Linux
@@ -7045,7 +7061,10 @@ kernel.
   pipe and a pidfd. A pidfd opens as another description of its process,
   as root opens it (pidfs has no `open` of its own): with the access it is
   opened with and `O_NONBLOCK` of its own, even after the process is
-  reaped. Linux checks the inode's mode first, root's 0600 (0700 for a
+  reaped. With `O_PATH` it is a descriptor of its path alone, which the
+  calls that take a pidfd (`pidfd_send_signal`, `waitid`'s `P_PIDFD`,
+  `pidfd_getfd`, `process_madvise`, `process_mrelease`, `setns`, `ioctl`)
+  refuse with `EBADF`, and whose fdinfo shows no process. Linux checks the inode's mode first, root's 0600 (0700 for a
   pidfd), so another user gets `EACCES`; paludarium opens it as for root.
   A removed file of a directory mounted from a host other than Linux,
   which Linux can open, gives `ENXIO` here.

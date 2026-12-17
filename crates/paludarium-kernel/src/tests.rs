@@ -1907,6 +1907,41 @@ fn memfd_grow_seal_refuses_a_write_past_the_end() {
     assert_eq!(f.ret(319, &[1, 0]), errno(Errno::EFAULT));
 }
 #[test]
+fn a_memfd_is_truncated_and_keeps_attributes_through_its_link() {
+    let mut f = fixture();
+    let (link, name, value, out) = (DATA + 0x100, DATA + 0x200, DATA + 0x240, DATA + 0x300);
+    f.mem.write(GuestAddr(DATA), b"link\0").unwrap();
+    let fd = f.ret(319, &[DATA, 2]); // MFD_ALLOW_SEALING
+    assert_eq!(f.ret(1, &[fd, DATA, 3]), 3);
+    let path = format!("/proc/self/fd/{fd}\0");
+    f.mem.write(GuestAddr(link), path.as_bytes()).unwrap();
+    // truncate(2) through the link opens the memfd again for writing.
+    assert_eq!(f.ret(76, &[link, 1]), 0);
+    assert_eq!(f.ret(8, &[fd, 0, 2]), 1); // SEEK_END
+    // Its times are the realtime clock's, as tmpfs's are.
+    assert_eq!(f.ret(5, &[fd, out]), 0);
+    assert_ne!(f.mem.read_u64(GuestAddr(out + 88)).unwrap(), 0); // st_mtime
+    assert_eq!(f.ret(72, &[fd, 1033, 4]), 0); // F_SEAL_GROW
+    assert_eq!(f.ret(76, &[link, 2]), errno(Errno::EPERM));
+    // A user.* attribute set through the link is the descriptor's file's.
+    f.mem.write(GuestAddr(name), b"user.k\0").unwrap();
+    f.mem.write(GuestAddr(value), b"val").unwrap();
+    assert_eq!(f.ret(188, &[link, name, value, 3, 0]), 0);
+    assert_eq!(f.ret(193, &[fd, name, out, 16]), 3);
+    let mut got = [0; 3];
+    f.mem.read(GuestAddr(out), &mut got).unwrap();
+    assert_eq!(&got, b"val");
+    assert_eq!(f.ret(196, &[fd, out, 64]), 7); // "user.k\0"
+    assert_eq!(f.ret(197, &[link, name]), 0);
+    assert_eq!(f.ret(193, &[fd, name, out, 16]), errno(Errno(61)));
+    // A secret file keeps none.
+    let secret = f.ret(447, &[0]);
+    assert_eq!(
+        f.ret(190, &[secret, name, value, 3, 0]),
+        errno(Errno::EOPNOTSUPP)
+    );
+}
+#[test]
 fn huge_memfds_are_files_of_an_empty_hugetlbfs() {
     const HUGE: u64 = 2 << 20;
     let mut f = fixture();
@@ -2324,7 +2359,20 @@ fn proc_fd_links_open_again_or_refuse() {
     let link = format!("/proc/self/fd/{pidfd}\0");
     f.mem.write(GuestAddr(path), link.as_bytes()).unwrap();
     assert_eq!(f.ret(2, &[path, 0o200000]), errno(Errno::ENOTDIR));
-    assert_eq!(f.ret(3, &[pidfd]), 0);
+    // With `O_PATH` it is no pidfd to the calls that take one; opened to
+    // read, it is one again.
+    let held = f.ret(2, &[path, 0o10000000]);
+    assert!(held < 1 << 32, "{held:#x}");
+    assert_eq!(f.ret(424, &[held, 0, 0, 0]), errno(Errno::EBADF)); // pidfd_send_signal
+    assert_eq!(f.ret(438, &[held, 0, 0]), errno(Errno::EBADF)); // pidfd_getfd
+    assert_eq!(f.ret(448, &[held, 0]), errno(Errno::EBADF)); // process_mrelease
+    assert_eq!(f.ret(308, &[held, 0x0400_0000]), errno(Errno::EBADF)); // setns
+    let reopened = f.ret(2, &[path, 0]);
+    assert!(reopened < 1 << 32, "{reopened:#x}");
+    assert_eq!(f.ret(424, &[reopened, 0, 0, 0]), 0);
+    for fd in [held, reopened, pidfd] {
+        assert_eq!(f.ret(3, &[fd]), 0);
+    }
     // A symbolic link's own descriptor: not followed again (ELOOP), and no
     // directory first (ENOTDIR).
     f.mem.write(GuestAddr(buf + 128), b"/tmp/to-x\0").unwrap();
@@ -21774,6 +21822,61 @@ fn the_kernels_own_files_are_on_noexec_mounts() {
         assert!(!mount_says(&f.kernel.files, path, ST_NODEV), "{path:?}");
     }
     assert!(!mount_says(&f.kernel.files, b"/tmp/x", ST_NOEXEC));
+}
+
+/// `/dev/zero` opened only for reading maps `MAP_SHARED` without
+/// `VM_SHARED` and `VM_MAYWRITE`, which `do_mmap` clears for any file not
+/// open for writing: the mapping cannot become writable (`EACCES` to
+/// `mprotect` and to `MADV_REMOVE`), and smaps shows neither `sh` nor `mw`.
+/// Its memory is shmem's, as in Linux master (d3ed3a4095), where 7.0 maps
+/// anonymous memory: a read takes a page, and the mapping is named
+/// `/dev/zero (deleted)`. Open for writing, it may become writable.
+#[test]
+fn a_read_only_dev_zero_maps_shared_memory_that_cannot_become_writable() {
+    let mut f = fixture();
+    let zero = put(&mut f, 0x40, b"/dev/zero");
+    let smaps = |f: &mut Fixture, at: u64| {
+        let text = String::from_utf8(whole(f, b"/proc/self/smaps")).unwrap();
+        let start = format!("{at:x}-");
+        text.split_inclusive('\n')
+            .skip_while(|l| !l.starts_with(&start))
+            .take_while(|l| l.starts_with(&start) || l.contains(':'))
+            .collect::<String>()
+    };
+    let flags = |block: &str| -> Vec<String> {
+        let line = block.lines().find(|l| l.starts_with("VmFlags:")).unwrap();
+        line.split_whitespace().skip(1).map(str::to_owned).collect()
+    };
+    for (access, writable) in [(0, false), (2, true)] {
+        let fd = f.ret(2, &[zero, access, 0]);
+        // mmap(NULL, 4096, PROT_READ, MAP_SHARED, fd, 0)
+        let at = f.ret(9, &[0, 4096, 1, 1, fd, 0]);
+        assert!(at < 1 << 47, "{at:#x}");
+        let mut byte = [9];
+        f.mem.read(GuestAddr(at), &mut byte).unwrap();
+        assert_eq!(byte, [0]);
+        let block = smaps(&mut f, at);
+        let first = block.lines().next().unwrap();
+        assert!(first.contains(" r--s "), "{first}");
+        assert!(first.ends_with(" /dev/zero (deleted)"), "{first}");
+        assert!(block.contains("\nRss:                   4 kB\n"), "{block}");
+        let flags = flags(&block);
+        assert!(flags.iter().any(|f| f == "ms"), "{flags:?}");
+        assert_eq!(flags.iter().any(|f| f == "sh"), writable, "{flags:?}");
+        assert_eq!(flags.iter().any(|f| f == "mw"), writable, "{flags:?}");
+        let refused = |ok| if ok { 0 } else { errno(Errno::EACCES) };
+        assert_eq!(f.ret(10, &[at, 4096, 3]), refused(writable), "{access}");
+        // madvise(MADV_REMOVE) needs a shared mapping that is writable.
+        assert_eq!(f.ret(28, &[at, 4096, 9]), refused(writable), "{access}");
+        // mmap(PROT_READ | PROT_WRITE, MAP_SHARED) is refused at once.
+        assert_eq!(
+            f.ret(9, &[0, 4096, 3, 1, fd, 0]) as i64 >= 0,
+            writable,
+            "{access}"
+        );
+        assert_eq!(f.ret(11, &[at, 4096]), 0);
+        assert_eq!(f.ret(3, &[fd]), 0);
+    }
 }
 
 /// `statfs`'s `f_flags` for the kernel's own mounts are those Linux mounts

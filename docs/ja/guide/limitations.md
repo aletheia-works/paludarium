@@ -423,8 +423,10 @@ paludarium は、まだ若いプロジェクトです。次のことは、今は
   のはゲストの中で開いたものだけです。同じノードを開いたホストのプログラムにはつながりません。
 - **`open` のフラグの、Linux 7.0 と違うところ**：CI の Linux 7.0 は、Linux master にある
   `O_EMPTYPATH`（空のパスは `ENOENT` のままで、`openat2` は `EINVAL`）と
-  `OPENAT2_REGULAR`（`EINVAL`）を知りません（31cf44efa6df、8b82cacad92e）。差分テストでは
-  なく単体テストで確かめています。
+  `OPENAT2_REGULAR`（`EINVAL`）を知りません（31cf44efa6df、8b82cacad92e）。`io_uring` の
+  オープンも空のパスを受け付けません（080434cbb0）。どれも単体テストで確かめています。
+  `O_EMPTYPATH` は、`openat`、`openat2`、`io_uring` のオープンについて、差分テストでも
+  最新のカーネルでだけ比べます。`OPENAT2_REGULAR` は単体テストだけです。
 - **`O_DIRECT` のアラインメント**：`O_DIRECT` で開いたファイルの読み書きも、ほかと同じように
   通ります。ext4 などのディスクのファイルシステムでは、Linux はブロックの大きさに揃っていない
   バッファー、オフセット、長さを拒みます（`EINVAL`）が、エミュレーターは拒みません。

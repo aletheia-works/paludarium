@@ -13382,6 +13382,46 @@ mod io_uring {
         assert_eq!(one(&mut f, &r, &fs(3, 0, u64::MAX, 0, 0, 0)), -22);
     }
 
+    /// With `O_EMPTYPATH`, `IORING_OP_OPENAT` and `_OPENAT2` take an empty
+    /// name for the file the descriptor holds, as Linux master's
+    /// `__io_openat_prep` reads it (080434cbb0); without the flag, and on
+    /// 7.0, which has no such flag, it is `ENOENT`.
+    #[test]
+    fn an_open_with_o_emptypath_takes_an_empty_name() {
+        const EMPTYPATH: u32 = 1 << 26;
+        const PATH: u32 = 0o10000000;
+        let mut f = fixture();
+        let r = ring(&mut f);
+        let a = named(&f, DATA, b"/a");
+        let empty = named(&f, DATA + 0x20, b"");
+        let written = one(&mut f, &r, &fs(18, CWD, 0, a, 0o600, 0o102));
+        assert_eq!(f.ret(1, &[written as u64, a, 3]), 3);
+        let held = f.ret(2, &[a, u64::from(PATH), 0]) as i32;
+        assert!(held > 2, "{held}");
+        assert_eq!(one(&mut f, &r, &fs(18, held, 0, empty, 0, 0)), -2);
+        // Opened again from its start, with the flag in `F_GETFL`.
+        let again = one(&mut f, &r, &fs(18, held, 0, empty, 0, 2 | EMPTYPATH));
+        assert!(again > 2, "{again}");
+        let shown = f.ret(72, &[again as u64, 3, 0]);
+        assert_eq!(shown, 0o100002 | u64::from(EMPTYPATH));
+        assert_eq!(f.ret(0, &[again as u64, DATA + 0x200, 8]), 3);
+        // `O_PATH` keeps it, a name still means that name, and the
+        // descriptor must be one.
+        let path = one(&mut f, &r, &fs(18, held, 0, empty, 0, PATH | EMPTYPATH));
+        assert!(path > 2, "{path}");
+        assert!(one(&mut f, &r, &fs(18, CWD, 0, a, 0, EMPTYPATH)) > 2);
+        assert_eq!(one(&mut f, &r, &fs(18, 999, 0, empty, 0, EMPTYPATH)), -9);
+        assert_eq!(one(&mut f, &r, &fs(18, held, 0, 0, 0, EMPTYPATH)), -14);
+        // `_OPENAT2` reads the flag from its `struct open_how`.
+        let how = DATA + 0x100;
+        f.mem.write(GuestAddr(how), &[0; 24]).unwrap();
+        assert_eq!(one(&mut f, &r, &fs(28, held, how, empty, 24, 0)), -2);
+        f.mem
+            .write_u64(GuestAddr(how), u64::from(EMPTYPATH))
+            .unwrap();
+        assert!(one(&mut f, &r, &fs(28, held, how, empty, 24, 0)) > 2);
+    }
+
     #[test]
     fn an_open_goes_in_a_registered_slot_and_reads_its_name_first() {
         let mut f = fixture();

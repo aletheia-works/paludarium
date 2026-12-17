@@ -70,9 +70,12 @@ const O_PATH: u64 = 0o10000000;
 /// `O_LARGEFILE`, which an open always has on x86-64 (`force_o_largefile`).
 const O_LARGEFILE: u64 = 0o100000;
 const O_TMPFILE: u64 = 0o20000000;
+/// `O_EMPTYPATH`: an empty name opens the file the descriptor holds, as
+/// Linux master's `__io_openat_prep` reads it (080434cbb0).
+const O_EMPTYPATH: u64 = 1 << 26;
 /// `VALID_OPEN_FLAGS`, and `O_PATH_FLAGS`.
-const VALID_OPEN_FLAGS: u64 = 0o37777703;
-const O_PATH_FLAGS: u64 = 0o200000 | 0o400000 | O_PATH | O_CLOEXEC;
+const VALID_OPEN_FLAGS: u64 = 0o37777703 | O_EMPTYPATH;
+const O_PATH_FLAGS: u64 = 0o200000 | 0o400000 | O_PATH | O_CLOEXEC | O_EMPTYPATH;
 /// `IORING_FIXED_FD_NO_CLOEXEC`: the installed descriptor is not
 /// close-on-exec.
 const FIXED_FD_NO_CLOEXEC: u32 = 1;
@@ -419,7 +422,8 @@ fn xattr_flags(set: bool, flags: u32) -> Result<(), Errno> {
 }
 
 /// The rest of their `prep`: the names (`delayed_getname`: `EFAULT`,
-/// `ENAMETOOLONG`, `ENOENT` for an empty one), and before them an
+/// `ENAMETOOLONG`, `ENOENT` for an empty one but an open's with
+/// `O_EMPTYPATH` among the flags it was given), and before them an
 /// `IORING_OP_OPENAT2`'s `struct open_how` (`copy_struct_from_user`).
 pub(super) fn prepare_memory(c: &Context<'_>, fs: &mut Fs) -> Result<(), Errno> {
     // An xattr request's name, before its path (`__io_getxattr_prep`,
@@ -455,7 +459,7 @@ pub(super) fn prepare_memory(c: &Context<'_>, fs: &mut Fs) -> Result<(), Errno> 
                     return Err(Errno::EBADF);
                 }
             }
-            fs.names[0].1 = name(c, fs.names[0].0, false)?;
+            fs.names[0].1 = name(c, fs.names[0].0, *flags & O_EMPTYPATH != 0)?;
             if *slot != 0 && *flags & O_CLOEXEC != 0 {
                 return Err(Errno::EINVAL);
             }

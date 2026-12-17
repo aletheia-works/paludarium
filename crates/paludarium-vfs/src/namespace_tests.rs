@@ -371,6 +371,7 @@ fn null() -> GeneratedSource {
         },
         flags: mount_flags::NOSUID | mount_flags::RELATIME,
         shallow: false,
+        mount_namespace: None,
         instance: 0,
         kept: None,
         backing: None,
@@ -520,6 +521,7 @@ fn a_generated_file_system_is_wholly_there_until_a_locked_mount_covers_it() {
         },
         flags: mount_flags::NOSUID | mount_flags::RELATIME,
         shallow: false,
+        mount_namespace: None,
         instance: 0,
         kept: None,
         backing: None,
@@ -1038,7 +1040,7 @@ fn a_detached_tree_is_reached_by_its_name_only_and_attaches() {
     let listed = fs.mounts().len();
     // Without recursion the mount below is not there: its directory is.
     let (flat, pin) = fs
-        .clone_tree(b"/tmp/m", true, false, || Ok(Arc::new(())))
+        .clone_tree(b"/tmp/m", true, (false, false), || Ok(Arc::new(())))
         .unwrap();
     assert!(flat.starts_with(b"/\0"));
     assert_eq!(&*fs.read_file(&[&flat[..], b"/x"].concat()).unwrap(), b"x");
@@ -1058,7 +1060,7 @@ fn a_detached_tree_is_reached_by_its_name_only_and_attaches() {
     assert_eq!(fs.metadata(&flat, true), Err(Errno::ENOENT));
     // With recursion, attached by a move.
     let (tree, pin) = fs
-        .clone_tree(b"/tmp/m", true, true, || Ok(Arc::new(())))
+        .clone_tree(b"/tmp/m", true, (true, false), || Ok(Arc::new(())))
         .unwrap();
     assert_eq!(
         &*fs.read_file(&[&tree[..], b"/in/y"].concat()).unwrap(),
@@ -1135,7 +1137,7 @@ fn a_file_open_in_a_detached_tree_outlasts_the_tree() {
         .write(b"y")
         .unwrap();
     let (tree, pin) = fs
-        .clone_tree(b"/tmp/m", true, true, || Ok(Arc::new(())))
+        .clone_tree(b"/tmp/m", true, (true, false), || Ok(Arc::new(())))
         .unwrap();
     let y = [&tree[..], b"/in/y"].concat();
     let file = fs.open(&y, 2, 0).unwrap();
@@ -1190,7 +1192,7 @@ fn a_mount_hook_hears_each_mount_that_comes_goes_or_moves() {
     // A detached tree tells nothing until it is attached, and then each of
     // its mounts comes in.
     let (tree, pin) = fs
-        .clone_tree(b"/tmp/m", true, true, || Ok(Arc::new(())))
+        .clone_tree(b"/tmp/m", true, (true, false), || Ok(Arc::new(())))
         .unwrap();
     assert!(take().is_empty());
     fs.mkdir(b"/tmp/c", 0o755).unwrap();
@@ -1200,7 +1202,7 @@ fn a_mount_hook_hears_each_mount_that_comes_goes_or_moves() {
     assert_eq!(take(), [vec![(c, Attach), (c_in, Attach)]]);
     // One that goes before it is attached tells nothing.
     let (_, pin) = fs
-        .clone_tree(b"/tmp/m", true, false, || Ok(Arc::new(())))
+        .clone_tree(b"/tmp/m", true, (false, false), || Ok(Arc::new(())))
         .unwrap();
     drop(pin);
     let _ = fs.mounts();

@@ -309,6 +309,15 @@ impl crate::Kernel {
 }
 
 impl Attachment {
+    /// The size of its segment's file (Linux's `i_size_read`), whole huge
+    /// pages for a huge one.
+    fn bytes(&self) -> u64 {
+        if self.huge {
+            self.size.next_multiple_of(crate::hugetlb::HUGE_PAGE)
+        } else {
+            self.size
+        }
+    }
     /// A VMA of this attachment opened or closed, by `by`, as Linux's
     /// `__shm_open` and `__shm_close` stamp the segment: the time and the
     /// process, if the segment is still there.
@@ -721,20 +730,14 @@ fn shmdt(c: &Context<'_>, addr: u64) -> Result<u64, Errno> {
     if !addr.is_multiple_of(PAGE) {
         return Err(Errno::EINVAL);
     }
-    // The segments' attachments, by open file, with the size of the
-    // segment's file (`i_size_read`), whole huge pages for a huge one.
-    let attachments: BTreeMap<usize, u64> = segments(c)
-        .lock()
-        .segments
-        .values()
-        .flat_map(|segment| {
-            segment
-                .attachments
-                .iter()
-                .filter(|attachment| attachment.strong_count() > 0)
-                .map(|attachment| (attachment.as_ptr().addr(), segment.file_size()))
-        })
-        .collect();
+    // The size of the segment's file that `f` maps, if it maps one: any
+    // segment's, of an IPC namespace the caller has left too.
+    let view = c.mem.view();
+    let segment_size = |f: &paludarium_mmu::SharedFragment| {
+        let source = view.vma_source(f.start)?;
+        let attachment = source.as_any()?.downcast_ref::<Attachment>()?;
+        Some(attachment.bytes())
+    };
     let fragments = c.mem.shared_fragments();
     let lies = |start: u64, offset: u64| start.wrapping_sub(addr) / PAGE == offset / PAGE;
     let mut rest = fragments.iter().skip_while(|f| f.end <= addr);
@@ -750,8 +753,8 @@ fn shmdt(c: &Context<'_>, addr: u64) -> Result<u64, Errno> {
         }
     };
     for f in rest.by_ref() {
-        if let Some(&size) = attachments.get(&f.open_file)
-            && lies(f.start, f.offset)
+        if lies(f.start, f.offset)
+            && let Some(size) = segment_size(f)
         {
             // Linux bounds the pieces by the size rounded up to a page
             // (`size = PAGE_ALIGN(size)` before its second loop).

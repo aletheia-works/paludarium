@@ -43,11 +43,12 @@ const RECVSEND_FIXED_BUF: u16 = 1 << 2;
 const SEND_ZC_REPORT_USAGE: u16 = 1 << 3;
 const RECVSEND_BUNDLE: u16 = 1 << 4;
 const SEND_VECTORIZED: u16 = 1 << 5;
-/// Linux 7.0's `SENDMSG_FLAGS` and `RECVMSG_FLAGS`. Linux master adds
-/// `IORING_RECVSEND_FIXED_BUF` to both, which here stays `EINVAL` as on
-/// the kernel the differential tests run on.
-const SENDMSG_FLAGS: u16 = RECVSEND_POLL_FIRST | RECVSEND_BUNDLE | SEND_VECTORIZED;
-const RECVMSG_FLAGS: u16 = RECVSEND_POLL_FIRST | RECV_MULTISHOT | RECVSEND_BUNDLE;
+/// Linux master's `SENDMSG_FLAGS` and `RECVMSG_FLAGS`. Linux 7.0 has no
+/// `IORING_RECVSEND_FIXED_BUF` in either (57ed21fad402).
+const SENDMSG_FLAGS: u16 =
+    RECVSEND_POLL_FIRST | RECVSEND_BUNDLE | SEND_VECTORIZED | RECVSEND_FIXED_BUF;
+const RECVMSG_FLAGS: u16 =
+    RECVSEND_POLL_FIRST | RECV_MULTISHOT | RECVSEND_BUNDLE | RECVSEND_FIXED_BUF;
 /// `IO_ZC_FLAGS_VALID`, a zero-copy send's flags.
 const ZC_FLAGS: u16 =
     RECVSEND_POLL_FIRST | RECVSEND_FIXED_BUF | SEND_ZC_REPORT_USAGE | SEND_VECTORIZED;
@@ -307,23 +308,35 @@ enum Op {
         /// Whether the packet was made and let go of unsent, [`PACKET_PIECES`]
         /// not being enough.
         dropped: bool,
-        /// The registered buffer of a zero-copy send with
+        /// The registered buffer of a request with
         /// `IORING_RECVSEND_FIXED_BUF`.
-        registered: Option<RegisteredSend>,
+        registered: Option<RegisteredBuffer>,
     },
 }
 
-/// The registered buffer a zero-copy send sends from
+/// The registered buffer a send sends from or a receive fills
 /// (`REQ_F_IMPORT_BUFFER`).
-struct RegisteredSend {
+struct RegisteredBuffer {
     /// The entry's `buf_index`.
     index: u16,
     /// The pieces of pages its message's iovecs may take
     /// ([`super::within_vector`]).
     page_pieces: u64,
-    /// The buffer, once it was found, which its notification holds
-    /// (`notif->buf_node`), and its pages.
+    /// The buffer, once it was found, which a zero-copy send's notification
+    /// holds (`notif->buf_node`) and the request itself otherwise, and its
+    /// pages.
     found: Option<(Arc<super::Node>, Arc<paludarium_mmu::Pinned>)>,
+}
+
+impl RegisteredBuffer {
+    /// The buffer of slot `index`, not looked for yet.
+    fn of(index: u16) -> Self {
+        Self {
+            index,
+            page_pieces: 0,
+            found: None,
+        }
+    }
 }
 
 /// An `IORING_OP_SOCKET`'s domain, type and protocol, for a BPF filter
@@ -445,6 +458,17 @@ pub(super) fn prepare(opcode: u8, sqe_flags: u8, sqe: &[u8]) -> Result<Work, Err
             if ioprio & !if send { SENDMSG_FLAGS } else { RECVMSG_FLAGS } != 0 {
                 return Err(Errno::EINVAL);
             }
+            // Only a plain send or receive of one range takes a registered
+            // buffer.
+            let registered = ioprio & RECVSEND_FIXED_BUF != 0;
+            let several = if send {
+                SEND_VECTORIZED
+            } else {
+                RECV_MULTISHOT
+            };
+            if registered && (message || select || ioprio & (RECVSEND_BUNDLE | several) != 0) {
+                return Err(Errno::EINVAL);
+            }
             let bundle = ioprio & RECVSEND_BUNDLE != 0;
             let mut msg_flags = if send {
                 rw_flags | MSG_NOSIGNAL
@@ -504,7 +528,7 @@ pub(super) fn prepare(opcode: u8, sqe_flags: u8, sqe: &[u8]) -> Result<Work, Err
                 zc: false,
                 flushed: false,
                 dropped: false,
-                registered: None,
+                registered: registered.then(|| RegisteredBuffer::of(buf_index)),
             }
         }
         // The rest of `io_send_zc_prep`, after the notification: the flags,
@@ -537,11 +561,8 @@ pub(super) fn prepare(opcode: u8, sqe_flags: u8, sqe: &[u8]) -> Result<Work, Err
                 zc: true,
                 flushed: false,
                 dropped: false,
-                registered: (ioprio & RECVSEND_FIXED_BUF != 0).then_some(RegisteredSend {
-                    index: buf_index,
-                    page_pieces: 0,
-                    found: None,
-                }),
+                registered: (ioprio & RECVSEND_FIXED_BUF != 0)
+                    .then(|| RegisteredBuffer::of(buf_index)),
             }
         }
         _ => return Err(super::EOPNOTSUPP),
@@ -638,12 +659,14 @@ fn read_registered_message(c: &Context<'_>, at: u64) -> Result<(MessageHeader, u
     Ok((header, page_pieces))
 }
 
-/// Finds a zero-copy send's registered buffer, once, and what it sends of
-/// it, as offsets into its pages: `addr` and `len`, or the iovecs its
-/// message or its `vector` has.
+/// Finds a send's or a receive's registered buffer, once, and what it moves
+/// of it, as offsets into its pages: `addr` and `len`, or the iovecs its
+/// message or its `vector` has. The request holds the buffer until it
+/// completes, but for a zero-copy send (`zc`), whose notification does.
 fn import_registered(
     ring: &Ring,
-    registered: &mut RegisteredSend,
+    zc: bool,
+    registered: &mut RegisteredBuffer,
     (buf, len): (u64, u32),
     message: Option<&mut MessageHeader>,
     vector: &mut Option<Vec<(u64, usize)>>,
@@ -651,7 +674,12 @@ fn import_registered(
     if registered.found.is_some() {
         return Ok(());
     }
-    let node = ring.buffer_slot(registered.index).ok_or(Errno::EFAULT)?;
+    let node = if zc {
+        ring.buffer_slot(registered.index)
+    } else {
+        ring.buffer_node(registered.index)
+    };
+    let node = node.ok_or(Errno::EFAULT)?;
     let found = match (message, &mut *vector) {
         (Some(message), _) => {
             let found = super::within_vector(&node, &message.iov, registered.page_pieces)?;
@@ -1230,6 +1258,7 @@ fn transfer(
     if let Some(registered) = &mut *registered
         && let Err(e) = import_registered(
             ring,
+            *zc,
             registered,
             (*buf, *len),
             message.as_deref_mut(),
@@ -1334,25 +1363,30 @@ fn transfer(
         }
         result
     } else if let Some(pieces) = several {
+        // A send of several buffers, or either of a registered one.
         let name = to.filter(|&(_, len)| len != 0);
         let name = name.map(|(at, len)| (at, usize::from(len)));
         let mut header = MessageHeader::of_send(name, pieces);
         header.pinned = pinned;
         header.past_packet = past_packet;
         let a = [0, *buf, u64::from(asked), 0, 0, 0];
-        crate::sockets::with_header(*buf, &header, || crate::sockets::route_file(c, 46, a, file))
+        let number = if send { 46 } else { 47 };
+        let (result, _) = crate::sockets::with_shadow_header(*buf, &header, 0, || {
+            crate::sockets::route_file(c, number, a, file)
+        });
+        result
     } else {
         let (to_at, to_len) = to.map_or((0, 0), |(at, len)| (at, u64::from(len)));
         let a = [0, at, u64::from(count), u64::from(asked), to_at, to_len];
-        let result = crate::sockets::route_file(c, if send { 44 } else { 45 }, a, file);
-        match result {
-            Ok(n) if lengths && n > u64::from(count) => {
-                cut = true;
-                let told = *msg_flags & MSG_TRUNC != 0;
-                Ok(if told { n } else { u64::from(count) })
-            }
-            result => result,
+        crate::sockets::route_file(c, if send { 44 } else { 45 }, a, file)
+    };
+    let result = match result {
+        Ok(n) if lengths && n > total => {
+            cut = true;
+            let told = *msg_flags & MSG_TRUNC != 0;
+            Ok(if told { n } else { total })
         }
+        result => result,
     };
     let inq = if send || result.is_err() {
         None

@@ -591,6 +591,10 @@ mod linux {
         bpf_prog_corpus => ("bpf-prog-corpus", "bpf-prog", root),
         // Its maps need CAP_BPF.
         bpf_prog_excl => ("bpf-prog-excl", "bpf-prog", root),
+        // Its map needs CAP_BPF. Master says first what may not be in a function
+        // (c26e97721b17), and asks of a pointer moved far that its whole offset
+        // be near (022ac0750883).
+        bpf_prog_far => ("bpf-prog-far", "bpf-prog", root, latest),
         // Its maps need CAP_BPF.
         bpf_prog_ldabs => ("bpf-prog-ldabs", "bpf-prog", root),
         // Its maps need CAP_BPF.
@@ -707,6 +711,8 @@ mod linux {
         hw_probe_fxsave => ("hw-probe-fxsave", "single-step"),
         hw_probe_maskmovdqu => ("hw-probe-maskmovdqu", "single-step"),
         hw_probe_x87 => ("hw-probe-x87", "single-step"),
+        // Makes a network namespace with `lo` up (CAP_SYS_ADMIN, CAP_NET_ADMIN).
+        inet_address => ("inet-address", "inet-address", root),
         // Makes network namespaces, and its checks depend on CAP_SYS_ADMIN.
         inet_diag_device => ("inet-diag-device", "inet-diag-device", root),
         inotify_calls => ("inotify-calls", "inotify"),
@@ -829,6 +835,8 @@ mod linux {
         multicast_groups6 => ("multicast-groups6", "multicast-groups6", root),
         // Makes network namespaces, and its checks depend on CAP_SYS_ADMIN.
         multicast_sources => ("multicast-sources", "multicast-sources", root),
+        // Makes namespaces and mounts, which need CAP_SYS_ADMIN.
+        namespace_files => ("namespace-files", "namespace-files", root),
         // Makes user namespaces, which Ubuntu leaves without capabilities for
         // a user that is not root.
         namespace_limits => ("namespace-limits", "namespace-limits", root),

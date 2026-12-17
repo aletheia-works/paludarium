@@ -3224,6 +3224,201 @@ fn loopback_udp_datagrams() {
         Errno(101).to_syscall_return()
     );
 }
+/// The `sockaddr_in6` of `::1` at `port`, of `family` in its place.
+fn loopback6(f: &Fixture, at: u64, family: u16, port: u16) {
+    let mut raw = [0; 28];
+    raw[..2].copy_from_slice(&family.to_le_bytes());
+    raw[2..4].copy_from_slice(&port.to_be_bytes());
+    raw[23] = 1;
+    f.mem.write(GuestAddr(at), &raw).unwrap();
+}
+#[test]
+fn a_udp_send_checks_its_address_as_its_family_does() {
+    const AT: u64 = DATA + 0x100;
+    let mut f = network_fixture(&[]);
+    let error = |e: i32| Errno(e).to_syscall_return();
+    let udp = |f: &mut Fixture, family: u64| f.ret(41, [family, 2 | 0x800, 0, 0, 0, 0]);
+    let send = |f: &mut Fixture, fd: u64, len: u64| f.ret(44, [fd, DATA, 1, 0, AT, len]);
+    let to = udp(&mut f, 2);
+    inet_address(&f, AT, [127, 0, 0, 1], 0);
+    assert_eq!(f.ret(49, [to, AT, 16, 0, 0, 0]), 0);
+    let name = name_of(&mut f, 51, to);
+    let port = u16::from_be_bytes([name[2], name[3]]);
+    let (four, six) = (udp(&mut f, 2), udp(&mut f, 10));
+    // Port 0 is none to send to, whatever names it, and the address comes
+    // before the data.
+    inet_address(&f, AT, [127, 0, 0, 1], 0);
+    assert_eq!(send(&mut f, four, 16), error(22));
+    assert_eq!(send(&mut f, six, 16), error(22));
+    assert_eq!(f.ret(44, [four, 8, 1, 0, AT, 16]), error(22));
+    loopback6(&f, AT, 10, 0);
+    assert_eq!(send(&mut f, six, 28), error(22));
+    // Nothing was sent, but a send has bound a port before it looks at its
+    // address, or finds that it has none, or at its flags.
+    assert_ne!(&name_of(&mut f, 51, four)[2..4], &[0, 0]);
+    assert_ne!(&name_of(&mut f, 51, six)[2..4], &[0, 0]);
+    let lone = udp(&mut f, 2);
+    assert_eq!(f.ret(44, [lone, DATA, 1, 0, 0, 0]), error(89));
+    assert_ne!(&name_of(&mut f, 51, lone)[2..4], &[0, 0]);
+    let written = udp(&mut f, 10);
+    assert_eq!(f.ret(1, [written, DATA, 1, 0, 0, 0]), error(89));
+    assert_ne!(&name_of(&mut f, 51, written)[2..4], &[0, 0]);
+    let urgent = udp(&mut f, 2);
+    assert_eq!(f.ret(44, [urgent, DATA, 1, 1, AT, 28]), error(95));
+    assert_ne!(&name_of(&mut f, 51, urgent)[2..4], &[0, 0]);
+    // One whose address cannot be read has not.
+    let unread = udp(&mut f, 2);
+    assert_eq!(f.ret(44, [unread, DATA, 1, 0, 8, 16]), error(14));
+    assert_eq!(&name_of(&mut f, 51, unread)[2..4], &[0, 0]);
+    // An IPv6 socket sends to an IPv4 address, in full...
+    inet_address(&f, AT, [127, 0, 0, 1], port);
+    assert_eq!(send(&mut f, six, 15), error(22));
+    assert_eq!(send(&mut f, six, 16), 1);
+    assert_eq!(f.ret(0, [to, DATA + 8, 16, 0, 0, 0]), 1);
+    // ...but for an IPV6_V6ONLY one, whatever the port.
+    let only = udp(&mut f, 10);
+    f.mem
+        .write(GuestAddr(DATA + 0x300), &1i32.to_le_bytes())
+        .unwrap();
+    assert_eq!(f.ret(54, [only, 41, 26, DATA + 0x300, 4, 0]), 0);
+    assert_eq!(send(&mut f, only, 16), error(101));
+    inet_address(&f, AT, [127, 0, 0, 1], 0);
+    assert_eq!(send(&mut f, only, 16), error(101));
+    // AF_UNSPEC is IPv4's own address to an IPv4 socket, and none to an
+    // IPv6 one, which then needs a peer.
+    inet_address(&f, AT, [127, 0, 0, 1], port);
+    f.mem.write(GuestAddr(AT), &[0, 0]).unwrap();
+    assert_eq!(send(&mut f, four, 16), 1);
+    assert_eq!(f.ret(0, [to, DATA + 8, 16, 0, 0, 0]), 1);
+    assert_eq!(send(&mut f, six, 16), error(89));
+    // Another family: its length first, for IPv4.
+    loopback6(&f, AT, 10, port);
+    assert_eq!(send(&mut f, four, 28), error(97));
+    assert_eq!(send(&mut f, four, 15), error(22));
+    loopback6(&f, AT, 1, port);
+    assert_eq!(send(&mut f, six, 28), error(22));
+    // sendmsg's, the same.
+    inet_address(&f, AT, [127, 0, 0, 1], port);
+    let mut iov = [0; 16];
+    iov[..8].copy_from_slice(&DATA.to_le_bytes());
+    iov[8] = 1;
+    f.mem.write(GuestAddr(DATA + 0x200), &iov).unwrap();
+    let mut header = [0; 56];
+    header[..8].copy_from_slice(&AT.to_le_bytes());
+    header[8] = 16;
+    header[16..24].copy_from_slice(&(DATA + 0x200).to_le_bytes());
+    header[24] = 1;
+    f.mem.write(GuestAddr(DATA + 0x240), &header).unwrap();
+    assert_eq!(f.ret(46, [six, DATA + 0x240, 0, 0, 0, 0]), 1);
+    assert_eq!(f.ret(0, [to, DATA + 8, 16, 0, 0, 0]), 1);
+    inet_address(&f, AT, [127, 0, 0, 1], 0);
+    assert_eq!(f.ret(46, [six, DATA + 0x240, 0, 0, 0, 0]), error(22));
+}
+#[test]
+fn an_ipv6_udp_socket_connects_to_an_ipv4_address() {
+    const AT: u64 = DATA + 0x100;
+    let mut f = network_fixture(&[]);
+    let error = |e: i32| Errno(e).to_syscall_return();
+    let udp = |f: &mut Fixture, family: u64| f.ret(41, [family, 2 | 0x800, 0, 0, 0, 0]);
+    let name6 = |f: &mut Fixture, call: u64, fd: u64| {
+        let size = GuestAddr(DATA + 0x80);
+        f.mem.write(size, &28u32.to_le_bytes()).unwrap();
+        assert_eq!(f.ret(call, [fd, DATA + 0x84, DATA + 0x80, 0, 0, 0]), 0);
+        let mut name = [0; 28];
+        f.mem.read(GuestAddr(DATA + 0x84), &mut name).unwrap();
+        name
+    };
+    let to = udp(&mut f, 2);
+    inet_address(&f, AT, [127, 0, 0, 1], 0);
+    assert_eq!(f.ret(49, [to, AT, 16, 0, 0, 0]), 0);
+    let name = name_of(&mut f, 51, to);
+    let port = [name[2], name[3]];
+    let six = udp(&mut f, 10);
+    inet_address(&f, AT, [127, 0, 0, 1], u16::from_be_bytes(port));
+    assert_eq!(f.ret(42, [six, AT, 15, 0, 0, 0]), error(22));
+    // The failed connect has bound a port all the same.
+    assert_ne!(&name_of(&mut f, 51, six)[2..4], &[0, 0]);
+    assert_eq!(f.ret(42, [six, AT, 16, 0, 0, 0]), 0);
+    // Its names are IPv4-mapped.
+    let mapped = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff, 127, 0, 0, 1];
+    let peer = name6(&mut f, 52, six);
+    assert_eq!((&peer[2..4], &peer[8..24]), (&port[..], &mapped[..]));
+    assert_eq!(&name6(&mut f, 51, six)[8..24], &mapped);
+    assert_eq!(f.ret(1, [six, DATA, 1, 0, 0, 0]), 1);
+    assert_eq!(f.ret(0, [to, DATA + 8, 16, 0, 0, 0]), 1);
+    // An IPV6_V6ONLY socket has no such family to connect to, where it
+    // would not reach the mapped address.
+    let only = udp(&mut f, 10);
+    f.mem
+        .write(GuestAddr(DATA + 0x300), &1i32.to_le_bytes())
+        .unwrap();
+    assert_eq!(f.ret(54, [only, 41, 26, DATA + 0x300, 4, 0]), 0);
+    assert_eq!(f.ret(42, [only, AT, 16, 0, 0, 0]), error(97));
+    // TCP's takes no IPv4 address, and looks at the length first.
+    let tcp = f.ret(41, [10, 1, 0, 0, 0, 0]);
+    assert_eq!(f.ret(42, [tcp, AT, 16, 0, 0, 0]), error(22));
+    assert_eq!(f.ret(42, [tcp, AT, 24, 0, 0, 0]), error(97));
+}
+#[test]
+fn a_tcp_send_passes_over_its_address() {
+    let mut f = network_fixture(&[]);
+    let (listener, port) = loopback_listener(&mut f, 1);
+    let tcp = f.ret(41, [2, 1, 0, 0, 0, 0]);
+    inet_address(&f, DATA + 0x100, [127, 0, 0, 1], port);
+    assert_eq!(f.ret(42, [tcp, DATA + 0x100, 16, 0, 0, 0]), 0);
+    let end = f.ret(43, [listener, 0, 0, 0, 0, 0]);
+    // Of another family, then too short: it is copied, and not looked at.
+    loopback6(&f, DATA + 0x100, 10, 0);
+    assert_eq!(f.ret(44, [tcp, DATA, 1, 0, DATA + 0x100, 28]), 1);
+    assert_eq!(f.ret(44, [tcp, DATA, 1, 0, DATA + 0x100, 1]), 1);
+    assert_eq!(f.ret(0, [end, DATA + 8, 16, 0, 0, 0]), 2);
+    assert_eq!(
+        f.ret(44, [tcp, DATA, 1, 0, 8, 16]),
+        Errno::EFAULT.to_syscall_return()
+    );
+}
+#[test]
+fn a_port_below_1024_needs_cap_net_bind_service() {
+    const AT: u64 = DATA + 0x100;
+    let mut f = network_fixture(&[]);
+    let error = |e: i32| Errno(e).to_syscall_return();
+    let four = |f: &mut Fixture, kind: u64, ip: [u8; 4], port: u16| {
+        let fd = f.ret(41, [2, kind, 0, 0, 0, 0]);
+        inet_address(f, AT, ip, port);
+        f.ret(49, [fd, AT, 16, 0, 0, 0])
+    };
+    let six = |f: &mut Fixture, kind: u64, port: u16| {
+        let fd = f.ret(41, [10, kind, 0, 0, 0, 0]);
+        loopback6(f, AT, 10, port);
+        f.ret(49, [fd, AT, 28, 0, 0, 0])
+    };
+    let here = [127, 0, 0, 1];
+    assert_eq!(four(&mut f, 1, here, 81), 0);
+    let bound = f.ret(41, [2, 1, 0, 0, 0, 0]);
+    inet_address(&f, AT, here, 4000);
+    assert_eq!(f.ret(49, [bound, AT, 16, 0, 0, 0]), 0);
+    assert_eq!(f.ret(105, [1000, 0, 0, 0, 0, 0]), 0);
+    for kind in [1, 2] {
+        assert_eq!(four(&mut f, kind, here, 1), error(13));
+        assert_eq!(four(&mut f, kind, here, 1023), error(13));
+        assert_eq!(four(&mut f, kind, here, 1024), 0);
+        assert_eq!(four(&mut f, kind, here, 0), 0);
+        assert_eq!(six(&mut f, kind, 1023), error(13));
+        assert_eq!(six(&mut f, kind, 1025), 0);
+        // IPv4's address is looked at first.
+        assert_eq!(four(&mut f, kind, [192, 0, 2, 1], 81), error(99));
+    }
+    // Before the port is found taken, and before the socket is bound.
+    assert_eq!(four(&mut f, 1, here, 81), error(13));
+    inet_address(&f, AT, here, 82);
+    assert_eq!(f.ret(49, [bound, AT, 16, 0, 0, 0]), error(13));
+    // The capability counts in the user namespace of the network one: not
+    // one gained in a new user namespace alone, but in its own network's.
+    assert_eq!(f.ret(272, [0x1000_0000, 0, 0, 0, 0, 0]), 0);
+    assert_eq!(four(&mut f, 1, [0; 4], 83), error(13));
+    assert_eq!(f.ret(272, [0x4000_0000, 0, 0, 0, 0, 0]), 0);
+    assert_eq!(four(&mut f, 1, [0; 4], 83), 0);
+}
 #[test]
 fn a_udp_connect_off_the_loopback_takes_the_route_source() {
     let mut f = network_fixture(&["192.0.2.1"]);

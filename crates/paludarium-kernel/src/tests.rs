@@ -13806,8 +13806,6 @@ mod io_uring {
             ),
             (net(CONNECT, a, 4, 1 << 40, 0, 0, 0), -14),
             (net(SEND, a, 0, buf, u32::MAX, 0, 0), -22),
-            // IORING_RECVSEND_FIXED_BUF is Linux master's.
-            (net(SEND, a, 0, buf, 1, 0, 4), -22),
             (net(SEND, a, 0, buf, 1, 0, 8), -22),
             (with(net(SEND, a, 0, buf, 1, 0, 0), 46, &[1]), -22),
             (net(SEND, a, 0, 1 << 63, 1, 0, 0), -14),
@@ -13826,7 +13824,6 @@ mod io_uring {
             (net(SEND, a, 0, 1 << 63, 1, 0, 32), -14),
             (net(RECV, a, 1, buf, 1, 0, 0), -22),
             (net(RECV, a, 0, buf, u32::MAX, 0, 0), -22),
-            (net(RECV, a, 0, buf, 1, 0, 4), -22),
             (net(RECV, a, 0, buf, 1, 0, 2), -22),
             (with(net(RECV, a, 0, buf, 1, WAITALL, 2), 1, &[1 << 5]), -22),
             (with(net(RECV, a, 0, buf, 1, 0, 0), 44, &[1]), -22),
@@ -14569,6 +14566,202 @@ mod io_uring {
                 assert_eq!(reap_flags(&mut f, &r), [(1, res, 2), (1, 0, 8)]);
             }
         }
+    }
+
+    /// IORING_RECVSEND_FIXED_BUF on a plain send and receive: what moves is
+    /// the registered buffer's, on every kind of socket, as on Linux master.
+    #[test]
+    fn a_plain_send_and_receive_take_a_registered_buffer() {
+        const FIXED: u16 = 1 << 2;
+        const TRUNC: u32 = 0x20;
+        let (vec, to, got) = (DATA + 0x600, DATA + 0x100, DATA + 0x300);
+        for kind in ["stream", "datagram", "seqpacket", "tcp", "udp"] {
+            let mut f = fixture();
+            let (a, b) = match kind {
+                "stream" => unix_pair(&mut f, 1),
+                "datagram" => unix_pair(&mut f, 2),
+                "seqpacket" => unix_pair(&mut f, 5),
+                "tcp" => transmit_stamps::connected(&mut f, 0),
+                _ => {
+                    f.kernel =
+                        Kernel::new(f.host.clone()).with_network(crate::NetworkPolicy::new());
+                    let b = f.ret(41, &[2, 2, 0]);
+                    let mut name = [0; 16];
+                    name[0] = 2;
+                    name[4..8].copy_from_slice(&[127, 0, 0, 1]);
+                    f.mem.write(GuestAddr(to), &name).unwrap();
+                    assert_eq!(f.ret(49, &[b, to, 16]), 0);
+                    f.mem.write(GuestAddr(got), &16u32.to_le_bytes()).unwrap();
+                    assert_eq!(f.ret(51, &[b, to, got]), 0);
+                    let a = f.ret(41, &[2, 2, 0]);
+                    assert_eq!(f.ret(42, &[a, to, 16]), 0);
+                    (a, b)
+                }
+            };
+            let r = ring(&mut f);
+            // The buffer goes over a page's end. A second mapping shows what
+            // its pages hold, as the first is replaced once they are pinned.
+            let memfd = f.ret(319, &[vec, 0]);
+            assert_eq!(f.ret(77, &[memfd, 0x2000]), 0);
+            let pages = f.ret(9, &[0, 0x2000, 3, 1, memfd, 0]);
+            let seen = f.ret(9, &[0, 0x2000, 3, 1, memfd, 0]) + 0xff0;
+            let buf = pages + 0xff0;
+            f.mem
+                .write(GuestAddr(buf), b"abcdefghijklmnopqrstuvwxyz012345")
+                .unwrap();
+            iovecs(&f, vec, &[(buf, 32)]);
+            assert_eq!(f.ret(427, &[r.fd, 0, vec, 1]), 0, "{kind}");
+            assert_eq!(f.ret(9, &[pages, 0x2000, 3, 0x32, u64::MAX, 0]), pages);
+            f.mem.write(GuestAddr(buf), &[b'-'; 32]).unwrap();
+            let send = |at: u64, len: u32| net(SEND, a, 0, at, len, 0, FIXED);
+            let receive = |at: u64, len: u32, flags: u32| net(RECV, b, 0, at, len, flags, FIXED);
+            assert_eq!(one(&mut f, &r, &send(buf + 14, 4)), 4, "{kind}");
+            // It goes in over a page's end too, and nowhere else.
+            assert_eq!(one(&mut f, &r, &receive(buf + 15, 8, 0)), 4, "{kind}");
+            assert_eq!(bytes(&f, seen, 32), b"abcdefghijklmnoopqrtuvwxyz012345");
+            assert_eq!(bytes(&f, buf, 32), [b'-'; 32], "{kind}");
+            // Only the receive's is registered: a receive that waits, and one
+            // of less than was sent.
+            f.mem.write(GuestAddr(got), b"0123").unwrap();
+            assert_eq!(batch(&mut f, &r, &[receive(buf, 2, 0)]), [], "{kind}");
+            assert_eq!(f.ret(1, &[a, got, 4]), 4);
+            assert_eq!(reap(&mut f, &r), [(1, 2)], "{kind}");
+            let rest = one(&mut f, &r, &receive(buf + 2, 2, DONTWAIT));
+            let streams = matches!(kind, "stream" | "tcp");
+            assert_eq!(rest, if streams { 2 } else { -11 }, "{kind}");
+            let start = if streams { b"0123" } else { b"01cd" };
+            assert_eq!(bytes(&f, seen, 5), [&start[..], b"e"].concat(), "{kind}");
+            if !streams {
+                // MSG_TRUNC tells a datagram's whole length.
+                assert_eq!(f.ret(1, &[a, got, 4]), 4);
+                assert_eq!(one(&mut f, &r, &receive(buf, 1, TRUNC)), 4, "{kind}");
+            }
+            // What fails takes nothing.
+            assert_eq!(f.ret(1, &[a, got, 4]), 4);
+            for (at, len) in [(buf - 1, 4), (buf + 30, 3), (u64::MAX, 4)] {
+                assert_eq!(one(&mut f, &r, &receive(at, len, 0)), -14, "{kind}");
+                assert_eq!(one(&mut f, &r, &send(at, len)), -14, "{kind}");
+            }
+            assert_eq!(one(&mut f, &r, &with(send(buf, 4), 40, &[1])), -14);
+            assert_eq!(one(&mut f, &r, &with(receive(buf, 4, 0), 40, &[1])), -14);
+            assert_eq!(one(&mut f, &r, &receive(buf + 28, 4, 0)), 4, "{kind}");
+            assert_eq!(bytes(&f, seen + 27, 5), b"10123", "{kind}");
+        }
+    }
+
+    /// What IORING_RECVSEND_FIXED_BUF does not go with is EINVAL as the
+    /// entry is read, and the socket is looked at before the buffer.
+    #[test]
+    fn a_registered_buffer_goes_with_one_plain_range() {
+        const FIXED: u16 = 1 << 2;
+        const MULTISHOT: u16 = 2;
+        const BUNDLE: u16 = 1 << 4;
+        const VECTORIZED: u16 = 1 << 5;
+        const SELECT: [u8; 1] = [1 << 5];
+        let mut f = fixture();
+        let r = ring(&mut f);
+        let (a, _) = unix_pair(&mut f, 1);
+        let (_, write) = a_pipe(&mut f, DATA + 0x500);
+        let (buf, msg) = (DATA + 0x800, DATA + 0x400);
+        put_message(&f, msg, &[(buf, 1)]);
+        for (e, res) in [
+            (net(SENDMSG, a, 0, msg, 0, 0, FIXED), -22),
+            (net(RECVMSG, a, 0, msg, 0, 0, FIXED), -22),
+            (with(net(SEND, a, 0, 0, 1, 0, FIXED), 1, &SELECT), -22),
+            (with(net(RECV, a, 0, 0, 1, 0, FIXED), 1, &SELECT), -22),
+            (net(SEND, a, 0, buf, 1, 0, FIXED | BUNDLE), -22),
+            (net(RECV, a, 0, buf, 1, 0, FIXED | BUNDLE), -22),
+            (net(SEND, a, 0, msg + 0x40, 1, 0, FIXED | VECTORIZED), -22),
+            (
+                with(net(RECV, a, 0, 0, 1, 0, FIXED | MULTISHOT), 1, &SELECT),
+                -22,
+            ),
+            // No buffer is registered.
+            (net(SEND, a, 0, buf, 1, 0, FIXED), -14),
+            (net(RECV, a, 0, buf, 1, 0, FIXED), -14),
+            (net(SEND, write, 0, buf, 1, 0, FIXED), -88),
+            (net(RECV, write, 0, buf, 1, 0, FIXED), -88),
+        ] {
+            assert_eq!(one(&mut f, &r, &e), res, "{:?}", &e[..48]);
+        }
+    }
+
+    /// A receive that waits keeps the registered buffer it found, whatever
+    /// its slot gets, goes on in it with MSG_WAITALL, and the buffer's tag
+    /// posts after it. With IORING_RECVSEND_POLL_FIRST it looks for the
+    /// buffer after it waited.
+    #[test]
+    fn a_receive_that_waits_keeps_its_registered_buffer() {
+        const FIXED: u16 = 1 << 2;
+        let (vec, tags, arg, put) = (DATA + 0x600, DATA + 0x680, DATA + 0x6c0, DATA + 0x700);
+        for first in [false, true] {
+            let mut f = fixture();
+            let r = ring(&mut f);
+            let (a, b) = unix_pair(&mut f, 1);
+            let memfd = f.ret(319, &[vec, 0]);
+            assert_eq!(f.ret(77, &[memfd, 0x1000]), 0);
+            let buf = f.ret(9, &[0, 0x1000, 3, 1, memfd, 0]);
+            let seen = f.ret(9, &[0, 0x1000, 3, 1, memfd, 0]);
+            iovecs(&f, vec, &[(buf, 8)]);
+            f.mem.write_u64(GuestAddr(tags), 31).unwrap();
+            rsrc_register(&f, arg, 1, 0, vec, tags);
+            assert_eq!(f.ret(427, &[r.fd, 15, arg, 32]), 0);
+            let e = net(RECV, b, 0, buf, 8, WAITALL, FIXED | u16::from(first));
+            assert_eq!(batch(&mut f, &r, &[e]), []);
+            // The new buffer has the same address, and other pages.
+            assert_eq!(f.ret(9, &[buf, 0x1000, 3, 0x32, u64::MAX, 0]), buf);
+            rsrc_update(&f, arg, 0, vec, 0, 1);
+            assert_eq!(f.ret(427, &[r.fd, 16, arg, 32]), 1);
+            let before = reap(&mut f, &r);
+            assert_eq!(before, if first { vec![(31, 0)] } else { vec![] });
+            f.mem.write(GuestAddr(put), b"abcdefgh").unwrap();
+            assert_eq!(f.ret(1, &[a, put, 3]), 3);
+            assert_eq!(reap(&mut f, &r), []);
+            assert_eq!(f.ret(1, &[a, put + 3, 5]), 5);
+            let done = reap(&mut f, &r);
+            let (old, new) = (bytes(&f, seen, 8), bytes(&f, buf, 8));
+            if first {
+                assert_eq!(done, [(1, 8)]);
+                assert_eq!((&old[..], &new[..]), (&[0; 8][..], &b"abcdefgh"[..]));
+            } else {
+                assert_eq!(done, [(1, 8), (31, 0)]);
+                assert_eq!((&old[..], &new[..]), (&b"abcdefgh"[..], &[0; 8][..]));
+            }
+        }
+    }
+
+    /// A netlink request goes from a registered buffer, and its answer into
+    /// it.
+    #[test]
+    fn a_netlink_socket_takes_a_registered_buffer() {
+        const FIXED: u16 = 1 << 2;
+        let vec = DATA + 0x600;
+        let mut f = fixture();
+        f.kernel = Kernel::new(f.host.clone()).with_network(crate::NetworkPolicy::new());
+        let r = ring(&mut f);
+        let fd = f.ret(41, &[16, 3, 0]);
+        let memfd = f.ret(319, &[vec, 0]);
+        assert_eq!(f.ret(77, &[memfd, 0x2000]), 0);
+        let buf = f.ret(9, &[0, 0x2000, 3, 1, memfd, 0]);
+        let seen = f.ret(9, &[0, 0x2000, 3, 1, memfd, 0]);
+        // RTM_GETLINK of the device 1, NLM_F_REQUEST, sequence number 7.
+        let mut request = [0; 32];
+        request[0] = 32;
+        request[4..8].copy_from_slice(&[18, 0, 1, 0]);
+        request[8] = 7;
+        request[20] = 1;
+        f.mem.write(GuestAddr(buf), &request).unwrap();
+        iovecs(&f, vec, &[(buf, 0x2000)]);
+        assert_eq!(f.ret(427, &[r.fd, 0, vec, 1]), 0);
+        assert_eq!(f.ret(9, &[buf, 0x2000, 3, 0x32, u64::MAX, 0]), buf);
+        assert_eq!(one(&mut f, &r, &net(SEND, fd, 0, buf, 32, 0, FIXED)), 32);
+        let n = one(&mut f, &r, &net(RECV, fd, 0, buf, 0x2000, 0, FIXED));
+        assert!(n > 32, "{n}");
+        // RTM_NEWLINK, with the request's sequence number.
+        assert_eq!(u32_at(&f, seen), n as u32);
+        assert_eq!(bytes(&f, seen + 4, 2), [16, 0]);
+        assert_eq!(u32_at(&f, seen + 8), 7);
+        assert_eq!(bytes(&f, buf, 16), [0; 16]);
     }
 
     /// IORING_RECVSEND_FIXED_BUF: what a zero-copy send takes of its

@@ -116,6 +116,11 @@
    7.0, so unit tests check that), each function's stack depth in the log's
    statistics, and a filter whose functions write a map's value through
    pointers to it and to their callers' stacks, which the case reads back.
+   bpf-prog-far: what Linux 7.0 decides or words otherwise than master, so
+   each row of it: a function with two faults, of which master says first
+   that BPF_LD_ABS or bpf_tail_call is in it; and a value's pointer moved
+   far by a constant and a number the verifier does not know, where master
+   asks that the whole be near the start and 7.0 asks it of each.
    bpf-prog-rewrites: the program's memory in fdinfo (memlock), which
    grows with the instructions the verifier's rewrites make: for each
    rewrite, programs that come to 500 instructions after it, which fit a
@@ -3112,6 +3117,29 @@ static struct prog_attr chained(int functions, int16_t bytes) {
     return attr(p, n);
 }
 
+/* Every row here must differ on an older kernel: the case is `latest`. */
+static int case_far(void) {
+    int array = map(2, 4, 8, 1, 0);
+    LOAD("BPF_LD_ABS in a function that jumps out", CALLF(1), EXIT(), I(0x30, 0, 0, 0, 0),
+         I(0x05, 0, 0, -4, 0), EXIT());
+    LOAD("bpf_tail_call in a function that falls off the end", CALLF(1), EXIT(), CALL(12));
+/* R6 is the value's pointer moved by `fixed`, and R1 a number of 64 bits. */
+#define VALUE_AND_NUMBER(fixed) \
+    KEY4(array), CALL(LOOKUP), MOV_REG(6, 0), ADD(6, fixed), CALL(7), MOV_REG(1, 0)
+#define MASK(dst, mask) I(0x57, dst, 0, 0, mask)
+#define HALF(dst) I(0x77, dst, 0, 0, 1)
+#define PLUS(dst, src) I(0x0f, dst, src, 0, 0)
+#define FAR ((1 << 29) - 1)
+    LOAD_MAPS("far by both together", VALUE_AND_NUMBER(FAR - 7), MASK(1, 7), ADD(1, 8), PLUS(6, 1),
+              MOV(0, 0), EXIT());
+    LOAD_MAPS("far by each, near by both", VALUE_AND_NUMBER(0), MASK(1, 1), ADD(1, -FAR), PLUS(6, 1),
+              ADD(6, FAR), PLUS(6, 1), ADD(6, FAR), LDX_B(0, 6, 0), EXIT());
+    LOAD_MAPS("past the greatest number", VALUE_AND_NUMBER(8), HALF(1), PLUS(6, 1), MOV(0, 0), EXIT());
+    LOAD_MAPS("far below the start", VALUE_AND_NUMBER(0), HALF(1), I(0x1f, 6, 1, 0, 0), MOV(0, 0),
+              EXIT());
+    return 0;
+}
+
 static int case_calls(void) {
     /* Programs it takes. */
     LOAD("a call", MOV(1, 3), CALLF(1), EXIT(), MOV_REG(0, 1), EXIT());
@@ -5242,6 +5270,7 @@ int main(int argc, char **argv) {
     if (!strcmp(mode, "bpf-prog-acqrel")) return case_acqrel();
     if (!strcmp(mode, "bpf-prog-ldabs")) return case_ldabs();
     if (!strcmp(mode, "bpf-prog-calls")) return case_calls();
+    if (!strcmp(mode, "bpf-prog-far")) return case_far();
     if (!strcmp(mode, "bpf-prog-rewrites")) return case_rewrites();
     if (!strcmp(mode, "bpf-prog-udp")) return case_udp();
     if (!strcmp(mode, "bpf-prog-tcp")) return case_tcp();

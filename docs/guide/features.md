@@ -1679,7 +1679,8 @@ kernel.
   a thread of it (`CLONE_VM`, `vfork`) stamps what it maps and unmaps as
   itself, and an exit or `exec` closes the VMAs only when no other process
   uses the space, as the last of them. `shmdt` takes every piece of the
-  attachment that `munmap` and the others left. A segment removed with `IPC_RMID` while attached keeps its ID, is
+  attachment that `munmap` and the others left, of a segment of an IPC
+  namespace the thread has left too. A segment removed with `IPC_RMID` while attached keeps its ID, is
   found by no key, and goes at its last detach. `SHM_LOCK` checks the owner
   and `RLIMIT_MEMLOCK` as Linux does.
   `SHM_HUGETLB` makes a segment of hugetlbfs, whose pool is empty (see
@@ -2551,12 +2552,19 @@ kernel.
   Linux master has it, a receive checks for a socket (`ENOTSOCK`) before
   `IORING_RECVSEND_POLL_FIRST` waits, and a nonblocking socket's connect
   that gives `EAGAIN` (an AF_UNIX listener's full backlog) completes with
-  it, where Linux 7.0 waits for the socket and tries again.
+  it, where Linux 7.0 waits for the socket and tries again. With
+  `IORING_RECVSEND_FIXED_BUF`, also Linux master's, an `IORING_OP_SEND` or
+  `IORING_OP_RECV` moves the bytes of the registered buffer `buf_index`
+  names: the request looks for it as it runs, after the socket and
+  `IORING_RECVSEND_POLL_FIRST`, and no buffer there, or a range that leaves
+  it, is `EFAULT`. A message, a selected buffer, a bundle, a vectored send
+  and a multishot receive cannot have one (`EINVAL`).
 
 - `IORING_OP_SEND_ZC` and `_SENDMSG_ZC` send as `IORING_OP_SEND` and
   `_SENDMSG` do, with checks of their own (`io_send_zc_prep`,
   `io_send_zc`, `io_sendmsg_zc`):
-  - First, a `__pad2` or `IOSQE_CQE_SKIP_SUCCESS` is `EINVAL`, and `IOSQE_BUFFER_SELECT` is `EOPNOTSUPP`.
+  - First, a `__pad2` or `IOSQE_CQE_SKIP_SUCCESS` is `EINVAL`, and
+    `IOSQE_BUFFER_SELECT` is `EOPNOTSUPP`.
   - Past those, the preparation makes a notification, which every later
     failure posts too. A flag other than `IORING_RECVSEND_POLL_FIRST`,
     `_FIXED_BUF`, `IORING_SEND_ZC_REPORT_USAGE` and
@@ -2724,7 +2732,8 @@ kernel.
   buffer that leaves its slot, by an update or as the buffers are unregistered
   (the last slot first), posts its tag, if not 0, as the `user_data` of a
   completion of 0 once nothing holds it, and gives its RLIMIT_MEMLOCK
-  pages back. A fixed transfer, or a NOP with `IORING_NOP_FIXED_BUFFER`,
+  pages back. A fixed transfer, a send or a receive with
+  `IORING_RECVSEND_FIXED_BUF`, or a NOP with `IORING_NOP_FIXED_BUFFER`,
   holds its buffer until its completion is posted, and a zero-copy send until
   its notification is. A failed registration
   posts no tag. `IORING_OP_READ_FIXED` and
@@ -3421,6 +3430,14 @@ kernel.
   directory, so it shows what the kernel generates there, `..` at the
   mount's root leaves it, and a working directory there is the mount's
   place, which `getcwd` names (a missing name is `ENOENT` to `chdir` too).
+  A mount of a namespace's file (`/proc/<pid>/ns`, or a descriptor of one
+  through `/proc/self/fd`) is nsfs's, as `ip netns` and `unshare` make them
+  to keep a namespace: it keeps the namespace and shows it, whatever the
+  tasks it was found through do, and its root in mountinfo is the file's
+  name (`net:[...]`). Nobody, root neither, may write or change that file,
+  by the link in `ns` too (`EPERM`). A mount namespace's own file or an older one's takes
+  none (`EINVAL`, and `ELOOP` as `move_mount` attaches one), and a new mount
+  namespace takes no copy of a mount of one, as they would keep each other.
   In a proc file system `mount` made, at another place or on `/proc` of a
   namespace or of a root `pivot_root` took, each file and directory takes
   such a mount too, as container runtimes make them: `/dev/null` over a
@@ -3849,8 +3866,9 @@ kernel.
   opens it, before its first process too. That process, the first child of
   any thread whose children it numbers, is its init, numbered 1. A
   second `CLONE_NEWPID` while the children have a new one is `EINVAL`, and so
-  is a thread then, which would be numbered apart from its process; a
-  namespace more than Linux's 32 levels below the first is
+  is a thread then, which would be numbered apart from its process, and one
+  where the thread's own PID namespace is neither its user namespace's nor
+  one's above that; a namespace more than Linux's 32 levels below the first is
   `ENOSPC`. A process or thread has a number in its namespace and in each
   one that namespace is in, and a process sees the others as its namespace
   numbers them: a process outside it is 0, and a number it has not handed
@@ -6187,7 +6205,7 @@ kernel.
   below it. Where one of them has its limit already, `unshare`, `clone` and
   `clone3` are `ENOSPC` and leave every count as it was. A namespace stops
   counting when the last thing that keeps it goes: a task, a descriptor of its
-  `/proc/<pid>/ns` file, a namespace it owns or is the parent of, for a network namespace a socket, for an IPC namespace a mapping
+  `/proc/<pid>/ns` file, a mount of that file, a namespace it owns or is the parent of, for a network namespace a socket, for an IPC namespace a mapping
   of a shared memory segment, and for a PID or user namespace a task that has
   ended but is not yet waited for. The others go before the task's parent can
   learn that it ended. A mount tree that is attached nowhere, as `fsmount` and
@@ -7925,17 +7943,18 @@ kernel.
   greatest value, unsigned, it takes: so an offset that may be negative
   has none below 2^29, and 7.0 refuses its access even where a fixed one
   keeps every offset in the value, which master, keeping one offset,
-  takes. Where the fixed offset and the least variable one together
-  reach 2^29, master refuses the operation ("map_value pointer offset
-  %lld is not allowed", `EINVAL`), which 7.0 takes. Here the verifier
-  refuses both, as the kernel that refuses does. Such a pointer is not 0
+  takes; here the verifier refuses it. The least offset of the pointer
+  moved, the fixed and the variable one together, must be above -2^29 and
+  below 2^29 ("map_value pointer offset %lld is not allowed", `EINVAL`),
+  as master asks; 7.0 asks it of each of the two. Such a pointer is not 0
   where its whole offset is within 2^29 of 0, as master asks; 7.0 asks it
   of no value's pointer. The program keeps the maps it uses.
 
 - The stack's pointer may be moved the same way, by a scalar the
-  verifier does not know added to it, with the same checks of the
-  scalar ("math between fp pointer and ..."). A load or a store through
-  it may reach any byte from the least offset to the greatest: with the
+  verifier does not know added to it, with the same checks of the scalar
+  ("math between fp pointer and ...") and of the whole offset. A load or a
+  store through it may reach any byte from the least offset to the
+  greatest: with the
   offset's greatest and least values each within 2^29 of 0 ("invalid
   unbounded variable-offset read from stack R%d", or "write to"), every
   byte within the 2048 bytes ("invalid variable-offset read from stack
@@ -8046,8 +8065,9 @@ kernel.
   jump ("last insn is not an exit or jmp"), and one other than the main
   program has no `BPF_LD_ABS`, `BPF_LD_IND` or `bpf_tail_call` ("LD_ABS
   is not allowed in subprogs without BTF", "tail_call is not allowed in
-  subprogs without BTF", as 7.0 refuses them; master takes them), all
-  `EINVAL` before any path is walked. The callee starts with the caller's
+  subprogs without BTF", which is said before the other two, as in
+  master), all `EINVAL` before any path is walked. The callee starts with
+  the caller's
   R1 to R5 and a frame pointer and 2048-byte stack of its own; its R0 and
   R6 to R9 are not readable until written, and the caller's R0 to R5 are
   not readable after the call, which gives it the callee's R0. A callee
@@ -9325,7 +9345,10 @@ one only with an `--allow-net`.
   port leaves none out, but a connection to a loopback port a guest socket
   holds is refused on the guest's loopback, not sent to the host), with
   Linux's checks in
-  its order: `EADDRNOTAVAIL` for another address, `EINVAL` once bound,
+  its order: `EADDRNOTAVAIL` for another address (of IPv4; an IPv6 one's
+  comes after the next two), `EACCES` for a port from 1 to 1023 without
+  `CAP_NET_BIND_SERVICE` in the user namespace of the network one (Linux's
+  first `ip_unprivileged_port_start`), `EINVAL` once bound,
   `EADDRINUSE` for a port another socket holds on an address both cover (a
   listener's, a connection it accepted, a client's), unless both set
   `SO_REUSEADDR` and the other does not listen, or both set
@@ -9428,7 +9451,8 @@ one only with an `--allow-net`.
   first, and among equals the last to bind, or of those sharing the port
   with `SO_REUSEPORT` the one the same hash picks, past those connected; one
   that connects from another address leaves them. A socket that sends unbound
-  takes an ephemeral port on every address; one that connects takes one
+  takes an ephemeral port on every address, even when the send then fails
+  (`inet_send_prepare`); one that connects takes one
   first, even when the connect then fails (`ENETUNREACH` for an IPv4 peer
   of an `IPV6_V6ONLY` socket, or the host's error when it has no route
   there), on the source address of the route to its peer: the loopback's
@@ -9441,7 +9465,13 @@ one only with an `--allow-net`.
   peer's address too (`sk_v6_daddr`), which `sock_diag` tells with port 0: it
   takes an IPv6 datagram from that address alone, one to a group too
   (`__udp_v6_is_mcast_sock`), and any IPv4 one, until it
-  connects again. A datagram holds up to 65507 bytes over IPv4 and 65527 over
+  connects again. A send names an address as the socket's family checks it:
+  port 0 is `EINVAL`. An IPv4 socket takes `AF_UNSPEC` as `AF_INET`, and
+  another family is `EAFNOSUPPORT`. An IPv6 one sends and connects to an
+  `AF_INET` address too, which its names show IPv4-mapped (with
+  `IPV6_V6ONLY` the send is `ENETUNREACH`, the connect `EAFNOSUPPORT`);
+  `AF_UNSPEC` names no address for a send, and another family is `EINVAL`.
+  TCP's sends pass over the address. A datagram holds up to 65507 bytes over IPv4 and 65527 over
   IPv6 (`EMSGSIZE`), may be empty, and is cut to the reader's buffer
   (`MSG_TRUNC`); `FIONREAD` gives the first one's length. Each takes of the
   receive buffer what x86-64 Linux 7.0 counts as its `sk_buff`'s

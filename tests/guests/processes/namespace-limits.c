@@ -13,6 +13,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
+#include <sys/mount.h>
 #include <sys/shm.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
@@ -275,6 +276,18 @@ static void kept(void) {
     printf(" held %d", separate(CLONE_NEWUTS));
     close(fd);
     printf(" closed %d\n", separate(CLONE_NEWUTS));
+
+    /* A mount of its file. */
+    char path[64];
+    snprintf(path, sizeof path, "%s/uts", dir);
+    close(open(path, O_CREAT | O_WRONLY, 0600));
+    printf(" mount %d", separate(CLONE_NEWNS));
+    printf(" %d", mount("/proc/self/ns/uts", path, NULL, MS_BIND, NULL) ? errno : 0);
+    printf(" %d", separate(CLONE_NEWUTS));
+    printf(" held %d", separate(CLONE_NEWUTS));
+    printf(" %d", umount2(path, 0) ? errno : 0);
+    printf(" unmounted %d\n", separate_soon(CLONE_NEWUTS));
+    unlink(path);
 
     printf(" net %d", limit("net", "2"));
     printf(" %d", separate(CLONE_NEWNET));

@@ -1716,7 +1716,7 @@ pub(crate) struct MessageHeader {
     pub(crate) control: u64,
     pub(crate) control_len: u64,
     /// The pinned pages of the registered buffer an io_uring request sends
-    /// from, which `iov` then has offsets into, not addresses.
+    /// from or receives into, which `iov` then has offsets into, not addresses.
     pub(crate) pinned: Option<Arc<paludarium_mmu::Pinned>>,
     /// Whether it is sent without copying, from more pieces of pages than a
     /// packet holds, which a datagram then cannot.
@@ -1852,7 +1852,7 @@ impl MessageHeader {
             past_packet: false,
         }
     }
-    /// The memory its data is in.
+    /// The memory its data is in or goes to.
     pub(crate) fn memory(&self) -> crate::files::Memory<'_> {
         match &self.pinned {
             Some(pages) => crate::files::Memory::Pinned {
@@ -1898,7 +1898,7 @@ fn header_checked(
 ) -> Result<MessageHeader, Errno> {
     let before = READ_BEFORE.with(|read| read.borrow().clone());
     if let Some((_, header)) = before.filter(|(read, _)| *read == at) {
-        if check {
+        if check && header.pinned.is_none() {
             for &(base, len) in &header.iov {
                 c.copy_checked(base, len, true)?;
             }
@@ -2222,7 +2222,7 @@ pub(crate) fn room_of(c: &Context<'_>, segments: &[(u64, usize)]) -> usize {
     }
     room
 }
-/// Copies what a read put in `bytes` out to `segments`, as
+/// Copies what a read put in `bytes` out to `memory`, as
 /// `skb_copy_datagram_msg` does: the bytes it took, then those of the
 /// message or send the copy faulted in, up to the fault. A read that
 /// faulted before it took any gives `EFAULT` (the message is gone, the
@@ -2230,11 +2230,11 @@ pub(crate) fn room_of(c: &Context<'_>, segments: &[(u64, usize)]) -> usize {
 /// `unix_stream_read_generic` gives `copied` before its error.
 fn copied_out(
     c: &Context<'_>,
-    segments: &[(u64, usize)],
+    memory: crate::files::Memory<'_>,
     bytes: &[u8],
     received: &Received,
 ) -> Result<(), Errno> {
-    let wrote = scatter_in_part(c, segments, &bytes[..received.count + received.fault]);
+    let wrote = memory.scatter_in_part(c, &bytes[..received.count + received.fault]);
     // A page unmapped since the read was planned faults before its end.
     if received.faulted && received.count == 0 || wrote < received.count {
         return Err(Errno::EFAULT);
@@ -2305,15 +2305,20 @@ pub(crate) fn access_ok_u64(at: u64, len: u64) -> Result<(), Errno> {
     }
     Ok(())
 }
-/// The bytes of `segments`, in order, as a send copies them in: up to the
+/// The bytes of `memory`, in order, as a send copies them in: up to the
 /// first page that cannot be read, and whether one could not. Only a stream
 /// sends what it copied before the fault ([`SocketPairEnd::send_copied`]);
 /// any other socket's send is EFAULT.
 fn copied_in(
     c: &Context<'_>,
     socket: &SocketPairEnd,
-    segments: &[(u64, usize)],
+    memory: crate::files::Memory<'_>,
 ) -> Result<(Vec<u8>, bool), Errno> {
+    let crate::files::Memory::Guest(segments) = memory else {
+        let mut bytes = Vec::new();
+        memory.gather(c, &mut bytes)?;
+        return Ok((bytes, false));
+    };
     let total = segments.iter().map(|&(_, len)| len).sum::<usize>();
     let mut bytes = Vec::new();
     bytes.try_reserve(total).map_err(|_| Errno::ENOMEM)?;
@@ -2345,7 +2350,7 @@ pub(crate) fn write_guest(
     dontwait: bool,
 ) -> Result<u64, Errno> {
     let socket = as_socket(file)?;
-    let (bytes, faulted) = copied_in(c, socket, segments)?;
+    let (bytes, faulted) = copied_in(c, socket, crate::files::Memory::Guest(segments))?;
     let sender = Sender::process(c);
     crate::files::write_with(c, file, &bytes, nosignal, dontwait, |b| {
         socket.send_copied(None, b, &mut Passed::new(), &sender, faulted)
@@ -2378,7 +2383,7 @@ fn send_to_file(
     let lookup = !address.is_empty() && check_address(socket, &address, len)?;
     socket.check_out_of_band_send(a[3], false, len)?;
     socket.check_datagram_send(len)?;
-    let (bytes, faulted) = copied_in(c, socket, &[(a[1], len)])?;
+    let (bytes, faulted) = copied_in(c, socket, crate::files::Memory::Guest(&[(a[1], len)]))?;
     let to = if lookup {
         let names = socket
             .unix()
@@ -2418,7 +2423,12 @@ fn receive_from_file(
     let mut bytes = read_buffer(len, room)?;
     let received = receive_with(c, &file, socket, &mut bytes, a[3], true, room)?;
     let returned = received.returned(a[3]);
-    copied_out(c, &[(a[1], len)], &bytes, &received)?;
+    copied_out(
+        c,
+        crate::files::Memory::Guest(&[(a[1], len)]),
+        &bytes,
+        &received,
+    )?;
     // Closed here, outside the socket's lock.
     drop(received.passed);
     if a[4] != 0 {
@@ -2454,7 +2464,7 @@ pub(crate) fn read_guest(
     let room = room_of(c, segments);
     let mut bytes = read_buffer(total, room)?;
     let received = receive_with(c, file, socket, &mut bytes, flags, false, room)?;
-    copied_out(c, segments, &bytes, &received)?;
+    copied_out(c, crate::files::Memory::Guest(segments), &bytes, &received)?;
     // Closed here, outside the socket's lock.
     drop(received.passed);
     Ok(received.count as u64)
@@ -2496,7 +2506,7 @@ fn send_message_file(
     let lookup = header.name.is_some() && check_address(socket, &address, total)?;
     socket.check_out_of_band_send(a[2], false, total)?;
     socket.check_datagram_send(total)?;
-    let (bytes, faulted) = copied_in(c, socket, &header.iov)?;
+    let (bytes, faulted) = copied_in(c, socket, header.memory())?;
     let to = if lookup {
         let names = socket
             .unix()
@@ -2537,11 +2547,11 @@ fn receive_message_file(
     let socket = as_socket(&file)?;
     socket.check_out_of_band(a[2])?;
     let total = header.iov.iter().map(|(_, len)| len).sum::<usize>();
-    let room = room_of(c, &header.iov);
+    let room = header.memory().room(c);
     let mut bytes = read_buffer(total, room)?;
     let received = receive_with(c, &file, socket, &mut bytes, a[2], true, room)?;
     let returned = received.returned(a[2]);
-    copied_out(c, &header.iov, &bytes, &received)?;
+    copied_out(c, header.memory(), &bytes, &received)?;
     // ____sys_recvmsg starts msg_flags with MSG_CMSG_CLOEXEC, and
     // unix_stream_recv_urg adds MSG_OOB.
     let mut flags = (a[2] & (MSG_CMSG_CLOEXEC | MSG_OOB)) as u32;

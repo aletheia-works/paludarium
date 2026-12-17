@@ -25,6 +25,10 @@ pub struct GeneratedSource {
     /// names the kernel finds by their paths, and below which a walk goes
     /// only into the mounts on them (`/dev/shm`).
     pub shallow: bool,
+    /// The ID of the mount namespace whose file it is, if it is one's
+    /// ([`MountTable::namespace_id`]): mounts of those must not make two
+    /// namespaces keep each other.
+    pub mount_namespace: Option<u64>,
     /// The file system it is of, when that is not the kernel's own (0): a
     /// proc file system `mount` made, as the device minor
     /// [`NamespacedFs::mount_generated`] gave it, by which the kernel knows

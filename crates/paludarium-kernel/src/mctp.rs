@@ -886,14 +886,7 @@ pub(crate) fn dispatch(
             let capable = credentials.capable(CAP_NET_RAW);
             socket.send(name.as_deref(), capable, now(c), total, || {
                 let mut bytes = Vec::new();
-                bytes.try_reserve(total).map_err(|_| Errno::ENOMEM)?;
-                for &(base, len) in &header.iov {
-                    let start = bytes.len();
-                    bytes.resize(start + len, 0);
-                    c.mem
-                        .read(GuestAddr(base), &mut bytes[start..])
-                        .map_err(|_| Errno::EFAULT)?;
-                }
+                header.memory().gather(c, &mut bytes)?;
                 Ok(bytes)
             })
         }
@@ -921,7 +914,7 @@ pub(crate) fn dispatch(
             bytes.try_reserve(total).map_err(|_| Errno::ENOMEM)?;
             bytes.resize(total, 0);
             let (n, length, name) = receive(c, file, socket, &mut bytes, a[2])?;
-            crate::files::scatter(c, &header.iov, &bytes[..n])?;
+            header.memory().scatter(c, &bytes[..n])?;
             if header.has_name {
                 if let Some((at, room)) = header.name {
                     let n = room.min(name.len());

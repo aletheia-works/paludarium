@@ -950,7 +950,16 @@ still follow 7.0 and are moving to master
   source ("BPF_EXIT uses reserved fields" in 7.0). So is the arithmetic on
   a pointer that neither adds nor subtracts, which makes a number of it
   (7.0 refuses it, "R%d pointer arithmetic with %s operator prohibited"
-  and others, `EACCES`). What the verifier knows
+  and others, `EACCES`). So is how far a pointer may be moved: its whole
+  least offset must be within 2^29 of 0 ("%s pointer offset %lld is not
+  allowed", `EINVAL`), where 7.0 asks that of the fixed offset and of the
+  variable one apart; so 7.0 takes some programs refused here, refuses some
+  taken here, and says of others "value %lld makes %s pointer be out of
+  bounds". And a function with `BPF_LD_ABS`, `BPF_LD_IND` or
+  `bpf_tail_call` is refused for that before a jump out of it or an end
+  that falls through, which 7.0 says first. The unit tests check these
+  two, and so does a case that must match on the newest tagged kernel only
+  (`bpf_prog_far`). What the verifier knows
   of a scalar is never more than Linux knows, and is less in places, so
   it may walk both ways of a jump Linux knows goes one way. It follows,
   as Linux does, a division or a remainder only by a known value (a
@@ -1249,9 +1258,9 @@ still follow 7.0 and are moving to master
   having more goes on at once however many times in a row, where Linux
   requeues it after 32 (`MULTISHOT_MAX_RETRY`), letting other task work
   run first. A send or a receive with
-  `IORING_RECVSEND_FIXED_BUF` is `EINVAL`, as on Linux 7.0, the kernel the
-  differential tests run on; Linux master moves the bytes of a registered
-  buffer. This follows master once the test runners' kernel does. A
+  `IORING_RECVSEND_FIXED_BUF` moves the bytes of a registered buffer, as on
+  Linux master; on Linux 7.0, the kernel the differential tests run on, it is
+  `EINVAL`, so only unit tests cover it. A
   send's or a bind's address is read again as it runs, so a request before
   it in its link that writes there changes it, and an `IORING_OP_RECV` with
   `MSG_WAITALL` does not fail its link for ancillary data it has no room
@@ -1712,9 +1721,7 @@ still follow 7.0 and are moving to master
     (`smaps`' `Referenced`), as there are no LRU lists here, where Linux
     counts the pages on its active lists, which it moves pages between as it
     ages them.
-  - `shmdt` finds the attachments of the segments of the thread's IPC
-    namespace only, where Linux detaches one made before `setns` or
-    `unshare` moved the thread to another. An `mprotect`, `mlock`,
+  - An `mprotect`, `mlock`,
     `madvise`, `mseal` or `userfaultfd` registration that gives part of an
     attachment back the flags of the piece next to it makes a piece of its
     own, which counts as an attachment, where recent Linux moves the
@@ -2112,10 +2119,7 @@ still follow 7.0 and are moving to master
   the 4 GiB `sysinfo` reports, not the host's memory. A network, PID or user
   namespace stops counting as soon as nothing keeps it, where Linux may take
   a moment more; a file opened with the credentials of a user namespace does
-  not keep that namespace counted, as it does on Linux. A bind mount of a
-  `/proc/<pid>/ns` file shows the namespace that task is in at the time, and
-  keeps none, where Linux's stays on the namespace it was made of and keeps
-  it. The `/proc` files
+  not keep that namespace counted, as it does on Linux. The `/proc` files
   of a process that is not dumpable belong to root of the first namespace,
   where Linux gives them to root of the process's own when it maps one. A network
   namespace has no interface but its loopback and the veth ends requests

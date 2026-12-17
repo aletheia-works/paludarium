@@ -11,7 +11,7 @@ use super::*;
 /// The number of programs: a third of each kind.
 const PROGRAMS: usize = 3000;
 
-const BOTH_WAYS: i32 = 3;
+pub(super) const BOTH_WAYS: i32 = 3;
 const READ_ONLY: i32 = 4;
 const WRITE_ONLY: i32 = 5;
 const HASH: i32 = 6;
@@ -21,7 +21,7 @@ const WIDE_KEY: i32 = 8;
 /// The maps: arrays of 4 elements of 64 bytes, of which a program may read
 /// and write, read, or write; a hash; an array that stands for others; and a
 /// hash of an 8-byte key.
-fn maps(fd: i32) -> Result<MapShape, Errno> {
+pub(super) fn maps(fd: i32) -> Result<MapShape, Errno> {
     let (kind, key_size, flags) = match fd {
         BOTH_WAYS => (map_type::ARRAY, 4, 0),
         READ_ONLY => (map_type::ARRAY, 4, F_RDONLY_PROG),
@@ -76,25 +76,25 @@ const OPERATIONS: [i32; 19] = [
     -1,
 ];
 
-fn mov(dst: u8, imm: i32) -> Insn {
+pub(super) fn mov(dst: u8, imm: i32) -> Insn {
     i(0xb7, dst, 0, 0, imm)
 }
-fn copy(dst: u8, src: u8) -> Insn {
+pub(super) fn copy(dst: u8, src: u8) -> Insn {
     i(0xbf, dst, src, 0, 0)
 }
-fn add(dst: u8, imm: i32) -> Insn {
+pub(super) fn add(dst: u8, imm: i32) -> Insn {
     i(0x07, dst, 0, 0, imm)
 }
 
 /// R0 is what the map of `fd` has for the key at `at` in the stack.
-fn lookup(p: &mut Vec<Insn>, fd: i32, at: i32) {
+pub(super) fn lookup(p: &mut Vec<Insn>, fd: i32, at: i32) {
     p.extend([i(0x18, 1, 1, 0, fd), i(0, 0, 0, 0, 0)]);
     p.extend([copy(2, 10), add(2, at), i(0x85, 0, 0, 0, 1)]);
 }
 
 /// `r` is a number that is not known, kept within bounds of some kind or
 /// of none.
-fn unknown(p: &mut Vec<Insn>, rng: &mut Rng, r: u8) {
+pub(super) fn unknown(p: &mut Vec<Insn>, rng: &mut Rng, r: u8) {
     p.push(i(0x61, r, 6, rng.pick(&CTX_FIELDS), 0));
     let most = rng.pick(&[
         0,

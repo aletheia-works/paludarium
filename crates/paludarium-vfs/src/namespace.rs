@@ -552,6 +552,18 @@ impl Entry {
         }
         Ok(())
     }
+    /// Whether it is a mount of a mount namespace's file, which no new
+    /// namespace takes a copy of: they could keep each other.
+    fn shows_mount_namespace(&self) -> bool {
+        self.mount_namespace().is_some()
+    }
+    /// The mount namespace whose file it shows, by ID.
+    fn mount_namespace(&self) -> Option<u64> {
+        match &self.backing {
+            Backing::Generated(fs) => fs.0.mount_namespace,
+            _ => None,
+        }
+    }
     /// The path in its file system of `path`, a path in the mount.
     fn inside(&self, path: &[u8]) -> Vec<u8> {
         joined(&self.root, &relative(&self.point, path))
@@ -759,6 +771,16 @@ pub type SuperblockHook = Arc<dyn Fn(u64) + Send + Sync>;
 /// Mounts by ID, each with a new path (a mount point or a root).
 type MountPaths = Vec<(u64, Vec<u8>)>;
 
+/// Which mounts [`NamespacedFs::copies`] takes along.
+#[derive(Clone, Copy, Default)]
+struct Copied {
+    /// Those below the source too.
+    recurse: bool,
+    /// For another user namespace: slaves, the unbindable ones too.
+    foreign: bool,
+    /// None of a mount namespace's file ([`Entry::shows_mount_namespace`]).
+    drops: bool,
+}
 /// One mount namespace's mounts.
 pub struct MountTable {
     entries: RwLock<Arc<Vec<Entry>>>,
@@ -876,6 +898,11 @@ impl MountTable {
             .map(Entry::id)
             .collect();
         order.extend(NamespacedFs::tree(&snapshot, root, true));
+        // A mount of a mount namespace's file stays behind, with those on it.
+        for e in snapshot.iter().filter(|e| e.shows_mount_namespace()) {
+            let left = NamespacedFs::tree(&snapshot, e.id(), true);
+            order.retain(|id| !left.contains(id));
+        }
         let old: Vec<&Entry> = order
             .iter()
             .filter_map(|id| snapshot.iter().find(|e| e.id() == *id))
@@ -1974,8 +2001,11 @@ impl NamespacedFs {
         from: &Loc,
         parent: u64,
         at: &[u8],
-        recurse: bool,
-        foreign: bool,
+        Copied {
+            recurse,
+            foreign,
+            drops,
+        }: Copied,
     ) -> Result<Vec<Entry>, Errno> {
         let old = self.entry(entries, from);
         if old.unbindable {
@@ -2005,7 +2035,7 @@ impl NamespacedFs {
             let mut copies = BTreeMap::from([(old.id(), new[0].id())]);
             let mut queue: Vec<&Entry> = entries.iter().filter(|e| below(e)).rev().collect();
             while let Some(e) = queue.pop() {
-                if e.unbindable && !foreign {
+                if e.unbindable && !foreign || drops && e.shows_mount_namespace() {
                     if e.locked {
                         return Err(Errno::EPERM);
                     }
@@ -2042,7 +2072,11 @@ impl NamespacedFs {
         let from = self.walk(&entries, source, true, false, true)?;
         let to = self.walk(&entries, target, true, false, true)?;
         let parent = self.entry(&entries, &to);
-        let mut new = self.copies(&entries, &from, parent.id(), &to.path, recurse, false)?;
+        let of = Copied {
+            recurse,
+            ..Copied::default()
+        };
+        let mut new = self.copies(&entries, &from, parent.id(), &to.path, of)?;
         let directory = |loc: &Loc| self.is_directory(&entries, loc);
         if directory(&from)? != directory(&to)? {
             return Err(Errno::ENOTDIR);
@@ -2089,14 +2123,19 @@ impl NamespacedFs {
         &self,
         source: &[u8],
         follow: bool,
-        recurse: bool,
+        (recurse, drops): (bool, bool),
         admit: impl FnOnce() -> Result<Arc<dyn std::any::Any + Send + Sync>, Errno>,
     ) -> Result<(Vec<u8>, MountPin), Errno> {
         self.swept();
         let entries = self.table.snapshot();
         let from = self.walk(&entries, source, follow, false, true)?;
         let kept = admit()?;
-        let mut new = self.copies(&entries, &from, 0, b"/", recurse, false)?;
+        let of = Copied {
+            recurse,
+            drops,
+            ..Copied::default()
+        };
+        let mut new = self.copies(&entries, &from, 0, b"/", of)?;
         let id = new[0].id();
         let point = [&b"/\0"[..], id.to_string().as_bytes()].concat();
         for e in &mut new {
@@ -2152,7 +2191,12 @@ impl NamespacedFs {
         {
             return Err(Errno::EINVAL);
         }
-        let mut new = self.copies(&entries, &from, root.parent, b"/", recurse, foreign)?;
+        let of = Copied {
+            recurse,
+            foreign,
+            drops: true,
+        };
+        let mut new = self.copies(&entries, &from, root.parent, b"/", of)?;
         new[0].locked |= root.locked;
         if foreign {
             for e in &mut new {
@@ -2471,6 +2515,13 @@ impl NamespacedFs {
         }
         if dest.group != 0 && moving.iter().filter_map(has).any(|e| e.unbindable) {
             return Err(Errno::EINVAL);
+        }
+        // This namespace must not come to keep itself, nor an older one,
+        // which may keep it.
+        let own = self.table.namespace_id();
+        let keeps = |e: &Entry| e.mount_namespace().is_some_and(|of| of <= own);
+        if moving.iter().filter_map(has).any(keeps) {
+            return Err(ELOOP);
         }
         let mut up = Some(dest);
         while let Some(at) = up {
@@ -3363,7 +3414,11 @@ impl FileSystem for NamespacedFs {
                     Backing::Generated(fs) => (
                         fs.0.kind,
                         fs.0.device,
-                        e.root.clone(),
+                        // A namespace's file is named as its link reads.
+                        match fs.0.kind {
+                            "nsfs" => e.root[1..].to_vec(),
+                            _ => e.root.clone(),
+                        },
                         String::new(),
                         String::new(),
                     ),

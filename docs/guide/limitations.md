@@ -521,6 +521,12 @@ still follow 7.0 and are moving to master
   `O_DIRECT` goes through as any other. On a disk file system such as
   ext4, Linux refuses a buffer, offset or length that is not aligned to its
   block size (`EINVAL`); the emulator does not.
+- **A removed or renamed link's descriptor**: `fstat` of an `O_PATH |
+  O_NOFOLLOW` descriptor of a symbolic link reads the link by its path, so
+  once that path no longer names it (the link was removed or renamed), it
+  shows the status the link had when it was opened, where Linux reads the
+  link's inode and shows it as it is now (with no link left, after a
+  removal).
 - **Network**: without an allow list (`--allow-net`,
   `Config::with_network`, or the JavaScript `network` option, which a
   browser needs a [relay](./relay) for) `socket()` returns `EAFNOSUPPORT` for every family.

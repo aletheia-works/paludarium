@@ -133,6 +133,13 @@ still follow 7.0 and are moving to master
   `EBADF` first), and does not count such a `preadv` or `pwritev` in
   `/proc/<pid>/io`. The differential tests do not compare this; unit tests
   cover it.
+- **A shared mapping of `/dev/zero` open only for reading**: its memory is
+  shmem's, as in Linux master (since its d3ed3a40951c), so a read brings a
+  page in (`Rss` 4 kB) and `maps` names it `/dev/zero (deleted)`. Linux 7.0,
+  on the CI runners, maps anonymous memory there, where a read shows the
+  zero page (`Rss` 0), named `/dev/zero`. The differential tests compare
+  only what both have, that it can never become writable; unit tests cover
+  the rest.
 - **Where Linux 7.0 differs in signals, `mq_notify` and `socketpair`**: these
   follow Linux master, and where 7.0 differs the unit tests alone check them.
   A `kill` to a process of another user namespace shows the sender's own
@@ -148,6 +155,15 @@ still follow 7.0 and are moving to master
   the CI runners, says it only for a file system with fs-verity. The
   differential test compares `stx_attributes` only; a unit test covers the
   mask. No file here has fs-verity.
+- **A `userfaultfd` fill of a full tmpfs at a page its file has**:
+  `UFFDIO_COPY` and `UFFDIO_ZEROPAGE` into a shared mapping of a shmem file
+  whose mount is full give `EEXIST` for a page the file's page cache already
+  has, as Linux master does: it looks in the page cache before it charges
+  the page to the mount. Linux 7.0, on the CI runners, charges first and
+  gives `ENOMEM`. Master's order comes from reading its source
+  (`__mfill_atomic_pte`, `shmem_mfill_filemap_add`); it has not been run on
+  a master kernel. The differential tests compare only a guard and a hole,
+  which are `ENOMEM` in both; a unit test covers the page the file has.
 - **Where Linux 7.0 differs in pidfds**: these follow Linux master, and where
   7.0 differs the unit tests alone check them. `PIDFD_GET_INFO` fills
   master's 88-byte struct, whose `coredump_code` comes before
@@ -750,9 +766,9 @@ still follow 7.0 and are moving to master
   `SCM_PIDFD_THREAD` and `SO_PEERPIDFD_THREAD` follow Linux master
   (be3a5e06b9a1, e10899b2a0); Linux 7.0, the CI runners' kernel, has none
   of them and refuses the options with `ENOPROTOOPT`, nor does it keep apart
-  stream data that different threads wrote. The differential tests compare them only
-  on the latest kernel's job (`unix-thread-pidfds`), not on 7.0, and unit
-  tests check them.
+  stream data that different threads wrote. The differential tests compare
+  them only on the latest kernel's job (`unix-thread-pidfds`), not on 7.0,
+  and unit tests check them.
 - **The out-of-band byte of a blocking AF_UNIX stream send**: once a
   `MSG_OOB` send's data has gone, Linux's `queue_oob` waits for room in the
   send buffer before it takes the last byte. Here the byte does not wait:
@@ -1584,10 +1600,6 @@ still follow 7.0 and are moving to master
     `/top/d`) searches the directories above the descriptor's for both, so
     the first may be `EACCES` where Linux searches from the descriptor's
     directory alone; the second is searched from the root, as on Linux.
-  - A pidfd's link in `/proc/self/fd` opened with `O_PATH` gives a pidfd
-    like any other, which the pidfd calls (`pidfd_send_signal`, `waitid`'s
-    `P_PIDFD` and the like) take, where Linux gives a descriptor of the
-    path alone, which they refuse (`EBADF`).
   - A fault of a `memfd_secret` page takes the faulting process's
     `RLIMIT_MEMLOCK` as of its last system call (its creator's before
     one), and the pages count only `memfd_secret` files and `io_uring`'s
@@ -1702,8 +1714,9 @@ still follow 7.0 and are moving to master
     Linux records only when `core_pattern` pipes the core to a program or a
     socket, not for the file `core` written here, and a thread's pidfd does
     not get its process's, as later kernels give it (3209535cd39e).
-    `clone3` refuses `CLONE_PIDFD_AUTOKILL` of later kernels (`EINVAL`, as
-    Linux 7.0 does; c8134b5f13ae).
+    `clone` and `clone3` do not support `CLONE_PIDFD` (`EINVAL`), so
+    `CLONE_PIDFD_AUTOKILL` of Linux master (a2900f5aa4e7), which needs it,
+    is `EINVAL` too.
   - System V IPC's `IPCMNI` is always 32768, as without the
     `ipcmni_extend` boot option.
   - The POSIX message queues' filesystem cannot be mounted anywhere else:
@@ -1960,6 +1973,10 @@ still follow 7.0 and are moving to master
   others tell only of a type `mount_setattr` gives (7.0.0-1018-aws). A
   differential test compares them on the latest kernel, and may match on the
   runners' kernels too ([The latest kernel](../design/quality#the-latest-kernel)).
+- **`clone3`'s new flags, where Linux 7.0 differs**: the CI runners'
+  Linux 7.0 refuses `CLONE_AUTOREAP` and `CLONE_NNP` (`EINVAL`), which
+  Linux master has (a2900f5aa4e7). A differential test compares them on the
+  latest kernel alone ([The latest kernel](../design/quality#the-latest-kernel)).
 - **Empty mount namespaces, where Linux 7.0 differs**: the CI runners'
   Linux 7.0 has no `UNSHARE_EMPTY_MNTNS` (`EINVAL`) or `CLONE_EMPTY_MNTNS`
   (`EINVAL`), which Linux master has (9d4e752a24f7), and refuses

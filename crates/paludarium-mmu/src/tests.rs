@@ -326,7 +326,7 @@ fn page_state_tells_untouched_read_and_written_pages_apart() {
         2 * PAGE_SIZE,
         Prot::READ_WRITE,
         MappingKind::Anonymous,
-        Backing::SharedAnonymous,
+        Backing::SharedAnonymous(SharedWrites::Allowed),
     )
     .unwrap();
     m.write(GuestAddr(0x20000), &[1]).unwrap();
@@ -2454,6 +2454,9 @@ impl PageSource for Tmpfs {
             Err(Errno(28))
         }
     }
+    fn release(&self, offset: u64, _len: u64) {
+        self.held.lock().unwrap().remove(&(offset / PAGE_SIZE));
+    }
 }
 
 #[test]
@@ -2506,6 +2509,102 @@ fn a_fill_of_a_shmem_page_its_file_has_no_room_for_is_enomem() {
         Err(Errno::ENOMEM)
     );
     assert_eq!(file.held(), [0]);
+}
+
+#[test]
+fn a_fill_over_a_guard_of_a_full_shmem_file_is_enomem_and_one_cached_is_eexist() {
+    let m = AddressSpace::new();
+    let len = 3 * PAGE_SIZE;
+    // The file has room for one page, which the first fill takes.
+    let file = Tmpfs::new(len, 1, true);
+    let pages = SharedPages::new().with_source(file.clone());
+    let at = m
+        .map_shared(None, len, Prot::READ_WRITE, MappingKind::File)
+        .unwrap();
+    m.share_pages(at, len, &pages, 0, SharedWrites::Allowed)
+        .unwrap();
+    let view = m.view();
+    let end = at.0 + len;
+    view.userfault_register(at.0, end, 7, Userfault::MISSING)
+        .unwrap();
+    assert_eq!(
+        view.userfault_fill(at.0, end, at.0, Some(b"a"), false),
+        Ok(())
+    );
+    let guarded = at.0 + PAGE_SIZE;
+    m.guard(GuestAddr(guarded), guarded + PAGE_SIZE, true)
+        .unwrap();
+    // Linux charges the page to the mount before it looks at the entry
+    // (`shmem_mfill_filemap_add`, then `mfill_atomic_install_pte`): the
+    // guard is not reached.
+    for bytes in [Some(&b"b"[..]), None] {
+        assert_eq!(
+            view.userfault_fill(at.0, end, guarded, bytes, false),
+            Err(Errno::ENOMEM)
+        );
+    }
+    // A page the file's page cache has is `EEXIST` before the charge
+    // (`shmem_add_to_page_cache`), as in master; Linux 7.0 charged first.
+    assert_eq!(
+        view.userfault_fill(at.0, end, at.0, Some(b"c"), false),
+        Err(Errno::EEXIST)
+    );
+    assert_eq!(file.held(), [0]);
+    // With room, the guard is `EEXIST`, and the page charged for it is
+    // given back (`shmem_mfill_filemap_remove`).
+    let file = Tmpfs::new(len, 2, true);
+    let pages = SharedPages::new().with_source(file.clone());
+    let at = m
+        .map_shared(None, len, Prot::READ_WRITE, MappingKind::File)
+        .unwrap();
+    m.share_pages(at, len, &pages, 0, SharedWrites::Allowed)
+        .unwrap();
+    let view = m.view();
+    let end = at.0 + len;
+    view.userfault_register(at.0, end, 7, Userfault::MISSING)
+        .unwrap();
+    m.guard(GuestAddr(at.0), at.0 + PAGE_SIZE, true).unwrap();
+    for bytes in [Some(&b"b"[..]), None] {
+        assert_eq!(
+            view.userfault_fill(at.0, end, at.0, bytes, false),
+            Err(Errno::EEXIST)
+        );
+    }
+    assert_eq!(file.held(), [] as [u64; 0]);
+}
+
+#[test]
+fn a_shmem_fill_without_memory_for_its_page_charges_nothing_to_the_file() {
+    // Memory for one page, which the first fill takes.
+    let meter = Arc::new(MemoryMeter::new(PAGE_SIZE));
+    let m = AddressSpace::new().with_memory_meter(Arc::clone(&meter));
+    let len = 2 * PAGE_SIZE;
+    let file = Tmpfs::new(len, 2, true);
+    let pages = SharedPages::new().with_source(file.clone());
+    let at = m
+        .map_shared(None, len, Prot::READ_WRITE, MappingKind::File)
+        .unwrap();
+    m.share_pages(at, len, &pages, 0, SharedWrites::Allowed)
+        .unwrap();
+    let view = m.view();
+    let end = at.0 + len;
+    view.userfault_register(at.0, end, 7, Userfault::MISSING)
+        .unwrap();
+    assert_eq!(
+        view.userfault_fill(at.0, end, at.0, Some(b"a"), false),
+        Ok(())
+    );
+    // Linux allocates the folio before it adds the page to the file
+    // (`__mfill_atomic_pte`): the file keeps its hole, and the mount
+    // nothing for it.
+    let second = at.0 + PAGE_SIZE;
+    for bytes in [Some(&b"b"[..]), None] {
+        assert_eq!(
+            view.userfault_fill(at.0, end, second, bytes, false),
+            Err(Errno::ENOMEM)
+        );
+        assert_eq!(file.held(), [0]);
+    }
 }
 
 #[test]

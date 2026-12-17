@@ -60,6 +60,7 @@
 #include <fcntl.h>
 #include <poll.h>
 #include <pthread.h>
+#include <sched.h>
 #include <setjmp.h>
 #include <signal.h>
 #include <stdint.h>
@@ -68,6 +69,7 @@
 #include <string.h>
 #include <sys/ioctl.h>
 #include <sys/mman.h>
+#include <sys/mount.h>
 #include <sys/ptrace.h>
 #include <sys/resource.h>
 #include <sys/shm.h>
@@ -1260,6 +1262,38 @@ static int case_shmem(void) {
     printf("the file has: %c\n", byte);
     munmap(mapped, 2 * PAGE);
     close(tmpfs);
+
+    /* A full tmpfs mount: the page is charged to it before the entry is
+       looked at, so a guard is ENOMEM as a hole is; with room, the guard is
+       EEXIST and the page charged for it is given back. A page the page
+       cache has is left out: EEXIST in Linux master, which looks there
+       first, ENOMEM in 7.0; a unit test has it. */
+    char dir[] = "/tmp/uffd-full-XXXXXX";
+    if (unshare(CLONE_NEWNS) || mount(NULL, "/", NULL, MS_REC | MS_PRIVATE, NULL) || !mkdtemp(dir) ||
+        mount("none", dir, "tmpfs", 0, "size=4k,huge=never")) {
+        printf("full mount: errno %d\n", errno);
+        return 5;
+    }
+    char full_path[64];
+    snprintf(full_path, sizeof full_path, "%s/full", dir);
+    int full = open(full_path, O_RDWR | O_CREAT, 0600);
+    printf("fill the mount: %zd\n", pwrite(full, "a", 1, 0));
+    ftruncate(full, 3 * PAGE);
+    char *filled = mmap(NULL, 3 * PAGE, PROT_READ | PROT_WRITE, MAP_SHARED, full, 0);
+    printf("register full: %s\n", err(reg(fd, filled, 3 * PAGE, UFFDIO_REGISTER_MODE_MISSING, NULL)));
+    printf("guard: %s\n", err(madvise(filled + PAGE, PAGE, MADV_GUARD_INSTALL)));
+    printf("full, copy over the guard: %s\n", err(copy(fd, filled + PAGE, src, PAGE, 0, NULL)));
+    printf("full, zeropage over the guard: %s\n", err(zeropage(fd, filled + PAGE, PAGE, 0, NULL)));
+    printf("full, copy a hole: %s\n", err(copy(fd, filled + 2 * PAGE, src, PAGE, 0, NULL)));
+    printf("punch: %s\n", err(fallocate(full, FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE, 0, PAGE)));
+    printf("room, copy over the guard: %s\n", err(copy(fd, filled + PAGE, src, PAGE, 0, NULL)));
+    printf("room, zeropage over the guard: %s\n", err(zeropage(fd, filled + PAGE, PAGE, 0, NULL)));
+    fstat(full, &st);
+    printf("blocks: %lld\n", (long long)st.st_blocks);
+    munmap(filled, 3 * PAGE);
+    close(full);
+    umount2(dir, MNT_DETACH);
+    rmdir(dir);
     close(fd);
     return 0;
 }

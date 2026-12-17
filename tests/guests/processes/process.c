@@ -24618,6 +24618,45 @@ static int unix_thread_pidfds_case(void) {
     return 0;
 }
 
+/* A socket that passes pidfds looks at the room left for SCM_PIDFD before
+   at the message's sender, as scm_pidfd_recv: messages sent while neither
+   end passed credentials carry none, yet one read with less room than an
+   SCM_PIDFD message takes is MSG_CTRUNC; one read with enough has none. A
+   message sent after carries one, cut alike. */
+static int unix_pidfd_no_room_case(void) {
+    int pair[2], on = 1;
+    if (socketpair(AF_UNIX, SOCK_DGRAM, 0, pair)) return 200;
+    if (send(pair[0], "a", 1, 0) != 1 || send(pair[0], "b", 1, 0) != 1) return 201;
+    if (setsockopt(pair[1], SOL_SOCKET, SO_PASSPIDFD, &on, sizeof on)) return 202;
+    if (send(pair[0], "c", 1, 0) != 1 || send(pair[0], "d", 1, 0) != 1) return 203;
+    const size_t rooms[] = {CMSG_LEN(sizeof(int)) - 1, CMSG_SPACE(sizeof(int)),
+                            CMSG_LEN(sizeof(int)) - 1, CMSG_SPACE(sizeof(int))};
+    for (int i = 0; i < 4; i++) {
+        char data[4] = {0};
+        union { struct cmsghdr align; char bytes[64]; } control;
+        struct iovec iov = {data, sizeof data - 1};
+        struct msghdr m = {.msg_iov = &iov, .msg_iovlen = 1, .msg_control = control.bytes,
+                           .msg_controllen = rooms[i]};
+        long got = recvmsg(pair[1], &m, MSG_DONTWAIT);
+        printf("room=%zu got=%ld data=%s flags=%#x controllen=%zu", rooms[i], got, data,
+               (unsigned)m.msg_flags, (size_t)m.msg_controllen);
+        for (struct cmsghdr *c = CMSG_FIRSTHDR(&m); c; c = CMSG_NXTHDR(&m, c)) {
+            printf(" type=%d", c->cmsg_type);
+            if (c->cmsg_type == SCM_PIDFD) {
+                int pidfd;
+                memcpy(&pidfd, CMSG_DATA(c), sizeof pidfd);
+                printf(",%s", pidfd >= 0 ? "pidfd" : "error");
+                if (pidfd >= 0) close(pidfd);
+            }
+        }
+        printf("\n");
+    }
+    close(pair[0]);
+    close(pair[1]);
+    fflush(stdout);
+    return 0;
+}
+
 /* What is sent to a connection its listener has not accepted yet carries
    the sender's credentials though neither end passes them: the receiver has
    no socket yet to ask for them. A child sends and is reaped, this process
@@ -25334,6 +25373,25 @@ static int gn_map(const char *path, int flags, int prot) {
     close(fd);
     return r;
 }
+/* Whether smaps shows `flag` among the VmFlags of the mapping at `at`. */
+static int gn_flag(void *at, const char *flag) {
+    char start[32], line[512], want[8];
+    snprintf(start, sizeof start, "%lx-", (unsigned long)at);
+    snprintf(want, sizeof want, " %s", flag);
+    FILE *smaps = fopen("/proc/self/smaps", "r");
+    if (!smaps) return -1;
+    int in = 0, found = -1;
+    while (fgets(line, sizeof line, smaps)) {
+        if (!strncmp(line, start, strlen(start))) in = 1;
+        else if (in && !strncmp(line, "VmFlags:", 8)) {
+            line[strcspn(line, "\n")] = ' ';
+            found = strstr(line, want) && strstr(line, want)[strlen(want)] == ' ';
+            break;
+        }
+    }
+    fclose(smaps);
+    return found;
+}
 static int generated_noexec_case(void) {
     printf("proc exec=%d shared=%d read=%d\n", gn_map("/proc/self/status", MAP_PRIVATE, PROT_READ | PROT_EXEC),
            gn_map("/proc/self/status", MAP_SHARED, PROT_READ | PROT_EXEC),
@@ -25349,6 +25407,20 @@ static int generated_noexec_case(void) {
     int r = m == MAP_FAILED ? -1 : mprotect(m, 4096, PROT_READ | PROT_EXEC) ? -errno : 0;
     printf("dev mprotect agrees=%d\n", r == (dev_noexec ? -EACCES : 0));
     if (m != MAP_FAILED) munmap(m, 4096);
+    close(zero);
+    /* Shared, of /dev/zero open only for reading: do_mmap clears
+       VM_SHARED and VM_MAYWRITE, so nothing makes it writable. What it
+       shows is left out: Linux 7.0 maps anonymous memory there and master
+       shmem (d3ed3a4095), with another Rss and name in smaps. */
+    zero = open("/dev/zero", O_RDONLY);
+    m = mmap(NULL, 4096, PROT_READ, MAP_SHARED, zero, 0);
+    if (m == MAP_FAILED) return 90;
+    int sh = gn_flag(m, "sh"), mw = gn_flag(m, "mw"), ms = gn_flag(m, "ms");
+    int writable = mprotect(m, 4096, PROT_READ | PROT_WRITE) ? -errno : 0;
+    int removed = madvise(m, 4096, MADV_REMOVE) ? -errno : 0;
+    printf("dev shared read-only sh=%d mw=%d ms=%d mprotect=%d remove=%d\n", sh, mw, ms, writable,
+           removed);
+    munmap(m, 4096);
     close(zero);
     char file[] = "/tmp/paludarium-noexec-XXXXXX";
     int fd = mkstemp(file);
@@ -51469,6 +51541,7 @@ int main(int argc, char **argv) {
         return 0;
     }
     if (!strcmp(mode, "unix-embryo-credentials")) return unix_embryo_credentials_case();
+    if (!strcmp(mode, "unix-pidfd-no-room")) return unix_pidfd_no_room_case();
     if (!strcmp(mode, "unix-pidfd-reaped")) return unix_pidfd_reaped_case();
     if (!strcmp(mode, "unix-pidfd-thread")) return unix_pidfd_thread_case();
     if (!strcmp(mode, "unix-thread-pidfds")) return unix_thread_pidfds_case();
@@ -54021,6 +54094,47 @@ int main(int argc, char **argv) {
         result("realtime-read", read(fd, &ticks, 8));
         result("ticks", ticks);
         close(fd);
+        return 0;
+    }
+    if (!strcmp(mode, "clone3-latest")) {
+        /* Linux master's CLONE_AUTOREAP, CLONE_NNP and CLONE_PIDFD_AUTOKILL. */
+        const unsigned long long autoreap = 1ULL << 34, nnp = 1ULL << 35, autokill = 1ULL << 36;
+        result("autoreap-signal", clone3_error((struct clone3_args){autoreap, 0, 0, 0, SIGCHLD, 0, 0, 0}));
+        result("autoreap-parent", clone3_error((struct clone3_args){autoreap | CLONE_PARENT, 0, 0, 0, 0, 0, 0, 0}));
+        result("autoreap-thread", clone3_error((struct clone3_args){autoreap | 0x10900, 0, 0, 0, 0, 0, 0, 0}));
+        result("nnp-thread", clone3_error((struct clone3_args){nnp | 0x10900, 0, 0, 0, 0, 0, 0, 0}));
+        result("autokill-no-pidfd", clone3_error((struct clone3_args){autokill | autoreap, 0, 0, 0, 0, 0, 0, 0}));
+        /* Reaped as it exits, with no SIGCHLD: a wait blocks until then, and
+           then finds no child. Its own CLONE_PARENT is refused. */
+        sigset_t chld, pending;
+        sigemptyset(&chld);
+        sigaddset(&chld, SIGCHLD);
+        sigprocmask(SIG_BLOCK, &chld, NULL);
+        struct clone3_args args = {autoreap, 0, 0, 0, 0, 0, 0, 0};
+        fflush(stdout);
+        long pid = clone3(&args, sizeof args);
+        if (pid == 0) {
+            errno = 0;
+            long r = syscall(SYS_clone, CLONE_PARENT, 0, 0, 0, 0);
+            if (r == 0) _exit(0);
+            printf("autoreap-sibling=%d\n", r < 0 ? errno : 0);
+            fflush(stdout);
+            usleep(20000);
+            _exit(5);
+        }
+        int status = 0;
+        errno = 0;
+        long waited = waitpid(pid, &status, 0);
+        printf("autoreap-wait=%ld errno=%d\n", waited == pid ? 0 : waited, errno);
+        sigpending(&pending);
+        result("autoreap-sigchld", sigismember(&pending, SIGCHLD));
+        sigprocmask(SIG_UNBLOCK, &chld, NULL);
+        /* no_new_privs in the child alone. */
+        struct clone3_args private = {nnp, 0, 0, 0, SIGCHLD, 0, 0, 0};
+        pid = clone3(&private, sizeof private);
+        if (pid == 0) _exit(prctl(PR_GET_NO_NEW_PRIVS, 0, 0, 0, 0));
+        result("nnp-child", reaped(pid));
+        result("nnp-parent", prctl(PR_GET_NO_NEW_PRIVS, 0, 0, 0, 0));
         return 0;
     }
     if (!strcmp(mode, "clone3")) {

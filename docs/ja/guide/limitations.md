@@ -117,6 +117,12 @@ paludarium は、まだ若いプロジェクトです。次のことは、今は
   ここと master では不正なディスクリプタの `EBADF` が先です）。また、そうした `preadv` と
   `pwritev` を `/proc/<pid>/io` で数えません。差分テストはこれを比べず、単体テストで
   確かめています。
+- **読み込み専用で開いた `/dev/zero` の共有マッピング**：Linux master（d3ed3a40951c から）と
+  同じく shmem のメモリーなので、読むとページが入り（`Rss` が 4 kB）、`maps` での名前は
+  `/dev/zero (deleted)` です。CI のランナーの Linux 7.0 は匿名メモリーを割り当て、読んでも
+  ゼロページが見えるだけで（`Rss` は 0）、名前は `/dev/zero` です。差分テストが比べるのは、
+  書き込めるようにはならないという両方に共通するところだけで、残りは単体テストで確かめて
+  います。
 - **シグナル、`mq_notify`、`socketpair` で Linux 7.0 と違うところ**：どれも Linux の master に
   従い、7.0 と違うところは単体テストだけで確かめています。別のユーザー名前空間のプロセスへの
   `kill` は、送り手の `uid_map` を書く前でも、`si_uid` に送り手の本当のユーザー ID を見せます
@@ -129,6 +135,14 @@ paludarium は、まだ若いプロジェクトです。次のことは、今は
   （f9e450420da2 から）と同じく、どのファイルにも入ります。CI のランナーの Linux 7.0 では
   fs-verity のあるファイルシステムだけです。差分テストは `stx_attributes` だけを比べ、
   マスクは単体テストで確かめています。ここに fs-verity のファイルはありません。
+- **満杯の tmpfs で、ファイルにあるページへの `userfaultfd` の詰め込み**：
+  マウントが満杯の shmem のファイルを共有で張ったマッピングに `UFFDIO_COPY` や
+  `UFFDIO_ZEROPAGE` をすると、ファイルのページキャッシュに既にあるページは、Linux の master と
+  同じく `EEXIST` になります。master は、ページをマウントに数える前にページキャッシュを
+  見るためです。CI の Linux 7.0 は先に数えるので `ENOMEM` です。master の順はソース
+  （`__mfill_atomic_pte`、`shmem_mfill_filemap_add`）を読んで決めたもので、master のカーネルでは
+  動かしていません。差分テストで比べるのは、どちらも `ENOMEM` になる guard と穴だけで、
+  ファイルにあるページは単体テストで確かめています。
 - **pidfd で Linux 7.0 と違うところ**：どれも Linux の master に従い、7.0 と違うところは
   単体テストだけで確かめています。`PIDFD_GET_INFO` は master の 88 バイトの構造体を埋めます。
   `coredump_code` が `supported_mask` の前にあります（701f7f4fbabb。7.0 の構造体は 80 バイトで、
@@ -1252,9 +1266,6 @@ paludarium は、まだ若いプロジェクトです。次のことは、今は
     `link("/proc/self/fd/3/name", "/top/d/name")`）は、両方でディスクリプタのディレクトリ
     より上も検索するので、1 つ目が `EACCES` になることがあります。Linux はディスクリプタの
     ディレクトリから先だけを検索します。2 つ目は Linux と同じくルートから検索します。
-  - `/proc/self/fd` の pidfd のリンクを `O_PATH` で開くと、ふつうの pidfd になり、
-    pidfd の呼び出し（`pidfd_send_signal` や `waitid` の `P_PIDFD` など）がそれを
-    受け付けます。Linux ではパスだけのディスクリプタになり、それらは `EBADF` で断ります。
   - `memfd_secret` のページのフォールトは、フォールトしたプロセスの最後のシステムコールの
     ときの `RLIMIT_MEMLOCK` で決めます（システムコールの前は、作ったプロセスのものです）。
     数えるのは `memfd_secret` のファイルのページと `io_uring` の登録したバッファー、バッファーのリング、領域だけです。
@@ -1348,8 +1359,9 @@ paludarium は、まだ若いプロジェクトです。次のことは、今は
     （`PIDFD_COREDUMPED`、`coredump_signal`、`coredump_code`）を返しません。Linux がそれを記録するのは
     `core_pattern` がコアをプログラムかソケットに渡すときだけで、ここで書くファイル `core`
     では記録しません。後のカーネルがスレッドの pidfd にもプロセスのコアダンプの情報を返す
-    変更（3209535cd39e）もありません。`clone3` は後のカーネルの `CLONE_PIDFD_AUTOKILL` を
-    Linux 7.0 と同じく断ります（`EINVAL`。c8134b5f13ae）。
+    変更（3209535cd39e）もありません。`clone` と `clone3` は `CLONE_PIDFD` に
+    対応していません（`EINVAL`）。そのため、それが要る Linux master の
+    `CLONE_PIDFD_AUTOKILL`（a2900f5aa4e7）も `EINVAL` です。
   - System V IPC の `IPCMNI` は、起動オプション `ipcmni_extend` がないときと同じく、
     いつも 32768 です。
   - POSIX メッセージキューのファイルシステムは、ほかの場所にはマウントできません。
@@ -1564,6 +1576,10 @@ paludarium は、まだ若いプロジェクトです。次のことは、今は
   （7.0.0-1021-aws）と、`mount_setattr` による伝播の変化だけを知らせるもの（7.0.0-1018-aws）が
   あります。差分テストは最新のカーネルでこれを比べ、ランナーのカーネルでは一致しても
   かまいません（[最新のカーネル](../design/quality#the-latest-kernel)）。
+- **`clone3` の新しいフラグの、Linux 7.0 と違うところ**：CI のランナーの Linux 7.0 は、
+  Linux master にある `CLONE_AUTOREAP` と `CLONE_NNP`（a2900f5aa4e7）を断ります
+  （`EINVAL`）。差分テストは、最新のカーネルでだけこれを比べます
+  （[最新のカーネル](../design/quality#the-latest-kernel)）。
 - **空のマウント名前空間の、Linux 7.0 と違うところ**：CI のランナーの Linux 7.0 には、
   Linux master にある `UNSHARE_EMPTY_MNTNS` と `CLONE_EMPTY_MNTNS`（9d4e752a24f7）が
   なく（どちらも `EINVAL`）、名前空間のルートの上にあるマウントの下への

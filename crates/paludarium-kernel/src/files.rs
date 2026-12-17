@@ -11845,6 +11845,9 @@ pub(crate) fn exec_program(
 /// for, found as [`exec_program`] finds a program. A file no path names is
 /// not run as one (`ENOENT`).
 pub(crate) fn exec_interpreter(c: &Context<'_>, name: &[u8]) -> Result<Vec<u8>, Errno> {
+    // Before the file is looked for, as for a program: a link it may not
+    // follow is refused wherever that leads.
+    crate::permissions::may_follow_links(c.files, &c.process.credentials, AT_FDCWD, name, true)?;
     match exec_program(c, AT_FDCWD, name, 0)? {
         Program::Path(path) => Ok(path),
         Program::File { .. } => Err(Errno::ENOENT),

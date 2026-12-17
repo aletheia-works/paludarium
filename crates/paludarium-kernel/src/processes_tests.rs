@@ -2259,6 +2259,25 @@ mod exec {
         assert_eq!(run(&mut k, &mut t, &m, b"/fd"), fail(2));
         assert_eq!(run(&mut k, &mut t, &m, b"/proc/self/fd/90"), 0);
     }
+    /// A link that `fs.protected_symlinks` refuses is refused even where it
+    /// leads to no file.
+    #[test]
+    fn an_interpreters_protected_link_is_refused_before_it_is_followed() {
+        let (mut k, mut t, m) = with_scripts(&[("/s", b"#!/sticky/link\n")]);
+        let fs = k.files.fs();
+        fs.mkdir(b"/sticky", 0o755).unwrap();
+        fs.set_mode(b"/sticky", 0o1777).unwrap();
+        fs.symlink(b"/proc/self/fd/91", b"/sticky/link").unwrap();
+        fs.set_owner(b"/sticky/link", false, Some(1000), None)
+            .unwrap();
+        for (protected, error) in [(0, 2), (1, 13)] {
+            k.files
+                .protected_symlinks
+                .store(protected, std::sync::atomic::Ordering::Relaxed);
+            let got = run(&mut k, &mut t, &m, b"/s");
+            assert_eq!(got, Errno(error).to_syscall_return(), "{protected}");
+        }
+    }
     #[test]
     fn the_interpreters_set_id_bits_count_not_the_scripts() {
         let (mut k, mut t, m) = with_scripts(&[("/s", b"#!/child\n")]);

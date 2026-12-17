@@ -796,6 +796,7 @@ mod process {
         );
     }
     const EXITS: crate::processes::WaitFor = crate::processes::WaitFor {
+        signals: crate::processes::ExitSignals::Sigchld,
         keep: false,
         exits: true,
         stops: false,
@@ -920,6 +921,108 @@ mod process {
             syscall(&mut k, &mut t, &m, 61, [pid, 0, 0x4000_0000, 0, 0, 0]),
             pid
         );
+    }
+    /// What `wait4` gives with `WNOHANG` and no flag, `__WCLONE`, `__WALL`
+    /// and both, for `which`. No wait of these tests may sleep: one that did
+    /// would hang where it has to fail.
+    fn looks(k: &mut Kernel, t: &mut Thread, m: &AddressSpace, which: u64) -> [u64; 4] {
+        [0, 0x8000_0000, 0x4000_0000, 0xc000_0000]
+            .map(|kind| syscall(k, t, m, 61, [which, 0, 1 | kind, 0, 0, 0]))
+    }
+    #[test]
+    fn a_wait_takes_a_child_by_its_exit_signal() {
+        let none = Errno(10).to_syscall_return();
+        let (mut k, mut t, m) = setup();
+        // SIGCHLD, no signal and SIGUSR1.
+        for (number, live) in [
+            (17, [0, none, 0, 0]),
+            (0, [none, 0, 0, 0]),
+            (10, [none, 0, 0, 0]),
+        ] {
+            let pid = syscall(&mut k, &mut t, &m, 56, [number, 0, 0, 0, 0, 0]);
+            let (mut c, mut ct) = k.take_child().unwrap();
+            let cm = c.take_spawn_memory().unwrap();
+            assert_eq!(looks(&mut k, &mut t, &m, pid), live, "signal {number}");
+            assert_eq!(looks(&mut k, &mut t, &m, u64::MAX), live, "signal {number}");
+            // The caller's group.
+            assert_eq!(looks(&mut k, &mut t, &m, 0), live, "signal {number}");
+            finish(&mut c, &mut ct, &cm, ExitStatus::Exited(3));
+            // waitid(P_PID, pid, 0, WNOHANG | WEXITED | WNOWAIT | kind).
+            for (i, kind) in [0, 0x8000_0000, 0x4000_0000, 0xc000_0000]
+                .iter()
+                .enumerate()
+            {
+                assert_eq!(
+                    syscall(
+                        &mut k,
+                        &mut t,
+                        &m,
+                        247,
+                        [1, pid, 0, 0x0100_0005 | kind, 0, 0]
+                    ),
+                    live[i],
+                    "signal {number}, flags {kind:#x}"
+                );
+            }
+            let (wrong, right) = if number == 17 {
+                (1 << 31, 0)
+            } else {
+                (0, 1 << 31)
+            };
+            assert_eq!(
+                syscall(&mut k, &mut t, &m, 61, [pid, 0, 1 | wrong, 0, 0, 0]),
+                none
+            );
+            assert_eq!(
+                syscall(&mut k, &mut t, &m, 61, [pid, 0, 1 | right, 0, 0, 0]),
+                pid
+            );
+        }
+    }
+    #[test]
+    fn a_child_sends_sigchld_once_it_runs_a_program_or_is_adopted() {
+        let none = Errno(10).to_syscall_return();
+        let (mut k, mut t, m) = setup();
+        let pid = syscall(&mut k, &mut t, &m, 56, [0; 6]);
+        let (mut c, mut ct) = k.take_child().unwrap();
+        let cm = c.take_spawn_memory().unwrap();
+        assert_eq!(looks(&mut k, &mut t, &m, pid), [none, 0, 0, 0]);
+        c.processes.exec_renumber(ct.tid, ct.tid);
+        assert_eq!(looks(&mut k, &mut t, &m, pid), [0, none, 0, 0]);
+        // A grandchild that sends none, which the first process adopts.
+        let orphan = syscall(&mut c, &mut ct, &cm, 56, [0; 6]);
+        let (mut g, mut gt) = c.take_child().unwrap();
+        let gm = g.take_spawn_memory().unwrap();
+        assert_eq!(looks(&mut c, &mut ct, &cm, orphan), [none, 0, 0, 0]);
+        finish(&mut c, &mut ct, &cm, ExitStatus::Exited(0));
+        assert_eq!(looks(&mut k, &mut t, &m, orphan), [0, none, 0, 0]);
+        finish(&mut g, &mut gt, &gm, ExitStatus::Exited(0));
+        assert_eq!(
+            syscall(&mut k, &mut t, &m, 61, [orphan, 0, 1, 0, 0, 0]),
+            orphan
+        );
+    }
+    #[test]
+    fn a_wait_takes_a_traced_child_whatever_its_exit_signal_and_no_thread_of_one() {
+        let none = Errno(10).to_syscall_return();
+        let (mut k, mut t, m) = setup();
+        let pid = syscall(&mut k, &mut t, &m, 56, [0; 6]);
+        let (mut c, mut ct) = k.take_child().unwrap();
+        let cm = c.take_spawn_memory().unwrap();
+        // CLONE_VM | FS | FILES | SIGHAND | THREAD.
+        let tid = syscall(&mut c, &mut ct, &cm, 56, [0x10f00, 0, 0, 0, 0, 0]);
+        let (mut other, mut ot) = c.take_child().unwrap();
+        assert_eq!(looks(&mut k, &mut t, &m, tid), [none; 4]);
+        // PTRACE_SEIZE.
+        assert_eq!(
+            syscall(&mut k, &mut t, &m, 101, [0x4206, pid, 0, 0, 0, 0]),
+            0
+        );
+        assert_eq!(looks(&mut k, &mut t, &m, pid), [0; 4]);
+        assert_eq!(looks(&mut k, &mut t, &m, tid), [none; 4]);
+        other.finish_thread(&mut ot, &cm);
+        finish(&mut c, &mut ct, &cm, ExitStatus::Exited(5));
+        assert_eq!(syscall(&mut k, &mut t, &m, 61, [pid, 0, 1, 0, 0, 0]), pid);
     }
     #[test]
     fn clone3_with_clone_newtime_keeps_the_exit_signal() {

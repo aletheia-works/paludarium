@@ -8936,6 +8936,12 @@ kernel.
   can be waited for only once that thread has ended and its children are
   the first live thread's.
 
+- A wait takes the children whose exit sends `SIGCHLD`, with `__WCLONE` only
+  those for which `clone` named another signal or none, and with `__WALL`
+  both; a child the waiter traces is taken either way, and no wait takes a
+  thread that does not lead its process unless it traces it (`ECHILD`). A
+  child's exit signal becomes `SIGCHLD` as it runs a program.
+
 - `waitid` follows Linux's checks and copy-out: its siginfo fields are zero
   when no child is reported, even on an error, and an exited child cannot be
   waited for without `WEXITED` or `WCONTINUED` (`ECHILD`). A stop and a

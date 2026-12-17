@@ -1753,6 +1753,7 @@ mod linux {
         vfork_exit => ("vfork-exit", "process"),
         vfork_state => ("vfork-state", "process"),
         wait_any => ("wait-any", "process"),
+        wait_clone => ("wait-clone", "wait-clone"),
         wait_fault => ("wait-fault", "process"),
         wait_interrupt => ("wait-interrupt", "process"),
         wait_restart => ("wait-restart", "process"),

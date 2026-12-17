@@ -1442,12 +1442,14 @@ impl Processes {
     }
     /// As thread `tid` runs a new program as process `pid`'s leader, it
     /// keeps its own parent-death signal and the children it made, as the
-    /// task does in Linux, under its new number.
+    /// task does in Linux, under its new number. The process's exit sends
+    /// SIGCHLD from now on, whatever clone asked for.
     pub(crate) fn exec_renumber(&self, pid: u32, tid: u32) {
         let mut entries = self.entries.lock().unwrap_or_else(PoisonError::into_inner);
         if let Some(entry) = entries.get_mut(&pid) {
             let own = entry.death_signals.remove(&tid);
             entry.death_signals = own.map(|number| (pid, number)).into_iter().collect();
+            entry.exit_signal = signals::SIGCHLD;
         }
         for child in entries.values_mut() {
             if child.parent == pid && child.maker == tid {
@@ -2150,6 +2152,8 @@ impl Processes {
     /// (`while_each_thread`), or with `only_thread` (`__WNOTHREAD`) those of
     /// `tid` alone; a child whose maker has ended is the first live
     /// thread's, as in [`Self::children_of_thread`]. With `keep` (WNOWAIT) nothing is consumed.
+    /// `wait.signals` narrows the children to those whose exit sends such a
+    /// signal, but for one the waiter traces.
     /// `ECHILD` when no child can be waited for: as in `do_wait`, an exited
     /// child counts only with WEXITED or WCONTINUED. The child is given as
     /// the waiter's PID namespace `space` numbers it.
@@ -2178,6 +2182,9 @@ impl Processes {
                     Wanted::Pid(wanted) => pid == wanted,
                     Wanted::Pgid(pgid) => entry.pgid == pgid,
                 }
+                // One the waiter traces is taken whatever its exit sends.
+                && (wait.signals.take(entry.exit_signal)
+                    || self.traces.tracer_of(pid) == Some(parent))
         };
         if !entries.iter().any(|(&pid, entry)| {
             matching(pid, entry) && (entry.status.is_none() || wait.exits || wait.continues)
@@ -3128,10 +3135,40 @@ impl Processes {
 /// What a wait reports, and whether it consumes it (see [`Processes::reap`]).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct WaitFor {
+    pub signals: ExitSignals,
     pub keep: bool,
     pub exits: bool,
     pub stops: bool,
     pub continues: bool,
+}
+/// The children a wait takes by the signal their exit sends.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum ExitSignals {
+    #[default]
+    Sigchld,
+    /// `__WCLONE`: any but `SIGCHLD`, or none.
+    Others,
+    /// `__WALL`, which `__WCLONE` with it does not narrow.
+    Every,
+}
+impl ExitSignals {
+    /// What a wait's `options` ask for.
+    fn of(options: u64) -> Self {
+        if options & WALL != 0 {
+            Self::Every
+        } else if options & WCLONE != 0 {
+            Self::Others
+        } else {
+            Self::Sigchld
+        }
+    }
+    fn take(self, number: i32) -> bool {
+        match self {
+            Self::Sigchld => number == signals::SIGCHLD,
+            Self::Others => number != signals::SIGCHLD,
+            Self::Every => true,
+        }
+    }
 }
 /// A child's event a wait reports.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -3161,6 +3198,8 @@ const WEXITED: u64 = 4;
 const WNOWAIT: u64 = 0x0100_0000;
 /// `__WNOTHREAD`: only what the calling thread traces.
 const WNOTHREAD: u64 = 0x2000_0000;
+const WALL: u64 = 0x4000_0000;
+const WCLONE: u64 = 0x8000_0000;
 const PIDFD_NONBLOCK: u64 = 0x800;
 const PIDFD_THREAD: u64 = 0x80;
 /// `O_CLOEXEC`, which a pidfd from `open_by_handle_at` keeps in its flags.
@@ -3227,8 +3266,7 @@ impl Waitid {
         space: Arc<Namespace>,
         (which, id, options): (i32, i32, u32),
     ) -> Result<Self, Errno> {
-        const KNOWN: u64 =
-            WNOHANG | 2 | WEXITED | 8 | WNOWAIT | 0x2000_0000 | 0x4000_0000 | 0x8000_0000;
+        const KNOWN: u64 = WNOHANG | 2 | WEXITED | 8 | WNOWAIT | WNOTHREAD | WALL | WCLONE;
         if u64::from(options) & !KNOWN != 0 || u64::from(options) & (2 | WEXITED | 8) == 0 {
             return Err(Errno::EINVAL);
         }
@@ -3280,6 +3318,7 @@ impl Waitid {
             &self.space,
             self.wanted,
             WaitFor {
+                signals: ExitSignals::of(options),
                 keep: keep || options & WNOWAIT != 0,
                 exits: options & WEXITED != 0,
                 stops: options & 2 != 0,
@@ -5068,7 +5107,9 @@ impl Kernel {
         space.task(number).unwrap_or(NOBODY)
     }
     fn wait4(&self, thread: &mut Thread, mem: &AddressSpace, a: [u64; 6]) -> Result<u64, Errno> {
-        if a[2] & !(1 | 2 | 8 | 0xe0000000) != 0 {
+        // An `int`, whose sign bit `__WCLONE` is.
+        let options = u64::from(a[2] as u32);
+        if options & !(WNOHANG | 2 | 8 | WNOTHREAD | WALL | WCLONE) != 0 {
             return Err(Errno::EINVAL);
         }
         // -1 is any child, 0 this process's group, below -1 that group, as
@@ -5082,15 +5123,16 @@ impl Kernel {
             pid => Wanted::Pid(Self::named(&space, pid as u32)),
         };
         let wait = WaitFor {
+            signals: ExitSignals::of(options),
             exits: true,
-            stops: a[2] & 2 != 0,
-            continues: a[2] & 8 != 0,
+            stops: options & 2 != 0,
+            continues: options & 8 != 0,
             ..WaitFor::default()
         };
         loop {
             let ticket = self.processes.changed().value();
             if let Some((pid, event, usage, _)) =
-                self.reap_any(thread, &space, wanted, wait, a[2] & WNOTHREAD != 0)?
+                self.reap_any(thread, &space, wanted, wait, options & WNOTHREAD != 0)?
             {
                 let raw = match event {
                     ChildEvent::Exited(ExitStatus::Exited(code)) => (code & 255) << 8,
@@ -5115,7 +5157,7 @@ impl Kernel {
                 }
                 return Ok(u64::from(pid));
             }
-            if a[2] & 1 != 0 {
+            if options & 1 != 0 {
                 return Ok(0);
             }
             self.child_wait(thread, ticket)?;

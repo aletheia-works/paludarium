@@ -751,6 +751,12 @@ still follow 7.0 and are moving to master
   where 7.0, which has neither, gives `ENOPROTOOPT`. These follow Linux
   master, so unit tests check them; the differential tests compare only
   `SO_PEERPIDFD` with a length of 4 or more.
+- **The length of `SO_INQ` on an AF_UNIX datagram or packet socket**:
+  Linux master (de1c489b57c1) looks at the length before the kind of
+  socket, so one other than 4 bytes is `EINVAL`; Linux 7.0, the CI
+  runners' kernel, refuses the option there with `ENOPROTOOPT` first. The
+  differential tests compare it only on the latest kernel's job
+  (`unix-inq-master`), not on 7.0, and unit tests check it.
 - **`SO_RIGHTS_NOTRUNC` of AF_UNIX sockets**: it follows Linux master
   (fd8756fa1487, de1c489b57c1); Linux 7.0, the CI runners' kernel, refuses
   it with `ENOPROTOOPT`. The differential tests compare it only on the

@@ -1010,10 +1010,17 @@ master の動作を確かめており、本物のカーネルとは比べてい�
   ディスクリプタがそこで切られなくなります。ここではディスクリプタを断るものがないので、
   どのメッセージも変わらず、値も持ちません。
 
+- `SO_INQ` は AF_UNIX のストリームだけのもので（ほかの種類では `ENOPROTOOPT`）、
+  ちょうど 4 バイトの `int` の 0 か 1 で受け付け（ほかは `EINVAL`）、読み出しはできません
+  （`ENOPROTOOPT`）。有効なら、読んだ、またはストリームの終わりを見つけた `recvmsg` は、
+  制御メッセージの最後に `SCM_INQ` を付けます。中身は読み残りのバイト数の `int` で、帯域外の
+  バイトも数えます。場所が足りなければほかのメッセージと同じく切られます。帯域外のバイトの
+  読み出しと、失敗した読み出しには付きません。
+
 - 待ち受けが受け付けたソケットは、クライアントが接続したときの待ち受けの
   `SO_PASSCRED`、`SO_PASSPIDFD`、`SO_PASSPIDFD_THREAD`、`SO_PASSSEC`、
-  `SO_PASSRIGHTS` を引き継ぎます。inet のソケットでは、Linux が AF_UNIX でしか
-  受け付けないので、この 5 つは設定も読み出しも `EOPNOTSUPP` です。
+  `SO_PASSRIGHTS` と `SO_INQ` を引き継ぎます。inet のソケットでは、Linux が AF_UNIX でしか
+  受け付けないので、`SO_INQ` を除く 5 つは設定も読み出しも `EOPNOTSUPP` です。
 
 - `SO_RCVTIMEO` と `SO_SNDTIMEO`（と `_NEW` の形）は、Linux と同じく、そのソケットでの
   `recv`、`read`、`send`、`write` が待つ時間を限ります。限りを過ぎると `EAGAIN`、または

@@ -1154,11 +1154,19 @@ kernel.
   cut off there; nothing refuses a descriptor here, so it changes no
   message and is not kept.
 
+- `SO_INQ` is an AF_UNIX stream's alone (`ENOPROTOOPT` on another kind),
+  an `int` of exactly 4 bytes, 0 or 1 (`EINVAL` otherwise), and cannot be
+  read (`ENOPROTOOPT`). On, each `recvmsg` that reads, or finds the end of
+  the stream, ends its control messages with `SCM_INQ`, an `int` of the
+  bytes left to read, the out-of-band byte included, cut as any message
+  with too little room; a read of the out-of-band byte, or one that fails,
+  has none.
+
 - A socket a listener accepts takes the listener's `SO_PASSCRED`,
-  `SO_PASSPIDFD`, `SO_PASSPIDFD_THREAD`, `SO_PASSSEC` and `SO_PASSRIGHTS`
-  as they were when the client connected. An inet socket refuses these
-  five options both ways with `EOPNOTSUPP`, as Linux takes them only on
-  AF_UNIX.
+  `SO_PASSPIDFD`, `SO_PASSPIDFD_THREAD`, `SO_PASSSEC` and `SO_PASSRIGHTS`,
+  and its `SO_INQ`, as they were when the client connected. An inet socket
+  refuses the first five options both ways with `EOPNOTSUPP`, as Linux
+  takes them only on AF_UNIX.
 
 - `SO_RCVTIMEO` and `SO_SNDTIMEO` (and their `_NEW` forms) limit how long a
   blocking `recv`, `read`, `send` or `write` on the socket waits, as on

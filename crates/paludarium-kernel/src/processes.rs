@@ -144,6 +144,9 @@ struct Entry {
     /// The signal its exit sends the parent (clone's CSIGNAL bits); only a
     /// SIGCHLD child can be reaped automatically.
     exit_signal: i32,
+    /// `clone3`'s `CLONE_AUTOREAP` made it: whoever its parent is, it is
+    /// reaped as it exits, and sends no signal (`signal->autoreap`).
+    autoreap: bool,
     /// How many programs its parent had run when it made this child: once
     /// the parent has run another, the child's exit sends SIGCHLD whatever
     /// `exit_signal` is.
@@ -581,6 +584,7 @@ impl Processes {
                     continue_report: false,
                     children_cpu: 0,
                     exit_signal: signals::SIGCHLD,
+                    autoreap: false,
                     parent_execs: 0,
                     subreaper: false,
                     ptracer: None,
@@ -885,6 +889,18 @@ impl Processes {
             .then_some(())
             .ok_or(Errno::EPERM)
     }
+    /// Process `pid` is reaped as it exits (`CLONE_AUTOREAP`).
+    pub(crate) fn set_autoreap(&self, pid: u32) {
+        let mut entries = self.entries.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(entry) = entries.get_mut(&pid) {
+            entry.autoreap = true;
+        }
+    }
+    /// Whether process `pid` is reaped as it exits (`CLONE_AUTOREAP`).
+    pub(crate) fn autoreaps(&self, pid: u32) -> bool {
+        let entries = self.entries.lock().unwrap_or_else(PoisonError::into_inner);
+        entries.get(&pid).is_some_and(|entry| entry.autoreap)
+    }
     /// Adds process `pid`, which thread `maker` of process `parent` made.
     /// Its exit sends `exit_signal`; without one (`CLONE_PARENT`) it is a
     /// child of `parent`'s own parent and sends what `parent`'s exit would.
@@ -962,6 +978,7 @@ impl Processes {
                 continue_report: false,
                 children_cpu: 0,
                 exit_signal,
+                autoreap: false,
                 parent_execs,
                 subreaper: false,
                 ptracer: None,
@@ -2126,7 +2143,7 @@ impl Processes {
     /// SIGCHLD if the parent has run another program since. A child that
     /// sends SIGCHLD to a parent that ignores it or set SA_NOCLDWAIT is to be
     /// reaped at once (true), and with SIGCHLD ignored the parent gets no
-    /// signal. A child reaped this way does not add its CPU time to the
+    /// signal; so is one `CLONE_AUTOREAP` made, with no signal either. A child reaped this way does not add its CPU time to the
     /// parent's children's, as in Linux, where only a wait adds it.
     fn notify_parent(entries: &BTreeMap<u32, Entry>, pid: u32) -> bool {
         let Some(entry) = entries.get(&pid) else {
@@ -2156,6 +2173,9 @@ impl Processes {
             signals::SIGCHLD
         };
         let reap = number == signals::SIGCHLD && (ignored || no_wait);
+        // CLONE_AUTOREAP: reaped at once, with no signal, whatever the
+        // parent does with SIGCHLD; the parent's waits still wake.
+        let (reap, ignored) = (reap || entry.autoreap, ignored || entry.autoreap);
         let (code, status) = match status {
             ExitStatus::Signaled(signal) if entry.dumped => (signals::CLD_DUMPED, signal),
             ExitStatus::Signaled(signal) => (signals::CLD_KILLED, signal),
@@ -4920,6 +4940,8 @@ impl Kernel {
             | 0x800000
             | 0x1000000
             | CLONE_CLEAR_SIGHAND
+            | CLONE_AUTOREAP
+            | CLONE_NNP
             | crate::namespaces::ALL & !crate::namespaces::CLONE_NEWTIME
             | crate::namespaces::CLONE3_NEWTIME;
         // A new mount or user namespace needs a new working directory and
@@ -4935,6 +4957,13 @@ impl Kernel {
         }
         // The init of a PID namespace makes no sibling.
         if flags & !known != 0 || flags & CLONE_PARENT != 0 && self.group.unkillable() {
+            return Err(Errno::EINVAL);
+        }
+        // An autoreaped child has no parent to name another, nor a signal
+        // for it; nor does such a child make a sibling.
+        if flags & CLONE_AUTOREAP != 0 && (flags & CLONE_PARENT != 0 || flags & 0xff != 0)
+            || flags & CLONE_PARENT != 0 && self.processes.autoreaps(self.process.pid)
+        {
             return Err(Errno::EINVAL);
         }
         if a[1] >= paludarium_types::USER_ADDRESS_LIMIT
@@ -5077,6 +5106,9 @@ impl Kernel {
         if flags & CLONE_CLEAR_SIGHAND != 0 {
             state.signal_actions = signals::flushed(&state.signal_actions);
         }
+        if flags & CLONE_NNP != 0 {
+            state.no_new_privs = true;
+        }
         let mut cpu = parent.cpu.clone();
         cpu.gpr[reg::RAX] = 0;
         if a[1] != 0 {
@@ -5114,6 +5146,9 @@ impl Kernel {
             task,
             space,
         );
+        if flags & CLONE_AUTOREAP != 0 {
+            self.processes.set_autoreap(pid);
+        }
         files.opener = crate::files::Opener::new(&group, pid);
         let mut child = Kernel {
             host: self.host.clone(),
@@ -6933,6 +6968,12 @@ type Execed = (Vec<crate::files::Descriptor>, bool);
 pub(crate) const CLONE_PARENT: u64 = 0x8000;
 /// `clone3`'s own flag: reset the signal handlers in the child.
 pub(crate) const CLONE_CLEAR_SIGHAND: u64 = 1 << 32;
+/// `clone3`'s `CLONE_AUTOREAP`, new in Linux master: the child is reaped
+/// as it exits, and its parent gets no signal.
+pub(crate) const CLONE_AUTOREAP: u64 = 1 << 34;
+/// `clone3`'s `CLONE_NNP`, new in Linux master: the child starts with
+/// `no_new_privs`.
+pub(crate) const CLONE_NNP: u64 = 1 << 35;
 /// The namespace flags of `clone`'s flags, with `clone3`'s `CLONE_NEWTIME`
 /// as itself.
 pub(crate) fn namespace_flags(flags: u64) -> u64 {
@@ -7009,7 +7050,7 @@ pub(crate) fn clone3_args(
     const THREAD_OR_PARENT: u64 = 0x10000 | CLONE_PARENT;
     // CSIGNAL's bits are clone3's exit_signal; CLONE_NEWTIME (0x80) is the
     // one flag among them.
-    if flags & !(LEGACY | 0x80 | CLONE_CLEAR_SIGHAND) != 0
+    if flags & !(LEGACY | 0x80 | CLONE_CLEAR_SIGHAND | CLONE_AUTOREAP | CLONE_NNP) != 0
         || flags & (DETACHED | 0x7f) != 0
         || flags & (SIGHAND | CLONE_CLEAR_SIGHAND) == SIGHAND | CLONE_CLEAR_SIGHAND
         || flags & THREAD_OR_PARENT != 0 && exit_signal != 0

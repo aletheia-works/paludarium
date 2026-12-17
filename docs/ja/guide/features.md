@@ -7344,8 +7344,13 @@ master の動作を確かめており、本物のカーネルとは比べてい�
 - `clone3` は、`struct clone_args` を Linux と同じように確かめ（後ろに足された部分が
   0 でない長い構造体には `E2BIG`）、それが表す `clone` として動きます。
   `CLONE_CLEAR_SIGHAND` は、`execve` と同じように子のシグナルの処理の設定を戻します。`set_tid` は上の PID
-  名前空間で書いたとおりで、`CLONE_INTO_CGROUP` は `EINVAL` を返します。`clone` そのものは、Linux と同じく flags の
-  下位 32 ビットだけを読むので、`CLONE_CLEAR_SIGHAND` は `clone3` でしか使えません。
+  名前空間で書いたとおりで、`CLONE_INTO_CGROUP` は `EINVAL` を返します。Linux master と同じく、
+  `CLONE_AUTOREAP` で作った子は、そのときの親が誰であっても終わったときに刈り取られ、
+  シグナルを送りません（その子を待つ wait は `ECHILD` で終わります）。終了シグナルと
+  `CLONE_PARENT` は付けられず、その子自身も `CLONE_PARENT` を使えません（`EINVAL`）。
+  `CLONE_NNP` は子に `no_new_privs` を付けます。どちらも `CLONE_THREAD` とは使えません
+  （`EINVAL`）。`clone` そのものは、Linux と同じく flags の下位 32 ビットだけを読むので、
+  `CLONE_CLEAR_SIGHAND`、`CLONE_AUTOREAP`、`CLONE_NNP` は `clone3` でしか使えません。
 
 - `prctl` は `PR_SET_NAME`／`PR_GET_NAME`（スレッドごとの 15 バイトまでの名前。
   `execve` でプログラムのファイル名になり、新しいスレッドとプロセスに受け継がれます）、

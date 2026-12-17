@@ -8766,9 +8766,14 @@ kernel.
   longer struct whose extra part is not zero) and then runs as the `clone` it
   describes; `CLONE_CLEAR_SIGHAND` resets the child's actions as `execve` does.
   `set_tid` is as under the PID namespaces above, and `CLONE_INTO_CGROUP`
-  gives `EINVAL`. `clone` itself reads only
-  the low 32 bits of its flags, as in Linux, so `CLONE_CLEAR_SIGHAND` is
-  `clone3`'s alone.
+  gives `EINVAL`. As in Linux master, `CLONE_AUTOREAP` makes a child that
+  is reaped as it exits, whatever its parent then is, with no signal (a
+  wait for it ends with `ECHILD`); it takes no exit signal and no
+  `CLONE_PARENT`, and the child may not use `CLONE_PARENT` itself
+  (`EINVAL`). `CLONE_NNP` gives the child `no_new_privs`. Neither goes
+  with `CLONE_THREAD` (`EINVAL`). `clone` itself reads only
+  the low 32 bits of its flags, as in Linux, so `CLONE_CLEAR_SIGHAND`,
+  `CLONE_AUTOREAP` and `CLONE_NNP` are `clone3`'s alone.
 
 - `prctl` supports `PR_SET_NAME`/`PR_GET_NAME` (a name of up to 15 bytes per
   thread, taken from the program's file name at `execve` and inherited by new

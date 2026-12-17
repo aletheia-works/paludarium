@@ -53844,6 +53844,47 @@ int main(int argc, char **argv) {
         close(fd);
         return 0;
     }
+    if (!strcmp(mode, "clone3-latest")) {
+        /* Linux master's CLONE_AUTOREAP, CLONE_NNP and CLONE_PIDFD_AUTOKILL. */
+        const unsigned long long autoreap = 1ULL << 34, nnp = 1ULL << 35, autokill = 1ULL << 36;
+        result("autoreap-signal", clone3_error((struct clone3_args){autoreap, 0, 0, 0, SIGCHLD, 0, 0, 0}));
+        result("autoreap-parent", clone3_error((struct clone3_args){autoreap | CLONE_PARENT, 0, 0, 0, 0, 0, 0, 0}));
+        result("autoreap-thread", clone3_error((struct clone3_args){autoreap | 0x10900, 0, 0, 0, 0, 0, 0, 0}));
+        result("nnp-thread", clone3_error((struct clone3_args){nnp | 0x10900, 0, 0, 0, 0, 0, 0, 0}));
+        result("autokill-no-pidfd", clone3_error((struct clone3_args){autokill | autoreap, 0, 0, 0, 0, 0, 0, 0}));
+        /* Reaped as it exits, with no SIGCHLD: a wait blocks until then, and
+           then finds no child. Its own CLONE_PARENT is refused. */
+        sigset_t chld, pending;
+        sigemptyset(&chld);
+        sigaddset(&chld, SIGCHLD);
+        sigprocmask(SIG_BLOCK, &chld, NULL);
+        struct clone3_args args = {autoreap, 0, 0, 0, 0, 0, 0, 0};
+        fflush(stdout);
+        long pid = clone3(&args, sizeof args);
+        if (pid == 0) {
+            errno = 0;
+            long r = syscall(SYS_clone, CLONE_PARENT, 0, 0, 0, 0);
+            if (r == 0) _exit(0);
+            printf("autoreap-sibling=%d\n", r < 0 ? errno : 0);
+            fflush(stdout);
+            usleep(20000);
+            _exit(5);
+        }
+        int status = 0;
+        errno = 0;
+        long waited = waitpid(pid, &status, 0);
+        printf("autoreap-wait=%ld errno=%d\n", waited == pid ? 0 : waited, errno);
+        sigpending(&pending);
+        result("autoreap-sigchld", sigismember(&pending, SIGCHLD));
+        sigprocmask(SIG_UNBLOCK, &chld, NULL);
+        /* no_new_privs in the child alone. */
+        struct clone3_args private = {nnp, 0, 0, 0, SIGCHLD, 0, 0, 0};
+        pid = clone3(&private, sizeof private);
+        if (pid == 0) _exit(prctl(PR_GET_NO_NEW_PRIVS, 0, 0, 0, 0));
+        result("nnp-child", reaped(pid));
+        result("nnp-parent", prctl(PR_GET_NO_NEW_PRIVS, 0, 0, 0, 0));
+        return 0;
+    }
     if (!strcmp(mode, "clone3")) {
         signal(SIGUSR1, interrupted);
         signal(SIGUSR2, SIG_IGN);

@@ -34,6 +34,7 @@ mod blocked;
 mod bpf;
 mod bpf_classic;
 mod bpf_fs;
+mod bpf_info;
 mod bpf_interp;
 mod bpf_log;
 mod bpf_prog;

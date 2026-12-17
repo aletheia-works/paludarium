@@ -31,6 +31,7 @@
 //! `ENOSYS`; one Linux does not have is `EINVAL`, as there. Map
 //! types Linux has that are not here are `EINVAL`, as on a kernel built
 //! without them (`bpf_map_types` holds no ops for them).
+use crate::bpf_info::Asked;
 use crate::bpf_log::{Log, Place, Refusal};
 use crate::bpf_trie::{self, Trie};
 use crate::bpf_verifier::{MAP_MEMBERS_END, MAP_SIZE, map_member_offset};
@@ -2543,23 +2544,34 @@ impl Batch<'_> {
     }
 }
 
-/// `BPF_OBJ_GET_INFO_BY_FD` of a map, as Linux's `bpf_map_get_info_by_fd`,
-/// and of a program ([`crate::bpf_prog::info`]): no descriptor is
-/// `EBADFD`, one of neither `EINVAL`; bytes past
-/// `struct bpf_map_info` that are not 0, or more than a page, are `E2BIG`;
-/// of the caller's structure only `hash` and `hash_size` are read, each
-/// when the length takes it whole, as master does since 458575e1f2dd (7.0
-/// reads all of it in), and what the map has goes back, 0 where it has
-/// nothing, with the length.
+/// The fields of `struct bpf_map_info`; what is between them (`btf_id`,
+/// `netns_dev`, ...) is what a map here has none of, and is 0.
+mod field {
+    use crate::bpf_info::Field;
+    pub(super) const TYPE: Field = 0..4;
+    pub(super) const ID: Field = 4..8;
+    pub(super) const KEY_SIZE: Field = 8..12;
+    pub(super) const VALUE_SIZE: Field = 12..16;
+    pub(super) const MAX_ENTRIES: Field = 16..20;
+    pub(super) const MAP_FLAGS: Field = 20..24;
+    pub(super) const NAME: Field = 24..40;
+    pub(super) const MAP_EXTRA: Field = 80..88;
+    pub(super) const HASH: Field = 88..96;
+    /// The last one, after which there is padding.
+    pub(super) const HASH_SIZE: Field = 96..100;
+    pub(super) const SIZE: usize = 104;
+}
+
+/// `BPF_OBJ_GET_INFO_BY_FD`, of a program ([`crate::bpf_prog::info`]) or of
+/// a map: no descriptor is `EBADFD`, one of neither `EINVAL`; bytes past
+/// what Linux has that are not 0, or more than a page, are `E2BIG`.
 ///
-/// `hash` asks for an array's SHA-256 ([`Map::hash`]), of 32 bytes
-/// (`hash_size`; another type or size is `EINVAL`, and so is a size without
-/// `hash`), once the array is frozen (`EPERM`). It is written before the
-/// rest, so nothing else is where it cannot be (`EFAULT`).
+/// Of a map's structure only `hash` and `hash_size` are read, each when the
+/// length takes it whole, as master does since 458575e1f2dd (7.0 reads all
+/// of it in). What the map has goes back, 0 where it has nothing, with the
+/// length; a hash asked for goes first, so nothing else is written where it
+/// is refused or cannot be (`EFAULT`).
 fn info(c: &mut Context<'_>, attr: &[u8], at: u64) -> Result<u64, Errno> {
-    /// `offsetofend(struct bpf_map_info, hash_size)`, and its size.
-    const KNOWN: usize = 100;
-    const SIZE: usize = 104;
     check_attr(attr, 16)?;
     let file = c
         .files
@@ -2570,47 +2582,43 @@ fn info(c: &mut Context<'_>, attr: &[u8], at: u64) -> Result<u64, Errno> {
         return crate::bpf_prog::info(c, &program, attr, at);
     }
     let map = Arc::clone(&of(&file).ok_or(Errno::EINVAL)?.map);
-    let (len, uinfo) = (half(attr, 4) as usize, word(attr, 8));
-    tail_zero(c, uinfo, KNOWN, len)?;
-    let len = len.min(SIZE);
-    let mut info = [0u8; SIZE];
-    for field in [88..96, 96..100] {
-        if len >= field.end {
-            let from = GuestAddr(uinfo.wrapping_add(field.start as u64));
-            c.mem
-                .read(from, &mut info[field])
-                .map_err(|_| Errno::EFAULT)?;
-        }
-    }
-    let (hash, hash_size) = (word(&info, 88), half(&info, 96));
-    let fields = [
-        map.kind,
-        map.id,
-        map.key_size,
-        map.value_size,
-        map.max_entries,
-        map.flags,
-    ];
-    for (i, field) in fields.iter().enumerate() {
-        info[i * 4..i * 4 + 4].copy_from_slice(&field.to_le_bytes());
-    }
-    info[24..40].copy_from_slice(&map.name);
-    info[80..88].copy_from_slice(&map.extra.to_le_bytes());
-    if hash != 0 {
-        if map.kind != TYPE_ARRAY || hash_size != 32 {
-            return Err(Errno::EINVAL);
-        }
-        if !map.frozen.load(Ordering::SeqCst) {
-            return Err(Errno::EPERM);
-        }
-        let sha = map.hash().ok_or(Errno::EINVAL)?;
+    let mut asked = Asked::new(c, attr, field::SIZE, field::HASH_SIZE.end)?;
+    asked.read_field(c, field::HASH)?;
+    asked.read_field(c, field::HASH_SIZE)?;
+    let hash = asked.address(&field::HASH);
+    if let Some(sha) = map.hash_asked(hash, asked.number(&field::HASH_SIZE))? {
         copy_partly(c, hash, &sha)?;
-    } else if hash_size != 0 {
-        return Err(Errno::EINVAL);
     }
-    copy_partly(c, uinfo, &info[..len])?;
-    write(c, at.wrapping_add(4), &(len as u32).to_le_bytes())?;
-    Ok(0)
+    let mut told = asked.answer();
+    told.numbers([
+        (field::TYPE, map.kind),
+        (field::ID, map.id),
+        (field::KEY_SIZE, map.key_size),
+        (field::VALUE_SIZE, map.value_size),
+        (field::MAX_ENTRIES, map.max_entries),
+        (field::MAP_FLAGS, map.flags),
+    ]);
+    told.bytes(field::NAME, &map.name);
+    told.bytes(field::MAP_EXTRA, &map.extra.to_le_bytes());
+    told.give(c, at)
+}
+
+impl Map {
+    /// The SHA-256 ([`Map::hash`]) that information to be written to `to`,
+    /// of `size` bytes, asks for; none where neither is given. Only an
+    /// array has one, of 32 bytes (`EINVAL`), once it is frozen (`EPERM`).
+    fn hash_asked(&self, to: u64, size: u32) -> Result<Option<[u8; 32]>, Errno> {
+        match (to, size) {
+            (0, 0) => Ok(None),
+            (1.., 32) if self.kind == TYPE_ARRAY => {
+                if !self.frozen.load(Ordering::SeqCst) {
+                    return Err(Errno::EPERM);
+                }
+                self.hash().ok_or(Errno::EINVAL).map(Some)
+            }
+            _ => Err(Errno::EINVAL),
+        }
+    }
 }
 
 /// `bpf_check_uarg_tail_zero`: a structure of `len` bytes at `at` that

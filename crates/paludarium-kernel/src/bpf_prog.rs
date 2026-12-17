@@ -30,6 +30,7 @@
 //! `processed ... insns` line, not Linux's trace of each instruction (at
 //! log level 1) or of each state (level 2), whose text each kernel
 //! changes.
+use crate::bpf_info::Asked;
 use crate::bpf_log::Log;
 use crate::bpf_verifier::{self, Insn, Options};
 use crate::syscalls::Context;
@@ -921,109 +922,134 @@ pub(crate) fn of_file(file: &Arc<dyn FileHandle>) -> Option<Arc<Program>> {
     of(file).map(|p| Arc::clone(&p.program))
 }
 
-/// `BPF_OBJ_GET_INFO_BY_FD` of a program, as Linux's
-/// `bpf_prog_get_info_by_fd` of a kernel without a JIT: bytes past
-/// `attach_btf_id` that are not 0 are `E2BIG` (master's check, which the
-/// test machines' kernel has too; 7.0 checks from the end of the
-/// structure), the caller's structure is read in up to the length, and the
-/// program's fields go back over it.
+/// The fields of `struct bpf_prog_info` that are told or asked with; the
+/// rest (`netns_dev`, `btf_id`, ...) stay the caller's.
+mod field {
+    use crate::bpf_info::Field;
+    pub(super) const TYPE: Field = 0..4;
+    pub(super) const ID: Field = 4..8;
+    pub(super) const TAG: Field = 8..16;
+    pub(super) const JITED_LEN: Field = 16..20;
+    pub(super) const XLATED_LEN: Field = 20..24;
+    pub(super) const LOAD_TIME: Field = 40..48;
+    pub(super) const CREATED_BY_UID: Field = 48..52;
+    pub(super) const MAP_COUNT: Field = 52..56;
+    pub(super) const MAP_IDS: Field = 56..64;
+    pub(super) const NAME: Field = 64..80;
+    /// `gpl_compatible`, the low bit of a word whose others are the
+    /// caller's.
+    pub(super) const GPL: Field = 84..88;
+    pub(super) const KSYM_COUNT: Field = 104..108;
+    pub(super) const FUNC_LEN_COUNT: Field = 108..112;
+    pub(super) const KSYMS: Field = 112..120;
+    pub(super) const FUNC_LENS: Field = 120..128;
+    pub(super) const FUNC_INFO_SIZE: Field = 132..136;
+    pub(super) const FUNC_INFO_COUNT: Field = 144..148;
+    pub(super) const LINE_INFO_COUNT: Field = 148..152;
+    pub(super) const JITED_LINE_COUNT: Field = 168..172;
+    pub(super) const LINE_INFO_SIZE: Field = 172..176;
+    pub(super) const JITED_LINE_SIZE: Field = 176..180;
+    pub(super) const TAG_COUNT: Field = 180..184;
+    pub(super) const TAGS: Field = 184..192;
+    /// `run_time_ns`, `run_cnt` and `recursion_misses`.
+    pub(super) const STATISTICS: Field = 192..216;
+    pub(super) const VERIFIED_INSNS: Field = 216..220;
+    /// The last one, after which there is padding.
+    pub(super) const ATTACH_BTF_ID: Field = 224..228;
+    pub(super) const SIZE: usize = 232;
+
+    /// Each kind of record: how many, of what size, and the size Linux's
+    /// have (`struct bpf_func_info`, `struct bpf_line_info` and an address).
+    pub(super) const RECORDS: [(Field, Field, u32); 3] = [
+        (FUNC_INFO_COUNT, FUNC_INFO_SIZE, 8),
+        (LINE_INFO_COUNT, LINE_INFO_SIZE, 16),
+        (JITED_LINE_COUNT, JITED_LINE_SIZE, 8),
+    ];
+}
+
+/// `BPF_OBJ_GET_INFO_BY_FD` of a program, as a Linux without a JIT answers
+/// it: the caller's structure goes back with what is known of the program
+/// in it. Bytes past `attach_btf_id` that are not 0 are `E2BIG` (master's
+/// check, which the test machines' kernel has too; 7.0 checks from the end
+/// of the structure).
+///
+/// What goes elsewhere, or is refused, comes first, in this order:
 ///
 /// - The maps' IDs fill as many of `map_ids` as `nr_map_ids` asks for, in
-///   the order the program took them, those `BPF_PROG_BIND_MAP` added
-///   last; `nr_map_ids` becomes how many there are.
-/// - A record size that is not 0 or Linux's (`func_info_rec_size`,
-///   `line_info_rec_size`, `jited_line_info_rec_size`) is `EINVAL`, after
-///   the maps' IDs are written (`set_info_rec_size`).
-/// - The run counts are 0, as statistics are never on here.
-/// - Without `CAP_BPF` the lengths and counts of what is dumped are 0 and
-///   nothing after them is touched. With it, the program is one function
-///   that was not compiled: `jited_prog_len` 0, one kernel symbol, one
-///   function length and one tag, written to `prog_tags` if asked for.
-///   The symbol's address and the function's length are not given:
-///   `jited_ksyms` and `jited_func_lens` become 0, as for a caller who may
-///   not see kernel addresses. The instructions as the verifier left them
-///   are not given either: `xlated_prog_len` is 0.
+///   the order the program took them, those `BPF_PROG_BIND_MAP` added last.
+/// - A record size that is not Linux's is `EINVAL`, but for 0 with no
+///   records asked for.
+/// - The one function's tag goes to `prog_tags`, if any is asked for, and
+///   the caller has `CAP_BPF`.
+///
+/// Of what can be dumped, a caller without `CAP_BPF` is told there is
+/// nothing. Another is told of one function that was not compiled: one
+/// kernel symbol and one function length, whose arrays become 0 if asked
+/// for, as for a caller who may not see kernel addresses. The instructions
+/// as the verifier left them are given to no one. The run counts are 0, as
+/// statistics are never on here.
 pub(crate) fn info(
     c: &mut Context<'_>,
     program: &Program,
     attr: &[u8],
     at: u64,
 ) -> Result<u64, Errno> {
-    use crate::bpf::{copy_partly, half, word, write};
-    /// `offsetofend(struct bpf_prog_info, attach_btf_id)`, and its size.
-    const KNOWN: usize = 228;
-    const SIZE: usize = 232;
-    let (len, uinfo) = (half(attr, 4) as usize, word(attr, 8));
-    crate::bpf::tail_zero(c, uinfo, KNOWN, len)?;
-    let len = len.min(SIZE);
-    let mut info = [0u8; SIZE];
-    c.mem
-        .read(GuestAddr(uinfo), &mut info[..len])
-        .map_err(|_| Errno::EFAULT)?;
-    let put32 = |info: &mut [u8; SIZE], at: usize, v: u32| {
-        info[at..at + 4].copy_from_slice(&v.to_le_bytes());
-    };
-    let put64 = |info: &mut [u8; SIZE], at: usize, v: u64| {
-        info[at..at + 8].copy_from_slice(&v.to_le_bytes());
-    };
-    put32(&mut info, 0, program.kind);
-    put32(&mut info, 4, program.id);
-    info[8..16].copy_from_slice(&program.tag);
-    put64(&mut info, 40, program.load_time);
-    put32(&mut info, 48, c.shown_uid(program.uid));
-    info[64..80].copy_from_slice(&program.name);
-    // gpl_compatible is the low bit of a word; the rest is the caller's.
-    info[84] = info[84] & !1 | u8::from(program.gpl);
-    let ids: Vec<u32> = program
-        .maps
-        .iter()
-        .chain(lock(&program.bound).iter())
-        .map(|m| m.id())
-        .collect();
-    let asked = half(&info, 52) as usize;
-    put32(&mut info, 52, ids.len() as u32);
-    let to = word(&info, 56);
-    for (n, id) in ids.iter().take(asked).enumerate() {
-        write(c, to.wrapping_add(4 * n as u64), &id.to_le_bytes())?;
+    let mut asked = Asked::new(c, attr, field::SIZE, field::ATTACH_BTF_ID.end)?;
+    asked.read_all(c)?;
+    let dumps = capable(c, CAP_BPF);
+
+    let bound = lock(&program.bound).clone();
+    let maps: Vec<u32> = program.maps.iter().chain(&bound).map(|m| m.id()).collect();
+    let ids = asked.address(&field::MAP_IDS);
+    let wanted = asked.number(&field::MAP_COUNT) as usize;
+    for (n, id) in (0..).zip(&maps).take(wanted) {
+        crate::bpf::write(c, ids.wrapping_add(4 * n), &id.to_le_bytes())?;
     }
-    // set_info_rec_size: bpf_func_info, bpf_line_info and a jited line's
-    // address.
-    for (count, size, linux) in [(144, 132, 8), (148, 172, 16), (168, 176, 8)] {
-        let (n, given) = (half(&info, count), half(&info, size));
-        if (n != 0 || given != 0) && given != linux {
+    for (count, size, linux) in field::RECORDS {
+        let is_asked = (asked.number(&count), asked.number(&size));
+        if is_asked != (0, 0) && is_asked.1 != linux {
             return Err(Errno::EINVAL);
         }
-        put32(&mut info, size, linux);
     }
-    info[192..216].fill(0);
-    put32(&mut info, 216, program.verified);
-    if !capable(c, CAP_BPF) {
-        for at in [16, 20, 104, 108, 144, 148, 168] {
-            put32(&mut info, at, 0);
-        }
-    } else {
-        put32(&mut info, 16, 0);
-        put32(&mut info, 20, 0);
-        // nr_jited_ksyms, then nr_jited_func_lens, each with its array.
-        for (count, array) in [(104, 112), (108, 120)] {
-            if half(&info, count) != 0 {
-                put64(&mut info, array, 0);
-            }
-            put32(&mut info, count, 1);
-        }
-        put32(&mut info, 224, 0);
-        for at in [144, 148, 168] {
-            put32(&mut info, at, 0);
-        }
-        let asked = half(&info, 180);
-        put32(&mut info, 180, 1);
-        if asked != 0 {
-            copy_partly(c, word(&info, 184), &program.tag)?;
-        }
+    if dumps && asked.number(&field::TAG_COUNT) != 0 {
+        crate::bpf::copy_partly(c, asked.address(&field::TAGS), &program.tag)?;
     }
-    copy_partly(c, uinfo, &info[..len])?;
-    write(c, at.wrapping_add(4), &(len as u32).to_le_bytes())?;
-    Ok(0)
+
+    let flags = asked.number(&field::GPL) & !1 | u32::from(program.gpl);
+    let arrays = [
+        (field::KSYM_COUNT, field::KSYMS),
+        (field::FUNC_LEN_COUNT, field::FUNC_LENS),
+    ];
+    let hidden = arrays.map(|(count, array)| (dumps && asked.number(&count) != 0).then_some(array));
+    let functions = u32::from(dumps);
+    let mut told = asked.answer();
+    told.numbers([
+        (field::TYPE, program.kind),
+        (field::ID, program.id),
+        (field::CREATED_BY_UID, c.shown_uid(program.uid)),
+        (field::MAP_COUNT, maps.len() as u32),
+        (field::GPL, flags),
+        (field::VERIFIED_INSNS, program.verified),
+        (field::JITED_LEN, 0),
+        (field::XLATED_LEN, 0),
+        (field::KSYM_COUNT, functions),
+        (field::FUNC_LEN_COUNT, functions),
+    ]);
+    told.bytes(field::TAG, &program.tag);
+    told.bytes(field::LOAD_TIME, &program.load_time.to_le_bytes());
+    told.bytes(field::NAME, &program.name);
+    told.zero(field::STATISTICS);
+    for (count, size, linux) in field::RECORDS {
+        told.numbers([(count, 0), (size, linux)]);
+    }
+    hidden
+        .into_iter()
+        .flatten()
+        .for_each(|array| told.zero(array));
+    if dumps {
+        told.numbers([(field::ATTACH_BTF_ID, 0), (field::TAG_COUNT, 1)]);
+    }
+    told.give(c, at)
 }
 
 /// What `/proc/self/fdinfo` adds for a program, as Linux's

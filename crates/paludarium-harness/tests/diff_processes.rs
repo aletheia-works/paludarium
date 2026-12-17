@@ -1622,6 +1622,8 @@ mod linux {
         uring_provided_zero => ("uring-provided-zero", "uring-latest", root),
         uring_pty => ("uring-pty", "uring-pty"),
         uring_query => ("uring-query", "uring-query"),
+        // Only Linux master knows zero-copy receive's events and four subjects.
+        uring_query_latest => ("uring-query-latest", "uring-rings-latest", latest),
         uring_read_multishot => ("uring-read-multishot", "uring-mshot"),
         uring_region => ("uring-region", "uring-region"),
         // Its child turns nobody, whose RLIMIT_MEMLOCK charges hold.
@@ -1634,6 +1636,8 @@ mod linux {
         uring_send_zc => ("uring-send-zc", "uring-zc", root),
         uring_thread_exit => ("uring-thread-exit", "uring-thread-exit"),
         uring_waitid => ("uring-waitid", "uring-waitid"),
+        // Only Linux master zeros the rest of a 32-byte completion that is no request's, and refuses one to a ring of 16-byte ones.
+        uring_wide_latest => ("uring-wide-latest", "uring-rings-latest", latest),
         uring_xattr => ("uring-xattr", "uring-files"),
         // Makes a network namespace with `lo` up (CAP_SYS_ADMIN, CAP_NET_ADMIN).
         uring_zc_fixed => ("uring-zc-fixed", "uring-zc-fixed", root),

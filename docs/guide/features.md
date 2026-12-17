@@ -2360,7 +2360,7 @@ kernel.
   completions, and so are unknown flags. `IORING_OP_NOP128` is the same NOP
   in a 128-byte entry.
 
-- Large entries are Linux 7.0's (`io_uring_sanitise_params`, `rings_size`,
+- Large entries are Linux master's (`io_uring_sanitise_params`, `rings_size`,
   `io_init_req`, `io_get_cqe_overflow` and `io_cqe_cache_refill`):
   - `IORING_SETUP_SQE128` makes every submission queue entry 128 bytes, and
     `IORING_SETUP_CQE32` every completion 32 bytes. `IORING_SETUP_SQE_MIXED`
@@ -2375,13 +2375,15 @@ kernel.
     entry. The submission counts both.
   - In a `_CQE32` queue, a request's completion fills all 32 bytes, with
     zeros after its own. A completion that is no request's
-    (`io_post_aux_cqe`, `io_req_post_cqe`) fills only the first 16.
+    (`io_post_aux_cqe`, `io_req_post_cqe`) zeros the other 16.
   - In a mixed queue, a 32-byte completion is marked `IORING_CQE_F_32` and
     takes two entries, which do not wrap: when only the last entry is
-    left, an empty one marked `IORING_CQE_F_SKIP` fills it first. One that
-    does not fit waits in the kernel, whole, as other completions do.
+    left, an empty one marked `IORING_CQE_F_SKIP` fills it first, if there
+    is room for all three. One that does not fit waits in the kernel, whole,
+    as other completions do.
   - A completion that `IORING_OP_MSG_RING` passes `IORING_CQE_F_32` to also
-    takes two entries, the second zeros.
+    takes two entries, the second zeros; a ring without 32-byte
+    completions gives `EINVAL`.
 
 - With `IORING_SETUP_SQ_REWIND`, every `io_uring_enter` takes its entries
   from the first one of the submission queue again, as many as it asks for
@@ -2934,6 +2936,10 @@ kernel.
   - Then the heads and tails, read from the ring's memory, move over with
     the entries between them, each to the slot its index takes in the new
     queue; if they do not fit (`EOVERFLOW`), the ring keeps its queues. The
+    old submission queue's array says which entry moves, and the new one
+    names its slot; an index past the queue's end stays one. The two halves
+    of a large entry of a mixed queue stay together, and do not fit if they
+    would wrap (`EOVERFLOW`). The
     dropped and overflow counts and both flag words move too, and
     `IORING_SQ_TASKRUN` and `_NEED_WAKEUP` are set. A mapping made before
     keeps the old pages, which no longer change; `mmap` of the descriptor
@@ -2994,31 +3000,33 @@ kernel.
     mapped at their address later.
 
 - `IORING_REGISTER_QUERY` answers, with a ring or without (descriptor
-  -1), what Linux 7.0 knows, as its `io_query` does:
+  -1), what Linux master knows, as its `io_query` does:
   - It takes no count (`EINVAL`) and a chain of
     `struct io_uring_query_hdr`, each read (`EFAULT`) and then the one its
     `next_entry` names, until that is zero; the 1000th header ends the
     chain with `ERANGE`, whether or not another follows.
+  - A header with a size past a page ends the chain with `E2BIG`.
   - A header asks of the opcodes (`IO_URING_QUERY_OPCODES`), zero-copy
-    receive (`_ZCRX`) or the rings' header (`_SCQ`); another subject's
+    receive (`_ZCRX`) and its events (`_ZCRX_EVENT`), or the rings' header
+    (`_SCQ`); another subject's
     result is `EOPNOTSUPP`. A known subject's result is `EINVAL` if the
     header's reserved words or result are not zero or it has no size;
     else its data must be readable (`EFAULT`) and the result is 0.
   - The data gets as much of the answer as its size holds, then zeros to
     the end of its size, all zeros with an error (`EFAULT`); the header
     gets back its result and the answer's bytes written (`EFAULT`).
-  - The answers are Linux 7.0's, but for the features, which are Linux
-    master's, as the ring's are: 65 request
+  - The answers are Linux master's: 65 request
     and 38 registration opcodes, the features, setup flags (`IORING_SETUP_IOPOLL`
-    to `_SQ_REWIND`), enter flags and `IOSQE_*` flags it knows, and three
-    subjects; `ZCRX_REG_IMPORT`, `IORING_ZCRX_AREA_DMABUF`, two control
-    operations, `ZCRX_FEATURE_RX_PAGE_SIZE` and an 8-byte refill ring
-    header on a 64-byte line; and a 64-byte rings' header on a 64-byte
+    to `_SQ_REWIND`), enter flags and `IOSQE_*` flags it knows, and four
+    subjects; `ZCRX_REG_IMPORT` and `_NODEV`, `IORING_ZCRX_AREA_DMABUF`, four
+    control operations, `ZCRX_FEATURE_RX_PAGE_SIZE` and `_EVENT` and a
+    128-byte refill ring header on a 64-byte line; two events and their 16
+    bytes of counts, aligned to 8; and a 64-byte rings' header on a 64-byte
     line. What this emulator does not take of them is in the
     [limitations](./limitations).
 
 - `IORING_REGISTER_NAPI` and `IORING_UNREGISTER_NAPI` keep a ring's
-  busy-poll settings as Linux 7.0's `io_register_napi` and
+  busy-poll settings as Linux master's `io_register_napi` and
   `io_unregister_napi` do (no wait here polls a device; see the
   [limitations](./limitations)):
   - Each takes one argument (`EINVAL`), a `struct io_uring_napi`, which
@@ -3027,13 +3035,14 @@ kernel.
   - Registering first writes the settings before it back into the
     argument (`EFAULT`): the busy-poll time, the preference and the
     tracking, 255 when none. Then `IO_URING_NAPI_REGISTER_OP` takes dynamic
-    or static tracking (else `EINVAL`), the busy-poll time and the
-    preference, and forgets the IDs. `IO_URING_NAPI_STATIC_ADD_ID` and
+    or static tracking (else `EINVAL`), the busy-poll time, at most 10 ms,
+    and the preference, and forgets the IDs. `IO_URING_NAPI_STATIC_ADD_ID` and
     `_DEL_ID` need static tracking and an ID past the kernel's CPUs
     (`EINVAL`); adding one already there is `EEXIST`, removing one not
     there `ENOENT`. Another operation is `EINVAL`.
   - Unregistering writes back the time and preference, unless the
-    argument is 0 (`EFAULT`), then clears them and stops the tracking.
+    argument is 0 (`EFAULT`), then clears them, forgets the IDs and stops
+    the tracking.
 
 - `IORING_REGISTER_EVENTFD` and `_EVENTFD_ASYNC` register an eventfd that
   the ring tells of its completions, as Linux 7.0's `io_eventfd_register`

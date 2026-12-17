@@ -779,16 +779,15 @@ impl Cqe {
         }
     }
 
-    /// Another completion (`io_fill_cqe_aux`), which leaves the other 16
-    /// bytes of an `IORING_SETUP_CQE32` entry as they were, and zeros them
-    /// only with `IORING_CQE_F_32`.
-    fn aux(user_data: u64, res: i32, flags: u32) -> Self {
+    /// Another completion (`io_fill_cqe_aux`), which zeros the other 16
+    /// bytes of a 32-byte entry (Linux master's f11a16c82001).
+    fn aux(ring_flags: u32, user_data: u64, res: i32, flags: u32) -> Self {
         let wide = flags & CQE_F_32 != 0;
         Cqe {
             user_data,
             res,
             flags,
-            extra: wide.then_some([0; 2]),
+            extra: (wide || ring_flags & SETUP_CQE32 != 0).then_some([0; 2]),
             wide,
         }
     }
@@ -1436,7 +1435,7 @@ impl Ring {
             if Arc::strong_count(&node) > 1 {
                 state.retired.push(node);
             } else if node.tag != 0 {
-                self.post(&mut state, Cqe::aux(node.tag, 0, 0));
+                self.post(&mut state, Cqe::aux(self.flags, node.tag, 0, 0));
             }
         }
     }
@@ -1472,7 +1471,7 @@ impl Ring {
             {
                 let retired = state.retired.remove(at);
                 if retired.tag != 0 {
-                    self.post(&mut state, Cqe::aux(retired.tag, 0, 0));
+                    self.post(&mut state, Cqe::aux(self.flags, retired.tag, 0, 0));
                 }
             }
         }
@@ -1482,7 +1481,7 @@ impl Ring {
             if Arc::strong_count(&retired) > 1 {
                 state.retired.push(retired);
             } else if retired.tag != 0 {
-                self.post(&mut state, Cqe::aux(retired.tag, 0, 0));
+                self.post(&mut state, Cqe::aux(self.flags, retired.tag, 0, 0));
             }
         }
         state.ending = false;
@@ -1559,7 +1558,7 @@ impl Ring {
     /// (`io_post_aux_cqe`).
     fn post_now(&self, user_data: u64, res: i32, flags: u32) {
         let mut state = self.state();
-        self.post(&mut state, Cqe::aux(user_data, res, flags));
+        self.post(&mut state, Cqe::aux(self.flags, user_data, res, flags));
     }
 
     /// Posts a completion a request still goes on after
@@ -1570,7 +1569,7 @@ impl Ring {
             return false;
         }
         let tail = state.cq_tail;
-        let posted = self.fill(&mut state, &Cqe::aux(user_data, res, flags));
+        let posted = self.fill(&mut state, &Cqe::aux(self.flags, user_data, res, flags));
         if state.cq_tail != tail {
             self.moved(&mut state);
         }
@@ -1610,35 +1609,29 @@ impl Ring {
 
     /// Finds room for a completion (`io_get_cqe_overflow` and
     /// `io_cqe_cache_refill`): where it goes, and moves the tail past it, or
-    /// none if the queue has no room. A 32-byte one in a queue of 16-byte
-    /// entries takes two, which do not wrap: when only the last one is
-    /// left before the end, an empty `IORING_CQE_F_SKIP` one fills it, if
-    /// there is room for it. A mixed queue counts both in its tail.
+    /// none if the queue has no room. A 32-byte one in a mixed queue takes
+    /// two entries, which do not wrap: when only the last one is left before
+    /// the end, an empty `IORING_CQE_F_SKIP` one fills it, if there is room
+    /// for all three (Linux master's 4f3c75125533). In an
+    /// `IORING_SETUP_CQE32` queue every completion takes one entry.
     fn room(&self, state: &mut State, wide: bool) -> Option<u64> {
         let queues = self.queues();
         let entries = queues.cq_entries;
         let head = queues.load_u32(CQ_HEAD);
+        let free = entries - state.cq_tail.wrapping_sub(head).min(entries);
+        let takes = 1 + u32::from(wide && self.flags & SETUP_CQE_MIXED != 0);
         let mut off = state.cq_tail & (entries - 1);
-        if wide && off + 1 == entries {
-            if state.cq_tail.wrapping_sub(head) >= entries {
-                return None;
-            }
-            // `io_fill_nop_cqe` indexes 16-byte entries, even in a queue
-            // of 32-byte ones.
+        let skipped = u32::from(off + takes > entries);
+        if free < skipped + takes {
+            return None;
+        }
+        if skipped != 0 {
             let mut skip = [0; CQE_BYTES as usize];
             skip[12..].copy_from_slice(&CQE_F_SKIP.to_le_bytes());
             queues.rings.store(CQES + u64::from(off) * CQE_BYTES, &skip);
-            state.cq_tail = state.cq_tail.wrapping_add(1);
             off = 0;
         }
-        let free = entries - state.cq_tail.wrapping_sub(head).min(entries);
-        if free.min(entries - off) < 1 + u32::from(wide) {
-            return None;
-        }
-        state.cq_tail = state.cq_tail.wrapping_add(1);
-        if wide && self.flags & SETUP_CQE_MIXED != 0 {
-            state.cq_tail = state.cq_tail.wrapping_add(1);
-        }
+        state.cq_tail = state.cq_tail.wrapping_add(skipped + takes);
         Some(CQES + u64::from(off) * cqe_bytes(self.flags))
     }
 
@@ -2671,10 +2664,11 @@ impl BufferRing {
     /// that budget needs at the first's length, none of them used yet. None
     /// ready, or a first of no bytes, is `ENOBUFS`, and one outside the user
     /// half `EFAULT`. Each gives what is left of the budget at most, its
-    /// entry as it was. One cut short stays only as the first, and is
-    /// left out otherwise (`cut` for either), unless the ring has `IOU_PBUF_RING_INC`, whose bytes come off the
-    /// buffer as they are used. The group counts as emptied when every
-    /// buffer ready was taken.
+    /// entry as it was. A ring with `IOU_PBUF_RING_INC` can give part of a
+    /// buffer, as its bytes come off it as they are used. In another ring,
+    /// a buffer that the budget cuts short (`cut`) stays only if it is the
+    /// first, and is left out otherwise. The group counts as emptied when
+    /// every buffer ready was taken.
     fn peek(&mut self, c: &Context<'_>, budget: u32, most: u32) -> Result<Peeked, Errno> {
         let ready = self.tail(c)?.wrapping_sub(self.head);
         if ready == 0 {

@@ -3,8 +3,8 @@
  *
  * The answers' values depend on the kernel's version and build, so only
  * what every kernel from Linux 7.0 on has is printed: that it knows at least
- * 7.0's opcodes, flags and subjects. A size beyond a page, which Linux
- * master refuses, and subject 3, which master knows, are not asked. */
+ * 7.0's opcodes, flags and subjects. uring-rings-latest.c has Linux master's
+ * answers, and subject 3, which only master knows. */
 #define _GNU_SOURCE
 #include <errno.h>
 #include <stdint.h>
@@ -115,6 +115,15 @@ static void sizes(void) {
     r = query(-1, &h, 0);
     printf("long %ld result=%d size=%u zeros %d\n", r, h.result, h.size,
            run(data, (int)h.size, 4096 - (int)h.size, 0));
+    /* One past a page ends the chain, whatever the subject. */
+    static const uint32_t subjects[] = {2, 100};
+    for (unsigned i = 0; i < 2; i++) {
+        memset(data, 0xaa, sizeof data);
+        ask(&h, NULL, data, subjects[i], 4097);
+        r = query(-1, &h, 0);
+        printf("past-page %u %ld result=%d size=%u written %d\n", subjects[i], r, h.result, h.size,
+               4096 - run(data, 0, 4096, 0xaa));
+    }
 }
 
 static void errors(void) {

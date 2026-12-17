@@ -7030,8 +7030,7 @@ mod io_uring {
         assert_eq!(cqe_at(&f, &r, 1, 32), (2, 0, 0, [0, 0]));
         assert_eq!(consume(&mut f, &r), 2);
         // A completion that is no request's (`io_post_aux_cqe`, here a
-        // message to the ring itself) leaves the other 16 bytes as they
-        // were.
+        // message to the ring itself) zeros the other 16 bytes too.
         f.mem
             .write(GuestAddr(r.rings + 64 + 32 * 2 + 16), &[0xab; 16])
             .unwrap();
@@ -7041,48 +7040,93 @@ mod io_uring {
         msg[24..28].copy_from_slice(&9u32.to_le_bytes());
         push_at(&mut f, &r, 2, 64, &msg, 1);
         assert_eq!(f.ret(426, &[r.fd, 1, 0, 0, 0, 0]), 1);
-        let stale = u64::from_le_bytes([0xab; 8]);
-        assert_eq!(cqe_at(&f, &r, 2, 32), (7, 9, 0, [stale, stale]));
+        assert_eq!(cqe_at(&f, &r, 2, 32), (7, 9, 0, [0, 0]));
         assert_eq!(cqe_at(&f, &r, 3, 32), (3, 0, 0, [0, 0]));
+        assert_eq!(consume(&mut f, &r), 4);
+        // One marked `IORING_CQE_F_32` takes one entry as any other here,
+        // even the last, with no empty one before it.
+        for i in 0..3 {
+            push_at(&mut f, &r, i, 64, &sqe(0, 4), 1);
+        }
+        assert_eq!(f.ret(426, &[r.fd, 3, 0, 0, 0, 0]), 3);
+        let mut msg = message32(&r, 8);
+        msg[1] = 1 << 6;
+        push_at(&mut f, &r, 3, 64, &msg, 1);
+        assert_eq!(f.ret(426, &[r.fd, 1, 0, 0, 0, 0]), 1);
+        assert_eq!(u32_at(&f, r.rings + 12), 8);
+        assert_eq!(cqe_at(&f, &r, 7, 32), (8, 9, 1 << 15, [0, 0]));
+    }
+
+    /// A message to ring `r` itself whose completion has `user_data`, the
+    /// result 9 and `IORING_CQE_F_32` (`IORING_MSG_RING_FLAGS_PASS`).
+    fn message32(r: &Ring, user_data: u64) -> [u8; 64] {
+        let mut msg = sqe(40, 1);
+        msg[4..8].copy_from_slice(&(r.fd as u32).to_le_bytes());
+        msg[8..16].copy_from_slice(&user_data.to_le_bytes());
+        msg[24..28].copy_from_slice(&9u32.to_le_bytes());
+        msg[28..32].copy_from_slice(&2u32.to_le_bytes());
+        msg[44..48].copy_from_slice(&(1u32 << 15).to_le_bytes());
+        msg
     }
 
     #[test]
-    fn a_message_that_passes_cqe_f_32_writes_32_bytes_as_linux_7_0_does() {
+    fn a_message_passes_cqe_f_32_only_to_a_ring_with_32_byte_completions() {
         let mut f = fixture();
-        // A ring of 16-byte completions: Linux 7.0 posts it (master's
-        // 15cd3ccf9b17 refuses it), in one entry, with zeros over the next.
-        let r = ring_of(&mut f, 0);
-        let msg = |user_data: u64| {
-            let mut msg = sqe(40, 1);
-            msg[1] = 1 << 6;
-            msg[4..8].copy_from_slice(&(r.fd as u32).to_le_bytes());
-            msg[8..16].copy_from_slice(&user_data.to_le_bytes());
-            msg[24..28].copy_from_slice(&9u32.to_le_bytes());
-            msg[28..32].copy_from_slice(&2u32.to_le_bytes());
-            msg[44..48].copy_from_slice(&(1u32 << 15).to_le_bytes());
-            msg
-        };
-        f.mem
-            .write(GuestAddr(r.rings + 64 + 16), &[0xab; 16])
-            .unwrap();
-        push_at(&mut f, &r, 0, 64, &msg(7), 1);
-        assert_eq!(f.ret(426, &[r.fd, 1, 0, 0, 0, 0]), 1);
-        assert_eq!(u32_at(&f, r.rings + 12), 1);
-        assert_eq!(cqe_at(&f, &r, 0, 16), (7, 9, 1 << 15, [0, 0]));
-        assert_eq!(consume(&mut f, &r), 1);
-        // From the last entry, an empty `IORING_CQE_F_SKIP` one fills it
-        // first, here too.
-        for i in 0..6 {
-            push_at(&mut f, &r, i & 3, 64, &sqe(0, 10 + u64::from(i)), 1);
-            assert_eq!(f.ret(426, &[r.fd, 1, 0, 0, 0, 0]), 1);
+        // A ring of 16-byte ones refuses it and keeps the next entry, with
+        // `IORING_SETUP_DEFER_TASKRUN` too (Linux master's 15cd3ccf9b17).
+        for flags in [0, DEFERRED] {
+            let r = ring_of(&mut f, flags);
+            f.mem
+                .write(GuestAddr(r.rings + 64 + 16), &[0xab; 16])
+                .unwrap();
+            push_at(&mut f, &r, 0, 64, &message32(&r, 7), 1);
+            assert_eq!(f.ret(426, &[r.fd, 1, 1, GETEVENTS, 0, 0]), 1);
+            let stale = u64::from_le_bytes([0xab; 8]);
+            assert_eq!(cqe_at(&f, &r, 0, 16), (1, -22, 0, [stale, stale]));
         }
-        assert_eq!(consume(&mut f, &r), 7);
-        push_at(&mut f, &r, 0, 64, &msg(8), 1);
+        // A mixed one takes it in two entries, the second zeros.
+        let r = ring_of(&mut f, 1 << 18);
+        push_at(&mut f, &r, 0, 64, &message32(&r, 7), 1);
         assert_eq!(f.ret(426, &[r.fd, 1, 0, 0, 0, 0]), 1);
-        assert_eq!(u32_at(&f, r.rings + 12), 9);
+        assert_eq!(cqe_at(&f, &r, 0, 16), (7, 9, 1 << 15, [0, 0]));
+        assert_eq!(cqe_at(&f, &r, 2, 16), (1, 0, 0, [0, 0]));
+    }
+
+    #[test]
+    fn a_mixed_queue_skips_its_last_entry_only_with_room_for_the_completion() {
+        let mut f = fixture();
+        let r = ring_of(&mut f, 1 << 18);
+        let nops = |f: &mut Fixture, n: u32| {
+            for i in 0..n {
+                let slot = u32_at(f, r.rings + 4) & 3;
+                push_at(f, &r, slot, 64, &sqe(0, 10 + u64::from(i)), 1);
+                assert_eq!(f.ret(426, &[r.fd, 1, 0, 0, 0, 0]), 1);
+            }
+        };
+        // Seven entries of 8 used and one consumed: two are free, the last
+        // and the first, where the empty entry and the completion need
+        // three. Nothing is written and the completion waits, as the one
+        // after it does.
+        nops(&mut f, 7);
+        f.mem
+            .write(GuestAddr(r.rings + 8), &1u32.to_le_bytes())
+            .unwrap();
+        push_at(&mut f, &r, 3, 64, &nop32(0, 3, [7, 8]), 1);
+        assert_eq!(f.ret(426, &[r.fd, 1, 0, 0, 0, 0]), 1);
+        nops(&mut f, 1);
+        assert_eq!(u32_at(&f, r.rings + 12), 7);
+        assert_ne!(u32_at(&f, r.rings + 36) & 2, 0, "IORING_SQ_CQ_OVERFLOW");
+        // With a third free, all go in.
+        f.mem
+            .write(GuestAddr(r.rings + 8), &3u32.to_le_bytes())
+            .unwrap();
+        assert_eq!(f.ret(426, &[r.fd, 0, 0, GETEVENTS, 0, 0]), 0);
+        assert_eq!(u32_at(&f, r.rings + 12), 11);
         let (user_data, res, flags, _) = cqe_at(&f, &r, 7, 16);
         assert_eq!((user_data, res, flags), (0, 0, 1 << 5));
-        assert_eq!(cqe_at(&f, &r, 0, 16), (8, 9, 1 << 15, [0, 0]));
+        assert_eq!(cqe_at(&f, &r, 0, 16), (3, 0, 1 << 15, [7, 8]));
+        assert_eq!(cqe_at(&f, &r, 2, 16).0, 10);
+        assert_eq!(u32_at(&f, r.rings + 36) & 2, 0);
     }
 
     #[test]
@@ -10994,7 +11038,7 @@ mod io_uring {
     }
 
     #[test]
-    fn resizing_rings_moves_their_entries_as_linux_7_0_does() {
+    fn resizing_rings_moves_their_entries_as_linux_master_does() {
         let mut f = fixture();
         let p = DATA + 0x1100;
         let einval = errno(Errno::EINVAL);
@@ -11031,12 +11075,11 @@ mod io_uring {
         let cqes: Vec<u32> = (0..3).map(|i| u32_at(&f, rings + 64 + 16 * i)).collect();
         assert_eq!(cqes, [1, 2, 3]);
         assert_eq!(u32_at(&f, sqes + 3 * 64 + 32), 9);
-        // As Linux 7.0 leaves it, the new array is zeroed: the entry
-        // submitted is the first, which is empty, a NOP of no user data.
-        assert_eq!(u32_at(&f, rings + 320 + 4 * 3), 0);
+        // The new array names the entry, which is submitted.
+        assert_eq!(u32_at(&f, rings + 320 + 4 * 3), 3);
         assert_eq!(f.ret(426, &[r.fd, 1, 1, GETEVENTS]), 1);
         assert_eq!(u32_at(&f, rings + 12), 4);
-        assert_eq!(u32_at(&f, rings + 64 + 16 * 3), 0);
+        assert_eq!(u32_at(&f, rings + 64 + 16 * 3), 9);
         // The old mapping keeps the old pages, which no longer change.
         assert_eq!(u32_at(&f, r.rings + 12), 3);
         // Entries that do not fit leave the queues as they are, after the
@@ -11058,13 +11101,20 @@ mod io_uring {
         let small = f.ret(9, &[0, 4096, 3, MAP_SHARED, r.fd, 0]);
         let sizes: Vec<u32> = (0..8).map(|i| u32_at(&f, small + 4 * i)).collect();
         assert_eq!(sizes, [4, 4, 4, 4, 0, 1, 1, 2]);
-        // Indices that wrapped past 2^32: the head and tail move, and as
-        // 7.0 copies only while an index is below the tail, no entry does;
-        // a head past its tail otherwise does not fit.
+        // Indices that wrapped past 2^32: the entries between move as any
+        // others; a head past its tail otherwise does not fit.
         let r = ring_with(&mut f, DEFERRED);
-        f.mem
-            .write(GuestAddr(r.sqes + 3 * 64 + 32), &7u64.to_le_bytes())
-            .unwrap();
+        for (slot, data) in [(3, 7u64), (0, 8)] {
+            f.mem
+                .write(GuestAddr(r.sqes + slot * 64 + 32), &data.to_le_bytes())
+                .unwrap();
+            f.mem
+                .write(
+                    GuestAddr(r.rings + r.array + 4 * slot),
+                    &(slot as u32).to_le_bytes(),
+                )
+                .unwrap();
+        }
         for (at, value) in [(0, u32::MAX), (4, 1)] {
             f.mem
                 .write(GuestAddr(r.rings + at), &value.to_le_bytes())
@@ -11077,11 +11127,137 @@ mod io_uring {
             (u32_at(&f, wrapped), u32_at(&f, wrapped + 4)),
             (u32::MAX, 1)
         );
-        assert_eq!(u32_at(&f, sqes + 7 * 64 + 32), 0);
+        assert_eq!(u32_at(&f, sqes + 7 * 64 + 32), 7);
+        assert_eq!(u32_at(&f, sqes + 32), 8);
         f.mem
             .write(GuestAddr(wrapped + 4), &(u32::MAX - 1).to_le_bytes())
             .unwrap();
         assert_eq!(resize(&mut f, r.fd, p, (8, 0, 0)), errno(EOVERFLOW));
+    }
+
+    /// Maps the queues of ring `fd`, a fresh mapping after a resize: the
+    /// rings and the entries.
+    fn map_queues(f: &mut Fixture, fd: u64) -> (u64, u64) {
+        let rings = f.ret(9, &[0, 4096, 3, MAP_SHARED, fd, 0]);
+        let sqes = f.ret(9, &[0, 4096, 3, MAP_SHARED, fd, OFF_SQES]);
+        (rings, sqes)
+    }
+
+    #[test]
+    fn a_resize_follows_the_submission_queues_array() {
+        let mut f = fixture();
+        let p = DATA + 0x1100;
+        let r = ring_with(&mut f, DEFERRED);
+        // Four entries waiting: the array names them in another order, one
+        // past the queue's end.
+        for (slot, data) in [(0u64, 1u64), (1, 2), (2, 3), (3, 4)] {
+            f.mem
+                .write(GuestAddr(r.sqes + 64 * slot), &sqe(0, data))
+                .unwrap();
+        }
+        for (slot, index) in [2u32, 0, 4, 3].into_iter().enumerate() {
+            f.mem
+                .write(
+                    GuestAddr(r.rings + r.array + 4 * slot as u64),
+                    &index.to_le_bytes(),
+                )
+                .unwrap();
+        }
+        f.mem
+            .write(GuestAddr(r.rings + 4), &4u32.to_le_bytes())
+            .unwrap();
+        assert_eq!(resize(&mut f, r.fd, p, (8, 0, 0)), 0);
+        let array = u64::from(u32_at(&f, p + 64));
+        let (rings, sqes) = map_queues(&mut f, r.fd);
+        let named: Vec<u32> = (0..4).map(|i| u32_at(&f, rings + array + 4 * i)).collect();
+        assert_eq!(named, [0, 1, u32::MAX, 3]);
+        let moved: Vec<u32> = (0..4).map(|i| u32_at(&f, sqes + 64 * i + 32)).collect();
+        assert_eq!(moved, [3, 1, 0, 4]);
+        // The bad index is still dropped, and ends that submission.
+        assert_eq!(f.ret(426, &[r.fd, 4, 0, GETEVENTS]), 2);
+        assert_eq!(u32_at(&f, rings + 32), 1);
+        assert_eq!(f.ret(426, &[r.fd, 4, 3, GETEVENTS]), 1);
+        let cqes: Vec<u32> = (0..3).map(|i| u32_at(&f, rings + 64 + 16 * i)).collect();
+        assert_eq!(cqes, [3, 1, 4]);
+    }
+
+    #[test]
+    fn a_resize_keeps_a_large_entry_of_a_mixed_queue_whole() {
+        let mut f = fixture();
+        let p = DATA + 0x1100;
+        // Completions: one of 16 bytes, then one of 32 at entry 1. In a
+        // queue of two entries its halves would be the last and the first.
+        let r = ring_with(&mut f, DEFERRED | 1 << 18);
+        push(&mut f, &r, 0, &sqe(0, 1));
+        push(&mut f, &r, 1, &nop32(0, 2, [5, 6]));
+        assert_eq!(f.ret(426, &[r.fd, 2, 1, GETEVENTS]), 2);
+        assert_eq!(u32_at(&f, r.rings + 12), 3);
+        f.mem
+            .write(GuestAddr(r.rings + 8), &1u32.to_le_bytes())
+            .unwrap();
+        assert_eq!(resize(&mut f, r.fd, p, (2, 2, CQSIZE)), errno(EOVERFLOW));
+        assert_eq!(resize(&mut f, r.fd, p, (2, 4, CQSIZE)), 0);
+        let (rings, _) = map_queues(&mut f, r.fd);
+        let words: Vec<u32> = [0, 12, 16, 24]
+            .map(|at| u32_at(&f, rings + 64 + 16 + at))
+            .into();
+        assert_eq!(words, [2, 1 << 15, 5, 6]);
+        // Its second half is no completion of its own, whatever it holds:
+        // one whose words would read as the flag stays whole too.
+        let r = ring_with(&mut f, DEFERRED | 1 << 18);
+        push(&mut f, &r, 0, &nop32(0, 2, [5, 1 << 47]));
+        assert_eq!(f.ret(426, &[r.fd, 1, 1, GETEVENTS]), 1);
+        assert_eq!(resize(&mut f, r.fd, p, (2, 2, CQSIZE)), 0);
+        // Submissions: a 128-byte NOP in entries 3 and 4, with a queue of
+        // four entries, and the second half from the entry after the first
+        // whatever the array names.
+        let r = ring_with(&mut f, DEFERRED | 1 << 19);
+        assert_eq!(resize(&mut f, r.fd, p, (8, 0, 0)), 0);
+        let array = u64::from(u32_at(&f, p + 64));
+        let (rings, sqes) = map_queues(&mut f, r.fd);
+        for slot in 0..8u64 {
+            f.mem
+                .write(GuestAddr(sqes + 64 * slot), &sqe(0, 10 + slot))
+                .unwrap();
+            f.mem
+                .write(
+                    GuestAddr(rings + array + 4 * slot),
+                    &(slot as u32).to_le_bytes(),
+                )
+                .unwrap();
+        }
+        f.mem.write(GuestAddr(sqes + 64 * 3), &sqe(63, 13)).unwrap();
+        f.mem
+            .write(GuestAddr(rings + array + 4 * 4), &6u32.to_le_bytes())
+            .unwrap();
+        f.mem
+            .write(GuestAddr(rings + 4), &3u32.to_le_bytes())
+            .unwrap();
+        assert_eq!(f.ret(426, &[r.fd, 3, 3, GETEVENTS]), 3);
+        f.mem
+            .write(GuestAddr(rings + 4), &6u32.to_le_bytes())
+            .unwrap();
+        assert_eq!(resize(&mut f, r.fd, p, (4, 0, 0)), errno(EOVERFLOW));
+        assert_eq!(resize(&mut f, r.fd, p, (16, 0, 0)), 0);
+        let array = u64::from(u32_at(&f, p + 64));
+        let (rings, sqes) = map_queues(&mut f, r.fd);
+        let moved: Vec<u32> = (3..6).map(|i| u32_at(&f, sqes + 64 * i + 32)).collect();
+        assert_eq!(moved, [13, 14, 15]);
+        let named: Vec<u32> = (3..6).map(|i| u32_at(&f, rings + array + 4 * i)).collect();
+        assert_eq!(named, [3, 4, 5]);
+        assert_eq!(f.ret(426, &[r.fd, 3, 5, GETEVENTS]), 3);
+        // With no entry after it to submit, its first half alone moves.
+        let r = ring_with(&mut f, DEFERRED | 1 << 19);
+        assert_eq!(resize(&mut f, r.fd, p, (8, 0, 0)), 0);
+        let array = u64::from(u32_at(&f, p + 64));
+        let (rings, sqes) = map_queues(&mut f, r.fd);
+        f.mem.write(GuestAddr(sqes + 64), &sqe(63, 1)).unwrap();
+        for (at, value) in [(0, 1), (4, 2), (array + 4, 1)] {
+            f.mem
+                .write(GuestAddr(rings + at), &(value as u32).to_le_bytes())
+                .unwrap();
+        }
+        assert_eq!(resize(&mut f, r.fd, p, (2, 0, 0)), 0);
     }
 
     #[test]
@@ -11478,7 +11654,7 @@ mod io_uring {
     }
 
     #[test]
-    fn queries_answer_what_linux_7_0_knows() {
+    fn queries_answer_what_linux_master_knows() {
         let mut f = fixture();
         let page = f.ret(9, &[0, 0x10000, 3, 0x22, u64::MAX, 0]);
         let (hdr, data) = (page, page + 0x100);
@@ -11487,11 +11663,10 @@ mod io_uring {
         for word in [65u32, 38] {
             opcodes.extend_from_slice(&word.to_le_bytes());
         }
-        // The features are Linux master's, as the ring's are.
         for mask in [(1u64 << 19) - 1, (1 << 21) - 1, 0xff, 0x7f] {
             opcodes.extend_from_slice(&mask.to_le_bytes());
         }
-        opcodes.extend_from_slice(&3u32.to_le_bytes());
+        opcodes.extend_from_slice(&4u32.to_le_bytes());
         opcodes.extend_from_slice(&0u32.to_le_bytes());
         // The whole answer, with a ring or without.
         let r = ring(&mut f);
@@ -11515,19 +11690,21 @@ mod io_uring {
             bytes(&f, data, 65),
             [&opcodes[..], &[0; 16], &[0xaa]].concat()
         );
-        // Zero-copy receive, and the rings' header.
+        // Zero-copy receive, its events, and the rings' header.
         let zcrx = [
-            &1u64.to_le_bytes()[..],
+            &3u64.to_le_bytes()[..],
             &1u64.to_le_bytes(),
-            &2u32.to_le_bytes(),
-            &1u32.to_le_bytes(),
-            &8u32.to_le_bytes(),
+            &4u32.to_le_bytes(),
+            &3u32.to_le_bytes(),
+            &128u32.to_le_bytes(),
             &64u32.to_le_bytes(),
             &0u64.to_le_bytes(),
         ]
         .concat();
         let scq = [&64u64.to_le_bytes()[..], &64u64.to_le_bytes()].concat();
-        for (op, answer) in [(1, zcrx), (2, scq)] {
+        let mut events = [3u32, 16, 8].map(u32::to_le_bytes).concat();
+        events.resize(48, 0);
+        for (op, answer) in [(1, zcrx), (2, scq), (3, events)] {
             f.mem.write(GuestAddr(data), &[0xaa; 48]).unwrap();
             query_header(&mut f, hdr, 0, data, (op, 48, 0, 0));
             assert_eq!(f.ret(427, &[blind, QUERY, hdr, 0]), 0);
@@ -11536,18 +11713,26 @@ mod io_uring {
             let zeros = vec![0; 48 - len];
             assert_eq!(bytes(&f, data, 48), [&answer[..], &zeros[..]].concat());
         }
-        // Linux 7.0 zeros the whole size, where master refuses more than a
-        // page (E2BIG).
+        // Up to a page of zeros; a larger size ends the chain, and writes
+        // nothing, whatever the subject.
         f.mem.write(GuestAddr(data), &[0xaa; 0x3000]).unwrap();
-        query_header(&mut f, hdr, 0, data, (2, 0x2000, 0, 0));
+        query_header(&mut f, hdr, 0, data, (2, 0x1000, 0, 0));
         assert_eq!(f.ret(427, &[blind, QUERY, hdr, 0]), 0);
         assert_eq!(query_result(&f, hdr), (0, 16));
-        assert!(bytes(&f, data + 16, 0x2000 - 16).iter().all(|&b| b == 0));
-        assert_eq!(bytes(&f, data + 0x2000, 1), [0xaa]);
+        assert!(bytes(&f, data + 16, 0x1000 - 16).iter().all(|&b| b == 0));
+        assert_eq!(bytes(&f, data + 0x1000, 1), [0xaa]);
+        for op in [2, 100] {
+            f.mem.write(GuestAddr(data), &[0xaa; 16]).unwrap();
+            query_header(&mut f, hdr, 0, data, (op, 0x1001, 0, 0));
+            let e2big = errno(Errno(7));
+            assert_eq!(f.ret(427, &[blind, QUERY, hdr, 0]), e2big, "{op}");
+            assert_eq!(query_result(&f, hdr), (0, 0x1001));
+            assert_eq!(bytes(&f, data, 16), [0xaa; 16]);
+        }
     }
 
     #[test]
-    fn queries_check_their_headers_as_linux_7_0_does() {
+    fn queries_check_their_headers_as_linux_does() {
         let mut f = fixture();
         let page = f.ret(9, &[0, 0x10000, 3, 0x22, u64::MAX, 0]);
         let (hdr, data) = (page, page + 0x100);
@@ -11558,11 +11743,10 @@ mod io_uring {
         assert_eq!(f.ret(427, &[blind, QUERY, hdr, 1]), einval);
         assert_eq!(f.ret(427, &[blind, QUERY, 0x10, 0]), efault);
         // A header's error is its result, and zeros its data; the next
-        // header is still read. Master's `IO_URING_QUERY_ZCRX_EVENT` (3) is
-        // unknown to 7.0.
+        // header is still read.
         let next = hdr + 0x40;
         for (op, size, result, resv, e) in [
-            (3, 16, 0, 0, EOPNOTSUPP),
+            (4, 16, 0, 0, EOPNOTSUPP),
             (u32::MAX, 16, 0, 0, EOPNOTSUPP),
             (0, 16, 0, 1, Errno::EINVAL),
             (0, 16, -1, 0, Errno::EINVAL),
@@ -11588,10 +11772,10 @@ mod io_uring {
         // An unknown subject's data is only written; a known one's is read
         // first, and its header stays as it was.
         let hole = f.ret(9, &[0, 4096, 0, 0x22, u64::MAX, 0]);
-        query_header(&mut f, hdr, 0, hole, (3, 0, 0, 0));
+        query_header(&mut f, hdr, 0, hole, (4, 0, 0, 0));
         assert_eq!(f.ret(427, &[blind, QUERY, hdr, 0]), 0);
         assert_eq!(query_result(&f, hdr), (-(EOPNOTSUPP.0), 0));
-        query_header(&mut f, hdr, 0, hole, (3, 8, 0, 0));
+        query_header(&mut f, hdr, 0, hole, (4, 8, 0, 0));
         assert_eq!(f.ret(427, &[blind, QUERY, hdr, 0]), efault);
         query_header(&mut f, hdr, 0, hole, (0, 48, 0, 0));
         assert_eq!(f.ret(427, &[blind, QUERY, hdr, 0]), efault);
@@ -11611,7 +11795,7 @@ mod io_uring {
         let chain = |f: &mut Fixture, n: u64| {
             for i in 0..n {
                 let next = if i + 1 < n { headers + 40 * (i + 1) } else { 0 };
-                query_header(f, headers + 40 * i, next, 0, (3, 0, 0, 0));
+                query_header(f, headers + 40 * i, next, 0, (4, 0, 0, 0));
             }
         };
         chain(&mut f, 999);
@@ -11648,7 +11832,7 @@ mod io_uring {
     }
 
     #[test]
-    fn napi_settings_go_back_as_linux_7_0_gives_them() {
+    fn napi_settings_go_back_as_linux_gives_them() {
         let mut f = fixture();
         let arg = f.ret(9, &[0, 4096, 3, 0x22, u64::MAX, 0]);
         let r = ring(&mut f);
@@ -11670,11 +11854,11 @@ mod io_uring {
         napi_arg(&mut f, arg, (1, 1, 0, 0), 0);
         assert_eq!(f.ret(427, &[r.fd, REGISTER_NAPI, arg, 1]), 0);
         assert_eq!(napi_settings(&f, arg), (0, 0, 0, 255));
-        // Linux 7.0 keeps a time past 10 ms, which master cuts to it.
+        // A time past 10 ms is cut to it.
         napi_arg(&mut f, arg, (20_000, 0, 0, 0), 0);
         assert_eq!(f.ret(427, &[r.fd, REGISTER_NAPI, arg, 1]), 0);
         assert_eq!(f.ret(427, &[r.fd, UNREGISTER_NAPI, arg, 1]), 0);
-        assert_eq!(napi_settings(&f, arg), (20_000, 0, 0, 0));
+        assert_eq!(napi_settings(&f, arg), (10_000, 0, 0, 0));
         // Each ring has its own.
         let other = ring(&mut f);
         napi_arg(&mut f, arg, (0, 0, 0, 0), 0);

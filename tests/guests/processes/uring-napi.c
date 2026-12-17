@@ -62,6 +62,13 @@ static void settings(void) {
     printf("unregister-null %ld\n", reg(UNREGISTER_NAPI, NULL, 1));
     r = napi(0, 0, 0, 0, &a);
     show("after", r, &a);
+    /* A time past 10 ms is cut to it. */
+    static const uint32_t times[] = {9999, 10000, 10001, UINT32_MAX};
+    for (unsigned i = 0; i < sizeof times / sizeof *times; i++) {
+        napi(0, 0, times[i], 0, NULL);
+        r = reg(UNREGISTER_NAPI, &a, 1);
+        show("capped", r, &a);
+    }
 }
 
 static void arguments(void) {

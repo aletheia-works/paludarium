@@ -1329,24 +1329,35 @@ still follow 7.0 and are moving to master
   in master (9ed19503a7b3). On 7.0 only some do: a failed
   `IORING_OP_MKDIRAT` or `IORING_OP_FSYNC`, for one, lets its link go on,
   so the differential tests compare those links on the latest kernel only.
-  Large completions follow 7.0 where master changed them after it, and
-  the differential tests do not compare these points. In master, a
-  completion that is no request's zeros the other 16 bytes of a 32-byte
-  entry (f11a16c82001); in 7.0 and here, they stay as they were. In master,
-  the empty `IORING_CQE_F_SKIP` entry is only in mixed queues, and only
-  when there is room for it and the 32-byte completion after
-  (210775174428, 4f3c75125533), and a 32-byte completion in an
-  `IORING_SETUP_CQE32` queue needs one free entry, not two
-  (ab5853c068b1). In master, an `IORING_OP_MSG_RING` that passes
-  `IORING_CQE_F_32` to a ring with neither `_CQE32` nor `_CQE_MIXED` is
-  `EINVAL` (15cd3ccf9b17); 7.0 and this emulator post it, and its other
-  16 bytes zero the next entry. One point follows master: once a 32-byte
-  completion finds no room, the completions after it wait in the kernel
-  behind it. In 7.0, a 16-byte completion later in the same batch could
-  still take the entry the 32-byte one left; master's 78f9c9cffef0 stops
-  that. An
-  `IORING_OP_SHUTDOWN`, an `IORING_OP_FSYNC`
-  and a file request run while `io_uring_enter` takes them, where Linux
+  Large completions, resized rings, the answers of `IORING_REGISTER_QUERY`
+  and the NAPI registrations follow master where Linux 7.0 differs. The
+  differential tests compare these on the latest kernel only: a completion
+  that is no request's zeros the other 16 bytes of a 32-byte entry
+  (f11a16c82001), which 7.0 leaves as they were; the empty
+  `IORING_CQE_F_SKIP` entry is only in mixed queues, and only when there is
+  room for it and the 32-byte completion after (210775174428, 4f3c75125533),
+  where 7.0 writes it with no room for the other; an `IORING_OP_MSG_RING`
+  that passes `IORING_CQE_F_32` to a ring with neither `_CQE32` nor
+  `_CQE_MIXED` is `EINVAL` (15cd3ccf9b17), where 7.0 posts it and zeros the
+  next entry; a completion with `IORING_CQE_F_32` in an `IORING_SETUP_CQE32`
+  queue needs one free entry, where 7.0 asks for two (ab5853c068b1); and
+  `IORING_REGISTER_QUERY` gives master's answers and knows
+  `IO_URING_QUERY_ZCRX_EVENT`, `EOPNOTSUPP` on 7.0. Only unit tests hold two
+  more. Once a 32-byte completion finds no room, the completions after it
+  wait in the kernel behind it, where in 7.0 a 16-byte one later in the same
+  batch could still take the entry left (78f9c9cffef0). And
+  `IORING_REGISTER_RESIZE_RINGS` moves the entries the submission queue's
+  array names and writes the new array (1fe703cc70), where 7.0 leaves the
+  new one zeroed, so an entry waiting there is submitted as entry 0; it
+  keeps a 32-byte completion and a 128-byte operation of a mixed queue
+  whole, and a resize that would wrap one is `EOVERFLOW` (0edf1930b8,
+  0feb5bcd2d), where 7.0 splits them; and it moves entries whose indices
+  wrap past 2³² (e8dee8d549), which 7.0 leaves behind. Some of the CI
+  runners' 7.0 kernels have these fixes to resizing and others have not, so
+  no differential test can compare them. All of those kernels have master's
+  limits on a query's size (`E2BIG` past a page, ba77efee1b) and on a
+  busy-poll time (10 ms, df8599ee18).
+  An `IORING_OP_SHUTDOWN`, an `IORING_OP_FSYNC` and a file request run while `io_uring_enter` takes them, where Linux
   runs them, but for a close and some opens and advice, in a worker, so
   their completions can come before those Linux posts first, and an open of
   a FIFO that may create it waits there. A file that `IORING_OP_MSG_RING`
@@ -1386,19 +1397,9 @@ still follow 7.0 and are moving to master
   8192, Ubuntu's x86-64 `NR_CPUS`; a kernel without
   `CONFIG_NET_RX_BUSY_POLL` gives `EOPNOTSUPP`. The differential tests
   compare neither the first time nor that bound, which depend on the
-  system. The NAPI registrations follow Linux 7.0 where master differs, which the
-  differential tests do not compare: a busy-poll time past 10 ms is kept
-  whole, where master cuts it to 10 ms. `IORING_REGISTER_QUERY` answers what Linux 7.0 knows,
-  including the setup flags above that give `EINVAL` here and zero-copy
-  receive, which has no registration here, but with Linux master's features,
-  which the ring reports. It follows 7.0 where master
-  differs, which the differential tests do not compare, nor the answers'
-  values, which depend on the kernel's version and build (they check only
-  that the kernel knows at least 7.0's): a header's size past a page is
-  zeroed whole, where master refuses it (`E2BIG`); master's fourth subject
-  (`IO_URING_QUERY_ZCRX_EVENT`) is `EOPNOTSUPP`; and the zero-copy receive
-  answer has 7.0's registration flags, features and refill ring header
-  size.
+  system. `IORING_REGISTER_QUERY` answers what Linux
+  master knows, including the setup flags above that give `EINVAL` here and
+  zero-copy receive, which has no registration here.
   Registered files, buffers, buffer rings and regions follow Linux master
   where 7.0, the kernel the differential tests run on, differs. Unit
   tests hold these points, and the differential tests compare the first,
@@ -1418,13 +1419,7 @@ still follow 7.0 and are moving to master
   RLIMIT_MEMLOCK for the whole power of two allocated if it fits (7.0: for
   the region's). A mapping at an offset no region of a ring has is `EINVAL`
   (7.0: `ENOMEM`).
-  `IORING_REGISTER_RESIZE_RINGS` follows Linux
-  7.0, which the test runners' kernel is; Linux master differs, and the
-  differential tests do not compare these points: it rewrites the submission queue's array, where 7.0 leaves
-  the new one zeroed, so an entry waiting there is submitted as entry 0;
-  it keeps a 32-byte entry of a mixed queue
-  whole, failing a resize that would wrap it (`EOVERFLOW`); and it moves
-  entries whose indices wrap past 2³², which 7.0 leaves behind. No io-wq worker runs: the CPU mask of
+  No io-wq worker runs: the CPU mask of
   `IORING_REGISTER_IOWQ_AFF` is read and not kept, and every CPU counts as
   one the thread's cpuset allows, where Linux refuses a CPU its cpuset
   leaves out, or one that may be added but is not online (`EINVAL`). The

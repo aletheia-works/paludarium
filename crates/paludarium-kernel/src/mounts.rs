@@ -1074,7 +1074,7 @@ fn remount(
         requested & MS_RDONLY != 0,
         mask,
         requested,
-        flags,
+        Some(flags),
     )?;
     follows_none(c, flags);
     Ok(0)
@@ -1083,7 +1083,7 @@ fn remount(
 /// `reconfigure_super` of `found`'s superblock as `asked` asks, with the
 /// flags in `mask` taken from `requested` and read-only with `read_only`
 /// (`EBUSY` with a file open for writing on it), then tmpfs's own
-/// (`shmem_reconfigure`); the mount then takes `flags`.
+/// (`shmem_reconfigure`); the mount then takes `flags`, if any.
 fn reconfigure_superblock(
     c: &Context<'_>,
     found: &Target,
@@ -1091,7 +1091,7 @@ fn reconfigure_superblock(
     read_only: bool,
     mask: u64,
     requested: u64,
-    flags: u32,
+    flags: Option<u32>,
 ) -> Result<(), Refused> {
     let mut message = String::new();
     c.files
@@ -1843,7 +1843,7 @@ fn umount(c: &mut Context<'_>, ptr: u64, flags: u64) -> Result<u64, Errno> {
         // `do_umount_root`: its superblock is remounted read-only, the
         // rest as it was (`EBUSY` with a file open for writing on it).
         if !found.read_only.superblock {
-            namespaced.reconfigure(found.id, true, found.flags, &mut |old| {
+            namespaced.reconfigure(found.id, true, None, &mut |old| {
                 Ok(old.map(|(settings, ..)| settings.clone()))
             })?;
         }

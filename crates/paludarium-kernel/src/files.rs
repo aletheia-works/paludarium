@@ -336,7 +336,10 @@ impl Space {
 fn released_to_notifiers(
     table: &paludarium_vfs::MountTable,
     caches: &Arc<crate::page_cache::PageCaches>,
+    readiness: &Arc<crate::events::ReadinessHub>,
 ) {
+    let readiness = Arc::clone(readiness);
+    table.set_list_hook(Some(Arc::new(move || readiness.changed())));
     let fan = Arc::downgrade(&caches.notify.fan);
     table.set_release_hook(Some(Arc::new(move |id| {
         if let Some(fan) = fan.upgrade() {
@@ -388,9 +391,10 @@ impl Default for Files {
         let dev_names = device_names(None);
         let shmem_charges = paludarium_mmu::ShmemCharges::default();
         let first_mounts = first_table(&lower, None, &dev_names, &shmem_charges);
-        released_to_notifiers(&first_mounts, &caches);
+        let readiness = Arc::default();
+        released_to_notifiers(&first_mounts, &caches, &readiness);
         let files = Self {
-            readiness: Arc::default(),
+            readiness,
             terminal_size: None,
             network: None,
             unix: Arc::default(),
@@ -451,6 +455,16 @@ struct Lefts {
     cwd: Option<Left>,
     root: Option<Left>,
 }
+/// The mounts a process sees ([`FilesView::mount_view`]).
+pub(crate) struct MountView {
+    /// The filesystem of its mount namespace, from its root.
+    pub(crate) fs: Arc<dyn FileSystem>,
+    /// Its root, a path from the machine's.
+    pub(crate) root: Vec<u8>,
+    /// The namespace's mounts.
+    pub(crate) table: Arc<paludarium_vfs::MountTable>,
+}
+
 /// What another process's `/proc/<pid>` shows of a process's files: its
 /// current directory, root, mounts, umask and descriptor table, as long as
 /// they last.
@@ -522,18 +536,17 @@ impl FilesView {
     /// `/proc/<pid>/mountinfo` and `mounts`, which an open keeps to list
     /// the mounts of at each read as that root sees them (Linux's
     /// `mounts_open_common` takes the `mnt_namespace` and the root).
-    pub(crate) fn mount_view(&self) -> Option<(Arc<dyn FileSystem>, Vec<u8>)> {
+    pub(crate) fn mount_view(&self) -> Option<MountView> {
         let space = self.space.upgrade()?;
         let root = self.root.upgrade()?;
         let root = root.lock().unwrap_or_else(PoisonError::into_inner).clone();
-        Some(match root {
+        let space = space.lock().unwrap_or_else(PoisonError::into_inner);
+        let table = Arc::clone(space.namespaced.table());
+        let (fs, root) = match root {
             Some(root) => (root.fs, root.path),
-            None => {
-                let machine =
-                    Arc::clone(&space.lock().unwrap_or_else(PoisonError::into_inner).machine);
-                (machine, b"/".to_vec())
-            }
-        })
+            None => (Arc::clone(&space.machine), b"/".to_vec()),
+        };
+        Some(MountView { fs, root, table })
     }
     pub(crate) fn umask(&self) -> u32 {
         self.umask
@@ -806,7 +819,7 @@ impl Files {
                 &self.shmem_charges,
             ),
         );
-        released_to_notifiers(&self.first_mounts, &self.caches);
+        released_to_notifiers(&self.first_mounts, &self.caches, &self.readiness);
         // The first namespace goes on with the new table: the old one, as it
         // goes, tells fanotify of nothing and does not end the namespace.
         old.set_mount_hook(None);
@@ -10685,7 +10698,11 @@ fn open_path(
         let stat = own_stat(c, crate::proc::stat(0));
         let owner = Arc::new(Mutex::new((stat.uid, stat.gid)));
         Arc::new(crate::proc::mounts_file(
-            (c.files.fs(), c.files.root()),
+            MountView {
+                fs: c.files.fs(),
+                root: c.files.root(),
+                table: c.files.mount_table(),
+            },
             table,
             (flags, stat, owner),
         ))

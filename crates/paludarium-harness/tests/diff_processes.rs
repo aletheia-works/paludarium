@@ -787,6 +787,12 @@ mod linux {
         keys_threads => ("keys-threads", "keys", root),
         // Makes network namespaces, and its checks depend on CAP_SYS_ADMIN.
         mapped_source => ("mapped-source", "mapped-source", root),
+        // Mounts in a mount namespace of its own, which needs CAP_SYS_ADMIN.
+        mount_poll => ("mount-poll", "mount-poll", root),
+        // Mounts as mount-poll does. Master tells a poll of the mounts of a
+        // propagation type or a peer group given by mount(2) or move_mount(2)
+        // (0ae44a20835e).
+        mount_poll_types => ("mount-poll-types", "mount-poll", root, latest),
         // Makes IPC and network namespaces of its own, for the namespace's default limits, and
         // becomes an unprivileged user.
         mqueue_accounts => ("mqueue-accounts", "mqueue", root),

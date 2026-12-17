@@ -245,8 +245,8 @@ kernel.
 
 - Extended attributes stay with a file in memory, through hard links and
   renames and after its last name is gone. As on Linux, `user.*` is for regular
-  files and directories (on others, reading gives `ENODATA` and writing `EPERM`),
-  and in a sticky directory only its owner or a caller with `CAP_FOWNER`
+  files, directories and sockets (on others, reading gives `ENODATA` and writing
+  `EPERM`), and in a sticky directory only its owner or a caller with `CAP_FOWNER`
   changes them (`EPERM`). `trusted.*` shows only with `CAP_SYS_ADMIN`.
   `security.*` and `system.*` ask nothing of the file's access, and
   `security.*` needs `CAP_SYS_ADMIN` to change. A name is from 1 to 255 bytes
@@ -5434,7 +5434,16 @@ kernel.
   process's only) has a line for each of the same mounts, as Linux's
   `show_vfsstat` writes it: `device`, the source, `mounted on`, the mount
   point and `with fstype`, the type, as `mounts` shows them, with no
-  statistics, which only NFS gives. Each file system has its own `st_dev`, as
+  statistics, which only NFS gives. `poll`, `select` and `epoll` always find
+  `mountinfo` and `mounts` readable (`POLLIN` and `POLLRDNORM`). After the
+  mounts of the namespace the open took changed, the first poll of each open
+  file description alone gives `POLLERR` and `POLLPRI` too. A change is a
+  mount that comes in, goes or moves, or is given its flags or propagation
+  type (the ones it had too), one that another namespace propagates
+  included. A mount point's new name, a superblock's options alone
+  (`fspick`) and a detached tree are none. A `dup` and a child share what
+  it has told. `mountstats` has no poll, and `epoll` refuses it (`EPERM`).
+  Each file system has its own `st_dev`, as
   its mounts' lines in `mountinfo` say, so `df` lists every file system. A
   bind mount shares its source's `st_dev`, as in Linux, so `df` leaves it
   out once it has listed that device. A pipe, a socket, a

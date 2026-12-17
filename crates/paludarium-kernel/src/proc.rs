@@ -2276,14 +2276,25 @@ pub(crate) fn comm_writer(
 /// `mountinfo` (`mountinfo` set) or `mounts` of the mount namespace whose
 /// filesystem is `fs`, as `root` sees it, opened with `flags`: a line for
 /// each mount there is at each read, as Linux's `m_start` and
-/// `show_mountinfo` walk the namespace its open took.
+/// `show_mountinfo` walk the namespace its open took. A poll of them tells
+/// of the namespace's changes since ([`paludarium_vfs::MountTable::changes`]);
+/// `mountstats` has no poll.
 pub(crate) fn mounts_file(
-    (fs, root): (Arc<dyn paludarium_vfs::FileSystem>, Vec<u8>),
+    view: crate::files::MountView,
     table: MountTable,
     (flags, stat, owner): (u32, FileStat, Owner),
 ) -> crate::seq::SeqFile {
+    let crate::files::MountView {
+        fs,
+        root,
+        table: mounts,
+    } = view;
     let text = move || render(&fs.mounts(), table, &root);
-    crate::seq::SeqFile::of_task(Box::new(crate::seq::Lines(text)), flags, stat, owner)
+    let file = crate::seq::SeqFile::of_task(Box::new(crate::seq::Lines(text)), flags, stat, owner);
+    if table == MountTable::Stats {
+        return file;
+    }
+    file.telling(Box::new(move || mounts.changes()))
 }
 impl GeneratedFile {
     /// A file of a process's `/proc` directory. The files are 0444, but the

@@ -538,7 +538,7 @@ fn changed(c: &Context<'_>, found: &Target, asked: &Tmpfs) -> Result<(), Refused
     } else {
         found.read_only.superblock
     };
-    reconfigure_superblock(c, found, asked, read_only, mask, asked.sb_set, found.flags)
+    reconfigure_superblock(c, found, asked, read_only, mask, asked.sb_set, None)
 }
 
 /// `fsmount(fs_fd, flags, attr_flags)`, as Linux master's: the flags

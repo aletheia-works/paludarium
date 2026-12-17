@@ -21999,6 +21999,70 @@ fn open_tree_and_move_mount_attach_a_detached_copy() {
     );
 }
 
+/// A poll of `mountinfo` tells once of each change of the mounts, for each
+/// open file apart: as Linux master since its 0ae44a20835e, of a propagation
+/// type and a peer group too, which Linux 7.0 does not tell of.
+#[test]
+fn a_poll_of_mountinfo_tells_of_each_change_once() {
+    let mut f = fixture();
+    let (none, tmpfs) = (put(&mut f, 0, b"none"), put(&mut f, 0x10, b"tmpfs"));
+    let (m, n) = (put(&mut f, 0x40, b"/tmp/m"), put(&mut f, 0x80, b"/tmp/n"));
+    for dir in [m, n] {
+        assert_eq!(f.ret(83, &[dir, 0o755]), 0);
+    }
+    let [info, mounts, stats] = [
+        &b"/proc/self/mountinfo"[..],
+        b"/proc/self/mounts",
+        b"/proc/self/mountstats",
+    ]
+    .map(|path| {
+        let path = put(&mut f, 0xc0, path);
+        f.ret(2, &[path, 0, 0])
+    });
+    // POLLIN, POLLPRI, POLLOUT, POLLRDNORM and POLLWRNORM of one file.
+    fn polled(f: &mut Fixture, fd: u64) -> u16 {
+        let at = GuestAddr(DATA + 0x200);
+        f.mem.write_u64(at, fd | 0x147 << 32).unwrap();
+        assert_eq!(f.ret(7, &[at.0, 1, 0]), 1);
+        (f.mem.read_u64(at).unwrap() >> 48) as u16
+    }
+    let (quiet, changed) = (0x41, 0x4b);
+    assert_eq!(polled(&mut f, info), quiet);
+    assert_eq!(polled(&mut f, stats), 0x145);
+    let (shared, slave, private, unbindable) = (1 << 20, 1 << 19, 1 << 18, 1 << 17);
+    let (remount, bind, fdcwd) = (32, 4096, -100i64 as u64);
+    for (call, arguments, tells) in [
+        (165, [none, m, tmpfs, 0, 0], true),
+        (165, [m, n, 0, bind, 0], true),
+        (165, [0, n, 0, remount | bind, 0], true),
+        (165, [0, n, 0, remount, 0], true),
+        // Linux 7.0 tells of none of these.
+        (165, [0, m, 0, shared, 0], true),
+        (165, [0, m, 0, shared, 0], true),
+        (429, [fdcwd, m, fdcwd, n, 0x100], true),
+        (165, [0, n, 0, slave, 0], true),
+        (165, [0, n, 0, unbindable, 0], true),
+        (165, [0, n, 0, private, 0], true),
+        // A detached tree is in no namespace, and expiry only marks.
+        (428, [fdcwd, n, 1, 0, 0], false),
+        (166, [n, 4, 0, 0, 0], false),
+        (166, [n, 4, 0, 0, 0], true),
+        (166, [m, 2, 0, 0, 0], true),
+    ] {
+        f.ret(call, &arguments);
+        let expected = if tells { changed } else { quiet };
+        for fd in [info, mounts] {
+            let first = polled(&mut f, fd);
+            assert_eq!(
+                (first, polled(&mut f, fd)),
+                (expected, quiet),
+                "{call} {arguments:x?}"
+            );
+        }
+        assert_eq!(polled(&mut f, stats), 0x145);
+    }
+}
+
 /// A new mount namespace has copies of the mounts, with new IDs, on the
 /// same file systems, and mounts of its own; the first keeps its own.
 #[test]

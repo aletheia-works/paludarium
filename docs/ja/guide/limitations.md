@@ -1359,9 +1359,7 @@ paludarium は、まだ若いプロジェクトです。次のことは、今は
 - **拡張属性**：マウントしたホストのディレクトリは、拡張属性のないファイルシステムとして
   振る舞います。読むと見つからず（`ENODATA`）、書くと `EOPNOTSUPP` です。メモリ上では、
   `system.*` の属性はなく（`EOPNOTSUPP`）、tmpfs にはある POSIX ACL
-  （`system.posix_acl_access`）もありません。ソケットのファイルは、CI ランナーの
-  Linux 7.0 と同じく `user.*` の属性を持てません（`EPERM`）。Linux master では
-  ソケットにも持たせます。
+  （`system.posix_acl_access`）もありません。
 - **名前を変えるときのフラグ**：Windows のホストでは、マウントしたディレクトリでの
   `renameat2` は、そのフラグのない Linux のファイルシステムと同じく
   `RENAME_NOREPLACE` も `RENAME_EXCHANGE` も受け付けません（`EINVAL`）。
@@ -1500,6 +1498,11 @@ paludarium は、まだ若いプロジェクトです。次のことは、今は
   マウントも同じです。そのパスがもうそのファイルのファイルシステムに届かない（その後に
   名前が変わった、置き換わった）とき、イベントはそのファイルシステムの最初のマウントの
   ものになります。
+- **`mountinfo` と `mounts` のポーリングの、Linux 7.0 と違うところ**：Linux master と同じく
+  （0ae44a20835e）、`mount` で変えた伝播の種類と、`MOVE_MOUNT_SET_GROUP` で変えたピア
+  グループも、変化として知らせます。CI のランナーの Linux 7.0 が知らせる伝播の変化は、
+  `mount_setattr` によるものだけです。差分テストは、最新のカーネルでだけこれを比べます
+  （[最新のカーネル](../design/quality#the-latest-kernel)）。
 - **`close_range` の、Linux 7.0 と違うところ**：CI の Linux 7.0 は、Linux master にある
   `CLOSE_RANGE_EXCEPT` と `CLOSE_RANGE_CLOEXEC_ONLY`（6939539684ce、06074fbbf092）を
   `EINVAL` にします。差分テストではなく単体テストで確かめています。

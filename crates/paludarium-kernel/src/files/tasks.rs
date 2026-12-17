@@ -475,8 +475,8 @@ fn text(
             .into_bytes(),
         TaskEntry::Setgroups => public.credentials.user.setgroups_text().to_vec(),
         // Nothing once it has ended, whose open is `EINVAL` ([`mounts`]).
-        TaskEntry::Mounts(table) => mounts(task).map_or_else(Vec::new, |(fs, root)| {
-            crate::proc::render(&fs.mounts(), table, &root)
+        TaskEntry::Mounts(table) => mounts(task).map_or_else(Vec::new, |view| {
+            crate::proc::render(&view.fs.mounts(), table, &view.root)
         }),
         // The argument or environment strings as they are in its memory now;
         // nothing for a zombie.
@@ -655,9 +655,7 @@ fn render_stat(task: &Task, permitted: bool, boottime: i64) -> Vec<u8> {
 /// `mountinfo` and `mounts` show; `None` for a task that has ended, whose
 /// open Linux's `mounts_open_common` refuses (`EINVAL`) as it has no
 /// `nsproxy`, the leader of live threads too.
-pub(super) fn mounts(
-    task: &Task,
-) -> Option<(std::sync::Arc<dyn paludarium_vfs::FileSystem>, Vec<u8>)> {
+pub(super) fn mounts(task: &Task) -> Option<super::MountView> {
     if task.state.0 == 'Z' {
         return None;
     }

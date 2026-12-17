@@ -455,7 +455,8 @@ pub(crate) struct Found {
 /// whose own ancestors are not checked, and through each symbolic link on
 /// the way and, when `follow`, the last. Returns what it found. Paths under
 /// `/proc` and `/dev` are not checked. An absolute path or link starts at
-/// the process's root, where `..` stays.
+/// the process's root, where `..` stays, and one that went through a magic
+/// link at the file it led to ([`Files::jumped`]).
 pub(crate) fn walk(
     files: &Files,
     creds: &Credentials,
@@ -464,10 +465,12 @@ pub(crate) fn walk(
     follow: bool,
 ) -> Result<Found, Errno> {
     let follow = follow || raw.last() == Some(&b'/');
-    let start = if raw.first() == Some(&b'/') {
-        files.root()
-    } else {
-        files.path(dir, b".".to_vec())?
+    // A magic link on the way leads to a file the walk goes on from, as from
+    // a starting directory.
+    let (start, raw) = match files.jumped(raw) {
+        Some(at) => (raw[..at].to_vec(), &raw[at..]),
+        None if raw.first() == Some(&b'/') => (files.root(), raw),
+        None => (files.path(dir, b".".to_vec())?, raw),
     };
     let Some(start) = crate::files::resolved(files, &start) else {
         return Ok(Found::default());

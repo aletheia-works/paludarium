@@ -202,6 +202,10 @@ pub struct Files {
     host: Option<Arc<dyn paludarium_host::Host>>,
     /// The thread these files make open file descriptions for.
     pub(crate) opener: Opener,
+    /// The paths the current call read that went through a magic link,
+    /// each with the length of the part the last link led to, where their
+    /// walk goes on from ([`Self::jumped`]). Emptied as each call begins.
+    jumps: std::cell::RefCell<Vec<(Vec<u8>, usize)>>,
 }
 /// The thread whose credentials the open file descriptions it makes take,
 /// as Linux's `alloc_file` takes `current_cred()`: its group, and its ID,
@@ -425,6 +429,7 @@ impl Default for Files {
             caches,
             host: None,
             opener: Opener::default(),
+            jumps: std::cell::RefCell::default(),
         };
         files.caches.add_fs_struct(files.view());
         files
@@ -910,6 +915,22 @@ impl Files {
             .clone();
         self.change_directory(cwd);
         *self.left.lock().unwrap_or_else(PoisonError::into_inner) = left;
+    }
+    /// Where the walk of `path`, as the current call read it, goes on from
+    /// a magic link on the way (`/proc/self/fd/3/name`): the length of the
+    /// part the link led to, whose directories above it Linux's walk does
+    /// not search, as it jumps to the file itself (`nd_jump_link`).
+    pub(crate) fn jumped(&self, path: &[u8]) -> Option<usize> {
+        let jumps = self.jumps.borrow();
+        jumps
+            .iter()
+            .rev()
+            .find(|(p, _)| p == path)
+            .map(|&(_, at)| at)
+    }
+    /// Forgets the paths the last call read ([`Self::jumped`]).
+    pub(crate) fn call_begins(&mut self) {
+        self.jumps.get_mut().clear();
     }
     /// The process's root, a resolved path from the machine's root: `/`
     /// unless `chroot` moved it.
@@ -2128,6 +2149,7 @@ fn through_to_name(c: &Context<'_>, p: Vec<u8>) -> Result<Vec<u8>, Errno> {
         .rposition(|&b| b != b'/')
         .map_or(p.len(), |at| at + 1);
     let through = through_magic_links(c, p[..end].to_vec())?;
+    let landed = c.files.jumped(&through);
     // A link of `/dev` on the way (`/dev/fd/3`) is followed too, so the
     // name is one of the directory it leads to (`/proc/self/fd`); under a
     // root of its own, `/dev` is whatever that root holds.
@@ -2137,6 +2159,10 @@ fn through_to_name(c: &Context<'_>, p: Vec<u8>) -> Result<Vec<u8>, Errno> {
         through
     };
     through.extend_from_slice(&p[end..]);
+    // The walk goes on from where a magic link led, as [`path`]'s does.
+    if let Some(at) = landed {
+        c.files.jumps.borrow_mut().push((through.clone(), at));
+    }
     Ok(through)
 }
 /// [`path`], or [`name_path`] for an open that may make the file
@@ -2162,9 +2188,17 @@ fn through_magic_links(c: &Context<'_>, mut p: Vec<u8>) -> Result<Vec<u8>, Errno
     if p.first() == Some(&b'/') && c.files.root() != b"/" {
         return Ok(p);
     }
+    // How much of `p` the last link led to.
+    let mut landed = None;
+    let done = |p: Vec<u8>, landed: Option<usize>| {
+        if let Some(at) = landed {
+            c.files.jumps.borrow_mut().push((p.clone(), at));
+        }
+        Ok(p)
+    };
     for _ in 0..40 {
         if !p.starts_with(b"/proc/") && !p.starts_with(b"/dev/") {
-            return Ok(p);
+            return done(p, landed);
         }
         let jump = (1..p.len()).filter(|&i| p[i] == b'/').find_map(|i| {
             let prefix = crate::devices::through_link(&p[..i]).unwrap_or_else(|| p[..i].to_vec());
@@ -2175,11 +2209,12 @@ fn through_magic_links(c: &Context<'_>, mut p: Vec<u8>) -> Result<Vec<u8>, Errno
             magic_link_directory(c, &prefix).map(|target| (target, i))
         });
         let Some((target, at)) = jump else {
-            return Ok(p);
+            return done(p, landed);
         };
         // The rest goes on from the directory itself: the root's own `/`
         // is the separator, so no `//` hides the names after it.
         let mut next = target?;
+        landed = Some(next.len());
         let rest = if next.ends_with(b"/") {
             &p[at + 1..]
         } else {

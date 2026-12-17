@@ -3189,6 +3189,46 @@ fn a_pidfds_fdinfo_names_its_process() {
         "{text}"
     );
 }
+/// Below a directory a descriptor holds (`/proc/self/fd/N/name`), the walk
+/// goes on from that directory, so a user who may not search the one above
+/// it still reaches what is below it, until `..` leads back there. A later
+/// call that names the same file by its path searches the way again.
+#[test]
+fn a_walk_below_a_descriptor_does_not_search_the_directories_above_it() {
+    let mut f = fixture();
+    let eacces = errno(Errno::EACCES);
+    let stat = DATA + 0x800;
+    f.ret(95, &[0]);
+    let at = put(&mut f, 0, b"/top");
+    assert_eq!(f.ret(83, &[at, 0o700]), 0);
+    let at = put(&mut f, 0, b"/top/d");
+    assert_eq!(f.ret(83, &[at, 0o777]), 0);
+    let at = put(&mut f, 0, b"/top/d/name");
+    let fd = f.ret(2, &[at, 0o101, 0o666]);
+    assert_eq!(f.ret(3, &[fd]), 0);
+    let at = put(&mut f, 0, b"/top/d");
+    let held = f.ret(2, &[at, 0o10_200_000]);
+    assert!(held < 1024, "{held}");
+    assert_eq!(f.ret(nr::SETUID, &[1000]), 0);
+
+    let below = format!("/proc/self/fd/{held}/name");
+    let at = put(&mut f, 0, below.as_bytes());
+    assert_eq!(f.ret(4, &[at, stat]), 0);
+    let made = format!("/proc/self/fd/{held}/new");
+    let at = put(&mut f, 0, made.as_bytes());
+    assert_eq!(f.ret(83, &[at, 0o755]), 0);
+    let at = put(&mut f, 0, made.as_bytes());
+    assert_eq!(f.ret(84, &[at]), 0);
+    let from = put(&mut f, 0, below.as_bytes());
+    let to = put(&mut f, 0x100, made.as_bytes());
+    assert_eq!(f.ret(82, &[from, to]), 0);
+    assert_eq!(f.ret(82, &[to, from]), 0);
+    let back = format!("/proc/self/fd/{held}/../d/name");
+    let at = put(&mut f, 0, back.as_bytes());
+    assert_eq!(f.ret(4, &[at, stat]), eacces);
+    let at = put(&mut f, 0, b"/top/d/name");
+    assert_eq!(f.ret(4, &[at, stat]), eacces);
+}
 #[test]
 fn proc_fd_links_resolve_at_most_forty_symbolic_links() {
     let mut f = fixture();

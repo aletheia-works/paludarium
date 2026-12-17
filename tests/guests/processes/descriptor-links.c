@@ -308,6 +308,87 @@ static void run(void) {
     rmdir(top);
 }
 
+// One call below a directory a descriptor holds, by `name`, as a user who
+// may not search the directory above it.
+static void below_one(const char *call, const char *name, long r) {
+    int e = errno;
+    printf("below, %s %s: ", call, name);
+    if (r < 0)
+        printf("errno %d\n", e);
+    else
+        printf("%ld\n", r);
+}
+
+// Below a directory a descriptor holds (`/proc/self/fd/3/name`), the walk
+// goes on from the directory itself: the one above it, which a user may not
+// search, is not searched, until `..` leads back into it.
+static void below(void) {
+    char top[] = "/tmp/descriptor-below-XXXXXX", d[64], f[80];
+    need(mkdtemp(top) ? 0 : -1, "mkdtemp");
+    snprintf(d, sizeof d, "%s/d", top);
+    snprintf(f, sizeof f, "%s/name", d);
+    need(mkdir(d, 0777), "mkdir");
+    int made = open(f, O_CREAT | O_WRONLY, 0666);
+    need(made, "open");
+    close(made);
+    int held[2] = {open(d, O_PATH | O_DIRECTORY), open(d, O_RDONLY | O_DIRECTORY)};
+    need(held[0] | held[1], "open");
+    fflush(stdout);
+    pid_t child = fork();
+    if (child == 0) {
+        need(setgroups(0, 0), "setgroups");
+        need(setresgid(65534, 65534, 65534), "setresgid");
+        need(setresuid(65534, 65534, 65534), "setresuid");
+        need(prctl(PR_SET_DUMPABLE, 1), "prctl");
+        struct stat st;
+        below_one("stat", "by its path", stat(f, &st));
+        static const char *const ways[] = {"/proc/self/fd/%d", "/proc/thread-self/fd/%d", "/dev/fd/%d",
+                                           "/proc/%d/fd/%d"};
+        for (int h = 0; h < 2; h++) {
+            for (unsigned w = 0; w < sizeof ways / sizeof *ways; w++) {
+                char at[64], name[96], other[96], label[64];
+                if (w == 3)
+                    snprintf(at, sizeof at, ways[w], getpid(), held[h]);
+                else
+                    snprintf(at, sizeof at, ways[w], held[h]);
+                snprintf(label, sizeof label, "%s %s", h ? "O_RDONLY" : "O_PATH", ways[w]);
+                snprintf(name, sizeof name, "%s/name", at);
+                below_one("stat", label, stat(name, &st));
+                below_one("access", label, access(name, R_OK | W_OK));
+                int fd = open(name, O_RDWR);
+                below_one("open", label, fd < 0 ? fd : 0);
+                if (fd >= 0)
+                    close(fd);
+                below_one("chmod", label, chmod(name, 0666));
+                below_one("truncate", label, truncate(name, 0));
+                snprintf(other, sizeof other, "%s/new", at);
+                below_one("mkdir", label, mkdir(other, 0755));
+                below_one("rmdir", label, rmdir(other));
+                below_one("symlink", label, symlink("name", other));
+                below_one("unlink", label, unlink(other));
+                below_one("rename", label, rename(name, other));
+                below_one("rename back", label, rename(other, name));
+                below_one("link", label, link(name, other));
+                below_one("unlink link", label, unlink(other));
+                snprintf(other, sizeof other, "%s/name/", at);
+                below_one("stat with a slash", label, stat(other, &st));
+                snprintf(other, sizeof other, "%s/../d/name", at);
+                below_one("stat by ..", label, stat(other, &st));
+            }
+        }
+        fflush(stdout);
+        _exit(0);
+    }
+    int status;
+    need(waitpid(child, &status, 0), "waitpid");
+    printf("below ended %d\n", status);
+    close(held[0]);
+    close(held[1]);
+    unlink(f);
+    rmdir(d);
+    rmdir(top);
+}
+
 int main(void) {
     umask(0);
     printf("== as root\n");
@@ -328,5 +409,6 @@ int main(void) {
     int status;
     need(waitpid(child, &status, 0), "waitpid");
     printf("ended %d\n", status);
+    below();
     return 0;
 }

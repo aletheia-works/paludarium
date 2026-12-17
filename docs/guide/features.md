@@ -8995,6 +8995,11 @@ kernel.
   thread that does not lead its process unless it traces it (`ECHILD`). A
   child's exit signal becomes `SIGCHLD` as it runs a program.
 
+- `CLONE_PARENT` makes a child of the caller's parent, whose exit sends what
+  the caller's own would, whatever signal the call named (`clone3` refuses
+  one, `EINVAL`). The init of a PID namespace may not use it (`EINVAL`), and
+  with `CLONE_THREAD` it changes nothing.
+
 - A child's exit sends its parent the signal `clone` named, with the siginfo
   of a `SIGCHLD`, or none; but `SIGCHLD` if the parent has run a program
   since it made the child. Only a child that sends `SIGCHLD` is reaped at

@@ -651,6 +651,7 @@ mod linux {
         // Its maps need CAP_BPF.
         bpf_queue => ("bpf-queue", "bpf", root),
         clone_high_bits => ("clone-high-bits", "process"),
+        clone_parent => ("clone-parent", "clone-parent"),
         clone_sighand => ("clone-sighand", "process"),
         clone_vm => ("clone-vm", "process"),
         command_missing => ("missing", "command"),

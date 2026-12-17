@@ -1117,6 +1117,79 @@ mod process {
         );
     }
     #[test]
+    fn clone_parent_makes_a_child_of_the_callers_parent() {
+        const PARENT: u64 = 0x8000;
+        let none = Errno(10).to_syscall_return();
+        let (mut k, mut t, m) = setup();
+        m.write_u64(GuestAddr(DATA), u64::MAX).unwrap();
+        syscall(&mut k, &mut t, &m, 14, [0, DATA, 0, 8, 0, 0]);
+        // The signal its maker's exit sends, whatever the call names: the
+        // maker's own, SIGCHLD once the maker runs a program, and SIGCHLD
+        // at the exit if the parent has run one since it made the maker.
+        for (maker_execs, parent_execs, waits, sent) in [
+            (false, false, [none, 0, 0, 0], 10),
+            (true, false, [0, none, 0, 0], 17),
+            (false, true, [none, 0, 0, 0], 17),
+        ] {
+            let (mut c, mut ct, cm) = cloned(&mut k, &mut t, &m, 10);
+            if maker_execs {
+                c.processes.exec_renumber(ct.tid, ct.tid);
+            }
+            if parent_execs {
+                k.processes.mark_executed(1);
+            }
+            let (mut g, mut gt, gm) = cloned(&mut c, &mut ct, &cm, PARENT | 12);
+            let pid = u64::from(gt.tid);
+            assert_eq!(syscall(&mut g, &mut gt, &gm, 110, [0; 6]), 1);
+            assert_eq!(looks(&mut k, &mut t, &m, pid), waits);
+            assert_eq!(looks(&mut c, &mut ct, &cm, pid), [none; 4]);
+            finish(&mut g, &mut gt, &gm, ExitStatus::Exited(5));
+            assert_eq!(take_any(&mut k, &mut t, &m), (sent, [1, gt.tid, 5]));
+            assert_eq!(
+                syscall(&mut k, &mut t, &m, 61, [pid, 0, 0x4000_0001, 0, 0, 0]),
+                pid
+            );
+            finish(&mut c, &mut ct, &cm, ExitStatus::Exited(5));
+            assert_eq!(take_any(&mut k, &mut t, &m), (sent, [1, ct.tid, 5]));
+            syscall(&mut k, &mut t, &m, 61, [u64::MAX, 0, 0x4000_0001, 0, 0, 0]);
+        }
+    }
+    #[test]
+    fn clone_parent_of_the_first_process_makes_one_no_one_waits_for() {
+        let none = Errno(10).to_syscall_return();
+        let (mut k, mut t, m) = setup();
+        for end in [ExitStatus::Exited(5), ExitStatus::Signaled(9)] {
+            let (mut c, mut ct, cm) = cloned(&mut k, &mut t, &m, 0x8000 | 17);
+            assert_eq!(syscall(&mut c, &mut ct, &cm, 110, [0; 6]), 0);
+            let pid = ct.tid;
+            assert_eq!(looks(&mut k, &mut t, &m, u64::from(pid)), [none; 4]);
+            finish(&mut c, &mut ct, &cm, end);
+            assert!(k.processes.view(pid).is_none());
+        }
+    }
+    #[test]
+    fn clone_parent_is_refused_to_an_init_and_nothing_to_a_thread() {
+        const PARENT: u64 = 0x8000;
+        // CLONE_VM | FS | FILES | SIGHAND | THREAD.
+        const THREAD: u64 = 0x10f00;
+        let invalid = Errno::EINVAL.to_syscall_return();
+        let (mut k, mut t, m) = setup();
+        assert!(syscall(&mut k, &mut t, &m, 56, [THREAD | PARENT, 0, 0, 0, 0, 0]) < 1 << 22);
+        let (mut other, mut ot) = k.take_child().unwrap();
+        assert_eq!(syscall(&mut other, &mut ot, &m, 39, [0; 6]), 1);
+        other.finish_thread(&mut ot, &m);
+        // CLONE_NEWPID.
+        let (mut c, mut ct, cm) = cloned(&mut k, &mut t, &m, 0x2000_0000 | 17);
+        for flags in [PARENT | 17, THREAD | PARENT] {
+            assert_eq!(
+                syscall(&mut c, &mut ct, &cm, 56, [flags, 0, 0, 0, 0, 0]),
+                invalid,
+                "{flags:#x}"
+            );
+        }
+        assert!(syscall(&mut c, &mut ct, &cm, 56, [17, 0, 0, 0, 0, 0]) < 1 << 22);
+    }
+    #[test]
     fn clone3_with_clone_newtime_keeps_the_exit_signal() {
         // CLONE_NEWTIME (0x80) is a bit of the exit signal in clone's
         // flags: the child of clone3 still has SIGCHLD, so a wait without

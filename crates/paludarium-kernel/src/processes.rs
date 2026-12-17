@@ -875,12 +875,15 @@ impl Processes {
             .then_some(())
             .ok_or(Errno::EPERM)
     }
+    /// Adds process `pid`, which thread `maker` of process `parent` made.
+    /// Its exit sends `exit_signal`; without one (`CLONE_PARENT`) it is a
+    /// child of `parent`'s own parent and sends what `parent`'s exit would.
     pub(crate) fn insert(
         &self,
         pid: u32,
         (parent, maker): (u32, u32),
         group: Arc<ThreadGroup>,
-        (exit_signal, vfork): (i32, Option<Arc<AtomicBool>>),
+        (exit_signal, vfork): (Option<i32>, Option<Arc<AtomicBool>>),
         task: TaskCharge,
         space: Arc<Namespace>,
     ) {
@@ -908,7 +911,16 @@ impl Processes {
                     )
                 },
             );
-        let parent_execs = entries.get(&parent).map_or(0, |p| p.execs);
+        let caller = entries.get(&parent);
+        let (parent, maker, exit_signal, parent_execs) = match (exit_signal, caller) {
+            (None, Some(p)) => (p.parent, p.maker, p.exit_signal, p.parent_execs),
+            (named, p) => (
+                parent,
+                maker,
+                named.unwrap_or(signals::SIGCHLD),
+                p.map_or(0, |p| p.execs),
+            ),
+        };
         // An ID [`Self::allocate_in`] did not hand out (the tests') is in
         // use from here.
         let mut serials = self.serials();
@@ -2104,15 +2116,20 @@ impl Processes {
     /// SIGCHLD if the parent has run another program since. A child that
     /// sends SIGCHLD to a parent that ignores it or set SA_NOCLDWAIT is to be
     /// reaped at once (true), and with SIGCHLD ignored the parent gets no
-    /// signal. A child reaped this way does not
-    /// add its CPU time to the parent's children's, as in Linux, where only a
-    /// wait adds it.
+    /// signal. A child reaped this way does not add its CPU time to the
+    /// parent's children's, as in Linux, where only a wait adds it.
     fn notify_parent(entries: &BTreeMap<u32, Entry>, pid: u32) -> bool {
         let Some(entry) = entries.get(&pid) else {
             return false;
         };
-        let (Some(status), Some(parent)) = (entry.status, entries.get(&entry.parent)) else {
+        let Some(status) = entry.status else {
             return false;
+        };
+        let Some(parent) = entries.get(&entry.parent) else {
+            // The first process made it with CLONE_PARENT: its parent is
+            // outside, and no one here can wait for it.
+            let first = entry.space.is_first() && entry.space.init() == Some(pid);
+            return entry.parent == 0 && !first;
         };
         // The exited init of a nested PID namespace reaps its children.
         if parent.status.is_some()
@@ -4859,6 +4876,7 @@ impl Kernel {
             // CLONE_PTRACE, which ptrace_cloned follows.
             | 0x2000
             | 0x4000
+            | CLONE_PARENT
             | 0x40000
             | 0x80000
             | 0x100000
@@ -4881,7 +4899,8 @@ impl Kernel {
         if flags & 0x800 != 0 && flags & 0x100 == 0 || flags & 0xff > 64 {
             return Err(Errno::EINVAL);
         }
-        if flags & !known != 0 {
+        // The init of a PID namespace makes no sibling.
+        if flags & !known != 0 || flags & CLONE_PARENT != 0 && self.group.unkillable() {
             return Err(Errno::EINVAL);
         }
         if a[1] >= paludarium_types::USER_ADDRESS_LIMIT
@@ -5054,7 +5073,10 @@ impl Kernel {
             pid,
             (self.process.pid, parent.tid),
             group.clone(),
-            ((flags & 0xff) as i32, release.clone()),
+            (
+                (flags & CLONE_PARENT == 0).then_some((flags & 0xff) as i32),
+                release.clone(),
+            ),
             task,
             space,
         );
@@ -6873,6 +6895,8 @@ impl Kernel {
 /// ([`paludarium_loader::LoadedImage::fails`]).
 type Execed = (Vec<crate::files::Descriptor>, bool);
 
+/// `CLONE_PARENT`: the new process is a child of its maker's parent.
+pub(crate) const CLONE_PARENT: u64 = 0x8000;
 /// `clone3`'s own flag: reset the signal handlers in the child.
 pub(crate) const CLONE_CLEAR_SIGHAND: u64 = 1 << 32;
 /// The namespace flags of `clone`'s flags, with `clone3`'s `CLONE_NEWTIME`
@@ -6948,7 +6972,7 @@ pub(crate) fn clone3_args(
     const LEGACY: u64 = 0xffff_ffff & !0xff;
     const DETACHED: u64 = 0x400000;
     const SIGHAND: u64 = 0x800;
-    const THREAD_OR_PARENT: u64 = 0x10000 | 0x8000;
+    const THREAD_OR_PARENT: u64 = 0x10000 | CLONE_PARENT;
     // CSIGNAL's bits are clone3's exit_signal; CLONE_NEWTIME (0x80) is the
     // one flag among them.
     if flags & !(LEGACY | 0x80 | CLONE_CLEAR_SIGHAND) != 0

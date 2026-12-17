@@ -3604,11 +3604,13 @@ impl Kernel {
         const VM: u64 = 0x100;
         const SIGHAND: u64 = 0x800;
         const THREAD: u64 = 0x10000;
+        use crate::processes::CLONE_PARENT;
         let flags = a[0];
         let known = VM
             | 0x200
             | 0x400
             | SIGHAND
+            | CLONE_PARENT
             | THREAD
             | 0x40000
             | 0x80000
@@ -3630,6 +3632,11 @@ impl Kernel {
             return Err(Errno::EINVAL);
         }
         if flags & THREAD != 0 && flags & SIGHAND == 0 || flags & SIGHAND != 0 && flags & VM == 0 {
+            return Err(Errno::EINVAL);
+        }
+        // CLONE_PARENT says nothing more of a thread, which has its
+        // process's parent, but the init of a PID namespace may not ask it.
+        if flags & CLONE_PARENT != 0 && self.group.unkillable() {
             return Err(Errno::EINVAL);
         }
         // Nor can it be numbered in another PID namespace than its process,

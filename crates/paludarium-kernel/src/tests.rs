@@ -21460,6 +21460,25 @@ fn mount_checks_in_linux_order() {
     );
     assert_eq!(f.ret(166, &[target, 0]), errno(Errno::EPERM));
 }
+#[test]
+fn access_through_a_descriptor_link_asks_the_file_s_own_mount_for_noexec() {
+    let mut f = fixture();
+    // A memfd's mount allows execution, though `/proc`'s does not.
+    let name = put(&mut f, 0, b"m");
+    let memfd = f.ret(319, &[name, 0]);
+    let link = put(&mut f, 0x10, format!("/proc/self/fd/{memfd}").as_bytes());
+    assert_eq!(f.ret(21, &[link, 1]), 0); // X_OK
+    // A file of a `noexec` mount is refused through its link too.
+    let (none, tmpfs) = (put(&mut f, 0x40, b"none"), put(&mut f, 0x50, b"tmpfs"));
+    let target = put(&mut f, 0x60, b"/tmp/x");
+    assert_eq!(f.ret(83, &[target, 0o755]), 0);
+    assert_eq!(f.ret(165, &[none, target, tmpfs, 8, 0]), 0); // MS_NOEXEC
+    let file = put(&mut f, 0x80, b"/tmp/x/run");
+    let fd = f.ret(2, &[file, 0o101, 0o755]);
+    let link = put(&mut f, 0xa0, format!("/proc/self/fd/{fd}").as_bytes());
+    assert_eq!(f.ret(21, &[link, 1]), errno(Errno::EACCES));
+    assert_eq!(f.ret(21, &[link, 4]), 0); // R_OK
+}
 /// A tmpfs mount: its own device, size and mode, a line in mountinfo, and
 /// `umount2` in Linux's order.
 #[test]

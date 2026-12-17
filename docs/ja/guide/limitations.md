@@ -1238,6 +1238,9 @@ paludarium は、まだ若いプロジェクトです。次のことは、今は
     `link("/proc/self/fd/3/name", "/top/d/name")`）は、両方でディスクリプタのディレクトリ
     より上も検索するので、1 つ目が `EACCES` になることがあります。Linux はディスクリプタの
     ディレクトリから先だけを検索します。2 つ目は Linux と同じくルートから検索します。
+  - `/proc/self/fd` の pidfd のリンクを `O_PATH` で開くと、ふつうの pidfd になり、
+    pidfd の呼び出し（`pidfd_send_signal` や `waitid` の `P_PIDFD` など）がそれを
+    受け付けます。Linux ではパスだけのディスクリプタになり、それらは `EBADF` で断ります。
   - `memfd_secret` のページのフォールトは、フォールトしたプロセスの最後のシステムコールの
     ときの `RLIMIT_MEMLOCK` で決めます（システムコールの前は、作ったプロセスのものです）。
     数えるのは `memfd_secret` のファイルのページと `io_uring` の登録したバッファー、バッファーのリング、領域だけです。

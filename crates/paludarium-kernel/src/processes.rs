@@ -144,6 +144,10 @@ struct Entry {
     /// The signal its exit sends the parent (clone's CSIGNAL bits); only a
     /// SIGCHLD child can be reaped automatically.
     exit_signal: i32,
+    /// How many programs its parent had run when it made this child: once
+    /// the parent has run another, the child's exit sends SIGCHLD whatever
+    /// `exit_signal` is.
+    parent_execs: u64,
     /// PR_SET_CHILD_SUBREAPER: orphaned descendants come to this process
     /// rather than to the first one. Not inherited on fork, kept on exec.
     subreaper: bool,
@@ -567,6 +571,7 @@ impl Processes {
                     continue_report: false,
                     children_cpu: 0,
                     exit_signal: signals::SIGCHLD,
+                    parent_execs: 0,
                     subreaper: false,
                     ptracer: None,
                     dumped: false,
@@ -903,6 +908,7 @@ impl Processes {
                     )
                 },
             );
+        let parent_execs = entries.get(&parent).map_or(0, |p| p.execs);
         // An ID [`Self::allocate_in`] did not hand out (the tests') is in
         // use from here.
         let mut serials = self.serials();
@@ -934,6 +940,7 @@ impl Processes {
                 continue_report: false,
                 children_cpu: 0,
                 exit_signal,
+                parent_execs,
                 subreaper: false,
                 ptracer: None,
                 dumped: false,
@@ -1442,12 +1449,14 @@ impl Processes {
     }
     /// As thread `tid` runs a new program as process `pid`'s leader, it
     /// keeps its own parent-death signal and the children it made, as the
-    /// task does in Linux, under its new number.
+    /// task does in Linux, under its new number. The process's exit sends
+    /// SIGCHLD from now on, whatever clone asked for.
     pub(crate) fn exec_renumber(&self, pid: u32, tid: u32) {
         let mut entries = self.entries.lock().unwrap_or_else(PoisonError::into_inner);
         if let Some(entry) = entries.get_mut(&pid) {
             let own = entry.death_signals.remove(&tid);
             entry.death_signals = own.map(|number| (pid, number)).into_iter().collect();
+            entry.exit_signal = signals::SIGCHLD;
         }
         for child in entries.values_mut() {
             if child.parent == pid && child.maker == tid {
@@ -2091,9 +2100,11 @@ impl Processes {
             .map(|_| init)
     }
     /// Tells the parent of `pid`, which has exited, as Linux's
-    /// do_notify_parent: a SIGCHLD child of a parent that ignores SIGCHLD or
-    /// set SA_NOCLDWAIT is to be reaped at once (true), and with SIGCHLD
-    /// ignored the parent gets no signal. A child reaped this way does not
+    /// do_notify_parent: by the signal its `clone` named (none for 0), but by
+    /// SIGCHLD if the parent has run another program since. A child that
+    /// sends SIGCHLD to a parent that ignores it or set SA_NOCLDWAIT is to be
+    /// reaped at once (true), and with SIGCHLD ignored the parent gets no
+    /// signal. A child reaped this way does not
     /// add its CPU time to the parent's children's, as in Linux, where only a
     /// wait adds it.
     fn notify_parent(entries: &BTreeMap<u32, Entry>, pid: u32) -> bool {
@@ -2111,7 +2122,12 @@ impl Processes {
             return true;
         }
         let (ignored, no_wait) = parent.group.child_exit_disposition();
-        let reap = entry.exit_signal == signals::SIGCHLD && (ignored || no_wait);
+        let number = if entry.parent_execs == parent.execs {
+            entry.exit_signal
+        } else {
+            signals::SIGCHLD
+        };
+        let reap = number == signals::SIGCHLD && (ignored || no_wait);
         let (code, status) = match status {
             ExitStatus::Signaled(signal) if entry.dumped => (signals::CLD_DUMPED, signal),
             ExitStatus::Signaled(signal) => (signals::CLD_KILLED, signal),
@@ -2120,7 +2136,8 @@ impl Processes {
         };
         if !(reap && ignored) {
             let cpu = entry.group.process_times();
-            parent.group.notify_child(
+            parent.group.notify_exit(
+                number,
                 code,
                 signals::ChildSignal {
                     pid: parent.space.number(pid),
@@ -2159,6 +2176,8 @@ impl Processes {
     /// (`while_each_thread`), or with `only_thread` (`__WNOTHREAD`) those of
     /// `tid` alone; a child whose maker has ended is the first live
     /// thread's, as in [`Self::children_of_thread`]. With `keep` (WNOWAIT) nothing is consumed.
+    /// `wait.signals` narrows the children to those whose exit sends such a
+    /// signal, but for one the waiter traces.
     /// `ECHILD` when no child can be waited for: as in `do_wait`, an exited
     /// child counts only with WEXITED or WCONTINUED. The child is given as
     /// the waiter's PID namespace `space` numbers it.
@@ -2187,6 +2206,9 @@ impl Processes {
                     Wanted::Pid(wanted) => pid == wanted,
                     Wanted::Pgid(pgid) => entry.pgid == pgid,
                 }
+                // One the waiter traces is taken whatever its exit sends.
+                && (wait.signals.take(entry.exit_signal)
+                    || self.traces.tracer_of(pid) == Some(parent))
         };
         if !entries.iter().any(|(&pid, entry)| {
             matching(pid, entry) && (entry.status.is_none() || wait.exits || wait.continues)
@@ -3137,10 +3159,40 @@ impl Processes {
 /// What a wait reports, and whether it consumes it (see [`Processes::reap`]).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct WaitFor {
+    pub signals: ExitSignals,
     pub keep: bool,
     pub exits: bool,
     pub stops: bool,
     pub continues: bool,
+}
+/// The children a wait takes by the signal their exit sends.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum ExitSignals {
+    #[default]
+    Sigchld,
+    /// `__WCLONE`: any but `SIGCHLD`, or none.
+    Others,
+    /// `__WALL`, which `__WCLONE` with it does not narrow.
+    Every,
+}
+impl ExitSignals {
+    /// What a wait's `options` ask for.
+    fn of(options: u64) -> Self {
+        if options & WALL != 0 {
+            Self::Every
+        } else if options & WCLONE != 0 {
+            Self::Others
+        } else {
+            Self::Sigchld
+        }
+    }
+    fn take(self, number: i32) -> bool {
+        match self {
+            Self::Sigchld => number == signals::SIGCHLD,
+            Self::Others => number != signals::SIGCHLD,
+            Self::Every => true,
+        }
+    }
 }
 /// A child's event a wait reports.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -3170,6 +3222,8 @@ const WEXITED: u64 = 4;
 const WNOWAIT: u64 = 0x0100_0000;
 /// `__WNOTHREAD`: only what the calling thread traces.
 const WNOTHREAD: u64 = 0x2000_0000;
+const WALL: u64 = 0x4000_0000;
+const WCLONE: u64 = 0x8000_0000;
 const PIDFD_NONBLOCK: u64 = 0x800;
 const PIDFD_THREAD: u64 = 0x80;
 /// `O_CLOEXEC`, which a pidfd from `open_by_handle_at` keeps in its flags.
@@ -3236,8 +3290,7 @@ impl Waitid {
         space: Arc<Namespace>,
         (which, id, options): (i32, i32, u32),
     ) -> Result<Self, Errno> {
-        const KNOWN: u64 =
-            WNOHANG | 2 | WEXITED | 8 | WNOWAIT | 0x2000_0000 | 0x4000_0000 | 0x8000_0000;
+        const KNOWN: u64 = WNOHANG | 2 | WEXITED | 8 | WNOWAIT | WNOTHREAD | WALL | WCLONE;
         if u64::from(options) & !KNOWN != 0 || u64::from(options) & (2 | WEXITED | 8) == 0 {
             return Err(Errno::EINVAL);
         }
@@ -3289,6 +3342,7 @@ impl Waitid {
             &self.space,
             self.wanted,
             WaitFor {
+                signals: ExitSignals::of(options),
                 keep: keep || options & WNOWAIT != 0,
                 exits: options & WEXITED != 0,
                 stops: options & 2 != 0,
@@ -4420,7 +4474,7 @@ impl Kernel {
         crate::namespaces::check(flags, credentials.administers_own())?;
         let mut mounts = None;
         if flags & NAMESPACES != 0 {
-            let mut namespaces = own.unshared(flags, &credentials.user.0, credentials.euid)?;
+            let mut namespaces = own.unshared(flags, &credentials)?;
             crate::netconf::inherit_new(&namespaces, flags, self.files.network.as_ref());
             namespaces.user = Arc::clone(&credentials.user.0);
             if flags & NEWNS != 0 {
@@ -4653,6 +4707,7 @@ impl Kernel {
             .filter(|kind| flags & kind.flag() != 0)
             .collect();
         for &kind in &entered {
+            credentials.landlock.namespaces(kind.flag())?;
             let target = namespace(kind);
             let admin = credentials.capable_in(crate::credentials::CAP_SYS_ADMIN, target.owner())
                 && credentials.administers_own();
@@ -4869,12 +4924,7 @@ impl Kernel {
         if namespaces & crate::namespaces::CLONE_NEWIPC != 0 && flags & 0x40000 != 0 {
             return Err(Errno::EINVAL);
         }
-        let mut child_namespaces = own.for_child(
-            namespaces,
-            flags & 0x100 != 0,
-            &credentials.user.0,
-            credentials.euid,
-        )?;
+        let mut child_namespaces = own.for_child(namespaces, flags & 0x100 != 0, &credentials)?;
         crate::netconf::inherit_new(&child_namespaces, namespaces, self.files.network.as_ref());
         child_namespaces.user = Arc::clone(&credentials.user.0);
         let mounts = (namespaces & crate::namespaces::CLONE_NEWNS != 0).then(|| {
@@ -5076,7 +5126,9 @@ impl Kernel {
         space.task(number).unwrap_or(NOBODY)
     }
     fn wait4(&self, thread: &mut Thread, mem: &AddressSpace, a: [u64; 6]) -> Result<u64, Errno> {
-        if a[2] & !(1 | 2 | 8 | 0xe0000000) != 0 {
+        // An `int`, whose sign bit `__WCLONE` is.
+        let options = u64::from(a[2] as u32);
+        if options & !(WNOHANG | 2 | 8 | WNOTHREAD | WALL | WCLONE) != 0 {
             return Err(Errno::EINVAL);
         }
         // -1 is any child, 0 this process's group, below -1 that group, as
@@ -5090,15 +5142,16 @@ impl Kernel {
             pid => Wanted::Pid(Self::named(&space, pid as u32)),
         };
         let wait = WaitFor {
+            signals: ExitSignals::of(options),
             exits: true,
-            stops: a[2] & 2 != 0,
-            continues: a[2] & 8 != 0,
+            stops: options & 2 != 0,
+            continues: options & 8 != 0,
             ..WaitFor::default()
         };
         loop {
             let ticket = self.processes.changed().value();
             if let Some((pid, event, usage, _)) =
-                self.reap_any(thread, &space, wanted, wait, a[2] & WNOTHREAD != 0)?
+                self.reap_any(thread, &space, wanted, wait, options & WNOTHREAD != 0)?
             {
                 let raw = match event {
                     ChildEvent::Exited(ExitStatus::Exited(code)) => (code & 255) << 8,
@@ -5123,7 +5176,7 @@ impl Kernel {
                 }
                 return Ok(u64::from(pid));
             }
-            if a[2] & 1 != 0 {
+            if options & 1 != 0 {
                 return Ok(0);
             }
             self.child_wait(thread, ticket)?;

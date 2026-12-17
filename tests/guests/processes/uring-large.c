@@ -255,9 +255,8 @@ static void completions(void) {
     push_at(&r, 1, &e, 1);
     printf("cqe32 submitted=%ld", enter(&r, 2, 2));
     reap(&r, "");
-    /* A completion that is no request's leaves the other 16 bytes as they
-     * were in Linux 7.0, where master's f11a16c82001 zeroes them: a unit
-     * test keeps that. */
+    /* Linux master zeros the other 16 bytes of a completion that is no
+     * request's too, and 7.0 does not: uring-rings-latest.c has it. */
     done(&r);
 
     /* A mixed queue: IORING_CQE_F_32 and two entries. */

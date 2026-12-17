@@ -134,10 +134,16 @@ pub(crate) const CLOEXEC: u32 = 0x80000;
 /// `POLLWRNORM`.
 pub(crate) const DEFAULT_POLLMASK: u32 = 0x145;
 
+/// `EPOLLIN | EPOLLRDNORM | EPOLLERR | EPOLLPRI`, what a poll gives of a
+/// file of `/proc` that tells of a change: a host or domain name's, or a
+/// list of mounts.
+pub(crate) const CHANGED_POLLMASK: u32 = 0x4b;
+
 /// One poll of `file`, as Linux's `vfs_poll`: its readiness, and what a poll
 /// of it changes. An epoll polls the files it watches
 /// ([`crate::epoll::EpollInstance::poll`]), and a file of `/proc/sys` whose
-/// name changed tells of it once ([`crate::sysctl::polled`]). Looking alone,
+/// name changed, or a list of mounts that did, tells of it once
+/// ([`crate::sysctl::polled`], [`crate::seq::polled`]). Looking alone,
 /// [`FileHandle::readiness`] changes nothing.
 pub(crate) fn poll_file(file: &dyn FileHandle) -> Result<(u32, u64, u64), Errno> {
     if let Some(epoll) = file
@@ -148,6 +154,7 @@ pub(crate) fn poll_file(file: &dyn FileHandle) -> Result<(u32, u64, u64), Errno>
     }
     let ready = file.readiness()?;
     crate::sysctl::polled(file, ready.1);
+    crate::seq::polled(file, ready.1);
     Ok(ready)
 }
 

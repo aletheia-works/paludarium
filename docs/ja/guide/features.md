@@ -210,8 +210,8 @@ master の動作を確かめており、本物のカーネルとは比べてい�
   どこを指していても 0 です。
 
 - 拡張属性はメモリ上のファイルとともに保持し、ハードリンクや名前の変更のあとも、
-  最後の名前がなくなったあとも残ります。Linux と同じく、`user.*` は通常のファイルと
-  ディレクトリ用で（ほかでは読むと `ENODATA`、書くと `EPERM`）、スティッキー
+  最後の名前がなくなったあとも残ります。Linux と同じく、`user.*` は通常のファイル、
+  ディレクトリ、ソケット用で（ほかでは読むと `ENODATA`、書くと `EPERM`）、スティッキー
   ディレクトリでは、その持ち主か `CAP_FOWNER` のある呼び出し元だけが変えられます
   （`EPERM`）。`trusted.*` は `CAP_SYS_ADMIN` があるときだけ見えます。`security.*` と
   `system.*` にはファイルのアクセス権を求めず、`security.*` の変更には
@@ -1875,9 +1875,9 @@ master の動作を確かめており、本物のカーネルとは比べてい�
     成功してマップされたまま残します。
   - `fork` の子は封印を受け継ぎ、`exec` のあとは何も封印されていません。
 
-- io_uring は、差分テストを走らせるカーネルである Linux 7.0 のもので、テストのランナーのカーネルに
-  ある Linux master の変更（NOP の `IOSQE_FIXED_FILE` など）も含みます。操作、登録、setup と
-  `io_uring_enter` のフラグは、それが知っているものです。操作は `IORING_OP_NOP` と `_NOP128`、`IORING_OP_EPOLL_CTL`（libuv が
+- io_uring は、差分テストを走らせるカーネルである Linux 7.0 と違うところでは Linux master の
+  ものです（違いは[制限](./limitations)にあります）。操作、登録、setup と `io_uring_enter` の
+  フラグは、7.0 が知っているものです。操作は `IORING_OP_NOP` と `_NOP128`、`IORING_OP_EPOLL_CTL`（libuv が
   `epoll_ctl` をまとめるのに使います）と `_EPOLL_WAIT`、ファイルの転送 `IORING_OP_READ`、`_READ_MULTISHOT`、`_WRITE`、
   `_READV`、`_WRITEV`、`_FSYNC`、`_READ_FIXED`、`_WRITE_FIXED`、`_READV_FIXED`、`_WRITEV_FIXED`、
   `IORING_OP_FILES_UPDATE`、
@@ -2035,7 +2035,7 @@ master の動作を確かめており、本物のカーネルとは比べてい�
   32 バイトの完了を持たないリングでは `EINVAL` で、知らないフラグも `EINVAL` です。
   `IORING_OP_NOP128` は、128 バイトのエントリーに入れた同じ NOP です。
 
-- 大きなエントリーは Linux 7.0 のもの（`io_uring_sanitise_params`、`rings_size`、
+- 大きなエントリーは Linux master のもの（`io_uring_sanitise_params`、`rings_size`、
   `io_init_req`、`io_get_cqe_overflow`、`io_cqe_cache_refill`）と同じです。
   - `IORING_SETUP_SQE128` は送信キューのエントリーをすべて 128 バイトにし、
     `IORING_SETUP_CQE32` は完了をすべて 32 バイトにします。`IORING_SETUP_SQE_MIXED` と
@@ -2048,11 +2048,12 @@ master の動作を確かめており、本物のカーネルとは比べてい�
     次のエントリーを使います。そのため送信にその二つが残っていて、最初のものが最後のエントリーで
     あってはいけません。送信は二つと数えます。
   - `_CQE32` のキューでは、要求の完了は 32 バイトすべてを書き、自分のもののあとは 0 です。
-    要求のものでない完了（`io_post_aux_cqe`、`io_req_post_cqe`）は最初の 16 バイトだけを書きます。
+    要求のものでない完了（`io_post_aux_cqe`、`io_req_post_cqe`）は残りの 16 バイトを 0 にします。
   - 混在キューでは、32 バイトの完了には `IORING_CQE_F_32` が付き、折り返さない二つのエントリーを
-    使います。最後のエントリーしか残っていないときは、まず `IORING_CQE_F_SKIP` の付いた空の
-    エントリーがそこを埋めます。入らないものは、ほかの完了と同じく、まるごとカーネルで待ちます。
+    使います。最後のエントリーしか残っていないときは、三つとも入る空きがあれば、まず
+    `IORING_CQE_F_SKIP` の付いた空のエントリーがそこを埋めます。入らないものは、ほかの完了と同じく、まるごとカーネルで待ちます。
   - `IORING_OP_MSG_RING` が `IORING_CQE_F_32` を渡した完了も二つのエントリーを使い、二つ目は 0 です。
+    32 バイトの完了を持たないリングでは `EINVAL` です。
 
 - `IORING_SETUP_SQ_REWIND` のリングでは、`io_uring_enter` は毎回、送信キューの最初のエントリーから、
   求められた数だけ（キューの大きさまで）取り出します。末尾は見ず、先頭も動かしません
@@ -2480,7 +2481,9 @@ master の動作を確かめており、本物のカーネルとは比べてい�
     同じく調べます。
   - そのあと、リングのメモリーから読んだ先頭と末尾と、そのあいだのエントリーが移ります。
     各エントリーは、その番号が新しいキューで取る場所に入ります。収まらなければ（`EOVERFLOW`）、
-    リングは今のキューのままです。捨てた数とあふれた数、両方のフラグの語も移り、
+    リングは今のキューのままです。どのエントリーが移るかは古い投入キューの配列が決め、新しい配列は
+    移った場所を指します。キューの終わりを越える番号は、越えたままです。混在キューの大きな
+    エントリーの二つの半分は離れず、折り返すなら収まりません（`EOVERFLOW`）。捨てた数とあふれた数、両方のフラグの語も移り、
     `IORING_SQ_TASKRUN` と `_NEED_WAKEUP` が立ちます。前に作った mapping は古いページのままで、
     それはもう変わりません。そのあとの記述子の `mmap` は新しいページを見せます。
   - `IORING_REGISTER_CLONE_BUFFERS` は `struct io_uring_clone_buffers` を 1 つ取り（`EINVAL`、
@@ -2528,39 +2531,41 @@ master の動作を確かめており、本物のカーネルとは比べてい�
     オフセットだけを通します）。プログラムのページは、あとでそのアドレスに何を mapping しても
     領域のものです。
 
-- `IORING_REGISTER_QUERY` は、リングがあってもなくても（記述子 -1）、Linux 7.0 の `io_query`
-  と同じく、7.0 が知っているものを答えます。
+- `IORING_REGISTER_QUERY` は、リングがあってもなくても（記述子 -1）、Linux master の `io_query`
+  と同じく、master が知っているものを答えます。
   - 数は取らず（`EINVAL`）、`struct io_uring_query_hdr` の連鎖を取ります。ヘッダーを 1 つずつ
     読み（`EFAULT`）、その `next_entry` が指す次のヘッダーへ進み、それが 0 になると終わります。
     1000 番目のヘッダーは、次があってもなくても、連鎖を `ERANGE` で終えます。
-  - ヘッダーは、オペコード（`IO_URING_QUERY_OPCODES`）、ゼロコピー受信（`_ZCRX`）、
-    リングのヘッダー（`_SCQ`）のどれかを尋ねます。ほかの対象の結果は `EOPNOTSUPP` です。
+  - 大きさが 1 ページを越えるヘッダーは、連鎖を `E2BIG` で終えます。
+  - ヘッダーは、オペコード（`IO_URING_QUERY_OPCODES`）、ゼロコピー受信（`_ZCRX`）とそのイベント
+    （`_ZCRX_EVENT`）、リングのヘッダー（`_SCQ`）のどれかを尋ねます。ほかの対象の結果は `EOPNOTSUPP` です。
     知っている対象では、ヘッダーの予約した語か結果が 0 でないか、大きさがなければ、結果は
     `EINVAL` です。そうでなければデータが読めなければならず（`EFAULT`）、結果は 0 です。
   - データには、その大きさに入るだけの答えを書き、大きさの終わりまで 0 を書きます。
     エラーのときは全部 0 です（`EFAULT`）。ヘッダーには、結果と書いた答えのバイト数を書き
     戻します（`EFAULT`）。
-  - 答えは Linux 7.0 のものです。ただし features は、リングのものと同じく Linux master のものです。リクエストのオペコード 65 個と
+  - 答えは Linux master のものです。リクエストのオペコード 65 個と
     登録のオペコード 38 個、features、セットアップのフラグ
     （`IORING_SETUP_IOPOLL` から `_SQ_REWIND`）、enter のフラグ、`IOSQE_*` のフラグ、
-    対象 3 つ。`ZCRX_REG_IMPORT`、`IORING_ZCRX_AREA_DMABUF`、制御の操作 2 つ、
-    `ZCRX_FEATURE_RX_PAGE_SIZE`、64 バイトの行に置く 8 バイトの補充リングのヘッダー。
+    対象 4 つ。`ZCRX_REG_IMPORT` と `_NODEV`、`IORING_ZCRX_AREA_DMABUF`、制御の操作 4 つ、
+    `ZCRX_FEATURE_RX_PAGE_SIZE` と `_EVENT`、64 バイトの行に置く 128 バイトの補充リングのヘッダー。
+    イベント 2 つと、8 バイトにそろえた 16 バイトの数。
     64 バイトの行に置く 64 バイトのリングのヘッダー。このエミュレーターが受け付けないものは
     [制限](./limitations)にあります。
 
-- `IORING_REGISTER_NAPI` と `IORING_UNREGISTER_NAPI` は、Linux 7.0 の `io_register_napi` と
+- `IORING_REGISTER_NAPI` と `IORING_UNREGISTER_NAPI` は、Linux master の `io_register_napi` と
   `io_unregister_napi` と同じく、リングの busy poll の設定を保ちます（ここでは待ちがデバイスを
   poll することはありません。[制限](./limitations)を見てください）。
   - どちらも引数を 1 つ取り（`EINVAL`）、それは `struct io_uring_napi` で、登録には必要です。
     その詰め物と予約した語は 0 でなければなりません（`EINVAL`）。
   - 登録は、まず前の設定を引数に書き戻します（`EFAULT`）。busy poll の時間、優先するかどうか、
     追跡で、追跡がなければ 255 です。それから `IO_URING_NAPI_REGISTER_OP` は、動的か静的な追跡
-    （ほかは `EINVAL`）、busy poll の時間、優先するかどうかを取り、ID を忘れます。
+    （ほかは `EINVAL`）、busy poll の時間（10 ms まで）、優先するかどうかを取り、ID を忘れます。
     `IO_URING_NAPI_STATIC_ADD_ID` と `_DEL_ID` には、静的な追跡と、カーネルの CPU の番号より
     後の ID が要ります（`EINVAL`）。すでにある ID を足すと `EEXIST`、ない ID を除くと `ENOENT`
     です。ほかの操作は `EINVAL` です。
   - 登録の解除は、引数が 0 でなければ時間と優先するかどうかを書き戻し（`EFAULT`）、それから
-    それらを消して追跡を止めます。
+    それらを消し、ID を忘れ、追跡を止めます。
 
 - `IORING_REGISTER_EVENTFD` と `_EVENTFD_ASYNC` は、Linux 7.0 の `io_eventfd_register` と
   同じく、リングが完了を知らせる eventfd を登録します。引数は 1 つで（`EINVAL`）、まだ登録が
@@ -4277,7 +4282,8 @@ master の動作を確かめており、本物のカーネルとは比べてい�
     空きを待つあいだは `TCP_SYN_SENT`、そのあとは接続の端の状態、または `TCP_LISTEN`）、
     アドレスとポート（IPv6 のソケットでは IPv4 のものを対応させた形）、結び付いたデバイス、
     cookie、タイマー
-    （ハンドシェイクの再送、キープアライブ、`TIME_WAIT` のもの）、キュー（リスナーなら
+    （ハンドシェイクやデータの再送、待っているデータのプローブ、キープアライブ、`TIME_WAIT` のもの、
+    それに Linux master と同じく遅延確認応答の 5。5 は `/proc/net/tcp` には出ません）、キュー（リスナーなら
     待つ接続とバックログ）、netlink ソケットを作った側のユーザー名前空間での所有者、
     inode（まだ accept されていない接続は 0）を伝えます。そのあと `inet_sk_diag_fill` の
     順に、shutdown を伝え、`idiag_ext` が求めれば `IP_TOS`、IPv6 のソケットのトラフィック
@@ -4606,6 +4612,13 @@ master の動作を確かめており、本物のカーネルとは比べてい�
   持ちます）は、Linux の `show_vfsstat` と同じく同じマウントを 1 行ずつ、`device`、ソース、
   `mounted on`、マウントポイント、`with fstype`、種類の順に、`mounts` と同じ書き方で
   示します。統計は NFS だけが出すので付けません。
+  `mountinfo` と `mounts` は、`poll`、`select`、`epoll` でいつも読めます（`POLLIN` と
+  `POLLRDNORM`）。開いたときの名前空間のマウントが変わると、開いたファイルごとに最初の
+  ポーリングだけが、`POLLERR` と `POLLPRI` も返します。変化とは、マウントが加わる、なくなる、
+  動く、またはフラグや伝播の種類を（前と同じものでも）与えられることです。ほかの名前空間から
+  伝播したものも含みます。マウントポイントの名前の変更、スーパーブロックのオプションだけの
+  変更（`fspick`）、切り離された木の変更は知らせません。`dup` と子は、知らせを受けたか
+  どうかを共有します。`mountstats` にはポーリングがなく、`epoll` は受け付けません（`EPERM`）。
   ファイルシステムごとに `mountinfo` のマウントの行と同じ `st_dev` を持つので、
   `df` はどのファイルシステムも表示します。バインドマウントは、Linux と同じく、ソースと同じ
   `st_dev` を持つので、`df` はそのデバイスを一度表示したあとは出しません。パスから開いたのではないパイプ・ソケット・pidfd・
@@ -4624,12 +4637,16 @@ master の動作を確かめており、本物のカーネルとは比べてい�
   （ほかの `/dev` は devtmpfs なので）tmpfs の種類と 4096 の `f_bsize` を返します。
   `/proc/<pid>/ns` の名前空間のリンクは nsfs のファイルにつながり、`statfs` と `fstatfs` は
   それを nsfs のもの（`NSFS_MAGIC`）として返します。
-  `/proc/self/fd` のリンクは procfs のものですが、Linux のマジックリンクと同じく、
+  プロセスの `fd` にあるリンクは procfs のものですが、Linux のマジックリンクと同じく、
   それをたどる呼び出しはディスクリプタのファイルそのものに届きます。アクセスモードは
   問いません（`O_PATH` のディスクリプタも）。`stat`、`statfs`、`open`、`access`、
-  `chmod` と `fchmodat`、`chown` と `fchownat`、`utimensat`、`truncate`、`chdir`、
-  拡張属性の呼び出し、`execve` がそうです（`O_PATH` のディスクリプタへの `fchmod`、
-  `fchown`、`futimens`、`ftruncate` は `EBADF` です）。削除したファイル、memfd、パイプには
+  `chmod` と `fchmodat`、`chown` と `fchownat`、`utimensat`、`truncate`、`linkat`、
+  `name_to_handle_at`、`chdir`、拡張属性の呼び出し、`execve` がそうです。リンクをどの名前で
+  示しても同じです。`/proc/self/fd/3`、`/proc/thread-self/fd/3`、`/dev/fd/3`、ほかのプロセスの
+  もの（そのプロセスを見られない呼び出し元には `EACCES`）、それらにつながるシンボリックリンクの
+  どれでも届き、`openat2` の `RESOLVE_NO_MAGICLINKS` はどれも断ります（`ELOOP`）。
+  `O_PATH` のディスクリプタへの `fchmod`、`fchown`、`futimens`、`ftruncate` は `EBADF` です。
+  削除したファイル、memfd、パイプには
   ディスクリプタ自身を通して届きます（memfd と削除したファイルの `execve` はそれを
   動かし、パイプのものは `EACCES` です）。
   `O_PATH | O_NOFOLLOW` のディスクリプタが持つシンボリックリンクはもうたどりません。
@@ -7527,6 +7544,16 @@ master の動作を確かめており、本物のカーネルとは比べてい�
   では呼び出したスレッドの子だけを見るので、ほかのスレッドの子を待てるのは、そのスレッドが
   終わり、その子が最初の生きているスレッドのものになってからです。
 
+- 待ちが見つけるのは、終了シグナルが `SIGCHLD` の子です。`__WCLONE` を付けると、`clone` で別の
+  シグナルを指定したか何も指定しなかった子だけを、`__WALL` を付けると両方を見つけます。トレース
+  している子は、どの場合も見つけます。プロセスの先頭でないスレッドは、トレースしていなければ
+  見つけません（`ECHILD`）。子の終了シグナルは、子がプログラムを実行すると `SIGCHLD` になります。
+
+- 子が終わると、`clone` で指定したシグナルを、`SIGCHLD` と同じ siginfo を付けて親に送ります。
+  何も指定していなければ送りません。子を作ったあとで親がプログラムを実行していれば、
+  `SIGCHLD` を送ります。親が `SIGCHLD` を無視しているか `SA_NOCLDWAIT` を付けているときに
+  すぐ回収されるのは、`SIGCHLD` を送る子だけです。停止と再開は、いつも `SIGCHLD` で知らせます。
+
 - `waitid` は、Linux と同じ確かめ方と書き出し方をします。報告する子がないときは、
   エラーのときも含めて siginfo の項目を 0 にします。終わった子は、`WEXITED` か
   `WCONTINUED` がないと待てません（`ECHILD`）。停止と再開は、`WUNTRACED`
@@ -8063,8 +8090,9 @@ TCP のソケットは、ゲスト自身のループバックの上で Linux と
   グループ停止から再開したトレース対象は、グループが止まったままでも動きます。
   `PTRACE_DETACH` はシグナルを渡して手放し、`PTRACE_KILL` はそのプロセスに `SIGKILL` を
   送ります。止まったときのシグナルの代わりに渡したシグナルの送り手（`si_pid` と `si_uid`）は
-  トレーサーで、`PTRACE_DETACH` ならそのプロセスを作った親のスレッドです。トレース中のプロセスは、`SIGKILL` 以外の致命的なシグナルを送られた時点では受けず、
-  まずトレーサーがそれを見ます。
+  トレーサーで、`PTRACE_DETACH` ならそのプロセスを作った親のスレッドです。トレース中の
+  プロセスは、`SIGKILL` 以外の致命的なシグナルを送られた時点では受けず、まずトレーサーが
+  それを見ます。
 - `wait4` と `waitid` は、オプションが何を求めていても、トレース対象の ptrace 停止を
   トレーサーに報告します（`CLD_TRAPPED`、状態ではシグナルの上にイベント）。トレースされた
   スレッドは `__WALL` なしでも報告し、`__WNOTHREAD` では呼び出したスレッドがトレースする
@@ -8284,7 +8312,7 @@ TCP のソケットは、ゲスト自身のループバックの上で Linux と
   開いたファイルへの `AT_EMPTY_PATH` を、`CAP_DAC_READ_SEARCH` がなければ断ります
   （`ENOENT`）が、paludarium はこれを確かめません。
 - Landlock は、スレッドがアクセスできるファイルの階層と TCP と UDP のポート、ドメインの外で
-  届くものを、ABI バージョン 11 と errata 1〜5 の範囲で制限します。
+  届くものを、ABI バージョン 12 と errata 1〜5 の範囲で制限します。
   `landlock_create_ruleset`（バージョンと errata の問い合わせを含む）、
   `LANDLOCK_RULE_PATH_BENEATH` と `LANDLOCK_RULE_NET_PORT` の `landlock_add_rule`、
   `landlock_restrict_self`（`no_new_privs` か `CAP_SYS_ADMIN` が要ります。どちらもなければ、
@@ -8314,7 +8342,11 @@ TCP のソケットは、ゲスト自身のループバックの上で Linux と
   ルールセットは、`LANDLOCK_RULE_CAPABILITY` のルールが許すケーパビリティだけを使えるように
   します。ほかのケーパビリティは、自分のユーザー名前空間でも、自分が所有するユーザー名前空間でも、
   持っていないときと同じように使えません。`/proc/<pid>/status` と `capget` には、持っているままに
-  見えます。unix ソケットのファイルを指定した
+  見えます。`LANDLOCK_PERMISSION_NAMESPACE_USE` を扱うルールセットは、
+  `LANDLOCK_RULE_NAMESPACE` のルールが許す種類の名前空間だけを使えるようにします。ほかの種類は、
+  `clone`、`clone3`、`unshare` で作ることも、`setns` で入ることもできません（`EPERM`）。
+  `open_tree` の複製と `fsmount` もマウント名前空間を作るので、`CLONE_NEWNS` が要ります。
+  `CAP_SYS_ADMIN` も要る種類には、両方の許可が要ります。unix ソケットのファイルを指定した
   接続と送信には、そのファイルについての `LANDLOCK_ACCESS_FS_RESOLVE_UNIX` が要ります
   （`EACCES`）。同じドメインか、その内側のドメインのスレッドが作ったソケットには要りません。ホワイトアウト（`mknod` が
   キャラクタデバイス 0 として作り、`RENAME_WHITEOUT` が残すもの）には `MAKE_REG` が

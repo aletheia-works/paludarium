@@ -1,5 +1,5 @@
-//! `IORING_REGISTER_NAPI` and `IORING_UNREGISTER_NAPI`, as Linux 7.0 takes
-//! them: a ring's busy-poll settings and, with static tracking, the NAPI IDs
+//! `IORING_REGISTER_NAPI` and `IORING_UNREGISTER_NAPI`, as Linux master
+//! takes them: a ring's busy-poll settings and, with static tracking, the NAPI IDs
 //! it polls.
 //!
 //! Nothing here has a NAPI device, so the settings change no wait: they are
@@ -30,6 +30,8 @@ const INACTIVE: u32 = 255;
 /// kernel's `NR_CPUS` + 1, 8192 + 1 on the x86-64 builds of Debian, Ubuntu
 /// and Fedora.
 const FIRST_ID: u32 = 8192 + 1;
+/// The longest a wait may poll, in microseconds: 10 ms.
+const MAX_BUSY_POLL: u32 = 10_000;
 
 /// A ring's busy-poll settings (`ctx->napi_*`).
 #[derive(Debug)]
@@ -79,8 +81,8 @@ impl Ring {
 /// next:
 ///
 /// - Registering takes dynamic or static tracking (else `EINVAL`), forgets
-///   the IDs, and keeps the busy-poll time, whole as 7.0 does (master cuts
-///   it to 10 ms), and the preference.
+///   the IDs, and keeps the busy-poll time, at most 10 ms (Linux master's
+///   df8599ee18), and the preference.
 /// - Adding or removing an ID needs static tracking (`EINVAL`) and an ID
 ///   past the CPUs' (`EINVAL`); adding one there is `EEXIST`, removing one
 ///   not there `ENOENT`.
@@ -106,7 +108,7 @@ pub(super) fn register(c: &Context<'_>, ring: &Ring, arg: u64) -> Result<u64, Er
             }
             napi.ids.clear();
             napi.tracking = param;
-            napi.busy_poll = u32_at(&asked, 0);
+            napi.busy_poll = u32_at(&asked, 0).min(MAX_BUSY_POLL);
             napi.prefer = asked[4] != 0;
             Ok(0)
         }
@@ -122,15 +124,12 @@ pub(super) fn register(c: &Context<'_>, ring: &Ring, arg: u64) -> Result<u64, Er
 
 /// `IORING_UNREGISTER_NAPI`: the busy-poll time and preference go back
 /// into `arg` unless it is 0 (`EFAULT`, the tracking left out), then they
-/// are cleared and tracking stops. The static IDs stay until the next
-/// registration.
+/// are cleared, the static IDs are forgotten and tracking stops.
 pub(super) fn unregister(c: &Context<'_>, ring: &Ring, arg: u64) -> Result<u64, Errno> {
     let mut napi = ring.napi();
     if arg != 0 && c.copy_out(arg, &napi.settings(false)) < ARG {
         return Err(Errno::EFAULT);
     }
-    napi.busy_poll = 0;
-    napi.prefer = false;
-    napi.tracking = INACTIVE;
+    *napi = Napi::default();
     Ok(0)
 }

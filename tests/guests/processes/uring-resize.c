@@ -3,9 +3,10 @@
  *
  * uring-resize: a ring with IORING_SETUP_DEFER_TASKRUN takes new queues of
  * the sizes asked for, which take the entries of the old ones; a ring takes
- * another's registered buffers, which both then hold. Where Linux master
- * differs from 7.0 (the submission queue's array, which 7.0 leaves zeroed,
- * and the 32-byte completions of a mixed queue), it is not looked at.
+ * another's registered buffers, which both then hold. Linux master moves
+ * the entries the submission queue's array names and keeps the large ones of
+ * a mixed queue whole. Some of the CI runners' 7.0 kernels have those fixes
+ * and others have not, so it is not looked at.
  *
  * uring-resize-memlock (as root): a child as nobody finds that the queues,
  * new or resized, charge no RLIMIT_MEMLOCK, which registered buffers do. */

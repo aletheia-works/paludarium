@@ -2231,3 +2231,24 @@ fn a_sighand_peer_counts_a_signal_of_a_timer_on_another_process_s_time() {
     assert_eq!(watcher.process_pending_set().0, 1 << 11);
     assert_eq!(inbox.others_arrivals(), 1);
 }
+#[test]
+fn a_childs_exit_signal_never_kills_the_init_of_a_nested_pid_namespace() {
+    let child = signals::ChildSignal {
+        pid: 2,
+        uid: 0,
+        status: 0,
+        cpu: crate::CpuTime::default(),
+    };
+    for (nested, number, queued) in [(false, 9, true), (true, 9, false), (true, 19, false)] {
+        let group = ThreadGroup::default();
+        if nested {
+            group.set_unkillable();
+        }
+        let inbox = Arc::new(SignalInbox::default());
+        group.set_process_inbox(Arc::clone(&inbox));
+        group.register(1, inbox);
+        group.notify_exit(number, signals::CLD_EXITED, child, 1);
+        let pending = group.process_pending_set().0 & signals::bit(number) != 0;
+        assert_eq!(pending, queued, "nested {nested}, signal {number}");
+    }
+}

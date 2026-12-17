@@ -83,6 +83,9 @@ struct Numbers {
     released: Mutex<Option<ReleaseHook>>,
     /// What is told of each tmpfs superblock as it goes ([`SuperblockHook`]).
     superblocks: Mutex<Option<SuperblockHook>>,
+    /// What is told once a namespace's list of mounts changed
+    /// ([`ListHook`]).
+    listed: Mutex<Option<ListHook>>,
     /// The last unique mount ID handed out (`mnt_id_ctr`), from
     /// [`UNIQUE_OFFSET`].
     uniques: std::sync::atomic::AtomicU64,
@@ -768,6 +771,11 @@ pub type ReleaseHook = Arc<dyn Fn(u64) + Send + Sync>;
 /// may run while a table is being changed, so it must not use one.
 pub type SuperblockHook = Arc<dyn Fn(u64) + Send + Sync>;
 
+/// What a machine's tables tell once the mounts of one changed
+/// ([`MountTable::changes`]), after the change. A hook point for waking
+/// those who poll a list of mounts.
+pub type ListHook = Arc<dyn Fn() + Send + Sync>;
+
 /// Mounts by ID, each with a new path (a mount point or a root).
 type MountPaths = Vec<(u64, Vec<u8>)>;
 
@@ -801,6 +809,8 @@ pub struct MountTable {
     mount_hook: Mutex<Option<MountHook>>,
     /// What is told once the namespace has ended ([`EndHook`]).
     end_hook: Mutex<Option<EndHook>>,
+    /// How often its mounts changed ([`MountTable::changes`]).
+    changes: std::sync::atomic::AtomicU64,
     /// Whether the namespace has ended ([`MountTable::end`]).
     ended: AtomicBool,
     /// The unique ID of the mount below its root (Linux's rootfs), and the
@@ -860,6 +870,7 @@ impl MountTable {
             lower_points: Arc::new(mounts.iter().map(|m| m.path.clone()).collect()),
             mount_hook: Mutex::default(),
             end_hook: Mutex::default(),
+            changes: Default::default(),
             ended: AtomicBool::new(false),
             below,
             namespace,
@@ -970,6 +981,7 @@ impl MountTable {
             lower_points: Arc::clone(&self.lower_points),
             mount_hook: Mutex::default(),
             end_hook: Mutex::default(),
+            changes: Default::default(),
             ended: AtomicBool::new(false),
             below,
             namespace,
@@ -1012,6 +1024,28 @@ impl MountTable {
     /// before.
     pub fn set_superblock_hook(&self, hook: Option<SuperblockHook>) {
         *lock(&self.numbers.superblocks) = hook;
+    }
+    /// Tells `hook` of each change of a list of mounts from now on
+    /// ([`ListHook`]), in this table or any made from it, in place of any
+    /// hook before.
+    pub fn set_list_hook(&self, hook: Option<ListHook>) {
+        *lock(&self.numbers.listed) = hook;
+    }
+    /// How often the mounts of this namespace changed, as a poll of its
+    /// `mounts` and `mountinfo` tells: a mount came in, went or moved, or
+    /// was given its flags or propagation, the ones it had too. A rename
+    /// that moves a mount point is no change, nor is one of a superblock's
+    /// options alone, or of a detached tree.
+    pub fn changes(&self) -> u64 {
+        self.changes.load(Ordering::SeqCst)
+    }
+    /// Counts a change of its mounts, once it is made, and tells of it.
+    fn changed(&self) {
+        self.changes.fetch_add(1, Ordering::SeqCst);
+        let hook = lock(&self.numbers.listed).clone();
+        if let Some(hook) = hook {
+            hook();
+        }
     }
     /// Tells `hook` of the mounts that come into this namespace, go or
     /// move from now on ([`MountHook`]), in place of any hook before.
@@ -1089,11 +1123,13 @@ impl MountTable {
             .max_by_key(|e| e.point.len())?;
         (at.id() != root && at.point != b"/").then(|| at.point.clone())
     }
-    /// Tells the hook of `changes`, if there are any.
+    /// Counts `changes` as one ([`Self::changes`]) and tells the hook of
+    /// them, if there are any.
     fn tell(&self, changes: &[(u64, MountChange)]) {
         if changes.is_empty() {
             return;
         }
+        self.changed();
         let hook = lock(&self.mount_hook).clone();
         if let Some(hook) = hook {
             hook(changes, false);
@@ -2253,6 +2289,7 @@ impl NamespacedFs {
             lower_points: Arc::clone(&self.table.lower_points),
             mount_hook: Mutex::default(),
             end_hook: Mutex::default(),
+            changes: Default::default(),
             ended: AtomicBool::new(false),
             below,
             namespace,
@@ -2329,7 +2366,9 @@ impl NamespacedFs {
                 e.master = master;
             }
             Ok(())
-        })
+        })?;
+        self.table.changed();
+        Ok(())
     }
     /// Whether the mount whose unique ID is `unique` can be reached from
     /// `from` (`is_path_reachable` of its root): up through its parents to
@@ -3013,6 +3052,20 @@ impl NamespacedFs {
         }
         out
     }
+    /// How many mounts the peer group of mount `id` has, in every
+    /// namespace; 0 for a mount in none.
+    fn members(&self, id: u64) -> usize {
+        let entries = self.table.snapshot();
+        let group = Self::by_id(&entries, id).map_or(0, |e| e.group);
+        if group == 0 {
+            return 0;
+        }
+        let count = |t: &Arc<dyn Listed>| {
+            let entries = t.table().snapshot();
+            entries.iter().filter(|e| e.group == group).count()
+        };
+        self.table.numbers.tables().iter().map(count).sum()
+    }
     /// `do_change_type` of mount `id`, and with `recurse` of each mount on
     /// it (`change_mnt_propagation`). A shared one is in a peer group,
     /// a new one if it was in none (`invent_group_ids`), and is no longer
@@ -3022,6 +3075,19 @@ impl NamespacedFs {
     /// master.
     pub fn change_type(&self, id: u64, kind: Propagation, recurse: bool) -> Result<(), Errno> {
         self.swept();
+        self.take_type(id, kind, recurse)?;
+        self.mount_changed(id);
+        Ok(())
+    }
+    /// Counts a change of mount `id`, unless it is in a detached tree.
+    fn mount_changed(&self, id: u64) {
+        let entries = self.table.snapshot();
+        if Self::by_id(&entries, id).is_some_and(|e| !detached(&e.point)) {
+            self.table.changed();
+        }
+    }
+    /// [`Self::change_type`] without counting the change.
+    fn take_type(&self, id: u64, kind: Propagation, recurse: bool) -> Result<(), Errno> {
         let numbers = &self.table.numbers;
         let ids = Self::tree(&self.table.snapshot(), id, recurse);
         for id in ids {
@@ -3033,15 +3099,13 @@ impl NamespacedFs {
                     (e.group == 0).then(|| self.table.new_group())
                 })
                 .flatten();
+            // Its peers may be in other namespaces.
+            let peers = self.members(id) > 1;
             self.table.update(|entries| {
-                let peers = |group: u64| {
-                    group != 0 && entries.iter().filter(|e| e.group == group).count() > 1
-                };
                 let Some(at) = entries.iter().position(|e| e.id() == id) else {
                     return Ok(());
                 };
                 let group = entries[at].group;
-                let alone = !peers(group);
                 let e = &mut entries[at];
                 if kind == Propagation::Shared {
                     if let Some(fresh) = fresh {
@@ -3054,7 +3118,7 @@ impl NamespacedFs {
                 let mut master = e.master;
                 if group != 0 {
                     e.group = 0;
-                    if alone {
+                    if !peers {
                         left = Some((group, e.master));
                     } else {
                         master = group;
@@ -3142,8 +3206,9 @@ impl NamespacedFs {
             Ok(())
         })?;
         if let Some(kind) = propagation {
-            self.change_type(id, kind, recurse)?;
+            self.take_type(id, kind, recurse)?;
         }
+        self.mount_changed(id);
         Ok(())
     }
     /// `do_reconfigure_mnt` of mount `id` (`MS_REMOUNT | MS_BIND`): its
@@ -3164,19 +3229,22 @@ impl NamespacedFs {
             e.takes(flags)?;
             e.flags = flags & mount_flags::SETTABLE;
             Ok(())
-        })
+        })?;
+        self.mount_changed(id);
+        Ok(())
     }
-    /// `reconfigure_super` of mount `id`'s superblock, then its flags
-    /// (`do_remount`), in whichever namespace it is: to make the superblock
-    /// read-only, no file may be open for writing on any of its mounts
-    /// (`sb_prepare_remount_readonly`, `EBUSY`); then `configure` checks and makes a tmpfs's new settings
+    /// `reconfigure_super` of mount `id`'s superblock, then its `flags`
+    /// (`do_remount`), or with none the superblock alone, in whichever
+    /// namespace it is: to make the superblock read-only, no file may be
+    /// open for writing on any of its mounts (`sb_prepare_remount_readonly`,
+    /// `EBUSY`); then `configure` checks and makes a tmpfs's new settings
     /// from the old ones (none for the lower file system's) and the blocks
     /// and inodes its files use.
     pub fn reconfigure(
         &self,
         id: u64,
         read_only: bool,
-        flags: u32,
+        flags: Option<u32>,
         configure: &mut dyn FnMut(InUse<'_>) -> Result<Option<Settings>, Errno>,
     ) -> Result<(), Errno> {
         let table = self.holder(id).ok_or(Errno::EINVAL)?;
@@ -3192,7 +3260,9 @@ impl NamespacedFs {
             {
                 return Err(EBUSY);
             }
-            e.takes(flags)?;
+            if let Some(flags) = flags {
+                e.takes(flags)?;
+            }
             match e.memory() {
                 Some(sb) => {
                     let stats = sb.fs.statfs(b"/")?;
@@ -3210,9 +3280,15 @@ impl NamespacedFs {
                 }
             }
             state.read_only.store(read_only, Ordering::SeqCst);
-            e.flags = flags & mount_flags::SETTABLE;
+            if let Some(flags) = flags {
+                e.flags = flags & mount_flags::SETTABLE;
+            }
             Ok(())
-        })
+        })?;
+        if flags.is_some() {
+            self.mount_changed(id);
+        }
+        Ok(())
     }
     /// The copies `propagate_mnt` makes of `tree`, mounts going at `point`
     /// on `dest`, its root first and each mount before those on it: when

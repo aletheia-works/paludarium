@@ -5286,7 +5286,8 @@ fn sock_diag_lists_the_namespaces_tcp_and_udp_sockets() {
     );
     // The client closes first: it holds its port with no socket, in
     // FIN_WAIT2 until the accepted side, which has the end (CLOSE_WAIT),
-    // closes too, then in TIME_WAIT.
+    // closes too, then in TIME_WAIT. The accepted side holds back its
+    // acknowledgement of the end.
     assert_eq!(f.ret(3, [client, 0, 0, 0, 0, 0]), 0);
     let len = netlink_request(&f, DATA, 20, 0x301, 11, &request);
     assert_eq!(f.ret(44, [fd, DATA, len, 0, 0, 0]), len);
@@ -5294,7 +5295,7 @@ fn sock_diag_lists_the_namespaces_tcp_and_udp_sockets() {
     let rows = inet_diag_rows(&replies);
     assert_eq!(
         rows.iter().map(|r| (r.0, r.1, r.6)).collect::<Vec<_>>(),
-        vec![(10, 0, true), (8, 0, true), (5, 3, false)]
+        vec![(10, 0, true), (8, 5, true), (5, 3, false)]
     );
     // The peer's FIN waits to be read, as Linux's `copied_seq` counts it.
     assert_eq!(rows[1].4, 1);
@@ -5344,6 +5345,63 @@ fn sock_diag_lists_the_namespaces_tcp_and_udp_sockets() {
         &netlink_replies(&mut f, fd)[0].4[..4],
         &(-22i32).to_le_bytes()
     );
+}
+/// A TCP connection's timer: its sender's while what it sent waits for its
+/// acknowledgement, and, of the side that holds that back, `SO_KEEPALIVE`'s
+/// before the acknowledgement's own, which Linux master alone tells of
+/// (c698f5cc940d) and `/proc/net/tcp` does not.
+#[test]
+fn sock_diag_shows_the_timers_of_a_connection() {
+    let mut f = network_fixture(&[]);
+    let fd = f.ret(41, [16, 3, 4, 0, 0, 0]);
+    let (listener, port) = loopback_listener(&mut f, 8);
+    let client = loopback_client(&mut f, port);
+    let server = f.ret(288, [listener, 0, 0, 0, 0, 0]);
+    let request = inet_diag_request((2, 6, 0, 1 << 1), ([0; 4], 0), ([0; 4], 0));
+    // The client's timer and the server's, each with its milliseconds.
+    let timers = |f: &mut Fixture| {
+        let len = netlink_request(f, DATA, 20, 0x301, 7, &request);
+        assert_eq!(f.ret(44, [fd, DATA, len, 0, 0, 0]), len);
+        let replies = netlink_replies(f, fd);
+        let of = |from_server: bool| {
+            let body = &replies
+                .iter()
+                .filter(|r| r.0 == 20)
+                .find(|r| (r.4[4..6] == port.to_be_bytes()) == from_server)
+                .unwrap()
+                .4;
+            let ms = u32::from_le_bytes(body[52..56].try_into().unwrap());
+            (body[2], ms)
+        };
+        (of(false), of(true))
+    };
+    assert_eq!(timers(&mut f), ((0, 0), (0, 0)));
+    // With `TCP_QUICKACK` off, the acknowledgement of a byte waits.
+    f.mem.write(GuestAddr(DATA), &0u32.to_le_bytes()).unwrap();
+    assert_eq!(f.ret(54, [server, 6, 12, DATA, 4, 0]), 0);
+    assert_eq!(f.ret(1, [client, DATA, 1, 0, 0, 0]), 1);
+    let (sender, receiver) = timers(&mut f);
+    assert_eq!(sender.0, 1);
+    assert!((1..=1000).contains(&sender.1), "{sender:?}");
+    assert_eq!(receiver.0, 5);
+    assert!((1..=40).contains(&receiver.1), "{receiver:?}");
+    let shown = |f: &mut Fixture| {
+        let text = read_file(f, b"/proc/net/tcp\0");
+        let timer = |line: &str| line.split_whitespace().nth(5).unwrap()[..2].to_owned();
+        let own = format!("0100007F:{port:04X}");
+        let of = |from_server: bool| {
+            text.lines()
+                .filter(|line| line.split_whitespace().nth(3) == Some("01"))
+                .find(|line| (line.split_whitespace().nth(1) == Some(&own)) == from_server)
+                .map(timer)
+        };
+        (of(false).unwrap(), of(true).unwrap())
+    };
+    assert_eq!(shown(&mut f), ("01".to_owned(), "00".to_owned()));
+    f.mem.write(GuestAddr(DATA), &1u32.to_le_bytes()).unwrap();
+    assert_eq!(f.ret(54, [server, 1, 9, DATA, 4, 0]), 0);
+    assert_eq!(timers(&mut f).1.0, 2);
+    assert_eq!(shown(&mut f), ("01".to_owned(), "02".to_owned()));
 }
 #[test]
 fn generic_netlink_has_its_controller_alone() {

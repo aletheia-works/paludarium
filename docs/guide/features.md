@@ -245,8 +245,8 @@ kernel.
 
 - Extended attributes stay with a file in memory, through hard links and
   renames and after its last name is gone. As on Linux, `user.*` is for regular
-  files and directories (on others, reading gives `ENODATA` and writing `EPERM`),
-  and in a sticky directory only its owner or a caller with `CAP_FOWNER`
+  files, directories and sockets (on others, reading gives `ENODATA` and writing
+  `EPERM`), and in a sticky directory only its owner or a caller with `CAP_FOWNER`
   changes them (`EPERM`). `trusted.*` shows only with `CAP_SYS_ADMIN`.
   `security.*` and `system.*` ask nothing of the file's access, and
   `security.*` needs `CAP_SYS_ADMIN` to change. A name is from 1 to 255 bytes
@@ -2153,10 +2153,10 @@ kernel.
     ignores its failed unmap.
   - A child of `fork` keeps the seals; `exec` starts without any.
 
-- io_uring is Linux 7.0's, the kernel the differential tests run on, with
-  the changes of Linux master that the test runners' kernel has, such as a
-  NOP's `IOSQE_FIXED_FILE`; its operations, registrations and setup and
-  `io_uring_enter` flags are those it knows of. Its
+- io_uring is Linux master's where it differs from Linux 7.0, the kernel
+  the differential tests run on (the differences are in
+  [limitations](./limitations)); its operations, registrations and setup and
+  `io_uring_enter` flags are those 7.0 knows of. Its
   operations are `IORING_OP_NOP` and `_NOP128`,
   `IORING_OP_EPOLL_CTL` (which libuv batches its `epoll_ctl` calls with) and
   `_EPOLL_WAIT`, the file transfers `IORING_OP_READ`, `_READ_MULTISHOT`,
@@ -2360,7 +2360,7 @@ kernel.
   completions, and so are unknown flags. `IORING_OP_NOP128` is the same NOP
   in a 128-byte entry.
 
-- Large entries are Linux 7.0's (`io_uring_sanitise_params`, `rings_size`,
+- Large entries are Linux master's (`io_uring_sanitise_params`, `rings_size`,
   `io_init_req`, `io_get_cqe_overflow` and `io_cqe_cache_refill`):
   - `IORING_SETUP_SQE128` makes every submission queue entry 128 bytes, and
     `IORING_SETUP_CQE32` every completion 32 bytes. `IORING_SETUP_SQE_MIXED`
@@ -2375,13 +2375,15 @@ kernel.
     entry. The submission counts both.
   - In a `_CQE32` queue, a request's completion fills all 32 bytes, with
     zeros after its own. A completion that is no request's
-    (`io_post_aux_cqe`, `io_req_post_cqe`) fills only the first 16.
+    (`io_post_aux_cqe`, `io_req_post_cqe`) zeros the other 16.
   - In a mixed queue, a 32-byte completion is marked `IORING_CQE_F_32` and
     takes two entries, which do not wrap: when only the last entry is
-    left, an empty one marked `IORING_CQE_F_SKIP` fills it first. One that
-    does not fit waits in the kernel, whole, as other completions do.
+    left, an empty one marked `IORING_CQE_F_SKIP` fills it first, if there
+    is room for all three. One that does not fit waits in the kernel, whole,
+    as other completions do.
   - A completion that `IORING_OP_MSG_RING` passes `IORING_CQE_F_32` to also
-    takes two entries, the second zeros.
+    takes two entries, the second zeros; a ring without 32-byte
+    completions gives `EINVAL`.
 
 - With `IORING_SETUP_SQ_REWIND`, every `io_uring_enter` takes its entries
   from the first one of the submission queue again, as many as it asks for
@@ -2934,6 +2936,10 @@ kernel.
   - Then the heads and tails, read from the ring's memory, move over with
     the entries between them, each to the slot its index takes in the new
     queue; if they do not fit (`EOVERFLOW`), the ring keeps its queues. The
+    old submission queue's array says which entry moves, and the new one
+    names its slot; an index past the queue's end stays one. The two halves
+    of a large entry of a mixed queue stay together, and do not fit if they
+    would wrap (`EOVERFLOW`). The
     dropped and overflow counts and both flag words move too, and
     `IORING_SQ_TASKRUN` and `_NEED_WAKEUP` are set. A mapping made before
     keeps the old pages, which no longer change; `mmap` of the descriptor
@@ -2994,31 +3000,33 @@ kernel.
     mapped at their address later.
 
 - `IORING_REGISTER_QUERY` answers, with a ring or without (descriptor
-  -1), what Linux 7.0 knows, as its `io_query` does:
+  -1), what Linux master knows, as its `io_query` does:
   - It takes no count (`EINVAL`) and a chain of
     `struct io_uring_query_hdr`, each read (`EFAULT`) and then the one its
     `next_entry` names, until that is zero; the 1000th header ends the
     chain with `ERANGE`, whether or not another follows.
+  - A header with a size past a page ends the chain with `E2BIG`.
   - A header asks of the opcodes (`IO_URING_QUERY_OPCODES`), zero-copy
-    receive (`_ZCRX`) or the rings' header (`_SCQ`); another subject's
+    receive (`_ZCRX`) and its events (`_ZCRX_EVENT`), or the rings' header
+    (`_SCQ`); another subject's
     result is `EOPNOTSUPP`. A known subject's result is `EINVAL` if the
     header's reserved words or result are not zero or it has no size;
     else its data must be readable (`EFAULT`) and the result is 0.
   - The data gets as much of the answer as its size holds, then zeros to
     the end of its size, all zeros with an error (`EFAULT`); the header
     gets back its result and the answer's bytes written (`EFAULT`).
-  - The answers are Linux 7.0's, but for the features, which are Linux
-    master's, as the ring's are: 65 request
+  - The answers are Linux master's: 65 request
     and 38 registration opcodes, the features, setup flags (`IORING_SETUP_IOPOLL`
-    to `_SQ_REWIND`), enter flags and `IOSQE_*` flags it knows, and three
-    subjects; `ZCRX_REG_IMPORT`, `IORING_ZCRX_AREA_DMABUF`, two control
-    operations, `ZCRX_FEATURE_RX_PAGE_SIZE` and an 8-byte refill ring
-    header on a 64-byte line; and a 64-byte rings' header on a 64-byte
+    to `_SQ_REWIND`), enter flags and `IOSQE_*` flags it knows, and four
+    subjects; `ZCRX_REG_IMPORT` and `_NODEV`, `IORING_ZCRX_AREA_DMABUF`, four
+    control operations, `ZCRX_FEATURE_RX_PAGE_SIZE` and `_EVENT` and a
+    128-byte refill ring header on a 64-byte line; two events and their 16
+    bytes of counts, aligned to 8; and a 64-byte rings' header on a 64-byte
     line. What this emulator does not take of them is in the
     [limitations](./limitations).
 
 - `IORING_REGISTER_NAPI` and `IORING_UNREGISTER_NAPI` keep a ring's
-  busy-poll settings as Linux 7.0's `io_register_napi` and
+  busy-poll settings as Linux master's `io_register_napi` and
   `io_unregister_napi` do (no wait here polls a device; see the
   [limitations](./limitations)):
   - Each takes one argument (`EINVAL`), a `struct io_uring_napi`, which
@@ -3027,13 +3035,14 @@ kernel.
   - Registering first writes the settings before it back into the
     argument (`EFAULT`): the busy-poll time, the preference and the
     tracking, 255 when none. Then `IO_URING_NAPI_REGISTER_OP` takes dynamic
-    or static tracking (else `EINVAL`), the busy-poll time and the
-    preference, and forgets the IDs. `IO_URING_NAPI_STATIC_ADD_ID` and
+    or static tracking (else `EINVAL`), the busy-poll time, at most 10 ms,
+    and the preference, and forgets the IDs. `IO_URING_NAPI_STATIC_ADD_ID` and
     `_DEL_ID` need static tracking and an ID past the kernel's CPUs
     (`EINVAL`); adding one already there is `EEXIST`, removing one not
     there `ENOENT`. Another operation is `EINVAL`.
   - Unregistering writes back the time and preference, unless the
-    argument is 0 (`EFAULT`), then clears them and stops the tracking.
+    argument is 0 (`EFAULT`), then clears them, forgets the IDs and stops
+    the tracking.
 
 - `IORING_REGISTER_EVENTFD` and `_EVENTFD_ASYNC` register an eventfd that
   the ring tells of its completions, as Linux 7.0's `io_eventfd_register`
@@ -5091,7 +5100,9 @@ kernel.
     while a handshake waits for room in its listener, then that of the
     connection's end, or `TCP_LISTEN`), its addresses and ports (IPv4 ones
     mapped on an IPv6 socket), the device it is bound to, its cookie, its timer (a handshake's
-    retransmission, keepalive, or `TIME_WAIT`'s), its queues (a listener's
+    or data's retransmission, a probe for data that waits, keepalive,
+    `TIME_WAIT`'s, or, as Linux master, a delayed acknowledgement's, 5,
+    which `/proc/net/tcp` does not show), its queues (a listener's
     waiting connections and backlog), its owner as the user namespace of
     whoever made the netlink socket shows it, and its inode (0 for a
     connection not yet accepted); then, in `inet_sk_diag_fill`'s order,
@@ -5459,7 +5470,16 @@ kernel.
   process's only) has a line for each of the same mounts, as Linux's
   `show_vfsstat` writes it: `device`, the source, `mounted on`, the mount
   point and `with fstype`, the type, as `mounts` shows them, with no
-  statistics, which only NFS gives. Each file system has its own `st_dev`, as
+  statistics, which only NFS gives. `poll`, `select` and `epoll` always find
+  `mountinfo` and `mounts` readable (`POLLIN` and `POLLRDNORM`). After the
+  mounts of the namespace the open took changed, the first poll of each open
+  file description alone gives `POLLERR` and `POLLPRI` too. A change is a
+  mount that comes in, goes or moves, or is given its flags or propagation
+  type (the ones it had too), one that another namespace propagates
+  included. A mount point's new name, a superblock's options alone
+  (`fspick`) and a detached tree are none. A `dup` and a child share what
+  it has told. `mountstats` has no poll, and `epoll` refuses it (`EPERM`).
+  Each file system has its own `st_dev`, as
   its mounts' lines in `mountinfo` say, so `df` lists every file system. A
   bind mount shares its source's `st_dev`, as in Linux, so `df` leaves it
   out once it has listed that device. A pipe, a socket, a
@@ -5482,12 +5502,16 @@ kernel.
   procfs's, devpts's or (for the rest of `/dev`, a devtmpfs) tmpfs's type with a 4096 `f_bsize`, as Linux's
   `simple_statfs` does. A namespace's link in `/proc/<pid>/ns` leads to its
   nsfs file, which `statfs` and `fstatfs` give as nsfs's (`NSFS_MAGIC`).
-  A link in `/proc/self/fd` is procfs's, but a call
-  that follows it reaches the descriptor's file, as Linux's magic link does,
+  A link in a process's `fd` directory is procfs's, but a call that
+  follows it reaches the descriptor's file, as Linux's magic link does,
   whatever its access (an `O_PATH` descriptor's too): `stat`, `statfs`,
   `open`, `access`, `chmod` and `fchmodat`, `chown` and `fchownat`,
-  `utimensat`, `truncate`, `chdir`, the extended-attribute calls and
-  `execve`, where `fchmod`, `fchown`, `futimens` and `ftruncate` of an
+  `utimensat`, `truncate`, `linkat`, `name_to_handle_at`, `chdir`, the
+  extended-attribute calls and `execve`. It does so by each name of the
+  link: `/proc/self/fd/3`, `/proc/thread-self/fd/3`, `/dev/fd/3`, another
+  process's for a caller that may look at it (`EACCES`), and a symbolic
+  link that leads to one; `openat2` with `RESOLVE_NO_MAGICLINKS` refuses
+  them all (`ELOOP`). `fchmod`, `fchown`, `futimens` and `ftruncate` of an
   `O_PATH` descriptor are `EBADF`. A removed file, a memfd or a pipe is reached through the
   descriptor itself (`execve` of a memfd or a removed file runs it, and
   of a pipe is `EACCES`); a symbolic link an
@@ -8972,6 +8996,18 @@ kernel.
   can be waited for only once that thread has ended and its children are
   the first live thread's.
 
+- A wait takes the children whose exit sends `SIGCHLD`, with `__WCLONE` only
+  those for which `clone` named another signal or none, and with `__WALL`
+  both; a child the waiter traces is taken either way, and no wait takes a
+  thread that does not lead its process unless it traces it (`ECHILD`). A
+  child's exit signal becomes `SIGCHLD` as it runs a program.
+
+- A child's exit sends its parent the signal `clone` named, with the siginfo
+  of a `SIGCHLD`, or none; but `SIGCHLD` if the parent has run a program
+  since it made the child. Only a child that sends `SIGCHLD` is reaped at
+  once when the parent ignores `SIGCHLD` or set `SA_NOCLDWAIT`. Stops and
+  continues are always told by `SIGCHLD`.
+
 - `waitid` follows Linux's checks and copy-out: its siginfo fields are zero
   when no child is reported, even on an error, and an exited child cannot be
   waited for without `WEXITED` or `WCONTINUED` (`ECHILD`). A stop and a
@@ -9510,9 +9546,9 @@ one only with an `--allow-net`.
   `IPV6_V6ONLY` the send is `ENETUNREACH`, the connect `EAFNOSUPPORT`);
   `AF_UNSPEC` names no address for a send, and another family is `EINVAL`.
   TCP's sends pass over the address. A datagram holds up to 65507 bytes
-  over IPv4 and 65527 over IPv6 (`EMSGSIZE`), may be empty, and is cut to the reader's buffer
-  (`MSG_TRUNC`); `FIONREAD` gives the first one's length. Each takes of the
-  receive buffer what x86-64 Linux 7.0 counts as its `sk_buff`'s
+  over IPv4 and 65527 over IPv6 (`EMSGSIZE`), may be empty, and is cut to
+  the reader's buffer (`MSG_TRUNC`); `FIONREAD` gives the first one's
+  length. Each takes of the receive buffer what x86-64 Linux 7.0 counts as its `sk_buff`'s
   `truesize`, and one that would take it past `SO_RCVBUF` while another, or
   a queued error, takes of it is dropped, as `__udp_enqueue_schedule_skb`
   drops it; an empty buffer takes one of any size. A read gives back
@@ -9585,8 +9621,8 @@ one only with an `--allow-net`.
   stays stopped. `PTRACE_DETACH` lets it go with a signal, and `PTRACE_KILL`
   sends its process `SIGKILL`. A signal given in place of the one it stopped
   for is from the tracer (`si_pid`, `si_uid`), and with `PTRACE_DETACH` from
-  the parent's thread that made the process. While traced, a process takes no fatal signal
-  but `SIGKILL` as it is sent: its tracer sees each first.
+  the parent's thread that made the process. While traced, a process takes
+  no fatal signal but `SIGKILL` as it is sent: its tracer sees each first.
 - `wait4` and `waitid` report a tracee's ptrace stops to its tracer whatever
   their options ask for (`CLD_TRAPPED`, the event above the signal in the
   status), a traced thread without `__WALL` too, and with `__WNOTHREAD` only
@@ -9856,7 +9892,7 @@ one only with an `--allow-net`.
   opened with other credentials than the caller's, without
   `CAP_DAC_READ_SEARCH` (`ENOENT`); this is not checked.
 - Landlock restricts a thread's access to file hierarchies and TCP and UDP
-  ports and what it may reach outside its domain, at ABI version 11 with errata 1 to 5:
+  ports and what it may reach outside its domain, at ABI version 12 with errata 1 to 5:
   `landlock_create_ruleset` (and its version and errata queries),
   `landlock_add_rule` with `LANDLOCK_RULE_PATH_BENEATH` and
   `LANDLOCK_RULE_NET_PORT`, and `landlock_restrict_self` (which needs
@@ -9888,7 +9924,12 @@ one only with an `--allow-net`.
   usable only the capabilities its `LANDLOCK_RULE_CAPABILITY` rules allow:
   any use of another fails as if the thread did not have it, in its own user
   namespace and in those it owns, though `/proc/<pid>/status` and `capget`
-  show it still. Connecting or
+  show it still. One with `LANDLOCK_PERMISSION_NAMESPACE_USE` leaves usable
+  only the namespace types its `LANDLOCK_RULE_NAMESPACE` rules allow
+  (`EPERM`): `clone`, `clone3` and `unshare` make no other and `setns` enters
+  no other, and `open_tree`'s copies and `fsmount` need `CLONE_NEWNS`, as
+  each makes a mount namespace. A type that also needs `CAP_SYS_ADMIN` needs
+  both. Connecting or
   sending to a unix socket by its file needs `LANDLOCK_ACCESS_FS_RESOLVE_UNIX`
   for the file (`EACCES`), unless a thread of the same domain or of one below
   it made the socket. A whiteout, which

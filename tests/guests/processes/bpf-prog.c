@@ -3117,7 +3117,7 @@ static struct prog_attr chained(int functions, int16_t bytes) {
     return attr(p, n);
 }
 
-/* Every row here must differ on an older kernel: the case is `latest`. */
+/* Every row here needs Linux master: the case is `latest`. */
 static int case_far(void) {
     int array = map(2, 4, 8, 1, 0);
     LOAD("BPF_LD_ABS in a function that jumps out", CALLF(1), EXIT(), I(0x30, 0, 0, 0, 0),

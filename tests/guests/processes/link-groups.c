@@ -1,9 +1,11 @@
 /* The link-layer multicast addresses of each device as an RTM_GETMULTICAST
-   dump of AF_PACKET gives them, which Linux 7.0 has not (so as
-   root): of a pair, va (1000) and vb (1001), never up, whose sockets join
-   groups, two of them of one address; of one device, of one there is not,
-   of another namespace by its ID, and of requests it refuses. Every row
-   needs that dump, so what prepares them is told of only as it fails. */
+   dump of AF_PACKET gives them, which Linux 7.0 does not have; in network
+   namespaces of its own, so as root. The devices are lo and a pair, va
+   (1000) and vb (1001), never up, whose sockets join groups, two of them of
+   one address. It asks for all, for one device's, for one's there is not,
+   for another namespace's by its ID, and with requests that are refused.
+   Every row needs that dump, so what prepares them is told of only as it
+   fails. */
 #define _GNU_SOURCE
 #include <arpa/inet.h>
 #include <errno.h>

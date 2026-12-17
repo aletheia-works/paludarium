@@ -8,11 +8,16 @@
 //! [`crate::proc::single_file`]).
 use paludarium_host::{FileHandle, FileStat};
 use paludarium_types::Errno;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, PoisonError};
 
 /// How much a `read` gathers: Linux's `seq_file` buffer, one page until a
 /// single record needs more.
 const BUFFER: usize = 4096;
+
+/// `POLLIN | POLLRDNORM`, what a poll gives of a file that tells of
+/// changes ([`SeqFile::telling`]) when there are none.
+const READABLE_POLLMASK: u32 = 0x41;
 
 /// The records of a file, as Linux's `seq_operations` walk them.
 pub(crate) trait Records: Send + Sync {
@@ -58,6 +63,9 @@ impl<F: Fn() -> Vec<u8> + Send + Sync> Records for Lines<F> {
 /// one, as a `proc_write` handler: given the bytes and the file position,
 /// the count it took and the position it leaves (Linux's `*ppos`).
 pub(crate) type Writer = Box<dyn Fn(&[u8], u64) -> Result<(usize, u64), Errno> + Send + Sync>;
+
+/// How often what a file shows changed.
+pub(crate) type Changes = Box<dyn Fn() -> u64 + Send + Sync>;
 
 /// The furthest position `generic_file_llseek` gives a file of `/proc`:
 /// its file system keeps the `s_maxbytes` each starts with
@@ -129,6 +137,10 @@ pub(crate) struct SeqFile {
     /// Its inode's owner, for a file of a process's `/proc` directory
     /// ([`crate::proc::Owners`]).
     owner: Option<crate::proc::Owner>,
+    /// What a poll of it tells of, if it has one ([`Self::telling`]), and
+    /// the change it was open at or a poll last told of, which a `dup` and
+    /// a child share.
+    changes: Option<(Changes, AtomicU64)>,
     state: Mutex<State>,
     /// What `F_SETFL` set on it ([`crate::files::StatusFlags`]).
     status: crate::files::StatusFlags,
@@ -152,6 +164,7 @@ impl SeqFile {
             largest: PROC_LARGEST,
             stat: crate::proc::entry_stat(),
             owner: None,
+            changes: None,
             state: Mutex::new(State {
                 pending: Vec::new(),
                 from: 0,
@@ -189,6 +202,14 @@ impl SeqFile {
     pub(crate) fn writing(self, writer: Writer) -> Self {
         Self {
             writer: Some(writer),
+            ..self
+        }
+    }
+    /// The same, with a poll that tells once of `changes` made from now on.
+    pub(crate) fn telling(self, changes: Changes) -> Self {
+        let seen = AtomicU64::new(changes());
+        Self {
+            changes: Some((changes, seen)),
             ..self
         }
     }
@@ -272,6 +293,24 @@ impl SeqFile {
 pub(crate) fn is_file(file: &dyn std::any::Any) -> bool {
     file.is::<SeqFile>()
 }
+/// Whether a poll of `file` tells of changes ([`SeqFile::telling`]).
+pub(crate) fn tells(file: &dyn FileHandle) -> bool {
+    file.as_any()
+        .and_then(|any| any.downcast_ref::<SeqFile>())
+        .is_some_and(|file| file.changes.is_some())
+}
+/// A poll found `file`'s generation at `generation`
+/// ([`FileHandle::readiness`]) and told of what changed until then, which
+/// the next one does not again.
+pub(crate) fn polled(file: &dyn FileHandle, generation: u64) {
+    if let Some((_, seen)) = file
+        .as_any()
+        .and_then(|any| any.downcast_ref::<SeqFile>())
+        .and_then(|file| file.changes.as_ref())
+    {
+        seen.store(generation - 1, Ordering::SeqCst);
+    }
+}
 /// Keeps the last `n` bytes a read of `file` took for the next read, as
 /// `seq_read_iter` keeps what it could not copy in its buffer; false when
 /// `file` is not one of these or the bytes are no longer held.
@@ -290,6 +329,20 @@ pub(crate) fn give_back(file: &dyn std::any::Any, n: usize) -> bool {
 impl FileHandle for SeqFile {
     fn as_any(&self) -> Option<&dyn std::any::Any> {
         Some(self)
+    }
+    /// One whose poll tells of changes ([`Self::telling`]) can always be
+    /// read, never written, and has an error and an exceptional condition
+    /// once it changed. The changes are the generations. Another has no
+    /// poll (`EPERM`).
+    fn readiness(&self) -> Result<(u32, u64, u64), Errno> {
+        let (changes, seen) = self.changes.as_ref().ok_or(Errno::EPERM)?;
+        let now = changes();
+        let mask = if now == seen.load(Ordering::SeqCst) {
+            READABLE_POLLMASK
+        } else {
+            crate::events::CHANGED_POLLMASK
+        };
+        Ok((mask, now + 1, now + 1))
     }
     fn read(&self, buf: &mut [u8]) -> Result<usize, Errno> {
         if buf.is_empty() {

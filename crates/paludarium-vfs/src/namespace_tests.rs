@@ -539,7 +539,7 @@ fn a_generated_file_system_is_wholly_there_until_a_locked_mount_covers_it() {
     // One of a read-only superblock lets only a read-only one be made.
     let id = fs.target(b"/tmp/m").unwrap().id;
     let remade = |read_only| {
-        fs.reconfigure(id, read_only, NOSUID | RELATIME, &mut |_| Ok(None))
+        fs.reconfigure(id, read_only, Some(NOSUID | RELATIME), &mut |_| Ok(None))
             .unwrap();
     };
     remade(true);
@@ -708,9 +708,9 @@ fn a_writer_keeps_a_mount_and_its_superblock_writable() {
     // The bind mount has no writer of its own, but its superblock has.
     fs.reconfigure_mount(b, mount_flags::READONLY).unwrap();
     let mut keep = |_: InUse<'_>| Ok(None);
-    assert_eq!(fs.reconfigure(b, true, 0, &mut keep), Err(EBUSY));
+    assert_eq!(fs.reconfigure(b, true, Some(0), &mut keep), Err(EBUSY));
     drop(writer);
-    fs.reconfigure(b, true, mount_flags::RELATIME, &mut keep)
+    fs.reconfigure(b, true, Some(mount_flags::RELATIME), &mut keep)
         .unwrap();
     let ro = fs.read_only(b"/tmp/m", true);
     assert!(ro.mount && ro.superblock);
@@ -773,6 +773,30 @@ fn a_copy_into_another_user_namespace_is_a_locked_slave() {
     drop(peer);
     // With the last peer gone, the slave is private.
     assert_eq!(tags(&slave, b"/tmp/m"), "");
+}
+
+/// A mount whose only peers are in other namespaces becomes their slave,
+/// not a private one, and what they mount still reaches it.
+#[test]
+fn a_copy_made_a_slave_follows_its_peers_in_another_namespace() {
+    let (lower, fs) = machine();
+    fs.mount(b"/tmp/m", tmpfs(0)).unwrap();
+    fs.mkdir(b"/tmp/m/d", 0o755).unwrap();
+    let m = fs.target(b"/tmp/m").unwrap().id;
+    fs.change_type(m, Propagation::Shared, false).unwrap();
+    let copy = NamespacedFs::new(Arc::clone(&lower), fs.table().copy(false));
+    let own = copy.target(b"/tmp/m").unwrap().id;
+    copy.change_type(own, Propagation::Slave, false).unwrap();
+    assert_eq!(tags(&copy, b"/tmp/m"), " master:1");
+    let before = (fs.table().changes(), copy.table().changes());
+    fs.mount(b"/tmp/m/d", tmpfs(0)).unwrap();
+    assert_eq!(tags(&copy, b"/tmp/m/d"), " master:2");
+    let after = (fs.table().changes(), copy.table().changes());
+    assert_eq!(after, (before.0 + 1, before.1 + 1));
+    // Alone in its group now, the first one has none to follow.
+    fs.change_type(m, Propagation::Slave, false).unwrap();
+    assert_eq!(tags(&fs, b"/tmp/m"), "");
+    assert_eq!(tags(&copy, b"/tmp/m"), "");
 }
 
 #[test]

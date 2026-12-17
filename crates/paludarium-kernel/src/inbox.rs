@@ -216,20 +216,6 @@ impl SignalInbox {
             ..signals::PendingSignal::user(number, 0)
         })
     }
-    /// Queues SIGCHLD with the child's siginfo. Like any standard signal it
-    /// is dropped while one is already pending, as Linux keeps the first.
-    pub(crate) fn send_child(
-        &self,
-        code: i32,
-        child: signals::ChildSignal,
-        sent: Sent,
-    ) -> Result<(), Errno> {
-        let signal = signals::PendingSignal {
-            child: Some(child),
-            ..signals::PendingSignal::user(17, code)
-        };
-        self.send_to(signal, sent)
-    }
     #[cfg(test)]
     pub(crate) fn send_thread(&self, number: i32, uid: u32) -> Result<(), Errno> {
         self.send_pending(signals::PendingSignal {

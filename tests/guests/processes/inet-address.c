@@ -2,8 +2,9 @@
    given (so as root): in a network namespace of its own, whose first open
    port is 1024 whatever the host's is. A UDP send to port 0, of another
    family and of too short an address; an IPv6 UDP socket given an IPv4 one,
-   with IPV6_V6ONLY and without; a UDP send with MSG_OOB; a TCP send, which passes over its address;
-   and a port below 1024, with CAP_NET_BIND_SERVICE and without. */
+   with IPV6_V6ONLY and without; a UDP send with MSG_OOB; a TCP send, which
+   passes over its address; and a port below 1024, with CAP_NET_BIND_SERVICE
+   and without. */
 #define _GNU_SOURCE
 #include <arpa/inet.h>
 #include <errno.h>

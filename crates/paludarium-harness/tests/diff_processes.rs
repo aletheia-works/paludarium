@@ -209,40 +209,60 @@ mod linux {
         std::env::var_os("PALUDARIUM_LATEST_KERNEL").is_some()
     }
 
-    /// What is wrong with a `latest` case on an older kernel: it must run to
-    /// its end on both sides, and differ. One that no longer differs is an
-    /// ordinary case now, and one that stops early shows nothing.
-    fn older_kernel_problem(native: &Outcome, emulated: &Outcome) -> Option<String> {
+    /// Whether a `latest` case matches on an older kernel, or what is wrong
+    /// with it: it must run to its end on both sides, as one that stops early
+    /// shows nothing. It may match, as a distribution's kernel can have the
+    /// change of master's: CI's runner images have different builds of one.
+    fn matches_older_kernel(native: &Outcome, emulated: &Outcome) -> Result<bool, String> {
         for (side, outcome) in [("native", native), ("emulated", emulated)] {
             if outcome.status != ExitStatus::Exited(0) || !outcome.stderr.is_empty() {
-                return Some(format!(
+                return Err(format!(
                     "a `latest` case must run to its end on this kernel too: {side} {:?}, stderr {:?}",
                     outcome.status,
                     String::from_utf8_lossy(&outcome.stderr)
                 ));
             }
         }
-        (native.stdout == emulated.stdout).then(|| {
-            "this kernel gives what Linux master does: take the `latest` mark off the case".into()
-        })
+        Ok(native.stdout == emulated.stdout)
+    }
+
+    /// The line that says a `latest` case matches on an older kernel: in
+    /// GitHub Actions a warning, which the run's page shows.
+    fn match_notice(test: &str, kernel: &str, actions: bool) -> String {
+        let command = if actions {
+            "::warning title=A `latest` case matches::"
+        } else {
+            ""
+        };
+        format!(
+            "{command}{test} matches on Linux {kernel}, though marked `latest`; its mark comes \
+             off once it matches on every runner image"
+        )
     }
 
     #[test]
-    fn latest_cases_must_differ_on_an_older_kernel() {
+    fn latest_cases_may_match_on_an_older_kernel() {
         let outcome = |stdout: &str, stderr: &str, code| Outcome {
             stdout: stdout.into(),
             stderr: stderr.into(),
             status: ExitStatus::Exited(code),
             elapsed: Duration::ZERO,
         };
-        let problem = |native, emulated| older_kernel_problem(&native, &emulated);
-        assert_eq!(problem(outcome("a", "", 0), outcome("b", "", 0)), None);
-        let same = problem(outcome("a", "", 0), outcome("a", "", 0)).unwrap();
-        assert!(same.contains("take the `latest` mark off"), "{same}");
-        let native = problem(outcome("a", "", 1), outcome("b", "", 0)).unwrap();
+        let matches = |native, emulated| matches_older_kernel(&native, &emulated);
+        assert_eq!(matches(outcome("a", "", 0), outcome("b", "", 0)), Ok(false));
+        assert_eq!(matches(outcome("a", "", 0), outcome("a", "", 0)), Ok(true));
+        // One that stops early is a failure, even where both sides say the same.
+        let native = matches(outcome("a", "", 1), outcome("a", "", 1)).unwrap_err();
         assert!(native.contains("native Exited(1)"), "{native}");
-        let emulated = problem(outcome("a", "", 0), outcome("b", "x", 0)).unwrap();
+        let emulated = matches(outcome("a", "", 0), outcome("a", "x", 0)).unwrap_err();
         assert!(emulated.contains("emulated Exited(0)"), "{emulated}");
+        let notice = match_notice("linux::a_case", "7.0.0-1-aws", true);
+        assert!(
+            notice.starts_with("::warning title=A `latest` case matches::linux::a_case matches on Linux 7.0.0-1-aws,"),
+            "{notice}"
+        );
+        let notice = match_notice("linux::a_case", "7.0.0-1-aws", false);
+        assert!(notice.starts_with("linux::a_case matches on"), "{notice}");
     }
 
     fn case(test: &str, mode: &str, binary: &str, marks: &[&str]) {
@@ -498,10 +518,18 @@ mod linux {
                 session.termination_detail()
             );
             if latest && !on_the_latest_kernel() {
-                if let Some(problem) = older_kernel_problem(&native, &emulated) {
-                    panic!("{problem}");
+                let release = std::fs::read_to_string("/proc/sys/kernel/osrelease").unwrap();
+                let kernel = release.trim();
+                match matches_older_kernel(&native, &emulated) {
+                    Err(problem) => panic!("on Linux {kernel}: {problem}"),
+                    Ok(false) => println!("{test} differs on Linux {kernel}, an older kernel"),
+                    // A line of its own, as GitHub reads commands only at the
+                    // start of one, and the test's name may be before it.
+                    Ok(true) => {
+                        let actions = std::env::var_os("GITHUB_ACTIONS").is_some();
+                        println!("\n{}", match_notice(test, kernel, actions));
+                    }
                 }
-                println!("{mode}: differs from this older kernel, as its `latest` mark says");
                 return;
             }
             if let Err(error) = compare(&native, &emulated) {
@@ -518,7 +546,7 @@ mod linux {
     /// the emulator's guest starts as root; the line above an entry says why
     /// where it needs saying. `latest` marks a case of what only Linux master
     /// has: it must match on the latest kernel (nightly), and on an older one
-    /// it runs too and must differ. The line above it says what it is that
+    /// it runs too, and may match. The line above it says what it is that
     /// only master has, and the guest has no row an older kernel could match:
     /// another difference in it would go unseen there. After `root`, if both.
     /// The entries are sorted by name, one a line, so
@@ -669,6 +697,7 @@ mod linux {
         exec_fault => ("exec-fault", "process"),
         exec_thread => ("exec-thread", "process"),
         // Its groups and marks need CAP_SYS_ADMIN.
+        exit_signal => ("exit-signal", "wait-clone"),
         fanotify_access_perm => ("fanotify-access-perm", "fanotify", root),
         // Its groups and marks need CAP_SYS_ADMIN.
         fanotify_aio_perm => ("fanotify-aio-perm", "fanotify", root),
@@ -794,6 +823,13 @@ mod linux {
         link_groups => ("link-groups", "link-groups", root, latest),
         // Makes network namespaces, and its checks depend on CAP_SYS_ADMIN.
         mapped_source => ("mapped-source", "mapped-source", root),
+        // Mounts in a mount namespace of its own, which needs CAP_SYS_ADMIN.
+        // The guest's mount-poll-types is no case yet: master tells a poll of a
+        // propagation type or a peer group given by mount(2) or move_mount(2)
+        // too (0ae44a20835e), and so do only some of the runners' kernels
+        // (7.0.0-1021-aws, not 7.0.0-1018-aws). Once all of them do, it is an
+        // ordinary case.
+        mount_poll => ("mount-poll", "mount-poll", root),
         // Makes IPC and network namespaces of its own, for the namespace's default limits, and
         // becomes an unprivileged user.
         mqueue_accounts => ("mqueue-accounts", "mqueue", root),
@@ -978,6 +1014,7 @@ mod linux {
         processes_cpu_timer_others => ("cpu-timer-others", "process"),
         // Changes IDs as root.
         processes_credentials => ("credentials", "process", root),
+        processes_descriptor_links => ("descriptor-links", "descriptor-links", root),
         processes_dev_shm => ("dev-shm", "process"),
         processes_dev_tty_node => ("dev-tty-node", "process"),
         processes_dgram => ("dgram", "process"),
@@ -1120,6 +1157,9 @@ mod linux {
         // LANDLOCK_PERMISSION_CAPABILITY_USE (Landlock's ABI version 12). Uses
         // capabilities, as root.
         processes_landlock_capabilities => ("landlock-capabilities", "landlock-latest", root, latest),
+        // LANDLOCK_PERMISSION_NAMESPACE_USE (Landlock's ABI version 12). Makes
+        // namespaces, as root.
+        processes_landlock_namespaces => ("landlock-namespaces", "landlock-latest", root, latest),
         // LANDLOCK_RESTRICT_SELF_NO_NEW_PRIVS (Landlock's ABI version 11).
         processes_landlock_new_privs => ("landlock-new-privs", "landlock-latest", latest),
         // UDP ports and the quiet masks (Landlock's ABI version 10). Makes a
@@ -1596,6 +1636,11 @@ mod linux {
         signalfd_interrupt => ("signalfd-interrupt", "signalfd"),
         signalfd_shared_locks => ("signalfd-shared-locks", "signalfd"),
         signalfd_threads => ("signalfd-threads", "signalfd"),
+        // Linux master's idiag_timer 5, the delayed acknowledgement's (c698f5cc940d);
+        // makes a network namespace with `lo` up (CAP_SYS_ADMIN, CAP_NET_ADMIN).
+        tcp_ack_timer => ("tcp-ack-timer", "tcp-ack-timer", root, latest),
+        // Makes a network namespace with `lo` up (CAP_SYS_ADMIN, CAP_NET_ADMIN).
+        tcp_timers => ("tcp-timers", "tcp-timers", root),
         // Makes a network namespace with `lo` up (CAP_SYS_ADMIN, CAP_NET_ADMIN).
         tcp_tx_timestamps => ("tcp-tx-timestamps", "tcp-tx-timestamps", root),
         trap_flag => ("trap-flag", "single-step"),
@@ -1631,6 +1676,8 @@ mod linux {
         uring_provided_zero => ("uring-provided-zero", "uring-latest", root),
         uring_pty => ("uring-pty", "uring-pty"),
         uring_query => ("uring-query", "uring-query"),
+        // Only Linux master knows zero-copy receive's events and four subjects.
+        uring_query_latest => ("uring-query-latest", "uring-rings-latest", latest),
         uring_read_multishot => ("uring-read-multishot", "uring-mshot"),
         uring_region => ("uring-region", "uring-region"),
         // Its child turns nobody, whose RLIMIT_MEMLOCK charges hold.
@@ -1643,6 +1690,8 @@ mod linux {
         uring_send_zc => ("uring-send-zc", "uring-zc", root),
         uring_thread_exit => ("uring-thread-exit", "uring-thread-exit"),
         uring_waitid => ("uring-waitid", "uring-waitid"),
+        // Only Linux master zeros the rest of a 32-byte completion that is no request's, and refuses one to a ring of 16-byte ones.
+        uring_wide_latest => ("uring-wide-latest", "uring-rings-latest", latest),
         uring_xattr => ("uring-xattr", "uring-files"),
         // Makes a network namespace with `lo` up (CAP_SYS_ADMIN, CAP_NET_ADMIN).
         uring_zc_fixed => ("uring-zc-fixed", "uring-zc-fixed", root),
@@ -1774,6 +1823,7 @@ mod linux {
         vfork_exit => ("vfork-exit", "process"),
         vfork_state => ("vfork-state", "process"),
         wait_any => ("wait-any", "process"),
+        wait_clone => ("wait-clone", "wait-clone"),
         wait_fault => ("wait-fault", "process"),
         wait_interrupt => ("wait-interrupt", "process"),
         wait_restart => ("wait-restart", "process"),

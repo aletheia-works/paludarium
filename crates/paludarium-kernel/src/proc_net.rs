@@ -702,7 +702,11 @@ fn tcp(source: &Source, now: Option<u64>, v6: bool) -> String {
         .into_iter()
         .flat_map(|table| entries.iter().filter(move |entry| entry.table == table));
     for (i, entry) in listed.enumerate() {
-        let (kind, retrans, until) = entry.timer;
+        // `sock_diag` alone tells of an acknowledgement held back.
+        let (kind, retrans, until) = match entry.timer {
+            (crate::inet::IDIAG_TIMER_DELACK, ..) => (0, 0, None),
+            timer => timer,
+        };
         let when = match (until, now) {
             (Some(until), Some(now)) => until.saturating_sub(now) / 10_000_000,
             _ => 0,

@@ -102,6 +102,10 @@ pub(crate) struct Counts {
     pub(crate) end_came: bool,
     /// The delayed acknowledgement's time, and the MSS each way.
     pub(crate) ato: u32,
+    /// What its sender's timer waits for, and when it ends; and when the
+    /// acknowledgement it holds back goes (`icsk_delack_timer`).
+    pub(crate) timer: Option<(SenderTimer, u64)>,
+    pub(crate) ack_timer: Option<u64>,
     pub(crate) snd_mss: u32,
     pub(crate) rcv_mss: u32,
     /// When data last went and came, and an acknowledgement came, in
@@ -327,6 +331,14 @@ struct Pending {
     /// `ICSK_ACK_NOW`.
     now: bool,
     timer: Option<u64>,
+}
+
+/// A sender's timer as the kernel tells of it: to send again what was sent
+/// or may be lost, or to probe with data that waits.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SenderTimer {
+    Resend,
+    Probe,
 }
 
 /// What the retransmission timer waits for.
@@ -829,6 +841,11 @@ impl Flows {
             recoveries: s.loss.recoveries,
             timeout_ms: s.loss.timeout_ms,
             ato: s.ato as u32,
+            timer: s.timer.map(|(timer, at)| match timer {
+                Timer::Loss | Timer::Reorder | Timer::Resend => (SenderTimer::Resend, at),
+                Timer::Window => (SenderTimer::Probe, at),
+            }),
+            ack_timer: s.pending.timer,
             snd_mss: s.mss,
             rcv_mss: s.rcv_mss,
             ..s.counts

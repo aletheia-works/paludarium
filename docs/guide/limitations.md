@@ -300,13 +300,13 @@ still follow 7.0 and are moving to master
   them all; the differential tests, which run on 7.0, leave those lines out
   and unit tests check them. `SIOCADDMULTI` and `SIOCDELMULTI` are not supported, so
   `dev_mcast` has only the addresses the devices' groups map to, none of
-  them global, and so has the `RTM_GETMULTICAST` dump of them
-  (`AF_PACKET`), which Linux master has and v7.0 has not (`EOPNOTSUPP`).
+  them global, and the `RTM_GETMULTICAST` dump of them (`AF_PACKET`) has the
+  same limit. That dump is Linux master's; v7.0 gives `EOPNOTSUPP`.
   A session with no network has files of no device and no
   Internet socket. Of a socket, its address in the kernel is 0, its
   references are the same for each of a kind, the memory its unsent
   datagrams and messages take is 0, and so is a TCP connection's `quick` with
-  `pingpong`; no timer shows while it waits for an acknowledgement. `netlink` leaves out
+  `pingpong`. `netlink` leaves out
   the kernel's own sockets, whose port is 0.
 - **`/proc/cpuinfo` of the virtual CPU**: `bogomips` is 0.00 and there is no
   `cpu MHz`, as `CPUID` reports no time stamp counter though `RDTSC` works;
@@ -1329,24 +1329,35 @@ still follow 7.0 and are moving to master
   in master (9ed19503a7b3). On 7.0 only some do: a failed
   `IORING_OP_MKDIRAT` or `IORING_OP_FSYNC`, for one, lets its link go on,
   so the differential tests compare those links on the latest kernel only.
-  Large completions follow 7.0 where master changed them after it, and
-  the differential tests do not compare these points. In master, a
-  completion that is no request's zeros the other 16 bytes of a 32-byte
-  entry (f11a16c82001); in 7.0 and here, they stay as they were. In master,
-  the empty `IORING_CQE_F_SKIP` entry is only in mixed queues, and only
-  when there is room for it and the 32-byte completion after
-  (210775174428, 4f3c75125533), and a 32-byte completion in an
-  `IORING_SETUP_CQE32` queue needs one free entry, not two
-  (ab5853c068b1). In master, an `IORING_OP_MSG_RING` that passes
-  `IORING_CQE_F_32` to a ring with neither `_CQE32` nor `_CQE_MIXED` is
-  `EINVAL` (15cd3ccf9b17); 7.0 and this emulator post it, and its other
-  16 bytes zero the next entry. One point follows master: once a 32-byte
-  completion finds no room, the completions after it wait in the kernel
-  behind it. In 7.0, a 16-byte completion later in the same batch could
-  still take the entry the 32-byte one left; master's 78f9c9cffef0 stops
-  that. An
-  `IORING_OP_SHUTDOWN`, an `IORING_OP_FSYNC`
-  and a file request run while `io_uring_enter` takes them, where Linux
+  Large completions, resized rings, the answers of `IORING_REGISTER_QUERY`
+  and the NAPI registrations follow master where Linux 7.0 differs. The
+  differential tests compare these on the latest kernel only: a completion
+  that is no request's zeros the other 16 bytes of a 32-byte entry
+  (f11a16c82001), which 7.0 leaves as they were; the empty
+  `IORING_CQE_F_SKIP` entry is only in mixed queues, and only when there is
+  room for it and the 32-byte completion after (210775174428, 4f3c75125533),
+  where 7.0 writes it with no room for the other; an `IORING_OP_MSG_RING`
+  that passes `IORING_CQE_F_32` to a ring with neither `_CQE32` nor
+  `_CQE_MIXED` is `EINVAL` (15cd3ccf9b17), where 7.0 posts it and zeros the
+  next entry; a completion with `IORING_CQE_F_32` in an `IORING_SETUP_CQE32`
+  queue needs one free entry, where 7.0 asks for two (ab5853c068b1); and
+  `IORING_REGISTER_QUERY` gives master's answers and knows
+  `IO_URING_QUERY_ZCRX_EVENT`, `EOPNOTSUPP` on 7.0. Only unit tests hold two
+  more. Once a 32-byte completion finds no room, the completions after it
+  wait in the kernel behind it, where in 7.0 a 16-byte one later in the same
+  batch could still take the entry left (78f9c9cffef0). And
+  `IORING_REGISTER_RESIZE_RINGS` moves the entries the submission queue's
+  array names and writes the new array (1fe703cc70), where 7.0 leaves the
+  new one zeroed, so an entry waiting there is submitted as entry 0; it
+  keeps a 32-byte completion and a 128-byte operation of a mixed queue
+  whole, and a resize that would wrap one is `EOVERFLOW` (0edf1930b8,
+  0feb5bcd2d), where 7.0 splits them; and it moves entries whose indices
+  wrap past 2³² (e8dee8d549), which 7.0 leaves behind. Some of the CI
+  runners' 7.0 kernels have these fixes to resizing and others have not, so
+  no differential test can compare them. All of those kernels have master's
+  limits on a query's size (`E2BIG` past a page, ba77efee1b) and on a
+  busy-poll time (10 ms, df8599ee18).
+  An `IORING_OP_SHUTDOWN`, an `IORING_OP_FSYNC` and a file request run while `io_uring_enter` takes them, where Linux
   runs them, but for a close and some opens and advice, in a worker, so
   their completions can come before those Linux posts first, and an open of
   a FIFO that may create it waits there. A file that `IORING_OP_MSG_RING`
@@ -1386,19 +1397,9 @@ still follow 7.0 and are moving to master
   8192, Ubuntu's x86-64 `NR_CPUS`; a kernel without
   `CONFIG_NET_RX_BUSY_POLL` gives `EOPNOTSUPP`. The differential tests
   compare neither the first time nor that bound, which depend on the
-  system. The NAPI registrations follow Linux 7.0 where master differs, which the
-  differential tests do not compare: a busy-poll time past 10 ms is kept
-  whole, where master cuts it to 10 ms. `IORING_REGISTER_QUERY` answers what Linux 7.0 knows,
-  including the setup flags above that give `EINVAL` here and zero-copy
-  receive, which has no registration here, but with Linux master's features,
-  which the ring reports. It follows 7.0 where master
-  differs, which the differential tests do not compare, nor the answers'
-  values, which depend on the kernel's version and build (they check only
-  that the kernel knows at least 7.0's): a header's size past a page is
-  zeroed whole, where master refuses it (`E2BIG`); master's fourth subject
-  (`IO_URING_QUERY_ZCRX_EVENT`) is `EOPNOTSUPP`; and the zero-copy receive
-  answer has 7.0's registration flags, features and refill ring header
-  size.
+  system. `IORING_REGISTER_QUERY` answers what Linux
+  master knows, including the setup flags above that give `EINVAL` here and
+  zero-copy receive, which has no registration here.
   Registered files, buffers, buffer rings and regions follow Linux master
   where 7.0, the kernel the differential tests run on, differs. Unit
   tests hold these points, and the differential tests compare the first,
@@ -1418,13 +1419,7 @@ still follow 7.0 and are moving to master
   RLIMIT_MEMLOCK for the whole power of two allocated if it fits (7.0: for
   the region's). A mapping at an offset no region of a ring has is `EINVAL`
   (7.0: `ENOMEM`).
-  `IORING_REGISTER_RESIZE_RINGS` follows Linux
-  7.0, which the test runners' kernel is; Linux master differs, and the
-  differential tests do not compare these points: it rewrites the submission queue's array, where 7.0 leaves
-  the new one zeroed, so an entry waiting there is submitted as entry 0;
-  it keeps a 32-byte entry of a mixed queue
-  whole, failing a resize that would wrap it (`EOVERFLOW`); and it moves
-  entries whose indices wrap past 2³², which 7.0 leaves behind. No io-wq worker runs: the CPU mask of
+  No io-wq worker runs: the CPU mask of
   `IORING_REGISTER_IOWQ_AFF` is read and not kept, and every CPU counts as
   one the thread's cpuset allows, where Linux refuses a CPU its cpuset
   leaves out, or one that may be added but is not online (`EINVAL`). The
@@ -1644,11 +1639,7 @@ still follow 7.0 and are moving to master
     has no nsfs handle (`EOPNOTSUPP`, where Linux 6.18 gives one of type
     `FILEID_NSFS`), so nothing decodes on nsfs (`ESTALE`). A pidfs handle
     opens a process that never had a pidfd, where Linux gives `ESTALE`.
-  - `wait4` and `waitid` find no child in a thread of a child that does not
-    lead it, named by its ID or its thread's pidfd, even with `__WALL` or
-    `__WCLONE` (`ECHILD`). With either, Linux waits for that thread as a
-    child: with `WNOHANG` it reports no event, and without, it waits until
-    the thread is gone.
+  - `clone` and `clone3` refuse `CLONE_PARENT` (`EINVAL`).
   - A pidfd's `PIDFD_GET_*_NAMESPACE` requests follow Linux's master where
     it fixed Linux 7.0: a task outside the caller's PID namespace is
     `EREMOTE` (ee8323fdc827), where 7.0 and the kernel of the x86-64 CI
@@ -1747,9 +1738,7 @@ still follow 7.0 and are moving to master
 - **Extended attributes**: a mounted host directory behaves as a file system
   without them, so reading finds none (`ENODATA`) and writing gives `EOPNOTSUPP`.
   In memory, a file's `system.*` attributes do not exist (`EOPNOTSUPP`), so it
-  has no POSIX ACLs (`system.posix_acl_access`) where tmpfs has them. A
-  socket file has no `user.*` attributes (writing gives `EPERM`), as on the CI runners'
-  Linux 7.0, where Linux master gives them to sockets too.
+  has no POSIX ACLs (`system.posix_acl_access`) where tmpfs has them.
 - **Rename flags**: on a Windows host, `renameat2` in a mounted directory
   takes neither `RENAME_NOREPLACE` nor `RENAME_EXCHANGE` (`EINVAL`), as a
   Linux filesystem without them.
@@ -1913,6 +1902,12 @@ still follow 7.0 and are moving to master
   (`FAN_MARK_MOUNT`); once that path no longer leads to the file's file
   system (renamed or replaced since), the event is the first mount's of
   that file system.
+- **A poll of `mountinfo` and `mounts`, where Linux 7.0 differs**: as in
+  Linux master (0ae44a20835e), a propagation type that `mount` gives and a
+  peer group that `MOVE_MOUNT_SET_GROUP` gives are changes it tells of. Some
+  of the CI runners' 7.0 kernels have that change too (7.0.0-1021-aws), and
+  others tell only of a type `mount_setattr` gives (7.0.0-1018-aws), so unit
+  tests cover them, not the differential tests.
 - **`close_range`, where Linux 7.0 differs**: the CI runners' Linux 7.0
   gives `EINVAL` for `CLOSE_RANGE_EXCEPT` and `CLOSE_RANGE_CLOEXEC_ONLY`, which
   Linux master has (6939539684ce, 06074fbbf092). Unit tests cover them, not
@@ -1923,16 +1918,15 @@ still follow 7.0 and are moving to master
   `security.capability` value is `EINVAL` (0f4a9e682f7f), which 7.0 stores.
   The differential tests do not compare these; unit tests cover them. A
   socket's `system.sockprotoname`, which both have, is missing here.
-- **Landlock**: the version query gives 11. Of what version 12 adds in Linux
-  master, `LANDLOCK_PERMISSION_CAPABILITY_USE` is there (97c8386f1d74) and
-  `LANDLOCK_PERMISSION_NAMESPACE_USE` is missing (`EINVAL`). Linux 7.0 has
+- **Landlock**: the version query gives 12, as in Linux master. Linux 7.0 has
   version 8, so unit tests cover what came later:
   version 9's `LANDLOCK_ACCESS_FS_RESOLVE_UNIX` (ae97330d1bd6), version 10's
   UDP rights (9a8ed15ce224, e61247a2e694) and quiet masks (29752205db5f),
   version 11's `LANDLOCK_RESTRICT_SELF_NO_NEW_PRIVS` (6887c03bf260) and
-  version 12's capabilities, and the differential tests compare them only on
-  the latest tagged kernel, every night. The logging flags are taken, but
-  nothing is logged. As in Linux master (c2fe8b60b8e4),
+  version 12's namespace types (15dd86021b57) and capabilities
+  (97c8386f1d74), and the differential tests compare them only on the latest
+  tagged kernel, every night. The logging flags are taken, but nothing is
+  logged. As in Linux master (c2fe8b60b8e4),
   `landlock_restrict_self` checks its flags (`EINVAL`) before the thread's
   privileges (`EPERM`), where Linux 7.0 does the opposite; the same tests cover
   it. A unit test also has the move to another
@@ -2238,8 +2232,11 @@ still follow 7.0 and are moving to master
   sent that waits is counted as its send buffer is charged here, where
   Linux counts its buffers' true sizes. Of a TCP socket they tell its
   memory but for its buffers as 0; its keepalive timer ends a whole
-  `TCP_KEEPIDLE` from now, and only a handshake on the loopback has its
-  retransmission's time and count. A connection the host made has no
+  `TCP_KEEPIDLE` from now, none shows while its peer's window is full,
+  where Linux shows the probe's (4), and a connection the host made shows
+  no retransmission's, probe's or acknowledgement's. A delayed
+  acknowledgement's (`IDIAG_TIMER_DELACK`, 5) shows as on Linux master,
+  where v7.0 shows none. A connection the host made has no
   `TIME_WAIT` after it, and a closed socket whose bytes still wait to go
   shows as a hold in `FIN_WAIT1`, where Linux keeps the socket itself.
   Every socket's cgroup is the root, 1, and its traffic class 0. A request

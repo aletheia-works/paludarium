@@ -3,9 +3,8 @@
 //!
 //! Linux keeps the same kinds of facts of a scalar (Documentation/bpf's
 //! verifier page: a "tnum" of known bits and minimum and maximum values,
-//! signed and unsigned, of 64 and 32 bits); the known bits' arithmetic is
-//! that of Vishwanathan et al., "Sound, Precise, and Fast Abstract
-//! Interpretation with Tristate Numbers" (CGO 2022).
+//! signed and unsigned, of 64 and 32 bits). An operation's known bits are
+//! the closest answer there is, but for a product's ([`Bits::mul`]).
 //!
 //! The rule here is stricter than soundness: what is known here is never
 //! more than what Linux knows. A scalar here holds every value Linux's
@@ -21,6 +20,9 @@
 //!   that does not hold forgets its intervals ([`Half`]); what such a
 //!   jump tells also narrows the register as Linux 7.0 carries it over
 //!   ([`Scalar::holds`]).
+
+#[cfg(test)]
+mod known_bits;
 
 /// The width an operation or a comparison works in.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -98,52 +100,65 @@ impl Bits {
         let free = u64::MAX >> differ.leading_zeros();
         Bits::new(lo, free)
     }
-    /// The bits both know of a value both describe.
+    /// What is known where the least and the greatest answer are these, and
+    /// each bit in which they differ may be either on its own.
+    fn between(least: u64, greatest: u64) -> Bits {
+        Bits::new(least, least ^ greatest)
+    }
+    /// What two descriptions tell of one value: a bit may be 1 if both let
+    /// it be 1, and may be 0 if both let it be 0.
     fn both(self, other: Bits) -> Bits {
-        Bits::new(self.known | other.known, self.unknown & other.unknown)
+        let may_be_1 = self.umax() & other.umax();
+        let may_be_0 = !self.umin() & !other.umin();
+        Bits::new(!may_be_0, may_be_1 & may_be_0)
     }
-    /// The paper's addition: the bits a carry may reach are unknown.
-    fn add(self, b: Bits) -> Bits {
-        let low = self.known.wrapping_add(b.known);
-        let high = low.wrapping_add(self.unknown.wrapping_add(b.unknown));
-        Bits::new(low, (low ^ high) | self.unknown | b.unknown)
-    }
-    /// The paper's subtraction: the bits a borrow may reach are unknown.
-    fn sub(self, b: Bits) -> Bits {
-        let diff = self.known.wrapping_sub(b.known);
-        let most = diff.wrapping_add(self.unknown);
-        let least = diff.wrapping_sub(b.unknown);
-        Bits::new(diff, (most ^ least) | self.unknown | b.unknown)
-    }
-    /// The bits a value of either has: those both know alike.
+    /// What is known of a value one of the two describes: a bit is known
+    /// where they know it alike.
     fn either(self, other: Bits) -> Bits {
-        let differ = (self.known ^ other.known) | self.unknown | other.unknown;
-        Bits::new(self.known & other.known, differ)
+        let alike = !(self.known ^ other.known) & !self.unknown & !other.unknown;
+        Bits::new(self.known, !alike)
     }
-    /// A product as long multiplication: for each bit of `self`, from the
-    /// lowest, `b` shifted to it is added if the bit is 1, and if the bit
-    /// is unknown the sum is what the sums with and without it share.
+    /// A sum's bit is known where both operands' are and so is the carry
+    /// into it. The more ones the operands have, the more places carry, so
+    /// a carry is known if it is the same for the least operands and for
+    /// the greatest.
+    fn add(self, b: Bits) -> Bits {
+        let carries = |x: u64, y: u64| x ^ y ^ x.wrapping_add(y);
+        let least = carries(self.umin(), b.umin());
+        let greatest = carries(self.umax(), b.umax());
+        let unknown = self.unknown | b.unknown | (least ^ greatest);
+        Bits::new(self.known.wrapping_add(b.known), unknown)
+    }
+    /// A difference, as [`Bits::add`] with what is borrowed: the most is by
+    /// the least value less the greatest, the least by the greatest less
+    /// the least.
+    fn sub(self, b: Bits) -> Bits {
+        let borrows = |x: u64, y: u64| x ^ y ^ x.wrapping_sub(y);
+        let most = borrows(self.umin(), b.umax());
+        let least = borrows(self.umax(), b.umin());
+        let unknown = self.unknown | b.unknown | (most ^ least);
+        Bits::new(self.known.wrapping_sub(b.known), unknown)
+    }
+    /// A product is the sum of `b` moved to each place where `self` has a
+    /// 1; where it may have one, the sum is what is known with that term or
+    /// without it. The places are taken from the lowest: the answer is not
+    /// the closest there is, another order gives another one, and this is
+    /// Linux's.
     fn mul(self, b: Bits) -> Bits {
-        let mut sum = Bits::exact(0);
-        let (mut a, mut b) = (self, b);
-        while a.known | a.unknown != 0 {
-            if a.known & 1 != 0 {
-                sum = sum.add(b);
-            } else if a.unknown & 1 != 0 {
-                sum = sum.either(sum.add(b));
+        let ones = (0..u64::BITS).filter(|&at| self.umax() >> at & 1 != 0);
+        ones.fold(Bits::exact(0), |sum, at| {
+            let more = sum.add(b.shl(at));
+            match self.umin() >> at & 1 {
+                0 => sum.either(more),
+                _ => more,
             }
-            (a, b) = (a.shr(1), b.shl(1));
-        }
-        sum
+        })
     }
     fn and(self, b: Bits) -> Bits {
-        let known = self.known & b.known;
-        let maybe = (self.known | self.unknown) & (b.known | b.unknown);
-        Bits::new(known, maybe & !known)
+        Bits::between(self.umin() & b.umin(), self.umax() & b.umax())
     }
     fn or(self, b: Bits) -> Bits {
-        let known = self.known | b.known;
-        Bits::new(known, (self.unknown | b.unknown) & !known)
+        Bits::between(self.umin() | b.umin(), self.umax() | b.umax())
     }
     fn xor(self, b: Bits) -> Bits {
         Bits::new(self.known ^ b.known, self.unknown | b.unknown)

@@ -2975,10 +2975,6 @@ impl Value {
     }
 }
 
-/// `EPOLLIN | EPOLLRDNORM | EPOLLERR | EPOLLPRI`, what a poll gives of a
-/// changed name.
-const CHANGED_POLLMASK: u32 = 0x4b;
-
 /// A poll looked at `file` and found its generation at `generation`
 /// ([`FileHandle::readiness`]): if it is a file of `/proc/sys` whose name
 /// changed, the poll told of that, and the next one does not again.
@@ -3119,7 +3115,7 @@ impl FileHandle for SettingFile {
         let mask = if changes == uts.seen.load(Ordering::SeqCst) {
             DEFAULT_POLLMASK
         } else {
-            CHANGED_POLLMASK
+            crate::events::CHANGED_POLLMASK
         };
         Ok((mask, changes + 1, changes + 1))
     }

@@ -16,7 +16,8 @@ use paludarium_types::Errno;
 
 use super::register::EBADFD;
 use super::{
-    Deferred, Ring, SETUP_DEFER_TASKRUN, Work, add_work, downcast, file_of, u16_at, u32_at, u64_at,
+    CQE_F_32, Deferred, Ring, SETUP_CQE_MIXED, SETUP_CQE32, SETUP_DEFER_TASKRUN, Work, add_work,
+    downcast, file_of, u16_at, u32_at, u64_at,
 };
 use crate::syscalls::Context;
 use paludarium_host::FileHandle;
@@ -100,7 +101,8 @@ pub(super) fn run(c: &mut Context<'_>, ring: &Ring, msg: &Msg) -> (i32, bool) {
 
 /// `__io_msg_ring_data`: no source slot, and only `IORING_MSG_RING_FLAGS_PASS`
 /// (`EINVAL`), without which no `file_index`; a target not enabled yet is
-/// `EBADFD`. The completion goes to the target's own task work with
+/// `EBADFD`, and passing `IORING_CQE_F_32` to one without 32-byte completions
+/// `EINVAL` (Linux master's 15cd3ccf9b17). The completion goes to the target's own task work with
 /// `IORING_SETUP_DEFER_TASKRUN`, else in at once, to its overflow if its
 /// queue is full (`io_post_aux_cqe`).
 fn data(
@@ -123,6 +125,9 @@ fn data(
     } else {
         0
     };
+    if flags & CQE_F_32 != 0 && target.flags & (SETUP_CQE32 | SETUP_CQE_MIXED) == 0 {
+        return Err(Errno::EINVAL);
+    }
     let (user_data, res) = (msg.user_data, msg.len as i32);
     if target.flags & SETUP_DEFER_TASKRUN != 0 {
         let work = Deferred::Post {

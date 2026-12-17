@@ -398,7 +398,8 @@ fn maybe_empty(c: &Context<'_>, ptr: u64, empty: bool) -> Result<Vec<u8>, Errno>
 /// which `setns` enters. A copy of what the kernel generates in `/proc` or
 /// `/dev` is made as a bind mount of it is
 /// ([`paludarium_vfs::NamespacedFs::clone_generated`]); a namespace with one
-/// as its root is not supported (`EOPNOTSUPP`).
+/// as its root is not supported (`EOPNOTSUPP`). Either copy needs a Landlock
+/// domain that leaves the caller mount namespaces ([`Namespaces::admit`]).
 fn open_tree(c: &mut Context<'_>, dfd: u64, ptr: u64, flags: u64) -> Result<u64, Errno> {
     let known = AT_EMPTY_PATH
         | AT_NO_AUTOMOUNT
@@ -478,7 +479,8 @@ fn open_tree(c: &mut Context<'_>, dfd: u64, ptr: u64, flags: u64) -> Result<u64,
 
 /// A descriptor, closed on `execve` with `cloexec`, of a new mount namespace
 /// that the caller's user namespace owns and that counts for the caller
-/// there (`ENOSPC` at the limit), which `setns` enters; and the ID of the
+/// there (`ENOSPC` at the limit) if its Landlock domain leaves it mount
+/// namespaces (`EPERM`, [`Namespaces::admit`]), which `setns` enters; and the ID of the
 /// mount at its root, a copy of the one at the resolved `source` (its last
 /// link followed if the flag with it says so), with `recurse` of those below
 /// too ([`paludarium_vfs::NamespacedFs::new_namespace`]); and its mount
@@ -497,8 +499,7 @@ fn namespace_from(
         .files
         .namespaced()
         .new_namespace(source, follow, (recurse, foreign), || {
-            let maker = c.process.credentials.euid;
-            counted = Some(namespaces.ledger.count(Kind::Mnt, &owner, maker)?);
+            counted = Some(namespaces.admit(Kind::Mnt, &owner, &c.process.credentials)?);
             Ok(())
         })?;
     let counted = counted.ok_or(Errno::EINVAL)?;
@@ -512,13 +513,12 @@ fn namespace_from(
 
 /// Counts a detached mount tree the caller makes, which Linux keeps in a
 /// mount namespace of its own: for the caller, in the user namespace that
-/// owns its mount namespace (`ENOSPC` at the limit).
+/// owns its mount namespace (`ENOSPC` at the limit), if its Landlock domain
+/// leaves it mount namespaces (`EPERM`).
 fn count_detached(c: &Context<'_>) -> Result<Arc<crate::namespace_counts::Counted>, Errno> {
     let namespaces = c.group.namespaces(c.tid);
     let owner = namespaces.mnt.owner_shared();
-    namespaces
-        .ledger
-        .count(Kind::Mnt, &owner, c.process.credentials.euid)
+    namespaces.admit(Kind::Mnt, &owner, &c.process.credentials)
 }
 
 /// `move_mount(from_dfd, from_path, to_dfd, to_path, flags)`, as Linux
@@ -1101,7 +1101,7 @@ fn remount(
         requested & MS_RDONLY != 0,
         mask,
         requested,
-        flags,
+        Some(flags),
     )?;
     follows_none(c, flags);
     Ok(0)
@@ -1110,7 +1110,7 @@ fn remount(
 /// `reconfigure_super` of `found`'s superblock as `asked` asks, with the
 /// flags in `mask` taken from `requested` and read-only with `read_only`
 /// (`EBUSY` with a file open for writing on it), then tmpfs's own
-/// (`shmem_reconfigure`); the mount then takes `flags`.
+/// (`shmem_reconfigure`); the mount then takes `flags`, if any.
 fn reconfigure_superblock(
     c: &Context<'_>,
     found: &Target,
@@ -1118,7 +1118,7 @@ fn reconfigure_superblock(
     read_only: bool,
     mask: u64,
     requested: u64,
-    flags: u32,
+    flags: Option<u32>,
 ) -> Result<(), Refused> {
     let mut message = String::new();
     c.files
@@ -1870,7 +1870,7 @@ fn umount(c: &mut Context<'_>, ptr: u64, flags: u64) -> Result<u64, Errno> {
         // `do_umount_root`: its superblock is remounted read-only, the
         // rest as it was (`EBUSY` with a file open for writing on it).
         if !found.read_only.superblock {
-            namespaced.reconfigure(found.id, true, found.flags, &mut |old| {
+            namespaced.reconfigure(found.id, true, None, &mut |old| {
                 Ok(old.map(|(settings, ..)| settings.clone()))
             })?;
         }

@@ -15,7 +15,7 @@ use crate::deadlines::{Due, NEVER};
 use crate::events::{CLOEXEC, IN, NONBLOCK, OUT, ReadinessHub};
 use crate::fasync::{FileOwner, Notice, O_ASYNC, Reason, Registration};
 use crate::interface::{Flow6, Route6};
-use crate::loopback::segments::{Ask, Push};
+use crate::loopback::segments::{Ask, Push, SenderTimer};
 use crate::loopback::{Binding, Link, Ports};
 use crate::sockets::{Timeout, Timestamps};
 use crate::syscalls::Context;
@@ -7453,6 +7453,9 @@ const TCP_LISTEN: u8 = 10;
 const IDIAG_TIMER_ON: u8 = 1;
 const IDIAG_TIMER_KEEPALIVE: u8 = 2;
 const IDIAG_TIMER_TIMEWAIT: u8 = 3;
+const IDIAG_TIMER_PROBE0: u8 = 4;
+/// Of Linux master, which v7.0 shows as no timer, as `/proc/net/tcp` does.
+pub(crate) const IDIAG_TIMER_DELACK: u8 = 5;
 impl Network {
     /// What `sock_diag` tells of its TCP and UDP sockets, oldest first, and
     /// then of the holds in `TIME_WAIT` whose sockets have gone, at `now`
@@ -7633,7 +7636,8 @@ impl InetSocket {
         let joined = Self::joined(&s);
         let request = joined.as_ref().filter(|(_, side)| *side == 1);
         let request = request.and_then(|(link, _)| link.waits());
-        let unacked = joined.map(|(link, side)| link.segments(side).queued);
+        let segments = joined.map(|(link, side)| link.segments(side));
+        let unacked = segments.as_ref().map(|segments| segments.queued);
         let peer_ended = stream.readiness().read_closed && stream.phase() == Phase::Open;
         let unread = unread + usize::from(peer_ended && !s.eof_read);
         let queues = (unread as u32, unsent as u32);
@@ -7700,9 +7704,19 @@ impl InetSocket {
                 .map_or((IDIAG_TIMER_ON, 0, None), |(tries, next)| {
                     (IDIAG_TIMER_ON, tries, Some(next))
                 })
+        } else if let Some((kind, at)) = segments.as_ref().and_then(|of| of.timer) {
+            // The sender's timer comes before the keepalive one, and the
+            // acknowledgement held back after it.
+            let retransmits = segments.as_ref().map_or(0, |of| of.retransmits);
+            match kind {
+                SenderTimer::Resend => (IDIAG_TIMER_ON, retransmits, Some(at * 1000)),
+                SenderTimer::Probe => (IDIAG_TIMER_PROBE0, 0, Some(at * 1000)),
+            }
         } else if options.keep_alive {
             let idle = u64::try_from(options.keep_idle).unwrap_or(0) * 1_000_000_000;
             (IDIAG_TIMER_KEEPALIVE, 0, now.map(|now| now + idle))
+        } else if let Some(at) = segments.as_ref().and_then(|of| of.ack_timer) {
+            (IDIAG_TIMER_DELACK, 0, Some(at * 1000))
         } else {
             (0, 0, None)
         };

@@ -1,25 +1,26 @@
-//! `IORING_REGISTER_QUERY`, as Linux 7.0 answers it: a chain of
+//! `IORING_REGISTER_QUERY`, as Linux master answers it: a chain of
 //! `struct io_uring_query_hdr`, each asking what the kernel knows of one
 //! subject, with or without a ring.
 //!
-//! The answers are Linux 7.0's, but for the features, which are Linux
-//! master's, as the ring's setup reports them:
-//! the opcodes, flags and sizes 7.0 knows, whether or not this emulator
-//! takes them (its setup flags and zero-copy receive are in the
-//! limitations).
+//! The answers are the opcodes, flags and sizes Linux master knows, whether
+//! or not this emulator takes them (its setup flags and zero-copy receive
+//! are in the limitations).
 
 use paludarium_types::{Errno, GuestAddr};
 
-use super::{CQES, ENTER_KNOWN, EOPNOTSUPP, FEATURES, OP_LAST, REGISTER_LAST, SETUP_KNOWN};
+use super::{CQES, E2BIG, ENTER_KNOWN, EOPNOTSUPP, FEATURES, OP_LAST, REGISTER_LAST, SETUP_KNOWN};
 use super::{u32_at, u64_at};
 use crate::syscalls::Context;
 
 pub(super) const REGISTER_QUERY: u64 = 35;
 
-/// `IO_URING_QUERY_OPCODES`, `_ZCRX` and `_SCQ` (2); 7.0 has no others.
+/// `IO_URING_QUERY_OPCODES`, `_ZCRX`, `_SCQ` (2) and `_ZCRX_EVENT`.
 const QUERY_OPCODES: u32 = 0;
 const QUERY_ZCRX: u32 = 1;
-const QUERIES: u32 = 3;
+const QUERY_ZCRX_EVENT: u32 = 3;
+const QUERIES: u32 = 4;
+/// The most bytes a header may give its data: a page.
+const MAX_SIZE: u32 = 4096;
 /// The largest answer, `struct io_uring_query_opcode`: no more of an
 /// entry's data is read.
 const LARGEST: usize = 48;
@@ -57,6 +58,8 @@ pub(super) fn query(c: &mut Context<'_>, arg: u64, count: u32) -> Result<u64, Er
 
 /// One header at `at`, which gives the next one's address.
 ///
+/// - A size past a page ends the chain with `E2BIG`, and nothing is written
+///   (Linux master's ba77efee1b).
 /// - An unknown subject's result is `EOPNOTSUPP`. A known one's is
 ///   `EINVAL` if the header's reserved words or result are not zero or it
 ///   has no size; else up to the largest answer's bytes of its data must be
@@ -71,6 +74,9 @@ fn entry(c: &mut Context<'_>, at: u64) -> Result<u64, Errno> {
         .map_err(|_| Errno::EFAULT)?;
     let (next, data) = (u64_at(&header, 0), u64_at(&header, 8));
     let (subject, size) = (u32_at(&header, 16), u32_at(&header, 20));
+    if size > MAX_SIZE {
+        return Err(E2BIG);
+    }
     let result = if subject >= QUERIES {
         Err(EOPNOTSUPP)
     } else if header[24..].iter().any(|&b| b != 0) || size == 0 {
@@ -89,8 +95,8 @@ fn entry(c: &mut Context<'_>, at: u64) -> Result<u64, Errno> {
     };
     let written = answer.len().min(size as usize);
     // `copy_struct_to_user`: the zeros past the answer, then the answer.
-    let zeros = u64::from(size) - written as u64;
-    if zeros != 0 && !zero(c, data.wrapping_add(written as u64), zeros) {
+    let zeros = vec![0; size as usize - written];
+    if c.copy_out(data.wrapping_add(written as u64), &zeros) < zeros.len() {
         return Err(Errno::EFAULT);
     }
     if c.copy_out(data, &answer[..written]) < written {
@@ -104,23 +110,7 @@ fn entry(c: &mut Context<'_>, at: u64) -> Result<u64, Errno> {
     Ok(next)
 }
 
-/// Writes `len` zero bytes at `at`, as far as it can: whether it wrote
-/// them all.
-fn zero(c: &Context<'_>, at: u64, len: u64) -> bool {
-    const CHUNK: u64 = 1 << 16;
-    let zeros = [0u8; CHUNK as usize];
-    let mut done = 0;
-    while done < len {
-        let step = (len - done).min(CHUNK) as usize;
-        if c.copy_out(at.wrapping_add(done), &zeros[..step]) < step {
-            return false;
-        }
-        done += step as u64;
-    }
-    true
-}
-
-/// What Linux 7.0 answers of `subject`.
+/// What Linux master answers of `subject`.
 fn answer(subject: u32) -> Vec<u8> {
     let mut out = Vec::with_capacity(LARGEST);
     match subject {
@@ -135,18 +125,27 @@ fn answer(subject: u32) -> Vec<u8> {
             out.extend_from_slice(&QUERIES.to_le_bytes());
             out.extend_from_slice(&0u32.to_le_bytes());
         }
-        // `struct io_uring_query_zcrx`: `ZCRX_REG_IMPORT`,
-        // `IORING_ZCRX_AREA_DMABUF`, two control operations,
-        // `ZCRX_FEATURE_RX_PAGE_SIZE`, and the refill ring's head and tail
-        // on a cache line.
+        // `struct io_uring_query_zcrx`: `ZCRX_REG_IMPORT` and `_NODEV`,
+        // `IORING_ZCRX_AREA_DMABUF`, four control operations,
+        // `ZCRX_FEATURE_RX_PAGE_SIZE` and `_EVENT`, and the refill ring's
+        // head and tail, each on a cache line of its own.
         QUERY_ZCRX => {
+            out.extend_from_slice(&3u64.to_le_bytes());
             out.extend_from_slice(&1u64.to_le_bytes());
-            out.extend_from_slice(&1u64.to_le_bytes());
-            out.extend_from_slice(&2u32.to_le_bytes());
-            out.extend_from_slice(&1u32.to_le_bytes());
-            out.extend_from_slice(&8u32.to_le_bytes());
+            out.extend_from_slice(&4u32.to_le_bytes());
+            out.extend_from_slice(&3u32.to_le_bytes());
+            out.extend_from_slice(&(2 * CACHE_LINE).to_le_bytes());
             out.extend_from_slice(&CACHE_LINE.to_le_bytes());
             out.extend_from_slice(&0u64.to_le_bytes());
+        }
+        // `struct io_uring_query_zcrx_event`: `ZCRX_EVENT_ALLOC_FAIL` and
+        // `_COPY`, then `struct zcrx_stats`' size and alignment, two 64-bit
+        // counts.
+        QUERY_ZCRX_EVENT => {
+            for word in [3u32, 16, 8] {
+                out.extend_from_slice(&word.to_le_bytes());
+            }
+            out.resize(LARGEST, 0);
         }
         // `IO_URING_QUERY_SCQ`, `struct io_uring_query_scq`: the rings'
         // header, which the completions follow on the next cache line.

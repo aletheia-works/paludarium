@@ -545,7 +545,7 @@ fn changed(c: &Context<'_>, found: &Target, asked: &Tmpfs) -> Result<(), Refused
     } else {
         found.read_only.superblock
     };
-    reconfigure_superblock(c, found, asked, read_only, mask, asked.sb_set, found.flags)
+    reconfigure_superblock(c, found, asked, read_only, mask, asked.sb_set, None)
 }
 
 /// `fsmount(fs_fd, flags, attr_flags)`, as Linux master's: the flags
@@ -554,12 +554,13 @@ fn changed(c: &Context<'_>, found: &Target, asked: &Tmpfs) -> Result<(), Refused
 /// then the descriptor (`EBADF`, `EINVAL` for another kind of file), a
 /// superblock (`EINVAL` before one is made) not yet mounted (`EBUSY`). It
 /// gives an `O_PATH` descriptor of the new mount, in a detached tree of its
-/// own, as `open_tree` gives one; the context then reconfigures it. With
-/// `FSMOUNT_NAMESPACE`, new in Linux master, it needs `CAP_SYS_ADMIN` in the
-/// caller's user namespace instead (`EPERM`), and gives a descriptor of a
-/// new mount namespace with the mount as its root, as `open_tree`'s
-/// `OPEN_TREE_NAMESPACE` gives one; a proc file system as the root is not
-/// supported (`EOPNOTSUPP`).
+/// own, as `open_tree` gives one; the context then reconfigures it, also
+/// when the caller's Landlock domain does not leave it the mount namespace
+/// that tree is (`EPERM`). With `FSMOUNT_NAMESPACE`, new in Linux master, it
+/// needs `CAP_SYS_ADMIN` in the caller's user namespace instead (`EPERM`),
+/// and gives a descriptor of a new mount namespace with the mount as its
+/// root, as `open_tree`'s `OPEN_TREE_NAMESPACE` gives one; a proc file
+/// system as the root is not supported (`EOPNOTSUPP`).
 fn fsmount(c: &mut Context<'_>, fd: u64, flags: u64, attrs: u64) -> Result<u64, Errno> {
     if flags & !(FSMOUNT_CLOEXEC | FSMOUNT_NAMESPACE) != 0 {
         return Err(Errno::EINVAL);
@@ -659,7 +660,7 @@ fn fsmount(c: &mut Context<'_>, fd: u64, flags: u64, attrs: u64) -> Result<u64, 
         return Ok(fd);
     }
     drop(state);
-    // Refused only now (`ENOSPC`), so the mount goes and the context is
+    // Refused only now (`ENOSPC`, `EPERM`), so the mount goes and the context is
     // cleaned then too.
     pin.keep_while_detached(super::count_detached(c)?);
     let cloexec = if cloexec { O_CLOEXEC } else { 0 };

@@ -257,8 +257,16 @@ A case of `diff_processes` marked `latest` is one only this job compares, for
 what only Linux master has:
 
 - It runs on the runner's kernel too, in every pull request. There it must run to
-  its end on both sides and differ; once that kernel gives the same, the case
-  fails until its mark is taken off. So no case leaves the comparison for good.
+  its end on both sides, and its output may differ.
+- Ubuntu's kernel can have the change of master's before its version says so, and
+  CI's runners use several builds of that kernel at once, some with it and some
+  without. So a case whose output is the same there passes, with a warning on the
+  run's page that names the case and the kernel (`uname -r`).
+- Once those warnings have come from every kernel build that CI's runners use, and
+  no run on one of them still differs, take the mark off: the case is then
+  compared in every pull request. Where it differs, the log has
+  `differs on Linux <uname -r>`. Taken off too early, the case fails on a runner
+  with an older build.
 - A difference in it beside the expected one goes unseen there. So its guest has
   only rows that need master; a row an older kernel can match goes in an
   ordinary case.

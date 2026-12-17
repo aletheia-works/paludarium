@@ -395,8 +395,8 @@ jobs:
       # Builds the guests from source, runs each natively and under the
       # emulator, compares stdout/stderr/exit status and prints the run times.
       - run: cargo test --locked -p paludarium-harness --test diff_core --test diff_instructions --test parallel_instructions --test diff_signals_time --test diff_terminal --test diff_encodings --test diff_processes --test diff_network --test diff_events --test diff_threads --test diff_files -- --nocapture
-      # They ran above, and differ from this runner's older kernel, or the
-      # tests failed; the nightly job compares them.
+      # They ran above, and may differ from this runner's older kernel (one
+      # that matches gave a warning); the nightly job compares them.
       - name: Name the cases only the latest kernel must match
         if: ${{ !cancelled() }}
         run: |

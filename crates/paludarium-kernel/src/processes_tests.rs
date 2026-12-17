@@ -796,6 +796,7 @@ mod process {
         );
     }
     const EXITS: crate::processes::WaitFor = crate::processes::WaitFor {
+        signals: crate::processes::ExitSignals::Sigchld,
         keep: false,
         exits: true,
         stops: false,
@@ -918,6 +919,200 @@ mod process {
         finish(&mut c, &mut ct, &cm, ExitStatus::Exited(6));
         assert_eq!(
             syscall(&mut k, &mut t, &m, 61, [pid, 0, 0x4000_0000, 0, 0, 0]),
+            pid
+        );
+    }
+    /// What `wait4` gives with `WNOHANG` and no flag, `__WCLONE`, `__WALL`
+    /// and both, for `which`. No wait of these tests may sleep: one that did
+    /// would hang where it has to fail.
+    fn looks(k: &mut Kernel, t: &mut Thread, m: &AddressSpace, which: u64) -> [u64; 4] {
+        [0, 0x8000_0000, 0x4000_0000, 0xc000_0000]
+            .map(|kind| syscall(k, t, m, 61, [which, 0, 1 | kind, 0, 0, 0]))
+    }
+    #[test]
+    fn a_wait_takes_a_child_by_its_exit_signal() {
+        let none = Errno(10).to_syscall_return();
+        let (mut k, mut t, m) = setup();
+        // SIGCHLD, no signal and SIGUSR1.
+        for (number, live) in [
+            (17, [0, none, 0, 0]),
+            (0, [none, 0, 0, 0]),
+            (10, [none, 0, 0, 0]),
+        ] {
+            let pid = syscall(&mut k, &mut t, &m, 56, [number, 0, 0, 0, 0, 0]);
+            let (mut c, mut ct) = k.take_child().unwrap();
+            let cm = c.take_spawn_memory().unwrap();
+            assert_eq!(looks(&mut k, &mut t, &m, pid), live, "signal {number}");
+            assert_eq!(looks(&mut k, &mut t, &m, u64::MAX), live, "signal {number}");
+            // The caller's group.
+            assert_eq!(looks(&mut k, &mut t, &m, 0), live, "signal {number}");
+            finish(&mut c, &mut ct, &cm, ExitStatus::Exited(3));
+            // waitid(P_PID, pid, 0, WNOHANG | WEXITED | WNOWAIT | kind).
+            for (i, kind) in [0, 0x8000_0000, 0x4000_0000, 0xc000_0000]
+                .iter()
+                .enumerate()
+            {
+                assert_eq!(
+                    syscall(
+                        &mut k,
+                        &mut t,
+                        &m,
+                        247,
+                        [1, pid, 0, 0x0100_0005 | kind, 0, 0]
+                    ),
+                    live[i],
+                    "signal {number}, flags {kind:#x}"
+                );
+            }
+            let (wrong, right) = if number == 17 {
+                (1 << 31, 0)
+            } else {
+                (0, 1 << 31)
+            };
+            assert_eq!(
+                syscall(&mut k, &mut t, &m, 61, [pid, 0, 1 | wrong, 0, 0, 0]),
+                none
+            );
+            assert_eq!(
+                syscall(&mut k, &mut t, &m, 61, [pid, 0, 1 | right, 0, 0, 0]),
+                pid
+            );
+        }
+    }
+    #[test]
+    fn a_child_sends_sigchld_once_it_runs_a_program_or_is_adopted() {
+        let none = Errno(10).to_syscall_return();
+        let (mut k, mut t, m) = setup();
+        let pid = syscall(&mut k, &mut t, &m, 56, [0; 6]);
+        let (mut c, mut ct) = k.take_child().unwrap();
+        let cm = c.take_spawn_memory().unwrap();
+        assert_eq!(looks(&mut k, &mut t, &m, pid), [none, 0, 0, 0]);
+        c.processes.exec_renumber(ct.tid, ct.tid);
+        assert_eq!(looks(&mut k, &mut t, &m, pid), [0, none, 0, 0]);
+        // A grandchild that sends none, which the first process adopts.
+        let orphan = syscall(&mut c, &mut ct, &cm, 56, [0; 6]);
+        let (mut g, mut gt) = c.take_child().unwrap();
+        let gm = g.take_spawn_memory().unwrap();
+        assert_eq!(looks(&mut c, &mut ct, &cm, orphan), [none, 0, 0, 0]);
+        finish(&mut c, &mut ct, &cm, ExitStatus::Exited(0));
+        assert_eq!(looks(&mut k, &mut t, &m, orphan), [0, none, 0, 0]);
+        finish(&mut g, &mut gt, &gm, ExitStatus::Exited(0));
+        assert_eq!(
+            syscall(&mut k, &mut t, &m, 61, [orphan, 0, 1, 0, 0, 0]),
+            orphan
+        );
+    }
+    #[test]
+    fn a_wait_takes_a_traced_child_whatever_its_exit_signal_and_no_thread_of_one() {
+        let none = Errno(10).to_syscall_return();
+        let (mut k, mut t, m) = setup();
+        let pid = syscall(&mut k, &mut t, &m, 56, [0; 6]);
+        let (mut c, mut ct) = k.take_child().unwrap();
+        let cm = c.take_spawn_memory().unwrap();
+        // CLONE_VM | FS | FILES | SIGHAND | THREAD.
+        let tid = syscall(&mut c, &mut ct, &cm, 56, [0x10f00, 0, 0, 0, 0, 0]);
+        let (mut other, mut ot) = c.take_child().unwrap();
+        assert_eq!(looks(&mut k, &mut t, &m, tid), [none; 4]);
+        // PTRACE_SEIZE.
+        assert_eq!(
+            syscall(&mut k, &mut t, &m, 101, [0x4206, pid, 0, 0, 0, 0]),
+            0
+        );
+        assert_eq!(looks(&mut k, &mut t, &m, pid), [0; 4]);
+        assert_eq!(looks(&mut k, &mut t, &m, tid), [none; 4]);
+        other.finish_thread(&mut ot, &cm);
+        finish(&mut c, &mut ct, &cm, ExitStatus::Exited(5));
+        assert_eq!(syscall(&mut k, &mut t, &m, 61, [pid, 0, 1, 0, 0, 0]), pid);
+    }
+    /// Takes a signal of any number without sleeping: its number, code,
+    /// sender and status, or the number `EAGAIN` alone.
+    fn take_any(k: &mut Kernel, t: &mut Thread, m: &AddressSpace) -> (u64, [u32; 3]) {
+        m.write(
+            GuestAddr(DATA),
+            &[u64::MAX, 0, 0].map(u64::to_le_bytes).concat(),
+        )
+        .unwrap();
+        let number = syscall(k, t, m, 128, [DATA, DATA + 64, DATA + 8, 8, 0, 0]);
+        let word = |at: u64| m.read_u64(GuestAddr(DATA + 64 + at)).unwrap() as u32;
+        if number > 64 {
+            return (number, [0; 3]);
+        }
+        (number, [word(8), word(16), word(24)])
+    }
+    /// A child whose exit sends `number`.
+    fn cloned(
+        k: &mut Kernel,
+        t: &mut Thread,
+        m: &AddressSpace,
+        number: u64,
+    ) -> (Box<Kernel>, Thread, Arc<AddressSpace>) {
+        syscall(k, t, m, 56, [number, 0, 0, 0, 0, 0]);
+        let (mut c, ct) = k.take_child().unwrap();
+        let cm = c.take_spawn_memory().unwrap();
+        (c, ct, cm)
+    }
+    #[test]
+    fn a_childs_exit_sends_the_signal_clone_named() {
+        let nothing = (Errno::EAGAIN.to_syscall_return(), [0; 3]);
+        let (mut k, mut t, m) = setup();
+        m.write_u64(GuestAddr(DATA), u64::MAX).unwrap();
+        syscall(&mut k, &mut t, &m, 14, [0, DATA, 0, 8, 0, 0]);
+        for number in [17, 10, 11, 40] {
+            let (mut c, mut ct, cm) = cloned(&mut k, &mut t, &m, number);
+            finish(&mut c, &mut ct, &cm, ExitStatus::Exited(5));
+            assert_eq!(take_any(&mut k, &mut t, &m), (number, [1, ct.tid, 5]));
+            let (mut c, mut ct, cm) = cloned(&mut k, &mut t, &m, number);
+            finish(&mut c, &mut ct, &cm, ExitStatus::Signaled(9));
+            assert_eq!(take_any(&mut k, &mut t, &m), (number, [2, ct.tid, 9]));
+            assert_eq!(take_any(&mut k, &mut t, &m), nothing);
+        }
+        let (mut c, mut ct, cm) = cloned(&mut k, &mut t, &m, 0);
+        finish(&mut c, &mut ct, &cm, ExitStatus::Exited(5));
+        assert_eq!(take_any(&mut k, &mut t, &m), nothing);
+    }
+    #[test]
+    fn a_childs_exit_sends_sigchld_to_a_parent_that_ran_a_program_since() {
+        let nothing = (Errno::EAGAIN.to_syscall_return(), [0; 3]);
+        let (mut k, mut t, m) = setup();
+        m.write_u64(GuestAddr(DATA), u64::MAX).unwrap();
+        syscall(&mut k, &mut t, &m, 14, [0, DATA, 0, 8, 0, 0]);
+        let before = [10, 0].map(|number| cloned(&mut k, &mut t, &m, number));
+        k.processes.mark_executed(1);
+        let after = cloned(&mut k, &mut t, &m, 10);
+        for (mut c, mut ct, cm) in before {
+            // A wait still goes by the signal clone named.
+            let none = Errno(10).to_syscall_return();
+            assert_eq!(
+                looks(&mut k, &mut t, &m, u64::from(ct.tid)),
+                [none, 0, 0, 0]
+            );
+            finish(&mut c, &mut ct, &cm, ExitStatus::Exited(5));
+            assert_eq!(take_any(&mut k, &mut t, &m), (17, [1, ct.tid, 5]));
+        }
+        let (mut c, mut ct, cm) = after;
+        finish(&mut c, &mut ct, &cm, ExitStatus::Exited(5));
+        assert_eq!(take_any(&mut k, &mut t, &m), (10, [1, ct.tid, 5]));
+        assert_eq!(take_any(&mut k, &mut t, &m), nothing);
+        // SIGCHLD ignored, such a child is reaped at once.
+        let (mut c, mut ct, cm) = cloned(&mut k, &mut t, &m, 10);
+        k.processes.mark_executed(1);
+        m.write(
+            GuestAddr(DATA + 256),
+            &[1u64, 0, 0, 0].map(u64::to_le_bytes).concat(),
+        )
+        .unwrap();
+        syscall(&mut k, &mut t, &m, 13, [17, DATA + 256, 0, 8, 0, 0]);
+        finish(&mut c, &mut ct, &cm, ExitStatus::Exited(5));
+        assert_eq!(take_any(&mut k, &mut t, &m), nothing);
+        let gone = Errno(10).to_syscall_return();
+        assert_eq!(looks(&mut k, &mut t, &m, u64::from(ct.tid)), [gone; 4]);
+        // One that still sends another signal stays to be waited for.
+        let (mut c, mut ct, cm) = cloned(&mut k, &mut t, &m, 10);
+        finish(&mut c, &mut ct, &cm, ExitStatus::Exited(5));
+        assert_eq!(take_any(&mut k, &mut t, &m), (10, [1, ct.tid, 5]));
+        let pid = u64::from(ct.tid);
+        assert_eq!(
+            syscall(&mut k, &mut t, &m, 61, [pid, 0, 0x8000_0001, 0, 0, 0]),
             pid
         );
     }
@@ -2276,6 +2471,78 @@ mod exec {
                 .store(protected, std::sync::atomic::Ordering::Relaxed);
             let got = run(&mut k, &mut t, &m, b"/s");
             assert_eq!(got, Errno(error).to_syscall_return(), "{protected}");
+        }
+    }
+    #[test]
+    fn a_call_reaches_a_descriptors_file_by_each_name_of_its_link() {
+        let (mut k, mut t, m) = with_scripts(&[("/f", b"longer than three")]);
+        m.write(GuestAddr(DATA), b"/f\0").unwrap();
+        let fd = syscall(&mut k, &mut t, &m, 2, [DATA, 2, 0, 0, 0, 0]);
+        assert_eq!(syscall(&mut k, &mut t, &m, 33, [fd, 90, 0, 0, 0, 0]), 90);
+        let parent = k.process().pid;
+        let (mut c, mut ct, cm) = fork(&mut k, &mut t, &m);
+        // Its own descriptor 90 is closed: the links are the parent's.
+        let names = [
+            format!("/proc/{parent}/fd/90"),
+            format!("/proc/{parent}/task/{parent}/fd/90"),
+            "/to".to_owned(),
+        ];
+        k.files.fs().symlink(names[0].as_bytes(), b"/to").unwrap();
+        assert_eq!(syscall(&mut c, &mut ct, &cm, 3, [90, 0, 0, 0, 0, 0]), 0);
+        for (i, name) in names.iter().enumerate() {
+            let at = |k: &Kernel| k.files.fs().metadata(b"/f", true).unwrap();
+            cm.write(GuestAddr(DATA + 0x100), &[name.as_bytes(), b"\0"].concat())
+                .unwrap();
+            let path = DATA + 0x100;
+            let i = i as u32;
+            // truncate, chmod, chown and utime.
+            let size = u64::from(9 - i);
+            assert_eq!(
+                syscall(&mut c, &mut ct, &cm, 76, [path, size, 0, 0, 0, 0]),
+                0
+            );
+            let mode = u64::from(0o600 + i);
+            assert_eq!(
+                syscall(&mut c, &mut ct, &cm, 90, [path, mode, 0, 0, 0, 0]),
+                0
+            );
+            let owner = u64::from(50 + i);
+            assert_eq!(
+                syscall(&mut c, &mut ct, &cm, 92, [path, owner, 7, 0, 0, 0]),
+                0
+            );
+            let times = [5u64, 6 + u64::from(i)].map(u64::to_le_bytes).concat();
+            cm.write(GuestAddr(DATA + 0x180), &times).unwrap();
+            assert_eq!(
+                syscall(&mut c, &mut ct, &cm, 132, [path, DATA + 0x180, 0, 0, 0, 0]),
+                0
+            );
+            let stat = at(&k);
+            assert_eq!(
+                (
+                    stat.size,
+                    stat.mode & 0o7777,
+                    stat.uid,
+                    stat.gid,
+                    stat.mtime_ns
+                ),
+                (
+                    size,
+                    0o600 + i,
+                    50 + i,
+                    7,
+                    i128::from(6 + i) * 1_000_000_000
+                ),
+                "{name}"
+            );
+            // openat2 with RESOLVE_NO_MAGICLINKS, and without.
+            for (resolve, refused) in [(2u64, true), (0, false)] {
+                let how = [0o10000000, 0, resolve].map(u64::to_le_bytes).concat();
+                cm.write(GuestAddr(DATA + 0x180), &how).unwrap();
+                let a = [-100i64 as u64, path, DATA + 0x180, 24, 0, 0];
+                let got = syscall(&mut c, &mut ct, &cm, 437, a);
+                assert_eq!(got == Errno(40).to_syscall_return(), refused, "{name}");
+            }
         }
     }
     #[test]
@@ -8692,7 +8959,11 @@ mod set_tid {
         let (k, _t, _m) = setup();
         let processes = &k.processes;
         let space = Namespaces::default()
-            .for_child(CLONE_NEWPID, false, crate::users::first(), 0)
+            .for_child(
+                CLONE_NEWPID,
+                false,
+                &crate::credentials::Credentials::default(),
+            )
             .unwrap()
             .pid;
         // Its first task must be its init, 1.
@@ -8744,10 +9015,7 @@ mod set_tid {
         let first = Namespaces::default();
         let owner =
             crate::namespaces::user_for(&first, &user(), CLONE_NEWUSER, u64::MAX, false).unwrap();
-        let space = first
-            .for_child(CLONE_NEWPID, false, &owner.user.0, 0)
-            .unwrap()
-            .pid;
+        let space = first.for_child(CLONE_NEWPID, false, &owner).unwrap().pid;
         // The user who made the user namespace has every capability in it
         // but none in the first.
         let init = processes.allocate_in(&space, &[1], &user()).unwrap();
@@ -8760,7 +9028,11 @@ mod set_tid {
         // The capability is checked before a new namespace's want of an
         // init, as in Linux master (39c8806e2d88).
         let new = first
-            .for_child(CLONE_NEWPID, false, crate::users::first(), 0)
+            .for_child(
+                CLONE_NEWPID,
+                false,
+                &crate::credentials::Credentials::default(),
+            )
             .unwrap()
             .pid;
         for (credentials, error) in [(user(), Errno::EPERM), (root(), Errno::EINVAL)] {
@@ -12462,6 +12734,28 @@ mod namespace_counts {
         a.limit("uts", 2);
         assert_eq!(a.unshare(CLONE_NEWUTS), 0);
         assert_eq!(a.made(Kind::Uts), 1);
+    }
+
+    /// A kind the Landlock domain does not leave is `EPERM`, but at its limit
+    /// a user is told that first (`ENOSPC`). Neither counts.
+    #[test]
+    fn a_limit_is_told_before_a_landlock_domain() {
+        let mut a = Task::first();
+        // A layer that handles LANDLOCK_PERMISSION_NAMESPACE_USE, with no rule.
+        let ruleset = [0u64, 0, 0, 0, 0, 0, 1].map(u64::to_le_bytes).concat();
+        a.2.write(GuestAddr(DATA), &ruleset).unwrap();
+        let fd = a.call(444, &[DATA, ruleset.len() as u64, 0]);
+        assert_eq!(a.call(446, &[fd, 0]), 0);
+        for (kind, flag, name) in KINDS {
+            for (most, refused) in [(0, ENOSPC), (1, Errno::EPERM), (1, Errno::EPERM)] {
+                a.limit(name, most);
+                assert_eq!(a.unshare(flag), e(refused), "unshare {name}, {most}");
+                if flag != CLONE_NEWTIME {
+                    assert_eq!(a.call(56, &[flag | 17]), e(refused), "clone {name}, {most}");
+                }
+                assert_eq!(a.made(kind), 0, "{name}");
+            }
+        }
     }
 
     /// A `clone` that fails after its namespaces are made gives them back

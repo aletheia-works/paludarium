@@ -964,7 +964,14 @@ still follow 7.0 and are moving to master
   `bpf_tail_call` is refused for that before a jump out of it or an end
   that falls through, which 7.0 says first. The unit tests check these
   two, and so does a case that must match on the newest tagged kernel only
-  (`bpf_prog_far`). What the verifier knows
+  (`bpf_prog_far`). The types a helper's memory may have are master's
+  too, which end with the context: a register of another type is refused
+  with a list that ends with `ctx`, and the context there is refused for
+  its bytes after its offset is checked ("R%d type=ctx expected=fp", with
+  the length's line after it for `bpf_skb_load_bytes`), where 7.0 refuses
+  it at once by its type, with a list without it. The unit tests check
+  it, and so does a case that must match on the newest tagged kernel only
+  (`bpf_prog_context_memory`). What the verifier knows
   of a scalar is master's too. Master keeps one interval of the values a
   register may have, round the circle they make, and one of its low 32
   bits; 7.0 keeps an unsigned and a signed one of each. So a sum that goes

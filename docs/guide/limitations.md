@@ -263,14 +263,13 @@ still follow 7.0 and are moving to master
   of the sockets (see [features](./features)) alone; `netstat` and the rest
   are `ENOENT`. Of `sockstat`, TCP's `alloc` counts
   the namespace's TCP sockets, where Linux counts the machine's; TCP's
-  `orphan` and `mem`, UDP's `mem`, and the `UDPLITE`, `RAW` and `FRAG` lines,
+  `orphan` and `mem`, UDP's `mem`, and the `RAW` and `FRAG` lines,
   and those of `sockstat6`, are 0: no socket here is orphaned while it
-  finishes or takes its protocol's memory, there are no raw or UDP-Lite
-  sockets, and no fragments wait to be put together. Linux master has no
-  `UDPLITE` lines; they follow v7.0, which the differential tests compare.
+  finishes or takes its protocol's memory, there are no raw
+  sockets, and no fragments wait to be put together.
   `protocols` lists only the protocols of the sockets made here, in the
   order Linux registers them, and none of its others (raw, ping, packet,
-  UDP-Lite, those of modules). Their `size` and `maxhdr` are those of Linux
+  those of modules). Their `size` and `maxhdr` are those of Linux
   v7.0 for x86-64 as built for the CI runners (Ubuntu's 7.0.0-1020-azure
   and 7.0.0-1018-aws give the same), whatever the host's kernel; TCP's and
   UDP's `memory` is 0, as no socket here takes memory of its protocol's,
@@ -281,10 +280,9 @@ still follow 7.0 and are moving to master
   it is closed. Of `snmp` and `snmp6`, only TCP's, UDP's and ICMP's counters
   count, and the rest are 0: IP's packets; ICMP's `OutErrors` and
   `InCsumErrors`, as no message here fails to go or is corrupted; TCP's `InCsumErrors`, as no segment is
-  corrupted; UDP's `SndbufErrors`, `InCsumErrors` and `MemErrors`, as a send here
+  corrupted; and UDP's `SndbufErrors`, `InCsumErrors` and `MemErrors`, as a send here
   never runs out of buffer and no datagram is corrupted or runs out of
-  memory; and the `UdpLite` and `UdpLite6` lines, which Linux master no
-  longer has. TCP's segments are those of the guest's own connections, on
+  memory. TCP's segments are those of the guest's own connections, on
   the loopback and between network namespaces: a connection to the outside
   counts in `ActiveOpens` and `CurrEstab` alone, as its segments are the
   host's, and neither its failure nor its reset counts. Of a SYN that
@@ -297,8 +295,10 @@ still follow 7.0 and are moving to master
   less than 3 seconds, where on Linux one sent again just then may count
   too, and none once its socket is closed.
   There is no UDP-Lite, as in Linux master: a socket of `IPPROTO_UDPLITE`
-  is `EPROTONOSUPPORT` and there is no `/proc/net/udplite`, where Linux v7.0
-  has both. `SIOCADDMULTI` and `SIOCDELMULTI` are not supported, so
+  is `EPROTONOSUPPORT`, there is no `/proc/net/udplite` and `sockstat`,
+  `sockstat6`, `snmp` and `snmp6` have no lines of it, where Linux v7.0 has
+  them all; the differential tests, which run on 7.0, leave those lines out
+  and unit tests check them. `SIOCADDMULTI` and `SIOCDELMULTI` are not supported, so
   `dev_mcast` has only the addresses the devices' groups map to, none of
   them global; nor is the `RTM_GETMULTICAST` dump of those addresses
   (`AF_PACKET`) that Linux master has. A session with no network has files of no device and no

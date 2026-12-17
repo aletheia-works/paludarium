@@ -28,6 +28,7 @@ WATCHED = {
     "CI": "ci.yml",
     "Full quality": "quality.yml",
     "macOS host and fuzz": "macos-quality.yml",
+    "Nightly": "nightly.yml",
 }
 
 NOT_ACQUIRED = "was not acquired by Runner"
@@ -171,6 +172,8 @@ def self_test():
     run = {"conclusion": "failure", "run_attempt": 1}
     mac = job("unit tests (macos-latest)", "cancelled", steps=0)
     ok = job("ci-ok", "failure", steps=2)
+    nightly_mac = job("quality / unit tests (macos-latest)", "cancelled", steps=0)
+    report = job("report", "skipped", steps=0)
     cases = [
         # (name, run, jobs, annotations, superseded, rerun)
         (
@@ -240,6 +243,34 @@ def self_test():
             False,
             True,
         ),
+        (
+            "a night without its macOS job, its report skipped",
+            run,
+            [nightly_mac, job("fuzz / fuzz (cpu)", "success"), report],
+            {nightly_mac["id"]: note},
+            False,
+            True,
+        ),
+        (
+            "a night that failed too, and was reported",
+            run,
+            [
+                nightly_mac,
+                job("latest-kernel / compare", "failure"),
+                {**report, "conclusion": "success"},
+            ],
+            {nightly_mac["id"]: note},
+            False,
+            False,
+        ),
+        (
+            "a night's third attempt",
+            {**run, "run_attempt": 3},
+            [nightly_mac, {**report, "conclusion": "success"}],
+            {nightly_mac["id"]: note},
+            False,
+            False,
+        ),
     ]
     stale = {**run, "run_attempt": 1}
     cases.append(
@@ -288,6 +319,11 @@ def self_test():
     listed = "workflows: [" + ", ".join(f"'{n}'" for n in WATCHED) + "]"
     if listed not in follower:
         raise AssertionError(f"rerun-unacquired.yml does not follow {listed}")
+    # The nightly's report takes a cancelled job as a missed check only once
+    # nothing reruns it any more.
+    last = f"contains(needs.*.result, 'cancelled') && github.run_attempt > {MAX_EXTRA})"
+    if last not in (WORKFLOWS / "nightly.yml").read_text(encoding="utf-8"):
+        raise AssertionError(f"nightly.yml does not report after attempt {MAX_EXTRA + 1}")
     print(
         f"ci-rerun ready: {len(cases)} cases, {len(replacements)} replacements,"
         f" {len(GATES)} gate and {len(WATCHED)} workflows checked"

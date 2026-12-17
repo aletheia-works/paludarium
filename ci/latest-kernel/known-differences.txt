@@ -11,6 +11,4 @@
 # Keep the lines sorted. docs/design/quality.md describes the job.
 diff_processes linux::bpf_prog_context the verifier words two refusals another way (trusted R1; R3 and R4 memory, len pair)
 diff_processes linux::processes_io_uring_net send and recv take IORING_RECVSEND_FIXED_BUF
-diff_processes linux::processes_snmp there are no UDP-Lite lines any more
-diff_processes linux::processes_sockstat there are no UDP-Lite lines any more; guest: it stops reading where one is missing
 diff_processes linux::userfaultfd_calls UFFDIO_API lists another ioctl

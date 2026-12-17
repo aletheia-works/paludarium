@@ -6590,7 +6590,7 @@ kernel.
     too, and `netlink` (`netlink_native_seq_show`) the sockets that are
     bound. Owners show as the opener's user namespace has them.
   - `sockstat` (`sockstat_seq_show`) and `sockstat6` (`sockstat6_seq_show`),
-    as Linux v7.0 prints them: the namespace's sockets of every family, each
+    as Linux master prints them: the namespace's sockets of every family, each
     counted in the namespace it was made in (`sock_inuse_get`); its TCP and
     UDP sockets in their tables (`sock_prot_inuse_get`), a TCP one while it
     listens or connects until it closes or is held in `TIME_WAIT`, a UDP one
@@ -6606,7 +6606,7 @@ kernel.
     one under UNIX-STREAM and the others under UNIX; of netlink every one a
     process made; of MCTP none, as Linux does not count them. What it
     leaves out is in the [limitations](./limitations).
-  - `snmp` and `snmp6` (`snmp_seq_show`, `snmp6_seq_show`), as Linux v7.0
+  - `snmp` and `snmp6` (`snmp_seq_show`, `snmp6_seq_show`), as Linux master
     prints them, hold the namespace's counters, of which UDP's (`Udp` and
     `Udp6`), TCP's (`Tcp`) and ICMP's (`Icmp`, `IcmpMsg` and `Icmp6`) count.
     ICMP's are the messages made here, each where it goes (`OutMsgs`, and by

@@ -5549,7 +5549,7 @@ master の動作を確かめており、本物のカーネルとは比べてい�
     `TIME_WAIT` のものを含む接続の順です。`unix`（`unix_seq_show`）には、まだ受け付けていない
     接続もあり、`netlink`（`netlink_native_seq_show`）には、バインドしたソケットがあります。
     所有者は、開いたプロセスのユーザー名前空間での ID です。
-  - `sockstat`（`sockstat_seq_show`）と `sockstat6`（`sockstat6_seq_show`）は、Linux v7.0 と同じ形で、
+  - `sockstat`（`sockstat_seq_show`）と `sockstat6`（`sockstat6_seq_show`）は、Linux master と同じ形で、
     名前空間のあらゆるファミリーのソケット（それぞれ作られた名前空間で数えます。`sock_inuse_get`）、
     表にある TCP と UDP のソケット（`sock_prot_inuse_get`。TCP は listen か接続を始めてから、閉じるか
     `TIME_WAIT` で保たれるまで、UDP はポートがある間）、`TIME_WAIT` で保たれる接続（`tw`、両方の
@@ -5559,7 +5559,7 @@ master の動作を確かめており、本物のカーネルとは比べてい�
     使われているものの数（`sock_prot_inuse_get`）とともに並べます。TCP と UDP は `sockstat` と同じく表にある
     もの、AF_UNIX はすべて（ストリームは UNIX-STREAM、ほかは UNIX。ペアの閉じた端は制限を参照）、netlink は
     プロセスが作ったすべて、MCTP は Linux が数えないので 0 です。足りないものは [制限](./limitations) にあります。
-  - `snmp` と `snmp6`（`snmp_seq_show`、`snmp6_seq_show`）は、Linux v7.0 と同じ形で名前空間のカウンターを
+  - `snmp` と `snmp6`（`snmp_seq_show`、`snmp6_seq_show`）は、Linux master と同じ形で名前空間のカウンターを
     示し、そのうち UDP のもの（`Udp` と `Udp6`）、TCP のもの（`Tcp`）、ICMP のもの（`Icmp`、`IcmpMsg`、`Icmp6`）を
     数えます。ICMP では、ここで作るメッセージを、出ていく側（`OutMsgs` と種類ごと）と届く側（`InMsgs`）で数えます。
     port unreachable と host unreachable、近隣探索の要請とその答え、ルーター要請、MLD のレポートです。届いても

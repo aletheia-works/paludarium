@@ -3653,9 +3653,10 @@ kernel.
   namespace goes onto no detached tree (`EINVAL`). With `MOVE_MOUNT_BENEATH`
   the source goes beneath the topmost mount at the target, on that mount's
   parent, and the topmost mount stays on top, on the source's root
-  (`do_move_mount` with `MNT_TREE_BENEATH`): the target must be a mount's
-  root and not the namespace's root (`EINVAL`), then the checks of a move
-  are made on that parent. A source in the topmost mount's tree is `EINVAL`,
+  (`do_move_mount` with `MNT_TREE_BENEATH`): the target must be the root of
+  a mount on another (`EINVAL`), which since Linux master's ccfac16e0be5 may
+  be the namespace's root, as the mount on an empty namespace's nullfs is;
+  then the checks of a move are made on that parent. A source in the topmost mount's tree is `EINVAL`,
   and so is a move where a shared parent would propagate a copy of the
   source onto the topmost mount or onto the source at its root
   (`propagation_would_overmount`). A locked topmost mount's lock passes to the source, so the
@@ -3808,7 +3809,15 @@ kernel.
   with a copy of each mount, with a new ID, on the same file system, locked
   when the new namespace's user namespace is another (`lock_mnt_tree`), and
   `mount` and `umount2` in it change its mounts alone; the thread's root and
-  working directory stay at their paths, on the copies. A new time namespace is the one
+  working directory stay at their paths, on the copies. With `unshare`'s
+  `UNSHARE_EMPTY_MNTNS` or `clone3`'s `CLONE_EMPTY_MNTNS`, new in Linux
+  master (9d4e752a24f7), each also a `CLONE_NEWNS`, it starts empty
+  instead: its one mount is a nullfs at its root, an empty directory (mode
+  `0555`) with no names, where nothing is made (`ENOENT`) or changed
+  (`EPERM`), also by root, and whose `statfs` type is `NULL_FS_MAGIC`, and the thread's root and working directory
+  become that root. That takes a chrooted thread out of its root, so it
+  then needs `CAP_SYS_CHROOT` in its user namespace (`EPERM`). A mount on
+  the root leaves the thread under it, at the nullfs. A new time namespace is the one
   the thread's children enter: a child that does not share its memory
   enters it, and so does the thread when it runs a program. It starts with
   the offsets of the namespace it was made from, which

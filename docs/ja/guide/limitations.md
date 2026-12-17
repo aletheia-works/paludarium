@@ -1497,16 +1497,20 @@ paludarium は、まだ若いプロジェクトです。次のことは、今は
   ます）`EINVAL`、そうでなければ `EBUSY` を返し、`MS_MOVE` は `EOPNOTSUPP` です。下の
   ファイルシステムがそれぞれの `--mount` を自分で見せるので、外すと下のディレクトリーでは
   なくそれがまた見えてしまうためです。同じ理由で、その下への `MOVE_MOUNT_BENEATH` 付きの
-  `move_mount` は `EOPNOTSUPP` です。`pivot_root` のあとの名前空間のルートの下へは、
-  ここではルートの下に残るマウントがマウントを受け付けないので `EINVAL` です。Linux
-  master はソースをそのマウントの上に付けます。
+  `move_mount` は `EOPNOTSUPP` です。名前空間のルートの下（起動したときからのもの、
+  または `pivot_root` のあとのもの）にあるマウントの上へ、ルートの木の外にあるソースを
+  ルートの下に入れるのも `EOPNOTSUPP` です。ここではそのマウントがマウントを受け付けないためで、Linux master
+  （ccfac16e0be5）はソースをそのマウントの上に付けます。空の名前空間の nullfs の上の
+  マウントの下へは、Linux と同じく入れられます。
   `pivot_root` のあとは古いルートを外せますが、その
   下の `--mount` は外せないままです。新しいルートが `--mount` なら、`put_old` の下の元の
   場所にもそのファイルが見えます。Linux はそれが覆っていたディレクトリーを見せます。
   生成される `/proc` と `/dev` は、`pivot_root` のあともルートの `/proc` と `/dev` に
   あります。Linux では古いルートとともに `put_old` に行きます。`open_tree` の
   `OPEN_TREE_NAMESPACE` で作った名前空間でも `/proc` と `/dev` にあります。Linux では
-  写しにそれらのマウントがあるところにだけあります。どちらの `umount2` も `EINVAL` です。
+  写しにそれらのマウントがあるところにだけあります。空の名前空間
+  （`UNSHARE_EMPTY_MNTNS`、`CLONE_EMPTY_MNTNS`）にもあります。Linux にはありません。
+  ただし、ルートの一覧にはどちらも出ません。どちらの `umount2` も `EINVAL` です。
   Linux はアンマウントします。移動と `pivot_root` は
   ルートと作業ディレクトリーを一緒に動かしますが、開いたディスクリプタは、パスで行う
   こと（`fchdir`、そこからの探索）には開いたときのパスを使います。マウントは
@@ -1531,6 +1535,12 @@ paludarium は、まだ若いプロジェクトです。次のことは、今は
   （7.0.0-1021-aws）と、`mount_setattr` による伝播の変化だけを知らせるもの（7.0.0-1018-aws）が
   あります。差分テストは最新のカーネルでこれを比べ、ランナーのカーネルでは一致しても
   かまいません（[最新のカーネル](../design/quality#the-latest-kernel)）。
+- **空のマウント名前空間の、Linux 7.0 と違うところ**：CI のランナーの Linux 7.0 には、
+  Linux master にある `UNSHARE_EMPTY_MNTNS` と `CLONE_EMPTY_MNTNS`（9d4e752a24f7）が
+  なく（どちらも `EINVAL`）、名前空間のルートの上にあるマウントの下への
+  `MOVE_MOUNT_BENEATH` も `EINVAL` にします。master はこれを許します（ccfac16e0be5）。
+  差分テストは、最新のカーネルでだけこれを比べます
+  （[最新のカーネル](../design/quality#the-latest-kernel)）。
 - **`close_range` の、Linux 7.0 と違うところ**：CI の Linux 7.0 は、Linux master にある
   `CLOSE_RANGE_EXCEPT` と `CLOSE_RANGE_CLOEXEC_ONLY`（6939539684ce、06074fbbf092）を
   `EINVAL` にします。差分テストではなく単体テストで確かめています。

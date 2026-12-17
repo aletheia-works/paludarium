@@ -1882,17 +1882,21 @@ still follow 7.0 and are moving to master
   `MS_MOVE` of one gives `EOPNOTSUPP`: the lower filesystem shows each
   `--mount` itself, so taking one away would show it again, not the
   directory under it. For the same reason `move_mount` with
-  `MOVE_MOUNT_BENEATH` beneath one gives `EOPNOTSUPP`. Beneath the
-  namespace's root after `pivot_root` it gives `EINVAL`, as the mount left
-  below the root here takes no mounts, where Linux master mounts the
-  source on that mount. After `pivot_root` the old root can go, but a
+  `MOVE_MOUNT_BENEATH` beneath one gives `EOPNOTSUPP`, and so does one
+  beneath the namespace's root on the mount below it (from start-up, or
+  after `pivot_root`) of a source not in the root's tree, as that mount
+  here takes no mounts, where Linux master (ccfac16e0be5) mounts the
+  source on it. Beneath the mount on an
+  empty namespace's nullfs it works, as on Linux. After `pivot_root` the old root can go, but a
   `--mount` under it still stays, and a new root that is a `--mount` shows
   its files at its old place under `put_old` too, where Linux shows
   the directory it covered. The generated `/proc` and `/dev` stay at the
   root's `/proc` and `/dev` after `pivot_root`, where Linux's go to
   `put_old` with the old root, and at `/proc` and `/dev` in a namespace
   from `open_tree`'s `OPEN_TREE_NAMESPACE`, where Linux has them only
-  where the copy has their mounts. `umount2` of either gives `EINVAL`,
+  where the copy has their mounts, and in an empty namespace
+  (`UNSHARE_EMPTY_MNTNS`, `CLONE_EMPTY_MNTNS`), where Linux has none,
+  though a listing of its root shows neither. `umount2` of either gives `EINVAL`,
   where Linux unmounts it. A move or a `pivot_root` takes the roots
   and working directories along, but an open descriptor keeps the path it
   was opened at for what it does by path (`fchdir`, a lookup from it).
@@ -1920,6 +1924,12 @@ still follow 7.0 and are moving to master
   others tell only of a type `mount_setattr` gives (7.0.0-1018-aws). A
   differential test compares them on the latest kernel, and may match on the
   runners' kernels too ([The latest kernel](../design/quality#the-latest-kernel)).
+- **Empty mount namespaces, where Linux 7.0 differs**: the CI runners'
+  Linux 7.0 has no `UNSHARE_EMPTY_MNTNS` (`EINVAL`) or `CLONE_EMPTY_MNTNS`
+  (`EINVAL`), which Linux master has (9d4e752a24f7), and refuses
+  `MOVE_MOUNT_BENEATH` beneath a mount on the namespace's root (`EINVAL`),
+  which master allows (ccfac16e0be5). A differential test compares them on
+  the latest kernel alone ([The latest kernel](../design/quality#the-latest-kernel)).
 - **`close_range`, where Linux 7.0 differs**: the CI runners' Linux 7.0
   gives `EINVAL` for `CLOSE_RANGE_EXCEPT` and `CLOSE_RANGE_CLOEXEC_ONLY`, which
   Linux master has (6939539684ce, 06074fbbf092). Unit tests cover them, not

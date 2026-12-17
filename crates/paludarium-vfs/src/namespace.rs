@@ -129,9 +129,9 @@ impl Numbers {
     fn boot_state(&self, device: u64) -> Arc<SuperState> {
         Arc::clone(lock(&self.boot).entry(device).or_default())
     }
-    /// Peer group `group`'s members have left: when none is left in any table its number is free again,
-    /// and its slaves become slaves of `master` (`transfer_propagation`),
-    /// or private for none.
+    /// Peer group `group`'s members have left: when none is left in any
+    /// table its number is free again, and its slaves become slaves of
+    /// `master` (`transfer_propagation`), or private for none.
     fn left(&self, group: u64, master: u64) {
         if group == 0 {
             return;
@@ -542,6 +542,11 @@ impl Entry {
             Backing::Boot { .. } | Backing::Lower { .. } | Backing::Generated(_) => None,
         }
     }
+    /// The root of a namespace that is on no other mount, an empty
+    /// namespace's nullfs: its own parent, as a detached tree's root is.
+    fn on_nothing(&self) -> bool {
+        self.parent == self.id() && !detached(&self.point)
+    }
     /// Made after start-up, by `mount`: a walk steps into it itself.
     fn runtime(&self) -> bool {
         !matches!(self.backing, Backing::Boot { .. })
@@ -878,8 +883,8 @@ impl MountTable {
             numbers,
         })
     }
-    /// The ID of the mount at the namespace's root, the lowest one its lists
-    /// show.
+    /// The ID of the mount at the namespace's root: the first one listed
+    /// after the hidden ones below it.
     #[must_use]
     pub fn root_mount(&self) -> Option<u64> {
         let entries = self.snapshot();
@@ -987,6 +992,75 @@ impl MountTable {
             namespace,
             owner: Mutex::default(),
             numbers: Arc::clone(&self.numbers),
+        })
+    }
+    /// A new empty namespace's table (`copy_mnt_ns` with
+    /// `CLONE_EMPTY_MNTNS`): one mount, its root, of a nullfs, an empty
+    /// directory that nothing changes (`EPERM`) and whose reads leave no
+    /// access time. It is the copy of what Linux keeps below each
+    /// namespace's root, made with the mount's flags; with `locked` (the new
+    /// namespace has another user namespace) it is locked, as the root
+    /// here is.
+    #[must_use]
+    pub fn emptied(&self, locked: bool) -> Arc<Self> {
+        let numbers = &self.numbers;
+        let fs = MemFs::new();
+        let _ = fs.set_mode(b"/", 0o555);
+        // `S_IMMUTABLE | S_NOATIME`, as `FS_IMMUTABLE_FL` and `FS_NOATIME_FL`.
+        let _ = fs.with_attributes(b"/", true, &mut |flags| *flags |= 0x10 | 0x80);
+        let usage = fs.usage();
+        let sb = Arc::new(Superblock {
+            memory: Arc::new(fs.shared()),
+            kind: "nullfs",
+            fs: Arc::new(fs),
+            minor: Numbers::take(&numbers.minors, 1),
+            numbers: Arc::clone(numbers),
+            usage,
+            settings: Mutex::new(Settings {
+                blocks: 0,
+                inodes: 0,
+                common_options: String::new(),
+                super_options: String::new(),
+                parsed: Arc::new(()),
+                show: None,
+            }),
+            owner: None,
+        });
+        let id = Numbers::take(&numbers.ids, 21);
+        let root = Entry {
+            token: Token::new(
+                id,
+                numbers,
+                Some(Arc::clone(&sb)),
+                Arc::new(SuperState::default()),
+            ),
+            parent: id,
+            point: b"/".to_vec(),
+            backing: Backing::Memory(sb),
+            root: b"/".to_vec(),
+            flags: 0,
+            locks: if locked { lock_flags(0, 0) } else { 0 },
+            locked,
+            source: b"nullfs".to_vec(),
+            group: 0,
+            master: 0,
+            unbindable: false,
+            hidden: false,
+        };
+        Self::registered(Self {
+            entries: RwLock::new(Arc::new(vec![root])),
+            boot_only: AtomicBool::new(false),
+            generated: AtomicBool::new(false),
+            devices_only: AtomicBool::new(false),
+            lower_points: Arc::clone(&self.lower_points),
+            mount_hook: Mutex::default(),
+            end_hook: Mutex::default(),
+            changes: Default::default(),
+            ended: AtomicBool::new(false),
+            below: numbers.unique(),
+            namespace: next_namespace_id(),
+            owner: Mutex::default(),
+            numbers: Arc::clone(numbers),
         })
     }
     /// The mount namespace's ID (`ns_id`): [`FIRST_NAMESPACE_ID`] for the
@@ -1332,9 +1406,9 @@ impl NamespacedFs {
     /// Whether a call on `path` goes straight through, where every mount
     /// follows links: with boot mounts alone, or with mounts only in `/proc`
     /// and `/dev` (as from start-up) for a path that names no `proc`, no
-    /// `dev` and no `..`, under a root outside them, where the lower filesystem has no `/proc` or `/dev` a
-    /// link could lead into (a link into the kernel's then fails there, and
-    /// [`Self::quick`] walks it).
+    /// `dev` and no `..`, under a root outside them, where the lower
+    /// filesystem has no `/proc` or `/dev` a link could lead into (a link
+    /// into the kernel's then fails there, and [`Self::quick`] walks it).
     fn fast_for(&self, path: &[u8]) -> bool {
         if self.fast() {
             return true;
@@ -1397,12 +1471,13 @@ impl NamespacedFs {
             None => &entries[self.table.boot_index(entries, &loc.path)],
         }
     }
-    /// The mount on `loc`, if any.
+    /// The mount on `loc`, if any: not the mount itself, as a namespace's
+    /// root on no other mount is its own parent.
     fn covering(&self, entries: &[Entry], loc: &Loc) -> Option<usize> {
         let id = self.id_of(entries, loc);
         entries
             .iter()
-            .position(|e| e.runtime() && e.parent == id && e.point == loc.path)
+            .position(|e| e.runtime() && e.parent == id && e.id() != id && e.point == loc.path)
     }
     /// Into the topmost mount on `loc` (`handle_mounts`).
     fn cross(&self, entries: &[Entry], mut loc: Loc) -> Loc {
@@ -2475,9 +2550,10 @@ impl NamespacedFs {
     /// (`do_move_mount` with `MNT_TREE_BENEATH`, Linux master's order):
     /// the source goes where the topmost mount at the resolved `target` is,
     /// on that mount's parent, and the topmost mount goes on the source's
-    /// root, as it was. `target` must be a mount's root (`EINVAL`,
-    /// `do_lock_mount`), not the namespace's root (`EINVAL`); then the
-    /// checks of a move are made on the parent, then those of
+    /// root, as it was. `target` must be the root of a mount on another
+    /// (`EINVAL`, `do_lock_mount`); one on the mount below the namespace's
+    /// root, as Linux master allows since ccfac16e0be5, is not supported
+    /// (`EOPNOTSUPP`). Then the checks of a move are made on the parent, then those of
     /// `can_move_mount_beneath`: a source with a mount on its root, or in
     /// the topmost mount's tree, is `EINVAL`, and so is one a shared parent
     /// would propagate a copy onto (`propagation_would_overmount`). A
@@ -2513,20 +2589,36 @@ impl NamespacedFs {
         if directory(&from)? != directory(&to)? {
             return Err(Errno::EINVAL);
         }
+        // Beneath the topmost mount there, also on a root a walk does not
+        // step out of (`do_lock_mount`): on its parent, where it is.
+        let to = if beneath {
+            self.cross(&entries, to)
+        } else {
+            to
+        };
         let top = self.entry(&entries, &to);
-        // Beneath the topmost mount: on its parent, where it is.
+        // Beneath the namespace's root, where Linux master mounts on the
+        // mount below it, which takes no mounts here: `EOPNOTSUPP`, once
+        // the checks of the move and of `can_move_mount_beneath` pass.
+        let mut unsupported = false;
         let dest = if beneath {
             let root = &entries[Self::root_index(&entries)];
             if top.point != to.path {
                 return Err(Errno::EINVAL);
             }
-            match Self::by_id(&entries, top.parent) {
-                Some(parent)
-                    if parent.id() != top.id() && top.id() != root.id() && !parent.hidden =>
-                {
-                    parent
+            match Self::by_id(&entries, top.parent).filter(|p| p.id() != top.id()) {
+                Some(parent) if !parent.hidden => parent,
+                Some(_) => {
+                    unsupported = true;
+                    top
                 }
-                _ => return Err(Errno::EINVAL),
+                None if top.id() == root.id() && top.parent != top.id() => {
+                    unsupported = true;
+                    top
+                }
+                // A mount on nothing: an empty namespace's nullfs, or a
+                // detached tree's root.
+                None => return Err(Errno::EINVAL),
             }
         } else {
             top
@@ -2558,6 +2650,9 @@ impl NamespacedFs {
                 .any(|e| e.parent == old.id() && e.id() != old.id() && e.point == old.point);
             if overmounted || Self::tree(&entries, top.id(), true).contains(&old.id()) {
                 return Err(Errno::EINVAL);
+            }
+            if unsupported {
+                return Err(Errno::EOPNOTSUPP);
             }
             // A copy the parent would propagate onto `to` at its root.
             let overmounts = |to: &Entry| {
@@ -2770,11 +2865,16 @@ impl NamespacedFs {
     /// Unmounts the tmpfs mount `id` (`umount_tree`): with `detach` it and
     /// every mount on it go at once, its open files staying usable;
     /// without, a mount in use or with others on it is `EBUSY`
-    /// (`propagate_mount_busy`). Each is made private as it goes.
+    /// (`propagate_mount_busy`). Each is made private as it goes. The root
+    /// of an empty namespace, on no other mount, is `EINVAL`
+    /// (`mnt_has_parent`).
     pub fn umount(&self, id: u64, detach: bool) -> Result<(), Errno> {
         // What goes from the peers and slaves (`propagate_umount`), each
         // with nothing on it in use unless `detach` (`propagate_mount_busy`).
         let before = self.table.snapshot();
+        if Self::by_id(&before, id).is_some_and(Entry::on_nothing) {
+            return Err(Errno::EINVAL);
+        }
         let spread = match Self::runtime_index(&before, id) {
             Some(i)
                 if detach
@@ -3020,6 +3120,9 @@ impl NamespacedFs {
     pub fn expire(&self, id: u64) -> Result<(), Errno> {
         let marked = self.table.update(|entries| {
             let i = Self::runtime_index(entries, id).ok_or(Errno::EINVAL)?;
+            if entries[i].on_nothing() {
+                return Err(Errno::EINVAL);
+            }
             if entries.iter().any(|e| e.parent == id)
                 || entries[i].token.pins.load(Ordering::SeqCst) != 0
             {
@@ -3906,6 +4009,10 @@ impl HostFs for NamespacedFs {
             // A BPF file system's `simple_statfs`, with no size or inodes.
             if sb.kind == "bpf" {
                 stats.kind = crate::BPF_FS_MAGIC;
+            }
+            // nullfs's `simple_statfs`.
+            if sb.kind == "nullfs" {
+                stats.kind = crate::NULL_FS_MAGIC;
             }
         }
         Ok(stats)

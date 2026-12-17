@@ -698,6 +698,9 @@ mod linux {
         // Writes fs.dir-notify-enable.
         dnotify_switch => ("dnotify-switch", "inotify", root),
         double_reap => ("double-reap", "process"),
+        // Only master has unshare's UNSHARE_EMPTY_MNTNS and clone3's
+        // CLONE_EMPTY_MNTNS (9d4e752a24f7), which need CAP_SYS_ADMIN.
+        empty_mntns => ("empty-mntns", "empty-mntns", root, latest),
         exec_fault => ("exec-fault", "process"),
         exec_thread => ("exec-thread", "process"),
         // Its groups and marks need CAP_SYS_ADMIN.

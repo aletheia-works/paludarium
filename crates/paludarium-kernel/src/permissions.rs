@@ -559,6 +559,13 @@ pub(crate) fn walk(
         } else {
             match files.fs().metadata(&candidate, false) {
                 Ok(stat) => stat,
+                // A nullfs has no names, nor takes new ones: its lookup is
+                // `ENOENT`, before any creation's checks.
+                Err(_)
+                    if last && attributes::immutable(&directory) && nullfs(files, &candidate) =>
+                {
+                    return Err(Errno::ENOENT);
+                }
                 Err(_) => {
                     return Ok(Found {
                         parent: last.then_some(directory),
@@ -595,6 +602,19 @@ pub(crate) fn walk(
         parent: None,
         file: files.fs().metadata(&join(&parts), false).ok(),
     })
+}
+
+/// Whether the directory `path` is in is a nullfs's.
+fn nullfs(files: &Files, path: &[u8]) -> bool {
+    let parent = match path.iter().rposition(|b| *b == b'/') {
+        Some(0) => &b"/"[..],
+        Some(at) => &path[..at],
+        None => return false,
+    };
+    files
+        .fs()
+        .statfs(parent)
+        .is_ok_and(|stats| stats.kind == paludarium_vfs::NULL_FS_MAGIC)
 }
 
 /// Whether `part` names, in `here`, a name of `/dev` the kernel does not

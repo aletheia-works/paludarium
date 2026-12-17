@@ -888,6 +888,21 @@ impl Files {
     pub(crate) fn first_mounts(&self) -> &Arc<paludarium_vfs::MountTable> {
         &self.first_mounts
     }
+    /// Sees the filesystem through `table`, a new empty mount namespace's
+    /// ([`crate::namespaces::CLONE_EMPTY_MNTNS`]): the root and the working
+    /// directory become its root, as `copy_mnt_ns` sets `fs->root` and
+    /// `fs->pwd`, which takes the process out of a `chroot` too.
+    pub(crate) fn set_empty_mount_table(&self, table: Arc<paludarium_vfs::MountTable>) {
+        *self.root.lock().unwrap_or_else(PoisonError::into_inner) = None;
+        *self.root_pin.lock().unwrap_or_else(PoisonError::into_inner) = None;
+        *self
+            .root_task
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = None;
+        *self.left.lock().unwrap_or_else(PoisonError::into_inner) = Lefts::default();
+        *self.cwd.lock().unwrap_or_else(PoisonError::into_inner) = b"/".to_vec();
+        self.set_mount_table(table);
+    }
     /// Sees the filesystem through `table`, for every task that shares the
     /// working directory: the root and the working directory stay at their
     /// paths, now on that table's mounts, as `copy_mnt_ns` and

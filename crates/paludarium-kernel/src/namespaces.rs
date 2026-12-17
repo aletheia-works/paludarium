@@ -40,9 +40,33 @@ pub(crate) use paludarium_vfs::next_namespace_id;
 /// Every namespace flag; those not in [`SUPPORTED`] are `EINVAL`, as from a
 /// kernel built without them.
 pub(crate) const ALL: u64 = SUPPORTED | CLONE_NEWUSER;
+/// `clone3`'s `CLONE_EMPTY_MNTNS`: a new mount namespace whose one mount
+/// is an empty nullfs at its root ([`copy_mounts`]); it implies
+/// `CLONE_NEWNS`.
+pub(crate) const CLONE_EMPTY_MNTNS: u64 = 1 << 37;
+/// `unshare`'s `UNSHARE_EMPTY_MNTNS`, the bit of `clone`'s
+/// `CLONE_PARENT_SETTID`, which `unshare` has no use for: as
+/// [`CLONE_EMPTY_MNTNS`].
+pub(crate) const UNSHARE_EMPTY_MNTNS: u64 = 0x10_0000;
 /// `clone3`'s `CLONE_NEWTIME`, which is a bit of the exit signal in
 /// `clone`'s flags, as `clone3` passes it on to the `clone` it runs.
 pub(crate) const CLONE3_NEWTIME: u64 = 1 << 40;
+
+/// `copy_mnt_ns`'s check of [`CLONE_EMPTY_MNTNS`] in `flags`: the new
+/// namespace's root becomes the caller's root and working directory, which
+/// would take a chrooted caller out of its root, so it needs
+/// `CAP_SYS_CHROOT` in the user namespace of its `credentials` (`EPERM`),
+/// as `setns` does. It comes before the namespace is counted.
+pub(crate) fn empty_mounts_allowed(
+    flags: u64,
+    credentials: &crate::credentials::Credentials,
+    chrooted: bool,
+) -> Result<(), Errno> {
+    if flags & CLONE_EMPTY_MNTNS != 0 && chrooted && !credentials.may_chroot() {
+        return Err(Errno::EPERM);
+    }
+    Ok(())
+}
 
 /// The namespace checks of `clone` and `unshare`, as Linux's
 /// `copy_namespaces` and `unshare_nsproxy_namespaces` make them: a new
@@ -172,15 +196,27 @@ pub(crate) fn mount_table(
 }
 /// A new mount namespace's mounts (`copy_mnt_ns`): a copy of those of
 /// `old`, the thread's, locked when `owner`, the new one's user namespace,
-/// is not the one that owns `old` (`lock_mnt_tree`).
+/// is not the one that owns `old` (`lock_mnt_tree`); with `empty`
+/// ([`CLONE_EMPTY_MNTNS`]) only an empty nullfs at its root
+/// ([`paludarium_vfs::MountTable::emptied`]).
 pub(crate) fn copy_mounts(
     new: &Namespace,
     old: &Namespace,
     owner: &Namespace,
     files: &crate::files::Files,
+    empty: bool,
 ) -> Arc<paludarium_vfs::MountTable> {
     let locked = !std::ptr::eq(old.owner(), owner);
-    let table = mount_table(old, files).copy(locked);
+    let table = if empty {
+        // Its root is immutable, so root's walks check again.
+        files
+            .caches
+            .flagged
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        mount_table(old, files).emptied(locked)
+    } else {
+        mount_table(old, files).copy(locked)
+    };
     crate::files::mounts_to_fanotify(&table, &files.caches, new.inode);
     if let Some(owner) = &new.owner {
         table.set_owner(Arc::clone(owner) as Arc<dyn std::any::Any + Send + Sync>);

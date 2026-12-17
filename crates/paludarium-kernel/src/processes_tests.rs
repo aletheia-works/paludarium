@@ -1237,6 +1237,48 @@ mod process {
         finish(&mut c, &mut ct, &cm, ExitStatus::Exited(6));
         assert_eq!(syscall(&mut k, &mut t, &m, 61, [pid, 0, 0, 0, 0, 0]), pid);
     }
+    /// `clone3`'s `CLONE_EMPTY_MNTNS` implies `CLONE_NEWNS`, so it refuses
+    /// `CLONE_FS` (`EINVAL`), and gives the child an empty mount namespace
+    /// whose root is its working directory; `clone` reads no such bit.
+    #[test]
+    fn clone3_with_clone_empty_mntns_gives_the_child_an_empty_root() {
+        const EMPTY: u64 = 1 << 37;
+        let (mut k, mut t, m) = setup();
+        m.write(GuestAddr(DATA), b"/sub\0").unwrap();
+        assert_eq!(
+            syscall(&mut k, &mut t, &m, 83, [DATA, 0o755, 0, 0, 0, 0]),
+            0
+        );
+        assert_eq!(syscall(&mut k, &mut t, &m, 80, [DATA, 0, 0, 0, 0, 0]), 0);
+        let clone3 = |k: &mut Kernel, t: &mut Thread, flags: u64| {
+            let words = [flags, 0, 0, 0, 17, 0, 0, 0, 0, 0, 0];
+            m.write(GuestAddr(DATA + 512), &words.map(u64::to_le_bytes).concat())
+                .unwrap();
+            syscall(k, t, &m, 435, [DATA + 512, 88, 0, 0, 0, 0])
+        };
+        assert_eq!(
+            clone3(&mut k, &mut t, EMPTY | 0x200),
+            Errno::EINVAL.to_syscall_return()
+        );
+        let pid = clone3(&mut k, &mut t, EMPTY);
+        assert!(pid < 1 << 20, "{}", pid as i64);
+        let (mut c, mut ct) = k.take_child().unwrap();
+        let cm = c.take_spawn_memory().unwrap();
+        assert_eq!(syscall(&mut c, &mut ct, &cm, 79, [DATA, 64, 0, 0, 0, 0]), 2);
+        cm.write(GuestAddr(DATA + 64), b"/x\0").unwrap();
+        assert_eq!(
+            syscall(&mut c, &mut ct, &cm, 83, [DATA + 64, 0o755, 0, 0, 0, 0]),
+            Errno::ENOENT.to_syscall_return()
+        );
+        // The parent's namespace and working directory are as they were.
+        m.write(GuestAddr(DATA + 64), b"/x\0").unwrap();
+        assert_eq!(syscall(&mut k, &mut t, &m, 79, [DATA, 64, 0, 0, 0, 0]), 5);
+        assert_eq!(
+            syscall(&mut k, &mut t, &m, 83, [DATA + 64, 0o755, 0, 0, 0, 0]),
+            0
+        );
+        finish(&mut c, &mut ct, &cm, ExitStatus::Exited(0));
+    }
     #[test]
     fn orphans_go_to_the_first_process_or_the_nearest_subreaper() {
         let (mut k, mut t, m) = setup();
@@ -3194,6 +3236,87 @@ mod namespaces {
             set_name(&mut k, &mut t, &m, 170, &[b'a'; 65]),
             Errno::EPERM.to_syscall_return()
         );
+    }
+    /// `unshare` with `UNSHARE_EMPTY_MNTNS` gives a mount namespace whose one
+    /// mount is an empty nullfs that nothing changes, now the root and the
+    /// working directory; a chrooted caller needs `CAP_SYS_CHROOT` for it,
+    /// as the new root takes it out of its root.
+    #[test]
+    fn unshare_empty_mntns_leaves_an_empty_root() {
+        const EMPTY: u64 = 0x10_0000;
+        let path = |m: &AddressSpace, at: u64, s: &str| {
+            m.write(GuestAddr(at), format!("{s}\0").as_bytes()).unwrap();
+            at
+        };
+        let (mut k, mut t, m) = setup();
+        let sub = path(&m, DATA, "/sub");
+        assert_eq!(syscall(&mut k, &mut t, &m, 83, [sub, 0o755, 0, 0, 0, 0]), 0);
+        assert_eq!(syscall(&mut k, &mut t, &m, 80, [sub, 0, 0, 0, 0, 0]), 0);
+        // Chrooted without CAP_SYS_CHROOT: EPERM, and nothing changed.
+        let root = path(&m, DATA, "/sub");
+        assert_eq!(syscall(&mut k, &mut t, &m, 161, [root, 0, 0, 0, 0, 0]), 0);
+        let chroot = t.state.credentials.clone();
+        let mut bare = chroot.clone();
+        bare.effective &= !(1 << 18);
+        t.state.credentials = bare;
+        assert_eq!(
+            syscall(&mut k, &mut t, &m, 272, [EMPTY, 0, 0, 0, 0, 0]),
+            Errno::EPERM.to_syscall_return()
+        );
+        t.state.credentials = chroot;
+        let before = syscall(&mut k, &mut t, &m, 79, [DATA, 64, 0, 0, 0, 0]);
+        assert_eq!(syscall(&mut k, &mut t, &m, 272, [EMPTY, 0, 0, 0, 0, 0]), 0);
+        // The root and the working directory are the nullfs's root.
+        assert_eq!(
+            syscall(&mut k, &mut t, &m, 79, [DATA, 64, 0, 0, 0, 0]),
+            before
+        );
+        let mut cwd = [0; 2];
+        m.read(GuestAddr(DATA), &mut cwd).unwrap();
+        assert_eq!(&cwd, b"/\0");
+        let slash = path(&m, DATA, "/");
+        let fd = syscall(&mut k, &mut t, &m, 2, [slash, 0o20_0000, 0, 0, 0, 0]);
+        assert!(fd < 1024, "{fd:#x}");
+        let n = syscall(&mut k, &mut t, &m, 217, [fd, DATA + 0x100, 512, 0, 0, 0]);
+        let mut records = vec![0; usize::try_from(n).unwrap()];
+        m.read(GuestAddr(DATA + 0x100), &mut records).unwrap();
+        let mut names = Vec::new();
+        let mut at = 0;
+        while at < records.len() {
+            let length = usize::from(u16::from_le_bytes([records[at + 16], records[at + 17]]));
+            let name = &records[at + 19..at + length];
+            names.push(name[..name.iter().position(|&b| b == 0).unwrap()].to_vec());
+            at += length;
+        }
+        assert_eq!(names, [b".".to_vec(), b"..".to_vec()]);
+        // Nothing is made in it, by root too, as it has no names, nor
+        // changed, as it is immutable.
+        for (number, name, mode, error) in [
+            (83, "/x", 0o755, Errno::ENOENT),
+            (133, "/x", 0o10_644, Errno::ENOENT),
+            (90, "/", 0o777, Errno::EPERM),
+        ] {
+            let at = path(&m, DATA, name);
+            assert_eq!(
+                syscall(&mut k, &mut t, &m, number, [at, mode, 0, 0, 0, 0]),
+                error.to_syscall_return(),
+                "{number} {name}"
+            );
+        }
+        let at = path(&m, DATA, "/x");
+        assert_eq!(
+            syscall(&mut k, &mut t, &m, 2, [at, 0o100, 0o644, 0, 0, 0]),
+            Errno::ENOENT.to_syscall_return()
+        );
+        // Its statfs is nullfs's.
+        let slash = path(&m, DATA, "/");
+        assert_eq!(
+            syscall(&mut k, &mut t, &m, 137, [slash, DATA + 0x100, 0, 0, 0, 0]),
+            0
+        );
+        let mut kind = [0; 8];
+        m.read(GuestAddr(DATA + 0x100), &mut kind).unwrap();
+        assert_eq!(u64::from_le_bytes(kind), 0x4e55_4c4c);
     }
     #[test]
     fn unshare_gives_new_namespaces_and_refuses_the_others() {

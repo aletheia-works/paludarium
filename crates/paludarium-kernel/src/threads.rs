@@ -3620,6 +3620,7 @@ impl Kernel {
             // The events Tokio native trace observes it on both worker creations.
             | 0x400000
             | 0x1000000
+            | crate::namespaces::CLONE_EMPTY_MNTNS
             | crate::namespaces::ALL & !crate::namespaces::CLONE_NEWTIME
             | crate::namespaces::CLONE3_NEWTIME;
         let namespaces = crate::processes::namespace_flags(flags);
@@ -3677,7 +3678,10 @@ impl Kernel {
         if namespaces & crate::namespaces::CLONE_NEWIPC != 0 && flags & 0x40000 != 0 {
             return Err(Errno::EINVAL);
         }
-        let child_namespaces = own.for_child(namespaces, true, &parent.state.credentials)?;
+        let empty = flags & crate::namespaces::CLONE_EMPTY_MNTNS;
+        let credentials = &parent.state.credentials;
+        crate::namespaces::empty_mounts_allowed(empty, credentials, self.files.chrooted())?;
+        let child_namespaces = own.for_child(namespaces, true, credentials)?;
         crate::netconf::inherit_new(&child_namespaces, namespaces, self.files.network.as_ref());
         let mounts = (namespaces & crate::namespaces::CLONE_NEWNS != 0).then(|| {
             crate::namespaces::copy_mounts(
@@ -3685,6 +3689,7 @@ impl Kernel {
                 &own.mnt,
                 &parent.state.credentials.user.0,
                 &self.files,
+                empty != 0,
             )
         });
         let set_tid = std::mem::take(&mut self.set_tid);
@@ -3762,7 +3767,11 @@ impl Kernel {
             seat: None,
         };
         if let Some(mounts) = mounts {
-            child.files.set_mount_table(mounts);
+            if empty != 0 {
+                child.files.set_empty_mount_table(mounts);
+            } else {
+                child.files.set_mount_table(mounts);
+            }
         }
         // A new thread starts with its creator's nice value, set before it
         // is registered so that no one sees it without one, and its

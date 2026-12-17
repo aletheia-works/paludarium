@@ -9171,8 +9171,8 @@ fn set_multicast4(
 /// `IPV6_UNICAST_IF`, the sticky `IPV6_PKTINFO`), and IPv6's multicast
 /// options and IPv4's ([`set_multicast4`]), with both families' source
 /// filters ([`sources`]).
-/// `SO_PASSCRED`, `SO_PASSSEC`,
-/// `SO_PASSPIDFD` and `SO_PASSRIGHTS` are EOPNOTSUPP, as Linux takes them
+/// `SO_PASSCRED`, `SO_PASSSEC`, `SO_PASSPIDFD`, `SO_PASSPIDFD_THREAD`
+/// and `SO_PASSRIGHTS` are EOPNOTSUPP, as Linux takes them
 /// only on AF_UNIX (`sk_may_scm_recv` adds netlink and Bluetooth for the
 /// first two). Any other option is ENOPROTOOPT. Only
 /// `TCP_NODELAY` reaches the host; the rest are kept for getsockopt.
@@ -9214,7 +9214,7 @@ fn set_option(c: &mut Context<'_>, socket: &InetSocket, a: [u64; 6]) -> Result<u
                 };
             }
         }
-        (1, 16 | 34 | 76 | 83) => {
+        (1, 16 | 34 | 76 | 83 | 86) => {
             option_int(c, at, len)?;
             return Err(EOPNOTSUPP);
         }
@@ -9787,8 +9787,9 @@ fn size_buffers(stream: &Stream, options: &Options) {
 /// [`crate::sockets::get_filter`] gives it) and `SO_BPF_EXTENSIONS`. A
 /// level the socket does not have is
 /// EOPNOTSUPP (setsockopt's is ENOPROTOOPT), as are `SO_PASSCRED`,
-/// `SO_PASSSEC`, `SO_PASSPIDFD` and `SO_PASSRIGHTS`; an unknown name is
-/// ENOPROTOOPT.
+/// `SO_PASSSEC`, `SO_PASSPIDFD`, `SO_PASSPIDFD_THREAD`, `SO_PASSRIGHTS`
+/// and `SO_PEERPIDFD_THREAD`, which only an AF_UNIX socket records (Linux
+/// master); an unknown name is ENOPROTOOPT.
 fn get_option(c: &mut Context<'_>, socket: &InetSocket, a: [u64; 6]) -> Result<u64, Errno> {
     let (level, name, at, len_at) = (a[1], a[2], a[3], a[4]);
     let room =
@@ -9808,7 +9809,7 @@ fn get_option(c: &mut Context<'_>, socket: &InetSocket, a: [u64; 6]) -> Result<u
         return Err(EOPNOTSUPP);
     }
     let value: Vec<u8> = match (level, name) {
-        (1, 16 | 34 | 76 | 83) => return Err(EOPNOTSUPP),
+        (1, 16 | 34 | 76 | 83 | 86 | 87) => return Err(EOPNOTSUPP),
         // `IP_MSFILTER` and `MCAST_MSFILTER`.
         (0, 41 | 48) => return sources::get4(c, socket, name, (at, len_at, room)),
         (41, 48) if socket.family == Family::V6 => {

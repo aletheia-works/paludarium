@@ -127,7 +127,7 @@ kernel.
 | I/O | `poll`, `ppoll`, `select`, `pselect6`, `vhangup`, `ioctl` (`TCGETS`, `TIOCGWINSZ`, `FIOCLEX`, `FIONCLEX`, `FIONBIO`, `FIOASYNC`, `FIOQSIZE`, `FIGETBSZ`, a socket's `FIOSETOWN`, `SIOCSPGRP`, `FIOGETOWN` and `SIOCGPGRP`, `SIOCATMARK`, `FIONREAD`/`SIOCINQ`, `SIOCOUTQ`, `SIOCGIFFLAGS`, `SIOCSIFFLAGS`, `SIOCGIFINDEX` and `SIOCGIFNAME` of the loopback and veth ends, `INOTIFY_IOC_SETNEXTWD`, the seccomp listener's `SECCOMP_IOCTL_NOTIF_*` (see seccomp below), `FS_IOC_GETFLAGS`, `FS_IOC_SETFLAGS`, `FS_IOC_FSGETXATTR`, `FS_IOC_FSSETXATTR`, and the pseudo-terminals' requests below) |
 | Events | `eventfd`/`eventfd2`, `timerfd_create`/`timerfd_settime`/`timerfd_gettime`, `signalfd`/`signalfd4`, `inotify_init`/`inotify_init1`, `inotify_add_watch`, `inotify_rm_watch`, `fanotify_init`, `fanotify_mark`, `epoll_create`/`epoll_create1`, `epoll_ctl`, `epoll_wait`, `epoll_pwait`, `epoll_pwait2`, `io_uring_setup`, `io_uring_enter`, `io_uring_register` (see below) |
 | Asynchronous I/O | `io_setup`, `io_destroy`, `io_submit`, `io_cancel`, `io_getevents`, `io_pgetevents` (see below) |
-| Sockets | `socket` (`AF_UNIX` streams, packet and datagram sockets; `AF_INET`, `AF_INET6`, `AF_NETLINK` (`NETLINK_ROUTE`, `NETLINK_SOCK_DIAG` and `NETLINK_GENERIC`) and `AF_MCTP` datagrams with a [network](#network) or in a new network namespace, else `EAFNOSUPPORT`), `connect`, `getsockname`, `getpeername`, `bind`, `listen`, `accept` and `accept4` (AF_UNIX streams and packet sockets, and on the guest's own [loopback](#loopback-servers) TCP), `socketpair` (AF_UNIX, `SOCK_STREAM`, `SOCK_SEQPACKET` and `SOCK_DGRAM`, which `SOCK_RAW` makes too; another family's sockets are `EOPNOTSUPP`), `sendto`, `recvfrom`, `sendmsg` and `recvmsg` (passing descriptors with `SCM_RIGHTS`, credentials with `SCM_CREDENTIALS` and the sender's pidfd with `SCM_PIDFD`), `sendmmsg` and `recvmmsg`, `setsockopt` and `getsockopt` (`SOL_SOCKET`), `shutdown` |
+| Sockets | `socket` (`AF_UNIX` streams, packet and datagram sockets; `AF_INET`, `AF_INET6`, `AF_NETLINK` (`NETLINK_ROUTE`, `NETLINK_SOCK_DIAG` and `NETLINK_GENERIC`) and `AF_MCTP` datagrams with a [network](#network) or in a new network namespace, else `EAFNOSUPPORT`), `connect`, `getsockname`, `getpeername`, `bind`, `listen`, `accept` and `accept4` (AF_UNIX streams and packet sockets, and on the guest's own [loopback](#loopback-servers) TCP), `socketpair` (AF_UNIX, `SOCK_STREAM`, `SOCK_SEQPACKET` and `SOCK_DGRAM`, which `SOCK_RAW` makes too; another family's sockets are `EOPNOTSUPP`), `sendto`, `recvfrom`, `sendmsg` and `recvmsg` (passing descriptors with `SCM_RIGHTS`, credentials with `SCM_CREDENTIALS` the sender's pidfd with `SCM_PIDFD` and its thread's with `SCM_PIDFD_THREAD`), `sendmmsg` and `recvmmsg`, `setsockopt` and `getsockopt` (`SOL_SOCKET`), `shutdown` |
 | Randomness | `getrandom` |
 
 - The `struct iovec` array of `readv`, `writev`, their positioned forms,
@@ -1120,6 +1120,20 @@ kernel.
   `PIDFD_STALE`, and `PIDFD_GET_INFO` on it gives the exit, which is kept
   from when the socket took the credentials.
 
+- As Linux master does, a socket keeps, beside the process, the thread
+  that sent a message or recorded the peer: the calling thread, or for
+  credentials a sender gave in `SCM_CREDENTIALS`, the calling thread when
+  they name its own process, else the process named.
+  `SO_PASSPIDFD_THREAD` makes messages carry credentials as
+  `SO_PASSCRED` does, and a receiver with it gets a close-on-exec pidfd of
+  that thread (`PIDFD_THREAD`) in an `SCM_PIDFD_THREAD` message, after
+  any `SCM_PIDFD`; on a stream such a receiver reads no further than the
+  writes of one thread, where with `SO_PASSCRED` or `SO_PASSPIDFD` alone
+  the threads of one process are one writer. `SO_PEERPIDFD_THREAD` reads
+  a new pidfd of the thread that made the pair, listened or connected, as
+  `SO_PEERPIDFD` does of its process. An inet socket refuses both with
+  `EOPNOTSUPP`. Linux 7.0 has none of them (`ENOPROTOOPT`).
+
 - `SO_PASSSEC` is set and read back as on Linux, and with it a receiver
   with no control buffer finds `MSG_CTRUNC`; it gets no `SCM_SECURITY`
   message, as on a Linux whose security module gives AF_UNIX no sender's
@@ -1132,9 +1146,10 @@ kernel.
   Descriptors already waiting are still read.
 
 - A socket a listener accepts takes the listener's `SO_PASSCRED`,
-  `SO_PASSPIDFD`, `SO_PASSSEC` and `SO_PASSRIGHTS` as they were when the
-  client connected. An inet socket refuses these four options both ways
-  with `EOPNOTSUPP`, as Linux takes them only on AF_UNIX.
+  `SO_PASSPIDFD`, `SO_PASSPIDFD_THREAD`, `SO_PASSSEC` and `SO_PASSRIGHTS`
+  as they were when the client connected. An inet socket refuses these
+  five options both ways with `EOPNOTSUPP`, as Linux takes them only on
+  AF_UNIX.
 
 - `SO_RCVTIMEO` and `SO_SNDTIMEO` (and their `_NEW` forms) limit how long a
   blocking `recv`, `read`, `send` or `write` on the socket waits, as on

@@ -110,7 +110,7 @@ master の動作を確かめており、本物のカーネルとは比べてい�
 | 入出力 | `poll`、`ppoll`、`select`、`pselect6`、`vhangup`、`ioctl`（`TCGETS`、`TIOCGWINSZ`、`FIOCLEX`、`FIONCLEX`、`FIONBIO`、`FIOASYNC`、`FIOQSIZE`、`FIGETBSZ`、ソケットの `FIOSETOWN`・`SIOCSPGRP`・`FIOGETOWN`・`SIOCGPGRP`、`SIOCATMARK`、`FIONREAD`/`SIOCINQ`、`SIOCOUTQ`、ループバックと veth の端の `SIOCGIFFLAGS`・`SIOCSIFFLAGS`・`SIOCGIFINDEX`・`SIOCGIFNAME`、`INOTIFY_IOC_SETNEXTWD`、seccomp のリスナーの `SECCOMP_IOCTL_NOTIF_*`（後述の seccomp を見てください）、`FS_IOC_GETFLAGS`、`FS_IOC_SETFLAGS`、`FS_IOC_FSGETXATTR`、`FS_IOC_FSSETXATTR`、後述の疑似端末のリクエスト） |
 | イベント | `eventfd`／`eventfd2`、`timerfd_create`／`timerfd_settime`／`timerfd_gettime`、`signalfd`／`signalfd4`、`inotify_init`／`inotify_init1`、`inotify_add_watch`、`inotify_rm_watch`、`fanotify_init`、`fanotify_mark`、`epoll_create`／`epoll_create1`、`epoll_ctl`、`epoll_wait`、`epoll_pwait`、`epoll_pwait2`、`io_uring_setup`、`io_uring_enter`、`io_uring_register`（下を参照） |
 | 非同期 I/O | `io_setup`、`io_destroy`、`io_submit`、`io_cancel`、`io_getevents`、`io_pgetevents`（下を参照） |
-| ソケット | `socket`（AF_UNIX のストリーム、パケット、データグラムのソケット。[ネットワーク](#network)があるか新しいネットワーク名前空間の中なら `AF_INET`、`AF_INET6`、`AF_NETLINK`（`NETLINK_ROUTE`、`NETLINK_SOCK_DIAG`、`NETLINK_GENERIC`）、`AF_MCTP` のデータグラム、なければ `EAFNOSUPPORT`）、`connect`、`getsockname`、`getpeername`、`bind`、`listen`、`accept`、`accept4`（AF_UNIX のストリームとパケットのソケット、ゲスト自身の[ループバック](#loopback-servers)の上の TCP）、`socketpair`（AF_UNIX、`SOCK_STREAM`、`SOCK_SEQPACKET`、`SOCK_DGRAM`。`SOCK_RAW` もデータグラムを作ります。ほかのファミリーのソケットは `EOPNOTSUPP`）、`sendto`、`recvfrom`、`sendmsg` と `recvmsg`（`SCM_RIGHTS` でのディスクリプタ、`SCM_CREDENTIALS` での資格情報、`SCM_PIDFD` での送り手の pidfd の受け渡し）、`sendmmsg` と `recvmmsg`、`setsockopt` と `getsockopt`（`SOL_SOCKET`）、`shutdown` |
+| ソケット | `socket`（AF_UNIX のストリーム、パケット、データグラムのソケット。[ネットワーク](#network)があるか新しいネットワーク名前空間の中なら `AF_INET`、`AF_INET6`、`AF_NETLINK`（`NETLINK_ROUTE`、`NETLINK_SOCK_DIAG`、`NETLINK_GENERIC`）、`AF_MCTP` のデータグラム、なければ `EAFNOSUPPORT`）、`connect`、`getsockname`、`getpeername`、`bind`、`listen`、`accept`、`accept4`（AF_UNIX のストリームとパケットのソケット、ゲスト自身の[ループバック](#loopback-servers)の上の TCP）、`socketpair`（AF_UNIX、`SOCK_STREAM`、`SOCK_SEQPACKET`、`SOCK_DGRAM`。`SOCK_RAW` もデータグラムを作ります。ほかのファミリーのソケットは `EOPNOTSUPP`）、`sendto`、`recvfrom`、`sendmsg` と `recvmsg`（`SCM_RIGHTS` でのディスクリプタ、`SCM_CREDENTIALS` での資格情報、`SCM_PIDFD` での送り手の pidfd、`SCM_PIDFD_THREAD` での送り手のスレッドの pidfd の受け渡し）、`sendmmsg` と `recvmmsg`、`setsockopt` と `getsockopt`（`SOL_SOCKET`）、`shutdown` |
 | 乱数 | `getrandom` |
 
 - `readv`・`writev` とその位置指定版、`vmsplice`、`sendmsg`、`recvmsg` の `struct iovec` の配列は、
@@ -976,6 +976,20 @@ master の動作を確かめており、本物のカーネルとは比べてい�
   プロセスの pidfd も渡します。ソケットが資格情報を取ったときから終了の情報を持つので、
   その pidfd の `PIDFD_GET_INFO` は終了を示します。
 
+- Linux の master と同じく、ソケットはプロセスに加えて、メッセージを送った、または
+  相手として記録されたスレッドを持ちます。呼んだスレッドです。送り手が
+  `SCM_CREDENTIALS` で渡した資格情報では、自分のプロセスを指すときは呼んだスレッド、
+  そうでなければ指したプロセスです。`SO_PASSPIDFD_THREAD` を設定すると、
+  `SO_PASSCRED` と同じようにメッセージが資格情報を運び、設定のある受け手は、
+  そのスレッドの pidfd（close-on-exec、`PIDFD_THREAD`）を `SCM_PIDFD_THREAD` の
+  メッセージで受け取ります。`SCM_PIDFD` があればそのあとに来ます。ストリームでは、
+  そうした受け手は 1 つのスレッドの書き込みまでしか読みません。`SO_PASSCRED` や
+  `SO_PASSPIDFD` だけなら、1 つのプロセスのスレッドは 1 つの書き手です。
+  `SO_PEERPIDFD_THREAD` は、`SO_PEERPIDFD` がプロセスについてするのと同じく、
+  ペアを作った、待ち受けた、または接続したスレッドの新しい pidfd を読み出します。
+  inet のソケットは、どちらも `EOPNOTSUPP` で断ります。Linux 7.0 にはどれもありません
+  （`ENOPROTOOPT`）。
+
 - `SO_PASSSEC` は Linux と同じく設定でき、読み出せます。設定のある受け手が制御の
   バッファなしで受け取ると `MSG_CTRUNC` になります。`SCM_SECURITY` のメッセージは
   来ません。AF_UNIX に送り手のコンテキストを渡すセキュリティモジュールのない Linux
@@ -988,9 +1002,9 @@ master の動作を確かめており、本物のカーネルとは比べてい�
   すでに待っているディスクリプタは読めます。
 
 - 待ち受けが受け付けたソケットは、クライアントが接続したときの待ち受けの
-  `SO_PASSCRED`、`SO_PASSPIDFD`、`SO_PASSSEC`、`SO_PASSRIGHTS` を引き継ぎます。
-  inet のソケットでは、Linux が AF_UNIX でしか受け付けないので、この 4 つは
-  設定も読み出しも `EOPNOTSUPP` です。
+  `SO_PASSCRED`、`SO_PASSPIDFD`、`SO_PASSPIDFD_THREAD`、`SO_PASSSEC`、
+  `SO_PASSRIGHTS` を引き継ぎます。inet のソケットでは、Linux が AF_UNIX でしか
+  受け付けないので、この 5 つは設定も読み出しも `EOPNOTSUPP` です。
 
 - `SO_RCVTIMEO` と `SO_SNDTIMEO`（と `_NEW` の形）は、Linux と同じく、そのソケットでの
   `recv`、`read`、`send`、`write` が待つ時間を限ります。限りを過ぎると `EAGAIN`、または

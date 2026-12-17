@@ -1554,6 +1554,9 @@ mod linux {
         // SCM_CREDENTIALS that names a thread needs CAP_SYS_ADMIN.
         processes_unix_pidfd_thread => ("unix-pidfd-thread", "process", root),
         processes_unix_socketpair => ("unix-socketpair", "process"),
+        // Linux master keeps the thread that wrote or made a pair: 7.0 has no
+        // SO_PASSPIDFD_THREAD, SCM_PIDFD_THREAD or SO_PEERPIDFD_THREAD.
+        processes_unix_thread_pidfds => ("unix-thread-pidfds", "process", latest),
         // Makes namespaces, and its checks depend on CAP_SYS_ADMIN.
         processes_unshare => ("unshare", "process", root),
         processes_usage => ("usage", "process"),

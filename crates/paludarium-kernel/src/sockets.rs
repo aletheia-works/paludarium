@@ -2142,10 +2142,17 @@ fn control_messages(c: &Context<'_>, control: &[u8]) -> Result<(Passed, Option<U
             if number.cast_signed() <= 0 || !c.processes.owner_exists(&owner) {
                 return Err(Errno(3));
             }
+            // A sender naming its own process sends from its thread, as
+            // Linux master's `scm_replace_pid`.
+            let thread = c
+                .processes
+                .task_ref(if pid == c.process.pid { c.tid } else { pid });
             credentials = Some(Ucred {
                 pid: c.processes.task_ref(pid),
                 numbers: Some(Arc::new(c.processes.kept_pid(pid))),
                 attr: Some(c.processes.pid_attr(c.processes.task_ref(pid))),
+                thread,
+                thread_attr: Some(c.processes.pid_attr(thread)),
                 uid,
                 gid,
             });
@@ -2561,16 +2568,21 @@ fn receive_message_file(
     let credentials = socket
         .passes_credentials()
         .then(|| received.credentials.clone());
-    let pidfd = socket
-        .passes_pidfd()
-        .then(|| received.credentials.pidfd(c.processes));
+    let pidfds = [
+        socket
+            .passes_pidfd()
+            .then(|| received.credentials.pidfd(c.processes, false)),
+        socket
+            .passes_thread_pidfd()
+            .then(|| received.credentials.pidfd(c.processes, true)),
+    ];
     let security = socket.passes_security();
     let from = received.from.clone();
     let (used, cut) = deliver(
         c,
         &header,
         received,
-        (credentials, pidfd, security),
+        (credentials, pidfds, security),
         a[2] & MSG_CMSG_CLOEXEC != 0,
     );
     if cut {
@@ -2714,6 +2726,10 @@ fn receive_with(
     }
     Ok(received)
 }
+/// The pidfds a received message comes with, as `SCM_PIDFD` and
+/// `SCM_PIDFD_THREAD`: `None` where the socket passes none, and in each
+/// the pidfd, if the message carried a sender.
+type SenderPidfds = [Option<Option<Arc<crate::processes::PidFd>>>; 2];
 /// Writes the control messages of a received message, as Linux's
 /// `__scm_recv_common`: with no control buffer, only `MSG_CTRUNC` tells of
 /// them, and of `SO_PASSSEC`'s security context (`scm_has_secdata`), though
@@ -2721,18 +2737,15 @@ fn receive_with(
 /// `__sock_recv_timestamp` puts it before them, goes first, then
 /// `credentials`, when the socket passes
 /// them ([`put_control`]), then the descriptors ([`put_descriptors`]),
-/// then, when the socket passes pidfds, a pidfd of the sender process
-/// `pidfd`, if it has one ([`put_pidfd`]). Returns the control bytes used
+/// then, when the socket passes pidfds, a pidfd of the sender process,
+/// and when it passes thread pidfds, one of the sending thread: `pidfds`,
+/// each if it has one ([`put_pidfd`]). Returns the control bytes used
 /// and whether anything was lost (`MSG_CTRUNC`).
 fn deliver(
     c: &mut Context<'_>,
     header: &MessageHeader,
     received: Received,
-    (credentials, pidfd, security): (
-        Option<Ucred>,
-        Option<Option<Arc<crate::processes::PidFd>>>,
-        bool,
-    ),
+    (credentials, pidfds, security): (Option<Ucred>, SenderPidfds, bool),
     cloexec: bool,
 ) -> (u64, bool) {
     let passed = received.passed;
@@ -2741,7 +2754,7 @@ fn deliver(
             0,
             received.timestamp.is_some()
                 || credentials.is_some()
-                || pidfd.is_some()
+                || pidfds.iter().any(Option::is_some)
                 || security
                 || !passed.is_empty(),
         );
@@ -2766,13 +2779,16 @@ fn deliver(
     if !passed.is_empty() {
         cut |= put_descriptors(c, &mut room, passed, cloexec);
     }
-    if let Some(pidfd) = pidfd {
-        cut |= put_pidfd(c, &mut room, pidfd);
+    for (kind, pidfd) in [SCM_PIDFD, SCM_PIDFD_THREAD].into_iter().zip(pidfds) {
+        if let Some(pidfd) = pidfd {
+            cut |= put_pidfd(c, &mut room, kind, pidfd);
+        }
     }
     (header.control_len - room.1, cut)
 }
-/// Writes the `SCM_PIDFD` message of a message whose sender's pidfd is
-/// `pidfd`, as Linux's `scm_pidfd_recv`: none for a message that carried no
+/// Writes the `SCM_PIDFD` or `SCM_PIDFD_THREAD` message (`kind`) of a
+/// message whose sender's pidfd is `pidfd`, as Linux's `scm_pidfd_recv`:
+/// none for a message that carried no
 /// sender (one sent while neither end passed credentials). Only when the
 /// whole message fits is the close-on-exec pidfd installed; else nothing is,
 /// and the message is lost (`MSG_CTRUNC`). One that cannot be installed
@@ -2781,6 +2797,7 @@ fn deliver(
 fn put_pidfd(
     c: &mut Context<'_>,
     room: &mut (u64, u64),
+    kind: u32,
     pidfd: Option<Arc<crate::processes::PidFd>>,
 ) -> bool {
     let Some(pidfd) = pidfd else {
@@ -2793,7 +2810,7 @@ fn put_pidfd(
         Ok(fd) => fd as i32,
         Err(e) => -e.0,
     };
-    put_control(c, room, SCM_PIDFD, &number.to_le_bytes())
+    put_control(c, room, kind, &number.to_le_bytes())
 }
 /// Writes a `SOL_SOCKET` control message of `kind` holding `data` at the
 /// start of `room` (the address and length of what is left of the control
@@ -2920,8 +2937,12 @@ const SO_PEERCRED: u32 = 17;
 const SO_PASSPIDFD: u32 = 76;
 const SO_PEERPIDFD: u32 = 77;
 const SO_PASSRIGHTS: u32 = 83;
+const SO_PASSPIDFD_THREAD: u32 = 86;
+const SO_PEERPIDFD_THREAD: u32 = 87;
 /// The control message of a pidfd of a message's sender.
 const SCM_PIDFD: u32 = 4;
+/// The control message of a pidfd of the thread that sent a message.
+const SCM_PIDFD_THREAD: u32 = 5;
 const SO_RCVLOWAT: u32 = 18;
 const SO_SNDLOWAT: u32 = 19;
 const SO_RCVTIMEO: u32 = 20;
@@ -3154,10 +3175,11 @@ pub(crate) fn buffer_size(value: i32, forced: bool, least: i32) -> i32 {
 /// `setsockopt(fd, level, name, value, len)` on a socket pair, as Linux's
 /// `sk_setsockopt`: a socket pair has only `SOL_SOCKET` options
 /// (EOPNOTSUPP for another level), an `int` value of fewer than 4 bytes is
-/// EINVAL, and an unknown name, or one only read (`SO_PEERPIDFD`), is
-/// ENOPROTOOPT. `SO_PASSCRED` makes messages carry credentials
-/// ([`Ucred`]), `SO_PASSPIDFD` them and a pidfd of their sender
-/// ([`put_pidfd`]), `SO_PASSSEC` their sender's security context, which
+/// EINVAL, and an unknown name, or one only read (`SO_PEERPIDFD`,
+/// `SO_PEERPIDFD_THREAD`), is ENOPROTOOPT. `SO_PASSCRED` makes messages
+/// carry credentials ([`Ucred`]), `SO_PASSPIDFD` them and a pidfd of their
+/// sender ([`put_pidfd`]), `SO_PASSPIDFD_THREAD` them and a pidfd of the
+/// thread that sent them (Linux master since be3a5e06b9a1), `SO_PASSSEC` their sender's security context, which
 /// there is none of ([`deliver`]), `SO_PASSRIGHTS` 0 refuses descriptors
 /// (`EPERM` for a send that passes some), `SO_TIMESTAMP` and its kin, and
 /// `SO_TIMESTAMPING`, timestamps ([`Timestamps`]), `SO_RCVLOWAT` sets what a
@@ -3200,6 +3222,10 @@ fn set_option_on(
     }
     if name == SO_PASSPIDFD {
         socket.lock_sides()[socket.side].pass_pidfd = on;
+        return Ok(0);
+    }
+    if name == SO_PASSPIDFD_THREAD {
+        socket.lock_sides()[socket.side].pass_pidfd_thread = on;
         return Ok(0);
     }
     if name == SO_PASSSEC {
@@ -3465,17 +3491,22 @@ fn get_option_on(
         }
         SO_PASSCRED => int(socket.passes_credentials().into()),
         SO_PASSPIDFD => int(socket.lock_sides()[socket.side].pass_pidfd.into()),
+        SO_PASSPIDFD_THREAD => int(socket.lock_sides()[socket.side].pass_pidfd_thread.into()),
         // A new pidfd of the peer process, installed only once its number
         // and `*len` are written; none for a `len` too short for the number
         // (Linux master since fa827805a629; 7.0 cut it).
-        SO_PEERPIDFD => {
+        // And `SO_PEERPIDFD_THREAD` a new pidfd of the thread that
+        // connected, listened or made the pair (Linux master since
+        // e10899b2a098).
+        SO_PEERPIDFD | SO_PEERPIDFD_THREAD => {
             if len < 4 {
                 return Err(Errno::EINVAL);
             }
+            let thread = a[2] as u32 == SO_PEERPIDFD_THREAD;
             // A socket with no peer process: ENODATA.
             let pidfd = socket
                 .peer()
-                .and_then(|peer| peer.pidfd(c.processes))
+                .and_then(|peer| peer.pidfd(c.processes, thread))
                 .ok_or(Errno(61))?;
             let fd = c.files.reserve(c.group.nofile())?;
             pending = Some((fd, pidfd));
@@ -3691,6 +3722,14 @@ pub(crate) struct Ucred {
     /// when the credentials are taken: a pidfd made of them gives its exit
     /// even when it was reaped with none open. `None` for no process.
     attr: Option<Arc<crate::processes::PidAttr>>,
+    /// The thread that sent the write or recorded the peer, as Linux
+    /// master keeps its `struct pid` beside the process's (c48ae5bcfc5b,
+    /// 1592d8936131): the calling thread, or for credentials a sender gave,
+    /// the calling thread when they name its own process, else the process
+    /// they name. ID 0 for none.
+    thread: crate::processes::TaskRef,
+    /// What pidfs keeps of the thread, registered with the process's.
+    thread_attr: Option<Arc<crate::processes::PidAttr>>,
     uid: u32,
     gid: u32,
 }
@@ -3708,6 +3747,8 @@ impl Default for Ucred {
             pid: crate::processes::TaskRef::default(),
             numbers: None,
             attr: None,
+            thread: crate::processes::TaskRef::default(),
+            thread_attr: None,
             uid: crate::users::INVALID,
             gid: crate::users::INVALID,
         }
@@ -3726,15 +3767,21 @@ impl Ucred {
     }
     /// A close-on-exec pidfd of the process, reaped or not, as Linux's
     /// `pidfd_prepare` makes it with `PIDFD_STALE` for `SCM_PIDFD` and an
-    /// AF_UNIX socket's `SO_PEERPIDFD`; none for no process.
+    /// AF_UNIX socket's `SO_PEERPIDFD`, or with `thread`, of the thread
+    /// with `PIDFD_THREAD` too, for `SCM_PIDFD_THREAD` and
+    /// `SO_PEERPIDFD_THREAD`; none for no process.
     fn pidfd(
         &self,
         processes: &Arc<crate::processes::Processes>,
+        thread: bool,
     ) -> Option<Arc<crate::processes::PidFd>> {
-        let attr = Arc::clone(self.attr.as_ref()?);
-        Some(crate::processes::PidFd::kept(
-            processes, self.pid, attr, false,
-        ))
+        let (task, attr) = if thread {
+            (self.thread, &self.thread_attr)
+        } else {
+            (self.pid, &self.attr)
+        };
+        let attr = Arc::clone(attr.as_ref()?);
+        Some(crate::processes::PidFd::kept(processes, task, attr, thread))
     }
     /// The process as PID namespace `space` numbers it, reaped or not, as
     /// Linux's `pid_vnr` of its `struct pid`: 0 for one outside it, and for
@@ -3753,6 +3800,8 @@ impl Ucred {
 #[derive(Clone, Default)]
 pub(crate) struct Sender {
     pid: crate::processes::TaskRef,
+    /// The calling thread.
+    thread: crate::processes::TaskRef,
     /// The machine and the process's PID namespace; `None` for no process.
     origin: Option<(
         Arc<crate::processes::Processes>,
@@ -3767,6 +3816,7 @@ impl Sender {
     pub(crate) fn process(c: &Context<'_>) -> Self {
         Self {
             pid: c.processes.task_ref(c.process.pid),
+            thread: c.processes.task_ref(c.tid),
             origin: Some((Arc::clone(c.processes), c.pid_space())),
             uid: c.process.credentials.uid,
             gid: c.process.credentials.gid,
@@ -3790,6 +3840,11 @@ impl Sender {
                     .origin
                     .as_ref()
                     .map(|(processes, space)| processes.register(self.pid, Arc::clone(space))),
+                thread: self.thread,
+                thread_attr: self
+                    .origin
+                    .as_ref()
+                    .map(|(processes, space)| processes.register(self.thread, Arc::clone(space))),
                 uid: self.uid,
                 gid: self.gid,
             },
@@ -3893,9 +3948,16 @@ impl Pair {
     }
 }
 /// Whether a side takes credentials, as Linux's `unix_may_passcred`:
-/// `SO_PASSCRED` or `SO_PASSPIDFD`.
+/// `SO_PASSCRED`, `SO_PASSPIDFD` or `SO_PASSPIDFD_THREAD`.
 fn passes(side: &Side) -> bool {
-    side.pass_credentials || side.pass_pidfd
+    side.pass_credentials || side.pass_pidfd || side.pass_pidfd_thread
+}
+/// Whether a stream read that took data of credentials `read` stops before
+/// a write of `write`, as Linux's `unix_skb_scm_eq`: one of another process
+/// or IDs, and, on an end that passes thread pidfds (`threads`), one
+/// another thread wrote.
+fn other_writer(threads: bool, read: &Ucred, write: &Ucred) -> bool {
+    read != write || threads && read.thread != write.thread
 }
 /// Whether what the end on side `from` sends carries its sender's
 /// credentials, as Linux's `unix_maybe_add_creds`: either end passes them,
@@ -4045,6 +4107,11 @@ struct Side {
     /// `SO_PASSPIDFD`: what this end receives comes with a pidfd of its
     /// sender (`SCM_PIDFD`), and carries credentials as with `SO_PASSCRED`.
     pass_pidfd: bool,
+    /// `SO_PASSPIDFD_THREAD`: what this end receives comes with a pidfd of
+    /// the thread that sent it (`SCM_PIDFD_THREAD`), after any
+    /// `SCM_PIDFD`, and carries credentials as with `SO_PASSCRED`; a
+    /// stream read stops before data another thread wrote.
+    pass_pidfd_thread: bool,
     /// `SO_PASSSEC`: what this end receives would come with its sender's
     /// security context (`SCM_SECURITY`), which no security module gives
     /// here, as on a Linux whose module has none for AF_UNIX (AppArmor's
@@ -4502,6 +4569,10 @@ impl SocketPairEnd {
     fn passes_pidfd(&self) -> bool {
         self.lock_sides()[self.side].pass_pidfd
     }
+    /// `SO_PASSPIDFD_THREAD` on this end.
+    fn passes_thread_pidfd(&self) -> bool {
+        self.lock_sides()[self.side].pass_pidfd_thread
+    }
     /// `SO_PASSCRED` on this end.
     fn passes_credentials(&self) -> bool {
         self.lock_sides()[self.side].pass_credentials
@@ -4510,16 +4581,18 @@ impl SocketPairEnd {
     fn passes_security(&self) -> bool {
         self.lock_sides()[self.side].pass_security
     }
-    /// Takes `from`'s `SO_PASSCRED`, `SO_PASSPIDFD`, `SO_PASSSEC` and
-    /// `SO_PASSRIGHTS`, as Linux's `unix_stream_connect` gives the socket a
-    /// listener will accept the listener's `sk_scm_recv_flags`.
+    /// Takes `from`'s `SO_PASSCRED`, `SO_PASSPIDFD`, `SO_PASSPIDFD_THREAD`,
+    /// `SO_PASSSEC` and `SO_PASSRIGHTS`, as Linux's `unix_stream_connect`
+    /// gives the socket a listener will accept the listener's
+    /// `sk_scm_recv_flags`.
     pub(crate) fn take_passing(&self, from: &Self) {
-        let (credentials, pidfd, security, refuses_rights) = {
+        let (credentials, pidfd, thread_pidfd, security, refuses_rights) = {
             let sides = from.lock_sides();
             let side = &sides[from.side];
             (
                 side.pass_credentials,
                 side.pass_pidfd,
+                side.pass_pidfd_thread,
                 side.pass_security,
                 side.refuses_rights,
             )
@@ -4528,6 +4601,7 @@ impl SocketPairEnd {
         let side = &mut sides[self.side];
         side.pass_credentials = credentials;
         side.pass_pidfd = pidfd;
+        side.pass_pidfd_thread = thread_pidfd;
         side.pass_security = security;
         side.refuses_rights = refuses_rights;
     }
@@ -5182,6 +5256,7 @@ impl SocketPairEnd {
             return Ok(Received::default());
         }
         let glue = passes(own);
+        let threads = own.pass_pidfd_thread;
         // Past what the call read, the mark ends it.
         let mark = |write: &Write| write.piece != Piece::Data;
         if after.is_some() && own.writes.front().is_some_and(mark) {
@@ -5263,7 +5338,7 @@ impl SocketPairEnd {
             // Writes of other credentials are not read together, as
             // Linux's unix_skb_scm_eq.
             match &credentials {
-                Some(read) if glue && *read != front.credentials => {
+                Some(read) if glue && other_writer(threads, read, &front.credentials) => {
                     received.other_sender = true;
                     break;
                 }
@@ -5377,7 +5452,9 @@ impl SocketPairEnd {
                 continue;
             }
             match &credentials {
-                Some(read) if glue && *read != write.credentials => {
+                Some(read)
+                    if glue && other_writer(own.pass_pidfd_thread, read, &write.credentials) =>
+                {
                     received.other_sender = true;
                     break;
                 }

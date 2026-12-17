@@ -24492,6 +24492,132 @@ static int unix_pidfd_thread_case(void) {
     return 0;
 }
 
+#ifndef SO_PASSPIDFD_THREAD
+#define SO_PASSPIDFD_THREAD 86
+#endif
+#ifndef SO_PEERPIDFD_THREAD
+#define SO_PEERPIDFD_THREAD 87
+#endif
+#ifndef SCM_PIDFD_THREAD
+#define SCM_PIDFD_THREAD 5
+#endif
+/* unix-thread-pidfds: the ends a thread writes to, and the pipes it tells
+   on and waits on. */
+struct utp_ends { int plain, threads, dgram, told, gate; };
+/* unix-thread-pidfds: a thread writes "x" to two streams and sends "t"
+   with its process's credentials given, makes a socket pair, tells its ID
+   and one end of the pair, and waits until the pidfds of it are read. */
+static void *utp_writer(void *arg) {
+    struct utp_ends *e = arg;
+    int pair[2] = {-1, -1};
+    if (write(e->plain, "x", 1) != 1 || write(e->threads, "x", 1) != 1) return NULL;
+    send_credentials(e->dgram, "t", getpid(), getuid(), getgid(), CMSG_LEN(sizeof(struct ucred)));
+    if (socketpair(AF_UNIX, SOCK_STREAM, 0, pair)) return NULL;
+    int told[2] = {gettid(), pair[0]};
+    if (write(e->told, told, sizeof told) != sizeof told) return NULL;
+    char go;
+    if (read(e->gate, &go, 1) != 1) return NULL;
+    close(pair[0]);
+    close(pair[1]);
+    return NULL;
+}
+/* unix-thread-pidfds: what the pidfd `pidfd` names, by PIDFD_GET_INFO and
+   PIDFD_THREAD: this process, or the thread `thread`, as a process (which
+   it does not lead) or as a thread, or this thread as one. Closes it. */
+static void utp_show(int pidfd, pid_t thread) {
+    if (pidfd < 0) {
+        printf(",%d", pidfd);
+        return;
+    }
+    int is_thread = !!(fcntl(pidfd, F_GETFL) & O_EXCL);
+    long got = pi_get(pidfd, 80, 0);
+    uint32_t id = pi_u32(16);
+    close(pidfd);
+    if (got) printf(",info=%ld", got);
+    else if (id == (uint32_t)thread) printf(",%s", is_thread ? "thread" : "thread-as-process");
+    else if (id == (uint32_t)getpid()) printf(",%s", is_thread ? "self-thread" : "process");
+    else printf(",other");
+}
+/* unix-thread-pidfds: one recvmsg of at most 7 bytes, without waiting: the
+   data, msg_flags and each control message's type, with what a pidfd in it
+   names. */
+static void utp_receive(const char *name, int fd, pid_t thread) {
+    char data[8] = {0};
+    union { struct cmsghdr align; char bytes[128]; } control;
+    struct iovec iov = {data, sizeof data - 1};
+    struct msghdr m = {.msg_iov = &iov, .msg_iovlen = 1, .msg_control = control.bytes,
+                       .msg_controllen = sizeof control.bytes};
+    long got = pi_e(recvmsg(fd, &m, MSG_DONTWAIT));
+    printf("%s: got=%ld", name, got);
+    if (got >= 0) {
+        printf(" data=%s flags=%#x", data, (unsigned)m.msg_flags);
+        for (struct cmsghdr *c = CMSG_FIRSTHDR(&m); c; c = CMSG_NXTHDR(&m, c)) {
+            printf(" type=%d", c->cmsg_type);
+            if ((c->cmsg_type == SCM_PIDFD || c->cmsg_type == SCM_PIDFD_THREAD) &&
+                c->cmsg_len >= CMSG_LEN(sizeof(int))) {
+                int pidfd;
+                memcpy(&pidfd, CMSG_DATA(c), sizeof pidfd);
+                utp_show(pidfd, thread);
+            }
+        }
+    }
+    printf("\n");
+}
+/* unix-thread-pidfds: getsockopt of a pidfd option `name` on `fd` with a
+   length of `len`: the error, or what the pidfd names. */
+static void utp_peer(const char *label, int fd, int name, socklen_t len, pid_t thread) {
+    int pidfd = -1;
+    long r = pi_e(getsockopt(fd, SOL_SOCKET, name, &pidfd, &len));
+    printf("%s: %ld", label, r);
+    if (r == 0) utp_show(pidfd, thread);
+    printf("\n");
+}
+/* SO_PASSPIDFD_THREAD, SCM_PIDFD_THREAD and SO_PEERPIDFD_THREAD (Linux
+   master since be3a5e06b9a1 and e10899b2a098): AF_UNIX keeps the thread
+   that wrote or made a pair beside its process. A thread and then this one
+   write to streams: with SO_PASSPIDFD alone they are one writer, read
+   together; with SO_PASSPIDFD_THREAD too each write is read alone, with a
+   pidfd of its thread after its process's. A datagram whose credentials
+   the thread gave as its process's names the thread. */
+static int unix_thread_pidfds_case(void) {
+    int on = 1, plain[2], threads[2], dgram[2], told[2], gate[2];
+    if (socketpair(AF_UNIX, SOCK_STREAM, 0, plain) || socketpair(AF_UNIX, SOCK_STREAM, 0, threads) ||
+        socketpair(AF_UNIX, SOCK_DGRAM, 0, dgram) || pipe(told) || pipe(gate))
+        return 190;
+    int value = -1;
+    socklen_t len = sizeof value;
+    long set = pi_e(setsockopt(threads[1], SOL_SOCKET, SO_PASSPIDFD_THREAD, &on, sizeof on));
+    long got = pi_e(getsockopt(threads[1], SOL_SOCKET, SO_PASSPIDFD_THREAD, &value, &len));
+    long peer = pi_e(setsockopt(threads[1], SOL_SOCKET, SO_PEERPIDFD_THREAD, &on, sizeof on));
+    printf("set=%ld get=%ld,%d set-peer=%ld\n", set, got, value, peer);
+    if (setsockopt(plain[1], SOL_SOCKET, SO_PASSPIDFD, &on, sizeof on) ||
+        setsockopt(threads[1], SOL_SOCKET, SO_PASSPIDFD, &on, sizeof on) ||
+        setsockopt(dgram[1], SOL_SOCKET, SO_PASSCRED, &on, sizeof on))
+        return 191;
+    setsockopt(dgram[1], SOL_SOCKET, SO_PASSPIDFD_THREAD, &on, sizeof on);
+    struct utp_ends ends = {plain[0], threads[0], dgram[0], told[1], gate[0]};
+    pthread_t writer;
+    if (pthread_create(&writer, NULL, utp_writer, &ends)) return 192;
+    int heard[2];
+    if (read(told[0], heard, sizeof heard) != sizeof heard) return 193;
+    pid_t thread = heard[0];
+    if (write(plain[0], "y", 1) != 1 || write(threads[0], "y", 1) != 1) return 194;
+    utp_receive("plain", plain[1], thread);
+    utp_receive("threads", threads[1], thread);
+    utp_receive("threads", threads[1], thread);
+    utp_receive("dgram", dgram[1], thread);
+    utp_peer("peer", heard[1], SO_PEERPIDFD, sizeof(int), thread);
+    utp_peer("peer-thread", heard[1], SO_PEERPIDFD_THREAD, sizeof(int), thread);
+    utp_peer("peer-thread-short", heard[1], SO_PEERPIDFD_THREAD, 3, thread);
+    if (write(gate[1], "", 1) != 1) return 195;
+    pthread_join(writer, NULL);
+    int open[] = {plain[0], plain[1], threads[0], threads[1], dgram[0], dgram[1],
+                  told[0], told[1], gate[0], gate[1]};
+    for (int i = 0; i < 10; i++) close(open[i]);
+    fflush(stdout);
+    return 0;
+}
+
 /* What is sent to a connection its listener has not accepted yet carries
    the sender's credentials though neither end passes them: the receiver has
    no socket yet to ask for them. A child sends and is reaped, this process
@@ -51293,6 +51419,7 @@ int main(int argc, char **argv) {
     if (!strcmp(mode, "unix-embryo-credentials")) return unix_embryo_credentials_case();
     if (!strcmp(mode, "unix-pidfd-reaped")) return unix_pidfd_reaped_case();
     if (!strcmp(mode, "unix-pidfd-thread")) return unix_pidfd_thread_case();
+    if (!strcmp(mode, "unix-thread-pidfds")) return unix_thread_pidfds_case();
     if (!strcmp(mode, "pid-namespace-kept")) return pid_namespace_kept_case();
     if (!strcmp(mode, "unix-pid-namespace")) return unix_pid_namespace_case();
     if (!strcmp(mode, "unix-peercred")) {

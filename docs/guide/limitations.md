@@ -1643,11 +1643,7 @@ still follow 7.0 and are moving to master
     there even for a directory with `O_DIRECTORY`, where Linux 6.10 and
     later let one with `CAP_SYS_ADMIN` over the mount in. A namespace file
     has no nsfs handle (`EOPNOTSUPP`, where Linux 6.18 gives one of type
-    `FILEID_NSFS`), so nothing decodes on nsfs (`ESTALE`). A pidfs handle
-    of a thread that does not lead its process gives `ESTALE` when only an
-    AF_UNIX socket's credentials named it (its peer's, or a write's that
-    passes them): Linux master takes the calling thread's `struct pid`
-    there as well as its process's, and the emulator only the process's.
+    `FILEID_NSFS`), so nothing decodes on nsfs (`ESTALE`).
   - A process the first process makes with `CLONE_PARENT` has its parent
     outside the emulator (`getppid` gives 0), and is gone as it exits; on
     Linux that parent gets the signal of its exit and waits for it.

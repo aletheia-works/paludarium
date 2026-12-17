@@ -1221,6 +1221,144 @@ mod process {
         }
         other.finish_thread(&mut ot, &m);
     }
+    /// `PIDFD_GET_INFO`'s task ID of the pidfd `fd`.
+    fn pidfd_task(k: &mut Kernel, t: &mut Thread, m: &AddressSpace, fd: u64) -> u32 {
+        const GET_INFO: u64 = 3 << 30 | 80 << 16 | 0xff << 8 | 11;
+        m.write(GuestAddr(DATA + 0x700), &[0; 80]).unwrap();
+        assert_eq!(
+            syscall(k, t, m, 16, [fd, GET_INFO, DATA + 0x700, 0, 0, 0]),
+            0
+        );
+        let mut id = [0; 4];
+        m.read(GuestAddr(DATA + 0x710), &mut id).unwrap();
+        u32::from_le_bytes(id)
+    }
+    /// One `recvmsg` of at most 16 bytes on `fd`: the bytes and the
+    /// control messages' (type, first word).
+    fn received_with(
+        k: &mut Kernel,
+        t: &mut Thread,
+        m: &AddressSpace,
+        fd: u64,
+    ) -> (Vec<u8>, Vec<(u32, u32)>) {
+        let words = [0, 0, DATA + 0x480, 1, DATA + 0x600, 64, 0];
+        m.write(
+            GuestAddr(DATA + 0x400),
+            &words.map(u64::to_le_bytes).concat(),
+        )
+        .unwrap();
+        m.write(
+            GuestAddr(DATA + 0x480),
+            &[DATA + 0x500, 16].map(u64::to_le_bytes).concat(),
+        )
+        .unwrap();
+        let count = syscall(k, t, m, 47, [fd, DATA + 0x400, 0, 0, 0, 0]);
+        assert!(count <= 16, "{:#x}", count);
+        let mut bytes = vec![0; count as usize];
+        m.read(GuestAddr(DATA + 0x500), &mut bytes).unwrap();
+        let used = m.read_u64(GuestAddr(DATA + 0x428)).unwrap() as usize;
+        let mut control = vec![0; used];
+        m.read(GuestAddr(DATA + 0x600), &mut control).unwrap();
+        let mut messages = Vec::new();
+        let mut at = 0;
+        while at + 20 <= used {
+            let len = u64::from_le_bytes(control[at..at + 8].try_into().unwrap()) as usize;
+            let word = |i: usize| u32::from_le_bytes(control[i..i + 4].try_into().unwrap());
+            messages.push((word(at + 12), word(at + 16)));
+            at += len.next_multiple_of(8);
+        }
+        (bytes, messages)
+    }
+    /// An AF_UNIX socket keeps the thread that wrote or made the pair, as
+    /// Linux master does beside the process: `SO_PASSPIDFD_THREAD` gives a
+    /// pidfd of the writing thread after `SO_PASSPIDFD`'s of its process,
+    /// and a stream read stops where another thread wrote only then;
+    /// `SO_PEERPIDFD_THREAD` gives the thread that made the pair.
+    #[test]
+    fn af_unix_credentials_name_the_thread_that_wrote_or_made_the_pair() {
+        // CLONE_VM | FS | FILES | SIGHAND | THREAD.
+        const THREAD: u64 = 0x10f00;
+        let (mut k, mut t, m) = setup();
+        assert!(syscall(&mut k, &mut t, &m, 56, [THREAD, 0, 0, 0, 0, 0]) < 1 << 22);
+        let (mut other, mut ot) = k.take_child().unwrap();
+        let pair = |k: &mut Kernel, t: &mut Thread| {
+            assert_eq!(syscall(k, t, &m, 53, [1, 1, 0, DATA + 0x300, 0, 0]), 0);
+            let mut raw = [0; 8];
+            m.read(GuestAddr(DATA + 0x300), &mut raw).unwrap();
+            let fd = |i: usize| u64::from(u32::from_le_bytes(raw[i..i + 4].try_into().unwrap()));
+            (fd(0), fd(4))
+        };
+        let set = |k: &mut Kernel, t: &mut Thread, fd: u64, name: u64| {
+            m.write(GuestAddr(DATA + 0x320), &1u32.to_le_bytes())
+                .unwrap();
+            assert_eq!(syscall(k, t, &m, 54, [fd, 1, name, DATA + 0x320, 4, 0]), 0);
+        };
+        m.write(GuestAddr(DATA + 0x340), b"xy").unwrap();
+        let write = |k: &mut Kernel, t: &mut Thread, fd: u64, at: u64| {
+            assert_eq!(syscall(k, t, &m, 1, [fd, DATA + 0x340 + at, 1, 0, 0, 0]), 1);
+        };
+        // SO_PASSPIDFD alone: both threads are one writer.
+        let (a, b) = pair(&mut k, &mut t);
+        set(&mut k, &mut t, b, 76);
+        write(&mut other, &mut ot, a, 0);
+        write(&mut k, &mut t, a, 1);
+        let (bytes, messages) = received_with(&mut k, &mut t, &m, b);
+        assert_eq!(bytes, b"xy");
+        assert_eq!(messages.iter().map(|m| m.0).collect::<Vec<_>>(), [4]);
+        let pidfd = u64::from(messages[0].1);
+        assert_eq!(pidfd_task(&mut k, &mut t, &m, pidfd), t.tid);
+        assert_eq!(syscall(&mut k, &mut t, &m, 3, [pidfd, 0, 0, 0, 0, 0]), 0);
+        // With SO_PASSPIDFD_THREAD too, each thread's write is read alone,
+        // with its process's pidfd, then its own.
+        set(&mut k, &mut t, b, 86);
+        m.write(GuestAddr(DATA + 0x320), &[0; 8]).unwrap();
+        m.write(GuestAddr(DATA + 0x328), &8u32.to_le_bytes())
+            .unwrap();
+        assert_eq!(
+            syscall(
+                &mut k,
+                &mut t,
+                &m,
+                55,
+                [b, 1, 86, DATA + 0x320, DATA + 0x328, 0]
+            ),
+            0
+        );
+        assert_eq!(m.read_u64(GuestAddr(DATA + 0x320)).unwrap(), 1);
+        write(&mut other, &mut ot, a, 0);
+        write(&mut k, &mut t, a, 1);
+        for (expected, writer) in [(b"x", ot.tid), (b"y", t.tid)] {
+            let (bytes, messages) = received_with(&mut k, &mut t, &m, b);
+            assert_eq!(bytes, expected);
+            assert_eq!(messages.iter().map(|m| m.0).collect::<Vec<_>>(), [4, 5]);
+            let fds = [messages[0].1, messages[1].1].map(u64::from);
+            assert_eq!(pidfd_task(&mut k, &mut t, &m, fds[0]), t.tid);
+            assert_eq!(pidfd_task(&mut k, &mut t, &m, fds[1]), writer);
+            for fd in fds {
+                assert_eq!(syscall(&mut k, &mut t, &m, 3, [fd, 0, 0, 0, 0, 0]), 0);
+            }
+        }
+        // SO_PEERPIDFD names the process that made a pair,
+        // SO_PEERPIDFD_THREAD the thread.
+        let (c, _) = pair(&mut other, &mut ot);
+        for (name, task) in [(77, t.tid), (87, ot.tid)] {
+            m.write(GuestAddr(DATA + 0x328), &4u32.to_le_bytes())
+                .unwrap();
+            let got = syscall(
+                &mut k,
+                &mut t,
+                &m,
+                55,
+                [c, 1, name, DATA + 0x320, DATA + 0x328, 0],
+            );
+            assert_eq!(got, 0);
+            let mut raw = [0; 4];
+            m.read(GuestAddr(DATA + 0x320), &mut raw).unwrap();
+            let pidfd = u64::from(u32::from_le_bytes(raw));
+            assert_eq!(pidfd_task(&mut k, &mut t, &m, pidfd), task);
+        }
+        other.finish_thread(&mut ot, &m);
+    }
     #[test]
     fn clone3_with_clone_newtime_keeps_the_exit_signal() {
         // CLONE_NEWTIME (0x80) is a bit of the exit signal in clone's

@@ -518,9 +518,17 @@ static void loss_error(int fd) {
     getsockopt(fd, SOL_SOCKET, SO_ERROR, &error, &len);
     loss_say("  error=%d\n", error);
 }
+/* poll() does not lock the socket: one that comes while a reset is taken can
+   see its error and not yet the state after it. What it says once the
+   socket's lock was had (tcp_info) is settled; a step where that is
+   something else is done again. */
 static void loss_poll(int fd, int events) {
-    struct pollfd p = {fd, events, 0};
+    struct pollfd p = {fd, events, 0}, settled = p;
     int r = poll(&p, 1, LOSS_WATCHDOG);
+    if (r > 0) {
+        loss_word(fd, TOTAL);
+        loss_again |= poll(&settled, 1, 0) != r || settled.revents != p.revents;
+    }
     loss_say("  poll=%d %x\n", r, r > 0 ? p.revents : 0);
 }
 /* An address of the loopback no connection has been to. Linux keeps, per

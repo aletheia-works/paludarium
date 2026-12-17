@@ -1902,8 +1902,9 @@ still follow 7.0 and are moving to master
   Linux master (0ae44a20835e), a propagation type that `mount` gives and a
   peer group that `MOVE_MOUNT_SET_GROUP` gives are changes it tells of. Some
   of the CI runners' 7.0 kernels have that change too (7.0.0-1021-aws), and
-  others tell only of a type `mount_setattr` gives (7.0.0-1018-aws), so unit
-  tests cover them, not the differential tests.
+  others tell only of a type `mount_setattr` gives (7.0.0-1018-aws). A
+  differential test compares them on the latest kernel, and may match on the
+  runners' kernels too ([The latest kernel](../design/quality#the-latest-kernel)).
 - **`close_range`, where Linux 7.0 differs**: the CI runners' Linux 7.0
   gives `EINVAL` for `CLOSE_RANGE_EXCEPT` and `CLOSE_RANGE_CLOEXEC_ONLY`, which
   Linux master has (6939539684ce, 06074fbbf092). Unit tests cover them, not

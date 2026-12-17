@@ -4,8 +4,8 @@
 
    mount-poll: the changes every Linux 7.0 tells of too.
    mount-poll-types: a propagation type or a peer group given by mount(2)
-   and MOVE_MOUNT_SET_GROUP, which Linux tells of since 0ae44a20835e. No case
-   runs it while only some of the CI runners' kernels have that change.
+   and MOVE_MOUNT_SET_GROUP, which Linux tells of since 0ae44a20835e, as only
+   some of the CI runners' 7.0 kernels do: its case is marked latest.
 
    Runs as root, in a mount namespace of its own. */
 #define _GNU_SOURCE

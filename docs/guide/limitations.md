@@ -1079,8 +1079,10 @@ still follow 7.0 and are moving to master
   master from equality with a register it knows is 0; where the two
   decide differently it refuses, so neither tells here. A read of the
   stack is known where Linux knows it (zeros stored, a scalar spilled
-  read from its start, an atomic's old value), but not one of zeros and
-  a spill of 0 together, which master knows as 0 and Linux 7.0 does not.
+  read from its start, an atomic's old value). A read of bytes of 0 and
+  of a spill of 0 together, or of a spill of 0 at an offset it does not
+  know, is 0 as in master; Linux 7.0 does not know it, so unit tests and
+  `bpf_prog_zero_spills` check it.
   A store at a variable offset over a spill makes the whole slot bytes
   it does not know, as master and the test machines' Linux (Ubuntu's 7.0,
   which has master's fix) do, where the v7.0 tag leaves the spill's

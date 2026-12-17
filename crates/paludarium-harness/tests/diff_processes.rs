@@ -658,6 +658,9 @@ mod linux {
         bpf_prog_udp => ("bpf-prog-udp", "bpf-prog", root),
         // Its maps need CAP_BPF.
         bpf_prog_verify => ("bpf-prog-verify", "bpf-prog", root),
+        // It needs CAP_BPF. Master knows a read of the stack is 0 where its
+        // bytes are of a spill of 0 (69fdbe63e169), which 7.0 does not.
+        bpf_prog_zero_spills => ("bpf-prog-zero-spills", "bpf-prog", root, latest),
         // Its maps need CAP_BPF.
         bpf_queue => ("bpf-queue", "bpf", root),
         clone_high_bits => ("clone-high-bits", "process"),

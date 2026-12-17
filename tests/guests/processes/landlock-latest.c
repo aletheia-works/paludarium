@@ -765,6 +765,13 @@ static long tree(const char *path, unsigned flags) {
     return 0;
 }
 
+static int fresh_context(void) {
+    int context = syscall(SYS_fsopen, "tmpfs", 1);
+    need(context, "fsopen");
+    need(syscall(SYS_fsconfig, context, 6, 0, 0, 0), "fsconfig");
+    return context;
+}
+
 static void namespace_trees(void) {
     leave(3, NAMESPACE_USE, EVERY_KIND & ~CLONE_NEWNS);
     show("open_tree", tree(".", 0));
@@ -773,17 +780,22 @@ static void namespace_trees(void) {
     show("a namespace", tree(".", 2));
     show("of none", tree("none", 2));
     show("of a file", tree("file", 2));
-    int context = syscall(SYS_fsopen, "tmpfs", 1);
-    need(context, "fsopen");
-    need(syscall(SYS_fsconfig, context, 6, 0, 0, 0), "fsconfig");
+    int context = fresh_context();
     show("fsmount", result(syscall(SYS_fsmount, context, 0, 0)));
     show("again", result(syscall(SYS_fsmount, context, 0, 0)));
+    // FSMOUNT_NAMESPACE asks for the namespace after the mount is made, so the
+    // context is used up all the same.
+    context = fresh_context();
+    show("fsmount a namespace", result(syscall(SYS_fsmount, context, 2, 0)));
+    show("again", result(syscall(SYS_fsmount, context, 2, 0)));
 }
 
-static void limit_uts(const char *most) {
-    int fd = open("/proc/sys/user/max_uts_namespaces", O_WRONLY);
-    need(fd, "max_uts_namespaces");
-    need(write(fd, most, strlen(most)), "max_uts_namespaces");
+static void limit(const char *name, const char *most) {
+    char path[60];
+    snprintf(path, sizeof path, "/proc/sys/user/max_%s_namespaces", name);
+    int fd = open(path, O_WRONLY);
+    need(fd, path);
+    need(write(fd, most, strlen(most)), path);
     close(fd);
 }
 
@@ -791,12 +803,23 @@ static void limit_uts(const char *most) {
 static void namespace_limits(void) {
     int none = ruleset((struct attributes){.permissions = NAMESPACE_USE});
     need(unshare(CLONE_NEWUSER), "unshare");
-    limit_uts("1");
+    limit("uts", "1");
     enforce(none);
     for (int i = 0; i < 3; i++)
         show("one left", result(unshare(CLONE_NEWUTS)));
-    limit_uts("0");
+    limit("uts", "0");
     show("none left", result(unshare(CLONE_NEWUTS)));
+}
+
+// fsmount's namespace too: the limit before the domain.
+static void namespace_fsmount_limit(void) {
+    int none = ruleset((struct attributes){.permissions = NAMESPACE_USE});
+    int context = fresh_context();
+    need(unshare(CLONE_NEWUSER), "unshare");
+    limit("mnt", "0");
+    enforce(none);
+    show("fsmount, none left", result(syscall(SYS_fsmount, context, 2, 0)));
+    show("again", result(syscall(SYS_fsmount, context, 2, 0)));
 }
 
 // It is asked of the capability a kind needs too.
@@ -830,6 +853,7 @@ static void namespace_rows(void) {
     row("calls with several, uts left", namespace_calls);
     row("mounts with no mnt left", namespace_trees);
     row("limits", namespace_limits);
+    row("fsmount's limit", namespace_fsmount_limit);
     row("without CAP_SYS_ADMIN", namespace_capability);
     row("rules", namespace_rules);
 }

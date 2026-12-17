@@ -3716,7 +3716,11 @@ kernel.
   `CAP_SYS_ADMIN` in the caller's user namespace instead (`EPERM`) and gives
   a descriptor of a new mount namespace, as `open_tree`'s
   `OPEN_TREE_NAMESPACE` does: its root is the new mount, locked with its
-  flags when another user namespace owns the caller's mount namespace. A proc file system made so shows
+  flags when another user namespace owns the caller's mount namespace. The
+  namespace is asked for only once the mount is made, so a refusal leaves
+  the context used (`EBUSY` from then on): the limit of mount namespaces of
+  the caller's user namespace first (`ENOSPC`), then a Landlock domain that
+  leaves no `CLONE_NEWNS` (`EPERM`). A proc file system made so shows
   the PID namespace of the process that made it, and its descriptor keeps
   the detached mount until its last close (`dissolve_on_fput`). `fspick` gives a context of a mount's superblock (at the
   mount's root, `EINVAL`), whose `FSCONFIG_CMD_RECONFIGURE` changes the

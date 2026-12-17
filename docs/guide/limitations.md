@@ -1926,22 +1926,22 @@ still follow 7.0 and are moving to master
   directory under it. For the same reason `move_mount` with
   `MOVE_MOUNT_BENEATH` beneath one gives `EOPNOTSUPP`, and so does one
   beneath the namespace's root on the mount below it (from start-up, or
-  after `pivot_root`) of a source not in the root's tree, as that mount
-  here takes no mounts, where Linux master (ccfac16e0be5) mounts the
-  source on it. Beneath the mount on an
-  empty namespace's nullfs it works, as on Linux. After `pivot_root` the old root can go, but a
-  `--mount` under it still stays, and a new root that is a `--mount` shows
-  its files at its old place under `put_old` too, where Linux shows
-  the directory it covered. The generated `/proc` and `/dev` stay at the
-  root's `/proc` and `/dev` after `pivot_root`, where Linux's go to
-  `put_old` with the old root, and at `/proc` and `/dev` in a namespace
-  from `open_tree`'s `OPEN_TREE_NAMESPACE`, where Linux has them only
-  where the copy has their mounts, and in an empty namespace
-  (`UNSHARE_EMPTY_MNTNS`, `CLONE_EMPTY_MNTNS`), where Linux has none,
-  though a listing of its root shows neither. `umount2` of either gives `EINVAL`,
-  where Linux unmounts it. A move or a `pivot_root` takes the roots
-  and working directories along, but an open descriptor keeps the path it
-  was opened at for what it does by path (`fchdir`, a lookup from it).
+  after `pivot_root`) of a source not in the root's tree, as that mount here
+  takes no mounts, where Linux master (ccfac16e0be5) mounts the source on
+  it. Beneath the mount on an empty namespace's nullfs it works, as on
+  Linux. After `pivot_root` the old root can go, but a `--mount` under it
+  still stays, and a new root that is a `--mount` shows its files at its old
+  place under `put_old` too, where Linux shows the directory it covered. The
+  generated `/proc` and `/dev` stay at the root's `/proc` and `/dev` after
+  `pivot_root`, where Linux's go to `put_old` with the old root, and at
+  `/proc` and `/dev` in a namespace from `open_tree`'s
+  `OPEN_TREE_NAMESPACE`, where Linux has them only where the copy has their
+  mounts, and in an empty namespace (`UNSHARE_EMPTY_MNTNS`,
+  `CLONE_EMPTY_MNTNS`), where Linux has none, though a listing of its root
+  shows neither. `umount2` of either gives `EINVAL`, where Linux unmounts
+  it. A move or a `pivot_root` takes the roots and working directories
+  along, but an open descriptor keeps the path it was opened at for what it
+  does by path (`fchdir`, a lookup from it).
   Mounts are kept by their mount
   points' paths: `rmdir` of a directory that is a mount point in another
   namespace leaves that mount there, where Linux detaches it. A detached

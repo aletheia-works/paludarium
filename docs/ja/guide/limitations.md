@@ -1500,9 +1500,9 @@ paludarium は、まだ若いプロジェクトです。次のことは、今は
   ものになります。
 - **`mountinfo` と `mounts` のポーリングの、Linux 7.0 と違うところ**：Linux master と同じく
   （0ae44a20835e）、`mount` で変えた伝播の種類と、`MOVE_MOUNT_SET_GROUP` で変えたピア
-  グループも、変化として知らせます。CI のランナーの Linux 7.0 が知らせる伝播の変化は、
-  `mount_setattr` によるものだけです。差分テストは、最新のカーネルでだけこれを比べます
-  （[最新のカーネル](../design/quality#the-latest-kernel)）。
+  グループも、変化として知らせます。CI のランナーの Linux 7.0 には、この変更が入ったもの
+  （7.0.0-1021-aws）と、`mount_setattr` による伝播の変化だけを知らせるもの（7.0.0-1018-aws）が
+  あります。そのため、差分テストではなく単体テストで確かめています。
 - **`close_range` の、Linux 7.0 と違うところ**：CI の Linux 7.0 は、Linux master にある
   `CLOSE_RANGE_EXCEPT` と `CLOSE_RANGE_CLOEXEC_ONLY`（6939539684ce、06074fbbf092）を
   `EINVAL` にします。差分テストではなく単体テストで確かめています。

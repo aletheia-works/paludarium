@@ -788,11 +788,12 @@ mod linux {
         // Makes network namespaces, and its checks depend on CAP_SYS_ADMIN.
         mapped_source => ("mapped-source", "mapped-source", root),
         // Mounts in a mount namespace of its own, which needs CAP_SYS_ADMIN.
-        mount_poll => ("mount-poll", "mount-poll", root),
-        // Mounts as mount-poll does. Master tells a poll of the mounts of a
+        // The guest's mount-poll-types is no case yet: master tells a poll of a
         // propagation type or a peer group given by mount(2) or move_mount(2)
-        // (0ae44a20835e).
-        mount_poll_types => ("mount-poll-types", "mount-poll", root, latest),
+        // too (0ae44a20835e), and so do only some of the runners' kernels
+        // (7.0.0-1021-aws, not 7.0.0-1018-aws). Once all of them do, it is an
+        // ordinary case.
+        mount_poll => ("mount-poll", "mount-poll", root),
         // Makes IPC and network namespaces of its own, for the namespace's default limits, and
         // becomes an unprivileged user.
         mqueue_accounts => ("mqueue-accounts", "mqueue", root),

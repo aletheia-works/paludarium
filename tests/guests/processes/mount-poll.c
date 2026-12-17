@@ -2,9 +2,10 @@
    POLLPRI once after the mounts of the namespace the file was opened in
    changed, for each open file apart.
 
-   mount-poll: the changes Linux 7.0 tells of too.
+   mount-poll: the changes every Linux 7.0 tells of too.
    mount-poll-types: a propagation type or a peer group given by mount(2)
-   and MOVE_MOUNT_SET_GROUP, which Linux tells of since 0ae44a20835e.
+   and MOVE_MOUNT_SET_GROUP, which Linux tells of since 0ae44a20835e. No case
+   runs it while only some of the CI runners' kernels have that change.
 
    Runs as root, in a mount namespace of its own. */
 #define _GNU_SOURCE
@@ -322,7 +323,7 @@ static int changes(void) {
     return 0;
 }
 
-/* Only rows that need master: the case is for its kernel alone. */
+/* Only rows that need that change. */
 static int types(void) {
     start();
     if (mount("t", at("a"), "tmpfs", 0, NULL) || mkdir(at("a/in"), 0755) || mount("t", at("a/in"), "tmpfs", 0, NULL) ||

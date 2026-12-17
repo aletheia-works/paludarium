@@ -1004,28 +1004,7 @@ impl MountTable {
     #[must_use]
     pub fn emptied(&self, locked: bool) -> Arc<Self> {
         let numbers = &self.numbers;
-        let fs = MemFs::new();
-        let _ = fs.set_mode(b"/", 0o555);
-        // `S_IMMUTABLE | S_NOATIME`, as `FS_IMMUTABLE_FL` and `FS_NOATIME_FL`.
-        let _ = fs.with_attributes(b"/", true, &mut |flags| *flags |= 0x10 | 0x80);
-        let usage = fs.usage();
-        let sb = Arc::new(Superblock {
-            memory: Arc::new(fs.shared()),
-            kind: "nullfs",
-            fs: Arc::new(fs),
-            minor: Numbers::take(&numbers.minors, 1),
-            numbers: Arc::clone(numbers),
-            usage,
-            settings: Mutex::new(Settings {
-                blocks: 0,
-                inodes: 0,
-                common_options: String::new(),
-                super_options: String::new(),
-                parsed: Arc::new(()),
-                show: None,
-            }),
-            owner: None,
-        });
+        let sb = nullfs(numbers);
         let id = Numbers::take(&numbers.ids, 21);
         let root = Entry {
             token: Token::new(
@@ -1294,6 +1273,32 @@ fn joined(at: &[u8], rest: &[u8]) -> Vec<u8> {
     } else {
         [at, rest].concat()
     }
+}
+/// A new nullfs: an empty directory that nothing changes (`EPERM`) and
+/// whose reads leave no access time.
+fn nullfs(numbers: &Arc<Numbers>) -> Arc<Superblock> {
+    let fs = MemFs::new();
+    let _ = fs.set_mode(b"/", 0o555);
+    // `S_IMMUTABLE | S_NOATIME`, as `FS_IMMUTABLE_FL` and `FS_NOATIME_FL`.
+    let _ = fs.with_attributes(b"/", true, &mut |flags| *flags |= 0x10 | 0x80);
+    let usage = fs.usage();
+    Arc::new(Superblock {
+        memory: Arc::new(fs.shared()),
+        kind: "nullfs",
+        fs: Arc::new(fs),
+        minor: Numbers::take(&numbers.minors, 1),
+        numbers: Arc::clone(numbers),
+        usage,
+        settings: Mutex::new(Settings {
+            blocks: 0,
+            inodes: 0,
+            common_options: String::new(),
+            super_options: String::new(),
+            parsed: Arc::new(()),
+            show: None,
+        }),
+        owner: None,
+    })
 }
 /// Whether `point` is in a detached tree ([`NamespacedFs::clone_tree`]),
 /// whose names start with a 0 that no path a program gives can hold.
@@ -2861,6 +2866,90 @@ impl NamespacedFs {
         })?;
         self.table.tell(&told);
         Ok(placed)
+    }
+    /// `umount2` of the root of a namespace that sits on a nullfs, as one
+    /// [`Self::new_namespace`] made does: the root and every mount on it
+    /// leave the namespace, each made private and taken off the mount it
+    /// was on (`umount_mnt`), and the nullfs below, uncovered, is the root
+    /// that a process entering the namespace finds. The root, and each
+    /// other one that a path of `paths` is on, stays as a tree of its own
+    /// that no list shows, as [`Self::clone_tree`]'s does, kept while it is
+    /// held; the rest go. Without `detach` a root in use or with others on
+    /// it is `EBUSY`; a namespace on no nullfs is `EINVAL`. `paths` are
+    /// each process's root and working directory, from the machine's root;
+    /// this gives where they are now, and pins that keep the mounts they
+    /// are on while they move.
+    pub fn detach_root(
+        &self,
+        detach: bool,
+        paths: &[Vec<u8>],
+    ) -> Result<(Vec<Vec<u8>>, Vec<MountPin>), Errno> {
+        let numbers = Arc::clone(&self.table.numbers);
+        let (placed, pins, left, told) = self.table.update(|entries| {
+            let below = entries.iter().position(|e| e.hidden).ok_or(Errno::EINVAL)?;
+            let i = Self::root_index(entries);
+            if entries[i].hidden || entries[i].parent != entries[below].id() {
+                return Err(Errno::EINVAL);
+            }
+            let id = entries[i].id();
+            let tree = Self::subtree(entries, id);
+            if !detach && (tree.len() > 1 || entries[i].token.pins.load(Ordering::SeqCst) != 0) {
+                return Err(EBUSY);
+            }
+            // The mount of the tree each path is on: the one deepest there.
+            let on: Vec<Option<(u64, Vec<u8>)>> = paths
+                .iter()
+                .map(|path| {
+                    entries
+                        .iter()
+                        .filter(|e| tree.contains(&e.id()) && within(path, &e.point))
+                        .max_by_key(|e| e.point.len())
+                        .map(|e| (e.id(), e.point.clone()))
+                })
+                .collect();
+            let mut kept: BTreeSet<u64> = on.iter().flatten().map(|(id, _)| *id).collect();
+            kept.insert(id);
+            let alone = |id: u64| [&b"/\0"[..], id.to_string().as_bytes()].concat();
+            let placed = paths
+                .iter()
+                .zip(&on)
+                .map(|(path, on)| match on {
+                    Some((id, point)) => joined(&alone(*id), &relative(point, path)),
+                    None => path.clone(),
+                })
+                .collect();
+            let mut left = Vec::new();
+            let mut told = Vec::new();
+            let mut pins = Vec::new();
+            for e in entries.iter_mut().filter(|e| tree.contains(&e.id())) {
+                told.push(e.token.unique);
+                left.push((e.group, e.master));
+                if kept.contains(&e.id()) {
+                    (e.group, e.master) = (0, 0);
+                    e.point = alone(e.id());
+                    e.parent = e.id();
+                    pins.push(MountPin::new(&e.token, false));
+                }
+            }
+            entries.retain(|e| !tree.contains(&e.id()) || kept.contains(&e.id()));
+            let below = entries.iter().position(|e| e.hidden).ok_or(Errno::EINVAL)?;
+            let mut root = entries.remove(below);
+            root.backing = Backing::Memory(nullfs(&numbers));
+            root.source = b"nullfs".to_vec();
+            root.flags = 0;
+            root.hidden = false;
+            entries.insert(0, root);
+            Ok((placed, pins, left, told))
+        })?;
+        for (group, master) in left {
+            numbers.left(group, master);
+        }
+        let changes: Vec<(u64, MountChange)> = told
+            .into_iter()
+            .map(|unique| (unique, MountChange::Detach))
+            .collect();
+        self.table.tell(&changes);
+        Ok((placed, pins))
     }
     /// Unmounts the tmpfs mount `id` (`umount_tree`): with `detach` it and
     /// every mount on it go at once, its open files staying usable;

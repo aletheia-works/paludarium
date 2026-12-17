@@ -619,6 +619,11 @@ pub(crate) enum Relocation {
     /// `chroot_fs_refs` puts the old root's users on the new root, though
     /// `/` stays `/`.
     Pivot,
+    /// `umount2` with `MNT_DETACH` of a namespace's root: each is held on
+    /// the mount at its new place, the one it was on, now alone apart from
+    /// the namespace, as Linux's `path`s stay on the mounts the unmount
+    /// takes away.
+    Detach,
 }
 impl FilesView {
     /// Puts the root at `root` and the working directory at `cwd`, both

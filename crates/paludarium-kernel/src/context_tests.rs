@@ -587,6 +587,70 @@ fn fsmount_gives_a_namespace_of_the_new_mount() {
     assert_eq!(e.write_file("/new", "x"), 2);
 }
 
+/// `umount2` with `MNT_DETACH` of the root of a namespace `FSMOUNT_NAMESPACE`
+/// made takes it off the nullfs below: the caller's root and working
+/// directory stay on the mounts they were on, each now apart from the
+/// others (`umount_mnt`), though no list shows them, and a process that
+/// enters the namespace after finds the empty nullfs.
+#[test]
+fn a_namespace_s_root_detaches_from_its_nullfs() {
+    const SETNS: u64 = 308;
+    const UMOUNT2: u64 = 166;
+    const CHDIR: u64 = 80;
+    const ACCESS: u64 = 21;
+    const OPENAT: u64 = 257;
+    const O_DIRECTORY: u64 = 0o200_000;
+    const O_CREAT: u64 = 0o100;
+    let mut e = Env::new();
+    let at = e.put("/proc");
+    let proc = e.call(OPEN, [at, O_DIRECTORY, 0, 0, 0, 0]);
+    assert!(proc >= 0, "{proc}");
+    let mounts = |e: &mut Env| {
+        let at = e.put("self/mountinfo");
+        let fd = e.call(OPENAT, [proc as u64, at, 0, 0, 0, 0]);
+        assert!(fd >= 0, "{fd}");
+        let n = e.call(READ, [fd as u64, BUF, BUF_SIZE, 0, 0, 0]);
+        assert!(n >= 0, "{n}");
+        e.close(fd);
+        String::from_utf8(e.bytes(BUF, n as usize)).unwrap()
+    };
+    let context = e.made("tmpfs");
+    let ns = e.fsmount(context, 2, 0);
+    assert!(ns >= 0, "{ns}");
+    assert_eq!(e.call(SETNS, [ns as u64, 0x2_0000, 0, 0, 0, 0]), 0);
+    // A mount on /below, with a file, and the working directory in it.
+    let below = e.put("/below");
+    assert_eq!(e.call(MKDIR, [below, 0o755, 0, 0, 0, 0]), 0);
+    let kind = e.put("tmpfs");
+    assert_eq!(e.call(MOUNT, [kind, below, kind, 0, 0, 0]), 0);
+    let inner = e.put("/below/x");
+    let fd = e.call(OPEN, [inner, O_WRONLY | O_CREAT, 0o644, 0, 0, 0]);
+    assert!(fd >= 0, "{fd}");
+    e.close(fd);
+    assert_eq!(e.call(CHDIR, [below, 0, 0, 0, 0, 0]), 0);
+    let root = e.put("/");
+    assert_eq!(e.call(UMOUNT2, [root, 2, 0, 0, 0, 0]), 0);
+    // The working directory stays on the mount on /below, which the root
+    // no longer leads to.
+    let x = e.put("x");
+    assert_eq!(e.call(ACCESS, [x, 0, 0, 0, 0, 0]), 0);
+    assert_eq!(e.call(ACCESS, [inner, 0, 0, 0, 0, 0]), -2);
+    assert_eq!(e.call(ACCESS, [below, 0, 0, 0, 0, 0]), 0);
+    // Still on the tmpfs, which writes.
+    let file = e.put("/file");
+    let fd = e.call(OPEN, [file, O_WRONLY | O_CREAT, 0o644, 0, 0, 0]);
+    assert!(fd >= 0, "{fd}");
+    e.close(fd);
+    // Neither the tmpfs nor the nullfs is under the root.
+    assert_eq!(mounts(&mut e), "");
+    assert_eq!(e.call(SETNS, [ns as u64, 0x2_0000, 0, 0, 0, 0]), 0);
+    let inside = mounts(&mut e);
+    let lines: Vec<&str> = inside.lines().collect();
+    assert_eq!(lines.len(), 1, "{inside}");
+    assert!(lines[0].contains(" / / rw - nullfs nullfs rw"), "{inside}");
+    assert_eq!(e.call(OPEN, [file, 0, 0, 0, 0, 0]), -2);
+}
+
 /// The context of a mount `FSMOUNT_NAMESPACE` made still reconfigures its
 /// superblock once the namespace has ended, as a Linux context holds the
 /// superblock.

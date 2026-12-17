@@ -1813,10 +1813,13 @@ fn built_tmpfs(
 /// marks a mount in use by nothing (`EBUSY`) and is `EAGAIN` the first
 /// time; the caller's root without `MNT_DETACH` is `EPERM` without
 /// CAP_SYS_ADMIN over its superblock, else stays with its superblock
-/// remounted read-only (`do_umount_root`); the namespace's root `EINVAL`; and a mount in use `EBUSY`
-/// unless `MNT_DETACH` takes it away at once. The target is looked up as
-/// Linux's `LOOKUP_MOUNTPOINT` does, into a mount on where it starts. A
-/// mount from start-up that the lower filesystem shows cannot go: `EBUSY`.
+/// remounted read-only (`do_umount_root`); and a mount in use `EBUSY`
+/// unless `MNT_DETACH` takes it away at once. The namespace's root comes
+/// off the nullfs below it, and the processes on it stay there
+/// ([`paludarium_vfs::NamespacedFs::detach_root`]). The target is looked
+/// up as Linux's `LOOKUP_MOUNTPOINT` does, into a mount on where it starts.
+/// A mount from start-up that the lower filesystem shows cannot go:
+/// `EBUSY`.
 fn umount(c: &mut Context<'_>, ptr: u64, flags: u64) -> Result<u64, Errno> {
     if flags & !(MNT_FORCE | MNT_DETACH | MNT_EXPIRE | UMOUNT_NOFOLLOW) != 0 {
         return Err(Errno::EINVAL);
@@ -1877,7 +1880,18 @@ fn umount(c: &mut Context<'_>, ptr: u64, flags: u64) -> Result<u64, Errno> {
         return Ok(0);
     }
     if found.namespace_root {
-        return Err(Errno::EINVAL);
+        // Taken off the nullfs below, with each process on it: `kept`
+        // holds the mounts they are on until their roots and working
+        // directories do.
+        let mut kept = Vec::new();
+        c.files
+            .relocate(crate::files::Relocation::Detach, |paths| {
+                let (placed, pins) = namespaced.detach_root(flags & MNT_DETACH != 0, paths)?;
+                kept = pins;
+                Ok(placed)
+            })?;
+        drop(kept);
+        return Ok(0);
     }
     if found.boot {
         return Err(EBUSY);

@@ -3820,7 +3820,14 @@ kernel.
   does. The caller's root without `MNT_DETACH` needs `CAP_SYS_ADMIN` over
   its superblock's user namespace (`EPERM`), and then stays mounted: its
   superblock is remounted read-only (`do_umount_root`, `EBUSY` with a file
-  open for writing on it).
+  open for writing on it). The root of a namespace that
+  `FSMOUNT_NAMESPACE` or `OPEN_TREE_NAMESPACE` made comes off the empty
+  nullfs below it, as on Linux master, and so does each mount on it, each
+  apart from the mount it was on: whoever has a root or a working
+  directory on one stays there, though the root no longer leads to the
+  others and its `mountinfo` lists none of them, and a process that
+  enters the namespace after finds the nullfs (`EBUSY` without
+  `MNT_DETACH` while it is in use or has mounts on it).
 
 - `unshare` with `CLONE_FILES` gives the thread its own descriptor table, and
   with `CLONE_FS` its own working directory and umask, as Linux. With

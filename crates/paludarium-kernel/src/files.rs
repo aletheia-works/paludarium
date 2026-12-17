@@ -3556,9 +3556,11 @@ fn set_times_at(
         } else {
             c.files.descriptor(a[0])?.file
         };
-        crate::permissions::want_write(c.files, &c.files.descriptor(a[0])?.path, false)?;
-        crate::permissions::times(&c.process.credentials, &file.stat()?, touch, set)?;
-        return file.set_times(atime, mtime).map(|()| 0);
+        let d = c.files.descriptor(a[0])?;
+        crate::permissions::want_write(c.files, &d.path, false)?;
+        let stat = file.stat()?;
+        crate::permissions::times(&c.process.credentials, &stat, touch, set)?;
+        return set_descriptor_times(c, &d, &file, &stat, atime, mtime).map(|()| 0);
     }
     let follow = a[3] & AT_SYMLINK_NOFOLLOW == 0;
     let (p, found) = looked_up_linked(c, a[0], a[1], follow)?;
@@ -3571,16 +3573,15 @@ fn set_times_at(
             let stat = c.files.fs().metadata(&path, follow)?;
             crate::permissions::want_write(c.files, &path, follow)?;
             crate::permissions::times(&c.process.credentials, &stat, touch, set)?;
-            return c
-                .files
-                .fs()
-                .set_times(&path, follow, atime, mtime)
-                .map(|()| 0);
+            c.files.fs().set_times(&path, follow, atime, mtime)?;
+            fifo_ends_take_times(c, &path, &stat, mtime);
+            return Ok(0);
         }
         Some(Followed::File(d)) => {
             crate::permissions::want_write(c.files, &d.path, false)?;
-            crate::permissions::times(&c.process.credentials, &d.file.stat()?, touch, set)?;
-            return d.file.set_times(atime, mtime).map(|()| 0);
+            let stat = d.file.stat()?;
+            crate::permissions::times(&c.process.credentials, &stat, touch, set)?;
+            return set_descriptor_times(c, &d, &d.file, &stat, atime, mtime).map(|()| 0);
         }
         None => {}
     }
@@ -3591,7 +3592,41 @@ fn set_times_at(
     if let Some(stat) = found.file {
         crate::permissions::times(&c.process.credentials, &stat, touch, set)?;
     }
-    c.files.fs().set_times(&p, follow, atime, mtime).map(|()| 0)
+    c.files.fs().set_times(&p, follow, atime, mtime)?;
+    if let Ok(stat) = c.files.fs().metadata(&p, follow) {
+        fifo_ends_take_times(c, &p, &stat, mtime);
+    }
+    Ok(0)
+}
+/// The open ends of the FIFO at `path`, which `stat` describes, show the
+/// modification time `mtime` its node now has.
+fn fifo_ends_take_times(c: &Context<'_>, path: &[u8], stat: &FileStat, mtime: Option<i128>) {
+    if stat.mode & 0o170000 == 0o010000 {
+        crate::fifo::set_times(c, (device(c, path), stat.inode), mtime);
+    }
+}
+/// Sets the times of `file`, which descriptor `d` holds and `stat`
+/// describes. A FIFO opened by a name that still names it is its file's
+/// inode on Linux, so its file's times change too, which a `stat` of the
+/// name shows; its open ends keep their own copy.
+fn set_descriptor_times(
+    c: &Context<'_>,
+    d: &Descriptor,
+    file: &Arc<dyn FileHandle>,
+    stat: &FileStat,
+    atime: Option<i128>,
+    mtime: Option<i128>,
+) -> Result<(), Errno> {
+    let fs = c.files.fs();
+    let named = stat.mode & 0o170000 == 0o010000
+        && d.path.first() == Some(&b'/')
+        && fs
+            .metadata(&d.path, false)
+            .is_ok_and(|now| now.inode == stat.inode);
+    if named {
+        fs.set_times(&d.path, false, atime, mtime)?;
+    }
+    file.set_times(atime, mtime)
 }
 /// `futimesat(dirfd, path, times)` and `utimes(path, times)`, as Linux's
 /// `do_futimesat`: two `struct timeval`s (`EFAULT`), each with fewer than a

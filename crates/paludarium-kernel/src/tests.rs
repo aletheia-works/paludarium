@@ -1208,7 +1208,8 @@ fn the_chown_family_sets_owners_and_clears_set_id_bits() {
 }
 /// A pipe's and a socket's modification time is what `futimens`, or
 /// `utimensat` through the descriptor's link, gives it, as
-/// `simple_setattr` keeps it on Linux's pipefs and sockfs inodes.
+/// `simple_setattr` keeps it on Linux's pipefs and sockfs inodes; a
+/// FIFO's descriptor sets its file's.
 #[test]
 fn futimens_sets_a_pipe_s_and_a_socket_s_modification_time() {
     let mut f = fixture();
@@ -1238,7 +1239,8 @@ fn futimens_sets_a_pipe_s_and_a_socket_s_modification_time() {
     let unix = f.ret(41, &[1, 1, 0]);
     let inet = f.ret(41, &[2, 2, 0]);
     let netlink = f.ret(41, &[16, 3, 0]);
-    for fd in [pipe, unix, inet, netlink] {
+    let mctp = f.ret(41, &[45, 2, 0]);
+    for fd in [pipe, unix, inet, netlink, mctp] {
         // A socket starts with none (`sock_alloc`).
         if fd != pipe {
             assert_eq!(mtime(&mut f, fd), (0, 0), "{fd}");
@@ -1254,6 +1256,41 @@ fn futimens_sets_a_pipe_s_and_a_socket_s_modification_time() {
     }
     // Both ends of a pipe are one inode.
     assert_eq!(mtime(&mut f, other), (10, 7));
+    // utimes through the link, in whole microseconds.
+    f.mem
+        .write(
+            GuestAddr(DATA),
+            format!("/proc/self/fd/{pipe}\0").as_bytes(),
+        )
+        .unwrap();
+    let mut b = Vec::new();
+    for v in [0u64, 0, 20, 3] {
+        b.extend_from_slice(&v.to_le_bytes());
+    }
+    f.mem.write(GuestAddr(times), &b).unwrap();
+    assert_eq!(f.ret(235, &[DATA, times]), 0);
+    assert_eq!(mtime(&mut f, other), (20, 3000));
+    // A FIFO's descriptor changes the FIFO's own inode, which its path
+    // shows.
+    f.mem.write(GuestAddr(DATA), b"/fifo\0").unwrap();
+    assert_eq!(f.ret(133, &[DATA, 0o010_644, 0]), 0);
+    let fifo = f.ret(2, &[DATA, 2, 0]);
+    set(&mut f, 12);
+    assert_eq!(f.ret(280, &[fifo, 0, times, 0]), 0);
+    assert_eq!(mtime(&mut f, fifo), (12, 7));
+    let by_path = stat_mode_and_mtime(&mut f, DATA, false);
+    assert_eq!((by_path.1, by_path.2), (12, 7));
+    // A time its path sets shows in its open ends too.
+    set(&mut f, 14);
+    assert_eq!(f.ret(280, &[(-100i64) as u64, DATA, times, 0]), 0);
+    assert_eq!(mtime(&mut f, fifo), (14, 7));
+    // A FIFO's end starts with its node's time.
+    f.mem.write(GuestAddr(DATA), b"/fifo2\0").unwrap();
+    assert_eq!(f.ret(133, &[DATA, 0o010_644, 0]), 0);
+    set(&mut f, 16);
+    assert_eq!(f.ret(280, &[(-100i64) as u64, DATA, times, 0]), 0);
+    let second = f.ret(2, &[DATA, 2, 0]);
+    assert_eq!(mtime(&mut f, second), (16, 7));
 }
 #[test]
 fn utimensat_sets_modification_times_as_linux_checks_them() {

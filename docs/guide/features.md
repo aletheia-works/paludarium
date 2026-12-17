@@ -5474,7 +5474,8 @@ kernel.
   file in a mounted directory. A pipe and a socket keep the modification
   time `futimens` gives them, or `utimensat` through the descriptor's link,
   as Linux's `simple_setattr` does; a socket's is 0 until then, as
-  `sock_alloc` leaves it. The umask is shared by threads, as `CLONE_FS` shares it on
+  `sock_alloc` leaves it. A FIFO's descriptor sets its file's times, and
+  the times set on a FIFO's file show in its open descriptors too. The umask is shared by threads, as `CLONE_FS` shares it on
   Linux. `fsync` and `fdatasync` succeed on files and directories and give
   `EINVAL` on pipes, sockets and terminals; `fadvise64` is accepted as a hint
   (`EINVAL` for a negative offset or length).

@@ -387,6 +387,38 @@ static void below(void) {
     rmdir(top);
 }
 
+// A FIFO opened to read and write is its file's inode: futimens of it, and
+// utimensat through its link, change the times its name shows.
+static void fifo_times(void) {
+    char top[] = "/tmp/descriptor-fifo-XXXXXX", f[64], link[64];
+    need(mkdtemp(top) ? 0 : -1, "mkdtemp");
+    snprintf(f, sizeof f, "%s/fifo", top);
+    need(mkfifo(f, 0600), "mkfifo");
+    int fd = open(f, O_RDWR);
+    need(fd, "open");
+    struct timespec ts[2] = {{5, 0}, {6, 0}};
+    struct stat st;
+    long r = futimens(fd, ts);
+    stat(f, &st);
+    printf("opened FIFO, futimens: %ld, the time by its name: %ld\n", r,
+           st.st_mtime < 100 ? (long)st.st_mtime : 100L);
+    fstat(fd, &st);
+    printf("opened FIFO, the time of the descriptor: %ld\n",
+           st.st_mtime < 100 ? (long)st.st_mtime : 100L);
+    snprintf(link, sizeof link, "/proc/self/fd/%d", fd);
+    ts[1].tv_sec = 10;
+    r = utimensat(AT_FDCWD, link, ts, 0);
+    stat(f, &st);
+    printf("opened FIFO, utimensat of its link: %ld, the time by its name: %ld\n", r,
+           st.st_mtime < 100 ? (long)st.st_mtime : 100L);
+    fstat(fd, &st);
+    printf("opened FIFO, the time of the descriptor again: %ld\n",
+           st.st_mtime < 100 ? (long)st.st_mtime : 100L);
+    close(fd);
+    unlink(f);
+    rmdir(top);
+}
+
 // A pidfd's link opened with O_PATH is a descriptor of its path alone,
 // which none of the calls that take a pidfd takes (`fdget`'s EBADF), and
 // whose fdinfo shows no process; one opened to read is a pidfd again.
@@ -469,5 +501,6 @@ int main(void) {
     printf("ended %d\n", status);
     below();
     pidfd_path();
+    fifo_times();
     return 0;
 }

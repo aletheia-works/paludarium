@@ -9823,6 +9823,28 @@ mod io_uring {
     }
 
     #[test]
+    fn a_ring_s_write_of_an_unreadable_buffer_goes_as_far_as_the_file_reads_it() {
+        let mut f = fixture();
+        let r = ring(&mut f);
+        f.mem
+            .write(GuestAddr(DATA + 0x100), b"/dev/null\0")
+            .unwrap();
+        let null = f.ret(2, &[DATA + 0x100, 1, 0]);
+        f.mem.write(GuestAddr(DATA + 0x140), b"/pa\0").unwrap();
+        let file = f.ret(2, &[DATA + 0x140, 0o102, 0o600]);
+        // Two pages, the second unmapped.
+        let page = f.ret(9, &[0, 0x2000, 3, 0x22, u64::MAX, 0]);
+        assert_eq!(f.ret(11, &[page + 0x1000, 0x1000]), 0);
+        let found = [
+            one(&mut f, &r, &rw(WRITE, null, 0, page + 0x1000, 16)),
+            one(&mut f, &r, &rw(WRITE, file, 0, page, 0x2000)),
+            one(&mut f, &r, &rw(WRITE, file, 0, page + 0x1000, 16)),
+        ];
+        // /dev/null never reads it; a regular file takes the first page.
+        assert_eq!(found, [16, 0x1000, -14]);
+    }
+
+    #[test]
     fn a_ring_wakes_only_what_waits_for_its_completions() {
         let mut f = fixture();
         let r = ring(&mut f);

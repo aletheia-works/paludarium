@@ -243,6 +243,13 @@ kernel.
   seq file keeps the rest for the next read; a read at the end gives 0
   wherever its buffer points.
 
+- `write`, `pwrite64`, `writev` and `pwritev`, and the writes of aio and
+  io_uring from the caller's memory, take from a regular file's buffer, or
+  `/dev/random`'s and `/dev/urandom`'s, the bytes before the page that
+  faults (`EFAULT` when that is nothing). `/dev/null` and `/dev/zero` take
+  every byte without reading one, and `/dev/full` refuses them all
+  (`ENOSPC`), wherever the buffer points.
+
 - Extended attributes stay with a file in memory, through hard links and
   renames and after its last name is gone. As on Linux, `user.*` is for regular
   files, directories and sockets (on others, reading gives `ENODATA` and writing

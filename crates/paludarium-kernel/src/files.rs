@@ -5372,10 +5372,6 @@ fn written_from(
                 .find_map(|&(base, length)| c.copy_checked(base, length, false).err())
                 .unwrap_or(Errno::EFAULT)
         };
-        let stat = file.stat()?;
-        if !copies_in_part(file, &stat) {
-            return Err(faulted(c));
-        }
         let mut readable = 0;
         for &(base, length) in segments {
             let here = crate::inotify::readable(c, base, length);
@@ -5384,27 +5380,51 @@ fn written_from(
                 break;
             }
         }
-        let appends =
-            flags & RWF_APPEND != 0 || (file.flags() & O_APPEND != 0 && flags & RWF_NOAPPEND == 0);
-        let start = if appends {
-            None
+        // `/dev/null` and `/dev/zero` take every byte without looking at
+        // one, and `/dev/full` refuses them all (`ENOSPC`) the same way;
+        // the random devices mix in those before the page that faults.
+        if let Some(device) = file
+            .as_any()
+            .and_then(|any| any.downcast_ref::<crate::devices::Device>())
+        {
+            use crate::devices::Kind;
+            match device.kind() {
+                Kind::Null | Kind::Zero | Kind::Full => return buffer(len),
+                Kind::Random | Kind::Urandom => {
+                    let error = faulted(c);
+                    if readable == 0 {
+                        return Err(error);
+                    }
+                    take = readable.min(len);
+                }
+            }
         } else {
-            at.or_else(|| file.seek(0, 1).ok())
-        }
-        .unwrap_or(stat.size);
-        if readable > 0 || start <= stat.size {
-            take = crate::memfd::admitted(file, start, len)?;
-        }
-        if readable < take {
-            let error = faulted(c);
-            if readable == 0 {
-                return Err(error);
+            let stat = file.stat()?;
+            if !copies_in_part(file, &stat) {
+                return Err(faulted(c));
             }
-            // Past the end: the fault in before the copy stopped there too.
-            if start > stat.size && readable < (4096 - start % 4096) as usize {
-                let _ = faulted(c);
+            let appends = flags & RWF_APPEND != 0
+                || (file.flags() & O_APPEND != 0 && flags & RWF_NOAPPEND == 0);
+            let start = if appends {
+                None
+            } else {
+                at.or_else(|| file.seek(0, 1).ok())
             }
-            take = readable;
+            .unwrap_or(stat.size);
+            if readable > 0 || start <= stat.size {
+                take = crate::memfd::admitted(file, start, len)?;
+            }
+            if readable < take {
+                let error = faulted(c);
+                if readable == 0 {
+                    return Err(error);
+                }
+                // Past the end: the fault in before the copy stopped there too.
+                if start > stat.size && readable < (4096 - start % 4096) as usize {
+                    let _ = faulted(c);
+                }
+                take = readable;
+            }
         }
     }
     let mut bytes = Vec::new();
@@ -5824,8 +5844,19 @@ fn aio_write(
     if let Some(written) = pipe_write(c, file, memory, memory.total(), nosignal, nowait) {
         return sync_written(file, flags, written?);
     }
-    let mut bytes = Vec::new();
-    memory.gather(c, &mut bytes)?;
+    // A guest buffer is taken as `write` takes it, up to the page that
+    // faults where the file copies in part.
+    let bytes = match memory {
+        Memory::Guest(segments) => {
+            let at = aio_positioned(file).then_some(offset);
+            written_from(c, file, segments, memory.total(), at, flags)?
+        }
+        Memory::Pinned { .. } => {
+            let mut bytes = Vec::new();
+            memory.gather(c, &mut bytes)?;
+            bytes
+        }
+    };
     if bytes.is_empty() {
         return Ok(0);
     }

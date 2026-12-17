@@ -5351,8 +5351,12 @@ fn read_whole(
 /// counts a second when the copy stops within it; one that appends, by
 /// `O_APPEND` (but for `RWF_NOAPPEND` among `flags`) or `RWF_APPEND`,
 /// starts at the end. The seals of a memfd refuse a write before its copy
-/// faults, though after that first fault in. Any other file's write is
-/// `EFAULT` when a byte of `segments` cannot be read.
+/// faults, though after that first fault in. `/dev/null`, `/dev/zero` and
+/// `/dev/full` read none of `segments`, so they get `len` zeros in their
+/// place (`write_null`, `write_full`); `/dev/random` and `/dev/urandom`
+/// take the bytes before that page, as `write_pool_user` copies block by
+/// block, with one `page-faults`, and `EFAULT` with none. Any other file's
+/// write is `EFAULT` when a byte of `segments` cannot be read.
 fn written_from(
     c: &Context<'_>,
     file: &Arc<dyn FileHandle>,

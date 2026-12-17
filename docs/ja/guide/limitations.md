@@ -1418,13 +1418,13 @@ paludarium は、まだ若いプロジェクトです。次のことは、今は
   ほかの場所に作ったものでは、そのマウントは見えます。ただし、呼び出し元自身のファイルに重ねたものは
   `self` や `thread-self` を通すと見えず、`pivot_root` や移動でそこが `/proc` になると見えなく
   なります。生成されるもののバインドマウントは、それを通して書き込み用に開いたファイルがあっても
-  読み取り専用にできます。Linux では `EBUSY` です。名前空間のルートへの
-  `MNT_DETACH` 付きの `umount2` は `EINVAL` です。Linux では、下にある空のマウントから外れます。
-  `FSMOUNT_NAMESPACE`（Linux master で新しいもの）の差分テストは、最新のカーネルでだけ動きます
-  （[最新のカーネル](../design/quality#the-latest-kernel)）。`EOPNOTSUPP` になるのは、ほかに
+  読み取り専用にできます。Linux では `EBUSY` です。`EOPNOTSUPP` になるのは、ほかに
   `/proc` や `/dev` の `fspick`、ID を
   マップしたマウント（`mount_setattr` と `open_tree_attr` の `MOUNT_ATTR_IDMAP`。その
-  ユーザー名前空間のディスクリプタを確かめたあと）も同じです。一意なマウントの ID と
+  ユーザー名前空間のディスクリプタを確かめたあと）も同じです。名前空間のルートへの
+  `MNT_DETACH` 付きの `umount2` は `EINVAL` です。Linux では、下にある空のマウントから外れます。
+  `FSMOUNT_NAMESPACE`（Linux master で新しいもの）の差分テストは、最新のカーネルでだけ動きます
+  （[最新のカーネル](../design/quality#the-latest-kernel)）。一意なマウントの ID と
   名前空間の ID は、このマシンの中だけで数えます。Linux ではホストのものと共通
   です（最初の名前空間の ID は Linux と同じ 1〜8）。`statmount` の `propagate_from` は、mountinfo の
   ものと同じく名前空間のルートから求めます。切り離された木のマウントへの

@@ -215,6 +215,13 @@ static void reconfigured(void) {
     entered("context", fd, attributes);
     close(fd);
     close(context);
+    /* The context reconfigures the superblock once the namespace is gone. */
+    context = made("64k");
+    close(mounted(context, NAMESPACE, 0));
+    flag = configure(context, SET_FLAG, "ro", NULL);
+    applied = configure(context, RECONFIGURE, NULL, NULL);
+    printf("closed ro=%d reconfigure=%d\n", flag, applied);
+    close(context);
 }
 
 static void kept(const char *label) {

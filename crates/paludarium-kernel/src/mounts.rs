@@ -434,7 +434,7 @@ fn open_tree(c: &mut Context<'_>, dfd: u64, ptr: u64, flags: u64) -> Result<u64,
     if flags & OPEN_TREE_NAMESPACE != 0 {
         let found = found.ok_or(Errno::EOPNOTSUPP)?;
         let recurse = flags & AT_RECURSIVE != 0;
-        return namespace_from(c, (&found, follow), recurse, cloexec != 0).map(|(fd, _)| fd);
+        return namespace_from(c, (&found, follow), recurse, cloexec != 0).map(|(fd, ..)| fd);
     }
     if flags & OPEN_TREE_CLONE == 0 {
         // The file itself, as an `O_PATH` open of it.
@@ -481,13 +481,14 @@ fn open_tree(c: &mut Context<'_>, dfd: u64, ptr: u64, flags: u64) -> Result<u64,
 /// there (`ENOSPC` at the limit), which `setns` enters; and the ID of the
 /// mount at its root, a copy of the one at the resolved `source` (its last
 /// link followed if the flag with it says so), with `recurse` of those below
-/// too ([`paludarium_vfs::NamespacedFs::new_namespace`]).
+/// too ([`paludarium_vfs::NamespacedFs::new_namespace`]); and its mount
+/// table.
 fn namespace_from(
     c: &mut Context<'_>,
     (source, follow): (&[u8], bool),
     recurse: bool,
     cloexec: bool,
-) -> Result<(u64, u64), Errno> {
+) -> Result<(u64, u64, Arc<paludarium_vfs::MountTable>), Errno> {
     let namespaces = c.group.namespaces(c.tid);
     let owner = Arc::clone(&c.process.credentials.user.0);
     let foreign = !std::ptr::eq(namespaces.mnt.owner(), &*owner);
@@ -506,7 +507,7 @@ fn namespace_from(
     crate::files::mounts_to_fanotify(&table, &c.files.caches, namespace.inode);
     let file = crate::namespaces::NamespaceFile::new(namespace, 0);
     let fd = c.files.install(Arc::new(file), cloexec, c.group.nofile())?;
-    Ok((u64::from(fd), root))
+    Ok((u64::from(fd), root, table))
 }
 
 /// Counts a detached mount tree the caller makes, which Linux keeps in a
@@ -527,8 +528,8 @@ fn count_detached(c: &Context<'_>) -> Result<Arc<crate::namespace_counts::Counte
 /// `MOVE_MOUNT_*_SYMLINKS` and naming its descriptor itself when empty
 /// with its `MOVE_MOUNT_*_EMPTY_PATH`; a Landlock domain is `EPERM`
 /// (`hook_move_mount`). A source on an internal mount, such as a pipe or a
-/// namespace's descriptor, is `EINVAL`. `MOVE_MOUNT_SET_GROUP` puts the target in the
-/// source's peer group ([`paludarium_vfs::NamespacedFs::set_group`]);
+/// namespace's descriptor, is `EINVAL`. `MOVE_MOUNT_SET_GROUP` puts the
+/// target in the source's peer group ([`paludarium_vfs::NamespacedFs::set_group`]);
 /// otherwise the source mount moves onto the target as `MS_MOVE` moves
 /// it, or a detached tree from `open_tree` is attached there; with
 /// `MOVE_MOUNT_BENEATH` it goes beneath the topmost mount there

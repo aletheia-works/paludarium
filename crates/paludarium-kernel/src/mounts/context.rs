@@ -85,8 +85,14 @@ enum Purpose {
         made: Option<Made>,
     },
     /// The superblock of mount `mount` (`FS_CONTEXT_FOR_RECONFIGURE`), and
-    /// the options asked of it.
-    Reconfigure { mount: u64, asked: Box<Tmpfs> },
+    /// the options asked of it. `held` is the mount table of the namespace
+    /// `FSMOUNT_NAMESPACE` made, where the mount is found after the
+    /// namespace has ended, as Linux's context holds the superblock.
+    Reconfigure {
+        mount: u64,
+        asked: Box<Tmpfs>,
+        held: Option<Arc<paludarium_vfs::MountTable>>,
+    },
 }
 
 /// A new superblock's options, by its type.
@@ -272,6 +278,7 @@ fn fspick(c: &mut Context<'_>, dfd: u64, ptr: u64, flags: u64) -> Result<u64, Er
     let purpose = Purpose::Reconfigure {
         mount: target.id,
         asked: Box::new(Tmpfs::fresh(c, None)),
+        held: None,
     };
     let context = FsContext::new(purpose, Phase::ReconfParams, true);
     installed(c, context, flags & FSPICK_CLOEXEC != 0)
@@ -500,7 +507,7 @@ fn reconfigure(c: &Context<'_>, state: &mut State) -> Result<u64, Errno> {
     if state.phase != Phase::ReconfParams {
         return Err(EBUSY);
     }
-    let Purpose::Reconfigure { mount, asked } = &state.purpose else {
+    let Purpose::Reconfigure { mount, asked, .. } = &state.purpose else {
         return Err(EBUSY);
     };
     let Some(found) = c.files.namespaced().target_of(*mount) else {
@@ -637,15 +644,17 @@ fn fsmount(c: &mut Context<'_>, fd: u64, flags: u64, attrs: u64) -> Result<u64, 
     state.purpose = Purpose::Reconfigure {
         mount: id,
         asked: Box::new(Tmpfs::fresh(c, None)),
+        held: None,
     };
     state.phase = Phase::AwaitingReconf;
     let cloexec = flags & FSMOUNT_CLOEXEC != 0;
     if namespace {
         // The namespace has a copy of the mount, which then goes; the
         // context reconfigures the copy's superblock, the same one.
-        let (fd, root) = super::namespace_from(c, (&point, false), false, cloexec)?;
-        if let Purpose::Reconfigure { mount, .. } = &mut state.purpose {
+        let (fd, root, table) = super::namespace_from(c, (&point, false), false, cloexec)?;
+        if let Purpose::Reconfigure { mount, held, .. } = &mut state.purpose {
             *mount = root;
+            *held = Some(table);
         }
         return Ok(fd);
     }

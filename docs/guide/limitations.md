@@ -1792,13 +1792,13 @@ still follow 7.0 and are moving to master
   but not by way of `self` or `thread-self` for a file of the caller's, nor
   once `pivot_root` or a move makes the place `/proc`. A bind mount of what
   is generated becomes read-only while a file is open for writing through
-  it, where Linux gives `EBUSY`. `umount2` with `MNT_DETACH` of a namespace's root is
-  `EINVAL`, where Linux takes it off the empty mount below. The differential
-  test of `FSMOUNT_NAMESPACE`, new in Linux master, runs on the latest
-  kernel alone ([The latest kernel](../design/quality#the-latest-kernel)).
-  Not supported either are `fspick` of `/proc` or
+  it, where Linux gives `EBUSY`. Not supported either are `fspick` of `/proc` or
   `/dev`, and an idmapped mount (`mount_setattr`'s and `open_tree_attr`'s `MOUNT_ATTR_IDMAP`, after the
-  checks of its user namespace's descriptor). Unique mount IDs and
+  checks of its user namespace's descriptor). `umount2` with `MNT_DETACH`
+  of a namespace's root is `EINVAL`, where Linux takes it off the empty
+  mount below. The differential test of `FSMOUNT_NAMESPACE`, new in Linux
+  master, runs on the latest kernel alone
+  ([The latest kernel](../design/quality#the-latest-kernel)). Unique mount IDs and
   namespace IDs count among this machine's alone, where Linux's are shared
   with the host's (the first namespaces' IDs are Linux's 1 to 8).
   `statmount`'s

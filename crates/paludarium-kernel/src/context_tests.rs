@@ -586,3 +586,17 @@ fn fsmount_gives_a_namespace_of_the_new_mount() {
     );
     assert_eq!(e.write_file("/new", "x"), 2);
 }
+
+/// The context of a mount `FSMOUNT_NAMESPACE` made still reconfigures its
+/// superblock once the namespace has ended, as a Linux context holds the
+/// superblock.
+#[test]
+fn fsmount_s_context_reconfigures_after_its_namespace_ended() {
+    let mut e = Env::new();
+    let context = e.made("tmpfs");
+    let ns = e.fsmount(context, 2, 0);
+    assert!(ns >= 0, "{ns}");
+    e.close(ns);
+    assert_eq!(e.fsconfig(context, 0, Some("ro"), None), 0);
+    assert_eq!(e.fsconfig(context, 7, None, None), 0);
+}

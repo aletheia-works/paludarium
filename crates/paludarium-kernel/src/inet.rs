@@ -4965,7 +4965,7 @@ impl InetSocket {
         let fits = |v6: bool, mtu: usize| {
             let headers = if v6 { 48 } else { 28 };
             if past_packet && bytes.len() + headers <= mtu {
-                return Err(EMSGSIZE);
+                return Err(crate::sockets::refuse_for_pieces());
             }
             Ok(())
         };

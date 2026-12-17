@@ -2169,7 +2169,10 @@ master の動作を確かめており、本物のカーネルとは比べてい�
   ただし、`IOU_PBUF_RING_INC` のリングで最後のバッファーが残っていれば続きます。`IORING_OP_RECVMSG` はバンドルを取りません（`EINVAL`）。`MSG_WAITALL` では、
   ストリームまたは順序付きパケットのソケットの送受信は長さ全体まで続け、動かした分をすべて
   返します。途中で失敗したもの（待たないように頼んだものや、取り消されたもの）も、それまでに動かした分を
-  返します（`io_sendrecv_fail`）。受信は提供されたバッファーを選べ（`ENOBUFS`）、そのバッファーは、Linux master の
+  返します（`io_sendrecv_fail`）。そうして何回かに分けて受け取る `IORING_OP_RECVMSG` は、
+  Linux master と同じく、送り手のアドレスを最初の分でだけ書き、そのあとは `msg_name` と
+  `msg_namelen` に触れません。待った受信は、受け取ったデータの制御メッセージをバッファーの先頭に置きます。
+  受信は提供されたバッファーを選べ（`ENOBUFS`）、そのバッファーは、Linux master の
   `io_recv` が返すのと同じく、受信が待つあいだ（下のように `MSG_WAITALL` が持ち続ける場合を除きます）と、何も読まなかったときにグループへ戻ります。
   バッファーより長いデータグラムは、`MSG_TRUNC` が告げる長さにかかわらず、埋めたバイトの分だけを使います。
   `MSG_WAITALL` では、ストリームの受信がその一部を埋めると、そこでそれを使い（リングのものはヘッドを一度だけ
@@ -2411,11 +2414,12 @@ master の動作を確かめており、本物のカーネルとは比べてい�
   `IORING_UNREGISTER_PERSONALITY` の後も保ちます。
 
 - パーソナリティのない要求は、待った後も含めて、実行するときのスレッドの資格情報で実行します。
-  ただし Linux 7.0 が発行するときに io-wq のワーカーへ渡す要求（`io_queue_iowq`）は別です。
+  ただし Linux master が発行するときに io-wq のワーカーへ渡す要求（`io_queue_iowq`）は別です。
   `IOSQE_ASYNC` の要求、`IOSQE_IO_DRAIN` を持つリンクの要求、いつもワーカーへ渡す操作の要求
   （`IORING_OP_FSYNC`、`_FALLOCATE`、`_SYNC_FILE_RANGE`、`_FTRUNCATE`、`_STATX`、
   `_RENAMEAT`、`_UNLINKAT`、`_MKDIRAT`、`_SYMLINKAT`、`_LINKAT`、xattr の要求、`_MADVISE`、
-  `_SPLICE`、`_TEE`、`_SHUTDOWN`、`O_CREAT`・`O_TRUNC`・`O_TMPFILE` 付きの `_OPENAT` と
+  `_SPLICE`、`_TEE`、`_SHUTDOWN`、AF_UNIX のパスへの `_BIND`（Linux 7.0 にはありません）、
+  `O_CREAT`・`O_TRUNC`・`O_TMPFILE` 付きの `_OPENAT` と
   `_OPENAT2`、`POSIX_FADV_NORMAL`・`_RANDOM`・`_SEQUENTIAL` 以外の助言の `_FADVISE`）です。
   その要求とリンクの残りは、そのときのスレッドの資格情報を保ち、待った後も含めて、
   パーソナリティと同じくそれで実行します（`io_prep_async_link`）。`IOSQE_IO_DRAIN` が

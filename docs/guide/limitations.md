@@ -1273,7 +1273,15 @@ still follow 7.0 and are moving to master
   run first. A send or a receive with
   `IORING_RECVSEND_FIXED_BUF` moves the bytes of a registered buffer, as on
   Linux master; on Linux 7.0 it is `EINVAL`, so the differential tests compare it on the
-  latest kernel only. A
+  latest kernel only. An `IORING_OP_RECVMSG` with `MSG_WAITALL` that
+  receives in parts writes the sender's address with its first part only,
+  as Linux master since bbdf19889585, and one that waited has the control
+  messages of its data at the head of its buffer, as master since
+  437e79d6a2a7; an `IORING_OP_BIND` to an AF_UNIX path goes to io-wq, as
+  master since ccd25890f7, which a BPF filter sees as `IOSQE_ASYNC`. Linux
+  7.0, the kernel the differential tests run on, writes the address again
+  with each part, can give the control messages of a try that found
+  nothing, and binds inline, so only unit tests check these. A
   send's or a bind's address is read again as it runs, so a request before
   it in its link that writes there changes it, and an `IORING_OP_RECV` with
   `MSG_WAITALL` does not fail its link for ancillary data it has no room

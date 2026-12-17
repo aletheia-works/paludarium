@@ -1723,6 +1723,23 @@ pub(crate) struct MessageHeader {
     pub(crate) past_packet: bool,
 }
 thread_local! {
+    /// Whether a send refused its datagram for the pieces of pages it was to
+    /// go from ([`MessageHeader::past_packet`]), after the packet was made.
+    static REFUSED_FOR_PIECES: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+/// `EMSGSIZE` for a datagram [`MessageHeader::past_packet`] refuses, noted
+/// for [`refused_for_pieces`].
+pub(crate) fn refuse_for_pieces() -> Errno {
+    REFUSED_FOR_PIECES.set(true);
+    Errno(90)
+}
+/// Whether a send refused its datagram for its pieces since this was last
+/// asked: an io_uring zero-copy send then reports it as not copied, as
+/// Linux frees the packet it made.
+pub(crate) fn refused_for_pieces() -> bool {
+    REFUSED_FOR_PIECES.take()
+}
+thread_local! {
     static READ_BEFORE: std::cell::RefCell<Option<(u64, MessageHeader)>> = const {
         std::cell::RefCell::new(None)
     };

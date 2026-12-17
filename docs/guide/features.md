@@ -2539,7 +2539,11 @@ kernel.
   takes no bundle (`EINVAL`). With `MSG_WAITALL`, a stream or
   sequenced-packet socket's send or receive goes on to its whole length
   and gives all it moved; one that fails on the way, as it asked not to
-  wait or was cancelled, gives what it moved too (`io_sendrecv_fail`). A
+  wait or was cancelled, gives what it moved too (`io_sendrecv_fail`). An
+  `IORING_OP_RECVMSG` that so receives in parts writes the sender's
+  address with its first part only, and leaves `msg_name` and
+  `msg_namelen` alone after, as on Linux master; one that waited has the
+  control messages of the data it received, at the head of its buffer. A
   receive may select a provided buffer
   (`ENOBUFS`), which goes back to its group while the receive waits (unless
   `MSG_WAITALL` keeps it, as below) or if it read nothing, as Linux
@@ -2843,13 +2847,14 @@ kernel.
   `IORING_UNREGISTER_PERSONALITY`.
 
 - A request without a personality runs with the credentials the thread
-  has as it runs, again after a wait, but for one that Linux 7.0 hands to
+  has as it runs, again after a wait, but for one that Linux master hands to
   an io-wq worker as it is issued (`io_queue_iowq`): one with
   `IOSQE_ASYNC`, one of a link that has `IOSQE_IO_DRAIN`, and one whose
   operation is always handed to one (`IORING_OP_FSYNC`, `_FALLOCATE`,
   `_SYNC_FILE_RANGE`, `_FTRUNCATE`, `_STATX`, `_RENAMEAT`, `_UNLINKAT`,
   `_MKDIRAT`, `_SYMLINKAT`, `_LINKAT`, the xattr requests, `_MADVISE`,
-  `_SPLICE`, `_TEE`, `_SHUTDOWN`, an `_OPENAT` or `_OPENAT2` with
+  `_SPLICE`, `_TEE`, `_SHUTDOWN`, a `_BIND` to an AF_UNIX path (not on
+  Linux 7.0), an `_OPENAT` or `_OPENAT2` with
   `O_CREAT`, `O_TRUNC` or `O_TMPFILE`, and an `_FADVISE` of other advice
   than `POSIX_FADV_NORMAL`, `_RANDOM` and `_SEQUENTIAL`). That request and
   the rest of its link keep the thread's credentials of then, and run with

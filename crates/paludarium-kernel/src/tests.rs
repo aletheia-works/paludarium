@@ -8514,6 +8514,40 @@ mod io_uring {
         assert_eq!(lens[lens.len() - 3..], [0, 0, 3]);
     }
 
+    /// A datagram that finds no room in its sender's own buffer: unlike one
+    /// a full queue at the receiver stops, it keeps its data
+    /// (`sock_alloc_send_pskb` fails before anything is taken) and goes
+    /// whole once there is room.
+    #[test]
+    fn a_send_waits_on_its_own_full_buffer_and_goes_whole() {
+        let mut f = fixture();
+        let r = ring(&mut f);
+        let pair = DATA + 0x1f00;
+        // AF_UNIX, SOCK_DGRAM | SOCK_NONBLOCK, with the smallest send buffer.
+        assert_eq!(f.ret(53, &[1, 0o4002, 0, pair]), 0);
+        let (a, b) = (u64::from(u32_at(&f, pair)), u64::from(u32_at(&f, pair + 4)));
+        f.mem.write(GuestAddr(DATA), &0i32.to_le_bytes()).unwrap();
+        assert_eq!(f.ret(54, &[a, 1, 7, DATA, 4]), 0);
+        let mut sent = 0;
+        while f.ret(44, &[a, DATA + 0x1000, 2000, 0x40, 0, 0]) == 2000 {
+            sent += 1;
+        }
+        // Far fewer than the receiver's queue holds (10).
+        assert!((1..5).contains(&sent), "{sent}");
+        f.mem.write(GuestAddr(DATA + 0x100), b"abc").unwrap();
+        assert_eq!(
+            batch(&mut f, &r, &[net(26, a, 0, DATA + 0x100, 3, 0, 0)]),
+            []
+        );
+        // It goes once the socket is writable again (`unix_writable`).
+        for _ in 0..sent {
+            assert_eq!(f.ret(45, &[b, DATA + 0x1000, 2048, 0, 0, 0]), 2000);
+        }
+        assert_eq!(reap(&mut f, &r), [(1, 3)]);
+        assert_eq!(f.ret(45, &[b, DATA + 0x1000, 2048, 0x40, 0, 0]), 3);
+        assert_eq!(bytes(&f, DATA + 0x1000, 3), b"abc");
+    }
+
     /// A connection to a listener whose backlog is full: the socket is
     /// writable, and the connection waits until one is accepted.
     #[test]
@@ -9719,6 +9753,33 @@ mod io_uring {
             .write(GuestAddr(DATA + 0x100), &1u64.to_le_bytes())
             .unwrap();
         assert_eq!(f.ret(13, &[13, DATA + 0x100, 0, 8]), 0);
+        assert_eq!(f.ret(1, &[write, DATA, 2]), errno(Errno::EPIPE));
+    }
+
+    /// As Linux master since 66fe7abe9f95: the ring's last close lets go of
+    /// the registered files no request holds.
+    #[test]
+    fn a_ring_that_closes_lets_go_of_its_registered_files() {
+        let mut f = fixture();
+        let r = ring(&mut f);
+        let ends = DATA + 0x300;
+        assert_eq!(f.ret(293, &[ends, 0]), 0);
+        let (read, write) = (u64::from(u32_at(&f, ends)), u64::from(u32_at(&f, ends + 4)));
+        fds(&f, DATA + 0x400, &[read as i32]);
+        assert_eq!(f.ret(427, &[r.fd, 2, DATA + 0x400, 1]), 0);
+        assert_eq!(f.ret(3, &[read]), 0);
+        // SIGPIPE is ignored, so a write without a reader gives EPIPE.
+        f.mem.write(GuestAddr(DATA + 0x100), &[0; 32]).unwrap();
+        f.mem
+            .write(GuestAddr(DATA + 0x100), &1u64.to_le_bytes())
+            .unwrap();
+        assert_eq!(f.ret(13, &[13, DATA + 0x100, 0, 8]), 0);
+        // The slot holds the pipe's only reader.
+        f.mem.write(GuestAddr(DATA), b"ab").unwrap();
+        assert_eq!(f.ret(1, &[write, DATA, 2]), 2);
+        assert_eq!(f.ret(11, &[r.rings, r.array + 16]), 0);
+        assert_eq!(f.ret(11, &[r.sqes, 4096]), 0);
+        assert_eq!(f.ret(3, &[r.fd]), 0);
         assert_eq!(f.ret(1, &[write, DATA, 2]), errno(Errno::EPIPE));
     }
 
@@ -13689,6 +13750,20 @@ mod io_uring {
         let create = fs(18, -100, 0, DATA + 0x40, 0o100600, O_CREAT);
         assert!(one(&mut f, &r, &create) >= 0);
         assert_eq!(one(&mut f, &r, &open(0, 0o600)), EACCES);
+        // A bind to an AF_UNIX path has IOSQE_ASYNC too, as Linux master's
+        // prep hands it to io-wq (ccd25890f7); an abstract name and an
+        // AF_UNIX address with no name do not.
+        let r = ring(&mut f);
+        assert_eq!(filter(&mut f, r.fd, 56, 0, 0, &allows(8, 56 | 16 << 8)), 0);
+        let bind = |f: &mut Fixture, r: &Ring, name: &[u8]| {
+            let at = DATA + 0x80;
+            let (a, _) = unix_pair(f, 1);
+            f.mem.write(GuestAddr(at), name).unwrap();
+            one(f, r, &fs(56, a as i32, name.len() as u64, at, 0, 0))
+        };
+        assert_eq!(bind(&mut f, &r, &[1, 0, b'/', b'b']), 0);
+        assert_eq!(bind(&mut f, &r, &[1, 0, 0, b'b']), EACCES);
+        assert_eq!(bind(&mut f, &r, &[1, 0]), EACCES);
     }
 
     #[test]
@@ -15468,6 +15543,67 @@ mod io_uring {
         assert_eq!(f.ret(426, &[r.fd, 0, 1, GETEVENTS]), 0);
         assert_eq!(reap_flags(&mut f, &r), [(1, 8, BUFFER | 26 << 16)]);
         assert_eq!(head(&mut f, &r, 1), 8);
+    }
+
+    #[test]
+    fn a_message_received_in_parts_names_the_sender_of_its_first() {
+        // As Linux master since bbdf19889585: the tries after the first
+        // leave msg_name and msg_namelen alone, even one that finds the
+        // stream's end and has no address.
+        let mut f = fixture();
+        let r = ring(&mut f);
+        let (a, b) = unix_pair(&mut f, 1);
+        let address = DATA + 0x300;
+        f.mem
+            .write(GuestAddr(address), &[1, 0, 0, b'p', b'q'])
+            .unwrap();
+        assert_eq!(f.ret(49, &[b, address, 5]), 0);
+        let (put, got, msg, name) = (DATA + 0x100, DATA + 0x200, DATA + 0x400, DATA + 0x380);
+        f.mem.write(GuestAddr(put), b"abcdefgh").unwrap();
+        f.mem.write(GuestAddr(name), &[0xee; 16]).unwrap();
+        msghdr(&f, msg, &[(got, 8)], 0);
+        f.mem.write_u64(GuestAddr(msg), name).unwrap();
+        f.mem
+            .write(GuestAddr(msg + 8), &16u32.to_le_bytes())
+            .unwrap();
+        assert_eq!(f.ret(1, &[b, put, 2]), 2);
+        submit_only(&mut f, &r, &[net(RECVMSG, a, 0, msg, 1, WAITALL, 0)]);
+        assert_eq!(reap(&mut f, &r), []);
+        assert_eq!(u32_at(&f, msg + 8), 5);
+        f.mem.write(GuestAddr(name), &[0xee; 16]).unwrap();
+        assert_eq!(f.ret(48, &[b, 1]), 0);
+        assert_eq!(f.ret(426, &[r.fd, 0, 1, GETEVENTS]), 0);
+        assert_eq!(reap(&mut f, &r), [(1, 2)]);
+        assert_eq!(bytes(&f, got, 2), b"ab");
+        assert_eq!(u32_at(&f, msg + 8), 5);
+        assert_eq!(bytes(&f, name, 5), [0xee; 5]);
+    }
+
+    #[test]
+    fn a_message_that_waited_has_the_control_messages_of_its_data() {
+        // As Linux master since 437e79d6a2a7: a try that found nothing
+        // leaves no control message, and the one that receives puts its own
+        // at the head of the buffer.
+        let mut f = fixture();
+        let r = ring(&mut f);
+        let (a, b) = unix_pair(&mut f, 1);
+        f.mem.write(GuestAddr(DATA), &1i32.to_le_bytes()).unwrap();
+        assert_eq!(f.ret(54, &[a, 1, 16, DATA, 4]), 0);
+        let (got, msg) = (DATA + 0x200, DATA + 0x400);
+        msghdr(&f, msg, &[(got, 8)], 32);
+        let control = msg + 56 + 64;
+        f.mem.write(GuestAddr(control), &[0xee; 32]).unwrap();
+        submit_only(&mut f, &r, &[net(RECVMSG, a, 0, msg, 1, 0, 0)]);
+        assert_eq!(reap(&mut f, &r), []);
+        f.mem.write(GuestAddr(DATA + 0x100), b"ab").unwrap();
+        assert_eq!(f.ret(1, &[b, DATA + 0x100, 2]), 2);
+        assert_eq!(f.ret(426, &[r.fd, 0, 1, GETEVENTS]), 0);
+        assert_eq!(reap(&mut f, &r), [(1, 2)]);
+        assert_eq!(f.mem.read_u64(GuestAddr(msg + 40)).unwrap(), 32);
+        assert_eq!(f.mem.read_u64(GuestAddr(control)).unwrap(), 28);
+        assert_eq!(u32_at(&f, control + 8), 1);
+        assert_eq!(u32_at(&f, control + 12), 2);
+        assert_eq!(u64::from(u32_at(&f, control + 16)), f.ret(39, &[]));
     }
 
     #[test]

@@ -326,7 +326,7 @@ fn page_state_tells_untouched_read_and_written_pages_apart() {
         2 * PAGE_SIZE,
         Prot::READ_WRITE,
         MappingKind::Anonymous,
-        Backing::SharedAnonymous,
+        Backing::SharedAnonymous(SharedWrites::Allowed),
     )
     .unwrap();
     m.write(GuestAddr(0x20000), &[1]).unwrap();

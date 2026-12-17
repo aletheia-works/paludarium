@@ -21669,6 +21669,61 @@ fn the_kernels_own_files_are_on_noexec_mounts() {
     assert!(!mount_says(&f.kernel.files, b"/tmp/x", ST_NOEXEC));
 }
 
+/// `/dev/zero` opened only for reading maps `MAP_SHARED` without
+/// `VM_SHARED` and `VM_MAYWRITE`, which `do_mmap` clears for any file not
+/// open for writing: the mapping cannot become writable (`EACCES` to
+/// `mprotect` and to `MADV_REMOVE`), and smaps shows neither `sh` nor `mw`.
+/// Its memory is shmem's, as in Linux master (d3ed3a4095), where 7.0 maps
+/// anonymous memory: a read takes a page, and the mapping is named
+/// `/dev/zero (deleted)`. Open for writing, it may become writable.
+#[test]
+fn a_read_only_dev_zero_maps_shared_memory_that_cannot_become_writable() {
+    let mut f = fixture();
+    let zero = put(&mut f, 0x40, b"/dev/zero");
+    let smaps = |f: &mut Fixture, at: u64| {
+        let text = String::from_utf8(whole(f, b"/proc/self/smaps")).unwrap();
+        let start = format!("{at:x}-");
+        text.split_inclusive('\n')
+            .skip_while(|l| !l.starts_with(&start))
+            .take_while(|l| l.starts_with(&start) || l.contains(':'))
+            .collect::<String>()
+    };
+    let flags = |block: &str| -> Vec<String> {
+        let line = block.lines().find(|l| l.starts_with("VmFlags:")).unwrap();
+        line.split_whitespace().skip(1).map(str::to_owned).collect()
+    };
+    for (access, writable) in [(0, false), (2, true)] {
+        let fd = f.ret(2, &[zero, access, 0]);
+        // mmap(NULL, 4096, PROT_READ, MAP_SHARED, fd, 0)
+        let at = f.ret(9, &[0, 4096, 1, 1, fd, 0]);
+        assert!(at < 1 << 47, "{at:#x}");
+        let mut byte = [9];
+        f.mem.read(GuestAddr(at), &mut byte).unwrap();
+        assert_eq!(byte, [0]);
+        let block = smaps(&mut f, at);
+        let first = block.lines().next().unwrap();
+        assert!(first.contains(" r--s "), "{first}");
+        assert!(first.ends_with(" /dev/zero (deleted)"), "{first}");
+        assert!(block.contains("\nRss:                   4 kB\n"), "{block}");
+        let flags = flags(&block);
+        assert!(flags.iter().any(|f| f == "ms"), "{flags:?}");
+        assert_eq!(flags.iter().any(|f| f == "sh"), writable, "{flags:?}");
+        assert_eq!(flags.iter().any(|f| f == "mw"), writable, "{flags:?}");
+        let refused = |ok| if ok { 0 } else { errno(Errno::EACCES) };
+        assert_eq!(f.ret(10, &[at, 4096, 3]), refused(writable), "{access}");
+        // madvise(MADV_REMOVE) needs a shared mapping that is writable.
+        assert_eq!(f.ret(28, &[at, 4096, 9]), refused(writable), "{access}");
+        // mmap(PROT_READ | PROT_WRITE, MAP_SHARED) is refused at once.
+        assert_eq!(
+            f.ret(9, &[0, 4096, 3, 1, fd, 0]) as i64 >= 0,
+            writable,
+            "{access}"
+        );
+        assert_eq!(f.ret(11, &[at, 4096]), 0);
+        assert_eq!(f.ret(3, &[fd]), 0);
+    }
+}
+
 /// `statfs`'s `f_flags` for the kernel's own mounts are those Linux mounts
 /// them with; a link in `/proc/self/fd` gives its file's, and a pipe's
 /// internal mount `ST_VALID` alone.

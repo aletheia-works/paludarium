@@ -2891,8 +2891,16 @@ fn sys_mmap(c: &mut Context<'_>, a: [u64; 6]) -> Outcome {
         return err(Errno::EOPNOTSUPP);
     }
     // A mapping of /dev/zero is anonymous memory (shared with MAP_SHARED),
-    // as Linux's mmap_zero makes it.
+    // as Linux's mmap_zero makes it. Open only for reading, its shared
+    // mapping is neither `VM_SHARED` nor `VM_MAYWRITE`, as `do_mmap` makes
+    // any file's; it is shmem's all the same, as in Linux master
+    // (d3ed3a4095), where 7.0 maps anonymous memory.
     let zero = file.as_ref().is_some_and(|f| is_zero_device(f.as_ref()));
+    let zero_writes = if file.as_ref().is_some_and(|f| f.flags() & 3 != 2) {
+        paludarium_mmu::SharedWrites::ReadOnly
+    } else {
+        paludarium_mmu::SharedWrites::Allowed
+    };
     let file = file.filter(|f| !is_zero_device(f.as_ref()));
     let kind = if file.is_some() {
         MappingKind::File
@@ -3086,10 +3094,14 @@ fn sys_mmap(c: &mut Context<'_>, a: [u64; 6]) -> Outcome {
                 charge,
             )
         }),
-        _ if shared => {
-            c.mem
-                .map_charged(placement, len, prot, kind, Backing::SharedAnonymous, charge)
-        }
+        _ if shared => c.mem.map_charged(
+            placement,
+            len,
+            prot,
+            kind,
+            Backing::SharedAnonymous(zero_writes),
+            charge,
+        ),
         _ => c
             .mem
             .map_charged(placement, len, prot, kind, Backing::None, charge),

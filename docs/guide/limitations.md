@@ -133,6 +133,13 @@ still follow 7.0 and are moving to master
   `EBADF` first), and does not count such a `preadv` or `pwritev` in
   `/proc/<pid>/io`. The differential tests do not compare this; unit tests
   cover it.
+- **A shared mapping of `/dev/zero` open only for reading**: its memory is
+  shmem's, as in Linux master (since its d3ed3a40951c), so a read brings a
+  page in (`Rss` 4 kB) and `maps` names it `/dev/zero (deleted)`. Linux 7.0,
+  on the CI runners, maps anonymous memory there, where a read shows the
+  zero page (`Rss` 0), named `/dev/zero`. The differential tests compare
+  only what both have, that it can never become writable; unit tests cover
+  the rest.
 - **Where Linux 7.0 differs in signals, `mq_notify` and `socketpair`**: these
   follow Linux master, and where 7.0 differs the unit tests alone check them.
   A `kill` to a process of another user namespace shows the sender's own

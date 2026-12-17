@@ -2413,8 +2413,10 @@ pub enum Backing<'a> {
     /// Its own zero-filled pages.
     None,
     /// Zero-filled pages that `fork` shares (`MAP_SHARED | MAP_ANONYMOUS`),
-    /// as [`AddressSpace::mark_shared`] makes them.
-    SharedAnonymous,
+    /// as [`AddressSpace::mark_shared`] makes them; the writes are those
+    /// of the file mapped, `/dev/zero` open only for reading making them
+    /// [`SharedWrites::ReadOnly`].
+    SharedAnonymous(SharedWrites),
     /// `pages` from key `offset` on ([`AddressSpace::share_pages`]).
     Shared {
         pages: &'a SharedPages,
@@ -3921,13 +3923,16 @@ impl AddressSpaceData {
             mapping.account = false;
         }
     }
-    /// Marks a newly created mapping as Linux MAP_SHARED, independently of VM sharing.
+    /// Marks a newly created mapping as Linux MAP_SHARED, independently of VM sharing,
+    /// with `writes` (`VM_SHARED` and `VM_MAYWRITE`, which `do_mmap` clears
+    /// for a file open only for reading).
     /// Its file charges `charge`'s pages to its charges while it lives.
     fn mark_shared(
         &mut self,
         addr: GuestAddr,
         len: u64,
         charge: Option<(ShmemCharges, u64)>,
+        writes: SharedWrites,
     ) -> Result<(), Errno> {
         let end = checked_range(addr, len)?;
         if !self
@@ -3967,8 +3972,8 @@ impl AddressSpaceData {
                 end,
                 shift: 0u64.wrapping_sub(addr.0),
                 pages,
-                may_write: true,
-                vm_shared: true,
+                may_write: writes == SharedWrites::Allowed,
+                vm_shared: writes != SharedWrites::ReadOnly,
             },
         );
         self.unaccount(addr.0, end);
@@ -9263,10 +9268,10 @@ impl AddressSpaceData {
                 denied = Some(Errno::EACCES);
                 break;
             }
-            // A shared file mapping may become writable only when its file
-            // was open for writing.
+            // A shared mapping of a file, /dev/zero's included, may become
+            // writable only when its file was open for writing
+            // (`VM_MAYWRITE`).
             if prot.contains(Prot::WRITE)
-                && m.kind == MappingKind::File
                 && self
                     .shared_at(m.start.0)
                     .is_some_and(|shared| !shared.may_write)
@@ -10579,7 +10584,8 @@ impl AddressSpace {
     }
     /// Marks a newly created mapping as Linux MAP_SHARED, independently of VM sharing.
     pub fn mark_shared(&self, addr: GuestAddr, len: u64) -> Result<(), Errno> {
-        self.locked().mark_shared(addr, len, None)
+        self.locked()
+            .mark_shared(addr, len, None, SharedWrites::Allowed)
     }
     /// Makes the newly created mapping `[addr, addr+len)` show `pages` from
     /// key `offset` on, a file's page cache from that file offset, as a
@@ -10727,7 +10733,7 @@ impl AddressSpace {
         };
         let attached = match backing {
             Backing::None => Ok(()),
-            Backing::SharedAnonymous => data.mark_shared(at, len, shmem),
+            Backing::SharedAnonymous(writes) => data.mark_shared(at, len, shmem, writes),
             Backing::Shared {
                 pages,
                 offset,
@@ -12562,7 +12568,7 @@ mod tests {
                 3 * PAGE_SIZE - 1,
                 Prot::READ_WRITE,
                 MappingKind::Anonymous,
-                Backing::SharedAnonymous,
+                Backing::SharedAnonymous(SharedWrites::Allowed),
                 charge(room),
             )
         };

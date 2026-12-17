@@ -2143,8 +2143,9 @@ impl Processes {
     /// SIGCHLD if the parent has run another program since. A child that
     /// sends SIGCHLD to a parent that ignores it or set SA_NOCLDWAIT is to be
     /// reaped at once (true), and with SIGCHLD ignored the parent gets no
-    /// signal; so is one `CLONE_AUTOREAP` made, with no signal either. A child reaped this way does not add its CPU time to the
-    /// parent's children's, as in Linux, where only a wait adds it.
+    /// signal. A child made with `CLONE_AUTOREAP` is also reaped at once and
+    /// sends no signal. A child reaped this way does not add its CPU time to
+    /// the parent's children's, as in Linux, where only a wait adds it.
     fn notify_parent(entries: &BTreeMap<u32, Entry>, pid: u32) -> bool {
         let Some(entry) = entries.get(&pid) else {
             return false;

@@ -4710,6 +4710,8 @@ master の動作を確かめており、本物のカーネルとは比べてい�
   `O_PATH | O_NOFOLLOW` のディスクリプタが持つシンボリックリンクはもうたどりません。
   そのモードは変えられず（`EOPNOTSUPP`）、`chdir` はディレクトリでないもの（`ENOTDIR`）、
   `truncate` は通常のファイルでないもの（`EINVAL`）とし、`execve` は `ELOOP` になります。
+  そのディスクリプタの `fstat` は、Linux がリンクの inode を読むのと同じく、今のリンクを返します。
+  開いたあとに設定した時刻や持ち主も見えます。
 
 - パスの途中にある `/proc/self/fd`（や `/dev/fd`）のリンク、`/proc/self/cwd`、
   `/proc/self/exe` は、Linux の `nd_jump_link` と同じく飛び越えます。

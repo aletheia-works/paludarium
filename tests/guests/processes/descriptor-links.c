@@ -141,13 +141,12 @@ static void changes(const char *p, int fd, int kind) {
     out("chown to itself", chown(p, getuid(), getgid()));
     out("lchown to itself", lchown(p, getuid(), getgid()));
     out("chown", chown(p, 1234, 1235));
-    // A symbolic link's own is as it was at its open here.
-    if (kind != CLOSED && kind != LINK) {
+    if (kind != CLOSED) {
         fstat(fd, &st);
         out("the owner is another", st.st_uid == 1234 && st.st_gid == 1235);
     }
     out("fchownat", fchownat(AT_FDCWD, p, 1236, -1, 0));
-    if (kind != CLOSED && kind != LINK) {
+    if (kind != CLOSED) {
         fstat(fd, &st);
         out("the owner is another again", st.st_uid == 1236);
     }

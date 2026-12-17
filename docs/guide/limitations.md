@@ -974,12 +974,20 @@ still follow 7.0 and are moving to master
   250 that is at least 95 unsigned is -5 to -1 or 95 to 250), master keeps
   only the shorter of the intervals it had, -5 to 250, so 7.0 takes some
   programs refused here. Unit tests check these, and so does a case that
-  must match on the newest tagged kernel only (`bpf_prog_arcs`). What is
-  known is never more than master knows, and is less in places, so it may
-  walk both ways of a jump master knows goes one way: master also keeps a
-  stride of a scalar (the step its values are apart, and their remainder
-  by it), decides a jump that compares a register with itself, and walks
-  an `AND` or an `OR` of a number that is 0 or -1 once for each. It follows,
+  must match on the newest tagged kernel only (`bpf_prog_arcs`). Master
+  also keeps the step a scalar's values are apart, and their remainder by
+  it, which 7.0 does not: of a product by a known number, a left shift by
+  a known amount and a sum with a known number in 64 bits, where no value
+  passes the least or the greatest number, and in 32 bits too where none
+  of the 64-bit values reaches 2^32. A byte times 12 that is at most 100
+  is then at most 96, and the interval's ends move to values of the step:
+  7.0 refuses some programs taken here. A unit test checks it against the
+  values, and so does a case that must match on the newest tagged kernel
+  only (`bpf_prog_steps`). What is known is never more than master knows,
+  and is less in places, so it may walk both ways of a jump master knows
+  goes one way: master also decides a jump that compares a register with
+  itself, and walks an `AND` or an `OR` of a number that is 0 or -1 once
+  for each. It follows,
   as Linux does, a division or a remainder only by a known value (a
   quotient as the interval's ends divided, a remainder below the divisor
   and of the dividend's sign, or the dividend itself when it is already

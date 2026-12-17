@@ -7895,9 +7895,9 @@ kernel.
   and no wider than the spill, which the load zero- or sign-extends), a
   load through a scalar ("R%d invalid mem access 'scalar'", `EACCES`)
   and the exit's R0, which may be any value.
-  Of a scalar it knows which bits are known and the interval of its
-  values, unsigned and signed in one, and of its low half's, as Linux
-  master keeps them: after a narrow load, zero- or
+  Of a scalar it knows which bits are known, the interval of its
+  values, unsigned and signed in one, and of its low half's, and the step
+  its values are apart, as Linux master keeps them: after a narrow load, zero- or
   sign-extending; after an addition, a subtraction, a product, an AND,
   an OR, an XOR, a shift by a known amount, or a division or a remainder
   by a known value, signed or not, of 64 or 32 bits (a 32-bit result is

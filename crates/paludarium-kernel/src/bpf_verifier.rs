@@ -34,7 +34,7 @@
 //! rejects programs Linux accepts, and never the other way round.
 //! - What is known of a scalar ([`scalar`]: its known bits and the values
 //!   it and its low half may have) is never more than master knows, and
-//!   less in places (the step its values are apart, say): so a jump
+//!   less in places (of a jump that compares a register with itself, say): so a jump
 //!   decided here is decided by master the same way, and one master
 //!   decides may be walked both ways here.
 //! - No state is pruned: every path is counted, against the same limit of
@@ -6469,6 +6469,101 @@ mod tests {
             let r = verify(&program(parts), Options::default()).expect_err(name);
             assert_eq!(r.line, "R2 invalid mem access 'scalar'", "{name}");
         }
+    }
+
+    /// The programs of `bpf_prog_steps`, which master takes and 7.0 does
+    /// not, and those where master forgets the step, as here.
+    #[test]
+    fn a_step_tells_what_bpf_prog_steps_has_it_tell() {
+        let byte = || ldx(0x10, 2, 10, -8);
+        let word = || ldx(0x18, 2, 10, -8);
+        // R2 is from `start`, then up to `most` by a jump that ends the
+        // program, and then a jump past `limit` that must not be taken.
+        let program = |start: Vec<Insn>, jgt: u8, most: i32, limit: i32| {
+            let mut all = vec![mov(0, 0)];
+            all.extend(start);
+            all.extend([
+                i(jgt, 2, 0, 1, most),
+                i(jgt, 2, 0, 1, limit),
+                exit(),
+                ldx(0x10, 0, 2, 0),
+                exit(),
+            ]);
+            all
+        };
+        let taken = [
+            (
+                "a byte times 12",
+                vec![byte(), i(0x27, 2, 0, 0, 12)],
+                0x25,
+                96,
+            ),
+            (
+                "plus 5",
+                vec![byte(), i(0x27, 2, 0, 0, 12), i(0x07, 2, 0, 0, 5)],
+                0x25,
+                89,
+            ),
+            (
+                "plus -5",
+                vec![byte(), i(0x27, 2, 0, 0, 12), i(0x07, 2, 0, 0, -5)],
+                0x25,
+                91,
+            ),
+            (
+                "times 3, << 2",
+                vec![byte(), i(0x27, 2, 0, 0, 3), i(0x67, 2, 0, 0, 2)],
+                0x25,
+                96,
+            ),
+            (
+                "times 12 in 32 bits",
+                vec![byte(), i(0x24, 2, 0, 0, 12)],
+                0x26,
+                96,
+            ),
+        ];
+        for (name, start, jgt, limit) in taken {
+            let got = verify(&program(start, jgt, 100, limit), Options::default());
+            assert!(got.is_ok(), "{name}: {:?}", got.err().map(|r| r.line));
+        }
+        let refused = [
+            // A subtraction forgets it.
+            (
+                "less 5",
+                vec![byte(), i(0x27, 2, 0, 0, 12), i(0x17, 2, 0, 0, 5)],
+                0x25,
+                91,
+            ),
+            // A 64-bit product past the greatest number forgets it.
+            (
+                "a word times 12 in 32 bits",
+                vec![word(), i(0x24, 2, 0, 0, 12)],
+                0x26,
+                96,
+            ),
+            // A product by a number not known has none.
+            ("times itself", vec![byte(), i(0x2f, 2, 2, 0, 0)], 0x25, 96),
+        ];
+        for (name, start, jgt, limit) in refused {
+            let r = verify(&program(start, jgt, 100, limit), Options::default()).expect_err(name);
+            assert_eq!(r.line, "R2 invalid mem access 'scalar'", "{name}");
+        }
+        // A stack pointer moved by 12x up to 95, at most 84: 4 bytes at
+        // fp - 88 + 84 end at fp; at 92, which the bits allow, they would not.
+        let moved = [
+            mov(0, 0),
+            i(0xbf, 3, 10, 0, 0),
+            i(0x07, 3, 0, 0, -88),
+            byte(),
+            i(0x27, 2, 0, 0, 12),
+            i(0x25, 2, 0, 2, 95),
+            i(0x0f, 3, 2, 0, 0),
+            i(0x63, 3, 0, 0, 0),
+            exit(),
+        ];
+        let got = verify(&moved, Options::default());
+        assert!(got.is_ok(), "{:?}", got.err().map(|r| r.line));
     }
 
     #[test]

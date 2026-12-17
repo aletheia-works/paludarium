@@ -643,6 +643,9 @@ mod linux {
         bpf_prog_rewrites => ("bpf-prog-rewrites", "bpf-prog", root),
         // Its maps need CAP_BPF.
         bpf_prog_segments => ("bpf-prog-segments", "bpf-prog", root),
+        // It needs CAP_BPF. Master knows the step a number's values are
+        // apart, which 7.0 does not.
+        bpf_prog_steps => ("bpf-prog-steps", "bpf-prog", root, latest),
         // Its maps need CAP_BPF.
         bpf_prog_tcp => ("bpf-prog-tcp", "bpf-prog", root),
         // Its maps need CAP_BPF.

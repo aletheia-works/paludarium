@@ -121,6 +121,11 @@
    that BPF_LD_ABS or bpf_tail_call is in it; and a value's pointer moved
    far by a constant and a number the verifier does not know, where master
    asks that the whole be near the start and 7.0 asks it of each.
+   bpf-prog-arcs: what Linux 7.0 knows of a number otherwise than master,
+   which keeps one interval for the unsigned and the signed values, round
+   the circle they make: sums past the greatest number, what != and a low
+   half tell, a sign extension that keeps a low half, and the two pieces
+   7.0 keeps apart.
    bpf-prog-rewrites: the program's memory in fdinfo (memlock), which
    grows with the instructions the verifier's rewrites make: for each
    rewrite, programs that come to 500 instructions after it, which fit a
@@ -5179,6 +5184,21 @@ static int case_ranges(void) {
          I(0x84, 2, 0, 0, 0), NEVER(0xc6, 2, 0, 1, -100), EXIT());
     LOAD("conversion to little-endian of 32 bits of a word's bounded low half", MOV(0, 0), WORD,
          I(0x26, 2, 0, 5, 100), I(0xd4, 2, 0, 0, 32), NEVER(0x25, 2, 0, 1, 100), EXIT());
+    LOAD("sign extension by two shifts of a word's bounded low half", MOV(0, 0), WORD,
+         I(0x66, 2, 0, 6, 100), I(0x67, 2, 0, 0, 32), I(0xc7, 2, 0, 0, 32), NEVER(0x65, 2, 0, 1, 100),
+         EXIT());
+    /* An equality is also decided by the low halves and by bits that differ,
+       and BPF_JSET where either of the two is known. */
+    LOAD("equal to a number above a word's bounded low half", MOV(0, 0), WORD, I(0x26, 2, 0, 4, 100),
+         NEVER(0x15, 2, 0, 1, 110), EXIT());
+    LOAD("not equal to a number above a word's bounded low half", MOV(0, 0), WORD,
+         I(0x26, 2, 0, 3, 100), ALWAYS(0x55, 2, 0, 1, 110), EXIT());
+    LOAD("an odd number is not 4", MOV(0, 0), MARK, I(0x47, 2, 0, 0, 1), NEVER(0x15, 2, 0, 1, 4));
+    LOAD("no bit of a known 0", MOV(0, 0), MOV(2, 0), LDX_W(3, 1, 8), NEVER(0x4d, 2, 3, 1, 0));
+    LOAD("the bit of a known 1 in an odd number", MOV(0, 0), MOV(2, 1), LDX_W(3, 1, 8),
+         I(0x47, 3, 0, 0, 1), ALWAYS(0x4d, 2, 3, 1, 0));
+    LOAD("the one multiple of 16 from 10 to 20", MOV(0, 0), MARK, I(0x57, 2, 0, 0, 0xf0),
+         I(0x25, 2, 0, 4, 20), I(0xa5, 2, 0, 3, 10), ALWAYS(0x15, 2, 0, 1, 16), EXIT());
 
     /* Programs it refuses: the read is reached. */
     LOAD("32-bit load compared", MOV(0, 0), MARK, ALWAYS(0x25, 2, 0, 1, 100));
@@ -5247,6 +5267,40 @@ static int case_ranges(void) {
          I(0x25, 3, 0, 4, 100), NEVER(0x25, 2, 0, 1, 100), EXIT());
     return 0;
 }
+
+/* Every row here must differ on an older kernel: the case is `latest`. */
+static int case_arcs(void) {
+    /* Programs master takes: an interval may go past the least number or
+       the greatest one, so what is added and taken away again is known. */
+    LOAD("past the least number and back", MOV(0, 0), WORD, I(0x65, 2, 0, 6, 7), ADD(2, -1), ADD(2, 1),
+         NEVER(0x65, 2, 0, 1, 7), EXIT());
+    LOAD("a stack pointer moved by up to the greatest number", MOV(0, 0), MOV_REG(3, 10), ADD(3, -16),
+         BYTE, I(0x57, 2, 0, 0, 7), ADD(2, 7), I(0x0f, 3, 2, 0, 0), WORD, I(0xc5, 2, 0, 1, 8),
+         I(0x0f, 3, 2, 0, 0), EXIT());
+    /* != leaves out its number, at an end or not. */
+    LOAD("not 5, of any number", MOV(0, 0), WORD, I(0x15, 2, 0, 3, 5), ALWAYS(0x55, 2, 0, 1, 5), EXIT());
+    LOAD("not 5, of any low half", MOV(0, 0), WORD, I(0x16, 2, 0, 3, 5), ALWAYS(0x56, 2, 0, 1, 5),
+         EXIT());
+    /* From 80 to 2^32 + 16 with a low half up to 16: 2^32 is the least. */
+    LOAD("a least number its low half leaves out", MOV(0, 0), TWO32, MOV_REG(4, 3), ADD(4, 16), WORD,
+         I(0xa5, 2, 0, 5, 80), I(0x2d, 2, 4, 4, 0), I(0x26, 2, 0, 3, 16), ALWAYS(0x3d, 2, 3, 1, 0),
+         EXIT());
+    /* A sign extension of 64 bits keeps a low half that fits. */
+    LOAD("64-bit sign-extending move of a byte", MOV(0, 0), WORD, I(0x26, 2, 0, 5, 100),
+         I(0xbf, 2, 2, 8, 0), NEVER(0x25, 2, 0, 1, 100), EXIT());
+    LOAD("64-bit sign-extending move of 32 bits", MOV(0, 0), WORD, I(0x26, 2, 0, 5, 100),
+         I(0xbf, 2, 2, 32, 0), NEVER(0x25, 2, 0, 1, 100), EXIT());
+    LOAD("sign-extending byte load of a spilled word", MOV(0, 0), WORD, I(0x26, 2, 0, 6, 100),
+         STX_DW(10, 2, -16), I(0x91, 2, 10, -16, 0), NEVER(0x25, 2, 0, 1, 100), EXIT());
+
+    /* Programs master refuses: of -5 to -1 and 95 to 250, which 7.0 tells
+       by two intervals, one interval is -5 to 250. */
+    LOAD("at least 95, of -5 to 250", MOV(0, 0), BYTE, ADD(2, -5), I(0xa5, 2, 0, 3, 95),
+         ALWAYS(0x25, 2, 0, 1, 45), EXIT());
+    LOAD("at least 95 in 32 bits, of -5 to 250", MOV(0, 0), BYTE, I(0x04, 2, 0, 0, -5),
+         I(0xa6, 2, 0, 3, 95), ALWAYS(0x26, 2, 0, 1, 45), EXIT());
+    return 0;
+}
 #undef TRAP
 #undef ALWAYS
 #undef NEVER
@@ -5279,5 +5333,6 @@ int main(int argc, char **argv) {
     if (!strcmp(mode, "bpf-prog-cfg")) return case_cfg();
     if (!strcmp(mode, "bpf-prog-pin")) return case_pin();
     if (!strcmp(mode, "bpf-prog-ranges")) return case_ranges();
+    if (!strcmp(mode, "bpf-prog-arcs")) return case_arcs();
     return 2;
 }

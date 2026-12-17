@@ -428,7 +428,7 @@
 0427 13 R2 invalid mem access 'scalar'
 0428 13 R3 invalid mem access 'scalar'
 0429 ok 10
-0430 ok 65
+0430 ok 56
 0431 ok 14
 0432 ok 13
 0433 ok 8
@@ -526,7 +526,7 @@
 0525 ok 14
 0526 ok 12
 0527 ok 14
-0528 ok 14
+0528 ok 12
 0529 13 R4 invalid mem access 'scalar'
 0530 ok 12
 0531 13 R3 invalid mem access 'scalar'
@@ -706,7 +706,7 @@
 0705 ok 17
 0706 ok 9
 0707 ok 21
-0708 ok 20
+0708 ok 23
 0709 13 R3 invalid mem access 'scalar'
 0710 ok 9
 0711 ok 11
@@ -895,7 +895,7 @@
 0894 ok 39
 0895 13 R5 invalid mem access 'scalar'
 0896 ok 16
-0897 ok 27
+0897 ok 26
 0898 13 R5 invalid mem access 'scalar'
 0899 ok 9
 0900 ok 12
@@ -948,7 +948,7 @@
 0947 13 R4 invalid mem access 'scalar'
 0948 ok 9
 0949 ok 9
-0950 ok 28
+0950 ok 23
 0951 13 R5 invalid mem access 'scalar'
 0952 13 R4 invalid mem access 'scalar'
 0953 ok 12
@@ -961,7 +961,7 @@
 0960 13 R3 invalid mem access 'scalar'
 0961 13 R2 invalid mem access 'scalar'
 0962 13 R3 invalid mem access 'scalar'
-0963 ok 200
+0963 ok 194
 0964 ok 11
 0965 13 R3 invalid mem access 'scalar'
 0966 13 R2 invalid mem access 'scalar'
@@ -1412,7 +1412,7 @@
 1411 ok 14
 1412 ok 9
 1413 ok 67
-1414 ok 14
+1414 ok 13
 1415 ok 13
 1416 ok 12
 1417 ok 15
@@ -2068,13 +2068,13 @@
 2067 ok 12
 2068 ok 22
 2069 ok 13
-2070 ok 21
+2070 ok 19
 2071 13 R5 invalid mem access 'scalar'
 2072 13 R5 invalid mem access 'scalar'
 2073 ok 15
 2074 13 R2 invalid mem access 'scalar'
 2075 13 R5 invalid mem access 'scalar'
-2076 ok 26
+2076 ok 23
 2077 ok 16
 2078 13 R5 invalid mem access 'scalar'
 2079 ok 120
@@ -2733,7 +2733,7 @@
 2732 13 R5 invalid mem access 'scalar'
 2733 ok 13
 2734 13 R3 invalid mem access 'scalar'
-2735 ok 22
+2735 ok 17
 2736 ok 27
 2737 13 R2 invalid mem access 'scalar'
 2738 22 div by zero
@@ -2805,7 +2805,7 @@
 2804 13 R2 invalid mem access 'scalar'
 2805 13 R3 invalid mem access 'scalar'
 2806 13 R3 invalid mem access 'scalar'
-2807 ok 40
+2807 ok 37
 2808 13 R5 invalid mem access 'scalar'
 2809 13 R4 invalid mem access 'scalar'
 2810 13 R3 invalid mem access 'scalar'

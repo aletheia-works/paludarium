@@ -604,6 +604,9 @@ mod linux {
         bpf_pin => ("bpf-pin", "bpf", root),
         // Its maps need CAP_BPF.
         bpf_prog_acqrel => ("bpf-prog-acqrel", "bpf-prog", root),
+        // It needs CAP_BPF. Master keeps of a register one interval round the
+        // circle of its values, where 7.0 keeps an unsigned and a signed one.
+        bpf_prog_arcs => ("bpf-prog-arcs", "bpf-prog", root, latest),
         // Its maps need CAP_BPF.
         bpf_prog_atomic => ("bpf-prog-atomic", "bpf-prog", root),
         // Its maps need CAP_BPF.

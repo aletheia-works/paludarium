@@ -961,8 +961,25 @@ still follow 7.0 and are moving to master
   that falls through, which 7.0 says first. The unit tests check these
   two, and so does a case that must match on the newest tagged kernel only
   (`bpf_prog_far`). What the verifier knows
-  of a scalar is never more than Linux knows, and is less in places, so
-  it may walk both ways of a jump Linux knows goes one way. It follows,
+  of a scalar is master's too. Master keeps one interval of the values a
+  register may have, round the circle they make, and one of its low 32
+  bits; 7.0 keeps an unsigned and a signed one of each. So a sum that goes
+  past the least or the greatest number and back is still known, `!=`
+  leaves its number out where any number was possible, an end of the
+  register's interval moves to the nearest value whose low half is
+  possible, a 64-bit sign extension keeps a low half whose signed bounds
+  are within the size's signed range, and a side of a jump that leaves a
+  register no value is not walked: 7.0 refuses some programs taken here.
+  And where 7.0's two intervals meet in two pieces (a number from -5 to
+  250 that is at least 95 unsigned is -5 to -1 or 95 to 250), master keeps
+  only the shorter of the intervals it had, -5 to 250, so 7.0 takes some
+  programs refused here. Unit tests check these, and so does a case that
+  must match on the newest tagged kernel only (`bpf_prog_arcs`). What is
+  known is never more than master knows, and is less in places, so it may
+  walk both ways of a jump master knows goes one way: master also keeps a
+  stride of a scalar (the step its values are apart, and their remainder
+  by it), decides a jump that compares a register with itself, and walks
+  an `AND` or an `OR` of a number that is 0 or -1 once for each. It follows,
   as Linux does, a division or a remainder only by a known value (a
   quotient as the interval's ends divided, a remainder below the divisor
   and of the dividend's sign, or the dividend itself when it is already
@@ -970,43 +987,29 @@ still follow 7.0 and are moving to master
   value, a byte swap as its known bits swapped, the bounds made again
   from them, a sign-extending move or load as an interval that stays on
   one side of the sign or else any value of the size's signed range, and
-  a shift by a register only of a known amount below the width. Master
-  also keeps, in a 64-bit sign extension, a low half whose signed bounds
-  are within the size's signed range, since the extension does not
-  change it, and the value's signed bounds from it; Linux 7.0, which the
-  differential tests compare with, leaves any value of the range there,
-  so this comes here once the test machines' kernel has it. Master
-  also keeps a stride of a scalar (the step its values are apart, and
-  their remainder by it); none is kept here. Master also keeps one
-  circular interval for both signs, so where the unsigned and signed
-  bounds meet in two pieces it keeps only the smaller one; Linux 7.0,
-  which the differential tests compare with, and the verifier here keep
-  both. It keeps a product's bounds and known bits as Linux does (the
-  ends' products, unsigned and signed, where none overflows, and the
-  bits by long multiplication); it keeps the bounds of the low 32 bits
-  that a 32-bit jump tells, as Linux keeps a register's 32-bit bounds,
-  for later 32-bit jumps and operations and for copies, spills and fills
-  of the whole register, and works them out as Linux does when an
-  operation writes the register: a 32-bit operation's are its result's,
-  a 4-byte load of a spilled value's are its low half's, and a 64-bit
-  addition, subtraction, product, `AND`, `OR`, `XOR` or left shift by a
+  a shift by a register only of a known amount below the width. It keeps
+  a product's bounds and known bits as Linux does (the ends' products,
+  unsigned and signed, where none overflows, and the bits by long
+  multiplication); it keeps the bounds of the low 32 bits that a 32-bit
+  jump tells, as Linux keeps a register's 32-bit bounds, for later
+  32-bit jumps and operations and for copies, spills and fills of the
+  whole register, and works them out as Linux does when an operation
+  writes the register: a 32-bit operation's are its result's, a 4-byte
+  load of a spilled value's are its low half's, and a 64-bit addition,
+  subtraction, product, `AND`, `OR`, `XOR` or left shift by a
   constant below 32 works out its result's low half in 32 bits beside
   it, a negation as 0 minus the value; a byte swap that leaves the value
   or its low 32 bits as they were keeps them. A right shift forgets
   them, as Linux does, since its low half takes bits of the upper half,
-  and so do a 64-bit division, remainder and sign extension and a byte
-  swap that moves the bytes, as in Linux, which makes them again only
-  from the 64-bit facts there. Any other write makes them again from
-  the 64-bit facts alone, as Linux does, and so does a 64-bit
-  `BPF_JSET` that does not hold, which forgets the register's bounds;
-  otherwise it derives them from the 64-bit ones. What such a jump tells
-  also narrows the register as Linux 7.0 carries it over (the low bits,
-  each end moved to the low half's unsigned bounds, and a sign-extended
-  32-bit value whose low half is not negative bounded by it; master's
-  circular intervals keep all of these). Of the low half too it keeps
-  both the unsigned and the signed bounds, as Linux 7.0 does, where
-  master keeps one circular interval. From `!=` and `BPF_JSET` with a
-  known value it learns what Linux does: a bound that is the value moves
+  and so do a 64-bit division and remainder, a sign extension that does
+  not keep them and a byte swap that moves the bytes, as in Linux, which
+  makes them again only from the 64-bit facts there. Any other write
+  makes them again from the 64-bit facts alone, as Linux does, and so
+  does a 64-bit `BPF_JSET` that does not hold, which forgets the
+  register's bounds; otherwise it derives them from the 64-bit ones.
+  What such a jump tells
+  also narrows the register, as above. From `!=` and `BPF_JSET` with a
+  known value it learns what Linux does: an end that is the value moves
   off it, a set bit alone is known set, and bits not set are known
   clear, the bounds made again from the bits. What a jump tells of a
   register it tells the copies of it that a move, a spill of 8 bytes or

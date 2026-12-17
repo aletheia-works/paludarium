@@ -7859,7 +7859,8 @@ kernel.
 
 - The verifier (`kernel/bpf/verifier.c`) takes a program only if both of
   the kernels the tests know take it, master and 7.0, and rejects what
-  either rejects. It checks the structure first, in master's order, all
+  either rejects, but for what [the limitations](./limitations) give as
+  master's alone. It checks the structure first, in master's order, all
   `EINVAL`: the last instruction is not half of a `BPF_LD_IMM64`, the
   jumps stay in the program ("jump out of range from insn %d to %d") and
   the last instruction is an exit or a jump, each instruction's
@@ -7883,8 +7884,9 @@ kernel.
   and no wider than the spill, which the load zero- or sign-extends), a
   load through a scalar ("R%d invalid mem access 'scalar'", `EACCES`)
   and the exit's R0, which may be any value.
-  Of a scalar it knows which bits are known and the unsigned and signed
-  bounds, as Linux keeps them: after a narrow load, zero- or
+  Of a scalar it knows which bits are known and the interval of its
+  values, unsigned and signed in one, and of its low half's, as Linux
+  master keeps them: after a narrow load, zero- or
   sign-extending; after an addition, a subtraction, a product, an AND,
   an OR, an XOR, a shift by a known amount, or a division or a remainder
   by a known value, signed or not, of 64 or 32 bits (a 32-bit result is

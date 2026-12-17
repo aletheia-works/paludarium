@@ -2604,8 +2604,8 @@ fn info(c: &mut Context<'_>, attr: &[u8], at: u64) -> Result<u64, Errno> {
 }
 
 impl Map {
-    /// The SHA-256 ([`Map::hash`]) that information to be written to `to`,
-    /// of `size` bytes, asks for; none where neither is given. Only an
+    /// The SHA-256 ([`Map::hash`]) the caller asks to have written to `to`,
+    /// `size` bytes long; none where neither is given. Only an
     /// array has one, of 32 bytes (`EINVAL`), once it is frozen (`EPERM`).
     fn hash_asked(&self, to: u64, size: u32) -> Result<Option<[u8; 32]>, Errno> {
         match (to, size) {

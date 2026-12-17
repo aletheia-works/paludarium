@@ -1,0 +1,244 @@
+Add W64 ac4dc938dd6044b3
+Sub W64 e4641ef0f8471293
+Mul W64 898f4b877ae736ec
+And W64 0fd397f4bd36f9a3
+Or W64 cf3b6e94e9d47ad0
+Xor W64 4e73b116d691e95d
+Lsh W64 07d2dbaf973d4948
+Rsh W64 4f0cbe1c732339ee
+Arsh W64 333adb5d145ac321
+Div { signed: false } W64 f067feb72852db7a
+Div { signed: true } W64 e02301e568bfac0c
+Mod { signed: false } W64 1e14ed3e7bd8269d
+Mod { signed: true } W64 3fbc159744558683
+Eq W64 c777d11605e94414
+Ne W64 f80d6f6f3ff00994
+Set W64 442f1debc7ac1a8e
+Gt W64 9bb267b71332160d
+Ge W64 652eef4b2caca93c
+Lt W64 855590d3a9cd74f2
+Le W64 6fd4bb2de2044c18
+Sgt W64 434d8b57e6c4dd2e
+Sge W64 e0bdeb22992e172a
+Slt W64 a55ace9235c2042f
+Sle W64 2a197b82e91714ed
+Clear W64 c24a7eca81dfa4c5
+signed 1 W64 784e61380ee02502
+signed 2 W64 0f6cd64ecdabf2bb
+signed 4 W64 92f792fa27d5682d
+Add W32 77b20a74e637c13a
+Sub W32 c98a3679f093b6d5
+Mul W32 a0490540ebc44b25
+And W32 a0cebb9723d0ac5f
+Or W32 f15e71ffa81efcd9
+Xor W32 fd5752db84895e4d
+Lsh W32 2ea971d025cb7852
+Rsh W32 124d72fc8046187a
+Arsh W32 e085582ab2d54f2e
+Div { signed: false } W32 7adc5dfebf8faac0
+Div { signed: true } W32 82aca96e49013449
+Mod { signed: false } W32 72cedcde8288c803
+Mod { signed: true } W32 d604c0b73d27a5d4
+Eq W32 bc2cecf98d3f4673
+Ne W32 0d5f01ddec9259cd
+Set W32 6f428ff0da5d1c8a
+Gt W32 b9b6e57cd0bf4c90
+Ge W32 df19a542abdabc88
+Lt W32 ca78b1ab2b6da57b
+Le W32 824ad1e8629e2809
+Sgt W32 9f84087caffd4d09
+Sge W32 80bd60ee1b05dcec
+Slt W32 0dd6dcfcc3c660ad
+Sle W32 5760cd49a6059e8c
+Clear W32 a5820ffe5207eca6
+signed 1 W32 a6e97d6c99308fe1
+signed 2 W32 a47de042cfb8deaf
+signed 4 W32 211bbfae571afe2c
+low 1 ea8aa021094833ce eee51f43f1a19450
+low 2 72deba16ac3f19da ced03e3ab7b3598e
+low 4 1ce5b3a262dc7416 f7abdaa2990bd63b
+pointer Add 6df3eeb18a31fb94
+pointer Sub 13a1d5570f3e9be2
+Add W64 1393113b89113ff4
+Sub W64 6a6d424eefb6cce7
+Mul W64 fea738d0d9405ad4
+And W64 77036a43fcdcdfb6
+Or W64 1a680edc911a47aa
+Xor W64 cff35b61b34eb1d9
+Lsh W64 8f809c04964244d7
+Rsh W64 72093a132219acd9
+Arsh W64 e9df5d51f7c353e2
+Div { signed: false } W64 394d34460e045808
+Div { signed: true } W64 9a63446fb3d64431
+Mod { signed: false } W64 80cceba8e80eafab
+Mod { signed: true } W64 cbcf44e643a88910
+Eq W64 b870b3ec8449afff
+Ne W64 933e35a1a3d6affe
+Set W64 1f29e5679f6c2109
+Gt W64 df818aa5c2bb74bb
+Ge W64 deed170ecf1201b7
+Lt W64 08ba0b4bc6990377
+Le W64 396e9314f5427fe7
+Sgt W64 bcfda4bbceb506d9
+Sge W64 4bcdb0938d175429
+Slt W64 5bb4d8ddc10f0e9c
+Sle W64 933d89f6e0ad6540
+Clear W64 aacdc84736bf079f
+signed 1 W64 a396bbae8efc3a12
+signed 2 W64 fdfb2563f971b2b8
+signed 4 W64 cdeee77a0007d4d7
+Add W32 c42a10bdec5b45b8
+Sub W32 66a5192ae3ec5caf
+Mul W32 9d9edcb65f1e5d1a
+And W32 8936fbfda1f27478
+Or W32 cbd0a956903e9f33
+Xor W32 633fe898517a20f5
+Lsh W32 53f22b4aa8439ee0
+Rsh W32 717d073e4bf2b9f7
+Arsh W32 fa1c3f18139dde7f
+Div { signed: false } W32 4ef3decfd3c9331b
+Div { signed: true } W32 5aba9c6d7a3b0bc7
+Mod { signed: false } W32 c7df4bb45d2f6652
+Mod { signed: true } W32 58ec4d60cc55094b
+Eq W32 9d9523b440fb3bec
+Ne W32 ebca301375914167
+Set W32 e8481d1deb45592e
+Gt W32 6b63f0048d24abce
+Ge W32 ef4293ebe4aff041
+Lt W32 b1e35ab727f0088f
+Le W32 899b9a8cd4f1b9ed
+Sgt W32 ccbf9476bbfe09b4
+Sge W32 1ff6b4ce0b7aa59f
+Slt W32 7e302a8f670d7b88
+Sle W32 dd3d5fd4624d7c0c
+Clear W32 822991e6c3503102
+signed 1 W32 fdaeade2f7fa8b87
+signed 2 W32 d7711dd56a658446
+signed 4 W32 e4864285b16a3968
+low 1 13f20901fad6516e 7986d32d3a66f42a
+low 2 1009523940b3fcfc 96641f8cc2283ce4
+low 4 543439843bba0f88 63e9d893fba84520
+pointer Add f1a7349dcf00728f
+pointer Sub cec138eca33865b4
+Add W64 c9e082ec3912d42f
+Sub W64 7e9ee70a18922bb7
+Mul W64 80b7cbddeb641c59
+And W64 58f22be4c8fe3a48
+Or W64 a447d447ff3f3da7
+Xor W64 5e4073cc6df5fcae
+Lsh W64 0120639e920346fd
+Rsh W64 13f47b657b1d2f11
+Arsh W64 0f5985d220738155
+Div { signed: false } W64 db9eb205f5164870
+Div { signed: true } W64 bcbcde11983c83ab
+Mod { signed: false } W64 0d38a1d26ce5998c
+Mod { signed: true } W64 4647de2a66557aa8
+Eq W64 3511bfef9c9e4303
+Ne W64 de450ec6108f1a3c
+Set W64 12b32b9d13da9060
+Gt W64 ce71df68bdb39241
+Ge W64 851ca06ad6841483
+Lt W64 3b0d7945a804bc08
+Le W64 eb8b82a11819936b
+Sgt W64 f2295a984be4134c
+Sge W64 b8347fcba1011784
+Slt W64 44c153a19adbe48a
+Sle W64 a4f58c389dae280c
+Clear W64 ef6004f177908470
+signed 1 W64 9609e25d0558a9ac
+signed 2 W64 241ec6a11bf686f6
+signed 4 W64 a9230bf16aa4a2df
+Add W32 2bcabf1bfee4f7c3
+Sub W32 c11c2cc2b8253b38
+Mul W32 a6d7ec0d30725378
+And W32 40572f47b361818d
+Or W32 900a7b4735fe1b51
+Xor W32 a302a959e505388a
+Lsh W32 8953084c5d07dadf
+Rsh W32 28fa7df5ba1eea6b
+Arsh W32 b5c2a6d945c2c81f
+Div { signed: false } W32 6dc69008ae7c034d
+Div { signed: true } W32 ee005620c26be5a1
+Mod { signed: false } W32 41e1a6bbfbeacf57
+Mod { signed: true } W32 5bfc2cc7cb086291
+Eq W32 4bf07f9162bb3f4b
+Ne W32 e962df3cf0a4c45d
+Set W32 7fe5ee936f41ba71
+Gt W32 ac7c19793fefdc55
+Ge W32 6f59cbbf729f4c66
+Lt W32 97482bb904e1654c
+Le W32 013af0fd04415a84
+Sgt W32 f37ca8ecd2265442
+Sge W32 070dd4a7a05b8187
+Slt W32 6a0002fc790b499c
+Sle W32 c9c95fd1a5c7cf20
+Clear W32 9467168146b3764f
+signed 1 W32 a69ca4f314748efc
+signed 2 W32 205507a96112d6f8
+signed 4 W32 c3efc37d353eb52b
+low 1 1d8229d22a8d5f7e 4ad79928fadd6ec6
+low 2 565681a73c2affa4 50fc040ad60ef996
+low 4 a17beb04f15398f6 9a55f9f38acf00d9
+pointer Add 8359b9f4e7fc2dfe
+pointer Sub 08dc57bf6c29ad18
+Add W64 fed89002ac58adcc
+Sub W64 85fb83bc9f15bab8
+Mul W64 9cd5ab4d6536cc13
+And W64 9ad60b44b1429f87
+Or W64 3b15426db829d248
+Xor W64 39c6f535135cbdb8
+Lsh W64 7206cb1aa20c416b
+Rsh W64 3cbdef39cae8f480
+Arsh W64 2eddd6b1d216a8a0
+Div { signed: false } W64 8297349d20682f57
+Div { signed: true } W64 d7a3023e3a307aa9
+Mod { signed: false } W64 96d1c7217bfc203c
+Mod { signed: true } W64 4995e6a80e878895
+Eq W64 007ba04be1c1484a
+Ne W64 065be966ac50259d
+Set W64 40af7693f7a1cfed
+Gt W64 b70fb270d9551da6
+Ge W64 921c44769695fc92
+Lt W64 89555eccca8e8c78
+Le W64 3963c71e83c52980
+Sgt W64 037fe607f9b10bf4
+Sge W64 a64a8c96a4d9a4cf
+Slt W64 1cb61c5a28e183e6
+Sle W64 e91dabee94bc9074
+Clear W64 c0923bfcc01430c7
+signed 1 W64 282e34862fa1db17
+signed 2 W64 4e45039b23338aeb
+signed 4 W64 0217ee993feb6c80
+Add W32 0f8eb5dd5bc2b18f
+Sub W32 1dc82df66b99dfaf
+Mul W32 6b448b7a76a737aa
+And W32 29214b594803321c
+Or W32 aa8969b021715710
+Xor W32 127cbb0082740c3c
+Lsh W32 400b077c78b982fc
+Rsh W32 a125a2c18e4bd512
+Arsh W32 22e465ee7c29c426
+Div { signed: false } W32 3c157eb2a9c7627f
+Div { signed: true } W32 d05b1f342da0805e
+Mod { signed: false } W32 e1d4738134d3de7c
+Mod { signed: true } W32 198b1624bc8f1de3
+Eq W32 828fc5ec72dc74e8
+Ne W32 8077d0303344d2b1
+Set W32 9b1ceb552b595629
+Gt W32 d7761197163dbf8c
+Ge W32 1658293e7365d279
+Lt W32 117c8682b5f0cfb4
+Le W32 7ba75842bee0d7ab
+Sgt W32 276a82c41cb4e257
+Sge W32 2f80b74fc552fa86
+Slt W32 996a60d3c749997b
+Sle W32 28cd425c83df61ae
+Clear W32 b3d5fe236139d81c
+signed 1 W32 f365434341b4aaee
+signed 2 W32 5d21a724f1c2ca8e
+signed 4 W32 042960f03a87ee94
+low 1 865ff341830fa19c 3ab1e048a7c2754e
+low 2 6fb65f755b2ff118 508dce5be667d876
+low 4 6741958495656cf0 553812843fae69d2
+pointer Add 339599848f986a47
+pointer Sub 4357669781276a53

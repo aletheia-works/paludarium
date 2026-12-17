@@ -9,8 +9,8 @@
 //! two kernels here: master, which the checks follow, and the x86-64 test
 //! machines' Linux 7.0. Where they decide differently, the program is
 //! rejected, so that the emulator accepts only what both accept, but for
-//! the stack, the calls, the exits, how far a pointer may be moved and the
-//! arithmetic below, which are master's.
+//! the stack, the calls, the exits, how far a pointer may be moved, what
+//! is known of a number and the arithmetic below, which are master's.
 //!
 //! An operation on a pointer other than an addition or a subtraction makes
 //! a number of it, of which nothing is known (7.0 refuses it). The loader
@@ -32,11 +32,11 @@
 //!
 //! What the verifier here does not do is a gap of the safe direction: it
 //! rejects programs Linux accepts, and never the other way round.
-//! - What is known of a scalar ([`scalar`]: its known bits and its
-//!   bounds) is never more than Linux knows, and less in places (the
-//!   low half's bounds after a 64-bit operation, say): so a jump decided
-//!   here is decided by Linux the same way, and one Linux decides may be
-//!   walked both ways here.
+//! - What is known of a scalar ([`scalar`]: its known bits and the values
+//!   it and its low half may have) is never more than master knows, and
+//!   less in places (the step its values are apart, say): so a jump
+//!   decided here is decided by master the same way, and one master
+//!   decides may be walked both ways here.
 //! - No state is pruned: every path is counted, against the same limit of
 //!   1,000,000 instructions and 8,192 pending branches, which Linux's
 //!   pruning only keeps it further from. A path that reaches a state one
@@ -3821,7 +3821,7 @@ fn alu_op(s: &mut State, insn: Insn) -> Checked<()> {
                     (true, 0, src) => src,
                     (false, 0, Reg::Scalar(v, _)) => {
                         let link = s.copy_of(src, v.fits(32));
-                        Reg::Scalar(Scalar::zero_extended(v.low()), link)
+                        Reg::Scalar(v.zero_extended(), link)
                     }
                     // A sign extension of 8, 16 or 32 bits to 64, or of
                     // 8 or 16 to 32, zero-extended then.
@@ -3831,8 +3831,7 @@ fn alu_op(s: &mut State, insn: Insn) -> Checked<()> {
                     }
                     (false, off @ (8 | 16), Reg::Scalar(v, _)) => {
                         let link = s.copy_of(src, v.fits(off as u32 - 1));
-                        let v = v.low().sign_extended(off as u32 / 8, Width::W32);
-                        Reg::Scalar(Scalar::zero_extended(v), link)
+                        Reg::Scalar(v.sign_extended(off as u32 / 8, Width::W32), link)
                     }
                     // A pointer's low half or sign extension.
                     _ => UNKNOWN,
@@ -3908,7 +3907,7 @@ fn added(insn: Insn, link: Link, before: Scalar, by: Scalar) -> Link {
         return Link::NONE;
     }
     let wide = insn.class() == class::ALU64;
-    let constant = if wide { by.known() } else { by.low().known() };
+    let constant = if wide { by.known() } else { by.low_known() };
     let Some(constant) = constant else {
         return link.counted();
     };
@@ -4383,7 +4382,8 @@ fn refine(s: &mut State, insn: Insn, holds: bool) {
     } else {
         (Scalar::exact(i64::from(insn.imm) as u64), Link::NONE)
     };
-    let (a, b) = Scalar::holds(c, w, a, b);
+    // A side nothing can take is walked with what was known before it.
+    let (a, b) = Scalar::holds(c, w, a, b).unwrap_or((a, b));
     s.regs[dst] = Reg::Scalar(a, la);
     if insn.x() {
         s.regs[src] = Reg::Scalar(b, lb);
@@ -6265,26 +6265,6 @@ mod tests {
                 "64-bit sign-extending move of a byte, beyond its range",
                 after(200, vec![i(0xbf, 2, 2, 8, 0)], never(0x25, 2, 100)),
             ),
-            // Master keeps a low half that is within the size's signed
-            // range, which the extension does not change; Linux 7.0 leaves
-            // any value of the range, and refuses these, so they are
-            // refused here.
-            (
-                "64-bit sign-extending move of a byte",
-                after(100, vec![i(0xbf, 2, 2, 8, 0)], never(0x25, 2, 100)),
-            ),
-            (
-                "64-bit sign-extending move of 32 bits",
-                after(100, vec![i(0xbf, 2, 2, 32, 0)], never(0x25, 2, 100)),
-            ),
-            (
-                "sign-extending byte load of a spilled word",
-                after(
-                    100,
-                    vec![stx_dw(10, 2, -16), i(0x91, 2, 10, -16, 0)],
-                    never(0x25, 2, 100),
-                ),
-            ),
             // Linux forgets a 64-bit quotient's low half.
             (
                 "64-bit division",
@@ -6297,6 +6277,196 @@ mod tests {
         ];
         for (name, program) in &refused {
             let r = verify(program, Options::default()).expect_err(name);
+            assert_eq!(r.line, "R2 invalid mem access 'scalar'", "{name}");
+        }
+    }
+
+    /// The rows of the guest's `bpf-prog-arcs` and the ones `bpf-prog-ranges`
+    /// has beside them: what one arc of values tells of a scalar, as master
+    /// keeps it. Each reads through R2 where the jump it is about goes the
+    /// other way.
+    #[test]
+    fn an_arc_of_values_tells_what_bpf_prog_arcs_has_it_tell() {
+        let word = || ldx(0x18, 2, 10, -8);
+        let byte = || ldx(0x10, 2, 10, -8);
+        let mark = || ldx(0x00, 2, 1, 8);
+        let add = |dst: u8, imm: i32| i(0x07, dst, 0, 0, imm);
+        // The last jump, `code` of R2 and `imm` or `src`, is always taken,
+        // or never is; before it, jumps that reach `out` end the program.
+        let always =
+            |code: u8, src: u8, imm: i32| vec![i(code, 2, src, 1, imm), ldx(0x10, 0, 2, 0), exit()];
+        let never = |code: u8, src: u8, imm: i32| {
+            vec![i(code, 2, src, 1, imm), exit(), ldx(0x10, 0, 2, 0), exit()]
+        };
+        let program = |parts: &[Vec<Insn>]| {
+            let mut all = vec![mov(0, 0)];
+            all.extend(parts.iter().flatten());
+            let end = all.len() as i16;
+            if all.iter().any(|insn| insn.off == OUT) {
+                all.push(exit());
+            }
+            for (at, insn) in all.iter_mut().enumerate() {
+                if insn.off == OUT {
+                    insn.off = end - at as i16 - 1;
+                }
+            }
+            all
+        };
+        const OUT: i16 = i16::MAX;
+        // r3 = 1 << 32, r4 = r3 + 16.
+        let two32 = || {
+            vec![
+                mov(3, 1),
+                i(0x67, 3, 0, 0, 32),
+                i(0xbf, 4, 3, 0, 0),
+                add(4, 16),
+            ]
+        };
+        // Master and 7.0 take these.
+        let both: Vec<(&str, Vec<Vec<Insn>>)> = vec![
+            (
+                "equal, a low half below",
+                vec![vec![word(), i(0x26, 2, 0, OUT, 100)], never(0x15, 0, 110)],
+            ),
+            (
+                "not equal, a low half below",
+                vec![vec![word(), i(0x26, 2, 0, OUT, 100)], always(0x55, 0, 110)],
+            ),
+            (
+                "bits of a known 0",
+                vec![vec![mov(2, 0), ldx(0x00, 3, 1, 8)], never(0x4d, 3, 0)],
+            ),
+            (
+                "bits of a known 1 and an odd number",
+                vec![
+                    vec![mov(2, 1), ldx(0x00, 3, 1, 8), i(0x47, 3, 0, 0, 1)],
+                    always(0x4d, 3, 0),
+                ],
+            ),
+            (
+                "equal, bits that differ",
+                vec![vec![mark(), i(0x47, 2, 0, 0, 1)], never(0x15, 0, 4)],
+            ),
+            (
+                "the one multiple of 16 from 10 to 20",
+                vec![
+                    vec![
+                        mark(),
+                        i(0x57, 2, 0, 0, 0xf0),
+                        i(0x25, 2, 0, OUT, 20),
+                        i(0xa5, 2, 0, OUT, 10),
+                    ],
+                    always(0x15, 0, 16),
+                ],
+            ),
+            (
+                "a low half's sign extended by two shifts",
+                vec![
+                    vec![
+                        word(),
+                        i(0x66, 2, 0, OUT, 100),
+                        i(0x67, 2, 0, 0, 32),
+                        i(0xc7, 2, 0, 0, 32),
+                    ],
+                    never(0x65, 0, 100),
+                ],
+            ),
+        ];
+        // Master takes these, 7.0 does not.
+        let master: Vec<(&str, Vec<Vec<Insn>>)> = vec![
+            (
+                "past the least number and back",
+                vec![
+                    vec![word(), i(0x65, 2, 0, OUT, 7), add(2, -1), add(2, 1)],
+                    never(0x65, 0, 7),
+                ],
+            ),
+            (
+                "a stack pointer moved by up to the greatest number",
+                vec![vec![
+                    i(0xbf, 3, 10, 0, 0),
+                    add(3, -16),
+                    byte(),
+                    i(0x57, 2, 0, 0, 7),
+                    add(2, 7),
+                    i(0x0f, 3, 2, 0, 0),
+                    word(),
+                    i(0xc5, 2, 0, OUT, 8),
+                    i(0x0f, 3, 2, 0, 0),
+                ]],
+            ),
+            (
+                "a least value whose low half is none of the low half's",
+                vec![
+                    two32(),
+                    vec![
+                        word(),
+                        i(0xa5, 2, 0, OUT, 80),
+                        i(0x2d, 2, 4, OUT, 0),
+                        i(0x26, 2, 0, OUT, 16),
+                    ],
+                    always(0x3d, 3, 0),
+                ],
+            ),
+            (
+                "not 5 of any number",
+                vec![vec![word(), i(0x15, 2, 0, OUT, 5)], always(0x55, 0, 5)],
+            ),
+            (
+                "not 5 of any low half",
+                vec![vec![word(), i(0x16, 2, 0, OUT, 5)], always(0x56, 0, 5)],
+            ),
+            (
+                "64-bit sign-extending move of a byte",
+                vec![
+                    vec![word(), i(0x26, 2, 0, OUT, 100), i(0xbf, 2, 2, 8, 0)],
+                    never(0x25, 0, 100),
+                ],
+            ),
+            (
+                "64-bit sign-extending move of 32 bits",
+                vec![
+                    vec![word(), i(0x26, 2, 0, OUT, 100), i(0xbf, 2, 2, 32, 0)],
+                    never(0x25, 0, 100),
+                ],
+            ),
+            (
+                "sign-extending byte load of a spilled word",
+                vec![
+                    vec![
+                        word(),
+                        i(0x26, 2, 0, OUT, 100),
+                        stx_dw(10, 2, -16),
+                        i(0x91, 2, 10, -16, 0),
+                    ],
+                    never(0x25, 0, 100),
+                ],
+            ),
+        ];
+        // 7.0 takes these, master does not: -5 to -1 and 95 to 250 are kept
+        // as the shorter arc over both, from -5 to 250.
+        let neither: Vec<(&str, Vec<Vec<Insn>>)> = vec![
+            (
+                "from 95 up, of -5 to 250",
+                vec![
+                    vec![byte(), add(2, -5), i(0xa5, 2, 0, OUT, 95)],
+                    always(0x25, 0, 45),
+                ],
+            ),
+            (
+                "from 95 up in 32 bits, of -5 to 250",
+                vec![
+                    vec![byte(), i(0x04, 2, 0, 0, -5), i(0xa6, 2, 0, OUT, 95)],
+                    always(0x26, 0, 45),
+                ],
+            ),
+        ];
+        for (name, parts) in both.iter().chain(&master) {
+            let got = verify(&program(parts), Options::default());
+            assert!(got.is_ok(), "{name}: {:?}", got.err().map(|r| r.line));
+        }
+        for (name, parts) in &neither {
+            let r = verify(&program(parts), Options::default()).expect_err(name);
             assert_eq!(r.line, "R2 invalid mem access 'scalar'", "{name}");
         }
     }

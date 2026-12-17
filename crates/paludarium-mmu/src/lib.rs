@@ -1949,6 +1949,64 @@ impl PageRanges {
     }
 }
 
+/// What a `userfaultfd` protects a page from, in one byte: an access to a page
+/// without marks, as nearly every page is, looks at nothing more than that.
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+struct Marks(u8);
+
+impl Marks {
+    /// `UFFDIO_WRITEPROTECT` protected it (Linux's `_PAGE_UFFD_WP`): a
+    /// write faults to the `userfaultfd` its mapping is registered with for
+    /// [`Userfault::WP`].
+    const WP: Marks = Marks(1);
+    /// With [`Self::WP`], a write took the entry while its mapping
+    /// was not registered for [`Userfault::WP`]: Linux's `do_wp_page`
+    /// reuses the page (`wp_page_reuse`), which makes the entry writable
+    /// and keeps `_PAGE_UFFD_WP`, so a write to it faults no more until
+    /// `UFFDIO_WRITEPROTECT` protects it again.
+    const WP_WRITABLE: Marks = Marks(2);
+    const NONE: Marks = Marks(0);
+
+    /// `mark` if `on`, else none.
+    fn when(on: bool, mark: Marks) -> Marks {
+        if on { mark } else { Marks::NONE }
+    }
+    fn has(self, mark: Marks) -> bool {
+        self.0 & mark.0 != 0
+    }
+    fn add(&mut self, mark: Marks) {
+        self.0 |= mark.0;
+    }
+    /// Takes `mark` away; [`Self::WP_WRITABLE`] goes with [`Self::WP`],
+    /// which it only qualifies, so that a page left with no protection has
+    /// no marks again.
+    fn remove(&mut self, mark: Marks) {
+        self.0 &= !mark.0;
+        if !self.has(Marks::WP) {
+            self.0 &= !Marks::WP_WRITABLE.0;
+        }
+    }
+    /// What is left of `prot` for an access: no write with [`Self::WP`]
+    /// alone.
+    fn limit(self, prot: Prot) -> Prot {
+        if self == Marks::NONE {
+            prot
+        } else if self.write_protected() {
+            Prot(prot.0 & !Prot::WRITE.0)
+        } else {
+            prot
+        }
+    }
+    /// Whether [`Self::WP`] makes the entry read-only still.
+    fn write_protected(self) -> bool {
+        self.has(Marks::WP) && !self.has(Marks::WP_WRITABLE)
+    }
+    /// Whether they let a write through.
+    fn lets_write(self) -> bool {
+        self.limit(Prot::WRITE) == Prot::WRITE
+    }
+}
+
 /// One populated page: its protection and its contents. The contents are
 /// allocated on the first write; until then the page reads as zeros.
 struct Page {
@@ -1971,16 +2029,8 @@ struct Page {
     /// How many times the file had shrunk ([`PageSource::shrinks`]) when
     /// a private mapping copied the page.
     shrinks: u64,
-    /// `UFFDIO_WRITEPROTECT` protected it (Linux's `_PAGE_UFFD_WP`): a
-    /// write faults to the `userfaultfd` its mapping is registered with for
-    /// [`Userfault::WP`].
-    uffd_wp: bool,
-    /// With [`Self::uffd_wp`], a write took the entry while its mapping
-    /// was not registered for [`Userfault::WP`]: Linux's `do_wp_page`
-    /// reuses the page (`wp_page_reuse`), which makes the entry writable
-    /// and keeps `_PAGE_UFFD_WP`, so a write to it faults no more until
-    /// `UFFDIO_WRITEPROTECT` protects it again.
-    uffd_wp_writable: bool,
+    /// What a `userfaultfd` protects it from.
+    marks: Marks,
     /// Linux's `_PAGE_SOFT_DIRTY`: written since `clear_refs` cleared it,
     /// which write-protects the entry so that the next write sets it
     /// (`clear_soft_dirty`). An entry made in a mapping with `VM_SOFTDIRTY`
@@ -2020,8 +2070,7 @@ impl Page {
             cache: self.cache,
             pristine: self.pristine,
             shrinks: self.shrinks,
-            uffd_wp: self.uffd_wp,
-            uffd_wp_writable: self.uffd_wp_writable,
+            marks: self.marks,
             soft_dirty: self.soft_dirty,
             young: AtomicBool::new(false),
             lazy: self.lazy,
@@ -2032,18 +2081,7 @@ impl Page {
     /// while `UFFDIO_WRITEPROTECT` protects it, as Linux's
     /// `pte_mkuffd_wp` makes the entry read-only.
     fn access(&self) -> Prot {
-        if self.write_protected() {
-            Prot(self.prot.0 & !Prot::WRITE.0)
-        } else {
-            self.prot
-        }
-    }
-
-    /// Whether the entry is read-only for `UFFDIO_WRITEPROTECT`'s
-    /// protection: marked, and not made writable since
-    /// ([`Self::uffd_wp_writable`]).
-    fn write_protected(&self) -> bool {
-        self.uffd_wp && !self.uffd_wp_writable
+        self.marks.limit(self.prot)
     }
 
     /// What a [`ThreadTlb`] may do with it without the locks: what an
@@ -4195,8 +4233,7 @@ impl AddressSpaceData {
             pristine,
             // Made now, so no shrink so far can leave it past the end.
             shrinks: self.file_at(page).map_or(0, |(source, _)| source.shrinks()),
-            uffd_wp: false,
-            uffd_wp_writable: false,
+            marks: Marks::NONE,
             soft_dirty: self.mapping_at(page).is_some_and(|m| m.soft_dirty),
             young: AtomicBool::new(true),
             lazy: false,
@@ -4239,7 +4276,7 @@ impl AddressSpaceData {
                 // A uffd-wp marker's page gets a write-protected entry
                 // (`vmf_orig_pte_uffd_wp`).
                 let mut new = self.fresh(page, prot);
-                new.uffd_wp = self.uffd_marked(page);
+                new.marks = Marks::when(self.uffd_marked(page), Marks::WP);
                 *entry = Some(new);
             }
             Some(p) if self.may_be_truncated(page, p) => {
@@ -4255,7 +4292,7 @@ impl AddressSpaceData {
                     // The zap leaves a uffd-wp marker for a protected entry
                     // (`zap_install_uffd_wp_if_needed`).
                     let mut new = self.fresh(page, p.prot);
-                    new.uffd_wp = p.uffd_wp;
+                    new.marks = Marks::when(p.marks.has(Marks::WP), Marks::WP);
                     *entry = Some(new);
                     if fetched {
                         // The page shows other bytes than the instructions
@@ -4465,7 +4502,7 @@ impl AddressSpaceData {
         if pte.soft_dirty {
             entry |= pagemap::SOFT_DIRTY;
         }
-        if pte.uffd_wp {
+        if pte.marks.has(Marks::WP) {
             entry |= pagemap::UFFD_WP;
         }
         let shared = self.shared_at(page).is_some();
@@ -4865,10 +4902,13 @@ impl AddressSpaceData {
                     // Its entry is write-protected only if the child's mapping
                     // stays registered for it (`__copy_present_ptes`).
                     let mut child = page.share();
-                    child.uffd_wp &= kept_protection
+                    let kept = kept_protection
                         .range(..=address)
                         .next_back()
                         .is_some_and(|(_, &end)| address < end);
+                    if !kept {
+                        child.marks.remove(Marks::WP);
+                    }
                     // A pinned page stays the parent's own, and the child gets
                     // a copy now (`page_needs_cow_for_dma`).
                     let pinned =
@@ -5073,6 +5113,21 @@ impl AddressSpaceData {
             .or_else(|| self.mapping_at(addr).map(|m| m.prot))
     }
 
+    /// What [`Self::check`] holds an access to the page at `page` to, whose
+    /// entry `p` has marks.
+    #[cold]
+    fn marked_prot(&self, page: u64, p: &Page, access: Access) -> Prot {
+        // With `WP_ASYNC`, a write to a write-protected page clears the
+        // protection ([`Self::refresh`]), as `do_wp_page` does: the
+        // entry's own protection decides. So does one whose mapping is no
+        // longer registered for write protection, as `userfaultfd_pte_wp`
+        // needs the VMA's `VM_UFFD_WP`, and `do_wp_page` reuses the page.
+        let passes = access.is_write()
+            && p.marks.has(Marks::WP)
+            && (self.wp_async(page) || !self.wp_registered(page));
+        if passes { p.prot } else { p.access() }
+    }
+
     /// Checks that `[addr, addr+len)` may be accessed as `access`, else the
     /// fault at its first address that may not. With
     /// `creating`, the caller gives a page without an entry one next, so a
@@ -5117,21 +5172,10 @@ impl AddressSpaceData {
                     ..fault(at)
                 });
             }
-            // With `WP_ASYNC`, a write to a write-protected page clears the
-            // protection ([`Self::refresh`]), as `do_wp_page` does: the
-            // entry's own protection decides.
-            // So does one whose mapping is no longer registered for write
-            // protection, as `userfaultfd_pte_wp` needs the VMA's
-            // `VM_UFFD_WP`, and `do_wp_page` reuses the page.
             let prot = match lookup(directory, page) {
-                Some(p)
-                    if access.is_write()
-                        && p.uffd_wp
-                        && (self.wp_async(page) || !self.wp_registered(page)) =>
-                {
-                    Some(p.prot)
-                }
-                _ => self.prot_at(directory, page),
+                Some(p) if p.marks == Marks::NONE => Some(p.prot),
+                Some(p) => Some(self.marked_prot(page, p, access)),
+                None => self.mapping_at(page).map(|m| m.prot),
             };
             match prot {
                 Some(prot) if access.permitted(prot) => {
@@ -5222,7 +5266,9 @@ impl AddressSpaceData {
             // `can_follow_write_pte` never overrides it.
             let protected = match lookup(directory, page) {
                 Some(p) => {
-                    access == Access::ForceWrite && p.write_protected() && self.wp_registered(page)
+                    access == Access::ForceWrite
+                        && p.marks.write_protected()
+                        && self.wp_registered(page)
                 }
                 None => {
                     matches!(access, Access::Write | Access::ForceWrite) && self.uffd_marked(page)
@@ -5555,7 +5601,7 @@ impl AddressSpaceData {
             let ready = |page: u64| {
                 lookup(&directory, page).is_some_and(|p| {
                     !p.cow
-                        && !p.write_protected()
+                        && p.marks.lets_write()
                         && p.soft_dirty
                         && !p.lazy
                         && p.frame.get().is_some()
@@ -5613,13 +5659,16 @@ impl AddressSpaceData {
             // as a failed `do_anonymous_page` leaves the marker.
             let unprotect = access != Access::Setup && self.wp_async(page);
             if unprotect && let Some(Some(p)) = table.pages.get_mut(slot) {
-                p.uffd_wp = false;
+                p.marks.remove(Marks::WP);
             }
             // Without the mode, the entry keeps the mark, and becomes
             // writable (`wp_page_reuse`).
             let reused = access != Access::Setup && !self.wp_registered(page);
-            if reused && let Some(Some(p)) = table.pages.get_mut(slot) {
-                p.uffd_wp_writable |= p.uffd_wp;
+            if reused
+                && let Some(Some(p)) = table.pages.get_mut(slot)
+                && p.marks.has(Marks::WP)
+            {
+                p.marks.add(Marks::WP_WRITABLE);
             }
             if let Some(entry) = table.pages.get_mut(slot)
                 && !self.refresh(entry, page, prot, true)
@@ -5655,7 +5704,7 @@ impl AddressSpaceData {
                     .get_mut(&dir)
                     .and_then(|table| table.pages.get_mut(slot))
             {
-                p.uffd_wp = false;
+                p.marks.remove(Marks::WP);
             }
         }
         // Again, as a truncation may have come between the check and the
@@ -7047,7 +7096,9 @@ impl AddressSpaceData {
         for (page, mut entry) in pages {
             // Its pages are soft-dirty (`move_soft_dirty_pte`), and stay
             // write-protected only with its `userfaultfd`.
-            entry.uffd_wp &= userfault.is_some();
+            if userfault.is_none() {
+                entry.marks.remove(Marks::WP);
+            }
             entry.soft_dirty = true;
             let (dir, slot) = page_index(page - old + to);
             directory.entry(dir).or_insert_with(PageTable::new).pages[slot] = Some(entry);
@@ -7690,7 +7741,7 @@ impl AddressSpaceData {
                         continue;
                     }
                     match entry {
-                        Some(p) if p.uffd_wp => protected.push(page),
+                        Some(p) if p.marks.has(Marks::WP) => protected.push(page),
                         Some(_) => unprotected.push(page),
                         None => {}
                     }
@@ -7789,7 +7840,7 @@ impl AddressSpaceData {
             && registration.modes & Userfault::WP != 0
             && registration.modes & Userfault::WP_ASYNC == 0
             && mapping.prot.contains(Prot::WRITE)
-            && lookup(&directory, page).is_some_and(Page::write_protected)
+            && lookup(&directory, page).is_some_and(|p| p.marks.write_protected())
         {
             return Some((registration.context, UserfaultReason::Protected));
         }
@@ -7827,8 +7878,7 @@ impl AddressSpaceData {
             return;
         }
         let mut entry = self.fresh(page, prot);
-        entry.uffd_wp = true;
-        entry.uffd_wp_writable = false;
+        entry.marks = Marks::WP;
         self.recount(page, None, Some(&entry));
         let (dir, slot) = page_index(page);
         self.write_directory()
@@ -7847,8 +7897,7 @@ impl AddressSpaceData {
     fn userfault_mark(&mut self, start: u64, end: u64, protect: bool, markers: bool) {
         self.for_populated(start, end, |entry| {
             if let Some(page) = entry {
-                page.uffd_wp = protect;
-                page.uffd_wp_writable = false;
+                page.marks = Marks::when(protect, Marks::WP);
             }
         });
         if !protect {
@@ -8216,8 +8265,7 @@ impl AddressSpaceData {
                 ..entry
             };
         }
-        entry.uffd_wp = protect;
-        entry.uffd_wp_writable = false;
+        entry.marks = Marks::when(protect, Marks::WP);
         // `mfill_atomic_install_pte` makes a dirty entry; the zero page
         // of private memory (`mfill_atomic_pte_zeropage`) is not.
         entry.soft_dirty |= bytes.is_some() || shared.is_some();
@@ -8298,8 +8346,7 @@ impl AddressSpaceData {
         }
         let mut entry = self.page(page, prot);
         self.fill_from_file(page, &entry);
-        entry.uffd_wp = protect;
-        entry.uffd_wp_writable = false;
+        entry.marks = Marks::when(protect, Marks::WP);
         // A dirty entry (`mfill_atomic_install_pte`).
         entry.soft_dirty = true;
         self.recount(page, None, Some(&entry));
@@ -8433,8 +8480,7 @@ impl AddressSpaceData {
                 // Soft-dirty, so that the move shows (`move_present_ptes`).
                 Some(entry) if !zero => Page {
                     prot: dst_mapping.prot,
-                    uffd_wp: false,
-                    uffd_wp_writable: false,
+                    marks: Marks::NONE,
                     soft_dirty: true,
                     young: AtomicBool::new(true),
                     lazy: false,
@@ -9075,7 +9121,7 @@ impl AddressSpaceData {
                 marker = true;
             } else if let Some(pte) = lookup(&directory, page) {
                 table = true;
-                if pte.uffd_wp {
+                if pte.marks.has(Marks::WP) {
                     return Err(Errno::EINVAL);
                 }
                 empty |= pte.frame.get().is_none() && !pte.file && self.shared_at(page).is_none();
@@ -11863,6 +11909,21 @@ mod tests {
 
     fn frame_of(bytes: &[u8]) -> FrameBytes {
         FrameBytes::new(None, || page_words(bytes)).unwrap()
+    }
+
+    #[test]
+    fn a_page_unprotected_after_a_write_through_has_no_marks_left() {
+        let mut marks = Marks::WP;
+        marks.add(Marks::WP_WRITABLE);
+        assert!(marks.lets_write());
+        marks.remove(Marks::WP);
+        assert!(marks == Marks::NONE);
+
+        let mut marks = Marks::WP;
+        marks.add(Marks::WP_WRITABLE);
+        marks.remove(Marks::WP_WRITABLE);
+        assert!(marks == Marks::WP);
+        assert!(!marks.lets_write());
     }
 
     #[test]

@@ -109,6 +109,9 @@ pub fn normalize_in(root: &[u8], path: &[u8]) -> Result<Vec<u8>, Errno> {
 }
 /// `TMPFS_MAGIC`: what the in-memory filesystem calls itself.
 pub const TMPFS_MAGIC: u64 = 0x0102_1994;
+/// `NULL_FS_MAGIC`: what nullfs, the empty file system at the root of a
+/// mount namespace, calls itself.
+pub const NULL_FS_MAGIC: u64 = 0x4e55_4c4c;
 /// `BPF_FS_MAGIC`: what a BPF file system calls itself.
 pub const BPF_FS_MAGIC: u64 = 0xcafe_4a11;
 /// The size the in-memory filesystem reports, the memory `sysinfo` reports.

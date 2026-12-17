@@ -253,7 +253,7 @@ A listed case is compared only as a whole: while it is in the list, another
 difference in the same case goes unseen there. The runner's kernel still checks
 it on every pull request.
 
-A case of `diff_processes` marked `latest` is one only this job compares, for
+A case of `diff_processes` marked `latest` must match only in this job, for
 what only Linux master has:
 
 - It runs on the runner's kernel too, in every pull request. There it must run to

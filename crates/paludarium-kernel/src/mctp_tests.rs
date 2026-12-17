@@ -813,3 +813,24 @@ fn mctp_sockets_take_a_registered_buffer() {
     assert_eq!(e.get(seen + 0x100, 11), b"registered\0");
     assert_eq!(e.get(buf, 10), [0; 10]);
 }
+
+/// With no endpoint ID assigned, a message still goes out by hardware
+/// address, from `MCTP_ADDR_NULL`, as an endpoint asks for its ID (Linux
+/// master's 8af20defc4ed; 7.0 gives `EHOSTUNREACH`). Its tag has a key.
+#[test]
+fn a_send_by_hardware_address_needs_no_endpoint_id() {
+    let mut e = Env::new();
+    e.call(UNSHARE, [0x4000_0000, 0, 0, 0, 0, 0]);
+    let s = e.socket(SOCK_DGRAM, 0);
+    e.setsockopt(s, SOL_MCTP, 1, 1, 4);
+    for _ in 0..9 {
+        e.send(s, &mctp_ext(0, 1, 6, 0), 52, 5, "ext");
+    }
+    let mut unowned = mctp_ext(0, 1, 6, 0);
+    unowned[10] = 1;
+    e.send(s, &unowned, 52, 5, "unowned");
+    e.send(s, &mctp_name(0, 9, 1, 8), 12, 5, "routed");
+    let mut expected = vec!["ext: send=5"; 8];
+    expected.extend(["ext: send=-16", "unowned: send=5", "routed: send=-113"]);
+    check(&e.lines, &expected);
+}

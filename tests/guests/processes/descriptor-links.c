@@ -104,11 +104,9 @@ static void reads(const char *p, int fd, int kind) {
     opened("open W", open(p, O_WRONLY | O_NONBLOCK));
     opened("open NOFOLLOW", open(p, O_RDONLY | O_NOFOLLOW | O_NONBLOCK));
     opened("open PATH NOFOLLOW", open(p, O_PATH | O_NOFOLLOW));
-    // The socket's is ENXIO here.
-    if (kind != SOCKET) {
-        opened("open PATH", open(p, O_PATH));
-        opened("openat2", open2(p, 0));
-    }
+    opened("open PATH", open(p, O_PATH));
+    opened("openat2", open2(p, 0));
+    opened("open DIRECTORY", open(p, O_RDONLY | O_DIRECTORY | O_NONBLOCK));
     opened("openat2 NO_XDEV", open2(p, 1));
     opened("openat2 NO_MAGICLINKS", open2(p, 2));
     opened("openat2 NO_SYMLINKS", open2(p, 4));

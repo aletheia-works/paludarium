@@ -1,11 +1,11 @@
 //! What a network namespace keeps of its finished TCP connections, as
-//! Linux 7.0's `tcp_metrics.c` keeps it: for each pair of a local and a
+//! Linux master's `tcp_metrics.c` keeps it: for each pair of a local and a
 //! remote address, the round trip, its variation, the slow-start threshold,
 //! the congestion window and the reordering a connection between them ended
 //! with (`tcp_update_metrics`), which the next one starts from
-//! (`tcp_init_metrics`). Master has the same rules, but for clamping the
-//! window it takes to `TCP_MAX_SND_CWND` and adding nothing to a namespace
-//! that is going.
+//! (`tcp_init_metrics`). What master changed since 7.0, a bound on a locked
+//! congestion window and adding nothing to a namespace that is going, shows
+//! nowhere here.
 //!
 //! Linux's table holds at most five entries in each of its buckets and
 //! reuses the oldest of them; this one has no bound. There are no route

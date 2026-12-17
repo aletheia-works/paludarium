@@ -85,9 +85,10 @@ enum Purpose {
         made: Option<Made>,
     },
     /// The superblock of mount `mount` (`FS_CONTEXT_FOR_RECONFIGURE`), and
-    /// the options asked of it. `held` is the mount table of the namespace
-    /// `FSMOUNT_NAMESPACE` made, where the mount is found after the
-    /// namespace has ended, as Linux's context holds the superblock.
+    /// the options asked of it. `held` keeps the mount table of the
+    /// namespace `FSMOUNT_NAMESPACE` made, and is never read: it only keeps
+    /// the table, where the mount is found, alive after the namespace has
+    /// ended, as Linux's context holds the superblock.
     Reconfigure {
         mount: u64,
         asked: Box<Tmpfs>,

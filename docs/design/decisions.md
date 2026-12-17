@@ -243,7 +243,10 @@ criterion is read off CI's own records, so anyone can check it:
    in the same run without the JIT, that is in the `differential` job of the
    same `ci.yml` run, or in the `interpreter` run of the same night's
    `distro-programs.yml`. Each job's log names the case on its `FAILED` or
-   `DIFF` line, so the two logs show whether it is the same case. The
+   `DIFF` line, so the two logs show whether it is the same case. A failure
+   counts when nothing shows the case failing without the JIT: when only the
+   `differential-jit` job runs the case, or when the job without the JIT in
+   the same run was skipped or cancelled. The
    `differential-jit` job and the Debian comparison complement each other: the
    first compiles every block, its first instruction alone the first time it
    runs and all of it from the second, over

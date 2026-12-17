@@ -4,9 +4,9 @@
 //! acknowledgements, then `tcp_send_delayed_ack`'s 40 ms), and the tail loss
 //! probe of a write whose acknowledgement waits. It says when the bytes reach
 //! the peer, which [`super::Link`] then moves, and counts the segments that
-//! carry them, in Linux 7.0's order. Master has the same rules, except
-//! that it caps the delayed acknowledgement's time (`ato`) at 200 ms, where
-//! 7.0 caps it at the retransmission timeout.
+//! carry them, in Linux master's order. 7.0 has the same rules, except that
+//! it caps the delayed acknowledgement's time (`ato`) at the retransmission
+//! timeout, 201 ms here, where master caps it at 200 ms.
 //!
 //! A window is the room the peer's buffer has, which does not grow as
 //! Linux's does (`tcp_grow_window`). A segment is lost when the filter of
@@ -31,6 +31,8 @@ const MS: u64 = 1000;
 /// `TCP_ATO_MIN`, and what a delayed acknowledgement waits on a path whose
 /// round trip is short (`TCP_DELACK_MIN`).
 const DELAY: u64 = 40 * MS;
+/// `TCP_DELACK_MAX`, the most that time grows to.
+const DELAY_MAX: u64 = 200 * MS;
 /// `TCP_TIMEOUT_INIT`, `sysctl_tcp_synack_retries` and
 /// `sysctl_tcp_invalid_ratelimit`.
 const SYNACK: u64 = 1000 * MS;
@@ -530,7 +532,7 @@ impl Side {
             if since <= DELAY / 2 {
                 self.ato = self.ato / 2 + DELAY / 2;
             } else if since < self.ato {
-                self.ato = (self.ato / 2 + since).min(RTO);
+                self.ato = (self.ato / 2 + since).min(DELAY_MAX);
             } else if since > RTO {
                 self.more_quick();
             }
@@ -1285,7 +1287,7 @@ impl Flows {
             s.pingpong = 0;
             s.ato = DELAY;
         } else {
-            s.ato = (s.ato * 2).min(RTO);
+            s.ato = (s.ato * 2).min(DELAY_MAX);
         }
         self.send_ack(side);
     }

@@ -1,4 +1,4 @@
-//! `AF_MCTP` sockets, as Linux 7.0's `net/mctp` has them on a kernel built
+//! `AF_MCTP` sockets, as Linux master's `net/mctp` has them on a kernel built
 //! with `CONFIG_MCTP`: datagram sockets of the Management Component
 //! Transport Protocol, which reach the endpoint IDs the loopback has
 //! ([`crate::netlink`] adds them and their routes).
@@ -653,10 +653,16 @@ impl MctpSocket {
         let mut message = Vec::with_capacity(1 + len);
         message.push(kind);
         message.extend(payload()?);
-        // `mctp_local_output`: from the loopback's first address
-        // (`EHOSTUNREACH` for none), with a tag.
+        // `mctp_local_output`: from the loopback's first address, with a
+        // tag. A route ends at an address, so only a message out of the
+        // loopback may find none, and goes from `MCTP_ADDR_NULL` (Linux
+        // master's 8af20defc4ed, where 7.0 gives `EHOSTUNREACH`).
         let mut t = self.network.mctp.lock(now);
-        let src = *self.network.addresses().mctp.first().ok_or(EHOSTUNREACH)?;
+        let src = match self.network.addresses().mctp.first() {
+            Some(address) => *address,
+            None if out => NULL,
+            None => return Err(EHOSTUNREACH),
+        };
         let tag = if request & TAG_OWNER != 0 {
             let tag = if request & TAG_PREALLOC != 0 {
                 let wanted = request & TAG_MASK;

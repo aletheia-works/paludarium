@@ -3225,7 +3225,7 @@ fn has_link_timeout(chain: &[Request]) -> bool {
         .is_some_and(|r| r.opcode == timeout::OP_LINK_TIMEOUT && r.failed.is_none())
 }
 
-/// Whether Linux 7.0 hands `request` to an io-wq worker as it is issued
+/// Whether Linux master hands `request` to an io-wq worker as it is issued
 /// (`REQ_F_FORCE_ASYNC`, `io_queue_iowq`): with `IOSQE_ASYNC`, in a link
 /// with `IOSQE_IO_DRAIN` (`io_init_drain`), or as its operation's `prep`
 /// asks.
@@ -3238,12 +3238,16 @@ fn forces_async(request: &Request, chain: &[Request]) -> bool {
 }
 
 /// Whether `request`'s operation's `prep` hands it to io-wq
-/// (`REQ_F_FORCE_ASYNC`).
+/// (`REQ_F_FORCE_ASYNC`), as Linux master's does.
 fn prep_forces_async(request: &Request) -> bool {
     matches!(
         request.opcode,
         OP_FSYNC | splice::OP_SPLICE | splice::OP_TEE | net::OP_SHUTDOWN
-    ) || matches!(&request.work, Work::Fs(fs) if fs::forces_async(request.opcode, fs))
+    ) || match &request.work {
+        Work::Fs(fs) => fs::forces_async(request.opcode, fs),
+        Work::Net(net) => net.forces_async(),
+        _ => false,
+    }
 }
 
 /// `io_prep_async_link`: a request handed to an io-wq worker, and the rest

@@ -1,10 +1,10 @@
-//! What the verifier knows of a scalar: which of its bits are known, and
-//! the [`Arc`]s of values it and its low half lie in.
+//! What the verifier knows of a scalar: which of its bits are known, the
+//! [`Arc`]s of values it and its low half lie in, and the [`Step`] its
+//! values are apart.
 //!
 //! Linux master keeps the same of a register (Documentation/bpf's verifier
 //! page calls the known bits a "tnum"). What is known here is what master
-//! knows, but for what it keeps besides: the step its values are apart.
-//! It must never be more: every value master's register may hold is one
+//! knows. It must never be more: every value master's register may hold is one
 //! here, so a jump decided here goes the same way there, and a path master
 //! walks is walked here. And it is seldom less, as a program master takes
 //! should be taken here. So the closest answer is not the aim where
@@ -24,8 +24,10 @@ mod answers;
 mod arc;
 #[cfg(test)]
 mod known_bits;
+mod step;
 
 use arc::{Arc, HALF, WHOLE};
+use step::Step;
 
 /// The width an operation or a comparison works in.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -272,6 +274,7 @@ pub(super) struct Scalar {
     bits: Bits,
     whole: Arc<WHOLE>,
     half: Arc<HALF>,
+    step: Step,
 }
 
 /// What is known of the operand of an operation or a comparison, in the
@@ -296,6 +299,7 @@ impl Scalar {
         bits: Bits::ANY,
         whole: Arc::ALL,
         half: Arc::ALL,
+        step: Step::ANY,
     };
 
     /// The value 0, as [`Scalar::exact`] has it.
@@ -306,6 +310,7 @@ impl Scalar {
         },
         whole: Arc::one(0),
         half: Arc::one(0),
+        step: Step::ANY,
     };
 
     /// The value `v`.
@@ -314,6 +319,7 @@ impl Scalar {
             bits: Bits::exact(v),
             whole: Arc::one(v),
             half: Arc::one(v),
+            step: Step::ANY,
         }
     }
 
@@ -378,9 +384,31 @@ impl Scalar {
                 bits,
                 whole,
                 half: Arc::ALL,
+                step: if op == Op::Add {
+                    Scalar::added(a, b)
+                } else {
+                    Step::ANY
+                },
             }
             .settled_or_any(),
         )
+    }
+
+    /// The step of a sum of `a` and `b`: of the one not known, moved by
+    /// the known one (`b` if both are).
+    fn added(a: Scalar, b: Scalar) -> Step {
+        match (a.known(), b.known()) {
+            (_, Some(by)) => a.step.plus(a.whole.signed(), by),
+            (Some(by), None) => b.step.plus(b.whole.signed(), by),
+            (None, None) => Step::ANY,
+        }
+    }
+
+    /// The step of a product of `a` and `b`, known only as that of `a`
+    /// times a known `b`.
+    fn multiplied(a: Scalar, b: Scalar) -> Step {
+        b.known()
+            .map_or(Step::ANY, |by| a.step.times(a.whole.signed(), by))
     }
 
     /// The low half, the upper one 0 (`zext_32_to_64`): what a 32-bit
@@ -394,6 +422,9 @@ impl Scalar {
             bits: self.bits.cut(Width::W32),
             whole: Arc::new(least, greatest),
             half: self.half,
+            // The values change where any is 2^32 or more, by what the step
+            // need not divide.
+            step: if self.fits(32) { self.step } else { Step::ANY },
         }
     }
 
@@ -412,6 +443,11 @@ impl Scalar {
             bits: Bits::new(self.bits.known & mask, self.bits.unknown & mask),
             whole,
             half: if bytes == 4 { self.half } else { Arc::ALL },
+            step: if self.fits(bytes * 8) {
+                self.step
+            } else {
+                Step::ANY
+            },
         }
         .settled_or_any()
     }
@@ -437,7 +473,11 @@ impl Scalar {
         if size < 64 {
             s = s.truncated(size / 8);
         }
-        s.settled_or_any()
+        Scalar {
+            step: Step::ANY,
+            ..s
+        }
+        .settled_or_any()
     }
 
     /// The low `bytes` (1, 2 or 4) of this value sign-extended to `w`,
@@ -464,6 +504,7 @@ impl Scalar {
                         arc
                     },
                     half: if kept { self.half } else { arc.low() },
+                    step: Step::ANY,
                 }
             }
             Width::W32 if self.fits(8 * bytes - 1) => self.zero_extended(),
@@ -473,6 +514,7 @@ impl Scalar {
                     bits: bits.cut(w),
                     whole: Arc::ALL,
                     half: arc,
+                    step: Step::ANY,
                 }
                 .zero_extended()
             }
@@ -491,22 +533,27 @@ impl Scalar {
     /// values the bits allow; the low half's from the whole's and the
     /// whole's from the low half's (Linux asks this twice, but then the
     /// whole's ends have low halves the half holds, and nothing is left
-    /// for the second time); the bits from the values, the
-    /// values from the bits again, and the low half's from the whole's.
+    /// for the second time); the bits from the values and the step, the
+    /// values from the bits again; the whole's of the step, and the low
+    /// half's from the whole's. A value found to be the only one forgets
+    /// the step, as Linux's does, but not where the step leaves only one.
     /// `None` is facts that cannot all hold, as far as that shows.
     fn settled(self) -> Option<Scalar> {
         let mut bits = self.bits;
+        let mut step = self.step;
         let mut arcs = (Some(self.whole), Some(self.half));
-        let by_bits = |bits: &mut Bits, (whole, half): (Option<Arc<_>>, Option<Arc<_>>)| {
-            let whole: Option<Arc<_>> = whole.and_then(|arc| arc.meet(bits.arc()));
-            if let Some(only) = bits.only(whole.map_or((0, WHOLE), Arc::unsigned)) {
-                *bits = Bits::exact(only);
-                return (Some(Arc::one(only)), Some(Arc::one(only)));
-            }
-            let low = bits.cut(Width::W32);
-            (whole, half.and_then(|arc| arc.meet(low.arc())))
-        };
-        arcs = by_bits(&mut bits, arcs);
+        let by_bits =
+            |bits: &mut Bits, step: &mut Step, (whole, half): (Option<Arc<_>>, Option<Arc<_>>)| {
+                let whole: Option<Arc<_>> = whole.and_then(|arc| arc.meet(bits.arc()));
+                if let Some(only) = bits.only(whole.map_or((0, WHOLE), Arc::unsigned)) {
+                    *bits = Bits::exact(only);
+                    *step = Step::ANY;
+                    return (Some(Arc::one(only)), Some(Arc::one(only)));
+                }
+                let low = bits.cut(Width::W32);
+                (whole, half.and_then(|arc| arc.meet(low.arc())))
+            };
+        arcs = by_bits(&mut bits, &mut step, arcs);
         let half = arcs.0.zip(arcs.1).and_then(|(w, h)| h.meet(w.low()));
         arcs = (arcs.0.zip(half).and_then(|(w, h)| w.with_low(h)), half);
         let span = |(least, greatest)| Bits::spanning(least, greatest);
@@ -517,13 +564,20 @@ impl Scalar {
             let low = bits.cut(Width::W32).both(span(half.unsigned()));
             bits = bits.with_low(low);
         }
-        let (Some(whole), Some(half)) = by_bits(&mut bits, arcs) else {
+        // The lowest bits every value of the step has 0 are made so, as
+        // Linux does, though a bit known to be 1 there says no value is.
+        bits = bits.and(Bits::exact(
+            u64::MAX.checked_shl(step.low_zeros()).unwrap_or(0),
+        ));
+        let (Some(whole), Some(half)) = by_bits(&mut bits, &mut step, arcs) else {
             return None;
         };
+        let whole = step.cut(whole)?;
         Some(Scalar {
             bits,
             whole,
             half: half.meet(whole.low())?,
+            step,
         })
     }
 
@@ -547,12 +601,29 @@ impl Scalar {
         if matches!(op, Op::Div { .. }) && by == Some(0) {
             return Some(Scalar::ZERO);
         }
+        // What is known of the step is of the 64-bit values, in either
+        // width: a sum with a known number, and a product by one or a left
+        // shift by a known amount in 64 bits. BPF's x % 0 is x, and a
+        // remainder that leaves the dividend as it is forgets the step all
+        // the same.
+        let step = match op {
+            Op::Add => Scalar::added(a, b),
+            Op::Mul => Scalar::multiplied(a, b),
+            Op::Lsh if w == Width::W64 => {
+                by.map_or(Step::ANY, |k| a.step.times(a.whole.signed(), 1 << k))
+            }
+            _ => Step::ANY,
+        };
+        let a_kept = |a: Scalar| Scalar {
+            step: if by == Some(0) { a.step } else { Step::ANY },
+            ..a
+        };
         let (bits, whole, half) = match w {
             Width::W64 => {
                 let bits = Bits::of(op, w, a.bits, b.bits);
                 let Some(whole) = Operand::of(op, a.whole_operand(), b.whole_operand(), bits)
                 else {
-                    return Some(a.settled_or_any());
+                    return Some(a_kept(a).settled_or_any());
                 };
                 // The low half of these is the same operation of the low
                 // halves; a right shift's takes bits of the upper one.
@@ -583,17 +654,34 @@ impl Scalar {
                 let (a_low, b_low) = (a.half_operand(), b.half_operand());
                 let bits = Bits::of(op, w, a_low.bits, b_low.bits).cut(w);
                 let Some(half) = Operand::of(op, a_low, b_low, bits) else {
-                    return Some(a.zero_extended());
+                    return Some(a_kept(a).zero_extended());
+                };
+                // Linux works out the 64-bit values too, and keeps the step
+                // where none of those is 2^32 or more.
+                let (a_whole, b_whole) = (a.whole_operand(), b.whole_operand());
+                let whole = match op {
+                    Op::Add => a.whole.plus(b.whole),
+                    Op::Mul => a_whole.product(b_whole),
+                    _ => Arc::ALL,
                 };
                 let low = Scalar {
                     bits,
-                    whole: Arc::ALL,
+                    whole,
                     half,
+                    step,
                 };
                 return Some(low.zero_extended());
             }
         };
-        Some(Scalar { bits, whole, half }.settled_or_any())
+        Some(
+            Scalar {
+                bits,
+                whole,
+                half,
+                step,
+            }
+            .settled_or_any(),
+        )
     }
 
     /// How a comparison `a op b` in `w` goes: from what is known of them,
@@ -992,7 +1080,10 @@ mod tests {
 
     impl Scalar {
         fn holds_value(self, v: u64) -> bool {
-            v & !self.bits.unknown == self.bits.known && self.whole.holds(v) && self.half.holds(v)
+            v & !self.bits.unknown == self.bits.known
+                && self.whole.holds(v)
+                && self.half.holds(v)
+                && self.step.holds(v)
         }
     }
 
@@ -1001,8 +1092,21 @@ mod tests {
         let other = rng.edgy();
         let (low, low_other) = (v as i32, other as i32);
         let mut s = Scalar::ANY;
-        match rng.next() % 6 {
+        match rng.next() % 7 {
             0 => s = Scalar::exact(v),
+            // A step: one of the small ones, which multiplications make,
+            // or any.
+            6 => {
+                let step = match rng.next() % 3 {
+                    0 => 1 + rng.next() % 16,
+                    1 => 1 << (rng.next() % 16),
+                    _ => 1 + rng.next() % u64::from(u16::MAX),
+                };
+                s.step = Step::of(v, step as u16);
+                if rng.next().is_multiple_of(2) {
+                    s.whole = Arc::new(v.min(other), v.max(other));
+                }
+            }
             1 => s.whole = Arc::new(v.min(other), v.max(other)),
             2 => {
                 let (v, other) = (v as i64, other as i64);

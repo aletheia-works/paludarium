@@ -1157,6 +1157,23 @@ fn a_short_length_gets_no_pidfd_of_the_peer() {
     assert_eq!(ask(pair, 8), (0, 4, alone as u32 + 1));
     assert_eq!(ask(alone, 4).0, Errno(61).to_syscall_return());
 }
+/// An inet socket refuses `SO_PASSPIDFD_THREAD` both ways, and
+/// `SO_PEERPIDFD_THREAD`, which only an AF_UNIX socket records (Linux master
+/// since be3a5e06b9a1 and e10899b2a098).
+#[test]
+fn an_inet_socket_refuses_the_thread_pidfd_options() {
+    let mut f = network_fixture(&["127.0.0.1:80"]);
+    let fd = f.ret(41, [2, 1, 0, 0, 0, 0]);
+    f.mem.write(GuestAddr(DATA), &1u32.to_le_bytes()).unwrap();
+    let refused = Errno(95).to_syscall_return();
+    assert_eq!(f.ret(54, [fd, 1, 86, DATA, 4, 0]), refused);
+    for name in [86, 87] {
+        f.mem
+            .write(GuestAddr(DATA + 8), &4u32.to_le_bytes())
+            .unwrap();
+        assert_eq!(f.ret(55, [fd, 1, name, DATA, DATA + 8, 0]), refused);
+    }
+}
 /// `SIOCATMARK` is of streams alone, which have an out-of-band byte (Linux
 /// master since d119775f2bad).
 #[test]

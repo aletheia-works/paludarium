@@ -317,6 +317,10 @@ impl TaskRef {
     pub(crate) const fn test(id: u32, serial: u64) -> Self {
         Self { id, serial }
     }
+    /// Its serial, which a pidfs handle holds as the inode.
+    pub(crate) const fn serial(self) -> u64 {
+        self.serial
+    }
 }
 /// A task, group or session with its number in each nested PID namespace it
 /// is in, which still shows once it is gone, as the `struct pid` Linux keeps
@@ -358,6 +362,11 @@ pub(crate) struct Serials {
     /// The tasks made, the first process and every thread included, however
     /// their IDs were chosen, which `/proc/stat` shows as `processes`.
     made: u32,
+    /// What pidfs keeps of each ID in use that a pidfd, a socket's
+    /// credentials or a fanotify event has named, by its serial: Linux's
+    /// `pid->attr` stays from then until the `struct pid` is freed, and
+    /// `open_by_handle_at` opens only a task that has it.
+    attrs: std::collections::HashMap<u64, Arc<PidAttr>>,
 }
 impl Serials {
     fn bind(&mut self, id: u32) {
@@ -441,7 +450,8 @@ pub struct Processes {
     /// of with it.
     serials: Arc<Mutex<Serials>>,
     /// What pidfs keeps of each task a pidfd names ([`PidAttr`]), by the
-    /// serial of its ID, while a pidfd of it is open.
+    /// serial of its ID, while its ID is in use ([`Serials`] holds it) or
+    /// a pidfd or a socket's credentials still have it.
     pid_attrs: Mutex<std::collections::HashMap<u64, std::sync::Weak<PidAttr>>>,
     tasks: Arc<TaskCount>,
     /// The embedder's ceiling on RLIMIT_NOFILE, which no hard limit passes
@@ -2126,8 +2136,9 @@ impl Processes {
             return false;
         };
         let Some(parent) = entries.get(&entry.parent) else {
-            // The first process made it with CLONE_PARENT: its parent is
-            // outside, and no one here can wait for it.
+            // CLONE_PARENT made it from the first process, or from a process
+            // made that way: its parent is outside, and no one here can wait
+            // for it.
             let first = entry.space.is_first() && entry.space.init() == Some(pid);
             return entry.parent == 0 && !first;
         };
@@ -2522,8 +2533,9 @@ impl Processes {
         task.serial != 0 && self.serials().by_id.get(&task.id) == Some(&task.serial)
     }
     /// What pidfs keeps of `task` for its pidfds (Linux's `pid->attr`),
-    /// shared by them all: made with the first, in the PID namespace of the
-    /// process `task` is or is in, if it is there. A stale pidfd of a task
+    /// shared by them all: made with the first and kept while the ID is in
+    /// use, in the PID namespace of the process `task` is or is in, if it
+    /// is there. A stale pidfd of a task
     /// already reaped shares the one its pidfds had, with the exit it kept;
     /// with none, or for serial 0, it gets one of its own, with no namespace
     /// and no exit, as the ID may name another task now.
@@ -2553,15 +2565,27 @@ impl Processes {
         if let Some(attr) = attrs.get(&task.serial).and_then(std::sync::Weak::upgrade) {
             return attr;
         }
-        // Asked after the namespace was read: the ID still being `task`'s
-        // now means it was then too, as a serial is never handed out again.
-        if !self.refers(task) {
-            return PidAttr::new(None);
-        }
+        let attr = {
+            let mut serials = self.serials();
+            // Asked after the namespace was read: the ID still being
+            // `task`'s now means it was then too, as a serial is never
+            // handed out again.
+            if task.serial == 0 || serials.by_id.get(&task.id) != Some(&task.serial) {
+                return PidAttr::new(None);
+            }
+            let attr = PidAttr::new(space);
+            serials.attrs.insert(task.serial, Arc::clone(&attr));
+            attr
+        };
         attrs.retain(|_, attr| attr.strong_count() > 0);
-        let attr = PidAttr::new(space);
         attrs.insert(task.serial, Arc::downgrade(&attr));
         attr
+    }
+    /// Whether `task`'s ID is in use from that handing out and has what
+    /// pidfs keeps of it ([`Self::pid_attr`]), as Linux's
+    /// `pidfs_ino_get_pid` asks of `pid->attr`.
+    fn registered(&self, task: TaskRef) -> bool {
+        self.serials().attrs.contains_key(&task.serial)
     }
     /// Keeps the wait status `code` of task `id`, which is reaped, for the
     /// pidfds of it and the credentials of AF_UNIX sockets there are, as
@@ -2605,12 +2629,18 @@ impl Processes {
         // `allocate` or `set_tid` hands the ID out again while they are
         // still there.
         let mut serials = self.serials();
+        let mut kept = Vec::new();
         for &id in ids {
-            serials.by_id.remove(&id);
+            if let Some(serial) = serials.by_id.remove(&id) {
+                kept.extend(serials.attrs.remove(&serial));
+            }
             if let Some(space) = serials.spaces.remove(&id) {
                 space.leave(id);
             }
         }
+        // What pidfs kept goes after the lock, as its namespace may end.
+        drop(serials);
+        drop(kept);
     }
     /// Frees the ID of thread `tid`, which a tracer held as an exit it had
     /// not waited for, once it lets it go, unless it is a process's.
@@ -3503,8 +3533,9 @@ impl PidFd {
     }
     /// The pidfd `open_by_handle_at` makes from a pidfs handle naming inode
     /// `inode`, as Linux's `pidfs_fh_to_dentry` finds its `struct pid`
-    /// ([`PidFd::inode`]) and `pidfs_export_open` opens it: `ESTALE` once the
-    /// task, a process or a thread, is reaped or for one the caller's PID
+    /// ([`PidFd::inode`]) and `pidfs_export_open` opens it: `ESTALE` for a
+    /// task, a process or a thread, that nothing has named as a pidfd does
+    /// (no `pid->attr`), once it is reaped, or for one the caller's PID
     /// namespace `space` does not number. It is always opened for reading
     /// and writing, with the access asked for added, and keeps `O_NONBLOCK`,
     /// `O_CLOEXEC` and `O_EXCL` (`PIDFD_THREAD`, since bb6bc13c53e2) of
@@ -3518,7 +3549,10 @@ impl PidFd {
         let task = processes
             .task_of_serial(inode)
             .ok_or(crate::files::ESTALE)?;
-        if processes.process_of_task(task.id).is_none() || space.number(task.id) == 0 {
+        if !processes.registered(task)
+            || processes.process_of_task(task.id).is_none()
+            || space.number(task.id) == 0
+        {
             return Err(crate::files::ESTALE);
         }
         Ok(Self::new(

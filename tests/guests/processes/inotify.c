@@ -882,6 +882,67 @@ static int case_open_handles(void) {
     opened("self", by_handle(-10002, &self, 0), own_inode);
     return 0;
 }
+/* inotify-unnamed-handles: pidfs opens by its handle only a task something
+   has named (a pidfd, a socket's credentials, a fanotify event), which
+   Linux keeps as the task's pid->attr from then while it is there. Linux
+   gives inodes from a counter in batches for each CPU, so that of a task
+   no pidfd has named is not known: the handles after one that is are
+   tried, and each that opens is told apart by the PID its fdinfo shows. */
+static pid_t fdinfo_pid(long fd) {
+    char path[64], line[128];
+    snprintf(path, sizeof path, "/proc/self/fdinfo/%ld", fd);
+    FILE *info = fopen(path, "r");
+    pid_t pid = 0;
+    while (info && fgets(line, sizeof line, info))
+        if (sscanf(line, "Pid:\t%d", &pid) == 1) break;
+    if (info) fclose(info);
+    return pid;
+}
+static pid_t waiting_child(int gate) {
+    pid_t pid = fork();
+    if (pid == 0) {
+        char byte;
+        read(gate, &byte, 1);
+        _exit(0);
+    }
+    return pid;
+}
+static int case_unnamed_handles(void) {
+    int gate[2];
+    pipe(gate);
+    pid_t named = waiting_child(gate[0]);
+    int pidfd = syscall(SYS_pidfd_open, named, 0);
+    struct handle h;
+    int id = -1;
+    printf("handle=%ld\n", to_handle(pidfd, "", &h, 8, &id, AT_EMPTY_PATH));
+    unsigned long long base;
+    memcpy(&base, h.f, sizeof base);
+    pid_t unnamed = waiting_child(gate[0]);
+    int opened = 0;
+    for (unsigned long long inode = base + 1; inode <= base + 4096; inode++) {
+        memcpy(h.f, &inode, sizeof inode);
+        long fd = by_handle(-10002, &h, O_CLOEXEC);
+        if (fd < 0) continue;
+        opened += fdinfo_pid(fd) == unnamed;
+        close(fd);
+    }
+    printf("unnamed opened=%d\n", opened);
+    /* Named by a pidfd, which is closed: the handle opens from then. */
+    int later = syscall(SYS_pidfd_open, unnamed, 0);
+    struct stat st = {0};
+    fstat(later, &st);
+    close(later);
+    unsigned long long inode = st.st_ino;
+    memcpy(h.f, &inode, sizeof inode);
+    long fd = by_handle(-10002, &h, O_CLOEXEC);
+    printf("named later=%ld same=%d\n", fd < 0 ? fd : 0, fd >= 0 && fdinfo_pid(fd) == unnamed);
+    if (fd >= 0) close(fd);
+    write(gate[1], "xx", 2);
+    waitpid(named, NULL, 0);
+    waitpid(unnamed, NULL, 0);
+    printf("reaped=%ld\n", by_handle(-10002, &h, 0));
+    return 0;
+}
 /* The program case_running runs: it says it runs, then waits for the end
    of its input. */
 static int case_runner(void) {
@@ -1938,6 +1999,7 @@ int main(int argc, char **argv) {
     if (!strcmp(mode, "inotify-runner")) return case_runner();
     if (!strcmp(mode, "inotify-handles")) return case_handles();
     if (!strcmp(mode, "inotify-open-handles")) return case_open_handles();
+    if (!strcmp(mode, "inotify-unnamed-handles")) return case_unnamed_handles();
     if (!strcmp(mode, "inotify-unmount")) return case_unmount();
     if (!strcmp(mode, "inotify-close-order")) return case_close_order();
     if (!strcmp(mode, "dnotify-calls")) return case_dnotify_calls();

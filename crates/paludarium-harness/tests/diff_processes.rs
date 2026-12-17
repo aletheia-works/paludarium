@@ -768,6 +768,7 @@ mod linux {
         inotify_running => ("inotify-running", "inotify"),
         // Mounts a tmpfs in a mount namespace of its own.
         inotify_unmount => ("inotify-unmount", "inotify", root),
+        inotify_unnamed_handles => ("inotify-unnamed-handles", "inotify"),
         inotify_wait => ("inotify-wait", "inotify"),
         int3 => ("int3", "single-step"),
         invalid_clone => ("invalid-clone", "process"),

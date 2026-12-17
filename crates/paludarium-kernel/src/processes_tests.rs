@@ -1190,6 +1190,38 @@ mod process {
         assert!(syscall(&mut c, &mut ct, &cm, 56, [17, 0, 0, 0, 0, 0]) < 1 << 22);
     }
     #[test]
+    fn a_pidfd_handle_opens_only_a_task_something_has_named() {
+        const PIDFS: u64 = (-10002i64) as u64;
+        // CLONE_VM | FS | FILES | SIGHAND | THREAD.
+        const THREAD: u64 = 0x10f00;
+        let stale = Errno(116).to_syscall_return();
+        let (mut k, mut t, m) = setup();
+        let (_c, ct, _cm) = cloned(&mut k, &mut t, &m, 17);
+        assert!(syscall(&mut k, &mut t, &m, 56, [THREAD, 0, 0, 0, 0, 0]) < 1 << 22);
+        let (mut other, mut ot) = k.take_child().unwrap();
+        // pidfd_open with no flags, then with PIDFD_THREAD (O_EXCL).
+        for (tid, flags) in [(ct.tid, 0), (ot.tid, 0o200)] {
+            let serial = k.processes.task_ref(tid).serial();
+            m.write(GuestAddr(DATA), &8u32.to_le_bytes()).unwrap();
+            m.write(GuestAddr(DATA + 4), &0xfeu32.to_le_bytes())
+                .unwrap();
+            m.write_u64(GuestAddr(DATA + 8), serial).unwrap();
+            // No pidfd has named it: Linux's pid->attr is not there.
+            assert_eq!(
+                syscall(&mut k, &mut t, &m, 304, [PIDFS, DATA, 0, 0, 0, 0]),
+                stale
+            );
+            let pidfd = syscall(&mut k, &mut t, &m, 434, [u64::from(tid), flags, 0, 0, 0, 0]);
+            assert!(pidfd < 1 << 20, "{pidfd:#x}");
+            assert_eq!(syscall(&mut k, &mut t, &m, 3, [pidfd, 0, 0, 0, 0, 0]), 0);
+            // It stays once the pidfd is closed, while the task is there.
+            let opened = syscall(&mut k, &mut t, &m, 304, [PIDFS, DATA, 0, 0, 0, 0]);
+            assert!(opened < 1 << 20, "{opened:#x}");
+            assert_eq!(syscall(&mut k, &mut t, &m, 3, [opened, 0, 0, 0, 0, 0]), 0);
+        }
+        other.finish_thread(&mut ot, &m);
+    }
+    #[test]
     fn clone3_with_clone_newtime_keeps_the_exit_signal() {
         // CLONE_NEWTIME (0x80) is a bit of the exit signal in clone's
         // flags: the child of clone3 still has SIGCHLD, so a wait without

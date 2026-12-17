@@ -379,7 +379,9 @@ kernel.
   connectable one of a file outside the mount's directory). Anyone may open
   a pidfs handle, from a pidfd or `FD_PIDFS_ROOT`, with only the flags a pidfd
   opens with (`EINVAL` for others): it is a pidfd of its process or thread
-  while that is not reaped and the caller's PID namespace numbers it, always
+  while that is not reaped and the caller's PID namespace numbers it, if a
+  pidfd, a socket's credentials or a fanotify event has named it since it
+  began (`ESTALE` for one nothing has named), always
   opened for reading and writing, with `O_NONBLOCK` and `O_CLOEXEC` as asked,
   which `F_GETFL` shows, and `PIDFD_THREAD` with `O_EXCL`, as Linux master
   opens it. Elsewhere decoding needs `CAP_DAC_READ_SEARCH` (`EPERM`). A tmpfs

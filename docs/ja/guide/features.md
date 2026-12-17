@@ -3229,7 +3229,10 @@ master の動作を確かめており、本物のカーネルとは比べてい�
   起動時刻（`btime`）はその分だけ早くなります。実時間の時計は
   動きません。それらの時計での絶対時刻も待つ側の時計のもので、`clock_nanosleep`、
   `timer_settime`、`timerfd_settime`、`FUTEX_WAIT_BITSET`、`futex_waitv`、futex2 の
-  `futex_wait` の待ちは、待つ側の時計がその時刻になると終わります。`clone` は、Linux と同じく
+  `futex_wait` の待ちは、待つ側の時計がその時刻になると終わります。io_uring も Linux の master と
+  同じくそうで、`IORING_TIMEOUT_ABS` のタイムアウトの時刻は出した側が読むその時計のもの、更新の時刻は
+  更新するタイムアウトの時計のもの、`IORING_ENTER_ABS_TIMER` の待ちの時刻はリングの時計のものです。
+  `clone` は、Linux と同じく
   `CLONE_FS` 付きの `CLONE_NEWNS` と `CLONE_SYSVSEM` 付きの `CLONE_NEWIPC` を `EINVAL`
   で断ります。`/proc/<pid>/ns`（と `/proc/thread-self/ns`、`/proc/<pid>/task/<tid>/ns`）
   には Linux と同じ 10 個のリンクがあり、`uts:[4026531838]` のように読めます。最初の

@@ -3815,7 +3815,11 @@ kernel.
   real-time clock does not move. An absolute time on those clocks is the
   waiter's too, for `clock_nanosleep`, `timer_settime`, `timerfd_settime`,
   `FUTEX_WAIT_BITSET`, `futex_waitv` and futex2's `futex_wait`: the wait
-  ends when the waiter's clock reaches it. `clone` refuses
+  ends when the waiter's clock reaches it. So is io_uring's, as Linux
+  master has it: an `IORING_TIMEOUT_ABS` timeout's time is on its clock as
+  the submitter reads it, an update's on the clock of the timeout it
+  updates, and an `IORING_ENTER_ABS_TIMER` wait's on the ring's clock.
+  `clone` refuses
   `CLONE_NEWNS` with `CLONE_FS` and `CLONE_NEWIPC` with `CLONE_SYSVSEM`
   (`EINVAL`), as Linux does. `/proc/<pid>/ns` (and `/proc/thread-self/ns`
   and `/proc/<pid>/task/<tid>/ns`) has Linux's ten links, which read as

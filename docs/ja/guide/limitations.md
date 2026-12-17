@@ -1937,9 +1937,11 @@ paludarium は、まだ若いプロジェクトです。次のことは、今は
   `ERANGE` になります。Linux では受け付けます。稼働時間もその時間です。
   起動時刻の時計がホストの休止した時間を数えるのは、Linux と macOS だけです。Windows と
   WebAssembly では単調時計と同じです。
-  io_uring の絶対時刻のタイムアウト（`IORING_TIMEOUT_ABS` と、`io_uring_enter` の
-  `IORING_ENTER_ABS_TIMER`）にはオフセットを当てません。これは Linux 7.0 と同じで、Linux の
-  master（9cc6bac1bebf と 45d2b37a37ab 以降）では待つ側の時計のものとして受け取ります。
+  io_uring の絶対時刻（`IORING_TIMEOUT_ABS` とその更新、`io_uring_enter` の
+  `IORING_ENTER_ABS_TIMER`）は、Linux の master（9cc6bac1bebf と 45d2b37a37ab 以降）と同じく、
+  呼んだ側の time 名前空間の時計のものです（更新の時刻は、dad82eb1805d 以降と同じく、更新する
+  タイムアウトの時計のものです）。差分テストを動かす Linux 7.0 は最初の名前空間の時計のものとして
+  受け取るので、単体テストだけで確かめています。
   最初の PID 名前空間の `pid_max` は、ホストのものに
   よらず、Linux の最大の 4194304 から始まります。登録したプロセスが、ほかのプロセスと記述子を
   共有したまま終わって登録が残ったメッセージキューは、なくなるときに、その

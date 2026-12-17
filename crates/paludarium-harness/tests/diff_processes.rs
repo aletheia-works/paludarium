@@ -1686,6 +1686,8 @@ mod linux {
         // Makes a network namespace with `lo` up (CAP_SYS_ADMIN, CAP_NET_ADMIN).
         uring_send_zc => ("uring-send-zc", "uring-zc", root),
         uring_thread_exit => ("uring-thread-exit", "uring-thread-exit"),
+        // Only Linux master takes io_uring's absolute times on the time namespace's clocks; making the namespace needs CAP_SYS_ADMIN.
+        uring_time_latest => ("uring-time-latest", "uring-time-latest", root, latest),
         uring_waitid => ("uring-waitid", "uring-waitid"),
         // Only Linux master zeros the rest of a 32-byte completion that is no request's, and refuses one to a ring of 16-byte ones.
         uring_wide_latest => ("uring-wide-latest", "uring-rings-latest", latest),

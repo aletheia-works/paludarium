@@ -2404,10 +2404,13 @@ still follow 7.0 and are moving to master
   since then moves a clock below 0 and is `ERANGE`, where Linux takes it;
   the uptime is that time too. The boot-time clock counts the time the
   host was suspended only on Linux and macOS: on Windows and in
-  WebAssembly it is the monotonic clock. An absolute io_uring timeout
-  (`IORING_TIMEOUT_ABS`, and `IORING_ENTER_ABS_TIMER` for `io_uring_enter`)
-  takes no offset, as in Linux 7.0, where Linux master
-  (since 9cc6bac1bebf and 45d2b37a37ab) takes it on the waiter's clock.
+  WebAssembly it is the monotonic clock. An absolute io_uring time
+  (`IORING_TIMEOUT_ABS` and its updates, and `IORING_ENTER_ABS_TIMER` for
+  `io_uring_enter`) is on the caller's time namespace's clock, as in Linux
+  master since 9cc6bac1bebf and 45d2b37a37ab (an update's on the clock of
+  the timeout it updates since dad82eb1805d). Linux 7.0, the kernel the
+  differential tests run on, takes it on the first namespace's clocks, so
+  only unit tests check it.
   The first PID namespace's `pid_max` starts at 4194304,
   Linux's highest, whatever the host's is. A message queue that goes with
   a registration its process left (it ended while another shared its

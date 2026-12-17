@@ -41771,9 +41771,9 @@ static int time_offsets_case(void) {
    clock_nanosleep, timer_settime, timerfd_settime and the futex waits. Each
    wait is to 50 ms from now on the waiter's clock, or to a time past, and a
    SIGALRM after 3 s ends one that waits on another clock. Only whether
-   each ended in time, and how, is compared. io_uring's absolute timeouts
-   are left out: they take the offsets since Linux 7.1, and the CI runners'
-   kernels differ there. */
+   each ended in time, and how, is compared. io_uring's absolute times
+   take the offsets since Linux 7.1, which the CI runners' 7.0 kernels do
+   not, and are in uring-time-latest.c. */
 static void ow_alarm(int sig) { (void)sig; }
 static long long ow_at(clockid_t id, long long from_now) { return to_clock(id) + from_now; }
 static struct timespec ow_ts(long long ns) {

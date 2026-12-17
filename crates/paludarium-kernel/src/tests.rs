@@ -10359,17 +10359,19 @@ mod io_uring {
         assert_eq!(now(&f), 170 * MS);
     }
 
-    /// Linux 7.0 takes the absolute time of an `IORING_TIMEOUT_ABS` timeout
-    /// and of an `IORING_ENTER_ABS_TIMER` wait on the first time namespace's
-    /// clocks, whatever the caller's namespace. Master's 9cc6bac1bebf and
-    /// 45d2b37a37ab (v7.1) move it by the caller's offsets; the CI runners'
-    /// 7.0 kernels do not have them.
+    /// The absolute time of an `IORING_TIMEOUT_ABS` timeout, of its update
+    /// and of an `IORING_ENTER_ABS_TIMER` wait is on the caller's time
+    /// namespace's clock, as in Linux master: an update's on the clock of
+    /// the timeout it updates, a wait's on the ring's. The CI runners' 7.0
+    /// kernels take it on the first namespace's clocks.
     #[test]
-    fn absolute_io_uring_times_ignore_the_time_namespace_as_linux_7_0_does() {
+    fn absolute_io_uring_times_are_the_caller_s_time_namespace_s() {
+        use paludarium_host::ClockId;
         const MS: u64 = 1_000_000;
         let mut f = fixture();
         at_time(&f, 10 * SECOND);
-        // The caller enters a time namespace 100 s ahead on both clocks.
+        // The caller enters a time namespace 100 s ahead on the monotonic
+        // clock and 200 s on the boot-time one.
         let path = DATA + 0x1800;
         assert_eq!(f.ret(272, &[0x80]), 0);
         f.mem
@@ -10377,7 +10379,7 @@ mod io_uring {
             .unwrap();
         let fd = f.ret(2, &[path, 1]);
         assert!(fd < 1024, "{}", fd as i64);
-        let offsets = b"monotonic 100 0\nboottime 100 0\n";
+        let offsets = b"monotonic 100 0\nboottime 200 0\n";
         f.mem.write(GuestAddr(path + 0x100), offsets).unwrap();
         let length = offsets.len() as u64;
         assert_eq!(f.ret(1, &[fd, path + 0x100, length]), length);
@@ -10390,29 +10392,78 @@ mod io_uring {
         assert_eq!(f.ret(308, &[fd, 0]), 0);
         assert_eq!(f.ret(228, &[1, path + 0x200]), 0);
         assert_eq!(f.mem.read_u64(GuestAddr(path + 0x200)).unwrap(), 110);
-        // 11 s and 12 s, long past on the caller's clocks, are still ahead.
+        // 111 s and 212 s are 11 s and 12 s on the host; the realtime clock
+        // is no namespace's.
         let r = ring(&mut f);
         let at = DATA + 0x100;
-        let monotonic = timeout(&f, TIMEOUT, 1, at, 11 * SECOND, 1, 0);
-        let boottime = timeout(&f, TIMEOUT, 2, at + 16, 12 * SECOND, 1 | 4, 0);
-        assert_eq!(batch(&mut f, &r, &[monotonic, boottime]), []);
+        let monotonic = timeout(&f, TIMEOUT, 1, at, 111 * SECOND, 1, 0);
+        let boottime = timeout(&f, TIMEOUT, 2, at + 16, 212 * SECOND, 1 | 4, 0);
+        let realtime = timeout(&f, TIMEOUT, 3, at + 32, 1013 * SECOND, 1 | 8, 0);
+        assert_eq!(batch(&mut f, &r, &[monotonic, boottime, realtime]), []);
+        // A time before the offset is long past.
+        let past = timeout(&f, TIMEOUT, 4, at + 48, 50 * SECOND, 1, 0);
+        let slot = u32_at(&f, r.rings + 4) & 3;
+        push(&mut f, &r, slot, &past);
+        assert_eq!(f.ret(426, &[r.fd, 1, 1, GETEVENTS]), 1);
+        assert_eq!(reap(&mut f, &r), [(4, -62)]);
+        assert_eq!(f.host.clock(ClockId::Monotonic).unwrap(), 10 * SECOND);
+        // Updates are on the clock of the timeout: 214 s on the boot-time
+        // one is 14 s, and 1012 s on the realtime one not moved.
+        let (later_at, sooner_at) = (DATA + 0x180, DATA + 0x190);
+        f.mem.write_u64(GuestAddr(later_at), 214).unwrap();
+        f.mem.write_u64(GuestAddr(later_at + 8), 0).unwrap();
+        f.mem.write_u64(GuestAddr(sooner_at), 1012).unwrap();
+        f.mem.write_u64(GuestAddr(sooner_at + 8), 0).unwrap();
+        let updates = [
+            timeout_remove(5, 2, 2 | 1, later_at),
+            timeout_remove(6, 3, 2 | 1, sooner_at),
+        ];
+        assert_eq!(batch(&mut f, &r, &updates), [(5, 0), (6, 0)]);
         assert_eq!(later(&mut f, &r, 11 * SECOND - 1), []);
         assert_eq!(later(&mut f, &r, 11 * SECOND), [(1, -62)]);
-        assert_eq!(later(&mut f, &r, 12 * SECOND), [(2, -62)]);
-        // A wait until 12.05 s ends then, not at once.
+        assert_eq!(later(&mut f, &r, 12 * SECOND), [(3, -62)]);
+        assert_eq!(later(&mut f, &r, 14 * SECOND - 1), []);
+        assert_eq!(later(&mut f, &r, 14 * SECOND), [(2, -62)]);
+        // A linked timeout's update too: 115 s is 15 s.
+        let (ends, buf) = (DATA + 0x300, DATA + 0x800);
+        assert_eq!(f.ret(293, &[ends, 0]), 0);
+        let mut read = rw(22, u64::from(u32_at(&f, ends)), u64::MAX, buf, 8);
+        read[1] = 4;
+        read[32..40].copy_from_slice(&7u64.to_le_bytes());
+        let link = timeout(&f, LINK_TIMEOUT, 8, at, 60 * SECOND, 0, 0);
+        assert_eq!(batch(&mut f, &r, &[read, link]), []);
+        f.mem.write_u64(GuestAddr(later_at), 115).unwrap();
+        let update = timeout_remove(9, 8, 2 | 16 | 1, later_at);
+        assert_eq!(batch(&mut f, &r, &[update]), [(9, 0)]);
+        assert_eq!(later(&mut f, &r, 15 * SECOND - 1), []);
+        assert_eq!(later(&mut f, &r, 15 * SECOND), [(8, -62), (7, -125)]);
+        // A wait until 115.05 s ends at 15.05 s, not at once.
         let (arg, ts) = (DATA + 0x600, DATA + 0x640);
         f.mem.write(GuestAddr(arg), &[0; 24]).unwrap();
         f.mem.write_u64(GuestAddr(arg + 16), ts).unwrap();
-        f.mem.write_u64(GuestAddr(ts), 12).unwrap();
+        f.mem.write_u64(GuestAddr(ts), 115).unwrap();
         f.mem.write_u64(GuestAddr(ts + 8), 50 * MS).unwrap();
+        let abs_wait = GETEVENTS | 1 << 3 | 1 << 5;
         assert_eq!(
-            f.ret(426, &[r.fd, 0, 1, GETEVENTS | 1 << 3 | 1 << 5, arg, 24]),
+            f.ret(426, &[r.fd, 0, 1, abs_wait, arg, 24]),
             errno(Errno(62))
         );
+        let now = f.host.clock(ClockId::Monotonic).unwrap();
+        assert_eq!(now, 15 * SECOND + 50 * MS);
+        // On a boot-time ring, 219 s is past at 20 s on the host's boot-time
+        // clock, though not on the monotonic one's offset.
+        f.host.set_clock(ClockId::Boottime, 20 * SECOND);
+        let reg = DATA + 0x700;
+        f.mem.write(GuestAddr(reg), &7u32.to_le_bytes()).unwrap();
+        f.mem.write(GuestAddr(reg + 4), &[0; 12]).unwrap();
+        assert_eq!(f.ret(427, &[r.fd, CLOCK, reg, 0]), 0);
+        f.mem.write_u64(GuestAddr(ts), 219).unwrap();
+        f.mem.write_u64(GuestAddr(ts + 8), 0).unwrap();
         assert_eq!(
-            f.host.clock(paludarium_host::ClockId::Monotonic).unwrap(),
-            12 * SECOND + 50 * MS
+            f.ret(426, &[r.fd, 0, 1, abs_wait, arg, 24]),
+            errno(Errno(62))
         );
+        assert_eq!(f.host.clock(ClockId::Monotonic).unwrap(), now);
     }
 
     #[test]

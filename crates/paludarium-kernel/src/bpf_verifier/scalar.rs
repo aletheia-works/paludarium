@@ -22,6 +22,9 @@
 //!   jump tells also narrows the register as Linux 7.0 carries it over
 //!   ([`Scalar::holds`]).
 
+#[cfg(test)]
+mod known_bits;
+
 /// The width an operation or a comparison works in.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(super) enum Width {

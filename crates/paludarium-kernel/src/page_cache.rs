@@ -1422,6 +1422,11 @@ impl paludarium_mmu::PageSource for FilePages {
             Ok(())
         }
     }
+    fn release(&self, offset: u64, len: u64) {
+        if self.shmem() {
+            self.file.uncharge(offset, len);
+        }
+    }
     /// Whether the memfd holds the page, as shmem's page cache has a folio
     /// there; any other file holds every page.
     fn holds(&self, offset: u64) -> bool {
@@ -1999,6 +2004,9 @@ impl FileHandle for CoherentFile {
     }
     fn charge(&self, offset: u64, len: u64) -> Result<(), Errno> {
         self.inner.charge(offset, len)
+    }
+    fn uncharge(&self, offset: u64, len: u64) {
+        self.inner.uncharge(offset, len);
     }
     fn huge_placement(&self) -> bool {
         self.inner.huge_placement()

@@ -391,6 +391,9 @@ impl FileHandle for Memfd {
     fn charge(&self, offset: u64, len: u64) -> Result<(), Errno> {
         self.file.charge(offset, len)
     }
+    fn uncharge(&self, offset: u64, len: u64) {
+        self.file.uncharge(offset, len);
+    }
     fn fault(&self, offset: u64, order: u8, advised: Option<bool>) -> Result<(), Errno> {
         self.file.fault(offset, order, advised)
     }

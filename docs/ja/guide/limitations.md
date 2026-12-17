@@ -129,6 +129,14 @@ paludarium は、まだ若いプロジェクトです。次のことは、今は
   （f9e450420da2 から）と同じく、どのファイルにも入ります。CI のランナーの Linux 7.0 では
   fs-verity のあるファイルシステムだけです。差分テストは `stx_attributes` だけを比べ、
   マスクは単体テストで確かめています。ここに fs-verity のファイルはありません。
+- **満杯の tmpfs で、ファイルにあるページへの `userfaultfd` の詰め込み**：
+  マウントが満杯の shmem のファイルを共有で張ったマッピングに `UFFDIO_COPY` や
+  `UFFDIO_ZEROPAGE` をすると、ファイルのページキャッシュに既にあるページは、Linux の master と
+  同じく `EEXIST` になります。master は、ページをマウントに数える前にページキャッシュを
+  見るためです。CI の Linux 7.0 は先に数えるので `ENOMEM` です。master の順はソース
+  （`__mfill_atomic_pte`、`shmem_mfill_filemap_add`）を読んで決めたもので、master のカーネルでは
+  動かしていません。差分テストで比べるのは、どちらも `ENOMEM` になる guard と穴だけで、
+  ファイルにあるページは単体テストで確かめています。
 - **pidfd で Linux 7.0 と違うところ**：どれも Linux の master に従い、7.0 と違うところは
   単体テストだけで確かめています。`PIDFD_GET_INFO` は master の 88 バイトの構造体を埋めます。
   `coredump_code` が `supported_mask` の前にあります（701f7f4fbabb。7.0 の構造体は 80 バイトで、

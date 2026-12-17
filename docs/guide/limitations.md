@@ -148,6 +148,15 @@ still follow 7.0 and are moving to master
   the CI runners, says it only for a file system with fs-verity. The
   differential test compares `stx_attributes` only; a unit test covers the
   mask. No file here has fs-verity.
+- **A `userfaultfd` fill of a full tmpfs at a page its file has**:
+  `UFFDIO_COPY` and `UFFDIO_ZEROPAGE` into a shared mapping of a shmem file
+  whose mount is full give `EEXIST` for a page the file's page cache already
+  has, as Linux master does: it looks in the page cache before it charges
+  the page to the mount. Linux 7.0, on the CI runners, charges first and
+  gives `ENOMEM`. Master's order comes from reading its source
+  (`__mfill_atomic_pte`, `shmem_mfill_filemap_add`); it has not been run on
+  a master kernel. The differential tests compare only a guard and a hole,
+  which are `ENOMEM` in both; a unit test covers the page the file has.
 - **Where Linux 7.0 differs in pidfds**: these follow Linux master, and where
   7.0 differs the unit tests alone check them. `PIDFD_GET_INFO` fills
   master's 88-byte struct, whose `coredump_code` comes before

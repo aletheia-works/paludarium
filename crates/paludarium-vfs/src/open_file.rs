@@ -196,6 +196,12 @@ impl FileHandle for MemFile {
         };
         contents.charge_holes(offset, len)
     }
+    fn uncharge(&self, offset: u64, len: u64) {
+        let mut n = lock(&self.node);
+        if let Kind::File(contents) = &mut n.kind {
+            contents.uncharge_holes(offset, len);
+        }
+    }
     fn fault(&self, offset: u64, order: u8, advised: Option<bool>) -> Result<(), Errno> {
         let mut n = lock(&self.node);
         let Kind::File(contents) = &mut n.kind else {

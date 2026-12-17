@@ -2928,6 +2928,11 @@ pub trait PageSource: Send + Sync {
         let _ = (offset, len);
         Ok(())
     }
+    /// Gives back what [`Self::allocate`] took for a `userfaultfd` fill
+    /// that then failed (`shmem_mfill_filemap_remove`).
+    fn release(&self, offset: u64, len: u64) {
+        let _ = (offset, len);
+    }
     /// Whether the file holds the page at `offset`, written or allocated,
     /// as shmem's page cache has a folio there (`filemap_get_entry`);
     /// `true` when it cannot tell.
@@ -8196,8 +8201,12 @@ impl AddressSpaceData {
     /// A page of a shmem file's mapping past the file's end is `EFAULT`
     /// (`mfill_file_over_size`), ahead of `EEXIST`; a shared mapping's is
     /// looked for first ([`Self::userfault_fill_past_end`]). A shared one that the
-    /// file's page cache has is `EEXIST` (`shmem_add_to_page_cache`), and
-    /// the new page is the file's, written back to it; a private one gets
+    /// file's page cache has is `EEXIST` (`shmem_add_to_page_cache`); then
+    /// the page is charged to the file's mount, `ENOMEM` when that is full,
+    /// before the entry is looked at, a guard's included, as Linux master's
+    /// `__mfill_atomic_pte` adds the page to the file before
+    /// `mfill_atomic_install_pte` (7.0 charged before the page cache too).
+    /// The new page is the file's, written back to it; a private one gets
     /// a page of its own, as Linux fills a hole of a `MAP_PRIVATE` shmem
     /// mapping with anonymous memory, whatever the file has there.
     pub fn userfault_fill(
@@ -8223,26 +8232,36 @@ impl AddressSpaceData {
         let poisoned = self.poisoned(page);
         let marked = self.uffd_markers.contains(page);
         let zero_page = bytes.is_none() && !file && shared.is_none();
-        if lookup(&directory, page).is_some()
-            || self.guarded(page)
-            || (poisoned && zero_page)
-            || (marked && zero_page)
-            || shared.is_some_and(|shared| shared.pages.has(page.wrapping_add(shared.shift)))
+        if shared.is_some_and(|shared| shared.pages.has(page.wrapping_add(shared.shift)))
             || (file && shared.is_some() && self.shmem_holds(page))
         {
             return Err(Errno::EEXIST);
         }
-        // A shmem file's page is charged to its mount first, `ENOMEM` when
-        // that is full (`shmem_mfill_atomic_pte`).
-        if file
-            && let Some(shared) = shared
-            && let Some(source) = &shared.pages.source
-            && source.shmem()
-            && source
-                .allocate(page.wrapping_add(shared.shift), PAGE_SIZE)
-                .is_err()
+        // A shmem file's page is charged to its mount next, `ENOMEM` when
+        // that is full (`shmem_mfill_filemap_add`).
+        let charged = match shared {
+            Some(shared) if file => shared
+                .pages
+                .source
+                .as_ref()
+                .filter(|source| source.shmem())
+                .map(|source| (source, page.wrapping_add(shared.shift))),
+            _ => None,
+        };
+        if let Some((source, offset)) = charged
+            && source.allocate(offset, PAGE_SIZE).is_err()
         {
             return Err(Errno::ENOMEM);
+        }
+        if lookup(&directory, page).is_some()
+            || self.guarded(page)
+            || (poisoned && zero_page)
+            || (marked && zero_page)
+        {
+            if let Some((source, offset)) = charged {
+                source.release(offset, PAGE_SIZE);
+            }
+            return Err(Errno::EEXIST);
         }
         // A file's page needs its bytes, zeros too: one without would be
         // read from the file.

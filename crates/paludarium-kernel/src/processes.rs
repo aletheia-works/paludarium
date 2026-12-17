@@ -3738,8 +3738,10 @@ impl paludarium_host::FileHandle for PidFd {
     }
     fn set_flags(&self, flags: u32) -> Result<(), Errno> {
         // The access stays what it was opened with, and so do
-        // `PIDFD_THREAD` and `O_CLOEXEC`, which `F_SETFL` cannot change.
-        let kept = self.flags.load(Ordering::SeqCst) & (3 | PIDFD_THREAD as u32 | O_CLOEXEC);
+        // `PIDFD_THREAD`, `PIDFD_AUTOKILL` and `O_CLOEXEC`, which `F_SETFL`
+        // cannot change.
+        let kept = self.flags.load(Ordering::SeqCst)
+            & (3 | PIDFD_THREAD as u32 | PIDFD_AUTOKILL | O_CLOEXEC);
         self.flags
             .store(kept | flags & PIDFD_NONBLOCK as u32, Ordering::SeqCst);
         Ok(())
@@ -4991,16 +4993,20 @@ impl Kernel {
         let task = self.processes.task_ref(tid);
         let attr = self.processes.register(task, Arc::clone(space));
         let pidfd = PidFd::with(&self.processes, task, file_flags, attr);
-        let result = match self.files.install(pidfd, true, self.group.nofile()) {
-            Ok(fd) if mem.write(GuestAddr(address), &fd.to_le_bytes()).is_ok() => return Ok(()),
+        // The ID goes back before the pidfd does, so that one with
+        // `CLONE_PIDFD_AUTOKILL` names no task as it closes.
+        match self.files.install(pidfd, true, self.group.nofile()) {
+            Ok(fd) if mem.write(GuestAddr(address), &fd.to_le_bytes()).is_ok() => Ok(()),
             Ok(fd) => {
+                self.processes.abandon(tid);
                 self.files.uninstall(fd);
                 Err(Errno::EFAULT)
             }
-            Err(e) => Err(e),
-        };
-        self.processes.abandon(tid);
-        result
+            Err(e) => {
+                self.processes.abandon(tid);
+                Err(e)
+            }
+        }
     }
     fn clone_process(
         &mut self,

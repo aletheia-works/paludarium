@@ -1495,6 +1495,12 @@ mod process {
             syscall(&mut k, &mut t, &m, 72, [fd, 3, 0, 0, 0, 0]),
             2 | 0o1000
         );
+        // F_SETFL changes O_NONBLOCK alone.
+        assert_eq!(syscall(&mut k, &mut t, &m, 72, [fd, 4, 0o4000, 0, 0, 0]), 0);
+        assert_eq!(
+            syscall(&mut k, &mut t, &m, 72, [fd, 3, 0, 0, 0, 0]),
+            2 | 0o1000 | 0o4000
+        );
         let (mut c, mut ct) = k.take_child().unwrap();
         let cm = c.take_spawn_memory().unwrap();
         // Another descriptor of the same file keeps it open.

@@ -7346,7 +7346,9 @@ fn netlink_option(c: &Context<'_>, at: u64, len: u64) -> Result<u32, Errno> {
 /// `NETLINK_EXT_ACK`, by
 /// which acknowledgements tell why ([`extack`]), and
 /// `NETLINK_GET_STRICT_CHK`, by which dumps, link requests and route
-/// lookups are checked strictly. A value shorter than an `int` is 0. Any
+/// lookups are checked strictly. A value shorter than an `int` is 0.
+/// `SO_PASSPIDFD`, `SO_PASSPIDFD_THREAD` and `SO_PASSRIGHTS` are, after the
+/// `int` they need, `EOPNOTSUPP`, as Linux takes them only on AF_UNIX. Any
 /// other option is `ENOPROTOOPT`.
 fn set_option(c: &mut Context<'_>, socket: &NetlinkSocket, a: [u64; 6]) -> Result<u64, Errno> {
     let (level, name, at, len) = (a[1], a[2], a[3], a[4]);
@@ -7370,6 +7372,10 @@ fn set_option(c: &mut Context<'_>, socket: &NetlinkSocket, a: [u64; 6]) -> Resul
             } else {
                 s.receive_buffer = (value * 2).max(MIN_RECEIVE_BUFFER);
             }
+        }
+        (SOL_SOCKET, 76 | 83 | 86) => {
+            option_int(c, at, len)?;
+            return Err(EOPNOTSUPP);
         }
         (SOL_NETLINK, NETLINK_ADD_MEMBERSHIP | NETLINK_DROP_MEMBERSHIP) => {
             // `netlink_setsockopt`: a group past `RTNLGRP_MAX`, or 0, is
@@ -7436,8 +7442,11 @@ fn flag(s: &mut State, name: u64) -> &mut bool {
     }
 }
 /// `getsockopt`: what [`set_option`] keeps, and `SO_TYPE`, `SO_ERROR`
-/// (which takes the pending error), `SO_PROTOCOL` and `SO_DOMAIN`. Any
-/// other option is `ENOPROTOOPT`.
+/// (which takes the pending error), `SO_PROTOCOL` and `SO_DOMAIN`.
+/// `SO_PASSPIDFD`, `SO_PASSPIDFD_THREAD`, `SO_PASSRIGHTS` and
+/// `SO_PEERPIDFD_THREAD`, which only an AF_UNIX socket records, are
+/// `EOPNOTSUPP`, and `SO_PEERPIDFD` finds no peer process
+/// ([`crate::sockets::no_peer_pidfd`]). Any other option is `ENOPROTOOPT`.
 fn get_option(c: &mut Context<'_>, socket: &NetlinkSocket, a: [u64; 6]) -> Result<u64, Errno> {
     let (level, name, at, len_at) = (a[1], a[2], a[3], a[4]);
     let room =
@@ -7462,6 +7471,8 @@ fn get_option(c: &mut Context<'_>, socket: &NetlinkSocket, a: [u64; 6]) -> Resul
             (SOL_SOCKET, 8) => s.receive_buffer.to_le_bytes().to_vec(),
             (SOL_SOCKET, 38) => (socket.protocol as i32).to_le_bytes().to_vec(),
             (SOL_SOCKET, 39) => i32::from(AF_NETLINK).to_le_bytes().to_vec(),
+            (SOL_SOCKET, 76 | 83 | 86 | 87) => return Err(EOPNOTSUPP),
+            (SOL_SOCKET, 77) => return Err(crate::sockets::no_peer_pidfd(room)),
             (SOL_SOCKET, 57 | 71) => crate::sockets::cookie_option(
                 name as u32,
                 room,

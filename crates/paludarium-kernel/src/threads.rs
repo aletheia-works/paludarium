@@ -3636,8 +3636,11 @@ impl Kernel {
             return Err(Errno::EINVAL);
         }
         // CLONE_PARENT says nothing more of a thread, which has its
-        // process's parent, but the init of a PID namespace may not ask it.
-        if flags & CLONE_PARENT != 0 && self.group.unkillable() {
+        // process's parent, but the init of a PID namespace may not ask it,
+        // nor a process `CLONE_AUTOREAP` made.
+        if flags & CLONE_PARENT != 0
+            && (self.group.unkillable() || self.processes.autoreaps(self.process.pid))
+        {
             return Err(Errno::EINVAL);
         }
         // Nor can it be numbered in another PID namespace than its process,

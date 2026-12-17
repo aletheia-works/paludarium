@@ -743,6 +743,14 @@ still follow 7.0 and are moving to master
   (fa827805a629), where 7.0 makes the pidfd and gives part of its number;
   `SIOCATMARK` on a datagram or packet socket is `EOPNOTSUPP`
   (d119775f2bad), where 7.0.0 answers 0.
+- **`SO_PEERPIDFD` and the thread pidfd options of other sockets**: inet,
+  netlink and MCTP sockets record no peer process, so their `SO_PEERPIDFD`
+  is `ENODATA`, but `EINVAL` with a length under 4 (fa827805a629), where
+  Linux 7.0 gives `ENODATA`. They refuse `SO_PASSPIDFD_THREAD` and
+  `SO_PEERPIDFD_THREAD` with `EOPNOTSUPP` (be3a5e06b9a1, e10899b2a0),
+  where 7.0, which has neither, gives `ENOPROTOOPT`. These follow Linux
+  master, so unit tests check them; the differential tests compare only
+  `SO_PEERPIDFD` with a length of 4 or more.
 - **`SO_RIGHTS_NOTRUNC` of AF_UNIX sockets**: it follows Linux master
   (fd8756fa1487, de1c489b57c1); Linux 7.0, the CI runners' kernel, refuses
   it with `ENOPROTOOPT`. The differential tests compare it only on the
@@ -752,9 +760,9 @@ still follow 7.0 and are moving to master
   `SCM_PIDFD_THREAD` and `SO_PEERPIDFD_THREAD` follow Linux master
   (be3a5e06b9a1, e10899b2a0); Linux 7.0, the CI runners' kernel, has none
   of them and refuses the options with `ENOPROTOOPT`, nor does it keep apart
-  stream data that different threads wrote. The differential tests compare them only
-  on the latest kernel's job (`unix-thread-pidfds`), not on 7.0, and unit
-  tests check them.
+  stream data that different threads wrote. The differential tests compare
+  them only on the latest kernel's job (`unix-thread-pidfds`), not on 7.0,
+  and unit tests check them.
 - **The out-of-band byte of a blocking AF_UNIX stream send**: once a
   `MSG_OOB` send's data has gone, Linux's `queue_oob` waits for room in the
   send buffer before it takes the last byte. Here the byte does not wait:
@@ -969,7 +977,14 @@ still follow 7.0 and are moving to master
   `bpf_tail_call` is refused for that before a jump out of it or an end
   that falls through, which 7.0 says first. The unit tests check these
   two, and so does a case that must match on the newest tagged kernel only
-  (`bpf_prog_far`). What the verifier knows
+  (`bpf_prog_far`). The types a helper's memory may have are master's
+  too, which end with the context: a register of another type is refused
+  with a list that ends with `ctx`, and the context there is refused for
+  its bytes after its offset is checked ("R%d type=ctx expected=fp", with
+  the length's line after it for `bpf_skb_load_bytes`), where 7.0 refuses
+  it at once by its type, with a list without it. The unit tests check
+  it, and so does a case that must match on the newest tagged kernel only
+  (`bpf_prog_context_memory`). What the verifier knows
   of a scalar is master's too. Master keeps one interval of the values a
   register may have, round the circle they make, and one of its low 32
   bits; 7.0 keeps an unsigned and a signed one of each. So a sum that goes
@@ -1479,7 +1494,13 @@ still follow 7.0 and are moving to master
   fc66b07da5f4). 7.0 holds its message to neither, so it gets past both.
   These are exceptions to following 7.0, so as not to copy holes in the
   restrictions that master closed. The differential tests do not compare
-  them, as the runners' kernel may or may not carry the fixes.
+  them, as the runners' kernel may or may not carry the fixes. A filter
+  also sees an `IORING_OP_CONNECT`'s destination (899bea8248ce, from 24
+  bytes for IPv6 since aa5d5f8e5023) and an `IORING_OP_SOCKET`'s type
+  without `SOCK_CLOEXEC` and `SOCK_NONBLOCK` (e66907c3ba22), as on Linux
+  master. Linux 7.0 gives a connection no data, so it refuses a filter that
+  expects the 24 bytes (`EMSGSIZE`), and leaves the flags in the type;
+  only unit tests check these.
   A process's
   whole exit cancels the requests its threads submitted at once, as Linux
   master does (`io_task_group_exiting`, 044e5f30b3e0). Linux 7.0, the kernel
@@ -1573,6 +1594,10 @@ still follow 7.0 and are moving to master
     `/top/d`) searches the directories above the descriptor's for both, so
     the first may be `EACCES` where Linux searches from the descriptor's
     directory alone; the second is searched from the root, as on Linux.
+  - A pidfd's link in `/proc/self/fd` opened with `O_PATH` gives a pidfd
+    like any other, which the pidfd calls (`pidfd_send_signal`, `waitid`'s
+    `P_PIDFD` and the like) take, where Linux gives a descriptor of the
+    path alone, which they refuse (`EBADF`).
   - A fault of a `memfd_secret` page takes the faulting process's
     `RLIMIT_MEMLOCK` as of its last system call (its creator's before
     one), and the pages count only `memfd_secret` files and `io_uring`'s
@@ -1687,8 +1712,9 @@ still follow 7.0 and are moving to master
     Linux records only when `core_pattern` pipes the core to a program or a
     socket, not for the file `core` written here, and a thread's pidfd does
     not get its process's, as later kernels give it (3209535cd39e).
-    `clone3` refuses `CLONE_PIDFD_AUTOKILL` of later kernels (`EINVAL`, as
-    Linux 7.0 does; c8134b5f13ae).
+    `clone` and `clone3` do not support `CLONE_PIDFD` (`EINVAL`), so
+    `CLONE_PIDFD_AUTOKILL` of Linux master (a2900f5aa4e7), which needs it,
+    is `EINVAL` too.
   - System V IPC's `IPCMNI` is always 32768, as without the
     `ipcmni_extend` boot option.
   - The POSIX message queues' filesystem cannot be mounted anywhere else:
@@ -1945,6 +1971,10 @@ still follow 7.0 and are moving to master
   others tell only of a type `mount_setattr` gives (7.0.0-1018-aws). A
   differential test compares them on the latest kernel, and may match on the
   runners' kernels too ([The latest kernel](../design/quality#the-latest-kernel)).
+- **`clone3`'s new flags, where Linux 7.0 differs**: the CI runners'
+  Linux 7.0 refuses `CLONE_AUTOREAP` and `CLONE_NNP` (`EINVAL`), which
+  Linux master has (a2900f5aa4e7). A differential test compares them on the
+  latest kernel alone ([The latest kernel](../design/quality#the-latest-kernel)).
 - **Empty mount namespaces, where Linux 7.0 differs**: the CI runners'
   Linux 7.0 has no `UNSHARE_EMPTY_MNTNS` (`EINVAL`) or `CLONE_EMPTY_MNTNS`
   (`EINVAL`), which Linux master has (9d4e752a24f7), and refuses
@@ -2454,10 +2484,13 @@ still follow 7.0 and are moving to master
   since then moves a clock below 0 and is `ERANGE`, where Linux takes it;
   the uptime is that time too. The boot-time clock counts the time the
   host was suspended only on Linux and macOS: on Windows and in
-  WebAssembly it is the monotonic clock. An absolute io_uring timeout
-  (`IORING_TIMEOUT_ABS`, and `IORING_ENTER_ABS_TIMER` for `io_uring_enter`)
-  takes no offset, as in Linux 7.0, where Linux master
-  (since 9cc6bac1bebf and 45d2b37a37ab) takes it on the waiter's clock.
+  WebAssembly it is the monotonic clock. An absolute io_uring time
+  (`IORING_TIMEOUT_ABS` and its updates, and `IORING_ENTER_ABS_TIMER` for
+  `io_uring_enter`) is on the caller's time namespace's clock, as in Linux
+  master since 9cc6bac1bebf and 45d2b37a37ab (an update's on the clock of
+  the timeout it updates since dad82eb1805d). Linux 7.0, the kernel the
+  differential tests run on, takes it on the first namespace's clocks, so
+  only unit tests and the comparison on the latest kernel check it.
   The first PID namespace's `pid_max` starts at 4194304,
   Linux's highest, whatever the host's is. A message queue that goes with
   a registration its process left (it ended while another shared its

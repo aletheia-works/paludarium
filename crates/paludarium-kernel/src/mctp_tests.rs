@@ -382,6 +382,14 @@ fn mctp_sockets_bind_route_tag_and_keep_tags() {
     e.say(format!(
         "type={r1} {v1} domain={r2} {v2} protocol={r3} {v3}"
     ));
+    for name in [16, 34, 76, 83] {
+        let set = e.setsockopt(a, SOL_SOCKET, name, 1, 4);
+        let shorter = e.setsockopt(a, SOL_SOCKET, name, 1, 2);
+        let (get, _, _) = e.getsockopt(a, SOL_SOCKET, name, 4);
+        e.say(format!("option {name}={set} {shorter} {get}"));
+    }
+    let (r, _, _) = e.getsockopt(a, SOL_SOCKET, 77, 4);
+    e.say(format!("peer pidfd={r}"));
     let r = e.call(IOCTL, [a as u64, 0x541b, VALUE, 0, 0, 0]);
     e.say(format!("fionread={r}"));
     let r = e.call(IOCTL, [a as u64, 0x89e5, VALUE, 0, 0, 0]);
@@ -626,6 +634,11 @@ fn mctp_sockets_bind_route_tag_and_keep_tags() {
             "accept=-95",
             "shutdown=-95",
             "type=0 2 domain=0 45 protocol=0 0",
+            "option 16=-95 -22 -95",
+            "option 34=-95 -22 -95",
+            "option 76=-95 -22 -95",
+            "option 83=-95 -22 -95",
+            "peer pidfd=-61",
             "fionread=-22",
             "ioctl other=-22",
             "send no address=-89",

@@ -766,6 +766,7 @@ static void loss_stamps(int l, int port) {
         int c = fresh_client(port, &result);
         if (result) {
             printf("receive timestamps: connect=%d\n", result);
+            close(c);
             return;
         }
         int s = accept(l, NULL, NULL);
@@ -3831,17 +3832,22 @@ int main(int argc, char **argv) {
     if (!strcmp(mode, "scm-options")) {
         /* SO_PASSCRED, SO_PASSSEC, SO_PASSPIDFD and SO_PASSRIGHTS on inet
            sockets, which Linux's sock.c takes only on AF_UNIX: EOPNOTSUPP
-           both ways, after the int setsockopt needs (EINVAL). */
+           both ways, after the int setsockopt needs (EINVAL). Netlink
+           (NETLINK_ROUTE, 0) takes the first two too (sk_may_scm_recv), so
+           only the last two are asked of it. SO_PEERPIDFD finds no peer
+           process on any of them (ENODATA); a length under 4 is EINVAL on
+           Linux master alone (fa827805a629), which unit tests check. */
         const int names[] = {16, 34, 76, 83};
-        const int kinds[][2] = {{AF_INET, SOCK_STREAM}, {AF_INET, SOCK_DGRAM},
-                                {AF_INET6, SOCK_STREAM}, {AF_INET6, SOCK_DGRAM}};
-        for (int k = 0; k < 4; k++) {
-            int fd = socket(kinds[k][0], kinds[k][1], 0);
+        const int kinds[][3] = {{AF_INET, SOCK_STREAM, 0}, {AF_INET, SOCK_DGRAM, 0},
+                                {AF_INET6, SOCK_STREAM, 0}, {AF_INET6, SOCK_DGRAM, 0},
+                                {AF_NETLINK, SOCK_RAW, 0}};
+        for (int k = 0; k < 5; k++) {
+            int fd = socket(kinds[k][0], kinds[k][1], kinds[k][2]);
             if (fd < 0) {
                 perror("socket");
                 return 1;
             }
-            for (int i = 0; i < 4; i++) {
+            for (int i = kinds[k][0] == AF_NETLINK ? 2 : 0; i < 4; i++) {
                 int one = 1, got = -7;
                 socklen_t len = sizeof got;
                 errno = 0;
@@ -3855,6 +3861,14 @@ int main(int argc, char **argv) {
                 printf("family=%d type=%d option=%d set=%ld/%d short=%ld/%d get=%ld/%d got=%d\n",
                        kinds[k][0], kinds[k][1], names[i], set, set_errno, shorter, shorter_errno,
                        get, get < 0 ? errno : 0, got);
+            }
+            for (socklen_t room = 4; room <= 8; room += 4) {
+                long long got = -7;
+                socklen_t len = room;
+                errno = 0;
+                long get = getsockopt(fd, SOL_SOCKET, 77, &got, &len);
+                printf("family=%d type=%d peer pidfd room=%u get=%ld/%d got=%lld len=%u\n",
+                       kinds[k][0], kinds[k][1], room, get, get < 0 ? errno : 0, got, len);
             }
             close(fd);
         }

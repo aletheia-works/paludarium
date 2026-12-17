@@ -1375,6 +1375,77 @@ mod process {
         finish(&mut c, &mut ct, &cm, ExitStatus::Exited(6));
         assert_eq!(syscall(&mut k, &mut t, &m, 61, [pid, 0, 0, 0, 0, 0]), pid);
     }
+    /// `clone3`'s `CLONE_AUTOREAP` (1 << 34) needs no exit signal and no
+    /// `CLONE_PARENT` (`EINVAL`); its child is reaped as it exits, with no
+    /// SIGCHLD, and may not itself make a sibling with `CLONE_PARENT`.
+    #[test]
+    fn clone3_with_clone_autoreap_reaps_the_child_without_a_signal() {
+        const AUTOREAP: u64 = 1 << 34;
+        let (mut k, mut t, m) = setup();
+        let clone3 = |k: &mut Kernel, t: &mut Thread, flags: u64, signal: u64| {
+            let words = [flags, 0, 0, 0, signal, 0, 0, 0, 0, 0, 0];
+            m.write(GuestAddr(DATA + 512), &words.map(u64::to_le_bytes).concat())
+                .unwrap();
+            syscall(k, t, &m, 435, [DATA + 512, 88, 0, 0, 0, 0])
+        };
+        let einval = Errno::EINVAL.to_syscall_return();
+        assert_eq!(clone3(&mut k, &mut t, AUTOREAP, 17), einval);
+        assert_eq!(clone3(&mut k, &mut t, AUTOREAP | 0x8000, 0), einval);
+        let pid = clone3(&mut k, &mut t, AUTOREAP, 0);
+        assert!(pid < 1 << 20, "{}", pid as i64);
+        let (mut c, mut ct) = k.take_child().unwrap();
+        let cm = c.take_spawn_memory().unwrap();
+        // Its own CLONE_PARENT child would be its parent's, which would not
+        // know it is to reap it.
+        assert_eq!(
+            syscall(&mut c, &mut ct, &cm, 56, [0x8000, 0, 0, 0, 0, 0]),
+            einval
+        );
+        finish(&mut c, &mut ct, &cm, ExitStatus::Exited(3));
+        assert_eq!(
+            syscall(&mut k, &mut t, &m, 61, [u64::MAX, 0, 1, 0, 0, 0]),
+            Errno(10).to_syscall_return()
+        );
+        assert_eq!(syscall(&mut k, &mut t, &m, 127, [DATA, 8, 0, 0, 0, 0]), 0);
+        assert_eq!(m.read_u64(GuestAddr(DATA)).unwrap() & 1 << 16, 0);
+    }
+    /// `clone3`'s `CLONE_NNP` (1 << 35) gives the child `no_new_privs`,
+    /// not the parent; with `CLONE_THREAD` it is `EINVAL`.
+    #[test]
+    fn clone3_with_clone_nnp_sets_no_new_privs_in_the_child() {
+        const NNP: u64 = 1 << 35;
+        let (mut k, mut t, m) = setup();
+        let words = [
+            NNP | 0x10000 | 0x800 | 0x100,
+            0,
+            0,
+            0,
+            0,
+            DATA,
+            4096,
+            0,
+            0,
+            0,
+            0,
+        ];
+        m.write(GuestAddr(DATA + 512), &words.map(u64::to_le_bytes).concat())
+            .unwrap();
+        assert_eq!(
+            syscall(&mut k, &mut t, &m, 435, [DATA + 512, 88, 0, 0, 0, 0]),
+            Errno::EINVAL.to_syscall_return()
+        );
+        let words = [NNP, 0, 0, 0, 17, 0, 0, 0, 0, 0, 0];
+        m.write(GuestAddr(DATA + 512), &words.map(u64::to_le_bytes).concat())
+            .unwrap();
+        let pid = syscall(&mut k, &mut t, &m, 435, [DATA + 512, 88, 0, 0, 0, 0]);
+        assert!(pid < 1 << 20, "{}", pid as i64);
+        let (mut c, mut ct) = k.take_child().unwrap();
+        let cm = c.take_spawn_memory().unwrap();
+        assert_eq!(syscall(&mut c, &mut ct, &cm, 157, [39, 0, 0, 0, 0, 0]), 1);
+        assert_eq!(syscall(&mut k, &mut t, &m, 157, [39, 0, 0, 0, 0, 0]), 0);
+        finish(&mut c, &mut ct, &cm, ExitStatus::Exited(0));
+        assert_eq!(syscall(&mut k, &mut t, &m, 61, [pid, 0, 0, 0, 0, 0]), pid);
+    }
     /// `clone3`'s `CLONE_EMPTY_MNTNS` implies `CLONE_NEWNS`, so it refuses
     /// `CLONE_FS` (`EINVAL`), and gives the child an empty mount namespace
     /// whose root is its working directory; `clone` reads no such bit.

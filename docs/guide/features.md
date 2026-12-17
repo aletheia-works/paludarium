@@ -127,7 +127,7 @@ kernel.
 | I/O | `poll`, `ppoll`, `select`, `pselect6`, `vhangup`, `ioctl` (`TCGETS`, `TIOCGWINSZ`, `FIOCLEX`, `FIONCLEX`, `FIONBIO`, `FIOASYNC`, `FIOQSIZE`, `FIGETBSZ`, a socket's `FIOSETOWN`, `SIOCSPGRP`, `FIOGETOWN` and `SIOCGPGRP`, `SIOCATMARK`, `FIONREAD`/`SIOCINQ`, `SIOCOUTQ`, `SIOCGIFFLAGS`, `SIOCSIFFLAGS`, `SIOCGIFINDEX` and `SIOCGIFNAME` of the loopback and veth ends, `INOTIFY_IOC_SETNEXTWD`, the seccomp listener's `SECCOMP_IOCTL_NOTIF_*` (see seccomp below), `FS_IOC_GETFLAGS`, `FS_IOC_SETFLAGS`, `FS_IOC_FSGETXATTR`, `FS_IOC_FSSETXATTR`, and the pseudo-terminals' requests below) |
 | Events | `eventfd`/`eventfd2`, `timerfd_create`/`timerfd_settime`/`timerfd_gettime`, `signalfd`/`signalfd4`, `inotify_init`/`inotify_init1`, `inotify_add_watch`, `inotify_rm_watch`, `fanotify_init`, `fanotify_mark`, `epoll_create`/`epoll_create1`, `epoll_ctl`, `epoll_wait`, `epoll_pwait`, `epoll_pwait2`, `io_uring_setup`, `io_uring_enter`, `io_uring_register` (see below) |
 | Asynchronous I/O | `io_setup`, `io_destroy`, `io_submit`, `io_cancel`, `io_getevents`, `io_pgetevents` (see below) |
-| Sockets | `socket` (`AF_UNIX` streams, packet and datagram sockets; `AF_INET`, `AF_INET6`, `AF_NETLINK` (`NETLINK_ROUTE`, `NETLINK_SOCK_DIAG` and `NETLINK_GENERIC`) and `AF_MCTP` datagrams with a [network](#network) or in a new network namespace, else `EAFNOSUPPORT`), `connect`, `getsockname`, `getpeername`, `bind`, `listen`, `accept` and `accept4` (AF_UNIX streams and packet sockets, and on the guest's own [loopback](#loopback-servers) TCP), `socketpair` (AF_UNIX, `SOCK_STREAM`, `SOCK_SEQPACKET` and `SOCK_DGRAM`, which `SOCK_RAW` makes too; another family's sockets are `EOPNOTSUPP`), `sendto`, `recvfrom`, `sendmsg` and `recvmsg` (passing descriptors with `SCM_RIGHTS`, credentials with `SCM_CREDENTIALS` the sender's pidfd with `SCM_PIDFD` and its thread's with `SCM_PIDFD_THREAD`), `sendmmsg` and `recvmmsg`, `setsockopt` and `getsockopt` (`SOL_SOCKET`), `shutdown` |
+| Sockets | `socket` (`AF_UNIX` streams, packet and datagram sockets; `AF_INET`, `AF_INET6`, `AF_NETLINK` (`NETLINK_ROUTE`, `NETLINK_SOCK_DIAG` and `NETLINK_GENERIC`) and `AF_MCTP` datagrams with a [network](#network) or in a new network namespace, else `EAFNOSUPPORT`), `connect`, `getsockname`, `getpeername`, `bind`, `listen`, `accept` and `accept4` (AF_UNIX streams and packet sockets, and on the guest's own [loopback](#loopback-servers) TCP), `socketpair` (AF_UNIX, `SOCK_STREAM`, `SOCK_SEQPACKET` and `SOCK_DGRAM`, which `SOCK_RAW` makes too; another family's sockets are `EOPNOTSUPP`), `sendto`, `recvfrom`, `sendmsg` and `recvmsg` (passing descriptors with `SCM_RIGHTS`, credentials with `SCM_CREDENTIALS`, the sender's pidfd with `SCM_PIDFD` and its thread's with `SCM_PIDFD_THREAD`), `sendmmsg` and `recvmmsg`, `setsockopt` and `getsockopt` (`SOL_SOCKET`), `shutdown` |
 | Randomness | `getrandom` |
 
 - The `struct iovec` array of `readv`, `writev`, their positioned forms,
@@ -1102,21 +1102,22 @@ kernel.
   control buffer; otherwise the message is lost (`MSG_CTRUNC`) and no
   descriptor is taken. A message sent while neither end passed credentials
   carries none, but for one sent before the listener accepted the
-  connection. `SO_PEERCRED` and `SO_PEERPIDFD` name the peer process as
-  Linux records it, and `SO_PEERCRED` the effective IDs it had then: for a
-  pair, the process that made it, on both ends;
-  for a socket from `socket()`, none (process 0, IDs -1, and
-  `SO_PEERPIDFD` `ENODATA`) until it listens or connects; on a listener,
-  the process that called `listen` (`init_peercred`); on an accepted
-  socket, the connecting process; and on the client, the listener's
-  (`copy_peercred`). `SO_PEERPIDFD` reads a new pidfd of that process
-  (a length too short for its number is `EINVAL`, and makes none); it
-  can only be read (`setsockopt` is `ENOPROTOOPT`). The process in
-  `SCM_CREDENTIALS` and `SO_PEERCRED` is its number in the reader's PID
-  namespace, kept with the message and the socket as Linux keeps its
-  `struct pid`, so it stays once the process is reaped (0 for one the
-  reader's namespace does not number). `SCM_PIDFD` and `SO_PEERPIDFD` give
-  a pidfd of a process already reaped too, as Linux makes them with
+  connection; read with too little room for an `SCM_PIDFD` message, it is
+  `MSG_CTRUNC` all the same, as Linux looks at the room first.
+  `SO_PEERCRED` and `SO_PEERPIDFD` name the peer process as Linux records
+  it, and `SO_PEERCRED` the effective IDs it had then: for a pair, the
+  process that made it, on both ends; for a socket from `socket()`, none
+  (process 0, IDs -1, and `SO_PEERPIDFD` `ENODATA`) until it listens or
+  connects; on a listener, the process that called `listen`
+  (`init_peercred`); on an accepted socket, the connecting process; and on
+  the client, the listener's (`copy_peercred`). `SO_PEERPIDFD` reads a new
+  pidfd of that process (a length too short for its number is `EINVAL`, and
+  makes none); it can only be read (`setsockopt` is `ENOPROTOOPT`). The
+  process in `SCM_CREDENTIALS` and `SO_PEERCRED` is its number in the
+  reader's PID namespace, kept with the message and the socket as Linux
+  keeps its `struct pid`, so it stays once the process is reaped (0 for one
+  the reader's namespace does not number). `SCM_PIDFD` and `SO_PEERPIDFD`
+  give a pidfd of a process already reaped too, as Linux makes them with
   `PIDFD_STALE`, and `PIDFD_GET_INFO` on it gives the exit, which is kept
   from when the socket took the credentials.
 
@@ -2846,7 +2847,10 @@ kernel.
   request's `user_data`, operation and flags (with `IOSQE_ASYNC` for one
   that a drain or its operation hands to io-wq), the size of the
   operation's own data, and that data: an `IORING_OP_SOCKET`'s domain, type
-  and protocol, or an `IORING_OP_OPENAT`'s or `_OPENAT2`'s flags (with
+  (without `SOCK_CLOEXEC` and `SOCK_NONBLOCK`) and protocol, an
+  `IORING_OP_CONNECT`'s destination (its family once the address holds
+  it, and for IPv4 or IPv6 its port and address in network order once the
+  address holds them, from 16 and 24 bytes), or an `IORING_OP_OPENAT`'s or `_OPENAT2`'s flags (with
   `O_LARGEFILE` but with `O_PATH`), mode and resolve flags.
   `IO_URING_BPF_FILTER_DENY_REST` refuses every operation without a filter
   yet, and goes on refusing it when a filter is added for it later. The `struct io_uring_bpf` must
@@ -3862,7 +3866,11 @@ kernel.
   real-time clock does not move. An absolute time on those clocks is the
   waiter's too, for `clock_nanosleep`, `timer_settime`, `timerfd_settime`,
   `FUTEX_WAIT_BITSET`, `futex_waitv` and futex2's `futex_wait`: the wait
-  ends when the waiter's clock reaches it. `clone` refuses
+  ends when the waiter's clock reaches it. So is io_uring's, as Linux
+  master has it: an `IORING_TIMEOUT_ABS` timeout's time is on its clock as
+  the submitter reads it, an update's on the clock of the timeout it
+  updates, and an `IORING_ENTER_ABS_TIMER` wait's on the ring's clock.
+  `clone` refuses
   `CLONE_NEWNS` with `CLONE_FS` and `CLONE_NEWIPC` with `CLONE_SYSVSEM`
   (`EINVAL`), as Linux does. `/proc/<pid>/ns` (and `/proc/thread-self/ns`
   and `/proc/<pid>/task/<tid>/ns`) has Linux's ten links, which read as
@@ -5215,6 +5223,9 @@ kernel.
   - **Others:** `getsockname`, `getpeername`, `listen`, `accept`,
     `shutdown` and `socketpair` are `EOPNOTSUPP`; `setsockopt` and
     `getsockopt` of a level but `SOL_SOCKET` and `SOL_MCTP` are `EINVAL`.
+    `SO_PASSCRED`, `SO_PASSSEC`, `SO_PASSPIDFD` and `SO_PASSRIGHTS`, which
+    Linux takes only on AF_UNIX, are `EOPNOTSUPP` both ways, and
+    `SO_PEERPIDFD` is `ENODATA`, as the socket has no peer process.
 
 - The machine has one NUMA node, node 0. `set_mempolicy` and `mbind` take
   every mode Linux 6.9 has, with its flags, and check the node mask as Linux
@@ -8806,9 +8817,14 @@ kernel.
   longer struct whose extra part is not zero) and then runs as the `clone` it
   describes; `CLONE_CLEAR_SIGHAND` resets the child's actions as `execve` does.
   `set_tid` is as under the PID namespaces above, and `CLONE_INTO_CGROUP`
-  gives `EINVAL`. `clone` itself reads only
-  the low 32 bits of its flags, as in Linux, so `CLONE_CLEAR_SIGHAND` is
-  `clone3`'s alone.
+  gives `EINVAL`. As in Linux master, `CLONE_AUTOREAP` makes a child that
+  is reaped as it exits, whatever its parent then is, with no signal (a
+  wait for it ends with `ECHILD`); it takes no exit signal and no
+  `CLONE_PARENT`, and the child may not use `CLONE_PARENT` itself
+  (`EINVAL`). `CLONE_NNP` gives the child `no_new_privs`. Neither goes
+  with `CLONE_THREAD` (`EINVAL`). `clone` itself reads only
+  the low 32 bits of its flags, as in Linux, so `CLONE_CLEAR_SIGHAND`,
+  `CLONE_AUTOREAP` and `CLONE_NNP` are `clone3`'s alone.
 
 - `prctl` supports `PR_SET_NAME`/`PR_GET_NAME` (a name of up to 15 bytes per
   thread, taken from the program's file name at `execve` and inherited by new

@@ -9,7 +9,8 @@ use super::{InFlight, MS, RTO, RTO_MIN, SRTT, Side, Timer};
 
 /// `TCP_RTO_MAX` and `TCP_INFINITE_SSTHRESH`.
 const RTO_MAX: u64 = 120_000 * MS;
-/// `TCP_TIMEOUT_MIN`, two ticks, which `TCP_USER_TIMEOUT` leaves at least.
+/// `TCP_TIMEOUT_MIN`, two jiffies (`HZ` of 1000), which `TCP_USER_TIMEOUT`
+/// leaves at least.
 const TIMEOUT_MIN: u64 = 2 * MS;
 pub(crate) const SSTHRESH: u32 = 0x7fff_ffff;
 /// `sysctl_tcp_reordering` and `sysctl_tcp_max_reordering`.

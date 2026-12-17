@@ -960,7 +960,9 @@ master の動作を確かめており、本物のカーネルとは比べてい�
   作るのは、そのメッセージ全体が制御のバッファに入るときだけです。入らないときは
   メッセージを失い（`MSG_CTRUNC`）、ディスクリプタも作りません。どちらの端も資格情報を
   渡していないときに送ったメッセージは、待ち受けが受け付ける前に送ったものを除いて、
-  何も運びません。`SO_PEERCRED` と `SO_PEERPIDFD` は、Linux が記録するのと同じく
+  何も運びません。それでも、Linux が先に残りの大きさを見るのと同じく、`SCM_PIDFD` の
+  メッセージが入らない大きさで読むと `MSG_CTRUNC` になります。
+  `SO_PEERCRED` と `SO_PEERPIDFD` は、Linux が記録するのと同じく
   相手のプロセスを示し、`SO_PEERCRED` は
   そのときの実効 ID も示します。ペアでは、
   両方の端で組を作ったプロセスです。`socket()` で作ったソケットでは、待ち受けるか接続する
@@ -2414,8 +2416,10 @@ master の動作を確かめており、本物のカーネルとは比べてい�
   準備ができたところで操作のフィルターを新しいものから順に動かし、1 つでも 0 を返せば `EACCES` で
   失敗します。フィルターが見るのは `struct io_uring_bpf_ctx` の 40 バイトです。要求の
   `user_data`、操作、フラグ（ドレインや操作が io-wq に渡すものには `IOSQE_ASYNC` が付きます）、
-  操作自身のデータの大きさ、そしてそのデータです。`IORING_OP_SOCKET` ならドメイン、型、
-  プロトコル、`IORING_OP_OPENAT` と `_OPENAT2` ならフラグ（`O_PATH` がなければ
+  操作自身のデータの大きさ、そしてそのデータです。`IORING_OP_SOCKET` ならドメイン、型
+  （`SOCK_CLOEXEC` と `SOCK_NONBLOCK` を除いたもの）、プロトコル、`IORING_OP_CONNECT` なら行き先
+  （アドレスにファミリーが入っていればファミリー、IPv4 と IPv6 では 16 バイトと 24 バイトから、
+  ネットワークバイト順のポートとアドレス）、`IORING_OP_OPENAT` と `_OPENAT2` ならフラグ（`O_PATH` がなければ
   `O_LARGEFILE` 付き）、モード、resolve のフラグです。`IO_URING_BPF_FILTER_DENY_REST` は、まだ
   フィルターのない操作をすべて断り、後でその操作にフィルターが足されても断り続けます。
   `struct io_uring_bpf` は、フィルターのコマンドで、予約部分がなく、ある操作で、知られた
@@ -3271,7 +3275,10 @@ master の動作を確かめており、本物のカーネルとは比べてい�
   起動時刻（`btime`）はその分だけ早くなります。実時間の時計は
   動きません。それらの時計での絶対時刻も待つ側の時計のもので、`clock_nanosleep`、
   `timer_settime`、`timerfd_settime`、`FUTEX_WAIT_BITSET`、`futex_waitv`、futex2 の
-  `futex_wait` の待ちは、待つ側の時計がその時刻になると終わります。`clone` は、Linux と同じく
+  `futex_wait` の待ちは、待つ側の時計がその時刻になると終わります。io_uring も Linux の master と
+  同じくそうで、`IORING_TIMEOUT_ABS` のタイムアウトの時刻は出した側が読むその時計のもの、更新の時刻は
+  更新するタイムアウトの時計のもの、`IORING_ENTER_ABS_TIMER` の待ちの時刻はリングの時計のものです。
+  `clone` は、Linux と同じく
   `CLONE_FS` 付きの `CLONE_NEWNS` と `CLONE_SYSVSEM` 付きの `CLONE_NEWIPC` を `EINVAL`
   で断ります。`/proc/<pid>/ns`（と `/proc/thread-self/ns`、`/proc/<pid>/task/<tid>/ns`）
   には Linux と同じ 10 個のリンクがあり、`uts:[4026531838]` のように読めます。最初の
@@ -4381,7 +4388,9 @@ master の動作を確かめており、本物のカーネルとは比べてい�
     入ってきたインターフェースを示しますが、それは 0（なし）です。
   - **そのほか:** `getsockname`、`getpeername`、`listen`、`accept`、`shutdown`、`socketpair` は
     `EOPNOTSUPP` です。`SOL_SOCKET` と `SOL_MCTP` 以外のレベルの `setsockopt` と
-    `getsockopt` は `EINVAL` です。
+    `getsockopt` は `EINVAL` です。Linux が AF_UNIX でしか受けない `SO_PASSCRED`、`SO_PASSSEC`、
+    `SO_PASSPIDFD`、`SO_PASSRIGHTS` は、設定も取得も `EOPNOTSUPP` です。ソケットに相手の
+    プロセスがないので、`SO_PEERPIDFD` は `ENODATA` です。
 
 - マシンの NUMA ノードは、ノード 0 の 1 つだけです。`set_mempolicy` と `mbind` は、
   Linux 6.9 のすべてのモードとそのフラグを受け付け、ノードのマスクを Linux と同じように
@@ -7382,8 +7391,13 @@ master の動作を確かめており、本物のカーネルとは比べてい�
 - `clone3` は、`struct clone_args` を Linux と同じように確かめ（後ろに足された部分が
   0 でない長い構造体には `E2BIG`）、それが表す `clone` として動きます。
   `CLONE_CLEAR_SIGHAND` は、`execve` と同じように子のシグナルの処理の設定を戻します。`set_tid` は上の PID
-  名前空間で書いたとおりで、`CLONE_INTO_CGROUP` は `EINVAL` を返します。`clone` そのものは、Linux と同じく flags の
-  下位 32 ビットだけを読むので、`CLONE_CLEAR_SIGHAND` は `clone3` でしか使えません。
+  名前空間で書いたとおりで、`CLONE_INTO_CGROUP` は `EINVAL` を返します。Linux master と同じく、
+  `CLONE_AUTOREAP` で作った子は、そのときの親が誰であっても終わったときに刈り取られ、
+  シグナルを送りません（その子を待つ wait は `ECHILD` で終わります）。終了シグナルと
+  `CLONE_PARENT` は付けられず、その子自身も `CLONE_PARENT` を使えません（`EINVAL`）。
+  `CLONE_NNP` は子に `no_new_privs` を付けます。どちらも `CLONE_THREAD` とは使えません
+  （`EINVAL`）。`clone` そのものは、Linux と同じく flags の下位 32 ビットだけを読むので、
+  `CLONE_CLEAR_SIGHAND`、`CLONE_AUTOREAP`、`CLONE_NNP` は `clone3` でしか使えません。
 
 - `prctl` は `PR_SET_NAME`／`PR_GET_NAME`（スレッドごとの 15 バイトまでの名前。
   `execve` でプログラムのファイル名になり、新しいスレッドとプロセスに受け継がれます）、

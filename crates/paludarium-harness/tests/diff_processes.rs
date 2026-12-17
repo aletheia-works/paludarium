@@ -1568,6 +1568,8 @@ mod linux {
         processes_x87_exceptions => ("x87-exceptions", "x87"),
         processes_x87_state => ("x87-state", "x87"),
         processes_x87_transcendental => ("x87-transcendental", "x87"),
+        // Drops capabilities as root.
+        processes_xattr_privileges => ("xattr-privileges", "process", root),
         processes_yama => ("yama", "process"),
         processes_zombie_ns_links => ("zombie-ns-links", "process"),
         ptrace_arch_rseq => ("ptrace-arch-rseq", "ptrace-requests"),

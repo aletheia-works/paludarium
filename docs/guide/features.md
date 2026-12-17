@@ -246,10 +246,10 @@ kernel.
 - Extended attributes stay with a file in memory, through hard links and
   renames and after its last name is gone. As on Linux, `user.*` is for regular
   files, directories and sockets (on others, reading gives `ENODATA` and writing
-  `EPERM`), and in a sticky directory only its owner or a caller with `CAP_FOWNER`
-  changes them (`EPERM`). `trusted.*` shows only with `CAP_SYS_ADMIN`.
-  `security.*` and `system.*` ask nothing of the file's access, and
-  `security.*` needs `CAP_SYS_ADMIN` to change. A name is from 1 to 255 bytes
+  `EPERM`), and on a socket or in a sticky directory only the owner or a caller
+  with `CAP_FOWNER` changes them (`EPERM`). `trusted.*` shows only with
+  `CAP_SYS_ADMIN`. `trusted.*`, `security.*` and `system.*` ask nothing of the
+  file's access, and `security.*` needs `CAP_SYS_ADMIN` to change. A name is from 1 to 255 bytes
   (`ERANGE`), a value at most 64 KiB (`E2BIG`), and any other namespace gives
   `EOPNOTSUPP`. The name is read before the file is found, as since Linux 6.13.
 

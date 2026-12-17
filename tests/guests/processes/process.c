@@ -4035,6 +4035,58 @@ static int caps_copy(const char *self) {
     close(to);
     return n;
 }
+/* The xattr-privileges case: trusted.* asks for CAP_SYS_ADMIN alone and
+   never for the file's access, which user.* asks for, on a file of nobody's
+   with no permission bits. Each part runs in a child of root's with only
+   some effective capabilities. */
+static void xattr_list(const char *name) {
+    char names[256];
+    long n = listxattr("f", names, sizeof names);
+    printf("%s=%ld errno=%d", name, n, n < 0 ? errno : 0);
+    for (long i = 0; i < n; i += (long)strlen(names + i) + 1) printf(" %s", names + i);
+    printf("\n");
+}
+static int xattr_privileges_case(void) {
+    char dir[] = "/tmp/xattr-privileges-XXXXXX", got[8];
+    if (!mkdtemp(dir) || chdir(dir)) return 80;
+    int fd = open("f", O_CREAT | O_WRONLY, 0);
+    if (fd < 0 || close(fd) || fchmodat(AT_FDCWD, "f", 0, 0) || chown("f", 65534, 65534)) return 80;
+    /* CAP_SYS_ADMIN without CAP_DAC_OVERRIDE: every trusted.* call works,
+       while user.* is refused for the file's mode. */
+    AS_SENDER(0, 0, 0, {
+        caps_only(CAP_BIT(21));
+        outcome("admin-set", setxattr("f", "trusted.p", "v", 1, 0));
+        outcome("admin-get", getxattr("f", "trusted.p", got, sizeof got));
+        outcome("admin-replace", setxattr("f", "trusted.p", "w", 1, XATTR_REPLACE));
+        xattr_list("admin-list");
+        outcome("admin-user-set", setxattr("f", "user.p", "v", 1, 0));
+        outcome("admin-user-get", getxattr("f", "user.p", got, sizeof got));
+        outcome("admin-security-get", getxattr("f", "security.p", got, sizeof got));
+    });
+    /* CAP_DAC_OVERRIDE without CAP_SYS_ADMIN: trusted.* is not there to read
+       and not to be changed, whatever the file's mode allows. */
+    AS_SENDER(0, 0, 0, {
+        caps_only(CAP_BIT(1));
+        outcome("override-get", getxattr("f", "trusted.p", got, sizeof got));
+        outcome("override-set", setxattr("f", "trusted.p", "v", 1, 0));
+        outcome("override-remove", removexattr("f", "trusted.p"));
+        outcome("override-user-set", setxattr("f", "user.p", "v", 1, 0));
+        xattr_list("override-list");
+    });
+    /* Neither: user.* is refused for the mode before it is found. */
+    AS_SENDER(0, 0, 0, {
+        caps_only(0);
+        outcome("none-get", getxattr("f", "trusted.p", got, sizeof got));
+        outcome("none-user-get", getxattr("f", "user.p", got, sizeof got));
+    });
+    AS_SENDER(0, 0, 0, {
+        caps_only(CAP_BIT(21));
+        outcome("admin-remove", removexattr("f", "trusted.p"));
+        outcome("admin-removed", getxattr("f", "trusted.p", got, sizeof got));
+    });
+    if (unlink("f") || chdir("/") || rmdir(dir)) return 81;
+    return 0;
+}
 static volatile int caps_thread_id;
 static volatile int caps_thread_done;
 static void *caps_thread(void *unused) {
@@ -55162,6 +55214,7 @@ int main(int argc, char **argv) {
         return 0;
     }
     if (!strcmp(mode, "file-capabilities")) return file_capabilities_case(self);
+    if (!strcmp(mode, "xattr-privileges")) return xattr_privileges_case();
     if (!strcmp(mode, "capabilities-show")) {
         caps_show("after-exec", 0);
         caps_status();

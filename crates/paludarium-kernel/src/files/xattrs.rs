@@ -287,11 +287,11 @@ fn namespace(c: &Context<'_>, target: &Target, name: &[u8]) -> Result<(), Errno>
 }
 
 /// `xattr_permission`: `security.*` and `system.*` are left to the security
-/// module and the file system, `trusted.*` needs `CAP_SYS_ADMIN`, and
-/// `user.*` is for regular files, directories and, since Linux's
-/// dc0876b9846d, sockets, whose access it needs; those of
-/// a sticky directory or a socket only its owner or a caller with
-/// `CAP_FOWNER` may change (a socket's since edc664da652c).
+/// module and the file system, `trusted.*` needs `CAP_SYS_ADMIN` and not the
+/// file's access, and `user.*` is for regular files, directories and, since
+/// Linux's dc0876b9846d, sockets, whose access it needs; those of a sticky
+/// directory or a socket only its owner or a caller with `CAP_FOWNER` may
+/// change (a socket's since edc664da652c).
 fn permitted(creds: &Credentials, stat: &FileStat, name: &[u8], write: bool) -> Result<(), Errno> {
     // `may_write_xattr`: not an immutable or append-only file (EPERM).
     if write {
@@ -301,8 +301,14 @@ fn permitted(creds: &Credentials, stat: &FileStat, name: &[u8], write: bool) -> 
         return Ok(());
     }
     let refused = if write { Errno::EPERM } else { ENODATA };
-    if name.starts_with(b"trusted.") && !creds.may_administer() {
-        return Err(refused);
+    // `trusted.*` asks nothing of the file's access once CAP_SYS_ADMIN is
+    // there.
+    if name.starts_with(b"trusted.") {
+        return if creds.may_administer() {
+            Ok(())
+        } else {
+            Err(refused)
+        };
     }
     let kind = stat.mode & S_IFMT;
     if name.starts_with(b"user.") {

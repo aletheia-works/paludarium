@@ -2420,6 +2420,57 @@ fn xattrs_ask_for_permission_and_capabilities() {
     assert_eq!(f.ret(194, &[path, 0, 0]), 18);
 }
 
+/// `trusted.*` asks for CAP_SYS_ADMIN and nothing of the file's mode, which
+/// `user.*` asks for: root with no permission bits on its file and only
+/// CAP_SYS_ADMIN reads and changes the one, not the other.
+#[test]
+fn trusted_xattrs_ask_for_cap_sys_admin_alone() {
+    let mut f = fixture();
+    let (path, value, caps, buffer) = (DATA + 0x100, DATA + 0x180, DATA + 0x400, DATA + 0x800);
+    let name = |f: &mut Fixture, n: &[u8]| {
+        f.mem.write(GuestAddr(DATA + 0x200), n).unwrap();
+        DATA + 0x200
+    };
+    // Only `effective` of every capability, all of them still permitted.
+    let only = |f: &mut Fixture, effective: u32| {
+        let header = [0x2008_0522u32, 0].map(u32::to_le_bytes).concat();
+        let sets = [effective, u32::MAX, 0, 0, 0x1ff, 0]
+            .map(u32::to_le_bytes)
+            .concat();
+        f.mem.write(GuestAddr(caps), &header).unwrap();
+        f.mem.write(GuestAddr(caps + 8), &sets).unwrap();
+        assert_eq!(f.ret(nr::CAPSET, &[caps, caps + 8]), 0);
+    };
+    f.mem.write(GuestAddr(path), b"/trusted-file\0").unwrap();
+    f.mem.write(GuestAddr(value), b"v").unwrap();
+    let fd = f.ret(2, &[path, 0o102, 0]);
+    assert!(fd < 1024, "{fd}");
+    let (eperm, eacces, enodata) = (errno(Errno::EPERM), errno(Errno::EACCES), errno(Errno(61)));
+
+    // CAP_SYS_ADMIN without CAP_DAC_OVERRIDE.
+    only(&mut f, 1 << 21);
+    let trusted = name(&mut f, b"trusted.a\0");
+    assert_eq!(f.ret(188, &[path, trusted, value, 1, 0]), 0);
+    assert_eq!(f.ret(191, &[path, trusted, buffer, 8]), 1);
+    assert_eq!(f.ret(194, &[path, buffer, 64]), 10);
+    let user = name(&mut f, b"user.a\0");
+    assert_eq!(f.ret(188, &[path, user, value, 1, 0]), eacces);
+    assert_eq!(f.ret(191, &[path, user, buffer, 8]), eacces);
+
+    // CAP_DAC_OVERRIDE without CAP_SYS_ADMIN.
+    only(&mut f, 1 << 1);
+    let trusted = name(&mut f, b"trusted.a\0");
+    assert_eq!(f.ret(191, &[path, trusted, buffer, 8]), enodata);
+    assert_eq!(f.ret(188, &[path, trusted, value, 1, 0]), eperm);
+    assert_eq!(f.ret(197, &[path, trusted]), eperm);
+    assert_eq!(f.ret(194, &[path, buffer, 64]), 0);
+
+    only(&mut f, 1 << 21);
+    let trusted = name(&mut f, b"trusted.a\0");
+    assert_eq!(f.ret(197, &[path, trusted]), 0);
+    assert_eq!(f.ret(191, &[path, trusted, buffer, 8]), enodata);
+}
+
 #[test]
 fn file_capabilities_are_checked_converted_and_killed_as_linux_does() {
     let mut f = fixture();

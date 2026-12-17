@@ -1380,10 +1380,7 @@ still follow 7.0 and are moving to master
   next entry; a completion with `IORING_CQE_F_32` in an `IORING_SETUP_CQE32`
   queue needs one free entry, where 7.0 asks for two (ab5853c068b1); and
   `IORING_REGISTER_QUERY` gives master's answers and knows
-  `IO_URING_QUERY_ZCRX_EVENT`, `EOPNOTSUPP` on 7.0. Only unit tests hold two
-  more. Once a 32-byte completion finds no room, the completions after it
-  wait in the kernel behind it, where in 7.0 a 16-byte one later in the same
-  batch could still take the entry left (78f9c9cffef0). And
+  `IO_URING_QUERY_ZCRX_EVENT`, `EOPNOTSUPP` on 7.0.
   `IORING_REGISTER_RESIZE_RINGS` moves the entries the submission queue's
   array names and writes the new array (1fe703cc70), where 7.0 leaves the
   new one zeroed, so an entry waiting there is submitted as entry 0; it
@@ -1392,7 +1389,11 @@ still follow 7.0 and are moving to master
   0feb5bcd2d), where 7.0 splits them; and it moves entries whose indices
   wrap past 2³² (e8dee8d549), which 7.0 leaves behind. Some of the CI
   runners' 7.0 kernels have these fixes to resizing and others have not, so
-  no differential test can compare them. All of those kernels have master's
+  the differential tests compare them on the latest kernel only too, and
+  unit tests hold them. Only unit tests hold one more: once a 32-byte
+  completion finds no room, the completions after it wait in the kernel
+  behind it, where in 7.0 a 16-byte one later in the same batch could still
+  take the entry left (78f9c9cffef0). All of CI's 7.0 kernels have master's
   limits on a query's size (`E2BIG` past a page, ba77efee1b) and on a
   busy-poll time (10 ms, df8599ee18).
   An `IORING_OP_SHUTDOWN`, an `IORING_OP_FSYNC` and a file request run while `io_uring_enter` takes them, where Linux

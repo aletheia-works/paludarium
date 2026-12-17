@@ -1717,6 +1717,8 @@ mod linux {
         // Its child turns nobody, whose RLIMIT_MEMLOCK charges hold.
         uring_region_memlock => ("uring-region-memlock", "uring-region", root),
         uring_resize => ("uring-resize", "uring-resize"),
+        // Some of CI's 7.0 kernels lack master's fixes to RESIZE_RINGS.
+        uring_resize_latest => ("uring-resize-latest", "uring-rings-latest", latest),
         // Its child turns nobody, whose RLIMIT_MEMLOCK charges hold.
         uring_resize_memlock => ("uring-resize-memlock", "uring-resize", root),
         uring_rewind => ("uring-rewind", "uring-rewind"),

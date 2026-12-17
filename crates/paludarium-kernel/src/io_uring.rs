@@ -885,33 +885,24 @@ impl RingMemory {
 }
 
 impl BufferRing {
-    fn load(&self, _c: &Context<'_>, at: u64, bytes: &mut [u8]) -> Result<(), Errno> {
-        self.memory.load(at, bytes);
-        Ok(())
-    }
-
-    fn store(&self, _c: &Context<'_>, at: u64, bytes: &[u8]) -> Result<(), Errno> {
-        self.memory.store(at, bytes);
-        Ok(())
-    }
-
     /// The tail the program moved to.
-    fn tail(&self, c: &Context<'_>) -> Result<u16, Errno> {
+    fn tail(&self) -> u16 {
         let mut tail = [0; 2];
-        self.load(c, 14, &mut tail)?;
-        Ok(u16::from_le_bytes(tail))
+        self.memory.load(14, &mut tail);
+        u16::from_le_bytes(tail)
     }
 
     /// The entry at `index` (`io_ring_head_to_buf`): its address, length
     /// and buffer ID.
-    fn entry(&self, c: &Context<'_>, index: u16) -> Result<(u64, u32, u16), Errno> {
+    fn entry(&self, index: u16) -> (u64, u32, u16) {
         let mut entry = [0; 16];
-        self.load(c, 16 * u64::from(index & self.mask), &mut entry)?;
-        Ok((
+        self.memory
+            .load(16 * u64::from(index & self.mask), &mut entry);
+        (
             u64_at(&entry, 0),
             u32_at(&entry, 8),
             u16::from_le_bytes([entry[12], entry[13]]),
-        ))
+        )
     }
 
     /// Uses `len` bytes of one buffer (`io_kbuf_commit`), and says whether
@@ -920,29 +911,30 @@ impl BufferRing {
     /// (`io_kbuf_inc_commit`), a buffer used up, or with fewer bytes left
     /// than the ring's `min_left`, moving the head; no bytes, or a buffer of
     /// none, leaves it.
-    fn commit(&mut self, c: &Context<'_>, mut len: u32) -> Result<bool, Errno> {
+    fn commit(&mut self, mut len: u32) -> bool {
         if !self.incremental {
             self.head = self.head.wrapping_add(1);
-            return Ok(true);
+            return true;
         }
         if len == 0 {
-            return Ok(false);
+            return false;
         }
         while len != 0 {
-            let (addr, buf_len, _) = self.entry(c, self.head)?;
+            let (addr, buf_len, _) = self.entry(self.head);
             let at = 16 * u64::from(self.head & self.mask);
             let this_len = len.min(buf_len);
             let left = buf_len - this_len;
             if left >= self.min_left || this_len == 0 {
-                self.store(c, at, &addr.wrapping_add(u64::from(this_len)).to_le_bytes())?;
-                self.store(c, at + 8, &left.to_le_bytes())?;
-                return Ok(false);
+                self.memory
+                    .store(at, &addr.wrapping_add(u64::from(this_len)).to_le_bytes());
+                self.memory.store_u32(at + 8, left);
+                return false;
             }
-            self.store(c, at + 8, &0u32.to_le_bytes())?;
+            self.memory.store_u32(at + 8, 0);
             self.head = self.head.wrapping_add(1);
             len -= this_len;
         }
-        Ok(true)
+        true
     }
 }
 
@@ -2351,7 +2343,7 @@ fn transfer(c: &mut Context<'_>, ring: &Ring, transfer: &Transfer) -> Transferre
     }
     let chosen = match transfer.kept {
         Some(kept) => kept,
-        None => match select(c, ring, transfer.buf_index, transfer.len, pollable) {
+        None => match select(ring, transfer.buf_index, transfer.len, pollable) {
             Ok(chosen) => chosen,
             Err(e) => return (Err(e), 0, None, 0),
         },
@@ -2374,7 +2366,7 @@ fn transfer(c: &mut Context<'_>, ring: &Ring, transfer: &Transfer) -> Transferre
             net::recycle(ring, &chosen);
             return (result, 0, waits(&result, None), len);
         }
-        let flags = give_back(c, ring, &chosen, &result);
+        let flags = give_back(ring, &chosen, &result);
         let rearm = Waits {
             file: Arc::clone(&opened.file),
             mask: poll_for(POLL_IN_EVENTS),
@@ -2390,7 +2382,7 @@ fn transfer(c: &mut Context<'_>, ring: &Ring, transfer: &Transfer) -> Transferre
     if let Some(poll) = waits(&result, (!chosen.ring).then_some(chosen)) {
         return (result, 0, Some(poll), len);
     }
-    let flags = give_back(c, ring, &chosen, &result);
+    let flags = give_back(ring, &chosen, &result);
     (result, flags, None, len)
 }
 
@@ -2514,13 +2506,7 @@ fn issue(
 ///   `ENOBUFS`, as Linux master has it, and stays at the head.
 ///
 /// The caller refuses one at address 0 with `ENOBUFS`.
-fn select(
-    c: &Context<'_>,
-    ring: &Ring,
-    bgid: u16,
-    len: u32,
-    pollable: bool,
-) -> Result<Chosen, Errno> {
+fn select(ring: &Ring, bgid: u16, len: u32, pollable: bool) -> Result<Chosen, Errno> {
     let mut lists = ring
         .buffer_lists
         .lock()
@@ -2543,10 +2529,10 @@ fn select(
             })
         }
         Some(BufferList::Ring(buffers)) => {
-            if buffers.tail(c)? == buffers.head {
+            if buffers.tail() == buffers.head {
                 return Err(ENOBUFS);
             }
-            let (addr, size, bid) = buffers.entry(c, buffers.head)?;
+            let (addr, size, bid) = buffers.entry(buffers.head);
             if crate::sockets::access_ok_u64(addr, u64::from(cut(size))).is_err() {
                 return Err(ENOBUFS);
             }
@@ -2562,7 +2548,7 @@ fn select(
                 more: false,
             };
             if !pollable {
-                chosen.more = !buffers.commit(c, chosen.len)?;
+                chosen.more = !buffers.commit(chosen.len);
                 chosen.committed = true;
             }
             Ok(chosen)
@@ -2603,13 +2589,7 @@ impl Picked {
 /// Linux master's `io_buffers_select` has them: no group is `ENOENT`, and
 /// one with none left `ENOBUFS`. A provided buffer is cut to `len`; a
 /// ring's are as [`BufferRing::take_for_send`] takes them.
-pub(super) fn select_send(
-    c: &Context<'_>,
-    ring: &Ring,
-    bgid: u16,
-    len: u32,
-    bundle: bool,
-) -> Result<Picked, Errno> {
+pub(super) fn select_send(ring: &Ring, bgid: u16, len: u32, bundle: bool) -> Result<Picked, Errno> {
     let mut lists = ring
         .buffer_lists
         .lock()
@@ -2631,7 +2611,7 @@ pub(super) fn select_send(
                 cut: false,
             })
         }
-        Some(BufferList::Ring(buffers)) => buffers.take_for_send(c, len, bundle),
+        Some(BufferList::Ring(buffers)) => buffers.take_for_send(len, bundle),
     }
 }
 
@@ -2640,12 +2620,12 @@ impl BufferRing {
     /// than `MAX_RW_COUNT`) takes from the head, which are used at once, as
     /// Linux master's `io_ring_buffers_peek` and `io_kbuf_commit` take them
     /// ([`BufferRing::peek`]). A send takes one, a bundle up to 256.
-    fn take_for_send(&mut self, c: &Context<'_>, want: u32, bundle: bool) -> Result<Picked, Errno> {
+    fn take_for_send(&mut self, want: u32, bundle: bool) -> Result<Picked, Errno> {
         let budget = if want == 0 { i32::MAX as u32 } else { want };
-        let peeked = self.peek(c, budget, if bundle { 256 } else { 1 })?;
+        let peeked = self.peek(budget, if bundle { 256 } else { 1 })?;
         let used: u32 = peeked.pieces.iter().map(|&(_, len)| len as u32).sum();
         let more = if self.incremental {
-            !self.commit(c, used)?
+            !self.commit(used)
         } else {
             self.head = self.head.wrapping_add(peeked.pieces.len() as u16);
             false
@@ -2669,12 +2649,12 @@ impl BufferRing {
     /// a buffer that the budget cuts short (`cut`) stays only if it is the
     /// first, and is left out otherwise. The group counts as emptied when
     /// every buffer ready was taken.
-    fn peek(&mut self, c: &Context<'_>, budget: u32, most: u32) -> Result<Peeked, Errno> {
-        let ready = self.tail(c)?.wrapping_sub(self.head);
+    fn peek(&mut self, budget: u32, most: u32) -> Result<Peeked, Errno> {
+        let ready = self.tail().wrapping_sub(self.head);
         if ready == 0 {
             return Err(ENOBUFS);
         }
-        let (_, first_len, bid) = self.entry(c, self.head)?;
+        let (_, first_len, bid) = self.entry(self.head);
         if first_len == 0 {
             return Err(ENOBUFS);
         }
@@ -2688,7 +2668,7 @@ impl BufferRing {
         let mut cut = false;
         for offset in 0..most as u16 {
             let index = self.head.wrapping_add(offset);
-            let (addr, size, _) = self.entry(c, index)?;
+            let (addr, size, _) = self.entry(index);
             let part = size.min(left);
             if part < size && !self.incremental {
                 cut = true;
@@ -2716,12 +2696,12 @@ impl BufferRing {
     /// head, `len` bytes (`io_kbuf_commit`): the head moves past them, or
     /// with `IOU_PBUF_RING_INC` the bytes come off them. Whether the last
     /// is used up.
-    fn commit_received(&mut self, c: &Context<'_>, len: u32, count: u16) -> Result<bool, Errno> {
+    fn commit_received(&mut self, len: u32, count: u16) -> bool {
         if self.incremental {
-            return self.commit(c, len);
+            return self.commit(len);
         }
         self.head = self.head.wrapping_add(count);
-        Ok(true)
+        true
     }
 }
 
@@ -2759,7 +2739,7 @@ impl Received {
     /// Whether its group has none left once its buffers were used
     /// ([`put_received`]), as Linux master looks again: a ring with
     /// `IOU_PBUF_RING_INC` whose last one is left in part has that one.
-    pub(super) fn emptied(&self, c: &Context<'_>, ring: &Ring) -> bool {
+    pub(super) fn emptied(&self, ring: &Ring) -> bool {
         if !self.emptied || self.provided.is_some() {
             return self.emptied;
         }
@@ -2768,9 +2748,7 @@ impl Received {
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
         match lists.get(&self.bgid) {
-            Some(BufferList::Ring(buffers)) => {
-                buffers.tail(c).map_or(true, |tail| tail == buffers.head)
-            }
+            Some(BufferList::Ring(buffers)) => buffers.tail() == buffers.head,
             _ => true,
         }
     }
@@ -2789,12 +2767,7 @@ impl Received {
 /// one buffer): no group is `ENOENT`; a ring gives as many buffers as
 /// [`BufferRing::peek`] does, but only one when `max` is 0, and a group of
 /// provided buffers one, cut to `max`, as `io_provided_buffer_select` does.
-pub(super) fn select_receive(
-    c: &Context<'_>,
-    ring: &Ring,
-    bgid: u16,
-    max: u32,
-) -> Result<Received, Errno> {
+pub(super) fn select_receive(ring: &Ring, bgid: u16, max: u32) -> Result<Received, Errno> {
     let mut lists = ring
         .buffer_lists
         .lock()
@@ -2830,7 +2803,7 @@ pub(super) fn select_receive(
         }
         Some(BufferList::Ring(buffers)) => {
             let budget = if max == 0 { i32::MAX as u32 } else { max };
-            let peeked = buffers.peek(c, budget, if max == 0 { 1 } else { 256 })?;
+            let peeked = buffers.peek(budget, if max == 0 { 1 } else { 256 })?;
             Ok(Received {
                 bgid,
                 bid: peeked.bid,
@@ -2851,7 +2824,7 @@ pub(super) fn select_receive(
 /// Otherwise the buffers it filled any of are used, and the completion has
 /// `IORING_CQE_F_BUFFER` with the first's ID, and `IORING_CQE_F_BUF_MORE`
 /// when some of a ring's last is left.
-pub(super) fn put_received(c: &Context<'_>, ring: &Ring, received: &Received, len: u64) -> u32 {
+pub(super) fn put_received(ring: &Ring, received: &Received, len: u64) -> u32 {
     if len == 0 {
         if let Some(chosen) = &received.provided {
             net::recycle(ring, chosen);
@@ -2876,10 +2849,13 @@ pub(super) fn put_received(c: &Context<'_>, ring: &Ring, received: &Received, le
         .lock()
         .unwrap_or_else(PoisonError::into_inner);
     match lists.get_mut(&received.bgid) {
-        Some(BufferList::Ring(buffers)) => match buffers.commit_received(c, len as u32, count) {
-            Ok(true) | Err(_) => flags,
-            Ok(false) => flags | CQE_F_BUF_MORE,
-        },
+        Some(BufferList::Ring(buffers)) => {
+            if buffers.commit_received(len as u32, count) {
+                flags
+            } else {
+                flags | CQE_F_BUF_MORE
+            }
+        }
         _ => flags,
     }
 }
@@ -2892,7 +2868,7 @@ pub(super) fn put_received(c: &Context<'_>, ring: &Ring, received: &Received, le
 /// ID, and `IORING_CQE_F_BUF_MORE` for a buffer some of which is left. A
 /// ring's buffer whose read failed before it was used stays in the ring.
 /// (A read that waits for its file gives nothing back: [`transfer`].)
-fn give_back(c: &Context<'_>, ring: &Ring, chosen: &Chosen, result: &Result<u64, Errno>) -> u32 {
+fn give_back(ring: &Ring, chosen: &Chosen, result: &Result<u64, Errno>) -> u32 {
     let flags = CQE_F_BUFFER | u32::from(chosen.bid) << CQE_BUFFER_SHIFT;
     let more = |more: bool| if more { CQE_F_BUF_MORE } else { 0 };
     if !chosen.ring {
@@ -2909,9 +2885,7 @@ fn give_back(c: &Context<'_>, ring: &Ring, chosen: &Chosen, result: &Result<u64,
         .lock()
         .unwrap_or_else(PoisonError::into_inner);
     match lists.get_mut(&chosen.bgid) {
-        Some(BufferList::Ring(buffers)) => {
-            flags | more(!buffers.commit(c, *count as u32).unwrap_or(true))
-        }
+        Some(BufferList::Ring(buffers)) => flags | more(!buffers.commit(*count as u32)),
         _ => flags,
     }
 }

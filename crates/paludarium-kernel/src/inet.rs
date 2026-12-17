@@ -7922,7 +7922,7 @@ pub(crate) fn read_raw(c: &Context<'_>, at: u64, len: u64) -> Result<Vec<u8>, Er
     Ok(raw)
 }
 /// The family a socket address starts with, if it holds one.
-fn family_of(raw: &[u8]) -> Option<u16> {
+pub(crate) fn family_of(raw: &[u8]) -> Option<u16> {
     Some(u16::from_le_bytes([*raw.first()?, *raw.get(1)?]))
 }
 /// The address and port of a `sockaddr_in`, whatever its family says:

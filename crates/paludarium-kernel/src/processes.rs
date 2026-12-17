@@ -144,6 +144,10 @@ struct Entry {
     /// The signal its exit sends the parent (clone's CSIGNAL bits); only a
     /// SIGCHLD child can be reaped automatically.
     exit_signal: i32,
+    /// How many programs its parent had run when it made this child: once
+    /// the parent has run another, the child's exit sends SIGCHLD whatever
+    /// `exit_signal` is.
+    parent_execs: u64,
     /// PR_SET_CHILD_SUBREAPER: orphaned descendants come to this process
     /// rather than to the first one. Not inherited on fork, kept on exec.
     subreaper: bool,
@@ -567,6 +571,7 @@ impl Processes {
                     continue_report: false,
                     children_cpu: 0,
                     exit_signal: signals::SIGCHLD,
+                    parent_execs: 0,
                     subreaper: false,
                     ptracer: None,
                     dumped: false,
@@ -903,6 +908,7 @@ impl Processes {
                     )
                 },
             );
+        let parent_execs = entries.get(&parent).map_or(0, |p| p.execs);
         // An ID [`Self::allocate_in`] did not hand out (the tests') is in
         // use from here.
         let mut serials = self.serials();
@@ -934,6 +940,7 @@ impl Processes {
                 continue_report: false,
                 children_cpu: 0,
                 exit_signal,
+                parent_execs,
                 subreaper: false,
                 ptracer: None,
                 dumped: false,
@@ -2093,9 +2100,11 @@ impl Processes {
             .map(|_| init)
     }
     /// Tells the parent of `pid`, which has exited, as Linux's
-    /// do_notify_parent: a SIGCHLD child of a parent that ignores SIGCHLD or
-    /// set SA_NOCLDWAIT is to be reaped at once (true), and with SIGCHLD
-    /// ignored the parent gets no signal. A child reaped this way does not
+    /// do_notify_parent: by the signal its `clone` named (none for 0), but by
+    /// SIGCHLD if the parent has run another program since. A child that
+    /// sends SIGCHLD to a parent that ignores it or set SA_NOCLDWAIT is to be
+    /// reaped at once (true), and with SIGCHLD ignored the parent gets no
+    /// signal. A child reaped this way does not
     /// add its CPU time to the parent's children's, as in Linux, where only a
     /// wait adds it.
     fn notify_parent(entries: &BTreeMap<u32, Entry>, pid: u32) -> bool {
@@ -2113,7 +2122,12 @@ impl Processes {
             return true;
         }
         let (ignored, no_wait) = parent.group.child_exit_disposition();
-        let reap = entry.exit_signal == signals::SIGCHLD && (ignored || no_wait);
+        let number = if entry.parent_execs == parent.execs {
+            entry.exit_signal
+        } else {
+            signals::SIGCHLD
+        };
+        let reap = number == signals::SIGCHLD && (ignored || no_wait);
         let (code, status) = match status {
             ExitStatus::Signaled(signal) if entry.dumped => (signals::CLD_DUMPED, signal),
             ExitStatus::Signaled(signal) => (signals::CLD_KILLED, signal),
@@ -2122,7 +2136,8 @@ impl Processes {
         };
         if !(reap && ignored) {
             let cpu = entry.group.process_times();
-            parent.group.notify_child(
+            parent.group.notify_exit(
+                number,
                 code,
                 signals::ChildSignal {
                     pid: parent.space.number(pid),

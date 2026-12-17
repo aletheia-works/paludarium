@@ -1300,8 +1300,7 @@ paludarium は、まだ若いプロジェクトです。次のことは、今は
     Linux 6.18 は型 `FILEID_NSFS` のハンドルを返します）ので、nsfs では何も読み解けません
     （`ESTALE`）。pidfs のハンドルは、pidfd を一度も持たなかったプロセスも開きます。
     Linux は `ESTALE` を返します。
-  - `clone` と `clone3` は `CLONE_PARENT` を受け付けません（`EINVAL`）。子が終わると、`clone` で
-    別のシグナルを指定しても、何も指定しなくても、親には `SIGCHLD` を送ります。
+  - `clone` と `clone3` は `CLONE_PARENT` を受け付けません（`EINVAL`）。
   - pidfd の `PIDFD_GET_*_NAMESPACE` は、Linux 7.0 を直した点では Linux の master に
     従います。呼んだ側の PID 名前空間の外のタスクは `EREMOTE` です（ee8323fdc827）。7.0 と
     x86-64 の CI ランナーのカーネルはその名前空間を開くので、差分テストではこれを

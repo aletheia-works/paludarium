@@ -6,6 +6,11 @@
  * program or is adopted sends SIGCHLD from then on. No wait takes a thread
  * that does not lead its process.
  *
+ * The exit-signal case: what a child's exit sends its parent, the signal clone
+ * named or none, with the siginfo SIGCHLD would have. It is SIGCHLD after all
+ * when the parent has run a program since, and only SIGCHLD's action decides
+ * whether the child is reaped at once.
+ *
  * A wait that should not have slept ends as the harness stops the case, which
  * then fails; every child dies with the one that made it. */
 #define _GNU_SOURCE
@@ -16,6 +21,7 @@
 #include <string.h>
 #include <sys/prctl.h>
 #include <sys/ptrace.h>
+#include <sys/signalfd.h>
 #include <sys/syscall.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -193,7 +199,152 @@ static void thread_of_child(void) {
     close(pidfd);
 }
 
+/* The signal of `set` that comes within 10 s, as the child's exit sent it. */
+static void told(const char *name, const sigset_t *set, pid_t pid) {
+    siginfo_t info;
+    memset(&info, 0, sizeof info);
+    int got = sigtimedwait(set, &info, &(struct timespec){10, 0});
+    if (got < 0) got = -errno;
+    uid_t own = getuid();
+    printf("%s: signal=%d code=%d child=%d uid=%d status=%d\n", name, got, info.si_code,
+           info.si_pid == pid, info.si_uid == own, info.si_status);
+}
+static void none_left(const char *name) {
+    sigset_t pending;
+    sigpending(&pending);
+    printf("%s left:", name);
+    for (int i = 1; i < 65; i++)
+        if (sigismember(&pending, i) == 1) printf(" %d", i);
+    printf("\n");
+}
+
+/* One signalfd record of a child's exit by `number`, whose fields go by the
+ * signal and the code. */
+static void by_signalfd(const char *name, int number, const sigset_t *set) {
+    struct signalfd_siginfo record;
+    memset(&record, 0, sizeof record);
+    int fd = signalfd(-1, set, SFD_NONBLOCK);
+    pid_t pid = make(number, 6);
+    end(pid);
+    long n = read(fd, &record, sizeof record);
+    printf("%s signalfd: read=%ld signo=%u code=%d pid=%d status=%d band=%d fd=%d addr=%d\n", name,
+           n < 0 ? -errno : n, record.ssi_signo, record.ssi_code, record.ssi_pid == (uint32_t)pid,
+           record.ssi_status, record.ssi_band == (uint32_t)pid, record.ssi_fd,
+           (uint32_t)record.ssi_addr == (uint32_t)pid);
+    waitpid(pid, NULL, __WALL);
+    close(fd);
+}
+
+/* A process whose child's exit sends it `number`, which it does not block:
+ * how it ends. */
+static void fatal(const char *name, int number) {
+    int status = 0;
+    fflush(stdout);
+    pid_t parent = fork();
+    if (parent == 0) {
+        sigset_t empty;
+        sigemptyset(&empty);
+        prctl(PR_SET_PDEATHSIG, SIGKILL);
+        sigprocmask(SIG_SETMASK, &empty, NULL);
+        make(number, 0);
+        close(gate[1]);
+        for (;;) pause();
+    }
+    waitpid(parent, &status, 0);
+    printf("%s=%#x\n", name, status);
+}
+
+/* The child is made before its parent runs this program again. */
+static void across_exec(void) {
+    char pid_text[16], fd_text[16];
+    fflush(stdout);
+    pid_t parent = fork();
+    if (parent == 0) {
+        prctl(PR_SET_PDEATHSIG, SIGKILL);
+        snprintf(pid_text, sizeof pid_text, "%d", make(SIGUSR1, 5));
+        snprintf(fd_text, sizeof fd_text, "%d", gate[1]);
+        execl("/proc/self/exe", "wait-clone", "exit-signal-after", pid_text, fd_text, NULL);
+        _exit(95);
+    }
+    int status = 0;
+    waitpid(parent, &status, 0);
+    printf("after exec status=%#x\n", status);
+}
+
+static int exit_signal_case(void) {
+    static const struct {
+        const char *name;
+        int number;
+    } each[] = {{"chld", SIGCHLD}, {"usr1", SIGUSR1}, {"segv", SIGSEGV}, {"rt", 40}};
+    sigset_t set;
+    sigfillset(&set);
+    sigprocmask(SIG_BLOCK, &set, NULL);
+    for (unsigned i = 0; i < sizeof each / sizeof *each; i++) {
+        char line[32];
+        pid_t pid = make(each[i].number, 7);
+        end(pid);
+        told(each[i].name, &set, pid);
+        waitpid(pid, NULL, __WALL);
+        snprintf(line, sizeof line, "%s killed", each[i].name);
+        pid = make(each[i].number, 7);
+        int held = gate[1];
+        kill(pid, SIGTERM);
+        kill(pid, SIGKILL);
+        waitpid(pid, NULL, __WALL);
+        close(held);
+        told(line, &set, pid);
+        none_left(each[i].name);
+        by_signalfd(each[i].name, each[i].number, &set);
+    }
+    pid_t pid = make(0, 7);
+    end(pid);
+    none_left("none");
+    waitpid(pid, NULL, __WALL);
+    /* A stop always tells by SIGCHLD. */
+    pid = make(SIGUSR1, 7);
+    kill(pid, SIGSTOP);
+    told("stopped", &set, pid);
+    kill(pid, SIGCONT);
+    told("continued", &set, pid);
+    end(pid);
+    told("ended", &set, pid);
+    waitpid(pid, NULL, __WALL);
+    /* Ignoring SIGCHLD reaps no child that sends another, and ignoring that
+     * other signal reaps none either. */
+    signal(SIGCHLD, SIG_IGN);
+    pid = make(SIGUSR1, 8);
+    end(pid);
+    told("chld ignored", &set, pid);
+    take("chld ignored wait", pid, pid, __WCLONE);
+    signal(SIGCHLD, SIG_DFL);
+    signal(SIGUSR1, SIG_IGN);
+    pid = make(SIGUSR1, 9);
+    end(pid);
+    take("usr1 ignored wait", pid, pid, __WCLONE);
+    signal(SIGUSR1, SIG_DFL);
+    across_exec();
+    fatal("term", SIGTERM);
+    fatal("kill", SIGKILL);
+    return 0;
+}
+static int exit_signal_after(const char *pid_text, const char *fd_text) {
+    sigset_t set;
+    sigfillset(&set);
+    sscanf(fd_text, "%d", &gate[1]);
+    int pid = 0;
+    sscanf(pid_text, "%d", &pid);
+    end(pid);
+    told("after exec", &set, pid);
+    take("after exec plain", pid, pid, 0);
+    take("after exec clone", pid, pid, __WCLONE);
+    none_left("after exec");
+    return 0;
+}
+
 int main(int argc, char **argv) {
+    if (argc == 4 && !strcmp(argv[1], "exit-signal-after"))
+        return exit_signal_after(argv[2], argv[3]);
+    if (argc > 1 && !strcmp(argv[1], "exit-signal")) return exit_signal_case();
     if (argc == 4 && !strcmp(argv[1], "wait-clone-program")) {
         char byte;
         int from = 0, to = 0;

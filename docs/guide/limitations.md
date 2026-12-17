@@ -1644,9 +1644,7 @@ still follow 7.0 and are moving to master
     has no nsfs handle (`EOPNOTSUPP`, where Linux 6.18 gives one of type
     `FILEID_NSFS`), so nothing decodes on nsfs (`ESTALE`). A pidfs handle
     opens a process that never had a pidfd, where Linux gives `ESTALE`.
-  - `clone` and `clone3` refuse `CLONE_PARENT` (`EINVAL`). A child's exit
-    sends its parent `SIGCHLD` even when `clone` named another signal or
-    none.
+  - `clone` and `clone3` refuse `CLONE_PARENT` (`EINVAL`).
   - A pidfd's `PIDFD_GET_*_NAMESPACE` requests follow Linux's master where
     it fixed Linux 7.0: a task outside the caller's PID namespace is
     `EREMOTE` (ee8323fdc827), where 7.0 and the kernel of the x86-64 CI

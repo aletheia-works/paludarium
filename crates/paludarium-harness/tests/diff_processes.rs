@@ -669,6 +669,7 @@ mod linux {
         exec_fault => ("exec-fault", "process"),
         exec_thread => ("exec-thread", "process"),
         // Its groups and marks need CAP_SYS_ADMIN.
+        exit_signal => ("exit-signal", "wait-clone"),
         fanotify_access_perm => ("fanotify-access-perm", "fanotify", root),
         // Its groups and marks need CAP_SYS_ADMIN.
         fanotify_aio_perm => ("fanotify-aio-perm", "fanotify", root),

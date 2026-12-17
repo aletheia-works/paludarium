@@ -1024,6 +1024,98 @@ mod process {
         finish(&mut c, &mut ct, &cm, ExitStatus::Exited(5));
         assert_eq!(syscall(&mut k, &mut t, &m, 61, [pid, 0, 1, 0, 0, 0]), pid);
     }
+    /// Takes a signal of any number without sleeping: its number, code,
+    /// sender and status, or the number `EAGAIN` alone.
+    fn take_any(k: &mut Kernel, t: &mut Thread, m: &AddressSpace) -> (u64, [u32; 3]) {
+        m.write(
+            GuestAddr(DATA),
+            &[u64::MAX, 0, 0].map(u64::to_le_bytes).concat(),
+        )
+        .unwrap();
+        let number = syscall(k, t, m, 128, [DATA, DATA + 64, DATA + 8, 8, 0, 0]);
+        let word = |at: u64| m.read_u64(GuestAddr(DATA + 64 + at)).unwrap() as u32;
+        if number > 64 {
+            return (number, [0; 3]);
+        }
+        (number, [word(8), word(16), word(24)])
+    }
+    /// A child whose exit sends `number`.
+    fn cloned(
+        k: &mut Kernel,
+        t: &mut Thread,
+        m: &AddressSpace,
+        number: u64,
+    ) -> (Box<Kernel>, Thread, Arc<AddressSpace>) {
+        syscall(k, t, m, 56, [number, 0, 0, 0, 0, 0]);
+        let (mut c, ct) = k.take_child().unwrap();
+        let cm = c.take_spawn_memory().unwrap();
+        (c, ct, cm)
+    }
+    #[test]
+    fn a_childs_exit_sends_the_signal_clone_named() {
+        let nothing = (Errno::EAGAIN.to_syscall_return(), [0; 3]);
+        let (mut k, mut t, m) = setup();
+        m.write_u64(GuestAddr(DATA), u64::MAX).unwrap();
+        syscall(&mut k, &mut t, &m, 14, [0, DATA, 0, 8, 0, 0]);
+        for number in [17, 10, 11, 40] {
+            let (mut c, mut ct, cm) = cloned(&mut k, &mut t, &m, number);
+            finish(&mut c, &mut ct, &cm, ExitStatus::Exited(5));
+            assert_eq!(take_any(&mut k, &mut t, &m), (number, [1, ct.tid, 5]));
+            let (mut c, mut ct, cm) = cloned(&mut k, &mut t, &m, number);
+            finish(&mut c, &mut ct, &cm, ExitStatus::Signaled(9));
+            assert_eq!(take_any(&mut k, &mut t, &m), (number, [2, ct.tid, 9]));
+            assert_eq!(take_any(&mut k, &mut t, &m), nothing);
+        }
+        let (mut c, mut ct, cm) = cloned(&mut k, &mut t, &m, 0);
+        finish(&mut c, &mut ct, &cm, ExitStatus::Exited(5));
+        assert_eq!(take_any(&mut k, &mut t, &m), nothing);
+    }
+    #[test]
+    fn a_childs_exit_sends_sigchld_to_a_parent_that_ran_a_program_since() {
+        let nothing = (Errno::EAGAIN.to_syscall_return(), [0; 3]);
+        let (mut k, mut t, m) = setup();
+        m.write_u64(GuestAddr(DATA), u64::MAX).unwrap();
+        syscall(&mut k, &mut t, &m, 14, [0, DATA, 0, 8, 0, 0]);
+        let before = [10, 0].map(|number| cloned(&mut k, &mut t, &m, number));
+        k.processes.mark_executed(1);
+        let after = cloned(&mut k, &mut t, &m, 10);
+        for (mut c, mut ct, cm) in before {
+            // A wait still goes by the signal clone named.
+            let none = Errno(10).to_syscall_return();
+            assert_eq!(
+                looks(&mut k, &mut t, &m, u64::from(ct.tid)),
+                [none, 0, 0, 0]
+            );
+            finish(&mut c, &mut ct, &cm, ExitStatus::Exited(5));
+            assert_eq!(take_any(&mut k, &mut t, &m), (17, [1, ct.tid, 5]));
+        }
+        let (mut c, mut ct, cm) = after;
+        finish(&mut c, &mut ct, &cm, ExitStatus::Exited(5));
+        assert_eq!(take_any(&mut k, &mut t, &m), (10, [1, ct.tid, 5]));
+        assert_eq!(take_any(&mut k, &mut t, &m), nothing);
+        // SIGCHLD ignored, such a child is reaped at once.
+        let (mut c, mut ct, cm) = cloned(&mut k, &mut t, &m, 10);
+        k.processes.mark_executed(1);
+        m.write(
+            GuestAddr(DATA + 256),
+            &[1u64, 0, 0, 0].map(u64::to_le_bytes).concat(),
+        )
+        .unwrap();
+        syscall(&mut k, &mut t, &m, 13, [17, DATA + 256, 0, 8, 0, 0]);
+        finish(&mut c, &mut ct, &cm, ExitStatus::Exited(5));
+        assert_eq!(take_any(&mut k, &mut t, &m), nothing);
+        let gone = Errno(10).to_syscall_return();
+        assert_eq!(looks(&mut k, &mut t, &m, u64::from(ct.tid)), [gone; 4]);
+        // One that still sends another signal stays to be waited for.
+        let (mut c, mut ct, cm) = cloned(&mut k, &mut t, &m, 10);
+        finish(&mut c, &mut ct, &cm, ExitStatus::Exited(5));
+        assert_eq!(take_any(&mut k, &mut t, &m), (10, [1, ct.tid, 5]));
+        let pid = u64::from(ct.tid);
+        assert_eq!(
+            syscall(&mut k, &mut t, &m, 61, [pid, 0, 0x8000_0001, 0, 0, 0]),
+            pid
+        );
+    }
     #[test]
     fn clone3_with_clone_newtime_keeps_the_exit_signal() {
         // CLONE_NEWTIME (0x80) is a bit of the exit signal in clone's

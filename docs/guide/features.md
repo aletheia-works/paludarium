@@ -8971,6 +8971,12 @@ kernel.
   thread that does not lead its process unless it traces it (`ECHILD`). A
   child's exit signal becomes `SIGCHLD` as it runs a program.
 
+- A child's exit sends its parent the signal `clone` named, with the siginfo
+  of a `SIGCHLD`, or none; but `SIGCHLD` if the parent has run a program
+  since it made the child. Only a child that sends `SIGCHLD` is reaped at
+  once when the parent ignores `SIGCHLD` or set `SA_NOCLDWAIT`. Stops and
+  continues are always told by `SIGCHLD`.
+
 - `waitid` follows Linux's checks and copy-out: its siginfo fields are zero
   when no child is reported, even on an error, and an exited child cannot be
   waited for without `WEXITED` or `WCONTINUED` (`ECHILD`). A stop and a
@@ -9584,8 +9590,8 @@ one only with an `--allow-net`.
   stays stopped. `PTRACE_DETACH` lets it go with a signal, and `PTRACE_KILL`
   sends its process `SIGKILL`. A signal given in place of the one it stopped
   for is from the tracer (`si_pid`, `si_uid`), and with `PTRACE_DETACH` from
-  the parent's thread that made the process. While traced, a process takes no fatal signal
-  but `SIGKILL` as it is sent: its tracer sees each first.
+  the parent's thread that made the process. While traced, a process takes
+  no fatal signal but `SIGKILL` as it is sent: its tracer sees each first.
 - `wait4` and `waitid` report a tracee's ptrace stops to its tracer whatever
   their options ask for (`CLD_TRAPPED`, the event above the signal in the
   status), a traced thread without `__WALL` too, and with `__WNOTHREAD` only

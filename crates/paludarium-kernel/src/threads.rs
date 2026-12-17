@@ -1384,10 +1384,28 @@ impl ThreadGroup {
     /// Sends this process SIGCHLD about `child`, made by its thread `maker`
     /// (`real_parent`), with its `CLD_*` `code`.
     pub(crate) fn notify_child(&self, code: i32, child: signals::ChildSignal, maker: u32) {
-        let sent = Sent::Alive(maker);
-        if self.prepare(signals::SIGCHLD, sent) {
-            let _ = self.inbox_of_process().send_child(code, child, sent);
+        self.notify_exit(signals::SIGCHLD, code, child, maker);
+    }
+    /// The same by signal `number`, which a child's `clone` may have named
+    /// for its exit; 0 sends none. The init of a nested PID namespace drops
+    /// even SIGKILL and SIGSTOP, which no one forces here.
+    pub(crate) fn notify_exit(
+        &self,
+        number: i32,
+        code: i32,
+        child: signals::ChildSignal,
+        maker: u32,
+    ) {
+        let dropped = matches!(number, 9 | 19)
+            && self.drops_as_init(number, false, maker, self.blocked(maker));
+        if number == 0 || dropped {
+            return;
         }
+        let signal = signals::PendingSignal {
+            child: Some(child),
+            ..signals::PendingSignal::user(number, code)
+        };
+        let _ = self.send_process_signal_to(signal, Sent::Alive(maker));
     }
     /// Thread `tid` is traced from now.
     pub(crate) fn trace_thread(&self, tid: u32) -> Option<Arc<Tif>> {

@@ -3842,8 +3842,17 @@ impl Kernel {
         mem: &AddressSpace,
         a: [u64; 6],
     ) -> Result<u64, Errno> {
-        let op = a[1] & !128;
+        // FUTEX_ROBUST_UNLOCK and FUTEX_ROBUST_LIST32 are flags, as
+        // FUTEX_PRIVATE_FLAG is, outside the command (Linux master's
+        // FUTEX_CMD_MASK, since 7010c39d8f); the first only for the wakes
+        // and FUTEX_UNLOCK_PI, else ENOSYS.
+        let robust = a[1] & ROBUST_UNLOCK != 0;
+        let list32 = a[1] & ROBUST_LIST32 != 0;
+        let op = a[1] & !(128 | ROBUST_UNLOCK | ROBUST_LIST32);
         let private = a[1] & 128 != 0;
+        if robust && !matches!(op, 1 | 7 | 10) {
+            return Err(Errno::ENOSYS);
+        }
         let mask = if matches!(op, 9 | 10 | 265) {
             a[5] as u32
         } else {
@@ -3876,6 +3885,30 @@ impl Kernel {
                 a[2] as u32 as i32,
                 a[3] as u32 as i32,
                 a[5] as u32,
+            );
+        }
+        if matches!(op, 1 | 10) && robust {
+            // A pending operation that is the caller's own robust list's
+            // and cannot be cleared lets go of the list, as Linux's
+            // `robust_list_clear_pending` does; a 4-byte one is the 32-bit
+            // list's, which a 64-bit task has none of.
+            let (group, tid) = (&self.group, thread.tid);
+            let own = !list32
+                && group
+                    .robust_list(tid)
+                    .is_some_and(|head| head != 0 && a[4] == head.wrapping_add(16));
+            return self.group.futexes.wake_unlocking(
+                mem,
+                a[0],
+                private,
+                a[2] as u32 as i32,
+                mask,
+                (a[4], list32),
+                || {
+                    if own {
+                        group.take_robust_list(tid);
+                    }
+                },
             );
         }
         if matches!(op, 1 | 10) {
@@ -4156,6 +4189,11 @@ impl Kernel {
     }
 }
 
+/// `FUTEX_ROBUST_UNLOCK`: a wake that first unlocks the word and clears the
+/// robust list's pending operation (Linux master).
+const ROBUST_UNLOCK: u64 = 512;
+/// `FUTEX_ROBUST_LIST32`: that pending operation is 4 bytes.
+const ROBUST_LIST32: u64 = 1024;
 /// `FUTEX_WAITV_MAX`, the most words one `futex_waitv` waits on.
 pub(crate) const FUTEX_WAITV_MAX: u64 = 128;
 /// A valid `timespec` as Linux's ktime, which saturates at `KTIME_MAX`.

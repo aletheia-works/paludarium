@@ -575,6 +575,15 @@ kernel.
   `pidfd_getfd`, `migrate_pages` and `move_pages`, as Linux 7.1 and later keep
   it (before, a process with no memory left skipped it).
 
+- `FUTEX_ROBUST_UNLOCK` (Linux master) on `WAKE` or `WAKE_BITSET` sets the
+  word to 0 once its address is checked, then clears the robust list's
+  pending operation that the fifth argument points at, and only then wakes,
+  so an owner that ends right after the unlock leaves nothing to mark. With
+  `FUTEX_ROBUST_LIST32` the pending operation is 4 bytes. Any other command
+  with it gives `ENOSYS`. A word or a pending operation it cannot write gives
+  `EFAULT`, and one of the caller's own list's head lets go of the list, as
+  Linux does.
+
 - `futex`, `epoll` and `eventfd` are implemented inside paludarium, not with the
   host's equivalents, so they behave the same on macOS, Windows and in
   WebAssembly.

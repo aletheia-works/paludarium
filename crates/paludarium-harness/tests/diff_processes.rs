@@ -1102,6 +1102,9 @@ mod linux {
         processes_fsize_limit => ("fsize-limit", "process"),
         processes_futex2 => ("futex2", "process"),
         processes_futex_requeue => ("futex-requeue", "process"),
+        // Linux master unlocks with FUTEX_ROBUST_UNLOCK, which 7.0 does not
+        // know (ENOSYS).
+        processes_futex_robust_unlock => ("futex-robust-unlock", "process", latest),
         processes_futex_shared => ("futex-shared", "process"),
         processes_futex_wake_op => ("futex-wake-op", "process"),
         processes_generated_binds => ("generated-binds", "process"),

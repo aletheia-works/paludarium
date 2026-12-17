@@ -5639,6 +5639,61 @@ static void *robust_thread(void *argument) {
     return NULL;
 }
 
+/* futex-robust-unlock: futex(2) of `word` with `op`, waking one, with
+   `pending` as the robust list's pending operation; the result, or -errno. */
+static long ru_futex(unsigned *word, int op, void *pending) {
+    long r = syscall(SYS_futex, word, op, 1, NULL, pending, 0xffffffffL);
+    return r < 0 ? -errno : r;
+}
+/* FUTEX_ROBUST_UNLOCK (Linux master since 7.2): a wake with it first sets
+   the word to 0 and clears the robust list's pending operation, 4 bytes of
+   it with FUTEX_ROBUST_LIST32, which alone is only a flag. Any other command
+   with it is ENOSYS. A pending operation that cannot be cleared is EFAULT,
+   and lets go of the caller's robust list when it is its own. */
+static int futex_robust_unlock_case(void) {
+    long page = 4096;
+    char *base = mmap(NULL, 2 * page, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (base == MAP_FAILED || mprotect(base + page, page, PROT_NONE)) return 90;
+    void *saved = NULL;
+    size_t length = 0;
+    if (syscall(SYS_get_robust_list, 0, &saved, &length)) return 91;
+    unsigned *word = (unsigned *)base;
+    uint64_t *pending = (uint64_t *)(base + 64);
+    const struct { const char *name; int op; } ops[] = {
+        {"wake-list64", 1 | 512},
+        {"wake-list64-private", 1 | 512 | 128},
+        {"bitset-list64-private", 10 | 512 | 128},
+        {"wake-list32-private", 1 | 512 | 1024 | 128},
+        {"wake-list32-flag-alone", 1 | 1024 | 128},
+        {"wait-robust", 0 | 512 | 128},
+        {"requeue-robust", 3 | 512 | 128},
+    };
+    for (unsigned i = 0; i < sizeof ops / sizeof ops[0]; i++) {
+        *word = (unsigned)syscall(SYS_gettid);
+        *pending = UINT64_MAX;
+        long r = ru_futex(word, ops[i].op, pending);
+        printf("%s: %ld word=%s pending=%#llx\n", ops[i].name, r, *word ? "kept" : "0",
+               (unsigned long long)*pending);
+    }
+    /* A pending operation that cannot be cleared: another's, then the
+       caller's own (its head's last word on the page that is not there). */
+    char *none = base + page;
+    void *head = none - 16;
+    if (syscall(SYS_set_robust_list, head, 24L)) return 92;
+    for (int own = 0; own < 2; own++) {
+        *word = 5;
+        long r = ru_futex(word, 1 | 512 | 128, own ? none : none + 8);
+        void *got = NULL;
+        syscall(SYS_get_robust_list, 0, &got, &length);
+        printf("%s: %ld word=%s list=%s\n", own ? "own-pending-unwritable" : "other-pending-unwritable",
+               r, *word ? "kept" : "0", got == head ? "kept" : got ? "other" : "none");
+    }
+    syscall(SYS_set_robust_list, saved, 24L);
+    munmap(base, 2 * page);
+    fflush(stdout);
+    return 0;
+}
+
 static int robust_list_cases(const char *self) {
     long page = 4096;
     char *base = mmap(NULL, page, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
@@ -56706,6 +56761,7 @@ int main(int argc, char **argv) {
     if (!strcmp(mode, "stack-vma")) return stack_vma_cases(self);
     if (!strcmp(mode, "stack-vma-exec")) return stack_vma_exec();
     if (!strcmp(mode, "robust-list")) return robust_list_cases(self);
+    if (!strcmp(mode, "futex-robust-unlock")) return futex_robust_unlock_case();
     if (!strcmp(mode, "fifo")) return fifo_cases();
     if (!strcmp(mode, "proc-own-files")) return proc_own_files_cases(argc, argv);
     if (!strcmp(mode, "proc-other-files")) return proc_other_files_cases(self);

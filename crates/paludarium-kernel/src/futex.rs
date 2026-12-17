@@ -326,10 +326,25 @@ impl Futexes {
         mask: u32,
         strict: bool,
     ) -> Result<u64, Errno> {
+        self.wake_after(mem, (addr, private, numa), count, mask, strict, || Ok(()))
+    }
+    /// [`Self::wake_word`], with `unlock` done once the word's key is
+    /// checked and before anything wakes: its error is returned and nothing
+    /// wakes.
+    fn wake_after(
+        &self,
+        mem: &AddressSpace,
+        (addr, private, numa): (u64, bool, bool),
+        count: i32,
+        mask: u32,
+        strict: bool,
+        unlock: impl FnOnce() -> Result<(), Errno>,
+    ) -> Result<u64, Errno> {
         if mask == 0 {
             return Err(Errno::EINVAL);
         }
         let key = checked_key(mem, addr, private, numa, false)?;
+        unlock()?;
         if strict && count == 0 {
             return Ok(0);
         }
@@ -443,6 +458,36 @@ impl Futexes {
         mask: u32,
     ) -> Result<u64, Errno> {
         self.wake_word(mem, addr, private, false, count, mask, false)
+    }
+    /// [`Self::wake`] with `FUTEX_ROBUST_UNLOCK`, as Linux master's
+    /// `futex_robust_unlock` (since 7010c39d8f): once the word's key is
+    /// checked, the word is set to 0, unlocking it, and then the robust
+    /// list's pending operation at `pending` is cleared, 4 bytes of it for
+    /// `FUTEX_ROBUST_LIST32` (`list32`), else 8. Either write failing is
+    /// `EFAULT`, and nothing wakes; `cleared_failed` is told when the
+    /// second does, for its caller to let go of a robust list whose head
+    /// holds it.
+    #[allow(clippy::too_many_arguments)]
+    pub fn wake_unlocking(
+        &self,
+        mem: &AddressSpace,
+        addr: u64,
+        private: bool,
+        count: i32,
+        mask: u32,
+        (pending, list32): (u64, bool),
+        cleared_failed: impl FnOnce(),
+    ) -> Result<u64, Errno> {
+        self.wake_after(mem, (addr, private, false), count, mask, false, || {
+            mem.write(GuestAddr(addr), &0u32.to_le_bytes())
+                .map_err(|_| Errno::EFAULT)?;
+            let width = if list32 { 4 } else { 8 };
+            if mem.write(GuestAddr(pending), &[0; 8][..width]).is_err() {
+                cleared_failed();
+                return Err(Errno::EFAULT);
+            }
+            Ok(())
+        })
     }
 }
 

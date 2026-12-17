@@ -280,6 +280,25 @@ fn a_full_window_holds_data_until_a_read() {
 }
 
 #[test]
+fn a_delayed_acknowledgement_s_time_grows_to_200_ms() {
+    let mut f = flows();
+    small(&mut f, 16);
+    let times: Vec<u32> = (0..5)
+        .map(|i| {
+            let now = 1 + 50 * i;
+            write(&mut f, 0, 1, PLAIN, now * MS);
+            f.counts(1, (now + 49) * MS).ato
+        })
+        .collect();
+    // Doubled each time, less the half that data within it takes away.
+    assert!(times.windows(2).all(|two| two[0] <= two[1]), "{times:?}");
+    assert_eq!(times.last(), Some(&200_000), "{times:?}");
+    // Nor do segments far apart take it past that.
+    write(&mut f, 0, 1, PLAIN, (201 + 190) * MS);
+    assert_eq!(f.counts(1, (201 + 190) * MS).ato, 200_000);
+}
+
+#[test]
 fn each_side_tells_of_its_timers() {
     let timers = |f: &mut Flows, side: usize, ms: u64| {
         let c = f.counts(side, ms * MS);

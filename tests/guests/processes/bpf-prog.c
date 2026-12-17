@@ -71,6 +71,9 @@
    namespace's cookie, and those of no arguments; then helpers a socket
    filter may not call, and an instruction reached through the context
    on one path and the stack on another.
+   bpf-prog-context-memory: a scalar and the context, moved or not, where
+   bpf_skb_load_bytes writes and for a map's key, which master refuses
+   with the context in its list of a helper's memory types.
    bpf-prog-attach: socket filters attached to AF_UNIX sockets with
    SO_ATTACH_BPF and run on what they receive: the options' errors
    (SO_ATTACH_BPF, SO_DETACH_FILTER, SO_LOCK_FILTER, SO_GET_FILTER,
@@ -126,6 +129,9 @@
    the circle they make: sums past the greatest number, what != and a low
    half tell, a sign extension that keeps a low half, and the two pieces
    7.0 keeps apart.
+   bpf-prog-steps: the step master knows the values of a number are apart,
+   which 7.0 does not: of a product by a known number, a left shift and a
+   sum with a known number, and how far it lets a pointer be moved.
    bpf-prog-rewrites: the program's memory in fdinfo (memlock), which
    grows with the instructions the verifier's rewrites make: for each
    rewrite, programs that come to 500 instructions after it, which fit a
@@ -1325,7 +1331,6 @@ static int case_context(void) {
 #undef LOAD_TO
 #undef ZERO_AT
     VERDICT("load bytes to 0", MOV(2, 0), MOV(3, 0), MOV(4, 8), CALL(LOAD_BYTES), EXIT());
-    LOAD_MAPS("load bytes to a scalar", MOV(2, 0), MOV(3, 8), MOV(4, 8), CALL(LOAD_BYTES), EXIT());
     LOAD_MAPS("size not a scalar", MOV(2, 0), MOV_REG(3, 10), ADD(3, -8), MOV_REG(4, 10),
               CALL(LOAD_BYTES), EXIT());
     LOAD_MAPS("load bytes into a read-only value", MOV_REG(6, 1), KEY4(rdonly), CALL(LOOKUP),
@@ -1333,6 +1338,23 @@ static int case_context(void) {
               MOV(0, 0), EXIT());
     LOAD_MAPS("context and stack in one load", MOV_REG(2, 1), LDX_DW(0, 10, -8), JEQ(0, 0, 2),
               MOV_REG(2, 10), ADD(2, -16), LDX_W(0, 2, 0), EXIT());
+    return 0;
+}
+
+/* What master's list of a helper's memory types, which ends with the
+   context, does to a scalar there and to the context. */
+static int case_context_memory(void) {
+    int array = map(2, 4, 8, 1, 0);
+    say("maps %d", array > 0);
+    LOAD_MAPS("load bytes to a scalar", MOV(2, 0), MOV(3, 8), MOV(4, 8), CALL(LOAD_BYTES), EXIT());
+    LOAD_MAPS("load bytes to the context", MOV(2, 0), MOV_REG(3, 1), MOV(4, 8), CALL(LOAD_BYTES),
+              EXIT());
+    LOAD_MAPS("load bytes to the context moved by 8", MOV(2, 0), MOV_REG(3, 1), ADD(3, 8), MOV(4, 8),
+              CALL(LOAD_BYTES), EXIT());
+    LOAD_MAPS("the context for a key", MOV_REG(6, 1), LD_MAP(1, array), MOV_REG(2, 6), CALL(LOOKUP),
+              MOV(0, 0), EXIT());
+    LOAD_MAPS("the context moved by 8 for a key", MOV_REG(6, 1), ADD(6, 8), LD_MAP(1, array),
+              MOV_REG(2, 6), CALL(LOOKUP), MOV(0, 0), EXIT());
     return 0;
 }
 
@@ -5265,6 +5287,13 @@ static int case_ranges(void) {
          NEVER(0x25, 2, 0, 1, 50), EXIT());
     LOAD("byte fill of a 32-bit spill", MOV(0, 0), MARK, STX_W(10, 2, -16), LDX_B(3, 10, -16),
          I(0x25, 3, 0, 4, 100), NEVER(0x25, 2, 0, 1, 100), EXIT());
+    /* A subtraction forgets the step of a product: 12x - 5 up to 100 may be
+       99 by its bits. */
+    LOAD("a byte times 12 less 5 by a subtraction", MOV(0, 0), BYTE, I(0x27, 2, 0, 0, 12),
+         I(0x17, 2, 0, 0, 5), I(0x25, 2, 0, 1, 100), NEVER(0x25, 2, 0, 1, 91));
+    /* And a 32-bit product whose 64-bit values may reach 2^32. */
+    LOAD("a word times 12 in 32 bits", MOV(0, 0), WORD, I(0x24, 2, 0, 0, 12), I(0x26, 2, 0, 1, 100),
+         NEVER(0x26, 2, 0, 1, 96));
     return 0;
 }
 
@@ -5301,6 +5330,29 @@ static int case_arcs(void) {
          I(0xa6, 2, 0, 3, 95), ALWAYS(0x26, 2, 0, 1, 45), EXIT());
     return 0;
 }
+
+/* Every row here must differ on an older kernel: the case is `latest`. */
+static int case_steps(void) {
+    /* Programs master takes: a product by a known number, and a sum with
+       one, keep the step the values are apart, which the bits do not: 12x
+       up to 100 is up to 96, as 97 to 100 are not of the step. */
+    LOAD("a byte times 12, up to 100", MOV(0, 0), BYTE, I(0x27, 2, 0, 0, 12), I(0x25, 2, 0, 1, 100),
+         NEVER(0x25, 2, 0, 1, 96));
+    LOAD("a byte times 12 plus 5, up to 100", MOV(0, 0), BYTE, I(0x27, 2, 0, 0, 12), ADD(2, 5),
+         I(0x25, 2, 0, 1, 100), NEVER(0x25, 2, 0, 1, 89));
+    LOAD("a byte times 12 plus -5, up to 100", MOV(0, 0), BYTE, I(0x27, 2, 0, 0, 12), ADD(2, -5),
+         I(0x25, 2, 0, 1, 100), NEVER(0x25, 2, 0, 1, 91));
+    LOAD("a byte times 3, shifted left by 2, up to 100", MOV(0, 0), BYTE, I(0x27, 2, 0, 0, 3),
+         I(0x67, 2, 0, 0, 2), I(0x25, 2, 0, 1, 100), NEVER(0x25, 2, 0, 1, 96));
+    /* In 32 bits, where no 64-bit product reaches 2^32. */
+    LOAD("a byte times 12 in 32 bits, up to 100", MOV(0, 0), BYTE, I(0x24, 2, 0, 0, 12),
+         I(0x26, 2, 0, 1, 100), NEVER(0x26, 2, 0, 1, 96));
+    /* A stack pointer moved by 12x up to 95, which is up to 84: 4 bytes at
+       fp - 88 + 84 end at fp; at 92, which the bits allow, they would not. */
+    LOAD("a stack pointer moved by a byte times 12, up to 95", MOV(0, 0), MOV_REG(3, 10), ADD(3, -88),
+         BYTE, I(0x27, 2, 0, 0, 12), I(0x25, 2, 0, 2, 95), I(0x0f, 3, 2, 0, 0), STX_W(3, 0, 0), EXIT());
+    return 0;
+}
 #undef TRAP
 #undef ALWAYS
 #undef NEVER
@@ -5317,6 +5369,7 @@ int main(int argc, char **argv) {
     if (!strcmp(mode, "bpf-prog-excl")) return case_excl();
     if (!strcmp(mode, "bpf-prog-map-hash")) return case_map_hash();
     if (!strcmp(mode, "bpf-prog-context")) return case_context();
+    if (!strcmp(mode, "bpf-prog-context-memory")) return case_context_memory();
     if (!strcmp(mode, "bpf-prog-attach")) return case_attach();
     if (!strcmp(mode, "bpf-prog-corpus")) return case_corpus();
     if (!strcmp(mode, "bpf-prog-classic")) return case_classic();
@@ -5334,5 +5387,6 @@ int main(int argc, char **argv) {
     if (!strcmp(mode, "bpf-prog-pin")) return case_pin();
     if (!strcmp(mode, "bpf-prog-ranges")) return case_ranges();
     if (!strcmp(mode, "bpf-prog-arcs")) return case_arcs();
+    if (!strcmp(mode, "bpf-prog-steps")) return case_steps();
     return 2;
 }

@@ -4652,12 +4652,13 @@ fn lookup(
         }
         // `ip6_route_output_flags_noref`: a route must go through the
         // device named (`RT6_LOOKUP_F_IFACE`) with no source, or to a
-        // loopback, link-local or multicast address (`rt6_need_strict`).
+        // loopback, link-local or multicast address (`rt6_need_strict`);
+        // else one of the same prefix and metric through it comes first.
         let strict = ip.is_loopback() || ip.is_unicast_link_local() || ip.is_multicast();
-        let route = if oif != 0 && (strict || source6 == [0; 16]) {
+        let route = if oif == 0 || strict || source6 == [0; 16] {
             addresses.lookup6_flow(ip, oif, &flow)?
         } else {
-            addresses.lookup6_flow(ip, 0, &flow)?
+            addresses.lookup6_preferring(ip, oif, &flow)?
         };
         if fib_match {
             // The entry of the sibling the lookup took, first of its hops.
@@ -5202,7 +5203,7 @@ fn input6(
     // loopback, link-local or multicast address (`rt6_need_strict`).
     let strict = ip.is_loopback() || ip.is_unicast_link_local() || ip.is_multicast();
     let iif = input.iif.unsigned_abs();
-    let route = addresses.lookup6_flow(ip, if strict { iif } else { 0 }, flow)?;
+    let route = addresses.lookup6_input(ip, if strict { iif } else { 0 }, flow)?;
     // `rt6_fill_node` asks multicast routing of a group's
     // (`ip6mr_get_route`), which finds no device on the reply it fills and
     // fails with `ENODEV`; the fill turns any failure into `EMSGSIZE`.
@@ -6437,8 +6438,8 @@ fn neighbour_parms(body: &mut Vec<u8>, v6: bool, device: Option<i32>, refs: u32)
 /// ends' and `lo`'s; for neighbour discovery's, `lo`'s alone. Strictly,
 /// `EINVAL` for an `ndtmsg` short, with padding, or with attributes
 /// (`neightbl_valid_dump_info`). A table counts the namespace's
-/// neighbours, and its statistics are all 0, where Linux counts every
-/// namespace's; its hash's key and mask are those of a new table, and
+/// neighbours, as master's does, and its statistics are all 0, where
+/// Linux's count; its hash's key and mask are those of a new table, and
 /// the times since it was flushed and since its key was made are the
 /// monotonic clock's, since the host's boot, in milliseconds cut to 32
 /// bits as `jiffies_to_msecs` cuts them.

@@ -266,9 +266,32 @@ pub(super) fn prepare(opcode: u8, fixed: bool, sqe: &[u8]) -> Result<Work, Errno
 
 /// `io_parse_user_time`: the time at `arg` (`EFAULT`), or `arg` itself in
 /// nanoseconds with `IORING_TIMEOUT_IMMEDIATE_ARG`, neither negative
-/// (`EINVAL`). As in Linux 7.0, an absolute time is not moved by the
-/// caller's time namespace offsets (master's 9cc6bac1bebf moves it).
+/// (`EINVAL`). An absolute time is on the clock of `flags` as the caller's
+/// time namespace reads it, as in Linux master.
 fn parse_time(c: &Context<'_>, arg: u64, flags: u32) -> Result<u64, Errno> {
+    let time = read_time(c, arg, flags)?;
+    Ok(if flags & ABS != 0 {
+        host_time(c, flags, time)
+    } else {
+        time
+    })
+}
+
+/// `time`, absolute on the clock that `flags` name, as the first time
+/// namespace reads it rather than the caller's.
+fn host_time(c: &Context<'_>, flags: u32, time: u64) -> u64 {
+    let id = if flags & REALTIME != 0 {
+        0
+    } else if flags & BOOTTIME != 0 {
+        7
+    } else {
+        1
+    };
+    crate::namespaces::host_time(crate::syscalls::time_offsets(c), id, time)
+}
+
+/// The time of [`parse_time`], as the caller reads it.
+fn read_time(c: &Context<'_>, arg: u64, flags: u32) -> Result<u64, Errno> {
     if flags & IMMEDIATE_ARG != 0 {
         return if (arg as i64) < 0 {
             Err(Errno::EINVAL)
@@ -306,7 +329,8 @@ pub(super) fn prepare_memory(
 /// As [`prepare_memory`], of an update.
 pub(super) fn prepare_update(c: &Context<'_>, remove: &mut Remove) -> Result<(), Errno> {
     if remove.flags & UPDATE_MASK != 0 {
-        remove.time = parse_time(c, remove.arg, remove.flags)?;
+        // The clock is the timeout's, known once it is found.
+        remove.time = read_time(c, remove.arg, remove.flags)?;
     }
     Ok(())
 }
@@ -734,7 +758,12 @@ pub(super) fn remove(c: &Context<'_>, ring: &Ring, remove: &Remove) -> Result<u6
         let Work::Timeout(timeout) = &link.request.work else {
             return Err(Errno::ENOENT);
         };
-        link.expiry = Expiry::new(c.host, timeout.flags, abs, remove.time);
+        let time = if abs {
+            host_time(c, timeout.flags, remove.time)
+        } else {
+            remove.time
+        };
+        link.expiry = Expiry::new(c.host, timeout.flags, abs, time);
         return Ok(0);
     }
     let at = timeouts
@@ -754,8 +783,12 @@ pub(super) fn remove(c: &Context<'_>, ring: &Ring, remove: &Remove) -> Result<u6
         if timeout.flags & MULTISHOT == 0 {
             timeout.off = 0;
         }
-        timeout.time = remove.time;
-        armed.expiry = Expiry::new(c.host, timeout.flags, abs, remove.time);
+        timeout.time = if abs {
+            host_time(c, timeout.flags, remove.time)
+        } else {
+            remove.time
+        };
+        armed.expiry = Expiry::new(c.host, timeout.flags, abs, timeout.time);
     }
     timeouts.list.push(armed);
     Ok(0)

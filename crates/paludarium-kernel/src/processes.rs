@@ -4474,6 +4474,7 @@ impl Kernel {
         const SYSVSEM: u64 = 0x4_0000;
         const NEWUSER: u64 = crate::namespaces::CLONE_NEWUSER;
         const NAMESPACES: u64 = crate::namespaces::ALL;
+        const EMPTY: u64 = crate::namespaces::UNSHARE_EMPTY_MNTNS;
         let mut flags = flags;
         if flags & NEWUSER != 0 {
             flags |= THREAD | FS;
@@ -4484,11 +4485,15 @@ impl Kernel {
         if flags & SIGHAND != 0 {
             flags |= THREAD;
         }
+        if flags & EMPTY != 0 {
+            flags |= NEWNS;
+        }
         if flags & NEWNS != 0 {
             flags |= FS;
         }
         // check_unshare_flags.
-        if flags & !(THREAD | FS | NEWNS | SIGHAND | VM | FILES | SYSVSEM | NEWUSER | NAMESPACES)
+        if flags
+            & !(THREAD | FS | NEWNS | SIGHAND | VM | FILES | SYSVSEM | NEWUSER | NAMESPACES | EMPTY)
             != 0
         {
             return Err(Errno::EINVAL);
@@ -4523,9 +4528,16 @@ impl Kernel {
             self.files.chrooted(),
         )?;
         crate::namespaces::check(flags, credentials.administers_own())?;
+        // unshare_nsproxy_namespaces takes UNSHARE_EMPTY_MNTNS as
+        // CLONE_EMPTY_MNTNS, which copy_mnt_ns checks first.
+        let empty = flags & EMPTY != 0;
+        if empty {
+            let flags = crate::namespaces::CLONE_EMPTY_MNTNS;
+            crate::namespaces::empty_mounts_allowed(flags, &credentials, self.files.chrooted())?;
+        }
         let mut mounts = None;
         if flags & NAMESPACES != 0 {
-            let mut namespaces = own.unshared(flags, &credentials)?;
+            let mut namespaces = own.unshared(flags & !EMPTY, &credentials)?;
             crate::netconf::inherit_new(&namespaces, flags, self.files.network.as_ref());
             namespaces.user = Arc::clone(&credentials.user.0);
             if flags & NEWNS != 0 {
@@ -4534,6 +4546,7 @@ impl Kernel {
                     &own.mnt,
                     &credentials.user.0,
                     &self.files,
+                    empty,
                 ));
             }
             if flags & crate::namespaces::CLONE_NEWIPC != 0 {
@@ -4556,7 +4569,11 @@ impl Kernel {
         // CLONE_NEWNS took a working directory and root of the thread's own,
         // which are now on the new namespace's copies.
         if let Some(mounts) = mounts {
-            self.files.set_mount_table(mounts);
+            if empty {
+                self.files.set_empty_mount_table(mounts);
+            } else {
+                self.files.set_mount_table(mounts);
+            }
         }
         if flags & (SYSVSEM | crate::namespaces::CLONE_NEWIPC) != 0 {
             self.group
@@ -4920,6 +4937,7 @@ impl Kernel {
             | 0x800000
             | 0x1000000
             | CLONE_CLEAR_SIGHAND
+            | crate::namespaces::CLONE_EMPTY_MNTNS
             | crate::namespaces::ALL & !crate::namespaces::CLONE_NEWTIME
             | crate::namespaces::CLONE3_NEWTIME;
         // A new mount or user namespace needs a new working directory and
@@ -4977,6 +4995,8 @@ impl Kernel {
         if namespaces & crate::namespaces::CLONE_NEWIPC != 0 && flags & 0x40000 != 0 {
             return Err(Errno::EINVAL);
         }
+        let empty = flags & crate::namespaces::CLONE_EMPTY_MNTNS;
+        crate::namespaces::empty_mounts_allowed(empty, &credentials, self.files.chrooted())?;
         let mut child_namespaces = own.for_child(namespaces, flags & 0x100 != 0, &credentials)?;
         crate::netconf::inherit_new(&child_namespaces, namespaces, self.files.network.as_ref());
         child_namespaces.user = Arc::clone(&credentials.user.0);
@@ -4986,6 +5006,7 @@ impl Kernel {
                 &own.mnt,
                 &credentials.user.0,
                 &self.files,
+                empty != 0,
             )
         });
         if namespaces & crate::namespaces::CLONE_NEWIPC != 0 {
@@ -5140,7 +5161,11 @@ impl Kernel {
             seat: None,
         };
         if let Some(mounts) = mounts {
-            child.files.set_mount_table(mounts);
+            if empty != 0 {
+                child.files.set_empty_mount_table(mounts);
+            } else {
+                child.files.set_mount_table(mounts);
+            }
         }
         // Shown in /proc from the start, before its first system call.
         let memory = child.spawn_memory.clone();
@@ -6934,14 +6959,20 @@ pub(crate) const CLONE_PARENT: u64 = 0x8000;
 /// `clone3`'s own flag: reset the signal handlers in the child.
 pub(crate) const CLONE_CLEAR_SIGHAND: u64 = 1 << 32;
 /// The namespace flags of `clone`'s flags, with `clone3`'s `CLONE_NEWTIME`
-/// as itself.
+/// as itself, and `CLONE_NEWNS` for `clone3`'s `CLONE_EMPTY_MNTNS`, which
+/// implies it (`kernel_clone`).
 pub(crate) fn namespace_flags(flags: u64) -> u64 {
     let time = if flags & crate::namespaces::CLONE3_NEWTIME != 0 {
         crate::namespaces::CLONE_NEWTIME
     } else {
         0
     };
-    flags & crate::namespaces::ALL & !crate::namespaces::CLONE_NEWTIME | time
+    let mounts = if flags & crate::namespaces::CLONE_EMPTY_MNTNS != 0 {
+        crate::namespaces::CLONE_NEWNS
+    } else {
+        0
+    };
+    flags & crate::namespaces::ALL & !crate::namespaces::CLONE_NEWTIME | time | mounts
 }
 
 /// Reads `struct clone_args` for `clone3` with Linux's checks in Linux's
@@ -7009,7 +7040,7 @@ pub(crate) fn clone3_args(
     const THREAD_OR_PARENT: u64 = 0x10000 | CLONE_PARENT;
     // CSIGNAL's bits are clone3's exit_signal; CLONE_NEWTIME (0x80) is the
     // one flag among them.
-    if flags & !(LEGACY | 0x80 | CLONE_CLEAR_SIGHAND) != 0
+    if flags & !(LEGACY | 0x80 | CLONE_CLEAR_SIGHAND | crate::namespaces::CLONE_EMPTY_MNTNS) != 0
         || flags & (DETACHED | 0x7f) != 0
         || flags & (SIGHAND | CLONE_CLEAR_SIGHAND) == SIGHAND | CLONE_CLEAR_SIGHAND
         || flags & THREAD_OR_PARENT != 0 && exit_signal != 0

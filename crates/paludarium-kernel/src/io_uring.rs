@@ -3225,7 +3225,7 @@ fn has_link_timeout(chain: &[Request]) -> bool {
         .is_some_and(|r| r.opcode == timeout::OP_LINK_TIMEOUT && r.failed.is_none())
 }
 
-/// Whether Linux 7.0 hands `request` to an io-wq worker as it is issued
+/// Whether Linux master hands `request` to an io-wq worker as it is issued
 /// (`REQ_F_FORCE_ASYNC`, `io_queue_iowq`): with `IOSQE_ASYNC`, in a link
 /// with `IOSQE_IO_DRAIN` (`io_init_drain`), or as its operation's `prep`
 /// asks.
@@ -3238,12 +3238,16 @@ fn forces_async(request: &Request, chain: &[Request]) -> bool {
 }
 
 /// Whether `request`'s operation's `prep` hands it to io-wq
-/// (`REQ_F_FORCE_ASYNC`).
+/// (`REQ_F_FORCE_ASYNC`), as Linux master's does.
 fn prep_forces_async(request: &Request) -> bool {
     matches!(
         request.opcode,
         OP_FSYNC | splice::OP_SPLICE | splice::OP_TEE | net::OP_SHUTDOWN
-    ) || matches!(&request.work, Work::Fs(fs) if fs::forces_async(request.opcode, fs))
+    ) || match &request.work {
+        Work::Fs(fs) => fs::forces_async(request.opcode, fs),
+        Work::Net(net) => net.forces_async(),
+        _ => false,
+    }
 }
 
 /// `io_prep_async_link`: a request handed to an io-wq worker, and the rest
@@ -5361,12 +5365,20 @@ fn wait(
     let deadline = arg
         .timeout
         .map(|time| {
-            // As in Linux 7.0, not moved by the caller's time namespace
-            // offsets (master's 45d2b37a37ab moves it).
             if flags & ENTER_ABS_TIMER == 0 {
                 time.wrapping_add(start)
-            } else {
+            } else if time < 0 {
                 time
+            } else {
+                // An absolute time is on the ring's clock as the caller's
+                // time namespace reads it, as in Linux master.
+                let id = if clock == paludarium_host::ClockId::Boottime {
+                    7
+                } else {
+                    1
+                };
+                let offsets = crate::syscalls::time_offsets(c);
+                crate::namespaces::host_time(offsets, id, time as u64) as i64
             }
         })
         .filter(|end| *end != i64::MAX);

@@ -119,6 +119,13 @@ pub(super) struct Net {
 }
 
 impl Net {
+    /// Whether its `prep` hands it to an io-wq worker
+    /// (`REQ_F_FORCE_ASYNC`), as Linux master's does for a bind that makes a
+    /// file (ccd25890f7, not in 7.0): one to an AF_UNIX path.
+    pub(super) fn forces_async(&self) -> bool {
+        matches!(self.op, Op::Bind { path: true, .. })
+    }
+
     /// The registered buffer a zero-copy send found, which its notification
     /// holds until it posts, whatever its slot has by then.
     pub(super) fn buffer(&self) -> Option<Arc<super::Node>> {
@@ -240,8 +247,9 @@ enum Op {
     /// `how`, as `shutdown` takes it.
     Shutdown { how: u32 },
     /// The address and its length, as `bind` takes them; the preparation
-    /// reads the address ([`prepare_memory`]).
-    Bind { addr: u64, len: u64 },
+    /// reads the address ([`prepare_memory`]) and finds whether it names an
+    /// AF_UNIX path, which [`forces_async`] hands to io-wq.
+    Bind { addr: u64, len: u64, path: bool },
     /// The backlog, as `listen` takes it.
     Listen { backlog: u32 },
     Socket {
@@ -340,17 +348,49 @@ impl RegisteredBuffer {
 }
 
 /// An `IORING_OP_SOCKET`'s domain, type and protocol, for a BPF filter
-/// (`io_socket_bpf_populate`).
+/// (`io_socket_bpf_populate`): the type without `SOCK_CLOEXEC` and
+/// `SOCK_NONBLOCK`, as Linux master gives it (e66907c3ba22; 7.0 leaves
+/// them in).
 pub(super) fn socket_args(net: &Net) -> Option<[u32; 3]> {
+    /// `SOCK_TYPE_MASK`.
+    const TYPE_MASK: u32 = 0xf;
     match net.op {
         Op::Socket {
             domain,
             kind,
             protocol,
             ..
-        } => Some([domain as u32, kind, protocol]),
+        } => Some([domain as u32, kind & TYPE_MASK, protocol]),
         _ => None,
     }
+}
+
+/// An `IORING_OP_CONNECT`'s destination for a BPF filter, as Linux master
+/// gives it (`io_connect_bpf_populate`, 899bea8248ce, not in 7.0): the
+/// family, zero-extended, once the address is long enough to hold it;
+/// then for IPv4 (16 bytes) the port and address, and for IPv6 (24 bytes,
+/// `SIN6_LEN_RFC2133`, since aa5d5f8e5023) the port and the 16 bytes of the
+/// address, as they are in the address, in network order. Whatever it does
+/// not hold stays zero.
+pub(super) fn connect_args(net: &Net) -> Option<[u8; 24]> {
+    const AF_INET: u16 = 2;
+    const AF_INET6: u16 = 10;
+    let Op::Connect { raw, .. } = &net.op else {
+        return None;
+    };
+    let mut args = [0; 24];
+    let Some(family) = raw.first_chunk::<2>().map(|b| u16::from_le_bytes(*b)) else {
+        return Some(args);
+    };
+    args[..4].copy_from_slice(&u32::from(family).to_le_bytes());
+    let address = match family {
+        AF_INET if raw.len() >= 16 => 4..8,
+        AF_INET6 if raw.len() >= 24 => 8..24,
+        _ => return Some(args),
+    };
+    args[4..6].copy_from_slice(&raw[2..4]);
+    args[8..8 + address.len()].copy_from_slice(&raw[address]);
+    Some(args)
 }
 
 /// Prepares a socket request from its entry (`io_shutdown_prep`,
@@ -380,7 +420,11 @@ pub(super) fn prepare(opcode: u8, sqe_flags: u8, sqe: &[u8]) -> Result<Work, Err
             if len != 0 || buf_index != 0 || rw_flags != 0 || file_index != 0 {
                 return Err(Errno::EINVAL);
             }
-            Op::Bind { addr, len: off }
+            Op::Bind {
+                addr,
+                len: off,
+                path: false,
+            }
         }
         // `io_listen_prep`.
         OP_LISTEN => {
@@ -593,8 +637,11 @@ pub(super) fn prepare_memory(c: &Context<'_>, net: &mut Net) -> Result<(), Errno
         }
         // `bind`, as it issues, reads them again (a limitation: Linux uses
         // these bytes).
-        &mut Op::Bind { addr, len } => {
-            crate::inet::read_raw(c, addr, len)?;
+        Op::Bind { addr, len, path } => {
+            let raw = crate::inet::read_raw(c, *addr, *len)?;
+            // `io_bind_file_create`: a name past `sun_family` that does not
+            // start with a zero byte makes a file.
+            *path = raw.len() > 2 && raw[..2] == [1, 0] && raw[2] != 0;
         }
         &mut Op::Transfer {
             ref mut len,
@@ -891,7 +938,7 @@ pub(super) fn run(
             Issued::Done(res, 0, false)
         }
         // `io_bind` and `io_listen`: no socket is `ENOTSOCK`, then the call.
-        &mut Op::Bind { addr, len } => Issued::Done(
+        &mut Op::Bind { addr, len, .. } => Issued::Done(
             to_res(crate::sockets::route_file(
                 c,
                 49,
@@ -1357,6 +1404,7 @@ fn transfer(
         let base = found.and_then(|(node, _)| node.buffer()).map(|b| b.base);
         past_packet(pieces, base)
     };
+    crate::sockets::refused_for_pieces();
     let result = if let Some(message) = message {
         message.past_packet = past_packet;
         let a = [0, *buf, u64::from(asked), 0, 0, 0];
@@ -1463,12 +1511,13 @@ fn transfer(
         failed = true;
     }
     *flushed = *zc;
-    // A packet that was made and freed unsent counts as one not copied. A
-    // datagram too long for any packet is `EMSGSIZE` before one is made; data
-    // that cannot be read is found as it goes in one, unless the datagram is
-    // copied as more may be added to it.
+    // A packet that was made and freed unsent counts as one not copied, as
+    // one the socket refused for its pieces; data that cannot be read is
+    // found as it goes in one, unless the datagram is copied as more may be
+    // added to it.
+    let refused = crate::sockets::refused_for_pieces();
     *dropped = match result {
-        Err(EMSGSIZE) => past_packet && total <= 65_507,
+        Err(EMSGSIZE) => refused,
         Err(Errno::EFAULT) => {
             *zc && *done == 0 && (crate::sockets::is_stream(file) || *msg_flags & MSG_MORE == 0)
         }
@@ -1826,11 +1875,15 @@ fn receive_messages(
 }
 
 /// What is left of a message after `n` bytes of it, a send's without its
-/// ancillary data, which went.
+/// ancillary data, which went, and a receive's without its name, which
+/// the first part filled in: as in Linux master since bbdf19889585, the
+/// tries after leave `msg_name` and `msg_namelen` alone.
 fn go_on(message: &mut MessageHeader, n: u64, send: bool) {
     advance(&mut message.iov, n);
     if send {
         (message.control, message.control_len) = (0, 0);
+    } else {
+        (message.name, message.has_name) = (None, false);
     }
 }
 

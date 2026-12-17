@@ -35,6 +35,9 @@ const REORDERING: u32 = 3;
 /// microseconds; `TCP_ATO_MIN` once data has come.
 pub(crate) const RTO_INIT: u32 = 1_000_000;
 const RTO: u32 = 201_000;
+/// The most `tcpi_ato` shows (`tcp_delack_max`): a tick less than
+/// `TCP_RTO_MIN`, whatever the time itself.
+const DELACK_MAX: u32 = 199_000;
 /// `TCP_RTO_MAX`, and the SYN retries that keep the first timeout.
 const RTO_MAX: u32 = 120_000_000;
 const LINEAR_TIMEOUTS: u8 = 4;
@@ -399,7 +402,7 @@ impl TcpInfo {
         out[7] = u8::from(self.app_limited);
         let words = [
             (8, self.rto),
-            (12, self.ato),
+            (12, self.ato.min(DELACK_MAX)),
             (16, self.snd_mss),
             (20, self.rcv_mss),
             (24, self.unacked),
@@ -507,6 +510,15 @@ mod tests {
             ]
         );
         assert!(raw[104..120].iter().all(|&b| b == 0xff));
+    }
+
+    #[test]
+    fn the_delayed_acknowledgements_time_is_199_ms_at_most() {
+        let mut info = TcpInfo::unconnected(1, 0);
+        for (ato, shown) in [(40_000, 40_000), (199_000, 199_000), (200_000, 199_000)] {
+            info.ato = ato;
+            assert_eq!(word(&info.bytes(), 12), shown);
+        }
     }
 
     #[test]

@@ -110,7 +110,7 @@ master の動作を確かめており、本物のカーネルとは比べてい�
 | 入出力 | `poll`、`ppoll`、`select`、`pselect6`、`vhangup`、`ioctl`（`TCGETS`、`TIOCGWINSZ`、`FIOCLEX`、`FIONCLEX`、`FIONBIO`、`FIOASYNC`、`FIOQSIZE`、`FIGETBSZ`、ソケットの `FIOSETOWN`・`SIOCSPGRP`・`FIOGETOWN`・`SIOCGPGRP`、`SIOCATMARK`、`FIONREAD`/`SIOCINQ`、`SIOCOUTQ`、ループバックと veth の端の `SIOCGIFFLAGS`・`SIOCSIFFLAGS`・`SIOCGIFINDEX`・`SIOCGIFNAME`、`INOTIFY_IOC_SETNEXTWD`、seccomp のリスナーの `SECCOMP_IOCTL_NOTIF_*`（後述の seccomp を見てください）、`FS_IOC_GETFLAGS`、`FS_IOC_SETFLAGS`、`FS_IOC_FSGETXATTR`、`FS_IOC_FSSETXATTR`、後述の疑似端末のリクエスト） |
 | イベント | `eventfd`／`eventfd2`、`timerfd_create`／`timerfd_settime`／`timerfd_gettime`、`signalfd`／`signalfd4`、`inotify_init`／`inotify_init1`、`inotify_add_watch`、`inotify_rm_watch`、`fanotify_init`、`fanotify_mark`、`epoll_create`／`epoll_create1`、`epoll_ctl`、`epoll_wait`、`epoll_pwait`、`epoll_pwait2`、`io_uring_setup`、`io_uring_enter`、`io_uring_register`（下を参照） |
 | 非同期 I/O | `io_setup`、`io_destroy`、`io_submit`、`io_cancel`、`io_getevents`、`io_pgetevents`（下を参照） |
-| ソケット | `socket`（AF_UNIX のストリーム、パケット、データグラムのソケット。[ネットワーク](#network)があるか新しいネットワーク名前空間の中なら `AF_INET`、`AF_INET6`、`AF_NETLINK`（`NETLINK_ROUTE`、`NETLINK_SOCK_DIAG`、`NETLINK_GENERIC`）、`AF_MCTP` のデータグラム、なければ `EAFNOSUPPORT`）、`connect`、`getsockname`、`getpeername`、`bind`、`listen`、`accept`、`accept4`（AF_UNIX のストリームとパケットのソケット、ゲスト自身の[ループバック](#loopback-servers)の上の TCP）、`socketpair`（AF_UNIX、`SOCK_STREAM`、`SOCK_SEQPACKET`、`SOCK_DGRAM`。`SOCK_RAW` もデータグラムを作ります。ほかのファミリーのソケットは `EOPNOTSUPP`）、`sendto`、`recvfrom`、`sendmsg` と `recvmsg`（`SCM_RIGHTS` でのディスクリプタ、`SCM_CREDENTIALS` での資格情報、`SCM_PIDFD` での送り手の pidfd の受け渡し）、`sendmmsg` と `recvmmsg`、`setsockopt` と `getsockopt`（`SOL_SOCKET`）、`shutdown` |
+| ソケット | `socket`（AF_UNIX のストリーム、パケット、データグラムのソケット。[ネットワーク](#network)があるか新しいネットワーク名前空間の中なら `AF_INET`、`AF_INET6`、`AF_NETLINK`（`NETLINK_ROUTE`、`NETLINK_SOCK_DIAG`、`NETLINK_GENERIC`）、`AF_MCTP` のデータグラム、なければ `EAFNOSUPPORT`）、`connect`、`getsockname`、`getpeername`、`bind`、`listen`、`accept`、`accept4`（AF_UNIX のストリームとパケットのソケット、ゲスト自身の[ループバック](#loopback-servers)の上の TCP）、`socketpair`（AF_UNIX、`SOCK_STREAM`、`SOCK_SEQPACKET`、`SOCK_DGRAM`。`SOCK_RAW` もデータグラムを作ります。ほかのファミリーのソケットは `EOPNOTSUPP`）、`sendto`、`recvfrom`、`sendmsg` と `recvmsg`（`SCM_RIGHTS` でのディスクリプタ、`SCM_CREDENTIALS` での資格情報、`SCM_PIDFD` での送り手の pidfd、`SCM_PIDFD_THREAD` での送り手のスレッドの pidfd の受け渡し）、`sendmmsg` と `recvmmsg`、`setsockopt` と `getsockopt`（`SOL_SOCKET`）、`shutdown` |
 | 乱数 | `getrandom` |
 
 - `readv`・`writev` とその位置指定版、`vmsplice`、`sendmsg`、`recvmsg` の `struct iovec` の配列は、
@@ -980,6 +980,20 @@ master の動作を確かめており、本物のカーネルとは比べてい�
   プロセスの pidfd も渡します。ソケットが資格情報を取ったときから終了の情報を持つので、
   その pidfd の `PIDFD_GET_INFO` は終了を示します。
 
+- Linux の master と同じく、ソケットはプロセスに加えて、メッセージを送った、または
+  相手として記録されたスレッドを持ちます。呼んだスレッドです。送り手が
+  `SCM_CREDENTIALS` で渡した資格情報では、自分のプロセスを指すときは呼んだスレッド、
+  そうでなければ指したプロセスです。`SO_PASSPIDFD_THREAD` を設定すると、
+  `SO_PASSCRED` と同じようにメッセージが資格情報を運び、設定のある受け手は、
+  そのスレッドの pidfd（close-on-exec、`PIDFD_THREAD`）を `SCM_PIDFD_THREAD` の
+  メッセージで受け取ります。`SCM_PIDFD` があればそのあとに来ます。ストリームでは、
+  そうした受け手は 1 つのスレッドの書き込みまでしか読みません。`SO_PASSCRED` や
+  `SO_PASSPIDFD` だけなら、1 つのプロセスのスレッドは 1 つの書き手です。
+  `SO_PEERPIDFD_THREAD` は、`SO_PEERPIDFD` がプロセスについてするのと同じく、
+  ペアを作った、待ち受けた、または接続したスレッドの新しい pidfd を読み出します。
+  inet のソケットは、どちらも `EOPNOTSUPP` で断ります。Linux 7.0 にはどれもありません
+  （`ENOPROTOOPT`）。
+
 - `SO_PASSSEC` は Linux と同じく設定でき、読み出せます。設定のある受け手が制御の
   バッファなしで受け取ると `MSG_CTRUNC` になります。`SCM_SECURITY` のメッセージは
   来ません。AF_UNIX に送り手のコンテキストを渡すセキュリティモジュールのない Linux
@@ -992,9 +1006,9 @@ master の動作を確かめており、本物のカーネルとは比べてい�
   すでに待っているディスクリプタは読めます。
 
 - 待ち受けが受け付けたソケットは、クライアントが接続したときの待ち受けの
-  `SO_PASSCRED`、`SO_PASSPIDFD`、`SO_PASSSEC`、`SO_PASSRIGHTS` を引き継ぎます。
-  inet のソケットでは、Linux が AF_UNIX でしか受け付けないので、この 4 つは
-  設定も読み出しも `EOPNOTSUPP` です。
+  `SO_PASSCRED`、`SO_PASSPIDFD`、`SO_PASSPIDFD_THREAD`、`SO_PASSSEC`、
+  `SO_PASSRIGHTS` を引き継ぎます。inet のソケットでは、Linux が AF_UNIX でしか
+  受け付けないので、この 5 つは設定も読み出しも `EOPNOTSUPP` です。
 
 - `SO_RCVTIMEO` と `SO_SNDTIMEO`（と `_NEW` の形）は、Linux と同じく、そのソケットでの
   `recv`、`read`、`send`、`write` が待つ時間を限ります。限りを過ぎると `EAGAIN`、または
@@ -2173,7 +2187,10 @@ master の動作を確かめており、本物のカーネルとは比べてい�
   ただし、`IOU_PBUF_RING_INC` のリングで最後のバッファーが残っていれば続きます。`IORING_OP_RECVMSG` はバンドルを取りません（`EINVAL`）。`MSG_WAITALL` では、
   ストリームまたは順序付きパケットのソケットの送受信は長さ全体まで続け、動かした分をすべて
   返します。途中で失敗したもの（待たないように頼んだものや、取り消されたもの）も、それまでに動かした分を
-  返します（`io_sendrecv_fail`）。受信は提供されたバッファーを選べ（`ENOBUFS`）、そのバッファーは、Linux master の
+  返します（`io_sendrecv_fail`）。そうして何回かに分けて受け取る `IORING_OP_RECVMSG` は、
+  Linux master と同じく、送り手のアドレスを最初の分でだけ書き、そのあとは `msg_name` と
+  `msg_namelen` に触れません。待った受信は、受け取ったデータの制御メッセージをバッファーの先頭に置きます。
+  受信は提供されたバッファーを選べ（`ENOBUFS`）、そのバッファーは、Linux master の
   `io_recv` が返すのと同じく、受信が待つあいだ（下のように `MSG_WAITALL` が持ち続ける場合を除きます）と、何も読まなかったときにグループへ戻ります。
   バッファーより長いデータグラムは、`MSG_TRUNC` が告げる長さにかかわらず、埋めたバイトの分だけを使います。
   `MSG_WAITALL` では、ストリームの受信がその一部を埋めると、そこでそれを使い（リングのものはヘッドを一度だけ
@@ -2394,8 +2411,10 @@ master の動作を確かめており、本物のカーネルとは比べてい�
   準備ができたところで操作のフィルターを新しいものから順に動かし、1 つでも 0 を返せば `EACCES` で
   失敗します。フィルターが見るのは `struct io_uring_bpf_ctx` の 40 バイトです。要求の
   `user_data`、操作、フラグ（ドレインや操作が io-wq に渡すものには `IOSQE_ASYNC` が付きます）、
-  操作自身のデータの大きさ、そしてそのデータです。`IORING_OP_SOCKET` ならドメイン、型、
-  プロトコル、`IORING_OP_OPENAT` と `_OPENAT2` ならフラグ（`O_PATH` がなければ
+  操作自身のデータの大きさ、そしてそのデータです。`IORING_OP_SOCKET` ならドメイン、型
+  （`SOCK_CLOEXEC` と `SOCK_NONBLOCK` を除いたもの）、プロトコル、`IORING_OP_CONNECT` なら行き先
+  （アドレスにファミリーが入っていればファミリー、IPv4 と IPv6 では 16 バイトと 24 バイトから、
+  ネットワークバイト順のポートとアドレス）、`IORING_OP_OPENAT` と `_OPENAT2` ならフラグ（`O_PATH` がなければ
   `O_LARGEFILE` 付き）、モード、resolve のフラグです。`IO_URING_BPF_FILTER_DENY_REST` は、まだ
   フィルターのない操作をすべて断り、後でその操作にフィルターが足されても断り続けます。
   `struct io_uring_bpf` は、フィルターのコマンドで、予約部分がなく、ある操作で、知られた
@@ -2415,11 +2434,12 @@ master の動作を確かめており、本物のカーネルとは比べてい�
   `IORING_UNREGISTER_PERSONALITY` の後も保ちます。
 
 - パーソナリティのない要求は、待った後も含めて、実行するときのスレッドの資格情報で実行します。
-  ただし Linux 7.0 が発行するときに io-wq のワーカーへ渡す要求（`io_queue_iowq`）は別です。
+  ただし Linux master が発行するときに io-wq のワーカーへ渡す要求（`io_queue_iowq`）は別です。
   `IOSQE_ASYNC` の要求、`IOSQE_IO_DRAIN` を持つリンクの要求、いつもワーカーへ渡す操作の要求
   （`IORING_OP_FSYNC`、`_FALLOCATE`、`_SYNC_FILE_RANGE`、`_FTRUNCATE`、`_STATX`、
   `_RENAMEAT`、`_UNLINKAT`、`_MKDIRAT`、`_SYMLINKAT`、`_LINKAT`、xattr の要求、`_MADVISE`、
-  `_SPLICE`、`_TEE`、`_SHUTDOWN`、`O_CREAT`・`O_TRUNC`・`O_TMPFILE` 付きの `_OPENAT` と
+  `_SPLICE`、`_TEE`、`_SHUTDOWN`、AF_UNIX のパスへの `_BIND`（Linux 7.0 にはありません）、
+  `O_CREAT`・`O_TRUNC`・`O_TMPFILE` 付きの `_OPENAT` と
   `_OPENAT2`、`POSIX_FADV_NORMAL`・`_RANDOM`・`_SEQUENTIAL` 以外の助言の `_FADVISE`）です。
   その要求とリンクの残りは、そのときのスレッドの資格情報を保ち、待った後も含めて、
   パーソナリティと同じくそれで実行します（`io_prep_async_link`）。`IOSQE_IO_DRAIN` が
@@ -3088,8 +3108,9 @@ master の動作を確かめており、本物のカーネルとは比べてい�
   切り離された木の上には行きません（`EINVAL`）。`MOVE_MOUNT_BENEATH` では、ソースは
   ターゲットのいちばん上のマウントの下、そのマウントの親の上に入り、いちばん上のマウントは
   ソースのルートの上に載ったまま残ります（`MNT_TREE_BENEATH` 付きの `do_move_mount`）。
-  ターゲットはマウントのルートで、名前空間のルートではないこと（`EINVAL`）が要り、
-  そのあと移動の確認をその親について行います。ソースがいちばん上のマウントの木の中に
+  ターゲットはほかのマウントの上にあるマウントのルートであること（`EINVAL`）が要ります。
+  Linux master の ccfac16e0be5 からは、空の名前空間の nullfs の上のマウントのように、
+  名前空間のルートでもかまいません。そのあと移動の確認をその親について行います。ソースがいちばん上のマウントの木の中に
   あるときは `EINVAL` で、共有の親がソースの写しを、いちばん上のマウントかソースの
   ルートの上に伝えてしまうとき（`propagation_would_overmount`）も `EINVAL` です。いちばん上のマウントがロックされて
   いれば、そのロックはソースに移るので、いちばん上のマウントはそのあと外せます。
@@ -3229,7 +3250,15 @@ master の動作を確かめており、本物のカーネルとは比べてい�
   変えます。新しいマウント名前空間は、マウントごとに新しい ID の写しを同じファイルシステムに
   持って始まり、新しい名前空間のユーザー名前空間がほかのものならそれをロックします
   （`lock_mnt_tree`）。その中の `mount` と `umount2` は、その名前空間のマウントだけを変え
-  ます。スレッドのルートと作業ディレクトリは同じパスのまま写しの上に移ります。新しい time 名前空間は、スレッドの子が入るものです。メモリーを共有しない子は
+  ます。スレッドのルートと作業ディレクトリは同じパスのまま写しの上に移ります。
+  `unshare` の `UNSHARE_EMPTY_MNTNS` か `clone3` の `CLONE_EMPTY_MNTNS`（Linux master で
+  新しいもの、9d4e752a24f7。どちらも `CLONE_NEWNS` を兼ねます）では、代わりに空で始まり
+  ます。マウントはルートの nullfs ひとつだけで、それは名前のない空のディレクトリー
+  （モード `0555`）です。root でも、そこに何も作れず（`ENOENT`）、何も変えられません
+  （`EPERM`）。`statfs` の種類は `NULL_FS_MAGIC` です。スレッドのルートと作業ディレクトリーはそのルートになります。chroot した
+  スレッドはそれでルートの外に出るので、自分のユーザー名前空間での `CAP_SYS_CHROOT` が
+  要ります（`EPERM`）。ルートの上にマウントしても、スレッドはその下の nullfs にいたままです。
+  新しい time 名前空間は、スレッドの子が入るものです。メモリーを共有しない子は
   それに入り、スレッドもプログラムを実行するとそれに入ります。新しい time 名前空間は、作った元の
   名前空間のオフセットを持って始まります。`/proc/<pid>/timens_offsets` は、プロセスの子が入る
   名前空間のオフセットを示し、タスクが入るまではそれを設定します（入った後は `EACCES`）。書くのは
@@ -3241,7 +3270,10 @@ master の動作を確かめており、本物のカーネルとは比べてい�
   起動時刻（`btime`）はその分だけ早くなります。実時間の時計は
   動きません。それらの時計での絶対時刻も待つ側の時計のもので、`clock_nanosleep`、
   `timer_settime`、`timerfd_settime`、`FUTEX_WAIT_BITSET`、`futex_waitv`、futex2 の
-  `futex_wait` の待ちは、待つ側の時計がその時刻になると終わります。`clone` は、Linux と同じく
+  `futex_wait` の待ちは、待つ側の時計がその時刻になると終わります。io_uring も Linux の master と
+  同じくそうで、`IORING_TIMEOUT_ABS` のタイムアウトの時刻は出した側が読むその時計のもの、更新の時刻は
+  更新するタイムアウトの時計のもの、`IORING_ENTER_ABS_TIMER` の待ちの時刻はリングの時計のものです。
+  `clone` は、Linux と同じく
   `CLONE_FS` 付きの `CLONE_NEWNS` と `CLONE_SYSVSEM` 付きの `CLONE_NEWIPC` を `EINVAL`
   で断ります。`/proc/<pid>/ns`（と `/proc/thread-self/ns`、`/proc/<pid>/task/<tid>/ns`）
   には Linux と同じ 10 個のリンクがあり、`uts:[4026531838]` のように読めます。最初の
@@ -5867,14 +5899,18 @@ master の動作を確かめており、本物のカーネルとは比べてい�
   `ENOENT`。プロセスの `/proc` ディレクトリのリンク、つまり `fd/<n>`、`exe`、`cwd`、
   `root` では、Linux の `proc_pid_readlink` と同じく、開いたプロセスのリンクが
   そのとき指す先を、読み手のルートから見たパスで読みます）、自分のリンクはそのリンクを指し、そこから読むことはできません（`EBADF`）。
-  自分のリンクをたどって開くと、そのリンクに着くので `ELOOP` です。ソケットは Linux と
-  同じく `ENXIO` です。eventfd、epoll、timerfd、signalfd、inotify のインスタンスも、Linux がその無名 inode を
-  `no_open` で開くので `ENXIO` です。pidfd は、root が開いたときと同じく、そのプロセスの
-  別の記述として開きます（pidfs は自分の `open` を持ちません）。アクセスは開いたときの
-  もので、`O_NONBLOCK` も自分で持ち、プロセスが回収された後でも開けます。Linux は先に
-  inode のモード（root の 0600、pidfd は 0700）を確かめるので、ほかのユーザーは
-  `EACCES` になりますが、paludarium は root と同じように開きます。Linux 以外のホストからマウントした
-  ディレクトリの消されたファイルは、Linux なら開けますが、ここでは `ENXIO` です。
+  自分のリンクをたどって開くと、そのリンクに着くので `ELOOP` です（`O_DIRECTORY` なら
+  `ENOTDIR`）。ソケットは Linux と同じく `ENXIO` です。eventfd、epoll、timerfd、
+  signalfd、inotify のインスタンスも、Linux がその無名 inode を `no_open` で開くので
+  `ENXIO` です。何も開かない `O_PATH` なら、そのソケットや inode そのもののディスクリプタに
+  なり、`O_DIRECTORY` なら、パイプや pidfd と同じく `ENOTDIR` です。pidfd は、
+  root が開いたときと同じく、そのプロセスの別の記述として開きます（pidfs は
+  自分の `open` を持ちません）。
+  アクセスは開いたときのもので、`O_NONBLOCK` も自分で持ち、プロセスが回収された後でも
+  開けます。Linux は先に inode のモード（root の 0600、pidfd は 0700）を確かめるので、
+  ほかのユーザーは `EACCES` になりますが、paludarium は root と同じように開きます。
+  Linux 以外のホストからマウントしたディレクトリの消されたファイルは、Linux なら
+  開けますが、ここでは `ENXIO` です。
 
 - `/dev`（モード 0755）は、メモリのデバイスと、Linux のシステムがそこに置くリンクと、
   疑似端末の `ptmx` と `pts`（後述）を持ち、それだけを並べます。ゲストが `/dev` の下に作ったファイルは、開いたり `stat`
@@ -6633,8 +6669,8 @@ master の動作を確かめており、本物のカーネルとは比べてい�
   スピルしたスカラーをその先頭からスピル以下の幅で読んだもの。ロードがゼロ拡張か符号拡張
   します）、スカラーを通した読み込み（"R%d invalid mem access 'scalar'"、
   `EACCES`）、exit のときの R0（値は何でもかまいません）です。スカラーについては、Linux
-  master と同じく、わかっているビットと、符号なしと符号付きを一つにした値の範囲を、下位半分の
-  ものとともに持ちます。ゼロ拡張か符号拡張する幅の
+  master と同じく、わかっているビットと、符号なしと符号付きを一つにした値の範囲を下位半分の
+  ものとともに持ち、値どうしの間隔も持ちます。ゼロ拡張か符号拡張する幅の
   狭いロードの後、64 ビットか 32 ビットの足し算、引き算、掛け算、AND、OR、XOR、わかっている量の
   シフト、わかっている値での（符号付きかどうかを問わず）割り算と余りの後（32 ビットの結果は 2^32
   未満です）、符号反転、バイトの入れ替え、符号拡張する move の

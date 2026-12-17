@@ -633,16 +633,15 @@ still follow 7.0 and are moving to master
   `bpf`'s test runs, verifier log, map lookups, next keys, lookups and
   deletes and batches, AF_UNIX sockets' `getsockopt`, the data of their
   `read` and `readv`, the data, addresses and control messages of their
-  `recv`, `recvfrom` and `recvmsg`, inet
-  sockets' `getsockopt`, received data and addresses, `get_mempolicy`'s
-  node mask (its zeros past the machine's nodes first),
-  the statuses of `move_pages` without nodes (16 at a time), and the lock
-  of `fcntl`'s `F_GETLK` and `F_OFD_GETLK` write the part before the page
-  that faults, as Linux's `copy_to_user` does. The lock is read in whole
-  first, so only a page that cannot be written but can be read shows its
-  part. So do `ptrace`'s `GETREGS`, `GETFPREGS`, `GETREGSET` (whose length
-  is not written back then), `GETSIGINFO`, `PEEKSIGINFO` (which gives the
-  number copied before the one that faults), `GETSIGMASK`,
+  `recv`, `recvfrom` and `recvmsg`, inet sockets' `getsockopt`, received
+  data and addresses, `get_mempolicy`'s node mask (its zeros past the
+  machine's nodes first), the statuses of `move_pages` without nodes (16 at
+  a time), and the lock of `fcntl`'s `F_GETLK` and `F_OFD_GETLK` write the
+  part before the page that faults, as Linux's `copy_to_user` does. The lock
+  is read in whole first, so only a page that cannot be written but can be
+  read shows its part. So do `ptrace`'s `GETREGS`, `GETFPREGS`, `GETREGSET`
+  (whose length is not written back then), `GETSIGINFO`, `PEEKSIGINFO`
+  (which gives the number copied before the one that faults), `GETSIGMASK`,
   `GET_SYSCALL_INFO` and `GET_RSEQ_CONFIGURATION`; its `PEEK*`, `PEEKUSER`,
   `GETEVENTMSG` and `ARCH_PRCTL`'s `GET_FS` and `GET_GS` store one value
   (`put_user`), whole or not at all. The same goes for `keyctl`'s `READ`,
@@ -655,52 +654,50 @@ still follow 7.0 and are moving to master
   strings and then its struct (a fault in the strings leaving the struct
   unwritten), the ID `PERF_EVENT_IOC_ID` gives, and a perf event's `read`
   and `readv`, which are then `EFAULT`, after `ENOSPC` for a buffer smaller
-  than the read format, before the buffer is looked at.
-  A `read` or `readv` of a signal file, an eventfd or a timerfd takes what
-  it reads before it copies it out, as Linux's does, `readv` into its
-  buffers in turn as into one, so what meets that page is lost: a signal
-  file gives the whole records before the one that faults, a timerfd the
-  bytes of its count it copied, each `EFAULT` for none, and an eventfd is
-  `EFAULT`.
-  The values Linux stores in one go (`put_user`), such as `msgrcv`'s type,
+  than the read format, before the buffer is looked at. A `read` or `readv`
+  of a signal file, an eventfd or a timerfd takes what it reads before it
+  copies it out, as Linux's does, `readv` into its buffers in turn as into
+  one, so what meets that page is lost: a signal file gives the whole
+  records before the one that faults, a timerfd the bytes of its count it
+  copied, each `EFAULT` for none, and an eventfd is `EFAULT`. The values
+  Linux stores in one go (`put_user`), such as `msgrcv`'s type,
   `mq_timedreceive`'s priority, `io_setup`'s context, `lsm_list_modules`'
   IDs and `UFFDIO_REGISTER`'s ioctls, are written whole or not at all there
   and here alike. So do `read`, `readv`, `pread64` and `preadv` of a pipe or
   a regular file, `/proc`'s included, giving the bytes copied and moving the
-  file position by them alone; a seq file keeps the rest for the next
-  read. `/proc`'s `mem` and `pagemap` and `/proc/sys`'s files give `EFAULT`
-  before reading and keep their position. When nothing fits, a
-  `/proc` file of size 0 reads one byte to learn whether any is left and
-  then gives it back, so another thread reading the same description at
-  that moment can see its position step back; Linux holds the position
-  (`f_pos_lock`) for the whole read. The structs of `clock_gettime`,
-  `clock_getres`, `nanosleep`'s remaining time, `getitimer` and
-  `setitimer`, `timer_gettime` and `timer_settime`, `timerfd_gettime` and
-  `timerfd_settime`, `rt_sigaction`, `sigaltstack`, the timeouts that
-  `select` and `recvmmsg` write back, the host terminal's `TCGETS` and
-  `TIOCGWINSZ`, a pseudo-terminal's termios, termio and winsize (`TCGETS`,
-  `TCGETS2`, `TCGETA`, `TIOCGLCKTRMIOS`, `TIOCGWINSZ`), `F_GETOWN_EX`'s
-  `f_owner_ex`, `prlimit`'s and `getrlimit`'s old limits, the rusage of
-  `wait4` and `waitid`, `capget`'s sets, `gettimeofday`'s timezone,
-  `getrusage`, `times`, `sysinfo`, `uname`, `sched_getparam`,
-  `sched_getattr` (whose larger buffer's tail is cleared first, as
-  `copy_struct_to_user` does), `sched_rr_get_interval`,
+  file position by them alone; a seq file keeps the rest for the next read.
+  `/proc`'s `mem` and `pagemap` and `/proc/sys`'s files give `EFAULT` before
+  reading and keep their position. When nothing fits, a `/proc` file of size
+  0 reads one byte to learn whether any is left and then gives it back, so
+  another thread reading the same description at that moment can see its
+  position step back; Linux holds the position (`f_pos_lock`) for the whole
+  read. The structs of `clock_gettime`, `clock_getres`, `nanosleep`'s
+  remaining time, `getitimer` and `setitimer`, `timer_gettime` and
+  `timer_settime`, `timerfd_gettime` and `timerfd_settime`, `rt_sigaction`,
+  `sigaltstack`, the timeouts that `select` and `recvmmsg` write back, the
+  host terminal's `TCGETS` and `TIOCGWINSZ`, a pseudo-terminal's termios,
+  termio and winsize (`TCGETS`, `TCGETS2`, `TCGETA`, `TIOCGLCKTRMIOS`,
+  `TIOCGWINSZ`), `F_GETOWN_EX`'s `f_owner_ex`, `prlimit`'s and `getrlimit`'s
+  old limits, the rusage of `wait4` and `waitid`, `capget`'s sets,
+  `gettimeofday`'s timezone, `getrusage`, `times`, `sysinfo`, `uname`,
+  `sched_getparam`, `sched_getattr` (whose larger buffer's tail is cleared
+  first, as `copy_struct_to_user` does), `sched_rr_get_interval`,
   `sched_getaffinity`, the old mask of `rt_sigprocmask`, `rt_sigpending`,
   `rt_sigtimedwait`'s siginfo, `adjtimex` and `clock_adjtime`,
-  `timer_create`'s ID, `mincore`'s vector, `modify_ldt`'s read, the
-  structs of `stat` and its kin, `statx`, `statfs`, `fstatfs`, `ustat`,
-  `cachestat`, `name_to_handle_at`'s handle, `FS_IOC_FSGETXATTR` and
-  `file_getattr` (a larger struct's rest cleared first, `EFAULT` before the
-  struct when that faults), and the values and lists of the `getxattr` and
-  `listxattr` calls are copied up to that page too. `gettimeofday`'s
-  timeval, `time`, `getcpu`, `arch_prctl`'s `ARCH_GET_FS` and
-  `ARCH_GET_GS`, `wait4`'s status, `waitid`'s siginfo fields (leaving the
-  bytes between them), `get_robust_list`, `getresuid`, `getresgid`,
-  `getgroups` and `name_to_handle_at`'s mount ID (which, when it faults,
-  leaves the handle unwritten) write each field whole or not at all, as
-  `put_user` does. Other kinds of file, and most other calls, write their
-  output whole or not at all, so one that faults leaves the part before the
-  fault unwritten, where Linux has written it.
+  `timer_create`'s ID, `mincore`'s vector, `modify_ldt`'s read, the structs
+  of `stat` and its kin, `statx`, `statfs`, `fstatfs`, `ustat`, `cachestat`,
+  `name_to_handle_at`'s handle, `FS_IOC_FSGETXATTR` and `file_getattr` (a
+  larger struct's rest cleared first, `EFAULT` before the struct when that
+  faults), and the values and lists of the `getxattr` and `listxattr` calls
+  are copied up to that page too. `gettimeofday`'s timeval, `time`,
+  `getcpu`, `arch_prctl`'s `ARCH_GET_FS` and `ARCH_GET_GS`, `wait4`'s
+  status, `waitid`'s siginfo fields (leaving the bytes between them),
+  `get_robust_list`, `getresuid`, `getresgid`, `getgroups` and
+  `name_to_handle_at`'s mount ID (which, when it faults, leaves the handle
+  unwritten) write each field whole or not at all, as `put_user` does. Other
+  kinds of file, and most other calls, write their output whole or not at
+  all, so one that faults leaves the part before the fault unwritten, where
+  Linux has written it.
 - **A socket read that faults**: TCP data waiting to be read counts as one segment, as loopback's
   small segments coalesce (`tcp_try_coalesce`), so a read that faults takes
   none of it, where Linux takes the segments it did not join before the
@@ -746,6 +743,13 @@ still follow 7.0 and are moving to master
   (fa827805a629), where 7.0 makes the pidfd and gives part of its number;
   `SIOCATMARK` on a datagram or packet socket is `EOPNOTSUPP`
   (d119775f2bad), where 7.0.0 answers 0.
+- **The thread pidfds of AF_UNIX sockets**: `SO_PASSPIDFD_THREAD`,
+  `SCM_PIDFD_THREAD` and `SO_PEERPIDFD_THREAD` follow Linux master
+  (be3a5e06b9a1, e10899b2a0); Linux 7.0, the CI runners' kernel, has none
+  of them and refuses the options with `ENOPROTOOPT`, nor does it keep apart
+  stream data that different threads wrote. The differential tests compare them only
+  on the latest kernel's job (`unix-thread-pidfds`), not on 7.0, and unit
+  tests check them.
 - **The out-of-band byte of a blocking AF_UNIX stream send**: once a
   `MSG_OOB` send's data has gone, Linux's `queue_oob` waits for room in the
   send buffer before it takes the last byte. Here the byte does not wait:
@@ -960,7 +964,14 @@ still follow 7.0 and are moving to master
   `bpf_tail_call` is refused for that before a jump out of it or an end
   that falls through, which 7.0 says first. The unit tests check these
   two, and so does a case that must match on the newest tagged kernel only
-  (`bpf_prog_far`). What the verifier knows
+  (`bpf_prog_far`). The types a helper's memory may have are master's
+  too, which end with the context: a register of another type is refused
+  with a list that ends with `ctx`, and the context there is refused for
+  its bytes after its offset is checked ("R%d type=ctx expected=fp", with
+  the length's line after it for `bpf_skb_load_bytes`), where 7.0 refuses
+  it at once by its type, with a list without it. The unit tests check
+  it, and so does a case that must match on the newest tagged kernel only
+  (`bpf_prog_context_memory`). What the verifier knows
   of a scalar is master's too. Master keeps one interval of the values a
   register may have, round the circle they make, and one of its low 32
   bits; 7.0 keeps an unsigned and a signed one of each. So a sum that goes
@@ -974,12 +985,20 @@ still follow 7.0 and are moving to master
   250 that is at least 95 unsigned is -5 to -1 or 95 to 250), master keeps
   only the shorter of the intervals it had, -5 to 250, so 7.0 takes some
   programs refused here. Unit tests check these, and so does a case that
-  must match on the newest tagged kernel only (`bpf_prog_arcs`). What is
-  known is never more than master knows, and is less in places, so it may
-  walk both ways of a jump master knows goes one way: master also keeps a
-  stride of a scalar (the step its values are apart, and their remainder
-  by it), decides a jump that compares a register with itself, and walks
-  an `AND` or an `OR` of a number that is 0 or -1 once for each. It follows,
+  must match on the newest tagged kernel only (`bpf_prog_arcs`). Master
+  also keeps the step a scalar's values are apart, and their remainder by
+  it, which 7.0 does not: of a product by a known number, a left shift by
+  a known amount and a sum with a known number in 64 bits, where no value
+  passes the least or the greatest number, and in 32 bits too where none
+  of the 64-bit values reaches 2^32. A byte times 12 that is at most 100
+  is then at most 96, and the interval's ends move to values of the step:
+  7.0 refuses some programs taken here. A unit test checks it against the
+  values, and so does a case that must match on the newest tagged kernel
+  only (`bpf_prog_steps`). What is known is never more than master knows,
+  and is less in places, so it may walk both ways of a jump master knows
+  goes one way: master also decides a jump that compares a register with
+  itself, and walks an `AND` or an `OR` of a number that is 0 or -1 once
+  for each. It follows,
   as Linux does, a division or a remainder only by a known value (a
   quotient as the interval's ends divided, a remainder below the divisor
   and of the dividend's sign, or the dividend itself when it is already
@@ -1273,7 +1292,15 @@ still follow 7.0 and are moving to master
   run first. A send or a receive with
   `IORING_RECVSEND_FIXED_BUF` moves the bytes of a registered buffer, as on
   Linux master; on Linux 7.0 it is `EINVAL`, so the differential tests compare it on the
-  latest kernel only. A
+  latest kernel only. An `IORING_OP_RECVMSG` with `MSG_WAITALL` that
+  receives in parts writes the sender's address with its first part only,
+  as Linux master since bbdf19889585, and one that waited has the control
+  messages of its data at the head of its buffer, as master since
+  437e79d6a2a7; an `IORING_OP_BIND` to an AF_UNIX path goes to io-wq, as
+  master since ccd25890f7, which a BPF filter sees as `IOSQE_ASYNC`. Linux
+  7.0, the kernel the differential tests run on, writes the address again
+  with each part, can give the control messages of a try that found
+  nothing, and binds inline, so only unit tests check these. A
   send's or a bind's address is read again as it runs, so a request before
   it in its link that writes there changes it, and an `IORING_OP_RECV` with
   `MSG_WAITALL` does not fail its link for ancillary data it has no room
@@ -1454,7 +1481,13 @@ still follow 7.0 and are moving to master
   fc66b07da5f4). 7.0 holds its message to neither, so it gets past both.
   These are exceptions to following 7.0, so as not to copy holes in the
   restrictions that master closed. The differential tests do not compare
-  them, as the runners' kernel may or may not carry the fixes.
+  them, as the runners' kernel may or may not carry the fixes. A filter
+  also sees an `IORING_OP_CONNECT`'s destination (899bea8248ce, from 24
+  bytes for IPv6 since aa5d5f8e5023) and an `IORING_OP_SOCKET`'s type
+  without `SOCK_CLOEXEC` and `SOCK_NONBLOCK` (e66907c3ba22), as on Linux
+  master. Linux 7.0 gives a connection no data, so it refuses a filter that
+  expects the 24 bytes (`EMSGSIZE`), and leaves the flags in the type;
+  only unit tests check these.
   A process's
   whole exit cancels the requests its threads submitted at once, as Linux
   master does (`io_task_group_exiting`, 044e5f30b3e0). Linux 7.0, the kernel
@@ -1548,6 +1581,10 @@ still follow 7.0 and are moving to master
     `/top/d`) searches the directories above the descriptor's for both, so
     the first may be `EACCES` where Linux searches from the descriptor's
     directory alone; the second is searched from the root, as on Linux.
+  - A pidfd's link in `/proc/self/fd` opened with `O_PATH` gives a pidfd
+    like any other, which the pidfd calls (`pidfd_send_signal`, `waitid`'s
+    `P_PIDFD` and the like) take, where Linux gives a descriptor of the
+    path alone, which they refuse (`EBADF`).
   - A fault of a `memfd_secret` page takes the faulting process's
     `RLIMIT_MEMLOCK` as of its last system call (its creator's before
     one), and the pages count only `memfd_secret` files and `io_uring`'s
@@ -1643,11 +1680,7 @@ still follow 7.0 and are moving to master
     there even for a directory with `O_DIRECTORY`, where Linux 6.10 and
     later let one with `CAP_SYS_ADMIN` over the mount in. A namespace file
     has no nsfs handle (`EOPNOTSUPP`, where Linux 6.18 gives one of type
-    `FILEID_NSFS`), so nothing decodes on nsfs (`ESTALE`). A pidfs handle
-    of a thread that does not lead its process gives `ESTALE` when only an
-    AF_UNIX socket's credentials named it (its peer's, or a write's that
-    passes them): Linux master takes the calling thread's `struct pid`
-    there as well as its process's, and the emulator only the process's.
+    `FILEID_NSFS`), so nothing decodes on nsfs (`ESTALE`).
   - A process the first process makes with `CLONE_PARENT` has its parent
     outside the emulator (`getppid` gives 0), and is gone as it exits; on
     Linux that parent gets the signal of its exit and waits for it.
@@ -1882,17 +1915,21 @@ still follow 7.0 and are moving to master
   `MS_MOVE` of one gives `EOPNOTSUPP`: the lower filesystem shows each
   `--mount` itself, so taking one away would show it again, not the
   directory under it. For the same reason `move_mount` with
-  `MOVE_MOUNT_BENEATH` beneath one gives `EOPNOTSUPP`. Beneath the
-  namespace's root after `pivot_root` it gives `EINVAL`, as the mount left
-  below the root here takes no mounts, where Linux master mounts the
-  source on that mount. After `pivot_root` the old root can go, but a
+  `MOVE_MOUNT_BENEATH` beneath one gives `EOPNOTSUPP`, and so does one
+  beneath the namespace's root on the mount below it (from start-up, or
+  after `pivot_root`) of a source not in the root's tree, as that mount
+  here takes no mounts, where Linux master (ccfac16e0be5) mounts the
+  source on it. Beneath the mount on an
+  empty namespace's nullfs it works, as on Linux. After `pivot_root` the old root can go, but a
   `--mount` under it still stays, and a new root that is a `--mount` shows
   its files at its old place under `put_old` too, where Linux shows
   the directory it covered. The generated `/proc` and `/dev` stay at the
   root's `/proc` and `/dev` after `pivot_root`, where Linux's go to
   `put_old` with the old root, and at `/proc` and `/dev` in a namespace
   from `open_tree`'s `OPEN_TREE_NAMESPACE`, where Linux has them only
-  where the copy has their mounts. `umount2` of either gives `EINVAL`,
+  where the copy has their mounts, and in an empty namespace
+  (`UNSHARE_EMPTY_MNTNS`, `CLONE_EMPTY_MNTNS`), where Linux has none,
+  though a listing of its root shows neither. `umount2` of either gives `EINVAL`,
   where Linux unmounts it. A move or a `pivot_root` takes the roots
   and working directories along, but an open descriptor keeps the path it
   was opened at for what it does by path (`fchdir`, a lookup from it).
@@ -1920,6 +1957,12 @@ still follow 7.0 and are moving to master
   others tell only of a type `mount_setattr` gives (7.0.0-1018-aws). A
   differential test compares them on the latest kernel, and may match on the
   runners' kernels too ([The latest kernel](../design/quality#the-latest-kernel)).
+- **Empty mount namespaces, where Linux 7.0 differs**: the CI runners'
+  Linux 7.0 has no `UNSHARE_EMPTY_MNTNS` (`EINVAL`) or `CLONE_EMPTY_MNTNS`
+  (`EINVAL`), which Linux master has (9d4e752a24f7), and refuses
+  `MOVE_MOUNT_BENEATH` beneath a mount on the namespace's root (`EINVAL`),
+  which master allows (ccfac16e0be5). A differential test compares them on
+  the latest kernel alone ([The latest kernel](../design/quality#the-latest-kernel)).
 - **`close_range`, where Linux 7.0 differs**: the CI runners' Linux 7.0
   gives `EINVAL` for `CLOSE_RANGE_EXCEPT` and `CLOSE_RANGE_CLOEXEC_ONLY`, which
   Linux master has (6939539684ce, 06074fbbf092). Unit tests cover them, not
@@ -2163,9 +2206,10 @@ still follow 7.0 and are moving to master
   and UDP and its neighbours, but no proxy entry (`EOPNOTSUPP`). An IPv6
   gateway's neighbour state does not steer a lookup, as Linux's
   `rt6_check_neigh` does among routes of one metric. Of an IPv6 multipath
-  route's hops through the device asked for, the flow's hash picks one, as
-  Linux 7.0 does; Linux master takes the hop the lookup found
-  (`have_oif_match` in `ip6_pol_route`). Under
+  route's hops through the device asked for, the first is taken, as Linux
+  master does (d25e7e9d8a6c), where 7.0 takes the one of the flow's hash;
+  the nightly comparison with [the latest kernel](../design/quality#the-latest-kernel)
+  has a case of it. Under
   `fib_multipath_hash_policy` 0 an IPv6 connection takes a multipath
   route's hop by a random hash of its own, and its answers by one of
   theirs, as Linux master does (`ip6_ecmp_set_mp_hash`), where 7.0 takes
@@ -2362,10 +2406,11 @@ still follow 7.0 and are moving to master
   the base one, where Linux's is random from half to one and a half times
   it; an entry's size and the queue's length in packets of x86-64's
   `struct neighbour` and `SKB_TRUESIZE`. A table counts the namespace's
-  neighbours, with statistics of 0 and the hash key and mask of a new
-  table, where Linux's count every namespace's; in WebAssembly, the times
-  since its flush and new key are since the emulator began, not the
-  machine's boot. Its own parameters' references are 1.
+  neighbours, as Linux master's does, where 7.0's counts every namespace's
+  (cda2962b6e2b); its statistics are 0, its hash key and mask those of a
+  new table, and the times since its flush and new key are since the
+  machine's boot, where master's are since the namespace was made, or in
+  WebAssembly since the emulator began. Its own parameters' references are 1.
   The options not listed in the features are `ENOPROTOOPT`. A namespace
   ID is given by `RTM_NEWNSID`, by telling of a veth end whose peer is in
   another namespace and by moving a veth end there: Linux's `peernet2id_alloc` gives one on its own
@@ -2383,9 +2428,10 @@ still follow 7.0 and are moving to master
   `SO_RCVBUF` and `SO_RCVTIMEO` alone of the `SOL_SOCKET` options (the
   others are `ENOPROTOOPT`), no timestamps, and of the `ioctl` requests
   Linux answers for every socket only those paludarium has for any. A send
-  by hardware address while the loopback has no MCTP address is
-  `EHOSTUNREACH`, as on Linux 7.0, where later kernels send it from
-  `MCTP_ADDR_NULL`. A link message's IPv4 and IPv6 settings are those of a kernel
+  by hardware address while the loopback has no MCTP address goes from
+  `MCTP_ADDR_NULL`, as on Linux master (8af20defc4ed), where the CI runners'
+  Linux 7.0 gives `EHOSTUNREACH`; that comparison has a case
+  of it. A link message's IPv4 and IPv6 settings are those of a kernel
   whose sysctls are as built, where Linux's new namespace copies the
   host's, and IPv6's creation time is 0 and its reachable time 30
   seconds, where Linux's is random. The first namespace's `127.0.0.1`
@@ -2420,10 +2466,13 @@ still follow 7.0 and are moving to master
   since then moves a clock below 0 and is `ERANGE`, where Linux takes it;
   the uptime is that time too. The boot-time clock counts the time the
   host was suspended only on Linux and macOS: on Windows and in
-  WebAssembly it is the monotonic clock. An absolute io_uring timeout
-  (`IORING_TIMEOUT_ABS`, and `IORING_ENTER_ABS_TIMER` for `io_uring_enter`)
-  takes no offset, as in Linux 7.0, where Linux master
-  (since 9cc6bac1bebf and 45d2b37a37ab) takes it on the waiter's clock.
+  WebAssembly it is the monotonic clock. An absolute io_uring time
+  (`IORING_TIMEOUT_ABS` and its updates, and `IORING_ENTER_ABS_TIMER` for
+  `io_uring_enter`) is on the caller's time namespace's clock, as in Linux
+  master since 9cc6bac1bebf and 45d2b37a37ab (an update's on the clock of
+  the timeout it updates since dad82eb1805d). Linux 7.0, the kernel the
+  differential tests run on, takes it on the first namespace's clocks, so
+  only unit tests and the comparison on the latest kernel check it.
   The first PID namespace's `pid_max` starts at 4194304,
   Linux's highest, whatever the host's is. A message queue that goes with
   a registration its process left (it ended while another shared its

@@ -97,18 +97,14 @@ static void reads(const char *p, int fd, int kind) {
     out("statfs, of /proc", r < 0 ? r : fs.f_type == 0x9fa0);
     out("access R", access(p, R_OK));
     out("access W", access(p, W_OK));
-    // A memfd is made without execute permission there.
-    if (kind != MEMFD)
-        out("access X", access(p, X_OK));
+    out("access X", access(p, X_OK));
     opened("open R", open(p, O_RDONLY | O_NONBLOCK));
     opened("open W", open(p, O_WRONLY | O_NONBLOCK));
     opened("open NOFOLLOW", open(p, O_RDONLY | O_NOFOLLOW | O_NONBLOCK));
     opened("open PATH NOFOLLOW", open(p, O_PATH | O_NOFOLLOW));
-    // The socket's is ENXIO here.
-    if (kind != SOCKET) {
-        opened("open PATH", open(p, O_PATH));
-        opened("openat2", open2(p, 0));
-    }
+    opened("open PATH", open(p, O_PATH));
+    opened("openat2", open2(p, 0));
+    opened("open DIRECTORY", open(p, O_RDONLY | O_DIRECTORY | O_NONBLOCK));
     opened("openat2 NO_XDEV", open2(p, 1));
     opened("openat2 NO_MAGICLINKS", open2(p, 2));
     opened("openat2 NO_SYMLINKS", open2(p, 4));

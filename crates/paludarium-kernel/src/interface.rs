@@ -4506,8 +4506,20 @@ impl Addresses {
     /// The route of `table` to `ip` through the device `oif`, any for 0
     /// (`RT6_LOOKUP_F_IFACE`): the longest prefix's, of the lowest metric,
     /// passing over a dead multipath hop (`RTNH_F_DEAD`); of a multipath
-    /// route, the hop the flow `flow` takes ([`Self::path6`]).
+    /// route, the first hop through `oif`, or through any, the hop the flow
+    /// `flow` takes ([`Self::path6`]). Linux master keeps to the hop found
+    /// so since its d25e7e9d8a6c, where 7.0 lets the hash take another
+    /// through that device.
     fn lookup6_in(&self, table: u32, ip: Ipv6Addr, oif: u32, flow: &Flow6) -> Option<Route6> {
+        let matched = self.match6(table, ip, oif)?;
+        Some(if oif != 0 {
+            matched
+        } else {
+            self.path6(matched, ip, 0, flow)
+        })
+    }
+    /// The route [`Self::lookup6_in`] finds, before a flow's hash.
+    fn match6(&self, table: u32, ip: Ipv6Addr, oif: u32) -> Option<Route6> {
         self.routes6
             .iter()
             .filter(|r| {
@@ -4518,7 +4530,7 @@ impl Addresses {
                     && r.kind != Kind::Anycast
             })
             .min_by_key(|r| (Reverse(r.len), r.metric))
-            .map(|r| self.path6(*r, ip, oif, flow))
+            .copied()
     }
     /// [`Self::lookup6_in`], not strict: through the device `oif` only
     /// rather than another, among the routes of the longest prefix and the
@@ -4618,6 +4630,20 @@ impl Addresses {
         flow: &Flow6,
     ) -> Result<Route6, Errno> {
         Self::first6(|table| self.lookup6_in(table, ip, oif, flow))
+    }
+    /// The IPv6 route to `ip` of a packet of the flow `flow` that comes in,
+    /// through the device `iif` it came in on (any for 0), where the hash
+    /// chooses among its hops too.
+    pub(crate) fn lookup6_input(
+        &self,
+        ip: Ipv6Addr,
+        iif: u32,
+        flow: &Flow6,
+    ) -> Result<Route6, Errno> {
+        Self::first6(|table| {
+            let matched = self.match6(table, ip, iif)?;
+            Some(self.path6(matched, ip, iif, flow))
+        })
     }
     /// [`Self::lookup6_flow`], not strict: through the device `oif` rather
     /// than another ([`Self::lookup6_in_preferring`]).
@@ -6604,6 +6630,25 @@ mod tests {
             taken[usize::from(route.gateway == Some(ip6("2001:db8::3")))] += 1;
         }
         assert!(taken[0] > 40 && taken[1] > 200, "{taken:?}");
+        // With a device named, each takes the hop the lookup finds through
+        // it, the first, whatever its hash, but not as it comes in there.
+        for n in 0..100u16 {
+            let flow = Flow6 {
+                src: Some(Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, n)),
+                proto: 17,
+                ..Flow6::default()
+            };
+            for route in [
+                a.lookup6_flow(ip6("2001:db8:2::9"), 1000, &flow),
+                a.lookup6_preferring(ip6("2001:db8:2::9"), 1000, &flow),
+            ] {
+                assert_eq!(route.unwrap().gateway, Some(ip6("2001:db8::2")));
+            }
+            assert_eq!(
+                a.lookup6_input(ip6("2001:db8:2::9"), 1000, &flow),
+                a.lookup6_flow(ip6("2001:db8:2::9"), 0, &flow)
+            );
+        }
         // A connection takes the hop its socket's hash falls to, the first
         // a quarter of the hashes, whatever its addresses.
         for (socket_hash, via) in [

@@ -464,6 +464,23 @@ fn a_user_timeout_ends_the_connection() {
 }
 
 #[test]
+fn a_user_timeout_leaves_two_ticks_at_least() {
+    let mut r = Run::new();
+    r.flows.set_user_timeout(0, 1, r.now);
+    r.filter(1, Some(DROP_ALL));
+    r.write(100);
+    let mut ms = 0;
+    while r.counts(0).retransmits == 0 {
+        ms += 1;
+        assert!(ms < 1000);
+        r.until(ms);
+    }
+    let sent = r.counts(0).data_went.unwrap();
+    let (_, at) = r.counts(0).timer.unwrap();
+    assert_eq!(at - sent, 2 * MS);
+}
+
+#[test]
 fn a_windowful_dropped_is_sent_again_as_one() {
     let mut r = Run::new();
     r.filter(1, Some(DROP_DATA));

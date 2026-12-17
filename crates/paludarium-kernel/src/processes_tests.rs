@@ -1221,6 +1221,144 @@ mod process {
         }
         other.finish_thread(&mut ot, &m);
     }
+    /// `PIDFD_GET_INFO`'s task ID of the pidfd `fd`.
+    fn pidfd_task(k: &mut Kernel, t: &mut Thread, m: &AddressSpace, fd: u64) -> u32 {
+        const GET_INFO: u64 = 3 << 30 | 80 << 16 | 0xff << 8 | 11;
+        m.write(GuestAddr(DATA + 0x700), &[0; 80]).unwrap();
+        assert_eq!(
+            syscall(k, t, m, 16, [fd, GET_INFO, DATA + 0x700, 0, 0, 0]),
+            0
+        );
+        let mut id = [0; 4];
+        m.read(GuestAddr(DATA + 0x710), &mut id).unwrap();
+        u32::from_le_bytes(id)
+    }
+    /// One `recvmsg` of at most 16 bytes on `fd`: the bytes and the
+    /// control messages' (type, first word).
+    fn received_with(
+        k: &mut Kernel,
+        t: &mut Thread,
+        m: &AddressSpace,
+        fd: u64,
+    ) -> (Vec<u8>, Vec<(u32, u32)>) {
+        let words = [0, 0, DATA + 0x480, 1, DATA + 0x600, 64, 0];
+        m.write(
+            GuestAddr(DATA + 0x400),
+            &words.map(u64::to_le_bytes).concat(),
+        )
+        .unwrap();
+        m.write(
+            GuestAddr(DATA + 0x480),
+            &[DATA + 0x500, 16].map(u64::to_le_bytes).concat(),
+        )
+        .unwrap();
+        let count = syscall(k, t, m, 47, [fd, DATA + 0x400, 0, 0, 0, 0]);
+        assert!(count <= 16, "{:#x}", count);
+        let mut bytes = vec![0; count as usize];
+        m.read(GuestAddr(DATA + 0x500), &mut bytes).unwrap();
+        let used = m.read_u64(GuestAddr(DATA + 0x428)).unwrap() as usize;
+        let mut control = vec![0; used];
+        m.read(GuestAddr(DATA + 0x600), &mut control).unwrap();
+        let mut messages = Vec::new();
+        let mut at = 0;
+        while at + 20 <= used {
+            let len = u64::from_le_bytes(control[at..at + 8].try_into().unwrap()) as usize;
+            let word = |i: usize| u32::from_le_bytes(control[i..i + 4].try_into().unwrap());
+            messages.push((word(at + 12), word(at + 16)));
+            at += len.next_multiple_of(8);
+        }
+        (bytes, messages)
+    }
+    /// An AF_UNIX socket keeps the thread that wrote or made the pair, as
+    /// Linux master does beside the process: `SO_PASSPIDFD_THREAD` gives a
+    /// pidfd of the writing thread after `SO_PASSPIDFD`'s of its process,
+    /// and a stream read stops where another thread wrote only then;
+    /// `SO_PEERPIDFD_THREAD` gives the thread that made the pair.
+    #[test]
+    fn af_unix_credentials_name_the_thread_that_wrote_or_made_the_pair() {
+        // CLONE_VM | FS | FILES | SIGHAND | THREAD.
+        const THREAD: u64 = 0x10f00;
+        let (mut k, mut t, m) = setup();
+        assert!(syscall(&mut k, &mut t, &m, 56, [THREAD, 0, 0, 0, 0, 0]) < 1 << 22);
+        let (mut other, mut ot) = k.take_child().unwrap();
+        let pair = |k: &mut Kernel, t: &mut Thread| {
+            assert_eq!(syscall(k, t, &m, 53, [1, 1, 0, DATA + 0x300, 0, 0]), 0);
+            let mut raw = [0; 8];
+            m.read(GuestAddr(DATA + 0x300), &mut raw).unwrap();
+            let fd = |i: usize| u64::from(u32::from_le_bytes(raw[i..i + 4].try_into().unwrap()));
+            (fd(0), fd(4))
+        };
+        let set = |k: &mut Kernel, t: &mut Thread, fd: u64, name: u64| {
+            m.write(GuestAddr(DATA + 0x320), &1u32.to_le_bytes())
+                .unwrap();
+            assert_eq!(syscall(k, t, &m, 54, [fd, 1, name, DATA + 0x320, 4, 0]), 0);
+        };
+        m.write(GuestAddr(DATA + 0x340), b"xy").unwrap();
+        let write = |k: &mut Kernel, t: &mut Thread, fd: u64, at: u64| {
+            assert_eq!(syscall(k, t, &m, 1, [fd, DATA + 0x340 + at, 1, 0, 0, 0]), 1);
+        };
+        // SO_PASSPIDFD alone: both threads are one writer.
+        let (a, b) = pair(&mut k, &mut t);
+        set(&mut k, &mut t, b, 76);
+        write(&mut other, &mut ot, a, 0);
+        write(&mut k, &mut t, a, 1);
+        let (bytes, messages) = received_with(&mut k, &mut t, &m, b);
+        assert_eq!(bytes, b"xy");
+        assert_eq!(messages.iter().map(|m| m.0).collect::<Vec<_>>(), [4]);
+        let pidfd = u64::from(messages[0].1);
+        assert_eq!(pidfd_task(&mut k, &mut t, &m, pidfd), t.tid);
+        assert_eq!(syscall(&mut k, &mut t, &m, 3, [pidfd, 0, 0, 0, 0, 0]), 0);
+        // With SO_PASSPIDFD_THREAD too, each thread's write is read alone,
+        // with its process's pidfd, then its own.
+        set(&mut k, &mut t, b, 86);
+        m.write(GuestAddr(DATA + 0x320), &[0; 8]).unwrap();
+        m.write(GuestAddr(DATA + 0x328), &8u32.to_le_bytes())
+            .unwrap();
+        assert_eq!(
+            syscall(
+                &mut k,
+                &mut t,
+                &m,
+                55,
+                [b, 1, 86, DATA + 0x320, DATA + 0x328, 0]
+            ),
+            0
+        );
+        assert_eq!(m.read_u64(GuestAddr(DATA + 0x320)).unwrap(), 1);
+        write(&mut other, &mut ot, a, 0);
+        write(&mut k, &mut t, a, 1);
+        for (expected, writer) in [(b"x", ot.tid), (b"y", t.tid)] {
+            let (bytes, messages) = received_with(&mut k, &mut t, &m, b);
+            assert_eq!(bytes, expected);
+            assert_eq!(messages.iter().map(|m| m.0).collect::<Vec<_>>(), [4, 5]);
+            let fds = [messages[0].1, messages[1].1].map(u64::from);
+            assert_eq!(pidfd_task(&mut k, &mut t, &m, fds[0]), t.tid);
+            assert_eq!(pidfd_task(&mut k, &mut t, &m, fds[1]), writer);
+            for fd in fds {
+                assert_eq!(syscall(&mut k, &mut t, &m, 3, [fd, 0, 0, 0, 0, 0]), 0);
+            }
+        }
+        // SO_PEERPIDFD names the process that made a pair,
+        // SO_PEERPIDFD_THREAD the thread.
+        let (c, _) = pair(&mut other, &mut ot);
+        for (name, task) in [(77, t.tid), (87, ot.tid)] {
+            m.write(GuestAddr(DATA + 0x328), &4u32.to_le_bytes())
+                .unwrap();
+            let got = syscall(
+                &mut k,
+                &mut t,
+                &m,
+                55,
+                [c, 1, name, DATA + 0x320, DATA + 0x328, 0],
+            );
+            assert_eq!(got, 0);
+            let mut raw = [0; 4];
+            m.read(GuestAddr(DATA + 0x320), &mut raw).unwrap();
+            let pidfd = u64::from(u32::from_le_bytes(raw));
+            assert_eq!(pidfd_task(&mut k, &mut t, &m, pidfd), task);
+        }
+        other.finish_thread(&mut ot, &m);
+    }
     #[test]
     fn clone3_with_clone_newtime_keeps_the_exit_signal() {
         // CLONE_NEWTIME (0x80) is a bit of the exit signal in clone's
@@ -1236,6 +1374,48 @@ mod process {
         let cm = c.take_spawn_memory().unwrap();
         finish(&mut c, &mut ct, &cm, ExitStatus::Exited(6));
         assert_eq!(syscall(&mut k, &mut t, &m, 61, [pid, 0, 0, 0, 0, 0]), pid);
+    }
+    /// `clone3`'s `CLONE_EMPTY_MNTNS` implies `CLONE_NEWNS`, so it refuses
+    /// `CLONE_FS` (`EINVAL`), and gives the child an empty mount namespace
+    /// whose root is its working directory; `clone` reads no such bit.
+    #[test]
+    fn clone3_with_clone_empty_mntns_gives_the_child_an_empty_root() {
+        const EMPTY: u64 = 1 << 37;
+        let (mut k, mut t, m) = setup();
+        m.write(GuestAddr(DATA), b"/sub\0").unwrap();
+        assert_eq!(
+            syscall(&mut k, &mut t, &m, 83, [DATA, 0o755, 0, 0, 0, 0]),
+            0
+        );
+        assert_eq!(syscall(&mut k, &mut t, &m, 80, [DATA, 0, 0, 0, 0, 0]), 0);
+        let clone3 = |k: &mut Kernel, t: &mut Thread, flags: u64| {
+            let words = [flags, 0, 0, 0, 17, 0, 0, 0, 0, 0, 0];
+            m.write(GuestAddr(DATA + 512), &words.map(u64::to_le_bytes).concat())
+                .unwrap();
+            syscall(k, t, &m, 435, [DATA + 512, 88, 0, 0, 0, 0])
+        };
+        assert_eq!(
+            clone3(&mut k, &mut t, EMPTY | 0x200),
+            Errno::EINVAL.to_syscall_return()
+        );
+        let pid = clone3(&mut k, &mut t, EMPTY);
+        assert!(pid < 1 << 20, "{}", pid as i64);
+        let (mut c, mut ct) = k.take_child().unwrap();
+        let cm = c.take_spawn_memory().unwrap();
+        assert_eq!(syscall(&mut c, &mut ct, &cm, 79, [DATA, 64, 0, 0, 0, 0]), 2);
+        cm.write(GuestAddr(DATA + 64), b"/x\0").unwrap();
+        assert_eq!(
+            syscall(&mut c, &mut ct, &cm, 83, [DATA + 64, 0o755, 0, 0, 0, 0]),
+            Errno::ENOENT.to_syscall_return()
+        );
+        // The parent's namespace and working directory are as they were.
+        m.write(GuestAddr(DATA + 64), b"/x\0").unwrap();
+        assert_eq!(syscall(&mut k, &mut t, &m, 79, [DATA, 64, 0, 0, 0, 0]), 5);
+        assert_eq!(
+            syscall(&mut k, &mut t, &m, 83, [DATA + 64, 0o755, 0, 0, 0, 0]),
+            0
+        );
+        finish(&mut c, &mut ct, &cm, ExitStatus::Exited(0));
     }
     #[test]
     fn orphans_go_to_the_first_process_or_the_nearest_subreaper() {
@@ -3194,6 +3374,87 @@ mod namespaces {
             set_name(&mut k, &mut t, &m, 170, &[b'a'; 65]),
             Errno::EPERM.to_syscall_return()
         );
+    }
+    /// `unshare` with `UNSHARE_EMPTY_MNTNS` gives a mount namespace whose one
+    /// mount is an empty nullfs that nothing changes, now the root and the
+    /// working directory; a chrooted caller needs `CAP_SYS_CHROOT` for it,
+    /// as the new root takes it out of its root.
+    #[test]
+    fn unshare_empty_mntns_leaves_an_empty_root() {
+        const EMPTY: u64 = 0x10_0000;
+        let path = |m: &AddressSpace, at: u64, s: &str| {
+            m.write(GuestAddr(at), format!("{s}\0").as_bytes()).unwrap();
+            at
+        };
+        let (mut k, mut t, m) = setup();
+        let sub = path(&m, DATA, "/sub");
+        assert_eq!(syscall(&mut k, &mut t, &m, 83, [sub, 0o755, 0, 0, 0, 0]), 0);
+        assert_eq!(syscall(&mut k, &mut t, &m, 80, [sub, 0, 0, 0, 0, 0]), 0);
+        // Chrooted without CAP_SYS_CHROOT: EPERM, and nothing changed.
+        let root = path(&m, DATA, "/sub");
+        assert_eq!(syscall(&mut k, &mut t, &m, 161, [root, 0, 0, 0, 0, 0]), 0);
+        let chroot = t.state.credentials.clone();
+        let mut bare = chroot.clone();
+        bare.effective &= !(1 << 18);
+        t.state.credentials = bare;
+        assert_eq!(
+            syscall(&mut k, &mut t, &m, 272, [EMPTY, 0, 0, 0, 0, 0]),
+            Errno::EPERM.to_syscall_return()
+        );
+        t.state.credentials = chroot;
+        let before = syscall(&mut k, &mut t, &m, 79, [DATA, 64, 0, 0, 0, 0]);
+        assert_eq!(syscall(&mut k, &mut t, &m, 272, [EMPTY, 0, 0, 0, 0, 0]), 0);
+        // The root and the working directory are the nullfs's root.
+        assert_eq!(
+            syscall(&mut k, &mut t, &m, 79, [DATA, 64, 0, 0, 0, 0]),
+            before
+        );
+        let mut cwd = [0; 2];
+        m.read(GuestAddr(DATA), &mut cwd).unwrap();
+        assert_eq!(&cwd, b"/\0");
+        let slash = path(&m, DATA, "/");
+        let fd = syscall(&mut k, &mut t, &m, 2, [slash, 0o20_0000, 0, 0, 0, 0]);
+        assert!(fd < 1024, "{fd:#x}");
+        let n = syscall(&mut k, &mut t, &m, 217, [fd, DATA + 0x100, 512, 0, 0, 0]);
+        let mut records = vec![0; usize::try_from(n).unwrap()];
+        m.read(GuestAddr(DATA + 0x100), &mut records).unwrap();
+        let mut names = Vec::new();
+        let mut at = 0;
+        while at < records.len() {
+            let length = usize::from(u16::from_le_bytes([records[at + 16], records[at + 17]]));
+            let name = &records[at + 19..at + length];
+            names.push(name[..name.iter().position(|&b| b == 0).unwrap()].to_vec());
+            at += length;
+        }
+        assert_eq!(names, [b".".to_vec(), b"..".to_vec()]);
+        // Nothing is made in it, by root too, as it has no names, nor
+        // changed, as it is immutable.
+        for (number, name, mode, error) in [
+            (83, "/x", 0o755, Errno::ENOENT),
+            (133, "/x", 0o10_644, Errno::ENOENT),
+            (90, "/", 0o777, Errno::EPERM),
+        ] {
+            let at = path(&m, DATA, name);
+            assert_eq!(
+                syscall(&mut k, &mut t, &m, number, [at, mode, 0, 0, 0, 0]),
+                error.to_syscall_return(),
+                "{number} {name}"
+            );
+        }
+        let at = path(&m, DATA, "/x");
+        assert_eq!(
+            syscall(&mut k, &mut t, &m, 2, [at, 0o100, 0o644, 0, 0, 0]),
+            Errno::ENOENT.to_syscall_return()
+        );
+        // Its statfs is nullfs's.
+        let slash = path(&m, DATA, "/");
+        assert_eq!(
+            syscall(&mut k, &mut t, &m, 137, [slash, DATA + 0x100, 0, 0, 0, 0]),
+            0
+        );
+        let mut kind = [0; 8];
+        m.read(GuestAddr(DATA + 0x100), &mut kind).unwrap();
+        assert_eq!(u64::from_le_bytes(kind), 0x4e55_4c4c);
     }
     #[test]
     fn unshare_gives_new_namespaces_and_refuses_the_others() {

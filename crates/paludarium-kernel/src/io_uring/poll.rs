@@ -273,7 +273,8 @@ fn generations(file: &Arc<dyn FileHandle>) -> (u64, u64) {
 /// task work.
 pub(super) fn look(armed: &mut Armed) -> Look {
     let Some(watch) = &mut armed.watch else {
-        // Not ready any more: being ready again is a change.
+        // Not ready any more: being ready again is a change. Its count of
+        // tries (`polls`) stays, so a try that fails then blocks it again.
         if armed.blocked.is_some() && !ready(&armed.polled, armed.mask) {
             armed.blocked = None;
         }

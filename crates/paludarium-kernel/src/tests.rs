@@ -2338,6 +2338,45 @@ fn proc_fd_links_open_again_or_refuse() {
         )
         .unwrap();
     assert_eq!(f.ret(2, &[path, 2]), errno(Errno(6)));
+    // `O_PATH` calls no open: a descriptor of the eventfd itself, as of a
+    // socket. `O_DIRECTORY` is `ENOTDIR` before anything.
+    let held = f.ret(2, &[path, 0o10000000]);
+    assert!(held < 1 << 32, "{held:#x}");
+    assert_eq!(f.ret(0, &[held, buf, 8]), errno(Errno::EBADF));
+    assert_eq!(f.ret(3, &[held]), 0);
+    assert_eq!(f.ret(2, &[path, 0o200000]), errno(Errno::ENOTDIR));
+    let sock = f.ret(41, &[1, 1, 0]); // AF_UNIX, SOCK_STREAM
+    let link = format!("/proc/self/fd/{sock}\0");
+    f.mem.write(GuestAddr(path), link.as_bytes()).unwrap();
+    assert_eq!(f.ret(2, &[path, 2]), errno(Errno(6)));
+    let held = f.ret(2, &[path, 0o10000000]);
+    assert!(held < 1 << 32, "{held:#x}");
+    assert_eq!(f.ret(3, &[held]), 0);
+    assert_eq!(f.ret(3, &[sock]), 0);
+    // Nor is a pidfd a directory.
+    let pid = f.ret(39, &[]);
+    let pidfd = f.ret(434, &[pid, 0]);
+    let link = format!("/proc/self/fd/{pidfd}\0");
+    f.mem.write(GuestAddr(path), link.as_bytes()).unwrap();
+    assert_eq!(f.ret(2, &[path, 0o200000]), errno(Errno::ENOTDIR));
+    assert_eq!(f.ret(3, &[pidfd]), 0);
+    // A symbolic link's own descriptor: not followed again (ELOOP), and no
+    // directory first (ENOTDIR).
+    f.mem.write(GuestAddr(buf + 128), b"/tmp/to-x\0").unwrap();
+    f.mem.write(GuestAddr(buf + 192), b"x\0").unwrap();
+    assert_eq!(f.ret(88, &[buf + 192, buf + 128]), 0);
+    let own = f.ret(2, &[buf + 128, 0o10400000]); // O_PATH | O_NOFOLLOW
+    let link = format!("/proc/self/fd/{own}\0");
+    f.mem.write(GuestAddr(path), link.as_bytes()).unwrap();
+    assert_eq!(f.ret(2, &[path, 0]), errno(Errno(40)));
+    assert_eq!(f.ret(2, &[path, 0o200000]), errno(Errno::ENOTDIR));
+    assert_eq!(f.ret(3, &[own]), 0);
+    f.mem
+        .write(
+            GuestAddr(path),
+            format!("/proc/self/fd/{event}\0").as_bytes(),
+        )
+        .unwrap();
     // A closed descriptor's link is gone.
     assert_eq!(f.ret(3, &[event]), 0);
     assert_eq!(f.ret(89, &[path, buf, 64]), errno(Errno::ENOENT));
@@ -8549,6 +8588,40 @@ mod io_uring {
         assert_eq!(lens[lens.len() - 3..], [0, 0, 3]);
     }
 
+    /// A datagram that finds no room in its sender's own buffer: unlike one
+    /// a full queue at the receiver stops, it keeps its data
+    /// (`sock_alloc_send_pskb` fails before anything is taken) and goes
+    /// whole once there is room.
+    #[test]
+    fn a_send_waits_on_its_own_full_buffer_and_goes_whole() {
+        let mut f = fixture();
+        let r = ring(&mut f);
+        let pair = DATA + 0x1f00;
+        // AF_UNIX, SOCK_DGRAM | SOCK_NONBLOCK, with the smallest send buffer.
+        assert_eq!(f.ret(53, &[1, 0o4002, 0, pair]), 0);
+        let (a, b) = (u64::from(u32_at(&f, pair)), u64::from(u32_at(&f, pair + 4)));
+        f.mem.write(GuestAddr(DATA), &0i32.to_le_bytes()).unwrap();
+        assert_eq!(f.ret(54, &[a, 1, 7, DATA, 4]), 0);
+        let mut sent = 0;
+        while f.ret(44, &[a, DATA + 0x1000, 2000, 0x40, 0, 0]) == 2000 {
+            sent += 1;
+        }
+        // Far fewer than the receiver's queue holds (10).
+        assert!((1..5).contains(&sent), "{sent}");
+        f.mem.write(GuestAddr(DATA + 0x100), b"abc").unwrap();
+        assert_eq!(
+            batch(&mut f, &r, &[net(26, a, 0, DATA + 0x100, 3, 0, 0)]),
+            []
+        );
+        // It goes once the socket is writable again (`unix_writable`).
+        for _ in 0..sent {
+            assert_eq!(f.ret(45, &[b, DATA + 0x1000, 2048, 0, 0, 0]), 2000);
+        }
+        assert_eq!(reap(&mut f, &r), [(1, 3)]);
+        assert_eq!(f.ret(45, &[b, DATA + 0x1000, 2048, 0x40, 0, 0]), 3);
+        assert_eq!(bytes(&f, DATA + 0x1000, 3), b"abc");
+    }
+
     /// A connection to a listener whose backlog is full: the socket is
     /// writable, and the connection waits until one is accepted.
     #[test]
@@ -9757,6 +9830,33 @@ mod io_uring {
         assert_eq!(f.ret(1, &[write, DATA, 2]), errno(Errno::EPIPE));
     }
 
+    /// As Linux master since 66fe7abe9f95: the ring's last close lets go of
+    /// the registered files no request holds.
+    #[test]
+    fn a_ring_that_closes_lets_go_of_its_registered_files() {
+        let mut f = fixture();
+        let r = ring(&mut f);
+        let ends = DATA + 0x300;
+        assert_eq!(f.ret(293, &[ends, 0]), 0);
+        let (read, write) = (u64::from(u32_at(&f, ends)), u64::from(u32_at(&f, ends + 4)));
+        fds(&f, DATA + 0x400, &[read as i32]);
+        assert_eq!(f.ret(427, &[r.fd, 2, DATA + 0x400, 1]), 0);
+        assert_eq!(f.ret(3, &[read]), 0);
+        // SIGPIPE is ignored, so a write without a reader gives EPIPE.
+        f.mem.write(GuestAddr(DATA + 0x100), &[0; 32]).unwrap();
+        f.mem
+            .write(GuestAddr(DATA + 0x100), &1u64.to_le_bytes())
+            .unwrap();
+        assert_eq!(f.ret(13, &[13, DATA + 0x100, 0, 8]), 0);
+        // The slot holds the pipe's only reader.
+        f.mem.write(GuestAddr(DATA), b"ab").unwrap();
+        assert_eq!(f.ret(1, &[write, DATA, 2]), 2);
+        assert_eq!(f.ret(11, &[r.rings, r.array + 16]), 0);
+        assert_eq!(f.ret(11, &[r.sqes, 4096]), 0);
+        assert_eq!(f.ret(3, &[r.fd]), 0);
+        assert_eq!(f.ret(1, &[write, DATA, 2]), errno(Errno::EPIPE));
+    }
+
     #[test]
     fn a_ring_wakes_only_what_waits_for_its_completions() {
         let mut f = fixture();
@@ -10491,17 +10591,19 @@ mod io_uring {
         assert_eq!(now(&f), 170 * MS);
     }
 
-    /// Linux 7.0 takes the absolute time of an `IORING_TIMEOUT_ABS` timeout
-    /// and of an `IORING_ENTER_ABS_TIMER` wait on the first time namespace's
-    /// clocks, whatever the caller's namespace. Master's 9cc6bac1bebf and
-    /// 45d2b37a37ab (v7.1) move it by the caller's offsets; the CI runners'
-    /// 7.0 kernels do not have them.
+    /// The absolute time of an `IORING_TIMEOUT_ABS` timeout, of its update
+    /// and of an `IORING_ENTER_ABS_TIMER` wait is on the caller's time
+    /// namespace's clock, as in Linux master: an update's on the clock of
+    /// the timeout it updates, a wait's on the ring's. The CI runners' 7.0
+    /// kernels take it on the first namespace's clocks.
     #[test]
-    fn absolute_io_uring_times_ignore_the_time_namespace_as_linux_7_0_does() {
+    fn absolute_io_uring_times_are_the_caller_s_time_namespace_s() {
+        use paludarium_host::ClockId;
         const MS: u64 = 1_000_000;
         let mut f = fixture();
         at_time(&f, 10 * SECOND);
-        // The caller enters a time namespace 100 s ahead on both clocks.
+        // The caller enters a time namespace 100 s ahead on the monotonic
+        // clock and 200 s on the boot-time one.
         let path = DATA + 0x1800;
         assert_eq!(f.ret(272, &[0x80]), 0);
         f.mem
@@ -10509,7 +10611,7 @@ mod io_uring {
             .unwrap();
         let fd = f.ret(2, &[path, 1]);
         assert!(fd < 1024, "{}", fd as i64);
-        let offsets = b"monotonic 100 0\nboottime 100 0\n";
+        let offsets = b"monotonic 100 0\nboottime 200 0\n";
         f.mem.write(GuestAddr(path + 0x100), offsets).unwrap();
         let length = offsets.len() as u64;
         assert_eq!(f.ret(1, &[fd, path + 0x100, length]), length);
@@ -10522,29 +10624,78 @@ mod io_uring {
         assert_eq!(f.ret(308, &[fd, 0]), 0);
         assert_eq!(f.ret(228, &[1, path + 0x200]), 0);
         assert_eq!(f.mem.read_u64(GuestAddr(path + 0x200)).unwrap(), 110);
-        // 11 s and 12 s, long past on the caller's clocks, are still ahead.
+        // 111 s and 212 s are 11 s and 12 s on the host; the realtime clock
+        // is no namespace's.
         let r = ring(&mut f);
         let at = DATA + 0x100;
-        let monotonic = timeout(&f, TIMEOUT, 1, at, 11 * SECOND, 1, 0);
-        let boottime = timeout(&f, TIMEOUT, 2, at + 16, 12 * SECOND, 1 | 4, 0);
-        assert_eq!(batch(&mut f, &r, &[monotonic, boottime]), []);
+        let monotonic = timeout(&f, TIMEOUT, 1, at, 111 * SECOND, 1, 0);
+        let boottime = timeout(&f, TIMEOUT, 2, at + 16, 212 * SECOND, 1 | 4, 0);
+        let realtime = timeout(&f, TIMEOUT, 3, at + 32, 1013 * SECOND, 1 | 8, 0);
+        assert_eq!(batch(&mut f, &r, &[monotonic, boottime, realtime]), []);
+        // A time before the offset is long past.
+        let past = timeout(&f, TIMEOUT, 4, at + 48, 50 * SECOND, 1, 0);
+        let slot = u32_at(&f, r.rings + 4) & 3;
+        push(&mut f, &r, slot, &past);
+        assert_eq!(f.ret(426, &[r.fd, 1, 1, GETEVENTS]), 1);
+        assert_eq!(reap(&mut f, &r), [(4, -62)]);
+        assert_eq!(f.host.clock(ClockId::Monotonic).unwrap(), 10 * SECOND);
+        // Updates are on the clock of the timeout: 214 s on the boot-time
+        // one is 14 s, and 1012 s on the realtime one not moved.
+        let (later_at, sooner_at) = (DATA + 0x180, DATA + 0x190);
+        f.mem.write_u64(GuestAddr(later_at), 214).unwrap();
+        f.mem.write_u64(GuestAddr(later_at + 8), 0).unwrap();
+        f.mem.write_u64(GuestAddr(sooner_at), 1012).unwrap();
+        f.mem.write_u64(GuestAddr(sooner_at + 8), 0).unwrap();
+        let updates = [
+            timeout_remove(5, 2, 2 | 1, later_at),
+            timeout_remove(6, 3, 2 | 1, sooner_at),
+        ];
+        assert_eq!(batch(&mut f, &r, &updates), [(5, 0), (6, 0)]);
         assert_eq!(later(&mut f, &r, 11 * SECOND - 1), []);
         assert_eq!(later(&mut f, &r, 11 * SECOND), [(1, -62)]);
-        assert_eq!(later(&mut f, &r, 12 * SECOND), [(2, -62)]);
-        // A wait until 12.05 s ends then, not at once.
+        assert_eq!(later(&mut f, &r, 12 * SECOND), [(3, -62)]);
+        assert_eq!(later(&mut f, &r, 14 * SECOND - 1), []);
+        assert_eq!(later(&mut f, &r, 14 * SECOND), [(2, -62)]);
+        // A linked timeout's update too: 115 s is 15 s.
+        let (ends, buf) = (DATA + 0x300, DATA + 0x800);
+        assert_eq!(f.ret(293, &[ends, 0]), 0);
+        let mut read = rw(22, u64::from(u32_at(&f, ends)), u64::MAX, buf, 8);
+        read[1] = 4;
+        read[32..40].copy_from_slice(&7u64.to_le_bytes());
+        let link = timeout(&f, LINK_TIMEOUT, 8, at, 60 * SECOND, 0, 0);
+        assert_eq!(batch(&mut f, &r, &[read, link]), []);
+        f.mem.write_u64(GuestAddr(later_at), 115).unwrap();
+        let update = timeout_remove(9, 8, 2 | 16 | 1, later_at);
+        assert_eq!(batch(&mut f, &r, &[update]), [(9, 0)]);
+        assert_eq!(later(&mut f, &r, 15 * SECOND - 1), []);
+        assert_eq!(later(&mut f, &r, 15 * SECOND), [(8, -62), (7, -125)]);
+        // A wait until 115.05 s ends at 15.05 s, not at once.
         let (arg, ts) = (DATA + 0x600, DATA + 0x640);
         f.mem.write(GuestAddr(arg), &[0; 24]).unwrap();
         f.mem.write_u64(GuestAddr(arg + 16), ts).unwrap();
-        f.mem.write_u64(GuestAddr(ts), 12).unwrap();
+        f.mem.write_u64(GuestAddr(ts), 115).unwrap();
         f.mem.write_u64(GuestAddr(ts + 8), 50 * MS).unwrap();
+        let abs_wait = GETEVENTS | 1 << 3 | 1 << 5;
         assert_eq!(
-            f.ret(426, &[r.fd, 0, 1, GETEVENTS | 1 << 3 | 1 << 5, arg, 24]),
+            f.ret(426, &[r.fd, 0, 1, abs_wait, arg, 24]),
             errno(Errno(62))
         );
+        let now = f.host.clock(ClockId::Monotonic).unwrap();
+        assert_eq!(now, 15 * SECOND + 50 * MS);
+        // On a boot-time ring, 219 s is past at 20 s on the host's boot-time
+        // clock, though not on the monotonic one's offset.
+        f.host.set_clock(ClockId::Boottime, 20 * SECOND);
+        let reg = DATA + 0x700;
+        f.mem.write(GuestAddr(reg), &7u32.to_le_bytes()).unwrap();
+        f.mem.write(GuestAddr(reg + 4), &[0; 12]).unwrap();
+        assert_eq!(f.ret(427, &[r.fd, CLOCK, reg, 0]), 0);
+        f.mem.write_u64(GuestAddr(ts), 219).unwrap();
+        f.mem.write_u64(GuestAddr(ts + 8), 0).unwrap();
         assert_eq!(
-            f.host.clock(paludarium_host::ClockId::Monotonic).unwrap(),
-            12 * SECOND + 50 * MS
+            f.ret(426, &[r.fd, 0, 1, abs_wait, arg, 24]),
+            errno(Errno(62))
         );
+        assert_eq!(f.host.clock(ClockId::Monotonic).unwrap(), now);
     }
 
     #[test]
@@ -13706,6 +13857,43 @@ mod io_uring {
         assert_eq!(filter(&mut f, r.fd, 45, 0, 12, &allows(24, 0)), 0);
         assert!(one(&mut f, &r, &socket(1, 0)) >= 0);
         assert_eq!(one(&mut f, &r, &socket(16, 0)), EACCES);
+        // The type without SOCK_NONBLOCK and SOCK_CLOEXEC, as Linux master
+        // gives it (e66907c3ba22).
+        let flagged = fs(45, 1, 1 | 0o4000 | 0o2000000, 0, 0, 0);
+        assert!(one(&mut f, &r, &flagged) >= 0);
+        // A connection's family, then its port and address in network order
+        // where the address holds them, as master gives them (899bea8248ce;
+        // for IPv6 from 24 bytes, aa5d5f8e5023).
+        let (fd, _) = unix_pair(&mut f, 1);
+        let connect = |f: &mut Fixture, r: &Ring, address: &[u8], len: u64| {
+            f.mem.write(GuestAddr(DATA + 0x80), address).unwrap();
+            one(f, r, &fs(16, fd as i32, len, DATA + 0x80, 0, 0))
+        };
+        let mut v4 = [0u8; 16];
+        v4[..8].copy_from_slice(&[2, 0, 0, 80, 127, 0, 0, 1]);
+        let mut v6 = [0u8; 28];
+        v6[..4].copy_from_slice(&[10, 0, 0, 80]);
+        v6[23] = 1;
+        let r = ring(&mut f);
+        assert_eq!(
+            filter(&mut f, r.fd, 16, 0, 24, &allows(8, 16 | 24 << 16)),
+            0
+        );
+        assert_eq!(filter(&mut f, r.fd, 16, 0, 24, &allows(20, 80 << 8)), 0);
+        assert_ne!(connect(&mut f, &r, &v4, 16), EACCES);
+        assert_eq!(connect(&mut f, &r, &v4, 15), EACCES);
+        assert_ne!(connect(&mut f, &r, &v6, 24), EACCES);
+        assert_eq!(connect(&mut f, &r, &v6, 23), EACCES);
+        let r = ring(&mut f);
+        assert_eq!(filter(&mut f, r.fd, 16, 0, 24, &allows(24, 0x0100_007f)), 0);
+        assert_ne!(connect(&mut f, &r, &v4, 16), EACCES);
+        let r = ring(&mut f);
+        assert_eq!(filter(&mut f, r.fd, 16, 0, 24, &allows(36, 1 << 24)), 0);
+        assert_ne!(connect(&mut f, &r, &v6, 24), EACCES);
+        let r = ring(&mut f);
+        assert_eq!(filter(&mut f, r.fd, 16, 0, 24, &allows(16, 10)), 0);
+        assert_ne!(connect(&mut f, &r, &v6[..2], 2), EACCES);
+        assert_eq!(connect(&mut f, &r, &v6[..2], 1), EACCES);
         // An open's flags with O_LARGEFILE but with O_PATH, its mode only
         // with O_CREAT, and IOSQE_ASYNC as O_CREAT hands it to io-wq.
         f.mem.write(GuestAddr(DATA), b"/\0").unwrap();
@@ -13724,6 +13912,20 @@ mod io_uring {
         let create = fs(18, -100, 0, DATA + 0x40, 0o100600, O_CREAT);
         assert!(one(&mut f, &r, &create) >= 0);
         assert_eq!(one(&mut f, &r, &open(0, 0o600)), EACCES);
+        // A bind to an AF_UNIX path has IOSQE_ASYNC too, as Linux master's
+        // prep hands it to io-wq (ccd25890f7); an abstract name and an
+        // AF_UNIX address with no name do not.
+        let r = ring(&mut f);
+        assert_eq!(filter(&mut f, r.fd, 56, 0, 0, &allows(8, 56 | 16 << 8)), 0);
+        let bind = |f: &mut Fixture, r: &Ring, name: &[u8]| {
+            let at = DATA + 0x80;
+            let (a, _) = unix_pair(f, 1);
+            f.mem.write(GuestAddr(at), name).unwrap();
+            one(f, r, &fs(56, a as i32, name.len() as u64, at, 0, 0))
+        };
+        assert_eq!(bind(&mut f, &r, &[1, 0, b'/', b'b']), 0);
+        assert_eq!(bind(&mut f, &r, &[1, 0, 0, b'b']), EACCES);
+        assert_eq!(bind(&mut f, &r, &[1, 0]), EACCES);
     }
 
     #[test]
@@ -15503,6 +15705,67 @@ mod io_uring {
         assert_eq!(f.ret(426, &[r.fd, 0, 1, GETEVENTS]), 0);
         assert_eq!(reap_flags(&mut f, &r), [(1, 8, BUFFER | 26 << 16)]);
         assert_eq!(head(&mut f, &r, 1), 8);
+    }
+
+    #[test]
+    fn a_message_received_in_parts_names_the_sender_of_its_first() {
+        // As Linux master since bbdf19889585: the tries after the first
+        // leave msg_name and msg_namelen alone, even one that finds the
+        // stream's end and has no address.
+        let mut f = fixture();
+        let r = ring(&mut f);
+        let (a, b) = unix_pair(&mut f, 1);
+        let address = DATA + 0x300;
+        f.mem
+            .write(GuestAddr(address), &[1, 0, 0, b'p', b'q'])
+            .unwrap();
+        assert_eq!(f.ret(49, &[b, address, 5]), 0);
+        let (put, got, msg, name) = (DATA + 0x100, DATA + 0x200, DATA + 0x400, DATA + 0x380);
+        f.mem.write(GuestAddr(put), b"abcdefgh").unwrap();
+        f.mem.write(GuestAddr(name), &[0xee; 16]).unwrap();
+        msghdr(&f, msg, &[(got, 8)], 0);
+        f.mem.write_u64(GuestAddr(msg), name).unwrap();
+        f.mem
+            .write(GuestAddr(msg + 8), &16u32.to_le_bytes())
+            .unwrap();
+        assert_eq!(f.ret(1, &[b, put, 2]), 2);
+        submit_only(&mut f, &r, &[net(RECVMSG, a, 0, msg, 1, WAITALL, 0)]);
+        assert_eq!(reap(&mut f, &r), []);
+        assert_eq!(u32_at(&f, msg + 8), 5);
+        f.mem.write(GuestAddr(name), &[0xee; 16]).unwrap();
+        assert_eq!(f.ret(48, &[b, 1]), 0);
+        assert_eq!(f.ret(426, &[r.fd, 0, 1, GETEVENTS]), 0);
+        assert_eq!(reap(&mut f, &r), [(1, 2)]);
+        assert_eq!(bytes(&f, got, 2), b"ab");
+        assert_eq!(u32_at(&f, msg + 8), 5);
+        assert_eq!(bytes(&f, name, 5), [0xee; 5]);
+    }
+
+    #[test]
+    fn a_message_that_waited_has_the_control_messages_of_its_data() {
+        // As Linux master since 437e79d6a2a7: a try that found nothing
+        // leaves no control message, and the one that receives puts its own
+        // at the head of the buffer.
+        let mut f = fixture();
+        let r = ring(&mut f);
+        let (a, b) = unix_pair(&mut f, 1);
+        f.mem.write(GuestAddr(DATA), &1i32.to_le_bytes()).unwrap();
+        assert_eq!(f.ret(54, &[a, 1, 16, DATA, 4]), 0);
+        let (got, msg) = (DATA + 0x200, DATA + 0x400);
+        msghdr(&f, msg, &[(got, 8)], 32);
+        let control = msg + 56 + 64;
+        f.mem.write(GuestAddr(control), &[0xee; 32]).unwrap();
+        submit_only(&mut f, &r, &[net(RECVMSG, a, 0, msg, 1, 0, 0)]);
+        assert_eq!(reap(&mut f, &r), []);
+        f.mem.write(GuestAddr(DATA + 0x100), b"ab").unwrap();
+        assert_eq!(f.ret(1, &[b, DATA + 0x100, 2]), 2);
+        assert_eq!(f.ret(426, &[r.fd, 0, 1, GETEVENTS]), 0);
+        assert_eq!(reap(&mut f, &r), [(1, 2)]);
+        assert_eq!(f.mem.read_u64(GuestAddr(msg + 40)).unwrap(), 32);
+        assert_eq!(f.mem.read_u64(GuestAddr(control)).unwrap(), 28);
+        assert_eq!(u32_at(&f, control + 8), 1);
+        assert_eq!(u32_at(&f, control + 12), 2);
+        assert_eq!(u64::from(u32_at(&f, control + 16)), f.ret(39, &[]));
     }
 
     #[test]
@@ -21319,6 +21582,25 @@ fn mount_checks_in_linux_order() {
         errno(Errno::EPERM)
     );
     assert_eq!(f.ret(166, &[target, 0]), errno(Errno::EPERM));
+}
+#[test]
+fn access_through_a_descriptor_link_asks_the_file_s_own_mount_for_noexec() {
+    let mut f = fixture();
+    // A memfd's mount allows execution, though `/proc`'s does not.
+    let name = put(&mut f, 0, b"m");
+    let memfd = f.ret(319, &[name, 0]);
+    let link = put(&mut f, 0x10, format!("/proc/self/fd/{memfd}").as_bytes());
+    assert_eq!(f.ret(21, &[link, 1]), 0); // X_OK
+    // A file of a `noexec` mount is refused through its link too.
+    let (none, tmpfs) = (put(&mut f, 0x40, b"none"), put(&mut f, 0x50, b"tmpfs"));
+    let target = put(&mut f, 0x60, b"/tmp/x");
+    assert_eq!(f.ret(83, &[target, 0o755]), 0);
+    assert_eq!(f.ret(165, &[none, target, tmpfs, 8, 0]), 0); // MS_NOEXEC
+    let file = put(&mut f, 0x80, b"/tmp/x/run");
+    let fd = f.ret(2, &[file, 0o101, 0o755]);
+    let link = put(&mut f, 0xa0, format!("/proc/self/fd/{fd}").as_bytes());
+    assert_eq!(f.ret(21, &[link, 1]), errno(Errno::EACCES));
+    assert_eq!(f.ret(21, &[link, 4]), 0); // R_OK
 }
 /// A tmpfs mount: its own device, size and mode, a line in mountinfo, and
 /// `umount2` in Linux's order.

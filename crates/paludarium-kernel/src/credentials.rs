@@ -57,9 +57,10 @@ const SECBIT_NO_CAP_AMBIENT_RAISE: u32 = 1 << 6;
 /// `SECURE_ALL_LOCKS`.
 const SECURE_ALL_BITS: u64 = 0x555;
 const SECURE_ALL_LOCKS: u64 = SECURE_ALL_BITS << 1;
-/// `SECURE_ALL_UNPRIVILEGED`: the bits a thread without CAP_SETPCAP may
-/// change, the two of exec's checks in user space.
-const SECURE_ALL_UNPRIVILEGED: u64 = 0x500;
+/// The two bits of exec's checks in user space with their locks (bits 8 to
+/// 11): all a thread without CAP_SETPCAP may change, and all it keeps as it
+/// enters a user namespace.
+const EXEC_BITS_AND_LOCKS: u64 = 0xf00;
 /// The revisions of file capabilities (`VFS_CAP_REVISION_*`), the mask of
 /// their magic that names one, and its effective flag.
 const VFS_CAP_REVISION_MASK: u32 = 0xff00_0000;
@@ -266,8 +267,7 @@ impl Credentials {
             inheritable: 0,
             bounding: ALL_CAPABILITIES,
             ambient: 0,
-            securebits: self.securebits
-                & (SECURE_ALL_UNPRIVILEGED | SECURE_ALL_UNPRIVILEGED << 1) as u32,
+            securebits: self.securebits & EXEC_BITS_AND_LOCKS as u32,
             ..self.clone()
         }
     }
@@ -833,10 +833,7 @@ impl Credentials {
                 if (old & SECURE_ALL_LOCKS) >> 1 & changed != 0
                     || old & SECURE_ALL_LOCKS & !arg2 != 0
                     || arg2 & !(SECURE_ALL_LOCKS | SECURE_ALL_BITS) != 0
-                    || (!setpcap
-                        && (changed == 0
-                            || changed & !(SECURE_ALL_UNPRIVILEGED | SECURE_ALL_UNPRIVILEGED << 1)
-                                != 0))
+                    || (!setpcap && (changed == 0 || changed & !EXEC_BITS_AND_LOCKS != 0))
                 {
                     return Some(Err(Errno::EPERM));
                 }

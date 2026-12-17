@@ -34,7 +34,7 @@
 //! rejects programs Linux accepts, and never the other way round.
 //! - What is known of a scalar ([`scalar`]: its known bits and the values
 //!   it and its low half may have) is never more than master knows, and
-//!   less in places (the step its values are apart, say): so a jump
+//!   less in places (of a jump that compares a register with itself, say): so a jump
 //!   decided here is decided by master the same way, and one master
 //!   decides may be walked both ways here.
 //! - No state is pruned: every path is counted, against the same limit of
@@ -2797,6 +2797,7 @@ impl Walk {
             Reg::Ptr(Ptr::Value(map, var), base) => {
                 self.value_access(r, map, var, i64::from(base), bytes, false)
             }
+            Reg::Ptr(Ptr::Ctx(var), off) => context_memory(r, off, var),
             reg => memory_type(r, reg),
         }
     }
@@ -3012,6 +3013,7 @@ impl Walk {
                 self.value_access(r, map, var, i64::from(base), bytes, true)?;
                 Ok(None)
             }
+            Reg::Ptr(Ptr::Ctx(var), off) => context_memory(r, off, var).map(|()| None),
             reg => memory_type(r, reg).map(|()| None),
         }
     }
@@ -3041,9 +3043,12 @@ impl Walk {
         ctx_arg(s, 1, false)?;
         read_ok(s, 2)?;
         pointer_arg(s, 3)?;
-        let to = s.regs[3];
-        if !matches!(to, Reg::Ptr(Ptr::Stack(..) | Ptr::Value(..), _)) {
-            return memory_type(3, to);
+        // The type of `to`, and the offset of a context there, whose memory
+        // is refused with the size's checks ([`context_memory`]).
+        match s.regs[3] {
+            Reg::Ptr(Ptr::Stack(..) | Ptr::Value(..), _) => {}
+            Reg::Ptr(Ptr::Ctx(var), off) => ctx_offset(3, off, var)?,
+            to => return memory_type(3, to),
         }
         // check_reg_type and check_mem_size_reg of the size.
         read_ok(s, 4)?;
@@ -3379,16 +3384,27 @@ fn pointer_arg(s: &State, r: u8) -> Checked<()> {
 }
 
 /// `check_reg_type` of a memory argument in `r` that is none of the types
-/// in range (`mem_types`): 7.0's line, which master's list (that takes the
-/// context as well) only lengthens.
+/// in range (`mem_types`). Master's list ends with the context, which 7.0's
+/// has not: see [`context_memory`].
 fn memory_type(r: u8, reg: Reg) -> Checked<()> {
     refuse(
         EACCES,
         format!(
-            "R{r} type={} expected=fp, pkt, pkt_meta, map_key, map_value, mem, ringbuf_mem, buf, trusted_ptr_",
+            "R{r} type={} expected=fp, pkt, pkt_meta, map_key, map_value, mem, ringbuf_mem, buf, trusted_ptr_, ctx",
             reg_name(reg)
         ),
     )
+}
+
+/// The context in `r` for a helper's memory, as master has it: its type is
+/// one a memory argument may have, so its offset is checked as any
+/// pointer's an argument holds, and only then is it refused for memory of
+/// a socket filter (`check_helper_mem_access`; a `BPF_PROG_TYPE_SYSCALL`
+/// program's context would be taken, and none is loaded here). 7.0 refuses
+/// it at once by its type, with the list [`memory_type`] gives.
+fn context_memory(r: u8, off: i32, var: Scalar) -> Checked<()> {
+    ctx_offset(r, off, var)?;
+    refuse(EACCES, format!("R{r} type=ctx expected=fp"))
 }
 
 /// `check_ld_abs` of a socket filter's `BPF_LD_ABS` or `BPF_LD_IND`, whose
@@ -6471,6 +6487,101 @@ mod tests {
         }
     }
 
+    /// The programs of `bpf_prog_steps`, which master takes and 7.0 does
+    /// not, and those where master forgets the step, as here.
+    #[test]
+    fn a_step_tells_what_bpf_prog_steps_has_it_tell() {
+        let byte = || ldx(0x10, 2, 10, -8);
+        let word = || ldx(0x18, 2, 10, -8);
+        // R2 is from `start`, then up to `most` by a jump that ends the
+        // program, and then a jump past `limit` that must not be taken.
+        let program = |start: Vec<Insn>, jgt: u8, most: i32, limit: i32| {
+            let mut all = vec![mov(0, 0)];
+            all.extend(start);
+            all.extend([
+                i(jgt, 2, 0, 1, most),
+                i(jgt, 2, 0, 1, limit),
+                exit(),
+                ldx(0x10, 0, 2, 0),
+                exit(),
+            ]);
+            all
+        };
+        let taken = [
+            (
+                "a byte times 12",
+                vec![byte(), i(0x27, 2, 0, 0, 12)],
+                0x25,
+                96,
+            ),
+            (
+                "plus 5",
+                vec![byte(), i(0x27, 2, 0, 0, 12), i(0x07, 2, 0, 0, 5)],
+                0x25,
+                89,
+            ),
+            (
+                "plus -5",
+                vec![byte(), i(0x27, 2, 0, 0, 12), i(0x07, 2, 0, 0, -5)],
+                0x25,
+                91,
+            ),
+            (
+                "times 3, << 2",
+                vec![byte(), i(0x27, 2, 0, 0, 3), i(0x67, 2, 0, 0, 2)],
+                0x25,
+                96,
+            ),
+            (
+                "times 12 in 32 bits",
+                vec![byte(), i(0x24, 2, 0, 0, 12)],
+                0x26,
+                96,
+            ),
+        ];
+        for (name, start, jgt, limit) in taken {
+            let got = verify(&program(start, jgt, 100, limit), Options::default());
+            assert!(got.is_ok(), "{name}: {:?}", got.err().map(|r| r.line));
+        }
+        let refused = [
+            // A subtraction forgets it.
+            (
+                "less 5",
+                vec![byte(), i(0x27, 2, 0, 0, 12), i(0x17, 2, 0, 0, 5)],
+                0x25,
+                91,
+            ),
+            // A 64-bit product past the greatest number forgets it.
+            (
+                "a word times 12 in 32 bits",
+                vec![word(), i(0x24, 2, 0, 0, 12)],
+                0x26,
+                96,
+            ),
+            // A product by a number not known has none.
+            ("times itself", vec![byte(), i(0x2f, 2, 2, 0, 0)], 0x25, 96),
+        ];
+        for (name, start, jgt, limit) in refused {
+            let r = verify(&program(start, jgt, 100, limit), Options::default()).expect_err(name);
+            assert_eq!(r.line, "R2 invalid mem access 'scalar'", "{name}");
+        }
+        // A stack pointer moved by 12x up to 95, at most 84: 4 bytes at
+        // fp - 88 + 84 end at fp; at 92, which the bits allow, they would not.
+        let moved = [
+            mov(0, 0),
+            i(0xbf, 3, 10, 0, 0),
+            i(0x07, 3, 0, 0, -88),
+            byte(),
+            i(0x27, 2, 0, 0, 12),
+            i(0x25, 2, 0, 2, 95),
+            i(0x0f, 3, 2, 0, 0),
+            i(0x63, 3, 0, 0, 0),
+            exit(),
+        ];
+        let got = verify(&moved, Options::default());
+        assert!(got.is_ok(), "{:?}", got.err().map(|r| r.line));
+    }
+
     #[test]
     fn a_constant_return_loads() {
         assert_eq!(ok(&[mov(0, 0), exit()]), 2);
@@ -8782,20 +8893,36 @@ mod tests {
             refused(&load(&[mov(3, 8)], mov(4, 8))),
             (
                 EACCES,
-                "R3 type=scalar expected=fp, pkt, pkt_meta, map_key, map_value, mem, ringbuf_mem, buf, trusted_ptr_".into()
+                "R3 type=scalar expected=fp, pkt, pkt_meta, map_key, map_value, mem, ringbuf_mem, buf, trusted_ptr_, ctx".into()
+            )
+        );
+        // The context is memory of a type a helper takes, so master checks
+        // its offset with the argument, and refuses it with the size, for
+        // its bytes (7.0 refuses it by its type).
+        assert_eq!(
+            refused(&load(&[mov_reg(3, 1)], mov(4, 8))),
+            paired(EACCES, "R3 type=ctx expected=fp")
+        );
+        assert_eq!(
+            refused(&load(&[mov_reg(3, 1), i(0x07, 3, 0, 0, 8)], mov(4, 0))),
+            (
+                EACCES,
+                "dereference of modified ctx ptr R3 off=8 disallowed".into()
             )
         );
         // A map's key may not be the context either.
-        let mut p = ld_map(1, 4).to_vec();
-        p.extend([mov_reg(2, 1), call(1), mov(0, 0), exit()]);
-        let mut q = vec![mov_reg(6, 1)];
-        q.extend(p);
-        q[3] = mov_reg(2, 6);
+        let key = |moved: i32| {
+            let mut q = vec![mov_reg(6, 1), i(0x07, 6, 0, 0, moved)];
+            q.extend(ld_map(1, 4));
+            q.extend([mov_reg(2, 6), call(1), mov(0, 0), exit()]);
+            refused(&q)
+        };
+        assert_eq!(key(0), (EACCES, "R2 type=ctx expected=fp".into()));
         assert_eq!(
-            refused(&q),
+            key(8),
             (
                 EACCES,
-                "R2 type=ctx expected=fp, pkt, pkt_meta, map_key, map_value, mem, ringbuf_mem, buf, trusted_ptr_".into()
+                "dereference of modified ctx ptr R2 off=8 disallowed".into()
             )
         );
         // Into a value, which must be writable; the relative form takes a

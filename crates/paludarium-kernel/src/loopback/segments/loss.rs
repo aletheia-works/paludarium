@@ -1,4 +1,4 @@
-//! What a sender knows of what it sent and what was lost, as Linux 7.0's
+//! What a sender knows of what it sent and what was lost, as Linux master's
 //! TCP does with SACK and timestamps: which segments the peer has out of
 //! order, RACK's loss detection, tail loss probes, the retransmission
 //! timeout, and the recovery that cubic's threshold and proportional rate
@@ -9,6 +9,8 @@ use super::{InFlight, MS, RTO, RTO_MIN, SRTT, Side, Timer};
 
 /// `TCP_RTO_MAX` and `TCP_INFINITE_SSTHRESH`.
 const RTO_MAX: u64 = 120_000 * MS;
+/// `TCP_TIMEOUT_MIN`, two ticks, which `TCP_USER_TIMEOUT` leaves at least.
+const TIMEOUT_MIN: u64 = 2 * MS;
 pub(crate) const SSTHRESH: u32 = 0x7fff_ffff;
 /// `sysctl_tcp_reordering` and `sysctl_tcp_max_reordering`.
 pub(crate) const REORDERING: u32 = 3;
@@ -999,7 +1001,7 @@ impl Side {
         if self.user_timeout > 0 {
             let elapsed = (now / MS).saturating_sub(self.loss.stamp.unwrap_or(now / MS));
             let left = u64::from(self.user_timeout).saturating_sub(elapsed);
-            wait = wait.min((left * MS).max(MS));
+            wait = wait.min((left * MS).max(TIMEOUT_MIN));
         }
         self.timer = Some((Timer::Resend, now + wait));
     }

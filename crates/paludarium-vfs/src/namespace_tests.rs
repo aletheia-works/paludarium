@@ -1307,9 +1307,16 @@ fn a_move_beneath_is_checked_in_linux_order() {
     fs.mkdir(b"/tmp/n", 0o755).unwrap();
     fs.mount(b"/tmp/n", tmpfs(0)).unwrap();
     let beneath = |from: &[u8], to: &[u8]| fs.move_mount_beneath(from, true, to, true, &[]);
-    // Not a mount's root, then the namespace's root.
+    // Not a mount's root; the namespace's root with a source in its tree,
+    // as every mount of the namespace is; from elsewhere, where Linux
+    // master mounts on the mount below the root, not supported here.
     assert_eq!(beneath(b"/tmp/n", b"/tmp/m/in"), Err(Errno::EINVAL));
     assert_eq!(beneath(b"/tmp/n", b"/"), Err(Errno::EINVAL));
+    let (point, _pin, _) = fs.mount_detached(tmpfs(0)).unwrap();
+    assert_eq!(
+        fs.move_mount_beneath(&point, true, b"/", true, &[]),
+        Err(Errno::EOPNOTSUPP)
+    );
     // A source in the topmost mount's tree.
     fs.mount(b"/tmp/m/in", tmpfs(0)).unwrap();
     assert_eq!(beneath(b"/tmp/m/in", b"/tmp/m"), Err(Errno::EINVAL));
@@ -1322,6 +1329,65 @@ fn a_move_beneath_is_checked_in_linux_order() {
     fs.change_type(s, Propagation::Shared, false).unwrap();
     fs.bind(b"/tmp/s/d", b"/tmp/s/d", false).unwrap();
     assert_eq!(beneath(b"/tmp/n", b"/tmp/s/d"), Err(Errno::EINVAL));
+}
+
+#[test]
+fn an_empty_table_has_one_nullfs_at_its_root() {
+    let (lower, fs) = machine();
+    let empty = NamespacedFs::new(lower, fs.table().emptied(false));
+    let root = empty.metadata(b"/", true).unwrap();
+    assert_eq!(root.mode, S_IFDIR | 0o555);
+    // `S_IMMUTABLE | S_NOATIME`.
+    assert_eq!(root.attributes & (0x10 | 0x80), 0x10 | 0x80);
+    let names: Vec<Vec<u8>> = empty
+        .read_dir(b"/")
+        .unwrap()
+        .into_iter()
+        .map(|e| e.name)
+        .collect();
+    assert!(names.iter().all(|n| n == b"." || n == b".."), "{names:?}");
+    assert_eq!(empty.metadata(b"/tmp", true), Err(Errno::ENOENT));
+    assert_eq!(empty.statfs(b"/").unwrap().kind, crate::NULL_FS_MAGIC);
+    let mounts = empty.mounts();
+    assert_eq!(mounts.len(), 1);
+    let m = &mounts[0];
+    assert_eq!(
+        (m.kind, &m.path[..], &m.root[..]),
+        ("nullfs", &b"/"[..], &b"/"[..])
+    );
+    // The root of the namespace, on no other mount.
+    assert_eq!(m.parent, m.id);
+    assert_eq!(m.source, b"nullfs");
+    assert_ne!(m.id, fs.mounts()[0].id);
+}
+
+#[test]
+fn a_move_beneath_an_empty_namespace_s_root_goes_on_its_nullfs() {
+    let (lower, fs) = machine();
+    let empty = NamespacedFs::new(lower, fs.table().emptied(false));
+    let (point, _pin, moved) = empty.mount_detached(tmpfs(0)).unwrap();
+    // Nothing is on the nullfs, which is on no mount.
+    assert_eq!(
+        empty.move_mount_beneath(&point, true, b"/", true, &[]),
+        Err(Errno::EINVAL)
+    );
+    empty.mount(b"/", tmpfs(0)).unwrap();
+    let mounts = empty.mounts();
+    let id = |kind: &str| mounts.iter().find(|m| m.kind == kind).unwrap().id;
+    let (nullfs, top) = (id("nullfs"), id("tmpfs"));
+    // A walk stays on the root, under what is mounted on it.
+    assert_eq!(empty.target(b"/").unwrap().id, nullfs);
+    empty
+        .move_mount_beneath(&point, true, b"/", true, &[])
+        .unwrap();
+    let mounts = empty.mounts();
+    let parent = |id: u64| mounts.iter().find(|m| m.id == id).unwrap().parent;
+    assert_eq!((parent(moved), parent(top)), (nullfs, moved));
+    // Its unmount leaves the moved mount on the nullfs, which stays.
+    empty.umount(top, true).unwrap();
+    let left: Vec<(u64, u64)> = empty.mounts().iter().map(|m| (m.id, m.parent)).collect();
+    assert_eq!(left, [(nullfs, nullfs), (moved, nullfs)]);
+    assert_eq!(empty.umount(nullfs, true), Err(Errno::EINVAL));
 }
 
 #[test]

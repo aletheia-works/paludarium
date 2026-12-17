@@ -127,7 +127,7 @@ kernel.
 | I/O | `poll`, `ppoll`, `select`, `pselect6`, `vhangup`, `ioctl` (`TCGETS`, `TIOCGWINSZ`, `FIOCLEX`, `FIONCLEX`, `FIONBIO`, `FIOASYNC`, `FIOQSIZE`, `FIGETBSZ`, a socket's `FIOSETOWN`, `SIOCSPGRP`, `FIOGETOWN` and `SIOCGPGRP`, `SIOCATMARK`, `FIONREAD`/`SIOCINQ`, `SIOCOUTQ`, `SIOCGIFFLAGS`, `SIOCSIFFLAGS`, `SIOCGIFINDEX` and `SIOCGIFNAME` of the loopback and veth ends, `INOTIFY_IOC_SETNEXTWD`, the seccomp listener's `SECCOMP_IOCTL_NOTIF_*` (see seccomp below), `FS_IOC_GETFLAGS`, `FS_IOC_SETFLAGS`, `FS_IOC_FSGETXATTR`, `FS_IOC_FSSETXATTR`, and the pseudo-terminals' requests below) |
 | Events | `eventfd`/`eventfd2`, `timerfd_create`/`timerfd_settime`/`timerfd_gettime`, `signalfd`/`signalfd4`, `inotify_init`/`inotify_init1`, `inotify_add_watch`, `inotify_rm_watch`, `fanotify_init`, `fanotify_mark`, `epoll_create`/`epoll_create1`, `epoll_ctl`, `epoll_wait`, `epoll_pwait`, `epoll_pwait2`, `io_uring_setup`, `io_uring_enter`, `io_uring_register` (see below) |
 | Asynchronous I/O | `io_setup`, `io_destroy`, `io_submit`, `io_cancel`, `io_getevents`, `io_pgetevents` (see below) |
-| Sockets | `socket` (`AF_UNIX` streams, packet and datagram sockets; `AF_INET`, `AF_INET6`, `AF_NETLINK` (`NETLINK_ROUTE`, `NETLINK_SOCK_DIAG` and `NETLINK_GENERIC`) and `AF_MCTP` datagrams with a [network](#network) or in a new network namespace, else `EAFNOSUPPORT`), `connect`, `getsockname`, `getpeername`, `bind`, `listen`, `accept` and `accept4` (AF_UNIX streams and packet sockets, and on the guest's own [loopback](#loopback-servers) TCP), `socketpair` (AF_UNIX, `SOCK_STREAM`, `SOCK_SEQPACKET` and `SOCK_DGRAM`, which `SOCK_RAW` makes too; another family's sockets are `EOPNOTSUPP`), `sendto`, `recvfrom`, `sendmsg` and `recvmsg` (passing descriptors with `SCM_RIGHTS`, credentials with `SCM_CREDENTIALS` and the sender's pidfd with `SCM_PIDFD`), `sendmmsg` and `recvmmsg`, `setsockopt` and `getsockopt` (`SOL_SOCKET`), `shutdown` |
+| Sockets | `socket` (`AF_UNIX` streams, packet and datagram sockets; `AF_INET`, `AF_INET6`, `AF_NETLINK` (`NETLINK_ROUTE`, `NETLINK_SOCK_DIAG` and `NETLINK_GENERIC`) and `AF_MCTP` datagrams with a [network](#network) or in a new network namespace, else `EAFNOSUPPORT`), `connect`, `getsockname`, `getpeername`, `bind`, `listen`, `accept` and `accept4` (AF_UNIX streams and packet sockets, and on the guest's own [loopback](#loopback-servers) TCP), `socketpair` (AF_UNIX, `SOCK_STREAM`, `SOCK_SEQPACKET` and `SOCK_DGRAM`, which `SOCK_RAW` makes too; another family's sockets are `EOPNOTSUPP`), `sendto`, `recvfrom`, `sendmsg` and `recvmsg` (passing descriptors with `SCM_RIGHTS`, credentials with `SCM_CREDENTIALS` the sender's pidfd with `SCM_PIDFD` and its thread's with `SCM_PIDFD_THREAD`), `sendmmsg` and `recvmmsg`, `setsockopt` and `getsockopt` (`SOL_SOCKET`), `shutdown` |
 | Randomness | `getrandom` |
 
 - The `struct iovec` array of `readv`, `writev`, their positioned forms,
@@ -1125,6 +1125,20 @@ kernel.
   `PIDFD_STALE`, and `PIDFD_GET_INFO` on it gives the exit, which is kept
   from when the socket took the credentials.
 
+- As Linux master does, a socket keeps, beside the process, the thread
+  that sent a message or recorded the peer: the calling thread, or for
+  credentials a sender gave in `SCM_CREDENTIALS`, the calling thread when
+  they name its own process, else the process named.
+  `SO_PASSPIDFD_THREAD` makes messages carry credentials as
+  `SO_PASSCRED` does, and a receiver with it gets a close-on-exec pidfd of
+  that thread (`PIDFD_THREAD`) in an `SCM_PIDFD_THREAD` message, after
+  any `SCM_PIDFD`; on a stream such a receiver reads no further than the
+  writes of one thread, where with `SO_PASSCRED` or `SO_PASSPIDFD` alone
+  the threads of one process are one writer. `SO_PEERPIDFD_THREAD` reads
+  a new pidfd of the thread that made the pair, listened or connected, as
+  `SO_PEERPIDFD` does of its process. An inet socket refuses both with
+  `EOPNOTSUPP`. Linux 7.0 has none of them (`ENOPROTOOPT`).
+
 - `SO_PASSSEC` is set and read back as on Linux, and with it a receiver
   with no control buffer finds `MSG_CTRUNC`; it gets no `SCM_SECURITY`
   message, as on a Linux whose security module gives AF_UNIX no sender's
@@ -1137,9 +1151,10 @@ kernel.
   Descriptors already waiting are still read.
 
 - A socket a listener accepts takes the listener's `SO_PASSCRED`,
-  `SO_PASSPIDFD`, `SO_PASSSEC` and `SO_PASSRIGHTS` as they were when the
-  client connected. An inet socket refuses these four options both ways
-  with `EOPNOTSUPP`, as Linux takes them only on AF_UNIX.
+  `SO_PASSPIDFD`, `SO_PASSPIDFD_THREAD`, `SO_PASSSEC` and `SO_PASSRIGHTS`
+  as they were when the client connected. An inet socket refuses these
+  five options both ways with `EOPNOTSUPP`, as Linux takes them only on
+  AF_UNIX.
 
 - `SO_RCVTIMEO` and `SO_SNDTIMEO` (and their `_NEW` forms) limit how long a
   blocking `recv`, `read`, `send` or `write` on the socket waits, as on
@@ -2544,7 +2559,11 @@ kernel.
   takes no bundle (`EINVAL`). With `MSG_WAITALL`, a stream or
   sequenced-packet socket's send or receive goes on to its whole length
   and gives all it moved; one that fails on the way, as it asked not to
-  wait or was cancelled, gives what it moved too (`io_sendrecv_fail`). A
+  wait or was cancelled, gives what it moved too (`io_sendrecv_fail`). An
+  `IORING_OP_RECVMSG` that so receives in parts writes the sender's
+  address with its first part only, and leaves `msg_name` and
+  `msg_namelen` alone after, as on Linux master; one that waited has the
+  control messages of the data it received, at the head of its buffer. A
   receive may select a provided buffer
   (`ENOBUFS`), which goes back to its group while the receive waits (unless
   `MSG_WAITALL` keeps it, as below) or if it read nothing, as Linux
@@ -2824,7 +2843,10 @@ kernel.
   request's `user_data`, operation and flags (with `IOSQE_ASYNC` for one
   that a drain or its operation hands to io-wq), the size of the
   operation's own data, and that data: an `IORING_OP_SOCKET`'s domain, type
-  and protocol, or an `IORING_OP_OPENAT`'s or `_OPENAT2`'s flags (with
+  (without `SOCK_CLOEXEC` and `SOCK_NONBLOCK`) and protocol, an
+  `IORING_OP_CONNECT`'s destination (its family once the address holds
+  it, and for IPv4 or IPv6 its port and address in network order once the
+  address holds them, from 16 and 24 bytes), or an `IORING_OP_OPENAT`'s or `_OPENAT2`'s flags (with
   `O_LARGEFILE` but with `O_PATH`), mode and resolve flags.
   `IO_URING_BPF_FILTER_DENY_REST` refuses every operation without a filter
   yet, and goes on refusing it when a filter is added for it later. The `struct io_uring_bpf` must
@@ -2848,13 +2870,14 @@ kernel.
   `IORING_UNREGISTER_PERSONALITY`.
 
 - A request without a personality runs with the credentials the thread
-  has as it runs, again after a wait, but for one that Linux 7.0 hands to
+  has as it runs, again after a wait, but for one that Linux master hands to
   an io-wq worker as it is issued (`io_queue_iowq`): one with
   `IOSQE_ASYNC`, one of a link that has `IOSQE_IO_DRAIN`, and one whose
   operation is always handed to one (`IORING_OP_FSYNC`, `_FALLOCATE`,
   `_SYNC_FILE_RANGE`, `_FTRUNCATE`, `_STATX`, `_RENAMEAT`, `_UNLINKAT`,
   `_MKDIRAT`, `_SYMLINKAT`, `_LINKAT`, the xattr requests, `_MADVISE`,
-  `_SPLICE`, `_TEE`, `_SHUTDOWN`, an `_OPENAT` or `_OPENAT2` with
+  `_SPLICE`, `_TEE`, `_SHUTDOWN`, a `_BIND` to an AF_UNIX path (not on
+  Linux 7.0), an `_OPENAT` or `_OPENAT2` with
   `O_CREAT`, `O_TRUNC` or `O_TMPFILE`, and an `_FADVISE` of other advice
   than `POSIX_FADV_NORMAL`, `_RANDOM` and `_SEQUENTIAL`). That request and
   the rest of its link keep the thread's credentials of then, and run with
@@ -3658,9 +3681,10 @@ kernel.
   namespace goes onto no detached tree (`EINVAL`). With `MOVE_MOUNT_BENEATH`
   the source goes beneath the topmost mount at the target, on that mount's
   parent, and the topmost mount stays on top, on the source's root
-  (`do_move_mount` with `MNT_TREE_BENEATH`): the target must be a mount's
-  root and not the namespace's root (`EINVAL`), then the checks of a move
-  are made on that parent. A source in the topmost mount's tree is `EINVAL`,
+  (`do_move_mount` with `MNT_TREE_BENEATH`): the target must be the root of
+  a mount on another (`EINVAL`), which since Linux master's ccfac16e0be5 may
+  be the namespace's root, as the mount on an empty namespace's nullfs is;
+  then the checks of a move are made on that parent. A source in the topmost mount's tree is `EINVAL`,
   and so is a move where a shared parent would propagate a copy of the
   source onto the topmost mount or onto the source at its root
   (`propagation_would_overmount`). A locked topmost mount's lock passes to the source, so the
@@ -3813,7 +3837,15 @@ kernel.
   with a copy of each mount, with a new ID, on the same file system, locked
   when the new namespace's user namespace is another (`lock_mnt_tree`), and
   `mount` and `umount2` in it change its mounts alone; the thread's root and
-  working directory stay at their paths, on the copies. A new time namespace is the one
+  working directory stay at their paths, on the copies. With `unshare`'s
+  `UNSHARE_EMPTY_MNTNS` or `clone3`'s `CLONE_EMPTY_MNTNS`, new in Linux
+  master (9d4e752a24f7), each also a `CLONE_NEWNS`, it starts empty
+  instead: its one mount is a nullfs at its root, an empty directory (mode
+  `0555`) with no names, where nothing is made (`ENOENT`) or changed
+  (`EPERM`), also by root, and whose `statfs` type is `NULL_FS_MAGIC`, and the thread's root and working directory
+  become that root. That takes a chrooted thread out of its root, so it
+  then needs `CAP_SYS_CHROOT` in its user namespace (`EPERM`). A mount on
+  the root leaves the thread under it, at the nullfs. A new time namespace is the one
   the thread's children enter: a child that does not share its memory
   enters it, and so does the thread when it runs a program. It starts with
   the offsets of the namespace it was made from, which
@@ -3830,7 +3862,11 @@ kernel.
   real-time clock does not move. An absolute time on those clocks is the
   waiter's too, for `clock_nanosleep`, `timer_settime`, `timerfd_settime`,
   `FUTEX_WAIT_BITSET`, `futex_waitv` and futex2's `futex_wait`: the wait
-  ends when the waiter's clock reaches it. `clone` refuses
+  ends when the waiter's clock reaches it. So is io_uring's, as Linux
+  master has it: an `IORING_TIMEOUT_ABS` timeout's time is on its clock as
+  the submitter reads it, an update's on the clock of the timeout it
+  updates, and an `IORING_ENTER_ABS_TIMER` wait's on the ring's clock.
+  `clone` refuses
   `CLONE_NEWNS` with `CLONE_FS` and `CLONE_NEWIPC` with `CLONE_SYSVSEM`
   (`EINVAL`), as Linux does. `/proc/<pid>/ns` (and `/proc/thread-self/ns`
   and `/proc/<pid>/task/<tid>/ns`) has Linux's ten links, which read as
@@ -3845,12 +3881,13 @@ kernel.
   `CAP_SYS_CHROOT` in its own (`EPERM`), and needs `CAP_SYS_ADMIN` in it,
   which then gives the thread every capability there; a time namespace
   needs the thread alone in its memory (`EUSERS`), a mount namespace,
-  entered by itself or with others, a working directory no other thread shares (`EINVAL`)
-  and `CAP_SYS_CHROOT`, and each one `CAP_SYS_ADMIN` in the user namespace
-  that owns it and in the thread's own (`EPERM`), and a PID namespace must
-  be the thread's own or one nested in it (`EINVAL`). Entering a mount namespace moves the working
-  directory to its root, and entering a PID namespace makes it the one the
-  thread's children are numbered in; entering a network namespace makes it
+  entered by itself or with others, a working directory no other thread
+  shares (`EINVAL`) and `CAP_SYS_CHROOT`, and each one `CAP_SYS_ADMIN` in
+  the user namespace that owns it and in the thread's own (`EPERM`), and a
+  PID namespace must be the thread's own or one nested in it (`EINVAL`).
+  Entering a mount namespace moves the working directory to its root, and
+  entering a PID namespace makes it the one the thread's children are
+  numbered in; entering a network namespace makes it
   the one the thread's new sockets are in. See [Limitations](./limitations.md)
   for the namespaces paludarium has no new ones of.
 
@@ -6985,16 +7022,18 @@ kernel.
   moment, of the process that opened it and as the reader's root shows it,
   as Linux's `proc_pid_readlink` reads it), whose own link names the link, and
   that nothing reads through (`EBADF`); an open that follows its own link
-  reaches the link (`ELOOP`). A socket gives `ENXIO`, as on Linux, and so
-  do an eventfd, an epoll, a timerfd, a signalfd and an inotify instance, whose anonymous inode Linux opens
-  with `no_open`. A pidfd opens as another description of its process, as
-  root opens it (pidfs has no `open` of its own): with the access it is
+  reaches the link (`ELOOP`, or `ENOTDIR` with `O_DIRECTORY`). A socket
+  gives `ENXIO`, as on Linux, and so do an eventfd, an epoll, a timerfd, a
+  signalfd and an inotify instance, whose anonymous inode Linux opens with
+  `no_open`; `O_PATH`, which opens nothing, gives a descriptor of the
+  socket or the inode itself, and `O_DIRECTORY` gives `ENOTDIR`, as for a
+  pipe and a pidfd. A pidfd opens as another description of its process,
+  as root opens it (pidfs has no `open` of its own): with the access it is
   opened with and `O_NONBLOCK` of its own, even after the process is
   reaped. Linux checks the inode's mode first, root's 0600 (0700 for a
   pidfd), so another user gets `EACCES`; paludarium opens it as for root.
-  A removed file
-  of a directory mounted from a host other than Linux, which Linux can
-  open, gives `ENXIO` here.
+  A removed file of a directory mounted from a host other than Linux,
+  which Linux can open, gives `ENXIO` here.
 
 - `/dev` (mode 0755) holds the memory devices, the links Linux systems
   keep there and the pseudo-terminals' `ptmx` and `pts` (below), and lists
@@ -7900,9 +7939,9 @@ kernel.
   and no wider than the spill, which the load zero- or sign-extends), a
   load through a scalar ("R%d invalid mem access 'scalar'", `EACCES`)
   and the exit's R0, which may be any value.
-  Of a scalar it knows which bits are known and the interval of its
-  values, unsigned and signed in one, and of its low half's, as Linux
-  master keeps them: after a narrow load, zero- or
+  Of a scalar it knows which bits are known, the interval of its
+  values, unsigned and signed in one, and of its low half's, and the step
+  its values are apart, as Linux master keeps them: after a narrow load, zero- or
   sign-extending; after an addition, a subtraction, a product, an AND,
   an OR, an XOR, a shift by a known amount, or a division or a remainder
   by a known value, signed or not, of 64 or 32 bits (a 32-bit result is

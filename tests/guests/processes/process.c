@@ -20565,6 +20565,19 @@ static int tr_inner(void) {
     RM("to-empty", tr_move(AT_FDCWD, a, dir, "", 0));
     RM("from-empty", tr_move((int)tree, "", AT_FDCWD, b, 0));
     RM("badf", tr_move(99, "", AT_FDCWD, b, TR_F_EMPTY));
+    /* Files on no mount of a namespace. */
+    int ends[2] = {-1, -1};
+    if (pipe(ends)) return 94;
+    int memory = memfd_create("m", 0), ns = open("/proc/self/ns/mnt", O_RDONLY);
+    RM("pipe", tr_move(ends[0], "", AT_FDCWD, b, TR_F_EMPTY));
+    RM("pipe-group", tr_move(ends[0], "", AT_FDCWD, b, TR_F_EMPTY | TR_SET_GROUP));
+    RM("memfd", tr_move(memory, "", AT_FDCWD, b, TR_F_EMPTY));
+    RM("namespace", tr_move(ns, "", AT_FDCWD, b, TR_F_EMPTY));
+    RM("pipe-to-missing", tr_move(ends[0], "", AT_FDCWD, path, TR_F_EMPTY));
+    close(ends[0]);
+    close(ends[1]);
+    close(memory);
+    close(ns);
     RM("own-tree", tr_move((int)tree, "", (int)tree, "in", TR_F_EMPTY));
     RM("below-root", tr_move((int)tree, "in", AT_FDCWD, b, 0));
     RM("onto-tree", tr_move(AT_FDCWD, a, (int)tree, "in", 0));

@@ -526,7 +526,8 @@ fn count_detached(c: &Context<'_>) -> Result<Arc<crate::namespace_counts::Counte
 /// are looked up, each following its last link only with its
 /// `MOVE_MOUNT_*_SYMLINKS` and naming its descriptor itself when empty
 /// with its `MOVE_MOUNT_*_EMPTY_PATH`; a Landlock domain is `EPERM`
-/// (`hook_move_mount`). `MOVE_MOUNT_SET_GROUP` puts the target in the
+/// (`hook_move_mount`). A source on an internal mount, such as a pipe or a
+/// namespace's descriptor, is `EINVAL`. `MOVE_MOUNT_SET_GROUP` puts the target in the
 /// source's peer group ([`paludarium_vfs::NamespacedFs::set_group`]);
 /// otherwise the source mount moves onto the target as `MS_MOVE` moves
 /// it, or a detached tree from `open_tree` is attached there; with
@@ -552,9 +553,20 @@ fn move_mount_call(c: &mut Context<'_>, a: [u64; 6]) -> Result<u64, Errno> {
     let follow_from = flags & MOVE_MOUNT_F_SYMLINKS != 0;
     let empty_from = flags & MOVE_MOUNT_F_EMPTY_PATH != 0;
     let raw = maybe_empty(c, a[1], empty_from)?;
-    let from = crate::files::mount_at(c, a[0], raw, follow_from, empty_from)?;
+    let unmovable = raw.is_empty()
+        && empty_from
+        && a[0] as i32 != -100
+        && crate::files::on_internal_mount(c, a[0])?;
+    let from = if unmovable {
+        None
+    } else {
+        crate::files::mount_at(c, a[0], raw, follow_from, empty_from)?
+    };
     if c.process.credentials.landlock.handles_fs() {
         return Err(Errno::EPERM);
+    }
+    if unmovable {
+        return Err(Errno::EINVAL);
     }
     let namespaced = c.files.namespaced();
     if flags & MOVE_MOUNT_SET_GROUP == 0

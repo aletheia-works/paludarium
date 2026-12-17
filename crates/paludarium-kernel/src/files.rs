@@ -2901,6 +2901,14 @@ pub(crate) fn mount_at(
     let d = c.files.descriptor(dir)?;
     mount_path_in(c, (-100i32) as u64, d.shown.unwrap_or(d.path), false)
 }
+/// Whether the file of descriptor `fd` is on one of the kernel's internal
+/// mounts ([`Internal`]), which are in no mount namespace: a pipe, a memfd or
+/// a namespace file, but not one opened through a bind mount of it.
+pub(crate) fn on_internal_mount(c: &Context<'_>, fd: u64) -> Result<bool, Errno> {
+    let d = c.files.descriptor(fd)?;
+    let device = descriptor_device(c, &d);
+    Ok(d.shown.is_none() && Internal::ALL.iter().any(|at| at.device() == device))
+}
 /// Where the file the kernel generates is that the path `p` leads to (its
 /// last link followed with `follow`) in a mount of `/proc` or `/dev`, or of
 /// a file in them, that `mount` made; none for any other path, and for a

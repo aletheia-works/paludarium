@@ -1977,8 +1977,14 @@ impl Marks {
     fn add(&mut self, mark: Marks) {
         self.0 |= mark.0;
     }
+    /// Takes `mark` away; [`Self::WP_WRITABLE`] goes with [`Self::WP`],
+    /// which it only qualifies, so that a page left with no protection has
+    /// no marks again.
     fn remove(&mut self, mark: Marks) {
         self.0 &= !mark.0;
+        if !self.has(Marks::WP) {
+            self.0 &= !Marks::WP_WRITABLE.0;
+        }
     }
     /// What is left of `prot` for an access: no write with [`Self::WP`]
     /// alone.
@@ -11903,6 +11909,21 @@ mod tests {
 
     fn frame_of(bytes: &[u8]) -> FrameBytes {
         FrameBytes::new(None, || page_words(bytes)).unwrap()
+    }
+
+    #[test]
+    fn a_page_unprotected_after_a_write_through_has_no_marks_left() {
+        let mut marks = Marks::WP;
+        marks.add(Marks::WP_WRITABLE);
+        assert!(marks.lets_write());
+        marks.remove(Marks::WP);
+        assert!(marks == Marks::NONE);
+
+        let mut marks = Marks::WP;
+        marks.add(Marks::WP_WRITABLE);
+        marks.remove(Marks::WP_WRITABLE);
+        assert!(marks == Marks::WP);
+        assert!(!marks.lets_write());
     }
 
     #[test]

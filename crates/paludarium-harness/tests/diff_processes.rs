@@ -1559,6 +1559,7 @@ mod linux {
         processes_unix_peercred => ("unix-peercred", "process"),
         // unshare(CLONE_NEWPID) needs CAP_SYS_ADMIN.
         processes_unix_pid_namespace => ("unix-pid-namespace", "process", root),
+        processes_unix_pidfd_no_room => ("unix-pidfd-no-room", "process"),
         processes_unix_pidfd_reaped => ("unix-pidfd-reaped", "process"),
         // SCM_CREDENTIALS that names a thread needs CAP_SYS_ADMIN.
         processes_unix_pidfd_thread => ("unix-pidfd-thread", "process", root),

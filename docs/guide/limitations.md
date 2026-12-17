@@ -747,9 +747,9 @@ still follow 7.0 and are moving to master
   `SCM_PIDFD_THREAD` and `SO_PEERPIDFD_THREAD` follow Linux master
   (be3a5e06b9a1, e10899b2a0); Linux 7.0, the CI runners' kernel, has none
   of them and refuses the options with `ENOPROTOOPT`, nor does it keep apart
-  stream data that different threads wrote. The differential tests compare them only
-  on the latest kernel's job (`unix-thread-pidfds`), not on 7.0, and unit
-  tests check them.
+  stream data that different threads wrote. The differential tests compare
+  them only on the latest kernel's job (`unix-thread-pidfds`), not on 7.0,
+  and unit tests check them.
 - **The out-of-band byte of a blocking AF_UNIX stream send**: once a
   `MSG_OOB` send's data has gone, Linux's `queue_oob` waits for room in the
   send buffer before it takes the last byte. Here the byte does not wait:

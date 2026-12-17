@@ -2804,11 +2804,12 @@ fn deliver(
     (header.control_len - room.1, cut)
 }
 /// Writes the `SCM_PIDFD` or `SCM_PIDFD_THREAD` message (`kind`) of a
-/// message whose sender's pidfd is `pidfd`, as Linux's `scm_pidfd_recv`:
-/// none for a message that carried no
-/// sender (one sent while neither end passed credentials). Only when the
-/// whole message fits is the close-on-exec pidfd installed; else nothing is,
-/// and the message is lost (`MSG_CTRUNC`). One that cannot be installed
+/// message whose sender's pidfd is `pidfd`, as Linux's `scm_pidfd_recv`.
+/// What is left of the control buffer is looked at first: with no room for
+/// the whole message, nothing is installed and the message is lost
+/// (`MSG_CTRUNC`), even for a message that carried no sender (one sent
+/// while neither end passed credentials), which otherwise has none. The
+/// close-on-exec pidfd is installed only then; one that cannot be installed
 /// carries its error, negative, in place of a number. Returns whether it was
 /// lost.
 fn put_pidfd(
@@ -2817,12 +2818,12 @@ fn put_pidfd(
     kind: u32,
     pidfd: Option<Arc<crate::processes::PidFd>>,
 ) -> bool {
-    let Some(pidfd) = pidfd else {
-        return false;
-    };
     if room.1 < (CMSG_HEADER + 4) as u64 {
         return true;
     }
+    let Some(pidfd) = pidfd else {
+        return false;
+    };
     let number = match c.files.install(pidfd, true, c.group.nofile()) {
         Ok(fd) => fd as i32,
         Err(e) => -e.0,
@@ -3196,8 +3197,9 @@ pub(crate) fn buffer_size(value: i32, forced: bool, least: i32) -> i32 {
 /// `SO_PEERPIDFD_THREAD`), is ENOPROTOOPT. `SO_PASSCRED` makes messages
 /// carry credentials ([`Ucred`]), `SO_PASSPIDFD` them and a pidfd of their
 /// sender ([`put_pidfd`]), `SO_PASSPIDFD_THREAD` them and a pidfd of the
-/// thread that sent them (Linux master since be3a5e06b9a1), `SO_PASSSEC` their sender's security context, which
-/// there is none of ([`deliver`]), `SO_PASSRIGHTS` 0 refuses descriptors
+/// thread that sent them (Linux master since be3a5e06b9a1), `SO_PASSSEC`
+/// their sender's security context, which there is none of ([`deliver`]),
+/// `SO_PASSRIGHTS` 0 refuses descriptors
 /// (`EPERM` for a send that passes some), `SO_TIMESTAMP` and its kin, and
 /// `SO_TIMESTAMPING`, timestamps ([`Timestamps`]), `SO_RCVLOWAT` sets what a
 /// stream read waits for ([`receive_with`]; 0 is 1, and a negative value

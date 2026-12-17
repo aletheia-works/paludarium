@@ -2239,9 +2239,14 @@ still follow 7.0 and are moving to master
   route's hop by a random hash of its own, and its answers by one of
   theirs, as Linux master does (`ip6_ecmp_set_mp_hash`), where 7.0 takes
   the hash of their addresses and protocol; unit tests check it, as the
-  differential tests run on 7.0. Linux master also takes another hop as a segment
-  sent again after a timeout draws a new hash (`sk_rethink_txhash`), but here a connection's path is settled as it
-  opens, so a hop whose answers do not come back fails it. A socket sets
+  differential tests run on 7.0. A SYN sent again after a timeout draws
+  a new hash and looks its route up anew, as Linux master's does
+  (`__sk_rethink_txhash_reset_dst`), so that a connection whose first hop
+  does not answer may open through another; unit tests check that too.
+  An open connection keeps its path, where Linux master's segment sent
+  again after a timeout may take another hop too, and duplicate data that
+  comes with a new flow label draws a new hash
+  (`tcp_rcv_spurious_retrans`). A socket sets
   no flow label of its own (`IPV6_FLOWINFO_SEND` and
   `IPV6_FLOWLABEL_MGR` are `ENOPROTOOPT`). A connection with no port of
   its own yet hashes a random source port, as on Linux

@@ -4546,7 +4546,9 @@ kernel.
     `RTM_GETROUTE` asks for too; a socket's packets hash as it is bound,
     `::` unbound, with no flow label, but under policy 0 a TCP
     connection's by its socket's random hash, and its listener's answers by
-    their request's, as on Linux master (`ip6_ecmp_set_mp_hash`); a reset
+    their request's, as on Linux master (`ip6_ecmp_set_mp_hash`), and a SYN
+    sent again after a timeout draws a new one and looks the route up anew
+    (`__sk_rethink_txhash_reset_dst`); a reset
     from a port nobody listens on has none and hashes as its flow. One unbound takes the source of
     the hop that gives (`ip6_dst_lookup_tail`). ICMPv6's port unreachable is
     looked up with the datagram it tells of (`icmp6_send`), hashed as IPv4's

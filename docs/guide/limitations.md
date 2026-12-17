@@ -2243,8 +2243,10 @@ still follow 7.0 and are moving to master
   a new hash and looks its route up anew, as Linux master's does
   (`__sk_rethink_txhash_reset_dst`), so that a connection whose first hop
   does not answer may open through another; unit tests check that too.
-  An open connection keeps its path, where Linux master's segment sent
-  again after a timeout may take another hop too, and duplicate data that
+  A SYN that a listener's full queue dropped is sent again by the hop
+  that reached it, and an open connection keeps its path, where Linux
+  master's SYN or segment sent again after a timeout may take another
+  hop in either case, and duplicate data that
   comes with a new flow label draws a new hash
   (`tcp_rcv_spurious_retrans`). A socket sets
   no flow label of its own (`IPV6_FLOWINFO_SEND` and

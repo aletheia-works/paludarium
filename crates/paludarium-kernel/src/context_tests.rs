@@ -185,6 +185,15 @@ impl Env {
         self.call(FSCONFIG, [fd as u64, cmd, key, value, aux as u64, 0])
     }
 
+    /// A context of a new `kind` file system whose superblock is made.
+    fn made(&mut self, kind: &str) -> i64 {
+        let kind = self.put(kind);
+        let fd = self.call(FSOPEN, [kind, 0, 0, 0, 0, 0]);
+        assert!(fd >= 0, "{fd}");
+        assert_eq!(self.fsconfig(fd, 6, None, None), 0);
+        fd
+    }
+
     fn fsmount(&mut self, fd: i64, flags: u64, attrs: u64) -> i64 {
         self.call(FSMOUNT, [fd as u64, flags, attrs, 0, 0, 0])
     }
@@ -539,4 +548,41 @@ fn file_system_contexts_as_linux() {
     let got: Vec<&str> = e.out.lines().collect();
     let want: Vec<&str> = EXPECTED.lines().collect();
     assert_eq!(got, want);
+}
+
+/// `FSMOUNT_NAMESPACE`, new in Linux master: the new mount is the root of a
+/// new mount namespace, whose descriptor it gives, and the context goes on
+/// with its superblock. A proc file system as the root is not supported,
+/// which leaves the context to mount it otherwise.
+#[test]
+fn fsmount_gives_a_namespace_of_the_new_mount() {
+    const SETNS: u64 = 308;
+    const CLONE_NEWNS: u64 = 0x2_0000;
+    const NAMESPACE: u64 = 2;
+    let mut e = Env::new();
+    let context = e.made("tmpfs");
+    let before = e.whole("/proc/self/mountinfo");
+    let ns = e.fsmount(context, NAMESPACE | 1, 0x10 | 0x02);
+    assert!(ns >= 0, "{ns}");
+    assert_eq!(e.call(FCNTL, [ns as u64, F_GETFD, 0, 0, 0, 0]), 1);
+    assert_eq!(e.fsmount(context, NAMESPACE, 0), -16);
+    assert_eq!(e.whole("/proc/self/mountinfo"), before);
+
+    let proc = e.made("proc");
+    assert_eq!(e.fsmount(proc, NAMESPACE, 0), -95);
+    assert!(e.fsmount(proc, 0, 0) >= 0);
+
+    // The caller is in another namespace than the mount now.
+    assert_eq!(e.fsconfig(context, 0, Some("ro"), None), 0);
+    assert_eq!(e.fsconfig(context, 7, None, None), 0);
+
+    assert_eq!(e.call(SETNS, [ns as u64, CLONE_NEWNS, 0, 0, 0, 0]), 0);
+    let inside = e.whole("/proc/self/mountinfo");
+    let root: Vec<&str> = inside.lines().collect();
+    assert_eq!(root.len(), 1, "{inside}");
+    assert!(
+        root[0].contains(" / / rw,nosuid,noatime - tmpfs none ro"),
+        "{inside}"
+    );
+    assert_eq!(e.write_file("/new", "x"), 2);
 }

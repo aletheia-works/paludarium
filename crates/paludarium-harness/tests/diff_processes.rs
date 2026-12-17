@@ -708,6 +708,9 @@ mod linux {
         fanotify_superblock_marks => ("fanotify-superblock-marks", "fanotify", root),
         // Its groups and marks need CAP_SYS_ADMIN.
         fanotify_unprivileged => ("fanotify-unprivileged", "fanotify", root),
+        // Mounts in a mount namespace of its own, which needs CAP_SYS_ADMIN.
+        // Only master has fsmount's FSMOUNT_NAMESPACE (0209e31659d6).
+        fsmount_namespace => ("fsmount-namespace", "fsmount-namespace", root, latest),
         hw_probe_fxrstor => ("hw-probe-fxrstor", "single-step"),
         hw_probe_fxsave => ("hw-probe-fxsave", "single-step"),
         hw_probe_maskmovdqu => ("hw-probe-maskmovdqu", "single-step"),

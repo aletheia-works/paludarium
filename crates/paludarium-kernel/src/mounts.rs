@@ -433,27 +433,8 @@ fn open_tree(c: &mut Context<'_>, dfd: u64, ptr: u64, flags: u64) -> Result<u64,
     let cloexec = flags & O_CLOEXEC;
     if flags & OPEN_TREE_NAMESPACE != 0 {
         let found = found.ok_or(Errno::EOPNOTSUPP)?;
-        let owner = Arc::clone(&c.process.credentials.user.0);
-        let foreign = !std::ptr::eq(namespaces.mnt.owner(), &*owner);
-        let mut counted = None;
-        let table = c.files.namespaced().new_namespace(
-            &found,
-            follow,
-            (flags & AT_RECURSIVE != 0, foreign),
-            || {
-                let maker = c.process.credentials.euid;
-                counted = Some(namespaces.ledger.count(Kind::Mnt, &owner, maker)?);
-                Ok(())
-            },
-        )?;
-        let counted = counted.ok_or(Errno::EINVAL)?;
-        let namespace = namespaces.new_mount(&owner, counted, Arc::clone(&table));
-        crate::files::mounts_to_fanotify(&table, &c.files.caches, namespace.inode);
-        let file = crate::namespaces::NamespaceFile::new(namespace, 0);
-        return c
-            .files
-            .install(Arc::new(file), cloexec != 0, c.group.nofile())
-            .map(u64::from);
+        let recurse = flags & AT_RECURSIVE != 0;
+        return namespace_from(c, (&found, follow), recurse, cloexec != 0).map(|(fd, _)| fd);
     }
     if flags & OPEN_TREE_CLONE == 0 {
         // The file itself, as an `O_PATH` open of it.
@@ -493,6 +474,39 @@ fn open_tree(c: &mut Context<'_>, dfd: u64, ptr: u64, flags: u64) -> Result<u64,
         c.files.keep_mount(fd as u32, pin);
     }
     Ok(fd)
+}
+
+/// A descriptor, closed on `execve` with `cloexec`, of a new mount namespace
+/// that the caller's user namespace owns and that counts for the caller
+/// there (`ENOSPC` at the limit), which `setns` enters; and the ID of the
+/// mount at its root, a copy of the one at the resolved `source` (its last
+/// link followed if the flag with it says so), with `recurse` of those below
+/// too ([`paludarium_vfs::NamespacedFs::new_namespace`]).
+fn namespace_from(
+    c: &mut Context<'_>,
+    (source, follow): (&[u8], bool),
+    recurse: bool,
+    cloexec: bool,
+) -> Result<(u64, u64), Errno> {
+    let namespaces = c.group.namespaces(c.tid);
+    let owner = Arc::clone(&c.process.credentials.user.0);
+    let foreign = !std::ptr::eq(namespaces.mnt.owner(), &*owner);
+    let mut counted = None;
+    let table = c
+        .files
+        .namespaced()
+        .new_namespace(source, follow, (recurse, foreign), || {
+            let maker = c.process.credentials.euid;
+            counted = Some(namespaces.ledger.count(Kind::Mnt, &owner, maker)?);
+            Ok(())
+        })?;
+    let counted = counted.ok_or(Errno::EINVAL)?;
+    let root = table.root_mount().ok_or(Errno::EINVAL)?;
+    let namespace = namespaces.new_mount(&owner, counted, Arc::clone(&table));
+    crate::files::mounts_to_fanotify(&table, &c.files.caches, namespace.inode);
+    let file = crate::namespaces::NamespaceFile::new(namespace, 0);
+    let fd = c.files.install(Arc::new(file), cloexec, c.group.nofile())?;
+    Ok((u64::from(fd), root))
 }
 
 /// Counts a detached mount tree the caller makes, which Linux keeps in a

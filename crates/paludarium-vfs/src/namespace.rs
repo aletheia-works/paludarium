@@ -867,6 +867,13 @@ impl MountTable {
             numbers,
         })
     }
+    /// The ID of the mount at the namespace's root, the lowest one its lists
+    /// show.
+    #[must_use]
+    pub fn root_mount(&self) -> Option<u64> {
+        let entries = self.snapshot();
+        entries.iter().find(|e| !e.hidden).map(Entry::id)
+    }
     /// `table`, which the changes of a peer group now reach.
     fn registered(table: Self) -> Arc<Self> {
         let table = Arc::new(table);
@@ -1775,12 +1782,23 @@ impl NamespacedFs {
         Ok(self.target_entry(&entries, e, e.point == loc.path))
     }
     /// What [`Self::target`] finds of the mount numbered `id`, at its root,
-    /// while this table has it.
+    /// while any namespace's table has it.
     #[must_use]
     pub fn target_of(&self, id: u64) -> Option<Target> {
-        let entries = self.table.snapshot();
-        let e = entries.iter().find(|e| e.id() == id && !e.hidden)?;
+        let table = self.holder(id)?;
+        let entries = table.snapshot();
+        let e = Self::by_id(&entries, id).filter(|e| !e.hidden)?;
         Some(self.target_entry(&entries, e, true))
+    }
+    /// The table that has mount `id`, whichever namespace's it is.
+    fn holder(&self, id: u64) -> Option<Arc<MountTable>> {
+        let has = |t: &MountTable| Self::by_id(&t.snapshot(), id).is_some();
+        if has(&self.table) {
+            return Some(Arc::clone(&self.table));
+        }
+        let tables = self.table.numbers.tables();
+        let found = tables.into_iter().find(|t| has(t.table()))?;
+        Some(found.shared())
     }
     /// Where the file at the resolved `path` is in its file system: its
     /// last name is not followed, nor a mount on it entered, and it may be
@@ -3149,9 +3167,9 @@ impl NamespacedFs {
         })
     }
     /// `reconfigure_super` of mount `id`'s superblock, then its flags
-    /// (`do_remount`): to make the superblock read-only, no file may be
-    /// open for writing on any of its mounts (`sb_prepare_remount_readonly`,
-    /// `EBUSY`); then `configure` checks and makes a tmpfs's new settings
+    /// (`do_remount`), in whichever namespace it is: to make the superblock
+    /// read-only, no file may be open for writing on any of its mounts
+    /// (`sb_prepare_remount_readonly`, `EBUSY`); then `configure` checks and makes a tmpfs's new settings
     /// from the old ones (none for the lower file system's) and the blocks
     /// and inodes its files use.
     pub fn reconfigure(
@@ -3161,7 +3179,8 @@ impl NamespacedFs {
         flags: u32,
         configure: &mut dyn FnMut(InUse<'_>) -> Result<Option<Settings>, Errno>,
     ) -> Result<(), Errno> {
-        self.table.update(|entries| {
+        let table = self.holder(id).ok_or(Errno::EINVAL)?;
+        table.update(|entries| {
             let e = entries
                 .iter_mut()
                 .find(|e| e.id() == id)

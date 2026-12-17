@@ -119,7 +119,7 @@ impl Procfs {
     /// in a mount namespace the first user namespace does not own, the
     /// locks of a proc file system already wholly there, which the new one
     /// takes (`EPERM` for none); none else.
-    fn revealing(c: &Context<'_>, mount_flags: u32) -> Result<u32, Errno> {
+    pub(super) fn revealing(c: &Context<'_>, mount_flags: u32) -> Result<u32, Errno> {
         let namespaces = c.group.namespaces(c.tid);
         if std::ptr::eq(namespaces.mnt.owner(), &**crate::users::first()) {
             return Ok(0);

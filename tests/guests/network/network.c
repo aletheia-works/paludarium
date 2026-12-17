@@ -763,12 +763,17 @@ static void loss_stamps(int l, int port) {
     int on = 1, result;
     setsockopt(l, SOL_SOCKET, SO_TIMESTAMPNS, &on, sizeof on);
     for (int tries = 0; tries < 1000; tries++) {
-        int c = fresh_client(port, &result), s = accept(l, NULL, NULL);
+        int c = fresh_client(port, &result);
+        if (result) {
+            printf("receive timestamps: connect=%d\n", result);
+            return;
+        }
+        int s = accept(l, NULL, NULL);
         setsockopt(s, SOL_SOCKET, SO_TIMESTAMPNS, &on, sizeof on);
         char byte, control[64];
         struct iovec iov = {&byte, 1};
         struct msghdr m = {.msg_iov = &iov, .msg_iovlen = 1, .msg_control = control, .msg_controllen = sizeof control};
-        send(c, "x", 1, 0);
+        if (send(c, "x", 1, 0) != 1) printf("receive timestamps: send errno=%d\n", errno);
         struct pollfd p = {s, POLLIN, 0};
         poll(&p, 1, LOSS_WATCHDOG);
         int n = recvmsg(s, &m, MSG_DONTWAIT);
@@ -781,8 +786,11 @@ static void loss_stamps(int l, int port) {
 }
 static void lost(int l, int port) {
     int result, on = 1;
-    loss_stamps(l, port);
     signal(SIGALRM, loss_stuck);
+    snprintf(loss_where, sizeof loss_where, " receive timestamps stuck\n");
+    alarm(2 * LOSS_WATCHDOG / 1000);
+    loss_stamps(l, port);
+    alarm(0);
     for (int step = 0; step < 11; step++) {
         /* Tries again only while the watchdog allows: a step that misses
            each time gives up, with what it saw the last time. */

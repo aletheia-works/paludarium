@@ -146,10 +146,10 @@
 //! opener's own user namespace may have (`max_user_namespaces` and its
 //! like), and how many inotify instances and watches and fanotify groups
 //! and marks ([`crate::namespace_counts`]), which in the first user
-//! namespace are those of `/proc/sys/fs`, as `kernel/ucount.c` has them: unsigned
-//! longs from 0 to `INT_MAX` (`proc_doulongvec_minmax`), root's of mode
-//! 0644, which whoever has `CAP_SYS_RESOURCE` in that user namespace may
-//! open to write and nobody else, root neither.
+//! namespace are those of `/proc/sys/fs`. As `kernel/ucount.c` has them,
+//! they are unsigned longs from 0 to `INT_MAX` (`proc_doulongvec_minmax`),
+//! root's of mode 0644, which whoever has `CAP_SYS_RESOURCE` in that user
+//! namespace may open to write and nobody else, root neither.
 //!
 //! Each file of `/proc/sys/fs/mqueue` is the opener's IPC namespace's
 //! ([`crate::mqueue::Limits`]), so a new namespace shows Linux's defaults again. A read gives the value

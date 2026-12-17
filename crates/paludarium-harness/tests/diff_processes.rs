@@ -840,8 +840,6 @@ mod linux {
         // Makes user namespaces, which Ubuntu leaves without capabilities for
         // a user that is not root.
         namespace_limits => ("namespace-limits", "namespace-limits", root),
-        // Makes user namespaces, as namespace_limits.
-        notify_limits => ("notify-limits", "notify-limits", root),
         // Makes network namespaces, and its checks depend on CAP_SYS_ADMIN.
         net_dev_counters => ("net-dev-counters", "net-dev-counters", root),
         // Makes network namespaces, and its checks depend on CAP_SYS_ADMIN.
@@ -872,6 +870,8 @@ mod linux {
         netlink_write_credentials => ("netlink-write-credentials", "netlink-options", root),
         no_child => ("no-child", "process"),
         no_new_privs => ("no-new-privs", "no-new-privs"),
+        // Makes user namespaces, as namespace_limits.
+        notify_limits => ("notify-limits", "notify-limits", root),
         // Its events of the kernel and of CPUs need CAP_PERFMON.
         perf_calls => ("perf-calls", "perf", root),
         // Its events of the kernel and of CPUs need CAP_PERFMON.

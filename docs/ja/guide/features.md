@@ -5903,7 +5903,10 @@ master の動作を確かめており、本物のカーネルとは比べてい�
   root が開いたときと同じく、そのプロセスの別の記述として開きます（pidfs は
   自分の `open` を持ちません）。
   アクセスは開いたときのもので、`O_NONBLOCK` も自分で持ち、プロセスが回収された後でも
-  開けます。Linux は先に inode のモード（root の 0600、pidfd は 0700）を確かめるので、
+  開けます。`O_PATH` で開くとパスだけのディスクリプタになり、pidfd を取る呼び出し
+  （`pidfd_send_signal`、`waitid` の `P_PIDFD`、`pidfd_getfd`、`process_madvise`、
+  `process_mrelease`、`setns`、`ioctl`）はそれを `EBADF` で断り、その fdinfo は
+  プロセスを示しません。Linux は先に inode のモード（root の 0600、pidfd は 0700）を確かめるので、
   ほかのユーザーは `EACCES` になりますが、paludarium は root と同じように開きます。
   Linux 以外のホストからマウントしたディレクトリの消されたファイルは、Linux なら
   開けますが、ここでは `ENXIO` です。

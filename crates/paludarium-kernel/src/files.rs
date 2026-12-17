@@ -11309,7 +11309,11 @@ fn reopen_descriptor(
         // A pipe or a standard stream: a description of its own, which
         // checks the access it is opened with.
         0o010000 if d.path.is_empty() => Ok((d.file.reopen(flags)?, Vec::new())),
-        // A pidfd: another description of the same process.
+        // A pidfd: another description of the same process, or with
+        // `O_PATH` a descriptor of its path alone.
+        _ if d.path.is_empty() && is_pidfd && flags & O_PATH != 0 => {
+            Ok((PathOnly::of(Arc::clone(&d.file), flags), Vec::new()))
+        }
         _ if d.path.is_empty() && is_pidfd => Ok((d.file.reopen(flags)?, Vec::new())),
         // A queue `mq_open` gave: its inode, opened again.
         _ if crate::mqueue::is_queue(&*d.file) => {
@@ -13426,7 +13430,7 @@ fn fdinfo(c: &Context<'_>, h: &Holder, d: &Descriptor, descriptors: &[Descriptor
         out.extend(instance.fdinfo());
     } else if let Some(group) = crate::fanotify::of(&d.file) {
         out.extend(group.fdinfo());
-    } else if let Some(pidfd) = any.and_then(|a| a.downcast_ref::<crate::processes::PidFd>()) {
+    } else if let Some(pidfd) = crate::processes::pidfd_of(&*d.file) {
         out.extend(pidfd.fdinfo());
     } else if let Some(uffd) = crate::userfaultfd::of(&d.file) {
         out.extend(crate::userfaultfd::fdinfo(uffd));

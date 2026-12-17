@@ -7025,7 +7025,10 @@ kernel.
   pipe and a pidfd. A pidfd opens as another description of its process,
   as root opens it (pidfs has no `open` of its own): with the access it is
   opened with and `O_NONBLOCK` of its own, even after the process is
-  reaped. Linux checks the inode's mode first, root's 0600 (0700 for a
+  reaped. With `O_PATH` it is a descriptor of its path alone, which the
+  calls that take a pidfd (`pidfd_send_signal`, `waitid`'s `P_PIDFD`,
+  `pidfd_getfd`, `process_madvise`, `process_mrelease`, `setns`, `ioctl`)
+  refuse with `EBADF`, and whose fdinfo shows no process. Linux checks the inode's mode first, root's 0600 (0700 for a
   pidfd), so another user gets `EACCES`; paludarium opens it as for root.
   A removed file of a directory mounted from a host other than Linux,
   which Linux can open, gives `ENXIO` here.

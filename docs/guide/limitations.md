@@ -1581,10 +1581,6 @@ still follow 7.0 and are moving to master
     `/top/d`) searches the directories above the descriptor's for both, so
     the first may be `EACCES` where Linux searches from the descriptor's
     directory alone; the second is searched from the root, as on Linux.
-  - A pidfd's link in `/proc/self/fd` opened with `O_PATH` gives a pidfd
-    like any other, which the pidfd calls (`pidfd_send_signal`, `waitid`'s
-    `P_PIDFD` and the like) take, where Linux gives a descriptor of the
-    path alone, which they refuse (`EBADF`).
   - A fault of a `memfd_secret` page takes the faulting process's
     `RLIMIT_MEMLOCK` as of its last system call (its creator's before
     one), and the pages count only `memfd_secret` files and `io_uring`'s

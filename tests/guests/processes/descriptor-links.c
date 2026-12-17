@@ -7,12 +7,14 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <grp.h>
+#include <sched.h>
 #include <signal.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/inotify.h>
+#include <sys/ioctl.h>
 #include <sys/mman.h>
 #include <sys/prctl.h>
 #include <sys/socket.h>
@@ -20,6 +22,7 @@
 #include <sys/statfs.h>
 #include <sys/syscall.h>
 #include <sys/time.h>
+#include <sys/uio.h>
 #include <sys/wait.h>
 #include <sys/xattr.h>
 #include <unistd.h>
@@ -390,6 +393,66 @@ static void below(void) {
     rmdir(top);
 }
 
+// A pidfd's link opened with O_PATH is a descriptor of its path alone,
+// which none of the calls that take a pidfd takes (`fdget`'s EBADF), and
+// whose fdinfo shows no process; one opened to read is a pidfd again.
+static void pidfd_path(void) {
+    pid_t child = fork();
+    if (child == 0) {
+        pause();
+        _exit(0);
+    }
+    int pidfd = syscall(SYS_pidfd_open, child, 0);
+    need(pidfd, "pidfd_open");
+    char p[64];
+    snprintf(p, sizeof p, "/proc/self/fd/%d", pidfd);
+    int fds[2] = {open(p, O_PATH), open(p, O_RDONLY)};
+    static const char *const how[2] = {"O_PATH", "O_RDONLY"};
+    for (int i = 0; i < 2; i++) {
+        int fd = fds[i];
+        printf("pidfd %s: open %s", how[i], fd < 0 ? strerror(errno) : "ok");
+        if (fd < 0) {
+            printf("\n");
+            continue;
+        }
+        struct stat a, b;
+        printf(" path=%d", (fcntl(fd, F_GETFL) & O_PATH) != 0);
+        printf(" same=%d", fstat(fd, &a) == 0 && fstat(pidfd, &b) == 0 && a.st_ino == b.st_ino);
+        long r = syscall(SYS_pidfd_send_signal, fd, 0, 0, 0);
+        printf(" send_signal=%ld", r < 0 ? -errno : r);
+        siginfo_t info;
+        r = syscall(SYS_waitid, P_PIDFD, fd, &info, WEXITED | WNOHANG, 0);
+        printf(" waitid=%ld", r < 0 ? -errno : r);
+        r = syscall(SYS_pidfd_getfd, fd, 0, 0);
+        printf(" getfd=%ld", r < 0 ? -errno : 0L);
+        if (r >= 0)
+            close(r);
+        static char page[4096];
+        struct iovec iov = {page, sizeof page};
+        r = syscall(SYS_process_madvise, fd, &iov, 1, MADV_COLD, 0);
+        printf(" madvise=%ld", r < 0 ? -errno : 0L);
+        r = syscall(SYS_process_mrelease, fd, 0);
+        printf(" mrelease=%ld", r < 0 ? -errno : r);
+        r = setns(fd, CLONE_NEWUTS);
+        printf(" setns=%ld", r < 0 ? -errno : r);
+        r = ioctl(fd, _IO(0xFF, 10)); // PIDFD_GET_UTS_NAMESPACE
+        printf(" ioctl=%ld", r < 0 ? -errno : 0L);
+        if (r >= 0)
+            close(r);
+        char info_path[64], text[512] = {0};
+        snprintf(info_path, sizeof info_path, "/proc/self/fdinfo/%d", fd);
+        int in = open(info_path, O_RDONLY);
+        need(in, "open fdinfo");
+        need(read(in, text, sizeof text - 1), "read fdinfo");
+        close(in);
+        printf(" fdinfo Pid=%d\n", strstr(text, "\nPid:") != NULL);
+        close(fd);
+    }
+    kill(child, SIGKILL);
+    need(waitpid(child, 0, 0), "waitpid");
+    close(pidfd);
+}
+
 int main(void) {
     umask(0);
     printf("== as root\n");
@@ -411,5 +474,6 @@ int main(void) {
     need(waitpid(child, &status, 0), "waitpid");
     printf("ended %d\n", status);
     below();
+    pidfd_path();
     return 0;
 }

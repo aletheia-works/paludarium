@@ -2324,7 +2324,20 @@ fn proc_fd_links_open_again_or_refuse() {
     let link = format!("/proc/self/fd/{pidfd}\0");
     f.mem.write(GuestAddr(path), link.as_bytes()).unwrap();
     assert_eq!(f.ret(2, &[path, 0o200000]), errno(Errno::ENOTDIR));
-    assert_eq!(f.ret(3, &[pidfd]), 0);
+    // With `O_PATH` it is no pidfd to the calls that take one; opened to
+    // read, it is one again.
+    let held = f.ret(2, &[path, 0o10000000]);
+    assert!(held < 1 << 32, "{held:#x}");
+    assert_eq!(f.ret(424, &[held, 0, 0, 0]), errno(Errno::EBADF)); // pidfd_send_signal
+    assert_eq!(f.ret(438, &[held, 0, 0]), errno(Errno::EBADF)); // pidfd_getfd
+    assert_eq!(f.ret(448, &[held, 0]), errno(Errno::EBADF)); // process_mrelease
+    assert_eq!(f.ret(308, &[held, 0x0400_0000]), errno(Errno::EBADF)); // setns
+    let reopened = f.ret(2, &[path, 0]);
+    assert!(reopened < 1 << 32, "{reopened:#x}");
+    assert_eq!(f.ret(424, &[reopened, 0, 0, 0]), 0);
+    for fd in [held, reopened, pidfd] {
+        assert_eq!(f.ret(3, &[fd]), 0);
+    }
     // A symbolic link's own descriptor: not followed again (ELOOP), and no
     // directory first (ENOTDIR).
     f.mem.write(GuestAddr(buf + 128), b"/tmp/to-x\0").unwrap();

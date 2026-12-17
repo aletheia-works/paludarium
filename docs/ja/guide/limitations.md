@@ -607,11 +607,12 @@ paludarium は、まだ若いプロジェクトです。次のことは、今は
   `SO_PASSPIDFD_THREAD` と `SO_PEERPIDFD_THREAD` は `EOPNOTSUPP` で断ります（be3a5e06b9a1、
   e10899b2a0）。どちらもない 7.0 は `ENOPROTOOPT` を返します。これらは Linux master に従うので、
   ユニットテストで確かめています。差分テストが比べるのは、長さが 4 以上の `SO_PEERPIDFD` だけです。
-- **AF_UNIX のデータグラムとパケットのソケットでの `SO_INQ` の長さ**：Linux master
+- **AF_UNIX のリスナーと、データグラムとパケットのソケットでの `SO_INQ`**：Linux master
   （de1c489b57c1）はソケットの種類より先に長さを見るので、4 バイト以外は `EINVAL` です。
-  CI のランナーのカーネルの Linux 7.0 は、そこでは先に `ENOPROTOOPT` で断ります。差分テストは、
-  これを 7.0 では比べず、最新のカーネルのジョブ（`unix-inq-master`）でだけ比べます。
-  ユニットテストでも確かめています。
+  CI のランナーのカーネルの Linux 7.0 は、そこでは先に `ENOPROTOOPT` で断ります。リスナーが
+  受け付けたソケットは、Linux master と同じくリスナーの `SO_INQ` を引き継ぎます（0359338fd8cf）。
+  7.0 では引き継がず、オフのままです。差分テストは、どちらも 7.0 では比べず、最新のカーネルの
+  ジョブ（`unix-inq-master`）でだけ比べます。ユニットテストでも確かめています。
 - **AF_UNIX のソケットの `SO_RIGHTS_NOTRUNC`**：Linux master に従います（fd8756fa1487、
   de1c489b57c1）。CI のランナーのカーネルの Linux 7.0 は `ENOPROTOOPT` で断ります。
   差分テストは、これを 7.0 では比べず、最新のカーネルのジョブ（`unix-rights-notrunc`）で

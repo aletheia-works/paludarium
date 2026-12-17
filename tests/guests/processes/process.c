@@ -24526,8 +24526,7 @@ static void uiq_receive(const char *label, int fd, size_t len, size_t room, int 
    int of exactly 4 bytes, 0 or 1, and does not give back. On, a stream's
    recvmsg that reads or finds the end ends its control messages with
    SCM_INQ, the bytes left to read, out-of-band byte included; a read of
-   that byte tells nothing. A socket a listener accepts takes the
-   listener's SO_INQ as it was when the client connected. */
+   that byte tells nothing. */
 static int unix_inq_case(void) {
     int pair[2], dgram = socket(AF_UNIX, SOCK_DGRAM, 0), seq = socket(AF_UNIX, SOCK_SEQPACKET, 0);
     if (socketpair(AF_UNIX, SOCK_STREAM, 0, pair) || dgram < 0 || seq < 0) return 190;
@@ -24556,6 +24555,22 @@ static int unix_inq_case(void) {
     uiq_receive("end", pair[1], 8, 64, 0);
     printf("off=%ld\n", uiq_set(pair[1], 0, 4));
     uiq_receive("end-off", pair[1], 8, 64, 0);
+    int open[] = {pair[0], pair[1], dgram, seq};
+    for (int i = 0; i < 4; i++) close(open[i]);
+    fflush(stdout);
+    return 0;
+}
+/* unix-inq-master: Linux master looks at SO_INQ's length on every AF_UNIX
+   socket before its kind, so a datagram or packet socket refuses 8 bytes
+   with EINVAL, where 7.0 says ENOPROTOOPT (de1c489b57c1). And a socket a
+   listener accepts takes the listener's SO_INQ as it was when the client
+   connected (0359338fd8cf), where 7.0 leaves it off. */
+static int unix_inq_master_case(void) {
+    int dgram = socket(AF_UNIX, SOCK_DGRAM, 0), seq = socket(AF_UNIX, SOCK_SEQPACKET, 0);
+    if (dgram < 0 || seq < 0) return 190;
+    long r[2] = {uiq_set(dgram, 1, 8), 0};
+    r[1] = uiq_set(seq, 1, 8);
+    printf("dgram=%ld seqpacket=%ld\n", r[0], r[1]);
     /* A listener's SO_INQ, set before one client connects and cleared
        before another. */
     struct sockaddr_un addr = {.sun_family = AF_UNIX};
@@ -24567,29 +24582,15 @@ static int unix_inq_case(void) {
         listen(listener, 2) || uiq_set(listener, 1, 4) ||
         connect(first, (struct sockaddr *)&addr, alen) || uiq_set(listener, 0, 4) ||
         connect(second, (struct sockaddr *)&addr, alen))
-        return 193;
+        return 191;
     int accepted[2] = {accept(listener, NULL, NULL), -1};
     accepted[1] = accept(listener, NULL, NULL);
     if (accepted[0] < 0 || accepted[1] < 0 || write(first, "pq", 2) != 2 || write(second, "pq", 2) != 2)
-        return 194;
+        return 192;
     uiq_receive("accepted-on", accepted[0], 1, 64, 0);
     uiq_receive("accepted-off", accepted[1], 1, 64, 0);
-    int open[] = {pair[0], pair[1], dgram, seq, listener, first, second, accepted[0], accepted[1]};
-    for (int i = 0; i < 9; i++) close(open[i]);
-    fflush(stdout);
-    return 0;
-}
-/* unix-inq-master: Linux master looks at SO_INQ's length on every AF_UNIX
-   socket before its kind, so a datagram or packet socket refuses 8 bytes
-   with EINVAL, where 7.0 says ENOPROTOOPT (de1c489b57c1). */
-static int unix_inq_master_case(void) {
-    int dgram = socket(AF_UNIX, SOCK_DGRAM, 0), seq = socket(AF_UNIX, SOCK_SEQPACKET, 0);
-    if (dgram < 0 || seq < 0) return 190;
-    long r[2] = {uiq_set(dgram, 1, 8), 0};
-    r[1] = uiq_set(seq, 1, 8);
-    printf("dgram=%ld seqpacket=%ld\n", r[0], r[1]);
-    close(dgram);
-    close(seq);
+    int open[] = {dgram, seq, listener, first, second, accepted[0], accepted[1]};
+    for (int i = 0; i < 7; i++) close(open[i]);
     fflush(stdout);
     return 0;
 }

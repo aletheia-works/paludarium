@@ -1563,7 +1563,8 @@ mod linux {
         processes_unix_inq => ("unix-inq", "process"),
         // Linux master looks at SO_INQ's length on every AF_UNIX socket
         // first, where 7.0 refuses it on a datagram or packet socket with
-        // ENOPROTOOPT.
+        // ENOPROTOOPT, and an accepted socket takes the listener's SO_INQ,
+        // which 7.0 leaves off.
         processes_unix_inq_master => ("unix-inq-master", "process", latest),
         // Makes namespaces, and its checks depend on CAP_SYS_ADMIN.
         processes_unix_interfaces => ("unix-interfaces", "process", root),

@@ -1413,6 +1413,65 @@ fn a_stream_with_so_inq_tells_what_is_left() {
     assert_eq!(receive(&mut f, 8, 64).1, 0);
 }
 #[test]
+fn an_accepted_stream_takes_the_listeners_so_inq() {
+    let mut f = Fixture::new();
+    let set = |f: &mut Fixture, fd: u64, value: i32| {
+        f.mem
+            .write(GuestAddr(DATA + 0x110), &value.to_le_bytes())
+            .unwrap();
+        f.ret(54, [fd, 1, 84, DATA + 0x110, 4, 0])
+    };
+    f.mem
+        .write(GuestAddr(DATA + 0x100), b"\x01\0\0inq")
+        .unwrap();
+    let unix = |f: &mut Fixture| f.ret(41, [1, 1, 0, 0, 0, 0]);
+    let listener = unix(&mut f);
+    assert_eq!(f.ret(49, [listener, DATA + 0x100, 6, 0, 0, 0]), 0);
+    assert_eq!(f.ret(50, [listener, 2, 0, 0, 0, 0]), 0);
+    // On while the first client connects, off for the second.
+    assert_eq!(set(&mut f, listener, 1), 0);
+    let first = unix(&mut f);
+    assert_eq!(f.ret(42, [first, DATA + 0x100, 6, 0, 0, 0]), 0);
+    assert_eq!(set(&mut f, listener, 0), 0);
+    let second = unix(&mut f);
+    assert_eq!(f.ret(42, [second, DATA + 0x100, 6, 0, 0, 0]), 0);
+    // The control bytes a recvmsg of the accepted `fd` uses, and the first
+    // message's type.
+    let receive = |f: &mut Fixture, fd: u64| {
+        let header = [0, 0, DATA + 0x280, 1, DATA + 0x300, 64, 0];
+        f.mem
+            .write(
+                GuestAddr(DATA + 0x200),
+                &header.map(u64::to_le_bytes).concat(),
+            )
+            .unwrap();
+        f.mem
+            .write(
+                GuestAddr(DATA + 0x280),
+                &[DATA + 0x2c0, 8].map(u64::to_le_bytes).concat(),
+            )
+            .unwrap();
+        assert_eq!(f.ret(47, [fd, DATA + 0x200, 0x40, 0, 0, 0]), 2);
+        let mut raw = [0; 8];
+        f.mem.read(GuestAddr(DATA + 0x228), &mut raw).unwrap();
+        let mut kind = [0; 4];
+        f.mem.read(GuestAddr(DATA + 0x30c), &mut kind).unwrap();
+        (u64::from_le_bytes(raw), u32::from_le_bytes(kind))
+    };
+    f.mem.write(GuestAddr(DATA), b"pq").unwrap();
+    for (client, used) in [(first, 24), (second, 0)] {
+        let server = f.ret(43, [listener, 0, 0, 0, 0, 0]);
+        assert!((server as i64) >= 0);
+        assert_eq!(f.ret(1, [client, DATA, 2, 0, 0, 0]), 2);
+        f.mem.write(GuestAddr(DATA + 0x300), &[0; 16]).unwrap();
+        let got = receive(&mut f, server);
+        assert_eq!(got.0, used);
+        if used != 0 {
+            assert_eq!(got.1, 84);
+        }
+    }
+}
+#[test]
 fn inet_sockets_need_a_network() {
     let mut f = Fixture::new();
     assert_eq!(f.ret(41, [2, 1, 0, 0, 0, 0]), Errno(97).to_syscall_return());

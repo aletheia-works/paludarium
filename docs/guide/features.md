@@ -2153,10 +2153,10 @@ kernel.
     ignores its failed unmap.
   - A child of `fork` keeps the seals; `exec` starts without any.
 
-- io_uring is Linux 7.0's, the kernel the differential tests run on, with
-  the changes of Linux master that the test runners' kernel has, such as a
-  NOP's `IOSQE_FIXED_FILE`; its operations, registrations and setup and
-  `io_uring_enter` flags are those it knows of. Its
+- io_uring is Linux master's where it differs from Linux 7.0, the kernel
+  the differential tests run on (the differences are in
+  [limitations](./limitations)); its operations, registrations and setup and
+  `io_uring_enter` flags are those 7.0 knows of. Its
   operations are `IORING_OP_NOP` and `_NOP128`,
   `IORING_OP_EPOLL_CTL` (which libuv batches its `epoll_ctl` calls with) and
   `_EPOLL_WAIT`, the file transfers `IORING_OP_READ`, `_READ_MULTISHOT`,

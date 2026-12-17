@@ -1875,9 +1875,9 @@ master の動作を確かめており、本物のカーネルとは比べてい�
     成功してマップされたまま残します。
   - `fork` の子は封印を受け継ぎ、`exec` のあとは何も封印されていません。
 
-- io_uring は、差分テストを走らせるカーネルである Linux 7.0 のもので、テストのランナーのカーネルに
-  ある Linux master の変更（NOP の `IOSQE_FIXED_FILE` など）も含みます。操作、登録、setup と
-  `io_uring_enter` のフラグは、それが知っているものです。操作は `IORING_OP_NOP` と `_NOP128`、`IORING_OP_EPOLL_CTL`（libuv が
+- io_uring は、差分テストを走らせるカーネルである Linux 7.0 と違うところでは Linux master の
+  ものです（違いは[制限](./limitations)にあります）。操作、登録、setup と `io_uring_enter` の
+  フラグは、7.0 が知っているものです。操作は `IORING_OP_NOP` と `_NOP128`、`IORING_OP_EPOLL_CTL`（libuv が
   `epoll_ctl` をまとめるのに使います）と `_EPOLL_WAIT`、ファイルの転送 `IORING_OP_READ`、`_READ_MULTISHOT`、`_WRITE`、
   `_READV`、`_WRITEV`、`_FSYNC`、`_READ_FIXED`、`_WRITE_FIXED`、`_READV_FIXED`、`_WRITEV_FIXED`、
   `IORING_OP_FILES_UPDATE`、

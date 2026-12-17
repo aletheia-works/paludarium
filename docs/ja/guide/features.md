@@ -5863,9 +5863,11 @@ master の動作を確かめており、本物のカーネルとは比べてい�
   `ENOENT`。プロセスの `/proc` ディレクトリのリンク、つまり `fd/<n>`、`exe`、`cwd`、
   `root` では、Linux の `proc_pid_readlink` と同じく、開いたプロセスのリンクが
   そのとき指す先を、読み手のルートから見たパスで読みます）、自分のリンクはそのリンクを指し、そこから読むことはできません（`EBADF`）。
-  自分のリンクをたどって開くと、そのリンクに着くので `ELOOP` です。ソケットは Linux と
-  同じく `ENXIO` です。eventfd、epoll、timerfd、signalfd、inotify のインスタンスも、Linux がその無名 inode を
-  `no_open` で開くので `ENXIO` です。pidfd は、root が開いたときと同じく、そのプロセスの
+  自分のリンクをたどって開くと、そのリンクに着くので `ELOOP` です（`O_DIRECTORY` なら
+  `ENOTDIR`）。ソケットは Linux と同じく `ENXIO` です。eventfd、epoll、timerfd、
+  signalfd、inotify のインスタンスも、Linux がその無名 inode を `no_open` で開くので
+  `ENXIO` です。何も開かない `O_PATH` なら、そのソケットや inode そのもののディスクリプタに
+  なり、`O_DIRECTORY` なら `ENOTDIR` です。pidfd は、root が開いたときと同じく、そのプロセスの
   別の記述として開きます（pidfs は自分の `open` を持ちません）。アクセスは開いたときの
   もので、`O_NONBLOCK` も自分で持ち、プロセスが回収された後でも開けます。Linux は先に
   inode のモード（root の 0600、pidfd は 0700）を確かめるので、ほかのユーザーは

@@ -3840,12 +3840,13 @@ kernel.
   `CAP_SYS_CHROOT` in its own (`EPERM`), and needs `CAP_SYS_ADMIN` in it,
   which then gives the thread every capability there; a time namespace
   needs the thread alone in its memory (`EUSERS`), a mount namespace,
-  entered by itself or with others, a working directory no other thread shares (`EINVAL`)
-  and `CAP_SYS_CHROOT`, and each one `CAP_SYS_ADMIN` in the user namespace
-  that owns it and in the thread's own (`EPERM`), and a PID namespace must
-  be the thread's own or one nested in it (`EINVAL`). Entering a mount namespace moves the working
-  directory to its root, and entering a PID namespace makes it the one the
-  thread's children are numbered in; entering a network namespace makes it
+  entered by itself or with others, a working directory no other thread
+  shares (`EINVAL`) and `CAP_SYS_CHROOT`, and each one `CAP_SYS_ADMIN` in
+  the user namespace that owns it and in the thread's own (`EPERM`), and a
+  PID namespace must be the thread's own or one nested in it (`EINVAL`).
+  Entering a mount namespace moves the working directory to its root, and
+  entering a PID namespace makes it the one the thread's children are
+  numbered in; entering a network namespace makes it
   the one the thread's new sockets are in. See [Limitations](./limitations.md)
   for the namespaces paludarium has no new ones of.
 
@@ -6980,9 +6981,11 @@ kernel.
   moment, of the process that opened it and as the reader's root shows it,
   as Linux's `proc_pid_readlink` reads it), whose own link names the link, and
   that nothing reads through (`EBADF`); an open that follows its own link
-  reaches the link (`ELOOP`). A socket gives `ENXIO`, as on Linux, and so
-  do an eventfd, an epoll, a timerfd, a signalfd and an inotify instance, whose anonymous inode Linux opens
-  with `no_open`. A pidfd opens as another description of its process, as
+  reaches the link (`ELOOP`, or `ENOTDIR` with `O_DIRECTORY`). A socket
+  gives `ENXIO`, as on Linux, and so do an eventfd, an epoll, a timerfd, a
+  signalfd and an inotify instance, whose anonymous inode Linux opens with
+  `no_open`; `O_PATH`, which opens nothing, gives a descriptor of the
+  socket or the inode itself, and `O_DIRECTORY` gives `ENOTDIR`. A pidfd opens as another description of its process, as
   root opens it (pidfs has no `open` of its own): with the access it is
   opened with and `O_NONBLOCK` of its own, even after the process is
   reaped. Linux checks the inode's mode first, root's 0600 (0700 for a

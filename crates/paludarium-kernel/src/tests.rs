@@ -2303,6 +2303,38 @@ fn proc_fd_links_open_again_or_refuse() {
         )
         .unwrap();
     assert_eq!(f.ret(2, &[path, 2]), errno(Errno(6)));
+    // `O_PATH` calls no open: a descriptor of the eventfd itself, as of a
+    // socket. `O_DIRECTORY` is `ENOTDIR` before anything.
+    let held = f.ret(2, &[path, 0o10000000]);
+    assert!(held < 1 << 32, "{held:#x}");
+    assert_eq!(f.ret(0, &[held, buf, 8]), errno(Errno::EBADF));
+    assert_eq!(f.ret(3, &[held]), 0);
+    assert_eq!(f.ret(2, &[path, 0o200000]), errno(Errno::ENOTDIR));
+    let sock = f.ret(41, &[1, 1, 0]); // AF_UNIX, SOCK_STREAM
+    let link = format!("/proc/self/fd/{sock}\0");
+    f.mem.write(GuestAddr(path), link.as_bytes()).unwrap();
+    assert_eq!(f.ret(2, &[path, 2]), errno(Errno(6)));
+    let held = f.ret(2, &[path, 0o10000000]);
+    assert!(held < 1 << 32, "{held:#x}");
+    assert_eq!(f.ret(3, &[held]), 0);
+    assert_eq!(f.ret(3, &[sock]), 0);
+    // A symbolic link's own descriptor: not followed again (ELOOP), and no
+    // directory first (ENOTDIR).
+    f.mem.write(GuestAddr(buf + 128), b"/tmp/to-x\0").unwrap();
+    f.mem.write(GuestAddr(buf + 192), b"x\0").unwrap();
+    assert_eq!(f.ret(88, &[buf + 192, buf + 128]), 0);
+    let own = f.ret(2, &[buf + 128, 0o10400000]); // O_PATH | O_NOFOLLOW
+    let link = format!("/proc/self/fd/{own}\0");
+    f.mem.write(GuestAddr(path), link.as_bytes()).unwrap();
+    assert_eq!(f.ret(2, &[path, 0]), errno(Errno(40)));
+    assert_eq!(f.ret(2, &[path, 0o200000]), errno(Errno::ENOTDIR));
+    assert_eq!(f.ret(3, &[own]), 0);
+    f.mem
+        .write(
+            GuestAddr(path),
+            format!("/proc/self/fd/{event}\0").as_bytes(),
+        )
+        .unwrap();
     // A closed descriptor's link is gone.
     assert_eq!(f.ret(3, &[event]), 0);
     assert_eq!(f.ret(89, &[path, buf, 64]), errno(Errno::ENOENT));

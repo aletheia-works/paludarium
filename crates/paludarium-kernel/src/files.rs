@@ -11202,7 +11202,9 @@ fn open_path(
 /// the same handle for the access it has, and a pidfd another description
 /// of its process, as root opens it. The rest cannot be opened again: a
 /// socket gives ENXIO, as on Linux, and so do the anonymous inodes
-/// (eventfd, epoll, timerfd), whose `open` is Linux's `no_open`.
+/// (eventfd, epoll, timerfd), whose `open` is Linux's `no_open`; but
+/// `O_PATH`, which calls no `open`, gives a descriptor of the file itself,
+/// and `O_DIRECTORY` is `ENOTDIR` first.
 fn reopen(
     c: &mut Context<'_>,
     n: u32,
@@ -11226,12 +11228,13 @@ fn reopen_descriptor(
 ) -> Result<(Arc<dyn FileHandle>, Vec<u8>), Errno> {
     const ENXIO: Errno = Errno(6);
     // The descriptor of a symbolic link itself: following its link reaches
-    // that symbolic link, which an open does not follow again (ELOOP).
-    // `O_PATH` takes it as it is (`do_o_path` asks no `may_open`).
+    // that symbolic link, which an open does not follow again (ELOOP), and
+    // which `O_DIRECTORY` finds no directory first (ENOTDIR). `O_PATH`
+    // takes it as it is (`do_o_path` asks no `may_open`).
     if d.file.as_any().is_some_and(|v| v.is::<LinkPath>()) {
         return match flags & (O_PATH | 0o200000) {
             O_PATH => Ok((d.file, d.path)),
-            0 | 0o200000 => Err(Errno(40)),
+            0 => Err(Errno(40)),
             _ => Err(Errno::ENOTDIR),
         };
     }
@@ -11285,6 +11288,12 @@ fn reopen_descriptor(
         // A queue `mq_open` gave: its inode, opened again.
         _ if crate::mqueue::is_queue(&*d.file) => {
             Ok((crate::mqueue::reopened(c, &d.file, flags)?, d.path.clone()))
+        }
+        // The rest of the files no path names: a socket or an anonymous
+        // inode is no directory, and `O_PATH` asks nothing of its open.
+        _ if d.path.is_empty() && flags & 0o200000 != 0 => Err(Errno::ENOTDIR),
+        _ if d.path.is_empty() && flags & O_PATH != 0 => {
+            Ok((PathOnly::of(Arc::clone(&d.file), flags), Vec::new()))
         }
         _ if d.path.is_empty() => Err(ENXIO),
         _ if generated(&d.path) => open_path(c, &h.generated(&d.path), flags, mode),

@@ -9800,7 +9800,9 @@ fn size_buffers(stream: &Stream, options: &Options) {
 /// `SO_PASSSEC`, `SO_PASSPIDFD`, `SO_PASSPIDFD_THREAD`, `SO_PASSRIGHTS`
 /// and `SO_PEERPIDFD_THREAD`, which only an AF_UNIX socket records (Linux
 /// master). `SO_PEERPIDFD` finds no peer process
-/// ([`crate::sockets::no_peer_pidfd`]); an unknown name is ENOPROTOOPT.
+/// ([`crate::sockets::no_peer_pidfd`]), nor `SO_PEERCRED`
+/// ([`crate::sockets::NO_PEER_CREDENTIALS`]) and `SO_PEERGROUPS`
+/// (ENODATA); an unknown name is ENOPROTOOPT.
 fn get_option(c: &mut Context<'_>, socket: &InetSocket, a: [u64; 6]) -> Result<u64, Errno> {
     let (level, name, at, len_at) = (a[1], a[2], a[3], a[4]);
     let room =
@@ -9822,6 +9824,9 @@ fn get_option(c: &mut Context<'_>, socket: &InetSocket, a: [u64; 6]) -> Result<u
     let value: Vec<u8> = match (level, name) {
         (1, 16 | 34 | 76 | 83 | 86 | 87) => return Err(EOPNOTSUPP),
         (1, 77) => return Err(crate::sockets::no_peer_pidfd(room)),
+        (1, 17) => crate::sockets::NO_PEER_CREDENTIALS.to_vec(),
+        // `SO_PEERGROUPS`: no peer's credentials (`ENODATA`).
+        (1, 59) => return Err(Errno(61)),
         // `IP_MSFILTER` and `MCAST_MSFILTER`.
         (0, 41 | 48) => return sources::get4(c, socket, name, (at, len_at, room)),
         (41, 48) if socket.family == Family::V6 => {

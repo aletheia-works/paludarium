@@ -45145,6 +45145,13 @@ int main(int argc, char **argv) {
             }
             len = sizeof value;
             printf("peer pidfd=%ld\n", netns_result(getsockopt(a, SOL_SOCKET, 77, &value, &len)));
+            /* SO_PEERCRED: process 0 and IDs of -1; SO_PEERGROUPS ENODATA. */
+            int peer[3] = {-7, -7, -7};
+            len = sizeof peer;
+            long cred = netns_result(getsockopt(a, SOL_SOCKET, 17, peer, &len));
+            printf("peercred=%ld %d %d %d len=%u", cred, peer[0], peer[1], peer[2], len);
+            len = sizeof peer;
+            printf(" peergroups=%ld\n", netns_result(getsockopt(a, SOL_SOCKET, 59, peer, &len)));
             printf("fionread=%ld\n", netns_result(ioctl(a, FIONREAD, &value)));
             printf("ioctl other=%ld\n", netns_result(ioctl(a, 0x89e5, &value)));
             /* Sends that go nowhere: no address, or none to reach. */

@@ -1025,7 +1025,9 @@ fn set_option(c: &mut Context<'_>, socket: &MctpSocket, a: [u64; 6]) -> Result<u
 /// `int` exactly (`EINVAL`) and writes no length, as `mctp_getsockopt`.
 /// The options [`set_option`] refuses as AF_UNIX's are `EOPNOTSUPP`, as is
 /// `SO_PEERPIDFD_THREAD`, and `SO_PEERPIDFD` finds no peer process
-/// ([`crate::sockets::no_peer_pidfd`]).
+/// ([`crate::sockets::no_peer_pidfd`]), nor `SO_PEERCRED`
+/// ([`crate::sockets::NO_PEER_CREDENTIALS`]) and `SO_PEERGROUPS`
+/// (`ENODATA`).
 fn get_option(c: &mut Context<'_>, socket: &MctpSocket, a: [u64; 6]) -> Result<u64, Errno> {
     let (level, name, at, len_at) = (a[1] as u32 as u64, a[2] as u32 as u64, a[3], a[4]);
     let len = crate::sockets::option_length(c, len_at)?;
@@ -1057,6 +1059,8 @@ fn get_option(c: &mut Context<'_>, socket: &MctpSocket, a: [u64; 6]) -> Result<u
             39 => (AF_MCTP as i32).to_le_bytes().to_vec(),
             16 | 34 | 76 | 83 | 86 | 87 => return Err(EOPNOTSUPP),
             77 => return Err(crate::sockets::no_peer_pidfd(room)),
+            17 => crate::sockets::NO_PEER_CREDENTIALS.to_vec(),
+            59 => return Err(Errno(61)),
             57 | 71 => crate::sockets::cookie_option(
                 name as u32,
                 room,

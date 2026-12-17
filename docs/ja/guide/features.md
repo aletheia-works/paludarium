@@ -3430,7 +3430,15 @@ master の動作を確かめており、本物のカーネルとは比べてい�
     `NETLINK_GET_STRICT_CHK` を設定できます。Linux の `netlink_setsockopt` と同じく、
     `int` より短い値は 0 です。`NETLINK_PKTINFO` を付けると、`recvmsg` はデータグラムの
     グループ（ソケット自身のポートに来たものは 0）を `SOL_NETLINK` の `NETLINK_PKTINFO`
-    制御メッセージで返し、入らなければ `MSG_CTRUNC` を立てます。`NETLINK_BROADCAST_ERROR`
+    制御メッセージで返し、入らなければ `MSG_CTRUNC` を立てます。Linux の `sk_may_scm_recv` が
+    netlink に認めるので、`SO_PASSCRED` と `SO_PASSSEC`（`int`。短ければ `EINVAL`）も
+    設定できます。前者を付けると、`recvmsg` は送り手の資格情報を `SCM_CREDENTIALS` 制御
+    メッセージで返します。カーネルからのメッセージではすべて 0 です。ほかのソケットからのものでは、
+    送り手の PID 名前空間での送ったときのプロセス ID と、実ユーザー ID と実グループ ID を、
+    受け手のユーザー名前空間での値で返します。データグラムにはセキュリティ ID がないので、後者で
+    `SCM_SECURITY` が付くことはありません。どちらかを付けて制御バッファーなしで `recvmsg` すると、
+    `MSG_CTRUNC` を立てます。ソケットに相手はいないので、`SO_PEERCRED` はプロセス 0 と ID -1 で、
+    `SO_PEERGROUPS` と `SO_PEERPIDFD` は `ENODATA` です。`NETLINK_BROADCAST_ERROR`
     は覚えるだけです。ここでは届かなかった通知を誰かに伝えることがないからです。
     受信バッファーがいっぱいのときにカーネルから来た
     メッセージは捨て、次の受信で `ENOBUFS` を返します。そのあとソケットは、Linux の
@@ -4381,7 +4389,8 @@ master の動作を確かめており、本物のカーネルとは比べてい�
     `EOPNOTSUPP` です。`SOL_SOCKET` と `SOL_MCTP` 以外のレベルの `setsockopt` と
     `getsockopt` は `EINVAL` です。Linux が AF_UNIX でしか受けない `SO_PASSCRED`、`SO_PASSSEC`、
     `SO_PASSPIDFD`、`SO_PASSRIGHTS` は、設定も取得も `EOPNOTSUPP` です。ソケットに相手の
-    プロセスがないので、`SO_PEERPIDFD` は `ENODATA` です。
+    プロセスがないので、`SO_PEERPIDFD` と `SO_PEERGROUPS` は `ENODATA` で、`SO_PEERCRED` はプロセス 0 と
+    ID -1 です。
 
 - マシンの NUMA ノードは、ノード 0 の 1 つだけです。`set_mempolicy` と `mbind` は、
   Linux 6.9 のすべてのモードとそのフラグを受け付け、ノードのマスクを Linux と同じように

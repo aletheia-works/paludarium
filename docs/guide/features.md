@@ -4055,7 +4055,17 @@ kernel.
     `netlink_setsockopt`, a value shorter than an `int` is 0. With
     `NETLINK_PKTINFO`, `recvmsg` gives each datagram's group (0 for one
     to the socket's own port) in a `SOL_NETLINK` `NETLINK_PKTINFO` control
-    message, or `MSG_CTRUNC` when it does not fit.
+    message, or `MSG_CTRUNC` when it does not fit. `SO_PASSCRED` and
+    `SO_PASSSEC` (an `int`, `EINVAL` for less) can be set too, as Linux's
+    `sk_may_scm_recv` lets netlink have them: with the first, `recvmsg`
+    gives the sender's credentials in an `SCM_CREDENTIALS` control message,
+    all 0 for the kernel's messages, and for another socket's the process
+    ID as the sender's PID namespace numbered it and its real user and
+    group IDs, as the receiver's user namespace shows them; a datagram has
+    no security ID, so the second adds no `SCM_SECURITY`. With either and
+    no control buffer, `recvmsg` sets `MSG_CTRUNC`. The socket has no peer:
+    `SO_PEERCRED` is process 0 and IDs of -1, and `SO_PEERGROUPS` and
+    `SO_PEERPIDFD` are `ENODATA`.
     `NETLINK_BROADCAST_ERROR` is only kept, as no notification here tells
     anyone that it was not delivered. A message from the kernel that
     finds the receive buffer full is dropped, with `ENOBUFS` for the next
@@ -5216,7 +5226,8 @@ kernel.
     `getsockopt` of a level but `SOL_SOCKET` and `SOL_MCTP` are `EINVAL`.
     `SO_PASSCRED`, `SO_PASSSEC`, `SO_PASSPIDFD` and `SO_PASSRIGHTS`, which
     Linux takes only on AF_UNIX, are `EOPNOTSUPP` both ways, and
-    `SO_PEERPIDFD` is `ENODATA`, as the socket has no peer process.
+    `SO_PEERPIDFD` and `SO_PEERGROUPS` are `ENODATA`, and `SO_PEERCRED`
+    process 0 and IDs of -1, as the socket has no peer.
 
 - The machine has one NUMA node, node 0. `set_mempolicy` and `mbind` take
   every mode Linux 6.9 has, with its flags, and check the node mask as Linux

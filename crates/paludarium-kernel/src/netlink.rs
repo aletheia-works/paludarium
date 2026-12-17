@@ -383,6 +383,7 @@ const IF_OPER_DOWN: u8 = 2;
 const SOL_SOCKET: u64 = 1;
 const SOL_NETLINK: u64 = 270;
 const NETLINK_PKTINFO: u64 = 3;
+const SCM_CREDENTIALS: u64 = 2;
 const NETLINK_BROADCAST_ERROR: u64 = 4;
 const NETLINK_NO_ENOBUFS: u64 = 5;
 const NETLINK_LISTEN_ALL_NSID: u64 = 8;
@@ -519,6 +520,17 @@ struct Got {
     from: u32,
     group: u32,
     nsid: Option<i32>,
+    credentials: ScmCredentials,
+}
+/// What a datagram carries of its sender for `SCM_CREDENTIALS`
+/// (`NETLINK_CREDS`): the process ID as the sender's PID namespace numbered
+/// it when it sent, and its real user and group IDs; all 0 for the
+/// kernel's, whose buffers start zeroed.
+#[derive(Clone, Copy, Default)]
+struct ScmCredentials {
+    pid: u32,
+    uid: u32,
+    gid: u32,
 }
 /// A datagram waiting to be received: who sent it (0 for the kernel), and
 /// the group it went to.
@@ -532,6 +544,7 @@ struct Datagram {
     /// The ID of the namespace a notification came from, when that is
     /// another ([`nsid`]).
     nsid: Option<i32>,
+    credentials: ScmCredentials,
 }
 
 #[derive(Default)]
@@ -579,6 +592,13 @@ struct State {
     /// `NETLINK_PKTINFO`: each `recvmsg` tells the group a datagram went
     /// to in a control message.
     pktinfo: bool,
+    /// `SO_PASSCRED`: each `recvmsg` tells the sender's credentials
+    /// (`SCM_CREDENTIALS`).
+    pass_credentials: bool,
+    /// `SO_PASSSEC`, kept for getsockopt: a datagram has no security ID
+    /// (`scm.secid` is 0), so no `SCM_SECURITY` comes of it, but a
+    /// `recvmsg` with no control buffer says one was cut (`MSG_CTRUNC`).
+    pass_security: bool,
     /// `NETLINK_BROADCAST_ERROR`, which only a broadcast from inside the
     /// kernel that looks at its result would see; none here does.
     broadcast_error: bool,
@@ -651,6 +671,8 @@ struct Sender {
     /// `CAP_BPF` or `CAP_SYS_ADMIN` over the machine (`bpf_capable`).
     bpf: bool,
     uid: u32,
+    /// What its datagrams to another socket carry of it (`scm_send`).
+    credentials: ScmCredentials,
 }
 const CAP_BPF: u64 = 1 << 39;
 /// `bpf_capable`.
@@ -780,6 +802,11 @@ impl NetlinkSocket {
             current_admin,
             bpf: bpf_capable(&c.process.credentials),
             uid: c.shown_uid(c.process.credentials.uid),
+            credentials: ScmCredentials {
+                pid: c.pid_space().number(c.process.pid),
+                uid: c.process.credentials.uid,
+                gid: c.process.credentials.gid,
+            },
         }
     }
     /// Binds to `port`, or with 0 to the process's ID or, that taken, the
@@ -863,7 +890,7 @@ impl NetlinkSocket {
         } else if full {
             s.error = Some(ENOBUFS);
         } else {
-            Self::push(s, from, group, bytes, nsid);
+            Self::push(s, from, group, bytes, nsid, ScmCredentials::default());
         }
         s.arrivals += 1;
         self.hub.changed();
@@ -872,11 +899,17 @@ impl NetlinkSocket {
     /// one that finds the receive buffer full or the socket congested is
     /// left to its sender, which waits or gives `EAGAIN`, and changes
     /// nothing here (`netlink_attachskb` with a user socket).
-    fn offer_from_user(&self, s: &mut State, from: u32, group: u32, bytes: &[u8]) -> bool {
+    fn offer_from_user(
+        &self,
+        s: &mut State,
+        (from, group): (u32, u32),
+        bytes: &[u8],
+        credentials: ScmCredentials,
+    ) -> bool {
         if Self::full(s) || s.congested {
             return false;
         }
-        Self::push(s, from, group, bytes.to_vec(), None);
+        Self::push(s, from, group, bytes.to_vec(), None, credentials);
         s.arrivals += 1;
         self.hub.changed();
         true
@@ -884,7 +917,14 @@ impl NetlinkSocket {
     fn full(s: &State) -> bool {
         s.queued + s.charged >= usize::try_from(s.receive_buffer).unwrap_or(0)
     }
-    fn push(s: &mut State, from: u32, group: u32, bytes: Vec<u8>, nsid: Option<i32>) {
+    fn push(
+        s: &mut State,
+        from: u32,
+        group: u32,
+        bytes: Vec<u8>,
+        nsid: Option<i32>,
+        credentials: ScmCredentials,
+    ) {
         let size = bytes.len();
         s.queued += size;
         s.queue.push_back(Datagram {
@@ -893,6 +933,7 @@ impl NetlinkSocket {
             bytes,
             size,
             nsid,
+            credentials,
         });
     }
     /// Charges a kernel buffer of `truesize` bytes held for a later send to
@@ -931,6 +972,7 @@ impl NetlinkSocket {
             bytes,
             size: truesize,
             nsid: None,
+            credentials: ScmCredentials::default(),
         });
         s.arrivals += 1;
         self.hub.changed();
@@ -1036,7 +1078,7 @@ impl NetlinkSocket {
             // `netlink_attachskb` from a user socket: no room, or a
             // congested socket, is `EAGAIN` for the sender to wait on, and
             // only the kernel's own messages overrun a socket.
-            if !target.offer_from_user(&mut t, port, group, bytes) {
+            if !target.offer_from_user(&mut t, (port, group), bytes, sender.credentials) {
                 return Err(Errno::EAGAIN);
             }
             return Ok(bytes.len());
@@ -1812,6 +1854,7 @@ impl NetlinkSocket {
             from: first.from,
             group: first.group,
             nsid: first.nsid,
+            credentials: first.credentials,
         };
         if !peek {
             let size = first.size;
@@ -1898,6 +1941,11 @@ impl FileHandle for NetlinkSocket {
             current_admin: self.opener_admin,
             bpf: self.opener_bpf,
             uid: self.opener_uid,
+            credentials: ScmCredentials {
+                pid: self.opener_pid,
+                uid: self.opener.uid,
+                gid: self.opener.gid,
+            },
         };
         self.send(buf, None, sender)
     }
@@ -7172,6 +7220,7 @@ pub(crate) fn dispatch(
                 from,
                 group,
                 nsid,
+                credentials,
             } = receive(c, file, socket, &mut bytes, a[2])?;
             header.memory().scatter(c, &bytes[..n])?;
             if header.has_name {
@@ -7194,26 +7243,53 @@ pub(crate) fn dispatch(
             // the ID of the namespace a notification came from, when that
             // is another. With no control buffer, or what is left of it
             // shorter than a `cmsghdr`, only `MSG_CTRUNC` tells of one
-            // (`put_cmsg`).
-            let (pktinfo, listen_all_nsid) = {
+            // (`put_cmsg`). Then `scm_recv`: with `SO_PASSCRED`, the
+            // sender's credentials, its IDs as the receiver's user namespace
+            // shows them (`SCM_CREDENTIALS`); and with no control buffer,
+            // `MSG_CTRUNC` for that or `SO_PASSSEC`.
+            let (pktinfo, listen_all_nsid, pass_credentials, pass_security) = {
                 let s = socket.lock();
-                (s.pktinfo, s.listen_all_nsid)
+                (
+                    s.pktinfo,
+                    s.listen_all_nsid,
+                    s.pass_credentials,
+                    s.pass_security,
+                )
             };
             let mut controls = Vec::new();
             if pktinfo {
-                controls.push((NETLINK_PKTINFO, group.to_le_bytes()));
+                controls.push((SOL_NETLINK, NETLINK_PKTINFO, group.to_le_bytes().to_vec()));
             }
             if let Some(nsid) = nsid.filter(|_| listen_all_nsid) {
-                controls.push((NETLINK_LISTEN_ALL_NSID, nsid.to_le_bytes()));
+                controls.push((
+                    SOL_NETLINK,
+                    NETLINK_LISTEN_ALL_NSID,
+                    nsid.to_le_bytes().to_vec(),
+                ));
+            }
+            if pass_credentials {
+                let ids = [
+                    credentials.pid,
+                    c.shown_uid(credentials.uid),
+                    c.shown_gid(credentials.gid),
+                ];
+                controls.push((
+                    SOL_SOCKET,
+                    SCM_CREDENTIALS,
+                    ids.map(u32::to_le_bytes).concat(),
+                ));
+            }
+            if header.control == 0 && pass_security {
+                flags |= MSG_CTRUNC;
             }
             let mut room = (header.control, header.control_len);
-            for (kind, data) in controls {
+            for (level, kind, data) in controls {
                 if header.control == 0
                     || room.1 < 16
                     || crate::sockets::put_control_at(
                         c,
                         &mut room,
-                        SOL_NETLINK as u32,
+                        level as u32,
                         kind as u32,
                         &data,
                     )
@@ -7347,6 +7423,8 @@ fn netlink_option(c: &Context<'_>, at: u64, len: u64) -> Result<u32, Errno> {
 /// which acknowledgements tell why ([`extack`]), and
 /// `NETLINK_GET_STRICT_CHK`, by which dumps, link requests and route
 /// lookups are checked strictly. A value shorter than an `int` is 0.
+/// `SO_PASSCRED` makes each `recvmsg` tell the sender's credentials, and
+/// `SO_PASSSEC` is kept ([`State::pass_security`]), each of an `int`.
 /// `SO_PASSPIDFD`, `SO_PASSPIDFD_THREAD` and `SO_PASSRIGHTS` are, after the
 /// `int` they need, `EOPNOTSUPP`, as Linux takes them only on AF_UNIX. Any
 /// other option is `ENOPROTOOPT`.
@@ -7371,6 +7449,16 @@ fn set_option(c: &mut Context<'_>, socket: &NetlinkSocket, a: [u64; 6]) -> Resul
                 s.send_buffer = (value * 2).max(MIN_SEND_BUFFER);
             } else {
                 s.receive_buffer = (value * 2).max(MIN_RECEIVE_BUFFER);
+            }
+        }
+        // `sk_may_scm_recv` lets netlink have these two.
+        (SOL_SOCKET, 16 | 34) => {
+            let on = option_int(c, at, len)? != 0;
+            let mut s = socket.lock();
+            if name == 16 {
+                s.pass_credentials = on;
+            } else {
+                s.pass_security = on;
             }
         }
         (SOL_SOCKET, 76 | 83 | 86) => {
@@ -7446,7 +7534,9 @@ fn flag(s: &mut State, name: u64) -> &mut bool {
 /// `SO_PASSPIDFD`, `SO_PASSPIDFD_THREAD`, `SO_PASSRIGHTS` and
 /// `SO_PEERPIDFD_THREAD`, which only an AF_UNIX socket records, are
 /// `EOPNOTSUPP`, and `SO_PEERPIDFD` finds no peer process
-/// ([`crate::sockets::no_peer_pidfd`]). Any other option is `ENOPROTOOPT`.
+/// ([`crate::sockets::no_peer_pidfd`]), nor `SO_PEERCRED`
+/// ([`crate::sockets::NO_PEER_CREDENTIALS`]) and `SO_PEERGROUPS`
+/// (`ENODATA`). Any other option is `ENOPROTOOPT`.
 fn get_option(c: &mut Context<'_>, socket: &NetlinkSocket, a: [u64; 6]) -> Result<u64, Errno> {
     let (level, name, at, len_at) = (a[1], a[2], a[3], a[4]);
     let room =
@@ -7471,6 +7561,10 @@ fn get_option(c: &mut Context<'_>, socket: &NetlinkSocket, a: [u64; 6]) -> Resul
             (SOL_SOCKET, 8) => s.receive_buffer.to_le_bytes().to_vec(),
             (SOL_SOCKET, 38) => (socket.protocol as i32).to_le_bytes().to_vec(),
             (SOL_SOCKET, 39) => i32::from(AF_NETLINK).to_le_bytes().to_vec(),
+            (SOL_SOCKET, 16) => i32::from(s.pass_credentials).to_le_bytes().to_vec(),
+            (SOL_SOCKET, 34) => i32::from(s.pass_security).to_le_bytes().to_vec(),
+            (SOL_SOCKET, 17) => crate::sockets::NO_PEER_CREDENTIALS.to_vec(),
+            (SOL_SOCKET, 59) => return Err(Errno(61)),
             (SOL_SOCKET, 76 | 83 | 86 | 87) => return Err(EOPNOTSUPP),
             (SOL_SOCKET, 77) => return Err(crate::sockets::no_peer_pidfd(room)),
             (SOL_SOCKET, 57 | 71) => crate::sockets::cookie_option(

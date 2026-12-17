@@ -9249,12 +9249,13 @@ fn status_flags(d: &Descriptor) -> u32 {
     }
     let any = d.file.as_any();
     let opened = d.opened.is_some() || any.is_some_and(|v| v.is::<crate::memfd::Memfd>());
-    // A pidfd keeps `PIDFD_THREAD`, which is `O_EXCL`: `pidfs_alloc_file`
-    // sets it again after `do_dentry_open` drops the flags of the open.
+    // A pidfd keeps `PIDFD_THREAD`, which is `O_EXCL`, and `PIDFD_AUTOKILL`,
+    // which is `O_TRUNC`: `pidfs_alloc_file` sets them again after
+    // `do_dentry_open` drops the flags of the open.
     // One opened by `open_by_handle_at` keeps `O_CLOEXEC` too, as
     // `pidfs_export_open` hands the flags to `dentry_open` as they are.
     let open_only = if any.is_some_and(|v| v.is::<crate::processes::PidFd>()) {
-        OPEN_ONLY & !(0o200 | O_CLOEXEC)
+        OPEN_ONLY & !(0o200 | 0o1000 | O_CLOEXEC)
     } else {
         OPEN_ONLY
     };

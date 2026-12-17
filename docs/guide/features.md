@@ -8803,9 +8803,20 @@ kernel.
   wait for it ends with `ECHILD`); it takes no exit signal and no
   `CLONE_PARENT`, and the child may not use `CLONE_PARENT` itself
   (`EINVAL`). `CLONE_NNP` gives the child `no_new_privs`. Neither goes
-  with `CLONE_THREAD` (`EINVAL`). `clone` itself reads only
+  with `CLONE_THREAD` (`EINVAL`). `CLONE_PIDFD` puts a close-on-exec pidfd
+  of the child (of the thread itself with `CLONE_THREAD`) in the caller's
+  table, not in the child's own copy of it, and writes its number:
+  `clone` where `CLONE_PARENT_SETTID` writes the ID, so the two do not go
+  together, `clone3` at its own address, which may not be that one; nor
+  does it go with `CLONE_DETACHED` (`EINVAL`). Where the number cannot be
+  written no child is made (`EFAULT`). Linux master's
+  `CLONE_PIDFD_AUTOKILL` needs `CLONE_PIDFD` and `CLONE_AUTOREAP`, not
+  `CLONE_THREAD` (`EINVAL`), and without `CLONE_NNP` CAP_SYS_ADMIN
+  (`EPERM`); its pidfd shows `O_TRUNC` in `F_GETFL`, and once its last
+  descriptor closes the child gets `SIGKILL`. `clone` itself reads only
   the low 32 bits of its flags, as in Linux, so `CLONE_CLEAR_SIGHAND`,
-  `CLONE_AUTOREAP` and `CLONE_NNP` are `clone3`'s alone.
+  `CLONE_AUTOREAP`, `CLONE_NNP` and `CLONE_PIDFD_AUTOKILL` are `clone3`'s
+  alone.
 
 - `prctl` supports `PR_SET_NAME`/`PR_GET_NAME` (a name of up to 15 bytes per
   thread, taken from the program's file name at `execve` and inherited by new

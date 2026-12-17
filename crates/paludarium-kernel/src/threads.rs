@@ -3620,6 +3620,7 @@ impl Kernel {
             // The events Tokio native trace observes it on both worker creations.
             | 0x400000
             | 0x1000000
+            | crate::processes::CLONE_PIDFD
             | crate::namespaces::CLONE_EMPTY_MNTNS
             | crate::namespaces::ALL & !crate::namespaces::CLONE_NEWTIME
             | crate::namespaces::CLONE3_NEWTIME;
@@ -3659,6 +3660,7 @@ impl Kernel {
         if flags & !known != 0 || flags & VM == 0 {
             return Err(Errno::EINVAL);
         }
+        crate::processes::pidfd_allowed(flags, &a, &parent.state.credentials)?;
         if a[1] >= paludarium_types::USER_ADDRESS_LIMIT
             || flags & 0x80000 != 0 && a[4] >= paludarium_types::USER_ADDRESS_LIMIT
         {
@@ -3701,6 +3703,7 @@ impl Kernel {
             &set_tid,
             &parent.state.credentials,
         )?;
+        self.clone_pidfd(flags, a[5], tid, &child_namespaces.pid, mem)?;
         // Its number in the maker's PID namespace, which is its own.
         let number = child_namespaces.pid.number(tid);
         let mut cpu = parent.cpu.clone();

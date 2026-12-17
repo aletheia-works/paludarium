@@ -14,6 +14,8 @@ use super::*;
 use paludarium_mmu::{MappingKind, Prot};
 use paludarium_types::{GuestAddr, PAGE_SIZE};
 
+mod infos;
+
 const DATA: u64 = 0x600000;
 const SIZE: u64 = 0x40000;
 /// A `union bpf_attr`, a path, what a call reads or writes, a message and

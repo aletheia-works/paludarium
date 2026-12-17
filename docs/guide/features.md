@@ -441,7 +441,11 @@ kernel.
   while a shared mapping that may write shows the memfd, and a shared mapping
   of a memfd sealed against writes cannot become writable (`EACCES`).
   `F_SEAL_EXEC` on an executable memfd, which seals writes too, gives `EBUSY`
-  then as well, as since Linux 7.1; earlier kernels add the seals.
+  then as well, as since Linux 7.1; earlier kernels add the seals. As a
+  tmpfs file, a memfd takes its times from the realtime clock and keeps
+  `user.*`, `trusted.*` and `security.*` extended attributes, with no limit on their room, as the kernel's own
+  mount has none, and a `truncate` or an attribute call through its link
+  in `/proc/self/fd` reaches the memfd itself.
 
 - `memfd_secret` makes a file as Linux's secretmem does: regular, empty,
   mode 0600 and one link, open for reading and writing, `/secretmem

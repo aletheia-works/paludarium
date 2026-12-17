@@ -125,10 +125,8 @@ static void reads(const char *p, int fd, int kind) {
     int mount;
     r = name_to_handle_at(AT_FDCWD, p, &handle.h, &mount, AT_SYMLINK_FOLLOW);
     out("name_to_handle_at FOLLOW", r < 0 ? r : 0);
-    if (kind != MEMFD) {
-        r = listxattr(p, b, sizeof b);
-        out("listxattr", r < 0 ? r : 0);
-    }
+    r = listxattr(p, b, sizeof b);
+    out("listxattr", r < 0 ? r : 0);
 }
 
 static void changes(const char *p, int fd, int kind) {
@@ -176,19 +174,16 @@ static void changes(const char *p, int fd, int kind) {
         utimensat(AT_FDCWD, p, now, 0);
         out("utimensat NOFOLLOW", utimensat(AT_FDCWD, p, ts, AT_SYMLINK_NOFOLLOW));
     }
-    // A memfd's and a socket's attributes are others here.
-    if (kind != MEMFD && kind != SOCKET) {
+    // A socket's attributes are others here.
+    if (kind != SOCKET) {
         out("setxattr", setxattr(p, "user.a", "xy", 2, 0));
         out("getxattr", getxattr(p, "user.a", b, sizeof b));
         out("removexattr", removexattr(p, "user.a"));
     }
-    // A memfd's size stays here.
-    if (kind != MEMFD) {
-        out("truncate", truncate(p, 3));
-        if (kind == FILE_ || kind == REMOVED) {
-            fstat(fd, &st);
-            out("the size", st.st_size);
-        }
+    out("truncate", truncate(p, 3));
+    if (kind == FILE_ || kind == REMOVED || kind == MEMFD) {
+        fstat(fd, &st);
+        out("the size", st.st_size);
     }
     out("link", link(p, "linked"));
     unlink("linked");
@@ -224,7 +219,7 @@ static void all(const char *object, int fd, int kind) {
         need(fchdir(here), "fchdir");
         changes(own[name], fd, kind);
         // As it was, for the next name.
-        if (kind == FILE_ || kind == REMOVED)
+        if (kind == FILE_ || kind == REMOVED || kind == MEMFD)
             truncate(own[0], 0);
         if (kind != CLOSED && kind != LINK)
             chmod(own[0], held.st_mode & 07777);

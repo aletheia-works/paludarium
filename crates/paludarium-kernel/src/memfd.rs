@@ -52,6 +52,14 @@ pub(crate) fn device(memfd: &Memfd) -> u64 {
 }
 /// Where a memfd's file lives in its own filesystem.
 const PATH: &[u8] = b"/memfd";
+/// The file system of a memfd's own, whose files take their times from the
+/// realtime clock, as those of the kernel's own tmpfs mount do.
+fn own_file_system(c: &Context<'_>) -> paludarium_vfs::MemFs {
+    let host = Arc::clone(c.shared_host);
+    paludarium_vfs::MemFs::with_clock(Arc::new(move || {
+        host.clock(paludarium_host::ClockId::Realtime)
+    }))
+}
 
 pub(crate) struct Memfd {
     file: Arc<dyn FileHandle>,
@@ -308,6 +316,21 @@ impl FileHandle for Memfd {
     fn with_attributes(&self, f: &mut dyn FnMut(&mut u32)) -> Result<(), Errno> {
         self.file.with_attributes(f)
     }
+    /// A memfd keeps the extended attributes of a tmpfs file, of every
+    /// namespace tmpfs has, without the space limit a mounted tmpfs puts on
+    /// them, as the kernel's own mount has none. A secret file and a
+    /// hugetlbfs one keep none (`EOPNOTSUPP`).
+    fn with_xattrs(&self, f: &mut dyn FnMut(&mut paludarium_host::Xattrs)) -> Result<(), Errno> {
+        if self.secret || self.huge.is_some() {
+            return Err(Errno::EOPNOTSUPP);
+        }
+        self.file.with_xattrs(f)
+    }
+    /// [`Memfd::reopen`], for the calls that open the file again through
+    /// its link in `/proc/self/fd`, as `truncate` does.
+    fn reopen(&self, flags: u32) -> Result<Arc<dyn FileHandle>, Errno> {
+        Ok(Memfd::reopen(self, flags)?)
+    }
     fn cached_pages(&self, first: u64, last: u64) -> u64 {
         self.file.cached_pages(first, last)
     }
@@ -448,7 +471,7 @@ pub(crate) fn memfd_create(c: &mut Context<'_>, a: [u64; 6]) -> Result<u64, Errn
         return Err(Errno(19)); // ENODEV
     }
     let huge = flags & MFD_HUGETLB != 0;
-    let fs = Arc::new(paludarium_vfs::MemFs::new());
+    let fs = Arc::new(own_file_system(c));
     // A shmem file's pages are charged as they are taken
     // (`shmem_acct_blocks`); hugetlbfs's are reserved apart.
     if !huge {
@@ -676,7 +699,7 @@ pub(crate) fn memfd_secret(c: &mut Context<'_>, a: [u64; 6]) -> Result<u64, Errn
     if flags & !O_CLOEXEC != 0 {
         return Err(Errno::EINVAL);
     }
-    let fs = Arc::new(paludarium_vfs::MemFs::new());
+    let fs = Arc::new(own_file_system(c));
     drop(fs.open(PATH, 0o102, 0o600)?);
     let file = fs.open(PATH, 0o100002, 0)?;
     let credentials = &c.process.credentials;

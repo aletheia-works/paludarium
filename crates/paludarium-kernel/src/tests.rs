@@ -1907,6 +1907,41 @@ fn memfd_grow_seal_refuses_a_write_past_the_end() {
     assert_eq!(f.ret(319, &[1, 0]), errno(Errno::EFAULT));
 }
 #[test]
+fn a_memfd_is_truncated_and_keeps_attributes_through_its_link() {
+    let mut f = fixture();
+    let (link, name, value, out) = (DATA + 0x100, DATA + 0x200, DATA + 0x240, DATA + 0x300);
+    f.mem.write(GuestAddr(DATA), b"link\0").unwrap();
+    let fd = f.ret(319, &[DATA, 2]); // MFD_ALLOW_SEALING
+    assert_eq!(f.ret(1, &[fd, DATA, 3]), 3);
+    let path = format!("/proc/self/fd/{fd}\0");
+    f.mem.write(GuestAddr(link), path.as_bytes()).unwrap();
+    // truncate(2) through the link opens the memfd again for writing.
+    assert_eq!(f.ret(76, &[link, 1]), 0);
+    assert_eq!(f.ret(8, &[fd, 0, 2]), 1); // SEEK_END
+    // Its times are the realtime clock's, as tmpfs's are.
+    assert_eq!(f.ret(5, &[fd, out]), 0);
+    assert_ne!(f.mem.read_u64(GuestAddr(out + 88)).unwrap(), 0); // st_mtime
+    assert_eq!(f.ret(72, &[fd, 1033, 4]), 0); // F_SEAL_GROW
+    assert_eq!(f.ret(76, &[link, 2]), errno(Errno::EPERM));
+    // A user.* attribute set through the link is the descriptor's file's.
+    f.mem.write(GuestAddr(name), b"user.k\0").unwrap();
+    f.mem.write(GuestAddr(value), b"val").unwrap();
+    assert_eq!(f.ret(188, &[link, name, value, 3, 0]), 0);
+    assert_eq!(f.ret(193, &[fd, name, out, 16]), 3);
+    let mut got = [0; 3];
+    f.mem.read(GuestAddr(out), &mut got).unwrap();
+    assert_eq!(&got, b"val");
+    assert_eq!(f.ret(196, &[fd, out, 64]), 7); // "user.k\0"
+    assert_eq!(f.ret(197, &[link, name]), 0);
+    assert_eq!(f.ret(193, &[fd, name, out, 16]), errno(Errno(61)));
+    // A secret file keeps none.
+    let secret = f.ret(447, &[0]);
+    assert_eq!(
+        f.ret(190, &[secret, name, value, 3, 0]),
+        errno(Errno::EOPNOTSUPP)
+    );
+}
+#[test]
 fn huge_memfds_are_files_of_an_empty_hugetlbfs() {
     const HUGE: u64 = 2 << 20;
     let mut f = fixture();

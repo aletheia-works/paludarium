@@ -2407,8 +2407,10 @@ master の動作を確かめており、本物のカーネルとは比べてい�
   準備ができたところで操作のフィルターを新しいものから順に動かし、1 つでも 0 を返せば `EACCES` で
   失敗します。フィルターが見るのは `struct io_uring_bpf_ctx` の 40 バイトです。要求の
   `user_data`、操作、フラグ（ドレインや操作が io-wq に渡すものには `IOSQE_ASYNC` が付きます）、
-  操作自身のデータの大きさ、そしてそのデータです。`IORING_OP_SOCKET` ならドメイン、型、
-  プロトコル、`IORING_OP_OPENAT` と `_OPENAT2` ならフラグ（`O_PATH` がなければ
+  操作自身のデータの大きさ、そしてそのデータです。`IORING_OP_SOCKET` ならドメイン、型
+  （`SOCK_CLOEXEC` と `SOCK_NONBLOCK` を除いたもの）、プロトコル、`IORING_OP_CONNECT` なら行き先
+  （アドレスにファミリーが入っていればファミリー、IPv4 と IPv6 では 16 バイトと 24 バイトから、
+  ネットワークバイト順のポートとアドレス）、`IORING_OP_OPENAT` と `_OPENAT2` ならフラグ（`O_PATH` がなければ
   `O_LARGEFILE` 付き）、モード、resolve のフラグです。`IO_URING_BPF_FILTER_DENY_REST` は、まだ
   フィルターのない操作をすべて断り、後でその操作にフィルターが足されても断り続けます。
   `struct io_uring_bpf` は、フィルターのコマンドで、予約部分がなく、ある操作で、知られた

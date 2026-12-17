@@ -13771,6 +13771,43 @@ mod io_uring {
         assert_eq!(filter(&mut f, r.fd, 45, 0, 12, &allows(24, 0)), 0);
         assert!(one(&mut f, &r, &socket(1, 0)) >= 0);
         assert_eq!(one(&mut f, &r, &socket(16, 0)), EACCES);
+        // The type without SOCK_NONBLOCK and SOCK_CLOEXEC, as Linux master
+        // gives it (e66907c3ba22).
+        let flagged = fs(45, 1, 1 | 0o4000 | 0o2000000, 0, 0, 0);
+        assert!(one(&mut f, &r, &flagged) >= 0);
+        // A connection's family, then its port and address in network order
+        // where the address holds them, as master gives them (899bea8248ce;
+        // for IPv6 from 24 bytes, aa5d5f8e5023).
+        let (fd, _) = unix_pair(&mut f, 1);
+        let connect = |f: &mut Fixture, r: &Ring, address: &[u8], len: u64| {
+            f.mem.write(GuestAddr(DATA + 0x80), address).unwrap();
+            one(f, r, &fs(16, fd as i32, len, DATA + 0x80, 0, 0))
+        };
+        let mut v4 = [0u8; 16];
+        v4[..8].copy_from_slice(&[2, 0, 0, 80, 127, 0, 0, 1]);
+        let mut v6 = [0u8; 28];
+        v6[..4].copy_from_slice(&[10, 0, 0, 80]);
+        v6[23] = 1;
+        let r = ring(&mut f);
+        assert_eq!(
+            filter(&mut f, r.fd, 16, 0, 24, &allows(8, 16 | 24 << 16)),
+            0
+        );
+        assert_eq!(filter(&mut f, r.fd, 16, 0, 24, &allows(20, 80 << 8)), 0);
+        assert_ne!(connect(&mut f, &r, &v4, 16), EACCES);
+        assert_eq!(connect(&mut f, &r, &v4, 15), EACCES);
+        assert_ne!(connect(&mut f, &r, &v6, 24), EACCES);
+        assert_eq!(connect(&mut f, &r, &v6, 23), EACCES);
+        let r = ring(&mut f);
+        assert_eq!(filter(&mut f, r.fd, 16, 0, 24, &allows(24, 0x0100_007f)), 0);
+        assert_ne!(connect(&mut f, &r, &v4, 16), EACCES);
+        let r = ring(&mut f);
+        assert_eq!(filter(&mut f, r.fd, 16, 0, 24, &allows(36, 1 << 24)), 0);
+        assert_ne!(connect(&mut f, &r, &v6, 24), EACCES);
+        let r = ring(&mut f);
+        assert_eq!(filter(&mut f, r.fd, 16, 0, 24, &allows(16, 10)), 0);
+        assert_ne!(connect(&mut f, &r, &v6[..2], 2), EACCES);
+        assert_eq!(connect(&mut f, &r, &v6[..2], 1), EACCES);
         // An open's flags with O_LARGEFILE but with O_PATH, its mode only
         // with O_CREAT, and IOSQE_ASYNC as O_CREAT hands it to io-wq.
         f.mem.write(GuestAddr(DATA), b"/\0").unwrap();

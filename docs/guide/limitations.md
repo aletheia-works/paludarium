@@ -1474,7 +1474,13 @@ still follow 7.0 and are moving to master
   fc66b07da5f4). 7.0 holds its message to neither, so it gets past both.
   These are exceptions to following 7.0, so as not to copy holes in the
   restrictions that master closed. The differential tests do not compare
-  them, as the runners' kernel may or may not carry the fixes.
+  them, as the runners' kernel may or may not carry the fixes. A filter
+  also sees an `IORING_OP_CONNECT`'s destination (899bea8248ce, from 24
+  bytes for IPv6 since aa5d5f8e5023) and an `IORING_OP_SOCKET`'s type
+  without `SOCK_CLOEXEC` and `SOCK_NONBLOCK` (e66907c3ba22), as on Linux
+  master. Linux 7.0 gives a connection no data, so it refuses a filter that
+  expects the 24 bytes (`EMSGSIZE`), and leaves the flags in the type;
+  only unit tests check these.
   A process's
   whole exit cancels the requests its threads submitted at once, as Linux
   master does (`io_task_group_exiting`, 044e5f30b3e0). Linux 7.0, the kernel

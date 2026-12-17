@@ -2838,7 +2838,10 @@ kernel.
   request's `user_data`, operation and flags (with `IOSQE_ASYNC` for one
   that a drain or its operation hands to io-wq), the size of the
   operation's own data, and that data: an `IORING_OP_SOCKET`'s domain, type
-  and protocol, or an `IORING_OP_OPENAT`'s or `_OPENAT2`'s flags (with
+  (without `SOCK_CLOEXEC` and `SOCK_NONBLOCK`) and protocol, an
+  `IORING_OP_CONNECT`'s destination (its family once the address holds
+  it, and for IPv4 or IPv6 its port and address in network order once the
+  address holds them, from 16 and 24 bytes), or an `IORING_OP_OPENAT`'s or `_OPENAT2`'s flags (with
   `O_LARGEFILE` but with `O_PATH`), mode and resolve flags.
   `IO_URING_BPF_FILTER_DENY_REST` refuses every operation without a filter
   yet, and goes on refusing it when a filter is added for it later. The `struct io_uring_bpf` must

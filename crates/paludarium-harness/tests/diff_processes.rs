@@ -1562,6 +1562,9 @@ mod linux {
         processes_unix_pidfd_reaped => ("unix-pidfd-reaped", "process"),
         // SCM_CREDENTIALS that names a thread needs CAP_SYS_ADMIN.
         processes_unix_pidfd_thread => ("unix-pidfd-thread", "process", root),
+        // Linux master takes SO_RIGHTS_NOTRUNC, which 7.0 refuses
+        // (ENOPROTOOPT).
+        processes_unix_rights_notrunc => ("unix-rights-notrunc", "process", latest),
         processes_unix_socketpair => ("unix-socketpair", "process"),
         // Linux master keeps the thread that wrote or made a pair: 7.0 has no
         // SO_PASSPIDFD_THREAD, SCM_PIDFD_THREAD or SO_PEERPIDFD_THREAD.

@@ -601,6 +601,10 @@ paludarium は、まだ若いプロジェクトです。次のことは、今は
   比べず、ユニットテストで確かめています。4 未満の長さの `SO_PEERPIDFD` は `EINVAL` です
   （fa827805a629）。7.0 は pidfd を作り、番号の一部を渡します。データグラムとパケットの
   ソケットの `SIOCATMARK` は `EOPNOTSUPP` です（d119775f2bad）。7.0.0 は 0 と答えます。
+- **AF_UNIX のソケットの `SO_RIGHTS_NOTRUNC`**：Linux master に従います（fd8756fa1487、
+  de1c489b57c1）。CI のランナーのカーネルの Linux 7.0 は `ENOPROTOOPT` で断ります。
+  差分テストは、これを 7.0 では比べず、最新のカーネルのジョブ（`unix-rights-notrunc`）で
+  だけ比べます。ユニットテストでも確かめています。
 - **AF_UNIX のソケットのスレッドの pidfd**：`SO_PASSPIDFD_THREAD`・`SCM_PIDFD_THREAD`・
   `SO_PEERPIDFD_THREAD` は Linux master に従います（be3a5e06b9a1、e10899b2a0）。CI の
   ランナーのカーネルの Linux 7.0 にはどれもなく、これらのオプションを `ENOPROTOOPT` で

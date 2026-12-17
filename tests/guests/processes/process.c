@@ -24492,6 +24492,94 @@ static int unix_pidfd_thread_case(void) {
     return 0;
 }
 
+#ifndef SO_RIGHTS_NOTRUNC
+#define SO_RIGHTS_NOTRUNC 85
+#endif
+/* unix-rights-notrunc: setsockopt of SO_RIGHTS_NOTRUNC on `fd` with `value`
+   of `len` bytes at `at`, or at the value when `at` is NULL. */
+static long urn_set(int fd, int value, socklen_t len, const void *at) {
+    int buf[2] = {value, 0};
+    return pi_e(setsockopt(fd, SOL_SOCKET, SO_RIGHTS_NOTRUNC, at ? at : buf, len));
+}
+/* unix-rights-notrunc: what each kind of AF_UNIX socket says to
+   SO_RIGHTS_NOTRUNC (Linux master since fd8756fa1487 and de1c489b57c1):
+   alone, one end of a pair, a listener and the socket it accepted. Every
+   one takes 0 or 1 in exactly 4 bytes, the length looked at before the
+   value is read, and none can be read. With the option on, descriptors
+   still arrive whole, as nothing refuses them. */
+static int unix_rights_notrunc_case(void) {
+    static const int kinds[] = {SOCK_STREAM, SOCK_DGRAM, SOCK_SEQPACKET};
+    static const char *names[] = {"stream", "dgram", "seqpacket"};
+    const void *bad = (const void *)8;
+    for (int k = 0; k < 3; k++) {
+        int pair[2], fds[4], n = 0;
+        if (socketpair(AF_UNIX, kinds[k], 0, pair)) return 190;
+        fds[n++] = socket(AF_UNIX, kinds[k], 0);
+        fds[n++] = pair[0];
+        int listener = -1;
+        if (kinds[k] != SOCK_DGRAM) {
+            struct sockaddr_un addr = {.sun_family = AF_UNIX};
+            snprintf(addr.sun_path + 1, sizeof addr.sun_path - 1, "urn-%d-%d", getpid(), k);
+            socklen_t alen = offsetof(struct sockaddr_un, sun_path) + 1 + strlen(addr.sun_path + 1);
+            listener = socket(AF_UNIX, kinds[k], 0);
+            int client = socket(AF_UNIX, kinds[k], 0);
+            if (listener < 0 || client < 0 || bind(listener, (struct sockaddr *)&addr, alen) ||
+                listen(listener, 1))
+                return 191;
+            urn_set(listener, 1, 4, NULL); /* ENOPROTOOPT on 7.0 */
+            if (connect(client, (struct sockaddr *)&addr, alen)) return 191;
+            int accepted = accept(listener, NULL, NULL);
+            if (accepted < 0) return 192;
+            fds[n++] = listener;
+            fds[n++] = accepted;
+            close(client);
+        }
+        for (int i = 0; i < n; i++) {
+            int value = -7;
+            socklen_t len = sizeof value;
+            long got = pi_e(getsockopt(fds[i], SOL_SOCKET, SO_RIGHTS_NOTRUNC, &value, &len));
+            long r[8] = {urn_set(fds[i], 1, 4, NULL), 0, 0, 0, 0, 0, 0, 0};
+            r[1] = urn_set(fds[i], 0, 4, NULL);
+            r[2] = urn_set(fds[i], 2, 4, NULL);
+            r[3] = urn_set(fds[i], -1, 4, NULL);
+            r[4] = urn_set(fds[i], 1, 3, NULL);
+            r[5] = urn_set(fds[i], 1, 8, NULL);
+            r[6] = urn_set(fds[i], 1, 8, bad);
+            r[7] = urn_set(fds[i], 1, 4, bad);
+            printf("%s[%d]: on=%ld off=%ld two=%ld minus=%ld short=%ld long=%ld long-bad=%ld bad=%ld get=%ld,%d\n",
+                   names[k], i, r[0], r[1], r[2], r[3], r[4], r[5], r[6], r[7], got, value);
+        }
+        /* Two descriptors to a receiver with the option on. */
+        urn_set(pair[1], 1, 4, NULL);
+        int passed[2] = {pair[0], pair[0]};
+        char data = 'r', cbuf[CMSG_SPACE(sizeof passed)] = {0};
+        struct iovec iov = {&data, 1};
+        struct msghdr m = {.msg_iov = &iov, .msg_iovlen = 1, .msg_control = cbuf,
+                           .msg_controllen = sizeof cbuf};
+        struct cmsghdr *c = CMSG_FIRSTHDR(&m);
+        c->cmsg_level = SOL_SOCKET;
+        c->cmsg_type = SCM_RIGHTS;
+        c->cmsg_len = CMSG_LEN(sizeof passed);
+        memcpy(CMSG_DATA(c), passed, sizeof passed);
+        if (sendmsg(pair[0], &m, 0) != 1) return 193;
+        memset(cbuf, 0, sizeof cbuf);
+        m.msg_controllen = sizeof cbuf;
+        long r = pi_e(recvmsg(pair[1], &m, MSG_DONTWAIT));
+        c = CMSG_FIRSTHDR(&m);
+        int count = c && c->cmsg_type == SCM_RIGHTS ? (int)((c->cmsg_len - CMSG_LEN(0)) / sizeof(int)) : 0;
+        printf("%s: recv=%ld fds=%d ctrunc=%d\n", names[k], r, count, !!(m.msg_flags & MSG_CTRUNC));
+        for (int i = 0; i < count; i++) {
+            int got;
+            memcpy(&got, CMSG_DATA(c) + i * sizeof(int), sizeof got);
+            close(got);
+        }
+        for (int i = 0; i < n; i++) close(fds[i]);
+        close(pair[1]);
+    }
+    fflush(stdout);
+    return 0;
+}
+
 #ifndef SO_PASSPIDFD_THREAD
 #define SO_PASSPIDFD_THREAD 86
 #endif
@@ -51422,6 +51510,7 @@ int main(int argc, char **argv) {
     if (!strcmp(mode, "unix-thread-pidfds")) return unix_thread_pidfds_case();
     if (!strcmp(mode, "pid-namespace-kept")) return pid_namespace_kept_case();
     if (!strcmp(mode, "unix-pid-namespace")) return unix_pid_namespace_case();
+    if (!strcmp(mode, "unix-rights-notrunc")) return unix_rights_notrunc_case();
     if (!strcmp(mode, "unix-peercred")) {
         /* SO_PEERCRED and SO_PEERPIDFD of AF_UNIX sockets from socket()
            (af_unix.c): none before listen or connect, the listen()er's own

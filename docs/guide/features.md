@@ -1145,6 +1145,14 @@ kernel.
   `EAGAIN`, while a stream send of no bytes passes nothing and gives 0.
   Descriptors already waiting are still read.
 
+- Every AF_UNIX socket takes `SO_RIGHTS_NOTRUNC`, as Linux master does,
+  as an `int` of exactly 4 bytes, 0 or 1: another length is `EINVAL` before
+  the value is read, another value `EINVAL` too, and the option cannot be
+  read (`ENOPROTOOPT`). On Linux it gives a receiver the error in the place
+  of a descriptor a security module refuses, where the descriptors would be
+  cut off there; nothing refuses a descriptor here, so it changes no
+  message and is not kept.
+
 - A socket a listener accepts takes the listener's `SO_PASSCRED`,
   `SO_PASSPIDFD`, `SO_PASSPIDFD_THREAD`, `SO_PASSSEC` and `SO_PASSRIGHTS`
   as they were when the client connected. An inet socket refuses these

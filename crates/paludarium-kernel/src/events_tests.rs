@@ -1196,6 +1196,47 @@ fn only_an_af_unix_stream_has_a_mark() {
         }
     }
 }
+/// Every AF_UNIX socket takes `SO_RIGHTS_NOTRUNC` as an `int` of exactly 4
+/// bytes, 0 or 1, and it cannot be read (Linux master since fd8756fa1487 and
+/// de1c489b57c1).
+#[test]
+fn an_af_unix_socket_takes_rights_notrunc_as_0_or_1() {
+    let mut f = Fixture::new();
+    let invalid = Errno::EINVAL.to_syscall_return();
+    for kind in [1, 2, 5] {
+        let alone = f.ret(41, [1, kind, 0, 0, 0, 0]);
+        assert_eq!(f.ret(53, [1, kind, 0, DATA, 0, 0]), 0);
+        let mut raw = [0; 4];
+        f.mem.read(GuestAddr(DATA), &mut raw).unwrap();
+        for fd in [alone, u64::from(u32::from_le_bytes(raw))] {
+            let set = |f: &mut Fixture, value: i32, len: u64| {
+                f.mem
+                    .write(GuestAddr(DATA + 0x200), &value.to_le_bytes())
+                    .unwrap();
+                f.ret(54, [fd, 1, 85, DATA + 0x200, len, 0])
+            };
+            assert_eq!(set(&mut f, 1, 4), 0);
+            assert_eq!(set(&mut f, 0, 4), 0);
+            assert_eq!(set(&mut f, 2, 4), invalid);
+            assert_eq!(set(&mut f, -1, 4), invalid);
+            assert_eq!(set(&mut f, 1, 3), invalid);
+            assert_eq!(set(&mut f, 1, 8), invalid);
+            // The length is looked at before the value is read.
+            assert_eq!(f.ret(54, [fd, 1, 85, 8, 8, 0]), invalid);
+            assert_eq!(
+                f.ret(54, [fd, 1, 85, 8, 4, 0]),
+                Errno::EFAULT.to_syscall_return()
+            );
+            f.mem
+                .write(GuestAddr(DATA + 0x208), &4u32.to_le_bytes())
+                .unwrap();
+            assert_eq!(
+                f.ret(55, [fd, 1, 85, DATA + 0x200, DATA + 0x208, 0]),
+                Errno(92).to_syscall_return()
+            );
+        }
+    }
+}
 #[test]
 fn inet_sockets_need_a_network() {
     let mut f = Fixture::new();

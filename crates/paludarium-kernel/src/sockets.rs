@@ -2954,6 +2954,9 @@ const SO_PEERCRED: u32 = 17;
 const SO_PASSPIDFD: u32 = 76;
 const SO_PEERPIDFD: u32 = 77;
 const SO_PASSRIGHTS: u32 = 83;
+/// An AF_UNIX option of Linux master (fd8756fa1487) that receives a
+/// descriptor refused by a security module as its error, not cut off.
+const SO_RIGHTS_NOTRUNC: u32 = 85;
 const SO_PASSPIDFD_THREAD: u32 = 86;
 const SO_PEERPIDFD_THREAD: u32 = 87;
 /// The control message of a pidfd of a message's sender.
@@ -3203,8 +3206,12 @@ pub(crate) fn buffer_size(value: i32, forced: bool, least: i32) -> i32 {
 /// stream read waits for ([`receive_with`]; 0 is 1, and a negative value
 /// `INT_MAX`), and `SO_PEEK_OFF` where a peek starts (any value, a negative
 /// one for none). `SO_RCVTIMEO` and `SO_SNDTIMEO` take a
-/// `timeval` ([`Timeout`]). Capabilities are not checked here, so the options
-/// that need `CAP_NET_ADMIN` are set as for root.
+/// `timeval` ([`Timeout`]). `SO_RIGHTS_NOTRUNC`, of Linux master, takes
+/// only an `int` of exactly 4 bytes, 0 or 1 (EINVAL otherwise, the length
+/// looked at before the value is read); it changes nothing here, where no
+/// security module refuses a descriptor, so it is not kept. Capabilities are
+/// not checked here, so the options that need `CAP_NET_ADMIN` are set as for
+/// root.
 fn set_option(c: &mut Context<'_>, a: [u64; 6]) -> Result<u64, Errno> {
     let file = socket(c, a[0])?;
     set_option_on(c, a, &file)
@@ -3221,7 +3228,7 @@ fn set_option_on(
     }
     let name = a[2] as u32;
     let len = a[4] as u32 as i32;
-    if len < 4 {
+    if len < 4 || name == SO_RIGHTS_NOTRUNC && len != 4 {
         return Err(Errno::EINVAL);
     }
     let value = i32::from_le_bytes(
@@ -3230,6 +3237,13 @@ fn set_option_on(
             .map_err(|_| Errno::EFAULT)?,
     );
     let on = value != 0;
+    if name == SO_RIGHTS_NOTRUNC {
+        return if matches!(value, 0 | 1) {
+            Ok(0)
+        } else {
+            Err(Errno::EINVAL)
+        };
+    }
     if let Some(result) = set_filter(c, socket, name, a[3], len, value) {
         return result;
     }

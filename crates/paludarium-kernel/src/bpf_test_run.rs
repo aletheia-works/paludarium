@@ -444,8 +444,10 @@ struct Back<'a> {
     numbers: Vec<(usize, u32)>,
 }
 
-/// Gives back each buffer in turn, then its numbers. A copy that faults
-/// ends it (`EFAULT`), leaving what it wrote up to the page that faults; a
+/// Gives back each buffer in turn, then its numbers. A copy that faults,
+/// of a buffer or of a number (whose bytes may lie across two pages of an
+/// attribute that is not aligned), ends it (`EFAULT`), leaving what it
+/// wrote up to the page that faults; a
 /// buffer cut to its room ends it after its numbers (`ENOSPC`), so that
 /// nothing after it is given back.
 fn give_back(c: &Context<'_>, attr: u64, back: &[Back<'_>]) -> Result<(), Errno> {
@@ -456,7 +458,7 @@ fn give_back(c: &Context<'_>, attr: u64, back: &[Back<'_>]) -> Result<(), Errno>
             crate::bpf::copy_partly(c, buffer.to, &buffer.bytes[..fits])?;
         }
         for &(at, number) in &buffer.numbers {
-            crate::bpf::write(c, attr.wrapping_add(at as u64), &number.to_le_bytes())?;
+            crate::bpf::copy_partly(c, attr.wrapping_add(at as u64), &number.to_le_bytes())?;
         }
         if fits < whole {
             return Err(ENOSPC);

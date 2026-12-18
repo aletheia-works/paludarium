@@ -185,11 +185,13 @@ fn a_test_run_gives_back_what_it_gave() {
     }
     // The attribute across a page the run may write and one it may only
     // read, so that the numbers it gives back fault from one field on:
-    // which were written says in what order they go.
+    // which were written says in what order they go. Where the page ends
+    // within a number, the bytes of it before the end say how much of it
+    // a write that faults leaves.
     const MPROTECT: u64 = 10;
     const SHUT: u64 = DATA + 0x18000;
     assert_eq!(e.call(MPROTECT, [SHUT, PAGE_SIZE, 1, 0, 0, 0]), 0);
-    for before in [8u64, 16, 40] {
+    for before in [6u64, 8, 14, 16, 38, 40, 46] {
         for with_context in [false, true] {
             let attr = SHUT - before;
             e.packet([0; 6], 0x0800, 64);
@@ -201,9 +203,7 @@ fn a_test_run_gives_back_what_it_gave() {
             let mut bytes = run.bytes();
             // Words the run would write, set apart to see which it did.
             for at in [4usize, 12, 36, 44] {
-                if at + 4 <= before as usize {
-                    bytes[at..at + 4].copy_from_slice(&0xeeee_eeeeu32.to_le_bytes());
-                }
+                bytes[at..at + 4].copy_from_slice(&0xeeee_eeeeu32.to_le_bytes());
             }
             if !with_context {
                 bytes[44..48].fill(0);

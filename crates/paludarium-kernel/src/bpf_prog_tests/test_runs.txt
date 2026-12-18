@@ -598,9 +598,17 @@
 5000 out at the end room 5001, context in from before the memory, a tail not 0: -7 retval 0 size 5001 duration 0 ctx size 192 packet cf5937dbf82aa9c5 context f06f8125872b0805
 5000 out at the end room 5001, context in to past the end: -14 retval 0 size 5001 duration 0 ctx size 192 packet a8c7f832281a39c5 context f06f8125872b0805
 5000 out at the end room 5001, context in with a field it may not give: -22 retval 0 size 5001 duration 0 ctx size 192 packet cf5937dbf82aa9c5 context f06f8125872b0805
-attribute 8 before a page it may not write, context false: -14 words eeeeeeee 0 0 0
-attribute 8 before a page it may not write, context true: -14 words eeeeeeee 0 0 c0
-attribute 16 before a page it may not write, context false: -14 words 32 40 0 0
-attribute 16 before a page it may not write, context true: -14 words 32 40 0 c0
+attribute 6 before a page it may not write, context false: -14 words eeeeeeee eeeeeeee eeeeeeee 0
+attribute 6 before a page it may not write, context true: -14 words eeeeeeee eeeeeeee eeeeeeee eeeeeeee
+attribute 8 before a page it may not write, context false: -14 words eeeeeeee eeeeeeee eeeeeeee 0
+attribute 8 before a page it may not write, context true: -14 words eeeeeeee eeeeeeee eeeeeeee eeeeeeee
+attribute 14 before a page it may not write, context false: -14 words eeeeeeee eeee0040 eeeeeeee 0
+attribute 14 before a page it may not write, context true: -14 words eeeeeeee eeee0040 eeeeeeee eeeeeeee
+attribute 16 before a page it may not write, context false: -14 words 32 40 eeeeeeee 0
+attribute 16 before a page it may not write, context true: -14 words 32 40 eeeeeeee eeeeeeee
+attribute 38 before a page it may not write, context false: -14 words 32 40 eeee0000 0
+attribute 38 before a page it may not write, context true: -14 words 32 40 eeee0000 eeeeeeee
 attribute 40 before a page it may not write, context false: 0 words 32 40 0 0
-attribute 40 before a page it may not write, context true: -14 words 32 40 0 c0
+attribute 40 before a page it may not write, context true: -14 words 32 40 0 eeeeeeee
+attribute 46 before a page it may not write, context false: 0 words 32 40 0 0
+attribute 46 before a page it may not write, context true: -14 words 32 40 0 eeee00c0

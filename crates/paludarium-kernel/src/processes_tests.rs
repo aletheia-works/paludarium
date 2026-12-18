@@ -1409,6 +1409,84 @@ mod process {
         assert_eq!(syscall(&mut k, &mut t, &m, 127, [DATA, 8, 0, 0, 0, 0]), 0);
         assert_eq!(m.read_u64(GuestAddr(DATA)).unwrap() & 1 << 16, 0);
     }
+    /// A child its parent traces is not reaped as it exits, neither one
+    /// `CLONE_AUTOREAP` made nor one whose parent ignores SIGCHLD: its
+    /// parent, as its tracer, waits for it, whatever its exit signal.
+    #[test]
+    fn a_child_its_parent_traces_waits_to_be_reaped() {
+        const AUTOREAP: u64 = 1 << 34;
+        let (mut k, mut t, m) = setup();
+        let clone3 = |k: &mut Kernel, t: &mut Thread, flags: u64, signal: u64| {
+            let words = [flags, 0, 0, 0, signal, 0, 0, 0, 0, 0, 0];
+            m.write(GuestAddr(DATA + 512), &words.map(u64::to_le_bytes).concat())
+                .unwrap();
+            syscall(k, t, &m, 435, [DATA + 512, 88, 0, 0, 0, 0])
+        };
+        let pid = clone3(&mut k, &mut t, AUTOREAP, 0);
+        let (mut c, mut ct) = k.take_child().unwrap();
+        let cm = c.take_spawn_memory().unwrap();
+        // PTRACE_TRACEME.
+        assert_eq!(syscall(&mut c, &mut ct, &cm, 101, [0; 6]), 0);
+        finish(&mut c, &mut ct, &cm, ExitStatus::Exited(3));
+        // wait4 without __WALL: the tracer takes it whatever its signal.
+        assert_eq!(
+            syscall(&mut k, &mut t, &m, 61, [pid, DATA, 0, 0, 0, 0]),
+            pid
+        );
+        assert_eq!(m.read_u64(GuestAddr(DATA)).unwrap() & 0xffff, 3 << 8);
+        // SIGCHLD ignored.
+        m.write(
+            GuestAddr(DATA + 256),
+            &[1u64, 0, 0, 0].map(u64::to_le_bytes).concat(),
+        )
+        .unwrap();
+        assert_eq!(
+            syscall(&mut k, &mut t, &m, 13, [17, DATA + 256, 0, 8, 0, 0]),
+            0
+        );
+        let (mut c, mut ct, cm) = fork(&mut k, &mut t, &m);
+        let pid = u64::from(ct.tid);
+        assert_eq!(syscall(&mut c, &mut ct, &cm, 101, [0; 6]), 0);
+        finish(&mut c, &mut ct, &cm, ExitStatus::Exited(4));
+        assert_eq!(
+            syscall(&mut k, &mut t, &m, 61, [pid, DATA, 0, 0, 0, 0]),
+            pid
+        );
+        assert_eq!(m.read_u64(GuestAddr(DATA)).unwrap() & 0xffff, 4 << 8);
+        // A parent that lets such a child go, by exiting, reaps it then: the
+        // subreaper above does not get it.
+        let ignore = [1u64, 0, 0, 0].map(u64::to_le_bytes).concat();
+        m.write(
+            GuestAddr(DATA + 256),
+            &[0u64; 4].map(u64::to_le_bytes).concat(),
+        )
+        .unwrap();
+        assert_eq!(
+            syscall(&mut k, &mut t, &m, 13, [17, DATA + 256, 0, 8, 0, 0]),
+            0
+        );
+        assert_eq!(syscall(&mut k, &mut t, &m, 157, [36, 1, 0, 0, 0, 0]), 0);
+        let (mut c, mut ct, cm) = fork(&mut k, &mut t, &m);
+        cm.write(GuestAddr(DATA + 256), &ignore).unwrap();
+        assert_eq!(
+            syscall(&mut c, &mut ct, &cm, 13, [17, DATA + 256, 0, 8, 0, 0]),
+            0
+        );
+        let (mut g, mut gt, gm) = fork(&mut c, &mut ct, &cm);
+        let grandchild = u64::from(gt.tid);
+        assert_eq!(syscall(&mut g, &mut gt, &gm, 101, [0; 6]), 0);
+        finish(&mut g, &mut gt, &gm, ExitStatus::Exited(5));
+        let child = u64::from(ct.tid);
+        finish(&mut c, &mut ct, &cm, ExitStatus::Exited(0));
+        assert_eq!(
+            syscall(&mut k, &mut t, &m, 61, [grandchild, 0, 0, 0, 0, 0]),
+            Errno(10).to_syscall_return()
+        );
+        assert_eq!(
+            syscall(&mut k, &mut t, &m, 61, [child, 0, 0, 0, 0, 0]),
+            child
+        );
+    }
     /// `CLONE_PIDFD` (0x1000) puts a close-on-exec pidfd of the child, open
     /// for reading and writing, in the caller's table after the child's copy
     /// of it, and writes its number: for `clone` where `CLONE_PARENT_SETTID`

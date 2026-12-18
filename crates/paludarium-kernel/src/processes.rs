@@ -1899,10 +1899,12 @@ impl Processes {
                     entry.arrived = arrival();
                     entry.exit_signal = signals::SIGCHLD;
                 }
+                // One still traced is its tracer's to wait for first.
                 reaped = entries
                     .get(&orphan)
                     .is_some_and(|entry| entry.status.is_some())
-                    && Self::notify_parent(&entries, orphan);
+                    && self.traces.tracer_of(orphan).is_none()
+                    && Self::notify_parent(&entries, orphan, false);
             }
             // The exiting init of a nested PID namespace reaps a child that
             // has already exited itself, as zap_pid_ns_processes does.
@@ -1930,7 +1932,7 @@ impl Processes {
             // Its tracer hears of the exit first; its parent once the
             // tracer has waited for it or let it go (`EXIT_TRACE`).
             self.traced_exit(&entries, pid, tracer);
-        } else if Self::notify_parent(&entries, pid) {
+        } else if Self::notify_parent(&entries, pid, self.traces.tracer_of(pid).is_some()) {
             self.release(&mut entries, pid);
         }
         self.changed.notify();
@@ -1990,8 +1992,29 @@ impl Processes {
         if entries
             .get(&pid)
             .is_some_and(|entry| entry.status.is_some())
-            && Self::notify_parent(&entries, pid)
+            && Self::notify_parent(&entries, pid, false)
         {
+            self.release(&mut entries, pid);
+        }
+        drop(entries);
+        self.changed.notify();
+    }
+    /// Process `pid`, traced by its parent, is no longer traced: if it has
+    /// exited and would have been reaped at once but for that (`CLONE_AUTOREAP`,
+    /// or a parent that ignores `SIGCHLD` or set `SA_NOCLDWAIT`), it is
+    /// reaped now, as Linux's `__ptrace_detach` does.
+    pub(crate) fn parent_untraced(&self, pid: u32) {
+        let mut entries = self.entries.lock().unwrap_or_else(PoisonError::into_inner);
+        let reap = entries.get(&pid).is_some_and(|entry| {
+            entry.status.is_some()
+                && !entry.held
+                && (entry.autoreap
+                    || entries.get(&entry.parent).is_some_and(|parent| {
+                        let (ignored, no_wait) = parent.group.child_exit_disposition();
+                        ignored || no_wait
+                    }))
+        });
+        if reap {
             self.release(&mut entries, pid);
         }
         drop(entries);
@@ -2067,7 +2090,10 @@ impl Processes {
             if let Some(other) = entries.get_mut(&init) {
                 other.held = false;
             }
-            if Self::notify_parent(entries, init) {
+            let traced = entries
+                .get(&init)
+                .is_some_and(|entry| self.traces.tracer_of(init) == Some(entry.parent));
+            if Self::notify_parent(entries, init, traced) {
                 self.release(entries, init);
             }
         }
@@ -2150,9 +2176,10 @@ impl Processes {
     /// sends SIGCHLD to a parent that ignores it or set SA_NOCLDWAIT is to be
     /// reaped at once (true), and with SIGCHLD ignored the parent gets no
     /// signal. A child made with `CLONE_AUTOREAP` is also reaped at once and
-    /// sends no signal. A child reaped this way does not add its CPU time to
-    /// the parent's children's, as in Linux, where only a wait adds it.
-    fn notify_parent(entries: &BTreeMap<u32, Entry>, pid: u32) -> bool {
+    /// sends no signal. One `traced` is neither: its tracer waits for it.
+    /// A child reaped this way does not add its CPU time to the parent's
+    /// children's, as in Linux, where only a wait adds it.
+    fn notify_parent(entries: &BTreeMap<u32, Entry>, pid: u32, traced: bool) -> bool {
         let Some(entry) = entries.get(&pid) else {
             return false;
         };
@@ -2179,10 +2206,11 @@ impl Processes {
         } else {
             signals::SIGCHLD
         };
-        let reap = number == signals::SIGCHLD && (ignored || no_wait);
+        let reap = !traced && number == signals::SIGCHLD && (ignored || no_wait);
         // CLONE_AUTOREAP: reaped at once, with no signal, whatever the
         // parent does with SIGCHLD; the parent's waits still wake.
-        let (reap, ignored) = (reap || entry.autoreap, ignored || entry.autoreap);
+        let autoreap = !traced && entry.autoreap;
+        let (reap, ignored) = (reap || autoreap, ignored || autoreap);
         let (code, status) = match status {
             ExitStatus::Signaled(signal) if entry.dumped => (signals::CLD_DUMPED, signal),
             ExitStatus::Signaled(signal) => (signals::CLD_KILLED, signal),

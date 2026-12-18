@@ -7458,7 +7458,9 @@ master の動作を確かめており、本物のカーネルとは比べてい�
   `CLONE_CLEAR_SIGHAND` は、`execve` と同じように子のシグナルの処理の設定を戻します。`set_tid` は上の PID
   名前空間で書いたとおりで、`CLONE_INTO_CGROUP` は `EINVAL` を返します。Linux master と同じく、
   `CLONE_AUTOREAP` で作った子は、そのときの親が誰であっても終わったときに刈り取られ、
-  シグナルを送りません（その子を待つ wait は `ECHILD` で終わります）。終了シグナルと
+  シグナルを送りません（その子を待つ wait は `ECHILD` で終わります）。ただし親が
+  トレースしているあいだは、親がトレーサーとしてその子を待ち、親がトレースをやめたときに、
+  Linux の `__ptrace_detach` と同じく刈り取られます。終了シグナルと
   `CLONE_PARENT` は付けられず、その子自身も `CLONE_PARENT` を使えません（`EINVAL`）。
   `CLONE_NNP` は子に `no_new_privs` を付けます。どちらも `CLONE_THREAD` とは使えません
   （`EINVAL`）。`CLONE_PIDFD` は、子の close-on-exec の pidfd（`CLONE_THREAD` では
@@ -7688,7 +7690,9 @@ master の動作を確かめており、本物のカーネルとは比べてい�
 - 子が終わると、`clone` で指定したシグナルを、`SIGCHLD` と同じ siginfo を付けて親に送ります。
   何も指定していなければ送りません。子を作ったあとで親がプログラムを実行していれば、
   `SIGCHLD` を送ります。親が `SIGCHLD` を無視しているか `SA_NOCLDWAIT` を付けているときに
-  すぐ回収されるのは、`SIGCHLD` を送る子だけです。停止と再開は、いつも `SIGCHLD` で知らせます。
+  すぐ回収されるのは、`SIGCHLD` を送り、親がトレースしていない子だけです。親がトレースしている
+  子は親が待つもので、親がトレースをやめたときに回収されます。停止と再開は、いつも `SIGCHLD` で
+  知らせます。
 
 - `waitid` は、Linux と同じ確かめ方と書き出し方をします。報告する子がないときは、
   エラーのときも含めて siginfo の項目を 0 にします。終わった子は、`WEXITED` か
@@ -7700,7 +7704,8 @@ master の動作を確かめており、本物のカーネルとは比べてい�
   `si_uid` と `waitid` の `si_uid` は子の実ユーザー ID で、`SIGCHLD` が保留中に届いた次の
   `SIGCHLD` は、Linux と同じく捨てます。
   `SIGCHLD` を無視するか `SA_NOCLDWAIT` を設定したプロセスの子は、終了シグナルが
-  `SIGCHLD` なら、Linux の `do_notify_parent` と同じく終わったその場で回収します。
+  `SIGCHLD` でトレースされていなければ、Linux の `do_notify_parent` と同じく終わったその場で
+  回収します。
   待ちはそうした子が終わるまで待ってから `ECHILD` で失敗し、その CPU 時間は親の
   子の分に足しません。`SIGCHLD` を無視しているときは、ブロック中でも `SIGCHLD` を
   保留しません。それより前にできたゾンビは、待ちのために残ります。

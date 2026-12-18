@@ -52943,6 +52943,41 @@ int main(int argc, char **argv) {
         if (pid == 0) _exit(6);
         result("other-signal", waitpid(pid, &status, __WALL) == pid);
         result("other-status", WEXITSTATUS(status));
+        /* One its parent traces is not reaped: its parent, as its tracer,
+           waits for it. */
+        pid = child();
+        if (pid == 0) {
+            ptrace(PTRACE_TRACEME, 0, 0, 0);
+            _exit(7);
+        }
+        result("traced-wait", waitpid(pid, &status, 0) == pid);
+        result("traced-status", WEXITSTATUS(status));
+        /* A parent that lets such a zombie go, by exiting, reaps it then:
+           the subreaper above does not get it. */
+        prctl(PR_SET_CHILD_SUBREAPER, 1);
+        signal(SIGCHLD, SIG_DFL);
+        int ready[2];
+        if (pipe(ready)) return 91;
+        pid_t middle = child();
+        if (middle == 0) {
+            signal(SIGCHLD, SIG_IGN);
+            pid_t traced = child();
+            if (traced == 0) {
+                ptrace(PTRACE_TRACEME, 0, 0, 0);
+                _exit(8);
+            }
+            siginfo_t seen;
+            int kept = waitid(P_PID, traced, &seen, WEXITED | WNOWAIT) == 0;
+            if (write(ready[1], &traced, sizeof traced) != sizeof traced) _exit(6);
+            _exit(kept);
+        }
+        pid_t traced = 0;
+        if (read(ready[0], &traced, sizeof traced) != sizeof traced) return 92;
+        waitpid(middle, &status, 0);
+        result("untraced-kept", WEXITSTATUS(status));
+        errno = 0;
+        result("untraced-adopted", waitpid(traced, &status, WNOHANG) == traced);
+        result("untraced-errno", errno);
         return 0;
     }
     if (!strcmp(mode, "reparent")) {
@@ -54431,6 +54466,17 @@ int main(int argc, char **argv) {
         sigpending(&pending);
         result("autoreap-sigchld", sigismember(&pending, SIGCHLD));
         sigprocmask(SIG_UNBLOCK, &chld, NULL);
+        /* Traced by its parent, it is not reaped: its parent, as its tracer,
+           waits for it. */
+        fflush(stdout);
+        pid = clone3(&args, sizeof args);
+        if (pid == 0) {
+            ptrace(PTRACE_TRACEME, 0, 0, 0);
+            _exit(3);
+        }
+        waited = waitpid(pid, &status, __WALL);
+        result("autoreap-traced", waited == pid);
+        result("autoreap-traced-status", WEXITSTATUS(status));
         /* no_new_privs in the child alone. */
         struct clone3_args private = {nnp, 0, 0, 0, SIGCHLD, 0, 0, 0};
         pid = clone3(&private, sizeof private);

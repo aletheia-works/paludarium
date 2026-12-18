@@ -687,6 +687,9 @@ impl crate::Processes {
         drop(tracee);
         if exited && tid == pid {
             self.exit_untraced(pid);
+        } else if tid == pid {
+            // An exit its parent, as its tracer, held may be reaped now.
+            self.parent_untraced(pid);
         } else if exited {
             self.free_traced(tid);
         }

@@ -8898,7 +8898,9 @@ kernel.
   `set_tid` is as under the PID namespaces above, and `CLONE_INTO_CGROUP`
   gives `EINVAL`. As in Linux master, `CLONE_AUTOREAP` makes a child that
   is reaped as it exits, whatever its parent then is, with no signal (a
-  wait for it ends with `ECHILD`); it takes no exit signal and no
+  wait for it ends with `ECHILD`), but while its parent traces it the
+  parent waits for it as its tracer, and it is reaped when the parent lets
+  it go, as Linux's `__ptrace_detach` reaps it; it takes no exit signal and no
   `CLONE_PARENT`, and the child may not use `CLONE_PARENT` itself
   (`EINVAL`). `CLONE_NNP` gives the child `no_new_privs`. Neither goes
   with `CLONE_THREAD` (`EINVAL`). `CLONE_PIDFD` puts a close-on-exec pidfd
@@ -9161,8 +9163,10 @@ kernel.
 
 - A child's exit sends its parent the signal `clone` named, with the siginfo
   of a `SIGCHLD`, or none; but `SIGCHLD` if the parent has run a program
-  since it made the child. Only a child that sends `SIGCHLD` is reaped at
-  once when the parent ignores `SIGCHLD` or set `SA_NOCLDWAIT`. Stops and
+  since it made the child. Only a child that sends `SIGCHLD` and that the
+  parent does not trace is reaped at once when the parent ignores
+  `SIGCHLD` or set `SA_NOCLDWAIT`; one it traces waits for it, and is
+  reaped when it lets the child go. Stops and
   continues are always told by `SIGCHLD`.
 
 - `waitid` follows Linux's checks and copy-out: its siginfo fields are zero
@@ -9176,7 +9180,8 @@ kernel.
   child's real user ID, and a `SIGCHLD` sent
   while one is pending is dropped, as Linux does. A child of a process that
   ignores `SIGCHLD` or set `SA_NOCLDWAIT` is reaped as it exits, as Linux's
-  `do_notify_parent` does when its exit signal is `SIGCHLD`: a wait blocks
+  `do_notify_parent` does when its exit signal is `SIGCHLD` and it is not
+  traced: a wait blocks
   until such children have exited, then fails with `ECHILD`, their CPU time
   does not join the parent's children's, and with `SIGCHLD` ignored no
   `SIGCHLD` is queued, even while blocked. A zombie from before stays for a

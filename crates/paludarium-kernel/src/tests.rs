@@ -8273,6 +8273,44 @@ mod io_uring {
     }
 
     #[test]
+    fn a_write_from_a_registered_buffer_waits_for_the_write_in_progress() {
+        use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
+        let mut f = fixture();
+        let r = ring(&mut f);
+        let (vec, buf) = (DATA + 0x100, DATA + 0x800);
+        iovecs(&f, vec, &[(buf, 0x100)]);
+        assert_eq!(f.ret(427, &[r.fd, 0, vec, 1]), 0);
+        f.mem.write(GuestAddr(DATA), b"/tmp/fixed\0").unwrap();
+        let fd = f.ret(2, &[DATA, 0o102, 0o600]);
+        let lock = f
+            .kernel
+            .files
+            .descriptor(fd)
+            .unwrap()
+            .file
+            .write_lock()
+            .unwrap();
+        // Another write is between two of its pieces: it holds the lock a
+        // while, and the registered buffer's write must not land in it.
+        let done = Arc::new(AtomicBool::new(false));
+        let (holding, held) = std::sync::mpsc::channel();
+        let writer = {
+            let done = Arc::clone(&done);
+            std::thread::spawn(move || {
+                let _held = lock.lock().unwrap();
+                holding.send(()).unwrap();
+                std::thread::sleep(std::time::Duration::from_millis(100));
+                done.store(true, SeqCst);
+            })
+        };
+        held.recv().unwrap();
+        f.mem.write(GuestAddr(buf), b"pinned").unwrap();
+        assert_eq!(one(&mut f, &r, &fixed(WRITE_FIXED, fd, 0, buf, 6, 0)), 6);
+        assert!(done.load(SeqCst));
+        writer.join().unwrap();
+    }
+
+    #[test]
     fn registered_buffers_transfer_within_themselves() {
         let mut f = fixture();
         let r = ring(&mut f);
@@ -10164,6 +10202,28 @@ mod io_uring {
         assert_eq!(f.ret(11, &[r.sqes, 4096]), 0);
         assert_eq!(f.ret(3, &[r.fd]), 0);
         assert_eq!(f.ret(1, &[write, DATA, 2]), errno(Errno::EPIPE));
+    }
+
+    #[test]
+    fn a_ring_s_write_of_an_unreadable_buffer_goes_as_far_as_the_file_reads_it() {
+        let mut f = fixture();
+        let r = ring(&mut f);
+        f.mem
+            .write(GuestAddr(DATA + 0x100), b"/dev/null\0")
+            .unwrap();
+        let null = f.ret(2, &[DATA + 0x100, 1, 0]);
+        f.mem.write(GuestAddr(DATA + 0x140), b"/pa\0").unwrap();
+        let file = f.ret(2, &[DATA + 0x140, 0o102, 0o600]);
+        // Two pages, the second unmapped.
+        let page = f.ret(9, &[0, 0x2000, 3, 0x22, u64::MAX, 0]);
+        assert_eq!(f.ret(11, &[page + 0x1000, 0x1000]), 0);
+        let found = [
+            one(&mut f, &r, &rw(WRITE, null, 0, page + 0x1000, 16)),
+            one(&mut f, &r, &rw(WRITE, file, 0, page, 0x2000)),
+            one(&mut f, &r, &rw(WRITE, file, 0, page + 0x1000, 16)),
+        ];
+        // /dev/null never reads it; a regular file takes the first page.
+        assert_eq!(found, [16, 0x1000, -14]);
     }
 
     #[test]
@@ -26594,6 +26654,293 @@ fn a_regular_file_write_takes_the_bytes_before_the_fault() {
 }
 
 #[test]
+fn the_memory_devices_count_a_write_of_any_length_unread() {
+    let mut f = fixture();
+    let open = |f: &mut Fixture, path: &[u8]| {
+        let path = put(f, 0, path);
+        f.ret(2, &[path, 1])
+    };
+    let null = open(&mut f, b"/dev/null");
+    let zero = open(&mut f, b"/dev/zero");
+    let full = open(&mut f, b"/dev/full");
+    let enospc = errno(Errno(28));
+    // Up to MAX_RW_COUNT, in more than one piece, from a buffer mostly not
+    // mapped: the devices read none of it, and gather none of it either.
+    let max = 0x7fff_f000;
+    for len in [16, (1 << 20) + 5, 3 << 20, max, u64::from(u32::MAX)] {
+        let counted = len.min(max);
+        assert_eq!(f.ret(1, &[null, DATA, len]), counted);
+        assert_eq!(f.ret(1, &[zero, DATA, len]), counted);
+        assert_eq!(f.ret(18, &[null, DATA, len, 7]), counted);
+        assert_eq!(f.ret(1, &[full, DATA, len]), enospc);
+    }
+    // writev and pwritev add up their buffers.
+    let iov = DATA + 0x100;
+    for (i, length) in [3u64 << 20, 16, 1 << 20].into_iter().enumerate() {
+        let at = iov + 16 * i as u64;
+        f.mem.write(GuestAddr(at), &DATA.to_le_bytes()).unwrap();
+        f.mem
+            .write(GuestAddr(at + 8), &length.to_le_bytes())
+            .unwrap();
+    }
+    let total = (4 << 20) + 16;
+    assert_eq!(f.ret(20, &[null, iov, 3]), total);
+    assert_eq!(f.ret(296, &[zero, iov, 3, 0]), total);
+    assert_eq!(f.ret(20, &[full, iov, 3]), enospc);
+}
+
+#[test]
+fn a_regular_file_write_of_many_pieces_is_whole_against_the_others() {
+    let mut f = fixture();
+    let path = put(&mut f, 0, b"/tmp/appended");
+    // Two descriptions, each with O_APPEND, as two programs would open it.
+    let first = f.ret(2, &[path, 0o2102, 0o600]);
+    let second = f.ret(2, &[path, 0o2101]);
+    let file = |f: &Fixture, fd: u64| f.kernel.files.descriptor(fd).unwrap().file;
+    let (first, second) = (file(&f, first), file(&f, second));
+    // Both share one lock, as Linux's i_rwsem is the inode's.
+    let lock = first.write_lock().unwrap();
+    assert!(Arc::ptr_eq(&lock, &second.write_lock().unwrap()));
+    // Three pieces and a bit, many times from each side, with small appends
+    // from a third thread: no write is ever cut by another.
+    let long = 3 * (1 << 20) + 5;
+    let writer =
+        |file: Arc<dyn paludarium_host::FileHandle>, byte: u8, len: usize, times: usize| {
+            std::thread::spawn(move || {
+                for _ in 0..times {
+                    let lock = file.write_lock().unwrap();
+                    let written = crate::files::write_in_pieces(
+                        &mut (),
+                        Some(&lock),
+                        len,
+                        |(), _, piece| {
+                            piece.fill(byte);
+                            Ok(())
+                        },
+                        |(), _, piece| Ok(file.write(piece)? as u64),
+                    )
+                    .unwrap();
+                    assert_eq!(written, len as u64);
+                }
+            })
+        };
+    let threads = [
+        writer(Arc::clone(&first), b'a', long, 4),
+        writer(Arc::clone(&second), b'b', long, 4),
+        writer(Arc::clone(&second), b'c', 7, 200),
+    ];
+    for thread in threads {
+        thread.join().unwrap();
+    }
+    let size = first.stat().unwrap().size as usize;
+    assert_eq!(size, 8 * long + 200 * 7);
+    let mut contents = vec![0; size];
+    assert_eq!(first.read_at(0, &mut contents).unwrap(), size);
+    let mut runs = Vec::new();
+    for chunk in contents.chunk_by(|a, b| a == b) {
+        runs.push((chunk[0], chunk.len()));
+    }
+    // Every run of a long writer is whole (two of the same may meet); the
+    // short ones only ever sit between whole long writes.
+    for &(byte, len) in &runs {
+        match byte {
+            b'a' | b'b' => assert_eq!(len % long, 0, "{byte} {len}"),
+            b'c' => assert_eq!(len % 7, 0, "{len}"),
+            other => panic!("byte {other}"),
+        }
+    }
+}
+
+#[test]
+fn an_open_with_o_trunc_waits_for_the_write_in_progress() {
+    use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
+    let mut f = fixture();
+    let path = put(&mut f, 0, b"/tmp/cut");
+    let fd = f.ret(2, &[path, 0o102, 0o600]);
+    let file = f.kernel.files.descriptor(fd).unwrap().file;
+    let lock = file.write_lock().unwrap();
+    // Another thread is in the middle of a write: it holds the lock a while.
+    let done = Arc::new(AtomicBool::new(false));
+    let (holding, held) = std::sync::mpsc::channel();
+    let writer = {
+        let done = Arc::clone(&done);
+        std::thread::spawn(move || {
+            let _whole = lock.lock().unwrap();
+            holding.send(()).unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            done.store(true, SeqCst);
+        })
+    };
+    held.recv().unwrap();
+    // The truncating open waits for it, as handle_truncate takes the inode
+    // lock.
+    let cut = f.ret(2, &[path, 0o1001]);
+    assert!(cut < 1 << 32, "{cut:#x}");
+    assert!(done.load(SeqCst));
+    writer.join().unwrap();
+}
+
+/// A write with `RWF_APPEND` finds the end of the file once it holds the
+/// file's write lock, as `generic_write_checks` does under `i_rwsem`: what
+/// another writer adds meanwhile is not written over. By `pwritev2` at the
+/// description's position, and at an offset.
+#[test]
+fn an_append_by_rwf_append_finds_the_end_after_the_write_in_progress() {
+    let mut f = fixture();
+    let path = put(&mut f, 0, b"/tmp/rwf-append");
+    let fd = f.ret(2, &[path, 0o102, 0o600]);
+    let file = f.kernel.files.descriptor(fd).unwrap().file;
+    let iov = DATA + 0x100;
+    f.mem.write(GuestAddr(DATA + 0x200), b"cccc").unwrap();
+    f.mem
+        .write(GuestAddr(iov), &(DATA + 0x200).to_le_bytes())
+        .unwrap();
+    f.mem
+        .write(GuestAddr(iov + 8), &4u64.to_le_bytes())
+        .unwrap();
+    for offset in [u64::MAX, 0] {
+        assert_eq!(f.ret(77, &[fd, 0]), 0);
+        assert_eq!(file.write_at(0, b"aaaa").unwrap(), 4);
+        let lock = file.write_lock().unwrap();
+        // Another writer holds the lock, and adds to the end before it
+        // lets go.
+        let (holding, held) = std::sync::mpsc::channel();
+        let writer = {
+            let file = Arc::clone(&file);
+            std::thread::spawn(move || {
+                let _held = lock.lock().unwrap();
+                holding.send(()).unwrap();
+                std::thread::sleep(std::time::Duration::from_millis(100));
+                assert_eq!(file.write_at(4, b"bbbb").unwrap(), 4);
+            })
+        };
+        held.recv().unwrap();
+        assert_eq!(
+            f.ret(328, &[fd, iov, 1, offset, offset, 0x10]),
+            4,
+            "{offset}"
+        );
+        writer.join().unwrap();
+        let mut contents = [0; 16];
+        let size = file.read_at(0, &mut contents).unwrap();
+        assert_eq!(&contents[..size], b"aaaabbbbcccc", "{offset}");
+    }
+}
+
+/// A `write` to a description open with `O_APPEND` finds its
+/// `RLIMIT_FSIZE` limit from the end once it holds the file's write lock,
+/// as `generic_write_checks` does under `i_rwsem`: what another writer adds
+/// meanwhile leaves it less room.
+#[test]
+fn an_o_append_write_takes_its_size_limit_after_the_write_in_progress() {
+    let mut f = fixture();
+    let path = put(&mut f, 0, b"/tmp/limited-append");
+    let fd = f.ret(2, &[path, 0o2102, 0o600]);
+    let file = f.kernel.files.descriptor(fd).unwrap().file;
+    assert_eq!(file.write_at(0, b"aaaa").unwrap(), 4);
+    let limit = DATA + 0x100;
+    f.mem.write_u64(GuestAddr(limit), 10).unwrap();
+    f.mem.write_u64(GuestAddr(limit + 8), u64::MAX).unwrap();
+    assert_eq!(f.ret(160, &[1, limit]), 0); // setrlimit(FSIZE, 10)
+    f.mem.write(GuestAddr(DATA + 0x200), b"cccccc").unwrap();
+    let lock = file.write_lock().unwrap();
+    let (holding, held) = std::sync::mpsc::channel();
+    let writer = {
+        let file = Arc::clone(&file);
+        std::thread::spawn(move || {
+            let _held = lock.lock().unwrap();
+            holding.send(()).unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            assert_eq!(file.write_at(4, b"bbbb").unwrap(), 4);
+        })
+    };
+    held.recv().unwrap();
+    // Two bytes of room are left once the other write is done.
+    assert_eq!(f.ret(1, &[fd, DATA + 0x200, 6]), 2);
+    writer.join().unwrap();
+    let mut contents = [0; 16];
+    let size = file.read_at(0, &mut contents).unwrap();
+    assert_eq!(&contents[..size], b"aaaabbbbcc");
+}
+
+#[test]
+fn a_long_write_goes_in_pieces_and_stops_where_a_piece_does() {
+    let mut f = fixture();
+    let len = 3 * (1 << 20) + 5;
+    let buf = f.ret(9, &[0, len as u64 + 4096, 3, 0x22, u64::MAX, 0]);
+    let pattern: Vec<u8> = (0..len).map(|i| (i % 251) as u8).collect();
+    f.mem.write(GuestAddr(buf), &pattern).unwrap();
+    let path = put(&mut f, 0, b"/tmp/long");
+    let fd = f.ret(2, &[path, 0o102, 0o600]);
+    let contents = |f: &mut Fixture, at: u64, len: usize| {
+        let file = f.kernel.files.descriptor(fd).unwrap().file;
+        let mut got = vec![0; len];
+        assert_eq!(file.read_at(at, &mut got).unwrap(), len);
+        got
+    };
+    // write, then pwrite64 at an offset, each in four pieces.
+    assert_eq!(f.ret(1, &[fd, buf, len as u64]), len as u64);
+    assert_eq!(contents(&mut f, 0, len), pattern);
+    assert_eq!(
+        f.ret(18, &[fd, buf + 1, len as u64 - 1, 10]),
+        len as u64 - 1
+    );
+    assert_eq!(contents(&mut f, 10, len - 1), pattern[1..]);
+    // writev whose buffers cross the pieces' edges.
+    let iov = DATA + 0x100;
+    let parts = [(buf, 1u64 << 19), (buf + 7, (1 << 20) + 3), (buf, 1 << 21)];
+    for (i, (base, length)) in parts.into_iter().enumerate() {
+        let at = iov + 16 * i as u64;
+        f.mem.write(GuestAddr(at), &base.to_le_bytes()).unwrap();
+        f.mem
+            .write(GuestAddr(at + 8), &length.to_le_bytes())
+            .unwrap();
+    }
+    let total: u64 = parts.iter().map(|&(_, length)| length).sum();
+    assert_eq!(f.ret(8, &[fd, 0, 0]), 0);
+    assert_eq!(f.ret(20, &[fd, iov, 3]), total);
+    let mut want = pattern[..1 << 19].to_vec();
+    want.extend_from_slice(&pattern[7..7 + (1 << 20) + 3]);
+    want.extend_from_slice(&pattern[..1 << 21]);
+    assert_eq!(contents(&mut f, 0, total as usize), want);
+    // A piece that fails after one went is the count before it.
+    let file = f.kernel.files.descriptor(fd).unwrap().file;
+    let mut pieces = 0;
+    let written = crate::files::write_in_pieces(
+        &mut (),
+        None,
+        len,
+        |(), _, _| Ok(()),
+        |(), _, piece| {
+            pieces += 1;
+            if pieces == 2 {
+                return Err(Errno::ENOSPC);
+            }
+            Ok(file.write(piece)? as u64)
+        },
+    );
+    assert_eq!(written, Ok(1 << 20));
+    // A short piece ends the write.
+    let written = crate::files::write_in_pieces(
+        &mut (),
+        None,
+        len,
+        |(), _, _| Ok(()),
+        |(), done, piece| Ok(if done == 0 { piece.len() as u64 - 1 } else { 0 }),
+    );
+    assert_eq!(written, Ok((1 << 20) - 1));
+    // Nothing written: the error.
+    let written = crate::files::write_in_pieces(
+        &mut (),
+        None,
+        len,
+        |(), _, _| Ok(()),
+        |(), _, _| Err(Errno(27)),
+    );
+    assert_eq!(written, Err(Errno(27)));
+}
+
+#[test]
 fn a_read_fails_only_where_its_data_reaches_the_page_that_is_gone() {
     use std::sync::atomic::Ordering::SeqCst;
     let mut f = fixture();
@@ -26912,6 +27259,111 @@ mod transmit_stamps {
         assert_eq!(&recverr[20..24], &[127, 0, 0, 1]);
     }
 
+    /// Sets the `int` option `name` of `level` of `fd` to `value`.
+    fn option(f: &mut Fixture, fd: u64, (level, name): (u64, u64), value: i32) -> u64 {
+        f.mem
+            .write(GuestAddr(DATA + 0x80), &value.to_le_bytes())
+            .unwrap();
+        f.ret(54, &[fd, level, name, DATA + 0x80, 4])
+    }
+
+    /// The `int` option `name` of `level` of `fd`.
+    fn get_option(f: &mut Fixture, fd: u64, (level, name): (u64, u64)) -> u64 {
+        f.mem
+            .write(GuestAddr(DATA + 0x88), &4u32.to_le_bytes())
+            .unwrap();
+        let got = f.ret(55, &[fd, level, name, DATA + 0x80, DATA + 0x88]);
+        if (got as i64) < 0 {
+            return got;
+        }
+        f.mem.read_u64(GuestAddr(DATA + 0x80)).unwrap() & 0xffff_ffff
+    }
+
+    #[test]
+    fn an_icmp_error_brings_the_control_messages_of_its_packet() {
+        let mut f = fixture();
+        f.kernel = Kernel::new(f.host.clone()).with_network(crate::NetworkPolicy::new());
+        let s = f.ret(41, &[2, 2, 0]);
+        let mut name = [0; 16];
+        name[..4].copy_from_slice(&[2, 0, 0, 9]);
+        name[4..8].copy_from_slice(&[127, 0, 0, 1]);
+        f.mem.write(GuestAddr(NAME + 0x40), &name).unwrap();
+        assert_eq!(option(&mut f, s, (0, 11), 1), 0);
+        // Asked for nothing else, the error alone.
+        assert_eq!(send(&mut f, s, NAME + 0x40, &[]), 4);
+        let (_, _, _, messages, _) = read_error(&mut f, s);
+        assert_eq!(messages.len(), 1);
+        assert_eq!(extended(&messages[0].2), (111, 2, 0, 0, 2));
+        // SO_TIMESTAMP, IP_PKTINFO, IP_RECVTTL and IP_RECVTOS give the
+        // ICMP packet's time, device and destination, TTL and type of
+        // service, with the precedence of internetwork control, before it;
+        // IP_RECVORIGDSTADDR its destination, with the second two bytes of
+        // the payload as the port; IP_RECVOPTS nothing, with no options.
+        for (level, name) in [(1, 29), (0, 8), (0, 12), (0, 13), (0, 6), (0, 20)] {
+            assert_eq!(option(&mut f, s, (level, name), 1), 0);
+        }
+        assert_eq!(get_option(&mut f, s, (0, 6)), 1);
+        assert_eq!(option(&mut f, s, (0, 1), 0x10), 0);
+        assert_eq!(send(&mut f, s, NAME + 0x40, &[]), 4);
+        let (got, _, flags, messages, _) = read_error(&mut f, s);
+        assert_eq!((got, flags), (4, 0x2000));
+        let kinds: Vec<_> = messages.iter().map(|m| (m.0, m.1, m.2.len())).collect();
+        assert_eq!(
+            kinds,
+            [
+                (1, 29, 16),
+                (0, 8, 12),
+                (0, 2, 4),
+                (0, 1, 1),
+                (0, 20, 16),
+                (0, 11, 32)
+            ]
+        );
+        assert_ne!(messages[0].2, [0; 16]);
+        assert_eq!(messages[1].2, [1, 0, 0, 0, 0, 0, 0, 0, 127, 0, 0, 1]);
+        assert_eq!(messages[2].2, 64i32.to_le_bytes());
+        assert_eq!(messages[3].2, [0xd0]);
+        assert_eq!(
+            messages[4].2,
+            [2, 0, b'u', b'r', 127, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0]
+        );
+        // A local error has a time too, and no packet.
+        f.mem
+            .map(
+                Some(GuestAddr(0x40_0000)),
+                0x10000,
+                Prot::READ_WRITE,
+                MappingKind::Anonymous,
+            )
+            .unwrap();
+        let too_long = f.ret(44, &[s, 0x40_0000, 65_508, 0, NAME + 0x40, 16]);
+        assert_eq!(too_long, errno(Errno(90)));
+        let (got, _, _, messages, _) = read_error(&mut f, s);
+        assert_eq!(got, 0);
+        let kinds: Vec<_> = messages.iter().map(|m| (m.0, m.1)).collect();
+        assert_eq!(kinds, [(1, 29), (0, 11)]);
+        assert_eq!(extended(&messages[1].2), (90, 1, 65_535, 0, 0));
+        // IP_RECVERR_RFC4884 takes 0 or 1, of one byte too.
+        assert_eq!(get_option(&mut f, s, (0, 26)), 0);
+        assert_eq!(option(&mut f, s, (0, 26), 1), 0);
+        assert_eq!(get_option(&mut f, s, (0, 26)), 1);
+        assert_eq!(option(&mut f, s, (0, 26), 2), errno(Errno::EINVAL));
+        assert_eq!(option(&mut f, s, (0, 26), -1), errno(Errno::EINVAL));
+        f.mem.write(GuestAddr(DATA + 0x80), &[0]).unwrap();
+        assert_eq!(f.ret(54, &[s, 0, 26, DATA + 0x80, 1]), 0);
+        assert_eq!(get_option(&mut f, s, (0, 26)), 0);
+        // IPV6_RECVERR_RFC4884 is an IPv6 socket's, of an `int`.
+        let six = f.ret(41, &[10, 2, 0]);
+        assert_eq!(option(&mut f, six, (41, 31), 1), 0);
+        assert_eq!(get_option(&mut f, six, (41, 31)), 1);
+        assert_eq!(option(&mut f, six, (41, 31), 2), errno(Errno::EINVAL));
+        assert_eq!(
+            f.ret(54, &[six, 41, 31, DATA + 0x80, 1]),
+            errno(Errno::EINVAL)
+        );
+        assert_eq!(option(&mut f, s, (41, 31), 1), errno(Errno(92)));
+    }
+
     /// A TCP connection on the loopback: the client, whose `SO_TIMESTAMPING`
     /// is `flags`, and the server's accepted socket.
     pub(super) fn connected(f: &mut Fixture, flags: u32) -> (u64, u64) {
@@ -27023,4 +27475,79 @@ mod transmit_stamps {
         assert_eq!(send(&mut f, b, NAME, &cmsg(81, 9)) as i64, -22);
         assert_eq!(send(&mut f, b, NAME, &cmsg(37, SOFTWARE)) as i64, -22);
     }
+}
+
+/// Linux master's `futex_fixup_robust_unlock` (7010c39d8f): a thread that
+/// an interrupt stopped inside a robust unlock function's critical section
+/// of the vDSO, after its swap worked (ZF), has the pending operation at
+/// `rdx` cleared before it takes a signal: 8 bytes, or 4 for the 32-bit
+/// list's function. Not without a signal to take, not after a failed swap,
+/// not at the `ret` that ends the section, and not after a system call. A
+/// pending operation that cannot be written and is the thread's own robust
+/// list's lets go of the list. Linux 7.0 has no such functions.
+#[test]
+fn a_signal_clears_the_pending_op_of_an_interrupted_robust_unlock() {
+    use paludarium_cpu::flag;
+    let [(start64, end64, false), (start32, _, true)] =
+        paludarium_loader::vdso::ROBUST_UNLOCK_SECTIONS
+    else {
+        panic!("the sections changed");
+    };
+    let vdso = 0x7000_0000;
+    let pending = DATA + 0x100;
+    let run = |at: u64, zf: bool, signal: bool, call: bool| {
+        let mut f = fixture();
+        f.mem.set_vdso(vdso);
+        f.mem.write_u64(GuestAddr(pending), u64::MAX).unwrap();
+        let rip = GuestAddr(vdso + at);
+        f.thread.cpu.rip = rip;
+        f.thread.cpu.gpr[reg::RDX] = pending;
+        // SIGWINCH, which is ignored, so the thread goes on.
+        if signal {
+            f.kernel.queue_signal(&mut f.thread, 28).unwrap();
+        }
+        let reason = if call {
+            f.thread.cpu.gpr[reg::RAX] = 39; // getpid
+            ExitReason::Syscall { rip }
+        } else {
+            ExitReason::BudgetExhausted { rip }
+        };
+        f.thread.cpu.rflags = if zf { flag::ZF } else { 0 };
+        assert_eq!(f.kernel.handle(&mut f.thread, &f.mem, reason), Next::Resume);
+        f.mem.read_u64(GuestAddr(pending)).unwrap()
+    };
+    assert_eq!(run(start64, true, true, false), 0);
+    assert_eq!(run(start64 + 2, true, true, false), 0);
+    assert_eq!(run(start32, true, true, false), 0xffff_ffff_0000_0000);
+    assert_eq!(run(start64, true, false, false), u64::MAX);
+    assert_eq!(run(start64, false, true, false), u64::MAX);
+    assert_eq!(run(end64, true, true, false), u64::MAX);
+    assert_eq!(run(start64, true, true, true), u64::MAX);
+    // Nor anywhere once the space has no vDSO.
+    let mut f = fixture();
+    f.mem.write_u64(GuestAddr(pending), u64::MAX).unwrap();
+    f.thread.cpu.rip = GuestAddr(vdso + start64);
+    f.thread.cpu.gpr[reg::RDX] = pending;
+    f.thread.cpu.rflags = flag::ZF;
+    f.kernel.queue_signal(&mut f.thread, 28).unwrap();
+    let reason = ExitReason::BudgetExhausted {
+        rip: f.thread.cpu.rip,
+    };
+    assert_eq!(f.kernel.handle(&mut f.thread, &f.mem, reason), Next::Resume);
+    assert_eq!(f.mem.read_u64(GuestAddr(pending)).unwrap(), u64::MAX);
+    // The thread's own list's pending operation, unwritable: the list goes.
+    let mut f = fixture();
+    f.mem.set_vdso(vdso);
+    let head = 0x50_0000;
+    assert_eq!(f.ret(273, &[head, 24]), 0); // set_robust_list
+    f.thread.cpu.rip = GuestAddr(vdso + start64);
+    f.thread.cpu.gpr[reg::RDX] = head + 16;
+    f.thread.cpu.rflags = flag::ZF;
+    f.kernel.queue_signal(&mut f.thread, 28).unwrap();
+    let reason = ExitReason::BudgetExhausted {
+        rip: f.thread.cpu.rip,
+    };
+    assert_eq!(f.kernel.handle(&mut f.thread, &f.mem, reason), Next::Resume);
+    assert_eq!(f.ret(274, &[0, DATA, DATA + 8]), 0); // get_robust_list
+    assert_eq!(f.mem.read_u64(GuestAddr(DATA)).unwrap(), 0);
 }

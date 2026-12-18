@@ -2505,6 +2505,47 @@ fn version_option(f: &mut Fixture, fd: u64, v6: bool, names: [(u64, u64); 2], va
 fn hops(f: &mut Fixture, fd: u64, v6: bool, value: u8) {
     version_option(f, fd, v6, [(0, 2), (41, 16)], value);
 }
+/// A TCP socket of no `IPV6_UNICAST_HOPS` reads `all`'s `hop_limit` until
+/// it connects, and then that of the device its route goes out through,
+/// as Linux reads the route it keeps (`do_ipv6_getsockopt`,
+/// `ip6_dst_hoplimit`); so does the socket the listener accepts.
+#[test]
+fn a_connected_tcp_socket_reads_its_route_s_hop_limit() {
+    let mut f = network_fixture(&[]);
+    let write = |f: &mut Fixture, path: &[u8], text: &[u8]| {
+        f.mem.write(GuestAddr(DATA), path).unwrap();
+        let fd = f.ret(257, [-100i64 as u64, DATA, 1, 0, 0, 0]);
+        assert!(fd < 1024, "{fd:#x}");
+        f.mem.write(GuestAddr(DATA + 0x100), text).unwrap();
+        let len = text.len() as u64;
+        assert_eq!(f.ret(1, [fd, DATA + 0x100, len, 0, 0, 0]), len);
+        assert_eq!(f.ret(3, [fd, 0, 0, 0, 0, 0]), 0);
+    };
+    write(&mut f, b"/proc/sys/net/ipv6/conf/lo/hop_limit\0", b"33\n");
+    write(&mut f, b"/proc/sys/net/ipv6/conf/all/hop_limit\0", b"44\n");
+    let (listener, _) = version_listener(&mut f, true);
+    let mut address = [0u8; 28];
+    address[0] = 10;
+    address[23] = 1;
+    f.mem
+        .write(GuestAddr(DATA + 0x40), &28u32.to_le_bytes())
+        .unwrap();
+    f.mem.write(GuestAddr(DATA), &address).unwrap();
+    assert_eq!(f.ret(51, [listener, DATA, DATA + 0x40, 0, 0, 0]), 0);
+    f.mem.read(GuestAddr(DATA), &mut address).unwrap();
+    let client = f.ret(41, [10, 1, 0, 0, 0, 0]);
+    assert_eq!(int_option(&mut f, client, 41, 16), (0, 44));
+    f.mem.write(GuestAddr(DATA), &address).unwrap();
+    assert_eq!(f.ret(42, [client, DATA, 28, 0, 0, 0]), 0);
+    assert_eq!(int_option(&mut f, client, 41, 16), (0, 33));
+    let server = f.ret(43, [listener, 0, 0, 0, 0, 0]);
+    assert!(server < 1024, "{server:#x}");
+    assert_eq!(int_option(&mut f, server, 41, 16), (0, 33));
+    // Its own, once set, and `all`'s again for the listener.
+    hops(&mut f, client, true, 7);
+    assert_eq!(int_option(&mut f, client, 41, 16), (0, 7));
+    assert_eq!(int_option(&mut f, listener, 41, 16), (0, 44));
+}
 #[test]
 fn a_listener_s_least_ttl_holds_for_its_requests() {
     // All but SYNs dropped (`tcp[13] & 2`), so the request waits.
@@ -7496,4 +7537,182 @@ fn integration_stream_send_from_a_faulting_buffer_sends_the_parts_before_it() {
     let (c, d) = pair(&mut f, 53, [1, 2 | 0o4000, 0, DATA, 0, 0]);
     assert_eq!(f.ret(1, [c, end - 100, 200, 0, 0, 0]), efault);
     assert_eq!(f.ret(0, [d, src, 8064, 0, 0, 0]), eagain);
+}
+
+/// A connection from va (10.0.0.1, in A) to a listener on vb (10.0.0.2:7000,
+/// in B), opened at 10 seconds, whose client takes `TCP_USER_TIMEOUT` of
+/// 2200 ms.
+struct PathLost {
+    f: Fixture,
+    ns_a: u64,
+    ns_b: u64,
+    client: u64,
+    server: u64,
+}
+impl PathLost {
+    const START: u64 = 10_000_000_000;
+    fn new() -> Self {
+        let mut f = Fixture::new();
+        f.host.now.store(Self::START, Ordering::SeqCst);
+        let (ns_a, ns_b) = pair_of_namespaces(&mut f);
+        let name: [u8; 16] = [2, 0, 0x1b, 0x58, 10, 0, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0];
+        f.mem.write(GuestAddr(DATA + 0x200), &name).unwrap();
+        enter(&mut f, ns_b);
+        let listener = f.ret(41, [2, 1, 0, 0, 0, 0]);
+        assert_eq!(f.ret(49, [listener, DATA + 0x200, 16, 0, 0, 0]), 0);
+        assert_eq!(f.ret(50, [listener, 1, 0, 0, 0, 0]), 0);
+        enter(&mut f, ns_a);
+        let client = f.ret(41, [2, 1, 0, 0, 0, 0]);
+        f.mem
+            .write(GuestAddr(DATA + 0x300), &2200u32.to_le_bytes())
+            .unwrap();
+        assert_eq!(f.ret(54, [client, 6, 18, DATA + 0x300, 4, 0]), 0);
+        assert_eq!(f.ret(42, [client, DATA + 0x200, 16, 0, 0, 0]), 0);
+        let server = f.ret(43, [listener, 0, 0, 0, 0, 0]);
+        assert!(server < 1024, "{server:#x}");
+        Self {
+            f,
+            ns_a,
+            ns_b,
+            client,
+            server,
+        }
+    }
+    /// Runs what is due `millis` after the start.
+    fn at(&mut self, millis: u64) {
+        let now = Self::START + millis * 1_000_000;
+        self.f.host.now.store(now, Ordering::SeqCst);
+        let deadlines = Arc::clone(&self.f.kernel.files.readiness.deadlines);
+        deadlines.run(|| Some(now));
+    }
+    /// Takes away (`RTM_DELADDR`) or gives back (`RTM_NEWADDR`) the
+    /// address 10.0.0.`last`/24 of the end `index` in `ns`.
+    fn address(&mut self, ns: u64, index: u32, last: u8, give: bool) {
+        let attribute = |kind: u16, value: &[u8]| {
+            let mut out = (4 + value.len() as u16).to_le_bytes().to_vec();
+            out.extend(kind.to_le_bytes());
+            out.extend(value);
+            out
+        };
+        enter(&mut self.f, ns);
+        let mut address = vec![2, 24, 0, 0];
+        address.extend(index.to_le_bytes());
+        address.extend(attribute(1, &[10, 0, 0, last]));
+        address.extend(attribute(2, &[10, 0, 0, last]));
+        let fd = self.f.ret(41, [16, 3, 0, 0, 0, 0]);
+        let kind = if give { 20 } else { 21 };
+        let len = netlink_request(&self.f, DATA, kind, 0x405, 1, &address);
+        assert_eq!(self.f.ret(44, [fd, DATA, len, 0, 0, 0]), len);
+        assert_eq!(netlink_replies(&mut self.f, fd)[0].4[..4], [0; 4], "{kind}");
+        assert_eq!(self.f.ret(3, [fd, 0, 0, 0, 0, 0]), 0);
+    }
+    /// B's address goes, or comes back.
+    fn peer(&mut self, give: bool) {
+        let ns = self.ns_b;
+        self.address(ns, 1001, 2, give);
+    }
+    /// A's address, and with it its route to B, goes, or comes back.
+    fn own(&mut self, give: bool) {
+        let ns = self.ns_a;
+        self.address(ns, 1000, 1, give);
+    }
+    /// The client writes `bytes` bytes.
+    fn write(&mut self, bytes: u64) {
+        assert_eq!(
+            self.f.ret(1, [self.client, DATA + 0x400, bytes, 0, 0, 0]),
+            bytes
+        );
+    }
+    /// The client's `SO_ERROR`.
+    fn error(&mut self) -> i32 {
+        int_option(&mut self.f, self.client, 1, 4).1
+    }
+    /// What the server reads now, without waiting.
+    fn read(&mut self) -> u64 {
+        self.f.ret(45, [self.server, DATA + 0x800, 64, 0x40, 0, 0])
+    }
+}
+
+/// A connection whose peer's address goes loses what it sends, as Linux's
+/// does, which the peer drops (`ip_route_input_slow` with forwarding off),
+/// and times out at its user timeout with `ETIMEDOUT`, the peer having had
+/// nothing.
+#[test]
+fn a_connection_whose_peer_address_goes_times_out() {
+    let mut p = PathLost::new();
+    p.peer(false);
+    p.write(4);
+    p.at(2400);
+    assert_eq!(p.error(), 0);
+    p.at(3000);
+    assert_eq!(p.error(), 110);
+    assert_eq!(p.read(), Errno(11).to_syscall_return());
+}
+
+/// Its route gone after what it sent was lost, the retransmission is not
+/// sent, and leaves the route lookup's error (`inet_sk_rebuild_header`),
+/// which the timeout gives in place of `ETIMEDOUT` (`tcp_write_err`).
+#[test]
+fn a_connection_whose_route_goes_times_out_with_the_route_error() {
+    let mut p = PathLost::new();
+    p.peer(false);
+    p.write(4);
+    p.at(300);
+    p.own(false);
+    p.at(3000);
+    assert_eq!(p.error(), 101);
+}
+
+/// The paths come back before the timeout: the next retransmission comes,
+/// the peer reads it, and its acknowledgement clears the route's error, so
+/// that the next timeout is `ETIMEDOUT` again.
+#[test]
+fn a_connection_whose_path_comes_back_goes_on() {
+    let mut p = PathLost::new();
+    p.peer(false);
+    p.write(4);
+    p.at(300);
+    p.own(false);
+    p.at(1000);
+    p.own(true);
+    p.peer(true);
+    p.at(1700);
+    assert_eq!(p.error(), 0);
+    assert_eq!(p.read(), 4);
+    p.peer(false);
+    p.write(4);
+    p.at(1700 + 6000);
+    assert_eq!(p.error(), 110);
+}
+
+/// Letting the namespaces of connections that cross them go, on several
+/// threads at once: a look at the crossings, which any change of a
+/// namespace starts, may hold the last reference to another thread's
+/// namespace for a moment, and letting it go tells netlink of it, which
+/// looks again from inside that look. It must not wait on itself.
+#[test]
+fn letting_crossings_namespaces_go_does_not_wait_on_itself() {
+    let (done, finished) = std::sync::mpsc::channel();
+    for _ in 0..4 {
+        let done = done.clone();
+        std::thread::spawn(move || {
+            for _ in 0..8 {
+                let mut p = PathLost::new();
+                p.peer(false);
+                p.write(4);
+                p.at(3000);
+                assert_eq!(p.error(), 110);
+                drop(p);
+            }
+            done.send(()).unwrap();
+        });
+    }
+    for _ in 0..4 {
+        assert!(
+            finished
+                .recv_timeout(std::time::Duration::from_secs(60))
+                .is_ok(),
+            "the namespaces did not go"
+        );
+    }
 }

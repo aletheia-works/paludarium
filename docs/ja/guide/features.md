@@ -209,6 +209,12 @@ master の動作を確かめており、本物のカーネルとは比べてい�
   seq ファイルは残りを次の読み込みのために取っておきます。終わりでの読み込みは、バッファーが
   どこを指していても 0 です。
 
+- `write`、`pwrite64`、`writev`、`pwritev` と、呼び出し元のメモリからの aio と io_uring の
+  書き込みは、通常のファイルと `/dev/random`、`/dev/urandom` には、フォールトするページの前までの
+  バイトを渡します（何もなければ `EFAULT`）。`/dev/null` と `/dev/zero` はバッファーがどこを
+  指していても 1 バイトも読まずにすべてを受け取り、`/dev/full` はすべてを拒みます（`ENOSPC`）。
+  ただし `/dev/full` には `write_iter` がないので、aio の書き込みは `EINVAL` になります。
+
 - 拡張属性はメモリ上のファイルとともに保持し、ハードリンクや名前の変更のあとも、
   最後の名前がなくなったあとも残ります。Linux と同じく、`user.*` は通常のファイル、
   ディレクトリ、ソケット用で（ほかでは読むと `ENODATA`、書くと `EPERM`）、ソケットと
@@ -500,6 +506,24 @@ master の動作を確かめており、本物のカーネルとは比べてい�
   起こした数を返します。x86 の Linux と同じく、知らない演算はワードに触れる前に `ENOSYS`、
   知らない比較はワードを変えた後で `ENOSYS`、書けないワードは `EFAULT` です。
 
+- 優先度継承のロック `LOCK_PI`・`LOCK_PI2`・`TRYLOCK_PI`・`UNLOCK_PI` は、ワードに持ち主の
+  スレッド ID を置き、ほかのスレッドがカーネルの中で待つ間は `FUTEX_WAITERS` も立てます。
+  ID のないワードのロックは、そのワードを取ります。呼び出し元の ID を入れ、`FUTEX_OWNER_DIED` は
+  残し、`FUTEX_WAITERS` は消します。持たれているワードのロックは `FUTEX_WAITERS` を立て、
+  ID が指すスレッドを待ちます。呼び出し元自身の ID は `EDEADLK`、生きているスレッドのない ID は
+  `ESRCH` です。持ち主がほかのアドレス空間にいるときは、Linux master と同じく private のワードなら
+  `EPERM` です。shared のワードなら待ちます。ほかのスレッドがもう待っているときに、ワードが
+  その待っている持ち主を指していなければ `EINVAL` です。`TRYLOCK_PI` は待ちません（`EAGAIN`）。
+  呼び出し元の ID のないワードの `UNLOCK_PI` は `EPERM` です。`UNLOCK_PI` はロックを最初の
+  待ち手に渡します。リアルタイムの優先度が高い順、同じなら来た順です。その待ち手の ID と
+  `FUTEX_WAITERS` がワードに入り、その待ち手は持ち主として戻ります。待ち手がいなければ、
+  ワードは 0 になります。`LOCK_PI` は `CLOCK_REALTIME` の絶対時刻まで待ちます。`LOCK_PI2` は
+  呼び出し元の時間名前空間の `CLOCK_MONOTONIC`、`FUTEX_CLOCK_REALTIME` 付きならその時計の
+  絶対時刻まで待ちます。どちらも、その時刻を過ぎると `ETIMEDOUT` です。シグナルは、Linux の
+  `ERESTARTNOINTR` と同じく、ハンドラーの後でも呼び出しをもう一度行わせます。ロックの待ち手に
+  行き当たった wake・requeue・`WAKE_OP` は `EINVAL` です。ほかの待ち方の待ち手が先にいるときの
+  ロックも `EINVAL` です。
+
 - futex2 の呼び出しは、32 ビットのワードと `FUTEX2_PRIVATE`・`FUTEX2_NUMA`・`FUTEX2_MPOL` を
   Linux と同じ順に確かめて受け付けます。ほかの大きさやフラグは `EINVAL` です。`futex_wake` と
   `futex_wait` は、`FUTEX_WAKE_BITSET` と `FUTEX_WAIT_BITSET` に、`CLOCK_REALTIME` か
@@ -530,7 +554,12 @@ master の動作を確かめており、本物のカーネルとは比べてい�
   消してから起こします。こうすると、ロックを外した直後に持ち主が終わっても、印を付ける
   ものは残りません。`FUTEX_ROBUST_LIST32` を付けると保留中の操作は 4 バイトです。ほかの
   コマンドに付けると `ENOSYS` です。書けないワードと保留中の操作は `EFAULT` で、それが
-  呼び出し元のリストの先頭のものなら、Linux と同じくリストを手放します。
+  呼び出し元のリストの先頭のものなら、Linux と同じくリストを手放します。待つ者がいないときは、
+  vDSO の unlock 関数が呼び出しなしで同じことをします（下の vDSO を見てください）。その中で
+  入れ替えが成功した後に、割り込みか例外（ptrace のシングルステップなど）で止まったスレッドは、
+  master の `futex_fixup_robust_unlock` と同じく、シグナルを受け取る前か終わる前に保留中の
+  操作を消してもらえます。そのため、終わるときのリストの走査が、そのころには別のものに
+  なっているかもしれないワードに印を付けることはありません。
 
 - `futex`・`epoll`・`eventfd` は paludarium の中で実装していて、ホストの同じ機能には
   頼りません。そのため、macOS・Windows・WebAssembly でも同じように動きます。
@@ -3191,8 +3220,7 @@ master の動作を確かめており、本物のカーネルとは比べてい�
   名前空間の上限を見て（`ENOSPC`）、次に `CLONE_NEWNS` を残さない Landlock のドメインを
   見ます（`EPERM`）。こうして作った proc ファイルシステムは作ったプロセスの PID 名前空間を
   見せ、そのディスクリプタは最後に閉じるまで切り離されたマウントを保ちます
-  （`dissolve_on_fput`）。`fspick` は
-  マウントのスーパーブロックのコンテキストを返し（マウントのルートでなければ
+  （`dissolve_on_fput`）。`fspick` はマウントのスーパーブロックのコンテキストを返し（マウントのルートでなければ
   `EINVAL`）、その `FSCONFIG_CMD_RECONFIGURE` は、名前を挙げたフラグと tmpfs の
   オプションを `MS_REMOUNT` と同じく変えます（スーパーブロックのユーザー名前空間に
   対する `CAP_SYS_ADMIN` がなければ `EPERM` で、コンテキストは失敗した状態になり、
@@ -3269,7 +3297,9 @@ master の動作を確かめており、本物のカーネルとは比べてい�
   そのマウントに残ります。ただし `MNT_DETACH` は、それと上のマウントをすぐに外し、開いたファイルは読み書き
   できるままです。外れた各マウントは、載っていたマウントから離れます（`umount_mnt`）。
   その上の作業ディレクトリやルートはそこに残り、そこからの名前はそのまま届きます。ルートが
-  そのマウントにないとき、`getcwd` は `(unreachable)` を付けて示します。`MNT_EXPIRE`（`MNT_FORCE` や `MNT_DETACH` 付き、呼び出し元のルートでは
+  そのマウントにないとき、`getcwd` は `(unreachable)` を付けて示します。どれも、Linux の
+  `struct path` と同じく入ったときのマウントの上にあり、上にマウントを重ねる前に入ったものは
+  下のマウントに残ります。`MNT_EXPIRE`（`MNT_FORCE` や `MNT_DETACH` 付き、呼び出し元のルートでは
   `EINVAL`）は、だれも使っていないマウントに印を付け（`EAGAIN`）、次の呼び出しで外します。
   Linux の `mntput` と同じく、マウントで終わる探索やその上のファイルを閉じることで印は
   消えます。`MNT_DETACH` なしの呼び出し元のルートには、そのスーパーブロックのユーザー
@@ -4543,7 +4573,13 @@ master の動作を確かめており、本物のカーネルとは比べてい�
   C ライブラリーは、その動的シンボルからバージョン `LINUX_2.6` の関数
   `__vdso_clock_gettime`、`__vdso_gettimeofday`、`__vdso_time`、`__vdso_getcpu`、
   `__vdso_clock_getres` と、接頭辞のない弱い別名を見つけます。どの関数もそのシステム
-  コールを呼びます。`[vvar]` も `[vvar_vclock]` も書き込めるようにはできません
+  コールを呼びます。同じように、Linux master の `__vdso_futex_robust_list64_try_unlock` と
+  `__vdso_futex_robust_list32_try_unlock`（別名なし）も見つかります。これらは futex のワード、
+  呼び出し元の TID、robust list の保留中の操作を受け取り、ワードを TID から 0 に入れ替え、
+  それが成功したときだけ保留中の操作（8 バイトか 4 バイト）を消し、ワードの元の値を返します。
+  アドレス空間は、Linux の `mm->context.vdso` と同じく `[vdso]` の場所を覚えています。`fork`
+  では引き継がれ、`[vdso]` の `mremap` では移り、`munmap` ではそのまま残ります。
+  `[vvar]` も `[vvar_vclock]` も書き込めるようにはできません
   （`EACCES`）。`[vvar]` はページを持ち（`VM_MIXEDMAP`）、0 として読め、`mlock` がページを用意します。
   外からの `process_vm_readv`、`PTRACE_PEEKDATA`、`/proc/<pid>/mem` が届くのは、プロセスが
   触ったページだけです（ほかは `EFAULT`、後の二つは `EIO`）。`[vvar_vclock]` は
@@ -6830,10 +6866,12 @@ master の動作を確かめており、本物のカーネルとは比べてい�
   memory access, make sure to bounds check any such access"）、値の終わりを越えません
   （"R%d max value is outside of the allowed memory range"）。いずれも `EACCES` です。厳密な
   アラインメントでは、オフセットのわかっているビットで揃っていなければなりません。master は
-  これらの行のあとに助言の行を加えます。7.0 は固定のオフセットを変わるオフセットと分けて持ち、
-  後者の符号なしの最大値を使います。そのため、負になりうるオフセットには 2^29 未満の最大値が
-  なく、固定のオフセットでどのオフセットも値に収まる場合でも 7.0 はその読み書きを断ります。
-  オフセットを一つにまとめて持つ master はそれを受け入れますが、ここの検証器は断ります。動かした
+  これらの行のあとに助言の行を加えます。ポインタのオフセットは、master と同じく固定のものと
+  変わるものを一つにまとめて持ち、命令のオフセットをそれに足します。そのため、値の先頭より前に
+  動かしたポインタも、戻るオフセットで読めます。負になりうる索引といっしょに足した定数で、最大の
+  オフセットがまた小さくなることもあります。"map forbidden" の行は最小のオフセットを示します。
+  7.0 は固定のオフセットを分けて持ち、変わるオフセットの符号なしの最大値を使うので、ここでは
+  違う決め方をします（[制限](./limitations)）。動かした
   あとのポインタの最小のオフセットは、固定のものと変わるものを合わせて、-2^29 より大きく 2^29
   未満でなければなりません（"map_value pointer offset %lld is not allowed"、`EINVAL`）。master が
   そう求めるためで、7.0 は二つのそれぞれに求めます。そうしたポインタは、
@@ -7115,6 +7153,12 @@ master の動作を確かめており、本物のカーネルとは比べてい�
   - 接続は `TCP_USER_TIMEOUT` の後、なければ 15 回のタイムアウトの後（`tcp_retries2`、
     ソケットを閉じたものは 8 回）、`ETIMEDOUT` で終わります。リセットを捨てると接続は開いたまま
     で、その後に送るセグメントごとにまたリセットが来ます。
+  - veth の組を通る接続は、経路がない間、送るものを同じように失います。経路がないとは、端が
+    落ちた、消えた、別の名前空間に移った、相手のアドレスが消えた、経路がない、のどれかです。経路は、
+    名前空間のリンク、アドレス、経路が変わるたびに見直します。Linux がキャッシュした経路を
+    見直すのと同じです（`ipv4_dst_check`、`ip6_dst_check`）。経路のない再送は送らず、そのエラーが
+    タイムアウトで接続が終わるときのエラーになります。`ETIMEDOUT` の代わりです（`sk_err_soft`）。
+    ACK が来ると、そのエラーは消えます。経路が戻ると、次の再送が届きます。
   - 側が `TIME_WAIT` に入るか `LAST_ACK` を終えたときのものは、Linux の `tcp_metrics` と同じく
     （`tcp_update_metrics`）、そのネットワーク名前空間で同じ 2 つのアドレスの間の次の接続のために
     覚えます。往復時間（長くなればすぐに、短くなれば 8 分の 1 ずつ）、そのばらつき、しきい値と
@@ -7463,7 +7507,9 @@ master の動作を確かめており、本物のカーネルとは比べてい�
   `CLONE_CLEAR_SIGHAND` は、`execve` と同じように子のシグナルの処理の設定を戻します。`set_tid` は上の PID
   名前空間で書いたとおりで、`CLONE_INTO_CGROUP` は `EINVAL` を返します。Linux master と同じく、
   `CLONE_AUTOREAP` で作った子は、そのときの親が誰であっても終わったときに刈り取られ、
-  シグナルを送りません（その子を待つ wait は `ECHILD` で終わります）。終了シグナルと
+  シグナルを送りません（その子を待つ wait は `ECHILD` で終わります）。ただし親が
+  トレースしているあいだは、親がトレーサーとしてその子を待ち、親がトレースをやめたときに、
+  Linux の `__ptrace_detach` と同じく刈り取られます。終了シグナルと
   `CLONE_PARENT` は付けられず、その子自身も `CLONE_PARENT` を使えません（`EINVAL`）。
   `CLONE_NNP` は子に `no_new_privs` を付けます。どちらも `CLONE_THREAD` とは使えません
   （`EINVAL`）。`CLONE_PIDFD` は、子の close-on-exec の pidfd（`CLONE_THREAD` では
@@ -7693,7 +7739,9 @@ master の動作を確かめており、本物のカーネルとは比べてい�
 - 子が終わると、`clone` で指定したシグナルを、`SIGCHLD` と同じ siginfo を付けて親に送ります。
   何も指定していなければ送りません。子を作ったあとで親がプログラムを実行していれば、
   `SIGCHLD` を送ります。親が `SIGCHLD` を無視しているか `SA_NOCLDWAIT` を付けているときに
-  すぐ回収されるのは、`SIGCHLD` を送る子だけです。停止と再開は、いつも `SIGCHLD` で知らせます。
+  すぐ回収されるのは、`SIGCHLD` を送り、親がトレースしていない子だけです。親がトレースしている
+  子は親が待つもので、親がトレースをやめたときに回収されます。停止と再開は、いつも `SIGCHLD` で
+  知らせます。
 
 - `waitid` は、Linux と同じ確かめ方と書き出し方をします。報告する子がないときは、
   エラーのときも含めて siginfo の項目を 0 にします。終わった子は、`WEXITED` か
@@ -7705,7 +7753,8 @@ master の動作を確かめており、本物のカーネルとは比べてい�
   `si_uid` と `waitid` の `si_uid` は子の実ユーザー ID で、`SIGCHLD` が保留中に届いた次の
   `SIGCHLD` は、Linux と同じく捨てます。
   `SIGCHLD` を無視するか `SA_NOCLDWAIT` を設定したプロセスの子は、終了シグナルが
-  `SIGCHLD` なら、Linux の `do_notify_parent` と同じく終わったその場で回収します。
+  `SIGCHLD` でトレースされていなければ、Linux の `do_notify_parent` と同じく終わったその場で
+  回収します。
   待ちはそうした子が終わるまで待ってから `ECHILD` で失敗し、その CPU 時間は親の
   子の分に足しません。`SIGCHLD` を無視しているときは、ブロック中でも `SIGCHLD` を
   保留しません。それより前にできたゾンビは、待ちのために残ります。
@@ -7808,9 +7857,11 @@ master の動作を確かめており、本物のカーネルとは比べてい�
     `TCP_CORK`（ホストには伝えません）、`TCP_KEEPIDLE`、`TCP_KEEPINTVL`、
     `TCP_KEEPCNT`、`TCP_QUICKACK`、`TCP_USER_TIMEOUT`、`TCP_INFO`（読み出しのみ）、
     `IP_TOS`、`IP_TTL`、`IP_MINTTL`、`IP_RECVTTL`、`IP_RECVTOS`、`IP_PKTINFO`、
-    `IP_RECVORIGDSTADDR`、`IP_RECVERR`、`IPV6_UNICAST_HOPS`、`IPV6_MINHOPCOUNT`、
-    `IPV6_TCLASS`、`IPV6_RECVHOPLIMIT`、`IPV6_RECVTCLASS`、
-    `IPV6_RECVPKTINFO`、`IPV6_RECVORIGDSTADDR`、`IPV6_RECVERR`、`IPV6_V6ONLY`。既定値と範囲の確かめ方は Linux と同じです。`IP_TTL` は -1（名前空間の
+    `IP_RECVORIGDSTADDR`、`IP_RECVOPTS`（ここのパケットはオプションを持たないので、
+    メッセージを加えません）、`IP_RECVERR`、`IP_RECVERR_RFC4884`、`IPV6_UNICAST_HOPS`、
+    `IPV6_MINHOPCOUNT`、`IPV6_TCLASS`、`IPV6_RECVHOPLIMIT`、`IPV6_RECVTCLASS`、
+    `IPV6_RECVPKTINFO`、`IPV6_RECVORIGDSTADDR`、`IPV6_RECVERR`、`IPV6_RECVERR_RFC4884`、
+    `IPV6_V6ONLY`。既定値と範囲の確かめ方は Linux と同じです。`IP_TTL` は -1（名前空間の
     `ip_default_ttl` で、そのときはそれを読みます）か 1 から 255 を、1 バイトでも取ります。
     `IPV6_UNICAST_HOPS` は `int` で -1 から 255 を取り、-1 のときは、接続したソケットなら経路の
     `hoplimit` のメトリック、なければそのデバイスの `hop_limit`、ほかは `all` のものを読みます
@@ -7861,7 +7912,17 @@ master の動作を確かめており、本物のカーネルとは比べてい�
     宛先とポートを名前に（ローカルの IPv4 のエラーは接続した相手のポートで、相手がなければ
     0）、フラグに `MSG_ERRQUEUE` を立てて渡し、ソケットのファミリーによって
     `IP_RECVERR` か `IPV6_RECVERR` の `sock_extended_err` と、エラーを送ったアドレス（offender。
-    ローカルのエラーにはありません）を伴います。保留中のエラーはそのあと、次に積まれた ICMP の
+    ローカルのエラーにはありません）を伴います。その前に、ソケットがタイムスタンプを
+    求めていれば時刻（ICMP のエラーが届いた時刻、ほかは読んだ時刻）が、また、データグラムと
+    同じく、ソケットが求める ICMP のパケットの制御メッセージが来ます。パケットの情報（届いた
+    デバイス、0 の応答アドレス、宛先すなわちデータグラムの送信元）、TTL かホップ数の上限（送った
+    スタックのもの）、サービス種別（データグラムのものに internetwork control の優先度を加えた
+    もの）かトラフィッククラス（0）、最後に、宛先と、エラーが持つペイロードの 3 バイト目と
+    4 バイト目をポートとしたもの（4 バイト未満なら付きません）です（`ip_recv_error`、
+    `ipv6_recv_error`、`ip_cmsg_recv_dstaddr`）。
+    `IP_RECVERR_RFC4884` は 0 か 1 を 1 バイトでも、`IPV6_RECVERR_RFC4884` は 0 か 1 を
+    `int` で取ります。ここの ICMP のエラーには拡張がないので、`ee_rfc4884` は 0 のままです。
+    保留中のエラーはそのあと、次に積まれた ICMP の
     エラーのものになるか、なくなります（`sock_dequeue_err_skb`）。積まれたエラーは `POLLERR` で、
     どちらかのオプションを切るとキューは空になります。積まれたエラーは、取られるまで、x86-64 の
     Linux 7.0 が `sk_buff` の `truesize` として数える分（ICMP のパケットのもの、ローカルのエラーでは

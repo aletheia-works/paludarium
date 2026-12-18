@@ -76,7 +76,7 @@
 0075 13 read from map forbidden, value_size=64 off=-1 size=4
 0076 13 R0 invalid mem access 'map_value_or_null'
 0077 13 invalid variable-offset read from stack R9 var_off=(0x0; 0x30) off=48 size=8
-0078 13 invalid access to map value, value_size=64 off=-8 size=4 | R0 min value is outside of the allowed memory range
+0078 13 R0 min value is negative, either use unsigned index or do a if (index >=0) check.
 0079 13 R0 invalid mem access 'map_value_or_null'
 0080 13 frame pointer is read only
 0081 13 read from map forbidden, value_size=64 off=63 size=1
@@ -94,7 +94,7 @@
 0093 13 invalid access to map value, value_size=64 off=63 size=2 | R0 min value is outside of the allowed memory range
 0094 13 R0 invalid mem access 'map_value_or_null'
 0095 13 invalid read from stack R9 off=0 size=1
-0096 13 invalid access to map value, value_size=64 off=-7 size=1 | R0 min value is outside of the allowed memory range
+0096 13 R0 min value is negative, either use unsigned index or do a if (index >=0) check.
 0097 13 R0 invalid mem access 'map_value_or_null'
 0098 22 BPF_ATOMIC uses invalid atomic opcode 02
 0099 ok 18 16 21
@@ -166,7 +166,7 @@
 0165 13 read from map forbidden, value_size=64 off=63 size=4
 0166 13 R0 invalid mem access 'map_value_or_null'
 0167 13 R7 !read_ok
-0168 13 invalid access to map value, value_size=64 off=-8 size=8 | R0 min value is outside of the allowed memory range
+0168 13 R0 min value is negative, either use unsigned index or do a if (index >=0) check.
 0169 13 R0 invalid mem access 'map_value_or_null'
 0170 13 invalid read from stack R9 off=0 size=1
 0171 ok 10 16 17
@@ -184,7 +184,7 @@
 0183 13 misaligned value access off (0x0; 0x1)+0 size 2
 0184 13 R0 invalid mem access 'map_value_or_null'
 0185 13 read from map forbidden, value_size=64 off=0 size=8
-0186 13 read from map forbidden, value_size=64 off=0 size=4
+0186 13 read from map forbidden, value_size=64 off=-56 size=4
 0187 13 R0 invalid mem access 'map_value_or_null'
 0188 13 invalid read from stack R0 off=0 size=1
 0189 13 write into map forbidden, value_size=64 off=0 size=2
@@ -337,7 +337,7 @@
 0336 13 R0 unbounded memory access, make sure to bounds check any such access
 0337 13 R0 invalid mem access 'map_value_or_null'
 0338 13 R7 !read_ok
-0339 13 R0 unbounded memory access, make sure to bounds check any such access
+0339 ok 16 16 23
 0340 13 R0 invalid mem access 'map_value_or_null'
 0341 13 R0 invalid mem access 'scalar'
 0342 22 value -2147483648 makes map_value pointer be out of bounds
@@ -346,7 +346,7 @@
 0345 13 R0 pointer arithmetic on map_value_or_null prohibited, null-check it first
 0346 13 R0 invalid mem access 'map_value_or_null'
 0347 22 invalid atomic operand size
-0348 13 read from map forbidden, value_size=64 off=63 size=2
+0348 13 read from map forbidden, value_size=64 off=57 size=2
 0349 ok 13 16 20
 0350 13 invalid access to map value, value_size=64 off=64 size=8 | R9 min value is outside of the allowed memory range
 0351 13 invalid access to map value, value_size=64 off=-8 size=8 | R0 min value is outside of the allowed memory range
@@ -448,7 +448,7 @@
 0447 13 R0 unbounded memory access, make sure to bounds check any such access
 0448 13 R0 invalid mem access 'map_value_or_null'
 0449 13 R9 invalid mem access 'map_value_or_null'
-0450 13 invalid access to map value, value_size=64 off=-8 size=1 | R0 min value is outside of the allowed memory range
+0450 13 R0 min value is negative, either use unsigned index or do a if (index >=0) check.
 0451 13 R0 invalid mem access 'map_value_or_null'
 0452 22 BPF_ATOMIC uses invalid atomic opcode f0
 0453 13 read from map forbidden, value_size=64 off=0 size=2
@@ -478,7 +478,7 @@
 0477 ok 14 16 21
 0478 13 R0 invalid mem access 'map_value_or_null'
 0479 22 BPF_ATOMIC uses invalid atomic opcode 61
-0480 13 write into map forbidden, value_size=64 off=63 size=4
+0480 13 write into map forbidden, value_size=64 off=0 size=4
 0481 13 R0 invalid mem access 'map_value_or_null'
 0482 13 misaligned value access off 0+4 size 8
 0483 ok 11 16 17
@@ -514,7 +514,7 @@
 0513 ok 11 16 17
 0514 13 R0 invalid mem access 'map_value_or_null'
 0515 22 invalid atomic operand size
-0516 13 write into map forbidden, value_size=64 off=0 size=2
+0516 13 write into map forbidden, value_size=64 off=-15 size=2
 0517 13 R0 invalid mem access 'map_value_or_null'
 0518 22 BPF_ATOMIC uses invalid atomic opcode f0
 0519 13 invalid access to map value, value_size=64 off=64 size=4 | R0 min value is outside of the allowed memory range
@@ -553,7 +553,7 @@
 0552 13 read from map forbidden, value_size=64 off=60 size=4
 0553 13 R0 invalid mem access 'map_value_or_null'
 0554 13 only read from bpf_htab is supported
-0555 13 invalid access to map value, value_size=64 off=-8 size=2 | R0 min value is outside of the allowed memory range
+0555 13 R0 unbounded memory access, make sure to bounds check any such access
 0556 13 R0 invalid mem access 'map_value_or_null'
 0557 13 invalid read from stack R7 off=0 size=1
 0558 13 misaligned value access off (0x0; 0x7c)+0 size 8
@@ -580,7 +580,7 @@
 0579 ok 13 16 16
 0580 13 R0 invalid mem access 'map_value_or_null'
 0581 22 BPF_ATOMIC uses invalid atomic opcode 61
-0582 13 write into map forbidden, value_size=64 off=-1 size=8
+0582 13 write into map forbidden, value_size=64 off=-7 size=8
 0583 ok 12 16 19
 0584 22 invalid atomic operand size
 0585 13 misaligned value access off (0x0; 0x1f)+0 size 2
@@ -634,7 +634,7 @@
 0633 13 invalid access to map value, value_size=64 off=127 size=4 | R0 min value is outside of the allowed memory range
 0634 22 invalid read from stack R2 off=-2 size=4
 0635 13 R0 !read_ok
-0636 13 write into map forbidden, value_size=64 off=63 size=4
+0636 13 write into map forbidden, value_size=64 off=62 size=4
 0637 ok 12 16 19
 0638 22 invalid atomic operand size
 0639 ok 13 16 20
@@ -670,7 +670,7 @@
 0669 ok 17 16 20
 0670 13 R0 invalid mem access 'map_value_or_null'
 0671 13 R7 !read_ok
-0672 13 R0 unbounded memory access, make sure to bounds check any such access
+0672 13 invalid access to map value, value_size=64 off=63 size=4 | R0 max value is outside of the allowed memory range
 0673 13 R0 invalid mem access 'map_value_or_null'
 0674 13 R7 !read_ok
 0675 ok 10 16 17
@@ -832,7 +832,7 @@
 0831 ok 10 16 17
 0832 ok 11 16 18
 0833 13 misaligned value access off 0+2 size 8
-0834 13 invalid access to map value, value_size=64 off=-2 size=4 | R0 min value is outside of the allowed memory range
+0834 13 R0 min value is negative, either use unsigned index or do a if (index >=0) check.
 0835 ok 12 16 19
 0836 13 only read from bpf_array is supported
 0837 22 value -2147483648 makes map_value pointer be out of bounds
@@ -850,7 +850,7 @@
 0849 13 invalid access to map value, value_size=64 off=64 size=8 | R0 min value is outside of the allowed memory range
 0850 ok 12 16 19
 0851 ok 11 528 10
-0852 13 R0 unbounded memory access, make sure to bounds check any such access
+0852 13 invalid access to map value, value_size=64 off=64 size=8 | R0 max value is outside of the allowed memory range
 0853 13 R0 invalid mem access 'map_value_or_null'
 0854 13 invalid bpf_context access off=0 size=4
 0855 22 value -2147483648 makes map_value pointer be out of bounds
@@ -934,7 +934,7 @@
 0933 13 misaligned value access off 32+63 size 4
 0934 13 R0 invalid mem access 'map_value_or_null'
 0935 13 R7 !read_ok
-0936 ok 11 16 18
+0936 13 R0 unbounded memory access, make sure to bounds check any such access
 0937 13 R0 invalid mem access 'map_value_or_null'
 0938 13 R7 !read_ok
 0939 13 misaligned value access off (0x0; 0x3f)+-8 size 8
@@ -1054,7 +1054,7 @@
 1053 ok 10 16 17
 1054 13 R0 invalid mem access 'map_value_or_null'
 1055 13 R0 !read_ok
-1056 13 invalid access to map value, value_size=64 off=-1 size=8 | R0 min value is outside of the allowed memory range
+1056 13 R0 min value is negative, either use unsigned index or do a if (index >=0) check.
 1057 ok 10 16 17
 1058 13 write into map forbidden, value_size=64 off=0 size=8
 1059 13 misaligned value access off (0x0; 0x1f)+0 size 8
@@ -1174,7 +1174,7 @@
 1173 13 misaligned value access off (0x0; 0xffffffff)+-1 size 8
 1174 13 R0 invalid mem access 'map_value_or_null'
 1175 ok 11 16 10
-1176 13 invalid access to map value, value_size=64 off=-1 size=2 | R0 min value is outside of the allowed memory range
+1176 13 R0 min value is negative, either use unsigned index or do a if (index >=0) check.
 1177 13 R0 invalid mem access 'map_value_or_null'
 1178 13 misaligned stack access off (0xffffffffffffffc0; 0x38)+60 size 8
 1179 13 R0 min value is negative, either use unsigned index or do a if (index >=0) check.
@@ -1183,10 +1183,10 @@
 1182 13 misaligned value access off (0x0; 0xffffffff)+0 size 2
 1183 13 R0 invalid mem access 'map_value_or_null'
 1184 13 write into map forbidden, value_size=64 off=0 size=8
-1185 13 invalid access to map value, value_size=64 off=110 size=2 | R0 max value is outside of the allowed memory range
+1185 13 R0 unbounded memory access, make sure to bounds check any such access
 1186 13 R0 invalid mem access 'map_value_or_null'
 1187 13 misaligned value access off 0+4 size 8
-1188 ok 11 16 18
+1188 13 R0 unbounded memory access, make sure to bounds check any such access
 1189 13 R0 invalid mem access 'map_value_or_null'
 1190 13 write into map forbidden, value_size=64 off=56 size=8
 1191 ok 12 16 15
@@ -1348,7 +1348,7 @@
 1347 13 misaligned value access off (0x0; 0xffffffffffffffff)+32 size 8
 1348 13 R0 invalid mem access 'map_value_or_null'
 1349 13 frame pointer is read only
-1350 13 invalid access to map value, value_size=64 off=-1 size=4 | R0 min value is outside of the allowed memory range
+1350 13 R0 min value is negative, either use unsigned index or do a if (index >=0) check.
 1351 13 R0 invalid mem access 'map_value_or_null'
 1352 13 read from map forbidden, value_size=64 off=56 size=4
 1353 22 invalid atomic operand size
@@ -1390,7 +1390,7 @@
 1389 13 misaligned value access off 0+63 size 8
 1390 13 R0 invalid mem access 'map_value_or_null'
 1391 13 R0 !read_ok
-1392 13 invalid access to map value, value_size=64 off=69 size=1 | R0 max value is outside of the allowed memory range
+1392 13 R0 unbounded memory access, make sure to bounds check any such access
 1393 13 R0 invalid mem access 'map_value_or_null'
 1394 13 misaligned stack access off 0+-12 size 8
 1395 13 read from map forbidden, value_size=64 off=-1 size=1
@@ -1414,7 +1414,7 @@
 1413 13 misaligned value access off (0x0; 0x3)+4 size 8
 1414 13 R0 invalid mem access 'map_value_or_null'
 1415 13 invalid read from stack R0 off=0 size=1
-1416 13 R0 unbounded memory access, make sure to bounds check any such access
+1416 ok 18 16 21
 1417 13 R0 invalid mem access 'map_value_or_null'
 1418 13 R7 !read_ok
 1419 13 misaligned access off (0x0; 0xffffffffffffffff)+0 size 8
@@ -1537,7 +1537,7 @@
 1536 13 write into map forbidden, value_size=64 off=0 size=8
 1537 13 R0 invalid mem access 'map_value_or_null'
 1538 13 BPF_ATOMIC stores into R9 ctx is not allowed
-1539 13 invalid access to map value, value_size=64 off=-8 size=2 | R0 min value is outside of the allowed memory range
+1539 13 R0 min value is negative, either use unsigned index or do a if (index >=0) check.
 1540 13 R0 invalid mem access 'map_value_or_null'
 1541 13 misaligned access off (0x0; 0xffffffffffffffff)+0 size 4
 1542 13 misaligned value access off (0x0; 0xf)+63 size 8
@@ -1687,7 +1687,7 @@
 1686 ok 10 16 17
 1687 22 invalid read from stack R2 off=-2 size=4
 1688 22 BPF_ATOMIC uses invalid atomic opcode ffffffff
-1689 13 invalid access to map value, value_size=64 off=-1 size=2 | R0 min value is outside of the allowed memory range
+1689 13 R0 min value is negative, either use unsigned index or do a if (index >=0) check.
 1690 13 R0 invalid mem access 'map_value_or_null'
 1691 13 R7 invalid mem access 'scalar'
 1692 13 read from map forbidden, value_size=64 off=-8 size=2
@@ -1816,7 +1816,7 @@
 1815 13 read from map forbidden, value_size=64 off=52 size=1
 1816 13 R0 invalid mem access 'map_value_or_null'
 1817 13 misaligned stack access off (0x0; 0xffffffffffffffff)+0 size 8
-1818 13 write into map forbidden, value_size=64 off=32 size=4
+1818 13 write into map forbidden, value_size=64 off=0 size=4
 1819 13 R0 invalid mem access 'map_value_or_null'
 1820 13 R7 invalid mem access 'scalar'
 1821 13 invalid access to map value, value_size=64 off=-1 size=8 | R0 min value is outside of the allowed memory range
@@ -2047,13 +2047,13 @@
 2046 13 read from map forbidden, value_size=64 off=-8 size=8
 2047 13 R0 invalid mem access 'map_value_or_null'
 2048 13 invalid access to map value, value_size=64 off=64 size=8 | R9 min value is outside of the allowed memory range
-2049 13 R0 unbounded memory access, make sure to bounds check any such access
+2049 13 invalid access to map value, value_size=64 off=111 size=2 | R0 max value is outside of the allowed memory range
 2050 22 invalid read from stack R2 off=-2 size=8
 2051 13 misaligned access off (0x0; 0xffffffffffffffff)+4 size 4
 2052 ok 12 16 15
 2053 13 R0 invalid mem access 'map_value_or_null'
 2054 22 BPF_ATOMIC uses invalid atomic opcode f0
-2055 13 read from map forbidden, value_size=64 off=0 size=4
+2055 13 read from map forbidden, value_size=64 off=-63 size=4
 2056 13 R0 invalid mem access 'map_value_or_null'
 2057 13 read from map forbidden, value_size=64 off=0 size=8
 2058 ok 14 16 21
@@ -2083,7 +2083,7 @@
 2082 13 invalid access to map value, value_size=64 off=64 size=4 | R0 min value is outside of the allowed memory range
 2083 ok 13 16 20
 2084 13 read from map forbidden, value_size=64 off=0 size=4
-2085 13 write into map forbidden, value_size=64 off=0 size=4
+2085 13 write into map forbidden, value_size=64 off=-64 size=4
 2086 22 invalid read from stack R2 off=-2 size=4
 2087 13 misaligned stack access off (0x0; 0xfffffffffffffffc)+2 size 8
 2088 ok 12 16 19
@@ -2158,7 +2158,7 @@
 2157 22 value -2147483648 makes map_value pointer be out of bounds
 2158 13 R0 invalid mem access 'map_value_or_null'
 2159 13 invalid access to map value, value_size=64 off=64 size=4 | R9 min value is outside of the allowed memory range
-2160 13 R0 unbounded memory access, make sure to bounds check any such access
+2160 ok 21 16 28
 2161 13 R0 invalid mem access 'map_value_or_null'
 2162 13 R7 invalid mem access 'scalar'
 2163 ok 10 16 17
@@ -2173,7 +2173,7 @@
 2172 13 misaligned value access off (0x0; 0xffffffffffffffff)+0 size 8
 2173 13 R0 invalid mem access 'map_value_or_null'
 2174 13 R7 !read_ok
-2175 13 invalid access to map value, value_size=64 off=-1 size=4 | R0 min value is outside of the allowed memory range
+2175 13 R0 min value is negative, either use unsigned index or do a if (index >=0) check.
 2176 13 R0 invalid mem access 'map_value_or_null'
 2177 13 R9 !read_ok
 2178 13 write into map forbidden, value_size=64 off=-8 size=4
@@ -2479,7 +2479,7 @@
 2478 13 misaligned value access off (0x0; 0xffffffffffffffff)+0 size 8
 2479 13 R0 invalid mem access 'map_value_or_null'
 2480 13 R7 !read_ok
-2481 13 invalid access to map value, value_size=64 off=-16 size=1 | R0 min value is outside of the allowed memory range
+2481 13 R0 min value is negative, either use unsigned index or do a if (index >=0) check.
 2482 ok 10 16 17
 2483 ok 7 16 6
 2484 13 read from map forbidden, value_size=64 off=56 size=8
@@ -2626,7 +2626,7 @@
 2625 13 read from map forbidden, value_size=64 off=0 size=1
 2626 13 R0 invalid mem access 'map_value_or_null'
 2627 22 BPF_ATOMIC uses invalid atomic opcode 02
-2628 ok 11 16 18
+2628 13 R0 unbounded memory access, make sure to bounds check any such access
 2629 13 R0 invalid mem access 'map_value_or_null'
 2630 13 write into map forbidden, value_size=64 off=0 size=8
 2631 ok 11 16 18
@@ -2653,7 +2653,7 @@
 2652 22 invalid atomic operand size
 2653 13 R0 invalid mem access 'map_value_or_null'
 2654 13 read from map forbidden, value_size=64 off=0 size=1
-2655 13 invalid access to map value, value_size=64 off=-9 size=1 | R0 min value is outside of the allowed memory range
+2655 13 R0 min value is negative, either use unsigned index or do a if (index >=0) check.
 2656 13 R0 invalid mem access 'map_value_or_null'
 2657 13 misaligned access off 0+60 size 8
 2658 ok 10 16 17
@@ -2725,7 +2725,7 @@
 2724 ok 14 16 21
 2725 13 R0 invalid mem access 'map_value_or_null'
 2726 13 write into map forbidden, value_size=64 off=0 size=4
-2727 13 invalid access to map value, value_size=64 off=-1 size=1 | R0 min value is outside of the allowed memory range
+2727 13 R0 min value is negative, either use unsigned index or do a if (index >=0) check.
 2728 ok 12 16 20
 2729 22 invalid atomic operand size
 2730 13 misaligned value access off 60+0 size 8
@@ -2752,7 +2752,7 @@
 2751 13 misaligned value access off (0x0; 0x23)+-8 size 2
 2752 ok 12 16 19
 2753 22 BPF_ATOMIC uses invalid atomic opcode 02
-2754 13 write into map forbidden, value_size=64 off=-1 size=2
+2754 13 write into map forbidden, value_size=64 off=-55 size=2
 2755 13 R0 invalid mem access 'map_value_or_null'
 2756 13 write into map forbidden, value_size=64 off=0 size=8
 2757 13 invalid access to map value, value_size=64 off=64 size=2 | R0 min value is outside of the allowed memory range
@@ -2773,7 +2773,7 @@
 2772 13 write into map forbidden, value_size=64 off=0 size=4
 2773 13 R0 invalid mem access 'map_value_or_null'
 2774 13 R7 !read_ok
-2775 13 invalid access to map value, value_size=64 off=-8 size=4 | R0 min value is outside of the allowed memory range
+2775 13 R0 min value is negative, either use unsigned index or do a if (index >=0) check.
 2776 13 R0 invalid mem access 'map_value_or_null'
 2777 13 write into map forbidden, value_size=64 off=8 size=8
 2778 22 invalid atomic operand size
@@ -2938,7 +2938,7 @@
 2937 22 invalid atomic operand size
 2938 13 R0 invalid mem access 'map_value_or_null'
 2939 13 R7 invalid mem access 'scalar'
-2940 13 read from map forbidden, value_size=64 off=0 size=1
+2940 13 read from map forbidden, value_size=64 off=-15 size=1
 2941 13 R0 invalid mem access 'map_value_or_null'
 2942 13 invalid read from stack R9 off=0 size=8
 2943 ok 15 16 22

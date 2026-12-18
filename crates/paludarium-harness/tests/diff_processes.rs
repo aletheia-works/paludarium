@@ -656,6 +656,9 @@ mod linux {
         bpf_prog_testrun => ("bpf-prog-testrun", "bpf-prog", root),
         // Its maps need CAP_BPF.
         bpf_prog_udp => ("bpf-prog-udp", "bpf-prog", root),
+        // Its maps need CAP_BPF. Master keeps a value's pointer's fixed and
+        // variable offsets in one (022ac0750883), which 7.0 keeps apart.
+        bpf_prog_value_offsets => ("bpf-prog-value-offsets", "bpf-prog", root, latest),
         // Its maps need CAP_BPF.
         bpf_prog_verify => ("bpf-prog-verify", "bpf-prog", root),
         // It needs CAP_BPF. Master knows a read of the stack is 0 where its
@@ -703,6 +706,7 @@ mod linux {
         copy_out_taken_vector => ("copy-out-taken-vector", "copy-out"),
         copy_out_tty => ("copy-out-tty", "copy-out"),
         copy_out_userfaultfd => ("copy-out-userfaultfd", "copy-out-security"),
+        copy_out_write => ("copy-out-write", "copy-out-ipc"),
         dnotify_calls => ("dnotify-calls", "inotify"),
         dnotify_events => ("dnotify-events", "inotify"),
         // Writes fs.dir-notify-enable.
@@ -806,6 +810,9 @@ mod linux {
         ip_pktinfo => ("ip-pktinfo", "ip-options", root),
         // Makes network namespaces, and its checks depend on CAP_SYS_ADMIN.
         ip_recverr => ("ip-recverr", "ip-options", root),
+        // Makes a network namespace (so as root), whose lo and ICMP credits
+        // it has alone, as ip_recverr does; no row needs privilege else.
+        ip_recverr_cmsgs => ("ip-recverr-cmsgs", "ip-options", root),
         // Makes a network namespace (so as root), whose ICMP credits it has
         // alone.
         ip_recverr_rcvbuf => ("ip-recverr-rcvbuf", "ip-options", root),
@@ -1105,6 +1112,8 @@ mod linux {
         processes_fork_page_tables => ("fork-page-tables", "process"),
         processes_fsize_limit => ("fsize-limit", "process"),
         processes_futex2 => ("futex2", "process"),
+        processes_futex_pi => ("futex-pi", "process"),
+        processes_futex_pi_other_process => ("futex-pi-other-process", "process"),
         processes_futex_requeue => ("futex-requeue", "process"),
         // Linux master unlocks with FUTEX_ROBUST_UNLOCK, which 7.0 does not
         // know (ENOSYS).
@@ -1607,6 +1616,10 @@ mod linux {
         processes_uts_sysctl => ("uts-sysctl", "process", root),
         processes_uts_sysctl_poll => ("uts-sysctl-poll", "process", root),
         processes_vdso_mappings => ("vdso-mappings", "process"),
+        // Linux master's vDSO has the robust futex unlock functions, and its
+        // kernel clears the pending operation of one a trap stopped after
+        // its swap; 7.0 has neither.
+        processes_vdso_robust_unlock => ("vdso-robust-unlock", "process", latest),
         processes_vector_flags => ("vector-flags", "process"),
         processes_vma_merges => ("vma-merges", "process"),
         processes_vma_names => ("vma-names", "process"),
@@ -1871,6 +1884,8 @@ mod linux {
         veth_pktinfo => ("veth-pktinfo", "veth-icmp-hop", root),
         // Makes network namespaces, and its checks depend on CAP_SYS_ADMIN.
         veth_recverr => ("veth-recverr", "veth-icmp-hop", root),
+        // Makes network namespaces, and its checks depend on CAP_SYS_ADMIN.
+        veth_tcp_path_lost => ("veth-tcp-path-lost", "veth-tcp-path-lost", root),
         // Makes network namespaces, and its checks depend on CAP_SYS_ADMIN.
         veth_traffic => ("veth-traffic", "veth-traffic", root),
         // Makes network namespaces, and its checks depend on CAP_SYS_ADMIN.

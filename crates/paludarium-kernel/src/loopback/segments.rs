@@ -304,8 +304,28 @@ pub(crate) enum Request {
 pub(crate) enum Verdict {
     /// A reset came.
     Reset,
-    /// What it sent was not acknowledged in time.
-    TimedOut,
+    /// What it sent was not acknowledged in time: the error its last
+    /// failed route lookup left (`sk_err_soft`), else none for
+    /// `ETIMEDOUT` (`tcp_write_err`).
+    TimedOut(Option<i32>),
+}
+
+/// What becomes of the segments a side sends, by the path they take from
+/// its namespace to the peer's now ([`Flows::set_paths`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum Path {
+    /// They come to the peer.
+    #[default]
+    Open,
+    /// Its veth end has no carrier, as its peer is down: they are dropped
+    /// as they go (`tx_dropped`).
+    NoCarrier,
+    /// They come to the peer's end, whose namespace drops them: the
+    /// address is no longer its own, or not the one its link address is.
+    Discarded,
+    /// No route takes them: they are not sent, and a retransmission's
+    /// lookup leaves this error (`inet_sk_rebuild_header`).
+    Unrouted(i32),
 }
 
 /// Data sent and not acknowledged (the retransmit queue): its sequence
@@ -652,6 +672,12 @@ pub(crate) struct Flows {
     /// resets have, which answer once the sender's socket is gone.
     short: [bool; 2],
     short_answers: [bool; 2],
+    /// What becomes of each side's segments on their way
+    /// ([`Self::set_paths`]), and the error its last retransmission's
+    /// route lookup left, until an acknowledgement of data clears it
+    /// (`sk_err_soft`).
+    paths: [Path; 2],
+    soft: [Option<i32>; 2],
     dead: [bool; 2],
     request: Request,
     /// When the client last challenged a SYN-ACK (`last_oow_ack_time`).
@@ -673,9 +699,9 @@ pub(crate) struct Flows {
     metrics: [Option<Kept>; 2],
     settled: [bool; 2],
     /// The lengths from their TCP headers of the packets each side has sent
-    /// since they were last taken ([`Self::take_sent`]), for the devices'
-    /// counters.
-    sent: [Vec<u32>; 2],
+    /// since they were last taken ([`Self::take_sent`]), with the path each
+    /// took, for the devices' counters.
+    sent: [Vec<(u32, Path)>; 2],
     /// What each side's network is to count of it since that was last taken
     /// ([`Self::take_counted`]), by [`Tcp`]'s places.
     counted: [[u64; TCP_ITEMS]; 2],
@@ -720,6 +746,8 @@ impl Flows {
             stampers: [None, None],
             short: [false; 2],
             short_answers: [false; 2],
+            paths: [Path::Open; 2],
+            soft: [None; 2],
             dead: [false; 2],
             request: Request::Never,
             challenged: None,
@@ -733,13 +761,16 @@ impl Flows {
             settled: [false; 2],
             // The handshake: the client's SYN and last acknowledgement, the
             // server's SYN-ACK.
-            sent: [vec![SYN_HEADER, HEADER], vec![SYN_HEADER]],
+            sent: [
+                vec![(SYN_HEADER, Path::Open), (HEADER, Path::Open)],
+                vec![(SYN_HEADER, Path::Open)],
+            ],
             counted,
         }
     }
     /// What each side has sent since the last call, as [`Self::sent`] keeps
     /// it.
-    pub(crate) fn take_sent(&mut self) -> [Vec<u32>; 2] {
+    pub(crate) fn take_sent(&mut self) -> [Vec<(u32, Path)>; 2] {
         core::mem::take(&mut self.sent)
     }
     /// What each side's network is to count since the last call.
@@ -750,11 +781,15 @@ impl Flows {
     fn count(&mut self, side: usize, item: Tcp, count: u32) {
         self.counted[side][item as usize] += u64::from(count);
     }
-    /// `packet` goes through the devices and comes to the peer's network,
-    /// which counts it whatever becomes of it (`tcp_v4_rcv`).
+    /// `packet` goes through the devices as its sender's path lets it, and
+    /// one that comes to the peer's TCP is counted there whatever becomes
+    /// of it (`tcp_v4_rcv`).
     fn goes(&mut self, packet: &Packet) {
-        self.sent[1 - packet.to].push(packet.tcp_len());
-        self.count(packet.to, Tcp::InSegs, 1);
+        let path = self.paths[1 - packet.to];
+        self.sent[1 - packet.to].push((packet.tcp_len(), path));
+        if path == Path::Open {
+            self.count(packet.to, Tcp::InSegs, 1);
+        }
     }
     /// `side`'s connection goes to `TCP_CLOSE` (`tcp_set_state`).
     fn cut_off(&mut self, side: usize) {
@@ -898,7 +933,7 @@ impl Flows {
     /// When a timer may next send data that waits, or that was lost; none
     /// while none does.
     pub(crate) fn wake(&self) -> Option<u64> {
-        let tapped = self.tapped() || matches!(self.request, Request::Waits { .. });
+        let tapped = self.tapped() || self.cut() || matches!(self.request, Request::Waits { .. });
         let waits = |(side, s): (usize, &Side)| {
             let peer = &self.sides[1 - side];
             (s.written > s.next && (s.window() > 0 || !s.blocked))
@@ -990,9 +1025,11 @@ impl Flows {
         };
         !self.timeless && self.sides.iter().enumerate().any(lost)
     }
-    /// Whether a socket has a filter, or something was lost.
+    /// Whether a socket has a filter, a path loses what goes, or something
+    /// was lost.
     pub(crate) fn lossy(&self) -> bool {
         self.tapped()
+            || self.cut()
             || self
                 .sides
                 .iter()
@@ -1012,6 +1049,25 @@ impl Flows {
         self.advance(now);
         self.short = short;
         self.short_answers = answers;
+    }
+    /// Whether a side's path loses what it sends.
+    fn cut(&self) -> bool {
+        self.paths != [Path::Open; 2]
+    }
+    /// What becomes of each side's segments from `now` on: what went
+    /// before has gone its way.
+    pub(crate) fn set_paths(&mut self, paths: [Path; 2], now: u64) {
+        self.advance(now);
+        self.paths = paths;
+    }
+    /// Whether `side`'s route lookup fails: its retransmission is not sent,
+    /// and leaves the error (`__tcp_retransmit_skb`'s `rebuild_header`).
+    fn unrouted(&mut self, side: usize) -> bool {
+        let Path::Unrouted(errno) = self.paths[side] else {
+            return false;
+        };
+        self.soft[side] = Some(errno);
+        true
     }
     /// `side`'s filter is now `tap`.
     pub(crate) fn tap(&mut self, side: usize, tap: Option<Arc<dyn Tap>>, now: u64) {
@@ -1324,15 +1380,18 @@ impl Flows {
                 if s.expired(now) {
                     s.done();
                     self.cut_off(side);
-                    self.verdicts[side] = Some(Verdict::TimedOut);
+                    self.verdicts[side] = Some(Verdict::TimedOut(self.soft[side]));
                     self.dead[side] = true;
                     return;
                 }
                 s.enter_loss(now);
-                self.send_again(side, 0, 1);
-                let s = &mut self.sides[side];
-                s.resent(0);
-                s.back_off(now);
+                if self.unrouted(side) {
+                    self.sides[side].attempted(0);
+                } else {
+                    self.send_again(side, 0, 1);
+                    self.sides[side].resent(0);
+                }
+                self.sides[side].back_off(now);
             }
         }
     }
@@ -1357,10 +1416,14 @@ impl Flows {
                     s.fragment(at, whole);
                     at += 1;
                 }
-                self.send_again(side, at, 1);
-                let s = &mut self.sides[side];
-                s.probe = Some((s.next, true));
-                s.timer = None;
+                // One whose route lookup fails is not sent
+                // (`tcp_send_loss_probe`: `rearm_timer`).
+                if !self.unrouted(side) {
+                    self.send_again(side, at, 1);
+                    let s = &mut self.sides[side];
+                    s.probe = Some((s.next, true));
+                    s.timer = None;
+                }
             }
         }
         self.sides[side].rearm(now);
@@ -1372,6 +1435,11 @@ impl Flows {
         let mut from = 0;
         let mut rearm = false;
         while let Some((at, room)) = self.sides[side].next_lost(from) {
+            // `tcp_xmit_retransmit_queue` stops at a retransmission that
+            // fails.
+            if self.unrouted(side) {
+                break;
+            }
             let s = &self.sides[side];
             let segments = room.min((WINDOW / s.mss).max(1));
             let segments = self.send_again(side, at, segments);
@@ -1759,6 +1827,9 @@ impl Flows {
     /// What comes to a request has its listener as the filter's socket.
     fn passes(&mut self, packet: &mut Packet) -> bool {
         let (to, from) = (packet.to, 1 - packet.to);
+        if self.paths[from] != Path::Open {
+            return false;
+        }
         let (s, peer) = (&self.sides[from], &self.sides[to]);
         // `TIME_WAIT` has no filter, nor least TTL.
         if peer.closed && peer.fin_sent && peer.una == peer.next {
@@ -2070,6 +2141,8 @@ impl Flows {
             s.una = ack;
             s.loss.retransmits = 0;
             self.acked_marks(side, ack);
+            // Something worked (`tcp_ack`).
+            self.soft[side] = None;
         }
         let s = &mut self.sides[side];
         let empty = s.in_flight.is_empty();

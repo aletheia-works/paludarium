@@ -277,7 +277,7 @@ still follow 7.0 and are moving to master
   loopback. No error, multicast or drop is counted but `tx_dropped` of a
   veth end without its carrier, and of that only what goes at once, not
   the requests that ARP and neighbour discovery send again on their
-  timers, nor a TCP segment.
+  timers.
 - **`/proc/net`, in part**: it has `anycast6`, `arp`, `dev`, `dev_mcast`,
   `if_inet6`, `igmp`, `igmp6`, `ipv6_route`, `mcfilter`, `mcfilter6`,
   `protocols`, `route`, `snmp`, `snmp6`, `sockstat`, `sockstat6` and those
@@ -681,6 +681,12 @@ still follow 7.0 and are moving to master
   file on the host, so a mapping of it counts it among the clean pages in
   `smaps`. On Linux it stays dirty in the page cache until writeback, and
   `smaps` counts it among the dirty ones until then.
+- **A long write of a host file against other programs**: a write to a
+  regular file goes a MiB at a time, under a lock that keeps it whole against
+  the guest's other writes, truncations, `fallocate`s and copies of the file,
+  as Linux's inode lock keeps it. A write longer than a MiB is several writes
+  on the host, so another program on the host can write between them, where
+  Linux keeps it whole against every writer.
 - **Mappings that grow down**: `RLIMIT_AS` does not stop the growth of
   such a mapping ([features](./features#system-calls)), as it does not stop
   `mmap`.
@@ -774,10 +780,7 @@ still follow 7.0 and are moving to master
   file, a pipe or an AF_UNIX stream takes the bytes before such a page, as
   on Linux, but one to another file (a terminal, an inet socket, among
   others) gives `EFAULT`, where Linux's write to many of them takes the
-  bytes before the page and returns their count; one to `/dev/null` gives
-  `EFAULT`, where Linux copies nothing and succeeds. aio's and io_uring's
-  writes give `EFAULT` too, where Linux's of a regular file write up to the
-  page. A regular file's write that gives `EFAULT` with nothing written
+  bytes before the page and returns their count. A regular file's write that gives `EFAULT` with nothing written
   leaves its times and set-user-ID and set-group-ID bits as they were,
   where Linux has already updated the times and cleared the bits. A
   `read` of a stream of the host's (standard input, or a FIFO or a device
@@ -787,8 +790,7 @@ still follow 7.0 and are moving to master
   `IOCB_CMD_PREAD` and `IOCB_CMD_PREADV` of a regular file give `EFAULT`,
   where Linux reads up to the page. Each of these `EFAULT`s counts one
   `page-faults`, as a copy that faults does, where Linux counts none when
-  it does not fault (`/dev/null`, a read whose data does not reach the
-  page).
+  it does not fault (a read whose data does not reach the page).
 - **Two answers of AF_UNIX sockets that Linux 7.0 gives otherwise**: they
   follow Linux master, so the differential tests leave them out and unit
   tests check them. `SO_PEERPIDFD` with a length under 4 is `EINVAL`
@@ -1132,6 +1134,15 @@ still follow 7.0 and are moving to master
   of a spill of 0 together, or of a spill of 0 at an offset it does not
   know, is 0 as in master; Linux 7.0 does not know it, so unit tests and
   `bpf_prog_zero_spills` check it.
+  A pointer to a map's value keeps its fixed and variable offsets in
+  one, as master does: a pointer moved below the value's start and read
+  from at an offset that brings it back is taken, and so is one moved by
+  an index that may be negative and a constant that keeps their sum at
+  least 0, while one whose index and constant may sum below 0 has no
+  greatest offset below 2^29 and is refused; a "map forbidden" line
+  names the least offset. Linux
+  7.0 keeps the fixed offset apart and decides otherwise there, so unit
+  tests and `bpf_prog_value_offsets` check it.
   A store at a variable offset over a spill makes the whole slot bytes
   it does not know, as master and the test machines' Linux (Ubuntu's 7.0,
   which has master's fix) do, where the v7.0 tag leaves the spill's
@@ -1876,68 +1887,68 @@ still follow 7.0 and are moving to master
   fix mounts on it and loses the mount at the next lookup. A unit test checks
   this; the differential tests do not compare it.
 - **mount and umount2, in part**: `mount` makes only tmpfs, BPF and proc
-  file systems and bind mounts; any other type is `ENODEV`, as from a
-  kernel without it, for `fsopen` too. A proc file system may be
-  mounted, or moved with `move_mount`, on the generated `/proc` itself.
-  Once Linux's checks before them pass, any other mount on or a move of
-  the generated `/proc` or `/dev` (or a file in them, but for `/dev/shm`
-  and what is below it), `nosymfollow` on a
-  proc file system or on a bind mount of what is generated in `/proc` or
-  `/dev` (or with `mount_setattr` on a tree that has one), proc's own
-  options (`hidepid`, `gid`, `subset`), a bind mount or `open_tree`'s copy of a descriptor's link to a file no path
-  names, `open_tree`'s copy of a link itself in `/proc` or `/dev`
+  file systems and bind mounts; any other type is `ENODEV`, as from a kernel
+  without it, for `fsopen` too. A proc file system may be mounted, or moved
+  with `move_mount`, on the generated `/proc` itself. Once Linux's checks
+  before them pass, any other mount on or a move of the generated `/proc` or
+  `/dev` (or a file in them, but for `/dev/shm` and what is below it),
+  `nosymfollow` on a proc file system or on a bind mount of what is
+  generated in `/proc` or `/dev` (or with `mount_setattr` on a tree that has
+  one), proc's own options (`hidepid`, `gid`, `subset`), a bind mount or
+  `open_tree`'s copy of a descriptor's link to a file no path names,
+  `open_tree`'s copy of a link itself in `/proc` or `/dev`
   (`AT_SYMLINK_NOFOLLOW`), and a namespace with `/proc` or `/dev` as its
   root (`OPEN_TREE_NAMESPACE`, and `FSMOUNT_NAMESPACE` of a proc file
-  system), give `EOPNOTSUPP`, so a program
-  learns they are not supported, as does a mount of a file of another file
-  system, or of a tmpfs, on a file or directory in a proc file system that
-  `mount` made on `/proc`. Made at another place, such a mount shows there,
-  but not by way of `self` or `thread-self` for a file of the caller's, nor
-  once `pivot_root` or a move makes the place `/proc`. A bind mount of what
-  is generated becomes read-only while a file is open for writing through
-  it, where Linux gives `EBUSY`. Not supported either are `fspick` of `/proc` or
-  `/dev`, and an idmapped mount (`mount_setattr`'s and `open_tree_attr`'s `MOUNT_ATTR_IDMAP`, after the
-  checks of its user namespace's descriptor). The differential test of `FSMOUNT_NAMESPACE`, new in Linux
-  master, runs on the latest kernel alone
-  ([The latest kernel](../design/quality#the-latest-kernel)). Unique mount IDs and
+  system), give `EOPNOTSUPP`, so a program learns they are not supported, as
+  does a mount of a file of another file system, or of a tmpfs, on a file or
+  directory in a proc file system that `mount` made on `/proc`. Made at
+  another place, such a mount shows there, but not by way of `self` or
+  `thread-self` for a file of the caller's, nor once `pivot_root` or a move
+  makes the place `/proc`. A bind mount of what is generated becomes
+  read-only while a file is open for writing through it, where Linux gives
+  `EBUSY`. Not supported either are `fspick` of `/proc` or `/dev`, and an
+  idmapped mount (`mount_setattr`'s and `open_tree_attr`'s
+  `MOUNT_ATTR_IDMAP`, after the checks of its user namespace's descriptor).
+  The differential test of `FSMOUNT_NAMESPACE`, new in Linux master, runs on
+  the latest kernel alone ([The latest
+  kernel](../design/quality#the-latest-kernel)). Unique mount IDs and
   namespace IDs count among this machine's alone, where Linux's are shared
   with the host's (the first namespaces' IDs are Linux's 1 to 8).
-  `statmount`'s
-  `propagate_from` is found from the namespace's root, as mountinfo's is;
-  its `STATMOUNT_BY_FD` of a detached tree's mount is `ENOENT`, as Linux's
-  is for one alone in its anonymous namespace, and finds a mount by where
-  its file now is, in the caller's namespace, where Linux takes the
-  file's own mount (one opened before a `setns` is looked for in the
-  namespace the caller is in now). A file a bind mount of a generated
-  file shows has, in `statx` and `/proc/self/fdinfo`, the mount ID of
-  `/dev` or `/proc`, not the bind mount's. Of the mounts Linux has under
+  `statmount`'s `propagate_from` is found from the namespace's root, as
+  mountinfo's is; its `STATMOUNT_BY_FD` of a detached tree's mount is
+  `ENOENT`, as Linux's is for one alone in its anonymous namespace, and
+  finds a mount by where its file now is, in the caller's namespace, where
+  Linux takes the file's own mount (one opened before a `setns` is looked
+  for in the namespace the caller is in now). A file a bind mount of a
+  generated file shows has, in `statx` and `/proc/self/fdinfo`, the mount ID
+  of `/dev` or `/proc`, not the bind mount's. Of the mounts Linux has under
   `/proc` and `/dev`, the table has only `/proc` and `/dev` themselves and
   the tmpfs on `/dev/shm`, not `/dev/pts`, `/dev/mqueue` or
   `/proc/sys/fs/binfmt_misc`: a bind mount of `/proc` or `/dev` (or a
-  directory in them) still shows what is generated in those directories,
-  and what is in `/dev/shm`, where Linux shows their empty mount points,
-  and with `MS_REC` takes no mount along; `open_tree`'s copy of them is
-  the same, with `AT_RECURSIVE`. In a namespace of a less
-  privileged owner a bind mount of `/dev` without `MS_REC` is `EINVAL`,
-  as Linux refuses it for its locked `/dev/shm`, but one of `/proc` or
-  `/dev/pts` is made, where Linux refuses it for its locked mounts below
-  (`EINVAL`); with `MS_REC` each is made, as on Linux. Once
-  `/dev/shm` is unmounted, its name is not found there (`ENOENT`) nor
-  listed in `/dev`, where Linux shows devtmpfs's empty directory. A file system context makes
-  only a tmpfs, a BPF and a proc file system, as `mount` does, and logs no message but those of its
+  directory in them) still shows what is generated in those directories, and
+  what is in `/dev/shm`, where Linux shows their empty mount points, and
+  with `MS_REC` takes no mount along; `open_tree`'s copy of them is the
+  same, with `AT_RECURSIVE`. In a namespace of a less privileged owner a
+  bind mount of `/dev` without `MS_REC` is `EINVAL`, as Linux refuses it for
+  its locked `/dev/shm`, but one of `/proc` or `/dev/pts` is made, where
+  Linux refuses it for its locked mounts below (`EINVAL`); with `MS_REC`
+  each is made, as on Linux. Once `/dev/shm` is unmounted, its name is not
+  found there (`ENOENT`) nor listed in `/dev`, where Linux shows devtmpfs's
+  empty directory. A file system context makes only a tmpfs, a BPF and a
+  proc file system, as `mount` does, and logs no message but those of its
   parameters and of a reconfiguration; one of a superblock from start-up
   takes only the common flags (`ro`, `sync`, ...). A context keeps its
-  superblock by its mount, so once that mount is gone its
-  reconfiguration is `EINVAL`, where Linux's keeps the superblock. A detached tree from `open_tree`
-  belongs to the table of the mount namespace it was made in, where Linux
-  gives it an anonymous namespace of its own: after an
+  superblock by its mount, so once that mount is gone its reconfiguration is
+  `EINVAL`, where Linux's keeps the superblock. A detached tree from
+  `open_tree` belongs to the table of the mount namespace it was made in,
+  where Linux gives it an anonymous namespace of its own: after an
   `unshare(CLONE_NEWNS)` its descriptor no longer reaches it, and only a
   tree from the caller's namespace attaches. It goes at the next change of
-  the mounts after its descriptor's last close, not at the close. A detached tree gets no copy of
-  a mount propagated to its peers. The mounts from start-up are
-  private, where Linux's root is often shared (`shared:1`, and `master:1`
-  in a mount namespace of another user namespace). Peer group numbers
-  count from 1 among this machine's mounts alone, where Linux's are
+  the mounts after its descriptor's last close, not at the close. A detached
+  tree gets no copy of a mount propagated to its peers. The mounts from
+  start-up are private, where Linux's root is often shared (`shared:1`, and
+  `master:1` in a mount namespace of another user namespace). Peer group
+  numbers count from 1 among this machine's mounts alone, where Linux's are
   shared with the host's. `propagate_from:` is found from the namespace's
   root, not the reader's after `chroot`. `MS_RDONLY` (`EROFS`), `noexec`,
   `nodev` and `nosuid` are enforced, and so are a tmpfs mount's `size`,
@@ -2010,7 +2021,8 @@ still follow 7.0 and are moving to master
   same reason a lookup from a working directory entered before a mount was put
   on top of it, or from one in a mount moved beneath another
   (`MOVE_MOUNT_BENEATH`), finds the files of the mount on top, where Linux
-  finds those of the mount it entered. A mount ID is the lowest free one
+  finds those of the mount it entered; once `MNT_DETACH` takes the mount on
+  top away, it is on the mount it entered again, as on Linux. A mount ID is the lowest free one
   from 21, and the root's parent is shown as 1. A bind mount keeps its source by
   path: when its source is removed it shows nothing, where Linux keeps the deleted
   directory and mountinfo marks it `//deleted`. A descriptor's mount ID (`statx` with
@@ -2115,17 +2127,14 @@ still follow 7.0 and are moving to master
   nonblocking TCP write cut short by a full buffer marks no byte, where
   Linux marks the last it took. A TCP stamp takes of `SO_RCVBUF` what a
   buffer of its bytes would, where Linux's takes what the packet's did,
-  and the data waiting to be read does not count against it.
-  `IP_RECVERR_RFC4884` is `ENOPROTOOPT`. An ICMP error holds up to 520
+  and the data waiting to be read does not count against it. An ICMP
+  error holds up to 520
   bytes of an IPv4 datagram's payload, or 1,184 of an IPv6 one's, and
   takes of `SO_RCVBUF` for them, whatever the datagram's fragments and the
   route's MTU: Linux quotes only a datagram's first fragment, and of IPv4
   no more than a route's MTU under 576 bytes lets in, so there what a
   message from the queue holds and what the error takes of the buffer
-  differ. An ICMP error's message from the queue brings `IP_RECVERR`'s or
-  `IPV6_RECVERR`'s message alone: Linux adds its timestamp, and the error
-  packet's own TTL, type of service, `in_pktinfo` or IPv6 options where
-  the socket asks for them. Its IPv6 name's flow information is 0 with
+  differ. An ICMP error's IPv6 name's flow information is 0 with
   `IPV6_FLOWINFO_SEND` too. A transmit stamp brings its time, as Linux's
   does, but not the packet's own control messages: Linux adds those an
   IPv4 socket asks for with `SOF_TIMESTAMPING_OPT_CMSG`, and those an IPv6
@@ -2134,7 +2143,7 @@ still follow 7.0 and are moving to master
   whose effect is not modelled, where Linux takes them: filters on sockets
   other than AF_UNIX and internet ones, and the options of the IP, IPv6,
   TCP and UDP levels that the [features](./features) do not list, such as
-  `IP_RECVOPTS` and every UDP one, and `SO_MARK` of an internet socket. TCP
+  `IP_RETOPTS` and every UDP one, and `SO_MARK` of an internet socket. TCP
   Fast Open is not modelled: `sendto` and `sendmsg` with `MSG_FASTOPEN` of a
   socket that is not connected are `EPIPE`, as without the flag, where Linux
   connects it. A
@@ -2143,8 +2152,11 @@ still follow 7.0 and are moving to master
   `IPV6_PKTINFO`, `IPV6_FLOWINFO`, the extension headers and
   `IPV6_DONTFRAG` (their lengths only), `UDP_SEGMENT`, and `SOL_SOCKET`'s
   `SO_MARK` and `SO_PRIORITY`. A TCP socket's `sendmsg` checks those two
-  as well. A connected TCP socket's `IPV6_UNICAST_HOPS` of -1 reads
-  `all`'s `hop_limit`, where Linux reads its route's device's. No security module is modelled, so `SO_PASSSEC`
+  as well. A connected TCP socket's `IPV6_UNICAST_HOPS` of -1 reads the
+  hop limit of the route its segments take now, where Linux reads the
+  route it kept: after `IP_TOS` or `SO_BINDTODEVICE` drops that, `all`'s
+  `hop_limit` until its next segment, and the old route's after the
+  routes change. No security module is modelled, so `SO_PASSSEC`
   brings no `SCM_SECURITY` and `SO_PEERSEC` is `ENOPROTOOPT`, as on a Linux
   without one; with SELinux, Linux gives the sender's or peer's context, and
   with AppArmor `SO_PEERSEC` gives the peer's label. `SO_RCVTIMEO` and
@@ -2181,6 +2193,22 @@ still follow 7.0 and are moving to master
   eventfds within the emulator, where Linux's `eventfd-id` counts the whole
   system's. Changes the host makes to a mounted directory are not seen, and
   a descriptor's place does not follow them.
+- **Priority-inheritance futexes**: the locks and unlocks work (see
+  Features), with these differences from Linux:
+  - `FUTEX_UNLOCK_PI` with `FUTEX_ROBUST_UNLOCK`, `FUTEX_WAIT_REQUEUE_PI` and
+    `FUTEX_CMP_REQUEUE_PI` give `ENOSYS`.
+  - When an owner ends, its lock is not handed to the waiters, so they wait
+    until their timeout or for good. Linux hands it to the first.
+  - The owner's priority is not raised to its waiters', and a lock that
+    would close a cycle of owners waiting for each other is not refused
+    with `EDEADLK`. Only the caller's own ID in the word is.
+  - Deadline tasks all rank the same among the waiters. Linux orders them by
+    their deadlines.
+- **The vDSO's robust futex unlock functions**: they and the clearing of
+  the pending operation of a thread stopped inside one are as in Linux
+  master, which the differential tests compare on the latest kernel only:
+  the test machines' 7.0 has neither, so a C library finds no such
+  function there. Unit tests cover the clearing.
 - **Shared futexes in a program's read-only segments**: a word in a
   read-only private mapping of a file is the file's (`get_futex_key`), but
   in the segments `execve` maps, of the program and its interpreter, which
@@ -2338,8 +2366,11 @@ still follow 7.0 and are moving to master
   (`RTN_ANYCAST`), where Linux's finds it: a lookup of one
   (`RTM_GETROUTE`) gives the route of its prefix, and a packet to one
   goes out as that route takes it, where Linux takes it in.
-  A connection across a pair goes on after an end goes down, goes or moves,
-  or the address or route it took goes, where Linux's packets stop. A connection to an address nobody answers ARP or neighbour discovery for fails
+  A TCP segment that finds no route when it is first sent across a pair
+  counts as sent and lost, and is retransmitted on the retransmission
+  timer, so the connection's timeout gives `ETIMEDOUT` or the route's
+  error. Linux keeps such a segment unsent and tries it again on the
+  probe timer. A connection to an address nobody answers ARP or neighbour discovery for fails
   3 seconds after each connect, where Linux's attempts made while the
   neighbour is resolving fail together. An end's neighbour is answered or
   not as the peer would answer when it begins to resolve or to delay,

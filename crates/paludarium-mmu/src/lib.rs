@@ -2872,6 +2872,11 @@ pub trait PageSource: Send + Sync {
         let _ = length;
         true
     }
+    /// Whether the memory is the vDSO's code, whose place the space keeps
+    /// ([`AddressSpace::vdso`]) as an `mremap` moves it.
+    fn vdso(&self) -> bool {
+        false
+    }
     /// Whether a VMA of this memory may be split (the VMA's
     /// `vm_ops->may_split`): a perf event's ring buffer's and the vDSO's
     /// (`special_mapping_split`) may not, so that an `munmap`, `mprotect`, `mremap`, `madvise` or `mseal` that would
@@ -3658,6 +3663,12 @@ struct AddressSpaceData {
     /// new space keep too: each new one `mmap` or `brk` makes is
     /// `VM_MERGEABLE` ([`Self::set_merge_any`]).
     merge_any: bool,
+    /// Where the vDSO's code starts (Linux's `mm->context.vdso`): set when
+    /// it is mapped, moved by an `mremap` of it (`vdso_mremap`), copied by
+    /// a fork and left as it was by an `munmap`. Linux's
+    /// `vdso_futex_robust_unlock_update_ips` finds the robust unlock
+    /// functions from it.
+    vdso: Option<u64>,
 }
 
 impl Drop for AddressSpaceData {
@@ -3768,6 +3779,7 @@ impl AddressSpaceData {
             dump_filter: DEFAULT_DUMP_FILTER,
             thp_disable: ThpDisable::No,
             merge_any: false,
+            vdso: None,
         }
     }
 
@@ -4878,6 +4890,9 @@ impl AddressSpaceData {
         copy.current_break = self.current_break;
         copy.mmap_top = self.mmap_top;
         copy.bottom_up = self.bottom_up;
+        // The child's vDSO is where the parent's is (`dup_mm` copies
+        // `mm->context` and `mm->futex`).
+        copy.vdso = self.vdso;
         let mut directory = BTreeMap::new();
         let shared = &self.shared;
         let left_out = |mappings: &BTreeMap<u64, Mapping>, page: u64| {
@@ -7299,6 +7314,7 @@ impl AddressSpaceData {
                 return Err(Errno::EINVAL);
             }
             self.move_region(addr.0, kept, to, new_len, how.keep_old);
+            self.moved_special(source.as_deref(), to);
             return Ok(GuestAddr(to));
         }
         let new_end = addr
@@ -7343,7 +7359,16 @@ impl AddressSpaceData {
             return Err(Errno::EINVAL);
         }
         self.move_region(addr.0, old_len, to, new_len, false);
+        self.moved_special(source.as_deref(), to);
         Ok(GuestAddr(to))
+    }
+
+    /// What the memory `source` of a VMA moved to `to` keeps of it (its
+    /// `vm_special_mapping`'s `mremap`): the vDSO's new place.
+    fn moved_special(&mut self, source: Option<&dyn PageSource>, to: u64) {
+        if source.is_some_and(|source| source.vdso()) {
+            self.vdso = Some(to);
+        }
     }
 
     /// `mseal(addr, len)` of a range that every page of which is mapped
@@ -10928,6 +10953,16 @@ impl AddressSpace {
     /// Sets the core dump filter bits, the low [`DUMP_FILTER_BITS`].
     pub fn set_dump_filter(&self, bits: u32) {
         self.locked().dump_filter = bits & DUMP_FILTER_MASK;
+    }
+    /// Where the vDSO's code starts, once it is mapped: kept by a fork and
+    /// by an `munmap` of it, moved by an `mremap` of it.
+    #[must_use]
+    pub fn vdso(&self) -> Option<u64> {
+        self.locked().vdso
+    }
+    /// Notes where the vDSO's code was mapped.
+    pub fn set_vdso(&self, at: u64) {
+        self.locked().vdso = Some(at);
     }
     /// What `PR_SET_THP_DISABLE` set ([`ThpDisable::No`] at first), which
     /// an `execve`'s new space takes from the old.

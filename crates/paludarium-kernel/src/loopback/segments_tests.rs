@@ -452,7 +452,10 @@ fn urgent_data_goes_a_segment_at_a_time() {
         let mut f = Flows::new(1448, Some(0));
         f.take_sent();
         write(&mut f, 0, 5 * 1448, Push { urgent, ..PLAIN }, 0);
-        f.take_sent()[0].clone()
+        f.take_sent()[0]
+            .iter()
+            .map(|&(len, _)| len)
+            .collect::<Vec<_>>()
     };
     assert_eq!(sent(false), [HEADER + 5 * 1448]);
     assert_eq!(sent(true), [HEADER + 1448; 5]);

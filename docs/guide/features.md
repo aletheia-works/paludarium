@@ -243,6 +243,14 @@ kernel.
   seq file keeps the rest for the next read; a read at the end gives 0
   wherever its buffer points.
 
+- `write`, `pwrite64`, `writev` and `pwritev`, and the writes of aio and
+  io_uring from the caller's memory, take from a regular file's buffer, or
+  `/dev/random`'s and `/dev/urandom`'s, the bytes before the page that
+  faults (`EFAULT` when that is nothing). `/dev/null` and `/dev/zero` take
+  every byte without reading one, and `/dev/full` refuses them all
+  (`ENOSPC`), wherever the buffer points; aio has no write of `/dev/full`
+  (`EINVAL`), as it has no `write_iter`.
+
 - Extended attributes stay with a file in memory, through hard links and
   renames and after its last name is gone. As on Linux, `user.*` is for regular
   files, directories and sockets (on others, reading gives `ENODATA` and writing
@@ -573,6 +581,28 @@ kernel.
   word is touched, an unknown comparison gives `ENOSYS` after it changed, and
   a word it cannot write gives `EFAULT`, as x86's Linux does.
 
+- The priority-inheritance locks `LOCK_PI`, `LOCK_PI2`, `TRYLOCK_PI` and
+  `UNLOCK_PI` keep the owner's thread ID in the word, with `FUTEX_WAITERS`
+  while others wait for it in the kernel. A lock of a word without an ID
+  takes it: the caller's ID goes in, `FUTEX_OWNER_DIED` stays and
+  `FUTEX_WAITERS` goes. A lock of a held word sets `FUTEX_WAITERS` and waits
+  for the thread its ID names. The caller's own ID is `EDEADLK`, and an ID
+  no live thread has is `ESRCH`. An owner in another address space is
+  `EPERM` for a private word, as Linux master refuses it; a shared word
+  waits for it. With others already waiting, a word that does not name the
+  owner they wait for is `EINVAL`. `TRYLOCK_PI` does not wait (`EAGAIN`).
+  `UNLOCK_PI` of a word without the caller's ID is `EPERM`. It hands the
+  lock to the first waiter, a higher real-time priority first and then in
+  the order they came: that waiter's ID and `FUTEX_WAITERS` go in the word,
+  and it returns as the owner. With none waiting, the word becomes 0.
+  `LOCK_PI` waits until an absolute time on `CLOCK_REALTIME`, and `LOCK_PI2`
+  on `CLOCK_MONOTONIC` in the caller's time namespace, or with
+  `FUTEX_CLOCK_REALTIME` on that clock. Either gives `ETIMEDOUT` when the
+  time passes. A signal runs the call again, after a handler too, as
+  Linux's `ERESTARTNOINTR` does. A wake, requeue or `WAKE_OP` that meets a
+  waiter for the lock is `EINVAL`, as is a lock with a waiter of the other
+  waits first.
+
 - The futex2 calls take 32-bit words with `FUTEX2_PRIVATE`, `FUTEX2_NUMA`
   and `FUTEX2_MPOL`, checked in Linux's order. Other sizes and flags give
   `EINVAL`. `futex_wake` and `futex_wait` are `FUTEX_WAKE_BITSET` and
@@ -607,7 +637,12 @@ kernel.
   `FUTEX_ROBUST_LIST32` the pending operation is 4 bytes. Any other command
   with it gives `ENOSYS`. A word or a pending operation it cannot write gives
   `EFAULT`, and one of the caller's own list's head lets go of the list, as
-  Linux does.
+  Linux does. The vDSO's unlock functions do the same without a call when
+  no one waits (see the vDSO below): a thread that an interrupt or an
+  exception, such as a ptrace single step, stops inside one after its swap
+  worked has its pending operation cleared for it before it takes a signal
+  or ends, as master's `futex_fixup_robust_unlock` does, so a walk of its
+  list at its end never marks a word that may by then be another's.
 
 - `futex`, `epoll` and `eventfd` are implemented inside paludarium, not with the
   host's equivalents, so they behave the same on macOS, Windows and in
@@ -3746,39 +3781,39 @@ kernel.
 
 - `fsopen`, `fsconfig`, `fsmount` and `fspick` (Linux master's
   `fs/fsopen.c`) make a tmpfs, a BPF file system or a proc file system
-  through a file system context, a descriptor
-  (`anon_inode:[fscontext]`) that `fsconfig` fills and acts on. `fsopen`
-  needs `CAP_SYS_ADMIN` over the mount namespace (`EPERM`) and known flags
-  (`EINVAL`), and any type but those is `ENODEV`. `fsconfig` checks each
-  command's arguments (`EINVAL`, `EOPNOTSUPP` for an unknown command), then
-  the descriptor (`EBADF`, `EINVAL` for another file); it takes the
-  parameters `mount` takes, one at a time, with the same checks, and
-  `read` from the descriptor gives the message Linux logs for each one it
-  refused (`e tmpfs: Bad value for 'size'`, `e tmpfs: Unknown parameter
-  'x'`, ...), oldest first, then `ENODATA`. `FSCONFIG_CMD_CREATE` makes
-  the superblock (`CAP_SYS_ADMIN` over the user namespace, `EPERM`), after
-  which the context takes no parameter (`EBUSY`); a proc file system's
-  user namespace is the one that owns the caller's PID namespace, and its
-  options are those `mount` takes for it. `fsmount` checks its flags and
-  mount attributes (`EINVAL`), then, for a proc file system,
-  `mount_too_revealing` (`EPERM`) and what `mount` does not support of it
-  (`EOPNOTSUPP`), then mounts it in a detached tree as `open_tree` makes
-  one (`EINVAL` before the superblock is made, `EBUSY` once mounted), which
-  `move_mount` attaches, a proc file system on the kernel's own `/proc`
-  too (named by its path, or by a descriptor of it or the working
-  directory there with `MOVE_MOUNT_T_EMPTY_PATH`); the context then reconfigures it.
-  With `FSMOUNT_NAMESPACE`, new in Linux master (0209e31659d6), it needs
-  `CAP_SYS_ADMIN` in the caller's user namespace instead (`EPERM`) and gives
-  a descriptor of a new mount namespace, as `open_tree`'s
-  `OPEN_TREE_NAMESPACE` does: its root is the new mount, locked with its
-  flags when another user namespace owns the caller's mount namespace. The
-  namespace is asked for only once the mount is made, so a refusal leaves
-  the context used (`EBUSY` from then on): the limit of mount namespaces of
-  the caller's user namespace first (`ENOSPC`), then a Landlock domain that
-  leaves no `CLONE_NEWNS` (`EPERM`). A proc file system made so shows
-  the PID namespace of the process that made it, and its descriptor keeps
-  the detached mount until its last close (`dissolve_on_fput`). `fspick` gives a context of a mount's superblock (at the
-  mount's root, `EINVAL`), whose `FSCONFIG_CMD_RECONFIGURE` changes the
+  through a file system context, a descriptor (`anon_inode:[fscontext]`)
+  that `fsconfig` fills and acts on. `fsopen` needs `CAP_SYS_ADMIN` over the
+  mount namespace (`EPERM`) and known flags (`EINVAL`), and any type but
+  those is `ENODEV`. `fsconfig` checks each command's arguments (`EINVAL`,
+  `EOPNOTSUPP` for an unknown command), then the descriptor (`EBADF`,
+  `EINVAL` for another file); it takes the parameters `mount` takes, one at
+  a time, with the same checks, and `read` from the descriptor gives the
+  message Linux logs for each one it refused (`e tmpfs: Bad value for
+  'size'`, `e tmpfs: Unknown parameter 'x'`, ...), oldest first, then
+  `ENODATA`. `FSCONFIG_CMD_CREATE` makes the superblock (`CAP_SYS_ADMIN`
+  over the user namespace, `EPERM`), after which the context takes no
+  parameter (`EBUSY`); a proc file system's user namespace is the one that
+  owns the caller's PID namespace, and its options are those `mount` takes
+  for it. `fsmount` checks its flags and mount attributes (`EINVAL`), then,
+  for a proc file system, `mount_too_revealing` (`EPERM`) and what `mount`
+  does not support of it (`EOPNOTSUPP`), then mounts it in a detached tree
+  as `open_tree` makes one (`EINVAL` before the superblock is made, `EBUSY`
+  once mounted), which `move_mount` attaches, a proc file system on the
+  kernel's own `/proc` too (named by its path, or by a descriptor of it or
+  the working directory there with `MOVE_MOUNT_T_EMPTY_PATH`); the context
+  then reconfigures it. With `FSMOUNT_NAMESPACE`, new in Linux master
+  (0209e31659d6), it needs `CAP_SYS_ADMIN` in the caller's user namespace
+  instead (`EPERM`) and gives a descriptor of a new mount namespace, as
+  `open_tree`'s `OPEN_TREE_NAMESPACE` does: its root is the new mount,
+  locked with its flags when another user namespace owns the caller's mount
+  namespace. The namespace is asked for only once the mount is made, so a
+  refusal leaves the context used (`EBUSY` from then on): the limit of mount
+  namespaces of the caller's user namespace first (`ENOSPC`), then a
+  Landlock domain that leaves no `CLONE_NEWNS` (`EPERM`). A proc file system
+  made so shows the PID namespace of the process that made it, and its
+  descriptor keeps the detached mount until its last close
+  (`dissolve_on_fput`). `fspick` gives a context of a mount's superblock (at
+  the mount's root, `EINVAL`), whose `FSCONFIG_CMD_RECONFIGURE` changes the
   flags named and tmpfs's options as `MS_REMOUNT` does (`EPERM` without
   `CAP_SYS_ADMIN` over the superblock's user namespace, which also leaves
   the context failed, `EBUSY` from then on).
@@ -3862,7 +3897,9 @@ kernel.
   open files still reading and writing, each apart from the mount it was
   on (`umount_mnt`): a working directory or a root on one stays there,
   where names from it still lead, and `getcwd` marks it `(unreachable)`
-  when the root is not on it. `MNT_EXPIRE` (`EINVAL` with
+  when the root is not on it. Each is on the mount it was entered on, as
+  Linux's `struct path` keeps it: one entered before the mount was put on
+  top stays on the mount under it. `MNT_EXPIRE` (`EINVAL` with
   `MNT_FORCE` or `MNT_DETACH`, or of the caller's root) marks a mount no one
   uses (`EAGAIN`) and unmounts it the next time; a lookup that ends on the
   mount, or the close of a file on it, clears the mark, as Linux's `mntput`
@@ -5402,7 +5439,14 @@ kernel.
   `__vdso_clock_gettime`, `__vdso_gettimeofday`, `__vdso_time`,
   `__vdso_getcpu` and `__vdso_clock_getres`, and their weak aliases without
   the prefix, of version `LINUX_2.6`, a C library finds through its
-  dynamic symbols; each makes its system call. Neither `[vvar]` nor
+  dynamic symbols; each makes its system call. So it finds Linux master's
+  `__vdso_futex_robust_list64_try_unlock` and
+  `__vdso_futex_robust_list32_try_unlock`, without aliases, which take a
+  futex word, the caller's TID and a robust list's pending operation: they
+  swap the word from the TID to 0, clear the pending operation (8 bytes, or
+  4) only if that worked, and return what the word was. The space keeps
+  where `[vdso]` is, as Linux's `mm->context.vdso`: a `fork` keeps it, an
+  `mremap` of it moves it, and an `munmap` leaves it. Neither `[vvar]` nor
   `[vvar_vclock]` may be made writable (`EACCES`). `[vvar]` is of pages
   (`VM_MIXEDMAP`), which read as zeros and which `mlock` fills; from outside,
   `process_vm_readv`, `PTRACE_PEEKDATA` and `/proc/<pid>/mem` reach only those
@@ -8142,11 +8186,14 @@ kernel.
   such access"), and none past its end ("R%d max value is outside of the
   allowed memory range"), all `EACCES`; with strict alignment, the
   offset's known bits must align it. Master adds lines of advice after
-  these. 7.0 keeps the fixed offset apart from the variable one, whose
-  greatest value, unsigned, it takes: so an offset that may be negative
-  has none below 2^29, and 7.0 refuses its access even where a fixed one
-  keeps every offset in the value, which master, keeping one offset,
-  takes; here the verifier refuses it. The least offset of the pointer
+  these. The pointer's offsets are the fixed and the variable one in
+  one, as master keeps them, and the instruction's offset is added to
+  them: so a pointer moved below the value's start may be read from at an
+  offset that brings it back, a constant moving it with an index that may
+  be negative may keep its greatest offset small, and a "map
+  forbidden" line names the least offset. 7.0 keeps the fixed offset apart
+  and takes the variable one's greatest value, unsigned, so it decides
+  otherwise there ([Limitations](./limitations)). The least offset of the pointer
   moved, the fixed and the variable one together, must be above -2^29 and
   below 2^29 ("map_value pointer offset %lld is not allowed", `EINVAL`),
   as master asks; 7.0 asks it of each of the two. Such a pointer is not 0
@@ -8496,6 +8543,15 @@ kernel.
     15 timeouts (`tcp_retries2`), or 8 for one whose socket has closed. A
     reset that is dropped leaves the connection open; each segment it
     sends then gets another.
+  - Across a veth pair, what a connection sends is lost in the same way
+    while its path is gone: an end down, gone or moved to another
+    namespace, the peer's address gone, or no route. The path is looked
+    at again after each change of a namespace's links, addresses or routes,
+    as Linux's cached routes are (`ipv4_dst_check`, `ip6_dst_check`). A
+    retransmission that finds no route is not sent, and its error is what
+    the connection ends with at its timeout, in place of `ETIMEDOUT`
+    (`sk_err_soft`); an acknowledgement clears it. When the path comes
+    back, the next retransmission gets through.
   - What a side ends with, as it goes into `TIME_WAIT` or its `LAST_ACK`
     ends, is kept for the next connection between the same two addresses
     in its network namespace, as Linux's `tcp_metrics` keeps it
@@ -8903,7 +8959,9 @@ kernel.
   `set_tid` is as under the PID namespaces above, and `CLONE_INTO_CGROUP`
   gives `EINVAL`. As in Linux master, `CLONE_AUTOREAP` makes a child that
   is reaped as it exits, whatever its parent then is, with no signal (a
-  wait for it ends with `ECHILD`); it takes no exit signal and no
+  wait for it ends with `ECHILD`), but while its parent traces it the
+  parent waits for it as its tracer, and it is reaped when the parent lets
+  it go, as Linux's `__ptrace_detach` reaps it; it takes no exit signal and no
   `CLONE_PARENT`, and the child may not use `CLONE_PARENT` itself
   (`EINVAL`). `CLONE_NNP` gives the child `no_new_privs`. Neither goes
   with `CLONE_THREAD` (`EINVAL`). `CLONE_PIDFD` puts a close-on-exec pidfd
@@ -9166,8 +9224,10 @@ kernel.
 
 - A child's exit sends its parent the signal `clone` named, with the siginfo
   of a `SIGCHLD`, or none; but `SIGCHLD` if the parent has run a program
-  since it made the child. Only a child that sends `SIGCHLD` is reaped at
-  once when the parent ignores `SIGCHLD` or set `SA_NOCLDWAIT`. Stops and
+  since it made the child. Only a child that sends `SIGCHLD` and that the
+  parent does not trace is reaped at once when the parent ignores
+  `SIGCHLD` or set `SA_NOCLDWAIT`; one it traces waits for it, and is
+  reaped when it lets the child go. Stops and
   continues are always told by `SIGCHLD`.
 
 - `waitid` follows Linux's checks and copy-out: its siginfo fields are zero
@@ -9181,7 +9241,8 @@ kernel.
   child's real user ID, and a `SIGCHLD` sent
   while one is pending is dropped, as Linux does. A child of a process that
   ignores `SIGCHLD` or set `SA_NOCLDWAIT` is reaped as it exits, as Linux's
-  `do_notify_parent` does when its exit signal is `SIGCHLD`: a wait blocks
+  `do_notify_parent` does when its exit signal is `SIGCHLD` and it is not
+  traced: a wait blocks
   until such children have exited, then fails with `ECHILD`, their CPU time
   does not join the parent's children's, and with `SIGCHLD` ignored no
   `SIGCHLD` is queued, even while blocked. A zombie from before stays for a
@@ -9291,10 +9352,13 @@ IPv4 address or an IPv6 one (`[::1]`), each with a port or for every port
     the host), `TCP_CORK` (which does not), `TCP_KEEPIDLE`, `TCP_KEEPINTVL`,
     `TCP_KEEPCNT`, `TCP_QUICKACK`, `TCP_USER_TIMEOUT`, `TCP_INFO` (read
     only), `IP_TOS`, `IP_TTL`, `IP_MINTTL`, `IP_RECVTTL`, `IP_RECVTOS`,
-    `IP_PKTINFO`, `IP_RECVORIGDSTADDR`, `IP_RECVERR`, `IPV6_UNICAST_HOPS`,
-    `IPV6_MINHOPCOUNT`, `IPV6_TCLASS`,
+    `IP_PKTINFO`, `IP_RECVORIGDSTADDR`, `IP_RECVOPTS` (whose options no
+    packet here carries, so it adds no message), `IP_RECVERR`,
+    `IP_RECVERR_RFC4884`,
+    `IPV6_UNICAST_HOPS`, `IPV6_MINHOPCOUNT`, `IPV6_TCLASS`,
     `IPV6_RECVHOPLIMIT`, `IPV6_RECVTCLASS`, `IPV6_RECVPKTINFO`,
-    `IPV6_RECVORIGDSTADDR`, `IPV6_RECVERR` and `IPV6_V6ONLY`, with Linux's
+    `IPV6_RECVORIGDSTADDR`, `IPV6_RECVERR`, `IPV6_RECVERR_RFC4884` and
+    `IPV6_V6ONLY`, with Linux's
     defaults and range
     checks: `IP_TTL` takes -1 (the namespace's `ip_default_ttl`, which it
     then reads) or 1 to 255, of one byte too; `IPV6_UNICAST_HOPS` takes -1
@@ -9359,7 +9423,19 @@ IPv4 address or an IPv6 one (`[::1]`), each with a port or for every port
     connected peer's port, or 0), with `MSG_ERRQUEUE`
     among the flags and, by the socket's family, `IP_RECVERR`'s or
     `IPV6_RECVERR`'s `sock_extended_err` and the offender, the address the
-    error came from, which a local error has none of. The pending error
+    error came from, which a local error has none of. Before it come a
+    time where the socket asks for timestamps, of when an ICMP error came or
+    else of the read, and the control messages of the ICMP packet that the
+    socket asks for, as of a datagram: its packet information (the device
+    it came in on, an answering address of 0, and its destination, the
+    datagram's source), its TTL or hop limit (that of the stack that sent
+    it), and its type of service (the datagram's, with the precedence of
+    internetwork control) or traffic class (0), and last its destination
+    with, as the port, the second two bytes of the payload the error holds,
+    none where it holds fewer than four (`ip_recv_error`,
+    `ipv6_recv_error`, `ip_cmsg_recv_dstaddr`). `IP_RECVERR_RFC4884` takes 0 or 1, of one byte too,
+    and `IPV6_RECVERR_RFC4884` 0 or 1 of an `int`; the ICMP errors here
+    carry no extension, so `ee_rfc4884` stays 0. The pending error
     then becomes the next queued ICMP error's, or none (`sock_dequeue_err_skb`).
     A queued error is `POLLERR`, and turning either option off empties the
     queue. A queued error takes of the receive buffer, with the datagrams,

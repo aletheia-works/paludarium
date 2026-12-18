@@ -2880,13 +2880,15 @@ impl NamespacedFs {
     /// that no list shows, as [`Self::clone_tree`]'s does, kept while it is
     /// held; the rest go. Without `detach` a root in use or with others on
     /// it is `EBUSY`; a namespace on no nullfs is `EINVAL`. `paths` are
-    /// each process's root and working directory, from the machine's root;
+    /// each process's root and working directory, from the machine's root,
+    /// and `on` the unique IDs of the mounts they are on ([`Self::held_on`]);
     /// this gives where they are now, and pins that keep the mounts they
     /// are on while they move.
     pub fn detach_root(
         &self,
         detach: bool,
         paths: &[Vec<u8>],
+        on: &[Option<u64>],
     ) -> Result<(Vec<Vec<u8>>, Vec<MountPin>), Errno> {
         let numbers = Arc::clone(&self.table.numbers);
         let (placed, pins, left, told) = self.table.update(|entries| {
@@ -2900,15 +2902,12 @@ impl NamespacedFs {
             if !detach && (tree.len() > 1 || entries[i].token.pins.load(Ordering::SeqCst) != 0) {
                 return Err(EBUSY);
             }
-            // The mount of the tree each path is on: the one deepest there.
+            // The mount of the tree each path is on.
             let on: Vec<Option<(u64, Vec<u8>)>> = paths
                 .iter()
-                .map(|path| {
-                    entries
-                        .iter()
-                        .filter(|e| tree.contains(&e.id()) && within(path, &e.point))
-                        .max_by_key(|e| e.point.len())
-                        .map(|e| (e.id(), e.point.clone()))
+                .zip(on.iter().copied().chain(std::iter::repeat(None)))
+                .map(|(path, unique)| {
+                    Self::held_on(entries, &tree, path, unique).map(|e| (e.id(), e.point.clone()))
                 })
                 .collect();
             let mut kept: BTreeSet<u64> = on.iter().flatten().map(|(id, _)| *id).collect();
@@ -2954,29 +2953,43 @@ impl NamespacedFs {
         self.table.tell(&changes);
         Ok((placed, pins))
     }
+    /// The mount of `tree` that a root or a working directory at `path` is
+    /// on: the one with the unique ID `unique` it was set on, as Linux's
+    /// `struct path` keeps its mount, if that one is in `tree` and holds
+    /// `path`; with none told, the one deepest at `path`. A mount put on
+    /// top of the one it was set on does not hold it.
+    fn held_on<'a>(
+        entries: &'a [Entry],
+        tree: &BTreeSet<u64>,
+        path: &[u8],
+        unique: Option<u64>,
+    ) -> Option<&'a Entry> {
+        let shown = |e: &&Entry| !e.hidden && !detached(&e.point) && within(path, &e.point);
+        match unique {
+            Some(unique) => entries.iter().find(|e| e.token.unique == unique),
+            None => entries.iter().filter(shown).max_by_key(|e| e.point.len()),
+        }
+        .filter(|e| shown(e) && tree.contains(&e.id()))
+    }
     /// [`Self::umount`] with `detach` of the mount `id`, where each mount
     /// that goes and that a path of `paths` is on stays as a tree of its
     /// own that no list shows, alone, as Linux's `umount_mnt` leaves it, kept
     /// while it is held. `paths` are each process's root and working
-    /// directory, from the machine's root; this gives where they are now,
-    /// and pins that keep the mounts they are on while they move.
+    /// directory, from the machine's root, and `on` the unique IDs of the
+    /// mounts they are on ([`Self::held_on`]); this gives where they are
+    /// now, and pins that keep the mounts they are on while they move.
     pub fn umount_keeping(
         &self,
         id: u64,
         paths: &[Vec<u8>],
+        on: &[Option<u64>],
     ) -> Result<(Vec<Vec<u8>>, Vec<MountPin>), Errno> {
         let before = self.table.snapshot();
         let tree = Self::subtree(&before, id);
-        // The mount each path is on: the one deepest there.
         let on: Vec<Option<&Entry>> = paths
             .iter()
-            .map(|path| {
-                before
-                    .iter()
-                    .filter(|e| !e.hidden && !detached(&e.point) && within(path, &e.point))
-                    .max_by_key(|e| e.point.len())
-                    .filter(|e| tree.contains(&e.id()))
-            })
+            .zip(on.iter().copied().chain(std::iter::repeat(None)))
+            .map(|(path, unique)| Self::held_on(&before, &tree, path, unique))
             .collect();
         let mut held: Vec<Entry> = Vec::new();
         for e in on.iter().flatten() {
@@ -3849,6 +3862,14 @@ impl FileSystem for NamespacedFs {
         let entries = self.table.snapshot();
         let loc = self.locate(&entries, path);
         loc.at.map(|i| MountPin::new(&entries[i].token, false))
+    }
+    fn mount_unique(&self, path: &[u8]) -> Option<u64> {
+        let entries = self.table.snapshot();
+        if self.fast_found(path, true) {
+            return Some(entries[self.table.boot_index(&entries, path)].token.unique);
+        }
+        let loc = self.locate(&entries, path);
+        Some(self.entry(&entries, &loc).token.unique)
     }
     /// A boot mount's too, which a remount read-only of it also checks;
     /// while there are only boot mounts, the one whose mount point the

@@ -136,6 +136,11 @@
    bpf-prog-zero-spills: a read of the stack master knows is 0, where 7.0
    does not: of bytes of a spill of 0, alone or with bytes of 0, at a fixed
    offset and at one the verifier does not know.
+   bpf-prog-value-offsets: a map's value read through a pointer whose
+   fixed and variable offsets master keeps in one and 7.0 apart: moved
+   below the value, by an index that may be negative and a constant
+   that brings the sum back to 0 or not, and written in a read-only
+   value at an index, whose line names the least offset in master.
    bpf-prog-rewrites: the program's memory in fdinfo (memlock), which
    grows with the instructions the verifier's rewrites make: for each
    rewrite, programs that come to 500 instructions after it, which fit a
@@ -5389,6 +5394,35 @@ static int case_zero_spills(void) {
          STX_DW(10, 1, -16), AT_INDEX, NEVER(0x55, 2, 0, 1, 0));
     return 0;
 }
+/* bpf-prog-value-offsets. R6 points at an array's 8-byte value, which a
+   random number R0 may move. */
+#define VALUE_OF(fd) KEY4(fd), CALL(LOOKUP), MOV_REG(6, 0)
+#define MOVED(mask, add) CALL(7), I(0x57, 0, 0, 0, mask), ADD(0, add), I(0x0f, 6, 0, 0, 0)
+static int case_value_offsets(void) {
+    int array = map(2, 4, 8, 1, 0);
+    int rdonly = map(2, 4, 8, 1, 1 << 7);
+    say("maps %d", array > 0 && rdonly > 0);
+    /* Master counts the fixed offset in the least one: a read below the
+       value has a negative least offset there, and 7.0 one outside the
+       value. */
+    LOAD_MAPS("a read below the value", VALUE_OF(array), ADD(6, -8), LDX_B(0, 6, 0), EXIT());
+    /* An index from -4 to 3 with 4 added: 0 to 7 in master, and in 7.0 an
+       offset of 4 and an index with no greatest value unsigned. */
+    LOAD_MAPS("a negative index and a constant that brings it back", VALUE_OF(array), MOVED(7, -4),
+              ADD(6, 4), LDX_B(0, 6, 0), EXIT());
+    /* An index from 0 to 3 with 4 taken away: -4 to -1 in master, which has
+       no greatest value unsigned, and in 7.0 an offset of -4 the read's 4
+       brings back. */
+    LOAD_MAPS("an index and a negative constant read back in", VALUE_OF(array), MOVED(3, 0), ADD(6, -4),
+              LDX_B(0, 6, 4), EXIT());
+    /* A write into a read-only value at an index from 2 to 5: master names
+       the least offset, 2, and 7.0 the fixed one, 0. */
+    LOAD_MAPS("a write into a read-only value at an index", VALUE_OF(rdonly), MOVED(3, 2), ST_B(6, 0, 1),
+              MOV(0, 0), EXIT());
+    return 0;
+}
+#undef VALUE_OF
+#undef MOVED
 #undef TRAP
 #undef ALWAYS
 #undef NEVER
@@ -5427,5 +5461,6 @@ int main(int argc, char **argv) {
     if (!strcmp(mode, "bpf-prog-arcs")) return case_arcs();
     if (!strcmp(mode, "bpf-prog-steps")) return case_steps();
     if (!strcmp(mode, "bpf-prog-zero-spills")) return case_zero_spills();
+    if (!strcmp(mode, "bpf-prog-value-offsets")) return case_value_offsets();
     return 2;
 }

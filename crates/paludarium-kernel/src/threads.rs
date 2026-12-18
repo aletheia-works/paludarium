@@ -2598,6 +2598,16 @@ impl ThreadGroup {
     pub(crate) fn shares_actions(&self) -> bool {
         Arc::strong_count(&self.actions.lock().unwrap_or_else(PoisonError::into_inner)) > 1
     }
+    /// Whether thread `tid` is a member that has not begun to exit
+    /// ([`Self::begin_exit`]), as a priority-inheritance futex's owner must
+    /// be: Linux has one that is exiting waited for, and then finds it gone.
+    pub(crate) fn lives(&self, tid: u32) -> bool {
+        self.members
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(&tid)
+            .is_some_and(|inbox| !inbox.exits())
+    }
     pub(crate) fn has_member(&self, tid: u32) -> bool {
         self.members
             .lock()
@@ -3917,6 +3927,9 @@ impl Kernel {
                 .futexes
                 .wake(mem, a[0], private, a[2] as u32 as i32, mask);
         }
+        if matches!(op & !256, 6 | 7 | 8 | 13) {
+            return self.futex_pi(thread, mem, a, op, robust);
+        }
         if !matches!(op, 0 | 9 | 265) {
             return Err(Errno::ENOSYS);
         }
@@ -3964,6 +3977,89 @@ impl Kernel {
             clock,
             deadline,
         )
+    }
+    /// The priority-inheritance futexes: `FUTEX_LOCK_PI` (6), with an
+    /// absolute timeout on `CLOCK_REALTIME`; `FUTEX_LOCK_PI2` (13), whose
+    /// timeout is on `CLOCK_MONOTONIC`, in the caller's time namespace,
+    /// or with `FUTEX_CLOCK_REALTIME` on that clock; `FUTEX_TRYLOCK_PI` (8);
+    /// and `FUTEX_UNLOCK_PI` (7), in [`crate::futex::Futexes::lock_pi`] and
+    /// [`crate::futex::Futexes::unlock_pi`]. As Linux's `futex`, the
+    /// timeout of the first two is read first (`EFAULT`, then `EINVAL` when
+    /// it is not valid); then `FUTEX_CLOCK_REALTIME` with another than
+    /// `FUTEX_LOCK_PI2` is `ENOSYS`, as is `FUTEX_ROBUST_UNLOCK` with
+    /// `FUTEX_UNLOCK_PI` here. A waiter the lock is handed to returns 0;
+    /// one whose timeout passes `ETIMEDOUT`; and one a signal interrupts
+    /// runs the call again, after a handler too (`ERESTARTNOINTR`).
+    fn futex_pi(
+        &mut self,
+        thread: &mut Thread,
+        mem: &AddressSpace,
+        a: [u64; 6],
+        op: u64,
+        robust: bool,
+    ) -> Result<u64, Errno> {
+        let (command, realtime) = (op & !256, op & 256 != 0);
+        let private = a[1] & 128 != 0;
+        let deadline = if matches!(command, 6 | 13) && a[3] != 0 {
+            let mut b = [0; 16];
+            mem.read(GuestAddr(a[3]), &mut b)
+                .map_err(|_| Errno::EFAULT)?;
+            let seconds = i64::from_le_bytes(b[..8].try_into().map_err(|_| Errno::EINVAL)?);
+            let ns = i64::from_le_bytes(b[8..].try_into().map_err(|_| Errno::EINVAL)?);
+            if seconds < 0 || !(0..1_000_000_000).contains(&ns) {
+                return Err(Errno::EINVAL);
+            }
+            let value = ktime(seconds, ns);
+            Some(if command == 13 && !realtime {
+                crate::namespaces::host_time(self.time_offsets(thread.tid), 1, value)
+            } else {
+                value
+            })
+        } else {
+            None
+        };
+        if realtime && command != 13 || robust {
+            return Err(Errno::ENOSYS);
+        }
+        let space = self.pid_space(thread.tid);
+        let sched = self.group.sched(thread.tid);
+        let rank = if sched.policy == crate::scheduling::SCHED_DEADLINE {
+            crate::scheduling::MAX_RT_PRIORITY + 1
+        } else if crate::scheduling::rt_policy(sched.policy) {
+            sched.priority
+        } else {
+            0
+        };
+        let processes = &self.processes;
+        let caller = crate::futex::PiCaller {
+            task: thread.tid,
+            number: space.number(thread.tid),
+            rank,
+            number_of: &|task| space.number(task),
+            task_of: &|number| {
+                let task = space.task(number)?;
+                Some((task, processes.live_thread_in(task, mem)?))
+            },
+        };
+        let futexes = &self.group.futexes;
+        if command == 7 {
+            return futexes.unlock_pi(mem, a[0], private, &caller);
+        }
+        let waiter = match futexes.lock_pi(mem, a[0], private, &caller, command == 8)? {
+            crate::futex::PiLocked::Taken => return Ok(0),
+            crate::futex::PiLocked::Wait(waiter) => waiter,
+        };
+        let clock = if command == 6 || realtime {
+            ClockId::Realtime
+        } else {
+            ClockId::Monotonic
+        };
+        let result = self.futex_sleep(thread, &[waiter], clock, deadline);
+        if result == Err(Errno(4)) {
+            thread.state.restart = Some(202);
+            thread.state.seccomp_restart = Some(true);
+        }
+        result.map(|_| 0)
     }
     /// The wait of FUTEX_WAIT and FUTEX_WAIT_BITSET until `deadline` (on
     /// `clock`), or without one. Interrupted with a deadline, a stop resumes

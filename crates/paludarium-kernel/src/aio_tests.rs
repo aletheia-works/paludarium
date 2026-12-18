@@ -980,3 +980,55 @@ fn the_sysctls_show_and_bound_the_events() {
     assert_eq!(f.ret(DESTROY, &[ctx]), 0);
     assert_ne!(f.setup(5), 0);
 }
+
+#[test]
+fn a_write_of_an_unreadable_buffer_goes_as_far_as_the_file_reads_it() {
+    let mut f = fixture();
+    let open = |f: &mut Fixture, path: &[u8]| {
+        f.mem.write(GuestAddr(DATA + 0x100), path).unwrap();
+        f.ret(2, &[DATA + 0x100, 1, 0])
+    };
+    let (null, full, urandom) = (
+        open(&mut f, b"/dev/null\0"),
+        open(&mut f, b"/dev/full\0"),
+        open(&mut f, b"/dev/urandom\0"),
+    );
+    let file = f.file("a", b"");
+    // Unmapped, and a buffer whose second page is.
+    let (bad, edge) = (DATA + 0x20000, DATA + 0xf000);
+    let ctx = f.setup(4);
+    let write = |fd: u64, buf: u64| Iocb {
+        data: fd,
+        opcode: 1,
+        fildes: fd as u32,
+        buf,
+        nbytes: 0x2000,
+        ..Iocb::default()
+    };
+    for (fd, buf, res) in [
+        // /dev/null takes it all without reading a byte.
+        (null, bad, 0x2000),
+        // A random device and a regular file take what comes before the
+        // page that faults, or nothing (`EFAULT`).
+        (urandom, edge, 0x1000),
+        (urandom, bad, -14),
+        (file, edge, 0x1000),
+        (file, bad, -14),
+    ] {
+        assert_eq!(f.submit(ctx, write(fd, buf)), 1);
+        assert_eq!(f.reap(ctx), [(fd, IOCBS, res)], "{fd} {buf:#x}");
+        let direct = f.ret(1, &[fd, buf, 0x2000]) as i64;
+        assert_eq!(direct, res, "write {fd} {buf:#x}");
+    }
+    // /dev/full refuses it all, without reading it, to write; aio has no
+    // write of it (no `write_iter`).
+    assert_eq!(f.ret(1, &[full, bad, 16]), errno(Errno(28)));
+    assert_eq!(f.submit(ctx, write(full, bad)), errno(Errno::EINVAL));
+    f.mem
+        .write(GuestAddr(DATA + 0x200), &bad.to_le_bytes())
+        .unwrap();
+    f.mem
+        .write(GuestAddr(DATA + 0x208), &16u64.to_le_bytes())
+        .unwrap();
+    assert_eq!(f.ret(20, &[null, DATA + 0x200, 1]), 16);
+}

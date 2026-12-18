@@ -46,11 +46,55 @@ pub(crate) struct Waiter {
     /// The queue it waits in, which a requeue changes; read and written
     /// only under the queues' lock.
     key: Mutex<Key>,
+    /// What a waiter for a priority-inheritance futex has: none for the
+    /// other waits.
+    pi: Option<PiWait>,
 }
 impl Waiter {
     fn key(&self) -> Key {
         *self.key.lock().unwrap_or_else(PoisonError::into_inner)
     }
+    /// Its place among the waiters of a word ([`PiCaller::rank`]): a
+    /// waiter of the other waits has the lowest.
+    fn rank(&self) -> u32 {
+        self.pi.as_ref().map_or(0, |pi| pi.rank)
+    }
+}
+/// A task waiting for a priority-inheritance futex (`FUTEX_LOCK_PI`): the
+/// lock's owner, which every waiter of the word shares as long as one
+/// waits (Linux's `futex_pi_state`); the task, by its ID in the emulator;
+/// and its rank.
+struct PiWait {
+    lock: Arc<PiLock>,
+    task: u32,
+    rank: u32,
+}
+/// The owner the kernel knows a priority-inheritance futex to have while
+/// tasks wait for it, by its ID in the emulator; changed only under the
+/// queues' lock.
+struct PiLock {
+    owner: AtomicU32,
+}
+/// The task that locks or unlocks a priority-inheritance futex, as its
+/// futex words name tasks.
+pub(crate) struct PiCaller<'a> {
+    /// The task by its ID in the emulator, and the number its PID
+    /// namespace gives it.
+    pub task: u32,
+    pub number: u32,
+    /// Its place in the queue of a word it waits on: a waiter of a higher
+    /// rank comes before, and one of the same rank after those already
+    /// there. Linux orders waiters by priority: every deadline task ranks
+    /// the same, above every real-time one, which ranks by its real-time
+    /// priority, and the others all rank the same, below.
+    pub rank: u32,
+    /// The number the caller's PID namespace gives a task (0 for one
+    /// outside it).
+    pub number_of: &'a dyn Fn(u32) -> u32,
+    /// The live task the caller's PID namespace numbers `number`, and
+    /// whether it runs in the caller's address space: `None` when there is
+    /// no such task, or it has ended.
+    pub task_of: &'a dyn Fn(u32) -> Option<(u32, bool)>,
 }
 /// One futex word to wait on: where, whether its key is the process's own
 /// (`FUTEX_PRIVATE_FLAG`), whether it is followed by a NUMA node word
@@ -125,18 +169,27 @@ fn checked_key(
 }
 /// Wakes waiters of `key` in the order they came, those whose bits meet
 /// `mask`, until `count` are woken: one at least, as Linux counts a wake
-/// before it compares.
+/// before it compares. A waiter for a priority-inheritance lock met
+/// before then is `EINVAL`, and those woken before it stay woken.
 fn wake_queue(
     queues: &mut BTreeMap<Key, Vec<Arc<Waiter>>>,
     key: Key,
     count: i32,
     mask: u32,
-) -> u64 {
+) -> Result<u64, Errno> {
     let mut woke = 0i32;
     let mut done = false;
+    let mut mixed = false;
     if let Some(queue) = queues.get_mut(&key) {
         queue.retain(|waiter| {
-            if !done && waiter.mask & mask != 0 {
+            if done {
+                return true;
+            }
+            if waiter.pi.is_some() {
+                (mixed, done) = (true, true);
+                return true;
+            }
+            if waiter.mask & mask != 0 {
                 waiter.state.store(1, Ordering::SeqCst);
                 waiter.token.notify();
                 woke += 1;
@@ -150,7 +203,10 @@ fn wake_queue(
             queues.remove(&key);
         }
     }
-    woke as u64
+    if mixed {
+        return Err(Errno::EINVAL);
+    }
+    Ok(woke as u64)
 }
 /// `FUTEX_OP_OPARG_SHIFT`, the bit of an encoded operation that makes its
 /// argument a shift of 1.
@@ -289,6 +345,7 @@ impl Futexes {
                     state: AtomicU32::new(0),
                     mask: word.mask,
                     key: Mutex::new(key),
+                    pi: None,
                 });
                 queues.entry(key).or_default().push(waiter.clone());
                 waiter
@@ -349,7 +406,7 @@ impl Futexes {
             return Ok(0);
         }
         let mut queues = self.queues.lock().unwrap_or_else(PoisonError::into_inner);
-        Ok(wake_queue(&mut queues, key, count, mask))
+        wake_queue(&mut queues, key, count, mask)
     }
     /// Linux's `futex_wake_op`: the key of `first`, then of `second`, whose
     /// shared page must be writable (`FUTEX_WRITE`, `EFAULT`); then, under
@@ -357,7 +414,8 @@ impl Futexes {
     /// returned before anything wakes; then up to `wake` waiters of `first`
     /// woken, and up to `wake2` of `second` when the comparison held. Each
     /// count wakes one even when it is not positive, and waiters are taken
-    /// whatever their bits, as Linux matches only the key.
+    /// whatever their bits, as Linux matches only the key. A waiter for a
+    /// priority-inheritance lock met in either is `EINVAL` ([`wake_queue`]).
     #[allow(clippy::too_many_arguments)]
     pub fn wake_op(
         &self,
@@ -373,9 +431,9 @@ impl Futexes {
         let second_key = checked_key(mem, second, private, false, true)?;
         let mut queues = self.queues.lock().unwrap_or_else(PoisonError::into_inner);
         let held = futex_op(mem, second, op)?;
-        let mut woke = wake_queue(&mut queues, first_key, wake, u32::MAX);
+        let mut woke = wake_queue(&mut queues, first_key, wake, u32::MAX)?;
         if held {
-            woke += wake_queue(&mut queues, second_key, wake2, u32::MAX);
+            woke += wake_queue(&mut queues, second_key, wake2, u32::MAX)?;
         }
         Ok(woke)
     }
@@ -388,6 +446,8 @@ impl Futexes {
     /// and comes after those already waiting at `to`, as `requeue_futex`
     /// puts it at the end of the list. Onto its own word a waiter stays where
     /// it is, as Linux leaves one within its bucket, and is counted once.
+    /// A waiter for a priority-inheritance lock met before the counts are
+    /// reached is `EINVAL`, and what was done before it stays done.
     pub fn requeue(
         &self,
         mem: &AddressSpace,
@@ -422,8 +482,14 @@ impl Futexes {
         let (wake, requeue) = (i64::from(wake), i64::from(requeue));
         let mut taken = 0i64;
         let (mut kept, mut moved) = (Vec::new(), Vec::new());
+        let mut mixed = false;
         for waiter in queue {
-            if taken - wake >= requeue {
+            if mixed || taken - wake >= requeue {
+                kept.push(waiter);
+                continue;
+            }
+            if waiter.pi.is_some() {
+                mixed = true;
                 kept.push(waiter);
                 continue;
             }
@@ -444,6 +510,9 @@ impl Futexes {
         }
         if !moved.is_empty() {
             queues.entry(second).or_default().extend(moved);
+        }
+        if mixed {
+            return Err(Errno::EINVAL);
         }
         Ok(taken as u64)
     }
@@ -491,6 +560,236 @@ impl Futexes {
     }
 }
 
+/// What a lock of a priority-inheritance futex came to: it was taken, or
+/// the caller is to wait in the queue as the waiter.
+pub(crate) enum PiLocked {
+    Taken,
+    Wait(Arc<Waiter>),
+}
+
+/// How a compare-exchange of a futex word went.
+enum Exchange {
+    Done,
+    /// The word held something else, which is given.
+    Changed(u32),
+    /// The word could not be written.
+    Fault,
+}
+
+/// Sets the word at `addr` from `expected` to `replacement` at once.
+fn exchange(mem: &AddressSpace, addr: u64, expected: u32, replacement: u32) -> Exchange {
+    let operation = AtomicOp::CompareExchange {
+        expected: u128::from(expected),
+        replacement: u128::from(replacement),
+    };
+    match atomic(mem, addr, operation) {
+        Err(_) => Exchange::Fault,
+        Ok(result) if result.exchanged => Exchange::Done,
+        Ok(result) => Exchange::Changed(result.old as u32),
+    }
+}
+
+/// Brings in the page of the word at `addr` to be written, which Linux's
+/// `fault_in_user_writeable` does before a futex operation that faulted
+/// on the word starts again: `EFAULT` when it cannot be.
+fn writable(mem: &AddressSpace, addr: u64) -> Result<(), Errno> {
+    if mem.view().fault_in_pages(addr & !4095, 1, true) == Some(1) {
+        Ok(())
+    } else {
+        Err(Errno::EFAULT)
+    }
+}
+
+impl Futexes {
+    /// Locks the priority-inheritance futex at `addr` for `caller`
+    /// (`FUTEX_LOCK_PI`, `FUTEX_LOCK_PI2` and, with `trylock`,
+    /// `FUTEX_TRYLOCK_PI`), which a word holding the owner's thread ID
+    /// marks as held, with `FUTEX_WAITERS` when others wait in the kernel.
+    ///
+    /// The word's key, its page writable ([`checked_key`]); then, under
+    /// the queues, the word (a fault brings the page in to be written and
+    /// starts again, `EFAULT` when it cannot be):
+    /// - the caller's own ID in it is `EDEADLK`;
+    /// - with tasks already waiting the lock has the owner they wait for:
+    ///   a word whose ID is not that owner's (but for one marked
+    ///   `FUTEX_OWNER_DIED` without an ID), or the first waiter one of
+    ///   another wait, is `EINVAL`, and the caller waits too;
+    /// - else a word without an ID is free: the caller's ID goes in, and
+    ///   `FUTEX_OWNER_DIED` stays, while `FUTEX_WAITERS` goes;
+    /// - else `FUTEX_WAITERS` is set, whatever comes next, and the task the
+    ///   ID names becomes the owner: `ESRCH` when no live task has that ID
+    ///   and the word is still the same, and `EPERM` when it runs in
+    ///   another address space and the word is the caller's own
+    ///   (`FUTEX_PRIVATE_FLAG`), as Linux master refuses since 59b3732f95.
+    ///   The caller waits.
+    ///
+    /// A word that changes between the steps makes it start again. A
+    /// caller to wait comes in the queue after those of its rank or above
+    /// ([`PiCaller::rank`]); with `trylock` it does not wait: `EAGAIN`
+    /// (`EWOULDBLOCK`), with the word as the above left it.
+    pub fn lock_pi(
+        &self,
+        mem: &AddressSpace,
+        addr: u64,
+        private: bool,
+        caller: &PiCaller<'_>,
+        trylock: bool,
+    ) -> Result<PiLocked, Errno> {
+        loop {
+            let key = checked_key(mem, addr, private, false, true)?;
+            let mut queues = self.queues.lock().unwrap_or_else(PoisonError::into_inner);
+            let Some(value) = value_locked(mem, addr) else {
+                drop(queues);
+                writable(mem, addr)?;
+                continue;
+            };
+            let id = value & FUTEX_TID_MASK;
+            if id == caller.number {
+                return Err(EDEADLK);
+            }
+            let first = queues.get(&key).and_then(|queue| queue.first());
+            let lock = if let Some(first) = first {
+                let Some(pi) = &first.pi else {
+                    return Err(Errno::EINVAL);
+                };
+                // A word marked `FUTEX_OWNER_DIED` without an ID is one
+                // whose new owner has yet to put its ID in.
+                let dead = value & FUTEX_OWNER_DIED != 0 && id == 0;
+                if !dead && id != (caller.number_of)(pi.lock.owner.load(Ordering::SeqCst)) {
+                    return Err(Errno::EINVAL);
+                }
+                Arc::clone(&pi.lock)
+            } else {
+                let free = id == 0;
+                let marked = if free {
+                    value & FUTEX_OWNER_DIED | caller.number
+                } else {
+                    value | FUTEX_WAITERS
+                };
+                match exchange(mem, addr, value, marked) {
+                    Exchange::Done => {}
+                    Exchange::Changed(_) => continue,
+                    Exchange::Fault => {
+                        drop(queues);
+                        writable(mem, addr)?;
+                        continue;
+                    }
+                }
+                if free {
+                    return Ok(PiLocked::Taken);
+                }
+                let Some((owner, shared_space)) = (caller.task_of)(id) else {
+                    // The owner may have marked the word as it ended.
+                    match value_locked(mem, addr) {
+                        Some(now) if now == marked => return Err(ESRCH),
+                        Some(_) => continue,
+                        None => {
+                            drop(queues);
+                            writable(mem, addr)?;
+                            continue;
+                        }
+                    }
+                };
+                if private && !shared_space {
+                    return Err(Errno::EPERM);
+                }
+                Arc::new(PiLock {
+                    owner: AtomicU32::new(owner),
+                })
+            };
+            if trylock {
+                return Err(Errno::EAGAIN);
+            }
+            let waiter = Arc::new(Waiter {
+                token: Arc::new(WaitToken::default()),
+                state: AtomicU32::new(0),
+                mask: u32::MAX,
+                key: Mutex::new(key),
+                pi: Some(PiWait {
+                    lock,
+                    task: caller.task,
+                    rank: caller.rank,
+                }),
+            });
+            let queue = queues.entry(key).or_default();
+            let at = queue
+                .iter()
+                .position(|other| other.rank() < caller.rank)
+                .unwrap_or(queue.len());
+            queue.insert(at, Arc::clone(&waiter));
+            return Ok(PiLocked::Wait(waiter));
+        }
+    }
+
+    /// Unlocks the priority-inheritance futex at `addr`, which `caller`
+    /// holds (`FUTEX_UNLOCK_PI`): the word is read (`EFAULT`), and an ID in
+    /// it not the caller's is `EPERM`; then the word's key, its page
+    /// writable ([`checked_key`]). With tasks waiting for the lock, the
+    /// first, which a caller not their owner or one of another wait makes
+    /// `EINVAL`, is given it: the word becomes its ID with
+    /// `FUTEX_WAITERS`, which stays even when none is left to wait, and it
+    /// wakes as the owner. With none, the word becomes 0, and `EAGAIN` is
+    /// returned when it had changed from what was read. A fault on the
+    /// word brings its page in to be written and starts again (`EFAULT`
+    /// when it cannot be), as does a change before a handover that leaves
+    /// the ID that was all the word held; another change is `EINVAL`.
+    pub fn unlock_pi(
+        &self,
+        mem: &AddressSpace,
+        addr: u64,
+        private: bool,
+        caller: &PiCaller<'_>,
+    ) -> Result<u64, Errno> {
+        loop {
+            let mut word = [0; 4];
+            mem.read(GuestAddr(addr), &mut word)
+                .map_err(|_| Errno::EFAULT)?;
+            let value = u32::from_le_bytes(word);
+            if value & FUTEX_TID_MASK != caller.number {
+                return Err(Errno::EPERM);
+            }
+            let key = checked_key(mem, addr, private, false, true)?;
+            let mut queues = self.queues.lock().unwrap_or_else(PoisonError::into_inner);
+            let Some(queue) = queues.get_mut(&key) else {
+                return match exchange(mem, addr, value, 0) {
+                    Exchange::Done => Ok(0),
+                    Exchange::Changed(_) => Err(Errno::EAGAIN),
+                    Exchange::Fault => {
+                        drop(queues);
+                        writable(mem, addr)?;
+                        continue;
+                    }
+                };
+            };
+            let Some(pi) = &queue[0].pi else {
+                return Err(Errno::EINVAL);
+            };
+            if pi.lock.owner.load(Ordering::SeqCst) != caller.task {
+                return Err(Errno::EINVAL);
+            }
+            let heir = pi.task;
+            match exchange(mem, addr, value, FUTEX_WAITERS | (caller.number_of)(heir)) {
+                Exchange::Done => {}
+                Exchange::Changed(now) if now & FUTEX_TID_MASK == value => continue,
+                Exchange::Changed(_) => return Err(Errno::EINVAL),
+                Exchange::Fault => {
+                    drop(queues);
+                    writable(mem, addr)?;
+                    continue;
+                }
+            }
+            pi.lock.owner.store(heir, Ordering::SeqCst);
+            let waiter = queue.remove(0);
+            if queue.is_empty() {
+                queues.remove(&key);
+            }
+            waiter.state.store(1, Ordering::SeqCst);
+            waiter.token.notify();
+            return Ok(0);
+        }
+    }
+}
+
 /// `struct robust_list_head`'s size, the only length `set_robust_list` takes.
 pub(crate) const ROBUST_LIST_HEAD: u64 = 24;
 /// How many entries Linux follows, so that a list made into a ring ends.
@@ -498,6 +797,8 @@ const ROBUST_LIST_LIMIT: u32 = 2048;
 const FUTEX_WAITERS: u32 = 0x8000_0000;
 const FUTEX_OWNER_DIED: u32 = 0x4000_0000;
 const FUTEX_TID_MASK: u32 = 0x3fff_ffff;
+const ESRCH: Errno = Errno(3);
+const EDEADLK: Errno = Errno(35);
 
 /// An entry of a robust list and whether its low bit marks a PI futex.
 fn robust_entry(mem: &AddressSpace, at: u64) -> Option<(u64, bool)> {

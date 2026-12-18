@@ -459,7 +459,7 @@ fn a_user_timeout_ends_the_connection() {
     r.until(890);
     assert_eq!(r.flows.verdict(0), None);
     r.until(960);
-    assert_eq!(r.flows.verdict(0), Some(Verdict::TimedOut));
+    assert_eq!(r.flows.verdict(0), Some(Verdict::TimedOut(None)));
     assert!(r.flows.due().is_none());
 }
 

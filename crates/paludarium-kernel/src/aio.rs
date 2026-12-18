@@ -677,7 +677,8 @@ pub(crate) fn woken(file: &Arc<dyn FileHandle>, mask: u32, events: u32) -> u32 {
 /// Whether `file` has the `read_iter` (or with `write`, `write_iter`)
 /// operation an aio read or write needs (`EINVAL` without): a directory,
 /// an epoll instance, an io_uring ring, a pidfd and an inotify instance
-/// have neither, and an eventfd, a signalfd and a timerfd only reads.
+/// have neither, an eventfd, a signalfd and a timerfd only read, and
+/// `/dev/full` only reads (its write is a plain `write`).
 fn transfers(file: &Arc<dyn FileHandle>, write: bool) -> bool {
     if file.stat().is_ok_and(|stat| stat.mode & S_IFMT == S_IFDIR) {
         return false;
@@ -695,7 +696,10 @@ fn transfers(file: &Arc<dyn FileHandle>, write: bool) -> bool {
     !(write
         && (any.is::<crate::events::EventCounter>()
             || any.is::<crate::signalfd::SignalFile>()
-            || any.is::<crate::timerfd::TimerFile>()))
+            || any.is::<crate::timerfd::TimerFile>()
+            || any
+                .downcast_ref::<crate::devices::Device>()
+                .is_some_and(|d| d.kind() == crate::devices::Kind::Full)))
 }
 
 /// What `__io_submit_one` makes of a request.

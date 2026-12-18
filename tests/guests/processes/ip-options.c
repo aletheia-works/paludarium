@@ -228,6 +228,26 @@ static int ttl_rows(void) {
     received(v6, v6, 64, "9");
     opt(v6, IPPROTO_IPV6, IPV6_UNICAST_HOPS, -1, 4, "-1");
     printf("  v6 IP_TTL: get=%d\n", got(v6, IPPROTO_IP, IP_TTL));
+    /* A TCP connection keeps its route: lo's 77, not all's 55, on both
+       ends, while neither sets its own. */
+    int listener = socket(AF_INET6, SOCK_STREAM, 0);
+    struct sockaddr_in6 at = {.sin6_family = AF_INET6, .sin6_addr = IN6ADDR_LOOPBACK_INIT};
+    socklen_t alen = sizeof at;
+    bind(listener, (struct sockaddr *)&at, alen);
+    listen(listener, 1);
+    getsockname(listener, (struct sockaddr *)&at, &alen);
+    int tcp = socket(AF_INET6, SOCK_STREAM, 0);
+    int before = got(tcp, IPPROTO_IPV6, IPV6_UNICAST_HOPS);
+    long joined = result(connect(tcp, (struct sockaddr *)&at, alen));
+    int accepted = accept(listener, NULL, NULL);
+    int client_hops = got(tcp, IPPROTO_IPV6, IPV6_UNICAST_HOPS);
+    int server_hops = got(accepted, IPPROTO_IPV6, IPV6_UNICAST_HOPS);
+    int listener_hops = got(listener, IPPROTO_IPV6, IPV6_UNICAST_HOPS);
+    printf("  tcp: before=%d connect=%ld client=%d accepted=%d listener=%d\n", before, joined,
+           client_hops, server_hops, listener_hops);
+    close(accepted);
+    close(tcp);
+    close(listener);
 
     /* An IPv4 datagram to a dual-stack socket: IPv4's cmsg, not IPv6's. */
     printf("IPv4 to a dual-stack socket\n");
@@ -1311,6 +1331,144 @@ static int tclass_rows(void) {
     return 0;
 }
 
+/* ip-recverr-cmsgs: what else a message from the error queue brings with
+   an ICMP error. Before its IP_RECVERR or IPV6_RECVERR message, Linux adds
+   the error packet's timestamp (sock_recv_timestamp), and the control
+   messages the socket asks for of the ICMP packet itself: its TTL, type of
+   service and in_pktinfo (ip_cmsg_recv), or of IPv6 its hop limit, traffic
+   class and in6_pktinfo (ip6_datagram_recv_ctl). IP_RECVERR_RFC4884 and
+   IPV6_RECVERR_RFC4884 take 0 or 1; an ICMP error here has no extension,
+   so they change nothing of it. IP_RECVORIGDSTADDR and
+   IPV6_RECVORIGDSTADDR give the ICMP packet's destination, with the second
+   two bytes of the payload the error holds as the port, and nothing for
+   one of fewer than 4 (ip_cmsg_recv_dstaddr); IP_RECVOPTS gives nothing of
+   a packet with no options. In a network namespace of its own with lo up,
+   so as root. */
+#ifndef IP_RECVERR_RFC4884
+#define IP_RECVERR_RFC4884 26
+#endif
+#ifndef IPV6_RECVERR_RFC4884
+#define IPV6_RECVERR_RFC4884 31
+#endif
+/* Each control message of an error-queue read: its level, type and
+   length, then its bytes, but for a timestamp, whose time is the clock's,
+   only whether it is not 0. */
+static void errqueue_cmsgs(int s, const char *label) {
+    char data[64], control[512];
+    struct sockaddr_storage name;
+    struct iovec iov = {data, sizeof data};
+    struct msghdr m = {.msg_name = &name, .msg_namelen = sizeof name, .msg_iov = &iov, .msg_iovlen = 1,
+                       .msg_control = control, .msg_controllen = sizeof control};
+    memset(control, 0xaa, sizeof control);
+    long n = result(recvmsg(s, &m, MSG_ERRQUEUE));
+    printf("  %s: recv=%ld", label, n);
+    if (n < 0) {
+        printf("\n");
+        return;
+    }
+    printf(" flags=%#x controllen=%zu\n", m.msg_flags, (size_t)m.msg_controllen);
+    for (struct cmsghdr *h = CMSG_FIRSTHDR(&m); h; h = CMSG_NXTHDR(&m, h)) {
+        size_t len = h->cmsg_len - CMSG_LEN(0);
+        const unsigned char *d = CMSG_DATA(h);
+        printf("    [%d %d len=%zu]", h->cmsg_level, h->cmsg_type, (size_t)h->cmsg_len);
+        if (h->cmsg_level == SOL_SOCKET) {
+            int set = 0;
+            for (size_t i = 0; i < len; i++) set |= d[i] != 0;
+            printf(" time set=%d", set);
+        } else {
+            for (size_t i = 0; i < len && i < 48; i++) printf(" %02x", d[i]);
+        }
+        printf("\n");
+    }
+}
+static int recverr_cmsg_rows(void) {
+    printf("unshare=%ld\n", result(unshare(CLONE_NEWNET)));
+    struct ifreq ifr = {0};
+    strcpy(ifr.ifr_name, "lo");
+    int u = socket(AF_INET, SOCK_DGRAM, 0);
+    ioctl(u, SIOCGIFFLAGS, &ifr);
+    ifr.ifr_flags |= IFF_UP;
+    printf("lo up=%ld\n", result(ioctl(u, SIOCSIFFLAGS, &ifr)));
+    close(u);
+
+    printf("options\n");
+    int d4 = socket(AF_INET, SOCK_DGRAM, 0), d6 = socket(AF_INET6, SOCK_DGRAM, 0);
+    int t4 = socket(AF_INET, SOCK_STREAM, 0);
+    int first4 = got(d4, IPPROTO_IP, IP_RECVERR_RFC4884);
+    int first6 = got(d6, IPPROTO_IPV6, IPV6_RECVERR_RFC4884);
+    printf("  first: %d %d\n", first4, first6);
+    opt(d4, IPPROTO_IP, IP_RECVERR_RFC4884, 1, 4, "IP_RECVERR_RFC4884 1");
+    opt(d4, IPPROTO_IP, IP_RECVERR_RFC4884, 2, 4, "IP_RECVERR_RFC4884 2");
+    opt(d4, IPPROTO_IP, IP_RECVERR_RFC4884, -1, 4, "IP_RECVERR_RFC4884 -1");
+    opt(d4, IPPROTO_IP, IP_RECVERR_RFC4884, 0, 1, "IP_RECVERR_RFC4884 byte 0");
+    opt(d4, IPPROTO_IP, IP_RECVERR_RFC4884, 1, 1, "IP_RECVERR_RFC4884 byte 1");
+    opt(t4, IPPROTO_IP, IP_RECVERR_RFC4884, 1, 4, "stream IP_RECVERR_RFC4884");
+    opt(d6, IPPROTO_IPV6, IPV6_RECVERR_RFC4884, 1, 4, "IPV6_RECVERR_RFC4884 1");
+    opt(d6, IPPROTO_IPV6, IPV6_RECVERR_RFC4884, 2, 4, "IPV6_RECVERR_RFC4884 2");
+    opt(d6, IPPROTO_IPV6, IPV6_RECVERR_RFC4884, 0, 1, "IPV6_RECVERR_RFC4884 byte 0");
+    opt(d6, IPPROTO_IP, IP_RECVERR_RFC4884, 1, 4, "IPv6 socket's IP_RECVERR_RFC4884");
+    opt(d4, IPPROTO_IPV6, IPV6_RECVERR_RFC4884, 1, 4, "IPv4 socket's IPV6_RECVERR_RFC4884");
+    opt(d4, IPPROTO_IP, IP_RECVOPTS, 1, 4, "IP_RECVOPTS 1");
+    opt(d4, IPPROTO_IP, IP_RECVOPTS, 0, 1, "IP_RECVOPTS byte 0");
+    opt(t4, IPPROTO_IP, IP_RECVOPTS, 1, 4, "stream IP_RECVOPTS");
+    close(d4);
+    close(d6);
+    close(t4);
+
+    printf("IPv4\n");
+    int s = socket(AF_INET, SOCK_DGRAM, 0);
+    on(s, IPPROTO_IP, IP_RECVERR);
+    printf("to 127.0.0.1:9: sent=%ld\n", send_to(s, AF_INET, "127.0.0.1", 9, 3));
+    errqueue_cmsgs(s, "nothing else asked");
+    on(s, IPPROTO_IP, IP_PKTINFO);
+    on(s, IPPROTO_IP, IP_RECVTTL);
+    on(s, IPPROTO_IP, IP_RECVTOS);
+    on(s, IPPROTO_IP, IP_RECVOPTS);
+    on(s, IPPROTO_IP, IP_RECVORIGDSTADDR);
+    on(s, SOL_SOCKET, SO_TIMESTAMP);
+    int tos = 0x10;
+    setsockopt(s, IPPROTO_IP, IP_TOS, &tos, sizeof tos);
+    printf("to 127.0.0.1:9: sent=%ld\n", send_to(s, AF_INET, "127.0.0.1", 9, 3));
+    errqueue_cmsgs(s, "all asked");
+    on(s, IPPROTO_IP, IP_RECVERR_RFC4884);
+    printf("to 127.0.0.2:9: sent=%ld\n", send_to(s, AF_INET, "127.0.0.2", 9, 200));
+    errqueue_cmsgs(s, "RFC 4884, 200 bytes");
+    printf("65508 bytes: sent=%ld\n", send_to(s, AF_INET, "127.0.0.1", 9, 65508));
+    errqueue_cmsgs(s, "a local error");
+    close(s);
+
+    printf("IPv6\n");
+    s = socket(AF_INET6, SOCK_DGRAM, 0);
+    on(s, IPPROTO_IPV6, IPV6_RECVERR);
+    printf("to [::1]:9: sent=%ld\n", send_to(s, AF_INET6, "::1", 9, 3));
+    errqueue_cmsgs(s, "nothing else asked");
+    on(s, IPPROTO_IPV6, IPV6_RECVPKTINFO);
+    on(s, IPPROTO_IPV6, IPV6_RECVHOPLIMIT);
+    on(s, IPPROTO_IPV6, IPV6_RECVTCLASS);
+    on(s, IPPROTO_IPV6, IPV6_RECVORIGDSTADDR);
+    on(s, SOL_SOCKET, SO_TIMESTAMP);
+    int tclass = 0x20;
+    setsockopt(s, IPPROTO_IPV6, IPV6_TCLASS, &tclass, sizeof tclass);
+    printf("to [::1]:9: sent=%ld\n", send_to(s, AF_INET6, "::1", 9, 3));
+    errqueue_cmsgs(s, "all asked");
+    on(s, IPPROTO_IPV6, IPV6_RECVERR_RFC4884);
+    printf("to [::1]:9, 200 bytes: sent=%ld\n", send_to(s, AF_INET6, "::1", 9, 200));
+    errqueue_cmsgs(s, "RFC 4884, 200 bytes");
+    on(s, IPPROTO_IP, IP_RECVERR);
+    printf("to ::ffff:127.0.0.1:9: sent=%ld\n", send_to(s, AF_INET6, "::ffff:127.0.0.1", 9, 3));
+    errqueue_cmsgs(s, "IPv4 to it, IPv6's asked");
+    on(s, IPPROTO_IP, IP_PKTINFO);
+    on(s, IPPROTO_IP, IP_RECVTTL);
+    on(s, IPPROTO_IP, IP_RECVTOS);
+    on(s, IPPROTO_IP, IP_RECVORIGDSTADDR);
+    printf("to ::ffff:127.0.0.1:9: sent=%ld\n", send_to(s, AF_INET6, "::ffff:127.0.0.1", 9, 3));
+    errqueue_cmsgs(s, "IPv4 to it, IPv4's asked too");
+    printf("to ::ffff:127.0.0.1:9, 4 bytes: sent=%ld\n", send_to(s, AF_INET6, "::ffff:127.0.0.1", 9, 4));
+    errqueue_cmsgs(s, "4 bytes");
+    close(s);
+    return 0;
+}
+
 int main(int argc, char **argv) {
     if (argc < 2) return 99;
     setvbuf(stdout, NULL, _IOLBF, 0);
@@ -1319,6 +1477,7 @@ int main(int argc, char **argv) {
     if (!strcmp(argv[1], "ip-pktinfo")) return pktinfo_rows();
     if (!strcmp(argv[1], "ip-recverr")) return recverr_rows();
     if (!strcmp(argv[1], "ip-recverr-rcvbuf")) return recverr_rcvbuf_rows();
+    if (!strcmp(argv[1], "ip-recverr-cmsgs")) return recverr_cmsg_rows();
     if (!strcmp(argv[1], "ip-autoflowlabel")) return autoflowlabel_rows();
     if (!strcmp(argv[1], "ip-tclass")) return tclass_rows();
     if (strcmp(argv[1], "ip-options")) return 99;

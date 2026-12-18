@@ -45,6 +45,12 @@ pub struct DirectoryEntry {
 /// A file's extended attributes, by full name (`user.a`).
 pub type Xattrs = std::collections::BTreeMap<Vec<u8>, Vec<u8>>;
 pub trait FileHandle: Send + Sync {
+    /// The lock that keeps one write of the file whole against every other
+    /// (Linux's `i_rwsem`), which all its descriptions open for writing
+    /// share; none for a file whose writes are whole by themselves.
+    fn write_lock(&self) -> Option<Arc<std::sync::Mutex<()>>> {
+        None
+    }
     /// Guest poll mask and separate rising-edge generations for input/output.
     /// Kernel-owned descriptions override this; ordinary files cannot join epoll.
     fn readiness(&self) -> Result<(u32, u64, u64), Errno> {

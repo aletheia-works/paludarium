@@ -39,6 +39,10 @@ pub(crate) struct PageCaches {
     /// many descriptions have it open for writing; below, how many programs
     /// run from it (or are being loaded from it).
     writes: Mutex<HashMap<Key, i64>>,
+    /// The lock of each file open for writing that keeps one write of it
+    /// whole (Linux's `i_rwsem`), which its descriptions open for writing
+    /// hold through their [`WriteAccess`].
+    write_locks: Mutex<HashMap<Key, Weak<Mutex<()>>>>,
     /// Linux's `i_readcount` of each file that has one: how many
     /// descriptions have it open for reading only.
     reads: Mutex<HashMap<Key, u64>>,
@@ -410,6 +414,8 @@ pub(crate) struct WriteAccess {
     /// For a running program's denial, exec's open of its file, which
     /// closes with it (`exe_file`'s last `fput`).
     closing: Option<crate::inotify::Closing>,
+    /// For write access, the file's write lock.
+    lock: Option<Arc<Mutex<()>>>,
 }
 
 impl WriteAccess {
@@ -1080,12 +1086,30 @@ impl PageCaches {
             return Err(ETXTBSY);
         }
         *count += change;
+        drop(writes);
+        let lock = (change > 0).then(|| self.write_lock(key));
         Ok(WriteAccess {
             caches: Arc::clone(self),
             key,
             change,
             closing: None,
+            lock,
         })
+    }
+    /// The write lock of `key` (Linux's `i_rwsem`), the one its
+    /// descriptions open for writing share.
+    fn write_lock(&self, key: Key) -> Arc<Mutex<()>> {
+        let mut locks = self
+            .write_locks
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if let Some(lock) = locks.get(&key).and_then(Weak::upgrade) {
+            return lock;
+        }
+        locks.retain(|_, lock| lock.strong_count() > 0);
+        let lock = Arc::new(Mutex::new(()));
+        locks.insert(key, Arc::downgrade(&lock));
+        lock
     }
     /// The cache of `key`, if the file has one.
     pub(crate) fn find(&self, key: Key) -> Option<Arc<FileCache>> {
@@ -1935,6 +1959,13 @@ impl FileHandle for CoherentFile {
     fn shmem_pages(&self) -> bool {
         self.inner.shmem_pages()
     }
+    /// A memfd's own lock, which its descriptions share however they were
+    /// opened, or the file's.
+    fn write_lock(&self) -> Option<Arc<Mutex<()>>> {
+        self.inner
+            .write_lock()
+            .or_else(|| self.write.as_ref().and_then(|write| write.lock.clone()))
+    }
     fn with_attributes(&self, f: &mut dyn FnMut(&mut u32)) -> Result<(), Errno> {
         let (result, changed) = crate::inotify::changing_xattrs(|| self.inner.with_attributes(f));
         if result.is_ok() && changed {
@@ -2064,6 +2095,9 @@ impl FileSystem for CoherentFs {
     fn mount_pin(&self, path: &[u8]) -> Option<paludarium_vfs::MountPin> {
         self.inner.mount_pin(path)
     }
+    fn mount_unique(&self, path: &[u8]) -> Option<u64> {
+        self.inner.mount_unique(path)
+    }
     fn mount_writer(&self, path: &[u8], follow: bool) -> Option<paludarium_vfs::MountPin> {
         self.inner.mount_writer(path, follow)
     }
@@ -2156,7 +2190,20 @@ impl HostFs for CoherentFs {
             crate::leases::check(&self.caches, (device, stat.inode), flags)?;
         }
         let quiet = quiet_now();
-        let inner = match self.inner.open(path, flags, mode) {
+        // `O_TRUNC` empties the file under its write lock, as
+        // `handle_truncate`'s `do_truncate` holds the inode lock: never
+        // between two pieces of a write.
+        let truncation = (flags & O_TRUNC != 0 && flags & O_PATH == 0)
+            .then(lookup)
+            .and_then(Result::ok)
+            .filter(|(_, stat)| stat.mode & 0o170000 == REGULAR)
+            .map(|(device, stat)| self.caches.write_lock((device, stat.inode)));
+        let truncating = truncation
+            .as_deref()
+            .map(|lock| lock.lock().unwrap_or_else(PoisonError::into_inner));
+        let opened = self.inner.open(path, flags, mode);
+        drop(truncating);
+        let inner = match opened {
             Err(Errno::EISDIR) if quiet.is_some() => self.inner.open(path, flags & !3, mode)?,
             result => result?,
         };

@@ -194,6 +194,9 @@ pub struct Files {
     /// The mounts the working directory and the root left, shared with
     /// them ([`Left`]).
     left: Arc<Mutex<Lefts>>,
+    /// The mounts the working directory and the root are on, shared with
+    /// them ([`OnMounts`]).
+    on: Arc<Mutex<OnMounts>>,
     /// The page caches of the files mapped shared, which `fs` keeps its
     /// files in step with; one for the whole machine.
     pub(crate) caches: Arc<crate::page_cache::PageCaches>,
@@ -427,10 +430,16 @@ impl Default for Files {
             root: Arc::default(),
             root_pin: Arc::default(),
             left: Arc::default(),
+            on: Arc::default(),
             caches,
             host: None,
             opener: Opener::default(),
             jumps: std::cell::RefCell::default(),
+        };
+        let unique = files.machine_fs().mount_unique(b"/");
+        *files.on.lock().unwrap_or_else(PoisonError::into_inner) = OnMounts {
+            cwd: unique,
+            root: unique,
         };
         files.caches.add_fs_struct(files.view());
         files
@@ -461,6 +470,15 @@ struct Lefts {
     cwd: Option<Left>,
     root: Option<Left>,
 }
+/// The unique IDs of the mounts the working directory and the root are
+/// on, taken where each was set, as Linux's `fs->pwd` and `fs->root` keep
+/// the mount with the directory: a mount put on top of one later does not
+/// change it, nor does a move of the mount. `None` where nothing told.
+#[derive(Clone, Copy, Default)]
+struct OnMounts {
+    cwd: Option<u64>,
+    root: Option<u64>,
+}
 /// The mounts a process sees ([`FilesView::mount_view`]).
 pub(crate) struct MountView {
     /// The filesystem of its mount namespace, from its root.
@@ -482,6 +500,7 @@ pub(crate) struct FilesView {
     /// which a move of them takes along ([`Files::relocate`]).
     root_pin: std::sync::Weak<Mutex<Option<paludarium_vfs::MountPin>>>,
     left: std::sync::Weak<Mutex<Lefts>>,
+    on: std::sync::Weak<Mutex<OnMounts>>,
     home: std::sync::Weak<Mutex<Option<crate::page_cache::Hold>>>,
     space: std::sync::Weak<Mutex<Space>>,
     umask: std::sync::Weak<AtomicU32>,
@@ -527,6 +546,14 @@ impl FilesView {
     pub(crate) fn cwd(&self) -> Option<Vec<u8>> {
         let cwd = self.cwd.upgrade()?;
         Some(cwd.lock().unwrap_or_else(PoisonError::into_inner).clone())
+    }
+    /// The unique IDs of the mounts the root and the working directory are
+    /// on ([`OnMounts`]).
+    fn on_mounts(&self) -> (Option<u64>, Option<u64>) {
+        self.on.upgrade().map_or((None, None), |on| {
+            let on = on.lock().unwrap_or_else(PoisonError::into_inner);
+            (on.root, on.cwd)
+        })
     }
     /// The root, a path from the machine's root (`/` unless `chroot`
     /// moved it).
@@ -657,6 +684,9 @@ impl FilesView {
         // already; its new path may not, as the topmost mount there can be
         // another (one moved beneath).
         let stays = how == Relocation::Move;
+        let root_on = (how == Relocation::Pivot)
+            .then(|| machine.mount_unique(&root))
+            .flatten();
         if let Some(pin) = self.root_pin.upgrade().filter(|_| !stays) {
             *pin.lock().unwrap_or_else(PoisonError::into_inner) = machine.mount_pin(&root);
         }
@@ -672,7 +702,21 @@ impl FilesView {
             );
             drop(last);
         }
-        *cwd_cell.lock().unwrap_or_else(PoisonError::into_inner) = cwd.to_vec();
+        let was = std::mem::replace(
+            &mut *cwd_cell.lock().unwrap_or_else(PoisonError::into_inner),
+            cwd.to_vec(),
+        );
+        // `pivot_root` puts the old root's users on the new root's mount;
+        // a move or an unmount leaves each on the mount it was on.
+        if how == Relocation::Pivot
+            && let Some(on) = self.on.upgrade()
+        {
+            let mut on = on.lock().unwrap_or_else(PoisonError::into_inner);
+            on.root = root_on;
+            if was != cwd {
+                on.cwd = machine.mount_unique(cwd);
+            }
+        }
     }
 }
 impl Files {
@@ -681,12 +725,13 @@ impl Files {
     /// mounts (Linux's dentries go with a moved mount, and
     /// `chroot_fs_refs` puts the old root's users on the new one): `place`
     /// gets each root and then its working directory, from the machine's
-    /// root, and gives back where they now are; `how` says what holds
-    /// each keeps ([`Relocation`]).
+    /// root, with the unique IDs of the mounts they are on ([`OnMounts`]),
+    /// and gives back where they now are; `how` says what holds each keeps
+    /// ([`Relocation`]).
     pub(crate) fn relocate(
         &self,
         how: Relocation,
-        place: impl FnOnce(&[Vec<u8>]) -> Result<Vec<Vec<u8>>, Errno>,
+        place: impl FnOnce(&[Vec<u8>], &[Option<u64>]) -> Result<Vec<Vec<u8>>, Errno>,
     ) -> Result<(), Errno> {
         let _moving = self.caches.moving_paths();
         let table = self.mount_table();
@@ -705,11 +750,14 @@ impl Files {
             }) && seen.insert(v.root.as_ptr().addr())
         });
         let mut paths = Vec::with_capacity(views.len() * 2);
+        let mut mounts = Vec::with_capacity(views.len() * 2);
         for v in &views {
             paths.push(v.root().unwrap_or_else(|| b"/".to_vec()));
             paths.push(v.cwd().unwrap_or_else(|| b"/".to_vec()));
+            let (root, cwd) = v.on_mounts();
+            mounts.extend([root, cwd]);
         }
-        let placed = place(&paths)?;
+        let placed = place(&paths, &mounts)?;
         for ((v, pair), was) in views.iter().zip(placed.chunks(2)).zip(paths.chunks(2)) {
             // An unmount leaves alone those not on a mount it takes.
             if how == Relocation::Detach && pair == was {
@@ -804,6 +852,7 @@ impl Files {
             root: Arc::downgrade(&self.root),
             root_pin: Arc::downgrade(&self.root_pin),
             left: Arc::downgrade(&self.left),
+            on: Arc::downgrade(&self.on),
             home: Arc::downgrade(&self.home),
             space: Arc::downgrade(&self.space),
             umask: Arc::downgrade(&self.umask),
@@ -930,7 +979,10 @@ impl Files {
             *space = Space::new(lower, table, &self.caches);
         }
         let root = self.root();
-        if root != b"/" {
+        if root == b"/" {
+            self.on.lock().unwrap_or_else(PoisonError::into_inner).root =
+                self.machine_fs().mount_unique(&root);
+        } else {
             let _ = self.set_root(root);
         }
         let cwd = self
@@ -978,6 +1030,7 @@ impl Files {
     pub(crate) fn set_root(&self, path: Vec<u8>) -> Result<(), Errno> {
         let machine = self.machine_fs();
         let pin = machine.mount_pin(&path);
+        self.on.lock().unwrap_or_else(PoisonError::into_inner).root = machine.mount_unique(&path);
         let root = if path == b"/" {
             None
         } else {
@@ -1012,6 +1065,7 @@ impl Files {
     /// root that left a mount.
     fn change_directory_out(&self, path: Vec<u8>, out: Option<Option<Left>>) {
         let home = self.caches.hold(&*self.fs(), &path);
+        let mount = self.machine_fs().mount_unique(&path);
         let root = self.root();
         // Locked as [`Renaming::apply`] locks them.
         let mut left = self.left.lock().unwrap_or_else(PoisonError::into_inner);
@@ -1026,6 +1080,7 @@ impl Files {
             None
         };
         *cwd = path;
+        self.on.lock().unwrap_or_else(PoisonError::into_inner).cwd = mount;
         drop((cwd, left));
         let last = std::mem::replace(
             &mut *self.home.lock().unwrap_or_else(PoisonError::into_inner),
@@ -2027,6 +2082,9 @@ impl Files {
                     .lock()
                     .unwrap_or_else(PoisonError::into_inner)
                     .clone(),
+            ));
+            child.on = Arc::new(Mutex::new(
+                *self.on.lock().unwrap_or_else(PoisonError::into_inner),
             ));
             child.space = Arc::new(Mutex::new(
                 self.space
@@ -4586,8 +4644,10 @@ fn copy_bytes(
         if pipefuls {
             want = want.min(16 * 4096 - ((from + done) % 4096) as usize);
         }
-        let copied = read_at(input, from + done, &mut piece[..want])
-            .and_then(|read| Ok((read, write_at(output, to + done, &piece[..read], None)?)));
+        let copied = read_at(input, from + done, &mut piece[..want]).and_then(|read| {
+            let written = locked(output, || write_at(output, to + done, &piece[..read], None))?;
+            Ok((read, written))
+        });
         let (read, written) = match copied {
             Ok(counts) => counts,
             Err(_) if done > 0 => break,
@@ -4674,12 +4734,15 @@ pub(crate) fn fallocate_open(
                 memfd.check_allocate(end)?;
             }
             // The pages of the range are allocated, and count in st_blocks.
-            d.file.allocate(offset as u64, len as u64)?;
-            if grows && mode & KEEP_SIZE == 0 {
-                d.file.truncate(end)?;
-            }
+            locked(&d.file, || {
+                d.file.allocate(offset as u64, len as u64)?;
+                if grows && mode & KEEP_SIZE == 0 {
+                    d.file.truncate(end)?;
+                }
+                Ok::<_, Errno>(())
+            })?;
         }
-        PUNCH_HOLE => d.file.zero_range(offset as u64, len as u64)?,
+        PUNCH_HOLE => locked(&d.file, || d.file.zero_range(offset as u64, len as u64))?,
         _ => return Err(EOPNOTSUPP),
     }
     crate::permissions::remove_set_ids(&c.process.credentials, &*d.file);
@@ -4719,7 +4782,7 @@ pub(crate) fn punch_hole(
     if memfd.is_some_and(crate::memfd::Memfd::is_secret) {
         return Err(Errno::EOPNOTSUPP);
     }
-    file.zero_range(offset, len)?;
+    locked(file, || file.zero_range(offset, len))?;
     crate::permissions::remove_set_ids(credentials, &**file);
     Ok(())
 }
@@ -5447,16 +5510,20 @@ fn read_whole(
 /// counts a second when the copy stops within it; one that appends, by
 /// `O_APPEND` (but for `RWF_NOAPPEND` among `flags`) or `RWF_APPEND`,
 /// starts at the end. The seals of a memfd refuse a write before its copy
-/// faults, though after that first fault in. Any other file's write is
-/// `EFAULT` when a byte of `segments` cannot be read.
-fn written_from(
+/// faults, though after that first fault in. `/dev/null`, `/dev/zero` and
+/// `/dev/full` read none of `segments`, so they get `len` zeros in their
+/// place (`write_null`, `write_full`); `/dev/random` and `/dev/urandom`
+/// take the bytes before that page, as `write_pool_user` copies block by
+/// block, with one `page-faults`, and `EFAULT` with none. Any other file's
+/// write is `EFAULT` when a byte of `segments` cannot be read.
+fn written_from<'s>(
     c: &Context<'_>,
     file: &Arc<dyn FileHandle>,
-    segments: &[(u64, usize)],
+    segments: &'s [(u64, usize)],
     len: usize,
     at: Option<u64>,
     flags: u32,
-) -> Result<Vec<u8>, Errno> {
+) -> Result<Written<'s>, Errno> {
     let mut take = len;
     if !segments
         .iter()
@@ -5468,10 +5535,6 @@ fn written_from(
                 .find_map(|&(base, length)| c.copy_checked(base, length, false).err())
                 .unwrap_or(Errno::EFAULT)
         };
-        let stat = file.stat()?;
-        if !copies_in_part(file, &stat) {
-            return Err(faulted(c));
-        }
         let mut readable = 0;
         for &(base, length) in segments {
             let here = crate::inotify::readable(c, base, length);
@@ -5480,45 +5543,242 @@ fn written_from(
                 break;
             }
         }
-        let appends =
-            flags & RWF_APPEND != 0 || (file.flags() & O_APPEND != 0 && flags & RWF_NOAPPEND == 0);
-        let start = if appends {
-            None
+        // `/dev/null` and `/dev/zero` take every byte without looking at
+        // one, and `/dev/full` refuses them all (`ENOSPC`) the same way;
+        // the random devices mix in those before the page that faults.
+        if let Some(device) = file
+            .as_any()
+            .and_then(|any| any.downcast_ref::<crate::devices::Device>())
+        {
+            use crate::devices::Kind;
+            match device.kind() {
+                Kind::Null | Kind::Zero | Kind::Full => return Ok(Written::zeros(len)),
+                Kind::Random | Kind::Urandom => {
+                    let error = faulted(c);
+                    if readable == 0 {
+                        return Err(error);
+                    }
+                    take = readable.min(len);
+                }
+            }
         } else {
-            at.or_else(|| file.seek(0, 1).ok())
-        }
-        .unwrap_or(stat.size);
-        if readable > 0 || start <= stat.size {
-            take = crate::memfd::admitted(file, start, len)?;
-        }
-        if readable < take {
-            let error = faulted(c);
-            if readable == 0 {
-                return Err(error);
+            let stat = file.stat()?;
+            if !copies_in_part(file, &stat) {
+                return Err(faulted(c));
             }
-            // Past the end: the fault in before the copy stopped there too.
-            if start > stat.size && readable < (4096 - start % 4096) as usize {
-                let _ = faulted(c);
+            let appends = flags & RWF_APPEND != 0
+                || (file.flags() & O_APPEND != 0 && flags & RWF_NOAPPEND == 0);
+            let start = if appends {
+                None
+            } else {
+                at.or_else(|| file.seek(0, 1).ok())
             }
-            take = readable;
+            .unwrap_or(stat.size);
+            if readable > 0 || start <= stat.size {
+                take = crate::memfd::admitted(file, start, len)?;
+            }
+            if readable < take {
+                let error = faulted(c);
+                if readable == 0 {
+                    return Err(error);
+                }
+                // Past the end: the fault in before the copy stopped there too.
+                if start > stat.size && readable < (4096 - start % 4096) as usize {
+                    let _ = faulted(c);
+                }
+                take = readable;
+            }
         }
     }
-    let mut bytes = Vec::new();
-    bytes.try_reserve(take).map_err(|_| Errno::ENOMEM)?;
+    // The memory devices take what they are given unread, whatever it is.
+    if file
+        .as_any()
+        .and_then(|any| any.downcast_ref::<crate::devices::Device>())
+        .is_some_and(|device| {
+            use crate::devices::Kind;
+            matches!(device.kind(), Kind::Null | Kind::Zero | Kind::Full)
+        })
+    {
+        return Ok(Written::zeros(take));
+    }
+    Ok(Written {
+        from: Source::Guest(segments),
+        len: take,
+        lock: file.write_lock(),
+    })
+}
+/// The most bytes of a write gathered at once where the file takes them a
+/// piece at a time, as Linux copies a page or a folio at a time: a write
+/// as long as `MAX_RW_COUNT` needs no memory of its own size.
+const PIECE: usize = 1 << 20;
+/// What a write takes ([`written_from`]): `len` bytes, from the guest's
+/// memory, or zeros for a file that reads none of them.
+pub(crate) struct Written<'s> {
+    from: Source<'s>,
+    len: usize,
+    /// For a regular file, the lock that keeps the write whole while it
+    /// goes a piece at a time ([`FileHandle::write_lock`]).
+    lock: Option<Arc<std::sync::Mutex<()>>>,
+}
+enum Source<'s> {
+    /// The guest's buffers, of which the first `len` bytes are taken.
+    Guest(&'s [(u64, usize)]),
+    /// `len` bytes that no file reads: `/dev/null`, `/dev/zero` and
+    /// `/dev/full` (`write_null`, `write_full`) count them unread.
+    Zeros,
+    /// Bytes gathered already.
+    Bytes(Vec<u8>),
+}
+impl<'s> Written<'s> {
+    fn zeros(len: usize) -> Self {
+        Self {
+            from: Source::Zeros,
+            len,
+            lock: None,
+        }
+    }
+    /// `bytes`, gathered already, for `file`: a regular file's are written
+    /// under its write lock too.
+    fn bytes(file: &Arc<dyn FileHandle>, bytes: Vec<u8>) -> Self {
+        Self {
+            len: bytes.len(),
+            from: Source::Bytes(bytes),
+            lock: file.write_lock(),
+        }
+    }
+    fn len(&self) -> usize {
+        self.len
+    }
+    fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+    /// The first `len` bytes, at most, of these.
+    fn cut(mut self, len: usize) -> Self {
+        self.len = self.len.min(len);
+        self
+    }
+    /// These bytes, given to `write` with how many are written before
+    /// them. Zeros, and a regular file's bytes under its write lock, go a
+    /// [`PIECE`] at a time, the count of the pieces written: a short one
+    /// ends the write, and an error after a piece is the count before it,
+    /// as in Linux's `generic_perform_write`. Bytes gathered already go at
+    /// once, under the lock if there is one; any other bytes go at once,
+    /// gathered, as one write.
+    fn write(
+        &self,
+        c: &mut Context<'_>,
+        write: impl FnMut(&mut Context<'_>, usize, &[u8]) -> Result<u64, Errno>,
+    ) -> Result<u64, Errno> {
+        let _whole = hold(self.lock.as_deref());
+        self.write_held(c, write)
+    }
+    /// [`Self::write`] by a caller that holds the file's write lock already
+    /// ([`hold_writes`]).
+    fn write_held(
+        &self,
+        c: &mut Context<'_>,
+        mut write: impl FnMut(&mut Context<'_>, usize, &[u8]) -> Result<u64, Errno>,
+    ) -> Result<u64, Errno> {
+        let segments = match &self.from {
+            Source::Bytes(bytes) => return write(c, 0, &bytes[..self.len]),
+            Source::Guest(segments) if self.lock.is_none() => {
+                let mut bytes = buffer(self.len)?;
+                gather_from(c, segments, 0, &mut bytes)?;
+                return write(c, 0, &bytes);
+            }
+            Source::Guest(segments) => Some(*segments),
+            Source::Zeros => None,
+        };
+        write_in_pieces(
+            c,
+            None,
+            self.len,
+            |c, done, piece| match segments {
+                Some(segments) => gather_from(c, segments, done, piece),
+                None => Ok(()),
+            },
+            write,
+        )
+    }
+}
+/// Holds `lock`, if any, until the guard it gives goes.
+fn hold(lock: Option<&Mutex<()>>) -> Option<std::sync::MutexGuard<'_, ()>> {
+    lock.map(|lock| lock.lock().unwrap_or_else(PoisonError::into_inner))
+}
+/// `file`'s write lock, for a write that holds it from before it finds
+/// where it starts and how long it may be: Linux's `generic_write_checks`
+/// finds the end for `IOCB_APPEND` and the `RLIMIT_FSIZE` limit under
+/// `i_rwsem`, so no other write moves the end in between. Its guard is
+/// [`hold`]'s.
+fn hold_writes(file: &Arc<dyn FileHandle>) -> Option<Arc<Mutex<()>>> {
+    file.write_lock()
+}
+/// A write of `len` bytes a [`PIECE`] at a time, holding `lock` throughout:
+/// `fill` puts the bytes from `done` in, and `write` writes them. A short
+/// piece ends it, and an error after a piece is the count before it, as in
+/// Linux's `generic_perform_write`.
+pub(crate) fn write_in_pieces<T: ?Sized>(
+    state: &mut T,
+    lock: Option<&Mutex<()>>,
+    len: usize,
+    mut fill: impl FnMut(&mut T, usize, &mut [u8]) -> Result<(), Errno>,
+    mut write: impl FnMut(&mut T, usize, &[u8]) -> Result<u64, Errno>,
+) -> Result<u64, Errno> {
+    let _whole = hold(lock);
+    let mut piece = buffer(len.min(PIECE))?;
+    let mut done = 0;
+    loop {
+        let length = (len - done).min(PIECE);
+        let piece = &mut piece[..length];
+        let result = fill(state, done, piece).and_then(|()| write(state, done, piece));
+        let written = match result {
+            Ok(written) => written as usize,
+            Err(_) if done > 0 => return Ok(done as u64),
+            Err(e) => return Err(e),
+        };
+        done += written;
+        if written < length || done == len {
+            return Ok(done as u64);
+        }
+    }
+}
+/// `change` of `file` under its write lock (Linux's `inode_lock`), so that
+/// it never lands between two pieces of a write ([`write_in_pieces`]).
+pub(crate) fn locked<R>(file: &Arc<dyn FileHandle>, change: impl FnOnce() -> R) -> R {
+    let lock = file.write_lock();
+    let _held = lock
+        .as_deref()
+        .map(|lock| lock.lock().unwrap_or_else(PoisonError::into_inner));
+    change()
+}
+/// Fills `bytes` from `segments`, read as one run, from `from` bytes in.
+/// An empty buffer among them (musl's stdio writes with one) ends nothing.
+fn gather_from(
+    c: &Context<'_>,
+    segments: &[(u64, usize)],
+    mut from: usize,
+    bytes: &mut [u8],
+) -> Result<(), Errno> {
+    let mut filled = 0;
     for &(base, length) in segments {
-        // An empty buffer among them (musl's stdio writes with one) ends
-        // nothing: only `take` taken does.
-        if bytes.len() == take {
+        if filled == bytes.len() {
             break;
         }
-        let length = length.min(take - bytes.len());
-        let start = bytes.len();
-        bytes.resize(start + length, 0);
+        if from >= length {
+            from -= length;
+            continue;
+        }
+        let here = (length - from).min(bytes.len() - filled);
         c.mem
-            .read(GuestAddr(base), &mut bytes[start..])
+            .read(
+                GuestAddr(base + from as u64),
+                &mut bytes[filled..filled + here],
+            )
             .map_err(|_| Errno::EFAULT)?;
+        filled += here;
+        from = 0;
     }
-    Ok(bytes)
+    Ok(())
 }
 /// How many bytes of `segments`, in order, can be written before the first
 /// page that cannot, as far as `copy_to_user` gets.
@@ -5920,19 +6180,24 @@ fn aio_write(
     if let Some(written) = pipe_write(c, file, memory, memory.total(), nosignal, nowait) {
         return sync_written(file, flags, written?);
     }
-    let mut bytes = Vec::new();
-    memory.gather(c, &mut bytes)?;
+    // A guest buffer is taken as `write` takes it, up to the page that
+    // faults where the file copies in part.
+    let bytes = match memory {
+        Memory::Guest(segments) => {
+            let at = aio_positioned(file).then_some(offset);
+            written_from(c, file, segments, memory.total(), at, flags)?
+        }
+        Memory::Pinned { .. } => {
+            let mut bytes = Vec::new();
+            memory.gather(c, &mut bytes)?;
+            Written::bytes(file, bytes)
+        }
+    };
     if bytes.is_empty() {
         return Ok(0);
     }
     if !aio_positioned(file) {
-        let written = write_io_with(
-            c,
-            file,
-            &bytes,
-            flags & RWF_NOSIGNAL != 0,
-            flags & RWF_NOWAIT != 0,
-        )?;
+        let written = bytes.write(c, |c, _, b| write_io_with(c, file, b, nosignal, nowait))?;
         return sync_written(file, flags, written);
     }
     // A buffered write the file system cannot do without waiting
@@ -5940,18 +6205,28 @@ fn aio_write(
     if refuses_nowait_write(file, flags)? {
         return Err(Errno::EOPNOTSUPP);
     }
+    let lock = hold_writes(file);
+    let _whole = hold(lock.as_deref());
     let start = appending(file, flags)?.unwrap_or(offset);
-    let written = if unappended(file, flags) {
-        let len = size_limited_from(c, file, start, bytes.len())?;
-        write_at_unappended(file, start, &bytes[..len], Some(&c.process.credentials))?
+    let unappended = unappended(file, flags);
+    let len = if unappended {
+        size_limited_from(c, file, start, bytes.len())?
     } else {
-        let len = size_limited(c, file, Some(start), bytes.len())?;
-        write_at(file, start, &bytes[..len], Some(&c.process.credentials))?
+        size_limited(c, file, Some(start), bytes.len())?
     };
+    let written = bytes.cut(len).write_held(c, |c, done, b| {
+        let at = start + done as u64;
+        let writer = Some(&c.process.credentials);
+        Ok(if unappended {
+            write_at_unappended(file, at, b, writer)?
+        } else {
+            write_at(file, at, b, writer)?
+        } as u64)
+    })?;
     if written > 0 {
         crate::permissions::remove_set_ids(&c.process.credentials, &**file);
     }
-    sync_written(file, flags, written as u64)
+    sync_written(file, flags, written)
 }
 
 /// After a write of a regular file with `RWF_DSYNC` or `RWF_SYNC`, its
@@ -6188,25 +6463,31 @@ fn writev(c: &mut Context<'_>, a: [u64; 6], flags: u32) -> Result<u64, Errno> {
         if unappended(&file, flags) && file.stat()?.mode & S_IFMT == S_IFREG {
             let position = file.seek(0, 1)?;
             let len = size_limited_from(c, &file, position, bytes.len())?;
-            let written =
-                write_at_unappended(&file, position, &bytes[..len], Some(&c.process.credentials))?;
-            file.seek((position + written as u64) as i64, 0)?;
+            let written = bytes.cut(len).write(c, |c, done, b| {
+                let at = position + done as u64;
+                Ok(write_at_unappended(&file, at, b, Some(&c.process.credentials))? as u64)
+            })?;
+            file.seek((position + written) as i64, 0)?;
             if written > 0 {
                 crate::permissions::remove_set_ids(&c.process.credentials, &*file);
             }
-            return sync_written(&file, flags, written as u64);
+            return sync_written(&file, flags, written);
         }
+        let lock = hold_writes(&file);
+        let _whole = hold(lock.as_deref());
         if let Some(end) = appending(&file, flags)? {
             file.seek(end as i64, 0)?;
         }
         let len = size_limited(c, &file, None, bytes.len())?;
-        let written = write_io_with(
-            c,
-            &file,
-            &bytes[..len],
-            flags & RWF_NOSIGNAL != 0,
-            flags & RWF_NOWAIT != 0,
-        )?;
+        let written = bytes.cut(len).write_held(c, |c, _, b| {
+            write_io_with(
+                c,
+                &file,
+                b,
+                flags & RWF_NOSIGNAL != 0,
+                flags & RWF_NOWAIT != 0,
+            )
+        })?;
         sync_written(&file, flags, written)
     })();
     // A count of 0 moves it, as `do_writev` takes any `ret >= 0`; the
@@ -6258,6 +6539,8 @@ fn positioned_vector(
         scatter(c, &segments, &b[..count])?;
         return Ok(count as u64);
     }
+    let lock = hold_writes(&file);
+    let _whole = hold(lock.as_deref());
     let offset = appending(&file, flags)?.unwrap_or(a[3]);
     let len = if unappended(&file, flags) {
         size_limited_from(c, &file, offset, len)?
@@ -6265,15 +6548,20 @@ fn positioned_vector(
         size_limited(c, &file, Some(offset), len)?
     };
     let b = written_from(c, &file, &segments, len, Some(a[3]), flags)?;
-    let written = if unappended(&file, flags) {
-        write_at_unappended(&file, offset, &b, Some(&c.process.credentials))?
-    } else {
-        write_at(&file, offset, &b, Some(&c.process.credentials))?
-    };
+    let unappended = unappended(&file, flags);
+    let written = b.write_held(c, |c, done, b| {
+        let at = offset + done as u64;
+        let writer = Some(&c.process.credentials);
+        Ok(if unappended {
+            write_at_unappended(&file, at, b, writer)?
+        } else {
+            write_at(&file, at, b, writer)?
+        } as u64)
+    })?;
     if written > 0 {
         crate::permissions::remove_set_ids(&c.process.credentials, &*file);
     }
-    sync_written(&file, flags, written as u64)
+    sync_written(&file, flags, written)
 }
 /// The `FAN_ACCESS_PERM` of a read of `file` (`fsnotify_file_area_perm`,
 /// at the end of `rw_verify_area`): a description opened while a group's
@@ -7623,13 +7911,19 @@ pub(crate) fn run(c: &mut Context<'_>, n: u64, a: [u64; 6]) -> Result<u64, Errno
         18 => {
             let file = positioned(c, a[0], a[3], true)?;
             let len = request(&file, a[2], a[3], false)?;
+            let lock = hold_writes(&file);
+            let _whole = hold(lock.as_deref());
             let len = size_limited(c, &file, Some(a[3]), len)?;
-            let b = written_from(c, &file, &[(a[1], len)], len, Some(a[3]), 0)?;
-            let written = write_at(&file, a[3], &b, Some(&c.process.credentials))?;
+            let segments = [(a[1], len)];
+            let b = written_from(c, &file, &segments, len, Some(a[3]), 0)?;
+            let written = b.write_held(c, |c, done, b| {
+                let at = a[3] + done as u64;
+                Ok(write_at(&file, at, b, Some(&c.process.credentials))? as u64)
+            })?;
             if written > 0 {
                 crate::permissions::remove_set_ids(&c.process.credentials, &*file);
             }
-            Ok(written as u64)
+            Ok(written)
         }
         19 => readv(c, a, 0),
         295 | 296 => positioned_vector(c, a, n == 296, 0),
@@ -7702,6 +7996,13 @@ pub(crate) fn run(c: &mut Context<'_>, n: u64, a: [u64; 6]) -> Result<u64, Errno
             {
                 return Err(Errno::EINVAL);
             }
+            // A write holds its file's write lock from before it finds where
+            // `O_APPEND` puts it and its `RLIMIT_FSIZE` limit ([`hold_writes`]).
+            let lock = d
+                .as_ref()
+                .filter(|_| n == 1)
+                .and_then(|d| hold_writes(&d.file));
+            let _whole = hold(lock.as_deref());
             // A regular file's read copies out up to the page that faults.
             let mut partial = false;
             let len = if n == 0 {
@@ -7815,8 +8116,9 @@ pub(crate) fn run(c: &mut Context<'_>, n: u64, a: [u64; 6]) -> Result<u64, Errno
             }
             if n == 1 {
                 let file = &d.ok_or(Errno::EBADF)?.file;
-                let b = written_from(c, file, &[(a[1], len)], len, None, 0)?;
-                return write_io(c, file, &b, false);
+                let segments = [(a[1], len)];
+                let written = written_from(c, file, &segments, len, None, 0)?;
+                return written.write_held(c, |c, _, b| write_io(c, file, b, false));
             }
             let len = if c.mem.check_write(GuestAddr(a[1]), len).is_ok() {
                 partial = false;
@@ -8813,7 +9115,7 @@ fn truncate_to(
         crate::signals::queue(c.process, crate::signals::PendingSignal::user(25, 0));
         return Err(Errno(27));
     }
-    file.truncate(len)?;
+    locked(file, || file.truncate(len))?;
     if by_descriptor {
         crate::mqueue::truncated(c, &**file);
     }

@@ -2635,7 +2635,7 @@ impl Walk {
                     }
                 }
                 let write = value.is_some();
-                self.value_access(ptr, map, var, total, bytes, write)?;
+                self.value_access(ptr, map, moved_by(var, base), i64::from(off), bytes, write)?;
                 Ok(UNKNOWN)
             }
             Reg::Scalar(scalar, _) => {
@@ -2712,25 +2712,29 @@ impl Walk {
     }
 
     /// `check_map_access_type` and `check_map_access` of `bytes` at `off`
-    /// plus the variable offset `var` in a value of the map through the
-    /// register `r`: what `BPF_F_RDONLY_PROG` and `BPF_F_WRONLY_PROG`
-    /// forbid, and the value's bounds, which the least and the greatest
-    /// offset must keep (`check_mem_region_access`, with a second line).
-    /// A variable offset that may be negative has no greatest one within
-    /// `BPF_MAX_VAR_OFF`, unsigned, so 7.0 takes no access of it where
-    /// master, which keeps one offset, may: as where the two decide
-    /// differently, it does as 7.0.
+    /// past the pointer in the register `r` to a value of the map, which
+    /// may be at any of `at` (the offset it was moved by, fixed and
+    /// variable in one, as master keeps it): what `BPF_F_RDONLY_PROG` and
+    /// `BPF_F_WRONLY_PROG` forbid, named at the least offset, and the
+    /// value's bounds, which the least and the greatest offset must keep
+    /// (`check_mem_region_access`, with a second line). Linux 7.0 keeps
+    /// the fixed part apart, so it names the fixed offset alone, and its
+    /// greatest offset is the variable part's, unsigned: where that part
+    /// may be negative it takes no access, and a constant added after it
+    /// counts in neither.
     fn value_access(
         &self,
         r: u8,
         map: u8,
-        var: Scalar,
+        at: Scalar,
         off: i64,
         bytes: i64,
         write: bool,
     ) -> Checked<()> {
         let shape = shape_of(&self.maps, map);
         let size = i64::from(shape.value_size);
+        // All that the pointer may be at, from the least to the greatest.
+        let (_, above, below) = at.bounds();
         let (keeps_out, way) = if write {
             (F_RDONLY_PROG, "write into")
         } else {
@@ -2739,11 +2743,12 @@ impl Walk {
         if shape.flags & keeps_out != 0 {
             return refuse(
                 EACCES,
-                format!("{way} map forbidden, value_size={size} off={off} size={bytes}"),
+                format!(
+                    "{way} map forbidden, value_size={size} off={} size={bytes}",
+                    below.wrapping_add(off)
+                ),
             );
         }
-        // All that the pointer may be at, from the least to the greatest.
-        let (_, above, below) = var.bounds();
         let least = off.saturating_add(below);
         let most = off.saturating_add_unsigned(above);
         let inside = |at: i64| bytes > 0 && (0..=size - bytes).contains(&at);
@@ -2807,7 +2812,7 @@ impl Walk {
                 Ok(())
             }
             Reg::Ptr(Ptr::Value(map, var), base) => {
-                self.value_access(r, map, var, i64::from(base), bytes, false)
+                self.value_access(r, map, moved_by(var, base), 0, bytes, false)
             }
             Reg::Ptr(Ptr::Ctx(var), off) => context_memory(r, off, var),
             reg => memory_type(r, reg),
@@ -3022,7 +3027,7 @@ impl Walk {
                 Ok(Some((frame, base)))
             }
             Reg::Ptr(Ptr::Value(map, var), base) => {
-                self.value_access(r, map, var, i64::from(base), bytes, true)?;
+                self.value_access(r, map, moved_by(var, base), 0, bytes, true)?;
                 Ok(None)
             }
             Reg::Ptr(Ptr::Ctx(var), off) => context_memory(r, off, var).map(|()| None),
@@ -9152,17 +9157,48 @@ mod tests {
             eacces("R6 unbounded memory access, make sure to bounds check any such access")
         );
         // An index that may be negative: refused before the access, or
-        // as 7.0 refuses it, with no greatest offset unsigned (master,
-        // with one offset, takes the second).
+        // taken where a constant keeps the sum at least 0, as master, with
+        // one offset, takes it: -4 to 3 and 4 are 0 to 7. An index and a
+        // constant whose sum may be negative have no greatest offset
+        // unsigned, even where the read's offset brings it back. Linux 7.0
+        // keeps the constant apart and decides each the other way.
         assert_eq!(
             refused(&moved(0, &[and(7), i(0x07, 1, 0, 0, -4)], &byte)),
             eacces(
                 "R6 min value is negative, either use unsigned index or do a if (index >=0) check."
             )
         );
+        ok(&moved(4, &[and(7), i(0x07, 1, 0, 0, -4)], &byte));
         assert_eq!(
-            refused(&moved(4, &[and(7), i(0x07, 1, 0, 0, -4)], &byte)),
+            refused(&moved(-4, &[and(3)], &[ldx(size::B, 0, 6, 4), exit()])),
             eacces("R6 unbounded memory access, make sure to bounds check any such access")
+        );
+        // A pointer moved below the value is negative at its least, where
+        // 7.0 names the access outside the value.
+        assert_eq!(
+            refused(&moved(-8, &[and(0)], &byte)),
+            eacces(
+                "R6 min value is negative, either use unsigned index or do a if (index >=0) check."
+            )
+        );
+        // A read-only value written at an index from 2 to 5 is named at
+        // the least offset, 2; 7.0 names the fixed one, 0.
+        let mut p = lookup(5);
+        p.extend([
+            i(0x15, 0, 0, 7, 0),
+            mov_reg(6, 0),
+            call(7),
+            mov_reg(1, 0),
+            and(3),
+            i(0x07, 1, 0, 0, 2),
+            i(0x0f, 6, 1, 0, 0),
+            i(0x72, 6, 0, 0, 1),
+            mov(0, 0),
+            exit(),
+        ]);
+        assert_eq!(
+            refused(&p),
+            eacces("write into map forbidden, value_size=8 off=2 size=1")
         );
         // The checks of the scalar and of the pointer it moves.
         assert_eq!(
@@ -9640,8 +9676,9 @@ mod tests {
             refused(&load(&zeros, -16, 3, &zero_at(-13))),
             eacces("R9 !read_ok")
         );
-        // A spill any of them touches is scrubbed whole: the context
-        // spilled at fp-16 comes back a scalar, and one at fp-24 stays.
+        // A spill whose own bytes any of them touches is scrubbed whole:
+        // the context spilled at fp-16 comes back a scalar, and one at
+        // fp-24 stays.
         let spill = |at: i16| {
             load(
                 &[stx_dw(10, 7, at)],

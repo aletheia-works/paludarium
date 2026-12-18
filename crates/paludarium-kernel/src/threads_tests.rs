@@ -2312,3 +2312,136 @@ fn a_childs_exit_signal_never_kills_the_init_of_a_nested_pid_namespace() {
         assert_eq!(pending, queued, "nested {nested}, signal {number}");
     }
 }
+
+/// A caller of the priority-inheritance futexes whose PID namespace numbers
+/// each task by its own ID, where tasks 10 to 19 live, 10 to 17 in the
+/// caller's address space.
+fn pi_caller(task: u32, rank: u32) -> crate::futex::PiCaller<'static> {
+    crate::futex::PiCaller {
+        task,
+        number: task,
+        rank,
+        number_of: &|task| task,
+        task_of: &|number| (10..20).contains(&number).then_some((number, number < 18)),
+    }
+}
+fn pi_word(mem: &AddressSpace) -> u32 {
+    let mut word = [0; 4];
+    mem.read(GuestAddr(DATA), &mut word).unwrap();
+    u32::from_le_bytes(word)
+}
+fn pi_set(mem: &AddressSpace, value: u32) {
+    mem.write(GuestAddr(DATA), &value.to_le_bytes()).unwrap();
+}
+fn pi_waiter(locked: Result<crate::futex::PiLocked, Errno>) -> Arc<crate::futex::Waiter> {
+    match locked {
+        Ok(crate::futex::PiLocked::Wait(waiter)) => waiter,
+        _ => panic!("the caller does not wait"),
+    }
+}
+const PI_WAITERS: u32 = 0x8000_0000;
+const PI_DIED: u32 = 0x4000_0000;
+
+#[test]
+fn a_pi_lock_is_handed_to_its_waiters_by_rank_then_arrival() {
+    let futexes = crate::futex::Futexes::default();
+    let mem = memory();
+    pi_set(&mem, 10);
+    let lock = |task, rank| futexes.lock_pi(&mem, DATA, true, &pi_caller(task, rank), false);
+    let low = pi_waiter(lock(11, 0));
+    assert_eq!(pi_word(&mem), 10 | PI_WAITERS);
+    let high = pi_waiter(lock(12, 5));
+    let next = pi_waiter(lock(13, 5));
+    let unlock = |task| futexes.unlock_pi(&mem, DATA, true, &pi_caller(task, 0));
+    // The owner the kernel knows is 10: a word naming another is refused.
+    pi_set(&mem, 13 | PI_WAITERS);
+    assert_eq!(unlock(13), Err(Errno::EINVAL));
+    pi_set(&mem, 10 | PI_WAITERS);
+    assert_eq!(unlock(11), Err(Errno(1)));
+    for (owner, heir, waiter) in [(10, 12, &high), (12, 13, &next), (13, 11, &low)] {
+        assert_eq!(unlock(owner), Ok(0));
+        assert_eq!(pi_word(&mem), heir | PI_WAITERS);
+        assert_eq!(waiter.state.load(Ordering::SeqCst), 1);
+    }
+    // The last owner finds none waiting, and the word becomes 0.
+    assert_eq!(unlock(11), Ok(0));
+    assert_eq!(pi_word(&mem), 0);
+    assert_eq!(unlock(11), Err(Errno(1)));
+}
+
+#[test]
+fn a_pi_lock_takes_a_free_word_and_refuses_what_linux_master_does() {
+    let futexes = crate::futex::Futexes::default();
+    let mem = memory();
+    let lock =
+        |private, task, trylock| futexes.lock_pi(&mem, DATA, private, &pi_caller(task, 0), trylock);
+    let taken = |result| matches!(result, Ok(crate::futex::PiLocked::Taken));
+    // A word without an ID is free: FUTEX_OWNER_DIED stays, FUTEX_WAITERS goes.
+    for (before, after) in [(0, 10), (PI_DIED, PI_DIED | 10), (PI_WAITERS, 10)] {
+        pi_set(&mem, before);
+        assert!(taken(lock(true, 10, false)));
+        assert_eq!(pi_word(&mem), after);
+    }
+    pi_set(&mem, PI_DIED | PI_WAITERS);
+    assert!(taken(lock(true, 10, true)));
+    assert_eq!(pi_word(&mem), PI_DIED | 10);
+    assert!(matches!(lock(true, 10, false), Err(Errno(35))));
+    // No live task has the ID: FUTEX_WAITERS is set all the same.
+    pi_set(&mem, 25);
+    assert!(matches!(lock(true, 10, false), Err(Errno(3))));
+    assert_eq!(pi_word(&mem), 25 | PI_WAITERS);
+    // An owner in another address space: refused for the caller's own word.
+    pi_set(&mem, 18);
+    assert!(matches!(lock(true, 10, false), Err(Errno(1))));
+    assert_eq!(pi_word(&mem), 18 | PI_WAITERS);
+    let shared = pi_waiter(lock(false, 10, false));
+    futexes.finish(&shared, 2);
+    // A trylock of a held lock marks it and does not wait.
+    pi_set(&mem, 11);
+    assert!(matches!(lock(true, 10, true), Err(Errno::EAGAIN)));
+    assert_eq!(pi_word(&mem), 11 | PI_WAITERS);
+    // With a waiter, the word must name the owner it waits for.
+    let waiter = pi_waiter(lock(true, 12, false));
+    pi_set(&mem, 13 | PI_WAITERS);
+    assert!(matches!(lock(true, 10, false), Err(Errno::EINVAL)));
+    pi_set(&mem, PI_DIED | PI_WAITERS);
+    futexes.finish(&pi_waiter(lock(true, 10, false)), 2);
+    // The other waits meet the lock's waiter first.
+    assert_eq!(
+        futexes.wake(&mem, DATA, true, 1, u32::MAX),
+        Err(Errno::EINVAL)
+    );
+    assert_eq!(
+        futexes.requeue(
+            &mem,
+            (DATA, true, false),
+            (DATA + 8, true, false),
+            0,
+            1,
+            None
+        ),
+        Err(Errno::EINVAL)
+    );
+    assert_eq!(
+        futexes.requeue(
+            &mem,
+            (DATA, true, false),
+            (DATA + 8, true, false),
+            0,
+            0,
+            None
+        ),
+        Ok(0)
+    );
+    futexes.finish(&waiter, 2);
+    // A waiter of the other waits first: the lock refuses to wait behind it.
+    pi_set(&mem, 11);
+    let plain = futexes.register(&mem, DATA, true, 11, u32::MAX).unwrap();
+    assert!(matches!(lock(true, 10, false), Err(Errno::EINVAL)));
+    assert_eq!(
+        futexes.unlock_pi(&mem, DATA, true, &pi_caller(11, 0)),
+        Err(Errno::EINVAL)
+    );
+    assert_eq!(futexes.wake(&mem, DATA, true, 1, u32::MAX), Ok(1));
+    assert_eq!(plain.state.load(Ordering::SeqCst), 1);
+}

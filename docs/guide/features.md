@@ -8182,7 +8182,9 @@ kernel.
   v7.0 tag names it `map_value_or_null`). A queue's, a stack's or a bloom filter's key has no bytes, so
   its lookup, update or delete is "invalid zero-sized read" (`EACCES`)
   before that. A lookup's result may be null: nothing may be read or
-  written through it, nor added to it, until a 64-bit `BPF_JEQ` or `BPF_JNE` compares it with 0, which
+  written through it, nor added to it, until a 64-bit `BPF_JEQ` or `BPF_JNE` compares it with 0, the
+  immediate or, as in master, a register the verifier knows is 0 (Linux
+  7.0 learns it from the immediate only: [Limitations](./limitations)), which
   makes it, and every copy of it in a register or on the stack, a pointer
   to the value on one side and 0 on the other ("R%d invalid mem access
   'map_value_or_null'", `EACCES`). An array's element needs no check
@@ -8197,7 +8199,8 @@ kernel.
   0; a 32-bit one goes both ways, as on master (e51179a4e098). A 64-bit
   `BPF_JEQ` or `BPF_JNE` of a lookup's result with such a pointer makes
   that register, not its copies, a pointer to the value where the two are
-  equal (`mark_ptr_not_null_reg`). A value is read and written within its
+  equal (`mark_ptr_not_null_reg`); as in master, no other pointer, such as
+  the stack's, tells it (Linux 7.0 learns it from those too). A value is read and written within its
   size ("invalid access to map value", `EACCES`), not written when the
   map has `BPF_F_RDONLY_PROG` and not read when it has
   `BPF_F_WRONLY_PROG` (`EACCES`). A value's pointer may also be moved by

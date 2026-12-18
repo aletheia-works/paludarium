@@ -141,6 +141,9 @@
    below the value, by an index that may be negative and a constant
    that brings the sum back to 0 or not, and written in a read-only
    value at an index, whose line names the least offset in master.
+   bpf-prog-null-checks: a hash's lookup compared with a register known to
+   be 0, which tells master whether it is null and not 7.0, and with the
+   stack's pointer, which tells 7.0 that it is not null and not master.
    bpf-prog-rewrites: the program's memory in fdinfo (memlock), which
    grows with the instructions the verifier's rewrites make: for each
    rewrite, programs that come to 500 instructions after it, which fit a
@@ -5423,6 +5426,27 @@ static int case_value_offsets(void) {
 }
 #undef VALUE_OF
 #undef MOVED
+/* bpf-prog-null-checks. R6 is a hash's lookup, compared with R1; the jump
+   skips the read through R6 where R6 is null, so the program loads only
+   where the comparison tells the verifier so. */
+#define HASHED KEY8(hash), CALL(LOOKUP), MOV_REG(6, 0)
+static int case_null_checks(void) {
+    int hash = map(1, 8, 8, 4, 0);
+    say("map %d", hash > 0);
+    /* Master learns it from a register known to be 0 (2f4cb53eed44), as
+       from the immediate 0, for every copy; 7.0 from the immediate only. */
+    LOAD_MAPS("equal to a register of 0", HASHED, MOV(1, 0), I(0x1d, 6, 1, 1, 0), LDX_DW(0, 6, 0),
+              EXIT());
+    LOAD_MAPS("a copy, not equal to a register of 0", HASHED, MOV_REG(7, 6), MOV(1, 0),
+              I(0x5d, 6, 1, 1, 0), EXIT(), LDX_DW(0, 7, 0), EXIT());
+    /* 7.0 learns from equality with any pointer the lookup is not, such as
+       the stack's, that it is not null; master only from one that cannot
+       be null (d3ef6c097ba0). */
+    LOAD_MAPS("equal to the stack", HASHED, MOV_REG(1, 10), I(0x5d, 6, 1, 1, 0), LDX_DW(0, 6, 0),
+              EXIT());
+    return 0;
+}
+#undef HASHED
 #undef TRAP
 #undef ALWAYS
 #undef NEVER
@@ -5462,5 +5486,6 @@ int main(int argc, char **argv) {
     if (!strcmp(mode, "bpf-prog-steps")) return case_steps();
     if (!strcmp(mode, "bpf-prog-zero-spills")) return case_zero_spills();
     if (!strcmp(mode, "bpf-prog-value-offsets")) return case_value_offsets();
+    if (!strcmp(mode, "bpf-prog-null-checks")) return case_null_checks();
     return 2;
 }

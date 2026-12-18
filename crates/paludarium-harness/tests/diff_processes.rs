@@ -639,6 +639,10 @@ mod linux {
         bpf_prog_map_hash => ("bpf-prog-map-hash", "bpf-prog", root),
         // Its maps need CAP_BPF.
         bpf_prog_maps => ("bpf-prog-maps", "bpf-prog", root),
+        // Its map needs CAP_BPF. Master learns whether a lookup is null
+        // from a register known to be 0 (2f4cb53eed44) and not from the
+        // stack's pointer (d3ef6c097ba0); 7.0 the other way.
+        bpf_prog_null_checks => ("bpf-prog-null-checks", "bpf-prog", root, latest),
         // Its programs need CAP_BPF, and its mount CAP_SYS_ADMIN.
         bpf_prog_pin => ("bpf-prog-pin", "bpf-prog", root),
         // Its maps need CAP_BPF.

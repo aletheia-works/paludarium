@@ -1131,13 +1131,13 @@ still follow 7.0 and are moving to master
   states: a path that reaches a state another was in is not walked
   again, but its instructions are counted all the same, so a program
   with many branches may reach the limits sooner. A lookup's result
-  may be null until a 64-bit `BPF_JEQ` or `BPF_JNE` with the
-  immediate 0, or with a value's or a map's pointer it equals,
-  tells, or an array's key is one the stack holds
-  ([System calls](./features#system-calls)). Linux 7.0 also learns it
-  from equality with the stack's or the context's pointer, and
-  master from equality with a register it knows is 0; where the two
-  decide differently it refuses, so neither tells here. A read of the
+  may be null until a 64-bit `BPF_JEQ` or `BPF_JNE` with 0, the
+  immediate or a register known to be 0, or with a value's or a map's
+  pointer it equals, tells, or an array's key is one the stack holds
+  ([System calls](./features#system-calls)), as in master. Linux 7.0
+  learns nothing from a register known to be 0, and learns that the
+  result is not null from equality with the stack's or the context's
+  pointer too, so unit tests and `bpf_prog_null_checks` check it. A read of the
   stack is known where Linux knows it (zeros stored, a scalar spilled
   read from its start, an atomic's old value). A read of bytes of 0 and
   of a spill of 0 together, or of a spill of 0 at an offset it does not

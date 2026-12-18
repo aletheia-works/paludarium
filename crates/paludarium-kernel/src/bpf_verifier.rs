@@ -42,10 +42,10 @@
 //!   pruning only keeps it further from. A path that reaches a state one
 //!   was in before is counted without being walked again ([`Memo`]).
 //! - A lookup's result is null until the program compares it with 0 in a
-//!   64-bit `BPF_JEQ` or `BPF_JNE` of an immediate, unless it is an
-//!   array's element by a key the stack holds as Linux knows it
-//!   (`get_constant_map_key`); Linux also learns from comparing two
-//!   pointers.
+//!   64-bit `BPF_JEQ` or `BPF_JNE`, the immediate or a register known to
+//!   be 0, or with a pointer that cannot be null, unless it is an array's
+//!   element by a key the stack holds as Linux knows it
+//!   (`get_constant_map_key`).
 //! - Rejected outright, with a line of the emulator's own ("paludarium:
 //!   ..."; a helper call's starts "unknown func", which tells libbpf and
 //!   bpftool the helper is not there): the helpers a socket filter may
@@ -4234,23 +4234,22 @@ fn jmp_op(s: &mut State, insn: Insn, i: usize) -> Checked<Step> {
                 {
                     Ok(Step::Next(if op == jmp::JNE { target } else { i + 1 }))
                 }
-                // A 64-bit comparison of a lookup's result with 0 tells
-                // whether it is null.
-                (Reg::Ptr(Ptr::MaybeNull(_, id), _), _)
+                // A 64-bit comparison of a lookup's result with 0, the
+                // immediate or, as in master (2f4cb53eed44), a register
+                // known to be 0, tells whether it is null. 7.0 learns it
+                // from the immediate only.
+                (Reg::Ptr(Ptr::MaybeNull(_, id), _), zero)
                     if insn.class() == class::JMP
-                        && !insn.x()
-                        && insn.imm == 0
+                        && is_zero(zero)
                         && matches!(op, jmp::JEQ | jmp::JNE) =>
                 {
                     Ok(Step::Branch(i + 1, target, Learn::Null(id, op == jmp::JEQ)))
                 }
                 // A 64-bit comparison of a lookup's result with a pointer
                 // that cannot be null ([`not_null`]) tells it is not null
-                // where they are equal. 7.0
+                // where they are equal, as in master (d3ef6c097ba0). 7.0
                 // also learns it from any other pointer, such as the
-                // stack's, and master from a register known to be 0;
-                // as where the two decide differently, it does as the one
-                // that refuses, which learns nothing.
+                // stack's.
                 (Reg::Ptr(Ptr::MaybeNull(..), _), p @ Reg::Ptr(..))
                 | (p @ Reg::Ptr(..), Reg::Ptr(Ptr::MaybeNull(..), _))
                     if not_null(p)
@@ -7872,14 +7871,58 @@ mod tests {
             refused(&program(&copy, jne(6, 1), 7)).1,
             "R7 invalid mem access 'map_value_or_null'"
         );
-        // Not from a 32-bit comparison, another lookup's result, the stack
-        // pointer (7.0 learns it, master does not) or a register of 0
-        // (master learns it, 7.0 does not).
+        // Not from a 32-bit comparison, another lookup's result or the
+        // stack pointer (7.0 learns it, master does not: d3ef6c097ba0).
         assert_eq!(refused(&program(&map, i(0x5e, 6, 1, 1, 0), 6)).1, NULL);
         let other = [unknown_key(3), vec![mov_reg(1, 0)]].concat();
         assert_eq!(refused(&program(&other, jne(6, 1), 6)).1, NULL);
         assert_eq!(refused(&program(&[mov_reg(1, 10)], jne(6, 1), 6)).1, NULL);
-        assert_eq!(refused(&program(&[mov(1, 0)], jne(6, 1), 6)).1, NULL);
+    }
+
+    #[test]
+    fn a_lookup_compared_with_a_register_known_to_be_0_is_null_checked() {
+        const NULL: &str = "R6 invalid mem access 'map_value_or_null'";
+        // R6 the result of a lookup of a key it does not know, and its
+        // copy in R7; `setup` puts what to compare it with in R1, then
+        // `cmp` jumps over the read through `read` where R6 is 0.
+        let program = |setup: &[Insn], cmp: Insn, read: u8| {
+            let mut p = unknown_key(3);
+            p.extend([mov_reg(6, 0), mov_reg(7, 0)]);
+            p.extend(setup);
+            p.extend([cmp, ldx(0x18, 0, read, 0), exit()]);
+            p
+        };
+        let zero = [mov(1, 0)];
+        // Master learns it from a register known to be 0 as from the
+        // immediate (2f4cb53eed44), for every copy; 7.0 does not.
+        ok(&program(&zero, i(0x1d, 6, 1, 1, 0), 6));
+        ok(&program(&zero, i(0x1d, 6, 1, 1, 0), 7));
+        // A value 0 the verifier works out is known as well.
+        let worked_out = [mov(1, 5), i(0x57, 1, 0, 0, 8)];
+        ok(&program(&worked_out, i(0x1d, 6, 1, 1, 0), 6));
+        // if r6 != r1 goto read; exit
+        let mut p = unknown_key(3);
+        p.extend([mov_reg(6, 0), mov(1, 0)]);
+        p.extend([i(0x5d, 6, 1, 1, 0), exit(), ldx(0x18, 0, 6, 0), exit()]);
+        ok(&p);
+        // Not where the register may be another value, the lookup's
+        // result is the source, or the comparison is of 32 bits.
+        let unknown = [call(7), mov_reg(1, 0)];
+        assert_eq!(refused(&program(&unknown, i(0x1d, 6, 1, 1, 0), 6)).1, NULL);
+        assert_eq!(refused(&program(&zero, i(0x1d, 1, 6, 1, 0), 6)).1, NULL);
+        assert_eq!(refused(&program(&zero, i(0x1e, 6, 1, 1, 0), 6)).1, NULL);
+        // Where they are equal it is 0, and nothing may be read through it.
+        let mut p = unknown_key(3);
+        p.extend([mov_reg(6, 0), mov(1, 0)]);
+        p.extend([i(0x5d, 6, 1, 1, 0), ldx(0x18, 0, 6, 0), exit()]);
+        assert_eq!(refused(&p).1, "R6 invalid mem access 'scalar'");
+        // A register 0 on one path and 1 on another tells nothing on the
+        // other: the read is refused there, as master refuses it once it
+        // marks the register precise (6aed0134d3cd).
+        let mut p = vec![call(7), mov(6, 1), i(0x15, 0, 0, 1, 0), mov(6, 0)];
+        p.extend(unknown_key(3));
+        p.extend([i(0x1d, 0, 6, 1, 0), ldx(0x71, 0, 0, 0), exit()]);
+        assert_eq!(refused(&p).1, "R0 invalid mem access 'map_value_or_null'");
     }
 
     #[test]

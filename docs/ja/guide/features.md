@@ -4721,8 +4721,10 @@ master の動作を確かめており、本物のカーネルとは比べてい�
   （`BINPRM_FLAGS_PATH_INACCESSIBLE`）。どのパスも指さない memfd や削除したファイルは、
   `execveat` でも `/proc/self/fd` のリンクでも、ディスクリプタから動きます
   （`fexecve`）。そのとき `/proc/self/exe` は memfd のリンクか、` (deleted)` の付いた
-  パスを読みます。そのファイルは丸ごと読むので、メモリの上限より大きいものは、
-  セグメントが小さくても `ENOMEM` です。ELF のプログラムでもスクリプトでもないものは、
+  パスを読みます。そのファイルへの `/proc/self/fd` のリンク（`#!/proc/self/fd/3`）は、
+  Linux の `open_exec` がリンクをたどるのと同じく、スクリプトや ELF のプログラムの
+  インタープリターとしてもそのファイルを動かします。そのファイルは丸ごと読むので、
+  メモリの上限より大きいものは、セグメントが小さくても `ENOMEM` です。ELF のプログラムでもスクリプトでもないものは、
   先頭のバイトで `ENOEXEC` になります。Landlock は、削除したファイルの `EXECUTE` を、
   Linux がその dentry から確かめるのと同じく、もとの場所から確かめます。memfd はどの
   階層にも属しません。`AT_EXECVE_CHECK`（Linux 6.14）は `EINVAL` です。

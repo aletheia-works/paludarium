@@ -387,7 +387,7 @@ fn the_vdso_and_its_data_lie_together_below_the_interpreter() {
     ]);
     let mut mem = AddressSpace::new();
     let image = load_with(&fs, b"/prog", &start(&[], &[]), &mut mem, &mut |name| {
-        Ok((name.to_vec(), None))
+        Ok((name.to_vec().into(), None))
     })
     .unwrap();
     let vvar = image.vdso - 6 * PAGE_SIZE;
@@ -421,7 +421,7 @@ fn the_vdso_s_data_is_of_pages_that_only_the_process_brings_in() {
     ]);
     let mut mem = AddressSpace::new();
     let image = load_with(&fs, b"/prog", &start(&[], &[]), &mut mem, &mut |name| {
-        Ok((name.to_vec(), None))
+        Ok((name.to_vec().into(), None))
     })
     .unwrap();
     let view = mem.view();
@@ -563,7 +563,7 @@ fn what_an_interpreter_check_keeps_lasts_as_long_as_the_interpreter_is_mapped() 
     let kept = || Arc::strong_count(&keep) - 1;
     let mut mem = AddressSpace::new();
     let image = load_with(&fs, b"/prog", &start(&[], &[]), &mut mem, &mut |name| {
-        Ok((name.to_vec(), Some(Arc::clone(&keep))))
+        Ok((name.to_vec().into(), Some(Arc::clone(&keep))))
     })
     .unwrap();
     assert_ne!(kept(), 0);
@@ -887,7 +887,7 @@ fn the_space_keeps_where_its_vdso_is() {
     ]);
     let mut mem = AddressSpace::new();
     let image = load_with(&fs, b"/prog", &start(&[], &[]), &mut mem, &mut |name| {
-        Ok((name.to_vec(), None))
+        Ok((name.to_vec().into(), None))
     })
     .unwrap();
     assert_eq!(mem.vdso(), Some(image.vdso));

@@ -1670,10 +1670,8 @@ still follow 7.0 and are moving to master
     is loaded: a later write to that file is not seen in a segment page
     nothing wrote yet, and a page past the end at `execve` stays `SIGBUS`
     when the file grows, where Linux maps both from the page cache.
-  - An interpreter, of a script or of an ELF program, that is a removed file
-    or a memfd (`#!/proc/self/fd/3`) is `ENOENT`, where Linux runs it. Such a
-    file runs as the program itself. The first program's script takes no
-    interpreter through the links of `/proc` either.
+  - The first program's script takes no interpreter through the links of
+    `/proc`, where Linux follows them as for any exec.
   - A call that reads one path through a descriptor's link
     (`/proc/self/fd/3/name`) and another that names the same file by the
     same text (`link("/proc/self/fd/3/name", "/top/d/name")`, with 3 on

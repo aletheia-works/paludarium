@@ -158,10 +158,7 @@ int main(void) {
     need(rename("dir/run", "dir/moved"), "rename");
     use("renamed", f("/proc/self/fd/%ld", run_));
     need(unlink("dir/moved"), "unlink");
-    // paludarium runs a file no path names as the program only, not as an
-    // interpreter, where Linux runs it as one too.
-    printf("removed\n");
-    run("program", f("/proc/self/fd/%ld", run_));
+    use("removed", f("/proc/self/fd/%ld", run_));
     int memory = memfd_create("program", 0);
     need(memory, "memfd_create");
     program(memory, 0, "a memfd ran");
@@ -169,8 +166,19 @@ int main(void) {
     int again = open(f("/proc/self/fd/%ld", memory), O_RDONLY);
     need(again, "open the memfd");
     close(memory);
-    printf("a memfd\n");
-    run("program", f("/proc/self/fd/%ld", again));
+    use("a memfd", f("/proc/self/fd/%ld", again));
+    // A memfd that is a script, whose interpreter is the memfd above.
+    int script = memfd_create("script", 0);
+    need(script, "memfd_create");
+    dprintf(script, "#!/proc/self/fd/%d\n", again);
+    int text = open(f("/proc/self/fd/%ld", script), O_RDONLY);
+    need(text, "open the script");
+    close(script);
+    use("a memfd script", f("/proc/self/fd/%ld", text));
+    // Closed on exec: open_exec finds it before the descriptors close.
+    int closing = open(f("/proc/self/fd/%ld", again), O_RDONLY | O_CLOEXEC);
+    need(closing, "open the memfd again");
+    use("a memfd, closed on exec", f("/proc/self/fd/%ld", closing));
 
     unlink("dir/plain");
     unlink("to-fd");

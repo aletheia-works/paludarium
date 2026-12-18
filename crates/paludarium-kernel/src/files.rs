@@ -12654,17 +12654,14 @@ pub(crate) fn exec_program(
         None => Ok(Program::Path(path)),
     }
 }
-/// The path of the interpreter `name` that a script or an ELF program asks
-/// for, found as [`exec_program`] finds a program. A file no path names is
-/// not run as one (`ENOENT`).
-pub(crate) fn exec_interpreter(c: &Context<'_>, name: &[u8]) -> Result<Vec<u8>, Errno> {
+/// The interpreter `name` that a script or an ELF program asks for, found
+/// as [`exec_program`] finds a program: a path, or a file no path names that
+/// a descriptor's link leads to, as Linux's `open_exec` opens it.
+pub(crate) fn exec_interpreter(c: &Context<'_>, name: &[u8]) -> Result<Program, Errno> {
     // Before the file is looked for, as for a program: a link it may not
     // follow is refused wherever that leads.
     crate::permissions::may_follow_links(c.files, &c.process.credentials, AT_FDCWD, name, true)?;
-    match exec_program(c, AT_FDCWD, name, 0)? {
-        Program::Path(path) => Ok(path),
-        Program::File { .. } => Err(Errno::ENOENT),
-    }
+    exec_program(c, AT_FDCWD, name, 0)
 }
 /// Whether the path `path` names a symbolic link itself.
 fn is_symlink(files: &Files, path: &[u8]) -> bool {

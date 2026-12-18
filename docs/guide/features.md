@@ -5608,10 +5608,12 @@ kernel.
   (`BINPRM_FLAGS_PATH_INACCESSIBLE`). A memfd or a removed file, which no
   path names, runs from its descriptor (`fexecve`), through `execveat` or
   a link in `/proc/self/fd`, and `/proc/self/exe` then reads the memfd's
-  link or the path with `(deleted)`. Such a file is read whole, so one
-  larger than the memory limit is `ENOMEM` even when its segments are small,
-  and one that is neither an ELF program nor a script is `ENOEXEC` from its
-  first bytes. Landlock checks a removed one for `EXECUTE` from where it
+  link or the path with `(deleted)`. A link in `/proc/self/fd` to one
+  (`#!/proc/self/fd/3`) runs it as a script's interpreter or an ELF
+  program's too, as Linux's `open_exec` follows the link. Such a file is
+  read whole, so one larger than the memory limit is `ENOMEM` even when its
+  segments are small, and one that is neither an ELF program nor a script
+  is `ENOEXEC` from its first bytes. Landlock checks a removed one for `EXECUTE` from where it
   was, as from its dentry on Linux; a memfd is in no hierarchy.
   `AT_EXECVE_CHECK` (Linux 6.14) is
   `EINVAL`.

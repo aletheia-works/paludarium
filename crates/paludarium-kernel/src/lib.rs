@@ -1510,9 +1510,11 @@ impl Kernel {
         let followed = processes::follow_scripts(
             &self.files,
             (&credentials::Credentials::default(), &|name| {
-                self.files.exec_path(name.to_vec())
+                self.files
+                    .exec_path(name.to_vec())
+                    .map(crate::files::Program::Path)
             }),
-            (path.to_vec(), loaded),
+            (path.to_vec(), processes::Running::Path(loaded)),
             program,
             &mut Vec::new(),
             (argv, &mut budget),
@@ -1520,7 +1522,10 @@ impl Kernel {
         );
         // Its reads of the files count for the first thread, as an exec's.
         self.group.account_io(self.process.pid, opens.reads());
-        let (loaded, _) = followed?;
+        // Its interpreters are found by their paths alone.
+        let processes::Running::Path(loaded) = followed?.0 else {
+            return Err(paludarium_types::Errno::ENOENT);
+        };
         let script = loaded != resolved;
         Ok((loaded, script))
     }

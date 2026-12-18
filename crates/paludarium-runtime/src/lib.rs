@@ -460,7 +460,7 @@ impl Session {
             let path = paludarium_vfs::normalize_path(name)?;
             kernel.first_interpreter_read(&path);
             let keep = kernel.interpreter_keep(&path);
-            Ok((path, keep))
+            Ok((path.into(), keep))
         })
         .map_err(|error| {
             if mem.take_out_of_memory() {

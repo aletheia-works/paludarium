@@ -1577,6 +1577,18 @@ impl Slot {
             Slot::Spill(_) => 0,
         }
     }
+    /// The bytes a read takes as 0: those that are `STACK_ZERO`, and those
+    /// of a spill of a scalar the verifier knows is 0, which master takes
+    /// as bytes of 0 too (69fdbe63e169). Linux 7.0 takes only the former.
+    fn zero_bytes(self) -> u8 {
+        let spilled_zero = match self {
+            Slot::Spill(Reg::Scalar(value, _)) | Slot::Narrow { value, .. } => {
+                value.known() == Some(0)
+            }
+            _ => false,
+        };
+        self.zeros() | if spilled_zero { self.spilled() } else { 0 }
+    }
 }
 
 /// The bytes `save_register_state` makes `STACK_SPILL` for a spill of
@@ -3636,11 +3648,10 @@ fn stack_write_var(stack: &mut Stack, least: i64, end: i64, value: Store) {
 
 /// `check_stack_read_var_off` of the bytes from `least` to `end`, for a
 /// privileged loader, which may read bytes never written and spills: 0 if
-/// every one is `STACK_ZERO`, and unknown if not. Master also takes a
-/// spill of 0 as bytes of 0, where 7.0 does not: as where the two decide
-/// differently, it does as the one that refuses.
+/// every one is 0 ([`Slot::zero_bytes`]), as master, and unknown if not.
+/// Linux 7.0 knows the read as 0 only if every byte is `STACK_ZERO`.
 fn stack_read_var(stack: &Stack, least: i64, end: i64) -> Reg {
-    let zero = (least..end).all(|at| stack.slot(at).zeros() & slot_byte(at) != 0);
+    let zero = (least..end).all(|at| stack.slot(at).zero_bytes() & slot_byte(at) != 0);
     if zero { value(0) } else { UNKNOWN }
 }
 
@@ -3648,10 +3659,9 @@ fn stack_read_var(stack: &Stack, least: i64, end: i64) -> Reg {
 /// loader. A pointer comes back only whole. A scalar spill comes back
 /// from its start when the read is no wider than the spill
 /// (`bpf_stack_narrow_access_ok`), and the load narrows it; a read of
-/// bytes all `STACK_ZERO`, or all a spill of 0, is 0; anything else is
-/// unknown. Master's `mark_reg_stack_read` also knows a read of bytes
-/// each `STACK_ZERO` or a spill of 0 as 0, where 7.0 does not: as
-/// where the two decide differently, it does as the one that refuses.
+/// bytes each 0 ([`Slot::zero_bytes`]) is 0, as master, and anything else
+/// is unknown. Linux 7.0 knows it as 0 only if its bytes are all
+/// `STACK_ZERO` or all a spill of 0, not some of each.
 ///
 /// A fill is a copy of the spill, which becomes one of copies (with the ID
 /// `fresh`) if it was not, or of new ones if it was the value plus a
@@ -3741,7 +3751,7 @@ fn stack_read(stack: &mut Stack, at: i64, bytes: i64, fresh: u32) -> Checked<Reg
         };
         return Ok(Reg::Scalar(value, link));
     }
-    known(slot.zeros() & read == read || (held.0.known() == Some(0) && spilled & read == read))
+    known(slot.zero_bytes() & read == read)
 }
 
 /// A load of `width`, as Linux leaves the register: the value's low
@@ -6747,12 +6757,20 @@ mod tests {
         assert!(reads_as(&[st(W, -8, -1)], i(0x81 | W, 0, 10, -8, 0), -1));
         assert!(!reads_as(&[st(W, -8, -1)], ldx(W, 0, 10, -8), -1));
         // Zeros above a narrower spill of 0, read with it: master knows
-        // them as 0, 7.0 does not.
-        assert!(!reads_as(
+        // them as 0 (69fdbe63e169), 7.0 does not. Not over a spill of 1.
+        assert!(reads_as(
             &[st(W, -4, 0), st(W, -8, 0)],
             ldx(DW, 0, 10, -8),
             0
         ));
+        assert!(!reads_as(
+            &[st(W, -4, 0), st(W, -8, 1)],
+            ldx(DW, 0, 10, -8),
+            0
+        ));
+        let zero_spill = [st(W, -4, 0), mov(1, 0), i(0x63, 10, 1, -8, 0)];
+        assert!(reads_as(&zero_spill, ldx(DW, 0, 10, -8), 0));
+        assert!(reads_as(&zero_spill, ldx(H, 0, 10, -6), 0));
         // An atomic's old value is a load of its size.
         let fetch = [&spilled[..], &[mov(2, 0), i(0xc3, 10, 2, -8, 0x01)]].concat();
         assert!(reads_as(&fetch, mov_reg(0, 2), 5));
@@ -9367,22 +9385,27 @@ mod tests {
         ok(&zeros(4, Some(0)));
         assert_eq!(refused(&zeros(3, None)), eacces("R9 !read_ok"));
         assert_eq!(refused(&zeros(4, Some(1))), eacces("R9 !read_ok"));
-        // A spill of 0 is no STACK_ZERO to 7.0 (master takes it as one).
-        let spilled = moved(
-            -16,
-            &[and(7)],
-            &[
-                mov(1, 0),
-                i(0x7b, 10, 1, -16, 0),
+        // Master takes a spill of 0 as bytes of 0 (69fdbe63e169), alone or
+        // with STACK_ZERO ones, where 7.0 does not; a spill of 1 is not.
+        let spilled = |spill: i32, index: i32, zeros: bool| {
+            let mut then = vec![mov(1, spill), i(0x7b, 10, 1, -16, 0)];
+            if zeros {
+                then.extend([i(0x62, 10, 0, -4, 0), i(0x62, 10, 0, -8, 0)]);
+            }
+            then.extend([
                 ldx(size::B, 0, 6, 0),
                 i(0x55, 0, 0, 2, 0),
                 mov(0, 0),
                 exit(),
                 ldx(size::DW, 0, 9, 0),
                 exit(),
-            ],
-        );
-        assert_eq!(refused(&spilled), eacces("R9 !read_ok"));
+            ]);
+            moved(-16, &[and(index)], &then)
+        };
+        ok(&spilled(0, 7, false));
+        ok(&spilled(0, 15, true));
+        assert_eq!(refused(&spilled(0, 15, false)), eacces("R9 !read_ok"));
+        assert_eq!(refused(&spilled(1, 7, false)), eacces("R9 !read_ok"));
         // The stack is as deep as the least byte the index may reach.
         let (_, depth) = rewritten(&moved(-40, &[and(7)], &byte), Options::default());
         assert_eq!(depth[0], 40);

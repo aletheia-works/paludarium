@@ -1167,11 +1167,19 @@ kernel.
   cut off there; nothing refuses a descriptor here, so it changes no
   message and is not kept.
 
+- `SO_INQ` is an AF_UNIX stream's alone (`ENOPROTOOPT` on another kind),
+  an `int` of exactly 4 bytes, 0 or 1 (`EINVAL` otherwise), and cannot be
+  read (`ENOPROTOOPT`). On, each `recvmsg` that reads, or finds the end of
+  the stream, ends its control messages with `SCM_INQ`, an `int` of the
+  bytes left to read, the out-of-band byte included, cut as any message
+  with too little room; a read of the out-of-band byte, or one that fails,
+  has none.
+
 - A socket a listener accepts takes the listener's `SO_PASSCRED`,
-  `SO_PASSPIDFD`, `SO_PASSPIDFD_THREAD`, `SO_PASSSEC` and `SO_PASSRIGHTS`
-  as they were when the client connected. An inet socket refuses these
-  five options both ways with `EOPNOTSUPP`, as Linux takes them only on
-  AF_UNIX.
+  `SO_PASSPIDFD`, `SO_PASSPIDFD_THREAD`, `SO_PASSSEC` and `SO_PASSRIGHTS`,
+  and its `SO_INQ`, as they were when the client connected. An inet socket
+  refuses the first five options both ways with `EOPNOTSUPP`, as Linux
+  takes them only on AF_UNIX.
 
 - `SO_RCVTIMEO` and `SO_SNDTIMEO` (and their `_NEW` forms) limit how long a
   blocking `recv`, `read`, `send` or `write` on the socket waits, as on
@@ -4562,7 +4570,9 @@ kernel.
     `RTM_GETROUTE` asks for too; a socket's packets hash as it is bound,
     `::` unbound, with no flow label, but under policy 0 a TCP
     connection's by its socket's random hash, and its listener's answers by
-    their request's, as on Linux master (`ip6_ecmp_set_mp_hash`); a reset
+    their request's, as on Linux master (`ip6_ecmp_set_mp_hash`), and a SYN
+    sent again after a timeout draws a new one and looks the route up anew
+    (`__sk_rethink_txhash_reset_dst`); a reset
     from a port nobody listens on has none and hashes as its flow. One unbound takes the source of
     the hop that gives (`ip6_dst_lookup_tail`). ICMPv6's port unreachable is
     looked up with the datagram it tells of (`icmp6_send`), hashed as IPv4's
@@ -5598,6 +5608,8 @@ kernel.
   `O_PATH | O_NOFOLLOW` descriptor holds is not followed again: its mode
   cannot change (`EOPNOTSUPP`), `chdir` finds no directory (`ENOTDIR`),
   `truncate` no regular file (`EINVAL`) and `execve` gives `ELOOP`.
+  `fstat` of such a descriptor shows the link as it is now, with a time or
+  an owner set on it since the open, as Linux reads the link's inode.
 
 - Inside a path, a link in `/proc/self/fd` (or `/dev/fd`), `/proc/self/cwd`
   and `/proc/self/exe` is jumped through as Linux's `nd_jump_link` does:

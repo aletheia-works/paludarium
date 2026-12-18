@@ -24492,6 +24492,109 @@ static int unix_pidfd_thread_case(void) {
     return 0;
 }
 
+#ifndef SO_INQ
+#define SO_INQ 84
+#endif
+/* unix-inq: setsockopt of SO_INQ on `fd` with `value` in `len` bytes. */
+static long uiq_set(int fd, int value, socklen_t len) {
+    int buf[2] = {value, 0};
+    return pi_e(setsockopt(fd, SOL_SOCKET, SO_INQ, buf, len));
+}
+/* unix-inq: one recvmsg on `fd` of at most `len` bytes with `room` control
+   bytes (no buffer for 0) and `flags`, printed with `label`: what it
+   returns, the bytes, the control bytes used, MSG_CTRUNC, and the first
+   control message's length, type and, if whole, its number. */
+static void uiq_receive(const char *label, int fd, size_t len, size_t room, int flags) {
+    char data[16] = {0};
+    unsigned char control[64];
+    memset(control, 0xaa, sizeof control);
+    struct iovec iov = {data, len};
+    struct msghdr m = {.msg_iov = &iov, .msg_iovlen = 1, .msg_control = room ? control : NULL,
+                       .msg_controllen = room};
+    long r = pi_e(recvmsg(fd, &m, flags | MSG_DONTWAIT));
+    struct cmsghdr c;
+    memcpy(&c, control, sizeof c);
+    int number = -1;
+    if (room && m.msg_controllen >= CMSG_LEN(sizeof number)) memcpy(&number, control + CMSG_LEN(0), sizeof number);
+    printf("%s: r=%ld data=%.*s used=%zu ctrunc=%d", label, r, r > 0 ? (int)r : 0, data,
+           (size_t)m.msg_controllen, !!(m.msg_flags & MSG_CTRUNC));
+    if (room && m.msg_controllen >= sizeof c)
+        printf(" len=%zu type=%d inq=%d", (size_t)c.cmsg_len, c.cmsg_type, number);
+    printf("\n");
+}
+/* unix-inq: SO_INQ, which Linux takes on an AF_UNIX stream alone, as an
+   int of exactly 4 bytes, 0 or 1, and does not give back. On, a stream's
+   recvmsg that reads or finds the end ends its control messages with
+   SCM_INQ, the bytes left to read, out-of-band byte included; a read of
+   that byte tells nothing. */
+static int unix_inq_case(void) {
+    int pair[2], dgram = socket(AF_UNIX, SOCK_DGRAM, 0), seq = socket(AF_UNIX, SOCK_SEQPACKET, 0);
+    if (socketpair(AF_UNIX, SOCK_STREAM, 0, pair) || dgram < 0 || seq < 0) return 190;
+    long other[2] = {uiq_set(dgram, 1, 4), 0};
+    other[1] = uiq_set(seq, 1, 4);
+    printf("dgram=%ld seqpacket=%ld\n", other[0], other[1]);
+    long r[5] = {uiq_set(pair[1], 2, 4), 0, 0, 0, 0};
+    r[1] = uiq_set(pair[1], 1, 3);
+    r[2] = uiq_set(pair[1], 1, 8);
+    r[3] = uiq_set(pair[1], 1, 4);
+    int value = -7;
+    socklen_t vlen = sizeof value;
+    r[4] = pi_e(getsockopt(pair[1], SOL_SOCKET, SO_INQ, &value, &vlen));
+    printf("two=%ld short=%ld long=%ld on=%ld get=%ld,%d\n", r[0], r[1], r[2], r[3], r[4], value);
+    if (write(pair[0], "abcde", 5) != 5) return 191;
+    uiq_receive("two", pair[1], 2, 64, 0);
+    uiq_receive("peek", pair[1], 1, 64, MSG_PEEK);
+    uiq_receive("no-room", pair[1], 1, 0, 0);
+    uiq_receive("header-room", pair[1], 1, sizeof(struct cmsghdr), 0);
+    uiq_receive("rest", pair[1], 8, 64, 0);
+    uiq_receive("empty", pair[1], 8, 64, 0);
+    if (send(pair[0], "xy", 2, MSG_OOB) != 2) return 192;
+    uiq_receive("before-mark", pair[1], 8, 64, 0);
+    uiq_receive("oob", pair[1], 8, 64, MSG_OOB);
+    shutdown(pair[0], SHUT_WR);
+    uiq_receive("end", pair[1], 8, 64, 0);
+    printf("off=%ld\n", uiq_set(pair[1], 0, 4));
+    uiq_receive("end-off", pair[1], 8, 64, 0);
+    int open[] = {pair[0], pair[1], dgram, seq};
+    for (int i = 0; i < 4; i++) close(open[i]);
+    fflush(stdout);
+    return 0;
+}
+/* unix-inq-master: Linux master looks at SO_INQ's length on every AF_UNIX
+   socket before its kind, so a datagram or packet socket refuses 8 bytes
+   with EINVAL, where 7.0 says ENOPROTOOPT (de1c489b57c1). And a socket a
+   listener accepts takes the listener's SO_INQ as it was when the client
+   connected (0359338fd8cf), where 7.0 leaves it off. */
+static int unix_inq_master_case(void) {
+    int dgram = socket(AF_UNIX, SOCK_DGRAM, 0), seq = socket(AF_UNIX, SOCK_SEQPACKET, 0);
+    if (dgram < 0 || seq < 0) return 190;
+    long r[2] = {uiq_set(dgram, 1, 8), 0};
+    r[1] = uiq_set(seq, 1, 8);
+    printf("dgram=%ld seqpacket=%ld\n", r[0], r[1]);
+    /* A listener's SO_INQ, set before one client connects and cleared
+       before another. */
+    struct sockaddr_un addr = {.sun_family = AF_UNIX};
+    snprintf(addr.sun_path + 1, sizeof addr.sun_path - 1, "uiq-%d", getpid());
+    socklen_t alen = offsetof(struct sockaddr_un, sun_path) + 1 + strlen(addr.sun_path + 1);
+    int listener = socket(AF_UNIX, SOCK_STREAM, 0), first = socket(AF_UNIX, SOCK_STREAM, 0),
+        second = socket(AF_UNIX, SOCK_STREAM, 0);
+    if (listener < 0 || first < 0 || second < 0 || bind(listener, (struct sockaddr *)&addr, alen) ||
+        listen(listener, 2) || uiq_set(listener, 1, 4) ||
+        connect(first, (struct sockaddr *)&addr, alen) || uiq_set(listener, 0, 4) ||
+        connect(second, (struct sockaddr *)&addr, alen))
+        return 191;
+    int accepted[2] = {accept(listener, NULL, NULL), -1};
+    accepted[1] = accept(listener, NULL, NULL);
+    if (accepted[0] < 0 || accepted[1] < 0 || write(first, "pq", 2) != 2 || write(second, "pq", 2) != 2)
+        return 192;
+    uiq_receive("accepted-on", accepted[0], 1, 64, 0);
+    uiq_receive("accepted-off", accepted[1], 1, 64, 0);
+    int open[] = {dgram, seq, listener, first, second, accepted[0], accepted[1]};
+    for (int i = 0; i < 7; i++) close(open[i]);
+    fflush(stdout);
+    return 0;
+}
+
 #ifndef SO_RIGHTS_NOTRUNC
 #define SO_RIGHTS_NOTRUNC 85
 #endif
@@ -51635,6 +51738,8 @@ int main(int argc, char **argv) {
     if (!strcmp(mode, "unix-thread-pidfds")) return unix_thread_pidfds_case();
     if (!strcmp(mode, "pid-namespace-kept")) return pid_namespace_kept_case();
     if (!strcmp(mode, "unix-pid-namespace")) return unix_pid_namespace_case();
+    if (!strcmp(mode, "unix-inq")) return unix_inq_case();
+    if (!strcmp(mode, "unix-inq-master")) return unix_inq_master_case();
     if (!strcmp(mode, "unix-rights-notrunc")) return unix_rights_notrunc_case();
     if (!strcmp(mode, "unix-peercred")) {
         /* SO_PEERCRED and SO_PEERPIDFD of AF_UNIX sockets from socket()

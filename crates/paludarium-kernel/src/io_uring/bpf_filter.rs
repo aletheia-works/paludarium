@@ -3,8 +3,9 @@
 //! programs, checked as seccomp's are, that a request of their operation
 //! runs once it is prepared. Each sees a `struct io_uring_bpf_ctx`: the
 //! request's `user_data`, operation and flags, for an open or a socket
-//! what it opens, and for a connection where it goes. The request goes on only if every program of its
-//! operation gives something other than 0; else it fails with `EACCES`.
+//! what it opens, and for a connection where it goes. The request goes on
+//! only if every program of its operation gives something other than 0;
+//! else it fails with `EACCES`.
 
 use std::sync::Arc;
 

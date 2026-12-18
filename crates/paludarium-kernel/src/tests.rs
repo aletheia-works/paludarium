@@ -2398,6 +2398,49 @@ fn shmem_file_pages_are_charged_as_they_are_taken() {
     assert_eq!(f.ret(3, &[memfd]), 0);
     assert_eq!(room(&mut f), before);
 }
+/// An `O_PATH | O_NOFOLLOW` descriptor of a symbolic link shows the link's
+/// own status as it is now, as Linux's `fstat` reads the link's inode: a
+/// time or an owner set on the link since the open.
+#[test]
+fn a_link_s_own_descriptor_shows_its_status_now() {
+    let mut f = fixture();
+    let times = DATA + 0x300;
+    f.mem.write(GuestAddr(DATA), b"/file\0").unwrap();
+    f.mem.write(GuestAddr(DATA + 0x10), b"/link\0").unwrap();
+    let file = f.ret(2, &[DATA, 66, 0o600]);
+    assert_eq!(f.ret(3, &[file]), 0);
+    assert_eq!(f.ret(88, &[DATA, DATA + 0x10]), 0);
+    let link = f.ret(2, &[DATA + 0x10, 0o10000000 | 0o400000, 0]);
+    let fstat = |f: &mut Fixture| {
+        assert_eq!(f.ret(5, &[link, DATA + 0x400]), 0);
+        let mut st = [0u8; 144];
+        f.mem.read(GuestAddr(DATA + 0x400), &mut st).unwrap();
+        (
+            u32::from_le_bytes(st[24..28].try_into().unwrap()),
+            u32::from_le_bytes(st[28..32].try_into().unwrap()),
+            i64::from_le_bytes(st[88..96].try_into().unwrap()),
+        )
+    };
+    assert_eq!(fstat(&mut f).0 & 0o170000, 0o120000);
+    // Through the descriptor's link, which leads to the link itself.
+    let mut b = Vec::new();
+    for v in [0u64, 0, 6, 0] {
+        b.extend_from_slice(&v.to_le_bytes());
+    }
+    f.mem.write(GuestAddr(times), &b).unwrap();
+    f.mem
+        .write(
+            GuestAddr(DATA + 0x20),
+            format!("/proc/self/fd/{link}\0").as_bytes(),
+        )
+        .unwrap();
+    assert_eq!(f.ret(280, &[(-100i64) as u64, DATA + 0x20, times, 0]), 0);
+    assert_eq!(fstat(&mut f).2, 6);
+    assert_eq!(stat_mode_and_mtime(&mut f, DATA + 0x10, true).1, 6);
+    // lchown of its name.
+    assert_eq!(f.ret(94, &[DATA + 0x10, 1234, 1235]), 0);
+    assert_eq!(fstat(&mut f).1, 1234);
+}
 #[test]
 fn proc_fd_links_open_again_or_refuse() {
     let mut f = fixture();

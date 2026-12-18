@@ -1093,6 +1093,9 @@ impl FileHandle for UnixSocket {
     fn set_owner(&self, uid: Option<u32>, gid: Option<u32>) -> Result<(), Errno> {
         self.end.set_owner(uid, gid)
     }
+    fn set_times(&self, atime: Option<i128>, mtime: Option<i128>) -> Result<(), Errno> {
+        self.end.set_times(atime, mtime)
+    }
     fn truncate(&self, _: u64) -> Result<(), Errno> {
         Err(Errno::EINVAL)
     }

@@ -2413,8 +2413,10 @@ pub enum Backing<'a> {
     /// Its own zero-filled pages.
     None,
     /// Zero-filled pages that `fork` shares (`MAP_SHARED | MAP_ANONYMOUS`),
-    /// as [`AddressSpace::mark_shared`] makes them.
-    SharedAnonymous,
+    /// as [`AddressSpace::mark_shared`] makes them; the writes are those
+    /// of the file mapped, `/dev/zero` open only for reading making them
+    /// [`SharedWrites::ReadOnly`].
+    SharedAnonymous(SharedWrites),
     /// `pages` from key `offset` on ([`AddressSpace::share_pages`]).
     Shared {
         pages: &'a SharedPages,
@@ -2927,6 +2929,11 @@ pub trait PageSource: Send + Sync {
     fn allocate(&self, offset: u64, len: u64) -> Result<(), Errno> {
         let _ = (offset, len);
         Ok(())
+    }
+    /// Gives back what [`Self::allocate`] took for a `userfaultfd` fill
+    /// that then failed (`shmem_mfill_filemap_remove`).
+    fn release(&self, offset: u64, len: u64) {
+        let _ = (offset, len);
     }
     /// Whether the file holds the page at `offset`, written or allocated,
     /// as shmem's page cache has a folio there (`filemap_get_entry`);
@@ -3921,13 +3928,16 @@ impl AddressSpaceData {
             mapping.account = false;
         }
     }
-    /// Marks a newly created mapping as Linux MAP_SHARED, independently of VM sharing.
+    /// Marks a newly created mapping as Linux MAP_SHARED, independently of VM sharing,
+    /// with `writes` (`VM_SHARED` and `VM_MAYWRITE`, which `do_mmap` clears
+    /// for a file open only for reading).
     /// Its file charges `charge`'s pages to its charges while it lives.
     fn mark_shared(
         &mut self,
         addr: GuestAddr,
         len: u64,
         charge: Option<(ShmemCharges, u64)>,
+        writes: SharedWrites,
     ) -> Result<(), Errno> {
         let end = checked_range(addr, len)?;
         if !self
@@ -3967,8 +3977,8 @@ impl AddressSpaceData {
                 end,
                 shift: 0u64.wrapping_sub(addr.0),
                 pages,
-                may_write: true,
-                vm_shared: true,
+                may_write: writes == SharedWrites::Allowed,
+                vm_shared: writes != SharedWrites::ReadOnly,
             },
         );
         self.unaccount(addr.0, end);
@@ -8196,8 +8206,12 @@ impl AddressSpaceData {
     /// A page of a shmem file's mapping past the file's end is `EFAULT`
     /// (`mfill_file_over_size`), ahead of `EEXIST`; a shared mapping's is
     /// looked for first ([`Self::userfault_fill_past_end`]). A shared one that the
-    /// file's page cache has is `EEXIST` (`shmem_add_to_page_cache`), and
-    /// the new page is the file's, written back to it; a private one gets
+    /// file's page cache has is `EEXIST` (`shmem_add_to_page_cache`); then
+    /// the page is charged to the file's mount, `ENOMEM` when that is full,
+    /// before the entry is looked at, a guard's included, as Linux master's
+    /// `__mfill_atomic_pte` adds the page to the file before
+    /// `mfill_atomic_install_pte` (7.0 charged before the page cache too).
+    /// The new page is the file's, written back to it; a private one gets
     /// a page of its own, as Linux fills a hole of a `MAP_PRIVATE` shmem
     /// mapping with anonymous memory, whatever the file has there.
     pub fn userfault_fill(
@@ -8223,29 +8237,10 @@ impl AddressSpaceData {
         let poisoned = self.poisoned(page);
         let marked = self.uffd_markers.contains(page);
         let zero_page = bytes.is_none() && !file && shared.is_none();
-        if lookup(&directory, page).is_some()
-            || self.guarded(page)
-            || (poisoned && zero_page)
-            || (marked && zero_page)
-            || shared.is_some_and(|shared| shared.pages.has(page.wrapping_add(shared.shift)))
-            || (file && shared.is_some() && self.shmem_holds(page))
-        {
-            return Err(Errno::EEXIST);
-        }
-        // A shmem file's page is charged to its mount first, `ENOMEM` when
-        // that is full (`shmem_mfill_atomic_pte`).
-        if file
-            && let Some(shared) = shared
-            && let Some(source) = &shared.pages.source
-            && source.shmem()
-            && source
-                .allocate(page.wrapping_add(shared.shift), PAGE_SIZE)
-                .is_err()
-        {
-            return Err(Errno::ENOMEM);
-        }
         // A file's page needs its bytes, zeros too: one without would be
-        // read from the file.
+        // read from the file. They come first, as `__mfill_atomic_pte`
+        // allocates the folio before it adds the page to the file, so that
+        // nothing is charged to the mount for a page that cannot be had.
         let contents = match bytes {
             Some(bytes) => Some(
                 FrameBytes::new(self.meter.as_ref(), || page_words(bytes)).ok_or(Errno::ENOMEM)?,
@@ -8255,6 +8250,37 @@ impl AddressSpaceData {
             ),
             None => None,
         };
+        if shared.is_some_and(|shared| shared.pages.has(page.wrapping_add(shared.shift)))
+            || (file && shared.is_some() && self.shmem_holds(page))
+        {
+            return Err(Errno::EEXIST);
+        }
+        // A shmem file's page is charged to its mount next, `ENOMEM` when
+        // that is full (`shmem_mfill_filemap_add`).
+        let charged = match shared {
+            Some(shared) if file => shared
+                .pages
+                .source
+                .as_ref()
+                .filter(|source| source.shmem())
+                .map(|source| (source, page.wrapping_add(shared.shift))),
+            _ => None,
+        };
+        if let Some((source, offset)) = charged
+            && source.allocate(offset, PAGE_SIZE).is_err()
+        {
+            return Err(Errno::ENOMEM);
+        }
+        if lookup(&directory, page).is_some()
+            || self.guarded(page)
+            || (poisoned && zero_page)
+            || (marked && zero_page)
+        {
+            if let Some((source, offset)) = charged {
+                source.release(offset, PAGE_SIZE);
+            }
+            return Err(Errno::EEXIST);
+        }
         let mut entry = self.page(page, prot);
         if file && shared.is_none() {
             entry = Page {
@@ -9263,10 +9289,10 @@ impl AddressSpaceData {
                 denied = Some(Errno::EACCES);
                 break;
             }
-            // A shared file mapping may become writable only when its file
-            // was open for writing.
+            // A shared mapping of a file, /dev/zero's included, may become
+            // writable only when its file was open for writing
+            // (`VM_MAYWRITE`).
             if prot.contains(Prot::WRITE)
-                && m.kind == MappingKind::File
                 && self
                     .shared_at(m.start.0)
                     .is_some_and(|shared| !shared.may_write)
@@ -10579,7 +10605,8 @@ impl AddressSpace {
     }
     /// Marks a newly created mapping as Linux MAP_SHARED, independently of VM sharing.
     pub fn mark_shared(&self, addr: GuestAddr, len: u64) -> Result<(), Errno> {
-        self.locked().mark_shared(addr, len, None)
+        self.locked()
+            .mark_shared(addr, len, None, SharedWrites::Allowed)
     }
     /// Makes the newly created mapping `[addr, addr+len)` show `pages` from
     /// key `offset` on, a file's page cache from that file offset, as a
@@ -10727,7 +10754,7 @@ impl AddressSpace {
         };
         let attached = match backing {
             Backing::None => Ok(()),
-            Backing::SharedAnonymous => data.mark_shared(at, len, shmem),
+            Backing::SharedAnonymous(writes) => data.mark_shared(at, len, shmem, writes),
             Backing::Shared {
                 pages,
                 offset,
@@ -12562,7 +12589,7 @@ mod tests {
                 3 * PAGE_SIZE - 1,
                 Prot::READ_WRITE,
                 MappingKind::Anonymous,
-                Backing::SharedAnonymous,
+                Backing::SharedAnonymous(SharedWrites::Allowed),
                 charge(room),
             )
         };

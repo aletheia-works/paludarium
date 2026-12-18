@@ -102,15 +102,16 @@ impl SocketXattrs {
         Ok(())
     }
 }
-/// What `fchmod` and `fchown` change on the inode of a pipe or a socket, as
-/// Linux's `simple_setattr` keeps them: the mode, whose file type stays, and
-/// the owner and group.
+/// What `fchmod`, `fchown` and `futimens` change on the inode of a pipe or
+/// a socket, as Linux's `simple_setattr` keeps them: the mode, whose file
+/// type stays, the owner and group, and the modification time.
 struct Attributes(Mutex<Owned>);
 #[derive(Clone, Copy)]
 struct Owned {
     mode: u32,
     uid: u32,
     gid: u32,
+    mtime_ns: i128,
 }
 impl Attributes {
     fn new(mode: u32) -> Self {
@@ -118,18 +119,25 @@ impl Attributes {
             mode,
             uid: 0,
             gid: 0,
+            mtime_ns: 0,
         }))
     }
     fn lock(&self) -> std::sync::MutexGuard<'_, Owned> {
         self.0.lock().unwrap_or_else(PoisonError::into_inner)
     }
     fn stat(&self, inode: u64) -> FileStat {
-        let Owned { mode, uid, gid } = *self.lock();
+        let Owned {
+            mode,
+            uid,
+            gid,
+            mtime_ns,
+        } = *self.lock();
         FileStat {
             inode,
             mode,
             uid,
             gid,
+            mtime_ns,
             links: 1,
             ..FileStat::default()
         }
@@ -145,6 +153,11 @@ impl Attributes {
         let mut a = self.lock();
         a.uid = uid.unwrap_or(a.uid);
         a.gid = gid.unwrap_or(a.gid);
+    }
+    /// The access time is not kept, as no file's is here.
+    fn set_times(&self, mtime: Option<i128>) {
+        let mut a = self.lock();
+        a.mtime_ns = mtime.unwrap_or(a.mtime_ns);
     }
 }
 #[cfg(test)]
@@ -564,6 +577,7 @@ impl PipeEnd {
             Some(node) => {
                 let attributes = Attributes::new(node.mode);
                 attributes.set_owner(Some(node.uid), Some(node.gid));
+                attributes.set_times(Some(node.mtime_ns));
                 (node.inode, Arc::new(attributes))
             }
             None => (reader.inode, Arc::new(Attributes::new(0o010600))),
@@ -1157,6 +1171,10 @@ impl FileHandle for PipeEnd {
     }
     fn set_owner(&self, uid: Option<u32>, gid: Option<u32>) -> Result<(), Errno> {
         self.attributes.set_owner(uid, gid);
+        Ok(())
+    }
+    fn set_times(&self, _: Option<i128>, mtime: Option<i128>) -> Result<(), Errno> {
+        self.attributes.set_times(mtime);
         Ok(())
     }
     fn truncate(&self, _: u64) -> Result<(), Errno> {
@@ -2804,11 +2822,12 @@ fn deliver(
     (header.control_len - room.1, cut)
 }
 /// Writes the `SCM_PIDFD` or `SCM_PIDFD_THREAD` message (`kind`) of a
-/// message whose sender's pidfd is `pidfd`, as Linux's `scm_pidfd_recv`:
-/// none for a message that carried no
-/// sender (one sent while neither end passed credentials). Only when the
-/// whole message fits is the close-on-exec pidfd installed; else nothing is,
-/// and the message is lost (`MSG_CTRUNC`). One that cannot be installed
+/// message whose sender's pidfd is `pidfd`, as Linux's `scm_pidfd_recv`.
+/// What is left of the control buffer is looked at first: with no room for
+/// the whole message, nothing is installed and the message is lost
+/// (`MSG_CTRUNC`), even for a message that carried no sender (one sent
+/// while neither end passed credentials), which otherwise has none. The
+/// close-on-exec pidfd is installed only then; one that cannot be installed
 /// carries its error, negative, in place of a number. Returns whether it was
 /// lost.
 fn put_pidfd(
@@ -2817,12 +2836,12 @@ fn put_pidfd(
     kind: u32,
     pidfd: Option<Arc<crate::processes::PidFd>>,
 ) -> bool {
-    let Some(pidfd) = pidfd else {
-        return false;
-    };
     if room.1 < (CMSG_HEADER + 4) as u64 {
         return true;
     }
+    let Some(pidfd) = pidfd else {
+        return false;
+    };
     let number = match c.files.install(pidfd, true, c.group.nofile()) {
         Ok(fd) => fd as i32,
         Err(e) => -e.0,
@@ -2954,6 +2973,9 @@ const SO_PEERCRED: u32 = 17;
 const SO_PASSPIDFD: u32 = 76;
 const SO_PEERPIDFD: u32 = 77;
 const SO_PASSRIGHTS: u32 = 83;
+/// An AF_UNIX option of Linux master (fd8756fa1487) that receives a
+/// descriptor refused by a security module as its error, not cut off.
+const SO_RIGHTS_NOTRUNC: u32 = 85;
 const SO_PASSPIDFD_THREAD: u32 = 86;
 const SO_PEERPIDFD_THREAD: u32 = 87;
 /// The control message of a pidfd of a message's sender.
@@ -3196,15 +3218,20 @@ pub(crate) fn buffer_size(value: i32, forced: bool, least: i32) -> i32 {
 /// `SO_PEERPIDFD_THREAD`), is ENOPROTOOPT. `SO_PASSCRED` makes messages
 /// carry credentials ([`Ucred`]), `SO_PASSPIDFD` them and a pidfd of their
 /// sender ([`put_pidfd`]), `SO_PASSPIDFD_THREAD` them and a pidfd of the
-/// thread that sent them (Linux master since be3a5e06b9a1), `SO_PASSSEC` their sender's security context, which
-/// there is none of ([`deliver`]), `SO_PASSRIGHTS` 0 refuses descriptors
+/// thread that sent them (Linux master since be3a5e06b9a1), `SO_PASSSEC`
+/// their sender's security context, which there is none of ([`deliver`]),
+/// `SO_PASSRIGHTS` 0 refuses descriptors
 /// (`EPERM` for a send that passes some), `SO_TIMESTAMP` and its kin, and
 /// `SO_TIMESTAMPING`, timestamps ([`Timestamps`]), `SO_RCVLOWAT` sets what a
 /// stream read waits for ([`receive_with`]; 0 is 1, and a negative value
 /// `INT_MAX`), and `SO_PEEK_OFF` where a peek starts (any value, a negative
 /// one for none). `SO_RCVTIMEO` and `SO_SNDTIMEO` take a
-/// `timeval` ([`Timeout`]). Capabilities are not checked here, so the options
-/// that need `CAP_NET_ADMIN` are set as for root.
+/// `timeval` ([`Timeout`]). `SO_RIGHTS_NOTRUNC`, of Linux master, takes
+/// only an `int` of exactly 4 bytes, 0 or 1 (EINVAL otherwise, the length
+/// looked at before the value is read); it changes nothing here, where no
+/// security module refuses a descriptor, so it is not kept. Capabilities are
+/// not checked here, so the options that need `CAP_NET_ADMIN` are set as for
+/// root.
 fn set_option(c: &mut Context<'_>, a: [u64; 6]) -> Result<u64, Errno> {
     let file = socket(c, a[0])?;
     set_option_on(c, a, &file)
@@ -3221,7 +3248,7 @@ fn set_option_on(
     }
     let name = a[2] as u32;
     let len = a[4] as u32 as i32;
-    if len < 4 {
+    if len < 4 || name == SO_RIGHTS_NOTRUNC && len != 4 {
         return Err(Errno::EINVAL);
     }
     let value = i32::from_le_bytes(
@@ -3230,6 +3257,13 @@ fn set_option_on(
             .map_err(|_| Errno::EFAULT)?,
     );
     let on = value != 0;
+    if name == SO_RIGHTS_NOTRUNC {
+        return if matches!(value, 0 | 1) {
+            Ok(0)
+        } else {
+            Err(Errno::EINVAL)
+        };
+    }
     if let Some(result) = set_filter(c, socket, name, a[3], len, value) {
         return result;
     }
@@ -3624,6 +3658,21 @@ pub(crate) fn with_option_length<T>(len: i32, f: impl FnOnce() -> T) -> (T, i32)
     let left = OPTION_LENGTH.get().unwrap_or(len);
     drop(restore);
     (out, left)
+}
+/// `SO_PEERCRED` of a socket that records no peer, as all but AF_UNIX:
+/// process 0 and IDs of -1 (`cred_to_ucred` with none), cut to the room
+/// asked for.
+pub(crate) const NO_PEER_CREDENTIALS: [u8; 12] =
+    [0, 0, 0, 0, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff];
+/// `ENODATA`: `SO_PEERGROUPS` and `SO_PEERPIDFD` of a socket that records
+/// no peer.
+pub(crate) const ENODATA: Errno = Errno(61);
+/// `SO_PEERPIDFD` of a socket that records no peer process, as all but
+/// AF_UNIX: `EINVAL` for `room` too short for a pidfd's number (Linux
+/// master since fa827805a629; 7.0 looked for the peer first), else
+/// `ENODATA`.
+pub(crate) fn no_peer_pidfd(room: usize) -> Errno {
+    if room < 4 { Errno::EINVAL } else { ENODATA }
 }
 /// `getsockopt`'s `*len` at `at` (EFAULT), or the length
 /// [`with_option_length`] keeps.
@@ -5887,6 +5936,10 @@ impl FileHandle for SocketPairEnd {
     }
     fn set_owner(&self, uid: Option<u32>, gid: Option<u32>) -> Result<(), Errno> {
         self.attributes.set_owner(uid, gid);
+        Ok(())
+    }
+    fn set_times(&self, _: Option<i128>, mtime: Option<i128>) -> Result<(), Errno> {
+        self.attributes.set_times(mtime);
         Ok(())
     }
     fn truncate(&self, _: u64) -> Result<(), Errno> {

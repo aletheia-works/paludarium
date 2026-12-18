@@ -391,6 +391,10 @@ master の動作を確かめており、本物のカーネルとは比べてい�
   `EBUSY` になり、書き込みを封じた memfd の共有マッピングは書き込めるようにできません
   （`EACCES`）。実行できる memfd への `F_SEAL_EXEC` も書き込みを封じるので、そのときは
   Linux 7.1 以降と同じく `EBUSY` になります（それより前のカーネルはシールを加えます）。
+  memfd は tmpfs のファイルとして、時刻を実時間の時計から取り、`user.*`・`trusted.*`・
+  `security.*` の拡張属性を持ちます。カーネル自身のマウントには上限がないので、その容量にも上限はありません。
+  `/proc/self/fd` のリンクを通した `truncate` や属性の呼び出しは、その memfd 自身に
+  届きます。
 
 - `memfd_secret` は、Linux の secretmem と同じファイルを作ります。中身のない通常の
   ファイルで、モードは 0600、リンクは 1 つ、読み書き用に開いていて、`/proc/self/fd` と
@@ -966,7 +970,9 @@ master の動作を確かめており、本物のカーネルとは比べてい�
   作るのは、そのメッセージ全体が制御のバッファに入るときだけです。入らないときは
   メッセージを失い（`MSG_CTRUNC`）、ディスクリプタも作りません。どちらの端も資格情報を
   渡していないときに送ったメッセージは、待ち受けが受け付ける前に送ったものを除いて、
-  何も運びません。`SO_PEERCRED` と `SO_PEERPIDFD` は、Linux が記録するのと同じく
+  何も運びません。それでも、Linux が先に残りの大きさを見るのと同じく、`SCM_PIDFD` の
+  メッセージが入らない大きさで読むと `MSG_CTRUNC` になります。
+  `SO_PEERCRED` と `SO_PEERPIDFD` は、Linux が記録するのと同じく
   相手のプロセスを示し、`SO_PEERCRED` は
   そのときの実効 ID も示します。ペアでは、
   両方の端で組を作ったプロセスです。`socket()` で作ったソケットでは、待ち受けるか接続する
@@ -1006,6 +1012,13 @@ master の動作を確かめており、本物のカーネルとは比べてい�
   `EPERM` になります。シャットダウンの `EPIPE` よりあと、キューが満杯の `EAGAIN`
   より先です。ストリームで 0 バイトを送るときは何も渡さないので、0 を返します。
   すでに待っているディスクリプタは読めます。
+
+- どの AF_UNIX のソケットも、Linux master と同じく `SO_RIGHTS_NOTRUNC` を
+  ちょうど 4 バイトの `int` の 0 か 1 で受け付けます。ほかの長さは値を読む前に
+  `EINVAL`、ほかの値も `EINVAL` で、読み出しはできません（`ENOPROTOOPT`）。Linux では、
+  セキュリティモジュールが断ったディスクリプタの場所に受け手がそのエラーを受け取り、
+  ディスクリプタがそこで切られなくなります。ここではディスクリプタを断るものがないので、
+  どのメッセージも変わらず、値も持ちません。
 
 - 待ち受けが受け付けたソケットは、クライアントが接続したときの待ち受けの
   `SO_PASSCRED`、`SO_PASSPIDFD`、`SO_PASSPIDFD_THREAD`、`SO_PASSSEC`、
@@ -2413,8 +2426,10 @@ master の動作を確かめており、本物のカーネルとは比べてい�
   準備ができたところで操作のフィルターを新しいものから順に動かし、1 つでも 0 を返せば `EACCES` で
   失敗します。フィルターが見るのは `struct io_uring_bpf_ctx` の 40 バイトです。要求の
   `user_data`、操作、フラグ（ドレインや操作が io-wq に渡すものには `IOSQE_ASYNC` が付きます）、
-  操作自身のデータの大きさ、そしてそのデータです。`IORING_OP_SOCKET` ならドメイン、型、
-  プロトコル、`IORING_OP_OPENAT` と `_OPENAT2` ならフラグ（`O_PATH` がなければ
+  操作自身のデータの大きさ、そしてそのデータです。`IORING_OP_SOCKET` ならドメイン、型
+  （`SOCK_CLOEXEC` と `SOCK_NONBLOCK` を除いたもの）、プロトコル、`IORING_OP_CONNECT` なら行き先
+  （アドレスにファミリーが入っていればファミリー、IPv4 と IPv6 では 16 バイトと 24 バイトから、
+  ネットワークバイト順のポートとアドレス）、`IORING_OP_OPENAT` と `_OPENAT2` ならフラグ（`O_PATH` がなければ
   `O_LARGEFILE` 付き）、モード、resolve のフラグです。`IO_URING_BPF_FILTER_DENY_REST` は、まだ
   フィルターのない操作をすべて断り、後でその操作にフィルターが足されても断り続けます。
   `struct io_uring_bpf` は、フィルターのコマンドで、予約部分がなく、ある操作で、知られた
@@ -3434,7 +3449,15 @@ master の動作を確かめており、本物のカーネルとは比べてい�
     `NETLINK_GET_STRICT_CHK` を設定できます。Linux の `netlink_setsockopt` と同じく、
     `int` より短い値は 0 です。`NETLINK_PKTINFO` を付けると、`recvmsg` はデータグラムの
     グループ（ソケット自身のポートに来たものは 0）を `SOL_NETLINK` の `NETLINK_PKTINFO`
-    制御メッセージで返し、入らなければ `MSG_CTRUNC` を立てます。`NETLINK_BROADCAST_ERROR`
+    制御メッセージで返し、入らなければ `MSG_CTRUNC` を立てます。Linux の `sk_may_scm_recv` が
+    netlink に認めるので、`SO_PASSCRED` と `SO_PASSSEC`（`int`。短ければ `EINVAL`）も
+    設定できます。前者を付けると、`recvmsg` は送り手の資格情報を `SCM_CREDENTIALS` 制御
+    メッセージで返します。カーネルからのメッセージではすべて 0 です。ほかのソケットからのものでは、
+    送り手の PID 名前空間での送ったときのプロセス ID と、実ユーザー ID と実グループ ID を、
+    受け手のユーザー名前空間での値で返します。データグラムにはセキュリティ ID がないので、後者で
+    `SCM_SECURITY` が付くことはありません。どちらかを付けて制御バッファーなしで `recvmsg` すると、
+    `MSG_CTRUNC` を立てます。ソケットに相手はいないので、`SO_PEERCRED` はプロセス 0 と ID -1 で、
+    `SO_PEERGROUPS` と `SO_PEERPIDFD` は `ENODATA` です。`NETLINK_BROADCAST_ERROR`
     は覚えるだけです。ここでは届かなかった通知を誰かに伝えることがないからです。
     受信バッファーがいっぱいのときにカーネルから来た
     メッセージは捨て、次の受信で `ENOBUFS` を返します。そのあとソケットは、Linux の
@@ -4383,7 +4406,10 @@ master の動作を確かめており、本物のカーネルとは比べてい�
     入ってきたインターフェースを示しますが、それは 0（なし）です。
   - **そのほか:** `getsockname`、`getpeername`、`listen`、`accept`、`shutdown`、`socketpair` は
     `EOPNOTSUPP` です。`SOL_SOCKET` と `SOL_MCTP` 以外のレベルの `setsockopt` と
-    `getsockopt` は `EINVAL` です。
+    `getsockopt` は `EINVAL` です。Linux が AF_UNIX でしか受けない `SO_PASSCRED`、`SO_PASSSEC`、
+    `SO_PASSPIDFD`、`SO_PASSRIGHTS` は、設定も取得も `EOPNOTSUPP` です。ソケットに相手の
+    プロセスがないので、`SO_PEERPIDFD` と `SO_PEERGROUPS` は `ENODATA` で、`SO_PEERCRED` はプロセス 0 と
+    ID -1 です。
 
 - マシンの NUMA ノードは、ノード 0 の 1 つだけです。`set_mempolicy` と `mbind` は、
   Linux 6.9 のすべてのモードとそのフラグを受け付け、ノードのマスクを Linux と同じように
@@ -4600,6 +4626,10 @@ master の動作を確かめており、本物のカーネルとは比べてい�
   受け取ります。シンボリックリンクのモードは変えられないので、`AT_SYMLINK_NOFOLLOW` で
   シンボリックリンクを指すと `EOPNOTSUPP` です。glibc の `lchmod` は最初にこれを呼びます。`stat` が返すのは更新時刻だけで、アクセスと変更の時刻は
   0 です。マウントしたディレクトリのファイルでは、渡した両方の時刻がホストに残ります。
+  パイプとソケットは、Linux の `simple_setattr` と同じく、`futimens` や記述子のリンクを通した
+  `utimensat` が与えた更新時刻を保ちます。ソケットの更新時刻は、`sock_alloc` が設定しないので、
+  それまで 0 です。FIFO の記述子はそのファイルの時刻を設定し、FIFO のファイルに設定した時刻は
+  開いている記述子にも見えます。
   umask は、Linux で `CLONE_FS` が共有するのと同じく、スレッドの間で共有します。
   `fsync` と `fdatasync` はファイルとディレクトリでは成功し、パイプ・ソケット・端末では
   `EINVAL` を返します。`fadvise64` はヒントとして受け付けます（負の位置と長さは
@@ -5907,7 +5937,10 @@ master の動作を確かめており、本物のカーネルとは比べてい�
   root が開いたときと同じく、そのプロセスの別の記述として開きます（pidfs は
   自分の `open` を持ちません）。
   アクセスは開いたときのもので、`O_NONBLOCK` も自分で持ち、プロセスが回収された後でも
-  開けます。Linux は先に inode のモード（root の 0600、pidfd は 0700）を確かめるので、
+  開けます。`O_PATH` で開くとパスだけのディスクリプタになり、pidfd を取る呼び出し
+  （`pidfd_send_signal`、`waitid` の `P_PIDFD`、`pidfd_getfd`、`process_madvise`、
+  `process_mrelease`、`setns`、`ioctl`）はそれを `EBADF` で断り、その fdinfo は
+  プロセスを示しません。Linux は先に inode のモード（root の 0600、pidfd は 0700）を確かめるので、
   ほかのユーザーは `EACCES` になりますが、paludarium は root と同じように開きます。
   Linux 以外のホストからマウントしたディレクトリの消されたファイルは、Linux なら
   開けますが、ここでは `ENXIO` です。
@@ -7384,8 +7417,22 @@ master の動作を確かめており、本物のカーネルとは比べてい�
 - `clone3` は、`struct clone_args` を Linux と同じように確かめ（後ろに足された部分が
   0 でない長い構造体には `E2BIG`）、それが表す `clone` として動きます。
   `CLONE_CLEAR_SIGHAND` は、`execve` と同じように子のシグナルの処理の設定を戻します。`set_tid` は上の PID
-  名前空間で書いたとおりで、`CLONE_INTO_CGROUP` は `EINVAL` を返します。`clone` そのものは、Linux と同じく flags の
-  下位 32 ビットだけを読むので、`CLONE_CLEAR_SIGHAND` は `clone3` でしか使えません。
+  名前空間で書いたとおりで、`CLONE_INTO_CGROUP` は `EINVAL` を返します。Linux master と同じく、
+  `CLONE_AUTOREAP` で作った子は、そのときの親が誰であっても終わったときに刈り取られ、
+  シグナルを送りません（その子を待つ wait は `ECHILD` で終わります）。終了シグナルと
+  `CLONE_PARENT` は付けられず、その子自身も `CLONE_PARENT` を使えません（`EINVAL`）。
+  `CLONE_NNP` は子に `no_new_privs` を付けます。どちらも `CLONE_THREAD` とは使えません
+  （`EINVAL`）。`CLONE_PIDFD` は、子の close-on-exec の pidfd（`CLONE_THREAD` では
+  そのスレッド自身のもの）を、子が写した表ではなく呼んだ側の表に入れ、その番号を書きます。
+  `clone` は `CLONE_PARENT_SETTID` が ID を書く場所に書くので、この二つは一緒に使えません。
+  `clone3` は専用の場所に書き、そこが `CLONE_PARENT_SETTID` の場所と同じではいけません。
+  `CLONE_DETACHED` とも使えません（`EINVAL`）。番号を書けないときは子を作りません
+  （`EFAULT`）。Linux master の `CLONE_PIDFD_AUTOKILL` は、`CLONE_PIDFD` と
+  `CLONE_AUTOREAP` が要り、`CLONE_THREAD` とは使えず（`EINVAL`）、`CLONE_NNP` が
+  なければ CAP_SYS_ADMIN が要ります（`EPERM`）。その pidfd は `F_GETFL` に `O_TRUNC` を
+  示し、最後の記述子が閉じると子に `SIGKILL` が届きます。`clone` そのものは、Linux と同じく
+  flags の下位 32 ビットだけを読むので、`CLONE_CLEAR_SIGHAND`、`CLONE_AUTOREAP`、
+  `CLONE_NNP`、`CLONE_PIDFD_AUTOKILL` は `clone3` でしか使えません。
 
 - `prctl` は `PR_SET_NAME`／`PR_GET_NAME`（スレッドごとの 15 バイトまでの名前。
   `execve` でプログラムのファイル名になり、新しいスレッドとプロセスに受け継がれます）、

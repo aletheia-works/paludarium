@@ -619,6 +619,10 @@ mod linux {
         bpf_prog_classic => ("bpf-prog-classic", "bpf-prog", root),
         // Its maps need CAP_BPF.
         bpf_prog_context => ("bpf-prog-context", "bpf-prog", root),
+        // Its map needs CAP_BPF. Master takes the context for a helper's memory
+        // of a BPF_PROG_TYPE_SYSCALL program (ae5ef001aa), and so lists it in
+        // the types a memory argument may have.
+        bpf_prog_context_memory => ("bpf-prog-context-memory", "bpf-prog", root, latest),
         // Its maps need CAP_BPF.
         bpf_prog_corpus => ("bpf-prog-corpus", "bpf-prog", root),
         // Its maps need CAP_BPF.
@@ -1010,6 +1014,9 @@ mod linux {
         processes_clear_refs => ("clear-refs", "process", root),
         processes_cloexec => ("cloexec", "process"),
         processes_clone3 => ("clone3", "process"),
+        // Only master has clone3's CLONE_AUTOREAP and CLONE_NNP
+        // (a2900f5aa4), which the CI runners' 7.0 refuses (EINVAL).
+        processes_clone3_latest => ("clone3-latest", "process", latest),
         processes_context_switches => ("context-switches", "process"),
         processes_contexts => ("contexts", "process"),
         // Changes IDs as root.
@@ -1560,9 +1567,13 @@ mod linux {
         processes_unix_peercred => ("unix-peercred", "process"),
         // unshare(CLONE_NEWPID) needs CAP_SYS_ADMIN.
         processes_unix_pid_namespace => ("unix-pid-namespace", "process", root),
+        processes_unix_pidfd_no_room => ("unix-pidfd-no-room", "process"),
         processes_unix_pidfd_reaped => ("unix-pidfd-reaped", "process"),
         // SCM_CREDENTIALS that names a thread needs CAP_SYS_ADMIN.
         processes_unix_pidfd_thread => ("unix-pidfd-thread", "process", root),
+        // Linux master takes SO_RIGHTS_NOTRUNC, which 7.0 refuses
+        // (ENOPROTOOPT).
+        processes_unix_rights_notrunc => ("unix-rights-notrunc", "process", latest),
         processes_unix_socketpair => ("unix-socketpair", "process"),
         // Linux master keeps the thread that wrote or made a pair: 7.0 has no
         // SO_PASSPIDFD_THREAD, SCM_PIDFD_THREAD or SO_PEERPIDFD_THREAD.

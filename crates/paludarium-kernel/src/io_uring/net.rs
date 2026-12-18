@@ -348,17 +348,49 @@ impl RegisteredBuffer {
 }
 
 /// An `IORING_OP_SOCKET`'s domain, type and protocol, for a BPF filter
-/// (`io_socket_bpf_populate`).
+/// (`io_socket_bpf_populate`): the type without `SOCK_CLOEXEC` and
+/// `SOCK_NONBLOCK`, as Linux master gives it (e66907c3ba22; 7.0 leaves
+/// them in).
 pub(super) fn socket_args(net: &Net) -> Option<[u32; 3]> {
+    /// `SOCK_TYPE_MASK`.
+    const TYPE_MASK: u32 = 0xf;
     match net.op {
         Op::Socket {
             domain,
             kind,
             protocol,
             ..
-        } => Some([domain as u32, kind, protocol]),
+        } => Some([domain as u32, kind & TYPE_MASK, protocol]),
         _ => None,
     }
+}
+
+/// An `IORING_OP_CONNECT`'s destination for a BPF filter, as Linux master
+/// gives it (`io_connect_bpf_populate`, 899bea8248ce, not in 7.0): the
+/// family, zero-extended, once the address is long enough to hold it;
+/// then for IPv4 (16 bytes) the port and address, and for IPv6 (24 bytes,
+/// `SIN6_LEN_RFC2133`, since aa5d5f8e5023) the port and the 16 bytes of the
+/// address, as they are in the address, in network order. Whatever it does
+/// not hold stays zero.
+pub(super) fn connect_args(net: &Net) -> Option<[u8; 24]> {
+    const AF_INET: u16 = 2;
+    const AF_INET6: u16 = 10;
+    let Op::Connect { raw, .. } = &net.op else {
+        return None;
+    };
+    let mut args = [0; 24];
+    let Some(family) = raw.first_chunk::<2>().map(|b| u16::from_le_bytes(*b)) else {
+        return Some(args);
+    };
+    args[..4].copy_from_slice(&u32::from(family).to_le_bytes());
+    let address = match family {
+        AF_INET if raw.len() >= 16 => 4..8,
+        AF_INET6 if raw.len() >= 24 => 8..24,
+        _ => return Some(args),
+    };
+    args[4..6].copy_from_slice(&raw[2..4]);
+    args[8..8 + address.len()].copy_from_slice(&raw[address]);
+    Some(args)
 }
 
 /// Prepares a socket request from its entry (`io_shutdown_prep`,

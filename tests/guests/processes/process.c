@@ -24492,6 +24492,94 @@ static int unix_pidfd_thread_case(void) {
     return 0;
 }
 
+#ifndef SO_RIGHTS_NOTRUNC
+#define SO_RIGHTS_NOTRUNC 85
+#endif
+/* unix-rights-notrunc: setsockopt of SO_RIGHTS_NOTRUNC on `fd` with `value`
+   of `len` bytes at `at`, or at the value when `at` is NULL. */
+static long urn_set(int fd, int value, socklen_t len, const void *at) {
+    int buf[2] = {value, 0};
+    return pi_e(setsockopt(fd, SOL_SOCKET, SO_RIGHTS_NOTRUNC, at ? at : buf, len));
+}
+/* unix-rights-notrunc: what each kind of AF_UNIX socket says to
+   SO_RIGHTS_NOTRUNC (Linux master since fd8756fa1487 and de1c489b57c1):
+   alone, one end of a pair, a listener and the socket it accepted. Every
+   one takes 0 or 1 in exactly 4 bytes, the length looked at before the
+   value is read, and none can be read. With the option on, descriptors
+   still arrive whole, as nothing refuses them. */
+static int unix_rights_notrunc_case(void) {
+    static const int kinds[] = {SOCK_STREAM, SOCK_DGRAM, SOCK_SEQPACKET};
+    static const char *names[] = {"stream", "dgram", "seqpacket"};
+    const void *bad = (const void *)8;
+    for (int k = 0; k < 3; k++) {
+        int pair[2], fds[4], n = 0;
+        if (socketpair(AF_UNIX, kinds[k], 0, pair)) return 190;
+        fds[n++] = socket(AF_UNIX, kinds[k], 0);
+        fds[n++] = pair[0];
+        int listener = -1;
+        if (kinds[k] != SOCK_DGRAM) {
+            struct sockaddr_un addr = {.sun_family = AF_UNIX};
+            snprintf(addr.sun_path + 1, sizeof addr.sun_path - 1, "urn-%d-%d", getpid(), k);
+            socklen_t alen = offsetof(struct sockaddr_un, sun_path) + 1 + strlen(addr.sun_path + 1);
+            listener = socket(AF_UNIX, kinds[k], 0);
+            int client = socket(AF_UNIX, kinds[k], 0);
+            if (listener < 0 || client < 0 || bind(listener, (struct sockaddr *)&addr, alen) ||
+                listen(listener, 1))
+                return 191;
+            urn_set(listener, 1, 4, NULL); /* ENOPROTOOPT on 7.0 */
+            if (connect(client, (struct sockaddr *)&addr, alen)) return 191;
+            int accepted = accept(listener, NULL, NULL);
+            if (accepted < 0) return 192;
+            fds[n++] = listener;
+            fds[n++] = accepted;
+            close(client);
+        }
+        for (int i = 0; i < n; i++) {
+            int value = -7;
+            socklen_t len = sizeof value;
+            long got = pi_e(getsockopt(fds[i], SOL_SOCKET, SO_RIGHTS_NOTRUNC, &value, &len));
+            long r[8] = {urn_set(fds[i], 1, 4, NULL), 0, 0, 0, 0, 0, 0, 0};
+            r[1] = urn_set(fds[i], 0, 4, NULL);
+            r[2] = urn_set(fds[i], 2, 4, NULL);
+            r[3] = urn_set(fds[i], -1, 4, NULL);
+            r[4] = urn_set(fds[i], 1, 3, NULL);
+            r[5] = urn_set(fds[i], 1, 8, NULL);
+            r[6] = urn_set(fds[i], 1, 8, bad);
+            r[7] = urn_set(fds[i], 1, 4, bad);
+            printf("%s[%d]: on=%ld off=%ld two=%ld minus=%ld short=%ld long=%ld long-bad=%ld bad=%ld get=%ld,%d\n",
+                   names[k], i, r[0], r[1], r[2], r[3], r[4], r[5], r[6], r[7], got, value);
+        }
+        /* Two descriptors to a receiver with the option on. */
+        urn_set(pair[1], 1, 4, NULL);
+        int passed[2] = {pair[0], pair[0]};
+        char data = 'r', cbuf[CMSG_SPACE(sizeof passed)] = {0};
+        struct iovec iov = {&data, 1};
+        struct msghdr m = {.msg_iov = &iov, .msg_iovlen = 1, .msg_control = cbuf,
+                           .msg_controllen = sizeof cbuf};
+        struct cmsghdr *c = CMSG_FIRSTHDR(&m);
+        c->cmsg_level = SOL_SOCKET;
+        c->cmsg_type = SCM_RIGHTS;
+        c->cmsg_len = CMSG_LEN(sizeof passed);
+        memcpy(CMSG_DATA(c), passed, sizeof passed);
+        if (sendmsg(pair[0], &m, 0) != 1) return 193;
+        memset(cbuf, 0, sizeof cbuf);
+        m.msg_controllen = sizeof cbuf;
+        long r = pi_e(recvmsg(pair[1], &m, MSG_DONTWAIT));
+        c = CMSG_FIRSTHDR(&m);
+        int count = c && c->cmsg_type == SCM_RIGHTS ? (int)((c->cmsg_len - CMSG_LEN(0)) / sizeof(int)) : 0;
+        printf("%s: recv=%ld fds=%d ctrunc=%d\n", names[k], r, count, !!(m.msg_flags & MSG_CTRUNC));
+        for (int i = 0; i < count; i++) {
+            int got;
+            memcpy(&got, CMSG_DATA(c) + i * sizeof(int), sizeof got);
+            close(got);
+        }
+        for (int i = 0; i < n; i++) close(fds[i]);
+        close(pair[1]);
+    }
+    fflush(stdout);
+    return 0;
+}
+
 #ifndef SO_PASSPIDFD_THREAD
 #define SO_PASSPIDFD_THREAD 86
 #endif
@@ -24614,6 +24702,45 @@ static int unix_thread_pidfds_case(void) {
     int open[] = {plain[0], plain[1], threads[0], threads[1], dgram[0], dgram[1],
                   told[0], told[1], gate[0], gate[1]};
     for (int i = 0; i < 10; i++) close(open[i]);
+    fflush(stdout);
+    return 0;
+}
+
+/* A socket that passes pidfds looks at the room left for SCM_PIDFD before
+   at the message's sender, as scm_pidfd_recv: messages sent while neither
+   end passed credentials carry none, yet one read with less room than an
+   SCM_PIDFD message takes is MSG_CTRUNC; one read with enough has none. A
+   message sent after carries one, cut alike. */
+static int unix_pidfd_no_room_case(void) {
+    int pair[2], on = 1;
+    if (socketpair(AF_UNIX, SOCK_DGRAM, 0, pair)) return 200;
+    if (send(pair[0], "a", 1, 0) != 1 || send(pair[0], "b", 1, 0) != 1) return 201;
+    if (setsockopt(pair[1], SOL_SOCKET, SO_PASSPIDFD, &on, sizeof on)) return 202;
+    if (send(pair[0], "c", 1, 0) != 1 || send(pair[0], "d", 1, 0) != 1) return 203;
+    const size_t rooms[] = {CMSG_LEN(sizeof(int)) - 1, CMSG_SPACE(sizeof(int)),
+                            CMSG_LEN(sizeof(int)) - 1, CMSG_SPACE(sizeof(int))};
+    for (int i = 0; i < 4; i++) {
+        char data[4] = {0};
+        union { struct cmsghdr align; char bytes[64]; } control;
+        struct iovec iov = {data, sizeof data - 1};
+        struct msghdr m = {.msg_iov = &iov, .msg_iovlen = 1, .msg_control = control.bytes,
+                           .msg_controllen = rooms[i]};
+        long got = recvmsg(pair[1], &m, MSG_DONTWAIT);
+        printf("room=%zu got=%ld data=%s flags=%#x controllen=%zu", rooms[i], got, data,
+               (unsigned)m.msg_flags, (size_t)m.msg_controllen);
+        for (struct cmsghdr *c = CMSG_FIRSTHDR(&m); c; c = CMSG_NXTHDR(&m, c)) {
+            printf(" type=%d", c->cmsg_type);
+            if (c->cmsg_type == SCM_PIDFD) {
+                int pidfd;
+                memcpy(&pidfd, CMSG_DATA(c), sizeof pidfd);
+                printf(",%s", pidfd >= 0 ? "pidfd" : "error");
+                if (pidfd >= 0) close(pidfd);
+            }
+        }
+        printf("\n");
+    }
+    close(pair[0]);
+    close(pair[1]);
     fflush(stdout);
     return 0;
 }
@@ -25334,6 +25461,25 @@ static int gn_map(const char *path, int flags, int prot) {
     close(fd);
     return r;
 }
+/* Whether smaps shows `flag` among the VmFlags of the mapping at `at`. */
+static int gn_flag(void *at, const char *flag) {
+    char start[32], line[512], want[8];
+    snprintf(start, sizeof start, "%lx-", (unsigned long)at);
+    snprintf(want, sizeof want, " %s", flag);
+    FILE *smaps = fopen("/proc/self/smaps", "r");
+    if (!smaps) return -1;
+    int in = 0, found = -1;
+    while (fgets(line, sizeof line, smaps)) {
+        if (!strncmp(line, start, strlen(start))) in = 1;
+        else if (in && !strncmp(line, "VmFlags:", 8)) {
+            line[strcspn(line, "\n")] = ' ';
+            found = strstr(line, want) && strstr(line, want)[strlen(want)] == ' ';
+            break;
+        }
+    }
+    fclose(smaps);
+    return found;
+}
 static int generated_noexec_case(void) {
     printf("proc exec=%d shared=%d read=%d\n", gn_map("/proc/self/status", MAP_PRIVATE, PROT_READ | PROT_EXEC),
            gn_map("/proc/self/status", MAP_SHARED, PROT_READ | PROT_EXEC),
@@ -25349,6 +25495,20 @@ static int generated_noexec_case(void) {
     int r = m == MAP_FAILED ? -1 : mprotect(m, 4096, PROT_READ | PROT_EXEC) ? -errno : 0;
     printf("dev mprotect agrees=%d\n", r == (dev_noexec ? -EACCES : 0));
     if (m != MAP_FAILED) munmap(m, 4096);
+    close(zero);
+    /* Shared, of /dev/zero open only for reading: do_mmap clears
+       VM_SHARED and VM_MAYWRITE, so nothing makes it writable. What it
+       shows is left out: Linux 7.0 maps anonymous memory there and master
+       shmem (d3ed3a4095), with another Rss and name in smaps. */
+    zero = open("/dev/zero", O_RDONLY);
+    m = mmap(NULL, 4096, PROT_READ, MAP_SHARED, zero, 0);
+    if (m == MAP_FAILED) return 90;
+    int sh = gn_flag(m, "sh"), mw = gn_flag(m, "mw"), ms = gn_flag(m, "ms");
+    int writable = mprotect(m, 4096, PROT_READ | PROT_WRITE) ? -errno : 0;
+    int removed = madvise(m, 4096, MADV_REMOVE) ? -errno : 0;
+    printf("dev shared read-only sh=%d mw=%d ms=%d mprotect=%d remove=%d\n", sh, mw, ms, writable,
+           removed);
+    munmap(m, 4096);
     close(zero);
     char file[] = "/tmp/paludarium-noexec-XXXXXX";
     int fd = mkstemp(file);
@@ -45130,6 +45290,28 @@ int main(int argc, char **argv) {
             printf(" %d", value);
             printf(" protocol=%ld", netns_result(getsockopt(a, SOL_SOCKET, SO_PROTOCOL, &value, &len)));
             printf(" %d\n", value);
+            /* SO_PASSCRED, SO_PASSSEC, SO_PASSPIDFD and SO_PASSRIGHTS,
+               which Linux takes only on AF_UNIX (and netlink the first
+               two): EOPNOTSUPP both ways, after the int setsockopt needs.
+               SO_PEERPIDFD finds no peer process. */
+            const int unix_only[] = {16, 34, 76, 83};
+            for (int i = 0; i < 4; i++) {
+                int one = 1;
+                long set = netns_result(setsockopt(a, SOL_SOCKET, unix_only[i], &one, sizeof one));
+                long shorter = netns_result(setsockopt(a, SOL_SOCKET, unix_only[i], &one, 2));
+                len = sizeof value;
+                long get = netns_result(getsockopt(a, SOL_SOCKET, unix_only[i], &value, &len));
+                printf("option %d=%ld %ld %ld\n", unix_only[i], set, shorter, get);
+            }
+            len = sizeof value;
+            printf("peer pidfd=%ld\n", netns_result(getsockopt(a, SOL_SOCKET, 77, &value, &len)));
+            /* SO_PEERCRED: process 0 and IDs of -1; SO_PEERGROUPS ENODATA. */
+            int peer[3] = {-7, -7, -7};
+            len = sizeof peer;
+            long cred = netns_result(getsockopt(a, SOL_SOCKET, 17, peer, &len));
+            printf("peercred=%ld %d %d %d len=%u", cred, peer[0], peer[1], peer[2], len);
+            len = sizeof peer;
+            printf(" peergroups=%ld\n", netns_result(getsockopt(a, SOL_SOCKET, 59, peer, &len)));
             printf("fionread=%ld\n", netns_result(ioctl(a, FIONREAD, &value)));
             printf("ioctl other=%ld\n", netns_result(ioctl(a, 0x89e5, &value)));
             /* Sends that go nowhere: no address, or none to reach. */
@@ -45214,6 +45396,36 @@ int main(int argc, char **argv) {
             mctp_receive(b, MSG_OOB, 100, "9 oob");
             mctp_receive(b, 0, 2, "9 short");
             mctp_receive(b, 0, 100, "9 empty");
+            {
+                /* Into 2 bytes before a page that cannot be written: the
+                   message is taken, its first bytes copied, and then EFAULT
+                   loses it, unless MSG_PEEK keeps it. To peer 50, whose
+                   owned tags no other part takes. */
+                long page = sysconf(_SC_PAGESIZE);
+                char *two = mmap(NULL, 2 * page, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+                mprotect(two + page, page, PROT_NONE);
+                char *at = two + page - 2;
+                struct mctp_name to50 = mctp_name(0, 50, 1, 8);
+                mctp_send(c, &to50, sizeof to50, 5, "fault peek");
+                long r = netns_result(recv(a, at, 5, MSG_PEEK | MSG_DONTWAIT));
+                printf("fault peek: recv=%ld '%.2s'\n", r, at);
+                memset(at, 0, 2);
+                r = netns_result(read(a, at, 5));
+                printf("fault read: read=%ld '%.2s'\n", r, at);
+                mctp_receive(a, 0, 100, "fault read left");
+                mctp_send(c, &to50, sizeof to50, 5, "fault recvmsg");
+                memset(at, 0, 2);
+                struct iovec iov = {at, 5};
+                struct msghdr m = {.msg_iov = &iov, .msg_iovlen = 1};
+                r = netns_result(recvmsg(a, &m, MSG_DONTWAIT));
+                printf("fault recvmsg: recvmsg=%ld '%.2s'\n", r, at);
+                mctp_receive(a, 0, 100, "fault recvmsg left");
+                mctp_send(c, &to50, sizeof to50, 2, "fault fits");
+                memset(at, 0, 2);
+                r = netns_result(read(a, at, 5));
+                printf("fault fits: read=%ld '%.2s'\n", r, at);
+                munmap(two, 2 * page);
+            }
             name.type = 1;
             mctp_send(c, &name, sizeof name, 7, "to 9 again");
             mctp_receive(b, MSG_TRUNC, 2, "9 truncated");
@@ -51417,11 +51629,13 @@ int main(int argc, char **argv) {
         return 0;
     }
     if (!strcmp(mode, "unix-embryo-credentials")) return unix_embryo_credentials_case();
+    if (!strcmp(mode, "unix-pidfd-no-room")) return unix_pidfd_no_room_case();
     if (!strcmp(mode, "unix-pidfd-reaped")) return unix_pidfd_reaped_case();
     if (!strcmp(mode, "unix-pidfd-thread")) return unix_pidfd_thread_case();
     if (!strcmp(mode, "unix-thread-pidfds")) return unix_thread_pidfds_case();
     if (!strcmp(mode, "pid-namespace-kept")) return pid_namespace_kept_case();
     if (!strcmp(mode, "unix-pid-namespace")) return unix_pid_namespace_case();
+    if (!strcmp(mode, "unix-rights-notrunc")) return unix_rights_notrunc_case();
     if (!strcmp(mode, "unix-peercred")) {
         /* SO_PEERCRED and SO_PEERPIDFD of AF_UNIX sockets from socket()
            (af_unix.c): none before listen or connect, the listen()er's own
@@ -53971,6 +54185,82 @@ int main(int argc, char **argv) {
         close(fd);
         return 0;
     }
+    if (!strcmp(mode, "clone3-latest")) {
+        /* Linux master's CLONE_AUTOREAP, CLONE_NNP and CLONE_PIDFD_AUTOKILL. */
+        const unsigned long long autoreap = 1ULL << 34, nnp = 1ULL << 35, autokill = 1ULL << 36;
+        result("autoreap-signal", clone3_error((struct clone3_args){autoreap, 0, 0, 0, SIGCHLD, 0, 0, 0}));
+        result("autoreap-parent", clone3_error((struct clone3_args){autoreap | CLONE_PARENT, 0, 0, 0, 0, 0, 0, 0}));
+        result("autoreap-thread", clone3_error((struct clone3_args){autoreap | 0x10900, 0, 0, 0, 0, 0, 0, 0}));
+        result("nnp-thread", clone3_error((struct clone3_args){nnp | 0x10900, 0, 0, 0, 0, 0, 0, 0}));
+        result("autokill-no-pidfd", clone3_error((struct clone3_args){autokill | autoreap, 0, 0, 0, 0, 0, 0, 0}));
+        int kill_fd = -1;
+        result("autokill-no-autoreap", clone3_error((struct clone3_args){autokill | 0x1000, (unsigned long)&kill_fd, 0, 0, 0, 0, 0, 0}));
+        /* Reaped as it exits, with no SIGCHLD: a wait blocks until then, and
+           then finds no child. Its own CLONE_PARENT is refused. */
+        sigset_t chld, pending;
+        sigemptyset(&chld);
+        sigaddset(&chld, SIGCHLD);
+        sigprocmask(SIG_BLOCK, &chld, NULL);
+        struct clone3_args args = {autoreap, 0, 0, 0, 0, 0, 0, 0};
+        fflush(stdout);
+        long pid = clone3(&args, sizeof args);
+        if (pid == 0) {
+            errno = 0;
+            long r = syscall(SYS_clone, CLONE_PARENT, 0, 0, 0, 0);
+            if (r == 0) _exit(0);
+            printf("autoreap-sibling=%d\n", r < 0 ? errno : 0);
+            fflush(stdout);
+            usleep(20000);
+            _exit(5);
+        }
+        int status = 0;
+        errno = 0;
+        long waited = waitpid(pid, &status, 0);
+        printf("autoreap-wait=%ld errno=%d\n", waited == pid ? 0 : waited, errno);
+        sigpending(&pending);
+        result("autoreap-sigchld", sigismember(&pending, SIGCHLD));
+        sigprocmask(SIG_UNBLOCK, &chld, NULL);
+        /* no_new_privs in the child alone. */
+        struct clone3_args private = {nnp, 0, 0, 0, SIGCHLD, 0, 0, 0};
+        pid = clone3(&private, sizeof private);
+        if (pid == 0) _exit(prctl(PR_GET_NO_NEW_PRIVS, 0, 0, 0, 0));
+        result("nnp-child", reaped(pid));
+        result("nnp-parent", prctl(PR_GET_NO_NEW_PRIVS, 0, 0, 0, 0));
+        /* CLONE_PIDFD_AUTOKILL: its pidfd shows O_TRUNC, and closing the last
+           descriptor of it kills the child, which waits on a pipe meanwhile. */
+        int hold[2];
+        if (pipe(hold) < 0) return 1;
+        struct clone3_args killable = {autokill | 0x1000 | autoreap | nnp, (unsigned long)&kill_fd, 0, 0, 0, 0, 0, 0};
+        fflush(stdout);
+        pid = clone3(&killable, sizeof killable);
+        if (pid == 0) {
+            char c;
+            close(hold[1]);
+            (void)!read(hold[0], &c, 1);
+            _exit(6);
+        }
+        close(hold[0]);
+        result("autokill-getfl", fcntl(kill_fd, F_GETFL));
+        struct pollfd watch = {(int)syscall(SYS_pidfd_open, pid, 0), POLLIN, 0};
+        int other = dup(kill_fd);
+        close(kill_fd);
+        result("autokill-dup-open", poll(&watch, 1, 0));
+        close(other);
+        result("autokill-closed", poll(&watch, 1, 5000));
+        close(hold[1]);
+        close(watch.fd);
+        /* Without CLONE_NNP it needs CAP_SYS_ADMIN, which nobody lacks. */
+        fflush(stdout);
+        pid = fork();
+        if (pid == 0) {
+            if (setuid(65534) < 0 && errno != EPERM) _exit(98);
+            int fd = -1;
+            long r = clone3_error((struct clone3_args){autokill | 0x1000 | autoreap, (unsigned long)&fd, 0, 0, 0, 0, 0, 0});
+            _exit(r == -EPERM ? 1 : 2);
+        }
+        result("autokill-unprivileged", reaped(pid));
+        return 0;
+    }
     if (!strcmp(mode, "clone3")) {
         signal(SIGUSR1, interrupted);
         signal(SIGUSR2, SIG_IGN);
@@ -54020,6 +54310,26 @@ int main(int argc, char **argv) {
         result("size-no-stack", clone3_error((struct clone3_args){0, 0, 0, 0, SIGCHLD, 0, 4096, 0}));
         result("stack-no-size", clone3_error((struct clone3_args){0, 0, 0, 0, SIGCHLD, 4096, 0, 0}));
         result("bad-signal", clone3_error((struct clone3_args){0, 0, 0, 0, 65, 0, 0, 0}));
+        /* CLONE_PIDFD (0x1000): a close-on-exec pidfd of the child, written at
+           clone3's own address after the child's copy of the memory; not
+           where CLONE_PARENT_SETTID writes, which clone uses for it (EINVAL),
+           and no child where it cannot be written (EFAULT). */
+        int pidfd = -1, tid = 0;
+        result("pidfd-same-address", clone3_error((struct clone3_args){0x1000 | 0x100000, (unsigned long)&pidfd, 0, (unsigned long)&pidfd, SIGCHLD, 0, 0, 0}));
+        result("pidfd-fault", clone3_error((struct clone3_args){0x1000, 1, 0, 0, SIGCHLD, 0, 0, 0}));
+        errno = 0;
+        long settid = syscall(SYS_clone, 0x1000 | 0x100000 | SIGCHLD, 0, &pidfd, 0, 0);
+        if (settid == 0) _exit(99);
+        printf("clone-pidfd-settid=%ld errno=%d\n", settid < 0 ? settid : 1000, errno);
+        struct clone3_args withfd = {0x1000 | 0x100000, (unsigned long)&pidfd, 0, (unsigned long)&tid, SIGCHLD, 0, 0, 0};
+        fflush(stdout);
+        pid = clone3(&withfd, sizeof withfd);
+        if (pid == 0) _exit(pidfd == -1 ? 7 : 8);
+        result("pidfd-tid", tid == pid);
+        result("pidfd-getfd", fcntl(pidfd, F_GETFD));
+        result("pidfd-getfl", fcntl(pidfd, F_GETFL));
+        result("pidfd-child", reaped(pid));
+        close(pidfd);
         return 0;
     }
     if (!strcmp(mode, "credentials")) {

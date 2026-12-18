@@ -1206,6 +1206,92 @@ fn the_chown_family_sets_owners_and_clears_set_id_bits() {
     f.mem.read(GuestAddr(DATA + 0x300 + 20), &mut sx).unwrap();
     assert_eq!(sx, [11, 0, 0, 0, 12, 0, 0, 0]);
 }
+/// A pipe's and a socket's modification time is what `futimens`, or
+/// `utimensat` through the descriptor's link, gives it, as
+/// `simple_setattr` keeps it on Linux's pipefs and sockfs inodes; a
+/// FIFO's descriptor sets its file's.
+#[test]
+fn futimens_sets_a_pipe_s_and_a_socket_s_modification_time() {
+    let mut f = fixture();
+    f.kernel = Kernel::new(f.host.clone()).with_network(crate::NetworkPolicy::new());
+    let times = DATA + 0x300;
+    let set = |f: &mut Fixture, seconds: u64| {
+        let mut b = Vec::new();
+        for v in [0, 0, seconds, 7] {
+            b.extend_from_slice(&u64::to_le_bytes(v));
+        }
+        f.mem.write(GuestAddr(times), &b).unwrap();
+    };
+    let mtime = |f: &mut Fixture, fd: u64| {
+        assert_eq!(f.ret(5, &[fd, DATA + 0x400]), 0, "fstat {fd}");
+        let mut b = [0; 16];
+        f.mem.read(GuestAddr(DATA + 0x400 + 88), &mut b).unwrap();
+        (
+            i64::from_le_bytes(b[..8].try_into().unwrap()),
+            i64::from_le_bytes(b[8..].try_into().unwrap()),
+        )
+    };
+    assert_eq!(f.ret(22, &[DATA + 0x500]), 0);
+    let mut ends = [0; 8];
+    f.mem.read(GuestAddr(DATA + 0x500), &mut ends).unwrap();
+    let pipe = u64::from(u32::from_le_bytes(ends[..4].try_into().unwrap()));
+    let other = u64::from(u32::from_le_bytes(ends[4..].try_into().unwrap()));
+    let unix = f.ret(41, &[1, 1, 0]);
+    let inet = f.ret(41, &[2, 2, 0]);
+    let netlink = f.ret(41, &[16, 3, 0]);
+    let mctp = f.ret(41, &[45, 2, 0]);
+    for fd in [pipe, unix, inet, netlink, mctp] {
+        // A socket starts with none (`sock_alloc`).
+        if fd != pipe {
+            assert_eq!(mtime(&mut f, fd), (0, 0), "{fd}");
+        }
+        set(&mut f, 6);
+        assert_eq!(f.ret(280, &[fd, 0, times, 0]), 0, "{fd}");
+        assert_eq!(mtime(&mut f, fd), (6, 7), "{fd}");
+        let link = format!("/proc/self/fd/{fd}\0");
+        f.mem.write(GuestAddr(DATA), link.as_bytes()).unwrap();
+        set(&mut f, 10);
+        assert_eq!(f.ret(280, &[(-100i64) as u64, DATA, times, 0]), 0, "{fd}");
+        assert_eq!(mtime(&mut f, fd), (10, 7), "{fd}");
+    }
+    // Both ends of a pipe are one inode.
+    assert_eq!(mtime(&mut f, other), (10, 7));
+    // utimes through the link, in whole microseconds.
+    f.mem
+        .write(
+            GuestAddr(DATA),
+            format!("/proc/self/fd/{pipe}\0").as_bytes(),
+        )
+        .unwrap();
+    let mut b = Vec::new();
+    for v in [0u64, 0, 20, 3] {
+        b.extend_from_slice(&v.to_le_bytes());
+    }
+    f.mem.write(GuestAddr(times), &b).unwrap();
+    assert_eq!(f.ret(235, &[DATA, times]), 0);
+    assert_eq!(mtime(&mut f, other), (20, 3000));
+    // A FIFO's descriptor changes the FIFO's own inode, which its path
+    // shows.
+    f.mem.write(GuestAddr(DATA), b"/fifo\0").unwrap();
+    assert_eq!(f.ret(133, &[DATA, 0o010_644, 0]), 0);
+    let fifo = f.ret(2, &[DATA, 2, 0]);
+    set(&mut f, 12);
+    assert_eq!(f.ret(280, &[fifo, 0, times, 0]), 0);
+    assert_eq!(mtime(&mut f, fifo), (12, 7));
+    let by_path = stat_mode_and_mtime(&mut f, DATA, false);
+    assert_eq!((by_path.1, by_path.2), (12, 7));
+    // A time its path sets shows in its open ends too.
+    set(&mut f, 14);
+    assert_eq!(f.ret(280, &[(-100i64) as u64, DATA, times, 0]), 0);
+    assert_eq!(mtime(&mut f, fifo), (14, 7));
+    // A FIFO's end starts with its node's time.
+    f.mem.write(GuestAddr(DATA), b"/fifo2\0").unwrap();
+    assert_eq!(f.ret(133, &[DATA, 0o010_644, 0]), 0);
+    set(&mut f, 16);
+    assert_eq!(f.ret(280, &[(-100i64) as u64, DATA, times, 0]), 0);
+    let second = f.ret(2, &[DATA, 2, 0]);
+    assert_eq!(mtime(&mut f, second), (16, 7));
+}
 #[test]
 fn utimensat_sets_modification_times_as_linux_checks_them() {
     let mut f = fixture();
@@ -1907,6 +1993,41 @@ fn memfd_grow_seal_refuses_a_write_past_the_end() {
     assert_eq!(f.ret(319, &[1, 0]), errno(Errno::EFAULT));
 }
 #[test]
+fn a_memfd_is_truncated_and_keeps_attributes_through_its_link() {
+    let mut f = fixture();
+    let (link, name, value, out) = (DATA + 0x100, DATA + 0x200, DATA + 0x240, DATA + 0x300);
+    f.mem.write(GuestAddr(DATA), b"link\0").unwrap();
+    let fd = f.ret(319, &[DATA, 2]); // MFD_ALLOW_SEALING
+    assert_eq!(f.ret(1, &[fd, DATA, 3]), 3);
+    let path = format!("/proc/self/fd/{fd}\0");
+    f.mem.write(GuestAddr(link), path.as_bytes()).unwrap();
+    // truncate(2) through the link opens the memfd again for writing.
+    assert_eq!(f.ret(76, &[link, 1]), 0);
+    assert_eq!(f.ret(8, &[fd, 0, 2]), 1); // SEEK_END
+    // Its times are the realtime clock's, as tmpfs's are.
+    assert_eq!(f.ret(5, &[fd, out]), 0);
+    assert_ne!(f.mem.read_u64(GuestAddr(out + 88)).unwrap(), 0); // st_mtime
+    assert_eq!(f.ret(72, &[fd, 1033, 4]), 0); // F_SEAL_GROW
+    assert_eq!(f.ret(76, &[link, 2]), errno(Errno::EPERM));
+    // A user.* attribute set through the link is the descriptor's file's.
+    f.mem.write(GuestAddr(name), b"user.k\0").unwrap();
+    f.mem.write(GuestAddr(value), b"val").unwrap();
+    assert_eq!(f.ret(188, &[link, name, value, 3, 0]), 0);
+    assert_eq!(f.ret(193, &[fd, name, out, 16]), 3);
+    let mut got = [0; 3];
+    f.mem.read(GuestAddr(out), &mut got).unwrap();
+    assert_eq!(&got, b"val");
+    assert_eq!(f.ret(196, &[fd, out, 64]), 7); // "user.k\0"
+    assert_eq!(f.ret(197, &[link, name]), 0);
+    assert_eq!(f.ret(193, &[fd, name, out, 16]), errno(Errno(61)));
+    // A secret file keeps none.
+    let secret = f.ret(447, &[0]);
+    assert_eq!(
+        f.ret(190, &[secret, name, value, 3, 0]),
+        errno(Errno::EOPNOTSUPP)
+    );
+}
+#[test]
 fn huge_memfds_are_files_of_an_empty_hugetlbfs() {
     const HUGE: u64 = 2 << 20;
     let mut f = fixture();
@@ -2324,7 +2445,20 @@ fn proc_fd_links_open_again_or_refuse() {
     let link = format!("/proc/self/fd/{pidfd}\0");
     f.mem.write(GuestAddr(path), link.as_bytes()).unwrap();
     assert_eq!(f.ret(2, &[path, 0o200000]), errno(Errno::ENOTDIR));
-    assert_eq!(f.ret(3, &[pidfd]), 0);
+    // With `O_PATH` it is no pidfd to the calls that take one; opened to
+    // read, it is one again.
+    let held = f.ret(2, &[path, 0o10000000]);
+    assert!(held < 1 << 32, "{held:#x}");
+    assert_eq!(f.ret(424, &[held, 0, 0, 0]), errno(Errno::EBADF)); // pidfd_send_signal
+    assert_eq!(f.ret(438, &[held, 0, 0]), errno(Errno::EBADF)); // pidfd_getfd
+    assert_eq!(f.ret(448, &[held, 0]), errno(Errno::EBADF)); // process_mrelease
+    assert_eq!(f.ret(308, &[held, 0x0400_0000]), errno(Errno::EBADF)); // setns
+    let reopened = f.ret(2, &[path, 0]);
+    assert!(reopened < 1 << 32, "{reopened:#x}");
+    assert_eq!(f.ret(424, &[reopened, 0, 0, 0]), 0);
+    for fd in [held, reopened, pidfd] {
+        assert_eq!(f.ret(3, &[fd]), 0);
+    }
     // A symbolic link's own descriptor: not followed again (ELOOP), and no
     // directory first (ENOTDIR).
     f.mem.write(GuestAddr(buf + 128), b"/tmp/to-x\0").unwrap();
@@ -13844,6 +13978,43 @@ mod io_uring {
         assert_eq!(filter(&mut f, r.fd, 45, 0, 12, &allows(24, 0)), 0);
         assert!(one(&mut f, &r, &socket(1, 0)) >= 0);
         assert_eq!(one(&mut f, &r, &socket(16, 0)), EACCES);
+        // The type without SOCK_NONBLOCK and SOCK_CLOEXEC, as Linux master
+        // gives it (e66907c3ba22).
+        let flagged = fs(45, 1, 1 | 0o4000 | 0o2000000, 0, 0, 0);
+        assert!(one(&mut f, &r, &flagged) >= 0);
+        // A connection's family, then its port and address in network order
+        // where the address holds them, as master gives them (899bea8248ce;
+        // for IPv6 from 24 bytes, aa5d5f8e5023).
+        let (fd, _) = unix_pair(&mut f, 1);
+        let connect = |f: &mut Fixture, r: &Ring, address: &[u8], len: u64| {
+            f.mem.write(GuestAddr(DATA + 0x80), address).unwrap();
+            one(f, r, &fs(16, fd as i32, len, DATA + 0x80, 0, 0))
+        };
+        let mut v4 = [0u8; 16];
+        v4[..8].copy_from_slice(&[2, 0, 0, 80, 127, 0, 0, 1]);
+        let mut v6 = [0u8; 28];
+        v6[..4].copy_from_slice(&[10, 0, 0, 80]);
+        v6[23] = 1;
+        let r = ring(&mut f);
+        assert_eq!(
+            filter(&mut f, r.fd, 16, 0, 24, &allows(8, 16 | 24 << 16)),
+            0
+        );
+        assert_eq!(filter(&mut f, r.fd, 16, 0, 24, &allows(20, 80 << 8)), 0);
+        assert_ne!(connect(&mut f, &r, &v4, 16), EACCES);
+        assert_eq!(connect(&mut f, &r, &v4, 15), EACCES);
+        assert_ne!(connect(&mut f, &r, &v6, 24), EACCES);
+        assert_eq!(connect(&mut f, &r, &v6, 23), EACCES);
+        let r = ring(&mut f);
+        assert_eq!(filter(&mut f, r.fd, 16, 0, 24, &allows(24, 0x0100_007f)), 0);
+        assert_ne!(connect(&mut f, &r, &v4, 16), EACCES);
+        let r = ring(&mut f);
+        assert_eq!(filter(&mut f, r.fd, 16, 0, 24, &allows(36, 1 << 24)), 0);
+        assert_ne!(connect(&mut f, &r, &v6, 24), EACCES);
+        let r = ring(&mut f);
+        assert_eq!(filter(&mut f, r.fd, 16, 0, 24, &allows(16, 10)), 0);
+        assert_ne!(connect(&mut f, &r, &v6[..2], 2), EACCES);
+        assert_eq!(connect(&mut f, &r, &v6[..2], 1), EACCES);
         // An open's flags with O_LARGEFILE but with O_PATH, its mode only
         // with O_CREAT, and IOSQE_ASYNC as O_CREAT hands it to io-wq.
         f.mem.write(GuestAddr(DATA), b"/\0").unwrap();
@@ -21533,6 +21704,25 @@ fn mount_checks_in_linux_order() {
     );
     assert_eq!(f.ret(166, &[target, 0]), errno(Errno::EPERM));
 }
+#[test]
+fn access_through_a_descriptor_link_asks_the_file_s_own_mount_for_noexec() {
+    let mut f = fixture();
+    // A memfd's mount allows execution, though `/proc`'s does not.
+    let name = put(&mut f, 0, b"m");
+    let memfd = f.ret(319, &[name, 0]);
+    let link = put(&mut f, 0x10, format!("/proc/self/fd/{memfd}").as_bytes());
+    assert_eq!(f.ret(21, &[link, 1]), 0); // X_OK
+    // A file of a `noexec` mount is refused through its link too.
+    let (none, tmpfs) = (put(&mut f, 0x40, b"none"), put(&mut f, 0x50, b"tmpfs"));
+    let target = put(&mut f, 0x60, b"/tmp/x");
+    assert_eq!(f.ret(83, &[target, 0o755]), 0);
+    assert_eq!(f.ret(165, &[none, target, tmpfs, 8, 0]), 0); // MS_NOEXEC
+    let file = put(&mut f, 0x80, b"/tmp/x/run");
+    let fd = f.ret(2, &[file, 0o101, 0o755]);
+    let link = put(&mut f, 0xa0, format!("/proc/self/fd/{fd}").as_bytes());
+    assert_eq!(f.ret(21, &[link, 1]), errno(Errno::EACCES));
+    assert_eq!(f.ret(21, &[link, 4]), 0); // R_OK
+}
 /// A tmpfs mount: its own device, size and mode, a line in mountinfo, and
 /// `umount2` in Linux's order.
 #[test]
@@ -21740,6 +21930,61 @@ fn the_kernels_own_files_are_on_noexec_mounts() {
         assert!(!mount_says(&f.kernel.files, path, ST_NODEV), "{path:?}");
     }
     assert!(!mount_says(&f.kernel.files, b"/tmp/x", ST_NOEXEC));
+}
+
+/// `/dev/zero` opened only for reading maps `MAP_SHARED` without
+/// `VM_SHARED` and `VM_MAYWRITE`, which `do_mmap` clears for any file not
+/// open for writing: the mapping cannot become writable (`EACCES` to
+/// `mprotect` and to `MADV_REMOVE`), and smaps shows neither `sh` nor `mw`.
+/// Its memory is shmem's, as in Linux master (d3ed3a4095), where 7.0 maps
+/// anonymous memory: a read takes a page, and the mapping is named
+/// `/dev/zero (deleted)`. Open for writing, it may become writable.
+#[test]
+fn a_read_only_dev_zero_maps_shared_memory_that_cannot_become_writable() {
+    let mut f = fixture();
+    let zero = put(&mut f, 0x40, b"/dev/zero");
+    let smaps = |f: &mut Fixture, at: u64| {
+        let text = String::from_utf8(whole(f, b"/proc/self/smaps")).unwrap();
+        let start = format!("{at:x}-");
+        text.split_inclusive('\n')
+            .skip_while(|l| !l.starts_with(&start))
+            .take_while(|l| l.starts_with(&start) || l.contains(':'))
+            .collect::<String>()
+    };
+    let flags = |block: &str| -> Vec<String> {
+        let line = block.lines().find(|l| l.starts_with("VmFlags:")).unwrap();
+        line.split_whitespace().skip(1).map(str::to_owned).collect()
+    };
+    for (access, writable) in [(0, false), (2, true)] {
+        let fd = f.ret(2, &[zero, access, 0]);
+        // mmap(NULL, 4096, PROT_READ, MAP_SHARED, fd, 0)
+        let at = f.ret(9, &[0, 4096, 1, 1, fd, 0]);
+        assert!(at < 1 << 47, "{at:#x}");
+        let mut byte = [9];
+        f.mem.read(GuestAddr(at), &mut byte).unwrap();
+        assert_eq!(byte, [0]);
+        let block = smaps(&mut f, at);
+        let first = block.lines().next().unwrap();
+        assert!(first.contains(" r--s "), "{first}");
+        assert!(first.ends_with(" /dev/zero (deleted)"), "{first}");
+        assert!(block.contains("\nRss:                   4 kB\n"), "{block}");
+        let flags = flags(&block);
+        assert!(flags.iter().any(|f| f == "ms"), "{flags:?}");
+        assert_eq!(flags.iter().any(|f| f == "sh"), writable, "{flags:?}");
+        assert_eq!(flags.iter().any(|f| f == "mw"), writable, "{flags:?}");
+        let refused = |ok| if ok { 0 } else { errno(Errno::EACCES) };
+        assert_eq!(f.ret(10, &[at, 4096, 3]), refused(writable), "{access}");
+        // madvise(MADV_REMOVE) needs a shared mapping that is writable.
+        assert_eq!(f.ret(28, &[at, 4096, 9]), refused(writable), "{access}");
+        // mmap(PROT_READ | PROT_WRITE, MAP_SHARED) is refused at once.
+        assert_eq!(
+            f.ret(9, &[0, 4096, 3, 1, fd, 0]) as i64 >= 0,
+            writable,
+            "{access}"
+        );
+        assert_eq!(f.ret(11, &[at, 4096]), 0);
+        assert_eq!(f.ret(3, &[fd]), 0);
+    }
 }
 
 /// `statfs`'s `f_flags` for the kernel's own mounts are those Linux mounts

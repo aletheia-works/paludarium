@@ -1157,6 +1157,49 @@ fn a_short_length_gets_no_pidfd_of_the_peer() {
     assert_eq!(ask(pair, 8), (0, 4, alone as u32 + 1));
     assert_eq!(ask(alone, 4).0, Errno(61).to_syscall_return());
 }
+/// A socket that passes pidfds looks at the room left for `SCM_PIDFD`
+/// before at the message's sender, as Linux's `scm_pidfd_recv`: a message
+/// that carried none (sent while neither end passed credentials) is still
+/// `MSG_CTRUNC` read with too little room, and has no `SCM_PIDFD` with
+/// enough.
+#[test]
+fn too_little_room_for_a_pidfd_is_cut_with_no_sender_too() {
+    let mut f = Fixture::new();
+    assert_eq!(f.ret(53, [1, 2, 0, DATA, 0, 0]), 0);
+    let mut raw = [0; 8];
+    f.mem.read(GuestAddr(DATA), &mut raw).unwrap();
+    let end = |i: usize| u64::from(u32::from_le_bytes(raw[i..i + 4].try_into().unwrap()));
+    let (a, b) = (end(0), end(4));
+    f.mem.write(GuestAddr(DATA + 0x100), b"ab").unwrap();
+    for at in [0, 1] {
+        assert_eq!(f.ret(1, [a, DATA + 0x100 + at, 1, 0, 0, 0]), 1);
+    }
+    f.mem
+        .write(GuestAddr(DATA + 0x110), &1u32.to_le_bytes())
+        .unwrap();
+    assert_eq!(f.ret(54, [b, 1, 76, DATA + 0x110, 4, 0]), 0);
+    for (room, cut) in [(16u64, 8u64), (64, 0)] {
+        let header = [0, 0, DATA + 0x280, 1, DATA + 0x300, room, 0];
+        f.mem
+            .write(
+                GuestAddr(DATA + 0x200),
+                &header.map(u64::to_le_bytes).concat(),
+            )
+            .unwrap();
+        f.mem
+            .write(
+                GuestAddr(DATA + 0x280),
+                &[DATA + 0x2c0, 4].map(u64::to_le_bytes).concat(),
+            )
+            .unwrap();
+        assert_eq!(f.ret(47, [b, DATA + 0x200, 0x40, 0, 0, 0]), 1);
+        let mut words = [0; 16];
+        f.mem.read(GuestAddr(DATA + 0x228), &mut words).unwrap();
+        let word = |i: usize| u64::from_le_bytes(words[i..i + 8].try_into().unwrap());
+        // msg_controllen: nothing used; msg_flags.
+        assert_eq!((word(0), word(8) & 0xffff_ffff), (0, cut));
+    }
+}
 /// An inet socket refuses `SO_PASSPIDFD_THREAD` both ways, and
 /// `SO_PEERPIDFD_THREAD`, which only an AF_UNIX socket records (Linux master
 /// since be3a5e06b9a1 and e10899b2a098).
@@ -1172,6 +1215,251 @@ fn an_inet_socket_refuses_the_thread_pidfd_options() {
             .write(GuestAddr(DATA + 8), &4u32.to_le_bytes())
             .unwrap();
         assert_eq!(f.ret(55, [fd, 1, name, DATA, DATA + 8, 0]), refused);
+    }
+}
+/// `getsockopt` of `SOL_SOCKET`'s `name` with `*len` set to `len` and the
+/// value's 8 bytes 0xaa: the result, `*len`, and the value's two words.
+fn peer_option(f: &mut Fixture, fd: u64, name: u64, len: u32) -> (u64, u32, u32, u32) {
+    let mut bytes = [0xaa; 16];
+    bytes[..4].copy_from_slice(&len.to_le_bytes());
+    f.mem.write(GuestAddr(DATA + 0x200), &bytes).unwrap();
+    let got = f.ret(55, [fd, 1, name, DATA + 0x208, DATA + 0x200, 0]);
+    f.mem.read(GuestAddr(DATA + 0x200), &mut bytes).unwrap();
+    let word = |at: usize| u32::from_le_bytes(bytes[at..at + 4].try_into().unwrap());
+    (got, word(0), word(8), word(12))
+}
+/// Sockets but AF_UNIX record no peer process: their `SO_PEERPIDFD` is
+/// `ENODATA`, or `EINVAL` with a length too short for a pidfd's number, and
+/// writes nothing (Linux master since fa827805a629; 7.0 gives `ENODATA`).
+/// Netlink and MCTP refuse the AF_UNIX-only thread options as inet does
+/// (Linux master since be3a5e06b9a1 and e10899b2a098; 7.0 has none).
+#[test]
+fn other_sockets_have_no_peer_pidfd() {
+    let mut f = network_fixture(&["127.0.0.1:80"]);
+    let refused = Errno(95).to_syscall_return();
+    for (family, kind, protocol) in [(2, 1, 0), (2, 2, 0), (10, 1, 0), (16, 3, 0), (45, 2, 0)] {
+        let fd = f.ret(41, [family, kind, protocol, 0, 0, 0]);
+        assert!((fd as i64) >= 0, "family {family}");
+        let untouched = |len| (len, 0xaaaa_aaaa, 0xaaaa_aaaa);
+        for len in 0..4 {
+            let (got, a, b, c) = peer_option(&mut f, fd, 77, len);
+            assert_eq!(got, Errno::EINVAL.to_syscall_return(), "family {family}");
+            assert_eq!((a, b, c), untouched(len));
+        }
+        for len in [4, 8] {
+            let (got, a, b, c) = peer_option(&mut f, fd, 77, len);
+            assert_eq!(got, Errno(61).to_syscall_return(), "family {family}");
+            assert_eq!((a, b, c), untouched(len));
+        }
+        if family == 2 || family == 10 {
+            continue;
+        }
+        f.mem.write(GuestAddr(DATA), &1u32.to_le_bytes()).unwrap();
+        assert_eq!(f.ret(54, [fd, 1, 86, DATA, 4, 0]), refused);
+        assert_eq!(
+            f.ret(54, [fd, 1, 86, DATA, 2, 0]),
+            Errno::EINVAL.to_syscall_return()
+        );
+        for name in [86, 87] {
+            assert_eq!(
+                peer_option(&mut f, fd, name, 4).0,
+                refused,
+                "family {family} option {name}"
+            );
+        }
+    }
+}
+/// `recvmsg` of a netlink socket into 256 bytes, with a control buffer of
+/// 64 bytes or none: the result, `msg_flags` and the control messages.
+fn netlink_receive(f: &mut Fixture, fd: u64, control: bool) -> (u64, u32, Vec<u8>) {
+    let header = DATA + 0x400;
+    let mut fields = [0u64; 7];
+    fields[2] = DATA + 0x480;
+    fields[3] = 1;
+    if control {
+        fields[4] = DATA + 0x500;
+        fields[5] = 64;
+    }
+    let raw: Vec<u8> = fields.iter().flat_map(|v| v.to_le_bytes()).collect();
+    f.mem.write(GuestAddr(header), &raw).unwrap();
+    let iov: Vec<u8> = [DATA + 0x800, 256]
+        .iter()
+        .flat_map(|v| v.to_le_bytes())
+        .collect();
+    f.mem.write(GuestAddr(DATA + 0x480), &iov).unwrap();
+    let got = f.ret(47, [fd, header, 0, 0, 0, 0]);
+    let mut back = [0; 56];
+    f.mem.read(GuestAddr(header), &mut back).unwrap();
+    let used = u64::from_le_bytes(back[40..48].try_into().unwrap());
+    let flags = u32::from_le_bytes(back[48..52].try_into().unwrap());
+    let mut controls = vec![0; used as usize];
+    f.mem.read(GuestAddr(DATA + 0x500), &mut controls).unwrap();
+    (got, flags, controls)
+}
+/// An `SCM_CREDENTIALS` control message of `ids`.
+fn credentials_message(ids: [u32; 3]) -> Vec<u8> {
+    let mut m = 28u64.to_le_bytes().to_vec();
+    m.extend(1i32.to_le_bytes());
+    m.extend(2i32.to_le_bytes());
+    for id in ids {
+        m.extend(id.to_le_bytes());
+    }
+    m.resize(32, 0);
+    m
+}
+/// Netlink takes `SO_PASSCRED` and `SO_PASSSEC` (`sk_may_scm_recv`): with
+/// the first, each `recvmsg` tells its sender's credentials, all 0 for the
+/// kernel's and the sending process's for another socket's (`scm_recv`);
+/// with either and no control buffer, `MSG_CTRUNC`.
+#[test]
+fn netlink_passes_credentials() {
+    let mut f = network_fixture(&["127.0.0.1:80"]);
+    let fd = f.ret(41, [16, 3, 0, 0, 0, 0]);
+    f.mem.write(GuestAddr(DATA), &1u32.to_le_bytes()).unwrap();
+    for name in [16, 34] {
+        assert_eq!(int_option(&mut f, fd, 1, name), (0, 0));
+        assert_eq!(f.ret(54, [fd, 1, name, DATA, 4, 0]), 0);
+        assert_eq!(int_option(&mut f, fd, 1, name), (0, 1));
+    }
+    let noop: Vec<u8> = [
+        16u32.to_le_bytes(),
+        [1, 0, 5, 0],
+        1u32.to_le_bytes(),
+        [0; 4],
+    ]
+    .concat();
+    f.mem.write(GuestAddr(DATA + 0x100), &noop).unwrap();
+    // The kernel's acknowledgement; `SO_PASSSEC` adds nothing to it.
+    assert_eq!(f.ret(44, [fd, DATA + 0x100, 16, 0, 0, 0]), 16);
+    let (got, flags, controls) = netlink_receive(&mut f, fd, true);
+    assert_eq!((got, flags), (36, 0));
+    assert_eq!(controls, credentials_message([0, 0, 0]));
+    for (credentials, security) in [(1u32, 0u32), (0, 1)] {
+        f.mem
+            .write(GuestAddr(DATA), &credentials.to_le_bytes())
+            .unwrap();
+        assert_eq!(f.ret(54, [fd, 1, 16, DATA, 4, 0]), 0);
+        f.mem
+            .write(GuestAddr(DATA), &security.to_le_bytes())
+            .unwrap();
+        assert_eq!(f.ret(54, [fd, 1, 34, DATA, 4, 0]), 0);
+        assert_eq!(f.ret(44, [fd, DATA + 0x100, 16, 0, 0, 0]), 16);
+        let (got, flags, controls) = netlink_receive(&mut f, fd, false);
+        assert_eq!((got, flags, controls.len()), (36, 8, 0));
+    }
+    // Another socket's datagram carries its process and real IDs.
+    f.mem.write(GuestAddr(DATA), &1u32.to_le_bytes()).unwrap();
+    assert_eq!(f.ret(54, [fd, 1, 16, DATA, 4, 0]), 0);
+    f.mem
+        .write(GuestAddr(DATA + 0x200), &12u32.to_le_bytes())
+        .unwrap();
+    assert_eq!(f.ret(51, [fd, DATA + 0x204, DATA + 0x200, 0, 0, 0]), 0);
+    let mut name = [0; 12];
+    f.mem.read(GuestAddr(DATA + 0x204), &mut name).unwrap();
+    let other = f.ret(41, [16, 3, 0, 0, 0, 0]);
+    assert_eq!(
+        f.ret(44, [other, DATA + 0x100, 16, 0, DATA + 0x204, 12]),
+        16
+    );
+    let (pid, uid, gid) = (f.ret(39, [0; 6]), f.ret(102, [0; 6]), f.ret(104, [0; 6]));
+    let (got, flags, controls) = netlink_receive(&mut f, fd, true);
+    assert_eq!((got, flags), (16, 0));
+    assert_eq!(
+        controls,
+        credentials_message([pid as u32, uid as u32, gid as u32])
+    );
+}
+/// A netlink read into a buffer that runs into the page after the
+/// fixture's memory takes the message and copies it out up to that page
+/// (`netlink_recvmsg`): one that fits is read, one that reaches the page is
+/// `EFAULT` with its first bytes written and lost, unless `MSG_PEEK` keeps
+/// it; with none queued, `MSG_DONTWAIT` is `EAGAIN`, not `EFAULT`.
+#[test]
+fn netlink_reads_copy_out_up_to_the_fault() {
+    let mut f = network_fixture(&["127.0.0.1:80"]);
+    let fd = f.ret(41, [16, 3, 0, 0, 0, 0]);
+    let end = DATA + 0x4000;
+    let (efault, eagain) = (
+        Errno::EFAULT.to_syscall_return(),
+        Errno::EAGAIN.to_syscall_return(),
+    );
+    let ack = |f: &mut Fixture, seq: u32| {
+        let noop: Vec<u8> = [16u32.to_le_bytes(), [1, 0, 5, 0], seq.to_le_bytes(), [0; 4]].concat();
+        f.mem.write(GuestAddr(DATA + 0x100), &noop).unwrap();
+        assert_eq!(f.ret(44, [fd, DATA + 0x100, 16, 0, 0, 0]), 16);
+    };
+    let first = |f: &Fixture, at: u64| {
+        let mut b = [0; 4];
+        f.mem.read(GuestAddr(at), &mut b).unwrap();
+        u32::from_le_bytes(b)
+    };
+    let left = |f: &mut Fixture| f.ret(45, [fd, DATA + 0x800, 256, 0x40, 0, 0]);
+    let header = |f: &mut Fixture, at: u64| {
+        let iov: Vec<u8> = [at, 4096].iter().flat_map(|v| v.to_le_bytes()).collect();
+        f.mem.write(GuestAddr(DATA + 0x480), &iov).unwrap();
+        let fields = [0u64, 0, DATA + 0x480, 1, 0, 0, 0];
+        let raw: Vec<u8> = fields.iter().flat_map(|v| v.to_le_bytes()).collect();
+        f.mem.write(GuestAddr(DATA + 0x400), &raw).unwrap();
+        DATA + 0x400
+    };
+    for how in 0..3 {
+        let read = |f: &mut Fixture, at: u64, flags: u64| match how {
+            0 => f.ret(0, [fd, at, 4096, 0, 0, 0]),
+            1 => f.ret(45, [fd, at, 4096, flags, 0, 0]),
+            _ => {
+                let h = header(f, at);
+                f.ret(47, [fd, h, flags, 0, 0, 0])
+            }
+        };
+        // It fits before the page.
+        ack(&mut f, 1);
+        assert_eq!(read(&mut f, end - 100, 0), 36, "{how}");
+        assert_eq!(first(&f, end - 100), 36);
+        assert_eq!(left(&mut f), eagain);
+        // It reaches the page: its first 20 bytes, then lost.
+        ack(&mut f, 2);
+        f.mem.write(GuestAddr(end - 20), &[0; 4]).unwrap();
+        assert_eq!(read(&mut f, end - 20, 0), efault, "{how}");
+        assert_eq!(first(&f, end - 20), 36);
+        assert_eq!(left(&mut f), eagain);
+        if how == 0 {
+            continue;
+        }
+        // A peek keeps it.
+        ack(&mut f, 3);
+        f.mem.write(GuestAddr(end - 20), &[0; 4]).unwrap();
+        assert_eq!(read(&mut f, end - 20, 2), efault, "{how}");
+        assert_eq!(first(&f, end - 20), 36);
+        assert_eq!(left(&mut f), 36);
+        // None queued.
+        assert_eq!(read(&mut f, end, 0x40), eagain, "{how}");
+    }
+}
+/// No socket but AF_UNIX has a peer's credentials: `SO_PEERCRED` is
+/// process 0 and IDs of -1 in the room asked for, and `SO_PEERGROUPS`
+/// `ENODATA` (`cred_to_ucred`, `sk_get_peer_cred`).
+#[test]
+fn other_sockets_have_no_peer_credentials() {
+    let mut f = network_fixture(&["127.0.0.1:80"]);
+    for (family, kind) in [(2, 1), (2, 2), (10, 1), (16, 3), (45, 2)] {
+        let fd = f.ret(41, [family, kind, 0, 0, 0, 0]);
+        for (room, words) in [(16u32, 3), (12, 3), (8, 2)] {
+            let mut bytes = [0xaa; 24];
+            bytes[..4].copy_from_slice(&room.to_le_bytes());
+            f.mem.write(GuestAddr(DATA + 0x200), &bytes).unwrap();
+            assert_eq!(f.ret(55, [fd, 1, 17, DATA + 0x208, DATA + 0x200, 0]), 0);
+            f.mem.read(GuestAddr(DATA + 0x200), &mut bytes).unwrap();
+            let mut expected = [0xaa; 24];
+            expected[..4].copy_from_slice(&(4 * words as u32).to_le_bytes());
+            expected[8..8 + 4 * words]
+                .copy_from_slice(&crate::sockets::NO_PEER_CREDENTIALS[..4 * words]);
+            assert_eq!(bytes, expected, "family {family} room {room}");
+        }
+        assert_eq!(
+            peer_option(&mut f, fd, 59, 64).0,
+            Errno(61).to_syscall_return(),
+            "family {family}"
+        );
     }
 }
 /// `SIOCATMARK` is of streams alone, which have an out-of-band byte (Linux
@@ -1193,6 +1481,47 @@ fn only_an_af_unix_stream_has_a_mark() {
             assert_eq!(f.ret(16, [fd, 0x8905, DATA + 0x200, 0, 0, 0]), expected);
             f.mem.read(GuestAddr(DATA + 0x200), &mut raw).unwrap();
             assert_eq!(raw, if kind == 1 { [0; 4] } else { [0xaa; 4] });
+        }
+    }
+}
+/// Every AF_UNIX socket takes `SO_RIGHTS_NOTRUNC` as an `int` of exactly 4
+/// bytes, 0 or 1, and it cannot be read (Linux master since fd8756fa1487 and
+/// de1c489b57c1).
+#[test]
+fn an_af_unix_socket_takes_rights_notrunc_as_0_or_1() {
+    let mut f = Fixture::new();
+    let invalid = Errno::EINVAL.to_syscall_return();
+    for kind in [1, 2, 5] {
+        let alone = f.ret(41, [1, kind, 0, 0, 0, 0]);
+        assert_eq!(f.ret(53, [1, kind, 0, DATA, 0, 0]), 0);
+        let mut raw = [0; 4];
+        f.mem.read(GuestAddr(DATA), &mut raw).unwrap();
+        for fd in [alone, u64::from(u32::from_le_bytes(raw))] {
+            let set = |f: &mut Fixture, value: i32, len: u64| {
+                f.mem
+                    .write(GuestAddr(DATA + 0x200), &value.to_le_bytes())
+                    .unwrap();
+                f.ret(54, [fd, 1, 85, DATA + 0x200, len, 0])
+            };
+            assert_eq!(set(&mut f, 1, 4), 0);
+            assert_eq!(set(&mut f, 0, 4), 0);
+            assert_eq!(set(&mut f, 2, 4), invalid);
+            assert_eq!(set(&mut f, -1, 4), invalid);
+            assert_eq!(set(&mut f, 1, 3), invalid);
+            assert_eq!(set(&mut f, 1, 8), invalid);
+            // The length is looked at before the value is read.
+            assert_eq!(f.ret(54, [fd, 1, 85, 8, 8, 0]), invalid);
+            assert_eq!(
+                f.ret(54, [fd, 1, 85, 8, 4, 0]),
+                Errno::EFAULT.to_syscall_return()
+            );
+            f.mem
+                .write(GuestAddr(DATA + 0x208), &4u32.to_le_bytes())
+                .unwrap();
+            assert_eq!(
+                f.ret(55, [fd, 1, 85, DATA + 0x200, DATA + 0x208, 0]),
+                Errno(92).to_syscall_return()
+            );
         }
     }
 }

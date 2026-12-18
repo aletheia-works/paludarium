@@ -3277,9 +3277,17 @@ fn access(c: &Context<'_>, dir: u64, ptr: u64, mode: u64, flags: u64) -> Result<
         };
         (stat, p, follow)
     };
-    // Executing a regular file on a `noexec` mount (`path_noexec`).
-    if mode & 1 != 0 && stat.mode & 0o170000 == 0o100000 && mount_says(c.files, &at, ST_NOEXEC) {
-        return Err(Errno::EACCES);
+    // Executing a regular file on a `noexec` mount (`path_noexec`): the
+    // mount of the file a link in `/proc/self/fd` leads to, not `/proc`'s.
+    if mode & 1 != 0 && stat.mode & 0o170000 == 0o100000 {
+        let mounted_at = match followed(c, &at, follow)? {
+            Some(Followed::Path { path, .. }) => path,
+            Some(Followed::File(d)) => d.path,
+            None => at.clone(),
+        };
+        if mount_says(c.files, &mounted_at, ST_NOEXEC) {
+            return Err(Errno::EACCES);
+        }
     }
     match crate::sysctl::entry(c, &at) {
         Some(crate::sysctl::Entry::User(_)) => crate::sysctl::user_access(&creds, mode)?,
@@ -3548,9 +3556,11 @@ fn set_times_at(
         } else {
             c.files.descriptor(a[0])?.file
         };
-        crate::permissions::want_write(c.files, &c.files.descriptor(a[0])?.path, false)?;
-        crate::permissions::times(&c.process.credentials, &file.stat()?, touch, set)?;
-        return file.set_times(atime, mtime).map(|()| 0);
+        let d = c.files.descriptor(a[0])?;
+        crate::permissions::want_write(c.files, &d.path, false)?;
+        let stat = file.stat()?;
+        crate::permissions::times(&c.process.credentials, &stat, touch, set)?;
+        return set_descriptor_times(c, &d, &file, &stat, atime, mtime).map(|()| 0);
     }
     let follow = a[3] & AT_SYMLINK_NOFOLLOW == 0;
     let (p, found) = looked_up_linked(c, a[0], a[1], follow)?;
@@ -3563,16 +3573,15 @@ fn set_times_at(
             let stat = c.files.fs().metadata(&path, follow)?;
             crate::permissions::want_write(c.files, &path, follow)?;
             crate::permissions::times(&c.process.credentials, &stat, touch, set)?;
-            return c
-                .files
-                .fs()
-                .set_times(&path, follow, atime, mtime)
-                .map(|()| 0);
+            c.files.fs().set_times(&path, follow, atime, mtime)?;
+            fifo_ends_take_times(c, &path, &stat, mtime);
+            return Ok(0);
         }
         Some(Followed::File(d)) => {
             crate::permissions::want_write(c.files, &d.path, false)?;
-            crate::permissions::times(&c.process.credentials, &d.file.stat()?, touch, set)?;
-            return d.file.set_times(atime, mtime).map(|()| 0);
+            let stat = d.file.stat()?;
+            crate::permissions::times(&c.process.credentials, &stat, touch, set)?;
+            return set_descriptor_times(c, &d, &d.file, &stat, atime, mtime).map(|()| 0);
         }
         None => {}
     }
@@ -3583,7 +3592,41 @@ fn set_times_at(
     if let Some(stat) = found.file {
         crate::permissions::times(&c.process.credentials, &stat, touch, set)?;
     }
-    c.files.fs().set_times(&p, follow, atime, mtime).map(|()| 0)
+    c.files.fs().set_times(&p, follow, atime, mtime)?;
+    if let Ok(stat) = c.files.fs().metadata(&p, follow) {
+        fifo_ends_take_times(c, &p, &stat, mtime);
+    }
+    Ok(0)
+}
+/// The open ends of the FIFO at `path`, which `stat` describes, show the
+/// modification time `mtime` its node now has.
+fn fifo_ends_take_times(c: &Context<'_>, path: &[u8], stat: &FileStat, mtime: Option<i128>) {
+    if stat.mode & 0o170000 == 0o010000 {
+        crate::fifo::set_times(c, (device(c, path), stat.inode), mtime);
+    }
+}
+/// Sets the times of `file`, which descriptor `d` holds and `stat`
+/// describes. A FIFO opened by a name that still names it is its file's
+/// inode on Linux, so its file's times change too, which a `stat` of the
+/// name shows; its open ends keep their own copy.
+fn set_descriptor_times(
+    c: &Context<'_>,
+    d: &Descriptor,
+    file: &Arc<dyn FileHandle>,
+    stat: &FileStat,
+    atime: Option<i128>,
+    mtime: Option<i128>,
+) -> Result<(), Errno> {
+    let fs = c.files.fs();
+    let named = stat.mode & 0o170000 == 0o010000
+        && d.path.first() == Some(&b'/')
+        && fs
+            .metadata(&d.path, false)
+            .is_ok_and(|now| now.inode == stat.inode);
+    if named {
+        fs.set_times(&d.path, false, atime, mtime)?;
+    }
+    file.set_times(atime, mtime)
 }
 /// `futimesat(dirfd, path, times)` and `utimes(path, times)`, as Linux's
 /// `do_futimesat`: two `struct timeval`s (`EFAULT`), each with fewer than a
@@ -5210,8 +5253,9 @@ enum At {
 ///   of the piece that faults is lost;
 /// - a stream of the host's, which takes nothing back, is asked only for
 ///   what can be written;
-/// - an inet socket's read is its `recvmsg`
-///   ([`crate::inet::read_in_part`]);
+/// - an inet, netlink or MCTP socket's read is its `recvmsg`
+///   ([`crate::inet::read_in_part`], [`crate::netlink::read_in_part`],
+///   [`crate::mctp::read_in_part`]);
 /// - `/proc/<pid>/mem` and `pagemap` have no `read_iter`, so that a vector
 ///   reads a buffer at a time (`do_loop_readv_writev`);
 /// - any other file copies out all it read or is `EFAULT`, its position as
@@ -5230,12 +5274,14 @@ fn read_faulting(
     let room = crate::sockets::room_of(c, segments);
     let any = file.as_any();
     let is = |test: fn(&dyn std::any::Any) -> bool| any.is_some_and(test);
-    // Not yet read in part: these still look at the whole buffer first.
-    if is(|any| any.is::<crate::netlink::NetlinkSocket>() || any.is::<crate::mctp::MctpSocket>()) {
-        return Err(unwritable(c, segments));
+    let nowait = matches!(from, At::Position(true));
+    if is(|any| any.is::<crate::netlink::NetlinkSocket>()) {
+        return crate::netlink::read_in_part(c, file, segments, nowait);
+    }
+    if is(|any| any.is::<crate::mctp::MctpSocket>()) {
+        return crate::mctp::read_in_part(c, file, segments, nowait);
     }
     if let Some(socket) = crate::inet::of(file) {
-        let nowait = matches!(from, At::Position(true));
         return crate::inet::read_in_part(c, file, socket, segments, nowait);
     }
     if let Some(device) = any.and_then(|any| any.downcast_ref::<Device>()) {
@@ -5260,7 +5306,6 @@ fn read_faulting(
     }
     if crate::pty::is_terminal(file) {
         let mut b = buffer(len.min((room / PIECE + 1) * PIECE))?;
-        let nowait = matches!(from, At::Position(true));
         let count = read_waiting(c, file, &mut b, nowait)?;
         let copied = crate::sockets::scatter_in_part(c, segments, &b[..count]);
         if copied == 0 && count > 0 {
@@ -9284,12 +9329,13 @@ fn status_flags(d: &Descriptor) -> u32 {
     }
     let any = d.file.as_any();
     let opened = d.opened.is_some() || any.is_some_and(|v| v.is::<crate::memfd::Memfd>());
-    // A pidfd keeps `PIDFD_THREAD`, which is `O_EXCL`: `pidfs_alloc_file`
-    // sets it again after `do_dentry_open` drops the flags of the open.
+    // A pidfd keeps `PIDFD_THREAD`, which is `O_EXCL`, and `PIDFD_AUTOKILL`,
+    // which is `O_TRUNC`: `pidfs_alloc_file` sets them again after
+    // `do_dentry_open` drops the flags of the open.
     // One opened by `open_by_handle_at` keeps `O_CLOEXEC` too, as
     // `pidfs_export_open` hands the flags to `dentry_open` as they are.
     let open_only = if any.is_some_and(|v| v.is::<crate::processes::PidFd>()) {
-        OPEN_ONLY & !(0o200 | O_CLOEXEC)
+        OPEN_ONLY & !(0o200 | 0o1000 | O_CLOEXEC)
     } else {
         OPEN_ONLY
     };
@@ -11336,7 +11382,11 @@ fn reopen_descriptor(
         // A pipe or a standard stream: a description of its own, which
         // checks the access it is opened with.
         0o010000 if d.path.is_empty() => Ok((d.file.reopen(flags)?, Vec::new())),
-        // A pidfd: another description of the same process.
+        // A pidfd: another description of the same process, or with
+        // `O_PATH` a descriptor of its path alone.
+        _ if d.path.is_empty() && is_pidfd && flags & O_PATH != 0 => {
+            Ok((PathOnly::of(Arc::clone(&d.file), flags), Vec::new()))
+        }
         _ if d.path.is_empty() && is_pidfd => Ok((d.file.reopen(flags)?, Vec::new())),
         // A queue `mq_open` gave: its inode, opened again.
         _ if crate::mqueue::is_queue(&*d.file) => {
@@ -13453,7 +13503,7 @@ fn fdinfo(c: &Context<'_>, h: &Holder, d: &Descriptor, descriptors: &[Descriptor
         out.extend(instance.fdinfo());
     } else if let Some(group) = crate::fanotify::of(&d.file) {
         out.extend(group.fdinfo());
-    } else if let Some(pidfd) = any.and_then(|a| a.downcast_ref::<crate::processes::PidFd>()) {
+    } else if let Some(pidfd) = crate::processes::pidfd_of(&*d.file) {
         out.extend(pidfd.fdinfo());
     } else if let Some(uffd) = crate::userfaultfd::of(&d.file) {
         out.extend(crate::userfaultfd::fdinfo(uffd));

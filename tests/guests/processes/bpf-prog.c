@@ -71,6 +71,9 @@
    namespace's cookie, and those of no arguments; then helpers a socket
    filter may not call, and an instruction reached through the context
    on one path and the stack on another.
+   bpf-prog-context-memory: a scalar and the context, moved or not, where
+   bpf_skb_load_bytes writes and for a map's key, which master refuses
+   with the context in its list of a helper's memory types.
    bpf-prog-attach: socket filters attached to AF_UNIX sockets with
    SO_ATTACH_BPF and run on what they receive: the options' errors
    (SO_ATTACH_BPF, SO_DETACH_FILTER, SO_LOCK_FILTER, SO_GET_FILTER,
@@ -1328,7 +1331,6 @@ static int case_context(void) {
 #undef LOAD_TO
 #undef ZERO_AT
     VERDICT("load bytes to 0", MOV(2, 0), MOV(3, 0), MOV(4, 8), CALL(LOAD_BYTES), EXIT());
-    LOAD_MAPS("load bytes to a scalar", MOV(2, 0), MOV(3, 8), MOV(4, 8), CALL(LOAD_BYTES), EXIT());
     LOAD_MAPS("size not a scalar", MOV(2, 0), MOV_REG(3, 10), ADD(3, -8), MOV_REG(4, 10),
               CALL(LOAD_BYTES), EXIT());
     LOAD_MAPS("load bytes into a read-only value", MOV_REG(6, 1), KEY4(rdonly), CALL(LOOKUP),
@@ -1336,6 +1338,23 @@ static int case_context(void) {
               MOV(0, 0), EXIT());
     LOAD_MAPS("context and stack in one load", MOV_REG(2, 1), LDX_DW(0, 10, -8), JEQ(0, 0, 2),
               MOV_REG(2, 10), ADD(2, -16), LDX_W(0, 2, 0), EXIT());
+    return 0;
+}
+
+/* What master's list of a helper's memory types, which ends with the
+   context, does to a scalar there and to the context. */
+static int case_context_memory(void) {
+    int array = map(2, 4, 8, 1, 0);
+    say("maps %d", array > 0);
+    LOAD_MAPS("load bytes to a scalar", MOV(2, 0), MOV(3, 8), MOV(4, 8), CALL(LOAD_BYTES), EXIT());
+    LOAD_MAPS("load bytes to the context", MOV(2, 0), MOV_REG(3, 1), MOV(4, 8), CALL(LOAD_BYTES),
+              EXIT());
+    LOAD_MAPS("load bytes to the context moved by 8", MOV(2, 0), MOV_REG(3, 1), ADD(3, 8), MOV(4, 8),
+              CALL(LOAD_BYTES), EXIT());
+    LOAD_MAPS("the context for a key", MOV_REG(6, 1), LD_MAP(1, array), MOV_REG(2, 6), CALL(LOOKUP),
+              MOV(0, 0), EXIT());
+    LOAD_MAPS("the context moved by 8 for a key", MOV_REG(6, 1), ADD(6, 8), LD_MAP(1, array),
+              MOV_REG(2, 6), CALL(LOOKUP), MOV(0, 0), EXIT());
     return 0;
 }
 
@@ -5350,6 +5369,7 @@ int main(int argc, char **argv) {
     if (!strcmp(mode, "bpf-prog-excl")) return case_excl();
     if (!strcmp(mode, "bpf-prog-map-hash")) return case_map_hash();
     if (!strcmp(mode, "bpf-prog-context")) return case_context();
+    if (!strcmp(mode, "bpf-prog-context-memory")) return case_context_memory();
     if (!strcmp(mode, "bpf-prog-attach")) return case_attach();
     if (!strcmp(mode, "bpf-prog-corpus")) return case_corpus();
     if (!strcmp(mode, "bpf-prog-classic")) return case_classic();

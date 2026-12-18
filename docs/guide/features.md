@@ -127,7 +127,7 @@ kernel.
 | I/O | `poll`, `ppoll`, `select`, `pselect6`, `vhangup`, `ioctl` (`TCGETS`, `TIOCGWINSZ`, `FIOCLEX`, `FIONCLEX`, `FIONBIO`, `FIOASYNC`, `FIOQSIZE`, `FIGETBSZ`, a socket's `FIOSETOWN`, `SIOCSPGRP`, `FIOGETOWN` and `SIOCGPGRP`, `SIOCATMARK`, `FIONREAD`/`SIOCINQ`, `SIOCOUTQ`, `SIOCGIFFLAGS`, `SIOCSIFFLAGS`, `SIOCGIFINDEX` and `SIOCGIFNAME` of the loopback and veth ends, `INOTIFY_IOC_SETNEXTWD`, the seccomp listener's `SECCOMP_IOCTL_NOTIF_*` (see seccomp below), `FS_IOC_GETFLAGS`, `FS_IOC_SETFLAGS`, `FS_IOC_FSGETXATTR`, `FS_IOC_FSSETXATTR`, and the pseudo-terminals' requests below) |
 | Events | `eventfd`/`eventfd2`, `timerfd_create`/`timerfd_settime`/`timerfd_gettime`, `signalfd`/`signalfd4`, `inotify_init`/`inotify_init1`, `inotify_add_watch`, `inotify_rm_watch`, `fanotify_init`, `fanotify_mark`, `epoll_create`/`epoll_create1`, `epoll_ctl`, `epoll_wait`, `epoll_pwait`, `epoll_pwait2`, `io_uring_setup`, `io_uring_enter`, `io_uring_register` (see below) |
 | Asynchronous I/O | `io_setup`, `io_destroy`, `io_submit`, `io_cancel`, `io_getevents`, `io_pgetevents` (see below) |
-| Sockets | `socket` (`AF_UNIX` streams, packet and datagram sockets; `AF_INET`, `AF_INET6`, `AF_NETLINK` (`NETLINK_ROUTE`, `NETLINK_SOCK_DIAG` and `NETLINK_GENERIC`) and `AF_MCTP` datagrams with a [network](#network) or in a new network namespace, else `EAFNOSUPPORT`), `connect`, `getsockname`, `getpeername`, `bind`, `listen`, `accept` and `accept4` (AF_UNIX streams and packet sockets, and on the guest's own [loopback](#loopback-servers) TCP), `socketpair` (AF_UNIX, `SOCK_STREAM`, `SOCK_SEQPACKET` and `SOCK_DGRAM`, which `SOCK_RAW` makes too; another family's sockets are `EOPNOTSUPP`), `sendto`, `recvfrom`, `sendmsg` and `recvmsg` (passing descriptors with `SCM_RIGHTS`, credentials with `SCM_CREDENTIALS` the sender's pidfd with `SCM_PIDFD` and its thread's with `SCM_PIDFD_THREAD`), `sendmmsg` and `recvmmsg`, `setsockopt` and `getsockopt` (`SOL_SOCKET`), `shutdown` |
+| Sockets | `socket` (`AF_UNIX` streams, packet and datagram sockets; `AF_INET`, `AF_INET6`, `AF_NETLINK` (`NETLINK_ROUTE`, `NETLINK_SOCK_DIAG` and `NETLINK_GENERIC`) and `AF_MCTP` datagrams with a [network](#network) or in a new network namespace, else `EAFNOSUPPORT`), `connect`, `getsockname`, `getpeername`, `bind`, `listen`, `accept` and `accept4` (AF_UNIX streams and packet sockets, and on the guest's own [loopback](#loopback-servers) TCP), `socketpair` (AF_UNIX, `SOCK_STREAM`, `SOCK_SEQPACKET` and `SOCK_DGRAM`, which `SOCK_RAW` makes too; another family's sockets are `EOPNOTSUPP`), `sendto`, `recvfrom`, `sendmsg` and `recvmsg` (passing descriptors with `SCM_RIGHTS`, credentials with `SCM_CREDENTIALS`, the sender's pidfd with `SCM_PIDFD` and its thread's with `SCM_PIDFD_THREAD`), `sendmmsg` and `recvmmsg`, `setsockopt` and `getsockopt` (`SOL_SOCKET`), `shutdown` |
 | Randomness | `getrandom` |
 
 - The `struct iovec` array of `readv`, `writev`, their positioned forms,
@@ -449,7 +449,12 @@ kernel.
   while a shared mapping that may write shows the memfd, and a shared mapping
   of a memfd sealed against writes cannot become writable (`EACCES`).
   `F_SEAL_EXEC` on an executable memfd, which seals writes too, gives `EBUSY`
-  then as well, as since Linux 7.1; earlier kernels add the seals.
+  then as well, as since Linux 7.1; earlier kernels add the seals. As a
+  tmpfs file, a memfd takes its times from the realtime clock and keeps
+  `user.*`, `trusted.*` and `security.*` extended attributes, with no
+  limit on their room, as the kernel's own mount has none, and a
+  `truncate` or an attribute call through its link in `/proc/self/fd`
+  reaches the memfd itself.
 
 - `memfd_secret` makes a file as Linux's secretmem does: regular, empty,
   mode 0600 and one link, open for reading and writing, `/secretmem
@@ -1110,21 +1115,22 @@ kernel.
   control buffer; otherwise the message is lost (`MSG_CTRUNC`) and no
   descriptor is taken. A message sent while neither end passed credentials
   carries none, but for one sent before the listener accepted the
-  connection. `SO_PEERCRED` and `SO_PEERPIDFD` name the peer process as
-  Linux records it, and `SO_PEERCRED` the effective IDs it had then: for a
-  pair, the process that made it, on both ends;
-  for a socket from `socket()`, none (process 0, IDs -1, and
-  `SO_PEERPIDFD` `ENODATA`) until it listens or connects; on a listener,
-  the process that called `listen` (`init_peercred`); on an accepted
-  socket, the connecting process; and on the client, the listener's
-  (`copy_peercred`). `SO_PEERPIDFD` reads a new pidfd of that process
-  (a length too short for its number is `EINVAL`, and makes none); it
-  can only be read (`setsockopt` is `ENOPROTOOPT`). The process in
-  `SCM_CREDENTIALS` and `SO_PEERCRED` is its number in the reader's PID
-  namespace, kept with the message and the socket as Linux keeps its
-  `struct pid`, so it stays once the process is reaped (0 for one the
-  reader's namespace does not number). `SCM_PIDFD` and `SO_PEERPIDFD` give
-  a pidfd of a process already reaped too, as Linux makes them with
+  connection; read with too little room for an `SCM_PIDFD` message, it is
+  `MSG_CTRUNC` all the same, as Linux looks at the room first.
+  `SO_PEERCRED` and `SO_PEERPIDFD` name the peer process as Linux records
+  it, and `SO_PEERCRED` the effective IDs it had then: for a pair, the
+  process that made it, on both ends; for a socket from `socket()`, none
+  (process 0, IDs -1, and `SO_PEERPIDFD` `ENODATA`) until it listens or
+  connects; on a listener, the process that called `listen`
+  (`init_peercred`); on an accepted socket, the connecting process; and on
+  the client, the listener's (`copy_peercred`). `SO_PEERPIDFD` reads a new
+  pidfd of that process (a length too short for its number is `EINVAL`, and
+  makes none); it can only be read (`setsockopt` is `ENOPROTOOPT`). The
+  process in `SCM_CREDENTIALS` and `SO_PEERCRED` is its number in the
+  reader's PID namespace, kept with the message and the socket as Linux
+  keeps its `struct pid`, so it stays once the process is reaped (0 for one
+  the reader's namespace does not number). `SCM_PIDFD` and `SO_PEERPIDFD`
+  give a pidfd of a process already reaped too, as Linux makes them with
   `PIDFD_STALE`, and `PIDFD_GET_INFO` on it gives the exit, which is kept
   from when the socket took the credentials.
 
@@ -1152,6 +1158,14 @@ kernel.
   to it is `EPERM`, after a shutdown's `EPIPE` and before a full queue's
   `EAGAIN`, while a stream send of no bytes passes nothing and gives 0.
   Descriptors already waiting are still read.
+
+- Every AF_UNIX socket takes `SO_RIGHTS_NOTRUNC`, as Linux master does,
+  as an `int` of exactly 4 bytes, 0 or 1: another length is `EINVAL` before
+  the value is read, another value `EINVAL` too, and the option cannot be
+  read (`ENOPROTOOPT`). On Linux it gives a receiver the error in the place
+  of a descriptor a security module refuses, where the descriptors would be
+  cut off there; nothing refuses a descriptor here, so it changes no
+  message and is not kept.
 
 - A socket a listener accepts takes the listener's `SO_PASSCRED`,
   `SO_PASSPIDFD`, `SO_PASSPIDFD_THREAD`, `SO_PASSSEC` and `SO_PASSRIGHTS`
@@ -2846,7 +2860,10 @@ kernel.
   request's `user_data`, operation and flags (with `IOSQE_ASYNC` for one
   that a drain or its operation hands to io-wq), the size of the
   operation's own data, and that data: an `IORING_OP_SOCKET`'s domain, type
-  and protocol, or an `IORING_OP_OPENAT`'s or `_OPENAT2`'s flags (with
+  (without `SOCK_CLOEXEC` and `SOCK_NONBLOCK`) and protocol, an
+  `IORING_OP_CONNECT`'s destination (its family once the address holds
+  it, and for IPv4 or IPv6 its port and address in network order once the
+  address holds them, from 16 and 24 bytes), or an `IORING_OP_OPENAT`'s or `_OPENAT2`'s flags (with
   `O_LARGEFILE` but with `O_PATH`), mode and resolve flags.
   `IO_URING_BPF_FILTER_DENY_REST` refuses every operation without a filter
   yet, and goes on refusing it when a filter is added for it later. The `struct io_uring_bpf` must
@@ -4060,7 +4077,17 @@ kernel.
     `netlink_setsockopt`, a value shorter than an `int` is 0. With
     `NETLINK_PKTINFO`, `recvmsg` gives each datagram's group (0 for one
     to the socket's own port) in a `SOL_NETLINK` `NETLINK_PKTINFO` control
-    message, or `MSG_CTRUNC` when it does not fit.
+    message, or `MSG_CTRUNC` when it does not fit. `SO_PASSCRED` and
+    `SO_PASSSEC` (an `int`, `EINVAL` for less) can be set too, as Linux's
+    `sk_may_scm_recv` lets netlink have them: with the first, `recvmsg`
+    gives the sender's credentials in an `SCM_CREDENTIALS` control message,
+    all 0 for the kernel's messages, and for another socket's the process
+    ID as the sender's PID namespace numbered it and its real user and
+    group IDs, as the receiver's user namespace shows them; a datagram has
+    no security ID, so the second adds no `SCM_SECURITY`. With either and
+    no control buffer, `recvmsg` sets `MSG_CTRUNC`. The socket has no peer:
+    `SO_PEERCRED` is process 0 and IDs of -1, and `SO_PEERGROUPS` and
+    `SO_PEERPIDFD` are `ENODATA`.
     `NETLINK_BROADCAST_ERROR` is only kept, as no notification here tells
     anyone that it was not delivered. A message from the kernel that
     finds the receive buffer full is dropped, with `ENOBUFS` for the next
@@ -5219,6 +5246,10 @@ kernel.
   - **Others:** `getsockname`, `getpeername`, `listen`, `accept`,
     `shutdown` and `socketpair` are `EOPNOTSUPP`; `setsockopt` and
     `getsockopt` of a level but `SOL_SOCKET` and `SOL_MCTP` are `EINVAL`.
+    `SO_PASSCRED`, `SO_PASSSEC`, `SO_PASSPIDFD` and `SO_PASSRIGHTS`, which
+    Linux takes only on AF_UNIX, are `EOPNOTSUPP` both ways, and
+    `SO_PEERPIDFD` and `SO_PEERGROUPS` are `ENODATA`, and `SO_PEERCRED`
+    process 0 and IDs of -1, as the socket has no peer.
 
 - The machine has one NUMA node, node 0. `set_mempolicy` and `mbind` take
   every mode Linux 6.9 has, with its flags, and check the node mask as Linux
@@ -5456,7 +5487,11 @@ kernel.
   which gives a symbolic link `EOPNOTSUPP` since its mode cannot change, and
   `AT_EMPTY_PATH`; glibc's `lchmod` calls it first. `stat` reports only the modification time, with access
   and change times of 0; the host still records both times it is given for a
-  file in a mounted directory. The umask is shared by threads, as `CLONE_FS` shares it on
+  file in a mounted directory. A pipe and a socket keep the modification
+  time `futimens` gives them, or `utimensat` through the descriptor's link,
+  as Linux's `simple_setattr` does; a socket's is 0 until then, as
+  `sock_alloc` leaves it. A FIFO's descriptor sets its file's times, and
+  the times set on a FIFO's file show in its open descriptors too. The umask is shared by threads, as `CLONE_FS` shares it on
   Linux. `fsync` and `fdatasync` succeed on files and directories and give
   `EINVAL` on pipes, sockets and terminals; `fadvise64` is accepted as a hint
   (`EINVAL` for a negative offset or length).
@@ -7030,7 +7065,10 @@ kernel.
   pipe and a pidfd. A pidfd opens as another description of its process,
   as root opens it (pidfs has no `open` of its own): with the access it is
   opened with and `O_NONBLOCK` of its own, even after the process is
-  reaped. Linux checks the inode's mode first, root's 0600 (0700 for a
+  reaped. With `O_PATH` it is a descriptor of its path alone, which the
+  calls that take a pidfd (`pidfd_send_signal`, `waitid`'s `P_PIDFD`,
+  `pidfd_getfd`, `process_madvise`, `process_mrelease`, `setns`, `ioctl`)
+  refuse with `EBADF`, and whose fdinfo shows no process. Linux checks the inode's mode first, root's 0600 (0700 for a
   pidfd), so another user gets `EACCES`; paludarium opens it as for root.
   A removed file of a directory mounted from a host other than Linux,
   which Linux can open, gives `ENXIO` here.
@@ -8810,9 +8848,25 @@ kernel.
   longer struct whose extra part is not zero) and then runs as the `clone` it
   describes; `CLONE_CLEAR_SIGHAND` resets the child's actions as `execve` does.
   `set_tid` is as under the PID namespaces above, and `CLONE_INTO_CGROUP`
-  gives `EINVAL`. `clone` itself reads only
-  the low 32 bits of its flags, as in Linux, so `CLONE_CLEAR_SIGHAND` is
-  `clone3`'s alone.
+  gives `EINVAL`. As in Linux master, `CLONE_AUTOREAP` makes a child that
+  is reaped as it exits, whatever its parent then is, with no signal (a
+  wait for it ends with `ECHILD`); it takes no exit signal and no
+  `CLONE_PARENT`, and the child may not use `CLONE_PARENT` itself
+  (`EINVAL`). `CLONE_NNP` gives the child `no_new_privs`. Neither goes
+  with `CLONE_THREAD` (`EINVAL`). `CLONE_PIDFD` puts a close-on-exec pidfd
+  of the child (of the thread itself with `CLONE_THREAD`) in the caller's
+  table, not in the child's own copy of it, and writes its number:
+  `clone` where `CLONE_PARENT_SETTID` writes the ID, so the two do not go
+  together, `clone3` at its own address, which may not be that one; nor
+  does it go with `CLONE_DETACHED` (`EINVAL`). Where the number cannot be
+  written no child is made (`EFAULT`). Linux master's
+  `CLONE_PIDFD_AUTOKILL` needs `CLONE_PIDFD` and `CLONE_AUTOREAP`, not
+  `CLONE_THREAD` (`EINVAL`), and without `CLONE_NNP` CAP_SYS_ADMIN
+  (`EPERM`); its pidfd shows `O_TRUNC` in `F_GETFL`, and once its last
+  descriptor closes the child gets `SIGKILL`. `clone` itself reads only
+  the low 32 bits of its flags, as in Linux, so `CLONE_CLEAR_SIGHAND`,
+  `CLONE_AUTOREAP`, `CLONE_NNP` and `CLONE_PIDFD_AUTOKILL` are `clone3`'s
+  alone.
 
 - `prctl` supports `PR_SET_NAME`/`PR_GET_NAME` (a name of up to 15 bytes per
   thread, taken from the program's file name at `execve` and inherited by new

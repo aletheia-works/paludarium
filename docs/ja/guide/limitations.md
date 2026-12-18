@@ -117,6 +117,12 @@ paludarium は、まだ若いプロジェクトです。次のことは、今は
   ここと master では不正なディスクリプタの `EBADF` が先です）。また、そうした `preadv` と
   `pwritev` を `/proc/<pid>/io` で数えません。差分テストはこれを比べず、単体テストで
   確かめています。
+- **読み込み専用で開いた `/dev/zero` の共有マッピング**：Linux master（d3ed3a40951c から）と
+  同じく shmem のメモリーなので、読むとページが入り（`Rss` が 4 kB）、`maps` での名前は
+  `/dev/zero (deleted)` です。CI のランナーの Linux 7.0 は匿名メモリーを割り当て、読んでも
+  ゼロページが見えるだけで（`Rss` は 0）、名前は `/dev/zero` です。差分テストが比べるのは、
+  書き込めるようにはならないという両方に共通するところだけで、残りは単体テストで確かめて
+  います。
 - **シグナル、`mq_notify`、`socketpair` で Linux 7.0 と違うところ**：どれも Linux の master に
   従い、7.0 と違うところは単体テストだけで確かめています。別のユーザー名前空間のプロセスへの
   `kill` は、送り手の `uid_map` を書く前でも、`si_uid` に送り手の本当のユーザー ID を見せます
@@ -129,6 +135,14 @@ paludarium は、まだ若いプロジェクトです。次のことは、今は
   （f9e450420da2 から）と同じく、どのファイルにも入ります。CI のランナーの Linux 7.0 では
   fs-verity のあるファイルシステムだけです。差分テストは `stx_attributes` だけを比べ、
   マスクは単体テストで確かめています。ここに fs-verity のファイルはありません。
+- **満杯の tmpfs で、ファイルにあるページへの `userfaultfd` の詰め込み**：
+  マウントが満杯の shmem のファイルを共有で張ったマッピングに `UFFDIO_COPY` や
+  `UFFDIO_ZEROPAGE` をすると、ファイルのページキャッシュに既にあるページは、Linux の master と
+  同じく `EEXIST` になります。master は、ページをマウントに数える前にページキャッシュを
+  見るためです。CI の Linux 7.0 は先に数えるので `ENOMEM` です。master の順はソース
+  （`__mfill_atomic_pte`、`shmem_mfill_filemap_add`）を読んで決めたもので、master のカーネルでは
+  動かしていません。差分テストで比べるのは、どちらも `ENOMEM` になる guard と穴だけで、
+  ファイルにあるページは単体テストで確かめています。
 - **pidfd で Linux 7.0 と違うところ**：どれも Linux の master に従い、7.0 と違うところは
   単体テストだけで確かめています。`PIDFD_GET_INFO` は master の 88 バイトの構造体を埋めます。
   `coredump_code` が `supported_mask` の前にあります（701f7f4fbabb。7.0 の構造体は 80 バイトで、
@@ -400,6 +414,9 @@ paludarium は、まだ若いプロジェクトです。次のことは、今は
   システム全体のファイルは root のもので、新しいモードや所有者を与えられるのは root だけ
   ですが、それは `EPERM` になります。Linux はそれを保ちます。そこに設定した時刻も保たず、
   `stat` はもとの時刻を返します。
+- **パイプの時刻**：名前のないパイプの更新時刻は `futimens` が設定するまで 0 で、読み書きしても
+  変わりません。Linux のパイプは作られた時刻を持ち、書き込むたびに更新時刻を、読むたびに
+  アクセス時刻をその時刻にします。
 - **デバイスのノードとホストの FIFO**：ゲストは root で動きますが、キャラクターデバイスと
   ブロックデバイスの `mknod` は `EPERM` です。paludarium には、それが表すデバイスがないから
   です。マウントしたホストのディレクトリに FIFO を作れるのは Linux のホストだけで、つながる
@@ -587,19 +604,26 @@ paludarium は、まだ若いプロジェクトです。次のことは、今は
   ページの手前までを書いてその数を返します。何も書かずに `EFAULT` になった正規ファイルへの
   書き込みは、時刻と set-user-ID、set-group-ID のビットをそのままにしますが、Linux はすでに時刻を
   更新し、ビットを落としています。
-  netlink と MCTP のソケットの `read` は、データがそのページまで届かなくても `EFAULT` に
-  なりますが、Linux は成功します。ホストのストリーム（標準入力と、マウントしたディレクトリの FIFO と
+  ホストのストリーム（標準入力と、マウントしたディレクトリの FIFO と
   デバイス）は読んだデータを戻せないので、`read` はそのページの手前までしかホストに求めません。手前に
   1 バイトもなければ読まずに `EFAULT` にしますが、Linux では終わりに達したストリームの読み出しは 0 です。正規ファイルの aio の
   `IOCB_CMD_PREAD` と `IOCB_CMD_PREADV` も `EFAULT` になりますが、Linux はそのページの手前まで
-  読みます。netlink と MCTP の `recvmsg` は、メッセージを取る前に `EFAULT` になり、メッセージは
-  キューに残ります。メッセージが短くてそのページに届かないときも、キューが空のとき（Linux では
-  `EAGAIN`）も同じです。これらの `EFAULT` はどれも、フォールトするコピーと同じく `page-faults` を一つ数えますが、
-  Linux はフォールトしないとき（データがそのページに届かない読み出し、`recvmsg`）は数えません。
+  読みます。これらの `EFAULT` はどれも、フォールトするコピーと同じく `page-faults` を一つ数えますが、
+  Linux はフォールトしないとき（データがそのページに届かない読み出し）は数えません。
 - **Linux 7.0 と答えの違う、AF_UNIX のソケットの 2 つ**：Linux master に従うので、差分テストでは
   比べず、ユニットテストで確かめています。4 未満の長さの `SO_PEERPIDFD` は `EINVAL` です
   （fa827805a629）。7.0 は pidfd を作り、番号の一部を渡します。データグラムとパケットの
   ソケットの `SIOCATMARK` は `EOPNOTSUPP` です（d119775f2bad）。7.0.0 は 0 と答えます。
+- **ほかのソケットの `SO_PEERPIDFD` とスレッドの pidfd のオプション**：inet・netlink・MCTP の
+  ソケットは相手のプロセスを記録しないので、`SO_PEERPIDFD` は `ENODATA` です。ただし長さが
+  4 未満なら `EINVAL` です（fa827805a629）。Linux 7.0 は `ENODATA` を返します。
+  `SO_PASSPIDFD_THREAD` と `SO_PEERPIDFD_THREAD` は `EOPNOTSUPP` で断ります（be3a5e06b9a1、
+  e10899b2a0）。どちらもない 7.0 は `ENOPROTOOPT` を返します。これらは Linux master に従うので、
+  ユニットテストで確かめています。差分テストが比べるのは、長さが 4 以上の `SO_PEERPIDFD` だけです。
+- **AF_UNIX のソケットの `SO_RIGHTS_NOTRUNC`**：Linux master に従います（fd8756fa1487、
+  de1c489b57c1）。CI のランナーのカーネルの Linux 7.0 は `ENOPROTOOPT` で断ります。
+  差分テストは、これを 7.0 では比べず、最新のカーネルのジョブ（`unix-rights-notrunc`）で
+  だけ比べます。ユニットテストでも確かめています。
 - **AF_UNIX のソケットのスレッドの pidfd**：`SO_PASSPIDFD_THREAD`・`SCM_PIDFD_THREAD`・
   `SO_PEERPIDFD_THREAD` は Linux master に従います（be3a5e06b9a1、e10899b2a0）。CI の
   ランナーのカーネルの Linux 7.0 にはどれもなく、これらのオプションを `ENOPROTOOPT` で
@@ -776,7 +800,13 @@ paludarium は、まだ若いプロジェクトです。次のことは、今は
   プログラムの一部を断り、"value %lld makes %s pointer be out of bounds" と言うこともあります。また、
   `BPF_LD_ABS`、`BPF_LD_IND`、`bpf_tail_call` のある関数は、関数の外へのジャンプや、終わりから次へ
   抜けることより先に、それを理由に断ります。7.0 は後の二つを先に言います。この二つはユニットテストと、
-  最新のタグのカーネルでだけ一致を求めるケース（`bpf_prog_far`）が確かめます。検証器が
+  最新のタグのカーネルでだけ一致を求めるケース（`bpf_prog_far`）が確かめます。ヘルパーの
+  メモリが取り得る型も master と同じで、最後にコンテキストがあります。ほかの型のレジスタは
+  `ctx` で終わる一覧で断り、そこにあるコンテキストは、オフセットを確かめてから、そのバイトを
+  理由に断ります（"R%d type=ctx expected=fp"。`bpf_skb_load_bytes` ではその後に長さの行が
+  続きます）。7.0 はコンテキストを型ですぐに断り、一覧にコンテキストはありません。これは
+  ユニットテストと、最新のタグのカーネルでだけ一致を求めるケース（`bpf_prog_context_memory`）が
+  確かめます。検証器が
   スカラーについて知ることも master と同じです。master は、レジスタが取り得る値を、値が作る円環の
   上の一つの範囲として持ち、下位 32 ビットについても一つ持ちます。7.0 はそれぞれに符号なしと符号付きの
   範囲を持ちます。そのため、最小や最大の数を越えて戻った和もわかり、どの数でもあり得たときの `!=` は
@@ -1155,7 +1185,12 @@ paludarium は、まだ若いプロジェクトです。次のことは、今は
   `IORING_REGISTER_SEND_MSG_RING` は、スレッドの制限とフィルターに従います（`EACCES`、
   fc66b07da5f4）。7.0 はそのメッセージをどちらにも従わせないので、両方をすり抜けます。
   master が塞いだ制限の穴を写さないための、7.0 に従うことの例外です。テストを走らせる
-  カーネルが直っているかどうかは分からないので、差分テストではこれらを比べません。プロセス全体が
+  カーネルが直っているかどうかは分からないので、差分テストではこれらを比べません。また、フィルターは
+  Linux master と同じく、`IORING_OP_CONNECT` の行き先（899bea8248ce、IPv6 は aa5d5f8e5023 から
+  24 バイト以上）と、`SOCK_CLOEXEC` と `SOCK_NONBLOCK` を除いた `IORING_OP_SOCKET` の型
+  （e66907c3ba22）を見ます。Linux 7.0 は接続にデータを渡さないので、その 24 バイトを求めるフィルターを
+  断り（`EMSGSIZE`）、型にはフラグが残ります。
+  これらを確かめているのは単体テストだけです。プロセス全体が
   終わると、Linux master と同じく（`io_task_group_exiting`、044e5f30b3e0）、そのスレッドが投入した
   要求をすぐに取り消します。差分テストを走らせるカーネルである Linux 7.0 は、ひとりで終わる
   スレッドのものと同じく待たせ続け、要求はファイルの準備ができてから `ECANCELED` で失敗します。
@@ -1330,8 +1365,7 @@ paludarium は、まだ若いプロジェクトです。次のことは、今は
     （`PIDFD_COREDUMPED`、`coredump_signal`、`coredump_code`）を返しません。Linux がそれを記録するのは
     `core_pattern` がコアをプログラムかソケットに渡すときだけで、ここで書くファイル `core`
     では記録しません。後のカーネルがスレッドの pidfd にもプロセスのコアダンプの情報を返す
-    変更（3209535cd39e）もありません。`clone3` は後のカーネルの `CLONE_PIDFD_AUTOKILL` を
-    Linux 7.0 と同じく断ります（`EINVAL`。c8134b5f13ae）。
+    変更（3209535cd39e）もありません。
   - System V IPC の `IPCMNI` は、起動オプション `ipcmni_extend` がないときと同じく、
     いつも 32768 です。
   - POSIX メッセージキューのファイルシステムは、ほかの場所にはマウントできません。
@@ -1546,6 +1580,11 @@ paludarium は、まだ若いプロジェクトです。次のことは、今は
   （7.0.0-1021-aws）と、`mount_setattr` による伝播の変化だけを知らせるもの（7.0.0-1018-aws）が
   あります。差分テストは最新のカーネルでこれを比べ、ランナーのカーネルでは一致しても
   かまいません（[最新のカーネル](../design/quality#the-latest-kernel)）。
+- **`clone3` の新しいフラグの、Linux 7.0 と違うところ**：CI のランナーの Linux 7.0 は、
+  Linux master にある `CLONE_AUTOREAP`、`CLONE_NNP`、`CLONE_PIDFD_AUTOKILL`
+  （a2900f5aa4e7）を断ります
+  （`EINVAL`）。差分テストは、最新のカーネルでだけこれを比べます
+  （[最新のカーネル](../design/quality#the-latest-kernel)）。
 - **空のマウント名前空間の、Linux 7.0 と違うところ**：CI のランナーの Linux 7.0 には、
   Linux master にある `UNSHARE_EMPTY_MNTNS` と `CLONE_EMPTY_MNTNS`（9d4e752a24f7）が
   なく（どちらも `EINVAL`）、名前空間のルートの上にあるマウントの下への

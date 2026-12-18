@@ -430,6 +430,9 @@ pub(crate) struct MctpSocket {
     mode: AtomicU32,
     uid: AtomicU32,
     gid: AtomicU32,
+    /// The modification time `futimens` gives it; 0 until then, as
+    /// `sock_alloc` leaves it.
+    mtime: Mutex<i128>,
     state: Mutex<State>,
 }
 
@@ -448,6 +451,7 @@ pub(crate) fn socket(c: &Context<'_>, a: [u64; 6]) -> Result<Arc<dyn FileHandle>
         flags: AtomicU32::new(2 | (kind & NONBLOCK)),
         inode: crate::files::anonymous_inode(),
         mode: AtomicU32::new(0o140777),
+        mtime: Mutex::new(0),
         uid: AtomicU32::new(credentials.fsuid),
         gid: AtomicU32::new(credentials.fsgid),
         state: Mutex::new(State {
@@ -801,6 +805,7 @@ impl FileHandle for MctpSocket {
             mode: self.mode.load(Ordering::SeqCst),
             uid: self.uid.load(Ordering::SeqCst),
             gid: self.gid.load(Ordering::SeqCst),
+            mtime_ns: *self.mtime.lock().unwrap_or_else(PoisonError::into_inner),
             links: 1,
             ..FileStat::default()
         })
@@ -816,6 +821,14 @@ impl FileHandle for MctpSocket {
         }
         if let Some(gid) = gid {
             self.gid.store(gid, Ordering::SeqCst);
+        }
+        Ok(())
+    }
+    /// `sockfs_setattr` keeps the modification time; the access time is
+    /// not kept, as no file's is here.
+    fn set_times(&self, _: Option<i128>, mtime: Option<i128>) -> Result<(), Errno> {
+        if let Some(mtime) = mtime {
+            *self.mtime.lock().unwrap_or_else(PoisonError::into_inner) = mtime;
         }
         Ok(())
     }
@@ -902,9 +915,10 @@ pub(crate) fn dispatch(
             bytes.try_reserve(len).map_err(|_| Errno::ENOMEM)?;
             bytes.resize(len, 0);
             let (n, length, name) = receive(c, file, socket, &mut bytes, a[3])?;
-            c.mem
-                .write(GuestAddr(a[1]), &bytes[..n])
-                .map_err(|_| Errno::EFAULT)?;
+            // The message is taken: a copy that faults loses it.
+            if c.copy_out(a[1], &bytes[..n]) < n {
+                return Err(Errno::EFAULT);
+            }
             if a[4] != 0 {
                 crate::inet::write_address(c, &name, a[4], a[5])?;
             }
@@ -914,13 +928,17 @@ pub(crate) fn dispatch(
             if a[2] & MSG_CMSG_COMPAT != 0 {
                 return Err(Errno::EINVAL);
             }
-            let header = crate::sockets::message_header(c, a[1], true)?;
+            // `mctp_recvmsg` takes the message and then copies it out up to
+            // the page that faults (`EFAULT`, the message lost).
+            let header = crate::sockets::received_header(c, a[1])?;
             let total = header.iov.iter().map(|(_, len)| len).sum::<usize>();
             let mut bytes = Vec::new();
             bytes.try_reserve(total).map_err(|_| Errno::ENOMEM)?;
             bytes.resize(total, 0);
             let (n, length, name) = receive(c, file, socket, &mut bytes, a[2])?;
-            header.memory().scatter(c, &bytes[..n])?;
+            if header.memory().scatter_in_part(c, &bytes[..n]) < n {
+                return Err(Errno::EFAULT);
+            }
             if header.has_name {
                 if let Some((at, room)) = header.name {
                     let n = room.min(name.len());
@@ -962,6 +980,29 @@ fn receive(
         socket.receive(buf, flags & MSG_PEEK != 0)
     })
 }
+/// A `read` of an MCTP socket into `segments`, not every page of which can
+/// be written ([`crate::files`]'s `read_faulting`): as `mctp_recvmsg`, it
+/// takes the next message and copies it out up to the page that faults,
+/// `EFAULT` when the message reaches that page, which loses it. With
+/// `nowait` it does not wait (`RWF_NOWAIT`).
+pub(crate) fn read_in_part(
+    c: &mut Context<'_>,
+    file: &Arc<dyn FileHandle>,
+    segments: &[(u64, usize)],
+    nowait: bool,
+) -> Result<u64, Errno> {
+    let socket = of(file).ok_or(Errno::EBADF)?;
+    let total = segments.iter().map(|&(_, len)| len).sum::<usize>();
+    let mut bytes = Vec::new();
+    bytes.try_reserve(total).map_err(|_| Errno::ENOMEM)?;
+    bytes.resize(total, 0);
+    let flags = if nowait { MSG_DONTWAIT } else { 0 };
+    let (n, _, _) = receive(c, file, socket, &mut bytes, flags)?;
+    if crate::sockets::scatter_in_part(c, segments, &bytes[..n]) < n {
+        return Err(Errno::EFAULT);
+    }
+    Ok(n as u64)
+}
 /// Reads the `int` of a setsockopt (`EINVAL` for fewer than 4 bytes).
 fn option_int(c: &Context<'_>, at: u64, len: u64) -> Result<i32, Errno> {
     if (len as u32 as i32) < 4 {
@@ -976,7 +1017,10 @@ fn option_int(c: &Context<'_>, at: u64, len: u64) -> Result<i32, Errno> {
 /// `setsockopt`: `SO_SNDBUF` and `SO_RCVBUF` (doubled, as Linux keeps
 /// them), `SO_RCVTIMEO`, and `SOL_MCTP`'s `MCTP_OPT_ADDR_EXT` of an `int`
 /// exactly (`EINVAL`), as `mctp_setsockopt`, which takes no other level
-/// (`EINVAL`). Any other option is `ENOPROTOOPT`.
+/// (`EINVAL`). `SO_PASSCRED`, `SO_PASSSEC`, `SO_PASSPIDFD`,
+/// `SO_PASSPIDFD_THREAD` and `SO_PASSRIGHTS` are, after the `int` they
+/// need, `EOPNOTSUPP`, as Linux takes them only on AF_UNIX (and the first
+/// two on netlink). Any other option is `ENOPROTOOPT`.
 fn set_option(c: &mut Context<'_>, socket: &MctpSocket, a: [u64; 6]) -> Result<u64, Errno> {
     let (level, name, at, len) = (a[1] as u32 as u64, a[2] as u32 as u64, a[3], a[4]);
     match (level, name) {
@@ -1000,6 +1044,10 @@ fn set_option(c: &mut Context<'_>, socket: &MctpSocket, a: [u64; 6]) -> Result<u
                 s.receive_buffer = (value * 2).max(MIN_RECEIVE_BUFFER);
             }
         }
+        (SOL_SOCKET, 16 | 34 | 76 | 83 | 86) => {
+            option_int(c, at, len)?;
+            return Err(EOPNOTSUPP);
+        }
         (SOL_SOCKET, _) => return Err(ENOPROTOOPT),
         (SOL_MCTP, MCTP_OPT_ADDR_EXT) => {
             if len as u32 != 4 {
@@ -1016,6 +1064,11 @@ fn set_option(c: &mut Context<'_>, socket: &MctpSocket, a: [u64; 6]) -> Result<u
 /// `getsockopt`: what [`set_option`] keeps, and `SO_TYPE`, `SO_ERROR`,
 /// `SO_PROTOCOL` and `SO_DOMAIN`. `MCTP_OPT_ADDR_EXT` wants room for an
 /// `int` exactly (`EINVAL`) and writes no length, as `mctp_getsockopt`.
+/// The options [`set_option`] refuses as AF_UNIX's are `EOPNOTSUPP`, as is
+/// `SO_PEERPIDFD_THREAD`, and `SO_PEERPIDFD` finds no peer process
+/// ([`crate::sockets::no_peer_pidfd`]), nor `SO_PEERCRED`
+/// ([`crate::sockets::NO_PEER_CREDENTIALS`]) and `SO_PEERGROUPS`
+/// (`ENODATA`).
 fn get_option(c: &mut Context<'_>, socket: &MctpSocket, a: [u64; 6]) -> Result<u64, Errno> {
     let (level, name, at, len_at) = (a[1] as u32 as u64, a[2] as u32 as u64, a[3], a[4]);
     let len = crate::sockets::option_length(c, len_at)?;
@@ -1045,6 +1098,10 @@ fn get_option(c: &mut Context<'_>, socket: &MctpSocket, a: [u64; 6]) -> Result<u
             7 => s.send_buffer.to_le_bytes().to_vec(),
             8 => s.receive_buffer.to_le_bytes().to_vec(),
             39 => (AF_MCTP as i32).to_le_bytes().to_vec(),
+            16 | 34 | 76 | 83 | 86 | 87 => return Err(EOPNOTSUPP),
+            77 => return Err(crate::sockets::no_peer_pidfd(room)),
+            17 => crate::sockets::NO_PEER_CREDENTIALS.to_vec(),
+            59 => return Err(crate::sockets::ENODATA),
             57 | 71 => crate::sockets::cookie_option(
                 name as u32,
                 room,
@@ -1213,6 +1270,7 @@ mod tests {
             flags: AtomicU32::new(2),
             inode: 1,
             mode: AtomicU32::new(0o140777),
+            mtime: Mutex::new(0),
             uid: AtomicU32::new(0),
             gid: AtomicU32::new(0),
             state: Mutex::new(State {

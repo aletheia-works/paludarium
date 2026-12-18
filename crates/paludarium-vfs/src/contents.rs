@@ -620,6 +620,23 @@ impl Contents {
         }
         Ok(())
     }
+    /// Gives back the pages of the range that [`Self::charge_holes`] took
+    /// in and nothing wrote since, as a `userfaultfd` fill whose entry
+    /// turns out taken removes the page it added (`shmem_mfill_filemap_remove`).
+    pub(crate) fn uncharge_holes(&mut self, offset: u64, len: u64) {
+        let end = offset.saturating_add(len);
+        if end == 0 {
+            return;
+        }
+        let (first, last) = (offset / PAGE, (end - 1) / PAGE);
+        let zero: Vec<u64> = self
+            .pages
+            .range(first..=last)
+            .filter(|(_, page)| matches!(page, Page::Zero))
+            .map(|(&index, _)| index)
+            .collect();
+        self.free(|index| !zero.contains(&index));
+    }
     /// A fault's page at `offset`, taken in through `vma` if the file has
     /// none, and up to date (`shmem_get_folio_gfp` with `SGP_CACHE`).
     pub(crate) fn fault(&mut self, offset: u64, vma: Vma) -> Result<(), Errno> {

@@ -623,4 +623,27 @@ fn no_entry_keeps_write_protection_without_its_registration() {
         .unwrap();
     assert_eq!(write_protected_alone(&m), Vec::<u64>::new());
     m.write(moved, b"w").unwrap();
+
+    // A new mapping over a page, as `MAP_FIXED` makes, and one where an
+    // `munmap` left a hole, start with no entries (`unmap_region`).
+    let (m, _view) = protected();
+    m.map_backed(
+        Placement::Replacing(GuestAddr(at(0))),
+        PAGE_SIZE,
+        Prot::READ_WRITE,
+        MappingKind::Anonymous,
+        Backing::None,
+    )
+    .unwrap();
+    m.unmap_shared(GuestAddr(at(1)), PAGE_SIZE).unwrap();
+    m.map_shared(
+        Some(GuestAddr(at(1))),
+        PAGE_SIZE,
+        Prot::READ_WRITE,
+        MappingKind::Anonymous,
+    )
+    .unwrap();
+    assert_eq!(write_protected_alone(&m), Vec::<u64>::new());
+    write(&m, 0).unwrap();
+    write(&m, 1).unwrap();
 }

@@ -5,7 +5,7 @@ use paludarium_types::{Errno, GuestAddr};
 use std::{
     collections::BTreeMap,
     sync::{
-        Arc, LazyLock, Mutex, PoisonError,
+        Arc, LazyLock, Mutex, OnceLock, PoisonError,
         atomic::{AtomicI32, AtomicU32, AtomicU64, Ordering},
     },
 };
@@ -48,17 +48,38 @@ pub(crate) struct Waiter {
     key: Mutex<Key>,
     /// What a waiter for a priority-inheritance futex has: none for the
     /// other waits.
-    pi: Option<PiWait>,
+    pi: OnceLock<PiWait>,
+    /// What a `FUTEX_WAIT_REQUEUE_PI` waiter is to wait for once
+    /// `FUTEX_CMP_REQUEUE_PI` moves it: none for the other waits.
+    requeue: Option<RequeueTo>,
+}
+/// The priority-inheritance futex a `FUTEX_WAIT_REQUEUE_PI` waiter names,
+/// by its key, and the task that waits, with its priority as
+/// [`PiCaller::prio`] numbers it.
+pub(crate) struct RequeueTo {
+    key: Key,
+    task: u32,
+    prio: i32,
 }
 impl Waiter {
     fn key(&self) -> Key {
         *self.key.lock().unwrap_or_else(PoisonError::into_inner)
     }
+    /// Whether it waits for a priority-inheritance lock, or to be moved
+    /// to one: a wake or a requeue that meets it is `EINVAL`.
+    fn special(&self) -> bool {
+        self.pi.get().is_some() || self.requeue.is_some()
+    }
+    /// Whether `FUTEX_CMP_REQUEUE_PI` moved it to wait for a
+    /// priority-inheritance lock.
+    pub fn requeued(&self) -> bool {
+        self.pi.get().is_some()
+    }
     /// Whether a priority-inheritance lock was handed to it as its owner
     /// ended ([`Futexes::release_pi`]).
     pub fn orphaned(&self) -> bool {
         self.pi
-            .as_ref()
+            .get()
             .is_some_and(|pi| pi.orphaned.load(Ordering::SeqCst))
     }
 }
@@ -199,7 +220,7 @@ fn wake_queue(
             if done {
                 return true;
             }
-            if waiter.pi.is_some() {
+            if waiter.special() {
                 (mixed, done) = (true, true);
                 return true;
             }
@@ -347,6 +368,41 @@ impl Futexes {
         mem: &AddressSpace,
         words: &[Word],
     ) -> Result<Vec<Arc<Waiter>>, Errno> {
+        self.register_words(mem, words, None)
+    }
+    /// Queues a `FUTEX_WAIT_REQUEUE_PI` waiter, task `task` of priority
+    /// `prio` ([`PiCaller::prio`]), on the word at `addr` while it holds
+    /// `value`, for `FUTEX_CMP_REQUEUE_PI` to move to the
+    /// priority-inheritance futex at `to`: first the key of `to`, its page
+    /// writable ([`checked_key`]), then [`Self::register`]'s checks. A wake
+    /// or a requeue that meets it is `EINVAL`, as Linux's are.
+    pub fn register_requeue_pi(
+        &self,
+        mem: &AddressSpace,
+        addr: u64,
+        private: bool,
+        value: u32,
+        to: u64,
+        (task, prio): (u32, i32),
+    ) -> Result<Arc<Waiter>, Errno> {
+        let key = checked_key(mem, to, private, false, true)?;
+        let word = Word {
+            addr,
+            private,
+            numa: false,
+            value,
+            mask: u32::MAX,
+        };
+        let requeue = RequeueTo { key, task, prio };
+        let mut waiters = self.register_words(mem, &[word], Some(requeue))?;
+        Ok(waiters.remove(0))
+    }
+    fn register_words(
+        &self,
+        mem: &AddressSpace,
+        words: &[Word],
+        mut requeue: Option<RequeueTo>,
+    ) -> Result<Vec<Arc<Waiter>>, Errno> {
         let (keys, mut queues) = 'retry: loop {
             let keys = words
                 .iter()
@@ -375,7 +431,8 @@ impl Futexes {
                     state: AtomicU32::new(0),
                     mask: word.mask,
                     key: Mutex::new(key),
-                    pi: None,
+                    pi: OnceLock::new(),
+                    requeue: requeue.take(),
                 });
                 queues.entry(key).or_default().push(waiter.clone());
                 waiter
@@ -394,7 +451,7 @@ impl Futexes {
                     queues.remove(&key);
                 }
             }
-            if waiter.pi.is_some() {
+            if waiter.pi.get().is_some() {
                 self.reorder(&mut queues);
             }
         }
@@ -521,7 +578,7 @@ impl Futexes {
                 kept.push(waiter);
                 continue;
             }
-            if waiter.pi.is_some() {
+            if waiter.special() {
                 mixed = true;
                 kept.push(waiter);
                 continue;
@@ -650,7 +707,7 @@ impl<'a> Priorities<'a> {
         let mut waiting = BTreeMap::new();
         let mut owned: BTreeMap<u32, Vec<&PiWait>> = BTreeMap::new();
         for waiter in queues.values().flatten() {
-            let Some(pi) = &waiter.pi else { continue };
+            let Some(pi) = waiter.pi.get() else { continue };
             if waiter.state.load(Ordering::SeqCst) != 0 {
                 continue;
             }
@@ -722,7 +779,10 @@ impl Futexes {
     /// ends for an owner whose first waiter or what it lends changed.
     fn reorder(&self, queues: &mut BTreeMap<Key, Vec<Arc<Waiter>>>) {
         let mut raises = self.raises();
-        // A move can change which waiter is first, and so what it lends.
+        // A move changes only a waiter's arrival, which orders those of one
+        // `waiter_prio`; whichever of them is first lends a priority of
+        // that same `waiter_prio`, so a second pass moves none. The bound
+        // only keeps a mistake from looping.
         for _ in 0..8 {
             let priorities = Priorities::of(queues, &raises);
             let mut moved = false;
@@ -752,12 +812,14 @@ impl Futexes {
         drop(raises);
         for queue in queues.values_mut() {
             let places: Vec<usize> = (0..queue.len())
-                .filter(|&at| queue[at].pi.is_some() && queue[at].state.load(Ordering::SeqCst) == 0)
+                .filter(|&at| {
+                    queue[at].pi.get().is_some() && queue[at].state.load(Ordering::SeqCst) == 0
+                })
                 .collect();
             let mut waits: Vec<Arc<Waiter>> =
                 places.iter().map(|&at| Arc::clone(&queue[at])).collect();
             waits.sort_by_key(|waiter| {
-                waiter.pi.as_ref().map(|pi| {
+                waiter.pi.get().map(|pi| {
                     (
                         pi.placed.load(Ordering::SeqCst),
                         pi.arrival.load(Ordering::SeqCst),
@@ -786,7 +848,7 @@ impl Futexes {
     pub fn retune(&self, task: u32, prio: i32, nice: bool) {
         let mut queues = self.queues.lock().unwrap_or_else(PoisonError::into_inner);
         for waiter in queues.values().flatten() {
-            if let Some(pi) = &waiter.pi
+            if let Some(pi) = waiter.pi.get()
                 && pi.task == task
                 && waiter.state.load(Ordering::SeqCst) == 0
             {
@@ -824,7 +886,7 @@ fn closes_cycle(
         .values()
         .flatten()
         .filter(|waiter| waiter.state.load(Ordering::SeqCst) == 0)
-        .filter_map(|waiter| waiter.pi.as_ref().map(|pi| (pi.task, &pi.lock)))
+        .filter_map(|waiter| waiter.pi.get().map(|pi| (pi.task, &pi.lock)))
         .collect();
     let mut followed: i64 = 0;
     while let Some(&next) = awaited.get(&owner) {
@@ -873,6 +935,85 @@ fn writable(mem: &AddressSpace, addr: u64) -> Result<(), Errno> {
     }
 }
 
+/// What [`attach_pi`] found.
+enum Attach {
+    /// The word was free and is now the caller's.
+    Taken,
+    /// The lock the caller is to wait for, and the word as it was read.
+    Lock(Arc<PiLock>, u32),
+    /// The word changed under it: start again.
+    Again,
+    /// The word's page is to be brought in to be written first.
+    Fault,
+}
+
+/// The part of [`Futexes::lock_pi`] that, under the queues, reads the word
+/// at `addr` (key `key`) and either takes it, free, for `caller`, or finds
+/// the lock that `caller` is to wait for, with the errors that
+/// [`Futexes::lock_pi`] tells of. With `waiters`, a word it takes gets
+/// `FUTEX_WAITERS` too, as `FUTEX_CMP_REQUEUE_PI` leaves it when it is to
+/// move more waiters behind the one it gives the lock to.
+fn attach_pi(
+    queues: &BTreeMap<Key, Vec<Arc<Waiter>>>,
+    mem: &AddressSpace,
+    addr: u64,
+    key: Key,
+    private: bool,
+    caller: &PiCaller<'_>,
+    waiters: bool,
+) -> Result<Attach, Errno> {
+    let Some(value) = value_locked(mem, addr) else {
+        return Ok(Attach::Fault);
+    };
+    let id = value & FUTEX_TID_MASK;
+    if id == caller.number {
+        return Err(EDEADLK);
+    }
+    if let Some(first) = queues.get(&key).and_then(|queue| queue.first()) {
+        let Some(pi) = first.pi.get() else {
+            return Err(Errno::EINVAL);
+        };
+        // A word marked `FUTEX_OWNER_DIED` without an ID is one whose new
+        // owner has yet to put its ID in.
+        let dead = value & FUTEX_OWNER_DIED != 0 && id == 0;
+        if !dead && id != (caller.number_of)(pi.lock.owner.load(Ordering::SeqCst)) {
+            return Err(Errno::EINVAL);
+        }
+        return Ok(Attach::Lock(Arc::clone(&pi.lock), value));
+    }
+    let free = id == 0;
+    let marked = if free {
+        value & FUTEX_OWNER_DIED | caller.number | if waiters { FUTEX_WAITERS } else { 0 }
+    } else {
+        value | FUTEX_WAITERS
+    };
+    match exchange(mem, addr, value, marked) {
+        Exchange::Done => {}
+        Exchange::Changed(_) => return Ok(Attach::Again),
+        Exchange::Fault => return Ok(Attach::Fault),
+    }
+    if free {
+        return Ok(Attach::Taken);
+    }
+    let Some((owner, shared_space)) = (caller.task_of)(id) else {
+        // The owner may have marked the word as it ended.
+        return match value_locked(mem, addr) {
+            Some(now) if now == marked => Err(ESRCH),
+            Some(_) => Ok(Attach::Again),
+            None => Ok(Attach::Fault),
+        };
+    };
+    if private && !shared_space {
+        return Err(Errno::EPERM);
+    }
+    Ok(Attach::Lock(
+        Arc::new(PiLock {
+            owner: AtomicU32::new(owner),
+        }),
+        value,
+    ))
+}
+
 impl Futexes {
     /// Locks the priority-inheritance futex at `addr` for `caller`
     /// (`FUTEX_LOCK_PI`, `FUTEX_LOCK_PI2` and, with `trylock`,
@@ -914,64 +1055,15 @@ impl Futexes {
         loop {
             let key = checked_key(mem, addr, private, false, true)?;
             let mut queues = self.queues.lock().unwrap_or_else(PoisonError::into_inner);
-            let Some(value) = value_locked(mem, addr) else {
-                drop(queues);
-                writable(mem, addr)?;
-                continue;
-            };
-            let id = value & FUTEX_TID_MASK;
-            if id == caller.number {
-                return Err(EDEADLK);
-            }
-            let first = queues.get(&key).and_then(|queue| queue.first());
-            let lock = if let Some(first) = first {
-                let Some(pi) = &first.pi else {
-                    return Err(Errno::EINVAL);
-                };
-                // A word marked `FUTEX_OWNER_DIED` without an ID is one
-                // whose new owner has yet to put its ID in.
-                let dead = value & FUTEX_OWNER_DIED != 0 && id == 0;
-                if !dead && id != (caller.number_of)(pi.lock.owner.load(Ordering::SeqCst)) {
-                    return Err(Errno::EINVAL);
+            let (lock, value) = match attach_pi(&queues, mem, addr, key, private, caller, false)? {
+                Attach::Taken => return Ok(PiLocked::Taken),
+                Attach::Lock(lock, value) => (lock, value),
+                Attach::Again => continue,
+                Attach::Fault => {
+                    drop(queues);
+                    writable(mem, addr)?;
+                    continue;
                 }
-                Arc::clone(&pi.lock)
-            } else {
-                let free = id == 0;
-                let marked = if free {
-                    value & FUTEX_OWNER_DIED | caller.number
-                } else {
-                    value | FUTEX_WAITERS
-                };
-                match exchange(mem, addr, value, marked) {
-                    Exchange::Done => {}
-                    Exchange::Changed(_) => continue,
-                    Exchange::Fault => {
-                        drop(queues);
-                        writable(mem, addr)?;
-                        continue;
-                    }
-                }
-                if free {
-                    return Ok(PiLocked::Taken);
-                }
-                let Some((owner, shared_space)) = (caller.task_of)(id) else {
-                    // The owner may have marked the word as it ended.
-                    match value_locked(mem, addr) {
-                        Some(now) if now == marked => return Err(ESRCH),
-                        Some(_) => continue,
-                        None => {
-                            drop(queues);
-                            writable(mem, addr)?;
-                            continue;
-                        }
-                    }
-                };
-                if private && !shared_space {
-                    return Err(Errno::EPERM);
-                }
-                Arc::new(PiLock {
-                    owner: AtomicU32::new(owner),
-                })
             };
             // Only a word marked `FUTEX_OWNER_DIED` without an ID lets the
             // lock's owner come here. Linux finds it owns the lock once its
@@ -1007,7 +1099,7 @@ impl Futexes {
                 state: AtomicU32::new(0),
                 mask: u32::MAX,
                 key: Mutex::new(key),
-                pi: Some(PiWait {
+                pi: OnceLock::from(PiWait {
                     lock,
                     task: caller.task,
                     normal: AtomicI32::new(caller.prio),
@@ -1015,10 +1107,150 @@ impl Futexes {
                     arrival: AtomicU64::new(ARRIVALS.fetch_add(1, Ordering::Relaxed)),
                     orphaned: std::sync::atomic::AtomicBool::new(false),
                 }),
+                requeue: None,
             });
             queues.entry(key).or_default().push(Arc::clone(&waiter));
             self.reorder(&mut queues);
             return Ok(PiLocked::Wait(waiter));
+        }
+    }
+
+    /// Moves waiters of the word at `from` to wait for the
+    /// priority-inheritance futex at `to` (`FUTEX_CMP_REQUEUE_PI`), for
+    /// `caller`, as Linux's `futex_requeue` with `requeue_pi`: `EINVAL` for
+    /// a count below 0, the same address twice or `wake` not 1; then the
+    /// keys, that of `to` with its page writable ([`checked_key`]), and
+    /// `EINVAL` when they are the same; then `EAGAIN` when the word at
+    /// `from` is not `compare`. With no waiter, 0. Else the first waiter,
+    /// which must be a `FUTEX_WAIT_REQUEUE_PI` one for `to` (`EINVAL`),
+    /// tries to lock `to` as [`Self::lock_pi`] would for its task, with
+    /// those errors: a free word becomes its, with `FUTEX_WAITERS` when
+    /// `requeue` is not 0, and it wakes owning the lock. Then, in their
+    /// order, waiters move until all but one of those counted are moved
+    /// ones, `requeue` of them: each must be such a waiter for `to`
+    /// (`EINVAL`), and one that would wait for itself is `EDEADLK`; the
+    /// first error stops the moves and is returned, with the waiters
+    /// already moved left where they are. A moved waiter waits for the lock
+    /// as a `FUTEX_LOCK_PI` waiter. Else the count of waiters woken and
+    /// moved.
+    #[allow(clippy::too_many_arguments)]
+    pub fn requeue_pi(
+        &self,
+        mem: &AddressSpace,
+        (from, to): (u64, u64),
+        private: bool,
+        wake: i32,
+        requeue: i32,
+        compare: u32,
+        caller: &PiCaller<'_>,
+    ) -> Result<u64, Errno> {
+        if wake < 0 || requeue < 0 || from == to || wake != 1 {
+            return Err(Errno::EINVAL);
+        }
+        loop {
+            let first = checked_key(mem, from, private, false, false)?;
+            let second = checked_key(mem, to, private, false, true)?;
+            if first == second {
+                return Err(Errno::EINVAL);
+            }
+            let mut queues = self.queues.lock().unwrap_or_else(PoisonError::into_inner);
+            match value_locked(mem, from) {
+                Some(found) if found != compare => return Err(Errno::EAGAIN),
+                Some(_) => {}
+                None => {
+                    drop(queues);
+                    get_user(mem, from)?;
+                    continue;
+                }
+            }
+            if value_locked(mem, to).is_none() {
+                drop(queues);
+                writable(mem, to)?;
+                continue;
+            }
+            let Some(top) = queues.get(&first).and_then(|queue| queue.first()).cloned() else {
+                return Ok(0);
+            };
+            let target = match &top.requeue {
+                Some(target) if top.pi.get().is_none() && target.key == second => target,
+                _ => return Err(Errno::EINVAL),
+            };
+            let mover = PiCaller {
+                task: target.task,
+                number: (caller.number_of)(target.task),
+                prio: target.prio,
+                number_of: caller.number_of,
+                task_of: caller.task_of,
+            };
+            let mut count = 0i64;
+            let lock = match attach_pi(&queues, mem, to, second, private, &mover, requeue != 0)? {
+                Attach::Taken => {
+                    if let Some(queue) = queues.get_mut(&first) {
+                        queue.retain(|waiter| !Arc::ptr_eq(waiter, &top));
+                    }
+                    top.state.store(1, Ordering::SeqCst);
+                    top.token.notify();
+                    count = 1;
+                    Arc::new(PiLock {
+                        owner: AtomicU32::new(target.task),
+                    })
+                }
+                Attach::Lock(lock, _) => lock,
+                Attach::Again => continue,
+                Attach::Fault => {
+                    drop(queues);
+                    writable(mem, to)?;
+                    continue;
+                }
+            };
+            let most = self.max_lock_depth.load(Ordering::SeqCst);
+            let waiting = queues.remove(&first).unwrap_or_default();
+            let mut kept = Vec::new();
+            let mut error = None;
+            for waiter in waiting {
+                if error.is_some() || count > i64::from(requeue) {
+                    kept.push(waiter);
+                    continue;
+                }
+                let task = match &waiter.requeue {
+                    Some(target) if waiter.pi.get().is_none() && target.key == second => {
+                        (target.task, target.prio)
+                    }
+                    _ => {
+                        error = Some(Errno::EINVAL);
+                        kept.push(waiter);
+                        continue;
+                    }
+                };
+                if lock.owner.load(Ordering::SeqCst) == task.0
+                    || closes_cycle(&queues, &lock, task.0, most)
+                {
+                    error = Some(EDEADLK);
+                    kept.push(waiter);
+                    continue;
+                }
+                let raised = Priorities::of(&queues, &self.raises()).effective(task.0);
+                let prio = raised.map_or(task.1, |raised| raised.min(task.1));
+                let _ = waiter.pi.set(PiWait {
+                    lock: Arc::clone(&lock),
+                    task: task.0,
+                    normal: AtomicI32::new(task.1),
+                    placed: AtomicI32::new(waiter_prio(prio)),
+                    arrival: AtomicU64::new(ARRIVALS.fetch_add(1, Ordering::Relaxed)),
+                    orphaned: std::sync::atomic::AtomicBool::new(false),
+                });
+                *waiter.key.lock().unwrap_or_else(PoisonError::into_inner) = second;
+                queues.entry(second).or_default().push(waiter);
+                count += 1;
+            }
+            if !kept.is_empty() {
+                queues.insert(first, kept);
+            }
+            self.reorder(&mut queues);
+            return match error {
+                Some(error) => Err(error),
+                None => Ok(count as u64),
+            };
         }
     }
 
@@ -1062,7 +1294,7 @@ impl Futexes {
                     }
                 };
             };
-            let Some(pi) = &queue[0].pi else {
+            let Some(pi) = queue[0].pi.get() else {
                 return Err(Errno::EINVAL);
             };
             if pi.lock.owner.load(Ordering::SeqCst) != caller.task {
@@ -1102,7 +1334,7 @@ impl Futexes {
     pub fn release_pi(&self, task: u32) {
         let mut queues = self.queues.lock().unwrap_or_else(PoisonError::into_inner);
         for queue in queues.values() {
-            let Some(pi) = queue.first().and_then(|first| first.pi.as_ref()) else {
+            let Some(pi) = queue.first().and_then(|first| first.pi.get()) else {
                 continue;
             };
             if pi.lock.owner.load(Ordering::SeqCst) != task {
@@ -1114,7 +1346,7 @@ impl Futexes {
             else {
                 continue;
             };
-            if let Some(pi) = &heir.pi {
+            if let Some(pi) = heir.pi.get() {
                 pi.lock.owner.store(pi.task, Ordering::SeqCst);
                 pi.orphaned.store(true, Ordering::SeqCst);
             }

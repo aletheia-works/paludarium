@@ -2214,7 +2214,6 @@ still follow 7.0 and are moving to master
   a descriptor's place does not follow them.
 - **Priority-inheritance futexes**: the locks and unlocks work (see
   Features), with these differences from Linux:
-  - `FUTEX_WAIT_REQUEUE_PI` and `FUTEX_CMP_REQUEUE_PI` give `ENOSYS`.
   - The raised priority shows only in `/proc/<pid>/stat`: the emulator
     does not schedule by priority, so the owner does not run sooner.
   - Of the waiters for an owner's several locks, the one that lends its

@@ -3937,6 +3937,9 @@ impl Kernel {
         if matches!(op & !256, 6 | 7 | 8 | 13) {
             return self.futex_pi(thread, mem, a, op, robust.then_some(list32));
         }
+        if matches!(op, 11 | 267 | 12) {
+            return self.futex_requeue_pi(thread, mem, a, op);
+        }
         if !matches!(op, 0 | 9 | 265) {
             return Err(Errno::ENOSYS);
         }
@@ -4087,6 +4090,107 @@ impl Kernel {
         if waiter.orphaned() {
             let number = self.pid_space(thread.tid).number(thread.tid);
             self.group.futexes.claim_pi(mem, a[0], number, &waiter)?;
+        }
+        Ok(0)
+    }
+    /// `FUTEX_WAIT_REQUEUE_PI` (11, with `FUTEX_CLOCK_REALTIME` too) and
+    /// `FUTEX_CMP_REQUEUE_PI` (12), as Linux's.
+    ///
+    /// The wait reads its absolute timeout first (`EFAULT`, then `EINVAL`
+    /// when it is not valid), on `CLOCK_MONOTONIC` of the caller's time
+    /// namespace or, with the flag, `CLOCK_REALTIME`; then the same
+    /// address twice is `EINVAL`, and it waits on `uaddr` while it holds
+    /// `val` ([`crate::futex::Futexes::register_requeue_pi`]). Moved to the
+    /// lock at `uaddr2`, it waits for that as `FUTEX_LOCK_PI` does, and
+    /// returns 0 once the lock is its. A timeout is `ETIMEDOUT`; a signal
+    /// is `EWOULDBLOCK` once it was moved, and before that runs the call
+    /// again, after a handler too (`ERESTARTNOINTR`).
+    ///
+    /// The requeue takes `val` to wake, the timeout argument's low 32 bits
+    /// as the most to move, and `val3` to compare `uaddr` with
+    /// ([`crate::futex::Futexes::requeue_pi`]).
+    fn futex_requeue_pi(
+        &mut self,
+        thread: &mut Thread,
+        mem: &AddressSpace,
+        a: [u64; 6],
+        op: u64,
+    ) -> Result<u64, Errno> {
+        let private = a[1] & 128 != 0;
+        let realtime = op & 256 != 0;
+        let deadline = if op != 12 && a[3] != 0 {
+            let mut b = [0; 16];
+            mem.read(GuestAddr(a[3]), &mut b)
+                .map_err(|_| Errno::EFAULT)?;
+            let seconds = i64::from_le_bytes(b[..8].try_into().map_err(|_| Errno::EINVAL)?);
+            let ns = i64::from_le_bytes(b[8..].try_into().map_err(|_| Errno::EINVAL)?);
+            if seconds < 0 || !(0..1_000_000_000).contains(&ns) {
+                return Err(Errno::EINVAL);
+            }
+            let value = ktime(seconds, ns);
+            Some(if realtime {
+                value
+            } else {
+                crate::namespaces::host_time(self.time_offsets(thread.tid), 1, value)
+            })
+        } else {
+            None
+        };
+        let sched = self.group.sched(thread.tid);
+        let nice = self.group.nice(thread.tid).unwrap_or(0);
+        let prio = crate::scheduling::normal_prio(sched.policy, sched.priority, nice);
+        if op == 12 {
+            let space = self.pid_space(thread.tid);
+            let processes = &self.processes;
+            let caller = crate::futex::PiCaller {
+                task: thread.tid,
+                number: space.number(thread.tid),
+                prio,
+                number_of: &|task| space.number(task),
+                task_of: &|number| {
+                    let task = space.task(number)?;
+                    Some((task, processes.live_thread_in(task, mem)?))
+                },
+            };
+            return self.group.futexes.requeue_pi(
+                mem,
+                (a[0], a[4]),
+                private,
+                a[2] as u32 as i32,
+                a[3] as u32 as i32,
+                a[5] as u32,
+                &caller,
+            );
+        }
+        if a[0] == a[4] {
+            return Err(Errno::EINVAL);
+        }
+        let waiter = self.group.futexes.register_requeue_pi(
+            mem,
+            a[0],
+            private,
+            a[2] as u32,
+            a[4],
+            (thread.tid, prio),
+        )?;
+        let clock = if realtime {
+            ClockId::Realtime
+        } else {
+            ClockId::Monotonic
+        };
+        match self.futex_sleep(thread, std::slice::from_ref(&waiter), clock, deadline) {
+            Ok(_) => {}
+            Err(Errno(4)) if waiter.requeued() => return Err(Errno::EAGAIN),
+            Err(Errno(4)) => {
+                thread.state.restart = Some(202);
+                thread.state.seccomp_restart = Some(true);
+                return Err(Errno(4));
+            }
+            Err(error) => return Err(error),
+        }
+        if waiter.orphaned() {
+            let number = self.pid_space(thread.tid).number(thread.tid);
+            self.group.futexes.claim_pi(mem, a[4], number, &waiter)?;
         }
         Ok(0)
     }

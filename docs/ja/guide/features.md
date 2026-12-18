@@ -549,6 +549,20 @@ master の動作を確かめており、本物のカーネルとは比べてい�
   行き当たった wake・requeue・`WAKE_OP` は `EINVAL` です。ほかの待ち方の待ち手が先にいるときの
   ロックも `EINVAL` です。
 
+- `FUTEX_WAIT_REQUEUE_PI` は、優先度継承の mutex の条件変数と同じように、ワードで待ちます。
+  `FUTEX_CMP_REQUEUE_PI` に指定のロックへ移されるのを、呼び出し元の時間名前空間の
+  `CLOCK_MONOTONIC`、`FUTEX_CLOCK_REALTIME` 付きならその時計の絶対時刻まで待ちます。
+  requeue は、ワードが `val3` のとき（違えば `EAGAIN`）、1 つを起こし、タイムアウトの引数が
+  示す数まで移します。空いたロックは最初の待ち手のものになり、さらに移すときは
+  `FUTEX_WAITERS` も付きます。その待ち手はロックを持って 0 を返します。ほかの待ち手は、頼まれた
+  数だけ、ロックが持たれていれば 0 でも 1 つ移り、`LOCK_PI` の待ち手と同じく引き上げも込みで
+  ロックを待ち、渡されると 0 を返します。requeue は起こした数と移した数の合計を返します。
+  起こす数が 1 以外、0 未満の数、同じワードを 2 つ、ほかの待ち方やほかのロックの待ち手は
+  `EINVAL` です。ロックを持っている待ち手や自分を待つことになる待ち手は `EDEADLK` で、その
+  待ち手は元のワードに残り、それより前に移したものは移ったままです。この待ち手に行き当たった
+  wake や requeue は `EINVAL` です。シグナルは、移されるまではハンドラーの後でも待ちを
+  もう一度行わせ、移された後は `EWOULDBLOCK` を返させます。
+
 - futex2 の呼び出しは、32 ビットのワードと `FUTEX2_PRIVATE`・`FUTEX2_NUMA`・`FUTEX2_MPOL` を
   Linux と同じ順に確かめて受け付けます。ほかの大きさやフラグは `EINVAL` です。`futex_wake` と
   `futex_wait` は、`FUTEX_WAKE_BITSET` と `FUTEX_WAIT_BITSET` に、`CLOCK_REALTIME` か

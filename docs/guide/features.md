@@ -632,6 +632,24 @@ kernel.
   waiter for the lock is `EINVAL`, as is a lock with a waiter of the other
   waits first.
 
+- `FUTEX_WAIT_REQUEUE_PI` waits on a word, as a condition variable of
+  priority-inheritance mutexes does, for `FUTEX_CMP_REQUEUE_PI` to move it
+  to the lock it names, until an absolute time on `CLOCK_MONOTONIC` in the
+  caller's time namespace or, with `FUTEX_CLOCK_REALTIME`, on that clock.
+  The requeue wakes 1 and moves up to the count its timeout argument
+  gives, once the word holds `val3` (`EAGAIN`). A free lock goes to the
+  first waiter, with `FUTEX_WAITERS` when more are to be moved, and it
+  returns 0 owning it. The others, as many as asked and one even for none
+  when the lock is held, wait for the lock as `LOCK_PI` waiters do, with
+  the raise, and return 0 once it is handed to them. The requeue returns
+  how many it woke and moved. A wake count other than 1, a count below 0,
+  the same word twice, a waiter of another wait or for another lock are
+  `EINVAL`, and a waiter that owns the lock or would wait for itself is
+  `EDEADLK`, which leaves it on its word and those moved before it moved.
+  A wake or a requeue that meets such a waiter is `EINVAL`. A signal runs
+  the wait again, after a handler too, until it is moved, and then gives
+  `EWOULDBLOCK`.
+
 - The futex2 calls take 32-bit words with `FUTEX2_PRIVATE`, `FUTEX2_NUMA`
   and `FUTEX2_MPOL`, checked in Linux's order. Other sizes and flags give
   `EINVAL`. `futex_wake` and `futex_wait` are `FUTEX_WAKE_BITSET` and

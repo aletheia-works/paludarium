@@ -1736,10 +1736,6 @@ impl Network {
         }
         self.noarp(index, IpAddr::V6(group), Some(now));
     }
-    /// This namespace answers what came from `from` to its `to` at `now`
-    /// (a TCP handshake's, or ICMP's port unreachable): what it sends back
-    /// takes its neighbour of `from`, as a packet of its own would
-    /// ([`Self::reach`]), of the protocol and ports `keys`.
     /// The TTL of what the namespace sends itself, as ICMP does, to one
     /// address out through the device `out` by a route of the hoplimit
     /// metric `metric`: the metric, unless 0, else `ip_default_ttl`, or the
@@ -1758,6 +1754,10 @@ impl Network {
             .map_or(devices.all6.hop_limit, |device| device.conf6.hop_limit);
         u8::try_from(limit).unwrap_or(arrival::HOPS)
     }
+    /// This namespace answers what came from `from` to its `to` at `now`
+    /// (a TCP handshake's, or ICMP's port unreachable): what it sends back
+    /// takes its neighbour of `from`, as a packet of its own would
+    /// ([`Self::reach`]), of the protocol and ports `keys`.
     fn reply(
         &self,
         answer: &Back,

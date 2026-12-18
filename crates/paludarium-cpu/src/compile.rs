@@ -76,17 +76,20 @@ impl DecodeCache {
     /// The compiled code of the block in `slot`, compiling it with
     /// `compiler` when it has been entered often enough: on its second
     /// entry if a block at its address was compiled before (`Slot::hot`).
+    /// It is lent, not cloned: an entry then costs no count of the
+    /// [`Arc`]'s references, and nothing drops the code while it runs, as
+    /// running it reaches only the CPU state and the memory.
     fn compiled(
         &mut self,
         slot: usize,
         compiler: &dyn Compiler,
         decode_on: impl FnOnce(&mut Code, usize),
-    ) -> Option<Arc<dyn CompiledBlock>> {
+    ) -> Option<&dyn CompiledBlock> {
         let s = &mut self.slots[slot];
         match s.compiled {
             NOT_COMPILED => return None,
             0 => {}
-            n => return self.compiled.get(n as usize - 1).cloned(),
+            n => return self.compiled.get(n as usize - 1).map(|c| &**c),
         }
         s.runs = s.runs.saturating_add(1);
         if s.runs < compiler.threshold() && !(s.hot && s.runs >= 2) {
@@ -100,9 +103,9 @@ impl DecodeCache {
                 // The next entry compiles the block again, whole.
                 s.compiled = 0;
             }
-            return compiled;
+            return compiled.map(|n| &*self.compiled[n]);
         }
-        self.compile(slot, compiler)
+        self.compile(slot, compiler).map(|n| &*self.compiled[n])
     }
 
     /// Makes the block in `slot` as long as it can be, with the instructions
@@ -129,9 +132,11 @@ impl DecodeCache {
         true
     }
 
+    /// Compiles the block in `slot`, and returns where in
+    /// [`Self::compiled`] its code is.
     #[cold]
     #[inline(never)]
-    fn compile(&mut self, slot: usize, compiler: &dyn Compiler) -> Option<Arc<dyn CompiledBlock>> {
+    fn compile(&mut self, slot: usize, compiler: &dyn Compiler) -> Option<usize> {
         let range = self.slots[slot].range();
         let forms: Vec<Form> = range
             .map(|i| (self.code.decoded[i], self.code.instructions[i].rip.0))
@@ -160,13 +165,13 @@ impl DecodeCache {
                 }
             }
         }
-        self.compiled.push(compiled.clone());
+        self.compiled.push(compiled);
         self.slots[slot].compiled = u32::try_from(self.compiled.len()).unwrap_or(NOT_COMPILED);
         if self.compiled_at.len() >= MAX_COMPILED_AT {
             self.compiled_at.clear();
         }
         self.compiled_at.insert(self.slots[slot].rip);
-        Some(compiled)
+        Some(self.compiled.len() - 1)
     }
 }
 

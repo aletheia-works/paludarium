@@ -13,9 +13,14 @@
 //! `F_GET_FILE_RW_HINT` and `F_SET_FILE_RW_HINT` are gone from Linux, and
 //! `fcntl` gives `EINVAL` for them as for any command it does not know.
 //!
-//! The table keeps a hint by the file's device and inode number for as long
-//! as the machine runs, where Linux forgets it with the inode (the
-//! limitations page says when that shows).
+//! The table keeps a hint by the file's device and inode number, with the
+//! machine's page caches. A number can come back for another file: a file
+//! system may give a removed file's number to a new one, and a tmpfs
+//! mounted again takes a freed device and numbers its files from the start.
+//! So a hint goes when a file is made under its number, when its file's last
+//! name is removed and no description or mapping holds the file, and with
+//! its device's superblock. Linux forgets it with the inode; the
+//! limitations page says where the two differ.
 
 use crate::files::Descriptor;
 use crate::record_locks::Key;
@@ -40,6 +45,28 @@ impl WriteHints {
         let hints = self.0.lock().unwrap_or_else(PoisonError::into_inner);
         hints.get(&key).copied().map_or(0, u64::from)
     }
+    /// No file has a hint: the common case, which spares the file system
+    /// calls the hooks below would make.
+    pub(crate) fn is_empty(&self) -> bool {
+        self.0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .is_empty()
+    }
+    /// The inode under `key` is gone, or a new one took its number.
+    pub(crate) fn forget(&self, key: Key) {
+        self.0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(&key);
+    }
+    /// The superblock of `device` is gone, and with it its inodes.
+    pub(crate) fn forget_device(&self, device: u64) {
+        self.0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .retain(|&(known, _), _| known != device);
+    }
     fn set(&self, key: Key, hint: u8) {
         let mut hints = self.0.lock().unwrap_or_else(PoisonError::into_inner);
         if hint == 0 {
@@ -54,7 +81,7 @@ impl WriteHints {
 /// file `d` opens, with the hint at `arg`.
 pub(crate) fn fcntl(c: &Context<'_>, d: &Descriptor, cmd: u64, arg: u64) -> Result<u64, Errno> {
     let key = crate::record_locks::key(c, d)?;
-    let hints = c.processes.write_hints();
+    let hints = &c.files.caches.write_hints;
     if cmd == GET {
         crate::syscalls::copy_whole(c.mem, arg, &hints.get(key).to_le_bytes())?;
         return Ok(0);

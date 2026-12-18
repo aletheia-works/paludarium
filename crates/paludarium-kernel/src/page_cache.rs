@@ -48,6 +48,8 @@ pub(crate) struct PageCaches {
     reads: Mutex<HashMap<Key, u64>>,
     /// The leases on the machine's files (`F_SETLEASE`).
     pub(crate) leases: Mutex<Vec<crate::leases::Lease>>,
+    /// The write lifetime hints of the machine's files (`F_SET_RW_HINT`).
+    pub(crate) write_hints: crate::write_hints::WriteHints,
     /// The machine's inotify watches, which its files' changes are told to.
     pub(crate) notify: Arc<crate::inotify::Notifier>,
     /// Whether any of the machine's files was ever made immutable or
@@ -2081,6 +2083,17 @@ pub(crate) struct CoherentFs {
 }
 
 impl CoherentFs {
+    /// A file was made at `path`: a hint an earlier inode of its number
+    /// left goes ([`crate::write_hints`]).
+    fn made(&self, path: &[u8]) {
+        if !self.caches.write_hints.is_empty()
+            && let Ok(stat) = self.inner.metadata(path, false)
+        {
+            self.caches
+                .write_hints
+                .forget((self.inner.device(path), stat.inode));
+        }
+    }
     pub(crate) fn new(inner: Arc<dyn FileSystem>, caches: Arc<PageCaches>) -> Self {
         let whole = Arc::clone(&inner);
         CoherentFs {
@@ -2183,6 +2196,10 @@ impl HostFs for CoherentFs {
         // `IN_CREATE`, an old one emptied `IN_MODIFY`.
         let existed = (notify.watching() && flags & (O_CREAT | O_TRUNC) != 0)
             .then(|| lookup().ok().map(|(_, stat)| stat));
+        // Whether the open makes the file, for the write hints: only looked
+        // at while some file has one.
+        let making =
+            flags & O_CREAT != 0 && !self.caches.write_hints.is_empty() && lookup().is_err();
         // Nothing is made or emptied on a read-only mount, whatever the
         // calls before found.
         if flags & (O_CREAT | O_TRUNC) != 0
@@ -2229,6 +2246,11 @@ impl HostFs for CoherentFs {
         let created = matches!(existed, Some(None)) && flags & O_CREAT != 0;
         if created {
             notify.created(&*self.inner, path);
+        }
+        if making && let Ok(stat) = inner.stat() {
+            self.caches
+                .write_hints
+                .forget((self.inner.device(path), stat.inode));
         }
         let file = CoherentFile {
             inner,
@@ -2279,16 +2301,23 @@ impl HostFs for CoherentFs {
     }
     fn mkdir(&self, path: &[u8], mode: u32) -> Result<(), Errno> {
         self.inner.mkdir(path, mode)?;
+        self.made(path);
         self.caches.notify.created(&*self.inner, path);
         Ok(())
     }
     fn make_socket(&self, path: &[u8], mode: u32) -> Result<FileStat, Errno> {
         let stat = self.inner.make_socket(path, mode)?;
+        self.caches
+            .write_hints
+            .forget((self.inner.device(path), stat.inode));
         self.caches.notify.created(&*self.inner, path);
         Ok(stat)
     }
     fn make_fifo(&self, path: &[u8], mode: u32) -> Result<FileStat, Errno> {
         let stat = self.inner.make_fifo(path, mode)?;
+        self.caches
+            .write_hints
+            .forget((self.inner.device(path), stat.inode));
         self.caches.notify.created(&*self.inner, path);
         Ok(stat)
     }
@@ -2296,7 +2325,18 @@ impl HostFs for CoherentFs {
         let notify = &self.caches.notify;
         let removed = notify.before_removal(&*self.inner, path);
         let places = self.caches.before_unlink(&self.inner, &self.whole, path);
+        // The file's last name, whose inode ends once nothing holds it.
+        let ending = (!self.caches.write_hints.is_empty())
+            .then(|| self.inner.metadata(path, false).ok())
+            .flatten()
+            .filter(|stat| directory || stat.links <= 1)
+            .map(|stat| (self.inner.device(path), stat.inode));
         self.inner.unlink(path, directory)?;
+        if let Some(key) = ending
+            && !self.caches.held(key)
+        {
+            self.caches.write_hints.forget(key);
+        }
         // `d_delete`: an open description's dentry stays, unhashed.
         for place in &places {
             place
@@ -2313,6 +2353,11 @@ impl HostFs for CoherentFs {
     /// taken away, as Linux's `d_path` names a file `O_TMPFILE` made.
     fn tmpfile(&self, dir: &[u8], flags: u32, mode: u32) -> Result<Arc<dyn FileHandle>, Errno> {
         let inner = self.inner.tmpfile(dir, flags, mode)?;
+        if let Ok(stat) = inner.stat() {
+            self.caches
+                .write_hints
+                .forget((self.inner.device(dir), stat.inode));
+        }
         let mut path = crate::files::resolved_in(&*self.inner, dir).unwrap_or_else(|| dir.to_vec());
         if path.last() != Some(&b'/') {
             path.push(b'/');
@@ -2357,6 +2402,7 @@ impl HostFs for CoherentFs {
     }
     fn symlink(&self, target: &[u8], path: &[u8]) -> Result<(), Errno> {
         self.inner.symlink(target, path)?;
+        self.made(path);
         self.caches.notify.created(&*self.inner, path);
         Ok(())
     }

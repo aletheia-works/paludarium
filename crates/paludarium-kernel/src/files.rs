@@ -361,10 +361,14 @@ fn released_to_notifiers(
         }
     })));
     let notify = Arc::downgrade(&caches.notify);
+    let hints = Arc::downgrade(caches);
     table.set_superblock_hook(Some(Arc::new(move |device| {
         if let Some(notify) = notify.upgrade() {
             notify.unmounted(device);
             notify.fan.superblock_gone(device);
+        }
+        if let Some(caches) = hints.upgrade() {
+            caches.write_hints.forget_device(device);
         }
     })));
     mounts_to_fanotify(table, caches, crate::namespaces::FIRST_MOUNT_INODE);

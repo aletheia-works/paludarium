@@ -790,10 +790,14 @@ still follow 7.0 and are moving to master
   `F_SEAL_GROW` is refused whole (`EPERM`) unless it starts below an earlier
   2 MiB boundary, where 7.0 writes up to the last page boundary within the
   file.
-- **Write hints kept by inode number**: `F_SET_RW_HINT`'s hint stays with the
-  file's device and inode number for as long as paludarium runs, where Linux
-  drops it with the inode. A new file that takes a removed file's inode
-  number starts with that file's hint, where on Linux it starts with none.
+- **Write hints kept by inode number**: `F_SET_RW_HINT`'s hint is kept by
+  the file's device and inode number, where Linux keeps it on the inode. It
+  goes when paludarium makes a file under that number, when the file's last
+  name is removed and nothing holds the file, and when the device's
+  superblock goes. A file that a host program outside paludarium makes under
+  a removed file's number starts with that file's hint, where on Linux it
+  starts with none. A host file keeps its hint while no description holds
+  it, where Linux loses it if it evicts the inode.
 - **Buffers checked whole before a copy**: some calls check that the
   whole buffer can be read or written before they copy, and give `EFAULT`
   if any page of it cannot, where Linux copies only what it needs, up to

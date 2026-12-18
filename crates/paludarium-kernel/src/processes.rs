@@ -473,8 +473,6 @@ pub struct Processes {
     proc_owners: crate::proc::Owners,
     /// The machine's FIFOs, which every process opening one joins.
     fifos: Arc<crate::fifo::Fifos>,
-    /// The files' write lifetime hints (`fcntl`'s `F_SET_RW_HINT`).
-    write_hints: crate::write_hints::WriteHints,
     /// The machine's virtual CPUs, which threads with `rseq` run on.
     pub(crate) cpus: Arc<crate::rseq::Cpus>,
     /// The bytes the users' POSIX message queues charge.
@@ -545,7 +543,6 @@ impl Processes {
             locks: crate::record_locks::Locks::default(),
             proc_owners: crate::proc::Owners::default(),
             fifos: Arc::default(),
-            write_hints: crate::write_hints::WriteHints::default(),
             cpus: Arc::default(),
             mqueue_charges: Arc::default(),
             secret_pages: Arc::default(),
@@ -1813,9 +1810,6 @@ impl Processes {
     }
     pub(crate) fn fifos(&self) -> Arc<crate::fifo::Fifos> {
         Arc::clone(&self.fifos)
-    }
-    pub(crate) fn write_hints(&self) -> &crate::write_hints::WriteHints {
-        &self.write_hints
     }
     /// The soft limit of `resource` of process `pid`, or infinity for a
     /// process that is gone.

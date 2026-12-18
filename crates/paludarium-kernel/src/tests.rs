@@ -3345,6 +3345,55 @@ fn write_hints_belong_to_the_inode() {
 }
 
 #[test]
+fn a_write_hint_ends_with_its_inode() {
+    let mut f = fixture();
+    let (none, tmpfs, dir, file, word) =
+        (DATA, DATA + 0x10, DATA + 0x20, DATA + 0x40, DATA + 0x800);
+    f.mem.write(GuestAddr(none), b"none\0").unwrap();
+    f.mem.write(GuestAddr(tmpfs), b"tmpfs\0").unwrap();
+    f.mem.write(GuestAddr(dir), b"/hint-mount\0").unwrap();
+    f.mem.write(GuestAddr(file), b"/hint-mount/f\0").unwrap();
+    let get = |f: &mut Fixture, fd: u64| {
+        f.mem.write_u64(GuestAddr(word), u64::MAX).unwrap();
+        assert_eq!(f.ret(72, &[fd, 1035, word]), 0);
+        f.mem.read_u64(GuestAddr(word)).unwrap()
+    };
+    assert_eq!(f.ret(83, &[dir, 0o755]), 0);
+    assert_eq!(f.ret(165, &[none, dir, tmpfs, 0, 0]), 0);
+    let fd = f.ret(2, &[file, 0o102, 0o644]);
+    f.mem.write_u64(GuestAddr(word), 3).unwrap();
+    assert_eq!(f.ret(72, &[fd, 1036, word]), 0);
+    assert_eq!(f.ret(3, &[fd]), 0);
+    // A file made again where one was removed is a new inode, though the
+    // file system may give it the removed one's number.
+    assert_eq!(f.ret(87, &[file]), 0);
+    let fd = f.ret(2, &[file, 0o102, 0o644]);
+    assert_eq!(get(&mut f, fd), 0);
+    f.mem.write_u64(GuestAddr(word), 3).unwrap();
+    assert_eq!(f.ret(72, &[fd, 1036, word]), 0);
+    // Removed while open, the inode stays, and its hint with it.
+    assert_eq!(f.ret(87, &[file]), 0);
+    assert_eq!(get(&mut f, fd), 3);
+    assert_eq!(f.ret(3, &[fd]), 0);
+    let fd = f.ret(2, &[file, 0o102, 0o644]);
+    f.mem.write_u64(GuestAddr(word), 3).unwrap();
+    assert_eq!(f.ret(72, &[fd, 1036, word]), 0);
+    assert_eq!(f.ret(3, &[fd]), 0);
+    let root = f.ret(2, &[dir, 0o200000, 0]);
+    f.mem.write_u64(GuestAddr(word), 4).unwrap();
+    assert_eq!(f.ret(72, &[root, 1036, word]), 0);
+    assert_eq!(f.ret(3, &[root]), 0);
+    // A tmpfs mounted again takes the freed device and numbers its files
+    // from the start: the same numbers, other inodes.
+    assert_eq!(f.ret(166, &[dir, 0]), 0);
+    assert_eq!(f.ret(165, &[none, dir, tmpfs, 0, 0]), 0);
+    let fd = f.ret(2, &[file, 0o102, 0o644]);
+    assert_eq!(get(&mut f, fd), 0);
+    let root = f.ret(2, &[dir, 0o200000, 0]);
+    assert_eq!(get(&mut f, root), 0);
+}
+
+#[test]
 fn cachestat_counts_a_files_allocated_pages_in_a_range() {
     let mut f = fixture();
     let (path, range, out) = (DATA + 0x100, DATA + 0x200, DATA + 0x300);

@@ -656,6 +656,9 @@ mod linux {
         bpf_prog_testrun => ("bpf-prog-testrun", "bpf-prog", root),
         // Its maps need CAP_BPF.
         bpf_prog_udp => ("bpf-prog-udp", "bpf-prog", root),
+        // Its maps need CAP_BPF. Master keeps a value's pointer's fixed and
+        // variable offsets in one (022ac0750883), which 7.0 keeps apart.
+        bpf_prog_value_offsets => ("bpf-prog-value-offsets", "bpf-prog", root, latest),
         // Its maps need CAP_BPF.
         bpf_prog_verify => ("bpf-prog-verify", "bpf-prog", root),
         // It needs CAP_BPF. Master knows a read of the stack is 0 where its
@@ -703,6 +706,7 @@ mod linux {
         copy_out_taken_vector => ("copy-out-taken-vector", "copy-out"),
         copy_out_tty => ("copy-out-tty", "copy-out"),
         copy_out_userfaultfd => ("copy-out-userfaultfd", "copy-out-security"),
+        copy_out_write => ("copy-out-write", "copy-out-ipc"),
         dnotify_calls => ("dnotify-calls", "inotify"),
         dnotify_events => ("dnotify-events", "inotify"),
         // Writes fs.dir-notify-enable.
@@ -1607,6 +1611,10 @@ mod linux {
         processes_uts_sysctl => ("uts-sysctl", "process", root),
         processes_uts_sysctl_poll => ("uts-sysctl-poll", "process", root),
         processes_vdso_mappings => ("vdso-mappings", "process"),
+        // Linux master's vDSO has the robust futex unlock functions, and its
+        // kernel clears the pending operation of one a trap stopped after
+        // its swap; 7.0 has neither.
+        processes_vdso_robust_unlock => ("vdso-robust-unlock", "process", latest),
         processes_vector_flags => ("vector-flags", "process"),
         processes_vma_merges => ("vma-merges", "process"),
         processes_vma_names => ("vma-names", "process"),

@@ -766,10 +766,7 @@ still follow 7.0 and are moving to master
   file, a pipe or an AF_UNIX stream takes the bytes before such a page, as
   on Linux, but one to another file (a terminal, an inet socket, among
   others) gives `EFAULT`, where Linux's write to many of them takes the
-  bytes before the page and returns their count; one to `/dev/null` gives
-  `EFAULT`, where Linux copies nothing and succeeds. aio's and io_uring's
-  writes give `EFAULT` too, where Linux's of a regular file write up to the
-  page. A regular file's write that gives `EFAULT` with nothing written
+  bytes before the page and returns their count. A regular file's write that gives `EFAULT` with nothing written
   leaves its times and set-user-ID and set-group-ID bits as they were,
   where Linux has already updated the times and cleared the bits. A
   `read` of a stream of the host's (standard input, or a FIFO or a device
@@ -779,8 +776,7 @@ still follow 7.0 and are moving to master
   `IOCB_CMD_PREAD` and `IOCB_CMD_PREADV` of a regular file give `EFAULT`,
   where Linux reads up to the page. Each of these `EFAULT`s counts one
   `page-faults`, as a copy that faults does, where Linux counts none when
-  it does not fault (`/dev/null`, a read whose data does not reach the
-  page).
+  it does not fault (a read whose data does not reach the page).
 - **Two answers of AF_UNIX sockets that Linux 7.0 gives otherwise**: they
   follow Linux master, so the differential tests leave them out and unit
   tests check them. `SO_PEERPIDFD` with a length under 4 is `EINVAL`
@@ -1124,6 +1120,15 @@ still follow 7.0 and are moving to master
   of a spill of 0 together, or of a spill of 0 at an offset it does not
   know, is 0 as in master; Linux 7.0 does not know it, so unit tests and
   `bpf_prog_zero_spills` check it.
+  A pointer to a map's value keeps its fixed and variable offsets in
+  one, as master does: a pointer moved below the value's start and read
+  from at an offset that brings it back is taken, and so is one moved by
+  an index that may be negative and a constant that keeps their sum at
+  least 0, while one whose index and constant may sum below 0 has no
+  greatest offset below 2^29 and is refused; a "map forbidden" line
+  names the least offset. Linux
+  7.0 keeps the fixed offset apart and decides otherwise there, so unit
+  tests and `bpf_prog_value_offsets` check it.
   A store at a variable offset over a spill makes the whole slot bytes
   it does not know, as master and the test machines' Linux (Ubuntu's 7.0,
   which has master's fix) do, where the v7.0 tag leaves the spill's
@@ -2135,8 +2140,11 @@ still follow 7.0 and are moving to master
   `IPV6_PKTINFO`, `IPV6_FLOWINFO`, the extension headers and
   `IPV6_DONTFRAG` (their lengths only), `UDP_SEGMENT`, and `SOL_SOCKET`'s
   `SO_MARK` and `SO_PRIORITY`. A TCP socket's `sendmsg` checks those two
-  as well. A connected TCP socket's `IPV6_UNICAST_HOPS` of -1 reads
-  `all`'s `hop_limit`, where Linux reads its route's device's. No security module is modelled, so `SO_PASSSEC`
+  as well. A connected TCP socket's `IPV6_UNICAST_HOPS` of -1 reads the
+  hop limit of the route its segments take now, where Linux reads the
+  route it kept: after `IP_TOS` or `SO_BINDTODEVICE` drops that, `all`'s
+  `hop_limit` until its next segment, and the old route's after the
+  routes change. No security module is modelled, so `SO_PASSSEC`
   brings no `SCM_SECURITY` and `SO_PEERSEC` is `ENOPROTOOPT`, as on a Linux
   without one; with SELinux, Linux gives the sender's or peer's context, and
   with AppArmor `SO_PEERSEC` gives the peer's label. `SO_RCVTIMEO` and
@@ -2173,6 +2181,16 @@ still follow 7.0 and are moving to master
   eventfds within the emulator, where Linux's `eventfd-id` counts the whole
   system's. Changes the host makes to a mounted directory are not seen, and
   a descriptor's place does not follow them.
+- **Priority-inheritance futexes**: `FUTEX_LOCK_PI`, `FUTEX_LOCK_PI2`,
+  `FUTEX_TRYLOCK_PI`, `FUTEX_UNLOCK_PI` (with `FUTEX_ROBUST_UNLOCK` too),
+  `FUTEX_WAIT_REQUEUE_PI` and `FUTEX_CMP_REQUEUE_PI` give `ENOSYS`, so a
+  C library's priority-inheritance mutexes (`PTHREAD_PRIO_INHERIT`) cannot
+  be used.
+- **The vDSO's robust futex unlock functions**: they and the clearing of
+  the pending operation of a thread stopped inside one are as in Linux
+  master, which the differential tests compare on the latest kernel only:
+  the test machines' 7.0 has neither, so a C library finds no such
+  function there. Unit tests cover the clearing.
 - **Shared futexes in a program's read-only segments**: a word in a
   read-only private mapping of a file is the file's (`get_futex_key`), but
   in the segments `execve` maps, of the program and its interpreter, which

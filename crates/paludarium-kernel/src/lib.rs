@@ -1233,6 +1233,11 @@ pub struct ThreadState {
     /// runs it again, as Linux decides the restart only once `get_signal`
     /// has gone on past the stop ([`Kernel::checkpoint`]).
     pub(crate) stop_rewound: Option<(u64, Option<bool>, bool)>,
+    /// The thread last came into the kernel from user space by an interrupt
+    /// or an exception, not by a system call (Linux master's
+    /// `rseq.event.user_irq`): only then may it have stopped inside a
+    /// robust unlock function of the vDSO ([`Kernel::fixup_robust_unlock`]).
+    pub(crate) interrupted: bool,
     /// `rax` as the syscall now returning found it, upper half and all:
     /// Linux's `orig_ax`, which a restart of that same call puts back.
     pub(crate) syscall_rax: u64,
@@ -2006,6 +2011,49 @@ impl Kernel {
         self.pace.run = None;
     }
 
+    /// A thread that came into the kernel from user space by an interrupt
+    /// or an exception ([`ThreadState::interrupted`]) and stopped inside a
+    /// robust unlock function's critical section of the vDSO with ZF set
+    /// has swapped its futex word to 0 but not yet cleared its robust
+    /// list's pending operation (`rdx`). That is cleared for it, 8 bytes or
+    /// 4, before it takes a signal or ends: a handler may never come back
+    /// to the code, and the robust list's walk at its end would otherwise
+    /// mark a word that may by then be another's (Linux master's
+    /// `futex_fixup_robust_unlock`, 7010c39d8f). A pending operation that
+    /// cannot be cleared and is the thread's own robust list's lets go of
+    /// the list, as a `FUTEX_ROBUST_UNLOCK` wake's does.
+    fn fixup_robust_unlock(&self, thread: &Thread, mem: &AddressSpace) {
+        if !thread.state.interrupted || thread.cpu.rflags & paludarium_cpu::flag::ZF == 0 {
+            return;
+        }
+        let Some(vdso) = mem.vdso() else {
+            return;
+        };
+        let rip = thread.cpu.rip.0;
+        let Some(&(_, _, list32)) =
+            paludarium_loader::vdso::ROBUST_UNLOCK_SECTIONS
+                .iter()
+                .find(|&&(start, end, _)| {
+                    (vdso.wrapping_add(start)..vdso.wrapping_add(end)).contains(&rip)
+                })
+        else {
+            return;
+        };
+        let pending = thread.cpu.gpr[reg::RDX];
+        let width = if list32 { 4 } else { 8 };
+        if mem
+            .write(paludarium_types::GuestAddr(pending), &[0; 8][..width])
+            .is_err()
+            && !list32
+            && self
+                .group
+                .robust_list(thread.tid)
+                .is_some_and(|head| head != 0 && pending == head.wrapping_add(16))
+        {
+            self.group.take_robust_list(thread.tid);
+        }
+    }
+
     /// Delivers an unblocked pending signal at a CPU/Kernel boundary.
     pub fn checkpoint(&mut self, thread: &mut Thread, mem: &AddressSpace) -> Next {
         let next = self.checkpoint_once(thread, mem);
@@ -2047,6 +2095,7 @@ impl Kernel {
         };
         let mut rewound = thread.state.stop_rewound.take();
         if self.group.retired(thread.tid) {
+            self.fixup_robust_unlock(thread, mem);
             return Next::Exit(ExitStatus::Exited(0));
         }
         self.group.register(thread.tid, Arc::clone(&self.inbox));
@@ -2055,6 +2104,7 @@ impl Kernel {
             .seat
             .take(self.inbox.tif(), thread.state.signal_mask);
         if let Some(status) = self.group.status() {
+            self.fixup_robust_unlock(thread, mem);
             return Next::Exit(status);
         }
         if let Some(name) = self.group.take_rename(thread.tid) {
@@ -2159,6 +2209,9 @@ impl Kernel {
         let mut delivered = false;
         // Whether a signal was taken and dropped here with no handler run.
         let mut dropped = false;
+        if signals::next_pending(&thread.state, false).is_some() {
+            self.fixup_robust_unlock(thread, mem);
+        }
         while let Some(index) = signals::next_pending(&thread.state, false) {
             let mut signal = signals::take_pending(&mut thread.state, index);
             // A timer's signal of an earlier setting is dropped as it is
@@ -2449,6 +2502,7 @@ impl Kernel {
             u64::MAX
         };
         thread.state.ptrace.enter(thread.tid, orig_rax);
+        thread.state.interrupted = orig_rax == u64::MAX;
         // As Linux's `pt_regs` keeps them for `/proc/<pid>/syscall`.
         let gpr = &thread.cpu.gpr;
         let call = orig_rax != u64::MAX;

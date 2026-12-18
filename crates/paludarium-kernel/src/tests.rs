@@ -10167,6 +10167,28 @@ mod io_uring {
     }
 
     #[test]
+    fn a_ring_s_write_of_an_unreadable_buffer_goes_as_far_as_the_file_reads_it() {
+        let mut f = fixture();
+        let r = ring(&mut f);
+        f.mem
+            .write(GuestAddr(DATA + 0x100), b"/dev/null\0")
+            .unwrap();
+        let null = f.ret(2, &[DATA + 0x100, 1, 0]);
+        f.mem.write(GuestAddr(DATA + 0x140), b"/pa\0").unwrap();
+        let file = f.ret(2, &[DATA + 0x140, 0o102, 0o600]);
+        // Two pages, the second unmapped.
+        let page = f.ret(9, &[0, 0x2000, 3, 0x22, u64::MAX, 0]);
+        assert_eq!(f.ret(11, &[page + 0x1000, 0x1000]), 0);
+        let found = [
+            one(&mut f, &r, &rw(WRITE, null, 0, page + 0x1000, 16)),
+            one(&mut f, &r, &rw(WRITE, file, 0, page, 0x2000)),
+            one(&mut f, &r, &rw(WRITE, file, 0, page + 0x1000, 16)),
+        ];
+        // /dev/null never reads it; a regular file takes the first page.
+        assert_eq!(found, [16, 0x1000, -14]);
+    }
+
+    #[test]
     fn a_ring_wakes_only_what_waits_for_its_completions() {
         let mut f = fixture();
         let r = ring(&mut f);
@@ -26594,6 +26616,42 @@ fn a_regular_file_write_takes_the_bytes_before_the_fault() {
 }
 
 #[test]
+fn the_memory_devices_count_a_write_of_any_length_unread() {
+    let mut f = fixture();
+    let open = |f: &mut Fixture, path: &[u8]| {
+        let path = put(f, 0, path);
+        f.ret(2, &[path, 1])
+    };
+    let null = open(&mut f, b"/dev/null");
+    let zero = open(&mut f, b"/dev/zero");
+    let full = open(&mut f, b"/dev/full");
+    let enospc = errno(Errno(28));
+    // Up to MAX_RW_COUNT, in more than one piece, from a buffer mostly not
+    // mapped: the devices read none of it, and gather none of it either.
+    let max = 0x7fff_f000;
+    for len in [16, (1 << 20) + 5, 3 << 20, max, u64::from(u32::MAX)] {
+        let counted = len.min(max);
+        assert_eq!(f.ret(1, &[null, DATA, len]), counted);
+        assert_eq!(f.ret(1, &[zero, DATA, len]), counted);
+        assert_eq!(f.ret(18, &[null, DATA, len, 7]), counted);
+        assert_eq!(f.ret(1, &[full, DATA, len]), enospc);
+    }
+    // writev and pwritev add up their buffers.
+    let iov = DATA + 0x100;
+    for (i, length) in [3u64 << 20, 16, 1 << 20].into_iter().enumerate() {
+        let at = iov + 16 * i as u64;
+        f.mem.write(GuestAddr(at), &DATA.to_le_bytes()).unwrap();
+        f.mem
+            .write(GuestAddr(at + 8), &length.to_le_bytes())
+            .unwrap();
+    }
+    let total = (4 << 20) + 16;
+    assert_eq!(f.ret(20, &[null, iov, 3]), total);
+    assert_eq!(f.ret(296, &[zero, iov, 3, 0]), total);
+    assert_eq!(f.ret(20, &[full, iov, 3]), enospc);
+}
+
+#[test]
 fn a_read_fails_only_where_its_data_reaches_the_page_that_is_gone() {
     use std::sync::atomic::Ordering::SeqCst;
     let mut f = fixture();
@@ -27023,4 +27081,79 @@ mod transmit_stamps {
         assert_eq!(send(&mut f, b, NAME, &cmsg(81, 9)) as i64, -22);
         assert_eq!(send(&mut f, b, NAME, &cmsg(37, SOFTWARE)) as i64, -22);
     }
+}
+
+/// Linux master's `futex_fixup_robust_unlock` (7010c39d8f): a thread that
+/// an interrupt stopped inside a robust unlock function's critical section
+/// of the vDSO, after its swap worked (ZF), has the pending operation at
+/// `rdx` cleared before it takes a signal: 8 bytes, or 4 for the 32-bit
+/// list's function. Not without a signal to take, not after a failed swap,
+/// not at the `ret` that ends the section, and not after a system call. A
+/// pending operation that cannot be written and is the thread's own robust
+/// list's lets go of the list. Linux 7.0 has no such functions.
+#[test]
+fn a_signal_clears_the_pending_op_of_an_interrupted_robust_unlock() {
+    use paludarium_cpu::flag;
+    let [(start64, end64, false), (start32, _, true)] =
+        paludarium_loader::vdso::ROBUST_UNLOCK_SECTIONS
+    else {
+        panic!("the sections changed");
+    };
+    let vdso = 0x7000_0000;
+    let pending = DATA + 0x100;
+    let run = |at: u64, zf: bool, signal: bool, call: bool| {
+        let mut f = fixture();
+        f.mem.set_vdso(vdso);
+        f.mem.write_u64(GuestAddr(pending), u64::MAX).unwrap();
+        let rip = GuestAddr(vdso + at);
+        f.thread.cpu.rip = rip;
+        f.thread.cpu.gpr[reg::RDX] = pending;
+        // SIGWINCH, which is ignored, so the thread goes on.
+        if signal {
+            f.kernel.queue_signal(&mut f.thread, 28).unwrap();
+        }
+        let reason = if call {
+            f.thread.cpu.gpr[reg::RAX] = 39; // getpid
+            ExitReason::Syscall { rip }
+        } else {
+            ExitReason::BudgetExhausted { rip }
+        };
+        f.thread.cpu.rflags = if zf { flag::ZF } else { 0 };
+        assert_eq!(f.kernel.handle(&mut f.thread, &f.mem, reason), Next::Resume);
+        f.mem.read_u64(GuestAddr(pending)).unwrap()
+    };
+    assert_eq!(run(start64, true, true, false), 0);
+    assert_eq!(run(start64 + 2, true, true, false), 0);
+    assert_eq!(run(start32, true, true, false), 0xffff_ffff_0000_0000);
+    assert_eq!(run(start64, true, false, false), u64::MAX);
+    assert_eq!(run(start64, false, true, false), u64::MAX);
+    assert_eq!(run(end64, true, true, false), u64::MAX);
+    assert_eq!(run(start64, true, true, true), u64::MAX);
+    // Nor anywhere once the space has no vDSO.
+    let mut f = fixture();
+    f.mem.write_u64(GuestAddr(pending), u64::MAX).unwrap();
+    f.thread.cpu.rip = GuestAddr(vdso + start64);
+    f.thread.cpu.gpr[reg::RDX] = pending;
+    f.thread.cpu.rflags = flag::ZF;
+    f.kernel.queue_signal(&mut f.thread, 28).unwrap();
+    let reason = ExitReason::BudgetExhausted {
+        rip: f.thread.cpu.rip,
+    };
+    assert_eq!(f.kernel.handle(&mut f.thread, &f.mem, reason), Next::Resume);
+    assert_eq!(f.mem.read_u64(GuestAddr(pending)).unwrap(), u64::MAX);
+    // The thread's own list's pending operation, unwritable: the list goes.
+    let mut f = fixture();
+    f.mem.set_vdso(vdso);
+    let head = 0x50_0000;
+    assert_eq!(f.ret(273, &[head, 24]), 0); // set_robust_list
+    f.thread.cpu.rip = GuestAddr(vdso + start64);
+    f.thread.cpu.gpr[reg::RDX] = head + 16;
+    f.thread.cpu.rflags = flag::ZF;
+    f.kernel.queue_signal(&mut f.thread, 28).unwrap();
+    let reason = ExitReason::BudgetExhausted {
+        rip: f.thread.cpu.rip,
+    };
+    assert_eq!(f.kernel.handle(&mut f.thread, &f.mem, reason), Next::Resume);
+    assert_eq!(f.ret(274, &[0, DATA, DATA + 8]), 0); // get_robust_list
+    assert_eq!(f.mem.read_u64(GuestAddr(DATA)).unwrap(), 0);
 }

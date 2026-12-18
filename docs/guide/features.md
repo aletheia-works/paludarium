@@ -243,6 +243,14 @@ kernel.
   seq file keeps the rest for the next read; a read at the end gives 0
   wherever its buffer points.
 
+- `write`, `pwrite64`, `writev` and `pwritev`, and the writes of aio and
+  io_uring from the caller's memory, take from a regular file's buffer, or
+  `/dev/random`'s and `/dev/urandom`'s, the bytes before the page that
+  faults (`EFAULT` when that is nothing). `/dev/null` and `/dev/zero` take
+  every byte without reading one, and `/dev/full` refuses them all
+  (`ENOSPC`), wherever the buffer points; aio has no write of `/dev/full`
+  (`EINVAL`), as it has no `write_iter`.
+
 - Extended attributes stay with a file in memory, through hard links and
   renames and after its last name is gone. As on Linux, `user.*` is for regular
   files, directories and sockets (on others, reading gives `ENODATA` and writing
@@ -602,7 +610,12 @@ kernel.
   `FUTEX_ROBUST_LIST32` the pending operation is 4 bytes. Any other command
   with it gives `ENOSYS`. A word or a pending operation it cannot write gives
   `EFAULT`, and one of the caller's own list's head lets go of the list, as
-  Linux does.
+  Linux does. The vDSO's unlock functions do the same without a call when
+  no one waits (see the vDSO below): a thread that an interrupt or an
+  exception, such as a ptrace single step, stops inside one after its swap
+  worked has its pending operation cleared for it before it takes a signal
+  or ends, as master's `futex_fixup_robust_unlock` does, so a walk of its
+  list at its end never marks a word that may by then be another's.
 
 - `futex`, `epoll` and `eventfd` are implemented inside paludarium, not with the
   host's equivalents, so they behave the same on macOS, Windows and in
@@ -5420,7 +5433,14 @@ kernel.
   `__vdso_clock_gettime`, `__vdso_gettimeofday`, `__vdso_time`,
   `__vdso_getcpu` and `__vdso_clock_getres`, and their weak aliases without
   the prefix, of version `LINUX_2.6`, a C library finds through its
-  dynamic symbols; each makes its system call. Neither `[vvar]` nor
+  dynamic symbols; each makes its system call. So it finds Linux master's
+  `__vdso_futex_robust_list64_try_unlock` and
+  `__vdso_futex_robust_list32_try_unlock`, without aliases, which take a
+  futex word, the caller's TID and a robust list's pending operation: they
+  swap the word from the TID to 0, clear the pending operation (8 bytes, or
+  4) only if that worked, and return what the word was. The space keeps
+  where `[vdso]` is, as Linux's `mm->context.vdso`: a `fork` keeps it, an
+  `mremap` of it moves it, and an `munmap` leaves it. Neither `[vvar]` nor
   `[vvar_vclock]` may be made writable (`EACCES`). `[vvar]` is of pages
   (`VM_MIXEDMAP`), which read as zeros and which `mlock` fills; from outside,
   `process_vm_readv`, `PTRACE_PEEKDATA` and `/proc/<pid>/mem` reach only those
@@ -8162,11 +8182,14 @@ kernel.
   such access"), and none past its end ("R%d max value is outside of the
   allowed memory range"), all `EACCES`; with strict alignment, the
   offset's known bits must align it. Master adds lines of advice after
-  these. 7.0 keeps the fixed offset apart from the variable one, whose
-  greatest value, unsigned, it takes: so an offset that may be negative
-  has none below 2^29, and 7.0 refuses its access even where a fixed one
-  keeps every offset in the value, which master, keeping one offset,
-  takes; here the verifier refuses it. The least offset of the pointer
+  these. The pointer's offsets are the fixed and the variable one in
+  one, as master keeps them, and the instruction's offset is added to
+  them: so a pointer moved below the value's start may be read from at an
+  offset that brings it back, a constant moving it with an index that may
+  be negative may keep its greatest offset small, and a "map
+  forbidden" line names the least offset. 7.0 keeps the fixed offset apart
+  and takes the variable one's greatest value, unsigned, so it decides
+  otherwise there ([Limitations](./limitations)). The least offset of the pointer
   moved, the fixed and the variable one together, must be above -2^29 and
   below 2^29 ("map_value pointer offset %lld is not allowed", `EINVAL`),
   as master asks; 7.0 asks it of each of the two. Such a pointer is not 0

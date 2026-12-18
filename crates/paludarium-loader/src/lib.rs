@@ -896,6 +896,7 @@ fn map_vdso(mem: &mut AddressSpace) -> Result<u64, LoadError> {
         mem.back_with_file(GuestAddr(from), count * PAGE_SIZE, source, 0)
             .map_err(LoadError::Errno)?;
     }
+    mem.set_vdso(text);
     Ok(text)
 }
 

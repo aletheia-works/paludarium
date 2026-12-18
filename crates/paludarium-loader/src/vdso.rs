@@ -4,12 +4,16 @@
 //!
 //! The image is built here from tables. Its interface is Linux's: an
 //! `ET_DYN` object of version `LINUX_2.6` whose functions a C library finds
-//! through its dynamic symbols. Each function makes its system call, which
-//! is what Linux's vDSO itself falls back to when no clock source can be
-//! read from user space, so a program gets what the call gives.
-//! `__vdso_getrandom` and `__vdso_sgx_enter_enclave` are not there: the
-//! first's contract (its opaque state) is not a system call's, and SGX is
-//! not emulated (see the limitations).
+//! through its dynamic symbols. Each clock and CPU function makes its
+//! system call, which is what Linux's vDSO itself falls back to when no
+//! clock source can be read from user space, so a program gets what the
+//! call gives. The robust futex unlock functions of Linux master
+//! (`__vdso_futex_robust_list64_try_unlock` and its 32-bit list's twin)
+//! are code of their own, whose critical sections the kernel knows
+//! ([`ROBUST_UNLOCK_SECTIONS`]). `__vdso_getrandom` and
+//! `__vdso_sgx_enter_enclave` are not there: the first's contract (its
+//! opaque state) is not a system call's, and SGX is not emulated (see the
+//! limitations).
 
 use paludarium_mmu::{PageSource, vm};
 use paludarium_types::{Errno, LINUX_VERSION_CODE};
@@ -34,6 +38,56 @@ const FUNCTIONS: [(&str, u32); 5] = [
 /// Each function's code: `mov eax, number; syscall; ret`, 16 bytes apart.
 const FUNCTION_SIZE: u64 = 8;
 const FUNCTION_STRIDE: usize = 16;
+
+/// The robust futex unlock functions, after those: their names without
+/// `__vdso_`, and their code. Each takes the futex word, the caller's TID
+/// and the robust list's pending op pointer; it moves the TID into `eax`,
+/// zero into `ecx`, and tries to swap the word from the TID to zero
+/// (`lock cmpxchg [rdi], ecx`). Only if that worked (ZF) does it clear the
+/// pointer at `rdx`, 8 bytes or 4, and it returns what the word was.
+const UNLOCKS: [(&str, &[u8]); 2] = [
+    (
+        "futex_robust_list64_try_unlock",
+        &[
+            0x89, 0xf0, 0x31, 0xc9, 0xf0, 0x0f, 0xb1, 0x0f, 0x75, 0x03, 0x48, 0x89, 0x0a, 0xc3,
+        ],
+    ),
+    (
+        "futex_robust_list32_try_unlock",
+        &[
+            0x89, 0xf0, 0x31, 0xc9, 0xf0, 0x0f, 0xb1, 0x0f, 0x75, 0x02, 0x89, 0x0a, 0xc3,
+        ],
+    ),
+];
+/// Where the code starts in the image.
+const TEXT_AT: usize = 0x800;
+/// Where an unlock function's critical section starts in its code: right
+/// after the swap. It ends at its `ret`, the last byte.
+const SECTION_START: u64 = 8;
+
+/// The robust unlock functions' critical sections, from the start of
+/// `[vdso]`: where each starts and ends, and whether its pending op
+/// pointer is 4 bytes. A thread stopped there with ZF set swapped the word
+/// but has not cleared the pointer yet, which the kernel then clears for
+/// it before it takes a signal (Linux master's `futex_fixup_robust_unlock`).
+pub const ROBUST_UNLOCK_SECTIONS: [(u64, u64, bool); 2] = [section(0, false), section(1, true)];
+
+const fn section(i: usize, pointer32: bool) -> (u64, u64, bool) {
+    let at = (TEXT_AT + (FUNCTIONS.len() + i) * FUNCTION_STRIDE) as u64;
+    let end = at + UNLOCKS[i].1.len() as u64 - 1;
+    (at + SECTION_START, end, pointer32)
+}
+
+/// Every function's offset in the image and the length of its code.
+fn layout() -> Vec<(usize, u64)> {
+    let stubs = FUNCTIONS.iter().map(|_| FUNCTION_SIZE);
+    let unlocks = UNLOCKS.iter().map(|(_, code)| code.len() as u64);
+    stubs
+        .chain(unlocks)
+        .enumerate()
+        .map(|(i, size)| (TEXT_AT + i * FUNCTION_STRIDE, size))
+        .collect()
+}
 
 const SONAME: &str = "linux-vdso.so.1";
 const VERSION: &str = "LINUX_2.6";
@@ -135,7 +189,7 @@ fn rel32(to: usize, from: usize) -> [u8; 4] {
 /// functions at `text_at`: one CIE (the CFA `rsp` + 8 and the return
 /// address at CFA - 8 throughout, as no function moves the stack) and an
 /// FDE for each, which the header's table finds by address.
-fn unwind_tables(text_at: usize, hdr_at: usize, eh_frame_at: usize) -> (Vec<u8>, Vec<u8>) {
+fn unwind_tables(hdr_at: usize, eh_frame_at: usize) -> (Vec<u8>, Vec<u8>) {
     // Version 1, "zR", code alignment 1, data alignment -8, return address
     // register 16, the FDEs' pointers pc-relative 4-byte, then
     // `DW_CFA_def_cfa rsp, 8` and `DW_CFA_offset r16, 1`.
@@ -148,15 +202,15 @@ fn unwind_tables(text_at: usize, hdr_at: usize, eh_frame_at: usize) -> (Vec<u8>,
     let mut eh = u32::try_from(cie.len()).unwrap_or(0).to_le_bytes().to_vec();
     eh.extend_from_slice(&cie);
     let mut table = Vec::new();
-    for i in 0..FUNCTIONS.len() {
+    let functions = layout();
+    for &(target, size) in &functions {
         let fde_at = eh_frame_at + eh.len();
-        let target = text_at + i * FUNCTION_STRIDE;
         let mut fde = u32::try_from(fde_at + 4 - eh_frame_at)
             .unwrap_or(0)
             .to_le_bytes()
             .to_vec();
         fde.extend_from_slice(&rel32(target, fde_at + 8));
-        fde.extend_from_slice(&u32::try_from(FUNCTION_SIZE).unwrap_or(0).to_le_bytes());
+        fde.extend_from_slice(&u32::try_from(size).unwrap_or(0).to_le_bytes());
         fde.push(0);
         while (fde.len() + 4) % 8 != 0 {
             fde.push(0);
@@ -170,7 +224,7 @@ fn unwind_tables(text_at: usize, hdr_at: usize, eh_frame_at: usize) -> (Vec<u8>,
     // the table relative to the header, 4-byte.
     let mut hdr = vec![1u8, 0x1b, 0x03, 0x3b];
     hdr.extend_from_slice(&rel32(eh_frame_at, hdr_at + 4));
-    hdr.extend_from_slice(&u32::try_from(FUNCTIONS.len()).unwrap_or(0).to_le_bytes());
+    hdr.extend_from_slice(&u32::try_from(functions.len()).unwrap_or(0).to_le_bytes());
     for (target, fde_at) in table {
         hdr.extend_from_slice(&rel32(target, hdr_at));
         hdr.extend_from_slice(&rel32(fde_at, hdr_at));
@@ -188,23 +242,28 @@ fn build() -> Vec<u8> {
     let soname = dynstr.add(SONAME);
     let version = dynstr.add(VERSION);
     // The code first, at its final place, so the symbols can name it.
-    let text_at = 0x800;
+    let text_at = TEXT_AT;
+    let functions = layout();
     let mut symbols = Vec::new();
     let mut names = Vec::new();
     for (i, (name, _)) in FUNCTIONS.iter().enumerate() {
-        let value = off(text_at + i * FUNCTION_STRIDE);
-        let full = format!("__vdso_{name}");
-        names.push((full.clone(), STB_GLOBAL, value));
-        names.push(((*name).to_owned(), STB_WEAK, value));
+        let (at, size) = functions[i];
+        names.push((format!("__vdso_{name}"), STB_GLOBAL, off(at), size));
+        names.push(((*name).to_owned(), STB_WEAK, off(at), size));
     }
-    for (name, bind, value) in &names {
+    // The unlock functions have no name without the prefix.
+    for (i, (name, _)) in UNLOCKS.iter().enumerate() {
+        let (at, size) = functions[FUNCTIONS.len() + i];
+        names.push((format!("__vdso_{name}"), STB_GLOBAL, off(at), size));
+    }
+    for (name, bind, value, size) in &names {
         symbols.push(Symbol {
             name: dynstr.add(name),
             bind: *bind,
             kind: STT_FUNC,
             shndx: TEXT_SECTION,
             value: *value,
-            size: FUNCTION_SIZE,
+            size: *size,
             hash: gnu_hash(name),
         });
     }
@@ -321,9 +380,9 @@ fn build() -> Vec<u8> {
     let note_at = img.put(4, &note);
     // `.eh_frame_hdr`, then `.eh_frame`, as a linker lays them out.
     let hdr_at = img.align(4);
-    let hdr_len = 12 + 8 * FUNCTIONS.len();
+    let hdr_len = 12 + 8 * functions.len();
     let eh_frame_at = (hdr_at + hdr_len).next_multiple_of(8);
-    let (hdr, eh) = unwind_tables(text_at, hdr_at, eh_frame_at);
+    let (hdr, eh) = unwind_tables(hdr_at, eh_frame_at);
     let eh_frame_len = eh.len();
     img.put(4, &hdr);
     let at = img.put(8, &eh);
@@ -337,6 +396,10 @@ fn build() -> Vec<u8> {
         img.0.push(0xb8);
         img.0.extend_from_slice(&number.to_le_bytes());
         img.0.extend_from_slice(&[0x0f, 0x05, 0xc3]);
+    }
+    for (i, (_, code)) in UNLOCKS.iter().enumerate() {
+        img.0.resize(functions[FUNCTIONS.len() + i].0, 0xcc);
+        img.0.extend_from_slice(code);
     }
     let text_len = img.0.len() - text_at;
     let load_end = img.0.len();
@@ -478,6 +541,10 @@ impl PageSource for VdsoPages {
     }
     fn vma_flags(&self, flags: u64) -> u64 {
         (flags & !vm::ACCOUNT) | vm::DONTEXPAND
+    }
+    /// Linux's `vdso_mremap`.
+    fn vdso(&self) -> bool {
+        true
     }
 }
 

@@ -8552,6 +8552,13 @@ kernel.
     the connection ends with at its timeout, in place of `ETIMEDOUT`
     (`sk_err_soft`); an acknowledgement clears it. When the path comes
     back, the next retransmission gets through.
+  - A segment that finds no route when it is first sent is not sent: it
+    waits, and the probe timer tries it again (`tcp_write_xmit`,
+    `tcp_probe_timer`). The probes are counted (`tcpi_probes`, and the
+    probe timer's count in socket diagnostics and `/proc/net/tcp`), each
+    one doubles the wait up to 120 s, and the connection ends with
+    `ETIMEDOUT` once `TCP_USER_TIMEOUT` has passed since the first probe,
+    or after 15 probes (`tcp_retries2`).
   - What a side ends with, as it goes into `TIME_WAIT` or its `LAST_ACK`
     ends, is kept for the next connection between the same two addresses
     in its network namespace, as Linux's `tcp_metrics` keeps it

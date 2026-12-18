@@ -750,9 +750,19 @@ fn tcp(source: &Source, now: Option<u64>, v6: bool) -> String {
                         tcp.snd_cwnd
                     )
                 });
+                // `icsk_retransmits`, which `sock_diag` gives in place of
+                // the probes out (`icsk_probes_out`) for the probe timer,
+                // and those probes.
+                let (retrans, probes) = match &full.tcp {
+                    Some(tcp) if kind == crate::inet::IDIAG_TIMER_PROBE0 => {
+                        (tcp.retransmits, tcp.probes)
+                    }
+                    Some(tcp) => (retrans, tcp.probes),
+                    None => (retrans, 0),
+                };
                 format!(
-                    "{head} {retrans:08X} {uid:5} {:8} {} 1 {POINTER}{rest}",
-                    0, full.inode
+                    "{head} {retrans:08X} {uid:5} {probes:8} {} 1 {POINTER}{rest}",
+                    full.inode
                 )
             }
         };

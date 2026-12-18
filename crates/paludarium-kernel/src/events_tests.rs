@@ -7716,3 +7716,91 @@ fn letting_crossings_namespaces_go_does_not_wait_on_itself() {
         );
     }
 }
+
+/// A neighbour entry that changes under a connection is looked at again:
+/// once A's neighbour 10.0.0.2 is replaced (`NLM_F_REPLACE`) by a
+/// permanent one at 02:00:00:00:00:09, which is not vb, the segments go to
+/// an address vb does not take, and the write times out.
+#[test]
+fn a_connection_whose_neighbour_changes_times_out() {
+    let mut p = PathLost::new();
+    enter(&mut p.f, p.ns_a);
+    let route = p.f.ret(41, [16, 3, 0, 0, 0, 0]);
+    let mut neighbour = vec![2, 0, 0, 0];
+    neighbour.extend(1000i32.to_le_bytes());
+    neighbour.extend([0x80, 0, 0, 0]);
+    neighbour.extend([8, 0, 1, 0, 10, 0, 0, 2]);
+    neighbour.extend([10, 0, 2, 0, 2, 0, 0, 0, 0, 9, 0, 0]);
+    // `NLM_F_REQUEST`, `NLM_F_ACK`, `NLM_F_REPLACE` and `NLM_F_CREATE`.
+    let len = netlink_request(&p.f, DATA, 28, 0x505, 1, &neighbour);
+    assert_eq!(p.f.ret(44, [route, DATA, len, 0, 0, 0]), len);
+    assert_eq!(netlink_replies(&mut p.f, route)[0].4[..4], [0; 4]);
+    p.write(4);
+    p.at(2400);
+    assert_eq!(p.error(), 0);
+    p.at(3000);
+    assert_eq!(p.error(), 110);
+    assert_eq!(p.read(), Errno(11).to_syscall_return());
+}
+
+impl PathLost {
+    /// The client's `tcp_info` byte at `at`: 2 `tcpi_retransmits`, 3
+    /// `tcpi_probes`, 4 `tcpi_backoff`.
+    fn info_byte(&mut self, at: usize) -> u8 {
+        let ns = self.ns_a;
+        enter(&mut self.f, ns);
+        self.f
+            .mem
+            .write(GuestAddr(DATA + 0x900), &232u32.to_le_bytes())
+            .unwrap();
+        let client = self.client;
+        assert_eq!(
+            self.f
+                .ret(55, [client, 6, 11, DATA + 0xa00, DATA + 0x900, 0]),
+            0
+        );
+        let mut byte = [0u8];
+        self.f
+            .mem
+            .read(GuestAddr(DATA + 0xa00 + at as u64), &mut byte)
+            .unwrap();
+        byte[0]
+    }
+}
+
+/// What a connection writes after its route has gone is not sent, as
+/// Linux's `tcp_write_xmit` stops at a transmission that fails: the probe
+/// timer tries it again, counting its probes and backing off, and the
+/// connection ends at its user timeout with `ETIMEDOUT`, as the failed
+/// first send leaves no soft error.
+#[test]
+fn a_write_with_no_route_probes_and_times_out() {
+    let mut p = PathLost::new();
+    p.own(false);
+    p.write(4);
+    assert_eq!(p.info_byte(2), 0);
+    p.at(1000);
+    assert!(p.info_byte(3) >= 1, "no probe");
+    assert_eq!(p.info_byte(3), p.info_byte(4));
+    assert_eq!(p.info_byte(2), 0);
+    assert_eq!(p.error(), 0);
+    p.at(5000);
+    assert_eq!(p.error(), 110);
+    assert_eq!(p.read(), Errno(11).to_syscall_return());
+}
+
+/// The same write goes once the route comes back, at the next probe, and
+/// the probes stop.
+#[test]
+fn a_write_with_no_route_goes_once_the_route_comes_back() {
+    let mut p = PathLost::new();
+    p.own(false);
+    p.write(4);
+    p.at(1000);
+    assert!(p.info_byte(3) >= 1, "no probe");
+    p.own(true);
+    p.at(4000);
+    assert_eq!(p.error(), 0);
+    assert_eq!(p.read(), 4);
+    assert_eq!(p.info_byte(3), 0);
+}

@@ -15,6 +15,9 @@
      The acknowledgement clears the soft error (tcp_ack), so when B's
      address goes again the next write times out with ETIMEDOUT, not
      ENETUNREACH.
+   - A's address, and its route, goes before a write: the segment is not
+     sent but tried again by the probe timer (tcp_write_xmit,
+     tcp_probe_timer), and the connection ends with ETIMEDOUT.
    The two processes take turns through pipes, so their lines come in one
    order; no line holds a time. */
 #define _GNU_SOURCE
@@ -355,6 +358,17 @@ int main(int argc, char **argv) {
     printf("A: back, then peer gone: write=%ld\n", result(write(c, "lost", 4)));
     ends(c, "back, then peer gone");
     close(c);
+    b_does("p");
+
+    /* A's route is gone before the write: its segment is not sent, the
+       probe timer tries it again, and the connection ends with ETIMEDOUT,
+       as the failed send leaves no soft error. */
+    c = connection("no route at first");
+    address_of(ctl, RTM_DELADDR, A_INDEX, "10.78.0.1", 24, "remove 10.78.0.1");
+    printf("A: no route at first: write=%ld\n", result(write(c, "none", 4)));
+    ends(c, "no route at first");
+    close(c);
+    address(ctl, A_INDEX, "10.78.0.1", "add 10.78.0.1/24 again");
 
     fflush(stdout);
     if (write(to_b[1], "x", 1) != 1) printf("A: B gone\n");

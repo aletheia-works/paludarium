@@ -27399,6 +27399,143 @@ fn a_read_fails_only_where_its_data_reaches_the_page_that_is_gone() {
     }
 }
 
+/// A receive takes memory for what is queued, not for the caller's buffer:
+/// a UDP datagram's length, at most the buffer's, as Linux copies from the
+/// datagram. What it returns is as before: `MSG_TRUNC` gives the datagram's
+/// length and `recvmsg` marks it, `MSG_PEEK` leaves it, and `read` gives it.
+#[test]
+fn a_udp_receive_takes_memory_for_its_datagram_not_its_buffer() {
+    const DONTWAIT: u64 = 0x40;
+    const TRUNC: u64 = 0x20;
+    const PEEK: u64 = 0x2;
+    let mut f = fixture();
+    f.kernel = Kernel::new(f.host.clone()).with_network(crate::NetworkPolicy::new());
+    let (to, len, msg, iov) = (DATA + 0x100, DATA + 0x200, DATA + 0x300, DATA + 0x400);
+    let a = f.ret(41, &[2, 2, 0]);
+    let mut name = [0; 16];
+    name[0] = 2;
+    name[4..8].copy_from_slice(&[127, 0, 0, 1]);
+    f.mem.write(GuestAddr(to), &name).unwrap();
+    assert_eq!(f.ret(49, &[a, to, 16]), 0);
+    f.mem.write(GuestAddr(len), &16u32.to_le_bytes()).unwrap();
+    assert_eq!(f.ret(51, &[a, to, len]), 0);
+    let b = f.ret(41, &[2, 2, 0]);
+    let buf = f.ret(9, &[0, 1 << 20, 3, 0x22, u64::MAX, 0]);
+    let sent: Vec<u8> = (0..100u8).collect();
+    let send = |f: &mut Fixture| {
+        f.mem.write(GuestAddr(DATA + 0x800), &sent).unwrap();
+        assert_eq!(f.ret(44, &[b, DATA + 0x800, 100, 0, to, 16]), 100);
+    };
+    let got = |f: &Fixture, n: usize| {
+        let mut got = vec![0; n];
+        f.mem.read(GuestAddr(buf), &mut got).unwrap();
+        got
+    };
+    send(&mut f);
+    crate::inet::GROWN.set(0);
+    assert_eq!(f.ret(45, &[a, buf, 1 << 20, DONTWAIT, 0, 0]), 100);
+    assert_eq!(crate::inet::GROWN.get(), 100);
+    assert_eq!(got(&f, 100), sent);
+    // MSG_TRUNC gives the datagram's length, the bytes copied cut.
+    send(&mut f);
+    assert_eq!(f.ret(45, &[a, buf, 10, DONTWAIT | TRUNC, 0, 0]), 100);
+    assert_eq!(crate::inet::GROWN.get(), 10);
+    // MSG_PEEK leaves it.
+    send(&mut f);
+    assert_eq!(f.ret(45, &[a, buf, 1 << 20, DONTWAIT | PEEK, 0, 0]), 100);
+    assert_eq!(f.ret(45, &[a, buf, 1 << 20, DONTWAIT, 0, 0]), 100);
+    // recvmsg into a short buffer marks it MSG_TRUNC.
+    send(&mut f);
+    f.mem.write(GuestAddr(iov), &buf.to_le_bytes()).unwrap();
+    f.mem
+        .write(GuestAddr(iov + 8), &10u64.to_le_bytes())
+        .unwrap();
+    let mut header = [0u8; 56];
+    header[16..24].copy_from_slice(&iov.to_le_bytes());
+    header[24..32].copy_from_slice(&1u64.to_le_bytes());
+    f.mem.write(GuestAddr(msg), &header).unwrap();
+    assert_eq!(f.ret(47, &[a, msg, DONTWAIT]), 10);
+    let mut flags = [0; 4];
+    f.mem.read(GuestAddr(msg + 48), &mut flags).unwrap();
+    assert_eq!(u32::from_le_bytes(flags) & TRUNC as u32, TRUNC as u32);
+    assert_eq!(got(&f, 10), sent[..10]);
+    // A read takes it whole.
+    send(&mut f);
+    assert_eq!(f.ret(0, &[a, buf, 1 << 20]), 100);
+    assert_eq!(got(&f, 100), sent);
+}
+
+/// A TCP receive takes memory for what is queued, at most the caller's
+/// buffer, and returns as before: `MSG_PEEK` leaves the bytes, `MSG_TRUNC`
+/// drops as many as asked, and `MSG_WAITALL` gives what came when no more
+/// can (`MSG_DONTWAIT`).
+#[test]
+fn a_tcp_receive_takes_memory_for_what_is_queued_not_its_buffer() {
+    const DONTWAIT: u64 = 0x40;
+    const TRUNC: u64 = 0x20;
+    const PEEK: u64 = 0x2;
+    const WAITALL: u64 = 0x100;
+    let mut f = fixture();
+    let (b, s) = transmit_stamps::connected(&mut f, 0);
+    let buf = f.ret(9, &[0, 1 << 20, 3, 0x22, u64::MAX, 0]);
+    let src = DATA + 0x800;
+    let send = |f: &mut Fixture, bytes: &[u8]| {
+        f.mem.write(GuestAddr(src), bytes).unwrap();
+        assert_eq!(f.ret(1, &[b, src, bytes.len() as u64]), bytes.len() as u64);
+    };
+    let got = |f: &Fixture, n: usize| {
+        let mut got = vec![0; n];
+        f.mem.read(GuestAddr(buf), &mut got).unwrap();
+        got
+    };
+    send(&mut f, b"hello world");
+    crate::inet::GROWN.set(0);
+    assert_eq!(f.ret(45, &[s, buf, 1 << 20, DONTWAIT, 0, 0]), 11);
+    assert_eq!(crate::inet::GROWN.get(), 11);
+    assert_eq!(got(&f, 11), b"hello world");
+    // MSG_PEEK leaves the bytes.
+    send(&mut f, b"abc");
+    assert_eq!(f.ret(45, &[s, buf, 100, DONTWAIT | PEEK, 0, 0]), 3);
+    assert_eq!(f.ret(45, &[s, buf, 100, DONTWAIT, 0, 0]), 3);
+    assert_eq!(got(&f, 3), b"abc");
+    // MSG_TRUNC drops as many as asked.
+    send(&mut f, b"abcdef");
+    assert_eq!(f.ret(45, &[s, buf, 4, DONTWAIT | TRUNC, 0, 0]), 4);
+    assert_eq!(f.ret(45, &[s, buf, 100, DONTWAIT, 0, 0]), 2);
+    assert_eq!(got(&f, 2), b"ef");
+    // MSG_WAITALL with no more to come gives what came.
+    send(&mut f, b"12345");
+    assert_eq!(f.ret(45, &[s, buf, 100, DONTWAIT | WAITALL, 0, 0]), 5);
+    assert_eq!(got(&f, 5), b"12345");
+    // Nothing queued: EAGAIN, as before.
+    assert_eq!(
+        f.ret(45, &[s, buf, 100, DONTWAIT, 0, 0]),
+        errno(Errno::EAGAIN)
+    );
+}
+
+/// A netlink receive takes memory for the next message, at most the
+/// caller's buffer.
+#[test]
+fn a_netlink_receive_takes_memory_for_its_message_not_its_buffer() {
+    let mut f = fixture();
+    f.kernel = Kernel::new(f.host.clone()).with_network(crate::NetworkPolicy::new());
+    let n = f.ret(41, &[16, 3, 0]);
+    assert!((n as i64) >= 0, "{n}");
+    // NLMSG_NOOP with NLM_F_REQUEST | NLM_F_ACK: its answer is an ack.
+    let mut request = [0u8; 16];
+    request[0..4].copy_from_slice(&16u32.to_le_bytes());
+    request[4..6].copy_from_slice(&1u16.to_le_bytes());
+    request[6..8].copy_from_slice(&5u16.to_le_bytes());
+    f.mem.write(GuestAddr(DATA + 0x100), &request).unwrap();
+    assert_eq!(f.ret(44, &[n, DATA + 0x100, 16, 0, 0, 0]), 16);
+    let buf = f.ret(9, &[0, 1 << 20, 3, 0x22, u64::MAX, 0]);
+    crate::inet::GROWN.set(0);
+    let got = f.ret(45, &[n, buf, 1 << 20, 0x40, 0, 0]);
+    assert!(got > 0 && got < 4096, "{got}");
+    assert_eq!(crate::inet::GROWN.get() as u64, got);
+}
+
 mod transmit_stamps {
     use super::*;
     const SO_TIMESTAMPING: u64 = 37;

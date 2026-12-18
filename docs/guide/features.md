@@ -9875,7 +9875,10 @@ one only with an `--allow-net`.
   TCP's sends pass over the address. A datagram holds up to 65507 bytes
   over IPv4 and 65527 over IPv6 (`EMSGSIZE`), may be empty, and is cut to
   the reader's buffer (`MSG_TRUNC`); `FIONREAD` gives the first one's
-  length. Each takes of the receive buffer what x86-64 Linux 7.0 counts as its `sk_buff`'s
+  length. A `recv`, `recvfrom` or `recvmsg` of an inet, netlink or MCTP
+  socket takes memory for what it takes (the datagram or message, or the
+  stream bytes queued), at most the buffer's length, as Linux copies from
+  what is queued, not for the buffer. Each takes of the receive buffer what x86-64 Linux 7.0 counts as its `sk_buff`'s
   `truesize`, and one that would take it past `SO_RCVBUF` while another, or
   a queued error, takes of it is dropped, as `__udp_enqueue_schedule_skb`
   drops it; an empty buffer takes one of any size. A read gives back

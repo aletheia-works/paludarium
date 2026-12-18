@@ -265,10 +265,10 @@ still follow 7.0 and are moving to master
   (to a neighbour whose link address is not the peer's, say) counts with
   each of its retries, as it goes out and comes in on the peer, as on
   Linux; one waiting for a neighbour that nobody answers does not, as
-  Linux holds it in the neighbour's queue. A connection's own retransmissions,
-  the SYN-ACK's sent again among them, are, as is its handshake once
-  the listener has answered, whether or not the request is dropped
-  later. Nor are the MLD reports, router solicitations and duplicate
+  Linux holds it in the neighbour's queue. A connection's own
+  retransmissions, the SYN-ACK's sent again among them, are, as is its
+  handshake once the listener has answered, whether or not the request
+  is dropped later. Nor are the MLD reports, router solicitations and duplicate
   address detection that IPv6 sends of itself, nor the probes that ARP
   and neighbour discovery send of a neighbour whose entry ages, nor what
   goes to the host (a TCP connection to a port no
@@ -313,11 +313,12 @@ still follow 7.0 and are moving to master
   counts in `ActiveOpens` and `CurrEstab` alone, as its segments are the
   host's, and neither its failure nor its reset counts. A SYN that leaves
   through a veth device and is lost counts in `RetransSegs` each time it
-  is sent again, as on Linux, and one waiting for a neighbour that nobody
-  answers does not, as Linux sends nothing again while the first is in
-  the neighbour's queue (`skb_still_in_host_queue`); that such a SYN came
-  to another namespace does not count there. Of ICMPv6, neither what Linux sends again on
-  its timers counts (solicitations, router solicitations, MLD reports), nor
+  is sent again, as on Linux. One waiting for a neighbour that nobody
+  answers counts as it goes into that neighbour's queue, when an IPv6
+  one sent again takes another hop, and not while it waits there, as
+  Linux sends nothing again then (`skb_still_in_host_queue`). That such
+  a SYN came to another namespace does not count there. Of ICMPv6,
+  neither what Linux sends again on its timers counts (solicitations, router solicitations, MLD reports), nor
   duplicate address detection, nor the probes of a neighbour whose entry
   ages, as none is sent here. A connection that nobody answers ARP or
   neighbour discovery for counts a host unreachable for each SYN that waited

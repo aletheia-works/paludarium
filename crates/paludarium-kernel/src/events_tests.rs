@@ -2981,6 +2981,119 @@ fn pair_of_namespaces(f: &mut Fixture) -> (u64, u64) {
 fn enter(f: &mut Fixture, ns: u64) {
     assert_eq!(f.ret(308, [ns, 0x4000_0000, 0, 0, 0, 0]), 0);
 }
+/// An IPv6 SYN sent again may take another hop of a multipath route, where
+/// nothing answers either: through 2001:db8::3, which nobody has, it waits
+/// for the neighbour, and is counted once in `RetransSegs` as it goes into
+/// the neighbour's queue, but leaves no frame; through 2001:db8::4, whose
+/// link address is not vb's, it goes out of va and is lost, and counts in
+/// both. Linux sends none again while one waits in a queue
+/// (`skb_still_in_host_queue`).
+#[test]
+fn an_ipv6_syn_sent_again_to_another_lost_hop_counts_where_it_goes() {
+    const SECOND: u64 = 1_000_000_000;
+    const RETRANS_SEGS: usize = 7;
+    // The frame of an IPv6 SYN: Ethernet, the IPv6 header and TCP's.
+    const SYN: u64 = 14 + 40 + 40;
+    let mut f = Fixture::new();
+    *f.host.random.lock().unwrap() = Some(0);
+    let (ns_a, _) = pair_of_namespaces(&mut f);
+    let attribute = |kind: u16, value: &[u8]| {
+        let mut out = (4 + value.len() as u16).to_le_bytes().to_vec();
+        out.extend(kind.to_le_bytes());
+        out.extend(value);
+        out.resize(out.len().next_multiple_of(4), 0);
+        out
+    };
+    let request = |f: &mut Fixture, kind: u16, payload: &[u8]| {
+        let fd = f.ret(41, [16, 3, 0, 0, 0, 0]);
+        let len = netlink_request(f, DATA, kind, 0x405, 1, payload);
+        assert_eq!(f.ret(44, [fd, DATA, len, 0, 0, 0]), len);
+        assert_eq!(netlink_replies(f, fd)[0].4[..4], [0; 4], "{kind}");
+        assert_eq!(f.ret(3, [fd, 0, 0, 0, 0, 0]), 0);
+    };
+    let far = {
+        let mut ip = documentation(9);
+        ip[5] = 9;
+        ip
+    };
+    enter(&mut f, ns_a);
+    // 2001:db8::4 at 02:00:00:00:00:04, for good.
+    let mut neighbour = vec![10, 0, 0, 0];
+    neighbour.extend(1000i32.to_le_bytes());
+    neighbour.extend([0x80, 0, 0, 0]);
+    neighbour.extend(attribute(1, &documentation(4)));
+    neighbour.extend(attribute(2, &[2, 0, 0, 0, 0, 4]));
+    request(&mut f, 28, &neighbour);
+    let mut hops = Vec::new();
+    for last in [3, 4] {
+        let gateway = attribute(5, &documentation(last));
+        hops.extend((8 + gateway.len() as u16).to_le_bytes());
+        hops.extend([0, 0]);
+        hops.extend(1000i32.to_le_bytes());
+        hops.extend(gateway);
+    }
+    let mut route = vec![10, 64, 0, 0, 254, 3, 0, 1, 0, 0, 0, 0];
+    route.extend(attribute(1, &far));
+    route.extend(attribute(9, &hops));
+    request(&mut f, 24, &route);
+    let at = |f: &mut Fixture, millis: u64| {
+        let now = 10 * SECOND + millis * (SECOND / 1000);
+        f.host.now.store(now, Ordering::SeqCst);
+        let deadlines = Arc::clone(&f.kernel.files.readiness.deadlines);
+        deadlines.run(|| Some(now));
+    };
+    // `RetransSegs`, and the bytes and packets va has sent.
+    let counted = |f: &mut Fixture| {
+        let text = read_file(f, b"/proc/net/dev\0");
+        let line = text
+            .lines()
+            .find(|line| line.trim_start().starts_with("va:"))
+            .unwrap();
+        let fields: Vec<u64> = line
+            .split_once(':')
+            .unwrap()
+            .1
+            .split_whitespace()
+            .map(|field| field.parse().unwrap())
+            .collect();
+        (tcp_counts(f)[RETRANS_SEGS], fields[8], fields[9])
+    };
+    at(&mut f, 0);
+    let before = counted(&mut f);
+    let mut name = [0u8; 28];
+    name[..4].copy_from_slice(&[10, 0, 0x1b, 0x58]);
+    name[8..24].copy_from_slice(&far);
+    let clients: Vec<u64> = (0..16)
+        .map(|_| {
+            let fd = f.ret(41, [10, 1 | 0x800, 0, 0, 0, 0]);
+            f.mem.write(GuestAddr(DATA + 0x200), &name).unwrap();
+            let r = f.ret(42, [fd, DATA + 0x200, 28, 0, 0, 0]);
+            assert_eq!(r, Errno(115).to_syscall_return());
+            fd
+        })
+        .collect();
+    // Of what va sent, the SYNs, told from the neighbour solicitations
+    // by their length.
+    let syns = |from: (u64, u64, u64), to: (u64, u64, u64)| {
+        let (bytes, packets) = (to.1 - from.1, to.2 - from.2);
+        let solicitations = (SYN * packets - bytes) / (SYN - NDISC);
+        packets - solicitations
+    };
+    const NDISC: u64 = 14 + 40 + 24 + 8;
+    let first = counted(&mut f);
+    // Half the first SYNs took the hop whose link address is wrong, and
+    // went out; the others wait for 2001:db8::3.
+    assert_eq!(syns(before, first), 8);
+    at(&mut f, 3_500);
+    let after = counted(&mut f);
+    // Of the 48 tries at 1, 2 and 3 seconds, 29 went out of va, and 10
+    // more went into the neighbour's queue: each counts once.
+    assert_eq!(syns(first, after), 29);
+    assert_eq!(after.0 - first.0, 39);
+    for fd in clients {
+        abort(&mut f, fd);
+    }
+}
 /// Two namespaces where A goes to B's 2001:db8:9::9 by a multipath route
 /// through 2001:db8::2, which answers, and 2001:db8::3, which nobody has;
 /// B listens on port 7000 with `backlog`, if any, and A's 16 nonblocking

@@ -110,6 +110,21 @@ struct Fail {
     /// ([`InetSocket::repath`]).
     repath: Option<Repath>,
 }
+/// What a SYN sent again after a timeout does ([`InetSocket::repath`]).
+enum Tried {
+    /// It finds an answer, which opens the connection, queues it or
+    /// refuses it.
+    Answered,
+    /// It goes where the last went, and is lost there too, or waits with
+    /// it for the same neighbour ([`Fail`]'s `sends`).
+    Again,
+    /// It goes to another hop, which does not answer: it is sent, and
+    /// [`Fail`]'s `sends` now says where it goes out, if it leaves.
+    Elsewhere,
+    /// Its route no longer leads to a neighbour through a veth end: it is
+    /// not sent.
+    Unsent,
+}
 /// A SYN sent again ([`InetSocket::repath`]): the connecting stream, when
 /// its first SYN went, and how many of [`SYN_RETRIES`] it has made.
 type Retrying<'a> = (&'a Arc<Stream>, u64, usize);
@@ -6012,12 +6027,19 @@ impl InetSocket {
                 && fail.next_try().is_some_and(|at| at <= now)
             {
                 fail.tries += 1;
-                if client.repath(&mut fail, &stream) {
-                    answered = true;
-                    break;
-                }
-                if let Some((index, frame)) = fail.sends {
+                let sent = match client.repath(&mut fail, &stream) {
+                    Tried::Answered => {
+                        answered = true;
+                        break;
+                    }
+                    Tried::Again => fail.sends.is_some(),
+                    Tried::Elsewhere => true,
+                    Tried::Unsent => false,
+                };
+                if sent {
                     self.network.mib.tcp(Tcp::RetransSegs, 1);
+                }
+                if let Some((index, frame)) = fail.sends.filter(|_| sent) {
                     self.network.send_out(index, &[frame]);
                 }
             }
@@ -7105,11 +7127,11 @@ impl InetSocket {
     /// anew. Where a multipath route then takes another hop, the SYN goes
     /// out there, and an answer from there goes on as one to the first
     /// ([`Self::join`]): a listener's opens the connection, or queues it, a
-    /// reset refuses it. Whether it no longer waits for `fail`.
-    fn repath(&self, fail: &mut Fail, stream: &Arc<Stream>) -> bool {
+    /// reset refuses it.
+    fn repath(&self, fail: &mut Fail, stream: &Arc<Stream>) -> Tried {
         let tries = fail.tries;
         let Some(repath) = fail.repath.as_mut() else {
-            return false;
+            return Tried::Again;
         };
         let (to, from) = (repath.to, repath.from);
         let options = *self.options();
@@ -7118,12 +7140,12 @@ impl InetSocket {
         let keys = Self::connecting(&s, to);
         let device = (options.device, options.device != 0);
         let (now, IpAddr::V6(ip)) = (self.now(), to.ip()) else {
-            return false;
+            return Tried::Unsent;
         };
         let Ok(Dest::Veth(index, Cast::Unicast)) =
             self.network.route(to, Some(from.ip()), device, keys, now)
         else {
-            return false;
+            return Tried::Unsent;
         };
         let flow = Flow {
             src: repath.bound.map(|b| b.ip()),
@@ -7142,13 +7164,22 @@ impl InetSocket {
         // The same hop as the last, which has not answered.
         let hop = (index, self.network.next_hop6(index, ip, &flow, now));
         if hop == repath.hop {
-            return false;
+            return Tried::Again;
         }
         repath.hop = hop;
-        let Reach::Answered(there, answer) =
-            self.network.reach(index, from.ip(), to.ip(), &flow, now)
-        else {
-            return false;
+        // One lost goes out through the hop's veth end; one that waits for
+        // a neighbour nobody answers stays in its queue, as later tries
+        // then do (`skb_still_in_host_queue`).
+        let (there, answer) = match self.network.reach(index, from.ip(), to.ip(), &flow, now) {
+            Reach::Answered(there, answer) => (there, answer),
+            Reach::OneWay(_) | Reach::Dropped => {
+                fail.sends = Some((index, frames::ETHERNET + 40 + frames::SYN));
+                return Tried::Elsewhere;
+            }
+            Reach::Unanswered(_) => {
+                fail.sends = None;
+                return Tried::Elsewhere;
+            }
         };
         let keys = crate::multipath::Flow {
             socket_hash: answer.hash,
@@ -7178,7 +7209,7 @@ impl InetSocket {
             there.mib.refuses(&self.network.mib);
             stream.fail(ECONNREFUSED);
         }
-        true
+        Tried::Answered
     }
     /// A connection the loopback refuses: `ECONNREFUSED`, or for a
     /// nonblocking socket in progress with the error waiting, as Linux's

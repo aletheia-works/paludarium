@@ -4586,8 +4586,10 @@ fn copy_bytes(
         if pipefuls {
             want = want.min(16 * 4096 - ((from + done) % 4096) as usize);
         }
-        let copied = read_at(input, from + done, &mut piece[..want])
-            .and_then(|read| Ok((read, write_at(output, to + done, &piece[..read], None)?)));
+        let copied = read_at(input, from + done, &mut piece[..want]).and_then(|read| {
+            let written = locked(output, || write_at(output, to + done, &piece[..read], None))?;
+            Ok((read, written))
+        });
         let (read, written) = match copied {
             Ok(counts) => counts,
             Err(_) if done > 0 => break,
@@ -4674,12 +4676,15 @@ pub(crate) fn fallocate_open(
                 memfd.check_allocate(end)?;
             }
             // The pages of the range are allocated, and count in st_blocks.
-            d.file.allocate(offset as u64, len as u64)?;
-            if grows && mode & KEEP_SIZE == 0 {
-                d.file.truncate(end)?;
-            }
+            locked(&d.file, || {
+                d.file.allocate(offset as u64, len as u64)?;
+                if grows && mode & KEEP_SIZE == 0 {
+                    d.file.truncate(end)?;
+                }
+                Ok::<_, Errno>(())
+            })?;
         }
-        PUNCH_HOLE => d.file.zero_range(offset as u64, len as u64)?,
+        PUNCH_HOLE => locked(&d.file, || d.file.zero_range(offset as u64, len as u64))?,
         _ => return Err(EOPNOTSUPP),
     }
     crate::permissions::remove_set_ids(&c.process.credentials, &*d.file);
@@ -4719,7 +4724,7 @@ pub(crate) fn punch_hole(
     if memfd.is_some_and(crate::memfd::Memfd::is_secret) {
         return Err(Errno::EOPNOTSUPP);
     }
-    file.zero_range(offset, len)?;
+    locked(file, || file.zero_range(offset, len))?;
     crate::permissions::remove_set_ids(credentials, &**file);
     Ok(())
 }
@@ -5541,6 +5546,7 @@ fn written_from<'s>(
     Ok(Written {
         from: Source::Guest(segments),
         len: take,
+        lock: file.write_lock(),
     })
 }
 /// The most bytes of a write gathered at once where the file takes them a
@@ -5552,6 +5558,9 @@ const PIECE: usize = 1 << 20;
 pub(crate) struct Written<'s> {
     from: Source<'s>,
     len: usize,
+    /// For a regular file, the lock that keeps the write whole while it
+    /// goes a piece at a time ([`FileHandle::write_lock`]).
+    lock: Option<Arc<std::sync::Mutex<()>>>,
 }
 enum Source<'s> {
     /// The guest's buffers, of which the first `len` bytes are taken.
@@ -5567,6 +5576,7 @@ impl<'s> Written<'s> {
         Self {
             from: Source::Zeros,
             len,
+            lock: None,
         }
     }
     /// `bytes`, gathered already.
@@ -5574,6 +5584,7 @@ impl<'s> Written<'s> {
         Self {
             len: bytes.len(),
             from: Source::Bytes(bytes),
+            lock: None,
         }
     }
     fn len(&self) -> usize {
@@ -5588,53 +5599,105 @@ impl<'s> Written<'s> {
         self
     }
     /// These bytes, given to `write` with how many are written before
-    /// them. Zeros go a [`PIECE`] at a time, the count of the pieces
-    /// written: a short one ends the write, and an error after a piece is
-    /// the count before it. Any other bytes go at once, gathered, as one
-    /// write.
+    /// them. Zeros, and a regular file's bytes under its write lock, go a
+    /// [`PIECE`] at a time, the count of the pieces written: a short one
+    /// ends the write, and an error after a piece is the count before it,
+    /// as in Linux's `generic_perform_write`. Any other bytes go at once,
+    /// gathered, as one write.
     fn write(
         &self,
         c: &mut Context<'_>,
         mut write: impl FnMut(&mut Context<'_>, usize, &[u8]) -> Result<u64, Errno>,
     ) -> Result<u64, Errno> {
-        match &self.from {
-            Source::Bytes(bytes) => write(c, 0, &bytes[..self.len]),
-            Source::Guest(segments) => {
-                let mut bytes = Vec::new();
-                bytes.try_reserve(self.len).map_err(|_| Errno::ENOMEM)?;
-                for &(base, length) in *segments {
-                    // An empty buffer among them (musl's stdio writes with
-                    // one) ends nothing: only `len` taken does.
-                    if bytes.len() == self.len {
-                        break;
-                    }
-                    let length = length.min(self.len - bytes.len());
-                    let start = bytes.len();
-                    bytes.resize(start + length, 0);
-                    c.mem
-                        .read(GuestAddr(base), &mut bytes[start..])
-                        .map_err(|_| Errno::EFAULT)?;
-                }
-                write(c, 0, &bytes)
+        let segments = match &self.from {
+            Source::Bytes(bytes) => return write(c, 0, &bytes[..self.len]),
+            Source::Guest(segments) if self.lock.is_none() => {
+                let mut bytes = buffer(self.len)?;
+                gather_from(c, segments, 0, &mut bytes)?;
+                return write(c, 0, &bytes);
             }
-            Source::Zeros => {
-                let zeros = buffer(self.len.min(PIECE))?;
-                let mut done = 0;
-                loop {
-                    let piece = (self.len - done).min(PIECE);
-                    let written = match write(c, done, &zeros[..piece]) {
-                        Ok(written) => written as usize,
-                        Err(_) if done > 0 => return Ok(done as u64),
-                        Err(e) => return Err(e),
-                    };
-                    done += written;
-                    if written < piece || done == self.len {
-                        return Ok(done as u64);
-                    }
-                }
-            }
+            Source::Guest(segments) => Some(*segments),
+            Source::Zeros => None,
+        };
+        let lock = self.lock.as_deref();
+        write_in_pieces(
+            c,
+            lock,
+            self.len,
+            |c, done, piece| match segments {
+                Some(segments) => gather_from(c, segments, done, piece),
+                None => Ok(()),
+            },
+            write,
+        )
+    }
+}
+/// A write of `len` bytes a [`PIECE`] at a time, holding `lock` throughout:
+/// `fill` puts the bytes from `done` in, and `write` writes them. A short
+/// piece ends it, and an error after a piece is the count before it, as in
+/// Linux's `generic_perform_write`.
+pub(crate) fn write_in_pieces<T: ?Sized>(
+    state: &mut T,
+    lock: Option<&Mutex<()>>,
+    len: usize,
+    mut fill: impl FnMut(&mut T, usize, &mut [u8]) -> Result<(), Errno>,
+    mut write: impl FnMut(&mut T, usize, &[u8]) -> Result<u64, Errno>,
+) -> Result<u64, Errno> {
+    let _whole = lock.map(|lock| lock.lock().unwrap_or_else(PoisonError::into_inner));
+    let mut piece = buffer(len.min(PIECE))?;
+    let mut done = 0;
+    loop {
+        let length = (len - done).min(PIECE);
+        let piece = &mut piece[..length];
+        let result = fill(state, done, piece).and_then(|()| write(state, done, piece));
+        let written = match result {
+            Ok(written) => written as usize,
+            Err(_) if done > 0 => return Ok(done as u64),
+            Err(e) => return Err(e),
+        };
+        done += written;
+        if written < length || done == len {
+            return Ok(done as u64);
         }
     }
+}
+/// `change` of `file` under its write lock (Linux's `inode_lock`), so that
+/// it never lands between two pieces of a write ([`write_in_pieces`]).
+pub(crate) fn locked<R>(file: &Arc<dyn FileHandle>, change: impl FnOnce() -> R) -> R {
+    let lock = file.write_lock();
+    let _held = lock
+        .as_deref()
+        .map(|lock| lock.lock().unwrap_or_else(PoisonError::into_inner));
+    change()
+}
+/// Fills `bytes` from `segments`, read as one run, from `from` bytes in.
+/// An empty buffer among them (musl's stdio writes with one) ends nothing.
+fn gather_from(
+    c: &Context<'_>,
+    segments: &[(u64, usize)],
+    mut from: usize,
+    bytes: &mut [u8],
+) -> Result<(), Errno> {
+    let mut filled = 0;
+    for &(base, length) in segments {
+        if filled == bytes.len() {
+            break;
+        }
+        if from >= length {
+            from -= length;
+            continue;
+        }
+        let here = (length - from).min(bytes.len() - filled);
+        c.mem
+            .read(
+                GuestAddr(base + from as u64),
+                &mut bytes[filled..filled + here],
+            )
+            .map_err(|_| Errno::EFAULT)?;
+        filled += here;
+        from = 0;
+    }
+    Ok(())
 }
 /// How many bytes of `segments`, in order, can be written before the first
 /// page that cannot, as far as `copy_to_user` gets.
@@ -8956,7 +9019,7 @@ fn truncate_to(
         crate::signals::queue(c.process, crate::signals::PendingSignal::user(25, 0));
         return Err(Errno(27));
     }
-    file.truncate(len)?;
+    locked(file, || file.truncate(len))?;
     if by_descriptor {
         crate::mqueue::truncated(c, &**file);
     }

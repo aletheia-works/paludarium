@@ -70,6 +70,9 @@ pub(crate) struct Memfd {
     /// that a mapping that may write and `F_SEAL_WRITE` cannot pass each
     /// other, as Linux's inode lock and `i_mmap_writable` keep them apart.
     sealing: Arc<Mutex<()>>,
+    /// Held for each write, which it keeps whole against the others
+    /// (Linux's `i_rwsem`): every description of the file shares it.
+    writing: Arc<Mutex<()>>,
     name: Arc<[u8]>,
     /// A `memfd_secret` file ([`memfd_secret`]): no reads or writes, a
     /// size set once, shared mappings only, and its own name.
@@ -155,6 +158,7 @@ impl Memfd {
             inode: self.inode,
             seals: Arc::clone(&self.seals),
             sealing: Arc::clone(&self.sealing),
+            writing: Arc::clone(&self.writing),
             name: Arc::clone(&self.name),
             secret: false,
             charge: None,
@@ -241,6 +245,9 @@ impl Memfd {
     }
 }
 impl FileHandle for Memfd {
+    fn write_lock(&self) -> Option<Arc<Mutex<()>>> {
+        Some(Arc::clone(&self.writing))
+    }
     fn as_any(&self) -> Option<&dyn std::any::Any> {
         Some(self)
     }
@@ -514,6 +521,7 @@ pub(crate) fn memfd_create(c: &mut Context<'_>, a: [u64; 6]) -> Result<u64, Errn
         inode,
         seals: Arc::new(AtomicU32::new(seals)),
         sealing: Arc::default(),
+        writing: Arc::default(),
         name: name.into(),
         secret: false,
         charge: None,
@@ -720,6 +728,7 @@ pub(crate) fn memfd_secret(c: &mut Context<'_>, a: [u64; 6]) -> Result<u64, Errn
         inode,
         seals: Arc::new(AtomicU32::new(F_SEAL_SEAL)),
         sealing: Arc::default(),
+        writing: Arc::default(),
         name: Arc::from(&b"secretmem"[..]),
         secret: true,
         charge: Some(charge),

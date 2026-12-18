@@ -671,6 +671,12 @@ still follow 7.0 and are moving to master
   file on the host, so a mapping of it counts it among the clean pages in
   `smaps`. On Linux it stays dirty in the page cache until writeback, and
   `smaps` counts it among the dirty ones until then.
+- **A long write of a host file against other programs**: a write to a
+  regular file goes a MiB at a time, under a lock that keeps it whole against
+  the guest's other writes, truncations, `fallocate`s and copies of the file,
+  as Linux's inode lock keeps it. A write longer than a MiB is several writes
+  on the host, so another program on the host can write between them, where
+  Linux keeps it whole against every writer.
 - **Mappings that grow down**: `RLIMIT_AS` does not stop the growth of
   such a mapping ([features](./features#system-calls)), as it does not stop
   `mmap`.

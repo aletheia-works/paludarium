@@ -362,7 +362,7 @@ pub(crate) fn check(caches: &PageCaches, key: Key, flags: u32) -> Result<(), Err
 /// The access an open counts before it breaks a lease.
 enum Access {
     Read(#[expect(dead_code, reason = "held until the open is over")] ReadAccess),
-    Write(#[expect(dead_code, reason = "held until the open is over")] WriteAccess),
+    Write(#[expect(dead_code, reason = "held until the open is over")] Box<WriteAccess>),
 }
 
 /// Runs `open`, the guest's open of a file with `flags`, breaking the leases
@@ -383,7 +383,7 @@ pub(crate) fn breaking<T>(
         let caches = Arc::clone(&c.files.caches);
         // Given back only once its successor is counted.
         _access = Some(if writes(flags) {
-            Access::Write(caches.write_access(key)?)
+            Access::Write(Box::new(caches.write_access(key)?))
         } else {
             Access::Read(caches.read_access(key))
         });

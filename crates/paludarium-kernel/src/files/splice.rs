@@ -329,12 +329,14 @@ fn from_pipe(
         let written = if kind == REGULAR {
             size_room(c, start + done).and_then(|room| {
                 let room = usize::try_from(room).unwrap_or(usize::MAX);
-                let written = write_at(
-                    output,
-                    start + done,
-                    &piece[..count.min(room)],
-                    Some(&c.process.credentials),
-                )?;
+                let written = super::locked(output, || {
+                    write_at(
+                        output,
+                        start + done,
+                        &piece[..count.min(room)],
+                        Some(&c.process.credentials),
+                    )
+                })?;
                 if written > 0 {
                     crate::permissions::remove_set_ids(&c.process.credentials, &**output);
                 }

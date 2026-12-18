@@ -9061,10 +9061,14 @@ impl LinkPath {
             Ok(stat) if stat.mode & 0o170000 == 0o120000 => Ok(Some(Self {
                 stat,
                 target: LinkTarget::Fixed(fs.readlink(p)?),
-                itself: fs
-                    .open(p, O_PATH | 0o400000, 0)
-                    .ok()
-                    .filter(|link| link.stat().is_ok_and(|now| now.inode == stat.inode)),
+                // A file system that opens no link (`ELOOP`) leaves it to
+                // be read by its path.
+                itself: match fs.open(p, O_PATH | 0o400000, 0) {
+                    Ok(link) => Some(link)
+                        .filter(|link| link.stat().is_ok_and(|now| now.inode == stat.inode)),
+                    Err(Errno(40)) => None,
+                    Err(e) => return Err(e),
+                },
                 node: Some((fs, p.to_vec())),
             })),
             _ => Ok(None),

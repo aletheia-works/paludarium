@@ -402,11 +402,21 @@ static void link_moved(void) {
     fstat(fd, &st);
     printf("moved link: kind %o, links %ld, the time %ld\n", st.st_mode & S_IFMT,
            (long)st.st_nlink, st.st_mtime < 100 ? (long)st.st_mtime : 100L);
+    // The descriptor holds the link: its IN_DELETE_SELF waits for the close.
+    int in = inotify_init1(IN_NONBLOCK);
+    need(in, "inotify_init1");
+    need(inotify_add_watch(in, m, IN_DELETE_SELF | IN_DONT_FOLLOW), "inotify_add_watch");
     need(unlink(m), "unlink");
     fstat(fd, &st);
     printf("removed link: kind %o, links %ld, the time %ld\n", st.st_mode & S_IFMT,
            (long)st.st_nlink, st.st_mtime < 100 ? (long)st.st_mtime : 100L);
+    char ev[256];
+    long r = read(in, ev, sizeof ev);
+    printf("removed link, open: events %ld\n", r < 0 ? -errno : r > 0 ? (long)((struct inotify_event *)ev)->mask : 0L);
     close(fd);
+    r = read(in, ev, sizeof ev);
+    printf("removed link, closed: the first event %lx\n", r < 0 ? (unsigned long)errno : (unsigned long)((struct inotify_event *)ev)->mask);
+    close(in);
     rmdir(top);
 }
 

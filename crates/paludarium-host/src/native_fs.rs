@@ -1327,8 +1327,9 @@ mod files_tests {
             );
         }
     }
-    /// Other hosts open no link (`ELOOP`), whose `fstat` the kernel then
-    /// reads by its path.
+    /// A link opened as a path stays the link itself: its inode and its
+    /// count of links read the same through it after a rename, and after
+    /// an unlink.
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[test]
     fn a_link_opened_as_a_path_is_the_link_itself_wherever_it_goes() {

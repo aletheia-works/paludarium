@@ -26949,10 +26949,13 @@ mod transmit_stamps {
         assert_eq!(extended(&messages[0].2), (111, 2, 0, 0, 2));
         // SO_TIMESTAMP, IP_PKTINFO, IP_RECVTTL and IP_RECVTOS give the
         // ICMP packet's time, device and destination, TTL and type of
-        // service, with the precedence of internetwork control, before it.
-        for (level, name) in [(1, 29), (0, 8), (0, 12), (0, 13)] {
+        // service, with the precedence of internetwork control, before it;
+        // IP_RECVORIGDSTADDR its destination, with the second two bytes of
+        // the payload as the port; IP_RECVOPTS nothing, with no options.
+        for (level, name) in [(1, 29), (0, 8), (0, 12), (0, 13), (0, 6), (0, 20)] {
             assert_eq!(option(&mut f, s, (level, name), 1), 0);
         }
+        assert_eq!(get_option(&mut f, s, (0, 6)), 1);
         assert_eq!(option(&mut f, s, (0, 1), 0x10), 0);
         assert_eq!(send(&mut f, s, NAME + 0x40, &[]), 4);
         let (got, _, flags, messages, _) = read_error(&mut f, s);
@@ -26960,12 +26963,23 @@ mod transmit_stamps {
         let kinds: Vec<_> = messages.iter().map(|m| (m.0, m.1, m.2.len())).collect();
         assert_eq!(
             kinds,
-            [(1, 29, 16), (0, 8, 12), (0, 2, 4), (0, 1, 1), (0, 11, 32)]
+            [
+                (1, 29, 16),
+                (0, 8, 12),
+                (0, 2, 4),
+                (0, 1, 1),
+                (0, 20, 16),
+                (0, 11, 32)
+            ]
         );
         assert_ne!(messages[0].2, [0; 16]);
         assert_eq!(messages[1].2, [1, 0, 0, 0, 0, 0, 0, 0, 127, 0, 0, 1]);
         assert_eq!(messages[2].2, 64i32.to_le_bytes());
         assert_eq!(messages[3].2, [0xd0]);
+        assert_eq!(
+            messages[4].2,
+            [2, 0, b'u', b'r', 127, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0]
+        );
         // A local error has a time too, and no packet.
         f.mem
             .map(

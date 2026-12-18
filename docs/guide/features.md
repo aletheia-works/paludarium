@@ -9286,7 +9286,9 @@ IPv4 address or an IPv6 one (`[::1]`), each with a port or for every port
     the host), `TCP_CORK` (which does not), `TCP_KEEPIDLE`, `TCP_KEEPINTVL`,
     `TCP_KEEPCNT`, `TCP_QUICKACK`, `TCP_USER_TIMEOUT`, `TCP_INFO` (read
     only), `IP_TOS`, `IP_TTL`, `IP_MINTTL`, `IP_RECVTTL`, `IP_RECVTOS`,
-    `IP_PKTINFO`, `IP_RECVORIGDSTADDR`, `IP_RECVERR`, `IP_RECVERR_RFC4884`,
+    `IP_PKTINFO`, `IP_RECVORIGDSTADDR`, `IP_RECVOPTS` (whose options no
+    packet here carries, so it adds no message), `IP_RECVERR`,
+    `IP_RECVERR_RFC4884`,
     `IPV6_UNICAST_HOPS`, `IPV6_MINHOPCOUNT`, `IPV6_TCLASS`,
     `IPV6_RECVHOPLIMIT`, `IPV6_RECVTCLASS`, `IPV6_RECVPKTINFO`,
     `IPV6_RECVORIGDSTADDR`, `IPV6_RECVERR`, `IPV6_RECVERR_RFC4884` and
@@ -9362,8 +9364,10 @@ IPv4 address or an IPv6 one (`[::1]`), each with a port or for every port
     it came in on, an answering address of 0, and its destination, the
     datagram's source), its TTL or hop limit (that of the stack that sent
     it), and its type of service (the datagram's, with the precedence of
-    internetwork control) or traffic class (0) (`ip_recv_error`,
-    `ipv6_recv_error`). `IP_RECVERR_RFC4884` takes 0 or 1, of one byte too,
+    internetwork control) or traffic class (0), and last its destination
+    with, as the port, the second two bytes of the payload the error holds,
+    none where it holds fewer than four (`ip_recv_error`,
+    `ipv6_recv_error`, `ip_cmsg_recv_dstaddr`). `IP_RECVERR_RFC4884` takes 0 or 1, of one byte too,
     and `IPV6_RECVERR_RFC4884` 0 or 1 of an `int`; the ICMP errors here
     carry no extension, so `ee_rfc4884` stays 0. The pending error
     then becomes the next queued ICMP error's, or none (`sock_dequeue_err_skb`).

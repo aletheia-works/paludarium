@@ -2112,12 +2112,7 @@ still follow 7.0 and are moving to master
   route's MTU: Linux quotes only a datagram's first fragment, and of IPv4
   no more than a route's MTU under 576 bytes lets in, so there what a
   message from the queue holds and what the error takes of the buffer
-  differ. An ICMP error's message from the queue brings, as Linux's does,
-  the error packet's time and its packet information, TTL or hop limit,
-  and type of service or traffic class where the socket asks for them,
-  but not `IP_RECVORIGDSTADDR`'s or `IPV6_RECVORIGDSTADDR`'s message,
-  which Linux adds with a port read from the header the error quotes. Its
-  IPv6 name's flow information is 0 with
+  differ. An ICMP error's IPv6 name's flow information is 0 with
   `IPV6_FLOWINFO_SEND` too. A transmit stamp brings its time, as Linux's
   does, but not the packet's own control messages: Linux adds those an
   IPv4 socket asks for with `SOF_TIMESTAMPING_OPT_CMSG`, and those an IPv6
@@ -2126,7 +2121,7 @@ still follow 7.0 and are moving to master
   whose effect is not modelled, where Linux takes them: filters on sockets
   other than AF_UNIX and internet ones, and the options of the IP, IPv6,
   TCP and UDP levels that the [features](./features) do not list, such as
-  `IP_RECVOPTS` and every UDP one, and `SO_MARK` of an internet socket. TCP
+  `IP_RETOPTS` and every UDP one, and `SO_MARK` of an internet socket. TCP
   Fast Open is not modelled: `sendto` and `sendmsg` with `MSG_FASTOPEN` of a
   socket that is not connected are `EPIPE`, as without the flag, where Linux
   connects it. A

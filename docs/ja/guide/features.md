@@ -7804,7 +7804,8 @@ master の動作を確かめており、本物のカーネルとは比べてい�
     `TCP_CORK`（ホストには伝えません）、`TCP_KEEPIDLE`、`TCP_KEEPINTVL`、
     `TCP_KEEPCNT`、`TCP_QUICKACK`、`TCP_USER_TIMEOUT`、`TCP_INFO`（読み出しのみ）、
     `IP_TOS`、`IP_TTL`、`IP_MINTTL`、`IP_RECVTTL`、`IP_RECVTOS`、`IP_PKTINFO`、
-    `IP_RECVORIGDSTADDR`、`IP_RECVERR`、`IP_RECVERR_RFC4884`、`IPV6_UNICAST_HOPS`、
+    `IP_RECVORIGDSTADDR`、`IP_RECVOPTS`（ここのパケットはオプションを持たないので、
+    メッセージを加えません）、`IP_RECVERR`、`IP_RECVERR_RFC4884`、`IPV6_UNICAST_HOPS`、
     `IPV6_MINHOPCOUNT`、`IPV6_TCLASS`、`IPV6_RECVHOPLIMIT`、`IPV6_RECVTCLASS`、
     `IPV6_RECVPKTINFO`、`IPV6_RECVORIGDSTADDR`、`IPV6_RECVERR`、`IPV6_RECVERR_RFC4884`、
     `IPV6_V6ONLY`。既定値と範囲の確かめ方は Linux と同じです。`IP_TTL` は -1（名前空間の
@@ -7863,7 +7864,9 @@ master の動作を確かめており、本物のカーネルとは比べてい�
     同じく、ソケットが求める ICMP のパケットの制御メッセージが来ます。パケットの情報（届いた
     デバイス、0 の応答アドレス、宛先すなわちデータグラムの送信元）、TTL かホップ数の上限（送った
     スタックのもの）、サービス種別（データグラムのものに internetwork control の優先度を加えた
-    もの）かトラフィッククラス（0）です（`ip_recv_error`、`ipv6_recv_error`）。
+    もの）かトラフィッククラス（0）、最後に、宛先と、エラーが持つペイロードの 3 バイト目と
+    4 バイト目をポートとしたもの（4 バイト未満なら付きません）です（`ip_recv_error`、
+    `ipv6_recv_error`、`ip_cmsg_recv_dstaddr`）。
     `IP_RECVERR_RFC4884` は 0 か 1 を 1 バイトでも、`IPV6_RECVERR_RFC4884` は 0 か 1 を
     `int` で取ります。ここの ICMP のエラーには拡張がないので、`ee_rfc4884` は 0 のままです。
     保留中のエラーはそのあと、次に積まれた ICMP の

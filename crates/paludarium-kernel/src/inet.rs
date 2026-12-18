@@ -3379,6 +3379,10 @@ struct Options {
     /// of service (`IP_TOS`, a byte), or an IPv6 one with its traffic class
     /// (`IPV6_TCLASS`, an `int`).
     receive_tos: bool,
+    /// `IP_RECVOPTS`: a datagram comes with its IP options
+    /// (`ip_cmsg_recv_opts`), of which the packets here carry none, so it
+    /// adds no message.
+    receive_options: bool,
     receive_tclass: bool,
     /// `IP_PKTINFO` and `IPV6_RECVPKTINFO`: a datagram comes with where it
     /// came (`IP_PKTINFO`, an `in_pktinfo`), or with an IPv6 socket's
@@ -3475,6 +3479,7 @@ impl Default for Options {
             receive_ttl: false,
             receive_hops: false,
             receive_tos: false,
+            receive_options: false,
             receive_tclass: false,
             pktinfo: false,
             receive_pktinfo: false,
@@ -8867,7 +8872,8 @@ fn clear_errors(s: &mut State) {
 /// a datagram: an IPv6 socket's `IPV6_RECVPKTINFO`, then of an IPv6 packet
 /// its `IPV6_RECVHOPLIMIT` and `IPV6_RECVTCLASS` (`ip6_datagram_recv_ctl`),
 /// of an IPv4 one `IP_PKTINFO`, `IP_RECVTTL` and `IP_RECVTOS`
-/// (`ip_cmsg_recv`). Its packet information has the device it came in on,
+/// (`ip_cmsg_recv`), then either's original destination. Its packet
+/// information has the device it came in on,
 /// and an answering address of 0 (`inet_skb_parm`'s, as nothing set it).
 /// Whether any was cut (`MSG_CTRUNC`), as all are with no control buffer.
 fn packet_controls(
@@ -8908,6 +8914,28 @@ fn packet_controls(
         if options.receive_tclass {
             put(41, 67, &i32::from(packet.tos).to_le_bytes());
         }
+    }
+    // Last, `IP_RECVORIGDSTADDR`'s or `IPV6_RECVORIGDSTADDR`'s message: the
+    // packet's destination, and as its port the second two bytes of its
+    // transport header, which the error has set at the payload it holds,
+    // none where that has fewer than four (`ip_cmsg_recv_dstaddr`,
+    // `ip6_datagram_recv_specific_ctl`).
+    let wanted = if v4 {
+        options.receive_destination
+    } else {
+        options.receive_destination6
+    };
+    if wanted && let [_, _, high, low, ..] = error.bytes[..] {
+        let to = scoped(
+            SocketAddr::new(packet.to, u16::from_be_bytes([high, low])),
+            error.device,
+        );
+        let (level, kind, family) = if v4 {
+            (0, 20, Family::V4)
+        } else {
+            (41, 74, Family::V6)
+        };
+        put(level, kind, &encode_address(family, to));
     }
     cut
 }
@@ -9707,6 +9735,11 @@ fn set_option(c: &mut Context<'_>, socket: &InetSocket, a: [u64; 6]) -> Result<u
             let value = option4_int(c, at, len)?;
             socket.options().receive_tos = value != 0;
         }
+        // `IP_RECVOPTS`.
+        (0, 6) => {
+            let value = option4_int(c, at, len)?;
+            socket.options().receive_options = value != 0;
+        }
         // `IPV6_RECVTCLASS`, of an `int`.
         (41, 66) if socket.family == Family::V6 => {
             let value = option6_int(c, at, len)?;
@@ -10351,6 +10384,7 @@ fn get_option(c: &mut Context<'_>, socket: &InetSocket, a: [u64; 6]) -> Result<u
                 }
                 (41, 51) if socket.family == Family::V6 => i32::from(options.receive_hops),
                 (0, 13) => i32::from(options.receive_tos),
+                (0, 6) => i32::from(options.receive_options),
                 (41, 66) if socket.family == Family::V6 => i32::from(options.receive_tclass),
                 (0, 8) => i32::from(options.pktinfo),
                 (0, 11) => i32::from(options.receive_errors),

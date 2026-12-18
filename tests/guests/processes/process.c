@@ -6093,7 +6093,8 @@ static int pi_link_start(pthread_t *thread, struct pi_link *t) {
    wait for each other is EDEADLK, as Linux's chain walk finds it, with
    FUTEX_WAITERS set all the same; a trylock does not look (EAGAIN), and
    a thread outside the cycle waits. An owner that marks its word
-   FUTEX_OWNER_DIED with no ID while others wait is refused its own lock. */
+   FUTEX_OWNER_DIED with no ID while others wait has its own lock at once,
+   the word left; its trylock is EAGAIN and puts its ID back. */
 static int futex_pi_deadlock_case(void) {
     unsigned *w = mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     if (w == MAP_FAILED) return 90;

@@ -802,6 +802,10 @@ static int case_datagram_size(void) {
     printf(" send=%ld", result(send(u, map, udp, 0)));
     printf(" write=%ld", result(write(u, map, udp)));
     printf(" writev=%ld\n", result(writev(u, &v, 1)));
+    /* Shut down for sending, EPIPE comes before the unreadable byte's
+     * EFAULT. */
+    if (shutdown(u, SHUT_WR)) return 117;
+    printf("udp shut: send=%ld\n", result(send(u, map + readable, 8, MSG_NOSIGNAL)));
     close(u);
     struct sockaddr_in6 to6 = {.sin6_family = AF_INET6, .sin6_port = htons(9)};
     to6.sin6_addr = in6addr_loopback;

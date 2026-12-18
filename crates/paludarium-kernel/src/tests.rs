@@ -26721,6 +26721,32 @@ fn a_datagram_too_long_is_emsgsize_before_its_bytes_are_read() {
     }
 }
 
+/// A UDP datagram's bytes are read where Linux copies them, after its
+/// socket is checked: one shut down for sending is `EPIPE`
+/// (`sock_alloc_send_pskb`) before a byte that cannot be read is `EFAULT`.
+#[test]
+fn a_datagram_s_socket_errors_come_before_its_unreadable_bytes() {
+    const EPIPE: u64 = (-32i64) as u64;
+    const MSG_NOSIGNAL: u64 = 0x4000;
+    let mut f = fixture();
+    f.kernel = Kernel::new(f.host.clone()).with_network(crate::NetworkPolicy::new());
+    // A page that cannot be read.
+    let hole = f.ret(9, &[0, 0x1000, 0, 0x22, u64::MAX, 0]);
+    let to = DATA + 0x100;
+    f.mem
+        .write(
+            GuestAddr(to),
+            &[2, 0, 0, 9, 127, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0],
+        )
+        .unwrap();
+    // Shut down for sending.
+    let udp = f.ret(41, &[2, 2, 0]);
+    assert_eq!(f.ret(42, &[udp, to, 16]), 0);
+    assert_eq!(f.ret(48, &[udp, 1]), 0);
+    assert_eq!(f.ret(44, &[udp, hole, 8, MSG_NOSIGNAL, 0, 0]), EPIPE);
+    assert_eq!(f.ret(44, &[udp, hole, 8, MSG_NOSIGNAL, to, 16]), EPIPE);
+}
+
 #[test]
 fn a_read_fails_only_where_its_data_reaches_the_page_that_is_gone() {
     use std::sync::atomic::Ordering::SeqCst;

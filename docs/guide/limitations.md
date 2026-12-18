@@ -525,10 +525,11 @@ still follow 7.0 and are moving to master
   mode or owner of `/proc` or `/proc`'s system-wide files, which only root
   may give these files of root's, is `EPERM`, where Linux keeps it, and
   times set on them are not kept: their `stat` shows the times they had.
-- **A pipe's times**: an anonymous pipe's modification time is 0 until
-  `futimens` sets it, and its reads and writes leave it as it is, where
-  Linux's pipe takes the time it is made, and each write stamps its
-  modification time and each read its access time.
+- **A pipe's times**: a pipe's and a FIFO's access and change times are 0,
+  as every file's here, where Linux's pipe takes the time it is made for
+  all three, a FIFO's read stamps its access time, and a FIFO's write and
+  a change of mode or owner its change time. Their modification times
+  are Linux's.
 - **Device nodes and FIFOs on the host**: `mknod` of a character or block
   device is `EPERM`, although the guest runs as root, since paludarium has
   no device for it to stand for. A FIFO in a mounted host directory can be

@@ -5605,7 +5605,10 @@ kernel.
   file in a mounted directory. A pipe and a socket keep the modification
   time `futimens` gives them, or `utimensat` through the descriptor's link,
   as Linux's `simple_setattr` does; a socket's is 0 until then, as
-  `sock_alloc` leaves it. A FIFO's descriptor sets its file's times, and
+  `sock_alloc` leaves it, and a pipe's the time it is made, which its
+  reads and writes leave (`anon_pipe_write`). A write that puts bytes in a
+  FIFO stamps its time, on its file too while a name still names it
+  (`fifo_pipe_write`). A FIFO's descriptor sets its file's times, and
   the times set on a FIFO's file show in its open descriptors too; so do
   the mode and owner, which `fchmod` and `fchown` of a descriptor also set
   on its file while its name still names it, as they are one inode on

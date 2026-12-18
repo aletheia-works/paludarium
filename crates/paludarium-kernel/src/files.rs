@@ -5167,6 +5167,8 @@ pub(crate) fn new_pipe(c: &Context<'_>, flags: u32) -> Result<[Arc<dyn FileHandl
         )
         .map_err(|()| ENFILE)?;
     ends[0].set_owner(Some(creds.fsuid), Some(creds.fsgid))?;
+    // It is made now, as Linux's `get_pipe_inode` stamps it.
+    ends[0].set_times(None, crate::fifo::coarse_now(c.host))?;
     Ok(ends.map(|end| end as Arc<dyn FileHandle>))
 }
 /// The `count` entries of the `struct iovec` array at `at`, as

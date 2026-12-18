@@ -5647,8 +5647,9 @@ static long ru_futex(unsigned *word, int op, void *pending) {
 }
 /* FUTEX_ROBUST_UNLOCK (Linux master since 7.2): a wake with it first sets
    the word to 0 and clears the robust list's pending operation, 4 bytes of
-   it with FUTEX_ROBUST_LIST32, which alone is only a flag. Any other command
-   with it is ENOSYS. A pending operation that cannot be cleared is EFAULT,
+   it with FUTEX_ROBUST_LIST32, which alone is only a flag. FUTEX_UNLOCK_PI
+   with it clears the pending operation once the unlock is done. Any other
+   command with it is ENOSYS. A pending operation that cannot be cleared is EFAULT,
    and lets go of the caller's robust list when it is its own. */
 static int futex_robust_unlock_case(void) {
     long page = 4096;
@@ -5667,6 +5668,12 @@ static int futex_robust_unlock_case(void) {
         {"wake-list32-flag-alone", 1 | 1024 | 128},
         {"wait-robust", 0 | 512 | 128},
         {"requeue-robust", 3 | 512 | 128},
+        {"unlock-pi-list64-private", 7 | 512 | 128},
+        {"unlock-pi-list64-shared", 7 | 512},
+        {"unlock-pi-list32-private", 7 | 512 | 1024 | 128},
+        {"unlock-pi-list32-flag-alone", 7 | 1024 | 128},
+        {"lock-pi-robust", 6 | 512 | 128},
+        {"unlock-pi-robust-realtime", 7 | 512 | 128 | 256},
     };
     for (unsigned i = 0; i < sizeof ops / sizeof ops[0]; i++) {
         *word = (unsigned)syscall(SYS_gettid);
@@ -5675,6 +5682,12 @@ static int futex_robust_unlock_case(void) {
         printf("%s: %ld word=%s pending=%#llx\n", ops[i].name, r, *word ? "kept" : "0",
                (unsigned long long)*pending);
     }
+    /* An unlock that fails clears nothing. */
+    *word = 5;
+    *pending = UINT64_MAX;
+    long refused = ru_futex(word, 7 | 512 | 128, pending);
+    printf("unlock-pi-another's: %ld word=%s pending=%#llx\n", refused, *word ? "kept" : "0",
+           (unsigned long long)*pending);
     /* A pending operation that cannot be cleared: another's, then the
        caller's own (its head's last word on the page that is not there). */
     char *none = base + page;
@@ -5686,6 +5699,16 @@ static int futex_robust_unlock_case(void) {
         void *got = NULL;
         syscall(SYS_get_robust_list, 0, &got, &length);
         printf("%s: %ld word=%s list=%s\n", own ? "own-pending-unwritable" : "other-pending-unwritable",
+               r, *word ? "kept" : "0", got == head ? "kept" : got ? "other" : "none");
+    }
+    /* The same for an unlock of a priority-inheritance lock, which is done. */
+    for (int own = 0; own < 2; own++) {
+        if (syscall(SYS_set_robust_list, head, 24L)) return 93;
+        *word = (unsigned)syscall(SYS_gettid);
+        long r = ru_futex(word, 7 | 512 | 128, own ? none : none + 8);
+        void *got = NULL;
+        syscall(SYS_get_robust_list, 0, &got, &length);
+        printf("%s: %ld word=%s list=%s\n", own ? "pi-own-pending-unwritable" : "pi-other-pending-unwritable",
                r, *word ? "kept" : "0", got == head ? "kept" : got ? "other" : "none");
     }
     syscall(SYS_set_robust_list, saved, 24L);
@@ -5782,6 +5805,18 @@ static int pi_start(pthread_t *thread, struct pi_thread *t, unsigned *word) {
 /* A thread that only ends, for an ID no live thread has. */
 static void *pi_gone(void *argument) {
     *(unsigned *)argument = pi_tid();
+    return NULL;
+}
+
+/* Locks `word`, then ends holding it once `go` is set. */
+struct pi_leaver {
+    unsigned *word;
+    volatile int locked, go;
+};
+static void *pi_leave(void *argument) {
+    struct pi_leaver *t = argument;
+    t->locked = pi_futex(t->word, 6 | 128, NULL) == 0;
+    while (!t->go) usleep(1000);
     return NULL;
 }
 
@@ -5964,6 +5999,32 @@ static int futex_pi_case(void) {
     printf("signalled: locked=%ld handled=%d unlocked=%ld\n", signalled.locked, pi_handled, signalled.unlocked);
     signal(SIGUSR1, SIG_DFL);
 
+    /* An owner that ends holding the lock hands it to the first waiter,
+       which puts its ID, FUTEX_WAITERS and FUTEX_OWNER_DIED in the word;
+       its own unlock then hands it on as usual. */
+    *word = 0;
+    pthread_t leaver_thread, heir_thread, next_thread;
+    struct pi_leaver leaver = {.word = word};
+    struct pi_thread heir = {.hold = 1}, next = {0};
+    pi_order = 0;
+    if (pthread_create(&leaver_thread, NULL, pi_leave, &leaver)) return 98;
+    while (!leaver.locked) usleep(1000);
+    if (!pi_start(&heir_thread, &heir, word) || !pi_until_waiting(word)) return 99;
+    if (!pi_start(&next_thread, &next, word)) return 100;
+    usleep(200000);
+    leaver.go = 1;
+    pthread_join(leaver_thread, NULL);
+    while (!__atomic_load_n(&heir.order, __ATOMIC_SEQ_CST)) usleep(1000);
+    printf("heir: locked=%ld own-id=%d waiters=%d died=%d\n", heir.locked, (heir.seen & PI_ID) == heir.tid,
+           !!(heir.seen & PI_WAITERS), !!(heir.seen & PI_DIED));
+    heir.release = 1;
+    pthread_join(heir_thread, NULL);
+    pthread_join(next_thread, NULL);
+    printf("heir unlocked=%ld\n", heir.unlocked);
+    printf("next: locked=%ld order=%d own-id=%d waiters=%d died=%d unlocked=%ld\n", next.locked, next.order,
+           (next.seen & PI_ID) == next.tid, !!(next.seen & PI_WAITERS), !!(next.seen & PI_DIED), next.unlocked);
+    pi_show("after the owner ended", 0, *word, self, 0);
+
     munmap(base, 3 * page);
     munmap(shared, page);
     fflush(stdout);
@@ -5995,6 +6056,120 @@ static int futex_pi_other_process_case(void) {
         fflush(stdout);
         _exit(0);
     }
+    int status;
+    waitpid(child, &status, 0);
+    printf("child status=%d\n", status);
+    return 0;
+}
+
+/* Holds `own`, then waits up to 10 s for `next` and lets both go. */
+struct pi_link {
+    unsigned *own, *next;
+    unsigned tid;
+    volatile int holding;
+    long waited;
+};
+static void *pi_link_main(void *argument) {
+    struct pi_link *t = argument;
+    t->tid = pi_tid();
+    if (pi_futex(t->own, 6 | 128, NULL)) {
+        __atomic_store_n(&t->holding, -1, __ATOMIC_SEQ_CST);
+        return NULL;
+    }
+    __atomic_store_n(&t->holding, 1, __ATOMIC_SEQ_CST);
+    struct timespec limit = pi_after(CLOCK_REALTIME, 10000);
+    t->waited = pi_futex(t->next, 6 | 128, &limit);
+    if (t->waited == 0) pi_futex(t->next, 7 | 128, NULL);
+    pi_futex(t->own, 7 | 128, NULL);
+    return NULL;
+}
+static int pi_link_start(pthread_t *thread, struct pi_link *t) {
+    if (pthread_create(thread, NULL, pi_link_main, t)) return 0;
+    while (!__atomic_load_n(&t->holding, __ATOMIC_SEQ_CST)) usleep(1000);
+    return t->holding == 1 && pi_until_waiting(t->next);
+}
+
+/* futex-pi-deadlock: a lock whose wait would close a cycle of owners that
+   wait for each other is EDEADLK, as Linux's chain walk finds it, with
+   FUTEX_WAITERS set all the same; a trylock does not look (EAGAIN), and
+   a thread outside the cycle waits. An owner that marks its word
+   FUTEX_OWNER_DIED with no ID while others wait has its own lock at once,
+   the word left; its trylock is EAGAIN and puts its ID back. */
+static int futex_pi_deadlock_case(void) {
+    unsigned *w = mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (w == MAP_FAILED) return 90;
+    unsigned self = pi_tid();
+    pthread_t a_thread, b_thread, c_thread, d_thread;
+
+    /* Two: A holds w[0] and waits for w[1], the caller's. */
+    if (pi_futex(&w[1], 6 | 128, NULL)) return 91;
+    struct pi_link a = {.own = &w[0], .next = &w[1]};
+    if (!pi_link_start(&a_thread, &a)) return 92;
+    pi_try("two, trylock", &w[0], 8 | 128, NULL, self, a.tid);
+    pi_try("two, lock", &w[0], 6 | 128, NULL, self, a.tid);
+    pi_try("two, unlock awaited", &w[1], 7 | 128, NULL, self, a.tid);
+    pthread_join(a_thread, NULL);
+    printf("two, A waited=%ld\n", a.waited);
+
+    /* Three: B holds w[3] and waits for w[4], the caller's; A holds w[2]
+       and waits for w[3]. C, outside the cycle, waits for w[2]. */
+    memset(w, 0, 64);
+    if (pi_futex(&w[4], 6 | 128, NULL)) return 93;
+    struct pi_link b = {.own = &w[3], .next = &w[4]}, a3 = {.own = &w[2], .next = &w[3]};
+    if (!pi_link_start(&b_thread, &b) || !pi_link_start(&a_thread, &a3)) return 94;
+    pi_try("three, lock", &w[2], 6 | 128, NULL, self, a3.tid);
+    struct pi_thread c = {0};
+    pi_order = 0;
+    if (!pi_start(&c_thread, &c, &w[2])) return 95;
+    usleep(200000);
+    pi_try("three, unlock awaited", &w[4], 7 | 128, NULL, self, b.tid);
+    pthread_join(b_thread, NULL);
+    pthread_join(a_thread, NULL);
+    pthread_join(c_thread, NULL);
+    printf("three, B waited=%ld A waited=%ld C locked=%ld unlocked=%ld\n", b.waited, a3.waited, c.locked,
+           c.unlocked);
+
+    /* The owner's own lock, once others wait and the word has no ID. */
+    memset(w, 0, 64);
+    if (pi_futex(&w[5], 6 | 128, NULL)) return 96;
+    struct pi_thread d = {0};
+    if (!pi_start(&d_thread, &d, &w[5]) || !pi_until_waiting(&w[5])) return 97;
+    __atomic_store_n(&w[5], PI_DIED | PI_WAITERS, __ATOMIC_SEQ_CST);
+    pi_try("own, marked died", &w[5], 6 | 128, NULL, self, d.tid);
+    pi_try("own, marked died, trylock", &w[5], 8 | 128, NULL, self, d.tid);
+    __atomic_store_n(&w[5], self | PI_WAITERS, __ATOMIC_SEQ_CST);
+    pi_try("own, unlock", &w[5], 7 | 128, NULL, self, d.tid);
+    pthread_join(d_thread, NULL);
+    printf("own, D locked=%ld own-id=%d unlocked=%ld\n", d.locked, (d.seen & PI_ID) == d.tid, d.unlocked);
+    return 0;
+}
+
+/* futex-pi-exec: a process that runs execve holding a lock another waits
+   for hands it over, as one that ends does. The new program waits on
+   descriptor 100 until the lock is taken, so that only the exec can have
+   let go of it. */
+static int futex_pi_exec_case(const char *self) {
+    unsigned *shared = mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
+    int done[2];
+    if (shared == MAP_FAILED || pipe(done)) return 90;
+    fflush(stdout);
+    pid_t child = fork();
+    if (child == 0) {
+        if (pi_futex(shared, 6, NULL)) _exit(2);
+        __atomic_store_n(&shared[1], pi_tid(), __ATOMIC_SEQ_CST);
+        if (!pi_until_waiting(shared) || dup2(done[0], 100) != 100) _exit(3);
+        char *arguments[] = {(char *)self, "futex-pi-exec-done", (char *)self, NULL};
+        execv(self, arguments);
+        _exit(4);
+    }
+    close(done[0]);
+    while (!__atomic_load_n(&shared[1], __ATOMIC_SEQ_CST)) usleep(1000);
+    unsigned owner = shared[1], self_id = pi_tid();
+    struct timespec limit = pi_after(CLOCK_REALTIME, 5000);
+    long r = pi_futex(shared, 6, &limit);
+    pi_show("lock across exec", r, *shared, self_id, owner);
+    if (write(done[1], "x", 1) != 1) return 91;
+    pi_try("unlock after exec", shared, 7, NULL, self_id, owner);
     int status;
     waitpid(child, &status, 0);
     printf("child status=%d\n", status);
@@ -56022,6 +56197,32 @@ int main(int argc, char **argv) {
         printf("child=%d\n", WIFEXITED(status) ? WEXITSTATUS(status) : -1);
         return 0;
     }
+    if (!strcmp(mode, "netstat") || !strcmp(mode, "netstat-latest")) {
+        /* /proc/net/netstat of a new network namespace, where nothing has
+           counted yet: TcpExt and IpExt, the same on Linux 7.0 and master,
+           or with "-latest" MPTcpExt, of which master has ten more items. */
+        int latest = !strcmp(mode, "netstat-latest");
+        fflush(stdout);
+        pid_t maker = child();
+        if (maker == 0) {
+            printf("unshare=%ld\n", netns_result(syscall(SYS_unshare, CLONE_NEWNET)));
+            static char text[65536];
+            FILE *f = fopen("/proc/net/netstat", "r");
+            size_t got = f ? fread(text, 1, sizeof text - 1, f) : 0;
+            if (f) fclose(f);
+            text[got] = 0;
+            printf("read=%d\n", got > 0);
+            for (char *line = strtok(text, "\n"); line; line = strtok(NULL, "\n")) {
+                if (!strncmp(line, "MPTcpExt:", 9) == latest) printf("%s\n", line);
+            }
+            fflush(stdout);
+            _exit(0);
+        }
+        int status = 0;
+        waitpid(maker, &status, 0);
+        printf("child=%d\n", WIFEXITED(status) ? WEXITSTATUS(status) : -1);
+        return 0;
+    }
     if (!strcmp(mode, "snmp")) {
         /* /proc/net/snmp and snmp6 of a new network namespace, as Linux v7.0
            prints them: its UDP datagrams sent, read (not peeked), sent to no
@@ -57345,6 +57546,12 @@ int main(int argc, char **argv) {
     if (!strcmp(mode, "futex-robust-unlock")) return futex_robust_unlock_case();
     if (!strcmp(mode, "futex-pi")) return futex_pi_case();
     if (!strcmp(mode, "futex-pi-other-process")) return futex_pi_other_process_case();
+    if (!strcmp(mode, "futex-pi-exec")) return futex_pi_exec_case(self);
+    if (!strcmp(mode, "futex-pi-deadlock")) return futex_pi_deadlock_case();
+    if (!strcmp(mode, "futex-pi-exec-done")) {
+        char byte;
+        return read(100, &byte, 1) == 1 ? 0 : 5;
+    }
     if (!strcmp(mode, "vdso-robust-unlock")) return vdso_robust_unlock_case();
     if (!strcmp(mode, "fifo")) return fifo_cases();
     if (!strcmp(mode, "proc-own-files")) return proc_own_files_cases(argc, argv);

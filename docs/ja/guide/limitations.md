@@ -233,10 +233,10 @@ paludarium は、まだ若いプロジェクトです。次のことは、今は
   通るブロードキャストやグループへのもの、ループバックから出す MCTP の送信も数えません。
   エラー、マルチキャスト、破棄は数えません。ただし、キャリアのない veth の端の `tx_dropped` は
   数えます。それも、すぐに出るものだけで、ARP と近隣探索がタイマーでもう一度送る要求は
-  数えません。
+  数えません。TCP のセグメントは、再送も含めて、送るたびに数えます。
 - **`/proc/net` の一部**：あるのは `anycast6`、`arp`、`dev`、`dev_mcast`、`if_inet6`、`igmp`、`igmp6`、
-  `ipv6_route`、`mcfilter`、`mcfilter6`、`protocols`、`route`、`snmp`、`snmp6`、`sockstat`、`sockstat6` と、
-  ソケットのファイル（[機能](./features) を参照）だけです。`netstat` などは `ENOENT` です。`sockstat` の TCP の `alloc` は名前空間の TCP のソケットを数えますが、Linux はマシン全体の
+  `ipv6_route`、`mcfilter`、`mcfilter6`、`netstat`、`protocols`、`route`、`snmp`、`snmp6`、`sockstat`、
+  `sockstat6` と、ソケットのファイル（[機能](./features) を参照）だけです。ほかは `ENOENT` です。`sockstat` の TCP の `alloc` は名前空間の TCP のソケットを数えますが、Linux はマシン全体の
   ものを数えます。TCP の `orphan` と `mem`、UDP の `mem`、`RAW`、`FRAG` の行と、`sockstat6` のそれらは 0 です。
   ここには、終わる途中で孤立するソケットも、プロトコルのメモリを使うソケットも、raw のソケットもなく、
   組み立てを待つフラグメントもありません。
@@ -252,7 +252,10 @@ paludarium は、まだ若いプロジェクトです。次のことは、今は
   `snmp` と `snmp6` で数えるのは TCP、UDP、ICMP のカウンターだけで、ほかは 0 です。IP のパケット、ICMP の `OutErrors` と
   `InCsumErrors`（ここでは送れないメッセージも、壊れたメッセージもないため）、TCP の `InCsumErrors`（セグメントが壊れないため）、UDP の
   `SndbufErrors`、`InCsumErrors`、`MemErrors`（ここでは送信がバッファーを使い切ることも、データグラムが壊れたり
-  メモリーが足りなくなったりすることもないため）がそうです。
+  メモリーが足りなくなったりすることもないため）がそうです。`netstat` の値はすべて 0 です。ここでは、
+  `TcpExt` の項目（TCP のタイムアウト、SYN の再送、チャレンジ ACK、いっぱいになった listen の
+  キューなど）も、`IpExt` の項目（IP の種類ごとのオクテットとパケット）も、`MPTcpExt` の項目
+  （MPTCP のソケットはありません）も数えません。
   TCP のセグメントは、ループバックとネットワーク名前空間の間の、ゲスト自身の接続のものです。外部への接続のセグメントは
   ホストのものなので、`ActiveOpens` と `CurrEstab` だけで数え、失敗もリセットも数えません。veth デバイスから
   出て失われる SYN は、Linux と同じく、送り直すたびに `RetransSegs` に数えます。だれも答えない近隣を待つ SYN は、
@@ -635,7 +638,10 @@ paludarium は、まだ若いプロジェクトです。次のことは、今は
   フォールトするページの手前までコピーします。正規ファイル、パイプ、AF_UNIX ストリームへの
   `write`、`pwrite64`、`writev` は、Linux と同じくそのようなページの手前までを書きます。それ以外の
   ファイル（端末、inet ソケットなど）への書き込みは `EFAULT` になりますが、Linux はその多くで
-  ページの手前までを書いてその数を返します。何も書かずに `EFAULT` になった正規ファイルへの
+  ページの手前までを書いてその数を返します。ソケットが送れる長さを超えるデータグラム（UDP、
+  netlink、AF_UNIX のデータグラムとパケットのソケット）は、Linux と同じく、1 バイトも読む前に
+  `EMSGSIZE` になります。その前に来るのは、IPv6 の経路、netlink で宛先を指定するときの権限、
+  パケットソケットの接続など、Linux が先に確かめるものだけです。何も書かずに `EFAULT` になった正規ファイルへの
   書き込みは、時刻と set-user-ID、set-group-ID のビットをそのままにしますが、Linux はすでに時刻を
   更新し、ビットを落としています。
   ホストのストリーム（標準入力と、マウントしたディレクトリの FIFO と
@@ -1507,8 +1513,8 @@ paludarium は、まだ若いプロジェクトです。次のことは、今は
   proc ファイルシステムや `/proc` と `/dev` に
   生成されるもののバインドマウントに付ける `nosymfollow`（それを含む木への
   `mount_setattr` も）、proc 自身のオプション
-  （`hidepid`、`gid`、`subset`）、パスのないファイルへのディスクリプタのリンクの
-  バインドマウントと `open_tree` の写し、`/proc` や `/dev` のリンク自身の `open_tree` の写し
+  （`hidepid`、`gid`、`subset`）、消したファイルへのディスクリプタのリンクの
+  `open_tree` の写し（Linux はそのファイル自身のマウントを写します）、`/proc` や `/dev` のリンク自身の `open_tree` の写し
   （`AT_SYMLINK_NOFOLLOW`）、`/proc` や `/dev` をルートにした名前空間
   （`OPEN_TREE_NAMESPACE` と、proc ファイルシステムの `FSMOUNT_NAMESPACE`）は
   `EOPNOTSUPP` で、プログラムはできないことを知れます。`mount` で `/proc` に作った proc
@@ -1764,12 +1770,10 @@ paludarium は、まだ若いプロジェクトです。次のことは、今は
   Linux の `posixtimer_get_target` は、割り込んだときに動いているプロセスのスレッドへ送り、
   それはタイマーを設定した CPU と、各スレッドが動く CPU で決まります。
 - **優先度継承の futex**：ロックとアンロックは動きます（機能を参照）。Linux とは次の点が違います。
-  - `FUTEX_ROBUST_UNLOCK` 付きの `FUTEX_UNLOCK_PI`、`FUTEX_WAIT_REQUEUE_PI`、
-    `FUTEX_CMP_REQUEUE_PI` は `ENOSYS` です。
-  - 持ち主が終わっても、そのロックは待ち手に渡りません。待ち手はタイムアウトまで、
-    またはいつまでも待ちます。Linux は最初の待ち手に渡します。
-  - 持ち主の優先度は待ち手の優先度まで上がりません。持ち主どうしが互いを待つ輪を作るロックも
-    `EDEADLK` で断りません。断るのは、ワードに呼び出し元自身の ID があるときだけです。
+  - `FUTEX_WAIT_REQUEUE_PI` と `FUTEX_CMP_REQUEUE_PI` は `ENOSYS` です。
+  - 持ち主の優先度は待ち手の優先度まで上がりません。
+  - `/proc/sys/kernel/max_lock_depth` はありません。待っている持ち主は、その既定値の 1024 まで
+    たどります。
   - デッドラインのタスクは、待ち手の中ではみな同じ順位です。Linux は期限の順に並べます。
 - **vDSO の robust futex の unlock 関数**：この関数と、その中で止まったスレッドの保留中の
   操作を消すことは Linux master と同じで、差分テストは最新のカーネルでだけ比べます。
@@ -1907,9 +1911,7 @@ paludarium は、まだ若いプロジェクトです。次のことは、今は
   エニーキャストのアドレスの経路（`RTN_ANYCAST`）を飛ばしますが、Linux は見つけます。その
   アドレスの検索（`RTM_GETROUTE`）はその接頭辞の経路を返し、そこへのパケットはその経路の
   とおりに出ていきますが、Linux は受け取ります。
-  組を通る TCP のセグメントのうち、初めて送るときに経路のないものは、送って失われたものとして
-  数え、再送タイマーで送り直します。そのため、接続のタイムアウトは `ETIMEDOUT` か経路のエラーを
-  返します。Linux はそのセグメントを送らずに持ち、プローブのタイマーで送り直します。ARP にも近隣探索にも誰も答えないアドレスへの接続は、connect
+  ARP にも近隣探索にも誰も答えないアドレスへの接続は、connect
   ごとに 3 秒後に失敗します。Linux では、近隣を解決している間の試みは一緒に失敗します。
   端の近隣に答えがあるかどうかは、解決を始めるときか遅延中になるときに相手が答えるか
   どうかで決まります。Linux は問い合わせのたびに改めて問います。そのため、近隣を待つ

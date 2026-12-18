@@ -58,6 +58,17 @@ pub(crate) fn set_times(c: &Context<'_>, key: (u64, u64), mtime: Option<i128>) {
     }
 }
 
+/// Shows the mode and owner the node `key` now has in the FIFO's open
+/// ends too, as they are that node's inode on Linux.
+pub(crate) fn set_attributes(c: &Context<'_>, key: (u64, u64), node: &FileStat) {
+    let fifos = c.processes.fifos();
+    let mut table = fifos.lock();
+    if let Some(end) = table.get_mut(&key).and_then(|f| f.live().pop()) {
+        let _ = end.set_owner(Some(node.uid), Some(node.gid));
+        let _ = end.set_mode(node.mode & 0o7777);
+    }
+}
+
 /// Opens the FIFO at `path`, whose node, `key` on its device, has the
 /// status `node`, with the access and `O_NONBLOCK` of `flags`. Its inotify
 /// watches hear of the open once it is done, and later of its close.

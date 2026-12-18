@@ -587,14 +587,26 @@ kernel.
   takes it: the caller's ID goes in, `FUTEX_OWNER_DIED` stays and
   `FUTEX_WAITERS` goes. A lock of a held word sets `FUTEX_WAITERS` and waits
   for the thread its ID names. The caller's own ID is `EDEADLK`, and an ID
-  no live thread has is `ESRCH`. An owner in another address space is
-  `EPERM` for a private word, as Linux master refuses it; a shared word
-  waits for it. With others already waiting, a word that does not name the
-  owner they wait for is `EINVAL`. `TRYLOCK_PI` does not wait (`EAGAIN`).
+  no live thread has is `ESRCH`. A wait that would close a cycle of owners
+  that each wait for a lock the next owns is `EDEADLK` too, as Linux's chain
+  walk finds it, with `FUTEX_WAITERS` set all the same; so is one that
+  follows more than 1024 owners that wait, Linux's `max_lock_depth`. An
+  owner in another address space is `EPERM` for a private word, as Linux
+  master refuses it; a shared word waits for it. With others already
+  waiting, a word that does not name the owner they wait for is `EINVAL`,
+  but for one marked `FUTEX_OWNER_DIED` without an ID, which waits for that
+  owner too; the owner itself then has the lock at once, the word left as
+  it is, as Linux finds it owns the lock once its wait is refused.
+  `TRYLOCK_PI` does not wait (`EAGAIN`); by that owner, it puts the owner's
+  ID back in the word with `FUTEX_WAITERS` and `FUTEX_OWNER_DIED`.
   `UNLOCK_PI` of a word without the caller's ID is `EPERM`. It hands the
   lock to the first waiter, a higher real-time priority first and then in
   the order they came: that waiter's ID and `FUTEX_WAITERS` go in the word,
-  and it returns as the owner. With none waiting, the word becomes 0.
+  and it returns as the owner. With none waiting, the word becomes 0. A
+  thread that ends or runs `execve` holding locks that others wait for hands
+  each to its first waiter, after its robust list is walked. That waiter
+  puts its ID, `FUTEX_WAITERS` and `FUTEX_OWNER_DIED` in the word, and
+  returns as the owner.
   `LOCK_PI` waits until an absolute time on `CLOCK_REALTIME`, and `LOCK_PI2`
   on `CLOCK_MONOTONIC` in the caller's time namespace, or with
   `FUTEX_CLOCK_REALTIME` on that clock. Either gives `ETIMEDOUT` when the
@@ -634,8 +646,9 @@ kernel.
   word to 0 once its address is checked, then clears the robust list's
   pending operation that the fifth argument points at, and only then wakes,
   so an owner that ends right after the unlock leaves nothing to mark. With
-  `FUTEX_ROBUST_LIST32` the pending operation is 4 bytes. Any other command
-  with it gives `ENOSYS`. A word or a pending operation it cannot write gives
+  `FUTEX_ROBUST_LIST32` the pending operation is 4 bytes. On `UNLOCK_PI` it
+  clears the pending operation once the unlock is done, and an unlock that
+  fails clears nothing. Any other command with it gives `ENOSYS`. A word or a pending operation it cannot write gives
   `EFAULT`, and one of the caller's own list's head lets go of the list, as
   Linux does. The vDSO's unlock functions do the same without a call when
   no one waits (see the vDSO below): a thread that an interrupt or an
@@ -3549,7 +3562,10 @@ kernel.
   the unbindable mounts below it and what is on them (`EPERM` for a locked
   one). The new mount is a peer of the source's mount and a slave of its
   master; on a shared mount it is shared, in a new peer group if the
-  source's mount was in none.
+  source's mount was in none. Through a descriptor's link in `/proc` or
+  `/dev/fd`, a memfd, a pipe or a socket is on an internal mount, and a
+  removed file opened in another mount namespace on a mount of that one,
+  which binds none (`EINVAL`).
 
 - A bind mount's source may be a file the kernel generates in `/dev` or
   `/proc` (`mount --bind /dev/null file`, or a file of a process's
@@ -3734,25 +3750,29 @@ kernel.
   `CAP_SYS_ADMIN` over the mount namespace for `OPEN_TREE_CLONE` (`EPERM`),
   then looks the path up, its last link followed unless
   `AT_SYMLINK_NOFOLLOW`, an empty one naming `dfd` with `AT_EMPTY_PATH`. It
-  gives an `O_PATH` descriptor of the file, or with `OPEN_TREE_CLONE` of a
-  copy of its mount (with `AT_RECURSIVE` the mounts below it too, as a bind
-  mount copies them) in a tree of its own, which no path and no mountinfo
-  reaches, and which goes with the descriptor's last close unless
-  `move_mount` attached it. A path from the descriptor goes into the copy,
-  and `..` stays at its root. What is generated in `/proc` and `/dev`, a
-  directory or a file, is copied as a bind mount shows it. With
-  `OPEN_TREE_NAMESPACE`, which needs `CAP_SYS_ADMIN` in the caller's user
-  namespace (`EPERM`, before the lookup), it gives a descriptor of a new
-  mount namespace that user namespace owns (Linux master's
-  `create_new_namespace`), as `/proc/<pid>/ns/mnt` opens one (`mnt:[...]`),
-  which `setns` enters: its root is a copy of the mount, rooted at the
-  directory named (a file is `ENOTDIR`), with `AT_RECURSIVE` the mounts
-  below it too, on a mount below it that no mountinfo shows (Linux's copy of
-  its nullfs). The root is locked when the caller's namespace's root is.
-  From a mount namespace another user namespace owns, the copies are slaves
-  instead of peers, unbindable mounts below come along, each copy is locked
-  with its flags (`lock_mnt_tree`), and a copy without `AT_RECURSIVE` of a
-  mount with mounts below the directory is `EINVAL`.
+  gives an `O_PATH` descriptor of the file, whose status flags are `O_PATH`
+  alone (`dentry_open`), also of a memfd, a pipe, a socket or a removed file
+  through its descriptor's link in `/proc` or `/dev/fd`, or with
+  `OPEN_TREE_CLONE` of a copy of its mount (with `AT_RECURSIVE` the mounts
+  below it too, as a bind mount copies them) in a tree of its own, which no
+  path and no mountinfo reaches, and which goes with the descriptor's last
+  close unless `move_mount` attached it. A path from the descriptor goes
+  into the copy, and `..` stays at its root. What is generated in `/proc`
+  and `/dev`, a directory or a file, is copied as a bind mount shows it. A
+  memfd, a pipe or a socket is on an internal mount that is copied for no
+  one (`EINVAL`). With `OPEN_TREE_NAMESPACE`, which needs `CAP_SYS_ADMIN` in
+  the caller's user namespace (`EPERM`, before the lookup), it gives a
+  descriptor of a new mount namespace that user namespace owns (Linux
+  master's `create_new_namespace`), as `/proc/<pid>/ns/mnt` opens one
+  (`mnt:[...]`), which `setns` enters: its root is a copy of the mount,
+  rooted at the directory named (a file is `ENOTDIR`), with `AT_RECURSIVE`
+  the mounts below it too, on a mount below it that no mountinfo shows
+  (Linux's copy of its nullfs). The root is locked when the caller's
+  namespace's root is. From a mount namespace another user namespace owns,
+  the copies are slaves instead of peers, unbindable mounts below come
+  along, each copy is locked with its flags (`lock_mnt_tree`), and a copy
+  without `AT_RECURSIVE` of a mount with mounts below the directory is
+  `EINVAL`.
 
 - `move_mount` (Linux master's) needs `CAP_SYS_ADMIN` over the mount
   namespace (`EPERM`) and known flags (`EINVAL`, also for
@@ -5586,7 +5606,10 @@ kernel.
   time `futimens` gives them, or `utimensat` through the descriptor's link,
   as Linux's `simple_setattr` does; a socket's is 0 until then, as
   `sock_alloc` leaves it. A FIFO's descriptor sets its file's times, and
-  the times set on a FIFO's file show in its open descriptors too. The umask is shared by threads, as `CLONE_FS` shares it on
+  the times set on a FIFO's file show in its open descriptors too; so do
+  the mode and owner, which `fchmod` and `fchown` of a descriptor also set
+  on its file while its name still names it, as they are one inode on
+  Linux. The umask is shared by threads, as `CLONE_FS` shares it on
   Linux. `fsync` and `fdatasync` succeed on files and directories and give
   `EINVAL` on pipes, sockets and terminals; `fadvise64` is accepted as a hint
   (`EINVAL` for a negative offset or length).
@@ -6891,6 +6914,10 @@ kernel.
     open connection (`InErrs`). `Ip` has the namespace's `forwarding` and
     `ip_default_ttl`. What they leave out is in the
     [limitations](./limitations).
+  - `netstat` (`netstat_seq_show`) shows the lines of `TcpExt`, `IpExt`
+    and `MPTcpExt`, with Linux master's items in its order; `MPTcpExt` has
+    ten items more than Linux 7.0's. Its counts are the namespace's, which
+    nothing here adds to yet (see the [limitations](./limitations)).
   - `raw`, `raw6`, `icmp`, `icmp6` and `packet`, of kinds of socket there are
     none of, hold their header alone. There is no `udplite`, as there is no
     UDP-Lite here, as in Linux master (see the
@@ -8553,6 +8580,16 @@ kernel.
     the connection ends with at its timeout, in place of `ETIMEDOUT`
     (`sk_err_soft`); an acknowledgement clears it. When the path comes
     back, the next retransmission gets through.
+  - A segment that finds no route when it is first sent is not sent: it
+    waits, and the probe timer tries it again (`tcp_write_xmit`,
+    `tcp_probe_timer`). Each try counts as a segment sent
+    (`tcpi_segs_out`, `tcpi_data_segs_out`, `tcpi_bytes_sent` and
+    `OutSegs`), as Linux counts it before it looks up the route, and not as
+    one sent again. The probes are counted (`tcpi_probes`, and the
+    probe timer's count in socket diagnostics and `/proc/net/tcp`), each
+    one doubles the wait up to 120 s, and the connection ends with
+    `ETIMEDOUT` once `TCP_USER_TIMEOUT` has passed since the first probe,
+    or after 15 probes (`tcp_retries2`).
   - What a side ends with, as it goes into `TIME_WAIT` or its `LAST_ACK`
     ends, is kept for the next connection between the same two addresses
     in its network namespace, as Linux's `tcp_metrics` keeps it

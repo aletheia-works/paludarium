@@ -61,6 +61,11 @@ pub(crate) struct Descriptor {
     /// ones counted in `/proc/keys`. None until a table takes it
     /// ([`Files::stamp`]).
     pub(crate) opener: Option<crate::keys::Keyrings>,
+    /// The ID of the mount namespace its open file description was opened
+    /// in, whose mounts hold its file: a bind mount of a removed file
+    /// through its link checks it as Linux's `check_mnt` checks the file's
+    /// mount. None until a table takes it ([`Files::stamped`]).
+    pub(crate) mount_namespace: Option<u64>,
 }
 /// The names a directory's position has passed, in the order they came. The
 /// position counts these and not places in the listing, which a later call
@@ -120,6 +125,7 @@ impl Descriptor {
             proc_view: None,
             keeps: None,
             opener: None,
+            mount_namespace: None,
         }
     }
     /// The descriptor a process gets for this one's open file over
@@ -1258,6 +1264,7 @@ impl Files {
                 proc_view: None,
                 keeps: None,
                 opener: None,
+                mount_namespace: None,
                 file,
                 path: Vec::new(),
                 cloexec,
@@ -1284,6 +1291,7 @@ impl Files {
                 proc_view: None,
                 keeps: None,
                 opener: None,
+                mount_namespace: None,
                 file,
                 path,
                 cloexec,
@@ -1337,6 +1345,7 @@ impl Files {
                 proc_view: None,
                 keeps: None,
                 opener: None,
+                mount_namespace: None,
                 file,
                 path,
                 cloexec,
@@ -1346,12 +1355,16 @@ impl Files {
             },
         );
     }
-    /// `d`, with the keyrings of the thread these files are if it is a new
-    /// open file description ([`Descriptor::opener`]); a copy of one keeps
-    /// its opener's.
+    /// `d`, with the keyrings of the thread these files are and their mount
+    /// namespace if it is a new open file description
+    /// ([`Descriptor::opener`], [`Descriptor::mount_namespace`]); a copy of
+    /// one keeps its opener's.
     pub(crate) fn stamped(&self, mut d: Descriptor) -> Descriptor {
         if d.opener.is_none() {
             d.opener = Some(self.opener.keyrings());
+        }
+        if d.mount_namespace.is_none() {
+            d.mount_namespace = Some(self.namespaced().table().namespace_id());
         }
         d
     }
@@ -1452,6 +1465,7 @@ impl Files {
                         // Opened before the session, by credentials that
                         // hold none of its keyrings.
                         opener: Some(crate::keys::Keyrings::default()),
+                        mount_namespace: None,
                         file: Arc::new(StandardFile::new(&host, channel)),
                         path: Vec::new(),
                         cloexec: false,
@@ -3672,6 +3686,41 @@ fn fifo_ends_take_times(c: &Context<'_>, path: &[u8], stat: &FileStat, mtime: Op
         crate::fifo::set_times(c, (device(c, path), stat.inode), mtime);
     }
 }
+/// Whether `path`, where a FIFO that `stat` describes was opened, still
+/// names its node, which is then the open ends' inode on Linux.
+fn fifo_named(c: &Context<'_>, path: &[u8], stat: &FileStat) -> bool {
+    stat.mode & 0o170000 == 0o010000
+        && path.first() == Some(&b'/')
+        && c.files
+            .fs()
+            .metadata(path, false)
+            .is_ok_and(|now| now.inode == stat.inode)
+}
+/// The node of the FIFO `file`, opened at `path`, takes the mode and owner
+/// its open ends now have, while that path still names it (`fchmod`,
+/// `fchown`). The ends have changed already, as one inode does on Linux, so
+/// a node that cannot follow (its name removed meanwhile) leaves the call's
+/// success as it is, as [`crate::fifo::set_attributes`] does the other way.
+fn fifo_node_takes_attributes(c: &Context<'_>, file: &Arc<dyn FileHandle>, path: &[u8]) {
+    let Ok(stat) = file.stat() else {
+        return;
+    };
+    if !fifo_named(c, path, &stat) {
+        return;
+    }
+    let fs = c.files.fs();
+    let _ = fs.set_owner(path, false, Some(stat.uid), Some(stat.gid));
+    let _ = fs.set_mode(path, stat.mode & 0o7777);
+}
+/// The open ends of the FIFO at `path` take the mode and owner its node now
+/// has (`chmod`, `chown`).
+fn fifo_ends_take_attributes(c: &Context<'_>, path: &[u8], follow: bool) {
+    if let Ok(stat) = c.files.fs().metadata(path, follow)
+        && stat.mode & 0o170000 == 0o010000
+    {
+        crate::fifo::set_attributes(c, (device(c, path), stat.inode), &stat);
+    }
+}
 /// Sets the times of `file`, which descriptor `d` holds and `stat`
 /// describes. A FIFO opened by a name that still names it is its file's
 /// inode on Linux, so its file's times change too, which a `stat` of the
@@ -3684,14 +3733,8 @@ fn set_descriptor_times(
     atime: Option<i128>,
     mtime: Option<i128>,
 ) -> Result<(), Errno> {
-    let fs = c.files.fs();
-    let named = stat.mode & 0o170000 == 0o010000
-        && d.path.first() == Some(&b'/')
-        && fs
-            .metadata(&d.path, false)
-            .is_ok_and(|now| now.inode == stat.inode);
-    if named {
-        fs.set_times(&d.path, false, atime, mtime)?;
+    if fifo_named(c, &d.path, stat) {
+        c.files.fs().set_times(&d.path, false, atime, mtime)?;
     }
     file.set_times(atime, mtime)
 }
@@ -3797,6 +3840,7 @@ fn chown_file(
             map.remove(crate::permissions::CAPS);
         });
     }
+    fifo_node_takes_attributes(c, file, path);
     Ok(0)
 }
 /// `chown` of `path`; with `follow` false (`lchown`) a final symbolic link
@@ -3826,6 +3870,7 @@ fn chown_path(
     if let Some(mode) = mode_after_chown(stat.mode, keeps_sgid) {
         c.files.fs().set_mode(path, mode)?;
     }
+    fifo_ends_take_attributes(c, path, follow);
     if stat.mode & 0o170000 != 0o040000 {
         let _ = c.files.fs().with_xattrs(path, follow, &mut |map| {
             map.remove(crate::permissions::CAPS);
@@ -3847,7 +3892,9 @@ fn fchmodat2(c: &Context<'_>, a: [u64; 6]) -> Result<u64, Errno> {
             crate::permissions::want_write(c.files, &d.path, false)?;
             let mode =
                 crate::permissions::chmod(&c.process.credentials, &d.file.stat()?, a[2] as u32)?;
-            return d.file.set_mode(mode).map(|()| 0);
+            d.file.set_mode(mode)?;
+            fifo_node_takes_attributes(c, &d.file, &d.path);
+            return Ok(0);
         }
         let cwd = c
             .files
@@ -3878,7 +3925,9 @@ fn fchmodat2(c: &Context<'_>, a: [u64; 6]) -> Result<u64, Errno> {
         return Err(Errno::EOPNOTSUPP);
     }
     let mode = crate::permissions::chmod(&c.process.credentials, &stat, a[2] as u32)?;
-    c.files.fs().set_mode(&p, mode).map(|()| 0)
+    c.files.fs().set_mode(&p, mode)?;
+    fifo_ends_take_attributes(c, &p, a[3] & AT_SYMLINK_NOFOLLOW == 0);
+    Ok(0)
 }
 /// The file of descriptor `fd` for a call that takes it as Linux's `fdget`
 /// does (`fchmod`, `fchown`, `futimens`, `ftruncate`): an `O_PATH` descriptor is
@@ -4316,12 +4365,16 @@ fn chmod_followed(c: &Context<'_>, target: Followed, mode: u32) -> Result<u64, E
                 return Err(Errno::EOPNOTSUPP);
             }
             let mode = crate::permissions::chmod(creds, &stat, mode)?;
-            c.files.fs().set_mode(&path, mode).map(|()| 0)
+            c.files.fs().set_mode(&path, mode)?;
+            fifo_ends_take_attributes(c, &path, follow);
+            Ok(0)
         }
         Followed::File(d) => {
             crate::permissions::want_write(c.files, &d.path, false)?;
             let mode = crate::permissions::chmod(creds, &d.file.stat()?, mode)?;
-            d.file.set_mode(mode).map(|()| 0)
+            d.file.set_mode(mode)?;
+            fifo_node_takes_attributes(c, &d.file, &d.path);
+            Ok(0)
         }
     }
 }
@@ -5524,6 +5577,12 @@ fn written_from<'s>(
     at: Option<u64>,
     flags: u32,
 ) -> Result<Written<'s>, Errno> {
+    // A datagram or packet socket checks a send's length before it copies
+    // a byte of it (`unix_dgram_sendmsg`, `netlink_sendmsg`).
+    if let Some(socket) = crate::sockets::endpoint(file) {
+        socket.check_datagram_send(len)?;
+    }
+    crate::netlink::check_write(c, file, len)?;
     let mut take = len;
     if !segments
         .iter()
@@ -5626,8 +5685,8 @@ enum Source<'s> {
     /// `len` bytes that no file reads: `/dev/null`, `/dev/zero` and
     /// `/dev/full` (`write_null`, `write_full`) count them unread.
     Zeros,
-    /// Bytes gathered already.
-    Bytes(Vec<u8>),
+    /// io_uring's registered buffers, whose pages are pinned.
+    Pinned(Memory<'s>),
 }
 impl<'s> Written<'s> {
     fn zeros(len: usize) -> Self {
@@ -5637,12 +5696,13 @@ impl<'s> Written<'s> {
             lock: None,
         }
     }
-    /// `bytes`, gathered already, for `file`: a regular file's are written
-    /// under its write lock too.
-    fn bytes(file: &Arc<dyn FileHandle>, bytes: Vec<u8>) -> Self {
+    /// The bytes of registered buffers, `memory`, for `file`: a regular
+    /// file's are written under its write lock, a [`PIECE`] at a time, as
+    /// Linux's `write_iter` copies a `bvec` iterator.
+    fn pinned(file: &Arc<dyn FileHandle>, memory: Memory<'s>) -> Self {
         Self {
-            len: bytes.len(),
-            from: Source::Bytes(bytes),
+            len: memory.total(),
+            from: Source::Pinned(memory),
             lock: file.write_lock(),
         }
     }
@@ -5661,8 +5721,7 @@ impl<'s> Written<'s> {
     /// them. Zeros, and a regular file's bytes under its write lock, go a
     /// [`PIECE`] at a time, the count of the pieces written: a short one
     /// ends the write, and an error after a piece is the count before it,
-    /// as in Linux's `generic_perform_write`. Bytes gathered already go at
-    /// once, under the lock if there is one; any other bytes go at once,
+    /// as in Linux's `generic_perform_write`. Any other bytes go at once,
     /// gathered, as one write.
     fn write(
         &self,
@@ -5679,22 +5738,32 @@ impl<'s> Written<'s> {
         c: &mut Context<'_>,
         mut write: impl FnMut(&mut Context<'_>, usize, &[u8]) -> Result<u64, Errno>,
     ) -> Result<u64, Errno> {
-        let segments = match &self.from {
-            Source::Bytes(bytes) => return write(c, 0, &bytes[..self.len]),
+        let from = match &self.from {
             Source::Guest(segments) if self.lock.is_none() => {
                 let mut bytes = buffer(self.len)?;
                 gather_from(c, segments, 0, &mut bytes)?;
                 return write(c, 0, &bytes);
             }
-            Source::Guest(segments) => Some(*segments),
+            Source::Pinned(memory) if self.lock.is_none() => {
+                let mut bytes = buffer(self.len)?;
+                memory.load(c.mem, 0, &mut bytes);
+                return write(c, 0, &bytes);
+            }
+            Source::Guest(segments) => Some(Memory::Guest(segments)),
+            Source::Pinned(memory) => Some(*memory),
             Source::Zeros => None,
         };
         write_in_pieces(
             c,
             None,
             self.len,
-            |c, done, piece| match segments {
-                Some(segments) => gather_from(c, segments, done, piece),
+            |c, done, piece| match from {
+                Some(Memory::Guest(segments)) => gather_from(c, segments, done, piece),
+                // Pinned pages always load.
+                Some(memory) => {
+                    memory.load(c.mem, done, piece);
+                    Ok(())
+                }
                 None => Ok(()),
             },
             write,
@@ -6180,6 +6249,14 @@ fn aio_write(
     if let Some(written) = pipe_write(c, file, memory, memory.total(), nosignal, nowait) {
         return sync_written(file, flags, written?);
     }
+    // A UDP socket reads no more of its datagram than its length can need.
+    if let Memory::Guest(segments) = memory
+        && crate::inet::of(file).is_some_and(|s| !s.is_stream())
+    {
+        let written =
+            crate::inet::write_guest(c, file, segments, memory.total(), nosignal, nowait)?;
+        return sync_written(file, flags, written);
+    }
     // A guest buffer is taken as `write` takes it, up to the page that
     // faults where the file copies in part.
     let bytes = match memory {
@@ -6187,11 +6264,7 @@ fn aio_write(
             let at = aio_positioned(file).then_some(offset);
             written_from(c, file, segments, memory.total(), at, flags)?
         }
-        Memory::Pinned { .. } => {
-            let mut bytes = Vec::new();
-            memory.gather(c, &mut bytes)?;
-            Written::bytes(file, bytes)
-        }
+        Memory::Pinned { .. } => Written::pinned(file, memory),
     };
     if bytes.is_empty() {
         return Ok(0);
@@ -6441,6 +6514,20 @@ fn writev(c: &mut Context<'_>, a: [u64; 6], flags: u32) -> Result<u64, Errno> {
         )?;
         return sync_written(&file, flags, written);
     }
+    if crate::inet::of(&file).is_some_and(|s| !s.is_stream()) {
+        let segments = iovecs_checked(c.mem, a[1], a[2], |_, _| Ok(()))?;
+        let total = segments.iter().map(|(_, length)| length).sum::<usize>();
+        let flags = rw_flags(&file, flags, true)?;
+        let written = crate::inet::write_guest(
+            c,
+            &file,
+            &segments,
+            total,
+            flags & RWF_NOSIGNAL != 0,
+            flags & RWF_NOWAIT != 0,
+        )?;
+        return sync_written(&file, flags, written);
+    }
     let segments = iovecs_checked(c.mem, a[1], a[2], |_, _| Ok(()))?;
     let total = segments.iter().map(|(_, length)| length).sum::<usize>();
     let bytes = written_from(c, &file, &segments, total, None, flags)?;
@@ -6616,9 +6703,8 @@ fn pipe_write(
     if total == 0 {
         return Some(Ok(0));
     }
-    let mem = c.mem;
-    let written = write_total(c, file, total, nosignal, dontwait, |done| {
-        pipe.write_from(mem, memory, done, total)
+    let written = write_total(c, file, total, nosignal, dontwait, |c, done| {
+        pipe.write_from(c.mem, memory, done, total)
     });
     if written.is_ok() {
         crate::permissions::remove_set_ids(&c.process.credentials, &**file);
@@ -7973,6 +8059,7 @@ pub(crate) fn run(c: &mut Context<'_>, n: u64, a: [u64; 6]) -> Result<u64, Errno
                         proc_view: None,
                         keeps: None,
                         opener: None,
+                        mount_namespace: None,
                         file,
                         path: Vec::new(),
                         cloexec,
@@ -8113,6 +8200,14 @@ pub(crate) fn run(c: &mut Context<'_>, n: u64, a: [u64; 6]) -> Result<u64, Errno
             {
                 crate::sockets::access_ok_u64(a[1], a[2])?;
                 return crate::sockets::write_guest(c, &d.file, &[(a[1], len)], false, false);
+            }
+            // A UDP socket's write reads no more of its datagram than its
+            // length can need.
+            if n == 1
+                && let Some(d) = &d
+                && crate::inet::of(&d.file).is_some_and(|s| !s.is_stream())
+            {
+                return crate::inet::write_guest(c, &d.file, &[(a[1], len)], len, false, false);
             }
             if n == 1 {
                 let file = &d.ok_or(Errno::EBADF)?.file;
@@ -8974,14 +9069,19 @@ pub(crate) fn run(c: &mut Context<'_>, n: u64, a: [u64; 6]) -> Result<u64, Errno
                 }
                 None => mode as u32,
             };
-            c.files.fs().set_mode(&p, mode).map(|()| 0)
+            c.files.fs().set_mode(&p, mode)?;
+            fifo_ends_take_attributes(c, &p, true);
+            Ok(0)
         }
         91 => {
             let file = io_descriptor(c, a[0])?;
-            crate::permissions::want_write(c.files, &c.files.descriptor(a[0])?.path, false)?;
+            let path = c.files.descriptor(a[0])?.path;
+            crate::permissions::want_write(c.files, &path, false)?;
             let mode =
                 crate::permissions::chmod(&c.process.credentials, &file.stat()?, a[1] as u32)?;
-            file.set_mode(mode).map(|()| 0)
+            file.set_mode(mode)?;
+            fifo_node_takes_attributes(c, &file, &path);
+            Ok(0)
         }
         452 => fchmodat2(c, a),
         // Extended attributes.
@@ -9204,19 +9304,19 @@ pub(crate) fn write_with(
     dontwait: bool,
     mut write: impl FnMut(&[u8]) -> Result<usize, Errno>,
 ) -> Result<u64, Errno> {
-    write_total(c, file, bytes.len(), nosignal, dontwait, |done| {
+    write_total(c, file, bytes.len(), nosignal, dontwait, |_, done| {
         write(&bytes[done..])
     })
 }
 /// [`write_with`] of `total` bytes, whose `write` is told how many are
-/// written so far.
-fn write_total(
+/// written so far, and may read the guest's memory for the rest.
+pub(crate) fn write_total(
     c: &mut Context<'_>,
     file: &Arc<dyn FileHandle>,
     total: usize,
     nosignal: bool,
     dontwait: bool,
-    mut write: impl FnMut(usize) -> Result<usize, Errno>,
+    mut write: impl FnMut(&mut Context<'_>, usize) -> Result<usize, Errno>,
 ) -> Result<u64, Errno> {
     // A socket or pipe write goes on until all is written, as Linux's
     // `unix_stream_sendmsg` and `pipe_write` do.
@@ -9229,7 +9329,7 @@ fn write_total(
     loop {
         let ticket = c.files.readiness.token.value();
         let nonblocking = dontwait || file.flags() & crate::events::NONBLOCK != 0;
-        let result = write(done);
+        let result = write(c, done);
         // A pipe write that finds the pipe full signals its reader before it
         // waits, as Linux's `pipe_write`, or as it ends; after a part, which
         // signalled itself, a wait it ends is that part's.
@@ -9687,6 +9787,9 @@ fn status_flags(d: &Descriptor) -> u32 {
     const O_CLOEXEC: u32 = 0o2000000;
     const OPEN_ONLY: u32 = 0o100 | 0o200 | 0o400 | 0o1000 | O_CLOEXEC;
     let flags = d.file.flags() | d.opened.unwrap_or(0);
+    if flags & O_PATH != 0 && d.opened.is_some_and(|o| o & OPEN_TREE != 0) {
+        return O_PATH;
+    }
     if flags & O_PATH != 0 {
         return flags & (O_DIRECTORY | O_NOFOLLOW | O_PATH | O_EMPTYPATH);
     }
@@ -10038,6 +10141,7 @@ mod files_tests {
             proc_view: None,
             keeps: None,
             opener: None,
+            mount_namespace: None,
             file: fs.open(p, 66, 0o600).unwrap(),
             path: p.to_vec(),
             cloexec: false,
@@ -10295,6 +10399,78 @@ const EFTYPE: Errno = Errno(134);
 /// The flags of an open by path that stay in its `f_flags` and that only its
 /// path's walk reads, so that the open file may not have kept them.
 const OPEN_SHOWN: u32 = O_EMPTYPATH | 0o400000; // O_NOFOLLOW
+/// In [`Descriptor`]'s `opened`, an `O_PATH` description `open_tree` made,
+/// as Linux's `dentry_open(O_PATH)` makes one, which keeps no flag of an
+/// open: its status flags are `O_PATH` alone ([`status_flags`]). No open
+/// flag has this bit.
+const OPEN_TREE: u32 = 1 << 31;
+/// `open_tree`'s `O_PATH` descriptor, closed on `execve` with `cloexec`, of
+/// the file at `raw` from `dir`, its last link followed unless `nofollow`,
+/// or with an empty path of the file of `dir` itself or of the working
+/// directory ([`open_empty`]), however the file is reached: a memfd, a pipe,
+/// a socket or a removed file through its link in `/proc` too.
+pub(crate) fn open_tree_path(
+    c: &mut Context<'_>,
+    dir: u64,
+    raw: Vec<u8>,
+    nofollow: bool,
+    cloexec: u64,
+) -> Result<u64, Errno> {
+    let how = if raw.is_empty() {
+        O_EMPTYPATH
+    } else if nofollow {
+        0o400000 // O_NOFOLLOW
+    } else {
+        0
+    };
+    let flags = u64::from(O_PATH | how) | cloexec;
+    let (fd, mut opened) = open_with(c, dir, raw, flags, 0, 0, true)?;
+    opened.opened = Some(OPEN_TREE);
+    let fd = fd.ok_or(Errno::EBADF)?;
+    c.files.fill(fd, opened);
+    Ok(u64::from(fd))
+}
+/// The descriptor whose file no path names (a memfd, a pipe, a socket or a
+/// removed file) that the walk to `raw` from `dir` ends at through its link
+/// in a process's `fd` directory, its last link followed with `follow`, or
+/// with an empty path `dir` itself: what `open_tree` copies no mount of.
+/// None for any other file.
+pub(crate) fn unnamed_at(
+    c: &Context<'_>,
+    dir: u64,
+    raw: &[u8],
+    follow: bool,
+) -> Result<Option<Descriptor>, Errno> {
+    let found = if raw.is_empty() {
+        if dir as i32 == -100 {
+            return Ok(None);
+        }
+        Some(descriptor_followed(c.files, c.files.descriptor(dir)?)?)
+    } else {
+        let p = lookup_named(c, dir, raw.to_vec(), follow)?;
+        followed(c, &p, follow)?
+    };
+    Ok(match found {
+        Some(Followed::File(d)) => Some(d),
+        _ => None,
+    })
+}
+/// Whether `d`'s open file description was opened in another mount
+/// namespace than the caller's, whose mounts are not the caller's to bind
+/// (`check_mnt`).
+pub(crate) fn opened_elsewhere(c: &Context<'_>, d: &Descriptor) -> bool {
+    d.mount_namespace
+        .is_some_and(|id| id != c.files.namespaced().table().namespace_id())
+}
+/// Whether `d`'s file is on one of the kernel's internal mounts other than
+/// nsfs, which `__do_loopback` copies none of (`EINVAL`).
+pub(crate) fn on_uncopied_mount(c: &Context<'_>, d: &Descriptor) -> bool {
+    let device = descriptor_device(c, d);
+    d.shown.is_none()
+        && Internal::ALL
+            .iter()
+            .any(|at| !matches!(at, Internal::Nsfs) && at.device() == device)
+}
 /// `open`, `creat` and `openat` of `raw` from `dir`, and `openat2` with its
 /// `RESOLVE_*` flags `resolve` ([`resolve_scoped`]).
 pub(crate) fn open_at(
@@ -10359,6 +10535,7 @@ pub(crate) fn open_with(
                         proc_view: None,
                         keeps: None,
                         opener: None,
+                        mount_namespace: None,
                         file,
                         path: end.path,
                         cloexec: flags & 0x80000 != 0,
@@ -10499,6 +10676,7 @@ pub(crate) fn open_with(
                         .filter(|_| Generated::of(&path).kernels()),
                     keeps: None,
                     opener: None,
+                    mount_namespace: None,
                     file,
                     path,
                     cloexec,
@@ -12836,6 +13014,7 @@ fn reached(c: &Context<'_>, p: &[u8], follow: bool) -> Result<Option<Followed>, 
             proc_view: None,
             keeps: None,
             opener: None,
+            mount_namespace: None,
             file: Arc::new(crate::mqueue::MountedRoot::new(c)),
             path: b"/dev/mqueue".to_vec(),
             cloexec: false,
@@ -12853,6 +13032,7 @@ fn reached(c: &Context<'_>, p: &[u8], follow: bool) -> Result<Option<Followed>, 
         proc_view: None,
         keeps: None,
         opener: None,
+        mount_namespace: None,
         file,
         path: p.to_vec(),
         cloexec: false,

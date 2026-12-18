@@ -76,6 +76,8 @@ pub(crate) struct Counts {
     /// `retrans_out` and what it has seen).
     pub(crate) state: u8,
     pub(crate) retransmits: u8,
+    /// `icsk_probes_out`.
+    pub(crate) probes: u8,
     pub(crate) backoff: u8,
     pub(crate) rto: u32,
     pub(crate) left: (u32, u32, u32),
@@ -866,6 +868,7 @@ impl Flows {
             end_came: s.fin_came,
             state: s.loss.state as u8,
             retransmits: s.loss.retransmits,
+            probes: s.loss.probes,
             backoff: s.loss.backoff,
             rto: s.loss.rto as u32,
             left: s.left(),
@@ -1357,9 +1360,27 @@ impl Flows {
         };
         match kind {
             Timer::Window => {
-                // `tcp_write_wakeup`.
+                // `tcp_probe_timer`.
                 s.timer = None;
+                if !s.in_flight.is_empty() || s.written == s.next {
+                    s.unprobed();
+                    return;
+                }
+                if s.probes_expired(now) {
+                    s.done();
+                    self.cut_off(side);
+                    self.verdicts[side] = Some(Verdict::TimedOut(self.soft[side]));
+                    self.dead[side] = true;
+                    return;
+                }
+                // `tcp_send_probe0`, by `tcp_write_wakeup`.
                 self.transmit(side, Nagle::Push, true);
+                let s = &mut self.sides[side];
+                if !s.in_flight.is_empty() || s.written == s.next {
+                    s.probes_done();
+                } else {
+                    s.probed(now);
+                }
             }
             Timer::Loss => self.loss_probe(side),
             Timer::Reorder => {
@@ -1599,6 +1620,18 @@ impl Flows {
             }
             let fin = s.fin && u64::from(len) == data;
             let segments = len.div_ceil(s.mss).max(1);
+            // A segment whose route lookup fails is not sent, and stays
+            // first to go (`tcp_write_xmit` stops at a `tcp_transmit_skb`
+            // that fails); the probe timer tries it again. It leaves no
+            // soft error, as `ip_queue_xmit`'s failure sets none. It is
+            // counted all the same, each time it is tried, as the counts
+            // come before the lookup.
+            if matches!(self.paths[side], Path::Unrouted(_)) {
+                s.counts.sent += u64::from(len);
+                self.count(side, Tcp::OutSegs, segments);
+                self.counted(side, len, segments);
+                break;
+            }
             let start = s.next;
             let push = u64::from(len) == data;
             s.next += u64::from(len) + u64::from(fin);
@@ -1658,18 +1691,9 @@ impl Flows {
     fn send(&mut self, side: usize, (len, segments): (u32, u32), end: u64, flags: (bool, bool)) {
         let now = self.now;
         let ids = self.ids();
-        let s = &mut self.sides[side];
-        let sacks = s.sacks();
-        s.acknowledged();
-        s.counts.segs_out += segments;
-        if len > 0 {
-            s.counts.data_segs_out += segments;
-            s.counts.data_went = Some(now);
-            // `tcp_event_data_sent`: a reply soon after data.
-            if now.saturating_sub(s.last_came) < s.ato {
-                s.pingpong = s.pingpong.saturating_add(1).min(255);
-            }
-        }
+        let sacks = self.sides[side].sacks();
+        self.counted(side, len, segments);
+        let s = &self.sides[side];
         let packet = Packet {
             to: 1 - side,
             len,
@@ -1691,6 +1715,24 @@ impl Flows {
             self.stamp_sent(side, &packet);
         }
         self.wire.push_back(packet);
+    }
+    /// What a segment of `len` bytes in `segments` changes as it is built,
+    /// before the route is looked up, so also when there is none
+    /// (`__tcp_transmit_skb` before `queue_xmit`): the acknowledgement it
+    /// carries, and its counts.
+    fn counted(&mut self, side: usize, len: u32, segments: u32) {
+        let now = self.now;
+        let s = &mut self.sides[side];
+        s.acknowledged();
+        s.counts.segs_out += segments;
+        if len > 0 {
+            s.counts.data_segs_out += segments;
+            s.counts.data_went = Some(now);
+            // `tcp_event_data_sent`: a reply soon after data.
+            if now.saturating_sub(s.last_came) < s.ato {
+                s.pingpong = s.pingpong.saturating_add(1).min(255);
+            }
+        }
     }
     /// The stamps of the bytes marked in `packet` as it goes, from the
     /// device's queue and the device (`__dev_queue_xmit`,
@@ -2141,8 +2183,12 @@ impl Flows {
             s.una = ack;
             s.loss.retransmits = 0;
             self.acked_marks(side, ack);
-            // Something worked (`tcp_ack`).
+            // Something worked (`tcp_ack`), and no probe is out. When the
+            // probes began stays: only the probe timer, or a window that
+            // opens, forgets it (`tcp_probe_timer`, `tcp_send_probe0`,
+            // `tcp_ack_probe`).
             self.soft[side] = None;
+            self.sides[side].loss.probes = 0;
         }
         let s = &mut self.sides[side];
         let empty = s.in_flight.is_empty();

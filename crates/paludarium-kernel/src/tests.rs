@@ -6823,6 +6823,7 @@ mod kernel_faults {
             credentials: f.thread.state.credentials.clone(),
             clear_tids: Vec::new(),
             robust_lists: Vec::new(),
+            futex_owners: Vec::new(),
         });
         bound(&f);
         let before = all_counts(&f);
@@ -8272,6 +8273,25 @@ mod io_uring {
         e
     }
 
+    /// A ring's write of a UDP datagram longer than any may be is
+    /// `EMSGSIZE` before a byte of it is read, as `sock_write_iter` hands it
+    /// to `udp_sendmsg`.
+    #[test]
+    fn a_ring_s_write_of_a_datagram_too_long_reads_none_of_it() {
+        let mut f = fixture();
+        f.kernel = Kernel::new(f.host.clone()).with_network(crate::NetworkPolicy::new());
+        let r = ring(&mut f);
+        let base = f.ret(9, &[0, 0x20000, 3, 0x22, u64::MAX, 0]);
+        assert_eq!(f.ret(10, &[base + 0x10000, 0x10000, 0]), 0);
+        let to = DATA + 0x100;
+        let mut v4 = [0; 16];
+        v4[..8].copy_from_slice(&[2, 0, 0, 9, 127, 0, 0, 1]);
+        f.mem.write(GuestAddr(to), &v4).unwrap();
+        let udp = f.ret(41, &[2, 2, 0]);
+        assert_eq!(f.ret(42, &[udp, to, 16]), 0);
+        assert_eq!(one(&mut f, &r, &rw(WRITE, udp, HERE, base, 70_000)), -90);
+    }
+
     #[test]
     fn a_write_from_a_registered_buffer_waits_for_the_write_in_progress() {
         use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
@@ -8308,6 +8328,29 @@ mod io_uring {
         assert_eq!(one(&mut f, &r, &fixed(WRITE_FIXED, fd, 0, buf, 6, 0)), 6);
         assert!(done.load(SeqCst));
         writer.join().unwrap();
+    }
+
+    /// A registered buffer longer than a piece (1 MiB) goes to a regular
+    /// file a piece at a time, each piece in its place.
+    #[test]
+    fn a_registered_buffer_longer_than_a_piece_is_written_whole() {
+        let mut f = fixture();
+        let r = ring(&mut f);
+        let len: u64 = 3 << 20 | 123;
+        let buf = f.ret(9, &[0, 4 << 20, 3, 0x22, u64::MAX, 0]);
+        let pattern: Vec<u8> = (0..len).map(|i| (i / 4096 % 251) as u8).collect();
+        f.mem.write(GuestAddr(buf), &pattern).unwrap();
+        let vec = DATA + 0x100;
+        iovecs(&f, vec, &[(buf, len)]);
+        assert_eq!(f.ret(427, &[r.fd, 0, vec, 1]), 0);
+        f.mem.write(GuestAddr(DATA), b"/tmp/fixed-long\0").unwrap();
+        let fd = f.ret(2, &[DATA, 0o102, 0o600]);
+        let entry = fixed(WRITE_FIXED, fd, 0, buf, len as u32, 0);
+        assert_eq!(i64::from(one(&mut f, &r, &entry)), len as i64);
+        let file = f.kernel.files.descriptor(fd).unwrap().file;
+        let mut back = vec![0; len as usize + 1];
+        assert_eq!(file.read_at(0, &mut back).unwrap(), len as usize);
+        assert!(back[..len as usize] == pattern[..]);
     }
 
     #[test]
@@ -26689,6 +26732,83 @@ fn the_memory_devices_count_a_write_of_any_length_unread() {
     assert_eq!(f.ret(20, &[full, iov, 3]), enospc);
 }
 
+/// A datagram longer than the most it may be is `EMSGSIZE` before its data
+/// is copied, as `udp_sendmsg`, `__ip6_append_data`, `netlink_sendmsg` and
+/// `unix_dgram_sendmsg` check its length first: bytes past the first 64 KiB
+/// that cannot be read are never reached. Over IPv6, a destination with no
+/// route is `ENETUNREACH` before that.
+#[test]
+fn a_datagram_too_long_is_emsgsize_before_its_bytes_are_read() {
+    const EMSGSIZE: u64 = (-90i64) as u64;
+    const ENETUNREACH: u64 = (-101i64) as u64;
+    let mut f = fixture();
+    f.kernel = Kernel::new(f.host.clone()).with_network(crate::NetworkPolicy::new());
+    // 64 KiB that can be read, then pages that cannot.
+    let base = f.ret(9, &[0, 0x50000, 3, 0x22, u64::MAX, 0]);
+    assert_eq!(f.ret(10, &[base + 0x10000, 0x40000, 0]), 0);
+    let (short, long) = (70_000, 300_000);
+    let to = DATA + 0x100;
+    let mut v4 = [0; 16];
+    v4[..8].copy_from_slice(&[2, 0, 0, 9, 127, 0, 0, 1]);
+    let mut v6 = [0; 28];
+    v6[..4].copy_from_slice(&[10, 0, 0, 9]);
+    v6[23] = 1;
+    let mut far = v6;
+    far[8..12].copy_from_slice(&[0x20, 0x01, 0x0d, 0xb8]);
+    far[23] = 1;
+    // UDP over IPv4, unconnected and connected, by sendto, send and write.
+    f.mem.write(GuestAddr(to), &v4).unwrap();
+    let udp = f.ret(41, &[2, 2, 0]);
+    assert_eq!(f.ret(44, &[udp, base, short, 0, to, 16]), EMSGSIZE);
+    assert_eq!(f.ret(42, &[udp, to, 16]), 0);
+    assert_eq!(f.ret(44, &[udp, base, short, 0, 0, 0]), EMSGSIZE);
+    assert_eq!(f.ret(1, &[udp, base, short]), EMSGSIZE);
+    // UDP over IPv6: to the loopback, and to an address with no route.
+    let udp6 = f.ret(41, &[10, 2, 0]);
+    f.mem.write(GuestAddr(to), &v6).unwrap();
+    assert_eq!(f.ret(44, &[udp6, base, short, 0, to, 28]), EMSGSIZE);
+    f.mem.write(GuestAddr(to), &far).unwrap();
+    assert_eq!(f.ret(44, &[udp6, base, short, 0, to, 28]), ENETUNREACH);
+    // Past a netlink socket's, and an AF_UNIX datagram or packet socket's,
+    // send buffer less 32 bytes.
+    let netlink = f.ret(41, &[16, 3, 0]);
+    assert_eq!(f.ret(44, &[netlink, base, long, 0, 0, 0]), EMSGSIZE);
+    for kind in [2, 5] {
+        assert_eq!(f.ret(53, &[1, kind, 0, DATA + 0x200]), 0);
+        let mut ends = [0; 4];
+        f.mem.read(GuestAddr(DATA + 0x200), &mut ends).unwrap();
+        let end = u64::from(u32::from_le_bytes(ends));
+        assert_eq!(f.ret(1, &[end, base, long]), EMSGSIZE, "{kind}");
+        assert_eq!(f.ret(44, &[end, base, long, 0, 0, 0]), EMSGSIZE, "{kind}");
+    }
+}
+
+/// A UDP datagram's bytes are read where Linux copies them, after its
+/// socket is checked: one shut down for sending is `EPIPE`
+/// (`sock_alloc_send_pskb`) before a byte that cannot be read is `EFAULT`.
+#[test]
+fn a_datagram_s_socket_errors_come_before_its_unreadable_bytes() {
+    const EPIPE: u64 = (-32i64) as u64;
+    const MSG_NOSIGNAL: u64 = 0x4000;
+    let mut f = fixture();
+    f.kernel = Kernel::new(f.host.clone()).with_network(crate::NetworkPolicy::new());
+    // A page that cannot be read.
+    let hole = f.ret(9, &[0, 0x1000, 0, 0x22, u64::MAX, 0]);
+    let to = DATA + 0x100;
+    f.mem
+        .write(
+            GuestAddr(to),
+            &[2, 0, 0, 9, 127, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0],
+        )
+        .unwrap();
+    // Shut down for sending.
+    let udp = f.ret(41, &[2, 2, 0]);
+    assert_eq!(f.ret(42, &[udp, to, 16]), 0);
+    assert_eq!(f.ret(48, &[udp, 1]), 0);
+    assert_eq!(f.ret(44, &[udp, hole, 8, MSG_NOSIGNAL, 0, 0]), EPIPE);
+    assert_eq!(f.ret(44, &[udp, hole, 8, MSG_NOSIGNAL, to, 16]), EPIPE);
+}
+
 #[test]
 fn a_regular_file_write_of_many_pieces_is_whole_against_the_others() {
     let mut f = fixture();
@@ -26938,6 +27058,92 @@ fn a_long_write_goes_in_pieces_and_stops_where_a_piece_does() {
         |(), _, _| Err(Errno(27)),
     );
     assert_eq!(written, Err(Errno(27)));
+}
+
+/// An AF_UNIX stream's send to a full send buffer reads one part of the
+/// guest's memory (36544 bytes), not as much as the buffer holds: a sender
+/// woken to no room reads that much each time.
+#[test]
+fn a_unix_stream_send_to_a_full_buffer_reads_one_part() {
+    const EAGAIN: u64 = (-11i64) as u64;
+    const MSG_DONTWAIT: u64 = 0x40;
+    let mut f = fixture();
+    let buf = f.ret(9, &[0, 0x10_0000, 3, 0x22, u64::MAX, 0]);
+    let pair = DATA + 0x400;
+    assert_eq!(f.ret(53, &[1, 1, 0, pair]), 0);
+    let mut ends = [0; 8];
+    f.mem.read(GuestAddr(pair), &mut ends).unwrap();
+    let a = u64::from(u32::from_le_bytes(ends[..4].try_into().unwrap()));
+    let mut sent = 0;
+    loop {
+        let n = f.ret(44, &[a, buf, 0x10000, MSG_DONTWAIT, 0, 0]);
+        if n == EAGAIN {
+            break;
+        }
+        sent += n;
+        assert!(sent < 1 << 24, "the send buffer never filled");
+    }
+    crate::sockets::STREAM_READ.set(0);
+    assert_eq!(f.ret(44, &[a, buf, 0x10_0000, MSG_DONTWAIT, 0, 0]), EAGAIN);
+    assert_eq!(crate::sockets::STREAM_READ.get(), 36544);
+}
+
+/// An AF_UNIX stream's send of a buffer with a page that cannot be read
+/// sends the whole parts before the one the page is in (36544 bytes each,
+/// `SKB_MAX_HEAD(0)` and 32 KiB), as Linux's `unix_stream_sendmsg`, and
+/// none when the first part has it (`EFAULT`): by `send`, `sendmsg` and
+/// `write`, each reading the guest's memory a send buffer at a time. As
+/// counted on Linux 7.0.14.
+#[test]
+fn a_unix_stream_send_stops_before_the_part_with_the_unreadable_page() {
+    const EFAULT: u64 = (-14i64) as u64;
+    const MSG_DONTWAIT: u64 = 0x40;
+    let mut f = fixture();
+    let base = f.ret(9, &[0, 0x10_0000, 3, 0x22, u64::MAX, 0]);
+    let big = DATA + 0x100;
+    f.mem
+        .write(GuestAddr(big), &(4i32 << 20).to_le_bytes())
+        .unwrap();
+    let iov = DATA + 0x200;
+    let header = DATA + 0x300;
+    let pair = DATA + 0x400;
+    for (hole, sent) in [
+        (12288, EFAULT),
+        (40960, 36544),
+        (98304, 73088),
+        (139264, 109632),
+        (299008, 292352),
+    ] {
+        assert_eq!(f.ret(10, &[base, 0x10_0000, 3]), 0);
+        assert_eq!(f.ret(10, &[base + hole, 0x1000, 0]), 0);
+        let len = hole + 8192;
+        for how in ["send", "sendmsg", "write"] {
+            assert_eq!(f.ret(53, &[1, 1, 0, pair]), 0);
+            let mut ends = [0; 8];
+            f.mem.read(GuestAddr(pair), &mut ends).unwrap();
+            let a = u64::from(u32::from_le_bytes(ends[..4].try_into().unwrap()));
+            let b = u64::from(u32::from_le_bytes(ends[4..].try_into().unwrap()));
+            assert_eq!(f.ret(54, &[a, 1, 7, big, 4]), 0);
+            assert_eq!(f.ret(54, &[b, 1, 8, big, 4]), 0);
+            assert_eq!(f.ret(72, &[a, 4, 0o4000]), 0);
+            let got = match how {
+                "send" => f.ret(44, &[a, base, len, MSG_DONTWAIT, 0, 0]),
+                "sendmsg" => {
+                    f.mem.write(GuestAddr(iov), &base.to_le_bytes()).unwrap();
+                    f.mem.write(GuestAddr(iov + 8), &len.to_le_bytes()).unwrap();
+                    let mut msg = [0u8; 56];
+                    msg[16..24].copy_from_slice(&iov.to_le_bytes());
+                    msg[24..32].copy_from_slice(&1u64.to_le_bytes());
+                    f.mem.write(GuestAddr(header), &msg).unwrap();
+                    f.ret(46, &[a, header, MSG_DONTWAIT])
+                }
+                _ => f.ret(1, &[a, base, len]),
+            };
+            assert_eq!(got, sent, "{how} {hole}");
+            assert_eq!(f.ret(3, &[a]), 0);
+            assert_eq!(f.ret(3, &[b]), 0);
+        }
+    }
 }
 
 #[test]

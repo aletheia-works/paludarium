@@ -277,12 +277,13 @@ still follow 7.0 and are moving to master
   loopback. No error, multicast or drop is counted but `tx_dropped` of a
   veth end without its carrier, and of that only what goes at once, not
   the requests that ARP and neighbour discovery send again on their
-  timers.
+  timers; a TCP segment counts each time it is sent, retransmissions
+  included.
 - **`/proc/net`, in part**: it has `anycast6`, `arp`, `dev`, `dev_mcast`,
   `if_inet6`, `igmp`, `igmp6`, `ipv6_route`, `mcfilter`, `mcfilter6`,
-  `protocols`, `route`, `snmp`, `snmp6`, `sockstat`, `sockstat6` and those
-  of the sockets (see [features](./features)) alone; `netstat` and the rest
-  are `ENOENT`. Of `sockstat`, TCP's `alloc` counts
+  `netstat`, `protocols`, `route`, `snmp`, `snmp6`, `sockstat`, `sockstat6`
+  and those of the sockets (see [features](./features)) alone; the rest are
+  `ENOENT`. Of `sockstat`, TCP's `alloc` counts
   the namespace's TCP sockets, where Linux counts the machine's; TCP's
   `orphan` and `mem`, UDP's `mem`, and the `RAW` and `FRAG` lines,
   and those of `sockstat6`, are 0: no socket here is orphaned while it
@@ -307,7 +308,11 @@ still follow 7.0 and are moving to master
   `InCsumErrors`, as no message here fails to go or is corrupted; TCP's `InCsumErrors`, as no segment is
   corrupted; and UDP's `SndbufErrors`, `InCsumErrors` and `MemErrors`, as a send here
   never runs out of buffer and no datagram is corrupted or runs out of
-  memory. TCP's segments are those of the guest's own connections, on
+  memory. Of `netstat`, every count is 0: nothing here counts the items
+  of `TcpExt` (such as TCP's timeouts, SYNs sent again, challenge ACKs and
+  full listen queues), of `IpExt` (IP's octets and packets by kind) or of
+  `MPTcpExt` (there are no MPTCP sockets).
+  TCP's segments are those of the guest's own connections, on
   the loopback and between network namespaces: a connection to the outside
   counts in `ActiveOpens` and `CurrEstab` alone, as its segments are the
   host's, and neither its failure nor its reset counts. A SYN that leaves
@@ -780,7 +785,11 @@ still follow 7.0 and are moving to master
   file, a pipe or an AF_UNIX stream takes the bytes before such a page, as
   on Linux, but one to another file (a terminal, an inet socket, among
   others) gives `EFAULT`, where Linux's write to many of them takes the
-  bytes before the page and returns their count. A regular file's write that gives `EFAULT` with nothing written
+  bytes before the page and returns their count. A datagram longer than its
+  socket ever sends (UDP, netlink, an AF_UNIX datagram or packet socket) is
+  `EMSGSIZE` before a byte of it is read, as on Linux: only the checks Linux
+  makes first come before it, such as an IPv6 route, netlink's permission
+  for an address, or a packet socket's connection. A regular file's write that gives `EFAULT` with nothing written
   leaves its times and set-user-ID and set-group-ID bits as they were,
   where Linux has already updated the times and cleared the bits. A
   `read` of a stream of the host's (standard input, or a FIFO or a device
@@ -1894,9 +1903,9 @@ still follow 7.0 and are moving to master
   `/dev` (or a file in them, but for `/dev/shm` and what is below it),
   `nosymfollow` on a proc file system or on a bind mount of what is
   generated in `/proc` or `/dev` (or with `mount_setattr` on a tree that has
-  one), proc's own options (`hidepid`, `gid`, `subset`), a bind mount or
-  `open_tree`'s copy of a descriptor's link to a file no path names,
-  `open_tree`'s copy of a link itself in `/proc` or `/dev`
+  one), proc's own options (`hidepid`, `gid`, `subset`), `open_tree`'s copy
+  of a descriptor's link to a removed file (Linux copies a mount of the file
+  itself), `open_tree`'s copy of a link itself in `/proc` or `/dev`
   (`AT_SYMLINK_NOFOLLOW`), and a namespace with `/proc` or `/dev` as its
   root (`OPEN_TREE_NAMESPACE`, and `FSMOUNT_NAMESPACE` of a proc file
   system), give `EOPNOTSUPP`, so a program learns they are not supported, as
@@ -2195,13 +2204,10 @@ still follow 7.0 and are moving to master
   a descriptor's place does not follow them.
 - **Priority-inheritance futexes**: the locks and unlocks work (see
   Features), with these differences from Linux:
-  - `FUTEX_UNLOCK_PI` with `FUTEX_ROBUST_UNLOCK`, `FUTEX_WAIT_REQUEUE_PI` and
-    `FUTEX_CMP_REQUEUE_PI` give `ENOSYS`.
-  - When an owner ends, its lock is not handed to the waiters, so they wait
-    until their timeout or for good. Linux hands it to the first.
-  - The owner's priority is not raised to its waiters', and a lock that
-    would close a cycle of owners waiting for each other is not refused
-    with `EDEADLK`. Only the caller's own ID in the word is.
+  - `FUTEX_WAIT_REQUEUE_PI` and `FUTEX_CMP_REQUEUE_PI` give `ENOSYS`.
+  - The owner's priority is not raised to its waiters'.
+  - `/proc/sys/kernel/max_lock_depth` is missing: the chain of owners that
+    wait is followed as far as its default, 1024.
   - Deadline tasks all rank the same among the waiters. Linux orders them by
     their deadlines.
 - **The vDSO's robust futex unlock functions**: they and the clearing of
@@ -2366,11 +2372,7 @@ still follow 7.0 and are moving to master
   (`RTN_ANYCAST`), where Linux's finds it: a lookup of one
   (`RTM_GETROUTE`) gives the route of its prefix, and a packet to one
   goes out as that route takes it, where Linux takes it in.
-  A TCP segment that finds no route when it is first sent across a pair
-  counts as sent and lost, and is retransmitted on the retransmission
-  timer, so the connection's timeout gives `ETIMEDOUT` or the route's
-  error. Linux keeps such a segment unsent and tries it again on the
-  probe timer. A connection to an address nobody answers ARP or neighbour discovery for fails
+  A connection to an address nobody answers ARP or neighbour discovery for fails
   3 seconds after each connect, where Linux's attempts made while the
   neighbour is resolving fail together. An end's neighbour is answered or
   not as the peer would answer when it begins to resolve or to delay,

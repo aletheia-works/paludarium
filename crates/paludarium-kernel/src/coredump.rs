@@ -53,6 +53,9 @@ pub(crate) struct Dump {
     /// The robust lists of those threads, with their IDs, which Linux walks
     /// only after the dump too.
     pub robust_lists: Vec<(u32, u64)>,
+    /// Those threads, whose priority-inheritance locks go to their waiters
+    /// after the robust lists ([`crate::futex::Futexes::release_pi`]).
+    pub futex_owners: Vec<u32>,
 }
 
 /// The process's identity and times, in `NT_PRSTATUS` and `NT_PRPSINFO`.

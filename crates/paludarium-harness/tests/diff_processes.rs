@@ -676,6 +676,8 @@ mod linux {
         command_pre_exec_missing => ("pre-exec-missing", "command"),
         command_spawn => ("spawn", "command"),
         command_status => ("status", "command"),
+        // Its rows take a network namespace of their own.
+        copy_out_datagram_size => ("copy-out-datagram-size", "copy-out", root),
         copy_out_file_read => ("copy-out-file-read", "copy-out"),
         copy_out_getdents => ("copy-out-getdents", "copy-out"),
         copy_out_getrandom => ("copy-out-getrandom", "copy-out"),
@@ -700,6 +702,7 @@ mod linux {
         copy_out_socket_send => ("copy-out-socket-send", "copy-out"),
         // Its AF_INET rows take a network namespace of their own.
         copy_out_socketpair => ("copy-out-socketpair", "copy-out", root),
+        copy_out_stream_parts => ("copy-out-stream-parts", "copy-out"),
         copy_out_structs => ("copy-out-structs", "copy-out"),
         copy_out_sys => ("copy-out-sys", "copy-out"),
         copy_out_taken => ("copy-out-taken", "copy-out"),
@@ -1100,6 +1103,8 @@ mod linux {
         processes_fault_order => ("fault-order", "process"),
         processes_fd_attributes => ("fd-attributes", "process"),
         processes_fifo => ("fifo", "process"),
+        // Changes a FIFO's owner as root.
+        processes_fifo_modes => ("fifo-modes", "fifo-modes", root),
         // Changes IDs as root.
         processes_file_capabilities => ("file-capabilities", "process", root),
         processes_file_code => ("file-code", "process"),
@@ -1113,6 +1118,8 @@ mod linux {
         processes_fsize_limit => ("fsize-limit", "process"),
         processes_futex2 => ("futex2", "process"),
         processes_futex_pi => ("futex-pi", "process"),
+        processes_futex_pi_deadlock => ("futex-pi-deadlock", "process"),
+        processes_futex_pi_exec => ("futex-pi-exec", "process"),
         processes_futex_pi_other_process => ("futex-pi-other-process", "process"),
         processes_futex_requeue => ("futex-requeue", "process"),
         // Linux master unlocks with FUTEX_ROBUST_UNLOCK, which 7.0 does not
@@ -1286,6 +1293,11 @@ mod linux {
         processes_netlink => ("netlink", "process", root),
         // Makes network namespaces, and its checks depend on CAP_SYS_ADMIN.
         processes_netlink_strict => ("netlink-strict", "process", root),
+        // Makes a network namespace.
+        processes_netstat => ("netstat", "process", root),
+        // Makes a network namespace. Linux master's MPTcpExt has ten items
+        // that 7.0's has not (among them 3420c0fd7e's and e468d37118's).
+        processes_netstat_latest => ("netstat-latest", "process", root, latest),
         processes_no_name => ("no-name", "process"),
         processes_nofile_limit => ("nofile-limit", "process"),
         processes_nosymfollow => ("nosymfollow", "process"),
@@ -1296,6 +1308,8 @@ mod linux {
         processes_old_forms => ("old-forms", "process"),
         processes_old_times => ("old-times", "process"),
         processes_open_flags => ("open-flags", "process"),
+        // Copies mounts with OPEN_TREE_CLONE, which needs CAP_SYS_ADMIN.
+        processes_open_tree_links => ("open-tree-links", "open-tree-links", root),
         processes_orphaned_group => ("orphaned-group", "process"),
         processes_overcommit_guess => ("overcommit-guess", "process"),
         processes_overcommit_sysctl => ("overcommit-sysctl", "process"),

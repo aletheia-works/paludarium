@@ -54,6 +54,13 @@ impl Waiter {
     fn key(&self) -> Key {
         *self.key.lock().unwrap_or_else(PoisonError::into_inner)
     }
+    /// Whether a priority-inheritance lock was handed to it as its owner
+    /// ended ([`Futexes::release_pi`]).
+    pub fn orphaned(&self) -> bool {
+        self.pi
+            .as_ref()
+            .is_some_and(|pi| pi.orphaned.load(Ordering::SeqCst))
+    }
     /// Its place among the waiters of a word ([`PiCaller::rank`]): a
     /// waiter of the other waits has the lowest.
     fn rank(&self) -> u32 {
@@ -68,6 +75,10 @@ struct PiWait {
     lock: Arc<PiLock>,
     task: u32,
     rank: u32,
+    /// The lock was handed to it as its owner ended
+    /// ([`Futexes::release_pi`]), so the word has yet to be made its own
+    /// ([`Futexes::claim_pi`]).
+    orphaned: std::sync::atomic::AtomicBool,
 }
 /// The owner the kernel knows a priority-inheritance futex to have while
 /// tasks wait for it, by its ID in the emulator; changed only under the
@@ -567,6 +578,39 @@ pub(crate) enum PiLocked {
     Wait(Arc<Waiter>),
 }
 
+/// How many owners blocked in turn on another priority-inheritance lock a
+/// lock's waiter follows before it gives up with `EDEADLK`: Linux's
+/// `max_lock_depth`, at its default.
+const MAX_LOCK_DEPTH: usize = 1024;
+
+/// Whether task `caller` waiting for `lock`, which another owns, would wait
+/// for itself, as Linux refuses it with `EDEADLK`: when following the owner
+/// to the lock it waits for, then that lock's owner, and so on, comes back
+/// to `lock` or to a lock `caller` owns. Following more than
+/// [`MAX_LOCK_DEPTH`] owners that wait counts as a cycle too.
+fn closes_cycle(queues: &BTreeMap<Key, Vec<Arc<Waiter>>>, lock: &Arc<PiLock>, caller: u32) -> bool {
+    let mut owner = lock.owner.load(Ordering::SeqCst);
+    // The lock each task waits for, if it waits for one.
+    let awaited: BTreeMap<u32, &Arc<PiLock>> = queues
+        .values()
+        .flatten()
+        .filter(|waiter| waiter.state.load(Ordering::SeqCst) == 0)
+        .filter_map(|waiter| waiter.pi.as_ref().map(|pi| (pi.task, &pi.lock)))
+        .collect();
+    let mut followed = 0;
+    while let Some(&next) = awaited.get(&owner) {
+        followed += 1;
+        if followed > MAX_LOCK_DEPTH {
+            return true;
+        }
+        owner = next.owner.load(Ordering::SeqCst);
+        if Arc::ptr_eq(next, lock) || owner == caller {
+            return true;
+        }
+    }
+    false
+}
+
 /// How a compare-exchange of a futex word went.
 enum Exchange {
     Done,
@@ -626,7 +670,10 @@ impl Futexes {
     /// A word that changes between the steps makes it start again. A
     /// caller to wait comes in the queue after those of its rank or above
     /// ([`PiCaller::rank`]); with `trylock` it does not wait: `EAGAIN`
-    /// (`EWOULDBLOCK`), with the word as the above left it.
+    /// (`EWOULDBLOCK`), with the word as the above left it. Else a caller
+    /// that would wait for itself, through owners that wait in turn, or
+    /// past [`MAX_LOCK_DEPTH`] of them, is `EDEADLK`, with the word as the
+    /// above left it ([`closes_cycle`]).
     pub fn lock_pi(
         &self,
         mem: &AddressSpace,
@@ -697,8 +744,31 @@ impl Futexes {
                     owner: AtomicU32::new(owner),
                 })
             };
+            // Only a word marked `FUTEX_OWNER_DIED` without an ID lets the
+            // lock's owner come here. Linux finds it owns the lock once its
+            // wait is refused: a lock returns at once, the word as it was,
+            // and a trylock puts the owner's ID back in the word.
+            let own = lock.owner.load(Ordering::SeqCst) == caller.task;
             if trylock {
+                if own {
+                    let back = caller.number | FUTEX_WAITERS | value & FUTEX_OWNER_DIED;
+                    match exchange(mem, addr, value, back) {
+                        Exchange::Done => {}
+                        Exchange::Changed(_) => continue,
+                        Exchange::Fault => {
+                            drop(queues);
+                            writable(mem, addr)?;
+                            continue;
+                        }
+                    }
+                }
                 return Err(Errno::EAGAIN);
+            }
+            if own {
+                return Ok(PiLocked::Taken);
+            }
+            if closes_cycle(&queues, &lock, caller.task) {
+                return Err(EDEADLK);
             }
             let waiter = Arc::new(Waiter {
                 token: Arc::new(WaitToken::default()),
@@ -709,6 +779,7 @@ impl Futexes {
                     lock,
                     task: caller.task,
                     rank: caller.rank,
+                    orphaned: std::sync::atomic::AtomicBool::new(false),
                 }),
             });
             let queue = queues.entry(key).or_default();
@@ -786,6 +857,85 @@ impl Futexes {
             waiter.state.store(1, Ordering::SeqCst);
             waiter.token.notify();
             return Ok(0);
+        }
+    }
+
+    /// Lets go of the priority-inheritance locks task `task` owns, as it
+    /// ends or runs a new program (Linux's `exit_pi_state_list`): each goes
+    /// to its first waiter, which wakes as the owner and makes the word its
+    /// own ([`Self::claim_pi`]). Until then it stays first in the queue, so
+    /// that others still wait behind it or are refused, as they are behind
+    /// a lock whose owner has gone. A lock none waits for is the word's
+    /// alone, and stays as it is.
+    pub fn release_pi(&self, task: u32) {
+        let queues = self.queues.lock().unwrap_or_else(PoisonError::into_inner);
+        for queue in queues.values() {
+            let Some(pi) = queue.first().and_then(|first| first.pi.as_ref()) else {
+                continue;
+            };
+            if pi.lock.owner.load(Ordering::SeqCst) != task {
+                continue;
+            }
+            let Some(heir) = queue
+                .iter()
+                .find(|waiter| waiter.state.load(Ordering::SeqCst) == 0)
+            else {
+                continue;
+            };
+            if let Some(pi) = &heir.pi {
+                pi.lock.owner.store(pi.task, Ordering::SeqCst);
+                pi.orphaned.store(true, Ordering::SeqCst);
+            }
+            heir.state.store(1, Ordering::SeqCst);
+            heir.token.notify();
+        }
+    }
+
+    /// Makes the word at `addr` that of the caller its PID namespace
+    /// numbers `number`, to which an owner that
+    /// ended left the lock ([`Self::release_pi`]), as Linux's
+    /// `fixup_pi_state_owner` does: the caller's ID, `FUTEX_WAITERS` and
+    /// `FUTEX_OWNER_DIED`, whatever else the word held. A word that cannot
+    /// be written is `EFAULT`, and the caller owns the lock all the same.
+    /// Either way `waiter`, the caller's, leaves the queue then.
+    pub fn claim_pi(
+        &self,
+        mem: &AddressSpace,
+        addr: u64,
+        number: u32,
+        waiter: &Arc<Waiter>,
+    ) -> Result<(), Errno> {
+        let claimed = number | FUTEX_WAITERS | FUTEX_OWNER_DIED;
+        loop {
+            let mut queues = self.queues.lock().unwrap_or_else(PoisonError::into_inner);
+            let mut result = None;
+            if let Some(mut value) = value_locked(mem, addr) {
+                loop {
+                    match exchange(mem, addr, value, claimed) {
+                        Exchange::Done => break result = Some(Ok(())),
+                        Exchange::Changed(now) => value = now,
+                        Exchange::Fault => break,
+                    }
+                }
+            }
+            if result.is_none() {
+                drop(queues);
+                match writable(mem, addr) {
+                    Ok(()) => continue,
+                    Err(error) => {
+                        queues = self.queues.lock().unwrap_or_else(PoisonError::into_inner);
+                        result = Some(Err(error));
+                    }
+                }
+            }
+            let key = waiter.key();
+            if let Some(queue) = queues.get_mut(&key) {
+                queue.retain(|w| !Arc::ptr_eq(w, waiter));
+                if queue.is_empty() {
+                    queues.remove(&key);
+                }
+            }
+            return result.unwrap_or(Ok(()));
         }
     }
 }

@@ -1,11 +1,11 @@
-//! A network namespace's counters of `/proc/net/snmp` and `snmp6` (Linux's
-//! `net->mib`), and those files as Linux master prints them
-//! (`net/ipv4/proc.c`'s `snmp_seq_show`, `net/ipv6/proc.c`'s
-//! `snmp6_seq_show`). Only these count: the UDP datagrams its sockets send,
-//! take in and read, each in the counters of its own IP version, their TCP
-//! connections and the segments of those on the loopback and between
-//! network namespaces ([`crate::loopback::segments`]), and the ICMP
-//! messages made here. The rest is 0 (see the limitations).
+//! A network namespace's counters of `/proc/net/snmp`, `snmp6` and
+//! `netstat` (Linux's `net->mib`), and those files as Linux master prints
+//! them (`net/ipv4/proc.c`'s `snmp_seq_show` and `netstat_seq_show`,
+//! `net/ipv6/proc.c`'s `snmp6_seq_show`). Only these count: the UDP
+//! datagrams its sockets send, take in and read, each in the counters of its
+//! own IP version, their TCP connections and the segments of those on the
+//! loopback and between network namespaces ([`crate::loopback::segments`]),
+//! and the ICMP messages made here. The rest is 0 (see the limitations).
 
 use crate::inet::icmp_limit::Refused;
 use core::fmt::Write as _;
@@ -98,6 +98,14 @@ impl Icmp {
     }
 }
 
+/// Counters of `N` items, each 0 at first.
+struct Counters<const N: usize>([AtomicU64; N]);
+impl<const N: usize> Default for Counters<N> {
+    fn default() -> Self {
+        Self(core::array::from_fn(|_| AtomicU64::new(0)))
+    }
+}
+
 /// A network namespace's counters.
 #[derive(Default)]
 pub(crate) struct Mib {
@@ -106,12 +114,19 @@ pub(crate) struct Mib {
     udp: [[AtomicU64; 9]; 2],
     /// Of TCP, over IPv4 and IPv6 alike (`tcp_statistics`).
     tcp: [AtomicU64; TCP_ITEMS],
+    /// Of `TcpExt:` (`net_statistics`), by [`TCP_EXT`]'s places.
+    tcp_ext: Counters<{ TCP_EXT.len() }>,
     icmp: Mutex<Icmp>,
 }
 impl Mib {
     /// `count` more of TCP's `item`.
     pub(crate) fn tcp(&self, item: Tcp, count: u64) {
         self.tcp[item as usize].fetch_add(count, Ordering::Relaxed);
+    }
+    /// `count` more of `TcpExt:`'s `item`.
+    #[cfg_attr(not(test), expect(dead_code, reason = "counted as the events are"))]
+    pub(crate) fn tcp_ext(&self, item: TcpExt, count: u64) {
+        self.tcp_ext.0[item as usize].fetch_add(count, Ordering::Relaxed);
     }
     /// Adds what a connection counted, by [`Tcp`]'s places.
     pub(crate) fn add_tcp(&self, counts: &[u64; TCP_ITEMS]) {
@@ -420,4 +435,321 @@ pub(crate) fn snmp6(mib: &Mib) -> String {
         line(&format!("Udp6{name}"), count);
     }
     text
+}
+
+/// An item of `TcpExt:` that is counted, by its place in [`TCP_EXT`]
+/// (`LINUX_MIB_*`). The others stay 0 (see the limitations).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(not(test), expect(dead_code, reason = "counted as the events are"))]
+pub(crate) enum TcpExt {
+    ListenOverflows = 22,
+    ListenDrops = 23,
+    Timeouts = 43,
+    RetransFail = 80,
+    ChallengeAck = 85,
+    SynChallenge = 86,
+    SynRetrans = 100,
+    AckSkippedChallenge = 111,
+    WinProbe = 112,
+}
+/// The items of `TcpExt:` (`snmp4_net_list`).
+const TCP_EXT: [&str; 135] = [
+    "SyncookiesSent",
+    "SyncookiesRecv",
+    "SyncookiesFailed",
+    "EmbryonicRsts",
+    "PruneCalled",
+    "RcvPruned",
+    "OfoPruned",
+    "OutOfWindowIcmps",
+    "LockDroppedIcmps",
+    "ArpFilter",
+    "TW",
+    "TWRecycled",
+    "TWKilled",
+    "PAWSActive",
+    "PAWSEstab",
+    "BeyondWindow",
+    "TSEcrRejected",
+    "PAWSOldAck",
+    "PAWSTimewait",
+    "DelayedACKs",
+    "DelayedACKLocked",
+    "DelayedACKLost",
+    "ListenOverflows",
+    "ListenDrops",
+    "TCPHPHits",
+    "TCPPureAcks",
+    "TCPHPAcks",
+    "TCPRenoRecovery",
+    "TCPSackRecovery",
+    "TCPSACKReneging",
+    "TCPSACKReorder",
+    "TCPRenoReorder",
+    "TCPTSReorder",
+    "TCPFullUndo",
+    "TCPPartialUndo",
+    "TCPDSACKUndo",
+    "TCPLossUndo",
+    "TCPLostRetransmit",
+    "TCPRenoFailures",
+    "TCPSackFailures",
+    "TCPLossFailures",
+    "TCPFastRetrans",
+    "TCPSlowStartRetrans",
+    "TCPTimeouts",
+    "TCPLossProbes",
+    "TCPLossProbeRecovery",
+    "TCPRenoRecoveryFail",
+    "TCPSackRecoveryFail",
+    "TCPRcvCollapsed",
+    "TCPBacklogCoalesce",
+    "TCPDSACKOldSent",
+    "TCPDSACKOfoSent",
+    "TCPDSACKRecv",
+    "TCPDSACKOfoRecv",
+    "TCPAbortOnData",
+    "TCPAbortOnClose",
+    "TCPAbortOnMemory",
+    "TCPAbortOnTimeout",
+    "TCPAbortOnLinger",
+    "TCPAbortFailed",
+    "TCPMemoryPressures",
+    "TCPMemoryPressuresChrono",
+    "TCPSACKDiscard",
+    "TCPDSACKIgnoredOld",
+    "TCPDSACKIgnoredNoUndo",
+    "TCPSpuriousRTOs",
+    "TCPMD5NotFound",
+    "TCPMD5Unexpected",
+    "TCPMD5Failure",
+    "TCPSackShifted",
+    "TCPSackMerged",
+    "TCPSackShiftFallback",
+    "TCPBacklogDrop",
+    "PFMemallocDrop",
+    "TCPMinTTLDrop",
+    "TCPDeferAcceptDrop",
+    "IPReversePathFilter",
+    "TCPTimeWaitOverflow",
+    "TCPReqQFullDoCookies",
+    "TCPReqQFullDrop",
+    "TCPRetransFail",
+    "TCPRcvCoalesce",
+    "TCPOFOQueue",
+    "TCPOFODrop",
+    "TCPOFOMerge",
+    "TCPChallengeACK",
+    "TCPSYNChallenge",
+    "TCPFastOpenActive",
+    "TCPFastOpenActiveFail",
+    "TCPFastOpenPassive",
+    "TCPFastOpenPassiveFail",
+    "TCPFastOpenListenOverflow",
+    "TCPFastOpenCookieReqd",
+    "TCPFastOpenBlackhole",
+    "TCPSpuriousRtxHostQueues",
+    "BusyPollRxPackets",
+    "TCPAutoCorking",
+    "TCPFromZeroWindowAdv",
+    "TCPToZeroWindowAdv",
+    "TCPWantZeroWindowAdv",
+    "TCPSynRetrans",
+    "TCPOrigDataSent",
+    "TCPHystartTrainDetect",
+    "TCPHystartTrainCwnd",
+    "TCPHystartDelayDetect",
+    "TCPHystartDelayCwnd",
+    "TCPACKSkippedSynRecv",
+    "TCPACKSkippedPAWS",
+    "TCPACKSkippedSeq",
+    "TCPACKSkippedFinWait2",
+    "TCPACKSkippedTimeWait",
+    "TCPACKSkippedChallenge",
+    "TCPWinProbe",
+    "TCPKeepAlive",
+    "TCPMTUPFail",
+    "TCPMTUPSuccess",
+    "TCPDelivered",
+    "TCPDeliveredCE",
+    "TCPAckCompressed",
+    "TCPZeroWindowDrop",
+    "TCPRcvQDrop",
+    "TCPWqueueTooBig",
+    "TCPFastOpenPassiveAltKey",
+    "TcpTimeoutRehash",
+    "TcpDuplicateDataRehash",
+    "TCPDSACKRecvSegs",
+    "TCPDSACKIgnoredDubious",
+    "TCPMigrateReqSuccess",
+    "TCPMigrateReqFailure",
+    "TCPPLBRehash",
+    "TCPAORequired",
+    "TCPAOBad",
+    "TCPAOKeyNotFound",
+    "TCPAOGood",
+    "TCPAODroppedIcmps",
+];
+/// The items of `IpExt:` (`snmp4_ipextstats_list`).
+const IP_EXT: [&str; 18] = [
+    "InNoRoutes",
+    "InTruncatedPkts",
+    "InMcastPkts",
+    "OutMcastPkts",
+    "InBcastPkts",
+    "OutBcastPkts",
+    "InOctets",
+    "OutOctets",
+    "InMcastOctets",
+    "OutMcastOctets",
+    "InBcastOctets",
+    "OutBcastOctets",
+    "InCsumErrors",
+    "InNoECTPkts",
+    "InECT1Pkts",
+    "InECT0Pkts",
+    "InCEPkts",
+    "ReasmOverlaps",
+];
+/// The items of `MPTcpExt:` (`mptcp_snmp_list`), which Linux master has
+/// ten more of than 7.0.
+const MPTCP_EXT: [&str; 86] = [
+    "MPCapableSYNRX",
+    "MPCapableSYNTX",
+    "MPCapableSYNACKRX",
+    "MPCapableACKRX",
+    "MPCapableFallbackACK",
+    "MPCapableFallbackSYNACK",
+    "MPCapableSYNTXDrop",
+    "MPCapableSYNTXDisabled",
+    "MPCapableEndpAttempt",
+    "MPFallbackTokenInit",
+    "MPTCPRetrans",
+    "MPJoinNoTokenFound",
+    "MPJoinNoIdFound",
+    "MPJoinSynRx",
+    "MPJoinSynBackupRx",
+    "MPJoinSynAckRx",
+    "MPJoinSynAckBackupRx",
+    "MPJoinSynAckHMacFailure",
+    "MPJoinSynAckNoMPJoin",
+    "MPJoinAckRx",
+    "MPJoinAckHMacFailure",
+    "MPJoinAckNoMPJoin",
+    "MPJoinAckNoCtx",
+    "MPJoinRejected",
+    "MPJoinNotEstablished",
+    "MPJoinSynTx",
+    "MPJoinSynTxCreatSkErr",
+    "MPJoinSynTxBindErr",
+    "MPJoinSynTxConnectErr",
+    "DSSNotMatching",
+    "DSSCorruptionFallback",
+    "DSSCorruptionReset",
+    "InfiniteMapTx",
+    "InfiniteMapRx",
+    "DSSNoMatchTCP",
+    "DataCsumErr",
+    "OFOQueueTail",
+    "OFOQueue",
+    "OFOMerge",
+    "NoDSSInWindow",
+    "DuplicateData",
+    "AddAddr",
+    "AddAddrTx",
+    "AddAddrTxDrop",
+    "EchoAdd",
+    "EchoAddTx",
+    "EchoAddTxDrop",
+    "PortAdd",
+    "AddAddrDrop",
+    "MPJoinPortSynRx",
+    "MPJoinPortSynAckRx",
+    "MPJoinPortAckRx",
+    "MismatchPortSynRx",
+    "MismatchPortAckRx",
+    "RmAddr",
+    "RmAddrDrop",
+    "RmAddrTx",
+    "RmAddrTxDrop",
+    "RmSubflow",
+    "MPPrioTx",
+    "MPPrioRx",
+    "MPFailTx",
+    "MPFailRx",
+    "MPFastcloseTx",
+    "MPFastcloseRx",
+    "MPRstTx",
+    "MPRstRx",
+    "SubflowStale",
+    "SubflowRecover",
+    "SndWndShared",
+    "RcvWndShared",
+    "RcvWndConflictUpdate",
+    "RcvWndConflict",
+    "MPCurrEstab",
+    "Blackhole",
+    "MPCapableDataFallback",
+    "MD5SigFallback",
+    "MD5SigReset",
+    "DssFallback",
+    "DssReset",
+    "SimultConnectFallback",
+    "FallbackFailed",
+    "WinProbe",
+    "BacklogDrop",
+    "RcvPruned",
+    "OFOPruned",
+];
+
+/// `/proc/net/netstat`: of each of `TcpExt:`, `IpExt:` and `MPTcpExt:`, a
+/// line of its items' names and one of their counts (`netstat_seq_show`,
+/// `mptcp_seq_show`). Only `TcpExt:` has counts here.
+pub(crate) fn netstat(mib: &Mib) -> String {
+    let mut text = String::new();
+    let tcp_ext = mib
+        .tcp_ext
+        .0
+        .each_ref()
+        .map(|count| count.load(Ordering::Relaxed));
+    for (head, names, counts) in [
+        ("TcpExt", &TCP_EXT[..], &tcp_ext[..]),
+        ("IpExt", &IP_EXT[..], &[0; IP_EXT.len()][..]),
+        ("MPTcpExt", &MPTCP_EXT[..], &[0; MPTCP_EXT.len()][..]),
+    ] {
+        text.push_str(head);
+        text.push(':');
+        for name in names {
+            let _ = write!(text, " {name}");
+        }
+        let _ = write!(text, "\n{head}:");
+        for count in counts {
+            let _ = write!(text, " {count}");
+        }
+        text.push('\n');
+    }
+    text
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Each counted item has its place among `TcpExt:`'s names.
+    #[test]
+    fn tcp_ext_items_are_at_their_names() {
+        for (item, name) in [
+            (TcpExt::ListenOverflows, "ListenOverflows"),
+            (TcpExt::ListenDrops, "ListenDrops"),
+            (TcpExt::Timeouts, "TCPTimeouts"),
+            (TcpExt::RetransFail, "TCPRetransFail"),
+            (TcpExt::ChallengeAck, "TCPChallengeACK"),
+            (TcpExt::SynChallenge, "TCPSYNChallenge"),
+            (TcpExt::SynRetrans, "TCPSynRetrans"),
+            (TcpExt::AckSkippedChallenge, "TCPACKSkippedChallenge"),
+            (TcpExt::WinProbe, "TCPWinProbe"),
+        ] {
+            assert_eq!(TCP_EXT[item as usize], name, "{item:?}");
+        }
+    }
 }

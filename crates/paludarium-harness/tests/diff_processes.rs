@@ -1515,6 +1515,9 @@ mod linux {
         processes_socket_timeouts => ("socket-timeouts", "process"),
         processes_socket_timestamp => ("socket-timestamp", "process"),
         processes_socket_timestamping => ("socket-timestamping", "process"),
+        // Makes its internet sockets in a network namespace of its own, so as
+        // root; no row needs privilege else.
+        processes_sockprotoname => ("sockprotoname", "process", root),
         // Makes a network namespace.
         processes_sockstat => ("sockstat", "process", root),
         processes_sparse => ("sparse", "process"),

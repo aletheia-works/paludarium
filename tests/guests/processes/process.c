@@ -49623,9 +49623,17 @@ int main(int argc, char **argv) {
         signal(SIGURG, SIG_DFL);
         close(sv[0]);
         close(sv[1]);
+#undef OPT_GET
+#undef OPT_SET
+        return 0;
+    }
+    if (!strcmp(mode, "sockprotoname")) {
         /* system.sockprotoname: the name of the protocol each socket was
-           made with, last in its list, which cannot be set. */
-        printf("sockprotoname\n");
+           made with, last in its list, which cannot be set. Its internet
+           sockets are made in a network namespace of its own. */
+        int unshared = unshare(CLONE_NEWNET) == 0 ? 0 : -errno;
+        printf("unshare=%d\n", unshared);
+        int sv[2];
         static const int protocol_sockets[][3] = {
             {AF_INET, SOCK_STREAM, 0},  {AF_INET, SOCK_DGRAM, 0}, {AF_INET6, SOCK_STREAM, 0},
             {AF_INET6, SOCK_DGRAM, 0},  {AF_UNIX, SOCK_STREAM, 0}, {AF_UNIX, SOCK_DGRAM, 0},
@@ -49654,8 +49662,6 @@ int main(int argc, char **argv) {
             close(sv[0]);
             close(sv[1]);
         }
-#undef OPT_GET
-#undef OPT_SET
         return 0;
     }
     if (!strcmp(mode, "socket-pidfd")) {

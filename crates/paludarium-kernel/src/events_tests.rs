@@ -7663,6 +7663,24 @@ fn a_connection_whose_route_goes_times_out_with_the_route_error() {
     assert_eq!(p.error(), 101);
 }
 
+/// A retransmission that finds no route adds nothing to what was sent or
+/// sent again, as Linux's `__tcp_retransmit_skb` looks the route up again
+/// (`rebuild_header`) before it counts, and returns when that fails; only
+/// the timer's own count of tries (`icsk_retransmits`) goes on.
+#[test]
+fn a_retransmission_with_no_route_is_not_counted() {
+    let mut p = PathLost::new();
+    p.peer(false);
+    p.write(4);
+    p.at(300);
+    p.own(false);
+    let counts = p.sent_counts();
+    let tries = p.info_byte(2);
+    p.at(2000);
+    assert!(p.info_byte(2) > tries, "no retransmission was tried");
+    assert_eq!(p.sent_counts(), counts);
+}
+
 /// The paths come back before the timeout: the next retransmission comes,
 /// the peer reads it, and its acknowledgement clears the route's error, so
 /// that the next timeout is `ETIMEDOUT` again.
@@ -7747,6 +7765,10 @@ impl PathLost {
     /// The client's `tcp_info` byte at `at`: 2 `tcpi_retransmits`, 3
     /// `tcpi_probes`, 4 `tcpi_backoff`.
     fn info_byte(&mut self, at: usize) -> u8 {
+        self.info(at, 1) as u8
+    }
+    /// The client's `tcp_info` field of `len` bytes at `at`.
+    fn info(&mut self, at: usize, len: usize) -> u64 {
         let ns = self.ns_a;
         enter(&mut self.f, ns);
         self.f
@@ -7759,12 +7781,22 @@ impl PathLost {
                 .ret(55, [client, 6, 11, DATA + 0xa00, DATA + 0x900, 0]),
             0
         );
-        let mut byte = [0u8];
+        let mut bytes = [0u8; 8];
         self.f
             .mem
-            .read(GuestAddr(DATA + 0xa00 + at as u64), &mut byte)
+            .read(GuestAddr(DATA + 0xa00 + at as u64), &mut bytes[..len])
             .unwrap();
-        byte[0]
+        u64::from_le_bytes(bytes)
+    }
+    /// The client's `tcpi_segs_out`, `tcpi_data_segs_out`, `tcpi_bytes_sent`
+    /// and `tcpi_total_retrans`.
+    fn sent_counts(&mut self) -> [u64; 4] {
+        [
+            self.info(136, 4),
+            self.info(156, 4),
+            self.info(200, 8),
+            self.info(100, 4),
+        ]
     }
 }
 
@@ -7787,6 +7819,29 @@ fn a_write_with_no_route_probes_and_times_out() {
     p.at(5000);
     assert_eq!(p.error(), 110);
     assert_eq!(p.read(), Errno(11).to_syscall_return());
+}
+
+/// A segment that finds no route is counted each time it is tried, as
+/// Linux counts it in `__tcp_transmit_skb` before `ip_queue_xmit` looks up
+/// its route: at the write, then at each probe. It is not a retransmission.
+#[test]
+fn a_write_with_no_route_counts_each_try() {
+    let mut p = PathLost::new();
+    let before = p.sent_counts();
+    p.own(false);
+    p.write(4);
+    let [segs, data, bytes, retrans] = p.sent_counts();
+    assert_eq!(
+        [segs, data, bytes, retrans],
+        [before[0] + 1, before[1] + 1, before[2] + 4, before[3]]
+    );
+    p.at(1000);
+    let probes = u64::from(p.info_byte(3));
+    assert!(probes >= 1, "no probe");
+    assert_eq!(
+        p.sent_counts(),
+        [segs + probes, data + probes, bytes + 4 * probes, retrans]
+    );
 }
 
 /// The same write goes once the route comes back, at the next probe, and

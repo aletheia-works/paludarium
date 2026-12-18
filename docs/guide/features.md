@@ -8554,7 +8554,10 @@ kernel.
     back, the next retransmission gets through.
   - A segment that finds no route when it is first sent is not sent: it
     waits, and the probe timer tries it again (`tcp_write_xmit`,
-    `tcp_probe_timer`). The probes are counted (`tcpi_probes`, and the
+    `tcp_probe_timer`). Each try counts as a segment sent
+    (`tcpi_segs_out`, `tcpi_data_segs_out`, `tcpi_bytes_sent` and
+    `OutSegs`), as Linux counts it before it looks up the route, and not as
+    one sent again. The probes are counted (`tcpi_probes`, and the
     probe timer's count in socket diagnostics and `/proc/net/tcp`), each
     one doubles the wait up to 120 s, and the connection ends with
     `ETIMEDOUT` once `TCP_USER_TIMEOUT` has passed since the first probe,

@@ -7160,7 +7160,9 @@ master の動作を確かめており、本物のカーネルとは比べてい�
     タイムアウトで接続が終わるときのエラーになります。`ETIMEDOUT` の代わりです（`sk_err_soft`）。
     ACK が来ると、そのエラーは消えます。経路が戻ると、次の再送が届きます。
   - 初めて送るときに経路のないセグメントは、送らずに待たせ、プローブのタイマーで送り直します
-    （`tcp_write_xmit`、`tcp_probe_timer`）。プローブは数えます（`tcpi_probes`、ソケット診断と
+    （`tcp_write_xmit`、`tcp_probe_timer`）。試すたびに、送ったセグメントとして数え（`tcpi_segs_out`、
+    `tcpi_data_segs_out`、`tcpi_bytes_sent`、`OutSegs`）、再送としては数えません。Linux は、経路を
+    引く前に数えるからです。プローブは数えます（`tcpi_probes`、ソケット診断と
     `/proc/net/tcp` のプローブのタイマーの回数）。プローブごとに待ち時間は倍になり、上限は
     120 秒です。最初のプローブから `TCP_USER_TIMEOUT` が過ぎるか、プローブが 15 回
     （`tcp_retries2`）になると、接続は `ETIMEDOUT` で終わります。

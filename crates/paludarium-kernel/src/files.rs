@@ -5461,6 +5461,12 @@ fn written_from<'s>(
     at: Option<u64>,
     flags: u32,
 ) -> Result<Written<'s>, Errno> {
+    // A datagram or packet socket checks a send's length before it copies
+    // a byte of it (`unix_dgram_sendmsg`, `netlink_sendmsg`).
+    if let Some(socket) = crate::sockets::endpoint(file) {
+        socket.check_datagram_send(len)?;
+    }
+    crate::netlink::check_write(c, file, len)?;
     let mut take = len;
     if !segments
         .iter()
@@ -6036,6 +6042,14 @@ fn aio_write(
     if let Some(written) = pipe_write(c, file, memory, memory.total(), nosignal, nowait) {
         return sync_written(file, flags, written?);
     }
+    // A UDP socket reads no more of its datagram than its length can need.
+    if let Memory::Guest(segments) = memory
+        && crate::inet::of(file).is_some_and(|s| !s.is_stream())
+    {
+        let written =
+            crate::inet::write_guest(c, file, segments, memory.total(), nosignal, nowait)?;
+        return sync_written(file, flags, written);
+    }
     // A guest buffer is taken as `write` takes it, up to the page that
     // faults where the file copies in part.
     let bytes = match memory {
@@ -6290,6 +6304,20 @@ fn writev(c: &mut Context<'_>, a: [u64; 6], flags: u32) -> Result<u64, Errno> {
             c,
             &file,
             &segments,
+            flags & RWF_NOSIGNAL != 0,
+            flags & RWF_NOWAIT != 0,
+        )?;
+        return sync_written(&file, flags, written);
+    }
+    if crate::inet::of(&file).is_some_and(|s| !s.is_stream()) {
+        let segments = iovecs_checked(c.mem, a[1], a[2], |_, _| Ok(()))?;
+        let total = segments.iter().map(|(_, length)| length).sum::<usize>();
+        let flags = rw_flags(&file, flags, true)?;
+        let written = crate::inet::write_guest(
+            c,
+            &file,
+            &segments,
+            total,
             flags & RWF_NOSIGNAL != 0,
             flags & RWF_NOWAIT != 0,
         )?;
@@ -7954,6 +7982,14 @@ pub(crate) fn run(c: &mut Context<'_>, n: u64, a: [u64; 6]) -> Result<u64, Errno
             {
                 crate::sockets::access_ok_u64(a[1], a[2])?;
                 return crate::sockets::write_guest(c, &d.file, &[(a[1], len)], false, false);
+            }
+            // A UDP socket's write reads no more of its datagram than its
+            // length can need.
+            if n == 1
+                && let Some(d) = &d
+                && crate::inet::of(&d.file).is_some_and(|s| !s.is_stream())
+            {
+                return crate::inet::write_guest(c, &d.file, &[(a[1], len)], len, false, false);
             }
             if n == 1 {
                 let file = &d.ok_or(Errno::EBADF)?.file;

@@ -6107,9 +6107,16 @@ impl SocketPairEnd {
     /// where it goes is looked up, as Linux's `unix_dgram_sendmsg`: a socket
     /// that passes credentials is autobound, then the size (`EMSGSIZE`) and
     /// this end's shutdown (`EPIPE`, as `sock_alloc_send_pskb` finds it).
-    fn check_datagram_send(&self, len: usize) -> Result<(), Errno> {
-        if self.pair.kind != SOCK_DGRAM {
+    /// A packet socket's send, which `unix_seqpacket_sendmsg` hands to it
+    /// once the socket is connected (`ENOTCONN`), checks as far as the size
+    /// here, and the rest as it sends.
+    pub(crate) fn check_datagram_send(&self, len: usize) -> Result<(), Errno> {
+        let packet = self.pair.kind == SOCK_SEQPACKET;
+        if !packet && self.pair.kind != SOCK_DGRAM {
             return Ok(());
+        }
+        if packet && self.unconnected.load(Ordering::SeqCst) {
+            return Err(Errno(107));
         }
         if let Some(own) = self.unix()
             && self.passes_any()
@@ -6118,6 +6125,9 @@ impl SocketPairEnd {
         }
         if len > self.max_datagram() {
             return Err(Errno(90)); // EMSGSIZE
+        }
+        if packet {
+            return Ok(());
         }
         if let Some(error) = self.take_error() {
             return Err(error);

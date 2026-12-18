@@ -8272,6 +8272,25 @@ mod io_uring {
         e
     }
 
+    /// A ring's write of a UDP datagram longer than any may be is
+    /// `EMSGSIZE` before a byte of it is read, as `sock_write_iter` hands it
+    /// to `udp_sendmsg`.
+    #[test]
+    fn a_ring_s_write_of_a_datagram_too_long_reads_none_of_it() {
+        let mut f = fixture();
+        f.kernel = Kernel::new(f.host.clone()).with_network(crate::NetworkPolicy::new());
+        let r = ring(&mut f);
+        let base = f.ret(9, &[0, 0x20000, 3, 0x22, u64::MAX, 0]);
+        assert_eq!(f.ret(10, &[base + 0x10000, 0x10000, 0]), 0);
+        let to = DATA + 0x100;
+        let mut v4 = [0; 16];
+        v4[..8].copy_from_slice(&[2, 0, 0, 9, 127, 0, 0, 1]);
+        f.mem.write(GuestAddr(to), &v4).unwrap();
+        let udp = f.ret(41, &[2, 2, 0]);
+        assert_eq!(f.ret(42, &[udp, to, 16]), 0);
+        assert_eq!(one(&mut f, &r, &rw(WRITE, udp, HERE, base, 70_000)), -90);
+    }
+
     #[test]
     fn registered_buffers_transfer_within_themselves() {
         let mut f = fixture();
@@ -26649,6 +26668,57 @@ fn the_memory_devices_count_a_write_of_any_length_unread() {
     assert_eq!(f.ret(20, &[null, iov, 3]), total);
     assert_eq!(f.ret(296, &[zero, iov, 3, 0]), total);
     assert_eq!(f.ret(20, &[full, iov, 3]), enospc);
+}
+
+/// A datagram longer than the most it may be is `EMSGSIZE` before its data
+/// is copied, as `udp_sendmsg`, `__ip6_append_data`, `netlink_sendmsg` and
+/// `unix_dgram_sendmsg` check its length first: bytes past the first 64 KiB
+/// that cannot be read are never reached. Over IPv6, a destination with no
+/// route is `ENETUNREACH` before that.
+#[test]
+fn a_datagram_too_long_is_emsgsize_before_its_bytes_are_read() {
+    const EMSGSIZE: u64 = (-90i64) as u64;
+    const ENETUNREACH: u64 = (-101i64) as u64;
+    let mut f = fixture();
+    f.kernel = Kernel::new(f.host.clone()).with_network(crate::NetworkPolicy::new());
+    // 64 KiB that can be read, then pages that cannot.
+    let base = f.ret(9, &[0, 0x50000, 3, 0x22, u64::MAX, 0]);
+    assert_eq!(f.ret(10, &[base + 0x10000, 0x40000, 0]), 0);
+    let (short, long) = (70_000, 300_000);
+    let to = DATA + 0x100;
+    let mut v4 = [0; 16];
+    v4[..8].copy_from_slice(&[2, 0, 0, 9, 127, 0, 0, 1]);
+    let mut v6 = [0; 28];
+    v6[..4].copy_from_slice(&[10, 0, 0, 9]);
+    v6[23] = 1;
+    let mut far = v6;
+    far[8..12].copy_from_slice(&[0x20, 0x01, 0x0d, 0xb8]);
+    far[23] = 1;
+    // UDP over IPv4, unconnected and connected, by sendto, send and write.
+    f.mem.write(GuestAddr(to), &v4).unwrap();
+    let udp = f.ret(41, &[2, 2, 0]);
+    assert_eq!(f.ret(44, &[udp, base, short, 0, to, 16]), EMSGSIZE);
+    assert_eq!(f.ret(42, &[udp, to, 16]), 0);
+    assert_eq!(f.ret(44, &[udp, base, short, 0, 0, 0]), EMSGSIZE);
+    assert_eq!(f.ret(1, &[udp, base, short]), EMSGSIZE);
+    // UDP over IPv6: to the loopback, and to an address with no route.
+    let udp6 = f.ret(41, &[10, 2, 0]);
+    f.mem.write(GuestAddr(to), &v6).unwrap();
+    assert_eq!(f.ret(44, &[udp6, base, short, 0, to, 28]), EMSGSIZE);
+    f.mem.write(GuestAddr(to), &far).unwrap();
+    assert_eq!(f.ret(44, &[udp6, base, short, 0, to, 28]), ENETUNREACH);
+    // Past a netlink socket's, and an AF_UNIX datagram or packet socket's,
+    // send buffer less 32 bytes.
+    let netlink = f.ret(41, &[16, 3, 0]);
+    assert_eq!(f.ret(44, &[netlink, base, long, 0, 0, 0]), EMSGSIZE);
+    for kind in [2, 5] {
+        assert_eq!(f.ret(53, &[1, kind, 0, DATA + 0x200]), 0);
+        let mut ends = [0; 4];
+        f.mem.read(GuestAddr(DATA + 0x200), &mut ends).unwrap();
+        let end = u64::from(u32::from_le_bytes(ends));
+        assert_eq!(f.ret(1, &[end, base, long]), EMSGSIZE, "{kind}");
+        assert_eq!(f.ret(44, &[end, base, long, 0, 0, 0]), EMSGSIZE, "{kind}");
+    }
 }
 
 #[test]

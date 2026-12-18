@@ -676,6 +676,7 @@ mod linux {
         command_pre_exec_missing => ("pre-exec-missing", "command"),
         command_spawn => ("spawn", "command"),
         command_status => ("status", "command"),
+        copy_out_datagram_size => ("copy-out-datagram-size", "copy-out"),
         copy_out_file_read => ("copy-out-file-read", "copy-out"),
         copy_out_getdents => ("copy-out-getdents", "copy-out"),
         copy_out_getrandom => ("copy-out-getrandom", "copy-out"),

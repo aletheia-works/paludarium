@@ -4349,7 +4349,7 @@ impl InetSocket {
         ids: (u32, u32),
     ) -> Result<usize, Errno> {
         if self.datagram {
-            return self.send_datagram((bytes, false), to, ids, &[]);
+            return self.send_datagram((bytes, false, false), to, ids, &[]);
         }
         self.settle();
         let options = *self.options();
@@ -4999,7 +4999,7 @@ impl InetSocket {
     /// error goes first, and a socket shut down for sending is `EPIPE`.
     fn send_datagram(
         &self,
-        (bytes, past_packet): (&[u8], bool),
+        (bytes, past_packet, faulted): (&[u8], bool, bool),
         to: Option<SocketAddr>,
         ids: (u32, u32),
         control: &[u8],
@@ -5007,17 +5007,20 @@ impl InetSocket {
         let v6 = to
             .or_else(|| self.lock().peer)
             .map(|to| plain(to.ip()).is_ipv6());
-        let sent = self.send_datagram_out((bytes, past_packet), to, ids, control)?;
+        let sent = self.send_datagram_out((bytes, past_packet, faulted), to, ids, control)?;
         // `udp_send_skb`'s `OutDatagrams`, of the datagram's IP version.
         if let Some(v6) = v6 {
             self.network.mib.udp(v6, crate::snmp::Udp::OutDatagrams);
         }
         Ok(sent)
     }
-    /// Sends a datagram ([`Self::send_datagram`]), uncounted.
+    /// Sends a datagram ([`Self::send_datagram`]), uncounted. With
+    /// `faulted`, a byte of it could not be read: the send is `EFAULT`
+    /// where Linux copies it, once its length, route and socket are
+    /// checked ([`datagram_bytes`]).
     fn send_datagram_out(
         &self,
-        (bytes, past_packet): (&[u8], bool),
+        (bytes, past_packet, faulted): (&[u8], bool, bool),
         to: Option<SocketAddr>,
         ids: (u32, u32),
         control: &[u8],
@@ -5032,6 +5035,7 @@ impl InetSocket {
         let sendable = |s: &mut State| match s.error.take() {
             Some(error) => Err(error),
             None if s.write_shut => Err(Errno::EPIPE),
+            None if faulted => Err(Errno::EFAULT),
             None => Ok(()),
         };
         // A datagram that goes in one packet of `mtu` bytes goes from its
@@ -8415,11 +8419,15 @@ pub(crate) fn dispatch(
                 None
             };
             let to = destination(c, socket, name.as_deref(), (len, a[3]))?;
+            if socket.datagram {
+                let (bytes, faulted) = datagram_bytes(c, &[(a[1], len)], len);
+                return send(c, file, socket, (&bytes, faulted), a[3], to);
+            }
             let mut bytes = vec![0; len];
             c.mem
                 .read(GuestAddr(a[1]), &mut bytes)
                 .map_err(|_| Errno::EFAULT)?;
-            send(c, file, socket, &bytes, a[3], to)
+            send(c, file, socket, (&bytes, false), a[3], to)
         }
         45 => {
             let len = crate::sockets::user_buffer(a[1], a[2])?;
@@ -8469,12 +8477,28 @@ pub(crate) fn dispatch(
                 .map_err(|_| Errno::EFAULT)?;
             let len = header.iov.iter().map(|&(_, len)| len).sum();
             let to = destination(c, socket, name.as_deref(), (len, a[2]))?;
-            let mut bytes = Vec::new();
-            header.memory().gather(c, &mut bytes)?;
+            let (bytes, faulted) = match header.memory() {
+                crate::files::Memory::Guest(segments) if socket.datagram => {
+                    datagram_bytes(c, segments, len)
+                }
+                memory => {
+                    let mut bytes = Vec::new();
+                    memory.gather(c, &mut bytes)?;
+                    (bytes, false)
+                }
+            };
             // One that more may be added to is copied, as `__ip_append_data`
             // leaves its checksum to no device.
             let past_packet = header.past_packet && a[2] & MSG_MORE == 0;
-            send_with(c, file, socket, (&bytes, past_packet), a[2], to, &control)
+            send_with(
+                c,
+                file,
+                socket,
+                (&bytes, past_packet, faulted),
+                a[2],
+                to,
+                &control,
+            )
         }
         47 => {
             let header = crate::sockets::received_header(c, a[1])?;
@@ -8809,20 +8833,69 @@ fn send(
     c: &mut Context<'_>,
     file: &Arc<dyn FileHandle>,
     socket: &InetSocket,
-    bytes: &[u8],
+    (bytes, faulted): (&[u8], bool),
     flags: u64,
     to: Option<SocketAddr>,
 ) -> Result<u64, Errno> {
-    send_with(c, file, socket, (bytes, false), flags, to, &[])
+    send_with(c, file, socket, (bytes, false, faulted), flags, to, &[])
+}
+/// The bytes of a datagram send from `segments`, `len` in all: at most one
+/// past the 65,535 any datagram may hold, which is enough for its length to
+/// be refused, and whether a byte of those could not be read, which is
+/// `EFAULT` only where the datagram is copied ([`InetSocket::send_datagram`]).
+/// Linux checks its length, and for IPv6 its route, before it copies a byte
+/// (`udp_sendmsg`, `__ip6_append_data`), so bytes it never reaches are
+/// neither read nor reserved.
+fn datagram_bytes(c: &Context<'_>, segments: &[(u64, usize)], len: usize) -> (Vec<u8>, bool) {
+    let mut bytes = vec![0; len.min(65_536)];
+    let mut done = 0;
+    for &(base, length) in segments {
+        if done == bytes.len() {
+            break;
+        }
+        let want = length.min(bytes.len() - done);
+        let readable = crate::inotify::readable(c, base, want);
+        if readable > 0
+            && c.mem
+                .read(GuestAddr(base), &mut bytes[done..done + readable])
+                .is_err()
+        {
+            return (bytes, true);
+        }
+        done += readable;
+        if readable < want {
+            return (bytes, true);
+        }
+    }
+    (bytes, false)
+}
+/// A `write` or `writev` of a UDP socket from `segments`, `len` in all
+/// ([`datagram_bytes`]): its datagram filters run as the writer.
+pub(crate) fn write_guest(
+    c: &mut Context<'_>,
+    file: &Arc<dyn FileHandle>,
+    segments: &[(u64, usize)],
+    len: usize,
+    nosignal: bool,
+    dontwait: bool,
+) -> Result<u64, Errno> {
+    let socket = of(file).ok_or(ENOTSOCK)?;
+    socket.landlock_send(c, None, 0)?;
+    let (bytes, faulted) = datagram_bytes(c, segments, len);
+    let ids = (c.process.credentials.uid, c.process.credentials.gid);
+    crate::files::write_with(c, file, &bytes, nosignal, dontwait, |b| {
+        socket.send_datagram((b, false, faulted), None, ids, &[])
+    })
 }
 /// [`send`] with sendmsg's control buffer `control`, which a datagram's
 /// [`DatagramControl`] reads and TCP passes over. With the bytes, whether
-/// they are [`MessageHeader::past_packet`](crate::sockets::MessageHeader).
+/// they are [`MessageHeader::past_packet`](crate::sockets::MessageHeader),
+/// and whether a datagram's could not all be read ([`datagram_bytes`]).
 fn send_with(
     c: &mut Context<'_>,
     file: &Arc<dyn FileHandle>,
     socket: &InetSocket,
-    (bytes, past_packet): (&[u8], bool),
+    (bytes, past_packet, faulted): (&[u8], bool, bool),
     flags: u64,
     to: Option<SocketAddr>,
     control: &[u8],
@@ -8853,7 +8926,7 @@ fn send_with(
         flags & MSG_DONTWAIT != 0,
         |part| {
             if socket.datagram {
-                return socket.send_datagram((part, past_packet), to, ids, control);
+                return socket.send_datagram((part, past_packet, faulted), to, ids, control);
             }
             let push = Push {
                 more: flags & MSG_MORE != 0,

@@ -781,6 +781,54 @@ static int case_socket_send(void) {
     return 0;
 }
 
+/* A datagram longer than its socket ever sends, from a buffer whose bytes
+ * past the first 64 KiB cannot be read: UDP (udp_sendmsg, and IPv6's
+ * __ip6_append_data), netlink (netlink_sendmsg) and AF_UNIX datagram and
+ * packet sockets (unix_dgram_sendmsg) check the length before they copy a
+ * byte, so each is EMSGSIZE, never EFAULT. */
+static int case_datagram_size(void) {
+    size_t mapped = 0x50000, readable = 0x10000, udp = 70000, big = 300000;
+    char *map = mmap(NULL, mapped, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (map == MAP_FAILED) return 110;
+    memset(map, 'x', readable);
+    if (mprotect(map + readable, mapped - readable, PROT_NONE)) return 111;
+    struct iovec v = {map, udp};
+    struct sockaddr_in to = {.sin_family = AF_INET, .sin_port = htons(9)};
+    to.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    int u = socket(AF_INET, SOCK_DGRAM, 0);
+    if (u < 0) return 112;
+    printf("udp: sendto=%ld", result(sendto(u, map, udp, 0, (struct sockaddr *)&to, sizeof to)));
+    if (connect(u, (struct sockaddr *)&to, sizeof to)) return 113;
+    printf(" send=%ld", result(send(u, map, udp, 0)));
+    printf(" write=%ld", result(write(u, map, udp)));
+    printf(" writev=%ld\n", result(writev(u, &v, 1)));
+    close(u);
+    struct sockaddr_in6 to6 = {.sin6_family = AF_INET6, .sin6_port = htons(9)};
+    to6.sin6_addr = in6addr_loopback;
+    int u6 = socket(AF_INET6, SOCK_DGRAM, 0);
+    if (u6 < 0) return 114;
+    printf("udp6: sendto=%ld\n",
+           result(sendto(u6, map, udp, 0, (struct sockaddr *)&to6, sizeof to6)));
+    close(u6);
+    /* Past the send buffer (212992 bytes by default) less 32. */
+    int n = socket(AF_NETLINK, SOCK_RAW, 0);
+    if (n < 0) return 115;
+    printf("netlink: send=%ld", result(send(n, map, big, 0)));
+    printf(" write=%ld\n", result(write(n, map, big)));
+    close(n);
+    static const int kinds[] = {SOCK_DGRAM, SOCK_SEQPACKET};
+    for (int i = 0; i < 2; i++) {
+        int p[2];
+        if (socketpair(AF_UNIX, kinds[i], 0, p)) return 116;
+        printf("unix %s: send=%ld", i ? "packet" : "datagram", result(send(p[0], map, big, 0)));
+        printf(" write=%ld\n", result(write(p[0], map, big)));
+        close(p[0]);
+        close(p[1]);
+    }
+    munmap(map, mapped);
+    return 0;
+}
+
 /* recv(2) of each AF_UNIX kind into a buffer that runs into the page. A
  * stream copies send by send: the one the fault lands in writes its bytes
  * up to it but stays, and the call gives what came before (EFAULT for
@@ -1663,6 +1711,7 @@ int main(int argc, char **argv) {
     if (!strcmp(mode, "copy-out-recvmmsg")) return case_recvmmsg();
     if (!strcmp(mode, "copy-out-recvmsg")) return case_recvmsg();
     if (!strcmp(mode, "copy-out-socket-read")) return case_socket_read();
+    if (!strcmp(mode, "copy-out-datagram-size")) return case_datagram_size();
     if (!strcmp(mode, "copy-out-socket-send")) return case_socket_send();
     if (!strcmp(mode, "copy-out-socketpair")) return case_socketpair();
     if (!strcmp(mode, "copy-out-structs")) return case_structs();

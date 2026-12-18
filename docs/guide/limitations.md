@@ -764,7 +764,10 @@ still follow 7.0 and are moving to master
   file, a pipe or an AF_UNIX stream takes the bytes before such a page, as
   on Linux, but one to another file (a terminal, an inet socket, among
   others) gives `EFAULT`, where Linux's write to many of them takes the
-  bytes before the page and returns their count. A regular file's write that gives `EFAULT` with nothing written
+  bytes before the page and returns their count. A datagram longer than its
+  socket ever sends (UDP, netlink, an AF_UNIX datagram or packet socket) is
+  `EMSGSIZE`, after any error of its IPv6 route, before a byte of it is
+  read, as on Linux. A regular file's write that gives `EFAULT` with nothing written
   leaves its times and set-user-ID and set-group-ID bits as they were,
   where Linux has already updated the times and cleared the bits. A
   `read` of a stream of the host's (standard input, or a FIFO or a device

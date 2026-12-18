@@ -1621,8 +1621,7 @@ paludarium は、まだ若いプロジェクトです。次のことは、今は
 - **拡張属性で Linux 7.0 と違うところ**：Linux master と同じく、ソケットは `user.*` の属性を
   持ちます（dc0876b9846d、edc664da652c）。CI のランナーの Linux 7.0 では `EPERM` と
   `ENODATA` です。空の `security.capability` は `EINVAL` です（0f4a9e682f7f）。7.0 は
-  そのまま保存します。差分テストでは比べず、単体テストで確かめています。どちらの版にもある
-  ソケットの `system.sockprotoname` は、ここにはありません。
+  そのまま保存します。差分テストでは比べず、単体テストで確かめています。
 - **Landlock**：バージョンの問い合わせには、Linux master と同じく 12 を返します。Linux 7.0 は
   バージョン 8 なので、9 の `LANDLOCK_ACCESS_FS_RESOLVE_UNIX`（ae97330d1bd6）、10 の UDP の
   権利（9a8ed15ce224、e61247a2e694）と quiet のマスク（29752205db5f）、11 の

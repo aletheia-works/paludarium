@@ -6144,6 +6144,96 @@ static int futex_pi_deadlock_case(void) {
     return 0;
 }
 
+/* The priority /proc/self/task/<tid>/stat gives (field 18), or 999. */
+static int pi_stat_priority(unsigned tid) {
+    char path[64], line[1024];
+    snprintf(path, sizeof path, "/proc/self/task/%u/stat", tid);
+    int fd = open(path, O_RDONLY);
+    if (fd < 0) return 999;
+    ssize_t n = read(fd, line, sizeof line - 1);
+    close(fd);
+    if (n <= 0) return 999;
+    line[n] = 0;
+    char *field = strrchr(line, ')');
+    for (int i = 2; field && i < 18; i++) field = strchr(field + 1, ' ');
+    return field ? atoi(field + 1) : 999;
+}
+/* Sets its nice value to 10, locks `word` and holds it until `release`. */
+struct pi_holder {
+    unsigned *word;
+    unsigned tid;
+    volatile int holding, release;
+};
+static void *pi_hold(void *argument) {
+    struct pi_holder *t = argument;
+    t->tid = pi_tid();
+    setpriority(PRIO_PROCESS, t->tid, 10);
+    if (pi_futex(t->word, 6 | 128, NULL)) {
+        __atomic_store_n(&t->holding, -1, __ATOMIC_SEQ_CST);
+        return NULL;
+    }
+    __atomic_store_n(&t->holding, 1, __ATOMIC_SEQ_CST);
+    while (!t->release) usleep(1000);
+    pi_futex(t->word, 7 | 128, NULL);
+    return NULL;
+}
+/* Waits up to `ms` for `word`, then lets it go. */
+struct pi_timed {
+    unsigned *word;
+    long ms, locked;
+    volatile int done;
+};
+static void *pi_timed_main(void *argument) {
+    struct pi_timed *t = argument;
+    struct timespec limit = pi_after(CLOCK_REALTIME, t->ms);
+    t->locked = pi_futex(t->word, 6 | 128, &limit);
+    if (t->locked == 0) pi_futex(t->word, 7 | 128, NULL);
+    __atomic_store_n(&t->done, 1, __ATOMIC_SEQ_CST);
+    return NULL;
+}
+
+/* futex-pi-priority: the owner of a priority-inheritance lock is raised to
+   its first waiter's priority while that is higher, as /proc's stat shows.
+   sched_setattr keeps the raise; setpriority of a task that is not
+   real-time takes a raise that is not real-time back until the first
+   waiter changes (set_user_nice). Only nice values a user may set are
+   used, so that a run without privileges shows the same. */
+static int futex_pi_priority_case(void) {
+    unsigned *word = mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (word == MAP_FAILED) return 90;
+    pthread_t holder_thread, first_thread, second_thread;
+    struct pi_holder holder = {.word = word};
+    if (pthread_create(&holder_thread, NULL, pi_hold, &holder)) return 91;
+    while (!__atomic_load_n(&holder.holding, __ATOMIC_SEQ_CST)) usleep(1000);
+    if (holder.holding != 1) return 92;
+    printf("held alone: %d\n", pi_stat_priority(holder.tid));
+    struct pi_timed first = {.word = word, .ms = 1000}, second = {.word = word, .ms = 10000};
+    if (pthread_create(&first_thread, NULL, pi_timed_main, &first) || !pi_until_waiting(word)) return 93;
+    printf("one waiter of nice 0: %d\n", pi_stat_priority(holder.tid));
+    struct {
+        uint32_t size, policy;
+        uint64_t flags;
+        int32_t nice;
+        uint32_t priority;
+        uint64_t runtime, deadline, period;
+    } attr = {.size = 48, .policy = SCHED_OTHER, .nice = 11};
+    printf("sched_setattr nice 11: %ld\n", syscall(SYS_sched_setattr, holder.tid, &attr, 0) ? -errno : 0L);
+    printf("after sched_setattr: %d\n", pi_stat_priority(holder.tid));
+    printf("setpriority 12: %d\n", setpriority(PRIO_PROCESS, holder.tid, 12) ? -errno : 0);
+    printf("after setpriority: %d\n", pi_stat_priority(holder.tid));
+    if (pthread_create(&second_thread, NULL, pi_timed_main, &second)) return 94;
+    usleep(200000);
+    printf("a second waiter: %d\n", pi_stat_priority(holder.tid));
+    while (!__atomic_load_n(&first.done, __ATOMIC_SEQ_CST)) usleep(1000);
+    pthread_join(first_thread, NULL);
+    printf("first gave up: %ld, owner %d\n", first.locked, pi_stat_priority(holder.tid));
+    holder.release = 1;
+    pthread_join(holder_thread, NULL);
+    pthread_join(second_thread, NULL);
+    printf("second locked=%ld\n", second.locked);
+    return 0;
+}
+
 /* futex-pi-exec: a process that runs execve holding a lock another waits
    for hands it over, as one that ends does. The new program waits on
    descriptor 100 until the lock is taken, so that only the exec can have
@@ -57506,6 +57596,7 @@ int main(int argc, char **argv) {
     if (!strcmp(mode, "futex-pi")) return futex_pi_case();
     if (!strcmp(mode, "futex-pi-other-process")) return futex_pi_other_process_case();
     if (!strcmp(mode, "futex-pi-exec")) return futex_pi_exec_case(self);
+    if (!strcmp(mode, "futex-pi-priority")) return futex_pi_priority_case();
     if (!strcmp(mode, "futex-pi-deadlock")) return futex_pi_deadlock_case();
     if (!strcmp(mode, "futex-pi-exec-done")) {
         char byte;

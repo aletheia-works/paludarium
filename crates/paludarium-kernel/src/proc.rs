@@ -1057,6 +1057,9 @@ pub(crate) struct ProcessStat<'a> {
     /// priority (`task_prio`).
     pub policy: u32,
     pub rt_priority: u32,
+    /// What waiters for its priority-inheritance locks lend it
+    /// ([`crate::futex::Futexes::lent`]).
+    pub lent: Option<i32>,
     /// The CPU it last ran on (`task_cpu`).
     pub processor: u32,
     pub threads: usize,
@@ -1120,7 +1123,7 @@ pub(crate) fn render_stat(s: &ProcessStat<'_>) -> Vec<u8> {
         ticks(s.cpu.system).to_string(),
         ticks(s.children_cpu.user()).to_string(),
         ticks(s.children_cpu.system).to_string(),
-        priority(s.policy, s.rt_priority, s.nice).to_string(),
+        priority(s.policy, s.rt_priority, s.nice, s.lent).to_string(),
         s.nice.to_string(),
         s.threads.to_string(),
         "0".into(), // itrealvalue
@@ -1163,19 +1166,12 @@ pub(crate) fn render_stat(s: &ProcessStat<'_>) -> Vec<u8> {
     line
 }
 /// The priority `stat` gives, as Linux's `task_prio`: `prio` less
-/// `MAX_RT_PRIO`, where `__normal_prio` makes `prio` `MAX_DL_PRIO - 1` for a
-/// deadline task, `MAX_RT_PRIO - 1 - rt_priority` for a real-time one and
-/// `NICE_TO_PRIO(nice)` for the others. Nothing boosts a task's priority,
-/// so it is the normal one.
-fn priority(policy: u32, rt_priority: u32, nice: i32) -> i32 {
-    use crate::scheduling::{SCHED_DEADLINE, rt_policy};
-    if policy == SCHED_DEADLINE {
-        -101
-    } else if rt_policy(policy) {
-        -1 - rt_priority.cast_signed()
-    } else {
-        20 + nice
-    }
+/// `MAX_RT_PRIO`, where `prio` is the task's own
+/// ([`crate::scheduling::normal_prio`]), or what waiters for its
+/// priority-inheritance locks lend it when lower (`rt_mutex_setprio`).
+fn priority(policy: u32, rt_priority: u32, nice: i32, lent: Option<i32>) -> i32 {
+    let own = crate::scheduling::normal_prio(policy, rt_priority, nice);
+    lent.map_or(own, |lent| own.min(lent)) - 100
 }
 /// `/proc/<pid>/statm`, as Linux's `proc_pid_statm` writes `task_statm`'s
 /// counts, in pages: the size of the mappings, the resident pages, those of
@@ -4948,6 +4944,7 @@ mod generated_tests {
             nice: 3,
             policy: 0,
             rt_priority: 0,
+            lent: None,
             processor: 3,
             threads: 2,
             virtual_size: 8192,
@@ -4993,12 +4990,17 @@ mod generated_tests {
     #[test]
     fn stat_gives_the_priority_of_each_policy_as_task_prio() {
         use crate::scheduling::{SCHED_BATCH, SCHED_DEADLINE, SCHED_FIFO, SCHED_IDLE, SCHED_RR};
-        assert_eq!(priority(0, 0, -20), 0);
-        assert_eq!(priority(SCHED_BATCH, 0, 19), 39);
-        assert_eq!(priority(SCHED_IDLE, 0, 5), 25);
-        assert_eq!(priority(SCHED_FIFO, 1, 7), -2);
-        assert_eq!(priority(SCHED_RR, 99, 0), -100);
-        assert_eq!(priority(SCHED_DEADLINE, 0, 3), -101);
+        assert_eq!(priority(0, 0, -20, None), 0);
+        assert_eq!(priority(SCHED_BATCH, 0, 19, None), 39);
+        assert_eq!(priority(SCHED_IDLE, 0, 5, None), 25);
+        assert_eq!(priority(SCHED_FIFO, 1, 7, None), -2);
+        assert_eq!(priority(SCHED_RR, 99, 0, None), -100);
+        assert_eq!(priority(SCHED_DEADLINE, 0, 3, None), -101);
+        // What waiters lend counts only when lower.
+        assert_eq!(priority(0, 0, 5, Some(89)), -11);
+        assert_eq!(priority(0, 0, 5, Some(110)), 10);
+        assert_eq!(priority(SCHED_FIFO, 20, 0, Some(110)), -21);
+        assert_eq!(priority(SCHED_FIFO, 20, 0, Some(-1)), -101);
     }
     #[test]
     fn stat_hides_where_the_memory_is_from_a_reader_that_may_not_see_it() {
@@ -5022,6 +5024,7 @@ mod generated_tests {
                 nice: 0,
                 policy: 0,
                 rt_priority: 0,
+                lent: None,
                 processor: 0,
                 threads: 1,
                 virtual_size: 8192,

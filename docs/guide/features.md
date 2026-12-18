@@ -590,7 +590,8 @@ kernel.
   no live thread has is `ESRCH`. A wait that would close a cycle of owners
   that each wait for a lock the next owns is `EDEADLK` too, as Linux's chain
   walk finds it, with `FUTEX_WAITERS` set all the same; so is one that
-  follows more than 1024 owners that wait, Linux's `max_lock_depth`. An
+  follows more than `kernel.max_lock_depth` owners that wait (1024 at
+  first; 0 or less refuses every wait behind an owner that waits). An
   owner in another address space is `EPERM` for a private word, as Linux
   master refuses it; a shared word waits for it. With others already
   waiting, a word that does not name the owner they wait for is `EINVAL`,
@@ -601,12 +602,20 @@ kernel.
   ID back in the word with `FUTEX_WAITERS` and `FUTEX_OWNER_DIED`.
   `UNLOCK_PI` of a word without the caller's ID is `EPERM`. It hands the
   lock to the first waiter, a higher real-time priority first and then in
-  the order they came: that waiter's ID and `FUTEX_WAITERS` go in the word,
+  the order they came; a waiter whose priority changes goes behind those
+  already there with the new one: that waiter's ID and `FUTEX_WAITERS` go in the word,
   and it returns as the owner. With none waiting, the word becomes 0. A
   thread that ends or runs `execve` holding locks that others wait for hands
   each to its first waiter, after its robust list is walked. That waiter
   puts its ID, `FUTEX_WAITERS` and `FUTEX_OWNER_DIED` in the word, and
-  returns as the owner.
+  returns as the owner. While others wait, the owner's priority is raised
+  to its first waiter's when that is higher, that waiter's own raised in
+  turn by those waiting for it, as Linux's `rt_mutex_setprio` does:
+  `/proc/<pid>/stat` shows it (`priority`). `sched_setattr` and
+  `sched_setscheduler` keep the raise and move the task's own wait, if it
+  waits; `setpriority` of a task neither real-time nor deadline takes back
+  a raise to a priority that is not real-time either, as Linux's
+  `set_user_nice`, until what the task is lent changes.
   `LOCK_PI` waits until an absolute time on `CLOCK_REALTIME`, and `LOCK_PI2`
   on `CLOCK_MONOTONIC` in the caller's time namespace, or with
   `FUTEX_CLOCK_REALTIME` on that clock. Either gives `ETIMEDOUT` when the
@@ -6359,14 +6368,15 @@ kernel.
   vector: a bad one is `EINVAL` and sets none of them, as in master
   (7.0's leaves the ones before it set), and a `semmni` not from 0 to 32768
   goes back to what it was, the other three set (`ERANGE`,
-  `proc_ipc_sem_dointvec`). Beside them are the machine's
+  `proc_ipc_sem_dointvec`). Beside them are the machine's `max_lock_depth`,
   `perf_cpu_time_max_percent`, `perf_event_max_sample_rate`,
   `perf_event_mlock_kb`, `perf_event_paranoid` and
   `unprivileged_bpf_disabled`, one each for the whole emulated machine and
-  at Linux's defaults at first (25, 100000, 516, 2 and 2): root's files of
-  mode 0644, which only root (user ID 0 outside any user namespace) may
-  open to write (`EACCES`). `perf_event_mlock_kb` and `perf_event_paranoid`
-  take any `int` (`proc_dointvec`); `perf_cpu_time_max_percent` takes 0 to
+  at Linux's defaults at first (1024, 25, 100000, 516, 2 and 2): root's
+  files of mode 0644, which only root (user ID 0 outside any user
+  namespace) may open to write (`EACCES`). `max_lock_depth`,
+  `perf_event_mlock_kb` and `perf_event_paranoid` take any `int`
+  (`proc_dointvec`); `perf_cpu_time_max_percent` takes 0 to
   100 and `perf_event_max_sample_rate` 1 or more (`EINVAL`), the latter
   refused (`EINVAL`) while the former is 0 or 100, as Linux's
   `perf_event_max_sample_rate_handler`; `unprivileged_bpf_disabled` takes 0 to 2 (`EINVAL`)

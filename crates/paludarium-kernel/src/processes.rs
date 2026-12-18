@@ -4546,6 +4546,12 @@ impl Kernel {
         if let Some(nice) = change.nice {
             target.group.update_nice(target.tid, nice);
         }
+        // A priority-inheritance wait of the thread moves, and what it
+        // lends follows, as Linux's `rt_mutex_adjust_pi`; what it is lent
+        // stays (`rt_effective_prio`).
+        let nice = target.group.nice(target.tid).unwrap_or(0);
+        let prio = scheduling::normal_prio(change.sched.policy, change.sched.priority, nice);
+        target.group.futexes.retune(target.tid, prio, false);
         Ok(0)
     }
     /// `unshare(flags)`, as Linux's `ksys_unshare` with its checks in order.
@@ -4726,6 +4732,14 @@ impl Kernel {
                 result = Err(Errno::EACCES);
             } else {
                 found.group.update_nice(found.tid, nice);
+                // Linux's `set_user_nice` gives a thread that is not
+                // real-time or deadline its own priority again, taking back
+                // what waiters for its locks lent it unless real-time.
+                let sched = found.group.sched(found.tid);
+                if nice != found.nice && !sched.real_time_or_deadline() {
+                    let prio = scheduling::normal_prio(sched.policy, sched.priority, nice);
+                    found.group.futexes.retune(found.tid, prio, true);
+                }
                 if result == Err(Errno(3)) {
                     result = Ok(0);
                 }

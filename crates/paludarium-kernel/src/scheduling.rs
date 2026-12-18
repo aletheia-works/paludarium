@@ -114,6 +114,20 @@ pub(crate) fn new_io_context() -> u64 {
     NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
 }
 
+/// A task's priority as Linux numbers them (`normal_prio`): -1 for a
+/// deadline task (`MAX_DL_PRIO - 1`), 99 less the real-time priority for a
+/// real-time one (`MAX_RT_PRIO - 1 - rt_priority`), and 120 plus the nice
+/// value for the others (`NICE_TO_PRIO`). A lower number runs first.
+pub(crate) fn normal_prio(policy: u32, rt_priority: u32, nice: i32) -> i32 {
+    if policy == SCHED_DEADLINE {
+        -1
+    } else if rt_policy(policy) {
+        99 - rt_priority.cast_signed()
+    } else {
+        120 + nice
+    }
+}
+
 pub(crate) fn rt_policy(policy: u32) -> bool {
     policy == SCHED_FIFO || policy == SCHED_RR
 }

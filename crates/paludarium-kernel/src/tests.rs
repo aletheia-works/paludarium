@@ -1781,6 +1781,55 @@ fn an_empty_path_opens_the_file_a_descriptor_holds() {
     assert_eq!(f.ret(2, &[file, 0, 0]), enoent);
     assert_eq!(openat2(&mut f, cwd, empty, 0, 0), enoent);
 }
+/// A file opened again with `O_EMPTYPATH` under a new root is the file the
+/// descriptor holds, so its link in `/proc/self/fd` reads as the original's,
+/// as Linux's `d_path` names both from the reader's root: a file under the
+/// root from there, one outside it from the machine's root, unmarked.
+#[test]
+fn an_empty_path_open_under_a_new_root_reads_its_link_as_the_original() {
+    const EMPTYPATH: u64 = 1 << 26;
+    const PATH: u64 = 0o10000000;
+    const DIRECTORY: u64 = 0o200000;
+    const MS_BIND: u64 = 4096;
+    let mut f = fixture();
+    let root = put(&mut f, 0, b"/tmp/r");
+    let proc_place = put(&mut f, 0x10, b"/tmp/r/proc");
+    for place in [root, proc_place] {
+        assert_eq!(f.ret(83, &[place, 0o755]), 0);
+    }
+    let proc_dir = put(&mut f, 0x20, b"/proc");
+    assert_eq!(f.ret(165, &[proc_dir, proc_place, 0, MS_BIND, 0]), 0);
+    let inside = put(&mut f, 0x30, b"/tmp/r/in");
+    let outside = put(&mut f, 0x40, b"/tmp/out");
+    let mut held = Vec::new();
+    for file in [inside, outside] {
+        let made = f.ret(2, &[file, 0o101, 0o600]);
+        assert_eq!(f.ret(3, &[made]), 0);
+        held.push(f.ret(2, &[file, PATH, 0]));
+    }
+    assert_eq!(f.ret(80, &[root]), 0);
+    let here = put(&mut f, 0x50, b".");
+    assert_eq!(f.ret(161, &[here]), 0);
+    let link = |f: &mut Fixture, fd: u64| -> Vec<u8> {
+        assert!(fd < 1024, "{fd:#x}");
+        let name = put(f, 0x100, format!("/proc/self/fd/{fd}").as_bytes());
+        let n = f.ret(89, &[name, DATA + 0x200, 64]);
+        let mut out = vec![0; n as usize];
+        f.mem.read(GuestAddr(DATA + 0x200), &mut out).unwrap();
+        out
+    };
+    let empty = put(&mut f, 0x60, b"");
+    for (fd, shown) in held.into_iter().zip([&b"/in"[..], b"/tmp/out"]) {
+        assert_eq!(link(&mut f, fd), shown);
+        let again = f.ret(257, &[fd, empty, EMPTYPATH, 0]);
+        assert_eq!(link(&mut f, again), shown);
+        let path = f.ret(257, &[fd, empty, PATH | EMPTYPATH, 0]);
+        assert_eq!(link(&mut f, path), shown);
+    }
+    // The working directory, the new root itself.
+    let cwd = f.ret(257, &[-100i64 as u64, empty, DIRECTORY | EMPTYPATH, 0]);
+    assert_eq!(link(&mut f, cwd), b"/");
+}
 /// `OPENAT2_REGULAR` opens regular files alone, as `openat2` has since
 /// Linux's 8b82cacad92e; to 7.0 it is an unknown flag (`EINVAL`).
 #[test]

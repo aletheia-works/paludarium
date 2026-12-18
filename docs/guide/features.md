@@ -527,8 +527,10 @@ kernel.
   an empty path for the file the directory descriptor holds itself, any
   kind of file and one held with `O_PATH` too, or for the working directory
   (`AT_FDCWD`). It opens as that file's link in `/proc/self/fd` does, with
-  no `/proc` needed, and no `RESOLVE_*` flag refuses it. Without the flag an
-  empty path is `ENOENT`.
+  no `/proc` needed, and no `RESOLVE_*` flag refuses it. The new
+  descriptor's link reads as the original's, under a `chroot` too: from the
+  reader's root for a file under it, from the machine's root for one
+  outside it. Without the flag an empty path is `ENOENT`.
 
 - `close_range` closes the open descriptors from `first` to `last`, or with
   `CLOSE_RANGE_CLOEXEC` marks them close-on-exec. `CLOSE_RANGE_UNSHARE` first

@@ -948,6 +948,8 @@ mod linux {
         no_new_privs => ("no-new-privs", "no-new-privs"),
         // Makes user namespaces, as namespace_limits.
         notify_limits => ("notify-limits", "notify-limits", root),
+        // Only master has O_EMPTYPATH; makes a root and binds /proc into it.
+        open_emptypath_chroot => ("open-emptypath-chroot", "open-emptypath-chroot", root, latest),
         // Only master has O_EMPTYPATH, for openat, openat2 and io_uring's opens.
         open_emptypath_latest => ("open-emptypath", "open-emptypath-latest", latest),
         // Its events of the kernel and of CPUs need CAP_PERFMON.

@@ -2133,8 +2133,11 @@ still follow 7.0 and are moving to master
   `IPV6_PKTINFO`, `IPV6_FLOWINFO`, the extension headers and
   `IPV6_DONTFRAG` (their lengths only), `UDP_SEGMENT`, and `SOL_SOCKET`'s
   `SO_MARK` and `SO_PRIORITY`. A TCP socket's `sendmsg` checks those two
-  as well. A connected TCP socket's `IPV6_UNICAST_HOPS` of -1 reads
-  `all`'s `hop_limit`, where Linux reads its route's device's. No security module is modelled, so `SO_PASSSEC`
+  as well. A connected TCP socket's `IPV6_UNICAST_HOPS` of -1 reads the
+  hop limit of the route its segments take now, where Linux reads the
+  route it kept: after `IP_TOS` or `SO_BINDTODEVICE` drops that, `all`'s
+  `hop_limit` until its next segment, and the old route's after the
+  routes change. No security module is modelled, so `SO_PASSSEC`
   brings no `SCM_SECURITY` and `SO_PEERSEC` is `ENOPROTOOPT`, as on a Linux
   without one; with SELinux, Linux gives the sender's or peer's context, and
   with AppArmor `SO_PEERSEC` gives the peer's label. `SO_RCVTIMEO` and

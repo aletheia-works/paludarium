@@ -1717,8 +1717,10 @@ paludarium は、まだ若いプロジェクトです。次のことは、今は
   拡張ヘッダー、`IPV6_DONTFRAG`（長さだけ）、`UDP_SEGMENT`、`SOL_SOCKET` の `SO_MARK` と
   `SO_PRIORITY` です。TCP のソケットの `sendmsg` も、
   `SO_MARK` と `SO_PRIORITY` の 2 つを確かめます。接続した TCP のソケットの
-  `IPV6_UNICAST_HOPS` が -1 のときは `all` の `hop_limit` を読みます。Linux は経路の
-  デバイスのものを読みます。セキュリティモジュールは再現していないので、`SO_PASSSEC` は
+  `IPV6_UNICAST_HOPS` が -1 のときは、セグメントが今通る経路のホップ数の上限を読みます。
+  Linux は持っている経路のものを読みます。`IP_TOS` や `SO_BINDTODEVICE` でその経路を捨てた後は、
+  次のセグメントまで `all` の `hop_limit` を読み、経路が変わった後は古い経路のものを読みます。
+  セキュリティモジュールは再現していないので、`SO_PASSSEC` は
   `SCM_SECURITY` を運ばず、`SO_PEERSEC` は `ENOPROTOOPT` です。モジュールのない
   Linux と同じです。SELinux のある Linux は送り手や相手のコンテキストを渡し、
   AppArmor のある Linux は `SO_PEERSEC` で相手のラベルを渡します。

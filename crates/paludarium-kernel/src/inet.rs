@@ -10164,10 +10164,21 @@ fn get_option(c: &mut Context<'_>, socket: &InetSocket, a: [u64; 6]) -> Result<u
                 (0, 12) => i32::from(options.receive_ttl),
                 // `IPV6_UNICAST_HOPS`: while none, the `hop_limit` of the
                 // device of the route a connected socket keeps, else
-                // `all`'s (`do_ipv6_getsockopt`).
+                // `all`'s (`do_ipv6_getsockopt`). A TCP connection to an
+                // IPv6 address keeps the route its segments take
+                // (`ip6_dst_store`).
                 (41, 16) if socket.family == Family::V6 => {
+                    let ends = if socket.datagram {
+                        None
+                    } else {
+                        InetSocket::ends(&socket.lock())
+                    };
                     if options.unicast_hops >= 0 {
                         options.unicast_hops
+                    } else if let Some((own, peer)) =
+                        ends.filter(|(_, peer)| plain(peer.ip()).is_ipv6())
+                    {
+                        i32::from(socket.default_ttl(&options, own, peer))
                     } else {
                         let kept = socket.lock().kept6.map(|kept| {
                             let index = match kept.dest {

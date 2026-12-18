@@ -228,6 +228,26 @@ static int ttl_rows(void) {
     received(v6, v6, 64, "9");
     opt(v6, IPPROTO_IPV6, IPV6_UNICAST_HOPS, -1, 4, "-1");
     printf("  v6 IP_TTL: get=%d\n", got(v6, IPPROTO_IP, IP_TTL));
+    /* A TCP connection keeps its route: lo's 77, not all's 55, on both
+       ends, while neither sets its own. */
+    int listener = socket(AF_INET6, SOCK_STREAM, 0);
+    struct sockaddr_in6 at = {.sin6_family = AF_INET6, .sin6_addr = IN6ADDR_LOOPBACK_INIT};
+    socklen_t alen = sizeof at;
+    bind(listener, (struct sockaddr *)&at, alen);
+    listen(listener, 1);
+    getsockname(listener, (struct sockaddr *)&at, &alen);
+    int tcp = socket(AF_INET6, SOCK_STREAM, 0);
+    int before = got(tcp, IPPROTO_IPV6, IPV6_UNICAST_HOPS);
+    long joined = result(connect(tcp, (struct sockaddr *)&at, alen));
+    int accepted = accept(listener, NULL, NULL);
+    int client_hops = got(tcp, IPPROTO_IPV6, IPV6_UNICAST_HOPS);
+    int server_hops = got(accepted, IPPROTO_IPV6, IPV6_UNICAST_HOPS);
+    int listener_hops = got(listener, IPPROTO_IPV6, IPV6_UNICAST_HOPS);
+    printf("  tcp: before=%d connect=%ld client=%d accepted=%d listener=%d\n", before, joined,
+           client_hops, server_hops, listener_hops);
+    close(accepted);
+    close(tcp);
+    close(listener);
 
     /* An IPv4 datagram to a dual-stack socket: IPv4's cmsg, not IPv6's. */
     printf("IPv4 to a dual-stack socket\n");

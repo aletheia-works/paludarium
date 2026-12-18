@@ -2505,6 +2505,47 @@ fn version_option(f: &mut Fixture, fd: u64, v6: bool, names: [(u64, u64); 2], va
 fn hops(f: &mut Fixture, fd: u64, v6: bool, value: u8) {
     version_option(f, fd, v6, [(0, 2), (41, 16)], value);
 }
+/// A TCP socket of no `IPV6_UNICAST_HOPS` reads `all`'s `hop_limit` until
+/// it connects, and then that of the device its route goes out through,
+/// as Linux reads the route it keeps (`do_ipv6_getsockopt`,
+/// `ip6_dst_hoplimit`); so does the socket the listener accepts.
+#[test]
+fn a_connected_tcp_socket_reads_its_route_s_hop_limit() {
+    let mut f = network_fixture(&[]);
+    let write = |f: &mut Fixture, path: &[u8], text: &[u8]| {
+        f.mem.write(GuestAddr(DATA), path).unwrap();
+        let fd = f.ret(257, [-100i64 as u64, DATA, 1, 0, 0, 0]);
+        assert!(fd < 1024, "{fd:#x}");
+        f.mem.write(GuestAddr(DATA + 0x100), text).unwrap();
+        let len = text.len() as u64;
+        assert_eq!(f.ret(1, [fd, DATA + 0x100, len, 0, 0, 0]), len);
+        assert_eq!(f.ret(3, [fd, 0, 0, 0, 0, 0]), 0);
+    };
+    write(&mut f, b"/proc/sys/net/ipv6/conf/lo/hop_limit\0", b"33\n");
+    write(&mut f, b"/proc/sys/net/ipv6/conf/all/hop_limit\0", b"44\n");
+    let (listener, _) = version_listener(&mut f, true);
+    let mut address = [0u8; 28];
+    address[0] = 10;
+    address[23] = 1;
+    f.mem
+        .write(GuestAddr(DATA + 0x40), &28u32.to_le_bytes())
+        .unwrap();
+    f.mem.write(GuestAddr(DATA), &address).unwrap();
+    assert_eq!(f.ret(51, [listener, DATA, DATA + 0x40, 0, 0, 0]), 0);
+    f.mem.read(GuestAddr(DATA), &mut address).unwrap();
+    let client = f.ret(41, [10, 1, 0, 0, 0, 0]);
+    assert_eq!(int_option(&mut f, client, 41, 16), (0, 44));
+    f.mem.write(GuestAddr(DATA), &address).unwrap();
+    assert_eq!(f.ret(42, [client, DATA, 28, 0, 0, 0]), 0);
+    assert_eq!(int_option(&mut f, client, 41, 16), (0, 33));
+    let server = f.ret(43, [listener, 0, 0, 0, 0, 0]);
+    assert!(server < 1024, "{server:#x}");
+    assert_eq!(int_option(&mut f, server, 41, 16), (0, 33));
+    // Its own, once set, and `all`'s again for the listener.
+    hops(&mut f, client, true, 7);
+    assert_eq!(int_option(&mut f, client, 41, 16), (0, 7));
+    assert_eq!(int_option(&mut f, listener, 41, 16), (0, 44));
+}
 #[test]
 fn a_listener_s_least_ttl_holds_for_its_requests() {
     // All but SYNs dropped (`tcp[13] & 2`), so the request waits.

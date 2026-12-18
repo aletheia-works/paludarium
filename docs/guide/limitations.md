@@ -2195,10 +2195,7 @@ still follow 7.0 and are moving to master
   a descriptor's place does not follow them.
 - **Priority-inheritance futexes**: the locks and unlocks work (see
   Features), with these differences from Linux:
-  - `FUTEX_UNLOCK_PI` with `FUTEX_ROBUST_UNLOCK`, `FUTEX_WAIT_REQUEUE_PI` and
-    `FUTEX_CMP_REQUEUE_PI` give `ENOSYS`.
-  - When an owner ends, its lock is not handed to the waiters, so they wait
-    until their timeout or for good. Linux hands it to the first.
+  - `FUTEX_WAIT_REQUEUE_PI` and `FUTEX_CMP_REQUEUE_PI` give `ENOSYS`.
   - The owner's priority is not raised to its waiters', and a lock that
     would close a cycle of owners waiting for each other is not refused
     with `EDEADLK`. Only the caller's own ID in the word is.

@@ -1764,10 +1764,7 @@ paludarium は、まだ若いプロジェクトです。次のことは、今は
   Linux の `posixtimer_get_target` は、割り込んだときに動いているプロセスのスレッドへ送り、
   それはタイマーを設定した CPU と、各スレッドが動く CPU で決まります。
 - **優先度継承の futex**：ロックとアンロックは動きます（機能を参照）。Linux とは次の点が違います。
-  - `FUTEX_ROBUST_UNLOCK` 付きの `FUTEX_UNLOCK_PI`、`FUTEX_WAIT_REQUEUE_PI`、
-    `FUTEX_CMP_REQUEUE_PI` は `ENOSYS` です。
-  - 持ち主が終わっても、そのロックは待ち手に渡りません。待ち手はタイムアウトまで、
-    またはいつまでも待ちます。Linux は最初の待ち手に渡します。
+  - `FUTEX_WAIT_REQUEUE_PI` と `FUTEX_CMP_REQUEUE_PI` は `ENOSYS` です。
   - 持ち主の優先度は待ち手の優先度まで上がりません。持ち主どうしが互いを待つ輪を作るロックも
     `EDEADLK` で断りません。断るのは、ワードに呼び出し元自身の ID があるときだけです。
   - デッドラインのタスクは、待ち手の中ではみな同じ順位です。Linux は期限の順に並べます。

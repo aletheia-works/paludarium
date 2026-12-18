@@ -6823,6 +6823,7 @@ mod kernel_faults {
             credentials: f.thread.state.credentials.clone(),
             clear_tids: Vec::new(),
             robust_lists: Vec::new(),
+            futex_owners: Vec::new(),
         });
         bound(&f);
         let before = all_counts(&f);

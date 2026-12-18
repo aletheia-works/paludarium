@@ -2445,3 +2445,95 @@ fn a_pi_lock_takes_a_free_word_and_refuses_what_linux_master_does() {
     assert_eq!(futexes.wake(&mem, DATA, true, 1, u32::MAX), Ok(1));
     assert_eq!(plain.state.load(Ordering::SeqCst), 1);
 }
+
+#[test]
+fn an_ended_owner_hands_its_pi_lock_to_the_first_waiter_as_owner_died() {
+    let futexes = crate::futex::Futexes::default();
+    let mem = memory();
+    pi_set(&mem, 10);
+    let lock = |task| futexes.lock_pi(&mem, DATA, true, &pi_caller(task, 0), false);
+    let heir = pi_waiter(lock(11));
+    let next = pi_waiter(lock(12));
+    // Another task's end, or one that owns nothing, changes nothing.
+    futexes.release_pi(11);
+    futexes.release_pi(13);
+    assert_eq!(heir.state.load(Ordering::SeqCst), 0);
+    futexes.release_pi(10);
+    assert_eq!(heir.state.load(Ordering::SeqCst), 1);
+    assert!(heir.orphaned());
+    assert_eq!(next.state.load(Ordering::SeqCst), 0);
+    // Until it claims the word, it stays first: a word the robust list
+    // marked waits behind it, one with the ended owner's ID is refused, and
+    // a second end hands nothing on.
+    pi_set(&mem, PI_WAITERS | PI_DIED);
+    let third = pi_waiter(lock(13));
+    pi_set(&mem, 10 | PI_WAITERS);
+    assert_eq!(lock(14).err(), Some(Errno::EINVAL));
+    futexes.release_pi(10);
+    assert_eq!(next.state.load(Ordering::SeqCst), 0);
+    // The heir makes the word its own, whatever it held, and leaves the
+    // queue even when it cannot.
+    pi_set(&mem, PI_WAITERS | PI_DIED);
+    assert_eq!(futexes.claim_pi(&mem, DATA, 11, &heir), Ok(()));
+    assert_eq!(pi_word(&mem), 11 | PI_WAITERS | PI_DIED);
+    pi_set(&mem, 10 | PI_WAITERS);
+    assert_eq!(futexes.claim_pi(&mem, DATA, 11, &heir), Ok(()));
+    assert_eq!(pi_word(&mem), 11 | PI_WAITERS | PI_DIED);
+    assert_eq!(
+        futexes.claim_pi(&mem, 0x7000_0000, 11, &heir),
+        Err(Errno::EFAULT)
+    );
+    // It is the owner the others wait for, and its unlock hands it on.
+    let unlock = |task| futexes.unlock_pi(&mem, DATA, true, &pi_caller(task, 0));
+    assert_eq!(unlock(11), Ok(0));
+    assert_eq!(pi_word(&mem), 12 | PI_WAITERS);
+    assert_eq!(next.state.load(Ordering::SeqCst), 1);
+    assert!(!next.orphaned());
+    assert_eq!(unlock(12), Ok(0));
+    assert_eq!(third.state.load(Ordering::SeqCst), 1);
+    // With none left waiting, an owner's end leaves the word as it is.
+    futexes.release_pi(13);
+    assert_eq!(pi_word(&mem), 13 | PI_WAITERS);
+}
+
+/// `FUTEX_UNLOCK_PI` with `FUTEX_ROBUST_UNLOCK` (Linux master's
+/// `futex_unlock_pi`): the pending operation is cleared once the unlock is
+/// done, 4 bytes of it with `FUTEX_ROBUST_LIST32`; an unlock that fails
+/// clears nothing, and one whose pending operation cannot be cleared is
+/// `EFAULT`, unlocked all the same.
+#[test]
+fn a_robust_unlock_pi_clears_the_pending_operation_after_the_unlock() {
+    let mut k = kernel();
+    let mut t = thread();
+    let m = memory();
+    let (word_at, pending_at) = (DATA + 0x200, DATA + 0x300);
+    let tid = t.tid;
+    let futex = |k: &mut Kernel, t: &mut Thread, op: u64, held: u32, pending: u64| {
+        set_word(&m, word_at, held);
+        m.write_u64(GuestAddr(pending_at), u64::MAX).unwrap();
+        k.thread_syscall(t, &m, 202, [word_at, op, 0, 0, pending, 0]);
+        let pending = m.read_u64(GuestAddr(pending_at)).unwrap();
+        (t.cpu.gpr[reg::RAX], word(&m, word_at), pending)
+    };
+    let efault = Errno::EFAULT.to_syscall_return();
+    assert_eq!(
+        futex(&mut k, &mut t, 7 | 512 | 128, tid, pending_at),
+        (0, 0, 0)
+    );
+    assert_eq!(
+        futex(&mut k, &mut t, 7 | 512 | 1024 | 128, tid, pending_at),
+        (0, 0, 0xffff_ffff_0000_0000)
+    );
+    assert_eq!(
+        futex(&mut k, &mut t, 7 | 512 | 128, tid + 1, pending_at),
+        (Errno(1).to_syscall_return(), tid + 1, u64::MAX)
+    );
+    let head = 0x7000_0000 - 16;
+    k.group.set_robust_list(t.tid, head);
+    let other = futex(&mut k, &mut t, 7 | 512 | 128, tid, 0x7000_0008);
+    assert_eq!((other.0, other.1), (efault, 0));
+    assert_eq!(k.group.robust_list(t.tid), Some(head));
+    let own = futex(&mut k, &mut t, 7 | 512 | 128, tid, 0x7000_0000);
+    assert_eq!((own.0, own.1), (efault, 0));
+    assert_eq!(k.group.robust_list(t.tid), Some(0));
+}

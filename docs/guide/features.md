@@ -594,7 +594,11 @@ kernel.
   `UNLOCK_PI` of a word without the caller's ID is `EPERM`. It hands the
   lock to the first waiter, a higher real-time priority first and then in
   the order they came: that waiter's ID and `FUTEX_WAITERS` go in the word,
-  and it returns as the owner. With none waiting, the word becomes 0.
+  and it returns as the owner. With none waiting, the word becomes 0. A
+  thread that ends or runs `execve` holding locks that others wait for hands
+  each to its first waiter, after its robust list is walked. That waiter
+  puts its ID, `FUTEX_WAITERS` and `FUTEX_OWNER_DIED` in the word, and
+  returns as the owner.
   `LOCK_PI` waits until an absolute time on `CLOCK_REALTIME`, and `LOCK_PI2`
   on `CLOCK_MONOTONIC` in the caller's time namespace, or with
   `FUTEX_CLOCK_REALTIME` on that clock. Either gives `ETIMEDOUT` when the
@@ -634,8 +638,9 @@ kernel.
   word to 0 once its address is checked, then clears the robust list's
   pending operation that the fifth argument points at, and only then wakes,
   so an owner that ends right after the unlock leaves nothing to mark. With
-  `FUTEX_ROBUST_LIST32` the pending operation is 4 bytes. Any other command
-  with it gives `ENOSYS`. A word or a pending operation it cannot write gives
+  `FUTEX_ROBUST_LIST32` the pending operation is 4 bytes. On `UNLOCK_PI` it
+  clears the pending operation once the unlock is done, and an unlock that
+  fails clears nothing. Any other command with it gives `ENOSYS`. A word or a pending operation it cannot write gives
   `EFAULT`, and one of the caller's own list's head lets go of the list, as
   Linux does. The vDSO's unlock functions do the same without a call when
   no one waits (see the vDSO below): a thread that an interrupt or an

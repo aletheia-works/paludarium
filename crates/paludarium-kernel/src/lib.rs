@@ -1633,6 +1633,7 @@ impl Kernel {
                 credentials: thread.state.credentials.clone(),
                 clear_tids: Vec::new(),
                 robust_lists: Vec::new(),
+                futex_owners: Vec::new(),
             });
         }
         let status = ExitStatus::Signaled(signal);

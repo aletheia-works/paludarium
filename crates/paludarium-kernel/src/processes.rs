@@ -6978,6 +6978,8 @@ impl Kernel {
             let number = self.pid_space(thread.tid).number(thread.tid);
             crate::futex::exit_robust_list(&self.group.futexes, mem, number, head);
         }
+        // And its priority-inheritance locks go to their waiters.
+        self.group.futexes.release_pi(thread.tid);
         // The program runs in the namespaces of the thread that ran it, and
         // in the time namespace its children take.
         let namespaces = self.group.namespaces(thread.tid).exec();

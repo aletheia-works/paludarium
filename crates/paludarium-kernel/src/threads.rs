@@ -3295,6 +3295,7 @@ impl Kernel {
             if let Some(head) = robust {
                 dump.robust_lists.push((number, head));
             }
+            dump.futex_owners.push(thread.tid);
             if addr != 0 {
                 dump.clear_tids.push(addr);
             }
@@ -3302,6 +3303,9 @@ impl Kernel {
             if let Some(head) = robust {
                 crate::futex::exit_robust_list(&self.group.futexes, mem, number, head);
             }
+            // Its priority-inheritance locks go to their waiters after the
+            // robust list (`futex_cleanup`).
+            self.group.futexes.release_pi(thread.tid);
             Self::clear_child_tid(&self.group, mem, addr);
         }
         // The last thread writes the core while it still counts, so that no
@@ -3318,6 +3322,9 @@ impl Kernel {
             self.write_core(&dump, mem);
             for (number, head) in dump.robust_lists {
                 crate::futex::exit_robust_list(&self.group.futexes, mem, number, head);
+            }
+            for tid in dump.futex_owners {
+                self.group.futexes.release_pi(tid);
             }
             for addr in dump.clear_tids {
                 Self::clear_child_tid(&self.group, mem, addr);
@@ -3928,7 +3935,7 @@ impl Kernel {
                 .wake(mem, a[0], private, a[2] as u32 as i32, mask);
         }
         if matches!(op & !256, 6 | 7 | 8 | 13) {
-            return self.futex_pi(thread, mem, a, op, robust);
+            return self.futex_pi(thread, mem, a, op, robust.then_some(list32));
         }
         if !matches!(op, 0 | 9 | 265) {
             return Err(Errno::ENOSYS);
@@ -3986,17 +3993,23 @@ impl Kernel {
     /// [`crate::futex::Futexes::unlock_pi`]. As Linux's `futex`, the
     /// timeout of the first two is read first (`EFAULT`, then `EINVAL` when
     /// it is not valid); then `FUTEX_CLOCK_REALTIME` with another than
-    /// `FUTEX_LOCK_PI2` is `ENOSYS`, as is `FUTEX_ROBUST_UNLOCK` with
-    /// `FUTEX_UNLOCK_PI` here. A waiter the lock is handed to returns 0;
-    /// one whose timeout passes `ETIMEDOUT`; and one a signal interrupts
-    /// runs the call again, after a handler too (`ERESTARTNOINTR`).
+    /// `FUTEX_LOCK_PI2` is `ENOSYS`. A waiter the lock is handed to returns
+    /// 0, having made the word its own when its owner ended
+    /// ([`crate::futex::Futexes::claim_pi`]); one whose timeout passes
+    /// `ETIMEDOUT`; and one a signal interrupts runs the call again, after
+    /// a handler too (`ERESTARTNOINTR`). With `FUTEX_ROBUST_UNLOCK`
+    /// (`robust`, which tells whether `FUTEX_ROBUST_LIST32` came with it),
+    /// as Linux master's `futex_unlock_pi` since 3ca9595d9f, an unlock that
+    /// succeeded clears the robust list's pending operation at `uaddr2`,
+    /// 4 bytes of it for the 32-bit list, else 8: `EFAULT` when it cannot,
+    /// which lets go of the caller's robust list when its head holds it.
     fn futex_pi(
         &mut self,
         thread: &mut Thread,
         mem: &AddressSpace,
         a: [u64; 6],
         op: u64,
-        robust: bool,
+        robust: Option<bool>,
     ) -> Result<u64, Errno> {
         let (command, realtime) = (op & !256, op & 256 != 0);
         let private = a[1] & 128 != 0;
@@ -4018,7 +4031,7 @@ impl Kernel {
         } else {
             None
         };
-        if realtime && command != 13 || robust {
+        if realtime && command != 13 {
             return Err(Errno::ENOSYS);
         }
         let space = self.pid_space(thread.tid);
@@ -4043,7 +4056,23 @@ impl Kernel {
         };
         let futexes = &self.group.futexes;
         if command == 7 {
-            return futexes.unlock_pi(mem, a[0], private, &caller);
+            futexes.unlock_pi(mem, a[0], private, &caller)?;
+            let Some(list32) = robust else {
+                return Ok(0);
+            };
+            let width = if list32 { 4 } else { 8 };
+            if mem.write(GuestAddr(a[4]), &[0; 8][..width]).is_err() {
+                let (group, tid) = (&self.group, thread.tid);
+                if !list32
+                    && group
+                        .robust_list(tid)
+                        .is_some_and(|head| head != 0 && a[4] == head.wrapping_add(16))
+                {
+                    group.take_robust_list(tid);
+                }
+                return Err(Errno::EFAULT);
+            }
+            return Ok(0);
         }
         let waiter = match futexes.lock_pi(mem, a[0], private, &caller, command == 8)? {
             crate::futex::PiLocked::Taken => return Ok(0),
@@ -4054,12 +4083,17 @@ impl Kernel {
         } else {
             ClockId::Monotonic
         };
-        let result = self.futex_sleep(thread, &[waiter], clock, deadline);
+        let result = self.futex_sleep(thread, std::slice::from_ref(&waiter), clock, deadline);
         if result == Err(Errno(4)) {
             thread.state.restart = Some(202);
             thread.state.seccomp_restart = Some(true);
         }
-        result.map(|_| 0)
+        result?;
+        if waiter.orphaned() {
+            let number = self.pid_space(thread.tid).number(thread.tid);
+            self.group.futexes.claim_pi(mem, a[0], number, &waiter)?;
+        }
+        Ok(0)
     }
     /// The wait of FUTEX_WAIT and FUTEX_WAIT_BITSET until `deadline` (on
     /// `clock`), or without one. Interrupted with a deadline, a stop resumes

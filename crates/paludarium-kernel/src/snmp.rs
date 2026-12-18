@@ -124,7 +124,6 @@ impl Mib {
         self.tcp[item as usize].fetch_add(count, Ordering::Relaxed);
     }
     /// `count` more of `TcpExt:`'s `item`.
-    #[cfg_attr(not(test), expect(dead_code, reason = "counted as the events are"))]
     pub(crate) fn tcp_ext(&self, item: TcpExt, count: u64) {
         self.tcp_ext.0[item as usize].fetch_add(count, Ordering::Relaxed);
     }

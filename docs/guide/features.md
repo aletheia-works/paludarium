@@ -6916,8 +6916,9 @@ kernel.
     [limitations](./limitations).
   - `netstat` (`netstat_seq_show`) shows the lines of `TcpExt`, `IpExt`
     and `MPTcpExt`, with Linux master's items in its order; `MPTcpExt` has
-    ten items more than Linux 7.0's. Its counts are the namespace's, which
-    nothing here adds to yet (see the [limitations](./limitations)).
+    ten items more than Linux 7.0's. Its counts are the namespace's, of
+    which only TCP's window probes (`TCPWinProbe`) are counted yet (see the
+    [limitations](./limitations)).
   - `raw`, `raw6`, `icmp`, `icmp6` and `packet`, of kinds of socket there are
     none of, hold their header alone. There is no `udplite`, as there is no
     UDP-Lite here, as in Linux master (see the
@@ -8590,6 +8591,18 @@ kernel.
     one doubles the wait up to 120 s, and the connection ends with
     `ETIMEDOUT` once `TCP_USER_TIMEOUT` has passed since the first probe,
     or after 15 probes (`tcp_retries2`).
+  - A peer's window that is full is probed the same way: the probe timer
+    (4) sends a segment of no data, numbered the byte before the first one
+    not acknowledged (`tcp_xmit_probe_skb`), which counts as a segment but
+    not as data, and as a probe (`TCPWinProbe`). While urgent data waits
+    to be acknowledged, one numbered the first byte not acknowledged goes
+    before it (`tcp_write_wakeup`). The peer answers it at once, but no more than once in
+    500 ms (`tcp_oow_rate_limited`), and each answer sets the probes back
+    to 0, so a peer that answers keeps the connection. `TCP_USER_TIMEOUT`
+    still ends it that long after the first probe, as the answers do not
+    set back when the probes began; a peer that does not answer ends it
+    after 15. Once the time has passed, an answer leaves the timer 2 ms,
+    as Linux master does (Linux 7.0 waited the whole probe time).
   - What a side ends with, as it goes into `TIME_WAIT` or its `LAST_ACK`
     ends, is kept for the next connection between the same two addresses
     in its network namespace, as Linux's `tcp_metrics` keeps it

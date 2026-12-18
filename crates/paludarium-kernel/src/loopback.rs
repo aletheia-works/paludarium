@@ -458,6 +458,13 @@ impl Link {
                 mib.add_tcp(&counted);
             }
         }
+        for (mib, counted) in self.mibs.iter().zip(flows.take_counted_ext()) {
+            if let Some(mib) = mib {
+                for (item, count) in counted {
+                    mib.tcp_ext(item, count);
+                }
+            }
+        }
         if self.request.load(Ordering::SeqCst) == REQUEST {
             static ORDER: AtomicU64 = AtomicU64::new(FIRST);
             match flows.request() {

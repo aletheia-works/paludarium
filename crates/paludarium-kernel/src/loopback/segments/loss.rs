@@ -1019,6 +1019,12 @@ impl Side {
         self.loss.probes = 0;
         self.loss.probes_stamp = None;
     }
+    /// The window takes what waits (`tcp_ack_probe`): the back-off is over,
+    /// and the probes have not begun.
+    pub(super) fn window_opened(&mut self) {
+        self.loss.backoff = 0;
+        self.loss.probes_stamp = None;
+    }
     /// `tcp_probe_timer`'s check before a probe: whether the connection
     /// has waited too long, by `TCP_USER_TIMEOUT` from when the first probe
     /// was due, by `tcp_retries2` probes, or, for a closed socket, by the
@@ -1050,15 +1056,20 @@ impl Side {
         (base << doublings).min(RTO_MAX)
     }
     /// `tcp_send_probe0` after a probe that did not leave data in flight:
-    /// one more probe and back-off, and the next one's timer, which
-    /// `TCP_USER_TIMEOUT` cuts short (`tcp_clamp_probe0_to_user_timeout`,
-    /// at least `TCP_TIMEOUT_MIN` as Linux master has it once the time has
-    /// passed).
+    /// one more probe and back-off, and the next one's timer.
     pub(super) fn probed(&mut self, now: u64) {
         self.loss.probes = self.loss.probes.saturating_add(1);
         if u32::from(self.loss.backoff) < RETRIES {
             self.loss.backoff += 1;
         }
+        self.probe_again(now);
+    }
+    /// The probe timer waits `tcp_probe0_when` from `now`, which
+    /// `TCP_USER_TIMEOUT` cuts short once the probes have begun
+    /// (`tcp_clamp_probe0_to_user_timeout`): to what it leaves, but at
+    /// least `TCP_TIMEOUT_MIN`, also once it has passed, as Linux master
+    /// has it (7.0 waited the whole probe time then).
+    pub(super) fn probe_again(&mut self, now: u64) {
         let mut wait = self.probe_wait();
         if let (true, Some(stamp)) = (self.user_timeout > 0, self.loss.probes_stamp) {
             let elapsed = (now / MS).saturating_sub(stamp);

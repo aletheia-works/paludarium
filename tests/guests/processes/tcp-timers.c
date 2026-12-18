@@ -6,7 +6,12 @@
    back, with TCP_QUICKACK off, for 40 ms. An answer is taken only if the
    data still waited as it was read; else the data is sent anew. How long a
    timer has left is not printed, nor is what sock_diag shows of the
-   receiver, whose own timer (5) only a Linux newer than 7.0 tells of. */
+   receiver, whose own timer (5) only a Linux newer than 7.0 tells of.
+   Last, the receiver reads nothing until its window is full: what waits
+   is not sent, and the probe timer (4) asks for the window. With
+   TCP_USER_TIMEOUT the connection ends that long after the
+   first probe with ETIMEDOUT, though the receiver answers the probes
+   (tcp_probe_timer), and /proc/net/netstat's TCPWinProbe has grown. */
 #define _GNU_SOURCE
 #include <arpa/inet.h>
 #include <errno.h>
@@ -17,6 +22,7 @@
 #include <poll.h>
 #include <sched.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <sys/ioctl.h>
 #include <sys/socket.h>
@@ -80,6 +86,27 @@ static struct shown by_diag(int from, int to) {
     memcpy(&a, buf, sizeof a);
     if (a.type != SOCK_DIAG_BY_FAMILY) return (struct shown){-2, 0};
     return (struct shown){a.timer, a.wqueue};
+}
+/* TcpExt:'s TCPWinProbe in /proc/net/netstat, or -1. */
+static long win_probes(void) {
+    static char text[16384];
+    int fd = open("/proc/net/netstat", O_RDONLY);
+    long n = read(fd, text, sizeof text - 1);
+    close(fd);
+    text[n < 0 ? 0 : n] = 0;
+    char *names = strstr(text, "TcpExt:");
+    char *values = names ? strstr(names + 1, "TcpExt:") : NULL;
+    if (!values) return -1;
+    int place = -1, at = 0;
+    for (char *name = names + 7; *name && *name != '\n'; at++) {
+        while (*name == ' ') name++;
+        if (!strncmp(name, "TCPWinProbe", 11) && (name[11] == ' ' || name[11] == '\n')) place = at;
+        while (*name && *name != ' ' && *name != '\n') name++;
+    }
+    if (place < 0) return -1;
+    char *value = values + 7;
+    for (int i = 0; i < place; i++) value = strchr(value + 1, ' ');
+    return value ? strtol(value, NULL, 10) : -1;
 }
 static struct shown by_proc(int from, int to) {
     static char text[8192];
@@ -172,5 +199,26 @@ int main(void) {
     keep_alive(receiver, 1);
     int kept = by_diag(SERVER, CLIENT).timer;
     printf("the receiver: sock_diag=%d proc=%d\n", kept, by_proc(SERVER, CLIENT).timer);
+
+    unsigned timeout = 1000;
+    printf("user timeout=%ld\n",
+           result(setsockopt(sender, IPPROTO_TCP, TCP_USER_TIMEOUT, &timeout, sizeof timeout)));
+    long probes_before = win_probes();
+    static char chunk[65536];
+    long sent;
+    while ((sent = send(sender, chunk, sizeof chunk, MSG_DONTWAIT)) > 0) {
+    }
+    printf("a full window: send=%ld\n", result(sent));
+    poll(NULL, 0, 500);
+    int by_sock_diag = by_diag(CLIENT, SERVER).timer;
+    printf("a full window: sock_diag=%d proc=%d\n", by_sock_diag, by_proc(CLIENT, SERVER).timer);
+    struct pollfd ready = {.fd = sender, .events = POLLOUT};
+    int polled = poll(&ready, 1, 5000);
+    int error = 0;
+    socklen_t len = sizeof error;
+    getsockopt(sender, SOL_SOCKET, SO_ERROR, &error, &len);
+    printf("a full window: ended=%d SO_ERROR=%d\n", polled > 0, error);
+    long probes_after = win_probes();
+    printf("a full window: TCPWinProbe grew=%d\n", probes_before >= 0 && probes_after > probes_before);
     return 0;
 }

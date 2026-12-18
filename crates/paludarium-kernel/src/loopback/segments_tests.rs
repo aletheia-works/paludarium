@@ -260,9 +260,12 @@ fn a_full_window_holds_data_until_a_read() {
     f.window(1, 1000, 0);
     write(&mut f, 0, 1500, PLAIN, 0);
     assert_eq!(came(&mut f, 1), [(1000, 0)]);
-    // No timer sends it.
+    // No timer sends it; the probe timer only asks for the window.
     assert_eq!(f.counts(0, 500 * MS).held, 500);
-    assert_eq!(f.wake(), None);
+    assert!(matches!(
+        f.counts(0, 500 * MS).timer,
+        Some((SenderTimer::Probe, _))
+    ));
     f.read(1, 600, 500 * MS);
     f.window(1, 1600, 500 * MS);
     assert_eq!(came(&mut f, 1), [(500, 500 * MS)]);
@@ -277,6 +280,156 @@ fn a_full_window_holds_data_until_a_read() {
     f.window(1, 20, 0);
     assert_eq!(came(&mut f, 1), [(10, 0)]);
     assert_eq!(f.ended(1), Some(0));
+}
+
+/// The window shut, `side` 0's first probe timer: its time, and its
+/// counts of segments and data segments and the peer's of segments.
+fn shut(f: &mut Flows) -> (u64, [u32; 3]) {
+    f.window(1, 1000, 0);
+    write(f, 0, 1500, PLAIN, 0);
+    assert_eq!(came(f, 1), [(1000, 0)]);
+    let c = f.counts(0, 0);
+    let Some((SenderTimer::Probe, at)) = c.timer else {
+        panic!("no probe timer: {:?}", c.timer);
+    };
+    (at, [c.segs_out, c.data_segs_out, f.counts(1, 0).segs_out])
+}
+fn probe_counts(f: &mut Flows, now: u64) -> [u32; 5] {
+    let c = f.counts(0, now);
+    [
+        c.segs_out,
+        c.data_segs_out,
+        u32::from(c.probes),
+        u32::from(c.backoff),
+        f.counts(1, now).segs_out,
+    ]
+}
+
+/// A shut window is probed (`tcp_send_probe0`): a segment of no data,
+/// which the peer answers at once (`tcp_send_dupack`) but no more than
+/// once in 500 ms (`tcp_oow_rate_limited`). An answer sets the probes to
+/// 0 (`tcp_ack`) and keeps the back-off (`tcp_ack_probe`).
+#[test]
+fn a_shut_window_is_probed() {
+    let mut f = flows();
+    let (first, [segs, data, peer]) = shut(&mut f);
+    f.take_counted_ext();
+    assert_eq!(
+        probe_counts(&mut f, first),
+        [segs + 1, data, 0, 1, peer + 1]
+    );
+    // Its network counts it (`TCPWinProbe`).
+    assert_eq!(
+        f.take_counted_ext(),
+        [vec![(crate::snmp::TcpExt::WinProbe, 1)], vec![]]
+    );
+    // The next waits twice as long, and comes too soon to be answered.
+    let second = first + 2 * first;
+    assert_eq!(
+        probe_counts(&mut f, second - 1),
+        [segs + 1, data, 0, 1, peer + 1]
+    );
+    assert_eq!(
+        probe_counts(&mut f, second),
+        [segs + 2, data, 1, 2, peer + 1]
+    );
+    let third = second + 4 * first;
+    assert_eq!(
+        probe_counts(&mut f, third),
+        [segs + 3, data, 0, 3, peer + 2]
+    );
+    // A read opens the window: the data goes, and the back-off is over.
+    f.read(1, 1000, third + MS);
+    f.window(1, 2000, third + MS);
+    assert_eq!(came(&mut f, 1), [(500, third + MS)]);
+    let c = f.counts(0, third + MS);
+    assert_eq!((c.probes, c.backoff), (0, 0));
+    assert!(!matches!(c.timer, Some((SenderTimer::Probe, _))));
+}
+
+/// While urgent data waits to be acknowledged, a probe numbered the first
+/// byte not acknowledged goes first (`tcp_write_wakeup`), which the peer
+/// takes as it comes and does not answer; both count as probes.
+#[test]
+fn a_shut_window_with_urgent_data_is_probed_twice() {
+    let mut f = flows();
+    let (first, [segs, data, peer]) = shut(&mut f);
+    let urgent = Push {
+        urgent: true,
+        ..PLAIN
+    };
+    write(&mut f, 0, 1, urgent, 0);
+    f.take_counted_ext();
+    assert_eq!(
+        probe_counts(&mut f, first),
+        [segs + 2, data, 0, 1, peer + 1]
+    );
+    assert_eq!(
+        f.take_counted_ext(),
+        [vec![(crate::snmp::TcpExt::WinProbe, 2)], vec![]]
+    );
+}
+
+/// With `TCP_USER_TIMEOUT`, a shut window ends the connection that long
+/// after the first probe, answered or not: the answers do not set back
+/// when the probes began (`tcp_probe_timer`).
+#[test]
+fn a_shut_window_ends_at_the_user_timeout() {
+    let mut f = flows();
+    f.set_user_timeout(0, 2200, 0);
+    let (first, _) = shut(&mut f);
+    f.advance(first + 2200 * MS - 1);
+    assert_eq!(f.verdict(0), None);
+    f.advance(first + 2200 * MS);
+    assert_eq!(f.verdict(0), Some(Verdict::TimedOut(None)));
+}
+
+/// Without it, a peer that answers keeps the connection: each answer sets
+/// the probes back to 0, so `tcp_retries2` is never reached, though more
+/// than 15 probes go.
+#[test]
+fn a_shut_window_whose_peer_answers_lasts() {
+    let mut f = flows();
+    let (_, [segs, ..]) = shut(&mut f);
+    let later = 3600 * 1000 * MS;
+    let c = f.counts(0, later);
+    assert_eq!(f.verdict(0), None);
+    assert!(c.segs_out > segs + 15, "{}", c.segs_out - segs);
+    assert!(c.probes <= 1, "{}", c.probes);
+}
+
+/// A peer that no longer answers, as its path has gone: the probes count
+/// up, and the connection ends after 15 (`tcp_retries2`) with `ETIMEDOUT`.
+#[test]
+fn a_shut_window_whose_peer_is_gone_ends_after_15_probes() {
+    let mut f = flows();
+    let (first, _) = shut(&mut f);
+    f.set_paths([Path::NoCarrier, Path::Open], first - 1);
+    assert_eq!(probe_counts(&mut f, first + 2 * first)[2], 2);
+    f.advance(3600 * 1000 * MS);
+    assert_eq!(f.verdict(0), Some(Verdict::TimedOut(None)));
+}
+
+/// An answer that comes once `TCP_USER_TIMEOUT` has passed, before the
+/// timer has run, sets it to `TCP_TIMEOUT_MIN`, 2 ms, as Linux master does
+/// (2b9f6f7065). 7.0, whose time left was unsigned, waited the whole probe
+/// time then, about 1.6 s here.
+#[test]
+fn an_answer_after_the_user_timeout_leaves_2_ms() {
+    let mut f = flows();
+    f.set_user_timeout(0, 2200, 0);
+    let (first, _) = shut(&mut f);
+    // The peer's data, which acknowledges nothing new, re-arms the probe
+    // timer (`tcp_ack_probe`): 1 ms before the timeout, at it, and 1 ms
+    // past it, each before the timer runs.
+    for after in [2199, 2200, 2201] {
+        write(&mut f, 1, 1, PLAIN, first + after * MS);
+        assert_eq!(f.verdict(0), None, "{after}");
+    }
+    f.advance(first + 2202 * MS);
+    assert_eq!(f.verdict(0), None);
+    f.advance(first + 2203 * MS);
+    assert_eq!(f.verdict(0), Some(Verdict::TimedOut(None)));
 }
 
 #[test]

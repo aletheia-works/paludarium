@@ -17,7 +17,7 @@ use std::collections::VecDeque;
 use std::net::IpAddr;
 use std::sync::Arc;
 
-use crate::snmp::{TCP_ITEMS, Tcp};
+use crate::snmp::{TCP_ITEMS, Tcp, TcpExt};
 
 pub(crate) mod loss;
 use loss::{Flags, Loss, Resend};
@@ -213,6 +213,10 @@ struct Packet {
     /// A reset of a socket gone, which carries no option
     /// (`tcp_v4_send_reset`).
     optionless: bool,
+    /// A window probe: no data, numbered the byte before the first one not
+    /// acknowledged (`tcp_xmit_probe_skb`), so the peer drops it as old
+    /// and answers with its window.
+    probe: bool,
     /// The real user and group IDs of the task whose call sent it, which
     /// runs the softirq that takes it in; none for a timer's.
     ids: Option<(u32, u32)>,
@@ -406,6 +410,9 @@ struct Side {
     /// The peer's window (`tcp_wnd_end`), and whether it held data back.
     edge: u64,
     blocked: bool,
+    /// When it last answered a segment out of its window
+    /// (`last_oow_ack_time`).
+    answered_old: Option<u64>,
     /// The end is in the write queue, and sent.
     fin: bool,
     fin_sent: bool,
@@ -462,6 +469,7 @@ impl Side {
             urgent: 0,
             edge: u64::MAX,
             blocked: false,
+            answered_old: None,
             fin: false,
             fin_sent: false,
             marks: VecDeque::new(),
@@ -707,6 +715,9 @@ pub(crate) struct Flows {
     /// What each side's network is to count of it since that was last taken
     /// ([`Self::take_counted`]), by [`Tcp`]'s places.
     counted: [[u64; TCP_ITEMS]; 2],
+    /// What each side's network is to count of `TcpExt:` since that was
+    /// last taken ([`Self::take_counted_ext`]).
+    counted_ext: [Vec<(TcpExt, u64)>; 2],
 }
 
 impl Flows {
@@ -768,6 +779,7 @@ impl Flows {
                 vec![(SYN_HEADER, Path::Open)],
             ],
             counted,
+            counted_ext: Default::default(),
         }
     }
     /// What each side has sent since the last call, as [`Self::sent`] keeps
@@ -778,6 +790,19 @@ impl Flows {
     /// What each side's network is to count since the last call.
     pub(crate) fn take_counted(&mut self) -> [[u64; TCP_ITEMS]; 2] {
         core::mem::take(&mut self.counted)
+    }
+    /// What each side's network is to count of `TcpExt:`, since this was
+    /// last called.
+    pub(crate) fn take_counted_ext(&mut self) -> [Vec<(TcpExt, u64)>; 2] {
+        core::mem::take(&mut self.counted_ext)
+    }
+    /// `side`'s network counts one more of `TcpExt:`'s `item`.
+    fn count_ext(&mut self, side: usize, item: TcpExt) {
+        let counted = &mut self.counted_ext[side];
+        match counted.iter_mut().find(|(at, _)| *at == item) {
+            Some((_, count)) => *count += 1,
+            None => counted.push((item, 1)),
+        }
     }
     /// `side`'s network counts `count` more of `item`.
     fn count(&mut self, side: usize, item: Tcp, count: u32) {
@@ -907,6 +932,11 @@ impl Flows {
         s.edge = edge;
         if s.blocked && s.window() > 0 {
             s.blocked = false;
+            // The peer's window update, an acknowledgement (`tcp_ack`).
+            self.heard(1 - to);
+            if self.sides[1 - to].in_flight.is_empty() {
+                self.ack_probe(1 - to);
+            }
             self.transmit(1 - to, Nagle::Own, false);
             self.deliver();
         }
@@ -939,7 +969,8 @@ impl Flows {
         let tapped = self.tapped() || self.cut() || matches!(self.request, Request::Waits { .. });
         let waits = |(side, s): (usize, &Side)| {
             let peer = &self.sides[1 - side];
-            (s.written > s.next && (s.window() > 0 || !s.blocked))
+            (s.written > s.next
+                && (s.window() > 0 || !s.blocked || matches!(s.timer, Some((Timer::Window, _)))))
                 || s.next > peer.came
                 || (s.loss.marked && s.next > s.una)
                 || peer.acked > s.una
@@ -1018,6 +1049,7 @@ impl Flows {
             echo: s.recent,
             sacks: None,
             optionless: false,
+            probe: false,
             ids: self.ids(),
         }
     }
@@ -1373,8 +1405,13 @@ impl Flows {
                     self.dead[side] = true;
                     return;
                 }
-                // `tcp_send_probe0`, by `tcp_write_wakeup`.
+                // `tcp_send_probe0`, by `tcp_write_wakeup`: what the window
+                // takes, or, while it is shut, a probe.
                 self.transmit(side, Nagle::Push, true);
+                let s = &self.sides[side];
+                if s.in_flight.is_empty() && s.written > s.next && s.window() == 0 {
+                    self.window_probe(side);
+                }
                 let s = &mut self.sides[side];
                 if !s.in_flight.is_empty() || s.written == s.next {
                     s.probes_done();
@@ -1678,12 +1715,9 @@ impl Flows {
                 let now = self.now;
                 s.schedule_probe(now, false);
             }
-        } else if s.in_flight.is_empty()
-            && s.written > s.next
-            && s.window() > 0
-            && s.timer.is_none()
-        {
-            // `tcp_check_probe_timer`.
+        } else if s.in_flight.is_empty() && s.written > s.next && s.timer.is_none() {
+            // `tcp_check_probe_timer`: the window is shut, or the route
+            // gone.
             s.timer = Some((Timer::Window, self.now + s.loss.rto));
         }
     }
@@ -1708,6 +1742,7 @@ impl Flows {
             echo: s.recent,
             sacks,
             optionless: false,
+            probe: false,
             ids,
         };
         self.goes(&packet);
@@ -1817,6 +1852,34 @@ impl Flows {
             crate::proc::caller_ids()
         }
     }
+    /// `tcp_write_wakeup`'s probes while the window is shut: one numbered
+    /// the first byte not acknowledged first, while urgent data waits to be
+    /// acknowledged, then the one numbered the byte before it, which the
+    /// peer drops as old and answers with its window.
+    fn window_probe(&mut self, side: usize) {
+        let s = &self.sides[side];
+        if s.urgent > s.una && s.urgent - s.una <= 0xffff {
+            self.probe_segment(side, false);
+        }
+        self.probe_segment(side, true);
+    }
+    /// `tcp_xmit_probe_skb`: a segment of no data, at the first byte not
+    /// acknowledged or, if `old`, the byte before it. It counts as a probe
+    /// and as sent before its route is looked up, so also when there is
+    /// none.
+    fn probe_segment(&mut self, side: usize, old: bool) {
+        self.count_ext(side, TcpExt::WinProbe);
+        self.count(side, Tcp::OutSegs, 1);
+        if matches!(self.paths[side], Path::Unrouted(_)) {
+            self.counted(side, 0, 1);
+            return;
+        }
+        let una = self.sides[side].una;
+        self.send(side, (0, 1), una, (false, false));
+        if let Some(packet) = self.wire.back_mut() {
+            packet.probe = old;
+        }
+    }
     /// `tcp_send_ack`.
     fn send_ack(&mut self, side: usize) {
         let end = self.sides[side].next;
@@ -1892,7 +1955,11 @@ impl Flows {
         };
         let request = to == 1 && matches!(self.request, Request::Waits { .. });
         let window = self.offered(from, packet.ack);
-        let start = packet.start();
+        let start = if packet.probe {
+            packet.start().wrapping_sub(1)
+        } else {
+            packet.start()
+        };
         let segment = Segment {
             start,
             len: packet.len,
@@ -2007,6 +2074,7 @@ impl Flows {
             echo: 0,
             sacks: None,
             optionless: true,
+            probe: false,
             ids: self.ids(),
         };
         self.goes(&packet);
@@ -2019,6 +2087,20 @@ impl Flows {
     fn receive(&mut self, packet: &Packet, defer: bool) -> bool {
         let side = packet.to;
         let now = self.now;
+        if packet.probe {
+            // Its number is old (`tcp_sequence`): it is dropped before
+            // `tcp_ack`, and answered at once (`tcp_send_dupack`), unless
+            // an answer to a segment out of the window went less than
+            // `tcp_invalid_ratelimit` ago (`tcp_oow_rate_limited`).
+            let s = &mut self.sides[side];
+            if s.answered_old
+                .is_none_or(|at| now.saturating_sub(at) >= CHALLENGE)
+            {
+                s.answered_old = Some(now);
+                self.send_ack(side);
+            }
+            return false;
+        }
         let start = packet.start();
         let has_data = packet.len > 0 || packet.fin;
         let s = &mut self.sides[side];
@@ -2154,12 +2236,45 @@ impl Flows {
             self.end_came(side);
         }
     }
+    /// `tcp_ack` of any acknowledgement but an old one: something worked, so
+    /// the soft error goes, and no probe is out. When the probes began
+    /// stays: only the probe timer, or a window that opens, forgets it
+    /// (`tcp_probe_timer`, `tcp_send_probe0`, `tcp_ack_probe`).
+    fn heard(&mut self, side: usize) {
+        self.soft[side] = None;
+        self.sides[side].loss.probes = 0;
+    }
+    /// `tcp_ack_probe`: an acknowledgement found nothing in flight. If the
+    /// window takes what waits, the probes end; if not, the probe timer
+    /// waits again from now.
+    fn ack_probe(&mut self, side: usize) {
+        let now = self.now;
+        let s = &mut self.sides[side];
+        if s.written == s.next {
+            return;
+        }
+        if s.window() > 0 {
+            s.window_opened();
+            if matches!(s.timer, Some((Timer::Window, _))) {
+                s.timer = None;
+            }
+        } else {
+            s.probe_again(now);
+        }
+    }
     /// `tcp_ack`: the side `packet` comes to hears what the peer has, and
     /// sends again what was lost.
     fn ack(&mut self, packet: &Packet) {
         let side = packet.to;
         let now = self.now;
         let ack = packet.ack;
+        if ack >= self.sides[side].una {
+            self.heard(side);
+            if self.sides[side].in_flight.is_empty() {
+                // Nothing was in flight (`tcp_ack`'s `no_queue`).
+                self.ack_probe(side);
+            }
+        }
         let s = &mut self.sides[side];
         let dubious = s.dubious(packet.sacks.is_some());
         if !dubious {
@@ -2183,12 +2298,6 @@ impl Flows {
             s.una = ack;
             s.loss.retransmits = 0;
             self.acked_marks(side, ack);
-            // Something worked (`tcp_ack`), and no probe is out. When the
-            // probes began stays: only the probe timer, or a window that
-            // opens, forgets it (`tcp_probe_timer`, `tcp_send_probe0`,
-            // `tcp_ack_probe`).
-            self.soft[side] = None;
-            self.sides[side].loss.probes = 0;
         }
         let s = &mut self.sides[side];
         let empty = s.in_flight.is_empty();

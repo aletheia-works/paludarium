@@ -308,9 +308,9 @@ still follow 7.0 and are moving to master
   `InCsumErrors`, as no message here fails to go or is corrupted; TCP's `InCsumErrors`, as no segment is
   corrupted; and UDP's `SndbufErrors`, `InCsumErrors` and `MemErrors`, as a send here
   never runs out of buffer and no datagram is corrupted or runs out of
-  memory. Of `netstat`, every count is 0: nothing here counts the items
-  of `TcpExt` (such as TCP's timeouts, SYNs sent again, challenge ACKs and
-  full listen queues), of `IpExt` (IP's octets and packets by kind) or of
+  memory. Of `netstat`, every count but `TCPWinProbe` is 0: nothing here
+  counts the other items of `TcpExt` (such as TCP's timeouts, SYNs sent
+  again, challenge ACKs and full listen queues), of `IpExt` (IP's octets and packets by kind) or of
   `MPTcpExt` (there are no MPTCP sockets).
   TCP's segments are those of the guest's own connections, on
   the loopback and between network namespaces: a connection to the outside
@@ -2057,6 +2057,11 @@ still follow 7.0 and are moving to master
   `MOVE_MOUNT_BENEATH` beneath a mount on the namespace's root (`EINVAL`),
   which master allows (ccfac16e0be5). A differential test compares them on
   the latest kernel alone ([The latest kernel](../design/quality#the-latest-kernel)).
+- **A TCP window probe after `TCP_USER_TIMEOUT`, where Linux 7.0 differs**:
+  an answer to a probe that comes once the timeout has passed leaves the
+  probe timer 2 ms (`TCP_TIMEOUT_MIN`), as in Linux master (2b9f6f7065),
+  where the CI runners' Linux 7.0 waits the whole probe time. Unit tests
+  cover it, not the differential tests.
 - **`close_range`, where Linux 7.0 differs**: the CI runners' Linux 7.0
   gives `EINVAL` for `CLOSE_RANGE_EXCEPT` and `CLOSE_RANGE_CLOEXEC_ONLY`, which
   Linux master has (6939539684ce, 06074fbbf092). Unit tests cover them, not
@@ -2400,8 +2405,7 @@ still follow 7.0 and are moving to master
   sent that waits is counted as its send buffer is charged here, where
   Linux counts its buffers' true sizes. Of a TCP socket they tell its
   memory but for its buffers as 0; its keepalive timer ends a whole
-  `TCP_KEEPIDLE` from now, none shows while its peer's window is full,
-  where Linux shows the probe's (4), and a connection the host made shows
+  `TCP_KEEPIDLE` from now, and a connection the host made shows
   no retransmission's, probe's or acknowledgement's. A delayed
   acknowledgement's (`IDIAG_TIMER_DELACK`, 5) shows as on Linux master,
   where v7.0 shows none. A connection the host made has no

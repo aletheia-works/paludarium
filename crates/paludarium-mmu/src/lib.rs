@@ -1972,12 +1972,6 @@ impl Marks {
     /// write faults to the `userfaultfd` its mapping is registered with for
     /// [`Userfault::WP`].
     const WP: Marks = Marks(1);
-    /// With [`Self::WP`], a write took the entry while its mapping
-    /// was not registered for [`Userfault::WP`]: Linux's `do_wp_page`
-    /// reuses the page (`wp_page_reuse`), which makes the entry writable
-    /// and keeps `_PAGE_UFFD_WP`, so a write to it faults no more until
-    /// `UFFDIO_WRITEPROTECT` protects it again.
-    const WP_WRITABLE: Marks = Marks(2);
     /// `UFFDIO_RWPROTECT` protected it (Linux's `_PAGE_UFFD` on a
     /// `PROT_NONE` entry of a `VM_UFFD_RWP` VMA): any access faults to the
     /// `userfaultfd` its mapping is registered with for [`Userfault::RWP`].
@@ -1994,14 +1988,8 @@ impl Marks {
     fn add(&mut self, mark: Marks) {
         self.0 |= mark.0;
     }
-    /// Takes `mark` away; [`Self::WP_WRITABLE`] goes with [`Self::WP`],
-    /// which it only qualifies, so that a page left with no protection has
-    /// no marks again.
     fn remove(&mut self, mark: Marks) {
         self.0 &= !mark.0;
-        if !self.has(Marks::WP) {
-            self.0 &= !Marks::WP_WRITABLE.0;
-        }
     }
     /// What is left of `prot` for an access: no write with [`Self::WP`]
     /// alone, and nothing with [`Self::RWP`].
@@ -2010,15 +1998,11 @@ impl Marks {
             prot
         } else if self.has(Marks::RWP) {
             Prot::NONE
-        } else if self.write_protected() {
+        } else if self.has(Marks::WP) {
             Prot(prot.0 & !Prot::WRITE.0)
         } else {
             prot
         }
-    }
-    /// Whether [`Self::WP`] makes the entry read-only still.
-    fn write_protected(self) -> bool {
-        self.has(Marks::WP) && !self.has(Marks::WP_WRITABLE)
     }
     /// Whether they let a write through.
     fn lets_write(self) -> bool {
@@ -5391,7 +5375,7 @@ impl AddressSpaceData {
             let protected = match lookup(directory, page) {
                 Some(p) => {
                     access == Access::ForceWrite
-                        && p.marks.write_protected()
+                        && p.marks.has(Marks::WP)
                         && self.wp_registered(page)
                 }
                 None => {
@@ -5789,15 +5773,14 @@ impl AddressSpaceData {
             if let Some(entry) = table.pages.get_mut(slot) {
                 self.drop_gone_rwp(entry, page);
             }
-            // Without the mode, the entry keeps the mark, and becomes
-            // writable (`wp_page_reuse`).
-            let reused = access != Access::Setup && !self.wp_registered(page);
-            if reused
-                && let Some(Some(p)) = table.pages.get_mut(slot)
-                && p.marks.has(Marks::WP)
-            {
-                p.marks.add(Marks::WP_WRITABLE);
-            }
+            // No entry keeps the mark where its mapping is not registered
+            // for it, as on Linux master, whose `userfaultfd_clear_ptes`,
+            // `__copy_present_ptes` and `move_ptes` take it off.
+            debug_assert!(
+                self.wp_registered(page)
+                    || !matches!(table.pages.get(slot), Some(Some(p)) if p.marks.has(Marks::WP)),
+                "a write-protected entry at {page:#x} without its registration"
+            );
             if let Some(entry) = table.pages.get_mut(slot)
                 && !self.refresh(entry, page, prot, true)
             {
@@ -8105,7 +8088,7 @@ impl AddressSpaceData {
             && registration.modes & Userfault::WP != 0
             && registration.modes & Userfault::WP_ASYNC == 0
             && mapping.prot.contains(Prot::WRITE)
-            && lookup(&directory, page).is_some_and(|p| p.marks.write_protected())
+            && lookup(&directory, page).is_some_and(|p| p.marks.has(Marks::WP))
         {
             return Some((registration.context, UserfaultReason::Protected));
         }
@@ -12285,21 +12268,6 @@ mod tests {
 
     fn frame_of(bytes: &[u8]) -> FrameBytes {
         FrameBytes::new(None, || page_words(bytes)).unwrap()
-    }
-
-    #[test]
-    fn a_page_unprotected_after_a_write_through_has_no_marks_left() {
-        let mut marks = Marks::WP;
-        marks.add(Marks::WP_WRITABLE);
-        assert!(marks.lets_write());
-        marks.remove(Marks::WP);
-        assert!(marks == Marks::NONE);
-
-        let mut marks = Marks::WP;
-        marks.add(Marks::WP_WRITABLE);
-        marks.remove(Marks::WP_WRITABLE);
-        assert!(marks == Marks::WP);
-        assert!(!marks.lets_write());
     }
 
     #[test]

@@ -3558,7 +3558,7 @@ fn get_option_on(
             let pidfd = socket
                 .peer()
                 .and_then(|peer| peer.pidfd(c.processes, thread))
-                .ok_or(Errno(61))?;
+                .ok_or(ENODATA)?;
             let fd = c.files.reserve(c.group.nofile())?;
             pending = Some((fd, pidfd));
             int(fd as i32)

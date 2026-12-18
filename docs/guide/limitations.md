@@ -749,9 +749,10 @@ still follow 7.0 and are moving to master
   bytes before that page, and with none there gives `EFAULT` without
   reading, where Linux's read of a stream at its end is 0. aio's
   `IOCB_CMD_PREAD` and `IOCB_CMD_PREADV` of a regular file give `EFAULT`,
-  where Linux reads up to the page. Each of these `EFAULT`s counts one `page-faults`, as a copy that faults does, where
-  Linux counts none when it does not fault (`/dev/null`, a read whose data
-  does not reach the page).
+  where Linux reads up to the page. Each of these `EFAULT`s counts one
+  `page-faults`, as a copy that faults does, where Linux counts none when
+  it does not fault (`/dev/null`, a read whose data does not reach the
+  page).
 - **Two answers of AF_UNIX sockets that Linux 7.0 gives otherwise**: they
   follow Linux master, so the differential tests leave them out and unit
   tests check them. `SO_PEERPIDFD` with a length under 4 is `EINVAL`

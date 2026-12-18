@@ -15,6 +15,11 @@
      The acknowledgement clears the soft error (tcp_ack), so when B's
      address goes again the next write times out with ETIMEDOUT, not
      ENETUNREACH.
+   - A's address, and its route, goes before a write: the segment is not
+     sent but tried again by the probe timer (tcp_write_xmit,
+     tcp_probe_timer), and the connection ends with ETIMEDOUT. Each try
+     counts as a segment sent, in tcp_info (__tcp_transmit_skb counts
+     before ip_queue_xmit looks up the route), and none as sent again.
    The two processes take turns through pipes, so their lines come in one
    order; no line holds a time. */
 #define _GNU_SOURCE
@@ -263,6 +268,19 @@ static int connection(const char *label) {
     b_does("a");
     return c;
 }
+/* The connection's tcpi_segs_out, tcpi_data_segs_out, tcpi_bytes_sent
+   and tcpi_total_retrans, read at their places in struct tcp_info, as the
+   C library's copy of it may end before them. */
+static void sent_counts(int c, unsigned long long counts[4]) {
+    unsigned char info[232] = {0};
+    socklen_t len = sizeof info;
+    if (getsockopt(c, IPPROTO_TCP, TCP_INFO, info, &len) < 0) printf("A: TCP_INFO errno=%d\n", errno);
+    unsigned word;
+    memcpy(&word, info + 136, 4), counts[0] = word;
+    memcpy(&word, info + 156, 4), counts[1] = word;
+    memcpy(&counts[2], info + 200, 8);
+    memcpy(&word, info + 100, 4), counts[3] = word;
+}
 /* Waits, up to 8 s, for the connection to end, and gives its error. */
 static void ends(int c, const char *label) {
     struct pollfd ready = {.fd = c, .events = POLLIN};
@@ -355,6 +373,26 @@ int main(int argc, char **argv) {
     printf("A: back, then peer gone: write=%ld\n", result(write(c, "lost", 4)));
     ends(c, "back, then peer gone");
     close(c);
+    b_does("p");
+
+    /* A's route is gone before the write: its segment is not sent, the
+       probe timer tries it again, and the connection ends with ETIMEDOUT,
+       as the failed send leaves no soft error. */
+    c = connection("no route at first");
+    address_of(ctl, RTM_DELADDR, A_INDEX, "10.78.0.1", 24, "remove 10.78.0.1");
+    unsigned long long was[4], tried[4], later[4];
+    sent_counts(c, was);
+    printf("A: no route at first: write=%ld\n", result(write(c, "none", 4)));
+    sent_counts(c, tried);
+    printf("A: no route at first: counted segs=%llu data=%llu bytes=%llu retrans=%llu\n", tried[0] - was[0],
+           tried[1] - was[1], tried[2] - was[2], tried[3] - was[3]);
+    ends(c, "no route at first");
+    sent_counts(c, later);
+    printf("A: no route at first: tried again=%d data=%d bytes=%d retrans=%llu\n", later[0] > tried[0],
+           later[1] - tried[1] == later[0] - tried[0], later[2] - tried[2] == 4 * (later[0] - tried[0]),
+           later[3] - tried[3]);
+    close(c);
+    address(ctl, A_INDEX, "10.78.0.1", "add 10.78.0.1/24 again");
 
     fflush(stdout);
     if (write(to_b[1], "x", 1) != 1) printf("A: B gone\n");

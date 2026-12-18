@@ -7834,7 +7834,7 @@ const TCP_LISTEN: u8 = 10;
 const IDIAG_TIMER_ON: u8 = 1;
 const IDIAG_TIMER_KEEPALIVE: u8 = 2;
 const IDIAG_TIMER_TIMEWAIT: u8 = 3;
-const IDIAG_TIMER_PROBE0: u8 = 4;
+pub(crate) const IDIAG_TIMER_PROBE0: u8 = 4;
 /// Of Linux master, which v7.0 shows as no timer, as `/proc/net/tcp` does.
 pub(crate) const IDIAG_TIMER_DELACK: u8 = 5;
 impl Network {
@@ -8088,13 +8088,14 @@ impl InetSocket {
         } else if let Some((kind, at)) = segments.as_ref().and_then(|of| of.timer) {
             // The sender's timer comes before the keepalive one, and the
             // acknowledgement held back after it.
-            let retransmits = segments.as_ref().map_or(0, |of| of.retransmits);
+            let (retransmits, probes) = segments
+                .as_ref()
+                .map_or((0, 0), |of| (of.retransmits, of.probes));
             match kind {
                 SenderTimer::Resend => (IDIAG_TIMER_ON, retransmits, Some(at * 1000)),
-                // No probe has gone yet: this timer shows only while the
-                // window is open and nothing is in flight, where Linux sets
-                // its count of probes back to 0 (`tcp_send_probe0`).
-                SenderTimer::Probe => (IDIAG_TIMER_PROBE0, 0, Some(at * 1000)),
+                // The probes out (`icsk_probes_out`), as
+                // `inet_sk_diag_fill` tells for `ICSK_TIME_PROBE0`.
+                SenderTimer::Probe => (IDIAG_TIMER_PROBE0, probes, Some(at * 1000)),
             }
         } else if options.keep_alive {
             let idle = u64::try_from(options.keep_idle).unwrap_or(0) * 1_000_000_000;

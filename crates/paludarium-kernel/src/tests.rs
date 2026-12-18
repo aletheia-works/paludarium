@@ -8330,6 +8330,29 @@ mod io_uring {
         writer.join().unwrap();
     }
 
+    /// A registered buffer longer than a piece (1 MiB) goes to a regular
+    /// file a piece at a time, each piece in its place.
+    #[test]
+    fn a_registered_buffer_longer_than_a_piece_is_written_whole() {
+        let mut f = fixture();
+        let r = ring(&mut f);
+        let len: u64 = 3 << 20 | 123;
+        let buf = f.ret(9, &[0, 4 << 20, 3, 0x22, u64::MAX, 0]);
+        let pattern: Vec<u8> = (0..len).map(|i| (i / 4096 % 251) as u8).collect();
+        f.mem.write(GuestAddr(buf), &pattern).unwrap();
+        let vec = DATA + 0x100;
+        iovecs(&f, vec, &[(buf, len)]);
+        assert_eq!(f.ret(427, &[r.fd, 0, vec, 1]), 0);
+        f.mem.write(GuestAddr(DATA), b"/tmp/fixed-long\0").unwrap();
+        let fd = f.ret(2, &[DATA, 0o102, 0o600]);
+        let entry = fixed(WRITE_FIXED, fd, 0, buf, len as u32, 0);
+        assert_eq!(i64::from(one(&mut f, &r, &entry)), len as i64);
+        let file = f.kernel.files.descriptor(fd).unwrap().file;
+        let mut back = vec![0; len as usize + 1];
+        assert_eq!(file.read_at(0, &mut back).unwrap(), len as usize);
+        assert!(back[..len as usize] == pattern[..]);
+    }
+
     #[test]
     fn registered_buffers_transfer_within_themselves() {
         let mut f = fixture();
@@ -27123,6 +27146,92 @@ fn a_write_in_pieces_moves_a_shared_position_at_once() {
     assert_eq!(f.ret(1, &[fd, buf, len]), len);
     finished.store(true, SeqCst);
     assert_eq!(watcher.join().unwrap(), Vec::<u64>::new());
+}
+
+/// An AF_UNIX stream's send to a full send buffer reads one part of the
+/// guest's memory (36544 bytes), not as much as the buffer holds: a sender
+/// woken to no room reads that much each time.
+#[test]
+fn a_unix_stream_send_to_a_full_buffer_reads_one_part() {
+    const EAGAIN: u64 = (-11i64) as u64;
+    const MSG_DONTWAIT: u64 = 0x40;
+    let mut f = fixture();
+    let buf = f.ret(9, &[0, 0x10_0000, 3, 0x22, u64::MAX, 0]);
+    let pair = DATA + 0x400;
+    assert_eq!(f.ret(53, &[1, 1, 0, pair]), 0);
+    let mut ends = [0; 8];
+    f.mem.read(GuestAddr(pair), &mut ends).unwrap();
+    let a = u64::from(u32::from_le_bytes(ends[..4].try_into().unwrap()));
+    let mut sent = 0;
+    loop {
+        let n = f.ret(44, &[a, buf, 0x10000, MSG_DONTWAIT, 0, 0]);
+        if n == EAGAIN {
+            break;
+        }
+        sent += n;
+        assert!(sent < 1 << 24, "the send buffer never filled");
+    }
+    crate::sockets::STREAM_READ.set(0);
+    assert_eq!(f.ret(44, &[a, buf, 0x10_0000, MSG_DONTWAIT, 0, 0]), EAGAIN);
+    assert_eq!(crate::sockets::STREAM_READ.get(), 36544);
+}
+
+/// An AF_UNIX stream's send of a buffer with a page that cannot be read
+/// sends the whole parts before the one the page is in (36544 bytes each,
+/// `SKB_MAX_HEAD(0)` and 32 KiB), as Linux's `unix_stream_sendmsg`, and
+/// none when the first part has it (`EFAULT`): by `send`, `sendmsg` and
+/// `write`, each reading the guest's memory a send buffer at a time. As
+/// counted on Linux 7.0.14.
+#[test]
+fn a_unix_stream_send_stops_before_the_part_with_the_unreadable_page() {
+    const EFAULT: u64 = (-14i64) as u64;
+    const MSG_DONTWAIT: u64 = 0x40;
+    let mut f = fixture();
+    let base = f.ret(9, &[0, 0x10_0000, 3, 0x22, u64::MAX, 0]);
+    let big = DATA + 0x100;
+    f.mem
+        .write(GuestAddr(big), &(4i32 << 20).to_le_bytes())
+        .unwrap();
+    let iov = DATA + 0x200;
+    let header = DATA + 0x300;
+    let pair = DATA + 0x400;
+    for (hole, sent) in [
+        (12288, EFAULT),
+        (40960, 36544),
+        (98304, 73088),
+        (139264, 109632),
+        (299008, 292352),
+    ] {
+        assert_eq!(f.ret(10, &[base, 0x10_0000, 3]), 0);
+        assert_eq!(f.ret(10, &[base + hole, 0x1000, 0]), 0);
+        let len = hole + 8192;
+        for how in ["send", "sendmsg", "write"] {
+            assert_eq!(f.ret(53, &[1, 1, 0, pair]), 0);
+            let mut ends = [0; 8];
+            f.mem.read(GuestAddr(pair), &mut ends).unwrap();
+            let a = u64::from(u32::from_le_bytes(ends[..4].try_into().unwrap()));
+            let b = u64::from(u32::from_le_bytes(ends[4..].try_into().unwrap()));
+            assert_eq!(f.ret(54, &[a, 1, 7, big, 4]), 0);
+            assert_eq!(f.ret(54, &[b, 1, 8, big, 4]), 0);
+            assert_eq!(f.ret(72, &[a, 4, 0o4000]), 0);
+            let got = match how {
+                "send" => f.ret(44, &[a, base, len, MSG_DONTWAIT, 0, 0]),
+                "sendmsg" => {
+                    f.mem.write(GuestAddr(iov), &base.to_le_bytes()).unwrap();
+                    f.mem.write(GuestAddr(iov + 8), &len.to_le_bytes()).unwrap();
+                    let mut msg = [0u8; 56];
+                    msg[16..24].copy_from_slice(&iov.to_le_bytes());
+                    msg[24..32].copy_from_slice(&1u64.to_le_bytes());
+                    f.mem.write(GuestAddr(header), &msg).unwrap();
+                    f.ret(46, &[a, header, MSG_DONTWAIT])
+                }
+                _ => f.ret(1, &[a, base, len]),
+            };
+            assert_eq!(got, sent, "{how} {hole}");
+            assert_eq!(f.ret(3, &[a]), 0);
+            assert_eq!(f.ret(3, &[b]), 0);
+        }
+    }
 }
 
 #[test]

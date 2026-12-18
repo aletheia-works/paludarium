@@ -2381,8 +2381,91 @@ fn copied_in(
     }
     Ok((bytes, false))
 }
+/// Up to `most` bytes of `segments` from byte `from`, read as far as the
+/// first that cannot be, and whether one could not.
+fn readable_from(
+    c: &Context<'_>,
+    segments: &[(u64, usize)],
+    mut from: usize,
+    most: usize,
+) -> Result<(Vec<u8>, bool), Errno> {
+    let mut bytes = Vec::new();
+    bytes.try_reserve(most).map_err(|_| Errno::ENOMEM)?;
+    for &(base, len) in segments {
+        if from >= len {
+            from -= len;
+            continue;
+        }
+        let take = (len - from).min(most - bytes.len());
+        let at = base + from as u64;
+        from = 0;
+        let start = bytes.len();
+        bytes.resize(start + take, 0);
+        if c.mem.read(GuestAddr(at), &mut bytes[start..]).is_err() {
+            bytes.truncate(start + crate::inotify::readable(c, at, take));
+            c.mem
+                .read(GuestAddr(at), &mut bytes[start..])
+                .map_err(|_| Errno::EFAULT)?;
+            return Ok((bytes, true));
+        }
+        if bytes.len() == most {
+            break;
+        }
+    }
+    Ok((bytes, false))
+}
+#[cfg(test)]
+thread_local! {
+    /// How many bytes the last attempt of [`send_stream`] read.
+    pub(crate) static STREAM_READ: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+/// A stream's send of `total` bytes of `segments`, read from the guest's
+/// memory as it goes: each attempt reads no more than the send buffer has
+/// room for now, a part more, as Linux's `unix_stream_sendmsg` copies each
+/// part in as it sends it. A sender that wakes to a full buffer reads one
+/// part. The parts before the one a fault is in go
+/// ([`SocketPairEnd::send_copied`]).
+fn send_stream(
+    c: &mut Context<'_>,
+    file: &Arc<dyn FileHandle>,
+    socket: &SocketPairEnd,
+    (segments, total): (&[(u64, usize)], usize),
+    (nosignal, dontwait): (bool, bool),
+    passed: &mut Passed,
+    sender: &Sender,
+) -> Result<u64, Errno> {
+    crate::files::write_total(c, file, total, nosignal, dontwait, |c, done| {
+        let part = socket.part_size();
+        // Each part is charged more than its bytes, so this is at least
+        // what the send takes.
+        let room = socket
+            .send_buffer()
+            .saturating_sub(socket.sent.load(Ordering::SeqCst));
+        let most = (room.div_ceil(part) + 1) * part;
+        let (bytes, faulted) = readable_from(c, segments, done, (total - done).min(most))?;
+        #[cfg(test)]
+        STREAM_READ.set(bytes.len());
+        socket.send_copied(None, &bytes, passed, sender, faulted)
+    })
+}
+/// The segments of a stream's send that [`send_stream`] reads as it goes:
+/// any but one with `MSG_OOB`, whose last byte goes apart.
+fn streamed<'a>(
+    socket: &SocketPairEnd,
+    memory: crate::files::Memory<'a>,
+    flags: u64,
+) -> Option<&'a [(u64, usize)]> {
+    match memory {
+        crate::files::Memory::Guest(segments)
+            if socket.sends_in_parts() && flags & MSG_OOB == 0 =>
+        {
+            Some(segments)
+        }
+        _ => None,
+    }
+}
 /// A `write` or `writev` of an AF_UNIX stream from `segments`: the parts
-/// before the page that faults go ([`copied_in`]), with the writer's
+/// before the page that faults go ([`send_stream`]), with the writer's
 /// credentials.
 pub(crate) fn write_guest(
     c: &mut Context<'_>,
@@ -2392,6 +2475,19 @@ pub(crate) fn write_guest(
     dontwait: bool,
 ) -> Result<u64, Errno> {
     let socket = as_socket(file)?;
+    if let Some(segments) = streamed(socket, crate::files::Memory::Guest(segments), 0) {
+        let total = segments.iter().map(|&(_, len)| len).sum();
+        let sender = Sender::process(c);
+        return send_stream(
+            c,
+            file,
+            socket,
+            (segments, total),
+            (nosignal, dontwait),
+            &mut Passed::new(),
+            &sender,
+        );
+    }
     let (bytes, faulted) = copied_in(c, socket, crate::files::Memory::Guest(segments))?;
     let sender = Sender::process(c);
     crate::files::write_with(c, file, &bytes, nosignal, dontwait, |b| {
@@ -2425,7 +2521,21 @@ fn send_to_file(
     let lookup = !address.is_empty() && check_address(socket, &address, len)?;
     socket.check_out_of_band_send(a[3], false, len)?;
     socket.check_datagram_send(len)?;
-    let (bytes, faulted) = copied_in(c, socket, crate::files::Memory::Guest(&[(a[1], len)]))?;
+    let one = [(a[1], len)];
+    if let Some(segments) = streamed(socket, crate::files::Memory::Guest(&one), a[3]) {
+        let sender = Sender::process(c);
+        let flags = (a[3] & MSG_NOSIGNAL != 0, a[3] & MSG_DONTWAIT != 0);
+        return send_stream(
+            c,
+            &file,
+            socket,
+            (segments, len),
+            flags,
+            &mut Passed::new(),
+            &sender,
+        );
+    }
+    let (bytes, faulted) = copied_in(c, socket, crate::files::Memory::Guest(&one))?;
     let to = if lookup {
         let names = socket
             .unix()
@@ -2548,6 +2658,25 @@ fn send_message_file(
     let lookup = header.name.is_some() && check_address(socket, &address, total)?;
     socket.check_out_of_band_send(a[2], false, total)?;
     socket.check_datagram_send(total)?;
+    if let Some(segments) = streamed(socket, header.memory(), a[2]) {
+        let sender = Sender {
+            credentials,
+            ..Sender::process(c)
+        };
+        let flags = (a[2] & MSG_NOSIGNAL != 0, a[2] & MSG_DONTWAIT != 0);
+        let result = send_stream(
+            c,
+            &file,
+            socket,
+            (segments, total),
+            flags,
+            &mut passed,
+            &sender,
+        );
+        // What was not passed closes here, outside the socket's lock.
+        drop(passed);
+        return result;
+    }
     let (bytes, faulted) = copied_in(c, socket, header.memory())?;
     let to = if lookup {
         let names = socket

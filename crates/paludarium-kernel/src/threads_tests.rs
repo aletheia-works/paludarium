@@ -2537,3 +2537,80 @@ fn a_robust_unlock_pi_clears_the_pending_operation_after_the_unlock() {
     assert_eq!((own.0, own.1), (efault, 0));
     assert_eq!(k.group.robust_list(t.tid), Some(0));
 }
+
+/// A PI lock whose wait would close a cycle of owners that wait for each
+/// other is `EDEADLK`, as Linux's chain walk finds it; so is one that
+/// follows more than `max_lock_depth` (1024) owners that wait.
+#[test]
+fn a_pi_lock_that_would_wait_for_itself_is_edeadlk() {
+    let futexes = crate::futex::Futexes::default();
+    let mem = memory();
+    mem.map_shared(
+        Some(GuestAddr(DATA + 4096)),
+        4096,
+        Prot::READ_WRITE,
+        MappingKind::Anonymous,
+    )
+    .unwrap();
+    let word = |index: u64| DATA + 4 * index;
+    let set = |index, value: u32| {
+        mem.write(GuestAddr(word(index)), &value.to_le_bytes())
+            .unwrap()
+    };
+    let caller = |task| crate::futex::PiCaller {
+        task,
+        number: task,
+        rank: 0,
+        number_of: &|task| task,
+        task_of: &|number| (10..6000).contains(&number).then_some((number, true)),
+    };
+    let lock = |index, task| futexes.lock_pi(&mem, word(index), true, &caller(task), false);
+    let trylock = |index, task| futexes.lock_pi(&mem, word(index), true, &caller(task), true);
+    let value = |index: u64| {
+        let mut bytes = [0; 4];
+        mem.read(GuestAddr(word(index)), &mut bytes).unwrap();
+        u32::from_le_bytes(bytes)
+    };
+    let edeadlk = |result: Result<crate::futex::PiLocked, Errno>| matches!(result, Err(Errno(35)));
+    // 10 owns word 0 and waits for word 1, which 11 owns: 11 is refused
+    // word 0, and so is 12 for word 1 when 11 waits for word 2, 12's.
+    set(0, 10);
+    set(1, 11);
+    set(2, 12);
+    let ten = pi_waiter(lock(1, 10));
+    assert!(edeadlk(lock(0, 11)));
+    assert_eq!(pi_word(&mem), 10 | PI_WAITERS);
+    let eleven = pi_waiter(lock(2, 11));
+    assert!(edeadlk(lock(0, 12)));
+    // Another waits as usual, and so do they once 10 no longer waits.
+    let thirteen = pi_waiter(lock(0, 13));
+    futexes.finish(&ten, 2);
+    let twelve = pi_waiter(lock(0, 12));
+    for waiter in [&eleven, &thirteen, &twelve] {
+        futexes.finish(waiter, 2);
+    }
+    // The owner of a lock that others wait for, which a word of
+    // FUTEX_OWNER_DIED and no ID lets anyone wait for, has it at once, the
+    // word left; a trylock puts its ID back in the word.
+    set(3, 14);
+    let waiting = pi_waiter(lock(3, 15));
+    set(3, PI_DIED | PI_WAITERS);
+    assert!(matches!(lock(3, 14), Ok(crate::futex::PiLocked::Taken)));
+    assert_eq!(value(3), PI_DIED | PI_WAITERS);
+    assert!(matches!(trylock(3, 14), Err(Errno::EAGAIN)));
+    assert_eq!(value(3), 14 | PI_DIED | PI_WAITERS);
+    let attached = pi_waiter(lock(3, 16));
+    futexes.finish(&waiting, 2);
+    futexes.finish(&attached, 2);
+    // A chain of 1024 owners that wait is followed; one more is refused.
+    let owners = 1026;
+    for index in 0..owners {
+        set(index, 100 + index as u32);
+    }
+    for index in 1..owners - 1 {
+        drop(pi_waiter(lock(index - 1, 100 + index as u32)));
+    }
+    assert!(!edeadlk(lock(owners - 2, 5000)));
+    drop(pi_waiter(lock(owners - 2, 100 + owners as u32 - 1)));
+    assert!(edeadlk(lock(owners - 1, 5001)));
+}

@@ -84,6 +84,11 @@ pub(super) struct Loss {
     pub(super) stamp: Option<u64>,
     pub(super) retransmits: u8,
     pub(super) backoff: u8,
+    /// `icsk_probes_out` and `icsk_probes_tstamp`, in milliseconds: the
+    /// probes sent while data waits with nothing in flight, and when the
+    /// first was due.
+    pub(super) probes: u8,
+    probes_stamp: Option<u64>,
     /// `icsk_rto`.
     pub(super) rto: u64,
     pub(super) timeouts: u16,
@@ -121,6 +126,8 @@ impl Default for Loss {
             stamp: None,
             retransmits: 0,
             backoff: 0,
+            probes: 0,
+            probes_stamp: None,
             rto: RTO,
             timeouts: 0,
             recoveries: 0,
@@ -1005,6 +1012,66 @@ impl Side {
             wait = wait.min((left * MS).max(TIMEOUT_MIN));
         }
         self.timer = Some((Timer::Resend, now + wait));
+    }
+    /// No probe is due, as data is in flight or none waits: the count
+    /// starts again (`tcp_probe_timer`'s start, and `tcp_ack`).
+    pub(super) fn unprobed(&mut self) {
+        self.loss.probes = 0;
+        self.loss.probes_stamp = None;
+    }
+    /// `tcp_probe_timer`'s check before a probe: whether the connection
+    /// has waited too long, by `TCP_USER_TIMEOUT` from when the first probe
+    /// was due, by `tcp_retries2` probes, or, for a closed socket, by the
+    /// retries `tcp_orphan_retries` leaves it.
+    pub(super) fn probes_expired(&mut self, now: u64) -> bool {
+        match self.loss.probes_stamp {
+            None => self.loss.probes_stamp = Some(now / MS),
+            Some(stamp) => {
+                if self.user_timeout > 0 && now / MS >= stamp + u64::from(self.user_timeout) {
+                    return true;
+                }
+            }
+        }
+        let mut most = RETRIES;
+        if self.closed {
+            let alive = self.probe_wait() < RTO_MAX;
+            most = if alive { ORPHAN_RETRIES } else { 0 };
+            if !alive && u32::from(self.loss.backoff) >= most {
+                return true;
+            }
+        }
+        u32::from(self.loss.probes) >= most
+    }
+    /// `tcp_probe0_when`: the timeout, `icsk_rto` but no less than
+    /// `TCP_RTO_MIN`, doubled for each back-off, up to `TCP_RTO_MAX`.
+    fn probe_wait(&self) -> u64 {
+        let base = self.loss.rto.max(RTO_MIN);
+        let doublings = u32::from(self.loss.backoff).min((RTO_MAX / RTO_MIN).ilog2() + 1);
+        (base << doublings).min(RTO_MAX)
+    }
+    /// `tcp_send_probe0` after a probe that did not leave data in flight:
+    /// one more probe and back-off, and the next one's timer, which
+    /// `TCP_USER_TIMEOUT` cuts short (`tcp_clamp_probe0_to_user_timeout`,
+    /// at least `TCP_TIMEOUT_MIN` as Linux master has it once the time has
+    /// passed).
+    pub(super) fn probed(&mut self, now: u64) {
+        self.loss.probes = self.loss.probes.saturating_add(1);
+        if u32::from(self.loss.backoff) < RETRIES {
+            self.loss.backoff += 1;
+        }
+        let mut wait = self.probe_wait();
+        if let (true, Some(stamp)) = (self.user_timeout > 0, self.loss.probes_stamp) {
+            let elapsed = (now / MS).saturating_sub(stamp);
+            let left = u64::from(self.user_timeout).saturating_sub(elapsed);
+            wait = wait.min((left * MS).max(TIMEOUT_MIN));
+        }
+        self.timer = Some((Timer::Window, now + wait));
+    }
+    /// `tcp_send_probe0` after a probe that left data in flight, or where
+    /// none waits: no more probes, and no back-off.
+    pub(super) fn probes_done(&mut self) {
+        self.unprobed();
+        self.loss.backoff = 0;
     }
     /// `tcp_rack_reo_timeout`: whether what was lost is to be sent again.
     pub(super) fn reorder_timeout(&mut self) -> bool {

@@ -6062,6 +6062,88 @@ static int futex_pi_other_process_case(void) {
     return 0;
 }
 
+/* Holds `own`, then waits up to 10 s for `next` and lets both go. */
+struct pi_link {
+    unsigned *own, *next;
+    unsigned tid;
+    volatile int holding;
+    long waited;
+};
+static void *pi_link_main(void *argument) {
+    struct pi_link *t = argument;
+    t->tid = pi_tid();
+    if (pi_futex(t->own, 6 | 128, NULL)) {
+        __atomic_store_n(&t->holding, -1, __ATOMIC_SEQ_CST);
+        return NULL;
+    }
+    __atomic_store_n(&t->holding, 1, __ATOMIC_SEQ_CST);
+    struct timespec limit = pi_after(CLOCK_REALTIME, 10000);
+    t->waited = pi_futex(t->next, 6 | 128, &limit);
+    if (t->waited == 0) pi_futex(t->next, 7 | 128, NULL);
+    pi_futex(t->own, 7 | 128, NULL);
+    return NULL;
+}
+static int pi_link_start(pthread_t *thread, struct pi_link *t) {
+    if (pthread_create(thread, NULL, pi_link_main, t)) return 0;
+    while (!__atomic_load_n(&t->holding, __ATOMIC_SEQ_CST)) usleep(1000);
+    return t->holding == 1 && pi_until_waiting(t->next);
+}
+
+/* futex-pi-deadlock: a lock whose wait would close a cycle of owners that
+   wait for each other is EDEADLK, as Linux's chain walk finds it, with
+   FUTEX_WAITERS set all the same; a trylock does not look (EAGAIN), and
+   a thread outside the cycle waits. An owner that marks its word
+   FUTEX_OWNER_DIED with no ID while others wait has its own lock at once,
+   the word left; its trylock is EAGAIN and puts its ID back. */
+static int futex_pi_deadlock_case(void) {
+    unsigned *w = mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (w == MAP_FAILED) return 90;
+    unsigned self = pi_tid();
+    pthread_t a_thread, b_thread, c_thread, d_thread;
+
+    /* Two: A holds w[0] and waits for w[1], the caller's. */
+    if (pi_futex(&w[1], 6 | 128, NULL)) return 91;
+    struct pi_link a = {.own = &w[0], .next = &w[1]};
+    if (!pi_link_start(&a_thread, &a)) return 92;
+    pi_try("two, trylock", &w[0], 8 | 128, NULL, self, a.tid);
+    pi_try("two, lock", &w[0], 6 | 128, NULL, self, a.tid);
+    pi_try("two, unlock awaited", &w[1], 7 | 128, NULL, self, a.tid);
+    pthread_join(a_thread, NULL);
+    printf("two, A waited=%ld\n", a.waited);
+
+    /* Three: B holds w[3] and waits for w[4], the caller's; A holds w[2]
+       and waits for w[3]. C, outside the cycle, waits for w[2]. */
+    memset(w, 0, 64);
+    if (pi_futex(&w[4], 6 | 128, NULL)) return 93;
+    struct pi_link b = {.own = &w[3], .next = &w[4]}, a3 = {.own = &w[2], .next = &w[3]};
+    if (!pi_link_start(&b_thread, &b) || !pi_link_start(&a_thread, &a3)) return 94;
+    pi_try("three, lock", &w[2], 6 | 128, NULL, self, a3.tid);
+    struct pi_thread c = {0};
+    pi_order = 0;
+    if (!pi_start(&c_thread, &c, &w[2])) return 95;
+    usleep(200000);
+    pi_try("three, unlock awaited", &w[4], 7 | 128, NULL, self, b.tid);
+    pthread_join(b_thread, NULL);
+    pthread_join(a_thread, NULL);
+    pthread_join(c_thread, NULL);
+    printf("three, B waited=%ld A waited=%ld C locked=%ld unlocked=%ld\n", b.waited, a3.waited, c.locked,
+           c.unlocked);
+
+    /* The owner's own lock, once others wait and the word has no ID. */
+    memset(w, 0, 64);
+    if (pi_futex(&w[5], 6 | 128, NULL)) return 96;
+    struct pi_thread d = {0};
+    if (!pi_start(&d_thread, &d, &w[5]) || !pi_until_waiting(&w[5])) return 97;
+    __atomic_store_n(&w[5], PI_DIED | PI_WAITERS, __ATOMIC_SEQ_CST);
+    pi_try("own, marked died", &w[5], 6 | 128, NULL, self, d.tid);
+    pi_try("own, marked died, trylock", &w[5], 8 | 128, NULL, self, d.tid);
+    __atomic_store_n(&w[5], self | PI_WAITERS, __ATOMIC_SEQ_CST);
+    pi_try("own, unlock", &w[5], 7 | 128, NULL, self, d.tid);
+    pthread_join(d_thread, NULL);
+    printf("own, D locked=%ld own-id=%d unlocked=%ld\n", d.locked, (d.seen & PI_ID) == d.tid, d.unlocked);
+    return 0;
+}
+
 /* futex-pi-exec: a process that runs execve holding a lock another waits
    for hands it over, as one that ends does. The new program waits on
    descriptor 100 until the lock is taken, so that only the exec can have
@@ -56074,6 +56156,32 @@ int main(int argc, char **argv) {
         printf("child=%d\n", WIFEXITED(status) ? WEXITSTATUS(status) : -1);
         return 0;
     }
+    if (!strcmp(mode, "netstat") || !strcmp(mode, "netstat-latest")) {
+        /* /proc/net/netstat of a new network namespace, where nothing has
+           counted yet: TcpExt and IpExt, the same on Linux 7.0 and master,
+           or with "-latest" MPTcpExt, of which master has ten more items. */
+        int latest = !strcmp(mode, "netstat-latest");
+        fflush(stdout);
+        pid_t maker = child();
+        if (maker == 0) {
+            printf("unshare=%ld\n", netns_result(syscall(SYS_unshare, CLONE_NEWNET)));
+            static char text[65536];
+            FILE *f = fopen("/proc/net/netstat", "r");
+            size_t got = f ? fread(text, 1, sizeof text - 1, f) : 0;
+            if (f) fclose(f);
+            text[got] = 0;
+            printf("read=%d\n", got > 0);
+            for (char *line = strtok(text, "\n"); line; line = strtok(NULL, "\n")) {
+                if (!strncmp(line, "MPTcpExt:", 9) == latest) printf("%s\n", line);
+            }
+            fflush(stdout);
+            _exit(0);
+        }
+        int status = 0;
+        waitpid(maker, &status, 0);
+        printf("child=%d\n", WIFEXITED(status) ? WEXITSTATUS(status) : -1);
+        return 0;
+    }
     if (!strcmp(mode, "snmp")) {
         /* /proc/net/snmp and snmp6 of a new network namespace, as Linux v7.0
            prints them: its UDP datagrams sent, read (not peeked), sent to no
@@ -57398,6 +57506,7 @@ int main(int argc, char **argv) {
     if (!strcmp(mode, "futex-pi")) return futex_pi_case();
     if (!strcmp(mode, "futex-pi-other-process")) return futex_pi_other_process_case();
     if (!strcmp(mode, "futex-pi-exec")) return futex_pi_exec_case(self);
+    if (!strcmp(mode, "futex-pi-deadlock")) return futex_pi_deadlock_case();
     if (!strcmp(mode, "futex-pi-exec-done")) {
         char byte;
         return read(100, &byte, 1) == 1 ? 0 : 5;

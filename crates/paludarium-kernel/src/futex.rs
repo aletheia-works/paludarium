@@ -578,6 +578,39 @@ pub(crate) enum PiLocked {
     Wait(Arc<Waiter>),
 }
 
+/// How many owners blocked in turn on another priority-inheritance lock a
+/// lock's waiter follows before it gives up with `EDEADLK`: Linux's
+/// `max_lock_depth`, at its default.
+const MAX_LOCK_DEPTH: usize = 1024;
+
+/// Whether task `caller` waiting for `lock`, which another owns, would wait
+/// for itself, as Linux refuses it with `EDEADLK`: when following the owner
+/// to the lock it waits for, then that lock's owner, and so on, comes back
+/// to `lock` or to a lock `caller` owns. Following more than
+/// [`MAX_LOCK_DEPTH`] owners that wait counts as a cycle too.
+fn closes_cycle(queues: &BTreeMap<Key, Vec<Arc<Waiter>>>, lock: &Arc<PiLock>, caller: u32) -> bool {
+    let mut owner = lock.owner.load(Ordering::SeqCst);
+    // The lock each task waits for, if it waits for one.
+    let awaited: BTreeMap<u32, &Arc<PiLock>> = queues
+        .values()
+        .flatten()
+        .filter(|waiter| waiter.state.load(Ordering::SeqCst) == 0)
+        .filter_map(|waiter| waiter.pi.as_ref().map(|pi| (pi.task, &pi.lock)))
+        .collect();
+    let mut followed = 0;
+    while let Some(&next) = awaited.get(&owner) {
+        followed += 1;
+        if followed > MAX_LOCK_DEPTH {
+            return true;
+        }
+        owner = next.owner.load(Ordering::SeqCst);
+        if Arc::ptr_eq(next, lock) || owner == caller {
+            return true;
+        }
+    }
+    false
+}
+
 /// How a compare-exchange of a futex word went.
 enum Exchange {
     Done,
@@ -637,7 +670,10 @@ impl Futexes {
     /// A word that changes between the steps makes it start again. A
     /// caller to wait comes in the queue after those of its rank or above
     /// ([`PiCaller::rank`]); with `trylock` it does not wait: `EAGAIN`
-    /// (`EWOULDBLOCK`), with the word as the above left it.
+    /// (`EWOULDBLOCK`), with the word as the above left it. Else a caller
+    /// that would wait for itself, through owners that wait in turn, or
+    /// past [`MAX_LOCK_DEPTH`] of them, is `EDEADLK`, with the word as the
+    /// above left it ([`closes_cycle`]).
     pub fn lock_pi(
         &self,
         mem: &AddressSpace,
@@ -708,8 +744,31 @@ impl Futexes {
                     owner: AtomicU32::new(owner),
                 })
             };
+            // Only a word marked `FUTEX_OWNER_DIED` without an ID lets the
+            // lock's owner come here. Linux finds it owns the lock once its
+            // wait is refused: a lock returns at once, the word as it was,
+            // and a trylock puts the owner's ID back in the word.
+            let own = lock.owner.load(Ordering::SeqCst) == caller.task;
             if trylock {
+                if own {
+                    let back = caller.number | FUTEX_WAITERS | value & FUTEX_OWNER_DIED;
+                    match exchange(mem, addr, value, back) {
+                        Exchange::Done => {}
+                        Exchange::Changed(_) => continue,
+                        Exchange::Fault => {
+                            drop(queues);
+                            writable(mem, addr)?;
+                            continue;
+                        }
+                    }
+                }
                 return Err(Errno::EAGAIN);
+            }
+            if own {
+                return Ok(PiLocked::Taken);
+            }
+            if closes_cycle(&queues, &lock, caller.task) {
+                return Err(EDEADLK);
             }
             let waiter = Arc::new(Waiter {
                 token: Arc::new(WaitToken::default()),

@@ -735,6 +735,42 @@ static long drained(int fd) {
  * EPIPE before any copy. SO_SNDBUF 4096 makes the parts 4032 bytes. A
  * datagram is whole or not at all. A read that faults in the second part
  * takes the first. */
+/* An AF_UNIX stream's send of a buffer with a page that cannot be read:
+ * the whole parts before the one the page is in go (36544 bytes each),
+ * none when the first part has it (EFAULT). By send, sendmsg and write,
+ * with a send buffer as large as the system lets. */
+static int case_stream_parts(void) {
+    size_t total = 1 << 20;
+    char *m = mmap(NULL, total, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (m == MAP_FAILED) return 110;
+    memset(m, 'x', total);
+    static const size_t holes[] = {12288, 40960, 98304, 139264, 299008};
+    for (int h = 0; h < 5; h++) {
+        size_t hole = holes[h], len = hole + 8192;
+        if (mprotect(m, total, PROT_READ | PROT_WRITE)) return 111;
+        if (mprotect(m + hole, 4096, PROT_NONE)) return 112;
+        printf("hole=%zu", hole);
+        for (int how = 0; how < 3; how++) {
+            int u[2], big = 4 << 20;
+            if (socketpair(AF_UNIX, SOCK_STREAM, 0, u)) return 113;
+            setsockopt(u[0], SOL_SOCKET, SO_SNDBUF, &big, sizeof big);
+            setsockopt(u[1], SOL_SOCKET, SO_RCVBUF, &big, sizeof big);
+            fcntl(u[0], F_SETFL, O_NONBLOCK);
+            struct iovec v = {m, len};
+            struct msghdr msg = {.msg_iov = &v, .msg_iovlen = 1};
+            long sent = how == 0   ? result(send(u[0], m, len, MSG_DONTWAIT))
+                        : how == 1 ? result(sendmsg(u[0], &msg, MSG_DONTWAIT))
+                                   : result(write(u[0], m, len));
+            printf(" %s=%ld", how == 0 ? "send" : how == 1 ? "sendmsg" : "write", sent);
+            close(u[0]);
+            close(u[1]);
+        }
+        printf("\n");
+    }
+    munmap(m, total);
+    return 0;
+}
+
 static int case_socket_send(void) {
     long page = sysconf(_SC_PAGESIZE);
     char *map = mmap(NULL, 3 * page, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
@@ -1723,6 +1759,7 @@ int main(int argc, char **argv) {
     if (!strcmp(mode, "copy-out-socket-read")) return case_socket_read();
     if (!strcmp(mode, "copy-out-datagram-size")) return in_own_network(case_datagram_size);
     if (!strcmp(mode, "copy-out-socket-send")) return case_socket_send();
+    if (!strcmp(mode, "copy-out-stream-parts")) return case_stream_parts();
     if (!strcmp(mode, "copy-out-socketpair")) return case_socketpair();
     if (!strcmp(mode, "copy-out-structs")) return case_structs();
     if (!strcmp(mode, "copy-out-file-read")) return case_file_read();

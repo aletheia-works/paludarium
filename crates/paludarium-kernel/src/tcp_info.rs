@@ -62,6 +62,8 @@ pub(crate) struct TcpInfo {
     /// `tcpi_ca_state`.
     pub(crate) recovery: u8,
     pub(crate) retransmits: u8,
+    /// `tcpi_probes`: the probes out while data waits (`icsk_probes_out`).
+    pub(crate) probes: u8,
     pub(crate) backoff: u8,
     pub(crate) options: u8,
     /// `tcpi_snd_wscale` and `tcpi_rcv_wscale`.
@@ -153,6 +155,7 @@ impl TcpInfo {
             state,
             recovery: 0,
             retransmits: 0,
+            probes: 0,
             backoff: 0,
             options: 0,
             wscale: (0, 0),
@@ -280,6 +283,7 @@ impl TcpInfo {
             state,
             recovery: counts.state,
             retransmits: counts.retransmits,
+            probes: counts.probes,
             backoff: counts.backoff,
             options: OPTIONS,
             wscale: (wscale(RMEM_MAX), carried.rcv_wscale),
@@ -340,6 +344,7 @@ impl TcpInfo {
             state,
             recovery: 0,
             retransmits: 0,
+            probes: 0,
             backoff: 0,
             options: 0,
             wscale: (0, 0),
@@ -396,6 +401,7 @@ impl TcpInfo {
         out[0] = self.state;
         out[1] = self.recovery;
         out[2] = self.retransmits;
+        out[3] = self.probes;
         out[4] = self.backoff;
         out[5] = self.options;
         out[6] = self.wscale.0 & 0xf | self.wscale.1 << 4;

@@ -28433,6 +28433,130 @@ static const void *vdm_symbol(const char *wanted) {
     return NULL;
 }
 
+/* vdso-robust-unlock: the robust futex unlock functions of Linux master's
+   vDSO (since 7.2), each called as (word, tid, pending): the word swapped
+   from the TID to 0, and only then the pending operation cleared, 8 bytes or
+   4; what the word was comes back. */
+typedef unsigned (*vru_unlock)(unsigned *, unsigned, void *);
+/* A robust list head (next, futex_offset, list_op_pending), an entry whose
+   word is 8 bytes in, and a 4-byte list's pending operation. */
+struct vru_area {
+    uint64_t head[3];
+    uint64_t entry[2];
+    uint64_t pending32;
+};
+/* The child that a tracer steps: it calls `fn` on its entry's word, held
+   by it, with its own list's pending operation (or the 4-byte one). With
+   `move`, the vDSO first moves to `move` (its `length` bytes) and `fn`
+   with it. */
+static void vru_child(vru_unlock fn, struct vru_area *a, int list32, char *move, unsigned long length) {
+    unsigned tid = (unsigned)syscall(SYS_gettid);
+    a->head[0] = (uint64_t)(uintptr_t)a->head;
+    a->head[1] = 8;
+    a->head[2] = (uint64_t)(uintptr_t)a->entry;
+    a->entry[0] = (uint64_t)(uintptr_t)a->head;
+    *(unsigned *)&a->entry[1] = tid;
+    a->pending32 = UINT64_MAX;
+    if (syscall(SYS_set_robust_list, a->head, 24L)) _exit(90);
+    if (move) {
+        char *from = (char *)getauxval(AT_SYSINFO_EHDR);
+        if (mremap(from, length, length, MREMAP_MAYMOVE | MREMAP_FIXED, move) != move) _exit(91);
+        fn = (vru_unlock)(uintptr_t)((char *)(uintptr_t)fn - from + move);
+    }
+    if (ptrace(PTRACE_TRACEME, 0, 0, 0)) _exit(92);
+    raise(SIGSTOP);
+    fn((unsigned *)&a->entry[1], tid, list32 ? (void *)&a->pending32 : (void *)&a->head[2]);
+    _exit(0);
+}
+/* A child stepped one instruction at a time until its swap made the word
+   0: the pending operation as that stop finds it, which the kernel cleared
+   for it before the stop (the trap stopped it inside the critical section);
+   then, for its own list, the word given its TID back, as if the memory had
+   been reused, and the child killed there: its list's walk marks the word
+   only if the pending operation still names it. */
+static void vru_step(const char *name, vru_unlock fn, struct vru_area *a, int list32, int move) {
+    unsigned long length = 0;
+    char *to = NULL;
+    if (move) {
+        FILE *maps = fopen("/proc/self/maps", "r");
+        char line[512];
+        unsigned long start = 0, end = 0;
+        while (maps && fgets(line, sizeof line, maps))
+            if (strstr(line, "[vdso]")) sscanf(line, "%lx-%lx", &start, &end);
+        if (maps) fclose(maps);
+        length = end - start;
+        to = mmap(NULL, length, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        if (!length || to == MAP_FAILED) {
+            printf("%s: no room\n", name);
+            return;
+        }
+    }
+    memset(a, 0, sizeof *a);
+    fflush(stdout);
+    pid_t kid = fork();
+    if (kid == 0) vru_child(fn, a, list32, to, length);
+    if (to) munmap(to, length);
+    int status = 0, steps = 0;
+    waitpid(kid, &status, 0);
+    volatile unsigned *word = (unsigned *)&a->entry[1];
+    volatile uint64_t *pending = list32 ? &a->pending32 : &a->head[2];
+    while (WIFSTOPPED(status) && steps++ < 100000 && *word) {
+        if (ptrace(PTRACE_SINGLESTEP, kid, 0, 0)) break;
+        waitpid(kid, &status, 0);
+    }
+    if (!WIFSTOPPED(status) || *word) {
+        printf("%s: not stopped after the swap status=%#x\n", name, status);
+        kill(kid, SIGKILL);
+        waitpid(kid, &status, 0);
+        return;
+    }
+    printf("%s: stop=%d pending=%#llx", name, WSTOPSIG(status), (unsigned long long)*pending);
+    if (!list32) {
+        *word = (unsigned)kid;
+        kill(kid, SIGKILL);
+        waitpid(kid, &status, 0);
+        printf(" killed-word=%s", *word == (unsigned)kid ? "tid" : *word & 0x40000000u ? "owner-died" : "other");
+    } else {
+        kill(kid, SIGKILL);
+        waitpid(kid, &status, 0);
+    }
+    printf(" signal=%d\n", WIFSIGNALED(status) ? WTERMSIG(status) : 0);
+}
+static int vdso_robust_unlock_case(void) {
+    vru_unlock fns[2] = {(vru_unlock)(uintptr_t)vdm_symbol("__vdso_futex_robust_list64_try_unlock"),
+                         (vru_unlock)(uintptr_t)vdm_symbol("__vdso_futex_robust_list32_try_unlock")};
+    printf("LINUX_2.6 list64=%d list32=%d bare=%d\n", fns[0] != NULL, fns[1] != NULL,
+           vdm_symbol("futex_robust_list64_try_unlock") != NULL);
+    if (!fns[0] || !fns[1]) return 0;
+    unsigned tid = (unsigned)syscall(SYS_gettid);
+    for (int list32 = 0; list32 < 2; list32++) {
+        const char *name = list32 ? "list32" : "list64";
+        unsigned word = tid;
+        uint64_t pending = UINT64_MAX;
+        unsigned r = fns[list32](&word, tid, &pending);
+        printf("%s held: returned-tid=%d word=%u pending=%#llx\n", name, r == tid, word,
+               (unsigned long long)pending);
+        word = tid | 0x80000000u;
+        pending = UINT64_MAX;
+        r = fns[list32](&word, tid, &pending);
+        printf("%s waiters: returned-word=%d word-kept=%d pending=%#llx\n", name, r == word,
+               word == (tid | 0x80000000u), (unsigned long long)pending);
+        word = tid + 1;
+        pending = UINT64_MAX;
+        r = fns[list32](&word, tid, &pending);
+        printf("%s another's: returned-word=%d word-kept=%d pending=%#llx\n", name, r == tid + 1,
+               word == tid + 1, (unsigned long long)pending);
+    }
+    struct vru_area *a = mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
+    if (a == MAP_FAILED) return 90;
+    vru_step("step-list64", fns[0], a, 0, 0);
+    vru_step("step-list32", fns[1], a, 1, 0);
+    vru_step("step-list64-moved", fns[0], a, 0, 1);
+    munmap(a, 4096);
+    fflush(stdout);
+    return 0;
+}
+
 static sigjmp_buf vdm_jump;
 static volatile int vdm_signal, vdm_code, vdm_at_target;
 static volatile unsigned long vdm_target;
@@ -56813,6 +56937,7 @@ int main(int argc, char **argv) {
     if (!strcmp(mode, "stack-vma-exec")) return stack_vma_exec();
     if (!strcmp(mode, "robust-list")) return robust_list_cases(self);
     if (!strcmp(mode, "futex-robust-unlock")) return futex_robust_unlock_case();
+    if (!strcmp(mode, "vdso-robust-unlock")) return vdso_robust_unlock_case();
     if (!strcmp(mode, "fifo")) return fifo_cases();
     if (!strcmp(mode, "proc-own-files")) return proc_own_files_cases(argc, argv);
     if (!strcmp(mode, "proc-other-files")) return proc_other_files_cases(self);

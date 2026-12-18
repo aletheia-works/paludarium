@@ -1607,6 +1607,10 @@ mod linux {
         processes_uts_sysctl => ("uts-sysctl", "process", root),
         processes_uts_sysctl_poll => ("uts-sysctl-poll", "process", root),
         processes_vdso_mappings => ("vdso-mappings", "process"),
+        // Linux master's vDSO has the robust futex unlock functions, and its
+        // kernel clears the pending operation of one a trap stopped after
+        // its swap; 7.0 has neither.
+        processes_vdso_robust_unlock => ("vdso-robust-unlock", "process", latest),
         processes_vector_flags => ("vector-flags", "process"),
         processes_vma_merges => ("vma-merges", "process"),
         processes_vma_names => ("vma-names", "process"),

@@ -27024,3 +27024,78 @@ mod transmit_stamps {
         assert_eq!(send(&mut f, b, NAME, &cmsg(37, SOFTWARE)) as i64, -22);
     }
 }
+
+/// Linux master's `futex_fixup_robust_unlock` (7010c39d8f): a thread that
+/// an interrupt stopped inside a robust unlock function's critical section
+/// of the vDSO, after its swap worked (ZF), has the pending operation at
+/// `rdx` cleared before it takes a signal: 8 bytes, or 4 for the 32-bit
+/// list's function. Not without a signal to take, not after a failed swap,
+/// not at the `ret` that ends the section, and not after a system call. A
+/// pending operation that cannot be written and is the thread's own robust
+/// list's lets go of the list. Linux 7.0 has no such functions.
+#[test]
+fn a_signal_clears_the_pending_op_of_an_interrupted_robust_unlock() {
+    use paludarium_cpu::flag;
+    let [(start64, end64, false), (start32, _, true)] =
+        paludarium_loader::vdso::ROBUST_UNLOCK_SECTIONS
+    else {
+        panic!("the sections changed");
+    };
+    let vdso = 0x7000_0000;
+    let pending = DATA + 0x100;
+    let run = |at: u64, zf: bool, signal: bool, call: bool| {
+        let mut f = fixture();
+        f.mem.set_vdso(vdso);
+        f.mem.write_u64(GuestAddr(pending), u64::MAX).unwrap();
+        let rip = GuestAddr(vdso + at);
+        f.thread.cpu.rip = rip;
+        f.thread.cpu.gpr[reg::RDX] = pending;
+        // SIGWINCH, which is ignored, so the thread goes on.
+        if signal {
+            f.kernel.queue_signal(&mut f.thread, 28).unwrap();
+        }
+        let reason = if call {
+            f.thread.cpu.gpr[reg::RAX] = 39; // getpid
+            ExitReason::Syscall { rip }
+        } else {
+            ExitReason::BudgetExhausted { rip }
+        };
+        f.thread.cpu.rflags = if zf { flag::ZF } else { 0 };
+        assert_eq!(f.kernel.handle(&mut f.thread, &f.mem, reason), Next::Resume);
+        f.mem.read_u64(GuestAddr(pending)).unwrap()
+    };
+    assert_eq!(run(start64, true, true, false), 0);
+    assert_eq!(run(start64 + 2, true, true, false), 0);
+    assert_eq!(run(start32, true, true, false), 0xffff_ffff_0000_0000);
+    assert_eq!(run(start64, true, false, false), u64::MAX);
+    assert_eq!(run(start64, false, true, false), u64::MAX);
+    assert_eq!(run(end64, true, true, false), u64::MAX);
+    assert_eq!(run(start64, true, true, true), u64::MAX);
+    // Nor anywhere once the space has no vDSO.
+    let mut f = fixture();
+    f.mem.write_u64(GuestAddr(pending), u64::MAX).unwrap();
+    f.thread.cpu.rip = GuestAddr(vdso + start64);
+    f.thread.cpu.gpr[reg::RDX] = pending;
+    f.thread.cpu.rflags = flag::ZF;
+    f.kernel.queue_signal(&mut f.thread, 28).unwrap();
+    let reason = ExitReason::BudgetExhausted {
+        rip: f.thread.cpu.rip,
+    };
+    assert_eq!(f.kernel.handle(&mut f.thread, &f.mem, reason), Next::Resume);
+    assert_eq!(f.mem.read_u64(GuestAddr(pending)).unwrap(), u64::MAX);
+    // The thread's own list's pending operation, unwritable: the list goes.
+    let mut f = fixture();
+    f.mem.set_vdso(vdso);
+    let head = 0x50_0000;
+    assert_eq!(f.ret(273, &[head, 24]), 0); // set_robust_list
+    f.thread.cpu.rip = GuestAddr(vdso + start64);
+    f.thread.cpu.gpr[reg::RDX] = head + 16;
+    f.thread.cpu.rflags = flag::ZF;
+    f.kernel.queue_signal(&mut f.thread, 28).unwrap();
+    let reason = ExitReason::BudgetExhausted {
+        rip: f.thread.cpu.rip,
+    };
+    assert_eq!(f.kernel.handle(&mut f.thread, &f.mem, reason), Next::Resume);
+    assert_eq!(f.ret(274, &[0, DATA, DATA + 8]), 0); // get_robust_list
+    assert_eq!(f.mem.read_u64(GuestAddr(DATA)).unwrap(), 0);
+}

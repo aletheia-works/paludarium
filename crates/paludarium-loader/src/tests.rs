@@ -847,3 +847,70 @@ fn the_stack_mapping_takes_the_strings_and_128_kib() {
     };
     assert_eq!(stack(&lowest), 3);
 }
+
+/// The robust futex unlock functions of Linux master's vDSO (since
+/// a2274cc009; 7.0 has none): their code swaps the word, then, at the
+/// critical section's start, jumps past the clearing of the pending
+/// operation unless the swap worked; the section ends at the `ret`.
+#[test]
+fn the_vdso_has_the_robust_unlock_functions_of_linux_master() {
+    let image = vdso::image();
+    let has = |name: &[u8]| image.windows(name.len()).any(|w| w == name);
+    assert!(has(b"\0__vdso_futex_robust_list64_try_unlock\0"));
+    assert!(has(b"\0__vdso_futex_robust_list32_try_unlock\0"));
+    // No name without the prefix, as Linux's linker script gives none.
+    assert!(!has(b"\0futex_robust_list64_try_unlock\0"));
+    let swap = [0x89, 0xf0, 0x31, 0xc9, 0xf0, 0x0f, 0xb1, 0x0f];
+    let code =
+        |from: u64, to: u64| &image[usize::try_from(from).unwrap()..usize::try_from(to).unwrap()];
+    for (start, end, list32) in vdso::ROBUST_UNLOCK_SECTIONS {
+        assert_eq!(code(start - 8, start), swap);
+        let clear: &[u8] = if list32 {
+            &[0x75, 0x02, 0x89, 0x0a, 0xc3]
+        } else {
+            &[0x75, 0x03, 0x48, 0x89, 0x0a, 0xc3]
+        };
+        assert_eq!(code(start, end + 1), clear);
+    }
+}
+
+/// Where the vDSO is, as Linux's `mm->context.vdso`: set as it is mapped,
+/// kept by a fork, moved by a whole `mremap` of it, and left as it was by
+/// one that would split it (`EINVAL`) or grow it (`EFAULT`) and by an
+/// `munmap`.
+#[test]
+fn the_space_keeps_where_its_vdso_is() {
+    use paludarium_mmu::Remap;
+    let fs = files(&[
+        ("/prog", asks_for(elf::ET_EXEC, 0x401000, b"/ld\0")),
+        ("/ld", linker()),
+    ]);
+    let mut mem = AddressSpace::new();
+    let image = load_with(&fs, b"/prog", &start(&[], &[]), &mut mem, &mut |name| {
+        Ok((name.to_vec(), None))
+    })
+    .unwrap();
+    assert_eq!(mem.vdso(), Some(image.vdso));
+    assert_eq!(mem.fork().unwrap().vdso(), Some(image.vdso));
+    let to = 0x6000_0000;
+    let remap = |mem: &AddressSpace, old: u64, new: u64| {
+        mem.remap_shared(
+            GuestAddr(image.vdso),
+            old * PAGE_SIZE,
+            new * PAGE_SIZE,
+            Remap {
+                may_move: true,
+                fixed: true,
+                new_addr: GuestAddr(to),
+                ..Remap::default()
+            },
+        )
+    };
+    assert_eq!(remap(&mem, 1, 1), Err(Errno::EINVAL));
+    assert_eq!(remap(&mem, 3, 4), Err(Errno::EFAULT));
+    assert_eq!(mem.vdso(), Some(image.vdso));
+    assert_eq!(remap(&mem, 3, 3), Ok(GuestAddr(to)));
+    assert_eq!(mem.vdso(), Some(to));
+    mem.unmap(GuestAddr(to), 3 * PAGE_SIZE).unwrap();
+    assert_eq!(mem.vdso(), Some(to));
+}

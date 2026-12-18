@@ -526,7 +526,12 @@ master の動作を確かめており、本物のカーネルとは比べてい�
   消してから起こします。こうすると、ロックを外した直後に持ち主が終わっても、印を付ける
   ものは残りません。`FUTEX_ROBUST_LIST32` を付けると保留中の操作は 4 バイトです。ほかの
   コマンドに付けると `ENOSYS` です。書けないワードと保留中の操作は `EFAULT` で、それが
-  呼び出し元のリストの先頭のものなら、Linux と同じくリストを手放します。
+  呼び出し元のリストの先頭のものなら、Linux と同じくリストを手放します。待つ者がいないときは、
+  vDSO の unlock 関数が呼び出しなしで同じことをします（下の vDSO を見てください）。その中で
+  入れ替えが成功した後に、割り込みか例外（ptrace のシングルステップなど）で止まったスレッドは、
+  master の `futex_fixup_robust_unlock` と同じく、シグナルを受け取る前か終わる前に保留中の
+  操作を消してもらえます。そのため、終わるときのリストの走査が、そのころには別のものに
+  なっているかもしれないワードに印を付けることはありません。
 
 - `futex`・`epoll`・`eventfd` は paludarium の中で実装していて、ホストの同じ機能には
   頼りません。そのため、macOS・Windows・WebAssembly でも同じように動きます。
@@ -4539,7 +4544,13 @@ master の動作を確かめており、本物のカーネルとは比べてい�
   C ライブラリーは、その動的シンボルからバージョン `LINUX_2.6` の関数
   `__vdso_clock_gettime`、`__vdso_gettimeofday`、`__vdso_time`、`__vdso_getcpu`、
   `__vdso_clock_getres` と、接頭辞のない弱い別名を見つけます。どの関数もそのシステム
-  コールを呼びます。`[vvar]` も `[vvar_vclock]` も書き込めるようにはできません
+  コールを呼びます。同じように、Linux master の `__vdso_futex_robust_list64_try_unlock` と
+  `__vdso_futex_robust_list32_try_unlock`（別名なし）も見つかります。これらは futex のワード、
+  呼び出し元の TID、robust list の保留中の操作を受け取り、ワードを TID から 0 に入れ替え、
+  それが成功したときだけ保留中の操作（8 バイトか 4 バイト）を消し、ワードの元の値を返します。
+  アドレス空間は、Linux の `mm->context.vdso` と同じく `[vdso]` の場所を覚えています。`fork`
+  では引き継がれ、`[vdso]` の `mremap` では移り、`munmap` ではそのまま残ります。
+  `[vvar]` も `[vvar_vclock]` も書き込めるようにはできません
   （`EACCES`）。`[vvar]` はページを持ち（`VM_MIXEDMAP`）、0 として読め、`mlock` がページを用意します。
   外からの `process_vm_readv`、`PTRACE_PEEKDATA`、`/proc/<pid>/mem` が届くのは、プロセスが
   触ったページだけです（ほかは `EFAULT`、後の二つは `EIO`）。`[vvar_vclock]` は

@@ -917,7 +917,9 @@ impl NativeFs {
 }
 impl NativeFs {
     /// The lock of the file at `p` if it has a [`Hidden`] name, for the
-    /// removal of that name ([`Hidden::linkable`]); none otherwise.
+    /// removal of that name ([`Hidden::linkable`]); none otherwise. The
+    /// file is looked up before its lock is taken, so a rename by another
+    /// thread in between can leave the caller holding another file's lock.
     #[cfg(target_os = "macos")]
     fn name_lock(&self, p: &[u8]) -> Option<Arc<Mutex<bool>>> {
         if HIDDEN_COUNT.load(std::sync::atomic::Ordering::Acquire) == 0 {

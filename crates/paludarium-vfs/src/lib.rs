@@ -344,6 +344,9 @@ struct Node {
     /// `FS_APPEND_FL`, `FS_NODUMP_FL` and `FS_NOATIME_FL`.
     attributes: u32,
     links: u64,
+    /// Linux's `I_LINKABLE`: a file `O_TMPFILE` made without `O_EXCL`,
+    /// until it is given a name.
+    linkable: bool,
     locks: BTreeMap<u64, u32>,
     mtime_ns: i128,
     clock: Arc<dyn Fn() -> Result<u64, Errno> + Send + Sync>,
@@ -531,6 +534,7 @@ impl Tree {
                 xattrs: Default::default(),
                 attributes: 0,
                 links,
+                linkable: false,
                 locks: BTreeMap::new(),
                 mtime_ns,
                 clock: self.clock.clone(),
@@ -721,6 +725,7 @@ impl MemFs {
             xattrs: Default::default(),
             attributes: 0,
             links: 2,
+            linkable: false,
             locks: BTreeMap::new(),
             mtime_ns: 0,
             clock: clock.clone(),

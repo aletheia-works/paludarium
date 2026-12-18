@@ -2441,6 +2441,85 @@ fn a_link_s_own_descriptor_shows_its_status_now() {
     assert_eq!(f.ret(94, &[DATA + 0x10, 1234, 1235]), 0);
     assert_eq!(fstat(&mut f).1, 1234);
 }
+/// `O_TMPFILE` makes a regular file with no name in a directory, which
+/// `linkat` names through `AT_EMPTY_PATH` or its link in `/proc/self/fd`,
+/// unless it was made with `O_EXCL`; the flags must ask to write, with no
+/// `O_CREAT`.
+#[test]
+fn o_tmpfile_makes_a_file_with_no_name_that_linkat_names() {
+    const O_TMPFILE: u64 = 0o20200000;
+    const AT_EMPTY_PATH: u64 = 0x1000;
+    const AT_FDCWD: u64 = (-100i64) as u64;
+    let mut f = fixture();
+    f.mem.write(GuestAddr(DATA), b"/\0").unwrap();
+    f.mem.write(GuestAddr(DATA + 0x10), b"/named\0").unwrap();
+    f.mem.write(GuestAddr(DATA + 0x20), b"\0").unwrap();
+    f.mem.write(GuestAddr(DATA + 0x30), b"/excl\0").unwrap();
+    f.mem.write(GuestAddr(DATA + 0x40), b"hello").unwrap();
+    assert_eq!(f.ret(2, &[DATA, O_TMPFILE, 0o600]), -22i64 as u64);
+    assert_eq!(
+        f.ret(2, &[DATA, O_TMPFILE | 2 | 0o100, 0o600]),
+        -22i64 as u64
+    );
+    assert_eq!(f.ret(2, &[DATA, 0o20000000 | 2, 0o600]), -22i64 as u64);
+    let stat = |f: &mut Fixture, fd: u64| {
+        assert_eq!(f.ret(5, &[fd, DATA + 0x400]), 0);
+        let mut st = [0u8; 144];
+        f.mem.read(GuestAddr(DATA + 0x400), &mut st).unwrap();
+        (
+            u64::from_le_bytes(st[16..24].try_into().unwrap()),
+            u32::from_le_bytes(st[24..28].try_into().unwrap()),
+            u64::from_le_bytes(st[48..56].try_into().unwrap()),
+        )
+    };
+    let fd = f.ret(2, &[DATA, O_TMPFILE | 2, 0o666]);
+    assert!((fd as i64) >= 0, "{}", fd as i64);
+    assert_eq!(stat(&mut f, fd), (0, 0o100644, 0));
+    assert_eq!(f.ret(1, &[fd, DATA + 0x40, 5]), 5);
+    assert_eq!(
+        f.ret(
+            265,
+            &[fd, DATA + 0x20, AT_FDCWD, DATA + 0x10, AT_EMPTY_PATH]
+        ),
+        0
+    );
+    assert_eq!(stat(&mut f, fd), (1, 0o100644, 5));
+    assert_eq!(
+        f.ret(
+            265,
+            &[fd, DATA + 0x20, AT_FDCWD, DATA + 0x10, AT_EMPTY_PATH]
+        ),
+        -17i64 as u64
+    );
+    // Named, then removed: no name to give again.
+    assert_eq!(f.ret(87, &[DATA + 0x10]), 0);
+    assert_eq!(
+        f.ret(
+            265,
+            &[fd, DATA + 0x20, AT_FDCWD, DATA + 0x10, AT_EMPTY_PATH]
+        ),
+        -2i64 as u64
+    );
+    let excl = f.ret(2, &[DATA, O_TMPFILE | 0o200 | 2, 0o600]);
+    assert_eq!(
+        f.ret(
+            265,
+            &[excl, DATA + 0x20, AT_FDCWD, DATA + 0x30, AT_EMPTY_PATH]
+        ),
+        -2i64 as u64
+    );
+    // A file not `O_TMPFILE`'s, removed, has no name to give either.
+    f.mem.write(GuestAddr(DATA + 0x50), b"/plain\0").unwrap();
+    let plain = f.ret(2, &[DATA + 0x50, 0o100 | 2, 0o600]);
+    assert_eq!(f.ret(87, &[DATA + 0x50]), 0);
+    assert_eq!(
+        f.ret(
+            265,
+            &[plain, DATA + 0x20, AT_FDCWD, DATA + 0x50, AT_EMPTY_PATH]
+        ),
+        -2i64 as u64
+    );
+}
 #[test]
 fn proc_fd_links_open_again_or_refuse() {
     let mut f = fixture();

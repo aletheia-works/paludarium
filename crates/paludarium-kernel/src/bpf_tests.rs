@@ -2105,9 +2105,11 @@ fn every_walk_to_a_missing_dotted_name_is_eperm() {
         );
     }
     assert_eq!(syscall(&mut k, &mut t, &m, CHMOD, [zero, 0, 0, 0, 0, 0]), 0);
+    // A buffer for `stat`, and no flags for `open`.
     let walk = |k: &mut Kernel, t: &mut Thread, call: u64, path: &str| {
         let p = put(0xb00, path);
-        syscall(k, t, &m, call, [p, buf, 0, 0, 0, 0])
+        let second = if call == OPEN { 0 } else { buf };
+        syscall(k, t, &m, call, [p, second, 0, 0, 0, 0])
     };
     let eperm = errno(Errno::EPERM);
     assert_eq!(walk(&mut k, &mut t, STAT, "/pins/a.b"), eperm);

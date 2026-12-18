@@ -3930,6 +3930,24 @@ impl HostFs for NamespacedFs {
         let (fs, at) = self.backing(&entries, &loc);
         fs.make_socket(&at, mode)
     }
+    fn tmpfile(&self, dir: &[u8], flags: u32, mode: u32) -> Result<Arc<dyn FileHandle>, Errno> {
+        if let Some(out) = self.quick(&[dir], || self.view.tmpfile(dir, flags, mode)) {
+            return out;
+        }
+        let entries = self.table.snapshot();
+        let loc = self.walk(&entries, dir, true, false, true)?;
+        let (fs, at) = self.backing(&entries, &loc);
+        fs.tmpfile(&at, flags, mode)
+    }
+    fn link_file(&self, file: &dyn FileHandle, new: &[u8]) -> Result<(), Errno> {
+        if let Some(out) = self.quick(&[new], || self.view.link_file(file, new)) {
+            return out;
+        }
+        let entries = self.table.snapshot();
+        let loc = self.walk(&entries, new, false, true, false)?;
+        let (fs, at) = self.backing(&entries, &loc);
+        fs.link_file(file, &at)
+    }
     fn make_fifo(&self, path: &[u8], mode: u32) -> Result<FileStat, Errno> {
         if let Some(out) = self.quick(&[path], || self.view.make_fifo(path, mode)) {
             return out;

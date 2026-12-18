@@ -299,6 +299,21 @@ pub trait HostFs: Send + Sync {
     fn make_fifo(&self, _path: &[u8], _mode: u32) -> Result<FileStat, Errno> {
         Err(Errno::EPERM)
     }
+    /// `O_TMPFILE`: a regular file with no name in the directory `dir`,
+    /// with the permission bits of `mode`, opened with `flags`. With no
+    /// `O_EXCL` (`0o200`) a name can be given to it later
+    /// ([`Self::link_file`]). A file system that makes none gives
+    /// `EOPNOTSUPP`, as Linux's without `tmpfile`.
+    fn tmpfile(&self, _dir: &[u8], _flags: u32, _mode: u32) -> Result<Arc<dyn FileHandle>, Errno> {
+        Err(Errno(95))
+    }
+    /// Gives the open `file`, which has no name, the name `new`, as `linkat`
+    /// gives one to a file `O_TMPFILE` made: `ENOENT` for a file that
+    /// cannot take one (one removed, or made with `O_EXCL`), `EXDEV` for a
+    /// file of another file system.
+    fn link_file(&self, _file: &dyn FileHandle, _new: &[u8]) -> Result<(), Errno> {
+        Err(Errno::ENOENT)
+    }
     /// As [`FileHandle::with_xattrs`], for `path`; with `follow` false a final
     /// symbolic link itself is meant.
     fn with_xattrs(

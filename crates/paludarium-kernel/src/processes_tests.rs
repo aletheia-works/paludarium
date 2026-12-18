@@ -6585,7 +6585,15 @@ mod shm {
                         &mut t,
                         &m,
                         number,
-                        [DATA + 0x900, DATA + 0x200, 0, 0, 0, 0]
+                        // No flags for `open`, a buffer for `stat`.
+                        [
+                            DATA + 0x900,
+                            if number == 2 { 0 } else { DATA + 0x200 },
+                            0,
+                            0,
+                            0,
+                            0
+                        ]
                     ),
                     Errno::ENOTDIR.to_syscall_return()
                 );

@@ -244,6 +244,67 @@ impl HostFs for MemFs {
         }
         Ok(())
     }
+    fn tmpfile(&self, dir: &[u8], flags: u32, mode: u32) -> Result<Arc<dyn FileHandle>, Errno> {
+        let mut t = lock(&self.tree);
+        let at = t.resolve(dir, true)?;
+        if !matches!(lock(&*t.node(at)?).kind, Kind::Dir(_)) {
+            return Err(Errno::ENOTDIR);
+        }
+        let contents = Contents::new(&t.usage);
+        let id = t.allocate(Kind::File(contents), 0o100000 | (mode & 0o7777))?;
+        // In no directory, so only its open files hold it.
+        let node = t.nodes.remove(&id).ok_or(Errno::ENOENT)?;
+        {
+            let mut n = lock(&node);
+            n.links = 0;
+            n.linkable = flags & 0o200 == 0;
+        }
+        let owner = t.owner;
+        t.owner += 1;
+        Ok(Arc::new(MemFile {
+            tree: Arc::clone(&self.tree),
+            node,
+            inode: id,
+            owner,
+            state: Mutex::new((0, flags)),
+        }))
+    }
+    fn link_file(&self, file: &dyn FileHandle, new: &[u8]) -> Result<(), Errno> {
+        let Some(file) = file.as_any().and_then(|any| any.downcast_ref::<MemFile>()) else {
+            return Err(Errno(18));
+        };
+        if !Arc::ptr_eq(&file.tree, &self.tree) {
+            return Err(Errno(18));
+        }
+        let mut t = lock(&self.tree);
+        {
+            let n = lock(&file.node);
+            if n.links == 0 && !n.linkable {
+                return Err(Errno::ENOENT);
+            }
+        }
+        let (p, name) = t.parent(new)?;
+        let parent = t.node(p)?;
+        let mut n = lock(&parent);
+        let Kind::Dir(children) = &mut n.kind else {
+            return Err(Errno::ENOTDIR);
+        };
+        if children.contains_key(&name) {
+            return Err(Errno::EEXIST);
+        }
+        let mut node = lock(&file.node);
+        // `shmem_link`: a file with no name yet keeps the inode it took.
+        if node.links > 0 {
+            t.usage.take_inode()?;
+        }
+        children.insert(name, file.inode);
+        node.links += 1;
+        node.linkable = false;
+        drop(node);
+        drop(n);
+        t.nodes.insert(file.inode, Arc::clone(&file.node));
+        Ok(())
+    }
     fn link(&self, old: &[u8], new: &[u8]) -> Result<(), Errno> {
         let t = lock(&self.tree);
         let id = t.resolve(old, false)?;

@@ -299,6 +299,16 @@ impl HostFs for MountedFs {
         let (_, fs, p) = self.route(&p)?;
         fs.make_socket(&p, m)
     }
+    fn tmpfile(&self, p: &[u8], f: u32, m: u32) -> Result<Arc<dyn FileHandle>, Errno> {
+        let p = self.resolve(p, true, false)?;
+        let (_, fs, p) = self.route(&p)?;
+        fs.tmpfile(&p, f, m)
+    }
+    fn link_file(&self, file: &dyn FileHandle, new: &[u8]) -> Result<(), Errno> {
+        let new = self.resolve(new, false, true)?;
+        let (_, fs, new) = self.route(&new)?;
+        fs.link_file(file, &new)
+    }
     fn make_fifo(&self, p: &[u8], m: u32) -> Result<FileStat, Errno> {
         let p = self.resolve(p, false, true)?;
         let (_, fs, p) = self.route(&p)?;

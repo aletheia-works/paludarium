@@ -2242,6 +2242,46 @@ impl HostFs for CoherentFs {
         }
         Ok(())
     }
+    /// The file's place is the directory's, under the name `#<inode>`
+    /// taken away, as Linux's `d_path` names a file `O_TMPFILE` made.
+    fn tmpfile(&self, dir: &[u8], flags: u32, mode: u32) -> Result<Arc<dyn FileHandle>, Errno> {
+        let inner = self.inner.tmpfile(dir, flags, mode)?;
+        let mut path = crate::files::resolved_in(&*self.inner, dir).unwrap_or_else(|| dir.to_vec());
+        if path.last() != Some(&b'/') {
+            path.push(b'/');
+        }
+        path.extend_from_slice(format!("#{}", inner.stat()?.inode).as_bytes());
+        let mut place = Place::opened_at(&self.inner, &path);
+        place.unresolved = None;
+        place.unlinked = true;
+        let file = CoherentFile {
+            inner,
+            caches: Arc::clone(&self.caches),
+            device: Device::Mount(
+                Arc::clone(&self.inner),
+                self.inner.device(dir),
+                Arc::new(Mutex::new(place)),
+                self.inner.mount_pin(dir),
+                Arc::clone(&self.whole),
+            ),
+            key: OnceLock::new(),
+            write: None,
+            writer: None,
+            read: None,
+            opened: None,
+            held: AtomicBool::new(false),
+            access_perm: false,
+            quiet: quiet_now(),
+        }
+        .writing(flags)?
+        .opened(flags);
+        Ok(Arc::new(file))
+    }
+    fn link_file(&self, file: &dyn FileHandle, new: &[u8]) -> Result<(), Errno> {
+        self.inner.link_file(file, new)?;
+        self.caches.notify.linked(&*self.inner, new);
+        Ok(())
+    }
     fn link(&self, old: &[u8], new: &[u8]) -> Result<(), Errno> {
         self.inner.link(old, new)?;
         self.caches.notify.linked(&*self.inner, new);

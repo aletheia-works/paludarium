@@ -490,6 +490,22 @@ kernel.
   `RESOLVE_CACHED` gives `EAGAIN` with `O_CREAT`, `O_TRUNC` or `O_TMPFILE`,
   and otherwise always finds the file, as if every name were cached.
 
+- `O_TMPFILE` makes a regular file with no name in a directory of the
+  in-memory file system (`/tmp` and every directory not mounted from the
+  host): the flags must ask to write, with no `O_CREAT` (`EINVAL`), the path
+  must be a directory (`ENOTDIR`) the thread may write and search
+  (`EACCES`), and `/proc` makes none (`EOPNOTSUPP`). The file has the
+  permission bits the umask leaves, the thread's filesystem user and group
+  (the directory's group in a set-group-ID one), no link, no entry in the
+  directory, and a link in `/proc/self/fd` that reads
+  `<directory>/#<inode> (deleted)`. `linkat` gives it a name with
+  `AT_EMPTY_PATH`, or through that link with `AT_SYMLINK_FOLLOW`, unless it
+  was made with `O_EXCL` or its name was removed again (`ENOENT`). With
+  `AT_EMPTY_PATH` a descriptor opened with other credentials than the
+  thread's now, by a parent before `fork` or before the thread changed
+  them, links only with `CAP_DAC_READ_SEARCH` (`ENOENT`), as Linux compares
+  the open file's credentials with the thread's.
+
 - `O_EMPTYPATH` has `open`, `openat`, `openat2` and `io_uring`'s opens take
   an empty path for the file the directory descriptor holds itself, any
   kind of file and one held with `O_PATH` too, or for the working directory

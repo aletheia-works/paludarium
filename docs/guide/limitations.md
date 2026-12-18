@@ -528,6 +528,10 @@ still follow 7.0 and are moving to master
   path (080434cbb0). Unit tests cover them. The differential tests compare
   `O_EMPTYPATH`, for `openat`, `openat2` and `io_uring`'s opens, on the
   latest kernel only; `OPENAT2_REGULAR` only unit tests cover.
+- **`O_TMPFILE` in a host directory**: an `open` with `O_TMPFILE` in a
+  directory mounted from the host is `EOPNOTSUPP`, as no unnamed file is
+  made there yet; Linux makes one on most disk file systems. The in-memory
+  file system makes them.
 - **`O_DIRECT`'s alignment**: a read or write of a file opened with
   `O_DIRECT` goes through as any other. On a disk file system such as
   ext4, Linux refuses a buffer, offset or length that is not aligned to its

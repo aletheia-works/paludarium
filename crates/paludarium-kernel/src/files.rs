@@ -3838,6 +3838,26 @@ fn new_name_free(c: &Context<'_>, dir: u64, raw: &[u8], new: &[u8]) -> Result<()
     }
     Ok(())
 }
+/// The name `new` for the open file of `d`, which has none: as any new
+/// name, in a directory of a mount that is not read-only (`EROFS`) that the
+/// thread may write and search, then by its file system, which gives a
+/// name only to a file `O_TMPFILE` made without `O_EXCL` (else `ENOENT`).
+fn link_unnamed(
+    c: &Context<'_>,
+    d: &Descriptor,
+    (new_dir, new_raw): (u64, &[u8]),
+    new: &[u8],
+) -> Result<u64, Errno> {
+    crate::permissions::want_write_new(c.files, new_dir, new_raw, false)?;
+    crate::permissions::create(c.files, &c.process.credentials, new_dir, new_raw, false)?;
+    let parent = |p: &[u8]| p[..p.iter().rposition(|b| *b == b'/').unwrap_or(0)].to_vec();
+    let fs = c.files.fs();
+    if fs.mount_id(&parent(&d.path)) != fs.mount_id(&parent(new)) {
+        return Err(EXDEV);
+    }
+    fs.link_file(&*d.file, new)?;
+    Ok(0)
+}
 /// `link(old, new)` and `linkat(olddir, old, newdir, new, flags)`, as
 /// Linux's `do_linkat`: `AT_SYMLINK_FOLLOW` follows a symbolic link the old
 /// path ends in, and a link in `/proc/self/fd` to the descriptor's file, and
@@ -3903,7 +3923,20 @@ fn link(c: &Context<'_>, n: u64, a: [u64; 6]) -> Result<u64, Errno> {
                 follow: false,
             }
         } else {
-            descriptor_followed(c.files, c.files.descriptor(old_dir)?)?
+            let d = c.files.descriptor(old_dir)?;
+            // `LOOKUP_LINKAT_EMPTY`: a description opened with other
+            // credentials than the thread's now (another thread's, a
+            // parent's before `fork`, or its own before a change) links
+            // only with `CAP_DAC_READ_SEARCH`.
+            const CAP_DAC_READ_SEARCH: u64 = 1 << 2;
+            if d.opener
+                .as_ref()
+                .is_some_and(|opener| !opener.same(&c.group.keyrings(c.tid)))
+                && !c.process.credentials.capable(CAP_DAC_READ_SEARCH)
+            {
+                return Err(Errno::ENOENT);
+            }
+            descriptor_followed(c.files, d)?
         }
     } else {
         let (old, _) = lookup_linked(c, old_dir, old_raw.clone(), follow)?;
@@ -3941,8 +3974,15 @@ fn link(c: &Context<'_>, n: u64, a: [u64; 6]) -> Result<u64, Errno> {
                     .as_any()
                     .is_none_or(|v| !v.is::<crate::memfd::Memfd>());
             if named && device(c, &d.path) == device(c, &new) {
+                let stat = d.file.stat()?;
                 if c.processes.sysctls.protected_hardlinks() {
-                    crate::permissions::may_link(&c.process.credentials, &d.file.stat()?)?;
+                    crate::permissions::may_link(&c.process.credentials, &stat)?;
+                }
+                // A regular file its descriptor's path no longer names,
+                // which its file system may link by itself: one `O_TMPFILE`
+                // made, named or not yet. One removed has no link left.
+                if stat.mode & 0o170000 == 0o100000 {
+                    return link_unnamed(c, &d, (new_dir, &new_raw), &new);
                 }
                 return Err(Errno::ENOENT);
             }
@@ -9946,6 +9986,12 @@ pub(crate) fn open_with(
     reserve: bool,
 ) -> Result<(Option<u32>, Descriptor), Errno> {
     let asked = flags as u32;
+    // `build_open_flags`: `__O_TMPFILE` only with `O_DIRECTORY`, without
+    // `O_CREAT`, and to write, whatever else the flags say.
+    const O_TMPFILE_MASK: u32 = 0o20000000 | 0o200000 | 0o100;
+    if asked & 0o20000000 != 0 && (asked & O_TMPFILE_MASK != 0o20200000 || asked & 3 == 0) {
+        return Err(Errno::EINVAL);
+    }
     let flags = flags & !u64::from(O_EMPTYPATH);
     if raw.is_empty() && asked & O_EMPTYPATH != 0 {
         return open_empty(c, dir, asked, mode, resolve, reserve);
@@ -10067,7 +10113,11 @@ pub(crate) fn open_with(
             // the groups' answers, then its `IN_OPEN`; a file refused or
             // denied goes, never opened, and tells nothing.
             let (opened, pending) = crate::fanotify::asked_by(c, |c| {
-                let (file, path) = open_path(c, &p, flags, mode)?;
+                let (file, path) = if flags & O_TMPFILE == O_TMPFILE {
+                    open_tmpfile(c, &p, flags, mode)?
+                } else {
+                    open_path(c, &p, flags, mode)?
+                };
                 // A generated file that is no directory, as `do_open` refuses
                 // it (an `O_TMPFILE` open has `O_DIRECTORY` too).
                 if flags & O_TMPFILE == O_DIRECTORY
@@ -10649,6 +10699,47 @@ fn task_link(c: &Context<'_>, path: &[u8]) -> Result<Vec<u8>, Errno> {
 /// The file that opening guest path `p` gives, and the path its descriptor
 /// records: the generated files, a link in `/proc/self/fd` opened again,
 /// or the filesystem's file.
+/// `O_TMPFILE` in the directory `p`, as Linux's `vfs_tmpfile`: a directory
+/// the thread may write and search (`EACCES`), of a file system that makes
+/// such files (`EOPNOTSUPP`, as `/proc`'s), and a regular file there with
+/// no name, of the permission bits of `mode` the umask leaves, owned as a
+/// file the thread made there. Its path is the directory's, with the name
+/// `#<inode>` taken away, where nothing is found.
+fn open_tmpfile(
+    c: &mut Context<'_>,
+    p: &[u8],
+    flags: u32,
+    mode: u32,
+) -> Result<(Arc<dyn FileHandle>, Vec<u8>), Errno> {
+    use crate::permissions::{MAY_EXEC, MAY_WRITE};
+    let dir = if generated(p) {
+        generated_stat(c, p, true)?.ok_or(Errno::ENOENT)?.0
+    } else {
+        c.files.fs().metadata(p, true)?
+    };
+    if dir.mode & 0o170000 != 0o040000 {
+        return Err(Errno::ENOTDIR);
+    }
+    crate::permissions::permission(&c.process.credentials, &dir, MAY_WRITE | MAY_EXEC)?;
+    if generated(p) {
+        return Err(Errno(95));
+    }
+    let mode = mode & 0o7777 & !c.files.umask();
+    let file = c.files.fs().tmpfile(p, flags, mode)?;
+    let creds = &c.process.credentials;
+    let group = if dir.mode & 0o2000 != 0 {
+        dir.gid
+    } else {
+        creds.fsgid
+    };
+    let _ = crate::inotify::unnoticed(|| file.set_owner(Some(creds.fsuid), Some(group)));
+    let mut path = p.to_vec();
+    if path.last() != Some(&b'/') {
+        path.push(b'/');
+    }
+    path.extend_from_slice(format!("#{}", file.stat()?.inode).as_bytes());
+    Ok((file, path))
+}
 fn open_path(
     c: &mut Context<'_>,
     p: &[u8],

@@ -1554,6 +1554,8 @@ mod linux {
         // Makes a fanotify group and a userfaultfd for the kernel's faults.
         processes_timer_waits_restart => ("timer-waits-restart", "timer-waits", root),
         processes_timerfd => ("timerfd", "process"),
+        // Links files as root and as a user, with their opener's credentials and others.
+        processes_tmpfile => ("tmpfile", "tmpfile", root),
         processes_tmpfs_huge => ("tmpfs-huge", "process"),
         processes_tmpfs_huge_placement => ("tmpfs-huge-placement", "process"),
         processes_tmpfs_limits => ("tmpfs-limits", "process"),

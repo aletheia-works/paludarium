@@ -133,6 +133,13 @@ still follow 7.0 and are moving to master
   `EBADF` first), and does not count such a `preadv` or `pwritev` in
   `/proc/<pid>/io`. The differential tests do not compare this; unit tests
   cover it.
+- **A shared mapping of `/dev/zero` open only for reading**: its memory is
+  shmem's, as in Linux master (since its d3ed3a40951c), so a read brings a
+  page in (`Rss` 4 kB) and `maps` names it `/dev/zero (deleted)`. Linux 7.0,
+  on the CI runners, maps anonymous memory there, where a read shows the
+  zero page (`Rss` 0), named `/dev/zero`. The differential tests compare
+  only what both have, that it can never become writable; unit tests cover
+  the rest.
 - **Where Linux 7.0 differs in signals, `mq_notify` and `socketpair`**: these
   follow Linux master, and where 7.0 differs the unit tests alone check them.
   A `kill` to a process of another user namespace shows the sender's own
@@ -148,6 +155,15 @@ still follow 7.0 and are moving to master
   the CI runners, says it only for a file system with fs-verity. The
   differential test compares `stx_attributes` only; a unit test covers the
   mask. No file here has fs-verity.
+- **A `userfaultfd` fill of a full tmpfs at a page its file has**:
+  `UFFDIO_COPY` and `UFFDIO_ZEROPAGE` into a shared mapping of a shmem file
+  whose mount is full give `EEXIST` for a page the file's page cache already
+  has, as Linux master does: it looks in the page cache before it charges
+  the page to the mount. Linux 7.0, on the CI runners, charges first and
+  gives `ENOMEM`. Master's order comes from reading its source
+  (`__mfill_atomic_pte`, `shmem_mfill_filemap_add`); it has not been run on
+  a master kernel. The differential tests compare only a guard and a hole,
+  which are `ENOMEM` in both; a unit test covers the page the file has.
 - **Where Linux 7.0 differs in pidfds**: these follow Linux master, and where
   7.0 differs the unit tests alone check them. `PIDFD_GET_INFO` fills
   master's 88-byte struct, whose `coredump_code` comes before
@@ -271,8 +287,13 @@ still follow 7.0 and are moving to master
   order Linux registers them, and none of its others (raw, ping, packet,
   those of modules). Their `size` and `maxhdr` are those of Linux
   v7.0 for x86-64 as built for the CI runners (Ubuntu's 7.0.0-1020-azure
-  and 7.0.0-1018-aws give the same), whatever the host's kernel; TCP's and
-  UDP's `memory` is 0, as no socket here takes memory of its protocol's,
+  and 7.0.0-1018-aws give the same), read there, whatever the host's
+  kernel. Linux master's sizes differ, as `struct sock`, which each of
+  these sockets holds, and `tcp_sock`, `udp_sock` and `unix_sock` have
+  changed since 7.0; by how much depends on how it is built, and the
+  differential tests do not
+  compare sizes, which depend on the build. TCP's and UDP's `memory` is 0,
+  as no socket here takes memory of its protocol's,
   and TCP is never under memory pressure; every `module` is `kernel`, as on
   those runners, where MCTP is built in. On
   Linux, an AF_UNIX socket of a pair stays in use, in `sockstat`'s `used`
@@ -491,6 +512,10 @@ still follow 7.0 and are moving to master
   mode or owner of `/proc` or `/proc`'s system-wide files, which only root
   may give these files of root's, is `EPERM`, where Linux keeps it, and
   times set on them are not kept: their `stat` shows the times they had.
+- **A pipe's times**: an anonymous pipe's modification time is 0 until
+  `futimens` sets it, and its reads and writes leave it as it is, where
+  Linux's pipe takes the time it is made, and each write stamps its
+  modification time and each read its access time.
 - **Device nodes and FIFOs on the host**: `mknod` of a character or block
   device is `EPERM`, although the guest runs as root, since paludarium has
   no device for it to stand for. A FIFO in a mounted host directory can be
@@ -499,12 +524,20 @@ still follow 7.0 and are moving to master
 - **`open`'s flags, where Linux 7.0 differs**: the CI runners' Linux 7.0
   does not know `O_EMPTYPATH` (an empty path stays `ENOENT`, and `openat2`
   gives `EINVAL`) or `OPENAT2_REGULAR` (`EINVAL`), which Linux master has
-  (31cf44efa6df, 8b82cacad92e). Unit tests cover them, not the differential
-  tests.
+  (31cf44efa6df, 8b82cacad92e), nor do its `io_uring` opens take an empty
+  path (080434cbb0). Unit tests cover them. The differential tests compare
+  `O_EMPTYPATH`, for `openat`, `openat2` and `io_uring`'s opens, on the
+  latest kernel only; `OPENAT2_REGULAR` only unit tests cover.
 - **`O_DIRECT`'s alignment**: a read or write of a file opened with
   `O_DIRECT` goes through as any other. On a disk file system such as
   ext4, Linux refuses a buffer, offset or length that is not aligned to its
   block size (`EINVAL`); the emulator does not.
+- **A removed or renamed link's descriptor**: `fstat` of an `O_PATH |
+  O_NOFOLLOW` descriptor of a symbolic link reads the link by its path, so
+  once that path no longer names it (the link was removed or renamed), it
+  shows the status the link had when it was opened, where Linux reads the
+  link's inode and shows it as it is now (with no link left, after a
+  removal).
 - **Network**: without an allow list (`--allow-net`,
   `Config::with_network`, or the JavaScript `network` option, which a
   browser needs a [relay](./relay) for) `socket()` returns `EAFNOSUPPORT` for every family.
@@ -724,19 +757,15 @@ still follow 7.0 and are moving to master
   page. A regular file's write that gives `EFAULT` with nothing written
   leaves its times and set-user-ID and set-group-ID bits as they were,
   where Linux has already updated the times and cleared the bits. A
-  `read` of a netlink or MCTP socket gives `EFAULT` even when the
-  data would not reach that page, where Linux succeeds. One of a stream of
-  the host's (standard input, or a FIFO or a device of a mounted directory),
-  which takes nothing back, asks only for the bytes before that page, and
-  with none there gives `EFAULT` without reading, where Linux's read of a
-  stream at its end is 0. aio's `IOCB_CMD_PREAD` and
-  `IOCB_CMD_PREADV` of a regular file give `EFAULT`, where Linux reads up
-  to the page. A netlink or MCTP `recvmsg` gives `EFAULT` before it takes
-  a message, even one too short to reach the page or with none queued
-  (`EAGAIN` on Linux), and leaves the message queued. Each of these
-  `EFAULT`s counts one `page-faults`, as a copy that faults does, where
-  Linux counts none when it does not fault (`/dev/null`, a read whose data
-  does not reach the page, `recvmsg`).
+  `read` of a stream of the host's (standard input, or a FIFO or a device
+  of a mounted directory), which takes nothing back, asks only for the
+  bytes before that page, and with none there gives `EFAULT` without
+  reading, where Linux's read of a stream at its end is 0. aio's
+  `IOCB_CMD_PREAD` and `IOCB_CMD_PREADV` of a regular file give `EFAULT`,
+  where Linux reads up to the page. Each of these `EFAULT`s counts one
+  `page-faults`, as a copy that faults does, where Linux counts none when
+  it does not fault (`/dev/null`, a read whose data does not reach the
+  page).
 - **Two answers of AF_UNIX sockets that Linux 7.0 gives otherwise**: they
   follow Linux master, so the differential tests leave them out and unit
   tests check them. `SO_PEERPIDFD` with a length under 4 is `EINVAL`
@@ -751,6 +780,19 @@ still follow 7.0 and are moving to master
   where 7.0, which has neither, gives `ENOPROTOOPT`. These follow Linux
   master, so unit tests check them; the differential tests compare only
   `SO_PEERPIDFD` with a length of 4 or more.
+- **`SO_INQ` of AF_UNIX datagram, packet and accepted sockets**:
+  Linux master (de1c489b57c1) looks at the length before the kind of
+  socket, so one other than 4 bytes is `EINVAL`; Linux 7.0, the CI
+  runners' kernel, refuses the option there with `ENOPROTOOPT` first. A
+  socket a listener accepts takes the listener's `SO_INQ`, as Linux master
+  does (0359338fd8cf); 7.0 leaves it off. The differential tests compare
+  both only on the latest kernel's job (`unix-inq-master`), not on 7.0,
+  and unit tests check them.
+- **`SO_RIGHTS_NOTRUNC` of AF_UNIX sockets**: it follows Linux master
+  (fd8756fa1487, de1c489b57c1); Linux 7.0, the CI runners' kernel, refuses
+  it with `ENOPROTOOPT`. The differential tests compare it only on the
+  latest kernel's job (`unix-rights-notrunc`), not on 7.0, and unit tests
+  check it.
 - **The thread pidfds of AF_UNIX sockets**: `SO_PASSPIDFD_THREAD`,
   `SCM_PIDFD_THREAD` and `SO_PEERPIDFD_THREAD` follow Linux master
   (be3a5e06b9a1, e10899b2a0); Linux 7.0, the CI runners' kernel, has none
@@ -1063,8 +1105,10 @@ still follow 7.0 and are moving to master
   master from equality with a register it knows is 0; where the two
   decide differently it refuses, so neither tells here. A read of the
   stack is known where Linux knows it (zeros stored, a scalar spilled
-  read from its start, an atomic's old value), but not one of zeros and
-  a spill of 0 together, which master knows as 0 and Linux 7.0 does not.
+  read from its start, an atomic's old value). A read of bytes of 0 and
+  of a spill of 0 together, or of a spill of 0 at an offset it does not
+  know, is 0 as in master; Linux 7.0 does not know it, so unit tests and
+  `bpf_prog_zero_spills` check it.
   A store at a variable offset over a spill makes the whole slot bytes
   it does not know, as master and the test machines' Linux (Ubuntu's 7.0,
   which has master's fix) do, where the v7.0 tag leaves the spill's
@@ -1380,10 +1424,7 @@ still follow 7.0 and are moving to master
   next entry; a completion with `IORING_CQE_F_32` in an `IORING_SETUP_CQE32`
   queue needs one free entry, where 7.0 asks for two (ab5853c068b1); and
   `IORING_REGISTER_QUERY` gives master's answers and knows
-  `IO_URING_QUERY_ZCRX_EVENT`, `EOPNOTSUPP` on 7.0. Only unit tests hold two
-  more. Once a 32-byte completion finds no room, the completions after it
-  wait in the kernel behind it, where in 7.0 a 16-byte one later in the same
-  batch could still take the entry left (78f9c9cffef0). And
+  `IO_URING_QUERY_ZCRX_EVENT`, `EOPNOTSUPP` on 7.0.
   `IORING_REGISTER_RESIZE_RINGS` moves the entries the submission queue's
   array names and writes the new array (1fe703cc70), where 7.0 leaves the
   new one zeroed, so an entry waiting there is submitted as entry 0; it
@@ -1392,7 +1433,11 @@ still follow 7.0 and are moving to master
   0feb5bcd2d), where 7.0 splits them; and it moves entries whose indices
   wrap past 2³² (e8dee8d549), which 7.0 leaves behind. Some of the CI
   runners' 7.0 kernels have these fixes to resizing and others have not, so
-  no differential test can compare them. All of those kernels have master's
+  the differential tests compare them on the latest kernel only too, and
+  unit tests hold them. Only unit tests hold one more: once a 32-byte
+  completion finds no room, the completions after it wait in the kernel
+  behind it, where in 7.0 a 16-byte one later in the same batch could still
+  take the entry left (78f9c9cffef0). All of CI's 7.0 kernels have master's
   limits on a query's size (`E2BIG` past a page, ba77efee1b) and on a
   busy-poll time (10 ms, df8599ee18).
   An `IORING_OP_SHUTDOWN`, an `IORING_OP_FSYNC` and a file request run while `io_uring_enter` takes them, where Linux
@@ -1589,10 +1634,6 @@ still follow 7.0 and are moving to master
     `/top/d`) searches the directories above the descriptor's for both, so
     the first may be `EACCES` where Linux searches from the descriptor's
     directory alone; the second is searched from the root, as on Linux.
-  - A pidfd's link in `/proc/self/fd` opened with `O_PATH` gives a pidfd
-    like any other, which the pidfd calls (`pidfd_send_signal`, `waitid`'s
-    `P_PIDFD` and the like) take, where Linux gives a descriptor of the
-    path alone, which they refuse (`EBADF`).
   - A fault of a `memfd_secret` page takes the faulting process's
     `RLIMIT_MEMLOCK` as of its last system call (its creator's before
     one), and the pages count only `memfd_secret` files and `io_uring`'s
@@ -1707,9 +1748,6 @@ still follow 7.0 and are moving to master
     Linux records only when `core_pattern` pipes the core to a program or a
     socket, not for the file `core` written here, and a thread's pidfd does
     not get its process's, as later kernels give it (3209535cd39e).
-    `clone` and `clone3` do not support `CLONE_PIDFD` (`EINVAL`), so
-    `CLONE_PIDFD_AUTOKILL` of Linux master (a2900f5aa4e7), which needs it,
-    is `EINVAL` too.
   - System V IPC's `IPCMNI` is always 32768, as without the
     `ipcmni_extend` boot option.
   - The POSIX message queues' filesystem cannot be mounted anywhere else:
@@ -1836,9 +1874,7 @@ still follow 7.0 and are moving to master
   is generated becomes read-only while a file is open for writing through
   it, where Linux gives `EBUSY`. Not supported either are `fspick` of `/proc` or
   `/dev`, and an idmapped mount (`mount_setattr`'s and `open_tree_attr`'s `MOUNT_ATTR_IDMAP`, after the
-  checks of its user namespace's descriptor). `umount2` with `MNT_DETACH`
-  of a namespace's root is `EINVAL`, where Linux takes it off the empty
-  mount below. The differential test of `FSMOUNT_NAMESPACE`, new in Linux
+  checks of its user namespace's descriptor). The differential test of `FSMOUNT_NAMESPACE`, new in Linux
   master, runs on the latest kernel alone
   ([The latest kernel](../design/quality#the-latest-kernel)). Unique mount IDs and
   namespace IDs count among this machine's alone, where Linux's are shared
@@ -1967,8 +2003,8 @@ still follow 7.0 and are moving to master
   differential test compares them on the latest kernel, and may match on the
   runners' kernels too ([The latest kernel](../design/quality#the-latest-kernel)).
 - **`clone3`'s new flags, where Linux 7.0 differs**: the CI runners'
-  Linux 7.0 refuses `CLONE_AUTOREAP` and `CLONE_NNP` (`EINVAL`), which
-  Linux master has (a2900f5aa4e7). A differential test compares them on the
+  Linux 7.0 refuses `CLONE_AUTOREAP`, `CLONE_NNP` and
+  `CLONE_PIDFD_AUTOKILL` (`EINVAL`), which Linux master has (a2900f5aa4e7). A differential test compares them on the
   latest kernel alone ([The latest kernel](../design/quality#the-latest-kernel)).
 - **Empty mount namespaces, where Linux 7.0 differs**: the CI runners'
   Linux 7.0 has no `UNSHARE_EMPTY_MNTNS` (`EINVAL`) or `CLONE_EMPTY_MNTNS`
@@ -2227,9 +2263,16 @@ still follow 7.0 and are moving to master
   route's hop by a random hash of its own, and its answers by one of
   theirs, as Linux master does (`ip6_ecmp_set_mp_hash`), where 7.0 takes
   the hash of their addresses and protocol; unit tests check it, as the
-  differential tests run on 7.0. Linux master also takes another hop as a segment
-  sent again after a timeout draws a new hash (`sk_rethink_txhash`), but here a connection's path is settled as it
-  opens, so a hop whose answers do not come back fails it. A socket sets
+  differential tests run on 7.0. A SYN sent again after a timeout draws
+  a new hash and looks its route up anew, as Linux master's does
+  (`__sk_rethink_txhash_reset_dst`), so that a connection whose first hop
+  does not answer may open through another; unit tests check that too.
+  A SYN that a listener's full queue dropped is sent again by the hop
+  that reached it, and an open connection keeps its path, where Linux
+  master's SYN or segment sent again after a timeout may take another
+  hop in either case, and duplicate data that
+  comes with a new flow label draws a new hash
+  (`tcp_rcv_spurious_retrans`). A socket sets
   no flow label of its own (`IPV6_FLOWINFO_SEND` and
   `IPV6_FLOWLABEL_MGR` are `ENOPROTOOPT`). A connection with no port of
   its own yet hashes a random source port, as on Linux

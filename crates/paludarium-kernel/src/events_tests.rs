@@ -349,6 +349,9 @@ struct TestHost {
     /// What the host's routes give as the source address, once a test sets
     /// it; unset, the host cannot tell.
     route: Mutex<Option<Result<core::net::IpAddr, Errno>>>,
+    /// The state of the random bytes' generator, once a test has them
+    /// differ from draw to draw; unset, every byte is 0.
+    random: Mutex<Option<u64>>,
 }
 impl Host for TestHost {
     fn connect(
@@ -389,7 +392,20 @@ impl Host for TestHost {
         Ok(b.len())
     }
     fn random_bytes(&self, b: &mut [u8]) -> Result<(), paludarium_types::Error> {
-        b.fill(0);
+        let mut random = self.random.lock().unwrap();
+        let Some(state) = random.as_mut() else {
+            b.fill(0);
+            return Ok(());
+        };
+        // SplitMix64.
+        for chunk in b.chunks_mut(8) {
+            *state = state.wrapping_add(0x9e37_79b9_7f4a_7c15);
+            let mut z = *state;
+            z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+            z ^= z >> 31;
+            chunk.copy_from_slice(&z.to_le_bytes()[..chunk.len()]);
+        }
         Ok(())
     }
     fn clock(&self, _: ClockId) -> Result<u64, Errno> {
@@ -1269,6 +1285,199 @@ fn other_sockets_have_no_peer_pidfd() {
         }
     }
 }
+/// `recvmsg` of a netlink socket into 256 bytes, with a control buffer of
+/// 64 bytes or none: the result, `msg_flags` and the control messages.
+fn netlink_receive(f: &mut Fixture, fd: u64, control: bool) -> (u64, u32, Vec<u8>) {
+    let header = DATA + 0x400;
+    let mut fields = [0u64; 7];
+    fields[2] = DATA + 0x480;
+    fields[3] = 1;
+    if control {
+        fields[4] = DATA + 0x500;
+        fields[5] = 64;
+    }
+    let raw: Vec<u8> = fields.iter().flat_map(|v| v.to_le_bytes()).collect();
+    f.mem.write(GuestAddr(header), &raw).unwrap();
+    let iov: Vec<u8> = [DATA + 0x800, 256]
+        .iter()
+        .flat_map(|v| v.to_le_bytes())
+        .collect();
+    f.mem.write(GuestAddr(DATA + 0x480), &iov).unwrap();
+    let got = f.ret(47, [fd, header, 0, 0, 0, 0]);
+    let mut back = [0; 56];
+    f.mem.read(GuestAddr(header), &mut back).unwrap();
+    let used = u64::from_le_bytes(back[40..48].try_into().unwrap());
+    let flags = u32::from_le_bytes(back[48..52].try_into().unwrap());
+    let mut controls = vec![0; used as usize];
+    f.mem.read(GuestAddr(DATA + 0x500), &mut controls).unwrap();
+    (got, flags, controls)
+}
+/// An `SCM_CREDENTIALS` control message of `ids`.
+fn credentials_message(ids: [u32; 3]) -> Vec<u8> {
+    let mut m = 28u64.to_le_bytes().to_vec();
+    m.extend(1i32.to_le_bytes());
+    m.extend(2i32.to_le_bytes());
+    for id in ids {
+        m.extend(id.to_le_bytes());
+    }
+    m.resize(32, 0);
+    m
+}
+/// Netlink takes `SO_PASSCRED` and `SO_PASSSEC` (`sk_may_scm_recv`): with
+/// the first, each `recvmsg` tells its sender's credentials, all 0 for the
+/// kernel's and the sending process's for another socket's (`scm_recv`);
+/// with either and no control buffer, `MSG_CTRUNC`.
+#[test]
+fn netlink_passes_credentials() {
+    let mut f = network_fixture(&["127.0.0.1:80"]);
+    let fd = f.ret(41, [16, 3, 0, 0, 0, 0]);
+    f.mem.write(GuestAddr(DATA), &1u32.to_le_bytes()).unwrap();
+    for name in [16, 34] {
+        assert_eq!(int_option(&mut f, fd, 1, name), (0, 0));
+        assert_eq!(f.ret(54, [fd, 1, name, DATA, 4, 0]), 0);
+        assert_eq!(int_option(&mut f, fd, 1, name), (0, 1));
+    }
+    let noop: Vec<u8> = [
+        16u32.to_le_bytes(),
+        [1, 0, 5, 0],
+        1u32.to_le_bytes(),
+        [0; 4],
+    ]
+    .concat();
+    f.mem.write(GuestAddr(DATA + 0x100), &noop).unwrap();
+    // The kernel's acknowledgement; `SO_PASSSEC` adds nothing to it.
+    assert_eq!(f.ret(44, [fd, DATA + 0x100, 16, 0, 0, 0]), 16);
+    let (got, flags, controls) = netlink_receive(&mut f, fd, true);
+    assert_eq!((got, flags), (36, 0));
+    assert_eq!(controls, credentials_message([0, 0, 0]));
+    for (credentials, security) in [(1u32, 0u32), (0, 1)] {
+        f.mem
+            .write(GuestAddr(DATA), &credentials.to_le_bytes())
+            .unwrap();
+        assert_eq!(f.ret(54, [fd, 1, 16, DATA, 4, 0]), 0);
+        f.mem
+            .write(GuestAddr(DATA), &security.to_le_bytes())
+            .unwrap();
+        assert_eq!(f.ret(54, [fd, 1, 34, DATA, 4, 0]), 0);
+        assert_eq!(f.ret(44, [fd, DATA + 0x100, 16, 0, 0, 0]), 16);
+        let (got, flags, controls) = netlink_receive(&mut f, fd, false);
+        assert_eq!((got, flags, controls.len()), (36, 8, 0));
+    }
+    // Another socket's datagram carries its process and real IDs.
+    f.mem.write(GuestAddr(DATA), &1u32.to_le_bytes()).unwrap();
+    assert_eq!(f.ret(54, [fd, 1, 16, DATA, 4, 0]), 0);
+    f.mem
+        .write(GuestAddr(DATA + 0x200), &12u32.to_le_bytes())
+        .unwrap();
+    assert_eq!(f.ret(51, [fd, DATA + 0x204, DATA + 0x200, 0, 0, 0]), 0);
+    let mut name = [0; 12];
+    f.mem.read(GuestAddr(DATA + 0x204), &mut name).unwrap();
+    let other = f.ret(41, [16, 3, 0, 0, 0, 0]);
+    assert_eq!(
+        f.ret(44, [other, DATA + 0x100, 16, 0, DATA + 0x204, 12]),
+        16
+    );
+    let (pid, uid, gid) = (f.ret(39, [0; 6]), f.ret(102, [0; 6]), f.ret(104, [0; 6]));
+    let (got, flags, controls) = netlink_receive(&mut f, fd, true);
+    assert_eq!((got, flags), (16, 0));
+    assert_eq!(
+        controls,
+        credentials_message([pid as u32, uid as u32, gid as u32])
+    );
+}
+/// A netlink read into a buffer that runs into the page after the
+/// fixture's memory takes the message and copies it out up to that page
+/// (`netlink_recvmsg`): one that fits is read, one that reaches the page is
+/// `EFAULT` with its first bytes written and lost, unless `MSG_PEEK` keeps
+/// it; with none queued, `MSG_DONTWAIT` is `EAGAIN`, not `EFAULT`.
+#[test]
+fn netlink_reads_copy_out_up_to_the_fault() {
+    let mut f = network_fixture(&["127.0.0.1:80"]);
+    let fd = f.ret(41, [16, 3, 0, 0, 0, 0]);
+    let end = DATA + 0x4000;
+    let (efault, eagain) = (
+        Errno::EFAULT.to_syscall_return(),
+        Errno::EAGAIN.to_syscall_return(),
+    );
+    let ack = |f: &mut Fixture, seq: u32| {
+        let noop: Vec<u8> = [16u32.to_le_bytes(), [1, 0, 5, 0], seq.to_le_bytes(), [0; 4]].concat();
+        f.mem.write(GuestAddr(DATA + 0x100), &noop).unwrap();
+        assert_eq!(f.ret(44, [fd, DATA + 0x100, 16, 0, 0, 0]), 16);
+    };
+    let first = |f: &Fixture, at: u64| {
+        let mut b = [0; 4];
+        f.mem.read(GuestAddr(at), &mut b).unwrap();
+        u32::from_le_bytes(b)
+    };
+    let left = |f: &mut Fixture| f.ret(45, [fd, DATA + 0x800, 256, 0x40, 0, 0]);
+    let header = |f: &mut Fixture, at: u64| {
+        let iov: Vec<u8> = [at, 4096].iter().flat_map(|v| v.to_le_bytes()).collect();
+        f.mem.write(GuestAddr(DATA + 0x480), &iov).unwrap();
+        let fields = [0u64, 0, DATA + 0x480, 1, 0, 0, 0];
+        let raw: Vec<u8> = fields.iter().flat_map(|v| v.to_le_bytes()).collect();
+        f.mem.write(GuestAddr(DATA + 0x400), &raw).unwrap();
+        DATA + 0x400
+    };
+    for how in 0..3 {
+        let read = |f: &mut Fixture, at: u64, flags: u64| match how {
+            0 => f.ret(0, [fd, at, 4096, 0, 0, 0]),
+            1 => f.ret(45, [fd, at, 4096, flags, 0, 0]),
+            _ => {
+                let h = header(f, at);
+                f.ret(47, [fd, h, flags, 0, 0, 0])
+            }
+        };
+        // It fits before the page.
+        ack(&mut f, 1);
+        assert_eq!(read(&mut f, end - 100, 0), 36, "{how}");
+        assert_eq!(first(&f, end - 100), 36);
+        assert_eq!(left(&mut f), eagain);
+        // It reaches the page: its first 20 bytes, then lost.
+        ack(&mut f, 2);
+        f.mem.write(GuestAddr(end - 20), &[0; 4]).unwrap();
+        assert_eq!(read(&mut f, end - 20, 0), efault, "{how}");
+        assert_eq!(first(&f, end - 20), 36);
+        assert_eq!(left(&mut f), eagain);
+        if how == 0 {
+            continue;
+        }
+        // A peek keeps it.
+        ack(&mut f, 3);
+        f.mem.write(GuestAddr(end - 20), &[0; 4]).unwrap();
+        assert_eq!(read(&mut f, end - 20, 2), efault, "{how}");
+        assert_eq!(first(&f, end - 20), 36);
+        assert_eq!(left(&mut f), 36);
+        // None queued.
+        assert_eq!(read(&mut f, end, 0x40), eagain, "{how}");
+    }
+}
+/// No socket but AF_UNIX has a peer's credentials: `SO_PEERCRED` is
+/// process 0 and IDs of -1 in the room asked for, and `SO_PEERGROUPS`
+/// `ENODATA` (`cred_to_ucred`, `sk_get_peer_cred`).
+#[test]
+fn other_sockets_have_no_peer_credentials() {
+    let mut f = network_fixture(&["127.0.0.1:80"]);
+    for (family, kind) in [(2, 1), (2, 2), (10, 1), (16, 3), (45, 2)] {
+        let fd = f.ret(41, [family, kind, 0, 0, 0, 0]);
+        for (room, words) in [(16u32, 3), (12, 3), (8, 2)] {
+            let mut bytes = [0xaa; 24];
+            bytes[..4].copy_from_slice(&room.to_le_bytes());
+            f.mem.write(GuestAddr(DATA + 0x200), &bytes).unwrap();
+            assert_eq!(f.ret(55, [fd, 1, 17, DATA + 0x208, DATA + 0x200, 0]), 0);
+            f.mem.read(GuestAddr(DATA + 0x200), &mut bytes).unwrap();
+            let mut expected = [0xaa; 24];
+            expected[..4].copy_from_slice(&(4 * words as u32).to_le_bytes());
+            expected[8..8 + 4 * words]
+                .copy_from_slice(&crate::sockets::NO_PEER_CREDENTIALS[..4 * words]);
+            assert_eq!(bytes, expected, "family {family} room {room}");
+        }
+        assert_eq!(
+            peer_option(&mut f, fd, 59, 64).0,
+            Errno(61).to_syscall_return(),
+            "family {family}"
+        );
+    }
+}
 /// `SIOCATMARK` is of streams alone, which have an out-of-band byte (Linux
 /// master since d119775f2bad).
 #[test]
@@ -1288,6 +1497,186 @@ fn only_an_af_unix_stream_has_a_mark() {
             assert_eq!(f.ret(16, [fd, 0x8905, DATA + 0x200, 0, 0, 0]), expected);
             f.mem.read(GuestAddr(DATA + 0x200), &mut raw).unwrap();
             assert_eq!(raw, if kind == 1 { [0; 4] } else { [0xaa; 4] });
+        }
+    }
+}
+/// Every AF_UNIX socket takes `SO_RIGHTS_NOTRUNC` as an `int` of exactly 4
+/// bytes, 0 or 1, and it cannot be read (Linux master since fd8756fa1487 and
+/// de1c489b57c1).
+#[test]
+fn an_af_unix_socket_takes_rights_notrunc_as_0_or_1() {
+    let mut f = Fixture::new();
+    let invalid = Errno::EINVAL.to_syscall_return();
+    for kind in [1, 2, 5] {
+        let alone = f.ret(41, [1, kind, 0, 0, 0, 0]);
+        assert_eq!(f.ret(53, [1, kind, 0, DATA, 0, 0]), 0);
+        let mut raw = [0; 4];
+        f.mem.read(GuestAddr(DATA), &mut raw).unwrap();
+        for fd in [alone, u64::from(u32::from_le_bytes(raw))] {
+            let set = |f: &mut Fixture, value: i32, len: u64| {
+                f.mem
+                    .write(GuestAddr(DATA + 0x200), &value.to_le_bytes())
+                    .unwrap();
+                f.ret(54, [fd, 1, 85, DATA + 0x200, len, 0])
+            };
+            assert_eq!(set(&mut f, 1, 4), 0);
+            assert_eq!(set(&mut f, 0, 4), 0);
+            assert_eq!(set(&mut f, 2, 4), invalid);
+            assert_eq!(set(&mut f, -1, 4), invalid);
+            assert_eq!(set(&mut f, 1, 3), invalid);
+            assert_eq!(set(&mut f, 1, 8), invalid);
+            // The length is looked at before the value is read.
+            assert_eq!(f.ret(54, [fd, 1, 85, 8, 8, 0]), invalid);
+            assert_eq!(
+                f.ret(54, [fd, 1, 85, 8, 4, 0]),
+                Errno::EFAULT.to_syscall_return()
+            );
+            f.mem
+                .write(GuestAddr(DATA + 0x208), &4u32.to_le_bytes())
+                .unwrap();
+            assert_eq!(
+                f.ret(55, [fd, 1, 85, DATA + 0x200, DATA + 0x208, 0]),
+                Errno(92).to_syscall_return()
+            );
+        }
+    }
+}
+/// `SO_INQ` is a stream's alone, an `int` of exactly 4 bytes, 0 or 1, and
+/// cannot be read; on, each `recvmsg` that reads, or finds the end, ends its
+/// control messages with `SCM_INQ`, the bytes left, cut as any (Linux's
+/// `unix_stream_read_generic`). Another kind of socket refuses it, after
+/// the length is looked at (Linux master since de1c489b57c1).
+#[test]
+fn a_stream_with_so_inq_tells_what_is_left() {
+    let mut f = Fixture::new();
+    let invalid = Errno::EINVAL.to_syscall_return();
+    let refused = Errno(92).to_syscall_return();
+    let set = |f: &mut Fixture, fd: u64, value: i32, len: u64| {
+        f.mem
+            .write(GuestAddr(DATA + 0x110), &value.to_le_bytes())
+            .unwrap();
+        f.ret(54, [fd, 1, 84, DATA + 0x110, len, 0])
+    };
+    for kind in [2, 5] {
+        let fd = f.ret(41, [1, kind, 0, 0, 0, 0]);
+        assert_eq!(set(&mut f, fd, 1, 4), refused);
+        assert_eq!(set(&mut f, fd, 1, 8), invalid);
+    }
+    assert_eq!(f.ret(53, [1, 1, 0, DATA, 0, 0]), 0);
+    let mut raw = [0; 8];
+    f.mem.read(GuestAddr(DATA), &mut raw).unwrap();
+    let end = |i: usize| u64::from(u32::from_le_bytes(raw[i..i + 4].try_into().unwrap()));
+    let (a, b) = (end(0), end(4));
+    assert_eq!(set(&mut f, b, 2, 4), invalid);
+    assert_eq!(set(&mut f, b, 1, 8), invalid);
+    assert_eq!(set(&mut f, b, 1, 4), 0);
+    f.mem
+        .write(GuestAddr(DATA + 0x118), &4u32.to_le_bytes())
+        .unwrap();
+    assert_eq!(
+        f.ret(55, [b, 1, 84, DATA + 0x110, DATA + 0x118, 0]),
+        refused
+    );
+    f.mem.write(GuestAddr(DATA + 0x100), b"abcde").unwrap();
+    assert_eq!(f.ret(1, [a, DATA + 0x100, 5, 0, 0, 0]), 5);
+    // recvmsg of `len` bytes with `room` control bytes (none at 0): what it
+    // returns, the control bytes used, msg_flags, and the first message's
+    // length, type and data.
+    let receive = |f: &mut Fixture, len: u64, room: u64| {
+        let control = if room == 0 { 0 } else { DATA + 0x300 };
+        let header = [0, 0, DATA + 0x280, 1, control, room, 0];
+        f.mem
+            .write(
+                GuestAddr(DATA + 0x200),
+                &header.map(u64::to_le_bytes).concat(),
+            )
+            .unwrap();
+        f.mem
+            .write(
+                GuestAddr(DATA + 0x280),
+                &[DATA + 0x2c0, len].map(u64::to_le_bytes).concat(),
+            )
+            .unwrap();
+        f.mem.write(GuestAddr(DATA + 0x300), &[0xaa; 24]).unwrap();
+        let r = f.ret(47, [b, DATA + 0x200, 0x40, 0, 0, 0]);
+        let mut words = [0; 16];
+        f.mem.read(GuestAddr(DATA + 0x228), &mut words).unwrap();
+        let mut message = [0; 20];
+        f.mem.read(GuestAddr(DATA + 0x300), &mut message).unwrap();
+        let at = |i: usize| u32::from_le_bytes(message[i..i + 4].try_into().unwrap());
+        let word = |i: usize| u64::from_le_bytes(words[i..i + 8].try_into().unwrap());
+        (r, word(0), word(8) & 0xffff_ffff, (at(0), at(12), at(16)))
+    };
+    assert_eq!(receive(&mut f, 2, 64), (2, 24, 0, (20, 84, 3)));
+    // No room: MSG_CTRUNC; only a header's: the header, cut.
+    assert_eq!(receive(&mut f, 1, 0).2, 8);
+    assert_eq!(receive(&mut f, 1, 16), (1, 16, 8, (16, 84, 0xaaaa_aaaa)));
+    assert_eq!(receive(&mut f, 8, 64), (1, 24, 0, (20, 84, 0)));
+    // Nothing to read: no message.
+    let empty = receive(&mut f, 8, 64);
+    assert_eq!((empty.0, empty.1), (Errno::EAGAIN.to_syscall_return(), 64));
+    // The end of the stream tells 0.
+    assert_eq!(f.ret(48, [a, 1, 0, 0, 0, 0]), 0);
+    assert_eq!(receive(&mut f, 8, 64), (0, 24, 0, (20, 84, 0)));
+    assert_eq!(set(&mut f, b, 0, 4), 0);
+    assert_eq!(receive(&mut f, 8, 64).1, 0);
+}
+#[test]
+fn an_accepted_stream_takes_the_listeners_so_inq() {
+    let mut f = Fixture::new();
+    let set = |f: &mut Fixture, fd: u64, value: i32| {
+        f.mem
+            .write(GuestAddr(DATA + 0x110), &value.to_le_bytes())
+            .unwrap();
+        f.ret(54, [fd, 1, 84, DATA + 0x110, 4, 0])
+    };
+    f.mem
+        .write(GuestAddr(DATA + 0x100), b"\x01\0\0inq")
+        .unwrap();
+    let unix = |f: &mut Fixture| f.ret(41, [1, 1, 0, 0, 0, 0]);
+    let listener = unix(&mut f);
+    assert_eq!(f.ret(49, [listener, DATA + 0x100, 6, 0, 0, 0]), 0);
+    assert_eq!(f.ret(50, [listener, 2, 0, 0, 0, 0]), 0);
+    // On while the first client connects, off for the second.
+    assert_eq!(set(&mut f, listener, 1), 0);
+    let first = unix(&mut f);
+    assert_eq!(f.ret(42, [first, DATA + 0x100, 6, 0, 0, 0]), 0);
+    assert_eq!(set(&mut f, listener, 0), 0);
+    let second = unix(&mut f);
+    assert_eq!(f.ret(42, [second, DATA + 0x100, 6, 0, 0, 0]), 0);
+    // The control bytes a recvmsg of the accepted `fd` uses, and the first
+    // message's type.
+    let receive = |f: &mut Fixture, fd: u64| {
+        let header = [0, 0, DATA + 0x280, 1, DATA + 0x300, 64, 0];
+        f.mem
+            .write(
+                GuestAddr(DATA + 0x200),
+                &header.map(u64::to_le_bytes).concat(),
+            )
+            .unwrap();
+        f.mem
+            .write(
+                GuestAddr(DATA + 0x280),
+                &[DATA + 0x2c0, 8].map(u64::to_le_bytes).concat(),
+            )
+            .unwrap();
+        assert_eq!(f.ret(47, [fd, DATA + 0x200, 0x40, 0, 0, 0]), 2);
+        let mut raw = [0; 8];
+        f.mem.read(GuestAddr(DATA + 0x228), &mut raw).unwrap();
+        let mut kind = [0; 4];
+        f.mem.read(GuestAddr(DATA + 0x30c), &mut kind).unwrap();
+        (u64::from_le_bytes(raw), u32::from_le_bytes(kind))
+    };
+    f.mem.write(GuestAddr(DATA), b"pq").unwrap();
+    for (client, used) in [(first, 24), (second, 0)] {
+        let server = f.ret(43, [listener, 0, 0, 0, 0, 0]);
+        assert!((server as i64) >= 0);
+        assert_eq!(f.ret(1, [client, DATA, 2, 0, 0, 0]), 2);
+        f.mem.write(GuestAddr(DATA + 0x300), &[0; 16]).unwrap();
+        let got = receive(&mut f, server);
+        assert_eq!(got.0, used);
+        if used != 0 {
+            assert_eq!(got.1, 84);
         }
     }
 }
@@ -2591,6 +2980,236 @@ fn pair_of_namespaces(f: &mut Fixture) -> (u64, u64) {
 }
 fn enter(f: &mut Fixture, ns: u64) {
     assert_eq!(f.ret(308, [ns, 0x4000_0000, 0, 0, 0, 0]), 0);
+}
+/// Two namespaces where A goes to B's 2001:db8:9::9 by a multipath route
+/// through 2001:db8::2, which answers, and 2001:db8::3, which nobody has;
+/// B listens on port 7000 with `backlog`, if any, and A's 16 nonblocking
+/// sockets connect at 10 seconds. A's loopback is up, for ICMP's host
+/// unreachable to come.
+struct SynRetries {
+    f: Fixture,
+    ns_b: u64,
+    listener: Option<u64>,
+    clients: Vec<u64>,
+    /// Each client's state just after `connect`.
+    first: Vec<(i32, bool)>,
+    /// The connections whose first SYN took the hop that does not answer.
+    waiting: Vec<u64>,
+}
+impl SynRetries {
+    const START: u64 = 10_000_000_000;
+    fn new(backlog: Option<u64>) -> Self {
+        let mut f = Fixture::new();
+        *f.host.random.lock().unwrap() = Some(0);
+        let (ns_a, ns_b) = pair_of_namespaces(&mut f);
+        let attribute = |kind: u16, value: &[u8]| {
+            let mut out = (4 + value.len() as u16).to_le_bytes().to_vec();
+            out.extend(kind.to_le_bytes());
+            out.extend(value);
+            out.resize(out.len().next_multiple_of(4), 0);
+            out
+        };
+        let request = |f: &mut Fixture, kind: u16, payload: &[u8]| {
+            let fd = f.ret(41, [16, 3, 0, 0, 0, 0]);
+            let len = netlink_request(f, DATA, kind, 0x405, 1, payload);
+            assert_eq!(f.ret(44, [fd, DATA, len, 0, 0, 0]), len);
+            assert_eq!(netlink_replies(f, fd)[0].4[..4], [0; 4], "{kind}");
+            assert_eq!(f.ret(3, [fd, 0, 0, 0, 0, 0]), 0);
+        };
+        let far = {
+            let mut ip = documentation(9);
+            ip[5] = 9;
+            ip
+        };
+        enter(&mut f, ns_b);
+        let mut address = vec![10, 128, 2, 0];
+        address.extend(1001u32.to_le_bytes());
+        address.extend(attribute(2, &far));
+        request(&mut f, 20, &address);
+        let mut name = [0u8; 28];
+        name[..4].copy_from_slice(&[10, 0, 0x1b, 0x58]);
+        name[8..24].copy_from_slice(&far);
+        f.mem.write(GuestAddr(DATA + 0x200), &name).unwrap();
+        let listener = backlog.map(|backlog| {
+            let listener = f.ret(41, [10, 1 | 0x800, 0, 0, 0, 0]);
+            assert_eq!(f.ret(49, [listener, DATA + 0x200, 28, 0, 0, 0]), 0);
+            assert_eq!(f.ret(50, [listener, backlog, 0, 0, 0, 0]), 0);
+            listener
+        });
+        enter(&mut f, ns_a);
+        let lo = [0u32, 1, 1, 1].map(u32::to_le_bytes).concat();
+        request(&mut f, 16, &lo);
+        let mut hops = Vec::new();
+        for last in [2, 3] {
+            let gateway = attribute(5, &documentation(last));
+            hops.extend((8 + gateway.len() as u16).to_le_bytes());
+            hops.extend([0, 0]);
+            hops.extend(1000i32.to_le_bytes());
+            hops.extend(gateway);
+        }
+        let mut route = vec![10, 64, 0, 0, 254, 3, 0, 1, 0, 0, 0, 0];
+        route.extend(attribute(1, &far));
+        route.extend(attribute(9, &hops));
+        request(&mut f, 24, &route);
+        let mut this = Self {
+            f,
+            ns_b,
+            listener,
+            clients: Vec::new(),
+            first: Vec::new(),
+            waiting: Vec::new(),
+        };
+        this.at(0);
+        this.clients = (0..16)
+            .map(|_| {
+                let f = &mut this.f;
+                let fd = f.ret(41, [10, 1 | 0x800, 0, 0, 0, 0]);
+                f.mem.write(GuestAddr(DATA + 0x200), &name).unwrap();
+                let r = f.ret(42, [fd, DATA + 0x200, 28, 0, 0, 0]);
+                assert!(r == 0 || r == Errno(115).to_syscall_return(), "{r:#x}");
+                fd
+            })
+            .collect();
+        let first = this.states(&this.clients.clone());
+        // A SYN to the hop that answers is answered at once; one to the
+        // other waits.
+        this.waiting = this
+            .clients
+            .iter()
+            .zip(&first)
+            .filter(|(_, state)| **state == (0, false))
+            .map(|(&fd, _)| fd)
+            .collect();
+        // Some took each hop first.
+        assert!(
+            !this.waiting.is_empty() && this.waiting.len() < this.clients.len(),
+            "{first:?}"
+        );
+        this.first = first;
+        this
+    }
+    /// Runs what is due `millis` after the start.
+    fn at(&mut self, millis: u64) {
+        let now = Self::START + millis * 1_000_000;
+        self.f.host.now.store(now, Ordering::SeqCst);
+        let deadlines = Arc::clone(&self.f.kernel.files.readiness.deadlines);
+        deadlines.run(|| Some(now));
+    }
+    /// Each socket's `SO_ERROR`, and whether it is connected
+    /// (`getpeername`).
+    fn states(&mut self, fds: &[u64]) -> Vec<(i32, bool)> {
+        let f = &mut self.f;
+        fds.iter()
+            .map(|&fd| {
+                f.mem
+                    .write(GuestAddr(DATA + 0x300), &28u32.to_le_bytes())
+                    .unwrap();
+                let peer = f.ret(52, [fd, DATA + 0x200, DATA + 0x300, 0, 0, 0]);
+                (int_option(f, fd, 1, 4).1, peer == 0)
+            })
+            .collect()
+    }
+    /// The connections B's listener takes from its queue.
+    fn accept(&mut self) -> usize {
+        let listener = self.listener.unwrap();
+        enter(&mut self.f, self.ns_b);
+        (0..self.clients.len())
+            .take_while(|_| self.f.ret(43, [listener, 0, 0, 0, 0, 0]) < 1024)
+            .count()
+    }
+}
+/// An IPv6 SYN sent again after a timeout draws a new hash and route, as
+/// Linux master's (`__sk_rethink_txhash_reset_dst`): a connection whose
+/// first SYN took the hop that does not answer may take the other at 1 or
+/// 2 seconds, and opens then; one that took the same hop each time fails
+/// at 3 seconds with the neighbour (`EHOSTUNREACH`).
+#[test]
+fn an_ipv6_syn_sent_again_may_take_another_hop() {
+    let mut t = SynRetries::new(Some(64));
+    let waiting = t.waiting.clone();
+    t.at(999);
+    assert!(t.states(&waiting).iter().all(|&state| state == (0, false)));
+    t.at(2_999);
+    let later = t.states(&waiting);
+    let opened = later.iter().filter(|&&state| state == (0, true)).count();
+    assert!(opened > 0, "{later:?}");
+    t.at(3_000);
+    for (error, connected) in t.states(&waiting) {
+        assert!(connected || error == 113, "{error} {connected}");
+    }
+    // Each one that opened is in the listener's queue.
+    let connected = t.clients.len() - waiting.len() + opened;
+    assert_eq!(t.accept(), connected);
+}
+/// A SYN sent again by another hop to a port nobody listens on is refused
+/// as a first SYN is: the connection fails with `ECONNREFUSED`, and B
+/// counts the SYN and its reset as for any other refusal.
+#[test]
+fn an_ipv6_syn_sent_again_by_another_hop_may_be_refused() {
+    let mut t = SynRetries::new(None);
+    // Those whose first SYN took the hop that answers are refused at once.
+    let refused_first = t.clients.len() - t.waiting.len();
+    assert!(
+        t.first
+            .iter()
+            .all(|&state| state == (111, false) || state == (0, false))
+    );
+    let waiting = t.waiting.clone();
+    t.at(3_000);
+    let last = t.states(&waiting);
+    let refused = last.iter().filter(|&&state| state == (111, false)).count();
+    assert!(refused > 0, "{last:?}");
+    assert!(
+        last.iter()
+            .all(|&state| state == (111, false) || state == (113, false)),
+        "{last:?}"
+    );
+    // B's counts: a segment in, one out and a reset sent, for each.
+    enter(&mut t.f, t.ns_b);
+    let each = [0, 0, 0, 0, 0, 1, 1, 0, 0, 1, 0];
+    let total = (refused_first + refused) as u64;
+    assert_eq!(tcp_counts(&mut t.f), each.map(|count| count * total));
+}
+/// A SYN sent again by another hop to a listener whose queue is full waits
+/// for room as a first SYN does: one sent again once there is room opens
+/// its connection, and the rest time out (`ETIMEDOUT`) at 131 seconds, as
+/// a queue of one leaves room for one each time.
+#[test]
+fn an_ipv6_syn_sent_again_by_another_hop_may_wait_for_room() {
+    let mut t = SynRetries::new(Some(0));
+    // A's SYNs that the full queue dropped: of those that took the hop that
+    // answers, until one sent again by that hop joins them. Nobody accepts
+    // before 4 seconds, and none gives up before 131.
+    let syns = |t: &SynRetries| {
+        let namespaces = t.f.kernel.group.namespaces(t.f.thread.tid);
+        namespaces.net.sockets.network.get().unwrap().syns()
+    };
+    let dropped = syns(&t);
+    let waiting = t.waiting.clone();
+    t.at(2_999);
+    assert!(syns(&t) > dropped, "{dropped}");
+    t.at(3_000);
+    // One that took the other hop while the queue was full still waits.
+    let queued: Vec<u64> = waiting
+        .iter()
+        .zip(t.states(&waiting))
+        .filter(|(_, state)| *state == (0, false))
+        .map(|(&fd, _)| fd)
+        .collect();
+    assert!(!queued.is_empty());
+    // Taking the connections leaves room, and each SYN sent again then
+    // opens its connection.
+    for millis in (4_000..=145_000).step_by(1_000) {
+        t.accept();
+        t.at(millis);
+    }
+    let last = t.states(&queued);
+    assert!(
+        last.iter()
+            .all(|&state| state == (0, true) || state == (110, false)),
+        "{last:?}"
+    );
+    assert!(last.contains(&(0, true)), "{last:?}");
 }
 #[test]
 fn each_namespace_counts_its_own_side_of_a_tcp_connection() {

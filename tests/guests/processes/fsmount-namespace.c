@@ -232,6 +232,46 @@ static void kept(const char *label) {
     mounts(label);
 }
 
+/* What a process that enters the namespace finds once its root is
+   detached: the nullfs below. */
+static void emptied(const char *label) {
+    char cwd[64];
+    struct stat root = {0};
+    int error = failed(stat("/", &root));
+    printf("%s cwd=%s stat=%d mode=%o\n", label, getcwd(cwd, sizeof cwd) ? cwd : "-", error, root.st_mode);
+    mounts(label);
+}
+
+/* MNT_DETACH takes each mount off the one it was on: the working directory
+   stays on the mount on /below, which the root no longer leads to. */
+static void apart(const char *label) {
+    int directory = failed(mkdir("/below", 0755)), mount_error = failed(mount("below", "/below", "tmpfs", 0, NULL));
+    int file = written("/below/x"), into = failed(chdir("/below"));
+    int detached = failed(umount2("/", MNT_DETACH));
+    int here = failed(access("x", F_OK)), there = failed(access("/below/x", F_OK)), root = written("/file");
+    printf("%s mkdir=%d mount=%d file=%d chdir=%d umount=%d here=%d there=%d write=%d\n", label, directory,
+           mount_error, file, into, detached, here, there, root);
+    mounts(label);
+}
+
+/* With the power over the namespace, MNT_DETACH takes its root off the
+   nullfs below, and the caller stays on it. */
+static void detach_root(void) {
+    int context = made("64k"), fd = mounted(context, NAMESPACE, 0);
+    printf("detach fsmount=%d\n", failed(fd));
+    entered("detach", fd, kept);
+    entered("detached", fd, emptied);
+    close(fd);
+    close(context);
+    context = made("64k");
+    fd = mounted(context, NAMESPACE, 0);
+    printf("apart fsmount=%d\n", failed(fd));
+    entered("apart", fd, apart);
+    entered("apart after", fd, emptied);
+    close(fd);
+    close(context);
+}
+
 static int set(const char *name, const char *value) {
     int fd = openat(proc, name, O_WRONLY);
     int error = failed(fd);
@@ -296,6 +336,7 @@ int main(void) {
     close(context);
     attribute_rows();
     reconfigured();
+    detach_root();
     below();
     return 0;
 }

@@ -379,7 +379,7 @@ pub(super) fn connect_args(net: &Net) -> Option<[u8; 24]> {
         return None;
     };
     let mut args = [0; 24];
-    let Some(family) = raw.first_chunk::<2>().map(|b| u16::from_le_bytes(*b)) else {
+    let Some(family) = crate::inet::family_of(raw) else {
         return Some(args);
     };
     args[..4].copy_from_slice(&u32::from(family).to_le_bytes());
@@ -1321,7 +1321,7 @@ fn transfer(
     let call_flags = *msg_flags | MSG_DONTWAIT;
     // A receive that waits for the rest of its buffer keeps it.
     let chosen = match *group {
-        Some(bgid) if !send && picked.is_none() => match select(c, ring, bgid, *len, true) {
+        Some(bgid) if !send && picked.is_none() => match select(ring, bgid, *len, true) {
             Ok(chosen) => Some(chosen),
             Err(e) => return Issued::Done(-e.0, 0, true),
         },
@@ -1333,7 +1333,7 @@ fn transfer(
         && let Some(bgid) = *group
         && picked.is_none()
     {
-        match super::select_send(c, ring, bgid, *len, *bundle) {
+        match super::select_send(ring, bgid, *len, *bundle) {
             Ok(chosen) => *picked = Some(chosen),
             Err(e) => return Issued::Done(-e.0, 0, true),
         }
@@ -1481,7 +1481,7 @@ fn transfer(
             {
                 // A selected buffer is used now, and kept as it is left.
                 if let Some(chosen) = &chosen {
-                    give_back(c, ring, chosen, &Ok(n));
+                    give_back(ring, chosen, &Ok(n));
                     *picked = Some(Picked {
                         bid: chosen.bid,
                         pieces: vec![(at, count as usize)],
@@ -1534,7 +1534,7 @@ fn transfer(
             recycle(ring, chosen);
         } else {
             let filled = (res as u64).min(u64::from(count));
-            cflags |= give_back(c, ring, chosen, &Ok(filled));
+            cflags |= give_back(ring, chosen, &Ok(filled));
         }
     }
     if let Some(picked) = &*picked {
@@ -1634,7 +1634,7 @@ fn receive_bundle(
                 if let Some(left) = left(*done).filter(|&left| left != 0) {
                     max = if max == 0 { left } else { max.min(left) };
                 }
-                match super::select_receive(c, ring, *bgid, max) {
+                match super::select_receive(ring, *bgid, max) {
                     Ok(received) => Some(received),
                     Err(e) => {
                         *inq = None;
@@ -1672,7 +1672,7 @@ fn receive_bundle(
                 // kept ones stay kept.
                 match &received {
                     Some(received) if e == Errno::EAGAIN || *done == 0 => {
-                        super::put_received(c, ring, received, 0);
+                        super::put_received(ring, received, 0);
                     }
                     Some(_) => {}
                     None => *picked = held,
@@ -1704,7 +1704,7 @@ fn receive_bundle(
             && received.as_ref().is_none_or(super::Received::can_wait);
         let these = match &received {
             Some(received) if n == 0 && *done != 0 => received.unused(),
-            Some(received) => super::put_received(c, ring, received, n.min(room)),
+            Some(received) => super::put_received(ring, received, n.min(room)),
             None => held.as_ref().map_or(0, Picked::flags),
         };
         // The first try's buffer, and whether the last left some.
@@ -1715,7 +1715,7 @@ fn receive_bundle(
         let emptied = held.as_ref().map_or_else(
             || {
                 let received = received.as_ref();
-                received.is_some_and(|received| received.emptied(c, ring))
+                received.is_some_and(|received| received.emptied(ring))
             },
             |held| held.emptied,
         );
@@ -1815,7 +1815,7 @@ fn receive_messages(
     if !polled && flags & RECVSEND_POLL_FIRST != 0 {
         return (Issued::Again(mask), false);
     }
-    let chosen = match select(c, ring, bgid, len, true) {
+    let chosen = match select(ring, bgid, len, true) {
         Ok(chosen) => chosen,
         Err(e) => return (Issued::Done(-e.0, 0, true), true),
     };
@@ -1867,7 +1867,7 @@ fn receive_messages(
         }
     };
     let res = head + n.min(payload);
-    let mut cflags = give_back(c, ring, &chosen, &Ok(res));
+    let mut cflags = give_back(ring, &chosen, &Ok(res));
     if crate::sockets::inq_hint(file).is_some_and(|inq| inq > 0) {
         cflags |= CQE_F_SOCK_NONEMPTY;
     }

@@ -441,7 +441,12 @@ kernel.
   while a shared mapping that may write shows the memfd, and a shared mapping
   of a memfd sealed against writes cannot become writable (`EACCES`).
   `F_SEAL_EXEC` on an executable memfd, which seals writes too, gives `EBUSY`
-  then as well, as since Linux 7.1; earlier kernels add the seals.
+  then as well, as since Linux 7.1; earlier kernels add the seals. As a
+  tmpfs file, a memfd takes its times from the realtime clock and keeps
+  `user.*`, `trusted.*` and `security.*` extended attributes, with no
+  limit on their room, as the kernel's own mount has none, and a
+  `truncate` or an attribute call through its link in `/proc/self/fd`
+  reaches the memfd itself.
 
 - `memfd_secret` makes a file as Linux's secretmem does: regular, empty,
   mode 0600 and one link, open for reading and writing, `/secretmem
@@ -569,6 +574,15 @@ kernel.
   zombie keeps the dumpability it had for that check, and for `kcmp`,
   `pidfd_getfd`, `migrate_pages` and `move_pages`, as Linux 7.1 and later keep
   it (before, a process with no memory left skipped it).
+
+- `FUTEX_ROBUST_UNLOCK` (Linux master) on `WAKE` or `WAKE_BITSET` sets the
+  word to 0 once its address is checked, then clears the robust list's
+  pending operation that the fifth argument points at, and only then wakes,
+  so an owner that ends right after the unlock leaves nothing to mark. With
+  `FUTEX_ROBUST_LIST32` the pending operation is 4 bytes. Any other command
+  with it gives `ENOSYS`. A word or a pending operation it cannot write gives
+  `EFAULT`, and one of the caller's own list's head lets go of the list, as
+  Linux does.
 
 - `futex`, `epoll` and `eventfd` are implemented inside paludarium, not with the
   host's equivalents, so they behave the same on macOS, Windows and in
@@ -1146,11 +1160,27 @@ kernel.
   `EAGAIN`, while a stream send of no bytes passes nothing and gives 0.
   Descriptors already waiting are still read.
 
+- Every AF_UNIX socket takes `SO_RIGHTS_NOTRUNC`, as Linux master does,
+  as an `int` of exactly 4 bytes, 0 or 1: another length is `EINVAL` before
+  the value is read, another value `EINVAL` too, and the option cannot be
+  read (`ENOPROTOOPT`). On Linux it gives a receiver the error in the place
+  of a descriptor a security module refuses, where the descriptors would be
+  cut off there; nothing refuses a descriptor here, so it changes no
+  message and is not kept.
+
+- `SO_INQ` is an AF_UNIX stream's alone (`ENOPROTOOPT` on another kind),
+  an `int` of exactly 4 bytes, 0 or 1 (`EINVAL` otherwise), and cannot be
+  read (`ENOPROTOOPT`). On, each `recvmsg` that reads, or finds the end of
+  the stream, ends its control messages with `SCM_INQ`, an `int` of the
+  bytes left to read, the out-of-band byte included, cut as any message
+  with too little room; a read of the out-of-band byte, or one that fails,
+  has none.
+
 - A socket a listener accepts takes the listener's `SO_PASSCRED`,
-  `SO_PASSPIDFD`, `SO_PASSPIDFD_THREAD`, `SO_PASSSEC` and `SO_PASSRIGHTS`
-  as they were when the client connected. An inet socket refuses these
-  five options both ways with `EOPNOTSUPP`, as Linux takes them only on
-  AF_UNIX.
+  `SO_PASSPIDFD`, `SO_PASSPIDFD_THREAD`, `SO_PASSSEC` and `SO_PASSRIGHTS`,
+  and its `SO_INQ`, as they were when the client connected. An inet socket
+  refuses the first five options both ways with `EOPNOTSUPP`, as Linux
+  takes them only on AF_UNIX.
 
 - `SO_RCVTIMEO` and `SO_SNDTIMEO` (and their `_NEW` forms) limit how long a
   blocking `recv`, `read`, `send` or `write` on the socket waits, as on
@@ -3811,7 +3841,14 @@ kernel.
   does. The caller's root without `MNT_DETACH` needs `CAP_SYS_ADMIN` over
   its superblock's user namespace (`EPERM`), and then stays mounted: its
   superblock is remounted read-only (`do_umount_root`, `EBUSY` with a file
-  open for writing on it).
+  open for writing on it). The root of a namespace that
+  `FSMOUNT_NAMESPACE` or `OPEN_TREE_NAMESPACE` made comes off the empty
+  nullfs below it, as on Linux master, and so does each mount on it, each
+  apart from the mount it was on: whoever has a root or a working
+  directory on one stays there, though the root no longer leads to the
+  others and its `mountinfo` lists none of them, and a process that
+  enters the namespace after finds the nullfs (`EBUSY` without
+  `MNT_DETACH` while it is in use or has mounts on it).
 
 - `unshare` with `CLONE_FILES` gives the thread its own descriptor table, and
   with `CLONE_FS` its own working directory and umask, as Linux. With
@@ -4060,7 +4097,17 @@ kernel.
     `netlink_setsockopt`, a value shorter than an `int` is 0. With
     `NETLINK_PKTINFO`, `recvmsg` gives each datagram's group (0 for one
     to the socket's own port) in a `SOL_NETLINK` `NETLINK_PKTINFO` control
-    message, or `MSG_CTRUNC` when it does not fit.
+    message, or `MSG_CTRUNC` when it does not fit. `SO_PASSCRED` and
+    `SO_PASSSEC` (an `int`, `EINVAL` for less) can be set too, as Linux's
+    `sk_may_scm_recv` lets netlink have them: with the first, `recvmsg`
+    gives the sender's credentials in an `SCM_CREDENTIALS` control message,
+    all 0 for the kernel's messages, and for another socket's the process
+    ID as the sender's PID namespace numbered it and its real user and
+    group IDs, as the receiver's user namespace shows them; a datagram has
+    no security ID, so the second adds no `SCM_SECURITY`. With either and
+    no control buffer, `recvmsg` sets `MSG_CTRUNC`. The socket has no peer:
+    `SO_PEERCRED` is process 0 and IDs of -1, and `SO_PEERGROUPS` and
+    `SO_PEERPIDFD` are `ENODATA`.
     `NETLINK_BROADCAST_ERROR` is only kept, as no notification here tells
     anyone that it was not delivered. A message from the kernel that
     finds the receive buffer full is dropped, with `ENOBUFS` for the next
@@ -4535,7 +4582,9 @@ kernel.
     `RTM_GETROUTE` asks for too; a socket's packets hash as it is bound,
     `::` unbound, with no flow label, but under policy 0 a TCP
     connection's by its socket's random hash, and its listener's answers by
-    their request's, as on Linux master (`ip6_ecmp_set_mp_hash`); a reset
+    their request's, as on Linux master (`ip6_ecmp_set_mp_hash`), and a SYN
+    sent again after a timeout draws a new one and looks the route up anew
+    (`__sk_rethink_txhash_reset_dst`); a reset
     from a port nobody listens on has none and hashes as its flow. One unbound takes the source of
     the hop that gives (`ip6_dst_lookup_tail`). ICMPv6's port unreachable is
     looked up with the datagram it tells of (`icmp6_send`), hashed as IPv4's
@@ -5221,7 +5270,8 @@ kernel.
     `getsockopt` of a level but `SOL_SOCKET` and `SOL_MCTP` are `EINVAL`.
     `SO_PASSCRED`, `SO_PASSSEC`, `SO_PASSPIDFD` and `SO_PASSRIGHTS`, which
     Linux takes only on AF_UNIX, are `EOPNOTSUPP` both ways, and
-    `SO_PEERPIDFD` is `ENODATA`, as the socket has no peer process.
+    `SO_PEERPIDFD` and `SO_PEERGROUPS` are `ENODATA`, and `SO_PEERCRED`
+    process 0 and IDs of -1, as the socket has no peer.
 
 - The machine has one NUMA node, node 0. `set_mempolicy` and `mbind` take
   every mode Linux 6.9 has, with its flags, and check the node mask as Linux
@@ -5459,7 +5509,11 @@ kernel.
   which gives a symbolic link `EOPNOTSUPP` since its mode cannot change, and
   `AT_EMPTY_PATH`; glibc's `lchmod` calls it first. `stat` reports only the modification time, with access
   and change times of 0; the host still records both times it is given for a
-  file in a mounted directory. The umask is shared by threads, as `CLONE_FS` shares it on
+  file in a mounted directory. A pipe and a socket keep the modification
+  time `futimens` gives them, or `utimensat` through the descriptor's link,
+  as Linux's `simple_setattr` does; a socket's is 0 until then, as
+  `sock_alloc` leaves it. A FIFO's descriptor sets its file's times, and
+  the times set on a FIFO's file show in its open descriptors too. The umask is shared by threads, as `CLONE_FS` shares it on
   Linux. `fsync` and `fdatasync` succeed on files and directories and give
   `EINVAL` on pipes, sockets and terminals; `fadvise64` is accepted as a hint
   (`EINVAL` for a negative offset or length).
@@ -5566,6 +5620,8 @@ kernel.
   `O_PATH | O_NOFOLLOW` descriptor holds is not followed again: its mode
   cannot change (`EOPNOTSUPP`), `chdir` finds no directory (`ENOTDIR`),
   `truncate` no regular file (`EINVAL`) and `execve` gives `ELOOP`.
+  `fstat` of such a descriptor shows the link as it is now, with a time or
+  an owner set on it since the open, as Linux reads the link's inode.
 
 - Inside a path, a link in `/proc/self/fd` (or `/dev/fd`), `/proc/self/cwd`
   and `/proc/self/exe` is jumped through as Linux's `nd_jump_link` does:
@@ -7033,7 +7089,10 @@ kernel.
   pipe and a pidfd. A pidfd opens as another description of its process,
   as root opens it (pidfs has no `open` of its own): with the access it is
   opened with and `O_NONBLOCK` of its own, even after the process is
-  reaped. Linux checks the inode's mode first, root's 0600 (0700 for a
+  reaped. With `O_PATH` it is a descriptor of its path alone, which the
+  calls that take a pidfd (`pidfd_send_signal`, `waitid`'s `P_PIDFD`,
+  `pidfd_getfd`, `process_madvise`, `process_mrelease`, `setns`, `ioctl`)
+  refuse with `EBADF`, and whose fdinfo shows no process. Linux checks the inode's mode first, root's 0600 (0700 for a
   pidfd), so another user gets `EACCES`; paludarium opens it as for root.
   A removed file of a directory mounted from a host other than Linux,
   which Linux can open, gives `ENXIO` here.
@@ -8818,9 +8877,20 @@ kernel.
   wait for it ends with `ECHILD`); it takes no exit signal and no
   `CLONE_PARENT`, and the child may not use `CLONE_PARENT` itself
   (`EINVAL`). `CLONE_NNP` gives the child `no_new_privs`. Neither goes
-  with `CLONE_THREAD` (`EINVAL`). `clone` itself reads only
+  with `CLONE_THREAD` (`EINVAL`). `CLONE_PIDFD` puts a close-on-exec pidfd
+  of the child (of the thread itself with `CLONE_THREAD`) in the caller's
+  table, not in the child's own copy of it, and writes its number:
+  `clone` where `CLONE_PARENT_SETTID` writes the ID, so the two do not go
+  together, `clone3` at its own address, which may not be that one; nor
+  does it go with `CLONE_DETACHED` (`EINVAL`). Where the number cannot be
+  written no child is made (`EFAULT`). Linux master's
+  `CLONE_PIDFD_AUTOKILL` needs `CLONE_PIDFD` and `CLONE_AUTOREAP`, not
+  `CLONE_THREAD` (`EINVAL`), and without `CLONE_NNP` CAP_SYS_ADMIN
+  (`EPERM`); its pidfd shows `O_TRUNC` in `F_GETFL`, and once its last
+  descriptor closes the child gets `SIGKILL`. `clone` itself reads only
   the low 32 bits of its flags, as in Linux, so `CLONE_CLEAR_SIGHAND`,
-  `CLONE_AUTOREAP` and `CLONE_NNP` are `clone3`'s alone.
+  `CLONE_AUTOREAP`, `CLONE_NNP` and `CLONE_PIDFD_AUTOKILL` are `clone3`'s
+  alone.
 
 - `prctl` supports `PR_SET_NAME`/`PR_GET_NAME` (a name of up to 15 bytes per
   thread, taken from the program's file name at `execve` and inherited by new

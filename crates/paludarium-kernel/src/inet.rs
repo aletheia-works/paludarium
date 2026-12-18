@@ -98,8 +98,40 @@ struct Fail {
     start: u64,
     at: u64,
     error: Errno,
+    /// For IPv6, what its SYN sent again takes to look its route up anew
+    /// ([`InetSocket::repath`]).
+    repath: Option<Repath>,
+}
+/// A SYN sent again ([`InetSocket::repath`]): the connecting stream, when
+/// its first SYN went, and how many of [`SYN_RETRIES`] it has made.
+type Retrying<'a> = (&'a Arc<Stream>, u64, usize);
+/// An IPv6 connection's SYN that no answer came to, which each try after a
+/// timeout sends with a new flow hash, so that a multipath route may take
+/// another hop (Linux master's `tcp_write_timeout`:
+/// `__sk_rethink_txhash_reset_dst`, since 658eb696544c makes that hash
+/// choose the hop).
+struct Repath {
+    to: SocketAddr,
+    from: SocketAddr,
+    /// The binding the socket had before it connected.
+    bound: Option<SocketAddr>,
+    /// The hop its last SYN went to: the veth end, and the neighbour.
+    hop: (i32, Ipv6Addr),
+    /// How many of [`SYN_RETRIES`] it has made.
+    tries: usize,
 }
 impl Fail {
+    /// When its SYN is next sent again, if that comes before it fails.
+    fn next_try(&self) -> Option<u64> {
+        let repath = self.repath.as_ref()?;
+        let seconds = SYN_RETRIES.get(repath.tries)?;
+        let at = self.start.saturating_add(seconds * 1_000_000_000);
+        (at < self.at).then_some(at)
+    }
+    /// When something next happens to it: a try, or its failure.
+    fn due(&self) -> u64 {
+        self.next_try().map_or(self.at, |at| at.min(self.at))
+    }
     /// The connecting stream, unless it has gone or stopped connecting.
     fn waiting(&self) -> Option<Arc<Stream>> {
         let stream = self.stream.upgrade();
@@ -3525,6 +3557,9 @@ pub(crate) struct InetSocket {
     /// `fchown`, and whose thread made it (`sock_alloc`).
     uid: AtomicU32,
     gid: AtomicU32,
+    /// The modification time `futimens` gives it; 0 until then, as
+    /// `sock_alloc` leaves it.
+    mtime: Mutex<i128>,
     state: Mutex<State>,
     options: Mutex<Options>,
     signals: Arc<Signals>,
@@ -3562,6 +3597,7 @@ impl InetSocket {
             flags: AtomicU32::new(2 | (flags & NONBLOCK)),
             inode: crate::files::anonymous_inode(),
             mode: AtomicU32::new(0o140777),
+            mtime: Mutex::new(0),
             uid: AtomicU32::new(0),
             gid: AtomicU32::new(0),
             state: Mutex::new(State::default()),
@@ -5953,13 +5989,27 @@ impl InetSocket {
             .fails
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .extract_if(.., |fail| fail.at <= now || fail.waiting().is_none())
+            .extract_if(.., |fail| fail.due() <= now || fail.waiting().is_none())
             .collect();
         for mut fail in failing {
             let client = fail.client.upgrade();
             let Some(stream) = fail.waiting() else {
                 continue;
             };
+            // Its SYNs sent again before it fails, each of which may find
+            // another hop that answers.
+            let mut answered = false;
+            while let Some(client) = &client
+                && fail.next_try().is_some_and(|at| at <= now)
+            {
+                if client.repath(&mut fail, &stream) {
+                    answered = true;
+                    break;
+                }
+            }
+            if answered {
+                continue;
+            }
             while fail.at <= now && fail.error == EHOSTUNREACH {
                 let v6 = plain(fail.from).is_ipv6();
                 let (mib, waited) = (&self.network.mib, fail.waited());
@@ -5977,7 +6027,7 @@ impl InetSocket {
                 self.gives_up(&stream, fail.error);
                 continue;
             }
-            let at = fail.at;
+            let at = fail.due();
             self.network
                 .fails
                 .lock()
@@ -6687,7 +6737,7 @@ impl InetSocket {
         // the connection leaves from.
         let bound = s.bound;
         let from = self.loopback_source(s, to, options)?;
-        Ok(self.join(&self.network, s, (bound, from), to, options, None))
+        Ok(self.join(&self.network, s, (bound, from), to, options, (None, None)))
     }
     /// A connection to `to` out through the veth end `index`, or `lo`,
     /// from the address its route leaves from on a port bound now, as on
@@ -6768,7 +6818,7 @@ impl InetSocket {
                     ..crate::multipath::Flow::socket(FLOW_TCP, to.port(), from.port())
                 };
                 there.reply(&answer, from.ip(), to.ip(), keys, self.now());
-                let joined = self.join(&there, s, (bound, from), to, options, Some(index));
+                let joined = self.join(&there, s, (bound, from), to, options, (Some(index), None));
                 if joined.is_none() {
                     // The SYN, and the reset that answers it
                     // (`tcp_v4_send_reset`, of no options).
@@ -6800,15 +6850,29 @@ impl InetSocket {
                     .lock()
                     .unwrap_or_else(PoisonError::into_inner);
                 fails.retain(|fail| fail.waiting().is_some());
-                fails.push(Fail {
+                let fail = Fail {
                     stream: Arc::downgrade(&stream),
                     client: Weak::clone(&self.this),
                     from: from.ip(),
                     start: now,
                     at,
                     error: failing.1,
-                });
-                self.try_at(at);
+                    repath: match to.ip() {
+                        IpAddr::V6(ip) => {
+                            let hop = self.network.next_hop6(index, ip, &flow, Some(now));
+                            Some(Repath {
+                                to,
+                                from,
+                                bound,
+                                hop: (index, hop),
+                                tries: 0,
+                            })
+                        }
+                        IpAddr::V4(_) => None,
+                    },
+                };
+                self.try_at(fail.due());
+                fails.push(fail);
             }
             // Without the host's clock no time passes: it fails at once.
             None => self.gives_up(&stream, failing.1),
@@ -6829,7 +6893,9 @@ impl InetSocket {
     /// `there`'s namespace: in its queue, or, when that is full, to be
     /// tried again ([`InetSocket::retry_syns`]). `None`, with the port
     /// given back to the binding `bound` had, when none listens there.
-    /// On the `loopback`, the answer goes out through it.
+    /// On the `loopback`, the answer goes out through it. A SYN sent again
+    /// ([`Self::repath`]) is that of the connecting stream `retrying` names,
+    /// with when its first went and how many tries it has made.
     fn join(
         &self,
         there: &Arc<Network>,
@@ -6837,7 +6903,7 @@ impl InetSocket {
         (bound, from): (Option<SocketAddr>, SocketAddr),
         to: SocketAddr,
         options: &Options,
-        veth: Option<i32>,
+        (veth, retrying): (Option<i32>, Option<Retrying<'_>>),
     ) -> Option<Arc<Stream>> {
         let loopback = veth.is_none();
         // The device it comes in on there: the peer of the end it goes out
@@ -6872,10 +6938,16 @@ impl InetSocket {
         let locked = state.port_locked;
         let filtering = state.filtering.clone();
         let listen = state.listen.as_mut()?;
-        let stream = Stream::new(to);
-        stream.set_waker(stream_waker(&self.signals, &self.hub, &stream));
-        stream.set_clock(realtime(&self.host));
-        size_buffers(&stream, options);
+        let stream = match retrying {
+            Some((stream, ..)) => Arc::clone(stream),
+            None => {
+                let stream = Stream::new(to);
+                stream.set_waker(stream_waker(&self.signals, &self.hub, &stream));
+                stream.set_clock(realtime(&self.host));
+                size_buffers(&stream, options);
+                stream
+            }
+        };
         let link = Arc::new(OnceLock::new());
         s.link = Some((Arc::clone(&link), 0));
         self.ports().attach(&self.this, (&link, 0));
@@ -6924,9 +6996,10 @@ impl InetSocket {
         if open {
             listener.arrived();
         }
+        let first = retrying.map(|(_, start, tries)| (start, tries));
         if arrived {
             // Its client's side goes on from here.
-        } else if let Some(start) = self.now() {
+        } else if let Some((start, tries)) = first.or_else(|| Some((self.now()?, 0))) {
             let mut syns = self
                 .network
                 .syns
@@ -6943,7 +7016,7 @@ impl InetSocket {
                 veth,
                 client: Weak::clone(&self.this),
                 start,
-                tries: 0,
+                tries,
             };
             // Those whose client has gone or stopped connecting are forgotten.
             syns.retain(|syn| syn.waiting().is_some());
@@ -7001,6 +7074,87 @@ impl InetSocket {
     fn gives_up(&self, stream: &Stream, error: Errno) {
         self.network.mib.tcp(Tcp::AttemptFails, 1);
         stream.fail(error);
+    }
+    /// The SYN of `fail`'s IPv6 connection, from this socket, sent again
+    /// after a timeout with a new flow hash (`tcp_write_timeout`:
+    /// `__sk_rethink_txhash_reset_dst`), with which its route is looked up
+    /// anew. Where a multipath route then takes another hop, the SYN goes
+    /// out there, and an answer from there goes on as one to the first
+    /// ([`Self::join`]): a listener's opens the connection, or queues it, a
+    /// reset refuses it. Whether it no longer waits for `fail`.
+    fn repath(&self, fail: &mut Fail, stream: &Arc<Stream>) -> bool {
+        let Some(repath) = fail.repath.as_mut() else {
+            return false;
+        };
+        repath.tries += 1;
+        let (to, from) = (repath.to, repath.from);
+        let options = *self.options();
+        let mut s = self.lock();
+        s.txhash = u32::from_le_bytes(self.random()).max(1);
+        let keys = Self::connecting(&s, to);
+        let device = (options.device, options.device != 0);
+        let (now, IpAddr::V6(ip)) = (self.now(), to.ip()) else {
+            return false;
+        };
+        let Ok(Dest::Veth(index, Cast::Unicast)) =
+            self.network.route(to, Some(from.ip()), device, keys, now)
+        else {
+            return false;
+        };
+        let flow = Flow {
+            src: repath.bound.map(|b| b.ip()),
+            oif: options.device,
+            proto: FLOW_TCP,
+            sport: s.route_sport,
+            dport: to.port(),
+            own_port: from.port(),
+            bound: options.device,
+            port: Some(to.port()),
+            packet: false,
+            socket_hash: s.txhash,
+            answer_hash: u32::from_le_bytes(self.random()).max(1),
+            label: 0,
+        };
+        // The same hop as the last, which has not answered.
+        let hop = (index, self.network.next_hop6(index, ip, &flow, now));
+        if hop == repath.hop {
+            return false;
+        }
+        repath.hop = hop;
+        let Reach::Answered(there, answer) =
+            self.network.reach(index, from.ip(), to.ip(), &flow, now)
+        else {
+            return false;
+        };
+        let keys = crate::multipath::Flow {
+            socket_hash: answer.hash,
+            ..crate::multipath::Flow::socket(FLOW_TCP, to.port(), from.port())
+        };
+        there.reply(&answer, from.ip(), to.ip(), keys, self.now());
+        let retrying = Some((stream, fail.start, repath.tries));
+        let bound = repath.bound;
+        if self
+            .join(
+                &there,
+                &mut s,
+                (bound, from),
+                to,
+                &options,
+                (Some(index), retrying),
+            )
+            .is_none()
+        {
+            // Its reset (`tcp_v6_send_reset`).
+            let link = frames::ETHERNET + 40;
+            self.network.count(index, &[link + frames::SYN]);
+            there.count(
+                self.network.peer_index(index).cast_signed(),
+                &[link + frames::RESET],
+            );
+            there.mib.refuses(&self.network.mib);
+            stream.fail(ECONNREFUSED);
+        }
+        true
     }
     /// A connection the loopback refuses: `ECONNREFUSED`, or for a
     /// nonblocking socket in progress with the error waiting, as Linux's
@@ -7297,6 +7451,7 @@ impl FileHandle for InetSocket {
             mode: self.mode.load(Ordering::SeqCst),
             uid: self.uid.load(Ordering::SeqCst),
             gid: self.gid.load(Ordering::SeqCst),
+            mtime_ns: *self.mtime.lock().unwrap_or_else(PoisonError::into_inner),
             links: 1,
             ..FileStat::default()
         })
@@ -7312,6 +7467,14 @@ impl FileHandle for InetSocket {
         }
         if let Some(gid) = gid {
             self.gid.store(gid, Ordering::SeqCst);
+        }
+        Ok(())
+    }
+    /// `sockfs_setattr` keeps the modification time; the access time is
+    /// not kept, as no file's is here.
+    fn set_times(&self, _: Option<i128>, mtime: Option<i128>) -> Result<(), Errno> {
+        if let Some(mtime) = mtime {
+            *self.mtime.lock().unwrap_or_else(PoisonError::into_inner) = mtime;
         }
         Ok(())
     }
@@ -7922,7 +8085,7 @@ pub(crate) fn read_raw(c: &Context<'_>, at: u64, len: u64) -> Result<Vec<u8>, Er
     Ok(raw)
 }
 /// The family a socket address starts with, if it holds one.
-fn family_of(raw: &[u8]) -> Option<u16> {
+pub(crate) fn family_of(raw: &[u8]) -> Option<u16> {
     Some(u16::from_le_bytes([*raw.first()?, *raw.get(1)?]))
 }
 /// The address and port of a `sockaddr_in`, whatever its family says:
@@ -9800,7 +9963,9 @@ fn size_buffers(stream: &Stream, options: &Options) {
 /// `SO_PASSSEC`, `SO_PASSPIDFD`, `SO_PASSPIDFD_THREAD`, `SO_PASSRIGHTS`
 /// and `SO_PEERPIDFD_THREAD`, which only an AF_UNIX socket records (Linux
 /// master). `SO_PEERPIDFD` finds no peer process
-/// ([`crate::sockets::no_peer_pidfd`]); an unknown name is ENOPROTOOPT.
+/// ([`crate::sockets::no_peer_pidfd`]), nor `SO_PEERCRED`
+/// ([`crate::sockets::NO_PEER_CREDENTIALS`]) and `SO_PEERGROUPS`
+/// (ENODATA); an unknown name is ENOPROTOOPT.
 fn get_option(c: &mut Context<'_>, socket: &InetSocket, a: [u64; 6]) -> Result<u64, Errno> {
     let (level, name, at, len_at) = (a[1], a[2], a[3], a[4]);
     let room =
@@ -9822,6 +9987,9 @@ fn get_option(c: &mut Context<'_>, socket: &InetSocket, a: [u64; 6]) -> Result<u
     let value: Vec<u8> = match (level, name) {
         (1, 16 | 34 | 76 | 83 | 86 | 87) => return Err(EOPNOTSUPP),
         (1, 77) => return Err(crate::sockets::no_peer_pidfd(room)),
+        (1, 17) => crate::sockets::NO_PEER_CREDENTIALS.to_vec(),
+        // `SO_PEERGROUPS`: no peer's credentials (`ENODATA`).
+        (1, 59) => return Err(crate::sockets::ENODATA),
         // `IP_MSFILTER` and `MCAST_MSFILTER`.
         (0, 41 | 48) => return sources::get4(c, socket, name, (at, len_at, room)),
         (41, 48) if socket.family == Family::V6 => {

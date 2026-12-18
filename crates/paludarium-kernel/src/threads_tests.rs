@@ -1190,6 +1190,66 @@ fn futex_wake_counts_before_it_compares() {
     );
     assert_eq!(f.wake(&m, DATA + 2, true, 1, u32::MAX), Err(Errno::EINVAL));
 }
+/// `FUTEX_ROBUST_UNLOCK` on a wake (Linux master since 7010c39d8f): once
+/// the word's key is checked it sets the word to 0 and clears the robust
+/// list's pending operation, 4 bytes of it with `FUTEX_ROBUST_LIST32`, then
+/// wakes; on any other command it is `ENOSYS`, while `FUTEX_ROBUST_LIST32`
+/// alone is only a flag. A pending operation that cannot be cleared is
+/// `EFAULT`, and lets go of the caller's robust list when it is its own.
+#[test]
+fn a_robust_unlock_wake_unlocks_the_word_and_clears_the_pending_operation() {
+    let mut k = kernel();
+    let mut t = thread();
+    let m = memory();
+    let (word_at, pending_at) = (DATA + 0x200, DATA + 0x300);
+    let futex = |k: &mut Kernel, t: &mut Thread, op: u64, at: u64, pending: u64| {
+        set_word(&m, word_at, 7);
+        m.write_u64(GuestAddr(pending_at), u64::MAX).unwrap();
+        k.thread_syscall(t, &m, 202, [at, op, 1, 0, pending, u64::from(u32::MAX)]);
+        let pending = m.read_u64(GuestAddr(pending_at)).unwrap();
+        (t.cpu.gpr[reg::RAX], word(&m, word_at), pending)
+    };
+    let (enosys, efault) = (
+        Errno::ENOSYS.to_syscall_return(),
+        Errno::EFAULT.to_syscall_return(),
+    );
+    // FUTEX_UNLOCK_WAKE_LIST64, shared and private, and the bitset form.
+    for op in [1 | 512, 1 | 512 | 128, 10 | 512 | 128] {
+        assert_eq!(
+            futex(&mut k, &mut t, op, word_at, pending_at),
+            (0, 0, 0),
+            "{op}"
+        );
+    }
+    // FUTEX_UNLOCK_WAKE_LIST32: the pending operation's low 4 bytes.
+    let list32 = futex(&mut k, &mut t, 1 | 512 | 1024 | 128, word_at, pending_at);
+    assert_eq!(list32, (0, 0, 0xffff_ffff_0000_0000));
+    // FUTEX_ROBUST_LIST32 alone is a plain wake.
+    let plain = futex(&mut k, &mut t, 1 | 1024 | 128, word_at, pending_at);
+    assert_eq!(plain, (0, 7, u64::MAX));
+    // FUTEX_ROBUST_UNLOCK on a wait or a requeue.
+    for op in [128 | 512, 3 | 128 | 512] {
+        let refused = futex(&mut k, &mut t, op, word_at, pending_at);
+        assert_eq!(refused, (enosys, 7, u64::MAX), "{op}");
+    }
+    // A misaligned word is EINVAL before anything is written.
+    let misaligned = futex(&mut k, &mut t, 1 | 512 | 128, word_at + 2, pending_at);
+    assert_eq!(misaligned, (Errno::EINVAL.to_syscall_return(), 7, u64::MAX));
+    // A word that cannot be written: EFAULT, the pending operation kept.
+    let unmapped = 0x7000_0000;
+    let faulted = futex(&mut k, &mut t, 1 | 512 | 128, unmapped, pending_at);
+    assert_eq!(faulted, (efault, 7, u64::MAX));
+    // A pending operation that cannot be cleared: EFAULT, the word unlocked;
+    // another's leaves the robust list, the caller's own lets go of it.
+    let head = unmapped - 16;
+    k.group.set_robust_list(t.tid, head);
+    let other = futex(&mut k, &mut t, 1 | 512 | 128, word_at, unmapped + 8);
+    assert_eq!((other.0, other.1), (efault, 0));
+    assert_eq!(k.group.robust_list(t.tid), Some(head));
+    let own = futex(&mut k, &mut t, 1 | 512 | 128, word_at, unmapped);
+    assert_eq!((own.0, own.1), (efault, 0));
+    assert_eq!(k.group.robust_list(t.tid), Some(0));
+}
 #[test]
 fn futex_register_all_checks_every_key_before_any_value() {
     let m = memory();

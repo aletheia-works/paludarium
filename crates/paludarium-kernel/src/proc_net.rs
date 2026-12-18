@@ -883,7 +883,7 @@ fn sockstat(source: &Source, now: Option<u64>, v6: bool) -> String {
 struct Protocol {
     name: &'static str,
     /// Its `obj_size` and `max_header`, as Linux v7.0 for x86-64 is built
-    /// for the CI runners.
+    /// for the CI runners (see [`TCP_SOCK`]).
     size: u32,
     max_header: u32,
     /// `memory_allocated` (TCP's and UDP's) and `memory_pressure` (TCP's).
@@ -973,8 +973,11 @@ const PROTOCOLS: [Protocol; 8] = [
     },
 ];
 /// `sizeof` the sockets of Linux v7.0 for x86-64, as built for the CI
-/// runners (7.0.0-1020-azure and 7.0.0-1018-aws give the same), and its
-/// `MAX_TCP_HEADER`.
+/// runners (7.0.0-1020-azure and 7.0.0-1018-aws give the same) and read
+/// there, and its `MAX_TCP_HEADER`. Linux master's differ, as `struct
+/// sock`, which each holds, and `tcp_sock`, `udp_sock` and `unix_sock`
+/// have changed since, by how much depends on its build; the differential
+/// tests do not compare them, so they stay 7.0's (see the limitations).
 const TCP_SOCK: u32 = 2432;
 const TCP6_SOCK: u32 = 2560;
 const UDP_SOCK: u32 = 1344;
@@ -983,7 +986,7 @@ const UNIX_SOCK: u32 = 1152;
 const NETLINK_SOCK: u32 = 1120;
 const MCTP_SOCK: u32 = 872;
 const MAX_TCP_HEADER: u32 = 320;
-/// `protocols`, as Linux v7.0's `proto_seq_show` prints it: of each
+/// `protocols`, as Linux's `proto_seq_show` prints it: of each
 /// protocol of the sockets made here, how many of the namespace's are in
 /// use (`sock_prot_inuse_get`), which for TCP and UDP is those in their
 /// tables, as `sockstat` counts them. No socket here takes memory of its

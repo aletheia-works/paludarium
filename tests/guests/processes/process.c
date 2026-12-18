@@ -5639,6 +5639,61 @@ static void *robust_thread(void *argument) {
     return NULL;
 }
 
+/* futex-robust-unlock: futex(2) of `word` with `op`, waking one, with
+   `pending` as the robust list's pending operation; the result, or -errno. */
+static long ru_futex(unsigned *word, int op, void *pending) {
+    long r = syscall(SYS_futex, word, op, 1, NULL, pending, 0xffffffffL);
+    return r < 0 ? -errno : r;
+}
+/* FUTEX_ROBUST_UNLOCK (Linux master since 7.2): a wake with it first sets
+   the word to 0 and clears the robust list's pending operation, 4 bytes of
+   it with FUTEX_ROBUST_LIST32, which alone is only a flag. Any other command
+   with it is ENOSYS. A pending operation that cannot be cleared is EFAULT,
+   and lets go of the caller's robust list when it is its own. */
+static int futex_robust_unlock_case(void) {
+    long page = 4096;
+    char *base = mmap(NULL, 2 * page, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (base == MAP_FAILED || mprotect(base + page, page, PROT_NONE)) return 90;
+    void *saved = NULL;
+    size_t length = 0;
+    if (syscall(SYS_get_robust_list, 0, &saved, &length)) return 91;
+    unsigned *word = (unsigned *)base;
+    uint64_t *pending = (uint64_t *)(base + 64);
+    const struct { const char *name; int op; } ops[] = {
+        {"wake-list64", 1 | 512},
+        {"wake-list64-private", 1 | 512 | 128},
+        {"bitset-list64-private", 10 | 512 | 128},
+        {"wake-list32-private", 1 | 512 | 1024 | 128},
+        {"wake-list32-flag-alone", 1 | 1024 | 128},
+        {"wait-robust", 0 | 512 | 128},
+        {"requeue-robust", 3 | 512 | 128},
+    };
+    for (unsigned i = 0; i < sizeof ops / sizeof ops[0]; i++) {
+        *word = (unsigned)syscall(SYS_gettid);
+        *pending = UINT64_MAX;
+        long r = ru_futex(word, ops[i].op, pending);
+        printf("%s: %ld word=%s pending=%#llx\n", ops[i].name, r, *word ? "kept" : "0",
+               (unsigned long long)*pending);
+    }
+    /* A pending operation that cannot be cleared: another's, then the
+       caller's own (its head's last word on the page that is not there). */
+    char *none = base + page;
+    void *head = none - 16;
+    if (syscall(SYS_set_robust_list, head, 24L)) return 92;
+    for (int own = 0; own < 2; own++) {
+        *word = 5;
+        long r = ru_futex(word, 1 | 512 | 128, own ? none : none + 8);
+        void *got = NULL;
+        syscall(SYS_get_robust_list, 0, &got, &length);
+        printf("%s: %ld word=%s list=%s\n", own ? "own-pending-unwritable" : "other-pending-unwritable",
+               r, *word ? "kept" : "0", got == head ? "kept" : got ? "other" : "none");
+    }
+    syscall(SYS_set_robust_list, saved, 24L);
+    munmap(base, 2 * page);
+    fflush(stdout);
+    return 0;
+}
+
 static int robust_list_cases(const char *self) {
     long page = 4096;
     char *base = mmap(NULL, page, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
@@ -24492,6 +24547,197 @@ static int unix_pidfd_thread_case(void) {
     return 0;
 }
 
+#ifndef SO_INQ
+#define SO_INQ 84
+#endif
+/* unix-inq: setsockopt of SO_INQ on `fd` with `value` in `len` bytes. */
+static long uiq_set(int fd, int value, socklen_t len) {
+    int buf[2] = {value, 0};
+    return pi_e(setsockopt(fd, SOL_SOCKET, SO_INQ, buf, len));
+}
+/* unix-inq: one recvmsg on `fd` of at most `len` bytes with `room` control
+   bytes (no buffer for 0) and `flags`, printed with `label`: what it
+   returns, the bytes, the control bytes used, MSG_CTRUNC, and the first
+   control message's length, type and, if whole, its number. */
+static void uiq_receive(const char *label, int fd, size_t len, size_t room, int flags) {
+    char data[16] = {0};
+    unsigned char control[64];
+    memset(control, 0xaa, sizeof control);
+    struct iovec iov = {data, len};
+    struct msghdr m = {.msg_iov = &iov, .msg_iovlen = 1, .msg_control = room ? control : NULL,
+                       .msg_controllen = room};
+    long r = pi_e(recvmsg(fd, &m, flags | MSG_DONTWAIT));
+    struct cmsghdr c;
+    memcpy(&c, control, sizeof c);
+    int number = -1;
+    if (room && m.msg_controllen >= CMSG_LEN(sizeof number)) memcpy(&number, control + CMSG_LEN(0), sizeof number);
+    printf("%s: r=%ld data=%.*s used=%zu ctrunc=%d", label, r, r > 0 ? (int)r : 0, data,
+           (size_t)m.msg_controllen, !!(m.msg_flags & MSG_CTRUNC));
+    if (room && m.msg_controllen >= sizeof c)
+        printf(" len=%zu type=%d inq=%d", (size_t)c.cmsg_len, c.cmsg_type, number);
+    printf("\n");
+}
+/* unix-inq: SO_INQ, which Linux takes on an AF_UNIX stream alone, as an
+   int of exactly 4 bytes, 0 or 1, and does not give back. On, a stream's
+   recvmsg that reads or finds the end ends its control messages with
+   SCM_INQ, the bytes left to read, out-of-band byte included; a read of
+   that byte tells nothing. */
+static int unix_inq_case(void) {
+    int pair[2], dgram = socket(AF_UNIX, SOCK_DGRAM, 0), seq = socket(AF_UNIX, SOCK_SEQPACKET, 0);
+    if (socketpair(AF_UNIX, SOCK_STREAM, 0, pair) || dgram < 0 || seq < 0) return 190;
+    long other[2] = {uiq_set(dgram, 1, 4), 0};
+    other[1] = uiq_set(seq, 1, 4);
+    printf("dgram=%ld seqpacket=%ld\n", other[0], other[1]);
+    long r[5] = {uiq_set(pair[1], 2, 4), 0, 0, 0, 0};
+    r[1] = uiq_set(pair[1], 1, 3);
+    r[2] = uiq_set(pair[1], 1, 8);
+    r[3] = uiq_set(pair[1], 1, 4);
+    int value = -7;
+    socklen_t vlen = sizeof value;
+    r[4] = pi_e(getsockopt(pair[1], SOL_SOCKET, SO_INQ, &value, &vlen));
+    printf("two=%ld short=%ld long=%ld on=%ld get=%ld,%d\n", r[0], r[1], r[2], r[3], r[4], value);
+    if (write(pair[0], "abcde", 5) != 5) return 191;
+    uiq_receive("two", pair[1], 2, 64, 0);
+    uiq_receive("peek", pair[1], 1, 64, MSG_PEEK);
+    uiq_receive("no-room", pair[1], 1, 0, 0);
+    uiq_receive("header-room", pair[1], 1, sizeof(struct cmsghdr), 0);
+    uiq_receive("rest", pair[1], 8, 64, 0);
+    uiq_receive("empty", pair[1], 8, 64, 0);
+    if (send(pair[0], "xy", 2, MSG_OOB) != 2) return 192;
+    uiq_receive("before-mark", pair[1], 8, 64, 0);
+    uiq_receive("oob", pair[1], 8, 64, MSG_OOB);
+    shutdown(pair[0], SHUT_WR);
+    uiq_receive("end", pair[1], 8, 64, 0);
+    printf("off=%ld\n", uiq_set(pair[1], 0, 4));
+    uiq_receive("end-off", pair[1], 8, 64, 0);
+    int open[] = {pair[0], pair[1], dgram, seq};
+    for (int i = 0; i < 4; i++) close(open[i]);
+    fflush(stdout);
+    return 0;
+}
+/* unix-inq-master: Linux master looks at SO_INQ's length on every AF_UNIX
+   socket before its kind, so a datagram or packet socket refuses 8 bytes
+   with EINVAL, where 7.0 says ENOPROTOOPT (de1c489b57c1). And a socket a
+   listener accepts takes the listener's SO_INQ as it was when the client
+   connected (0359338fd8cf), where 7.0 leaves it off. */
+static int unix_inq_master_case(void) {
+    int dgram = socket(AF_UNIX, SOCK_DGRAM, 0), seq = socket(AF_UNIX, SOCK_SEQPACKET, 0);
+    if (dgram < 0 || seq < 0) return 190;
+    long r[2] = {uiq_set(dgram, 1, 8), 0};
+    r[1] = uiq_set(seq, 1, 8);
+    printf("dgram=%ld seqpacket=%ld\n", r[0], r[1]);
+    /* A listener's SO_INQ, set before one client connects and cleared
+       before another. */
+    struct sockaddr_un addr = {.sun_family = AF_UNIX};
+    snprintf(addr.sun_path + 1, sizeof addr.sun_path - 1, "uiq-%d", getpid());
+    socklen_t alen = offsetof(struct sockaddr_un, sun_path) + 1 + strlen(addr.sun_path + 1);
+    int listener = socket(AF_UNIX, SOCK_STREAM, 0), first = socket(AF_UNIX, SOCK_STREAM, 0),
+        second = socket(AF_UNIX, SOCK_STREAM, 0);
+    if (listener < 0 || first < 0 || second < 0 || bind(listener, (struct sockaddr *)&addr, alen) ||
+        listen(listener, 2) || uiq_set(listener, 1, 4) ||
+        connect(first, (struct sockaddr *)&addr, alen) || uiq_set(listener, 0, 4) ||
+        connect(second, (struct sockaddr *)&addr, alen))
+        return 191;
+    int accepted[2] = {accept(listener, NULL, NULL), -1};
+    accepted[1] = accept(listener, NULL, NULL);
+    if (accepted[0] < 0 || accepted[1] < 0 || write(first, "pq", 2) != 2 || write(second, "pq", 2) != 2)
+        return 192;
+    uiq_receive("accepted-on", accepted[0], 1, 64, 0);
+    uiq_receive("accepted-off", accepted[1], 1, 64, 0);
+    int open[] = {dgram, seq, listener, first, second, accepted[0], accepted[1]};
+    for (int i = 0; i < 7; i++) close(open[i]);
+    fflush(stdout);
+    return 0;
+}
+
+#ifndef SO_RIGHTS_NOTRUNC
+#define SO_RIGHTS_NOTRUNC 85
+#endif
+/* unix-rights-notrunc: setsockopt of SO_RIGHTS_NOTRUNC on `fd` with `value`
+   of `len` bytes at `at`, or at the value when `at` is NULL. */
+static long urn_set(int fd, int value, socklen_t len, const void *at) {
+    int buf[2] = {value, 0};
+    return pi_e(setsockopt(fd, SOL_SOCKET, SO_RIGHTS_NOTRUNC, at ? at : buf, len));
+}
+/* unix-rights-notrunc: what each kind of AF_UNIX socket says to
+   SO_RIGHTS_NOTRUNC (Linux master since fd8756fa1487 and de1c489b57c1):
+   alone, one end of a pair, a listener and the socket it accepted. Every
+   one takes 0 or 1 in exactly 4 bytes, the length looked at before the
+   value is read, and none can be read. With the option on, descriptors
+   still arrive whole, as nothing refuses them. */
+static int unix_rights_notrunc_case(void) {
+    static const int kinds[] = {SOCK_STREAM, SOCK_DGRAM, SOCK_SEQPACKET};
+    static const char *names[] = {"stream", "dgram", "seqpacket"};
+    const void *bad = (const void *)8;
+    for (int k = 0; k < 3; k++) {
+        int pair[2], fds[4], n = 0;
+        if (socketpair(AF_UNIX, kinds[k], 0, pair)) return 190;
+        fds[n++] = socket(AF_UNIX, kinds[k], 0);
+        fds[n++] = pair[0];
+        int listener = -1;
+        if (kinds[k] != SOCK_DGRAM) {
+            struct sockaddr_un addr = {.sun_family = AF_UNIX};
+            snprintf(addr.sun_path + 1, sizeof addr.sun_path - 1, "urn-%d-%d", getpid(), k);
+            socklen_t alen = offsetof(struct sockaddr_un, sun_path) + 1 + strlen(addr.sun_path + 1);
+            listener = socket(AF_UNIX, kinds[k], 0);
+            int client = socket(AF_UNIX, kinds[k], 0);
+            if (listener < 0 || client < 0 || bind(listener, (struct sockaddr *)&addr, alen) ||
+                listen(listener, 1))
+                return 191;
+            urn_set(listener, 1, 4, NULL); /* ENOPROTOOPT on 7.0 */
+            if (connect(client, (struct sockaddr *)&addr, alen)) return 191;
+            int accepted = accept(listener, NULL, NULL);
+            if (accepted < 0) return 192;
+            fds[n++] = listener;
+            fds[n++] = accepted;
+            close(client);
+        }
+        for (int i = 0; i < n; i++) {
+            int value = -7;
+            socklen_t len = sizeof value;
+            long got = pi_e(getsockopt(fds[i], SOL_SOCKET, SO_RIGHTS_NOTRUNC, &value, &len));
+            long r[8] = {urn_set(fds[i], 1, 4, NULL), 0, 0, 0, 0, 0, 0, 0};
+            r[1] = urn_set(fds[i], 0, 4, NULL);
+            r[2] = urn_set(fds[i], 2, 4, NULL);
+            r[3] = urn_set(fds[i], -1, 4, NULL);
+            r[4] = urn_set(fds[i], 1, 3, NULL);
+            r[5] = urn_set(fds[i], 1, 8, NULL);
+            r[6] = urn_set(fds[i], 1, 8, bad);
+            r[7] = urn_set(fds[i], 1, 4, bad);
+            printf("%s[%d]: on=%ld off=%ld two=%ld minus=%ld short=%ld long=%ld long-bad=%ld bad=%ld get=%ld,%d\n",
+                   names[k], i, r[0], r[1], r[2], r[3], r[4], r[5], r[6], r[7], got, value);
+        }
+        /* Two descriptors to a receiver with the option on. */
+        urn_set(pair[1], 1, 4, NULL);
+        int passed[2] = {pair[0], pair[0]};
+        char data = 'r', cbuf[CMSG_SPACE(sizeof passed)] = {0};
+        struct iovec iov = {&data, 1};
+        struct msghdr m = {.msg_iov = &iov, .msg_iovlen = 1, .msg_control = cbuf,
+                           .msg_controllen = sizeof cbuf};
+        struct cmsghdr *c = CMSG_FIRSTHDR(&m);
+        c->cmsg_level = SOL_SOCKET;
+        c->cmsg_type = SCM_RIGHTS;
+        c->cmsg_len = CMSG_LEN(sizeof passed);
+        memcpy(CMSG_DATA(c), passed, sizeof passed);
+        if (sendmsg(pair[0], &m, 0) != 1) return 193;
+        memset(cbuf, 0, sizeof cbuf);
+        m.msg_controllen = sizeof cbuf;
+        long r = pi_e(recvmsg(pair[1], &m, MSG_DONTWAIT));
+        c = CMSG_FIRSTHDR(&m);
+        int count = c && c->cmsg_type == SCM_RIGHTS ? (int)((c->cmsg_len - CMSG_LEN(0)) / sizeof(int)) : 0;
+        printf("%s: recv=%ld fds=%d ctrunc=%d\n", names[k], r, count, !!(m.msg_flags & MSG_CTRUNC));
+        for (int i = 0; i < count; i++) {
+            int got;
+            memcpy(&got, CMSG_DATA(c) + i * sizeof(int), sizeof got);
+            close(got);
+        }
+        for (int i = 0; i < n; i++) close(fds[i]);
+        close(pair[1]);
+    }
+    fflush(stdout);
+    return 0;
+}
+
 #ifndef SO_PASSPIDFD_THREAD
 #define SO_PASSPIDFD_THREAD 86
 #endif
@@ -25373,6 +25619,25 @@ static int gn_map(const char *path, int flags, int prot) {
     close(fd);
     return r;
 }
+/* Whether smaps shows `flag` among the VmFlags of the mapping at `at`. */
+static int gn_flag(void *at, const char *flag) {
+    char start[32], line[512], want[8];
+    snprintf(start, sizeof start, "%lx-", (unsigned long)at);
+    snprintf(want, sizeof want, " %s", flag);
+    FILE *smaps = fopen("/proc/self/smaps", "r");
+    if (!smaps) return -1;
+    int in = 0, found = -1;
+    while (fgets(line, sizeof line, smaps)) {
+        if (!strncmp(line, start, strlen(start))) in = 1;
+        else if (in && !strncmp(line, "VmFlags:", 8)) {
+            line[strcspn(line, "\n")] = ' ';
+            found = strstr(line, want) && strstr(line, want)[strlen(want)] == ' ';
+            break;
+        }
+    }
+    fclose(smaps);
+    return found;
+}
 static int generated_noexec_case(void) {
     printf("proc exec=%d shared=%d read=%d\n", gn_map("/proc/self/status", MAP_PRIVATE, PROT_READ | PROT_EXEC),
            gn_map("/proc/self/status", MAP_SHARED, PROT_READ | PROT_EXEC),
@@ -25388,6 +25653,20 @@ static int generated_noexec_case(void) {
     int r = m == MAP_FAILED ? -1 : mprotect(m, 4096, PROT_READ | PROT_EXEC) ? -errno : 0;
     printf("dev mprotect agrees=%d\n", r == (dev_noexec ? -EACCES : 0));
     if (m != MAP_FAILED) munmap(m, 4096);
+    close(zero);
+    /* Shared, of /dev/zero open only for reading: do_mmap clears
+       VM_SHARED and VM_MAYWRITE, so nothing makes it writable. What it
+       shows is left out: Linux 7.0 maps anonymous memory there and master
+       shmem (d3ed3a4095), with another Rss and name in smaps. */
+    zero = open("/dev/zero", O_RDONLY);
+    m = mmap(NULL, 4096, PROT_READ, MAP_SHARED, zero, 0);
+    if (m == MAP_FAILED) return 90;
+    int sh = gn_flag(m, "sh"), mw = gn_flag(m, "mw"), ms = gn_flag(m, "ms");
+    int writable = mprotect(m, 4096, PROT_READ | PROT_WRITE) ? -errno : 0;
+    int removed = madvise(m, 4096, MADV_REMOVE) ? -errno : 0;
+    printf("dev shared read-only sh=%d mw=%d ms=%d mprotect=%d remove=%d\n", sh, mw, ms, writable,
+           removed);
+    munmap(m, 4096);
     close(zero);
     char file[] = "/tmp/paludarium-noexec-XXXXXX";
     int fd = mkstemp(file);
@@ -45184,6 +45463,13 @@ int main(int argc, char **argv) {
             }
             len = sizeof value;
             printf("peer pidfd=%ld\n", netns_result(getsockopt(a, SOL_SOCKET, 77, &value, &len)));
+            /* SO_PEERCRED: process 0 and IDs of -1; SO_PEERGROUPS ENODATA. */
+            int peer[3] = {-7, -7, -7};
+            len = sizeof peer;
+            long cred = netns_result(getsockopt(a, SOL_SOCKET, 17, peer, &len));
+            printf("peercred=%ld %d %d %d len=%u", cred, peer[0], peer[1], peer[2], len);
+            len = sizeof peer;
+            printf(" peergroups=%ld\n", netns_result(getsockopt(a, SOL_SOCKET, 59, peer, &len)));
             printf("fionread=%ld\n", netns_result(ioctl(a, FIONREAD, &value)));
             printf("ioctl other=%ld\n", netns_result(ioctl(a, 0x89e5, &value)));
             /* Sends that go nowhere: no address, or none to reach. */
@@ -45268,6 +45554,36 @@ int main(int argc, char **argv) {
             mctp_receive(b, MSG_OOB, 100, "9 oob");
             mctp_receive(b, 0, 2, "9 short");
             mctp_receive(b, 0, 100, "9 empty");
+            {
+                /* Into 2 bytes before a page that cannot be written: the
+                   message is taken, its first bytes copied, and then EFAULT
+                   loses it, unless MSG_PEEK keeps it. To peer 50, whose
+                   owned tags no other part takes. */
+                long page = sysconf(_SC_PAGESIZE);
+                char *two = mmap(NULL, 2 * page, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+                mprotect(two + page, page, PROT_NONE);
+                char *at = two + page - 2;
+                struct mctp_name to50 = mctp_name(0, 50, 1, 8);
+                mctp_send(c, &to50, sizeof to50, 5, "fault peek");
+                long r = netns_result(recv(a, at, 5, MSG_PEEK | MSG_DONTWAIT));
+                printf("fault peek: recv=%ld '%.2s'\n", r, at);
+                memset(at, 0, 2);
+                r = netns_result(read(a, at, 5));
+                printf("fault read: read=%ld '%.2s'\n", r, at);
+                mctp_receive(a, 0, 100, "fault read left");
+                mctp_send(c, &to50, sizeof to50, 5, "fault recvmsg");
+                memset(at, 0, 2);
+                struct iovec iov = {at, 5};
+                struct msghdr m = {.msg_iov = &iov, .msg_iovlen = 1};
+                r = netns_result(recvmsg(a, &m, MSG_DONTWAIT));
+                printf("fault recvmsg: recvmsg=%ld '%.2s'\n", r, at);
+                mctp_receive(a, 0, 100, "fault recvmsg left");
+                mctp_send(c, &to50, sizeof to50, 2, "fault fits");
+                memset(at, 0, 2);
+                r = netns_result(read(a, at, 5));
+                printf("fault fits: read=%ld '%.2s'\n", r, at);
+                munmap(two, 2 * page);
+            }
             name.type = 1;
             mctp_send(c, &name, sizeof name, 7, "to 9 again");
             mctp_receive(b, MSG_TRUNC, 2, "9 truncated");
@@ -51477,6 +51793,9 @@ int main(int argc, char **argv) {
     if (!strcmp(mode, "unix-thread-pidfds")) return unix_thread_pidfds_case();
     if (!strcmp(mode, "pid-namespace-kept")) return pid_namespace_kept_case();
     if (!strcmp(mode, "unix-pid-namespace")) return unix_pid_namespace_case();
+    if (!strcmp(mode, "unix-inq")) return unix_inq_case();
+    if (!strcmp(mode, "unix-inq-master")) return unix_inq_master_case();
+    if (!strcmp(mode, "unix-rights-notrunc")) return unix_rights_notrunc_case();
     if (!strcmp(mode, "unix-peercred")) {
         /* SO_PEERCRED and SO_PEERPIDFD of AF_UNIX sockets from socket()
            (af_unix.c): none before listen or connect, the listen()er's own
@@ -54034,6 +54353,8 @@ int main(int argc, char **argv) {
         result("autoreap-thread", clone3_error((struct clone3_args){autoreap | 0x10900, 0, 0, 0, 0, 0, 0, 0}));
         result("nnp-thread", clone3_error((struct clone3_args){nnp | 0x10900, 0, 0, 0, 0, 0, 0, 0}));
         result("autokill-no-pidfd", clone3_error((struct clone3_args){autokill | autoreap, 0, 0, 0, 0, 0, 0, 0}));
+        int kill_fd = -1;
+        result("autokill-no-autoreap", clone3_error((struct clone3_args){autokill | 0x1000, (unsigned long)&kill_fd, 0, 0, 0, 0, 0, 0}));
         /* Reaped as it exits, with no SIGCHLD: a wait blocks until then, and
            then finds no child. Its own CLONE_PARENT is refused. */
         sigset_t chld, pending;
@@ -54065,6 +54386,39 @@ int main(int argc, char **argv) {
         if (pid == 0) _exit(prctl(PR_GET_NO_NEW_PRIVS, 0, 0, 0, 0));
         result("nnp-child", reaped(pid));
         result("nnp-parent", prctl(PR_GET_NO_NEW_PRIVS, 0, 0, 0, 0));
+        /* CLONE_PIDFD_AUTOKILL: its pidfd shows O_TRUNC, and closing the last
+           descriptor of it kills the child, which waits on a pipe meanwhile. */
+        int hold[2];
+        if (pipe(hold) < 0) return 1;
+        struct clone3_args killable = {autokill | 0x1000 | autoreap | nnp, (unsigned long)&kill_fd, 0, 0, 0, 0, 0, 0};
+        fflush(stdout);
+        pid = clone3(&killable, sizeof killable);
+        if (pid == 0) {
+            char c;
+            close(hold[1]);
+            (void)!read(hold[0], &c, 1);
+            _exit(6);
+        }
+        close(hold[0]);
+        result("autokill-getfl", fcntl(kill_fd, F_GETFL));
+        struct pollfd watch = {(int)syscall(SYS_pidfd_open, pid, 0), POLLIN, 0};
+        int other = dup(kill_fd);
+        close(kill_fd);
+        result("autokill-dup-open", poll(&watch, 1, 0));
+        close(other);
+        result("autokill-closed", poll(&watch, 1, 5000));
+        close(hold[1]);
+        close(watch.fd);
+        /* Without CLONE_NNP it needs CAP_SYS_ADMIN, which nobody lacks. */
+        fflush(stdout);
+        pid = fork();
+        if (pid == 0) {
+            if (setuid(65534) < 0 && errno != EPERM) _exit(98);
+            int fd = -1;
+            long r = clone3_error((struct clone3_args){autokill | 0x1000 | autoreap, (unsigned long)&fd, 0, 0, 0, 0, 0, 0});
+            _exit(r == -EPERM ? 1 : 2);
+        }
+        result("autokill-unprivileged", reaped(pid));
         return 0;
     }
     if (!strcmp(mode, "clone3")) {
@@ -54116,6 +54470,26 @@ int main(int argc, char **argv) {
         result("size-no-stack", clone3_error((struct clone3_args){0, 0, 0, 0, SIGCHLD, 0, 4096, 0}));
         result("stack-no-size", clone3_error((struct clone3_args){0, 0, 0, 0, SIGCHLD, 4096, 0, 0}));
         result("bad-signal", clone3_error((struct clone3_args){0, 0, 0, 0, 65, 0, 0, 0}));
+        /* CLONE_PIDFD (0x1000): a close-on-exec pidfd of the child, written at
+           clone3's own address after the child's copy of the memory; not
+           where CLONE_PARENT_SETTID writes, which clone uses for it (EINVAL),
+           and no child where it cannot be written (EFAULT). */
+        int pidfd = -1, tid = 0;
+        result("pidfd-same-address", clone3_error((struct clone3_args){0x1000 | 0x100000, (unsigned long)&pidfd, 0, (unsigned long)&pidfd, SIGCHLD, 0, 0, 0}));
+        result("pidfd-fault", clone3_error((struct clone3_args){0x1000, 1, 0, 0, SIGCHLD, 0, 0, 0}));
+        errno = 0;
+        long settid = syscall(SYS_clone, 0x1000 | 0x100000 | SIGCHLD, 0, &pidfd, 0, 0);
+        if (settid == 0) _exit(99);
+        printf("clone-pidfd-settid=%ld errno=%d\n", settid < 0 ? settid : 1000, errno);
+        struct clone3_args withfd = {0x1000 | 0x100000, (unsigned long)&pidfd, 0, (unsigned long)&tid, SIGCHLD, 0, 0, 0};
+        fflush(stdout);
+        pid = clone3(&withfd, sizeof withfd);
+        if (pid == 0) _exit(pidfd == -1 ? 7 : 8);
+        result("pidfd-tid", tid == pid);
+        result("pidfd-getfd", fcntl(pidfd, F_GETFD));
+        result("pidfd-getfl", fcntl(pidfd, F_GETFL));
+        result("pidfd-child", reaped(pid));
+        close(pidfd);
         return 0;
     }
     if (!strcmp(mode, "credentials")) {
@@ -56387,6 +56761,7 @@ int main(int argc, char **argv) {
     if (!strcmp(mode, "stack-vma")) return stack_vma_cases(self);
     if (!strcmp(mode, "stack-vma-exec")) return stack_vma_exec();
     if (!strcmp(mode, "robust-list")) return robust_list_cases(self);
+    if (!strcmp(mode, "futex-robust-unlock")) return futex_robust_unlock_case();
     if (!strcmp(mode, "fifo")) return fifo_cases();
     if (!strcmp(mode, "proc-own-files")) return proc_own_files_cases(argc, argv);
     if (!strcmp(mode, "proc-other-files")) return proc_other_files_cases(self);

@@ -132,6 +132,9 @@
    bpf-prog-steps: the step master knows the values of a number are apart,
    which 7.0 does not: of a product by a known number, a left shift and a
    sum with a known number, and how far it lets a pointer be moved.
+   bpf-prog-zero-spills: a read of the stack master knows is 0, where 7.0
+   does not: of bytes of a spill of 0, alone or with bytes of 0, at a fixed
+   offset and at one the verifier does not know.
    bpf-prog-rewrites: the program's memory in fdinfo (memlock), which
    grows with the instructions the verifier's rewrites make: for each
    rewrite, programs that come to 500 instructions after it, which fit a
@@ -5353,6 +5356,29 @@ static int case_steps(void) {
          BYTE, I(0x27, 2, 0, 0, 12), I(0x25, 2, 0, 2, 95), I(0x0f, 3, 2, 0, 0), STX_W(3, 0, 0), EXIT());
     return 0;
 }
+
+/* bpf-prog-zero-spills. R2 is read from the stack, and the program is taken
+   only if the verifier knows it is 0. An aligned store is a spill, of 0 or
+   of 1; one at fp-4 leaves bytes of 0. BYTE comes before the stores, so the
+   index it reads stays unknown. */
+#define INDEX(mask) BYTE, I(0x57, 2, 0, 0, mask)
+#define AT_INDEX MOV_REG(3, 10), ADD(3, -16), I(0x0f, 3, 2, 0, 0), LDX_B(2, 3, 0)
+static int case_zero_spills(void) {
+    /* Master takes bytes of a spill of 0 as bytes of 0, with others that
+       are 0 too; 7.0 does not. */
+    LOAD("a word of zeros and a 4-byte spill of 0", MOV(0, 0), ST_W(10, -4, 0), ST_W(10, -8, 0),
+         LDX_DW(2, 10, -8), NEVER(0x55, 2, 0, 1, 0));
+    LOAD("a byte at an unknown offset into a spill of 0", MOV(0, 0), INDEX(7), MOV(1, 0),
+         STX_DW(10, 1, -16), AT_INDEX, NEVER(0x55, 2, 0, 1, 0));
+    LOAD("a byte at an unknown offset into spills of 0 and zeros", MOV(0, 0), INDEX(15), MOV(1, 0),
+         STX_DW(10, 1, -16), ST_W(10, -4, 0), ST_W(10, -8, 0), AT_INDEX, NEVER(0x55, 2, 0, 1, 0));
+    /* Neither takes a spill of 1 as 0. */
+    LOAD("a word of zeros and a 4-byte spill of 1", MOV(0, 0), ST_W(10, -4, 0), ST_W(10, -8, 1),
+         LDX_DW(2, 10, -8), NEVER(0x55, 2, 0, 1, 0));
+    LOAD("a byte at an unknown offset into a spill of 1", MOV(0, 0), INDEX(7), MOV(1, 1),
+         STX_DW(10, 1, -16), AT_INDEX, NEVER(0x55, 2, 0, 1, 0));
+    return 0;
+}
 #undef TRAP
 #undef ALWAYS
 #undef NEVER
@@ -5360,6 +5386,8 @@ static int case_steps(void) {
 #undef WORD
 #undef BYTE
 #undef TWO32
+#undef INDEX
+#undef AT_INDEX
 
 int main(int argc, char **argv) {
     const char *mode = argc > 1 ? argv[1] : "";
@@ -5388,5 +5416,6 @@ int main(int argc, char **argv) {
     if (!strcmp(mode, "bpf-prog-ranges")) return case_ranges();
     if (!strcmp(mode, "bpf-prog-arcs")) return case_arcs();
     if (!strcmp(mode, "bpf-prog-steps")) return case_steps();
+    if (!strcmp(mode, "bpf-prog-zero-spills")) return case_zero_spills();
     return 2;
 }

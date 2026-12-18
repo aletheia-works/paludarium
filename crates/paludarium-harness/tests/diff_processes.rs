@@ -658,6 +658,9 @@ mod linux {
         bpf_prog_udp => ("bpf-prog-udp", "bpf-prog", root),
         // Its maps need CAP_BPF.
         bpf_prog_verify => ("bpf-prog-verify", "bpf-prog", root),
+        // It needs CAP_BPF. Master knows a read of the stack is 0 where its
+        // bytes are of a spill of 0 (69fdbe63e169), which 7.0 does not.
+        bpf_prog_zero_spills => ("bpf-prog-zero-spills", "bpf-prog", root, latest),
         // Its maps need CAP_BPF.
         bpf_queue => ("bpf-queue", "bpf", root),
         clone_high_bits => ("clone-high-bits", "process"),
@@ -933,6 +936,8 @@ mod linux {
         no_new_privs => ("no-new-privs", "no-new-privs"),
         // Makes user namespaces, as namespace_limits.
         notify_limits => ("notify-limits", "notify-limits", root),
+        // Only master has O_EMPTYPATH, for openat, openat2 and io_uring's opens.
+        open_emptypath_latest => ("open-emptypath", "open-emptypath-latest", latest),
         // Its events of the kernel and of CPUs need CAP_PERFMON.
         perf_calls => ("perf-calls", "perf", root),
         // Its events of the kernel and of CPUs need CAP_PERFMON.
@@ -1099,6 +1104,9 @@ mod linux {
         processes_fsize_limit => ("fsize-limit", "process"),
         processes_futex2 => ("futex2", "process"),
         processes_futex_requeue => ("futex-requeue", "process"),
+        // Linux master unlocks with FUTEX_ROBUST_UNLOCK, which 7.0 does not
+        // know (ENOSYS).
+        processes_futex_robust_unlock => ("futex-robust-unlock", "process", latest),
         processes_futex_shared => ("futex-shared", "process"),
         processes_futex_wake_op => ("futex-wake-op", "process"),
         processes_generated_binds => ("generated-binds", "process"),
@@ -1560,6 +1568,12 @@ mod linux {
         processes_unix_dgram_disconnect => ("unix-dgram-disconnect", "process"),
         processes_unix_dgram_sndbuf => ("unix-dgram-sndbuf", "process"),
         processes_unix_embryo_credentials => ("unix-embryo-credentials", "process"),
+        processes_unix_inq => ("unix-inq", "process"),
+        // Linux master looks at SO_INQ's length on every AF_UNIX socket
+        // first, where 7.0 refuses it on a datagram or packet socket with
+        // ENOPROTOOPT, and an accepted socket takes the listener's SO_INQ,
+        // which 7.0 leaves off.
+        processes_unix_inq_master => ("unix-inq-master", "process", latest),
         // Makes namespaces, and its checks depend on CAP_SYS_ADMIN.
         processes_unix_interfaces => ("unix-interfaces", "process", root),
         processes_unix_path => ("unix-path", "process"),
@@ -1570,6 +1584,9 @@ mod linux {
         processes_unix_pidfd_reaped => ("unix-pidfd-reaped", "process"),
         // SCM_CREDENTIALS that names a thread needs CAP_SYS_ADMIN.
         processes_unix_pidfd_thread => ("unix-pidfd-thread", "process", root),
+        // Linux master takes SO_RIGHTS_NOTRUNC, which 7.0 refuses
+        // (ENOPROTOOPT).
+        processes_unix_rights_notrunc => ("unix-rights-notrunc", "process", latest),
         processes_unix_socketpair => ("unix-socketpair", "process"),
         // Linux master keeps the thread that wrote or made a pair: 7.0 has no
         // SO_PASSPIDFD_THREAD, SCM_PIDFD_THREAD or SO_PEERPIDFD_THREAD.
@@ -1717,6 +1734,8 @@ mod linux {
         // Its child turns nobody, whose RLIMIT_MEMLOCK charges hold.
         uring_region_memlock => ("uring-region-memlock", "uring-region", root),
         uring_resize => ("uring-resize", "uring-resize"),
+        // Some of CI's 7.0 kernels lack master's fixes to RESIZE_RINGS.
+        uring_resize_latest => ("uring-resize-latest", "uring-rings-latest", latest),
         // Its child turns nobody, whose RLIMIT_MEMLOCK charges hold.
         uring_resize_memlock => ("uring-resize-memlock", "uring-resize", root),
         uring_rewind => ("uring-rewind", "uring-rewind"),

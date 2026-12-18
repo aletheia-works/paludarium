@@ -1409,6 +1409,118 @@ mod process {
         assert_eq!(syscall(&mut k, &mut t, &m, 127, [DATA, 8, 0, 0, 0, 0]), 0);
         assert_eq!(m.read_u64(GuestAddr(DATA)).unwrap() & 1 << 16, 0);
     }
+    /// `CLONE_PIDFD` (0x1000) puts a close-on-exec pidfd of the child, open
+    /// for reading and writing, in the caller's table after the child's copy
+    /// of it, and writes its number: for `clone` where `CLONE_PARENT_SETTID`
+    /// writes the ID, so not with it (`EINVAL`), nor with `CLONE_DETACHED`;
+    /// for `clone3` at its own address, which may not be that one. Where the
+    /// number cannot be written no child is made (`EFAULT`).
+    #[test]
+    fn clone_pidfd_gives_the_caller_a_pidfd_of_the_child() {
+        const PIDFD: u64 = 0x1000;
+        let (mut k, mut t, m) = setup();
+        let einval = Errno::EINVAL.to_syscall_return();
+        let clone = |k: &mut Kernel, t: &mut Thread, flags: u64, at: u64| {
+            syscall(k, t, &m, 56, [flags | 17, 0, at, 0, 0, 0])
+        };
+        assert_eq!(clone(&mut k, &mut t, PIDFD | 0x100000, DATA), einval);
+        assert_eq!(clone(&mut k, &mut t, PIDFD | 0x400000, DATA), einval);
+        assert_eq!(
+            clone(&mut k, &mut t, PIDFD, 0x10),
+            Errno::EFAULT.to_syscall_return()
+        );
+        assert!(k.take_child().is_none());
+        m.write_u64(GuestAddr(DATA), 0).unwrap();
+        let pid = clone(&mut k, &mut t, PIDFD, DATA);
+        assert!(pid < 1 << 20, "{}", pid as i64);
+        let fd = m.read_u64(GuestAddr(DATA)).unwrap();
+        // F_GETFD and F_GETFL.
+        assert_eq!(syscall(&mut k, &mut t, &m, 72, [fd, 1, 0, 0, 0, 0]), 1);
+        assert_eq!(syscall(&mut k, &mut t, &m, 72, [fd, 3, 0, 0, 0, 0]), 2);
+        let (mut c, mut ct) = k.take_child().unwrap();
+        let cm = c.take_spawn_memory().unwrap();
+        assert_eq!(
+            syscall(&mut c, &mut ct, &cm, 72, [fd, 1, 0, 0, 0, 0]),
+            Errno(9).to_syscall_return()
+        );
+        finish(&mut c, &mut ct, &cm, ExitStatus::Exited(0));
+        // waitid(P_PIDFD, fd, WEXITED) reaps it.
+        assert_eq!(
+            syscall(&mut k, &mut t, &m, 247, [3, fd, DATA + 64, 4, 0, 0]),
+            0
+        );
+        let clone3 = |k: &mut Kernel, t: &mut Thread, pidfd: u64, parent_tid: u64| {
+            let words = [PIDFD | 0x100000, pidfd, 0, parent_tid, 17, 0, 0, 0, 0, 0, 0];
+            m.write(GuestAddr(DATA + 512), &words.map(u64::to_le_bytes).concat())
+                .unwrap();
+            syscall(k, t, &m, 435, [DATA + 512, 88, 0, 0, 0, 0])
+        };
+        assert_eq!(clone3(&mut k, &mut t, DATA, DATA), einval);
+        m.write_u64(GuestAddr(DATA), 0).unwrap();
+        let pid = clone3(&mut k, &mut t, DATA, DATA + 8);
+        assert!(pid < 1 << 20, "{}", pid as i64);
+        let fd = m.read_u64(GuestAddr(DATA)).unwrap();
+        assert_eq!(syscall(&mut k, &mut t, &m, 72, [fd, 3, 0, 0, 0, 0]), 2);
+        assert_eq!(m.read_u64(GuestAddr(DATA + 8)).unwrap() & 0xffff_ffff, pid);
+        let (mut c, mut ct) = k.take_child().unwrap();
+        let cm = c.take_spawn_memory().unwrap();
+        finish(&mut c, &mut ct, &cm, ExitStatus::Exited(0));
+        assert_eq!(syscall(&mut k, &mut t, &m, 61, [pid, 0, 0, 0, 0, 0]), pid);
+    }
+    /// `clone3`'s `CLONE_PIDFD_AUTOKILL` (1 << 36) needs `CLONE_PIDFD` and
+    /// `CLONE_AUTOREAP` (`EINVAL`), and without `CLONE_NNP` CAP_SYS_ADMIN
+    /// (`EPERM`). Its pidfd shows `O_TRUNC` in `F_GETFL`, and closing it,
+    /// once no other descriptor has it, kills the child.
+    #[test]
+    fn clone_pidfd_autokill_kills_the_child_as_its_pidfd_closes() {
+        const PIDFD: u64 = 0x1000;
+        const AUTOREAP: u64 = 1 << 34;
+        const NNP: u64 = 1 << 35;
+        const AUTOKILL: u64 = 1 << 36;
+        let (mut k, mut t, m) = setup();
+        let clone3 = |k: &mut Kernel, t: &mut Thread, flags: u64| {
+            let words = [flags, DATA, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+            m.write(GuestAddr(DATA + 512), &words.map(u64::to_le_bytes).concat())
+                .unwrap();
+            syscall(k, t, &m, 435, [DATA + 512, 88, 0, 0, 0, 0])
+        };
+        let einval = Errno::EINVAL.to_syscall_return();
+        assert_eq!(clone3(&mut k, &mut t, AUTOKILL | AUTOREAP), einval);
+        assert_eq!(clone3(&mut k, &mut t, AUTOKILL | PIDFD), einval);
+        m.write_u64(GuestAddr(DATA), 0).unwrap();
+        let pid = clone3(&mut k, &mut t, AUTOKILL | PIDFD | AUTOREAP);
+        assert!(pid < 1 << 20, "{}", pid as i64);
+        let fd = m.read_u64(GuestAddr(DATA)).unwrap();
+        assert_eq!(
+            syscall(&mut k, &mut t, &m, 72, [fd, 3, 0, 0, 0, 0]),
+            2 | 0o1000
+        );
+        // F_SETFL changes O_NONBLOCK alone.
+        assert_eq!(syscall(&mut k, &mut t, &m, 72, [fd, 4, 0o4000, 0, 0, 0]), 0);
+        assert_eq!(
+            syscall(&mut k, &mut t, &m, 72, [fd, 3, 0, 0, 0, 0]),
+            2 | 0o1000 | 0o4000
+        );
+        let (mut c, mut ct) = k.take_child().unwrap();
+        let cm = c.take_spawn_memory().unwrap();
+        // Another descriptor of the same file keeps it open.
+        let other = syscall(&mut k, &mut t, &m, 32, [fd, 0, 0, 0, 0, 0]);
+        assert_eq!(syscall(&mut k, &mut t, &m, 3, [fd, 0, 0, 0, 0, 0]), 0);
+        assert_eq!(syscall(&mut c, &mut ct, &cm, 39, [0; 6]), pid);
+        assert_eq!(syscall(&mut k, &mut t, &m, 3, [other, 0, 0, 0, 0, 0]), 0);
+        assert_eq!(
+            c.checkpoint(&mut ct, &cm),
+            Next::Exit(ExitStatus::Signaled(9))
+        );
+        // One without CAP_SYS_ADMIN needs CLONE_NNP.
+        assert_eq!(syscall(&mut k, &mut t, &m, 105, [1000, 0, 0, 0, 0, 0]), 0);
+        assert_eq!(
+            clone3(&mut k, &mut t, AUTOKILL | PIDFD | AUTOREAP),
+            Errno(1).to_syscall_return()
+        );
+        let pid = clone3(&mut k, &mut t, AUTOKILL | PIDFD | AUTOREAP | NNP);
+        assert!(pid < 1 << 20, "{}", pid as i64);
+    }
     /// `clone3`'s `CLONE_NNP` (1 << 35) gives the child `no_new_privs`,
     /// not the parent; with `CLONE_THREAD` it is `EINVAL`.
     #[test]

@@ -231,6 +231,9 @@ pub trait FileHandle: Send + Sync {
     fn charge(&self, _offset: u64, _len: u64) -> Result<(), Errno> {
         Ok(())
     }
+    /// Gives back the holes [`Self::charge`] took in, for a fill that then
+    /// failed.
+    fn uncharge(&self, _offset: u64, _len: u64) {}
     /// Takes in the page at `offset` for a fault of a shmem file's mapping,
     /// as `shmem_fault` does, in a large folio where the mount's `huge=`
     /// and the mapping allow one: `order` is the largest whose aligned

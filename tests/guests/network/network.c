@@ -754,6 +754,99 @@ static void loss_stuck(int signal) {
     if (write(1, loss_where, strlen(loss_where)) < 0 || write(1, loss_out, loss_len) < 0) _exit(2);
     _exit(1);
 }
+#ifndef SO_PEERGROUPS
+#define SO_PEERGROUPS 59
+#endif
+/* The scm-options case's netlink receives: the acknowledgement of an
+   NLMSG_NOOP, from the kernel, with SO_PASSCRED alone and a control buffer
+   (SCM_CREDENTIALS of process 0, user and group 0 as this user namespace
+   shows them), then with no control buffer and SO_PASSCRED or SO_PASSSEC
+   alone, either of which makes MSG_CTRUNC (scm_recv). */
+static void netlink_receives(int fd) {
+    int on = 1, off = 0;
+    for (int round = 0; round < 3; round++) {
+        setsockopt(fd, SOL_SOCKET, SO_PASSCRED, round < 2 ? &on : &off, sizeof on);
+        setsockopt(fd, SOL_SOCKET, SO_PASSSEC, round == 2 ? &on : &off, sizeof on);
+        struct {
+            unsigned len;
+            unsigned short type, flags;
+            unsigned seq, pid;
+        } noop = {16, 1, 1 | 4, round + 1, 0};
+        if (send(fd, &noop, sizeof noop, 0) != sizeof noop) printf("netlink send errno=%d\n", errno);
+        char data[256], control[64];
+        memset(control, 0x5a, sizeof control);
+        struct iovec iov = {data, sizeof data};
+        struct msghdr m = {.msg_iov = &iov, .msg_iovlen = 1};
+        if (round == 0) {
+            m.msg_control = control;
+            m.msg_controllen = sizeof control;
+        }
+        errno = 0;
+        long n = recvmsg(fd, &m, 0);
+        printf("netlink receive %d: n=%ld/%d flags=%#x controllen=%zu", round, n, n < 0 ? errno : 0,
+               m.msg_flags, (size_t)m.msg_controllen);
+        for (struct cmsghdr *h = round == 0 ? CMSG_FIRSTHDR(&m) : NULL; h; h = CMSG_NXTHDR(&m, h)) {
+            printf(" cmsg=%d/%d/%zu", h->cmsg_level, h->cmsg_type, (size_t)h->cmsg_len);
+            if (h->cmsg_level == SOL_SOCKET && h->cmsg_type == SCM_CREDENTIALS) {
+                struct ucred u;
+                memcpy(&u, CMSG_DATA(h), sizeof u);
+                printf(" pid=%d uid=%d gid=%d", u.pid, (int)u.uid, (int)u.gid);
+            }
+        }
+        printf("\n");
+    }
+}
+/* Reads of an NLMSG_NOOP's 36-byte acknowledgement into a buffer `room`
+   bytes before a page that cannot be written, by read, recv and recvmsg:
+   netlink_recvmsg takes the message and copies it out up to that page, so
+   one that fits is read, one that reaches the page gives EFAULT with its
+   first bytes written and is lost, unless MSG_PEEK keeps it; with nothing
+   queued, MSG_DONTWAIT is EAGAIN. Each row tells what was queued after. */
+static void netlink_faults(int fd) {
+    long page = sysconf(_SC_PAGESIZE);
+    char *two = mmap(NULL, 2 * page, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    mprotect(two + page, page, PROT_NONE);
+    int off = 0;
+    setsockopt(fd, SOL_SOCKET, SO_PASSSEC, &off, sizeof off);
+    static const char *const hows[] = {"read", "recv", "recvmsg"};
+    static const struct {
+        int room, flags, queued;
+    } cases[] = {{100, 0, 1}, {20, 0, 1}, {0, 0, 1}, {20, MSG_PEEK, 1}, {0, MSG_DONTWAIT, 0}};
+    unsigned seq = 10;
+    for (int h = 0; h < 3; h++) {
+        for (size_t i = 0; i < sizeof cases / sizeof cases[0]; i++) {
+            if (h == 0 && cases[i].flags) continue;
+            if (cases[i].queued) {
+                struct {
+                    unsigned len;
+                    unsigned short type, flags;
+                    unsigned seq, pid;
+                } noop = {16, 1, 1 | 4, seq++, 0};
+                if (send(fd, &noop, sizeof noop, 0) != sizeof noop) printf("netlink send errno=%d\n", errno);
+            }
+            int room = cases[i].room;
+            char *buf = two + page - room;
+            memset(two, 0x5a, page);
+            long n;
+            if (h == 0) {
+                n = read(fd, buf, 4096);
+            } else if (h == 1) {
+                n = recv(fd, buf, 4096, cases[i].flags);
+            } else {
+                struct iovec iov = {buf, 4096};
+                struct msghdr m = {.msg_iov = &iov, .msg_iovlen = 1};
+                n = recvmsg(fd, &m, cases[i].flags);
+            }
+            if (n < 0) n = -errno;
+            char next[256];
+            long left = recv(fd, next, sizeof next, MSG_DONTWAIT);
+            if (left < 0) left = -errno;
+            printf("netlink fault %s room=%d flags=%#x: n=%ld first=%u then=%ld\n", hows[h], room,
+                   cases[i].flags, n, room ? (unsigned char)buf[0] : 0u, left);
+        }
+    }
+    munmap(two, 2 * page);
+}
 /* Where no socket has asked for receive timestamps, Linux turns them on for
    all only later, from a work item (net_enable_timestamp): a segment that
    comes before has no SO_TIMESTAMPNS. Each step's socket is new, so the
@@ -3833,10 +3926,11 @@ int main(int argc, char **argv) {
         /* SO_PASSCRED, SO_PASSSEC, SO_PASSPIDFD and SO_PASSRIGHTS on inet
            sockets, which Linux's sock.c takes only on AF_UNIX: EOPNOTSUPP
            both ways, after the int setsockopt needs (EINVAL). Netlink
-           (NETLINK_ROUTE, 0) takes the first two too (sk_may_scm_recv), so
-           only the last two are asked of it. SO_PEERPIDFD finds no peer
-           process on any of them (ENODATA); a length under 4 is EINVAL on
-           Linux master alone (fa827805a629), which unit tests check. */
+           (NETLINK_ROUTE, 0) takes the first two (sk_may_scm_recv). None
+           of them has a peer: SO_PEERPIDFD is ENODATA (a length under 4 is
+           EINVAL on Linux master alone, fa827805a629, which unit tests
+           check), SO_PEERCRED process 0 and IDs of -1 in the room asked
+           for, and SO_PEERGROUPS ENODATA. Then netlink_receives and netlink_faults. */
         const int names[] = {16, 34, 76, 83};
         const int kinds[][3] = {{AF_INET, SOCK_STREAM, 0}, {AF_INET, SOCK_DGRAM, 0},
                                 {AF_INET6, SOCK_STREAM, 0}, {AF_INET6, SOCK_DGRAM, 0},
@@ -3847,7 +3941,7 @@ int main(int argc, char **argv) {
                 perror("socket");
                 return 1;
             }
-            for (int i = kinds[k][0] == AF_NETLINK ? 2 : 0; i < 4; i++) {
+            for (int i = 0; i < 4; i++) {
                 int one = 1, got = -7;
                 socklen_t len = sizeof got;
                 errno = 0;
@@ -3869,6 +3963,25 @@ int main(int argc, char **argv) {
                 long get = getsockopt(fd, SOL_SOCKET, 77, &got, &len);
                 printf("family=%d type=%d peer pidfd room=%u get=%ld/%d got=%lld len=%u\n",
                        kinds[k][0], kinds[k][1], room, get, get < 0 ? errno : 0, got, len);
+            }
+            for (socklen_t room = 8; room <= 16; room += 4) {
+                int got[4] = {-7, -7, -7, -7};
+                socklen_t len = room;
+                errno = 0;
+                long get = getsockopt(fd, SOL_SOCKET, SO_PEERCRED, got, &len);
+                printf("family=%d type=%d peercred room=%u get=%ld/%d got=%d %d %d %d len=%u\n",
+                       kinds[k][0], kinds[k][1], room, get, get < 0 ? errno : 0, got[0], got[1],
+                       got[2], got[3], len);
+            }
+            gid_t groups[8];
+            socklen_t len = sizeof groups;
+            errno = 0;
+            long get = getsockopt(fd, SOL_SOCKET, SO_PEERGROUPS, groups, &len);
+            printf("family=%d type=%d peergroups get=%ld/%d len=%u\n", kinds[k][0], kinds[k][1],
+                   get, get < 0 ? errno : 0, len);
+            if (kinds[k][0] == AF_NETLINK) {
+                netlink_receives(fd);
+                netlink_faults(fd);
             }
             close(fd);
         }

@@ -102,15 +102,16 @@ impl SocketXattrs {
         Ok(())
     }
 }
-/// What `fchmod` and `fchown` change on the inode of a pipe or a socket, as
-/// Linux's `simple_setattr` keeps them: the mode, whose file type stays, and
-/// the owner and group.
+/// What `fchmod`, `fchown` and `futimens` change on the inode of a pipe or
+/// a socket, as Linux's `simple_setattr` keeps them: the mode, whose file
+/// type stays, the owner and group, and the modification time.
 struct Attributes(Mutex<Owned>);
 #[derive(Clone, Copy)]
 struct Owned {
     mode: u32,
     uid: u32,
     gid: u32,
+    mtime_ns: i128,
 }
 impl Attributes {
     fn new(mode: u32) -> Self {
@@ -118,18 +119,25 @@ impl Attributes {
             mode,
             uid: 0,
             gid: 0,
+            mtime_ns: 0,
         }))
     }
     fn lock(&self) -> std::sync::MutexGuard<'_, Owned> {
         self.0.lock().unwrap_or_else(PoisonError::into_inner)
     }
     fn stat(&self, inode: u64) -> FileStat {
-        let Owned { mode, uid, gid } = *self.lock();
+        let Owned {
+            mode,
+            uid,
+            gid,
+            mtime_ns,
+        } = *self.lock();
         FileStat {
             inode,
             mode,
             uid,
             gid,
+            mtime_ns,
             links: 1,
             ..FileStat::default()
         }
@@ -145,6 +153,11 @@ impl Attributes {
         let mut a = self.lock();
         a.uid = uid.unwrap_or(a.uid);
         a.gid = gid.unwrap_or(a.gid);
+    }
+    /// The access time is not kept, as no file's is here.
+    fn set_times(&self, mtime: Option<i128>) {
+        let mut a = self.lock();
+        a.mtime_ns = mtime.unwrap_or(a.mtime_ns);
     }
 }
 #[cfg(test)]
@@ -564,6 +577,7 @@ impl PipeEnd {
             Some(node) => {
                 let attributes = Attributes::new(node.mode);
                 attributes.set_owner(Some(node.uid), Some(node.gid));
+                attributes.set_times(Some(node.mtime_ns));
                 (node.inode, Arc::new(attributes))
             }
             None => (reader.inode, Arc::new(Attributes::new(0o010600))),
@@ -1157,6 +1171,10 @@ impl FileHandle for PipeEnd {
     }
     fn set_owner(&self, uid: Option<u32>, gid: Option<u32>) -> Result<(), Errno> {
         self.attributes.set_owner(uid, gid);
+        Ok(())
+    }
+    fn set_times(&self, _: Option<i128>, mtime: Option<i128>) -> Result<(), Errno> {
+        self.attributes.set_times(mtime);
         Ok(())
     }
     fn truncate(&self, _: u64) -> Result<(), Errno> {
@@ -2595,11 +2613,17 @@ fn receive_message_file(
     ];
     let security = socket.passes_security();
     let from = received.from.clone();
+    // A stream read of the out-of-band byte tells nothing, as Linux's
+    // unix_stream_read_generic leaves before it would.
+    let left = (socket.lock_sides()[socket.side].tell_queued && a[2] & MSG_OOB == 0)
+        .then(|| queued(&file, false).and_then(Result::ok))
+        .flatten()
+        .map(|n| u32::try_from(n).unwrap_or(u32::MAX));
     let (used, cut) = deliver(
         c,
         &header,
         received,
-        (credentials, pidfds, security),
+        (credentials, pidfds, security, left),
         a[2] & MSG_CMSG_CLOEXEC != 0,
     );
     if cut {
@@ -2756,13 +2780,14 @@ type SenderPidfds = [Option<Option<Arc<crate::processes::PidFd>>>; 2];
 /// them ([`put_control`]), then the descriptors ([`put_descriptors`]),
 /// then, when the socket passes pidfds, a pidfd of the sender process,
 /// and when it passes thread pidfds, one of the sending thread: `pidfds`,
-/// each if it has one ([`put_pidfd`]). Returns the control bytes used
+/// each if it has one ([`put_pidfd`]), and last, with `SO_INQ`, the bytes
+/// `queued` after the read (`SCM_INQ`). Returns the control bytes used
 /// and whether anything was lost (`MSG_CTRUNC`).
 fn deliver(
     c: &mut Context<'_>,
     header: &MessageHeader,
     received: Received,
-    (credentials, pidfds, security): (Option<Ucred>, SenderPidfds, bool),
+    (credentials, pidfds, security, queued): (Option<Ucred>, SenderPidfds, bool, Option<u32>),
     cloexec: bool,
 ) -> (u64, bool) {
     let passed = received.passed;
@@ -2773,7 +2798,8 @@ fn deliver(
                 || credentials.is_some()
                 || pidfds.iter().any(Option::is_some)
                 || security
-                || !passed.is_empty(),
+                || !passed.is_empty()
+                || queued.is_some(),
         );
     }
     let mut room = (header.control, header.control_len);
@@ -2800,6 +2826,9 @@ fn deliver(
         if let Some(pidfd) = pidfd {
             cut |= put_pidfd(c, &mut room, kind, pidfd);
         }
+    }
+    if let Some(queued) = queued {
+        cut |= put_control(c, &mut room, SO_INQ, &queued.to_le_bytes());
     }
     (header.control_len - room.1, cut)
 }
@@ -2955,6 +2984,12 @@ const SO_PEERCRED: u32 = 17;
 const SO_PASSPIDFD: u32 = 76;
 const SO_PEERPIDFD: u32 = 77;
 const SO_PASSRIGHTS: u32 = 83;
+/// `SO_INQ`: a stream's `recvmsg` tells what is left to read
+/// (`SCM_INQ`, the same number).
+const SO_INQ: u32 = 84;
+/// An AF_UNIX option of Linux master (fd8756fa1487) that receives a
+/// descriptor refused by a security module as its error, not cut off.
+const SO_RIGHTS_NOTRUNC: u32 = 85;
 const SO_PASSPIDFD_THREAD: u32 = 86;
 const SO_PEERPIDFD_THREAD: u32 = 87;
 /// The control message of a pidfd of a message's sender.
@@ -3205,8 +3240,15 @@ pub(crate) fn buffer_size(value: i32, forced: bool, least: i32) -> i32 {
 /// stream read waits for ([`receive_with`]; 0 is 1, and a negative value
 /// `INT_MAX`), and `SO_PEEK_OFF` where a peek starts (any value, a negative
 /// one for none). `SO_RCVTIMEO` and `SO_SNDTIMEO` take a
-/// `timeval` ([`Timeout`]). Capabilities are not checked here, so the options
-/// that need `CAP_NET_ADMIN` are set as for root.
+/// `timeval` ([`Timeout`]). `SO_INQ` and `SO_RIGHTS_NOTRUNC` take only an
+/// `int` of exactly 4 bytes, 0 or 1 (EINVAL otherwise, the length looked at
+/// before the value is read, and before any other check on Linux master).
+/// `SO_INQ` is a stream's alone (ENOPROTOOPT otherwise), and makes its
+/// `recvmsg` tell the bytes left (`SCM_INQ`, [`deliver`]).
+/// `SO_RIGHTS_NOTRUNC`, of Linux master, changes nothing here, where no
+/// security module refuses a descriptor, so it is not kept. Capabilities are
+/// not checked here, so the options that need `CAP_NET_ADMIN` are set as for
+/// root.
 fn set_option(c: &mut Context<'_>, a: [u64; 6]) -> Result<u64, Errno> {
     let file = socket(c, a[0])?;
     set_option_on(c, a, &file)
@@ -3223,7 +3265,7 @@ fn set_option_on(
     }
     let name = a[2] as u32;
     let len = a[4] as u32 as i32;
-    if len < 4 {
+    if len < 4 || matches!(name, SO_INQ | SO_RIGHTS_NOTRUNC) && len != 4 {
         return Err(Errno::EINVAL);
     }
     let value = i32::from_le_bytes(
@@ -3232,6 +3274,23 @@ fn set_option_on(
             .map_err(|_| Errno::EFAULT)?,
     );
     let on = value != 0;
+    if name == SO_INQ {
+        if socket.pair.kind != SOCK_STREAM {
+            return Err(Errno(92));
+        }
+        if !matches!(value, 0 | 1) {
+            return Err(Errno::EINVAL);
+        }
+        socket.lock_sides()[socket.side].tell_queued = on;
+        return Ok(0);
+    }
+    if name == SO_RIGHTS_NOTRUNC {
+        return if matches!(value, 0 | 1) {
+            Ok(0)
+        } else {
+            Err(Errno::EINVAL)
+        };
+    }
     if let Some(result) = set_filter(c, socket, name, a[3], len, value) {
         return result;
     }
@@ -3526,7 +3585,7 @@ fn get_option_on(
             let pidfd = socket
                 .peer()
                 .and_then(|peer| peer.pidfd(c.processes, thread))
-                .ok_or(Errno(61))?;
+                .ok_or(ENODATA)?;
             let fd = c.files.reserve(c.group.nofile())?;
             pending = Some((fd, pidfd));
             int(fd as i32)
@@ -3627,12 +3686,20 @@ pub(crate) fn with_option_length<T>(len: i32, f: impl FnOnce() -> T) -> (T, i32)
     drop(restore);
     (out, left)
 }
+/// `SO_PEERCRED` of a socket that records no peer, as all but AF_UNIX:
+/// process 0 and IDs of -1 (`cred_to_ucred` with none), cut to the room
+/// asked for.
+pub(crate) const NO_PEER_CREDENTIALS: [u8; 12] =
+    [0, 0, 0, 0, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff];
+/// `ENODATA`: `SO_PEERGROUPS` and `SO_PEERPIDFD` of a socket that records
+/// no peer.
+pub(crate) const ENODATA: Errno = Errno(61);
 /// `SO_PEERPIDFD` of a socket that records no peer process, as all but
 /// AF_UNIX: `EINVAL` for `room` too short for a pidfd's number (Linux
 /// master since fa827805a629; 7.0 looked for the peer first), else
 /// `ENODATA`.
 pub(crate) fn no_peer_pidfd(room: usize) -> Errno {
-    if room < 4 { Errno::EINVAL } else { Errno(61) }
+    if room < 4 { Errno::EINVAL } else { ENODATA }
 }
 /// `getsockopt`'s `*len` at `at` (EFAULT), or the length
 /// [`with_option_length`] keeps.
@@ -4150,6 +4217,10 @@ struct Side {
     /// `SO_PEEK_OFF`: where a peek starts, moved on by each peek and back
     /// by each read, as Linux's `sk_peek_off`; a negative value is none.
     peek_offset: i32,
+    /// `SO_INQ` on a stream end: each `recvmsg` that reads, or finds the end
+    /// of the stream, ends its control messages with `SCM_INQ`, the bytes
+    /// left to read ([`deliver`]).
+    tell_queued: bool,
     /// `SO_TIMESTAMP` and its kin: what this end receives as messages comes
     /// with the time it was sent.
     timestamps: Timestamps,
@@ -4608,11 +4679,11 @@ impl SocketPairEnd {
         self.lock_sides()[self.side].pass_security
     }
     /// Takes `from`'s `SO_PASSCRED`, `SO_PASSPIDFD`, `SO_PASSPIDFD_THREAD`,
-    /// `SO_PASSSEC` and `SO_PASSRIGHTS`, as Linux's `unix_stream_connect`
-    /// gives the socket a listener will accept the listener's
-    /// `sk_scm_recv_flags`.
+    /// `SO_PASSSEC`, `SO_PASSRIGHTS` and `SO_INQ`, as Linux's
+    /// `unix_stream_connect` gives the socket a listener will accept the
+    /// listener's `sk_scm_recv_flags` and `recvmsg_inq`.
     pub(crate) fn take_passing(&self, from: &Self) {
-        let (credentials, pidfd, thread_pidfd, security, refuses_rights) = {
+        let (credentials, pidfd, thread_pidfd, security, refuses_rights, tell_queued) = {
             let sides = from.lock_sides();
             let side = &sides[from.side];
             (
@@ -4621,6 +4692,7 @@ impl SocketPairEnd {
                 side.pass_pidfd_thread,
                 side.pass_security,
                 side.refuses_rights,
+                side.tell_queued,
             )
         };
         let mut sides = self.lock_sides();
@@ -4630,6 +4702,7 @@ impl SocketPairEnd {
         side.pass_pidfd_thread = thread_pidfd;
         side.pass_security = security;
         side.refuses_rights = refuses_rights;
+        side.tell_queued = tell_queued;
     }
     /// `SO_RCVLOWAT` on this end.
     fn receive_low_water(&self) -> usize {
@@ -5896,6 +5969,10 @@ impl FileHandle for SocketPairEnd {
     }
     fn set_owner(&self, uid: Option<u32>, gid: Option<u32>) -> Result<(), Errno> {
         self.attributes.set_owner(uid, gid);
+        Ok(())
+    }
+    fn set_times(&self, _: Option<i128>, mtime: Option<i128>) -> Result<(), Errno> {
+        self.attributes.set_times(mtime);
         Ok(())
     }
     fn truncate(&self, _: u64) -> Result<(), Errno> {

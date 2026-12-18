@@ -26963,6 +26963,34 @@ fn a_long_write_goes_in_pieces_and_stops_where_a_piece_does() {
     assert_eq!(written, Err(Errno(27)));
 }
 
+/// An AF_UNIX stream's send to a full send buffer reads one part of the
+/// guest's memory (36544 bytes), not as much as the buffer holds: a sender
+/// woken to no room reads that much each time.
+#[test]
+fn a_unix_stream_send_to_a_full_buffer_reads_one_part() {
+    const EAGAIN: u64 = (-11i64) as u64;
+    const MSG_DONTWAIT: u64 = 0x40;
+    let mut f = fixture();
+    let buf = f.ret(9, &[0, 0x10_0000, 3, 0x22, u64::MAX, 0]);
+    let pair = DATA + 0x400;
+    assert_eq!(f.ret(53, &[1, 1, 0, pair]), 0);
+    let mut ends = [0; 8];
+    f.mem.read(GuestAddr(pair), &mut ends).unwrap();
+    let a = u64::from(u32::from_le_bytes(ends[..4].try_into().unwrap()));
+    let mut sent = 0;
+    loop {
+        let n = f.ret(44, &[a, buf, 0x10000, MSG_DONTWAIT, 0, 0]);
+        if n == EAGAIN {
+            break;
+        }
+        sent += n;
+        assert!(sent < 1 << 24, "the send buffer never filled");
+    }
+    crate::sockets::STREAM_READ.set(0);
+    assert_eq!(f.ret(44, &[a, buf, 0x10_0000, MSG_DONTWAIT, 0, 0]), EAGAIN);
+    assert_eq!(crate::sockets::STREAM_READ.get(), 36544);
+}
+
 /// An AF_UNIX stream's send of a buffer with a page that cannot be read
 /// sends the whole parts before the one the page is in (36544 bytes each,
 /// `SKB_MAX_HEAD(0)` and 32 KiB), as Linux's `unix_stream_sendmsg`, and

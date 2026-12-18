@@ -2414,10 +2414,16 @@ fn readable_from(
     }
     Ok((bytes, false))
 }
+#[cfg(test)]
+thread_local! {
+    /// How many bytes the last attempt of [`send_stream`] read.
+    pub(crate) static STREAM_READ: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
 /// A stream's send of `total` bytes of `segments`, read from the guest's
 /// memory as it goes: each attempt reads no more than the send buffer has
-/// room for, a part more, as Linux's `unix_stream_sendmsg` copies each part
-/// in as it sends it. The parts before the one a fault is in go
+/// room for now, a part more, as Linux's `unix_stream_sendmsg` copies each
+/// part in as it sends it. A sender that wakes to a full buffer reads one
+/// part. The parts before the one a fault is in go
 /// ([`SocketPairEnd::send_copied`]).
 fn send_stream(
     c: &mut Context<'_>,
@@ -2430,8 +2436,15 @@ fn send_stream(
 ) -> Result<u64, Errno> {
     crate::files::write_total(c, file, total, nosignal, dontwait, |c, done| {
         let part = socket.part_size();
-        let most = (socket.send_buffer().div_ceil(part) + 1) * part;
+        // Each part is charged more than its bytes, so this is at least
+        // what the send takes.
+        let room = socket
+            .send_buffer()
+            .saturating_sub(socket.sent.load(Ordering::SeqCst));
+        let most = (room.div_ceil(part) + 1) * part;
         let (bytes, faulted) = readable_from(c, segments, done, (total - done).min(most))?;
+        #[cfg(test)]
+        STREAM_READ.set(bytes.len());
         socket.send_copied(None, &bytes, passed, sender, faulted)
     })
 }

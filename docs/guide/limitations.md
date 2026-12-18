@@ -536,10 +536,20 @@ still follow 7.0 and are moving to master
   path (080434cbb0). Unit tests cover them. The differential tests compare
   `O_EMPTYPATH`, for `openat`, `openat2` and `io_uring`'s opens, on the
   latest kernel only; `OPENAT2_REGULAR` only unit tests cover.
-- **`O_TMPFILE` in a host directory**: an `open` with `O_TMPFILE` in a
-  directory mounted from the host is `EOPNOTSUPP`, as no unnamed file is
-  made there yet; Linux makes one on most disk file systems. The in-memory
-  file system makes them.
+- **`O_TMPFILE` in a host directory**: on a Windows host an `open` with
+  `O_TMPFILE` in a directory mounted from the host is `EOPNOTSUPP`, as no
+  unnamed file is made there; Linux makes one on most disk file systems. A
+  Linux host names the file through its own `/proc/self/fd`, so the host
+  must have `/proc` mounted (`ENOENT` otherwise). A macOS host, which has
+  no file without a name, gives the file a hidden name
+  `.paludarium-tmpfile-<number>` in that directory until its last close,
+  and names it with host links to that name. The guest sees neither the
+  name nor its link, but other programs on the host see the name, and the
+  host's count of links of the directory and its modification time change
+  with it; the name stays if the emulator ends without closing the file;
+  `rmdir` of the directory is `ENOTEMPTY` while the file is open; and the
+  guest can make no name that starts with `.paludarium-tmpfile-` in a host
+  directory (`ENOENT`).
 - **`O_DIRECT`'s alignment**: a read or write of a file opened with
   `O_DIRECT` goes through as any other. On a disk file system such as
   ext4, Linux refuses a buffer, offset or length that is not aligned to its

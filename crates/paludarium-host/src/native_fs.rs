@@ -259,6 +259,10 @@ fn path(b: &[u8]) -> Result<PathBuf, Errno> {
     if b.contains(&0) {
         return Err(Errno::EINVAL);
     }
+    #[cfg(target_os = "macos")]
+    if b.split(|c| *c == b'/').any(|name| name.starts_with(HIDDEN)) {
+        return Err(Errno::ENOENT);
+    }
     #[cfg(unix)]
     {
         use std::os::unix::ffi::OsStrExt;
@@ -304,7 +308,7 @@ fn stat(m: std::fs::Metadata) -> Result<FileStat, Errno> {
             mode: m.mode(),
             uid,
             gid,
-            links: m.nlink(),
+            links: shown_links((m.dev(), m.ino()), m.nlink()),
             mtime_ns,
             // A host device's number is in the host's encoding; none is
             // passed on.
@@ -388,8 +392,64 @@ impl NativeFs {
 struct NativeFile {
     file: Mutex<std::fs::File>,
     flags: Mutex<u32>,
+    /// On a macOS host, the name a file `O_TMPFILE` made has there.
+    #[cfg(target_os = "macos")]
+    hidden: Option<Hidden>,
+}
+/// The start of the names a macOS host gives the files `O_TMPFILE` makes
+/// there, as it has no file without a name: the guest finds none of them.
+#[cfg(target_os = "macos")]
+const HIDDEN: &[u8] = b".paludarium-tmpfile-";
+/// The name of a file `O_TMPFILE` made in a host directory on a macOS host,
+/// [`HIDDEN`] and a number, in its directory (`dir`) until its last close,
+/// when it goes. Its count of links shows one less ([`shown_links`]), and
+/// `link_file` names it with host links to this name.
+#[cfg(target_os = "macos")]
+struct Hidden {
+    dir: rustix::fd::OwnedFd,
+    name: std::ffi::OsString,
+    key: Key,
+    /// Whether it may take a name while it has none: made without
+    /// `O_EXCL` and never named yet, as Linux's `I_LINKABLE`.
+    linkable: std::sync::atomic::AtomicBool,
+}
+#[cfg(target_os = "macos")]
+impl Drop for Hidden {
+    fn drop(&mut self) {
+        let _ = rustix::fs::unlinkat(&self.dir, &self.name, rustix::fs::AtFlags::empty());
+        hidden_files().remove(&self.key);
+    }
+}
+/// The host files that have a [`Hidden`] name.
+#[cfg(target_os = "macos")]
+fn hidden_files() -> std::sync::MutexGuard<'static, std::collections::HashSet<Key>> {
+    static HIDDEN_FILES: std::sync::OnceLock<Mutex<std::collections::HashSet<Key>>> =
+        std::sync::OnceLock::new();
+    HIDDEN_FILES
+        .get_or_init(Mutex::default)
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+}
+/// The count of links the guest sees for the host file `key` with `links`:
+/// one less for a file with a [`Hidden`] name.
+#[cfg(unix)]
+fn shown_links(key: Key, links: u64) -> u64 {
+    #[cfg(target_os = "macos")]
+    if hidden_files().contains(&key) {
+        return links.saturating_sub(1);
+    }
+    let _ = key;
+    links
 }
 impl NativeFile {
+    fn new(file: std::fs::File, flags: u32) -> Self {
+        Self {
+            file: Mutex::new(file),
+            flags: Mutex::new(flags),
+            #[cfg(target_os = "macos")]
+            hidden: None,
+        }
+    }
     /// Writes `len` bytes at `offset`, those of `data` or zeros, in place
     /// up to the end of the file, keeping the position: `zero_range` and
     /// `write_back`.
@@ -492,6 +552,9 @@ impl NativeFile {
     }
 }
 impl FileHandle for NativeFile {
+    fn as_any(&self) -> Option<&dyn std::any::Any> {
+        Some(self)
+    }
     /// On a Linux host, the same host file opened again through the host's
     /// own `/proc/self/fd`, which reaches it with no path that names it.
     /// Other hosts have none (`ENXIO`).
@@ -528,10 +591,7 @@ impl FileHandle for NativeFile {
         if flags & 65536 != 0 && !file.metadata().map_err(err)?.is_dir() {
             return Err(Errno::ENOTDIR);
         }
-        Ok(Arc::new(NativeFile {
-            file: Mutex::new(file),
-            flags: Mutex::new(flags),
-        }))
+        Ok(Arc::new(NativeFile::new(file, flags)))
     }
     fn read_at(&self, offset: u64, b: &mut [u8]) -> Result<usize, Errno> {
         let mut file = self.file.lock().unwrap_or_else(PoisonError::into_inner);
@@ -823,13 +883,145 @@ impl NativeFs {
         let own = OFlags::SYMLINK | OFlags::RDONLY;
         let fd = rustix::fs::openat(&parent, name, own | OFlags::CLOEXEC, Mode::empty())
             .map_err(|e| err(e.into()))?;
-        Ok(Some(Arc::new(NativeFile {
-            file: Mutex::new(std::fs::File::from(fd)),
-            flags: Mutex::new(flags),
-        })))
+        Ok(Some(Arc::new(NativeFile::new(
+            std::fs::File::from(fd),
+            flags,
+        ))))
+    }
+}
+impl NativeFs {
+    /// The directory of `p` and its last name, for the `*at` calls.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn parent_of(&self, p: &[u8]) -> Result<(Dir, std::ffi::OsString), Errno> {
+        let relative = path(p)?;
+        let name = relative.file_name().ok_or(Errno::ENOENT)?.to_owned();
+        let parent = match relative.parent() {
+            Some(dir) if !dir.as_os_str().is_empty() => self.root.open_dir(dir),
+            _ => self.root.try_clone(),
+        }
+        .map_err(err)?;
+        Ok((parent, name))
     }
 }
 impl HostFs for NativeFs {
+    /// A file with no name in the directory `dir`, with the access and
+    /// `O_APPEND` of `flags` and exactly the permission bits of `mode`. On
+    /// a Linux host, the host's own `O_TMPFILE` (and `O_EXCL`), which gives
+    /// `EOPNOTSUPP` where its file system makes none; on a macOS host, a
+    /// file with a [`Hidden`] name.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn tmpfile(&self, dir: &[u8], flags: u32, mode: u32) -> Result<Arc<dyn FileHandle>, Errno> {
+        use rustix::fs::{Mode, OFlags};
+        let dir = if dir.is_empty() { b"." } else { dir };
+        let parent = self.root.open_dir(path(dir)?).map_err(err)?;
+        let mut own = OFlags::CLOEXEC
+            | match flags & 3 {
+                0 => OFlags::RDONLY,
+                1 => OFlags::WRONLY,
+                _ => OFlags::RDWR,
+            };
+        if flags & 1024 != 0 {
+            own |= OFlags::APPEND;
+        }
+        #[cfg(target_os = "linux")]
+        let file = {
+            if flags & 0o200 != 0 {
+                own |= OFlags::EXCL;
+            }
+            rustix::fs::openat(&parent, ".", own | OFlags::TMPFILE, Mode::RUSR | Mode::WUSR)
+                .map(std::fs::File::from)
+                .map_err(|e| err(e.into()))?
+        };
+        #[cfg(target_os = "macos")]
+        let (file, name) = {
+            use std::os::unix::ffi::OsStrExt;
+            static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            loop {
+                let mut name = HIDDEN.to_vec();
+                name.extend_from_slice(
+                    format!(
+                        "{}-{}",
+                        std::process::id(),
+                        NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+                    )
+                    .as_bytes(),
+                );
+                let name = std::ffi::OsStr::from_bytes(&name).to_owned();
+                match rustix::fs::openat(
+                    &parent,
+                    &name,
+                    own | OFlags::CREATE | OFlags::EXCL,
+                    Mode::RUSR | Mode::WUSR,
+                ) {
+                    Ok(fd) => break (std::fs::File::from(fd), name),
+                    Err(rustix::io::Errno::EXIST) => {}
+                    Err(e) => return Err(err(e.into())),
+                }
+            }
+        };
+        let key = file_key(&file)?;
+        #[cfg(target_os = "macos")]
+        let hidden = {
+            hidden_files().insert(key);
+            Hidden {
+                dir: std::os::fd::OwnedFd::from(parent.into_std_file()),
+                name,
+                key,
+                linkable: std::sync::atomic::AtomicBool::new(flags & 0o200 == 0),
+            }
+        };
+        made(key, self.metadata(dir, true).ok().as_ref());
+        let handle = NativeFile {
+            #[cfg(target_os = "macos")]
+            hidden: Some(hidden),
+            ..NativeFile::new(file, flags)
+        };
+        FileHandle::set_mode(&handle, mode)?;
+        Ok(Arc::new(handle))
+    }
+    /// The name `new` for `file`, which has none: on a Linux host as the
+    /// host's own `linkat` gives one, through `/proc/self/fd`; on a macOS
+    /// host a host link to its [`Hidden`] name. `ENOENT` for a file that
+    /// cannot take one, `EXDEV` for one of another file system.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn link_file(&self, file: &dyn FileHandle, new: &[u8]) -> Result<(), Errno> {
+        use rustix::fs::AtFlags;
+        let Some(file) = file
+            .as_any()
+            .and_then(|any| any.downcast_ref::<NativeFile>())
+        else {
+            return Err(Errno(18));
+        };
+        let (parent, name) = self.parent_of(new)?;
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::fd::AsRawFd;
+            let held = file.file.lock().unwrap_or_else(PoisonError::into_inner);
+            let link = format!("/proc/self/fd/{}", held.as_raw_fd());
+            rustix::fs::linkat(
+                rustix::fs::CWD,
+                link,
+                &parent,
+                name,
+                AtFlags::SYMLINK_FOLLOW,
+            )
+            .map_err(|e| link_err(e.into()))
+        }
+        #[cfg(target_os = "macos")]
+        {
+            use std::sync::atomic::Ordering;
+            let Some(hidden) = &file.hidden else {
+                return Err(Errno::ENOENT);
+            };
+            if !hidden.linkable.load(Ordering::Relaxed) && file.stat()?.links == 0 {
+                return Err(Errno::ENOENT);
+            }
+            rustix::fs::linkat(&hidden.dir, &hidden.name, &parent, name, AtFlags::empty())
+                .map_err(|e| link_err(e.into()))?;
+            hidden.linkable.store(false, Ordering::Relaxed);
+            Ok(())
+        }
+    }
     fn open(&self, p: &[u8], f: u32, m: u32) -> Result<Arc<dyn FileHandle>, Errno> {
         if f & (64 | 65536) == 64 | 65536 {
             return Err(Errno::EINVAL);
@@ -900,10 +1092,7 @@ impl HostFs for NativeFs {
         if !existed {
             self.made_key(file_key(&file)?, p);
         }
-        Ok(Arc::new(NativeFile {
-            file: Mutex::new(file),
-            flags: Mutex::new(f),
-        }))
+        Ok(Arc::new(NativeFile::new(file, f)))
     }
     fn metadata(&self, p: &[u8], follow: bool) -> Result<FileStat, Errno> {
         let p = path(p)?;
@@ -1061,10 +1250,7 @@ impl HostFs for NativeFs {
                 .open_with(path(p)?, OpenOptions::new().read(true))
                 .map_err(err)?
                 .into_std();
-            let handle = NativeFile {
-                file: Mutex::new(file),
-                flags: Mutex::new(0),
-            };
+            let handle = NativeFile::new(file, 0);
             return FileHandle::set_times(&handle, atime, mtime);
         }
         let spec = |ns: Option<i128>| -> Result<Option<SystemTimeSpec>, Errno> {
@@ -1206,9 +1392,15 @@ impl HostFs for NativeFs {
         }
     }
     fn read_dir(&self, p: &[u8]) -> Result<Vec<DirectoryEntry>, Errno> {
-        self.root
-            .read_dir(path(p)?)
-            .map_err(err)?
+        let entries = self.root.read_dir(path(p)?).map_err(err)?;
+        #[cfg(target_os = "macos")]
+        let entries = entries.filter(|entry| {
+            use std::os::unix::ffi::OsStrExt;
+            entry
+                .as_ref()
+                .map_or(true, |e| !e.file_name().as_bytes().starts_with(HIDDEN))
+        });
+        entries
             .map(|entry| {
                 let e = entry.map_err(err)?;
                 let m = e.metadata().map_err(err)?;
@@ -1248,7 +1440,7 @@ fn cap_stat(m: cap_std::fs::Metadata) -> Result<FileStat, Errno> {
             mode: m.mode(),
             uid,
             gid,
-            links: m.nlink(),
+            links: shown_links((m.dev(), m.ino()), m.nlink()),
             mtime_ns,
             // A host device's number is in the host's encoding; none is
             // passed on.
@@ -1350,6 +1542,65 @@ mod files_tests {
         fs.unlink(b"moved", false).unwrap();
         let now = link.stat().unwrap();
         assert_eq!((now.inode, now.links), (held.inode, 0));
+        let _ = std::fs::remove_dir_all(&base);
+    }
+    /// `O_TMPFILE` in a host directory: a file with no name, in no listing,
+    /// that `link_file` names as Linux's `linkat` does, once more after
+    /// that, never again once it has no name left, and never when made with
+    /// `O_EXCL`; nothing of it stays in the directory after its last close.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn an_unnamed_file_in_a_host_directory_takes_names_with_link_file() {
+        const TMPFILE: u32 = 0o20200000;
+        let base = std::env::temp_dir().join(format!(
+            "paludarium-tmpfile-{}-{}",
+            std::process::id(),
+            SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        std::fs::create_dir_all(base.join("root/dir")).unwrap();
+        let fs = NativeFs::new(&base.join("root")).unwrap();
+        let names = |fs: &NativeFs| -> Vec<Vec<u8>> {
+            let mut names: Vec<_> = fs
+                .read_dir(b"dir")
+                .unwrap()
+                .into_iter()
+                .map(|e| e.name)
+                .collect();
+            names.sort();
+            names
+        };
+        let file = fs.tmpfile(b"dir", TMPFILE | 2, 0o640).unwrap();
+        let made = file.stat().unwrap();
+        assert_eq!((made.mode, made.links), (0o100640, 0));
+        assert!(names(&fs).is_empty());
+        assert_eq!(file.write(b"data"), Ok(4));
+        fs.link_file(&*file, b"dir/a").unwrap();
+        assert_eq!(fs.metadata(b"dir/a", true).unwrap().links, 1);
+        assert_eq!(file.stat().unwrap().links, 1);
+        fs.link_file(&*file, b"dir/b").unwrap();
+        assert_eq!(fs.link_file(&*file, b"dir/a"), Err(Errno::EEXIST));
+        assert_eq!(file.stat().unwrap().links, 2);
+        assert_eq!(names(&fs), [b"a".to_vec(), b"b".to_vec()]);
+        let mut read = [0; 4];
+        assert_eq!(fs.open(b"dir/b", 0, 0).unwrap().read(&mut read), Ok(4));
+        assert_eq!(&read, b"data");
+        fs.unlink(b"dir/a", false).unwrap();
+        fs.unlink(b"dir/b", false).unwrap();
+        assert_eq!(file.stat().unwrap().links, 0);
+        assert_eq!(fs.link_file(&*file, b"dir/c"), Err(Errno::ENOENT));
+        let excl = fs.tmpfile(b"dir", TMPFILE | 2 | 0o200, 0o600).unwrap();
+        assert_eq!(fs.link_file(&*excl, b"dir/d"), Err(Errno::ENOENT));
+        assert!(names(&fs).is_empty());
+        // The names a macOS host gives them stay out of the guest's reach.
+        #[cfg(target_os = "macos")]
+        for entry in std::fs::read_dir(base.join("root/dir")).unwrap() {
+            let name = entry.unwrap().file_name();
+            let name = format!("dir/{}", name.to_str().unwrap());
+            assert_eq!(fs.metadata(name.as_bytes(), false), Err(Errno::ENOENT));
+            assert_eq!(fs.open(name.as_bytes(), 0, 0).err(), Some(Errno::ENOENT));
+        }
+        drop((file, excl));
+        assert_eq!(std::fs::read_dir(base.join("root/dir")).unwrap().count(), 0);
         let _ = std::fs::remove_dir_all(&base);
     }
     #[test]

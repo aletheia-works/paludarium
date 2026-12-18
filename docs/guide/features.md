@@ -496,7 +496,8 @@ kernel.
 
 - `O_TMPFILE` makes a regular file with no name in a directory of the
   in-memory file system (`/tmp` and every directory not mounted from the
-  host): the flags must ask to write, with no `O_CREAT` (`EINVAL`), the path
+  host), and on a Linux or macOS host in a directory mounted from the host:
+  the flags must ask to write, with no `O_CREAT` (`EINVAL`), the path
   must be a directory (`ENOTDIR`) the thread may write and search
   (`EACCES`), and `/proc` makes none (`EOPNOTSUPP`). The file has the
   permission bits the umask leaves, the thread's filesystem user and group
@@ -508,7 +509,11 @@ kernel.
   `AT_EMPTY_PATH` a descriptor opened with other credentials than the
   thread's now, by a parent before `fork` or before the thread changed
   them, links only with `CAP_DAC_READ_SEARCH` (`ENOENT`), as Linux compares
-  the open file's credentials with the thread's.
+  the open file's credentials with the thread's. In a host directory a
+  Linux host makes the file with its own `O_TMPFILE` (`EOPNOTSUPP` where its
+  file system makes none, as on Linux) and names it with its own `linkat`;
+  a macOS host gives it a hidden name in that directory, which no guest
+  sees, until its last close.
 
 - `O_EMPTYPATH` has `open`, `openat`, `openat2` and `io_uring`'s opens take
   an empty path for the file the directory descriptor holds itself, any

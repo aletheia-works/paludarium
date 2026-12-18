@@ -761,7 +761,7 @@ still follow 7.0 and are moving to master
   all, so one that faults leaves the part before the fault unwritten, where
   Linux has written it.
 - **No position lock outside stored files**: the position lock that
-  `read`, `write`, `lseek` and `getdents64` hold (`f_pos_lock`) belongs to
+  `read`, `write`, `lseek`, `getdents` and `getdents64` hold (`f_pos_lock`) belongs to
   the regular files and directories of tmpfs, `/dev/shm`, the host's
   directories and memfd. `/proc`'s files and directories, `/proc/sys`'s
   included, and the `/dev` and mqueue directories have none, so two threads

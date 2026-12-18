@@ -1965,14 +1965,18 @@ impl FileHandle for CoherentFile {
     fn shmem_pages(&self) -> bool {
         self.inner.shmem_pages()
     }
+    /// A regular file's or a directory's; a `stat` that fails is asked
+    /// again next time, not remembered.
     fn position_lock(&self) -> Option<&Mutex<()>> {
         let (lock, has) = &self.position;
-        has.get_or_init(|| {
-            self.inner
-                .stat()
-                .is_ok_and(|stat| matches!(stat.mode & 0o170000, REGULAR | 0o040000))
-        })
-        .then_some(lock)
+        let has = match has.get() {
+            Some(&has) => has,
+            None => {
+                let mode = self.inner.stat().ok()?.mode;
+                *has.get_or_init(|| matches!(mode & 0o170000, REGULAR | 0o040000))
+            }
+        };
+        has.then_some(lock)
     }
     /// A memfd's own lock, which its descriptions share however they were
     /// opened, or the file's.
@@ -2519,6 +2523,50 @@ mod tests {
         fn set_flags(&self, _: u32) -> Result<(), Errno> {
             Ok(())
         }
+    }
+
+    /// A regular file whose first `stat` fails, as a host's can.
+    struct StatFailsOnce(std::sync::atomic::AtomicBool);
+    impl FileHandle for StatFailsOnce {
+        fn read(&self, _: &mut [u8]) -> Result<usize, Errno> {
+            Ok(0)
+        }
+        fn write(&self, b: &[u8]) -> Result<usize, Errno> {
+            Ok(b.len())
+        }
+        fn seek(&self, _: i64, _: u32) -> Result<u64, Errno> {
+            Ok(0)
+        }
+        fn stat(&self) -> Result<FileStat, Errno> {
+            if self.0.swap(true, Ordering::SeqCst) {
+                Ok(FileStat {
+                    mode: 0o100_600,
+                    ..Default::default()
+                })
+            } else {
+                Err(Errno::EIO)
+            }
+        }
+        fn truncate(&self, _: u64) -> Result<(), Errno> {
+            Ok(())
+        }
+        fn flock(&self, _: u32) -> Result<(), Errno> {
+            Ok(())
+        }
+        fn flags(&self) -> u32 {
+            2
+        }
+        fn set_flags(&self, _: u32) -> Result<(), Errno> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn a_failed_stat_leaves_the_position_lock_to_be_found_later() {
+        let inner: Arc<dyn FileHandle> = Arc::new(StatFailsOnce(Default::default()));
+        let file = CoherentFile::with_device(inner, Arc::new(PageCaches::default()), 1);
+        assert!(file.position_lock().is_none());
+        assert!(file.position_lock().is_some());
     }
 
     #[test]

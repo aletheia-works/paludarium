@@ -251,7 +251,7 @@ kernel.
   (`ENOSPC`), wherever the buffer points; aio has no write of `/dev/full`
   (`EINVAL`), as it has no `write_iter`.
 
-- `read`, `write`, `readv`, `writev`, `lseek` and `getdents64` of a regular
+- `read`, `write`, `readv`, `writev`, `lseek`, `getdents` and `getdents64` of a regular
   file or a directory of tmpfs, `/dev/shm`, the host's directories or
   memfd, and `preadv2` and `pwritev2` at the position, hold the
   open file description's position lock for the whole call, as Linux's

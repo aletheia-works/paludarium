@@ -216,7 +216,7 @@ master の動作を確かめており、本物のカーネルとは比べてい�
   ただし `/dev/full` には `write_iter` がないので、aio の書き込みは `EINVAL` になります。
 
 - tmpfs、`/dev/shm`、ホストのディレクトリ、memfd の通常のファイルとディレクトリの `read`、`write`、
-  `readv`、`writev`、`lseek`、`getdents64` と、
+  `readv`、`writev`、`lseek`、`getdents`、`getdents64` と、
   位置を使う `preadv2` と `pwritev2` は、Linux の `fdget_pos` が `f_pos_lock` を取るのと同じく、
   呼び出しのあいだオープンファイル記述の位置のロックを握ります。同じ記述を使う 2 つのスレッドは
   互いを待つので、何回かに分けて書く書き込みの途中の位置はどちらにも見えず、読み込みと書き込みは

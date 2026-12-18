@@ -5633,7 +5633,8 @@ kernel.
   cannot change (`EOPNOTSUPP`), `chdir` finds no directory (`ENOTDIR`),
   `truncate` no regular file (`EINVAL`) and `execve` gives `ELOOP`.
   `fstat` of such a descriptor shows the link as it is now, with a time or
-  an owner set on it since the open, as Linux reads the link's inode.
+  an owner set on it since the open, as Linux reads the link's inode, also
+  once the link is renamed or removed (with no link left).
 
 - Inside a path, a link in `/proc/self/fd` (or `/dev/fd`), `/proc/self/cwd`
   and `/proc/self/exe` is jumped through as Linux's `nd_jump_link` does:
@@ -6794,7 +6795,7 @@ kernel.
     while it has a port; and its connections held in `TIME_WAIT` (`tw`), of
     both versions. What they leave out is in the
     [limitations](./limitations).
-  - `protocols` (`proto_seq_show`), as Linux v7.0 prints it, lists the
+  - `protocols` (`proto_seq_show`), as Linux prints it, lists the
     protocols of the sockets made here (TCP, UDP, TCPv6, UDPv6, UNIX,
     UNIX-STREAM, NETLINK and MCTP) with their methods, and how many of the
     namespace's sockets of each are in use (`sock_prot_inuse_get`): of TCP

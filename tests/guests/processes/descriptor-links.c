@@ -151,8 +151,7 @@ static void changes(const char *p, int fd, int kind) {
         out("the owner is another again", st.st_uid == 1236);
     }
     out("chown back", chown(p, held.st_uid, held.st_gid));
-    // The times of a link's own file are kept otherwise here.
-    if (kind != LINK) {
+    {
         struct timespec ts[2] = {{5, 0}, {6, 0}};
         struct timeval tv[2] = {{7, 0}, {8, 0}};
         struct utimbuf ut = {9, 10};
@@ -386,6 +385,41 @@ static void below(void) {
     rmdir(top);
 }
 
+// A symbolic link opened with O_PATH | O_NOFOLLOW is the link itself:
+// renamed or removed, its descriptor's fstat shows it as it is now.
+static void link_moved(void) {
+    char top[] = "/tmp/descriptor-moved-XXXXXX", l[64], m[64];
+    need(mkdtemp(top) ? 0 : -1, "mkdtemp");
+    snprintf(l, sizeof l, "%s/link", top);
+    snprintf(m, sizeof m, "%s/moved", top);
+    need(symlink("target", l), "symlink");
+    int fd = open(l, O_PATH | O_NOFOLLOW);
+    need(fd, "open");
+    struct stat st;
+    need(rename(l, m), "rename");
+    struct timespec ts[2] = {{5, 0}, {6, 0}};
+    need(utimensat(AT_FDCWD, m, ts, AT_SYMLINK_NOFOLLOW), "utimensat");
+    fstat(fd, &st);
+    printf("moved link: kind %o, links %ld, the time %ld\n", st.st_mode & S_IFMT,
+           (long)st.st_nlink, st.st_mtime < 100 ? (long)st.st_mtime : 100L);
+    // The descriptor holds the link: its IN_DELETE_SELF waits for the close.
+    int in = inotify_init1(IN_NONBLOCK);
+    need(in, "inotify_init1");
+    need(inotify_add_watch(in, m, IN_DELETE_SELF | IN_DONT_FOLLOW), "inotify_add_watch");
+    need(unlink(m), "unlink");
+    fstat(fd, &st);
+    printf("removed link: kind %o, links %ld, the time %ld\n", st.st_mode & S_IFMT,
+           (long)st.st_nlink, st.st_mtime < 100 ? (long)st.st_mtime : 100L);
+    char ev[256];
+    long r = read(in, ev, sizeof ev);
+    printf("removed link, open: events %ld\n", r < 0 ? -errno : r > 0 ? (long)((struct inotify_event *)ev)->mask : 0L);
+    close(fd);
+    r = read(in, ev, sizeof ev);
+    printf("removed link, closed: the first event %lx\n", r < 0 ? (unsigned long)errno : (unsigned long)((struct inotify_event *)ev)->mask);
+    close(in);
+    rmdir(top);
+}
+
 // A FIFO opened to read and write is its file's inode: futimens of it, and
 // utimensat through its link, change the times its name shows.
 static void fifo_times(void) {
@@ -500,6 +534,7 @@ int main(void) {
     printf("ended %d\n", status);
     below();
     pidfd_path();
+    link_moved();
     fifo_times();
     return 0;
 }

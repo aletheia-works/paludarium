@@ -7096,6 +7096,9 @@ impl InetSocket {
         let (now, IpAddr::V6(ip)) = (self.now(), to.ip()) else {
             return false;
         };
+        // A route that no longer leads to a neighbour through a veth end
+        // sends nothing: the connection keeps the error and time its first
+        // SYN set, which its next try may still change.
         let Ok(Dest::Veth(index, Cast::Unicast)) =
             self.network.route(to, Some(from.ip()), device, keys, now)
         else {
@@ -7115,11 +7118,13 @@ impl InetSocket {
             answer_hash: u32::from_le_bytes(self.random()).max(1),
             label: 0,
         };
-        // The same hop as the last, which has not answered.
+        // The same hop as the last one tried, which has not answered.
         let hop = (index, self.network.next_hop6(index, ip, &flow, now));
         if hop == repath.hop {
             return false;
         }
+        // Kept before it is tried, so that a hop that does not answer
+        // either is not tried again when the next draw takes it too.
         repath.hop = hop;
         let Reach::Answered(there, answer) =
             self.network.reach(index, from.ip(), to.ip(), &flow, now)

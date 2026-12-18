@@ -793,10 +793,52 @@ fn make_node(
     fs.metadata(p, false)
 }
 
+impl NativeFs {
+    /// The symbolic link `p` itself, opened as a path (`O_PATH |
+    /// O_NOFOLLOW` with `flags`) by its name in its directory, whose `fstat`
+    /// reads the link however it is renamed or removed since: Linux's
+    /// `O_PATH`, or macOS's `O_SYMLINK`. `None` when `p` is no link.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn open_link(&self, p: &[u8], flags: u32) -> Result<Option<Arc<dyn FileHandle>>, Errno> {
+        use rustix::fs::{Mode, OFlags};
+        let relative = path(p)?;
+        if !self
+            .root
+            .symlink_metadata(&relative)
+            .map_err(err)?
+            .file_type()
+            .is_symlink()
+        {
+            return Ok(None);
+        }
+        let name = relative.file_name().ok_or(Errno::ENOENT)?;
+        let parent = match relative.parent() {
+            Some(dir) if !dir.as_os_str().is_empty() => self.root.open_dir(dir),
+            _ => self.root.try_clone(),
+        }
+        .map_err(err)?;
+        #[cfg(target_os = "linux")]
+        let own = OFlags::PATH | OFlags::NOFOLLOW;
+        #[cfg(target_os = "macos")]
+        let own = OFlags::SYMLINK | OFlags::RDONLY;
+        let fd = rustix::fs::openat(&parent, name, own | OFlags::CLOEXEC, Mode::empty())
+            .map_err(|e| err(e.into()))?;
+        Ok(Some(Arc::new(NativeFile {
+            file: Mutex::new(std::fs::File::from(fd)),
+            flags: Mutex::new(flags),
+        })))
+    }
+}
 impl HostFs for NativeFs {
     fn open(&self, p: &[u8], f: u32, m: u32) -> Result<Arc<dyn FileHandle>, Errno> {
         if f & (64 | 65536) == 64 | 65536 {
             return Err(Errno::EINVAL);
+        }
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        if f & (0o10000000 | 131072) == 0o10000000 | 131072
+            && let Some(link) = self.open_link(p, f)?
+        {
+            return Ok(link);
         }
         let mut o = OpenOptions::new();
         // Windows requires an explicit directory-capable open. The existing
@@ -1284,6 +1326,31 @@ mod files_tests {
                 Ok(i128::from(represented_ns))
             );
         }
+    }
+    /// A link opened as a path stays the link itself: its inode and its
+    /// count of links read the same through it after a rename, and after
+    /// an unlink.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn a_link_opened_as_a_path_is_the_link_itself_wherever_it_goes() {
+        let base = std::env::temp_dir().join(format!(
+            "paludarium-link-path-{}-{}",
+            std::process::id(),
+            SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        std::fs::create_dir_all(base.join("root/dir")).unwrap();
+        let fs = NativeFs::new(&base.join("root")).unwrap();
+        fs.symlink(b"target", b"dir/l").unwrap();
+        let link = fs.open(b"dir/l", 0o10000000 | 131072, 0).unwrap();
+        let held = link.stat().unwrap();
+        assert_eq!(held.mode & 0o170000, 0o120000);
+        assert_eq!(held.links, 1);
+        fs.rename(b"dir/l", b"moved").unwrap();
+        assert_eq!(link.stat().unwrap().inode, held.inode);
+        fs.unlink(b"moved", false).unwrap();
+        let now = link.stat().unwrap();
+        assert_eq!((now.inode, now.links), (held.inode, 0));
+        let _ = std::fs::remove_dir_all(&base);
     }
     #[test]
     fn make_fifo_makes_a_fifo_node_on_linux_hosts() {

@@ -1300,6 +1300,10 @@ fn nullfs(numbers: &Arc<Numbers>) -> Arc<Superblock> {
         owner: None,
     })
 }
+/// Where the mount `id` is once it is a detached tree of its own.
+fn alone(id: u64) -> Vec<u8> {
+    [&b"/\0"[..], id.to_string().as_bytes()].concat()
+}
 /// Whether `point` is in a detached tree ([`NamespacedFs::clone_tree`]),
 /// whose names start with a 0 that no path a program gives can hold.
 fn detached(point: &[u8]) -> bool {
@@ -2909,7 +2913,6 @@ impl NamespacedFs {
                 .collect();
             let mut kept: BTreeSet<u64> = on.iter().flatten().map(|(id, _)| *id).collect();
             kept.insert(id);
-            let alone = |id: u64| [&b"/\0"[..], id.to_string().as_bytes()].concat();
             let placed = paths
                 .iter()
                 .zip(&on)
@@ -2949,6 +2952,60 @@ impl NamespacedFs {
             .map(|unique| (unique, MountChange::Detach))
             .collect();
         self.table.tell(&changes);
+        Ok((placed, pins))
+    }
+    /// [`Self::umount`] with `detach` of the mount `id`, where each mount
+    /// that goes and that a path of `paths` is on stays as a tree of its
+    /// own that no list shows, alone, as Linux's `umount_mnt` leaves it, kept
+    /// while it is held. `paths` are each process's root and working
+    /// directory, from the machine's root; this gives where they are now,
+    /// and pins that keep the mounts they are on while they move.
+    pub fn umount_keeping(
+        &self,
+        id: u64,
+        paths: &[Vec<u8>],
+    ) -> Result<(Vec<Vec<u8>>, Vec<MountPin>), Errno> {
+        let before = self.table.snapshot();
+        let tree = Self::subtree(&before, id);
+        // The mount each path is on: the one deepest there.
+        let on: Vec<Option<&Entry>> = paths
+            .iter()
+            .map(|path| {
+                before
+                    .iter()
+                    .filter(|e| !e.hidden && !detached(&e.point) && within(path, &e.point))
+                    .max_by_key(|e| e.point.len())
+                    .filter(|e| tree.contains(&e.id()))
+            })
+            .collect();
+        let mut held: Vec<Entry> = Vec::new();
+        for e in on.iter().flatten() {
+            if !held.iter().any(|h| h.id() == e.id()) {
+                held.push((*e).clone());
+            }
+        }
+        let placed = paths
+            .iter()
+            .zip(&on)
+            .map(|(path, on)| match on {
+                Some(e) => joined(&alone(e.id()), &relative(&e.point, path)),
+                None => path.clone(),
+            })
+            .collect();
+        self.umount(id, true)?;
+        let pins = held
+            .iter()
+            .map(|e| MountPin::new(&e.token, false))
+            .collect();
+        self.table.update(|entries| {
+            for mut e in held {
+                (e.group, e.master) = (0, 0);
+                e.point = alone(e.id());
+                e.parent = e.id();
+                entries.push(e);
+            }
+            Ok(())
+        })?;
         Ok((placed, pins))
     }
     /// Unmounts the tmpfs mount `id` (`umount_tree`): with `detach` it and

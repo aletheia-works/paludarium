@@ -1984,9 +1984,10 @@ still follow 7.0 and are moving to master
   Mounts are kept by their mount
   points' paths: `rmdir` of a directory that is a mount point in another
   namespace leaves that mount there, where Linux detaches it. A detached
-  mount's open files keep working, but a working directory or a descriptor
-  in it is used by its path, which no longer leads there. For the same
-  reason a lookup from a working directory entered before a mount was put
+  mount's open files keep working, and so does a working directory or a
+  root on it, but a descriptor of a directory in it is used by its path,
+  which no longer leads there (`fchdir` to it, a lookup from it). For the
+  same reason a lookup from a working directory entered before a mount was put
   on top of it, or from one in a mount moved beneath another
   (`MOVE_MOUNT_BENEATH`), finds the files of the mount on top, where Linux
   finds those of the mount it entered. A mount ID is the lowest free one

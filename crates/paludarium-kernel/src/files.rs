@@ -619,10 +619,10 @@ pub(crate) enum Relocation {
     /// `chroot_fs_refs` puts the old root's users on the new root, though
     /// `/` stays `/`.
     Pivot,
-    /// `umount2` with `MNT_DETACH` of a namespace's root: each is held on
+    /// `umount2` with `MNT_DETACH`: each on a mount that goes is held on
     /// the mount at its new place, the one it was on, now alone apart from
     /// the namespace, as Linux's `path`s stay on the mounts the unmount
-    /// takes away.
+    /// takes away; the others stay as they are.
     Detach,
 }
 impl FilesView {
@@ -710,7 +710,11 @@ impl Files {
             paths.push(v.cwd().unwrap_or_else(|| b"/".to_vec()));
         }
         let placed = place(&paths)?;
-        for (v, pair) in views.iter().zip(placed.chunks(2)) {
+        for ((v, pair), was) in views.iter().zip(placed.chunks(2)).zip(paths.chunks(2)) {
+            // An unmount leaves alone those not on a mount it takes.
+            if how == Relocation::Detach && pair == was {
+                continue;
+            }
             if let [root, cwd] = pair {
                 v.relocate(&self.caches, root.clone(), cwd, how);
             }
@@ -8138,6 +8142,15 @@ pub(crate) fn run(c: &mut Context<'_>, n: u64, a: [u64; 6]) -> Result<u64, Errno
                     shown
                 }
                 (Some(_), _) => b"(unreachable)/".to_vec(),
+                // On a mount an unmount took away, which the root is not
+                // on: the walk up ends at that mount's root, on nothing.
+                (None, Some(shown)) if shown.starts_with(b"/\0") => {
+                    let rest = shown[2..]
+                        .iter()
+                        .position(|&b| b == b'/')
+                        .map_or(&b"/"[..], |at| &shown[2 + at..]);
+                    [&b"(unreachable)"[..], rest].concat()
+                }
                 // Under a root that left its mount, only one that left it too.
                 (None, Some(shown)) if left.root.is_none() => shown,
                 (None, _) => [&b"(unreachable)"[..], &cwd].concat(),

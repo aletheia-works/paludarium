@@ -19085,6 +19085,20 @@ static int mt_inner(const char *self) {
            access(inside, F_OK) ? errno : 0);
     close(fd);
     printf("umount again=%d\n", mt_result(umount2(m, 0)));
+    /* Detached under the working directory, which stays on it: a name from
+       it still leads into the mount, the path does not, and getcwd marks it
+       unreachable. */
+    printf("held mount=%d", mt_result(mount("none", m, "tmpfs", 0, NULL)));
+    fd = open(inside, O_WRONLY | O_CREAT, 0600);
+    printf(" file=%d", fd < 0 ? errno : 0);
+    if (fd >= 0) close(fd);
+    printf(" chdir=%d", mt_result(chdir(m)));
+    printf(" detach=%d", mt_result(umount2(m, MNT_DETACH)));
+    printf(" here=%d", access("f", F_OK) ? errno : 0);
+    printf(" there=%d", access(inside, F_OK) ? errno : 0);
+    char shown[64];
+    printf(" getcwd=%s\n", syscall(SYS_getcwd, shown, sizeof shown) < 0 ? "-" : shown);
+    if (chdir(mt_base)) return 76;
     /* A mount moved onto the working directory's directory leaves the
        working directory on the mount under it: not busy for it. */
     if (chdir(m)) return 92;

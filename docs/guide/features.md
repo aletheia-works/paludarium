@@ -3834,7 +3834,10 @@ kernel.
   `EBUSY` (a working directory or a root entered before a mount was moved
   on top stays on the mount under it, and one in a mount moved, beneath
   another too, stays on that mount, as on Linux), unless `MNT_DETACH` takes it and those on it away at once, their
-  open files still reading and writing. `MNT_EXPIRE` (`EINVAL` with
+  open files still reading and writing, each apart from the mount it was
+  on (`umount_mnt`): a working directory or a root on one stays there,
+  where names from it still lead, and `getcwd` marks it `(unreachable)`
+  when the root is not on it. `MNT_EXPIRE` (`EINVAL` with
   `MNT_FORCE` or `MNT_DETACH`, or of the caller's root) marks a mount no one
   uses (`EAGAIN`) and unmounts it the next time; a lookup that ends on the
   mount, or the close of a file on it, clears the mark, as Linux's `mntput`

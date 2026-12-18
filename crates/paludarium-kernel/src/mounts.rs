@@ -1896,7 +1896,19 @@ fn umount(c: &mut Context<'_>, ptr: u64, flags: u64) -> Result<u64, Errno> {
     if found.boot {
         return Err(EBUSY);
     }
-    namespaced.umount(found.id, flags & MNT_DETACH != 0)?;
+    if flags & MNT_DETACH == 0 {
+        namespaced.umount(found.id, false)?;
+        return Ok(0);
+    }
+    // Each process on a mount that goes stays on it, now alone.
+    let mut kept = Vec::new();
+    c.files
+        .relocate(crate::files::Relocation::Detach, |paths| {
+            let (placed, pins) = namespaced.umount_keeping(found.id, paths)?;
+            kept = pins;
+            Ok(placed)
+        })?;
+    drop(kept);
     Ok(0)
 }
 

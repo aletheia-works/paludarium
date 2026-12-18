@@ -4602,9 +4602,18 @@ impl SocketPairEnd {
         self.unconnected.store(false, Ordering::SeqCst);
         self.pair.hub.changed();
     }
-    /// SOCK_STREAM or SOCK_SEQPACKET.
+    /// SOCK_STREAM, SOCK_DGRAM or SOCK_SEQPACKET.
     pub(crate) fn kind(&self) -> u32 {
         self.pair.kind
+    }
+    /// The name of the protocol its socket was made with: Linux's
+    /// `unix_stream_proto` for a stream, `unix_dgram_proto` for the others.
+    pub(crate) fn protocol_name(&self) -> &'static str {
+        if self.pair.kind == 1 {
+            "UNIX-STREAM"
+        } else {
+            "UNIX"
+        }
     }
     /// The host whose clock stamps messages.
     pub(crate) fn clock_from(&self, host: &Arc<dyn paludarium_host::Host>) {

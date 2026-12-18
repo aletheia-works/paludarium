@@ -237,7 +237,10 @@ master の動作を確かめており、本物のカーネルとは比べてい�
   ソケット自身も持ちます。ソケット自身にはほかの名前空間の属性がなく（`EOPNOTSUPP`）、
   128 個、値の合計 128 KiB までです（`ENOSPC`）。ソケットと sticky ディレクトリの属性を変えられる
   のは、持ち主か `CAP_FOWNER` を持つ呼び出し元だけです（`EPERM`）。ソケットの属性は
-  Linux master にあり、7.0 にはありません（制限事項を参照）。
+  Linux master にあり、7.0 にはありません（制限事項を参照）。ソケットは、7.0 と同じく
+  `system.sockprotoname` も持ちます。値は作ったときのプロトコルの名前（`TCP`、`UDP`、`TCPv6`、
+  `UDPv6`、`UNIX-STREAM`、`UNIX`、`NETLINK`、`MCTP`）と NUL で、だれでも読めます。一覧では
+  `user.*` の後に並び、設定も削除もできません（`EOPNOTSUPP`）。
 
 - `setxattrat`、`getxattrat`、`listxattrat`、`removexattrat`（Linux 6.13）は、
   ディレクトリのディスクリプタからファイルを探し、受け付けるフラグは

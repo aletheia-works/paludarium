@@ -271,10 +271,14 @@ kernel.
 - `user.*` attributes are for regular files, directories and sockets
   (`EPERM` for another file, `ENODATA` to read): the file a socket is bound
   to, and the socket itself by its descriptor, which has no other namespace
-  (`EOPNOTSUPP`) and holds 128 of them and 128 KiB of values at most (`ENOSPC`). Only
-  the owner or `CAP_FOWNER` changes those of a socket or of a sticky
-  directory (`EPERM`). Sockets have them in Linux master, not in 7.0 (see
-  limitations).
+  (`EOPNOTSUPP`) and holds 128 of them and 128 KiB of values at most
+  (`ENOSPC`). Only the owner or `CAP_FOWNER` changes those of a socket or
+  of a sticky directory (`EPERM`). Sockets have them in Linux master, not
+  in 7.0 (see limitations). A socket also has `system.sockprotoname`, as
+  in 7.0: the name of the protocol it was made with (`TCP`, `UDP`,
+  `TCPv6`, `UDPv6`, `UNIX-STREAM`, `UNIX`, `NETLINK`, `MCTP`) and its NUL,
+  which anyone reads, which its list gives after its `user.*` ones, and
+  which cannot be set or removed (`EOPNOTSUPP`).
 
 - `setxattrat`, `getxattrat`, `listxattrat` and `removexattrat` (Linux 6.13)
   find the file from a directory descriptor, and take `AT_SYMLINK_NOFOLLOW`

@@ -427,6 +427,11 @@ fn inode(c: &Context<'_>, path: &[u8], inode: u64) -> Inode {
 }
 
 impl UnixSocket {
+    /// The name of the protocol it was made with
+    /// ([`crate::sockets::SocketPairEnd::protocol_name`]).
+    pub(crate) fn protocol_name(&self) -> &'static str {
+        self.end.protocol_name()
+    }
     fn new(c: &Context<'_>, kind: u32) -> Result<Arc<Self>, Errno> {
         let [end, spare] = SocketPairEnd::pair(kind, Arc::clone(&c.files.readiness))?;
         let creds = &c.process.credentials;

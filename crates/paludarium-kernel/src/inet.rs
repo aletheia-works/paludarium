@@ -3573,6 +3573,16 @@ pub(crate) struct InetSocket {
 }
 
 impl InetSocket {
+    /// The name of the protocol it was made with, which its family and
+    /// type choose (`tcp_prot`, `udp_prot`, `tcpv6_prot`, `udpv6_prot`).
+    pub(crate) fn protocol_name(&self) -> &'static str {
+        match (self.family == Family::V6, self.datagram) {
+            (false, false) => "TCP",
+            (false, true) => "UDP",
+            (true, false) => "TCPv6",
+            (true, true) => "UDPv6",
+        }
+    }
     /// The socket is the calling thread's.
     fn own(&self, c: &Context<'_>) {
         let creds = &c.process.credentials;

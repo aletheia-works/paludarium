@@ -2828,7 +2828,8 @@ fn a_socket_keeps_user_attributes_that_its_owner_changes() {
         assert!(fd < 1024, "{fd}");
         assert_eq!(f.ret(190, &[fd, name, value, 1, 0]), 0, "{fd}");
         assert_eq!(f.ret(193, &[fd, name, out, 8]), 1, "{fd}");
-        assert_eq!(f.ret(196, &[fd, 0, 0]), 7, "{fd}");
+        // Then its protocol's name.
+        assert_eq!(f.ret(196, &[fd, 0, 0]), 7 + 21, "{fd}");
         // It has no other namespace.
         for other in [&b"trusted.a\0"[..], b"security.a\0"] {
             f.mem.write(GuestAddr(name), other).unwrap();
@@ -2858,6 +2859,66 @@ fn a_socket_keeps_user_attributes_that_its_owner_changes() {
     // since Linux's c2fe8b60b8e4 (7.0: EPERM).
     assert_eq!(f.ret(446, &[u64::MAX, 1 << 10]), errno(Errno::EINVAL));
     assert_eq!(f.ret(446, &[u64::MAX, 0]), eperm);
+}
+
+/// A socket's `system.sockprotoname` is the name of the protocol it was
+/// made with (`sockfs_xattr_get`), which anyone reads, which comes last
+/// in its list (`sockfs_listxattr`) and which cannot be set or removed.
+#[test]
+fn a_socket_names_its_protocol_in_an_attribute() {
+    let mut f = fixture();
+    f.kernel = Kernel::new(f.host.clone()).with_network(crate::NetworkPolicy::new());
+    let (name, out) = (DATA + 0x200, DATA + 0x400);
+    let erange = errno(Errno(34));
+    f.mem
+        .write(GuestAddr(name), b"system.sockprotoname\0")
+        .unwrap();
+    assert_eq!(f.ret(53, &[1, 1, 0, out]), 0);
+    let pair = u64::from(f.mem.read_u64(GuestAddr(out)).unwrap() as u32);
+    let sockets = [
+        ([2, 1, 0], &b"TCP\0"[..]),
+        ([2, 2, 0], b"UDP\0"),
+        ([10, 1, 0], b"TCPv6\0"),
+        ([10, 2, 0], b"UDPv6\0"),
+        ([1, 1, 0], b"UNIX-STREAM\0"),
+        ([1, 2, 0], b"UNIX\0"),
+        ([1, 5, 0], b"UNIX\0"),
+        ([16, 3, 0], b"NETLINK\0"),
+    ];
+    let mut fds: Vec<(u64, &[u8])> = sockets
+        .iter()
+        .map(|&(args, expected)| {
+            let fd = f.ret(41, &args);
+            assert!(fd < 1024, "{args:?} {fd}");
+            (fd, expected)
+        })
+        .collect();
+    fds.push((pair, b"UNIX-STREAM\0"));
+    f.mem.write(GuestAddr(DATA), b"/proto\0").unwrap();
+    let file = f.ret(2, &[DATA, 0o102, 0o644]);
+    assert!(file < 1024, "{file}");
+    // Another user reads it.
+    assert_eq!(f.ret(nr::SETUID, &[1000]), 0);
+    for (fd, expected) in fds {
+        let len = expected.len() as u64;
+        assert_eq!(f.ret(193, &[fd, name, 0, 0]), len, "{fd}");
+        assert_eq!(f.ret(193, &[fd, name, out, len - 1]), erange, "{fd}");
+        assert_eq!(f.ret(193, &[fd, name, out, 64]), len, "{fd}");
+        let mut got = vec![0; expected.len()];
+        f.mem.read(GuestAddr(out), &mut got).unwrap();
+        assert_eq!(got, expected, "{fd}");
+        assert_eq!(f.ret(196, &[fd, 0, 0]), 21, "{fd}");
+        assert_eq!(f.ret(196, &[fd, out, 20]), erange, "{fd}");
+        assert_eq!(f.ret(196, &[fd, out, 21]), 21, "{fd}");
+        let mut list = [0; 21];
+        f.mem.read(GuestAddr(out), &mut list).unwrap();
+        assert_eq!(&list, b"system.sockprotoname\0", "{fd}");
+        let unsupported = errno(Errno::EOPNOTSUPP);
+        assert_eq!(f.ret(190, &[fd, name, out, 1, 0]), unsupported, "{fd}");
+        assert_eq!(f.ret(199, &[fd, name]), unsupported, "{fd}");
+    }
+    // A file of another kind has no such attribute.
+    assert_eq!(f.ret(193, &[file, name, 0, 0]), errno(Errno::EOPNOTSUPP));
 }
 
 #[test]

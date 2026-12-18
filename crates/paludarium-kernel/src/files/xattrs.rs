@@ -22,6 +22,10 @@ const BPF_NAMESPACES: [&[u8]; 2] = [b"trusted.", b"security."];
 /// A socket's own (`sockfs_xattr_handlers`): `security.*` is left to a
 /// security module, which there is none of.
 const SOCKET_NAMESPACES: [&[u8]; 1] = [b"user."];
+/// A socket's one `system.*` attribute, the name of the protocol it was
+/// made with, which its inode is named for (`sockfs_xattr_handler`); it
+/// cannot be set or removed.
+const SOCKPROTONAME: &[u8] = b"system.sockprotoname";
 /// What a BPF file system holds of `security.*`, and a socket of `user.*`,
 /// for each inode (`SIMPLE_XATTR_MAX_NR`, `SIMPLE_XATTR_MAX_SIZE`), `ENOSPC`
 /// past it.
@@ -205,6 +209,33 @@ impl Target {
     fn on_sockfs(&self) -> bool {
         matches!(self, Self::File { file, stat, .. }
             if stat.mode & S_IFMT == S_IFSOCK && file.flags() & O_PATH == 0)
+    }
+    /// For a socket of sockfs, the name of the protocol it was made with
+    /// (`sock_alloc_file`: its `sk_prot_creator`'s), with its NUL.
+    fn protocol_name(&self) -> Option<Vec<u8>> {
+        let Self::File { file, .. } = self else {
+            return None;
+        };
+        if !self.on_sockfs() {
+            return None;
+        }
+        let any = file.as_any()?;
+        let name = if let Some(socket) = any.downcast_ref::<crate::inet::InetSocket>() {
+            socket.protocol_name()
+        } else if let Some(socket) = any.downcast_ref::<crate::unix::UnixSocket>() {
+            socket.protocol_name()
+        } else if let Some(end) = any.downcast_ref::<crate::sockets::SocketPairEnd>() {
+            end.protocol_name()
+        } else if any.is::<crate::netlink::NetlinkSocket>() {
+            "NETLINK"
+        } else if any.is::<crate::mctp::MctpSocket>() {
+            "MCTP"
+        } else {
+            return None;
+        };
+        let mut name = name.as_bytes().to_vec();
+        name.push(0);
+        Some(name)
     }
     /// Runs `f` on the attributes; `EOPNOTSUPP` if it holds none.
     fn with(&self, c: &Context<'_>, f: &mut dyn FnMut(&mut Xattrs)) -> Result<(), Errno> {
@@ -434,10 +465,16 @@ fn get(
     let name = name(c, ptr)?;
     let target = target(c)?;
     permitted(&c.process.credentials, target.stat(), &name, false)?;
-    namespace(c, &target, &name)?;
-    let mut value = target
-        .read(c, |map| map.get(&name).cloned(), None)?
-        .ok_or(ENODATA)?;
+    let protocol = target.protocol_name().filter(|_| name == SOCKPROTONAME);
+    if protocol.is_none() {
+        namespace(c, &target, &name)?;
+    }
+    let mut value = match protocol {
+        Some(protocol) => protocol,
+        None => target
+            .read(c, |map| map.get(&name).cloned(), None)?
+            .ok_or(ENODATA)?,
+    };
     if name == CAPS {
         value = read_capabilities(&c.process.credentials, &value)?;
     }
@@ -467,6 +504,13 @@ fn list(c: &Context<'_>, target: &Target, addr: u64, size: u64) -> Result<u64, E
         },
         Vec::new(),
     )?;
+    // A socket's own attributes, then its protocol's name
+    // (`sockfs_listxattr`).
+    let mut names = names;
+    if target.protocol_name().is_some() {
+        names.extend_from_slice(SOCKPROTONAME);
+        names.push(0);
+    }
     let length = names.len() as u64;
     if size != 0 {
         // `listxattr` copies at most XATTR_LIST_MAX, and says so of a list

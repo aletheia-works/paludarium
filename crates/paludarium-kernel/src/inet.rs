@@ -5035,9 +5035,11 @@ impl InetSocket {
         let sendable = |s: &mut State| match s.error.take() {
             Some(error) => Err(error),
             None if s.write_shut => Err(Errno::EPIPE),
-            None if faulted => Err(Errno::EFAULT),
             None => Ok(()),
         };
+        // Where the datagram is copied in, once its route, source and
+        // socket are checked: a byte that cannot be read is `EFAULT`.
+        let copied = || if faulted { Err(Errno::EFAULT) } else { Ok(()) };
         // A datagram that goes in one packet of `mtu` bytes goes from its
         // own pages when asked to, and `EMSGSIZE` where they are more than
         // the packet holds (`zerocopy_fill_skb_from_iter`), which queues no
@@ -5164,6 +5166,7 @@ impl InetSocket {
                 return Err(EMSGSIZE);
             }
             sendable(&mut s)?;
+            copied()?;
             fits(v6, self.network.veth_link(index).1)?;
             let mut sent = self.sent(
                 &mut s,
@@ -5328,6 +5331,7 @@ impl InetSocket {
             }
             sendable(&mut s)?;
             let from = self.datagram_source(&mut s, dest, oif, &options)?;
+            copied()?;
             fits(dest.is_ipv6(), arrival::LO_MTU)?;
             let sent = self.sent(
                 &mut s,
@@ -5382,6 +5386,7 @@ impl InetSocket {
             return Err(ENETUNREACH);
         } else {
             sendable(&mut s)?;
+            copied()?;
         }
         if let Some(mut query) = parse_query(bytes, to) {
             query.seq = s.received;

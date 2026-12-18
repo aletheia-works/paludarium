@@ -235,8 +235,8 @@ paludarium は、まだ若いプロジェクトです。次のことは、今は
   数えます。それも、すぐに出るものだけで、ARP と近隣探索がタイマーでもう一度送る要求は
   数えません。
 - **`/proc/net` の一部**：あるのは `anycast6`、`arp`、`dev`、`dev_mcast`、`if_inet6`、`igmp`、`igmp6`、
-  `ipv6_route`、`mcfilter`、`mcfilter6`、`protocols`、`route`、`snmp`、`snmp6`、`sockstat`、`sockstat6` と、
-  ソケットのファイル（[機能](./features) を参照）だけです。`netstat` などは `ENOENT` です。`sockstat` の TCP の `alloc` は名前空間の TCP のソケットを数えますが、Linux はマシン全体の
+  `ipv6_route`、`mcfilter`、`mcfilter6`、`netstat`、`protocols`、`route`、`snmp`、`snmp6`、`sockstat`、
+  `sockstat6` と、ソケットのファイル（[機能](./features) を参照）だけです。ほかは `ENOENT` です。`sockstat` の TCP の `alloc` は名前空間の TCP のソケットを数えますが、Linux はマシン全体の
   ものを数えます。TCP の `orphan` と `mem`、UDP の `mem`、`RAW`、`FRAG` の行と、`sockstat6` のそれらは 0 です。
   ここには、終わる途中で孤立するソケットも、プロトコルのメモリを使うソケットも、raw のソケットもなく、
   組み立てを待つフラグメントもありません。
@@ -252,7 +252,10 @@ paludarium は、まだ若いプロジェクトです。次のことは、今は
   `snmp` と `snmp6` で数えるのは TCP、UDP、ICMP のカウンターだけで、ほかは 0 です。IP のパケット、ICMP の `OutErrors` と
   `InCsumErrors`（ここでは送れないメッセージも、壊れたメッセージもないため）、TCP の `InCsumErrors`（セグメントが壊れないため）、UDP の
   `SndbufErrors`、`InCsumErrors`、`MemErrors`（ここでは送信がバッファーを使い切ることも、データグラムが壊れたり
-  メモリーが足りなくなったりすることもないため）がそうです。
+  メモリーが足りなくなったりすることもないため）がそうです。`netstat` の値はすべて 0 です。ここでは、
+  `TcpExt` の項目（TCP のタイムアウト、SYN の再送、チャレンジ ACK、いっぱいになった listen の
+  キューなど）も、`IpExt` の項目（IP の種類ごとのオクテットとパケット）も、`MPTcpExt` の項目
+  （MPTCP のソケットはありません）も数えません。
   TCP のセグメントは、ループバックとネットワーク名前空間の間の、ゲスト自身の接続のものです。外部への接続のセグメントは
   ホストのものなので、`ActiveOpens` と `CurrEstab` だけで数え、失敗もリセットも数えません。veth デバイスから
   出て失われる SYN は、Linux と同じく、送り直すたびに `RetransSegs` に数えます。だれも答えない近隣を待つ SYN は、

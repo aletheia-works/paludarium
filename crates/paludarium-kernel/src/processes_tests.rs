@@ -6575,7 +6575,9 @@ mod shm {
             assert!(dev.starts_with("Inter-|   Receive"), "{dev}");
             let unix = read_proc(&mut k, &mut t, &m, &format!("/proc/{directory}/unix"));
             assert!(unix.starts_with("Num       RefCount"), "{unix}");
-            for name in ["netstat", "udplite", "stat/arp_cache"] {
+            let netstat = read_proc(&mut k, &mut t, &m, &format!("/proc/{directory}/netstat"));
+            assert!(netstat.starts_with("TcpExt: SyncookiesSent"), "{netstat}");
+            for name in ["udplite", "stat/arp_cache"] {
                 m.write(
                     GuestAddr(PATH),
                     format!("/proc/{directory}/{name}\0").as_bytes(),
@@ -6637,6 +6639,7 @@ mod shm {
                 "snmp6",
                 "packet",
                 "netlink",
+                "netstat",
                 "anycast6",
                 "if_inet6",
                 "mcfilter",

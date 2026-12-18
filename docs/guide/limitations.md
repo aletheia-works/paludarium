@@ -280,9 +280,9 @@ still follow 7.0 and are moving to master
   timers.
 - **`/proc/net`, in part**: it has `anycast6`, `arp`, `dev`, `dev_mcast`,
   `if_inet6`, `igmp`, `igmp6`, `ipv6_route`, `mcfilter`, `mcfilter6`,
-  `protocols`, `route`, `snmp`, `snmp6`, `sockstat`, `sockstat6` and those
-  of the sockets (see [features](./features)) alone; `netstat` and the rest
-  are `ENOENT`. Of `sockstat`, TCP's `alloc` counts
+  `netstat`, `protocols`, `route`, `snmp`, `snmp6`, `sockstat`, `sockstat6`
+  and those of the sockets (see [features](./features)) alone; the rest are
+  `ENOENT`. Of `sockstat`, TCP's `alloc` counts
   the namespace's TCP sockets, where Linux counts the machine's; TCP's
   `orphan` and `mem`, UDP's `mem`, and the `RAW` and `FRAG` lines,
   and those of `sockstat6`, are 0: no socket here is orphaned while it
@@ -307,7 +307,10 @@ still follow 7.0 and are moving to master
   `InCsumErrors`, as no message here fails to go or is corrupted; TCP's `InCsumErrors`, as no segment is
   corrupted; and UDP's `SndbufErrors`, `InCsumErrors` and `MemErrors`, as a send here
   never runs out of buffer and no datagram is corrupted or runs out of
-  memory. TCP's segments are those of the guest's own connections, on
+  memory. Of `netstat`, every count is 0: nothing here counts the items
+  of `TcpExt` (such as TCP's timeouts, SYNs sent again, challenge ACKs and
+  full listen queues), of `IpExt` (IP's octets and packets by kind) or of
+  `MPTcpExt` (there are no MPTCP sockets). TCP's segments are those of the guest's own connections, on
   the loopback and between network namespaces: a connection to the outside
   counts in `ActiveOpens` and `CurrEstab` alone, as its segments are the
   host's, and neither its failure nor its reset counts. A SYN that leaves

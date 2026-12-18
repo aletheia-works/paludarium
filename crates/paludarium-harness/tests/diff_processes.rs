@@ -1289,6 +1289,11 @@ mod linux {
         processes_netlink => ("netlink", "process", root),
         // Makes network namespaces, and its checks depend on CAP_SYS_ADMIN.
         processes_netlink_strict => ("netlink-strict", "process", root),
+        // Makes a network namespace.
+        processes_netstat => ("netstat", "process", root),
+        // Makes a network namespace. Linux master's MPTcpExt has ten items
+        // that 7.0's has not (among them 3420c0fd7e's and e468d37118's).
+        processes_netstat_latest => ("netstat-latest", "process", root, latest),
         processes_no_name => ("no-name", "process"),
         processes_nofile_limit => ("nofile-limit", "process"),
         processes_nosymfollow => ("nosymfollow", "process"),

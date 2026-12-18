@@ -56074,6 +56074,32 @@ int main(int argc, char **argv) {
         printf("child=%d\n", WIFEXITED(status) ? WEXITSTATUS(status) : -1);
         return 0;
     }
+    if (!strcmp(mode, "netstat") || !strcmp(mode, "netstat-latest")) {
+        /* /proc/net/netstat of a new network namespace, where nothing has
+           counted yet: TcpExt and IpExt, the same on Linux 7.0 and master,
+           or with "-latest" MPTcpExt, of which master has ten more items. */
+        int latest = !strcmp(mode, "netstat-latest");
+        fflush(stdout);
+        pid_t maker = child();
+        if (maker == 0) {
+            printf("unshare=%ld\n", netns_result(syscall(SYS_unshare, CLONE_NEWNET)));
+            static char text[65536];
+            FILE *f = fopen("/proc/net/netstat", "r");
+            size_t got = f ? fread(text, 1, sizeof text - 1, f) : 0;
+            if (f) fclose(f);
+            text[got] = 0;
+            printf("read=%d\n", got > 0);
+            for (char *line = strtok(text, "\n"); line; line = strtok(NULL, "\n")) {
+                if (!strncmp(line, "MPTcpExt:", 9) == latest) printf("%s\n", line);
+            }
+            fflush(stdout);
+            _exit(0);
+        }
+        int status = 0;
+        waitpid(maker, &status, 0);
+        printf("child=%d\n", WIFEXITED(status) ? WEXITSTATUS(status) : -1);
+        return 0;
+    }
     if (!strcmp(mode, "snmp")) {
         /* /proc/net/snmp and snmp6 of a new network namespace, as Linux v7.0
            prints them: its UDP datagrams sent, read (not peeked), sent to no

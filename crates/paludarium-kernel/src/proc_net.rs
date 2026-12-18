@@ -34,6 +34,7 @@ pub(crate) enum File {
     Snmp6,
     Packet,
     Netlink,
+    Netstat,
     Anycast6,
     IfInet6,
     Mcfilter,
@@ -54,7 +55,7 @@ pub(crate) struct Source {
 impl File {
     /// The files, in the order Linux's `proc_readdir_de` lists them: by the
     /// length of their names, then by name.
-    pub(crate) const ALL: [Self; 27] = [
+    pub(crate) const ALL: [Self; 28] = [
         Self::Arp,
         Self::Dev,
         Self::Raw,
@@ -73,6 +74,7 @@ impl File {
         Self::Snmp6,
         Self::Packet,
         Self::Netlink,
+        Self::Netstat,
         Self::Anycast6,
         Self::IfInet6,
         Self::Mcfilter,
@@ -103,6 +105,7 @@ impl File {
             Self::Snmp6 => b"snmp6",
             Self::Packet => b"packet",
             Self::Netlink => b"netlink",
+            Self::Netstat => b"netstat",
             Self::Anycast6 => b"anycast6",
             Self::IfInet6 => b"if_inet6",
             Self::Mcfilter => b"mcfilter",
@@ -160,6 +163,7 @@ impl File {
             Self::Sockstat6 => sockstat(source, now, true),
             Self::Protocols => protocols(source, now),
             Self::Snmp => snmp(network, now),
+            Self::Netstat => netstat(network, now),
             Self::Snmp6 => match network {
                 Some(network) => {
                     // First, the errors that are due, which count.
@@ -187,6 +191,17 @@ fn snmp(network: Option<&Network>, now: Option<u64>) -> String {
     let forwarding = network.devices().all4.forwarding != 0;
     let default_ttl = network.addresses().default_ttl4;
     crate::snmp::snmp(&network.mib, forwarding, default_ttl, established)
+}
+
+/// `/proc/net/netstat` of `network` at `now`; of none, as a new
+/// namespace's.
+fn netstat(network: Option<&Network>, now: Option<u64>) -> String {
+    let Some(network) = network else {
+        return crate::snmp::netstat(&crate::snmp::Mib::default());
+    };
+    // First, as it runs the connections' timers that are due, which count.
+    network.established(now);
+    crate::snmp::netstat(&network.mib)
 }
 
 /// The name of the device `index`, if there is one.
@@ -1114,7 +1129,42 @@ mod tests {
         for file in File::ALL {
             assert_eq!(File::named(file.name()), Some(file));
         }
-        assert_eq!(File::named(b"netstat"), None);
+    }
+
+    /// `netstat` shows `TcpExt:`, `IpExt:` and `MPTcpExt:`, each as a line
+    /// of names and one of counts, with Linux master's items in its order
+    /// (`snmp4_net_list`, `snmp4_ipextstats_list`, `mptcp_snmp_list`).
+    #[test]
+    fn netstat_shows_linux_master_s_extended_counters() {
+        let file = File::named(b"netstat").expect("netstat");
+        let netstat = text(file, Network::isolated(crate::users::first()));
+        assert!(netstat.ends_with('\n'));
+        let lines: Vec<&str> = netstat.lines().collect();
+        assert_eq!(lines.len(), 6);
+        for (pair, (head, items, first, last)) in lines.chunks(2).zip([
+            ("TcpExt:", 135, "SyncookiesSent", "TCPAODroppedIcmps"),
+            ("IpExt:", 18, "InNoRoutes", "ReasmOverlaps"),
+            ("MPTcpExt:", 86, "MPCapableSYNRX", "OFOPruned"),
+        ]) {
+            let names: Vec<&str> = pair[0].split(' ').collect();
+            let counts: Vec<&str> = pair[1].split(' ').collect();
+            assert_eq!((names[0], counts[0]), (head, head));
+            assert_eq!(names.len(), items + 1, "{head}");
+            assert_eq!(counts.len(), items + 1, "{head}");
+            assert_eq!((names[1], names[items]), (first, last));
+            assert!(counts[1..].iter().all(|count| *count == "0"), "{head}");
+        }
+        // A counted item shows at its place.
+        let network = Network::isolated(crate::users::first());
+        network.mib.tcp_ext(crate::snmp::TcpExt::ListenOverflows, 2);
+        network.mib.tcp_ext(crate::snmp::TcpExt::WinProbe, 1);
+        let netstat = text(file, network);
+        let lines: Vec<&str> = netstat.lines().collect();
+        let names: Vec<&str> = lines[0].split(' ').collect();
+        let counts: Vec<&str> = lines[1].split(' ').collect();
+        let count = |name| counts[names.iter().position(|n| *n == name).unwrap()];
+        assert_eq!((count("ListenOverflows"), count("TCPWinProbe")), ("2", "1"));
+        assert_eq!(counts.iter().filter(|count| **count != "0").count(), 3);
     }
 
     #[test]

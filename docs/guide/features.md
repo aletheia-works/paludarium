@@ -6895,6 +6895,10 @@ kernel.
     open connection (`InErrs`). `Ip` has the namespace's `forwarding` and
     `ip_default_ttl`. What they leave out is in the
     [limitations](./limitations).
+  - `netstat` (`netstat_seq_show`) shows the lines of `TcpExt`, `IpExt`
+    and `MPTcpExt`, with Linux master's items in its order; `MPTcpExt` has
+    ten items more than Linux 7.0's. Its counts are the namespace's, which
+    nothing here adds to yet (see the [limitations](./limitations)).
   - `raw`, `raw6`, `icmp`, `icmp6` and `packet`, of kinds of socket there are
     none of, hold their header alone. There is no `udplite`, as there is no
     UDP-Lite here, as in Linux master (see the

@@ -5791,6 +5791,9 @@ master の動作を確かめており、本物のカーネルとは比べてい�
     `ESTABLISHED` か `CLOSE_WAIT`）、フィルターの前に数える届いたパケット（`InSegs`）、送ったセグメント
     （`OutSegs`）と送り直したもの（`RetransSegs`）、送ったリセット（`OutRsts`）、開いた接続に届いた SYN
     （`InErrs`）です。`Ip` には名前空間の `forwarding` と `ip_default_ttl` があります。足りないものは [制限](./limitations) にあります。
+  - `netstat`（`netstat_seq_show`）は、`TcpExt`、`IpExt`、`MPTcpExt` の行を、Linux master の
+    項目とその順で示します。`MPTcpExt` には Linux 7.0 より 10 個多い項目があります。値は名前空間の
+    カウンターですが、ここではまだどれも数えません（[制限](./limitations) を参照）。
   - `raw`、`raw6`、`icmp`、`icmp6`、`packet` は、ここにない種類のソケットのもので、見出しだけ
     です。Linux master と同じく UDP-Lite がないので、`udplite` はありません（[制限](./limitations) を参照）。
   - ほかの名前は、`--mount /:/` でも `ENOENT` です。ホストのソケットとデバイスは、ゲストの

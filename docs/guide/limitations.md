@@ -2200,9 +2200,9 @@ still follow 7.0 and are moving to master
 - **Priority-inheritance futexes**: the locks and unlocks work (see
   Features), with these differences from Linux:
   - `FUTEX_WAIT_REQUEUE_PI` and `FUTEX_CMP_REQUEUE_PI` give `ENOSYS`.
-  - The owner's priority is not raised to its waiters', and a lock that
-    would close a cycle of owners waiting for each other is not refused
-    with `EDEADLK`. Only the caller's own ID in the word is.
+  - The owner's priority is not raised to its waiters'.
+  - `/proc/sys/kernel/max_lock_depth` is missing: the chain of owners that
+    wait is followed as far as its default, 1024.
   - Deadline tasks all rank the same among the waiters. Linux orders them by
     their deadlines.
 - **The vDSO's robust futex unlock functions**: they and the clearing of

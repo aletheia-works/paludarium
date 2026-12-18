@@ -1115,6 +1115,7 @@ mod linux {
         processes_fsize_limit => ("fsize-limit", "process"),
         processes_futex2 => ("futex2", "process"),
         processes_futex_pi => ("futex-pi", "process"),
+        processes_futex_pi_deadlock => ("futex-pi-deadlock", "process"),
         processes_futex_pi_exec => ("futex-pi-exec", "process"),
         processes_futex_pi_other_process => ("futex-pi-other-process", "process"),
         processes_futex_requeue => ("futex-requeue", "process"),

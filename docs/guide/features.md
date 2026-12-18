@@ -590,9 +590,9 @@ kernel.
   no live thread has is `ESRCH`. A wait that would close a cycle of owners
   that each wait for a lock the next owns is `EDEADLK` too, as Linux's chain
   walk finds it, with `FUTEX_WAITERS` set all the same; so is one that
-  follows more than 1024 owners that wait, Linux's `max_lock_depth`. An owner in another address space is
-  `EPERM` for a private word, as Linux master refuses it; a shared word
-  waits for it. With others already waiting, a word that does not name the
+  follows more than 1024 owners that wait, Linux's `max_lock_depth`. An
+  owner in another address space is `EPERM` for a private word, as Linux
+  master refuses it; a shared word waits for it. With others already waiting, a word that does not name the
   owner they wait for is `EINVAL`. `TRYLOCK_PI` does not wait (`EAGAIN`).
   `UNLOCK_PI` of a word without the caller's ID is `EPERM`. It hands the
   lock to the first waiter, a higher real-time priority first and then in

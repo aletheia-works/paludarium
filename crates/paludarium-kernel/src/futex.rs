@@ -578,7 +578,6 @@ pub(crate) enum PiLocked {
     Wait(Arc<Waiter>),
 }
 
-/// How a compare-exchange of a futex word went.
 /// How many owners blocked in turn on another priority-inheritance lock a
 /// lock's waiter follows before it gives up with `EDEADLK`: Linux's
 /// `max_lock_depth`, at its default.
@@ -615,6 +614,7 @@ fn closes_cycle(queues: &BTreeMap<Key, Vec<Arc<Waiter>>>, lock: &Arc<PiLock>, ca
     false
 }
 
+/// How a compare-exchange of a futex word went.
 enum Exchange {
     Done,
     /// The word held something else, which is given.
@@ -673,7 +673,10 @@ impl Futexes {
     /// A word that changes between the steps makes it start again. A
     /// caller to wait comes in the queue after those of its rank or above
     /// ([`PiCaller::rank`]); with `trylock` it does not wait: `EAGAIN`
-    /// (`EWOULDBLOCK`), with the word as the above left it.
+    /// (`EWOULDBLOCK`), with the word as the above left it. Else a caller
+    /// that would wait for itself, through owners that wait in turn, or
+    /// past [`MAX_LOCK_DEPTH`] of them, is `EDEADLK`, with the word as the
+    /// above left it ([`closes_cycle`]).
     pub fn lock_pi(
         &self,
         mem: &AddressSpace,

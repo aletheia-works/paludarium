@@ -513,7 +513,8 @@ master の動作を確かめており、本物のカーネルとは比べてい�
   ID が指すスレッドを待ちます。呼び出し元自身の ID は `EDEADLK`、生きているスレッドのない ID は
   `ESRCH` です。待てば、持ち主がそれぞれ次の持ち主のロックを待つ輪ができるときも、Linux の
   チェーンの走査と同じく `EDEADLK` です。このとき `FUTEX_WAITERS` は立ったままです。待っている
-  持ち主を 1024（Linux の `max_lock_depth`）より多くたどるときも `EDEADLK` です。持ち主がほかのアドレス空間にいるときは、Linux master と同じく private のワードなら
+  持ち主を 1024（Linux の `max_lock_depth`）より多くたどるときも `EDEADLK` です。
+  持ち主がほかのアドレス空間にいるときは、Linux master と同じく private のワードなら
   `EPERM` です。shared のワードなら待ちます。ほかのスレッドがもう待っているときに、ワードが
   その待っている持ち主を指していなければ `EINVAL` です。`TRYLOCK_PI` は待ちません（`EAGAIN`）。
   呼び出し元の ID のないワードの `UNLOCK_PI` は `EPERM` です。`UNLOCK_PI` はロックを最初の

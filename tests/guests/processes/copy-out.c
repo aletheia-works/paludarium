@@ -797,6 +797,12 @@ static int case_datagram_size(void) {
     to.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
     int u = socket(AF_INET, SOCK_DGRAM, 0);
     if (u < 0) return 112;
+    /* In a network namespace of its own: the loopback up. */
+    struct ifreq ifr = {0};
+    strcpy(ifr.ifr_name, "lo");
+    if (ioctl(u, SIOCGIFFLAGS, &ifr)) return 118;
+    ifr.ifr_flags |= IFF_UP;
+    if (ioctl(u, SIOCSIFFLAGS, &ifr)) return 119;
     printf("udp: sendto=%ld", result(sendto(u, map, udp, 0, (struct sockaddr *)&to, sizeof to)));
     if (connect(u, (struct sockaddr *)&to, sizeof to)) return 113;
     printf(" send=%ld", result(send(u, map, udp, 0)));
@@ -1715,7 +1721,7 @@ int main(int argc, char **argv) {
     if (!strcmp(mode, "copy-out-recvmmsg")) return case_recvmmsg();
     if (!strcmp(mode, "copy-out-recvmsg")) return case_recvmsg();
     if (!strcmp(mode, "copy-out-socket-read")) return case_socket_read();
-    if (!strcmp(mode, "copy-out-datagram-size")) return case_datagram_size();
+    if (!strcmp(mode, "copy-out-datagram-size")) return in_own_network(case_datagram_size);
     if (!strcmp(mode, "copy-out-socket-send")) return case_socket_send();
     if (!strcmp(mode, "copy-out-socketpair")) return case_socketpair();
     if (!strcmp(mode, "copy-out-structs")) return case_structs();

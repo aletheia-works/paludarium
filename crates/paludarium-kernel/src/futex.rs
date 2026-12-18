@@ -583,16 +583,13 @@ pub(crate) enum PiLocked {
 /// `max_lock_depth`, at its default.
 const MAX_LOCK_DEPTH: usize = 1024;
 
-/// Whether task `caller` waiting for `lock` would wait for itself, as Linux
-/// refuses it with `EDEADLK`: when it owns the lock, or when following the
-/// owner to the lock it waits for, then that lock's owner, and so on, comes
-/// back to `lock` or to a lock `caller` owns. Following more than
+/// Whether task `caller` waiting for `lock`, which another owns, would wait
+/// for itself, as Linux refuses it with `EDEADLK`: when following the owner
+/// to the lock it waits for, then that lock's owner, and so on, comes back
+/// to `lock` or to a lock `caller` owns. Following more than
 /// [`MAX_LOCK_DEPTH`] owners that wait counts as a cycle too.
 fn closes_cycle(queues: &BTreeMap<Key, Vec<Arc<Waiter>>>, lock: &Arc<PiLock>, caller: u32) -> bool {
     let mut owner = lock.owner.load(Ordering::SeqCst);
-    if owner == caller {
-        return true;
-    }
     // The lock each task waits for, if it waits for one.
     let awaited: BTreeMap<u32, &Arc<PiLock>> = queues
         .values()
@@ -747,8 +744,28 @@ impl Futexes {
                     owner: AtomicU32::new(owner),
                 })
             };
+            // Only a word marked `FUTEX_OWNER_DIED` without an ID lets the
+            // lock's owner come here. Linux finds it owns the lock once its
+            // wait is refused: a lock returns at once, the word as it was,
+            // and a trylock puts the owner's ID back in the word.
+            let own = lock.owner.load(Ordering::SeqCst) == caller.task;
             if trylock {
+                if own {
+                    let back = caller.number | FUTEX_WAITERS | value & FUTEX_OWNER_DIED;
+                    match exchange(mem, addr, value, back) {
+                        Exchange::Done => {}
+                        Exchange::Changed(_) => continue,
+                        Exchange::Fault => {
+                            drop(queues);
+                            writable(mem, addr)?;
+                            continue;
+                        }
+                    }
+                }
                 return Err(Errno::EAGAIN);
+            }
+            if own {
+                return Ok(PiLocked::Taken);
             }
             if closes_cycle(&queues, &lock, caller.task) {
                 return Err(EDEADLK);

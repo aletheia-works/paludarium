@@ -2565,6 +2565,12 @@ fn a_pi_lock_that_would_wait_for_itself_is_edeadlk() {
         task_of: &|number| (10..6000).contains(&number).then_some((number, true)),
     };
     let lock = |index, task| futexes.lock_pi(&mem, word(index), true, &caller(task), false);
+    let trylock = |index, task| futexes.lock_pi(&mem, word(index), true, &caller(task), true);
+    let value = |index: u64| {
+        let mut bytes = [0; 4];
+        mem.read(GuestAddr(word(index)), &mut bytes).unwrap();
+        u32::from_le_bytes(bytes)
+    };
     let edeadlk = |result: Result<crate::futex::PiLocked, Errno>| matches!(result, Err(Errno(35)));
     // 10 owns word 0 and waits for word 1, which 11 owns: 11 is refused
     // word 0, and so is 12 for word 1 when 11 waits for word 2, 12's.
@@ -2584,11 +2590,15 @@ fn a_pi_lock_that_would_wait_for_itself_is_edeadlk() {
         futexes.finish(waiter, 2);
     }
     // The owner of a lock that others wait for, which a word of
-    // FUTEX_OWNER_DIED and no ID lets anyone wait for, is refused it.
+    // FUTEX_OWNER_DIED and no ID lets anyone wait for, has it at once, the
+    // word left; a trylock puts its ID back in the word.
     set(3, 14);
     let waiting = pi_waiter(lock(3, 15));
     set(3, PI_DIED | PI_WAITERS);
-    assert!(edeadlk(lock(3, 14)));
+    assert!(matches!(lock(3, 14), Ok(crate::futex::PiLocked::Taken)));
+    assert_eq!(value(3), PI_DIED | PI_WAITERS);
+    assert!(matches!(trylock(3, 14), Err(Errno::EAGAIN)));
+    assert_eq!(value(3), 14 | PI_DIED | PI_WAITERS);
     let attached = pi_waiter(lock(3, 16));
     futexes.finish(&waiting, 2);
     futexes.finish(&attached, 2);

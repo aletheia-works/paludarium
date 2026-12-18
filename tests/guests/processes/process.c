@@ -6135,6 +6135,7 @@ static int futex_pi_deadlock_case(void) {
     if (!pi_start(&d_thread, &d, &w[5]) || !pi_until_waiting(&w[5])) return 97;
     __atomic_store_n(&w[5], PI_DIED | PI_WAITERS, __ATOMIC_SEQ_CST);
     pi_try("own, marked died", &w[5], 6 | 128, NULL, self, d.tid);
+    pi_try("own, marked died, trylock", &w[5], 8 | 128, NULL, self, d.tid);
     __atomic_store_n(&w[5], self | PI_WAITERS, __ATOMIC_SEQ_CST);
     pi_try("own, unlock", &w[5], 7 | 128, NULL, self, d.tid);
     pthread_join(d_thread, NULL);

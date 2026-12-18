@@ -1122,6 +1122,15 @@ still follow 7.0 and are moving to master
   of a spill of 0 together, or of a spill of 0 at an offset it does not
   know, is 0 as in master; Linux 7.0 does not know it, so unit tests and
   `bpf_prog_zero_spills` check it.
+  A pointer to a map's value keeps its fixed and variable offsets in
+  one, as master does: a pointer moved below the value's start and read
+  from at an offset that brings it back is taken, and so is one moved by
+  an index that may be negative and a constant that keeps their sum at
+  least 0, while one whose index and constant may sum below 0 has no
+  greatest offset below 2^29 and is refused; a "map forbidden" line
+  names the least offset. Linux
+  7.0 keeps the fixed offset apart and decides otherwise there, so unit
+  tests and `bpf_prog_value_offsets` check it.
   A store at a variable offset over a spill makes the whole slot bytes
   it does not know, as master and the test machines' Linux (Ubuntu's 7.0,
   which has master's fix) do, where the v7.0 tag leaves the spill's

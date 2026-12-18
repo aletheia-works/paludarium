@@ -656,6 +656,9 @@ mod linux {
         bpf_prog_testrun => ("bpf-prog-testrun", "bpf-prog", root),
         // Its maps need CAP_BPF.
         bpf_prog_udp => ("bpf-prog-udp", "bpf-prog", root),
+        // Its maps need CAP_BPF. Master keeps a value's pointer's fixed and
+        // variable offsets in one (022ac0750883), which 7.0 keeps apart.
+        bpf_prog_value_offsets => ("bpf-prog-value-offsets", "bpf-prog", root, latest),
         // Its maps need CAP_BPF.
         bpf_prog_verify => ("bpf-prog-verify", "bpf-prog", root),
         // It needs CAP_BPF. Master knows a read of the stack is 0 where its

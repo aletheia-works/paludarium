@@ -8137,11 +8137,14 @@ kernel.
   such access"), and none past its end ("R%d max value is outside of the
   allowed memory range"), all `EACCES`; with strict alignment, the
   offset's known bits must align it. Master adds lines of advice after
-  these. 7.0 keeps the fixed offset apart from the variable one, whose
-  greatest value, unsigned, it takes: so an offset that may be negative
-  has none below 2^29, and 7.0 refuses its access even where a fixed one
-  keeps every offset in the value, which master, keeping one offset,
-  takes; here the verifier refuses it. The least offset of the pointer
+  these. The pointer's offsets are the fixed and the variable one in
+  one, as master keeps them, and the instruction's offset is added to
+  them: so a pointer moved below the value's start may be read from at an
+  offset that brings it back, a constant moving it with an index that may
+  be negative may keep its greatest offset small, and a "map
+  forbidden" line names the least offset. 7.0 keeps the fixed offset apart
+  and takes the variable one's greatest value, unsigned, so it decides
+  otherwise there ([Limitations](./limitations)). The least offset of the pointer
   moved, the fixed and the variable one together, must be above -2^29 and
   below 2^29 ("map_value pointer offset %lld is not allowed", `EINVAL`),
   as master asks; 7.0 asks it of each of the two. Such a pointer is not 0

@@ -3250,6 +3250,7 @@ fn detach_sender() {
         let entered = Arc::new(Entered::new(0));
         let pausing = Arc::clone(&entered);
         let (told, seen) = std::sync::mpsc::channel::<(u64, u32, u32)>();
+        let (returned, gave) = std::sync::mpsc::channel::<()>();
         let (child, thread) = g.fork(move |c| {
             c.catch(SIGUSR1, 0);
             // SA_SIGINFO.
@@ -3279,6 +3280,7 @@ fn detach_sender() {
             c.sys(WAIT4, [child, at, 0, 0, 0, 0]).unwrap();
             let request = if detach { DETACH } else { CONT };
             c.sys(PTRACE, [request, child, 0, SIGUSR2, 0, 0]).unwrap();
+            returned.send(()).unwrap();
             loop {
                 if let Err(status) = c.call(PAUSE, [0; 6], &mut |_, _, _| None) {
                     return status;
@@ -3288,6 +3290,9 @@ fn detach_sender() {
         let got = seen.recv_timeout(PATIENCE).unwrap();
         let sender = if detach { parent } else { tracer as u32 };
         assert_eq!(got, (SIGUSR2, sender, 0), "detach: {detach}");
+        // The child can take the signal before the tracer's call returns,
+        // and a SIGKILL pending then would end the tracer in that call.
+        gave.recv_timeout(PATIENCE).unwrap();
         for (pid, thread) in [(tracer, tracer_thread), (child, thread)] {
             g.call(KILL, [pid, 9, 0, 0, 0, 0]);
             g.wait(pid, 0);

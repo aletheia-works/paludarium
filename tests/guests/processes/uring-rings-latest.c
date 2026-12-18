@@ -6,12 +6,15 @@
  * free entry of an IORING_SETUP_CQE32 queue, and the room a mixed queue needs
  * before it skips its last entry.
  *
+ * uring-resize-latest: the entries IORING_REGISTER_RESIZE_RINGS moves: those
+ * the submission queue's array names, the large ones of a mixed queue, whole
+ * or not at all, and those whose indices wrap past 2^32.
+ *
  * uring-query-latest: the subjects IORING_REGISTER_QUERY knows and its
  * answers.
  *
- * Every row differs on 7.0. What the fixes to IORING_REGISTER_RESIZE_RINGS
- * change is not here: some of the CI runners' 7.0 kernels have them and
- * others have not, so only unit tests hold it.
+ * Every row differs on 7.0, but those of uring-resize-latest only on the CI
+ * runners' 7.0 kernels without the fixes to IORING_REGISTER_RESIZE_RINGS.
  *
  * Nothing here waits: every request completes as it is submitted. */
 #define _GNU_SOURCE
@@ -51,11 +54,12 @@ struct cqe {
     int32_t res;
     uint32_t flags;
 };
-enum { NOP = 0, MSG_RING = 40 };
-enum { CQE32 = 1 << 11, DEFERRED = 1 << 12 | 1 << 13, CQE_MIXED = 1 << 18 };
+enum { NOP = 0, MSG_RING = 40, NOP128 = 63 };
+enum { CQSIZE = 1 << 3, CQE32 = 1 << 11, DEFERRED = 1 << 12 | 1 << 13, CQE_MIXED = 1 << 18,
+       SQE_MIXED = 1 << 19 };
 enum { NOP_CQE32 = 1 << 5, FLAGS_PASS = 1 << 1, SKIP_SUCCESS = 1 << 6 };
 #define CQE_F_32 (1u << 15)
-enum { REGISTER_QUERY = 35 };
+enum { RESIZE_RINGS = 33, REGISTER_QUERY = 35 };
 
 struct ring {
     int fd;
@@ -185,6 +189,99 @@ static void completions(void) {
     drop(&r);
 }
 
+/* Resizes to `sq` submissions and, unless 0, `cq` completions, and maps the
+ * new queues if that worked. */
+static long resize(struct ring *r, uint32_t sq, uint32_t cq) {
+    struct params p;
+    memset(&p, 0, sizeof p);
+    p.sq_entries = sq;
+    p.cq_entries = cq;
+    p.flags = cq ? CQSIZE : 0;
+    long n = syscall(SYS_io_uring_register, r->fd, RESIZE_RINGS, &p, 1L);
+    if (n < 0) return -errno;
+    munmap(r->rings, 4096);
+    munmap(r->sqes, 4096);
+    r->p = p;
+    map(r);
+    return n;
+}
+
+/* The entries of slots `from` to `to`: what the array names, and the
+ * user_data of the entry there. */
+static void entries(struct ring *r, const char *label, uint32_t from, uint32_t to) {
+    printf("%s:", label);
+    for (uint32_t i = from; i != to; i++) {
+        uint32_t slot = i & *at(r, r->p.sq_off.ring_mask);
+        printf(" %d=%llu", (int)at(r, r->p.sq_off.array)[slot],
+               (unsigned long long)r->sqes[slot].user_data);
+    }
+    printf("\n");
+}
+
+static void resizes(void) {
+    /* The array names the entries in another order, one past the queue. */
+    struct ring r = setup(4, DEFERRED);
+    static const uint32_t order[] = {2, 0, 4, 3};
+    for (uint32_t i = 0; i < 4; i++) r.sqes[i] = (struct sqe){.user_data = 1 + i};
+    for (uint32_t i = 0; i < 4; i++) at(&r, r.p.sq_off.array)[i] = order[i];
+    *at(&r, r.p.sq_off.tail) = 4;
+    long n = resize(&r, 8, 0);
+    printf("array: %ld\n", n);
+    entries(&r, "array entries", 0, 4);
+    n = enter(&r, 4);
+    printf("array submitted: %ld dropped=%u\n", n, *at(&r, r.p.sq_off.dropped));
+    n = enter(&r, 4);
+    printf("array then: %ld\n", n);
+    for (uint32_t i = 0; i < 3; i++) show(&r, "array completion", i, 16, 16);
+    drop(&r);
+
+    /* Indices that wrap past 2^32. */
+    r = setup(4, DEFERRED);
+    r.sqes[3].user_data = 7;
+    r.sqes[0].user_data = 8;
+    at(&r, r.p.sq_off.array)[3] = 3;
+    *at(&r, r.p.sq_off.head) = UINT32_MAX;
+    *at(&r, r.p.sq_off.tail) = 1;
+    n = resize(&r, 8, 0);
+    printf("wrapped: %ld\n", n);
+    entries(&r, "wrapped entries", UINT32_MAX, 1);
+    drop(&r);
+
+    /* A 32-byte completion at entry 1 of a mixed queue: a queue of two would
+     * split it. */
+    r = setup(4, DEFERRED | CQE_MIXED);
+    nops(&r, 1);
+    submit(&r, wide(2));
+    *at(&r, r.p.cq_off.head) = 1;
+    n = resize(&r, 2, 2);
+    printf("mixed completion split: %ld\n", n);
+    n = resize(&r, 2, 4);
+    printf("mixed completion: %ld\n", n);
+    show(&r, "mixed completion entry", 1, 16, 32);
+    drop(&r);
+
+    /* A 128-byte operation at entries 3 and 4: a queue of four would split
+     * it. The array names another entry for its second half. */
+    r = setup(8, DEFERRED | SQE_MIXED);
+    nops(&r, 3);
+    push(&r, 3, (struct sqe){.opcode = NOP128, .user_data = 13});
+    push(&r, 6, (struct sqe){.user_data = 16});
+    push(&r, 5, (struct sqe){.user_data = 15});
+    r.sqes[4] = (struct sqe){.user_data = 14};
+    n = resize(&r, 4, 8);
+    printf("mixed operation split: %ld\n", n);
+    if (n < 0) {
+        n = resize(&r, 16, 0);
+        printf("mixed operation: %ld\n", n);
+        entries(&r, "mixed operation entries", 3, 6);
+        n = enter(&r, 3);
+        printf("mixed operation submitted: %ld\n", n);
+        show(&r, "mixed operation completion", 3, 16, 16);
+        show(&r, "mixed operation next", 4, 16, 16);
+    }
+    drop(&r);
+}
+
 /* <linux/io_uring/query.h>, which musl has not. */
 struct hdr {
     uint64_t next_entry, query_data;
@@ -215,6 +312,7 @@ int main(int argc, char **argv) {
     setvbuf(stdout, NULL, _IOLBF, 0);
     alarm(20);
     if (!strcmp(argv[1], "uring-wide-latest")) completions();
+    else if (!strcmp(argv[1], "uring-resize-latest")) resizes();
     else if (!strcmp(argv[1], "uring-query-latest")) queries();
     else return 99;
     return 0;

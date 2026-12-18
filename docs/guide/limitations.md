@@ -776,6 +776,14 @@ still follow 7.0 and are moving to master
   where 7.0, which has neither, gives `ENOPROTOOPT`. These follow Linux
   master, so unit tests check them; the differential tests compare only
   `SO_PEERPIDFD` with a length of 4 or more.
+- **`SO_INQ` of AF_UNIX datagram, packet and accepted sockets**:
+  Linux master (de1c489b57c1) looks at the length before the kind of
+  socket, so one other than 4 bytes is `EINVAL`; Linux 7.0, the CI
+  runners' kernel, refuses the option there with `ENOPROTOOPT` first. A
+  socket a listener accepts takes the listener's `SO_INQ`, as Linux master
+  does (0359338fd8cf); 7.0 leaves it off. The differential tests compare
+  both only on the latest kernel's job (`unix-inq-master`), not on 7.0,
+  and unit tests check them.
 - **`SO_RIGHTS_NOTRUNC` of AF_UNIX sockets**: it follows Linux master
   (fd8756fa1487, de1c489b57c1); Linux 7.0, the CI runners' kernel, refuses
   it with `ENOPROTOOPT`. The differential tests compare it only on the
@@ -1093,8 +1101,10 @@ still follow 7.0 and are moving to master
   master from equality with a register it knows is 0; where the two
   decide differently it refuses, so neither tells here. A read of the
   stack is known where Linux knows it (zeros stored, a scalar spilled
-  read from its start, an atomic's old value), but not one of zeros and
-  a spill of 0 together, which master knows as 0 and Linux 7.0 does not.
+  read from its start, an atomic's old value). A read of bytes of 0 and
+  of a spill of 0 together, or of a spill of 0 at an offset it does not
+  know, is 0 as in master; Linux 7.0 does not know it, so unit tests and
+  `bpf_prog_zero_spills` check it.
   A store at a variable offset over a spill makes the whole slot bytes
   it does not know, as master and the test machines' Linux (Ubuntu's 7.0,
   which has master's fix) do, where the v7.0 tag leaves the spill's
@@ -1410,10 +1420,7 @@ still follow 7.0 and are moving to master
   next entry; a completion with `IORING_CQE_F_32` in an `IORING_SETUP_CQE32`
   queue needs one free entry, where 7.0 asks for two (ab5853c068b1); and
   `IORING_REGISTER_QUERY` gives master's answers and knows
-  `IO_URING_QUERY_ZCRX_EVENT`, `EOPNOTSUPP` on 7.0. Only unit tests hold two
-  more. Once a 32-byte completion finds no room, the completions after it
-  wait in the kernel behind it, where in 7.0 a 16-byte one later in the same
-  batch could still take the entry left (78f9c9cffef0). And
+  `IO_URING_QUERY_ZCRX_EVENT`, `EOPNOTSUPP` on 7.0.
   `IORING_REGISTER_RESIZE_RINGS` moves the entries the submission queue's
   array names and writes the new array (1fe703cc70), where 7.0 leaves the
   new one zeroed, so an entry waiting there is submitted as entry 0; it
@@ -1422,7 +1429,11 @@ still follow 7.0 and are moving to master
   0feb5bcd2d), where 7.0 splits them; and it moves entries whose indices
   wrap past 2³² (e8dee8d549), which 7.0 leaves behind. Some of the CI
   runners' 7.0 kernels have these fixes to resizing and others have not, so
-  no differential test can compare them. All of those kernels have master's
+  the differential tests compare them on the latest kernel only too, and
+  unit tests hold them. Only unit tests hold one more: once a 32-byte
+  completion finds no room, the completions after it wait in the kernel
+  behind it, where in 7.0 a 16-byte one later in the same batch could still
+  take the entry left (78f9c9cffef0). All of CI's 7.0 kernels have master's
   limits on a query's size (`E2BIG` past a page, ba77efee1b) and on a
   busy-poll time (10 ms, df8599ee18).
   An `IORING_OP_SHUTDOWN`, an `IORING_OP_FSYNC` and a file request run while `io_uring_enter` takes them, where Linux
@@ -2250,9 +2261,16 @@ still follow 7.0 and are moving to master
   route's hop by a random hash of its own, and its answers by one of
   theirs, as Linux master does (`ip6_ecmp_set_mp_hash`), where 7.0 takes
   the hash of their addresses and protocol; unit tests check it, as the
-  differential tests run on 7.0. Linux master also takes another hop as a segment
-  sent again after a timeout draws a new hash (`sk_rethink_txhash`), but here a connection's path is settled as it
-  opens, so a hop whose answers do not come back fails it. A socket sets
+  differential tests run on 7.0. A SYN sent again after a timeout draws
+  a new hash and looks its route up anew, as Linux master's does
+  (`__sk_rethink_txhash_reset_dst`), so that a connection whose first hop
+  does not answer may open through another; unit tests check that too.
+  A SYN that a listener's full queue dropped is sent again by the hop
+  that reached it, and an open connection keeps its path, where Linux
+  master's SYN or segment sent again after a timeout may take another
+  hop in either case, and duplicate data that
+  comes with a new flow label draws a new hash
+  (`tcp_rcv_spurious_retrans`). A socket sets
   no flow label of its own (`IPV6_FLOWINFO_SEND` and
   `IPV6_FLOWLABEL_MGR` are `ENOPROTOOPT`). A connection with no port of
   its own yet hashes a random source port, as on Linux

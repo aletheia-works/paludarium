@@ -1182,12 +1182,15 @@ impl Namespaces {
 /// for `setns` and the requests of [`crate::nsfs`]. Reading or writing it is `EINVAL` (`EBADF` for an access
 /// it was not opened for) and seeking `ESPIPE`.
 pub(crate) struct NamespaceFile {
+    /// Its `f_pos_lock` ([`FileHandle::position_lock`]).
+    position_lock: Mutex<()>,
     pub namespace: Arc<Namespace>,
     flags: AtomicU32,
 }
 impl NamespaceFile {
     pub(crate) fn new(namespace: Arc<Namespace>, flags: u32) -> Self {
         Self {
+            position_lock: Mutex::default(),
             namespace,
             flags: AtomicU32::new(flags),
         }
@@ -1210,6 +1213,9 @@ pub(crate) fn file_stat(namespace: &Namespace) -> FileStat {
     }
 }
 impl FileHandle for NamespaceFile {
+    fn position_lock(&self) -> Option<&Mutex<()>> {
+        Some(&self.position_lock)
+    }
     fn as_any(&self) -> Option<&dyn std::any::Any> {
         Some(self)
     }

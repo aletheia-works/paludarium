@@ -253,10 +253,7 @@ paludarium は、まだ若いプロジェクトです。次のことは、今は
   `snmp` と `snmp6` で数えるのは TCP、UDP、ICMP のカウンターだけで、ほかは 0 です。IP のパケット、ICMP の `OutErrors` と
   `InCsumErrors`（ここでは送れないメッセージも、壊れたメッセージもないため）、TCP の `InCsumErrors`（セグメントが壊れないため）、UDP の
   `SndbufErrors`、`InCsumErrors`、`MemErrors`（ここでは送信がバッファーを使い切ることも、データグラムが壊れたり
-  メモリーが足りなくなったりすることもないため）がそうです。`netstat` の値は、`TCPWinProbe` のほかはすべて 0 です。ここでは、
-  ほかの `TcpExt` の項目（TCP のタイムアウト、SYN の再送、チャレンジ ACK、いっぱいになった listen の
-  キューなど）も、`IpExt` の項目（IP の種類ごとのオクテットとパケット）も、`MPTcpExt` の項目
-  （MPTCP のソケットはありません）も数えません。
+  メモリーが足りなくなったりすることもないため）がそうです。
   TCP のセグメントは、ループバックとネットワーク名前空間の間の、ゲスト自身の接続のものです。外部への接続のセグメントは
   ホストのものなので、`ActiveOpens` と `CurrEstab` だけで数え、失敗もリセットも数えません。veth デバイスから
   出て失われる SYN は、Linux と同じく、送り直すたびに `RetransSegs` に数えます。だれも答えない近隣を待つ SYN は、
@@ -266,7 +263,10 @@ paludarium は、まだ若いプロジェクトです。次のことは、今は
   ICMPv6 では、Linux がタイマーで送り直すもの（近隣要請、ルーター要請、MLD のレポート）、重複アドレス検出、
   エントリが古くなった近隣への探りは、ここでは送らないので数えません。だれも ARP や近隣探索に答えない接続は、
   待った時間が 3 秒に満たない SYN ごとに host unreachable を 1 つ数えます。Linux では、ちょうどそのときに送り直した SYN の分も
-  数えることがあります。ソケットを閉じた後は数えません。
+  数えることがあります。ソケットを閉じた後は数えません。`netstat` の値は、`TCPWinProbe` のほかは
+  すべて 0 です。ここでは、ほかの `TcpExt` の項目（TCP のタイムアウト、SYN の再送、チャレンジ ACK、いっぱいになった listen の
+  キューなど）も、`IpExt` の項目（IP の種類ごとのオクテットとパケット）も、`MPTcpExt` の項目
+  （MPTCP のソケットはありません）も数えません。
   UDP-Lite は Linux master と同じくありません。`IPPROTO_UDPLITE` のソケットは `EPROTONOSUPPORT` で、
   `/proc/net/udplite` も、`sockstat`、`sockstat6`、`snmp`、`snmp6` のその行もありませんが、Linux v7.0 には
   どれもあります。差分テストは 7.0 で動くのでそれらの行を除き、単体テストで確かめます。`SIOCADDMULTI` と `SIOCDELMULTI` には対応していないので、`dev_mcast` にあるのは
@@ -282,10 +282,11 @@ paludarium は、まだ若いプロジェクトです。次のことは、今は
   ID を返さないので、`initial apicid` はどの CPU でも 0 です。`bugs` は、Linux がファミリー
   15 の AMD の CPU に想定するものを並べますが、仮想 CPU は投機実行をしません。
 - **ほかの `/proc` の一部**：作るのは、プロセスのディレクトリといくつかのシステムの
-  ファイルだけです（[機能](./features) を参照）。ほかのシステムのファイル（`/proc/interrupts`、`/proc/kallsyms`、
-  `/proc/sys` のファイルのうち、`fs`、`kernel`、`net`、`user` にあるものと `vm/drop_caches`、
-  `vm/admin_reserve_kbytes`、`vm/max_map_count`、`vm/mmap_min_addr`、`vm/overcommit_kbytes`、`vm/overcommit_memory`、
-  `vm/overcommit_ratio`、`vm/unprivileged_userfaultfd`、`vm/user_reserve_kbytes` 以外など）と、
+  ファイルだけです（[機能](./features) を参照）。ほかのシステムのファイル（`/proc/interrupts`、
+  `/proc/kallsyms`、`/proc/sys` のファイルのうち、`fs`、`kernel`、`net`、`user` にあるものと
+  `vm/drop_caches`、`vm/admin_reserve_kbytes`、`vm/max_map_count`、`vm/mmap_min_addr`、
+  `vm/overcommit_kbytes`、`vm/overcommit_memory`、`vm/overcommit_ratio`、
+  `vm/unprivileged_userfaultfd`、`vm/user_reserve_kbytes` 以外など）と、
   読むプロセス自身のディレクトリのほかの名前
   （`stack`、`attr` など）は、ほかのプロセスのディレクトリと同じく `ENOENT` です。
   ファイルシステムがそこに何を持っていても（`--mount /:/` ではホストの `/proc`）同じです。
@@ -602,11 +603,9 @@ paludarium は、まだ若いプロジェクトです。次のことは、今は
   通常のファイル（`/proc` のものも含む）の `read`、`readv`、`pread64`、`preadv` も同じで、写したバイト数を
   返し、ファイル位置もその分だけ進めます。seq ファイルは残りを次の読み込みのために取っておきます。
   `/proc` の `mem` と `pagemap`、`/proc/sys` のファイルは読む前に `EFAULT` を返し、位置も
-  変えません。何も書けないとき、大きさ 0 の `/proc` のファイルは残りがあるかを知るために 1 バイト
-  読んで戻すので、同じオープンファイル記述を同じ瞬間に読むほかのスレッドには位置が戻って見える
-  ことがあります。Linux は読み込みのあいだ位置を握っています（`f_pos_lock`）。`clock_gettime`、
-  `clock_getres`、`nanosleep` の残り時間、`getitimer` と `setitimer`、`timer_gettime` と
-  `timer_settime`、`timerfd_gettime` と `timerfd_settime`、`rt_sigaction`、`sigaltstack`、
+  変えません。`clock_gettime`、`clock_getres`、`nanosleep` の残り時間、`getitimer` と
+  `setitimer`、`timer_gettime` と `timer_settime`、`timerfd_gettime` と `timerfd_settime`、
+  `rt_sigaction`、`sigaltstack`、
   `select` と `recvmmsg` が書き戻すタイムアウト、ホストの端末の `TCGETS` と `TIOCGWINSZ` の
   構造体、疑似端末の termios、termio、winsize（`TCGETS`、`TCGETS2`、`TCGETA`、`TIOCGLCKTRMIOS`、
   `TIOCGWINSZ`）、`F_GETOWN_EX` の `f_owner_ex`、`prlimit` と `getrlimit` の古い制限、`wait4` と
@@ -624,11 +623,6 @@ paludarium は、まだ若いプロジェクトです。次のことは、今は
   （フォールトするとハンドルは書きません）は `put_user` と同じくフィールドごとに丸ごと書くか
   何も書きません。ほかの種類のファイルと、ほかの多くの呼び出しは、出力を丸ごと書くか何も
   書かないので、フォールトするとその前の部分も書かれません。Linux ではそこまでは書かれます。
-- **保存されるファイル以外の位置のロック**：`read`、`write`、`lseek`、`getdents`、`getdents64` が握る位置のロック
-  （`f_pos_lock`）は、tmpfs、`/dev/shm`、ホストのディレクトリ、memfd の通常のファイルとディレクトリに
-  あります。`/proc` のファイルとディレクトリ（`/proc/sys` のものも含む）と、`/dev` と mqueue の
-  ディレクトリにはないので、その記述を共有する 2 つのスレッドは互いを待ちません。Linux はすべての
-  通常のファイルとディレクトリで握ります。
 - **フォールトするソケットの読み込み**：読まれずに待っている TCP のデータは、ループバックの小さなセグメントがつながるのと同じく（`tcp_try_coalesce`）1 つの
   セグメントとして数えるので、フォールトする読み込みは何も受け取りません。Linux では、
   つながらなかったセグメントのうち、フォールトがかかるものより前のものは受け取られます。

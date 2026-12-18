@@ -116,6 +116,8 @@ struct State {
 /// `proc_reg_write` does without a `proc_write`; one of a process's `/proc`
 /// directory ([`Self::of_task`]) has no write operation at all (`EINVAL`).
 pub(crate) struct SeqFile {
+    /// Its `f_pos_lock` ([`FileHandle::position_lock`]).
+    position_lock: Mutex<()>,
     records: Box<dyn Records>,
     /// The access mode it was opened with (`O_RDONLY`, `O_WRONLY` or
     /// `O_RDWR`), which `F_GETFL` shows and a read or write checks.
@@ -149,6 +151,7 @@ impl SeqFile {
     pub(crate) fn open(records: Box<dyn Records>, flags: u32) -> Self {
         let path_only = flags & crate::files::O_PATH != 0;
         Self {
+            position_lock: Mutex::default(),
             status: crate::files::StatusFlags::opened(flags),
             records,
             // `O_PATH` opens for nothing.
@@ -327,6 +330,9 @@ pub(crate) fn give_back(file: &dyn std::any::Any, n: usize) -> bool {
     true
 }
 impl FileHandle for SeqFile {
+    fn position_lock(&self) -> Option<&Mutex<()>> {
+        Some(&self.position_lock)
+    }
     fn as_any(&self) -> Option<&dyn std::any::Any> {
         Some(self)
     }

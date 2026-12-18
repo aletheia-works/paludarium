@@ -251,13 +251,17 @@ kernel.
   (`ENOSPC`), wherever the buffer points; aio has no write of `/dev/full`
   (`EINVAL`), as it has no `write_iter`.
 
-- `read`, `write`, `readv`, `writev`, `lseek`, `getdents` and `getdents64` of a regular
-  file or a directory of tmpfs, `/dev/shm`, the host's directories or
-  memfd, and `preadv2` and `pwritev2` at the position, hold the
-  open file description's position lock for the whole call, as Linux's
-  `fdget_pos` takes `f_pos_lock`. Two threads sharing a description wait for
-  each other, so neither sees the position partway through a write that goes
-  in pieces, and each read or write takes a range of its own.
+- `read`, `write`, `readv`, `writev`, `lseek`, `getdents` and `getdents64`
+  of a regular file or a directory, and `preadv2` and `pwritev2` at the
+  position, hold the open file description's position lock for the whole
+  call, as Linux's `fdget_pos` takes `f_pos_lock`. That is every regular
+  file and directory: those of tmpfs, `/dev/shm`, the host's directories and
+  memfd, `/proc`'s and `/proc/sys`'s, a namespace's file, the `/dev`,
+  `/dev/pts` and `/dev/mqueue` directories and a queue's file. Two threads
+  sharing a description wait for each other, so neither sees the position
+  partway through a write that goes in pieces, or a `/proc` file's position
+  step back while a read gives back the byte it read to learn whether any is
+  left, and each read or write takes a range of its own.
 
 - Extended attributes stay with a file in memory, through hard links and
   renames and after its last name is gone. As on Linux, `user.*` is for regular
@@ -3886,11 +3890,11 @@ kernel.
   Landlock domain that leaves no `CLONE_NEWNS` (`EPERM`). A proc file system
   made so shows the PID namespace of the process that made it, and its
   descriptor keeps the detached mount until its last close
-  (`dissolve_on_fput`). `fspick` gives a context of a mount's superblock (at
-  the mount's root, `EINVAL`), whose `FSCONFIG_CMD_RECONFIGURE` changes the
-  flags named and tmpfs's options as `MS_REMOUNT` does (`EPERM` without
-  `CAP_SYS_ADMIN` over the superblock's user namespace, which also leaves
-  the context failed, `EBUSY` from then on).
+  (`dissolve_on_fput`). `fspick` gives a context of a mount's superblock
+  (`EINVAL` anywhere but its root), whose `FSCONFIG_CMD_RECONFIGURE`
+  changes the flags named and tmpfs's options as `MS_REMOUNT` does (`EPERM`
+  without `CAP_SYS_ADMIN` over the superblock's user namespace, which also
+  leaves the context failed, `EBUSY` from then on).
 
 - `mount_setattr` (Linux master's) checks its flags (`EINVAL`), then its
   `struct mount_attr` (`E2BIG` beyond a page or for bytes past it that

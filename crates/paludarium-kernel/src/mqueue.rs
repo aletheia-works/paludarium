@@ -567,6 +567,8 @@ impl Queue {
 
 /// An open queue: a descriptor's file (`mqueue_file_operations`).
 pub(crate) struct QueueFile {
+    /// Its `f_pos_lock` ([`FileHandle::position_lock`]).
+    position_lock: Mutex<()>,
     queue: Arc<Queue>,
     /// The access mode and `O_NONBLOCK`.
     flags: AtomicU32,
@@ -606,6 +608,9 @@ impl QueueFile {
 }
 
 impl FileHandle for QueueFile {
+    fn position_lock(&self) -> Option<&Mutex<()>> {
+        Some(&self.position_lock)
+    }
     /// `mqueue_poll_file`: readable with a message, writable with room,
     /// whatever the access mode.
     fn readiness(&self) -> Result<(u32, u64, u64), Errno> {
@@ -684,6 +689,7 @@ impl FileHandle for QueueFile {
     /// `O_NONBLOCK` of `flags`, as a truncate of its path opens it.
     fn reopen(&self, flags: u32) -> Result<Arc<dyn FileHandle>, Errno> {
         Ok(Arc::new(QueueFile {
+            position_lock: Mutex::default(),
             queue: Arc::clone(&self.queue),
             flags: AtomicU32::new(flags & (O_ACCMODE | NONBLOCK)),
             position: AtomicU64::new(0),
@@ -819,6 +825,7 @@ fn mq_open(c: &mut Context<'_>, at: u64, flags: u32, mode: u32, attr: u64) -> Re
         }
     };
     let file = Arc::new(QueueFile {
+        position_lock: Mutex::default(),
         queue,
         flags: AtomicU32::new(flags & (O_ACCMODE | NONBLOCK)),
         position: AtomicU64::new(0),
@@ -1016,6 +1023,8 @@ fn search_root(c: &Context<'_>) -> Result<(), Errno> {
 /// and `utimensat` of its path do (`simple_setattr`). An open checks the
 /// root's permissions for reading (`may_open`, `EACCES`).
 pub(crate) struct MountedRoot {
+    /// Its `f_pos_lock` ([`FileHandle::position_lock`]).
+    position_lock: Mutex<()>,
     queues: Queues,
     position: Mutex<u64>,
     /// What `F_SETFL` set on it ([`crate::files::StatusFlags`]).
@@ -1027,6 +1036,7 @@ impl MountedRoot {
         let queues = mounted(c);
         let _ = queues.0.mtime(c);
         Self {
+            position_lock: Mutex::default(),
             status: Default::default(),
             queues,
             position: Mutex::new(0),
@@ -1047,6 +1057,9 @@ impl MountedRoot {
 }
 
 impl FileHandle for MountedRoot {
+    fn position_lock(&self) -> Option<&Mutex<()>> {
+        Some(&self.position_lock)
+    }
     fn as_any(&self) -> Option<&dyn std::any::Any> {
         Some(self)
     }
@@ -1168,6 +1181,7 @@ pub(crate) fn mounted_file(c: &Context<'_>, name: &[u8]) -> Result<Arc<dyn FileH
         .cloned()
         .ok_or(Errno::ENOENT)?;
     Ok(Arc::new(QueueFile {
+        position_lock: Mutex::default(),
         queue,
         flags: AtomicU32::new(0),
         position: AtomicU64::new(0),
@@ -1260,6 +1274,7 @@ pub(crate) fn open_mounted(
         crate::permissions::permission(&c.process.credentials, &queue.stat(), 2)?;
     }
     let file: Arc<dyn FileHandle> = Arc::new(QueueFile {
+        position_lock: Mutex::default(),
         queue,
         flags: AtomicU32::new(flags & (O_ACCMODE | NONBLOCK)),
         position: AtomicU64::new(0),

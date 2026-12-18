@@ -3733,26 +3733,26 @@ kernel.
   `OPEN_TREE_DROP_MNTNS_MOUNTS` without a recursive one), then
   `CAP_SYS_ADMIN` over the mount namespace for `OPEN_TREE_CLONE` (`EPERM`),
   then looks the path up, its last link followed unless
-  `AT_SYMLINK_NOFOLLOW`, an empty one naming `dfd` with `AT_EMPTY_PATH`.
-  It gives an `O_PATH` descriptor of the file, or with `OPEN_TREE_CLONE` of
-  a copy of its mount (with `AT_RECURSIVE` the mounts below it too, as a
-  bind mount copies them) in a tree of its own, which no path and no
-  mountinfo reaches, and which goes with the descriptor's last close
-  unless `move_mount` attached it. A path from the descriptor goes into
-  the copy, and `..` stays at its root. What is generated in `/proc` and
-  `/dev`, a directory or a file, is copied as a bind mount shows it. With `OPEN_TREE_NAMESPACE`, which
-  needs `CAP_SYS_ADMIN` in the caller's user namespace (`EPERM`, before
-  the lookup), it gives a descriptor of a new mount namespace that user
-  namespace owns (Linux master's `create_new_namespace`), as
-  `/proc/<pid>/ns/mnt` opens one (`mnt:[...]`), which `setns` enters: its
-  root is a copy of the mount, rooted at the directory named (a file is
-  `ENOTDIR`), with `AT_RECURSIVE` the mounts below it too, on a mount below
-  it that no mountinfo shows (Linux's copy of its nullfs). The root is
-  locked when the caller's namespace's root is. From a mount namespace
-  another user namespace owns, the copies are slaves instead of peers,
-  unbindable mounts below come along, each copy is locked with its flags
-  (`lock_mnt_tree`), and a copy without `AT_RECURSIVE` of a mount with
-  mounts below the directory is `EINVAL`.
+  `AT_SYMLINK_NOFOLLOW`, an empty one naming `dfd` with `AT_EMPTY_PATH`. It
+  gives an `O_PATH` descriptor of the file, or with `OPEN_TREE_CLONE` of a
+  copy of its mount (with `AT_RECURSIVE` the mounts below it too, as a bind
+  mount copies them) in a tree of its own, which no path and no mountinfo
+  reaches, and which goes with the descriptor's last close unless
+  `move_mount` attached it. A path from the descriptor goes into the copy,
+  and `..` stays at its root. What is generated in `/proc` and `/dev`, a
+  directory or a file, is copied as a bind mount shows it. With
+  `OPEN_TREE_NAMESPACE`, which needs `CAP_SYS_ADMIN` in the caller's user
+  namespace (`EPERM`, before the lookup), it gives a descriptor of a new
+  mount namespace that user namespace owns (Linux master's
+  `create_new_namespace`), as `/proc/<pid>/ns/mnt` opens one (`mnt:[...]`),
+  which `setns` enters: its root is a copy of the mount, rooted at the
+  directory named (a file is `ENOTDIR`), with `AT_RECURSIVE` the mounts
+  below it too, on a mount below it that no mountinfo shows (Linux's copy of
+  its nullfs). The root is locked when the caller's namespace's root is.
+  From a mount namespace another user namespace owns, the copies are slaves
+  instead of peers, unbindable mounts below come along, each copy is locked
+  with its flags (`lock_mnt_tree`), and a copy without `AT_RECURSIVE` of a
+  mount with mounts below the directory is `EINVAL`.
 
 - `move_mount` (Linux master's) needs `CAP_SYS_ADMIN` over the mount
   namespace (`EPERM`) and known flags (`EINVAL`, also for
@@ -3761,23 +3761,24 @@ kernel.
   `MOVE_MOUNT_*_SYMLINKS` and naming its descriptor when empty with its
   `MOVE_MOUNT_*_EMPTY_PATH`, and a Landlock domain is `EPERM`. A source on
   one of the kernel's internal mounts, such as a pipe, a memfd or a
-  namespace's descriptor, is no mount's root (`EINVAL`). It moves a
-  mount as `MS_MOVE` does, or attaches a tree from `open_tree`: only its
-  root (`EINVAL`), not onto its own tree (`EINVAL`); a mount of the
-  namespace goes onto no detached tree (`EINVAL`). With `MOVE_MOUNT_BENEATH`
-  the source goes beneath the topmost mount at the target, on that mount's
+  namespace's descriptor, is no mount's root (`EINVAL`). It moves a mount as
+  `MS_MOVE` does, or attaches a tree from `open_tree`: only its root
+  (`EINVAL`), not onto its own tree (`EINVAL`); a mount of the namespace
+  goes onto no detached tree (`EINVAL`). With `MOVE_MOUNT_BENEATH` the
+  source goes beneath the topmost mount at the target, on that mount's
   parent, and the topmost mount stays on top, on the source's root
   (`do_move_mount` with `MNT_TREE_BENEATH`): the target must be the root of
   a mount on another (`EINVAL`), which since Linux master's ccfac16e0be5 may
   be the namespace's root, as the mount on an empty namespace's nullfs is;
-  then the checks of a move are made on that parent. A source in the topmost mount's tree is `EINVAL`,
-  and so is a move where a shared parent would propagate a copy of the
-  source onto the topmost mount or onto the source at its root
-  (`propagation_would_overmount`). A locked topmost mount's lock passes to the source, so the
-  topmost one may then be unmounted. `MOVE_MOUNT_SET_GROUP`
-  puts the target in the source's peer group (`do_set_group`): both mounts'
-  roots, of one superblock, the target's root at or below the source's,
-  the target private and the source shared or a slave (`EINVAL`).
+  then the checks of a move are made on that parent. A source in the topmost
+  mount's tree is `EINVAL`, and so is a move where a shared parent would
+  propagate a copy of the source onto the topmost mount or onto the source
+  at its root (`propagation_would_overmount`). A locked topmost mount's lock
+  passes to the source, so the topmost one may then be unmounted.
+  `MOVE_MOUNT_SET_GROUP` puts the target in the source's peer group
+  (`do_set_group`): both mounts' roots, of one superblock, the target's root
+  at or below the source's, the target private and the source shared or a
+  slave (`EINVAL`).
 
 - `fsopen`, `fsconfig`, `fsmount` and `fspick` (Linux master's
   `fs/fsopen.c`) make a tmpfs, a BPF file system or a proc file system

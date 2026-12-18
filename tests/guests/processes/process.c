@@ -53421,6 +53421,47 @@ int main(int argc, char **argv) {
         errno = 0;
         result("untraced-adopted", waitpid(traced, &status, WNOHANG) == traced);
         result("untraced-errno", errno);
+        /* A zombie another process traces is not handed over as its parent
+           exits: a new parent that ignores SIGCHLD, here its tracer, does
+           not reap it then, and waits for it. */
+        int named[2], go_grand[2], go_middle[2];
+        if (pipe(named) || pipe(go_grand) || pipe(go_middle)) return 93;
+        middle = child();
+        if (middle == 0) {
+            pid_t grand = child();
+            if (grand == 0) {
+                char byte;
+                _exit(read(go_grand[0], &byte, 1) == 1 ? 9 : 5);
+            }
+            char byte;
+            if (write(named[1], &grand, sizeof grand) != sizeof grand) _exit(6);
+            _exit(read(go_middle[0], &byte, 1) == 1 ? 0 : 5);
+        }
+        signal(SIGCHLD, SIG_IGN);
+        pid_t grand = 0;
+        if (read(named[0], &grand, sizeof grand) != sizeof grand) return 94;
+        int seized = ptrace(PTRACE_SEIZE, grand, 0, 0) == 0;
+        result("reparent-traced-seize", seized ? 0 : errno);
+        if (write(go_grand[1], "x", 1) != 1) return 95;
+        /* The tracer waits for the exit itself; a tracer that is refused
+           does not wait, and the alarm ends a wait that never comes. */
+        int seen = 0;
+        if (seized) {
+            struct sigaction quiet = {.sa_handler = semx_alarm}, was;
+            sigaction(SIGALRM, &quiet, &was);
+            alarm(20);
+            siginfo_t gone = {0};
+            seen = waitid(P_PID, grand, &gone, WEXITED | WNOWAIT) == 0 && gone.si_pid == grand;
+            alarm(0);
+            sigaction(SIGALRM, &was, NULL);
+        }
+        result("reparent-traced-seen", seen);
+        if (write(go_middle[1], "x", 1) != 1) return 97;
+        result("reparent-traced-middle", waitpid(middle, &status, 0) == middle);
+        status = 0;
+        result("reparent-traced-wait", waitpid(grand, &status, WNOHANG) == grand);
+        result("reparent-traced-status", WEXITSTATUS(status));
+        signal(SIGCHLD, SIG_DFL);
         return 0;
     }
     if (!strcmp(mode, "reparent")) {

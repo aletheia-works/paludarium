@@ -1487,6 +1487,40 @@ mod process {
             child
         );
     }
+    /// A zombie that a process other than its parent traces is not handed
+    /// over as its parent exits, as Linux's `reparent_leader` skips a traced
+    /// one: a new parent that ignores SIGCHLD does not reap it then, and its
+    /// tracer still waits for it.
+    #[test]
+    fn a_traced_zombie_stays_when_its_parent_exits() {
+        let (mut k, mut t, m) = setup();
+        m.write(
+            GuestAddr(DATA + 256),
+            &[1u64, 0, 0, 0].map(u64::to_le_bytes).concat(),
+        )
+        .unwrap();
+        assert_eq!(
+            syscall(&mut k, &mut t, &m, 13, [17, DATA + 256, 0, 8, 0, 0]),
+            0
+        );
+        // PR_SET_CHILD_SUBREAPER.
+        assert_eq!(syscall(&mut k, &mut t, &m, 157, [36, 1, 0, 0, 0, 0]), 0);
+        let (mut c, mut ct, cm) = fork(&mut k, &mut t, &m);
+        let (mut g, mut gt, gm) = fork(&mut c, &mut ct, &cm);
+        let grandchild = u64::from(gt.tid);
+        // PTRACE_SEIZE.
+        assert_eq!(
+            syscall(&mut k, &mut t, &m, 101, [0x4206, grandchild, 0, 0, 0, 0]),
+            0
+        );
+        finish(&mut g, &mut gt, &gm, ExitStatus::Exited(6));
+        finish(&mut c, &mut ct, &cm, ExitStatus::Exited(0));
+        assert_eq!(
+            syscall(&mut k, &mut t, &m, 61, [grandchild, DATA, 0, 0, 0, 0]),
+            grandchild
+        );
+        assert_eq!(m.read_u64(GuestAddr(DATA)).unwrap() & 0xffff, 6 << 8);
+    }
     /// `CLONE_PIDFD` (0x1000) puts a close-on-exec pidfd of the child, open
     /// for reading and writing, in the caller's table after the child's copy
     /// of it, and writes its number: for `clone` where `CLONE_PARENT_SETTID`

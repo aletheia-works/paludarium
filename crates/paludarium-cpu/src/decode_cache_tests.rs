@@ -479,23 +479,33 @@ mod blocks {
     }
 
     /// Records the address and length of each block it is offered, compiled
-    /// to code that steps through it.
+    /// to code that steps through it, and how many instructions each run of
+    /// that code ran.
     #[derive(Default)]
     struct Stepping {
         offered: std::sync::Mutex<Vec<(u64, usize)>>,
+        ran: std::sync::Arc<std::sync::Mutex<Vec<usize>>>,
     }
 
-    struct Steps(Vec<compile::Form>);
+    struct Steps(
+        Vec<compile::Form>,
+        std::sync::Arc<std::sync::Mutex<Vec<usize>>>,
+    );
 
     impl compile::CompiledBlock for Steps {
-        fn run(&self, state: &mut CpuState, mem: &AddressSpace, _: u64) -> usize {
+        /// Stops, as compiled code must, after a branch out of the block and
+        /// after an instruction that moved the code generation.
+        fn run(&self, state: &mut CpuState, mem: &AddressSpace, generation: u64) -> usize {
+            let mut ran = self.0.len();
             for (n, form) in self.0.iter().enumerate() {
                 step(state, mem).unwrap();
-                if state.rip.0 != form.next {
-                    return n + 1;
+                if state.rip.0 != form.next || mem.code_generation_cached() != generation {
+                    ran = n + 1;
+                    break;
                 }
             }
-            self.0.len()
+            self.1.lock().unwrap().push(ran);
+            ran
         }
 
         fn len(&self) -> usize {
@@ -514,7 +524,7 @@ mod blocks {
         ) -> Option<std::sync::Arc<dyn compile::CompiledBlock>> {
             let mut offered = self.offered.lock().unwrap();
             offered.push((forms[0].rip - CODE, forms.len()));
-            Some(std::sync::Arc::new(Steps(forms.to_vec())))
+            Some(std::sync::Arc::new(Steps(forms.to_vec(), self.ran.clone())))
         }
     }
 
@@ -533,6 +543,38 @@ mod blocks {
         assert_eq!(state.rip.0, CODE);
         let offered = compiler.offered.into_inner().unwrap();
         assert_eq!(offered, [(0, 1), (3, 1), (6, 1), (8, 1), (11, 1), (0, 5)]);
+    }
+
+    #[test]
+    fn compiled_code_that_rewrites_its_block_stops_and_the_block_is_decoded_again() {
+        // mov [rbx], rax; mov eax, 1; jmp to the start
+        let code = [0x48, 0x89, 0x03, 0xb8, 1, 0, 0, 0, 0xeb, 0xf6];
+        let mem = memory(&code, CODE);
+        let compiler = Stepping::default();
+        let mut cache = DecodeCache::new();
+        let mut state = CpuState::new(GuestAddr(CODE), GuestAddr(0));
+        // Stores to the data page leave the code as it is, and the block
+        // is compiled whole.
+        state.gpr[reg::RBX] = CODE + 0x1000;
+        compile::run_compiled(&mut state, &mem, 4 * 3, &mut cache, &compiler);
+        assert_eq!(compiler.offered.lock().unwrap().last(), Some(&(0, 3)));
+        assert_eq!(compiler.ran.lock().unwrap().last(), Some(&3));
+        assert_eq!((state.rip.0, state.gpr[reg::RAX]), (CODE, 1));
+        // The store now makes `mov eax, 1` into `mov eax, 2`, and keeps the
+        // `jmp` after it.
+        state.gpr[reg::RBX] = CODE + 4;
+        state.gpr[reg::RAX] = 0xf6eb_0000_0002;
+        let generation = mem.code_generation();
+        compiler.ran.lock().unwrap().clear();
+        compile::run_compiled(&mut state, &mem, 3, &mut cache, &compiler);
+        // The compiled code stopped after the store, and the instruction
+        // after it ran as it now is, from a block decoded again.
+        assert_eq!(compiler.ran.lock().unwrap().first(), Some(&1));
+        assert_ne!(mem.code_generation(), generation);
+        assert_eq!((state.rip.0, state.gpr[reg::RAX]), (CODE, 2));
+        let s = cache.slots[cache.slot(CODE + 3)];
+        assert_eq!((s.rip, s.generation), (CODE + 3, mem.code_generation()));
+        assert_eq!(cache.code.instructions[s.start as usize].rip.0, CODE + 3);
     }
 
     #[test]

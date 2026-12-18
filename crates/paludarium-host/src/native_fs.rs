@@ -410,8 +410,9 @@ struct Hidden {
     name: std::ffi::OsString,
     key: Key,
     /// Whether it may take a name while it has none: made without
-    /// `O_EXCL` and never named yet, as Linux's `I_LINKABLE`.
-    linkable: std::sync::atomic::AtomicBool,
+    /// `O_EXCL` and never named yet, as Linux's `I_LINKABLE`. Held while
+    /// `link_file` checks and names it, as Linux holds the inode's lock.
+    linkable: Mutex<bool>,
 }
 #[cfg(target_os = "macos")]
 impl Drop for Hidden {
@@ -959,7 +960,13 @@ impl HostFs for NativeFs {
                 }
             }
         };
-        let key = file_key(&file)?;
+        let key = file_key(&file);
+        // A file whose name cannot be kept takes it away again.
+        #[cfg(target_os = "macos")]
+        if key.is_err() {
+            let _ = rustix::fs::unlinkat(&parent, &name, rustix::fs::AtFlags::empty());
+        }
+        let key = key?;
         #[cfg(target_os = "macos")]
         let hidden = {
             hidden_files().insert(key);
@@ -967,7 +974,7 @@ impl HostFs for NativeFs {
                 dir: std::os::fd::OwnedFd::from(parent.into_std_file()),
                 name,
                 key,
-                linkable: std::sync::atomic::AtomicBool::new(flags & 0o200 == 0),
+                linkable: Mutex::new(flags & 0o200 == 0),
             }
         };
         made(key, self.metadata(dir, true).ok().as_ref());
@@ -1009,16 +1016,19 @@ impl HostFs for NativeFs {
         }
         #[cfg(target_os = "macos")]
         {
-            use std::sync::atomic::Ordering;
             let Some(hidden) = &file.hidden else {
                 return Err(Errno::ENOENT);
             };
-            if !hidden.linkable.load(Ordering::Relaxed) && file.stat()?.links == 0 {
+            let mut linkable = hidden
+                .linkable
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            if !*linkable && file.stat()?.links == 0 {
                 return Err(Errno::ENOENT);
             }
             rustix::fs::linkat(&hidden.dir, &hidden.name, &parent, name, AtFlags::empty())
                 .map_err(|e| link_err(e.into()))?;
-            hidden.linkable.store(false, Ordering::Relaxed);
+            *linkable = false;
             Ok(())
         }
     }

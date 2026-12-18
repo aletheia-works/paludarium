@@ -5609,16 +5609,20 @@ impl<'s> Written<'s> {
     fn write(
         &self,
         c: &mut Context<'_>,
+        write: impl FnMut(&mut Context<'_>, usize, &[u8]) -> Result<u64, Errno>,
+    ) -> Result<u64, Errno> {
+        let _whole = hold(self.lock.as_deref());
+        self.write_held(c, write)
+    }
+    /// [`Self::write`] by a caller that holds the file's write lock already
+    /// ([`hold_writes`]).
+    fn write_held(
+        &self,
+        c: &mut Context<'_>,
         mut write: impl FnMut(&mut Context<'_>, usize, &[u8]) -> Result<u64, Errno>,
     ) -> Result<u64, Errno> {
         let segments = match &self.from {
-            Source::Bytes(bytes) => {
-                let _whole = self
-                    .lock
-                    .as_deref()
-                    .map(|lock| lock.lock().unwrap_or_else(PoisonError::into_inner));
-                return write(c, 0, &bytes[..self.len]);
-            }
+            Source::Bytes(bytes) => return write(c, 0, &bytes[..self.len]),
             Source::Guest(segments) if self.lock.is_none() => {
                 let mut bytes = buffer(self.len)?;
                 gather_from(c, segments, 0, &mut bytes)?;
@@ -5627,10 +5631,9 @@ impl<'s> Written<'s> {
             Source::Guest(segments) => Some(*segments),
             Source::Zeros => None,
         };
-        let lock = self.lock.as_deref();
         write_in_pieces(
             c,
-            lock,
+            None,
             self.len,
             |c, done, piece| match segments {
                 Some(segments) => gather_from(c, segments, done, piece),
@@ -5639,6 +5642,18 @@ impl<'s> Written<'s> {
             write,
         )
     }
+}
+/// Holds `lock`, if any, until the guard it gives goes.
+fn hold(lock: Option<&Mutex<()>>) -> Option<std::sync::MutexGuard<'_, ()>> {
+    lock.map(|lock| lock.lock().unwrap_or_else(PoisonError::into_inner))
+}
+/// `file`'s write lock, for a write that holds it from before it finds
+/// where it starts and how long it may be: Linux's `generic_write_checks`
+/// finds the end for `IOCB_APPEND` and the `RLIMIT_FSIZE` limit under
+/// `i_rwsem`, so no other write moves the end in between. Its guard is
+/// [`hold`]'s.
+fn hold_writes(file: &Arc<dyn FileHandle>) -> Option<Arc<Mutex<()>>> {
+    file.write_lock()
 }
 /// A write of `len` bytes a [`PIECE`] at a time, holding `lock` throughout:
 /// `fill` puts the bytes from `done` in, and `write` writes them. A short
@@ -5651,7 +5666,7 @@ pub(crate) fn write_in_pieces<T: ?Sized>(
     mut fill: impl FnMut(&mut T, usize, &mut [u8]) -> Result<(), Errno>,
     mut write: impl FnMut(&mut T, usize, &[u8]) -> Result<u64, Errno>,
 ) -> Result<u64, Errno> {
-    let _whole = lock.map(|lock| lock.lock().unwrap_or_else(PoisonError::into_inner));
+    let _whole = hold(lock);
     let mut piece = buffer(len.min(PIECE))?;
     let mut done = 0;
     loop {
@@ -6132,6 +6147,8 @@ fn aio_write(
     if refuses_nowait_write(file, flags)? {
         return Err(Errno::EOPNOTSUPP);
     }
+    let lock = hold_writes(file);
+    let _whole = hold(lock.as_deref());
     let start = appending(file, flags)?.unwrap_or(offset);
     let unappended = unappended(file, flags);
     let len = if unappended {
@@ -6139,7 +6156,7 @@ fn aio_write(
     } else {
         size_limited(c, file, Some(start), bytes.len())?
     };
-    let written = bytes.cut(len).write(c, |c, done, b| {
+    let written = bytes.cut(len).write_held(c, |c, done, b| {
         let at = start + done as u64;
         let writer = Some(&c.process.credentials);
         Ok(if unappended {
@@ -6398,11 +6415,13 @@ fn writev(c: &mut Context<'_>, a: [u64; 6], flags: u32) -> Result<u64, Errno> {
             }
             return sync_written(&file, flags, written);
         }
+        let lock = hold_writes(&file);
+        let _whole = hold(lock.as_deref());
         if let Some(end) = appending(&file, flags)? {
             file.seek(end as i64, 0)?;
         }
         let len = size_limited(c, &file, None, bytes.len())?;
-        let written = bytes.cut(len).write(c, |c, _, b| {
+        let written = bytes.cut(len).write_held(c, |c, _, b| {
             write_io_with(
                 c,
                 &file,
@@ -6462,6 +6481,8 @@ fn positioned_vector(
         scatter(c, &segments, &b[..count])?;
         return Ok(count as u64);
     }
+    let lock = hold_writes(&file);
+    let _whole = hold(lock.as_deref());
     let offset = appending(&file, flags)?.unwrap_or(a[3]);
     let len = if unappended(&file, flags) {
         size_limited_from(c, &file, offset, len)?
@@ -6470,7 +6491,7 @@ fn positioned_vector(
     };
     let b = written_from(c, &file, &segments, len, Some(a[3]), flags)?;
     let unappended = unappended(&file, flags);
-    let written = b.write(c, |c, done, b| {
+    let written = b.write_held(c, |c, done, b| {
         let at = offset + done as u64;
         let writer = Some(&c.process.credentials);
         Ok(if unappended {
@@ -7832,10 +7853,12 @@ pub(crate) fn run(c: &mut Context<'_>, n: u64, a: [u64; 6]) -> Result<u64, Errno
         18 => {
             let file = positioned(c, a[0], a[3], true)?;
             let len = request(&file, a[2], a[3], false)?;
+            let lock = hold_writes(&file);
+            let _whole = hold(lock.as_deref());
             let len = size_limited(c, &file, Some(a[3]), len)?;
             let segments = [(a[1], len)];
             let b = written_from(c, &file, &segments, len, Some(a[3]), 0)?;
-            let written = b.write(c, |c, done, b| {
+            let written = b.write_held(c, |c, done, b| {
                 let at = a[3] + done as u64;
                 Ok(write_at(&file, at, b, Some(&c.process.credentials))? as u64)
             })?;
@@ -7915,6 +7938,13 @@ pub(crate) fn run(c: &mut Context<'_>, n: u64, a: [u64; 6]) -> Result<u64, Errno
             {
                 return Err(Errno::EINVAL);
             }
+            // A write holds its file's write lock from before it finds where
+            // `O_APPEND` puts it and its `RLIMIT_FSIZE` limit ([`hold_writes`]).
+            let lock = d
+                .as_ref()
+                .filter(|_| n == 1)
+                .and_then(|d| hold_writes(&d.file));
+            let _whole = hold(lock.as_deref());
             // A regular file's read copies out up to the page that faults.
             let mut partial = false;
             let len = if n == 0 {
@@ -8030,7 +8060,7 @@ pub(crate) fn run(c: &mut Context<'_>, n: u64, a: [u64; 6]) -> Result<u64, Errno
                 let file = &d.ok_or(Errno::EBADF)?.file;
                 let segments = [(a[1], len)];
                 let written = written_from(c, file, &segments, len, None, 0)?;
-                return written.write(c, |c, _, b| write_io(c, file, b, false));
+                return written.write_held(c, |c, _, b| write_io(c, file, b, false));
             }
             let len = if c.mem.check_write(GuestAddr(a[1]), len).is_ok() {
                 partial = false;

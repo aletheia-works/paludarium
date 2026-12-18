@@ -26780,6 +26780,89 @@ fn an_open_with_o_trunc_waits_for_the_write_in_progress() {
     writer.join().unwrap();
 }
 
+/// A write with `RWF_APPEND` finds the end of the file once it holds the
+/// file's write lock, as `generic_write_checks` does under `i_rwsem`: what
+/// another writer adds meanwhile is not written over. By `pwritev2` at the
+/// description's position, and at an offset.
+#[test]
+fn an_append_by_rwf_append_finds_the_end_after_the_write_in_progress() {
+    let mut f = fixture();
+    let path = put(&mut f, 0, b"/tmp/rwf-append");
+    let fd = f.ret(2, &[path, 0o102, 0o600]);
+    let file = f.kernel.files.descriptor(fd).unwrap().file;
+    let iov = DATA + 0x100;
+    f.mem.write(GuestAddr(DATA + 0x200), b"cccc").unwrap();
+    f.mem
+        .write(GuestAddr(iov), &(DATA + 0x200).to_le_bytes())
+        .unwrap();
+    f.mem
+        .write(GuestAddr(iov + 8), &4u64.to_le_bytes())
+        .unwrap();
+    for offset in [u64::MAX, 0] {
+        assert_eq!(f.ret(77, &[fd, 0]), 0);
+        assert_eq!(file.write_at(0, b"aaaa").unwrap(), 4);
+        let lock = file.write_lock().unwrap();
+        // Another writer holds the lock, and adds to the end before it
+        // lets go.
+        let (holding, held) = std::sync::mpsc::channel();
+        let writer = {
+            let file = Arc::clone(&file);
+            std::thread::spawn(move || {
+                let _held = lock.lock().unwrap();
+                holding.send(()).unwrap();
+                std::thread::sleep(std::time::Duration::from_millis(100));
+                assert_eq!(file.write_at(4, b"bbbb").unwrap(), 4);
+            })
+        };
+        held.recv().unwrap();
+        assert_eq!(
+            f.ret(328, &[fd, iov, 1, offset, offset, 0x10]),
+            4,
+            "{offset}"
+        );
+        writer.join().unwrap();
+        let mut contents = [0; 16];
+        let size = file.read_at(0, &mut contents).unwrap();
+        assert_eq!(&contents[..size], b"aaaabbbbcccc", "{offset}");
+    }
+}
+
+/// A `write` to a description open with `O_APPEND` finds its
+/// `RLIMIT_FSIZE` limit from the end once it holds the file's write lock,
+/// as `generic_write_checks` does under `i_rwsem`: what another writer adds
+/// meanwhile leaves it less room.
+#[test]
+fn an_o_append_write_takes_its_size_limit_after_the_write_in_progress() {
+    let mut f = fixture();
+    let path = put(&mut f, 0, b"/tmp/limited-append");
+    let fd = f.ret(2, &[path, 0o2102, 0o600]);
+    let file = f.kernel.files.descriptor(fd).unwrap().file;
+    assert_eq!(file.write_at(0, b"aaaa").unwrap(), 4);
+    let limit = DATA + 0x100;
+    f.mem.write_u64(GuestAddr(limit), 10).unwrap();
+    f.mem.write_u64(GuestAddr(limit + 8), u64::MAX).unwrap();
+    assert_eq!(f.ret(160, &[1, limit]), 0); // setrlimit(FSIZE, 10)
+    f.mem.write(GuestAddr(DATA + 0x200), b"cccccc").unwrap();
+    let lock = file.write_lock().unwrap();
+    let (holding, held) = std::sync::mpsc::channel();
+    let writer = {
+        let file = Arc::clone(&file);
+        std::thread::spawn(move || {
+            let _held = lock.lock().unwrap();
+            holding.send(()).unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            assert_eq!(file.write_at(4, b"bbbb").unwrap(), 4);
+        })
+    };
+    held.recv().unwrap();
+    // Two bytes of room are left once the other write is done.
+    assert_eq!(f.ret(1, &[fd, DATA + 0x200, 6]), 2);
+    writer.join().unwrap();
+    let mut contents = [0; 16];
+    let size = file.read_at(0, &mut contents).unwrap();
+    assert_eq!(&contents[..size], b"aaaabbbbcc");
+}
+
 #[test]
 fn a_long_write_goes_in_pieces_and_stops_where_a_piece_does() {
     let mut f = fixture();

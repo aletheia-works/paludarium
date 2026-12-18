@@ -291,10 +291,9 @@ still follow 7.0 and are moving to master
   kernel. Linux master's sizes differ, as `struct sock`, which each of
   these sockets holds, and `tcp_sock`, `udp_sock` and `unix_sock` have
   changed since 7.0; by how much depends on how it is built, and the
-  differential tests do not
-  compare sizes, which depend on the build. TCP's and UDP's `memory` is 0,
-  as no socket here takes memory of its protocol's,
-  and TCP is never under memory pressure; every `module` is `kernel`, as on
+  differential tests do not compare sizes, which depend on the build.
+  TCP's and UDP's `memory` is 0, as no socket here takes memory of its
+  protocol's, and TCP is never under memory pressure; every `module` is `kernel`, as on
   those runners, where MCTP is built in. On
   Linux, an AF_UNIX socket of a pair stays in use, in `sockstat`'s `used`
   and in `protocols`, until the other end is closed too; here it goes when

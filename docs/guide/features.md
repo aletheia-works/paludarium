@@ -6771,7 +6771,7 @@ kernel.
     while it has a port; and its connections held in `TIME_WAIT` (`tw`), of
     both versions. What they leave out is in the
     [limitations](./limitations).
-  - `protocols` (`proto_seq_show`), as Linux v7.0 prints it, lists the
+  - `protocols` (`proto_seq_show`), as Linux prints it, lists the
     protocols of the sockets made here (TCP, UDP, TCPv6, UDPv6, UNIX,
     UNIX-STREAM, NETLINK and MCTP) with their methods, and how many of the
     namespace's sockets of each are in use (`sock_prot_inuse_get`): of TCP

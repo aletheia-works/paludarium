@@ -5626,8 +5626,8 @@ enum Source<'s> {
     /// `len` bytes that no file reads: `/dev/null`, `/dev/zero` and
     /// `/dev/full` (`write_null`, `write_full`) count them unread.
     Zeros,
-    /// Bytes gathered already.
-    Bytes(Vec<u8>),
+    /// io_uring's registered buffers, whose pages are pinned.
+    Pinned(Memory<'s>),
 }
 impl<'s> Written<'s> {
     fn zeros(len: usize) -> Self {
@@ -5637,12 +5637,13 @@ impl<'s> Written<'s> {
             lock: None,
         }
     }
-    /// `bytes`, gathered already, for `file`: a regular file's are written
-    /// under its write lock too.
-    fn bytes(file: &Arc<dyn FileHandle>, bytes: Vec<u8>) -> Self {
+    /// The bytes of registered buffers, `memory`, for `file`: a regular
+    /// file's are written under its write lock, a [`PIECE`] at a time, as
+    /// Linux's `write_iter` copies a `bvec` iterator.
+    fn pinned(file: &Arc<dyn FileHandle>, memory: Memory<'s>) -> Self {
         Self {
-            len: bytes.len(),
-            from: Source::Bytes(bytes),
+            len: memory.total(),
+            from: Source::Pinned(memory),
             lock: file.write_lock(),
         }
     }
@@ -5661,8 +5662,7 @@ impl<'s> Written<'s> {
     /// them. Zeros, and a regular file's bytes under its write lock, go a
     /// [`PIECE`] at a time, the count of the pieces written: a short one
     /// ends the write, and an error after a piece is the count before it,
-    /// as in Linux's `generic_perform_write`. Bytes gathered already go at
-    /// once, under the lock if there is one; any other bytes go at once,
+    /// as in Linux's `generic_perform_write`. Any other bytes go at once,
     /// gathered, as one write.
     fn write(
         &self,
@@ -5679,22 +5679,32 @@ impl<'s> Written<'s> {
         c: &mut Context<'_>,
         mut write: impl FnMut(&mut Context<'_>, usize, &[u8]) -> Result<u64, Errno>,
     ) -> Result<u64, Errno> {
-        let segments = match &self.from {
-            Source::Bytes(bytes) => return write(c, 0, &bytes[..self.len]),
+        let from = match &self.from {
             Source::Guest(segments) if self.lock.is_none() => {
                 let mut bytes = buffer(self.len)?;
                 gather_from(c, segments, 0, &mut bytes)?;
                 return write(c, 0, &bytes);
             }
-            Source::Guest(segments) => Some(*segments),
+            Source::Pinned(memory) if self.lock.is_none() => {
+                let mut bytes = buffer(self.len)?;
+                memory.load(c.mem, 0, &mut bytes);
+                return write(c, 0, &bytes);
+            }
+            Source::Guest(segments) => Some(Memory::Guest(segments)),
+            Source::Pinned(memory) => Some(*memory),
             Source::Zeros => None,
         };
         write_in_pieces(
             c,
             None,
             self.len,
-            |c, done, piece| match segments {
-                Some(segments) => gather_from(c, segments, done, piece),
+            |c, done, piece| match from {
+                Some(Memory::Guest(segments)) => gather_from(c, segments, done, piece),
+                // Pinned pages always load.
+                Some(memory) => {
+                    memory.load(c.mem, done, piece);
+                    Ok(())
+                }
                 None => Ok(()),
             },
             write,
@@ -6187,11 +6197,7 @@ fn aio_write(
             let at = aio_positioned(file).then_some(offset);
             written_from(c, file, segments, memory.total(), at, flags)?
         }
-        Memory::Pinned { .. } => {
-            let mut bytes = Vec::new();
-            memory.gather(c, &mut bytes)?;
-            Written::bytes(file, bytes)
-        }
+        Memory::Pinned { .. } => Written::pinned(file, memory),
     };
     if bytes.is_empty() {
         return Ok(0);
@@ -6616,9 +6622,8 @@ fn pipe_write(
     if total == 0 {
         return Some(Ok(0));
     }
-    let mem = c.mem;
-    let written = write_total(c, file, total, nosignal, dontwait, |done| {
-        pipe.write_from(mem, memory, done, total)
+    let written = write_total(c, file, total, nosignal, dontwait, |c, done| {
+        pipe.write_from(c.mem, memory, done, total)
     });
     if written.is_ok() {
         crate::permissions::remove_set_ids(&c.process.credentials, &**file);
@@ -9204,19 +9209,19 @@ pub(crate) fn write_with(
     dontwait: bool,
     mut write: impl FnMut(&[u8]) -> Result<usize, Errno>,
 ) -> Result<u64, Errno> {
-    write_total(c, file, bytes.len(), nosignal, dontwait, |done| {
+    write_total(c, file, bytes.len(), nosignal, dontwait, |_, done| {
         write(&bytes[done..])
     })
 }
 /// [`write_with`] of `total` bytes, whose `write` is told how many are
-/// written so far.
-fn write_total(
+/// written so far, and may read the guest's memory for the rest.
+pub(crate) fn write_total(
     c: &mut Context<'_>,
     file: &Arc<dyn FileHandle>,
     total: usize,
     nosignal: bool,
     dontwait: bool,
-    mut write: impl FnMut(usize) -> Result<usize, Errno>,
+    mut write: impl FnMut(&mut Context<'_>, usize) -> Result<usize, Errno>,
 ) -> Result<u64, Errno> {
     // A socket or pipe write goes on until all is written, as Linux's
     // `unix_stream_sendmsg` and `pipe_write` do.
@@ -9229,7 +9234,7 @@ fn write_total(
     loop {
         let ticket = c.files.readiness.token.value();
         let nonblocking = dontwait || file.flags() & crate::events::NONBLOCK != 0;
-        let result = write(done);
+        let result = write(c, done);
         // A pipe write that finds the pipe full signals its reader before it
         // waits, as Linux's `pipe_write`, or as it ends; after a part, which
         // signalled itself, a wait it ends is that part's.

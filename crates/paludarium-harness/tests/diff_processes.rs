@@ -700,6 +700,7 @@ mod linux {
         copy_out_socket_send => ("copy-out-socket-send", "copy-out"),
         // Its AF_INET rows take a network namespace of their own.
         copy_out_socketpair => ("copy-out-socketpair", "copy-out", root),
+        copy_out_stream_parts => ("copy-out-stream-parts", "copy-out"),
         copy_out_structs => ("copy-out-structs", "copy-out"),
         copy_out_sys => ("copy-out-sys", "copy-out"),
         copy_out_taken => ("copy-out-taken", "copy-out"),

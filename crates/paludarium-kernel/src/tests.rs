@@ -13735,6 +13735,54 @@ mod io_uring {
         assert!(one(&mut f, &r, &fs(28, held, how, empty, 24, 0)) > 2);
     }
 
+    /// `IORING_OP_OPENAT` and `_OPENAT2` with `O_TMPFILE` check the flags
+    /// as `open` does and make a regular file with no name, which
+    /// `IORING_OP_LINKAT` names through `AT_EMPTY_PATH` unless it was made
+    /// with `O_EXCL`.
+    #[test]
+    fn an_open_with_o_tmpfile_makes_a_file_with_no_name() {
+        const TMPFILE: u32 = 0o20200000;
+        const EMPTY_PATH: u32 = 0x1000;
+        let mut f = fixture();
+        let r = ring(&mut f);
+        let top = named(&f, DATA, b"/");
+        let empty = named(&f, DATA + 0x10, b"");
+        let to = named(&f, DATA + 0x20, b"/named");
+        let excl_to = named(&f, DATA + 0x40, b"/excl");
+        let how = DATA + 0x100;
+        let links = |f: &mut Fixture, fd: i32| {
+            assert_eq!(f.ret(5, &[fd as u64, DATA + 0x400]), 0);
+            f.mem.read_u64(GuestAddr(DATA + 0x400 + 16)).unwrap()
+        };
+        for flags in [TMPFILE, TMPFILE | 2 | 0o100, 0o20000000 | 2] {
+            assert_eq!(one(&mut f, &r, &fs(18, CWD, 0, top, 0o600, flags)), -22);
+            let open_how = [u64::from(flags), 0o600, 0];
+            for (i, word) in open_how.iter().enumerate() {
+                f.mem
+                    .write_u64(GuestAddr(how + 8 * i as u64), *word)
+                    .unwrap();
+            }
+            assert_eq!(one(&mut f, &r, &fs(28, CWD, how, top, 24, 0)), -22);
+        }
+        let fd = one(&mut f, &r, &fs(18, CWD, 0, top, 0o600, TMPFILE | 2));
+        assert!(fd > 2, "{fd}");
+        assert_eq!(links(&mut f, fd), 0);
+        f.mem
+            .write_u64(GuestAddr(how), u64::from(TMPFILE | 2))
+            .unwrap();
+        let two = one(&mut f, &r, &fs(28, CWD, how, top, 24, 0));
+        assert!(two > 2, "{two}");
+        assert_eq!(links(&mut f, two), 0);
+        // `IORING_OP_LINKAT`: the new name in `addr2`, its directory in
+        // `len`.
+        let link = |old: i32, to: u64| fs(39, old, to, empty, CWD as u32, EMPTY_PATH);
+        assert_eq!(one(&mut f, &r, &link(fd, to)), 0);
+        assert_eq!(links(&mut f, fd), 1);
+        assert_eq!(one(&mut f, &r, &link(two, to)), -17);
+        let excl = one(&mut f, &r, &fs(18, CWD, 0, top, 0o600, TMPFILE | 2 | 0o200));
+        assert_eq!(one(&mut f, &r, &link(excl, excl_to)), -2);
+    }
+
     #[test]
     fn an_open_goes_in_a_registered_slot_and_reads_its_name_first() {
         let mut f = fixture();

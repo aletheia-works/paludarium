@@ -521,7 +521,10 @@ kernel.
   Linux host makes the file with its own `O_TMPFILE` (`EOPNOTSUPP` where its
   file system makes none, as on Linux) and names it with its own `linkat`;
   a macOS host gives it a hidden name in that directory, which no guest
-  sees, until its last close.
+  sees, until its last close. `io_uring`'s `IORING_OP_OPENAT` and
+  `_OPENAT2` make it in the same way, with the same errors. A worker opens
+  it with the submitter's credentials, so `linkat` with `AT_EMPTY_PATH`
+  takes it as the submitter's own, and `IORING_OP_LINKAT` names it too.
 
 - `O_EMPTYPATH` has `open`, `openat`, `openat2` and `io_uring`'s opens take
   an empty path for the file the directory descriptor holds itself, any

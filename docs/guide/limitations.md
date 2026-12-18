@@ -287,8 +287,13 @@ still follow 7.0 and are moving to master
   order Linux registers them, and none of its others (raw, ping, packet,
   those of modules). Their `size` and `maxhdr` are those of Linux
   v7.0 for x86-64 as built for the CI runners (Ubuntu's 7.0.0-1020-azure
-  and 7.0.0-1018-aws give the same), whatever the host's kernel; TCP's and
-  UDP's `memory` is 0, as no socket here takes memory of its protocol's,
+  and 7.0.0-1018-aws give the same), read there, whatever the host's
+  kernel. Linux master's sizes differ, as `struct sock`, which each of
+  these sockets holds, and `tcp_sock`, `udp_sock` and `unix_sock` have
+  changed since 7.0; by how much depends on how it is built, and the
+  differential tests do not
+  compare sizes, which depend on the build. TCP's and UDP's `memory` is 0,
+  as no socket here takes memory of its protocol's,
   and TCP is never under memory pressure; every `module` is `kernel`, as on
   those runners, where MCTP is built in. On
   Linux, an AF_UNIX socket of a pair stays in use, in `sockstat`'s `used`

@@ -42,6 +42,10 @@
 #define RTM_NEWLINK 16
 #define RTM_GETLINK 18
 #define RTM_NEWADDR 20
+#define RTM_NEWNEIGH 28
+#define NDA_DST 1
+#define NDA_LLADDR 2
+#define NUD_PERMANENT 0x80
 #define IFLA_IFNAME 3
 #define IFLA_STATS 7
 #define IFLA_LINKINFO 18
@@ -375,7 +379,79 @@ static int listener(int family, const char *ip, int port) {
     return fd;
 }
 
+/* net-dev-syn-lost: a SYN that leaves and is lost. In A, va has a
+   permanent neighbour 10.0.0.9 whose link address is not vb's, so a
+   connection to it sends its SYN out without ARP, and vb takes the frame
+   in and drops it, as it is not to its address. Nothing answers: the SYN
+   is sent again at 1, 2 and 3 s (tcp_syn_linear_timeouts), and each
+   counts as it leaves va and comes in on vb, and in A's RetransSegs. The
+   counters are read at 3.5 s, before the fourth try. */
+static void syn_lost(void) {
+    printf("unshare=%ld\n", result(unshare(CLONE_NEWNET)));
+    int ns_a = open("/proc/self/ns/net", O_RDONLY);
+    int ctl = route_socket();
+    write_file("/proc/sys/net/ipv6/conf/all/disable_ipv6", "1");
+    write_file("/proc/sys/net/ipv6/conf/default/disable_ipv6", "1");
+    up(ctl, 1, "lo up");
+    printf("unshare=%ld\n", result(unshare(CLONE_NEWNET)));
+    int ns_b = open("/proc/self/ns/net", O_RDONLY);
+    int far = route_socket();
+    write_file("/proc/sys/net/ipv6/conf/all/disable_ipv6", "1");
+    write_file("/proc/sys/net/ipv6/conf/default/disable_ipv6", "1");
+    up(far, 1, "B's lo up");
+    printf("setns=%ld\n", result(setns(ns_a, CLONE_NEWNET)));
+    struct body m = {0};
+    const unsigned a[4] = {0, VA, 0, 0}, b[4] = {0, VB, 0, 0};
+    raw(&m, a, 16);
+    put(&m, IFLA_IFNAME, "va", 3);
+    size_t link = begin(&m, IFLA_LINKINFO);
+    put(&m, IFLA_INFO_KIND, "veth", 5);
+    size_t data = begin(&m, IFLA_INFO_DATA), peer = begin(&m, VETH_INFO_PEER);
+    raw(&m, b, 16);
+    put(&m, IFLA_IFNAME, "vb", 3);
+    put(&m, IFLA_NET_NS_FD, &ns_b, 4);
+    end(&m, peer);
+    end(&m, data);
+    end(&m, link);
+    request(ctl, RTM_NEWLINK, &m, "make va, and vb in B");
+    address(ctl, VA, "10.0.0.1", "va's 10.0.0.1/24");
+    address(far, VB, "10.0.0.2", "vb's 10.0.0.2/24");
+    up(ctl, VA, "va up");
+    up(far, VB, "vb up");
+    int va_running = running(ctl, VA);
+    int vb_running = running(far, VB);
+    printf("running: %d %d\n", va_running, vb_running);
+    struct body n = {0};
+    const unsigned char nd[12] = {AF_INET, 0, 0, 0, VA & 0xff, VA >> 8, 0, 0, NUD_PERMANENT, 0, 0, 0};
+    const unsigned char nobody[6] = {0x02, 0, 0, 0, 0, 0x09};
+    unsigned char at[4];
+    inet_pton(AF_INET, "10.0.0.9", at);
+    raw(&n, nd, 12);
+    put(&n, NDA_DST, at, 4);
+    put(&n, NDA_LLADDR, nobody, 6);
+    request(ctl, RTM_NEWNEIGH, &n, "10.0.0.9 at 02:00:00:00:00:09 on va");
+    counters(ctl, "A before");
+    int fd = socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK, 0);
+    struct sockaddr_in to = {.sin_family = AF_INET, .sin_port = htons(7000)};
+    inet_pton(AF_INET, "10.0.0.9", &to.sin_addr);
+    printf("connect=%ld\n", result(connect(fd, (void *)&to, sizeof to)));
+    struct pollfd ready = {.fd = fd, .events = POLLOUT};
+    printf("poll=%d\n", poll(&ready, 1, 3500));
+    int error = -1;
+    socklen_t len = sizeof error;
+    getsockopt(fd, SOL_SOCKET, SO_ERROR, &error, &len);
+    printf("error=%d\n", error);
+    counters(ctl, "A at 3.5 s");
+    printf("setns=%ld\n", result(setns(ns_b, CLONE_NEWNET)));
+    counters(far, "B at 3.5 s");
+    close(fd);
+}
 int main(int argc, char **argv) {
+    if (argc >= 2 && !strcmp(argv[1], "net-dev-syn-lost")) {
+        setvbuf(stdout, NULL, _IOLBF, 0);
+        syn_lost();
+        return 0;
+    }
     if (argc < 2 || strcmp(argv[1], "net-dev-tcp")) return 99;
     setvbuf(stdout, NULL, _IOLBF, 0);
     printf("unshare=%ld\n", result(unshare(CLONE_NEWNET)));

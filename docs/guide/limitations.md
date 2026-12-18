@@ -259,8 +259,13 @@ still follow 7.0 and are moving to master
   `IFLA_STATS64` and `IFLA_STATS` count UDP datagrams, ICMP's port
   unreachable, ARP, neighbour discovery's solicitations and their answers,
   and TCP's segments alone (see [features](./features)).
-  A SYN that a listener's full queue drops, or that nothing answers, is
-  not counted, nor are its retries; a connection's own retransmissions,
+  A SYN that a listener's full queue drops is not counted, nor are its
+  retries, nor the answer of the namespace a SYN comes to where that
+  answer goes nowhere. A SYN that leaves through a veth end and is lost
+  (to a neighbour whose link address is not the peer's, say) counts with
+  each of its retries, as it goes out and comes in on the peer, as on
+  Linux; one waiting for a neighbour that nobody answers does not, as
+  Linux holds it in the neighbour's queue. A connection's own retransmissions,
   the SYN-ACK's sent again among them, are, as is its handshake once
   the listener has answered, whether or not the request is dropped
   later. Nor are the MLD reports, router solicitations and duplicate
@@ -306,9 +311,12 @@ still follow 7.0 and are moving to master
   memory. TCP's segments are those of the guest's own connections, on
   the loopback and between network namespaces: a connection to the outside
   counts in `ActiveOpens` and `CurrEstab` alone, as its segments are the
-  host's, and neither its failure nor its reset counts. Of a SYN that
-  nothing answers through a veth device, only the first counts, not those
-  sent again, nor that it came. Of ICMPv6, neither what Linux sends again on
+  host's, and neither its failure nor its reset counts. A SYN that leaves
+  through a veth device and is lost counts in `RetransSegs` each time it
+  is sent again, as on Linux, and one waiting for a neighbour that nobody
+  answers does not, as Linux sends nothing again while the first is in
+  the neighbour's queue (`skb_still_in_host_queue`); that such a SYN came
+  to another namespace does not count there. Of ICMPv6, neither what Linux sends again on
   its timers counts (solicitations, router solicitations, MLD reports), nor
   duplicate address detection, nor the probes of a neighbour whose entry
   ages, as none is sent here. A connection that nobody answers ARP or

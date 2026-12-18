@@ -3211,6 +3211,89 @@ fn an_ipv6_syn_sent_again_by_another_hop_may_wait_for_room() {
     );
     assert!(last.contains(&(0, true)), "{last:?}");
 }
+/// A SYN that leaves and is lost is sent again at 1, 2 and 3 seconds, as
+/// Linux's (`tcp_retransmit_skb`): each counts in A's `RetransSegs`, and as
+/// a frame out of va and into vb, which drops it, as it is to a link
+/// address not its own. One that waits for a neighbour nobody answers is
+/// not sent again while the first waits in the neighbour's queue
+/// (`skb_still_in_host_queue`): only ARP's requests go.
+#[test]
+fn a_lost_syn_is_sent_again_but_one_waiting_for_its_neighbour_is_not() {
+    const SECOND: u64 = 1_000_000_000;
+    const RETRANS_SEGS: usize = 7;
+    let mut f = Fixture::new();
+    let (ns_a, ns_b) = pair_of_namespaces(&mut f);
+    let at = |f: &mut Fixture, millis: u64| {
+        let now = 10 * SECOND + millis * (SECOND / 1000);
+        f.host.now.store(now, Ordering::SeqCst);
+        let deadlines = Arc::clone(&f.kernel.files.readiness.deadlines);
+        deadlines.run(|| Some(now));
+    };
+    // A device's received bytes and packets, and its sent ones.
+    let device = |f: &mut Fixture, ns: u64, name: &str| {
+        enter(f, ns);
+        let text = read_file(f, b"/proc/net/dev\0");
+        let line = text
+            .lines()
+            .find(|line| line.trim_start().starts_with(&format!("{name}:")))
+            .unwrap();
+        let fields: Vec<u64> = line
+            .split_once(':')
+            .unwrap()
+            .1
+            .split_whitespace()
+            .map(|field| field.parse().unwrap())
+            .collect();
+        [fields[0], fields[1], fields[8], fields[9]]
+    };
+    let retrans = |f: &mut Fixture| {
+        enter(f, ns_a);
+        tcp_counts(f)[RETRANS_SEGS]
+    };
+    let connect = |f: &mut Fixture, last: u8| {
+        enter(f, ns_a);
+        let fd = f.ret(41, [2, 1 | 0x800, 0, 0, 0, 0]);
+        inet_address(f, DATA + 0x100, [10, 0, 0, last], 7000);
+        let r = f.ret(42, [fd, DATA + 0x100, 16, 0, 0, 0]);
+        assert_eq!(r, Errno(115).to_syscall_return());
+        fd
+    };
+    // va's neighbour 10.0.0.9 is at 02:00:00:00:00:09, which is not vb.
+    enter(&mut f, ns_a);
+    let route = f.ret(41, [16, 3, 0, 0, 0, 0]);
+    let mut neighbour = vec![2, 0, 0, 0];
+    neighbour.extend(1000i32.to_le_bytes());
+    neighbour.extend([0x80, 0, 0, 0]);
+    neighbour.extend([8, 0, 1, 0, 10, 0, 0, 9]);
+    neighbour.extend([10, 0, 2, 0, 2, 0, 0, 0, 0, 9, 0, 0]);
+    let len = netlink_request(&f, DATA, 28, 0x405, 1, &neighbour);
+    assert_eq!(f.ret(44, [route, DATA, len, 0, 0, 0]), len);
+    assert_eq!(netlink_replies(&mut f, route)[0].4[..4], [0; 4]);
+    at(&mut f, 0);
+    let (va, vb, before) = (
+        device(&mut f, ns_a, "va"),
+        device(&mut f, ns_b, "vb"),
+        retrans(&mut f),
+    );
+    let lost = connect(&mut f, 9);
+    at(&mut f, 3_500);
+    // The SYN and three tries, of 74 bytes each.
+    assert_eq!(retrans(&mut f), before + 3);
+    let sent = device(&mut f, ns_a, "va");
+    assert_eq!([sent[2] - va[2], sent[3] - va[3]], [4 * 74, 4]);
+    let came = device(&mut f, ns_b, "vb");
+    assert_eq!([came[0] - vb[0], came[1] - vb[1]], [4 * 74, 4]);
+    abort(&mut f, lost);
+    // 10.0.0.8 has no neighbour: ARP asks for it, and the SYN waits.
+    let (va, before) = (device(&mut f, ns_a, "va"), retrans(&mut f));
+    let waiting = connect(&mut f, 8);
+    at(&mut f, 7_000);
+    assert_eq!(retrans(&mut f), before);
+    let sent = device(&mut f, ns_a, "va");
+    let (bytes, packets) = (sent[2] - va[2], sent[3] - va[3]);
+    assert!(packets > 0 && bytes == packets * 42, "{bytes} {packets}");
+    abort(&mut f, waiting);
+}
 #[test]
 fn each_namespace_counts_its_own_side_of_a_tcp_connection() {
     let mut f = Fixture::new();

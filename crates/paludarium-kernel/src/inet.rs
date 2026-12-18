@@ -98,6 +98,14 @@ struct Fail {
     start: u64,
     at: u64,
     error: Errno,
+    /// How many of [`SYN_RETRIES`] it has made.
+    tries: usize,
+    /// For a SYN that leaves and is lost, the veth end it goes out through
+    /// and its frame's length: each try sends it again
+    /// (`tcp_retransmit_skb`). One waiting for its neighbour has none, as
+    /// Linux sends no SYN again while the first is in the neighbour's
+    /// queue (`skb_still_in_host_queue`).
+    sends: Option<(i32, usize)>,
     /// For IPv6, what its SYN sent again takes to look its route up anew
     /// ([`InetSocket::repath`]).
     repath: Option<Repath>,
@@ -117,14 +125,14 @@ struct Repath {
     bound: Option<SocketAddr>,
     /// The hop its last SYN went to: the veth end, and the neighbour.
     hop: (i32, Ipv6Addr),
-    /// How many of [`SYN_RETRIES`] it has made.
-    tries: usize,
 }
 impl Fail {
     /// When its SYN is next sent again, if that comes before it fails.
     fn next_try(&self) -> Option<u64> {
-        let repath = self.repath.as_ref()?;
-        let seconds = SYN_RETRIES.get(repath.tries)?;
+        if self.repath.is_none() && self.sends.is_none() {
+            return None;
+        }
+        let seconds = SYN_RETRIES.get(self.tries)?;
         let at = self.start.saturating_add(seconds * 1_000_000_000);
         (at < self.at).then_some(at)
     }
@@ -5997,14 +6005,20 @@ impl InetSocket {
                 continue;
             };
             // Its SYNs sent again before it fails, each of which may find
-            // another hop that answers.
+            // another hop that answers; one that does not goes where the
+            // last went, and is lost there too.
             let mut answered = false;
             while let Some(client) = &client
                 && fail.next_try().is_some_and(|at| at <= now)
             {
+                fail.tries += 1;
                 if client.repath(&mut fail, &stream) {
                     answered = true;
                     break;
+                }
+                if let Some((index, frame)) = fail.sends {
+                    self.network.mib.tcp(Tcp::RetransSegs, 1);
+                    self.network.send_out(index, &[frame]);
                 }
             }
             if answered {
@@ -6833,10 +6847,19 @@ impl InetSocket {
                 }
                 return Ok(joined);
             }
-            Reach::OneWay(_) | Reach::Dropped => (SYN_TIMEOUT, ETIMEDOUT),
-            Reach::Unanswered(_) if self.network.is_up() => (ARP_TIMEOUT, EHOSTUNREACH),
-            Reach::Unanswered(_) => (SYN_TIMEOUT, ETIMEDOUT),
+            Reach::OneWay(_) | Reach::Dropped => (SYN_TIMEOUT, ETIMEDOUT, true),
+            Reach::Unanswered(_) if self.network.is_up() => (ARP_TIMEOUT, EHOSTUNREACH, false),
+            Reach::Unanswered(_) => (SYN_TIMEOUT, ETIMEDOUT, false),
         };
+        // A SYN that leaves through a veth end goes out, and is lost
+        // there or past its peer; one waiting for its neighbour does not.
+        let sends = (failing.2 && index != crate::netdev::LOOPBACK_INDEX).then(|| {
+            let ip = if plain(to.ip()).is_ipv4() { 20 } else { 40 };
+            (index, frames::ETHERNET + ip + frames::SYN)
+        });
+        if let Some((index, frame)) = sends {
+            self.network.send_out(index, &[frame]);
+        }
         let stream = Stream::new(to);
         stream.set_waker(stream_waker(&self.signals, &self.hub, &stream));
         stream.set_clock(realtime(&self.host));
@@ -6857,6 +6880,8 @@ impl InetSocket {
                     start: now,
                     at,
                     error: failing.1,
+                    tries: 0,
+                    sends,
                     repath: match to.ip() {
                         IpAddr::V6(ip) => {
                             let hop = self.network.next_hop6(index, ip, &flow, Some(now));
@@ -6865,7 +6890,6 @@ impl InetSocket {
                                 from,
                                 bound,
                                 hop: (index, hop),
-                                tries: 0,
                             })
                         }
                         IpAddr::V4(_) => None,
@@ -7083,10 +7107,10 @@ impl InetSocket {
     /// ([`Self::join`]): a listener's opens the connection, or queues it, a
     /// reset refuses it. Whether it no longer waits for `fail`.
     fn repath(&self, fail: &mut Fail, stream: &Arc<Stream>) -> bool {
+        let tries = fail.tries;
         let Some(repath) = fail.repath.as_mut() else {
             return false;
         };
-        repath.tries += 1;
         let (to, from) = (repath.to, repath.from);
         let options = *self.options();
         let mut s = self.lock();
@@ -7131,7 +7155,7 @@ impl InetSocket {
             ..crate::multipath::Flow::socket(FLOW_TCP, to.port(), from.port())
         };
         there.reply(&answer, from.ip(), to.ip(), keys, self.now());
-        let retrying = Some((stream, fail.start, repath.tries));
+        let retrying = Some((stream, fail.start, tries));
         let bound = repath.bound;
         if self
             .join(

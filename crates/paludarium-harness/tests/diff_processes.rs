@@ -911,6 +911,8 @@ mod linux {
         // Makes network namespaces, and its checks depend on CAP_SYS_ADMIN.
         net_dev_ndisc => ("net-dev-ndisc", "net-dev-ndisc", root),
         // Makes network namespaces, and its checks depend on CAP_SYS_ADMIN.
+        net_dev_syn_lost => ("net-dev-syn-lost", "net-dev-tcp", root),
+        // Makes network namespaces, and its checks depend on CAP_SYS_ADMIN.
         net_dev_tcp => ("net-dev-tcp", "net-dev-tcp", root),
         // Makes network namespaces, and its checks depend on CAP_SYS_ADMIN.
         netlink_link_netns => ("netlink-link-netns", "netlink-options", root),

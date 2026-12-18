@@ -556,6 +556,10 @@ pub(crate) enum Kernel {
     Shmmax,
     Shmmni,
     UnprivilegedBpfDisabled,
+    /// `kernel.max_lock_depth` (`kernel/locking/rtmutex_api.c`), the
+    /// machine's `int`, which the futexes keep
+    /// ([`crate::futex::Futexes::max_lock_depth`]).
+    MaxLockDepth,
     /// `/proc/sys/fs/leases-enable` and `/proc/sys/fs/lease-break-time`,
     /// the machine's as these are, which Linux's `fs/locks.c` registers
     /// under `fs`.
@@ -618,12 +622,13 @@ pub(crate) enum Kernel {
 
 /// The `/proc/sys/kernel` files by name, in the order Linux lists them (by
 /// name).
-const KERNEL: [(&[u8], Entry); 27] = [
+const KERNEL: [(&[u8], Entry); 28] = [
     (b"arch", Entry::Uts(Uts::Arch)),
     (b"auto_msgmni", Entry::Kernel(Kernel::AutoMsgmni)),
     (b"cap_last_cap", Entry::Constant(Constant::CapLastCap)),
     (b"domainname", Entry::Uts(Uts::Domainname)),
     (b"hostname", Entry::Uts(Uts::Hostname)),
+    (b"max_lock_depth", Entry::Kernel(Kernel::MaxLockDepth)),
     (b"msg_next_id", Entry::Kernel(Kernel::MsgNextId)),
     (b"msgmax", Entry::Kernel(Kernel::Msgmax)),
     (b"msgmnb", Entry::Kernel(Kernel::Msgmnb)),
@@ -768,6 +773,7 @@ impl Kernel {
         !matches!(
             self,
             Self::PerfCpuTimeMaxPercent
+                | Self::MaxLockDepth
                 | Self::PerfEventMaxSampleRate
                 | Self::PerfEventMlockKb
                 | Self::PerfEventParanoid
@@ -1079,6 +1085,9 @@ impl Machine {
             Kernel::LeasesEnable => self.leases_enable(),
             Kernel::LeaseBreakTime => self.lease_break_time(),
             Kernel::DirNotifyEnable => self.dir_notify_enable.load(Ordering::SeqCst),
+            Kernel::MaxLockDepth => crate::futex::Futexes::machine()
+                .max_lock_depth
+                .load(Ordering::SeqCst),
             _ => self.unprivileged_bpf_disabled(),
         })
     }
@@ -1088,7 +1097,9 @@ impl Machine {
     /// `unprivileged_bpf_disabled`, `CAP_SYS_RAWIO` for `mmap_min_addr`.
     fn write(&self, file: Kernel, buf: &[u8]) -> Result<usize, Errno> {
         // These take any `int` (`proc_dointvec`).
+        let max_lock_depth = crate::futex::Futexes::machine().max_lock_depth;
         if let Some(sysctl) = match file {
+            Kernel::MaxLockDepth => Some(&*max_lock_depth),
             Kernel::PerfEventMlockKb => Some(&self.perf_event_mlock_kb),
             Kernel::PerfEventParanoid => Some(&self.perf_event_paranoid),
             Kernel::LeasesEnable => Some(&self.leases_enable),
@@ -1839,6 +1850,7 @@ fn kernel_line(ipc: &Namespace, file: Kernel) -> Vec<u8> {
         Kernel::MsgNextId => line(ipc.msg.with_ids(|ids| ids.next_id())),
         // The machine's ([`Machine`]), which are not the namespace's.
         Kernel::PerfCpuTimeMaxPercent
+        | Kernel::MaxLockDepth
         | Kernel::PerfEventMaxSampleRate
         | Kernel::PerfEventMlockKb
         | Kernel::PerfEventParanoid
@@ -1934,6 +1946,7 @@ fn kernel_write(ipc: &Namespace, file: Kernel, buf: &[u8]) -> Result<usize, Errn
             }
         }),
         Kernel::PerfCpuTimeMaxPercent
+        | Kernel::MaxLockDepth
         | Kernel::PerfEventMaxSampleRate
         | Kernel::PerfEventMlockKb
         | Kernel::PerfEventParanoid
@@ -3558,7 +3571,7 @@ mod tests {
             lookup(b"/proc/sys/vm/max_map_count", None),
             Some(Entry::Kernel(Kernel::MaxMapCount))
         );
-        assert_eq!(entries_of(Directory::Kernel, None).len(), 33);
+        assert_eq!(entries_of(Directory::Kernel, None).len(), 34);
         assert_eq!(
             lookup(b"/proc/sys/kernel/keys", None),
             Some(Entry::Directory(Directory::Keys))

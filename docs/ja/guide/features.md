@@ -215,6 +215,13 @@ master の動作を確かめており、本物のカーネルとは比べてい�
   指していても 1 バイトも読まずにすべてを受け取り、`/dev/full` はすべてを拒みます（`ENOSPC`）。
   ただし `/dev/full` には `write_iter` がないので、aio の書き込みは `EINVAL` になります。
 
+- tmpfs、`/dev/shm`、ホストのディレクトリ、memfd の通常のファイルとディレクトリの `read`、`write`、
+  `readv`、`writev`、`lseek`、`getdents`、`getdents64` と、
+  位置を使う `preadv2` と `pwritev2` は、Linux の `fdget_pos` が `f_pos_lock` を取るのと同じく、
+  呼び出しのあいだオープンファイル記述の位置のロックを握ります。同じ記述を使う 2 つのスレッドは
+  互いを待つので、何回かに分けて書く書き込みの途中の位置はどちらにも見えず、読み込みと書き込みは
+  それぞれ自分の範囲を取ります。
+
 - 拡張属性はメモリ上のファイルとともに保持し、ハードリンクや名前の変更のあとも、
   最後の名前がなくなったあとも残ります。Linux と同じく、`user.*` は通常のファイル、
   ディレクトリ、ソケット用で（ほかでは読むと `ENODATA`、書くと `EPERM`）、ソケットと
@@ -513,7 +520,8 @@ master の動作を確かめており、本物のカーネルとは比べてい�
   ID が指すスレッドを待ちます。呼び出し元自身の ID は `EDEADLK`、生きているスレッドのない ID は
   `ESRCH` です。待てば、持ち主がそれぞれ次の持ち主のロックを待つ輪ができるときも、Linux の
   チェーンの走査と同じく `EDEADLK` です。このとき `FUTEX_WAITERS` は立ったままです。待っている
-  持ち主を 1024（Linux の `max_lock_depth`）より多くたどるときも `EDEADLK` です。
+  持ち主を `kernel.max_lock_depth`（最初は 1024）より多くたどるときも `EDEADLK` です。0 以下なら、
+  待っている持ち主の後ろではいつも `EDEADLK` です。
   持ち主がほかのアドレス空間にいるときは、Linux master と同じく private のワードなら
   `EPERM` です。shared のワードなら待ちます。ほかのスレッドがもう待っているときに、ワードが
   その待っている持ち主を指していなければ `EINVAL` です。ただし、ID のない
@@ -522,12 +530,19 @@ master の動作を確かめており、本物のカーネルとは比べてい�
   `TRYLOCK_PI` は待ちません（`EAGAIN`）。その持ち主の `TRYLOCK_PI` は、持ち主の ID を
   `FUTEX_WAITERS` と `FUTEX_OWNER_DIED` とともにワードへ戻します。
   呼び出し元の ID のないワードの `UNLOCK_PI` は `EPERM` です。`UNLOCK_PI` はロックを最初の
-  待ち手に渡します。リアルタイムの優先度が高い順、同じなら来た順です。その待ち手の ID と
+  待ち手に渡します。リアルタイムの優先度が高い順、同じなら来た順です。優先度が変わった待ち手は、
+  新しい優先度で並んでいる待ち手の後ろへ回ります。その待ち手の ID と
   `FUTEX_WAITERS` がワードに入り、その待ち手は持ち主として戻ります。待ち手がいなければ、
   ワードは 0 になります。ほかのスレッドが待っているロックを持ったまま終わるか `execve` を
   呼んだスレッドは、robust list を走査した後で、それぞれのロックを最初の待ち手に渡します。
   その待ち手は自分の ID・`FUTEX_WAITERS`・`FUTEX_OWNER_DIED` をワードに入れ、持ち主として
-  戻ります。`LOCK_PI` は `CLOCK_REALTIME` の絶対時刻まで待ちます。`LOCK_PI2` は
+  戻ります。ほかのスレッドが待つ間、持ち主の優先度は、Linux の `rt_mutex_setprio` と同じく、
+  最初の待ち手のほうが高ければその優先度まで上がります。その待ち手の優先度も、それを待つ
+  スレッドによって上がっていればその値です。`/proc/<pid>/stat` はそれを示します（`priority`）。
+  `sched_setattr` と `sched_setscheduler` は上がった優先度を残し、そのタスク自身が待っていれば
+  その待ちを並べ直します。リアルタイムでもデッドラインでもないタスクへの `setpriority` は、
+  Linux の `set_user_nice` と同じく、リアルタイムでない優先度への引き上げを、貸される優先度が
+  変わるまで取り消します。`LOCK_PI` は `CLOCK_REALTIME` の絶対時刻まで待ちます。`LOCK_PI2` は
   呼び出し元の時間名前空間の `CLOCK_MONOTONIC`、`FUTEX_CLOCK_REALTIME` 付きならその時計の
   絶対時刻まで待ちます。どちらも、その時刻を過ぎると `ETIMEDOUT` です。シグナルは、Linux の
   `ERESTARTNOINTR` と同じく、ハンドラーの後でも呼び出しをもう一度行わせます。ロックの待ち手に
@@ -4750,7 +4765,9 @@ master の動作を確かめており、本物のカーネルとは比べてい�
   0 です。マウントしたディレクトリのファイルでは、渡した両方の時刻がホストに残ります。
   パイプとソケットは、Linux の `simple_setattr` と同じく、`futimens` や記述子のリンクを通した
   `utimensat` が与えた更新時刻を保ちます。ソケットの更新時刻は、`sock_alloc` が設定しないので、
-  それまで 0 です。FIFO の記述子はそのファイルの時刻を設定し、FIFO のファイルに設定した時刻は
+  それまで 0 です。パイプの更新時刻は作られた時刻で、読み書きしても変わりません
+  （`anon_pipe_write`）。FIFO にバイトを書くと、その時刻を更新時刻にし、名前がまだ指して
+  いる間はファイルにも設定します（`fifo_pipe_write`）。FIFO の記述子はそのファイルの時刻を設定し、FIFO のファイルに設定した時刻は
   開いている記述子にも見えます。モードと持ち主も同じで、Linux では一つの inode なので、
   記述子への `fchmod` と `fchown` は、名前がまだそのファイルを指している間はファイルにも
   設定します。
@@ -5382,12 +5399,12 @@ master の動作を確かめており、本物のカーネルとは比べてい�
   `proc_dointvec` がベクトルを読むのと同じく、与えた数だけを設定します。不正な値は
   `EINVAL` で、master と同じくどの値も設定しません（7.0 では、その前の値は設定されたままです）。
   `semmni` が 0 から 32768 の間になければ、`semmni` は元に戻り、ほかの 3 つは設定します
-  （`ERANGE`、`proc_ipc_sem_dointvec`）。ほかに、マシンの
+  （`ERANGE`、`proc_ipc_sem_dointvec`）。ほかに、マシンの `max_lock_depth`、
   `perf_cpu_time_max_percent`、`perf_event_max_sample_rate`、`perf_event_mlock_kb`、
   `perf_event_paranoid`、`unprivileged_bpf_disabled` があります。
-  エミュレートするマシン全体に 1 つずつで、最初は Linux の既定値（25、100000、516、2、2）です。
+  エミュレートするマシン全体に 1 つずつで、最初は Linux の既定値（1024、25、100000、516、2、2）です。
   root の持つモード 0644 のファイルで、書くために開けるのは root（どのユーザー名前空間の
-  外でもユーザー ID 0）だけです（`EACCES`）。`perf_event_mlock_kb` と
+  外でもユーザー ID 0）だけです（`EACCES`）。`max_lock_depth`、`perf_event_mlock_kb`、
   `perf_event_paranoid` は任意の `int` を取ります（`proc_dointvec`）。
   `perf_cpu_time_max_percent` は 0 から 100 まで、`perf_event_max_sample_rate` は 1 以上を
   取ります（`EINVAL`）。後者は、Linux の `perf_event_max_sample_rate_handler` と同じく、

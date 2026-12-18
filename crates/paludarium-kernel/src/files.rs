@@ -1508,6 +1508,16 @@ impl Files {
             .cloexec = cloexec;
         Ok(())
     }
+    /// Descriptor `fd`'s open file description, when another task or
+    /// holder can reach it now: this table is shared (`CLONE_FILES`), or
+    /// something else keeps the description (another descriptor, another
+    /// table, a registration). Linux's `file_needs_f_pos_lock` asks the same
+    /// of `f_ref`, as `fdget` takes no reference from an unshared table.
+    pub(crate) fn shared_description(&self, fd: u64) -> Option<Arc<dyn FileHandle>> {
+        let fds = self.fds.lock().unwrap_or_else(PoisonError::into_inner);
+        let file = &fds.get(&(fd as u32))?.file;
+        (Arc::strong_count(&self.fds) > 1 || Arc::strong_count(file) > 1).then(|| Arc::clone(file))
+    }
     /// Descriptor `fd`, from the low 32 bits of the register only, as Linux's
     /// `fget` takes an `unsigned int`: a caller may leave the upper half dirty.
     /// A call on one opened through a proc file system `mount` made takes
@@ -5167,6 +5177,8 @@ pub(crate) fn new_pipe(c: &Context<'_>, flags: u32) -> Result<[Arc<dyn FileHandl
         )
         .map_err(|()| ENFILE)?;
     ends[0].set_owner(Some(creds.fsuid), Some(creds.fsgid))?;
+    // It is made now, as Linux's `get_pipe_inode` stamps it.
+    ends[0].set_times(None, crate::fifo::coarse_now(c.host))?;
     Ok(ends.map(|end| end as Arc<dyn FileHandle>))
 }
 /// The `count` entries of the `struct iovec` array at `at`, as
@@ -7952,6 +7964,23 @@ pub(crate) fn notify_open(c: &Context<'_>, d: &Descriptor, mask: u32) {
 }
 pub(crate) fn run(c: &mut Context<'_>, n: u64, a: [u64; 6]) -> Result<u64, Errno> {
     refuse_path_only(c, n, a)?;
+    // `read`, `write`, their vectored forms at the position, `lseek` and
+    // `getdents` hold the description's position lock throughout, as
+    // Linux's `fdget_pos` takes `f_pos_lock`: another of them on the same
+    // description waits, and never sees the position partway. A
+    // description no one else can reach needs none, as on Linux.
+    let holds_position = match n {
+        0 | 1 | 8 | 19 | 20 | 78 | 217 => true,
+        327 | 328 => a[3] == u64::MAX,
+        _ => false,
+    };
+    let file = holds_position
+        .then(|| c.files.shared_description(a[0]))
+        .flatten();
+    let _position = file
+        .as_deref()
+        .and_then(|file| file.position_lock())
+        .map(|lock| lock.lock().unwrap_or_else(PoisonError::into_inner));
     match n {
         40 => sendfile(c, a),
         275 => splice::splice(c, a),

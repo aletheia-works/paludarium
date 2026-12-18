@@ -6815,6 +6815,23 @@ mod shm {
         assert_eq!(syscall(&mut k, &mut t, &m, 3, [fd, 0, 0, 0, 0, 0]), 0);
     }
 
+    /// `kernel.max_lock_depth` takes any `int` and is what the machine's PI
+    /// futexes follow ([`crate::futex::Futexes::max_lock_depth`]).
+    #[test]
+    fn max_lock_depth_is_the_machine_s_and_takes_any_int() {
+        let (mut k, mut t, m) = setup();
+        let depth = crate::futex::Futexes::machine().max_lock_depth;
+        for (text, value) in [(&b"7"[..], 7), (b"-3", -3), (b"1024", 1024)] {
+            let n = write_kernel(&mut k, &mut t, &m, "max_lock_depth", text);
+            assert_eq!(n, text.len() as u64);
+            assert_eq!(depth.load(std::sync::atomic::Ordering::SeqCst), value);
+            assert_eq!(
+                read_proc(&mut k, &mut t, &m, "/proc/sys/kernel/max_lock_depth"),
+                format!("{value}\n")
+            );
+        }
+    }
+
     /// A write of `text` to `/proc/sys/kernel/<name>`: its result, or the
     /// open's.
     fn write_kernel(
@@ -6860,6 +6877,7 @@ mod shm {
             ("perf_event_mlock_kb", "516\n"),
             ("perf_event_paranoid", "2\n"),
             ("unprivileged_bpf_disabled", "2\n"),
+            ("max_lock_depth", "1024\n"),
         ] {
             assert_eq!(read(&mut k, &mut t, &m, name), value, "{name}");
         }

@@ -2316,11 +2316,16 @@ fn a_childs_exit_signal_never_kills_the_init_of_a_nested_pid_namespace() {
 /// A caller of the priority-inheritance futexes whose PID namespace numbers
 /// each task by its own ID, where tasks 10 to 19 live, 10 to 17 in the
 /// caller's address space.
+/// A caller of real-time priority `rank` (0: none, above 99: deadline).
 fn pi_caller(task: u32, rank: u32) -> crate::futex::PiCaller<'static> {
     crate::futex::PiCaller {
         task,
         number: task,
-        rank,
+        prio: match rank {
+            0 => 120,
+            1..=99 => 99 - rank.cast_signed(),
+            _ => -1,
+        },
         number_of: &|task| task,
         task_of: &|number| (10..20).contains(&number).then_some((number, number < 18)),
     }
@@ -2560,7 +2565,7 @@ fn a_pi_lock_that_would_wait_for_itself_is_edeadlk() {
     let caller = |task| crate::futex::PiCaller {
         task,
         number: task,
-        rank: 0,
+        prio: 120,
         number_of: &|task| task,
         task_of: &|number| (10..6000).contains(&number).then_some((number, true)),
     };
@@ -2613,4 +2618,129 @@ fn a_pi_lock_that_would_wait_for_itself_is_edeadlk() {
     assert!(!edeadlk(lock(owners - 2, 5000)));
     drop(pi_waiter(lock(owners - 2, 100 + owners as u32 - 1)));
     assert!(edeadlk(lock(owners - 1, 5001)));
+}
+
+/// A caller of priority `prio` as Linux numbers them.
+fn pi_prio_caller(task: u32, prio: i32) -> crate::futex::PiCaller<'static> {
+    crate::futex::PiCaller {
+        prio,
+        ..pi_caller(task, 0)
+    }
+}
+
+/// An owner is lent its first waiter's priority, which that waiter's own
+/// waiters raise in turn (Linux's `rt_mutex_setprio` along the chain); a
+/// waiter whose priority changes takes its new place behind those already
+/// there with it (`rt_mutex_adjust_pi`).
+#[test]
+fn a_pi_owner_is_lent_its_first_waiters_priority_along_the_chain() {
+    let futexes = crate::futex::Futexes::default();
+    let mem = memory();
+    let at = |index: u64| DATA + 8 * index;
+    let set = |index, value: u32| {
+        mem.write(GuestAddr(at(index)), &value.to_le_bytes())
+            .unwrap()
+    };
+    let lock = |index, task, prio| {
+        futexes.lock_pi(&mem, at(index), true, &pi_prio_caller(task, prio), false)
+    };
+    set(0, 10);
+    assert_eq!(futexes.lent(10), None);
+    let eleven = pi_waiter(lock(0, 11, 120));
+    assert_eq!(futexes.lent(10), Some(120));
+    let twelve = pi_waiter(lock(0, 12, 94));
+    assert_eq!(futexes.lent(10), Some(94));
+    let thirteen = pi_waiter(lock(0, 13, 94));
+    // 11 becomes real-time 30 (69): first, and lends that.
+    futexes.retune(11, 69, false);
+    assert_eq!(futexes.lent(10), Some(69));
+    // 12 goes to 69 and back to 94: it now waits behind 13.
+    futexes.retune(11, 120, false);
+    futexes.retune(12, 69, false);
+    futexes.retune(12, 94, false);
+    assert_eq!(futexes.lent(10), Some(94));
+    let unlock = |index, task| futexes.unlock_pi(&mem, at(index), true, &pi_caller(task, 0));
+    assert_eq!(unlock(0, 10), Ok(0));
+    assert_eq!(thirteen.state.load(Ordering::SeqCst), 1);
+    assert_eq!(twelve.state.load(Ordering::SeqCst), 0);
+    // Along a chain: 14 holds word 1, which 13, the new owner of word 0,
+    // waits for; 14 is lent what 13 is, through 13.
+    set(1, 14);
+    let waits = pi_waiter(lock(1, 13, 120));
+    assert_eq!(futexes.lent(13), Some(94));
+    assert_eq!(futexes.lent(14), Some(94));
+    // 12 gives up: 13 is lent 11's, and so is 14.
+    futexes.finish(&twelve, 2);
+    assert_eq!(futexes.lent(13), Some(120));
+    assert_eq!(futexes.lent(14), Some(120));
+    // A deadline waiter (-1) comes before every real-time one.
+    let deadline = pi_waiter(lock(0, 15, -1));
+    assert_eq!(futexes.lent(14), Some(-1));
+    for waiter in [&eleven, &waits, &deadline] {
+        futexes.finish(waiter, 2);
+    }
+    assert_eq!(futexes.lent(13), None);
+    assert_eq!(futexes.lent(14), None);
+}
+
+/// A nice change of an owner that is not real-time takes back a raise that
+/// is not real-time either, until what it is lent changes (Linux's
+/// `set_user_nice` and `rt_mutex_adjust_prio`); a real-time raise stays.
+#[test]
+fn a_nice_change_takes_back_a_raise_that_is_not_real_time() {
+    let futexes = crate::futex::Futexes::default();
+    let mem = memory();
+    pi_set(&mem, 10);
+    let lock = |task, prio| futexes.lock_pi(&mem, DATA, true, &pi_prio_caller(task, prio), false);
+    let first = pi_waiter(lock(11, 110));
+    assert_eq!(futexes.lent(10), Some(110));
+    futexes.retune(10, 125, true);
+    assert_eq!(futexes.lent(10), None);
+    // Another waiter behind the first changes nothing; the first going does.
+    let second = pi_waiter(lock(12, 115));
+    assert_eq!(futexes.lent(10), None);
+    futexes.finish(&first, 2);
+    assert_eq!(futexes.lent(10), Some(115));
+    // A real-time raise stays.
+    let real_time = pi_waiter(lock(13, 90));
+    futexes.retune(10, 126, true);
+    assert_eq!(futexes.lent(10), Some(90));
+    // A change that is not a nice change keeps what is lent.
+    futexes.finish(&real_time, 2);
+    futexes.retune(10, 130, false);
+    assert_eq!(futexes.lent(10), Some(115));
+    futexes.finish(&second, 2);
+}
+
+/// `kernel.max_lock_depth` sets how many owners that wait a waiter follows:
+/// 0 or less refuses every wait behind an owner that waits.
+#[test]
+fn max_lock_depth_sets_how_far_a_pi_wait_follows_owners() {
+    let futexes = crate::futex::Futexes::default();
+    let mem = memory();
+    let at = |index: u64| DATA + 8 * index;
+    let set = |index, value: u32| {
+        mem.write(GuestAddr(at(index)), &value.to_le_bytes())
+            .unwrap()
+    };
+    let lock = |index, task| futexes.lock_pi(&mem, at(index), true, &pi_caller(task, 0), false);
+    let edeadlk = |result: Result<crate::futex::PiLocked, Errno>| matches!(result, Err(Errno(35)));
+    set(0, 10);
+    set(1, 11);
+    let ten = pi_waiter(lock(1, 10));
+    for (most, refused) in [(0, true), (-5, true), (1, false)] {
+        futexes.max_lock_depth.store(most, Ordering::SeqCst);
+        match lock(0, 12) {
+            Ok(crate::futex::PiLocked::Wait(waiter)) => {
+                assert!(!refused, "{most}");
+                futexes.finish(&waiter, 2);
+            }
+            result => assert_eq!(edeadlk(result), refused, "{most}"),
+        }
+    }
+    // Behind an owner that does not wait, there is nothing to follow.
+    futexes.max_lock_depth.store(0, Ordering::SeqCst);
+    let behind = pi_waiter(lock(1, 13));
+    futexes.finish(&behind, 2);
+    futexes.finish(&ten, 2);
 }

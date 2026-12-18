@@ -104,8 +104,14 @@ impl SocketXattrs {
 }
 /// What `fchmod`, `fchown` and `futimens` change on the inode of a pipe or
 /// a socket, as Linux's `simple_setattr` keeps them: the mode, whose file
-/// type stays, the owner and group, and the modification time.
-struct Attributes(Mutex<Owned>);
+/// type stays, the owner and group, and the modification time; for a
+/// FIFO's pipe also what stamps that time on each write ([`Stamp`]).
+struct Attributes(Mutex<Owned>, OnceLock<Stamp>);
+/// What a write that puts bytes in a FIFO calls with the time its ends
+/// show, as Linux's `fifo_pipe_write` updates its inode's time: it gives
+/// the time to stamp on the ends, once it stamped the node too, or `None`
+/// when the time is still the one they show.
+pub(crate) type Stamp = Box<dyn Fn(i128) -> Option<i128> + Send + Sync>;
 #[derive(Clone, Copy)]
 struct Owned {
     mode: u32,
@@ -115,12 +121,15 @@ struct Owned {
 }
 impl Attributes {
     fn new(mode: u32) -> Self {
-        Self(Mutex::new(Owned {
-            mode,
-            uid: 0,
-            gid: 0,
-            mtime_ns: 0,
-        }))
+        Self(
+            Mutex::new(Owned {
+                mode,
+                uid: 0,
+                gid: 0,
+                mtime_ns: 0,
+            }),
+            OnceLock::new(),
+        )
     }
     fn lock(&self) -> std::sync::MutexGuard<'_, Owned> {
         self.0.lock().unwrap_or_else(PoisonError::into_inner)
@@ -562,6 +571,10 @@ impl PipeEnd {
     /// FIFO's node `node`, as Linux's inode of a FIFO is the file's.
     pub(crate) fn fifo(node: &FileStat, hub: Arc<ReadinessHub>) -> Result<[Arc<Self>; 2], Errno> {
         Self::make(0, hub, Some(node))
+    }
+    /// Has each write that puts bytes in this FIFO's pipe call `stamp`.
+    pub(crate) fn stamp_writes(&self, stamp: Stamp) {
+        let _ = self.attributes.1.set(stamp);
     }
     fn make(
         flags: u32,
@@ -1059,7 +1072,25 @@ impl PipeEnd {
         if bytes.is_empty() {
             return Err(Errno::EFAULT);
         }
-        self.write_laid(&bytes, PipeLayout::Write { packet })
+        let written = self.write_laid(&bytes, PipeLayout::Write { packet })?;
+        Ok(self.stamped(written))
+    }
+    /// `written`, after a write that put that many bytes in stamps a FIFO's
+    /// time; an anonymous pipe's leaves it (`anon_pipe_write`), and so do
+    /// `splice`, `vmsplice` and `tee` ([`Self::write_buffers`]).
+    fn stamped(&self, written: usize) -> usize {
+        if written != 0
+            && let Some(stamp) = self.attributes.1.get()
+        {
+            // The shown time is read first, so that its guard is gone before
+            // the stamp takes the same lock.
+            let shown = self.attributes.lock().mtime_ns;
+            let Some(time) = stamp(shown) else {
+                return written;
+            };
+            self.attributes.set_times(Some(time));
+        }
+        written
     }
 }
 /// Where the `len` bytes from `skip` on of the buffers `segments` lie.
@@ -1092,7 +1123,8 @@ impl FileHandle for PipeEnd {
     fn write(&self, bytes: &[u8]) -> Result<usize, Errno> {
         let packet = self.direct.load(Ordering::SeqCst);
         let _held = (!bytes.is_empty()).then(|| self.hold());
-        self.write_laid(bytes, PipeLayout::Write { packet })
+        let written = self.write_laid(bytes, PipeLayout::Write { packet })?;
+        Ok(self.stamped(written))
     }
     fn readiness(&self) -> Result<(u32, u64, u64), Errno> {
         let (mask, input, output) = self.endpoint.readiness()?;

@@ -3,9 +3,9 @@
 //! open, and a new pipe starts once none is. An open for reading waits for a
 //! writer and one for writing waits for a reader, unless it is nonblocking
 //! (a writer then gets `ENXIO` when there is no reader) or opens both ends.
-use crate::sockets::PipeEnd;
+use crate::sockets::{PipeEnd, Stamp};
 use crate::syscalls::Context;
-use paludarium_host::{FileHandle, FileStat};
+use paludarium_host::{ClockId, FileHandle, FileStat};
 use paludarium_types::Errno;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, PoisonError, Weak};
@@ -83,7 +83,7 @@ pub(crate) fn open(
     // other end, until the kernel keeps its open of it
     // ([`crate::page_cache::PageCaches::looked_up`]).
     let _lookup = c.files.caches.looked_up(key, node);
-    let description = join(c, key, node, flags)?;
+    let description = join(c, path, key, node, flags)?;
     if let Some(closing) = crate::inotify::Closing::opened(
         &c.files.caches,
         &c.files.fs(),
@@ -109,16 +109,45 @@ pub(crate) fn reopen(
     let end = file.as_any()?.downcast_ref::<PipeEnd>()?;
     let closing = end.closing()?;
     let key = (closing.device(), node.inode);
-    Some(join(c, key, node, flags).map(|description| {
+    // The pipe is open here, so it has its stamp already.
+    Some(join(c, b"", key, node, flags).map(|description| {
         if let Some(again) = closing.again(&c.files.caches, flags) {
             description.notify_close(again);
         }
         description as Arc<dyn FileHandle>
     }))
 }
+/// What stamps the time of a write on the FIFO at `path`, whose node
+/// `node` describes: the coarse time now ([`coarse_now`]), unless the FIFO
+/// shows it already (Linux's `inode_needs_update_time`), which its node
+/// takes too while `path` still names it, as the node is the pipe's inode
+/// on Linux. No `IN_ATTRIB` reports it, as the write's own event does.
+fn stamp(c: &Context<'_>, path: &[u8], node: &FileStat) -> Stamp {
+    let host = Arc::clone(c.shared_host);
+    let fs = c.files.fs();
+    let path = path.to_vec();
+    let inode = node.inode;
+    Box::new(move |shown| {
+        let now = coarse_now(&*host)?;
+        if now == shown {
+            return None;
+        }
+        if fs.metadata(&path, false).is_ok_and(|n| n.inode == inode) {
+            let _ = crate::inotify::unnoticed(|| fs.set_times(&path, false, None, Some(now)));
+        }
+        Some(now)
+    })
+}
+/// The time of day on `host`'s clock, in whole ticks as Linux's
+/// `current_time` gives an inode's times.
+pub(crate) fn coarse_now(host: &dyn paludarium_host::Host) -> Option<i128> {
+    let now = host.clock(ClockId::Realtime).ok()?;
+    Some(i128::from(now - now % crate::threads::TICK_NSEC))
+}
 /// The description [`open`] makes, once the other end is there.
 fn join(
     c: &mut Context<'_>,
+    path: &[u8],
     key: (u64, u64),
     node: &FileStat,
     flags: u32,
@@ -142,6 +171,7 @@ fn join(
             Some(open) => open.open_again(flags)?,
             None => {
                 let [reader, _] = PipeEnd::fifo(node, Arc::clone(&c.files.readiness))?;
+                reader.stamp_writes(stamp(c, path, node));
                 // Past the hard page limit: `ENOMEM`, as `fifo_open`.
                 reader
                     .start_within(

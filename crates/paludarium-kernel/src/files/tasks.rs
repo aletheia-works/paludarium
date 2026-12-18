@@ -610,6 +610,7 @@ fn render_stat(task: &Task, permitted: bool, boottime: i64) -> Vec<u8> {
         nice: task.view.group.nice(task.tid).unwrap_or(0),
         policy: sched.policy,
         rt_priority: sched.priority,
+        lent: task.view.group.futexes.lent(task.tid),
         // The CPU it was last seen on; before it was ever seen, the one it
         // would report (`getcpu`).
         processor: task.view.group.last_thread_usage(task.tid).map_or_else(

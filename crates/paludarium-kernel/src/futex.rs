@@ -6,7 +6,7 @@ use std::{
     collections::BTreeMap,
     sync::{
         Arc, LazyLock, Mutex, PoisonError,
-        atomic::{AtomicU32, Ordering},
+        atomic::{AtomicI32, AtomicU32, AtomicU64, Ordering},
     },
 };
 /// What a futex word is told apart by, as Linux's `futex_key`: a word in
@@ -61,20 +61,24 @@ impl Waiter {
             .as_ref()
             .is_some_and(|pi| pi.orphaned.load(Ordering::SeqCst))
     }
-    /// Its place among the waiters of a word ([`PiCaller::rank`]): a
-    /// waiter of the other waits has the lowest.
-    fn rank(&self) -> u32 {
-        self.pi.as_ref().map_or(0, |pi| pi.rank)
-    }
 }
 /// A task waiting for a priority-inheritance futex (`FUTEX_LOCK_PI`): the
 /// lock's owner, which every waiter of the word shares as long as one
 /// waits (Linux's `futex_pi_state`); the task, by its ID in the emulator;
-/// and its rank.
+/// its own priority; and its place among the lock's waiters.
 struct PiWait {
     lock: Arc<PiLock>,
     task: u32,
-    rank: u32,
+    /// The task's priority without what its own waiters lend it, as Linux
+    /// numbers priorities ([`PiCaller::prio`]).
+    normal: AtomicI32,
+    /// Its place: the priority it waits with ([`waiter_prio`]) and when it
+    /// took the place, from [`ARRIVALS`]. The lock goes to the waiter of
+    /// the lowest priority number first and, of the same one, to the one
+    /// there first; a change of the priority moves the waiter behind those
+    /// already there with the new one, as Linux's waiter tree does.
+    placed: AtomicI32,
+    arrival: AtomicU64,
     /// The lock was handed to it as its owner ended
     /// ([`Futexes::release_pi`]), so the word has yet to be made its own
     /// ([`Futexes::claim_pi`]).
@@ -93,12 +97,11 @@ pub(crate) struct PiCaller<'a> {
     /// namespace gives it.
     pub task: u32,
     pub number: u32,
-    /// Its place in the queue of a word it waits on: a waiter of a higher
-    /// rank comes before, and one of the same rank after those already
-    /// there. Linux orders waiters by priority: every deadline task ranks
-    /// the same, above every real-time one, which ranks by its real-time
-    /// priority, and the others all rank the same, below.
-    pub rank: u32,
+    /// Its priority as Linux numbers them (`normal_prio`), without what
+    /// waiters for its own locks lend it: -1 for a deadline task, 99 less
+    /// the real-time priority for a real-time one, and 120 plus the nice
+    /// value for the others ([`crate::scheduling::normal_prio`]).
+    pub prio: i32,
     /// The number the caller's PID namespace gives a task (0 for one
     /// outside it).
     pub number_of: &'a dyn Fn(u32) -> u32,
@@ -287,9 +290,25 @@ fn futex_op(mem: &AddressSpace, addr: u64, encoded: u32) -> Result<bool, Errno> 
         _ => Err(Errno::ENOSYS),
     }
 }
-#[derive(Default, Clone)]
+#[derive(Clone)]
 pub(crate) struct Futexes {
     queues: Arc<Mutex<BTreeMap<Key, Vec<Arc<Waiter>>>>>,
+    /// What waiters lent each owner of priority-inheritance locks when
+    /// last looked at, taken under the queues' lock ([`Raises`]).
+    raises: Arc<Mutex<Raises>>,
+    /// `kernel.max_lock_depth`: how many owners that wait in turn a
+    /// priority-inheritance lock's waiter follows before it gives up with
+    /// `EDEADLK` ([`closes_cycle`]), any `int`, 1024 at first.
+    pub(crate) max_lock_depth: Arc<AtomicI32>,
+}
+impl Default for Futexes {
+    fn default() -> Self {
+        Self {
+            queues: Arc::default(),
+            raises: Arc::default(),
+            max_lock_depth: Arc::new(AtomicI32::new(MAX_LOCK_DEPTH)),
+        }
+    }
 }
 impl Futexes {
     /// The queues shared by every process ([`MACHINE`]).
@@ -374,6 +393,9 @@ impl Futexes {
                 if queue.is_empty() {
                     queues.remove(&key);
                 }
+            }
+            if waiter.pi.is_some() {
+                self.reorder(&mut queues);
             }
         }
         waiter.state.load(Ordering::SeqCst)
@@ -578,17 +600,224 @@ pub(crate) enum PiLocked {
     Wait(Arc<Waiter>),
 }
 
-/// How many owners blocked in turn on another priority-inheritance lock a
-/// lock's waiter follows before it gives up with `EDEADLK`: Linux's
-/// `max_lock_depth`, at its default.
-const MAX_LOCK_DEPTH: usize = 1024;
+/// Counts the places waiters take among a lock's waiters ([`PiWait::arrival`]).
+static ARRIVALS: AtomicU64 = AtomicU64::new(0);
+/// Linux's `MAX_RT_PRIO` and `DEFAULT_PRIO`: a priority number below the
+/// first is a real-time or deadline one.
+const MAX_RT_PRIO: i32 = 100;
+const DEFAULT_PRIO: i32 = 120;
+
+/// The priority a task with priority `prio` waits for a lock with, as
+/// Linux's `__waiter_prio`: its own when real-time or deadline, else the
+/// same for every other task, so that those wait in the order they came.
+fn waiter_prio(prio: i32) -> i32 {
+    if prio < MAX_RT_PRIO {
+        prio
+    } else {
+        DEFAULT_PRIO
+    }
+}
+
+/// What owners of priority-inheritance locks were lent when last looked
+/// at, for what `setpriority` takes back.
+#[derive(Default)]
+struct Raises {
+    /// Each owner's first waiter and the priority it lent.
+    lent: BTreeMap<u32, (u32, i32)>,
+    /// Owners whose raise a nice change took back: Linux's
+    /// `set_user_nice` sets a task not real-time to its own priority, and
+    /// it is raised again only when what it is lent changes.
+    taken_back: std::collections::BTreeSet<u32>,
+}
+
+/// The priorities of the tasks that wait for priority-inheritance locks,
+/// and what each owner of one is lent: worked out from the queues as they
+/// are, as Linux's chain walk keeps `prio` of every task in a chain.
+struct Priorities<'a> {
+    /// Each waiting task's wait.
+    waiting: BTreeMap<u32, &'a PiWait>,
+    /// The waits for the locks each task owns.
+    owned: BTreeMap<u32, Vec<&'a PiWait>>,
+    taken_back: &'a std::collections::BTreeSet<u32>,
+    /// What [`Self::effective`] found: `None` while it is being worked out.
+    found: std::cell::RefCell<BTreeMap<u32, Option<Lender>>>,
+}
+/// The waiting task that lends an owner its priority, and that priority:
+/// `None` when nothing does.
+type Lender = Option<(u32, i32)>;
+impl<'a> Priorities<'a> {
+    fn of(queues: &'a BTreeMap<Key, Vec<Arc<Waiter>>>, raises: &'a Raises) -> Self {
+        let mut waiting = BTreeMap::new();
+        let mut owned: BTreeMap<u32, Vec<&PiWait>> = BTreeMap::new();
+        for waiter in queues.values().flatten() {
+            let Some(pi) = &waiter.pi else { continue };
+            if waiter.state.load(Ordering::SeqCst) != 0 {
+                continue;
+            }
+            waiting.insert(pi.task, pi);
+            owned
+                .entry(pi.lock.owner.load(Ordering::SeqCst))
+                .or_default()
+                .push(pi);
+        }
+        Self {
+            waiting,
+            owned,
+            taken_back: &raises.taken_back,
+            found: std::cell::RefCell::default(),
+        }
+    }
+    /// The first of the waiters for task `task`'s locks and the priority it
+    /// lends `task`, which is its own priority with what it is lent in
+    /// turn: Linux's top waiter of `pi_waiters` and its `prio`. The first
+    /// waits with the lowest priority number, and of the same one came
+    /// first.
+    fn lent(&self, task: u32) -> Option<(u32, i32)> {
+        if let Some(&found) = self.found.borrow().get(&task) {
+            // None: a cycle, which a wait refused with EDEADLK leaves none of.
+            return found.flatten();
+        }
+        self.found.borrow_mut().insert(task, None);
+        let lent = self.owned.get(&task).and_then(|waits| {
+            waits
+                .iter()
+                .map(|wait| (self.own(wait.task), wait))
+                .min_by_key(|(prio, wait)| {
+                    (waiter_prio(*prio), wait.arrival.load(Ordering::SeqCst))
+                })
+                .map(|(prio, wait)| (wait.task, prio))
+        });
+        self.found.borrow_mut().insert(task, Some(lent));
+        lent
+    }
+    /// The priority of waiting task `task`: its own, or what it is lent
+    /// when that is lower, unless a nice change took that back.
+    fn own(&self, task: u32) -> i32 {
+        let normal = self
+            .waiting
+            .get(&task)
+            .map_or(DEFAULT_PRIO, |wait| wait.normal.load(Ordering::SeqCst));
+        match self.effective(task) {
+            Some(lent) => normal.min(lent),
+            None => normal,
+        }
+    }
+    /// What task `task` is lent, unless a nice change took it back.
+    fn effective(&self, task: u32) -> Option<i32> {
+        if self.taken_back.contains(&task) {
+            return None;
+        }
+        self.lent(task).map(|(_, prio)| prio)
+    }
+}
+
+impl Futexes {
+    fn raises(&self) -> std::sync::MutexGuard<'_, Raises> {
+        self.raises.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+    /// Gives every waiter for a priority-inheritance lock the place its
+    /// priority now gives it, as Linux's chain walk requeues a waiter whose
+    /// task's priority changed: one whose priority changed goes behind
+    /// those already there with the new one. A nice change's taking back
+    /// ends for an owner whose first waiter or what it lends changed.
+    fn reorder(&self, queues: &mut BTreeMap<Key, Vec<Arc<Waiter>>>) {
+        let mut raises = self.raises();
+        // A move can change which waiter is first, and so what it lends.
+        for _ in 0..8 {
+            let priorities = Priorities::of(queues, &raises);
+            let mut moved = false;
+            for wait in priorities.waiting.values() {
+                let prio = waiter_prio(priorities.own(wait.task));
+                if wait.placed.swap(prio, Ordering::SeqCst) != prio {
+                    wait.arrival
+                        .store(ARRIVALS.fetch_add(1, Ordering::Relaxed), Ordering::SeqCst);
+                    moved = true;
+                }
+            }
+            if !moved {
+                let lent: BTreeMap<u32, (u32, i32)> = priorities
+                    .owned
+                    .keys()
+                    .filter_map(|&owner| Some((owner, priorities.lent(owner)?)))
+                    .collect();
+                let taken_back = std::mem::take(&mut raises.taken_back);
+                raises.taken_back = taken_back
+                    .into_iter()
+                    .filter(|owner| lent.get(owner) == raises.lent.get(owner))
+                    .collect();
+                raises.lent = lent;
+                break;
+            }
+        }
+        drop(raises);
+        for queue in queues.values_mut() {
+            let places: Vec<usize> = (0..queue.len())
+                .filter(|&at| queue[at].pi.is_some() && queue[at].state.load(Ordering::SeqCst) == 0)
+                .collect();
+            let mut waits: Vec<Arc<Waiter>> =
+                places.iter().map(|&at| Arc::clone(&queue[at])).collect();
+            waits.sort_by_key(|waiter| {
+                waiter.pi.as_ref().map(|pi| {
+                    (
+                        pi.placed.load(Ordering::SeqCst),
+                        pi.arrival.load(Ordering::SeqCst),
+                    )
+                })
+            });
+            for (at, waiter) in places.into_iter().zip(waits) {
+                queue[at] = waiter;
+            }
+        }
+    }
+    /// The priority waiters for task `task`'s priority-inheritance locks
+    /// lend it, which Linux shows as its priority when lower than its own
+    /// (`rt_mutex_setprio`): none when none waits, or a nice change took
+    /// it back.
+    pub fn lent(&self, task: u32) -> Option<i32> {
+        let queues = self.queues.lock().unwrap_or_else(PoisonError::into_inner);
+        let raises = self.raises();
+        Priorities::of(&queues, &raises).effective(task)
+    }
+    /// Tells the waits that task `task` now has priority `prio`
+    /// ([`PiCaller::prio`]) and moves its wait, if it waits, and those it
+    /// lends to, as Linux's `rt_mutex_adjust_pi`. With `nice`, the change
+    /// is a nice change of a task not real-time (`set_user_nice`), which
+    /// takes back what it is lent unless that is a real-time priority.
+    pub fn retune(&self, task: u32, prio: i32, nice: bool) {
+        let mut queues = self.queues.lock().unwrap_or_else(PoisonError::into_inner);
+        for waiter in queues.values().flatten() {
+            if let Some(pi) = &waiter.pi
+                && pi.task == task
+                && waiter.state.load(Ordering::SeqCst) == 0
+            {
+                pi.normal.store(prio, Ordering::SeqCst);
+            }
+        }
+        if nice {
+            let mut raises = self.raises();
+            let lent = Priorities::of(&queues, &raises).effective(task);
+            if lent.is_some_and(|lent| lent >= MAX_RT_PRIO) {
+                raises.taken_back.insert(task);
+            }
+        }
+        self.reorder(&mut queues);
+    }
+}
+
+/// `kernel.max_lock_depth` at first, as in Linux.
+const MAX_LOCK_DEPTH: i32 = 1024;
 
 /// Whether task `caller` waiting for `lock`, which another owns, would wait
 /// for itself, as Linux refuses it with `EDEADLK`: when following the owner
 /// to the lock it waits for, then that lock's owner, and so on, comes back
-/// to `lock` or to a lock `caller` owns. Following more than
-/// [`MAX_LOCK_DEPTH`] owners that wait counts as a cycle too.
-fn closes_cycle(queues: &BTreeMap<Key, Vec<Arc<Waiter>>>, lock: &Arc<PiLock>, caller: u32) -> bool {
+/// to `lock` or to a lock `caller` owns. Following more than `most` owners
+/// that wait counts as a cycle too (`max_lock_depth`).
+fn closes_cycle(
+    queues: &BTreeMap<Key, Vec<Arc<Waiter>>>,
+    lock: &Arc<PiLock>,
+    caller: u32,
+    most: i32,
+) -> bool {
     let mut owner = lock.owner.load(Ordering::SeqCst);
     // The lock each task waits for, if it waits for one.
     let awaited: BTreeMap<u32, &Arc<PiLock>> = queues
@@ -597,10 +826,10 @@ fn closes_cycle(queues: &BTreeMap<Key, Vec<Arc<Waiter>>>, lock: &Arc<PiLock>, ca
         .filter(|waiter| waiter.state.load(Ordering::SeqCst) == 0)
         .filter_map(|waiter| waiter.pi.as_ref().map(|pi| (pi.task, &pi.lock)))
         .collect();
-    let mut followed = 0;
+    let mut followed: i64 = 0;
     while let Some(&next) = awaited.get(&owner) {
         followed += 1;
-        if followed > MAX_LOCK_DEPTH {
+        if followed > i64::from(most) {
             return true;
         }
         owner = next.owner.load(Ordering::SeqCst);
@@ -668,12 +897,12 @@ impl Futexes {
     ///   The caller waits.
     ///
     /// A word that changes between the steps makes it start again. A
-    /// caller to wait comes in the queue after those of its rank or above
-    /// ([`PiCaller::rank`]); with `trylock` it does not wait: `EAGAIN`
+    /// caller to wait takes its place in the queue by its priority
+    /// ([`PiWait::placed`]); with `trylock` it does not wait: `EAGAIN`
     /// (`EWOULDBLOCK`), with the word as the above left it. Else a caller
     /// that would wait for itself, through owners that wait in turn, or
-    /// past [`MAX_LOCK_DEPTH`] of them, is `EDEADLK`, with the word as the
-    /// above left it ([`closes_cycle`]).
+    /// past [`Self::max_lock_depth`] of them, is `EDEADLK`, with the word
+    /// as the above left it ([`closes_cycle`]).
     pub fn lock_pi(
         &self,
         mem: &AddressSpace,
@@ -767,9 +996,12 @@ impl Futexes {
             if own {
                 return Ok(PiLocked::Taken);
             }
-            if closes_cycle(&queues, &lock, caller.task) {
+            let most = self.max_lock_depth.load(Ordering::SeqCst);
+            if closes_cycle(&queues, &lock, caller.task, most) {
                 return Err(EDEADLK);
             }
+            let raised = Priorities::of(&queues, &self.raises()).effective(caller.task);
+            let prio = raised.map_or(caller.prio, |raised| raised.min(caller.prio));
             let waiter = Arc::new(Waiter {
                 token: Arc::new(WaitToken::default()),
                 state: AtomicU32::new(0),
@@ -778,16 +1010,14 @@ impl Futexes {
                 pi: Some(PiWait {
                     lock,
                     task: caller.task,
-                    rank: caller.rank,
+                    normal: AtomicI32::new(caller.prio),
+                    placed: AtomicI32::new(waiter_prio(prio)),
+                    arrival: AtomicU64::new(ARRIVALS.fetch_add(1, Ordering::Relaxed)),
                     orphaned: std::sync::atomic::AtomicBool::new(false),
                 }),
             });
-            let queue = queues.entry(key).or_default();
-            let at = queue
-                .iter()
-                .position(|other| other.rank() < caller.rank)
-                .unwrap_or(queue.len());
-            queue.insert(at, Arc::clone(&waiter));
+            queues.entry(key).or_default().push(Arc::clone(&waiter));
+            self.reorder(&mut queues);
             return Ok(PiLocked::Wait(waiter));
         }
     }
@@ -839,6 +1069,7 @@ impl Futexes {
                 return Err(Errno::EINVAL);
             }
             let heir = pi.task;
+            let pi = Arc::clone(&pi.lock);
             match exchange(mem, addr, value, FUTEX_WAITERS | (caller.number_of)(heir)) {
                 Exchange::Done => {}
                 Exchange::Changed(now) if now & FUTEX_TID_MASK == value => continue,
@@ -849,13 +1080,14 @@ impl Futexes {
                     continue;
                 }
             }
-            pi.lock.owner.store(heir, Ordering::SeqCst);
+            pi.owner.store(heir, Ordering::SeqCst);
             let waiter = queue.remove(0);
             if queue.is_empty() {
                 queues.remove(&key);
             }
             waiter.state.store(1, Ordering::SeqCst);
             waiter.token.notify();
+            self.reorder(&mut queues);
             return Ok(0);
         }
     }
@@ -868,7 +1100,7 @@ impl Futexes {
     /// a lock whose owner has gone. A lock none waits for is the word's
     /// alone, and stays as it is.
     pub fn release_pi(&self, task: u32) {
-        let queues = self.queues.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut queues = self.queues.lock().unwrap_or_else(PoisonError::into_inner);
         for queue in queues.values() {
             let Some(pi) = queue.first().and_then(|first| first.pi.as_ref()) else {
                 continue;
@@ -889,6 +1121,7 @@ impl Futexes {
             heir.state.store(1, Ordering::SeqCst);
             heir.token.notify();
         }
+        self.reorder(&mut queues);
     }
 
     /// Makes the word at `addr` that of the caller its PID namespace
@@ -935,6 +1168,7 @@ impl Futexes {
                     queues.remove(&key);
                 }
             }
+            self.reorder(&mut queues);
             return result.unwrap_or(Ok(()));
         }
     }

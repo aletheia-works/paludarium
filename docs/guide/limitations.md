@@ -527,10 +527,11 @@ still follow 7.0 and are moving to master
   mode or owner of `/proc` or `/proc`'s system-wide files, which only root
   may give these files of root's, is `EPERM`, where Linux keeps it, and
   times set on them are not kept: their `stat` shows the times they had.
-- **A pipe's times**: an anonymous pipe's modification time is 0 until
-  `futimens` sets it, and its reads and writes leave it as it is, where
-  Linux's pipe takes the time it is made, and each write stamps its
-  modification time and each read its access time.
+- **A pipe's times**: a pipe's and a FIFO's access and change times are 0,
+  as every file's here, where Linux's pipe takes the time it is made for
+  all three, a FIFO's read stamps its access time, and a FIFO's write and
+  a change of mode or owner its change time. Their modification times
+  are Linux's.
 - **Device nodes and FIFOs on the host**: `mknod` of a character or block
   device is `EPERM`, although the guest runs as root, since paludarium has
   no device for it to stand for. A FIFO in a mounted host directory can be
@@ -767,6 +768,13 @@ still follow 7.0 and are moving to master
   all, as `put_user` does. Other kinds of file, and most other calls, write
   their output whole or not at all, so one that faults leaves the part
   before the fault unwritten, where Linux has written it.
+- **No position lock outside stored files**: the position lock that
+  `read`, `write`, `lseek`, `getdents` and `getdents64` hold (`f_pos_lock`) belongs to
+  the regular files and directories of tmpfs, `/dev/shm`, the host's
+  directories and memfd. `/proc`'s files and directories, `/proc/sys`'s
+  included, and the `/dev` and mqueue directories have none, so two threads
+  sharing one of their descriptions are not kept apart. Linux holds it for
+  every regular file and directory.
 - **A socket read that faults**: TCP data waiting to be read counts as one segment, as loopback's
   small segments coalesce (`tcp_try_coalesce`), so a read that faults takes
   none of it, where Linux takes the segments it did not join before the
@@ -2213,9 +2221,11 @@ still follow 7.0 and are moving to master
 - **Priority-inheritance futexes**: the locks and unlocks work (see
   Features), with these differences from Linux:
   - `FUTEX_WAIT_REQUEUE_PI` and `FUTEX_CMP_REQUEUE_PI` give `ENOSYS`.
-  - The owner's priority is not raised to its waiters'.
-  - `/proc/sys/kernel/max_lock_depth` is missing: the chain of owners that
-    wait is followed as far as its default, 1024.
+  - The raised priority shows only in `/proc/<pid>/stat`: the emulator
+    does not schedule by priority, so the owner does not run sooner.
+  - Of the waiters for an owner's several locks, the one that lends its
+    priority is, among equals, the one that came first. Linux takes the
+    one that became first of its lock first.
   - Deadline tasks all rank the same among the waiters. Linux orders them by
     their deadlines.
 - **The vDSO's robust futex unlock functions**: they and the clearing of

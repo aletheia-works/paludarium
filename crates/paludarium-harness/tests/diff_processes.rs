@@ -1121,6 +1121,7 @@ mod linux {
         processes_futex_pi_deadlock => ("futex-pi-deadlock", "process"),
         processes_futex_pi_exec => ("futex-pi-exec", "process"),
         processes_futex_pi_other_process => ("futex-pi-other-process", "process"),
+        processes_futex_pi_priority => ("futex-pi-priority", "process"),
         processes_futex_requeue => ("futex-requeue", "process"),
         // Linux master unlocks with FUTEX_ROBUST_UNLOCK, which 7.0 does not
         // know (ENOSYS).
@@ -1351,6 +1352,7 @@ mod linux {
         processes_pipe_packets => ("pipe-packets", "process"),
         processes_pipe_reopen => ("pipe-reopen", "process"),
         processes_pipe_size => ("pipe-size", "process"),
+        processes_pipe_times => ("pipe-times", "pipe-times"),
         processes_pipe_user_pages => ("pipe-user-pages", "process", root),
         processes_pkey => ("pkey", "process"),
         processes_poll => ("poll", "process"),

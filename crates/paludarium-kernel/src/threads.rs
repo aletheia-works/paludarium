@@ -4036,18 +4036,13 @@ impl Kernel {
         }
         let space = self.pid_space(thread.tid);
         let sched = self.group.sched(thread.tid);
-        let rank = if sched.policy == crate::scheduling::SCHED_DEADLINE {
-            crate::scheduling::MAX_RT_PRIORITY + 1
-        } else if crate::scheduling::rt_policy(sched.policy) {
-            sched.priority
-        } else {
-            0
-        };
+        let nice = self.group.nice(thread.tid).unwrap_or(0);
+        let prio = crate::scheduling::normal_prio(sched.policy, sched.priority, nice);
         let processes = &self.processes;
         let caller = crate::futex::PiCaller {
             task: thread.tid,
             number: space.number(thread.tid),
-            rank,
+            prio,
             number_of: &|task| space.number(task),
             task_of: &|number| {
                 let task = space.task(number)?;

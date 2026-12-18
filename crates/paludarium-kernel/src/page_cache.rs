@@ -1545,6 +1545,9 @@ pub(crate) struct CoherentFile {
     /// wanted it of the file when it was opened
     /// (`FMODE_FSNOTIFY_ACCESS_PERM`).
     access_perm: bool,
+    /// Its `f_pos_lock` ([`FileHandle::position_lock`]), and whether it has
+    /// one: a regular file or a directory, found on first use.
+    position: (Mutex<()>, OnceLock<bool>),
 }
 
 thread_local! {
@@ -1630,6 +1633,7 @@ impl CoherentFile {
             opened: None,
             held: AtomicBool::new(false),
             access_perm: false,
+            position: Default::default(),
             quiet: quiet_now(),
         };
         file.list();
@@ -1774,6 +1778,7 @@ impl CoherentFile {
                 opened: None,
                 held: AtomicBool::new(false),
                 access_perm: false,
+                position: Default::default(),
                 quiet: Some(AtomicU32::new(flags)),
             }
             .writing(flags)?
@@ -1819,6 +1824,7 @@ impl FileHandle for CoherentFile {
             opened: None,
             held: AtomicBool::new(false),
             access_perm: false,
+            position: Default::default(),
             quiet: quiet_now(),
         }
         .writing(flags)?
@@ -1958,6 +1964,19 @@ impl FileHandle for CoherentFile {
     }
     fn shmem_pages(&self) -> bool {
         self.inner.shmem_pages()
+    }
+    /// A regular file's or a directory's; a `stat` that fails is asked
+    /// again next time, not remembered.
+    fn position_lock(&self) -> Option<&Mutex<()>> {
+        let (lock, has) = &self.position;
+        let has = match has.get() {
+            Some(&has) => has,
+            None => {
+                let mode = self.inner.stat().ok()?.mode;
+                *has.get_or_init(|| matches!(mode & 0o170000, REGULAR | 0o040000))
+            }
+        };
+        has.then_some(lock)
     }
     /// A memfd's own lock, which its descriptions share however they were
     /// opened, or the file's.
@@ -2228,6 +2247,7 @@ impl HostFs for CoherentFs {
             opened: None,
             held: AtomicBool::new(false),
             access_perm: false,
+            position: Default::default(),
             quiet: quiet_now(),
         }
         .writing(flags)?
@@ -2318,6 +2338,7 @@ impl HostFs for CoherentFs {
             opened: None,
             held: AtomicBool::new(false),
             access_perm: false,
+            position: Default::default(),
             quiet: quiet_now(),
         }
         .writing(flags)?
@@ -2502,6 +2523,50 @@ mod tests {
         fn set_flags(&self, _: u32) -> Result<(), Errno> {
             Ok(())
         }
+    }
+
+    /// A regular file whose first `stat` fails, as a host's can.
+    struct StatFailsOnce(std::sync::atomic::AtomicBool);
+    impl FileHandle for StatFailsOnce {
+        fn read(&self, _: &mut [u8]) -> Result<usize, Errno> {
+            Ok(0)
+        }
+        fn write(&self, b: &[u8]) -> Result<usize, Errno> {
+            Ok(b.len())
+        }
+        fn seek(&self, _: i64, _: u32) -> Result<u64, Errno> {
+            Ok(0)
+        }
+        fn stat(&self) -> Result<FileStat, Errno> {
+            if self.0.swap(true, Ordering::SeqCst) {
+                Ok(FileStat {
+                    mode: 0o100_600,
+                    ..Default::default()
+                })
+            } else {
+                Err(Errno::EIO)
+            }
+        }
+        fn truncate(&self, _: u64) -> Result<(), Errno> {
+            Ok(())
+        }
+        fn flock(&self, _: u32) -> Result<(), Errno> {
+            Ok(())
+        }
+        fn flags(&self) -> u32 {
+            2
+        }
+        fn set_flags(&self, _: u32) -> Result<(), Errno> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn a_failed_stat_leaves_the_position_lock_to_be_found_later() {
+        let inner: Arc<dyn FileHandle> = Arc::new(StatFailsOnce(Default::default()));
+        let file = CoherentFile::with_device(inner, Arc::new(PageCaches::default()), 1);
+        assert!(file.position_lock().is_none());
+        assert!(file.position_lock().is_some());
     }
 
     #[test]

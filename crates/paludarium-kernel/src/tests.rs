@@ -27139,6 +27139,94 @@ fn a_long_write_goes_in_pieces_and_stops_where_a_piece_does() {
     assert_eq!(written, Err(Errno(27)));
 }
 
+/// `write`, `read` and `lseek` of a regular file's description hold its
+/// position lock throughout, as Linux's `fdget_pos` takes `f_pos_lock`:
+/// each waits for another that holds it.
+#[test]
+fn a_call_on_a_shared_position_waits_for_the_one_in_progress() {
+    use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
+    let mut f = fixture();
+    let path = put(&mut f, 0, b"/tmp/position");
+    let fd = f.ret(2, &[path, 0o102, 0o600]);
+    let file = f.kernel.files.descriptor(fd).unwrap().file;
+    f.mem.write(GuestAddr(DATA + 0x200), b"abcd").unwrap();
+    for (n, args) in [
+        (1, [fd, DATA + 0x200, 4]),
+        (8, [fd, 0, 0]),
+        (0, [fd, DATA + 0x300, 4]),
+    ] {
+        let done = Arc::new(AtomicBool::new(false));
+        let (holding, held) = std::sync::mpsc::channel();
+        let holder = {
+            let (file, done) = (Arc::clone(&file), Arc::clone(&done));
+            std::thread::spawn(move || {
+                let _held = file.position_lock().unwrap().lock().unwrap();
+                holding.send(()).unwrap();
+                std::thread::sleep(std::time::Duration::from_millis(100));
+                done.store(true, SeqCst);
+            })
+        };
+        held.recv().unwrap();
+        f.ret(n, &args);
+        assert!(done.load(SeqCst), "{n}");
+        holder.join().unwrap();
+    }
+    let mut got = [0; 4];
+    f.mem.read(GuestAddr(DATA + 0x300), &mut got).unwrap();
+    assert_eq!(&got, b"abcd");
+}
+
+/// The position lock is taken only for a description something else can
+/// reach, as Linux's `file_needs_f_pos_lock` asks of `f_ref`: a second
+/// descriptor, or a table that another task shares.
+#[test]
+fn only_a_description_others_can_reach_takes_the_position_lock() {
+    let mut f = fixture();
+    let path = put(&mut f, 0, b"/tmp/reach");
+    let fd = f.ret(2, &[path, 0o102, 0o600]);
+    assert!(f.kernel.files.shared_description(fd).is_none());
+    let copy = f.ret(32, &[fd]);
+    assert!(f.kernel.files.shared_description(fd).is_some());
+    assert_eq!(f.ret(3, &[copy]), 0);
+    assert!(f.kernel.files.shared_description(fd).is_none());
+    let sibling = f.kernel.files.for_clone(true, true).unwrap();
+    assert!(f.kernel.files.shared_description(fd).is_some());
+    drop(sibling);
+    assert!(f.kernel.files.shared_description(fd).is_none());
+}
+
+/// A `write` of several pieces moves the position once as far as another
+/// caller can see, as Linux's: an `lseek` that holds the position lock
+/// finds the position before the write or after it, never partway.
+#[test]
+fn a_write_in_pieces_moves_a_shared_position_at_once() {
+    use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
+    let mut f = fixture();
+    let path = put(&mut f, 0, b"/tmp/pieces");
+    let fd = f.ret(2, &[path, 0o102, 0o600]);
+    let file = f.kernel.files.descriptor(fd).unwrap().file;
+    let len: u64 = 8 << 20;
+    let buf = f.ret(9, &[0, len, 3, 0x22, u64::MAX, 0]);
+    let finished = Arc::new(AtomicBool::new(false));
+    let watcher = {
+        let (file, finished) = (Arc::clone(&file), Arc::clone(&finished));
+        std::thread::spawn(move || {
+            let mut partway = Vec::new();
+            while !finished.load(SeqCst) {
+                let _held = file.position_lock().unwrap().lock().unwrap();
+                let at = file.seek(0, 1).unwrap();
+                if at != 0 && at != len && !partway.contains(&at) {
+                    partway.push(at);
+                }
+            }
+            partway
+        })
+    };
+    assert_eq!(f.ret(1, &[fd, buf, len]), len);
+    finished.store(true, SeqCst);
+    assert_eq!(watcher.join().unwrap(), Vec::<u64>::new());
+}
+
 /// An AF_UNIX stream's send to a full send buffer reads one part of the
 /// guest's memory (36544 bytes), not as much as the buffer holds: a sender
 /// woken to no room reads that much each time.

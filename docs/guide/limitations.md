@@ -760,6 +760,13 @@ still follow 7.0 and are moving to master
   kinds of file, and most other calls, write their output whole or not at
   all, so one that faults leaves the part before the fault unwritten, where
   Linux has written it.
+- **No position lock outside stored files**: the position lock that
+  `read`, `write`, `lseek` and `getdents64` hold (`f_pos_lock`) belongs to
+  the regular files and directories of tmpfs, `/dev/shm`, the host's
+  directories and memfd. `/proc`'s files and directories, `/proc/sys`'s
+  included, and the `/dev` and mqueue directories have none, so two threads
+  sharing one of their descriptions are not kept apart. Linux holds it for
+  every regular file and directory.
 - **A socket read that faults**: TCP data waiting to be read counts as one segment, as loopback's
   small segments coalesce (`tcp_try_coalesce`), so a read that faults takes
   none of it, where Linux takes the segments it did not join before the

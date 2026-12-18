@@ -251,6 +251,14 @@ kernel.
   (`ENOSPC`), wherever the buffer points; aio has no write of `/dev/full`
   (`EINVAL`), as it has no `write_iter`.
 
+- `read`, `write`, `readv`, `writev`, `lseek` and `getdents64` of a regular
+  file or a directory of tmpfs, `/dev/shm`, the host's directories or
+  memfd, and `preadv2` and `pwritev2` at the position, hold the
+  open file description's position lock for the whole call, as Linux's
+  `fdget_pos` takes `f_pos_lock`. Two threads sharing a description wait for
+  each other, so neither sees the position partway through a write that goes
+  in pieces, and each read or write takes a range of its own.
+
 - Extended attributes stay with a file in memory, through hard links and
   renames and after its last name is gone. As on Linux, `user.*` is for regular
   files, directories and sockets (on others, reading gives `ENODATA` and writing

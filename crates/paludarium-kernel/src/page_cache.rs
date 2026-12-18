@@ -1545,6 +1545,9 @@ pub(crate) struct CoherentFile {
     /// wanted it of the file when it was opened
     /// (`FMODE_FSNOTIFY_ACCESS_PERM`).
     access_perm: bool,
+    /// Its `f_pos_lock` ([`FileHandle::position_lock`]), and whether it has
+    /// one: a regular file or a directory, found on first use.
+    position: (Mutex<()>, OnceLock<bool>),
 }
 
 thread_local! {
@@ -1630,6 +1633,7 @@ impl CoherentFile {
             opened: None,
             held: AtomicBool::new(false),
             access_perm: false,
+            position: Default::default(),
             quiet: quiet_now(),
         };
         file.list();
@@ -1774,6 +1778,7 @@ impl CoherentFile {
                 opened: None,
                 held: AtomicBool::new(false),
                 access_perm: false,
+                position: Default::default(),
                 quiet: Some(AtomicU32::new(flags)),
             }
             .writing(flags)?
@@ -1819,6 +1824,7 @@ impl FileHandle for CoherentFile {
             opened: None,
             held: AtomicBool::new(false),
             access_perm: false,
+            position: Default::default(),
             quiet: quiet_now(),
         }
         .writing(flags)?
@@ -1958,6 +1964,15 @@ impl FileHandle for CoherentFile {
     }
     fn shmem_pages(&self) -> bool {
         self.inner.shmem_pages()
+    }
+    fn position_lock(&self) -> Option<&Mutex<()>> {
+        let (lock, has) = &self.position;
+        has.get_or_init(|| {
+            self.inner
+                .stat()
+                .is_ok_and(|stat| matches!(stat.mode & 0o170000, REGULAR | 0o040000))
+        })
+        .then_some(lock)
     }
     /// A memfd's own lock, which its descriptions share however they were
     /// opened, or the file's.
@@ -2228,6 +2243,7 @@ impl HostFs for CoherentFs {
             opened: None,
             held: AtomicBool::new(false),
             access_perm: false,
+            position: Default::default(),
             quiet: quiet_now(),
         }
         .writing(flags)?
@@ -2318,6 +2334,7 @@ impl HostFs for CoherentFs {
             opened: None,
             held: AtomicBool::new(false),
             access_perm: false,
+            position: Default::default(),
             quiet: quiet_now(),
         }
         .writing(flags)?

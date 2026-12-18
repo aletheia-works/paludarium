@@ -73,6 +73,8 @@ pub(crate) struct Memfd {
     /// Held for each write, which it keeps whole against the others
     /// (Linux's `i_rwsem`): every description of the file shares it.
     writing: Arc<Mutex<()>>,
+    /// This description's `f_pos_lock` ([`FileHandle::position_lock`]).
+    position: Mutex<()>,
     name: Arc<[u8]>,
     /// A `memfd_secret` file ([`memfd_secret`]): no reads or writes, a
     /// size set once, shared mappings only, and its own name.
@@ -159,6 +161,7 @@ impl Memfd {
             seals: Arc::clone(&self.seals),
             sealing: Arc::clone(&self.sealing),
             writing: Arc::clone(&self.writing),
+            position: Mutex::default(),
             name: Arc::clone(&self.name),
             secret: false,
             charge: None,
@@ -247,6 +250,9 @@ impl Memfd {
 impl FileHandle for Memfd {
     fn write_lock(&self) -> Option<Arc<Mutex<()>>> {
         Some(Arc::clone(&self.writing))
+    }
+    fn position_lock(&self) -> Option<&Mutex<()>> {
+        Some(&self.position)
     }
     fn as_any(&self) -> Option<&dyn std::any::Any> {
         Some(self)
@@ -522,6 +528,7 @@ pub(crate) fn memfd_create(c: &mut Context<'_>, a: [u64; 6]) -> Result<u64, Errn
         seals: Arc::new(AtomicU32::new(seals)),
         sealing: Arc::default(),
         writing: Arc::default(),
+        position: Mutex::default(),
         name: name.into(),
         secret: false,
         charge: None,
@@ -729,6 +736,7 @@ pub(crate) fn memfd_secret(c: &mut Context<'_>, a: [u64; 6]) -> Result<u64, Errn
         seals: Arc::new(AtomicU32::new(F_SEAL_SEAL)),
         sealing: Arc::default(),
         writing: Arc::default(),
+        position: Mutex::default(),
         name: Arc::from(&b"secretmem"[..]),
         secret: true,
         charge: Some(charge),

@@ -51,6 +51,13 @@ pub trait FileHandle: Send + Sync {
     fn write_lock(&self) -> Option<Arc<std::sync::Mutex<()>>> {
         None
     }
+    /// The lock that keeps one `read`, `write` or `lseek` of this
+    /// description's position whole against another (Linux's
+    /// `f_pos_lock`, which regular files and directories have, with
+    /// `FMODE_ATOMIC_POS`); none for other files.
+    fn position_lock(&self) -> Option<&std::sync::Mutex<()>> {
+        None
+    }
     /// Guest poll mask and separate rising-edge generations for input/output.
     /// Kernel-owned descriptions override this; ordinary files cannot join epoll.
     fn readiness(&self) -> Result<(u32, u64, u64), Errno> {

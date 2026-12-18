@@ -808,6 +808,18 @@ kernel.
   (45 at first) are root's files of mode 0644, which take any `int`
   (`proc_dointvec`).
 
+- Write lifetime hints (`fcntl`'s `F_GET_RW_HINT` and `F_SET_RW_HINT`), as
+  Linux master's `fs/fcntl.c` keeps them: one per inode, so every
+  description of a file and both ends of a pipe share it, and a new file's
+  is `RWH_WRITE_LIFE_NOT_SET` (0). `F_SET_RW_HINT` takes 0 to
+  `RWH_WRITE_LIFE_EXTREME` (5) through any description, and refuses, in
+  this order, an immutable file (`EPERM`, new in master), a caller that
+  neither owns the file nor has `CAP_FOWNER` (`EPERM`), an address it
+  cannot read (`EFAULT`) and a greater hint (`EINVAL`). `F_GET_RW_HINT`
+  copies the hint out as a `u64`. An `O_PATH` descriptor has neither
+  (`EBADF`), and `F_GET_FILE_RW_HINT` and `F_SET_FILE_RW_HINT`, gone from
+  Linux, are `EINVAL`. No write is done differently for a hint.
+
 - `/proc/sys/fs/nr_open` and `/proc/sys/fs/pipe-max-size` (both 1048576 at
   first) are the machine's, root's files of mode 0644 that take an
   `unsigned int` (`proc_douintvec_minmax`): `nr_open` from 64 to 2147483584

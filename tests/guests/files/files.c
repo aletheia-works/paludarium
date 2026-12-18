@@ -753,6 +753,38 @@ void _start(void) {
   S(3,fd,0,0);S(87,f,0,0);S(87,z,0,0);S(84,s,0,0);S(84,d,0,0);
   #undef CAPV
  }
+ if(CASE==80){ /* fcntl's F_GET_RW_HINT and F_SET_RW_HINT through the file's owner: one write hint per inode, 0 to 5; the per-description commands are gone */
+  static char d[]="/tmp/paludarium-files-hints",f[]="/tmp/paludarium-files-hints/f";static unsigned long h;
+  #define GETH(fd) (h=99,results[x++]=S(72,fd,1035,&h),results[x++]=h)
+  #define SETH(fd,v) (h=(v),results[x++]=S(72,fd,1036,&h))
+  S(87,f,0,0);S(84,d,0,0);
+  results[x++]=S(83,d,0755,0);
+  long fd=S(2,f,0102,0644);results[x++]=fd>=0;
+  /* A new file's is RWH_WRITE_LIFE_NOT_SET; another description sees what one sets. */
+  GETH(fd);SETH(fd,2);
+  long reader=S(2,f,0,0);GETH(reader);
+  /* A description open to read sets it too; past RWH_WRITE_LIFE_EXTREME is EINVAL. */
+  SETH(reader,5);GETH(fd);SETH(fd,6);SETH(fd,-1L);GETH(fd);
+  /* F_GET_FILE_RW_HINT and F_SET_FILE_RW_HINT are gone. */
+  results[x++]=S(72,fd,1037,&h);results[x++]=S(72,fd,1038,&h);
+  /* A bad address; an O_PATH descriptor has no such commands. */
+  results[x++]=S(72,fd,1035,0);results[x++]=S(72,fd,1036,0);
+  long path=S(2,f,010000000,0);results[x++]=S(72,path,1035,&h);results[x++]=S(72,path,1036,&h);
+  /* A pipe's two ends share its inode. */
+  int pp[2];S(22,pp,0,0);SETH(pp[1],3);GETH(pp[0]);
+  S(3,pp[0],0,0);S(3,pp[1],0,0);S(3,path,0,0);S(3,reader,0,0);S(3,fd,0,0);S(87,f,0,0);S(84,d,0,0);
+  #undef GETH
+  #undef SETH
+ }
+ if(CASE==81){ /* F_SET_RW_HINT by one who neither owns the file nor has CAP_FOWNER: EPERM, before the address is read; F_GET_RW_HINT needs nothing */
+  static unsigned long h;
+  /* Root here, as the emulator runs guests, would have CAP_FOWNER: nobody's IDs instead. */
+  if(S(102,0,0,0)==0){S(106,65534,0,0);S(105,65534,0,0);}
+  long root=S(2,"/",0200000,0);results[x++]=root>=0;
+  h=1;results[x++]=S(72,root,1036,&h);results[x++]=S(72,root,1036,0);
+  h=99;results[x++]=S(72,root,1035,&h);
+  S(3,root,0,0);
+ }
  if(CASE==78){ /* cachestat(fd, range, stat, flags): the pages of a range a file's page cache holds, as ext4 and tmpfs both have written ones */
   static char f[]="/tmp/paludarium-files-cachestat";static unsigned long cr[2],cs[5];static char page[4096];
   #define CS(fd,o,l,fl) (cr[0]=(unsigned long)(o),cr[1]=(unsigned long)(l),cs[0]=99,cs[3]=99,call(451,fd,(long)cr,(long)cs,fl,0,0))

@@ -8440,6 +8440,10 @@ pub(crate) fn run(c: &mut Context<'_>, n: u64, a: [u64; 6]) -> Result<u64, Errno
                 // F_SETLEASE and F_GETLEASE.
                 1024 => crate::leases::set(c, a[0], &d, a[2]),
                 1025 => crate::leases::get(c, &d),
+                // F_GET_RW_HINT and F_SET_RW_HINT: the inode's write hint.
+                crate::write_hints::GET | crate::write_hints::SET => {
+                    crate::write_hints::fcntl(c, &d, a[1], a[2])
+                }
                 // The owner and signal of signal-driven I/O.
                 8..=11 | 15 | 16 => crate::fasync::fcntl(c, &d.file, a[1], a[2]),
                 // Byte-range locks: F_GETLK, F_SETLK, F_SETLKW and their OFD forms.

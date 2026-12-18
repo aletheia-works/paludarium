@@ -695,6 +695,17 @@ master の動作を確かめており、本物のカーネルとは比べてい�
   `/proc/sys/fs/lease-break-time`（最初は 45）は root のモード 0644 のファイルで、どの `int`
   も受け取ります（`proc_dointvec`）。
 
+- 書き込みの寿命のヒント（`fcntl` の `F_GET_RW_HINT` と `F_SET_RW_HINT`）を、Linux master の
+  `fs/fcntl.c` と同じく扱います。ヒントは inode ごとに 1 つなので、同じファイルのどのオープン
+  ファイル記述からも、パイプの両端からも同じものが見え、新しいファイルでは
+  `RWH_WRITE_LIFE_NOT_SET`（0）です。`F_SET_RW_HINT` はどの記述からでも 0 から
+  `RWH_WRITE_LIFE_EXTREME`（5）までを受け取り、次の順に断ります。immutable のファイル（`EPERM`。
+  master で加わりました）、ファイルの持ち主でも `CAP_FOWNER` を持つのでもない呼び出し元
+  （`EPERM`）、読めないアドレス（`EFAULT`）、5 より大きいヒント（`EINVAL`）です。
+  `F_GET_RW_HINT` はヒントを `u64` で書き出します。`O_PATH` のディスクリプタではどちらも
+  `EBADF` で、Linux からなくなった `F_GET_FILE_RW_HINT` と `F_SET_FILE_RW_HINT` は `EINVAL`
+  です。ヒントによって書き込みの仕方は変わりません。
+
 - `/proc/sys/fs/nr_open` と `/proc/sys/fs/pipe-max-size`（どちらも最初は 1048576）は
   マシン全体のもので、`unsigned int` を受け取る root のモード 0644 のファイルです
   （`proc_douintvec_minmax`）。`nr_open` は 64 から 2147483584 まで（それ以外は `EINVAL`）、

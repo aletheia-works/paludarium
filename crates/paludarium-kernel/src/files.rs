@@ -3684,21 +3684,19 @@ fn fifo_named(c: &Context<'_>, path: &[u8], stat: &FileStat) -> bool {
 }
 /// The node of the FIFO `file`, opened at `path`, takes the mode and owner
 /// its open ends now have, while that path still names it (`fchmod`,
-/// `fchown`).
-fn fifo_node_takes_attributes(
-    c: &Context<'_>,
-    file: &Arc<dyn FileHandle>,
-    path: &[u8],
-) -> Result<(), Errno> {
+/// `fchown`). The ends have changed already, as one inode does on Linux, so
+/// a node that cannot follow (its name removed meanwhile) leaves the call's
+/// success as it is, as [`crate::fifo::set_attributes`] does the other way.
+fn fifo_node_takes_attributes(c: &Context<'_>, file: &Arc<dyn FileHandle>, path: &[u8]) {
     let Ok(stat) = file.stat() else {
-        return Ok(());
+        return;
     };
     if !fifo_named(c, path, &stat) {
-        return Ok(());
+        return;
     }
     let fs = c.files.fs();
-    fs.set_owner(path, false, Some(stat.uid), Some(stat.gid))?;
-    fs.set_mode(path, stat.mode & 0o7777)
+    let _ = fs.set_owner(path, false, Some(stat.uid), Some(stat.gid));
+    let _ = fs.set_mode(path, stat.mode & 0o7777);
 }
 /// The open ends of the FIFO at `path` take the mode and owner its node now
 /// has (`chmod`, `chown`).
@@ -3828,7 +3826,7 @@ fn chown_file(
             map.remove(crate::permissions::CAPS);
         });
     }
-    fifo_node_takes_attributes(c, file, path)?;
+    fifo_node_takes_attributes(c, file, path);
     Ok(0)
 }
 /// `chown` of `path`; with `follow` false (`lchown`) a final symbolic link
@@ -3881,7 +3879,8 @@ fn fchmodat2(c: &Context<'_>, a: [u64; 6]) -> Result<u64, Errno> {
             let mode =
                 crate::permissions::chmod(&c.process.credentials, &d.file.stat()?, a[2] as u32)?;
             d.file.set_mode(mode)?;
-            return fifo_node_takes_attributes(c, &d.file, &d.path).map(|()| 0);
+            fifo_node_takes_attributes(c, &d.file, &d.path);
+            return Ok(0);
         }
         let cwd = c
             .files
@@ -4360,7 +4359,8 @@ fn chmod_followed(c: &Context<'_>, target: Followed, mode: u32) -> Result<u64, E
             crate::permissions::want_write(c.files, &d.path, false)?;
             let mode = crate::permissions::chmod(creds, &d.file.stat()?, mode)?;
             d.file.set_mode(mode)?;
-            fifo_node_takes_attributes(c, &d.file, &d.path).map(|()| 0)
+            fifo_node_takes_attributes(c, &d.file, &d.path);
+            Ok(0)
         }
     }
 }
@@ -9060,7 +9060,8 @@ pub(crate) fn run(c: &mut Context<'_>, n: u64, a: [u64; 6]) -> Result<u64, Errno
             let mode =
                 crate::permissions::chmod(&c.process.credentials, &file.stat()?, a[1] as u32)?;
             file.set_mode(mode)?;
-            fifo_node_takes_attributes(c, &file, &path).map(|()| 0)
+            fifo_node_takes_attributes(c, &file, &path);
+            Ok(0)
         }
         452 => fchmodat2(c, a),
         // Extended attributes.

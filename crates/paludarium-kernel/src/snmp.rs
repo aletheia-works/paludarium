@@ -440,7 +440,7 @@ pub(crate) fn snmp6(mib: &Mib) -> String {
 /// An item of `TcpExt:` that is counted, by its place in [`TCP_EXT`]
 /// (`LINUX_MIB_*`). The others stay 0 (see the limitations).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[expect(dead_code, reason = "counted as the events are")]
+#[cfg_attr(not(test), expect(dead_code, reason = "counted as the events are"))]
 pub(crate) enum TcpExt {
     ListenOverflows = 22,
     ListenDrops = 23,
@@ -729,4 +729,27 @@ pub(crate) fn netstat(mib: &Mib) -> String {
         text.push('\n');
     }
     text
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Each counted item has its place among `TcpExt:`'s names.
+    #[test]
+    fn tcp_ext_items_are_at_their_names() {
+        for (item, name) in [
+            (TcpExt::ListenOverflows, "ListenOverflows"),
+            (TcpExt::ListenDrops, "ListenDrops"),
+            (TcpExt::Timeouts, "TCPTimeouts"),
+            (TcpExt::RetransFail, "TCPRetransFail"),
+            (TcpExt::ChallengeAck, "TCPChallengeACK"),
+            (TcpExt::SynChallenge, "TCPSYNChallenge"),
+            (TcpExt::SynRetrans, "TCPSynRetrans"),
+            (TcpExt::AckSkippedChallenge, "TCPACKSkippedChallenge"),
+            (TcpExt::WinProbe, "TCPWinProbe"),
+        ] {
+            assert_eq!(TCP_EXT[item as usize], name, "{item:?}");
+        }
+    }
 }

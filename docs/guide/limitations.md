@@ -310,7 +310,8 @@ still follow 7.0 and are moving to master
   memory. Of `netstat`, every count is 0: nothing here counts the items
   of `TcpExt` (such as TCP's timeouts, SYNs sent again, challenge ACKs and
   full listen queues), of `IpExt` (IP's octets and packets by kind) or of
-  `MPTcpExt` (there are no MPTCP sockets). TCP's segments are those of the guest's own connections, on
+  `MPTcpExt` (there are no MPTCP sockets).
+  TCP's segments are those of the guest's own connections, on
   the loopback and between network namespaces: a connection to the outside
   counts in `ActiveOpens` and `CurrEstab` alone, as its segments are the
   host's, and neither its failure nor its reset counts. A SYN that leaves

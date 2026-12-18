@@ -262,53 +262,57 @@ int main(void) {
     out("linkat a removed file", linkat(fd, "", AT_FDCWD, path, AT_EMPTY_PATH));
     close(fd);
     // Through io_uring: the same errors, a file with no name and its names.
-    if (ring_start())
-        return 2;
-    static const char *opens[] = {"uring openat", "uring openat2"};
-    char what[96];
-    for (int two = 0; two < 2; two++) {
-        const char *call = opens[two];
-        snprintf(what, sizeof what, "%s O_TMPFILE O_RDONLY", call);
-        out(what, uring_open(two, AT_FDCWD, top, O_TMPFILE | O_RDONLY, 0600));
-        snprintf(what, sizeof what, "%s O_TMPFILE O_CREAT", call);
-        out(what, uring_open(two, AT_FDCWD, top, O_TMPFILE | O_CREAT | O_RDWR, 0600));
-        snprintf(what, sizeof what, "%s __O_TMPFILE alone", call);
-        out(what, uring_open(two, AT_FDCWD, top, 020000000 | O_RDWR, 0600));
-        snprintf(path, sizeof path, "%s/file", top);
-        close(open(path, O_CREAT | O_WRONLY, 0600));
-        snprintf(what, sizeof what, "%s O_TMPFILE of a file", call);
-        out(what, uring_open(two, AT_FDCWD, path, O_TMPFILE | O_RDWR, 0600));
-        unlink(path);
-        snprintf(what, sizeof what, "%s O_TMPFILE in /proc", call);
-        out(what, uring_open(two, AT_FDCWD, "/proc", O_TMPFILE | O_RDWR, 0600));
-        umask(022);
-        fd = uring_open(two, AT_FDCWD, top, O_TMPFILE | O_RDWR, 0666);
-        snprintf(what, sizeof what, "%s O_TMPFILE O_RDWR", call);
-        out(what, fd >= 0 ? 0 : -1);
-        status(what, fd);
-        shown(what, fd);
-        out("write", write(fd, "uring", 5));
-        snprintf(path, sizeof path, "%s/uring-%d", top, two);
-        snprintf(what, sizeof what, "%s: linkat AT_EMPTY_PATH", call);
-        out(what, linkat(fd, "", AT_FDCWD, path, AT_EMPTY_PATH));
-        status(what, fd);
-        shown(what, fd);
+    // A ring refused (seccomp, io_uring_disabled) says so and skips
+    // only these rows.
+    if (ring_start()) {
+        printf("uring unavailable\n");
+    } else {
+        static const char *opens[] = {"uring openat", "uring openat2"};
+        char what[96];
+        for (int two = 0; two < 2; two++) {
+            const char *call = opens[two];
+            snprintf(what, sizeof what, "%s O_TMPFILE O_RDONLY", call);
+            out(what, uring_open(two, AT_FDCWD, top, O_TMPFILE | O_RDONLY, 0600));
+            snprintf(what, sizeof what, "%s O_TMPFILE O_CREAT", call);
+            out(what, uring_open(two, AT_FDCWD, top, O_TMPFILE | O_CREAT | O_RDWR, 0600));
+            snprintf(what, sizeof what, "%s __O_TMPFILE alone", call);
+            out(what, uring_open(two, AT_FDCWD, top, 020000000 | O_RDWR, 0600));
+            snprintf(path, sizeof path, "%s/file", top);
+            close(open(path, O_CREAT | O_WRONLY, 0600));
+            snprintf(what, sizeof what, "%s O_TMPFILE of a file", call);
+            out(what, uring_open(two, AT_FDCWD, path, O_TMPFILE | O_RDWR, 0600));
+            unlink(path);
+            snprintf(what, sizeof what, "%s O_TMPFILE in /proc", call);
+            out(what, uring_open(two, AT_FDCWD, "/proc", O_TMPFILE | O_RDWR, 0600));
+            umask(022);
+            fd = uring_open(two, AT_FDCWD, top, O_TMPFILE | O_RDWR, 0666);
+            snprintf(what, sizeof what, "%s O_TMPFILE O_RDWR", call);
+            out(what, fd >= 0 ? 0 : -1);
+            status(what, fd);
+            shown(what, fd);
+            out("write", write(fd, "uring", 5));
+            snprintf(path, sizeof path, "%s/uring-%d", top, two);
+            snprintf(what, sizeof what, "%s: linkat AT_EMPTY_PATH", call);
+            out(what, linkat(fd, "", AT_FDCWD, path, AT_EMPTY_PATH));
+            status(what, fd);
+            shown(what, fd);
+            close(fd);
+        }
+        // A name by IORING_OP_LINKAT, the worker linking with the submitter's
+        // credentials; and not for a file made with O_EXCL.
+        fd = uring_open(1, AT_FDCWD, top, O_TMPFILE | O_RDWR, 0600);
+        snprintf(path, sizeof path, "%s/uring-linkat", top);
+        out("uring linkat AT_EMPTY_PATH", uring_link(fd, path));
+        status("uring linkat", fd);
+        shown("uring linkat", fd);
         close(fd);
+        fd = uring_open(0, AT_FDCWD, top, O_TMPFILE | O_EXCL | O_RDWR, 0600);
+        snprintf(path, sizeof path, "%s/uring-excl", top);
+        out("uring linkat O_EXCL", uring_link(fd, path));
+        close(fd);
+        printf("directory: entries %d\n", entries());
+        umask(0);
     }
-    // A name by IORING_OP_LINKAT, the worker linking with the submitter's
-    // credentials; and not for a file made with O_EXCL.
-    fd = uring_open(1, AT_FDCWD, top, O_TMPFILE | O_RDWR, 0600);
-    snprintf(path, sizeof path, "%s/uring-linkat", top);
-    out("uring linkat AT_EMPTY_PATH", uring_link(fd, path));
-    status("uring linkat", fd);
-    shown("uring linkat", fd);
-    close(fd);
-    fd = uring_open(0, AT_FDCWD, top, O_TMPFILE | O_EXCL | O_RDWR, 0600);
-    snprintf(path, sizeof path, "%s/uring-excl", top);
-    out("uring linkat O_EXCL", uring_link(fd, path));
-    close(fd);
-    printf("directory: entries %d\n", entries());
-    umask(0);
     // O_TMPFILE of a descriptor's directory, and a name taken.
     int dfd = open(top, O_DIRECTORY | O_RDONLY);
     fd = openat(dfd, ".", O_TMPFILE | O_RDWR, 0600);
@@ -339,8 +343,10 @@ int main(void) {
             // Through io_uring: a directory it cannot write, and its own
             // file, opened by a worker with its credentials, which linkat
             // takes as its own.
-            if (ring_start())
-                _exit(7);
+            if (ring_start()) {
+                printf("nobody: uring unavailable\n");
+                _exit(0);
+            }
             snprintf(path, sizeof path, "%s/closed", top);
             out("nobody: uring openat in a closed directory",
                 uring_open(0, AT_FDCWD, path, O_TMPFILE | O_RDWR, 0600));

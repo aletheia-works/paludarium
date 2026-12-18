@@ -277,7 +277,7 @@ still follow 7.0 and are moving to master
   loopback. No error, multicast or drop is counted but `tx_dropped` of a
   veth end without its carrier, and of that only what goes at once, not
   the requests that ARP and neighbour discovery send again on their
-  timers, nor a TCP segment.
+  timers.
 - **`/proc/net`, in part**: it has `anycast6`, `arp`, `dev`, `dev_mcast`,
   `if_inet6`, `igmp`, `igmp6`, `ipv6_route`, `mcfilter`, `mcfilter6`,
   `protocols`, `route`, `snmp`, `snmp6`, `sockstat`, `sockstat6` and those
@@ -2346,8 +2346,11 @@ still follow 7.0 and are moving to master
   (`RTN_ANYCAST`), where Linux's finds it: a lookup of one
   (`RTM_GETROUTE`) gives the route of its prefix, and a packet to one
   goes out as that route takes it, where Linux takes it in.
-  A connection across a pair goes on after an end goes down, goes or moves,
-  or the address or route it took goes, where Linux's packets stop. A connection to an address nobody answers ARP or neighbour discovery for fails
+  A TCP segment that finds no route when it is first sent across a pair
+  counts as sent and lost, and is retransmitted on the retransmission
+  timer, so the connection's timeout gives `ETIMEDOUT` or the route's
+  error. Linux keeps such a segment unsent and tries it again on the
+  probe timer. A connection to an address nobody answers ARP or neighbour discovery for fails
   3 seconds after each connect, where Linux's attempts made while the
   neighbour is resolving fail together. An end's neighbour is answered or
   not as the peer would answer when it begins to resolve or to delay,

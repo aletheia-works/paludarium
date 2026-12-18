@@ -7073,6 +7073,8 @@ fn notify(network: &Network, notices: Vec<Notice>, except: Option<&NetlinkSocket
     if notices.is_empty() {
         return;
     }
+    // What the change does to the connections across veth pairs.
+    crate::inet::recheck_crossings();
     let members = network.netlink.route.members();
     // `do_one_broadcast` also sends to the sockets with
     // `NETLINK_LISTEN_ALL_NSID` of each namespace that has an ID for this

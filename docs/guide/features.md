@@ -8514,6 +8514,15 @@ kernel.
     15 timeouts (`tcp_retries2`), or 8 for one whose socket has closed. A
     reset that is dropped leaves the connection open; each segment it
     sends then gets another.
+  - Across a veth pair, what a connection sends is lost in the same way
+    while its path is gone: an end down, gone or moved to another
+    namespace, the peer's address gone, or no route. The path is looked
+    at again after each change of a namespace's links, addresses or routes,
+    as Linux's cached routes are (`ipv4_dst_check`, `ip6_dst_check`). A
+    retransmission that finds no route is not sent, and its error is what
+    the connection ends with at its timeout, in place of `ETIMEDOUT`
+    (`sk_err_soft`); an acknowledgement clears it. When the path comes
+    back, the next retransmission gets through.
   - What a side ends with, as it goes into `TIME_WAIT` or its `LAST_ACK`
     ends, is kept for the next connection between the same two addresses
     in its network namespace, as Linux's `tcp_metrics` keeps it

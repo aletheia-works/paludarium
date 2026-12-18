@@ -29,6 +29,8 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, Weak};
 
 mod arrival;
+mod crossing;
+pub(crate) use crossing::recheck as recheck_crossings;
 pub(crate) mod frames;
 pub(crate) mod icmp_limit;
 mod sources;
@@ -6269,6 +6271,10 @@ impl InetSocket {
                 }),
             ),
         );
+        if let Some(client) = client {
+            let (hash, bound) = (client.lock().txhash, client.options().device);
+            Self::watch_crossing((client, hash, bound), &child, link, (from, to, veth, dif));
+        }
         if open {
             listen.ready.push_back(child);
             listen.arrivals += 1;
@@ -6593,6 +6599,41 @@ impl InetSocket {
         let now = self.now().unwrap_or(0) / 1000;
         let shake = arrival::Shake::answer(&names, now, now);
         sent.syn_kept(filter, way, window, shake, &self.host)
+    }
+    /// Watches the connection `link` from `client` (with its flow hash and
+    /// the device it is bound to) at `from` to `child` at `to`, if it goes
+    /// out through the veth end `veth` and comes in on `dif` there
+    /// ([`crossing::watch`]).
+    fn watch_crossing(
+        (client, hash, bound): (&InetSocket, u32, u32),
+        child: &InetSocket,
+        link: &OnceLock<Arc<Link>>,
+        (from, to, veth, dif): (SocketAddr, SocketAddr, Option<i32>, u32),
+    ) {
+        let (Some(out), Some(joined)) = (veth, link.get()) else {
+            return;
+        };
+        crossing::watch(
+            joined,
+            [
+                crossing::End {
+                    network: Arc::downgrade(&client.network),
+                    own: from,
+                    peer: to,
+                    bound,
+                    out,
+                    hash,
+                },
+                crossing::End {
+                    network: Arc::downgrade(&child.network),
+                    own: to,
+                    peer: from,
+                    bound: child.options().device,
+                    out: dif.cast_signed(),
+                    hash: 0,
+                },
+            ],
+        );
     }
     /// Tells its connection, if its state `s` has one, of its `options`;
     /// and a listener's requests the least TTL or hop limit it takes, which
@@ -7038,6 +7079,12 @@ impl InetSocket {
                     names,
                     self.network.ways(there, veth, dif, from),
                 ),
+            );
+            Self::watch_crossing(
+                (self, s.txhash, options.device),
+                &child,
+                &link,
+                (from, to, veth, dif),
             );
             if open {
                 listen.ready.push_back(child);

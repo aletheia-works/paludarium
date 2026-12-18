@@ -1042,6 +1042,14 @@ impl Side {
             self.loss.prr_out += segments;
         }
     }
+    /// `tcp_retransmit_skb`'s marks of the segment at `at` where it was
+    /// not sent: the first attempt's stamp, the segment's own send time,
+    /// counts all the same.
+    pub(super) fn attempted(&mut self, at: usize) {
+        let sent = self.in_flight[at];
+        self.loss.stamp.get_or_insert(sent.at / MS);
+        self.loss.undo_resent = self.loss.undo_resent.max(0) + sent.segments as i32;
+    }
     /// `tcp_retransmit_skb`'s marks of the segment at `at`.
     pub(super) fn resent(&mut self, at: usize) {
         let sent = &mut self.in_flight[at];

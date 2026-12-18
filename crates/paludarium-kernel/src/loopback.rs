@@ -21,6 +21,7 @@ use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, Weak};
 
 pub(crate) mod segments;
+pub(crate) use segments::Path;
 use segments::{Counts, Flows, Push, Request, Stamper, Tap, Verdict};
 
 const EADDRINUSE: Errno = Errno(98);
@@ -423,7 +424,7 @@ impl Link {
         own.take(usize::MAX);
         if !gone(own) {
             own.fail(match verdict {
-                Verdict::TimedOut => ETIMEDOUT,
+                Verdict::TimedOut(soft) => soft.map_or(ETIMEDOUT, Errno),
                 Verdict::Reset if waiting => Errno::EPIPE,
                 Verdict::Reset => ECONNRESET,
             });
@@ -443,8 +444,12 @@ impl Link {
         let sent = flows.take_sent();
         for (way, lens) in self.ways.iter().zip(sent) {
             if let Some(way) = way {
-                for len in lens {
-                    way.count(len as usize);
+                for (len, path) in lens {
+                    match path {
+                        Path::Open | Path::Discarded => way.count(len as usize),
+                        Path::NoCarrier => way.tx.drop_one(),
+                        Path::Unrouted(_) => {}
+                    }
                 }
             }
         }
@@ -591,6 +596,20 @@ impl Link {
         let short = [0, 1].map(|to| self.sender(1 - to).ttl < self.sender(to).least);
         let answers = [0, 1].map(|to| self.sender(1 - to).answer_ttl < self.sender(to).least);
         self.with_flows(|flows, now| flows.set_short(short, answers, now));
+    }
+    /// What becomes of each side's segments from now on, by the paths
+    /// they take ([`Path`]).
+    pub(crate) fn set_paths(&self, paths: [Path; 2]) {
+        self.with_flows(|flows, now| flows.set_paths(paths, now));
+    }
+    /// The host's monotonic clock now, in nanoseconds.
+    pub(crate) fn clock(&self) -> Option<u64> {
+        self.host.clock(paludarium_host::ClockId::Monotonic).ok()
+    }
+    /// Whether its sides send through veth ends, so that their paths may
+    /// change.
+    pub(crate) fn crosses(&self) -> bool {
+        self.ways.iter().flatten().any(|way| way.rx.is_some())
     }
     pub(crate) fn sender(&self, side: usize) -> Sender {
         *self.senders[side]

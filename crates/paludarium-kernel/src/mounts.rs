@@ -608,13 +608,14 @@ fn move_mount_call(c: &mut Context<'_>, a: [u64; 6]) -> Result<u64, Errno> {
     crate::files::seen_where_mounted(c, Some(&from), &to)?;
     let namespaced = crate::files::telling_types(c, &[&from, &to]);
     let beneath = flags & MOVE_MOUNT_BENEATH != 0;
-    c.files.relocate(crate::files::Relocation::Move, |paths| {
-        if beneath {
-            namespaced.move_mount_beneath(&from, follow_from, &to, follow_to, paths)
-        } else {
-            namespaced.move_mount_following(&from, follow_from, &to, follow_to, paths)
-        }
-    })?;
+    c.files
+        .relocate(crate::files::Relocation::Move, |paths, _| {
+            if beneath {
+                namespaced.move_mount_beneath(&from, follow_from, &to, follow_to, paths)
+            } else {
+                namespaced.move_mount_following(&from, follow_from, &to, follow_to, paths)
+            }
+        })?;
     Ok(0)
 }
 
@@ -911,9 +912,10 @@ fn move_mount(
     }
     crate::files::seen_where_mounted(c, Some(&source), target)?;
     let namespaced = crate::files::telling_types(c, &[&source, target]);
-    c.files.relocate(crate::files::Relocation::Move, |paths| {
-        namespaced.move_mount(&source, target, paths)
-    })?;
+    c.files
+        .relocate(crate::files::Relocation::Move, |paths, _| {
+            namespaced.move_mount(&source, target, paths)
+        })?;
     Ok(0)
 }
 
@@ -943,9 +945,10 @@ fn pivot_root(c: &mut Context<'_>, new: u64, put_old: u64) -> Result<u64, Errno>
     };
     let root = c.files.root();
     let namespaced = c.files.namespaced();
-    c.files.relocate(crate::files::Relocation::Pivot, |paths| {
-        namespaced.pivot_root(&new, &put_old, &root, paths)
-    })?;
+    c.files
+        .relocate(crate::files::Relocation::Pivot, |paths, _| {
+            namespaced.pivot_root(&new, &put_old, &root, paths)
+        })?;
     Ok(0)
 }
 
@@ -1885,8 +1888,8 @@ fn umount(c: &mut Context<'_>, ptr: u64, flags: u64) -> Result<u64, Errno> {
         // directories do.
         let mut kept = Vec::new();
         c.files
-            .relocate(crate::files::Relocation::Detach, |paths| {
-                let (placed, pins) = namespaced.detach_root(flags & MNT_DETACH != 0, paths)?;
+            .relocate(crate::files::Relocation::Detach, |paths, on| {
+                let (placed, pins) = namespaced.detach_root(flags & MNT_DETACH != 0, paths, on)?;
                 kept = pins;
                 Ok(placed)
             })?;
@@ -1903,8 +1906,8 @@ fn umount(c: &mut Context<'_>, ptr: u64, flags: u64) -> Result<u64, Errno> {
     // Each process on a mount that goes stays on it, now alone.
     let mut kept = Vec::new();
     c.files
-        .relocate(crate::files::Relocation::Detach, |paths| {
-            let (placed, pins) = namespaced.umount_keeping(found.id, paths)?;
+        .relocate(crate::files::Relocation::Detach, |paths, on| {
+            let (placed, pins) = namespaced.umount_keeping(found.id, paths, on)?;
             kept = pins;
             Ok(placed)
         })?;

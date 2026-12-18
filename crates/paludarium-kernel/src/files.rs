@@ -194,6 +194,9 @@ pub struct Files {
     /// The mounts the working directory and the root left, shared with
     /// them ([`Left`]).
     left: Arc<Mutex<Lefts>>,
+    /// The mounts the working directory and the root are on, shared with
+    /// them ([`OnMounts`]).
+    on: Arc<Mutex<OnMounts>>,
     /// The page caches of the files mapped shared, which `fs` keeps its
     /// files in step with; one for the whole machine.
     pub(crate) caches: Arc<crate::page_cache::PageCaches>,
@@ -427,10 +430,16 @@ impl Default for Files {
             root: Arc::default(),
             root_pin: Arc::default(),
             left: Arc::default(),
+            on: Arc::default(),
             caches,
             host: None,
             opener: Opener::default(),
             jumps: std::cell::RefCell::default(),
+        };
+        let unique = files.machine_fs().mount_unique(b"/");
+        *files.on.lock().unwrap_or_else(PoisonError::into_inner) = OnMounts {
+            cwd: unique,
+            root: unique,
         };
         files.caches.add_fs_struct(files.view());
         files
@@ -461,6 +470,15 @@ struct Lefts {
     cwd: Option<Left>,
     root: Option<Left>,
 }
+/// The unique IDs of the mounts the working directory and the root are
+/// on, taken where each was set, as Linux's `fs->pwd` and `fs->root` keep
+/// the mount with the directory: a mount put on top of one later does not
+/// change it, nor does a move of the mount. `None` where nothing told.
+#[derive(Clone, Copy, Default)]
+struct OnMounts {
+    cwd: Option<u64>,
+    root: Option<u64>,
+}
 /// The mounts a process sees ([`FilesView::mount_view`]).
 pub(crate) struct MountView {
     /// The filesystem of its mount namespace, from its root.
@@ -482,6 +500,7 @@ pub(crate) struct FilesView {
     /// which a move of them takes along ([`Files::relocate`]).
     root_pin: std::sync::Weak<Mutex<Option<paludarium_vfs::MountPin>>>,
     left: std::sync::Weak<Mutex<Lefts>>,
+    on: std::sync::Weak<Mutex<OnMounts>>,
     home: std::sync::Weak<Mutex<Option<crate::page_cache::Hold>>>,
     space: std::sync::Weak<Mutex<Space>>,
     umask: std::sync::Weak<AtomicU32>,
@@ -527,6 +546,14 @@ impl FilesView {
     pub(crate) fn cwd(&self) -> Option<Vec<u8>> {
         let cwd = self.cwd.upgrade()?;
         Some(cwd.lock().unwrap_or_else(PoisonError::into_inner).clone())
+    }
+    /// The unique IDs of the mounts the root and the working directory are
+    /// on ([`OnMounts`]).
+    fn on_mounts(&self) -> (Option<u64>, Option<u64>) {
+        self.on.upgrade().map_or((None, None), |on| {
+            let on = on.lock().unwrap_or_else(PoisonError::into_inner);
+            (on.root, on.cwd)
+        })
     }
     /// The root, a path from the machine's root (`/` unless `chroot`
     /// moved it).
@@ -657,6 +684,9 @@ impl FilesView {
         // already; its new path may not, as the topmost mount there can be
         // another (one moved beneath).
         let stays = how == Relocation::Move;
+        let root_on = (how == Relocation::Pivot)
+            .then(|| machine.mount_unique(&root))
+            .flatten();
         if let Some(pin) = self.root_pin.upgrade().filter(|_| !stays) {
             *pin.lock().unwrap_or_else(PoisonError::into_inner) = machine.mount_pin(&root);
         }
@@ -672,7 +702,21 @@ impl FilesView {
             );
             drop(last);
         }
-        *cwd_cell.lock().unwrap_or_else(PoisonError::into_inner) = cwd.to_vec();
+        let was = std::mem::replace(
+            &mut *cwd_cell.lock().unwrap_or_else(PoisonError::into_inner),
+            cwd.to_vec(),
+        );
+        // `pivot_root` puts the old root's users on the new root's mount;
+        // a move or an unmount leaves each on the mount it was on.
+        if how == Relocation::Pivot
+            && let Some(on) = self.on.upgrade()
+        {
+            let mut on = on.lock().unwrap_or_else(PoisonError::into_inner);
+            on.root = root_on;
+            if was != cwd {
+                on.cwd = machine.mount_unique(cwd);
+            }
+        }
     }
 }
 impl Files {
@@ -681,12 +725,13 @@ impl Files {
     /// mounts (Linux's dentries go with a moved mount, and
     /// `chroot_fs_refs` puts the old root's users on the new one): `place`
     /// gets each root and then its working directory, from the machine's
-    /// root, and gives back where they now are; `how` says what holds
-    /// each keeps ([`Relocation`]).
+    /// root, with the unique IDs of the mounts they are on ([`OnMounts`]),
+    /// and gives back where they now are; `how` says what holds each keeps
+    /// ([`Relocation`]).
     pub(crate) fn relocate(
         &self,
         how: Relocation,
-        place: impl FnOnce(&[Vec<u8>]) -> Result<Vec<Vec<u8>>, Errno>,
+        place: impl FnOnce(&[Vec<u8>], &[Option<u64>]) -> Result<Vec<Vec<u8>>, Errno>,
     ) -> Result<(), Errno> {
         let _moving = self.caches.moving_paths();
         let table = self.mount_table();
@@ -705,11 +750,14 @@ impl Files {
             }) && seen.insert(v.root.as_ptr().addr())
         });
         let mut paths = Vec::with_capacity(views.len() * 2);
+        let mut mounts = Vec::with_capacity(views.len() * 2);
         for v in &views {
             paths.push(v.root().unwrap_or_else(|| b"/".to_vec()));
             paths.push(v.cwd().unwrap_or_else(|| b"/".to_vec()));
+            let (root, cwd) = v.on_mounts();
+            mounts.extend([root, cwd]);
         }
-        let placed = place(&paths)?;
+        let placed = place(&paths, &mounts)?;
         for ((v, pair), was) in views.iter().zip(placed.chunks(2)).zip(paths.chunks(2)) {
             // An unmount leaves alone those not on a mount it takes.
             if how == Relocation::Detach && pair == was {
@@ -804,6 +852,7 @@ impl Files {
             root: Arc::downgrade(&self.root),
             root_pin: Arc::downgrade(&self.root_pin),
             left: Arc::downgrade(&self.left),
+            on: Arc::downgrade(&self.on),
             home: Arc::downgrade(&self.home),
             space: Arc::downgrade(&self.space),
             umask: Arc::downgrade(&self.umask),
@@ -930,7 +979,10 @@ impl Files {
             *space = Space::new(lower, table, &self.caches);
         }
         let root = self.root();
-        if root != b"/" {
+        if root == b"/" {
+            self.on.lock().unwrap_or_else(PoisonError::into_inner).root =
+                self.machine_fs().mount_unique(&root);
+        } else {
             let _ = self.set_root(root);
         }
         let cwd = self
@@ -978,6 +1030,7 @@ impl Files {
     pub(crate) fn set_root(&self, path: Vec<u8>) -> Result<(), Errno> {
         let machine = self.machine_fs();
         let pin = machine.mount_pin(&path);
+        self.on.lock().unwrap_or_else(PoisonError::into_inner).root = machine.mount_unique(&path);
         let root = if path == b"/" {
             None
         } else {
@@ -1012,6 +1065,7 @@ impl Files {
     /// root that left a mount.
     fn change_directory_out(&self, path: Vec<u8>, out: Option<Option<Left>>) {
         let home = self.caches.hold(&*self.fs(), &path);
+        let mount = self.machine_fs().mount_unique(&path);
         let root = self.root();
         // Locked as [`Renaming::apply`] locks them.
         let mut left = self.left.lock().unwrap_or_else(PoisonError::into_inner);
@@ -1026,6 +1080,7 @@ impl Files {
             None
         };
         *cwd = path;
+        self.on.lock().unwrap_or_else(PoisonError::into_inner).cwd = mount;
         drop((cwd, left));
         let last = std::mem::replace(
             &mut *self.home.lock().unwrap_or_else(PoisonError::into_inner),
@@ -2027,6 +2082,9 @@ impl Files {
                     .lock()
                     .unwrap_or_else(PoisonError::into_inner)
                     .clone(),
+            ));
+            child.on = Arc::new(Mutex::new(
+                *self.on.lock().unwrap_or_else(PoisonError::into_inner),
             ));
             child.space = Arc::new(Mutex::new(
                 self.space

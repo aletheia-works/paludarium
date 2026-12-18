@@ -2000,7 +2000,8 @@ still follow 7.0 and are moving to master
   same reason a lookup from a working directory entered before a mount was put
   on top of it, or from one in a mount moved beneath another
   (`MOVE_MOUNT_BENEATH`), finds the files of the mount on top, where Linux
-  finds those of the mount it entered. A mount ID is the lowest free one
+  finds those of the mount it entered; once `MNT_DETACH` takes the mount on
+  top away, it is on the mount it entered again, as on Linux. A mount ID is the lowest free one
   from 21, and the root's parent is shown as 1. A bind mount keeps its source by
   path: when its source is removed it shows nothing, where Linux keeps the deleted
   directory and mountinfo marks it `//deleted`. A descriptor's mount ID (`statx` with

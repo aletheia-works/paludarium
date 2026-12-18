@@ -19099,6 +19099,18 @@ static int mt_inner(const char *self) {
     char shown[64];
     printf(" getcwd=%s\n", syscall(SYS_getcwd, shown, sizeof shown) < 0 ? "-" : shown);
     if (chdir(mt_base)) return 76;
+    /* A working directory entered before a mount covered it is on the
+       mount below, which detaching the mount on top leaves it on. */
+    if (chdir(m)) return 77;
+    printf("held under mount=%d", mt_result(mount("none", m, "tmpfs", 0, NULL)));
+    fd = open(inside, O_WRONLY | O_CREAT, 0600);
+    printf(" file=%d", fd < 0 ? errno : 0);
+    if (fd >= 0) close(fd);
+    printf(" detach=%d", mt_result(umount2(m, MNT_DETACH)));
+    printf(" here=%d", access("f", F_OK) ? errno : 0);
+    long named = syscall(SYS_getcwd, shown, sizeof shown);
+    printf(" getcwd=%d\n", named > 0 && !strcmp(shown, m));
+    if (chdir(mt_base)) return 76;
     /* A mount moved onto the working directory's directory leaves the
        working directory on the mount under it: not busy for it. */
     if (chdir(m)) return 92;

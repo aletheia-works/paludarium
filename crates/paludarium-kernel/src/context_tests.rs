@@ -679,6 +679,33 @@ fn a_working_directory_stays_on_a_detached_mount() {
     assert_eq!(e.bytes(BUF, n.max(0) as usize), b"(unreachable)/\0");
 }
 
+/// A working directory entered before a mount covered it is on the mount
+/// below, as Linux's `fs->pwd` keeps the mount it was set on: `umount2`
+/// with `MNT_DETACH` of the mount on top leaves it where it was.
+#[test]
+fn a_working_directory_under_a_detached_mount_stays_below() {
+    const UMOUNT2: u64 = 166;
+    const CHDIR: u64 = 80;
+    const ACCESS: u64 = 21;
+    const GETCWD: u64 = 79;
+    const O_CREAT: u64 = 0o100;
+    let mut e = Env::new();
+    let m = e.put("/m");
+    assert_eq!(e.call(MKDIR, [m, 0o755, 0, 0, 0, 0]), 0);
+    assert_eq!(e.call(CHDIR, [m, 0, 0, 0, 0, 0]), 0);
+    let kind = e.put("tmpfs");
+    assert_eq!(e.call(MOUNT, [kind, m, kind, 0, 0, 0]), 0);
+    let inner = e.put("/m/f");
+    let fd = e.call(OPEN, [inner, O_WRONLY | O_CREAT, 0o644, 0, 0, 0]);
+    assert!(fd >= 0, "{fd}");
+    e.close(fd);
+    assert_eq!(e.call(UMOUNT2, [m, 2, 0, 0, 0, 0]), 0);
+    let name = e.put("f");
+    assert_eq!(e.call(ACCESS, [name, 0, 0, 0, 0, 0]), -2);
+    let n = e.call(GETCWD, [BUF, 64, 0, 0, 0, 0]);
+    assert_eq!(e.bytes(BUF, n.max(0) as usize), b"/m\0");
+}
+
 /// The context of a mount `FSMOUNT_NAMESPACE` made still reconfigures its
 /// superblock once the namespace has ended, as a Linux context holds the
 /// superblock.

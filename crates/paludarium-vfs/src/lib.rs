@@ -266,6 +266,12 @@ pub trait FileSystem: HostFs {
     fn mount_pin(&self, _path: &[u8]) -> Option<MountPin> {
         None
     }
+    /// The unique ID (`mnt_id_unique`) of the mount holding `path` now, the
+    /// mount a working directory or a root set there is on, as Linux's
+    /// `struct path` keeps its mount: none where there are no mounts.
+    fn mount_unique(&self, _path: &[u8]) -> Option<u64> {
+        None
+    }
     /// `statfs`'s `f_flags` for `path`: `ST_VALID`, and `ST_RELATIME` as
     /// mountinfo shows.
     fn statfs_flags(&self, _path: &[u8]) -> u64 {

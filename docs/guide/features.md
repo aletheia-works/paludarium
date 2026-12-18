@@ -3857,7 +3857,9 @@ kernel.
   open files still reading and writing, each apart from the mount it was
   on (`umount_mnt`): a working directory or a root on one stays there,
   where names from it still lead, and `getcwd` marks it `(unreachable)`
-  when the root is not on it. `MNT_EXPIRE` (`EINVAL` with
+  when the root is not on it. Each is on the mount it was entered on, as
+  Linux's `struct path` keeps it: one entered before the mount was put on
+  top stays on the mount under it. `MNT_EXPIRE` (`EINVAL` with
   `MNT_FORCE` or `MNT_DETACH`, or of the caller's root) marks a mount no one
   uses (`EAGAIN`) and unmounts it the next time; a lookup that ends on the
   mount, or the close of a file on it, clears the mark, as Linux's `mntput`

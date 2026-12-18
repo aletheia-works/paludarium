@@ -2064,6 +2064,9 @@ impl FileSystem for CoherentFs {
     fn mount_pin(&self, path: &[u8]) -> Option<paludarium_vfs::MountPin> {
         self.inner.mount_pin(path)
     }
+    fn mount_unique(&self, path: &[u8]) -> Option<u64> {
+        self.inner.mount_unique(path)
+    }
     fn mount_writer(&self, path: &[u8], follow: bool) -> Option<paludarium_vfs::MountPin> {
         self.inner.mount_writer(path, follow)
     }

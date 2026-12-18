@@ -410,33 +410,44 @@ struct Hidden {
     name: std::ffi::OsString,
     key: Key,
     /// Whether it may take a name while it has none: made without
-    /// `O_EXCL` and never named yet, as Linux's `I_LINKABLE`. Held while
-    /// `link_file` checks and names it, as Linux holds the inode's lock.
-    linkable: Mutex<bool>,
+    /// `O_EXCL` and never named yet, as Linux's `I_LINKABLE`. Its lock is
+    /// the file's, as Linux's inode lock: `link_file` holds it while it
+    /// checks and names the file, and the removal of a name of the file
+    /// ([`NativeFs::name_lock`]) while it removes it.
+    linkable: Arc<Mutex<bool>>,
 }
 #[cfg(target_os = "macos")]
 impl Drop for Hidden {
     fn drop(&mut self) {
         let _ = rustix::fs::unlinkat(&self.dir, &self.name, rustix::fs::AtFlags::empty());
-        hidden_files().remove(&self.key);
+        if hidden_files().remove(&self.key).is_some() {
+            HIDDEN_COUNT.fetch_sub(1, std::sync::atomic::Ordering::Release);
+        }
     }
 }
-/// The host files that have a [`Hidden`] name.
+/// The host files that have a [`Hidden`] name, with their locks.
 #[cfg(target_os = "macos")]
-fn hidden_files() -> std::sync::MutexGuard<'static, std::collections::HashSet<Key>> {
-    static HIDDEN_FILES: std::sync::OnceLock<Mutex<std::collections::HashSet<Key>>> =
-        std::sync::OnceLock::new();
+type HiddenFiles = std::collections::HashMap<Key, Arc<Mutex<bool>>>;
+#[cfg(target_os = "macos")]
+fn hidden_files() -> std::sync::MutexGuard<'static, HiddenFiles> {
+    static HIDDEN_FILES: std::sync::OnceLock<Mutex<HiddenFiles>> = std::sync::OnceLock::new();
     HIDDEN_FILES
         .get_or_init(Mutex::default)
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
 }
+/// How many entries [`hidden_files`] has, so that `stat` and the removal
+/// of a name take its lock only while there is one.
+#[cfg(target_os = "macos")]
+static HIDDEN_COUNT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 /// The count of links the guest sees for the host file `key` with `links`:
 /// one less for a file with a [`Hidden`] name.
 #[cfg(unix)]
 fn shown_links(key: Key, links: u64) -> u64 {
     #[cfg(target_os = "macos")]
-    if hidden_files().contains(&key) {
+    if HIDDEN_COUNT.load(std::sync::atomic::Ordering::Acquire) != 0
+        && hidden_files().contains_key(&key)
+    {
         return links.saturating_sub(1);
     }
     let _ = key;
@@ -904,6 +915,18 @@ impl NativeFs {
         Ok((parent, name))
     }
 }
+impl NativeFs {
+    /// The lock of the file at `p` if it has a [`Hidden`] name, for the
+    /// removal of that name ([`Hidden::linkable`]); none otherwise.
+    #[cfg(target_os = "macos")]
+    fn name_lock(&self, p: &[u8]) -> Option<Arc<Mutex<bool>>> {
+        if HIDDEN_COUNT.load(std::sync::atomic::Ordering::Acquire) == 0 {
+            return None;
+        }
+        let key = self.key(p, false).ok()?;
+        hidden_files().get(&key).cloned()
+    }
+}
 impl HostFs for NativeFs {
     /// A file with no name in the directory `dir`, with the access and
     /// `O_APPEND` of `flags` and exactly the permission bits of `mode`. On
@@ -969,12 +992,15 @@ impl HostFs for NativeFs {
         let key = key?;
         #[cfg(target_os = "macos")]
         let hidden = {
-            hidden_files().insert(key);
+            let linkable = Arc::new(Mutex::new(flags & 0o200 == 0));
+            if hidden_files().insert(key, Arc::clone(&linkable)).is_none() {
+                HIDDEN_COUNT.fetch_add(1, std::sync::atomic::Ordering::Release);
+            }
             Hidden {
                 dir: std::os::fd::OwnedFd::from(parent.into_std_file()),
                 name,
                 key,
-                linkable: Mutex::new(flags & 0o200 == 0),
+                linkable,
             }
         };
         made(key, self.metadata(dir, true).ok().as_ref());
@@ -1026,6 +1052,12 @@ impl HostFs for NativeFs {
             if !*linkable && file.stat()?.links == 0 {
                 return Err(Errno::ENOENT);
             }
+            #[cfg(test)]
+            files_tests::AFTER_CHECK.with(|hook| {
+                if let Some(hook) = hook.borrow_mut().as_mut() {
+                    hook();
+                }
+            });
             rustix::fs::linkat(&hidden.dir, &hidden.name, &parent, name, AtFlags::empty())
                 .map_err(|e| link_err(e.into()))?;
             *linkable = false;
@@ -1308,6 +1340,12 @@ impl HostFs for NativeFs {
         Ok(())
     }
     fn unlink(&self, p: &[u8], d: bool) -> Result<(), Errno> {
+        #[cfg(target_os = "macos")]
+        let lock = self.name_lock(p);
+        #[cfg(target_os = "macos")]
+        let _held = lock
+            .as_ref()
+            .map(|l| l.lock().unwrap_or_else(PoisonError::into_inner));
         if d {
             self.root.remove_dir(path(p)?)
         } else {
@@ -1358,6 +1396,13 @@ impl HostFs for NativeFs {
             .map_err(err)
     }
     fn rename(&self, a: &[u8], b: &[u8]) -> Result<(), Errno> {
+        // The name it replaces goes as an unlink's does.
+        #[cfg(target_os = "macos")]
+        let lock = self.name_lock(b);
+        #[cfg(target_os = "macos")]
+        let _held = lock
+            .as_ref()
+            .map(|l| l.lock().unwrap_or_else(PoisonError::into_inner));
         self.root
             .rename(path(a)?, &self.root, path(b)?)
             .map_err(err)
@@ -1494,6 +1539,58 @@ fn cap_stat(m: cap_std::fs::Metadata) -> Result<FileStat, Errno> {
 #[cfg(test)]
 mod files_tests {
     use super::*;
+    #[cfg(target_os = "macos")]
+    thread_local! {
+        /// Run by `link_file` on this thread between its check and the
+        /// host's link.
+        pub(super) static AFTER_CHECK: std::cell::RefCell<Option<Box<dyn FnMut()>>> =
+            const { std::cell::RefCell::new(None) };
+    }
+    /// Removing the last name of a file `O_TMPFILE` made, which it may not
+    /// take again, waits for a `link_file` that has found it named, as
+    /// Linux does both under the inode's lock: the file is never named
+    /// after it lost its last name.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn removing_the_last_name_waits_for_a_link_that_found_it_named() {
+        use std::sync::atomic::AtomicBool;
+        const TMPFILE: u32 = 0o20200000;
+        let base = std::env::temp_dir().join(format!(
+            "paludarium-tmpfile-race-{}-{}",
+            std::process::id(),
+            SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        std::fs::create_dir_all(base.join("root/dir")).unwrap();
+        let fs = Arc::new(NativeFs::new(&base.join("root")).unwrap());
+        let file = fs.tmpfile(b"dir", TMPFILE | 2, 0o600).unwrap();
+        fs.link_file(&*file, b"dir/a").unwrap();
+        let (checked, start) = std::sync::mpsc::channel();
+        let removed = Arc::new(AtomicBool::new(false));
+        let remover = {
+            let (fs, removed) = (Arc::clone(&fs), Arc::clone(&removed));
+            std::thread::spawn(move || {
+                start.recv().unwrap();
+                fs.unlink(b"dir/a", false).unwrap();
+                removed.store(true, Ordering::SeqCst);
+            })
+        };
+        let removed_meanwhile = Arc::new(AtomicBool::new(false));
+        AFTER_CHECK.with(|hook| {
+            let (removed, meanwhile) = (Arc::clone(&removed), Arc::clone(&removed_meanwhile));
+            *hook.borrow_mut() = Some(Box::new(move || {
+                checked.send(()).unwrap();
+                std::thread::sleep(std::time::Duration::from_millis(200));
+                meanwhile.store(removed.load(Ordering::SeqCst), Ordering::SeqCst);
+            }));
+        });
+        assert_eq!(fs.link_file(&*file, b"dir/b"), Ok(()));
+        AFTER_CHECK.with(|hook| hook.borrow_mut().take());
+        remover.join().unwrap();
+        assert!(!removed_meanwhile.load(Ordering::SeqCst));
+        assert_eq!(file.stat().unwrap().links, 1);
+        drop(file);
+        let _ = std::fs::remove_dir_all(&base);
+    }
     #[test]
     fn a_host_file_names_its_file_system_as_statfs_does() {
         let base = std::env::temp_dir().join(format!(

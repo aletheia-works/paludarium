@@ -1102,6 +1102,8 @@ mod linux {
         processes_fault_order => ("fault-order", "process"),
         processes_fd_attributes => ("fd-attributes", "process"),
         processes_fifo => ("fifo", "process"),
+        // Changes a FIFO's owner as root.
+        processes_fifo_modes => ("fifo-modes", "fifo-modes", root),
         // Changes IDs as root.
         processes_file_capabilities => ("file-capabilities", "process", root),
         processes_file_code => ("file-code", "process"),

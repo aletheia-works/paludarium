@@ -3838,10 +3838,12 @@ fn new_name_free(c: &Context<'_>, dir: u64, raw: &[u8], new: &[u8]) -> Result<()
     }
     Ok(())
 }
-/// The name `new` for the open file of `d`, which has none: as any new
-/// name, in a directory of a mount that is not read-only (`EROFS`) that the
-/// thread may write and search, then by its file system, which gives a
-/// name only to a file `O_TMPFILE` made without `O_EXCL` (else `ENOENT`).
+/// The name `new`, which the caller found free (`EEXIST`), for the open
+/// file of `d`, which has none, in `do_linkat`'s order: a mount that is not
+/// read-only (`EROFS`), the same mount as the file's (`EXDEV`), a directory
+/// the thread may write and search (`EACCES`), then its file system, which
+/// gives a name only to a file `O_TMPFILE` made without `O_EXCL` (else
+/// `ENOENT`).
 fn link_unnamed(
     c: &Context<'_>,
     d: &Descriptor,
@@ -3849,12 +3851,12 @@ fn link_unnamed(
     new: &[u8],
 ) -> Result<u64, Errno> {
     crate::permissions::want_write_new(c.files, new_dir, new_raw, false)?;
-    crate::permissions::create(c.files, &c.process.credentials, new_dir, new_raw, false)?;
     let parent = |p: &[u8]| p[..p.iter().rposition(|b| *b == b'/').unwrap_or(0)].to_vec();
     let fs = c.files.fs();
     if fs.mount_id(&parent(&d.path)) != fs.mount_id(&parent(new)) {
         return Err(EXDEV);
     }
+    crate::permissions::create(c.files, &c.process.credentials, new_dir, new_raw, false)?;
     fs.link_file(&*d.file, new)?;
     Ok(0)
 }

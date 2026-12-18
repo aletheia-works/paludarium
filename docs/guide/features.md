@@ -3741,39 +3741,39 @@ kernel.
 
 - `fsopen`, `fsconfig`, `fsmount` and `fspick` (Linux master's
   `fs/fsopen.c`) make a tmpfs, a BPF file system or a proc file system
-  through a file system context, a descriptor
-  (`anon_inode:[fscontext]`) that `fsconfig` fills and acts on. `fsopen`
-  needs `CAP_SYS_ADMIN` over the mount namespace (`EPERM`) and known flags
-  (`EINVAL`), and any type but those is `ENODEV`. `fsconfig` checks each
-  command's arguments (`EINVAL`, `EOPNOTSUPP` for an unknown command), then
-  the descriptor (`EBADF`, `EINVAL` for another file); it takes the
-  parameters `mount` takes, one at a time, with the same checks, and
-  `read` from the descriptor gives the message Linux logs for each one it
-  refused (`e tmpfs: Bad value for 'size'`, `e tmpfs: Unknown parameter
-  'x'`, ...), oldest first, then `ENODATA`. `FSCONFIG_CMD_CREATE` makes
-  the superblock (`CAP_SYS_ADMIN` over the user namespace, `EPERM`), after
-  which the context takes no parameter (`EBUSY`); a proc file system's
-  user namespace is the one that owns the caller's PID namespace, and its
-  options are those `mount` takes for it. `fsmount` checks its flags and
-  mount attributes (`EINVAL`), then, for a proc file system,
-  `mount_too_revealing` (`EPERM`) and what `mount` does not support of it
-  (`EOPNOTSUPP`), then mounts it in a detached tree as `open_tree` makes
-  one (`EINVAL` before the superblock is made, `EBUSY` once mounted), which
-  `move_mount` attaches, a proc file system on the kernel's own `/proc`
-  too (named by its path, or by a descriptor of it or the working
-  directory there with `MOVE_MOUNT_T_EMPTY_PATH`); the context then reconfigures it.
-  With `FSMOUNT_NAMESPACE`, new in Linux master (0209e31659d6), it needs
-  `CAP_SYS_ADMIN` in the caller's user namespace instead (`EPERM`) and gives
-  a descriptor of a new mount namespace, as `open_tree`'s
-  `OPEN_TREE_NAMESPACE` does: its root is the new mount, locked with its
-  flags when another user namespace owns the caller's mount namespace. The
-  namespace is asked for only once the mount is made, so a refusal leaves
-  the context used (`EBUSY` from then on): the limit of mount namespaces of
-  the caller's user namespace first (`ENOSPC`), then a Landlock domain that
-  leaves no `CLONE_NEWNS` (`EPERM`). A proc file system made so shows
-  the PID namespace of the process that made it, and its descriptor keeps
-  the detached mount until its last close (`dissolve_on_fput`). `fspick` gives a context of a mount's superblock (at the
-  mount's root, `EINVAL`), whose `FSCONFIG_CMD_RECONFIGURE` changes the
+  through a file system context, a descriptor (`anon_inode:[fscontext]`)
+  that `fsconfig` fills and acts on. `fsopen` needs `CAP_SYS_ADMIN` over the
+  mount namespace (`EPERM`) and known flags (`EINVAL`), and any type but
+  those is `ENODEV`. `fsconfig` checks each command's arguments (`EINVAL`,
+  `EOPNOTSUPP` for an unknown command), then the descriptor (`EBADF`,
+  `EINVAL` for another file); it takes the parameters `mount` takes, one at
+  a time, with the same checks, and `read` from the descriptor gives the
+  message Linux logs for each one it refused (`e tmpfs: Bad value for
+  'size'`, `e tmpfs: Unknown parameter 'x'`, ...), oldest first, then
+  `ENODATA`. `FSCONFIG_CMD_CREATE` makes the superblock (`CAP_SYS_ADMIN`
+  over the user namespace, `EPERM`), after which the context takes no
+  parameter (`EBUSY`); a proc file system's user namespace is the one that
+  owns the caller's PID namespace, and its options are those `mount` takes
+  for it. `fsmount` checks its flags and mount attributes (`EINVAL`), then,
+  for a proc file system, `mount_too_revealing` (`EPERM`) and what `mount`
+  does not support of it (`EOPNOTSUPP`), then mounts it in a detached tree
+  as `open_tree` makes one (`EINVAL` before the superblock is made, `EBUSY`
+  once mounted), which `move_mount` attaches, a proc file system on the
+  kernel's own `/proc` too (named by its path, or by a descriptor of it or
+  the working directory there with `MOVE_MOUNT_T_EMPTY_PATH`); the context
+  then reconfigures it. With `FSMOUNT_NAMESPACE`, new in Linux master
+  (0209e31659d6), it needs `CAP_SYS_ADMIN` in the caller's user namespace
+  instead (`EPERM`) and gives a descriptor of a new mount namespace, as
+  `open_tree`'s `OPEN_TREE_NAMESPACE` does: its root is the new mount,
+  locked with its flags when another user namespace owns the caller's mount
+  namespace. The namespace is asked for only once the mount is made, so a
+  refusal leaves the context used (`EBUSY` from then on): the limit of mount
+  namespaces of the caller's user namespace first (`ENOSPC`), then a
+  Landlock domain that leaves no `CLONE_NEWNS` (`EPERM`). A proc file system
+  made so shows the PID namespace of the process that made it, and its
+  descriptor keeps the detached mount until its last close
+  (`dissolve_on_fput`). `fspick` gives a context of a mount's superblock (at
+  the mount's root, `EINVAL`), whose `FSCONFIG_CMD_RECONFIGURE` changes the
   flags named and tmpfs's options as `MS_REMOUNT` does (`EPERM` without
   `CAP_SYS_ADMIN` over the superblock's user namespace, which also leaves
   the context failed, `EBUSY` from then on).

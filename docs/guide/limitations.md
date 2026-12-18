@@ -1866,68 +1866,68 @@ still follow 7.0 and are moving to master
   fix mounts on it and loses the mount at the next lookup. A unit test checks
   this; the differential tests do not compare it.
 - **mount and umount2, in part**: `mount` makes only tmpfs, BPF and proc
-  file systems and bind mounts; any other type is `ENODEV`, as from a
-  kernel without it, for `fsopen` too. A proc file system may be
-  mounted, or moved with `move_mount`, on the generated `/proc` itself.
-  Once Linux's checks before them pass, any other mount on or a move of
-  the generated `/proc` or `/dev` (or a file in them, but for `/dev/shm`
-  and what is below it), `nosymfollow` on a
-  proc file system or on a bind mount of what is generated in `/proc` or
-  `/dev` (or with `mount_setattr` on a tree that has one), proc's own
-  options (`hidepid`, `gid`, `subset`), a bind mount or `open_tree`'s copy of a descriptor's link to a file no path
-  names, `open_tree`'s copy of a link itself in `/proc` or `/dev`
+  file systems and bind mounts; any other type is `ENODEV`, as from a kernel
+  without it, for `fsopen` too. A proc file system may be mounted, or moved
+  with `move_mount`, on the generated `/proc` itself. Once Linux's checks
+  before them pass, any other mount on or a move of the generated `/proc` or
+  `/dev` (or a file in them, but for `/dev/shm` and what is below it),
+  `nosymfollow` on a proc file system or on a bind mount of what is
+  generated in `/proc` or `/dev` (or with `mount_setattr` on a tree that has
+  one), proc's own options (`hidepid`, `gid`, `subset`), a bind mount or
+  `open_tree`'s copy of a descriptor's link to a file no path names,
+  `open_tree`'s copy of a link itself in `/proc` or `/dev`
   (`AT_SYMLINK_NOFOLLOW`), and a namespace with `/proc` or `/dev` as its
   root (`OPEN_TREE_NAMESPACE`, and `FSMOUNT_NAMESPACE` of a proc file
-  system), give `EOPNOTSUPP`, so a program
-  learns they are not supported, as does a mount of a file of another file
-  system, or of a tmpfs, on a file or directory in a proc file system that
-  `mount` made on `/proc`. Made at another place, such a mount shows there,
-  but not by way of `self` or `thread-self` for a file of the caller's, nor
-  once `pivot_root` or a move makes the place `/proc`. A bind mount of what
-  is generated becomes read-only while a file is open for writing through
-  it, where Linux gives `EBUSY`. Not supported either are `fspick` of `/proc` or
-  `/dev`, and an idmapped mount (`mount_setattr`'s and `open_tree_attr`'s `MOUNT_ATTR_IDMAP`, after the
-  checks of its user namespace's descriptor). The differential test of `FSMOUNT_NAMESPACE`, new in Linux
-  master, runs on the latest kernel alone
-  ([The latest kernel](../design/quality#the-latest-kernel)). Unique mount IDs and
+  system), give `EOPNOTSUPP`, so a program learns they are not supported, as
+  does a mount of a file of another file system, or of a tmpfs, on a file or
+  directory in a proc file system that `mount` made on `/proc`. Made at
+  another place, such a mount shows there, but not by way of `self` or
+  `thread-self` for a file of the caller's, nor once `pivot_root` or a move
+  makes the place `/proc`. A bind mount of what is generated becomes
+  read-only while a file is open for writing through it, where Linux gives
+  `EBUSY`. Not supported either are `fspick` of `/proc` or `/dev`, and an
+  idmapped mount (`mount_setattr`'s and `open_tree_attr`'s
+  `MOUNT_ATTR_IDMAP`, after the checks of its user namespace's descriptor).
+  The differential test of `FSMOUNT_NAMESPACE`, new in Linux master, runs on
+  the latest kernel alone ([The latest
+  kernel](../design/quality#the-latest-kernel)). Unique mount IDs and
   namespace IDs count among this machine's alone, where Linux's are shared
   with the host's (the first namespaces' IDs are Linux's 1 to 8).
-  `statmount`'s
-  `propagate_from` is found from the namespace's root, as mountinfo's is;
-  its `STATMOUNT_BY_FD` of a detached tree's mount is `ENOENT`, as Linux's
-  is for one alone in its anonymous namespace, and finds a mount by where
-  its file now is, in the caller's namespace, where Linux takes the
-  file's own mount (one opened before a `setns` is looked for in the
-  namespace the caller is in now). A file a bind mount of a generated
-  file shows has, in `statx` and `/proc/self/fdinfo`, the mount ID of
-  `/dev` or `/proc`, not the bind mount's. Of the mounts Linux has under
+  `statmount`'s `propagate_from` is found from the namespace's root, as
+  mountinfo's is; its `STATMOUNT_BY_FD` of a detached tree's mount is
+  `ENOENT`, as Linux's is for one alone in its anonymous namespace, and
+  finds a mount by where its file now is, in the caller's namespace, where
+  Linux takes the file's own mount (one opened before a `setns` is looked
+  for in the namespace the caller is in now). A file a bind mount of a
+  generated file shows has, in `statx` and `/proc/self/fdinfo`, the mount ID
+  of `/dev` or `/proc`, not the bind mount's. Of the mounts Linux has under
   `/proc` and `/dev`, the table has only `/proc` and `/dev` themselves and
   the tmpfs on `/dev/shm`, not `/dev/pts`, `/dev/mqueue` or
   `/proc/sys/fs/binfmt_misc`: a bind mount of `/proc` or `/dev` (or a
-  directory in them) still shows what is generated in those directories,
-  and what is in `/dev/shm`, where Linux shows their empty mount points,
-  and with `MS_REC` takes no mount along; `open_tree`'s copy of them is
-  the same, with `AT_RECURSIVE`. In a namespace of a less
-  privileged owner a bind mount of `/dev` without `MS_REC` is `EINVAL`,
-  as Linux refuses it for its locked `/dev/shm`, but one of `/proc` or
-  `/dev/pts` is made, where Linux refuses it for its locked mounts below
-  (`EINVAL`); with `MS_REC` each is made, as on Linux. Once
-  `/dev/shm` is unmounted, its name is not found there (`ENOENT`) nor
-  listed in `/dev`, where Linux shows devtmpfs's empty directory. A file system context makes
-  only a tmpfs, a BPF and a proc file system, as `mount` does, and logs no message but those of its
+  directory in them) still shows what is generated in those directories, and
+  what is in `/dev/shm`, where Linux shows their empty mount points, and
+  with `MS_REC` takes no mount along; `open_tree`'s copy of them is the
+  same, with `AT_RECURSIVE`. In a namespace of a less privileged owner a
+  bind mount of `/dev` without `MS_REC` is `EINVAL`, as Linux refuses it for
+  its locked `/dev/shm`, but one of `/proc` or `/dev/pts` is made, where
+  Linux refuses it for its locked mounts below (`EINVAL`); with `MS_REC`
+  each is made, as on Linux. Once `/dev/shm` is unmounted, its name is not
+  found there (`ENOENT`) nor listed in `/dev`, where Linux shows devtmpfs's
+  empty directory. A file system context makes only a tmpfs, a BPF and a
+  proc file system, as `mount` does, and logs no message but those of its
   parameters and of a reconfiguration; one of a superblock from start-up
   takes only the common flags (`ro`, `sync`, ...). A context keeps its
-  superblock by its mount, so once that mount is gone its
-  reconfiguration is `EINVAL`, where Linux's keeps the superblock. A detached tree from `open_tree`
-  belongs to the table of the mount namespace it was made in, where Linux
-  gives it an anonymous namespace of its own: after an
+  superblock by its mount, so once that mount is gone its reconfiguration is
+  `EINVAL`, where Linux's keeps the superblock. A detached tree from
+  `open_tree` belongs to the table of the mount namespace it was made in,
+  where Linux gives it an anonymous namespace of its own: after an
   `unshare(CLONE_NEWNS)` its descriptor no longer reaches it, and only a
   tree from the caller's namespace attaches. It goes at the next change of
-  the mounts after its descriptor's last close, not at the close. A detached tree gets no copy of
-  a mount propagated to its peers. The mounts from start-up are
-  private, where Linux's root is often shared (`shared:1`, and `master:1`
-  in a mount namespace of another user namespace). Peer group numbers
-  count from 1 among this machine's mounts alone, where Linux's are
+  the mounts after its descriptor's last close, not at the close. A detached
+  tree gets no copy of a mount propagated to its peers. The mounts from
+  start-up are private, where Linux's root is often shared (`shared:1`, and
+  `master:1` in a mount namespace of another user namespace). Peer group
+  numbers count from 1 among this machine's mounts alone, where Linux's are
   shared with the host's. `propagate_from:` is found from the namespace's
   root, not the reader's after `chroot`. `MS_RDONLY` (`EROFS`), `noexec`,
   `nodev` and `nosuid` are enforced, and so are a tmpfs mount's `size`,

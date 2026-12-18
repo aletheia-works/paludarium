@@ -1513,6 +1513,9 @@ impl Files {
     /// something else keeps the description (another descriptor, another
     /// table, a registration). Linux's `file_needs_f_pos_lock` asks the same
     /// of `f_ref`, as `fdget` takes no reference from an unshared table.
+    /// Linux also locks a directory that nothing else can reach (one with
+    /// `iterate_shared`); that lock, which no one else can ask for, is left
+    /// out here.
     pub(crate) fn shared_description(&self, fd: u64) -> Option<Arc<dyn FileHandle>> {
         let fds = self.fds.lock().unwrap_or_else(PoisonError::into_inner);
         let file = &fds.get(&(fd as u32))?.file;
@@ -5564,6 +5567,99 @@ fn read_whole(
     }
     Ok(count as u64)
 }
+/// Whether a read of `file` longer than a [`PIECE`] goes a piece at a
+/// time ([`read_to`]): a stored regular file's, as Linux's `filemap_read`
+/// copies a batch of folios at a time, and the memory devices', as
+/// `read_iter_zero` copies a page and `get_random_bytes_user` a block at a
+/// time. `/proc`'s regular files ([`read_limit`]) and every other file
+/// read at once, as a second read of one could wait or give something else.
+fn reads_in_pieces(file: &Arc<dyn FileHandle>) -> bool {
+    use crate::devices::{Device, Kind};
+    if let Some(device) = file.as_any().and_then(|any| any.downcast_ref::<Device>()) {
+        return device.kind() != Kind::Null;
+    }
+    file.stat()
+        .is_ok_and(|stat| stat.mode & S_IFMT == S_IFREG && read_limit(file, &stat) == stat.size)
+}
+#[cfg(test)]
+thread_local! {
+    /// The longest buffer the last [`read_to`] read into.
+    pub(crate) static READ_BUFFER: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+/// A read of `len` bytes of `file`, from where `from` says, into `memory`,
+/// whose first `len` bytes can be written. One longer than a [`PIECE`] of
+/// a file that [`reads_in_pieces`] reads a piece at a time into one buffer
+/// and stores each before the next: a short piece ends it, and an error
+/// after a piece is the count before it, as Linux's `filemap_read` returns
+/// `already_read`. A piece that cannot all be stored after all ends it
+/// there, what it read past that back to the file's position. Any other
+/// read is one, into a buffer of `len`.
+fn read_to(
+    c: &mut Context<'_>,
+    file: &Arc<dyn FileHandle>,
+    memory: Memory<'_>,
+    len: usize,
+    from: At,
+) -> Result<u64, Errno> {
+    if len <= PIECE || !reads_in_pieces(file) {
+        let mut b = buffer(len)?;
+        #[cfg(test)]
+        READ_BUFFER.set(len);
+        let count = read_from(c, file, from, &mut b)?;
+        memory.scatter(c, &b[..count])?;
+        return Ok(count as u64);
+    }
+    let mut piece = buffer(PIECE)?;
+    #[cfg(test)]
+    READ_BUFFER.set(PIECE);
+    let mut done = 0;
+    while done < len {
+        let length = (len - done).min(PIECE);
+        let here = match from {
+            At::Offset(offset) => At::Offset(offset + done as u64),
+            position => position,
+        };
+        let count = match read_from(c, file, here, &mut piece[..length]) {
+            Ok(count) => count,
+            Err(_) if done > 0 => break,
+            Err(e) => return Err(e),
+        };
+        let stored = store_in_part(c, memory, done, &piece[..count]);
+        done += stored;
+        if stored < count {
+            if matches!(from, At::Position(_)) {
+                let _ = file.seek(-((count - stored) as i64), 1);
+            }
+            if done == 0 {
+                return Err(Errno::EFAULT);
+            }
+            break;
+        }
+        if count < length {
+            break;
+        }
+    }
+    Ok(done as u64)
+}
+/// Stores `bytes` from byte `at` of `memory` on, up to the page that
+/// faults; how many it stored. Pinned pages always store.
+fn store_in_part(c: &Context<'_>, memory: Memory<'_>, at: usize, bytes: &[u8]) -> usize {
+    if memory.store(c.mem, at, bytes) {
+        return bytes.len();
+    }
+    let Memory::Guest(segments) = memory else {
+        return bytes.len();
+    };
+    let mut done = 0;
+    for (to, n) in crate::sockets::spans(segments, at, bytes.len()) {
+        let copied = c.copy_out(to.0, &bytes[done..done + n]);
+        done += copied;
+        if copied < n {
+            break;
+        }
+    }
+    done
+}
 /// The bytes a write of `file` takes from `segments`, at most `len`. A
 /// regular file ([`copies_in_part`]) takes those before the first page
 /// that cannot be read, as Linux's `generic_perform_write` copies until
@@ -6234,20 +6330,16 @@ fn aio_read(
     if let Some(result) = pipe_read(c, file, memory, flags & RWF_NOWAIT != 0) {
         return result;
     }
-    let (b, count) = if aio_positioned(file) {
-        let len = request(file, total as u64, offset, true)?;
-        memory.writable_prefix(c, len)?;
-        let mut b = buffer(len)?;
-        let count = read_at(file, offset, &mut b)?;
-        (b, count)
+    let (len, from) = if aio_positioned(file) {
+        (
+            request(file, total as u64, offset, true)?,
+            At::Offset(offset),
+        )
     } else {
-        memory.writable_prefix(c, total)?;
-        let mut b = buffer(total)?;
-        let count = read_waiting(c, file, &mut b, flags & RWF_NOWAIT != 0)?;
-        (b, count)
+        (total, At::Position(flags & RWF_NOWAIT != 0))
     };
-    memory.scatter(c, &b[..count])?;
-    Ok(count as u64)
+    memory.writable_prefix(c, len)?;
+    read_to(c, file, memory, len, from)
 }
 
 fn aio_write(
@@ -6434,16 +6526,22 @@ fn readv(c: &mut Context<'_>, a: [u64; 6], flags: u32) -> Result<u64, Errno> {
         let from = At::Position(flags & RWF_NOWAIT != 0);
         return read_faulting(c, &file, &segments, from, true);
     }
-    if let Some(result) = pipe_read(c, &file, Memory::Guest(&segments), flags & RWF_NOWAIT != 0) {
+    let nowait = flags & RWF_NOWAIT != 0;
+    if let Some(result) = pipe_read(c, &file, Memory::Guest(&segments), nowait) {
         return result;
     }
-    let mut b = buffer(len)?;
-    let count = read_waiting(c, &file, &mut b, flags & RWF_NOWAIT != 0)?;
-    if partial {
-        return copy_out_read(c, &file, &segments, &b[..count], true);
+    if !partial || len > PIECE && reads_in_pieces(&file) {
+        return read_to(
+            c,
+            &file,
+            Memory::Guest(&segments),
+            len,
+            At::Position(nowait),
+        );
     }
-    scatter(c, &segments, &b[..count])?;
-    Ok(count as u64)
+    let mut b = buffer(len)?;
+    let count = read_waiting(c, &file, &mut b, nowait)?;
+    copy_out_read(c, &file, &segments, &b[..count], true)
 }
 
 /// [`readv`] of an inotify instance, which has no `read_iter`: Linux's
@@ -6630,13 +6728,12 @@ fn positioned_vector(
         } else {
             len
         };
+        if !partial || len > PIECE && reads_in_pieces(&file) {
+            return read_to(c, &file, Memory::Guest(&segments), len, At::Offset(a[3]));
+        }
         let mut b = buffer(len)?;
         let count = read_at(&file, a[3], &mut b)?;
-        if partial {
-            return copy_out_read(c, &file, &segments, &b[..count], false);
-        }
-        scatter(c, &segments, &b[..count])?;
-        return Ok(count as u64);
+        return copy_out_read(c, &file, &segments, &b[..count], false);
     }
     let lock = hold_writes(&file);
     let _whole = hold(lock.as_deref());
@@ -8015,13 +8112,13 @@ pub(crate) fn run(c: &mut Context<'_>, n: u64, a: [u64; 6]) -> Result<u64, Errno
                 return read_faulting(c, &file, &[(a[1], len)], At::Offset(a[3]), false);
             };
             access_permission(c, &file)?;
+            if !partial || len > PIECE && reads_in_pieces(&file) {
+                let segments = [(a[1], len)];
+                return read_to(c, &file, Memory::Guest(&segments), len, At::Offset(a[3]));
+            }
             let mut b = buffer(len)?;
             let count = read_at(&file, a[3], &mut b)?;
-            if partial {
-                return copy_out_read(c, &file, &[(a[1], len)], &b[..count], false);
-            }
-            output(c, a[1], &b[..count])?;
-            Ok(count as u64)
+            copy_out_read(c, &file, &[(a[1], len)], &b[..count], false)
         }
         18 => {
             let file = positioned(c, a[0], a[3], true)?;
@@ -8260,28 +8357,35 @@ pub(crate) fn run(c: &mut Context<'_>, n: u64, a: [u64; 6]) -> Result<u64, Errno
                 access_permission(c, file)?;
                 return read_faulting(c, file, &[(a[1], len)], At::Position(false), false);
             };
-            let mut b = Vec::new();
-            b.try_reserve(len).map_err(|_| Errno::ENOMEM)?;
-            b.resize(len, 0);
-            let count = if let Some(d) = d {
-                // `vfs_read` refuses a description not open for reading
-                // (`EBADF`) before `rw_verify_area` asks anything.
-                if d.file.flags() & 3 == 1 {
+            let Some(d) = d else {
+                if a[0] != 0 {
                     return Err(Errno::EBADF);
                 }
-                access_permission(c, &d.file)?;
-                let count = read_blocking(c, &d.file, &mut b)?;
-                if partial {
-                    return copy_out_read(c, &d.file, &[(a[1], requested)], &b[..count], true);
-                }
-                count
-            } else if a[0] == 0 {
-                c.host.read_stdin(&mut b)?
-            } else {
-                return Err(Errno::EBADF);
+                let mut b = buffer(len)?;
+                let count = c.host.read_stdin(&mut b)?;
+                output(c, a[1], &b[..count])?;
+                return Ok(count as u64);
             };
-            output(c, a[1], &b[..count])?;
-            Ok(count as u64)
+            // `vfs_read` refuses a description not open for reading
+            // (`EBADF`) before `rw_verify_area` asks anything.
+            if d.file.flags() & 3 == 1 {
+                return Err(Errno::EBADF);
+            }
+            access_permission(c, &d.file)?;
+            // What a read in pieces reads can all be written ([`partial_read_len`]).
+            if !partial || len > PIECE && reads_in_pieces(&d.file) {
+                let segments = [(a[1], len)];
+                return read_to(
+                    c,
+                    &d.file,
+                    Memory::Guest(&segments),
+                    len,
+                    At::Position(false),
+                );
+            }
+            let mut b = buffer(len)?;
+            let count = read_blocking(c, &d.file, &mut b)?;
+            copy_out_read(c, &d.file, &[(a[1], requested)], &b[..count], true)
         }
         2 | 85 | 257 => {
             let (dir, raw, flags, mode) = match n {

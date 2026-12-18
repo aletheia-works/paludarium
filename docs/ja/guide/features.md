@@ -215,6 +215,14 @@ master の動作を確かめており、本物のカーネルとは比べてい�
   指していても 1 バイトも読まずにすべてを受け取り、`/dev/full` はすべてを拒みます（`ENOSPC`）。
   ただし `/dev/full` には `write_iter` がないので、aio の書き込みは `EINVAL` になります。
 
+- tmpfs、`/dev/shm`、ホストのディレクトリ、memfd の通常のファイルと、`/dev/zero`、`/dev/full`、
+  `/dev/random`、`/dev/urandom` の 1 MiB を超える読み込みは、Linux の `filemap_read` がページを
+  まとめて、`read_iter_zero` が 1 ページずつコピーするのと同じく、1 MiB ずつ進みます。
+  `read`、`pread64`、`readv`、`preadv`、`preadv2`、aio、io_uring のどれでも、要るメモリは
+  読み込みの長さではなく 1 MiB です。Linux と同じく書き込みに対するロックは取らないので、
+  その間の長い書き込みの一部が見えることがあります。途中の 1 MiB の後でエラーになったときは、
+  その前までのバイト数を返します。
+
 - tmpfs、`/dev/shm`、ホストのディレクトリ、memfd の通常のファイルとディレクトリの `read`、`write`、
   `readv`、`writev`、`lseek`、`getdents`、`getdents64` と、
   位置を使う `preadv2` と `pwritev2` は、Linux の `fdget_pos` が `f_pos_lock` を取るのと同じく、

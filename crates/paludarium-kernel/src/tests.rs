@@ -27148,6 +27148,113 @@ fn a_write_in_pieces_moves_a_shared_position_at_once() {
     assert_eq!(watcher.join().unwrap(), Vec::<u64>::new());
 }
 
+/// A read longer than a piece of a stored regular file or a memory device
+/// reads a piece (1 MiB) at a time into one buffer, as Linux's
+/// `filemap_read` and `read_iter_zero` copy as they go: by `read`,
+/// `pread64`, `readv` and `preadv`, each giving every byte in order.
+#[test]
+fn a_long_read_goes_a_piece_at_a_time() {
+    let mut f = fixture();
+    let len: u64 = 3 << 20;
+    let pattern: Vec<u8> = (0..len + 4096).map(|i| (i % 251) as u8).collect();
+    let source = f.ret(9, &[0, len + 4096, 3, 0x22, u64::MAX, 0]);
+    f.mem.write(GuestAddr(source), &pattern).unwrap();
+    let path = put(&mut f, 0, b"/tmp/long");
+    let fd = f.ret(2, &[path, 0o102, 0o600]);
+    assert_eq!(f.ret(1, &[fd, source, len + 123]), len + 123);
+    let buf = f.ret(9, &[0, 4 << 20, 3, 0x22, u64::MAX, 0]);
+    let check = |f: &Fixture, from: usize, n: usize| {
+        let mut got = vec![0; n];
+        f.mem.read(GuestAddr(buf), &mut got).unwrap();
+        assert!(got == pattern[from..from + n], "{from} {n}");
+    };
+    // Two buffers, of 1 MiB and 3 MiB, one after the other.
+    let iov = DATA + 0x200;
+    for (at, value) in [(0, buf), (8, 1 << 20), (16, buf + (1 << 20)), (24, 3 << 20)] {
+        f.mem
+            .write(GuestAddr(iov + at), &value.to_le_bytes())
+            .unwrap();
+    }
+    for (way, from) in [("read", 0), ("pread64", 5), ("readv", 0), ("preadv", 7)] {
+        f.mem.write(GuestAddr(buf), &vec![0; 4 << 20]).unwrap();
+        assert_eq!(f.ret(8, &[fd, 0, 0]), 0);
+        crate::files::READ_BUFFER.set(0);
+        let got = match way {
+            "read" => f.ret(0, &[fd, buf, 4 << 20]),
+            "pread64" => f.ret(17, &[fd, buf, 4 << 20, 5]),
+            "readv" => f.ret(19, &[fd, iov, 2]),
+            _ => f.ret(295, &[fd, iov, 2, 7, 0]),
+        };
+        let n = (len + 123) as usize - from;
+        assert_eq!(got, n as u64, "{way}");
+        assert_eq!(crate::files::READ_BUFFER.get(), 1 << 20, "{way}");
+        check(&f, from, n);
+    }
+    let zero = put(&mut f, 0, b"/dev/zero");
+    let fd = f.ret(2, &[zero, 0, 0]);
+    f.mem.write(GuestAddr(buf), &vec![1; 4 << 20]).unwrap();
+    crate::files::READ_BUFFER.set(0);
+    assert_eq!(f.ret(0, &[fd, buf, len]), len);
+    assert_eq!(crate::files::READ_BUFFER.get(), 1 << 20);
+    let mut got = vec![1; len as usize];
+    f.mem.read(GuestAddr(buf), &mut got).unwrap();
+    assert!(got.iter().all(|&b| b == 0));
+}
+
+/// A read in pieces into a buffer with a page that cannot be written
+/// gives the bytes before it, as Linux's `filemap_read` gives
+/// `already_read`, and leaves the position after them.
+#[test]
+fn a_long_read_stops_at_the_page_that_cannot_be_written() {
+    let mut f = fixture();
+    let len: u64 = 3 << 20;
+    let source = f.ret(9, &[0, len, 3, 0x22, u64::MAX, 0]);
+    let path = put(&mut f, 0, b"/tmp/stops");
+    let fd = f.ret(2, &[path, 0o102, 0o600]);
+    assert_eq!(f.ret(1, &[fd, source, len]), len);
+    assert_eq!(f.ret(8, &[fd, 0, 0]), 0);
+    let buf = f.ret(9, &[0, 4 << 20, 3, 0x22, u64::MAX, 0]);
+    assert_eq!(f.ret(10, &[buf + (2 << 20), 4096, 0]), 0);
+    crate::files::READ_BUFFER.set(0);
+    assert_eq!(f.ret(0, &[fd, buf, 4 << 20]), 2 << 20);
+    assert_eq!(crate::files::READ_BUFFER.get(), 1 << 20);
+    assert_eq!(f.ret(8, &[fd, 0, 1]), 2 << 20);
+}
+
+/// A `read` of several pieces moves a shared position once as far as
+/// another caller can see, as a write does: an `lseek` that holds the
+/// position lock finds it before the read or after it, never partway.
+#[test]
+fn a_read_in_pieces_moves_a_shared_position_at_once() {
+    use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
+    let mut f = fixture();
+    let len: u64 = 8 << 20;
+    let buf = f.ret(9, &[0, len, 3, 0x22, u64::MAX, 0]);
+    let path = put(&mut f, 0, b"/tmp/read-pieces");
+    let fd = f.ret(2, &[path, 0o102, 0o600]);
+    assert_eq!(f.ret(1, &[fd, buf, len]), len);
+    assert_eq!(f.ret(8, &[fd, 0, 0]), 0);
+    let file = f.kernel.files.descriptor(fd).unwrap().file;
+    let finished = Arc::new(AtomicBool::new(false));
+    let watcher = {
+        let (file, finished) = (Arc::clone(&file), Arc::clone(&finished));
+        std::thread::spawn(move || {
+            let mut partway = Vec::new();
+            while !finished.load(SeqCst) {
+                let _held = file.position_lock().unwrap().lock().unwrap();
+                let at = file.seek(0, 1).unwrap();
+                if at != 0 && at != len && !partway.contains(&at) {
+                    partway.push(at);
+                }
+            }
+            partway
+        })
+    };
+    assert_eq!(f.ret(0, &[fd, buf, len]), len);
+    finished.store(true, SeqCst);
+    assert_eq!(watcher.join().unwrap(), Vec::<u64>::new());
+}
+
 /// An AF_UNIX stream's send to a full send buffer reads one part of the
 /// guest's memory (36544 bytes), not as much as the buffer holds: a sender
 /// woken to no room reads that much each time.

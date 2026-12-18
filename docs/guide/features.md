@@ -251,6 +251,15 @@ kernel.
   (`ENOSPC`), wherever the buffer points; aio has no write of `/dev/full`
   (`EINVAL`), as it has no `write_iter`.
 
+- A read longer than a MiB of a regular file of tmpfs, `/dev/shm`, the
+  host's directories or memfd, or of `/dev/zero`, `/dev/full`,
+  `/dev/random` or `/dev/urandom`, goes a MiB at a time, as Linux's
+  `filemap_read` copies a batch of pages and `read_iter_zero` a page at a
+  time: by `read`, `pread64`, `readv`, `preadv`, `preadv2`, aio and
+  io_uring, it needs a MiB of memory, not its own length. As on Linux, it
+  takes no lock against writes, so it can see part of a longer write made
+  meanwhile; an error after a piece gives the bytes before it.
+
 - `read`, `write`, `readv`, `writev`, `lseek`, `getdents` and `getdents64` of a regular
   file or a directory of tmpfs, `/dev/shm`, the host's directories or
   memfd, and `preadv2` and `pwritev2` at the position, hold the

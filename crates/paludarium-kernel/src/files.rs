@@ -5402,14 +5402,14 @@ fn read_whole(
 /// take the bytes before that page, as `write_pool_user` copies block by
 /// block, with one `page-faults`, and `EFAULT` with none. Any other file's
 /// write is `EFAULT` when a byte of `segments` cannot be read.
-fn written_from(
+fn written_from<'s>(
     c: &Context<'_>,
     file: &Arc<dyn FileHandle>,
-    segments: &[(u64, usize)],
+    segments: &'s [(u64, usize)],
     len: usize,
     at: Option<u64>,
     flags: u32,
-) -> Result<Vec<u8>, Errno> {
+) -> Result<Written<'s>, Errno> {
     let mut take = len;
     if !segments
         .iter()
@@ -5438,7 +5438,7 @@ fn written_from(
         {
             use crate::devices::Kind;
             match device.kind() {
-                Kind::Null | Kind::Zero | Kind::Full => return buffer(len),
+                Kind::Null | Kind::Zero | Kind::Full => return Ok(Written::zeros(len)),
                 Kind::Random | Kind::Urandom => {
                     let error = faulted(c);
                     if readable == 0 {
@@ -5476,22 +5476,114 @@ fn written_from(
             }
         }
     }
-    let mut bytes = Vec::new();
-    bytes.try_reserve(take).map_err(|_| Errno::ENOMEM)?;
-    for &(base, length) in segments {
-        // An empty buffer among them (musl's stdio writes with one) ends
-        // nothing: only `take` taken does.
-        if bytes.len() == take {
-            break;
-        }
-        let length = length.min(take - bytes.len());
-        let start = bytes.len();
-        bytes.resize(start + length, 0);
-        c.mem
-            .read(GuestAddr(base), &mut bytes[start..])
-            .map_err(|_| Errno::EFAULT)?;
+    // The memory devices take what they are given unread, whatever it is.
+    if file
+        .as_any()
+        .and_then(|any| any.downcast_ref::<crate::devices::Device>())
+        .is_some_and(|device| {
+            use crate::devices::Kind;
+            matches!(device.kind(), Kind::Null | Kind::Zero | Kind::Full)
+        })
+    {
+        return Ok(Written::zeros(take));
     }
-    Ok(bytes)
+    Ok(Written {
+        from: Source::Guest(segments),
+        len: take,
+    })
+}
+/// The most bytes of a write gathered at once where the file takes them a
+/// piece at a time, as Linux copies a page or a folio at a time: a write
+/// as long as `MAX_RW_COUNT` needs no memory of its own size.
+const PIECE: usize = 1 << 20;
+/// What a write takes ([`written_from`]): `len` bytes, from the guest's
+/// memory, or zeros for a file that reads none of them.
+pub(crate) struct Written<'s> {
+    from: Source<'s>,
+    len: usize,
+}
+enum Source<'s> {
+    /// The guest's buffers, of which the first `len` bytes are taken.
+    Guest(&'s [(u64, usize)]),
+    /// `len` bytes that no file reads: `/dev/null`, `/dev/zero` and
+    /// `/dev/full` (`write_null`, `write_full`) count them unread.
+    Zeros,
+    /// Bytes gathered already.
+    Bytes(Vec<u8>),
+}
+impl<'s> Written<'s> {
+    fn zeros(len: usize) -> Self {
+        Self {
+            from: Source::Zeros,
+            len,
+        }
+    }
+    /// `bytes`, gathered already.
+    fn bytes(bytes: Vec<u8>) -> Self {
+        Self {
+            len: bytes.len(),
+            from: Source::Bytes(bytes),
+        }
+    }
+    fn len(&self) -> usize {
+        self.len
+    }
+    fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+    /// The first `len` bytes, at most, of these.
+    fn cut(mut self, len: usize) -> Self {
+        self.len = self.len.min(len);
+        self
+    }
+    /// These bytes, given to `write` with how many are written before
+    /// them. Zeros go a [`PIECE`] at a time, the count of the pieces
+    /// written: a short one ends the write, and an error after a piece is
+    /// the count before it. Any other bytes go at once, gathered, as one
+    /// write.
+    fn write(
+        &self,
+        c: &mut Context<'_>,
+        mut write: impl FnMut(&mut Context<'_>, usize, &[u8]) -> Result<u64, Errno>,
+    ) -> Result<u64, Errno> {
+        match &self.from {
+            Source::Bytes(bytes) => write(c, 0, &bytes[..self.len]),
+            Source::Guest(segments) => {
+                let mut bytes = Vec::new();
+                bytes.try_reserve(self.len).map_err(|_| Errno::ENOMEM)?;
+                for &(base, length) in *segments {
+                    // An empty buffer among them (musl's stdio writes with
+                    // one) ends nothing: only `len` taken does.
+                    if bytes.len() == self.len {
+                        break;
+                    }
+                    let length = length.min(self.len - bytes.len());
+                    let start = bytes.len();
+                    bytes.resize(start + length, 0);
+                    c.mem
+                        .read(GuestAddr(base), &mut bytes[start..])
+                        .map_err(|_| Errno::EFAULT)?;
+                }
+                write(c, 0, &bytes)
+            }
+            Source::Zeros => {
+                let zeros = buffer(self.len.min(PIECE))?;
+                let mut done = 0;
+                loop {
+                    let piece = (self.len - done).min(PIECE);
+                    let written = match write(c, done, &zeros[..piece]) {
+                        Ok(written) => written as usize,
+                        Err(_) if done > 0 => return Ok(done as u64),
+                        Err(e) => return Err(e),
+                    };
+                    done += written;
+                    if written < piece || done == self.len {
+                        return Ok(done as u64);
+                    }
+                }
+            }
+        }
+    }
 }
 /// How many bytes of `segments`, in order, can be written before the first
 /// page that cannot, as far as `copy_to_user` gets.
@@ -5903,20 +5995,14 @@ fn aio_write(
         Memory::Pinned { .. } => {
             let mut bytes = Vec::new();
             memory.gather(c, &mut bytes)?;
-            bytes
+            Written::bytes(bytes)
         }
     };
     if bytes.is_empty() {
         return Ok(0);
     }
     if !aio_positioned(file) {
-        let written = write_io_with(
-            c,
-            file,
-            &bytes,
-            flags & RWF_NOSIGNAL != 0,
-            flags & RWF_NOWAIT != 0,
-        )?;
+        let written = bytes.write(c, |c, _, b| write_io_with(c, file, b, nosignal, nowait))?;
         return sync_written(file, flags, written);
     }
     // A buffered write the file system cannot do without waiting
@@ -5925,17 +6011,25 @@ fn aio_write(
         return Err(Errno::EOPNOTSUPP);
     }
     let start = appending(file, flags)?.unwrap_or(offset);
-    let written = if unappended(file, flags) {
-        let len = size_limited_from(c, file, start, bytes.len())?;
-        write_at_unappended(file, start, &bytes[..len], Some(&c.process.credentials))?
+    let unappended = unappended(file, flags);
+    let len = if unappended {
+        size_limited_from(c, file, start, bytes.len())?
     } else {
-        let len = size_limited(c, file, Some(start), bytes.len())?;
-        write_at(file, start, &bytes[..len], Some(&c.process.credentials))?
+        size_limited(c, file, Some(start), bytes.len())?
     };
+    let written = bytes.cut(len).write(c, |c, done, b| {
+        let at = start + done as u64;
+        let writer = Some(&c.process.credentials);
+        Ok(if unappended {
+            write_at_unappended(file, at, b, writer)?
+        } else {
+            write_at(file, at, b, writer)?
+        } as u64)
+    })?;
     if written > 0 {
         crate::permissions::remove_set_ids(&c.process.credentials, &**file);
     }
-    sync_written(file, flags, written as u64)
+    sync_written(file, flags, written)
 }
 
 /// After a write of a regular file with `RWF_DSYNC` or `RWF_SYNC`, its
@@ -6172,25 +6266,29 @@ fn writev(c: &mut Context<'_>, a: [u64; 6], flags: u32) -> Result<u64, Errno> {
         if unappended(&file, flags) && file.stat()?.mode & S_IFMT == S_IFREG {
             let position = file.seek(0, 1)?;
             let len = size_limited_from(c, &file, position, bytes.len())?;
-            let written =
-                write_at_unappended(&file, position, &bytes[..len], Some(&c.process.credentials))?;
-            file.seek((position + written as u64) as i64, 0)?;
+            let written = bytes.cut(len).write(c, |c, done, b| {
+                let at = position + done as u64;
+                Ok(write_at_unappended(&file, at, b, Some(&c.process.credentials))? as u64)
+            })?;
+            file.seek((position + written) as i64, 0)?;
             if written > 0 {
                 crate::permissions::remove_set_ids(&c.process.credentials, &*file);
             }
-            return sync_written(&file, flags, written as u64);
+            return sync_written(&file, flags, written);
         }
         if let Some(end) = appending(&file, flags)? {
             file.seek(end as i64, 0)?;
         }
         let len = size_limited(c, &file, None, bytes.len())?;
-        let written = write_io_with(
-            c,
-            &file,
-            &bytes[..len],
-            flags & RWF_NOSIGNAL != 0,
-            flags & RWF_NOWAIT != 0,
-        )?;
+        let written = bytes.cut(len).write(c, |c, _, b| {
+            write_io_with(
+                c,
+                &file,
+                b,
+                flags & RWF_NOSIGNAL != 0,
+                flags & RWF_NOWAIT != 0,
+            )
+        })?;
         sync_written(&file, flags, written)
     })();
     // A count of 0 moves it, as `do_writev` takes any `ret >= 0`; the
@@ -6249,15 +6347,20 @@ fn positioned_vector(
         size_limited(c, &file, Some(offset), len)?
     };
     let b = written_from(c, &file, &segments, len, Some(a[3]), flags)?;
-    let written = if unappended(&file, flags) {
-        write_at_unappended(&file, offset, &b, Some(&c.process.credentials))?
-    } else {
-        write_at(&file, offset, &b, Some(&c.process.credentials))?
-    };
+    let unappended = unappended(&file, flags);
+    let written = b.write(c, |c, done, b| {
+        let at = offset + done as u64;
+        let writer = Some(&c.process.credentials);
+        Ok(if unappended {
+            write_at_unappended(&file, at, b, writer)?
+        } else {
+            write_at(&file, at, b, writer)?
+        } as u64)
+    })?;
     if written > 0 {
         crate::permissions::remove_set_ids(&c.process.credentials, &*file);
     }
-    sync_written(&file, flags, written as u64)
+    sync_written(&file, flags, written)
 }
 /// The `FAN_ACCESS_PERM` of a read of `file` (`fsnotify_file_area_perm`,
 /// at the end of `rw_verify_area`): a description opened while a group's
@@ -7608,12 +7711,16 @@ pub(crate) fn run(c: &mut Context<'_>, n: u64, a: [u64; 6]) -> Result<u64, Errno
             let file = positioned(c, a[0], a[3], true)?;
             let len = request(&file, a[2], a[3], false)?;
             let len = size_limited(c, &file, Some(a[3]), len)?;
-            let b = written_from(c, &file, &[(a[1], len)], len, Some(a[3]), 0)?;
-            let written = write_at(&file, a[3], &b, Some(&c.process.credentials))?;
+            let segments = [(a[1], len)];
+            let b = written_from(c, &file, &segments, len, Some(a[3]), 0)?;
+            let written = b.write(c, |c, done, b| {
+                let at = a[3] + done as u64;
+                Ok(write_at(&file, at, b, Some(&c.process.credentials))? as u64)
+            })?;
             if written > 0 {
                 crate::permissions::remove_set_ids(&c.process.credentials, &*file);
             }
-            Ok(written as u64)
+            Ok(written)
         }
         19 => readv(c, a, 0),
         295 | 296 => positioned_vector(c, a, n == 296, 0),
@@ -7799,8 +7906,9 @@ pub(crate) fn run(c: &mut Context<'_>, n: u64, a: [u64; 6]) -> Result<u64, Errno
             }
             if n == 1 {
                 let file = &d.ok_or(Errno::EBADF)?.file;
-                let b = written_from(c, file, &[(a[1], len)], len, None, 0)?;
-                return write_io(c, file, &b, false);
+                let segments = [(a[1], len)];
+                let written = written_from(c, file, &segments, len, None, 0)?;
+                return written.write(c, |c, _, b| write_io(c, file, b, false));
             }
             let len = if c.mem.check_write(GuestAddr(a[1]), len).is_ok() {
                 partial = false;

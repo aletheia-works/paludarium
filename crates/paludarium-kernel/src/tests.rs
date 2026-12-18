@@ -26409,6 +26409,42 @@ fn a_regular_file_write_takes_the_bytes_before_the_fault() {
 }
 
 #[test]
+fn the_memory_devices_count_a_write_of_any_length_unread() {
+    let mut f = fixture();
+    let open = |f: &mut Fixture, path: &[u8]| {
+        let path = put(f, 0, path);
+        f.ret(2, &[path, 1])
+    };
+    let null = open(&mut f, b"/dev/null");
+    let zero = open(&mut f, b"/dev/zero");
+    let full = open(&mut f, b"/dev/full");
+    let enospc = errno(Errno(28));
+    // Up to MAX_RW_COUNT, in more than one piece, from a buffer mostly not
+    // mapped: the devices read none of it, and gather none of it either.
+    let max = 0x7fff_f000;
+    for len in [16, (1 << 20) + 5, 3 << 20, max, u64::from(u32::MAX)] {
+        let counted = len.min(max);
+        assert_eq!(f.ret(1, &[null, DATA, len]), counted);
+        assert_eq!(f.ret(1, &[zero, DATA, len]), counted);
+        assert_eq!(f.ret(18, &[null, DATA, len, 7]), counted);
+        assert_eq!(f.ret(1, &[full, DATA, len]), enospc);
+    }
+    // writev and pwritev add up their buffers.
+    let iov = DATA + 0x100;
+    for (i, length) in [3u64 << 20, 16, 1 << 20].into_iter().enumerate() {
+        let at = iov + 16 * i as u64;
+        f.mem.write(GuestAddr(at), &DATA.to_le_bytes()).unwrap();
+        f.mem
+            .write(GuestAddr(at + 8), &length.to_le_bytes())
+            .unwrap();
+    }
+    let total = (4 << 20) + 16;
+    assert_eq!(f.ret(20, &[null, iov, 3]), total);
+    assert_eq!(f.ret(296, &[zero, iov, 3, 0]), total);
+    assert_eq!(f.ret(20, &[full, iov, 3]), enospc);
+}
+
+#[test]
 fn a_read_fails_only_where_its_data_reaches_the_page_that_is_gone() {
     use std::sync::atomic::Ordering::SeqCst;
     let mut f = fixture();

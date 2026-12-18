@@ -8273,6 +8273,44 @@ mod io_uring {
     }
 
     #[test]
+    fn a_write_from_a_registered_buffer_waits_for_the_write_in_progress() {
+        use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
+        let mut f = fixture();
+        let r = ring(&mut f);
+        let (vec, buf) = (DATA + 0x100, DATA + 0x800);
+        iovecs(&f, vec, &[(buf, 0x100)]);
+        assert_eq!(f.ret(427, &[r.fd, 0, vec, 1]), 0);
+        f.mem.write(GuestAddr(DATA), b"/tmp/fixed\0").unwrap();
+        let fd = f.ret(2, &[DATA, 0o102, 0o600]);
+        let lock = f
+            .kernel
+            .files
+            .descriptor(fd)
+            .unwrap()
+            .file
+            .write_lock()
+            .unwrap();
+        // Another write is between two of its pieces: it holds the lock a
+        // while, and the registered buffer's write must not land in it.
+        let done = Arc::new(AtomicBool::new(false));
+        let (holding, held) = std::sync::mpsc::channel();
+        let writer = {
+            let done = Arc::clone(&done);
+            std::thread::spawn(move || {
+                let _held = lock.lock().unwrap();
+                holding.send(()).unwrap();
+                std::thread::sleep(std::time::Duration::from_millis(100));
+                done.store(true, SeqCst);
+            })
+        };
+        held.recv().unwrap();
+        f.mem.write(GuestAddr(buf), b"pinned").unwrap();
+        assert_eq!(one(&mut f, &r, &fixed(WRITE_FIXED, fd, 0, buf, 6, 0)), 6);
+        assert!(done.load(SeqCst));
+        writer.join().unwrap();
+    }
+
+    #[test]
     fn registered_buffers_transfer_within_themselves() {
         let mut f = fixture();
         let r = ring(&mut f);

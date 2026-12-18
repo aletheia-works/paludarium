@@ -5579,12 +5579,13 @@ impl<'s> Written<'s> {
             lock: None,
         }
     }
-    /// `bytes`, gathered already.
-    fn bytes(bytes: Vec<u8>) -> Self {
+    /// `bytes`, gathered already, for `file`: a regular file's are written
+    /// under its write lock too.
+    fn bytes(file: &Arc<dyn FileHandle>, bytes: Vec<u8>) -> Self {
         Self {
             len: bytes.len(),
             from: Source::Bytes(bytes),
-            lock: None,
+            lock: file.write_lock(),
         }
     }
     fn len(&self) -> usize {
@@ -5602,7 +5603,8 @@ impl<'s> Written<'s> {
     /// them. Zeros, and a regular file's bytes under its write lock, go a
     /// [`PIECE`] at a time, the count of the pieces written: a short one
     /// ends the write, and an error after a piece is the count before it,
-    /// as in Linux's `generic_perform_write`. Any other bytes go at once,
+    /// as in Linux's `generic_perform_write`. Bytes gathered already go at
+    /// once, under the lock if there is one; any other bytes go at once,
     /// gathered, as one write.
     fn write(
         &self,
@@ -5610,7 +5612,13 @@ impl<'s> Written<'s> {
         mut write: impl FnMut(&mut Context<'_>, usize, &[u8]) -> Result<u64, Errno>,
     ) -> Result<u64, Errno> {
         let segments = match &self.from {
-            Source::Bytes(bytes) => return write(c, 0, &bytes[..self.len]),
+            Source::Bytes(bytes) => {
+                let _whole = self
+                    .lock
+                    .as_deref()
+                    .map(|lock| lock.lock().unwrap_or_else(PoisonError::into_inner));
+                return write(c, 0, &bytes[..self.len]);
+            }
             Source::Guest(segments) if self.lock.is_none() => {
                 let mut bytes = buffer(self.len)?;
                 gather_from(c, segments, 0, &mut bytes)?;
@@ -6109,7 +6117,7 @@ fn aio_write(
         Memory::Pinned { .. } => {
             let mut bytes = Vec::new();
             memory.gather(c, &mut bytes)?;
-            Written::bytes(bytes)
+            Written::bytes(file, bytes)
         }
     };
     if bytes.is_empty() {

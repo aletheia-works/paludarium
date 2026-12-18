@@ -2179,11 +2179,17 @@ still follow 7.0 and are moving to master
   eventfds within the emulator, where Linux's `eventfd-id` counts the whole
   system's. Changes the host makes to a mounted directory are not seen, and
   a descriptor's place does not follow them.
-- **Priority-inheritance futexes**: `FUTEX_LOCK_PI`, `FUTEX_LOCK_PI2`,
-  `FUTEX_TRYLOCK_PI`, `FUTEX_UNLOCK_PI` (with `FUTEX_ROBUST_UNLOCK` too),
-  `FUTEX_WAIT_REQUEUE_PI` and `FUTEX_CMP_REQUEUE_PI` give `ENOSYS`, so a
-  C library's priority-inheritance mutexes (`PTHREAD_PRIO_INHERIT`) cannot
-  be used.
+- **Priority-inheritance futexes**: the locks and unlocks work (see
+  Features), with these differences from Linux:
+  - `FUTEX_UNLOCK_PI` with `FUTEX_ROBUST_UNLOCK`, `FUTEX_WAIT_REQUEUE_PI` and
+    `FUTEX_CMP_REQUEUE_PI` give `ENOSYS`.
+  - When an owner ends, its lock is not handed to the waiters, so they wait
+    until their timeout or for good. Linux hands it to the first.
+  - The owner's priority is not raised to its waiters', and a lock that
+    would close a cycle of owners waiting for each other is not refused
+    with `EDEADLK`. Only the caller's own ID in the word is.
+  - Deadline tasks all rank the same among the waiters. Linux orders them by
+    their deadlines.
 - **The vDSO's robust futex unlock functions**: they and the clearing of
   the pending operation of a thread stopped inside one are as in Linux
   master, which the differential tests compare on the latest kernel only:

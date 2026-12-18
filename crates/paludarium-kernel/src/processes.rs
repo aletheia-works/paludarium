@@ -2701,6 +2701,18 @@ impl Processes {
         let entries = self.entries.lock().unwrap_or_else(PoisonError::into_inner);
         process_of(&entries, tid)
     }
+    /// Whether thread `tid`, of any process, runs in `space`: `None` when
+    /// no thread has that ID or it has begun to exit
+    /// ([`ThreadGroup::lives`]), a zombie's included, as a
+    /// priority-inheritance futex looks for its owner (Linux's
+    /// `attach_to_pi_owner`).
+    pub(crate) fn live_thread_in(&self, tid: u32, space: &AddressSpace) -> Option<bool> {
+        let entries = self.entries.lock().unwrap_or_else(PoisonError::into_inner);
+        entries
+            .values()
+            .find(|entry| entry.status.is_none() && entry.group.lives(tid))
+            .map(|entry| entry.group.uses_memory(space))
+    }
     /// Whether task `tid` has exited, as a pidfd sees it: a process as
     /// [`Self::exited`], a thread that does not lead its process never, as
     /// it is gone (`None`) once it exits, which Linux's `release_task` does

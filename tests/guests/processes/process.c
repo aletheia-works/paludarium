@@ -5694,6 +5694,313 @@ static int futex_robust_unlock_case(void) {
     return 0;
 }
 
+/* futex-pi: the priority-inheritance futexes (kernel/futex/pi.c). Their word
+   holds the owner's thread ID, with FUTEX_WAITERS while others wait for it
+   in the kernel, which hands the lock to the first of them on
+   FUTEX_UNLOCK_PI. */
+#define PI_WAITERS 0x80000000u
+#define PI_DIED 0x40000000u
+#define PI_ID 0x3fffffffu
+static long pi_futex(unsigned *word, int op, const struct timespec *timeout) {
+    long r = syscall(SYS_futex, word, op, 0, timeout, NULL, 0);
+    return r < 0 ? -errno : r;
+}
+static unsigned pi_tid(void) { return (unsigned)syscall(SYS_gettid); }
+/* The result, and the word by whose ID it holds, as the case names them. */
+static void pi_show(const char *label, long r, unsigned word, unsigned self, unsigned other) {
+    unsigned id = word & PI_ID;
+    printf("%s: %ld id=%s waiters=%d died=%d\n", label, r,
+           id == 0 ? "0" : id == self ? "self" : id == other ? "other" : "unknown", !!(word & PI_WAITERS),
+           !!(word & PI_DIED));
+}
+/* The call, then its result and the word as it left it. */
+static void pi_try(const char *label, unsigned *w, int op, const struct timespec *timeout, unsigned self,
+                   unsigned other) {
+    long r = pi_futex(w, op, timeout);
+    pi_show(label, r, w && !((uintptr_t)w & 3) ? *w : 0, self, other);
+}
+/* An absolute time `ms` milliseconds from now on `clock`. */
+static struct timespec pi_after(clockid_t clock, long ms) {
+    struct timespec t;
+    clock_gettime(clock, &t);
+    t.tv_nsec += ms % 1000 * 1000000;
+    t.tv_sec += ms / 1000 + t.tv_nsec / 1000000000;
+    t.tv_nsec %= 1000000000;
+    return t;
+}
+/* Waits until `word` has FUTEX_WAITERS, then a little more, so that the
+   waiter that set it sleeps. */
+static int pi_until_waiting(unsigned *word) {
+    for (int i = 0; i < 5000; i++) {
+        if (__atomic_load_n(word, __ATOMIC_SEQ_CST) & PI_WAITERS) {
+            usleep(100000);
+            return 1;
+        }
+        usleep(1000);
+    }
+    return 0;
+}
+
+struct pi_thread {
+    unsigned *word;
+    int op;
+    unsigned tid;
+    volatile int started;
+    long locked, unlocked;
+    unsigned seen;
+    int order;
+    int hold;  /* the lock is kept until `release` */
+    volatile int release;
+};
+static int pi_order;
+static volatile int pi_handled;
+static void pi_handler(int number) {
+    (void)number;
+    pi_handled++;
+}
+/* Locks `word`, notes in which turn it got it and the word then, and lets
+   it go at once, or once told with `hold`. */
+static void *pi_thread_main(void *argument) {
+    struct pi_thread *t = argument;
+    t->tid = pi_tid();
+    __atomic_store_n(&t->started, 1, __ATOMIC_SEQ_CST);
+    struct timespec limit = pi_after(CLOCK_REALTIME, 10000);
+    t->locked = pi_futex(t->word, t->op, &limit);
+    t->seen = *t->word;
+    t->order = __atomic_add_fetch(&pi_order, 1, __ATOMIC_SEQ_CST);
+    while (t->hold && !t->release) usleep(1000);
+    if (t->locked == 0) t->unlocked = pi_futex(t->word, 7 | 128, NULL);
+    return NULL;
+}
+static int pi_start(pthread_t *thread, struct pi_thread *t, unsigned *word) {
+    t->word = word;
+    if (!t->op) t->op = 6 | 128;
+    if (pthread_create(thread, NULL, pi_thread_main, t)) return 0;
+    while (!__atomic_load_n(&t->started, __ATOMIC_SEQ_CST)) usleep(1000);
+    return 1;
+}
+/* A thread that only ends, for an ID no live thread has. */
+static void *pi_gone(void *argument) {
+    *(unsigned *)argument = pi_tid();
+    return NULL;
+}
+
+static int futex_pi_case(void) {
+    long page = 4096;
+    char *base = mmap(NULL, 3 * page, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (base == MAP_FAILED || mprotect(base + 2 * page, page, PROT_READ)) return 90;
+    char *shared = mmap(NULL, page, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
+    if (shared == MAP_FAILED) return 91;
+    unsigned self = pi_tid();
+    unsigned *word = (unsigned *)base;
+
+    /* One thread: lock, relock, unlock, each private and shared. */
+    for (int kind = 0; kind < 2; kind++) {
+        unsigned *w = kind ? (unsigned *)shared : word;
+        int private = kind ? 0 : 128;
+        const char *name = kind ? "shared" : "private";
+        char label[64];
+        *w = 0;
+        long r = pi_futex(w, 6 | private, NULL);
+        snprintf(label, sizeof label, "%s lock", name);
+        pi_show(label, r, *w, self, 0);
+        r = pi_futex(w, 6 | private, NULL);
+        snprintf(label, sizeof label, "%s relock", name);
+        pi_show(label, r, *w, self, 0);
+        r = pi_futex(w, 8 | private, NULL);
+        snprintf(label, sizeof label, "%s trylock own", name);
+        pi_show(label, r, *w, self, 0);
+        r = pi_futex(w, 7 | private, NULL);
+        snprintf(label, sizeof label, "%s unlock", name);
+        pi_show(label, r, *w, self, 0);
+        r = pi_futex(w, 7 | private, NULL);
+        snprintf(label, sizeof label, "%s unlock free", name);
+        pi_show(label, r, *w, self, 0);
+        r = pi_futex(w, 8 | private, NULL);
+        snprintf(label, sizeof label, "%s trylock", name);
+        pi_show(label, r, *w, self, 0);
+        r = pi_futex(w, 7 | private, NULL);
+        snprintf(label, sizeof label, "%s unlock again", name);
+        pi_show(label, r, *w, self, 0);
+        struct timespec limit = pi_after(CLOCK_MONOTONIC, 1000);
+        r = pi_futex(w, 13 | private, &limit);
+        snprintf(label, sizeof label, "%s lock2", name);
+        pi_show(label, r, *w, self, 0);
+        r = pi_futex(w, 7 | private, NULL);
+        snprintf(label, sizeof label, "%s unlock lock2", name);
+        pi_show(label, r, *w, self, 0);
+    }
+
+    /* Words a free lock may hold: the bits without an ID. */
+    *word = PI_DIED;
+    pi_try("lock owner-died", word, 6 | 128, NULL, self, 0);
+    pi_try("unlock owner-died", word, 7 | 128, NULL, self, 0);
+    *word = PI_WAITERS;
+    pi_try("lock waiters-alone", word, 6 | 128, NULL, self, 0);
+    pi_try("unlock waiters-alone", word, 7 | 128, NULL, self, 0);
+    *word = PI_WAITERS | PI_DIED;
+    pi_try("trylock both-alone", word, 8 | 128, NULL, self, 0);
+    *word = self | PI_WAITERS;
+    pi_try("unlock waiters-none-queued", word, 7 | 128, NULL, self, 0);
+
+    /* An ID no live thread has. */
+    pthread_t gone;
+    unsigned ended = 0;
+    if (pthread_create(&gone, NULL, pi_gone, &ended) || pthread_join(gone, NULL)) return 92;
+    for (int op = 0; op < 2; op++) {
+        *word = ended;
+        long r = pi_futex(word, (op ? 8 : 6) | 128, NULL);
+        pi_show(op ? "trylock ended-owner" : "lock ended-owner", r, *word, self, ended);
+    }
+    *word = 0x3ffffff0u;
+    pi_try("lock no-such-id", word, 6 | 128, NULL, self, 0);
+    *word = ended;
+    pi_try("unlock another's", word, 7 | 128, NULL, self, ended);
+
+    /* The flags and the timeout. */
+    *word = 0;
+    struct timespec bad = {0, 1000000000};
+    pi_try("lock bad-timeout", word, 6 | 128, &bad, self, 0);
+    pi_try("lock bad-timeout-pointer", word, 6 | 128, (void *)16, self, 0);
+    pi_try("lock realtime bad-timeout", word, 6 | 128 | 256, &bad, self, 0);
+    pi_try("lock realtime", word, 6 | 128 | 256, NULL, self, 0);
+    pi_try("trylock realtime", word, 8 | 128 | 256, NULL, self, 0);
+    struct timespec limit = pi_after(CLOCK_REALTIME, 1000);
+    pi_try("lock2 realtime", word, 13 | 128 | 256, &limit, self, 0);
+    pi_try("unlock realtime", word, 7 | 128 | 256, NULL, self, 0);
+    pi_try("unlock", word, 7 | 128, NULL, self, 0);
+    pi_try("lock unaligned", (unsigned *)(base + 2), 6 | 128, NULL, self, 0);
+    pi_try("lock null", NULL, 6 | 128, NULL, self, 0);
+    pi_try("unlock null", NULL, 7 | 128, NULL, self, 0);
+    unsigned *readonly = (unsigned *)(base + 2 * page);
+    pi_try("lock read-only", readonly, 6 | 128, NULL, self, 0);
+    pi_try("lock read-only shared-key", readonly, 6, NULL, self, 0);
+
+    /* Another thread holds the lock: the waits end with their timeouts. */
+    pthread_t holder_thread;
+    struct pi_thread holder = {.hold = 1};
+    *word = 0;
+    if (!pi_start(&holder_thread, &holder, word)) return 93;
+    while (!__atomic_load_n(&holder.order, __ATOMIC_SEQ_CST)) usleep(1000);
+    unsigned other = holder.tid;
+    limit = pi_after(CLOCK_REALTIME, 100);
+    pi_try("lock held timeout", word, 6 | 128, &limit, self, other);
+    limit = pi_after(CLOCK_MONOTONIC, 100);
+    pi_try("lock2 held timeout", word, 13 | 128, &limit, self, other);
+    limit = pi_after(CLOCK_REALTIME, 100);
+    pi_try("lock2 realtime held timeout", word, 13 | 128 | 256, &limit, self, other);
+    limit = pi_after(CLOCK_REALTIME, -1000);
+    pi_try("lock held past timeout", word, 6 | 128, &limit, self, other);
+    pi_try("trylock held", word, 8 | 128, NULL, self, other);
+    *word = other;
+    pi_try("trylock held marks", word, 8 | 128, NULL, self, other);
+    pi_try("unlock held", word, 7 | 128, NULL, self, other);
+    holder.release = 1;
+    pthread_join(holder_thread, NULL);
+    printf("holder: locked=%ld unlocked=%ld\n", holder.locked, holder.unlocked);
+    pi_show("after holder", 0, *word, self, other);
+
+    /* Waiters get the lock in the order they came, each with its ID and
+       FUTEX_WAITERS put in by the unlock; other waits on the word fail. */
+    *word = self;
+    pthread_t first_thread, second_thread;
+    struct pi_thread first = {0}, second = {0};
+    pi_order = 0;
+    if (!pi_start(&first_thread, &first, word) || !pi_until_waiting(word)) return 94;
+    if (!pi_start(&second_thread, &second, word)) return 95;
+    usleep(200000);
+    pi_show("two waiting", 0, *word, self, 0);
+    long r = syscall(SYS_futex, word, 1 | 128, 1, NULL, NULL, 0);
+    printf("wake waiters: %ld\n", r < 0 ? -errno : r);
+    unsigned spare = 0;
+    r = syscall(SYS_futex, word, 4 | 128, 0, (void *)1L, &spare, *word);
+    printf("cmp-requeue waiters: %ld\n", r < 0 ? -errno : r);
+    r = syscall(SYS_futex, word, 5 | 128, 1, (void *)1L, &spare, 0);
+    printf("wake-op waiters: %ld\n", r < 0 ? -errno : r);
+    *word = self | PI_WAITERS | PI_DIED;
+    pi_try("lock own with waiters", word, 6 | 128, NULL, self, 0);
+    *word = PI_WAITERS | PI_DIED;
+    pi_try("unlock died-alone with waiters", word, 7 | 128, NULL, self, 0);
+    *word = first.tid | PI_WAITERS;
+    pi_try("unlock not-owner with waiters", word, 7 | 128, NULL, self, first.tid);
+    pi_try("trylock wrong-id with waiters", word, 8 | 128, NULL, self, first.tid);
+    *word = self | PI_WAITERS;
+    pi_try("unlock to waiters", word, 7 | 128, NULL, self, first.tid);
+    pthread_join(first_thread, NULL);
+    pthread_join(second_thread, NULL);
+    printf("first: locked=%ld order=%d own-id=%d waiters=%d unlocked=%ld\n", first.locked, first.order,
+           (first.seen & PI_ID) == first.tid, !!(first.seen & PI_WAITERS), first.unlocked);
+    printf("second: locked=%ld order=%d own-id=%d waiters=%d unlocked=%ld\n", second.locked, second.order,
+           (second.seen & PI_ID) == second.tid, !!(second.seen & PI_WAITERS), second.unlocked);
+    pi_show("after waiters", 0, *word, self, 0);
+
+    /* A plain waiter first: the lock refuses to wait behind it. */
+    pthread_t plain_thread;
+    struct pi_thread plain = {.op = 0 | 128};
+    *word = 0;
+    plain.word = word;
+    if (pthread_create(&plain_thread, NULL, pi_thread_main, &plain)) return 96;
+    while (!__atomic_load_n(&plain.started, __ATOMIC_SEQ_CST)) usleep(1000);
+    usleep(200000);
+    *word = 5;
+    pi_try("lock behind plain waiter", word, 6 | 128, NULL, self, 0);
+    printf("wake plain: %ld\n", syscall(SYS_futex, word, 1 | 128, 1, NULL, NULL, 0));
+    pthread_join(plain_thread, NULL);
+    printf("plain: woke=%ld\n", plain.locked);
+
+    /* A signal's handler runs, and the lock is waited for again. */
+    struct sigaction action = {.sa_handler = pi_handler};
+    sigaction(SIGUSR1, &action, NULL);
+    *word = self;
+    pthread_t signalled_thread;
+    struct pi_thread signalled = {0};
+    pi_handled = 0;
+    if (!pi_start(&signalled_thread, &signalled, word) || !pi_until_waiting(word)) return 97;
+    syscall(SYS_tgkill, getpid(), signalled.tid, SIGUSR1);
+    usleep(200000);
+    pi_show("signalled waiting", 0, *word, self, signalled.tid);
+    pi_try("unlock to signalled", word, 7 | 128, NULL, self, signalled.tid);
+    pthread_join(signalled_thread, NULL);
+    printf("signalled: locked=%ld handled=%d unlocked=%ld\n", signalled.locked, pi_handled, signalled.unlocked);
+    signal(SIGUSR1, SIG_DFL);
+
+    munmap(base, 3 * page);
+    munmap(shared, page);
+    fflush(stdout);
+    return 0;
+}
+
+/* futex-pi-other-process: a word whose ID is another process's, its parent.
+   Linux master refuses a private word's (EPERM, since 59b3732f95), as the
+   owner runs in another address space; a shared one waits for it. */
+static int futex_pi_other_process_case(void) {
+    unsigned *shared = mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
+    if (shared == MAP_FAILED) return 90;
+    unsigned parent = (unsigned)getpid();
+    fflush(stdout);
+    pid_t child = fork();
+    if (child == 0) {
+        unsigned word = parent;
+        struct timespec limit = pi_after(CLOCK_REALTIME, 200);
+        long r = pi_futex(&word, 6 | 128, &limit);
+        printf("private word: %ld waiters=%d\n", r, !!(word & PI_WAITERS));
+        *shared = parent;
+        limit = pi_after(CLOCK_REALTIME, 200);
+        r = pi_futex(shared, 6, &limit);
+        printf("shared word: %ld waiters=%d\n", r, !!(*shared & PI_WAITERS));
+        *shared = parent;
+        limit = pi_after(CLOCK_REALTIME, 200);
+        r = pi_futex(shared, 6 | 128, &limit);
+        printf("shared word, private flag: %ld waiters=%d\n", r, !!(*shared & PI_WAITERS));
+        fflush(stdout);
+        _exit(0);
+    }
+    int status;
+    waitpid(child, &status, 0);
+    printf("child status=%d\n", status);
+    return 0;
+}
+
 static int robust_list_cases(const char *self) {
     long page = 4096;
     char *base = mmap(NULL, page, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
@@ -56937,6 +57244,8 @@ int main(int argc, char **argv) {
     if (!strcmp(mode, "stack-vma-exec")) return stack_vma_exec();
     if (!strcmp(mode, "robust-list")) return robust_list_cases(self);
     if (!strcmp(mode, "futex-robust-unlock")) return futex_robust_unlock_case();
+    if (!strcmp(mode, "futex-pi")) return futex_pi_case();
+    if (!strcmp(mode, "futex-pi-other-process")) return futex_pi_other_process_case();
     if (!strcmp(mode, "vdso-robust-unlock")) return vdso_robust_unlock_case();
     if (!strcmp(mode, "fifo")) return fifo_cases();
     if (!strcmp(mode, "proc-own-files")) return proc_own_files_cases(argc, argv);

@@ -1750,10 +1750,14 @@ paludarium は、まだ若いプロジェクトです。次のことは、今は
   切れたのを見つけたスレッドへ送り、待っているスレッドが先に見つけたときはリーダーへ送ります。
   Linux の `posixtimer_get_target` は、割り込んだときに動いているプロセスのスレッドへ送り、
   それはタイマーを設定した CPU と、各スレッドが動く CPU で決まります。
-- **優先度継承の futex**：`FUTEX_LOCK_PI`、`FUTEX_LOCK_PI2`、`FUTEX_TRYLOCK_PI`、
-  `FUTEX_UNLOCK_PI`（`FUTEX_ROBUST_UNLOCK` 付きも）、`FUTEX_WAIT_REQUEUE_PI`、
-  `FUTEX_CMP_REQUEUE_PI` は `ENOSYS` です。そのため、C ライブラリーの優先度継承の
-  ミューテックス（`PTHREAD_PRIO_INHERIT`）は使えません。
+- **優先度継承の futex**：ロックとアンロックは動きます（機能を参照）。Linux とは次の点が違います。
+  - `FUTEX_ROBUST_UNLOCK` 付きの `FUTEX_UNLOCK_PI`、`FUTEX_WAIT_REQUEUE_PI`、
+    `FUTEX_CMP_REQUEUE_PI` は `ENOSYS` です。
+  - 持ち主が終わっても、そのロックは待ち手に渡りません。待ち手はタイムアウトまで、
+    またはいつまでも待ちます。Linux は最初の待ち手に渡します。
+  - 持ち主の優先度は待ち手の優先度まで上がりません。持ち主どうしが互いを待つ輪を作るロックも
+    `EDEADLK` で断りません。断るのは、ワードに呼び出し元自身の ID があるときだけです。
+  - デッドラインのタスクは、待ち手の中ではみな同じ順位です。Linux は期限の順に並べます。
 - **vDSO の robust futex の unlock 関数**：この関数と、その中で止まったスレッドの保留中の
   操作を消すことは Linux master と同じで、差分テストは最新のカーネルでだけ比べます。
   テスト用マシンの 7.0 にはどちらもないので、C ライブラリーはそこでこの関数を見つけません。

@@ -502,6 +502,24 @@ master の動作を確かめており、本物のカーネルとは比べてい�
   起こした数を返します。x86 の Linux と同じく、知らない演算はワードに触れる前に `ENOSYS`、
   知らない比較はワードを変えた後で `ENOSYS`、書けないワードは `EFAULT` です。
 
+- 優先度継承のロック `LOCK_PI`・`LOCK_PI2`・`TRYLOCK_PI`・`UNLOCK_PI` は、ワードに持ち主の
+  スレッド ID を置き、ほかのスレッドがカーネルの中で待つ間は `FUTEX_WAITERS` も立てます。
+  ID のないワードのロックは、そのワードを取ります。呼び出し元の ID を入れ、`FUTEX_OWNER_DIED` は
+  残し、`FUTEX_WAITERS` は消します。持たれているワードのロックは `FUTEX_WAITERS` を立て、
+  ID が指すスレッドを待ちます。呼び出し元自身の ID は `EDEADLK`、生きているスレッドのない ID は
+  `ESRCH` です。持ち主がほかのアドレス空間にいるときは、Linux master と同じく private のワードなら
+  `EPERM` です。shared のワードなら待ちます。ほかのスレッドがもう待っているときに、ワードが
+  その待っている持ち主を指していなければ `EINVAL` です。`TRYLOCK_PI` は待ちません（`EAGAIN`）。
+  呼び出し元の ID のないワードの `UNLOCK_PI` は `EPERM` です。`UNLOCK_PI` はロックを最初の
+  待ち手に渡します。リアルタイムの優先度が高い順、同じなら来た順です。その待ち手の ID と
+  `FUTEX_WAITERS` がワードに入り、その待ち手は持ち主として戻ります。待ち手がいなければ、
+  ワードは 0 になります。`LOCK_PI` は `CLOCK_REALTIME` の絶対時刻まで待ちます。`LOCK_PI2` は
+  呼び出し元の時間名前空間の `CLOCK_MONOTONIC`、`FUTEX_CLOCK_REALTIME` 付きならその時計の
+  絶対時刻まで待ちます。どちらも、その時刻を過ぎると `ETIMEDOUT` です。シグナルは、Linux の
+  `ERESTARTNOINTR` と同じく、ハンドラーの後でも呼び出しをもう一度行わせます。ロックの待ち手に
+  行き当たった wake・requeue・`WAKE_OP` は `EINVAL` です。ほかの待ち方の待ち手が先にいるときの
+  ロックも `EINVAL` です。
+
 - futex2 の呼び出しは、32 ビットのワードと `FUTEX2_PRIVATE`・`FUTEX2_NUMA`・`FUTEX2_MPOL` を
   Linux と同じ順に確かめて受け付けます。ほかの大きさやフラグは `EINVAL` です。`futex_wake` と
   `futex_wait` は、`FUTEX_WAKE_BITSET` と `FUTEX_WAIT_BITSET` に、`CLOCK_REALTIME` か

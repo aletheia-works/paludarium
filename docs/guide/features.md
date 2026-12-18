@@ -576,6 +576,28 @@ kernel.
   word is touched, an unknown comparison gives `ENOSYS` after it changed, and
   a word it cannot write gives `EFAULT`, as x86's Linux does.
 
+- The priority-inheritance locks `LOCK_PI`, `LOCK_PI2`, `TRYLOCK_PI` and
+  `UNLOCK_PI` keep the owner's thread ID in the word, with `FUTEX_WAITERS`
+  while others wait for it in the kernel. A lock of a word without an ID
+  takes it: the caller's ID goes in, `FUTEX_OWNER_DIED` stays and
+  `FUTEX_WAITERS` goes. A lock of a held word sets `FUTEX_WAITERS` and waits
+  for the thread its ID names. The caller's own ID is `EDEADLK`, and an ID
+  no live thread has is `ESRCH`. An owner in another address space is
+  `EPERM` for a private word, as Linux master refuses it; a shared word
+  waits for it. With others already waiting, a word that does not name the
+  owner they wait for is `EINVAL`. `TRYLOCK_PI` does not wait (`EAGAIN`).
+  `UNLOCK_PI` of a word without the caller's ID is `EPERM`. It hands the
+  lock to the first waiter, a higher real-time priority first and then in
+  the order they came: that waiter's ID and `FUTEX_WAITERS` go in the word,
+  and it returns as the owner. With none waiting, the word becomes 0.
+  `LOCK_PI` waits until an absolute time on `CLOCK_REALTIME`, and `LOCK_PI2`
+  on `CLOCK_MONOTONIC` in the caller's time namespace, or with
+  `FUTEX_CLOCK_REALTIME` on that clock. Either gives `ETIMEDOUT` when the
+  time passes. A signal runs the call again, after a handler too, as
+  Linux's `ERESTARTNOINTR` does. A wake, requeue or `WAKE_OP` that meets a
+  waiter for the lock is `EINVAL`, as is a lock with a waiter of the other
+  waits first.
+
 - The futex2 calls take 32-bit words with `FUTEX2_PRIVATE`, `FUTEX2_NUMA`
   and `FUTEX2_MPOL`, checked in Linux's order. Other sizes and flags give
   `EINVAL`. `futex_wake` and `futex_wait` are `FUTEX_WAKE_BITSET` and

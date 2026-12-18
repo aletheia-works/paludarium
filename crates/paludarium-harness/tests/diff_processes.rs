@@ -1109,6 +1109,8 @@ mod linux {
         processes_fork_page_tables => ("fork-page-tables", "process"),
         processes_fsize_limit => ("fsize-limit", "process"),
         processes_futex2 => ("futex2", "process"),
+        processes_futex_pi => ("futex-pi", "process"),
+        processes_futex_pi_other_process => ("futex-pi-other-process", "process"),
         processes_futex_requeue => ("futex-requeue", "process"),
         // Linux master unlocks with FUTEX_ROBUST_UNLOCK, which 7.0 does not
         // know (ENOSYS).

@@ -1510,8 +1510,8 @@ paludarium は、まだ若いプロジェクトです。次のことは、今は
   proc ファイルシステムや `/proc` と `/dev` に
   生成されるもののバインドマウントに付ける `nosymfollow`（それを含む木への
   `mount_setattr` も）、proc 自身のオプション
-  （`hidepid`、`gid`、`subset`）、パスのないファイルへのディスクリプタのリンクの
-  バインドマウントと `open_tree` の写し、`/proc` や `/dev` のリンク自身の `open_tree` の写し
+  （`hidepid`、`gid`、`subset`）、消したファイルへのディスクリプタのリンクの
+  `open_tree` の写し（Linux はそのファイル自身のマウントを写します）、`/proc` や `/dev` のリンク自身の `open_tree` の写し
   （`AT_SYMLINK_NOFOLLOW`）、`/proc` や `/dev` をルートにした名前空間
   （`OPEN_TREE_NAMESPACE` と、proc ファイルシステムの `FSMOUNT_NAMESPACE`）は
   `EOPNOTSUPP` で、プログラムはできないことを知れます。`mount` で `/proc` に作った proc

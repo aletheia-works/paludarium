@@ -61,6 +61,11 @@ pub(crate) struct Descriptor {
     /// ones counted in `/proc/keys`. None until a table takes it
     /// ([`Files::stamp`]).
     pub(crate) opener: Option<crate::keys::Keyrings>,
+    /// The ID of the mount namespace its open file description was opened
+    /// in, whose mounts hold its file: a bind mount of a removed file
+    /// through its link checks it as Linux's `check_mnt` checks the file's
+    /// mount. None until a table takes it ([`Files::stamped`]).
+    pub(crate) mount_namespace: Option<u64>,
 }
 /// The names a directory's position has passed, in the order they came. The
 /// position counts these and not places in the listing, which a later call
@@ -120,6 +125,7 @@ impl Descriptor {
             proc_view: None,
             keeps: None,
             opener: None,
+            mount_namespace: None,
         }
     }
     /// The descriptor a process gets for this one's open file over
@@ -1258,6 +1264,7 @@ impl Files {
                 proc_view: None,
                 keeps: None,
                 opener: None,
+                mount_namespace: None,
                 file,
                 path: Vec::new(),
                 cloexec,
@@ -1284,6 +1291,7 @@ impl Files {
                 proc_view: None,
                 keeps: None,
                 opener: None,
+                mount_namespace: None,
                 file,
                 path,
                 cloexec,
@@ -1337,6 +1345,7 @@ impl Files {
                 proc_view: None,
                 keeps: None,
                 opener: None,
+                mount_namespace: None,
                 file,
                 path,
                 cloexec,
@@ -1346,12 +1355,16 @@ impl Files {
             },
         );
     }
-    /// `d`, with the keyrings of the thread these files are if it is a new
-    /// open file description ([`Descriptor::opener`]); a copy of one keeps
-    /// its opener's.
+    /// `d`, with the keyrings of the thread these files are and their mount
+    /// namespace if it is a new open file description
+    /// ([`Descriptor::opener`], [`Descriptor::mount_namespace`]); a copy of
+    /// one keeps its opener's.
     pub(crate) fn stamped(&self, mut d: Descriptor) -> Descriptor {
         if d.opener.is_none() {
             d.opener = Some(self.opener.keyrings());
+        }
+        if d.mount_namespace.is_none() {
+            d.mount_namespace = Some(self.namespaced().table().namespace_id());
         }
         d
     }
@@ -1452,6 +1465,7 @@ impl Files {
                         // Opened before the session, by credentials that
                         // hold none of its keyrings.
                         opener: Some(crate::keys::Keyrings::default()),
+                        mount_namespace: None,
                         file: Arc::new(StandardFile::new(&host, channel)),
                         path: Vec::new(),
                         cloexec: false,
@@ -8001,6 +8015,7 @@ pub(crate) fn run(c: &mut Context<'_>, n: u64, a: [u64; 6]) -> Result<u64, Errno
                         proc_view: None,
                         keeps: None,
                         opener: None,
+                        mount_namespace: None,
                         file,
                         path: Vec::new(),
                         cloexec,
@@ -9723,6 +9738,9 @@ fn status_flags(d: &Descriptor) -> u32 {
     const O_CLOEXEC: u32 = 0o2000000;
     const OPEN_ONLY: u32 = 0o100 | 0o200 | 0o400 | 0o1000 | O_CLOEXEC;
     let flags = d.file.flags() | d.opened.unwrap_or(0);
+    if flags & O_PATH != 0 && d.opened.is_some_and(|o| o & OPEN_TREE != 0) {
+        return O_PATH;
+    }
     if flags & O_PATH != 0 {
         return flags & (O_DIRECTORY | O_NOFOLLOW | O_PATH | O_EMPTYPATH);
     }
@@ -10074,6 +10092,7 @@ mod files_tests {
             proc_view: None,
             keeps: None,
             opener: None,
+            mount_namespace: None,
             file: fs.open(p, 66, 0o600).unwrap(),
             path: p.to_vec(),
             cloexec: false,
@@ -10331,6 +10350,78 @@ const EFTYPE: Errno = Errno(134);
 /// The flags of an open by path that stay in its `f_flags` and that only its
 /// path's walk reads, so that the open file may not have kept them.
 const OPEN_SHOWN: u32 = O_EMPTYPATH | 0o400000; // O_NOFOLLOW
+/// In [`Descriptor`]'s `opened`, an `O_PATH` description `open_tree` made,
+/// as Linux's `dentry_open(O_PATH)` makes one, which keeps no flag of an
+/// open: its status flags are `O_PATH` alone ([`status_flags`]). No open
+/// flag has this bit.
+const OPEN_TREE: u32 = 1 << 31;
+/// `open_tree`'s `O_PATH` descriptor, closed on `execve` with `cloexec`, of
+/// the file at `raw` from `dir`, its last link followed unless `nofollow`,
+/// or with an empty path of the file of `dir` itself or of the working
+/// directory ([`open_empty`]), however the file is reached: a memfd, a pipe,
+/// a socket or a removed file through its link in `/proc` too.
+pub(crate) fn open_tree_path(
+    c: &mut Context<'_>,
+    dir: u64,
+    raw: Vec<u8>,
+    nofollow: bool,
+    cloexec: u64,
+) -> Result<u64, Errno> {
+    let how = if raw.is_empty() {
+        O_EMPTYPATH
+    } else if nofollow {
+        0o400000 // O_NOFOLLOW
+    } else {
+        0
+    };
+    let flags = u64::from(O_PATH | how) | cloexec;
+    let (fd, mut opened) = open_with(c, dir, raw, flags, 0, 0, true)?;
+    opened.opened = Some(OPEN_TREE);
+    let fd = fd.ok_or(Errno::EBADF)?;
+    c.files.fill(fd, opened);
+    Ok(u64::from(fd))
+}
+/// The descriptor whose file no path names (a memfd, a pipe, a socket or a
+/// removed file) that the walk to `raw` from `dir` ends at through its link
+/// in a process's `fd` directory, its last link followed with `follow`, or
+/// with an empty path `dir` itself: what `open_tree` copies no mount of.
+/// None for any other file.
+pub(crate) fn unnamed_at(
+    c: &Context<'_>,
+    dir: u64,
+    raw: &[u8],
+    follow: bool,
+) -> Result<Option<Descriptor>, Errno> {
+    let found = if raw.is_empty() {
+        if dir as i32 == -100 {
+            return Ok(None);
+        }
+        Some(descriptor_followed(c.files, c.files.descriptor(dir)?)?)
+    } else {
+        let p = lookup_named(c, dir, raw.to_vec(), follow)?;
+        followed(c, &p, follow)?
+    };
+    Ok(match found {
+        Some(Followed::File(d)) => Some(d),
+        _ => None,
+    })
+}
+/// Whether `d`'s open file description was opened in another mount
+/// namespace than the caller's, whose mounts are not the caller's to bind
+/// (`check_mnt`).
+pub(crate) fn opened_elsewhere(c: &Context<'_>, d: &Descriptor) -> bool {
+    d.mount_namespace
+        .is_some_and(|id| id != c.files.namespaced().table().namespace_id())
+}
+/// Whether `d`'s file is on one of the kernel's internal mounts other than
+/// nsfs, which `__do_loopback` copies none of (`EINVAL`).
+pub(crate) fn on_uncopied_mount(c: &Context<'_>, d: &Descriptor) -> bool {
+    let device = descriptor_device(c, d);
+    d.shown.is_none()
+        && Internal::ALL
+            .iter()
+            .any(|at| !matches!(at, Internal::Nsfs) && at.device() == device)
+}
 /// `open`, `creat` and `openat` of `raw` from `dir`, and `openat2` with its
 /// `RESOLVE_*` flags `resolve` ([`resolve_scoped`]).
 pub(crate) fn open_at(
@@ -10395,6 +10486,7 @@ pub(crate) fn open_with(
                         proc_view: None,
                         keeps: None,
                         opener: None,
+                        mount_namespace: None,
                         file,
                         path: end.path,
                         cloexec: flags & 0x80000 != 0,
@@ -10535,6 +10627,7 @@ pub(crate) fn open_with(
                         .filter(|_| Generated::of(&path).kernels()),
                     keeps: None,
                     opener: None,
+                    mount_namespace: None,
                     file,
                     path,
                     cloexec,
@@ -12872,6 +12965,7 @@ fn reached(c: &Context<'_>, p: &[u8], follow: bool) -> Result<Option<Followed>, 
             proc_view: None,
             keeps: None,
             opener: None,
+            mount_namespace: None,
             file: Arc::new(crate::mqueue::MountedRoot::new(c)),
             path: b"/dev/mqueue".to_vec(),
             cloexec: false,
@@ -12889,6 +12983,7 @@ fn reached(c: &Context<'_>, p: &[u8], follow: bool) -> Result<Option<Followed>, 
         proc_view: None,
         keeps: None,
         opener: None,
+        mount_namespace: None,
         file,
         path: p.to_vec(),
         cloexec: false,

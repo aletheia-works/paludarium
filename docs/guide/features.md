@@ -3549,7 +3549,10 @@ kernel.
   the unbindable mounts below it and what is on them (`EPERM` for a locked
   one). The new mount is a peer of the source's mount and a slave of its
   master; on a shared mount it is shared, in a new peer group if the
-  source's mount was in none.
+  source's mount was in none. Through a descriptor's link in `/proc` or
+  `/dev/fd`, a memfd, a pipe or a socket is on an internal mount, and a
+  removed file opened in another mount namespace on a mount of that one,
+  which binds none (`EINVAL`).
 
 - A bind mount's source may be a file the kernel generates in `/dev` or
   `/proc` (`mount --bind /dev/null file`, or a file of a process's
@@ -3734,13 +3737,18 @@ kernel.
   `CAP_SYS_ADMIN` over the mount namespace for `OPEN_TREE_CLONE` (`EPERM`),
   then looks the path up, its last link followed unless
   `AT_SYMLINK_NOFOLLOW`, an empty one naming `dfd` with `AT_EMPTY_PATH`.
-  It gives an `O_PATH` descriptor of the file, or with `OPEN_TREE_CLONE` of
+  It gives an `O_PATH` descriptor of the file, whose status flags are
+  `O_PATH` alone (`dentry_open`), also of a memfd, a pipe, a socket or a
+  removed file through its descriptor's link in `/proc` or `/dev/fd`, or
+  with `OPEN_TREE_CLONE` of
   a copy of its mount (with `AT_RECURSIVE` the mounts below it too, as a
   bind mount copies them) in a tree of its own, which no path and no
   mountinfo reaches, and which goes with the descriptor's last close
   unless `move_mount` attached it. A path from the descriptor goes into
   the copy, and `..` stays at its root. What is generated in `/proc` and
-  `/dev`, a directory or a file, is copied as a bind mount shows it. With `OPEN_TREE_NAMESPACE`, which
+  `/dev`, a directory or a file, is copied as a bind mount shows it. A
+  memfd, a pipe or a socket is on an internal mount that is copied for no
+  one (`EINVAL`). With `OPEN_TREE_NAMESPACE`, which
   needs `CAP_SYS_ADMIN` in the caller's user namespace (`EPERM`, before
   the lookup), it gives a descriptor of a new mount namespace that user
   namespace owns (Linux master's `create_new_namespace`), as

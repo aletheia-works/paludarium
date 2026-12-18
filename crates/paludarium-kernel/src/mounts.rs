@@ -430,26 +430,31 @@ fn open_tree(c: &mut Context<'_>, dfd: u64, ptr: u64, flags: u64) -> Result<u64,
     let follow = flags & AT_SYMLINK_NOFOLLOW == 0;
     let empty = flags & AT_EMPTY_PATH != 0;
     let raw = maybe_empty(c, ptr, empty)?;
-    let found = crate::files::mount_at(c, dfd, raw.clone(), follow, empty)?;
     let cloexec = flags & O_CLOEXEC;
+    if copies == 0 {
+        // The file itself, as `dentry_open(O_PATH)` gives it.
+        return crate::files::open_tree_path(c, dfd, raw, !follow, cloexec);
+    }
+    // A file no path names: a namespace needs a directory (`ENOTDIR`), and
+    // the kernel's internal mounts copy none (`EINVAL`). Linux copies a
+    // mount of a removed file itself, which is not supported here.
+    if let Some(d) = crate::files::unnamed_at(c, dfd, &raw, follow)? {
+        if flags & OPEN_TREE_NAMESPACE != 0 && d.file.stat()?.mode & 0o170000 != 0o040000 {
+            return Err(Errno::ENOTDIR);
+        }
+        if flags & OPEN_TREE_CLONE != 0 {
+            return Err(if crate::files::on_uncopied_mount(c, &d) {
+                Errno::EINVAL
+            } else {
+                Errno::EOPNOTSUPP
+            });
+        }
+    }
+    let found = crate::files::mount_at(c, dfd, raw.clone(), follow, empty)?;
     if flags & OPEN_TREE_NAMESPACE != 0 {
         let found = found.ok_or(Errno::EOPNOTSUPP)?;
         let recurse = flags & AT_RECURSIVE != 0;
         return namespace_from(c, (&found, follow), recurse, cloexec != 0).map(|(fd, ..)| fd);
-    }
-    if flags & OPEN_TREE_CLONE == 0 {
-        // The file itself, as an `O_PATH` open of it.
-        let (dir, raw) = match (raw.is_empty(), dfd == AT_FDCWD) {
-            (false, _) => (dfd, raw),
-            (true, true) => (AT_FDCWD, b".".to_vec()),
-            (true, false) => (AT_FDCWD, c.files.descriptor(dfd)?.path),
-        };
-        let nofollow = if follow && !raw.is_empty() && raw != b"." {
-            0
-        } else {
-            O_NOFOLLOW
-        };
-        return crate::files::open_at(c, dir, raw, O_PATH | nofollow | cloexec, 0, 0);
     }
     let recurse = flags & AT_RECURSIVE != 0;
     let drops = flags & OPEN_TREE_DROP_MNTNS_MOUNTS != 0;
@@ -468,7 +473,7 @@ fn open_tree(c: &mut Context<'_>, dfd: u64, ptr: u64, flags: u64) -> Result<u64,
             (point, pin)
         }
     };
-    let fd = crate::files::open_at(c, AT_FDCWD, point, O_PATH | O_NOFOLLOW | cloexec, 0, 0)?;
+    let fd = crate::files::open_tree_path(c, AT_FDCWD, point, true, cloexec)?;
     // A file the kernel generates holds no pin on its mount: the descriptor
     // keeps it.
     if c.files.descriptor(fd)?.shown.is_some() {
@@ -855,7 +860,10 @@ fn mount(c: &mut Context<'_>, a: [u64; 6]) -> Result<u64, Errno> {
 /// `/proc` or `/dev`, which the kernel generates, is a mount of that file
 /// ([`paludarium_vfs::NamespacedFs::bind_generated`]), a file or a
 /// directory, below which no mount comes along with `MS_REC` and, without
-/// it, none may be locked.
+/// it, none may be locked. A memfd, a pipe or a socket through its
+/// descriptor's link is on an internal mount, which binds none (`EINVAL`),
+/// and a removed file opened in another mount namespace on a mount of that
+/// one (`EINVAL`).
 fn bind(
     c: &Context<'_>,
     source: Option<Vec<u8>>,
@@ -864,6 +872,15 @@ fn bind(
     ns: &Namespace,
 ) -> Result<u64, Errno> {
     let source = source.filter(|s| !s.is_empty()).ok_or(Errno::EINVAL)?;
+    // A memfd's, a pipe's or a socket's link: the kernel's internal mounts
+    // bind none (`__do_loopback`), once the target takes a mount; nor does
+    // the mount of another namespace that holds a removed file.
+    if let Some(d) = crate::files::unnamed_at(c, AT_FDCWD, &source, true)?
+        && (crate::files::on_uncopied_mount(c, &d) || crate::files::opened_elsewhere(c, &d))
+    {
+        lock_mount(refused)?;
+        return Err(Errno::EINVAL);
+    }
     let Some(found) = crate::files::mount_path(c, source.clone(), true)? else {
         let generated = crate::files::generated_source(c, AT_FDCWD, source, true)?;
         // A mount namespace would keep itself, or one that keeps it, through

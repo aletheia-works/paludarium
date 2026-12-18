@@ -1898,9 +1898,9 @@ still follow 7.0 and are moving to master
   `/dev` (or a file in them, but for `/dev/shm` and what is below it),
   `nosymfollow` on a proc file system or on a bind mount of what is
   generated in `/proc` or `/dev` (or with `mount_setattr` on a tree that has
-  one), proc's own options (`hidepid`, `gid`, `subset`), a bind mount or
-  `open_tree`'s copy of a descriptor's link to a file no path names,
-  `open_tree`'s copy of a link itself in `/proc` or `/dev`
+  one), proc's own options (`hidepid`, `gid`, `subset`), `open_tree`'s copy
+  of a descriptor's link to a removed file (Linux copies a mount of the file
+  itself), `open_tree`'s copy of a link itself in `/proc` or `/dev`
   (`AT_SYMLINK_NOFOLLOW`), and a namespace with `/proc` or `/dev` as its
   root (`OPEN_TREE_NAMESPACE`, and `FSMOUNT_NAMESPACE` of a proc file
   system), give `EOPNOTSUPP`, so a program learns they are not supported, as

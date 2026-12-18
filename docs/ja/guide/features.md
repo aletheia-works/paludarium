@@ -1146,6 +1146,11 @@ master の動作を確かめており、本物のカーネルとは比べてい�
 - `mmap` は `do_mmap` の種類（`MAP_TYPE`、4 ビット）を受け付けます。ファイルと
   `/dev/zero` は `MAP_SHARED`、`MAP_SHARED_VALIDATE`、`MAP_PRIVATE`、匿名メモリは
   `MAP_SHARED`、`MAP_PRIVATE`、`MAP_DROPPABLE` でマップでき、ほかの値は `EINVAL` です。
+  読むためだけに開いた `/dev/zero` の共有のマッピングは、Linux master と同じく shmem の
+  メモリで、同じように開いたファイルのものと同じく、書き込めるようにはなりません。
+  `PROT_WRITE` はその場で断られ、あとからの書き込みへの `mprotect` と `MADV_REMOVE` は
+  `EACCES` です。`VmFlags` は `ms` を示し、`sh` と `mw` は示しません（Linux 7.0 はここに
+  匿名メモリをマップします。制限のページを見てください）。
   `MAP_SHARED_VALIDATE` は、Linux の `LEGACY_MAP_MASK` にないフラグを断る
   `MAP_SHARED` です（`EOPNOTSUPP`。ファイルの大きさを確かめたあと、アクセスの前）。
   `MAP_FIXED_NOREPLACE`、2 MiB にも 1 GiB にもないヒュージページの大きさのビット 31、

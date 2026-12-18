@@ -1312,7 +1312,12 @@ kernel.
 - `mmap` takes the types of `do_mmap` (`MAP_TYPE`, four bits): a file, and
   `/dev/zero`, maps `MAP_SHARED`, `MAP_SHARED_VALIDATE` or `MAP_PRIVATE`;
   anonymous memory `MAP_SHARED`, `MAP_PRIVATE` or `MAP_DROPPABLE`; any other
-  value is `EINVAL`. `MAP_SHARED_VALIDATE` is `MAP_SHARED` that refuses a
+  value is `EINVAL`. A shared mapping of `/dev/zero` open only for reading is
+  shmem's memory, as in Linux master, that can never become writable, like a
+  file's so open: `PROT_WRITE` is refused at once, and later `mprotect` to
+  writing and `MADV_REMOVE` are `EACCES`; `VmFlags` shows `ms` without `sh`
+  and `mw` (Linux 7.0 maps anonymous memory there, as the limitations say).
+  `MAP_SHARED_VALIDATE` is `MAP_SHARED` that refuses a
   flag Linux's `LEGACY_MAP_MASK` does not hold (`EOPNOTSUPP`, after the
   file's size is checked and before its access): `MAP_FIXED_NOREPLACE`, the
   huge page size's bit 31, which neither 2 MiB's nor 1 GiB's has, any unknown

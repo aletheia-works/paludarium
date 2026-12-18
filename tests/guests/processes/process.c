@@ -5639,6 +5639,56 @@ static void *robust_thread(void *argument) {
     return NULL;
 }
 
+/* robust-pending-wake: a process ends with a robust list whose pending
+   operation names a word it does not own, `bits` with the caller's ID or
+   none, while the caller waits on it; whether the wait is woken, and
+   whether the word is left as it was. A process that ends inside a lock or
+   an unlock may have been the one waiter woken, so it passes the wake on
+   unless another holds the word with FUTEX_WAITERS. */
+static int robust_pending_row(char *base, const char *label, int held, unsigned bits) {
+    unsigned *word = robust_word(base, 0);
+    unsigned value = (held ? (unsigned)getpid() : 0) | bits;
+    *word = value;
+    int go[2];
+    if (pipe(go)) return 1;
+    fflush(stdout);
+    pid_t child = fork();
+    if (child < 0) return 2;
+    if (!child) {
+        char byte;
+        syscall(SYS_set_robust_list, robust_build(base, 0, base + 64), sizeof(struct robust_list_for_test));
+        if (read(go[0], &byte, 1) != 1) _exit(1);
+        usleep(100000);
+        _exit(0);
+    }
+    struct timespec limit = {1, 0};
+    if (write(go[1], "x", 1) != 1) return 3;
+    errno = 0;
+    long r = syscall(SYS_futex, word, 0 /* FUTEX_WAIT */, value, &limit);
+    int status;
+    waitpid(child, &status, 0);
+    close(go[0]);
+    close(go[1]);
+    printf("%s: woken=%d timed-out=%d left=%d\n", label, r == 0, r < 0 && errno == ETIMEDOUT, *word == value);
+    return 0;
+}
+static int robust_pending_wake_case(int held) {
+    char *base = mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
+    if (base == MAP_FAILED) return 90;
+    if (held) {
+        /* Linux master since 7.2 (6d4514ca9c): another holds it without
+           FUTEX_WAITERS, so no unlock to come would wake the caller. */
+        if (robust_pending_row(base, "held", 1, 0) || robust_pending_row(base, "held, died", 1, ROBUST_DIED))
+            return 91;
+        return 0;
+    }
+    if (robust_pending_row(base, "free", 0, 0) || robust_pending_row(base, "died", 0, ROBUST_DIED) ||
+        robust_pending_row(base, "waiters", 0, ROBUST_WAITERS) ||
+        robust_pending_row(base, "held, waiters", 1, ROBUST_WAITERS))
+        return 92;
+    return 0;
+}
+
 /* futex-robust-unlock: futex(2) of `word` with `op`, waking one, with
    `pending` as the robust list's pending operation; the result, or -errno. */
 static long ru_futex(unsigned *word, int op, void *pending) {
@@ -57502,6 +57552,8 @@ int main(int argc, char **argv) {
     if (!strcmp(mode, "stack-vma")) return stack_vma_cases(self);
     if (!strcmp(mode, "stack-vma-exec")) return stack_vma_exec();
     if (!strcmp(mode, "robust-list")) return robust_list_cases(self);
+    if (!strcmp(mode, "robust-pending-wake")) return robust_pending_wake_case(0);
+    if (!strcmp(mode, "robust-pending-wake-held")) return robust_pending_wake_case(1);
     if (!strcmp(mode, "futex-robust-unlock")) return futex_robust_unlock_case();
     if (!strcmp(mode, "futex-pi")) return futex_pi_case();
     if (!strcmp(mode, "futex-pi-other-process")) return futex_pi_other_process_case();

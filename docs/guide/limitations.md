@@ -2215,6 +2215,11 @@ still follow 7.0 and are moving to master
   master, which the differential tests compare on the latest kernel only:
   the test machines' 7.0 has neither, so a C library finds no such
   function there. Unit tests cover the clearing.
+- **The wake an ending thread passes on**: a robust list's pending futex
+  that another holds without `FUTEX_WAITERS` gets a wake as in Linux master
+  (since 7.2), which the differential tests compare on the latest kernel
+  only: the test machines' 7.0 wakes only when the word has no owner. Unit
+  tests cover it too.
 - **Shared futexes in a program's read-only segments**: a word in a
   read-only private mapping of a file is the file's (`get_futex_key`), but
   in the segments `execve` maps, of the program and its interpreter, which

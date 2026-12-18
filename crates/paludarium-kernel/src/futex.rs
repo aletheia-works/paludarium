@@ -974,12 +974,16 @@ fn futex_death(
         let mut word = [0; 4];
         mem.read(GuestAddr(addr), &mut word).ok()?;
         let value = u32::from_le_bytes(word);
-        // The owner had released it and died before it woke the next.
-        if pending && !pi && value == 0 {
-            let _ = futexes.wake(mem, addr, false, 1, u32::MAX);
-            return Some(());
-        }
-        if value & FUTEX_TID_MASK != tid {
+        let owner = value & FUTEX_TID_MASK;
+        if owner != tid {
+            // A thread that ends inside a lock or unlock of a futex that is
+            // not PI may have been the one waiter woken: it passes the wake
+            // on unless the word, held by another, still says others wait.
+            // Without an owner, or without `FUTEX_WAITERS`, no unlock to
+            // come would wake them.
+            if pending && !pi && (owner == 0 || value & FUTEX_WAITERS == 0) {
+                let _ = futexes.wake(mem, addr, false, 1, u32::MAX);
+            }
             return Some(());
         }
         let result = atomic(

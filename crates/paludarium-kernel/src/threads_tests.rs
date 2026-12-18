@@ -451,6 +451,45 @@ fn a_released_pending_robust_futex_is_left_at_zero() {
     assert_eq!(word(&m, a + 8), 0);
 }
 #[test]
+fn an_ending_thread_passes_on_a_wake_its_pending_futex_may_have_had() {
+    const DIED: u32 = 0x4000_0000;
+    const WAITERS: u32 = 0x8000_0000;
+    let mut k = kernel();
+    let mut t = thread();
+    let m = memory();
+    let a = DATA + 0x200;
+    // The word of the pending futex as the thread ends, its owner given as
+    // an offset from the thread's ID (None: no owner), and whether one
+    // waiter is woken.
+    let cases: [(Option<u32>, u32, bool); 7] = [
+        (None, 0, true),
+        (None, DIED, true),
+        (None, WAITERS, true),
+        (Some(1), 0, true),
+        (Some(1), DIED, true),
+        (Some(1), WAITERS, false),
+        (Some(1), WAITERS | DIED, false),
+    ];
+    for (owner, bits, woken) in cases {
+        clone(&mut k, &mut t, &m, 0x1310900);
+        let (mut child, mut ct) = k.take_child().unwrap();
+        let value = owner.map_or(0, |n| ct.tid + n) | bits;
+        set_word(&m, a + 8, value);
+        let futexes = child.group.futexes.clone();
+        let first = futexes.register(&m, a + 8, false, value, u32::MAX).unwrap();
+        let second = futexes.register(&m, a + 8, false, value, u32::MAX).unwrap();
+        let head = robust_list(&m, &[], a);
+        child.group.set_robust_list(ct.tid, head);
+        child.finish_thread(&mut ct, &m);
+        let state =
+            |w: &std::sync::Arc<futex::Waiter>| w.state.load(std::sync::atomic::Ordering::SeqCst);
+        assert_eq!(state(&first), u32::from(woken), "{value:#x}");
+        assert_eq!(state(&second), 0, "{value:#x}: one only");
+        assert_eq!(word(&m, a + 8), value, "{value:#x}: left");
+        let _ = futexes.wake(&m, a + 8, false, 2, u32::MAX);
+    }
+}
+#[test]
 fn a_finished_thread_leaves_no_task_ids_behind() {
     let mut k = kernel();
     let mut t = thread();

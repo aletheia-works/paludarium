@@ -551,7 +551,10 @@ master の動作を確かめており、本物のカーネルとは比べてい�
   のときに、Linux の `exit_robust_list` と同じようにリストをたどります。スレッドが
   持っていたワードに `FUTEX_OWNER_DIED` を付け、`FUTEX_WAITERS` があれば shared の
   wake をします。使えないものに当たるか 2048 個たどると止まり、コアダンプはその前に
-  書きます。新しいスレッドとプロセスのリストは空です。`get_robust_list` は、ほかの
+  書きます。保留中の操作のワードは、スレッドが持っておらず PI の futex でもなければ、
+  ほかのスレッドが `FUTEX_WAITERS` 付きで持っているときを除いて、shared の wake を
+  1 つします。Linux master（7.2 以降）と同じです。unlock に起こされたただ 1 つの
+  待ち手が、そのスレッドだったかもしれないからです。新しいスレッドとプロセスのリストは空です。`get_robust_list` は、ほかの
   プロセスのスレッドの先頭も、Linux の `ptrace_may_access` が
   `PTRACE_MODE_READ_REALCREDS` で読めるとする呼び出し元には返します（`EPERM` は
   アドレスに書く前です）。ゾンビなら 0 です。この検査と、`kcmp`、`pidfd_getfd`、

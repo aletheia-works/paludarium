@@ -1459,6 +1459,11 @@ mod linux {
         processes_rlimit => ("rlimit", "process"),
         processes_rlimit_cpu => ("rlimit-cpu", "process"),
         processes_robust_list => ("robust-list", "process"),
+        processes_robust_pending_wake => ("robust-pending-wake", "process"),
+        // Linux master (since 7.2, 6d4514ca9c) passes a wake on from an ending
+        // thread's pending futex that another holds without FUTEX_WAITERS;
+        // 7.0 does not.
+        processes_robust_pending_wake_held => ("robust-pending-wake-held", "process", latest),
         // Makes network namespaces, and its checks depend on CAP_SYS_ADMIN.
         processes_route_dump => ("route-dump", "process", root),
         // Makes network namespaces, and its checks depend on CAP_SYS_ADMIN.

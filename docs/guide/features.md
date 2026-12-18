@@ -634,7 +634,10 @@ kernel.
   calls `execve`, the list is walked as Linux's `exit_robust_list` walks it:
   a word the thread owned is marked `FUTEX_OWNER_DIED`, with a shared wake if
   it has `FUTEX_WAITERS`, the walk stops at what it cannot use and after 2048
-  entries, and a core dump comes first. A new thread or process has no list.
+  entries, and a core dump comes first. The pending operation's word, when
+  the thread does not own it and it is not a PI futex, gets one shared wake
+  unless another holds it with `FUTEX_WAITERS`, as Linux master (since 7.2)
+  does: the thread may have been the one waiter an unlock woke. A new thread or process has no list.
   `get_robust_list` gives another process's thread's head to a caller that may
   read it, as Linux's `ptrace_may_access` with `PTRACE_MODE_READ_REALCREDS`
   decides (`EPERM` before the addresses are written), and 0 for a zombie. A

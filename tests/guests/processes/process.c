@@ -45396,6 +45396,36 @@ int main(int argc, char **argv) {
             mctp_receive(b, MSG_OOB, 100, "9 oob");
             mctp_receive(b, 0, 2, "9 short");
             mctp_receive(b, 0, 100, "9 empty");
+            {
+                /* Into 2 bytes before a page that cannot be written: the
+                   message is taken, its first bytes copied, and then EFAULT
+                   loses it, unless MSG_PEEK keeps it. To peer 50, whose
+                   owned tags no other part takes. */
+                long page = sysconf(_SC_PAGESIZE);
+                char *two = mmap(NULL, 2 * page, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+                mprotect(two + page, page, PROT_NONE);
+                char *at = two + page - 2;
+                struct mctp_name to50 = mctp_name(0, 50, 1, 8);
+                mctp_send(c, &to50, sizeof to50, 5, "fault peek");
+                long r = netns_result(recv(a, at, 5, MSG_PEEK | MSG_DONTWAIT));
+                printf("fault peek: recv=%ld '%.2s'\n", r, at);
+                memset(at, 0, 2);
+                r = netns_result(read(a, at, 5));
+                printf("fault read: read=%ld '%.2s'\n", r, at);
+                mctp_receive(a, 0, 100, "fault read left");
+                mctp_send(c, &to50, sizeof to50, 5, "fault recvmsg");
+                memset(at, 0, 2);
+                struct iovec iov = {at, 5};
+                struct msghdr m = {.msg_iov = &iov, .msg_iovlen = 1};
+                r = netns_result(recvmsg(a, &m, MSG_DONTWAIT));
+                printf("fault recvmsg: recvmsg=%ld '%.2s'\n", r, at);
+                mctp_receive(a, 0, 100, "fault recvmsg left");
+                mctp_send(c, &to50, sizeof to50, 2, "fault fits");
+                memset(at, 0, 2);
+                r = netns_result(read(a, at, 5));
+                printf("fault fits: read=%ld '%.2s'\n", r, at);
+                munmap(two, 2 * page);
+            }
             name.type = 1;
             mctp_send(c, &name, sizeof name, 7, "to 9 again");
             mctp_receive(b, MSG_TRUNC, 2, "9 truncated");
@@ -54163,6 +54193,8 @@ int main(int argc, char **argv) {
         result("autoreap-thread", clone3_error((struct clone3_args){autoreap | 0x10900, 0, 0, 0, 0, 0, 0, 0}));
         result("nnp-thread", clone3_error((struct clone3_args){nnp | 0x10900, 0, 0, 0, 0, 0, 0, 0}));
         result("autokill-no-pidfd", clone3_error((struct clone3_args){autokill | autoreap, 0, 0, 0, 0, 0, 0, 0}));
+        int kill_fd = -1;
+        result("autokill-no-autoreap", clone3_error((struct clone3_args){autokill | 0x1000, (unsigned long)&kill_fd, 0, 0, 0, 0, 0, 0}));
         /* Reaped as it exits, with no SIGCHLD: a wait blocks until then, and
            then finds no child. Its own CLONE_PARENT is refused. */
         sigset_t chld, pending;
@@ -54194,6 +54226,39 @@ int main(int argc, char **argv) {
         if (pid == 0) _exit(prctl(PR_GET_NO_NEW_PRIVS, 0, 0, 0, 0));
         result("nnp-child", reaped(pid));
         result("nnp-parent", prctl(PR_GET_NO_NEW_PRIVS, 0, 0, 0, 0));
+        /* CLONE_PIDFD_AUTOKILL: its pidfd shows O_TRUNC, and closing the last
+           descriptor of it kills the child, which waits on a pipe meanwhile. */
+        int hold[2];
+        if (pipe(hold) < 0) return 1;
+        struct clone3_args killable = {autokill | 0x1000 | autoreap | nnp, (unsigned long)&kill_fd, 0, 0, 0, 0, 0, 0};
+        fflush(stdout);
+        pid = clone3(&killable, sizeof killable);
+        if (pid == 0) {
+            char c;
+            close(hold[1]);
+            (void)!read(hold[0], &c, 1);
+            _exit(6);
+        }
+        close(hold[0]);
+        result("autokill-getfl", fcntl(kill_fd, F_GETFL));
+        struct pollfd watch = {(int)syscall(SYS_pidfd_open, pid, 0), POLLIN, 0};
+        int other = dup(kill_fd);
+        close(kill_fd);
+        result("autokill-dup-open", poll(&watch, 1, 0));
+        close(other);
+        result("autokill-closed", poll(&watch, 1, 5000));
+        close(hold[1]);
+        close(watch.fd);
+        /* Without CLONE_NNP it needs CAP_SYS_ADMIN, which nobody lacks. */
+        fflush(stdout);
+        pid = fork();
+        if (pid == 0) {
+            if (setuid(65534) < 0 && errno != EPERM) _exit(98);
+            int fd = -1;
+            long r = clone3_error((struct clone3_args){autokill | 0x1000 | autoreap, (unsigned long)&fd, 0, 0, 0, 0, 0, 0});
+            _exit(r == -EPERM ? 1 : 2);
+        }
+        result("autokill-unprivileged", reaped(pid));
         return 0;
     }
     if (!strcmp(mode, "clone3")) {
@@ -54245,6 +54310,26 @@ int main(int argc, char **argv) {
         result("size-no-stack", clone3_error((struct clone3_args){0, 0, 0, 0, SIGCHLD, 0, 4096, 0}));
         result("stack-no-size", clone3_error((struct clone3_args){0, 0, 0, 0, SIGCHLD, 4096, 0, 0}));
         result("bad-signal", clone3_error((struct clone3_args){0, 0, 0, 0, 65, 0, 0, 0}));
+        /* CLONE_PIDFD (0x1000): a close-on-exec pidfd of the child, written at
+           clone3's own address after the child's copy of the memory; not
+           where CLONE_PARENT_SETTID writes, which clone uses for it (EINVAL),
+           and no child where it cannot be written (EFAULT). */
+        int pidfd = -1, tid = 0;
+        result("pidfd-same-address", clone3_error((struct clone3_args){0x1000 | 0x100000, (unsigned long)&pidfd, 0, (unsigned long)&pidfd, SIGCHLD, 0, 0, 0}));
+        result("pidfd-fault", clone3_error((struct clone3_args){0x1000, 1, 0, 0, SIGCHLD, 0, 0, 0}));
+        errno = 0;
+        long settid = syscall(SYS_clone, 0x1000 | 0x100000 | SIGCHLD, 0, &pidfd, 0, 0);
+        if (settid == 0) _exit(99);
+        printf("clone-pidfd-settid=%ld errno=%d\n", settid < 0 ? settid : 1000, errno);
+        struct clone3_args withfd = {0x1000 | 0x100000, (unsigned long)&pidfd, 0, (unsigned long)&tid, SIGCHLD, 0, 0, 0};
+        fflush(stdout);
+        pid = clone3(&withfd, sizeof withfd);
+        if (pid == 0) _exit(pidfd == -1 ? 7 : 8);
+        result("pidfd-tid", tid == pid);
+        result("pidfd-getfd", fcntl(pidfd, F_GETFD));
+        result("pidfd-getfl", fcntl(pidfd, F_GETFL));
+        result("pidfd-child", reaped(pid));
+        close(pidfd);
         return 0;
     }
     if (!strcmp(mode, "credentials")) {

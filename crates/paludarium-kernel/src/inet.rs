@@ -3525,6 +3525,9 @@ pub(crate) struct InetSocket {
     /// `fchown`, and whose thread made it (`sock_alloc`).
     uid: AtomicU32,
     gid: AtomicU32,
+    /// The modification time `futimens` gives it; 0 until then, as
+    /// `sock_alloc` leaves it.
+    mtime: Mutex<i128>,
     state: Mutex<State>,
     options: Mutex<Options>,
     signals: Arc<Signals>,
@@ -3562,6 +3565,7 @@ impl InetSocket {
             flags: AtomicU32::new(2 | (flags & NONBLOCK)),
             inode: crate::files::anonymous_inode(),
             mode: AtomicU32::new(0o140777),
+            mtime: Mutex::new(0),
             uid: AtomicU32::new(0),
             gid: AtomicU32::new(0),
             state: Mutex::new(State::default()),
@@ -7297,6 +7301,7 @@ impl FileHandle for InetSocket {
             mode: self.mode.load(Ordering::SeqCst),
             uid: self.uid.load(Ordering::SeqCst),
             gid: self.gid.load(Ordering::SeqCst),
+            mtime_ns: *self.mtime.lock().unwrap_or_else(PoisonError::into_inner),
             links: 1,
             ..FileStat::default()
         })
@@ -7312,6 +7317,14 @@ impl FileHandle for InetSocket {
         }
         if let Some(gid) = gid {
             self.gid.store(gid, Ordering::SeqCst);
+        }
+        Ok(())
+    }
+    /// `sockfs_setattr` keeps the modification time; the access time is
+    /// not kept, as no file's is here.
+    fn set_times(&self, _: Option<i128>, mtime: Option<i128>) -> Result<(), Errno> {
+        if let Some(mtime) = mtime {
+            *self.mtime.lock().unwrap_or_else(PoisonError::into_inner) = mtime;
         }
         Ok(())
     }
@@ -9826,7 +9839,7 @@ fn get_option(c: &mut Context<'_>, socket: &InetSocket, a: [u64; 6]) -> Result<u
         (1, 77) => return Err(crate::sockets::no_peer_pidfd(room)),
         (1, 17) => crate::sockets::NO_PEER_CREDENTIALS.to_vec(),
         // `SO_PEERGROUPS`: no peer's credentials (`ENODATA`).
-        (1, 59) => return Err(Errno(61)),
+        (1, 59) => return Err(crate::sockets::ENODATA),
         // `IP_MSFILTER` and `MCAST_MSFILTER`.
         (0, 41 | 48) => return sources::get4(c, socket, name, (at, len_at, room)),
         (41, 48) if socket.family == Family::V6 => {

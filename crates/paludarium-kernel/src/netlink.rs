@@ -653,6 +653,9 @@ pub(crate) struct NetlinkSocket {
     mode: AtomicU32,
     uid: AtomicU32,
     gid: AtomicU32,
+    /// The modification time `futimens` gives it; 0 until then, as
+    /// `sock_alloc` leaves it.
+    mtime: Mutex<i128>,
     state: Mutex<State>,
 }
 
@@ -723,6 +726,7 @@ pub(crate) fn socket(c: &Context<'_>, a: [u64; 6]) -> Result<Arc<dyn FileHandle>
         flags: AtomicU32::new(2 | (kind & NONBLOCK)),
         inode: crate::files::anonymous_inode(),
         mode: AtomicU32::new(0o140777),
+        mtime: Mutex::new(0),
         uid: AtomicU32::new(credentials.fsuid),
         gid: AtomicU32::new(credentials.fsgid),
         state: Mutex::new(State {
@@ -1958,6 +1962,7 @@ impl FileHandle for NetlinkSocket {
             mode: self.mode.load(Ordering::SeqCst),
             uid: self.uid.load(Ordering::SeqCst),
             gid: self.gid.load(Ordering::SeqCst),
+            mtime_ns: *self.mtime.lock().unwrap_or_else(PoisonError::into_inner),
             links: 1,
             ..FileStat::default()
         })
@@ -1973,6 +1978,14 @@ impl FileHandle for NetlinkSocket {
         }
         if let Some(gid) = gid {
             self.gid.store(gid, Ordering::SeqCst);
+        }
+        Ok(())
+    }
+    /// `sockfs_setattr` keeps the modification time; the access time is
+    /// not kept, as no file's is here.
+    fn set_times(&self, _: Option<i128>, mtime: Option<i128>) -> Result<(), Errno> {
+        if let Some(mtime) = mtime {
+            *self.mtime.lock().unwrap_or_else(PoisonError::into_inner) = mtime;
         }
         Ok(())
     }
@@ -7199,9 +7212,10 @@ pub(crate) fn dispatch(
                 group,
                 ..
             } = receive(c, file, socket, &mut bytes, a[3])?;
-            c.mem
-                .write(GuestAddr(a[1]), &bytes[..n])
-                .map_err(|_| Errno::EFAULT)?;
+            // The message is taken: a copy that faults loses it.
+            if c.copy_out(a[1], &bytes[..n]) < n {
+                return Err(Errno::EFAULT);
+            }
             if a[4] != 0 {
                 let name = encode_address(from, group_mask(group));
                 crate::inet::write_address(c, &name, a[4], a[5])?;
@@ -7209,7 +7223,10 @@ pub(crate) fn dispatch(
             Ok(returned(n, length, a[3]))
         }
         47 => {
-            let header = crate::sockets::message_header(c, a[1], true)?;
+            // `netlink_recvmsg` takes the message and then copies it out
+            // up to the page that faults; the control messages are written
+            // all the same, but not the header (`EFAULT`).
+            let header = crate::sockets::received_header(c, a[1])?;
             let total = header.iov.iter().map(|(_, len)| len).sum::<usize>();
             let mut bytes = Vec::new();
             bytes.try_reserve(total).map_err(|_| Errno::ENOMEM)?;
@@ -7222,8 +7239,8 @@ pub(crate) fn dispatch(
                 nsid,
                 credentials,
             } = receive(c, file, socket, &mut bytes, a[2])?;
-            header.memory().scatter(c, &bytes[..n])?;
-            if header.has_name {
+            let faulted = header.memory().scatter_in_part(c, &bytes[..n]) < n;
+            if header.has_name && !faulted {
                 let name = encode_address(from, group_mask(group));
                 if let Some((at, room)) = header.name {
                     let n = room.min(name.len());
@@ -7296,6 +7313,9 @@ pub(crate) fn dispatch(
                 {
                     flags |= MSG_CTRUNC;
                 }
+            }
+            if faulted {
+                return Err(Errno::EFAULT);
             }
             let used = if header.control == 0 {
                 0
@@ -7383,6 +7403,29 @@ fn receive(
     crate::files::wait_for_read_until(c, file, dontwait, wait, || {
         socket.receive(buf, flags & MSG_PEEK != 0)
     })
+}
+/// A `read` of a netlink socket into `segments`, not every page of which
+/// can be written ([`crate::files`]'s `read_faulting`): as
+/// `netlink_recvmsg`, it takes the next message and copies it out up to
+/// the page that faults, `EFAULT` when the message reaches that page, which
+/// loses it. With `nowait` it does not wait (`RWF_NOWAIT`).
+pub(crate) fn read_in_part(
+    c: &mut Context<'_>,
+    file: &Arc<dyn FileHandle>,
+    segments: &[(u64, usize)],
+    nowait: bool,
+) -> Result<u64, Errno> {
+    let socket = of(file).ok_or(Errno::EBADF)?;
+    let total = segments.iter().map(|&(_, len)| len).sum::<usize>();
+    let mut bytes = Vec::new();
+    bytes.try_reserve(total).map_err(|_| Errno::ENOMEM)?;
+    bytes.resize(total, 0);
+    let flags = if nowait { MSG_DONTWAIT } else { 0 };
+    let n = receive(c, file, socket, &mut bytes, flags)?.copied;
+    if crate::sockets::scatter_in_part(c, segments, &bytes[..n]) < n {
+        return Err(Errno::EFAULT);
+    }
+    Ok(n as u64)
 }
 /// Reads the `int` of a setsockopt (`EINVAL` for fewer than 4 bytes).
 fn option_int(c: &Context<'_>, at: u64, len: u64) -> Result<i32, Errno> {
@@ -7564,7 +7607,7 @@ fn get_option(c: &mut Context<'_>, socket: &NetlinkSocket, a: [u64; 6]) -> Resul
             (SOL_SOCKET, 16) => i32::from(s.pass_credentials).to_le_bytes().to_vec(),
             (SOL_SOCKET, 34) => i32::from(s.pass_security).to_le_bytes().to_vec(),
             (SOL_SOCKET, 17) => crate::sockets::NO_PEER_CREDENTIALS.to_vec(),
-            (SOL_SOCKET, 59) => return Err(Errno(61)),
+            (SOL_SOCKET, 59) => return Err(crate::sockets::ENODATA),
             (SOL_SOCKET, 76 | 83 | 86 | 87) => return Err(EOPNOTSUPP),
             (SOL_SOCKET, 77) => return Err(crate::sockets::no_peer_pidfd(room)),
             (SOL_SOCKET, 57 | 71) => crate::sockets::cookie_option(

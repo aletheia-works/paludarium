@@ -1369,6 +1369,72 @@ fn netlink_passes_credentials() {
         credentials_message([pid as u32, uid as u32, gid as u32])
     );
 }
+/// A netlink read into a buffer that runs into the page after the
+/// fixture's memory takes the message and copies it out up to that page
+/// (`netlink_recvmsg`): one that fits is read, one that reaches the page is
+/// `EFAULT` with its first bytes written and lost, unless `MSG_PEEK` keeps
+/// it; with none queued, `MSG_DONTWAIT` is `EAGAIN`, not `EFAULT`.
+#[test]
+fn netlink_reads_copy_out_up_to_the_fault() {
+    let mut f = network_fixture(&["127.0.0.1:80"]);
+    let fd = f.ret(41, [16, 3, 0, 0, 0, 0]);
+    let end = DATA + 0x4000;
+    let (efault, eagain) = (
+        Errno::EFAULT.to_syscall_return(),
+        Errno::EAGAIN.to_syscall_return(),
+    );
+    let ack = |f: &mut Fixture, seq: u32| {
+        let noop: Vec<u8> = [16u32.to_le_bytes(), [1, 0, 5, 0], seq.to_le_bytes(), [0; 4]].concat();
+        f.mem.write(GuestAddr(DATA + 0x100), &noop).unwrap();
+        assert_eq!(f.ret(44, [fd, DATA + 0x100, 16, 0, 0, 0]), 16);
+    };
+    let first = |f: &Fixture, at: u64| {
+        let mut b = [0; 4];
+        f.mem.read(GuestAddr(at), &mut b).unwrap();
+        u32::from_le_bytes(b)
+    };
+    let left = |f: &mut Fixture| f.ret(45, [fd, DATA + 0x800, 256, 0x40, 0, 0]);
+    let header = |f: &mut Fixture, at: u64| {
+        let iov: Vec<u8> = [at, 4096].iter().flat_map(|v| v.to_le_bytes()).collect();
+        f.mem.write(GuestAddr(DATA + 0x480), &iov).unwrap();
+        let fields = [0u64, 0, DATA + 0x480, 1, 0, 0, 0];
+        let raw: Vec<u8> = fields.iter().flat_map(|v| v.to_le_bytes()).collect();
+        f.mem.write(GuestAddr(DATA + 0x400), &raw).unwrap();
+        DATA + 0x400
+    };
+    for how in 0..3 {
+        let read = |f: &mut Fixture, at: u64, flags: u64| match how {
+            0 => f.ret(0, [fd, at, 4096, 0, 0, 0]),
+            1 => f.ret(45, [fd, at, 4096, flags, 0, 0]),
+            _ => {
+                let h = header(f, at);
+                f.ret(47, [fd, h, flags, 0, 0, 0])
+            }
+        };
+        // It fits before the page.
+        ack(&mut f, 1);
+        assert_eq!(read(&mut f, end - 100, 0), 36, "{how}");
+        assert_eq!(first(&f, end - 100), 36);
+        assert_eq!(left(&mut f), eagain);
+        // It reaches the page: its first 20 bytes, then lost.
+        ack(&mut f, 2);
+        f.mem.write(GuestAddr(end - 20), &[0; 4]).unwrap();
+        assert_eq!(read(&mut f, end - 20, 0), efault, "{how}");
+        assert_eq!(first(&f, end - 20), 36);
+        assert_eq!(left(&mut f), eagain);
+        if how == 0 {
+            continue;
+        }
+        // A peek keeps it.
+        ack(&mut f, 3);
+        f.mem.write(GuestAddr(end - 20), &[0; 4]).unwrap();
+        assert_eq!(read(&mut f, end - 20, 2), efault, "{how}");
+        assert_eq!(first(&f, end - 20), 36);
+        assert_eq!(left(&mut f), 36);
+        // None queued.
+        assert_eq!(read(&mut f, end, 0x40), eagain, "{how}");
+    }
+}
 /// No socket but AF_UNIX has a peer's credentials: `SO_PEERCRED` is
 /// process 0 and IDs of -1 in the room asked for, and `SO_PEERGROUPS`
 /// `ENODATA` (`cred_to_ucred`, `sk_get_peer_cred`).

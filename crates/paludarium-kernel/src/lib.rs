@@ -2940,8 +2940,11 @@ impl Kernel {
         thread.state.restart = signals::restarts_without_handler(number, &args).then_some(number);
         // clone reads only the low 32 bits of its flags, as Linux's sys_clone
         // does (lower_32_bits); clone3's wider flags reach the code below.
+        // Its CLONE_PIDFD writes the pidfd where CLONE_PARENT_SETTID writes
+        // the ID, as `clone3` gives it its own address (`kernel_clone_args`).
         if number == 56 {
             args[0] &= 0xffff_ffff;
+            args[5] = args[2];
         }
         // clone3 runs as the clone it describes.
         self.set_tid.clear();

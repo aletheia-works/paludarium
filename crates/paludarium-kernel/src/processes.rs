@@ -2007,6 +2007,12 @@ impl Processes {
         let mut entries = self.entries.lock().unwrap_or_else(PoisonError::into_inner);
         let _ = self.send(&mut entries, pid, None, signal);
     }
+    /// `SIGKILL` from the kernel to process `pid`, as Linux's
+    /// `pidfs_file_release` sends it when a `CLONE_PIDFD_AUTOKILL` pidfd
+    /// closes.
+    pub(crate) fn kill_from_kernel(&self, pid: u32) {
+        self.kill_traced(pid, None);
+    }
     /// `number` from the kernel (`SI_KERNEL`) to thread `tid` of process
     /// `pid`, as Linux's `send_sig` with `SEND_SIG_PRIV` sends it.
     pub(crate) fn signal_from_kernel(&self, pid: u32, tid: u32, number: i32) {
@@ -2672,6 +2678,17 @@ impl Processes {
     /// Frees the ID of thread `tid`, which the host could not start.
     pub(crate) fn free_abandoned(&self, tid: u32) {
         self.free(&[tid]);
+    }
+    /// Gives back task ID `id`, handed out for a task that its maker then
+    /// failed to make, as Linux's `free_pid` on a failing `copy_process`:
+    /// it was not made, and its number may be handed out again, though the
+    /// cursor that picks the next one stays past it.
+    pub(crate) fn abandon(&self, id: u32) {
+        {
+            let mut serials = self.serials();
+            serials.made = serials.made.wrapping_sub(1);
+        }
+        self.free(&[id]);
     }
     /// Whether `pid` has exited: `None` once it is reaped (or never was).
     fn exited(&self, pid: u32) -> Option<bool> {
@@ -3607,6 +3624,18 @@ impl PidFd {
         }
     }
 }
+/// A `CLONE_PIDFD_AUTOKILL` pidfd kills its process as it closes, the
+/// last of its descriptors gone (Linux's `pidfs_file_release`), while that
+/// process is there.
+impl Drop for PidFd {
+    fn drop(&mut self) {
+        if self.flags.load(Ordering::Relaxed) & PIDFD_AUTOKILL != 0
+            && self.processes.refers(self.task)
+        {
+            self.processes.kill_from_kernel(self.task.id);
+        }
+    }
+}
 impl PidFd {
     /// The wait status its task had when it was reaped, once it is and if a
     /// pidfd of it was open then.
@@ -3715,8 +3744,10 @@ impl paludarium_host::FileHandle for PidFd {
     }
     fn set_flags(&self, flags: u32) -> Result<(), Errno> {
         // The access stays what it was opened with, and so do
-        // `PIDFD_THREAD` and `O_CLOEXEC`, which `F_SETFL` cannot change.
-        let kept = self.flags.load(Ordering::SeqCst) & (3 | PIDFD_THREAD as u32 | O_CLOEXEC);
+        // `PIDFD_THREAD`, `PIDFD_AUTOKILL` and `O_CLOEXEC`, which `F_SETFL`
+        // cannot change.
+        let kept = self.flags.load(Ordering::SeqCst)
+            & (3 | PIDFD_THREAD as u32 | PIDFD_AUTOKILL | O_CLOEXEC);
         self.flags
             .store(kept | flags & PIDFD_NONBLOCK as u32, Ordering::SeqCst);
         Ok(())
@@ -4943,6 +4974,50 @@ impl Kernel {
         }
         Ok(())
     }
+    /// With `CLONE_PIDFD`, a close-on-exec pidfd of task `tid`, which PID
+    /// namespace `space` numbers, goes into the caller's descriptor table,
+    /// after the child's copy of it, and its number to `address`, as
+    /// Linux's `copy_process` makes it with `pidfd_prepare`: of the thread
+    /// itself with `CLONE_THREAD` (`PIDFD_THREAD`), and with
+    /// `CLONE_PIDFD_AUTOKILL` one whose closing kills the child. Where the
+    /// number cannot be written the task is not made (`EFAULT`), and its ID
+    /// is given back.
+    pub(crate) fn clone_pidfd(
+        &mut self,
+        flags: u64,
+        address: u64,
+        tid: u32,
+        space: &Arc<Namespace>,
+        mem: &AddressSpace,
+    ) -> Result<(), Errno> {
+        if flags & CLONE_PIDFD == 0 {
+            return Ok(());
+        }
+        let mut file_flags = 2;
+        if flags & 0x10000 != 0 {
+            file_flags |= PIDFD_THREAD as u32;
+        }
+        if flags & CLONE_PIDFD_AUTOKILL != 0 {
+            file_flags |= PIDFD_AUTOKILL;
+        }
+        let task = self.processes.task_ref(tid);
+        let attr = self.processes.register(task, Arc::clone(space));
+        let pidfd = PidFd::with(&self.processes, task, file_flags, attr);
+        // The ID goes back before the pidfd does, so that one with
+        // `CLONE_PIDFD_AUTOKILL` names no task as it closes.
+        match self.files.install(pidfd, true, self.group.nofile()) {
+            Ok(fd) if mem.write(GuestAddr(address), &fd.to_le_bytes()).is_ok() => Ok(()),
+            Ok(fd) => {
+                self.processes.abandon(tid);
+                self.files.uninstall(fd);
+                Err(Errno::EFAULT)
+            }
+            Err(e) => {
+                self.processes.abandon(tid);
+                Err(e)
+            }
+        }
+    }
     fn clone_process(
         &mut self,
         parent: &Thread,
@@ -4970,6 +5045,8 @@ impl Kernel {
             | CLONE_CLEAR_SIGHAND
             | CLONE_AUTOREAP
             | CLONE_NNP
+            | CLONE_PIDFD
+            | CLONE_PIDFD_AUTOKILL
             | crate::namespaces::CLONE_EMPTY_MNTNS
             | crate::namespaces::ALL & !crate::namespaces::CLONE_NEWTIME
             | crate::namespaces::CLONE3_NEWTIME;
@@ -4995,6 +5072,7 @@ impl Kernel {
         {
             return Err(Errno::EINVAL);
         }
+        pidfd_allowed(flags, &a, &parent.state.credentials)?;
         if a[1] >= paludarium_types::USER_ADDRESS_LIMIT
             || flags & 0x80000 != 0 && a[4] >= paludarium_types::USER_ADDRESS_LIMIT
         {
@@ -5066,6 +5144,7 @@ impl Kernel {
         let pid = self
             .processes
             .allocate_in(&space, &set_tid, &parent.state.credentials)?;
+        self.clone_pidfd(flags, a[5], pid, &space, mem)?;
         let group = Arc::new(self.group.fork(flags & 0x800 != 0));
         if !space.is_first() && space.init() == Some(pid) {
             group.set_unkillable();
@@ -6994,6 +7073,42 @@ pub(crate) const CLONE_AUTOREAP: u64 = 1 << 34;
 /// `clone3`'s `CLONE_NNP`, new in Linux master: the child starts with
 /// `no_new_privs`.
 pub(crate) const CLONE_NNP: u64 = 1 << 35;
+/// `CLONE_PIDFD`: the maker gets a pidfd of the new task.
+pub(crate) const CLONE_PIDFD: u64 = 0x1000;
+/// `clone3`'s `CLONE_PIDFD_AUTOKILL`, new in Linux master: closing that
+/// pidfd kills the child.
+pub(crate) const CLONE_PIDFD_AUTOKILL: u64 = 1 << 36;
+/// `PIDFD_AUTOKILL`, which is `O_TRUNC`: the file flag of such a pidfd,
+/// which `F_GETFL` shows.
+const PIDFD_AUTOKILL: u32 = 0o1000;
+/// What `kernel_clone` and then `copy_process` ask of `CLONE_PIDFD` and
+/// `CLONE_PIDFD_AUTOKILL`, as Linux master does: a pidfd goes neither with
+/// `CLONE_DETACHED` nor to the address `CLONE_PARENT_SETTID` writes
+/// (`a[5]`, which for `clone` is that address); `CLONE_PIDFD_AUTOKILL`
+/// needs `CLONE_PIDFD` and `CLONE_AUTOREAP` and no `CLONE_THREAD`
+/// (`EINVAL`), and without `CLONE_NNP` CAP_SYS_ADMIN in the caller's own
+/// user namespace (`EPERM`).
+pub(crate) fn pidfd_allowed(
+    flags: u64,
+    a: &[u64; 6],
+    credentials: &crate::credentials::Credentials,
+) -> Result<(), Errno> {
+    const PARENT_SETTID: u64 = 0x100000;
+    const DETACHED: u64 = 0x400000;
+    let pidfd = flags & CLONE_PIDFD != 0;
+    if pidfd && (flags & PARENT_SETTID != 0 && a[5] == a[2] || flags & DETACHED != 0) {
+        return Err(Errno::EINVAL);
+    }
+    if flags & CLONE_PIDFD_AUTOKILL != 0 {
+        if !pidfd || flags & CLONE_AUTOREAP == 0 || flags & 0x10000 != 0 {
+            return Err(Errno::EINVAL);
+        }
+        if flags & CLONE_NNP == 0 && !credentials.administers_own() {
+            return Err(Errno(1));
+        }
+    }
+    Ok(())
+}
 /// The namespace flags of `clone`'s flags, with `clone3`'s `CLONE_NEWTIME`
 /// as itself, and `CLONE_NEWNS` for `clone3`'s `CLONE_EMPTY_MNTNS`, which
 /// implies it (`kernel_clone`).
@@ -7015,7 +7130,7 @@ pub(crate) fn namespace_flags(flags: u64) -> u64 {
 /// order (`copy_clone_args_from_user`, then `clone3_args_valid` and
 /// `kernel_clone`), and returns the legacy `clone` arguments: flags with the
 /// exit signal, the stack top, the parent and child TID addresses and the
-/// TLS; and the numbers of `set_tid`, which [`Processes::allocate_in`]
+/// TLS, then where `CLONE_PIDFD` writes the pidfd; and the numbers of `set_tid`, which [`Processes::allocate_in`]
 /// checks. `CLONE_INTO_CGROUP` is not supported (`EINVAL`).
 pub(crate) fn clone3_args(
     mem: &AddressSpace,
@@ -7042,7 +7157,7 @@ pub(crate) fn clone3_args(
         |i: usize| u64::from_le_bytes(bytes[i * 8..i * 8 + 8].try_into().unwrap_or_default());
     let [
         flags,
-        _pidfd,
+        pidfd,
         child_tid,
         parent_tid,
         exit_signal,
@@ -7082,6 +7197,7 @@ pub(crate) fn clone3_args(
             | CLONE_CLEAR_SIGHAND
             | CLONE_AUTOREAP
             | CLONE_NNP
+            | CLONE_PIDFD_AUTOKILL
             | crate::namespaces::CLONE_EMPTY_MNTNS)
         != 0
         || flags & (DETACHED | 0x7f) != 0
@@ -7105,7 +7221,7 @@ pub(crate) fn clone3_args(
         flags
     };
     Ok((
-        [flags | exit_signal, top, parent_tid, child_tid, tls, 0],
+        [flags | exit_signal, top, parent_tid, child_tid, tls, pidfd],
         set_tid,
     ))
 }

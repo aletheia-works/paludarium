@@ -48,6 +48,16 @@ impl Fifos {
     }
 }
 
+/// Shows the modification time `mtime` set on the node `key` in the
+/// FIFO's open ends too, as they are that node's inode on Linux.
+pub(crate) fn set_times(c: &Context<'_>, key: (u64, u64), mtime: Option<i128>) {
+    let fifos = c.processes.fifos();
+    let mut table = fifos.lock();
+    if let Some(end) = table.get_mut(&key).and_then(|f| f.live().pop()) {
+        let _ = end.set_times(None, mtime);
+    }
+}
+
 /// Opens the FIFO at `path`, whose node, `key` on its device, has the
 /// status `node`, with the access and `O_NONBLOCK` of `flags`. Its inotify
 /// watches hear of the open once it is done, and later of its close.

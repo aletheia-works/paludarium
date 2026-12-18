@@ -507,6 +507,10 @@ still follow 7.0 and are moving to master
   mode or owner of `/proc` or `/proc`'s system-wide files, which only root
   may give these files of root's, is `EPERM`, where Linux keeps it, and
   times set on them are not kept: their `stat` shows the times they had.
+- **A pipe's times**: an anonymous pipe's modification time is 0 until
+  `futimens` sets it, and its reads and writes leave it as it is, where
+  Linux's pipe takes the time it is made, and each write stamps its
+  modification time and each read its access time.
 - **Device nodes and FIFOs on the host**: `mknod` of a character or block
   device is `EPERM`, although the guest runs as root, since paludarium has
   no device for it to stand for. A FIFO in a mounted host directory can be
@@ -750,19 +754,14 @@ still follow 7.0 and are moving to master
   page. A regular file's write that gives `EFAULT` with nothing written
   leaves its times and set-user-ID and set-group-ID bits as they were,
   where Linux has already updated the times and cleared the bits. A
-  `read` of a netlink or MCTP socket gives `EFAULT` even when the
-  data would not reach that page, where Linux succeeds. One of a stream of
-  the host's (standard input, or a FIFO or a device of a mounted directory),
-  which takes nothing back, asks only for the bytes before that page, and
-  with none there gives `EFAULT` without reading, where Linux's read of a
-  stream at its end is 0. aio's `IOCB_CMD_PREAD` and
-  `IOCB_CMD_PREADV` of a regular file give `EFAULT`, where Linux reads up
-  to the page. A netlink or MCTP `recvmsg` gives `EFAULT` before it takes
-  a message, even one too short to reach the page or with none queued
-  (`EAGAIN` on Linux), and leaves the message queued. Each of these
-  `EFAULT`s counts one `page-faults`, as a copy that faults does, where
+  `read` of a stream of the host's (standard input, or a FIFO or a device
+  of a mounted directory), which takes nothing back, asks only for the
+  bytes before that page, and with none there gives `EFAULT` without
+  reading, where Linux's read of a stream at its end is 0. aio's
+  `IOCB_CMD_PREAD` and `IOCB_CMD_PREADV` of a regular file give `EFAULT`,
+  where Linux reads up to the page. Each of these `EFAULT`s counts one `page-faults`, as a copy that faults does, where
   Linux counts none when it does not fault (`/dev/null`, a read whose data
-  does not reach the page, `recvmsg`).
+  does not reach the page).
 - **Two answers of AF_UNIX sockets that Linux 7.0 gives otherwise**: they
   follow Linux master, so the differential tests leave them out and unit
   tests check them. `SO_PEERPIDFD` with a length under 4 is `EINVAL`
@@ -1734,9 +1733,6 @@ still follow 7.0 and are moving to master
     Linux records only when `core_pattern` pipes the core to a program or a
     socket, not for the file `core` written here, and a thread's pidfd does
     not get its process's, as later kernels give it (3209535cd39e).
-    `clone` and `clone3` do not support `CLONE_PIDFD` (`EINVAL`), so
-    `CLONE_PIDFD_AUTOKILL` of Linux master (a2900f5aa4e7), which needs it,
-    is `EINVAL` too.
   - System V IPC's `IPCMNI` is always 32768, as without the
     `ipcmni_extend` boot option.
   - The POSIX message queues' filesystem cannot be mounted anywhere else:
@@ -1994,8 +1990,8 @@ still follow 7.0 and are moving to master
   differential test compares them on the latest kernel, and may match on the
   runners' kernels too ([The latest kernel](../design/quality#the-latest-kernel)).
 - **`clone3`'s new flags, where Linux 7.0 differs**: the CI runners'
-  Linux 7.0 refuses `CLONE_AUTOREAP` and `CLONE_NNP` (`EINVAL`), which
-  Linux master has (a2900f5aa4e7). A differential test compares them on the
+  Linux 7.0 refuses `CLONE_AUTOREAP`, `CLONE_NNP` and
+  `CLONE_PIDFD_AUTOKILL` (`EINVAL`), which Linux master has (a2900f5aa4e7). A differential test compares them on the
   latest kernel alone ([The latest kernel](../design/quality#the-latest-kernel)).
 - **Empty mount namespaces, where Linux 7.0 differs**: the CI runners'
   Linux 7.0 has no `UNSHARE_EMPTY_MNTNS` (`EINVAL`) or `CLONE_EMPTY_MNTNS`

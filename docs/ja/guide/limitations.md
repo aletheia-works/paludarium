@@ -414,6 +414,9 @@ paludarium は、まだ若いプロジェクトです。次のことは、今は
   システム全体のファイルは root のもので、新しいモードや所有者を与えられるのは root だけ
   ですが、それは `EPERM` になります。Linux はそれを保ちます。そこに設定した時刻も保たず、
   `stat` はもとの時刻を返します。
+- **パイプの時刻**：名前のないパイプの更新時刻は `futimens` が設定するまで 0 で、読み書きしても
+  変わりません。Linux のパイプは作られた時刻を持ち、書き込むたびに更新時刻を、読むたびに
+  アクセス時刻をその時刻にします。
 - **デバイスのノードとホストの FIFO**：ゲストは root で動きますが、キャラクターデバイスと
   ブロックデバイスの `mknod` は `EPERM` です。paludarium には、それが表すデバイスがないから
   です。マウントしたホストのディレクトリに FIFO を作れるのは Linux のホストだけで、つながる
@@ -610,15 +613,12 @@ paludarium は、まだ若いプロジェクトです。次のことは、今は
   Linux は正規ファイルならそのページの手前まで書きます。何も書かずに `EFAULT` になった正規ファイルへの
   書き込みは、時刻と set-user-ID、set-group-ID のビットをそのままにしますが、Linux はすでに時刻を
   更新し、ビットを落としています。`/dev/null` への書き込みも `EFAULT` になりますが、Linux は何もコピーせずに成功します。
-  netlink と MCTP のソケットの `read` は、データがそのページまで届かなくても `EFAULT` に
-  なりますが、Linux は成功します。ホストのストリーム（標準入力と、マウントしたディレクトリの FIFO と
+  ホストのストリーム（標準入力と、マウントしたディレクトリの FIFO と
   デバイス）は読んだデータを戻せないので、`read` はそのページの手前までしかホストに求めません。手前に
   1 バイトもなければ読まずに `EFAULT` にしますが、Linux では終わりに達したストリームの読み出しは 0 です。正規ファイルの aio の
   `IOCB_CMD_PREAD` と `IOCB_CMD_PREADV` も `EFAULT` になりますが、Linux はそのページの手前まで
-  読みます。netlink と MCTP の `recvmsg` は、メッセージを取る前に `EFAULT` になり、メッセージは
-  キューに残ります。メッセージが短くてそのページに届かないときも、キューが空のとき（Linux では
-  `EAGAIN`）も同じです。これらの `EFAULT` はどれも、フォールトするコピーと同じく `page-faults` を一つ数えますが、
-  Linux はフォールトしないとき（`/dev/null`、データがそのページに届かない読み出し、`recvmsg`）は数えません。
+  読みます。これらの `EFAULT` はどれも、フォールトするコピーと同じく `page-faults` を一つ数えますが、
+  Linux はフォールトしないとき（`/dev/null`、データがそのページに届かない読み出し）は数えません。
 - **Linux 7.0 と答えの違う、AF_UNIX のソケットの 2 つ**：Linux master に従うので、差分テストでは
   比べず、ユニットテストで確かめています。4 未満の長さの `SO_PEERPIDFD` は `EINVAL` です
   （fa827805a629）。7.0 は pidfd を作り、番号の一部を渡します。データグラムとパケットの
@@ -1374,9 +1374,7 @@ paludarium は、まだ若いプロジェクトです。次のことは、今は
     （`PIDFD_COREDUMPED`、`coredump_signal`、`coredump_code`）を返しません。Linux がそれを記録するのは
     `core_pattern` がコアをプログラムかソケットに渡すときだけで、ここで書くファイル `core`
     では記録しません。後のカーネルがスレッドの pidfd にもプロセスのコアダンプの情報を返す
-    変更（3209535cd39e）もありません。`clone` と `clone3` は `CLONE_PIDFD` に
-    対応していません（`EINVAL`）。そのため、それが要る Linux master の
-    `CLONE_PIDFD_AUTOKILL`（a2900f5aa4e7）も `EINVAL` です。
+    変更（3209535cd39e）もありません。
   - System V IPC の `IPCMNI` は、起動オプション `ipcmni_extend` がないときと同じく、
     いつも 32768 です。
   - POSIX メッセージキューのファイルシステムは、ほかの場所にはマウントできません。
@@ -1592,7 +1590,8 @@ paludarium は、まだ若いプロジェクトです。次のことは、今は
   あります。差分テストは最新のカーネルでこれを比べ、ランナーのカーネルでは一致しても
   かまいません（[最新のカーネル](../design/quality#the-latest-kernel)）。
 - **`clone3` の新しいフラグの、Linux 7.0 と違うところ**：CI のランナーの Linux 7.0 は、
-  Linux master にある `CLONE_AUTOREAP` と `CLONE_NNP`（a2900f5aa4e7）を断ります
+  Linux master にある `CLONE_AUTOREAP`、`CLONE_NNP`、`CLONE_PIDFD_AUTOKILL`
+  （a2900f5aa4e7）を断ります
   （`EINVAL`）。差分テストは、最新のカーネルでだけこれを比べます
   （[最新のカーネル](../design/quality#the-latest-kernel)）。
 - **空のマウント名前空間の、Linux 7.0 と違うところ**：CI のランナーの Linux 7.0 には、

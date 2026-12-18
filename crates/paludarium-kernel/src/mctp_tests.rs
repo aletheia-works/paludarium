@@ -26,10 +26,14 @@ const IOV: u64 = DATA + 0x1480;
 /// What a send writes, and what a receive reads.
 const RECEIVED: u64 = DATA + 0x2000;
 const SENT: u64 = DATA + 0x20000;
+/// A page made unwritable for a copy that faults, past what a receive reads.
+const HOLE: u64 = DATA + 0x10000;
 /// The mapping, which takes a 5 MiB message.
 const SIZE: u64 = 0x800000;
 
+const READ: u64 = 0;
 const WRITE: u64 = 1;
+const MPROTECT: u64 = 10;
 const CLOSE: u64 = 3;
 const IOCTL: u64 = 16;
 const SOCKET: u64 = 41;
@@ -497,6 +501,41 @@ fn mctp_sockets_bind_route_tag_and_keep_tags() {
     e.receive(b, MSG_OOB, 100, "9 oob");
     e.receive(b, 0, 2, "9 short");
     e.receive(b, 0, 100, "9 empty");
+    // Into 2 bytes before a page that cannot be written: the message is
+    // taken, its first bytes copied, and then EFAULT loses it, unless
+    // MSG_PEEK keeps it. To peer 50, whose owned tags no other part takes.
+    let r = e.call(MPROTECT, [HOLE, 0x1000, 0, 0, 0, 0]);
+    assert_eq!(r, 0);
+    let at = HOLE - 2;
+    let to50 = mctp_name(0, 50, 1, 8);
+    e.send(c, &to50, 12, 5, "fault peek");
+    let r = e.call(RECVFROM, [a as u64, at, 5, MSG_PEEK | MSG_DONTWAIT, 0, 0]);
+    let got = String::from_utf8_lossy(&e.get(at, 2)).into_owned();
+    e.say(format!("fault peek: recv={r} '{got}'"));
+    e.put(at, &[0, 0]);
+    let r = e.call(READ, [a as u64, at, 5, 0, 0, 0]);
+    let got = String::from_utf8_lossy(&e.get(at, 2)).into_owned();
+    e.say(format!("fault read: read={r} '{got}'"));
+    e.receive(a, 0, 100, "fault read left");
+    e.send(c, &to50, 12, 5, "fault recvmsg");
+    e.put(at, &[0, 0]);
+    e.put(IOV, &at.to_le_bytes());
+    e.put(IOV + 8, &5u64.to_le_bytes());
+    let mut header = Vec::new();
+    for v in [0, 0, IOV, 1, 0, 0, 0] {
+        header.extend_from_slice(&v.to_le_bytes());
+    }
+    e.put(HEADER, &header);
+    let r = e.call(RECVMSG, [a as u64, HEADER, MSG_DONTWAIT, 0, 0, 0]);
+    let got = String::from_utf8_lossy(&e.get(at, 2)).into_owned();
+    e.say(format!("fault recvmsg: recvmsg={r} '{got}'"));
+    e.receive(a, 0, 100, "fault recvmsg left");
+    e.send(c, &to50, 12, 2, "fault fits");
+    e.put(at, &[0, 0]);
+    let r = e.call(READ, [a as u64, at, 5, 0, 0, 0]);
+    let got = String::from_utf8_lossy(&e.get(at, 2)).into_owned();
+    e.say(format!("fault fits: read={r} '{got}'"));
+    assert_eq!(e.call(MPROTECT, [HOLE, 0x1000, 3, 0, 0, 0]), 0);
     name[9] = 1;
     e.send(c, &name, 12, 7, "to 9 again");
     e.receive(b, MSG_TRUNC, 2, "9 truncated");
@@ -695,6 +734,15 @@ fn mctp_sockets_bind_route_tag_and_keep_tags() {
             "9 oob: recv=-95",
             "9 short: recv=2 flags=0x20 namelen=12 family=45 pad=0 net=1 eid=8 type=0x81 owned=1 high=0 pad=0 bytes='ab' sum=3105",
             "9 empty: recv=-11",
+            "fault peek: send=5",
+            "fault peek: recv=-14 'ab'",
+            "fault read: read=-14 'ab'",
+            "fault read left: recv=-11",
+            "fault recvmsg: send=5",
+            "fault recvmsg: recvmsg=-14 'ab'",
+            "fault recvmsg left: recv=-11",
+            "fault fits: send=2",
+            "fault fits: read=2 'ab'",
             "to 9 again: send=7",
             "9 truncated: recv=7 flags=0x20 namelen=12 family=45 pad=0 net=1 eid=8 type=0x1 owned=1 high=0 pad=0 bytes='ab' sum=3105",
             "answer: send=5",

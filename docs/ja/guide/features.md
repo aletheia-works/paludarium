@@ -4620,6 +4620,10 @@ master の動作を確かめており、本物のカーネルとは比べてい�
   受け取ります。シンボリックリンクのモードは変えられないので、`AT_SYMLINK_NOFOLLOW` で
   シンボリックリンクを指すと `EOPNOTSUPP` です。glibc の `lchmod` は最初にこれを呼びます。`stat` が返すのは更新時刻だけで、アクセスと変更の時刻は
   0 です。マウントしたディレクトリのファイルでは、渡した両方の時刻がホストに残ります。
+  パイプとソケットは、Linux の `simple_setattr` と同じく、`futimens` や記述子のリンクを通した
+  `utimensat` が与えた更新時刻を保ちます。ソケットの更新時刻は、`sock_alloc` が設定しないので、
+  それまで 0 です。FIFO の記述子はそのファイルの時刻を設定し、FIFO のファイルに設定した時刻は
+  開いている記述子にも見えます。
   umask は、Linux で `CLONE_FS` が共有するのと同じく、スレッドの間で共有します。
   `fsync` と `fdatasync` はファイルとディレクトリでは成功し、パイプ・ソケット・端末では
   `EINVAL` を返します。`fadvise64` はヒントとして受け付けます（負の位置と長さは
@@ -7415,8 +7419,17 @@ master の動作を確かめており、本物のカーネルとは比べてい�
   シグナルを送りません（その子を待つ wait は `ECHILD` で終わります）。終了シグナルと
   `CLONE_PARENT` は付けられず、その子自身も `CLONE_PARENT` を使えません（`EINVAL`）。
   `CLONE_NNP` は子に `no_new_privs` を付けます。どちらも `CLONE_THREAD` とは使えません
-  （`EINVAL`）。`clone` そのものは、Linux と同じく flags の下位 32 ビットだけを読むので、
-  `CLONE_CLEAR_SIGHAND`、`CLONE_AUTOREAP`、`CLONE_NNP` は `clone3` でしか使えません。
+  （`EINVAL`）。`CLONE_PIDFD` は、子の close-on-exec の pidfd（`CLONE_THREAD` では
+  そのスレッド自身のもの）を、子が写した表ではなく呼んだ側の表に入れ、その番号を書きます。
+  `clone` は `CLONE_PARENT_SETTID` が ID を書く場所に書くので、この二つは一緒に使えません。
+  `clone3` は専用の場所に書き、そこが `CLONE_PARENT_SETTID` の場所と同じではいけません。
+  `CLONE_DETACHED` とも使えません（`EINVAL`）。番号を書けないときは子を作りません
+  （`EFAULT`）。Linux master の `CLONE_PIDFD_AUTOKILL` は、`CLONE_PIDFD` と
+  `CLONE_AUTOREAP` が要り、`CLONE_THREAD` とは使えず（`EINVAL`）、`CLONE_NNP` が
+  なければ CAP_SYS_ADMIN が要ります（`EPERM`）。その pidfd は `F_GETFL` に `O_TRUNC` を
+  示し、最後の記述子が閉じると子に `SIGKILL` が届きます。`clone` そのものは、Linux と同じく
+  flags の下位 32 ビットだけを読むので、`CLONE_CLEAR_SIGHAND`、`CLONE_AUTOREAP`、
+  `CLONE_NNP`、`CLONE_PIDFD_AUTOKILL` は `clone3` でしか使えません。
 
 - `prctl` は `PR_SET_NAME`／`PR_GET_NAME`（スレッドごとの 15 バイトまでの名前。
   `execve` でプログラムのファイル名になり、新しいスレッドとプロセスに受け継がれます）、

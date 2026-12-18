@@ -796,6 +796,57 @@ static void netlink_receives(int fd) {
         printf("\n");
     }
 }
+/* Reads of an NLMSG_NOOP's 36-byte acknowledgement into a buffer `room`
+   bytes before a page that cannot be written, by read, recv and recvmsg:
+   netlink_recvmsg takes the message and copies it out up to that page, so
+   one that fits is read, one that reaches the page gives EFAULT with its
+   first bytes written and is lost, unless MSG_PEEK keeps it; with nothing
+   queued, MSG_DONTWAIT is EAGAIN. Each row tells what was queued after. */
+static void netlink_faults(int fd) {
+    long page = sysconf(_SC_PAGESIZE);
+    char *two = mmap(NULL, 2 * page, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    mprotect(two + page, page, PROT_NONE);
+    int off = 0;
+    setsockopt(fd, SOL_SOCKET, SO_PASSSEC, &off, sizeof off);
+    static const char *const hows[] = {"read", "recv", "recvmsg"};
+    static const struct {
+        int room, flags, queued;
+    } cases[] = {{100, 0, 1}, {20, 0, 1}, {0, 0, 1}, {20, MSG_PEEK, 1}, {0, MSG_DONTWAIT, 0}};
+    unsigned seq = 10;
+    for (int h = 0; h < 3; h++) {
+        for (size_t i = 0; i < sizeof cases / sizeof cases[0]; i++) {
+            if (h == 0 && cases[i].flags) continue;
+            if (cases[i].queued) {
+                struct {
+                    unsigned len;
+                    unsigned short type, flags;
+                    unsigned seq, pid;
+                } noop = {16, 1, 1 | 4, seq++, 0};
+                if (send(fd, &noop, sizeof noop, 0) != sizeof noop) printf("netlink send errno=%d\n", errno);
+            }
+            int room = cases[i].room;
+            char *buf = two + page - room;
+            memset(two, 0x5a, page);
+            long n;
+            if (h == 0) {
+                n = read(fd, buf, 4096);
+            } else if (h == 1) {
+                n = recv(fd, buf, 4096, cases[i].flags);
+            } else {
+                struct iovec iov = {buf, 4096};
+                struct msghdr m = {.msg_iov = &iov, .msg_iovlen = 1};
+                n = recvmsg(fd, &m, cases[i].flags);
+            }
+            if (n < 0) n = -errno;
+            char next[256];
+            long left = recv(fd, next, sizeof next, MSG_DONTWAIT);
+            if (left < 0) left = -errno;
+            printf("netlink fault %s room=%d flags=%#x: n=%ld first=%u then=%ld\n", hows[h], room,
+                   cases[i].flags, n, room ? (unsigned char)buf[0] : 0u, left);
+        }
+    }
+    munmap(two, 2 * page);
+}
 /* Where no socket has asked for receive timestamps, Linux turns them on for
    all only later, from a work item (net_enable_timestamp): a segment that
    comes before has no SO_TIMESTAMPNS. Each step's socket is new, so the
@@ -3879,7 +3930,7 @@ int main(int argc, char **argv) {
            of them has a peer: SO_PEERPIDFD is ENODATA (a length under 4 is
            EINVAL on Linux master alone, fa827805a629, which unit tests
            check), SO_PEERCRED process 0 and IDs of -1 in the room asked
-           for, and SO_PEERGROUPS ENODATA. Then netlink_receives. */
+           for, and SO_PEERGROUPS ENODATA. Then netlink_receives and netlink_faults. */
         const int names[] = {16, 34, 76, 83};
         const int kinds[][3] = {{AF_INET, SOCK_STREAM, 0}, {AF_INET, SOCK_DGRAM, 0},
                                 {AF_INET6, SOCK_STREAM, 0}, {AF_INET6, SOCK_DGRAM, 0},
@@ -3928,7 +3979,10 @@ int main(int argc, char **argv) {
             long get = getsockopt(fd, SOL_SOCKET, SO_PEERGROUPS, groups, &len);
             printf("family=%d type=%d peergroups get=%ld/%d len=%u\n", kinds[k][0], kinds[k][1],
                    get, get < 0 ? errno : 0, len);
-            if (kinds[k][0] == AF_NETLINK) netlink_receives(fd);
+            if (kinds[k][0] == AF_NETLINK) {
+                netlink_receives(fd);
+                netlink_faults(fd);
+            }
             close(fd);
         }
         return 0;

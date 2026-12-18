@@ -2105,17 +2105,19 @@ still follow 7.0 and are moving to master
   nonblocking TCP write cut short by a full buffer marks no byte, where
   Linux marks the last it took. A TCP stamp takes of `SO_RCVBUF` what a
   buffer of its bytes would, where Linux's takes what the packet's did,
-  and the data waiting to be read does not count against it.
-  `IP_RECVERR_RFC4884` is `ENOPROTOOPT`. An ICMP error holds up to 520
+  and the data waiting to be read does not count against it. An ICMP
+  error holds up to 520
   bytes of an IPv4 datagram's payload, or 1,184 of an IPv6 one's, and
   takes of `SO_RCVBUF` for them, whatever the datagram's fragments and the
   route's MTU: Linux quotes only a datagram's first fragment, and of IPv4
   no more than a route's MTU under 576 bytes lets in, so there what a
   message from the queue holds and what the error takes of the buffer
-  differ. An ICMP error's message from the queue brings `IP_RECVERR`'s or
-  `IPV6_RECVERR`'s message alone: Linux adds its timestamp, and the error
-  packet's own TTL, type of service, `in_pktinfo` or IPv6 options where
-  the socket asks for them. Its IPv6 name's flow information is 0 with
+  differ. An ICMP error's message from the queue brings, as Linux's does,
+  the error packet's time and its packet information, TTL or hop limit,
+  and type of service or traffic class where the socket asks for them,
+  but not `IP_RECVORIGDSTADDR`'s or `IPV6_RECVORIGDSTADDR`'s message,
+  which Linux adds with a port read from the header the error quotes. Its
+  IPv6 name's flow information is 0 with
   `IPV6_FLOWINFO_SEND` too. A transmit stamp brings its time, as Linux's
   does, but not the packet's own control messages: Linux adds those an
   IPv4 socket asks for with `SOF_TIMESTAMPING_OPT_CMSG`, and those an IPv6

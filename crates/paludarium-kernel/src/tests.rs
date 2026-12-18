@@ -26912,6 +26912,97 @@ mod transmit_stamps {
         assert_eq!(&recverr[20..24], &[127, 0, 0, 1]);
     }
 
+    /// Sets the `int` option `name` of `level` of `fd` to `value`.
+    fn option(f: &mut Fixture, fd: u64, (level, name): (u64, u64), value: i32) -> u64 {
+        f.mem
+            .write(GuestAddr(DATA + 0x80), &value.to_le_bytes())
+            .unwrap();
+        f.ret(54, &[fd, level, name, DATA + 0x80, 4])
+    }
+
+    /// The `int` option `name` of `level` of `fd`.
+    fn get_option(f: &mut Fixture, fd: u64, (level, name): (u64, u64)) -> u64 {
+        f.mem
+            .write(GuestAddr(DATA + 0x88), &4u32.to_le_bytes())
+            .unwrap();
+        let got = f.ret(55, &[fd, level, name, DATA + 0x80, DATA + 0x88]);
+        if (got as i64) < 0 {
+            return got;
+        }
+        f.mem.read_u64(GuestAddr(DATA + 0x80)).unwrap() & 0xffff_ffff
+    }
+
+    #[test]
+    fn an_icmp_error_brings_the_control_messages_of_its_packet() {
+        let mut f = fixture();
+        f.kernel = Kernel::new(f.host.clone()).with_network(crate::NetworkPolicy::new());
+        let s = f.ret(41, &[2, 2, 0]);
+        let mut name = [0; 16];
+        name[..4].copy_from_slice(&[2, 0, 0, 9]);
+        name[4..8].copy_from_slice(&[127, 0, 0, 1]);
+        f.mem.write(GuestAddr(NAME + 0x40), &name).unwrap();
+        assert_eq!(option(&mut f, s, (0, 11), 1), 0);
+        // Asked for nothing else, the error alone.
+        assert_eq!(send(&mut f, s, NAME + 0x40, &[]), 4);
+        let (_, _, _, messages, _) = read_error(&mut f, s);
+        assert_eq!(messages.len(), 1);
+        assert_eq!(extended(&messages[0].2), (111, 2, 0, 0, 2));
+        // SO_TIMESTAMP, IP_PKTINFO, IP_RECVTTL and IP_RECVTOS give the
+        // ICMP packet's time, device and destination, TTL and type of
+        // service, with the precedence of internetwork control, before it.
+        for (level, name) in [(1, 29), (0, 8), (0, 12), (0, 13)] {
+            assert_eq!(option(&mut f, s, (level, name), 1), 0);
+        }
+        assert_eq!(option(&mut f, s, (0, 1), 0x10), 0);
+        assert_eq!(send(&mut f, s, NAME + 0x40, &[]), 4);
+        let (got, _, flags, messages, _) = read_error(&mut f, s);
+        assert_eq!((got, flags), (4, 0x2000));
+        let kinds: Vec<_> = messages.iter().map(|m| (m.0, m.1, m.2.len())).collect();
+        assert_eq!(
+            kinds,
+            [(1, 29, 16), (0, 8, 12), (0, 2, 4), (0, 1, 1), (0, 11, 32)]
+        );
+        assert_ne!(messages[0].2, [0; 16]);
+        assert_eq!(messages[1].2, [1, 0, 0, 0, 0, 0, 0, 0, 127, 0, 0, 1]);
+        assert_eq!(messages[2].2, 64i32.to_le_bytes());
+        assert_eq!(messages[3].2, [0xd0]);
+        // A local error has a time too, and no packet.
+        f.mem
+            .map(
+                Some(GuestAddr(0x40_0000)),
+                0x10000,
+                Prot::READ_WRITE,
+                MappingKind::Anonymous,
+            )
+            .unwrap();
+        let too_long = f.ret(44, &[s, 0x40_0000, 65_508, 0, NAME + 0x40, 16]);
+        assert_eq!(too_long, errno(Errno(90)));
+        let (got, _, _, messages, _) = read_error(&mut f, s);
+        assert_eq!(got, 0);
+        let kinds: Vec<_> = messages.iter().map(|m| (m.0, m.1)).collect();
+        assert_eq!(kinds, [(1, 29), (0, 11)]);
+        assert_eq!(extended(&messages[1].2), (90, 1, 65_535, 0, 0));
+        // IP_RECVERR_RFC4884 takes 0 or 1, of one byte too.
+        assert_eq!(get_option(&mut f, s, (0, 26)), 0);
+        assert_eq!(option(&mut f, s, (0, 26), 1), 0);
+        assert_eq!(get_option(&mut f, s, (0, 26)), 1);
+        assert_eq!(option(&mut f, s, (0, 26), 2), errno(Errno::EINVAL));
+        assert_eq!(option(&mut f, s, (0, 26), -1), errno(Errno::EINVAL));
+        f.mem.write(GuestAddr(DATA + 0x80), &[0]).unwrap();
+        assert_eq!(f.ret(54, &[s, 0, 26, DATA + 0x80, 1]), 0);
+        assert_eq!(get_option(&mut f, s, (0, 26)), 0);
+        // IPV6_RECVERR_RFC4884 is an IPv6 socket's, of an `int`.
+        let six = f.ret(41, &[10, 2, 0]);
+        assert_eq!(option(&mut f, six, (41, 31), 1), 0);
+        assert_eq!(get_option(&mut f, six, (41, 31)), 1);
+        assert_eq!(option(&mut f, six, (41, 31), 2), errno(Errno::EINVAL));
+        assert_eq!(
+            f.ret(54, &[six, 41, 31, DATA + 0x80, 1]),
+            errno(Errno::EINVAL)
+        );
+        assert_eq!(option(&mut f, s, (41, 31), 1), errno(Errno(92)));
+    }
+
     /// A TCP connection on the loopback: the client, whose `SO_TIMESTAMPING`
     /// is `flags`, and the server's accepted socket.
     pub(super) fn connected(f: &mut Fixture, flags: u32) -> (u64, u64) {

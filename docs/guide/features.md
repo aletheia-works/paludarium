@@ -9286,10 +9286,11 @@ IPv4 address or an IPv6 one (`[::1]`), each with a port or for every port
     the host), `TCP_CORK` (which does not), `TCP_KEEPIDLE`, `TCP_KEEPINTVL`,
     `TCP_KEEPCNT`, `TCP_QUICKACK`, `TCP_USER_TIMEOUT`, `TCP_INFO` (read
     only), `IP_TOS`, `IP_TTL`, `IP_MINTTL`, `IP_RECVTTL`, `IP_RECVTOS`,
-    `IP_PKTINFO`, `IP_RECVORIGDSTADDR`, `IP_RECVERR`, `IPV6_UNICAST_HOPS`,
-    `IPV6_MINHOPCOUNT`, `IPV6_TCLASS`,
+    `IP_PKTINFO`, `IP_RECVORIGDSTADDR`, `IP_RECVERR`, `IP_RECVERR_RFC4884`,
+    `IPV6_UNICAST_HOPS`, `IPV6_MINHOPCOUNT`, `IPV6_TCLASS`,
     `IPV6_RECVHOPLIMIT`, `IPV6_RECVTCLASS`, `IPV6_RECVPKTINFO`,
-    `IPV6_RECVORIGDSTADDR`, `IPV6_RECVERR` and `IPV6_V6ONLY`, with Linux's
+    `IPV6_RECVORIGDSTADDR`, `IPV6_RECVERR`, `IPV6_RECVERR_RFC4884` and
+    `IPV6_V6ONLY`, with Linux's
     defaults and range
     checks: `IP_TTL` takes -1 (the namespace's `ip_default_ttl`, which it
     then reads) or 1 to 255, of one byte too; `IPV6_UNICAST_HOPS` takes -1
@@ -9354,7 +9355,17 @@ IPv4 address or an IPv6 one (`[::1]`), each with a port or for every port
     connected peer's port, or 0), with `MSG_ERRQUEUE`
     among the flags and, by the socket's family, `IP_RECVERR`'s or
     `IPV6_RECVERR`'s `sock_extended_err` and the offender, the address the
-    error came from, which a local error has none of. The pending error
+    error came from, which a local error has none of. Before it come a
+    time where the socket asks for timestamps, of when an ICMP error came or
+    else of the read, and the control messages of the ICMP packet that the
+    socket asks for, as of a datagram: its packet information (the device
+    it came in on, an answering address of 0, and its destination, the
+    datagram's source), its TTL or hop limit (that of the stack that sent
+    it), and its type of service (the datagram's, with the precedence of
+    internetwork control) or traffic class (0) (`ip_recv_error`,
+    `ipv6_recv_error`). `IP_RECVERR_RFC4884` takes 0 or 1, of one byte too,
+    and `IPV6_RECVERR_RFC4884` 0 or 1 of an `int`; the ICMP errors here
+    carry no extension, so `ee_rfc4884` stays 0. The pending error
     then becomes the next queued ICMP error's, or none (`sock_dequeue_err_skb`).
     A queued error is `POLLERR`, and turning either option off empties the
     queue. A queued error takes of the receive buffer, with the datagrams,

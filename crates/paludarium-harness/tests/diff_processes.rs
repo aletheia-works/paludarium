@@ -806,6 +806,9 @@ mod linux {
         ip_pktinfo => ("ip-pktinfo", "ip-options", root),
         // Makes network namespaces, and its checks depend on CAP_SYS_ADMIN.
         ip_recverr => ("ip-recverr", "ip-options", root),
+        // Makes a network namespace (so as root), whose lo and ICMP credits
+        // it has alone, as ip_recverr does; no row needs privilege else.
+        ip_recverr_cmsgs => ("ip-recverr-cmsgs", "ip-options", root),
         // Makes a network namespace (so as root), whose ICMP credits it has
         // alone.
         ip_recverr_rcvbuf => ("ip-recverr-rcvbuf", "ip-options", root),

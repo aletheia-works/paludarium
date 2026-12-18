@@ -1740,6 +1740,24 @@ impl Network {
     /// (a TCP handshake's, or ICMP's port unreachable): what it sends back
     /// takes its neighbour of `from`, as a packet of its own would
     /// ([`Self::reach`]), of the protocol and ports `keys`.
+    /// The TTL of what the namespace sends itself, as ICMP does, to one
+    /// address out through the device `out` by a route of the hoplimit
+    /// metric `metric`: the metric, unless 0, else `ip_default_ttl`, or the
+    /// device's `hop_limit`, or `all`'s for no device
+    /// ([`InetSocket::unicast_ttl`] of a socket that sets none).
+    fn stack_ttl(&self, v6: bool, out: i32, metric: u32) -> u8 {
+        if let Ok(ttl @ 1..) = u8::try_from(metric) {
+            return ttl;
+        }
+        if !v6 {
+            return self.addresses().default_ttl4;
+        }
+        let devices = self.devices();
+        let limit = devices
+            .by_index(out)
+            .map_or(devices.all6.hop_limit, |device| device.conf6.hop_limit);
+        u8::try_from(limit).unwrap_or(arrival::HOPS)
+    }
     fn reply(
         &self,
         answer: &Back,
@@ -1927,7 +1945,7 @@ impl Network {
                         ..u
                     }),
                     // Its socket has gone.
-                    Some(Unsent::Refused(out)) => self.mib.icmp_unheard(out.v6, 1),
+                    Some(Unsent::Refused(out, _)) => self.mib.icmp_unheard(out.v6, 1),
                     None => {}
                 }
             }
@@ -2064,6 +2082,7 @@ impl Network {
                 now,
                 draw,
             );
+        let mut icmp_ttl = 0;
         if refused && let Some(answer) = &answer {
             let keys = crate::multipath::Flow {
                 packet: true,
@@ -2072,6 +2091,10 @@ impl Network {
                 ..crate::multipath::Flow::socket(FLOW_UDP, from.port(), to.port())
             };
             there.reply(answer, from.ip(), to.ip(), keys, now);
+            // Its TTL is the peer stack's, by its route back.
+            let back = SocketAddr::new(from.ip(), 0);
+            let metric = there.hop_metric(back, Some(to.ip()), (answer.oif, false), keys, now);
+            icmp_ttl = there.stack_ttl(v6, answer.index, metric);
             let icmp = frames::unreachable(v6, bytes.len(), frames::ETHERNET);
             there.count(answer.index, &[icmp]);
             there.mib.icmp_out(v6, dest_unreach(v6), 1);
@@ -2087,7 +2110,7 @@ impl Network {
                 };
                 receiver.deliver_on(from, bytes, peer_index, sent, way);
             }
-            None if refused => return Some(Unsent::Refused(out)),
+            None if refused => return Some(Unsent::Refused(out, icmp_ttl)),
             None => {}
         }
         None
@@ -2784,11 +2807,49 @@ struct QueuedError {
     device: u32,
     /// What it holds of the payload of the packet it tells of.
     bytes: Vec<u8>,
+    /// An ICMP error's own packet, whose control messages a receive gives.
+    packet: Option<IcmpPacket>,
     /// What it takes of the receive buffer, as x86-64 Linux 7.0 counts the
     /// `truesize` of its `sk_buff`: a clone of the ICMP packet's, or a
     /// local one's, of an IP header's bytes (`ip_local_error`,
     /// `ipv6_local_error`).
     size: usize,
+}
+/// The ICMP packet that brought an error, of which a receive from the error
+/// queue gives the control messages the socket asks for, as of a datagram
+/// (`ip_recv_error`, `ipv6_recv_error`).
+#[derive(Clone, Copy, Debug)]
+struct IcmpPacket {
+    /// Its TTL, or hop limit.
+    ttl: u8,
+    /// Its type of service, or traffic class.
+    tos: u8,
+    /// Its destination: the source of the datagram it tells of, IPv4 for
+    /// an IPv4 one.
+    to: IpAddr,
+    /// The real time it came (`skb->tstamp`).
+    came: Option<u64>,
+}
+impl IcmpPacket {
+    /// The packet of ICMP's error about the datagram `sent`, with the TTL
+    /// or hop limit `ttl` of the stack that sends it: of IPv4, the type
+    /// of service of the datagram's with the precedence of internetwork
+    /// control (`icmp_send`); of IPv6, the traffic class of ICMPv6's own
+    /// socket, 0 (`icmp6_send`).
+    fn about(sent: &arrival::Sent, ttl: u8) -> Self {
+        let to = plain(sent.from.ip());
+        let tos = if to.is_ipv4() {
+            sent.tos & 0x1e | 0xc0
+        } else {
+            0
+        };
+        Self {
+            ttl,
+            tos,
+            to,
+            came: None,
+        }
+    }
 }
 /// A transmit stamp an io_uring command took from the error queue
 /// ([`InetSocket::take_tx_stamps`]).
@@ -3107,7 +3168,7 @@ enum Unsent {
     /// given ([`Reach::Unanswered`]).
     Waits(u64, IpAddr, Out),
     /// Nobody takes its port, and ICMP's port unreachable comes back.
-    Refused(Out),
+    Refused(Out, u8),
 }
 /// How many bytes of datagrams, by their `truesize`, wait for one
 /// neighbour at most (`unres_qlen_bytes`, `SK_WMEM_MAX`): the oldest go
@@ -3333,6 +3394,11 @@ struct Options {
     /// pending error of a socket not connected too.
     receive_errors: bool,
     receive_errors6: bool,
+    /// `IP_RECVERR_RFC4884` and `IPV6_RECVERR_RFC4884`: an ICMP error's
+    /// extension structure is told of in `ee_rfc4884`, which the errors
+    /// here, with none, leave 0 (`ip_icmp_error_rfc4884`).
+    rfc4884: bool,
+    rfc4884_6: bool,
     /// `IPV6_AUTOFLOWLABEL`, once set (`autoflowlabel_set`): whether what
     /// the socket sends to an IPv6 address carries an auto flow label;
     /// while none, as the namespace's `auto_flowlabels` says
@@ -3416,6 +3482,8 @@ impl Default for Options {
             receive_destination6: false,
             receive_errors: false,
             receive_errors6: false,
+            rfc4884: false,
+            rfc4884_6: false,
             auto_label: None,
         }
     }
@@ -3791,6 +3859,7 @@ impl InetSocket {
                 stamped: made.at,
                 to: made.to,
                 offender: Some(made.from),
+                packet: None,
                 device,
                 size: crate::skb::truesize(bytes.len()),
                 bytes,
@@ -3923,7 +3992,13 @@ impl InetSocket {
     /// much of the payload as the error holds, and takes it as its pending
     /// error; else only a socket connected there takes it, and only the
     /// port's, which is a hard error (`icmp_err_convert`).
-    fn unreachable(&self, which: Unreachable, to: SocketAddr, bytes: &[u8], device: u32) {
+    fn unreachable(
+        &self,
+        which: Unreachable,
+        to: SocketAddr,
+        bytes: &[u8],
+        (device, packet): (u32, IcmpPacket),
+    ) {
         let options = *self.options();
         let mut s = self.lock();
         let to_peer = s.peer == Some(to);
@@ -3968,6 +4043,10 @@ impl InetSocket {
                     offender: Some(offender),
                     device,
                     bytes: kept.to_vec(),
+                    packet: Some(IcmpPacket {
+                        came: self.host.clock(paludarium_host::ClockId::Realtime).ok(),
+                        ..packet
+                    }),
                     size: icmp_truesize(kept.len(), v4),
                 },
             );
@@ -4002,8 +4081,10 @@ impl InetSocket {
                     self.wait_for_neighbour(at, (out.index, hop), out);
                 }
             }
-            Some(Unsent::Refused(out)) => {
-                self.unreachable(Unreachable::Port, out.to, &out.bytes, out.index as u32);
+            Some(Unsent::Refused(out, ttl)) => {
+                let packet = IcmpPacket::about(&out.sent, ttl);
+                let device = (out.index as u32, packet);
+                self.unreachable(Unreachable::Port, out.to, &out.bytes, device);
             }
             None => {}
         }
@@ -4073,11 +4154,16 @@ impl InetSocket {
                 && u.out.lost == 0
                 && let Some(socket) = u.socket.upgrade()
             {
+                // This stack's error, to its own address, comes in on the
+                // loopback.
+                let lo = crate::netdev::LOOPBACK_INDEX;
+                let ttl = self.network.stack_ttl(u.out.v6, lo, 0);
+                let packet = IcmpPacket::about(&u.out.sent, ttl);
                 socket.unreachable(
                     Unreachable::Host(plain(u.out.from.ip())),
                     u.out.to,
                     &u.out.bytes,
-                    crate::netdev::LOOPBACK_OIF,
+                    (crate::netdev::LOOPBACK_OIF, packet),
                 );
             }
         }
@@ -4159,6 +4245,7 @@ impl InetSocket {
                 stamped,
                 to: sent.to,
                 offender: Some(sent.from.ip()),
+                packet: None,
                 device,
                 bytes: bytes.clone(),
                 size,
@@ -4203,6 +4290,7 @@ impl InetSocket {
                 stamped: None,
                 to: SocketAddr::new(to.ip(), port),
                 offender: None,
+                packet: None,
                 device: 0,
                 bytes: Vec::new(),
                 size: crate::skb::truesize(if v4 { 20 } else { 40 }),
@@ -5370,7 +5458,9 @@ impl InetSocket {
                     .count(lo, &[frames::unreachable(v6, bytes.len(), 0)]);
                 self.network.mib.icmp_out(v6, dest_unreach(v6), 1);
                 self.network.mib.icmp_in(v6, dest_unreach(v6), 1);
-                self.unreachable(Unreachable::Port, dest, bytes, crate::netdev::LOOPBACK_OIF);
+                let packet = IcmpPacket::about(&sent, self.network.stack_ttl(v6, lo, 0));
+                let device = (crate::netdev::LOOPBACK_OIF, packet);
+                self.unreachable(Unreachable::Port, dest, bytes, device);
                 return Ok(bytes.len());
             }
             s = self.lock();
@@ -5567,17 +5657,7 @@ impl InetSocket {
         if let Ok(ttl) = u8::try_from(own) {
             return ttl;
         }
-        if let Ok(ttl @ 1..) = u8::try_from(metric) {
-            return ttl;
-        }
-        if !v6 {
-            return self.network.addresses().default_ttl4;
-        }
-        let devices = self.network.devices();
-        let limit = devices
-            .by_index(out)
-            .map_or(devices.all6.hop_limit, |device| device.conf6.hop_limit);
-        u8::try_from(limit).unwrap_or(arrival::HOPS)
+        self.network.stack_ttl(v6, out, metric)
     }
     /// The first datagram that has come, a guest socket's or the stub's
     /// ready answer, in the order they came, and whether it is the answer
@@ -8493,10 +8573,27 @@ pub(crate) fn dispatch(
                     Family::V4 => (0, 11),
                     Family::V6 => (41, 25),
                 };
-                // A stamp's time comes first (`sock_recv_timestamp`).
+                // A stamp's time comes first (`sock_recv_timestamp`); any
+                // other error's is the time its ICMP packet came, or, made
+                // here, the time it is read, as for a datagram.
+                let options = *socket.options();
                 if let Some(at) = error.stamped
                     && header.control != 0
-                    && socket.options().timestamps.put_error(c, &mut room, at)
+                    && options.timestamps.put_error(c, &mut room, at)
+                {
+                    flags |= MSG_CTRUNC;
+                }
+                if error.origin != ErrorOrigin::Timestamping && options.timestamps.wanted() {
+                    let came = error.packet.and_then(|packet| packet.came);
+                    let realtime = paludarium_host::ClockId::Realtime;
+                    if let Some(at) = came.or_else(|| socket.host.clock(realtime).ok())
+                        && (header.control == 0 || options.timestamps.put(c, &mut room, at))
+                    {
+                        flags |= MSG_CTRUNC;
+                    }
+                }
+                if let Some(packet) = error.packet
+                    && packet_controls(c, (socket.family, &options), &error, packet, &mut room)
                 {
                     flags |= MSG_CTRUNC;
                 }
@@ -8764,6 +8861,55 @@ fn clear_errors(s: &mut State) {
     for error in s.errors.drain(..) {
         s.rmem -= error.size;
     }
+}
+/// The control messages of the ICMP packet `packet` that brought `error`
+/// that a socket of `family` with `options` asks for, put in `room`, as of
+/// a datagram: an IPv6 socket's `IPV6_RECVPKTINFO`, then of an IPv6 packet
+/// its `IPV6_RECVHOPLIMIT` and `IPV6_RECVTCLASS` (`ip6_datagram_recv_ctl`),
+/// of an IPv4 one `IP_PKTINFO`, `IP_RECVTTL` and `IP_RECVTOS`
+/// (`ip_cmsg_recv`). Its packet information has the device it came in on,
+/// and an answering address of 0 (`inet_skb_parm`'s, as nothing set it).
+/// Whether any was cut (`MSG_CTRUNC`), as all are with no control buffer.
+fn packet_controls(
+    c: &mut Context<'_>,
+    (family, options): (Family, &Options),
+    error: &QueuedError,
+    packet: IcmpPacket,
+    room: &mut (u64, u64),
+) -> bool {
+    let mut cut = false;
+    let none = room.0 == 0;
+    let mut put = |level: u32, kind: u32, value: &[u8]| {
+        cut |= none || crate::sockets::put_control_at(c, room, level, kind, value);
+    };
+    let v4 = packet.to.is_ipv4();
+    let arrival = Arrival {
+        to: SocketAddr::new(packet.to, 0),
+        device: error.device,
+        answering: Some(Ipv4Addr::UNSPECIFIED),
+    };
+    if family == Family::V6 && options.receive_pktinfo {
+        put(41, 50, &pktinfo6(&arrival));
+    }
+    if v4 {
+        if options.pktinfo {
+            put(0, 8, &pktinfo4(&arrival));
+        }
+        if options.receive_ttl {
+            put(0, 2, &i32::from(packet.ttl).to_le_bytes());
+        }
+        if options.receive_tos {
+            put(0, 1, &[packet.tos]);
+        }
+    } else {
+        if options.receive_hops {
+            put(41, 52, &i32::from(packet.ttl).to_le_bytes());
+        }
+        if options.receive_tclass {
+            put(41, 67, &i32::from(packet.tos).to_le_bytes());
+        }
+    }
+    cut
 }
 /// A receive of `MSG_ERRQUEUE` into `segments` (`ip_recv_error`,
 /// `ipv6_recv_error`), of a socket of either protocol: the first queued
@@ -9588,6 +9734,22 @@ fn set_option(c: &mut Context<'_>, socket: &InetSocket, a: [u64; 6]) -> Result<u
                 clear_errors(&mut socket.lock());
             }
         }
+        // `IP_RECVERR_RFC4884`, of one byte too, and `IPV6_RECVERR_RFC4884`
+        // of an `int`: 0 or 1.
+        (0, 26) => {
+            let value = option4_int(c, at, len)?;
+            if !(0..=1).contains(&value) {
+                return Err(Errno::EINVAL);
+            }
+            socket.options().rfc4884 = value != 0;
+        }
+        (41, 31) if socket.family == Family::V6 => {
+            let value = option6_int(c, at, len)?;
+            if (len as u32 as i32) < 4 || !(0..=1).contains(&value) {
+                return Err(Errno::EINVAL);
+            }
+            socket.options().rfc4884_6 = value != 0;
+        }
         // `IP_PKTINFO` and `IP_RECVORIGDSTADDR`.
         (0, 8) => {
             let value = option4_int(c, at, len)?;
@@ -10193,6 +10355,8 @@ fn get_option(c: &mut Context<'_>, socket: &InetSocket, a: [u64; 6]) -> Result<u
                 (0, 8) => i32::from(options.pktinfo),
                 (0, 11) => i32::from(options.receive_errors),
                 (41, 25) if socket.family == Family::V6 => i32::from(options.receive_errors6),
+                (0, 26) => i32::from(options.rfc4884),
+                (41, 31) if socket.family == Family::V6 => i32::from(options.rfc4884_6),
                 (0, 20) => i32::from(options.receive_destination),
                 (41, 49) if socket.family == Family::V6 => i32::from(options.receive_pktinfo),
                 (41, 74) if socket.family == Family::V6 => i32::from(options.receive_destination6),
@@ -10679,6 +10843,7 @@ mod tests {
             offender: Some(IpAddr::V4(Ipv4Addr::new(127, 0, 0, 5))),
             device: 1,
             bytes: Vec::new(),
+            packet: None,
             size: 960,
         };
         let mut expected = vec![111, 0, 0, 0, 2, 3, 3, 0, 0, 0, 0, 0, 0, 0, 0, 0];
@@ -11113,6 +11278,7 @@ mod tests {
             offender: None,
             device: 0,
             bytes: Vec::new(),
+            packet: None,
             size,
         };
         let mut s = State::default();

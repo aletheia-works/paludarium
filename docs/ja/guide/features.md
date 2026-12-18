@@ -7804,9 +7804,10 @@ master の動作を確かめており、本物のカーネルとは比べてい�
     `TCP_CORK`（ホストには伝えません）、`TCP_KEEPIDLE`、`TCP_KEEPINTVL`、
     `TCP_KEEPCNT`、`TCP_QUICKACK`、`TCP_USER_TIMEOUT`、`TCP_INFO`（読み出しのみ）、
     `IP_TOS`、`IP_TTL`、`IP_MINTTL`、`IP_RECVTTL`、`IP_RECVTOS`、`IP_PKTINFO`、
-    `IP_RECVORIGDSTADDR`、`IP_RECVERR`、`IPV6_UNICAST_HOPS`、`IPV6_MINHOPCOUNT`、
-    `IPV6_TCLASS`、`IPV6_RECVHOPLIMIT`、`IPV6_RECVTCLASS`、
-    `IPV6_RECVPKTINFO`、`IPV6_RECVORIGDSTADDR`、`IPV6_RECVERR`、`IPV6_V6ONLY`。既定値と範囲の確かめ方は Linux と同じです。`IP_TTL` は -1（名前空間の
+    `IP_RECVORIGDSTADDR`、`IP_RECVERR`、`IP_RECVERR_RFC4884`、`IPV6_UNICAST_HOPS`、
+    `IPV6_MINHOPCOUNT`、`IPV6_TCLASS`、`IPV6_RECVHOPLIMIT`、`IPV6_RECVTCLASS`、
+    `IPV6_RECVPKTINFO`、`IPV6_RECVORIGDSTADDR`、`IPV6_RECVERR`、`IPV6_RECVERR_RFC4884`、
+    `IPV6_V6ONLY`。既定値と範囲の確かめ方は Linux と同じです。`IP_TTL` は -1（名前空間の
     `ip_default_ttl` で、そのときはそれを読みます）か 1 から 255 を、1 バイトでも取ります。
     `IPV6_UNICAST_HOPS` は `int` で -1 から 255 を取り、-1 のときは、接続したソケットなら経路の
     `hoplimit` のメトリック、なければそのデバイスの `hop_limit`、ほかは `all` のものを読みます
@@ -7857,7 +7858,15 @@ master の動作を確かめており、本物のカーネルとは比べてい�
     宛先とポートを名前に（ローカルの IPv4 のエラーは接続した相手のポートで、相手がなければ
     0）、フラグに `MSG_ERRQUEUE` を立てて渡し、ソケットのファミリーによって
     `IP_RECVERR` か `IPV6_RECVERR` の `sock_extended_err` と、エラーを送ったアドレス（offender。
-    ローカルのエラーにはありません）を伴います。保留中のエラーはそのあと、次に積まれた ICMP の
+    ローカルのエラーにはありません）を伴います。その前に、ソケットがタイムスタンプを
+    求めていれば時刻（ICMP のエラーが届いた時刻、ほかは読んだ時刻）が、また、データグラムと
+    同じく、ソケットが求める ICMP のパケットの制御メッセージが来ます。パケットの情報（届いた
+    デバイス、0 の応答アドレス、宛先すなわちデータグラムの送信元）、TTL かホップ数の上限（送った
+    スタックのもの）、サービス種別（データグラムのものに internetwork control の優先度を加えた
+    もの）かトラフィッククラス（0）です（`ip_recv_error`、`ipv6_recv_error`）。
+    `IP_RECVERR_RFC4884` は 0 か 1 を 1 バイトでも、`IPV6_RECVERR_RFC4884` は 0 か 1 を
+    `int` で取ります。ここの ICMP のエラーには拡張がないので、`ee_rfc4884` は 0 のままです。
+    保留中のエラーはそのあと、次に積まれた ICMP の
     エラーのものになるか、なくなります（`sock_dequeue_err_skb`）。積まれたエラーは `POLLERR` で、
     どちらかのオプションを切るとキューは空になります。積まれたエラーは、取られるまで、x86-64 の
     Linux 7.0 が `sk_buff` の `truesize` として数える分（ICMP のパケットのもの、ローカルのエラーでは

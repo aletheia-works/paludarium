@@ -25,7 +25,8 @@
    equal, a value's, the stack's or the context's pointer moved by an
    index the verifier knows only the bounds of, and the stack's passed so
    to the map helpers and bpf_skb_load_bytes, which leaves every byte it
-   may write unknown; the stack's so moved given to an atomic operation,
+   may write unknown and a narrower spill only where it may write over
+   its own bytes; the stack's so moved given to an atomic operation,
    which is refused, and stored through over a spill, which scrubs the
    slot whole as master does; a queue's, a stack's and a bloom filter's
    push, pop and peek, and the helpers their types refuse; a lookup in a
@@ -832,6 +833,15 @@ static int case_maps(void) {
     VERDICT("stack spill gone under bytes loaded at an index", MOV_REG(7, 1), STX_DW(10, 7, -16),
             STACK_INDEXED(-16, 7), MOV_REG(1, 7), MOV(2, 0), MOV_REG(3, 6), MOV(4, 1), CALL(LOAD_BYTES),
             LDX_DW(1, 10, -16), LDX_W(0, 1, 0), EXIT());
+    /* A 4-byte spill of 0 at fp-8 stays where the helper may write only
+       the other bytes of its slot, and is scrubbed where it may write
+       over one of its own. */
+#define NARROW_LOADED(fixed) MOV_REG(7, 1), MOV(2, 0), STX_W(10, 2, -8), STACK_INDEXED(fixed, 3), MOV_REG(1, 7), \
+                             MOV(2, 0), MOV_REG(3, 6), MOV(4, 1), CALL(LOAD_BYTES), LDX_W(1, 10, -8),       \
+                             MOV(0, 0), I(0x55, 1, 0, 1, 0), EXIT(), LDX_B(0, 1, 0), EXIT()
+    VERDICT("stack narrow spill kept beside bytes loaded at an index", NARROW_LOADED(-4));
+    VERDICT("stack narrow spill gone under bytes loaded at an index", NARROW_LOADED(-5));
+#undef NARROW_LOADED
     VERDICT("stack key at an index past the frame pointer", STACK_INDEXED(-8, 7), MOV_REG(2, 6),
             LD_MAP(1, hash), CALL(LOOKUP), MOV(0, 0), EXIT());
     VERDICT("stack bytes loaded at an index past the frame pointer", MOV_REG(7, 1), STACK_INDEXED(-4, 7),

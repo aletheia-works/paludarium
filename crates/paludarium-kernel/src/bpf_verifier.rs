@@ -3606,16 +3606,27 @@ fn var_stack_bounds(
 
 /// `check_stack_range_initialized`'s clobber of the bytes from `least` to
 /// `end`, which a helper may write at a variable offset: each is left a
-/// byte the program does not know (`STACK_MISC`), and a spill any of them
-/// touches is scrubbed whole, as 7.0 does. Master scrubs a narrower spill
-/// only where its `STACK_SPILL` bytes are touched, and keeps it otherwise;
-/// as where the two decide differently, it does as the one that knows
-/// less.
+/// byte the program does not know (`STACK_MISC`). A spill whose own
+/// (`STACK_SPILL`) bytes any of them touches is scrubbed whole; a narrower
+/// spill stays where only the other bytes of its slot are touched, as
+/// those are written as bytes of their own, in 7.0 and master alike.
 fn stack_clobber(stack: &mut Stack, least: i64, end: i64) {
     for at in least..end {
+        let byte = slot_byte(at);
         let slot = stack.slot_mut(at);
         *slot = match *slot {
-            Slot::Bytes(zeros) => Slot::Bytes(zeros & !slot_byte(at)),
+            Slot::Bytes(zeros) => Slot::Bytes(zeros & !byte),
+            Slot::Narrow {
+                value,
+                size,
+                zeros,
+                link,
+            } if spill_bytes(size) & byte == 0 => Slot::Narrow {
+                value,
+                size,
+                zeros: zeros & !byte,
+                link,
+            },
             Slot::Spill(_) | Slot::Narrow { .. } => Slot::Bytes(0),
         };
     }
@@ -9644,6 +9655,25 @@ mod tests {
             refused(&spill(-16)),
             eacces("R1 invalid mem access 'scalar'")
         );
+        // A 4-byte spill of 0 at fp-8 stays where only the other bytes of
+        // its slot are touched, and is scrubbed where its own are.
+        let narrow = |fixed: i32| {
+            load(
+                &[mov(2, 0), i(0x63, 10, 2, -8, 0)],
+                fixed,
+                3,
+                &[
+                    ldx(size::W, 0, 10, -8),
+                    i(0x55, 0, 0, 2, 0),
+                    mov(0, 0),
+                    exit(),
+                    ldx(size::DW, 0, 9, 0),
+                    exit(),
+                ],
+            )
+        };
+        ok(&narrow(-4));
+        assert_eq!(refused(&narrow(-5)), eacces("R9 !read_ok"));
         // The bounds are checked as a write's.
         assert_eq!(
             refused(&load(&[], -4, 7, &done)),

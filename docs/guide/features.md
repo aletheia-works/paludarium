@@ -8122,9 +8122,9 @@ kernel.
   greatest, for a length the verifier does not know). The verifier then
   knows no key there, so even a lookup in an array may give NULL, and
   the helper's writes leave every byte they may reach one the verifier
-  does not know, and a spill any of them touches a scalar it does not
-  know; master keeps a narrower spill whose spilled bytes are not
-  touched, and the verifier does as 7.0, which knows less. An atomic
+  does not know, and a spill whose own bytes any of them touches a
+  scalar it does not know; a narrower spill stays where only the other
+  bytes of its slot are touched, as in 7.0 and master. An atomic
   operation through such a pointer is refused once its alignment and
   bounds pass, as its first read goes to no register: "variable offset
   stack pointer cannot be passed into helper function; var_off=%s off=%d

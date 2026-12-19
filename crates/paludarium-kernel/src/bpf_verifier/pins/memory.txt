@@ -75,7 +75,7 @@
 0074 13 invalid access to map value, value_size=64 off=64 size=4 | R9 min value is outside of the allowed memory range
 0075 13 read from map forbidden, value_size=64 off=-1 size=4
 0076 13 R0 invalid mem access 'map_value_or_null'
-0077 13 invalid variable-offset read from stack R9 var_off=(0x0; 0x30) off=48 size=8
+0077 13 invalid variable-offset read from stack R9 var_off=(0x0; 0xfffffffffffffff0) off=64 size=8
 0078 13 R0 min value is negative, either use unsigned index or do a if (index >=0) check.
 0079 13 R0 invalid mem access 'map_value_or_null'
 0080 13 frame pointer is read only
@@ -549,7 +549,7 @@
 0548 22 invalid atomic operand size
 0549 13 invalid access to map value, value_size=64 off=120 size=8 | R0 min value is outside of the allowed memory range
 0550 ok 12 16 19
-0551 13 invalid variable-offset read from stack R9 var_off=(0x0; 0x8) off=32 size=8
+0551 13 invalid variable-offset read from stack R9 var_off=(0xffffffffffffffe0; 0x8) off=64 size=8
 0552 13 read from map forbidden, value_size=64 off=60 size=4
 0553 13 R0 invalid mem access 'map_value_or_null'
 0554 13 only read from bpf_htab is supported
@@ -717,7 +717,7 @@
 0716 13 misaligned access off 0+60 size 8
 0717 13 misaligned value access off 0+63 size 4
 0718 22 invalid read from stack R2 off=-7 size=8
-0719 22 invalid variable-offset read from stack R9 var_off=(0x0; 0x18) off=-24 size=8
+0719 22 invalid variable-offset read from stack R9 var_off=(0x0; 0xfffffffffffffff8) off=-8 size=8
 0720 ok 13 16 20
 0721 13 R0 invalid mem access 'map_value_or_null'
 0722 13 invalid access to map value, value_size=64 off=-8 size=1 | R9 min value is outside of the allowed memory range
@@ -873,7 +873,7 @@
 0872 13 misaligned stack access off 0+-4 size 8
 0873 13 R0 min value is negative, either use unsigned index or do a if (index >=0) check.
 0874 ok 10 16 17
-0875 13 invalid variable-offset read from stack R9 var_off=(0x0; 0x8) off=24 size=4
+0875 13 invalid variable-offset read from stack R9 var_off=(0xffffffffffffffe0; 0x8) off=56 size=4
 0876 13 write into map forbidden, value_size=64 off=56 size=8
 0877 13 R0 invalid mem access 'map_value_or_null'
 0878 13 R7 !read_ok
@@ -1020,10 +1020,10 @@
 1019 22 BPF_ATOMIC uses invalid atomic opcode f0
 1020 13 misaligned value access off (0x4; 0x40)+0 size 8
 1021 13 R0 invalid mem access 'map_value_or_null'
-1022 13 variable offset stack pointer cannot be passed into helper function; var_off=(0x0; 0x18) off=-32 size=8
+1022 13 variable offset stack pointer cannot be passed into helper function; var_off=(0xffffffffffffffe0; 0x18) off=0 size=8
 1023 13 invalid access to map value, value_size=64 off=87 size=4 | R0 max value is outside of the allowed memory range
 1024 13 R0 invalid mem access 'map_value_or_null'
-1025 22 invalid variable-offset read from stack R9 var_off=(0x0; 0x30) off=-16 size=8
+1025 22 invalid variable-offset read from stack R9 var_off=(0x0; 0xfffffffffffffff0) off=0 size=8
 1026 ok 11 16 18
 1027 13 R0 invalid mem access 'map_value_or_null'
 1028 13 read from map forbidden, value_size=64 off=56 size=8
@@ -1038,7 +1038,7 @@
 1037 13 misaligned value access off 0+60 size 8
 1038 13 misaligned value access off (0x0; 0x3fffffff)+0 size 8
 1039 13 R0 invalid mem access 'map_value_or_null'
-1040 13 invalid variable-offset read from stack R9 var_off=(0x0; 0x8) off=24 size=8
+1040 13 invalid variable-offset read from stack R9 var_off=(0xffffffffffffffe0; 0x8) off=56 size=8
 1041 ok 10 16 17
 1042 13 R0 invalid mem access 'map_value_or_null'
 1043 13 R9 !read_ok
@@ -1089,7 +1089,7 @@
 1088 13 frame pointer is read only
 1089 13 misaligned value access off (0x0; 0x3f)+0 size 8
 1090 13 R0 invalid mem access 'map_value_or_null'
-1091 22 invalid variable-offset read from stack R9 var_off=(0x0; 0x38) off=-24 size=4
+1091 22 invalid variable-offset read from stack R9 var_off=(0x0; 0xfffffffffffffff8) off=-8 size=4
 1092 ok 14 16 21
 1093 13 R0 invalid mem access 'map_value_or_null'
 1094 ok 18 16 23
@@ -1146,7 +1146,7 @@
 1145 13 R7 !read_ok
 1146 ok 12 16 15
 1147 13 R0 invalid mem access 'map_value_or_null'
-1148 13 invalid variable-offset read from stack R9 var_off=(0x0; 0x8) off=0 size=8
+1148 13 invalid variable-offset read from stack R9 var_off=(0xffffffffffffffc0; 0x8) off=64 size=8
 1149 13 invalid access to map value, value_size=64 off=63 size=4 | R0 min value is outside of the allowed memory range
 1150 13 R0 invalid mem access 'map_value_or_null'
 1151 13 R0 invalid mem access 'scalar'
@@ -1179,7 +1179,7 @@
 1178 13 misaligned stack access off (0xffffffffffffffc0; 0x38)+60 size 8
 1179 13 R0 min value is negative, either use unsigned index or do a if (index >=0) check.
 1180 ok 13 16 20
-1181 13 variable offset stack pointer cannot be passed into helper function; var_off=(0x0; 0x8) off=-32 size=8
+1181 13 variable offset stack pointer cannot be passed into helper function; var_off=(0xffffffffffffffe0; 0x8) off=0 size=8
 1182 13 misaligned value access off (0x0; 0xffffffff)+0 size 2
 1183 13 R0 invalid mem access 'map_value_or_null'
 1184 13 write into map forbidden, value_size=64 off=0 size=8
@@ -1287,7 +1287,7 @@
 1286 13 write into map forbidden, value_size=64 off=0 size=8
 1287 13 misaligned value access off -1+0 size 8
 1288 13 R0 invalid mem access 'map_value_or_null'
-1289 22 invalid variable-offset read from stack R9 var_off=(0x0; 0x38) off=-12 size=4
+1289 22 invalid variable-offset read from stack R9 var_off=(0x0; 0xfffffffffffffff8) off=4 size=4
 1290 13 invalid access to map value, value_size=64 off=63 size=4 | R0 min value is outside of the allowed memory range
 1291 13 R0 invalid mem access 'map_value_or_null'
 1292 13 R9 !read_ok
@@ -1458,7 +1458,7 @@
 1457 13 R7 invalid mem access 'scalar'
 1458 13 misaligned value access off (0x0; 0x1ffffffff)+0 size 8
 1459 13 R0 invalid mem access 'map_value_or_null'
-1460 13 variable offset stack pointer cannot be passed into helper function; var_off=(0x0; 0x38) off=-64 size=8
+1460 13 variable offset stack pointer cannot be passed into helper function; var_off=(0xffffffffffffffc0; 0x38) off=0 size=8
 1461 13 misaligned value access off 59+64 size 8
 1462 13 R0 invalid mem access 'map_value_or_null'
 1463 13 invalid access to map value, value_size=64 off=64 size=2 | R9 min value is outside of the allowed memory range
@@ -1482,7 +1482,7 @@
 1481 13 R0 invalid mem access 'scalar'
 1482 13 R0 unbounded memory access, make sure to bounds check any such access
 1483 13 R0 invalid mem access 'map_value_or_null'
-1484 13 variable offset stack pointer cannot be passed into helper function; var_off=(0x0; 0x18) off=-64 size=8
+1484 13 variable offset stack pointer cannot be passed into helper function; var_off=(0xffffffffffffffc0; 0x18) off=0 size=8
 1485 13 misaligned value access off (0x0; 0xffffffffffffffff)+0 size 8
 1486 13 R0 invalid mem access 'map_value_or_null'
 1487 13 write into map forbidden, value_size=64 off=0 size=8
@@ -1503,7 +1503,7 @@
 1502 ok 11 32 10
 1503 13 R0 pointer arithmetic on map_value_or_null prohibited, null-check it first
 1504 13 R0 invalid mem access 'map_value_or_null'
-1505 13 invalid variable-offset read from stack R9 var_off=(0x0; 0x18) off=32 size=8
+1505 13 invalid variable-offset read from stack R9 var_off=(0xffffffffffffffe0; 0x18) off=64 size=8
 1506 13 invalid access to map value, value_size=64 off=64 size=8 | R0 min value is outside of the allowed memory range
 1507 13 R0 invalid mem access 'map_value_or_null'
 1508 13 misaligned stack access off (0x0; 0xfffffffffffffff7)+0 size 8
@@ -1602,7 +1602,7 @@
 1601 13 only read from bpf_array is supported
 1602 13 misaligned value access off (0x0; 0x1)+0 size 2
 1603 22 invalid read from stack R2 off=-2 size=4
-1604 22 invalid variable-offset read from stack R9 var_off=(0x0; 0x30) off=-16 size=4
+1604 22 invalid variable-offset read from stack R9 var_off=(0x0; 0xfffffffffffffff0) off=0 size=4
 1605 ok 11 16 18
 1606 13 R0 invalid mem access 'map_value_or_null'
 1607 22 BPF_ATOMIC uses invalid atomic opcode f0
@@ -1614,7 +1614,7 @@
 1613 13 misaligned stack access off 0+-4 size 8
 1614 ok 10 16 17
 1615 13 R0 invalid mem access 'map_value_or_null'
-1616 22 invalid variable-offset write to stack R9 var_off=(0x0; 0x3f) off=-16 size=1
+1616 22 invalid variable-offset write to stack R9 var_off=(0x0; 0xffffffffffffffff) off=0 size=1
 1617 13 R0 min value is negative, either use unsigned index or do a if (index >=0) check.
 1618 13 R0 invalid mem access 'map_value_or_null'
 1619 22 BPF_ATOMIC uses invalid atomic opcode ffffffff
@@ -1653,13 +1653,13 @@
 1652 ok 20 16 21
 1653 13 invalid access to map value, value_size=64 off=64 size=8 | R0 min value is outside of the allowed memory range
 1654 ok 11 16 18
-1655 13 invalid variable-offset read from stack R9 var_off=(0x0; 0x30) off=44 size=4
+1655 13 invalid variable-offset read from stack R9 var_off=(0x0; 0xfffffffffffffff0) off=60 size=4
 1656 13 misaligned value access off 64+63 size 4
 1657 ok 13 16 20
 1658 13 misaligned value access off 0+60 size 8
 1659 13 invalid access to map value, value_size=64 off=61 size=4 | R0 min value is outside of the allowed memory range
 1660 13 R0 invalid mem access 'map_value_or_null'
-1661 13 variable offset stack pointer cannot be passed into helper function; var_off=(0x0; 0x18) off=-32 size=8
+1661 13 variable offset stack pointer cannot be passed into helper function; var_off=(0xffffffffffffffe0; 0x18) off=0 size=8
 1662 13 R0 unbounded memory access, make sure to bounds check any such access
 1663 13 R0 invalid mem access 'map_value_or_null'
 1664 13 R9 invalid mem access 'scalar'
@@ -1692,7 +1692,7 @@
 1691 13 R7 invalid mem access 'scalar'
 1692 13 read from map forbidden, value_size=64 off=-8 size=2
 1693 ok 11 16 18
-1694 13 invalid variable-offset read from stack R9 var_off=(0x0; 0x38) off=32 size=4
+1694 13 invalid variable-offset read from stack R9 var_off=(0x0; 0xfffffffffffffff8) off=64 size=4
 1695 13 misaligned value access off 68+-1 size 8
 1696 13 R0 invalid mem access 'map_value_or_null'
 1697 13 R9 !read_ok
@@ -1725,7 +1725,7 @@
 1724 13 read from map forbidden, value_size=64 off=-8 size=8
 1725 13 misaligned value access off (0x0; 0x7f)+1 size 8
 1726 13 R0 invalid mem access 'map_value_or_null'
-1727 22 invalid variable-offset read from stack R9 var_off=(0x0; 0xffffffffffffffff) off=-16 size=1
+1727 22 invalid variable-offset read from stack R9 var_off=(0x0; 0xffffffffffffffff) off=0 size=1
 1728 22 value -2147483648 makes map_value pointer be out of bounds
 1729 13 R0 invalid mem access 'map_value_or_null'
 1730 13 only read from bpf_array is supported
@@ -1887,7 +1887,7 @@
 1886 13 only read from bpf_array is supported
 1887 13 invalid access to map value, value_size=64 off=87 size=8 | R0 max value is outside of the allowed memory range
 1888 ok 13 16 20
-1889 22 invalid variable-offset read from stack R9 var_off=(0x0; 0x38) off=-24 size=8
+1889 22 invalid variable-offset read from stack R9 var_off=(0x0; 0xfffffffffffffff8) off=-8 size=8
 1890 13 misaligned value access off (0xffffffffffe00000; 0x1fffff)+64 size 8
 1891 ok 13 16 20
 1892 22 invalid atomic operand size
@@ -1923,7 +1923,7 @@
 1922 13 R7 invalid mem access 'scalar'
 1923 13 misaligned value access off 55+8 size 4
 1924 13 R0 invalid mem access 'map_value_or_null'
-1925 22 invalid variable-offset read from stack R9 var_off=(0x0; 0x38) off=-16 size=4
+1925 22 invalid variable-offset read from stack R9 var_off=(0x0; 0xfffffffffffffff8) off=0 size=4
 1926 ok 10 16 17
 1927 13 R0 invalid mem access 'map_value_or_null'
 1928 13 misaligned stack access off 0+-12 size 8
@@ -2025,7 +2025,7 @@
 2024 ok 10 16 9
 2025 13 read from map forbidden, value_size=64 off=0 size=1
 2026 13 R0 invalid mem access 'map_value_or_null'
-2027 22 invalid variable-offset read from stack R9 var_off=(0x0; 0x38) off=-32 size=4
+2027 22 invalid variable-offset read from stack R9 var_off=(0x0; 0xfffffffffffffff8) off=0 size=4
 2028 ok 11 16 18
 2029 22 invalid read from stack R2 off=-7 size=8
 2030 ok 20 16 21
@@ -2040,7 +2040,7 @@
 2039 13 R7 !read_ok
 2040 13 write into map forbidden, value_size=64 off=0 size=8
 2041 13 R0 invalid mem access 'map_value_or_null'
-2042 13 variable offset stack pointer cannot be passed into helper function; var_off=(0x0; 0x8) off=-16 size=4
+2042 13 variable offset stack pointer cannot be passed into helper function; var_off=(0xfffffffffffffff0; 0x8) off=0 size=4
 2043 13 read from map forbidden, value_size=64 off=0 size=8
 2044 13 R0 invalid mem access 'map_value_or_null'
 2045 22 BPF_ATOMIC uses invalid atomic opcode ffffffff
@@ -2091,7 +2091,7 @@
 2090 13 only read from bpf_array is supported
 2091 13 R0 pointer arithmetic on map_value_or_null prohibited, null-check it first
 2092 13 R0 invalid mem access 'map_value_or_null'
-2093 22 invalid variable-offset write to stack R9 var_off=(0x0; 0x18) off=-8 size=2
+2093 22 invalid variable-offset write to stack R9 var_off=(0x0; 0xfffffffffffffff8) off=8 size=2
 2094 13 read from map forbidden, value_size=64 off=72 size=2
 2095 ok 12 16 19
 2096 13 misaligned stack access off (0x0; 0xffffffffffffffff)+-8 size 4
@@ -2169,7 +2169,7 @@
 2168 13 invalid read from stack R7 off=0 size=1
 2169 ok 12 16 15
 2170 13 R0 invalid mem access 'map_value_or_null'
-2171 13 variable offset stack pointer cannot be passed into helper function; var_off=(0x0; 0x18) off=-40 size=4
+2171 13 variable offset stack pointer cannot be passed into helper function; var_off=(0xffffffffffffffe0; 0x18) off=-8 size=4
 2172 13 misaligned value access off (0x0; 0xffffffffffffffff)+0 size 8
 2173 13 R0 invalid mem access 'map_value_or_null'
 2174 13 R7 !read_ok
@@ -2220,13 +2220,13 @@
 2219 13 R7 !read_ok
 2220 13 misaligned value access off (0x0; 0x3f)+0 size 2
 2221 13 R0 invalid mem access 'map_value_or_null'
-2222 13 variable offset stack pointer cannot be passed into helper function; var_off=(0x0; 0x8) off=-64 size=4
+2222 13 variable offset stack pointer cannot be passed into helper function; var_off=(0xffffffffffffffc0; 0x8) off=0 size=4
 2223 13 invalid access to map value, value_size=64 off=-8 size=8 | R0 min value is outside of the allowed memory range
 2224 13 R0 invalid mem access 'map_value_or_null'
-2225 13 variable offset stack pointer cannot be passed into helper function; var_off=(0x0; 0x18) off=-72 size=4
+2225 13 variable offset stack pointer cannot be passed into helper function; var_off=(0xffffffffffffffc0; 0x18) off=-8 size=4
 2226 ok 10 16 17
 2227 22 invalid read from stack R2 off=-2 size=4
-2228 22 invalid variable-offset read from stack R9 var_off=(0x0; 0x40) off=-24 size=4
+2228 22 invalid variable-offset read from stack R9 var_off=(0x30; 0xffffffffffffffc0) off=-8 size=4
 2229 13 R0 min value is negative, either use unsigned index or do a if (index >=0) check.
 2230 13 R0 invalid mem access 'map_value_or_null'
 2231 13 BPF_ATOMIC stores into R9 ctx is not allowed
@@ -2250,10 +2250,10 @@
 2249 ok 19 16 20
 2250 13 invalid access to map value, value_size=64 off=-1 size=1 | R0 min value is outside of the allowed memory range
 2251 13 R0 invalid mem access 'map_value_or_null'
-2252 22 invalid variable-offset read from stack R9 var_off=(0x0; 0x38) off=-32 size=4
+2252 22 invalid variable-offset read from stack R9 var_off=(0x0; 0xfffffffffffffff8) off=0 size=4
 2253 13 R0 unbounded memory access, make sure to bounds check any such access
 2254 13 R0 invalid mem access 'map_value_or_null'
-2255 13 invalid variable-offset read from stack R9 var_off=(0x0; 0x38) off=32 size=8
+2255 13 invalid variable-offset read from stack R9 var_off=(0x0; 0xfffffffffffffff8) off=64 size=8
 2256 ok 11 16 18
 2257 ok 12 32 19
 2258 22 BPF_ATOMIC uses invalid atomic opcode 02
@@ -2295,7 +2295,7 @@
 2294 13 misaligned stack access off (0xffffffffffffffe0; 0x18)+4 size 8
 2295 ok 16 16 23
 2296 13 R0 invalid mem access 'map_value_or_null'
-2297 22 invalid variable-offset read from stack R9 var_off=(0x0; 0x38) off=-16 size=4
+2297 22 invalid variable-offset read from stack R9 var_off=(0x0; 0xfffffffffffffff8) off=0 size=4
 2298 13 R0 unbounded memory access, make sure to bounds check any such access
 2299 13 R0 invalid mem access 'map_value_or_null'
 2300 13 BPF_ATOMIC loads from R9 ctx is not allowed
@@ -2316,7 +2316,7 @@
 2315 22 BPF_ATOMIC uses invalid atomic opcode 101
 2316 13 misaligned value access off 0+63 size 8
 2317 13 R0 invalid mem access 'map_value_or_null'
-2318 13 invalid unbounded variable-offset read from stack R9
+2318 22 invalid variable-offset read from stack R9 var_off=(0x1ffffff0; 0xffffffffe0000000) off=0 size=8
 2319 13 write into map forbidden, value_size=64 off=0 size=2
 2320 13 R0 invalid mem access 'map_value_or_null'
 2321 13 frame pointer is read only
@@ -2406,7 +2406,7 @@
 2405 13 BPF_ATOMIC stores into R9 ctx is not allowed
 2406 13 misaligned value access off 0+4 size 8
 2407 13 R0 invalid mem access 'map_value_or_null'
-2408 13 variable offset stack pointer cannot be passed into helper function; var_off=(0x0; 0x18) off=-64 size=8
+2408 13 variable offset stack pointer cannot be passed into helper function; var_off=(0xffffffffffffffc0; 0x18) off=0 size=8
 2409 13 misaligned value access off (0x0; 0xfffff)+60 size 8
 2410 13 R0 invalid mem access 'map_value_or_null'
 2411 13 invalid read from stack R9 off=0 size=8
@@ -2442,7 +2442,7 @@
 2441 13 R7 invalid mem access 'scalar'
 2442 13 invalid access to map value, value_size=64 off=64 size=8 | R0 min value is outside of the allowed memory range
 2443 13 R0 invalid mem access 'map_value_or_null'
-2444 13 variable offset stack pointer cannot be passed into helper function; var_off=(0x0; 0x18) off=-32 size=8
+2444 13 variable offset stack pointer cannot be passed into helper function; var_off=(0xffffffffffffffe0; 0x18) off=0 size=8
 2445 13 misaligned value access off 0+-1 size 4
 2446 ok 10 16 17
 2447 22 BPF_ATOMIC uses invalid atomic opcode 130
@@ -2460,7 +2460,7 @@
 2459 13 read from map forbidden, value_size=64 off=56 size=8
 2460 13 invalid access to map value, value_size=64 off=60 size=8 | R0 min value is outside of the allowed memory range
 2461 13 R0 invalid mem access 'map_value_or_null'
-2462 13 variable offset stack pointer cannot be passed into helper function; var_off=(0x0; 0x18) off=-64 size=8
+2462 13 variable offset stack pointer cannot be passed into helper function; var_off=(0xffffffffffffffc0; 0x18) off=0 size=8
 2463 13 invalid access to map value, value_size=64 off=89 size=4 | R0 min value is outside of the allowed memory range
 2464 13 R0 invalid mem access 'map_value_or_null'
 2465 13 invalid read from stack R9 off=0 size=8
@@ -2493,7 +2493,7 @@
 2492 13 invalid access to map value, value_size=64 off=64 size=4 | R9 min value is outside of the allowed memory range
 2493 13 R0 min value is negative, either use unsigned index or do a if (index >=0) check.
 2494 13 R0 invalid mem access 'map_value_or_null'
-2495 13 variable offset stack pointer cannot be passed into helper function; var_off=(0x0; 0x8) off=-64 size=8
+2495 13 variable offset stack pointer cannot be passed into helper function; var_off=(0xffffffffffffffc0; 0x8) off=0 size=8
 2496 ok 13 16 20
 2497 22 invalid read from stack R2 off=-2 size=4
 2498 13 R9 invalid mem access 'scalar'
@@ -2514,7 +2514,7 @@
 2513 ok 11 16 10
 2514 13 invalid access to map value, value_size=64 off=61 size=8 | R0 min value is outside of the allowed memory range
 2515 13 R0 invalid mem access 'map_value_or_null'
-2516 22 invalid variable-offset read from stack R9 var_off=(0x0; 0x38) off=-24 size=8
+2516 22 invalid variable-offset read from stack R9 var_off=(0x0; 0xfffffffffffffff8) off=8 size=8
 2517 ok 10 16 17
 2518 13 R0 invalid mem access 'map_value_or_null'
 2519 13 misaligned stack access off (0xfffffffffffffff0; 0x7)+8 size 8
@@ -2706,7 +2706,7 @@
 2705 13 read from map forbidden, value_size=64 off=56 size=4
 2706 13 invalid access to map value, value_size=64 off=63 size=2 | R0 min value is outside of the allowed memory range
 2707 13 R0 invalid mem access 'map_value_or_null'
-2708 13 variable offset stack pointer cannot be passed into helper function; var_off=(0x0; 0x8) off=-32 size=4
+2708 13 variable offset stack pointer cannot be passed into helper function; var_off=(0xffffffffffffffe0; 0x8) off=0 size=4
 2709 13 R0 min value is negative, either use unsigned index or do a if (index >=0) check.
 2710 13 R0 invalid mem access 'map_value_or_null'
 2711 13 invalid access to map value, value_size=64 off=64 size=8 | R9 min value is outside of the allowed memory range
@@ -2829,7 +2829,7 @@
 2828 13 R9 invalid mem access 'map_value_or_null'
 2829 22 value -2147483648 makes map_value pointer be out of bounds
 2830 13 R0 invalid mem access 'map_value_or_null'
-2831 22 invalid variable-offset read from stack R9 var_off=(0x0; 0x40) off=-16 size=8
+2831 22 invalid variable-offset read from stack R9 var_off=(0x30; 0xffffffffffffffc0) off=0 size=8
 2832 ok 13 16 16
 2833 13 R0 invalid mem access 'map_value_or_null'
 2834 13 invalid read from stack R7 off=0 size=1
@@ -2868,7 +2868,7 @@
 2867 ok 9 512 8
 2868 13 read from map forbidden, value_size=64 off=1 size=1
 2869 ok 13 16 21
-2870 13 variable offset stack pointer cannot be passed into helper function; var_off=(0x0; 0x8) off=-32 size=8
+2870 13 variable offset stack pointer cannot be passed into helper function; var_off=(0xffffffffffffffe0; 0x8) off=0 size=8
 2871 13 misaligned value access off (0x0; 0xffffffff)+0 size 8
 2872 13 R0 invalid mem access 'map_value_or_null'
 2873 13 R7 !read_ok
@@ -2877,7 +2877,7 @@
 2876 22 BPF_ATOMIC uses invalid atomic opcode 02
 2877 ok 12 16 15
 2878 13 R0 invalid mem access 'map_value_or_null'
-2879 13 invalid variable-offset read from stack R9 var_off=(0x0; 0x18) off=24 size=4
+2879 13 invalid variable-offset read from stack R9 var_off=(0xffffffffffffffe0; 0x18) off=56 size=4
 2880 13 misaligned value access off (0x0; 0x39)+63 size 8
 2881 13 R0 invalid mem access 'map_value_or_null'
 2882 13 read from map forbidden, value_size=64 off=0 size=8
@@ -2946,7 +2946,7 @@
 2945 13 R9 !read_ok
 2946 13 misaligned value access off 4+0 size 8
 2947 13 R0 invalid mem access 'map_value_or_null'
-2948 22 invalid variable-offset read from stack R9 var_off=(0x0; 0x8) off=-4 size=4
+2948 22 invalid variable-offset read from stack R9 var_off=(0xffffffffffffffc0; 0x8) off=60 size=4
 2949 13 misaligned value access off (0x0; 0xfffffffffffffffc)+32 size 8
 2950 13 R0 invalid mem access 'map_value_or_null'
 2951 13 misaligned value access off 0+2 size 8

@@ -1,7 +1,7 @@
 name: Test polyglot lint
 
 # `mise run lint:all` on every pull request, as in the other aletheia-works
-# repositories: rustfmt and clippy, ShellCheck, actionlint, Ruff, Tombi and rumdl,
+# repositories: rustfmt (its clippy is ci.yml's stable-clippy), ShellCheck, actionlint, Ruff, Tombi and rumdl,
 # plus the checks of the documented system-call list and interfaces, of the
 # order of guest printf arguments and of the x87 table.
 # ci.yml calls it, so ci-ok includes it. Actions are pinned by commit SHA and the
@@ -36,6 +36,6 @@ jobs:
       - name: Run polyglot lint
         run: mise run lint:all
         env:
-          # ci.yml's stable-clippy job runs rust:check's clippy of the stable
-          # Rust of rust-version.
+          # rust:check's only clippy, that of the stable Rust of rust-version,
+          # is ci.yml's stable-clippy job.
           PALUDARIUM_SKIP_STABLE_CLIPPY: '1'

@@ -402,11 +402,12 @@ every test passing.
   terminal and encodings tables did when they added `paludarium-jit-native`
   (above).
 - `cargo fmt --check`, clippy (warnings are errors) and `cargo deny` (licences,
-  sources, known vulnerabilities) run on every pull request. Clippy also runs
+  sources, known vulnerabilities) run on every pull request. Clippy runs
   with the stable Rust that `rust-version` names (the latest, moved weekly)
   for the Linux, macOS and Windows targets, so the native crates keep building
-  with stable; the tests use only the pinned nightly. Both clippy runs also
-  check the `fuzz/` crate, a workspace of its own (the stable one for Linux).
+  with stable; the pinned nightly's clippy is not run, and the tests use only
+  the pinned nightly. Clippy also checks the `fuzz/` crate, a workspace of its
+  own, for Linux.
   `cargo deny` also checks the `fuzz/` crate and the Rust events guest
   (`tests/guests/events/rust`), so their lockfiles meet the same policy. Its
   only exception lets the fuzz crate's `libfuzzer-sys` carry LLVM's former
@@ -416,9 +417,9 @@ every test passing.
   against it, after fetching each one's crates.io index entries (also tried
   up to three times), so that a yanked version is still found. A failed
   fetch only stops the run; it never lets a check pass.
-  `mise run lint:all` runs the same clippy runs locally (`rust:check`), the
-  stable one through `scripts/stable-cargo.sh`; the CI workflows that run
-  `lint:all` leave the stable one to `stable-clippy`.
+  `mise run lint:all` runs the same clippy locally (`rust:check`), through
+  `scripts/stable-cargo.sh`; Polyglot lint, which runs `lint:all` in CI,
+  leaves it to `stable-clippy`, and the lint autofix applies its fixes.
 - `lint:all` also checks the order of guest `printf` arguments
   (`scripts/printf-order.py`). C does not fix the order in which a call's
   arguments run, and gcc runs them right to left, so a row that writes in one
@@ -448,7 +449,7 @@ every test passing.
 On a pull request and on a push to main, the expensive jobs — the
 differential tests, coverage, fuzzing, the guest programs and the
 WebAssembly checks — start only after the quick stage passed: lint, clippy
-(also with the stable Rust), polyglot lint and the Linux unit tests, which
+(with the stable Rust), polyglot lint and the Linux unit tests, which
 take two to four minutes. A head that fails them, or that a later push
 supersedes in those minutes, takes no runners for the long jobs. A quick
 check the change does not need is skipped (polyglot lint on a push to main,

@@ -609,6 +609,18 @@ master の動作を確かめており、本物のカーネルとは比べてい�
   なければなりません。`-1` は、Linux がスレッドのノードを書くのと同じく 0 になります。待ちを
   シグナルで中断すると `ERESTARTSYS` になるので、停止の後と `SA_RESTART` のハンドラの後にやり直します。
 
+- `prctl(PR_FUTEX_HASH)` は、Linux master と同じく、アドレス空間自身の futex ハッシュの
+  大きさを読み、設定します。スレッドか、ほかに `CLONE_VM` で作るタスクができるまでは
+  ハッシュがありません（`PR_FUTEX_HASH_GET_SLOTS` は 0）。そうしたタスクを作るたびに、
+  作るプロセスのスレッド数（CPU の数までしか数えません）の 4 倍のバケットまで、2 の冪に
+  切り上げて、少なくとも 16 に大きくします。小さくはしません。`PR_FUTEX_HASH_SET_SLOTS` は
+  大きさを `unsigned int` として受け取り、2 以上の 2 の冪でなければなりません（ほかの数や
+  4 つめの引数は `EINVAL`）。そのあとで作るタスクは、その大きさを変えません。大きさ 0 は、
+  アドレス空間自身のハッシュをやめてマシンのハッシュを使い続けるもので、そのあとの
+  `PR_FUTEX_HASH_GET_SLOTS` は 0、大きさの設定は `EBUSY` です。アドレス空間を共有する
+  タスクはハッシュも共有します。`fork` と `execve` は、ハッシュのない新しいアドレス空間で
+  始めます。
+
 - `set_robust_list` と `get_robust_list` は、スレッドごとの robust futex のリストを
   持ちます。glibc と musl の robust mutex に必要です。スレッドが終わるときと `execve`
   のときに、Linux の `exit_robust_list` と同じようにリストをたどります。スレッドが
@@ -984,11 +996,12 @@ master の動作を確かめており、本物のカーネルとは比べてい�
   `write`、`writev`、`send`、`sendto`、`sendmsg` は、フォールトがかかる部分より前の部分を送って
   そのバイト数を返し、そうした部分がなければ `EFAULT` になります（相手が閉じたか読み込みを
   止めていれば、コピーの前に `EPIPE` です）。`MSG_OOB` 付きで最後のバイトだけがフォールトする
-  ときは、データを送ったあとでそのバイトをコピーするので、データのバイト数を返します。フォールトする
+  ときは、データを送り、送信バッファにそのバイトの空きができてからそのバイトをコピーするので、データのバイト数を返します。フォールトする
   データグラムとパケットのメッセージは `EFAULT` で、送られません。部分と帯域外のバイトは、すべて読まれるまで、データグラムと同じく x86-64 の
   Linux 7.0 がその `truesize` として数える分（3776 バイトまでの先頭部分と、残りの
   ページ単位の分）を送り手の送信バッファから取ります。部分はバッファに空きがある間だけ
-  送るので、ノンブロッキングの送信は一部だけを送ることがあります。満杯の送り手の待ち方、
+  送るので、ノンブロッキングの送信は一部だけを送ることがあります。満杯の送り手は待ち、データのあとの
+  帯域外のバイトも空きを待ちます（待ちが終わればデータのバイト数を返します）。満杯の送り手の待ち方、
   `poll` での書ける条件、`SIOCOUTQ` もデータグラムのソケットと同じです。相手が読んで
   いないバイト数では抑えません。
 
@@ -1552,7 +1565,7 @@ master の動作を確かめており、本物のカーネルとは比べてい�
   `zap_install_uffd_wp_if_needed` と同じく、保護されていたものにはマーカーを残します。
   プライベートな anonymous メモリの `MADV_DONTNEED` はマーカーを消します。埋める操作と
   `UFFDIO_CONTINUE` はマーカーに置き換わり、保護は自分のモードによるものだけです。
-  プライベートな anonymous メモリの `UFFDIO_ZEROPAGE` と `UFFDIO_POISON` はそこでは
+  プライベートなメモリ（shmem のファイルのものも）の `UFFDIO_ZEROPAGE` と `UFFDIO_POISON` はそこでは
   `EEXIST` です。`mprotect` は保護を残し、許さない書き込みはこれまでどおり SIGSEGV です。
   （そのイベントの機能がないときの）`fork` した子と `mremap` による移動、
   `UFFDIO_UNREGISTER`、ファイルを閉じることで保護は外れます。書き込み保護のモードを
@@ -1610,8 +1623,11 @@ master の動作を確かめており、本物のカーネルとは比べてい�
   そこへのシステムコールのコピーは `EFAULT`、`MADV_POPULATE_READ` は `EHWPOISON` で、
   `/proc/<pid>/pagemap` はスワップエントリーとして示します。
   `UFFDIO_COPY` は、Linux の `mfill_atomic_install_pte` がマーカーを受け付けるのと同じく、
-  poison にしたページを代わりに埋め、shmem の `UFFDIO_ZEROPAGE` も同じです。
-  プライベートな anonymous メモリの `UFFDIO_ZEROPAGE` はそこでは `EEXIST` です。
+  poison にしたページを代わりに埋め、shmem の共有のマッピングの `UFFDIO_ZEROPAGE` も
+  同じです。プライベートなメモリの `UFFDIO_ZEROPAGE` はそこでは `EEXIST` です。
+  プライベートなメモリでは、shmem のファイルのものでも、`UFFDIO_ZEROPAGE` はゼロページを
+  対応付けます。Linux の `mfill_atomic_pte_zeropage` が共有でないどの VMA にもそうするのと
+  同じです。
   poison は `mprotect` と `UFFDIO_UNREGISTER` では残り、`mremap` では一緒に動き、
   `fork` した子には、プライベートなメモリでは引き継がれ、共有メモリでは引き継がれず、
   `MADV_DONTNEED`、`MADV_FREE`、`MADV_GUARD_INSTALL`（ガードに置き換わります）、
@@ -5934,14 +5950,16 @@ master の動作を確かめており、本物のカーネルとは比べてい�
     接続もあり、`netlink`（`netlink_native_seq_show`）には、バインドしたソケットがあります。
     所有者は、開いたプロセスのユーザー名前空間での ID です。
   - `sockstat`（`sockstat_seq_show`）と `sockstat6`（`sockstat6_seq_show`）は、Linux master と同じ形で、
-    名前空間のあらゆるファミリーのソケット（それぞれ作られた名前空間で数えます。`sock_inuse_get`）、
+    名前空間のあらゆるファミリーのソケット（それぞれ作られた名前空間で数えます。`sock_inuse_get`。閉じた
+    AF_UNIX のソケットも、ほかのソケットが相手として持つ間は数えます）、
     表にある TCP と UDP のソケット（`sock_prot_inuse_get`。TCP は listen か接続を始めてから、閉じるか
     `TIME_WAIT` で保たれるまで、UDP はポートがある間）、`TIME_WAIT` で保たれる接続（`tw`、両方の
     バージョンのもの）を示します。足りないものは [制限](./limitations) にあります。
   - `protocols`（`proto_seq_show`）は、Linux と同じ形で、ここで作るソケットのプロトコル（TCP、UDP、
     TCPv6、UDPv6、UNIX、UNIX-STREAM、NETLINK、MCTP）を、メソッドと、それぞれの名前空間のソケットのうち
     使われているものの数（`sock_prot_inuse_get`）とともに並べます。TCP と UDP は `sockstat` と同じく表にある
-    もの、AF_UNIX はすべて（ストリームは UNIX-STREAM、ほかは UNIX。ペアの閉じた端は制限を参照）、netlink は
+    もの、AF_UNIX はすべて（ストリームは UNIX-STREAM、ほかは UNIX）と、ほかのソケットが相手として持つ間の閉じたもの
+    （もう一方の端が開いている接続やペアの端、接続されているデータグラムソケット）、netlink は
     プロセスが作ったすべて、MCTP は Linux が数えないので 0 です。足りないものは [制限](./limitations) にあります。
   - `snmp` と `snmp6`（`snmp_seq_show`、`snmp6_seq_show`）は、Linux master と同じ形で名前空間のカウンターを
     示し、そのうち UDP のもの（`Udp` と `Udp6`）、TCP のもの（`Tcp`）、ICMP のもの（`Icmp`、`IcmpMsg`、`Icmp6`）を
@@ -7794,6 +7812,7 @@ master の動作を確かめており、本物のカーネルとは比べてい�
   `PR_SET_CHILD_SUBREAPER`（`fork` では受け継がれず、`execve` では残ります）、
   `PR_SET_TIMERSLACK` と `PR_GET_TIMERSLACK`（スレッドごと。`/proc/<pid>/timerslack_ns` を
   見てください）、`PR_TIMER_CREATE_RESTORE_IDS`（プロセスごと。`timer_create` を見てください）、
+  `PR_FUTEX_HASH`（アドレス空間ごと。上の futex を見てください）、
   `PR_SET_NO_NEW_PRIVS`（スレッドごと。スレッドが作るスレッドやプロセスはそれを持って始まり、
   `execve` でも残ります。それを持つスレッドの seccomp の `SECCOMP_FILTER_FLAG_TSYNC` や Landlock の
   `LANDLOCK_RESTRICT_SELF_TSYNC` は、ほかのすべてのスレッドにも与えます。

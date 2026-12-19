@@ -391,14 +391,14 @@ def self_test():
 
         return {
             "date": day,
-            "renames": {"clippy": {"to": "clippy-preview"}},
+            "renames": {"rustfmt": {"to": "rustfmt-preview"}},
             "pkg": {
                 "rustc": {
                     "version": f"1.0.0-nightly (abcdef{day[-1]}0 {day})",
                     **package("rustc", *HOSTS),
                 },
                 "cargo": package("cargo", *HOSTS),
-                "clippy-preview": package("clippy-preview", *HOSTS),
+                "rustfmt-preview": package("rustfmt-preview", *HOSTS),
                 "rust-src": package("rust-src", "*"),
                 "rust-std": package("rust-std", *HOSTS, "wasm32-unknown-unknown"),
             },
@@ -445,7 +445,7 @@ def self_test():
 
         def reset():
             (ROOT / TOOLCHAIN_FILE).write_text(
-                '[toolchain]\nchannel = "nightly-2026-10-11"\ncomponents = ["clippy", "rust-src"]\n'
+                '[toolchain]\nchannel = "nightly-2026-10-11"\ncomponents = ["rustfmt", "rust-src"]\n'
                 'targets = ["wasm32-unknown-unknown"]\n'
             )
             (ROOT / SOURCE_LOCK).write_text('{\n  "toolchain": "nightly-2026-10-11"\n}\n')
@@ -459,12 +459,12 @@ def self_test():
         assert 'channel = "nightly-2026-10-22"' in (ROOT / TOOLCHAIN_FILE).read_text()
         assert '"toolchain": "nightly-2026-10-22"' in (ROOT / SOURCE_LOCK).read_text()
         assert "compare/abcdef10...abcdef20" in body, body
-        # Missing clippy on the latest and rust-src the day before: step back two days.
+        # Missing rustfmt on the latest and rust-src the day before: step back two days.
         reset()
         title, _ = bump_toolchain(
             fake(
                 {
-                    "latest": manifest("2026-10-22", missing=("clippy-preview",)),
+                    "latest": manifest("2026-10-22", missing=("rustfmt-preview",)),
                     "2026-10-21": manifest("2026-10-21", missing=("rust-src",)),
                     "2026-10-20": manifest("2026-10-20"),
                     "2026-10-11": manifest("2026-10-11"),

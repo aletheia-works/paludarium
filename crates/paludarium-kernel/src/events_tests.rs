@@ -7693,6 +7693,46 @@ fn integration_stream_send_from_a_faulting_buffer_sends_the_parts_before_it() {
     assert_eq!(f.ret(0, [d, src, 8064, 0, 0, 0]), eagain);
 }
 
+/// Once a blocking stream send's data has gone, its out-of-band byte waits
+/// for room in the full send buffer, as `queue_oob` allocates it before it
+/// copies the byte: `SO_SNDTIMEO` ends the wait with the data's count, and
+/// so does a byte that faults only after that wait.
+#[test]
+fn integration_an_out_of_band_byte_waits_for_room_after_its_data() {
+    let mut f = Fixture::new();
+    let end = DATA + 0x4000;
+    f.mem.write(GuestAddr(end - 1), b"a").unwrap();
+    f.mem.write(GuestAddr(SEND), b"ab").unwrap();
+    let (dontwait, oob) = (0x40, 1);
+    // How many one-byte sends fill the buffer.
+    let (a, _) = pair(&mut f, 53, [1, 1, 0, DATA, 0, 0]);
+    let mut fill = 0;
+    while f.ret(44, [a, SEND, 1, dontwait, 0, 0]) == 1 {
+        fill += 1;
+    }
+    let timeval: Vec<u8> = [0u64, 300_000]
+        .iter()
+        .flat_map(|v| v.to_le_bytes())
+        .collect();
+    f.mem.write(GuestAddr(BYTES), &timeval).unwrap();
+    let now = |f: &Fixture| f.host.now.load(Ordering::SeqCst);
+    for (from, sent) in [(SEND, 1), (end - 1, 1)] {
+        // One send short of full: the data goes, the byte finds no room.
+        let (a, b) = pair(&mut f, 53, [1, 1, 0, DATA, 0, 0]);
+        for _ in 1..fill {
+            assert_eq!(f.ret(44, [a, SEND, 1, dontwait, 0, 0]), 1);
+        }
+        assert_eq!(f.ret(54, [a, 1, 21, BYTES, 16, 0]), 0);
+        let start = now(&f);
+        assert_eq!(f.ret(44, [a, from, 2, oob, 0, 0]), sent);
+        assert!(now(&f) - start >= 300_000_000, "from {from:#x}");
+        assert_eq!(
+            f.ret(45, [b, RECEIVE, 8, oob | dontwait, 0, 0]),
+            Errno::EINVAL.to_syscall_return()
+        );
+    }
+}
+
 /// A connection from va (10.0.0.1, in A) to a listener on vb (10.0.0.2:7000,
 /// in B), opened at 10 seconds, whose client takes `TCP_USER_TIMEOUT` of
 /// 2200 ms.

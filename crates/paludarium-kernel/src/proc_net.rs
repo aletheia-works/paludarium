@@ -894,10 +894,10 @@ fn sockstat(source: &Source, now: Option<u64>, v6: bool) -> String {
         .network
         .as_ref()
         .map_or((0, 0), |network| network.live_sockets());
-    let unix = source
-        .unix
-        .as_ref()
-        .map_or(0, |names| names.sockets().len());
+    let unix = source.unix.as_ref().map_or(0, |names| {
+        let (streams, others) = names.held();
+        names.sockets().len() + streams + others
+    });
     format!(
         "sockets: used {}\nTCP: inuse {tcp} orphan 0 tw {waiting} alloc {allocated} mem 0\n\
          UDP: inuse {udp} mem 0\nRAW: inuse 0\nFRAG: inuse 0 memory 0\n",
@@ -1031,14 +1031,16 @@ fn protocols(source: &Source, now: Option<u64>) -> String {
             .filter(|e| udp || e.table != Table::Bound)
             .count()
     };
-    let unix = source
+    // Closed sockets still held count too ([`crate::unix::Names::held`]).
+    let (unix, (held_streams, held_others)) = source
         .unix
         .as_ref()
-        .map_or_else(Vec::new, |names| names.sockets());
-    let streams = unix
+        .map_or_else(Default::default, |names| (names.sockets(), names.held()));
+    let open_streams = unix
         .iter()
         .filter(|socket| socket.shown().kind == SOCK_STREAM)
         .count();
+    let streams = open_streams + held_streams;
     let mut out = format!(
         "{:<9} {:<4} {:<8} {:<6} {:<5} {:<7} {:<4} {:<10} {}",
         "protocol",
@@ -1058,7 +1060,7 @@ fn protocols(source: &Source, now: Option<u64>) -> String {
             "TCPv6" => inuse(false, true),
             "UDPv6" => inuse(true, true),
             "UNIX-STREAM" => streams,
-            "UNIX" => unix.len() - streams,
+            "UNIX" => unix.len() - open_streams + held_others,
             "NETLINK" => source
                 .network
                 .as_ref()

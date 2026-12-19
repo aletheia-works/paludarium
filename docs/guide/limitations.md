@@ -302,9 +302,10 @@ still follow 7.0 and are moving to master
   TCP's and UDP's `memory` is 0, as no socket here takes memory of its
   protocol's, and TCP is never under memory pressure; every `module` is `kernel`, as on
   those runners, where MCTP is built in. On
-  Linux, an AF_UNIX socket of a pair stays in use, in `sockstat`'s `used`
-  and in `protocols`, until the other end is closed too; here it goes when
-  it is closed. Of `snmp` and `snmp6`, only TCP's, UDP's and ICMP's counters
+  Linux, a closed AF_UNIX socket whose sent datagrams wait unread stays in
+  use, in `sockstat`'s `used` and in `protocols`, until they are read; here
+  it goes when it is closed, unless a socket still holds it as its peer.
+  Counting it until they are read is being implemented. Of `snmp` and `snmp6`, only TCP's, UDP's and ICMP's counters
   and IP's `OutNoRoutes` count, and the rest are 0: IP's packets; ICMP's
   `OutErrors` and `InCsumErrors`, as no message here fails to go or is
   corrupted; TCP's `InCsumErrors`, as no segment is corrupted; and UDP's
@@ -862,12 +863,6 @@ still follow 7.0 and are moving to master
   stream data that different threads wrote. The differential tests compare
   them only on the latest kernel's job (`unix-thread-pidfds`), not on 7.0,
   and unit tests check them.
-- **The out-of-band byte of a blocking AF_UNIX stream send**: once a
-  `MSG_OOB` send's data has gone, Linux's `queue_oob` waits for room in the
-  send buffer before it takes the last byte. Here the byte does not wait:
-  with the buffer full, the send returns the data's count at once, without
-  the byte, and a byte that faults returns that count without waiting
-  first.
 - **Page-fault counts**: `ru_minflt` counts each fault as it is taken, as
   Linux does, from a thread's first fault, before its first system call.
   The faults that bring a loaded program's pages in as it first touches
@@ -1180,7 +1175,14 @@ still follow 7.0 and are moving to master
   greatest offset below 2^29 and is refused; a "map forbidden" line
   names the least offset. Linux
   7.0 keeps the fixed offset apart and decides otherwise there, so unit
-  tests and `bpf_prog_value_offsets` check it.
+  tests and `bpf_prog_value_offsets` check it. Each step that moves a
+  pointer once its offset is not known is added to that one offset in
+  turn, as master adds it, so its known bits may differ from 7.0's, whose
+  sum of the constants comes last (a negative fixed offset with an index
+  can leave every high bit unknown, as -4 with one of 0 to 7 does); and a stack's pointer at such an offset
+  that is refused is named by that offset and the instruction's own
+  ("var_off=(0xfffffffffffff800; 0x7) off=-8", where 7.0 writes
+  "var_off=(0x0; 0x7) off=-2056"), which the same case checks.
   A pointer to the context keeps its offsets in one too, which a read
   through it needs to be 0: one it does not know is refused first,
   named by its bits ("variable ctx access"), and then one below 0 or
@@ -2303,6 +2305,11 @@ still follow 7.0 and are moving to master
   waiters of its priority that came after it. Which words share a bucket
   depends on Linux's hash, so the differential test gives the waiters of
   its requeue different priorities, and unit tests cover the order.
+- **The size of a futex hash**: `prctl(PR_FUTEX_HASH)` sets and reads the
+  size Linux's would have (see Features), but the futexes here are not kept
+  in buckets, so the size changes nothing else. Every power of two is
+  taken as a size, where Linux gives `ENOMEM` for a hash it cannot
+  allocate.
 - **userfaultfd, in part**: missing pages, write protection, read-write
   protection and the minor faults of shmem are registered. Linux 7.0 does
   not have read-write protection at all, nor `UFFD_FEATURE_RWP_ASYNC`,
@@ -2333,11 +2340,7 @@ still follow 7.0 and are moving to master
   with `UFFD_FEATURE_WP_ASYNC`, which takes any file: a file of the
   in-memory file system from start-up (`/tmp` among them) is refused
   (`EINVAL`) though it says it is on a tmpfs, as it stands for the files a
-  guest has on disk, and a host's tmpfs file is not kept here. A zero
-  page `UFFDIO_ZEROPAGE` gives a private mapping of a shmem file is a
-  page of zeros of its own, which
-  `/proc/<pid>/pagemap` and `smaps` count as such, where Linux maps its
-  zero page. A `UFFDIO_MOVE` source
+  guest has on disk, and a host's tmpfs file is not kept here. A `UFFDIO_MOVE` source
   hole is `ENOENT` before the destination is looked at when nothing
   touched the 2 MiB around it here, as when Linux has no page table there,
   which Linux may also have freed or kept otherwise.
@@ -2494,9 +2497,9 @@ still follow 7.0 and are moving to master
   `TIME_WAIT` after it, and a closed socket whose bytes still wait to go
   shows as a hold in `FIN_WAIT1`, where Linux keeps the socket itself.
   Every socket's cgroup is the root, 1, and its traffic class 0. A request
-  that names a BPF map (`INET_DIAG_REQ_SK_BPF_STORAGES`) is `EINVAL`, as
-  no descriptor here is one, where Linux's is `EBADF` for one that is not
-  open. Generic netlink has no family but `nlctrl`, where Linux has those
+  that names BPF maps (`INET_DIAG_REQ_SK_BPF_STORAGES`) is `EINVAL` for an
+  open descriptor, as no map here is a socket's storage
+  (`BPF_MAP_TYPE_SK_STORAGE`). Generic netlink has no family but `nlctrl`, where Linux has those
   of the host's kernel and modules (`ethtool`, `nl80211`, `devlink` and
   others), so a lookup of one is `ENOENT` and a socket has 64 groups
   however many those take. Of `NETLINK_ROUTE` there

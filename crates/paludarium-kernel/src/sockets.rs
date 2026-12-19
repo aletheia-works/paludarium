@@ -2806,7 +2806,10 @@ fn receive_message_file(
 /// for, send the parts before the fault ([`copied_in`]); a fault on the
 /// out-of-band byte alone sends all the data before it, which the send
 /// then returns, as `unix_stream_sendmsg` returns `sent ? : err` when
-/// `queue_oob`'s copy fails.
+/// `queue_oob`'s copy fails. After data, the byte waits for room in the
+/// send buffer as a part does, also one that faults, as `queue_oob`
+/// allocates it before it copies; an end to that wait (`SO_SNDTIMEO`, a
+/// signal) returns the data's count.
 #[expect(clippy::too_many_arguments, reason = "sendmsg's own parts")]
 fn send_bytes(
     c: &mut Context<'_>,
@@ -2820,9 +2823,15 @@ fn send_bytes(
 ) -> Result<u64, Errno> {
     let (nosignal, dontwait) = (flags & MSG_NOSIGNAL != 0, flags & MSG_DONTWAIT != 0);
     if flags & MSG_OOB != 0 && faulted && !bytes.is_empty() && bytes.len() + 1 == len {
-        return crate::files::write_with(c, file, bytes, nosignal, dontwait, |b| {
+        let sent = crate::files::write_with(c, file, bytes, nosignal, dontwait, |b| {
             socket.send(b, passed, &sender)
-        });
+        })?;
+        if sent == bytes.len() as u64 {
+            let _room = crate::files::write_with(c, file, &[0], true, dontwait, |_| {
+                socket.out_of_band_room()
+            });
+        }
+        return Ok(sent);
     }
     let Some((&last, data)) = bytes
         .split_last()
@@ -2849,9 +2858,10 @@ fn send_bytes(
             socket.send_out_of_band(last, passed, &sender)
         })?
     } else {
-        socket
-            .send_out_of_band(last, passed, &sender)
-            .map_or(0, |n| n as u64)
+        crate::files::write_with(c, file, &[last], true, dontwait, |_| {
+            socket.send_out_of_band(last, passed, &sender)
+        })
+        .unwrap_or(0)
     };
     // The byte sends the receiving end's owner SIGURG, as Linux's
     // `sk_send_sigurg`.
@@ -4711,7 +4721,21 @@ pub(crate) struct SocketPairEnd {
     /// its send buffer ([`Charge`]), as Linux's `sk_wmem_alloc`.
     sent: Arc<AtomicUsize>,
 }
+/// Whether the other end of a closed end's connection is still open
+/// ([`SocketPairEnd::peer_watch`]).
+pub(crate) struct PeerWatch(Weak<Pair>, usize);
+impl PeerWatch {
+    pub(crate) fn open(&self) -> bool {
+        self.0.upgrade().is_some_and(|pair| {
+            !pair.sides.lock().unwrap_or_else(PoisonError::into_inner)[1 - self.1].closed
+        })
+    }
+}
 impl SocketPairEnd {
+    /// What tells, once this end is closed, whether its peer still is open.
+    pub(crate) fn peer_watch(&self) -> PeerWatch {
+        PeerWatch(Arc::downgrade(&self.pair), self.side)
+    }
     /// `SO_SNDBUF` on this end, as Linux keeps it, doubled.
     fn send_buffer(&self) -> usize {
         self.pair.send_buffers[self.side].load(Ordering::SeqCst)
@@ -6691,6 +6715,22 @@ impl SocketPairEnd {
             }
         }
         result.map(|_| 1)
+    }
+    /// Whether the send buffer has room for an out-of-band byte, which
+    /// `queue_oob` allocates before it copies the byte: `EAGAIN` while it
+    /// has none, `EPIPE` once this end may send no more.
+    pub(crate) fn out_of_band_room(&self) -> Result<usize, Errno> {
+        let sides = self
+            .pair
+            .sides
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if sides[self.side].write_shutdown {
+            return Err(Errno(32));
+        }
+        let full = self.sent.load(Ordering::SeqCst) >= self.send_buffer();
+        NO_ROOM.set(full);
+        if full { Err(Errno::EAGAIN) } else { Ok(1) }
     }
     /// Queues `byte`, returning whether a read of the stream waited.
     fn queue_out_of_band(

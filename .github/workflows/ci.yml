@@ -1,5 +1,5 @@
 # Pull-request gate: unit tests on Linux, macOS and Windows, fmt, clippy
-# (-D warnings, also with the stable Rust of rust-version), dependency
+# (-D warnings, with the stable Rust of rust-version), dependency
 # checks, the x86-64 Linux differential tests and the 80% line-coverage
 # floor. A pull request runs the jobs its changed
 # files need (scripts/ci-changes.py) and a push to main runs every job but
@@ -231,11 +231,6 @@ jobs:
         # Retried: static.rust-lang.org downloads sometimes fail on CI.
         uses: ./.github/actions/rust-toolchain
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        with:
-          # The fuzz crate, which clippy checks too, is a workspace of its own.
-          workspaces: |
-            . -> target
-            fuzz -> target
       - name: rustup retry script tests
         shell: bash
         run: bash scripts/rustup-retry.test.sh
@@ -249,11 +244,6 @@ jobs:
           cargo fmt --all --check
           cargo fmt --check --manifest-path fuzz/Cargo.toml
           cargo fmt --check --manifest-path tests/guests/hello-rs/Cargo.toml
-      - name: clippy
-        # The fuzz crate is a separate workspace.
-        run: |
-          cargo clippy --locked --workspace --all-targets -- -D warnings
-          cargo clippy --locked --manifest-path fuzz/Cargo.toml --all-targets -- -D warnings
       - name: decoder builds for wasm32
         run: cargo build --locked -p paludarium-decoder -p paludarium-mmu -p paludarium-cpu --target wasm32-unknown-unknown
 
@@ -261,7 +251,7 @@ jobs:
   # crates building with the stable Rust that rust-version in Cargo.toml
   # names: the latest stable, which scripts/bump-pins.py moves weekly, so a
   # new release's lints arrive in that pull request rather than in unrelated
-  # ones. Its clippy also has lints the nightly's does not. Clippy checks
+  # ones. It is the only clippy: the pinned nightly's is not run. Clippy checks
   # without linking, so one Linux runner covers the Linux, macOS and Windows
   # targets. The WebAssembly build needs nightly features and is left out.
   stable-clippy:

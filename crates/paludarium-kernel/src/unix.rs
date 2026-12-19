@@ -17,7 +17,7 @@ use crate::syscalls::Context;
 use paludarium_host::{FileHandle, FileStat};
 use paludarium_types::{Errno, GuestAddr};
 use std::collections::{BTreeMap, VecDeque};
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, Weak};
 
 const EPROTONOSUPPORT: Errno = Errno(93);
@@ -60,8 +60,33 @@ pub(crate) struct Names {
     /// Every socket made in the namespace, as Linux's `net->unx.table`
     /// holds them, which `sock_diag` lists.
     all: Mutex<Vec<Weak<UnixSocket>>>,
+    /// Sockets closed while another still holds them ([`Held`]), with
+    /// whether each was a stream.
+    held: Mutex<Vec<(bool, Held)>>,
+    /// How long `held` was after it was last pruned.
+    held_left: AtomicUsize,
+}
+/// A closed socket that Linux keeps, and counts in use, until the socket
+/// that holds it as its peer (`unix_peer`) lets go: it leaves the table,
+/// and so `/proc/net/unix` and `sock_diag`, at once (`unix_release_sock`),
+/// but leaves `sockstat`'s `used` and `protocols` only as it is freed
+/// (`unix_sock_destructor`).
+enum Held {
+    /// A stream or packet socket's: until its connection's other end
+    /// closes too.
+    Connection(crate::sockets::PeerWatch),
+    /// A datagram socket's: while a socket is connected to it.
+    Target(Weak<UnixSocket>),
 }
 type Bound = BTreeMap<(u32, Vec<u8>), Weak<UnixSocket>>;
+/// How long [`Names`]' `held` may grow before making a socket prunes it.
+pub(crate) const HELD_FEW: usize = 64;
+#[cfg(test)]
+thread_local! {
+    /// The longest any namespace's list of held sockets has grown on this
+    /// thread, for the tests.
+    pub(crate) static HELD_MOST: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
 /// A socket file: its mount's device number, and its inode there.
 type Inode = (u64, u64);
 impl Names {
@@ -76,6 +101,48 @@ impl Names {
         let mut all = self.all.lock().unwrap_or_else(PoisonError::into_inner);
         all.retain(|socket| socket.strong_count() > 0);
         all.push(Arc::downgrade(socket));
+    }
+    /// How many closed sockets are still held ([`Held`]): streams, and
+    /// the others.
+    pub(crate) fn held(&self) -> (usize, usize) {
+        let (streams, all) = self.let_go();
+        (streams, all - streams)
+    }
+    /// Forgets the closed sockets nothing holds any more, and gives how
+    /// many are left, and how many of them are streams. Socket calls that
+    /// make sockets run it too, so a namespace's list stays as long as the
+    /// sockets it has made, read from `/proc` or not. It takes each open
+    /// socket's lock, so it runs only where no socket's is held.
+    fn let_go(&self) -> (usize, usize) {
+        // Declared first so that it goes last: its sockets may close as
+        // they go, and a closing socket takes `held`.
+        let open = self.sockets();
+        let mut held = self.held.lock().unwrap_or_else(PoisonError::into_inner);
+        held.retain(|(_, held)| match held {
+            Held::Connection(peer) => peer.open(),
+            Held::Target(target) => open.iter().any(|socket| {
+                let s = socket.lock();
+                s.to.as_ref()
+                    .is_some_and(|(to, _)| Weak::ptr_eq(to, target))
+            }),
+        });
+        let streams = held.iter().filter(|(stream, _)| *stream).count();
+        self.held_left.store(held.len(), Ordering::Relaxed);
+        (streams, held.len())
+    }
+    /// [`Names::let_go`], once `held` has doubled since it last ran (and
+    /// holds more than a few), so that making sockets costs no more on
+    /// average however many are open, while the list stays within twice
+    /// what is held.
+    fn let_go_when_long(&self) {
+        let len = self
+            .held
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .len();
+        if len > (2 * self.held_left.load(Ordering::Relaxed)).max(HELD_FEW) {
+            self.let_go();
+        }
     }
     /// The namespace's sockets that are still open, oldest first.
     pub(crate) fn sockets(&self) -> Vec<Arc<UnixSocket>> {
@@ -201,7 +268,9 @@ pub(crate) fn socket(c: &Context<'_>, a: [u64; 6]) -> Result<Arc<dyn FileHandle>
         3 => kind & !0xf | SOCK_DGRAM,
         _ => return Err(ESOCKTNOSUPPORT),
     };
-    Ok(UnixSocket::new(c, kind)?)
+    let socket = UnixSocket::new(c, kind)?;
+    socket.names.let_go_when_long();
+    Ok(socket)
 }
 
 /// `socketpair(AF_UNIX, type)`'s two sockets, as Linux's `unix_socketpair`:
@@ -251,6 +320,7 @@ pub(crate) fn pair(c: &Context<'_>, kind: u32) -> Result<[Arc<UnixSocket>; 2], E
         drop(s);
         sockets[side].names.register(&sockets[side]);
     }
+    sockets[0].names.let_go_when_long();
     Ok(sockets)
 }
 
@@ -1012,6 +1082,22 @@ impl Drop for UnixSocket {
     /// (`unix_release_sock`).
     fn drop(&mut self) {
         let s = std::mem::take(&mut *self.lock());
+        let held = if self.datagram() {
+            Some(Held::Target(Weak::clone(&self.this)))
+        } else {
+            let connected = s.peer.is_some() && s.listen.is_none();
+            connected.then(|| Held::Connection(self.end.peer_watch()))
+        };
+        if let Some(held) = held {
+            let mut all = self
+                .names
+                .held
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            all.push((self.end.kind() == SOCK_STREAM, held));
+            #[cfg(test)]
+            HELD_MOST.with(|most| most.set(most.get().max(all.len())));
+        }
         if let Some(name) = self.name.get() {
             let key = (self.end.kind(), name.clone());
             let mut bound = self.names.lock();

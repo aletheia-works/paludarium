@@ -1159,9 +1159,35 @@ static int shmem_file(int pages) {
     return file;
 }
 
+/* Of the page at `at`, whether /proc/self/pagemap has it present, of a
+   file and exclusively mapped (bits 63, 61 and 56), and the Rss smaps gives
+   the VMA: the zero page is of no file, and not counted. */
+static void zero_page_show(const char *what, void *at) {
+    int f = open("/proc/self/pagemap", O_RDONLY);
+    uint64_t e = 0;
+    pread(f, &e, sizeof e, (off_t)((uintptr_t)at / PAGE * sizeof e));
+    close(f);
+    FILE *smaps = fopen("/proc/self/smaps", "r");
+    char line[512];
+    long rss = -1;
+    int inside = 0;
+    while (smaps && fgets(line, sizeof line, smaps)) {
+        unsigned long s, end;
+        if (sscanf(line, "%lx-%lx ", &s, &end) == 2 && strchr(line, '-') < strchr(line, ' ')) {
+            inside = s <= (uintptr_t)at && (uintptr_t)at < end;
+            continue;
+        }
+        if (inside && sscanf(line, "Rss: %ld kB", &rss) == 1) break;
+    }
+    if (smaps) fclose(smaps);
+    printf("%s: present=%d file=%d exclusive=%d rss=%ld kB\n", what, (int)(e >> 63 & 1),
+           (int)(e >> 61 & 1), (int)(e >> 56 & 1), rss);
+}
+
 /* A shmem file's mappings, shared and private: a hole waits, a page the
    file has does not, a shared fill goes to the file and a private one does
-   not, the end of the file, and what cannot be registered. */
+   not, a private zero page is the zero page, the end of the file, and what
+   cannot be registered. */
 static int case_shmem(void) {
     struct sigaction sa = {0};
     sa.sa_sigaction = on_fault;
@@ -1224,6 +1250,7 @@ static int case_shmem(void) {
     printf("the file has: %d\n", byte);
     printf("zeropage: %s\n", err(zeropage(fd, private, PAGE, 0, NULL)));
     access_at("zero", private, private + 5, 0);
+    zero_page_show("private zero page", private);
     munmap(private, 3 * PAGE);
 
     /* What cannot be registered: a mapping that may not write the file,

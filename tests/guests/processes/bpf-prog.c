@@ -170,7 +170,9 @@
    fixed and variable offsets master keeps in one and 7.0 apart: moved
    below the value, by an index that may be negative and a constant
    that brings the sum back to 0 or not, and written in a read-only
-   value at an index, whose line names the least offset in master.
+   value at an index, whose line names the least offset in master; and
+   the stack's pointer so moved, read below the stack and passed as a key
+   past the frame pointer, whose line master writes with the one offset.
    bpf-prog-null-checks: a hash's lookup compared with a register known to
    be 0, which tells master whether it is null and not 7.0, and with the
    stack's pointer, which tells 7.0 that it is not null and not master.
@@ -5610,6 +5612,13 @@ static int case_value_offsets(void) {
        the least offset, 2, and 7.0 the fixed one, 0. */
     LOAD_MAPS("a write into a read-only value at an index", VALUE_OF(rdonly), MOVED(3, 2), ST_B(6, 0, 1),
               MOV(0, 0), EXIT());
+    /* The stack's pointer at a fixed offset, moved by an index: master's
+       line names the one offset, the fixed one with the index, and the
+       instruction's own; 7.0's the index alone and the two fixed ones. */
+    LOAD_MAPS("the stack read below its end at an index", MOV_REG(6, 10), ADD(6, -2048), CALL(7),
+              I(0x57, 0, 0, 0, 7), I(0x0f, 6, 0, 0, 0), LDX_B(0, 6, -8), EXIT());
+    LOAD_MAPS("a key at an index past the frame pointer", CALL(7), I(0x57, 0, 0, 0, 7), MOV_REG(2, 10),
+              ADD(2, -8), I(0x0f, 2, 0, 0, 0), LD_MAP(1, array), CALL(LOOKUP), MOV(0, 0), EXIT());
     return 0;
 }
 #undef VALUE_OF

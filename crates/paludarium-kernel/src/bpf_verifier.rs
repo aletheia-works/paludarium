@@ -4382,10 +4382,18 @@ fn moved_pointer(insn: Insn, ptr: Ptr, base: i32, by: Scalar, by_is_dst: bool) -
     }
     let how = if sub { Op::Sub } else { Op::Add };
     let moved = |off: Scalar, by| Scalar::moved(how, off, by).unwrap_or(Scalar::ANY);
-    let (base, var) = match by.known() {
-        Some(v) if sub => (i64::from(base) - v as i64, ptr.variable()),
-        Some(v) => (i64::from(base) + v as i64, ptr.variable()),
-        None => (i64::from(base), moved(ptr.variable(), by)),
+    // Master keeps one offset and adds each step to it in turn, whose known
+    // bits depend on the order of the steps. While the offset is known it
+    // is the fixed one here; once it is not, the fixed one joins the
+    // variable one, and each later step is added to the whole.
+    let (base, var) = match (ptr.variable().known(), by.known()) {
+        (Some(_), Some(v)) if sub => (i64::from(base) - v as i64, ptr.variable()),
+        (Some(_), Some(v)) => (i64::from(base) + v as i64, ptr.variable()),
+        (Some(k), None) => (
+            0,
+            moved(Scalar::exact((i64::from(base) + k as i64) as u64), by),
+        ),
+        (None, _) => (0, moved(moved_by(ptr.variable(), base), by)),
     };
     let whole = Scalar::moved(Op::Add, var, Scalar::exact(base as u64)).unwrap_or(Scalar::ANY);
     let least = whole.signed().0;
@@ -9869,15 +9877,21 @@ mod tests {
             refused(&moved(-16, &[i(0xbc, 0, 0, 0, 0)], &byte)),
             eacces("invalid unbounded variable-offset read from stack R6")
         );
+        // As in master, the offset is one, the frame pointer's -2048 with
+        // the index (which cannot carry past bit 11, so the high bits stay
+        // known), and the line's own is the instruction's; 7.0 writes "var_off=(0x0; 0x7)
+        // off=-2056".
         assert_eq!(
             refused(&moved(-2048, &[and(7)], &[ldx(size::B, 0, 6, -8), exit()])),
             eacces(
-                "invalid variable-offset read from stack R6 var_off=(0x0; 0x7) off=-2056 size=1"
+                "invalid variable-offset read from stack R6 var_off=(0xfffffffffffff800; 0x7) off=-8 size=1"
             )
         );
         assert_eq!(
             refused(&moved(-4, &[and(7)], &byte)),
-            einval("invalid variable-offset read from stack R6 var_off=(0x0; 0x7) off=-4 size=1")
+            einval(
+                "invalid variable-offset read from stack R6 var_off=(0x0; 0xffffffffffffffff) off=0 size=1"
+            )
         );
         assert_eq!(
             refused(&moved(
@@ -9885,7 +9899,9 @@ mod tests {
                 &[and(7)],
                 &[i(0x72, 6, 0, 0, 1), mov(0, 0), exit()]
             )),
-            einval("invalid variable-offset write to stack R6 var_off=(0x0; 0x7) off=-4 size=1")
+            einval(
+                "invalid variable-offset write to stack R6 var_off=(0x0; 0xffffffffffffffff) off=0 size=1"
+            )
         );
         // Stack accesses are always strictly aligned, by the known bits.
         ok(&moved(-16, &[and(4)], &[ldx(size::W, 0, 6, 0), exit()]));
@@ -9917,14 +9933,14 @@ mod tests {
             refused(&atomic(8, 0, 0)),
             eacces(
                 "variable offset stack pointer cannot be passed into helper function; \
-                 var_off=(0x0; 0x8) off=-16 size=8"
+                 var_off=(0xfffffffffffffff0; 0x8) off=0 size=8"
             )
         );
         assert_eq!(
             refused(&atomic(8, -8, 0x01)),
             eacces(
                 "variable offset stack pointer cannot be passed into helper function; \
-                 var_off=(0x0; 0x8) off=-24 size=8"
+                 var_off=(0xfffffffffffffff0; 0x8) off=-8 size=8"
             )
         );
         assert_eq!(
@@ -9933,7 +9949,9 @@ mod tests {
         );
         assert_eq!(
             refused(&atomic(8, 8, 0)),
-            einval("invalid variable-offset read from stack R6 var_off=(0x0; 0x8) off=-8 size=8")
+            einval(
+                "invalid variable-offset read from stack R6 var_off=(0xfffffffffffffff0; 0x8) off=8 size=8"
+            )
         );
         // The fetched register is checked for a write first.
         let mut fp = atomic(8, 0, 0x01);
@@ -10029,12 +10047,15 @@ mod tests {
         // check_stack_access_within_bounds of every offset it may have.
         assert_eq!(
             refused(&lookup(-8, 7, 4, &done)),
-            einval("invalid variable-offset read from stack R2 var_off=(0x0; 0x7) off=-8 size=8")
+            // 7.0: "var_off=(0x0; 0x7) off=-8".
+            einval(
+                "invalid variable-offset read from stack R2 var_off=(0xfffffffffffffff8; 0x7) off=0 size=8"
+            )
         );
         assert_eq!(
             refused(&lookup(-2052, 7, 4, &done)),
             eacces(
-                "invalid variable-offset read from stack R2 var_off=(0x0; 0x7) off=-2052 size=8"
+                "invalid variable-offset read from stack R2 var_off=(0xfffffffffffff000; 0xfff) off=0 size=8"
             )
         );
         let mut unbounded = lookup(-16, 7, 4, &done);
@@ -10124,7 +10145,7 @@ mod tests {
             refused(&load(&[], -4, 7, &done)),
             paired(
                 Errno::EINVAL,
-                "invalid variable-offset write to stack R3 var_off=(0x0; 0x7) off=-4 size=1"
+                "invalid variable-offset write to stack R3 var_off=(0x0; 0xffffffffffffffff) off=0 size=1"
             )
         );
     }

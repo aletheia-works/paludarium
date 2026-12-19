@@ -6280,16 +6280,18 @@ static int futex_pi_deadlock_case(void) {
     printf("three, B waited=%ld A waited=%ld C locked=%ld unlocked=%ld\n", b.waited, a3.waited, c.locked,
            c.unlocked);
 
-    /* The owner's own lock, once others wait and the word has no ID. */
+    /* The owner's own lock, once others wait and the word has no ID. D keeps
+       the lock the unlock hands it until the word is read. */
     memset(w, 0, 64);
     if (pi_futex(&w[5], 6 | 128, NULL)) return 96;
-    struct pi_thread d = {0};
+    struct pi_thread d = {.hold = 1};
     if (!pi_start(&d_thread, &d, &w[5]) || !pi_until_waiting(&w[5])) return 97;
     __atomic_store_n(&w[5], PI_DIED | PI_WAITERS, __ATOMIC_SEQ_CST);
     pi_try("own, marked died", &w[5], 6 | 128, NULL, self, d.tid);
     pi_try("own, marked died, trylock", &w[5], 8 | 128, NULL, self, d.tid);
     __atomic_store_n(&w[5], self | PI_WAITERS, __ATOMIC_SEQ_CST);
     pi_try("own, unlock", &w[5], 7 | 128, NULL, self, d.tid);
+    d.release = 1;
     pthread_join(d_thread, NULL);
     printf("own, D locked=%ld own-id=%d unlocked=%ld\n", d.locked, (d.seen & PI_ID) == d.tid, d.unlocked);
     return 0;
@@ -35589,6 +35591,108 @@ static int futex_requeue_case(void) {
     printf("futex_requeue moved=%ld woke=%ld result=%ld\n", r, woke, rq_results[3]);
     return 0;
 }
+/* PR_FUTEX_HASH: the size of the address space's own futex hash. It has
+ * none until a task that shares it is made, which gives it four buckets
+ * for each thread a CPU could run, from 16; a size the caller chooses stays,
+ * and 0 (the machine's hash) is for good. A fork or an exec starts with
+ * none. Each part runs in a child of its own. */
+static long fh_prctl(long op, long slots, long extra) {
+    long r = syscall(SYS_prctl, 78L, op, slots, extra, 0L);
+    return r < 0 ? -errno : r;
+}
+static void *fh_idle(void *arg) {
+    (void)arg;
+    for (;;) pause();
+    return NULL;
+}
+static void fh_threads(int n) {
+    for (int i = 0; i < n; i++) {
+        pthread_t t;
+        pthread_create(&t, NULL, fh_idle, NULL);
+    }
+}
+static volatile long fh_seen;
+static void fh_part(const char *self, int part) {
+    switch (part) {
+    case 0:
+        printf("get before threads=%ld\n", fh_prctl(2, 0, 0));
+        fh_threads(1);
+        printf("get after a thread=%ld\n", fh_prctl(2, 0, 0));
+        fh_threads(2);
+        printf("get after 3 threads=%ld\n", fh_prctl(2, 0, 0));
+        break;
+    case 1: {
+        static const long sizes[] = {1, 3, 2, 4, 16, 6, 65536, -1, 0x100000020L};
+        for (unsigned i = 0; i < sizeof sizes / sizeof *sizes; i++) {
+            long r = fh_prctl(1, sizes[i], 0);
+            printf("set %#lx=%ld get=%ld\n", sizes[i], r, fh_prctl(2, 0, 0));
+        }
+        printf("set with arg4=%ld\n", fh_prctl(1, 16, 1));
+        long get = fh_prctl(2, 5, 5);
+        printf("get with args=%ld\n", get);
+        long zero = fh_prctl(0, 0, 0);
+        long three = fh_prctl(3, 0, 0);
+        printf("op 0=%ld op 3=%ld\n", zero, three);
+        fh_threads(2);
+        printf("chosen after threads=%ld\n", fh_prctl(2, 0, 0));
+        long r = fh_prctl(1, 0, 0);
+        printf("set 0=%ld get=%ld\n", r, fh_prctl(2, 0, 0));
+        r = fh_prctl(1, 6, 0);
+        printf("set 6 after 0=%ld\n", r);
+        r = fh_prctl(1, 32, 0);
+        printf("set 32 after 0=%ld get=%ld\n", r, fh_prctl(2, 0, 0));
+        fh_threads(1);
+        printf("after 0 and a thread=%ld\n", fh_prctl(2, 0, 0));
+        break;
+    }
+    case 2: {
+        /* vfork shares the address space, so it grows the hash too. */
+        printf("before vfork=%ld\n", fh_prctl(2, 0, 0));
+        pid_t c = vfork();
+        if (c == 0) {
+            fh_seen = fh_prctl(2, 0, 0);
+            _exit(0);
+        }
+        waitpid(c, NULL, 0);
+        printf("vfork child=%ld after vfork=%ld\n", fh_seen, fh_prctl(2, 0, 0));
+        break;
+    }
+    case 3: {
+        long r = fh_prctl(1, 64, 0);
+        printf("set 64=%ld\n", r);
+        fflush(stdout);
+        pid_t c = fork();
+        if (c == 0) {
+            printf("fork child=%ld\n", fh_prctl(2, 0, 0));
+            fflush(stdout);
+            char *args[] = {"x", "futex-hash-exec", (char *)self, NULL};
+            r = fh_prctl(1, 128, 0);
+            printf("fork child set 128=%ld\n", r);
+            fflush(stdout);
+            execv(self, args);
+            _exit(98);
+        }
+        int status = 0;
+        waitpid(c, &status, 0);
+        printf("child status=%d parent=%ld\n", status, fh_prctl(2, 0, 0));
+        break;
+    }
+    }
+}
+static int futex_hash_case(const char *self) {
+    for (int part = 0; part < 4; part++) {
+        fflush(stdout);
+        pid_t c = fork();
+        if (c == 0) {
+            printf("-- part %d\n", part);
+            fh_part(self, part);
+            fflush(stdout);
+            _exit(0);
+        }
+        waitpid(c, NULL, 0);
+    }
+    return 0;
+}
 /* futex-wait-priority: a futex's waiters are woken by priority, the
    real-time ones first, the highest first, and of one priority the first
    to come, as Linux's __futex_queue sorts them by normal_prio with every
@@ -44884,6 +44988,28 @@ int main(int argc, char **argv) {
                 len = inet_request(request, AF_INET, 17, 0, all, 0, 0, NULL, NULL);
                 len += inet_attribute(request + len, 2, storages, 0);
                 inet_ask(d, "bpf none", 20, dump, request, len);
+                /* A descriptor that is not open, before or after one that
+                   is no map, and an entry that is no descriptor. */
+                unsigned char two[16];
+                unsigned closed = 1000;
+                n = inet_attribute(two, 1, &closed, 4);
+                len = inet_request(request, AF_INET, 17, 0, all, 0, 0, NULL, NULL);
+                len += inet_attribute(request + len, 2, two, n);
+                inet_ask(d, "bpf closed", 20, dump, request, len);
+                n += inet_attribute(two + n, 1, &map, 4);
+                len = inet_request(request, AF_INET, 17, 0, all, 0, 0, NULL, NULL);
+                len += inet_attribute(request + len, 2, two, n);
+                inet_ask(d, "bpf closed first", 20, dump, request, len);
+                n = inet_attribute(two, 1, &map, 4);
+                n += inet_attribute(two + n, 1, &closed, 4);
+                len = inet_request(request, AF_INET, 17, 0, all, 0, 0, NULL, NULL);
+                len += inet_attribute(request + len, 2, two, n);
+                inet_ask(d, "bpf closed second", 20, dump, request, len);
+                n = inet_attribute(two, 1, &closed, 4);
+                n += inet_attribute(two + n, 1, &closed, 2);
+                len = inet_request(request, AF_INET, 17, 0, all, 0, 0, NULL, NULL);
+                len += inet_attribute(request + len, 2, two, n);
+                inet_ask(d, "bpf short", 20, dump, request, len);
             }
             /* A second dump while one runs is EBUSY. */
             len = inet_request(request, AF_INET, 6, 0, all, 0, 0, NULL, NULL);
@@ -52618,6 +52744,64 @@ int main(int argc, char **argv) {
         OOB_READ("late-rest", 0, 8);
         close(sv[0]);
         close(sv[1]);
+        /* Once a blocking send's data has gone, its out-of-band byte waits
+           for room in the full send buffer, as queue_oob allocates it: a
+           reader that drains the stream lets it go, SO_SNDTIMEO ends the
+           wait with the data's count, and so does a byte that faults once
+           the reader made room. */
+        puts("full buffer");
+        socketpair(AF_UNIX, SOCK_STREAM, 0, sv);
+        int fill = 0;
+        while (send(sv[0], "f", 1, MSG_DONTWAIT) == 1) fill++;
+        close(sv[0]);
+        close(sv[1]);
+        char *pages = mmap(NULL, 8192, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        mprotect(pages + 4096, 4096, PROT_NONE);
+        pages[4095] = 'a';
+        static const char *const full_names[] = {"drained", "timeout", "fault"};
+        for (int scene = 0; scene < 3; scene++) {
+            socketpair(AF_UNIX, SOCK_STREAM, 0, sv);
+            for (int i = 0; i + 1 < fill; i++) send(sv[0], "f", 1, MSG_DONTWAIT);
+            /* Every wait has a limit: the timeout scene's is its point,
+               the others' only keeps a reader that never drains from
+               hanging the send. */
+            struct timeval timeout = scene == 1 ? (struct timeval){0, 300000} : (struct timeval){2, 0};
+            setsockopt(sv[0], SOL_SOCKET, SO_SNDTIMEO, &timeout, sizeof timeout);
+            fflush(stdout);
+            pid_t reader = -1;
+            if (scene != 1) {
+                reader = fork();
+                if (reader == 0) {
+                    /* The data alone: the prefill and the send's, for at
+                       most 2 seconds, so that data that never comes ends
+                       the scene (exit 1) and does not hang it. */
+                    static char sink[65536];
+                    struct timeval limit = {2, 0};
+                    setsockopt(sv[1], SOL_SOCKET, SO_RCVTIMEO, &limit, sizeof limit);
+                    usleep(50000);
+                    for (int got = 0, r; got < fill; got += r) {
+                        r = (int)recv(sv[1], sink, (size_t)(fill - got), 0);
+                        if (r <= 0) _exit(1);
+                    }
+                    _exit(0);
+                }
+            }
+            struct timespec t0, t1;
+            clock_gettime(CLOCK_MONOTONIC, &t0);
+            errno = 0;
+            n = send(sv[0], scene == 2 ? pages + 4095 : "ab", 2, MSG_OOB);
+            int e = n < 0 ? errno : 0;
+            clock_gettime(CLOCK_MONOTONIC, &t1);
+            long ms = (t1.tv_sec - t0.tv_sec) * 1000 + (t1.tv_nsec - t0.tv_nsec) / 1000000;
+            int read_status = 0;
+            if (reader > 0) waitpid(reader, &read_status, 0);
+            printf("  %s: send=%ld errno=%d waited=%d reader=%d\n", full_names[scene], n, e, ms >= 40,
+                   reader > 0 && WIFEXITED(read_status) ? WEXITSTATUS(read_status) : -1);
+            OOB_READ("oob", MSG_OOB | MSG_DONTWAIT, 8);
+            close(sv[0]);
+            close(sv[1]);
+        }
+        munmap(pages, 8192);
 #undef OOB_FRESH
 #undef OOB_READ
 #undef OOB_MARK
@@ -56852,12 +57036,13 @@ int main(int argc, char **argv) {
             bound |= bind(listener, (void *)&any4, sizeof any4) | listen(listener, 4);
             printf("made: pairs=%d netlink=%d tcp6=%d bound=%d\n", pairs, netlink >= 0, unbound6 >= 0, bound);
             protocols_show("made");
-            /* Both ends: an AF_UNIX socket stays in use on Linux until the
-               other end of its pair lets go of it too. The seqpacket pair
-               stays open, so that UNIX counts some. */
+            /* One end, then the other: an AF_UNIX socket stays in use on
+               Linux until the other end of its pair lets go of it too. The
+               seqpacket pair stays open, so that UNIX counts some. */
             close(streams[0]);
-            close(streams[1]);
             close(datagrams[0]);
+            protocols_show("half");
+            close(streams[1]);
             close(datagrams[1]);
             close(netlink);
             close(udp6);
@@ -57141,6 +57326,12 @@ int main(int argc, char **argv) {
             close(udp6);
             close(listener6);
             sockstat_show("closed", 1, &tcp_inuse, &tw);
+            /* One end of the pair: Linux frees it, and so stops counting
+               it, only once the other end lets go too. */
+            close(pair[0]);
+            sockstat_show("half", 1, &tcp_inuse, &tw);
+            close(pair[1]);
+            sockstat_show("both", 1, &tcp_inuse, &tw);
             fflush(stdout);
             _exit(0);
         }
@@ -57581,6 +57772,11 @@ int main(int argc, char **argv) {
     if (!strcmp(mode, "old-forms")) return old_forms_case();
     if (!strcmp(mode, "futex2")) return futex2_case();
     if (!strcmp(mode, "futex-requeue")) return futex_requeue_case();
+    if (!strcmp(mode, "futex-hash")) return futex_hash_case(self);
+    if (!strcmp(mode, "futex-hash-exec")) {
+        printf("after exec=%ld\n", fh_prctl(2, 0, 0));
+        return 0;
+    }
     if (!strcmp(mode, "futex-wait-priority")) return futex_wait_priority_case();
     if (!strcmp(mode, "futex-wake-op")) return futex_wake_op_case();
     if (!strcmp(mode, "kcmp")) return kcmp_case();

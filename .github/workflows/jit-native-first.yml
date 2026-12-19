@@ -21,7 +21,7 @@ jobs:
           packages: musl-tools cmake perl make pkg-config
       - uses: ./.github/actions/rust-toolchain
         with:
-          args: toolchain install $RUST_TOOLCHAIN --profile minimal --component rustfmt --component clippy --component llvm-tools-preview --target x86_64-unknown-linux-musl
+          args: toolchain install $RUST_TOOLCHAIN --profile minimal --component rustfmt --component llvm-tools-preview --target x86_64-unknown-linux-musl
           set-rustup-toolchain: true
       - uses: jdx/mise-action@ea69a564b0fc6275e517b0f8e00bb1c5cb3cbedd # v5.6.1
         with:

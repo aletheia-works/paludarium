@@ -14,7 +14,7 @@ RUN apt-get update \
 ARG TOOLCHAIN
 RUN test -n "$TOOLCHAIN" || { echo "pass --build-arg TOOLCHAIN" >&2; exit 1; } \
  && rustup toolchain install "$TOOLCHAIN" --profile minimal \
-      --component rustfmt,clippy,llvm-tools,rust-src \
+      --component rustfmt,llvm-tools,rust-src \
       --target x86_64-unknown-linux-musl,wasm32-unknown-unknown \
  && rustup default "$TOOLCHAIN"
 

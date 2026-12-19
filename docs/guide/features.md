@@ -707,6 +707,20 @@ kernel.
   writes the thread's node there. A signal interrupts the waits with
   `ERESTARTSYS`, so they run again after a stop or an `SA_RESTART` handler.
 
+- `prctl(PR_FUTEX_HASH)` reads and sets the size of the address space's own
+  futex hash, as Linux master's. It has none (`PR_FUTEX_HASH_GET_SLOTS` gives
+  0) until a thread, or another task made with `CLONE_VM`, is made. Each
+  such task then grows it to four buckets for each thread the making
+  process has, counting no more threads than there are CPUs, rounded up
+  to a power of two and at least 16; it never shrinks.
+  `PR_FUTEX_HASH_SET_SLOTS` takes its size as an `unsigned int`, a power of
+  two from 2 (`EINVAL` for another, or for a fourth argument), and tasks
+  made later leave that size as it is. A size of 0 gives up the address
+  space's own hash for the machine's for good: `PR_FUTEX_HASH_GET_SLOTS`
+  then gives 0, and a later size is `EBUSY`. Tasks that share the address
+  space share the hash. A fork or `execve` starts a new address space
+  without one.
+
 - `set_robust_list` and `get_robust_list` keep each thread's list of robust
   futexes, which glibc's and musl's robust mutexes need. When a thread ends or
   calls `execve`, the list is walked as Linux's `exit_robust_list` walks it:
@@ -1142,13 +1156,15 @@ kernel.
   parts before the one the fault is in and gives their bytes, or `EFAULT`
   for none (a peer that closed or shut its reading down is `EPIPE` before
   any copy); with `MSG_OOB`, a fault on the last byte alone, copied once
-  the data has gone, gives the data's bytes; a datagram or packet message that
+  the data has gone and the byte has room in the send buffer, gives the
+  data's bytes; a datagram or packet message that
   faults is `EFAULT` and does not go. Each part,
   and an out-of-band byte, takes of the sender's send buffer what x86-64
   Linux 7.0 counts as its `truesize` (a head of up to 3776 bytes, the rest
   in whole pages) until it is read whole, as a datagram does: parts go
   while the buffer has room, so a nonblocking send may send only some of
-  them, and a full sender waits, is writable to `poll` and gives
+  them, and a full sender waits, for an out-of-band byte after its data
+  too (a wait that ends gives the data's bytes), is writable to `poll` and gives
   `SIOCOUTQ` as a datagram socket does. The peer's unread bytes bound
   nothing.
 
@@ -1772,7 +1788,7 @@ kernel.
   `zap_install_uffd_wp_if_needed` does; that of private anonymous memory
   drops the markers. A fill or `UFFDIO_CONTINUE` takes a marker's place,
   protected only by its own mode, and a `UFFDIO_ZEROPAGE` of private
-  anonymous memory or a `UFFDIO_POISON` is `EEXIST` there. `mprotect` keeps the protection,
+  memory (a shmem file's too) or a `UFFDIO_POISON` is `EEXIST` there. `mprotect` keeps the protection,
   and refuses a write it does not permit with SIGSEGV as before; a
   `fork`ed child and a move by `mremap` (without their events' features),
   `UFFDIO_UNREGISTER` and closing the file take it away. A registration
@@ -1840,8 +1856,10 @@ kernel.
   `MADV_POPULATE_READ` `EHWPOISON`; `/proc/<pid>/pagemap` shows it as a
   swap entry. A `UFFDIO_COPY` fills a poisoned page
   in its place, as Linux's `mfill_atomic_install_pte` takes the marker, as
-  does a `UFFDIO_ZEROPAGE` of shmem, and one of private anonymous memory
-  is `EEXIST` there. The poison stays through `mprotect`
+  does a `UFFDIO_ZEROPAGE` of a shared mapping of shmem, and one of
+  private memory is `EEXIST` there. In private memory, of a shmem file
+  too, `UFFDIO_ZEROPAGE` maps the zero page, as Linux's
+  `mfill_atomic_pte_zeropage` does for every VMA that is not shared. The poison stays through `mprotect`
   and `UFFDIO_UNREGISTER`, moves with `mremap`, goes to a `fork`ed child of
   private memory but not of shared, and goes with `MADV_DONTNEED`,
   `MADV_FREE`, `MADV_GUARD_INSTALL` (whose guard takes its place) and
@@ -7050,7 +7068,8 @@ kernel.
     bound. Owners show as the opener's user namespace has them.
   - `sockstat` (`sockstat_seq_show`) and `sockstat6` (`sockstat6_seq_show`),
     as Linux master prints them: the namespace's sockets of every family, each
-    counted in the namespace it was made in (`sock_inuse_get`); its TCP and
+    counted in the namespace it was made in (`sock_inuse_get`), a closed
+    AF_UNIX one while a socket still holds it as its peer; its TCP and
     UDP sockets in their tables (`sock_prot_inuse_get`), a TCP one while it
     listens or connects until it closes or is held in `TIME_WAIT`, a UDP one
     while it has a port; and its connections held in `TIME_WAIT` (`tw`), of
@@ -7061,8 +7080,10 @@ kernel.
     UNIX-STREAM, NETLINK and MCTP) with their methods, and how many of the
     namespace's sockets of each are in use (`sock_prot_inuse_get`): of TCP
     and UDP those in their tables, as `sockstat` counts them; of AF_UNIX
-    every one (but a closed end of a pair, see the limitations), a stream
-    one under UNIX-STREAM and the others under UNIX; of netlink every one a
+    every one, and a closed one while a socket still holds it as its peer
+    (the end of a connection or pair whose other end is open, a datagram
+    socket one is connected to), a stream one under UNIX-STREAM and the
+    others under UNIX; of netlink every one a
     process made; of MCTP none, as Linux does not count them. What it
     leaves out is in the [limitations](./limitations).
   - `snmp` and `snmp6` (`snmp_seq_show`, `snmp6_seq_show`), as Linux master
@@ -9300,7 +9321,8 @@ kernel.
   `PR_SET_CHILD_SUBREAPER` (not inherited on `fork`, kept on
   `execve`), `PR_SET_TIMERSLACK` and `PR_GET_TIMERSLACK` (per thread; see
   `/proc/<pid>/timerslack_ns`), `PR_TIMER_CREATE_RESTORE_IDS` (per
-  process; see `timer_create`), `PR_SET_NO_NEW_PRIVS` (per thread: a
+  process; see `timer_create`), `PR_FUTEX_HASH` (per address space; see
+  the futexes above), `PR_SET_NO_NEW_PRIVS` (per thread: a
   thread or process the thread makes starts with it, `execve` keeps it, and
   a seccomp `SECCOMP_FILTER_FLAG_TSYNC` or a Landlock
   `LANDLOCK_RESTRICT_SELF_TSYNC` of a thread that has it gives it to every

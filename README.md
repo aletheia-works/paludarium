@@ -57,7 +57,7 @@ Within mise, `target/release` is on `PATH`.
 | `mise run coverage` | The core and workspace line-coverage gates of CI; each fails under 80 % (x86-64 Linux) |
 | `mise run fuzz <target> [--seconds N]` | One target in `fuzz/fuzz_targets/` with the nightly's settings (x86-64 Linux) |
 | `mise run deny` | `cargo deny --locked check` for the workspace, the fuzz crate in `fuzz/` and the Rust events guest in `tests/guests/events/rust`, offline against one fetch of the advisory database (`scripts/deny.sh`) |
-| `mise run lint:all` | `rust:check` (rustfmt, and clippy of the pinned nightly and of the stable Rust of `rust-version`), `shell:check` (ShellCheck), `actions:check` (actionlint), `python:check` (Ruff), `toml:check` (Tombi) and `markdown:check` (rumdl) |
+| `mise run lint:all` | `rust:check` (rustfmt, and clippy of the stable Rust of `rust-version`), `shell:check` (ShellCheck), `actions:check` (actionlint), `python:check` (Ruff), `toml:check` (Tombi) and `markdown:check` (rumdl) |
 | `mise run ci` | `lint:all`, `build`, `test` and `deny` |
 
 Each `<lang>:check` has a `<lang>:check:fix`, and CI runs `lint:all` on every
@@ -111,7 +111,7 @@ or run a task.
 ## CI
 
 - `ci.yml` (every pull request): unit tests on three OSes, rustfmt, clippy
-  (`-D warnings`, also with the stable Rust that `rust-version` names for the
+  (`-D warnings`, with the stable Rust that `rust-version` names, for the
   Linux, macOS and Windows targets), the wasm32 build, cargo-deny, differential tests, 80 %
   coverage, probe, aube, ripgrep and coreutils differential tests, the WebAssembly acceptance
   tests, polyglot lint, the documentation build and the release package

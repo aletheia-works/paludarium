@@ -955,6 +955,41 @@ fn uffdio_zeropage_past_a_file_s_end_is_enomem_in_a_shared_mapping() {
     }
 }
 
+/// A `UFFDIO_ZEROPAGE` in a private mapping of a shmem file maps the zero
+/// page, as in private anonymous memory: `pagemap` shows the same entry,
+/// `smaps` no resident page, and a poison there is `EEXIST`.
+#[test]
+fn uffdio_zeropage_maps_the_zero_page_in_a_private_shmem_mapping() {
+    let mut f = fixture();
+    let fd = f.ready(0, FEATURE_POISON);
+    f.mem.write(GuestAddr(DATA), b"uffd\0").unwrap();
+    let file = f.ret(319, &[DATA, 0]);
+    assert_eq!(f.ret(77, &[file, 2 * PAGE]), 0);
+    let poisoned = f.ret(9, &[0, PAGE, 3, 2, file, PAGE]);
+    assert_eq!(f.register(fd, poisoned, PAGE), 0);
+    assert_eq!(f.ioctl(fd, POISON, &[poisoned, PAGE, 0, 0]).0, 0);
+    assert_eq!(
+        f.ioctl(fd, ZEROPAGE, &[poisoned, PAGE, 0, 0]).1[3],
+        errno(Errno::EEXIST)
+    );
+    let shmem = f.ret(9, &[0, PAGE, 3, 2, file, 0]);
+    let anonymous = f.ret(9, &[0, PAGE, 3, 0x22, u64::MAX, 0]);
+    for at in [shmem, anonymous] {
+        assert!((at as i64) > 0, "{at:#x}");
+        assert_eq!(f.register(fd, at, PAGE), 0);
+        assert_eq!(f.ioctl(fd, ZEROPAGE, &[at, PAGE, 0, 0]).0, 0);
+    }
+    let view = f.mem.view();
+    assert_eq!(view.pagemap(shmem, 1), view.pagemap(anonymous, 1));
+    assert_eq!(view.usage(shmem, shmem + PAGE).unwrap().resident, 0);
+    // A write then makes a page of its own, of zeros.
+    drop(view);
+    f.mem.write(GuestAddr(shmem + 1), b"z").unwrap();
+    let mut bytes = [1; 2];
+    f.mem.read(GuestAddr(shmem), &mut bytes).unwrap();
+    assert_eq!(bytes, *b"\0z");
+}
+
 #[test]
 fn a_guard_install_stops_at_a_shmem_marker_its_zap_keeps() {
     let mut f = fixture();

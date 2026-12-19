@@ -9175,6 +9175,13 @@ fn send_with(
         },
     )
 }
+/// Puts `rest`, the bytes of a further turn of a `MSG_WAITALL` receive,
+/// after the `count` bytes the turns before took: `buf` is first made that
+/// long, as `MSG_TRUNC` counts bytes it does not copy.
+pub(crate) fn join_rest(buf: &mut Vec<u8>, count: usize, rest: &[u8]) {
+    buf.resize(count, 0);
+    buf.extend_from_slice(rest);
+}
 #[cfg(test)]
 thread_local! {
     /// How long the last [`Target::Grow`] buffer grew.
@@ -9340,8 +9347,11 @@ fn receive(
         match more {
             Ok(more) if more.count > 0 => {
                 if let Target::Grow(buf, _) = buf {
-                    buf.truncate(received.count);
-                    buf.extend_from_slice(&more_bytes[..more.count]);
+                    join_rest(
+                        buf,
+                        received.count,
+                        &more_bytes[..more.count.min(more_bytes.len())],
+                    );
                 }
                 received.count += more.count;
                 received.at_mark = more.at_mark;

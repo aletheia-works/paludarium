@@ -27536,6 +27536,18 @@ fn a_netlink_receive_takes_memory_for_its_message_not_its_buffer() {
     assert_eq!(crate::inet::GROWN.get() as u64, got);
 }
 
+/// A further turn of a `MSG_WAITALL` receive puts its bytes after all the
+/// turns before counted, also when `MSG_TRUNC` counted more than it copied.
+#[test]
+fn a_waitall_receive_puts_a_further_turn_after_the_count() {
+    let mut buf = vec![1, 1, 1];
+    crate::inet::join_rest(&mut buf, 5, &[9, 9]);
+    assert_eq!(buf, [1, 1, 1, 0, 0, 9, 9]);
+    let mut buf = vec![1, 1, 1, 1];
+    crate::inet::join_rest(&mut buf, 2, &[9]);
+    assert_eq!(buf, [1, 1, 9]);
+}
+
 mod transmit_stamps {
     use super::*;
     const SO_TIMESTAMPING: u64 = 37;

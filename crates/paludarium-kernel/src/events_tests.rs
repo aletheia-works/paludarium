@@ -8094,3 +8094,26 @@ fn an_epoll_lists_unix_listeners_in_the_order_connections_first_came() {
     let second = f.mem.read_u64(GuestAddr(DATA + 80)).unwrap();
     assert_eq!((f.data(), second), (2, 1));
 }
+/// An epoll lists a signal file at the signal that woke it, as Linux's
+/// `signalfd_notify` wakes its waiters as the signal is sent, so before an
+/// eventfd written after it, not by descriptor.
+#[test]
+fn an_epoll_lists_a_signal_file_at_the_signal_that_woke_it() {
+    const IN: u32 = 1;
+    const SIGUSR1: u64 = 10;
+    let mut f = Fixture::new();
+    let a = f.event(0);
+    let set = 1u64 << (SIGUSR1 - 1);
+    f.mem.write_u64(GuestAddr(DATA + 128), set).unwrap();
+    assert_eq!(f.ret(14, [0, DATA + 128, 0, 8, 0, 0]), 0); // SIG_BLOCK
+    let s = f.ret(289, [-1i64 as u64, DATA + 128, 8, 0, 0, 0]);
+    let e = f.epoll();
+    assert_eq!(f.add(e, a, IN, 1), 0);
+    assert_eq!(f.add(e, s, IN, 2), 0);
+    let pid = f.ret(39, [0; 6]);
+    assert_eq!(f.ret(62, [pid, SIGUSR1, 0, 0, 0, 0]), 0);
+    assert_eq!(f.put(a, 1), 8);
+    assert_eq!(f.poll(e, 0), 2);
+    let second = f.mem.read_u64(GuestAddr(DATA + 80)).unwrap();
+    assert_eq!((f.data(), second), (2, 1));
+}

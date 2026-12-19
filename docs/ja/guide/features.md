@@ -673,7 +673,8 @@ master の動作を確かめており、本物のカーネルとは比べてい�
   リストから外れ、レベルトリガーで知らせたものは最後に戻り、取らなかったものは前に残ります
   （`ep_send_events`）。epoll 自身のポーリングも、準備できたものが見つかるまでこの順に見て、
   準備できていないものをリストから外します（`__ep_eventpoll_poll`）。eventfd、パイプ、`AF_UNIX`
-  ソケット（listen 中のものは接続が来たとき）、`/proc/sys/kernel` の `hostname`・`domainname` は、前にポーリングされてから最初に起こしたときの
+  ソケット（listen 中のものは接続が来たとき）、signalfd（Linux の `signalfd_notify` と同じく、追加したスレッドのシグナル処理を共有する
+  プロセスへのシグナルごとに起きます）、`/proc/sys/kernel` の `hostname`・`domainname` は、前にポーリングされてから最初に起こしたときの
   場所に入り、そのあと起こしても動きません。ほかの
   ファイルは、起こしたことを epoll が見つけたときに入ります（[制限](./limitations)）。
 

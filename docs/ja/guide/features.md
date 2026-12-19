@@ -100,7 +100,7 @@ master の動作を確かめており、本物のカーネルとは比べてい�
 | 資格情報 | `getuid`、`geteuid`、`getgid`、`getegid`、`getresuid`／`getresgid`、`setuid`／`setgid`、`setreuid`／`setregid`、`setresuid`／`setresgid`、`setfsuid`／`setfsgid`、`getgroups`／`setgroups`、`capget`／`capset` |
 | シグナル | `rt_sigaction`、`rt_sigprocmask`、`rt_sigreturn`、`sigaltstack`、`kill`、`tkill`、`tgkill`、`getitimer`／`setitimer`、`alarm`、`rt_sigtimedwait`、`rt_sigqueueinfo`、`rt_tgsigqueueinfo`、`rt_sigpending`、`rt_sigsuspend`、`pause`、`restart_syscall` |
 | 時刻 | `clock_gettime`、`clock_getres`、`gettimeofday`、`time`、`nanosleep`、`clock_nanosleep`、`timer_create`／`timer_settime`／`timer_gettime`／`timer_getoverrun`／`timer_delete`、`adjtimex`、`clock_adjtime`、`settimeofday`、`clock_settime` |
-| ファイル | `open`／`openat`／`openat2`／`creat`、`read`、`write`、`readv`／`writev`、`pread64`／`pwrite64`、`preadv`／`pwritev`、`preadv2`／`pwritev2`、`copy_file_range`、`sendfile`、`splice`、`tee`、`vmsplice`、`setxattr`／`lsetxattr`／`fsetxattr`、`getxattr`／`lgetxattr`／`fgetxattr`、`listxattr`／`llistxattr`／`flistxattr`、`removexattr`／`lremovexattr`／`fremovexattr`、`setxattrat`、`getxattrat`、`listxattrat`、`removexattrat`、`file_getattr`、`file_setattr`、`close`、`close_range`、`lseek`、`stat`／`fstat`／`lstat`／`newfstatat`、`statx`、`name_to_handle_at`、`open_by_handle_at`、`getdents`／`getdents64`、`mkdir`／`mkdirat`、`mknod`／`mknodat`、`rmdir`、`unlink`／`unlinkat`、`rename`／`renameat`／`renameat2`、`link`／`linkat`、`symlink`／`symlinkat`、`readlink`／`readlinkat`、`truncate`／`ftruncate`、`fallocate`、`memfd_create`、`memfd_secret`、`flock`、`fcntl`、`dup`／`dup2`／`dup3`、`pipe`／`pipe2`、`chdir`／`fchdir`、`getcwd`、`chroot`、`mount`、`umount2`、`pivot_root`、`open_tree`、`move_mount`、`fsopen`、`fsconfig`、`fsmount`、`fspick`、`mount_setattr`、`open_tree_attr`、`statmount`、`listmount`、`listns`、`umask`、`chmod`／`fchmod`／`fchmodat`／`fchmodat2`、`chown`／`fchown`／`lchown`／`fchownat`、`utimensat`、`utime`／`utimes`／`futimesat`、`fsync`／`fdatasync`、`sync_file_range`、`sync`、`syncfs`、`fadvise64`、`readahead`、`access`／`faccessat`／`faccessat2`、`statfs`／`fstatfs`、`ustat` |
+| ファイル | `open`／`openat`／`openat2`／`creat`、`read`、`write`、`readv`／`writev`、`pread64`／`pwrite64`、`preadv`／`pwritev`、`preadv2`／`pwritev2`、`copy_file_range`、`sendfile`、`splice`、`tee`、`vmsplice`、`setxattr`／`lsetxattr`／`fsetxattr`、`getxattr`／`lgetxattr`／`fgetxattr`、`listxattr`／`llistxattr`／`flistxattr`、`removexattr`／`lremovexattr`／`fremovexattr`、`setxattrat`、`getxattrat`、`listxattrat`、`removexattrat`、`file_getattr`、`file_setattr`、`close`、`close_range`、`lseek`、`stat`／`fstat`／`lstat`／`newfstatat`、`statx`、`name_to_handle_at`、`open_by_handle_at`、`getdents`／`getdents64`、`mkdir`／`mkdirat`、`mknod`／`mknodat`、`rmdir`、`unlink`／`unlinkat`、`rename`／`renameat`／`renameat2`、`link`／`linkat`、`symlink`／`symlinkat`、`readlink`／`readlinkat`、`truncate`／`ftruncate`、`fallocate`、`memfd_create`、`memfd_secret`、`flock`、`fcntl`、`dup`／`dup2`／`dup3`、`pipe`／`pipe2`、`chdir`／`fchdir`、`getcwd`、`chroot`／`fchroot`、`mount`、`umount2`、`pivot_root`、`open_tree`、`move_mount`、`fsopen`、`fsconfig`、`fsmount`、`fspick`、`mount_setattr`、`open_tree_attr`、`statmount`、`listmount`、`listns`、`umask`、`chmod`／`fchmod`／`fchmodat`／`fchmodat2`、`chown`／`fchown`／`lchown`／`fchownat`、`utimensat`、`utime`／`utimes`／`futimesat`、`fsync`／`fdatasync`、`sync_file_range`、`sync`、`syncfs`、`fadvise64`、`readahead`、`access`／`faccessat`／`faccessat2`、`statfs`／`fstatfs`、`ustat` |
 | Landlock | `landlock_create_ruleset`、`landlock_add_rule`、`landlock_restrict_self` |
 | セキュリティモジュール | `lsm_list_modules`、`lsm_get_self_attr`、`lsm_set_self_attr` |
 | プローブ | `uprobe`、`uretprobe` |
@@ -2975,6 +2975,14 @@ master の動作を確かめており、本物のカーネルとは比べてい�
   です。`fd` や `task` ではパスを返します。
   生成される `/proc` と `/dev` がほかのルートの下にあるのは、それをバインドマウントした場所か、
   proc ファイルシステムをマウントした場所だけです。
+
+- Linux master で新しく入った `fchroot`（20370a5f5d9b）は、`chroot` がパスのディレクトリを
+  ルートにするのと同じく、記述子が持つディレクトリをルートにします。`O_PATH` の記述子でも
+  かまいません。その前に Linux と同じ順に確かめます。フラグは 0（`EINVAL`）、次に記述子
+  （`EBADF`）、ディレクトリであること（`ENOTDIR`）、その検索の許可（`EACCES`）、呼び出し元の
+  ユーザー名前空間での `CAP_SYS_CHROOT`（`EPERM`）です。ルートはディレクトリそのもので、
+  開いたあとに名前が変わっていてもそのディレクトリです。`open_tree` の `OPEN_TREE_CLONE` で
+  切り離した木の記述子なら、その木のルートです。作業ディレクトリは元の場所のままです。
 
 - `mount` は、呼び出し元のマウント名前空間のディレクトリに新しい tmpfs をマウントします。
   その前に Linux と同じ順に確かめます。型・ソース・オプションを写し（`EFAULT`。4096 バイト
@@ -5886,7 +5894,12 @@ master の動作を確かめており、本物のカーネルとは比べてい�
     （`AttemptFails`）、こちら側が終える前に断たれたもの（`EstabResets`）、今開いているもの（`CurrEstab`、
     `ESTABLISHED` か `CLOSE_WAIT`）、フィルターの前に数える届いたパケット（`InSegs`）、送ったセグメント
     （`OutSegs`）と送り直したもの（`RetransSegs`）、送ったリセット（`OutRsts`）、開いた接続に届いた SYN
-    （`InErrs`）です。`Ip` には名前空間の `forwarding` と `ip_default_ttl` があります。足りないものは [制限](./limitations) にあります。
+    （`InErrs`）です。`Ip` には名前空間の `forwarding` と `ip_default_ttl` があり、IP のものでは、出ていくときに
+    経路が見つからなかったパケット（`OutNoRoutes`、`snmp6` では `Ip6OutNoRoutes`）を数えます。経路を探して
+    見つからなかった（`ENETUNREACH`）TCP と UDP の `connect` と UDP の送信、そして出ていくときに経路が見つからなかった
+    TCP のセグメントの各回です。IPv4 では経路のエラーが何でも数え、IPv6 では経路が見つからなかったときだけ数えます。
+    IPv6 では送り直しでも数えますが、IPv4 の送り直しは数えません（`inet_sk_rebuild_header`）。足りないものは
+    [制限](./limitations) にあります。
   - `netstat`（`netstat_seq_show`）は、`TcpExt`、`IpExt`、`MPTcpExt` の行を、Linux master の
     項目とその順で示します。`MPTcpExt` には Linux 7.0 より 10 個多い項目があります。値は名前空間の
     カウンターですが、ここで数えるのは、まだ TCP のウィンドウのプローブ（`TCPWinProbe`）だけです
@@ -7043,8 +7056,9 @@ master の動作を確かめており、本物のカーネルとは比べてい�
   コンテキストだけです（"dereference of modified ctx ptr R%d off=%d disallowed"、`EACCES`）。
   検証器が値を知らないスカラーでも、値へのポインタと同じ検査のもとで動かせますが、そのあとは
   読み書きにもヘルパーにも使えません（"variable ctx access var_off=%s disallowed"、`EACCES`）。
-  7.0 は固定のオフセットを変わるオフセットより先に確かめ、master は変わるオフセットを先に
-  確かめるため、行が違うことがあります。検証器は 7.0 の行を出します。
+  二つのオフセットは、master と同じく一つにまとめて確かめます。検証器がわからないものを先に、
+  次に 0 より小さいものと大きいものを断ります。Linux 7.0 は固定のオフセットを先に確かめるので、
+  行が違うことがあります（制限事項を参照）。
   ある経路でコンテキストを通して読み書きする命令は、別の経路でほかのポインタを通しては
   使えません（"same insn cannot be used with different pointers"、`EINVAL`）。マップの
   ヘルパーのほかに呼べるのは次のものです。`bpf_skb_load_bytes` と

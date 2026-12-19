@@ -4793,6 +4793,12 @@ impl Addresses {
             .find(|a| a.index == index && a.scope() == SCOPE_LINK && !a.tentative())
             .map(|a| a.address)
     }
+    /// Whether any device has an IPv6 address to send from, one not
+    /// tentative, as `ipv6_dev_get_saddr` looks through them all where a
+    /// route has no device.
+    pub(crate) fn sources6(&self) -> bool {
+        self.v6.iter().any(|a| !a.tentative())
+    }
     /// The address `ipv6_dev_get_saddr` picks for a packet to `ip` out
     /// through the device `oif`: of the addresses not tentative on that
     /// device for a multicast or link-local `ip`, else on every device in

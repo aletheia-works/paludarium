@@ -23538,6 +23538,155 @@ fn chroot_keeps_paths_to_the_new_root() {
     let p = s(&mut f, 0, b"/none");
     assert_eq!(f.ret(161, &[p]), errno(Errno::ENOENT));
 }
+/// Linux master's `fchroot` makes a descriptor's directory the root, as
+/// `chroot` does a path's: the flags are checked first (`EINVAL`), then the
+/// descriptor (`EBADF`, `FD_FAILFS_ROOT` too here), an `O_PATH` one too,
+/// then a directory (`ENOTDIR`), then search permission (`EACCES`), then
+/// `CAP_SYS_CHROOT` (`EPERM`). The directory is the one the descriptor
+/// holds, renamed since, and the working directory stays where it is.
+#[test]
+fn fchroot_makes_a_descriptors_directory_the_root() {
+    const FCHROOT: u64 = 472;
+    const O_PATH_DIRECTORY: u64 = 0o10000000 | 0o200000;
+    let mut f = fixture();
+    let s = |f: &mut Fixture, at: u64, text: &[u8]| -> u64 {
+        let mut bytes = text.to_vec();
+        bytes.push(0);
+        f.mem.write(GuestAddr(DATA + at), &bytes).unwrap();
+        DATA + at
+    };
+    let cwd = |f: &mut Fixture| -> Vec<u8> {
+        let n = f.ret(79, &[DATA + 0x1000, 256]);
+        let mut out = vec![0; n as usize];
+        f.mem.read(GuestAddr(DATA + 0x1000), &mut out).unwrap();
+        out.pop();
+        out
+    };
+    let read = |f: &mut Fixture, path: &[u8]| -> Vec<u8> {
+        let p = s(f, 0, path);
+        let fd = f.ret(2, &[p, 0, 0]);
+        if (fd as i64) < 0 {
+            return format!("errno {}", -(fd as i64)).into_bytes();
+        }
+        let n = f.ret(0, &[fd, DATA + 0x200, 16]);
+        let mut out = vec![0; n as usize];
+        f.mem.read(GuestAddr(DATA + 0x200), &mut out).unwrap();
+        f.ret(3, &[fd]);
+        out
+    };
+    for dir in [&b"/jail"[..], b"/jail/d"] {
+        let p = s(&mut f, 0, dir);
+        assert_eq!(f.ret(83, &[p, 0o755]), 0);
+    }
+    let p = s(&mut f, 0, b"/jail/locked");
+    assert_eq!(f.ret(83, &[p, 0o700]), 0);
+    for (path, text) in [(&b"/jail/f"[..], &b"in"[..]), (b"/f", b"out")] {
+        let p = s(&mut f, 0, path);
+        let fd = f.ret(2, &[p, 0o101, 0o644]);
+        let data = s(&mut f, 0x100, text);
+        assert_eq!(f.ret(1, &[fd, data, text.len() as u64]), text.len() as u64);
+        f.ret(3, &[fd]);
+    }
+    let p = s(&mut f, 0, b"/jail");
+    let jail = f.ret(2, &[p, O_PATH_DIRECTORY, 0]);
+    assert!((jail as i64) >= 0);
+    let p = s(&mut f, 0, b"/jail/f");
+    let file = f.ret(2, &[p, 0, 0]);
+    assert!((file as i64) >= 0);
+    // The flags first, then the descriptor, then a directory.
+    assert_eq!(f.ret(FCHROOT, &[99, 1]), errno(Errno::EINVAL));
+    assert_eq!(f.ret(FCHROOT, &[jail, 1]), errno(Errno::EINVAL));
+    assert_eq!(f.ret(FCHROOT, &[99, 0]), errno(Errno::EBADF));
+    assert_eq!(
+        f.ret(FCHROOT, &[(-10004i64) as u64, 0]),
+        errno(Errno::EBADF)
+    );
+    assert_eq!(f.ret(FCHROOT, &[file, 0]), errno(Errno::ENOTDIR));
+    // The directory the descriptor holds, renamed since.
+    let (old, new) = (s(&mut f, 0, b"/jail"), s(&mut f, 0x80, b"/cell"));
+    assert_eq!(f.ret(82, &[old, new]), 0);
+    let p = s(&mut f, 0, b"/cell/d");
+    assert_eq!(f.ret(80, &[p]), 0);
+    assert_eq!(f.ret(FCHROOT, &[jail, 0]), 0);
+    // The working directory stayed: /cell/d is /d from the new root.
+    assert_eq!(cwd(&mut f), b"/d");
+    assert_eq!(read(&mut f, b"/f"), b"in");
+    assert_eq!(read(&mut f, b"/../f"), b"in");
+    assert_eq!(read(&mut f, b"../f"), b"in");
+    // Without CAP_SYS_CHROOT: a file is still ENOTDIR, a directory with
+    // no search permission EACCES, and any other directory EPERM.
+    let p = s(&mut f, 0, b"/locked");
+    let locked = f.ret(2, &[p, O_PATH_DIRECTORY, 0]);
+    assert!((locked as i64) >= 0);
+    let p = s(&mut f, 0, b"/d");
+    let d = f.ret(2, &[p, O_PATH_DIRECTORY, 0]);
+    assert!((d as i64) >= 0);
+    f.thread.state.credentials = f
+        .thread
+        .state
+        .credentials
+        .setresuid(1000, 1000, 1000)
+        .unwrap();
+    assert_eq!(f.ret(FCHROOT, &[file, 0]), errno(Errno::ENOTDIR));
+    assert_eq!(f.ret(FCHROOT, &[locked, 0]), errno(Errno::EACCES));
+    assert_eq!(f.ret(FCHROOT, &[d, 0]), errno(Errno::EPERM));
+    assert_eq!(read(&mut f, b"/f"), b"in");
+}
+/// `fchroot` of a detached tree's descriptor from `open_tree`'s
+/// `OPEN_TREE_CLONE` makes its root the root, as on Linux, from where the
+/// working directory, left outside, is unreachable. A removed directory's
+/// descriptor is `ENOENT` here, where Linux makes the directory the root.
+#[test]
+fn fchroot_enters_a_detached_tree_but_no_removed_directory() {
+    const OPEN_TREE_CLONE_CLOEXEC: u64 = 1 | 0o2000000;
+    let mut f = fixture();
+    let s = |f: &mut Fixture, at: u64, text: &[u8]| -> u64 {
+        let mut bytes = text.to_vec();
+        bytes.push(0);
+        f.mem.write(GuestAddr(DATA + at), &bytes).unwrap();
+        DATA + at
+    };
+    let cwd = |f: &mut Fixture| -> Vec<u8> {
+        let n = f.ret(79, &[DATA + 0x1000, 256]);
+        let mut out = vec![0; n as usize];
+        f.mem.read(GuestAddr(DATA + 0x1000), &mut out).unwrap();
+        out.pop();
+        out
+    };
+    let read = |f: &mut Fixture, path: &[u8]| -> Vec<u8> {
+        let p = s(f, 0, path);
+        let fd = f.ret(2, &[p, 0, 0]);
+        if (fd as i64) < 0 {
+            return format!("errno {}", -(fd as i64)).into_bytes();
+        }
+        let n = f.ret(0, &[fd, DATA + 0x200, 16]);
+        let mut out = vec![0; n as usize];
+        f.mem.read(GuestAddr(DATA + 0x200), &mut out).unwrap();
+        f.ret(3, &[fd]);
+        out
+    };
+    for dir in [&b"/t"[..], b"/t/d", b"/gone"] {
+        let p = s(&mut f, 0, dir);
+        assert_eq!(f.ret(83, &[p, 0o755]), 0);
+    }
+    let p = s(&mut f, 0, b"/t/d/f");
+    let fd = f.ret(2, &[p, 0o101, 0o644]);
+    let data = s(&mut f, 0x100, b"tree");
+    assert_eq!(f.ret(1, &[fd, data, 4]), 4);
+    f.ret(3, &[fd]);
+    let p = s(&mut f, 0, b"/gone");
+    let gone = f.ret(2, &[p, 0o10000000 | 0o200000, 0]);
+    assert_eq!(f.ret(84, &[p]), 0);
+    assert_eq!(f.ret(472, &[gone, 0]), errno(Errno::ENOENT));
+    let p = s(&mut f, 0, b"/t");
+    let tree = f.ret(428, &[(-100i64) as u64, p, OPEN_TREE_CLONE_CLOEXEC]);
+    assert!((tree as i64) >= 0);
+    assert_eq!(f.ret(472, &[tree, 0]), 0);
+    assert_eq!(cwd(&mut f), b"(unreachable)/");
+    assert_eq!(read(&mut f, b"/d/f"), b"tree");
+    assert_eq!(read(&mut f, b"/../d/f"), b"tree");
+    assert_eq!(read(&mut f, b"/t/d/f"), b"errno 2");
+}
 /// `/proc`, `/dev` and the directories in them may be the root, as any
 /// directory may be on Linux: below it are the generated files, found by
 /// their paths from there, `..` stops at it, and `/proc/<pid>/mountinfo`

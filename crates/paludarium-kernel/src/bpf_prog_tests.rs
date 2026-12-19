@@ -15,6 +15,7 @@ use paludarium_mmu::{MappingKind, Prot};
 use paludarium_types::{GuestAddr, PAGE_SIZE};
 
 mod infos;
+mod test_runs;
 
 const DATA: u64 = 0x600000;
 const SIZE: u64 = 0x40000;

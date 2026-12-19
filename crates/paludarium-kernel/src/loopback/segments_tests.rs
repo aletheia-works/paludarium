@@ -432,6 +432,88 @@ fn an_answer_after_the_user_timeout_leaves_2_ms() {
     assert_eq!(f.verdict(0), Some(Verdict::TimedOut(None)));
 }
 
+/// A route lookup that finds no route, and a rejecting route's
+/// (`EHOSTUNREACH`).
+const UNROUTED: Path = Path::Unrouted(101);
+const REJECTED: Path = Path::Unrouted(113);
+fn over(v6: bool) -> Flows {
+    let mut f = flows();
+    if v6 {
+        f.over_ipv6();
+    }
+    f
+}
+
+/// A segment that finds no route as it is sent counts in its network's
+/// `OutNoRoutes`, each time it is tried: over IPv4 whatever the error
+/// (`ip_queue_xmit`), over IPv6 where no route is found
+/// (`ip6_dst_lookup_tail`).
+#[test]
+fn a_send_with_no_route_counts_each_try() {
+    for (v6, path, counted) in [
+        (false, UNROUTED, 1),
+        (false, REJECTED, 1),
+        (true, UNROUTED, 1),
+        (true, REJECTED, 0),
+    ] {
+        let mut f = over(v6);
+        f.set_paths([path, Path::Open], 0);
+        write(&mut f, 0, 100, PLAIN, 0);
+        assert_eq!(f.take_no_routes(), [counted, 0], "{v6} {path:?}");
+        // The probe timer tries it again.
+        let Some((SenderTimer::Probe, at)) = f.counts(0, 0).timer else {
+            panic!("no probe timer");
+        };
+        f.advance(at);
+        assert_eq!(f.take_no_routes(), [counted, 0], "{v6} {path:?} again");
+    }
+}
+
+/// A window probe that finds no route counts as it is sent.
+#[test]
+fn a_window_probe_with_no_route_counts() {
+    let mut f = flows();
+    let (first, _) = shut(&mut f);
+    f.set_paths([UNROUTED, Path::Open], first - 1);
+    f.take_no_routes();
+    f.advance(first);
+    assert_eq!(f.take_no_routes(), [1, 0]);
+}
+
+/// An acknowledgement that finds no route counts as it is sent.
+#[test]
+fn an_acknowledgement_with_no_route_counts() {
+    let mut f = flows();
+    f.set_paths([Path::Open, UNROUTED], 0);
+    write(&mut f, 0, 100, PLAIN, 0);
+    f.advance(MS);
+    assert_eq!(f.take_no_routes(), [0, 1]);
+}
+
+/// A retransmission that finds no route is not sent. Over IPv4 it counts
+/// nothing, as its lookup counts none (`inet_sk_rebuild_header`); over
+/// IPv6 it counts where no route is found (`inet6_sk_rebuild_header`).
+#[test]
+fn a_retransmission_with_no_route_counts_over_ipv6() {
+    for (v6, path, counted) in [
+        (false, UNROUTED, 0),
+        (true, UNROUTED, 1),
+        (true, REJECTED, 0),
+    ] {
+        let mut f = over(v6);
+        // The data is lost, then the route goes.
+        f.set_paths([Path::NoCarrier, Path::Open], 0);
+        write(&mut f, 0, 100, PLAIN, 0);
+        f.set_paths([path, Path::Open], 1);
+        f.take_no_routes();
+        let Some((SenderTimer::Resend, at)) = f.counts(0, 1).timer else {
+            panic!("no retransmission timer");
+        };
+        f.advance(at);
+        assert_eq!(f.take_no_routes(), [counted, 0], "{v6} {path:?}");
+    }
+}
+
 #[test]
 fn a_delayed_acknowledgement_s_time_grows_to_200_ms() {
     let mut f = flows();

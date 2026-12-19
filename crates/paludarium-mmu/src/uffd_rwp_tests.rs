@@ -1,5 +1,5 @@
 //! `userfaultfd`'s read-write protection ([`Userfault::RWP`]), which Linux
-//! 7.0 does not have.
+//! 7.0 does not have, and where write protection ([`Userfault::WP`]) ends.
 use super::*;
 
 const AT: u64 = 0x8_0000;
@@ -535,4 +535,115 @@ fn a_page_the_file_let_go_of_is_as_one_never_protected() {
         file.0.grow_to(len);
         shown(0);
     }
+}
+
+/// The pages of `m` whose entry is still write-protected
+/// ([`Marks::WP`]) where no mapping is registered for it.
+fn write_protected_alone(m: &AddressSpace) -> Vec<u64> {
+    let data = m.data.lock().unwrap();
+    let directory = data.directory.read().unwrap();
+    let mut alone = Vec::new();
+    for (&dir, table) in directory.iter() {
+        for (slot, entry) in table.pages.iter().enumerate() {
+            let page = (dir * ENTRIES_PER_TABLE + slot as u64) * PAGE_SIZE;
+            if entry.as_ref().is_some_and(|p| p.marks.has(Marks::WP)) && !data.wp_registered(page) {
+                alone.push(page);
+            }
+        }
+    }
+    alone
+}
+
+/// Linux master takes `_PAGE_UFFD_WP` off every entry of a range that
+/// stops being registered for write protection: as it is unregistered or
+/// its `userfaultfd` closed (`userfaultfd_clear_ptes`), in a child that
+/// `fork` copies it to without the event (`__copy_present_ptes`), and where
+/// `mremap` moves it without the event (`move_ptes`). So no entry keeps the
+/// mark without the registration, and a write never finds one (Linux 7.0's
+/// `wp_page_reuse` of such an entry has nothing to reuse).
+#[test]
+fn no_entry_keeps_write_protection_without_its_registration() {
+    let protected = || {
+        let m = AddressSpace::new();
+        m.map_shared(
+            Some(GuestAddr(AT)),
+            2 * PAGE_SIZE,
+            Prot::READ_WRITE,
+            MappingKind::Anonymous,
+        )
+        .unwrap();
+        m.write(GuestAddr(at(0)), b"a").unwrap();
+        m.write(GuestAddr(at(1)), b"b").unwrap();
+        let view = m.view();
+        view.userfault_register(AT, at(2), 7, Userfault::WP)
+            .unwrap();
+        view.userfault_write_protect(AT, at(2), true).unwrap();
+        assert!(write(&m, 0).is_err());
+        assert_eq!(write_protected_alone(&m), Vec::<u64>::new());
+        (m, view)
+    };
+
+    let (m, view) = protected();
+    assert_eq!(
+        view.userfault_register(AT, at(2), 7, Userfault::MISSING),
+        Err(EBUSY)
+    );
+    assert_eq!(write_protected_alone(&m), Vec::<u64>::new());
+    assert!(write(&m, 0).is_err());
+    view.userfault_unregister(at(0), at(1), 7).unwrap();
+    assert_eq!(write_protected_alone(&m), Vec::<u64>::new());
+    write(&m, 0).unwrap();
+    assert!(write(&m, 1).is_err());
+
+    let (m, view) = protected();
+    view.userfault_release(7);
+    assert_eq!(write_protected_alone(&m), Vec::<u64>::new());
+    write(&m, 1).unwrap();
+
+    let (m, _view) = protected();
+    let child = m.fork().unwrap();
+    assert_eq!(write_protected_alone(&child), Vec::<u64>::new());
+    write(&child, 0).unwrap();
+
+    let (m, _view) = protected();
+    let moved = m
+        .remap_shared(
+            GuestAddr(at(0)),
+            PAGE_SIZE,
+            PAGE_SIZE,
+            Remap {
+                may_move: true,
+                fixed: true,
+                keep_old: false,
+                new_addr: GuestAddr(at(8)),
+                low: false,
+                overcommit: Overcommit::Always,
+            },
+        )
+        .unwrap();
+    assert_eq!(write_protected_alone(&m), Vec::<u64>::new());
+    m.write(moved, b"w").unwrap();
+
+    // A new mapping over a page, as `MAP_FIXED` makes, and one where an
+    // `munmap` left a hole, start with no entries (`unmap_region`).
+    let (m, _view) = protected();
+    m.map_backed(
+        Placement::Replacing(GuestAddr(at(0))),
+        PAGE_SIZE,
+        Prot::READ_WRITE,
+        MappingKind::Anonymous,
+        Backing::None,
+    )
+    .unwrap();
+    m.unmap_shared(GuestAddr(at(1)), PAGE_SIZE).unwrap();
+    m.map_shared(
+        Some(GuestAddr(at(1))),
+        PAGE_SIZE,
+        Prot::READ_WRITE,
+        MappingKind::Anonymous,
+    )
+    .unwrap();
+    assert_eq!(write_protected_alone(&m), Vec::<u64>::new());
+    write(&m, 0).unwrap();
+    write(&m, 1).unwrap();
 }

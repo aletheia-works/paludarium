@@ -23,7 +23,7 @@ pub const NUMBERS: &[u64] = &[
     187, 188, 189, 190, 191, 192, 193, 194, 195, 196, 197, 198, 199, 217, 221, 235, 257, 258, 259,
     260, 261, 262, 263, 264, 265, 266, 267, 268, 269, 275, 276, 277, 278, 280, 285, 292, 293, 295,
     296, 303, 304, 306, 316, 319, 326, 327, 328, 332, 436, 437, 439, 447, 451, 452, 463, 464, 465,
-    466, 468, 469,
+    466, 468, 469, 472,
 ];
 #[derive(Clone)]
 pub(crate) struct Descriptor {
@@ -8879,31 +8879,43 @@ pub(crate) fn run(c: &mut Context<'_>, n: u64, a: [u64; 6]) -> Result<u64, Errno
             if !c.process.credentials.may_chroot() {
                 return Err(Errno::EPERM);
             }
-            // Any directory may be the root, as on Linux: one the kernel
-            // generates (`/proc/sys`, `/dev/pts`) has no place in the file
-            // system below it, and its files are found by their own paths.
-            // `/proc/self` and `/proc/thread-self` lead to the caller's own
-            // directory, which keeps its task: once that is gone, a walk
-            // from the root is refused ([`walk_gone`]).
-            let root = match resolved(c.files, &p) {
-                Some(root) => root,
-                None => {
-                    let root = own_proc(c, &paludarium_vfs::normalize_path(&p)?);
-                    if !generated(&root) {
-                        return Err(Errno::ENOENT);
-                    }
-                    root
-                }
+            enter_root(c, &p)
+        }
+        472 => {
+            // fchroot(fd, flags), Linux master's `chroot` of a descriptor's
+            // directory: the flags must be 0 (EINVAL), then the descriptor
+            // (EBADF), an `O_PATH` one too, then a directory (ENOTDIR), then
+            // search permission on it (EACCES), then CAP_SYS_CHROOT in the
+            // caller's user namespace (EPERM). The working directory stays
+            // where it is. `FD_FAILFS_ROOT` is no descriptor here (EBADF).
+            if a[1] != 0 {
+                return Err(Errno::EINVAL);
+            }
+            let caches = Arc::clone(&c.files.caches);
+            let _setting = caches.setting_path();
+            let d = c.files.descriptor(a[0])?;
+            let stat = d.file.stat()?;
+            if stat.mode & 0o170000 != 0o040000 {
+                return Err(Errno::ENOTDIR);
+            }
+            if !crate::permissions::unchecked(&c.process.credentials) {
+                crate::permissions::permission(
+                    &c.process.credentials,
+                    &stat,
+                    crate::permissions::MAY_EXEC,
+                )?;
+            }
+            if !c.process.credentials.may_chroot() {
+                return Err(Errno::EPERM);
+            }
+            // The directory itself, as `fchdir` finds it: its links and
+            // renames taken, as the descriptor holds its dentry.
+            let p = match d.shown.clone() {
+                Some(shown) => shown,
+                None if d.path.is_empty() || generated(&d.path) => d.path,
+                None => current_path(c.files, &d, stat.inode).unwrap_or(d.path),
             };
-            let task = held_task(c, &root);
-            // The new root and its cleared mark are seen together, locked
-            // as [`Renaming::apply`] locks them.
-            let mut left = c.files.left.lock().unwrap_or_else(PoisonError::into_inner);
-            c.files.set_root(root)?;
-            left.root = None;
-            drop(left);
-            c.files.set_root_task(task);
-            Ok(0)
+            enter_root(c, &p)
         }
         82 | 264 | 316 => {
             // renameat2's flags, checked as Linux's do_renameat2 checks them
@@ -13728,6 +13740,34 @@ fn generated_stat_of_last(
         return Ok(Some(stat));
     }
     known_stat(c, path, follow)
+}
+/// Makes the directory at `p`, found and checked by `chroot` or `fchroot`,
+/// the root of every task that shares it (`set_fs_root`). Any directory may
+/// be the root, as on Linux: one the kernel generates (`/proc/sys`,
+/// `/dev/pts`) has no place in the file system below it, and its files are
+/// found by their own paths. `/proc/self` and `/proc/thread-self` lead to
+/// the caller's own directory, which keeps its task: once that is gone, a
+/// walk from the root is refused ([`walk_gone`]).
+fn enter_root(c: &mut Context<'_>, p: &[u8]) -> Result<u64, Errno> {
+    let root = match resolved(c.files, p) {
+        Some(root) => root,
+        None => {
+            let root = own_proc(c, &paludarium_vfs::normalize_path(p)?);
+            if !generated(&root) {
+                return Err(Errno::ENOENT);
+            }
+            root
+        }
+    };
+    let task = held_task(c, &root);
+    // The new root and its cleared mark are seen together, locked as
+    // [`Renaming::apply`] locks them.
+    let mut left = c.files.left.lock().unwrap_or_else(PoisonError::into_inner);
+    c.files.set_root(root)?;
+    left.root = None;
+    drop(left);
+    c.files.set_root_task(task);
+    Ok(0)
 }
 /// The task whose `/proc` directory `path` is in, kept for a working
 /// directory or a root there, as Linux's `fs->pwd` and `fs->root` keep the

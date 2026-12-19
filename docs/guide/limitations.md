@@ -307,19 +307,23 @@ still follow 7.0 and are moving to master
   Linux, an AF_UNIX socket of a pair stays in use, in `sockstat`'s `used`
   and in `protocols`, until the other end is closed too; here it goes when
   it is closed. Of `snmp` and `snmp6`, only TCP's, UDP's and ICMP's counters
-  count, and the rest are 0: IP's packets; ICMP's `OutErrors` and
-  `InCsumErrors`, as no message here fails to go or is corrupted; TCP's
-  `InCsumErrors`, as no segment is corrupted; and UDP's `SndbufErrors`,
-  `InCsumErrors` and `MemErrors`, as a send here never runs out of buffer
-  and no datagram is corrupted or runs out of memory. TCP's segments are
-  those of the guest's own connections, on the loopback and between network
-  namespaces: a connection to the outside counts in `ActiveOpens` and
-  `CurrEstab` alone, as its segments are the host's, and neither its failure
-  nor its reset counts. A SYN that leaves through a veth device and is lost
-  counts in `RetransSegs` each time it is sent again, as on Linux. One
-  waiting for a neighbour that nobody answers counts as it goes into that
-  neighbour's queue, when an IPv6 one sent again takes another hop, and not
-  while it waits there, as Linux sends nothing again then
+  and IP's `OutNoRoutes` count, and the rest are 0: IP's packets; ICMP's
+  `OutErrors` and `InCsumErrors`, as no message here fails to go or is
+  corrupted; TCP's `InCsumErrors`, as no segment is corrupted; and UDP's
+  `SndbufErrors`, `InCsumErrors` and `MemErrors`, as a send here never runs
+  out of buffer and no datagram is corrupted or runs out of memory.
+  `OutNoRoutes` leaves out a listener's answer to a SYN that finds no route
+  back (`inet_csk_route_req`) and an ICMPv6 error that finds none
+  (`icmpv6_xrlim_allow`), as here an answer that goes nowhere looks up no
+  route of its own. TCP's segments are those of the guest's own
+  connections, on the loopback and between network namespaces: a
+  connection to the outside counts in `ActiveOpens` and `CurrEstab` alone,
+  as its segments are the host's, and neither its failure nor its reset
+  counts. A SYN that leaves through a veth device and is lost counts in
+  `RetransSegs` each time it is sent again, as on Linux. One waiting for a
+  neighbour that nobody answers counts as it goes into that neighbour's
+  queue, when an IPv6 one sent again takes another hop, and not while it
+  waits there, as Linux sends nothing again then
   (`skb_still_in_host_queue`). That such a SYN came to another namespace
   does not count there. Of ICMPv6, neither what Linux sends again on its
   timers counts (solicitations, router solicitations, MLD reports), nor
@@ -332,6 +336,9 @@ still follow 7.0 and are moving to master
   the other items of `TcpExt` (such as TCP's timeouts, SYNs sent again,
   challenge ACKs and full listen queues), of `IpExt` (IP's octets and
   packets by kind) or of `MPTcpExt` (there are no MPTCP sockets).
+  `TCPRetransFail` is 0 as on Linux, which counts a retransmission that
+  fails only once its route is found (a queue's or a filter's drop), as
+  none here does.
   There is no UDP-Lite, as in Linux master: a socket of `IPPROTO_UDPLITE`
   is `EPROTONOSUPPORT`, there is no `/proc/net/udplite` and `sockstat`,
   `sockstat6`, `snmp` and `snmp6` have no lines of it, where Linux v7.0 has
@@ -515,7 +522,9 @@ still follow 7.0 and are moving to master
   `..` in the generated files such a bind mount shows is taken from the
   names as written, where Linux takes a `..` after a link in `/proc` (such
   as `/proc/self/cwd`) from its target.
-  `fchroot`, new in Linux master, is not there (`ENOSYS`).
+  `fchroot`'s `FD_FAILFS_ROOT` is no descriptor here (`EBADF`), where
+  Linux master makes the root failfs's (b1221afa31cc), and `fchroot` of a
+  removed directory's descriptor is `ENOENT`, where Linux makes it the root.
 - **Names in `/dev`, in part**: root makes, removes, links and renames
   names of its own in `/dev` for the whole machine, as devtmpfs keeps them,
   but the kernel's own names there (`/dev/null` and the like) can be
@@ -1157,6 +1166,12 @@ still follow 7.0 and are moving to master
   names the least offset. Linux
   7.0 keeps the fixed offset apart and decides otherwise there, so unit
   tests and `bpf_prog_value_offsets` check it.
+  A pointer to the context keeps its offsets in one too, which a read
+  through it needs to be 0: one it does not know is refused first,
+  named by its bits ("variable ctx access"), and then one below 0 or
+  above, named by its value. Linux 7.0 names the constant it was moved
+  by before it looks at an index, so unit tests and
+  `bpf_prog_context_memory` check it.
   A store at a variable offset over a spill makes the whole slot bytes
   it does not know, as master and the test machines' Linux (Ubuntu's 7.0,
   which has master's fix) do, where the v7.0 tag leaves the spill's
@@ -2065,6 +2080,10 @@ still follow 7.0 and are moving to master
   probe timer 2 ms (`TCP_TIMEOUT_MIN`), as in Linux master (2b9f6f7065),
   where the CI runners' Linux 7.0 waits the whole probe time. Unit tests
   cover it, not the differential tests.
+- **`fchroot`, where Linux 7.0 differs**: the CI runners' Linux 7.0 has
+  no `fchroot` (`ENOSYS`), which Linux master has (20370a5f5d9b). Unit tests
+  cover it, and a differential test compares it on the latest kernel alone
+  ([The latest kernel](../design/quality#the-latest-kernel)).
 - **`close_range`, where Linux 7.0 differs**: the CI runners' Linux 7.0
   gives `EINVAL` for `CLOSE_RANGE_EXCEPT` and `CLOSE_RANGE_CLOEXEC_ONLY`, which
   Linux master has (6939539684ce, 06074fbbf092). Unit tests cover them, not

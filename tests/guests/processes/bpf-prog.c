@@ -74,7 +74,9 @@
    on one path and the stack on another.
    bpf-prog-context-memory: a scalar and the context, moved or not, where
    bpf_skb_load_bytes writes and for a map's key, which master refuses
-   with the context in its list of a helper's memory types.
+   with the context in its list of a helper's memory types; and the
+   context read where it is moved by a constant and an index, which
+   master names by the one offset and 7.0 by the constant.
    bpf-prog-attach: socket filters attached to AF_UNIX sockets with
    SO_ATTACH_BPF and run on what they receive: the options' errors
    (SO_ATTACH_BPF, SO_DETACH_FILTER, SO_LOCK_FILTER, SO_GET_FILTER,
@@ -1376,6 +1378,13 @@ static int case_context_memory(void) {
               MOV(0, 0), EXIT());
     LOAD_MAPS("the context moved by 8 for a key", MOV_REG(6, 1), ADD(6, 8), LD_MAP(1, array),
               MOV_REG(2, 6), CALL(LOOKUP), MOV(0, 0), EXIT());
+    /* R0 a random number of which only bit 2 may be set. Master keeps the
+       context's offsets in one (022ac0750883) and refuses one it does not
+       know first; 7.0 names the constant before it looks at the index. */
+    LOAD_MAPS("read the context moved by 8 and an index", MOV_REG(6, 1), ADD(6, 8), CALL(7),
+              I(0x57, 0, 0, 0, 4), I(0x0f, 6, 0, 0, 0), LDX_W(0, 6, 0), EXIT());
+    LOAD_MAPS("read the context moved by -8 and an index", MOV_REG(6, 1), ADD(6, -8), CALL(7),
+              I(0x57, 0, 0, 0, 4), I(0x0f, 6, 0, 0, 0), LDX_W(0, 6, 0), EXIT());
     return 0;
 }
 

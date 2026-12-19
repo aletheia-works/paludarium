@@ -232,8 +232,8 @@ fn widths(number: u64) -> &'static [u8] {
         444 => b"llu",
         // landlock_add_rule: ruleset_fd, rule_type, flags
         445 => b"iilu",
-        // landlock_restrict_self, process_mrelease: fd, flags
-        446 | 448 => b"iu",
+        // landlock_restrict_self, process_mrelease, fchroot: fd, flags
+        446 | 448 | 472 => b"iu",
         // futex_waitv: nr_futexes, flags, clockid
         449 => b"luuli",
         // cachestat: fd, flags

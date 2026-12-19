@@ -1186,6 +1186,8 @@ mod tests {
         network.mib.udp(false, Udp::NoPorts);
         network.mib.udp(true, Udp::InDatagrams);
         network.mib.udp(true, Udp::IgnoredMulti);
+        network.mib.no_route(false, 3);
+        network.mib.no_route(true, 1);
         let snmp = text(File::Snmp, network);
         let lines: Vec<&str> = snmp.lines().collect();
         assert_eq!(lines.len(), 8);
@@ -1196,7 +1198,11 @@ mod tests {
              ReasmTimeout ReasmReqds ReasmOKs ReasmFails FragOKs FragFails FragCreates \
              OutTransmits"
         );
-        assert_eq!(lines[1], format!("Ip: 2 64{}", " 0".repeat(18)));
+        // IPv4's `OutNoRoutes`, the tenth item.
+        assert_eq!(
+            lines[1],
+            format!("Ip: 2 64{} 3{}", " 0".repeat(9), " 0".repeat(8))
+        );
         assert_eq!(
             lines[2],
             "Icmp: InMsgs InErrors InCsumErrors InDestUnreachs InTimeExcds InParmProbs \
@@ -1222,11 +1228,14 @@ mod tests {
         let network = Network::isolated(crate::users::first());
         network.mib.udp(true, Udp::InDatagrams);
         network.mib.udp(true, Udp::IgnoredMulti);
+        network.mib.no_route(true, 2);
+        network.mib.no_route(false, 1);
         let snmp6 = text(File::Snmp6, network);
         let lines: Vec<&str> = snmp6.lines().collect();
         // 33 of IPv6, 6 of ICMPv6 and 30 of its named types, and 9 of UDP.
         assert_eq!(lines.len(), 33 + 6 + 30 + 9);
         assert_eq!(lines[0], "Ip6InReceives                   \t0");
+        assert_eq!(lines[12], "Ip6OutNoRoutes                  \t2");
         assert_eq!(lines[32], "Ip6OutTransmits                 \t0");
         assert_eq!(lines[33], "Icmp6InMsgs                     \t0");
         assert_eq!(lines[39], "Icmp6InDestUnreachs             \t0");

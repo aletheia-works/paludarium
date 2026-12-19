@@ -250,10 +250,12 @@ paludarium は、まだ若いプロジェクトです。次のことは、今は
   は 0 で、TCP がメモリ不足になることもありません。`module` は、MCTP を組み込んでいる
   そのランナーと同じく、すべて `kernel` です。Linux では、ペアの AF_UNIX ソケットは、もう一方の端も閉じるまで
   `sockstat` の `used` と `protocols` で使われているものとして数えられますが、ここでは閉じたときに数えなくなります。
-  `snmp` と `snmp6` で数えるのは TCP、UDP、ICMP のカウンターだけで、ほかは 0 です。IP のパケット、ICMP の `OutErrors` と
+  `snmp` と `snmp6` で数えるのは TCP、UDP、ICMP のカウンターと IP の `OutNoRoutes` だけで、ほかは 0 です。IP のパケット、ICMP の `OutErrors` と
   `InCsumErrors`（ここでは送れないメッセージも、壊れたメッセージもないため）、TCP の `InCsumErrors`（セグメントが壊れないため）、UDP の
   `SndbufErrors`、`InCsumErrors`、`MemErrors`（ここでは送信がバッファーを使い切ることも、データグラムが壊れたり
-  メモリーが足りなくなったりすることもないため）がそうです。
+  メモリーが足りなくなったりすることもないため）がそうです。`OutNoRoutes` は、SYN への答えで、戻る経路が
+  見つからないもの（`inet_csk_route_req`）と、経路が見つからない ICMPv6 のエラー（`icmpv6_xrlim_allow`）を
+  数えません。ここでは、どこにも届かない答えは、自分の経路を探さないためです。
   TCP のセグメントは、ループバックとネットワーク名前空間の間の、ゲスト自身の接続のものです。外部への接続のセグメントは
   ホストのものなので、`ActiveOpens` と `CurrEstab` だけで数え、失敗もリセットも数えません。veth デバイスから
   出て失われる SYN は、Linux と同じく、送り直すたびに `RetransSegs` に数えます。だれも答えない近隣を待つ SYN は、
@@ -266,7 +268,8 @@ paludarium は、まだ若いプロジェクトです。次のことは、今は
   数えることがあります。ソケットを閉じた後は数えません。`netstat` の値は、`TCPWinProbe` のほかは
   すべて 0 です。ここでは、ほかの `TcpExt` の項目（TCP のタイムアウト、SYN の再送、チャレンジ ACK、いっぱいになった listen の
   キューなど）も、`IpExt` の項目（IP の種類ごとのオクテットとパケット）も、`MPTcpExt` の項目
-  （MPTCP のソケットはありません）も数えません。
+  （MPTCP のソケットはありません）も数えません。`TCPRetransFail` は Linux と同じく 0 です。Linux が数えるのは、
+  経路が見つかったあとで失敗した送り直し（キューやフィルターが捨てたもの）だけで、ここにはそれがないためです。
   UDP-Lite は Linux master と同じくありません。`IPPROTO_UDPLITE` のソケットは `EPROTONOSUPPORT` で、
   `/proc/net/udplite` も、`sockstat`、`sockstat6`、`snmp`、`snmp6` のその行もありませんが、Linux v7.0 には
   どれもあります。差分テストは 7.0 で動くのでそれらの行を除き、単体テストで確かめます。`SIOCADDMULTI` と `SIOCDELMULTI` には対応していないので、`dev_mcast` にあるのは
@@ -414,7 +417,9 @@ paludarium は、まだ若いプロジェクトです。次のことは、今は
   だけです。書かれたままでルートより上へ
   登るパスでは、そのバインドマウントで見える生成されるファイルの中の `..` を、書かれた名前から
   取ります。Linux は、`/proc` のリンク（`/proc/self/cwd` など）のあとの `..` をリンク先から
-  取ります。Linux master で新しく入った `fchroot` はありません（`ENOSYS`）。
+  取ります。`fchroot` の `FD_FAILFS_ROOT` は、ここでは記述子でなく（`EBADF`）、Linux master は
+  failfs のルートをルートにします（b1221afa31cc）。消したディレクトリの記述子への
+  `fchroot` は `ENOENT` ですが、Linux はそのディレクトリをルートにします。
 - **`/dev` の名前（一部）**：root は `/dev` に自分の名前を作り、消し、リンクし、名前を変えられ、
   devtmpfs と同じくマシン全体で保ちます。ただしカーネル自身の名前（`/dev/null` など）は、消すことも
   名前を変えることも、rename で置き換えることもできません（`EPERM`）。Linux の root にはできます。
@@ -917,6 +922,11 @@ paludarium は、まだ若いプロジェクトです。次のことは、今は
   負になりうるポインタは、2^29 未満の最大のオフセットがないので断ります。"map forbidden" の行は
   最小のオフセットを示します。Linux 7.0 は固定のオフセットを分けて持ち、ここでは違う決め方を
   するので、ユニットテストと `bpf_prog_value_offsets` が確かめます。
+  コンテキストへのポインタも、オフセットを一つにまとめて持ちます。それを通す読み取りでは、
+  そのオフセットが 0 でなければなりません。わからないオフセットは先に、そのビットを示して
+  （"variable ctx access"）断り、次に 0 より小さいものと大きいものを、その値を示して断ります。
+  Linux 7.0 は、索引を見る前に、動かした定数を示して断るので、ユニットテストと
+  `bpf_prog_context_memory` が確かめます。
   オフセットの決まらないストアがスピルの上に書くと、master やテストのマシンの
   Linux（master の修正が入った Ubuntu の 7.0）と同じく、スロット全体を知らないバイトにします。
   v7.0 のタグはスピルの残りのバイトをレジスタのないまま残し、それらの読み出しを断りますが、
@@ -1651,6 +1661,10 @@ paludarium は、まだ若いプロジェクトです。次のことは、今は
   タイムアウトが過ぎてからプローブへの答えが来ると、プローブのタイマーは 2 ms（`TCP_TIMEOUT_MIN`）
   になります。Linux master（2b9f6f7065）と同じです。CI のランナーの Linux 7.0 は、プローブの
   待ち時間をまるごと待ちます。差分テストではなく単体テストで確かめています。
+- **`fchroot` の、Linux 7.0 と違うところ**：CI のランナーの Linux 7.0 には、Linux master
+  にある `fchroot`（20370a5f5d9b）がありません（`ENOSYS`）。ユニットテストで確かめ、
+  差分テストは最新のカーネルでだけこれを比べます
+  （[最新のカーネル](../design/quality#the-latest-kernel)）。
 - **`close_range` の、Linux 7.0 と違うところ**：CI の Linux 7.0 は、Linux master にある
   `CLOSE_RANGE_EXCEPT` と `CLOSE_RANGE_CLOEXEC_ONLY`（6939539684ce、06074fbbf092）を
   `EINVAL` にします。差分テストではなく単体テストで確かめています。

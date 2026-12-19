@@ -29,7 +29,6 @@ use crate::bpf_interp::{Packet, Skb};
 use crate::syscalls::Context;
 
 const EINTR: Errno = Errno(4);
-const E2BIG: Errno = Errno(7);
 const ENOMEM: Errno = Errno(12);
 const ENODEV: Errno = Errno(19);
 const ENOSPC: Errno = Errno(28);
@@ -122,21 +121,6 @@ fn word(b: &[u8], at: usize) -> u64 {
 }
 fn read(c: &Context<'_>, at: u64, out: &mut [u8]) -> Result<(), Errno> {
     c.mem.read(GuestAddr(at), out).map_err(|_| Errno::EFAULT)
-}
-/// A copy out to the caller, as Linux's `copy_to_user` makes it: in
-/// pieces that end where the caller's pages do, so that one that faults
-/// leaves the bytes before its page written; EFAULT then.
-fn write(c: &Context<'_>, at: u64, bytes: &[u8]) -> Result<(), Errno> {
-    let mut done = 0;
-    while done < bytes.len() {
-        let here = at.wrapping_add(done as u64);
-        let take = ((PAGE_SIZE - here % PAGE_SIZE) as usize).min(bytes.len() - done);
-        c.mem
-            .write(GuestAddr(here), &bytes[done..done + take])
-            .map_err(|_| Errno::EFAULT)?;
-        done += take;
-    }
-    Ok(())
 }
 
 /// `bpf_prog_test_run`: `attr` from the caller's `at`, whose fields past
@@ -236,7 +220,7 @@ fn run_skb(
     if size_in < ETH_HLEN {
         return Err(Errno::EINVAL);
     }
-    let mut context = context_in(c, attr)?;
+    let mut context = context_given(c, attr)?;
     let mut linear = size_in;
     if let Some(ctx) = &context {
         let data_end = half(ctx, skb::DATA_END) as usize;
@@ -334,38 +318,50 @@ fn run_skb(
     }
     let spent = clock(c).saturating_sub(start) / u64::from(runs);
     let duration = u32::try_from(spent).unwrap_or(u32::MAX);
-    let mut out = vec![0; ETH_HLEN];
-    out.extend_from_slice(data);
-    finish(c, attr, at, &out, (retval, duration))?;
+    let mut packet = vec![0; ETH_HLEN];
+    packet.extend_from_slice(data);
+    let room = half(attr, field::DATA_SIZE_OUT) as usize;
+    let mut back = vec![Back {
+        to: word(attr, field::DATA_OUT),
+        room: (room != 0).then_some(room),
+        bytes: &packet,
+        numbers: vec![
+            (field::DATA_SIZE_OUT, packet.len() as u32),
+            (field::RETVAL, retval),
+            (field::DURATION, duration),
+        ],
+    }];
     if let Some(ctx) = &mut context {
         convert_out(ctx, &skb, device.index, wire_len);
-        context_finish(c, attr, at, ctx)?;
     }
+    let ctx_out = word(attr, field::CTX_OUT);
+    if let Some(ctx) = context.as_ref().filter(|_| ctx_out != 0) {
+        back.push(Back {
+            to: ctx_out,
+            room: Some(half(attr, field::CTX_SIZE_OUT) as usize),
+            bytes: ctx,
+            numbers: vec![(field::CTX_SIZE_OUT, skb::SIZE as u32)],
+        });
+    }
+    give_back(c, at, &back)?;
     Ok(0)
 }
 
-/// `bpf_ctx_init`: the context the caller gives, if it gives one in or
-/// out, zeroed where it gives none; past `struct __sk_buff` only zeros
-/// (`bpf_check_uarg_tail_zero`, `E2BIG`).
-fn context_in(c: &Context<'_>, attr: &[u8]) -> Result<Option<[u8; skb::SIZE]>, Errno> {
-    let address = word(attr, field::CTX_IN);
-    if address == 0 && word(attr, field::CTX_OUT) == 0 {
-        return Ok(None);
-    }
+/// The context the caller gives: none where it names none in or out, and
+/// zeros where it names one only out. One given in is a caller's
+/// structure like the others: what it has past `struct __sk_buff` must be
+/// zeros ([`crate::bpf::tail_zero`]).
+fn context_given(c: &Context<'_>, attr: &[u8]) -> Result<Option<[u8; skb::SIZE]>, Errno> {
+    let (size, from) = (
+        half(attr, field::CTX_SIZE_IN) as usize,
+        word(attr, field::CTX_IN),
+    );
     let mut ctx = [0; skb::SIZE];
-    if address != 0 {
-        let size = half(attr, field::CTX_SIZE_IN) as usize;
-        if size > PAGE_SIZE as usize {
-            return Err(E2BIG);
-        }
-        if size > skb::SIZE {
-            let mut tail = vec![0; size - skb::SIZE];
-            read(c, address + skb::SIZE as u64, &mut tail)?;
-            if tail.iter().any(|&b| b != 0) {
-                return Err(E2BIG);
-            }
-        }
-        read(c, address, &mut ctx[..size.min(skb::SIZE)])?;
+    if from != 0 {
+        crate::bpf::tail_zero(c, from, skb::SIZE, size)?;
+        read(c, from, &mut ctx[..size.min(skb::SIZE)])?;
+    } else if word(attr, field::CTX_OUT) == 0 {
+        return Ok(None);
     }
     Ok(Some(ctx))
 }
@@ -438,53 +434,35 @@ fn convert_out(ctx: &mut [u8; skb::SIZE], skb: &Skb, index: u32, wire_len: u32) 
     ctx[skb::CB].copy_from_slice(&skb.cb);
 }
 
-/// What a run gives back of the packet `out`: as much of it as
-/// `data_size_out` takes, if that is not 0, to `data_out`, if that is not
-/// NULL; then its whole size, the program's result and the time a run
-/// took; and ENOSPC, after all that, when the packet was cut. A copy that
-/// faults (EFAULT) leaves what it has written, and nothing after it.
-fn finish(
-    c: &Context<'_>,
-    attr: &[u8],
-    at: u64,
-    out: &[u8],
-    (retval, duration): (u32, u32),
-) -> Result<(), Errno> {
-    let room = half(attr, field::DATA_SIZE_OUT) as usize;
-    let cut = room != 0 && out.len() > room;
-    let address = word(attr, field::DATA_OUT);
-    if address != 0 {
-        write(c, address, &out[..if cut { room } else { out.len() }])?;
-    }
-    let to = |f: usize| at + f as u64;
-    write(
-        c,
-        to(field::DATA_SIZE_OUT),
-        &(out.len() as u32).to_le_bytes(),
-    )?;
-    write(c, to(field::RETVAL), &retval.to_le_bytes())?;
-    write(c, to(field::DURATION), &duration.to_le_bytes())?;
-    if cut { Err(ENOSPC) } else { Ok(()) }
+/// A buffer a run gives back: its bytes, copied to `to` (nowhere where
+/// that is 0) as far as `room` takes them (all where no room is given),
+/// and the numbers that go with it, each to its field of the attribute.
+struct Back<'a> {
+    to: u64,
+    room: Option<usize>,
+    bytes: &'a [u8],
+    numbers: Vec<(usize, u32)>,
 }
 
-/// `bpf_ctx_finish`: the context, as much as `ctx_size_out` takes (else
-/// `ENOSPC`), and its size.
-fn context_finish(c: &Context<'_>, attr: &[u8], at: u64, ctx: &[u8]) -> Result<(), Errno> {
-    let address = word(attr, field::CTX_OUT);
-    if address == 0 {
-        return Ok(());
+/// Gives back each buffer in turn, then its numbers. A copy that faults,
+/// of a buffer or of a number (whose bytes may lie across two pages of an
+/// attribute that is not aligned), ends it (`EFAULT`), leaving what it
+/// wrote up to the page that faults; a
+/// buffer cut to its room ends it after its numbers (`ENOSPC`), so that
+/// nothing after it is given back.
+fn give_back(c: &Context<'_>, attr: u64, back: &[Back<'_>]) -> Result<(), Errno> {
+    for buffer in back {
+        let whole = buffer.bytes.len();
+        let fits = buffer.room.map_or(whole, |room| room.min(whole));
+        if buffer.to != 0 {
+            crate::bpf::copy_partly(c, buffer.to, &buffer.bytes[..fits])?;
+        }
+        for &(at, number) in &buffer.numbers {
+            crate::bpf::copy_partly(c, attr.wrapping_add(at as u64), &number.to_le_bytes())?;
+        }
+        if fits < whole {
+            return Err(ENOSPC);
+        }
     }
-    let room = half(attr, field::CTX_SIZE_OUT) as usize;
-    let copy = ctx.len().min(room);
-    write(c, address, &ctx[..copy])?;
-    write(
-        c,
-        at + field::CTX_SIZE_OUT as u64,
-        &(ctx.len() as u32).to_le_bytes(),
-    )?;
-    if copy < ctx.len() {
-        Err(ENOSPC)
-    } else {
-        Ok(())
-    }
+    Ok(())
 }

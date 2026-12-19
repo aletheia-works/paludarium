@@ -621,7 +621,8 @@ mod linux {
         bpf_prog_context => ("bpf-prog-context", "bpf-prog", root),
         // Its map needs CAP_BPF. Master takes the context for a helper's memory
         // of a BPF_PROG_TYPE_SYSCALL program (ae5ef001aa), and so lists it in
-        // the types a memory argument may have.
+        // the types a memory argument may have; and it keeps the context's
+        // offsets in one (022ac0750883), which it checks in another order.
         bpf_prog_context_memory => ("bpf-prog-context-memory", "bpf-prog", root, latest),
         // Its maps need CAP_BPF.
         bpf_prog_corpus => ("bpf-prog-corpus", "bpf-prog", root),
@@ -765,6 +766,9 @@ mod linux {
         fanotify_superblock_marks => ("fanotify-superblock-marks", "fanotify", root),
         // Its groups and marks need CAP_SYS_ADMIN.
         fanotify_unprivileged => ("fanotify-unprivileged", "fanotify", root),
+        // Only master has fchroot (20370a5f5d9b), which needs
+        // CAP_SYS_CHROOT; one child refuses it as nobody.
+        fchroot => ("fchroot", "fchroot", root, latest),
         // Mounts in a mount namespace of its own, which needs CAP_SYS_ADMIN.
         // Only master has fsmount's FSMOUNT_NAMESPACE (0209e31659d6).
         fsmount_namespace => ("fsmount-namespace", "fsmount-namespace", root, latest),

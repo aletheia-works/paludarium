@@ -116,6 +116,8 @@ pub(crate) struct Mib {
     tcp: [AtomicU64; TCP_ITEMS],
     /// Of `TcpExt:` (`net_statistics`), by [`TCP_EXT`]'s places.
     tcp_ext: Counters<{ TCP_EXT.len() }>,
+    /// Of IPv4 and of IPv6, the packets no route took (`OutNoRoutes`).
+    no_routes: [AtomicU64; 2],
     icmp: Mutex<Icmp>,
 }
 impl Mib {
@@ -126,6 +128,11 @@ impl Mib {
     /// `count` more of `TcpExt:`'s `item`.
     pub(crate) fn tcp_ext(&self, item: TcpExt, count: u64) {
         self.tcp_ext.0[item as usize].fetch_add(count, Ordering::Relaxed);
+    }
+    /// `count` more packets of IPv6 if `v6`, else of IPv4, that no route
+    /// took (`IPSTATS_MIB_OUTNOROUTES`).
+    pub(crate) fn no_route(&self, v6: bool, count: u64) {
+        self.no_routes[usize::from(v6)].fetch_add(count, Ordering::Relaxed);
     }
     /// Adds what a connection counted, by [`Tcp`]'s places.
     pub(crate) fn add_tcp(&self, counts: &[u64; TCP_ITEMS]) {
@@ -270,7 +277,14 @@ pub(crate) fn snmp(mib: &Mib, forwarding: bool, default_ttl: u8, established: u6
         "\nIp: {} {default_ttl}",
         if forwarding { 1 } else { 2 }
     );
-    text.push_str(&" 0".repeat(IP.len()));
+    for name in IP {
+        let count = if name == "OutNoRoutes" {
+            mib.no_routes[0].load(Ordering::Relaxed)
+        } else {
+            0
+        };
+        let _ = write!(text, " {count}");
+    }
     text.push_str("\nIcmp: InMsgs InErrors InCsumErrors");
     for (name, _) in ICMP {
         let _ = write!(text, " In{name}");
@@ -406,7 +420,12 @@ pub(crate) fn snmp6(mib: &Mib) -> String {
         let _ = writeln!(text, "{name:<32}\t{count}");
     };
     for name in IP6 {
-        line(&format!("Ip6{name}"), 0);
+        let count = if name == "OutNoRoutes" {
+            mib.no_routes[1].load(Ordering::Relaxed)
+        } else {
+            0
+        };
+        line(&format!("Ip6{name}"), count);
     }
     let icmp = mib.icmp().clone();
     let (came, went) = (icmp.all(true, false), icmp.all(true, true));

@@ -229,6 +229,106 @@ fn clock_nanosleep_clocks_and_flags() {
         );
     }
 }
+/// The auxiliary clocks (16 to 23) are off: they cannot be read
+/// (`ENODEV`, before the pointer is written), have a resolution of 1 ns,
+/// and have no sleeps or timers (`EOPNOTSUPP`). Setting or adjusting one
+/// is checked, wants `CAP_SYS_TIME` for a change (`EPERM`), and then gives
+/// `ENODEV`. 15 and 24 are no clock.
+#[test]
+fn auxiliary_clocks_are_off() {
+    let mut f = fixture();
+    let root = f.thread.state.credentials.clone();
+    let user = root.setresuid(1000, 1000, 1000).unwrap();
+    for clock in 16..=23 {
+        assert_eq!(
+            f.ret(syscalls::nr::CLOCK_GETTIME, &[clock, 8]),
+            errno(Errno::ENODEV)
+        );
+        timespec(&mut f, 7, 7);
+        assert_eq!(f.ret(syscalls::nr::CLOCK_GETRES, &[clock, DATA]), 0);
+        assert_eq!(f.mem.read_u64(GuestAddr(DATA)).unwrap(), 0);
+        assert_eq!(f.mem.read_u64(GuestAddr(DATA + 8)).unwrap(), 1);
+        for (credentials, set) in [(&root, Errno::ENODEV), (&user, Errno::EPERM)] {
+            f.thread.state.credentials = credentials.clone();
+            timespec(&mut f, 7, 7);
+            assert_eq!(
+                f.ret(syscalls::nr::CLOCK_SETTIME, &[clock, DATA]),
+                errno(set)
+            );
+            timespec(&mut f, 0, 1_000_000_000);
+            assert_eq!(
+                f.ret(syscalls::nr::CLOCK_SETTIME, &[clock, DATA]),
+                errno(Errno::EINVAL)
+            );
+        }
+        f.thread.state.credentials = root.clone();
+        assert_eq!(
+            f.ret(syscalls::nr::CLOCK_NANOSLEEP, &[clock, 0, 8, 0]),
+            errno(Errno::EOPNOTSUPP)
+        );
+        assert_eq!(
+            f.ret(syscalls::nr::TIMER_CREATE, &[clock, 0, DATA]),
+            errno(Errno::EOPNOTSUPP)
+        );
+    }
+    for clock in [15, 24] {
+        assert_eq!(
+            f.ret(syscalls::nr::CLOCK_GETTIME, &[clock, DATA]),
+            errno(Errno::EINVAL)
+        );
+        assert_eq!(
+            f.ret(syscalls::nr::CLOCK_GETRES, &[clock, DATA]),
+            errno(Errno::EINVAL)
+        );
+    }
+    // clock_adjtime: modes (ADJ_OFFSET_SS_READ is 0xa001), tick, the offset
+    // to set's part of a second, status and frequency, with root's answer
+    // and a user's; nothing is written back.
+    let (enodev, einval, eperm) = (Errno::ENODEV, Errno::EINVAL, Errno::EPERM);
+    let cases: [(u32, i32, i64, i64, Errno, Errno); 14] = [
+        (0, 0, 0, 0, enodev, enodev),
+        (0xa001, 0, 0, 0, enodev, enodev),
+        (0x8000, 0, 0, 0, einval, einval),
+        (0x8001, 0, 0, 0, enodev, eperm),
+        (0x0001, 0, 0, 0, enodev, eperm),
+        (0x4000, 0, 0, 10_000, enodev, eperm),
+        (0x4000, 0, 0, 8_999, einval, eperm),
+        (0x0100, 0, 999_999, 0, enodev, eperm),
+        (0x0100, 0, 1_000_000, 0, einval, eperm),
+        (0x2100, 0, 1_000_000, 0, enodev, eperm),
+        (0xa001 | 0x0010, 0x0010, 0, 0, einval, einval),
+        (0xa001 | 0x0010, 0x0004, 0, 0, einval, einval),
+        (0xa001 | 0x0080, 0, 0, 0, einval, einval),
+        (0xa001 | 0x0002, 0, 0, 0, enodev, enodev),
+    ];
+    for (modes, status, part, tick, as_root, as_user) in cases {
+        let mut timex = [0u8; 208];
+        timex[..4].copy_from_slice(&modes.to_le_bytes());
+        timex[8..16].copy_from_slice(&77i64.to_le_bytes());
+        timex[40..44].copy_from_slice(&status.to_le_bytes());
+        timex[80..88].copy_from_slice(&part.to_le_bytes());
+        timex[88..96].copy_from_slice(&tick.to_le_bytes());
+        for (credentials, want) in [(&root, as_root), (&user, as_user)] {
+            f.thread.state.credentials = credentials.clone();
+            f.mem.write(GuestAddr(DATA), &timex).unwrap();
+            assert_eq!(
+                f.ret(syscalls::nr::CLOCK_ADJTIME, &[16, DATA]),
+                errno(want),
+                "modes {modes:#x}"
+            );
+            assert_eq!(f.mem.read_u64(GuestAddr(DATA + 8)).unwrap(), 77);
+        }
+    }
+    // A frequency past range.
+    let mut timex = [0u8; 208];
+    timex[..4].copy_from_slice(&(0xa001u32 | 0x0002).to_le_bytes());
+    timex[16..24].copy_from_slice(&i64::MAX.to_le_bytes());
+    f.mem.write(GuestAddr(DATA), &timex).unwrap();
+    assert_eq!(
+        f.ret(syscalls::nr::CLOCK_ADJTIME, &[16, DATA]),
+        errno(Errno::EINVAL)
+    );
+}
 /// The boot-time clocks read, sleep and time on the host's boot-time
 /// clock, ahead of the monotonic one by the time the host was suspended,
 /// and `sysinfo` takes its uptime from it.

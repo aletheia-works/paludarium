@@ -471,7 +471,8 @@ pub(crate) fn err(e: Errno) -> Outcome {
 /// boot-time one, which counts the time the host was suspended; an alarm
 /// clock also needs CAP_WAKE_ALARM ([`may_use_alarm`]). MONOTONIC_RAW and
 /// the coarse clocks can only be read (`EOPNOTSUPP`), as can the thread's
-/// CPU clock for a sleep (`thread`). Unknown clocks are `EINVAL`;
+/// CPU clock for a sleep (`thread`), and the auxiliary clocks
+/// ([`CLOCK_AUX`]) have neither sleeps nor timers. Unknown clocks are `EINVAL`;
 /// [`posix_timer_clock`] adds the CPU clocks for timers, and
 /// [`sys_clock_nanosleep`] the process's and, by number, other tasks'
 /// ([`cpu_sleep`]) for a sleep.
@@ -481,10 +482,20 @@ fn timer_clock(id: u64, thread: Errno) -> Result<ClockId, Errno> {
         1 => Ok(ClockId::Monotonic),
         7 | 9 => Ok(ClockId::Boottime),
         3 => Err(thread),
-        4..=6 => Err(Errno::EOPNOTSUPP),
+        4..=6 | CLOCK_AUX..=CLOCK_AUX_LAST => Err(Errno::EOPNOTSUPP),
         _ => Err(Errno::EINVAL),
     }
 }
+/// `CLOCK_AUX` to `CLOCK_AUX_LAST`, the eight auxiliary clocks of Linux
+/// built with `CONFIG_POSIX_AUX_CLOCKS`, as the CI runners' kernel is. Each
+/// is off until root turns it on through
+/// `/sys/kernel/time/aux_clocks/<n>/aux_clock_enable`, which is not here,
+/// so they stay off: they have a resolution of 1 ns, and give `ENODEV` to
+/// be read, set ([`sys_clock_settime`]) or adjusted ([`aux_adjtime`]) once
+/// the request is checked.
+const CLOCK_AUX: i32 = 16;
+/// The last auxiliary clock ([`CLOCK_AUX`]).
+const CLOCK_AUX_LAST: i32 = 23;
 /// Whether `id` is an alarm clock, `CLOCK_REALTIME_ALARM` or
 /// `CLOCK_BOOTTIME_ALARM`.
 fn is_alarm(id: u64) -> bool {
@@ -540,6 +551,8 @@ enum GuestClock {
     OtherProcessCpu(std::sync::Arc<crate::ThreadGroup>),
     /// The CPU time of another thread of this process.
     OtherThreadCpu(u32),
+    /// An auxiliary clock, which is off ([`CLOCK_AUX`]).
+    Aux,
 }
 /// The clock `id`, a `clockid_t` (an `int`, as Linux's system calls take
 /// it), for `clock_gettime` (`gettime`) or another call.
@@ -552,6 +565,7 @@ fn guest_clock(c: &Context<'_>, id: u64, gettime: bool) -> Result<GuestClock, Er
         6 => GuestClock::Coarse(ClockId::Monotonic),
         2 => GuestClock::ProcessCpu,
         3 => GuestClock::ThreadCpu,
+        CLOCK_AUX..=CLOCK_AUX_LAST => GuestClock::Aux,
         id if id < 0 => cpu_clock(c, id, gettime)?,
         _ => return Err(Errno::EINVAL),
     })
@@ -619,6 +633,7 @@ fn read_clock(c: &mut Context<'_>, clock: GuestClock) -> Result<u64, Errno> {
         GuestClock::OtherProcessCpu(group) => Ok(group.process_cpu()),
         // A thread that has exited since is no task (`EINVAL`).
         GuestClock::OtherThreadCpu(tid) => c.group.thread_cpu(tid).ok_or(Errno::EINVAL),
+        GuestClock::Aux => Err(Errno::ENODEV),
     }
 }
 /// The offset the calling thread's time namespace adds to clock `id`, a
@@ -722,13 +737,24 @@ fn sys_settimeofday(c: &mut Context<'_>, a: [u64; 6]) -> Outcome {
 /// (a negative ID) reads the time too, then gives `EINVAL` when it names
 /// no task ([`cpu_clock`]) and else `EPERM`, as no CPU clock can be set;
 /// a dynamic clock (`CLOCKFD`) reads it and gives `EINVAL`, as no file
-/// here is one. The other clocks give `EINVAL` before the time is read.
+/// here is one. An auxiliary clock ([`CLOCK_AUX`]) reads it, checks it as
+/// `settimeofday`'s (`EINVAL`), wants `CAP_SYS_TIME` (`EPERM`), and then is
+/// off (`ENODEV`), as Linux looks at the clock last. The other clocks give
+/// `EINVAL` before the time is read.
 fn sys_clock_settime(c: &mut Context<'_>, a: [u64; 6]) -> Outcome {
     outcome((|| {
         let id = a[0] as u32 as i32;
         if id < 0 {
             read_words::<2>(c.mem, a[1])?;
             return Err(cpu_clock(c, id, false).map_or_else(|e| e, |_| Errno::EPERM));
+        }
+        if (CLOCK_AUX..=CLOCK_AUX_LAST).contains(&id) {
+            let [seconds, nanos] = read_words::<2>(c.mem, a[1])?;
+            return Err(match set_time_of_day(Some((seconds, nanos))) {
+                Errno::EINVAL => Errno::EINVAL,
+                _ if may_set_time(c) => Errno::ENODEV,
+                _ => Errno::EPERM,
+            });
         }
         if id != 0 {
             return Err(Errno::EINVAL);
@@ -862,12 +888,86 @@ fn sys_clock_adjtime(c: &mut Context<'_>, a: [u64; 6]) -> Outcome {
             id if id < 0 && id & 7 == 3 => return Err(Errno::EINVAL),
             id if id < 0 => return Err(Errno::EOPNOTSUPP),
             1..=9 | 11 => return Err(Errno::EOPNOTSUPP),
+            CLOCK_AUX..=CLOCK_AUX_LAST => return Err(aux_adjtime(&timex, may_set_time(c))),
             _ => return Err(Errno::EINVAL),
         }
         let result = read_timex(c, &mut timex)?;
         copy_whole(c.mem, a[1], &timex)?;
         Ok(result)
     })())
+}
+
+/// Whether the caller has `CAP_SYS_TIME`, which an auxiliary clock's
+/// setting asks for before it finds the clock off ([`CLOCK_AUX`]).
+fn may_set_time(c: &Context<'_>) -> bool {
+    c.process
+        .credentials
+        .capable(crate::credentials::CAP_SYS_TIME)
+}
+
+/// `clock_adjtime` of an auxiliary clock, which is off ([`CLOCK_AUX`]):
+/// `timex` is checked as Linux checks it for such a clock, and then the
+/// clock is not there to read (`ENODEV`), and nothing is written back.
+/// A change wants `CAP_SYS_TIME` (`may`, else `EPERM`); `ADJ_ADJTIME` asks
+/// for `ADJ_OFFSET_SINGLESHOT` (`EINVAL`), and only `ADJ_OFFSET_SS_READ` is
+/// a read. Then a tick more than 10% off 10,000 microseconds, an offset to
+/// set whose part of a second is negative or a second or more, a frequency
+/// past range, a leap second, a TAI offset or PPS are `EINVAL`: an
+/// auxiliary clock has none of the last three.
+fn aux_adjtime(timex: &[u8; TIMEX_SIZE], may: bool) -> Errno {
+    const ADJ_OFFSET_SINGLESHOT: u32 = 0x0001;
+    const ADJ_FREQUENCY: u32 = 0x0002;
+    const ADJ_STATUS: u32 = 0x0010;
+    const ADJ_TAI: u32 = 0x0080;
+    const ADJ_SETOFFSET: u32 = 0x0100;
+    const ADJ_NANO: u32 = 0x2000;
+    const ADJ_OFFSET_READONLY: u32 = 0x2000;
+    const ADJ_TICK: u32 = 0x4000;
+    const ADJ_ADJTIME: u32 = 0x8000;
+    // STA_PPSFREQ, STA_PPSTIME, STA_INS and STA_DEL.
+    const STA_REFUSED: i32 = 0x0002 | 0x0004 | 0x0010 | 0x0020;
+    const PPM_SCALE: i64 = 1000 << 16;
+    let word = |at: usize| i64::from_le_bytes(timex[at..at + 8].try_into().unwrap_or_default());
+    let modes = u32::from_le_bytes(timex[..4].try_into().unwrap_or_default());
+    let status = i32::from_le_bytes(timex[40..44].try_into().unwrap_or_default());
+    if modes & ADJ_ADJTIME != 0 {
+        if modes & ADJ_OFFSET_SINGLESHOT == 0 {
+            return Errno::EINVAL;
+        }
+        if modes & ADJ_OFFSET_READONLY == 0 && !may {
+            return Errno::EPERM;
+        }
+    } else {
+        if modes != 0 && !may {
+            return Errno::EPERM;
+        }
+        // USER_HZ is 100.
+        if modes & ADJ_TICK != 0 && !(9_000..=11_000).contains(&word(88)) {
+            return Errno::EINVAL;
+        }
+    }
+    if modes & ADJ_SETOFFSET != 0 {
+        if !may {
+            return Errno::EPERM;
+        }
+        let second = if modes & ADJ_NANO != 0 {
+            1_000_000_000
+        } else {
+            1_000_000
+        };
+        if !(0..second).contains(&word(80)) {
+            return Errno::EINVAL;
+        }
+    }
+    let refused = (modes & ADJ_FREQUENCY != 0
+        && !(i64::MIN / PPM_SCALE..=i64::MAX / PPM_SCALE).contains(&word(16)))
+        || (modes & ADJ_STATUS != 0 && status & STA_REFUSED != 0)
+        || modes & ADJ_TAI != 0;
+    if refused {
+        Errno::EINVAL
+    } else {
+        Errno::ENODEV
+    }
 }
 
 /// `iopl(level)`: a level past 3 gives `EINVAL`, and the thread's own, 0,

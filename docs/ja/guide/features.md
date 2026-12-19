@@ -6441,6 +6441,16 @@ master の動作を確かめており、本物のカーネルとは比べてい�
   返します。動的な時計（`CLOCKFD`）では時刻を読んでから `EINVAL` を返します。ここには
   動的な時計のファイルがないためです。
 
+- 補助の時計 `CLOCK_AUX`（16）から `CLOCK_AUX_LAST`（23）は、CI のランナーのように
+  `CONFIG_POSIX_AUX_CLOCKS` で作ったカーネルと同じくあり、無効です。Linux でも root が
+  有効にするまでは無効です。`clock_gettime` で読むと `ENODEV` で、`clock_getres` は 1 ns を
+  返します。`clock_settime` は時刻を読んで `CLOCK_REALTIME` と同じく確かめ（`EINVAL`）、
+  `CAP_SYS_TIME` を求め（`EPERM`）、そのうえで `ENODEV` を返します。`clock_adjtime` は
+  構造体を読んで Linux と同じく確かめます。変更には `CAP_SYS_TIME` が要り（`EPERM`）、
+  範囲外のティック、設定するオフセット、周波数は `EINVAL` で、補助の時計にはないうるう秒、
+  TAI のオフセット、PPS も `EINVAL` です。そのうえで `ENODEV` を返し、何も書き戻しません。
+  `clock_nanosleep` と `timer_create` は、Linux でもどちらもないので `EOPNOTSUPP` です。
+
 - `sysinfo` は、空きが 4 GiB でスワップのない固定のメモリを返し、ホストのメモリは
   見せません。起動からの時間は単調時計の値で、Linux と同じく秒単位に切り上げます。
 

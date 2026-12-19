@@ -1047,6 +1047,8 @@ mod linux {
         processes_chroot => ("chroot", "process"),
         processes_chroot_names => ("chroot-names", "process", root),
         processes_clear_refs => ("clear-refs", "process", root),
+        // Sets the auxiliary clocks as root (ENODEV) and as nobody (EPERM).
+        processes_clock_aux => ("clock-aux", "process", root),
         processes_cloexec => ("cloexec", "process"),
         processes_clone3 => ("clone3", "process"),
         // Only master has clone3's CLONE_AUTOREAP and CLONE_NNP

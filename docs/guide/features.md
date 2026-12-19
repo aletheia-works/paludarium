@@ -602,15 +602,15 @@ kernel.
   the highest first, then every other task alike, nice and policy aside,
   and of one priority in the order they came, whatever their bitsets. A
   moved waiter goes behind the waiters of its priority at the other word.
-  Onto its own word,
-  a requeue leaves them where they are and counts each once, as Linux does
-  within one hash bucket. `WAKE_OP` changes `uaddr2` atomically by the
-  operation `val3` encodes (set, add, or, and-not or xor, its argument
-  optionally a shift of 1), wakes up to `val` waiters of `uaddr`, then up to
-  `val2` of `uaddr2` when its old value, as a signed `int`, compares true,
-  and gives how many it woke. An unknown operation gives `ENOSYS` before the
-  word is touched, an unknown comparison gives `ENOSYS` after it changed, and
-  a word it cannot write gives `EFAULT`, as x86's Linux does.
+  Onto its own word, a requeue leaves them where they are and counts each
+  once, as Linux does within one hash bucket. `WAKE_OP` changes `uaddr2`
+  atomically by the operation `val3` encodes (set, add, or, and-not or
+  xor, its argument optionally a shift of 1), wakes up to `val` waiters of
+  `uaddr`, then up to `val2` of `uaddr2` when its old value, as a signed
+  `int`, compares true, and gives how many it woke. An unknown operation
+  gives `ENOSYS` before the word is touched, an unknown comparison gives
+  `ENOSYS` after it changed, and a word it cannot write gives `EFAULT`, as
+  x86's Linux does.
 
 - The priority-inheritance locks `LOCK_PI`, `LOCK_PI2`, `TRYLOCK_PI` and
   `UNLOCK_PI` keep the owner's thread ID in the word, with `FUTEX_WAITERS`
@@ -7657,6 +7657,19 @@ kernel.
   when there is none) and gives `EPERM`, as no CPU clock can be set; a
   dynamic clock (`CLOCKFD`) reads the time and gives `EINVAL`, as no file
   here is one.
+
+- The auxiliary clocks, `CLOCK_AUX` (16) to `CLOCK_AUX_LAST` (23), of a
+  kernel built with `CONFIG_POSIX_AUX_CLOCKS` as the CI runners' is, are
+  there and off, as each is on Linux until root turns it on: reading one
+  with `clock_gettime` gives `ENODEV`, and `clock_getres` gives 1 ns.
+  `clock_settime` reads the time and checks it as for `CLOCK_REALTIME`
+  (`EINVAL`), wants `CAP_SYS_TIME` (`EPERM`), and then gives `ENODEV`.
+  `clock_adjtime` reads the structure and checks it as Linux does: a
+  change wants `CAP_SYS_TIME` (`EPERM`), a tick, an offset to set or a
+  frequency out of range is `EINVAL`, and so are a leap second, a TAI
+  offset and PPS, which an auxiliary clock has none of; then it gives
+  `ENODEV` and writes nothing back. `clock_nanosleep` and `timer_create`
+  give `EOPNOTSUPP`, as Linux has neither on them.
 
 - `sysinfo` reports a fixed 4 GiB of free memory and no swap, without
   revealing the host's; the uptime is the monotonic clock's, rounded up to

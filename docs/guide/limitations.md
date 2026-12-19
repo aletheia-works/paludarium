@@ -1773,18 +1773,20 @@ still follow 7.0 and are moving to master
     another thread's: 1 ns on Linux, 1 µs on macOS, and on Windows its
     scheduler's tick, about 15.6 ms.
   - The time cannot be set: `settimeofday`, `clock_settime` and an
-    `adjtimex` or `clock_adjtime` that changes something give `EPERM` even
-    to a caller with `CAP_SYS_TIME`, where Linux sets the clock, its time
-    zone or its NTP state, so the NTP state is only ever read: the host's on
-    native Linux, and elsewhere the one Linux starts with. The host's state
+    `adjtimex` or `clock_adjtime` that changes something (on any clock but
+    an auxiliary one, which is off) give `EPERM` even to a caller with
+    `CAP_SYS_TIME`, where Linux sets the clock, its time zone or its NTP
+    state, so the NTP state is only ever read: the host's on native Linux,
+    and elsewhere the one Linux starts with. The host's state
     is read at each call, so two reads can differ when the host's time
     daemon changes it in between (chrony, for one, moves the tick by a few
     microseconds); a comparison with a native run therefore matches only
     while the host leaves it as it is. Where the host's sandbox refuses
     even that read (Docker's default seccomp profile without
     `CAP_SYS_TIME`), a native `adjtimex` gives `EPERM`, while here it reads
-    the state Linux starts with. The auxiliary clocks (`CLOCK_AUX`) are not
-    there.
+    the state Linux starts with. The auxiliary clocks (`CLOCK_AUX`) cannot
+    be turned on, as there is no `/sys/kernel/time/aux_clocks`, so they
+    stay off, as they start on Linux (see [Features](./features.md)).
   - The host's I/O ports cannot be used: `iopl` above level 0 and `ioperm`
     turning ports on give `EPERM` even to a caller with `CAP_SYS_RAWIO`, as
     a kernel locked down against port access gives, where Linux without

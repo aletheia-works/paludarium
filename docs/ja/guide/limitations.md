@@ -1398,7 +1398,8 @@ paludarium は、まだ若いプロジェクトです。次のことは、今は
     ほかのスレッドの時間を示す細かさで、Linux では 1 ns、macOS では 1 µs、Windows では
     スケジューラのティック（約 15.6 ms）です。
   - 時刻は設定できません。`settimeofday`、`clock_settime`、何かを変える `adjtimex` と
-    `clock_adjtime` は、`CAP_SYS_TIME` を持つ呼び出し元にも `EPERM` を返します。Linux は時計、
+    `clock_adjtime` は（無効の補助の時計を除き）、`CAP_SYS_TIME` を持つ呼び出し元にも `EPERM`
+    を返します。Linux は時計、
     タイムゾーン、NTP の状態を設定します。そのため NTP の状態は読むだけです。ネイティブの
     Linux ではホストのもので、それ以外では Linux が起動したときのままです。ホストの状態は
     呼び出しのたびに読むので、その間にホストの時刻デーモンが変えれば（たとえば chrony は
@@ -1406,7 +1407,8 @@ paludarium は、まだ若いプロジェクトです。次のことは、今は
     実行との比較は、ホストが状態を変えない間だけ一致します。ホストのサンドボックスがその読み取りも
     拒む場合（`CAP_SYS_TIME` のない Docker の既定の seccomp プロファイル）、ネイティブの
     `adjtimex` は `EPERM` を返しますが、ここでは Linux が起動したときの状態を読みます。補助の
-    時計（`CLOCK_AUX`）はありません。
+    時計（`CLOCK_AUX`）は、`/sys/kernel/time/aux_clocks` がないので有効にできず、Linux の
+    起動時と同じく無効のままです（[機能](./features.md)を参照）。
   - ホストの I/O ポートは使えません。レベル 0 を超える `iopl` と、ポートを使えるようにする
     `ioperm` は、`CAP_SYS_RAWIO` を持つ呼び出し元にも、ポートへのアクセスをロックダウンした
     カーネルと同じく `EPERM` を返します。ロックダウンのない Linux は許します。プロセス

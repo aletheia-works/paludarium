@@ -18892,6 +18892,107 @@ static int timer_restore_ids_case(const char *self) {
 #define ADJ_ADJTIME 0x8000
 #endif
 static long ts_call(long n, long a, long b) { return syscall(n, a, b) ? -errno : 0; }
+/* clock_settime and clock_adjtime of an auxiliary clock that is off: the
+ * request is checked, a change wants CAP_SYS_TIME (EPERM), and then the clock
+ * is not there (ENODEV); nothing is written back. */
+static void aux_set_rows(long id, const char *who) {
+    struct timespec now, wide;
+    clock_gettime(CLOCK_REALTIME, &now);
+    wide = (struct timespec){now.tv_sec, 1000000000L};
+    long set = ts_call(SYS_clock_settime, id, (long)&now);
+    long set_wide = ts_call(SYS_clock_settime, id, (long)&wide);
+    long set_fault = ts_call(SYS_clock_settime, id, 8);
+    printf("clock %ld %s settime=%ld wide=%ld fault=%ld\n", id, who, set, set_wide, set_fault);
+    struct {
+        const char *name;
+        unsigned modes;
+        int status;
+        long freq, part, tick;
+    } adj[] = {
+        {"read", 0, 0, 0, 0, 0},
+        {"ss-read", ADJ_OFFSET_SS_READ, 0, 0, 0, 0},
+        {"adjtime-alone", ADJ_ADJTIME, 0, 0, 0, 0},
+        {"adjtime-change", ADJ_ADJTIME | ADJ_OFFSET_SINGLESHOT, 0, 0, 0, 0},
+        {"change", ADJ_OFFSET_SINGLESHOT, 0, 0, 0, 0},
+        {"tick", ADJ_TICK, 0, 0, 0, 10000},
+        {"tick-past", ADJ_TICK, 0, 0, 0, 8999},
+        {"setoffset", ADJ_SETOFFSET, 0, 0, 999999, 0},
+        {"setoffset-past", ADJ_SETOFFSET, 0, 0, 1000000, 0},
+        {"setoffset-nano", ADJ_SETOFFSET | ADJ_NANO, 0, 0, 1000000, 0},
+        {"ss-read-status", ADJ_OFFSET_SS_READ | ADJ_STATUS, 0, 0, 0, 0},
+        {"ss-read-leap", ADJ_OFFSET_SS_READ | ADJ_STATUS, STA_INS, 0, 0, 0},
+        {"ss-read-pps", ADJ_OFFSET_SS_READ | ADJ_STATUS, STA_PPSTIME, 0, 0, 0},
+        {"ss-read-tai", ADJ_OFFSET_SS_READ | ADJ_TAI, 0, 0, 0, 0},
+        {"ss-read-freq", ADJ_OFFSET_SS_READ | ADJ_FREQUENCY, 0, 5, 0, 0},
+        {"ss-read-freq-past", ADJ_OFFSET_SS_READ | ADJ_FREQUENCY, 0, LONG_MAX, 0, 0},
+        {"ss-read-setoffset", ADJ_OFFSET_SS_READ | ADJ_SETOFFSET, 0, 0, 0, 0},
+    };
+    printf("clock %ld %s adjtime", id, who);
+    for (unsigned j = 0; j < sizeof adj / sizeof *adj; j++) {
+        struct timex t;
+        memset(&t, 0, sizeof t);
+        t.modes = adj[j].modes;
+        t.status = adj[j].status;
+        t.freq = adj[j].freq;
+        t.time.tv_usec = adj[j].part;
+        t.tick = adj[j].tick;
+        t.offset = 77;
+        long r = ts_call(SYS_clock_adjtime, id, (long)&t);
+        printf(" %s=%ld", adj[j].name, r);
+        /* Nothing is written back. */
+        if (t.offset != 77) printf("(written)");
+    }
+    long adj_fault = ts_call(SYS_clock_adjtime, id, 8);
+    printf(" fault=%ld\n", adj_fault);
+}
+/* The auxiliary clocks, CLOCK_AUX (16) to CLOCK_AUX_LAST (23), of a kernel
+ * built with CONFIG_POSIX_AUX_CLOCKS: each is off until root turns it on in
+ * /sys/kernel/time/aux_clocks, so it cannot be read (ENODEV) but has a
+ * resolution. 15 and 24 are no clock (EINVAL). Nothing here turns one on, so
+ * setting one as root changes nothing. */
+static int clock_aux_case(void) {
+    for (long id = 15; id <= 24; id++) {
+        struct timespec ts = {7, 7};
+        long get = ts_call(SYS_clock_gettime, id, (long)&ts);
+        long fault = ts_call(SYS_clock_gettime, id, 8);
+        printf("clock %ld gettime=%ld fault=%ld", id, get, fault);
+        ts = (struct timespec){7, 7};
+        long res = ts_call(SYS_clock_getres, id, (long)&ts);
+        long none = ts_call(SYS_clock_getres, id, 0);
+        long bad = ts_call(SYS_clock_getres, id, 8);
+        printf(" getres=%ld res=%ld.%09ld null=%ld fault=%ld\n", res, (long)ts.tv_sec,
+               ts.tv_nsec, none, bad);
+    }
+    long clocks[] = {16, 23};
+    for (unsigned i = 0; i < 2; i++) {
+        long id = clocks[i];
+        /* Setting or adjusting one: as root, then as nobody in a child. */
+        aux_set_rows(id, "root");
+        fflush(stdout);
+        pid_t child = fork();
+        if (child < 0) return 80;
+        if (!child) {
+            if (setgroups(0, NULL) || setresgid(65534, 65534, 65534) ||
+                setresuid(65534, 65534, 65534))
+                _exit(90);
+            aux_set_rows(id, "nobody");
+            fflush(stdout);
+            _exit(0);
+        }
+        int status;
+        if (waitpid(child, &status, 0) != child) return 81;
+        printf("clock %ld nobody status=%d\n", id, status);
+        /* No sleeps or timers on them. */
+        struct timespec nap = {0, 1};
+        long sleep = syscall(SYS_clock_nanosleep, id, 0, &nap, NULL) ? -errno : 0;
+        long sleep_fault = syscall(SYS_clock_nanosleep, id, 0, 8, NULL) ? -errno : 0;
+        timer_t timer;
+        long create = syscall(SYS_timer_create, id, NULL, &timer) ? -errno : 0;
+        printf("clock %ld nanosleep=%ld fault=%ld timer_create=%ld\n", id, sleep, sleep_fault,
+               create);
+    }
+    return 0;
+}
 static int time_set_case(void) {
     struct timex t;
     memset(&t, 0x5a, sizeof t);
@@ -57982,6 +58083,7 @@ int main(int argc, char **argv) {
     if (!strcmp(mode, "mincore")) return mincore_cases();
     if (!strcmp(mode, "pagemap")) return pagemap_case();
     if (!strcmp(mode, "clear-refs")) return clear_refs_case();
+    if (!strcmp(mode, "clock-aux")) return clock_aux_case();
     if (!strcmp(mode, "map-count")) return map_count_case();
     if (!strcmp(mode, "hiwater")) return hiwater_case();
     if (!strcmp(mode, "fault-around")) return fault_around_case();

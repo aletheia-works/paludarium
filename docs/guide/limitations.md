@@ -313,10 +313,12 @@ still follow 7.0 and are moving to master
   memory. `OutNoRoutes` leaves out a listener's answer to a SYN that
   finds no route back (`inet_csk_route_req`) and an ICMPv6 error that
   finds none (`icmpv6_xrlim_allow`), as here an answer that goes nowhere
-  looks up no route of its own. Of `netstat`, every count but `TCPWinProbe` is 0: nothing here
-  counts the other items of `TcpExt` (such as TCP's timeouts, SYNs sent
-  again, challenge ACKs and full listen queues), of `IpExt` (IP's octets and packets by kind) or of
-  `MPTcpExt` (there are no MPTCP sockets). `TCPRetransFail` is 0 as on
+  looks up no route of its own. Of `netstat`, the counts the
+  [features](./features) name are counted, and the others are 0: nothing
+  here counts the other items of `TcpExt` (such as full listen queues),
+  of `IpExt` (IP's octets and packets by kind) or of `MPTcpExt` (there
+  are no MPTCP sockets). `TCPTimeouts` and `TCPSynRetrans` leave out a
+  client's own SYN sent again after a timeout. `TCPRetransFail` is 0 as on
   Linux, which counts a retransmission that fails only once its route is
   found (a queue's or a filter's drop), as none here does.
   TCP's segments are those of the guest's own connections, on

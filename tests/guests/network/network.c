@@ -935,6 +935,36 @@ static void shake_both(int c, int s, unsigned in) {
     if (s >= 0) loss_info("server", s, came);
     loss_again |= loss_word(c, 140) != in;
 }
+/* The counts of TcpExt: in /proc/net/netstat named in `names`, into
+   `counts`; -1 for one not found. */
+static void tcp_ext(const char *const *names, int n, long *counts) {
+    static char text[16384];
+    int fd = open("/proc/net/netstat", O_RDONLY);
+    long got = read(fd, text, sizeof text - 1);
+    close(fd);
+    text[got < 0 ? 0 : got] = 0;
+    char *head = strstr(text, "TcpExt:");
+    char *values = head ? strstr(head + 1, "TcpExt:") : NULL;
+    for (int i = 0; i < n; i++) {
+        counts[i] = -1;
+        if (!values) continue;
+        size_t len = strlen(names[i]);
+        char *value = values + 7;
+        for (char *name = head + 7; *name && *name != '\n' && value;) {
+            while (*name == ' ') name++;
+            if (!strncmp(name, names[i], len) && (name[len] == ' ' || name[len] == '\n')) {
+                counts[i] = strtol(value, NULL, 10);
+                break;
+            }
+            while (*name && *name != ' ' && *name != '\n') name++;
+            value = strchr(value + 1, ' ');
+        }
+    }
+}
+/* The items of TcpExt: that a handshake's SYN-ACK sent again moves. */
+static const char *const shake_items[] = {"TCPTimeouts", "TCPSynRetrans", "TCPSYNChallenge", "TCPChallengeACK",
+                                          "TCPACKSkippedChallenge"};
+#define SHAKE_ITEMS (int)(sizeof shake_items / sizeof *shake_items)
 /* What `sock_diag` tells of the requests (`TCP_SYN_RECV`) of `port`. */
 static void shake_requests(int port) {
     struct {
@@ -989,9 +1019,14 @@ static void shake_step(int step, int l, int port) {
         close(s);
         close(c);
         break;
-    case 1:
+    case 1: {
         /* The SYN-ACK goes again, and its answer is dropped too; lifted,
-           the next one's is not. */
+           the next one's is not. Each run of the request's timer counts
+           (TCPTimeouts) and each SYN-ACK sent again (TCPSynRetrans); the
+           connected client counts each that comes (TCPSYNChallenge) and
+           answers each (TCPChallengeACK), as they come seconds apart. */
+        long before[SHAKE_ITEMS], after[SHAKE_ITEMS];
+        tcp_ext(shake_items, SHAKE_ITEMS, before);
         LOSS(l, loss_bare);
         c = fresh_client(port, &result);
         loss_wait(c, 140, 2);
@@ -1007,9 +1042,13 @@ static void shake_step(int step, int l, int port) {
         loss_wait(s, RECEIVED, 5);
         loss_wait(c, UNACKED, 0);
         shake_both(c, s, 4);
+        tcp_ext(shake_items, SHAKE_ITEMS, after);
+        for (int i = 0; i < SHAKE_ITEMS; i++)
+            loss_say("  %s+%ld\n", shake_items[i], before[i] < 0 || after[i] < 0 ? -1 : after[i] - before[i]);
         close(s);
         close(c);
         break;
+    }
     case 2:
         /* An end opens it too. */
         LOSS(l, loss_bare);

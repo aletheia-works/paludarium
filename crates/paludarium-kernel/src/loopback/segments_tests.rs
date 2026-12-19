@@ -514,6 +514,105 @@ fn a_retransmission_with_no_route_counts_over_ipv6() {
     }
 }
 
+/// Each retransmission timeout counts in `TCPTimeouts`, the one that
+/// ends the connection too (`tcp_retransmit_timer`); the loss probe that
+/// goes first does not (`tcp_send_loss_probe`). Each but the last sends
+/// the data again, as the loss probe does.
+#[test]
+fn each_retransmission_timeout_counts() {
+    let mut f = flows();
+    f.set_user_timeout(0, 1000, 0);
+    f.set_paths([Path::NoCarrier, Path::Open], 0);
+    write(&mut f, 0, 100, PLAIN, 0);
+    f.take_counted_ext();
+    f.take_counted();
+    let (mut timeouts, mut resent) = (0, 0);
+    while f.verdict(0).is_none() {
+        let Some((_, at)) = f.counts(0, f.now).timer else {
+            panic!("no timer");
+        };
+        f.advance(at);
+        for (item, count) in f.take_counted_ext().concat() {
+            assert_eq!(item, TcpExt::Timeouts);
+            timeouts += count;
+        }
+        resent += f.take_counted()[0][Tcp::RetransSegs as usize];
+    }
+    assert!(timeouts > 1);
+    assert_eq!(timeouts, resent);
+}
+
+/// A SYN-ACK that comes to a connected side counts in `TCPSYNChallenge`,
+/// and its answer in `TCPChallengeACK`; one less than 500 ms after the
+/// last answer, to it or to a segment out of the window, which share
+/// their limit (`last_oow_ack_time`), is not answered and counts in
+/// `TCPACKSkippedChallenge`.
+#[test]
+fn a_syn_is_challenged_once_in_500_ms() {
+    let mut f = flows();
+    f.take_counted_ext();
+    f.challenge(0);
+    f.challenge(0);
+    assert_eq!(
+        f.take_counted_ext(),
+        [
+            vec![
+                (TcpExt::SynChallenge, 2),
+                (TcpExt::ChallengeAck, 1),
+                (TcpExt::AckSkippedChallenge, 1)
+            ],
+            vec![]
+        ]
+    );
+    f.advance(f.now + CHALLENGE);
+    f.challenge(0);
+    assert_eq!(
+        f.take_counted_ext(),
+        [
+            vec![(TcpExt::SynChallenge, 1), (TcpExt::ChallengeAck, 1)],
+            vec![]
+        ]
+    );
+}
+
+/// A window probe's answer holds back the answer to a SYN-ACK that comes
+/// at once: they share one limit (`last_oow_ack_time`).
+#[test]
+fn a_probe_s_answer_holds_back_a_challenge() {
+    let mut f = flows();
+    let (first, _) = shut(&mut f);
+    f.advance(first);
+    f.take_counted_ext();
+    f.challenge(1);
+    assert_eq!(
+        f.take_counted_ext(),
+        [
+            vec![],
+            vec![(TcpExt::SynChallenge, 1), (TcpExt::AckSkippedChallenge, 1)]
+        ]
+    );
+}
+
+/// A window probe that comes less than 500 ms after the last answer to
+/// one is not answered, and counts in `TCPACKSkippedSeq`
+/// (`tcp_oow_rate_limited`).
+#[test]
+fn a_probe_too_soon_to_answer_counts_skipped() {
+    let mut f = flows();
+    let (first, _) = shut(&mut f);
+    f.advance(first);
+    f.take_counted_ext();
+    let second = first + 2 * first;
+    f.advance(second);
+    assert_eq!(
+        f.take_counted_ext(),
+        [
+            vec![(TcpExt::WinProbe, 1)],
+            vec![(TcpExt::AckSkippedSeq, 1)]
+        ]
+    );
+}
+
 #[test]
 fn a_delayed_acknowledgement_s_time_grows_to_200_ms() {
     let mut f = flows();

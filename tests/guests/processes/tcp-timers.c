@@ -11,7 +11,9 @@
    is not sent, and the probe timer (4) asks for the window. With
    TCP_USER_TIMEOUT the connection ends that long after the
    first probe with ETIMEDOUT, though the receiver answers the probes
-   (tcp_probe_timer), and /proc/net/netstat's TCPWinProbe has grown. */
+   (tcp_probe_timer), and /proc/net/netstat's TCPWinProbe has grown, as
+   has TCPACKSkippedSeq: the second probe comes less than 500 ms after the
+   first's answer, and is not answered (tcp_oow_rate_limited). */
 #define _GNU_SOURCE
 #include <arpa/inet.h>
 #include <errno.h>
@@ -87,8 +89,9 @@ static struct shown by_diag(int from, int to) {
     if (a.type != SOCK_DIAG_BY_FAMILY) return (struct shown){-2, 0};
     return (struct shown){a.timer, a.wqueue};
 }
-/* TcpExt:'s TCPWinProbe in /proc/net/netstat, or -1. */
-static long win_probes(void) {
+/* TcpExt:'s `item` in /proc/net/netstat, or -1. */
+static long tcp_ext(const char *item) {
+    size_t len = strlen(item);
     static char text[16384];
     int fd = open("/proc/net/netstat", O_RDONLY);
     long n = read(fd, text, sizeof text - 1);
@@ -100,7 +103,7 @@ static long win_probes(void) {
     int place = -1, at = 0;
     for (char *name = names + 7; *name && *name != '\n'; at++) {
         while (*name == ' ') name++;
-        if (!strncmp(name, "TCPWinProbe", 11) && (name[11] == ' ' || name[11] == '\n')) place = at;
+        if (!strncmp(name, item, len) && (name[len] == ' ' || name[len] == '\n')) place = at;
         while (*name && *name != ' ' && *name != '\n') name++;
     }
     if (place < 0) return -1;
@@ -203,7 +206,7 @@ int main(void) {
     unsigned timeout = 1000;
     printf("user timeout=%ld\n",
            result(setsockopt(sender, IPPROTO_TCP, TCP_USER_TIMEOUT, &timeout, sizeof timeout)));
-    long probes_before = win_probes();
+    long probes_before = tcp_ext("TCPWinProbe"), skipped_before = tcp_ext("TCPACKSkippedSeq");
     static char chunk[65536];
     long sent;
     while ((sent = send(sender, chunk, sizeof chunk, MSG_DONTWAIT)) > 0) {
@@ -218,7 +221,8 @@ int main(void) {
     socklen_t len = sizeof error;
     getsockopt(sender, SOL_SOCKET, SO_ERROR, &error, &len);
     printf("a full window: ended=%d SO_ERROR=%d\n", polled > 0, error);
-    long probes_after = win_probes();
+    long probes_after = tcp_ext("TCPWinProbe"), skipped_after = tcp_ext("TCPACKSkippedSeq");
     printf("a full window: TCPWinProbe grew=%d\n", probes_before >= 0 && probes_after > probes_before);
+    printf("a full window: TCPACKSkippedSeq grew=%d\n", skipped_before >= 0 && skipped_after > skipped_before);
     return 0;
 }

@@ -467,6 +467,7 @@ pub(crate) enum TcpExt {
     ChallengeAck = 85,
     SynChallenge = 86,
     SynRetrans = 100,
+    AckSkippedSeq = 108,
     AckSkippedChallenge = 111,
     WinProbe = 112,
 }
@@ -764,6 +765,7 @@ mod tests {
             (TcpExt::ChallengeAck, "TCPChallengeACK"),
             (TcpExt::SynChallenge, "TCPSYNChallenge"),
             (TcpExt::SynRetrans, "TCPSynRetrans"),
+            (TcpExt::AckSkippedSeq, "TCPACKSkippedSeq"),
             (TcpExt::AckSkippedChallenge, "TCPACKSkippedChallenge"),
             (TcpExt::WinProbe, "TCPWinProbe"),
         ] {

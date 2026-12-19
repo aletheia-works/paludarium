@@ -23,6 +23,8 @@
      Each try counts in Ip's OutNoRoutes too (ip_queue_xmit), where the
      retransmissions of the second case count nothing
      (inet_sk_rebuild_header).
+   Each retransmission timeout counts in TCPTimeouts, the ones that find
+   no route too (tcp_retransmit_timer).
    Before all that, while A has no route to B, a connect or a send of TCP
    or UDP is ENETUNREACH and counts in OutNoRoutes (ip_route_connect,
    udp_sendmsg); an IPv6 socket's to an IPv4-mapped address counts there
@@ -301,6 +303,22 @@ static void ends(int c, const char *label) {
     printf("A: %s: poll=%d revents=%#x SO_ERROR=%d\n", label, polled, polled > 0 ? ready.revents : 0, error);
     printf("A: %s: write after=%ld\n", label, result(send(c, "late", 4, MSG_NOSIGNAL)));
 }
+/* TcpExt:'s `item` in /proc/net/netstat, or -1. */
+static long tcp_ext(const char *item) {
+    char names[16384], values[16384];
+    long found = -1;
+    FILE *f = fopen("/proc/net/netstat", "r");
+    if (!f) return -errno;
+    while (fgets(names, sizeof names, f) && fgets(values, sizeof values, f)) {
+        if (strncmp(names, "TcpExt: ", 8)) continue;
+        char *n_at, *v_at;
+        char *n = strtok_r(names + 8, " \n", &n_at), *v = strtok_r(values + 8, " \n", &v_at);
+        for (; n && v; n = strtok_r(NULL, " \n", &n_at), v = strtok_r(NULL, " \n", &v_at))
+            if (!strcmp(n, item)) found = strtol(v, NULL, 10);
+    }
+    fclose(f);
+    return found;
+}
 /* Ip's OutNoRoutes in /proc/net/snmp, or Ip6OutNoRoutes in snmp6 if v6,
    of the namespace the process is in. */
 static long no_routes(int v6) {
@@ -414,7 +432,7 @@ int main(int argc, char **argv) {
     /* A's address, and with it A's route to B, goes too, before the first
        retransmission. */
     c = connection("route gone");
-    long counted = no_routes(0);
+    long counted = no_routes(0), timeouts = tcp_ext("TCPTimeouts");
     b_does("P");
     printf("A: route gone: write=%ld\n", result(write(c, "lost", 4)));
     pause_ms(50);
@@ -422,6 +440,8 @@ int main(int argc, char **argv) {
     ends(c, "route gone");
     counted = no_routes(0) - counted;
     printf("A: route gone: OutNoRoutes+%ld\n", counted);
+    long timed_out = tcp_ext("TCPTimeouts");
+    printf("A: route gone: TCPTimeouts grew=%d\n", timeouts >= 0 && timed_out > timeouts);
     close(c);
     address(ctl, A_INDEX, "10.78.0.1", "add 10.78.0.1/24 again");
     b_does("p");

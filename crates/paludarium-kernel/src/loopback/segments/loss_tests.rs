@@ -591,6 +591,29 @@ fn a_request_waits_for_an_acknowledgement() {
     assert_eq!(r.counts(1).retransmitted, 2);
 }
 
+/// Each run of a request's timer counts in `TCPTimeouts`, the one that
+/// drops it too (`tcp_syn_ack_timeout`), and each SYN-ACK it sends again
+/// in `TCPSynRetrans` (`tcp_rtx_synack`); each comes to the connected
+/// client, which counts it in `TCPSYNChallenge` and its answer in
+/// `TCPChallengeACK`.
+#[test]
+fn a_request_s_timeouts_and_challenges_count() {
+    use crate::snmp::TcpExt;
+    let mut r = Run::new();
+    r.filter(1, Some(DROP_BARE));
+    r.flows.handshake(r.now);
+    r.flows.take_counted_ext();
+    r.until(70_000);
+    assert_eq!(r.flows.request(), Request::Dropped);
+    assert_eq!(
+        r.flows.take_counted_ext(),
+        [
+            vec![(TcpExt::SynChallenge, 5), (TcpExt::ChallengeAck, 5)],
+            vec![(TcpExt::Timeouts, 6), (TcpExt::SynRetrans, 5)]
+        ]
+    );
+}
+
 #[test]
 fn data_opens_a_request() {
     let mut r = Run::new();

@@ -3529,6 +3529,19 @@ kernel.
   descriptors work as before, a child of `fork` keeps it, and `chdir` or
   `fchdir` of a directory leaves it.
 
+- `fchroot(FD_FAILFS_ROOT)` (b1221afa31cc) makes the root of failfs the
+  root of the tasks that share it. Without `CAP_SYS_CHROOT` the caller
+  needs `no_new_privs` (`EPERM`), a working directory no other task shares
+  (`EINVAL`) and a root that is its mount namespace's (`EPERM`). From
+  there every absolute path, `/` itself and a link's absolute target too,
+  is `EOPNOTSUPP`. Names from the working directory and directory
+  descriptors are found as before, and `..` goes up to the mount
+  namespace's root. `getcwd` marks the working directory unreachable, or
+  gives `/` when it is failfs's root too, and `/proc/<pid>/root` reads
+  `failfs:/`. The task counts as chrooted (no user namespace), the root
+  stays through a new mount namespace, and `chroot` or `fchroot` of a
+  directory, or `setns` into a mount namespace, leaves it.
+
 - `chroot` gives the tasks that share the caller's working directory
   (`CLONE_FS`) a root of their own, as Linux's `set_fs_root`, after its
   checks: the path's lookup (`ENOENT`, `ENOTDIR`, `ELOOP`, `EACCES`), search

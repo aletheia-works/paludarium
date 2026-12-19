@@ -1921,6 +1921,9 @@ pub(super) fn link(task: &Task, entry: TaskEntry) -> Option<Result<Vec<u8>, Errn
             Some(super::FAILFS_NAME.to_vec())
         }
         TaskEntry::Cwd => task.holds().then(|| task.public.files.cwd()).flatten(),
+        TaskEntry::Root if task.holds() && task.public.files.root_in_failfs() => {
+            Some(super::FAILFS_NAME.to_vec())
+        }
         TaskEntry::Root => task.holds().then(|| task.public.files.root()).flatten(),
         TaskEntry::Namespace(entry) => namespace(task, entry).map(|namespace| namespace.link()),
         _ => return None,

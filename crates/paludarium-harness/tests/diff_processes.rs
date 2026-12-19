@@ -735,6 +735,9 @@ mod linux {
         // Only master has FD_FAILFS_ROOT (cdf930a00949); one child runs as
         // nobody.
         failfs_cwd => ("failfs-cwd", "failfs-cwd", root, latest),
+        // Only master has FD_FAILFS_ROOT (cdf930a00949); one child runs as
+        // nobody.
+        failfs_root => ("failfs-root", "failfs-root", root, latest),
         // Its groups and marks need CAP_SYS_ADMIN.
         fanotify_access_perm => ("fanotify-access-perm", "fanotify", root),
         // Its groups and marks need CAP_SYS_ADMIN.

@@ -23668,9 +23668,9 @@ fn chroot_keeps_paths_to_the_new_root() {
 }
 /// Linux master's `fchroot` makes a descriptor's directory the root, as
 /// `chroot` does a path's: the flags are checked first (`EINVAL`), then the
-/// descriptor (`EBADF`, `FD_FAILFS_ROOT` too here), an `O_PATH` one too,
-/// then a directory (`ENOTDIR`), then search permission (`EACCES`), then
-/// `CAP_SYS_CHROOT` (`EPERM`). The directory is the one the descriptor
+/// descriptor (`EBADF`, a negative number but `FD_FAILFS_ROOT` too), an
+/// `O_PATH` one too, then a directory (`ENOTDIR`), then search permission
+/// (`EACCES`), then `CAP_SYS_CHROOT` (`EPERM`). The directory is the one the descriptor
 /// holds, renamed since, and the working directory stays where it is.
 #[test]
 fn fchroot_makes_a_descriptors_directory_the_root() {
@@ -23726,7 +23726,7 @@ fn fchroot_makes_a_descriptors_directory_the_root() {
     assert_eq!(f.ret(FCHROOT, &[jail, 1]), errno(Errno::EINVAL));
     assert_eq!(f.ret(FCHROOT, &[99, 0]), errno(Errno::EBADF));
     assert_eq!(
-        f.ret(FCHROOT, &[(-10004i64) as u64, 0]),
+        f.ret(FCHROOT, &[(-10005i64) as u64, 0]),
         errno(Errno::EBADF)
     );
     assert_eq!(f.ret(FCHROOT, &[file, 0]), errno(Errno::ENOTDIR));
@@ -23902,6 +23902,176 @@ fn a_working_directory_in_failfs_refuses_every_lookup() {
         .unwrap();
     assert_eq!(f.ret(81, &[FAILFS_ROOT]), 0);
     assert_eq!(cwd(&mut f), b"(unreachable)/");
+}
+/// Linux master's `fchroot(FD_FAILFS_ROOT)` makes failfs's root the root:
+/// every absolute path, `/` itself and a link's absolute target too, is
+/// `EOPNOTSUPP`, while names from the working directory and directory
+/// descriptors are found as before and `..` goes up to the mount
+/// namespace's root. `getcwd` names the working directory as
+/// unreachable, or `/` once it is failfs's root too, `/proc/self/root`
+/// reads `failfs:/`, and `fchroot` of a directory leaves it.
+#[test]
+fn a_root_in_failfs_refuses_every_absolute_path() {
+    const FCHROOT: u64 = 472;
+    const FAILFS_ROOT: u64 = -10004i64 as u64;
+    const O_PATH: u64 = 0o10000000;
+    let mut f = fixture();
+    let s = |f: &mut Fixture, at: u64, text: &[u8]| -> u64 {
+        let mut bytes = text.to_vec();
+        bytes.push(0);
+        f.mem.write(GuestAddr(DATA + at), &bytes).unwrap();
+        DATA + at
+    };
+    let cwd = |f: &mut Fixture| -> Vec<u8> {
+        let n = f.ret(79, &[DATA + 0x1000, 256]);
+        let mut out = vec![0; n as usize];
+        f.mem.read(GuestAddr(DATA + 0x1000), &mut out).unwrap();
+        out.pop();
+        out
+    };
+    let link = |f: &mut Fixture, path: &[u8]| -> Vec<u8> {
+        let p = s(f, 0, path);
+        let n = f.ret(89, &[p, DATA + 0x1000, 256]);
+        let mut out = vec![0; n as usize];
+        f.mem.read(GuestAddr(DATA + 0x1000), &mut out).unwrap();
+        out
+    };
+    let p = s(&mut f, 0, b"/w");
+    assert_eq!(f.ret(83, &[p, 0o755]), 0);
+    let p = s(&mut f, 0, b"/w/f");
+    let fd = f.ret(2, &[p, 0o101, 0o644]);
+    f.ret(3, &[fd]);
+    for (target, name) in [
+        (&b"/w/f"[..], &b"/w/abs"[..]),
+        (b"f", b"/w/rel"),
+        (b"/", b"/w/slash"),
+    ] {
+        let t = s(&mut f, 0x100, target);
+        let p = s(&mut f, 0, name);
+        assert_eq!(f.ret(88, &[t, p]), 0);
+    }
+    let p = s(&mut f, 0, b"/");
+    let top = f.ret(2, &[p, O_PATH | 0o200000, 0]);
+    assert!((top as i64) >= 0);
+    let p = s(&mut f, 0, b"/w");
+    assert_eq!(f.ret(80, &[p]), 0);
+    assert_eq!(f.ret(FCHROOT, &[FAILFS_ROOT, 1]), errno(Errno::EINVAL));
+    assert_eq!(f.ret(FCHROOT, &[FAILFS_ROOT, 0]), 0);
+    // Every absolute path, `/` itself too.
+    for name in [&b"/w/f"[..], b"/", b"//w"] {
+        let p = s(&mut f, 0, name);
+        assert_eq!(f.ret(2, &[p, 0, 0]), errno(Errno::EOPNOTSUPP));
+        assert_eq!(f.ret(4, &[p, DATA + 0x400]), errno(Errno::EOPNOTSUPP));
+        assert_eq!(f.ret(2, &[p, O_PATH, 0]), errno(Errno::EOPNOTSUPP));
+    }
+    // A link's absolute target, from the root it would start at again.
+    for name in [&b"abs"[..], b"slash"] {
+        let p = s(&mut f, 0, name);
+        assert_eq!(f.ret(2, &[p, 0, 0]), errno(Errno::EOPNOTSUPP));
+        assert_eq!(f.ret(4, &[p, DATA + 0x400]), errno(Errno::EOPNOTSUPP));
+        assert_eq!(f.ret(6, &[p, DATA + 0x400]), 0);
+    }
+    // Names from the working directory, a relative link and `..` up to
+    // the namespace's root, and a directory descriptor.
+    for name in [&b"f"[..], b"rel", b"../w/f", b"../../../w/f"] {
+        let p = s(&mut f, 0, name);
+        assert_eq!(f.ret(4, &[p, DATA + 0x400]), 0);
+    }
+    let p = s(&mut f, 0, b"w/f");
+    assert_eq!(f.ret(262, &[top, p, DATA + 0x400, 0]), 0);
+    assert_eq!(cwd(&mut f), b"(unreachable)/w");
+    assert_eq!(link(&mut f, b"../proc/self/root"), b"failfs:/");
+    let p = s(&mut f, 0, b"../proc/self/root");
+    assert_eq!(f.ret(4, &[p, DATA + 0x400]), errno(Errno::EOPNOTSUPP));
+    // A new mount namespace keeps it, as failfs is in none.
+    assert_eq!(f.ret(272, &[0x20000]), 0);
+    let p = s(&mut f, 0, b"/w/f");
+    assert_eq!(f.ret(4, &[p, DATA + 0x400]), errno(Errno::EOPNOTSUPP));
+    let p = s(&mut f, 0, b"f");
+    assert_eq!(f.ret(4, &[p, DATA + 0x400]), 0);
+    // With failfs's root the working directory too, `getcwd` reaches the
+    // root.
+    assert_eq!(f.ret(81, &[FAILFS_ROOT]), 0);
+    assert_eq!(cwd(&mut f), b"/");
+    assert_eq!(f.ret(81, &[top]), 0);
+    assert_eq!(cwd(&mut f), b"(unreachable)/");
+    // `fchroot` of a directory leaves it.
+    assert_eq!(f.ret(FCHROOT, &[top, 0]), 0);
+    let p = s(&mut f, 0, b"/w/abs");
+    assert_eq!(f.ret(4, &[p, DATA + 0x400]), 0);
+    assert_eq!(cwd(&mut f), b"/");
+}
+/// `setns` into a mount namespace leaves failfs's root for that
+/// namespace's root, as `mntns_install` sets the root and working
+/// directory, and a link in `/dev` whose target is absolute, reached from
+/// the working directory, is `EOPNOTSUPP` from failfs's root.
+#[test]
+fn setns_leaves_a_failfs_root_and_dev_links_find_nothing_there() {
+    const FCHROOT: u64 = 472;
+    const FAILFS_ROOT: u64 = -10004i64 as u64;
+    let mut f = fixture();
+    let s = |f: &mut Fixture, text: &[u8]| -> u64 {
+        let mut bytes = text.to_vec();
+        bytes.push(0);
+        f.mem.write(GuestAddr(DATA), &bytes).unwrap();
+        DATA
+    };
+    let p = s(&mut f, b"/proc/self/ns/mnt");
+    let mnt = f.ret(2, &[p, 0o2000000, 0]);
+    assert!((mnt as i64) >= 0);
+    let p = s(&mut f, b"/tmp");
+    assert_eq!(f.ret(80, &[p]), 0);
+    assert_eq!(f.ret(FCHROOT, &[FAILFS_ROOT, 0]), 0);
+    // `/dev/stdin` leads to `/proc/self/fd/0`, from the root.
+    let p = s(&mut f, b"../dev/stdin");
+    assert_eq!(f.ret(4, &[p, DATA + 0x400]), errno(Errno::EOPNOTSUPP));
+    assert_eq!(f.ret(2, &[p, 0, 0]), errno(Errno::EOPNOTSUPP));
+    assert_eq!(f.ret(6, &[p, DATA + 0x400]), 0);
+    let p = s(&mut f, b"../dev/fd/0");
+    assert_eq!(f.ret(4, &[p, DATA + 0x400]), errno(Errno::EOPNOTSUPP));
+    assert_eq!(f.ret(2, &[p, 0, 0]), errno(Errno::EOPNOTSUPP));
+    let p = s(&mut f, b"/tmp");
+    assert_eq!(f.ret(4, &[p, DATA + 0x400]), errno(Errno::EOPNOTSUPP));
+    assert_eq!(f.ret(308, &[mnt, 0x2_0000]), 0);
+    assert!(!f.kernel.files.chrooted());
+    assert_eq!(f.ret(4, &[p, DATA + 0x400]), 0);
+    let n = f.ret(79, &[DATA + 0x1000, 256]);
+    let mut out = vec![0; n as usize];
+    f.mem.read(GuestAddr(DATA + 0x1000), &mut out).unwrap();
+    assert_eq!(out, b"/\0");
+}
+/// Without CAP_SYS_CHROOT, `fchroot(FD_FAILFS_ROOT)` needs
+/// `no_new_privs` (`EPERM`), a working directory no other task shares
+/// (`EINVAL`) and a root that is the mount namespace's (`EPERM`), in that
+/// order, as on Linux master. Once there, the task counts as chrooted.
+#[test]
+fn fchroot_to_failfs_without_cap_sys_chroot_needs_no_new_privs() {
+    const FCHROOT: u64 = 472;
+    const FAILFS_ROOT: u64 = -10004i64 as u64;
+    let mut f = fixture();
+    let p = DATA;
+    f.mem.write(GuestAddr(p), b"/d\0").unwrap();
+    assert_eq!(f.ret(83, &[p, 0o755]), 0);
+    let d = f.ret(2, &[p, 0o200000, 0]);
+    assert!((d as i64) >= 0);
+    f.thread.state.credentials = f
+        .thread
+        .state
+        .credentials
+        .setresuid(1000, 1000, 1000)
+        .unwrap();
+    assert_eq!(f.ret(FCHROOT, &[FAILFS_ROOT, 0]), errno(Errno::EPERM));
+    f.thread.state.no_new_privs = true;
+    let sibling = f.kernel.files.for_clone(true, true).unwrap();
+    assert_eq!(f.ret(FCHROOT, &[FAILFS_ROOT, 0]), errno(Errno::EINVAL));
+    drop(sibling);
+    assert!(!f.kernel.files.chrooted());
+    assert_eq!(f.ret(FCHROOT, &[FAILFS_ROOT, 0]), 0);
+    assert!(f.kernel.files.chrooted());
+    // From there, failfs's root again is a chrooted caller's move.
+    assert_eq!(f.ret(FCHROOT, &[FAILFS_ROOT, 0]), errno(Errno::EPERM));
+    // And a directory still needs CAP_SYS_CHROOT.
+    assert_eq!(f.ret(FCHROOT, &[d, 0]), errno(Errno::EPERM));
 }
 /// `/proc`, `/dev` and the directories in them may be the root, as any
 /// directory may be on Linux: below it are the generated files, found by

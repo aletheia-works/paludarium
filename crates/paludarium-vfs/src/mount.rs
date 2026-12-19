@@ -9,6 +9,9 @@ pub struct MountedFs {
     /// The mount point below which this view has no mounts, so the
     /// directories they cover show ([`FileSystem::uncovered`]).
     above: Option<Vec<u8>>,
+    /// Whether the root is failfs's, where no link's absolute target is
+    /// found ([`FileSystem::failfs_rooted`]).
+    failfs: bool,
 }
 /// What every view of one [`MountedFs`] shares.
 pub struct Shared {
@@ -81,6 +84,7 @@ impl MountedFs {
             }),
             root: b"/".to_vec(),
             above: None,
+            failfs: false,
         }
     }
     /// Mounts `fs` at `path`, before any view of this filesystem is made
@@ -215,6 +219,9 @@ impl MountedFs {
                 let target = self.raw_readlink(&next)?;
                 validate(&target)?;
                 if target[0] == b'/' {
+                    if self.failfs {
+                        return Err(Errno::EOPNOTSUPP);
+                    }
                     current.clone_from(&self.root);
                 }
                 for component in target.split(|b| *b == b'/').filter(|p| !p.is_empty()).rev() {
@@ -241,6 +248,15 @@ impl FileSystem for MountedFs {
             shared: Arc::clone(&self.shared),
             root: root.to_vec(),
             above: self.above.clone(),
+            failfs: false,
+        }))
+    }
+    fn failfs_rooted(&self) -> Option<Arc<dyn FileSystem>> {
+        Some(Arc::new(MountedFs {
+            shared: Arc::clone(&self.shared),
+            root: b"/".to_vec(),
+            above: self.above.clone(),
+            failfs: true,
         }))
     }
     fn uncovered(&self, point: &[u8]) -> Option<Arc<dyn FileSystem>> {
@@ -248,6 +264,7 @@ impl FileSystem for MountedFs {
             shared: Arc::clone(&self.shared),
             root: self.root.clone(),
             above: Some(point.to_vec()),
+            failfs: self.failfs,
         }))
     }
     /// The in-memory root's file, where `anchor` is on that root: a path
@@ -726,6 +743,36 @@ mod mount_tests {
         let mut fs = MountedFs::new(MemFs::new());
         let _view = fs.rooted(b"/");
         assert!(fs.mount(b"/m".to_vec(), Arc::new(MemFs::new())).is_err());
+    }
+    #[test]
+    fn failfs_view_refuses_a_links_absolute_target() {
+        let x = Fixture::new();
+        x.fs.mkdir(b"/mnt/d", 0o755).unwrap();
+        x.fs.open(b"/mnt/d/f", 66, 0o600)
+            .unwrap()
+            .write(b"in")
+            .unwrap();
+        x.fs.symlink(b"/mnt/d/f", b"/mnt/d/abs").unwrap();
+        x.fs.symlink(b"/", b"/mnt/d/slash").unwrap();
+        x.fs.symlink(b"f", b"/mnt/d/rel").unwrap();
+        let failfs = x.fs.failfs_rooted().unwrap();
+        // A link's absolute target would start again at failfs's root,
+        // which refuses every lookup.
+        for path in [&b"/mnt/d/abs"[..], b"/mnt/d/slash", b"/mnt/d/abs/x"] {
+            assert_eq!(failfs.metadata(path, true).unwrap_err(), Errno::EOPNOTSUPP);
+            assert_eq!(failfs.read_file(path).unwrap_err(), Errno::EOPNOTSUPP);
+        }
+        assert!(failfs.metadata(b"/mnt/d/abs", false).is_ok());
+        assert_eq!(failfs.readlink(b"/mnt/d/abs").unwrap(), b"/mnt/d/f");
+        // A relative one, and `..` up to the filesystem's root, as before.
+        for path in [&b"/mnt/d/rel"[..], b"/mnt/d/../../../mnt/d/f"] {
+            assert_eq!(&*failfs.read_file(path).unwrap(), b"in");
+        }
+        // The machine's view and the rooted ones are as they were.
+        assert_eq!(&*x.fs.read_file(b"/mnt/d/abs").unwrap(), b"in");
+        let rooted = x.fs.rooted(b"/mnt").unwrap();
+        assert_eq!(&*rooted.read_file(b"/mnt/d/rel").unwrap(), b"in");
+        assert!(MemFs::new().failfs_rooted().is_some());
     }
     #[test]
     fn mount_link_dotdot_namespace() {

@@ -480,11 +480,14 @@ struct Left {
 }
 /// Where failfs, Linux master's file system on which every operation
 /// fails (`EOPNOTSUPP`), holds the working directory, which
-/// `fchdir(FD_FAILFS_ROOT)` puts there (cdf930a00949). No path leads
-/// there, so the path the working directory keeps is not used meanwhile.
+/// `fchdir(FD_FAILFS_ROOT)` puts there (cdf930a00949), and the root,
+/// which `fchroot(FD_FAILFS_ROOT)` puts there. No path leads there, so
+/// the working directory's path is not used meanwhile, and a root there
+/// is `/` seen through [`paludarium_vfs::FileSystem::failfs_rooted`].
 #[derive(Clone, Copy, Default)]
 struct InFailfs {
     cwd: bool,
+    root: bool,
 }
 /// The mounts the working directory and the root left ([`Left`]).
 #[derive(Clone, Default)]
@@ -571,6 +574,13 @@ impl FilesView {
         self.failfs
             .upgrade()
             .is_some_and(|failfs| failfs.lock().unwrap_or_else(PoisonError::into_inner).cwd)
+    }
+    /// Whether the root is failfs's ([`InFailfs`]), which no mount of a
+    /// namespace moves.
+    pub(crate) fn root_in_failfs(&self) -> bool {
+        self.failfs
+            .upgrade()
+            .is_some_and(|failfs| failfs.lock().unwrap_or_else(PoisonError::into_inner).root)
     }
     pub(crate) fn cwd(&self) -> Option<Vec<u8>> {
         let cwd = self.cwd.upgrade()?;
@@ -713,16 +723,21 @@ impl FilesView {
         // already; its new path may not, as the topmost mount there can be
         // another (one moved beneath).
         let stays = how == Relocation::Move;
-        let root_on = (how == Relocation::Pivot)
+        // Failfs's root is on no mount of the namespace, which keeps it.
+        let failfs_root = self.root_in_failfs();
+        let root_on = (how == Relocation::Pivot && !failfs_root)
             .then(|| machine.mount_unique(&root))
             .flatten();
-        if let Some(pin) = self.root_pin.upgrade().filter(|_| !stays) {
+        if let Some(pin) = self.root_pin.upgrade().filter(|_| !stays && !failfs_root) {
             *pin.lock().unwrap_or_else(PoisonError::into_inner) = machine.mount_pin(&root);
         }
-        *root_cell.lock().unwrap_or_else(PoisonError::into_inner) = (root != b"/").then(|| Root {
-            path: root,
-            fs: Arc::clone(&fs),
-        });
+        if !failfs_root {
+            *root_cell.lock().unwrap_or_else(PoisonError::into_inner) =
+                (root != b"/").then(|| Root {
+                    path: root,
+                    fs: Arc::clone(&fs),
+                });
+        }
         if let Some(home) = self.home.upgrade().filter(|_| !stays) {
             let hold = caches.hold(&*machine, cwd);
             let last = std::mem::replace(
@@ -989,10 +1004,7 @@ impl Files {
             .unwrap_or_else(PoisonError::into_inner) = None;
         *self.left.lock().unwrap_or_else(PoisonError::into_inner) = Lefts::default();
         *self.cwd.lock().unwrap_or_else(PoisonError::into_inner) = b"/".to_vec();
-        self.failfs
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .cwd = false;
+        *self.failfs.lock().unwrap_or_else(PoisonError::into_inner) = InFailfs::default();
         self.set_mount_table(table);
     }
     /// Sees the filesystem through `table`, for every task that shares the
@@ -1013,7 +1025,10 @@ impl Files {
             *space = Space::new(lower, table, &self.caches);
         }
         let root = self.root();
-        if root == b"/" {
+        if self.root_in_failfs() {
+            // Failfs's root stays, seen now through the new table's mounts.
+            let _ = self.enter_failfs_root();
+        } else if root == b"/" {
             self.on.lock().unwrap_or_else(PoisonError::into_inner).root =
                 self.machine_fs().mount_unique(&root);
         } else {
@@ -1076,7 +1091,41 @@ impl Files {
         };
         *self.root.lock().unwrap_or_else(PoisonError::into_inner) = root;
         *self.root_pin.lock().unwrap_or_else(PoisonError::into_inner) = pin;
+        self.failfs
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .root = false;
         Ok(())
+    }
+    /// Makes failfs's root the root, for every task that shares it, as
+    /// `fchroot(FD_FAILFS_ROOT)` does ([`InFailfs`]): `/` through a view
+    /// of the filesystem where a link's absolute target is `EOPNOTSUPP`,
+    /// on no mount of the namespace.
+    fn enter_failfs_root(&self) -> Result<(), Errno> {
+        let fs = self.machine_fs().failfs_rooted().ok_or(Errno::EINVAL)?;
+        self.on.lock().unwrap_or_else(PoisonError::into_inner).root = None;
+        *self.root.lock().unwrap_or_else(PoisonError::into_inner) = Some(Root {
+            path: b"/".to_vec(),
+            fs,
+        });
+        *self.root_pin.lock().unwrap_or_else(PoisonError::into_inner) = None;
+        self.left
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .root = None;
+        self.failfs
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .root = true;
+        self.set_root_task(None);
+        Ok(())
+    }
+    /// Whether the root is failfs's ([`InFailfs`]).
+    pub(crate) fn root_in_failfs(&self) -> bool {
+        self.failfs
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .root
     }
     pub(crate) fn set_current_directory(&mut self, path: &[u8]) -> Result<(), Errno> {
         let caches = Arc::clone(&self.caches);
@@ -1957,6 +2006,10 @@ impl Files {
             .unwrap_or_else(PoisonError::into_inner)
             .clone();
         if p.first() == Some(&b'/') {
+            // Failfs's root refuses every lookup, `/` itself too.
+            if self.root_in_failfs() {
+                return Err(Errno::EOPNOTSUPP);
+            }
             // From a root out of its mount, a link's absolute target starts
             // there again.
             if left.root.is_some() {
@@ -2069,6 +2122,7 @@ impl Files {
     /// Whether the root is not the mount namespace's, as Linux's
     /// `current_chrooted` finds it.
     pub(crate) fn chrooted(&self) -> bool {
+        // Failfs's root is a `Root` of `/` ([`Self::enter_failfs_root`]).
         let left = self.left.lock().unwrap_or_else(PoisonError::into_inner);
         left.root.is_some()
             || self
@@ -2082,6 +2136,10 @@ impl Files {
     pub(crate) fn enter_root(&self) {
         let _setting = self.caches.setting_path();
         *self.root.lock().unwrap_or_else(PoisonError::into_inner) = None;
+        self.failfs
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .root = false;
         *self.root_pin.lock().unwrap_or_else(PoisonError::into_inner) = None;
         self.left
             .lock()
@@ -2537,6 +2595,18 @@ pub(crate) fn string(c: &Context<'_>, addr: u64) -> Result<Vec<u8>, Errno> {
     }
     Err(Errno::ENAMETOOLONG)
 }
+/// `EOPNOTSUPP` for a walk of `p` that follows a link in `/dev` from
+/// failfs's root: each one's target is absolute, and starts again at a
+/// root that refuses every lookup.
+fn no_dev_link_from_failfs(c: &Context<'_>, p: &[u8], follow: bool) -> Result<(), Errno> {
+    if c.files.root_in_failfs() {
+        let named = generated_dots(c, p)?;
+        if dev_followed(&named, follow) != named {
+            return Err(Errno::EOPNOTSUPP);
+        }
+    }
+    Ok(())
+}
 /// The path `raw` names from `dir`, and what Linux's walk to it found with
 /// the thread's credentials, after its search permission checks
 /// ([`crate::permissions::search`]).
@@ -2547,6 +2617,7 @@ fn lookup(
     follow: bool,
 ) -> Result<(Vec<u8>, crate::permissions::Found), Errno> {
     let p = c.files.path(dir, raw.clone())?;
+    no_dev_link_from_failfs(c, &p, follow)?;
     crate::permissions::may_follow_links(c.files, &c.process.credentials, dir, &raw, follow)?;
     let p = match follow {
         // One that a mount of it led to already is the file's own path.
@@ -8781,9 +8852,13 @@ pub(crate) fn run(c: &mut Context<'_>, n: u64, a: [u64; 6]) -> Result<u64, Errno
                 return Err(Errno::ENOENT);
             }
             // Failfs's root, on no mount of a namespace: the walk up ends at
-            // once, unreachable.
+            // once, unreachable, or at the root when that is failfs's too.
             if c.files.cwd_in_failfs() {
-                let p = b"(unreachable)/\0";
+                let p: &[u8] = if c.files.root_in_failfs() {
+                    b"/\0"
+                } else {
+                    b"(unreachable)/\0"
+                };
                 if a[1] < p.len() as u64 {
                     return Err(Errno::ERANGE);
                 }
@@ -8797,7 +8872,13 @@ pub(crate) fn run(c: &mut Context<'_>, n: u64, a: [u64; 6]) -> Result<u64, Errno
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
                 .clone();
-            let shown = c.files.seen_from_root(&cwd);
+            // Below failfs's root no directory is: the walk up ends at the
+            // namespace's root, unreachable.
+            let shown = if c.files.root_in_failfs() {
+                None
+            } else {
+                c.files.seen_from_root(&cwd)
+            };
             let mut p = match (&left.cwd, shown) {
                 (Some(out), Some(shown))
                     if left
@@ -8987,12 +9068,31 @@ pub(crate) fn run(c: &mut Context<'_>, n: u64, a: [u64; 6]) -> Result<u64, Errno
             // (EBADF), an `O_PATH` one too, then a directory (ENOTDIR), then
             // search permission on it (EACCES), then CAP_SYS_CHROOT in the
             // caller's user namespace (EPERM). The working directory stays
-            // where it is. `FD_FAILFS_ROOT` is no descriptor here (EBADF).
+            // where it is. Failfs's root (`FD_FAILFS_ROOT`) needs no
+            // directory: without CAP_SYS_CHROOT, `no_new_privs` (EPERM), a
+            // working directory no other task shares (EINVAL), as a sibling
+            // could exec past the check, and a root that is the
+            // namespace's (EPERM), as failfs has no `..` barrier.
             if a[1] != 0 {
                 return Err(Errno::EINVAL);
             }
             let caches = Arc::clone(&c.files.caches);
             let _setting = caches.setting_path();
+            if a[0] as i32 == FD_FAILFS_ROOT {
+                if !c.process.credentials.may_chroot() {
+                    if !c.process.no_new_privs {
+                        return Err(Errno::EPERM);
+                    }
+                    if c.files.shares_fs() {
+                        return Err(Errno::EINVAL);
+                    }
+                    if c.files.chrooted() {
+                        return Err(Errno::EPERM);
+                    }
+                }
+                c.files.enter_failfs_root()?;
+                return Ok(0);
+            }
             let d = c.files.descriptor(a[0])?;
             let stat = d.file.stat()?;
             if stat.mode & 0o170000 != 0o040000 {
@@ -10804,6 +10904,7 @@ pub(crate) fn open_with(
     if flags & 3 == 3 {
         return Err(Errno::EINVAL);
     }
+    no_dev_link_from_failfs(c, &p, flags & 0o400000 == 0)?;
     // A file the kernel generates, through a bind mount of it: its own
     // path, and the place its link in `/proc/self/fd` names.
     const O_NOFOLLOW: u32 = 0o400000;
@@ -14319,6 +14420,7 @@ fn own_link(c: &Context<'_>, entry: crate::proc::OwnEntry) -> Option<Vec<u8>> {
                 .unwrap_or_else(PoisonError::into_inner)
                 .clone(),
         ),
+        crate::proc::OwnEntry::Root if c.files.root_in_failfs() => Some(FAILFS_NAME.to_vec()),
         crate::proc::OwnEntry::Root => Some(c.files.root()),
         _ => None,
     }

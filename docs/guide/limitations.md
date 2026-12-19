@@ -520,9 +520,8 @@ still follow 7.0 and are moving to master
   `..` in the generated files such a bind mount shows is taken from the
   names as written, where Linux takes a `..` after a link in `/proc` (such
   as `/proc/self/cwd`) from its target.
-  `fchroot`'s `FD_FAILFS_ROOT` is no descriptor here (`EBADF`), where
-  Linux master makes the root failfs's (b1221afa31cc), and `fchroot` of a
-  removed directory's descriptor is `ENOENT`, where Linux makes it the root.
+  `fchroot` of a removed directory's descriptor is `ENOENT`, where Linux
+  makes it the root.
 - **Names in `/dev`, in part**: root makes, removes, links and renames
   names of its own in `/dev` for the whole machine, as devtmpfs keeps them,
   but the kernel's own names there (`/dev/null` and the like) can be
@@ -2125,10 +2124,10 @@ still follow 7.0 and are moving to master
   gives `EINVAL` for `CLOSE_RANGE_EXCEPT` and `CLOSE_RANGE_CLOEXEC_ONLY`, which
   Linux master has (6939539684ce, 06074fbbf092). Unit tests cover them, not
   the differential tests.
-- **A working directory in failfs, where Linux 7.0 differs**: the CI
-  runners' Linux 7.0 gives `EBADF` for `fchdir(FD_FAILFS_ROOT)`, which
-  Linux master takes (cdf930a00949). Unit tests cover it, and a differential
-  test compares it on the latest kernel alone
+- **failfs, where Linux 7.0 differs**: the CI runners' Linux 7.0 gives
+  `EBADF` for `fchdir(FD_FAILFS_ROOT)` and has no `fchroot` (`ENOSYS`),
+  which Linux master takes (cdf930a00949, b1221afa31cc). Unit tests cover
+  them, and differential tests compare them on the latest kernel alone
   ([The latest kernel](../design/quality#the-latest-kernel)).
 - **Extended attributes, where Linux 7.0 differs**: as in Linux master,
   sockets keep `user.*` attributes (dc0876b9846d, edc664da652c), where the

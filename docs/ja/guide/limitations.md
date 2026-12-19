@@ -416,9 +416,8 @@ paludarium は、まだ若いプロジェクトです。次のことは、今は
   だけです。書かれたままでルートより上へ
   登るパスでは、そのバインドマウントで見える生成されるファイルの中の `..` を、書かれた名前から
   取ります。Linux は、`/proc` のリンク（`/proc/self/cwd` など）のあとの `..` をリンク先から
-  取ります。`fchroot` の `FD_FAILFS_ROOT` は、ここでは記述子でなく（`EBADF`）、Linux master は
-  failfs のルートをルートにします（b1221afa31cc）。消したディレクトリの記述子への
-  `fchroot` は `ENOENT` ですが、Linux はそのディレクトリをルートにします。
+  取ります。消したディレクトリの記述子への `fchroot` は `ENOENT` ですが、Linux はその
+  ディレクトリをルートにします。
 - **`/dev` の名前（一部）**：root は `/dev` に自分の名前を作り、消し、リンクし、名前を変えられ、
   devtmpfs と同じくマシン全体で保ちます。ただしカーネル自身の名前（`/dev/null` など）は、消すことも
   名前を変えることも、rename で置き換えることもできません（`EPERM`）。Linux の root にはできます。
@@ -1696,9 +1695,10 @@ paludarium は、まだ若いプロジェクトです。次のことは、今は
 - **`close_range` の、Linux 7.0 と違うところ**：CI の Linux 7.0 は、Linux master にある
   `CLOSE_RANGE_EXCEPT` と `CLOSE_RANGE_CLOEXEC_ONLY`（6939539684ce、06074fbbf092）を
   `EINVAL` にします。差分テストではなく単体テストで確かめています。
-- **failfs の作業ディレクトリの、Linux 7.0 と違うところ**：CI のランナーの Linux 7.0 は、
-  Linux master が受け付ける `fchdir(FD_FAILFS_ROOT)`（cdf930a00949）を `EBADF` にします。
-  ユニットテストで確かめ、差分テストは最新のカーネルでだけこれを比べます
+- **failfs の、Linux 7.0 と違うところ**：CI のランナーの Linux 7.0 は、Linux master が
+  受け付ける `fchdir(FD_FAILFS_ROOT)`（cdf930a00949）を `EBADF` にし、`fchroot`
+  （b1221afa31cc）を持ちません（`ENOSYS`）。ユニットテストで確かめ、差分テストは最新のカーネルで
+  だけこれらを比べます
   （[最新のカーネル](../design/quality#the-latest-kernel)）。
 - **拡張属性で Linux 7.0 と違うところ**：Linux master と同じく、ソケットは `user.*` の属性を
   持ちます（dc0876b9846d、edc664da652c）。CI のランナーの Linux 7.0 では `EPERM` と

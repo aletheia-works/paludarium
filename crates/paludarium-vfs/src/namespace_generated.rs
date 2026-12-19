@@ -601,6 +601,7 @@ impl NamespacedFs {
             view: Arc::clone(&self.view),
             table: Arc::clone(&self.table),
             root: root.to_vec(),
+            failfs: false,
             lower_devices: self.lower_devices,
             types: Vec::new(),
         }
@@ -616,6 +617,7 @@ impl NamespacedFs {
             view: Arc::clone(&self.view),
             table: Arc::clone(&self.table),
             root: self.root.clone(),
+            failfs: self.failfs,
             lower_devices: self.lower_devices,
             types,
         }

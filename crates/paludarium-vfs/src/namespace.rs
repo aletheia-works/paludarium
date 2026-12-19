@@ -1376,6 +1376,9 @@ pub struct NamespacedFs {
     view: Arc<dyn FileSystem>,
     table: Arc<MountTable>,
     root: Vec<u8>,
+    /// Whether the root is failfs's, where no link's absolute target is
+    /// found ([`FileSystem::failfs_rooted`]).
+    failfs: bool,
     /// Whether the lower filesystem has a `/proc` or a `/dev` of its own,
     /// where a link into them would lead a call that went straight through.
     lower_devices: bool,
@@ -1402,6 +1405,7 @@ impl NamespacedFs {
             lower,
             table,
             root: b"/".to_vec(),
+            failfs: false,
             types: Vec::new(),
         }
     }
@@ -1659,6 +1663,9 @@ impl NamespacedFs {
                 let target = fs.readlink(&at)?;
                 validate(&target)?;
                 if target[0] == b'/' {
+                    if self.failfs {
+                        return Err(Errno::EOPNOTSUPP);
+                    }
                     current = self.root_loc(entries);
                 }
                 for component in target.split(|b| *b == b'/').filter(|p| !p.is_empty()).rev() {
@@ -3726,6 +3733,18 @@ impl FileSystem for NamespacedFs {
             view,
             table: Arc::clone(&self.table),
             root: root.to_vec(),
+            failfs: false,
+            lower_devices: self.lower_devices,
+            types: Vec::new(),
+        }))
+    }
+    fn failfs_rooted(&self) -> Option<Arc<dyn FileSystem>> {
+        Some(Arc::new(Self {
+            lower: Arc::clone(&self.lower),
+            view: self.lower.failfs_rooted()?,
+            table: Arc::clone(&self.table),
+            root: b"/".to_vec(),
+            failfs: true,
             lower_devices: self.lower_devices,
             types: Vec::new(),
         }))

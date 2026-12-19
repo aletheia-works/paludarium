@@ -226,6 +226,14 @@ pub trait FileSystem: HostFs {
     fn rooted(&self, _root: &[u8]) -> Option<Arc<dyn FileSystem>> {
         None
     }
+    /// This filesystem seen by a process whose root is failfs's, which
+    /// refuses every lookup (Linux master's `FD_FAILFS_ROOT`): paths from
+    /// the machine's root walk as before and `..` stops at it, but a
+    /// link's absolute target, which would start again at the root, is
+    /// `EOPNOTSUPP`. `None` when it cannot be.
+    fn failfs_rooted(&self) -> Option<Arc<dyn FileSystem>> {
+        None
+    }
     /// This filesystem without its mounts below the mount point `point`,
     /// so each shows the directory it covers, as a bind mount of that
     /// mount without `MS_REC` shows it: `None` when it has no mounts.

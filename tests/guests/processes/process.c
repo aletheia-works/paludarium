@@ -6330,14 +6330,17 @@ static void *pi_hold(void *argument) {
     pi_futex(t->word, 7 | 128, NULL);
     return NULL;
 }
-/* Waits up to `ms` for `word`, then lets it go. */
+/* Waits up to `ms` for `word`, then lets it go; with `nice`, sets its nice
+   value to it first. */
 struct pi_timed {
     unsigned *word;
     long ms, locked;
     volatile int done;
+    int nice;
 };
 static void *pi_timed_main(void *argument) {
     struct pi_timed *t = argument;
+    if (t->nice) setpriority(PRIO_PROCESS, pi_tid(), t->nice);
     struct timespec limit = pi_after(CLOCK_REALTIME, t->ms);
     t->locked = pi_futex(t->word, 6 | 128, &limit);
     if (t->locked == 0) pi_futex(t->word, 7 | 128, NULL);
@@ -6384,6 +6387,58 @@ static int futex_pi_priority_case(void) {
     pthread_join(holder_thread, NULL);
     pthread_join(second_thread, NULL);
     printf("second locked=%ld\n", second.locked);
+    return 0;
+}
+
+/* futex-pi-lender: of the first waiters of an owner's two locks, all of
+   equal rank as none is real-time, the one first longest lends its
+   priority. A waiter that becomes first only as the one before it gives
+   up comes after the first of the other lock, though it came earlier. */
+struct pi_two {
+    unsigned *words;
+    unsigned tid;
+    volatile int holding, release;
+};
+static void *pi_two_main(void *argument) {
+    struct pi_two *t = argument;
+    t->tid = pi_tid();
+    setpriority(PRIO_PROCESS, t->tid, 10);
+    if (pi_futex(&t->words[0], 6 | 128, NULL) || pi_futex(&t->words[1], 6 | 128, NULL)) {
+        __atomic_store_n(&t->holding, -1, __ATOMIC_SEQ_CST);
+        return NULL;
+    }
+    __atomic_store_n(&t->holding, 1, __ATOMIC_SEQ_CST);
+    while (!t->release) usleep(1000);
+    pi_futex(&t->words[0], 7 | 128, NULL);
+    pi_futex(&t->words[1], 7 | 128, NULL);
+    return NULL;
+}
+static int futex_pi_lender_case(void) {
+    unsigned *words = mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (words == MAP_FAILED) return 90;
+    pthread_t holder_thread, gives_up_thread, behind_thread, other_thread;
+    struct pi_two holder = {.words = words};
+    if (pthread_create(&holder_thread, NULL, pi_two_main, &holder)) return 91;
+    while (!__atomic_load_n(&holder.holding, __ATOMIC_SEQ_CST)) usleep(1000);
+    if (holder.holding != 1) return 92;
+    /* Word 0: one of nice 5 that gives up, and one of nice 0 behind it.
+       Word 1: one of nice 5, which comes after both. */
+    struct pi_timed gives_up = {.word = &words[0], .ms = 1000, .nice = 5};
+    struct pi_timed behind = {.word = &words[0], .ms = 10000};
+    struct pi_timed other = {.word = &words[1], .ms = 10000, .nice = 5};
+    if (pthread_create(&gives_up_thread, NULL, pi_timed_main, &gives_up) || !pi_until_waiting(&words[0])) return 93;
+    if (pthread_create(&behind_thread, NULL, pi_timed_main, &behind)) return 94;
+    usleep(200000);
+    if (pthread_create(&other_thread, NULL, pi_timed_main, &other) || !pi_until_waiting(&words[1])) return 95;
+    printf("three waiters: owner %d\n", pi_stat_priority(holder.tid));
+    while (!__atomic_load_n(&gives_up.done, __ATOMIC_SEQ_CST)) usleep(1000);
+    pthread_join(gives_up_thread, NULL);
+    printf("first gave up: %ld, owner %d\n", gives_up.locked, pi_stat_priority(holder.tid));
+    holder.release = 1;
+    pthread_join(holder_thread, NULL);
+    pthread_join(behind_thread, NULL);
+    pthread_join(other_thread, NULL);
+    printf("behind locked=%ld, other locked=%ld\n", behind.locked, other.locked);
     return 0;
 }
 
@@ -58559,6 +58614,7 @@ int main(int argc, char **argv) {
     if (!strcmp(mode, "futex-pi-other-process")) return futex_pi_other_process_case();
     if (!strcmp(mode, "futex-pi-exec")) return futex_pi_exec_case(self);
     if (!strcmp(mode, "futex-pi-priority")) return futex_pi_priority_case();
+    if (!strcmp(mode, "futex-pi-lender")) return futex_pi_lender_case();
     if (!strcmp(mode, "futex-pi-deadlock")) return futex_pi_deadlock_case();
     if (!strcmp(mode, "futex-requeue-pi")) return futex_requeue_pi_case();
     if (!strcmp(mode, "futex-pi-exec-done")) {

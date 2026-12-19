@@ -2302,9 +2302,6 @@ still follow 7.0 and are moving to master
   Features), with these differences from Linux:
   - The raised priority shows only in `/proc/<pid>/stat`: the emulator
     does not schedule by priority, so the owner does not run sooner.
-  - Of the waiters for an owner's several locks, the one that lends its
-    priority is, among equals, the one that came first. Linux takes the
-    one that became first of its lock first.
   - Deadline tasks all rank the same among the waiters. Linux orders them by
     their deadlines.
 - **The vDSO's robust futex unlock functions**: they and the clearing of

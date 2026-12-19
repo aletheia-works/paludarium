@@ -727,6 +727,12 @@ struct Raises {
     /// `set_user_nice` sets a task not real-time to its own priority, and
     /// it is raised again only when what it is lent changes.
     taken_back: std::collections::BTreeSet<u32>,
+    /// When each lock's first waiter became first for the lock's owner, by
+    /// owner, task and the waiter's [`PiWait::arrival`], from [`ARRIVALS`].
+    /// Of first waiters of an owner's locks that wait with the same
+    /// priority, the one first longest lends: a waiter that became first
+    /// as the one before it went comes after the firsts already there.
+    firsts: BTreeMap<(u32, u32, u64), u64>,
 }
 
 /// The priorities of the tasks that wait for priority-inheritance locks,
@@ -738,6 +744,7 @@ struct Priorities<'a> {
     /// The waits for the locks each task owns.
     owned: BTreeMap<u32, Vec<&'a PiWait>>,
     taken_back: &'a std::collections::BTreeSet<u32>,
+    firsts: &'a BTreeMap<(u32, u32, u64), u64>,
     /// What [`Self::effective`] found: `None` while it is being worked out.
     found: std::cell::RefCell<BTreeMap<u32, Option<Lender>>>,
 }
@@ -763,29 +770,59 @@ impl<'a> Priorities<'a> {
             waiting,
             owned,
             taken_back: &raises.taken_back,
+            firsts: &raises.firsts,
             found: std::cell::RefCell::default(),
         }
     }
-    /// The first of the waiters for task `task`'s locks and the priority it
-    /// lends `task`, which is its own priority with what it is lent in
-    /// turn: Linux's top waiter of `pi_waiters` and its `prio`. The first
-    /// waits with the lowest priority number, and of the same one came
-    /// first.
+    /// The first waiter of each of task `task`'s locks, with its priority
+    /// ([`Self::own`]): the one of the lowest priority number, and of the
+    /// same one the one there first.
+    fn firsts(&self, task: u32) -> Vec<(i32, &'a PiWait)> {
+        let mut firsts: BTreeMap<*const PiLock, (i32, &PiWait)> = BTreeMap::new();
+        for &wait in self.owned.get(&task).into_iter().flatten() {
+            let prio = self.own(wait.task);
+            let place = |(prio, wait): (i32, &PiWait)| {
+                (waiter_prio(prio), wait.arrival.load(Ordering::SeqCst))
+            };
+            firsts
+                .entry(Arc::as_ptr(&wait.lock))
+                .and_modify(|first| {
+                    if place((prio, wait)) < place(*first) {
+                        *first = (prio, wait);
+                    }
+                })
+                .or_insert((prio, wait));
+        }
+        firsts.into_values().collect()
+    }
+    /// When `wait`, first of a lock of task `owner`, became so: `None`
+    /// when it did only now.
+    fn first_since(&self, owner: u32, wait: &PiWait) -> Option<u64> {
+        let arrival = wait.arrival.load(Ordering::SeqCst);
+        self.firsts.get(&(owner, wait.task, arrival)).copied()
+    }
+    /// The waiter that lends task `task` its priority, and the priority,
+    /// which is the waiter's own with what it is lent in turn: of the first
+    /// waiters of `task`'s locks, the one of the lowest priority number,
+    /// and of the same one the one first longest.
     fn lent(&self, task: u32) -> Option<(u32, i32)> {
         if let Some(&found) = self.found.borrow().get(&task) {
             // None: a cycle, which a wait refused with EDEADLK leaves none of.
             return found.flatten();
         }
         self.found.borrow_mut().insert(task, None);
-        let lent = self.owned.get(&task).and_then(|waits| {
-            waits
-                .iter()
-                .map(|wait| (self.own(wait.task), wait))
-                .min_by_key(|(prio, wait)| {
-                    (waiter_prio(*prio), wait.arrival.load(Ordering::SeqCst))
-                })
-                .map(|(prio, wait)| (wait.task, prio))
-        });
+        let lent = self
+            .firsts(task)
+            .into_iter()
+            .min_by_key(|&(prio, wait)| {
+                let since = self.first_since(task, wait).unwrap_or(u64::MAX);
+                (
+                    waiter_prio(prio),
+                    since,
+                    wait.arrival.load(Ordering::SeqCst),
+                )
+            })
+            .map(|(prio, wait)| (wait.task, prio));
         self.found.borrow_mut().insert(task, Some(lent));
         lent
     }
@@ -842,6 +879,27 @@ impl Futexes {
                     .keys()
                     .filter_map(|&owner| Some((owner, priorities.lent(owner)?)))
                     .collect();
+                // A first waiter keeps when it became first; one that just
+                // did is given the time now, in the order the waiters came.
+                let mut firsts = BTreeMap::new();
+                let mut new = Vec::new();
+                for &owner in priorities.owned.keys() {
+                    for (_, wait) in priorities.firsts(owner) {
+                        let arrival = wait.arrival.load(Ordering::SeqCst);
+                        match priorities.first_since(owner, wait) {
+                            Some(since) => {
+                                firsts.insert((owner, wait.task, arrival), since);
+                            }
+                            None => new.push((arrival, owner, wait.task)),
+                        }
+                    }
+                }
+                new.sort_unstable();
+                for (arrival, owner, task) in new {
+                    let now = ARRIVALS.fetch_add(1, Ordering::Relaxed);
+                    firsts.insert((owner, task, arrival), now);
+                }
+                raises.firsts = firsts;
                 let taken_back = std::mem::take(&mut raises.taken_back);
                 raises.taken_back = taken_back
                     .into_iter()

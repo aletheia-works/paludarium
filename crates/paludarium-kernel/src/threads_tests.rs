@@ -2983,6 +2983,37 @@ fn a_pi_owner_is_lent_its_first_waiters_priority_along_the_chain() {
     assert_eq!(futexes.lent(14), None);
 }
 
+/// Of the first waiters of an owner's locks that wait with the same
+/// priority, the one first longest lends: one that becomes first as the
+/// waiter before it goes comes after the firsts of the other locks, as in
+/// Linux's tree of an owner's waiters.
+#[test]
+fn of_equal_first_waiters_the_one_first_longest_lends() {
+    let futexes = crate::futex::Futexes::default();
+    let mem = memory();
+    let at = |index: u64| DATA + 8 * index;
+    for index in 0..2 {
+        mem.write(GuestAddr(at(index)), &10u32.to_le_bytes())
+            .unwrap();
+    }
+    let lock = |index, task, prio| {
+        futexes.lock_pi(&mem, at(index), true, &pi_prio_caller(task, prio), false)
+    };
+    // 11 is first of word 0, 12 behind it; 13 is first of word 1. None is
+    // real-time, so all wait as equals.
+    let eleven = pi_waiter(lock(0, 11, 125));
+    let twelve = pi_waiter(lock(0, 12, 120));
+    let thirteen = pi_waiter(lock(1, 13, 125));
+    assert_eq!(futexes.lent(10), Some(125));
+    // 12 came before 13 but becomes first only now: 13 lends.
+    futexes.finish(&eleven, 2);
+    assert_eq!(futexes.lent(10), Some(125));
+    futexes.finish(&thirteen, 2);
+    assert_eq!(futexes.lent(10), Some(120));
+    futexes.finish(&twelve, 2);
+    assert_eq!(futexes.lent(10), None);
+}
+
 /// A nice change of an owner that is not real-time takes back a raise that
 /// is not real-time either, until what it is lent changes (Linux's
 /// `set_user_nice` and `rt_mutex_adjust_prio`); a real-time raise stays.

@@ -5910,10 +5910,9 @@ kernel.
   to, which `getcwd` then names. A link that is the last name is not jumped
   through by the calls that make, remove or rename that name (`mkdir`,
   `mknod`, `symlink`, `link`, `unlink`, `rmdir`, `rename` and an `open` with
-  `O_CREAT`), even with a
-  trailing slash. They find the link itself, as Linux's walk to the parent
-  leaves it to them: `mkdir("/proc/self/fd/0/")` is `EEXIST`, and `unlink` of
-  it `ENOTDIR`. A link of `/dev` on the way is followed too, so a name in
+  `O_CREAT`), even with a trailing slash. They find the link itself, as
+  Linux's walk to the parent leaves it to them: `mkdir("/proc/self/fd/0/")`
+  is `EEXIST`, and `unlink` of it `ENOTDIR`. A link of `/dev` on the way is followed too, so a name in
   `/dev/fd` is one of `/proc/self/fd`: a `rename` or `link` there is on
   procfs, not `EXDEV`.
 

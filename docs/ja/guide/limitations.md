@@ -418,7 +418,7 @@ paludarium は、まだ若いプロジェクトです。次のことは、今は
   取ります。Linux は、`/proc` のリンク（`/proc/self/cwd` など）のあとの `..` をリンク先から
   取ります。消したディレクトリの記述子への `fchroot` は `ENOENT` ですが、Linux はその
   ディレクトリをルートにします。
-  シンボリックリンクで `/proc` に入るパス（`/tmp/l` が `/proc` を指すときの
+  （実装中）シンボリックリンクで `/proc` に入るパス（`/tmp/l` が `/proc` を指すときの
   `/tmp/l/self/cwd/f`、または `/proc/self/cwd/f` へのリンク）は、ファイルの呼び出し
   （`stat`、`access` など）では `/proc/self/fd`、`/proc/self/cwd`、`/proc/self/exe` の
   リンクを飛び越えず（`ENOENT`）、Linux は飛び越えます。Unix ソケットのアドレスは

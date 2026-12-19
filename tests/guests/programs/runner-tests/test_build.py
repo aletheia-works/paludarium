@@ -8,6 +8,7 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+import tomllib
 import unittest
 from unittest.mock import patch
 
@@ -332,6 +333,20 @@ class BuildIntegration(unittest.TestCase):
         receipt = self.receipt()
         self.assertEqual(receipt["exit"], 1)
         self.assertFalse(receipt["source_unchanged"])
+
+    def test_every_audit_names_the_fetched_database(self):
+        # The database is fetched once under the root policy, and each guest
+        # is checked offline: no policy may name a database of its own.
+        self.run_build()
+        for config in [
+            HERE.parents[2] / "deny.toml",
+            self.directory / "aube-deny.toml",
+            self.directory / "ripgrep-deny.toml",
+            self.directory / "coreutils-deny.toml",
+        ]:
+            advisories = tomllib.loads(config.read_text())["advisories"]
+            self.assertNotIn("db-urls", advisories, config)
+            self.assertNotIn("db-path", advisories, config)
 
     def test_advisory_db_fetch_is_tried_again(self):
         tries = []

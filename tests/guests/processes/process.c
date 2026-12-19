@@ -7946,6 +7946,69 @@ static void mc_smaps(const char *label, void *at) {
            kb[4] + kb[5]);
 }
 
+/* The map-locked-order case: what mmap and mremap refuse first when a lock
+   meets RLIMIT_MEMLOCK, as an unprivileged user (no CAP_IPC_LOCK). mmap
+   finds where the mapping goes (ENOMEM, or EEXIST with MAP_FIXED_NOREPLACE)
+   before it looks at what MAP_LOCKED may lock (EPERM with no limit, EAGAIN
+   past it), and that before its file (EACCES for one not open for reading).
+   mremap looks at the VMA (EPERM sealed, EFAULT past its end) before what a
+   locked one adds, which is the difference of the lengths, also when it
+   moves to a shorter one. Each row is the errno, 0 for success. */
+#define MLO(call) ((call) == MAP_FAILED ? (long)-errno : 0L)
+static int map_locked_order_case(void) {
+    long page = 4096;
+    if (setgroups(0, NULL) || setresgid(65534, 65534, 65534) || setresuid(65534, 65534, 65534))
+        return 79;
+    char path[64];
+    snprintf(path, sizeof path, "/tmp/paludarium-mlo-%d", getpid());
+    int fd = open(path, O_CREAT | O_WRONLY | O_TRUNC, 0600);
+    unlink(path);
+    if (fd < 0 || ftruncate(fd, 4 * page)) return 80;
+    struct rlimit old;
+    if (getrlimit(RLIMIT_MEMLOCK, &old) || old.rlim_max < (rlim_t)(3 * page)) return 81;
+    char *base = mmap(NULL, 16 * page, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (base == MAP_FAILED) return 82;
+    munmap(base, (size_t)(16 * page));
+    int anon = MAP_PRIVATE | MAP_ANONYMOUS, locked = anon | MAP_LOCKED;
+    /* No gap is this large: the stack is at the top of user space, the
+       program at its bottom, and mmap's base well below the stack. */
+    size_t none_fits = 0x7fffff000000UL;
+    char *kernel = (char *)(uintptr_t)-8192;
+    char *held = mmap(base, (size_t)page, PROT_READ, MAP_FIXED | anon, -1, 0);
+    if (held != base) return 83;
+    for (rlim_t pages = 0; pages <= 1; pages++) {
+        struct rlimit limit = {pages * (rlim_t)page, old.rlim_max};
+        if (setrlimit(RLIMIT_MEMLOCK, &limit)) return 84;
+        long no_room = MLO(mmap(NULL, none_fits, PROT_READ, locked, -1, 0));
+        long past = MLO(mmap(kernel, (size_t)page, PROT_READ, MAP_FIXED | locked, -1, 0));
+        long in_use = MLO(mmap(base, (size_t)page, PROT_READ, MAP_FIXED_NOREPLACE | locked, -1, 0));
+        long file = MLO(mmap(NULL, 2 * (size_t)page, PROT_READ, MAP_PRIVATE | MAP_LOCKED, fd, 0));
+        printf("limit %ld: no-room=%ld past-user-space=%ld in-use=%ld file=%ld\n", (long)pages,
+               no_room, past, in_use, file);
+    }
+    /* Three pages locked, as many as the limit lets: two at a, one at b. */
+    struct rlimit three = {3 * (rlim_t)page, old.rlim_max};
+    if (setrlimit(RLIMIT_MEMLOCK, &three)) return 85;
+    char *a = base + 2 * page, *b = base + 6 * page, *to = base + 10 * page;
+    long at_a = MLO(mmap(a, 2 * (size_t)page, PROT_READ | PROT_WRITE, MAP_FIXED | locked, -1, 0));
+    long at_b = MLO(mmap(b, (size_t)page, PROT_READ | PROT_WRITE, MAP_FIXED | locked, -1, 0));
+    printf("locked: a=%ld b=%ld\n", at_a, at_b);
+    long grow = MLO(mremap(b, (size_t)page, 2 * (size_t)page, MREMAP_MAYMOVE));
+    long past_vma = MLO(mremap(a, 3 * (size_t)page, 4 * (size_t)page, MREMAP_MAYMOVE));
+    long shorter =
+        MLO(mremap(a, 2 * (size_t)page, (size_t)page, MREMAP_MAYMOVE | MREMAP_FIXED, to));
+    long same = MLO(mremap(b, (size_t)page, (size_t)page, MREMAP_MAYMOVE | MREMAP_FIXED, to));
+    printf("mremap: grow=%ld past-vma=%ld shorter-move=%ld same-move=%ld\n", grow, past_vma,
+           shorter, same);
+    /* A sealed VMA is refused as sealed first. */
+    long sealed = syscall(462, (void *)(to), (size_t)page, 0L) == 0 ? 0L : (long)-errno;
+    long sealed_grow = MLO(mremap(to, (size_t)page, 2 * (size_t)page, MREMAP_MAYMOVE));
+    printf("sealed=%ld grow=%ld\n", sealed, sealed_grow);
+    close(fd);
+    return 0;
+}
+#undef MLO
+
 /* The map-count case: pagemap's exclusive bit (bit 56), which Linux sets
    for a present page that exactly one page table entry maps, in any
    process (a precise map count of 1): fork, a second mapping of the same
@@ -58899,6 +58962,7 @@ int main(int argc, char **argv) {
     if (!strcmp(mode, "clear-refs")) return clear_refs_case();
     if (!strcmp(mode, "clock-aux")) return clock_aux_case();
     if (!strcmp(mode, "map-count")) return map_count_case();
+    if (!strcmp(mode, "map-locked-order")) return map_locked_order_case();
     if (!strcmp(mode, "hiwater")) return hiwater_case();
     if (!strcmp(mode, "fault-around")) return fault_around_case();
     if (!strcmp(mode, "maxrss")) return maxrss_case(self);

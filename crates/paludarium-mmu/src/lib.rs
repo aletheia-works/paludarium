@@ -3151,7 +3151,7 @@ pub struct Remap {
     /// Whether the move may go below `vm.mmap_min_addr` (`cap_mmap_addr`).
     pub low: bool,
     /// What overcommit lets a charged mapping that grows or moves charge
-    /// ([`AddressSpaceData::remap`]).
+    /// ([`AddressSpaceData::remap_locking`]).
     pub overcommit: Overcommit,
 }
 
@@ -3748,7 +3748,8 @@ struct AddressSpaceData {
     /// Where the change under way kept the first of two splits it was
     /// refused ([`Self::split_room`]): the [`Self::merged`] that ends the
     /// change leaves that VMA apart, as Linux merges nothing after the
-    /// refusal.
+    /// refusal. One place is enough: a change runs under the address space's
+    /// lock and is refused at most once, so it keeps at most one split.
     kept_split: Option<u64>,
     initial_break: GuestAddr,
     current_break: GuestAddr,
@@ -6534,6 +6535,76 @@ impl AddressSpaceData {
             found + below
         })
     }
+    /// Where a mapping of `len` bytes goes by `placement`, with nothing
+    /// changed (`get_unmapped_area`): a fixed one at its address, which must
+    /// lie in user space (`ENOMEM`), and with [`Placement::Exactly`] be free
+    /// (`EEXIST`); any other at its hint when that is free, else where its
+    /// fit finds room (`ENOMEM` when none).
+    fn place(&self, placement: Placement, len: u64) -> Result<u64, Errno> {
+        let (hint, fit, low) = match placement {
+            Placement::Replacing(at) => {
+                checked_range(at, len)?;
+                return Ok(at.0);
+            }
+            Placement::Exactly(at) => {
+                let end = checked_range(at, len)?;
+                if self.overlaps(at.0, end) {
+                    return Err(Errno::EEXIST);
+                }
+                return Ok(at.0);
+            }
+            Placement::Aligned { hint, size, offset } => {
+                (hint, Fit::Aligned { size, offset }, false)
+            }
+            Placement::Thp { hint, offset } => (hint, Fit::Thp { offset }, false),
+            Placement::Low { hint, fit } => (hint, fit, true),
+            Placement::Near(hint) => (hint, Fit::Near, false),
+        };
+        // A hint within the guard gap below a mapping that grows down is
+        // not taken (`vm_start_gap`).
+        let hint = hint.filter(|hint| {
+            (!low || hint.0.saturating_add(len) <= LOW_AREA.end)
+                && self
+                    .mappings
+                    .range(hint.0..)
+                    .next()
+                    .is_none_or(|(_, m)| hint.0.saturating_add(len) <= m.start_gap())
+        });
+        let thp = match fit {
+            Fit::Thp { offset } => self.thp_area(len, hint.map(|hint| hint.0), offset, low),
+            Fit::Near | Fit::Aligned { .. } => None,
+        };
+        if let Some(at) = thp {
+            return Ok(at);
+        }
+        if let Some(hint) = hint
+            && checked_range(hint, len).is_ok_and(|end| !self.overlaps(hint.0, end))
+        {
+            return Ok(hint.0);
+        }
+        let at = match fit {
+            Fit::Aligned { size, offset } => self.aligned_area(len, size, offset, low),
+            Fit::Near | Fit::Thp { .. } if low => {
+                let len = GuestAddr(len).page_align_up();
+                len.and_then(|len| self.free_area(len.0, true))
+            }
+            Fit::Near | Fit::Thp { .. } => None,
+        };
+        let at = match at {
+            Some(at) => at,
+            None if low => return Err(Errno::ENOMEM),
+            None => {
+                let rounded = GuestAddr(len).page_align_up().ok_or(Errno::ENOMEM)?.0;
+                if rounded == 0 {
+                    return Err(Errno::EINVAL);
+                }
+                self.find_free(rounded).ok_or(Errno::ENOMEM)?
+            }
+        };
+        // What was found must lie in user space, as the mapping must.
+        checked_range(GuestAddr(at), len)?;
+        Ok(at)
+    }
     /// Where `len` bytes with no hint go: in the first 2 GiB with `low`
     /// (`MAP_32BIT`), else where [`Self::find_free`] puts them.
     fn free_area(&self, len: u64, low: bool) -> Option<u64> {
@@ -7558,13 +7629,18 @@ impl AddressSpaceData {
     /// Linux VMA (`EFAULT`). A file mapping grows over more of its file,
     /// whose pages it reads on first touch. Moving a range that spans
     /// several VMAs with `MREMAP_FIXED`, which recent Linux allows, gives
-    /// `EFAULT`.
-    pub fn remap(
+    /// `EFAULT`. The caller may have `lock_limit` pages locked
+    /// (RLIMIT_MEMLOCK, `u64::MAX` with `CAP_IPC_LOCK`): a locked VMA that
+    /// grows or moves to another length takes the difference under it
+    /// (`mlock_future_ok`, `EAGAIN`), once the VMA was found fit to remap
+    /// and before the new range is looked at (`check_prep_vma`).
+    pub fn remap_locking(
         &mut self,
         addr: GuestAddr,
         old_len: u64,
         new_len: u64,
         how: Remap,
+        lock_limit: u64,
     ) -> Result<GuestAddr, Errno> {
         // PAGE_ALIGN wraps: a length in the last page becomes 0.
         let align = |len: u64| len.wrapping_add(PAGE_SIZE - 1) & !(PAGE_SIZE - 1);
@@ -7674,13 +7750,19 @@ impl AddressSpaceData {
         if new_len > old_len && fixed {
             return Err(Errno::EFAULT);
         }
+        let delta = old_len.abs_diff(new_len) / PAGE_SIZE;
+        if delta > 0
+            && self.mapping_at(addr.0).is_some_and(|m| m.locked.is_some())
+            && delta.saturating_add(self.locked_pages()) > lock_limit
+        {
+            return Err(Errno::EAGAIN);
+        }
         // What the memory's own `mremap` refuses comes once the target is
         // free and what a shrink drops is gone, as Linux's `move_vma` asks
         // it after moving the pages, and moves them back.
         let moves = |length: u64| source.as_ref().is_none_or(|source| source.moves(length));
         // A move or growth of charged memory charges against overcommit
         // (`vrm_calc_charge`), refused with `ENOMEM`.
-        let delta = old_len.abs_diff(new_len) / PAGE_SIZE;
         let charged = self
             .mapping_at(addr.0)
             .is_some_and(|m| m.account && self.shared_at(addr.0).is_none());
@@ -11312,6 +11394,14 @@ impl AddressSpace {
     ) -> Result<(), Errno> {
         self.locked().remap_shared_pages(start.0, len, offset)
     }
+    /// Where a mapping of `len` bytes would go by `placement` now, with
+    /// nothing changed ([`AddressSpaceData::place`]): `mmap` finds this
+    /// before it looks at what it may lock and at its file, as Linux's
+    /// `do_mmap` calls `get_unmapped_area` first. The mapping itself finds
+    /// its place again as it is made.
+    pub fn place(&self, placement: Placement, len: u64) -> Result<GuestAddr, Errno> {
+        self.locked().place(placement, len).map(GuestAddr)
+    }
     /// Maps `len` bytes where `placement` says and attaches `backing` to
     /// them, under one hold of the locks, as Linux's `mmap` does under its
     /// `mmap_lock`: no other thread sees the mapping before it shows what it
@@ -11374,64 +11464,11 @@ impl AddressSpace {
                 return Err(Errno::ENOMEM);
             }
         }
-        let at = match placement {
-            Placement::Replacing(at) => {
-                data.unmap(at, len)?;
-                data.map(Some(at), len, prot, kind)?
-            }
-            Placement::Exactly(at) => data.map(Some(at), len, prot, kind)?,
-            Placement::Near(_)
-            | Placement::Aligned { .. }
-            | Placement::Thp { .. }
-            | Placement::Low { .. } => {
-                let (hint, fit, low) = match placement {
-                    Placement::Aligned { hint, size, offset } => {
-                        (hint, Fit::Aligned { size, offset }, false)
-                    }
-                    Placement::Thp { hint, offset } => (hint, Fit::Thp { offset }, false),
-                    Placement::Low { hint, fit } => (hint, fit, true),
-                    Placement::Near(hint) => (hint, Fit::Near, false),
-                    Placement::Replacing(_) | Placement::Exactly(_) => (None, Fit::Near, false),
-                };
-                // A hint within the guard gap below a mapping that grows
-                // down is not taken (`vm_start_gap`).
-                let hint = hint.filter(|hint| {
-                    (!low || hint.0.saturating_add(len) <= LOW_AREA.end)
-                        && data
-                            .mappings
-                            .range(hint.0..)
-                            .next()
-                            .is_none_or(|(_, m)| hint.0.saturating_add(len) <= m.start_gap())
-                });
-                let thp = match fit {
-                    Fit::Thp { offset } => data.thp_area(len, hint.map(|hint| hint.0), offset, low),
-                    Fit::Near | Fit::Aligned { .. } => None,
-                };
-                if let Some(at) = thp {
-                    data.map(Some(GuestAddr(at)), len, prot, kind)?
-                } else {
-                    match hint.and_then(|hint| data.map(Some(hint), len, prot, kind).ok()) {
-                        Some(at) => at,
-                        None => {
-                            let at = match fit {
-                                Fit::Aligned { size, offset } => {
-                                    data.aligned_area(len, size, offset, low)
-                                }
-                                Fit::Near | Fit::Thp { .. } if low => {
-                                    let len = GuestAddr(len).page_align_up();
-                                    len.and_then(|len| data.free_area(len.0, true))
-                                }
-                                Fit::Near | Fit::Thp { .. } => None,
-                            };
-                            if low && at.is_none() {
-                                return Err(Errno::ENOMEM);
-                            }
-                            data.map(at.map(GuestAddr), len, prot, kind)?
-                        }
-                    }
-                }
-            }
-        };
+        let at = data.place(placement, len)?;
+        if let Placement::Replacing(_) = placement {
+            data.unmap(GuestAddr(at), len)?;
+        }
+        let at = data.map(Some(GuestAddr(at)), len, prot, kind)?;
         let attached = match backing {
             Backing::None => Ok(()),
             Backing::SharedAnonymous(writes) => data.mark_shared(at, len, shmem, writes),
@@ -12467,7 +12504,8 @@ impl AddressSpace {
     pub fn check_private_anonymous(&self, addr: GuestAddr, len: u64) -> Result<(), Errno> {
         self.locked().check_private_anonymous(addr, len)
     }
-    /// See [`AddressSpaceData::remap`].
+    /// See [`AddressSpaceData::remap_locking`], with no limit on what may
+    /// be locked.
     pub fn remap_shared(
         &self,
         addr: GuestAddr,
@@ -12475,8 +12513,19 @@ impl AddressSpace {
         new_len: u64,
         how: Remap,
     ) -> Result<GuestAddr, Errno> {
+        self.remap_locking(addr, old_len, new_len, how, u64::MAX)
+    }
+    /// See [`AddressSpaceData::remap_locking`].
+    pub fn remap_locking(
+        &self,
+        addr: GuestAddr,
+        old_len: u64,
+        new_len: u64,
+        how: Remap,
+        lock_limit: u64,
+    ) -> Result<GuestAddr, Errno> {
         let mut data = self.locked();
-        let result = data.remap(addr, old_len, new_len, how);
+        let result = data.remap_locking(addr, old_len, new_len, how, lock_limit);
         if let Ok(at) = result {
             data.merged(at.0, at.0.saturating_add(new_len));
             // `copy_vma` does not merge what `MREMAP_DONTUNMAP` moves with

@@ -1951,11 +1951,6 @@ still follow 7.0 and are moving to master
     would run it in that segment or fault.
   - `mincore` counts a page of a file as in memory whenever it lies within the
     file, where Linux asks its page cache.
-  - `mmap` with
-    `MAP_LOCKED` checks `can_do_mlock` (`EPERM`) and room under
-    `RLIMIT_MEMLOCK` (`EAGAIN`) before it finds room for the mapping
-    (`ENOMEM`) and looks at the file, where Linux does those first, and `mremap` checks the room for a locked VMA
-    that grows before its other checks of the new range.
   - A memory policy that `mbind` gives a shared mapping belongs to that
     mapping, where Linux keeps it with the shared memory itself, for every
     process that maps it. `/proc/<pid>/numa_maps`' `active=` counts the

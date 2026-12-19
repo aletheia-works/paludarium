@@ -30217,3 +30217,79 @@ mod udp_cork {
         }
     }
 }
+
+/// As Linux's `do_mmap`, `mmap` finds where a locked mapping goes (`ENOMEM`,
+/// `EEXIST` for a range in use) before it looks at what it may lock
+/// (`EPERM`, `EAGAIN`), and that before its file (`EACCES`); `mremap` asks a
+/// locked VMA's room after the VMA's own checks (`EPERM` sealed), for the
+/// difference of the lengths, a move to a shorter one included.
+#[test]
+fn mmap_and_mremap_check_a_lock_s_room_where_linux_does() {
+    const MSEAL: u64 = 462;
+    let mut f = fixture();
+    let (page, locked) = (4096, 0x2022);
+    let (fixed, noreplace) = (0x10, 0x10_0000);
+    f.mem.write(GuestAddr(DATA), b"/w\0").unwrap();
+    let write_only = f.ret(2, &[DATA, 0o101, 0o600]);
+    // As nobody, without CAP_IPC_LOCK.
+    assert_eq!(f.ret(117, &[65534, 65534, 65534]), 0);
+    let limit = DATA + 0x100;
+    // The soft limit only: nobody may not raise the hard one.
+    let lock_limit = |f: &mut Fixture, pages: u64| {
+        assert_eq!(f.ret(97, &[8, limit]), 0); // getrlimit(MEMLOCK)
+        f.mem.write_u64(GuestAddr(limit), pages * page).unwrap();
+        assert_eq!(f.ret(160, &[8, limit]), 0); // setrlimit(MEMLOCK)
+    };
+    let kernel = 0u64.wrapping_sub(2 * page);
+    for pages in [0, 1] {
+        lock_limit(&mut f, pages);
+        let refused = if pages == 0 {
+            Errno::EPERM
+        } else {
+            Errno::EAGAIN
+        };
+        let mmap = nr::MMAP;
+        assert_eq!(
+            f.ret(mmap, &[kernel, page, 1, locked | fixed, u64::MAX, 0]),
+            errno(Errno::ENOMEM)
+        );
+        assert_eq!(
+            f.ret(mmap, &[DATA, page, 1, locked | noreplace, u64::MAX, 0]),
+            errno(Errno::EEXIST)
+        );
+        assert_eq!(
+            f.ret(mmap, &[0, 2 * page, 1, 0x2002, write_only, 0]),
+            errno(refused)
+        );
+    }
+    // Three pages locked, as many as the limit lets.
+    lock_limit(&mut f, 3);
+    let (a, b, to) = (0x1000_0000, 0x1001_0000, 0x1002_0000);
+    assert_eq!(
+        f.ret(nr::MMAP, &[a, 2 * page, 3, locked | fixed, u64::MAX, 0]),
+        a
+    );
+    assert_eq!(
+        f.ret(nr::MMAP, &[b, page, 3, locked | fixed, u64::MAX, 0]),
+        b
+    );
+    let mremap = nr::MREMAP;
+    assert_eq!(
+        f.ret(mremap, &[b, page, 2 * page, 1, 0]),
+        errno(Errno::EAGAIN)
+    );
+    assert_eq!(
+        f.ret(mremap, &[a, 3 * page, 4 * page, 1, 0]),
+        errno(Errno::EFAULT)
+    );
+    assert_eq!(
+        f.ret(mremap, &[a, 2 * page, page, 3, to]),
+        errno(Errno::EAGAIN)
+    );
+    assert_eq!(f.ret(mremap, &[b, page, page, 3, to]), to);
+    assert_eq!(f.ret(MSEAL, &[to, page, 0]), 0);
+    assert_eq!(
+        f.ret(mremap, &[to, page, 2 * page, 1, 0]),
+        errno(Errno::EPERM)
+    );
+}

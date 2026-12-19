@@ -184,6 +184,8 @@ fn map(
     // Seals stay as they are until the mapping counts among the writable
     // ones.
     let _sealing = memfd.map(crate::memfd::Memfd::lock_seals);
+    // Where it goes is found before what it may lock is checked.
+    c.mem.place(placement, len)?;
     lock(c)?;
     if MAX_OFFSET
         .checked_sub(len)

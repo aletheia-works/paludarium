@@ -3013,19 +3013,6 @@ fn sys_mmap(c: &mut Context<'_>, a: [u64; 6]) -> Outcome {
     let event = file
         .as_ref()
         .is_some_and(|f| f.as_any().is_some_and(|v| v.is::<crate::perf::EventFile>()));
-    if let Some(file) = &file
-        && !event
-        && region.is_none()
-        && let Err(e) = check_mappable(file.as_ref(), prot, flags, offset, len, noexec)
-    {
-        return err(e);
-    }
-    // A ring and an event, which `check_mappable` does not see, refuse such
-    // a flag too, after the ring's region was found (`get_unmapped_area`
-    // comes first).
-    if (event || region.is_some()) && unknown {
-        return err(Errno::EOPNOTSUPP);
-    }
     // A mapping of /dev/zero is anonymous memory (shared with MAP_SHARED),
     // as Linux's mmap_zero makes it. Open only for reading, its shared
     // mapping is neither `VM_SHARED` nor `VM_MAYWRITE`, as `do_mmap` makes
@@ -3051,11 +3038,6 @@ fn sys_mmap(c: &mut Context<'_>, a: [u64; 6]) -> Outcome {
         if flags & MAP_FIXED_NOREPLACE == 0 {
             Placement::Replacing(at)
         } else {
-            // Linux refuses a range in use before it asks the file.
-            let end = addr.saturating_add(len);
-            if c.mem.mappings().any(|m| m.start.0 < end && m.end() > addr) {
-                return err(Errno::EEXIST);
-            }
             Placement::Exactly(at)
         }
     } else {
@@ -3108,10 +3090,31 @@ fn sys_mmap(c: &mut Context<'_>, a: [u64; 6]) -> Outcome {
             },
         }
     };
+    // Where it goes is found first (`get_unmapped_area`): no room is
+    // `ENOMEM`, and a fixed range outside user space too; a range in use
+    // is `EEXIST` with `MAP_FIXED_NOREPLACE`. Then what it may lock, and
+    // then its file, as `do_mmap` checks them.
+    if let Err(e) = c.mem.place(placement, len) {
+        return err(e);
+    }
     let lock = match new_lock(c, flags, len) {
         Ok(lock) => lock,
         Err(e) => return err(e),
     };
+    // The file as it was opened: /dev/zero, which maps anonymous memory,
+    // has its checks too.
+    if let Some(d) = &descriptor
+        && !event
+        && region.is_none()
+        && let Err(e) = check_mappable(d.file.as_ref(), prot, flags, offset, len, noexec)
+    {
+        return err(e);
+    }
+    // A ring and an event, which `check_mappable` does not see, refuse such
+    // a flag too.
+    if (event || region.is_some()) && unknown {
+        return err(Errno::EOPNOTSUPP);
+    }
     // Only private anonymous memory grows down (a file's is refused in
     // `check_mappable`). Droppable memory is neither locked nor of huge
     // pages either.
@@ -4626,8 +4629,6 @@ fn sys_mremap(c: &mut Context<'_>, a: [u64; 6]) -> Outcome {
         overcommit: overcommit(c),
     };
     let keep_old = how.keep_old;
-    // A locked VMA that grows must fit under RLIMIT_MEMLOCK
-    // (`mlock_future_ok` in `remap_is_valid`'s resize, EAGAIN).
     let align = |len: u64| len.wrapping_add(4095) & !4095;
     let grows = align(new_len).saturating_sub(align(old_len));
     let locked_grows = addr & 4095 == 0
@@ -4635,11 +4636,17 @@ fn sys_mremap(c: &mut Context<'_>, a: [u64; 6]) -> Outcome {
         && c.mem
             .first_locked(GuestAddr(addr), addr.saturating_add(1))
             .is_some_and(|m| m.start.0 <= addr);
-    if locked_grows && !lock_fits(c, grows >> 12) {
-        return err(Errno::EAGAIN);
-    }
+    // A locked VMA that grows or moves to another length must fit the
+    // difference under RLIMIT_MEMLOCK, which the space checks in its order.
+    let lock_limit = match lock_limit(c) {
+        (_, true) => u64::MAX,
+        (limit, false) => limit,
+    };
     let events = RemapEvents::new(c, addr, align(old_len), align(new_len), &how);
-    match c.mem.remap_shared(GuestAddr(addr), old_len, new_len, how) {
+    match c
+        .mem
+        .remap_locking(GuestAddr(addr), old_len, new_len, how, lock_limit)
+    {
         Ok(at) => {
             c.group.numa().moved(addr, old_len, at.0, new_len, keep_old);
             events.deliver(c, addr, at.0, keep_old);

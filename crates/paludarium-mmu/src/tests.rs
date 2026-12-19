@@ -3519,3 +3519,116 @@ fn a_forked_child_maps_the_segment_pages_nothing_wrote_from_their_cache() {
     assert_eq!(present(&child), pagemap::PRESENT);
     assert_eq!(reads(), read);
 }
+
+#[test]
+fn a_mapping_s_place_is_found_with_nothing_changed() {
+    let mut m = AddressSpace::new();
+    let at = m
+        .map(None, PAGE_SIZE, Prot::READ, MappingKind::Anonymous)
+        .unwrap();
+    // A fixed range in use: refused without `MAP_FIXED_NOREPLACE`'s
+    // replacing, taken with it.
+    assert_eq!(
+        m.place(Placement::Exactly(at), PAGE_SIZE),
+        Err(Errno::EEXIST)
+    );
+    assert_eq!(m.place(Placement::Replacing(at), PAGE_SIZE), Ok(at));
+    // Outside user space, or with no room, there is no place: a page in
+    // the middle of the space leaves no gap of 127 TiB.
+    m.map(
+        Some(GuestAddr(0x4000_0000_0000)),
+        PAGE_SIZE,
+        Prot::READ,
+        MappingKind::Anonymous,
+    )
+    .unwrap();
+    assert_eq!(
+        m.place(
+            Placement::Replacing(GuestAddr(0u64.wrapping_sub(2 * PAGE_SIZE))),
+            PAGE_SIZE
+        ),
+        Err(Errno::ENOMEM)
+    );
+    assert_eq!(
+        m.place(Placement::Near(None), 0x7ff0_0000_0000),
+        Err(Errno::ENOMEM)
+    );
+    // Where it finds room is where the mapping then goes.
+    let next = m.place(Placement::Near(None), PAGE_SIZE).unwrap();
+    assert_eq!(m.mappings().count(), 2);
+    let mapped = m
+        .map(None, PAGE_SIZE, Prot::READ, MappingKind::Anonymous)
+        .unwrap();
+    assert_eq!(mapped, next);
+}
+
+#[test]
+fn mremap_asks_room_for_what_a_locked_vma_adds_after_the_vma_s_own_checks() {
+    let mut m = AddressSpace::new();
+    let (a, b, to) = (
+        GuestAddr(0x10_0000),
+        GuestAddr(0x20_0000),
+        GuestAddr(0x30_0000),
+    );
+    for (at, pages) in [(a, 2), (b, 1)] {
+        m.map(
+            Some(at),
+            pages * PAGE_SIZE,
+            Prot::READ_WRITE,
+            MappingKind::Anonymous,
+        )
+        .unwrap();
+        m.lock(at, at.0 + pages * PAGE_SIZE, Some(Lock::Populated))
+            .unwrap();
+    }
+    // Three pages locked, as many as the limit lets.
+    let limit = 3;
+    let may_move = Remap {
+        may_move: true,
+        ..Remap::default()
+    };
+    let move_to = Remap {
+        fixed: true,
+        new_addr: to,
+        ..may_move
+    };
+    // Growing adds a page.
+    assert_eq!(
+        m.remap_locking(b, PAGE_SIZE, 2 * PAGE_SIZE, may_move, limit),
+        Err(Errno::EAGAIN)
+    );
+    // A range past the VMA's end is refused first.
+    assert_eq!(
+        m.remap_locking(a, 3 * PAGE_SIZE, 4 * PAGE_SIZE, may_move, limit),
+        Err(Errno::EFAULT)
+    );
+    // A move to a shorter length asks room for the difference too.
+    assert_eq!(
+        m.remap_locking(a, 2 * PAGE_SIZE, PAGE_SIZE, move_to, limit),
+        Err(Errno::EAGAIN)
+    );
+    // One of the same length adds nothing.
+    assert_eq!(
+        m.remap_locking(b, PAGE_SIZE, PAGE_SIZE, move_to, limit),
+        Ok(to)
+    );
+    // A sealed VMA is refused as sealed first.
+    m.seal_shared(to, PAGE_SIZE).unwrap();
+    assert_eq!(
+        m.remap_locking(to, PAGE_SIZE, 2 * PAGE_SIZE, may_move, limit),
+        Err(Errno::EPERM)
+    );
+    // A VMA that is not locked asks none.
+    let free = GuestAddr(0x40_0000);
+    m.map(
+        Some(free),
+        PAGE_SIZE,
+        Prot::READ_WRITE,
+        MappingKind::Anonymous,
+    )
+    .unwrap();
+    assert_eq!(
+        m.remap_locking(free, PAGE_SIZE, 2 * PAGE_SIZE, may_move, 0),
+        Ok(free)
+    );
+}

@@ -1273,6 +1273,8 @@ mod linux {
         // Becomes nobody for its names.
         processes_magic_link_names => ("magic-link-names", "process", root),
         processes_map_count => ("map-count", "process", root),
+        // Becomes nobody, without CAP_IPC_LOCK.
+        processes_map_locked_order => ("map-locked-order", "process", root),
         // Reads maps across a chroot.
         processes_maps_root => ("maps-root", "process", root),
         processes_max_map_count => ("max-map-count", "process"),

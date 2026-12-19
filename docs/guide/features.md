@@ -1526,7 +1526,12 @@ kernel.
   (`ENOMEM` when all that is mapped does not fit) and every new one with
   `MCL_FUTURE`, which `mmap`, `brk` and a growing `mremap` then need room
   for (`EAGAIN`; `brk` keeps the break), as `MAP_LOCKED` does; `munlockall`
-  undoes both. A locked VMA refuses `MADV_DONTNEED`, `MADV_FREE`,
+  undoes both. `mmap` asks this, and for `MAP_LOCKED` a `RLIMIT_MEMLOCK`
+  above 0 (`EPERM`), once it found where the mapping goes (`ENOMEM`, or
+  `EEXIST` with `MAP_FIXED_NOREPLACE`) and before it looks at the file, as
+  Linux's `do_mmap`. `mremap` asks it once the VMA was found fit to remap
+  (sealed: `EPERM`, the range past its end: `EFAULT`), for the difference
+  of the lengths, also when a locked VMA moves to a shorter one. A locked VMA refuses `MADV_DONTNEED`, `MADV_FREE`,
   `MADV_COLD`, `MADV_PAGEOUT`, `MADV_REMOVE` and `MADV_GUARD_INSTALL`
   (`EINVAL`, after the VMAs before it took the advice) and `msync` with
   `MS_INVALIDATE` (`EBUSY`); `MADV_DONTNEED_LOCKED` takes it. A `fork`ed

@@ -307,8 +307,9 @@ paludarium は、まだ若いプロジェクトです。次のことは、今は
   `mremap` と `msync` は、Linux の master が 7.0 と違うところは master と同じで、差分テストでは
   比べません。7.0 は、新しいアドレスを指定した呼び出しにだけ VMA 6 つ分の余地を求め（ほかは
   動かすときに 4 つ分）、縮めて動かすと落とす分を勘定し、長さの切り上げが上端を越える `msync` を
-  0 にします（master は `ENOMEM`）。`MREMAP_DONTUNMAP` が元の場所のすぐ隣に動かしたものは、同じ
-  性質なら元と 1 つの VMA になります。master は分けたままにします。
+  0 にします（master は `ENOMEM`）。また 7.0 では、`MREMAP_DONTUNMAP` が元の場所のすぐ隣に
+  動かしたものは、同じ性質なら元と 1 つの VMA になります。master（838bb60dc215 から）は
+  分けたままにします。
   1 つの VMA を 2 回分ける変更（`mprotect`、`madvise`、`mlock`、`mseal`、
   `prctl(PR_SET_VMA)`、`userfaultfd` の登録とその解除）で 2 回目の分割だけを断られたときは、
   その VMA を分けないままにします。Linux は 1 回目の分割を残し、同じ 2 つの VMA になりますが、ここの
@@ -1513,9 +1514,6 @@ paludarium は、まだ若いプロジェクトです。次のことは、今は
     セグメントで動くか、フォールトします。
   - `mincore` は、ファイルのページをファイルの範囲内なら常にメモリにあるとします。
     Linux はページキャッシュを調べます。
-  - `fork` した子がロックや `userfaultfd` の登録を失って同じになった、書き込まれたことのない
-    隣り合う VMA は、`/proc/<pid>/maps` で 1 つの VMA になります。Linux は `fork` では
-    まとめません。
   - `MAP_LOCKED` の
     `mmap` は、マッピングの場所を探し（`ENOMEM`）ファイルを確かめる前に、`can_do_mlock`
     （`EPERM`）と `RLIMIT_MEMLOCK` の空き（`EAGAIN`）を確かめます。Linux はそれらを先にします。`mremap` は、

@@ -6032,6 +6032,10 @@ master の動作を確かめており、本物のカーネルとは比べてい�
   違いがなければそのもの、なければ自分のものです。`fork` した子の VMA はそれぞれ自分の
   ものを持ち、`anon_vma` のない VMA とはまとまりません。書き込まれた後に `mremap` で動いた
   無名メモリはページオフセット（`vm_pgoff`）を保つので、移った先の隣とまとまりません。
+  `fork` した子は VMA をそのまま受け取り（`dup_mmap`）、`MREMAP_DONTUNMAP` が元の場所の
+  すぐ隣に動かしたものは元とは別の VMA です（`copy_vma`）。こうして分かれたまま同じに
+  なった VMA（子がロックを失ったものなど）は、Linux が後で VMA をまとめる変更（`mprotect`、
+  `mlock`、`madvise` など）がつなぐまで分かれたままです。
 
 - `/proc/self/smaps` は、`maps` の各行のあとに Linux の `show_smap` と同じ項目を
   続け、`maps` と同じように読めます。大きさ、ページの中身（`Rss`、`Pss`、`Pss_Dirty`、

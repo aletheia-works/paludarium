@@ -9265,6 +9265,21 @@ static int vma_merges_case(void) {
     munmap(a + 2 * vm_page, (size_t)vm_page);
     printf("named parts: %ld %d\n", named,
            vn_count((uintptr_t)a, (uintptr_t)(a + 4 * vm_page), "[anon:part]"));
+    /* A forked child copies each VMA as it is: those its lost lock makes
+       alike stay apart, until a change merges them. */
+    a = vm_range(3);
+    if (mlock2(a + vm_page, (size_t)vm_page, 1)) return 86;
+    fflush(stdout);
+    pid_t unlocked = fork();
+    if (unlocked == 0) {
+        vm_show("child of a lock", a, 3);
+        mprotect(a, (size_t)(3 * vm_page), PROT_READ);
+        vm_show("child of a lock, protected", a, 3);
+        fflush(stdout);
+        _exit(0);
+    }
+    waitpid(unlocked, NULL, 0);
+    munlock(a + vm_page, (size_t)vm_page);
     /* A forked child's VMAs each have an anon_vma of their own, and what it
        maps next to one does not merge with it. */
     a = vm_range(5);
@@ -9290,6 +9305,23 @@ static int vma_merges_case(void) {
              MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0) == MAP_FAILED) return 85;
     vm_show("parent with more", a, 5);
     printf("child: %d\n", WIFEXITED(status) ? WEXITSTATUS(status) : -1);
+    return 0;
+}
+/* The vma-merges-dontunmap case: what MREMAP_DONTUNMAP moves next to the
+   place it left stays apart from it in Linux master (since its
+   838bb60dc215, where 7.0 merges them), until a change merges them. */
+static int vma_merges_dontunmap_case(void) {
+    vm_page = sysconf(_SC_PAGESIZE);
+    printf("start\n");
+    fflush(stdout);
+    char *a = vm_range(2);
+    if (!a) return 80;
+    if (mremap(a, (size_t)vm_page, (size_t)vm_page, MREMAP_MAYMOVE | MREMAP_FIXED | 4,
+               a + vm_page) != a + vm_page)
+        return 81;
+    vm_show("moved next to it", a, 2);
+    mprotect(a, (size_t)(2 * vm_page), PROT_READ);
+    vm_show("protected", a, 2);
     return 0;
 }
 /* The page-faults case: getrusage's and wait4's ru_minflt count the
@@ -58142,6 +58174,7 @@ int main(int argc, char **argv) {
     if (!strcmp(mode, "chroot-names-child")) return chroot_names_child();
     if (!strcmp(mode, "maps-root")) return maps_root_case();
     if (!strcmp(mode, "vma-merges")) return vma_merges_case();
+    if (!strcmp(mode, "vma-merges-dontunmap")) return vma_merges_dontunmap_case();
     if (!strcmp(mode, "proc-mem")) return proc_mem_case();
     if (!strcmp(mode, "page-faults")) return page_faults_case(self);
     if (!strcmp(mode, "ptrace-stop-signal")) return ptrace_stop_signal_case();

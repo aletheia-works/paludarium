@@ -7183,7 +7183,12 @@ kernel.
   which `userfaultfd` they are registered with, or else one of its own. A
   `fork`ed child's VMAs each have one of their own, which none without one
   merges with; and anonymous memory that `mremap` moves once written keeps
-  its page offset (`vm_pgoff`), so it merges with nothing there.
+  its page offset (`vm_pgoff`), so it merges with nothing there. A
+  `fork`ed child gets each VMA as it is (`dup_mmap`), and what
+  `MREMAP_DONTUNMAP` moves next to the place it left is a VMA apart from
+  it (`copy_vma`): VMAs alike that these leave apart, such as those a
+  child's lost locks make alike, stay so until a change Linux merges VMAs
+  after (`mprotect`, `mlock`, `madvise` and the like) joins them.
 
 - `/proc/self/smaps` follows each line of `maps` with Linux's `show_smap`
   block, read as `maps` is: the size, what the pages hold (`Rss`, `Pss`,

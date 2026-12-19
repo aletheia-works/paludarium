@@ -1675,6 +1675,10 @@ mod linux {
         processes_vdso_robust_unlock => ("vdso-robust-unlock", "process", latest),
         processes_vector_flags => ("vector-flags", "process"),
         processes_vma_merges => ("vma-merges", "process"),
+        // Linux master's `copy_vma` keeps what `MREMAP_DONTUNMAP` moves next
+        // to the place it left apart from it (since its 838bb60dc215); 7.0
+        // merges them.
+        processes_vma_merges_dontunmap => ("vma-merges-dontunmap", "process", latest),
         processes_vma_names => ("vma-names", "process"),
         processes_vsyscall_entries => ("vsyscall-entries", "process"),
         processes_vsyscall_immutable => ("vsyscall-immutable", "sa-immutable"),

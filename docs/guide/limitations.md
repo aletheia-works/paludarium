@@ -382,10 +382,10 @@ still follow 7.0 and are moving to master
   and `msync` are as Linux master's where 7.0 differs, which the
   differential tests do not compare: 7.0 asks for room for 6 VMAs, and only
   of a call that names a new address (else for 4, once it moves), charges a
-  move that shrinks memory for what it drops, and gives 0 for an `msync`
-  whose length rounds up past the top (`ENOMEM`). What `MREMAP_DONTUNMAP`
-  moves next to the place it left is one VMA with it if the two are alike,
-  where master keeps them apart. A change that splits one VMA
+  move that shrinks memory for what it drops, gives 0 for an `msync`
+  whose length rounds up past the top (`ENOMEM`), and makes what
+  `MREMAP_DONTUNMAP` moves next to the place it left one VMA with it if the
+  two are alike, which master (since its 838bb60dc215) keeps apart. A change that splits one VMA
   twice (`mprotect`, `madvise`, `mlock`, `mseal`, `prctl(PR_SET_VMA)` or a
   `userfaultfd` registration or its end), of which only the second split is
   refused, leaves that VMA whole, where Linux keeps the first split: two
@@ -1915,9 +1915,6 @@ still follow 7.0 and are moving to master
     would run it in that segment or fault.
   - `mincore` counts a page of a file as in memory whenever it lies within the
     file, where Linux asks its page cache.
-  - Adjacent VMAs never written that a `fork`ed child's lost locks or
-    `userfaultfd` registrations make alike are one VMA in
-    `/proc/<pid>/maps`, where Linux merges none at a `fork`.
   - `mmap` with
     `MAP_LOCKED` checks `can_do_mlock` (`EPERM`) and room under
     `RLIMIT_MEMLOCK` (`EAGAIN`) before it finds room for the mapping

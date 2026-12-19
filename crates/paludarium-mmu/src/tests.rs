@@ -3377,3 +3377,63 @@ fn a_thp_placement_pads_by_2_mib_and_keeps_top_down_mappings_together() {
         assert_eq!(place(&m, Some(hint), 2 * HUGE, 0), hint.0, "{bottom_up}");
     }
 }
+
+#[test]
+fn a_forked_child_keeps_the_vmas_its_lost_locks_make_alike() {
+    let m = AddressSpace::new();
+    let at = m
+        .map_shared(
+            Some(GuestAddr(0x40000)),
+            3 * PAGE_SIZE,
+            Prot::READ,
+            MappingKind::Anonymous,
+        )
+        .unwrap();
+    m.lock(
+        GuestAddr(at.0 + PAGE_SIZE),
+        at.0 + 2 * PAGE_SIZE,
+        Some(Lock::Populated),
+    )
+    .unwrap();
+    assert_eq!(m.map_count(), 3);
+    // `dup_mmap` copies each VMA and clears its lock, merging none.
+    let mut child = m.fork().unwrap();
+    assert_eq!(child.map_count(), 3);
+    // A change Linux merges after joins them again.
+    child.protect(at, 3 * PAGE_SIZE, Prot::NONE).unwrap();
+    assert_eq!(child.map_count(), 1);
+}
+
+#[test]
+fn mremap_dontunmap_keeps_the_place_it_left_apart_from_the_moved_vma() {
+    let mut m = AddressSpace::new();
+    let at = m
+        .map_shared(
+            Some(GuestAddr(0x40000)),
+            2 * PAGE_SIZE,
+            Prot::READ_WRITE,
+            MappingKind::Anonymous,
+        )
+        .unwrap();
+    let to = m
+        .remap_shared(
+            at,
+            PAGE_SIZE,
+            PAGE_SIZE,
+            Remap {
+                may_move: true,
+                fixed: true,
+                keep_old: true,
+                new_addr: GuestAddr(at.0 + PAGE_SIZE),
+                low: false,
+                overcommit: Overcommit::Always,
+            },
+        )
+        .unwrap();
+    assert_eq!(to.0, at.0 + PAGE_SIZE);
+    // Linux master's `copy_vma` refuses to merge the copy with its source
+    // (since its 838bb60dc215); 7.0 merges them.
+    assert_eq!(m.map_count(), 2);
+    m.protect(at, 2 * PAGE_SIZE, Prot::READ).unwrap();
+    assert_eq!(m.map_count(), 1);
+}

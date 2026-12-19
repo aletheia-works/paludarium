@@ -23460,6 +23460,115 @@ fn statmount_and_listmount_by_unique_ids() {
     assert_eq!(f.mem.read_u64(GuestAddr(out + 144)).unwrap(), listed[2]);
 }
 
+/// `OPEN_TREE_CLONE` of a removed file or directory copies a mount whose
+/// root is that file, as Linux does: a descriptor of the same file, which
+/// its link names `/ (deleted)`, that a link through `/proc/self/fd`
+/// reopens, that no `linkat` names (`EXDEV`) and that `move_mount` attaches
+/// nowhere (`ENOENT`, onto a directory `EINVAL`). A removed directory's
+/// copy lists nothing and takes no new name (`ENOENT`).
+#[test]
+fn open_tree_copies_a_removed_file_and_directory() {
+    let mut f = fixture();
+    let fdcwd = (-100i64) as u64;
+    let (empty, clone, recursive) = (0x1000, 1, 0x8000);
+    let link = |f: &mut Fixture, fd: u64| -> Vec<u8> {
+        let p = put(f, 0x300, format!("/proc/self/fd/{fd}").as_bytes());
+        let n = f.ret(89, &[p, DATA + 0x400, 256]);
+        assert!((n as i64) >= 0, "readlink {fd}: {}", n as i64);
+        let mut out = vec![0; n as usize];
+        f.mem.read(GuestAddr(DATA + 0x400), &mut out).unwrap();
+        out
+    };
+    let stat = |f: &mut Fixture, fd: u64| -> (u64, u64) {
+        assert_eq!(f.ret(5, &[fd, DATA + 0x600]), 0);
+        (
+            f.mem.read_u64(GuestAddr(DATA + 0x608)).unwrap(),
+            f.mem.read_u64(GuestAddr(DATA + 0x610)).unwrap(),
+        )
+    };
+    let nothing = put(&mut f, 0x10, b"");
+    let v = put(&mut f, 0x20, b"/tmp/v");
+    let fd = f.ret(2, &[v, 0o102, 0o644]);
+    assert!((fd as i64) >= 0);
+    f.mem.write(GuestAddr(DATA + 0x700), b"hello").unwrap();
+    assert_eq!(f.ret(1, &[fd, DATA + 0x700, 5]), 5);
+    let (inode, _) = stat(&mut f, fd);
+    assert_eq!(f.ret(87, &[v]), 0);
+    // Without a copy, the file itself.
+    let plain = f.ret(428, &[fd, nothing, empty]);
+    assert!((plain as i64) >= 0, "{}", plain as i64);
+    assert_eq!(link(&mut f, plain), b"/tmp/v (deleted)");
+    let deep = f.ret(428, &[fd, nothing, empty | clone | recursive]);
+    assert!((deep as i64) >= 0, "{}", deep as i64);
+    let by_link = put(&mut f, 0x40, format!("/proc/self/fd/{fd}").as_bytes());
+    let via = f.ret(428, &[fdcwd, by_link, clone]);
+    assert!((via as i64) >= 0, "{}", via as i64);
+    assert_eq!(link(&mut f, via), b"/ (deleted)");
+    let copy = f.ret(428, &[fd, nothing, empty | clone]);
+    assert!((copy as i64) >= 0, "{}", copy as i64);
+    assert_eq!(stat(&mut f, copy), (inode, 0));
+    assert_eq!(link(&mut f, copy), b"/ (deleted)");
+    let again = f.ret(428, &[copy, nothing, empty | clone]);
+    assert!((again as i64) >= 0, "{}", again as i64);
+    assert_eq!(link(&mut f, again), b"/ (deleted)");
+    // Reopened through its link, the data and the name are the copy's.
+    let by_copy = put(&mut f, 0x60, format!("/proc/self/fd/{copy}").as_bytes());
+    let opened = f.ret(2, &[by_copy, 2, 0]);
+    assert!((opened as i64) >= 0, "{}", opened as i64);
+    assert_eq!(f.ret(17, &[opened, DATA + 0x780, 5, 0]), 5);
+    let mut read = [0u8; 5];
+    f.mem.read(GuestAddr(DATA + 0x780), &mut read).unwrap();
+    assert_eq!(&read, b"hello");
+    assert_eq!(link(&mut f, opened), b"/ (deleted)");
+    let re = put(&mut f, 0x80, b"/tmp/re");
+    assert_eq!(
+        f.ret(265, &[copy, nothing, fdcwd, re, empty]),
+        errno(Errno(18)) // EXDEV
+    );
+    // Attached nowhere.
+    let (dt, t) = (put(&mut f, 0xa0, b"/tmp/dt"), put(&mut f, 0xc0, b"/tmp/t"));
+    assert_eq!(f.ret(83, &[dt, 0o755]), 0);
+    assert!((f.ret(2, &[t, 0o101, 0o644]) as i64) >= 0);
+    let from_empty = 4;
+    assert_eq!(
+        f.ret(429, &[copy, nothing, fdcwd, dt, from_empty]),
+        errno(Errno::EINVAL)
+    );
+    assert_eq!(
+        f.ret(429, &[copy, nothing, fdcwd, t, from_empty]),
+        errno(Errno::ENOENT)
+    );
+    // A removed directory.
+    let g = put(&mut f, 0xe0, b"/tmp/g");
+    assert_eq!(f.ret(83, &[g, 0o755]), 0);
+    let dir = f.ret(2, &[g, 0o200000, 0]);
+    assert!((dir as i64) >= 0);
+    let (dir_inode, _) = stat(&mut f, dir);
+    assert_eq!(f.ret(84, &[g]), 0);
+    let dcopy = f.ret(428, &[dir, nothing, empty | clone]);
+    assert!((dcopy as i64) >= 0, "{}", dcopy as i64);
+    assert_eq!(stat(&mut f, dcopy), (dir_inode, 0));
+    assert_eq!(link(&mut f, dcopy), b"/ (deleted)");
+    let x = put(&mut f, 0x100, b"x");
+    assert_eq!(f.ret(258, &[dcopy, x, 0o755]), errno(Errno::ENOENT));
+    assert_eq!(f.ret(257, &[dcopy, x, 0o101, 0o644]), errno(Errno::ENOENT));
+    let dot = put(&mut f, 0x110, b".");
+    let listing = f.ret(257, &[dcopy, dot, 0o200000, 0]);
+    assert!((listing as i64) >= 0, "{}", listing as i64);
+    assert_eq!(f.ret(217, &[listing, DATA + 0x800, 0x400]), 0);
+    assert_eq!(
+        f.ret(429, &[dcopy, nothing, fdcwd, dt, from_empty]),
+        errno(Errno::ENOENT)
+    );
+    // The kernel's internal mounts still copy nothing.
+    let pipe = DATA + 0x900;
+    assert_eq!(f.ret(22, &[pipe]), 0);
+    let read_end = f.mem.read_u64(GuestAddr(pipe)).unwrap() & 0xffff_ffff;
+    assert_eq!(
+        f.ret(428, &[read_end, nothing, empty | clone]),
+        errno(Errno::EINVAL)
+    );
+}
 /// `open_tree` gives a descriptor of a file or of a detached copy of its
 /// mount, which `move_mount` attaches; a copy no one attached goes with
 /// its descriptor.

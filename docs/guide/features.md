@@ -3925,7 +3925,13 @@ kernel.
   into the copy, and `..` stays at its root. What is generated in `/proc`
   and `/dev`, a directory or a file, is copied as a bind mount shows it. A
   memfd, a pipe or a socket is on an internal mount that is copied for no
-  one (`EINVAL`). With `OPEN_TREE_NAMESPACE`, which needs `CAP_SYS_ADMIN` in
+  one (`EINVAL`). A removed file or directory is the root of its copy, which
+  stays in no tree: the descriptor's link and that of a file opened through
+  it read `/ (deleted)`, `fstat` shows the file with no links, `linkat` from
+  it is `EXDEV`, and `move_mount` attaches it nowhere (`ENOENT`, `EINVAL`
+  for a file onto a directory or the other way round). A removed directory,
+  its copy or a descriptor of it opened by `.`, lists nothing, not even `.`
+  and `..`, and makes no name (`ENOENT`). With `OPEN_TREE_NAMESPACE`, which needs `CAP_SYS_ADMIN` in
   the caller's user namespace (`EPERM`, before the lookup), it gives a
   descriptor of a new mount namespace that user namespace owns (Linux
   master's `create_new_namespace`), as `/proc/<pid>/ns/mnt` opens one

@@ -1342,6 +1342,7 @@ mod linux {
         processes_open_flags => ("open-flags", "process"),
         // Copies mounts with OPEN_TREE_CLONE, which needs CAP_SYS_ADMIN.
         processes_open_tree_links => ("open-tree-links", "open-tree-links", root),
+        processes_open_tree_removed => ("open-tree-removed", "open-tree-removed", root),
         processes_orphaned_group => ("orphaned-group", "process"),
         processes_overcommit_guess => ("overcommit-guess", "process"),
         processes_overcommit_sysctl => ("overcommit-sysctl", "process"),

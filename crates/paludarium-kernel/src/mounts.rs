@@ -436,18 +436,17 @@ fn open_tree(c: &mut Context<'_>, dfd: u64, ptr: u64, flags: u64) -> Result<u64,
         return crate::files::open_tree_path(c, dfd, raw, !follow, cloexec);
     }
     // A file no path names: a namespace needs a directory (`ENOTDIR`), and
-    // the kernel's internal mounts copy none (`EINVAL`). Linux copies a
-    // mount of a removed file itself, which is not supported here.
+    // the kernel's internal mounts copy none (`EINVAL`). A removed file or
+    // directory is the root of the copy of its mount, which stays detached.
     if let Some(d) = crate::files::unnamed_at(c, dfd, &raw, follow)? {
         if flags & OPEN_TREE_NAMESPACE != 0 && d.file.stat()?.mode & 0o170000 != 0o040000 {
             return Err(Errno::ENOTDIR);
         }
         if flags & OPEN_TREE_CLONE != 0 {
-            return Err(if crate::files::on_uncopied_mount(c, &d) {
-                Errno::EINVAL
-            } else {
-                Errno::EOPNOTSUPP
-            });
+            if crate::files::on_uncopied_mount(c, &d) {
+                return Err(Errno::EINVAL);
+            }
+            return crate::files::open_tree_copy(c, (dfd, raw), !follow, cloexec, &d);
         }
     }
     let found = crate::files::mount_at(c, dfd, raw.clone(), follow, empty)?;
@@ -563,7 +562,14 @@ fn move_mount_call(c: &mut Context<'_>, a: [u64; 6]) -> Result<u64, Errno> {
         && empty_from
         && a[0] as i32 != -100
         && crate::files::on_internal_mount(c, a[0])?;
-    let from = if unmovable {
+    // The copy of a removed file's mount `open_tree` gave: its root is
+    // unlinked, which no mount point takes (`ENOENT`), after the check that
+    // a file goes on a file and a directory on a directory (`EINVAL`).
+    let unlinked_copy = raw.is_empty()
+        && empty_from
+        && a[0] as i32 != -100
+        && crate::files::DetachedRoot::is(&*c.files.descriptor(a[0])?.file);
+    let from = if unmovable || unlinked_copy {
         None
     } else {
         crate::files::mount_at(c, a[0], raw, follow_from, empty_from)?
@@ -573,6 +579,15 @@ fn move_mount_call(c: &mut Context<'_>, a: [u64; 6]) -> Result<u64, Errno> {
     }
     if unmovable {
         return Err(Errno::EINVAL);
+    }
+    if unlinked_copy {
+        let directory = |mode: u32| mode & 0o170000 == 0o040000;
+        let source = c.files.descriptor(a[0])?.file.stat()?.mode;
+        let target = to.as_deref().map(|to| c.files.fs().metadata(to, true));
+        return Err(match target {
+            Some(Ok(target)) if directory(source) != directory(target.mode) => Errno::EINVAL,
+            _ => Errno::ENOENT,
+        });
     }
     let namespaced = c.files.namespaced();
     if flags & MOVE_MOUNT_SET_GROUP == 0

@@ -1972,8 +1972,7 @@ still follow 7.0 and are moving to master
   `nosymfollow` on a proc file system or on a bind mount of what is
   generated in `/proc` or `/dev` (or with `mount_setattr` on a tree that has
   one), proc's own options (`hidepid`, `gid`, `subset`), `open_tree`'s copy
-  of a descriptor's link to a removed file (Linux copies a mount of the file
-  itself), `open_tree`'s copy of a link itself in `/proc` or `/dev`
+  of a link itself in `/proc` or `/dev`
   (`AT_SYMLINK_NOFOLLOW`), and a namespace with `/proc` or `/dev` as its
   root (`OPEN_TREE_NAMESPACE`, and `FSMOUNT_NAMESPACE` of a proc file
   system), give `EOPNOTSUPP`, so a program learns they are not supported, as

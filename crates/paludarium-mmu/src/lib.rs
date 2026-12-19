@@ -6011,9 +6011,6 @@ impl AddressSpaceData {
             m.no_exec = true;
         }
     }
-    /// Marks the private mappings `[addr, addr+len)` touches written, each
-    /// with the whole Linux VMA it is part of, which takes an `anon_vma` if
-    /// it has none ([`Mapping::anon_vma`]).
     /// Whether [`Self::mark_written`] would give a mapping in `[addr,
     /// addr+len)` an `anon_vma`: a borrow that changes nothing need not
     /// empty the TLBs ([`AddressSpaceGuard`]'s `deref_mut`).
@@ -6042,6 +6039,9 @@ impl AddressSpaceData {
         }
         false
     }
+    /// Marks the private mappings `[addr, addr+len)` touches written, each
+    /// with the whole Linux VMA it is part of, which takes an `anon_vma` if
+    /// it has none ([`Mapping::anon_vma`]).
     pub fn mark_written(&mut self, addr: GuestAddr, len: u64) {
         let end = addr.0.saturating_add(len);
         let mut at = addr.0;

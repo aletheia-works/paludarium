@@ -8352,9 +8352,10 @@ kernel.
   a helper ("dereference of modified ctx ptr R%d off=%d disallowed",
   `EACCES`). A scalar the verifier does not know may move it, with the
   checks of a value's pointer, but no access or helper then takes it
-  ("variable ctx access var_off=%s disallowed", `EACCES`). 7.0 checks the
-  fixed offset before the variable one, and master the variable one
-  first, so their lines may differ; the verifier prints 7.0's. An
+  ("variable ctx access var_off=%s disallowed", `EACCES`). The two
+  offsets are checked as one, as master does: one the verifier does not
+  know first, then one below 0 or above it. Linux 7.0 checks the fixed
+  offset first, so its line may differ (see the limitations). An
   instruction that loads or stores through the context on one path may
   not through another pointer on another ("same insn
   cannot be used with different pointers", `EINVAL`). Besides the map

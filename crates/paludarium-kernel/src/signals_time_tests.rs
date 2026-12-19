@@ -484,7 +484,13 @@ fn timer_create_takes_the_requested_id_while_restoring_ids() {
     assert_eq!(create(&mut f, 7, 0), 7);
     assert_eq!(create(&mut f, 7, 0), errno(Errno(16)) as i64);
     assert_eq!(create(&mut f, -1, 0), einval);
-    // The clock first, then the requested ID's read.
+    // An unreadable sigevent first, then the clock, then the requested
+    // ID's read.
+    f.mem
+        .write_u64(GuestAddr(DATA + 64), 0x8000_0000)
+        .unwrap();
+    assert_eq!(f.ret(syscalls::nr::TIMER_CREATE, &[1, 8, DATA + 64]), errno(Errno::EFAULT));
+    assert_eq!(f.ret(syscalls::nr::TIMER_CREATE, &[1, 0, DATA + 64]), errno(Errno::EINVAL));
     assert_eq!(f.ret(syscalls::nr::TIMER_CREATE, &[1, 0, 8]), errno(Errno::EFAULT));
     assert_eq!(f.ret(syscalls::nr::TIMER_CREATE, &[12, 0, 8]), errno(Errno::EINVAL));
     // The IDs handed out go on after the one requested.

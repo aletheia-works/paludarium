@@ -1431,8 +1431,10 @@ fn sys_timer_create(c: &mut Context<'_>, a: [u64; 6]) -> Outcome {
         } else {
             None
         };
-        // The sigevent was read in whole at the start; whether it is good
-        // is known only once the timer has its ID, which a bad one uses up.
+        // The sigevent was checked readable in whole at the start
+        // (`copy_checked`, Linux's copy in the system call before
+        // `do_timer_create`); whether it is good is known only once the
+        // timer has its ID, which a bad one uses up.
         let event = if a[1] == 0 {
             Ok((Some(14), None, None)) // SIGALRM, with the timer ID as its value
         } else {

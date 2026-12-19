@@ -5888,24 +5888,29 @@ kernel.
   `/proc/self/fd/3/name` is `name` in the directory descriptor 3 holds, by the
   path that names it now, even after a rename, and `..` goes on from there.
   The walk searches only from that directory on, not the directories above
-  it, until `..` leads back into them. A removed directory is `ENOENT`, a descriptor that is not open `ENOENT`, and a
-  file that is not a directory `ENOTDIR`. So is a link in another process's
-  `fd` (`/proc/<pid>/fd/3/name`), for a reader that may look at its
-  descriptors (`EACCES`), as Linux's `proc_fd_link` jumps; once the process
-  has ended, it is `ENOENT`. The file calls that take an absolute path do this
-  (`openat2` with `RESOLVE_*` flags in its own walk), and so does `execve`
+  it, until `..` leads back into them. A removed directory is `ENOENT`, a
+  descriptor that is not open `ENOENT`, and a file that is not a directory
+  `ENOTDIR`. So is a link in another process's `fd`
+  (`/proc/<pid>/fd/3/name`), for a reader that may look at its descriptors
+  (`EACCES`), as Linux's `proc_fd_link` jumps; once the process has ended,
+  it is `ENOENT`. The file calls do this for an absolute path (`openat2`
+  with `RESOLVE_*` flags in its own walk), and so do `execve`
   (`/proc/self/fd/3/program` runs `program` in the directory descriptor 3
-  holds), the interpreter that a `#!` line or an ELF program names, and the
-  path of a Unix socket's address, by a symbolic link that leads into `/proc`
-  too; for the other calls such a path is not jumped through. A relative path
-  is, for the calls that look the path up (`stat`, `access`, `open`, `chdir`,
-  `mount` and others) and those that make, remove or rename its last name:
-  one whose `..` leads into `/proc` or `/dev` (`../proc/self/cwd/f`), and one
-  from a descriptor of `/` or `/proc` or a working directory there.
-  `chdir` to a magic link that is the last name (`/proc/self/cwd`) goes to
-  the directory it leads to, which `getcwd` then names. A link that is the last name is not jumped through by the calls that
-  make, remove or rename that name (`mkdir`, `mknod`, `symlink`, `link`,
-  `unlink`, `rmdir`, `rename` and an `open` with `O_CREAT`), even with a
+  holds) and the interpreter that a `#!` line or an ELF program names. For a
+  relative path, the calls that look the path up (`stat`, `access`, `open`,
+  `chdir`, `mount` and others) and those that make, remove or rename its
+  last name do it when the path reaches `/proc` or `/dev`: by `..`
+  (`../proc/self/cwd/f`), or from a descriptor of `/` or `/proc` or a
+  working directory there. The path of a Unix socket's address is jumped
+  also when a symbolic link leads it into `/proc`; for the other calls, a
+  path that a symbolic link leads into `/proc` is not jumped
+  (`stat("/tmp/l/self/cwd/f")` with `/tmp/l` leading to `/proc` is
+  `ENOENT`, see [Limitations](./limitations)). `chdir` to a magic link
+  that is the last name (`/proc/self/cwd`) goes to the directory it leads
+  to, which `getcwd` then names. A link that is the last name is not jumped
+  through by the calls that make, remove or rename that name (`mkdir`,
+  `mknod`, `symlink`, `link`, `unlink`, `rmdir`, `rename` and an `open` with
+  `O_CREAT`), even with a
   trailing slash. They find the link itself, as Linux's walk to the parent
   leaves it to them: `mkdir("/proc/self/fd/0/")` is `EEXIST`, and `unlink` of
   it `ENOTDIR`. A link of `/dev` on the way is followed too, so a name in

@@ -2191,6 +2191,52 @@ fn the_statistics_give_each_function_s_share() {
     );
 }
 
+/// Master names the call that closes a circle of calls as it meets it:
+/// from the first function, each function's calls in the order a walk of
+/// its instructions finishes them, the last first in a straight line. Here
+/// the main program's second call, to the first function, comes before its
+/// first, so the circle is closed by the second function's call (6), not
+/// the first function's (4).
+#[test]
+fn a_circle_of_calls_is_explained_where_master_closes_it() {
+    let mut e = Env::new();
+    let to = |by: i32| i(0x85, 0, 1, 0, by);
+    let insns = [
+        to(5),
+        to(2),
+        mov(0, 0),
+        exit(),
+        to(1),
+        exit(),
+        to(-3),
+        exit(),
+    ];
+    e.put(LOG, &[0; 2048]);
+    let p = ProgAttr {
+        log_level: 1,
+        ..ProgAttr::logged(insns.len() as u32)
+    };
+    assert_eq!(e.load_with(&insns, &p), -22);
+    let text = e.get(LOG, 2048);
+    let end = text.iter().position(|&b| b == 0).unwrap();
+    let text = String::from_utf8(text[..end].to_vec()).unwrap();
+    assert_eq!(
+        text,
+        "recursive call from () to ()\n\
+         \nVerification failed: Program Structure: Recursive subprogram call\n\
+         \nReason:\n  \
+         This bpf2bpf call would make the subprogram call graph recursive. The verifier requires a finite,\n  \
+         acyclic call graph so it can bound stack depth and analysis.\n\
+         \nAt:\n  insn 6\n       | ^-- error: recursive subprogram call\n  \
+         Instruction context:\n      4 | (85) call pc+1\n      5 | (95) exit\n  >>> 6 | (85) call pc-3\n      \
+         7 | (95) exit\n\
+         \nSuggestion:\n  \
+         Rewrite the recursion as an explicit bounded loop, or split the logic so subprogram calls do not\n  \
+         form a cycle.\n\
+         \nprocessed 0 insns (limit 1000000) max_states_per_insn 0 total_states 0 peak_states 0 mark_read 0\n"
+    );
+}
+
 /// At level 1, master explains a refusal of the program's shape or of a
 /// helper the type may not use after its line (5ad746166341): its kind,
 /// why, the instruction with the two before and after it, and what to do.

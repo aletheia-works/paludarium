@@ -1278,26 +1278,123 @@ fn callees(insns: &[Insn], starts: &[usize]) -> Vec<Vec<usize>> {
 
 /// Refuses a function that calls itself, directly or through others, in any
 /// instruction, whether or not a path takes it (master's
-/// `sort_subprogs_topo`): a function that calls only functions known to end
-/// ends too, and where that leaves some, they call each other in a circle.
-/// With no BTF no function has a name to give.
-fn no_recursion(callees: &[Vec<usize>]) -> Checked<()> {
-    let mut ends = vec![false; callees.len()];
-    loop {
-        let more: Vec<usize> = (0..callees.len())
-            .filter(|&f| !ends[f] && callees[f].iter().all(|&g| ends[g]))
-            .collect();
-        if more.is_empty() {
-            break;
-        }
-        for f in more {
-            ends[f] = true;
-        }
+/// `sort_subprogs_topo`). Each function is entered from the first not yet
+/// entered, and its calls are tried in the order a walk of its instructions
+/// finishes them ([`finish_order`]): the first call to a function still
+/// being entered is the one named, and the one master explains. With no
+/// BTF no function has a name to give.
+fn no_recursion(insns: &[Insn], starts: &[usize]) -> Checked<()> {
+    #[derive(Clone, Copy, PartialEq)]
+    enum Entered {
+        Not,
+        Open,
+        Done,
     }
-    if ends.contains(&false) {
-        return refuse(Errno::EINVAL, "recursive call from () to ()");
+    let calls: Vec<Vec<(usize, usize)>> = (0..starts.len())
+        .map(|f| {
+            finish_order(insns, starts, f)
+                .into_iter()
+                .filter(|&i| {
+                    insns[i].code == class::JMP | jmp::CALL && insns[i].src == pseudo::CALL
+                })
+                .map(|i| {
+                    let start = (i as i64 + i64::from(insns[i].imm) + 1) as usize;
+                    (i, starts.binary_search(&start).unwrap_or(0))
+                })
+                .collect()
+        })
+        .collect();
+    let mut entered = vec![Entered::Not; starts.len()];
+    for first in 0..starts.len() {
+        if entered[first] != Entered::Not {
+            continue;
+        }
+        entered[first] = Entered::Open;
+        let mut open = vec![first];
+        while let Some(&f) = open.last() {
+            let next = calls[f]
+                .iter()
+                .copied()
+                .find(|&(_, g)| entered[g] != Entered::Done);
+            match next {
+                Some((at, g)) if entered[g] == Entered::Open => {
+                    return refuse_explained(
+                        Errno::EINVAL,
+                        "recursive call from () to ()",
+                        Report::structure(
+                            at,
+                            "recursive subprogram call",
+                            "This bpf2bpf call would make the subprogram call graph recursive. The \
+                             verifier requires a finite, acyclic call graph so it can bound stack \
+                             depth and analysis."
+                                .to_owned(),
+                            "Rewrite the recursion as an explicit bounded loop, or split the logic \
+                             so subprogram calls do not form a cycle.",
+                        ),
+                    );
+                }
+                Some((_, g)) => {
+                    entered[g] = Entered::Open;
+                    open.push(g);
+                }
+                None => {
+                    entered[f] = Entered::Done;
+                    open.pop();
+                }
+            }
+        }
     }
     Ok(())
+}
+
+/// The instructions of function `f` that a walk from its start reaches, in
+/// the order it finishes them: from each it goes first to the next
+/// instruction, unless it is an exit or an unconditional jump, then to
+/// where it jumps; a packet load (`BPF_LD_ABS`, `BPF_LD_IND`) may also
+/// leave the function, by its last exit. A call is not followed into its
+/// function.
+fn finish_order(insns: &[Insn], starts: &[usize], f: usize) -> Vec<usize> {
+    let range = body(starts, insns.len(), f);
+    let last_exit = range
+        .clone()
+        .rev()
+        .find(|&i| insns[i].jumps() && insns[i].op() == jmp::EXIT);
+    let next = |at: usize| -> Vec<usize> {
+        let insn = insns[at];
+        let mut to = Vec::with_capacity(3);
+        let here = at as i64;
+        let jumps = insn.jumps() && insn.op() != jmp::CALL;
+        let ends = jumps && matches!(insn.op(), jmp::EXIT | jmp::JA);
+        if !ends {
+            to.push(here + if insn.ldimm64() { 2 } else { 1 });
+        }
+        if jumps && insn.op() != jmp::EXIT {
+            to.push(here + insn.jump() + 1);
+        }
+        if insn.class() == class::LD && matches!(insn.mode(), mode::ABS | mode::IND) {
+            to.extend(last_exit.map(|e| e as i64));
+        }
+        to.into_iter()
+            .filter_map(|t| usize::try_from(t).ok().filter(|&t| t < insns.len()))
+            .collect()
+    };
+    let mut seen = vec![false; insns.len()];
+    let mut done = Vec::new();
+    let mut path = vec![(range.start, next(range.start), 0)];
+    seen[range.start] = true;
+    while let Some((at, ways, taken)) = path.last_mut() {
+        let Some(to) = ways.get(*taken).copied() else {
+            done.push(*at);
+            path.pop();
+            continue;
+        };
+        *taken += 1;
+        if !seen[to] {
+            seen[to] = true;
+            path.push((to, next(to), 0));
+        }
+    }
+    done
 }
 
 /// The check of the program's shape, before any path is walked: from the
@@ -1449,7 +1546,7 @@ fn cfg(insns: &[Insn], starts: &[usize]) -> Checked<()> {
         }
         at += 1;
     }
-    no_recursion(&callees(insns, starts))?;
+    no_recursion(insns, starts)?;
     match back_edge {
         Some((from, to)) => refuse(Errno::EINVAL, format!("back-edge from insn {from} to {to}")),
         None => Ok(()),

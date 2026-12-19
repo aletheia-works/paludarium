@@ -125,8 +125,9 @@
    bpf-prog-explained: what master writes after the line that says why it
    refuses a program, at log level 1: of a jump out of its function, a
    function that does not end in an exit or a jump, an instruction no path
-   reaches, a jump into the second half of a 64-bit constant, and a helper
-   a socket filter may not call. 7.0 writes none of it.
+   reaches, a jump into the second half of a 64-bit constant, a call that
+   closes a circle of calls, and a helper a socket filter may not call. 7.0
+   writes none of it.
    bpf-prog-far: what Linux 7.0 decides or words otherwise than master, so
    each row of it: a function with two faults, of which master says first
    that BPF_LD_ABS or bpf_tail_call is in it; and a value's pointer moved
@@ -3217,6 +3218,9 @@ static int case_explained(void) {
     EXPLAINED("a jump into a 64-bit constant", I(0x15, 1, 0, 1, 0), I(0x18, 0, 0, 0, 7),
               I(0, 0, 0, 0, 0), MOV(0, 0), EXIT());
     EXPLAINED("a helper of another type", CALL(9), MOV(0, 0), EXIT());
+    /* The circle is closed at 6: the main program's call at 1 is met first. */
+    EXPLAINED("a circle of calls", I(0x85, 0, 1, 0, 5), I(0x85, 0, 1, 0, 2), MOV(0, 0), EXIT(),
+              I(0x85, 0, 1, 0, 1), EXIT(), I(0x85, 0, 1, 0, -3), EXIT());
     return 0;
 }
 

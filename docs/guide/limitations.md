@@ -1241,8 +1241,12 @@ still follow 7.0 and are moving to master
   stages. So far it is written for the refusals of the program's shape (a
   jump out of its function or of the program, a function that does not
   end in an exit or a jump, an instruction no path reaches, a jump into
-  the second half of a 64-bit constant) and of a helper the type may not
-  call; the others have none yet. The test machines' 7.0 writes none of
+  the second half of a 64-bit constant, a call that closes a circle of
+  calls, named at the call master meets first) and of a helper the type
+  may not call; the others (of registers, memory, references and the
+  rest) have none yet. A loop has none either: Linux takes a bounded one
+  from the privileged loaders this verifier is for, so master explains
+  nothing there, and the refusal here is the emulator's own (above). The test machines' 7.0 writes none of
   it, so the native comparison reads the log only up to it, and the
   `latest` case bpf-prog-explained checks it against master. A kfunc call
   among the instructions written is `call <error>#%d`, as there is no

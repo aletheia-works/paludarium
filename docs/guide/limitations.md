@@ -657,7 +657,8 @@ still follow 7.0 and are moving to master
     MSS and reordering Linux starts with. What Linux's TCP measures or
     tunes takes the values of a loopback connection in the simplest case:
     the round trip (30 µs) and the timeout, rates and pacing it gives, and
-    the windows, which never grow, so the send MSS stays 32 KiB and no
+    the windows, which never grow, so the send MSS stays 32 KiB (or half
+    the largest window the peer has offered, if that is less) and no
     acknowledgement goes for a grown window; the window scale its handshake
     offered stays. The segments, and so what waits in the sender and how
     long, are Linux's ([Network](./features#network)) while the

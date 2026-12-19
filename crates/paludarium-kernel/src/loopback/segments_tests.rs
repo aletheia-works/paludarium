@@ -258,7 +258,8 @@ fn a_cork_holds_parts_until_it_goes() {
 fn a_full_window_holds_data_until_a_read() {
     let mut f = flows();
     f.window(1, 1000, 0);
-    write(&mut f, 0, 1500, PLAIN, 0);
+    write(&mut f, 0, 1000, PLAIN, 0);
+    write(&mut f, 0, 500, PLAIN, 0);
     assert_eq!(came(&mut f, 1), [(1000, 0)]);
     // No timer sends it; the probe timer only asks for the window.
     assert_eq!(f.counts(0, 500 * MS).held, 500);
@@ -272,7 +273,8 @@ fn a_full_window_holds_data_until_a_read() {
     // Neither does an end pass it.
     let mut f = flows();
     f.window(1, 10, 0);
-    write(&mut f, 0, 20, PLAIN, 0);
+    write(&mut f, 0, 10, PLAIN, 0);
+    write(&mut f, 0, 10, PLAIN, 0);
     f.end(0, 0);
     assert_eq!(came(&mut f, 1), [(10, 0)]);
     assert_eq!(f.ended(1), None);
@@ -282,11 +284,50 @@ fn a_full_window_holds_data_until_a_read() {
     assert_eq!(f.ended(1), Some(0));
 }
 
+/// What is left of the window takes less than the next segment: the
+/// segment waits, though the window is open, and only the probe timer
+/// sends the part that fits (`tcp_snd_wnd_test`, `tcp_write_wakeup`).
+#[test]
+fn a_segment_the_window_does_not_take_whole_waits_for_the_probe() {
+    let mut f = flows();
+    f.window(1, 100_000, 0);
+    write(&mut f, 0, 90_000, PLAIN, 0);
+    let first: u64 = came(&mut f, 1).iter().map(|c| c.0).sum();
+    assert_eq!(first, 90_000);
+    write(&mut f, 0, 20_000, PLAIN, 0);
+    assert_eq!(came(&mut f, 1), []);
+    // Once what is in flight is acknowledged, only the probe timer runs.
+    let Some((SenderTimer::Probe, at)) = f.counts(0, 50 * MS).timer else {
+        panic!("no probe timer: {:?}", f.counts(0, 50 * MS).timer);
+    };
+    f.counts(0, at - 1);
+    assert_eq!(came(&mut f, 1), []);
+    f.counts(0, at);
+    assert_eq!(came(&mut f, 1), [(10_000, at)]);
+}
+
+/// A small window cuts segments to half of the largest the peer has
+/// offered (`tcp_bound_to_half_wnd`), so that they fit it whole.
+#[test]
+fn a_small_window_cuts_segments_to_half_of_it() {
+    let mut f = flows();
+    f.window(1, 4096, 0);
+    assert_eq!(f.counts(0, 0).snd_mss, 2048);
+    write(&mut f, 0, 6000, PLAIN, 0);
+    assert_eq!(came(&mut f, 1).iter().map(|c| c.0).sum::<u64>(), 4096);
+    // A larger window later lets segments grow again, to the bound.
+    f.read(1, 4096, MS);
+    f.window(1, 200_000, MS);
+    write(&mut f, 0, 1, PLAIN, MS);
+    assert_eq!(f.counts(0, 2 * MS).snd_mss, 32_768);
+}
+
 /// The window shut, `side` 0's first probe timer: its time, and its
 /// counts of segments and data segments and the peer's of segments.
 fn shut(f: &mut Flows) -> (u64, [u32; 3]) {
     f.window(1, 1000, 0);
-    write(f, 0, 1500, PLAIN, 0);
+    write(f, 0, 1000, PLAIN, 0);
+    write(f, 0, 500, PLAIN, 0);
     assert_eq!(came(f, 1), [(1000, 0)]);
     let c = f.counts(0, 0);
     let Some((SenderTimer::Probe, at)) = c.timer else {

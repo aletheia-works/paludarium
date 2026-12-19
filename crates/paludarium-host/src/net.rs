@@ -78,6 +78,8 @@ struct State {
     /// The most bytes `received` and `sending` hold.
     receive_limit: usize,
     send_limit: usize,
+    /// The room the sender last heard of ([`Stream::advertise`]).
+    told: usize,
     send_shut: bool,
     closed: bool,
     arrivals: u64,
@@ -119,6 +121,7 @@ impl Stream {
                 sending: VecDeque::new(),
                 receive_limit: BUFFER,
                 send_limit: BUFFER,
+                told: BUFFER,
                 send_shut: false,
                 closed: false,
                 arrivals: 0,
@@ -223,8 +226,14 @@ impl Stream {
             if !peek {
                 let was_full = s.received.len() >= s.receive_limit;
                 s.received.drain(..n);
+                // A read tells the sender of the room it frees only once
+                // that is at least twice what the sender last heard of, so
+                // that a slow reader does not open the window a little at
+                // a time; until then the sender waits, or its probe asks.
+                let room = s.receive_limit.saturating_sub(s.received.len());
+                let grown = room >= s.told.saturating_mul(2);
                 drop(s);
-                if was_full {
+                if was_full || grown {
                     self.kick();
                 }
             }
@@ -334,6 +343,13 @@ impl Stream {
     pub fn room(&self) -> usize {
         let s = self.lock();
         s.receive_limit.saturating_sub(s.received.len())
+    }
+    /// [`Self::room`], as the sender is told it: a later read tells it
+    /// again only once the room has at least doubled.
+    pub fn advertise(&self) -> usize {
+        let mut s = self.lock();
+        s.told = s.receive_limit.saturating_sub(s.received.len());
+        s.told
     }
     /// Adds received bytes, stamped with the clock's time; returns how
     /// many fitted.

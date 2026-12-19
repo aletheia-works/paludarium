@@ -3821,8 +3821,12 @@ fn loopback_buffers_follow_the_sizes_the_guest_sets() {
     let client = loopback_client(&mut f, port);
     let server = f.ret(43, [listener, 0, 0, 0, 0, 0]);
     let whole = 2 * paludarium_host::net::BUFFER as u64;
-    assert_eq!(fill(&mut f, client), whole);
-    assert_eq!(drain(&mut f, server), whole);
+    // All but the last of the receive window, which, smaller than a
+    // segment, waits for the probe timer (`tcp_snd_wnd_test`) and so keeps
+    // that much of the send buffer; reading takes it all.
+    let sent = fill(&mut f, client);
+    assert!(sent < whole && sent > whole - 65536, "{sent}");
+    assert_eq!(drain(&mut f, server), sent);
     // SO_SNDBUF 4096 (8192 doubled) on the client, SO_RCVBUF 4096 on the
     // listener, which its connections take: 8192 waiting, 4096 arrived.
     let small = f.ret(41, [2, 1, 0, 0, 0, 0]);

@@ -8854,6 +8854,17 @@ kernel.
     set back when the probes began; a peer that does not answer ends it
     after 15. Once the time has passed, an answer leaves the timer 2 ms,
     as Linux master does (Linux 7.0 waited the whole probe time).
+  - A segment the peer's window does not take whole waits, though the
+    window is open, rather than go as a small piece (`tcp_snd_wnd_test`):
+    while nothing is in flight the probe timer then sends the part that
+    fits (`tcp_write_wakeup`), and a loss probe sends new data only if it
+    fits. A write larger than the window is cut at it, less a last piece
+    smaller than a segment that Nagle's algorithm holds
+    (`tcp_mss_split_point`), and segments are at most half the largest
+    window the peer has offered (`tcp_bound_to_half_wnd`), so a small
+    window takes whole ones. The reader's side tells the sender of the room
+    a read frees only once that is at least twice the window it last told
+    it, or the buffer was full.
   - What a side ends with, as it goes into `TIME_WAIT` or its `LAST_ACK`
     ends, is kept for the next connection between the same two addresses
     in its network namespace, as Linux's `tcp_metrics` keeps it

@@ -264,10 +264,9 @@ paludarium は、まだ若いプロジェクトです。次のことは、今は
   エントリが古くなった近隣への探りは、ここでは送らないので数えません。だれも ARP や近隣探索に答えない接続は、
   待った時間が 3 秒に満たない SYN ごとに host unreachable を 1 つ数えます。Linux では、ちょうどそのときに送り直した SYN の分も
   数えることがあります。ソケットを閉じた後は数えません。`netstat` の値は、
-  [機能](./features) が挙げるものを数え、ほかはすべて 0 です。ここでは、ほかの `TcpExt` の項目（いっぱいになった listen の
-  キューなど）も、`IpExt` の項目（IP の種類ごとのオクテットとパケット）も、`MPTcpExt` の項目
-  （MPTCP のソケットはありません）も数えません。`TCPTimeouts` と `TCPSynRetrans` は、クライアントがタイムアウトのあとで
-  送り直す自分の SYN を数えません。`TCPRetransFail` は Linux と同じく 0 です。Linux が数えるのは、
+  [機能](./features) が挙げるものを数え、ほかはすべて 0 です。ここでは、ほかの `TcpExt` の項目も、
+  `IpExt` の項目（IP の種類ごとのオクテットとパケット）も、`MPTcpExt` の項目
+  （MPTCP のソケットはありません）も数えません。`TCPRetransFail` は Linux と同じく 0 です。Linux が数えるのは、
   経路が見つかったあとで失敗した送り直し（キューやフィルターが捨てたもの）だけで、ここにはそれがないためです。
   UDP-Lite は Linux master と同じくありません。`IPPROTO_UDPLITE` のソケットは `EPROTONOSUPPORT` で、
   `/proc/net/udplite` も、`sockstat`、`sockstat6`、`snmp`、`snmp6` のその行もありませんが、Linux v7.0 には

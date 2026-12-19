@@ -5959,8 +5959,9 @@ master の動作を確かめており、本物のカーネルとは比べてい�
     [制限](./limitations) にあります。
   - `netstat`（`netstat_seq_show`）は、`TcpExt`、`IpExt`、`MPTcpExt` の行を、Linux master の
     項目とその順で示します。`MPTcpExt` には Linux 7.0 より 10 個多い項目があります。値は名前空間の
-    カウンターです。そのうち、TCP の再送のタイムアウトと、要求の SYN-ACK のタイムアウト（`TCPTimeouts`）、
-    送り直した SYN-ACK（`TCPSynRetrans`）、接続済みのソケットに来た SYN（`TCPSYNChallenge`）、それに答える確認応答
+    カウンターです。そのうち、TCP の再送のタイムアウトと、接続中のソケットと要求の SYN-ACK のタイムアウト
+    （`TCPTimeouts`）、送り直した SYN と SYN-ACK（`TCPSynRetrans`）、listen のキューがいっぱいで捨てた SYN と要求の最後の確認応答
+    （`ListenOverflows`、`ListenDrops`）、接続済みのソケットに来た SYN（`TCPSYNChallenge`）、それに答える確認応答
     （`TCPChallengeACK`）と、前の答えから 500 ミリ秒たたずに来たので答えなかったもの（`TCPACKSkippedChallenge`）、
     同じく答えなかった古いセグメントへの答え（`TCPACKSkippedSeq`）、ウィンドウのプローブ（`TCPWinProbe`）を
     数えます（[制限](./limitations) を参照）。

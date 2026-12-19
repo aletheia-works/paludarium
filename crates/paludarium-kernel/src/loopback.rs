@@ -22,6 +22,7 @@ use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, Weak};
 
 pub(crate) mod segments;
 pub(crate) use segments::Path;
+pub(crate) use segments::Room;
 use segments::{Counts, Flows, Push, Request, Stamper, Tap, Verdict};
 
 const EADDRINUSE: Errno = Errno(98);
@@ -595,11 +596,12 @@ impl Link {
     }
     /// Ends the handshake, with the server's filter its listener's: whether
     /// the connection is open at once. Else it is a request, and `opens`
-    /// tells when it has opened.
-    pub(crate) fn handshake(&self, opens: Notify) -> bool {
+    /// tells when it has opened, in the place `room` took in the
+    /// listener's queue.
+    pub(crate) fn handshake(&self, opens: Notify, room: Room) -> bool {
         let _ = self.opens.set(opens);
         let mut flows = self.flows();
-        flows.handshake(self.micros());
+        flows.handshake(self.micros(), room);
         let waits = flows.request() != Request::Never;
         if waits {
             self.request.store(REQUEST, Ordering::SeqCst);

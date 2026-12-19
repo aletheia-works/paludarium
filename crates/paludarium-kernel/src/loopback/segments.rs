@@ -292,6 +292,10 @@ pub(crate) trait Tap: Send + Sync {
     fn keep(&self, segment: &Segment<'_>) -> Option<u32>;
 }
 
+/// What takes a place in a listener's queue for a request's connection, or
+/// tells that the queue is full (`sk_acceptq_is_full`).
+pub(crate) type Room = Arc<dyn Fn() -> bool + Send + Sync>;
+
 /// The server's side of a handshake whose last acknowledgement its
 /// listener's filter may drop (`struct request_sock`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -692,6 +696,9 @@ pub(crate) struct Flows {
     soft: [Option<i32>; 2],
     dead: [bool; 2],
     request: Request,
+    /// For a request, what takes a place for its connection in its
+    /// listener's queue, if there is one.
+    room: Option<Room>,
     verdicts: [Option<Verdict>; 2],
     /// No clock runs, so nothing may wait for a timer.
     timeless: bool,
@@ -768,6 +775,7 @@ impl Flows {
             soft: [None; 2],
             dead: [false; 2],
             request: Request::Never,
+            room: None,
             verdicts: [None; 2],
             timeless: now.is_none(),
             timed: false,
@@ -1028,8 +1036,9 @@ impl Flows {
     /// The handshake's last acknowledgement comes to the server's side,
     /// whose filter is its listener's: until one is kept, the connection is
     /// the client's alone.
-    pub(crate) fn handshake(&mut self, now: u64) {
+    pub(crate) fn handshake(&mut self, now: u64, room: Room) {
         self.advance(now);
+        self.room = Some(room);
         // A request already, as whose filter's socket the listener stands.
         self.request = Request::Waits {
             at: self.now + SYNACK,
@@ -2086,6 +2095,13 @@ impl Flows {
         if packet.reset {
             self.count(1, Tcp::AttemptFails, 1);
             self.forget(false);
+            return false;
+        }
+        // With its listener's queue full, the acknowledgement is dropped
+        // and the request waits for the next (`tcp_v4_syn_recv_sock`).
+        if self.room.as_ref().is_some_and(|room| !room()) {
+            self.count_ext(1, TcpExt::ListenOverflows);
+            self.count_ext(1, TcpExt::ListenDrops);
             return false;
         }
         self.count(1, Tcp::PassiveOpens, 1);

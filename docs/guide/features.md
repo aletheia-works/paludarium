@@ -7090,9 +7090,12 @@ kernel.
   - `netstat` (`netstat_seq_show`) shows the lines of `TcpExt`, `IpExt`
     and `MPTcpExt`, with Linux master's items in its order; `MPTcpExt` has
     ten items more than Linux 7.0's. Its counts are the namespace's. Of
-    them, TCP's retransmission timeouts and those of a request's SYN-ACK
-    (`TCPTimeouts`), SYN-ACKs sent again (`TCPSynRetrans`), SYNs that come
-    to a connected socket (`TCPSYNChallenge`), the acknowledgements that
+    them, TCP's retransmission timeouts, a connecting socket's and those
+    of a request's SYN-ACK (`TCPTimeouts`), SYNs and SYN-ACKs sent again
+    (`TCPSynRetrans`), SYNs and requests' last acknowledgements a
+    listener's full queue drops (`ListenOverflows`, `ListenDrops`), SYNs
+    that come to a connected socket (`TCPSYNChallenge`), the
+    acknowledgements that
     answer them (`TCPChallengeACK`) or are skipped as they come less than
     500 ms after the last answer (`TCPACKSkippedChallenge`), answers to old
     segments so skipped (`TCPACKSkippedSeq`) and window probes

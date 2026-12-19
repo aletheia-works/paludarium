@@ -1,7 +1,7 @@
 //! Segments that a filter drops or cuts, with the numbers a native Linux
 //! 7.0.14 gave for the same writes, reads and filters.
 
-use super::{Counts, Flows, MS, Push, Request, Segment, Tap, Verdict};
+use super::{Counts, Flows, MS, Push, Request, Room, Segment, Tap, Verdict};
 use crate::snmp::Tcp;
 use std::sync::{Arc, Mutex};
 
@@ -571,6 +571,11 @@ fn urgent_data_goes_again_a_segment_at_a_time() {
     );
 }
 
+/// A listener's queue with room.
+fn room() -> Room {
+    Arc::new(|| true)
+}
+
 /// Drops what acknowledges and no more.
 const DROP_BARE: Rule = |s| (s.len > 0 || s.fin || s.syn || s.reset).then_some(s.len);
 
@@ -578,7 +583,7 @@ const DROP_BARE: Rule = |s| (s.len > 0 || s.fin || s.syn || s.reset).then_some(s
 fn a_request_waits_for_an_acknowledgement() {
     let mut r = Run::new();
     r.filter(1, Some(DROP_BARE));
-    r.flows.handshake(r.now);
+    r.flows.handshake(r.now, room());
     assert!(matches!(r.flows.request(), Request::Waits { tries: 0, .. }));
     // Its SYN-ACK goes again after 1 and 3 seconds, and the client answers.
     r.until(1_500);
@@ -601,7 +606,7 @@ fn a_request_s_timeouts_and_challenges_count() {
     use crate::snmp::TcpExt;
     let mut r = Run::new();
     r.filter(1, Some(DROP_BARE));
-    r.flows.handshake(r.now);
+    r.flows.handshake(r.now, room());
     r.flows.take_counted_ext();
     r.until(70_000);
     assert_eq!(r.flows.request(), Request::Dropped);
@@ -614,11 +619,46 @@ fn a_request_s_timeouts_and_challenges_count() {
     );
 }
 
+/// What answers a request's SYN-ACK finds its listener's queue full: it is
+/// dropped and counted (`ListenOverflows`, `ListenDrops`), and the request
+/// waits on, to open with the answer that finds room
+/// (`tcp_v4_syn_recv_sock`).
+#[test]
+fn a_full_queue_drops_what_would_open_a_request() {
+    use crate::snmp::TcpExt;
+    use core::sync::atomic::{AtomicBool, Ordering};
+    static ROOM: AtomicBool = AtomicBool::new(false);
+    let mut r = Run::new();
+    r.filter(1, Some(DROP_BARE));
+    r.flows
+        .handshake(r.now, Arc::new(|| ROOM.load(Ordering::SeqCst)));
+    r.filter(1, None);
+    r.flows.take_counted_ext();
+    r.write(5);
+    assert!(matches!(r.flows.request(), Request::Waits { .. }));
+    let overflowed = vec![(TcpExt::ListenOverflows, 1), (TcpExt::ListenDrops, 1)];
+    assert_eq!(r.flows.take_counted_ext()[1], overflowed);
+    // Its SYN-ACK goes again, and what answers it finds the queue still full.
+    r.until(1_500);
+    assert!(matches!(r.flows.request(), Request::Waits { tries: 1, .. }));
+    let counted = r.flows.take_counted_ext()[1].clone();
+    let count = |item| counted.iter().find(|(at, _)| *at == item).map(|(_, n)| *n);
+    let again = count(TcpExt::ListenOverflows);
+    assert!(
+        again >= Some(1) && again == count(TcpExt::ListenDrops),
+        "{counted:?}"
+    );
+    ROOM.store(true, Ordering::SeqCst);
+    r.until(3_500);
+    assert_eq!(r.flows.request(), Request::Opened);
+    assert_eq!(r.receiver()[4], 5);
+}
+
 #[test]
 fn data_opens_a_request() {
     let mut r = Run::new();
     r.filter(1, Some(DROP_BARE));
-    r.flows.handshake(r.now);
+    r.flows.handshake(r.now, room());
     r.write(5);
     assert_eq!(r.flows.request(), Request::Opened);
     assert_eq!(r.receiver(), [1, 2, 1, 0, 5]);
@@ -630,7 +670,7 @@ fn a_request_answers_a_reset_past_what_it_expects() {
     let reset = |rule: Rule| {
         let mut r = Run::new();
         r.filter(1, Some(DROP_DATA_AND_BARE));
-        r.flows.handshake(r.now);
+        r.flows.handshake(r.now, room());
         r.write(5);
         assert!(matches!(r.flows.request(), Request::Waits { .. }));
         r.filter(1, Some(rule));
@@ -669,7 +709,7 @@ fn a_request_s_reset_passes_the_listener_s_filter() {
     static SEEN: Mutex<Vec<(bool, bool)>> = Mutex::new(Vec::new());
     let mut r = Run::new();
     r.filter(1, Some(DROP_BARE));
-    r.flows.handshake(r.now);
+    r.flows.handshake(r.now, room());
     assert!(matches!(r.flows.request(), Request::Waits { .. }));
     r.filter(
         1,
@@ -694,7 +734,7 @@ fn the_handshake_s_last_acknowledgement_comes_to_a_request() {
             Some(s.len)
         }),
     );
-    r.flows.handshake(r.now);
+    r.flows.handshake(r.now, room());
     assert_eq!(r.flows.request(), Request::Never);
     r.write(5);
     // The filter runs as the listener's, then as the connection's.
@@ -706,7 +746,7 @@ fn a_request_takes_no_less_ttl_than_its_listener() {
     let waiting = || {
         let mut r = Run::new();
         r.filter(1, Some(DROP_BARE));
-        r.flows.handshake(r.now);
+        r.flows.handshake(r.now, room());
         r.filter(1, None);
         r
     };
@@ -745,13 +785,13 @@ fn a_request_takes_no_less_ttl_than_its_listener() {
 fn a_request_is_dropped_by_a_reset_or_in_time() {
     let mut r = Run::new();
     r.filter(1, Some(DROP_BARE));
-    r.flows.handshake(r.now);
+    r.flows.handshake(r.now, room());
     assert!(r.flows.reset(0, r.now));
     assert_eq!(r.flows.request(), Request::Dropped);
 
     let mut r = Run::new();
     r.filter(1, Some(DROP_BARE));
-    r.flows.handshake(r.now);
+    r.flows.handshake(r.now, room());
     // 1 + 2 + 4 + 8 + 16 + 32 seconds.
     r.until(62_900);
     assert!(matches!(r.flows.request(), Request::Waits { tries: 5, .. }));

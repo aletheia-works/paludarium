@@ -25,7 +25,7 @@ use paludarium_host::net::{Driver, Event, Lookup, Phase, Stream};
 use paludarium_host::{FileHandle, FileStat};
 use paludarium_types::{Errno, GuestAddr};
 use std::collections::{BTreeMap, VecDeque};
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, Weak};
 
 mod arrival;
@@ -35,7 +35,7 @@ pub(crate) mod frames;
 pub(crate) mod icmp_limit;
 mod sources;
 use crate::multicast::{Member4, Member6, Membership, Membership6, Mode};
-use crate::snmp::Tcp;
+use crate::snmp::{Tcp, TcpExt};
 use crate::sockets::Filtered;
 
 /// The interface requests of `ioctl` ([`Network::interface`]).
@@ -102,6 +102,10 @@ struct Fail {
     error: Errno,
     /// How many of [`SYN_RETRIES`] it has made.
     tries: usize,
+    /// How many of [`SYN_RETRIES`]' timeouts have passed and been counted
+    /// (`TCPTimeouts`): the timer runs at each, whether or not a SYN goes
+    /// again, as one waiting for its neighbour does not.
+    timeouts: usize,
     /// For a SYN that leaves and is lost, the veth end it goes out through
     /// and its frame's length: each try sends it again
     /// (`tcp_retransmit_skb`). One waiting for its neighbour has none, as
@@ -153,9 +157,18 @@ impl Fail {
         let at = self.start.saturating_add(seconds * 1_000_000_000);
         (at < self.at).then_some(at)
     }
-    /// When something next happens to it: a try, or its failure.
+    /// When its next timeout comes, if that comes before it fails.
+    fn next_timeout(&self) -> Option<u64> {
+        let seconds = SYN_RETRIES.get(self.timeouts)?;
+        let at = self.start.saturating_add(seconds * 1_000_000_000);
+        (at < self.at).then_some(at)
+    }
+    /// When something next happens to it: a timeout, a try, or its failure.
     fn due(&self) -> u64 {
-        self.next_try().map_or(self.at, |at| at.min(self.at))
+        [self.next_try(), self.next_timeout()]
+            .into_iter()
+            .flatten()
+            .fold(self.at, u64::min)
     }
     /// The connecting stream, unless it has gone or stopped connecting.
     fn waiting(&self) -> Option<Arc<Stream>> {
@@ -2981,15 +2994,50 @@ fn truesize(len: usize, ipv4: bool) -> usize {
 
 /// A listening socket's connections, as Linux's accept queue.
 struct Listen {
-    /// The most connections waiting, less one (`sk_max_ack_backlog`).
-    backlog: usize,
+    room: Arc<Room>,
     ready: VecDeque<Arc<InetSocket>>,
     arrivals: u64,
-    /// The handshakes a full queue dropped (`tcp_listendrop`).
-    drops: u32,
     /// The handshakes whose last acknowledgement the listener's filter has
     /// dropped so far, and those since opened that no one has looked at.
     requests: Vec<Arc<InetSocket>>,
+}
+/// A listener's queue as its requests see it, with no lock: they take
+/// their place in it as they open.
+#[derive(Default)]
+struct Room {
+    /// The connections that wait to be accepted (`sk_ack_backlog`).
+    waiting: AtomicUsize,
+    /// The most of them, less one (`sk_max_ack_backlog`).
+    backlog: AtomicUsize,
+    /// The handshakes a full queue dropped (`tcp_listendrop`).
+    drops: AtomicU32,
+}
+impl Room {
+    fn backlog(&self) -> usize {
+        self.backlog.load(Ordering::SeqCst)
+    }
+    fn dropped(&self) {
+        self.drops.fetch_add(1, Ordering::SeqCst);
+    }
+    /// Takes a place for a request that opens, unless the queue is full,
+    /// which drops its acknowledgement.
+    fn take(&self) -> bool {
+        let backlog = self.backlog();
+        let mut waiting = self.waiting.load(Ordering::SeqCst);
+        while waiting <= backlog {
+            match self.waiting.compare_exchange(
+                waiting,
+                waiting + 1,
+                Ordering::SeqCst,
+                Ordering::SeqCst,
+            ) {
+                Ok(_) => return true,
+                Err(now) => waiting = now,
+            }
+        }
+        self.dropped();
+        false
+    }
 }
 /// A loopback connection whose handshake found the listener's queue full,
 /// which Linux drops (`tcp_conn_request`): the client sends it again at
@@ -3253,25 +3301,33 @@ enum Knock {
 }
 impl Listen {
     fn new(backlog: usize) -> Self {
+        let room = Room::default();
+        room.backlog.store(backlog, Ordering::SeqCst);
         Self {
-            backlog,
+            room: Arc::new(room),
             ready: VecDeque::new(),
             arrivals: 0,
-            drops: 0,
             requests: Vec::new(),
         }
     }
     fn has_room(&self) -> bool {
-        self.waiting() <= self.backlog
+        self.waiting() <= self.room.backlog()
+    }
+    /// A connection open at once joins the queue.
+    fn push(&mut self, child: Arc<InetSocket>) {
+        self.room.waiting.fetch_add(1, Ordering::SeqCst);
+        self.ready.push_back(child);
+        self.arrivals += 1;
     }
     /// The requests that have opened.
     fn opened(&self) -> usize {
         let opened = |child: &&Arc<InetSocket>| child.requested().1.is_some();
         self.requests.iter().filter(opened).count()
     }
-    /// The connections that wait to be accepted.
+    /// The connections that wait to be accepted: those in the queue and
+    /// the requests that have opened.
     fn waiting(&self) -> usize {
-        self.ready.len() + self.opened()
+        self.room.waiting.load(Ordering::SeqCst)
     }
     /// Puts the requests that have opened in the queue, in order, and forgets
     /// those that were dropped.
@@ -6153,7 +6209,7 @@ impl InetSocket {
         }
         // A dropped handshake still waits for its next try.
         if let Some(listen) = s.listen.as_mut() {
-            listen.backlog = backlog;
+            listen.room.backlog.store(backlog, Ordering::SeqCst);
             return Ok(0);
         }
         {
@@ -6186,10 +6242,11 @@ impl InetSocket {
                     return Err(Errno::EINVAL);
                 };
                 listen.settle();
-                listen
-                    .ready
-                    .pop_front()
-                    .map(|child| (child, !listen.ready.is_empty()))
+                let child = listen.ready.pop_front();
+                if child.is_some() {
+                    listen.room.waiting.fetch_sub(1, Ordering::SeqCst);
+                }
+                child.map(|child| (child, !listen.ready.is_empty()))
             };
             if let Some(accepted) = child {
                 return Ok(accepted);
@@ -6218,7 +6275,12 @@ impl InetSocket {
             .extract_if(.., |fail| fail.due() <= now || fail.waiting().is_none())
             .collect();
         for mut fail in failing {
-            let client = fail.client.upgrade();
+            // A client that closed while its tries were out of the list is
+            // forgotten as its drop forgets them: Linux stops a closed
+            // socket's timers (`tcp_close`), which then count nothing.
+            let Some(client) = fail.client.upgrade() else {
+                continue;
+            };
             let Some(stream) = fail.waiting() else {
                 continue;
             };
@@ -6226,9 +6288,20 @@ impl InetSocket {
             // another hop that answers; one that does not goes where the
             // last went, and is lost there too.
             let mut answered = false;
-            while let Some(client) = &client
-                && fail.next_try().is_some_and(|at| at <= now)
-            {
+            loop {
+                let timeout = fail.next_timeout().filter(|&at| at <= now);
+                let try_at = fail.next_try().filter(|&at| at <= now);
+                // A try comes with the timeout of its time.
+                if timeout.is_some_and(|at| try_at.is_none_or(|t| at <= t)) {
+                    fail.timeouts += 1;
+                    self.network.mib.tcp_ext(TcpExt::Timeouts, 1);
+                }
+                if try_at.is_none() {
+                    if timeout.is_none() {
+                        break;
+                    }
+                    continue;
+                }
                 fail.tries += 1;
                 let sent = match client.repath(&mut fail, &stream) {
                     Tried::Answered => {
@@ -6239,9 +6312,7 @@ impl InetSocket {
                     Tried::Elsewhere => true,
                     Tried::Unsent => false,
                 };
-                if sent {
-                    self.network.mib.tcp(Tcp::RetransSegs, 1);
-                }
+                self.network.mib.syn_sent_again(sent);
                 if let Some((index, frame)) = fail.sends.filter(|_| sent) {
                     self.network.send_out(index, &[frame]);
                 }
@@ -6254,7 +6325,7 @@ impl InetSocket {
                 let (mib, waited) = (&self.network.mib, fail.waited());
                 mib.icmp_out(v6, dest_unreach(v6), waited);
                 mib.icmp_in(v6, dest_unreach(v6), waited);
-                if client.as_ref().is_none_or(|c| c.hears_unreachable(&fail)) {
+                if client.hears_unreachable(&fail) {
                     // The first ends the connection, which the others then
                     // do not find.
                     mib.icmp_unheard(v6, waited.saturating_sub(1));
@@ -6263,6 +6334,9 @@ impl InetSocket {
                 fail.goes_on();
             }
             if fail.at <= now {
+                if fail.error == ETIMEDOUT {
+                    self.network.mib.tcp_ext(TcpExt::Timeouts, 1);
+                }
                 self.gives_up(&stream, fail.error);
                 continue;
             }
@@ -6272,9 +6346,7 @@ impl InetSocket {
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
                 .push(fail);
-            if let Some(client) = client {
-                client.try_at(at);
-            }
+            client.try_at(at);
         }
         let due = |syn: &Syn| syn.next() <= now;
         let mut syns: Vec<Syn> = {
@@ -6301,12 +6373,14 @@ impl InetSocket {
                 continue;
             };
             if syn.tries == SYN_RETRIES.len() {
+                self.network.mib.tcp_ext(TcpExt::Timeouts, 1);
                 self.gives_up(&stream, ETIMEDOUT);
                 syns.swap_remove(i);
                 continue;
             }
             syn.tries += 1;
-            self.network.mib.tcp(Tcp::RetransSegs, 1);
+            self.network.mib.tcp_ext(TcpExt::Timeouts, 1);
+            self.network.mib.syn_sent_again(true);
             // Its namespace gone, the veth end it went through has gone
             // too: nothing answers again.
             let Some(there) = syn.there.upgrade() else {
@@ -6431,10 +6505,13 @@ impl InetSocket {
         };
         let taken = kept && listen.has_room();
         there.mib.shakes(&self.network.mib, taken);
+        if kept && !taken {
+            there.mib.listen_overflow();
+        }
         // The filter drops it as a full queue does, and either counts in
         // the listener's `sk_drops`.
         if !taken {
-            listen.drops += 1;
+            listen.room.dropped();
             return Knock::Full;
         }
         if !answered {
@@ -6442,6 +6519,7 @@ impl InetSocket {
         }
         let (link, notify) = link;
         let (child, open) = listener.child(
+            &listen.room,
             (theirs, locked, filtering),
             stream,
             (
@@ -6467,8 +6545,7 @@ impl InetSocket {
             Self::watch_crossing((client, hash, bound), &child, link, (from, to, veth, dif));
         }
         if open {
-            listen.ready.push_back(child);
-            listen.arrivals += 1;
+            listen.push(child);
         } else {
             listen.requests.push(child);
         }
@@ -6500,6 +6577,7 @@ impl InetSocket {
     /// segments go with.
     fn child(
         &self,
+        room: &Arc<Room>,
         (mut options, locked, filtering): (Options, bool, crate::sockets::FilterSlot),
         stream: &Arc<Stream>,
         (link, notify, client): (
@@ -6597,7 +6675,10 @@ impl InetSocket {
             child.tapped(&options, &s, Some(self));
         }
         drop(s);
-        let open = !filtered || joined.handshake(self.request_notify());
+        let open = !filtered || {
+            let room = Arc::clone(room);
+            joined.handshake(self.request_notify(), Arc::new(move || room.take()))
+        };
         if open {
             self.network.mib.tcp(Tcp::PassiveOpens, 1);
         }
@@ -7145,6 +7226,7 @@ impl InetSocket {
                     at,
                     error: failing.1,
                     tries: 0,
+                    timeouts: 0,
                     sends,
                     repath: match to.ip() {
                         IpAddr::V6(ip) => {
@@ -7243,6 +7325,9 @@ impl InetSocket {
         // SYN it drops is tried again as one a full queue dropped; so is one
         // whose answer the client's filter drops.
         let taken = kept && listen.has_room();
+        if kept && !taken {
+            there.mib.listen_overflow();
+        }
         let arrived = taken
             && answer_ttl >= least[0]
             && self.answer_kept(s, (from, to), (&theirs, answer_ttl));
@@ -7256,6 +7341,7 @@ impl InetSocket {
             let notify = self.urgent_notify();
             let child;
             (child, open) = listener.child(
+                &listen.room,
                 (theirs, locked, filtering),
                 &stream,
                 (
@@ -7278,13 +7364,12 @@ impl InetSocket {
                 (from, to, veth, dif),
             );
             if open {
-                listen.ready.push_back(child);
-                listen.arrivals += 1;
+                listen.push(child);
             } else {
                 listen.requests.push(child);
             }
         } else if !taken {
-            listen.drops += 1;
+            listen.room.dropped();
         }
         drop(state);
         if open {
@@ -8051,7 +8136,10 @@ impl InetSocket {
             priority: options.priority as u32,
             port_locked: s.port_locked,
             received: received as u32,
-            drops: s.listen.as_ref().map_or(s.drops, |listen| listen.drops),
+            drops: s
+                .listen
+                .as_ref()
+                .map_or(s.drops, |listen| listen.room.drops.load(Ordering::SeqCst)),
             tcp: (!self.datagram).then(|| self.tcp_info(&s, now)),
             receive_buffer: options.receive_buffer as u32,
             send_buffer: options.send_buffer as u32,
@@ -8102,7 +8190,7 @@ impl InetSocket {
         };
         if let Some(listen) = &s.listen {
             return vec![Entry {
-                queues: (listen.waiting() as u32, listen.backlog as u32),
+                queues: (listen.waiting() as u32, listen.room.backlog() as u32),
                 ..entry(TCP_LISTEN, Table::Listening, 0)
             }];
         }
@@ -8223,6 +8311,20 @@ impl InetSocket {
     }
 }
 
+#[cfg(test)]
+impl Network {
+    /// Runs `f` with the connections' tries out of their list, as
+    /// [`InetSocket::retry_syns`] holds them while it sends.
+    pub(crate) fn with_tries_out(&self, f: impl FnOnce()) {
+        let out = std::mem::take(&mut *self.fails.lock().unwrap_or_else(PoisonError::into_inner));
+        f();
+        self.fails
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .extend(out);
+    }
+}
+
 impl Due for InetSocket {
     /// The tries that are due, after which its own goes at its next time:
     /// this may have come early, for one that had gone.
@@ -8278,7 +8380,7 @@ impl InetSocket {
             _ => 0,
         };
         if let Some(listen) = &s.listen {
-            return TcpInfo::listening(listen.waiting() as u32, listen.backlog as u32);
+            return TcpInfo::listening(listen.waiting() as u32, listen.room.backlog() as u32);
         }
         let Some(stream) = &s.stream else {
             return TcpInfo::unconnected(TCP_CLOSE, uptime);

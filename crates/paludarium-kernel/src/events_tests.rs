@@ -2372,6 +2372,14 @@ fn tcp_counts(f: &mut Fixture) -> Vec<u64> {
         .map(|count| count.parse().unwrap())
         .collect()
 }
+/// The count of `TcpExt:`'s `item` in `/proc/net/netstat`.
+fn tcp_ext(f: &mut Fixture, item: &str) -> u64 {
+    let text = read_file(f, b"/proc/net/netstat\0");
+    let mut lines = text.lines().filter(|line| line.starts_with("TcpExt:"));
+    let (names, counts) = (lines.next().unwrap(), lines.next().unwrap());
+    let at = names.split(' ').position(|name| name == item).unwrap();
+    counts.split(' ').nth(at).unwrap().parse().unwrap()
+}
 /// Closes `fd` with a linger time of zero.
 fn abort(f: &mut Fixture, fd: u64) {
     f.mem
@@ -2616,6 +2624,56 @@ fn a_listener_s_filter_sees_the_client_s_ttl_from_the_first() {
         assert_eq!(readable(&mut f, listener), 1, "{v6}");
         assert_eq!(f.ret(3, [client, 0, 0, 0, 0, 0]), 0);
     }
+}
+/// A request's last acknowledgement, here data, that finds its listener's
+/// queue full is dropped and counted (`ListenOverflows`, `ListenDrops`,
+/// the listener's `sk_drops`), and the request opens with what comes once
+/// there is room (`tcp_v4_syn_recv_sock`).
+#[test]
+fn a_request_opens_only_with_room_in_its_listener_s_queue() {
+    let mut f = network_fixture(&[]);
+    let at = |f: &mut Fixture, millis: u64| {
+        let now = 10 * SECOND + millis * (SECOND / 1000);
+        f.host.now.store(now, Ordering::SeqCst);
+        let deadlines = Arc::clone(&f.kernel.files.readiness.deadlines);
+        deadlines.run(|| Some(now));
+    };
+    let counts = |f: &mut Fixture| ["ListenOverflows", "ListenDrops"].map(|item| tcp_ext(f, item));
+    at(&mut f, 0);
+    let (listener, port) = loopback_listener(&mut f, 0);
+    // Only SYNs pass: the first connection is a request.
+    classic_filter(
+        &mut f,
+        listener,
+        &[
+            (0x30, 0, 0, 13),
+            (0x45, 0, 1, 2),
+            (0x06, 0, 0, 0xffff),
+            (0x06, 0, 0, 0),
+        ],
+    );
+    let held = loopback_client(&mut f, port);
+    classic_filter(&mut f, listener, &[]);
+    // The second fills the queue.
+    loopback_client(&mut f, port);
+    let before = counts(&mut f);
+    f.mem.write(GuestAddr(DATA + 0x1000), &[7; 5]).unwrap();
+    assert_eq!(f.ret(1, [held, DATA + 0x1000, 5, 0, 0, 0]), 5);
+    let now = counts(&mut f);
+    assert_eq!([now[0] - before[0], now[1] - before[1]], [1, 1]);
+    // Only the second waits to be accepted.
+    let (_, raw) = tcp_info(&mut f, listener, 512);
+    assert_eq!(u32::from_le_bytes(raw[24..28].try_into().unwrap()), 1);
+    let second = f.ret(288, [listener, 0, 0, 0x800, 0, 0]);
+    assert_eq!(
+        f.ret(45, [second, DATA + 0x2000, 16, 0x40, 0, 0]),
+        Errno::EAGAIN.to_syscall_return()
+    );
+    // The data goes again once its timer runs, and opens the request.
+    at(&mut f, 3_000);
+    let opened = f.ret(288, [listener, 0, 0, 0x800, 0, 0]);
+    assert!((opened as i64) >= 0, "{opened:#x}");
+    assert_eq!(f.ret(45, [opened, DATA + 0x2000, 16, 0x40, 0, 0]), 5);
 }
 #[test]
 fn a_reset_for_a_client_that_is_gone_has_the_default_ttl() {
@@ -3404,6 +3462,11 @@ fn a_lost_syn_is_sent_again_but_one_waiting_for_its_neighbour_is_not() {
         enter(f, ns_a);
         tcp_counts(f)[RETRANS_SEGS]
     };
+    // Its timeouts and SYNs sent again (`TCPTimeouts`, `TCPSynRetrans`).
+    let ext = |f: &mut Fixture| {
+        enter(f, ns_a);
+        [tcp_ext(f, "TCPTimeouts"), tcp_ext(f, "TCPSynRetrans")]
+    };
     let connect = |f: &mut Fixture, last: u8| {
         enter(f, ns_a);
         let fd = f.ret(41, [2, 1 | 0x800, 0, 0, 0, 0]);
@@ -3424,29 +3487,120 @@ fn a_lost_syn_is_sent_again_but_one_waiting_for_its_neighbour_is_not() {
     assert_eq!(f.ret(44, [route, DATA, len, 0, 0, 0]), len);
     assert_eq!(netlink_replies(&mut f, route)[0].4[..4], [0; 4]);
     at(&mut f, 0);
-    let (va, vb, before) = (
+    let (va, vb, before, counted) = (
         device(&mut f, ns_a, "va"),
         device(&mut f, ns_b, "vb"),
         retrans(&mut f),
+        ext(&mut f),
     );
     let lost = connect(&mut f, 9);
     at(&mut f, 3_500);
-    // The SYN and three tries, of 74 bytes each.
+    // The SYN and three tries, of 74 bytes each, each after a timeout.
     assert_eq!(retrans(&mut f), before + 3);
+    assert_eq!(ext(&mut f), [counted[0] + 3, counted[1] + 3]);
     let sent = device(&mut f, ns_a, "va");
     assert_eq!([sent[2] - va[2], sent[3] - va[3]], [4 * 74, 4]);
     let came = device(&mut f, ns_b, "vb");
     assert_eq!([came[0] - vb[0], came[1] - vb[1]], [4 * 74, 4]);
     abort(&mut f, lost);
     // 10.0.0.8 has no neighbour: ARP asks for it, and the SYN waits.
-    let (va, before) = (device(&mut f, ns_a, "va"), retrans(&mut f));
+    let (va, before, counted) = (device(&mut f, ns_a, "va"), retrans(&mut f), ext(&mut f));
     let waiting = connect(&mut f, 8);
+    // A second after it began, its timer runs all the same, and sends
+    // nothing.
+    at(&mut f, 5_000);
+    assert_eq!(ext(&mut f), [counted[0] + 1, counted[1]]);
     at(&mut f, 7_000);
     assert_eq!(retrans(&mut f), before);
     let sent = device(&mut f, ns_a, "va");
     let (bytes, packets) = (sent[2] - va[2], sent[3] - va[3]);
     assert!(packets > 0 && bytes == packets * 42, "{bytes} {packets}");
     abort(&mut f, waiting);
+}
+/// A client that closes while another's run of the tries holds its own out
+/// of their list counts no timeout after it closes, as Linux stops a closed
+/// socket's timers (`tcp_close`); the one still open counts its three.
+#[test]
+fn a_client_closed_while_its_tries_are_out_counts_no_more_timeouts() {
+    const SECOND: u64 = 1_000_000_000;
+    let mut f = Fixture::new();
+    let (ns_a, _) = pair_of_namespaces(&mut f);
+    let at = |f: &mut Fixture, millis: u64| {
+        let now = 10 * SECOND + millis * (SECOND / 1000);
+        f.host.now.store(now, Ordering::SeqCst);
+        let deadlines = Arc::clone(&f.kernel.files.readiness.deadlines);
+        deadlines.run(|| Some(now));
+    };
+    let timeouts = |f: &mut Fixture| {
+        enter(f, ns_a);
+        tcp_ext(f, "TCPTimeouts")
+    };
+    // va's neighbour 10.0.0.9 is at 02:00:00:00:00:09, which is not vb.
+    enter(&mut f, ns_a);
+    let route = f.ret(41, [16, 3, 0, 0, 0, 0]);
+    let mut neighbour = vec![2, 0, 0, 0];
+    neighbour.extend(1000i32.to_le_bytes());
+    neighbour.extend([0x80, 0, 0, 0]);
+    neighbour.extend([8, 0, 1, 0, 10, 0, 0, 9]);
+    neighbour.extend([10, 0, 2, 0, 2, 0, 0, 0, 0, 9, 0, 0]);
+    let len = netlink_request(&f, DATA, 28, 0x405, 1, &neighbour);
+    assert_eq!(f.ret(44, [route, DATA, len, 0, 0, 0]), len);
+    assert_eq!(netlink_replies(&mut f, route)[0].4[..4], [0; 4]);
+    at(&mut f, 0);
+    let before = timeouts(&mut f);
+    let [closing, open] = [0; 2].map(|_| {
+        let fd = f.ret(41, [2, 1 | 0x800, 0, 0, 0, 0]);
+        inet_address(&f, DATA + 0x100, [10, 0, 0, 9], 7000);
+        let r = f.ret(42, [fd, DATA + 0x100, 16, 0, 0, 0]);
+        assert_eq!(r, Errno(115).to_syscall_return());
+        fd
+    });
+    let file = f.kernel.files.descriptor(open).unwrap().file;
+    let network = Arc::clone(crate::inet::of(&file).unwrap().network());
+    drop(file);
+    network.with_tries_out(|| assert_eq!(f.ret(3, [closing, 0, 0, 0, 0, 0]), 0));
+    at(&mut f, 3_500);
+    assert_eq!(timeouts(&mut f), before + 3);
+    abort(&mut f, open);
+}
+/// A SYN that a listener's full queue drops counts as an overflow and as
+/// the listener's drop (`ListenOverflows`, `ListenDrops`); the client
+/// sends it again after its timeout (`TCPTimeouts`, `TCPSynRetrans`), and
+/// the queue, still full, drops it again.
+#[test]
+fn a_full_listen_queue_counts_each_syn_it_drops() {
+    let mut f = network_fixture(&[]);
+    let at = |f: &mut Fixture, millis: u64| {
+        let now = 10 * SECOND + millis * (SECOND / 1000);
+        f.host.now.store(now, Ordering::SeqCst);
+        let deadlines = Arc::clone(&f.kernel.files.readiness.deadlines);
+        deadlines.run(|| Some(now));
+    };
+    let counts = |f: &mut Fixture| {
+        [
+            "ListenOverflows",
+            "ListenDrops",
+            "TCPTimeouts",
+            "TCPSynRetrans",
+        ]
+        .map(|item| tcp_ext(f, item))
+    };
+    at(&mut f, 0);
+    let (_, port) = loopback_listener(&mut f, 0);
+    // The first fills the queue.
+    loopback_client(&mut f, port);
+    let before = counts(&mut f);
+    let fd = f.ret(41, [2, 1 | 0x800, 0, 0, 0, 0]);
+    inet_address(&f, DATA + 0x100, [127, 0, 0, 1], port);
+    let r = f.ret(42, [fd, DATA + 0x100, 16, 0, 0, 0]);
+    assert_eq!(r, Errno(115).to_syscall_return());
+    let grew = |f: &mut Fixture| {
+        let now = counts(f);
+        [0, 1, 2, 3].map(|i| now[i] - before[i])
+    };
+    assert_eq!(grew(&mut f), [1, 1, 0, 0]);
+    at(&mut f, 1_500);
+    assert_eq!(grew(&mut f), [2, 2, 1, 1]);
 }
 #[test]
 fn each_namespace_counts_its_own_side_of_a_tcp_connection() {

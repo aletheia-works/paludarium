@@ -330,10 +330,9 @@ still follow 7.0 and are moving to master
   less than 3 seconds, where on Linux one sent again just then may count
   too, and none once its socket is closed.
   Of `netstat`, the counts the [features](./features) name are counted,
-  and the others are 0: nothing here counts the other items of `TcpExt`
-  (such as full listen queues), of `IpExt` (IP's octets and packets by
-  kind) or of `MPTcpExt` (there are no MPTCP sockets). `TCPTimeouts` and
-  `TCPSynRetrans` leave out a client's own SYN sent again after a timeout.
+  and the others are 0: nothing here counts the other items of `TcpExt`,
+  of `IpExt` (IP's octets and packets by kind) or of `MPTcpExt` (there are
+  no MPTCP sockets).
   `TCPRetransFail` is 0 as on Linux, which counts a retransmission that
   fails only once its route is found (a queue's or a filter's drop), as
   none here does.

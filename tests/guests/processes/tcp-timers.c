@@ -13,7 +13,16 @@
    first probe with ETIMEDOUT, though the receiver answers the probes
    (tcp_probe_timer), and /proc/net/netstat's TCPWinProbe has grown, as
    has TCPACKSkippedSeq: the second probe comes less than 500 ms after the
-   first's answer, and is not answered (tcp_oow_rate_limited). */
+   first's answer, and is not answered (tcp_oow_rate_limited).
+   Then a listener on port 1002 with a backlog of 0 takes one connection,
+   and its full queue drops the next one's SYN (ListenOverflows,
+   ListenDrops); the client sends it again a second later (TCPTimeouts,
+   TCPSynRetrans), which the queue drops again.
+   Last, a listener on port 1003 with a backlog of 0 whose filter passes
+   only SYNs holds a connection as a request; with the filter gone, a
+   second fills its queue, and the first's data, which would open the
+   request, is dropped and counted (tcp_v4_syn_recv_sock). Its data goes
+   again once the second is accepted, and opens it. */
 #define _GNU_SOURCE
 #include <arpa/inet.h>
 #include <errno.h>
@@ -33,6 +42,16 @@
 #define NETLINK_SOCK_DIAG_ 4
 #define SOCK_DIAG_BY_FAMILY 20
 #define NLM_F_REQUEST 1
+/* A classic BPF instruction and program (linux/filter.h). */
+struct sf {
+    unsigned short code;
+    unsigned char jt, jf;
+    unsigned k;
+};
+struct fprog {
+    unsigned short len;
+    const struct sf *filter;
+};
 #define SERVER 1001
 #define CLIENT 1100
 
@@ -224,5 +243,60 @@ int main(void) {
     long probes_after = tcp_ext("TCPWinProbe"), skipped_after = tcp_ext("TCPACKSkippedSeq");
     printf("a full window: TCPWinProbe grew=%d\n", probes_before >= 0 && probes_after > probes_before);
     printf("a full window: TCPACKSkippedSeq grew=%d\n", skipped_before >= 0 && skipped_after > skipped_before);
+
+    static const char *const items[] = {"ListenOverflows", "ListenDrops", "TCPTimeouts", "TCPSynRetrans"};
+    long before[4];
+    for (int i = 0; i < 4; i++) before[i] = tcp_ext(items[i]);
+    int full = socket(AF_INET, SOCK_STREAM, 0);
+    struct sockaddr_in queue = at(1002);
+    printf("a full queue: bind=%ld\n", result(bind(full, (void *)&queue, sizeof queue)));
+    printf("a full queue: listen=%ld\n", result(listen(full, 0)));
+    int first = socket(AF_INET, SOCK_STREAM, 0);
+    printf("a full queue: first connect=%ld\n", result(connect(first, (void *)&queue, sizeof queue)));
+    int next = socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK, 0);
+    printf("a full queue: next connect=%ld\n", result(connect(next, (void *)&queue, sizeof queue)));
+    poll(NULL, 0, 1500);
+    for (int i = 0; i < 4; i++) {
+        long now = tcp_ext(items[i]);
+        printf("a full queue: %s+%ld\n", items[i], before[i] < 0 || now < 0 ? -1 : now - before[i]);
+    }
+    close(next);
+
+    int holding = socket(AF_INET, SOCK_STREAM, 0);
+    struct sockaddr_in requests = at(1003);
+    printf("a held request: bind=%ld\n", result(bind(holding, (void *)&requests, sizeof requests)));
+    printf("a held request: listen=%ld\n", result(listen(holding, 0)));
+    /* The TCP header's flags: only a SYN passes. */
+    struct sf only_syns[] = {{0x30, 0, 0, 13}, {0x45, 0, 1, 2}, {0x06, 0, 0, 0xffff}, {0x06, 0, 0, 0}};
+    struct fprog program = {4, only_syns};
+    printf("a held request: filter=%ld\n",
+           result(setsockopt(holding, SOL_SOCKET, SO_ATTACH_FILTER, &program, sizeof program)));
+    int held = socket(AF_INET, SOCK_STREAM, 0);
+    printf("a held request: connect=%ld\n", result(connect(held, (void *)&requests, sizeof requests)));
+    int zero = 0;
+    long detached = result(setsockopt(holding, SOL_SOCKET, SO_DETACH_FILTER, &zero, sizeof zero));
+    printf("a held request: detach=%ld\n", detached);
+    /* With the filter still there, the second connection is held too, and
+       nothing more is to be seen. */
+    if (detached != 0) return 0;
+    int other = socket(AF_INET, SOCK_STREAM, 0);
+    printf("a held request: other connect=%ld\n", result(connect(other, (void *)&requests, sizeof requests)));
+    long dropped[2];
+    for (int i = 0; i < 2; i++) dropped[i] = tcp_ext(items[i]);
+    printf("a held request: send=%ld\n", result(send(held, "12345", 5, 0)));
+    poll(NULL, 0, 20);
+    for (int i = 0; i < 2; i++) {
+        long now = tcp_ext(items[i]);
+        printf("a held request: %s+%ld\n", items[i], dropped[i] < 0 || now < 0 ? -1 : now - dropped[i]);
+    }
+    char got[16];
+    /* Neither accept waits, so that the guest ends where the filter stays. */
+    int first_in = accept4(holding, NULL, NULL, SOCK_NONBLOCK);
+    printf("a held request: first accept=%d\n", first_in >= 0 ? 0 : -errno);
+    printf("a held request: first accepted has=%ld\n", result(recv(first_in, got, sizeof got, MSG_DONTWAIT)));
+    poll(NULL, 0, 1500);
+    int second_in = accept4(holding, NULL, NULL, SOCK_NONBLOCK);
+    printf("a held request: second accept=%d\n", second_in >= 0 ? 0 : -errno);
+    printf("a held request: second accepted has=%ld\n", result(recv(second_in, got, sizeof got, MSG_DONTWAIT)));
     return 0;
 }

@@ -2746,13 +2746,11 @@ still follow 7.0 and are moving to master
 - **The file behind the host's standard streams**: its `st_dev` and
   `st_ino` are the stream's own, not the host file's, so a host directory
   mounted in the guest shows that file under other numbers, and a device's
-  `st_rdev` is 0, as a host device's number is not passed on. `splice` takes
-  a stream for a pipe whatever is behind it: an offset for one is `ESPIPE`,
-  and two regular files behind streams splice, where Linux gives a regular
-  file its position and refuses a splice without a pipe (`EINVAL`). A
-  Windows host shows only a regular file's or a directory's type, with size,
-  owner and time 0, and no position (`lseek`, `pread64` and `pwrite64` are
-  `ESPIPE`).
+  `st_rdev` is 0, as a host device's number is not passed on. `splice`
+  takes no offset for a stream, whatever is behind it (`ESPIPE`), where
+  Linux takes one for a regular file. A Windows host shows only a regular
+  file's or a directory's type, with size, owner and time 0, and no
+  position (`lseek`, `pread64` and `pwrite64` are `ESPIPE`).
 - **Core files**: a core is written as with the kernel's default
   `core_pattern` (`core` in the working directory); a host that pipes cores to
   a crash handler (systemd-coredump, apport) is not modelled.

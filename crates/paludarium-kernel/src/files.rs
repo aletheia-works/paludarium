@@ -10102,17 +10102,19 @@ impl StandardFile {
     /// the file a redirect opened: what the host finds, else a terminal's
     /// character device, else a pipe (where the host cannot tell, as
     /// WebAssembly's streams are).
+    /// A given terminal is looked at first, as [`StandardFile::make_terminal`]
+    /// may come after the host's answer was kept.
     fn kind(&self) -> u32 {
-        *self.kind.get_or_init(|| {
-            if self.terminal.load(Ordering::SeqCst) {
-                return 0o020_000;
-            }
-            match self.host.stream_stat(self.stream()) {
+        if self.terminal.load(Ordering::SeqCst) {
+            return 0o020_000;
+        }
+        *self
+            .kind
+            .get_or_init(|| match self.host.stream_stat(self.stream()) {
                 Some(stat) => stat.mode & 0o170_000,
                 None if self.is_terminal() => 0o020_000,
                 None => 0o010_000,
-            }
-        })
+            })
     }
     /// Whether the stream has a position: a regular file or a directory
     /// behind it, or a device other than a terminal (`/dev/null`'s, which
@@ -10329,11 +10331,12 @@ impl FileHandle for StandardFile {
     }
     /// What the host finds behind the stream, with the stream's own inode
     /// number, as the file is not in the guest's file systems; a terminal
-    /// the host cannot look at is a character device, and anything else it
-    /// cannot tell is a pipe.
+    /// the guest was given, or one the host cannot look at, is a terminal's
+    /// character device, and anything else it cannot tell is a pipe.
     fn stat(&self) -> Result<FileStat, Errno> {
         let kind = self.kind();
         if kind != 0o010_000
+            && !self.terminal.load(Ordering::SeqCst)
             && let Some(stat) = self.host.stream_stat(self.stream())
             && stat.mode & 0o170_000 == kind
         {

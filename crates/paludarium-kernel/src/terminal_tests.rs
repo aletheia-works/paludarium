@@ -287,3 +287,18 @@ fn a_write_to_a_regular_standard_output_waits_for_the_position_lock() {
     assert!(done.load(SeqCst), "the write did not wait for the lock");
     holder.join().unwrap();
 }
+/// A terminal given after a stream was first looked at still makes it a
+/// character device, with a terminal's mode (`crw--w----`), whatever the
+/// host has behind it.
+#[test]
+fn a_terminal_given_later_is_still_a_character_device() {
+    let mut f = fixture();
+    f.host.make_regular(StreamId::Stdout);
+    assert_eq!(kind_and_size(&mut f, 1).0, 0o100_000);
+    f.kernel = f.kernel.with_terminal_size(120, 40);
+    assert_eq!(f.ret(5, &[1, DATA]), 0);
+    let mut mode = [0; 4];
+    f.mem.read(GuestAddr(DATA + 24), &mut mode).unwrap();
+    assert_eq!(u32::from_le_bytes(mode), 0o020_620);
+    assert_eq!(f.ret(8, &[1, 0, 1]), errno(Errno::ESPIPE));
+}

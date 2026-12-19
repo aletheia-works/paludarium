@@ -24277,6 +24277,38 @@ fn symbolic_links_into_proc_jump_its_links() {
     assert!((made as i64) >= 0, "creat");
     let p = s(&mut f, b"/tmp/n");
     assert_eq!(f.ret(4, &[p, DATA + 0x400]), 0);
+    // A trailing slash after a file the jump reaches is ENOTDIR, a target
+    // that is missing ENOENT, and links that lead to each other ELOOP.
+    for path in [&b"/tmp/l/self/cwd/f/"[..], b"/tmp/c/f/", b"/tmp/s/", b"s/"] {
+        let name = String::from_utf8_lossy(path).to_string();
+        let p = s(&mut f, path);
+        let got = f.ret(262, &[at, p, DATA + 0x400, 0]);
+        assert_eq!(got, errno(Errno::ENOTDIR), "stat {name}");
+    }
+    for (target, name) in [
+        (&b"/proc/self/cwd/missing"[..], &b"/tmp/g"[..]),
+        (b"/proc/self/cwd/b", b"/tmp/a"),
+        (b"/proc/self/cwd/a", b"/tmp/b"),
+    ] {
+        let q = DATA + 0x200;
+        f.mem
+            .write(GuestAddr(q), &[name, &b"\0"[..]].concat())
+            .unwrap();
+        let p = s(&mut f, target);
+        assert_eq!(f.ret(88, &[p, q]), 0);
+    }
+    let p = s(&mut f, b"/tmp/g");
+    assert_eq!(
+        f.ret(262, &[at, p, DATA + 0x400, 0]),
+        errno(Errno::ENOENT),
+        "dangling"
+    );
+    let p = s(&mut f, b"/tmp/a");
+    assert_eq!(
+        f.ret(262, &[at, p, DATA + 0x400, 0]),
+        errno(Errno(40)),
+        "loop"
+    );
 }
 /// `setns` into a mount namespace leaves failfs's root for that
 /// namespace's root, as `mntns_install` sets the root and working

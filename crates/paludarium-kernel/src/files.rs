@@ -12842,9 +12842,19 @@ fn generated_target(
         return Err(error);
     }
     let target = through_generated_links(c, p, follow)?.ok_or(error)?;
-    if p.ends_with(b"/") && Generated::of(&target).kernels() {
-        let (stat, ..) = generated_stat(c, &target, true)?.ok_or(error)?;
-        if stat.mode & 0o170000 != 0o040000 {
+    // The jump leaves the trailing slash behind; it still asks for a
+    // directory, wherever the walk ends.
+    if p.ends_with(b"/") {
+        let mode = if Generated::of(&target).kernels() {
+            generated_stat(c, &target, true)?.ok_or(error)?.0.mode
+        } else {
+            c.files
+                .fs()
+                .metadata(&target, true)
+                .map_err(|_| error)?
+                .mode
+        };
+        if mode & 0o170000 != 0o040000 {
             return Err(Errno::ENOTDIR);
         }
     }

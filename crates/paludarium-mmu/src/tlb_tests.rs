@@ -1252,3 +1252,121 @@ fn code_a_truncation_takes_back_is_stale() {
     assert_eq!(code, [0]);
     assert_ne!(space.code_generation(), before);
 }
+
+/// A space of `pages` private anonymous pages at `AT`, page `n` written with
+/// `n + 1`, and the child forked from it, which the caller keeps so that each
+/// page stays shared copy-on-write.
+fn forked(pages: u64) -> (Arc<AddressSpace>, AddressSpace) {
+    let parent = space(pages, Prot::READ_WRITE);
+    for n in 0..pages {
+        parent
+            .write(GuestAddr(AT + n * PAGE_SIZE), &[n as u8 + 1])
+            .unwrap();
+    }
+    let child = parent.fork().unwrap();
+    (Arc::new(parent), child)
+}
+
+#[test]
+fn a_copy_on_write_keeps_the_other_pages_its_thread_holds() {
+    let (parent, child) = forked(4);
+    let held = AT + 3 * PAGE_SIZE;
+    assert!(finishes_while_held(
+        &parent,
+        Held::Both,
+        SHOULD_FINISH,
+        move |space| {
+            assert_eq!(used(space, held), 4);
+            // A copy of the first page, then one of each of the next two,
+            // by a write across them.
+            space.write(GuestAddr(AT), &[9]).unwrap();
+            space
+                .write(GuestAddr(AT + 2 * PAGE_SIZE - 1), &[7, 8])
+                .unwrap();
+        },
+        move |space| {
+            assert_eq!(byte(space, held), 4);
+        },
+    ));
+    assert_eq!(byte(&parent, AT), 9);
+    assert_eq!(byte(&parent, AT + 2 * PAGE_SIZE - 1), 7);
+    assert_eq!(byte(&parent, AT + 2 * PAGE_SIZE), 8);
+    // The child keeps the bytes from before the fork.
+    assert_eq!(byte(&child, AT), 1);
+    assert_eq!(byte(&child, AT + 2 * PAGE_SIZE - 1), 0);
+    assert_eq!(byte(&child, AT + 2 * PAGE_SIZE), 3);
+}
+
+#[test]
+fn a_page_held_for_reads_is_written_under_the_locks_after_a_copy_on_write() {
+    let (parent, child) = forked(2);
+    // The second page is the parent's own, then not soft-dirty.
+    parent.write(GuestAddr(AT + PAGE_SIZE), &[5]).unwrap();
+    assert!(parent.view().clear_soft_dirty());
+    let soft_dirty = |space: &AddressSpace| {
+        space.view().pagemap(AT + PAGE_SIZE, 1).unwrap()[0] & pagemap::SOFT_DIRTY
+    };
+    assert_eq!(soft_dirty(&parent), 0);
+    // The page held for reads, a copy of the other, then a write to it,
+    // which marks it soft-dirty.
+    assert_eq!(used(&parent, AT + PAGE_SIZE), 5);
+    parent.write(GuestAddr(AT), &[9]).unwrap();
+    parent.write(GuestAddr(AT + PAGE_SIZE), &[6]).unwrap();
+    assert_ne!(soft_dirty(&parent), 0);
+    assert_eq!(byte(&child, AT), 1);
+}
+
+#[test]
+fn a_write_protected_page_held_for_reads_stays_protected_after_a_copy_on_write() {
+    for asynchronous in [false, true] {
+        let (parent, _child) = forked(2);
+        let view = parent.view();
+        let modes = if asynchronous {
+            Userfault::WP | Userfault::WP_ASYNC
+        } else {
+            Userfault::WP
+        };
+        let protected = AT + PAGE_SIZE;
+        view.userfault_register(protected, protected + PAGE_SIZE, 7, modes)
+            .unwrap();
+        view.userfault_write_protect(protected, protected + PAGE_SIZE, true)
+            .unwrap();
+        let state = || view.pagemap(protected, 1).unwrap()[0] & pagemap::UFFD_WP;
+        assert_eq!(used(&parent, protected), 2);
+        parent.write(GuestAddr(AT), &[9]).unwrap();
+        if asynchronous {
+            // The write goes on and clears the protection.
+            parent.write(GuestAddr(protected), &[6]).unwrap();
+            assert_eq!(state(), 0, "{asynchronous}");
+            assert_eq!(byte(&parent, protected), 6);
+        } else {
+            let fault = parent
+                .jit_write_value(GuestAddr(protected), 1, 6)
+                .unwrap_err();
+            assert!(fault.write);
+            assert_ne!(state(), 0);
+            assert_eq!(byte(&parent, protected), 2);
+        }
+    }
+}
+
+#[test]
+fn a_file_page_held_after_a_copy_on_write_is_a_bus_error_once_its_file_ends_before_it() {
+    for view in [FileView::Copy, FileView::Cache] {
+        let file = Shrinking::new(2 * PAGE_SIZE);
+        let space = file_space(&file, 2, view);
+        let last = AT + PAGE_SIZE;
+        space.write(GuestAddr(AT), &[9]).unwrap();
+        let child = space.fork().unwrap();
+        let shown = used(&space, last);
+        assert_eq!(shown, pattern(PAGE_SIZE), "{view:?}");
+        // A copy of the first page, the one of its own from before the fork.
+        space.write(GuestAddr(AT), &[8]).unwrap();
+        file.resize(PAGE_SIZE);
+        let fault = space.read(GuestAddr(last), &mut [0]).unwrap_err();
+        assert!(fault.bus && !fault.write, "{view:?}");
+        assert!(space.write(GuestAddr(last), &[1]).unwrap_err().bus);
+        assert_eq!(byte(&space, AT), 8);
+        assert_eq!(byte(&child, AT), 9);
+    }
+}

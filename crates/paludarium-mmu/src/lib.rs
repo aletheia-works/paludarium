@@ -3413,6 +3413,33 @@ impl Tlb {
         self.used[slot / 64] |= 1 << (slot % 64);
     }
 
+    /// Moves the [`JitSlot`]s filled at `old` on to `new`, when the entries
+    /// they were filled from stay valid at `new`.
+    fn restamp_jit(&self, old: u64, new: u64) {
+        for (word, &used) in self.used.iter().enumerate() {
+            let mut used = used;
+            while used != 0 {
+                let slot = word * 64 + used.trailing_zeros() as usize;
+                let _ = self.jit[slot].epoch.compare_exchange(
+                    old,
+                    new,
+                    Ordering::Relaxed,
+                    Ordering::Relaxed,
+                );
+                used &= used - 1;
+            }
+        }
+    }
+
+    /// Drops the entry of `page`, if it holds one.
+    fn forget(&mut self, page: u64) {
+        let slot = Self::slot(page);
+        if self.entries[slot].as_ref().is_some_and(|e| e.page == page) {
+            self.jit[slot].clear();
+            self.entries[slot] = None;
+        }
+    }
+
     fn flush(&mut self) {
         for (word, used) in self.used.iter_mut().enumerate() {
             while *used != 0 {
@@ -3569,7 +3596,7 @@ impl CodeCounters {
     /// emptied at once, so that the frames it holds go now; the other
     /// threads' go at their next access.
     fn bump_epoch(&self) {
-        self.move_epoch(false);
+        self.move_epoch(false, None);
     }
 
     /// [`Self::bump_epoch`] when no page entry or mapping changes, only what
@@ -3578,16 +3605,34 @@ impl CodeCounters {
     /// moves to the new epoch with them, as its own later stores see what
     /// it did before. Only the other threads' TLBs are emptied.
     fn bump_epoch_keeping_own(&self) {
-        self.move_epoch(true);
+        self.move_epoch(true, None);
     }
 
-    fn move_epoch(&self, keep_own: bool) {
+    /// [`Self::bump_epoch`] before only the entries of the pages from
+    /// `first` to `last` change, as a copy-on-write's do: this thread's own
+    /// TLB forgets those pages and keeps the others, which stay as valid, as
+    /// Linux's `do_wp_page` flushes the one page's entry. The other threads'
+    /// TLBs are emptied.
+    fn bump_epoch_changing(&self, first: u64, last: u64) {
+        self.move_epoch(false, Some((first, last)));
+    }
+
+    fn move_epoch(&self, keep_own: bool, changing: Option<(u64, u64)>) {
         let new = NEXT_EPOCH.fetch_add(1, Ordering::Relaxed);
         let old = self.epoch.swap(new, Ordering::SeqCst);
         THREAD_TLB.with(|cell| {
             if let Ok(mut thread) = cell.try_borrow_mut() {
-                if keep_own && thread.epoch == old {
+                if (keep_own || changing.is_some()) && thread.epoch == old {
                     thread.epoch = new;
+                    if let Some((first, last)) = changing {
+                        let mut page = first;
+                        while page <= last {
+                            thread.tlb.forget(page);
+                            page += PAGE_SIZE;
+                        }
+                        // The slots of the entries it keeps stay as valid.
+                        thread.tlb.restamp_jit(old, new);
+                    }
                 } else {
                     thread.tlb.flush();
                 }
@@ -5269,6 +5314,15 @@ impl AddressSpaceData {
             .unwrap_or_else(PoisonError::into_inner)
     }
 
+    /// [`Self::write_directory`] to change only the entries of the pages
+    /// from `first` to `last` ([`CodeCounters::bump_epoch_changing`]).
+    fn write_directory_changing(&self, first: u64, last: u64) -> RwLockWriteGuard<'_, Directory> {
+        self.code.bump_epoch_changing(first, last);
+        self.directory
+            .write()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+
     /// The mapping that contains `addr`.
     fn mapping_at(&self, addr: u64) -> Option<&Mapping> {
         self.mappings
@@ -5779,6 +5833,7 @@ impl AddressSpaceData {
     /// private mapping and the frames `fork` shares. `true` when a page took
     /// its first write, or the copy of a frame it shared.
     fn prepare_write(&self, addr: GuestAddr, len: usize, access: Access) -> Result<bool, Fault> {
+        let copies_only;
         {
             let directory = self.read_directory();
             self.check(&directory, addr, len, access, false)?;
@@ -5798,8 +5853,28 @@ impl AddressSpaceData {
                 }
                 return Ok(false);
             }
+            // A page that only waits for its copy: the copy changes its own
+            // entry and nothing else, so this thread's TLB keeps the others.
+            let copy_only = |page: u64| {
+                lookup(&directory, page).is_some_and(|p| {
+                    p.cow
+                        && p.marks.lets_write()
+                        && p.soft_dirty
+                        && !p.lazy
+                        && p.frame.get().is_some()
+                        && !self.may_be_truncated(page, p)
+                })
+            };
+            copies_only =
+                len > 0 && chunks(addr, len).all(|(page, _, _)| ready(page) || copy_only(page));
         }
-        let mut directory = self.write_directory();
+        let mut directory = if copies_only {
+            let first = addr.0 & !(PAGE_SIZE - 1);
+            let last = (addr.0 + len as u64 - 1) & !(PAGE_SIZE - 1);
+            self.write_directory_changing(first, last)
+        } else {
+            self.write_directory()
+        };
         self.check(&directory, addr, len, access, true)?;
         for (page, offset, _) in chunks(addr, len) {
             let Some(prot) = self.mapping_at(page).map(|m| m.prot) else {
@@ -5939,6 +6014,34 @@ impl AddressSpaceData {
     /// Marks the private mappings `[addr, addr+len)` touches written, each
     /// with the whole Linux VMA it is part of, which takes an `anon_vma` if
     /// it has none ([`Mapping::anon_vma`]).
+    /// Whether [`Self::mark_written`] would give a mapping in `[addr,
+    /// addr+len)` an `anon_vma`: a borrow that changes nothing need not
+    /// empty the TLBs ([`AddressSpaceGuard`]'s `deref_mut`).
+    fn needs_anon_vma(&self, addr: GuestAddr, len: u64) -> bool {
+        let end = addr.0.saturating_add(len);
+        let mut at = addr.0;
+        while at < end {
+            let Some(m) = self.mapping_at(at) else {
+                at = self
+                    .mappings
+                    .range(at..end)
+                    .next()
+                    .map_or(end, |(&start, _)| start);
+                continue;
+            };
+            if self.shared_at(m.start.0).is_none()
+                && let Some((first, last)) = self.region_at(m.start.0)
+                && self
+                    .mappings
+                    .range(first..last)
+                    .any(|(_, m)| m.anon_vma.is_none())
+            {
+                return true;
+            }
+            at = m.end();
+        }
+        false
+    }
     pub fn mark_written(&mut self, addr: GuestAddr, len: u64) {
         let end = addr.0.saturating_add(len);
         let mut at = addr.0;
@@ -11645,7 +11748,8 @@ impl AddressSpace {
         addr: GuestAddr,
         buf: &[u8],
     ) -> Result<(), Fault> {
-        if data.write_with(addr, buf, Access::Write)? {
+        if data.write_with(addr, buf, Access::Write)? && data.needs_anon_vma(addr, buf.len() as u64)
+        {
             data.mark_written(addr, buf.len() as u64);
         }
         Ok(())
@@ -11881,7 +11985,7 @@ impl AddressSpace {
             let result = {
                 let mut data = self.locked();
                 data.read_for_write(addr, buf).map(|first| {
-                    if first {
+                    if first && data.needs_anon_vma(addr, buf.len() as u64) {
                         data.mark_written(addr, buf.len() as u64);
                     }
                 })

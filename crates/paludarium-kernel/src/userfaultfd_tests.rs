@@ -23,6 +23,7 @@ const POISON: u64 = 0xc020_aa08;
 const MOVE: u64 = 0xc028_aa05;
 const CONTINUE: u64 = 0xc020_aa07;
 const RWPROTECT: u64 = 0xc018_aa09;
+const SET_MODE: u64 = 0x4010_aa0a;
 
 const NONBLOCK: u64 = 0o4000;
 const SIGBUS: u64 = 1 << 7;
@@ -251,7 +252,7 @@ fn uffdio_api_takes_the_features_once() {
     assert_eq!(f.ret(16, &[fd, API, 0]), errno(Errno::EFAULT));
     let (ret, out) = f.ioctl(fd, API, &[0xaa, SIGBUS | THREAD_ID, 0]);
     assert_eq!(ret, 0);
-    assert_eq!(out, vec![0xaa, 0x3_ffff, 1 << 63 | 3]);
+    assert_eq!(out, vec![0xaa, 0x7_ffff, 1 << 63 | 1 << 10 | 3]);
     assert_eq!(
         f.ioctl(fd, API, &[0xaa, 0, 0]),
         (errno(Errno::EINVAL), vec![0, 0, 0])
@@ -259,7 +260,7 @@ fn uffdio_api_takes_the_features_once() {
     assert_eq!(f.ioctl(fd, 0xc018_aa3e, &[0, 0, 0]).0, errno(Errno::EINVAL));
     assert!(
         f.fdinfo(fd)
-            .ends_with("pending:\t0\ntotal:\t0\nAPI:\taa:80000180:80000000000001ff\n")
+            .ends_with("pending:\t0\ntotal:\t0\nAPI:\taa:80000180:80000000000007ff\n")
     );
     // Read, write and seek of the file.
     assert_eq!(f.ret(0, &[fd, ARG, 32]), errno(Errno::EAGAIN));
@@ -1043,7 +1044,7 @@ fn wp_async_clears_the_protection_a_write_meets() {
     let fd = f.ready(NONBLOCK, WP_ASYNC);
     assert!(
         f.fdinfo(fd)
-            .ends_with("API:\taa:8000a000:80000000000001ff\n")
+            .ends_with("API:\taa:8000a000:80000000000007ff\n")
     );
     assert_eq!(f.ioctl(fd, REGISTER, &[AREA, 2 * PAGE, 2, 0]).0, 0);
     assert_eq!(
@@ -1315,7 +1316,8 @@ fn pagemap_scan_checks_its_request_and_reports_regions() {
     let einval = errno(Errno::EINVAL);
     assert_eq!(f.scan(pm, 4, 0, 0).0, einval);
     // `PAGE_IS_ACCESSED` is a category, which 7.0 does not know, that no
-    // page has; the next bit is none.
+    // page has outside a VMA registered for read-write protection; the next
+    // bit is none.
     assert_eq!(f.scan(pm, 0, IS_ACCESSED, 0), (0, end, vec![]));
     assert_eq!(f.scan(pm, 0, IS_ACCESSED << 1, 0).0, einval);
     let base = [96, 0, AREA, end, 0, VEC, 4, 0, 0, 0, 0, 0];
@@ -2294,8 +2296,8 @@ fn a_read_only_page_holds_a_shared_futex_only_of_a_file() {
 }
 
 /// The modes and the features of the read-write mode, which Linux 7.0 does
-/// not have; `UFFD_FEATURE_RWP_ASYNC` and `UFFDIO_SET_MODE`, which are not
-/// here, are neither offered nor taken.
+/// not have: `UFFD_FEATURE_RWP_ASYNC` needs `UFFD_FEATURE_RWP`
+/// (`EINVAL`, with zeros written back), and the read-write mode needs it.
 #[test]
 fn the_read_write_mode_needs_its_feature() {
     let mut f = fixture();
@@ -2306,8 +2308,13 @@ fn the_read_write_mode_needs_its_feature() {
         (einval, vec![0, 0, 0])
     );
     assert_eq!(f.ioctl(fd, API, &[0xaa, 0, 0]).0, 0);
-    assert_eq!(f.ioctl(fd, 0x4010_aa0a, &[0, 0]).0, einval);
     assert_eq!(f.ioctl(fd, REGISTER, &[AREA, PAGE, 8, 0]).0, einval);
+    let both = f.ret(USERFAULTFD, &[NONBLOCK]);
+    assert_eq!(
+        f.ioctl(both, API, &[0xaa, FEATURE_RWP | RWP_ASYNC, 0]),
+        (0, vec![0xaa, 0x7_ffff, 1 << 63 | 1 << 10 | 3])
+    );
+    assert!(f.fdinfo(both).contains("API:\taa:80060000:"));
     let fd = f.ready(NONBLOCK, FEATURE_RWP);
     f.mem.write(GuestAddr(AREA), b"a").unwrap();
     for (mode, ioctls) in [(10, None), (16, None), (8, Some(0x33c)), (9, Some(0x33c))] {
@@ -2525,4 +2532,85 @@ fn a_hole_madv_remove_makes_ends_the_read_write_protection() {
     assert_eq!(f.ret(MADVISE, &[at, PAGE, 9]), 0);
     assert_eq!(f.mem.read_u64(GuestAddr(at)), Ok(0));
     assert!(f.mem.read_u64(GuestAddr(at + PAGE)).is_err());
+}
+
+/// `UFFDIO_SET_MODE` (`userfaultfd_set_mode`): read whole (`EFAULT`), no
+/// feature both turned on and off and none but `UFFD_FEATURE_RWP_ASYNC`
+/// (`EINVAL`), which only a context with `UFFD_FEATURE_RWP` turns on
+/// (`EINVAL`); then the context has it, or not, as its accesses find.
+#[test]
+fn set_mode_turns_rwp_async_on_and_off() {
+    let mut f = fixture();
+    let einval = errno(Errno::EINVAL);
+    let fd = f.ret(USERFAULTFD, &[NONBLOCK]);
+    assert_eq!(f.ioctl(fd, SET_MODE, &[0, 0]).0, einval);
+    assert_eq!(f.ioctl(fd, API, &[0xaa, 0, 0]).0, 0);
+    assert_eq!(f.ioctl(fd, SET_MODE, &[RWP_ASYNC, 0]).0, einval);
+    // Turning off what is not on is no change, with or without the feature.
+    assert_eq!(f.ioctl(fd, SET_MODE, &[0, RWP_ASYNC]).0, 0);
+    assert_eq!(f.ioctl(fd, SET_MODE, &[0, 0]).0, 0);
+    let fd = f.rw_protected(NONBLOCK, SIGBUS);
+    for words in [
+        [RWP_ASYNC, RWP_ASYNC],
+        [WP_ASYNC, 0],
+        [0, WP_ASYNC],
+        [RWP_ASYNC | 1, 0],
+        [FEATURE_RWP, 0],
+    ] {
+        assert_eq!(f.ioctl(fd, SET_MODE, &words).0, einval, "{words:?}");
+    }
+    assert_eq!(f.ret(IOCTL, &[fd, SET_MODE, 0]), errno(Errno::EFAULT));
+    assert_eq!(f.ioctl(fd, SET_MODE, &[RWP_ASYNC, 0]).0, 0);
+    assert!(f.fdinfo(fd).contains("API:\taa:80060080:"));
+    assert_eq!(f.fault(AREA, false), Next::Resume);
+    assert_eq!(
+        f.mem.read_u64(GuestAddr(AREA)).map(|w| w as u32),
+        Ok(0x7470_656b)
+    );
+    assert_eq!(f.ioctl(fd, SET_MODE, &[0, RWP_ASYNC]).0, 0);
+    assert!(f.fdinfo(fd).contains("API:\taa:80020080:"));
+    assert_eq!(
+        f.fault(AREA + PAGE, false),
+        Next::Exit(ExitStatus::Signaled(signal::SIGBUS))
+    );
+}
+
+/// Turning `UFFD_FEATURE_RWP_ASYNC` on ends every wait of the context, whose
+/// accesses then end their pages' protection.
+#[test]
+fn set_mode_wakes_the_waits_it_ends() {
+    let mut f = fixture();
+    let fd = f.rw_protected(NONBLOCK, 0);
+    let context = crate::userfaultfd::find(f.userfault(AREA).unwrap().context).unwrap();
+    crate::userfaultfd::tests::queue(&context, AREA, 8, 0);
+    crate::userfaultfd::tests::queue(&context, AREA + PAGE, 8, 0);
+    assert_eq!(f.ioctl(fd, SET_MODE, &[0, RWP_ASYNC]).0, 0);
+    assert_eq!(crate::userfaultfd::tests::counts(&context), (2, 2));
+    assert_eq!(f.ioctl(fd, SET_MODE, &[RWP_ASYNC, 0]).0, 0);
+    assert_eq!(crate::userfaultfd::tests::counts(&context), (0, 0));
+}
+
+/// With `UFFD_FEATURE_RWP_ASYNC` an access, an instruction's or the
+/// kernel's, ends the protection of its page and goes on, as
+/// `do_uffd_rwp` does before any wait: with no message, no SIGBUS, and for
+/// a context of user faults alone too.
+#[test]
+fn with_rwp_async_an_access_goes_on() {
+    for features in [RWP_ASYNC, RWP_ASYNC | SIGBUS] {
+        let mut f = fixture();
+        let fd = f.rw_protected(1 | NONBLOCK, features);
+        assert_eq!(f.fault(AREA + 9, true), Next::Resume);
+        assert_eq!(f.thread.cpu.rip, GuestAddr(0x1234));
+        f.mem.write(GuestAddr(AREA + 9), b"w").unwrap();
+        assert_eq!(f.ret(0, &[fd, ARG, 32]), errno(Errno::EAGAIN));
+        // `/proc/self/mem` and `write(2)` from another page.
+        let path = DATA + 0x4000;
+        f.mem.write(GuestAddr(path), b"/proc/self/mem\0").unwrap();
+        let memory = f.ret(2, &[path, 2, 0]);
+        assert_eq!(f.ret(17, &[memory, DATA + 0x4100, 4, AREA + PAGE]), 4);
+        assert_eq!(f.ret(1, &[1, AREA + 2 * PAGE, 4]), 4);
+        let entries = f.mem.view().pagemap(AREA, 4).unwrap();
+        let bits: Vec<u64> = entries.iter().map(|e| e >> 57 & 1).collect();
+        assert_eq!(bits, vec![0, 0, 0, 1], "{features:#x}");
+    }
 }

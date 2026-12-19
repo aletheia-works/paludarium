@@ -220,12 +220,9 @@ still follow 7.0 and are moving to master
     338964881982), refuses `PAGE_IS_ACCESSED` (`EINVAL`, until the same),
     gives `EINVAL` for an unknown ioctl (until bfc1d9724c78), and finds no
     pages once the address space is gone (until 4fb975471717). The
-    differential tests do not compare these; unit tests cover them.
-  - No page is `PAGE_IS_HUGE`, as there are no huge pages, nor
-    `PAGE_IS_ACCESSED`: Linux master gives it for the pages without
-    protection of a range registered for read-write protection
-    (`UFFDIO_REGISTER_MODE_RWP`), which `PAGEMAP_SCAN` does not follow here
-    yet.
+    differential tests compare these only on the newest tagged kernel (a
+    case marked `latest`); unit tests cover them.
+  - No page is `PAGE_IS_HUGE`, as there are no huge pages.
   - Protecting a guard or poison marker's page leaves it written. Linux
     sets the marker's uffd-wp bit.
   - A 2 MiB block has a page table while one of its pages has an entry or
@@ -2271,12 +2268,11 @@ still follow 7.0 and are moving to master
   by another process, or through another mapping of the file, does not find
   its waiters.
 - **userfaultfd, in part**: missing pages, write protection, read-write
-  protection and the minor faults of shmem are registered. Linux master's
-  `UFFD_FEATURE_RWP_ASYNC` and `UFFDIO_SET_MODE` are not here: `UFFDIO_API`
-  does not offer the feature (asking for it is `EINVAL`) or report the ioctl
-  (`EINVAL` too). Linux 7.0 does not have read-write protection at all, so it
-  is compared only on the newest tagged kernel (a case marked `latest`), and
-  unit tests cover it. Where Linux master differs from 7.0 elsewhere it is as
+  protection and the minor faults of shmem are registered. Linux 7.0 does
+  not have read-write protection at all, nor `UFFD_FEATURE_RWP_ASYNC`,
+  `UFFDIO_SET_MODE` or that ioctl's bit in what `UFFDIO_API` and
+  `/proc/<pid>/fdinfo` report, so these are compared only on the newest
+  tagged kernel (a case marked `latest`), and unit tests cover them. Where Linux master differs from 7.0 elsewhere it is as
   master, which the differential tests do not compare: a range may lie below
   `vm.mmap_min_addr`, a registration with fewer modes takes the others away
   and ends the waits there but is `EBUSY` without a write-protect mode the

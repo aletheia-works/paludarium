@@ -1464,7 +1464,8 @@ master の動作を確かめており、本物のカーネルとは比べてい�
   `UFFD_FEATURE_EXACT_ADDRESS`、`UFFD_FEATURE_MISSING_SHMEM`、
   `UFFD_FEATURE_MISSING_HUGETLBFS`、`UFFD_FEATURE_WP_HUGETLBFS_SHMEM`、
   `UFFD_FEATURE_WP_UNPOPULATED`、`UFFD_FEATURE_POISON`、`UFFD_FEATURE_WP_ASYNC`、
-  `UFFD_FEATURE_MOVE`、`UFFD_FEATURE_RWP`、それにイベントの `UFFD_FEATURE_EVENT_FORK`、
+  `UFFD_FEATURE_MOVE`、`UFFD_FEATURE_RWP`、`UFFD_FEATURE_RWP_ASYNC`（`UFFD_FEATURE_RWP` が
+  要ります。なければ `EINVAL`）、それにイベントの `UFFD_FEATURE_EVENT_FORK`、
   `UFFD_FEATURE_EVENT_REMAP`、`UFFD_FEATURE_EVENT_REMOVE`、
   `UFFD_FEATURE_EVENT_UNMAP` で（`HUGETLBFS` の
   ものは Linux と同じく示しますが、`UFFDIO_REGISTER` は hugetlb のマッピングを受け付けないので、
@@ -1550,7 +1551,17 @@ master の動作を確かめており、本物のカーネルとは比べてい�
   ないページは保護されず、`MADV_DONTNEED`、切り詰め、穴あけで保護は終わります。`mprotect` は
   保護を残し、`fork`、`mremap`、`UFFDIO_UNREGISTER`、ファイルを閉じることは書き込み保護と同じに
   扱います。`UFFDIO_MOVE` がそのような範囲に移したページは保護され、ほかの操作が埋めたページは
-  保護されません。
+  保護されません。`UFFD_FEATURE_RWP_ASYNC` では、保護されたページへのアクセスは待たず、
+  `do_uffd_rwp` と同じくそのページの保護を外して進みます。命令のアクセスもカーネルのアクセスも、
+  SIGBUS より先にそうなり、ユーザーのフォールトだけの `userfaultfd` でも同じです。そのため
+  `PAGEMAP_SCAN` の `PAGE_IS_ACCESSED`（後述）で、アクセスされたページがわかります。
+  `UFFDIO_SET_MODE`（Linux 7.0 にはなく、`UFFDIO_API` が示します）は、これをいつでも
+  オンやオフにします。アクセスはフォールトのときに `userfaultfd` の機能を読むからです。
+  `struct uffdio_set_mode` は全体を読み（`EFAULT`）、オンとオフの両方にする機能と、
+  `UFFD_FEATURE_RWP_ASYNC` 以外の機能は受け付けず（`EINVAL`）、オンにできるのは
+  `UFFD_FEATURE_RWP` を持つ `userfaultfd` だけで（`EINVAL`）、アドレス空間がまだ
+  なければなりません（`ESRCH`）。オンにするとすべての待ちが終わり、そのアクセスはやり直すときに
+  ページの保護を外します。`/proc/<pid>/fdinfo` は今の機能を示します。
   `UFFD_FEATURE_WP_ASYNC`（`/proc/<pid>/fdinfo` が示すとおり
   `UFFD_FEATURE_WP_UNPOPULATED` を伴います）では、書き込み保護されたページへの
   書き込みは、命令のものもシステムコールのものもフォールトせず、`do_wp_page` と
@@ -6039,7 +6050,7 @@ master の動作を確かめており、本物のカーネルとは比べてい�
   ページを種類で探します（Linux 7.0 との違いは制限事項を参照）。
   - 種類は `PAGE_IS_WPALLOWED`、`WRITTEN`、`FILE`、`PRESENT`、`SWAPPED`（ガード、
     ポイズン、uffd-wp のマーカー）、`PFNZERO`、`SOFT_DIRTY`、`GUARD` で、エントリーと
-    同じ状態から決まります。`HUGE` と `ACCESSED` もありますが、そのページはありません。
+    同じ状態から決まります。`HUGE` もありますが、そのページはありません。それに `ACCESSED` です。
     - `PAGE_IS_WPALLOWED`：VMA が `UFFD_FEATURE_WP_ASYNC` を持つ `userfaultfd` に
       書き込み保護で登録されていて、プライベートな匿名メモリでないか、
       `UFFD_FEATURE_WP_UNPOPULATED` を持ちます。
@@ -6047,6 +6058,10 @@ master の動作を確かめており、本物のカーネルとは比べてい�
       いないページです。空のページ（ページテーブルのないところも）と、uffd-wp の
       ない存在するページやマーカーです。ほかの VMA には書き込まれたページは
       ありません。
+    - `PAGE_IS_ACCESSED`：読み書きの保護に登録された VMA（`UFFDIO_REGISTER_MODE_RWP`）の
+      中の、どのアクセスからも保護されていない存在するページやマーカーです。
+      `UFFD_FEATURE_RWP_ASYNC` で、`UFFDIO_RWPROTECT` が保護したあとにアクセスされた
+      ページがこれです。空のページは違い、ほかの VMA にはそのページはありません。
   - ページは `category_mask`、`category_anyof_mask`、`category_inverted` で選ばれ、
     `return_mask` の種類で知らされます。同じ種類で接するページは 1 つの領域に
     まとまります。

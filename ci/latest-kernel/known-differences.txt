@@ -9,4 +9,3 @@
 # or to a guest pass. "guest:" marks what the guest, not the emulator, has to change.
 #
 # Keep the lines sorted. docs/design/quality.md describes the job.
-diff_processes linux::userfaultfd_calls UFFDIO_API lists another ioctl

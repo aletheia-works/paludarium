@@ -617,6 +617,14 @@ pub mod faults {
         /// Waits for a `userfaultfd` to serve the fault, and says whether
         /// the access may be tried again (`VM_FAULT_RETRY`).
         fn resolve(&self, space: &super::MemoryView, addr: u64, write: bool, gup: bool) -> bool;
+        /// Serves the fault without a wait, for an access through
+        /// `get_user_pages` that may not drop the space's lock, as Linux's
+        /// `do_uffd_rwp` ends a page's protection for any access when the
+        /// `userfaultfd` has `UFFD_FEATURE_RWP_ASYNC`; whether the access
+        /// may be tried again. None by default.
+        fn serve(&self, _space: &super::MemoryView, _addr: u64, _write: bool) -> bool {
+            false
+        }
         /// Grows the mapping of `space` above `addr` down to it, as Linux's
         /// `expand_stack` does for the calling thread; whether it did.
         fn grow(&self, space: &super::MemoryView, addr: u64) -> bool;
@@ -691,9 +699,10 @@ pub mod faults {
 
     /// Whether the kernel's access to the space `space` views that took
     /// `fault` may be tried again, as the calling host thread's resolver
-    /// says; an instruction's access, one through `get_user_pages` that may
-    /// not drop the lock ([`through_gup_locked`]) and a bus error are not
-    /// resolved here.
+    /// says; an instruction's access and a bus error are not resolved here,
+    /// and one through `get_user_pages` that may not drop the lock
+    /// ([`through_gup_locked`]) only where it waits for nothing
+    /// ([`Resolver::serve`]).
     /// `scope` is the access's, which keeps the record of its retries
     /// ([`retry_scope`]) from the first fault it resolves.
     pub(crate) fn resolve(
@@ -765,8 +774,13 @@ pub mod faults {
         scope: &mut Option<RetryScope>,
     ) -> bool {
         let gup = GUP.with(Cell::get);
-        if !KERNEL.with(Cell::get) || gup == Gup::Locked || fault.bus || fault.fetch {
+        if !KERNEL.with(Cell::get) || fault.bus || fault.fetch {
             return false;
+        }
+        if gup == Gup::Locked {
+            return RESOLVER
+                .with(|r| r.borrow().clone())
+                .is_some_and(|resolver| resolver.serve(&space(), fault.addr.0, fault.write));
         }
         scope.get_or_insert_with(retry_scope);
         // Taken out first, so that what it does may itself access memory.
@@ -847,6 +861,16 @@ pub mod faults {
     pub(crate) fn grow(space: &super::MemoryView, addr: u64) -> bool {
         let resolver = RESOLVER.with(|r| r.borrow().clone());
         KERNEL.with(Cell::get) && resolver.is_some_and(|resolver| resolver.grow(space, addr))
+    }
+
+    /// Serves the fault of a forced access (`ptrace`'s, `/proc/<pid>/mem`'s)
+    /// at `addr`, a `write` or not, where nothing need be waited for, as the
+    /// calling host thread's resolver can ([`Resolver::serve`]); whether
+    /// the access may be tried again.
+    pub(crate) fn serve(space: &super::MemoryView, addr: u64, write: bool) -> bool {
+        let resolver = RESOLVER.with(|r| r.borrow().clone());
+        KERNEL.with(Cell::get)
+            && resolver.is_some_and(|resolver| resolver.serve(space, addr, write))
     }
 
     /// Adds a fault to the bound sink's count `forced` or not; `false`
@@ -1173,9 +1197,11 @@ pub mod scan {
     pub const SOFT_DIRTY: u64 = 1 << 7;
     /// A guard region's page.
     pub const GUARD: u64 = 1 << 8;
-    /// The page was accessed in a VMA registered for read-write protection
-    /// (`UFFDIO_REGISTER_MODE_RWP`), which there are none of, so no page has
-    /// it.
+    /// The page is not protected from any access (`UFFDIO_RWPROTECT`), so
+    /// was accessed since its protection, if it had one: a present page or
+    /// a marker in a VMA registered for read-write protection
+    /// (`UFFDIO_REGISTER_MODE_RWP`, not in Linux 7.0), as Linux master's
+    /// `pagemap_page_category` gives it.
     pub const ACCESSED: u64 = 1 << 9;
     /// Every category a request may name (Linux's `PM_SCAN_CATEGORIES`).
     pub const ALL: u64 = (1 << 10) - 1;
@@ -4601,10 +4627,12 @@ impl AddressSpaceData {
     /// `pagemap_page_category` gives them, its VMA's aside: in a VMA
     /// registered for write protection (`wp`) an empty entry is written, and
     /// so are a present page and a marker unless write-protected (only there
-    /// since Linux's 338964881982; in any VMA before); a present page
-    /// is a file's as [`Self::pagemap`] says, and a guard marker is a
+    /// since Linux's 338964881982; in any VMA before); in one registered for
+    /// read-write protection (`rwp`), a present page and a marker are
+    /// accessed unless protected, and an empty entry is neither; a present
+    /// page is a file's as [`Self::pagemap`] says, and a guard marker is a
     /// guard's.
-    fn scan_category(&self, directory: &Directory, page: u64, wp: bool) -> u64 {
+    fn scan_category(&self, directory: &Directory, page: u64, wp: bool, rwp: bool) -> u64 {
         let written = if wp { scan::WRITTEN } else { 0 };
         let (entry, zero) = self.pagemap_entry(directory, page);
         let mut categories = 0;
@@ -4613,6 +4641,9 @@ impl AddressSpaceData {
         }
         if entry & pagemap::UFFD_WP == 0 {
             categories |= written;
+            if rwp {
+                categories |= scan::ACCESSED;
+            }
         }
         if entry & pagemap::SOFT_DIRTY != 0 {
             categories |= scan::SOFT_DIRTY;
@@ -4678,6 +4709,7 @@ impl AddressSpaceData {
             let (from, to) = (m.start.0.max(start), m.end().min(scan.end));
             let modes = m.userfault.map_or(0, |u| u.modes);
             let wp = modes & Userfault::WP != 0;
+            let rwp = modes & Userfault::RWP != 0;
             // `userfaultfd_wp_async` and `userfaultfd_wp_use_markers`.
             let allowed = self.wp_async(from)
                 && (!self.anonymous_at(from) || modes & Userfault::WP_UNPOPULATED != 0);
@@ -4732,7 +4764,7 @@ impl AddressSpaceData {
                         page = next_page;
                         continue;
                     }
-                    let categories = vma | self.scan_category(&directory, page, wp);
+                    let categories = vma | self.scan_category(&directory, page, wp, rwp);
                     if scan.matches(categories) {
                         let mut next = next_page;
                         let result = output.output(scan, categories, page, &mut next);
@@ -8143,6 +8175,22 @@ impl AddressSpaceData {
             .pages[slot] = Some(entry);
     }
 
+    /// Ends the read-write protection of the page at `addr`, as Linux's
+    /// `do_uffd_rwp` restores its entry for an access when the
+    /// `userfaultfd` has `UFFD_FEATURE_RWP_ASYNC`. No instruction decoded
+    /// from the page needs to be dropped, as it may run again.
+    pub fn userfault_rwp_end(&mut self, addr: GuestAddr) {
+        let page = addr.page_align_down().0;
+        // No [`ThreadTlb`] keeps the entry as it was.
+        self.code.bump_epoch();
+        self.for_populated_at(page, page + PAGE_SIZE, |_, entry| {
+            if let Some(p) = entry {
+                p.marks.remove(Marks::RWP);
+            }
+        });
+        self.take_rwp_frees(page, page + PAGE_SIZE);
+    }
+
     /// Sets or clears the write protection of the pages of `[start, end)`,
     /// or clears their read-write protection, as Linux's `uffd_wp_range`
     /// changes the entries: those that have one and, with `markers`, those that have none, which get a uffd-wp
@@ -10430,9 +10478,10 @@ impl MemoryView {
     }
     /// Runs `f`, a forced access to the page at `page` by its byte at `at`, a
     /// write with `write`, once the page is mapped, as `__access_remote_vm`
-    /// expands a stack for it; whether it succeeded, not so for a page
-    /// `get_user_pages` refuses or one not mapped. `None` once the space is
-    /// gone.
+    /// expands a stack for it, and again once a fault that waits for
+    /// nothing is served ([`faults::serve`]), as `faultin_page` retries;
+    /// whether it succeeded, not so for a page `get_user_pages` refuses or
+    /// one not mapped. `None` once the space is gone.
     fn forced(
         &self,
         page: u64,
@@ -10445,6 +10494,7 @@ impl MemoryView {
                 Some(!data.remote_refused(page, write) && f(data))
             })?;
             match done {
+                Some(false) if faults::serve(self, at.0, write) => {}
                 Some(done) => return Some(done),
                 None if faults::grow(self, at.0) => {}
                 None => return Some(false),
@@ -10703,6 +10753,11 @@ impl MemoryView {
     pub fn userfault_rw_protect(&self, start: u64, end: u64, protect: bool) -> Result<(), Errno> {
         self.with_data_mut(|data| data.userfault_rw_protect(start, end, protect))
             .unwrap_or(Err(Errno(3))) // ESRCH
+    }
+    /// See [`AddressSpaceData::userfault_rwp_end`], if the space still
+    /// lives.
+    pub fn userfault_rwp_end(&self, addr: GuestAddr) {
+        self.with_data_mut(|data| data.userfault_rwp_end(addr));
     }
     /// See [`AddressSpaceData::userfault_target`]: the modes the mapping
     /// was registered with; `ESRCH` once the space is gone.

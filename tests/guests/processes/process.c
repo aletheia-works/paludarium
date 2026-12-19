@@ -26341,12 +26341,28 @@ static int symlink_magic_links_case(void) {
     int un = rml_e(unlink("l/self/cwd/n"));
     printf("lstat=%d mkdir=%d,%d rename=%d,%d rmdir=%d creat=%d,%d unlink=%d\n", ls, m, md, rn, re, rd, ce, cn,
            un);
+    /* A trailing slash after the file the jump reaches, a target that is
+       missing, and links that lead to each other. */
+    char slash_l[96], slash_s[96];
+    snprintf(slash_l, sizeof slash_l, "%s/", abs_l);
+    snprintf(slash_s, sizeof slash_s, "%s/", abs_s);
+    const char *slashed[] = {slash_l, "cd/f/", slash_s, "s/"};
+    for (unsigned i = 0; i < sizeof slashed / sizeof slashed[0]; i++) {
+        int st = rml_e(stat(slashed[i], &got));
+        printf("slash %u stat=%d\n", i, st);
+    }
+    if (symlink("/proc/self/cwd/missing", "g") || symlink("/proc/self/cwd/b", "a") ||
+        symlink("/proc/self/cwd/a", "b"))
+        return 6;
+    int dg = rml_e(stat("g", &got));
+    int lp = rml_e(stat("a", &got));
+    printf("dangling=%d loop=%d\n", dg, lp);
     char cwd[256];
     int cc = rml_e(chdir("cd"));
     int sc = getcwd(cwd, sizeof cwd) && !strcmp(cwd, base);
     printf("chdir=%d,%d\n", cc, sc);
     close(f);
-    const char *names[] = {"f", "l", "r", "s", "cd", "t"};
+    const char *names[] = {"f", "l", "r", "s", "cd", "t", "g", "a", "b"};
     for (unsigned i = 0; i < sizeof names / sizeof names[0]; i++) unlinkat(dir, names[i], 0);
     close(dir);
     if (chdir("/")) return 5;

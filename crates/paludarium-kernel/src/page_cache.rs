@@ -1813,8 +1813,8 @@ impl FileHandle for CoherentFile {
     fn readiness(&self) -> Result<(u32, u64, u64), Errno> {
         self.inner.readiness()
     }
-    fn woken_at(&self) -> Option<(u64, u64)> {
-        self.inner.woken_at()
+    fn watch_wakes(&self, waiter: &Arc<paludarium_host::FirstWakes>) -> bool {
+        self.inner.watch_wakes(waiter)
     }
     /// The file opened again, in step with the same page cache, which
     /// `O_TRUNC` empties as an open by path does.

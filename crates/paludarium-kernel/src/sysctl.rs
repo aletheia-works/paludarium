@@ -534,15 +534,14 @@ impl UtsFile {
             self.seen.load(Ordering::SeqCst)
         }
     }
-    /// When what it shows last changed ([`crate::events::wake_stamp`]):
-    /// never, but for the two whose table entry has a `poll`.
-    fn woken_at(&self) -> u64 {
-        if self.file.writable() {
-            self.machine.uts_woken_at[usize::from(self.file == Uts::Domainname)]
-                .load(Ordering::SeqCst)
-        } else {
-            0
+    /// Has `waiter` hear of what it shows changing: only the two whose
+    /// table entry has a `poll` change.
+    fn watch_wakes(&self, waiter: &Arc<paludarium_host::FirstWakes>) -> bool {
+        if !self.file.writable() {
+            return false;
         }
+        self.machine.uts_watchers[usize::from(self.file == Uts::Domainname)].add(waiter);
+        true
     }
 }
 
@@ -877,8 +876,8 @@ pub(crate) struct Machine {
     /// How often `kernel.hostname` and `kernel.domainname` changed, in any
     /// UTS namespace (`hostname_poll`, `domainname_poll`).
     uts_events: [AtomicU64; 2],
-    /// When each last changed ([`crate::events::wake_stamp`]).
-    uts_woken_at: [AtomicU64; 2],
+    /// Who hears of each one's first change ([`FileHandle::watch_wakes`]).
+    uts_watchers: [paludarium_host::WakeWatchers; 2],
 }
 
 impl Default for Machine {
@@ -912,7 +911,7 @@ impl Default for Machine {
             max_map_count: Arc::new(AtomicI32::new(paludarium_mmu::DEFAULT_MAX_MAP_COUNT)),
             boot_id: std::sync::OnceLock::new(),
             uts_events: Default::default(),
-            uts_woken_at: Default::default(),
+            uts_watchers: Default::default(),
         }
     }
 }
@@ -956,7 +955,7 @@ impl Machine {
     /// changed: who waits for its file hears of it (`uts_proc_notify`).
     pub(crate) fn uts_changed(&self, domain: bool, hub: &ReadinessHub) {
         self.uts_events[usize::from(domain)].fetch_add(1, Ordering::SeqCst);
-        self.uts_woken_at[usize::from(domain)].store(crate::events::wake_stamp(), Ordering::SeqCst);
+        self.uts_watchers[usize::from(domain)].woke(true, true);
         hub.changed();
     }
     /// Whether new leases may be taken (`leases_enable`).
@@ -3152,14 +3151,13 @@ impl FileHandle for SettingFile {
         };
         Ok((mask, changes + 1, changes + 1))
     }
-    /// When the host or domain name last changed, which wakes both ways
-    /// (`proc_sys_poll_notify`); none for another file, which never wakes.
-    fn woken_at(&self) -> Option<(u64, u64)> {
-        let Value::Uts(uts) = &self.value else {
-            return None;
-        };
-        let at = uts.woken_at();
-        Some((at, at))
+    /// A change of the host or domain name wakes both ways
+    /// (`proc_sys_poll_notify`); another file never wakes.
+    fn watch_wakes(&self, waiter: &Arc<paludarium_host::FirstWakes>) -> bool {
+        match &self.value {
+            Value::Uts(uts) => uts.watch_wakes(waiter),
+            _ => false,
+        }
     }
     /// The value and a newline, as much as fits, from the start; nothing
     /// from anywhere else (`__do_proc_dointvec`). A string is read from

@@ -3,7 +3,7 @@
 use crate::events::{IN, OUT, ReadinessHub, poll_file};
 use crate::syscalls::{Context, Outcome};
 use crate::syscalls::{INPUT_KEYS, OUTPUT_KEYS};
-use paludarium_host::{FileHandle, FileStat};
+use paludarium_host::{FileHandle, FileStat, FirstWakes};
 use paludarium_types::{Errno, GuestAddr};
 use std::collections::{BTreeMap, HashSet};
 use std::sync::{Arc, Mutex, PoisonError, Weak};
@@ -25,17 +25,29 @@ struct Interest {
     /// `epoll_wait` polls in order, by the clock of wake-ups
     /// ([`crate::events::wake_stamp`]); none while it is off the list. It
     /// goes at the end when `epoll_ctl` finds the file ready, when the file
-    /// wakes (at when it woke, [`FileHandle::woken_at`]), and again after a
+    /// wakes (at its first wake-up since it was polled, [`Self::wakes`]),
+    /// and again after a
     /// level-triggered report, and keeps its place while it is there.
     listed: Option<u64>,
     /// The file's generations when this interest last looked, so that a
     /// change since stands for the wakeup that would have listed it.
     seen: (u64, u64),
+    /// When the file first woke since this interest last looked, for a file
+    /// that tells it ([`FileHandle::watch_wakes`]).
+    wakes: Option<Arc<FirstWakes>>,
 }
 impl Interest {
     /// What it would report as its file is, without polling that.
     fn ready(&self) -> Option<(u32, u64, u64)> {
         self.reported(self.file.upgrade()?.readiness().ok()?)
+    }
+    /// It looked at its file, which was at `generations`: what woke it
+    /// before is heard.
+    fn looked(&mut self, generations: (u64, u64)) {
+        self.seen = generations;
+        if let Some(wakes) = &self.wakes {
+            wakes.take();
+        }
     }
     /// Its file, polled, is at `generations`: a changed `/proc/sys` name
     /// or list of mounts wakes it anew, so what it reported before is no
@@ -70,7 +82,8 @@ impl State {
     /// Linux's `ep_poll_callback` would have as the file woke: an interest
     /// in a file with keyed wake-ups once it woke for what it waits for, one
     /// in another file once it changed at all, or is ready, as any change
-    /// wakes it. A file that keeps when it woke goes where that puts it,
+    /// wakes it. A file that tells of its first wake-up since the interest
+    /// last looked ([`FileHandle::watch_wakes`]) goes where that puts it,
     /// another at the end, in descriptor order. A one-shot that fired is
     /// not woken. Gives those that went on the list ready but not woken,
     /// and the order of the list.
@@ -95,7 +108,8 @@ impl State {
             if woken {
                 // The earlier of the ways it woke that it heard.
                 let keyed = file.keyed_wakeups() && i.events & (INPUT_KEYS | OUTPUT_KEYS) != 0;
-                let at = file.woken_at().and_then(|(input, output)| {
+                let at = i.wakes.as_ref().and_then(|wakes| {
+                    let (input, output) = wakes.get();
                     let heard = |moved: bool, keys: u32| moved && (!keyed || i.events & keys != 0);
                     [
                         heard(now.0 != i.seen.0, INPUT_KEYS).then_some(input),
@@ -103,6 +117,7 @@ impl State {
                     ]
                     .into_iter()
                     .flatten()
+                    .filter(|&at| at != 0)
                     .min()
                 });
                 i.listed = Some(at.unwrap_or_else(crate::events::wake_stamp));
@@ -244,6 +259,8 @@ impl EpollInstance {
                     crate::sockets::polled_full(&file);
                 }
                 let ready = mask & (events | 0x18) & !(ET | ONESHOT) != 0;
+                let first = Arc::new(FirstWakes::default());
+                let wakes = file.watch_wakes(&first).then_some(first);
                 let listed = kept.or_else(|| ready.then(crate::events::wake_stamp));
                 state.interests.insert(
                     key,
@@ -257,6 +274,7 @@ impl EpollInstance {
                         enabled: true,
                         listed,
                         seen: (input, output),
+                        wakes,
                     },
                 );
             }
@@ -280,7 +298,7 @@ impl EpollInstance {
                 && let Ok(polled) = poll_file(&*file)
             {
                 i.hear(&*file, (polled.1, polled.2));
-                i.seen = (polled.1, polled.2);
+                i.looked((polled.1, polled.2));
                 if i.reported(polled).is_some() {
                     ready = true;
                     break;
@@ -326,7 +344,7 @@ impl EpollInstance {
             };
             let (mask, input, output) = ready;
             i.hear(&*file, (input, output));
-            i.seen = (input, output);
+            i.looked((input, output));
             if !unwoken.contains(&key) && i.events & OUT != 0 && mask & OUT == 0 {
                 crate::sockets::polled_full(&file);
             }
@@ -772,6 +790,27 @@ mod events_tests {
         g.write(&1u64.to_le_bytes()).unwrap();
         f.write(&1u64.to_le_bytes()).unwrap();
         assert_eq!(e.collect(2), vec![(IN, 4), (IN, 3)]);
+    }
+    /// A file goes on the ready list at its first wake-up, and keeps that
+    /// place when it wakes again before it is polled.
+    #[test]
+    fn epoll_lists_a_file_at_its_first_wakeup_since_it_was_polled() {
+        let (e, f) = setup();
+        let (_, g) = setup();
+        e.control(1, 3, Arc::clone(&f), IN, 3).unwrap();
+        e.control(1, 4, Arc::clone(&g), IN, 4).unwrap();
+        g.write(&1u64.to_le_bytes()).unwrap();
+        f.write(&1u64.to_le_bytes()).unwrap();
+        g.write(&1u64.to_le_bytes()).unwrap();
+        assert_eq!(e.collect(2), vec![(IN, 4), (IN, 3)]);
+        // Polled, then woken again: in the order of the new wake-ups.
+        f.read(&mut [0; 8]).unwrap();
+        g.read(&mut [0; 8]).unwrap();
+        assert!(e.collect(2).is_empty());
+        f.write(&1u64.to_le_bytes()).unwrap();
+        g.write(&1u64.to_le_bytes()).unwrap();
+        f.write(&1u64.to_le_bytes()).unwrap();
+        assert_eq!(e.collect(2), vec![(IN, 3), (IN, 4)]);
     }
     /// A level-triggered report goes to the end of the ready list, after
     /// the files it did not get to, and before a file that woke since.

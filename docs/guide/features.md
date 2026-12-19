@@ -1135,13 +1135,15 @@ kernel.
   parts before the one the fault is in and gives their bytes, or `EFAULT`
   for none (a peer that closed or shut its reading down is `EPIPE` before
   any copy); with `MSG_OOB`, a fault on the last byte alone, copied once
-  the data has gone, gives the data's bytes; a datagram or packet message that
+  the data has gone and the byte has room in the send buffer, gives the
+  data's bytes; a datagram or packet message that
   faults is `EFAULT` and does not go. Each part,
   and an out-of-band byte, takes of the sender's send buffer what x86-64
   Linux 7.0 counts as its `truesize` (a head of up to 3776 bytes, the rest
   in whole pages) until it is read whole, as a datagram does: parts go
   while the buffer has room, so a nonblocking send may send only some of
-  them, and a full sender waits, is writable to `poll` and gives
+  them, and a full sender waits, for an out-of-band byte after its data
+  too (a wait that ends gives the data's bytes), is writable to `poll` and gives
   `SIOCOUTQ` as a datagram socket does. The peer's unread bytes bound
   nothing.
 
@@ -7040,7 +7042,8 @@ kernel.
     bound. Owners show as the opener's user namespace has them.
   - `sockstat` (`sockstat_seq_show`) and `sockstat6` (`sockstat6_seq_show`),
     as Linux master prints them: the namespace's sockets of every family, each
-    counted in the namespace it was made in (`sock_inuse_get`); its TCP and
+    counted in the namespace it was made in (`sock_inuse_get`), a closed
+    AF_UNIX one while a socket still holds it as its peer; its TCP and
     UDP sockets in their tables (`sock_prot_inuse_get`), a TCP one while it
     listens or connects until it closes or is held in `TIME_WAIT`, a UDP one
     while it has a port; and its connections held in `TIME_WAIT` (`tw`), of
@@ -7051,8 +7054,10 @@ kernel.
     UNIX-STREAM, NETLINK and MCTP) with their methods, and how many of the
     namespace's sockets of each are in use (`sock_prot_inuse_get`): of TCP
     and UDP those in their tables, as `sockstat` counts them; of AF_UNIX
-    every one (but a closed end of a pair, see the limitations), a stream
-    one under UNIX-STREAM and the others under UNIX; of netlink every one a
+    every one, and a closed one while a socket still holds it as its peer
+    (the end of a connection or pair whose other end is open, a datagram
+    socket one is connected to), a stream one under UNIX-STREAM and the
+    others under UNIX; of netlink every one a
     process made; of MCTP none, as Linux does not count them. What it
     leaves out is in the [limitations](./limitations).
   - `snmp` and `snmp6` (`snmp_seq_show`, `snmp6_seq_show`), as Linux master

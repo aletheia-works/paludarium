@@ -104,6 +104,83 @@ impl Request {
     }
 }
 
+thread_local! {
+    /// What the descriptors the requests of the datagram being sent name
+    /// as BPF maps are, as the sender sees them ([`resolve_maps`]).
+    static MAPS: core::cell::RefCell<Vec<(u32, Errno)>> =
+        const { core::cell::RefCell::new(Vec::new()) };
+}
+/// What [`resolve_maps`] found, until it is dropped.
+pub(super) struct Maps;
+impl Drop for Maps {
+    fn drop(&mut self) {
+        MAPS.with(|m| m.borrow_mut().clear());
+    }
+}
+/// Finds, as the caller of `c` sees them, what each descriptor that a
+/// request of `bytes` names in `INET_DIAG_REQ_SK_BPF_STORAGES` is, for the
+/// kernel to take as it reaches it: `EBADF` for none, and `EINVAL` for
+/// any other, as no map here is a socket's storage
+/// (`BPF_MAP_TYPE_SK_STORAGE`).
+pub(super) fn resolve_maps(c: &crate::syscalls::Context<'_>, mut bytes: &[u8]) -> Maps {
+    let mut found = Vec::new();
+    while bytes.len() >= 16 {
+        let header = Header::read(bytes);
+        let len = header.len as usize;
+        if len < 16 || bytes.len() < len {
+            break;
+        }
+        let length = match header.kind {
+            TCPDIAG_GETSOCK => OLD_REQUEST,
+            SOCK_DIAG_BY_FAMILY => REQUEST,
+            _ => 0,
+        };
+        let attached = bytes[16..len].get(align(length)..).filter(|_| length > 0);
+        for (kind, value) in attributes(attached.unwrap_or_default()) {
+            if kind != INET_DIAG_REQ_SK_BPF_STORAGES {
+                continue;
+            }
+            for (kind, fd) in attributes(value) {
+                if let (SK_DIAG_BPF_STORAGE_REQ_MAP_FD, Ok(fd)) = (kind, <[u8; 4]>::try_from(fd)) {
+                    let fd = u32::from_le_bytes(fd);
+                    found.push((fd, crate::bpf::not_an_object(c, fd)));
+                }
+            }
+        }
+        bytes = &bytes[align(len).min(bytes.len())..];
+    }
+    MAPS.with(|m| *m.borrow_mut() = found);
+    Maps
+}
+/// `bpf_sk_storage_diag_alloc`, for the maps a dump asks to be shown of
+/// each socket (`INET_DIAG_REQ_SK_BPF_STORAGES`): `CAP_BPF` to ask at all,
+/// each entry a descriptor, and `CAP_PERFMON` to ask for all maps by
+/// naming none. No map here is one, so naming any is an error: that of
+/// the first, as [`resolve_maps`] found it, or `EINVAL` where it found
+/// none (a send without a calling thread).
+fn storage_maps(storages: &[u8], sender: Sender) -> Result<(), Errno> {
+    if !sender.bpf {
+        return Err(EPERM);
+    }
+    let mut named = attributes(storages)
+        .into_iter()
+        .filter(|&(kind, _)| kind == SK_DIAG_BPF_STORAGE_REQ_MAP_FD)
+        .map(|(_, fd)| <[u8; 4]>::try_from(fd).map(u32::from_le_bytes))
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|_| EINVAL)?;
+    if named.is_empty() {
+        return if sender.perfmon { Ok(()) } else { Err(EPERM) };
+    }
+    let fd = named.swap_remove(0);
+    let found = MAPS.with(|m| {
+        m.borrow()
+            .iter()
+            .find(|&&(at, _)| at == fd)
+            .map(|&(_, e)| e)
+    });
+    Err(found.unwrap_or(EINVAL))
+}
+
 impl NetlinkSocket {
     /// An AF_INET or AF_INET6 request, or a `TCPDIAG_GETSOCK` one, as
     /// `inet_diag_handler_cmd` and `inet_diag_rcv_msg_compat` take it: too
@@ -160,16 +237,7 @@ impl NetlinkSocket {
             audit(code, sender.admin)?;
         }
         if let Some(storages) = found[usize::from(INET_DIAG_REQ_SK_BPF_STORAGES)] {
-            // `bpf_sk_storage_diag_alloc`: no descriptor here is a BPF map.
-            if !sender.bpf {
-                return Err(EPERM);
-            }
-            let maps = attributes(storages)
-                .into_iter()
-                .any(|(kind, _)| kind == SK_DIAG_BPF_STORAGE_REQ_MAP_FD);
-            if maps {
-                return Err(EINVAL);
-            }
+            storage_maps(storages, sender)?;
         }
         if old {
             request.family = AF_UNSPEC;
@@ -873,6 +941,59 @@ mod tests {
         assert!(!prefix_matches(&[10, 1, 2, 3], &[10, 1, 255, 0], 17));
         assert!(prefix_matches(&[0b1010_0000], &[0b1011_1111], 3));
         assert!(!prefix_matches(&[0b1010_0000], &[0b1011_1111], 4));
+    }
+
+    #[test]
+    fn storage_maps_refuse_as_bpf_sk_storage_diag_alloc() {
+        let sender = |bpf, perfmon| Sender {
+            pid: 1,
+            admin: true,
+            current_admin: true,
+            bpf,
+            perfmon,
+            uid: 0,
+            credentials: Default::default(),
+        };
+        let fds = |fds: &[&[u8]]| {
+            let mut out = Vec::new();
+            for fd in fds {
+                attribute(&mut out, SK_DIAG_BPF_STORAGE_REQ_MAP_FD, fd);
+            }
+            out
+        };
+        let (closed, socket) = (7u32.to_le_bytes(), 3u32.to_le_bytes());
+        MAPS.with(|m| *m.borrow_mut() = vec![(7, Errno::EBADF), (3, EINVAL)]);
+        let _maps = Maps;
+        assert_eq!(
+            storage_maps(&fds(&[&socket]), sender(false, true)),
+            Err(EPERM)
+        );
+        // Naming none asks for all maps, which needs `CAP_PERFMON` too.
+        assert_eq!(storage_maps(&[], sender(true, false)), Err(EPERM));
+        assert_eq!(storage_maps(&[], sender(true, true)), Ok(()));
+        // Each entry is a descriptor's 4 bytes, before any is looked at.
+        assert_eq!(
+            storage_maps(&fds(&[&closed, &[0; 2]]), sender(true, true)),
+            Err(EINVAL)
+        );
+        // The first descriptor's error: none open, or no such map.
+        assert_eq!(
+            storage_maps(&fds(&[&closed]), sender(true, true)),
+            Err(Errno::EBADF)
+        );
+        assert_eq!(
+            storage_maps(&fds(&[&closed, &socket]), sender(true, true)),
+            Err(Errno::EBADF)
+        );
+        assert_eq!(
+            storage_maps(&fds(&[&socket, &closed]), sender(true, true)),
+            Err(EINVAL)
+        );
+        // Not resolved, as a send without a calling thread.
+        assert_eq!(
+            storage_maps(&fds(&[&9u32.to_le_bytes()]), sender(true, true)),
+            Err(EINVAL)
+        );
     }
 
     #[test]

@@ -44755,6 +44755,28 @@ int main(int argc, char **argv) {
                 len = inet_request(request, AF_INET, 17, 0, all, 0, 0, NULL, NULL);
                 len += inet_attribute(request + len, 2, storages, 0);
                 inet_ask(d, "bpf none", 20, dump, request, len);
+                /* A descriptor that is not open, before or after one that
+                   is no map, and an entry that is no descriptor. */
+                unsigned char two[16];
+                unsigned closed = 1000;
+                n = inet_attribute(two, 1, &closed, 4);
+                len = inet_request(request, AF_INET, 17, 0, all, 0, 0, NULL, NULL);
+                len += inet_attribute(request + len, 2, two, n);
+                inet_ask(d, "bpf closed", 20, dump, request, len);
+                n += inet_attribute(two + n, 1, &map, 4);
+                len = inet_request(request, AF_INET, 17, 0, all, 0, 0, NULL, NULL);
+                len += inet_attribute(request + len, 2, two, n);
+                inet_ask(d, "bpf closed first", 20, dump, request, len);
+                n = inet_attribute(two, 1, &map, 4);
+                n += inet_attribute(two + n, 1, &closed, 4);
+                len = inet_request(request, AF_INET, 17, 0, all, 0, 0, NULL, NULL);
+                len += inet_attribute(request + len, 2, two, n);
+                inet_ask(d, "bpf closed second", 20, dump, request, len);
+                n = inet_attribute(two, 1, &closed, 4);
+                n += inet_attribute(two + n, 1, &closed, 2);
+                len = inet_request(request, AF_INET, 17, 0, all, 0, 0, NULL, NULL);
+                len += inet_attribute(request + len, 2, two, n);
+                inet_ask(d, "bpf short", 20, dump, request, len);
             }
             /* A second dump while one runs is EBUSY. */
             len = inet_request(request, AF_INET, 6, 0, all, 0, 0, NULL, NULL);
@@ -52489,6 +52511,64 @@ int main(int argc, char **argv) {
         OOB_READ("late-rest", 0, 8);
         close(sv[0]);
         close(sv[1]);
+        /* Once a blocking send's data has gone, its out-of-band byte waits
+           for room in the full send buffer, as queue_oob allocates it: a
+           reader that drains the stream lets it go, SO_SNDTIMEO ends the
+           wait with the data's count, and so does a byte that faults once
+           the reader made room. */
+        puts("full buffer");
+        socketpair(AF_UNIX, SOCK_STREAM, 0, sv);
+        int fill = 0;
+        while (send(sv[0], "f", 1, MSG_DONTWAIT) == 1) fill++;
+        close(sv[0]);
+        close(sv[1]);
+        char *pages = mmap(NULL, 8192, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        mprotect(pages + 4096, 4096, PROT_NONE);
+        pages[4095] = 'a';
+        static const char *const full_names[] = {"drained", "timeout", "fault"};
+        for (int scene = 0; scene < 3; scene++) {
+            socketpair(AF_UNIX, SOCK_STREAM, 0, sv);
+            for (int i = 0; i + 1 < fill; i++) send(sv[0], "f", 1, MSG_DONTWAIT);
+            /* Every wait has a limit: the timeout scene's is its point,
+               the others' only keeps a reader that never drains from
+               hanging the send. */
+            struct timeval timeout = scene == 1 ? (struct timeval){0, 300000} : (struct timeval){2, 0};
+            setsockopt(sv[0], SOL_SOCKET, SO_SNDTIMEO, &timeout, sizeof timeout);
+            fflush(stdout);
+            pid_t reader = -1;
+            if (scene != 1) {
+                reader = fork();
+                if (reader == 0) {
+                    /* The data alone: the prefill and the send's, for at
+                       most 2 seconds, so that data that never comes ends
+                       the scene (exit 1) and does not hang it. */
+                    static char sink[65536];
+                    struct timeval limit = {2, 0};
+                    setsockopt(sv[1], SOL_SOCKET, SO_RCVTIMEO, &limit, sizeof limit);
+                    usleep(50000);
+                    for (int got = 0, r; got < fill; got += r) {
+                        r = (int)recv(sv[1], sink, (size_t)(fill - got), 0);
+                        if (r <= 0) _exit(1);
+                    }
+                    _exit(0);
+                }
+            }
+            struct timespec t0, t1;
+            clock_gettime(CLOCK_MONOTONIC, &t0);
+            errno = 0;
+            n = send(sv[0], scene == 2 ? pages + 4095 : "ab", 2, MSG_OOB);
+            int e = n < 0 ? errno : 0;
+            clock_gettime(CLOCK_MONOTONIC, &t1);
+            long ms = (t1.tv_sec - t0.tv_sec) * 1000 + (t1.tv_nsec - t0.tv_nsec) / 1000000;
+            int read_status = 0;
+            if (reader > 0) waitpid(reader, &read_status, 0);
+            printf("  %s: send=%ld errno=%d waited=%d reader=%d\n", full_names[scene], n, e, ms >= 40,
+                   reader > 0 && WIFEXITED(read_status) ? WEXITSTATUS(read_status) : -1);
+            OOB_READ("oob", MSG_OOB | MSG_DONTWAIT, 8);
+            close(sv[0]);
+            close(sv[1]);
+        }
+        munmap(pages, 8192);
 #undef OOB_FRESH
 #undef OOB_READ
 #undef OOB_MARK
@@ -56708,12 +56788,13 @@ int main(int argc, char **argv) {
             bound |= bind(listener, (void *)&any4, sizeof any4) | listen(listener, 4);
             printf("made: pairs=%d netlink=%d tcp6=%d bound=%d\n", pairs, netlink >= 0, unbound6 >= 0, bound);
             protocols_show("made");
-            /* Both ends: an AF_UNIX socket stays in use on Linux until the
-               other end of its pair lets go of it too. The seqpacket pair
-               stays open, so that UNIX counts some. */
+            /* One end, then the other: an AF_UNIX socket stays in use on
+               Linux until the other end of its pair lets go of it too. The
+               seqpacket pair stays open, so that UNIX counts some. */
             close(streams[0]);
-            close(streams[1]);
             close(datagrams[0]);
+            protocols_show("half");
+            close(streams[1]);
             close(datagrams[1]);
             close(netlink);
             close(udp6);
@@ -56997,6 +57078,12 @@ int main(int argc, char **argv) {
             close(udp6);
             close(listener6);
             sockstat_show("closed", 1, &tcp_inuse, &tw);
+            /* One end of the pair: Linux frees it, and so stops counting
+               it, only once the other end lets go too. */
+            close(pair[0]);
+            sockstat_show("half", 1, &tcp_inuse, &tw);
+            close(pair[1]);
+            sockstat_show("both", 1, &tcp_inuse, &tw);
             fflush(stdout);
             _exit(0);
         }

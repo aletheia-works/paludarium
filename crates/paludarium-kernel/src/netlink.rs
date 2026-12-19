@@ -634,6 +634,8 @@ pub(crate) struct NetlinkSocket {
     /// Whether whoever made it had `CAP_BPF` or `CAP_SYS_ADMIN` over the
     /// machine (`bpf_capable`), which a `write` asks.
     opener_bpf: bool,
+    /// And `CAP_PERFMON` or `CAP_SYS_ADMIN` (`perfmon_capable`).
+    opener_perfmon: bool,
     /// The process ID of whoever made it, which a `write` that binds it
     /// takes, and its user ID, which a route lookup a `write` sends names.
     opener_pid: u32,
@@ -674,6 +676,8 @@ struct Sender {
     current_admin: bool,
     /// `CAP_BPF` or `CAP_SYS_ADMIN` over the machine (`bpf_capable`).
     bpf: bool,
+    /// `CAP_PERFMON` or `CAP_SYS_ADMIN` over it (`perfmon_capable`).
+    perfmon: bool,
     uid: u32,
     /// What its datagrams to another socket carry of it (`scm_send`).
     credentials: ScmCredentials,
@@ -694,9 +698,14 @@ impl Sender {
     }
 }
 const CAP_BPF: u64 = 1 << 39;
+const CAP_PERFMON: u64 = 1 << 38;
 /// `bpf_capable`.
 fn bpf_capable(credentials: &crate::credentials::Credentials) -> bool {
     credentials.capable(CAP_BPF) || credentials.capable(crate::credentials::CAP_SYS_ADMIN)
+}
+/// `perfmon_capable`.
+fn perfmon_capable(credentials: &crate::credentials::Credentials) -> bool {
+    credentials.capable(CAP_PERFMON) || credentials.capable(crate::credentials::CAP_SYS_ADMIN)
 }
 
 /// `socket(AF_NETLINK, type, protocol)`, as Linux's `netlink_create`:
@@ -732,6 +741,7 @@ pub(crate) fn socket(c: &Context<'_>, a: [u64; 6]) -> Result<Arc<dyn FileHandle>
         namespace,
         opener_admin,
         opener_bpf: bpf_capable(credentials),
+        opener_perfmon: perfmon_capable(credentials),
         opener_pid: c.pid_space().number(c.process.pid),
         opener_uid: c.shown_uid(credentials.uid),
         opener_user: credentials.user.clone(),
@@ -821,6 +831,7 @@ impl NetlinkSocket {
             admin: self.opener_admin && current_admin,
             current_admin,
             bpf: bpf_capable(&c.process.credentials),
+            perfmon: perfmon_capable(&c.process.credentials),
             uid: c.shown_uid(c.process.credentials.uid),
             credentials: ScmCredentials {
                 pid: c.pid_space().number(c.process.pid),
@@ -1974,6 +1985,7 @@ impl FileHandle for NetlinkSocket {
             admin: self.opener_admin,
             current_admin: self.opener_admin,
             bpf: self.opener_bpf,
+            perfmon: self.opener_perfmon,
             uid: self.opener_uid,
             credentials: ScmCredentials {
                 pid: self.opener_pid,
@@ -7391,6 +7403,7 @@ pub(crate) fn write(
     let socket = of(file)?;
     let sender = socket.sender(c);
     let _resolved = (socket.protocol == NETLINK_ROUTE).then(|| nsid::resolve(c, bytes, false));
+    let _maps = (socket.protocol == NETLINK_SOCK_DIAG).then(|| inet_diag::resolve_maps(c, bytes));
     Some(crate::files::write_with(
         c,
         file,
@@ -7451,6 +7464,7 @@ fn send(
     let dontwait = flags & MSG_DONTWAIT != 0 || socket.nonblocking();
     let _resolved =
         (socket.protocol == NETLINK_ROUTE).then(|| nsid::resolve(c, bytes, to.is_some()));
+    let _maps = (socket.protocol == NETLINK_SOCK_DIAG).then(|| inet_diag::resolve_maps(c, bytes));
     loop {
         let ticket = c.files.readiness.token.value();
         match socket.send(bytes, to, sender) {

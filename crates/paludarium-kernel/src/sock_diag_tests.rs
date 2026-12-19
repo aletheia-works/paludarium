@@ -806,3 +806,70 @@ fn sock_diag_dumps_answers_and_refuses_as_linux() {
 
     assert_eq!(e.lines, EXPECTED.lines().collect::<Vec<_>>());
 }
+
+/// What `/proc/net/sockstat`'s `used`, `protocols`' `UNIX-STREAM` and
+/// `UNIX` rows, and `/proc/net/unix` count, as the files show them.
+fn unix_counts(e: &mut Env) -> [usize; 4] {
+    let mut read = |path: &[u8]| {
+        e.put(PATH, &[path, b"\0"].concat());
+        let fd = e.ok(2, [PATH, 0, 0, 0, 0, 0]);
+        let n = e.ok(0, [fd, BUFFER, BUFFER_LEN, 0, 0, 0]);
+        e.ok(CLOSE, [fd, 0, 0, 0, 0, 0]);
+        String::from_utf8(e.get(BUFFER, n as usize)).unwrap()
+    };
+    let used = read(b"/proc/net/sockstat");
+    let protocols = read(b"/proc/net/protocols");
+    let unix = read(b"/proc/net/unix");
+    let sockets = |name: &str| {
+        let line = protocols
+            .lines()
+            .find(|l| l.split_whitespace().next() == Some(name));
+        line.unwrap()
+            .split_whitespace()
+            .nth(2)
+            .unwrap()
+            .parse()
+            .unwrap()
+    };
+    let used = used.lines().next().unwrap();
+    [
+        used.rsplit(' ').next().unwrap().parse().unwrap(),
+        sockets("UNIX-STREAM"),
+        sockets("UNIX"),
+        unix.lines().count() - 1,
+    ]
+}
+
+/// A closed socket that another holds as its peer stays in `sockstat`'s
+/// `used` and in `protocols` until that one lets go, as Linux frees it only
+/// then (`unix_sock_destructor`), while `/proc/net/unix` loses it at once
+/// (`unix_release_sock`): a pair's end until the other end closes, and a
+/// datagram socket while a socket is connected to it.
+#[test]
+fn a_closed_socket_counts_in_use_while_its_peer_holds_it() {
+    let mut e = Env::new();
+    e.ok(UNSHARE, [CLONE_NEWNET, 0, 0, 0, 0, 0]);
+    let start = unix_counts(&mut e);
+    let delta = |e: &mut Env| {
+        let now = unix_counts(e);
+        std::array::from_fn::<isize, 4, _>(|i| now[i] as isize - start[i] as isize)
+    };
+    let streams = e.pair(SOCK_STREAM);
+    assert_eq!(delta(&mut e), [2, 2, 0, 2]);
+    e.ok(CLOSE, [streams[0], 0, 0, 0, 0, 0]);
+    assert_eq!(delta(&mut e), [2, 2, 0, 1]);
+    e.ok(CLOSE, [streams[1], 0, 0, 0, 0, 0]);
+    assert_eq!(delta(&mut e), [0, 0, 0, 0]);
+    // Packet and datagram pairs count in `UNIX`.
+    for kind in [SOCK_SEQPACKET, SOCK_DGRAM] {
+        let pair = e.pair(kind);
+        e.ok(CLOSE, [pair[1], 0, 0, 0, 0, 0]);
+        assert_eq!(delta(&mut e), [2, 0, 2, 1], "kind {kind}");
+        e.ok(CLOSE, [pair[0], 0, 0, 0, 0, 0]);
+        assert_eq!(delta(&mut e), [0, 0, 0, 0], "kind {kind}");
+    }
+    // A socket that is not connected goes at once.
+    let alone = e.socket(SOCK_STREAM);
+    e.ok(CLOSE, [alone, 0, 0, 0, 0, 0]);
+    assert_eq!(delta(&mut e), [0, 0, 0, 0]);
+}

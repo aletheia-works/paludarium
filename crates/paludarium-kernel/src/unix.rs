@@ -60,6 +60,21 @@ pub(crate) struct Names {
     /// Every socket made in the namespace, as Linux's `net->unx.table`
     /// holds them, which `sock_diag` lists.
     all: Mutex<Vec<Weak<UnixSocket>>>,
+    /// Sockets closed while another still holds them ([`Held`]), with
+    /// whether each was a stream.
+    held: Mutex<Vec<(bool, Held)>>,
+}
+/// A closed socket that Linux keeps, and counts in use, until the socket
+/// that holds it as its peer (`unix_peer`) lets go: it leaves the table,
+/// and so `/proc/net/unix` and `sock_diag`, at once (`unix_release_sock`),
+/// but leaves `sockstat`'s `used` and `protocols` only as it is freed
+/// (`unix_sock_destructor`).
+enum Held {
+    /// A stream or packet socket's: until its connection's other end
+    /// closes too.
+    Connection(crate::sockets::PeerWatch),
+    /// A datagram socket's: while a socket is connected to it.
+    Target(Weak<UnixSocket>),
 }
 type Bound = BTreeMap<(u32, Vec<u8>), Weak<UnixSocket>>;
 /// A socket file: its mount's device number, and its inode there.
@@ -76,6 +91,22 @@ impl Names {
         let mut all = self.all.lock().unwrap_or_else(PoisonError::into_inner);
         all.retain(|socket| socket.strong_count() > 0);
         all.push(Arc::downgrade(socket));
+    }
+    /// How many closed sockets are still held ([`Held`]): streams, and
+    /// the others.
+    pub(crate) fn held(&self) -> (usize, usize) {
+        let open = self.sockets();
+        let mut held = self.held.lock().unwrap_or_else(PoisonError::into_inner);
+        held.retain(|(_, held)| match held {
+            Held::Connection(peer) => peer.open(),
+            Held::Target(target) => open.iter().any(|socket| {
+                let s = socket.lock();
+                s.to.as_ref()
+                    .is_some_and(|(to, _)| Weak::ptr_eq(to, target))
+            }),
+        });
+        let streams = held.iter().filter(|(stream, _)| *stream).count();
+        (streams, held.len() - streams)
     }
     /// The namespace's sockets that are still open, oldest first.
     pub(crate) fn sockets(&self) -> Vec<Arc<UnixSocket>> {
@@ -1012,6 +1043,20 @@ impl Drop for UnixSocket {
     /// (`unix_release_sock`).
     fn drop(&mut self) {
         let s = std::mem::take(&mut *self.lock());
+        let held = if self.datagram() {
+            Some(Held::Target(Weak::clone(&self.this)))
+        } else {
+            let connected = s.peer.is_some() && s.listen.is_none();
+            connected.then(|| Held::Connection(self.end.peer_watch()))
+        };
+        if let Some(held) = held {
+            let mut all = self
+                .names
+                .held
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            all.push((self.end.kind() == SOCK_STREAM, held));
+        }
         if let Some(name) = self.name.get() {
             let key = (self.end.kind(), name.clone());
             let mut bound = self.names.lock();

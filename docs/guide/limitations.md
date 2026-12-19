@@ -301,9 +301,10 @@ still follow 7.0 and are moving to master
   TCP's and UDP's `memory` is 0, as no socket here takes memory of its
   protocol's, and TCP is never under memory pressure; every `module` is `kernel`, as on
   those runners, where MCTP is built in. On
-  Linux, an AF_UNIX socket of a pair stays in use, in `sockstat`'s `used`
-  and in `protocols`, until the other end is closed too; here it goes when
-  it is closed. Of `snmp` and `snmp6`, only TCP's, UDP's and ICMP's counters
+  Linux, a closed AF_UNIX socket whose sent datagrams wait unread stays in
+  use, in `sockstat`'s `used` and in `protocols`, until they are read; here
+  it goes when it is closed, unless a socket still holds it as its peer.
+  Counting it until they are read is being implemented. Of `snmp` and `snmp6`, only TCP's, UDP's and ICMP's counters
   and IP's `OutNoRoutes` count, and the rest are 0: IP's packets; ICMP's
   `OutErrors` and `InCsumErrors`, as no message here fails to go or is
   corrupted; TCP's `InCsumErrors`, as no segment is corrupted; and UDP's
@@ -865,12 +866,6 @@ still follow 7.0 and are moving to master
   stream data that different threads wrote. The differential tests compare
   them only on the latest kernel's job (`unix-thread-pidfds`), not on 7.0,
   and unit tests check them.
-- **The out-of-band byte of a blocking AF_UNIX stream send**: once a
-  `MSG_OOB` send's data has gone, Linux's `queue_oob` waits for room in the
-  send buffer before it takes the last byte. Here the byte does not wait:
-  with the buffer full, the send returns the data's count at once, without
-  the byte, and a byte that faults returns that count without waiting
-  first.
 - **Page-fault counts**: `ru_minflt` counts each fault as it is taken, as
   Linux does, from a thread's first fault, before its first system call.
   The faults that bring a loaded program's pages in as it first touches
@@ -2504,9 +2499,9 @@ still follow 7.0 and are moving to master
   `TIME_WAIT` after it, and a closed socket whose bytes still wait to go
   shows as a hold in `FIN_WAIT1`, where Linux keeps the socket itself.
   Every socket's cgroup is the root, 1, and its traffic class 0. A request
-  that names a BPF map (`INET_DIAG_REQ_SK_BPF_STORAGES`) is `EINVAL`, as
-  no descriptor here is one, where Linux's is `EBADF` for one that is not
-  open. Generic netlink has no family but `nlctrl`, where Linux has those
+  that names BPF maps (`INET_DIAG_REQ_SK_BPF_STORAGES`) is `EINVAL` for an
+  open descriptor, as no map here is a socket's storage
+  (`BPF_MAP_TYPE_SK_STORAGE`). Generic netlink has no family but `nlctrl`, where Linux has those
   of the host's kernel and modules (`ethtool`, `nl80211`, `devlink` and
   others), so a lookup of one is `ENOENT` and a socket has 64 groups
   however many those take. Of `NETLINK_ROUTE` there

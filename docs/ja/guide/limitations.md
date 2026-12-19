@@ -413,7 +413,9 @@ paludarium は、まだ若いプロジェクトです。次のことは、今は
   だけです。書かれたままでルートより上へ
   登るパスでは、そのバインドマウントで見える生成されるファイルの中の `..` を、書かれた名前から
   取ります。Linux は、`/proc` のリンク（`/proc/self/cwd` など）のあとの `..` をリンク先から
-  取ります。Linux master で新しく入った `fchroot` はありません（`ENOSYS`）。
+  取ります。`fchroot` の `FD_FAILFS_ROOT` は、ここでは記述子でなく（`EBADF`）、Linux master は
+  failfs のルートをルートにします（b1221afa31cc）。消したディレクトリの記述子への
+  `fchroot` は `ENOENT` ですが、Linux はそのディレクトリをルートにします。
 - **`/dev` の名前（一部）**：root は `/dev` に自分の名前を作り、消し、リンクし、名前を変えられ、
   devtmpfs と同じくマシン全体で保ちます。ただしカーネル自身の名前（`/dev/null` など）は、消すことも
   名前を変えることも、rename で置き換えることもできません（`EPERM`）。Linux の root にはできます。
@@ -1659,6 +1661,10 @@ paludarium は、まだ若いプロジェクトです。次のことは、今は
   タイムアウトが過ぎてからプローブへの答えが来ると、プローブのタイマーは 2 ms（`TCP_TIMEOUT_MIN`）
   になります。Linux master（2b9f6f7065）と同じです。CI のランナーの Linux 7.0 は、プローブの
   待ち時間をまるごと待ちます。差分テストではなく単体テストで確かめています。
+- **`fchroot` の、Linux 7.0 と違うところ**：CI のランナーの Linux 7.0 には、Linux master
+  にある `fchroot`（20370a5f5d9b）がありません（`ENOSYS`）。ユニットテストで確かめ、
+  差分テストは最新のカーネルでだけこれを比べます
+  （[最新のカーネル](../design/quality#the-latest-kernel)）。
 - **`close_range` の、Linux 7.0 と違うところ**：CI の Linux 7.0 は、Linux master にある
   `CLOSE_RANGE_EXCEPT` と `CLOSE_RANGE_CLOEXEC_ONLY`（6939539684ce、06074fbbf092）を
   `EINVAL` にします。差分テストではなく単体テストで確かめています。

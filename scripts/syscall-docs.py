@@ -385,6 +385,7 @@ NAMES = {
     468: "file_getattr",
     469: "file_setattr",
     470: "listns",
+    472: "fchroot",
 }
 
 

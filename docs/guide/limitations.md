@@ -511,7 +511,9 @@ still follow 7.0 and are moving to master
   `..` in the generated files such a bind mount shows is taken from the
   names as written, where Linux takes a `..` after a link in `/proc` (such
   as `/proc/self/cwd`) from its target.
-  `fchroot`, new in Linux master, is not there (`ENOSYS`).
+  `fchroot`'s `FD_FAILFS_ROOT` is no descriptor here (`EBADF`), where
+  Linux master makes the root failfs's (b1221afa31cc), and `fchroot` of a
+  removed directory's descriptor is `ENOENT`, where Linux makes it the root.
 - **Names in `/dev`, in part**: root makes, removes, links and renames
   names of its own in `/dev` for the whole machine, as devtmpfs keeps them,
   but the kernel's own names there (`/dev/null` and the like) can be
@@ -2072,6 +2074,10 @@ still follow 7.0 and are moving to master
   probe timer 2 ms (`TCP_TIMEOUT_MIN`), as in Linux master (2b9f6f7065),
   where the CI runners' Linux 7.0 waits the whole probe time. Unit tests
   cover it, not the differential tests.
+- **`fchroot`, where Linux 7.0 differs**: the CI runners' Linux 7.0 has
+  no `fchroot` (`ENOSYS`), which Linux master has (20370a5f5d9b). Unit tests
+  cover it, and a differential test compares it on the latest kernel alone
+  ([The latest kernel](../design/quality#the-latest-kernel)).
 - **`close_range`, where Linux 7.0 differs**: the CI runners' Linux 7.0
   gives `EINVAL` for `CLOSE_RANGE_EXCEPT` and `CLOSE_RANGE_CLOEXEC_ONLY`, which
   Linux master has (6939539684ce, 06074fbbf092). Unit tests cover them, not

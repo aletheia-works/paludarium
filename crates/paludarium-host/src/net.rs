@@ -281,9 +281,15 @@ impl Stream {
         let s = self.lock();
         let failed = matches!(s.phase, Phase::Failed(_));
         let open = s.phase == Phase::Open;
+        // A write takes any room, but the stream reads as writable only
+        // once the room is at least half of what waits to be sent, as
+        // Linux's `tcp_poll` asks (`sk_stream_is_writeable`): an
+        // acknowledgement of a little does not wake a writer.
+        let waits = s.sending.len();
+        let room = s.send_limit.saturating_sub(waits);
         Readiness {
             readable: !s.received.is_empty() || s.received_end || failed,
-            writable: failed || (open && (s.send_shut || s.sending.len() < s.send_limit)),
+            writable: failed || (open && (s.send_shut || (room > 0 && room >= waits / 2))),
             read_closed: s.received_end || failed,
             write_closed: s.send_shut || s.closed,
             failed,
@@ -587,6 +593,21 @@ mod tests {
         assert!(stream.readiness().read_closed);
         assert_eq!(stream.read(&mut buf, false), Ok(0));
         assert!(wakes.load(Ordering::SeqCst) >= 5);
+    }
+
+    /// A full stream reads as writable again only once the room is at
+    /// least half of what waits, though a write takes any room.
+    #[test]
+    fn a_full_stream_is_writable_once_a_third_is_free() {
+        let stream = Stream::new("127.0.0.1:80".parse().unwrap());
+        stream.connected(None);
+        assert_eq!(stream.write(&vec![7; BUFFER]), Ok(BUFFER));
+        assert!(!stream.readiness().writable);
+        let _ = stream.take(BUFFER / 4);
+        assert!(!stream.readiness().writable);
+        assert_eq!(stream.write(b"x"), Ok(1));
+        let _ = stream.take(BUFFER / 8);
+        assert!(stream.readiness().writable);
     }
 
     #[test]

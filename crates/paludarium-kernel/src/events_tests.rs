@@ -4811,11 +4811,14 @@ fn an_async_tcp_socket_signals_its_owner() {
     assert_eq!(taken(&f), [(2, 0x304)]);
     stream.receive(b"abc");
     assert_eq!(taken(&f), [(1, 0x41)]);
-    // A full buffer found by a write makes room signal POLL_OUT, once.
+    // A full buffer found by a write signals POLL_OUT once the room is
+    // half of what waits, and only once.
     let big = vec![0; paludarium_host::net::BUFFER];
     f.mem.write(GuestAddr(DATA + 0x400), &big[..4096]).unwrap();
     while f.ret(44, [fd, DATA + 0x400, 4096, 0x40, 0, 0]) == 4096 {}
-    stream.take(10);
+    stream.take(paludarium_host::net::BUFFER / 4);
+    assert_eq!(taken(&f), []);
+    stream.take(paludarium_host::net::BUFFER / 8);
     stream.take(10);
     assert_eq!(taken(&f), [(2, 0x304)]);
     assert_eq!(f.ret(48, [fd, 1, 0, 0, 0, 0]), 0);

@@ -8213,8 +8213,9 @@ kernel.
   owner's type and attach type (`EINVAL`). No helper but `bpf_tail_call`
   takes it, it has no batch commands and is no template of a map of maps
   (`ENOTSUPP`), it needs `CAP_BPF`, and when its last descriptor or pin goes
-  it lets go of its programs, which may hold it in turn. A map made with `excl_prog_hash`
-  is no map's inner map (`ENOTSUPP`), as Linux master has it; the test
+  it lets go of its programs, which may hold it in turn.
+  A map made with `excl_prog_hash` is no map's inner map (`ENOTSUPP`), as
+  Linux master has it; the test
   machines' Linux 7.0 takes one. `BPF_F_RDONLY` and `BPF_F_WRONLY` are the
   descriptor's, not the map's: `map_flags` (in fdinfo, `bpf_map_info` and a
   template) leaves them out, as Linux's `bpf_map_flags_retain_permanent`
@@ -8540,7 +8541,15 @@ kernel.
   `bpf_ktime_get_coarse_ns`, `bpf_ktime_get_tai_ns`,
   `bpf_get_prandom_u32`, `bpf_get_smp_processor_id`,
   `bpf_get_numa_node_id`, `bpf_get_current_pid_tgid` and
-  `bpf_get_current_uid_gid`. A helper a socket filter may not call is
+  `bpf_get_current_uid_gid`. `bpf_tail_call` takes the context, a program
+  array (another map is "expected prog array map for tail call", a line
+  Linux ends with no newline, `EINVAL`) and an index, and R0 is not
+  readable after it. It goes to the program at the index's low 32 bits,
+  which runs on the same context in place of the caller and gives the
+  result; an index past the end, an empty slot, or a call after 33 taken
+  in one run goes on to the next instruction. A program with functions may
+  call it, as on a kernel that compiles programs. A helper a socket
+  filter may not call is
   "program of this type cannot use helper %s#%d" and a number that is no
   helper "invalid func %s#%d" (`EINVAL`).
 

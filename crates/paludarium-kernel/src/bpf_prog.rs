@@ -477,8 +477,14 @@ fn verify(
     }
     let mut text = String::new();
     for line in &lines {
-        text.push_str(line);
-        text.push('\n');
+        // A line Linux ends with no newline runs into the next.
+        match line.strip_suffix(bpf_verifier::UNENDED) {
+            Some(open) => text.push_str(open),
+            None => {
+                text.push_str(line);
+                text.push('\n');
+            }
+        }
     }
     let verified = log.leave(c, &text, result.map_err(|r| r.errno))?;
     let used = verified
@@ -621,6 +627,15 @@ impl Program {
     /// their number is made of here.
     pub(crate) fn filter_size(&self) -> u64 {
         prog_size(self.len)
+    }
+
+    /// What the interpreter runs of it.
+    pub(crate) fn code(&self) -> crate::bpf_interp::Program<'_> {
+        crate::bpf_interp::Program {
+            insns: &self.insns,
+            maps: &self.maps,
+            loads: &self.loads,
+        }
     }
 
     /// Runs the socket filter on `packet`: the bytes to keep (`R0`, as

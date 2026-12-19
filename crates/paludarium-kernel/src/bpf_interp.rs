@@ -109,6 +109,7 @@ mod func {
     pub const KTIME_GET_NS: i32 = 5;
     pub const GET_PRANDOM_U32: i32 = 7;
     pub const GET_SMP_PROCESSOR_ID: i32 = 8;
+    pub const TAIL_CALL: i32 = 12;
     pub const GET_CURRENT_PID_TGID: i32 = 14;
     pub const GET_CURRENT_UID_GID: i32 = 15;
     pub const SKB_LOAD_BYTES: i32 = 26;
@@ -305,8 +306,15 @@ pub(crate) struct Program<'a> {
     pub(crate) loads: &'a BTreeMap<usize, (u8, Option<u32>)>,
 }
 
+/// `MAX_TAIL_CALL_CNT`: the most tail calls one run takes.
+const MAX_TAIL_CALLS: u32 = 33;
+
 struct Machine<'a, 'k> {
     program: &'a Program<'a>,
+    /// The program a tail call went to, which runs in place of `program`.
+    tail: Option<Arc<crate::bpf_prog::Program>>,
+    /// The tail calls taken.
+    tail_calls: u32,
     packet: &'a Packet<'a>,
     kernel: &'k mut dyn Kernel,
     regs: [u64; 11],
@@ -369,6 +377,8 @@ pub(crate) fn run_with_cb(
     context[at..at + 4].copy_from_slice(&paged.to_le_bytes());
     let mut m = Machine {
         program,
+        tail: None,
+        tail_calls: 0,
         packet,
         kernel,
         regs: [0; 11],
@@ -415,11 +425,22 @@ fn width(code: u8) -> usize {
 }
 
 impl Machine<'_, '_> {
+    /// The program that runs: the one given, or the one a tail call went to.
+    fn code(&self) -> Program<'_> {
+        match &self.tail {
+            Some(program) => program.code(),
+            None => Program {
+                insns: self.program.insns,
+                maps: self.program.maps,
+                loads: self.program.loads,
+            },
+        }
+    }
+
     fn run(&mut self) -> Result<u64, Fault> {
-        let insns = self.program.insns;
         let mut pc = 0usize;
         for _ in 0..=STEPS {
-            let insn = *insns.get(pc).ok_or(Fault)?;
+            let insn = *self.code().insns.get(pc).ok_or(Fault)?;
             let next = pc + 1;
             let dst = usize::from(insn.dst);
             let src = usize::from(insn.src);
@@ -457,6 +478,9 @@ impl Machine<'_, '_> {
                             self.stack.push([0; STACK_SIZE]);
                             self.regs[10] = address(frame_region(depth), STACK_SIZE as u64);
                             pc = target(next, i64::from(insn.imm))?;
+                        }
+                        0x80 if insn.imm == func::TAIL_CALL => {
+                            pc = if self.tail_call()? { 0 } else { next };
                         }
                         0x80 => {
                             self.regs[0] = self.call(insn.imm)?;
@@ -513,15 +537,21 @@ impl Machine<'_, '_> {
                     if insn.code != LD | IMM | DW {
                         return Err(Fault);
                     }
-                    let high = insns.get(next).ok_or(Fault)?;
-                    self.regs[dst] = match self.program.loads.get(&pc) {
+                    let high = *self.code().insns.get(next).ok_or(Fault)?;
+                    let load = self.code().loads.get(&pc).copied();
+                    self.regs[dst] = match load {
                         None if insn.src == 0 => {
                             u64::from(insn.imm as u32) | u64::from(high.imm as u32) << 32
                         }
                         None => return Err(Fault),
-                        Some(&(map, None)) => address(MAPS + u64::from(map), 0),
-                        Some(&(map, Some(offset))) => {
-                            let map = self.program.maps.get(usize::from(map)).ok_or(Fault)?;
+                        Some((map, None)) => address(MAPS + u64::from(map), 0),
+                        Some((map, Some(offset))) => {
+                            let map = self
+                                .code()
+                                .maps
+                                .get(usize::from(map))
+                                .cloned()
+                                .ok_or(Fault)?;
                             let value = map.prog_lookup(&0u32.to_le_bytes()).ok_or(Fault)?;
                             self.value(value, u64::from(offset))?
                         }
@@ -742,9 +772,9 @@ impl Machine<'_, '_> {
             // the numbers of.
             r if (MAPS..VALUES).contains(&r) || (INNER_MAPS..CALLEES).contains(&r) => {
                 let map = if r < VALUES {
-                    self.program.maps.get((r - MAPS) as usize)
+                    self.code().maps.get((r - MAPS) as usize).cloned()
                 } else {
-                    self.inner_maps.get((r - INNER_MAPS) as usize)
+                    self.inner_maps.get((r - INNER_MAPS) as usize).cloned()
                 };
                 let fields = map.ok_or(Fault)?.prog_struct();
                 out.copy_from_slice(fields.get(offset..end).ok_or(Fault)?);
@@ -885,11 +915,41 @@ impl Machine<'_, '_> {
     /// The map `R1` points at: one the program uses, or one a map of
     /// maps holds.
     fn map(&self) -> Result<Arc<Map>, Fault> {
-        let at = self.regs[1];
+        self.map_in(1)
+    }
+
+    /// `bpf_tail_call(ctx, prog_array, index)`: whether it went to the
+    /// program at the index, which then runs on the same context in place
+    /// of the running one, with a frame of its own. Past the array's end,
+    /// after 33 such calls, or at an empty slot, which counts for none,
+    /// the program goes on.
+    fn tail_call(&mut self) -> Result<bool, Fault> {
+        self.context_arg()?;
+        let map = self.map_in(2)?;
+        // The index is 32 bits.
+        let index = self.regs[3] as u32;
+        if index >= map.meta().max_entries || self.tail_calls >= MAX_TAIL_CALLS {
+            return Ok(false);
+        }
+        let Some(program) = map.prog_program(index) else {
+            return Ok(false);
+        };
+        self.tail_calls += 1;
+        self.tail = Some(program);
+        self.callers.clear();
+        self.stack = vec![[0; STACK_SIZE]];
+        self.regs[10] = address(STACK, STACK_SIZE as u64);
+        Ok(true)
+    }
+
+    /// The map register `r` points at.
+    fn map_in(&self, r: usize) -> Result<Arc<Map>, Fault> {
+        let at = self.regs[r];
         let (region, offset) = self.place(at, 0)?;
+        let code = self.code();
         let map = match region {
             _ if offset != 0 => None,
-            r if (MAPS..VALUES).contains(&r) => self.program.maps.get((r - MAPS) as usize),
+            r if (MAPS..VALUES).contains(&r) => code.maps.get((r - MAPS) as usize),
             r if (INNER_MAPS..CALLEES).contains(&r) => {
                 self.inner_maps.get((r - INNER_MAPS) as usize)
             }

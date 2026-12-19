@@ -1051,7 +1051,7 @@ still follow 7.0 and are moving to master
   not verified yet", `EINVAL`; a helper call's starts "unknown func %s#%d",
   so that libbpf and bpftool take the helper as missing): the helpers
   Linux gives a socket filter other than those
-  [Features](./features) lists (`bpf_tail_call`, `bpf_perf_event_output`,
+  [Features](./features) lists (`bpf_perf_event_output`,
   `bpf_trace_printk`, the ring buffer, spin locks and the rest),
   `bpf_get_netns_cookie` of a scalar it does not know is 0, kfuncs, the
   context's socket (`__sk_buff.sk`), the pointers in a map's own struct
@@ -1247,8 +1247,9 @@ still follow 7.0 and are moving to master
   may not call; the others (of registers, memory, references and the
   rest) have none yet. A loop has none either: Linux takes a bounded one
   from the privileged loaders this verifier is for, so master explains
-  nothing there, and the refusal here is the emulator's own (above). The test machines' 7.0 writes none of
-  it, so the native comparison reads the log only up to it, and the
+  nothing there, and the refusal here is the emulator's own (above). The
+  test machines' 7.0 writes none of it, so the native comparison reads
+  the log only up to it, and the
   `latest` case bpf-prog-explained checks it against master. A kfunc call
   among the instructions written is `call <error>#%d`, as there is no
   kernel BTF to name it from. Some lines are worded as master does and the test machines' 7.0
@@ -1302,8 +1303,11 @@ still follow 7.0 and are moving to master
   unit tests check it. A program array's `owner_jited` is 0, as its
   programs are never JIT-compiled here (`prog_jited` is 0 too), and its
   programs are let go of at once when the last descriptor or pin goes,
-  where Linux does it a little later from a work queue; `bpf_tail_call`
-  itself is not verified yet (above). The other map types are `EINVAL`,
+  where Linux does it a little later from a work queue. A program with
+  functions may make a tail call, as on a kernel that compiles programs
+  (the test machines' does); one that interprets them refuses it ("mixing
+  of tail_calls and bpf-to-bpf calls is not supported"). The other map
+  types are `EINVAL`,
   as on a kernel built without them; the per-CPU ones
   (`BPF_MAP_TYPE_PERCPU_ARRAY`, `PERCPU_HASH`, `LRU_PERCPU_HASH`) could not
   be compared with Linux anyway, as their values are one per possible CPU,

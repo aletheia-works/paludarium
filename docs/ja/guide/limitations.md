@@ -846,8 +846,8 @@ paludarium は、まだ若いプロジェクトです。次のことは、今は
   Linux が受け入れるかもしれない次のものを、自分の行（"paludarium: ... are not verified
   yet"、`EINVAL`。ヘルパーの呼び出しの行は "unknown func %s#%d" で始まり、libbpf と
   bpftool はそのヘルパーがないと判断します）で断ります。Linux がソケットフィルターに与える
-  ヘルパーのうち [機能](./features) に挙げたもの以外（`bpf_tail_call`、
-  `bpf_perf_event_output`、`bpf_trace_printk`、リングバッファ、スピンロックなど）、0 とわからないスカラーを
+  ヘルパーのうち [機能](./features) に挙げたもの以外（`bpf_perf_event_output`、
+  `bpf_trace_printk`、リングバッファ、スピンロックなど）、0 とわからないスカラーを
   渡す `bpf_get_netns_cookie`、kfunc、コンテキストの
   ソケット（`__sk_buff.sk`）、マップ自身の構造体（`struct bpf_map`）のポインターと名前より
   後ろ、BTF ID と関数の `BPF_LD_IMM64`（そのため
@@ -1026,7 +1026,10 @@ paludarium は、まだ若いプロジェクトです。次のことは、今は
   確かめます。プログラムの配列の `owner_jited` は 0 です。ここではプログラムを JIT で
   コンパイルしないからです（`prog_jited` も 0 です）。最後のディスクリプタかピンがなくなると、
   Linux は少しあとに work queue からプログラムを手放しますが、ここではすぐに手放します。
-  `bpf_tail_call` そのものはまだ検証しません（上記）。ほかのマップの型は、それを組み込まずにビルドした
+  関数を持つプログラムも、プログラムをコンパイルするカーネル（テストマシンのもの）と同じく
+  tail call ができます。プログラムを解釈して動かすカーネルは、これを断ります（"mixing of
+  tail_calls and bpf-to-bpf calls is not supported"）。
+  ほかのマップの型は、それを組み込まずにビルドした
   カーネルと同じく `EINVAL` です。
   CPU ごとの型（`BPF_MAP_TYPE_PERCPU_ARRAY`、`PERCPU_HASH`、`LRU_PERCPU_HASH`）は、
   値が使いうる CPU ごとに一つあり、テストのマシンとエミュレータで CPU の数え方が違うので、

@@ -6904,7 +6904,8 @@ master の動作を確かめており、本物のカーネルとは比べてい�
   アタッチの型でなければなりません（`EINVAL`）。`bpf_tail_call` 以外の helper はこれを取らず、
   バッチのコマンドはなく、マップのマップの手本にもなりません（`ENOTSUPP`）。`CAP_BPF` が要り、
   最後のディスクリプタかピンがなくなると持っているプログラムを手放します（そのプログラムが
-  この配列を持っていることもあるからです）。`excl_prog_hash` を付けて作った
+  この配列を持っていることもあるからです）。
+  `excl_prog_hash` を付けて作った
   マップは、Linux master と同じく、どのマップの内側のマップにもなりません（`ENOTSUPP`）。
   テストのマシンの Linux 7.0 は受け入れます。`BPF_F_RDONLY` と `BPF_F_WRONLY` はマップではなく
   ディスクリプタのものなので、Linux の `bpf_map_flags_retain_permanent` と同じく、
@@ -7164,7 +7165,13 @@ master の動作を確かめており、本物のカーネルとは比べてい�
   `EACCES`）。引数のないヘルパーは、`bpf_ktime_get_ns`、`bpf_ktime_get_boot_ns`、
   `bpf_ktime_get_coarse_ns`、`bpf_ktime_get_tai_ns`、`bpf_get_prandom_u32`、
   `bpf_get_smp_processor_id`、`bpf_get_numa_node_id`、`bpf_get_current_pid_tgid`、
-  `bpf_get_current_uid_gid` です。ソケットフィルターが呼べないヘルパーは "program of this
+  `bpf_get_current_uid_gid` です。`bpf_tail_call` には、コンテキスト、プログラムの配列（ほかの
+  マップは "expected prog array map for tail call" で、Linux はこの行を改行で終えません。
+  `EINVAL`）、インデックスを渡し、呼んだ後の R0 は読めません。インデックスの下位 32 ビットに
+  あるプログラムへ移り、そのプログラムが同じコンテキストで呼び出し元の代わりに動いて結果を
+  返します。終わりより先のインデックス、空のスロット、一度の実行で 33 回移った後の呼び出しは、
+  次の命令へ進みます。プログラムをコンパイルするカーネルと同じく、関数を持つプログラムも
+  呼べます。ソケットフィルターが呼べないヘルパーは "program of this
   type cannot use helper %s#%d"、ヘルパーでない番号は "invalid func %s#%d" です（`EINVAL`）。
 
 - `BPF_LD_ABS` と `BPF_LD_IND` は、パケットの 1、2、4 バイトを、`imm` か、ソースレジスタに

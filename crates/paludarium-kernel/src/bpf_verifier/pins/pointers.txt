@@ -445,7 +445,7 @@
 0444 ok 12 16 10
 0445 ok 17 16 16
 0446 13 R8 invalid mem access 'scalar'
-0447 22 unknown func bpf_tail_call#12 (paludarium: this helper is not verified yet)
+0447 13 R1 !read_ok
 0448 22 value 536870920 makes map_value pointer be out of bounds
 0449 22 math between ctx pointer and 536870920 is not allowed
 0450 13 R9 min value is negative, either use unsigned index or do a if (index >=0) check.
@@ -1523,7 +1523,7 @@
 1522 13 R3 invalid mem access 'scalar'
 1523 ok 12 16 11
 1524 13 R4 invalid mem access 'scalar'
-1525 22 unknown func bpf_tail_call#12 (paludarium: this helper is not verified yet)
+1525 13 R1 !read_ok
 1526 13 R8 tried to subtract pointer from scalar
 1527 22 math between fp pointer and -536870913 is not allowed
 1528 ok 11 16 18
@@ -1614,7 +1614,7 @@
 1613 13 R5 invalid mem access 'scalar'
 1614 13 R4 invalid mem access 'scalar'
 1615 ok 11 0 10
-1616 22 unknown func bpf_tail_call#12 (paludarium: this helper is not verified yet)
+1616 13 R1 !read_ok
 1617 22 math between fp pointer and register with unbounded min value is not allowed
 1618 ok 14 16 21
 1619 22 value -536870920 makes map_value pointer be out of bounds
@@ -1915,7 +1915,7 @@
 1914 ok 12 16 11
 1915 13 R5 invalid mem access 'scalar'
 1916 13 R5 invalid mem access 'scalar'
-1917 22 unknown func bpf_tail_call#12 (paludarium: this helper is not verified yet)
+1917 13 R1 !read_ok
 1918 22 math between map_value pointer and register with unbounded min value is not allowed
 1919 22 math between fp pointer and 536870913 is not allowed
 1920 22 math between ctx pointer and 536870913 is not allowed
@@ -1971,7 +1971,7 @@
 1970 13 R3 invalid mem access 'scalar'
 1971 13 R2 invalid mem access 'scalar'
 1972 13 R4 invalid mem access 'scalar'
-1973 22 unknown func bpf_tail_call#12 (paludarium: this helper is not verified yet)
+1973 13 R1 !read_ok
 1974 13 R8 tried to subtract pointer from scalar
 1975 13 R8 tried to subtract pointer from scalar
 1976 13 R9 min value is negative, either use unsigned index or do a if (index >=0) check.
@@ -2188,7 +2188,7 @@
 2187 13 R2 invalid mem access 'scalar'
 2188 13 R8 invalid mem access 'scalar'
 2189 ok 10 16 9
-2190 22 unknown func bpf_tail_call#12 (paludarium: this helper is not verified yet)
+2190 13 R1 !read_ok
 2191 13 R9 subtraction from stack pointer prohibited
 2192 ok 15 16 15
 2193 22 value -536870919 makes map_value pointer be out of bounds
@@ -3182,7 +3182,7 @@
 3181 ok 10 16 9
 3182 13 R2 invalid mem access 'scalar'
 3183 13 R8 invalid mem access 'scalar'
-3184 22 unknown func bpf_tail_call#12 (paludarium: this helper is not verified yet)
+3184 13 R1 !read_ok
 3185 ok 15 32 22
 3186 22 math between ctx pointer and register with unbounded min value is not allowed
 3187 22 math between map_value pointer and register with unbounded min value is not allowed
@@ -3329,7 +3329,7 @@
 3328 13 R4 invalid mem access 'scalar'
 3329 13 R5 invalid mem access 'scalar'
 3330 13 R8 invalid mem access 'scalar'
-3331 22 unknown func bpf_tail_call#12 (paludarium: this helper is not verified yet)
+3331 13 R1 !read_ok
 3332 13 invalid access to map value, value_size=64 off=268435465 size=1 | R9 min value is outside of the allowed memory range
 3333 13 invalid access to map value, value_size=64 off=536870909 size=1 | R9 min value is outside of the allowed memory range
 3334 ok 15 16 22

@@ -5,7 +5,7 @@
 //! `BPF_MAP_TYPE_LPM_TRIE` ([`crate::bpf_trie`]), `BPF_MAP_TYPE_QUEUE`,
 //! `BPF_MAP_TYPE_STACK`, `BPF_MAP_TYPE_BLOOM_FILTER`,
 //! `BPF_MAP_TYPE_ARRAY_OF_MAPS`, `BPF_MAP_TYPE_HASH_OF_MAPS` and
-//! `BPF_MAP_TYPE_PROG_ARRAY` (whose programs no instruction calls yet),
+//! `BPF_MAP_TYPE_PROG_ARRAY` (whose programs `bpf_tail_call` goes to),
 //! their elements (`LOOKUP`, `UPDATE`, `DELETE`,
 //! `GET_NEXT_KEY`, `LOOKUP_AND_DELETE`), `BPF_MAP_FREEZE`, the batch
 //! commands, `BPF_OBJ_GET_INFO_BY_FD` (a program's in
@@ -2241,6 +2241,17 @@ impl Map {
             Elements::Maps(maps) => match maps.get(key)? {
                 Held::Map(map) => Some(Arc::clone(map)),
                 Held::Program(_) => None,
+            },
+            _ => None,
+        }
+    }
+    /// The program at `index` of a program array, for `bpf_tail_call`:
+    /// none past its end or in an empty slot.
+    pub(crate) fn prog_program(&self, index: u32) -> Option<Arc<crate::bpf_prog::Program>> {
+        match &*self.elements() {
+            Elements::Maps(held) => match held.get(&index.to_le_bytes()[..])? {
+                Held::Program(program) => Some(Arc::clone(program)),
+                Held::Map(_) => None,
             },
             _ => None,
         }

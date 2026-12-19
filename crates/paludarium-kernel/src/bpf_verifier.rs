@@ -736,6 +736,10 @@ fn refuse<T>(errno: Errno, line: impl Into<String>) -> Checked<T> {
     })
 }
 
+/// The end of a refusal's line that Linux writes with no newline: the
+/// next line of the log goes on from it.
+pub(crate) const UNENDED: char = '\u{0}';
+
 /// A refusal with what master writes after its line.
 fn refuse_explained<T>(errno: Errno, line: impl Into<String>, report: Report) -> Checked<T> {
     Err(Refused {
@@ -3087,6 +3091,11 @@ impl Walk {
                 self.queue_helper(s, id)?;
                 UNKNOWN
             }
+            func::TAIL_CALL => {
+                self.tail_call(s)?;
+                // It returns nothing: R0 is not set.
+                Reg::NotInit
+            }
             func::SKB_LOAD_BYTES | func::SKB_LOAD_BYTES_RELATIVE => {
                 self.load_bytes(s, id == func::SKB_LOAD_BYTES_RELATIVE)?;
                 UNKNOWN
@@ -3142,14 +3151,30 @@ impl Walk {
 
     /// `check_func_arg` of `ARG_CONST_MAP_PTR` in R1: the map.
     fn map_arg(s: &State) -> Checked<u8> {
-        pointer_arg(s, 1)?;
-        match s.regs[1] {
-            Reg::Ptr(Ptr::Map(map), _) => Ok(map),
-            reg => refuse(
-                EACCES,
-                format!("R1 type={} expected=map_ptr", reg_name(reg)),
-            ),
+        map_in(s, 1)
+    }
+
+    /// `bpf_tail_call(ctx, prog_array, index)`'s arguments: the context, a
+    /// program array, and anything. A map of another type has a line of
+    /// its own, which Linux ends with no newline, before the check that
+    /// the map and the helper go together. Taken, the call leaves the main
+    /// program as its exit does; not taken, it goes on to the next
+    /// instruction with the packet's pointers as they were. A tail call
+    /// in a program of functions is taken as by a kernel that compiles
+    /// programs (as the test machines' does), where it may be; in a
+    /// function but the main program it is refused before (no BTF). No
+    /// helper here takes a reference that it would leak.
+    fn tail_call(&mut self, s: &mut State) -> Checked<()> {
+        ctx_arg(s, 1, false)?;
+        let map = map_in(s, 2)?;
+        read_ok(s, 3)?;
+        if shape_of(&self.maps, map).kind != map_type::PROG_ARRAY {
+            return refuse(
+                Errno::EINVAL,
+                format!("expected prog array map for tail call{UNENDED}"),
+            );
         }
+        Ok(())
     }
 
     /// The map helpers' arguments, and the lookup's result. A queue's, a
@@ -3722,6 +3747,18 @@ fn ld_abs(s: &mut State, insn: Insn) -> Checked<()> {
     s.regs[1..=5].fill(Reg::NotInit);
     s.regs[0] = UNKNOWN;
     Ok(())
+}
+
+/// `check_func_arg` of `ARG_CONST_MAP_PTR` in `r`: the map.
+fn map_in(s: &State, r: u8) -> Checked<u8> {
+    pointer_arg(s, r)?;
+    match s.regs[usize::from(r)] {
+        Reg::Ptr(Ptr::Map(map), _) => Ok(map),
+        reg => refuse(
+            EACCES,
+            format!("R{r} type={} expected=map_ptr", reg_name(reg)),
+        ),
+    }
 }
 
 /// `check_reg_arg` of a source: the register has been written.
@@ -7275,8 +7312,8 @@ mod tests {
             assert_eq!(errno, Errno::EINVAL);
             assert!(line.contains("paludarium: "), "{line}");
         };
-        // bpf_tail_call, which Linux gives a socket filter.
-        gap(&[i(0x85, 0, 0, 0, 12), exit()]);
+        // bpf_perf_event_output, which Linux gives a socket filter.
+        gap(&[i(0x85, 0, 0, 0, 25), exit()]);
         // A kfunc, and a reference to a function.
         gap(&[i(0x85, 0, 2, 0, 1), exit()]);
         gap(&[

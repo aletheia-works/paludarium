@@ -664,6 +664,8 @@ mod linux {
         // apart, which 7.0 does not.
         bpf_prog_steps => ("bpf-prog-steps", "bpf-prog", root, latest),
         // Its maps need CAP_BPF.
+        bpf_prog_tail_call => ("bpf-prog-tail-call", "bpf-prog", root),
+        // Its maps need CAP_BPF.
         bpf_prog_tcp => ("bpf-prog-tcp", "bpf-prog", root),
         // Its maps need CAP_BPF.
         bpf_prog_testrun => ("bpf-prog-testrun", "bpf-prog", root),

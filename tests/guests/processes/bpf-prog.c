@@ -56,6 +56,13 @@
    and its lack of batch commands and of a template for a map of maps.
    Whether the owner's programs were JIT-compiled is left out: they are
    here never.
+   bpf-prog-tail-call: bpf_tail_call to a program array's programs, run
+   by BPF_PROG_TEST_RUN and on a socket (SO_ATTACH_BPF): a program that
+   counts its runs and calls itself runs 34 times, and an empty slot, an
+   index past the end and 33 calls taken go on to the next instruction;
+   an index of 64 bits is its low 32. Then the verifier's arguments: R0
+   is not set by the call, the context, the index, and a map of another
+   type, whose line Linux ends with no newline.
    bpf-prog-excl: maps made with excl_prog_hash, which only the program
    of that SHA-256 may use: the hash's arguments as the map is made; the
    program it names, by descriptor, by value and by index in fd_array;
@@ -5638,12 +5645,93 @@ static int case_null_checks(void) {
 #undef INDEX
 #undef AT_INDEX
 
+/* bpf-prog-tail-call. */
+#define TAIL_CALL 12
+static int tail_count, tail_jumps;
+/* A program that adds 1 to the count, calls the program at the index that
+   `index` puts in R3, and gives 7 if it comes back (R0 set unless not
+   `set`). */
+static int counting(const struct insn *index, unsigned n, int set) {
+    struct insn head[] = {MOV_REG(6, 1), KEY4(tail_count), CALL(LOOKUP), JEQ(0, 0, 3), LDX_DW(1, 0, 0),
+                          ADD(1, 1), STX_DW(0, 1, 0), MOV_REG(1, 6), LD_MAP(2, tail_jumps)};
+    struct insn tail[] = {CALL(TAIL_CALL), MOV(0, 7), EXIT()};
+    struct insn p[32];
+    unsigned at = COUNT(head);
+    memcpy(p, head, sizeof head);
+    memcpy(p + at, index, n * sizeof *index);
+    at += n;
+    memcpy(p + at, tail, sizeof tail);
+    at += COUNT(tail);
+    if (!set) p[at - 2] = p[at - 1], at--;
+    memset(log_text, 0, sizeof log_text);
+    return load(p, at);
+}
+#define COUNTING(set, ...)                                      \
+    ({                                                          \
+        struct insn index_[] = {__VA_ARGS__};                   \
+        counting(index_, COUNT(index_), set);                   \
+    })
+static uint64_t runs_so_far(void) {
+    uint64_t v = 0;
+    elem(1, tail_count, 0, (uint32_t *)&v, 0);
+    return v;
+}
+static void runs(const char *name, int prog) {
+    uint64_t before = runs_so_far();
+    uint32_t r0 = 0;
+    long r = run_once(prog, &r0);
+    say("%s: run %ld, R0 %u, runs %llu", name, r, r0, (unsigned long long)(runs_so_far() - before));
+}
+static int case_tail_call(void) {
+    tail_count = map(2, 4, 8, 1, 0);
+    tail_jumps = map(3, 4, 4, 2, 0);
+    say("maps %d", tail_count > 0 && tail_jumps > 0);
+    int to_itself = COUNTING(1, MOV(3, 0));
+    uint32_t value = (uint32_t)to_itself;
+    say("loaded %d, in slot 0 %ld", to_itself > 0, elem(2, tail_jumps, 0, &value, 0));
+    runs("to itself", to_itself);
+    runs("an empty slot", COUNTING(1, MOV(3, 1)));
+    runs("past the end", COUNTING(1, MOV(3, 2)));
+    runs("an index of 64 bits", COUNTING(1, LD64(3, 1ull << 32)));
+    /* On a socket: the packet keeps 7 bytes. */
+    int pair[2];
+    if (socketpair(AF_UNIX, SOCK_DGRAM, 0, pair)) return 1;
+    say("attached %d", attach(pair[1], to_itself));
+    uint64_t before = runs_so_far();
+    through("through a socket", pair[0], pair[1], 16);
+    say("  runs %llu", (unsigned long long)(runs_so_far() - before));
+    /* The verifier: R0 is not set by the call. */
+    say("R0 after it: %d", COUNTING(0, MOV(3, 0)));
+    reason();
+    /* Its arguments. A map of another type: the line runs into the
+       statistics, cut at their first word. */
+    struct insn not_context[] = {MOV(1, 1), LD_MAP(2, tail_jumps), MOV(3, 0), CALL(TAIL_CALL), MOV(0, 0),
+                                 EXIT()};
+    say("not the context: %d", load(not_context, COUNT(not_context)));
+    reason();
+    struct insn no_index[] = {LD_MAP(2, tail_jumps), CALL(TAIL_CALL), MOV(0, 0), EXIT()};
+    say("no index: %d", load(no_index, COUNT(no_index)));
+    reason();
+    struct insn other_map[] = {LD_MAP(2, tail_count), MOV(3, 0), CALL(TAIL_CALL), MOV(0, 0), EXIT()};
+    say("another map: %d", load(other_map, COUNT(other_map)));
+    /* Linux writes each instruction before it at level 1, so the line is
+       the one the statistics are in, from its start. */
+    const char *stats = strstr(log_text, "processed");
+    const char *start = stats;
+    while (start && start > log_text && start[-1] != '\n') start--;
+    say("  log %.*s", stats ? (int)(stats - start) + 9 : 0, start ? start : "");
+    return 0;
+}
+#undef COUNTING
+#undef TAIL_CALL
+
 int main(int argc, char **argv) {
     const char *mode = argc > 1 ? argv[1] : "";
     alarm(20);
     if (!strcmp(mode, "bpf-prog-verify")) return case_verify();
     if (!strcmp(mode, "bpf-prog-maps")) return case_maps();
     if (!strcmp(mode, "bpf-prog-array")) return case_prog_array();
+    if (!strcmp(mode, "bpf-prog-tail-call")) return case_tail_call();
     if (!strcmp(mode, "bpf-prog-excl")) return case_excl();
     if (!strcmp(mode, "bpf-prog-map-hash")) return case_map_hash();
     if (!strcmp(mode, "bpf-prog-context")) return case_context();

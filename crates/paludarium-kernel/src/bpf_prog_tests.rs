@@ -2470,6 +2470,110 @@ fn a_map_only_fd_array_binds_lasts_as_long_as_its_program() {
     assert_eq!(first_id(&mut e), None);
 }
 
+/// `bpf_tail_call` goes to the program at the index, at most 33 times in a
+/// run, and goes on past the end or at an empty slot; the verifier checks
+/// its arguments, and R0 is not set by it.
+#[test]
+fn a_tail_call_goes_to_the_program_at_the_index_at_most_33_times() {
+    const PROG_ARRAY: u32 = 3;
+    let mut e = Env::new();
+    let count = e.map(2, 4, 8, 1, 0);
+    let jumps = e.map(PROG_ARRAY, 4, 4, 2, 0);
+    assert!(count >= 0 && jumps >= 0, "{count} {jumps}");
+    let log = |e: &mut Env| {
+        let log = e.get(LOG, 256);
+        String::from_utf8_lossy(&log[..log.iter().position(|&b| b == 0).unwrap()]).into_owned()
+    };
+    let load = |e: &mut Env, insns: &[Insn]| {
+        e.put(LOG, &[0; 256]);
+        e.load_with(insns, &ProgAttr::logged(insns.len() as u32))
+    };
+    // A program that adds 1 to the count, then calls the program at the
+    // index R3 is given by `index`, and gives 7 if it comes back.
+    let counting = |index: &[Insn]| {
+        let mut p = vec![mov_reg(6, 1)];
+        p.extend(key4(count));
+        p.extend([
+            call(1),
+            jeq(0, 0, 3),
+            ldx_dw(1, 0, 0),
+            add(1, 1),
+            stx_dw(0, 1, 0),
+            mov_reg(1, 6),
+            i(0x18, 2, 1, 0, jumps as i32),
+            i(0, 0, 0, 0, 0),
+        ]);
+        p.extend(index);
+        p.extend([call(12), mov(0, 7), exit()]);
+        p
+    };
+    let runs = |e: &mut Env, program: i64| {
+        e.put(ATTR, &[0; 32]);
+        e.put(IN, &0u32.to_le_bytes());
+        let mut a = [0u8; 32];
+        a[..4].copy_from_slice(&(count as u32).to_le_bytes());
+        a[8..16].copy_from_slice(&IN.to_le_bytes());
+        a[16..24].copy_from_slice(&OUT.to_le_bytes());
+        // The count before and after the run.
+        e.put(ATTR, &a);
+        assert_eq!(e.call(BPF, [1, ATTR, 32, 0, 0, 0]), 0);
+        let before = e.get(OUT, 8);
+        e.packet([0; 6], 0x0806, 64);
+        let ran = e.test_run(&TestRun::of(program, 64));
+        assert_eq!(ran.result, 0);
+        e.put(ATTR, &a);
+        assert_eq!(e.call(BPF, [1, ATTR, 32, 0, 0, 0]), 0);
+        let after = u64::from_le_bytes(e.get(OUT, 8).try_into().unwrap());
+        let before = u64::from_le_bytes(before.try_into().unwrap());
+        (ran.retval, after - before)
+    };
+    let to_itself = load(&mut e, &counting(&[mov(3, 0)]));
+    assert!(to_itself >= 0, "{to_itself}: {}", log(&mut e));
+    // The array's slot 0 holds it: it runs once and 33 times again, then
+    // goes on.
+    e.put(IN, &0u32.to_le_bytes());
+    e.put(OUT, &(to_itself as u32).to_le_bytes());
+    let mut a = [0u8; 32];
+    a[..4].copy_from_slice(&(jumps as u32).to_le_bytes());
+    a[8..16].copy_from_slice(&IN.to_le_bytes());
+    a[16..24].copy_from_slice(&OUT.to_le_bytes());
+    e.put(ATTR, &a);
+    assert_eq!(e.call(BPF, [2, ATTR, 32, 0, 0, 0]), 0);
+    assert_eq!(runs(&mut e, to_itself), (7, 34));
+    // An empty slot, an index past the end, and one whose low 32 bits are
+    // 0, which is the index: the program there runs 33 times after it.
+    let empty = load(&mut e, &counting(&[mov(3, 1)]));
+    assert_eq!(runs(&mut e, empty), (7, 1));
+    let past = load(&mut e, &counting(&[mov(3, 2)]));
+    assert_eq!(runs(&mut e, past), (7, 1));
+    let wide = load(&mut e, &counting(&ld64(3, 1 << 32)));
+    assert_eq!(runs(&mut e, wide), (7, 34));
+    // R0 is not set by the call.
+    let mut no_r0 = counting(&[mov(3, 0)]);
+    no_r0.remove(no_r0.len() - 2);
+    assert_eq!(load(&mut e, &no_r0), -13);
+    assert!(log(&mut e).starts_with("R0 !read_ok\n"), "{}", log(&mut e));
+    // The arguments: the context, a map, and anything.
+    let mut not_context = counting(&[mov(3, 0)]);
+    not_context[11] = mov(1, 1);
+    assert_eq!(load(&mut e, &not_context), -13);
+    let line = log(&mut e);
+    assert!(line.starts_with("R1 type=scalar expected=ctx\n"), "{line}");
+    let mut no_index = counting(&[]);
+    no_index.insert(0, mov(3, 0));
+    assert_eq!(load(&mut e, &no_index), -13);
+    assert!(log(&mut e).starts_with("R3 !read_ok\n"), "{}", log(&mut e));
+    // A map of another type: a line Linux ends with no newline.
+    let mut other_map = counting(&[mov(3, 0)]);
+    other_map[12] = i(0x18, 2, 1, 0, count as i32);
+    assert_eq!(load(&mut e, &other_map), -22);
+    let line = log(&mut e);
+    assert!(
+        line.starts_with("expected prog array map for tail callprocessed "),
+        "{line}"
+    );
+}
+
 /// A program array (`BPF_MAP_TYPE_PROG_ARRAY`) holds programs by index,
 /// given by their descriptors and looked up as their IDs. The first program
 /// it meets, as a value or as a program that names it, is its owner, whose

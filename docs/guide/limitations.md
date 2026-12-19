@@ -816,13 +816,16 @@ still follow 7.0 and are moving to master
   on Linux, but one to another file (a terminal, among others) gives
   `EFAULT`, where Linux's write to many of them takes the bytes before the
   page and returns their count. A TCP send takes the whole pieces before
-  the one with such a page, as Linux copies a piece at a time, but counts
-  each send's 32 KiB page fragments from a new page, after the unsent bytes
-  it goes on with. Linux's page fragment belongs to the thread, is shared
-  by its sockets, and goes on in a page while bytes copied into it before
-  are not yet read, so a send after another whose bytes are still unread
-  can stop at another count there. A connection the host carries is cut
-  into pieces of 32768 bytes. A datagram longer than its
+  the one with such a page, as Linux copies a piece at a time into the
+  thread's 32 KiB page fragment, which goes on in a page while bytes copied
+  into it are not yet acknowledged or read. A received buffer holds its
+  page here until its last byte is read; Linux frees one once it is read
+  whole, and joins received buffers in ways not followed here, so a page
+  can start again sooner or later there. UDP's and IPv6's paged appends,
+  which take from the same page fragment on Linux, do not move it here,
+  and the 4 KiB page Linux falls back to when it has no 32 KiB one is not
+  followed. A connection the host carries is cut into pieces of 32768
+  bytes. A datagram longer than its
   socket ever sends (UDP, netlink, an AF_UNIX datagram or packet socket) is
   `EMSGSIZE` before a byte of it is read, as on Linux: only the checks Linux
   makes first come before it, such as an IPv6 route, netlink's permission

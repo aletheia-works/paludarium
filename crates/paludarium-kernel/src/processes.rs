@@ -7104,6 +7104,8 @@ impl Kernel {
             // And the thread's pending signals: `de_thread` frees only the
             // other threads, with what is pending for each of them.
             pending: std::mem::take(&mut thread.state.pending),
+            // The task, and so its page fragment, stays.
+            fragment: std::mem::take(&mut thread.state.fragment),
             cpu,
             personality,
             arrivals: thread.state.arrivals,

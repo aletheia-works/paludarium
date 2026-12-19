@@ -4457,14 +4457,50 @@ impl InetSocket {
         self.send(buf, None, (Push::default(), None), ids)
     }
     /// [`sent_before_fault`] with this TCP socket's size goal and unsent
-    /// bytes on its loopback connection, or for one the host carries with
-    /// [`crate::tcp_info::SND_MSS`] and none.
-    pub(crate) fn sent_before_fault(&self, readable: usize, len: usize) -> usize {
-        let (goal, tail) = Self::joined(&self.lock())
-            .map_or((crate::tcp_info::SND_MSS, 0), |(link, side)| {
-                link.send_room(side)
-            });
-        sent_before_fault(goal, tail, readable, len)
+    /// bytes on its loopback connection and the thread's `fragment`, or for
+    /// one the host carries with [`crate::tcp_info::SND_MSS`], none, and
+    /// a new page: the host's kernel holds its pages.
+    pub(crate) fn sent_before_fault(
+        &self,
+        fragment: &PageFragment,
+        readable: usize,
+        len: usize,
+    ) -> usize {
+        let joined = Self::joined(&self.lock());
+        let (goal, tail, page) = match joined {
+            Some((link, side)) => {
+                let (goal, tail) = link.send_room(side);
+                (goal, tail, fragment.start())
+            }
+            None => (crate::tcp_info::SND_MSS, 0, 0),
+        };
+        sent_before_fault(goal, tail, page, readable, len)
+    }
+    /// `write` of `bytes` to this socket, which for one on a loopback
+    /// connection copies its pieces into the thread's `fragment`
+    /// ([`PageFragment`]) and moves it past them.
+    pub(crate) fn sent_through(
+        &self,
+        fragment: &mut PageFragment,
+        bytes: &[u8],
+        write: impl FnOnce(&[u8]) -> Result<usize, Errno>,
+    ) -> Result<usize, Errno> {
+        let joined = if self.datagram {
+            None
+        } else {
+            Self::joined(&self.lock())
+        };
+        let Some((link, side)) = joined else {
+            return write(bytes);
+        };
+        let page = fragment.start();
+        let (goal, tail) = link.send_room(side);
+        let n = write(bytes)?;
+        if n > 0 {
+            let (_, after, new) = pieces(goal, tail, page, n as u64, n as u64);
+            fragment.copied(page, (after, new), (&link, side, link.written(side)));
+        }
+        Ok(n)
     }
     /// Sends `bytes` as `push` says, the last of them urgent with
     /// `MSG_OOB`: a TCP socket
@@ -9144,21 +9180,33 @@ fn send(
 /// or not at all (`copy_from_iter_full`), and returns the pieces before the
 /// one that faults. A piece ends where its buffer (`skb`) holds `goal`
 /// bytes, counting the `tail` bytes of an unsent one the send goes on in,
-/// or where the 32 KiB page fragment it is copied into ends; a new page
-/// comes when fewer than 32 bytes are left of one (`sk_page_frag_refill`).
-/// The fragment is taken as starting with that unsent buffer.
-pub(crate) fn sent_before_fault(goal: u32, tail: u64, readable: usize, len: usize) -> usize {
-    const FRAGMENT: u64 = 32 * 1024;
+/// or where the 32 KiB page fragment it is copied into ends, which the send
+/// finds at `page`; a new page comes when fewer than 32 bytes are left of
+/// one (`skb_page_frag_refill`).
+pub(crate) fn sent_before_fault(
+    goal: u32,
+    tail: u64,
+    page: u64,
+    readable: usize,
+    len: usize,
+) -> usize {
+    pieces(goal, tail, page, readable as u64, len as u64).0 as usize
+}
+/// The size of a page fragment: an order-3 page (`SKB_FRAG_PAGE_ORDER`).
+const FRAGMENT: u64 = 32 * 1024;
+/// The pieces of [`sent_before_fault`]: the bytes that go, where in its
+/// page the fragment is after them, and whether it took a new page.
+fn pieces(goal: u32, tail: u64, mut page: u64, readable: u64, len: u64) -> (u64, u64, bool) {
     let goal = u64::from(goal.max(1));
-    let (readable, len) = (readable as u64, len as u64);
-    let (mut buffer, mut page) = (tail % goal, tail % FRAGMENT);
-    let mut copied = 0;
+    let mut buffer = tail % goal;
+    let (mut copied, mut new) = (0, false);
     while copied < len {
         if buffer == goal {
             buffer = 0;
         }
         if page + 32 > FRAGMENT {
             page = 0;
+            new = true;
         }
         let piece = (goal - buffer).min(len - copied).min(FRAGMENT - page);
         if copied + piece > readable {
@@ -9168,7 +9216,75 @@ pub(crate) fn sent_before_fault(goal: u32, tail: u64, readable: usize, len: usiz
         buffer += piece;
         page += piece;
     }
-    copied as usize
+    (copied, page, new)
+}
+/// The page a thread copies its TCP sends into (`current->task_frag`),
+/// shared by every socket it sends on: where the next copy goes in it, and
+/// the connections whose bytes there are not yet acknowledged or not yet
+/// read, each with its side and the end of its last bytes in the page in
+/// that side's stream. Those bytes' buffers hold the page, so a send goes
+/// on in it after them; once none holds it, a send starts it again
+/// (`skb_page_frag_refill`). Linux frees a received buffer only once it is
+/// read whole, which is taken here as its last byte being read.
+#[derive(Default)]
+pub(crate) struct PageFragment {
+    offset: Option<u64>,
+    holders: Vec<(std::sync::Weak<Link>, usize, u64)>,
+}
+/// A new task starts with no page (`copy_process`).
+impl Clone for PageFragment {
+    fn clone(&self) -> Self {
+        Self::default()
+    }
+}
+/// Fragments do not tell threads apart.
+impl PartialEq for PageFragment {
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
+}
+impl Eq for PageFragment {}
+impl std::fmt::Debug for PageFragment {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PageFragment")
+            .field("offset", &self.offset)
+            .field("holders", &self.holders.len())
+            .finish()
+    }
+}
+impl PageFragment {
+    /// Where the next copy goes in the page: after the bytes copied there
+    /// while a buffer holds it, else at its start.
+    pub(crate) fn start(&self) -> u64 {
+        let held = self
+            .holders
+            .iter()
+            .any(|(link, side, end)| link.upgrade().is_some_and(|link| link.holds(*side, *end)));
+        self.offset.filter(|_| held).unwrap_or(0)
+    }
+    /// A send from `page` copied pieces that leave the fragment at
+    /// `after`, in a `new` page, into `side` of `link` up to `end`.
+    fn copied(
+        &mut self,
+        page: u64,
+        (after, new): (u64, bool),
+        (link, side, end): (&Arc<Link>, usize, u64),
+    ) {
+        if new || page == 0 {
+            self.holders.clear();
+        } else {
+            self.holders.retain(|(link, side, end)| {
+                link.upgrade().is_some_and(|link| link.holds(*side, *end))
+            });
+        }
+        self.offset = Some(after);
+        match self.holders.iter_mut().find(|(held, held_side, _)| {
+            *held_side == side && std::ptr::eq(held.as_ptr(), Arc::as_ptr(link))
+        }) {
+            Some(holder) => holder.2 = end,
+            None => self.holders.push((Arc::downgrade(link), side, end)),
+        }
+    }
 }
 /// How many bytes of `segments`, `len` in all, a TCP send takes: all of
 /// them when they can all be read, else the pieces before the fault
@@ -9198,7 +9314,7 @@ fn stream_sendable(
         .iter()
         .find_map(|&(base, length)| c.copy_checked(base, length, false).err())
         .unwrap_or(Errno::EFAULT);
-    match socket.sent_before_fault(readable.min(len), len) {
+    match socket.sent_before_fault(&c.process.fragment, readable.min(len), len) {
         0 => Err(error),
         take => Ok(take),
     }
@@ -9304,13 +9420,14 @@ fn send_with(
         stream_control(control)?
     };
     let ids = (c.process.credentials.uid, c.process.credentials.gid);
-    crate::files::write_with(
+    crate::files::write_total(
         c,
         file,
-        bytes,
+        bytes.len(),
         flags & MSG_NOSIGNAL != 0,
         flags & MSG_DONTWAIT != 0,
-        |part| {
+        |c, done| {
+            let part = &bytes[done..];
             if socket.datagram {
                 return socket.send_datagram((part, past_packet, faulted), to, ids, control);
             }
@@ -9320,7 +9437,9 @@ fn send_with(
                 end_of_record: flags & MSG_EOR != 0,
                 ..Push::default()
             };
-            socket.send(part, to, (push, record), ids)
+            socket.sent_through(&mut c.process.fragment, part, |part| {
+                socket.send(part, to, (push, record), ids)
+            })
         },
     )
 }

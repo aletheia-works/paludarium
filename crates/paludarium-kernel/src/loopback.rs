@@ -557,6 +557,16 @@ impl Link {
     pub(crate) fn send_room(&self, side: usize) -> (u32, u64) {
         self.flows().send_room(side)
     }
+    /// The end of what `side` has written to its stream (`write_seq`).
+    pub(crate) fn written(&self, side: usize) -> u64 {
+        self.flows().written(side)
+    }
+    /// Whether bytes of `side`'s stream before `end` are still held, as
+    /// buffers hold the pages they are in: not yet acknowledged, or not yet
+    /// read by the peer; none are once either side was reset.
+    pub(crate) fn holds(&self, side: usize, end: u64) -> bool {
+        self.first.load(Ordering::SeqCst) != RESET && self.flows().holds(side, end)
+    }
     /// What `side`'s writes go with from now on.
     pub(crate) fn sending(&self, side: usize, push: Push) {
         self.flows().sending(side, push);

@@ -1745,6 +1745,8 @@ mod linux {
         // makes a network namespace with `lo` up (CAP_SYS_ADMIN, CAP_NET_ADMIN).
         tcp_ack_timer => ("tcp-ack-timer", "tcp-ack-timer", root, latest),
         // Makes a network namespace with `lo` up (CAP_SYS_ADMIN, CAP_NET_ADMIN).
+        tcp_send_pages => ("tcp-send-pages", "tcp-send-pages", root),
+        // Makes a network namespace with `lo` up (CAP_SYS_ADMIN, CAP_NET_ADMIN).
         tcp_timers => ("tcp-timers", "tcp-timers", root),
         // Makes a network namespace with `lo` up (CAP_SYS_ADMIN, CAP_NET_ADMIN).
         tcp_tx_timestamps => ("tcp-tx-timestamps", "tcp-tx-timestamps", root),

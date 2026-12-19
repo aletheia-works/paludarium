@@ -1188,6 +1188,8 @@ pub(crate) fn account_cpu(
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ThreadState {
     pub pid: u32,
+    /// The page its TCP sends are copied into.
+    pub(crate) fragment: crate::inet::PageFragment,
     pub signal_actions: BTreeMap<i32, SignalAction>,
     pub signal_mask: u64,
     /// One-time original mask for a signal interrupting epoll_pwait.

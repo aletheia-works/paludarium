@@ -5,7 +5,7 @@
 //! none of a read's packet ends.
 use super::{
     MAX_RW_COUNT, O_APPEND, O_PATH, REGULAR, buffer, iovecs_checked, offset_argument, read_at,
-    read_limit, read_waiting, size_room, write_at, write_io,
+    read_limit, read_waiting, size_room, write_at, write_io_spliced,
 };
 use crate::sockets::{PipeBuf, PipeEnd};
 use crate::syscalls::Context;
@@ -345,7 +345,7 @@ fn from_pipe(
         } else if at_offset {
             write_at(output, start + done, piece, Some(&c.process.credentials)).map(|n| n as u64)
         } else {
-            write_io(c, output, piece, false)
+            write_io_spliced(c, output, piece, false)
         };
         match written {
             Ok(0) => break,

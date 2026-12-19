@@ -5129,7 +5129,7 @@ fn send(
         while sent < count {
             let want = usize::try_from(count - sent).map_or(piece.len(), |n| n.min(piece.len()));
             let written = read_at(&input, from + sent, &mut piece[..want])
-                .and_then(|read| Ok((read, write_io(c, &output, &piece[..read], false)?)));
+                .and_then(|read| Ok((read, write_io_spliced(c, &output, &piece[..read], false)?)));
             let (read, written) = match written {
                 Ok(counts) => counts,
                 Err(_) if sent > 0 => break,
@@ -5737,7 +5737,7 @@ fn written_from<'s>(
         } else if let Some(socket) = crate::inet::of(file).filter(|s| s.is_stream()) {
             // TCP sends the pieces before the one that faults.
             let error = faulted(c);
-            take = socket.sent_before_fault(readable.min(len), len);
+            take = socket.sent_before_fault(&c.process.fragment, readable.min(len), len);
             if take == 0 {
                 return Err(error);
             }
@@ -9409,6 +9409,20 @@ pub(crate) fn write_io(
 ) -> Result<u64, Errno> {
     write_io_with(c, file, bytes, nosignal, false)
 }
+/// [`write_io`] of pages that a pipe or a file gives: a socket takes them as
+/// they are (`MSG_SPLICE_PAGES`), not copied into the thread's page
+/// fragment ([`crate::inet::PageFragment`]), which stays as it was.
+pub(crate) fn write_io_spliced(
+    c: &mut Context<'_>,
+    file: &Arc<dyn FileHandle>,
+    bytes: &[u8],
+    nosignal: bool,
+) -> Result<u64, Errno> {
+    let fragment = std::mem::take(&mut c.process.fragment);
+    let written = write_io(c, file, bytes, nosignal);
+    c.process.fragment = fragment;
+    written
+}
 /// [`write_io`] that, with `dontwait` (`RWF_NOWAIT`), does not wait.
 fn write_io_with(
     c: &mut Context<'_>,
@@ -9446,8 +9460,10 @@ fn write_io_with(
     {
         socket.landlock_send(c, None, 0)?;
         let ids = (c.process.credentials.uid, c.process.credentials.gid);
-        return write_with(c, file, bytes, nosignal, dontwait, |b| {
-            socket.write_as(b, ids)
+        return write_total(c, file, bytes.len(), nosignal, dontwait, |c, done| {
+            socket.sent_through(&mut c.process.fragment, &bytes[done..], |b| {
+                socket.write_as(b, ids)
+            })
         });
     }
     let written = write_with(c, file, bytes, nosignal, dontwait, |b| file.write(b))?;

@@ -1193,6 +1193,11 @@ impl Flows {
     pub(crate) fn dead(&self, side: usize) -> bool {
         self.dead[side]
     }
+    /// Whether bytes of `side`'s stream before `end` are not yet
+    /// acknowledged, or not yet read by the peer.
+    pub(crate) fn holds(&self, side: usize, end: u64) -> bool {
+        self.sides[side].una < end || self.sides[1 - side].copied < end
+    }
     /// The size goal of `side`'s sends (`tcp_send_mss`) and how many bytes
     /// of its last buffer are not sent yet and open to more
     /// (`tcp_write_queue_tail`), which a send goes on in first: none after

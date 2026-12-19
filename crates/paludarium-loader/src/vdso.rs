@@ -542,6 +542,10 @@ impl PageSource for VdsoPages {
     fn vma_flags(&self, flags: u64) -> u64 {
         (flags & !vm::ACCOUNT) | vm::DONTEXPAND
     }
+    /// Linux's `vdso_fault` gives every process the same pages.
+    fn shared_by_machine(&self) -> bool {
+        true
+    }
     /// Linux's `vdso_mremap`.
     fn vdso(&self) -> bool {
         true
@@ -592,6 +596,11 @@ impl PageSource for VvarPages {
     }
     fn writable(&self, _: u64) -> bool {
         false
+    }
+    /// Linux's `vvar_fault` gives every process the same pages of the
+    /// vDSO's data; `[vvar_vclock]` has none.
+    fn shared_by_machine(&self) -> bool {
+        self.kind & vm::PFNMAP == 0
     }
     fn vma_flags(&self, flags: u64) -> u64 {
         (flags & !(vm::ACCOUNT | vm::MAYWRITE | vm::MAYEXEC))

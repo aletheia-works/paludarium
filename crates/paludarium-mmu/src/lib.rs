@@ -2945,6 +2945,12 @@ pub trait PageSource: Send + Sync {
     fn vdso(&self) -> bool {
         false
     }
+    /// Whether every process of the machine maps the same pages of this
+    /// memory, as on Linux the vDSO's code and data: `smaps` counts a page
+    /// of it as shared, and the process's share of it rounds to nothing.
+    fn shared_by_machine(&self) -> bool {
+        false
+    }
     /// Whether a VMA of this memory may be split (the VMA's
     /// `vm_ops->may_split`): a perf event's ring buffer's and the vDSO's
     /// (`special_mapping_split`) may not, so that an `munmap`, `mprotect`, `mremap`, `madvise` or `mseal` that would
@@ -4481,7 +4487,9 @@ impl AddressSpaceData {
     /// written ([`Page::pristine`]). The page cache's pages are dirty when a store
     /// changed them since they were written back. A page that more than one
     /// entry maps ([`FrameCell::maps`]) is shared, and counts in `pss` for
-    /// its share, as `smaps_account` takes the precise map count.
+    /// its share, as `smaps_account` takes the precise map count; a page of
+    /// memory the whole machine shares ([`PageSource::shared_by_machine`])
+    /// is shared, with no share.
     fn usage(&self, start: u64, end: u64) -> Usage {
         let mut usage = Usage::default();
         if end <= start {
@@ -4515,7 +4523,17 @@ impl AddressSpaceData {
                 usage.anonymous += u64::from(anonymous);
                 let maps = u64::from(entry.frame.maps().max(1));
                 usage.mapcount_max = usage.mapcount_max.max(maps);
-                let pss = (PAGE_SIZE << Usage::PSS_SHIFT) / maps;
+                // A page a write copied is the process's own.
+                let machine = !shared
+                    && !anonymous
+                    && self
+                        .backing_at(page)
+                        .is_some_and(|backing| backing.source.shared_by_machine());
+                let pss = if machine {
+                    0
+                } else {
+                    (PAGE_SIZE << Usage::PSS_SHIFT) / maps
+                };
                 usage.pss += pss;
                 if dirty {
                     usage.pss_dirty += pss;
@@ -4534,7 +4552,7 @@ impl AddressSpaceData {
                 } else {
                     usage.pss_file += pss;
                 }
-                match (maps >= 2, dirty) {
+                match (maps >= 2 || machine, dirty) {
                     (true, false) => usage.shared_clean += 1,
                     (true, true) => usage.shared_dirty += 1,
                     (false, false) => usage.private_clean += 1,

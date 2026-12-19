@@ -80,9 +80,11 @@ paludarium は、まだ若いプロジェクトです。次のことは、今は
   時刻が入っていますが、ここでは何も読みません。`__vdso_getrandom` と
   `__vdso_sgx_enter_enclave`（とその弱い別名）はありません。前者の約束事（C ライブラリーが
   求める不透明な状態）はシステムコールのものではなく、SGX はエミュレートしないためで、
-  C ライブラリーは `getrandom(2)` を使います。`smaps` は、触った `[vdso]` のページを
-  そのプロセス自身のもの（`Private_Clean`）として数えます。Linux ではすべてのプロセスで
-  共有されます（`Shared_Clean`、`Pss` は 0）。`[vvar]` のページも同じです。
+  C ライブラリーは `getrandom(2)` を使います。`smaps` は、触った `[vvar]` と `[vdso]` の
+  ページを、Linux と同じくすべてのプロセスで共有したものとして数えます（`Shared_Clean`、
+  `Pss` は 0）。ただし time namespace では `[vvar]` のページ 0 もそう数えます。Linux では
+  そのページは namespace 自身のもので、その namespace のプロセスだけが共有します。これは
+  実装中です。
   `[vvar]` は Linux master と同じで、差分テストでは比べません。7.0 では
   `VM_IO | VM_PFNMAP` なので、`mlock` はページを用意せず、`MADV_DONTNEED` は `EINVAL` で、
   `get_user_pages` では届かず、ページ 1 と 3 はバスエラーです。`[vdso]` は、

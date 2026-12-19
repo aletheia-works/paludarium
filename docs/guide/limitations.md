@@ -93,9 +93,10 @@ still follow 7.0 and are moving to master
   `__vdso_sgx_enter_enclave` (and their weak aliases) are not there: the
   first's contract, the opaque state a C library asks it for, is not a
   system call's, and SGX is not emulated; a C library falls back to
-  `getrandom(2)`. `smaps` counts a touched page of `[vdso]` as the process's
-  own (`Private_Clean`), where Linux's is shared by every process
-  (`Shared_Clean`, `Pss` 0), and one of `[vvar]` too. `[vvar]` is as in Linux
+  `getrandom(2)`. `smaps` counts a touched page of `[vvar]` and `[vdso]` as
+  shared by every process (`Shared_Clean`, `Pss` 0), as Linux does, but in
+  a time namespace `[vvar]`'s page 0 too, which on Linux is the namespace's
+  own, shared only by its processes; this is being implemented. `[vvar]` is as in Linux
   master, which the differential tests do not compare: in 7.0 it is
   `VM_IO | VM_PFNMAP`, so `mlock` does not fill it, `MADV_DONTNEED` is
   `EINVAL`, `get_user_pages` never reaches it, and its pages 1 and 3 are a bus

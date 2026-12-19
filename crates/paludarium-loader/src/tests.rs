@@ -407,6 +407,37 @@ fn the_vdso_and_its_data_lie_together_below_the_interpreter() {
     assert_eq!(at, image.interpreter_base + 0x1000);
 }
 
+/// A touched page of `[vvar]` or `[vdso]` is shared by the whole machine,
+/// as every process on Linux maps the same pages: `Shared_Clean`, with no
+/// `Pss`.
+#[test]
+fn the_vdso_s_pages_are_shared_by_the_whole_machine() {
+    let fs = files(&[
+        ("/prog", asks_for(elf::ET_EXEC, 0x401000, b"/ld\0")),
+        ("/ld", linker()),
+    ]);
+    let mut mem = AddressSpace::new();
+    let image = load_with(&fs, b"/prog", &start(&[], &[]), &mut mem, &mut |name| {
+        Ok((name.to_vec().into(), None))
+    })
+    .unwrap();
+    let vvar = image.vdso - 6 * PAGE_SIZE;
+    for at in [vvar, vvar + 2 * PAGE_SIZE, image.vdso] {
+        mem.read(GuestAddr(at), &mut [0]).unwrap();
+        let usage = mem.view().usage(at, at + PAGE_SIZE).unwrap();
+        assert_eq!(
+            (
+                usage.resident,
+                usage.shared_clean,
+                usage.private_clean,
+                usage.pss
+            ),
+            (1, 1, 0, 0),
+            "{at:#x}"
+        );
+    }
+}
+
 /// `[vvar]` is of pages as Linux master's (`VM_MIXEDMAP`; `VM_IO |
 /// VM_PFNMAP` in 7.0): each reads, `MADV_DONTNEED` drops them, and an
 /// access from outside reaches one that is there, as a remote fault brings

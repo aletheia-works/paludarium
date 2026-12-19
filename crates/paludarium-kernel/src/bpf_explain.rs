@@ -1,9 +1,11 @@
 //! The explanation Linux master's verifier writes after the line that says
 //! why it refuses a program, at log level 1 (since 5ad746166341): its kind
 //! and problem, the reason, where it is with the instructions around it,
-//! and what to do. Here for the refusals of the program's shape and of
-//! what a program may not use; those of the registers, memory and the
-//! rest have none yet (`docs/guide/limitations.md`).
+//! and what to do. Here for the refusals of the program's shape, of what a
+//! program may not use, and of some of a path's registers and memory, with
+//! what the path did before (its causes, from
+//! `bpf_verifier::history`); the others have none yet
+//! (`docs/guide/limitations.md`).
 //!
 //! The instructions are written as master's log writes them (`(code)`
 //! and then the operation, as `r1 += 8` or `if w2 s> 0x3 goto pc+1`),
@@ -16,6 +18,8 @@ use crate::bpf_verifier::{Insn, helper_name};
 const WIDTH: usize = 100;
 /// The instructions written before and after the one a report is about.
 const AROUND: usize = 2;
+/// The most causes written: past it, the first and last halves.
+const CAUSES: usize = 64;
 
 /// What the verifier refused, for its explanation.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -31,13 +35,28 @@ pub(crate) struct Report {
     /// What the mark under it says, after "error: ".
     pub(crate) mark: String,
     /// What to do, a paragraph.
-    pub(crate) suggestion: &'static str,
+    pub(crate) suggestion: String,
+    /// What the path did before that led to it, oldest first, for the
+    /// refusals of a path's registers and memory; none for the others,
+    /// which have no such part.
+    pub(crate) causes: Option<Vec<Cause>>,
+}
+
+/// One thing a path did that led to a refusal: the instruction, and what
+/// the mark under it says (as "update: R1 changed from ... to ...").
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Cause {
+    pub(crate) at: usize,
+    pub(crate) mark: String,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Kind {
     Structure,
     Policy,
+    RegisterType,
+    Memory,
+    Call,
 }
 
 impl Report {
@@ -54,7 +73,8 @@ impl Report {
             reason,
             at,
             mark: problem.into(),
-            suggestion,
+            suggestion: suggestion.into(),
+            causes: None,
         }
     }
 
@@ -71,7 +91,8 @@ impl Report {
             reason: format!("The {operation} is not allowed: {why}."),
             at,
             mark: format!("policy check failed for {operation}"),
-            suggestion,
+            suggestion: suggestion.into(),
+            causes: None,
         }
     }
 
@@ -81,6 +102,9 @@ impl Report {
         let kind = match self.kind {
             Kind::Structure => "Program Structure",
             Kind::Policy => "Policy",
+            Kind::RegisterType => "Register Type Safety",
+            Kind::Memory => "Memory Safety",
+            Kind::Call => "Call Type Safety",
         };
         let mut problem = self.problem.chars();
         let capital: String = problem
@@ -101,20 +125,59 @@ impl Report {
             "       |     ",
             &format!("error: {}", self.mark),
         );
-        out += "  Instruction context:\n";
-        let digits = insns.len().saturating_sub(1).to_string().len();
-        let first = self.at.saturating_sub(AROUND);
-        for i in first..=self.at + AROUND {
-            if let Some(line) = line(insns, i) {
-                let marker = if i == self.at { ">>> " } else { "    " };
-                out += &format!("  {marker}{i:>digits$} | {line}\n");
+        out += &around(insns, self.at);
+        if let Some(causes) = &self.causes {
+            out += "\nCausal path:\n";
+            if causes.is_empty() {
+                out += "  no retained diagnostic events on this path\n";
             }
+            // Past [`CAUSES`], the first and last halves, and how many
+            // between them are left out; each part after an empty line.
+            let left_out = causes.len().saturating_sub(CAUSES);
+            let (first, last) = if left_out > 0 {
+                causes.split_at(CAUSES / 2)
+            } else {
+                (&causes[..], &causes[causes.len()..])
+            };
+            let last = &last[left_out..];
+            let mut parts: Vec<String> =
+                first.iter().map(|cause| cause_text(insns, cause)).collect();
+            if left_out > 0 {
+                parts.push(format!(
+                    "  {left_out} intermediate causal-history events omitted\n"
+                ));
+            }
+            parts.extend(last.iter().map(|cause| cause_text(insns, cause)));
+            out += &parts.join("\n");
         }
         out += "\nSuggestion:\n";
-        out += &wrapped("  ", "  ", self.suggestion);
+        out += &wrapped("  ", "  ", &self.suggestion);
         out += "\n";
         out
     }
+}
+
+/// A cause: its instruction, the mark under it, and the instructions
+/// around it.
+fn cause_text(insns: &[Insn], cause: &Cause) -> String {
+    let mut out = format!("  insn {}\n", cause.at);
+    out += &wrapped("       | ^-- ", "       |     ", &cause.mark);
+    out += &around(insns, cause.at);
+    out
+}
+
+/// The instructions [`AROUND`] slots before and after `at`, with it
+/// marked: a `BPF_LD_IMM64`'s second half takes a slot and writes no line.
+fn around(insns: &[Insn], at: usize) -> String {
+    let mut out = "  Instruction context:\n".to_owned();
+    let digits = insns.len().saturating_sub(1).to_string().len();
+    for i in at.saturating_sub(AROUND)..=at + AROUND {
+        if let Some(line) = line(insns, i) {
+            let marker = if i == at { ">>> " } else { "    " };
+            out += &format!("  {marker}{i:>digits$} | {line}\n");
+        }
+    }
+    out
 }
 
 /// `text` in lines of at most [`WIDTH`] columns with their prefix, the

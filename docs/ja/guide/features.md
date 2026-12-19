@@ -7446,8 +7446,9 @@ master の動作を確かめており、本物のカーネルとは比べてい�
     属性の検索は Linux の `nla_find` と同じで、ページにあるメッセージには 0 を返します。
 
 - ログ（`log_level`、`log_buf`、`log_size`）には、プログラムを断った理由の行（Linux
-  master の言い方）、レベル 1 ではプログラムの形か helper の拒否についてそのあとに master の説明
-  （"Verification failed: " と、断った命令の前後を master のログと同じ形で書いたもの）、
+  master の言い方）、レベル 1 ではプログラムの形、helper、経路のレジスタとメモリの一部の拒否について
+  そのあとに master の説明（"Verification failed: " と、断った命令の前後を master のログと同じ形で
+  書いたもの。経路の拒否には、経路がそれまでにしたことも）、
   "processed %d insns" の行を、固定
   （`BPF_LOG_FIXED`）か回転するバッファに書きます。小さすぎるログは `ENOSPC`、マップされていない
   ページにかかるログは、はじめからそのページの前までを書いて `EFAULT` で、読み込みの結果に代わります。`log_true_size` はログの長さです。

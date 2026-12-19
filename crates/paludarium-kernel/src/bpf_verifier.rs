@@ -64,9 +64,11 @@
 //!   refuses others), so the verifier allows what Linux allows them:
 //!   pointer leaks, uninitialized stack reads and no Spectre sanitizing.
 use crate::bpf_explain::Report;
+use history::{About, Event, History};
 use paludarium_types::Errno;
 use std::rc::Rc;
 
+mod history;
 #[cfg(test)]
 mod pins;
 mod rewrite;
@@ -724,6 +726,9 @@ struct Refused {
     errno: Errno,
     line: String,
     report: Option<Box<Report>>,
+    /// What a refusal of a path's registers or memory is about, which its
+    /// explanation is written from where the path is ([`Walk::explained`]).
+    about: Option<Box<About>>,
 }
 
 type Checked<T> = Result<T, Refused>;
@@ -733,6 +738,17 @@ fn refuse<T>(errno: Errno, line: impl Into<String>) -> Checked<T> {
         errno,
         line: line.into(),
         report: None,
+        about: None,
+    })
+}
+
+/// A refusal of a path's registers or memory, which master explains.
+fn refuse_about<T>(errno: Errno, line: impl Into<String>, about: About) -> Checked<T> {
+    Err(Refused {
+        errno,
+        line: line.into(),
+        report: None,
+        about: Some(Box::new(about)),
     })
 }
 
@@ -746,6 +762,7 @@ fn refuse_explained<T>(errno: Errno, line: impl Into<String>, report: Report) ->
         errno,
         line: line.into(),
         report: Some(Box::new(report)),
+        about: None,
     })
 }
 
@@ -794,6 +811,7 @@ pub(crate) fn check_after(
         errno,
         line,
         report,
+        ..
     }) = walk.bind_fd_array(options, maps)
     {
         return Err(Rejection {
@@ -828,6 +846,7 @@ pub(crate) fn check_after(
             errno,
             line,
             report,
+            ..
         }) => Err(Rejection {
             errno,
             line,
@@ -1893,6 +1912,8 @@ struct State {
     stack: Stack,
     subprog: usize,
     callers: Vec<Caller>,
+    /// What the path did, for an explanation; no part of its identity.
+    history: History,
 }
 
 impl State {
@@ -2021,6 +2042,7 @@ impl State {
     /// the numbers, nor on how far down it wrote nothing it can tell.
     fn canonical(&self) -> State {
         let mut state = self.clone();
+        state.history = History::default();
         state.stack.trim();
         for caller in &mut state.callers {
             caller.stack.trim();
@@ -2426,6 +2448,7 @@ impl Walk {
             stack: Stack::default(),
             subprog: 0,
             callers: Vec::new(),
+            history: History::default(),
         };
         let mut pending: Vec<State> = Vec::new();
         let mut memo = Memo::new(insns);
@@ -2465,11 +2488,39 @@ impl Walk {
                     ),
                 );
             }
-            match self.step(insns, &mut state, options)? {
-                Step::Next(next) => state.insn = next,
+            let (at, frame, before) = (state.insn, state.frame(), state.regs);
+            let step = match self.step(insns, &mut state, options) {
+                Ok(step) => step,
+                Err(mut refused) => {
+                    if let Some(about) = refused.about.take() {
+                        refused.report = Some(Box::new(about.report(&state.history, insns, at)));
+                    }
+                    return Err(refused);
+                }
+            };
+            match step {
+                Step::Next(next) => {
+                    let insn = insns[at];
+                    if state.frame() == frame {
+                        let call = insn.code == class::JMP | jmp::CALL && insn.src == 0;
+                        let now = state.regs;
+                        state.history.record(at, insn, call, &before, &now);
+                    }
+                    // A conditional jump whose way is known goes one way
+                    // only, which master names as it names a fork's.
+                    let conditional = matches!(insn.class(), class::JMP | class::JMP32)
+                        && !matches!(insn.op(), jmp::JA | jmp::CALL | jmp::EXIT);
+                    if conditional {
+                        let taken = next != at + 1;
+                        state.history.push(at, Event::Branch { taken });
+                    }
+                    state.insn = next;
+                }
                 Step::Branch(fall, target, learn) => {
                     let mut other = state.clone();
                     other.insn = target;
+                    other.history.push(at, Event::Branch { taken: true });
+                    state.history.push(at, Event::Branch { taken: false });
                     match learn {
                         Learn::Nothing => {}
                         Learn::Compare(insn) => {
@@ -2920,9 +2971,15 @@ impl Walk {
                         }
                     }
                 }
-                refuse(EACCES, format!("R{ptr} invalid mem access 'scalar'"))
+                refuse_about(
+                    EACCES,
+                    format!("R{ptr} invalid mem access 'scalar'"),
+                    About::Deref(ptr),
+                )
             }
-            Reg::NotInit => refuse(EACCES, format!("R{ptr} !read_ok")),
+            Reg::NotInit => {
+                refuse_about(EACCES, format!("R{ptr} !read_ok"), About::Unreadable(ptr))
+            }
         }
     }
 }
@@ -3015,16 +3072,25 @@ impl Walk {
                 "invalid access to map value, value_size={size} off={at} size={bytes}\nR{r} {end} value is outside of the allowed memory range"
             )
         };
+        let bounds = |least_side: bool, bound: i64| About::Bounds {
+            reg: r,
+            size,
+            bytes,
+            var: at,
+            off,
+            least: least_side,
+            bound,
+        };
         let line = if below < 0 && !(0..=i64::from(i32::MAX)).contains(&least) {
             format!(
                 "R{r} min value is negative, either use unsigned index or do a if (index >=0) check."
             )
         } else if !inside(least) {
-            outside(least, "min")
+            return refuse_about(EACCES, outside(least, "min"), bounds(true, least));
         } else if above >= MAX_VAR_OFF as u64 {
             format!("R{r} unbounded memory access, make sure to bounds check any such access")
         } else if !inside(most) {
-            outside(most, "max")
+            return refuse_about(EACCES, outside(most, "max"), bounds(false, most));
         } else {
             return Ok(());
         };
@@ -3680,7 +3746,17 @@ fn ctx_arg(s: &State, r: u8, nullable: bool) -> Checked<()> {
         // Linux may know it is 0.
         Reg::Scalar(..) if nullable => gap("helper arguments the verifier does not know are 0"),
         Reg::Ptr(Ptr::Ctx(var), off) => ctx_offset(r, off, var),
-        reg => refuse(EACCES, format!("R{r} type={} expected=ctx", reg_name(reg))),
+        reg => refuse_about(
+            EACCES,
+            format!("R{r} type={} expected=ctx", reg_name(reg)),
+            About::Argument {
+                reg: r,
+                got: reg_name(reg),
+                takes: "ctx",
+                suggestion: "Pass the original program context pointer or preserve it before \
+                             modifying registers.",
+            },
+        ),
     }
 }
 
@@ -3691,9 +3767,10 @@ fn pointer_arg(s: &State, r: u8) -> Checked<()> {
     read_ok(s, r)?;
     let reg = s.regs[usize::from(r)];
     if is_zero(reg) || matches!(reg, Reg::Ptr(Ptr::MaybeNull(..), _)) {
-        return refuse(
+        return refuse_about(
             EACCES,
             format!("Possibly NULL pointer passed to trusted R{r}"),
+            About::Null(r),
         );
     }
     Ok(())
@@ -3764,7 +3841,7 @@ fn map_in(s: &State, r: u8) -> Checked<u8> {
 /// `check_reg_arg` of a source: the register has been written.
 fn read_ok(s: &State, r: u8) -> Checked<()> {
     if s.regs[usize::from(r)] == Reg::NotInit {
-        return refuse(EACCES, format!("R{r} !read_ok"));
+        return refuse_about(EACCES, format!("R{r} !read_ok"), About::Unreadable(r));
     }
     Ok(())
 }
@@ -4318,13 +4395,23 @@ fn pointer_math(
             EACCES,
             format!("R{dst} 32-bit pointer arithmetic prohibited"),
         ),
-        (_, _, Some(advice)) => refuse(
-            EACCES,
-            format!(
+        (_, _, Some(advice)) => {
+            let line = format!(
                 "R{dst} pointer arithmetic on {} prohibited{advice}",
                 ptr.name()
-            ),
-        ),
+            );
+            match ptr {
+                Ptr::Map(_) => refuse_about(
+                    EACCES,
+                    line,
+                    About::Arithmetic {
+                        reg: dst,
+                        kind: ptr.name(),
+                    },
+                ),
+                _ => refuse(EACCES, line),
+            }
+        }
         (alu::ADD | alu::SUB, true, None) => moved_pointer(insn, ptr, base, scalar, scalar_is_dst),
         _ => Ok(UNKNOWN),
     }

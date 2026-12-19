@@ -141,8 +141,14 @@
    refuses a program, at log level 1: of a jump out of its function, a
    function that does not end in an exit or a jump, an instruction no path
    reaches, a jump into the second half of a 64-bit constant, a call that
-   closes a circle of calls, and a helper a socket filter may not call. 7.0
-   writes none of it.
+   closes a circle of calls, and a helper a socket filter may not call;
+   and of a path's registers and memory, with what the path did before
+   that led to it: a register not readable, a number read through, a
+   helper's argument of another type, a map's value read past its end, and
+   a long path of changes. Master writes a map's BPF_LD_IMM64 with its
+   kernel address, so the rows whose instructions around one show it (a
+   map's pointer moved, a key that may be NULL) are unit tests'. 7.0 writes
+   none of it.
    bpf-prog-far: what Linux 7.0 decides or words otherwise than master, so
    each row of it: a function with two faults, of which master says first
    that BPF_LD_ABS or bpf_tail_call is in it; and a value's pointer moved
@@ -3306,8 +3312,16 @@ static void explained(const char *name, const struct insn *insns, unsigned count
         explained(name, insns, COUNT(insns));                   \
     } while (0)
 
+/* The same, of instructions that name a map, which are made when it is. */
+#define EXPLAINED_MAPS(name, ...)                               \
+    do {                                                        \
+        struct insn insns[] = {__VA_ARGS__};                    \
+        explained(name, insns, COUNT(insns));                   \
+    } while (0)
+
 /* Every row here needs Linux master: the case is `latest`. */
 static int case_explained(void) {
+    int array = map(2, 4, 8, 1, 0);
     EXPLAINED("a jump out of its function", I(0x05, 0, 0, 5, 0), MOV(0, 0), EXIT());
     EXPLAINED("no exit at the end", MOV(0, 0), MOV(0, 0));
     EXPLAINED("an unreachable instruction", MOV(0, 0), EXIT(), EXIT());
@@ -3317,8 +3331,32 @@ static int case_explained(void) {
     /* The circle is closed at 6: the main program's call at 1 is met first. */
     EXPLAINED("a circle of calls", I(0x85, 0, 1, 0, 5), I(0x85, 0, 1, 0, 2), MOV(0, 0), EXIT(),
               I(0x85, 0, 1, 0, 1), EXIT(), I(0x85, 0, 1, 0, -3), EXIT());
+    /* A path's registers and memory, with what it did before. */
+    EXPLAINED("a register never written", MOV_REG(0, 2), EXIT());
+    EXPLAINED("R0 at the exit", EXIT());
+    EXPLAINED("a register a call clobbers", MOV(2, 1), CALL(7), MOV_REG(0, 2), EXIT());
+    EXPLAINED("a register written on one way only", CALL(7), JEQ(0, 0, 1), MOV(3, 1), MOV_REG(0, 3),
+              EXIT());
+    EXPLAINED("a number for the context", MOV(1, 1), CALL(46), EXIT());
+    EXPLAINED("a number read through", MOV(1, 0), LDX_W(0, 1, 0), EXIT());
+    EXPLAINED("a number copied, moved and read through", CALL(7), MOV_REG(1, 0), ADD(1, 8),
+              LDX_W(0, 1, 0), EXIT());
+    EXPLAINED_MAPS("past the value", KEY4(array), CALL(LOOKUP), JEQ(0, 0, 1), LDX_DW(0, 0, 8), EXIT());
+    EXPLAINED_MAPS("past the value moved", KEY4(array), CALL(LOOKUP), JEQ(0, 0, 2), ADD(0, 4),
+                   LDX_DW(0, 0, 0), EXIT());
+    EXPLAINED_MAPS("the value at an index", KEY4(array), CALL(LOOKUP), JEQ(0, 0, 5), MOV_REG(6, 0), CALL(7),
+                   I(0x57, 0, 0, 0, 15), I(0x0f, 6, 0, 0, 0), LDX_DW(0, 6, 0), EXIT());
+    /* Seventy changes of a register: master writes the first 32 and the
+       last 32, and how many it leaves out between them. */
+    static struct insn adds[73];
+    adds[0] = (struct insn)MOV(1, 0);
+    for (int n = 1; n <= 70; n++) adds[n] = (struct insn)ADD(1, 1);
+    adds[71] = (struct insn)LDX_W(0, 1, 0);
+    adds[72] = (struct insn)EXIT();
+    explained("seventy changes", adds, COUNT(adds));
     return 0;
 }
+#undef EXPLAINED_MAPS
 
 /* Every row here needs Linux master: the case is `latest`. */
 static int case_far(void) {

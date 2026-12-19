@@ -250,13 +250,16 @@ paludarium は、まだ若いプロジェクトです。次のことは、今は
   は 0 で、TCP がメモリ不足になることもありません。`module` は、MCTP を組み込んでいる
   そのランナーと同じく、すべて `kernel` です。Linux では、ペアの AF_UNIX ソケットは、もう一方の端も閉じるまで
   `sockstat` の `used` と `protocols` で使われているものとして数えられますが、ここでは閉じたときに数えなくなります。
-  `snmp` と `snmp6` で数えるのは TCP、UDP、ICMP のカウンターだけで、ほかは 0 です。IP のパケット、ICMP の `OutErrors` と
+  `snmp` と `snmp6` で数えるのは TCP、UDP、ICMP のカウンターと IP の `OutNoRoutes` だけで、ほかは 0 です。IP のパケット、ICMP の `OutErrors` と
   `InCsumErrors`（ここでは送れないメッセージも、壊れたメッセージもないため）、TCP の `InCsumErrors`（セグメントが壊れないため）、UDP の
   `SndbufErrors`、`InCsumErrors`、`MemErrors`（ここでは送信がバッファーを使い切ることも、データグラムが壊れたり
-  メモリーが足りなくなったりすることもないため）がそうです。`netstat` の値は、`TCPWinProbe` のほかはすべて 0 です。ここでは、
+  メモリーが足りなくなったりすることもないため）がそうです。`OutNoRoutes` は、SYN への答えで、戻る経路が
+  見つからないもの（`inet_csk_route_req`）と、経路が見つからない ICMPv6 のエラー（`icmpv6_xrlim_allow`）を
+  数えません。ここでは、どこにも届かない答えは、自分の経路を探さないためです。`netstat` の値は、`TCPWinProbe` のほかはすべて 0 です。ここでは、
   ほかの `TcpExt` の項目（TCP のタイムアウト、SYN の再送、チャレンジ ACK、いっぱいになった listen の
   キューなど）も、`IpExt` の項目（IP の種類ごとのオクテットとパケット）も、`MPTcpExt` の項目
-  （MPTCP のソケットはありません）も数えません。
+  （MPTCP のソケットはありません）も数えません。`TCPRetransFail` は Linux と同じく 0 です。Linux が数えるのは、
+  経路が見つかったあとで失敗した送り直し（キューやフィルターが捨てたもの）だけで、ここにはそれがないためです。
   TCP のセグメントは、ループバックとネットワーク名前空間の間の、ゲスト自身の接続のものです。外部への接続のセグメントは
   ホストのものなので、`ActiveOpens` と `CurrEstab` だけで数え、失敗もリセットも数えません。veth デバイスから
   出て失われる SYN は、Linux と同じく、送り直すたびに `RetransSegs` に数えます。だれも答えない近隣を待つ SYN は、

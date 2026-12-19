@@ -306,14 +306,19 @@ still follow 7.0 and are moving to master
   Linux, an AF_UNIX socket of a pair stays in use, in `sockstat`'s `used`
   and in `protocols`, until the other end is closed too; here it goes when
   it is closed. Of `snmp` and `snmp6`, only TCP's, UDP's and ICMP's counters
-  count, and the rest are 0: IP's packets; ICMP's `OutErrors` and
+  and IP's `OutNoRoutes` count, and the rest are 0: IP's packets; ICMP's `OutErrors` and
   `InCsumErrors`, as no message here fails to go or is corrupted; TCP's `InCsumErrors`, as no segment is
   corrupted; and UDP's `SndbufErrors`, `InCsumErrors` and `MemErrors`, as a send here
   never runs out of buffer and no datagram is corrupted or runs out of
-  memory. Of `netstat`, every count but `TCPWinProbe` is 0: nothing here
+  memory. `OutNoRoutes` leaves out a listener's answer to a SYN that
+  finds no route back (`inet_csk_route_req`) and an ICMPv6 error that
+  finds none (`icmpv6_xrlim_allow`), as here an answer that goes nowhere
+  looks up no route of its own. Of `netstat`, every count but `TCPWinProbe` is 0: nothing here
   counts the other items of `TcpExt` (such as TCP's timeouts, SYNs sent
   again, challenge ACKs and full listen queues), of `IpExt` (IP's octets and packets by kind) or of
-  `MPTcpExt` (there are no MPTCP sockets).
+  `MPTcpExt` (there are no MPTCP sockets). `TCPRetransFail` is 0 as on
+  Linux, which counts a retransmission that fails only once its route is
+  found (a queue's or a filter's drop), as none here does.
   TCP's segments are those of the guest's own connections, on
   the loopback and between network namespaces: a connection to the outside
   counts in `ActiveOpens` and `CurrEstab` alone, as its segments are the

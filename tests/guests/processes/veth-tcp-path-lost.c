@@ -20,6 +20,16 @@
      tcp_probe_timer), and the connection ends with ETIMEDOUT. Each try
      counts as a segment sent, in tcp_info (__tcp_transmit_skb counts
      before ip_queue_xmit looks up the route), and none as sent again.
+     Each try counts in Ip's OutNoRoutes too (ip_queue_xmit), where the
+     retransmissions of the second case count nothing
+     (inet_sk_rebuild_header).
+   Before all that, while A has no route to B, a connect or a send of TCP
+   or UDP is ENETUNREACH and counts in OutNoRoutes (ip_route_connect,
+   udp_sendmsg); an IPv6 socket's to an IPv4-mapped address counts there
+   too. Of IPv6, while lo is down A has no address to send from, and the
+   lookup fails with EADDRNOTAVAIL before it finds no route, which does
+   not count; once lo is up it finds none, ENETUNREACH, which counts in
+   Ip6OutNoRoutes (ip6_dst_lookup_tail).
    The two processes take turns through pipes, so their lines come in one
    order; no line holds a time. */
 #define _GNU_SOURCE
@@ -291,6 +301,59 @@ static void ends(int c, const char *label) {
     printf("A: %s: poll=%d revents=%#x SO_ERROR=%d\n", label, polled, polled > 0 ? ready.revents : 0, error);
     printf("A: %s: write after=%ld\n", label, result(send(c, "late", 4, MSG_NOSIGNAL)));
 }
+/* Ip's OutNoRoutes in /proc/net/snmp, or Ip6OutNoRoutes in snmp6 if v6,
+   of the namespace the process is in. */
+static long no_routes(int v6) {
+    char line[2048], names[2048] = "";
+    long found = -1;
+    FILE *f = fopen(v6 ? "/proc/net/snmp6" : "/proc/net/snmp", "r");
+    if (!f) return -errno;
+    while (fgets(line, sizeof line, f)) {
+        if (v6) {
+            char name[64];
+            unsigned long long value;
+            if (sscanf(line, "%63s %llu", name, &value) == 2 && !strcmp(name, "Ip6OutNoRoutes")) found = (long)value;
+        } else if (!strncmp(line, "Ip: ", 4)) {
+            if (!names[0]) {
+                strcpy(names, line);
+                continue;
+            }
+            char *n_at, *v_at;
+            char *n = strtok_r(names + 4, " \n", &n_at), *v = strtok_r(line + 4, " \n", &v_at);
+            for (; n && v; n = strtok_r(NULL, " \n", &n_at), v = strtok_r(NULL, " \n", &v_at))
+                if (!strcmp(n, "OutNoRoutes")) found = strtol(v, NULL, 10);
+        }
+    }
+    fclose(f);
+    return found;
+}
+/* A connect, or a send if `send`, of a socket of `family` and `type` to
+   `to`, with what each IP version's OutNoRoutes grew by. */
+static const char *lo = "lo down";
+static void unrouted(const char *label, int family, int type, int send, const void *to, socklen_t len) {
+    long v4 = no_routes(0), v6 = no_routes(1);
+    int s = socket(family, type, 0);
+    long r = send ? result(sendto(s, "x", 1, 0, to, len)) : result(connect(s, to, len));
+    close(s);
+    v4 = no_routes(0) - v4;
+    v6 = no_routes(1) - v6;
+    printf("A: no route, %s: %s=%ld OutNoRoutes+%ld Ip6OutNoRoutes+%ld\n", lo, label, r, v4, v6);
+}
+/* Each connect and send unrouted() tries, to B's addresses. */
+static void unrouted_all(void) {
+    struct sockaddr_in far = at("10.78.0.2", 5000);
+    struct sockaddr_in6 far6 = {.sin6_family = AF_INET6, .sin6_port = htons(5000)}, mapped = far6;
+    inet_pton(AF_INET6, "2001:db8::2", &far6.sin6_addr);
+    inet_pton(AF_INET6, "::ffff:10.78.0.2", &mapped.sin6_addr);
+    unrouted("tcp connect", AF_INET, SOCK_STREAM, 0, &far, sizeof far);
+    unrouted("udp connect", AF_INET, SOCK_DGRAM, 0, &far, sizeof far);
+    unrouted("udp send", AF_INET, SOCK_DGRAM, 1, &far, sizeof far);
+    unrouted("tcp6 connect", AF_INET6, SOCK_STREAM, 0, &far6, sizeof far6);
+    unrouted("udp6 connect", AF_INET6, SOCK_DGRAM, 0, &far6, sizeof far6);
+    unrouted("udp6 send", AF_INET6, SOCK_DGRAM, 1, &far6, sizeof far6);
+    unrouted("tcp6 connect mapped", AF_INET6, SOCK_STREAM, 0, &mapped, sizeof mapped);
+    unrouted("udp6 send mapped", AF_INET6, SOCK_DGRAM, 1, &mapped, sizeof mapped);
+}
 static void error_now(int c, const char *label) {
     int error = 0;
     socklen_t len = sizeof error;
@@ -312,6 +375,8 @@ int main(int argc, char **argv) {
     char ready;
     if (read(to_a[0], &ready, 1) != 1) return 97;
     printf("A: unshare=%ld\n", result(unshare(CLONE_NEWNET)));
+    /* No route yet, not even lo's. */
+    unrouted_all();
     int ctl = route_socket(0), links = route_socket(1);
     struct body m = {0};
     const unsigned char mac_a[6] = {2, 0, 0, 0, 0, 0x0a}, mac_b[6] = {2, 0, 0, 0, 0, 0x0b};
@@ -331,6 +396,8 @@ int main(int argc, char **argv) {
     end(&m, link);
     request(ctl, RTM_NEWLINK, NLM_F_CREATE | NLM_F_EXCL, &m, "make");
     set_up(ctl, 1, "up lo");
+    lo = "lo up";
+    unrouted_all();
     address(ctl, A_INDEX, "10.78.0.1", "add 10.78.0.1/24");
     set_up(ctl, A_INDEX, "up va");
     b_does("u");
@@ -347,11 +414,14 @@ int main(int argc, char **argv) {
     /* A's address, and with it A's route to B, goes too, before the first
        retransmission. */
     c = connection("route gone");
+    long counted = no_routes(0);
     b_does("P");
     printf("A: route gone: write=%ld\n", result(write(c, "lost", 4)));
     pause_ms(50);
     address_of(ctl, RTM_DELADDR, A_INDEX, "10.78.0.1", 24, "remove 10.78.0.1");
     ends(c, "route gone");
+    counted = no_routes(0) - counted;
+    printf("A: route gone: OutNoRoutes+%ld\n", counted);
     close(c);
     address(ctl, A_INDEX, "10.78.0.1", "add 10.78.0.1/24 again");
     b_does("p");
@@ -382,7 +452,9 @@ int main(int argc, char **argv) {
     address_of(ctl, RTM_DELADDR, A_INDEX, "10.78.0.1", 24, "remove 10.78.0.1");
     unsigned long long was[4], tried[4], later[4];
     sent_counts(c, was);
+    counted = no_routes(0);
     printf("A: no route at first: write=%ld\n", result(write(c, "none", 4)));
+    printf("A: no route at first: OutNoRoutes+%ld\n", no_routes(0) - counted);
     sent_counts(c, tried);
     printf("A: no route at first: counted segs=%llu data=%llu bytes=%llu retrans=%llu\n", tried[0] - was[0],
            tried[1] - was[1], tried[2] - was[2], tried[3] - was[3]);
@@ -391,6 +463,9 @@ int main(int argc, char **argv) {
     printf("A: no route at first: tried again=%d data=%d bytes=%d retrans=%llu\n", later[0] > tried[0],
            later[1] - tried[1] == later[0] - tried[0], later[2] - tried[2] == 4 * (later[0] - tried[0]),
            later[3] - tried[3]);
+    counted = no_routes(0) - counted;
+    printf("A: no route at first: OutNoRoutes tried again=%d\n", counted > 1);
+    printf("A: no route at first: OutNoRoutes as tries=%d\n", (unsigned long long)counted == later[0] - was[0]);
     close(c);
     address(ctl, A_INDEX, "10.78.0.1", "add 10.78.0.1/24 again");
 

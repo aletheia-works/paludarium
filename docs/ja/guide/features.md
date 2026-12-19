@@ -5852,7 +5852,12 @@ master の動作を確かめており、本物のカーネルとは比べてい�
     （`AttemptFails`）、こちら側が終える前に断たれたもの（`EstabResets`）、今開いているもの（`CurrEstab`、
     `ESTABLISHED` か `CLOSE_WAIT`）、フィルターの前に数える届いたパケット（`InSegs`）、送ったセグメント
     （`OutSegs`）と送り直したもの（`RetransSegs`）、送ったリセット（`OutRsts`）、開いた接続に届いた SYN
-    （`InErrs`）です。`Ip` には名前空間の `forwarding` と `ip_default_ttl` があります。足りないものは [制限](./limitations) にあります。
+    （`InErrs`）です。`Ip` には名前空間の `forwarding` と `ip_default_ttl` があり、IP のものでは、出ていくときに
+    経路が見つからなかったパケット（`OutNoRoutes`、`snmp6` では `Ip6OutNoRoutes`）を数えます。経路を探して
+    見つからなかった（`ENETUNREACH`）TCP と UDP の `connect` と UDP の送信、そして出ていくときに経路が見つからなかった
+    TCP のセグメントの各回です。IPv4 では経路のエラーが何でも数え、IPv6 では経路が見つからなかったときだけ数えます。
+    IPv6 では送り直しでも数えますが、IPv4 の送り直しは数えません（`inet_sk_rebuild_header`）。足りないものは
+    [制限](./limitations) にあります。
   - `netstat`（`netstat_seq_show`）は、`TcpExt`、`IpExt`、`MPTcpExt` の行を、Linux master の
     項目とその順で示します。`MPTcpExt` には Linux 7.0 より 10 個多い項目があります。値は名前空間の
     カウンターですが、ここで数えるのは、まだ TCP のウィンドウのプローブ（`TCPWinProbe`）だけです

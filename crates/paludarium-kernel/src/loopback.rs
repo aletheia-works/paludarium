@@ -219,10 +219,20 @@ impl Link {
             host: Arc::clone(host),
             urgent: Mutex::default(),
             notify,
-            flows: Mutex::new(Flows::new(
-                crate::tcp_info::advertised_mss(client_local.is_ipv4(), mtu),
-                now.map(|now| now / 1000),
-            )),
+            flows: Mutex::new({
+                let mut flows = Flows::new(
+                    crate::tcp_info::advertised_mss(client_local.is_ipv4(), mtu),
+                    now.map(|now| now / 1000),
+                );
+                // An IPv6 socket's connection to an IPv4-mapped address
+                // goes over IPv4.
+                if let IpAddr::V6(ip) = client_local.ip()
+                    && ip.to_ipv4_mapped().is_none()
+                {
+                    flows.over_ipv6();
+                }
+                flows
+            }),
             this: Weak::clone(this),
             streams: [Arc::downgrade(client), Arc::downgrade(server)],
             names: names.map_or_else(OnceLock::new, OnceLock::from),
@@ -456,6 +466,14 @@ impl Link {
         for (mib, counted) in self.mibs.iter().zip(flows.take_counted()) {
             if let Some(mib) = mib {
                 mib.add_tcp(&counted);
+            }
+        }
+        let v6 = flows.is_ipv6();
+        for (mib, count) in self.mibs.iter().zip(flows.take_no_routes()) {
+            if let Some(mib) = mib
+                && count > 0
+            {
+                mib.no_route(v6, count);
             }
         }
         for (mib, counted) in self.mibs.iter().zip(flows.take_counted_ext()) {

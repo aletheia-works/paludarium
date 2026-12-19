@@ -6961,7 +6961,13 @@ kernel.
     filter (`InSegs`), the segments sent (`OutSegs`) and sent again
     (`RetransSegs`), the resets sent (`OutRsts`), and SYNs that came to an
     open connection (`InErrs`). `Ip` has the namespace's `forwarding` and
-    `ip_default_ttl`. What they leave out is in the
+    `ip_default_ttl`, and IP's counts the packets that found no route as
+    they went (`OutNoRoutes`, and `Ip6OutNoRoutes` in `snmp6`): a TCP or
+    UDP `connect`, and a UDP send, whose lookup finds none
+    (`ENETUNREACH`); and each try of a TCP segment that finds no route as
+    it goes, of IPv4 whatever the route's error, of IPv6 where none is
+    found, also as it is sent again, where IPv4's is not counted
+    (`inet_sk_rebuild_header`). What they leave out is in the
     [limitations](./limitations).
   - `netstat` (`netstat_seq_show`) shows the lines of `TcpExt`, `IpExt`
     and `MPTcpExt`, with Linux master's items in its order; `MPTcpExt` has

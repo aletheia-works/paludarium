@@ -38,6 +38,8 @@ const DELAY_MAX: u64 = 200 * MS;
 const SYNACK: u64 = 1000 * MS;
 const SYNACK_RETRIES: u32 = 5;
 const CHALLENGE: u64 = 500 * MS;
+/// The error of a route lookup that finds no route.
+const ENETUNREACH: i32 = 101;
 /// `TCP_RTO_MIN`, and the timeout of a short path.
 const RTO_MIN: u64 = 200 * MS;
 const RTO: u64 = 201 * MS;
@@ -718,6 +720,11 @@ pub(crate) struct Flows {
     /// What each side's network is to count of `TcpExt:` since that was
     /// last taken ([`Self::take_counted_ext`]).
     counted_ext: [Vec<(TcpExt, u64)>; 2],
+    /// Whether the connection goes over IPv6 ([`Self::over_ipv6`]).
+    v6: bool,
+    /// The packets of each side that no route took, since they were last
+    /// taken ([`Self::take_no_routes`]).
+    no_routes: [u64; 2],
 }
 
 impl Flows {
@@ -780,7 +787,18 @@ impl Flows {
             ],
             counted,
             counted_ext: Default::default(),
+            v6: false,
+            no_routes: [0; 2],
         }
+    }
+    /// The connection goes over IPv6, which counts the routes it does not
+    /// find as IPv4 does not ([`Self::no_route`]).
+    pub(crate) fn over_ipv6(&mut self) {
+        self.v6 = true;
+    }
+    /// Whether the connection goes over IPv6.
+    pub(crate) fn is_ipv6(&self) -> bool {
+        self.v6
     }
     /// What each side has sent since the last call, as [`Self::sent`] keeps
     /// it.
@@ -795,6 +813,29 @@ impl Flows {
     /// last called.
     pub(crate) fn take_counted_ext(&mut self) -> [Vec<(TcpExt, u64)>; 2] {
         core::mem::take(&mut self.counted_ext)
+    }
+    /// The packets of each side that no route took (`OutNoRoutes`), since
+    /// this was last called.
+    pub(crate) fn take_no_routes(&mut self) -> [u64; 2] {
+        core::mem::take(&mut self.no_routes)
+    }
+    /// A packet of `side`'s that goes out while its route lookup fails, if
+    /// it does: as it is sent (`ip_queue_xmit`), which counts any failure
+    /// for IPv4, or as it is sent again (`rebuild_header`), which IPv4's
+    /// does not count (`inet_sk_rebuild_header`). IPv6 counts its lookup
+    /// that finds no route, either way (`ip6_dst_lookup_tail`), and not
+    /// a rejecting route's error.
+    fn no_route(&mut self, side: usize, again: bool) {
+        let Path::Unrouted(errno) = self.paths[side] else {
+            return;
+        };
+        if if self.v6 {
+            errno == ENETUNREACH
+        } else {
+            !again
+        } {
+            self.no_routes[side] += 1;
+        }
     }
     /// `side`'s network counts one more of `TcpExt:`'s `item`.
     fn count_ext(&mut self, side: usize, item: TcpExt) {
@@ -817,6 +858,7 @@ impl Flows {
         if path == Path::Open {
             self.count(packet.to, Tcp::InSegs, 1);
         }
+        self.no_route(1 - packet.to, false);
     }
     /// `side`'s connection goes to `TCP_CLOSE` (`tcp_set_state`).
     fn cut_off(&mut self, side: usize) {
@@ -1102,6 +1144,7 @@ impl Flows {
             return false;
         };
         self.soft[side] = Some(errno);
+        self.no_route(side, true);
         true
     }
     /// `side`'s filter is now `tap`.
@@ -1667,6 +1710,7 @@ impl Flows {
                 s.counts.sent += u64::from(len);
                 self.count(side, Tcp::OutSegs, segments);
                 self.counted(side, len, segments);
+                self.no_route(side, false);
                 break;
             }
             let start = s.next;
@@ -1872,6 +1916,7 @@ impl Flows {
         self.count(side, Tcp::OutSegs, 1);
         if matches!(self.paths[side], Path::Unrouted(_)) {
             self.counted(side, 0, 1);
+            self.no_route(side, false);
             return;
         }
         let una = self.sides[side].una;

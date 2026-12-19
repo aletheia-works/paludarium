@@ -610,6 +610,29 @@ impl Network {
     pub(crate) fn cookie(&self) -> u64 {
         self.cookie
     }
+    /// Where a connection or datagram to `to` goes ([`Self::route_of`]).
+    /// An IPv6 one with no source yet, whose lookup fails, is
+    /// `EADDRNOTAVAIL` where no device has an address to send from, as
+    /// `ip6_dst_lookup_tail` picks the source, from every device's
+    /// addresses, before it gives the lookup's error.
+    fn route(
+        &self,
+        to: SocketAddr,
+        from: Option<IpAddr>,
+        through: (u32, bool),
+        keys: crate::multipath::Flow,
+        now: Option<u64>,
+    ) -> Result<Dest, Errno> {
+        let found = self.route_of(to, from, through, keys, now);
+        if found.is_err()
+            && plain(to.ip()).is_ipv6()
+            && from.is_none_or(|ip| plain(ip).is_unspecified())
+            && !self.addresses_at(now).sources6()
+        {
+            return Err(EADDRNOTAVAIL);
+        }
+        found
+    }
     /// Where a connection or datagram to `to` goes: on the loopback, while
     /// it is up, to an address its local routes have, or the unspecified
     /// one, which goes to `127.0.0.1` or `::1`
@@ -650,7 +673,7 @@ impl Network {
     /// sockets send none ([`Self::flow6`]); of an IPv4 one, the hop a
     /// packet from `from` of `keys` takes
     /// ([`crate::interface::Addresses::output4`]).
-    fn route(
+    fn route_of(
         &self,
         to: SocketAddr,
         from: Option<IpAddr>,
@@ -4584,12 +4607,10 @@ impl InetSocket {
                     // (`tcp_v6_connect`).
                     s.txhash = u32::from_le_bytes(self.random()).max(1);
                     let keys = Self::connecting(&s, plain_to);
-                    let dest = self.network.route(
+                    let dest = self.routed(
                         plain_to,
-                        s.source(),
-                        (device, true),
-                        keys,
-                        self.now(),
+                        self.network
+                            .route(plain_to, s.source(), (device, true), keys, self.now()),
                     )?;
                     let to = match dest {
                         Dest::Here(to) => Some(to),
@@ -4896,14 +4917,17 @@ impl InetSocket {
             IpAddr::V6(ip) => Options { device, ..*options }.device6(ip),
             IpAddr::V4(ip) if ip.is_multicast() => {
                 let oif;
-                (oif, source) = self.group_route(ip, source, options)?;
+                (oif, source) = self.routed(to, self.group_route(ip, source, options))?;
                 oif
             }
             IpAddr::V4(_) => options.device4(device),
         };
         let through = (oif, device != 0);
         let keys = crate::multipath::Flow::socket(FLOW_UDP, bound.port(), to.port());
-        let route = self.network.route(to, source, through, keys, self.now())?;
+        let route = self.routed(
+            to,
+            self.network.route(to, source, through, keys, self.now()),
+        )?;
         // `ip6_datagram_dst_update`; IPv4's is looked up again from the
         // source, which gives what a send's own lookup does.
         let kept = self
@@ -5016,6 +5040,17 @@ impl InetSocket {
             Family::V4 => IpAddr::V4(Ipv4Addr::UNSPECIFIED),
             Family::V6 => IpAddr::V6(Ipv6Addr::UNSPECIFIED),
         }
+    }
+    /// `found`, a route lookup to `to`: where no route goes, a packet of
+    /// `to`'s IP version that no route took (`ip_route_connect`,
+    /// `ip4_datagram_connect` and `udp_sendmsg` count their lookup's
+    /// `ENETUNREACH`, as IPv6's `ip6_dst_lookup_tail` does for every
+    /// protocol). A rejecting route's error does not count.
+    fn routed<T>(&self, to: SocketAddr, found: Result<T, Errno>) -> Result<T, Errno> {
+        if matches!(found, Err(ENETUNREACH)) {
+            self.network.mib.no_route(plain(to.ip()).is_ipv6(), 1);
+        }
+        found
     }
     /// The device a datagram to the IPv4 group `group` is routed through
     /// (0 for that of its source or its route), and the source it is routed
@@ -5176,7 +5211,7 @@ impl InetSocket {
             (_, IpAddr::V6(ip)) => options.device6(ip),
             (_, IpAddr::V4(ip)) if ip.is_multicast() => {
                 let oif;
-                (oif, source) = self.group_route(ip, source, &options)?;
+                (oif, source) = self.routed(plain_to, self.group_route(ip, source, &options))?;
                 oif
             }
             (_, IpAddr::V4(_)) => options.device4(options.device),
@@ -5211,9 +5246,11 @@ impl InetSocket {
                 (kept.dest, kept.route.metrics[HOPLIMIT_METRIC])
             }
             None => {
-                let route = self
-                    .network
-                    .route(plain_to, source, through, flow.keys(), now)?;
+                let route = self.routed(
+                    plain_to,
+                    self.network
+                        .route(plain_to, source, through, flow.keys(), now),
+                )?;
                 if keeps {
                     s.kept6 =
                         self.network
@@ -7295,10 +7332,12 @@ impl InetSocket {
         };
         // A route that no longer leads to a neighbour through a veth end
         // sends nothing: the connection keeps the error and time its first
-        // SYN set, which its next try may still change.
-        let Ok(Dest::Veth(index, Cast::Unicast)) =
-            self.network.route(to, Some(from.ip()), device, keys, now)
-        else {
+        // SYN set, which its next try may still change. One that is not
+        // found counts, as the try looks it up (`inet6_sk_rebuild_header`).
+        let Ok(Dest::Veth(index, Cast::Unicast)) = self.routed(
+            to,
+            self.network.route(to, Some(from.ip()), device, keys, now),
+        ) else {
             return Tried::Unsent;
         };
         let flow = Flow {
@@ -11257,6 +11296,53 @@ mod tests {
                 .any(|e| matches!(e, Event::DelAddr4(a) if a.local == ip))
         );
         assert!(network.expire(5 * SECOND).is_empty());
+    }
+
+    /// An IPv6 lookup that finds no route, with no source yet, is
+    /// `EADDRNOTAVAIL` while no device has an address to send from, as
+    /// `ip6_dst_lookup_tail` looks for the source first: in a new
+    /// namespace whose `lo` is down. Once `lo` is up, `::1` is one, and the
+    /// lookup's `ENETUNREACH` comes, as it does from a source of its own.
+    #[test]
+    fn an_ipv6_route_not_found_needs_a_source_first() {
+        use core::net::{Ipv6Addr, SocketAddr};
+        let network = Network::isolated(crate::users::first());
+        let far = SocketAddr::new(
+            IpAddr::V6(Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 2)),
+            9,
+        );
+        let route = |from: Option<IpAddr>| {
+            network.route(
+                far,
+                from,
+                (0, false),
+                crate::multipath::Flow::default(),
+                Some(0),
+            )
+        };
+        assert_eq!(route(None).err(), Some(EADDRNOTAVAIL));
+        assert_eq!(
+            route(Some(IpAddr::V6(Ipv6Addr::UNSPECIFIED))).err(),
+            Some(EADDRNOTAVAIL)
+        );
+        let own = IpAddr::V6(Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 1));
+        assert_eq!(route(Some(own)).err(), Some(ENETUNREACH));
+        // IPv4's has no such order.
+        let far4 = SocketAddr::new(IpAddr::V4(core::net::Ipv4Addr::new(10, 9, 0, 2)), 9);
+        assert_eq!(
+            network
+                .route(
+                    far4,
+                    None,
+                    (0, false),
+                    crate::multipath::Flow::default(),
+                    Some(0)
+                )
+                .err(),
+            Some(ENETUNREACH)
+        );
+        network.set_up(true, 0);
+        assert_eq!(route(None).err(), Some(ENETUNREACH));
     }
 
     #[test]

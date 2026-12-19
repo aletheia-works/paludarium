@@ -8468,7 +8468,9 @@ kernel.
   rounded up to 16 bytes as with the JIT, adds up to 2048 bytes at most
   ("combined stack size of %d calls is %d. Too large", `EACCES`). With
   `BPF_LOG_STATS` the log gives the most a chain of calls takes ("stack
-  depth max %d", as Linux master writes it).
+  depth max %d") and, for each function, the instructions it processed
+  itself and with its callees and its stack ("subprog %d (%s) %s
+  insns_self %d insns_total %d stack %d"), as Linux master writes them.
 
 - After the walk, a program is as long as Linux's rewrites make it,
   though the interpreter runs the instructions as loaded. A conditional

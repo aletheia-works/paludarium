@@ -652,6 +652,9 @@ mod linux {
         bpf_prog_rewrites => ("bpf-prog-rewrites", "bpf-prog", root),
         // Its maps need CAP_BPF.
         bpf_prog_segments => ("bpf-prog-segments", "bpf-prog", root),
+        // It needs CAP_BPF. Master writes a line of the log's statistics
+        // for each function (c2e6c7de8830), which 7.0 does not.
+        bpf_prog_statistics => ("bpf-prog-statistics", "bpf-prog", root, latest),
         // It needs CAP_BPF. Master knows the step a number's values are
         // apart, which 7.0 does not.
         bpf_prog_steps => ("bpf-prog-steps", "bpf-prog", root, latest),

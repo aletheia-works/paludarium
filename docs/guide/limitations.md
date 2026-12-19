@@ -1215,9 +1215,8 @@ still follow 7.0 and are moving to master
   program's map with a wrong instruction after the one that names it, it
   gives the hash's error, where here the instruction's comes first. The
   log has no trace of each instruction or state, which Linux
-  writes at levels 1 and 2, and neither master's diagnostics after an
-  error nor, with `BPF_LOG_STATS`, its line for each function ("subprog %d
-  (%s) %s insns_self %d insns_total %d stack %d") are written, so its size (`log_true_size`) is smaller than Linux's. At
+  writes at levels 1 and 2, nor master's diagnostics after an error, so
+  its size (`log_true_size`) is smaller than Linux's. At
   level 1 Linux writes that trace and takes it back once it takes the
   program, so a log that runs into an unmapped page holds the trace's
   start before the page, where here it holds the start of the log's own
@@ -1225,13 +1224,21 @@ still follow 7.0 and are moving to master
   does not, so only unit tests check them: a misaligned access has one
   offset for the pointer, not two, with a small negative one in decimal
   (022ac0750883), a sleepable program is "Program of this type cannot be
-  sleepable" (8cfb77d30920), "stack depth max %d" has no function's
-  own depth before it (c2e6c7de8830), a helper's argument that is 0 or may
+  sleepable" (8cfb77d30920), a helper's argument that is 0 or may
   be null where a pointer must be there is "Possibly NULL pointer passed to
   trusted R%d", not a register of the wrong type (750f3770809a), and a
   helper's memory and size that are refused are named in a line after the
   reason ("R%d and R%d memory, len pair leads to invalid memory access",
-  ab7fff217fd1). `BPF_PROG_TEST_RUN` runs socket filters as
+  ab7fff217fd1). With `BPF_LOG_STATS` the statistics are written as master
+  writes them, which the test machines' 7.0 does not, so the native
+  comparison leaves them out and the `latest` case bpf-prog-statistics
+  checks them against master: "stack depth max %d" has no function's own
+  depth before it, and a line for each function follows it ("subprog %d
+  (%s) %s insns_self %d insns_total %d stack %d", c2e6c7de8830 and
+  14c950ac2be8), named `<unknown>`, as there is no BTF, and `main` or
+  `static`. Its counts are, as `verified_insns`, those of every path
+  walked; where Linux prunes a path, its counts are smaller.
+  `BPF_PROG_TEST_RUN` runs socket filters as
   master does, which the test machines' Linux 7.0 does otherwise in three
   ways: it takes an IPv4 or IPv6 packet shorter than its header, gives a
   packet's protocol after a length as `ETH_P_802_3` when it starts with

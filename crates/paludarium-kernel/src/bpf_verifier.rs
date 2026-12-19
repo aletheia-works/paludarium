@@ -674,6 +674,8 @@ pub(crate) struct Verified {
     pub(crate) stack_depth: Vec<u32>,
     /// `max_stack_depth`: the most stack a chain of calls takes.
     pub(crate) max_stack_depth: u32,
+    /// What each function took, the main program's first.
+    pub(crate) functions: Vec<Function>,
     /// The maps the program uses (`used_maps`), by ID.
     pub(crate) maps: Vec<u32>,
     /// Each `BPF_LD_IMM64` of a map: the map's index in `maps`, and the
@@ -694,6 +696,21 @@ pub(crate) struct Rejection {
     /// then has no statistics.
     pub(crate) processed: Option<u32>,
     pub(crate) max_stack_depth: u32,
+    /// What each function known by then took, the main program's first.
+    pub(crate) functions: Vec<Function>,
+}
+
+/// A function's share of the walk (`bpf_subprog_info`), which master's
+/// log statistics give a line each.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct Function {
+    /// The instructions processed in the function itself (`insns_self`).
+    pub(crate) own: u32,
+    /// Those processed while it was on the path's chain of calls, its
+    /// callees' with its own (`insns_total`).
+    pub(crate) total: u32,
+    /// The stack its frames used, rounded up to 8 (`stack_depth`).
+    pub(crate) stack: u32,
 }
 
 type Checked<T> = Result<T, (Errno, String)>;
@@ -749,6 +766,7 @@ pub(crate) fn check_after(
             line,
             processed: None,
             max_stack_depth: 0,
+            functions: Vec::new(),
         });
     }
     let result = late()
@@ -758,12 +776,13 @@ pub(crate) fn check_after(
         .and_then(|()| rewrite::len(&walk.facts(insns, options)));
     match result {
         Ok(len) => Ok(Verified {
-            processed: walk.processed,
+            processed: walk.taken.processed,
             #[cfg(test)]
             walked: walk.walked,
             #[cfg(test)]
             stack_depth: walk.depth.iter().map(|d| d.div_ceil(8) * 8).collect(),
             max_stack_depth: walk.max_depth,
+            functions: walk.functions(),
             maps: walk.maps.iter().map(|m| m.id).collect(),
             loads: std::mem::take(&mut walk.loads),
             len,
@@ -771,8 +790,9 @@ pub(crate) fn check_after(
         Err((errno, line)) => Err(Rejection {
             errno,
             line,
-            processed: Some(walk.processed),
+            processed: Some(walk.taken.processed),
             max_stack_depth: walk.max_depth,
+            functions: walk.functions(),
         }),
     }
 }
@@ -785,8 +805,11 @@ fn structure(
     walk: &mut Walk,
 ) -> Checked<()> {
     // add_subprogs, then kfuncs and references to functions.
-    walk.starts = add_subprogs(insns)?;
+    // Those found before a refusal stay, with nothing taken.
+    let found = add_subprogs(insns, &mut walk.starts);
     walk.depth = vec![0; walk.starts.len()];
+    walk.taken.functions = vec![[0; 2]; walk.starts.len()];
+    found?;
     for insn in insns {
         if insn.code == class::JMP | jmp::CALL && insn.src == pseudo::KFUNC_CALL {
             return gap("kfuncs");
@@ -853,8 +876,8 @@ const MAX_CALL_FRAMES: usize = 16;
 /// `add_subprogs`: where each function starts, in order, the main
 /// program's at 0 and one at each target of a `BPF_PSEUDO_CALL`. The
 /// loader has `CAP_BPF`.
-fn add_subprogs(insns: &[Insn]) -> Checked<Vec<usize>> {
-    let mut starts = vec![0];
+fn add_subprogs(insns: &[Insn], starts: &mut Vec<usize>) -> Checked<()> {
+    starts.push(0);
     for (i, insn) in insns.iter().enumerate() {
         if insn.code != class::JMP | jmp::CALL || insn.src != pseudo::CALL {
             continue;
@@ -871,7 +894,7 @@ fn add_subprogs(insns: &[Insn]) -> Checked<Vec<usize>> {
             starts.insert(at, to);
         }
     }
-    Ok(starts)
+    Ok(())
 }
 
 /// The instructions of function `f`.
@@ -1936,10 +1959,43 @@ struct Memo {
     targets: Vec<bool>,
     /// From each state walked whole: the instructions processed, and the
     /// most branches that were pending at once beyond those before it.
-    walked: std::collections::HashMap<State, (u32, usize)>,
+    walked: std::collections::HashMap<State, (Taken, usize)>,
     /// The states being walked from, the latest last: when it began
-    /// (`processed`), the branches pending then, and the most since.
-    open: Vec<(State, u32, usize, usize)>,
+    /// (what was taken by then), the branches pending then, and the most
+    /// since.
+    open: Vec<(State, Taken, usize, usize)>,
+}
+
+/// The instructions processed, in all and by each function: what it
+/// processed itself and while on the chain of calls.
+#[derive(Clone, Default)]
+struct Taken {
+    processed: u32,
+    functions: Vec<[u32; 2]>,
+}
+
+impl Taken {
+    /// An instruction of `state`'s function processed: its own, and one
+    /// more of each function on the chain of calls (account_processed_insn,
+    /// whose subtotals add up to that, each instruction once).
+    fn count(&mut self, state: &State) {
+        self.processed += 1;
+        self.functions[state.subprog][0] += 1;
+        let chain = std::iter::once(state.subprog).chain(state.callers.iter().map(|c| c.subprog));
+        for f in chain {
+            self.functions[f][1] += 1;
+        }
+    }
+
+    /// What was taken from `before` to `self`.
+    fn since(&self, before: &Taken) -> Taken {
+        Taken {
+            processed: self.processed - before.processed,
+            functions: std::iter::zip(&self.functions, &before.functions)
+                .map(|(now, then)| [now[0] - then[0], now[1] - then[1]])
+                .collect(),
+        }
+    }
 }
 
 impl Memo {
@@ -1963,22 +2019,24 @@ impl Memo {
     /// The instructions the paths from `state` process, if it was walked
     /// before and they stay within the limits; if not, it begins to be
     /// walked from, while there is room.
-    fn reached(&mut self, state: &State, processed: u32, pending: usize) -> Option<u32> {
+    fn reached(&mut self, state: &State, taken: &Taken, pending: usize) -> Option<&Taken> {
         if !self.targets[state.insn] {
             return None;
         }
         let state = &state.canonical();
-        if let Some(&(count, deepest)) = self.walked.get(state) {
-            if processed + count <= COMPLEXITY_LIMIT_INSNS
-                && pending + deepest <= COMPLEXITY_LIMIT_JMP_SEQ
+        if let Some((count, deepest)) = self.walked.get(state) {
+            let deepest = *deepest;
+            if taken.processed + count.processed > COMPLEXITY_LIMIT_INSNS
+                || pending + deepest > COMPLEXITY_LIMIT_JMP_SEQ
             {
-                self.pushed(pending + deepest);
-                return Some(count);
+                return None;
             }
-            return None;
+            self.pushed(pending + deepest);
+            return self.walked.get(state).map(|(count, _)| count);
         }
         if self.walked.len() + self.open.len() < MEMO_STATES {
-            self.open.push((state.clone(), processed, pending, pending));
+            self.open
+                .push((state.clone(), taken.clone(), pending, pending));
         }
         None
     }
@@ -1992,7 +2050,7 @@ impl Memo {
 
     /// A path ended with `pending` branches waiting: the states whose
     /// paths were all walked are kept.
-    fn exit(&mut self, processed: u32, pending: usize) {
+    fn exit(&mut self, taken: &Taken, pending: usize) {
         while let Some((_, _, before, _)) = self.open.last()
             && *before == pending
         {
@@ -2001,15 +2059,15 @@ impl Memo {
             };
             self.pushed(deepest);
             self.walked
-                .insert(state, (processed - began, deepest - before));
+                .insert(state, (taken.since(&began), deepest - before));
         }
     }
 }
 
 #[derive(Default)]
 struct Walk {
-    /// `insn_processed`.
-    processed: u32,
+    /// `insn_processed`, and each function's share.
+    taken: Taken,
     /// The instructions walked, which [`Memo`] keeps below `processed`.
     #[cfg(test)]
     walked: u32,
@@ -2178,32 +2236,36 @@ impl Walk {
         loop {
             // A state walked before from here: its paths are counted, and
             // left as a path's exit leaves them.
-            let done = match memo.reached(&state, self.processed, pending.len()) {
+            let done = match memo.reached(&state, &self.taken, pending.len()) {
                 Some(count) => {
-                    self.processed += count;
+                    self.taken.processed += count.processed;
+                    for (now, more) in std::iter::zip(&mut self.taken.functions, &count.functions) {
+                        now[0] += more[0];
+                        now[1] += more[1];
+                    }
                     true
                 }
                 None => false,
             };
             if done {
-                memo.exit(self.processed, pending.len());
+                memo.exit(&self.taken, pending.len());
                 match pending.pop() {
                     Some(next) => state = next,
                     None => return Ok(()),
                 }
                 continue;
             }
-            self.processed += 1;
+            self.taken.count(&state);
             #[cfg(test)]
             {
                 self.walked += 1;
             }
-            if self.processed > COMPLEXITY_LIMIT_INSNS {
+            if self.taken.processed > COMPLEXITY_LIMIT_INSNS {
                 return refuse(
                     E2BIG,
                     format!(
                         "BPF program is too large. Processed {} insn",
-                        self.processed
+                        self.taken.processed
                     ),
                 );
             }
@@ -2244,7 +2306,7 @@ impl Walk {
                     state.insn = fall;
                 }
                 Step::Exit => {
-                    memo.exit(self.processed, pending.len());
+                    memo.exit(&self.taken, pending.len());
                     match pending.pop() {
                         Some(next) => state = next,
                         None => return Ok(()),
@@ -3249,6 +3311,17 @@ impl Walk {
     fn deepen(&mut self, subprog: usize, bytes: i64) {
         let depth = &mut self.depth[subprog];
         *depth = (*depth).max(bytes as u32);
+    }
+
+    /// What each function found took, the main program's first.
+    fn functions(&self) -> Vec<Function> {
+        std::iter::zip(&self.taken.functions, &self.depth)
+            .map(|(&[own, total], depth)| Function {
+                own,
+                total,
+                stack: depth.div_ceil(8) * 8,
+            })
+            .collect()
     }
 
     /// `check_max_stack_depth`, after the walk: along every chain of calls
@@ -7475,6 +7548,24 @@ mod tests {
         let called = ok(12, 3, true);
         assert_eq!(called.processed, 143_361);
         assert!(called.walked < 200, "{}", called.walked);
+    }
+
+    /// Each function's share of what was processed, walked or counted: the
+    /// main program's whole is all of it, its own and the function's add
+    /// up to all of it, and the function, which calls none, has as much
+    /// in its whole as of its own.
+    #[test]
+    fn each_function_s_share_adds_up_to_what_was_processed() {
+        for (n, inner, meet) in [(4, 2, false), (4, 2, true), (12, 3, true), (16, 0, false)] {
+            let v = verify(&forks(n, inner, meet), Options::default()).unwrap();
+            let [main, called] = v.functions[..] else {
+                panic!("{:?}", v.functions)
+            };
+            assert_eq!(main.total, v.processed, "{n} {inner} {meet}");
+            assert_eq!(main.own + called.own, v.processed, "{n} {inner} {meet}");
+            assert_eq!(called.total, called.own, "{n} {inner} {meet}");
+            assert!(called.own > 0, "{n} {inner} {meet}");
+        }
     }
 
     /// `r = map fd`, two instructions.

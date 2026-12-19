@@ -132,6 +132,13 @@
    the circle they make: sums past the greatest number, what != and a low
    half tell, a sign extension that keeps a low half, and the two pieces
    7.0 keeps apart.
+   bpf-prog-statistics: the log's statistics (BPF_LOG_STATS) of programs
+   with functions, taken and refused: the most stack a chain of calls
+   takes, and master's line for each function, of what it processed
+   itself and with its callees and of its stack, which 7.0 does not write
+   (it gives each function's stack on the line of the most). The programs
+   do not branch, so that no path is pruned, which each kernel does its
+   own way.
    bpf-prog-steps: the step master knows the values of a number are apart,
    which 7.0 does not: of a product by a known number, a left shift and a
    sum with a known number, and how far it lets a pointer be moved.
@@ -5361,6 +5368,41 @@ static int case_arcs(void) {
     return 0;
 }
 
+/* A program's statistics, with BPF_LOG_STATS: its lines of the stack and
+   of each function, as in the log. */
+static void statistics(const char *name, const struct insn *insns, unsigned count) {
+    struct prog_attr p = attr(insns, count);
+    p.log_level = 4;
+    memset(log_text, 0, sizeof log_text);
+    long fd = bpf(PROG_LOAD, &p, sizeof p);
+    say("%s: %ld", name, fd < 0 ? fd : 0);
+    for (const char *line = log_text; *line;) {
+        const char *end = strchr(line, '\n');
+        int n = end ? (int)(end - line) : (int)strlen(line);
+        if (!strncmp(line, "stack depth ", 12) || !strncmp(line, "subprog ", 8))
+            say("  %.*s", n, line);
+        line += n + (end != NULL);
+    }
+    if (fd >= 0) close((int)fd);
+}
+#define STATISTICS(name, ...)                                   \
+    do {                                                        \
+        static const struct insn insns[] = {__VA_ARGS__};       \
+        statistics(name, insns, COUNT(insns));                  \
+    } while (0)
+
+/* Every row here must differ on an older kernel: the case is `latest`. */
+static int case_statistics(void) {
+    STATISTICS("a function called twice", ST_W(10, -8, 1), CALLF(3), CALLF(2), MOV(0, 0), EXIT(),
+               ST_W(10, -16, 1), MOV(0, 1), EXIT());
+    STATISTICS("a chain of three", ST_B(10, -8, 0), CALLF(2), MOV(0, 0), EXIT(), ST_B(10, -24, 0),
+               CALLF(2), MOV(0, 0), EXIT(), ST_B(10, -40, 0), MOV(0, 0), EXIT());
+    STATISTICS("refused in a function", CALLF(2), MOV(0, 0), EXIT(), MOV_REG(0, 6), EXIT());
+    STATISTICS("refused as the functions are found", CALLF(2), CALLF(-10), EXIT(), MOV(0, 0),
+               EXIT());
+    return 0;
+}
+
 /* Every row here must differ on an older kernel: the case is `latest`. */
 static int case_steps(void) {
     /* Programs master takes: a product by a known number, and a sum with
@@ -5492,6 +5534,7 @@ int main(int argc, char **argv) {
     if (!strcmp(mode, "bpf-prog-pin")) return case_pin();
     if (!strcmp(mode, "bpf-prog-ranges")) return case_ranges();
     if (!strcmp(mode, "bpf-prog-arcs")) return case_arcs();
+    if (!strcmp(mode, "bpf-prog-statistics")) return case_statistics();
     if (!strcmp(mode, "bpf-prog-steps")) return case_steps();
     if (!strcmp(mode, "bpf-prog-zero-spills")) return case_zero_spills();
     if (!strcmp(mode, "bpf-prog-value-offsets")) return case_value_offsets();

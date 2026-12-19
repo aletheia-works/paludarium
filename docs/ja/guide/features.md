@@ -7104,8 +7104,9 @@ master の動作を確かめており、本物のカーネルとは比べてい�
   同じです。経路を
   たどった後、呼び出しの連なりのどれでも、各関数のスタックの深さを JIT と同じく 16 バイトに
   切り上げた和は 2048 バイトまでです（"combined stack size of %d calls is %d. Too large"、
-  `EACCES`）。`BPF_LOG_STATS` では、ログに呼び出しの連なりが使う最大の深さが出ます（Linux master と同じく
-  "stack depth max %d"）。
+  `EACCES`）。`BPF_LOG_STATS` では、ログに呼び出しの連なりが使う最大の深さ（"stack depth max %d"）と、
+  関数ごとに、その関数自身と呼び出し先を含めて処理した命令の数とスタック（"subprog %d (%s) %s
+  insns_self %d insns_total %d stack %d"）が、Linux master と同じく出ます。
 
 - 経路をたどった後のプログラムの長さは、Linux の書き換えが作る長さです。ただしインタープリタは
   読み込んだままの命令を動かします。片側をどの経路も通らなかった条件ジャンプはジャンプになり、

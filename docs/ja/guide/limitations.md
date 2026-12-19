@@ -962,18 +962,22 @@ paludarium は、まだ若いプロジェクトです。次のことは、今は
   指すそのプログラムを断り（`EACCES`）、ここでは受け入れます。ハッシュがすべて 0 のマップなら、7.0 は
   どのプログラムも受け入れ、ここでは `EACCES` です。ほかのプログラムのマップを名指す命令の後ろに
   誤った命令があるとき、7.0 はハッシュのエラーを返し、ここではその命令のエラーが先です。ログには、Linux がレベル 1 と 2 で書く命令ごとと状態ごとのトレースも、master が
-  エラーのあとに書く診断も、`BPF_LOG_STATS` で書く関数ごとの行（"subprog %d (%s) %s insns_self %d
-  insns_total %d stack %d"）もありません。そのため長さ（`log_true_size`）は Linux より短く
+  エラーのあとに書く診断もありません。そのため長さ（`log_true_size`）は Linux より短く
   なります。Linux はレベル 1 でもそのトレースを書き、プログラムを受け入れると取り消すので、
   マップされていないページにかかるログのページの前には、Linux ではトレースの先頭が、ここでは
   ログ自身の行の先頭が残ります。一部の行は master の書き方に合わせていて、テストのマシンの 7.0 とは
   違うので、単体テストだけで確かめます。揃っていないアクセスはポインタのオフセットを二つでなく
   一つで示し、小さい負の数は 10 進です（022ac0750883）。スリープするプログラムは "Program of this
-  type cannot be sleepable"（8cfb77d30920）で断り、"stack depth max %d" の前には関数ごとの深さが
-  ありません（c2e6c7de8830）。ポインタが必要なヘルパーの引数が 0 か null かもしれないときは、
+  type cannot be sleepable"（8cfb77d30920）で断ります。ポインタが必要なヘルパーの引数が 0 か null かもしれないときは、
   レジスタの型の違いではなく "Possibly NULL pointer passed to trusted R%d" です（750f3770809a）。
   ヘルパーのメモリと長さの組を断るときは、理由のあとの行に "R%d and R%d memory, len pair
-  leads to invalid memory access" が付きます（ab7fff217fd1）。`BPF_PROG_TEST_RUN` は master と同じくソケットフィルターを走らせます。テスト機の
+  leads to invalid memory access" が付きます（ab7fff217fd1）。`BPF_LOG_STATS` の統計は
+  master と同じく書きます。テストのマシンの 7.0 は書かないので、native の比較からは外し、
+  `latest` のケース bpf-prog-statistics で master と比べます。"stack depth max %d" の前には
+  関数ごとの深さがなく、そのあとに関数ごとの行（"subprog %d (%s) %s insns_self %d insns_total %d
+  stack %d"、c2e6c7de8830 と 14c950ac2be8）が続きます。BTF がないので名前は `<unknown>`、種類は
+  `main` か `static` です。数は `verified_insns` と同じく歩いたすべての経路のもので、Linux が
+  経路を刈り込むところでは Linux の数のほうが小さくなります。`BPF_PROG_TEST_RUN` は master と同じくソケットフィルターを走らせます。テスト機の
   Linux 7.0 は 3 つの点で違います。ヘッダーに満たない IPv4 と IPv6 のパケットを受け付け、
   長さのあとが `0xffff` で始まるパケットのプロトコルを `ETH_P_802_3`（IPX）とし、
   `data_size_out` で切れたページ上のパケットを少しも書きません。そのためこれらは単体テストだけが

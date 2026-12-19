@@ -350,7 +350,7 @@ fn shape_of(maps: &[MapShape], map: u8) -> MapShape {
 /// struct of.
 fn map_struct(kind: u32) -> Option<&'static str> {
     match kind {
-        map_type::ARRAY | map_type::ARRAY_OF_MAPS => Some("bpf_array"),
+        map_type::ARRAY | map_type::ARRAY_OF_MAPS | map_type::PROG_ARRAY => Some("bpf_array"),
         map_type::HASH | map_type::LRU_HASH | map_type::HASH_OF_MAPS => Some("bpf_htab"),
         map_type::LPM_TRIE => Some("lpm_trie"),
         map_type::QUEUE | map_type::STACK => Some("bpf_queue_stack"),
@@ -496,6 +496,7 @@ const MAX_FD_ARRAY_CNT: u32 = 4096;
 mod map_type {
     pub const HASH: u32 = 1;
     pub const ARRAY: u32 = 2;
+    pub const PROG_ARRAY: u32 = 3;
     pub const LRU_HASH: u32 = 9;
     pub const LPM_TRIE: u32 = 11;
     pub const ARRAY_OF_MAPS: u32 = 12;
@@ -3083,8 +3084,8 @@ impl Walk {
             return refuse(EACCES, "write into map forbidden");
         }
         // check_map_func_compatibility: a map of maps' only helper here is
-        // the lookup.
-        if of_maps && id != func::MAP_LOOKUP_ELEM {
+        // the lookup, and a program array's is bpf_tail_call.
+        if of_maps && id != func::MAP_LOOKUP_ELEM || shape.kind == map_type::PROG_ARRAY {
             return incompatible(shape.kind, id);
         }
         Ok(if id == func::MAP_LOOKUP_ELEM {

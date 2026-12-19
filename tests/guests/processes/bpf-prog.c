@@ -48,6 +48,14 @@
    it after its descriptor closes and after the program's does. Rows of
    refusals whose log 7.0 and master print differently give the errno
    alone.
+   bpf-prog-array: a program array (BPF_MAP_TYPE_PROG_ARRAY): what it is
+   made of, the programs it takes by descriptor and gives as IDs, its
+   owner (the first program it meets, by its type in fdinfo), which a
+   program of another attach type is not like, as a value or as a program
+   that names the array, the helpers that do not take it, its deletions,
+   and its lack of batch commands and of a template for a map of maps.
+   Whether the owner's programs were JIT-compiled is left out: they are
+   here never.
    bpf-prog-excl: maps made with excl_prog_hash, which only the program
    of that SHA-256 may use: the hash's arguments as the map is made; the
    program it names, by descriptor, by value and by index in fd_array;
@@ -628,6 +636,85 @@ static int case_verify(void) {
 static int map(uint32_t type, uint32_t key, uint32_t value, uint32_t entries, uint32_t flags) {
     uint32_t a[32] = {type, key, value, entries, flags};
     return (int)bpf(0, a, sizeof a);
+}
+
+/* BPF_MAP_*_ELEM `cmd` of map `m` at index `key`, with `*value`. */
+static long elem(int cmd, int m, uint32_t key, uint32_t *value, uint64_t flags) {
+    uint64_t a[4] = {(uint32_t)m, (uintptr_t)&key, (uintptr_t)value, flags};
+    return bpf(cmd, a, sizeof a);
+}
+
+/* The number on the line of fd's fdinfo that starts with `name`, -1 for
+   no such line. */
+static long fdinfo_number(int fd, const char *name) {
+    char path[64], text[1024];
+    snprintf(path, sizeof path, "/proc/self/fdinfo/%d", fd);
+    int f = open(path, O_RDONLY);
+    ssize_t n = f < 0 ? -1 : read(f, text, sizeof text - 1);
+    if (f >= 0) close(f);
+    if (n < 0) return -1;
+    text[n] = 0;
+    for (char *line = strtok(text, "\n"); line; line = strtok(NULL, "\n")) {
+        size_t len = strlen(name);
+        if (!strncmp(line, name, len) && line[len] == ':') return strtol(line + len + 1, NULL, 10);
+    }
+    return -1;
+}
+
+static int load(const struct insn *insns, unsigned count);
+
+static int case_prog_array(void) {
+    /* Its values are descriptors, which a program neither reads nor
+       writes, and it is not mapped. */
+    say("value of 8: %d", map(3, 4, 8, 2, 0));
+    say("read-only for programs: %d", map(3, 4, 4, 2, 1 << 7));
+    say("mappable: %d", map(3, 4, 4, 2, 1 << 10));
+    int array = map(3, 4, 4, 2, 0);
+    say("made %d", array > 0);
+    struct insn ret0[] = {MOV(0, 0), EXIT()};
+    int prog = load(ret0, COUNT(ret0));
+    struct prog_attr p = attr(ret0, COUNT(ret0));
+    p.expected_attach_type = 5;
+    int other = (int)bpf(PROG_LOAD, &p, sizeof p);
+    say("programs %d", prog > 0 && other > 0);
+    /* BPF_ANY alone, an index in range, then a program's descriptor. */
+    uint32_t value = (uint32_t)prog;
+    say("update with BPF_NOEXIST: %ld", elem(2, array, 0, &value, 1));
+    say("update past the end: %ld", elem(2, array, 2, &value, 0));
+    uint32_t not_program = (uint32_t)array, nothing = 999;
+    say("update with a map: %ld", elem(2, array, 0, &not_program, 0));
+    say("update with no descriptor: %ld", elem(2, array, 0, &nothing, 0));
+    say("owner before: %ld", fdinfo_number(array, "owner_prog_type"));
+    say("update: %ld", elem(2, array, 0, &value, 0));
+    say("owner: %ld", fdinfo_number(array, "owner_prog_type"));
+    uint32_t found = 0;
+    long r = elem(1, array, 0, &found, 0);
+    say("lookup: %ld, the program's ID %d", r, found == prog_id(prog));
+    say("lookup of none: %ld", elem(1, array, 1, &found, 0));
+    /* Another attach type is not like the owner. */
+    value = (uint32_t)other;
+    say("update with another attach type: %ld", elem(2, array, 1, &value, 0));
+    struct insn names[] = {LD_MAP(1, array), MOV(0, 0), EXIT()};
+    p = attr(names, COUNT(names));
+    p.expected_attach_type = 5;
+    say("load naming it, another attach type: %ld", bpf(PROG_LOAD, &p, sizeof p));
+    int naming = load(names, COUNT(names));
+    say("load naming it: %d", naming > 0);
+    /* A helper other than bpf_tail_call does not take it. */
+    LOAD_MAPS("lookup in it", KEY4(array), CALL(LOOKUP), MOV(0, 0), EXIT());
+    LOAD_MAPS("delete from it", KEY4(array), CALL(DELETE), EXIT());
+    say("delete past the end: %ld", elem(3, array, 2, NULL, 0));
+    say("delete of none: %ld", elem(3, array, 1, NULL, 0));
+    say("delete: %ld", elem(3, array, 0, NULL, 0));
+    say("lookup after: %ld", elem(1, array, 0, &found, 0));
+    /* No batch commands, and no template of a map of maps. */
+    uint32_t keys[2], values[2];
+    uint64_t batch[7] = {0, (uintptr_t)&found, (uintptr_t)keys, (uintptr_t)values,
+                         2 | (uint64_t)(uint32_t)array << 32, 0, 0};
+    say("lookup batch: %ld", bpf(24, batch, sizeof batch));
+    uint32_t outer[32] = {12, 4, 4, 1, 0, (uint32_t)array};
+    say("as an inner map: %ld", bpf(0, outer, sizeof outer));
+    return 0;
 }
 
 static int case_maps(void) {
@@ -5552,6 +5639,7 @@ int main(int argc, char **argv) {
     alarm(20);
     if (!strcmp(mode, "bpf-prog-verify")) return case_verify();
     if (!strcmp(mode, "bpf-prog-maps")) return case_maps();
+    if (!strcmp(mode, "bpf-prog-array")) return case_prog_array();
     if (!strcmp(mode, "bpf-prog-excl")) return case_excl();
     if (!strcmp(mode, "bpf-prog-map-hash")) return case_map_hash();
     if (!strcmp(mode, "bpf-prog-context")) return case_context();

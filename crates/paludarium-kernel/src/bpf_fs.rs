@@ -212,8 +212,8 @@ pub(crate) fn get(
         _ => None,
     };
     let object = object.ok_or(Errno::EACCES)?;
-    match object.downcast::<crate::bpf::Map>() {
-        Ok(map) => crate::bpf::map_fd(c, map, access),
+    match object.downcast::<crate::bpf::User>() {
+        Ok(user) => crate::bpf::map_fd(c, std::sync::Arc::clone(user.map()), access),
         Err(object) => {
             let program = object
                 .downcast::<crate::bpf_prog::Program>()

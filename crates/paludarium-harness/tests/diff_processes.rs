@@ -608,6 +608,8 @@ mod linux {
         // circle of its values, where 7.0 keeps an unsigned and a signed one.
         bpf_prog_arcs => ("bpf-prog-arcs", "bpf-prog", root, latest),
         // Its maps need CAP_BPF.
+        bpf_prog_array => ("bpf-prog-array", "bpf-prog", root),
+        // Its maps need CAP_BPF.
         bpf_prog_atomic => ("bpf-prog-atomic", "bpf-prog", root),
         // Its maps need CAP_BPF.
         bpf_prog_attach => ("bpf-prog-attach", "bpf-prog", root),

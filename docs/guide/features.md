@@ -8147,7 +8147,16 @@ kernel.
   `BPF_F_INNER_MAP` (`EINVAL`). A hash of maps looks at the descriptor
   before its flags, which are a hash's; it has a hash's batch commands but
   no `LOOKUP_AND_DELETE_ELEM` (`ENOTSUPP`), and preallocated it counts no
-  spare elements. Neither needs `CAP_BPF`. A map made with `excl_prog_hash`
+  spare elements. Neither needs `CAP_BPF`. A `BPF_MAP_TYPE_PROG_ARRAY`
+  holds programs as an array of maps holds maps: its value is a program's
+  4-byte descriptor, it takes the same flags and `BPF_ANY` alone, and
+  `LOOKUP_ELEM` gives the program's ID. The first program it meets, as a
+  value or as a program loaded that names it, is its owner (fdinfo's
+  `owner_prog_type` and `owner_jited`), and every other must have the
+  owner's type and attach type (`EINVAL`). No helper but `bpf_tail_call`
+  takes it, it has no batch commands and is no template of a map of maps
+  (`ENOTSUPP`), it needs `CAP_BPF`, and when its last descriptor or pin goes
+  it lets go of its programs, which may hold it in turn. A map made with `excl_prog_hash`
   is no map's inner map (`ENOTSUPP`), as Linux master has it; the test
   machines' Linux 7.0 takes one. `BPF_F_RDONLY` and `BPF_F_WRONLY` are the
   descriptor's, not the map's: `map_flags` (in fdinfo, `bpf_map_info` and a

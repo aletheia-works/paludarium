@@ -258,9 +258,16 @@ pub(crate) fn load(c: &mut Context<'_>, attr: &[u8], log: &Log) -> Result<u64, E
         rnd_hi32: prog_flags & flag::TEST_RND_HI32 != 0,
     };
     let (verified, maps) = verify(c, attr, log, &insns, options)?;
+    // bpf_check_tail_call: a program array it names takes it as its owner,
+    // or one like its owner (`EINVAL`).
+    let attach = half(attr, 68);
+    if !maps.iter().all(|map| map.admit(kind, attach)) {
+        return Err(Errno::EINVAL);
+    }
     let program = c.processes.bpf_progs.publish(|id| Program {
         id,
         kind,
+        attach,
         tag: tag(&insns),
         // bpf_prog_alloc of the instructions as loaded, which the
         // rewrites' bpf_prog_realloc only grows.
@@ -557,6 +564,8 @@ pub(crate) fn digest(insns: &[Insn]) -> [u8; 32] {
 pub(crate) struct Program {
     id: u32,
     kind: u32,
+    /// `expected_attach_type`, which a program array's programs share.
+    attach: u32,
     tag: [u8; 8],
     /// `prog->pages`.
     pages: u64,
@@ -586,6 +595,13 @@ pub(crate) struct Program {
 }
 
 impl Program {
+    pub(crate) fn id(&self) -> u32 {
+        self.id
+    }
+    /// What a program array asks of it: its type and attach type.
+    pub(crate) fn owner_key(&self) -> (u32, u32) {
+        (self.kind, self.attach)
+    }
     /// `BPF_PROG_BIND_MAP`'s part in `bpf_prog_bind_map`: `map` joins the
     /// program's maps unless it is one of them already.
     pub(crate) fn bind(&self, map: Arc<crate::bpf::Map>) {

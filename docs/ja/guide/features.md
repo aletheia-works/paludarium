@@ -6850,7 +6850,15 @@ master の動作を確かめており、本物のカーネルとは比べてい�
   `BPF_F_MMAPABLE`、`BPF_F_INNER_MAP` は取りません（`EINVAL`）。マップのハッシュは、
   フラグより先にディスクリプタを見ます。フラグはハッシュと同じです。ハッシュのバッチの
   コマンドを持ちますが `LOOKUP_AND_DELETE_ELEM` はなく（`ENOTSUPP`）、事前に確保するときも
-  予備の要素は数えません。どちらも `CAP_BPF` は要りません。`excl_prog_hash` を付けて作った
+  予備の要素は数えません。どちらも `CAP_BPF` は要りません。`BPF_MAP_TYPE_PROG_ARRAY` は、
+  マップの配列がマップを持つのと同じようにプログラムを持ちます。値はプログラムの 4 バイトの
+  ディスクリプタで、フラグも `BPF_ANY` だけを取ることも同じで、`LOOKUP_ELEM` はプログラムの ID を
+  返します。値として、またはそれを名指すプログラムの読み込みとして最初に出会ったプログラムが
+  持ち主になり（fdinfo の `owner_prog_type` と `owner_jited`）、ほかのプログラムは持ち主と同じ型と
+  アタッチの型でなければなりません（`EINVAL`）。`bpf_tail_call` 以外の helper はこれを取らず、
+  バッチのコマンドはなく、マップのマップの手本にもなりません（`ENOTSUPP`）。`CAP_BPF` が要り、
+  最後のディスクリプタかピンがなくなると持っているプログラムを手放します（そのプログラムが
+  この配列を持っていることもあるからです）。`excl_prog_hash` を付けて作った
   マップは、Linux master と同じく、どのマップの内側のマップにもなりません（`ENOTSUPP`）。
   テストのマシンの Linux 7.0 は受け入れます。`BPF_F_RDONLY` と `BPF_F_WRONLY` はマップではなく
   ディスクリプタのものなので、Linux の `bpf_map_flags_retain_permanent` と同じく、

@@ -4,7 +4,8 @@
 //! `BPF_MAP_TYPE_ARRAY`, `BPF_MAP_TYPE_HASH`, `BPF_MAP_TYPE_LRU_HASH`,
 //! `BPF_MAP_TYPE_LPM_TRIE` ([`crate::bpf_trie`]), `BPF_MAP_TYPE_QUEUE`,
 //! `BPF_MAP_TYPE_STACK`, `BPF_MAP_TYPE_BLOOM_FILTER`,
-//! `BPF_MAP_TYPE_ARRAY_OF_MAPS` and `BPF_MAP_TYPE_HASH_OF_MAPS`,
+//! `BPF_MAP_TYPE_ARRAY_OF_MAPS`, `BPF_MAP_TYPE_HASH_OF_MAPS` and
+//! `BPF_MAP_TYPE_PROG_ARRAY` (whose programs no instruction calls yet),
 //! their elements (`LOOKUP`, `UPDATE`, `DELETE`,
 //! `GET_NEXT_KEY`, `LOOKUP_AND_DELETE`), `BPF_MAP_FREEZE`, the batch
 //! commands, `BPF_OBJ_GET_INFO_BY_FD` (a program's in
@@ -96,6 +97,7 @@ mod cmd {
 
 pub(crate) const TYPE_HASH: u32 = 1;
 pub(crate) const TYPE_ARRAY: u32 = 2;
+pub(crate) const TYPE_PROG_ARRAY: u32 = 3;
 pub(crate) const TYPE_LRU_HASH: u32 = 9;
 pub(crate) const TYPE_LPM_TRIE: u32 = 11;
 pub(crate) const TYPE_ARRAY_OF_MAPS: u32 = 12;
@@ -239,9 +241,34 @@ enum Elements {
     /// A bloom filter's bits.
     Bloom(Bloom),
     /// The maps an array of maps (by its 4-byte key, each below
-    /// `max_entries`) or a hash of maps holds, each kept as long as it is
-    /// there.
-    Maps(BTreeMap<Vec<u8>, Arc<Map>>),
+    /// `max_entries`) or a hash of maps holds, or the programs a program
+    /// array holds, each kept as long as it is there.
+    Maps(BTreeMap<Vec<u8>, Held>),
+}
+
+/// What a map of maps or a program array holds at a key.
+#[derive(Clone)]
+pub(crate) enum Held {
+    Map(Arc<Map>),
+    Program(Arc<crate::bpf_prog::Program>),
+}
+
+impl Held {
+    /// What a lookup from the syscall gives of it: its ID.
+    fn id(&self) -> u32 {
+        match self {
+            Held::Map(map) => map.id,
+            Held::Program(program) => program.id(),
+        }
+    }
+}
+
+/// The first program a program array met, which every other it takes must
+/// be like (`map->owner`): its type and the attach type it was loaded with.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Owner {
+    kind: u32,
+    attach: u32,
 }
 
 /// A bloom filter's bit array, as Linux's `bloom_filter.c` has it: up to
@@ -400,6 +427,11 @@ pub(crate) struct Map {
     bypass_spec: bool,
     /// A map of maps' `inner_map_meta`: what the maps it holds are like.
     inner: Option<Template>,
+    /// A program array's owner, once it has one.
+    owner: Mutex<Option<Owner>>,
+    /// Its users' holds (`usercnt`): descriptors and pins ([`User`]). A
+    /// program array lets go of its programs when the last goes.
+    users: std::sync::atomic::AtomicUsize,
     elements: Mutex<Elements>,
 }
 
@@ -503,9 +535,41 @@ impl Drop for Map {
     }
 }
 
+/// A user's hold on a map (`bpf_map_inc_with_uref`): a descriptor's or a
+/// pin's. When a program array's last goes, it lets go of its programs
+/// (`prog_array_map_clear`), which may hold the array themselves.
+pub(crate) struct User(Arc<Map>);
+
+impl User {
+    pub(crate) fn new(map: Arc<Map>) -> Self {
+        map.users.fetch_add(1, Ordering::SeqCst);
+        Self(map)
+    }
+    pub(crate) fn map(&self) -> &Arc<Map> {
+        &self.0
+    }
+}
+
+impl std::ops::Deref for User {
+    type Target = Map;
+    fn deref(&self) -> &Map {
+        &self.0
+    }
+}
+
+impl Drop for User {
+    fn drop(&mut self) {
+        if self.0.users.fetch_sub(1, Ordering::SeqCst) == 1 && self.0.kind == TYPE_PROG_ARRAY {
+            let given_up =
+                std::mem::replace(&mut *self.0.elements(), Elements::Maps(BTreeMap::new()));
+            drop(given_up);
+        }
+    }
+}
+
 /// The open file: Linux's `bpf-map`.
 pub(crate) struct MapFile {
-    map: Arc<Map>,
+    map: User,
     /// `O_RDONLY`, `O_WRONLY` or `O_RDWR`, from `BPF_F_RDONLY` and
     /// `BPF_F_WRONLY`.
     access: u32,
@@ -865,7 +929,9 @@ impl Limits {
         let (flags, key, value) = match kind {
             TYPE_ARRAY => (NUMA_NODE | ACCESS | MMAPABLE | INNER_MAP, 4..=4, any),
             // A program reads and writes what such a map holds as it likes.
-            TYPE_ARRAY_OF_MAPS => (NUMA_NODE | flag::RDONLY | flag::WRONLY, 4..=4, descriptor),
+            TYPE_ARRAY_OF_MAPS | TYPE_PROG_ARRAY => {
+                (NUMA_NODE | flag::RDONLY | flag::WRONLY, 4..=4, descriptor)
+            }
             TYPE_HASH => (flag::HASH, any.clone(), any),
             TYPE_HASH_OF_MAPS => (flag::HASH, any, descriptor),
             TYPE_LRU_HASH => (flag::HASH | NO_COMMON_LRU, any.clone(), any),
@@ -942,7 +1008,7 @@ impl Wanted {
         // The most the kernel allocates at once, with SLUB on x86-64.
         const MOST: u32 = 1 << 22;
         match self.kind {
-            TYPE_ARRAY | TYPE_ARRAY_OF_MAPS => self.value_size > i32::MAX as u32,
+            TYPE_ARRAY | TYPE_ARRAY_OF_MAPS | TYPE_PROG_ARRAY => self.value_size > i32::MAX as u32,
             TYPE_QUEUE | TYPE_STACK => {
                 self.value_size > MOST
                     || u32::MAX
@@ -999,7 +1065,7 @@ fn empty(
         let credentials = &c.process.credentials;
         credentials.capable(1 << 38) || credentials.capable(CAP_SYS_ADMIN)
     };
-    if matches!(kind, TYPE_ARRAY | TYPE_ARRAY_OF_MAPS)
+    if matches!(kind, TYPE_ARRAY | TYPE_ARRAY_OF_MAPS | TYPE_PROG_ARRAY)
         && !bypass_spec
         && max_entries.checked_next_power_of_two().is_none()
     {
@@ -1047,8 +1113,11 @@ fn empty(
         writable_mappings: Mutex::new(0),
         exclusive: None,
         sha: Mutex::new([0; 32]),
-        bypass_spec: bypass_spec && matches!(kind, TYPE_ARRAY | TYPE_ARRAY_OF_MAPS),
+        bypass_spec: bypass_spec
+            && matches!(kind, TYPE_ARRAY | TYPE_ARRAY_OF_MAPS | TYPE_PROG_ARRAY),
         inner,
+        owner: Mutex::new(None),
+        users: std::sync::atomic::AtomicUsize::new(0),
         elements: Mutex::new(if kind == TYPE_BLOOM_FILTER {
             Elements::Bloom(bloom(max_entries, map_extra, u32::from_le_bytes(seed)))
         } else {
@@ -1089,7 +1158,7 @@ fn elements(kind: u32, key_size: u32, max_entries: u32, flags: u32, cpus: u64) -
     match kind {
         TYPE_ARRAY if flags & flag::MMAPABLE != 0 => Elements::Array(Values::Pages(Pages::new())),
         TYPE_ARRAY => Elements::Array(Values::Cells(BTreeMap::new())),
-        TYPE_ARRAY_OF_MAPS | TYPE_HASH_OF_MAPS => Elements::Maps(BTreeMap::new()),
+        TYPE_ARRAY_OF_MAPS | TYPE_HASH_OF_MAPS | TYPE_PROG_ARRAY => Elements::Maps(BTreeMap::new()),
         TYPE_LPM_TRIE => Elements::Trie(Box::new(Trie::new(key_size, max_entries))),
         TYPE_QUEUE | TYPE_STACK => Elements::Queue(std::collections::VecDeque::new()),
         TYPE_LRU_HASH => Elements::Lru(Box::new(Lru::new(
@@ -1120,7 +1189,7 @@ fn new_fd(c: &mut Context<'_>, map: Arc<Map>, access: u32) -> Result<u64, Errno>
     c.files
         .install(
             Arc::new(MapFile {
-                map,
+                map: User::new(map),
                 access,
                 status: Default::default(),
             }),
@@ -1143,6 +1212,11 @@ fn template(c: &Context<'_>, fd: u32) -> Result<Template, Errno> {
         return Err(Errno::EINVAL);
     }
     if map.exclusive.is_some() {
+        return Err(ENOTSUPP);
+    }
+    // A program array's owner is decided as programs come, which no
+    // template could say (it has no `map_meta_equal`).
+    if map.kind == TYPE_PROG_ARRAY {
         return Err(ENOTSUPP);
     }
     Ok(Template::of(&map))
@@ -1170,6 +1244,23 @@ fn update_value(
     value: Vec<u8>,
     flags: u64,
 ) -> Result<(), Errno> {
+    if map.kind == TYPE_PROG_ARRAY {
+        // bpf_fd_array_map_update_elem: `BPF_ANY` alone, and an index in
+        // range, before the descriptor, whose program must be like the
+        // array's owner (`EINVAL`).
+        if flags != 0 {
+            return Err(Errno::EINVAL);
+        }
+        if index(key) >= map.max_entries {
+            return Err(E2BIG);
+        }
+        let program = crate::bpf_prog::program(c, index(&value))?;
+        let (kind, attach) = program.owner_key();
+        if !map.admit(kind, attach) {
+            return Err(Errno::EINVAL);
+        }
+        return map.hold(key, Held::Program(program), flags);
+    }
     let Some(template) = &map.inner else {
         return map.set(key, value, flags);
     };
@@ -1183,14 +1274,14 @@ fn update_value(
             return Err(E2BIG);
         }
         let inner = inner_of(c, template, &value)?;
-        return map.hold(key, inner, flags);
+        return map.hold(key, Held::Map(inner), flags);
     }
     // bpf_fd_htab_map_update_elem: the descriptor, then the flags.
     let inner = inner_of(c, template, &value)?;
     if flags > EXIST {
         return Err(Errno::EINVAL);
     }
-    map.hold(key, inner, flags)
+    map.hold(key, Held::Map(inner), flags)
 }
 
 /// `sizeof(struct bpf_array)` before the values on x86-64, 304 bytes in
@@ -1311,7 +1402,7 @@ fn allocate(
     if kind == TYPE_BLOOM_FILTER {
         return Ok(());
     }
-    if matches!(kind, TYPE_ARRAY | TYPE_ARRAY_OF_MAPS) {
+    if matches!(kind, TYPE_ARRAY | TYPE_ARRAY_OF_MAPS | TYPE_PROG_ARRAY) {
         let entries = if bypass_spec {
             u64::from(max_entries)
         } else {
@@ -1397,7 +1488,7 @@ pub(crate) fn file_access(flags: u32) -> Result<u32, Errno> {
 /// neither.
 pub(crate) fn pinnable(c: &Context<'_>, fd: u32) -> Option<Arc<dyn std::any::Any + Send + Sync>> {
     if let Ok((map, _, _)) = map_of(c, fd) {
-        return Some(map);
+        return Some(Arc::new(User::new(map)));
     }
     Some(crate::bpf_prog::program(c, fd).ok()?)
 }
@@ -1413,7 +1504,7 @@ pub(crate) fn map_fd(c: &mut Context<'_>, map: Arc<Map>, access: u32) -> Result<
 fn map_of(c: &Context<'_>, fd: u32) -> Result<(Arc<Map>, bool, bool), Errno> {
     let file = c.files.descriptor(u64::from(fd))?.file;
     let map_file = of(&file).ok_or(Errno::EINVAL)?;
-    let map = Arc::clone(&map_file.map);
+    let map = Arc::clone(map_file.map.map());
     let readable = map_file.access != O_WRONLY;
     let writable = map_file.access != O_RDONLY && !map.frozen.load(Ordering::SeqCst);
     Ok((map, readable, writable))
@@ -1574,7 +1665,7 @@ impl Map {
             // `bpf_map_fd_sys_lookup_elem`: the ID of the map it holds.
             Elements::Maps(maps) => maps
                 .get(key)
-                .map(|map| map.id.to_le_bytes().to_vec())
+                .map(|held| held.id().to_le_bytes().to_vec())
                 .ok_or(Errno::ENOENT),
         }
     }
@@ -1679,7 +1770,7 @@ impl Map {
     /// Puts `inner` at `key` of a map of maps, in place of the map there:
     /// a hash's flags are checked as `htab_map_update_elem_in_place`
     /// checks them, and it holds no more than `max_entries` (`E2BIG`).
-    fn hold(&self, key: &[u8], inner: Arc<Map>, mode: u64) -> Result<(), Errno> {
+    fn hold(&self, key: &[u8], inner: Held, mode: u64) -> Result<(), Errno> {
         let mut elements = self.elements();
         let Elements::Maps(maps) = &mut *elements else {
             return Err(Errno::EINVAL);
@@ -1717,11 +1808,13 @@ impl Map {
             // `fd_array_map_delete_elem` (an index past the end is `E2BIG`)
             // and `htab_map_delete_elem`.
             Elements::Maps(maps) => {
-                if self.kind == TYPE_ARRAY_OF_MAPS && index(key) >= self.max_entries {
+                if matches!(self.kind, TYPE_ARRAY_OF_MAPS | TYPE_PROG_ARRAY)
+                    && index(key) >= self.max_entries
+                {
                     return Err(E2BIG);
                 }
                 maps.remove(key)
-                    .map(|map| map.id.to_le_bytes().to_vec())
+                    .map(|held| held.id().to_le_bytes().to_vec())
                     .ok_or(Errno::ENOENT)
             }
         }
@@ -1764,7 +1857,7 @@ impl Map {
             Elements::Trie(trie) => trie.held().into_iter().map(|(k, v)| (k, copy(v))).collect(),
             Elements::Maps(maps) => maps
                 .iter()
-                .map(|(k, map)| (k.clone(), map.id.to_le_bytes().to_vec()))
+                .map(|(k, held)| (k.clone(), held.id().to_le_bytes().to_vec()))
                 .collect(),
             Elements::Array(_) | Elements::Queue(_) | Elements::Bloom(_) => Vec::new(),
         }
@@ -1790,12 +1883,12 @@ impl Map {
                 Elements::Hash(values) => values.get(&key).map(copy),
                 Elements::Lru(lru) if delete => lru.delete(&key).ok(),
                 Elements::Lru(lru) => lru.get(&key).map(copy),
-                Elements::Maps(maps) if delete => maps.remove(&key).map(|map| {
-                    let id = map.id.to_le_bytes().to_vec();
-                    given_up.push(map);
+                Elements::Maps(maps) if delete => maps.remove(&key).map(|held| {
+                    let id = held.id().to_le_bytes().to_vec();
+                    given_up.push(held);
                     id
                 }),
-                Elements::Maps(maps) => maps.get(&key).map(|map| map.id.to_le_bytes().to_vec()),
+                Elements::Maps(maps) => maps.get(&key).map(|held| held.id().to_le_bytes().to_vec()),
                 Elements::Array(_)
                 | Elements::Trie(_)
                 | Elements::Queue(_)
@@ -1825,7 +1918,7 @@ impl Map {
     /// LRU hash's all of them alone), or those it holds with a list node
     /// each when not.
     fn memory(&self) -> u64 {
-        if matches!(self.kind, TYPE_ARRAY | TYPE_ARRAY_OF_MAPS) {
+        if matches!(self.kind, TYPE_ARRAY | TYPE_ARRAY_OF_MAPS | TYPE_PROG_ARRAY) {
             return array_size(u64::from(self.max_entries), self.value_size, self.flags);
         }
         if matches!(self.kind, TYPE_QUEUE | TYPE_STACK) {
@@ -2130,12 +2223,25 @@ impl Map {
         *lock(&self.sha) = sha;
         Some(sha)
     }
+    /// `__bpf_prog_map_compatible` of a program array and a program of type
+    /// `kind` loaded with the attach type `attach`: the first becomes its
+    /// owner, and every other must be like it. Any other map takes any.
+    pub(crate) fn admit(&self, kind: u32, attach: u32) -> bool {
+        if self.kind != TYPE_PROG_ARRAY {
+            return true;
+        }
+        let comer = Owner { kind, attach };
+        *lock(&self.owner).get_or_insert(comer) == comer
+    }
     /// `array_of_map_lookup_elem` and `htab_of_map_lookup_elem`: the map at
     /// `key` of a map of maps, or none (a null pointer).
     pub(crate) fn prog_inner(&self, key: &[u8]) -> Option<Arc<Map>> {
         sized(key, self.key_size).ok()?;
         match &*self.elements() {
-            Elements::Maps(maps) => maps.get(key).cloned(),
+            Elements::Maps(maps) => match maps.get(key)? {
+                Held::Map(map) => Some(Arc::clone(map)),
+                Held::Program(_) => None,
+            },
             _ => None,
         }
     }
@@ -2394,7 +2500,8 @@ fn batch(c: &mut Context<'_>, attr: &[u8], at: u64, command: u32) -> Result<u64,
         return Err(Errno::EPERM);
     }
     let known = match map.kind {
-        TYPE_QUEUE | TYPE_STACK | TYPE_BLOOM_FILTER => false,
+        // A program array has no batch commands.
+        TYPE_QUEUE | TYPE_STACK | TYPE_BLOOM_FILTER | TYPE_PROG_ARRAY => false,
         // An array's elements are always there.
         TYPE_ARRAY | TYPE_ARRAY_OF_MAPS => !takes && command != cmd::MAP_DELETE_BATCH,
         TYPE_LPM_TRIE => !takes,
@@ -2581,7 +2688,7 @@ fn info(c: &mut Context<'_>, attr: &[u8], at: u64) -> Result<u64, Errno> {
     if let Some(program) = crate::bpf_prog::of_file(&file) {
         return crate::bpf_prog::info(c, &program, attr, at);
     }
-    let map = Arc::clone(&of(&file).ok_or(Errno::EINVAL)?.map);
+    let map = Arc::clone(of(&file).ok_or(Errno::EINVAL)?.map.map());
     let mut asked = Asked::new(c, attr, field::SIZE, field::HASH_SIZE.end)?;
     asked.read_field(c, field::HASH)?;
     asked.read_field(c, field::HASH_SIZE)?;
@@ -2643,22 +2750,25 @@ pub(crate) fn tail_zero(c: &Context<'_>, at: u64, known: usize, len: usize) -> R
 /// What `/proc/self/fdinfo` adds for a map, as Linux's
 /// `bpf_map_show_fdinfo`. The kernel's `%#x` writes 0 as `0x0`, unlike C's.
 pub(crate) fn fdinfo(file: &Arc<dyn FileHandle>) -> Option<Vec<u8>> {
-    let map = &of(file)?.map;
-    Some(
-        format!(
-            "map_type:\t{}\nkey_size:\t{}\nvalue_size:\t{}\nmax_entries:\t{}\nmap_flags:\t{:#x}\nmap_extra:\t{:#x}\nmemlock:\t{}\nmap_id:\t{}\nfrozen:\t{}\n",
-            map.kind,
-            map.key_size,
-            map.value_size,
-            map.max_entries,
-            map.flags,
-            map.extra,
-            map.memory(),
-            map.id,
-            u8::from(map.frozen.load(Ordering::SeqCst))
-        )
-        .into_bytes(),
-    )
+    let map = of(file)?.map.map();
+    let owner = *lock(&map.owner);
+    let mut text = format!(
+        "map_type:\t{}\nkey_size:\t{}\nvalue_size:\t{}\nmax_entries:\t{}\nmap_flags:\t{:#x}\nmap_extra:\t{:#x}\nmemlock:\t{}\nmap_id:\t{}\nfrozen:\t{}\n",
+        map.kind,
+        map.key_size,
+        map.value_size,
+        map.max_entries,
+        map.flags,
+        map.extra,
+        map.memory(),
+        map.id,
+        u8::from(map.frozen.load(Ordering::SeqCst))
+    );
+    // A program array's owner, whose programs are never JIT-compiled here.
+    if let Some(owner) = owner {
+        text += &format!("owner_prog_type:\t{}\nowner_jited:\t0\n", owner.kind);
+    }
+    Some(text.into_bytes())
 }
 
 /// Whether `file` is a map's, which `mmap` maps with [`mmap`]: its
@@ -2716,7 +2826,7 @@ pub(crate) fn mmap(
     let pages = match &*map.elements() {
         Elements::Array(Values::Pages(pages)) if end.is_some_and(|end| end <= size) => pages
             .with_source(Arc::new(Mapped {
-                map: Arc::clone(map),
+                map: Arc::clone(map.map()),
                 size,
                 writes,
             })),
@@ -3210,6 +3320,8 @@ mod tests {
             sha: Mutex::new([0; 32]),
             bypass_spec: false,
             inner: None,
+            owner: Mutex::new(None),
+            users: std::sync::atomic::AtomicUsize::new(0),
             elements: Mutex::new(elements(kind, 4, max_entries, flags, 2)),
         }
     }
@@ -3977,22 +4089,24 @@ mod tests {
         let other = Arc::new(shaped(TYPE_HASH, 4, 8, 0, &ids, 22));
         let hash = maps(TYPE_HASH_OF_MAPS, 1, 0, &inner);
         let key = 5u32.to_le_bytes();
-        hash.hold(&key, Arc::clone(&inner), NOEXIST).unwrap();
+        hash.hold(&key, Held::Map(Arc::clone(&inner)), NOEXIST)
+            .unwrap();
         assert_eq!(hash.get(&key), Ok(21u32.to_le_bytes().to_vec()));
         assert_eq!(
-            hash.hold(&key, Arc::clone(&other), NOEXIST),
+            hash.hold(&key, Held::Map(Arc::clone(&other)), NOEXIST),
             Err(Errno::EEXIST)
         );
         assert_eq!(
-            hash.hold(&6u32.to_le_bytes(), Arc::clone(&other), 0),
+            hash.hold(&6u32.to_le_bytes(), Held::Map(Arc::clone(&other)), 0),
             Err(E2BIG)
         );
         assert_eq!(
-            hash.hold(&6u32.to_le_bytes(), Arc::clone(&other), EXIST),
+            hash.hold(&6u32.to_le_bytes(), Held::Map(Arc::clone(&other)), EXIST),
             Err(Errno::ENOENT)
         );
         // Full, it still replaces the map a key holds, and lets the old go.
-        hash.hold(&key, Arc::clone(&other), EXIST).unwrap();
+        hash.hold(&key, Held::Map(Arc::clone(&other)), EXIST)
+            .unwrap();
         assert_eq!(Arc::strong_count(&inner), 1);
         assert_eq!(hash.next(None), Ok(key.to_vec()));
         assert_eq!(hash.remove(&key), Ok(22u32.to_le_bytes().to_vec()));
@@ -4010,7 +4124,7 @@ mod tests {
         let array = maps(TYPE_ARRAY_OF_MAPS, 3, 0, &inner);
         let one = 1u32.to_le_bytes();
         assert_eq!(array.holds(&one), Err(Errno::ENOENT));
-        array.hold(&one, Arc::clone(&inner), 0).unwrap();
+        array.hold(&one, Held::Map(Arc::clone(&inner)), 0).unwrap();
         assert_eq!(array.get(&one), Ok(31u32.to_le_bytes().to_vec()));
         assert_eq!(array.prog_inner(&one).map(|map| map.id), Some(31));
         assert!(array.prog_lookup(&one).is_none());
@@ -4034,8 +4148,12 @@ mod tests {
             HASH_HEADER + BUCKET * 4 + element * 4 + POINTER * 2
         );
         let lazy = maps(TYPE_HASH_OF_MAPS, 4, flag::NO_PREALLOC, &inner);
-        lazy.hold(&[1; 4], Arc::new(shaped(TYPE_HASH, 4, 8, 0, &ids, 42)), 0)
-            .unwrap();
+        lazy.hold(
+            &[1; 4],
+            Held::Map(Arc::new(shaped(TYPE_HASH, 4, 8, 0, &ids, 42))),
+            0,
+        )
+        .unwrap();
         assert_eq!(lazy.memory(), HASH_HEADER + BUCKET * 4 + element + POINTER);
     }
 

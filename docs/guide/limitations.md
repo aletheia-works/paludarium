@@ -1294,7 +1294,11 @@ still follow 7.0 and are moving to master
   helpers the verifier checks. A command with master's `BPF_COMMON_ATTRS`
   (bit 16) runs as on master, with the log its `struct bpf_common_attr`
   names; the test machines' Linux 7.0 has no such flag (`EINVAL`), so only
-  unit tests check it. The other map types are `EINVAL`,
+  unit tests check it. A program array's `owner_jited` is 0, as its
+  programs are never JIT-compiled here (`prog_jited` is 0 too), and its
+  programs are let go of at once when the last descriptor or pin goes,
+  where Linux does it a little later from a work queue; `bpf_tail_call`
+  itself is not verified yet (above). The other map types are `EINVAL`,
   as on a kernel built without them; the per-CPU ones
   (`BPF_MAP_TYPE_PERCPU_ARRAY`, `PERCPU_HASH`, `LRU_PERCPU_HASH`) could not
   be compared with Linux anyway, as their values are one per possible CPU,

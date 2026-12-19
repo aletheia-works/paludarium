@@ -2424,6 +2424,164 @@ fn a_map_only_fd_array_binds_lasts_as_long_as_its_program() {
     assert_eq!(first_id(&mut e), None);
 }
 
+/// A program array (`BPF_MAP_TYPE_PROG_ARRAY`) holds programs by index,
+/// given by their descriptors and looked up as their IDs. The first program
+/// it meets, as a value or as a program that names it, is its owner, whose
+/// type and attach type every other must have. It is no template of a map
+/// of maps, has no batch commands, is no map a helper but bpf_tail_call
+/// takes, and lets go of its programs when its last descriptor goes.
+#[test]
+fn a_program_array_holds_programs_like_its_first() {
+    const PROG_ARRAY: u32 = 3;
+    const MAP_LOOKUP_ELEM: u64 = 1;
+    const MAP_UPDATE_ELEM: u64 = 2;
+    const MAP_DELETE_ELEM: u64 = 3;
+    const MAP_GET_FD_BY_ID: u64 = 14;
+    const MAP_LOOKUP_BATCH: u64 = 24;
+    const ENOTSUPP: i64 = -524;
+    let mut e = Env::new();
+    // Its values are descriptors, which a program cannot read or write, and
+    // it is not mapped.
+    assert_eq!(e.map(PROG_ARRAY, 4, 8, 2, 0), -22);
+    assert_eq!(e.map(PROG_ARRAY, 4, 4, 2, 1 << 7), -22);
+    assert_eq!(e.map(PROG_ARRAY, 4, 4, 2, 1 << 10), -22);
+    let array = e.map(PROG_ARRAY, 4, 4, 2, 0);
+    assert!(array >= 0, "{array}");
+    let elem = |e: &mut Env, command: u64, fd: i64, key: u32, value: Option<u32>, flags: u64| {
+        e.put(IN, &key.to_le_bytes());
+        e.put(OUT, &value.unwrap_or(0).to_le_bytes());
+        let mut a = [0u8; 32];
+        a[..4].copy_from_slice(&(fd as u32).to_le_bytes());
+        a[8..16].copy_from_slice(&IN.to_le_bytes());
+        // A deletion's attributes end at the key.
+        if command != MAP_DELETE_ELEM {
+            a[16..24].copy_from_slice(&OUT.to_le_bytes());
+        }
+        a[24..].copy_from_slice(&flags.to_le_bytes());
+        e.put(ATTR, &a);
+        e.call(BPF, [command, ATTR, 32, 0, 0, 0])
+    };
+    let fdinfo = |e: &mut Env, fd: i64| {
+        let f = e.open(&format!("/proc/self/fdinfo/{fd}"), 0);
+        assert!(f >= 0, "{f}");
+        let n = e.call(READ, [f as u64, TEXT, 1023, 0, 0, 0]);
+        e.close(f);
+        String::from_utf8(e.get(TEXT, n as usize)).unwrap()
+    };
+    let field = |text: &str, name: &str| {
+        text.lines()
+            .find_map(|l| l.strip_prefix(name))
+            .map(|v| v.trim_start_matches(['\t', ':']).to_owned())
+    };
+    let ret0 = [mov(0, 0), exit()];
+    let program = e.load_with(&ret0, &ProgAttr::new(2));
+    assert!(program >= 0, "{program}");
+    let id = field(&fdinfo(&mut e, program), "prog_id").unwrap();
+    // bpf_fd_array_map_update_elem: BPF_ANY alone, an index in range, then
+    // a program's descriptor.
+    let program_fd = Some(program as u32);
+    assert_eq!(elem(&mut e, MAP_UPDATE_ELEM, array, 0, program_fd, 1), -22);
+    assert_eq!(elem(&mut e, MAP_UPDATE_ELEM, array, 2, program_fd, 0), -7);
+    assert_eq!(
+        elem(&mut e, MAP_UPDATE_ELEM, array, 0, Some(array as u32), 0),
+        -22
+    );
+    assert_eq!(elem(&mut e, MAP_UPDATE_ELEM, array, 0, Some(999), 0), -9);
+    // No owner yet.
+    assert_eq!(field(&fdinfo(&mut e, array), "owner_prog_type"), None);
+    assert_eq!(elem(&mut e, MAP_UPDATE_ELEM, array, 0, program_fd, 0), 0);
+    let info = fdinfo(&mut e, array);
+    assert_eq!(field(&info, "owner_prog_type").as_deref(), Some("1"));
+    assert_eq!(field(&info, "owner_jited").as_deref(), Some("0"));
+    assert_eq!(elem(&mut e, MAP_LOOKUP_ELEM, array, 0, None, 0), 0);
+    assert_eq!(e.word(OUT).to_string(), id);
+    assert_eq!(elem(&mut e, MAP_LOOKUP_ELEM, array, 1, None, 0), -2);
+    // Another attach type is not like the owner, as a value or as a
+    // program that names the array.
+    let other = e.load_with(
+        &ret0,
+        &ProgAttr {
+            expected_attach_type: 5,
+            ..ProgAttr::new(2)
+        },
+    );
+    assert!(other >= 0, "{other}");
+    assert_eq!(
+        elem(&mut e, MAP_UPDATE_ELEM, array, 1, Some(other as u32), 0),
+        -22
+    );
+    let names = [
+        i(0x18, 1, 1, 0, array as i32),
+        i(0, 0, 0, 0, 0),
+        mov(0, 0),
+        exit(),
+    ];
+    assert_eq!(
+        e.load_with(
+            &names,
+            &ProgAttr {
+                expected_attach_type: 5,
+                ..ProgAttr::new(4)
+            }
+        ),
+        -22
+    );
+    let naming = e.load_with(&names, &ProgAttr::new(4));
+    assert!(naming >= 0, "{naming}");
+    // A helper other than bpf_tail_call takes no program array.
+    e.put(LOG, &[0; 256]);
+    let mut lookup = key4(array).to_vec();
+    lookup.extend([i(0x85, 0, 0, 0, 1), mov(0, 0), exit()]);
+    assert_eq!(
+        e.load_with(&lookup, &ProgAttr::logged(lookup.len() as u32)),
+        -22
+    );
+    let log = e.get(LOG, 256);
+    let log =
+        String::from_utf8_lossy(&log[..log.iter().position(|&b| b == 0).unwrap()]).into_owned();
+    assert!(
+        log.starts_with("cannot pass map_type 3 into func bpf_map_lookup_elem#1\n"),
+        "{log}"
+    );
+    // fd_array_map_delete_elem.
+    assert_eq!(elem(&mut e, MAP_DELETE_ELEM, array, 2, None, 0), -7);
+    assert_eq!(elem(&mut e, MAP_DELETE_ELEM, array, 1, None, 0), -2);
+    assert_eq!(elem(&mut e, MAP_DELETE_ELEM, array, 0, None, 0), 0);
+    assert_eq!(elem(&mut e, MAP_LOOKUP_ELEM, array, 0, None, 0), -2);
+    // No batch commands, and no template of a map of maps.
+    let mut batch = [0u8; 56];
+    batch[16..24].copy_from_slice(&IN.to_le_bytes());
+    batch[24..32].copy_from_slice(&OUT.to_le_bytes());
+    batch[32..36].copy_from_slice(&1u32.to_le_bytes());
+    batch[36..40].copy_from_slice(&(array as u32).to_le_bytes());
+    e.put(ATTR, &batch);
+    assert_eq!(e.call(BPF, [MAP_LOOKUP_BATCH, ATTR, 56, 0, 0, 0]), ENOTSUPP);
+    let mut a = [0u8; 128];
+    for (n, v) in [12u32, 4, 4, 1, 0, array as u32].into_iter().enumerate() {
+        a[n * 4..n * 4 + 4].copy_from_slice(&v.to_le_bytes());
+    }
+    e.put(ATTR, &a);
+    assert_eq!(e.call(BPF, [0, ATTR, 128, 0, 0, 0]), ENOTSUPP);
+    // prog_array_map_clear: the last descriptor lets go of the programs,
+    // though the program that names it keeps the array.
+    assert_eq!(elem(&mut e, MAP_UPDATE_ELEM, array, 0, program_fd, 0), 0);
+    let map_id: u32 = field(&fdinfo(&mut e, array), "map_id")
+        .unwrap()
+        .parse()
+        .unwrap();
+    e.close(array);
+    e.put(ATTR, &[0; 12]);
+    e.put(ATTR, &map_id.to_le_bytes());
+    let again = e.call(BPF, [MAP_GET_FD_BY_ID, ATTR, 12, 0, 0, 0]);
+    assert!(again >= 0, "{again}");
+    assert_eq!(elem(&mut e, MAP_LOOKUP_ELEM, again, 0, None, 0), -2);
+    // The owner stays.
+    assert_eq!(
+        field(&fdinfo(&mut e, again), "owner_prog_type").as_deref(),
+        Some("1")
+    );
+}
+
 #[test]
 fn a_program_is_found_by_its_id_while_it_is_there() {
     const PROG_GET_NEXT_ID: u64 = 11;

@@ -3622,12 +3622,21 @@ impl CodeCounters {
         let old = self.epoch.swap(new, Ordering::SeqCst);
         THREAD_TLB.with(|cell| {
             if let Ok(mut thread) = cell.try_borrow_mut() {
+                // Entries at `old` were filled after the last change: every
+                // fill and every change of an entry or a mapping holds the
+                // space's lock, and a change moves the epoch first, so no
+                // change came between their fill and this move.
                 if (keep_own || changing.is_some()) && thread.epoch == old {
                     thread.epoch = new;
                     if let Some((first, last)) = changing {
+                        // Stops at `last` without stepping past it, which the
+                        // last page of the address space would overflow.
                         let mut page = first;
-                        while page <= last {
+                        loop {
                             thread.tlb.forget(page);
+                            if page >= last {
+                                break;
+                            }
                             page += PAGE_SIZE;
                         }
                         // The slots of the entries it keeps stay as valid.

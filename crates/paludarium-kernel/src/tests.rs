@@ -24299,6 +24299,63 @@ fn relative_names_through_proc_links() {
     let p = s(&mut f, b"/tmp/o");
     assert_eq!(f.ret(4, &[p, DATA + 0x400]), 0);
 }
+/// One walk follows at most 40 links of any kind, as Linux's
+/// `reserve_stack` counts each in `total_link_count`: `/proc/self`, a
+/// magic link such as `cwd`, a symbolic link into `/proc`, and those of
+/// the file system after the jump, the 41st `ELOOP`.
+#[test]
+fn a_walk_counts_proc_links_and_symbolic_links_together() {
+    let mut f = fixture();
+    let at = (-100i64) as u64;
+    let out = DATA + 0x600;
+    let tmp = put(&mut f, 0x200, b"/tmp");
+    assert_eq!(f.ret(80, &[tmp]), 0);
+    let file = put(&mut f, 0x200, b"/tmp/f");
+    let fd = f.ret(2, &[file, 0o101, 0o644]);
+    assert!((fd as i64) >= 0);
+    // c1 -> c2 -> ... -> c39 -> f: 39 links.
+    for i in 1..=39 {
+        let target = if i == 39 {
+            "f".to_string()
+        } else {
+            format!("c{}", i + 1)
+        };
+        let t = put(&mut f, 0x200, target.as_bytes());
+        let l = put(&mut f, 0x280, format!("/tmp/c{i}").as_bytes());
+        assert_eq!(f.ret(88, &[t, l]), 0);
+    }
+    let t = put(&mut f, 0x200, b"/proc");
+    let l = put(&mut f, 0x280, b"/tmp/l");
+    assert_eq!(f.ret(88, &[t, l]), 0);
+    let pid = f.ret(39, &[]);
+    for (path, want) in [
+        // cwd and 39: 40 links.
+        (format!("/proc/{pid}/cwd/c1"), 0),
+        // self, cwd and 39: 41.
+        ("/proc/self/cwd/c1".to_string(), errno(Errno(40))),
+        // l, cwd and 38: 40.
+        (format!("/tmp/l/{pid}/cwd/c2"), 0),
+        // l, self, cwd and 38: 41.
+        ("/tmp/l/self/cwd/c2".to_string(), errno(Errno(40))),
+        ("l/self/cwd/c2".to_string(), errno(Errno(40))),
+    ] {
+        let p = put(&mut f, 0x200, path.as_bytes());
+        assert_eq!(f.ret(262, &[at, p, out, 0]), want, "stat {path}");
+        let p = put(&mut f, 0x200, path.as_bytes());
+        assert_eq!(f.ret(269, &[at, p, 0, 0]), want, "access {path}");
+        let p = put(&mut f, 0x200, path.as_bytes());
+        let opened = f.ret(257, &[at, p, 0, 0]);
+        if want == 0 {
+            assert!((opened as i64) >= 0, "open {path}");
+            f.ret(3, &[opened]);
+        } else {
+            assert_eq!(opened, want, "open {path}");
+        }
+    }
+    // The last link not followed is not counted.
+    let p = put(&mut f, 0x200, b"/proc/self/cwd/c1");
+    assert_eq!(f.ret(262, &[at, p, out, 0x100]), 0, "lstat");
+}
 /// A path that a symbolic link leads into `/proc` jumps through the links
 /// there as the path written out does: `/tmp/l/self/cwd/f` with `/tmp/l`
 /// leading to `/proc`, and a link to `/proc/self/cwd/f` or to

@@ -219,6 +219,10 @@ pub struct Files {
     /// or none when it went through no such link ([`Self::jumped`]).
     /// Emptied as each call begins.
     jumps: std::cell::RefCell<Vec<(Vec<u8>, Option<usize>)>>,
+    /// The paths the current call read through links of `/proc` or `/dev`,
+    /// each with how many links the walk followed to get there
+    /// ([`Self::links_used`]). Emptied as each call begins.
+    link_counts: std::cell::RefCell<Vec<(Vec<u8>, usize)>>,
 }
 /// The thread whose credentials the open file descriptions it makes take,
 /// as Linux's `alloc_file` takes `current_cred()`: its group, and its ID,
@@ -449,6 +453,7 @@ impl Default for Files {
             host: None,
             opener: Opener::default(),
             jumps: std::cell::RefCell::default(),
+            link_counts: std::cell::RefCell::default(),
         };
         let unique = files.machine_fs().mount_unique(b"/");
         *files.on.lock().unwrap_or_else(PoisonError::into_inner) = OnMounts {
@@ -1058,9 +1063,27 @@ impl Files {
         }
         landed
     }
+    /// How many links the walk to `path`, as the current call read it,
+    /// followed on the way through `/proc` and `/dev`: 0 when it went
+    /// through none.
+    pub(crate) fn links_used(&self, path: &[u8]) -> usize {
+        self.link_counts
+            .borrow()
+            .iter()
+            .rev()
+            .find(|(p, _)| p == path)
+            .map_or(0, |(_, n)| *n)
+    }
+    /// Records that the walk to `path` followed `links` links.
+    fn used_links(&self, path: &[u8], links: usize) {
+        if links > 0 {
+            self.link_counts.borrow_mut().push((path.to_vec(), links));
+        }
+    }
     /// Forgets the paths the last call read ([`Self::jumped`]).
     pub(crate) fn call_begins(&mut self) {
         self.jumps.get_mut().clear();
+        self.link_counts.get_mut().clear();
     }
     /// The process's root, a resolved path from the machine's root: `/`
     /// unless `chroot` moved it.
@@ -2434,25 +2457,45 @@ fn through_magic_links(c: &Context<'_>, mut p: Vec<u8>) -> Result<Vec<u8>, Errno
     }
     // How much of `p` the last link led to.
     let mut landed = None;
-    let done = |p: Vec<u8>, landed: Option<usize>| {
+    // The links followed on the way, as Linux counts each one.
+    let mut links = 0;
+    let done = |p: Vec<u8>, landed: Option<usize>, links: usize| {
         c.files.jumps.borrow_mut().push((p.clone(), landed));
+        c.files.used_links(&p, links);
         Ok(p)
     };
     for _ in 0..40 {
         if !p.starts_with(b"/proc/") && !p.starts_with(b"/dev/") {
-            return done(p, landed);
+            return done(p, landed, links);
         }
         let jump = (1..p.len()).filter(|&i| p[i] == b'/').find_map(|i| {
-            let prefix = crate::devices::through_link(&p[..i]).unwrap_or_else(|| p[..i].to_vec());
+            let mut followed = 1; // The magic link itself.
+            let prefix = match crate::devices::through_link(&p[..i]) {
+                Some(linked) => {
+                    followed += 1;
+                    linked
+                }
+                None => p[..i].to_vec(),
+            };
             let prefix = match crate::devices::entry(&prefix) {
-                Some(crate::devices::Entry::Link(target)) => target.to_vec(),
+                Some(crate::devices::Entry::Link(target)) => {
+                    followed += 1;
+                    target.to_vec()
+                }
                 _ => prefix,
             };
-            magic_link_directory(c, &prefix).map(|target| (target, i))
+            if prefix.starts_with(b"/proc/self/") || prefix.starts_with(b"/proc/thread-self/") {
+                followed += 1;
+            }
+            magic_link_directory(c, &prefix).map(|target| (target, i, followed))
         });
-        let Some((target, at)) = jump else {
-            return done(p, landed);
+        let Some((target, at, followed)) = jump else {
+            return done(p, landed, links);
         };
+        links += followed;
+        if links > 40 {
+            return Err(Errno(40)); // ELOOP
+        }
         // The rest goes on from the directory itself: the root's own `/`
         // is the separator, so no `//` hides the names after it.
         let mut next = target?;
@@ -2652,6 +2695,7 @@ fn lookup(
 ) -> Result<(Vec<u8>, crate::permissions::Found), Errno> {
     let p = relative_through_magic_links(c, &raw, c.files.path(dir, raw.clone())?)?;
     no_dev_link_from_failfs(c, &p, follow)?;
+    jumped_links_within_limit(c, &p, follow)?;
     crate::permissions::may_follow_links(c.files, &c.process.credentials, dir, &raw, follow)?;
     let p = match follow {
         // One that a mount of it led to already is the file's own path.
@@ -2847,6 +2891,7 @@ fn change_generated_file(
 /// ([`Files::named`]).
 fn lookup_named(c: &Context<'_>, dir: u64, raw: Vec<u8>, follow: bool) -> Result<Vec<u8>, Errno> {
     let p = relative_through_magic_links(c, &raw, c.files.named(dir, raw.clone())?)?;
+    jumped_links_within_limit(c, &p, follow)?;
     let credentials = &c.process.credentials;
     crate::permissions::may_follow_links(c.files, credentials, dir, &raw, follow)?;
     crate::permissions::search(c.files, credentials, dir, &raw, follow)?;
@@ -3548,6 +3593,7 @@ fn access(c: &Context<'_>, dir: u64, ptr: u64, mode: u64, flags: u64) -> Result<
         (d.file.stat()?, d.path, false)
     } else {
         let p = relative_through_magic_links(c, &raw, c.files.path(dir, raw.clone())?)?;
+        jumped_links_within_limit(c, &p, follow)?;
         crate::permissions::may_follow_links(c.files, &creds, dir, &raw, follow)?;
         crate::permissions::search(c.files, &creds, dir, &raw, follow)?;
         // A link on the way to a generated file is checked there, on its
@@ -11273,6 +11319,9 @@ pub(crate) fn open_with(
         return Err(Errno::EINVAL);
     }
     no_dev_link_from_failfs(c, &p, flags & 0o400000 == 0)?;
+    // `O_CREAT | O_EXCL` follows no last link, as `O_NOFOLLOW` does not.
+    let excl = flags & 0o300 == 0o300;
+    jumped_links_within_limit(c, &p, flags & 0o400000 == 0 && !excl)?;
     // A file the kernel generates, through a bind mount of it: its own
     // path, and the place its link in `/proc/self/fd` names.
     const O_NOFOLLOW: u32 = 0o400000;
@@ -13087,18 +13136,92 @@ fn through_generated_links(
 ) -> Result<Option<Vec<u8>>, Errno> {
     let mut p = p.to_vec();
     let mut reached = None;
-    for _ in 0..40 {
-        let Some(target) = into_generated(&*c.files.fs(), &p, follow) else {
+    // Every link followed on the way, symbolic or of `/proc`, as one walk
+    // counts them.
+    let mut links = 0;
+    loop {
+        let Some((target, followed)) = into_generated_counted(&*c.files.fs(), &p, follow) else {
             return Ok(reached);
         };
         let jumped = through_magic_links(c, generated_dots(c, &target)?)?;
-        if Generated::of(&jumped).kernels() || c.files.fs().metadata(&jumped, follow).is_ok() {
+        links += followed + c.files.links_used(&jumped);
+        if links > 40 {
+            return Err(Errno(40)); // ELOOP
+        }
+        c.files.used_links(&jumped, links);
+        if Generated::of(&jumped).kernels() {
+            return Ok(Some(jumped));
+        }
+        if c.files.fs().metadata(&jumped, follow).is_ok() {
+            links_within_limit(&*c.files.fs(), &jumped, follow, links)?;
             return Ok(Some(jumped));
         }
         reached = Some(jumped.clone());
         p = jumped;
     }
-    Err(Errno(40)) // ELOOP
+}
+/// [`links_within_limit`] of `p`, after the links the current call's walk
+/// to it followed through `/proc` and `/dev` ([`Files::links_used`]).
+fn jumped_links_within_limit(c: &Context<'_>, p: &[u8], follow: bool) -> Result<(), Errno> {
+    links_within_limit(&*c.files.fs(), p, follow, c.files.links_used(p))
+}
+/// `ELOOP` when the walk of `path` on the file system, after `used` links
+/// on the way through `/proc` or `/dev`, follows more links than Linux's
+/// one walk does, 40 of every kind together. It stops where a name is
+/// missing, or where the walk goes into `/proc` or `/dev`, for the lookup
+/// itself to tell.
+fn links_within_limit(
+    fs: &dyn HostFs,
+    path: &[u8],
+    follow: bool,
+    used: usize,
+) -> Result<(), Errno> {
+    const SYMLINK: u32 = 0o120000;
+    if used == 0 {
+        return Ok(());
+    }
+    let trailing = path.ends_with(b"/");
+    let mut pending: Vec<Vec<u8>> = path
+        .split(|&b| b == b'/')
+        .rev()
+        .map(<[u8]>::to_vec)
+        .collect();
+    let mut parts: Vec<Vec<u8>> = Vec::new();
+    let mut links = used;
+    while let Some(part) = pending.pop() {
+        match &part[..] {
+            b"" | b"." => continue,
+            b".." => {
+                parts.pop();
+                continue;
+            }
+            _ => {}
+        }
+        parts.push(part);
+        let candidate: Vec<u8> = parts.iter().flat_map(|p| [&b"/"[..], p].concat()).collect();
+        if Generated::of(&candidate).mounted() {
+            return Ok(());
+        }
+        let Ok(stat) = fs.metadata(&candidate, false) else {
+            return Ok(());
+        };
+        let last = pending.iter().all(|p| p.is_empty() || p == b".") && !trailing;
+        if stat.mode & 0o170000 == SYMLINK && (follow || !last) {
+            links += 1;
+            if links > 40 {
+                return Err(Errno(40)); // ELOOP
+            }
+            let Ok(target) = fs.follow_link(&candidate) else {
+                return Ok(());
+            };
+            parts.pop();
+            if target.first() == Some(&b'/') {
+                parts.clear();
+            }
+            pending.extend(target.split(|&b| b == b'/').rev().map(<[u8]>::to_vec));
+        }
+    }
+    Ok(())
 }
 /// Where `path` leads when a symbolic link on the way (its last one only
 /// with `follow`) goes into `/dev` or `/proc`, which no file system here
@@ -13106,6 +13229,10 @@ fn through_generated_links(
 /// kernel's own walk to take on (its links, as `/proc/self`). `None` when
 /// the walk stays out of them, or a name on the way is missing.
 fn into_generated(fs: &dyn HostFs, path: &[u8], follow: bool) -> Option<Vec<u8>> {
+    into_generated_counted(fs, path, follow).map(|(p, _)| p)
+}
+/// [`into_generated`], with how many symbolic links the walk followed.
+fn into_generated_counted(fs: &dyn HostFs, path: &[u8], follow: bool) -> Option<(Vec<u8>, usize)> {
     const SYMLINK: u32 = 0o120000;
     if fs.root() != b"/" {
         return None;
@@ -13146,7 +13273,7 @@ fn into_generated(fs: &dyn HostFs, path: &[u8], follow: bool) -> Option<Vec<u8>>
                 .filter(|p| !p.is_empty())
                 .flat_map(|p| [&b"/"[..], p].concat())
                 .collect();
-            return Some([candidate, rest].concat());
+            return Some(([candidate, rest].concat(), links));
         }
         // A trailing slash follows the last link too.
         let last = pending.iter().all(|p| p == b".") && !trailing;

@@ -3622,10 +3622,13 @@ impl CodeCounters {
         let old = self.epoch.swap(new, Ordering::SeqCst);
         THREAD_TLB.with(|cell| {
             if let Ok(mut thread) = cell.try_borrow_mut() {
-                // Entries at `old` were filled after the last change: every
-                // fill and every change of an entry or a mapping holds the
-                // space's lock, and a change moves the epoch first, so no
-                // change came between their fill and this move.
+                // Entries at `old` were filled after the last change. Every
+                // fill (`remember`) and every change of an entry or a mapping
+                // runs under the space's `Mutex` ([`AddressSpace::locked`]),
+                // held from a change's move of the epoch until the change is
+                // done, and a change moves the epoch first. So no fill comes
+                // between another thread's move and its change, and no change
+                // came between their fill and this move.
                 if (keep_own || changing.is_some()) && thread.epoch == old {
                     thread.epoch = new;
                     if let Some((first, last)) = changing {

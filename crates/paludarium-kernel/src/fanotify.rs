@@ -1002,12 +1002,10 @@ fn answer_one(c: &mut Context<'_>, group: &Weak<Group>, event: Event) -> Result<
             paludarium_host::ClockId::Monotonic,
             now.saturating_add(10_000_000),
         ));
-        match c
-            .host
-            .wait_on(&c.files.readiness.token, ticket, end, &never)
-        {
+        match crate::waits::on(c.host, &c.files.readiness.token, ticket, end, &never) {
             Err(e) if e == Errno::ENOSYS => {
-                c.host.wait_until(
+                crate::waits::until(
+                    c.host,
                     paludarium_host::ClockId::Monotonic,
                     now.saturating_add(1_000_000),
                     &never,

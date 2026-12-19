@@ -1577,14 +1577,15 @@ fn wait(
             }
             end = end.min(now.saturating_add(deadline - real));
         }
-        let outcome = match c.host.wait_on(
+        let outcome = match crate::waits::on(
+            c.host,
             &queue.token,
             ticket,
             Some((ClockId::Monotonic, end)),
             c.cancellation,
         ) {
             Err(error) if error == Errno::ENOSYS => {
-                c.host.wait_until(ClockId::Monotonic, end, c.cancellation)
+                crate::waits::until(c.host, ClockId::Monotonic, end, c.cancellation)
             }
             outcome => outcome,
         };

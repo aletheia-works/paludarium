@@ -1076,7 +1076,8 @@ fn destroy(c: &mut Context<'_>, ctx: u64) -> Result<u64, Errno> {
         }
         let now = c.host.clock(paludarium_host::ClockId::Monotonic)?;
         if crate::events::wait(c, ticket, Some(now + 1_000_000)).is_err() {
-            c.host.wait_until(
+            crate::waits::until(
+                c.host,
                 paludarium_host::ClockId::Monotonic,
                 now + 1_000_000,
                 c.cancellation,

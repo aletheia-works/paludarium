@@ -4436,10 +4436,13 @@ impl Kernel {
             let end = deadline
                 .unwrap_or(u64::MAX)
                 .min(now.saturating_add(10_000_000));
-            let outcome = match self
-                .host
-                .wait_on(&token, 0, Some((clock, end)), &self.cancellation)
-            {
+            let outcome = match crate::waits::on(
+                &*self.host,
+                &token,
+                0,
+                Some((clock, end)),
+                &self.cancellation,
+            ) {
                 Ok(outcome) => outcome,
                 Err(error) => {
                     finish(&self.group.futexes, 3);

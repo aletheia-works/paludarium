@@ -7883,7 +7883,8 @@ pub(crate) fn pause_for_lock(c: &mut Context<'_>) -> Result<(), Errno> {
     {
         return Err(Errno(4));
     }
-    let outcome = c.host.wait_until(
+    let outcome = crate::waits::until(
+        c.host,
         ClockId::Monotonic,
         now.saturating_add(10_000_000),
         c.cancellation,

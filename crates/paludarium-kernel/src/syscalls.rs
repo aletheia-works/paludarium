@@ -1180,14 +1180,14 @@ fn sleep_until(
                     let timer_deadline = signals::next_deadline(c.process)
                         .and_then(|d| clock_now.checked_add(d.saturating_sub(mono_now)));
                     let next = timer_deadline.map_or(deadline, |t| deadline.min(t));
-                    c.host.wait_until(id, next, c.cancellation)
+                    crate::waits::until(c.host, id, next, c.cancellation)
                 }
                 SleepClock::ProcessCpu | SleepClock::Process(_) | SleepClock::Thread(_) => {
                     let tick = mono_now.saturating_add(scheduler_slice(c.host).tick);
                     let next = signals::next_deadline(c.process).map_or(tick, |t| tick.min(t));
                     // A wait the tick ends is complete, and the deadline is
                     // checked below.
-                    c.host.wait_until(ClockId::Monotonic, next, c.cancellation)
+                    crate::waits::until(c.host, ClockId::Monotonic, next, c.cancellation)
                 }
             }
         };
@@ -1985,7 +1985,7 @@ fn sys_rt_sigtimedwait(c: &mut Context<'_>, a: [u64; 6]) -> Outcome {
                 .unwrap_or(u64::MAX)
                 .min(now.saturating_add(10_000_000))
                 .min(signals::next_deadline(c.process).unwrap_or(u64::MAX));
-            c.host.wait_until(ClockId::Monotonic, end, c.cancellation)?;
+            crate::waits::until(&*c.host, ClockId::Monotonic, end, c.cancellation)?;
         }
     })())
 }

@@ -420,7 +420,8 @@ impl Kernel {
             } else if now.saturating_sub(since) >= SLICE {
                 runner.since.store(0, Ordering::SeqCst);
                 let seen = cpus.changed.value();
-                let _ = self.host.wait_on(
+                let _ = crate::waits::on(
+                    &*self.host,
                     &cpus.changed,
                     seen,
                     Some((ClockId::Monotonic, now.saturating_add(SLICE))),
@@ -462,7 +463,8 @@ impl Kernel {
                 .host
                 .clock(ClockId::Monotonic)
                 .map_or(u64::MAX, |now| now.saturating_add(10_000_000));
-            let _ = self.host.wait_on(
+            let _ = crate::waits::on(
+                &*self.host,
                 &cpus.changed,
                 seen,
                 Some((ClockId::Monotonic, deadline)),
@@ -729,7 +731,8 @@ pub(crate) fn restart_others(
         let deadline = host
             .clock(ClockId::Monotonic)
             .map_or(u64::MAX, |now| now.saturating_add(10_000_000));
-        let _ = host.wait_on(
+        let _ = crate::waits::on(
+            host,
             &cpus.changed,
             seen,
             Some((ClockId::Monotonic, deadline)),

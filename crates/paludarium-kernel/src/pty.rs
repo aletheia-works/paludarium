@@ -361,6 +361,9 @@ struct State {
     mode: u32,
     /// Rising edges of the slave's and the master's input and output.
     edges: [u64; 4],
+    /// Who hears of each edge first ([`FileHandle::watch_wakes`]); each
+    /// edge is one way, input or output, so only that way wakes them.
+    watchers: [paludarium_host::WakeWatchers; 4],
     /// The slave's line discipline is gone, from a hang-up until the slave
     /// is opened again (`tty_ldisc_kill`, `tty_reopen`): what the master
     /// writes waits in the flip buffer.
@@ -447,6 +450,7 @@ impl State {
             gid: TTY_GROUP,
             mode: SLAVE_MODE,
             edges: [0; 4],
+            watchers: Default::default(),
             ldisc_down: false,
             master_hung_up: false,
             fasync: [Vec::new(), Vec::new()],
@@ -502,6 +506,8 @@ impl State {
     }
     fn edge(&mut self, which: usize) {
         self.edges[which] = self.edges[which].wrapping_add(1);
+        let input = matches!(which, SLAVE_IN | MASTER_IN);
+        self.watchers[which].woke(input, !input);
     }
 
     // The slave's output, as `do_output_char` and the echoes put it.
@@ -2607,6 +2613,13 @@ impl FileHandle for Master {
     fn as_any(&self) -> Option<&dyn std::any::Any> {
         Some(self)
     }
+    /// The edges of the master's input and output.
+    fn watch_wakes(&self, waiter: &Arc<paludarium_host::FirstWakes>) -> bool {
+        let state = self.terminal.lock();
+        state.watchers[MASTER_IN].add(waiter);
+        state.watchers[MASTER_OUT].add(waiter);
+        true
+    }
     fn read(&self, out: &mut [u8]) -> Result<usize, Errno> {
         if out.is_empty() {
             return Ok(0);
@@ -2677,6 +2690,13 @@ impl FileHandle for Master {
 impl FileHandle for Slave {
     fn as_any(&self) -> Option<&dyn std::any::Any> {
         Some(self)
+    }
+    /// The edges of the slave's input and output.
+    fn watch_wakes(&self, waiter: &Arc<paludarium_host::FirstWakes>) -> bool {
+        let state = self.terminal.lock();
+        state.watchers[SLAVE_IN].add(waiter);
+        state.watchers[SLAVE_OUT].add(waiter);
+        true
     }
     fn read(&self, out: &mut [u8]) -> Result<usize, Errno> {
         self.read_once(out)

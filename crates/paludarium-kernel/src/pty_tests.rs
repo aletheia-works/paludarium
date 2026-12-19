@@ -2384,3 +2384,28 @@ fn pty_vhangup_hangs_up_either_side_and_tioccons_takes_one_terminal() {
         ],
     );
 }
+
+/// An epoll lists two masters in the order their slaves first wrote to
+/// them, as Linux's ready list does, not by descriptor.
+#[test]
+fn an_epoll_lists_masters_in_the_order_their_slaves_first_wrote() {
+    const EPOLL_WAIT: u64 = 232;
+    const EPOLL_CTL: u64 = 233;
+    const EPOLL_CREATE1: u64 = 291;
+    let mut e = Env::new();
+    let (m1, s1) = e.openpty();
+    let (m2, s2) = e.openpty();
+    let ep = e.call(EPOLL_CREATE1, [0; 6]);
+    for (fd, data) in [(m1, 1u64), (m2, 2)] {
+        let mut event = (POLLIN as u32).to_le_bytes().to_vec();
+        event.extend_from_slice(&data.to_le_bytes());
+        e.put(ARG, &event);
+        assert_eq!(e.call(EPOLL_CTL, [ep as u64, 1, fd as u64, ARG, 0, 0]), 0);
+    }
+    e.write(s2, b"b");
+    e.write(s1, b"a");
+    e.write(s2, b"b");
+    assert_eq!(e.call(EPOLL_WAIT, [ep as u64, BUF, 4, 0, 0, 0]), 2);
+    let data = |at: usize| u64::from_le_bytes(e.get(BUF + at as u64, 8).try_into().unwrap());
+    assert_eq!((data(4), data(16)), (2, 1));
+}

@@ -2286,8 +2286,9 @@ still follow 7.0 and are moving to master
   finds running, which depends on the CPU the timer was armed on and the one
   each thread runs on.
 - **epoll's ready list, in part**: an epoll lists the files it watches in
-  the order they woke, as Linux's ready list does, only for eventfds and the
-  `hostname` and `domainname` files of `/proc/sys/kernel`. Another file that
+  the order they woke, as Linux's ready list does, only for eventfds, pipes,
+  `AF_UNIX` sockets other than a listening one, and the `hostname` and
+  `domainname` files of `/proc/sys/kernel`. Another file that
   woke since the epoll last looked goes on the list as the epoll finds it,
   after those, in descriptor order, where Linux lists it as it wakes; this
   is being implemented.
@@ -2783,10 +2784,10 @@ still follow 7.0 and are moving to master
   mounted in the guest shows that file under other numbers, and a device's
   `st_rdev` is 0, as a host device's number is not passed on. `tee` and
   `vmsplice` take no stream, even one with a pipe behind it (`EINVAL` and
-  `EBADF`), where on Linux that stream is the pipe itself. A Windows host shows only a regular
-  file's or a directory's type, with size, owner and time 0, and no
-  position (`lseek`, `pread64` and `pwrite64` are `ESPIPE`, and an offset
-  for it in `splice` is `EINVAL`).
+  `EBADF`), where on Linux that stream is the pipe itself. A Windows host
+  shows only a regular file's or a directory's type, with size, owner and
+  time 0, and no position (`lseek`, `pread64` and `pwrite64` are `ESPIPE`,
+  and an offset for it in `splice` is `EINVAL`).
 - **Core files**: a core is written as with the kernel's default
   `core_pattern` (`core` in the working directory); a host that pipes cores to
   a crash handler (systemd-coredump, apport) is not modelled.

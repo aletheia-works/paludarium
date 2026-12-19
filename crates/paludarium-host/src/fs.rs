@@ -40,13 +40,18 @@ impl FirstWakes {
 
 /// The waiters a file tells of its wake-ups ([`FileHandle::watch_wakes`]).
 #[derive(Default)]
-pub struct WakeWatchers(Mutex<Vec<Weak<FirstWakes>>>);
+pub struct WakeWatchers(Mutex<Vec<(Weak<FirstWakes>, bool, bool)>>);
 impl WakeWatchers {
-    /// One more waiter to tell.
+    /// One more waiter to tell, of wake-ups both ways.
     pub fn add(&self, waiter: &Arc<FirstWakes>) {
+        self.add_ways(waiter, true, true);
+    }
+    /// One more waiter to tell, of wake-ups for input, for output, or
+    /// both, for a file whose other way another file's wake-ups give.
+    pub fn add_ways(&self, waiter: &Arc<FirstWakes>, input: bool, output: bool) {
         let mut waiters = self.0.lock().unwrap_or_else(PoisonError::into_inner);
-        waiters.retain(|w| w.strong_count() != 0);
-        waiters.push(Arc::downgrade(waiter));
+        waiters.retain(|(w, ..)| w.strong_count() != 0);
+        waiters.push((Arc::downgrade(waiter), input, output));
     }
     /// The file woke its waiters for input, for output, or both: each that
     /// had not heard of a wake-up that way since it last looked hears of
@@ -54,11 +59,14 @@ impl WakeWatchers {
     pub fn woke(&self, input: bool, output: bool) {
         let at = wake_stamp();
         let mut waiters = self.0.lock().unwrap_or_else(PoisonError::into_inner);
-        waiters.retain(|w| {
+        waiters.retain(|(w, heard_input, heard_output)| {
             let Some(w) = w.upgrade() else {
                 return false;
             };
-            for (moved, first) in [(input, &w.input), (output, &w.output)] {
+            for (moved, first) in [
+                (input && *heard_input, &w.input),
+                (output && *heard_output, &w.output),
+            ] {
                 if moved {
                     let _ = first.compare_exchange(0, at, Ordering::SeqCst, Ordering::SeqCst);
                 }

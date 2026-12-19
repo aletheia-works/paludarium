@@ -1130,6 +1130,12 @@ impl FileHandle for UnixSocket {
     fn with_xattrs(&self, f: &mut dyn FnMut(&mut paludarium_host::Xattrs)) -> Result<(), Errno> {
         self.xattrs.with(f)
     }
+    /// Its end's wake-ups, which are its own once it is connected or sends
+    /// datagrams; a listener's queue tells none.
+    fn watch_wakes(&self, waiter: &Arc<paludarium_host::FirstWakes>) -> bool {
+        self.end.watch_ways(waiter, true, true);
+        true
+    }
     /// The end, which the socket calls that a connected socket shares with
     /// a `socketpair` end find.
     fn as_any(&self) -> Option<&dyn std::any::Any> {

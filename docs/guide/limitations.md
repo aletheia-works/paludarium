@@ -793,11 +793,14 @@ still follow 7.0 and are moving to master
 - **Write hints kept by inode number**: `F_SET_RW_HINT`'s hint is kept by
   the file's device and inode number, where Linux keeps it on the inode. It
   goes when paludarium makes a file under that number, when the file's last
-  name is removed and nothing holds the file, and when the device's
-  superblock goes. A file that a host program outside paludarium makes under
-  a removed file's number starts with that file's hint, where on Linux it
-  starts with none. A host file keeps its hint while no description holds
-  it, where Linux loses it if it evicts the inode.
+  name is removed or replaced by a rename while nothing holds the file, and
+  when the device's superblock goes. A file that was held then keeps its
+  entry after its last close, until a new file takes its number or the
+  superblock goes, so the table grows by one small entry for each such file.
+  A file that a host program outside paludarium makes under a removed
+  file's number starts with that file's hint, where on Linux it starts with
+  none. A host file keeps its hint while no description holds it, where
+  Linux loses it if it evicts the inode.
 - **Buffers checked whole before a copy**: some calls check that the
   whole buffer can be read or written before they copy, and give `EFAULT`
   if any page of it cannot, where Linux copies only what it needs, up to

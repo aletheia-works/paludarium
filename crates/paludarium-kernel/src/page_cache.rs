@@ -2089,9 +2089,43 @@ impl CoherentFs {
         if !self.caches.write_hints.is_empty()
             && let Ok(stat) = self.inner.metadata(path, false)
         {
+            self.made_as(path, &stat);
+        }
+    }
+    /// A file was made at `path` with `stat`, as [`Self::made`].
+    fn made_as(&self, path: &[u8], stat: &FileStat) {
+        if !self.caches.write_hints.is_empty() {
             self.caches
                 .write_hints
                 .forget((self.inner.device(path), stat.inode));
+        }
+    }
+    /// The file `path` names, if that is its last name (a directory has
+    /// one only): an `unlink` or a rename onto it ends its inode once nothing
+    /// holds it. Only looked at while some file has a write hint.
+    fn last_name(&self, path: &[u8]) -> Option<Key> {
+        if self.caches.write_hints.is_empty() {
+            return None;
+        }
+        let stat = self.inner.metadata(path, false).ok()?;
+        (stat.mode & 0o170000 == 0o040000 || stat.links <= 1)
+            .then(|| (self.inner.device(path), stat.inode))
+    }
+    /// The file a rename of `old` onto `new` replaces, if `new` is its last
+    /// name: not `old`'s own file, which a rename onto another of its names
+    /// leaves.
+    fn replaced(&self, old: &[u8], new: &[u8]) -> Option<Key> {
+        let ending = self.last_name(new)?;
+        let moving = self.inner.metadata(old, false).ok()?;
+        (ending != (self.inner.device(old), moving.inode)).then_some(ending)
+    }
+    /// The inode `ending` named ends with its last name, unless something
+    /// still holds it: its write hint goes.
+    fn name_gone(&self, ending: Option<Key>) {
+        if let Some(key) = ending
+            && !self.caches.held(key)
+        {
+            self.caches.write_hints.forget(key);
         }
     }
     pub(crate) fn new(inner: Arc<dyn FileSystem>, caches: Arc<PageCaches>) -> Self {
@@ -2307,17 +2341,13 @@ impl HostFs for CoherentFs {
     }
     fn make_socket(&self, path: &[u8], mode: u32) -> Result<FileStat, Errno> {
         let stat = self.inner.make_socket(path, mode)?;
-        self.caches
-            .write_hints
-            .forget((self.inner.device(path), stat.inode));
+        self.made_as(path, &stat);
         self.caches.notify.created(&*self.inner, path);
         Ok(stat)
     }
     fn make_fifo(&self, path: &[u8], mode: u32) -> Result<FileStat, Errno> {
         let stat = self.inner.make_fifo(path, mode)?;
-        self.caches
-            .write_hints
-            .forget((self.inner.device(path), stat.inode));
+        self.made_as(path, &stat);
         self.caches.notify.created(&*self.inner, path);
         Ok(stat)
     }
@@ -2325,18 +2355,9 @@ impl HostFs for CoherentFs {
         let notify = &self.caches.notify;
         let removed = notify.before_removal(&*self.inner, path);
         let places = self.caches.before_unlink(&self.inner, &self.whole, path);
-        // The file's last name, whose inode ends once nothing holds it.
-        let ending = (!self.caches.write_hints.is_empty())
-            .then(|| self.inner.metadata(path, false).ok())
-            .flatten()
-            .filter(|stat| directory || stat.links <= 1)
-            .map(|stat| (self.inner.device(path), stat.inode));
+        let ending = self.last_name(path);
         self.inner.unlink(path, directory)?;
-        if let Some(key) = ending
-            && !self.caches.held(key)
-        {
-            self.caches.write_hints.forget(key);
-        }
+        self.name_gone(ending);
         // `d_delete`: an open description's dentry stays, unhashed.
         for place in &places {
             place
@@ -2418,7 +2439,9 @@ impl HostFs for CoherentFs {
         let places = self
             .caches
             .before_rename(&self.inner, &self.whole, old, new);
+        let ending = self.replaced(old, new);
         self.inner.rename(old, new)?;
+        self.name_gone(ending);
         if let Some(places) = places {
             PageCaches::renamed(&places, false);
         }
@@ -2433,7 +2456,12 @@ impl HostFs for CoherentFs {
         let places = self
             .caches
             .before_rename(&self.inner, &self.whole, old, new);
+        // An exchange keeps both files.
+        let ending = (flags & crate::inotify::EXCHANGE == 0)
+            .then(|| self.replaced(old, new))
+            .flatten();
         self.inner.rename_with(old, new, flags)?;
+        self.name_gone(ending);
         if let Some(places) = places {
             PageCaches::renamed(&places, flags & crate::inotify::EXCHANGE != 0);
         }
@@ -2632,5 +2660,46 @@ mod tests {
             assert_eq!(pages.contains(0), !shmem, "shmem={shmem}");
             assert_eq!(source.holds(0), !shmem, "shmem={shmem}");
         }
+    }
+
+    #[test]
+    fn a_write_hint_goes_with_the_last_name_of_a_file_nothing_holds() {
+        let caches = Arc::new(PageCaches::default());
+        let fs = CoherentFs::new(Arc::new(paludarium_vfs::MemFs::new()), Arc::clone(&caches));
+        let hints = &caches.write_hints;
+        let key = |path: &[u8]| (fs.device(path), fs.metadata(path, false).unwrap().inode);
+        let mut keys = Vec::new();
+        for (path, hint) in [
+            (&b"/a"[..], 1),
+            (b"/b", 2),
+            (b"/c", 3),
+            (b"/d", 4),
+            (b"/e", 5),
+        ] {
+            drop(fs.open(path, 0o102, 0o600).unwrap());
+            keys.push(key(path));
+            hints.set(key(path), hint);
+        }
+        let [a, b, c, d, e] = keys[..] else {
+            unreachable!()
+        };
+        // A rename onto b ends b's inode, not the file it moves.
+        fs.rename(b"/a", b"/b").unwrap();
+        assert_eq!((hints.get(a), hints.get(b)), (1, 0));
+        // An exchange keeps both files.
+        fs.rename_with(b"/b", b"/c", crate::inotify::EXCHANGE)
+            .unwrap();
+        assert_eq!((hints.get(a), hints.get(c)), (1, 3));
+        // A file with another name stays; its last name's removal ends it.
+        fs.link(b"/d", b"/f").unwrap();
+        fs.unlink(b"/d", false).unwrap();
+        assert_eq!(hints.get(d), 4);
+        fs.unlink(b"/f", false).unwrap();
+        assert_eq!(hints.get(d), 0);
+        // A file open as its last name goes keeps its inode and its hint.
+        let held = fs.open(b"/e", 2, 0).unwrap();
+        fs.unlink(b"/e", false).unwrap();
+        assert_eq!(hints.get(e), 5);
+        drop(held);
     }
 }

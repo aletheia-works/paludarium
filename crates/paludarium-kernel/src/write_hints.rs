@@ -18,9 +18,9 @@
 //! system may give a removed file's number to a new one, and a tmpfs
 //! mounted again takes a freed device and numbers its files from the start.
 //! So a hint goes when a file is made under its number, when its file's last
-//! name is removed and no description or mapping holds the file, and with
-//! its device's superblock. Linux forgets it with the inode; the
-//! limitations page says where the two differ.
+//! name is removed or a rename replaces it while no description or mapping
+//! holds the file, and with its device's superblock. Linux forgets it with
+//! the inode; the limitations page says where the two differ.
 
 use crate::files::Descriptor;
 use crate::record_locks::Key;
@@ -41,7 +41,7 @@ const EXTREME: u64 = 5;
 pub(crate) struct WriteHints(Mutex<HashMap<Key, u8>>);
 
 impl WriteHints {
-    fn get(&self, key: Key) -> u64 {
+    pub(crate) fn get(&self, key: Key) -> u64 {
         let hints = self.0.lock().unwrap_or_else(PoisonError::into_inner);
         hints.get(&key).copied().map_or(0, u64::from)
     }
@@ -67,7 +67,7 @@ impl WriteHints {
             .unwrap_or_else(PoisonError::into_inner)
             .retain(|&(known, _), _| known != device);
     }
-    fn set(&self, key: Key, hint: u8) {
+    pub(crate) fn set(&self, key: Key, hint: u8) {
         let mut hints = self.0.lock().unwrap_or_else(PoisonError::into_inner);
         if hint == 0 {
             hints.remove(&key);

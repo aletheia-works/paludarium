@@ -195,7 +195,7 @@
 0194 13 R8 invalid mem access 'scalar'
 0195 22 LD_ABS is not allowed in subprogs without BTF
 0196 22 math between map_value pointer and register with unbounded min value is not allowed
-0197 13 invalid unbounded variable-offset read from stack R9
+0197 13 invalid variable-offset read from stack R9 var_off=(0x1fffffe0; 0x1f) off=0 size=1
 0198 13 R9 pointer arithmetic on map_ptr prohibited
 0199 13 R2 invalid mem access 'scalar'
 0200 13 R8 invalid mem access 'scalar'
@@ -342,7 +342,7 @@
 0341 ok 13 16 10
 0342 22 BPF_MOV uses reserved fields
 0343 ok 17 16 23
-0344 22 invalid variable-offset read from stack R9 var_off=(0x0; 0xffffffffffffffff) off=-16 size=1
+0344 22 invalid variable-offset read from stack R9 var_off=(0x0; 0xffffffffffffffff) off=0 size=1
 0345 22 value 536870913 makes fp pointer be out of bounds
 0346 ok 8 16 7
 0347 ok 9 16 8
@@ -537,7 +537,7 @@
 0536 ok 16 32 15
 0537 ok 12 16 10
 0538 22 LD_ABS is not allowed in subprogs without BTF
-0539 13 invalid variable-offset write to stack R9 var_off=(0xffffff8; 0x1) off=-16 size=1
+0539 13 invalid variable-offset write to stack R9 var_off=(0xfffffe8; 0x1) off=0 size=1
 0540 13 R8 tried to subtract pointer from scalar
 0541 ok 16 16 23
 0542 13 R2 invalid mem access 'scalar'
@@ -853,7 +853,7 @@
 0852 13 R2 invalid mem access 'scalar'
 0853 22 last insn is not an exit or jmp
 0854 22 math between map_value pointer and register with unbounded min value is not allowed
-0855 13 invalid variable-offset read from stack R9 var_off=(0xffffffffe0000008; 0x1) off=268435436 size=1
+0855 13 invalid variable-offset read from stack R9 var_off=(0xffffffffeffffff4; 0x1) off=0 size=1
 0856 ok 15 16 22
 0857 13 R2 invalid mem access 'scalar'
 0858 13 R8 invalid mem access 'scalar'
@@ -1153,7 +1153,7 @@
 1152 ok 10 16 9
 1153 13 R3 invalid mem access 'scalar'
 1154 22 LD_ABS is not allowed in subprogs without BTF
-1155 13 invalid variable-offset write to stack R9 var_off=(0x0; 0xfc) off=-268435471 size=1
+1155 13 invalid variable-offset write to stack R9 var_off=(0xffffffffe0000001; 0x1ffffffc) off=0 size=1
 1156 22 value -2147483648 makes fp pointer be out of bounds
 1157 13 R8 tried to subtract pointer from scalar
 1158 ok 12 32 11
@@ -1286,7 +1286,7 @@
 1285 ok 11 16 10
 1286 13 R4 invalid mem access 'scalar'
 1287 22 BPF_MOV uses reserved fields
-1288 13 invalid variable-offset read from stack R9 var_off=(0x10000000; 0xff) off=-16 size=1
+1288 13 invalid variable-offset read from stack R9 var_off=(0x0; 0x1fffffff) off=0 size=1
 1289 22 math between fp pointer and register with unbounded min value is not allowed
 1290 22 math between fp pointer and -536870912 is not allowed
 1291 13 R2 invalid mem access 'scalar'
@@ -1349,7 +1349,7 @@
 1348 ok 12 0 11
 1349 13 R8 invalid mem access 'scalar'
 1350 22 jump out of range from insn 6 to 47
-1351 22 invalid variable-offset write to stack R9 var_off=(0x0; 0xff) off=-16 size=1
+1351 22 invalid variable-offset write to stack R9 var_off=(0x0; 0xffffffffffffffff) off=0 size=1
 1352 ok 14 16 21
 1353 22 math between map_value pointer and -536870916 is not allowed
 1354 ok 12 16 11
@@ -1686,7 +1686,7 @@
 1685 13 R8 invalid mem access 'scalar'
 1686 22 jump out of range from insn 6 to 47
 1687 13 R8 tried to subtract pointer from scalar
-1688 22 invalid variable-offset write to stack R9 var_off=(0x0; 0x1ff) off=-16 size=1
+1688 22 invalid variable-offset write to stack R9 var_off=(0x0; 0xffffffffffffffff) off=0 size=1
 1689 22 math between map_value pointer and 536870920 is not allowed
 1690 13 R8 invalid mem access 'scalar'
 1691 13 R3 invalid mem access 'scalar'
@@ -1722,7 +1722,7 @@
 1721 ok 7 0 12
 1722 13 R8 tried to subtract pointer from scalar
 1723 22 math between map_value pointer and register with unbounded min value is not allowed
-1724 13 invalid variable-offset read from stack R9 var_off=(0x0; 0x1fffffff) off=-20 size=1
+1724 13 invalid variable-offset read from stack R9 var_off=(0x0; 0x1fffffff) off=0 size=1
 1725 13 R4 invalid mem access 'scalar'
 1726 13 R2 invalid mem access 'scalar'
 1727 13 R5 invalid mem access 'scalar'
@@ -1776,7 +1776,7 @@
 1775 13 R8 invalid mem access 'scalar'
 1776 13 R8 invalid mem access 'scalar'
 1777 ok 13 0 18
-1778 13 invalid variable-offset read from stack R9 var_off=(0xfffffffff0000000; 0xf) off=-16 size=1
+1778 13 invalid variable-offset read from stack R9 var_off=(0xffffffffeffffff0; 0xf) off=0 size=1
 1779 22 math between map_value pointer and register with unbounded min value is not allowed
 1780 22 map_value pointer offset -9223372036854775808 is not allowed
 1781 ok 13 16 12
@@ -1939,7 +1939,7 @@
 1938 22 last insn is not an exit or jmp
 1939 22 math between map_value pointer and -536870920 is not allowed
 1940 ok 21 16 28
-1941 13 invalid variable-offset read from stack R9 var_off=(0x0; 0x1ff) off=-268435476 size=1
+1941 13 invalid variable-offset read from stack R9 var_off=(0xffffffffe0000000; 0x1fffffff) off=0 size=1
 1942 ok 13 16 10
 1943 13 R3 invalid mem access 'scalar'
 1944 13 R8 invalid mem access 'scalar'
@@ -2141,7 +2141,7 @@
 2140 ok 10 16 9
 2141 22 LD_ABS is not allowed in subprogs without BTF
 2142 22 math between map_value pointer and register with unbounded min value is not allowed
-2143 13 invalid variable-offset write to stack R9 var_off=(0x0; 0x1fffffff) off=-16 size=1
+2143 13 invalid variable-offset write to stack R9 var_off=(0x0; 0x1fffffff) off=0 size=1
 2144 13 variable ctx access var_off=(0x0; 0xffffffffffffffff) disallowed
 2145 13 R8 invalid mem access 'scalar'
 2146 ok 9 16 8
@@ -2352,7 +2352,7 @@
 2351 22 jump out of range from insn 7 to 48
 2352 13 R9 unbounded memory access, make sure to bounds check any such access
 2353 ok 8 16 8
-2354 13 invalid variable-offset write to stack R9 var_off=(0x0; 0x7) off=536870895 size=1
+2354 13 invalid variable-offset write to stack R9 var_off=(0x1fffffe0; 0x1f) off=0 size=1
 2355 13 R2 invalid mem access 'scalar'
 2356 13 R4 invalid mem access 'scalar'
 2357 ok 11 16 10
@@ -2401,7 +2401,7 @@
 2400 22 LD_ABS is not allowed in subprogs without BTF
 2401 13 R9 pointer arithmetic on map_ptr prohibited
 2402 22 map_value pointer offset -536871182 is not allowed
-2403 22 invalid variable-offset read from stack R9 var_off=(0x0; 0x1ff) off=-16 size=1
+2403 22 invalid variable-offset read from stack R9 var_off=(0x0; 0xffffffffffffffff) off=0 size=1
 2404 ok 20 0 18
 2405 ok 13 16 11
 2406 13 R4 invalid mem access 'scalar'
@@ -2462,7 +2462,7 @@
 2461 13 R8 invalid mem access 'scalar'
 2462 13 R2 invalid mem access 'scalar'
 2463 22 jump out of range from insn 7 to 48
-2464 13 invalid variable-offset read from stack R9 var_off=(0x10000000; 0x1ff) off=268435439 size=1
+2464 13 invalid unbounded variable-offset read from stack R9
 2465 22 math between map_value pointer and register with unbounded min value is not allowed
 2466 ok 15 16 15
 2467 ok 15 16 14
@@ -2583,7 +2583,7 @@
 2582 22 LD_ABS is not allowed in subprogs without BTF
 2583 22 math between ctx pointer and register with unbounded min value is not allowed
 2584 22 ctx pointer offset 536870918 is not allowed
-2585 13 invalid variable-offset read from stack R9 var_off=(0x0; 0xffffffffffffffff) off=268435448 size=1
+2585 13 invalid variable-offset read from stack R9 var_off=(0x0; 0x1fffffff) off=0 size=1
 2586 13 R4 invalid mem access 'scalar'
 2587 13 R2 invalid mem access 'scalar'
 2588 13 R5 invalid mem access 'scalar'
@@ -2938,7 +2938,7 @@
 2937 13 R2 invalid mem access 'scalar'
 2938 ok 16 16 15
 2939 22 jump out of range from insn 7 to 48
-2940 22 invalid variable-offset read from stack R9 var_off=(0x0; 0x1f) off=-16 size=1
+2940 22 invalid variable-offset read from stack R9 var_off=(0x0; 0xffffffffffffffff) off=0 size=1
 2941 13 R8 tried to subtract pointer from scalar
 2942 22 value 536870920 makes fp pointer be out of bounds
 2943 13 R4 invalid mem access 'scalar'
@@ -3059,7 +3059,7 @@
 3058 22 jump out of range from insn 6 to 47
 3059 22 math between map_value pointer and register with unbounded min value is not allowed
 3060 22 fp pointer offset -536870927 is not allowed
-3061 13 invalid variable-offset read from stack R9 var_off=(0x0; 0x1fffffff) off=268435441 size=1
+3061 13 invalid variable-offset read from stack R9 var_off=(0x1ffffff0; 0x1) off=0 size=1
 3062 13 R8 invalid mem access 'scalar'
 3063 13 R3 invalid mem access 'scalar'
 3064 13 R8 invalid mem access 'scalar'
@@ -3171,7 +3171,7 @@
 3170 22 LD_ABS is not allowed in subprogs without BTF
 3171 22 math between fp pointer and register with unbounded min value is not allowed
 3172 22 math between map_value pointer and -536870920 is not allowed
-3173 22 invalid variable-offset write to stack R9 var_off=(0x0; 0x1f) off=-16 size=1
+3173 22 invalid variable-offset write to stack R9 var_off=(0x0; 0xffffffffffffffff) off=0 size=1
 3174 ok 14 0 11
 3175 ok 13 16 12
 3176 13 R2 invalid mem access 'scalar'
@@ -3304,7 +3304,7 @@
 3303 22 BPF_MOV uses reserved fields
 3304 22 math between map_value pointer and -536870920 is not allowed
 3305 ok 17 16 24
-3306 13 invalid variable-offset read from stack R9 var_off=(0x0; 0x100000) off=268435436 size=1
+3306 13 invalid variable-offset read from stack R9 var_off=(0xfffec; 0x1ff00000) off=0 size=1
 3307 13 R5 invalid mem access 'scalar'
 3308 13 R8 invalid mem access 'scalar'
 3309 13 R4 invalid mem access 'scalar'
@@ -3423,7 +3423,7 @@
 3422 22 tail_call is not allowed in subprogs without BTF
 3423 22 ctx pointer offset 536870915 is not allowed
 3424 13 invalid access to map value, value_size=64 off=268435452 size=1 | R9 min value is outside of the allowed memory range
-3425 13 invalid variable-offset write to stack R9 var_off=(0x0; 0x3) off=-268435469 size=1
+3425 13 invalid variable-offset write to stack R9 var_off=(0xffffffffeffffff0; 0x7) off=0 size=1
 3426 13 R4 invalid mem access 'scalar'
 3427 ok 9 0 8
 3428 13 R8 invalid mem access 'scalar'
@@ -3436,7 +3436,7 @@
 3435 ok 16 32 15
 3436 22 tail_call is not allowed in subprogs without BTF
 3437 22 math between map_value pointer and 536870912 is not allowed
-3438 13 invalid variable-offset read from stack R9 var_off=(0xffffffffe0000000; 0x1fffffff) off=-16 size=1
+3438 13 invalid variable-offset read from stack R9 var_off=(0xffffffffe0000000; 0x1fffffff) off=0 size=1
 3439 13 R9 subtraction from stack pointer prohibited
 3440 13 R5 invalid mem access 'scalar'
 3441 13 R3 invalid mem access 'scalar'

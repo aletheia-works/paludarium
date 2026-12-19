@@ -1183,7 +1183,14 @@ still follow 7.0 and are moving to master
   greatest offset below 2^29 and is refused; a "map forbidden" line
   names the least offset. Linux
   7.0 keeps the fixed offset apart and decides otherwise there, so unit
-  tests and `bpf_prog_value_offsets` check it.
+  tests and `bpf_prog_value_offsets` check it. Each step that moves a
+  pointer once its offset is not known is added to that one offset in
+  turn, as master adds it, so its known bits may differ from 7.0's, whose
+  sum of the constants comes last (a negative fixed offset with an index
+  leaves every high bit unknown); and a stack's pointer at such an offset
+  that is refused is named by that offset and the instruction's own
+  ("var_off=(0xfffffffffffff800; 0x7) off=-8", where 7.0 writes
+  "var_off=(0x0; 0x7) off=-2056"), which the same case checks.
   A pointer to the context keeps its offsets in one too, which a read
   through it needs to be 0: one it does not know is refused first,
   named by its bits ("variable ctx access"), and then one below 0 or

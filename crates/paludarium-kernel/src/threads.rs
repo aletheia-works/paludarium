@@ -1976,6 +1976,11 @@ impl ThreadGroup {
         let nice = self.nice(tid).unwrap_or(0);
         crate::scheduling::normal_prio(sched.policy, sched.priority, nice)
     }
+    /// Thread `tid`'s absolute deadline at `now`, if it is a deadline task
+    /// ([`crate::scheduling::Sched::absolute_deadline`]).
+    pub(crate) fn absolute_deadline(&self, tid: u32, now: u64) -> u64 {
+        self.sched(tid).absolute_deadline(now)
+    }
     /// The nice value of thread `tid`, if it has one (a live thread, or the
     /// leader of an unreaped process).
     pub(crate) fn nice(&self, tid: u32) -> Option<i32> {
@@ -4061,11 +4066,14 @@ impl Kernel {
         }
         let space = self.pid_space(thread.tid);
         let prio = self.group.normal_prio(thread.tid);
+        let now = self.host.clock(ClockId::Monotonic).unwrap_or(0);
+        let dl_deadline = self.group.absolute_deadline(thread.tid, now);
         let processes = &self.processes;
         let caller = crate::futex::PiCaller {
             task: thread.tid,
             number: space.number(thread.tid),
             prio,
+            deadline: dl_deadline,
             number_of: &|task| space.number(task),
             task_of: &|number| {
                 let task = space.task(number)?;
@@ -4157,6 +4165,8 @@ impl Kernel {
             None
         };
         let prio = self.group.normal_prio(thread.tid);
+        let now = self.host.clock(ClockId::Monotonic).unwrap_or(0);
+        let dl_deadline = self.group.absolute_deadline(thread.tid, now);
         if op == 12 {
             let space = self.pid_space(thread.tid);
             let processes = &self.processes;
@@ -4164,6 +4174,7 @@ impl Kernel {
                 task: thread.tid,
                 number: space.number(thread.tid),
                 prio,
+                deadline: dl_deadline,
                 number_of: &|task| space.number(task),
                 task_of: &|number| {
                     let task = space.task(number)?;
@@ -4189,7 +4200,7 @@ impl Kernel {
             private,
             a[2] as u32,
             a[4],
-            (thread.tid, prio),
+            (thread.tid, prio, dl_deadline),
         )?;
         let clock = if realtime {
             ClockId::Realtime

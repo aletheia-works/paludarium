@@ -4559,6 +4559,7 @@ impl Kernel {
             - scheduling::ratio(1_000_000_000, 50_000_000);
         let others_bandwidth = self.processes.deadline_bandwidth(&target.group, target.tid);
         let may_nice = caller.capable(crate::credentials::CAP_SYS_NICE);
+        let now = self.host.clock(ClockId::Monotonic).unwrap_or(0);
         // Decided and made under the lock, so that no other change of the
         // thread's attributes (a write of its timer slack) comes between.
         let change = target.group.change_sched(target.tid, |sched| {
@@ -4570,6 +4571,13 @@ impl Kernel {
                 others_bandwidth,
                 per_cpu * cpus as u64,
             )?;
+            let mut change = change;
+            let params = |sched: &scheduling::Sched| (sched.runtime, sched.deadline, sched.period);
+            if change.sched.deadline_policy()
+                && (!sched.deadline_policy() || params(sched) != params(&change.sched))
+            {
+                change.sched.dl_start = now;
+            }
             *sched = change.sched;
             Ok::<_, Errno>(change)
         })?;
@@ -4581,7 +4589,11 @@ impl Kernel {
         // stays (`rt_effective_prio`).
         let nice = target.group.nice(target.tid).unwrap_or(0);
         let prio = scheduling::normal_prio(change.sched.policy, change.sched.priority, nice);
-        target.group.futexes.retune(target.tid, prio, false);
+        let deadline = change.sched.absolute_deadline(now);
+        target
+            .group
+            .futexes
+            .retune(target.tid, prio, deadline, false);
         Ok(0)
     }
     /// `unshare(flags)`, as Linux's `ksys_unshare` with its checks in order.
@@ -4768,7 +4780,7 @@ impl Kernel {
                 let sched = found.group.sched(found.tid);
                 if nice != found.nice && !sched.real_time_or_deadline() {
                     let prio = scheduling::normal_prio(sched.policy, sched.priority, nice);
-                    found.group.futexes.retune(found.tid, prio, true);
+                    found.group.futexes.retune(found.tid, prio, 0, true);
                 }
                 if result == Err(Errno(3)) {
                     result = Ok(0);

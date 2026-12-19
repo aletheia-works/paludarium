@@ -6118,6 +6118,8 @@ struct pi_link {
     unsigned tid;
     volatile int holding;
     long waited;
+    int hold; /* `next`, once it is its, is kept until `release` */
+    volatile int release;
 };
 static void *pi_link_main(void *argument) {
     struct pi_link *t = argument;
@@ -6129,6 +6131,7 @@ static void *pi_link_main(void *argument) {
     __atomic_store_n(&t->holding, 1, __ATOMIC_SEQ_CST);
     struct timespec limit = pi_after(CLOCK_REALTIME, 10000);
     t->waited = pi_futex(t->next, 6 | 128, &limit);
+    while (t->hold && !t->release) usleep(1000);
     if (t->waited == 0) pi_futex(t->next, 7 | 128, NULL);
     pi_futex(t->own, 7 | 128, NULL);
     return NULL;
@@ -6252,21 +6255,24 @@ static int futex_pi_deadlock_case(void) {
     unsigned self = pi_tid();
     pthread_t a_thread, b_thread, c_thread, d_thread;
 
-    /* Two: A holds w[0] and waits for w[1], the caller's. */
+    /* Two: A holds w[0] and waits for w[1], the caller's. A keeps w[1], once
+       the unlock hands it over, until the word is read. */
     if (pi_futex(&w[1], 6 | 128, NULL)) return 91;
-    struct pi_link a = {.own = &w[0], .next = &w[1]};
+    struct pi_link a = {.own = &w[0], .next = &w[1], .hold = 1};
     if (!pi_link_start(&a_thread, &a)) return 92;
     pi_try("two, trylock", &w[0], 8 | 128, NULL, self, a.tid);
     pi_try("two, lock", &w[0], 6 | 128, NULL, self, a.tid);
     pi_try("two, unlock awaited", &w[1], 7 | 128, NULL, self, a.tid);
+    a.release = 1;
     pthread_join(a_thread, NULL);
     printf("two, A waited=%ld\n", a.waited);
 
     /* Three: B holds w[3] and waits for w[4], the caller's; A holds w[2]
-       and waits for w[3]. C, outside the cycle, waits for w[2]. */
+       and waits for w[3]. C, outside the cycle, waits for w[2]. B keeps w[4]
+       until the word is read. */
     memset(w, 0, 64);
     if (pi_futex(&w[4], 6 | 128, NULL)) return 93;
-    struct pi_link b = {.own = &w[3], .next = &w[4]}, a3 = {.own = &w[2], .next = &w[3]};
+    struct pi_link b = {.own = &w[3], .next = &w[4], .hold = 1}, a3 = {.own = &w[2], .next = &w[3]};
     if (!pi_link_start(&b_thread, &b) || !pi_link_start(&a_thread, &a3)) return 94;
     pi_try("three, lock", &w[2], 6 | 128, NULL, self, a3.tid);
     struct pi_thread c = {0};
@@ -6274,6 +6280,7 @@ static int futex_pi_deadlock_case(void) {
     if (!pi_start(&c_thread, &c, &w[2])) return 95;
     usleep(200000);
     pi_try("three, unlock awaited", &w[4], 7 | 128, NULL, self, b.tid);
+    b.release = 1;
     pthread_join(b_thread, NULL);
     pthread_join(a_thread, NULL);
     pthread_join(c_thread, NULL);

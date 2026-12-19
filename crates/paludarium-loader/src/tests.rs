@@ -138,8 +138,6 @@ fn a_segment_of_bss_alone_may_name_an_offset_past_the_end_of_the_file() {
     assert!(mem.read(GuestAddr(0x410000), &mut bss).unwrap_err().bus);
 }
 
-/// The simple program of three pages: text in the first, at 0x401000, and a
-/// writable page of data with bss, at 0x403000, from offset 0x2000.
 #[test]
 fn a_forked_child_maps_the_segment_pages_nothing_wrote_from_the_parent_s_cache() {
     use paludarium_mmu::pagemap;
@@ -163,6 +161,8 @@ fn a_forked_child_maps_the_segment_pages_nothing_wrote_from_the_parent_s_cache()
     assert_eq!(state(&child), pagemap::PRESENT);
 }
 
+/// The simple program of three pages: text in the first, at 0x401000, and a
+/// writable page of data with bss, at 0x403000, from offset 0x2000.
 fn three_pages(data_flags: u32) -> Vec<u8> {
     build_elf(
         elf::ET_EXEC,

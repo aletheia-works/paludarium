@@ -3833,6 +3833,49 @@ Suggestion:
     );
 }
 
+/// The way a jump whose way is known went is the step's own, also for a
+/// jump of 0 whose two ways meet; and an atomic operation's fetch, a value
+/// read from memory, ends the walk back as a load does. (Master's output
+/// was not sampled for these two.)
+#[test]
+fn a_known_jump_and_a_fetch_are_named_as_they_went() {
+    let mut e = Env::new();
+    let mut marks = |insns: &[Insn]| -> Vec<String> {
+        e.put(LOG, &[0; LOG_SIZE as usize]);
+        assert_eq!(
+            e.load_with(insns, &ProgAttr::logged(insns.len() as u32)),
+            -13
+        );
+        let text = e.get(LOG, LOG_SIZE as usize);
+        let end = text.iter().position(|&b| b == 0).unwrap();
+        let text = String::from_utf8(text[..end].to_vec()).unwrap();
+        let causes = &text[text.find("Causal path:").unwrap()..text.find("Suggestion:").unwrap()];
+        causes
+            .lines()
+            .filter_map(|l| l.trim_start().strip_prefix("| ^-- "))
+            .map(str::to_owned)
+            .collect()
+    };
+    // R1 is 0, so the jump of 0 is taken.
+    assert_eq!(
+        marks(&[mov(1, 0), jeq(1, 0, 0), mov_reg(0, 2), exit()]),
+        ["branch: took the true branch of this conditional, goto followed"]
+    );
+    // R1 gets the 0 stored at fp-8 fetched and added to: the walk ends
+    // there, before the two constants.
+    assert_eq!(
+        marks(&[
+            i(0x7a, 10, 0, -8, 0),
+            mov(1, 1),
+            mov(1, 2),
+            i(0xdb, 10, 1, -8, 0x01),
+            ldx_w(0, 1, 0),
+            exit(),
+        ]),
+        ["update: R1 changed from integer scalar value 2 to integer scalar value 0"]
+    );
+}
+
 /// At level 1, master explains a refusal of the program's shape or of a
 /// helper the type may not use after its line (5ad746166341): its kind,
 /// why, the instruction with the two before and after it, and what to do.

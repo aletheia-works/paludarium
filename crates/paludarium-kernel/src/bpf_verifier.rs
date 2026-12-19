@@ -2137,6 +2137,9 @@ enum Store {
 /// How an instruction leaves the walk.
 enum Step {
     Next(usize),
+    /// A conditional jump whose way is known: where it goes, and whether
+    /// that is its target (taken), which the history keeps.
+    Decided(usize, bool),
     /// The fall-through, the target, and what the jump tells on each side.
     Branch(usize, usize, Learn),
     Exit,
@@ -2500,20 +2503,18 @@ impl Walk {
             };
             match step {
                 Step::Next(next) => {
-                    let insn = insns[at];
                     if state.frame() == frame {
+                        let insn = insns[at];
                         let call = insn.code == class::JMP | jmp::CALL && insn.src == 0;
                         let now = state.regs;
                         state.history.record(at, insn, call, &before, &now);
                     }
-                    // A conditional jump whose way is known goes one way
-                    // only, which master names as it names a fork's.
-                    let conditional = matches!(insn.class(), class::JMP | class::JMP32)
-                        && !matches!(insn.op(), jmp::JA | jmp::CALL | jmp::EXIT);
-                    if conditional {
-                        let taken = next != at + 1;
-                        state.history.push(at, Event::Branch { taken });
-                    }
+                    state.insn = next;
+                }
+                // It goes one way only, which master names as it names
+                // either way of a fork.
+                Step::Decided(next, taken) => {
+                    state.history.push(at, Event::Branch { taken });
                     state.insn = next;
                 }
                 Step::Branch(fall, target, learn) => {
@@ -4622,8 +4623,8 @@ fn jmp_op(s: &mut State, insn: Insn, i: usize) -> Checked<Step> {
                         Width::W64
                     };
                     Ok(match Scalar::compare(cond(op), w, x, y) {
-                        Outcome::Always => Step::Next(target),
-                        Outcome::Never => Step::Next(i + 1),
+                        Outcome::Always => Step::Decided(target, true),
+                        Outcome::Never => Step::Decided(i + 1, false),
                         Outcome::Either => Step::Branch(i + 1, target, Learn::Compare(insn)),
                     })
                 }
@@ -4638,7 +4639,11 @@ fn jmp_op(s: &mut State, insn: Insn, i: usize) -> Checked<Step> {
                         && insn.class() == class::JMP
                         && matches!(op, jmp::JEQ | jmp::JNE) =>
                 {
-                    Ok(Step::Next(if op == jmp::JNE { target } else { i + 1 }))
+                    Ok(if op == jmp::JNE {
+                        Step::Decided(target, true)
+                    } else {
+                        Step::Decided(i + 1, false)
+                    })
                 }
                 // A 64-bit comparison of a lookup's result with 0, the
                 // immediate or, as in master (2f4cb53eed44), a register

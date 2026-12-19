@@ -188,16 +188,22 @@ impl History {
 }
 
 /// What instruction `insn` made register `reg`'s value from: a move of a
-/// register is a copy; a move of a constant, a load and a call's result
-/// read no value before.
+/// register is a copy; a move of a constant, a load, an atomic operation's
+/// fetch (into its source register, or R0 for a compare and exchange) and a
+/// call's result read no value before. A sign-extending move
+/// (`BPF_MOVSX`) is taken as a copy too, which master's output has not
+/// been seen to confirm.
 fn from(insn: Insn, reg: u8, call: bool) -> From {
     const ALU: u8 = 0x04;
     const LDX: u8 = 0x01;
+    const STX: u8 = 0x03;
     const ALU64: u8 = 0x07;
     const MOV: u8 = 0xb0;
+    const ATOMIC: u8 = 0xc0;
     const X: u8 = 0x08;
     let class = insn.code & 0x07;
-    if call || insn.ldimm64() || class == LDX {
+    let fetch = class == STX && insn.code & 0xe0 == ATOMIC;
+    if call || insn.ldimm64() || class == LDX || fetch {
         From::Fresh
     } else if matches!(class, ALU | ALU64) && insn.code & 0xf0 == MOV && insn.dst == reg {
         if insn.code & X != 0 {

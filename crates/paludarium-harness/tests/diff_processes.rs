@@ -652,6 +652,9 @@ mod linux {
         bpf_prog_rewrites => ("bpf-prog-rewrites", "bpf-prog", root),
         // Its maps need CAP_BPF.
         bpf_prog_segments => ("bpf-prog-segments", "bpf-prog", root),
+        // It needs CAP_BPF. Master writes a line of the log's statistics
+        // for each function (c2e6c7de8830), which 7.0 does not.
+        bpf_prog_statistics => ("bpf-prog-statistics", "bpf-prog", root, latest),
         // It needs CAP_BPF. Master knows the step a number's values are
         // apart, which 7.0 does not.
         bpf_prog_steps => ("bpf-prog-steps", "bpf-prog", root, latest),
@@ -1138,6 +1141,8 @@ mod linux {
         // know (ENOSYS).
         processes_futex_robust_unlock => ("futex-robust-unlock", "process", latest),
         processes_futex_shared => ("futex-shared", "process"),
+        // Its waiters take real-time policies, which a user without RLIMIT_RTPRIO may not.
+        processes_futex_wait_priority => ("futex-wait-priority", "process", root),
         processes_futex_wake_op => ("futex-wake-op", "process"),
         processes_generated_binds => ("generated-binds", "process"),
         processes_generated_changes => ("generated-changes", "process"),

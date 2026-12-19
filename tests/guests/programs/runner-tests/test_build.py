@@ -8,6 +8,7 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+import tomllib
 import unittest
 from unittest.mock import patch
 
@@ -125,6 +126,7 @@ class BuildIntegration(unittest.TestCase):
                 ),
             ),
             patch.object(builder.subprocess, "run"),
+            patch.object(builder.time, "sleep"),
         ):
             builder.build(self.directory)
         return json.loads((self.directory / "build-receipt.json").read_text()), commands
@@ -148,21 +150,23 @@ class BuildIntegration(unittest.TestCase):
             LICENSE_FIXTURES["option-ext"][2],
         )
         aube_commands = [args for args in commands if str(self.upstream / "Cargo.toml") in args]
-        self.assertEqual(len(aube_commands), 2)
+        self.assertEqual(len(aube_commands), 3)
         self.assertTrue(all("--locked" in args for args in aube_commands))
         ripgrep_commands = [args for args in commands if str(self.ripgrep / "Cargo.toml") in args]
-        self.assertEqual(len(ripgrep_commands), 2)
+        self.assertEqual(len(ripgrep_commands), 3)
         self.assertIn(str(self.directory / "ripgrep-deny.toml"), ripgrep_commands[0])
+        self.assertIn(str(self.directory / "ripgrep-deny.toml"), ripgrep_commands[1])
         self.assertEqual(receipt["audits"], {"probe": 0, "aube": 0, "ripgrep": 0, "coreutils": 0})
         self.assertEqual(receipt["ripgrep_source_before"], evidence.snapshot(self.ripgrep))
         self.assertEqual(receipt["coreutils_source_before"], evidence.snapshot(self.coreutils))
         coreutils_commands = [
             args for args in commands if str(self.coreutils / "Cargo.toml") in args
         ]
-        self.assertEqual(len(coreutils_commands), 2)
+        self.assertEqual(len(coreutils_commands), 3)
         self.assertIn(str(self.directory / "coreutils-deny.toml"), coreutils_commands[0])
+        self.assertIn(str(self.directory / "coreutils-deny.toml"), coreutils_commands[1])
         self.assertEqual(
-            coreutils_commands[1][-6:],
+            coreutils_commands[2][-6:],
             [
                 "coreutils",
                 "--bin",
@@ -178,7 +182,16 @@ class BuildIntegration(unittest.TestCase):
         )
         # Every audit runs before any guest is compiled.
         kinds = ["deny" if "deny" in args else "build" for args in commands[1:]]
-        self.assertEqual(kinds, ["deny"] * 4 + ["build"] * 4)
+        self.assertEqual(kinds, ["deny"] * 9 + ["build"] * 4)
+        # The advisory database is fetched once; each guest's index is
+        # fetched, and then the guest is checked offline against that copy.
+        deny = [args for args in commands[1:] if "deny" in args]
+        self.assertEqual(deny[0][-2:], ["fetch", "db"])
+        self.assertEqual(sum(args[-2:] == ["fetch", "db"] for args in commands), 1)
+        for fetched, checked in zip(deny[1::2], deny[2::2], strict=True):
+            self.assertEqual(fetched[-2:], ["fetch", "index"])
+            self.assertEqual(checked[-2:], ["--offline", "check"])
+            self.assertEqual(fetched[:-2], checked[:-2])
 
     def test_only_the_approved_advisory_exceptions_are_added(self):
         receipt, _ = self.run_build()
@@ -320,6 +333,66 @@ class BuildIntegration(unittest.TestCase):
         receipt = self.receipt()
         self.assertEqual(receipt["exit"], 1)
         self.assertFalse(receipt["source_unchanged"])
+
+    def test_every_audit_names_the_fetched_database(self):
+        # The database is fetched once under the root policy, and each guest
+        # is checked offline: no policy may name a database of its own.
+        self.run_build()
+        for config in [
+            HERE.parents[2] / "deny.toml",
+            self.directory / "aube-deny.toml",
+            self.directory / "ripgrep-deny.toml",
+            self.directory / "coreutils-deny.toml",
+        ]:
+            advisories = tomllib.loads(config.read_text())["advisories"]
+            self.assertNotIn("db-urls", advisories, config)
+            self.assertNotIn("db-path", advisories, config)
+
+    def test_advisory_db_fetch_is_tried_again(self):
+        tries = []
+
+        def hook(args):
+            if args[-2:] == ["fetch", "db"]:
+                tries.append(args)
+                if len(tries) < 3:
+                    raise subprocess.CalledProcessError(1, args)
+
+        receipt, _ = self.run_build(hook=hook)
+        self.assertEqual(len(tries), 3)
+        self.assertEqual(receipt["exit"], 0)
+
+    def test_advisory_db_fetch_fails_after_three_tries(self):
+        with self.assertRaises(subprocess.CalledProcessError):
+            self.run_build(failure="advisory-db-dependencies")
+        receipt = self.receipt()
+        self.assertEqual(receipt["exit"], 1)
+        self.assertEqual(receipt["audits"], {})
+        self.assertEqual(receipt["binaries"], {})
+
+    def test_check_failure_is_not_tried_again(self):
+        checks = []
+
+        def hook(args):
+            if args[-1] == "check" and "aube" in str(args):
+                checks.append(args)
+                raise subprocess.CalledProcessError(1, args)
+
+        with self.assertRaises(subprocess.CalledProcessError):
+            self.run_build(hook=hook)
+        self.assertEqual(len(checks), 1)
+        self.assertNotIn("aube", self.receipt()["audits"])
+
+    def test_retried_logs_each_failed_attempt(self):
+        log = self.directory / "fetch.log"
+        with (
+            patch.object(builder.time, "sleep") as sleep,
+            self.assertRaises(subprocess.CalledProcessError),
+        ):
+            builder.retried([sys.executable, "-c", "raise SystemExit(3)"], self.directory, log)
+        text = log.read_text()
+        self.assertEqual(text.count("COMMAND "), 3)
+        self.assertEqual(text.count("FAILED, attempt "), 2)
+        self.assertEqual([c.args for c in sleep.call_args_list], [(30,), (60,)])
 
     def test_command_logs_and_propagates_failure(self):
         log = self.directory / "tool.log"

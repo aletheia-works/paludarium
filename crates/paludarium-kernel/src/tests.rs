@@ -27715,6 +27715,106 @@ fn a_unix_stream_send_stops_before_the_part_with_the_unreadable_page() {
     }
 }
 
+/// A TCP send copies a piece at a time, each whole or not at all, and
+/// returns the pieces before the one that faults: a piece ends at the size
+/// goal, after the unsent bytes it goes on with, or at the end of a 32 KiB
+/// page fragment, as Linux's `tcp_sendmsg_locked`.
+#[test]
+fn a_tcp_send_cut_by_a_fault_takes_the_whole_pieces_before_it() {
+    use crate::inet::sent_before_fault;
+    for (readable, sent) in [
+        (12288, 0),
+        (40960, 32741),
+        (98304, 98223),
+        (139264, 130964),
+        (299008, 294669),
+    ] {
+        assert_eq!(
+            sent_before_fault(32741, 0, readable, readable + 8192),
+            sent,
+            "{readable}"
+        );
+    }
+    assert_eq!(sent_before_fault(32768, 0, 40960, 49152), 32768);
+    // On in an unsent buffer of 1000 bytes.
+    assert_eq!(sent_before_fault(32768, 1000, 40960, 49152), 31768);
+    // With a goal of 500 the page ends a piece at 32768: 65 pieces, then
+    // 268 bytes to the page's end, and the buffer's other 232 on a new page.
+    assert_eq!(sent_before_fault(500, 0, 32767, 40000), 32500);
+    assert_eq!(sent_before_fault(500, 0, 32900, 40000), 32768);
+    assert_eq!(sent_before_fault(500, 0, 33000, 40000), 33000);
+}
+
+/// A TCP send whose buffer has an unreadable page sends the whole pieces
+/// of the size goal before it (32741 bytes for a new connection's client,
+/// half the window its peer first offers), and `EFAULT` when the first
+/// piece has it: by `send`, `sendmsg` over two iovecs, `write` and
+/// `writev`. As counted on Linux 7.0.14 (arm64).
+#[test]
+fn a_tcp_send_stops_before_the_piece_with_the_unreadable_page() {
+    const EFAULT: u64 = (-14i64) as u64;
+    const EAGAIN: u64 = (-11i64) as u64;
+    const MSG_DONTWAIT: u64 = 0x40;
+    const MSG_WAITALL: u64 = 0x100;
+    for (hole, sent) in [
+        (12288, EFAULT),
+        (40960, 32741),
+        (98304, 98223),
+        (139264, 130964),
+        (299008, 294669),
+    ] {
+        let len = hole + 8192;
+        for how in ["send", "sendmsg", "write", "writev"] {
+            let mut f = fixture();
+            let (b, s) = transmit_stamps::connected(&mut f, 0);
+            let big = DATA + 0x100;
+            f.mem
+                .write(GuestAddr(big), &(4i32 << 20).to_le_bytes())
+                .unwrap();
+            assert_eq!(f.ret(54, &[b, 1, 7, big, 4]), 0);
+            assert_eq!(f.ret(54, &[s, 1, 8, big, 4]), 0);
+            assert_eq!(f.ret(72, &[b, 4, 0o4000]), 0);
+            let base = f.ret(9, &[0, 0x10_0000, 3, 0x22, u64::MAX, 0]);
+            assert_eq!(f.ret(10, &[base + hole, 0x1000, 0]), 0);
+            let iov = DATA + 0x200;
+            let header = DATA + 0x300;
+            // Two iovecs, the first ending within the first piece.
+            for (i, (at, n)) in [(base, 20000), (base + 20000, len - 20000)]
+                .into_iter()
+                .enumerate()
+            {
+                let at_iov = iov + 16 * i as u64;
+                f.mem.write(GuestAddr(at_iov), &at.to_le_bytes()).unwrap();
+                f.mem
+                    .write(GuestAddr(at_iov + 8), &n.to_le_bytes())
+                    .unwrap();
+            }
+            let got = match how {
+                "send" => f.ret(44, &[b, base, len, MSG_DONTWAIT, 0, 0]),
+                "sendmsg" => {
+                    let mut msg = [0u8; 56];
+                    msg[16..24].copy_from_slice(&iov.to_le_bytes());
+                    msg[24..32].copy_from_slice(&2u64.to_le_bytes());
+                    f.mem.write(GuestAddr(header), &msg).unwrap();
+                    f.ret(46, &[b, header, MSG_DONTWAIT])
+                }
+                "write" => f.ret(1, &[b, base, len]),
+                _ => f.ret(20, &[b, iov, 2]),
+            };
+            assert_eq!(got, sent, "{how} {hole}");
+            // The peer gets what was sent, and no more: more than its
+            // receive room waits in the sender's queue till it reads.
+            let into = f.ret(9, &[0, 0x10_0000, 3, 0x22, u64::MAX, 0]);
+            if sent != EFAULT {
+                let all = f.ret(45, &[s, into, sent, MSG_WAITALL, 0, 0]);
+                assert_eq!(all, sent, "peer {how} {hole}");
+            }
+            let more = f.ret(45, &[s, into, 1, MSG_DONTWAIT, 0, 0]);
+            assert_eq!(more, EAGAIN, "peer {how} {hole}");
+        }
+    }
+}
+
 #[test]
 fn a_read_fails_only_where_its_data_reaches_the_page_that_is_gone() {
     use std::sync::atomic::Ordering::SeqCst;

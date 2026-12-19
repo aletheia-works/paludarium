@@ -7,6 +7,7 @@ import pathlib
 import shutil
 import subprocess
 import tarfile
+import time
 import urllib.request
 
 from evidence import (
@@ -30,6 +31,33 @@ def command(args, cwd, log, env=None):
     with log.open("ab") as out:
         out.write(("COMMAND " + repr(args) + "\n").encode())
         subprocess.run(args, cwd=cwd, env=env, stdout=out, stderr=subprocess.STDOUT, check=True)
+
+
+def retried(args, cwd, log, attempts=3):
+    """Run a command that only downloads, trying again after a failure."""
+    for attempt in range(1, attempts + 1):
+        try:
+            command(args, cwd, log)
+            return
+        except subprocess.CalledProcessError:
+            if attempt == attempts:
+                raise
+            with log.open("ab") as out:
+                out.write(f"FAILED, attempt {attempt} of {attempts}\n".encode())
+            time.sleep(30 * attempt)
+
+
+def deny(manifest, config):
+    """cargo-deny's arguments for one lockfile and its policy."""
+    return [
+        "cargo",
+        "deny",
+        "--manifest-path",
+        str(manifest),
+        "--config",
+        str(config),
+        "--locked",
+    ]
 
 
 def retain_licenses(metadata, exceptions, directory):
@@ -99,17 +127,7 @@ def build(directory):
         # cargo-deny's graph/config arguments are top-level options,
         # before `check`. Validate parsing before downloading/building guests.
         command(
-            [
-                "cargo",
-                "deny",
-                "--manifest-path",
-                str(HERE / "probe/Cargo.toml"),
-                "--config",
-                str(ROOT / "deny.toml"),
-                "--locked",
-                "check",
-                "--help",
-            ],
+            [*deny(HERE / "probe/Cargo.toml", ROOT / "deny.toml"), "--offline", "check", "--help"],
             ROOT,
             directory / "cli-dependencies.log",
         )
@@ -210,27 +228,26 @@ def build(directory):
         ).strip()
         receipt["cargo"] = subprocess.check_output([*cargo, "--version"], text=True).strip()
         # Audit every guest before any cross-compilation can fail on the host
-        # linker; every advisory category remains mandatory.
+        # linker; every advisory category remains mandatory. The RustSec
+        # database is fetched once, and every guest is checked offline against
+        # that same copy: the guests' configurations are the root policy with
+        # their exceptions, so they name the same database. Each guest's
+        # crates.io index entries are fetched before its check, so that a
+        # yanked version is still found offline.
+        retried(
+            [*deny(HERE / "probe/Cargo.toml", ROOT / "deny.toml"), "fetch", "db"],
+            ROOT,
+            directory / "advisory-db-dependencies.log",
+        )
         for name, manifest, config in [
             ("probe", HERE / "probe/Cargo.toml", ROOT / "deny.toml"),
             ("aube", upstream / "Cargo.toml", guest_config),
             ("ripgrep", ripgrep / "Cargo.toml", ripgrep_config),
             ("coreutils", coreutils / "Cargo.toml", coreutils_config),
         ]:
-            command(
-                [
-                    "cargo",
-                    "deny",
-                    "--manifest-path",
-                    str(manifest),
-                    "--config",
-                    str(config),
-                    "--locked",
-                    "check",
-                ],
-                ROOT,
-                directory / f"{name}-dependencies.log",
-            )
+            log = directory / f"{name}-dependencies.log"
+            retried([*deny(manifest, config), "fetch", "index"], ROOT, log)
+            command([*deny(manifest, config), "--offline", "check"], ROOT, log)
             receipt["audits"][name] = 0
         for name, manifest, extra, binary_name in [
             ("probe", HERE / "probe/Cargo.toml", [], "paludarium-probe"),

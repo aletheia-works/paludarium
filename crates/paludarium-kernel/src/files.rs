@@ -5679,8 +5679,10 @@ fn store_in_part(c: &Context<'_>, memory: Memory<'_>, at: usize, bytes: &[u8]) -
 /// `/dev/full` read none of `segments`, so they get `len` zeros in their
 /// place (`write_null`, `write_full`); `/dev/random` and `/dev/urandom`
 /// take the bytes before that page, as `write_pool_user` copies block by
-/// block, with one `page-faults`, and `EFAULT` with none. Any other file's
-/// write is `EFAULT` when a byte of `segments` cannot be read.
+/// block, with one `page-faults`, and `EFAULT` with none. A TCP socket
+/// takes the whole pieces before the one that faults
+/// ([`crate::inet::sent_before_fault`]). Any other file's write is
+/// `EFAULT` when a byte of `segments` cannot be read.
 fn written_from<'s>(
     c: &Context<'_>,
     file: &Arc<dyn FileHandle>,
@@ -5731,6 +5733,13 @@ fn written_from<'s>(
                     }
                     take = readable.min(len);
                 }
+            }
+        } else if let Some(socket) = crate::inet::of(file).filter(|s| s.is_stream()) {
+            // TCP sends the pieces before the one that faults.
+            let error = faulted(c);
+            take = socket.sent_before_fault(readable.min(len), len);
+            if take == 0 {
+                return Err(error);
             }
         } else {
             let stat = file.stat()?;

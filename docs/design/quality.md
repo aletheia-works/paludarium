@@ -504,7 +504,11 @@ cancels a job that runs into its time limit. Such a job is not rerun, and the
 Issue names it the same night. A night a person cancels is not reported.
 
 Before a guest program is built, its dependencies must pass `cargo deny`
-under the root policy. Only aube, ripgrep and coreutils have exceptions.
+under the root policy. The build fetches the RustSec database once, trying
+up to three times, and checks every guest offline against that same copy,
+after fetching the guest's crates.io index entries (also tried up to three
+times), so that a yanked version is still found. A failed fetch only stops
+the build; it never lets a check pass. Only aube, ripgrep and coreutils have exceptions.
 coreutils has one license exception, for itself alone: the CC0-1.0 license of
 `notify` 8.2.2, which `uu_tail` uses; the build keeps its full license text.
 aube has the licenses of two crates. ripgrep has no license exception. Each may

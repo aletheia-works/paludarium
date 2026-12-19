@@ -815,9 +815,16 @@ still follow 7.0 and are moving to master
   if any page of it cannot, where Linux copies only what it needs, up to
   the page that faults. A `write`, `pwrite64` or `writev` to a regular
   file, a pipe or an AF_UNIX stream takes the bytes before such a page, as
-  on Linux, but one to another file (a terminal, an inet socket, among
-  others) gives `EFAULT`, where Linux's write to many of them takes the
-  bytes before the page and returns their count. A datagram longer than its
+  on Linux, but one to another file (a terminal, among others) gives
+  `EFAULT`, where Linux's write to many of them takes the bytes before the
+  page and returns their count. A TCP send takes the whole pieces before
+  the one with such a page, as Linux copies a piece at a time, but counts
+  each send's 32 KiB page fragments from a new page, after the unsent bytes
+  it goes on with. Linux's page fragment belongs to the thread, is shared
+  by its sockets, and goes on in a page while bytes copied into it before
+  are not yet read, so a send after another whose bytes are still unread
+  can stop at another count there. A connection the host carries is cut
+  into pieces of 32768 bytes. A datagram longer than its
   socket ever sends (UDP, netlink, an AF_UNIX datagram or packet socket) is
   `EMSGSIZE` before a byte of it is read, as on Linux: only the checks Linux
   makes first come before it, such as an IPv6 route, netlink's permission
@@ -1230,9 +1237,8 @@ still follow 7.0 and are moving to master
   program's map with a wrong instruction after the one that names it, it
   gives the hash's error, where here the instruction's comes first. The
   log has no trace of each instruction or state, which Linux
-  writes at levels 1 and 2, and neither master's diagnostics after an
-  error nor, with `BPF_LOG_STATS`, its line for each function ("subprog %d
-  (%s) %s insns_self %d insns_total %d stack %d") are written, so its size (`log_true_size`) is smaller than Linux's. At
+  writes at levels 1 and 2, nor master's diagnostics after an error, so
+  its size (`log_true_size`) is smaller than Linux's. At
   level 1 Linux writes that trace and takes it back once it takes the
   program, so a log that runs into an unmapped page holds the trace's
   start before the page, where here it holds the start of the log's own
@@ -1240,13 +1246,21 @@ still follow 7.0 and are moving to master
   does not, so only unit tests check them: a misaligned access has one
   offset for the pointer, not two, with a small negative one in decimal
   (022ac0750883), a sleepable program is "Program of this type cannot be
-  sleepable" (8cfb77d30920), "stack depth max %d" has no function's
-  own depth before it (c2e6c7de8830), a helper's argument that is 0 or may
+  sleepable" (8cfb77d30920), a helper's argument that is 0 or may
   be null where a pointer must be there is "Possibly NULL pointer passed to
   trusted R%d", not a register of the wrong type (750f3770809a), and a
   helper's memory and size that are refused are named in a line after the
   reason ("R%d and R%d memory, len pair leads to invalid memory access",
-  ab7fff217fd1). `BPF_PROG_TEST_RUN` runs socket filters as
+  ab7fff217fd1). With `BPF_LOG_STATS` the statistics are written as master
+  writes them, which the test machines' 7.0 does not, so the native
+  comparison leaves them out and the `latest` case bpf-prog-statistics
+  checks them against master: "stack depth max %d" has no function's own
+  depth before it, and a line for each function follows it ("subprog %d
+  (%s) %s insns_self %d insns_total %d stack %d", c2e6c7de8830 and
+  14c950ac2be8), named `<unknown>`, as there is no BTF, and `main` or
+  `static`. Its counts are, as `verified_insns`, those of every path
+  walked; where Linux prunes a path, its counts are smaller.
+  `BPF_PROG_TEST_RUN` runs socket filters as
   master does, which the test machines' Linux 7.0 does otherwise in three
   ways: it takes an IPv4 or IPv6 packet shorter than its header, gives a
   packet's protocol after a length as `ETH_P_802_3` when it starts with
@@ -2272,6 +2286,13 @@ still follow 7.0 and are moving to master
   have their own copy of the file, it is its address in the process: a wake
   by another process, or through another mapping of the file, does not find
   its waiters.
+- **A requeue between words of one futex hash bucket**: a moved waiter goes
+  behind the waiters of its priority at the other word. Linux does that
+  when the two words hash to different buckets; when they share one, it
+  leaves the waiter where it was in the bucket, ahead of the other word's
+  waiters of its priority that came after it. Which words share a bucket
+  depends on Linux's hash, so the differential test gives the waiters of
+  its requeue different priorities, and unit tests cover the order.
 - **userfaultfd, in part**: missing pages, write protection, read-write
   protection and the minor faults of shmem are registered. Linux master's
   `UFFD_FEATURE_RWP_ASYNC` and `UFFDIO_SET_MODE` are not here: `UFFDIO_API`

@@ -553,6 +553,10 @@ impl Link {
     fn micros(&self) -> u64 {
         micros(&self.host)
     }
+    /// `side`'s size goal and unsent bytes ([`Flows::send_room`]).
+    pub(crate) fn send_room(&self, side: usize) -> (u32, u64) {
+        self.flows().send_room(side)
+    }
     /// What `side`'s writes go with from now on.
     pub(crate) fn sending(&self, side: usize, push: Push) {
         self.flows().sending(side, push);
@@ -680,6 +684,10 @@ impl Link {
     /// `side`'s `TCP_QUICKACK` was set to `value`.
     pub(crate) fn set_quick(&self, side: usize, value: i32) {
         self.with_flows(|flows, now| flows.set_quick(side, value, now));
+    }
+    /// Takes `side`'s soft error ([`Flows::take_soft`]).
+    pub(crate) fn take_soft_error(&self, side: usize) -> Option<Errno> {
+        self.with_flows(|flows, _| flows.take_soft(side)).map(Errno)
     }
     /// The segments `side` has sent and received.
     pub(crate) fn segments(&self, side: usize) -> Counts {

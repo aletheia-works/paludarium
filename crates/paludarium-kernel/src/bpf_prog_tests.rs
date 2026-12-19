@@ -2113,6 +2113,76 @@ fn a_refusal_before_the_instructions_logs_no_statistics() {
     );
 }
 
+/// With `BPF_LOG_STATS`, a line for each function after the most stack a
+/// chain of calls takes, as master writes them (c2e6c7de8830): what it
+/// processed itself and with its callees, and its stack. They are written
+/// for a refusal too, of the functions found by then.
+#[test]
+fn the_statistics_give_each_function_s_share() {
+    let mut e = Env::new();
+    let mut log = |insns: &[Insn]| {
+        e.put(LOG, &[0; 1024]);
+        let p = ProgAttr {
+            log_level: 4,
+            ..ProgAttr::logged(insns.len() as u32)
+        };
+        let r = e.load_with(insns, &p);
+        let text = e.get(LOG, 1024);
+        let end = text.iter().position(|&b| b == 0).unwrap();
+        let text = String::from_utf8(text[..end].to_vec()).unwrap();
+        let tail = |n| {
+            format!(
+                "processed {n} insns (limit 1000000) max_states_per_insn 0 total_states 0 peak_states 0 mark_read 0\n"
+            )
+        };
+        (r.signum(), text, tail)
+    };
+    let to = |by: i32| i(0x85, 0, 1, 0, by);
+    // The function, called twice, after the main program.
+    let (r, text, tail) = log(&[
+        st_w(10, -8, 1),
+        to(3),
+        to(2),
+        mov(0, 0),
+        exit(),
+        st_w(10, -16, 1),
+        mov(0, 1),
+        exit(),
+    ]);
+    assert_eq!(r, 1);
+    assert_eq!(
+        text,
+        "verification time 0 usec\nstack depth max 32\n\
+         subprog 0 (<unknown>) main insns_self 5 insns_total 11 stack 8\n\
+         subprog 1 (<unknown>) static insns_self 6 insns_total 6 stack 16\n"
+            .to_owned()
+            + &tail(11)
+    );
+    // Refused in the function, which reads R6: what was processed until
+    // then.
+    let (r, text, tail) = log(&[to(2), mov(0, 0), exit(), mov_reg(0, 6), exit()]);
+    assert_eq!(r, -1);
+    assert_eq!(
+        text,
+        "R6 !read_ok\nverification time 0 usec\nstack depth max 0\n\
+         subprog 0 (<unknown>) main insns_self 1 insns_total 2 stack 0\n\
+         subprog 1 (<unknown>) static insns_self 1 insns_total 1 stack 0\n"
+            .to_owned()
+            + &tail(2)
+    );
+    // Refused while the functions are found: those before, with nothing.
+    let (r, text, tail) = log(&[to(2), to(-10), exit(), mov(0, 0), exit()]);
+    assert_eq!(r, -1);
+    assert_eq!(
+        text,
+        "call to invalid destination\nverification time 0 usec\nstack depth max 0\n\
+         subprog 0 (<unknown>) main insns_self 0 insns_total 0 stack 0\n\
+         subprog 1 (<unknown>) static insns_self 0 insns_total 0 stack 0\n"
+            .to_owned()
+            + &tail(0)
+    );
+}
+
 /// `insns` loaded with `fds` as the `fd_array`, `cnt` of them bound as the
 /// load starts: the result, and the log's line for a refusal.
 fn load_bound(e: &mut Env, insns: &[Insn], fds: &[i64], cnt: u32) -> (i64, String) {

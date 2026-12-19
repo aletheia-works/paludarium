@@ -419,6 +419,7 @@ fn verify(
             line: "invalid bpf_ld_imm64 insn".into(),
             processed: None,
             max_stack_depth: 0,
+            functions: Vec::new(),
         })
     } else {
         bpf_verifier::check_after(insns, options, &mut maps, || late(c, attr))
@@ -428,17 +429,25 @@ fn verify(
             lines.push(rejection.line.clone());
         }
     });
-    let (processed, max) = match &result {
-        Ok(v) => (Some(v.processed), v.max_stack_depth),
-        Err(r) => (r.processed, r.max_stack_depth),
+    let (processed, max, functions) = match &result {
+        Ok(v) => (Some(v.processed), v.max_stack_depth, &v.functions),
+        Err(r) => (r.processed, r.max_stack_depth, &r.functions),
     };
     if processed.is_some() && log.wants_statistics() {
         lines.push("verification time 0 usec".into());
-        // The most a chain of calls takes (`max_stack_depth`), as master
-        // writes it (c2e6c7de8830); the test machines' 7.0 has each
-        // function's before it, which master gives on lines of their own,
-        // with instruction counts, that are not written here.
+        // The most a chain of calls takes (`max_stack_depth`), and a line
+        // for each function, as master writes them (c2e6c7de8830); the
+        // test machines' 7.0 has each function's stack on this line, before
+        // the most. A function's name comes from BTF, which there is none
+        // of, and with no BTF none is global.
         lines.push(format!("stack depth max {max}"));
+        for (i, f) in functions.iter().enumerate() {
+            let kind = if i == 0 { "main" } else { "static" };
+            lines.push(format!(
+                "subprog {i} (<unknown>) {kind} insns_self {} insns_total {} stack {}",
+                f.own, f.total, f.stack
+            ));
+        }
     }
     // print_verification_stats: no states are kept to prune with (the
     // walk's memo is not that). Master has none where it refuses the

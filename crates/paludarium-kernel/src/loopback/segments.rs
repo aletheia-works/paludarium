@@ -821,11 +821,17 @@ impl Flows {
     /// for IPv4, or as it is sent again (`rebuild_header`), which IPv4's
     /// does not count (`inet_sk_rebuild_header`). IPv6 counts its lookup
     /// that finds no route, either way (`ip6_dst_lookup_tail`), and not
-    /// a rejecting route's error.
+    /// a rejecting route's error. IPv6's failure as it is sent leaves its
+    /// error, whatever it is, as the soft error (`inet6_csk_xmit`), as one
+    /// sent again does for both ([`Self::unrouted`]); IPv4's leaves none,
+    /// as `ip_queue_xmit` sets none.
     fn no_route(&mut self, side: usize, again: bool) {
         let Path::Unrouted(errno) = self.paths[side] else {
             return;
         };
+        if self.v6 && !again {
+            self.soft[side] = Some(errno);
+        }
         if if self.v6 {
             errno == ENETUNREACH
         } else {
@@ -1185,6 +1191,12 @@ impl Flows {
         let keep = (self.moved[to].saturating_sub(una) as usize).min(behind.len());
         behind.drain(..behind.len() - keep);
     }
+    /// Takes `side`'s soft error, as `SO_ERROR` does where no error is
+    /// pending (`sk_err_soft`): the connection then ends with `ETIMEDOUT`
+    /// unless a later failure leaves one again.
+    pub(crate) fn take_soft(&mut self, side: usize) -> Option<i32> {
+        self.soft[side].take()
+    }
     /// How the connection ended for `side`, told once.
     pub(crate) fn verdict(&mut self, side: usize) -> Option<Verdict> {
         self.verdicts[side].take()
@@ -1192,6 +1204,19 @@ impl Flows {
     /// Whether `side`'s socket has gone, unknown to its peer.
     pub(crate) fn dead(&self, side: usize) -> bool {
         self.dead[side]
+    }
+    /// The size goal of `side`'s sends (`tcp_send_mss`) and how many bytes
+    /// of its last buffer are not sent yet and open to more
+    /// (`tcp_write_queue_tail`), which a send goes on in first: none after
+    /// a write that ended a record.
+    pub(crate) fn send_room(&self, side: usize) -> (u32, u64) {
+        let s = &self.sides[side];
+        let tail = if s.recorded || s.fin {
+            0
+        } else {
+            (s.written - s.next) % u64::from(s.mss)
+        };
+        (s.mss, tail)
     }
     /// `side` sent `len` bytes; a write that fills its buffer is all pushed
     /// (`tcp_sendmsg_locked`, before `sk_stream_wait_memory`).
@@ -1707,8 +1732,8 @@ impl Flows {
             let segments = len.div_ceil(s.mss).max(1);
             // A segment whose route lookup fails is not sent, and stays
             // first to go (`tcp_write_xmit` stops at a `tcp_transmit_skb`
-            // that fails); the probe timer tries it again. It leaves no
-            // soft error, as `ip_queue_xmit`'s failure sets none. It is
+            // that fails); the probe timer tries it again. It leaves a
+            // soft error over IPv6 alone ([`Self::no_route`]). It is
             // counted all the same, each time it is tried, as the counts
             // come before the lookup.
             if matches!(self.paths[side], Path::Unrouted(_)) {

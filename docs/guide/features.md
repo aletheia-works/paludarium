@@ -592,8 +592,13 @@ kernel.
   `KTIME_MAX`. A requeue wakes `val` waiters and moves up to `val2` more (the
   timeout argument, as Linux reads it) to `uaddr2`'s queue, giving how many
   it took. Negative counts give `EINVAL`, and `CMP_REQUEUE` gives `EAGAIN`
-  when the first word is not `val3`, after both words' checks. It takes the
-  waiters in the order they came, whatever their bitsets. Onto its own word,
+  when the first word is not `val3`, after both words' checks. Waiters wake
+  and move in the order of the priority they had when they began to wait,
+  as Linux's `__futex_queue` sorts them: real-time and deadline ones first,
+  the highest first, then every other task alike, nice and policy aside,
+  and of one priority in the order they came, whatever their bitsets. A
+  moved waiter goes behind the waiters of its priority at the other word.
+  Onto its own word,
   a requeue leaves them where they are and counts each once, as Linux does
   within one hash bucket. `WAKE_OP` changes `uaddr2` atomically by the
   operation `val3` encodes (set, add, or, and-not or xor, its argument
@@ -8485,7 +8490,9 @@ kernel.
   rounded up to 16 bytes as with the JIT, adds up to 2048 bytes at most
   ("combined stack size of %d calls is %d. Too large", `EACCES`). With
   `BPF_LOG_STATS` the log gives the most a chain of calls takes ("stack
-  depth max %d", as Linux master writes it).
+  depth max %d") and, for each function, the instructions it processed
+  itself and with its callees and its stack ("subprog %d (%s) %s
+  insns_self %d insns_total %d stack %d"), as Linux master writes them.
 
 - After the walk, a program is as long as Linux's rewrites make it,
   though the interpreter runs the instructions as loaded. A conditional
@@ -8712,9 +8719,13 @@ kernel.
     `OutSegs`), as Linux counts it before it looks up the route, and not as
     one sent again. The probes are counted (`tcpi_probes`, and the
     probe timer's count in socket diagnostics and `/proc/net/tcp`), each
-    one doubles the wait up to 120 s, and the connection ends with
-    `ETIMEDOUT` once `TCP_USER_TIMEOUT` has passed since the first probe,
-    or after 15 probes (`tcp_retries2`).
+    one doubles the wait up to 120 s, and the connection ends once
+    `TCP_USER_TIMEOUT` has passed since the first probe, or after 15
+    probes (`tcp_retries2`): over IPv4 with `ETIMEDOUT`, as its failed
+    send leaves no error, and over IPv6 with the error of the lookup that
+    failed, which its failed send leaves (`inet6_csk_xmit`). `SO_ERROR`
+    reports such a soft error, as one a retransmission leaves, where no
+    error is pending, and clears it (`sk_err_soft`).
   - A peer's window that is full is probed the same way: the probe timer
     (4) sends a segment of no data, numbered the byte before the first one
     not acknowledged (`tcp_xmit_probe_skb`), which counts as a segment but

@@ -64,10 +64,17 @@ fn spliceable(file: &Arc<dyn FileHandle>) -> Result<bool, Errno> {
             REGULAR | CHARACTER | BLOCK | SOCKET
         ))
 }
-/// Whether an offset for `file` is ESPIPE: a pipe's, or one of the host's
-/// standard streams', which stand for the pipes a guest's are on Linux.
+/// Whether an offset for `file` is ESPIPE: a pipe's, or that of one of the
+/// host's standard streams with a pipe behind it (or nothing the host can
+/// tell), which stands for the pipe it is on Linux. A stream with a regular
+/// file behind it takes an offset, and a terminal is EINVAL later, as other
+/// files without a position are.
 fn unpositioned(file: &Arc<dyn FileHandle>) -> bool {
-    pipe(file).is_some() || super::standard(file).is_some()
+    pipe(file).is_some()
+        || super::standard(file).is_some()
+            && file
+                .stat()
+                .is_ok_and(|stat| stat.mode & 0o170000 == 0o010000)
 }
 /// Whether a file has a position that `pread` and `pwrite` use
 /// (`FMODE_PREAD`, `FMODE_PWRITE`): not a socket nor a terminal.

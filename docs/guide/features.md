@@ -215,8 +215,10 @@ kernel.
   `vmsplice` cannot copy whole stays in the pipe, and one a write cannot
   copy ends it with those before. Only the bytes there need their part of a
   read's buffer.
-  The host's standard streams, which stand for pipes here, can be either
-  end of a `splice` (an offset for one is `ESPIPE`), but not of `tee` or
+  The host's standard streams can be either end of a `splice`: one with a
+  regular file behind it takes an offset and keeps its position, as Linux's
+  does, and one with a pipe behind it, or what the host cannot tell, stands
+  for a pipe (an offset for it is `ESPIPE`). They are not ends of `tee` or
   `vmsplice`, which take only the guest's own pipes
   ([limitations](./limitations)).
 

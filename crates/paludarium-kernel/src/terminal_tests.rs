@@ -302,3 +302,45 @@ fn a_terminal_given_later_is_still_a_character_device() {
     assert_eq!(u32::from_le_bytes(mode), 0o020_620);
     assert_eq!(f.ret(8, &[1, 0, 1]), errno(Errno::ESPIPE));
 }
+/// `splice` takes an offset for a regular file behind a standard stream and
+/// leaves the stream's position, as Linux does for any file with one; a
+/// terminal has no position (`EINVAL`), and a pipe takes no offset
+/// (`ESPIPE`).
+#[test]
+fn splice_takes_an_offset_for_a_regular_file_behind_a_standard_stream() {
+    const FDS: u64 = DATA + 0x100;
+    const OFFSET: u64 = DATA + 0x200;
+    let mut f = fixture();
+    f.host.push_stdin(b"hello");
+    f.host.make_regular(StreamId::Stdin);
+    f.host.make_regular(StreamId::Stdout);
+    f.host.set_terminal_info(StreamId::Stderr, Some(tty()));
+    assert_eq!(f.ret(293, &[FDS, 0]), 0);
+    let mut fds = [0; 8];
+    f.mem.read(GuestAddr(FDS), &mut fds).unwrap();
+    let read_end = u64::from(u32::from_le_bytes(fds[..4].try_into().unwrap()));
+    let write_end = u64::from(u32::from_le_bytes(fds[4..].try_into().unwrap()));
+    f.mem.write_u64(GuestAddr(OFFSET), 1).unwrap();
+    assert_eq!(f.ret(275, &[0, OFFSET, write_end, 0, 3, 0]), 3);
+    assert_eq!(f.mem.read_u64(GuestAddr(OFFSET)).unwrap(), 4);
+    assert_eq!(f.ret(8, &[0, 0, 1]), 0);
+    f.mem.write_u64(GuestAddr(OFFSET), 2).unwrap();
+    assert_eq!(f.ret(275, &[read_end, 0, 1, OFFSET, 3, 0]), 3);
+    assert_eq!(f.mem.read_u64(GuestAddr(OFFSET)).unwrap(), 5);
+    assert_eq!(f.ret(8, &[1, 0, 1]), 0);
+    assert_eq!(f.host.stdout(), b"\0\0ell");
+    assert_eq!(
+        f.ret(275, &[read_end, 0, 2, OFFSET, 1, 0]),
+        errno(Errno::EINVAL)
+    );
+    let mut f = fixture();
+    assert_eq!(f.ret(293, &[FDS, 0]), 0);
+    f.mem.write_u64(GuestAddr(OFFSET), 0).unwrap();
+    let mut fds = [0; 4];
+    f.mem.read(GuestAddr(FDS), &mut fds).unwrap();
+    let read_end = u64::from(u32::from_le_bytes(fds));
+    assert_eq!(
+        f.ret(275, &[read_end, 0, 1, OFFSET, 1, 0]),
+        errno(Errno::ESPIPE)
+    );
+}

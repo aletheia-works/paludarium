@@ -2049,11 +2049,12 @@ struct Page {
     cow: bool,
     /// The frame is the file's page-cache page.
     cache: bool,
-    /// The frame holds what was read from the file of a loaded program's
-    /// segment, which has no page cache here, and no write changed it since:
-    /// Linux's entry still maps the page-cache page, so the page is the
-    /// file's, not anonymous, until the first write copies it. Such an entry
-    /// is [`Self::cow`] too, so that write comes to the fault path.
+    /// The frame holds what was read from the file of a segment backed
+    /// without a page cache ([`AddressSpaceData::back_with_file`]; the
+    /// loader gives a program's segments one), and no write changed it
+    /// since: Linux's entry still maps the page-cache page, so the page is
+    /// the file's, not anonymous, until the first write copies it. Such an
+    /// entry is [`Self::cow`] too, so that write comes to the fault path.
     pristine: bool,
     /// How many times the file had shrunk ([`PageSource::shrinks`]) when
     /// a private mapping copied the page.
@@ -4483,8 +4484,8 @@ impl AddressSpaceData {
     /// What the pages of `[start, end)` hold ([`Usage`]), as Linux's
     /// `smaps_pte_entry` finds them. A page of private memory that has a
     /// frame of its own is anonymous, and dirty, as Linux's is once written;
-    /// a page of a loaded program's segment is its file's until it is
-    /// written ([`Page::pristine`]). The page cache's pages are dirty when a store
+    /// a page of a segment is its file's until it is written ([`Page::cache`],
+    /// or [`Page::pristine`] without a page cache). The page cache's pages are dirty when a store
     /// changed them since they were written back. A page that more than one
     /// entry maps ([`FrameCell::maps`]) is shared, and counts in `pss` for
     /// its share, as `smaps_account` takes the precise map count; a page of

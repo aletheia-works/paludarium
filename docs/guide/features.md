@@ -6732,7 +6732,8 @@ kernel.
   (`check_map_count_against_split_early`). When a change that splits one
   VMA twice is refused only the second split, the first stays, as in
   Linux: two VMAs that are alike, listed apart in `/proc/<pid>/maps`
-  until a later change merges them. When a change is refused
+  until a later change merges them. The new one opens as any split's does,
+  so a System V segment's `shm_nattch` counts it. When a change is refused
   the split of the last VMA it reaches, the VMAs before it keep the change,
   as on Linux; a refused end of a `userfaultfd` registration has ended the
   waits of that VMA's part and its pages' write protection first, as

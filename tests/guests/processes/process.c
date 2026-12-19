@@ -41083,7 +41083,8 @@ static void mmc_show(const char *label, const struct mmc_changes *c) {
    refused too, by munmap and by a fixed mmap over it, and a new mapping is
    not; with one more, a new mapping and a larger break are refused, which
    room made again allows. With room for one split, a change that takes
-   two is refused the second and keeps the first. */
+   two is refused the second and keeps the first, which opens a new VMA as
+   any split does: a System V segment counts it in shm_nattch. */
 static int max_map_count_case(void) {
     const char *path = "/proc/sys/vm/max_map_count";
     char buf[64];
@@ -41172,23 +41173,37 @@ static int max_map_count_case(void) {
     /* Room for one split: a page given back its region's protection
        merges three VMAs in one, and a new 3-page mapping takes one of the
        two. A change of its middle page is refused the second split and
-       keeps the first, by mprotect and then, mapped again, by madvise. */
+       keeps the first, by mprotect and then, mapped again, by madvise; and
+       by mprotect of a System V segment attached there. */
     int merged = mprotect(region + 2 * page, (size_t)page, PROT_NONE) ? -errno : 0;
-    long kept_added[2] = {0, 0};
-    int kept_error[2] = {1, 1};
-    for (int how = 0; how < 2; how++) {
-        char *kept = mmap(region - 8 * page, (size_t)(3 * page), PROT_READ | PROT_WRITE,
-                          MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0);
+    long kept_added[3] = {0, 0, 0};
+    int kept_error[3] = {1, 1, 1};
+    long nattch[2] = {-1, -1};
+    for (int how = 0; how < 3; how++) {
+        int id = -1;
+        char *kept;
+        if (how < 2) {
+            kept = mmap(region - 8 * page, (size_t)(3 * page), PROT_READ | PROT_WRITE,
+                        MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0);
+        } else {
+            id = shmget(IPC_PRIVATE, (size_t)(3 * page), IPC_CREAT | 0600);
+            kept = id < 0 ? MAP_FAILED : shmat(id, region - 8 * page, 0);
+        }
         if (kept == MAP_FAILED) {
             kept_error[how] = -errno;
+            if (id >= 0) shmctl(id, IPC_RMID, NULL);
             continue;
         }
         unsigned long from = (unsigned long)kept, to = from + 3 * (unsigned long)page;
         long before = mmc_count_in(from, to);
-        int r = how == 0 ? mprotect(kept + page, (size_t)page, PROT_READ) : madvise(kept + page, (size_t)page, MADV_DONTFORK);
+        struct shmid_ds ds;
+        if (id >= 0 && !shmctl(id, IPC_STAT, &ds)) nattch[0] = (long)ds.shm_nattch;
+        int r = how == 1 ? madvise(kept + page, (size_t)page, MADV_DONTFORK) : mprotect(kept + page, (size_t)page, PROT_READ);
         kept_error[how] = r ? -errno : 0;
         kept_added[how] = mmc_count_in(from, to) - before;
+        if (id >= 0 && !shmctl(id, IPC_STAT, &ds)) nattch[1] = (long)ds.shm_nattch;
         munmap(kept, (size_t)(3 * page));
+        if (id >= 0) shmctl(id, IPC_RMID, NULL);
     }
     munmap(region, (size_t)pages * page);
     printf("mprotect: refused-at-expected=%d errno=%d\n", refused == expected, error);
@@ -41202,6 +41217,8 @@ static int max_map_count_case(void) {
     mmc_show("whole past the limit", &whole);
     printf("room for one split: merged=%d mprotect=%d vmas-added=%ld madvise=%d vmas-added=%ld\n", merged,
            kept_error[0], kept_added[0], kept_error[1], kept_added[1]);
+    printf("room for one split, System V: mprotect=%d vmas-added=%ld shm_nattch=%ld then %ld\n", kept_error[2],
+           kept_added[2], nattch[0], nattch[1]);
     return 0;
 }
 

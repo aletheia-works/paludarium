@@ -1931,6 +1931,41 @@ fn the_vmas_of_a_file_that_never_merges_open_and_close_as_linux_s_do() {
 }
 
 #[test]
+fn a_protection_refused_its_second_split_opens_the_vma_of_the_first() {
+    use std::sync::atomic::{AtomicI32, Ordering};
+    let file = Arc::new(Counted::default());
+    let told = || std::mem::take(&mut *file.told.lock().unwrap());
+    let max = Arc::new(AtomicI32::new(DEFAULT_MAX_MAP_COUNT));
+    let m = AddressSpace::new().with_max_map_count(Arc::clone(&max));
+    let pages = SharedPages::new().with_source(file.clone());
+    let at = m
+        .map_shared(None, 3 * PAGE_SIZE, Prot::READ_WRITE, MappingKind::File)
+        .unwrap()
+        .0;
+    let page = |n: u64| GuestAddr(at + n * PAGE_SIZE);
+    m.share_pages(page(0), 3 * PAGE_SIZE, &pages, 0, SharedWrites::Allowed)
+        .unwrap();
+    drop(pages);
+    set_current_actor(Some(Arc::new(1u32)));
+    // Room for one split: the protection of the middle page is refused its
+    // second, after the first, which Linux keeps and opens as it opens the
+    // new VMA of any split (`__split_vma`).
+    let count = i32::try_from(m.map_count()).unwrap();
+    max.store(count + 1, Ordering::SeqCst);
+    assert_eq!(
+        m.protect_shared(page(1), PAGE_SIZE, Prot::READ),
+        Err(Errno::ENOMEM)
+    );
+    assert_eq!(told(), [(true, 1)]);
+    assert_eq!(m.shared_fragments().len(), 2);
+    // Each of the two VMAs closes on its own.
+    max.store(DEFAULT_MAX_MAP_COUNT, Ordering::SeqCst);
+    m.unmap_shared(page(0), 3 * PAGE_SIZE).unwrap();
+    assert_eq!(told(), [(false, 1); 2]);
+    set_current_actor(None);
+}
+
+#[test]
 fn a_fork_that_fails_closes_the_vmas_it_opened() {
     let file = Arc::new(Counted::default());
     let told = || std::mem::take(&mut *file.told.lock().unwrap());

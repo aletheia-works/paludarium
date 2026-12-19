@@ -5677,7 +5677,8 @@ master の動作を確かめており、本物のカーネルとは比べてい�
   `check_map_count_against_split_early` と同じです。
   1 つの VMA を 2 回分ける変更が 2 回目の分割だけを断られたときは、Linux と同じく 1 回目の
   分割が残ります。同じ性質の 2 つの VMA が、のちの変更で併合されるまで `/proc/<pid>/maps` に
-  分かれて並びます。
+  分かれて並びます。新しい方の VMA はほかの分割と同じく開くので、System V の
+  セグメントでは `shm_nattch` に数えられます。
   変更が最後に届く VMA の分割を断られたときは、Linux と同じく、それより前の VMA は変わった
   ままです。断られた `userfaultfd` の登録の解除は、`userfaultfd_unregister` と同じく、
   その VMA の部分の待ちと、ページの書き込み保護を先に終えています。

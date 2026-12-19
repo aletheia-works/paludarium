@@ -56103,11 +56103,14 @@ int main(int argc, char **argv) {
            parent-death signal; a secure exec lowering the RLIMIT_STACK soft
            limit to 8 MiB; and PR_SET_NO_NEW_PRIVS ignoring the bits, and
            taking the real IDs as effective when the exec would still change
-           the effective ones (an effective group the thread is not in). */
+           the effective ones (an effective group the thread is not in).
+           While another process shares the working directory (CLONE_FS),
+           the bits change no ID and give no capability, unless the caller
+           has CAP_SETUID. */
         static const struct {
             const char *name, *program;
             unsigned uid, euid, gid, egid;
-            int fsuid, fsgid, no_new_privs;
+            int fsuid, fsgid, no_new_privs, shared_fs;
         } steps[] = {
             {"user-suid", "suid-user", 1000, 1000, 2000, 2000, -1, -1, 0},
             {"user-sgid", "sgid", 1000, 1000, 2000, 2000, -1, -1, 0},
@@ -56125,6 +56128,11 @@ int main(int argc, char **argv) {
             {"nnp-effective", "plain", 1000, 1001, 2000, 2000, -1, -1, 1},
             {"nnp-root-effective", "plain", 1000, 0, 2000, 2000, -1, -1, 1},
             {"nnp-fsgid", "plain", 1000, 1001, 2000, 2000, -1, 3000, 1},
+            {"shared-user-suid", "suid-user", 1000, 1000, 2000, 2000, -1, -1, 0, 1},
+            {"shared-user-both", "both", 1000, 1000, 2000, 2000, -1, -1, 0, 1},
+            {"shared-user-suid-root", "suid-root", 1000, 1000, 2000, 2000, -1, -1, 0, 1},
+            {"shared-user-plain", "plain", 1000, 1000, 2000, 2000, -1, -1, 0, 1},
+            {"shared-root-suid", "suid-user", 0, 0, 0, 0, -1, -1, 0, 1},
         };
         const char *dir = "/tmp/paludarium-setuid";
         remove_tree(dir);
@@ -56156,9 +56164,26 @@ int main(int argc, char **argv) {
         }
         free(program);
         for (size_t step = 0; step < sizeof steps / sizeof *steps; step++) {
+            /* A process that shares the working directory with the one that
+               execs, until the step ends. */
+            int hold[2];
+            if (pipe(hold)) return 77;
             fflush(stdout);
             pid_t pid = child();
             if (pid == 0) {
+                if (steps[step].shared_fs) {
+                    pid_t holder = syscall(SYS_clone, CLONE_FS | SIGCHLD, 0, 0, 0, 0);
+                    if (holder == 0) {
+                        char c;
+                        close(hold[1]);
+                        while (read(hold[0], &c, 1) > 0) {
+                        }
+                        _exit(0);
+                    }
+                    if (holder < 0) _exit(78);
+                }
+                close(hold[0]);
+                close(hold[1]);
                 struct rlimit stack = {RLIM_INFINITY, RLIM_INFINITY};
                 if (syscall(SYS_setgroups, 0, NULL) || setrlimit(RLIMIT_STACK, &stack) ||
                     syscall(SYS_setresgid, steps[step].gid, steps[step].egid, steps[step].egid))
@@ -56179,6 +56204,8 @@ int main(int argc, char **argv) {
             }
             int status = 0;
             waitpid(pid, &status, 0);
+            close(hold[0]);
+            close(hold[1]);
             printf("%s: status=%d\n", steps[step].name, status);
         }
         remove_tree(dir);

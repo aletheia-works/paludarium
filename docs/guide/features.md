@@ -5574,7 +5574,10 @@ kernel.
   that would still change the effective IDs (to an effective group the
   thread is not in by its filesystem or a supplementary group) or gain
   capabilities takes the real IDs as effective and keeps no more
-  capabilities than the thread had. `execve` then makes the saved and
+  capabilities than the thread had. So does such an exec while another
+  process shares the working directory (`CLONE_FS`), as Linux's
+  `check_unsafe_exec` finds, but a thread with `CAP_SETUID` still takes
+  the new IDs then. `execve` then makes the saved and
   filesystem IDs the effective ones and gives the capabilities as Linux's
   `cap_bprm_creds_from_file` does:
   - **File capabilities:** a program's `security.capability` gives its

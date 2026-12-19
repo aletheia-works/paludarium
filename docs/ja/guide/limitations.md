@@ -1749,11 +1749,12 @@ paludarium は、まだ若いプロジェクトです。次のことは、今は
   `fs.protected_regular` のとおりに断り、`/dev/shm` のリンクは
   `fs.protected_symlinks` のとおりに断ります。これらと `fs.protected_hardlinks` は、
   最初はカーネルの既定値の 0 です。多くのディストリビューションは
-  これらを上げています。set-user-ID や
-  set-group-ID のプログラムは持ち主やグループになり、ファイルケーパビリティの
-  あるプログラムはそれを得ます。ほかのプロセスが呼んだ側と作業ディレクトリを
-  共有していても（`CLONE_FS`）同じです。Linux なら `CAP_SETUID` がなければ実 ID を
-  実効 ID にし、ケーパビリティも呼んだ側が持っていた以上には与えません。
+  これらを上げています。トレースされているスレッドが set-user-ID や set-group-ID の
+  プログラム、ファイルケーパビリティのあるプログラムを exec すると、トレースされて
+  いないときと同じようにそれを得ます。Linux（`check_unsafe_exec`）は、トレーサーが
+  新しい資格情報のユーザー名前空間に対して `CAP_SYS_PTRACE` を持っていなかったとき、
+  スレッドに `CAP_SETUID` がなければ実 ID を実効 ID にし、ケーパビリティも元より
+  増やしません。これは実装中です。
   `execveat` の `AT_EXECVE_CHECK`（Linux 6.14）は `EINVAL` です。これはユーザー空間が
   `SECBIT_EXEC_RESTRICT_FILE` のもとでファイルを実行する前に確かめるためのものです。
   その確かめのための securebits は保って示しますが、ここでは何もそれに従いません。

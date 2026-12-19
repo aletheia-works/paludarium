@@ -2183,12 +2183,12 @@ still follow 7.0 and are moving to master
   `fs.protected_fifos` and `fs.protected_regular` refuse, and the links in
   `/dev/shm` that `fs.protected_symlinks` does. These and
   `fs.protected_hardlinks` are 0 at first, the kernel's default, which many
-  distributions raise. A
-  set-user-ID or set-group-ID program takes its owner or group, and a
-  program with file capabilities takes them, even when another process
-  shares the caller's working directory (`CLONE_FS`),
-  where Linux takes the real IDs as effective unless the caller has
-  `CAP_SETUID` and gives no more capabilities than the caller had.
+  distributions raise. A traced thread's exec of a set-user-ID or
+  set-group-ID program, or of one with file capabilities, takes them as
+  an untraced one's, where Linux (`check_unsafe_exec`) takes the real IDs
+  as effective unless the thread has `CAP_SETUID`, and gives no more
+  capabilities than it had, when the tracer lacked `CAP_SYS_PTRACE` over
+  the new credentials' user namespace; this is being implemented.
   `execveat`'s `AT_EXECVE_CHECK` (Linux 6.14), with which user space checks
   a file before it runs it under `SECBIT_EXEC_RESTRICT_FILE`, is `EINVAL`:
   the securebits for those checks are kept and shown, but nothing here acts

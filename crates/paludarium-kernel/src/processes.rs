@@ -6720,6 +6720,7 @@ impl Kernel {
             program.as_ref().filter(|_| may_suid),
             capabilities.as_deref().filter(|_| may_suid),
             no_new_privs,
+            self.files.shares_fs(),
         );
         let (credentials, secure) = exec_credentials
             .clone()

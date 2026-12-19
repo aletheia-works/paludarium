@@ -656,6 +656,11 @@ impl Credentials {
     ///   give an effective group ID the thread is not in (by its filesystem
     ///   or a supplementary group) or gain capabilities instead takes the real
     ///   IDs as effective and keeps no more capabilities than it had.
+    /// - **`shared_fs`:** another process shares the working directory
+    ///   (`CLONE_FS`), which Linux's `check_unsafe_exec` calls an unsafe
+    ///   share: such an exec keeps no more capabilities than it had either,
+    ///   and takes the real IDs as effective unless the thread has
+    ///   `CAP_SETUID`.
     /// - **Ambient:** file capabilities or such a change of IDs clear the
     ///   ambient set; what stays of it is permitted too.
     /// - **Effective:** every permitted capability with the file's effective
@@ -671,6 +676,7 @@ impl Credentials {
         program: Option<&FileStat>,
         capabilities: Option<&[u8]>,
         no_new_privs: bool,
+        shared_fs: bool,
     ) -> Result<(Self, bool), Errno> {
         let mut new = self.clone();
         // A program whose owner or group the user namespace does not map
@@ -716,9 +722,15 @@ impl Credentials {
         }
         let changed =
             new.euid != self.euid || (new.egid != self.fsgid && !self.groups.contains(&new.egid));
-        if no_new_privs && (changed || new.permitted & !self.permitted != 0) {
-            new.euid = new.uid;
-            new.egid = new.gid;
+        // An exec that `no_new_privs` or a working directory another process
+        // shares makes unsafe gains nothing: the IDs stay the real ones
+        // (unless the caller may set them, and is not under `no_new_privs`),
+        // and the capabilities those it had.
+        if (no_new_privs || shared_fs) && (changed || new.permitted & !self.permitted != 0) {
+            if no_new_privs || !self.may_use(CAP_SETUID) {
+                new.euid = new.uid;
+                new.egid = new.gid;
+            }
             new.permitted &= self.permitted;
         }
         new.suid = new.euid;
@@ -1430,10 +1442,19 @@ mod credentials_tests {
         let user = root.setresuid(2000, 2000, 2000).unwrap();
         assert_eq!((user.inheritable, user.permitted), (0x42, 0));
         assert_eq!(
-            root.after_exec(None, None, false).unwrap().0.inheritable,
+            root.after_exec(None, None, false, false)
+                .unwrap()
+                .0
+                .inheritable,
             0x42
         );
-        assert_eq!(user.after_exec(None, None, false).unwrap().0.permitted, 0);
+        assert_eq!(
+            user.after_exec(None, None, false, false)
+                .unwrap()
+                .0
+                .permitted,
+            0
+        );
     }
     #[test]
     fn scm_credentials_name_the_callers_own_ids_without_capabilities() {
@@ -1567,7 +1588,7 @@ mod credentials_tests {
         };
         let user = root.setresuid(1000, 1000, 1000).unwrap();
         assert_eq!((user.permitted, user.effective), (ALL_CAPABILITIES, 0));
-        let (exec, secure) = user.after_exec(None, None, false).unwrap();
+        let (exec, secure) = user.after_exec(None, None, false, false).unwrap();
         assert_eq!((exec.permitted, exec.securebits, secure), (0, 0, false));
     }
 
@@ -1586,13 +1607,13 @@ mod credentials_tests {
     fn exec_takes_the_effective_ids_as_saved_and_reports_a_secure_exec() {
         let root = Credentials::default();
         let user = root.setresuid(1000, 1001, 1002).unwrap();
-        let (exec, secure) = user.after_exec(None, None, false).unwrap();
+        let (exec, secure) = user.after_exec(None, None, false, false).unwrap();
         assert_eq!(ids(&exec), [1000, 1001, 1001, 1001]);
         assert!(secure);
         let (exec, secure) = root
             .setresuid(1000, 0, 0)
             .unwrap()
-            .after_exec(None, None, false)
+            .after_exec(None, None, false, false)
             .unwrap();
         assert_eq!(
             (exec.permitted, exec.effective, secure),
@@ -1616,12 +1637,12 @@ mod credentials_tests {
             .and_then(|c| c.setresuid(1000, 1000, 1000))
             .unwrap();
         let (exec, secure) = user
-            .after_exec(Some(&program(0o4755, 1001, 0)), None, false)
+            .after_exec(Some(&program(0o4755, 1001, 0)), None, false, false)
             .unwrap();
         assert_eq!(ids(&exec), [1000, 1001, 1001, 1001]);
         assert_eq!((exec.permitted, secure), (0, true));
         let (exec, secure) = user
-            .after_exec(Some(&program(0o2755, 0, 3000)), None, false)
+            .after_exec(Some(&program(0o2755, 0, 3000)), None, false, false)
             .unwrap();
         assert_eq!(
             [exec.gid, exec.egid, exec.sgid, exec.fsgid],
@@ -1630,12 +1651,12 @@ mod credentials_tests {
         assert!(secure);
         // Without the group's execute bit, set-group-ID means locking.
         let (exec, secure) = user
-            .after_exec(Some(&program(0o2745, 0, 3000)), None, false)
+            .after_exec(Some(&program(0o2745, 0, 3000)), None, false, false)
             .unwrap();
         assert_eq!((exec.egid, secure), (2000, false));
         // A set-user-ID root program gives every capability.
         let (exec, secure) = user
-            .after_exec(Some(&program(0o4755, 0, 0)), None, false)
+            .after_exec(Some(&program(0o4755, 0, 0)), None, false, false)
             .unwrap();
         assert_eq!(ids(&exec), [1000, 0, 0, 0]);
         assert_eq!(
@@ -1644,35 +1665,91 @@ mod credentials_tests {
         );
         // The program's own owner gains nothing.
         let (exec, secure) = user
-            .after_exec(Some(&program(0o4755, 1000, 0)), None, false)
+            .after_exec(Some(&program(0o4755, 1000, 0)), None, false, false)
             .unwrap();
         assert_eq!((ids(&exec), secure), ([1000; 4], false));
         // Going back to the real ID changes the effective one: secure.
         let away = Credentials::default().setresuid(1000, 1001, 1001).unwrap();
         let (exec, secure) = away
-            .after_exec(Some(&program(0o4755, 1000, 0)), None, false)
+            .after_exec(Some(&program(0o4755, 1000, 0)), None, false, false)
             .unwrap();
         assert_eq!((ids(&exec), secure), ([1000; 4], true));
+    }
+
+    #[test]
+    fn a_shared_working_directory_keeps_set_id_bits_from_raising_privileges() {
+        let user = Credentials::default()
+            .setresgid(2000, 2000, 2000)
+            .and_then(|c| c.setresuid(1000, 1000, 1000))
+            .unwrap();
+        // Another process shares the caller's working directory: a set-ID
+        // program gives the real IDs as effective, and no capabilities.
+        let (exec, secure) = user
+            .after_exec(Some(&program(0o6755, 1001, 3000)), None, false, true)
+            .unwrap();
+        assert_eq!((ids(&exec), exec.egid, exec.sgid), ([1000; 4], 2000, 2000));
+        // The exec was to change them, so it is secure all the same.
+        assert!(secure);
+        let (exec, _) = user
+            .after_exec(Some(&program(0o4755, 0, 0)), None, false, true)
+            .unwrap();
+        assert_eq!(
+            (ids(&exec), exec.permitted, exec.effective),
+            ([1000; 4], 0, 0)
+        );
+        // File capabilities give no more than the caller had.
+        let none = program(0o755, 0, 0);
+        let (exec, _) = user
+            .after_exec(
+                Some(&none),
+                Some(&file_caps(2, true, 1 << 21, 0, 0)),
+                false,
+                true,
+            )
+            .unwrap();
+        assert_eq!((exec.permitted, exec.effective), (0, 0));
+        // A program that changes nothing runs as without the sharing.
+        let plain = program(0o755, 0, 0);
+        assert_eq!(
+            user.after_exec(Some(&plain), None, false, true).unwrap(),
+            user.after_exec(Some(&plain), None, false, false).unwrap()
+        );
+        // With CAP_SETUID the IDs change, as Linux's `ns_capable` lets them.
+        let root = Credentials::default();
+        let (exec, secure) = root
+            .after_exec(Some(&program(0o4755, 1001, 0)), None, false, true)
+            .unwrap();
+        assert_eq!((ids(&exec), secure), ([0, 1001, 1001, 1001], true));
+        assert_eq!(exec.permitted, ALL_CAPABILITIES);
+        // Without CAP_SETUID a set-user-ID root program changes no ID, and
+        // keeps only the capabilities the caller had permitted.
+        let mut away = root.setresuid(1000, 1001, 1001).unwrap();
+        away.permitted = 1 << 7;
+        away.effective = 0;
+        let (exec, _) = away
+            .after_exec(Some(&program(0o4755, 0, 0)), None, false, true)
+            .unwrap();
+        assert_eq!((ids(&exec), exec.permitted), ([1000; 4], 1 << 7));
     }
 
     #[test]
     fn no_new_privs_ignores_set_id_bits_and_keeps_the_effective_ids() {
         let user = Credentials::default().setresuid(1000, 1000, 1000).unwrap();
         let (exec, secure) = user
-            .after_exec(Some(&program(0o6755, 0, 3000)), None, true)
+            .after_exec(Some(&program(0o6755, 0, 3000)), None, true, false)
             .unwrap();
         assert_eq!((ids(&exec), exec.egid, secure), ([1000; 4], 0, false));
         // Effective IDs other than the real ones stay, and the exec counts
         // as secure.
         let root = Credentials::default();
         let away = root.setresuid(1000, 1001, 1001).unwrap();
-        let (exec, secure) = away.after_exec(None, None, true).unwrap();
+        let (exec, secure) = away.after_exec(None, None, true, false).unwrap();
         assert_eq!((ids(&exec), secure), ([1000, 1001, 1001, 1001], true));
         // Root by its effective ID keeps its capabilities.
         let (exec, secure) = root
             .setresuid(1000, 0, 0)
             .unwrap()
-            .after_exec(None, None, true)
+            .after_exec(None, None, true, false)
             .unwrap();
         assert_eq!(ids(&exec), [1000, 0, 0, 0]);
         assert_eq!(
@@ -1686,7 +1763,7 @@ mod credentials_tests {
             .unwrap()
             .setresuid(1000, 1001, 1001)
             .unwrap();
-        let (exec, secure) = elsewhere.after_exec(None, None, true).unwrap();
+        let (exec, secure) = elsewhere.after_exec(None, None, true, false).unwrap();
         assert_eq!(
             (ids(&exec), exec.egid, exec.fsgid, secure),
             ([1000; 4], 0, 0, true)
@@ -1724,7 +1801,8 @@ mod credentials_tests {
             .and_then(|c| c.setresuid(1000, 1000, 1000))
             .unwrap();
         let none = program(0o755, 0, 0);
-        let exec = |c: &Credentials, value: &[u8]| c.after_exec(Some(&none), Some(value), false);
+        let exec =
+            |c: &Credentials, value: &[u8]| c.after_exec(Some(&none), Some(value), false, false);
         // Permitted ones within the bounding set, inheritable ones within
         // the thread's, effective only with the flag; and the exec is
         // secure, as a user other than root gains them.
@@ -1793,18 +1871,18 @@ mod credentials_tests {
             .capset(ALL_CAPABILITIES, ALL_CAPABILITIES, 0x3)
             .unwrap();
         root.bounding = 0xf0;
-        let (new, secure) = root.after_exec(None, None, false).unwrap();
+        let (new, secure) = root.after_exec(None, None, false, false).unwrap();
         assert_eq!((new.permitted, new.effective, secure), (0xf3, 0xf3, false));
         // File capabilities do not lessen root's.
         let caps = file_caps(2, false, 0x100, 0, 0);
-        let (new, _) = root.after_exec(None, Some(&caps), false).unwrap();
+        let (new, _) = root.after_exec(None, Some(&caps), false, false).unwrap();
         assert_eq!((new.permitted, new.effective), (0xf3, 0xf3));
         // A set-user-ID root program with file capabilities that another
         // user runs gives only those.
         let user = root.setresuid(1000, 1000, 1000).unwrap();
         let caps = file_caps(2, false, 0x30, 0, 0);
         let (new, secure) = user
-            .after_exec(Some(&program(0o4755, 0, 0)), Some(&caps), false)
+            .after_exec(Some(&program(0o4755, 0, 0)), Some(&caps), false, false)
             .unwrap();
         assert_eq!(
             (new.euid, new.permitted, new.effective, secure),
@@ -1812,10 +1890,10 @@ mod credentials_tests {
         );
         // SECBIT_NOROOT: root is no one special.
         root.securebits = SECBIT_NOROOT;
-        let (new, secure) = root.after_exec(None, None, false).unwrap();
+        let (new, secure) = root.after_exec(None, None, false, false).unwrap();
         assert_eq!((new.permitted, new.effective, secure), (0, 0, false));
         let caps = file_caps(2, true, 0x10, 0, 0);
-        let (new, _) = root.after_exec(None, Some(&caps), false).unwrap();
+        let (new, _) = root.after_exec(None, Some(&caps), false, false).unwrap();
         assert_eq!((new.permitted, new.effective), (0x10, 0x10));
     }
 
@@ -1829,22 +1907,22 @@ mod credentials_tests {
         assert_eq!(user.prctl([47, 2, 1, 0, 0, 0]), Some(Ok(0)));
         assert_eq!(user.prctl([47, 2, 2, 0, 0, 0]), Some(Ok(0)));
         assert_eq!(user.ambient, 0x6);
-        let (new, secure) = user.after_exec(None, None, false).unwrap();
+        let (new, secure) = user.after_exec(None, None, false, false).unwrap();
         assert_eq!(
             (new.permitted, new.effective, new.ambient, secure),
             (0x6, 0x6, 0x6, false)
         );
         // File capabilities clear it.
         let caps = file_caps(2, false, 0x1, 0, 0);
-        let (new, _) = user.after_exec(None, Some(&caps), false).unwrap();
+        let (new, _) = user.after_exec(None, Some(&caps), false, false).unwrap();
         assert_eq!((new.permitted, new.effective, new.ambient), (0x1, 0, 0));
         // So does a set-user-ID program, but not one that changes nothing.
         let (new, _) = user
-            .after_exec(Some(&program(0o4755, 1001, 0)), None, false)
+            .after_exec(Some(&program(0o4755, 1001, 0)), None, false, false)
             .unwrap();
         assert_eq!((new.permitted, new.ambient), (0, 0));
         let (new, _) = user
-            .after_exec(Some(&program(0o4755, 1000, 0)), None, false)
+            .after_exec(Some(&program(0o4755, 1000, 0)), None, false, false)
             .unwrap();
         assert_eq!(new.ambient, 0x6);
         // capset keeps it within the new permitted and inheritable sets,
@@ -1939,7 +2017,7 @@ mod credentials_tests {
         assert_eq!(root.prctl([28, 0x31, 0, 0, 0, 0]), Some(Ok(0)));
         assert_eq!(root.prctl([27, 0, 0, 0, 0, 0]), Some(Ok(0x31)));
         // Exec clears SECBIT_KEEP_CAPS even when it is locked.
-        let (new, _) = root.after_exec(None, None, false).unwrap();
+        let (new, _) = root.after_exec(None, None, false, false).unwrap();
         assert_eq!(new.securebits, 0x21);
         // Without CAP_SETPCAP, only the bits user space acts on, and a change.
         let mut user = Credentials::default().setresuid(1000, 1000, 1000).unwrap();

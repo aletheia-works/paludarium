@@ -2050,11 +2050,12 @@ struct Page {
     /// The frame is the file's page-cache page.
     cache: bool,
     /// The frame holds what was read from the file of a segment backed
-    /// without a page cache ([`AddressSpaceData::back_with_file`]; the
-    /// loader gives a program's segments one), and no write changed it
-    /// since: Linux's entry still maps the page-cache page, so the page is
-    /// the file's, not anonymous, until the first write copies it. Such an
-    /// entry is [`Self::cow`] too, so that write comes to the fault path.
+    /// without a page cache ([`AddressSpaceData::back_with_file`], as the
+    /// loader backs the vDSO's and `[vvar]`'s pages; a program's segments
+    /// have a page cache), and no write changed it since: Linux's entry
+    /// still maps the page-cache page, so the page is the file's, not
+    /// anonymous, until the first write copies it. Such an entry is
+    /// [`Self::cow`] too, so that write comes to the fault path.
     pristine: bool,
     /// How many times the file had shrunk ([`PageSource::shrinks`]) when
     /// a private mapping copied the page.

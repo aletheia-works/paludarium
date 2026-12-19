@@ -1441,6 +1441,13 @@ impl Kernel {
     #[must_use]
     pub fn with_terminal_size(mut self, columns: u16, rows: u16) -> Self {
         self.files.terminal_size = Some((columns, rows));
+        for fd in 0..3 {
+            if let Ok(d) = self.files.descriptor(fd)
+                && let Some(stream) = crate::files::standard(&d.file)
+            {
+                stream.make_terminal();
+            }
+        }
         self
     }
 

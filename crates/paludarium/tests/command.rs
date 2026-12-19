@@ -359,3 +359,61 @@ fn the_guest_starts_with_sigpipe_as_the_command_did() {
         assert_eq!(status.code(), Some(wanted), "{trap}");
     }
 }
+
+/// `syscall` with `eax`, `edi`, `esi` and `edx` set.
+#[cfg(unix)]
+fn call(code: &mut Vec<u8>, number: u32, args: [u32; 3]) {
+    for (opcode, value) in [0xb8, 0xbf, 0xbe, 0xba]
+        .into_iter()
+        .zip([number, args[0], args[1], args[2]])
+    {
+        code.push(opcode);
+        code.extend_from_slice(&value.to_le_bytes());
+    }
+    code.extend_from_slice(&[0x0f, 0x05]);
+}
+
+/// Standard input and output redirected to regular files are those files,
+/// as on Linux, where the guest's descriptors are what the shell opened:
+/// `lseek` moves the position their reads and writes use, and `fstat`'s
+/// type is a regular file's (the exit status, `st_mode >> 12`, is 8). On
+/// x86-64 Linux the same program runs natively too, and both agree.
+#[cfg(unix)]
+#[test]
+fn redirected_standard_streams_are_regular_files() {
+    const DATA: u32 = 0x40_2000;
+    let mut code = Vec::new();
+    call(&mut code, 8, [0, 2, 0]); // lseek(0, 2, SEEK_SET)
+    call(&mut code, 0, [0, DATA, 3]); // read(0, DATA, 3)
+    call(&mut code, 1, [1, DATA, 3]); // write(1, DATA, 3)
+    call(&mut code, 8, [1, 0, 0]); // lseek(1, 0, SEEK_SET)
+    call(&mut code, 1, [1, DATA + 1, 1]); // write(1, DATA + 1, 1)
+    call(&mut code, 5, [0, DATA + 16, 0]); // fstat(0, DATA + 16)
+    // mov edi, [DATA + 16 + 24]; shr edi, 12; exit_group
+    code.extend_from_slice(&[0x8b, 0x3c, 0x25]);
+    code.extend_from_slice(&(DATA + 40).to_le_bytes());
+    code.extend_from_slice(&[0xc1, 0xef, 0x0c, 0xb8, 231, 0, 0, 0, 0x0f, 0x05]);
+    let path = write_guest("redirected", &code, &[0; 256]);
+    let dir = path.parent().unwrap().to_path_buf();
+    let run = |mut command: Command, name: &str| {
+        let input = dir.join(format!("{name}-in"));
+        let output = dir.join(format!("{name}-out"));
+        std::fs::write(&input, b"abcdefg").unwrap();
+        let status = command
+            .stdin(std::fs::File::open(&input).unwrap())
+            .stdout(std::fs::File::create(&output).unwrap())
+            .status()
+            .unwrap();
+        (status.code(), std::fs::read(&output).unwrap())
+    };
+    let mut emulated = binary();
+    emulated.arg("--no-jit").arg(&path);
+    let emulated = run(emulated, "emulated");
+    assert_eq!(emulated, (Some(8), b"dde".to_vec()));
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(run(Command::new(&path), "native"), emulated);
+    }
+}

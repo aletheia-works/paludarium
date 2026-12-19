@@ -9948,6 +9948,15 @@ pub(crate) struct StandardFile {
     /// The guest was told `EAGAIN`, and may wait for `SIGIO` from now on. The
     /// watcher looks only now and then, and must not miss what comes next.
     refused: std::sync::atomic::AtomicBool,
+    /// Whether the guest's terminal is given ([`crate::Kernel::with_terminal_size`]),
+    /// which every standard stream then is.
+    terminal: std::sync::atomic::AtomicBool,
+    /// The type of the file behind the stream ([`StandardFile::kind`]),
+    /// looked at once: what is behind a host's descriptor does not change.
+    kind: std::sync::OnceLock<u32>,
+    /// Its `f_pos_lock`, which only a regular file or a directory takes
+    /// ([`FileHandle::position_lock`]).
+    position_lock: Mutex<()>,
 }
 /// `O_DIRECT`.
 pub(crate) const O_DIRECT: u32 = 0o40000;
@@ -10066,6 +10075,53 @@ impl StandardFile {
             registration: Mutex::new(None),
             watching: std::sync::atomic::AtomicBool::new(false),
             refused: std::sync::atomic::AtomicBool::new(false),
+            terminal: std::sync::atomic::AtomicBool::new(false),
+            kind: std::sync::OnceLock::new(),
+            position_lock: Mutex::default(),
+        }
+    }
+    /// The host's stream this is.
+    fn stream(&self) -> paludarium_host::StreamId {
+        match self.channel {
+            0 => paludarium_host::StreamId::Stdin,
+            1 => paludarium_host::StreamId::Stdout,
+            _ => paludarium_host::StreamId::Stderr,
+        }
+    }
+    /// Marks the stream as the guest's terminal, as every standard stream is
+    /// when the guest is given one.
+    pub(crate) fn make_terminal(&self) {
+        self.terminal.store(true, Ordering::SeqCst);
+    }
+    /// Whether the stream is a terminal: the guest's, or the host's own.
+    fn is_terminal(&self) -> bool {
+        self.terminal.load(Ordering::SeqCst)
+            || matches!(self.host.terminal_info(self.stream()), Ok(Some(_)))
+    }
+    /// The type bits (`S_IFMT`) of what is behind the stream, as Linux shows
+    /// the file a redirect opened: what the host finds, else a terminal's
+    /// character device, else a pipe (where the host cannot tell, as
+    /// WebAssembly's streams are).
+    fn kind(&self) -> u32 {
+        *self.kind.get_or_init(|| {
+            if self.terminal.load(Ordering::SeqCst) {
+                return 0o020_000;
+            }
+            match self.host.stream_stat(self.stream()) {
+                Some(stat) => stat.mode & 0o170_000,
+                None if self.is_terminal() => 0o020_000,
+                None => 0o010_000,
+            }
+        })
+    }
+    /// Whether the stream has a position: a regular file or a directory
+    /// behind it, or a device other than a terminal (`/dev/null`'s, which
+    /// Linux's `null_lseek` keeps at 0).
+    fn positioned(&self) -> bool {
+        match self.kind() {
+            0o100_000 | 0o040_000 => true,
+            0o020_000 => !self.is_terminal(),
+            _ => false,
         }
     }
     /// Whether the host's standard input has something for a read: bytes,
@@ -10228,7 +10284,7 @@ impl FileHandle for StandardFile {
     /// `pipe_read`.
     fn read(&self, b: &mut [u8]) -> Result<usize, Errno> {
         if self.channel == 0 {
-            if !b.is_empty() && !self.stdin_ready() {
+            if !b.is_empty() && !self.positioned() && !self.stdin_ready() {
                 self.refused.store(true, Ordering::SeqCst);
                 return Err(Errno::EAGAIN);
             }
@@ -10247,14 +10303,53 @@ impl FileHandle for StandardFile {
             _ => Err(Errno::EBADF),
         }
     }
-    fn seek(&self, _o: i64, _w: u32) -> Result<u64, Errno> {
-        Err(Errno::ESPIPE)
+    /// The host's descriptor's position, which its reads and writes use, as
+    /// the guest's descriptor is the host's file on Linux; a pipe, a socket
+    /// and a terminal have none (`ESPIPE`).
+    fn seek(&self, o: i64, w: u32) -> Result<u64, Errno> {
+        if !self.positioned() {
+            return Err(Errno::ESPIPE);
+        }
+        self.host.stream_seek(self.stream(), o, w)
     }
+    fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<usize, Errno> {
+        if self.channel != 0 || !self.positioned() {
+            return Err(Errno::ENODEV);
+        }
+        self.host.stream_read_at(offset, buf)
+    }
+    fn write_at(&self, offset: u64, buf: &[u8]) -> Result<usize, Errno> {
+        if self.channel == 0 || !self.positioned() {
+            return Err(Errno::ENODEV);
+        }
+        self.host.stream_write_at(self.channel, offset, buf)
+    }
+    fn position_lock(&self) -> Option<&Mutex<()>> {
+        matches!(self.kind(), 0o100_000 | 0o040_000).then_some(&self.position_lock)
+    }
+    /// What the host finds behind the stream, with the stream's own inode
+    /// number, as the file is not in the guest's file systems; a terminal
+    /// the host cannot look at is a character device, and anything else it
+    /// cannot tell is a pipe.
     fn stat(&self) -> Result<FileStat, Errno> {
+        let kind = self.kind();
+        if kind != 0o010_000
+            && let Some(stat) = self.host.stream_stat(self.stream())
+            && stat.mode & 0o170_000 == kind
+        {
+            return Ok(FileStat {
+                inode: self.channel as u64,
+                ..stat
+            });
+        }
         Ok(FileStat {
             inode: self.channel as u64,
             size: 0,
-            mode: 0o010666,
+            mode: if kind == 0o020_000 {
+                0o020_620
+            } else {
+                0o010_666
+            },
             uid: 0,
             gid: 0,
             links: 1,

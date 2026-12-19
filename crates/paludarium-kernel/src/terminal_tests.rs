@@ -159,3 +159,131 @@ fn explicit_size_overrides_host() {
     assert_eq!(b, [40, 0, 120, 0, 7, 0, 9, 0]);
     assert_eq!(f.ret(16, &[1, 0x5401, DATA]), 0);
 }
+fn errno(e: Errno) -> u64 {
+    e.to_syscall_return()
+}
+/// `fstat`'s type and size of standard stream `fd`, as `struct stat` has
+/// them.
+fn kind_and_size(f: &mut Fixture, fd: u64) -> (u32, u64) {
+    assert_eq!(f.ret(5, &[fd, DATA]), 0);
+    let mut b = [0; 144];
+    f.mem.read(GuestAddr(DATA), &mut b).unwrap();
+    let mode = u32::from_le_bytes(b[24..28].try_into().unwrap());
+    (
+        mode & 0o170_000,
+        u64::from_le_bytes(b[48..56].try_into().unwrap()),
+    )
+}
+/// The guest sees what the host has behind each standard stream, as Linux
+/// shows the file a shell's redirect opened: a regular file's type and size,
+/// a terminal as a character device, and a pipe where the host cannot tell
+/// (WebAssembly's streams, or the differential harness's).
+#[test]
+fn standard_streams_show_what_the_host_has_behind_them() {
+    let mut f = fixture();
+    f.host.push_stdin(b"hello");
+    f.host.make_regular(StreamId::Stdin);
+    f.host.set_terminal_info(StreamId::Stderr, Some(tty()));
+    assert_eq!(kind_and_size(&mut f, 0), (0o100_000, 5));
+    assert_eq!(kind_and_size(&mut f, 1), (0o010_000, 0));
+    assert_eq!(kind_and_size(&mut f, 2).0, 0o020_000);
+}
+/// A regular file behind standard input or output has a position, as on
+/// Linux: `lseek` moves it and finds it, `pread64` and `pwrite64` leave it,
+/// and reads and writes go on from it. A pipe and a terminal have none
+/// (`ESPIPE`).
+#[test]
+fn a_regular_file_behind_a_standard_stream_has_a_position() {
+    let espipe = errno(Errno::ESPIPE);
+    let mut f = fixture();
+    f.host.push_stdin(b"hello");
+    f.host.make_regular(StreamId::Stdin);
+    f.host.make_regular(StreamId::Stdout);
+    f.host.set_terminal_info(StreamId::Stderr, Some(tty()));
+    assert_eq!(f.ret(0, &[0, DATA, 2]), 2);
+    assert_eq!(f.ret(8, &[0, 0, 1]), 2);
+    assert_eq!(f.ret(17, &[0, DATA, 3, 1]), 3);
+    let mut got = [0; 3];
+    f.mem.read(GuestAddr(DATA), &mut got).unwrap();
+    assert_eq!(&got, b"ell");
+    assert_eq!(f.ret(8, &[0, 1, 0]), 1);
+    assert_eq!(f.ret(0, &[0, DATA, 16]), 4);
+    f.mem.write(GuestAddr(DATA), b"abcdef").unwrap();
+    assert_eq!(f.ret(1, &[1, DATA, 6]), 6);
+    assert_eq!(f.ret(8, &[1, 2, 0]), 2);
+    assert_eq!(f.ret(1, &[1, DATA, 1]), 1);
+    assert_eq!(f.ret(18, &[1, DATA + 1, 1, 5]), 1);
+    assert_eq!(f.ret(8, &[1, 0, 1]), 3);
+    assert_eq!(f.host.stdout(), b"abadeb");
+    assert_eq!(f.ret(8, &[2, 0, 1]), espipe);
+    assert_eq!(f.ret(17, &[2, DATA, 1, 0]), espipe);
+    let mut f = fixture();
+    assert_eq!(f.ret(8, &[0, 0, 1]), espipe);
+    assert_eq!(f.ret(18, &[1, DATA, 1, 0]), espipe);
+}
+/// Only a regular file behind a standard stream has a position lock, as
+/// Linux gives `FMODE_ATOMIC_POS` to regular files and directories alone.
+#[test]
+fn only_a_regular_file_behind_a_standard_stream_has_a_position_lock() {
+    let f = fixture();
+    f.host.make_regular(StreamId::Stdout);
+    f.host.set_terminal_info(StreamId::Stderr, Some(tty()));
+    let has = |fd| {
+        f.kernel
+            .files
+            .descriptor(fd)
+            .unwrap()
+            .file
+            .position_lock()
+            .is_some()
+    };
+    assert_eq!([has(0), has(1), has(2)], [false, true, false]);
+}
+/// A guest given a terminal (WebAssembly's `tty`) sees every standard stream
+/// as a character device with no position, as a pseudo-terminal's is on
+/// Linux, even where the host has a regular file behind one.
+#[test]
+fn a_given_terminal_is_a_character_device() {
+    let mut f = fixture();
+    f.host.make_regular(StreamId::Stdout);
+    f.kernel = f.kernel.with_terminal_size(120, 40);
+    for fd in 0..3 {
+        assert_eq!(kind_and_size(&mut f, fd), (0o020_000, 0));
+        assert_eq!(f.ret(8, &[fd, 0, 1]), errno(Errno::ESPIPE));
+    }
+    let has = f
+        .kernel
+        .files
+        .descriptor(1)
+        .unwrap()
+        .file
+        .position_lock()
+        .is_some();
+    assert!(!has);
+}
+/// A `write` to standard output that is a regular file waits for the
+/// position lock another holds, as Linux's `fdget_pos`: its pieces go out
+/// at one position, with no `lseek` between them.
+#[test]
+fn a_write_to_a_regular_standard_output_waits_for_the_position_lock() {
+    use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
+    let mut f = fixture();
+    f.host.make_regular(StreamId::Stdout);
+    let file = f.kernel.files.descriptor(1).unwrap().file;
+    let done = Arc::new(AtomicBool::new(false));
+    let (holding, held) = std::sync::mpsc::channel();
+    let holder = {
+        let (file, done) = (Arc::clone(&file), Arc::clone(&done));
+        std::thread::spawn(move || {
+            let _held = file.position_lock().unwrap().lock().unwrap();
+            holding.send(()).unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            done.store(true, SeqCst);
+        })
+    };
+    held.recv().unwrap();
+    f.mem.write(GuestAddr(DATA), b"x").unwrap();
+    assert_eq!(f.ret(1, &[1, DATA, 1]), 1);
+    assert!(done.load(SeqCst), "the write did not wait for the lock");
+    holder.join().unwrap();
+}

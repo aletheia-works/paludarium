@@ -31,6 +31,11 @@ struct Streams {
     /// Whether standard output and standard error are full, as a pipe whose
     /// reader is slow ([`RecordingHost::set_output_full`]).
     output_full: [bool; 2],
+    /// Which streams are regular files ([`RecordingHost::make_regular`]),
+    /// and the positions of standard output's and standard error's, which
+    /// their writes use.
+    regular: [bool; 3],
+    output_pos: [usize; 2],
     network: bool,
     /// Whether a thread's CPU time is the host thread's, not the virtual
     /// monotonic clock ([`RecordingHost::measure_cpu_time`]).
@@ -52,6 +57,39 @@ struct Streams {
     busy: Option<Busy>,
 }
 
+/// Writes `buf` into `out` at `at`, filling a gap with zeros, as a write
+/// past the end of a regular file does.
+fn put_at(out: &mut Vec<u8>, at: usize, buf: &[u8]) {
+    if out.len() < at {
+        out.resize(at, 0);
+    }
+    let end = at + buf.len();
+    if out.len() < end {
+        out.resize(end, 0);
+    }
+    out[at..end].copy_from_slice(buf);
+}
+impl Streams {
+    /// A write to standard output (`channel` 1) or standard error (2): at
+    /// the end of a pipe, or at the position of a regular file, which it
+    /// moves.
+    fn write_output(&mut self, channel: u32, buf: &[u8]) {
+        let index = channel as usize - 1;
+        let regular = self.regular[channel as usize];
+        let at = self.output_pos[index];
+        let out = if channel == 1 {
+            &mut self.stdout
+        } else {
+            &mut self.stderr
+        };
+        if regular {
+            put_at(out, at, buf);
+            self.output_pos[index] = at + buf.len();
+        } else {
+            out.extend_from_slice(buf);
+        }
+    }
+}
 impl Default for Streams {
     fn default() -> Self {
         Self {
@@ -67,6 +105,8 @@ impl Default for Streams {
             stdout: Vec::new(),
             stderr: Vec::new(),
             output_full: [false; 2],
+            regular: [false; 3],
+            output_pos: [0; 2],
             network: false,
             cpu_time: false,
             mounts: false,
@@ -425,6 +465,14 @@ impl RecordingHost {
             *full_now = full;
         }
     }
+    /// Puts a regular file behind `stream`, as a shell's redirect does:
+    /// standard input's bytes, or what was written so far, are its
+    /// contents, and its position is where the stream is now.
+    pub fn make_regular(&self, stream: StreamId) {
+        let mut s = self.lock();
+        s.regular[stream.index()] = true;
+        s.output_pos = [s.stdout.len(), s.stderr.len()];
+    }
     /// Ends standard input, which is then readable at its end.
     pub fn close_stdin(&self) {
         self.lock().stdin_open = false;
@@ -651,12 +699,88 @@ impl Host for RecordingHost {
     }
 
     fn write_stdout(&self, buf: &[u8]) -> Result<usize, Errno> {
-        self.lock().stdout.extend_from_slice(buf);
+        self.lock().write_output(1, buf);
         Ok(buf.len())
     }
 
     fn write_stderr(&self, buf: &[u8]) -> Result<usize, Errno> {
-        self.lock().stderr.extend_from_slice(buf);
+        self.lock().write_output(2, buf);
+        Ok(buf.len())
+    }
+    fn stream_stat(&self, stream: StreamId) -> Option<crate::FileStat> {
+        let s = self.lock();
+        if !s.regular[stream.index()] {
+            return None;
+        }
+        let size = match stream {
+            StreamId::Stdin => s.stdin.len(),
+            StreamId::Stdout => s.stdout.len(),
+            StreamId::Stderr => s.stderr.len(),
+        };
+        Some(crate::FileStat {
+            inode: 0,
+            size: size as u64,
+            mode: 0o100_644,
+            uid: 0,
+            gid: 0,
+            links: 1,
+            mtime_ns: i128::from(s.realtime),
+            rdev: 0,
+            blocks: None,
+            attributes: 0,
+        })
+    }
+    fn stream_seek(&self, stream: StreamId, offset: i64, whence: u32) -> Result<u64, Errno> {
+        let mut s = self.lock();
+        if !s.regular[stream.index()] {
+            return Err(Errno::ESPIPE);
+        }
+        let (position, size) = match stream {
+            StreamId::Stdin => (s.stdin_pos, s.stdin.len()),
+            StreamId::Stdout => (s.output_pos[0], s.stdout.len()),
+            StreamId::Stderr => (s.output_pos[1], s.stderr.len()),
+        };
+        let base = match whence {
+            0 => 0,
+            1 => position as i64,
+            2 => size as i64,
+            _ => return Err(Errno::EINVAL),
+        };
+        let to = base
+            .checked_add(offset)
+            .filter(|to| *to >= 0)
+            .ok_or(Errno::EINVAL)?;
+        let to = usize::try_from(to).map_err(|_| Errno::EINVAL)?;
+        match stream {
+            StreamId::Stdin => s.stdin_pos = to,
+            StreamId::Stdout => s.output_pos[0] = to,
+            StreamId::Stderr => s.output_pos[1] = to,
+        }
+        Ok(to as u64)
+    }
+    fn stream_read_at(&self, offset: u64, buf: &mut [u8]) -> Result<usize, Errno> {
+        let s = self.lock();
+        if !s.regular[0] {
+            return Err(Errno::ESPIPE);
+        }
+        let start = usize::try_from(offset).map_or(s.stdin.len(), |o| o.min(s.stdin.len()));
+        let n = buf.len().min(s.stdin.len() - start);
+        buf[..n].copy_from_slice(&s.stdin[start..start + n]);
+        Ok(n)
+    }
+    fn stream_write_at(&self, channel: u32, offset: u64, buf: &[u8]) -> Result<usize, Errno> {
+        let mut s = self.lock();
+        let index = channel as usize;
+        if !matches!(channel, 1 | 2) || !s.regular[index] {
+            return Err(Errno::ESPIPE);
+        }
+        let at = usize::try_from(offset).map_err(|_| Errno::EINVAL)?;
+        let out = if channel == 1 {
+            &mut s.stdout
+        } else {
+            &mut s.stderr
+        };
+        put_at(out, at, buf);
         Ok(buf.len())
     }
 

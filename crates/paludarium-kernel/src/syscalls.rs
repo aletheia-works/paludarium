@@ -2086,6 +2086,16 @@ fn write_stdio(c: &mut Context<'_>, a: [u64; 6]) -> Outcome {
     {
         return err(Errno::EAGAIN);
     }
+    // A regular file behind the stream keeps its position whole through
+    // the write's pieces, as [`crate::files::dispatch`] does for other files.
+    let shared = c.files.shared_description(fd);
+    let _position = shared
+        .as_deref()
+        .and_then(|file| file.position_lock())
+        .map(|lock| {
+            lock.lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+        });
     let mut done: u64 = 0;
     let mut chunk = vec![0u8; WRITE_CHUNK.min(usize::try_from(count).unwrap_or(WRITE_CHUNK))];
     while done < count {

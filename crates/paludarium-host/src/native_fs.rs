@@ -296,7 +296,7 @@ fn mtime_ns(time: std::time::SystemTime) -> Result<i128, Errno> {
     }
 }
 #[cfg(not(windows))]
-fn stat(m: std::fs::Metadata) -> Result<FileStat, Errno> {
+pub(crate) fn stat(m: std::fs::Metadata) -> Result<FileStat, Errno> {
     let mtime_ns = mtime_ns(m.modified().map_err(|_| Errno::EIO)?)?;
     #[cfg(unix)]
     {

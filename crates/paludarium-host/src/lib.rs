@@ -36,6 +36,8 @@ mod native_fs;
 #[cfg(not(target_arch = "wasm32"))]
 mod native_net;
 pub mod net;
+#[cfg(not(target_arch = "wasm32"))]
+mod stream;
 pub use fs::{DirectoryEntry, FileHandle, FileStat, FsStats, HostFs, Xattrs};
 #[cfg(not(target_arch = "wasm32"))]
 pub use native_fs::NativeFs;
@@ -314,6 +316,30 @@ pub trait Host: Send + Sync {
     fn terminal_info(&self, _stream: StreamId) -> Result<Option<TerminalInfo>, Errno> {
         Ok(None)
     }
+    /// What is behind one standard stream, as `fstat` of the host's
+    /// descriptor finds it now: its type and permission bits in Linux's
+    /// encoding, its size, owner and time. `None` where the host cannot
+    /// tell; the guest then sees a pipe, or a terminal where
+    /// [`Self::terminal_info`] has one.
+    fn stream_stat(&self, _stream: StreamId) -> Option<FileStat> {
+        None
+    }
+    /// `lseek` of the host's descriptor of a standard stream, which moves
+    /// the position its reads and writes use; `ESPIPE` where it has none.
+    fn stream_seek(&self, _stream: StreamId, _offset: i64, _whence: u32) -> Result<u64, Errno> {
+        Err(Errno::ESPIPE)
+    }
+    /// `pread` of the host's standard input at `offset`, leaving its
+    /// position; `ESPIPE` where it has none.
+    fn stream_read_at(&self, _offset: u64, _buf: &mut [u8]) -> Result<usize, Errno> {
+        Err(Errno::ESPIPE)
+    }
+    /// `pwrite` of the host's standard output (`channel` 1) or standard
+    /// error (2) at `offset`, leaving its position (an `O_APPEND` one
+    /// appends, as on Linux); `ESPIPE` where it has none.
+    fn stream_write_at(&self, _channel: u32, _offset: u64, _buf: &[u8]) -> Result<usize, Errno> {
+        Err(Errno::ESPIPE)
+    }
 
     fn mount_fs(&self, _root: &Path) -> Result<std::sync::Arc<dyn HostFs>, Errno> {
         Err(Errno::ENOSYS)
@@ -575,6 +601,18 @@ impl NativeHost {
 impl Host for NativeHost {
     fn terminal_info(&self, stream: StreamId) -> Result<Option<TerminalInfo>, Errno> {
         native_terminal_info(stream)
+    }
+    fn stream_stat(&self, stream: StreamId) -> Option<FileStat> {
+        stream::stat(stream)
+    }
+    fn stream_seek(&self, stream: StreamId, offset: i64, whence: u32) -> Result<u64, Errno> {
+        stream::seek(stream, offset, whence)
+    }
+    fn stream_read_at(&self, offset: u64, buf: &mut [u8]) -> Result<usize, Errno> {
+        stream::read_at(offset, buf)
+    }
+    fn stream_write_at(&self, channel: u32, offset: u64, buf: &[u8]) -> Result<usize, Errno> {
+        stream::write_at(channel, offset, buf)
     }
 
     fn mount_fs(&self, root: &Path) -> Result<std::sync::Arc<dyn HostFs>, Errno> {

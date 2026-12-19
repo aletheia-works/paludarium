@@ -215,9 +215,22 @@ kernel.
   `vmsplice` cannot copy whole stays in the pipe, and one a write cannot
   copy ends it with those before. Only the bytes there need their part of a
   read's buffer.
-  The host's standard streams, which stand for pipes, can be either end of
-  a `splice` (an offset for one is `ESPIPE`), but not of `tee` or
-  `vmsplice`, which take only the guest's own pipes.
+  The host's standard streams, which stand for pipes here, can be either
+  end of a `splice` (an offset for one is `ESPIPE`), but not of `tee` or
+  `vmsplice`, which take only the guest's own pipes
+  ([limitations](./limitations)).
+
+- The host's standard streams are what is behind the host's descriptors, as
+  Linux shows the file a shell's redirect opened. `fstat` gives a regular
+  file's, a directory's, a socket's or a device's type, permission bits,
+  size, owner and modification time, with the stream's own inode number, and
+  a terminal is a character device. A regular file, a directory or a device
+  other than a terminal has a position: `lseek` moves the host descriptor's,
+  which reads and writes go on from, and `pread64` and `pwrite64` leave it.
+  A regular file's or a directory's `read`, `write` and `lseek` hold its
+  position lock (`f_pos_lock`) while another descriptor shares it. Where the
+  host cannot tell, as WebAssembly's streams are, a stream is a pipe; when
+  the guest is given a terminal (`tty`), every stream is a character device.
 
 - `getdents64` goes on from what it has returned, so unlinking those entries
   skips nothing. `lseek` to a `d_off` leads to the same entry while the

@@ -98,11 +98,9 @@ run = "cargo build --locked -p paludarium && cargo test --locked -p paludarium-h
 
 [tasks.deny]
 description = "cargo-deny: advisories, licenses, bans and sources"
-run = [
-  "cargo deny --locked check",
-  "cargo deny --locked --manifest-path fuzz/Cargo.toml check",
-  "cargo deny --locked --manifest-path tests/guests/events/rust/Cargo.toml check",
-]
+# The workspace, the fuzz crate and the Rust events guest, against one fetch
+# of the advisory database (scripts/deny.sh).
+run = "bash scripts/deny.sh"
 
 [tasks.ci]
 description = "The local checks a pull request needs: lint, build, unit tests and cargo-deny"

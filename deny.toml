@@ -1,7 +1,6 @@
 # cargo-deny configuration.
-# Run: cargo deny --locked check
-# and: cargo deny --locked --manifest-path fuzz/Cargo.toml check
-# and: cargo deny --locked --manifest-path tests/guests/events/rust/Cargo.toml check
+# Run: mise run deny (scripts/deny.sh), which checks the workspace, the fuzz
+# crate and the Rust events guest against one fetch of the advisory database.
 
 [graph]
 all-features = true

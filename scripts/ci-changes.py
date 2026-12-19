@@ -131,7 +131,7 @@ RULES = (
     ),
     ({"production_wasm"}, ("scripts/wasm-native-guests.py",)),
     ({"rust", "dependencies", "fuzz"}, ("fuzz/",)),
-    ({"dependencies"}, ("deny.toml",)),
+    ({"dependencies"}, ("deny.toml", "scripts/deny.sh", "scripts/deny.test.sh")),
     ({"rust"}, ("clippy.toml",)),
     # rerun-unacquired.yml's decision, which the release evidence shares
     # (tests/release/test_evidence.py loads it).
@@ -519,6 +519,8 @@ def self_test():
         "scripts/printf-order.py": NONE,
         "scripts/printf-order-allow.txt": NONE,
         "deny.toml": {"dependencies"},
+        "scripts/deny.sh": {"dependencies"},
+        "scripts/deny.test.sh": {"dependencies"},
         "clippy.toml": {"rust"},
         "mise-tasks/linux-dev.sh": NONE,
         "ci/latest-kernel/known-differences.txt": NONE,

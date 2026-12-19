@@ -411,6 +411,11 @@ every test passing.
   (`tests/guests/events/rust`), so their lockfiles meet the same policy. Its
   only exception lets the fuzz crate's `libfuzzer-sys` carry LLVM's former
   NCSA license as well.
+  `scripts/deny.sh`, which CI and `mise run deny` run, fetches the RustSec
+  database once (trying up to three times) and checks all three offline
+  against it, after fetching each one's crates.io index entries (also tried
+  up to three times), so that a yanked version is still found. A failed
+  fetch only stops the run; it never lets a check pass.
   `mise run lint:all` runs the same clippy runs locally (`rust:check`), the
   stable one through `scripts/stable-cargo.sh`; the CI workflows that run
   `lint:all` leave the stable one to `stable-clippy`.

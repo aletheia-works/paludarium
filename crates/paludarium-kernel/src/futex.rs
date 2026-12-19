@@ -52,6 +52,12 @@ pub(crate) struct Waiter {
     /// What a `FUTEX_WAIT_REQUEUE_PI` waiter is to wait for once
     /// `FUTEX_CMP_REQUEUE_PI` moves it: none for the other waits.
     requeue: Option<RequeueTo>,
+    /// Its place in the queue, kept from when it was queued: a waiter goes
+    /// behind those of the same or a lower number, as Linux's
+    /// `__futex_queue` sorts a bucket's list by the waiting task's
+    /// `normal_prio`, real-time and deadline ones apart and every other
+    /// at `MAX_RT_PRIO` ([`queue_prio`]).
+    prio: i32,
 }
 /// The priority-inheritance futex a `FUTEX_WAIT_REQUEUE_PI` waiter names,
 /// by its key, and the task that waits, with its priority as
@@ -202,9 +208,9 @@ fn checked_key(
     }
     Ok(key(mem, addr, private))
 }
-/// Wakes waiters of `key` in the order they came, those whose bits meet
-/// `mask`, until `count` are woken: one at least, as Linux counts a wake
-/// before it compares. A waiter for a priority-inheritance lock met
+/// Wakes waiters of `key` in their queue's order ([`enqueue`]), those
+/// whose bits meet `mask`, until `count` are woken: one at least, as Linux
+/// counts a wake before it compares. A waiter for a priority-inheritance lock met
 /// before then is `EINVAL`, and those woken before it stay woken.
 fn wake_queue(
     queues: &mut BTreeMap<Key, Vec<Arc<Waiter>>>,
@@ -343,6 +349,7 @@ impl Futexes {
         private: bool,
         value: u32,
         mask: u32,
+        prio: i32,
     ) -> Result<Arc<Waiter>, Errno> {
         if mask == 0 {
             return Err(Errno::EINVAL);
@@ -354,7 +361,7 @@ impl Futexes {
             value,
             mask,
         };
-        let mut waiters = self.register_all(mem, &[word])?;
+        let mut waiters = self.register_all(mem, &[word], prio)?;
         Ok(waiters.remove(0))
     }
     /// Queues a waiter on each of `words`, which then share one token, as
@@ -362,13 +369,15 @@ impl Futexes {
     /// ([`checked_key`]), then each word is compared in turn, `EFAULT` when
     /// it cannot be read and `EAGAIN` when it differs, which takes the
     /// waiters queued before it away again. They go in under one hold of the
-    /// queues, so no wake comes between them.
+    /// queues, so no wake comes between them, each in the place a task of
+    /// priority `prio` ([`PiCaller::prio`]) takes ([`enqueue`]).
     pub fn register_all(
         &self,
         mem: &AddressSpace,
         words: &[Word],
+        prio: i32,
     ) -> Result<Vec<Arc<Waiter>>, Errno> {
-        self.register_words(mem, words, None)
+        self.register_words(mem, words, prio, None)
     }
     /// Queues a `FUTEX_WAIT_REQUEUE_PI` waiter, task `task` of priority
     /// `prio` ([`PiCaller::prio`]), on the word at `addr` while it holds
@@ -394,13 +403,14 @@ impl Futexes {
             mask: u32::MAX,
         };
         let requeue = RequeueTo { key, task, prio };
-        let mut waiters = self.register_words(mem, &[word], Some(requeue))?;
+        let mut waiters = self.register_words(mem, &[word], prio, Some(requeue))?;
         Ok(waiters.remove(0))
     }
     fn register_words(
         &self,
         mem: &AddressSpace,
         words: &[Word],
+        prio: i32,
         mut requeue: Option<RequeueTo>,
     ) -> Result<Vec<Arc<Waiter>>, Errno> {
         let (keys, mut queues) = 'retry: loop {
@@ -433,8 +443,9 @@ impl Futexes {
                     key: Mutex::new(key),
                     pi: OnceLock::new(),
                     requeue: requeue.take(),
+                    prio: queue_prio(prio),
                 });
-                queues.entry(key).or_default().push(waiter.clone());
+                enqueue(queues.entry(key).or_default(), waiter.clone());
                 waiter
             })
             .collect();
@@ -531,11 +542,12 @@ impl Futexes {
     /// `requeue` more to the queue of the word `to`, giving how many it took,
     /// as Linux's `futex_requeue` without PI: `EINVAL` for a negative count,
     /// then each word's [`checked_key`], then, with `compare`, `from`'s value
-    /// (`EFAULT`, and `EAGAIN` when it differs). Waiters are taken in the
-    /// order they came, whatever their bits, and a moved one keeps its own
-    /// and comes after those already waiting at `to`, as `requeue_futex`
-    /// puts it at the end of the list. Onto its own word a waiter stays where
-    /// it is, as Linux leaves one within its bucket, and is counted once.
+    /// (`EFAULT`, and `EAGAIN` when it differs). Waiters are taken in their
+    /// queue's order, whatever their bits, and a moved one keeps its bits
+    /// and its priority, behind the waiters at `to` of the same or a higher
+    /// one, as `requeue_futex` adds it to the other bucket's sorted list
+    /// ([`enqueue`]). Onto its own word a waiter stays where it is, as Linux
+    /// leaves one within its bucket, and is counted once.
     /// A waiter for a priority-inheritance lock met before the counts are
     /// reached is `EINVAL`, and what was done before it stays done.
     pub fn requeue(
@@ -599,7 +611,10 @@ impl Futexes {
             queues.insert(first, kept);
         }
         if !moved.is_empty() {
-            queues.entry(second).or_default().extend(moved);
+            let queue = queues.entry(second).or_default();
+            for waiter in moved {
+                enqueue(queue, waiter);
+            }
         }
         if mixed {
             return Err(Errno::EINVAL);
@@ -664,6 +679,19 @@ static ARRIVALS: AtomicU64 = AtomicU64::new(0);
 const MAX_RT_PRIO: i32 = 100;
 const DEFAULT_PRIO: i32 = 120;
 
+/// The place a task with priority `prio` ([`PiCaller::prio`]) takes in a
+/// futex queue: its own number when real-time or deadline, else
+/// `MAX_RT_PRIO` for every task, which then wait in the order they came.
+fn queue_prio(prio: i32) -> i32 {
+    prio.min(MAX_RT_PRIO)
+}
+/// Puts `waiter` in `queue` behind every waiter whose place
+/// ([`Waiter::prio`]) is not after its own, so that wakes take the waiter
+/// of the highest priority first and, of one priority, the first to come.
+fn enqueue(queue: &mut Vec<Arc<Waiter>>, waiter: Arc<Waiter>) {
+    let at = queue.partition_point(|queued| queued.prio <= waiter.prio);
+    queue.insert(at, waiter);
+}
 /// The priority a task with priority `prio` waits for a lock with, as
 /// Linux's `__waiter_prio`: its own when real-time or deadline, else the
 /// same for every other task, so that those wait in the order they came.
@@ -1108,8 +1136,9 @@ impl Futexes {
                     orphaned: std::sync::atomic::AtomicBool::new(false),
                 }),
                 requeue: None,
+                prio: queue_prio(caller.prio),
             });
-            queues.entry(key).or_default().push(Arc::clone(&waiter));
+            enqueue(queues.entry(key).or_default(), Arc::clone(&waiter));
             self.reorder(&mut queues);
             return Ok(PiLocked::Wait(waiter));
         }
@@ -1240,7 +1269,7 @@ impl Futexes {
                     orphaned: std::sync::atomic::AtomicBool::new(false),
                 });
                 *waiter.key.lock().unwrap_or_else(PoisonError::into_inner) = second;
-                queues.entry(second).or_default().push(waiter);
+                enqueue(queues.entry(second).or_default(), waiter);
                 count += 1;
             }
             if !kept.is_empty() {

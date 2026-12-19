@@ -13,6 +13,7 @@
 //! comes, and `SIOCMCTPALLOCTAG` keeps one until `SIOCMCTPDROPTAG`.
 use crate::events::{CLOEXEC, IN, NONBLOCK, OUT, ReadinessHub};
 use crate::inet::Network;
+use crate::inet::Target;
 use crate::skb::{SHARED_INFO, truesize};
 use crate::sockets::Timeout;
 use crate::syscalls::Context;
@@ -756,10 +757,11 @@ impl MctpSocket {
     /// Receives one message into `buf`, as `mctp_recvmsg`: `EAGAIN` while
     /// there is none; `peek` leaves it. The bytes copied, the message's
     /// length, and its name.
-    fn receive(&self, buf: &mut [u8], peek: bool) -> Result<(usize, usize, Vec<u8>), Errno> {
+    fn receive(&self, buf: &mut Target<'_>, peek: bool) -> Result<(usize, usize, Vec<u8>), Errno> {
         let mut s = self.lock();
         let first = s.queue.front().ok_or(Errno::EAGAIN)?;
         let length = first.bytes.len() - 1;
+        let buf = buf.sized(length)?;
         let n = buf.len().min(length);
         buf[..n].copy_from_slice(&first.bytes[1..=n]);
         let mut name = vec![AF_MCTP as u8, 0, 0, 0];
@@ -790,7 +792,8 @@ impl FileHandle for MctpSocket {
         Some(self)
     }
     fn read(&self, buf: &mut [u8]) -> Result<usize, Errno> {
-        self.receive(buf, false).map(|(n, ..)| n)
+        self.receive(&mut Target::Slice(buf), false)
+            .map(|(n, ..)| n)
     }
     /// A send without an address, which has nowhere to go.
     fn write(&self, _: &[u8]) -> Result<usize, Errno> {
@@ -912,9 +915,8 @@ pub(crate) fn dispatch(
         45 => {
             let len = crate::sockets::user_buffer(a[1], a[2])?;
             let mut bytes = Vec::new();
-            bytes.try_reserve(len).map_err(|_| Errno::ENOMEM)?;
-            bytes.resize(len, 0);
-            let (n, length, name) = receive(c, file, socket, &mut bytes, a[3])?;
+            let (n, length, name) =
+                receive(c, file, socket, &mut Target::Grow(&mut bytes, len), a[3])?;
             // The message is taken: a copy that faults loses it.
             if c.copy_out(a[1], &bytes[..n]) < n {
                 return Err(Errno::EFAULT);
@@ -933,9 +935,8 @@ pub(crate) fn dispatch(
             let header = crate::sockets::received_header(c, a[1])?;
             let total = header.iov.iter().map(|(_, len)| len).sum::<usize>();
             let mut bytes = Vec::new();
-            bytes.try_reserve(total).map_err(|_| Errno::ENOMEM)?;
-            bytes.resize(total, 0);
-            let (n, length, name) = receive(c, file, socket, &mut bytes, a[2])?;
+            let (n, length, name) =
+                receive(c, file, socket, &mut Target::Grow(&mut bytes, total), a[2])?;
             if header.memory().scatter_in_part(c, &bytes[..n]) < n {
                 return Err(Errno::EFAULT);
             }
@@ -967,7 +968,7 @@ fn receive(
     c: &mut Context<'_>,
     file: &Arc<dyn FileHandle>,
     socket: &MctpSocket,
-    buf: &mut [u8],
+    buf: &mut Target<'_>,
     flags: u64,
 ) -> Result<(usize, usize, Vec<u8>), Errno> {
     if flags & 0xffff_ffff & !(MSG_DONTWAIT | MSG_TRUNC | MSG_PEEK) != 0 {
@@ -994,10 +995,8 @@ pub(crate) fn read_in_part(
     let socket = of(file).ok_or(Errno::EBADF)?;
     let total = segments.iter().map(|&(_, len)| len).sum::<usize>();
     let mut bytes = Vec::new();
-    bytes.try_reserve(total).map_err(|_| Errno::ENOMEM)?;
-    bytes.resize(total, 0);
     let flags = if nowait { MSG_DONTWAIT } else { 0 };
-    let (n, _, _) = receive(c, file, socket, &mut bytes, flags)?;
+    let (n, _, _) = receive(c, file, socket, &mut Target::Grow(&mut bytes, total), flags)?;
     if crate::sockets::scatter_in_part(c, segments, &bytes[..n]) < n {
         return Err(Errno::EFAULT);
     }

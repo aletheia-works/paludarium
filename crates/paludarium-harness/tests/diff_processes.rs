@@ -1138,6 +1138,8 @@ mod linux {
         // know (ENOSYS).
         processes_futex_robust_unlock => ("futex-robust-unlock", "process", latest),
         processes_futex_shared => ("futex-shared", "process"),
+        // Its waiters take real-time policies, which a user without RLIMIT_RTPRIO may not.
+        processes_futex_wait_priority => ("futex-wait-priority", "process", root),
         processes_futex_wake_op => ("futex-wake-op", "process"),
         processes_generated_binds => ("generated-binds", "process"),
         processes_generated_changes => ("generated-changes", "process"),

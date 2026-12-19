@@ -3314,6 +3314,134 @@ fn inode_flags_read_back_and_refuse_what_linux_refuses() {
     assert_eq!(getflags(&mut f, fd2), 0x40);
 }
 
+/// `F_GET_RW_HINT` and `F_SET_RW_HINT`, as Linux master's `fs/fcntl.c`
+/// gives them: the hint is the inode's, so another description of the file
+/// sees it; only `RWH_WRITE_LIFE_NOT_SET` to `_EXTREME` (0 to 5) are taken;
+/// setting it needs the file's owner or `CAP_FOWNER`, checked before the
+/// address is read; an immutable file takes none, even from its owner (new
+/// in master: 7.0 lets the owner set it); and the per-description
+/// `F_GET_FILE_RW_HINT` and `F_SET_FILE_RW_HINT` are gone (`EINVAL`).
+#[test]
+fn write_hints_belong_to_the_inode() {
+    let mut f = fixture();
+    let (file, other, pipe, word) = (DATA + 0x100, DATA + 0x140, DATA + 0x180, DATA + 0x800);
+    let (eperm, einval, efault, ebadf) = (
+        errno(Errno::EPERM),
+        errno(Errno::EINVAL),
+        errno(Errno::EFAULT),
+        errno(Errno::EBADF),
+    );
+    f.mem.write(GuestAddr(file), b"/hint-file\0").unwrap();
+    f.mem.write(GuestAddr(other), b"/hint-other\0").unwrap();
+    let get = |f: &mut Fixture, fd: u64| {
+        f.mem.write_u64(GuestAddr(word), u64::MAX).unwrap();
+        assert_eq!(f.ret(72, &[fd, 1035, word]), 0);
+        f.mem.read_u64(GuestAddr(word)).unwrap()
+    };
+    let set = |f: &mut Fixture, fd: u64, hint: u64| {
+        f.mem.write_u64(GuestAddr(word), hint).unwrap();
+        f.ret(72, &[fd, 1036, word])
+    };
+    let fd = f.ret(2, &[file, 0o102, 0o644]);
+    // A new file's is not set.
+    assert_eq!(get(&mut f, fd), 0);
+    // RWH_WRITE_LIFE_SHORT, seen through another description.
+    assert_eq!(set(&mut f, fd, 2), 0);
+    let reader = f.ret(2, &[file, 0, 0]);
+    assert_eq!(get(&mut f, reader), 2);
+    // A description open to read sets it too.
+    assert_eq!(set(&mut f, reader, 5), 0);
+    assert_eq!(get(&mut f, fd), 5);
+    assert_eq!(set(&mut f, fd, 6), einval);
+    assert_eq!(set(&mut f, fd, u64::MAX), einval);
+    assert_eq!(get(&mut f, fd), 5);
+    // The per-description commands are gone.
+    assert_eq!(f.ret(72, &[fd, 1037, word]), einval);
+    assert_eq!(f.ret(72, &[fd, 1038, word]), einval);
+    // A bad address.
+    assert_eq!(f.ret(72, &[fd, 1035, 0]), efault);
+    assert_eq!(f.ret(72, &[fd, 1036, 0]), efault);
+    // An O_PATH descriptor has no such commands.
+    let path = f.ret(2, &[file, 0o10_000_000, 0]);
+    assert_eq!(f.ret(72, &[path, 1035, word]), ebadf);
+    assert_eq!(f.ret(72, &[path, 1036, word]), ebadf);
+    // A pipe's two ends share one inode.
+    assert_eq!(f.ret(22, &[pipe]), 0);
+    let mut ends = [0u8; 8];
+    f.mem.read(GuestAddr(pipe), &mut ends).unwrap();
+    let read = u64::from(u32::from_le_bytes(ends[..4].try_into().unwrap()));
+    let write = u64::from(u32::from_le_bytes(ends[4..].try_into().unwrap()));
+    assert_eq!(set(&mut f, write, 3), 0);
+    assert_eq!(get(&mut f, read), 3);
+    // Immutable: no hint, even from the owner, and before the address.
+    f.mem
+        .write(GuestAddr(word), &0x10u32.to_le_bytes())
+        .unwrap();
+    assert_eq!(f.ret(16, &[fd, 0x4008_6602, word]), 0);
+    assert_eq!(set(&mut f, fd, 1), eperm);
+    assert_eq!(f.ret(72, &[fd, 1036, 0]), eperm);
+    assert_eq!(get(&mut f, fd), 5);
+    f.mem.write(GuestAddr(word), &0u32.to_le_bytes()).unwrap();
+    assert_eq!(f.ret(16, &[fd, 0x4008_6602, word]), 0);
+    assert_eq!(set(&mut f, fd, 1), 0);
+    // Not the owner: EPERM, before the address; reading it needs nothing.
+    let theirs = f.ret(2, &[other, 0o102, 0o644]);
+    assert_eq!(f.ret(nr::SETUID, &[1000]), 0);
+    assert_eq!(set(&mut f, theirs, 1), eperm);
+    assert_eq!(f.ret(72, &[theirs, 1036, 0]), eperm);
+    assert_eq!(get(&mut f, theirs), 0);
+    assert_eq!(get(&mut f, fd), 1);
+}
+
+#[test]
+fn a_write_hint_ends_with_its_inode() {
+    let mut f = fixture();
+    let (none, tmpfs, dir, file, word) =
+        (DATA, DATA + 0x10, DATA + 0x20, DATA + 0x40, DATA + 0x800);
+    f.mem.write(GuestAddr(none), b"none\0").unwrap();
+    f.mem.write(GuestAddr(tmpfs), b"tmpfs\0").unwrap();
+    f.mem.write(GuestAddr(dir), b"/hint-mount\0").unwrap();
+    f.mem.write(GuestAddr(file), b"/hint-mount/f\0").unwrap();
+    let get = |f: &mut Fixture, fd: u64| {
+        f.mem.write_u64(GuestAddr(word), u64::MAX).unwrap();
+        assert_eq!(f.ret(72, &[fd, 1035, word]), 0);
+        f.mem.read_u64(GuestAddr(word)).unwrap()
+    };
+    assert_eq!(f.ret(83, &[dir, 0o755]), 0);
+    assert_eq!(f.ret(165, &[none, dir, tmpfs, 0, 0]), 0);
+    let fd = f.ret(2, &[file, 0o102, 0o644]);
+    f.mem.write_u64(GuestAddr(word), 3).unwrap();
+    assert_eq!(f.ret(72, &[fd, 1036, word]), 0);
+    assert_eq!(f.ret(3, &[fd]), 0);
+    // A file made again where one was removed is a new inode, though the
+    // file system may give it the removed one's number.
+    assert_eq!(f.ret(87, &[file]), 0);
+    let fd = f.ret(2, &[file, 0o102, 0o644]);
+    assert_eq!(get(&mut f, fd), 0);
+    f.mem.write_u64(GuestAddr(word), 3).unwrap();
+    assert_eq!(f.ret(72, &[fd, 1036, word]), 0);
+    // Removed while open, the inode stays, and its hint with it.
+    assert_eq!(f.ret(87, &[file]), 0);
+    assert_eq!(get(&mut f, fd), 3);
+    assert_eq!(f.ret(3, &[fd]), 0);
+    let fd = f.ret(2, &[file, 0o102, 0o644]);
+    f.mem.write_u64(GuestAddr(word), 3).unwrap();
+    assert_eq!(f.ret(72, &[fd, 1036, word]), 0);
+    assert_eq!(f.ret(3, &[fd]), 0);
+    let root = f.ret(2, &[dir, 0o200000, 0]);
+    f.mem.write_u64(GuestAddr(word), 4).unwrap();
+    assert_eq!(f.ret(72, &[root, 1036, word]), 0);
+    assert_eq!(f.ret(3, &[root]), 0);
+    // A tmpfs mounted again takes the freed device and numbers its files
+    // from the start: the same numbers, other inodes.
+    assert_eq!(f.ret(166, &[dir, 0]), 0);
+    assert_eq!(f.ret(165, &[none, dir, tmpfs, 0, 0]), 0);
+    let fd = f.ret(2, &[file, 0o102, 0o644]);
+    assert_eq!(get(&mut f, fd), 0);
+    let root = f.ret(2, &[dir, 0o200000, 0]);
+    assert_eq!(get(&mut f, root), 0);
+}
+
 #[test]
 fn cachestat_counts_a_files_allocated_pages_in_a_range() {
     let mut f = fixture();
@@ -27673,6 +27801,106 @@ fn a_unix_stream_send_stops_before_the_part_with_the_unreadable_page() {
     }
 }
 
+/// A TCP send copies a piece at a time, each whole or not at all, and
+/// returns the pieces before the one that faults: a piece ends at the size
+/// goal, after the unsent bytes it goes on with, or at the end of a 32 KiB
+/// page fragment, as Linux's `tcp_sendmsg_locked`.
+#[test]
+fn a_tcp_send_cut_by_a_fault_takes_the_whole_pieces_before_it() {
+    use crate::inet::sent_before_fault;
+    for (readable, sent) in [
+        (12288, 0),
+        (40960, 32741),
+        (98304, 98223),
+        (139264, 130964),
+        (299008, 294669),
+    ] {
+        assert_eq!(
+            sent_before_fault(32741, 0, readable, readable + 8192),
+            sent,
+            "{readable}"
+        );
+    }
+    assert_eq!(sent_before_fault(32768, 0, 40960, 49152), 32768);
+    // On in an unsent buffer of 1000 bytes.
+    assert_eq!(sent_before_fault(32768, 1000, 40960, 49152), 31768);
+    // With a goal of 500 the page ends a piece at 32768: 65 pieces, then
+    // 268 bytes to the page's end, and the buffer's other 232 on a new page.
+    assert_eq!(sent_before_fault(500, 0, 32767, 40000), 32500);
+    assert_eq!(sent_before_fault(500, 0, 32900, 40000), 32768);
+    assert_eq!(sent_before_fault(500, 0, 33000, 40000), 33000);
+}
+
+/// A TCP send whose buffer has an unreadable page sends the whole pieces
+/// of the size goal before it (32741 bytes for a new connection's client,
+/// half the window its peer first offers), and `EFAULT` when the first
+/// piece has it: by `send`, `sendmsg` over two iovecs, `write` and
+/// `writev`. As counted on Linux 7.0.14 (arm64).
+#[test]
+fn a_tcp_send_stops_before_the_piece_with_the_unreadable_page() {
+    const EFAULT: u64 = (-14i64) as u64;
+    const EAGAIN: u64 = (-11i64) as u64;
+    const MSG_DONTWAIT: u64 = 0x40;
+    const MSG_WAITALL: u64 = 0x100;
+    for (hole, sent) in [
+        (12288, EFAULT),
+        (40960, 32741),
+        (98304, 98223),
+        (139264, 130964),
+        (299008, 294669),
+    ] {
+        let len = hole + 8192;
+        for how in ["send", "sendmsg", "write", "writev"] {
+            let mut f = fixture();
+            let (b, s) = transmit_stamps::connected(&mut f, 0);
+            let big = DATA + 0x100;
+            f.mem
+                .write(GuestAddr(big), &(4i32 << 20).to_le_bytes())
+                .unwrap();
+            assert_eq!(f.ret(54, &[b, 1, 7, big, 4]), 0);
+            assert_eq!(f.ret(54, &[s, 1, 8, big, 4]), 0);
+            assert_eq!(f.ret(72, &[b, 4, 0o4000]), 0);
+            let base = f.ret(9, &[0, 0x10_0000, 3, 0x22, u64::MAX, 0]);
+            assert_eq!(f.ret(10, &[base + hole, 0x1000, 0]), 0);
+            let iov = DATA + 0x200;
+            let header = DATA + 0x300;
+            // Two iovecs, the first ending within the first piece.
+            for (i, (at, n)) in [(base, 20000), (base + 20000, len - 20000)]
+                .into_iter()
+                .enumerate()
+            {
+                let at_iov = iov + 16 * i as u64;
+                f.mem.write(GuestAddr(at_iov), &at.to_le_bytes()).unwrap();
+                f.mem
+                    .write(GuestAddr(at_iov + 8), &n.to_le_bytes())
+                    .unwrap();
+            }
+            let got = match how {
+                "send" => f.ret(44, &[b, base, len, MSG_DONTWAIT, 0, 0]),
+                "sendmsg" => {
+                    let mut msg = [0u8; 56];
+                    msg[16..24].copy_from_slice(&iov.to_le_bytes());
+                    msg[24..32].copy_from_slice(&2u64.to_le_bytes());
+                    f.mem.write(GuestAddr(header), &msg).unwrap();
+                    f.ret(46, &[b, header, MSG_DONTWAIT])
+                }
+                "write" => f.ret(1, &[b, base, len]),
+                _ => f.ret(20, &[b, iov, 2]),
+            };
+            assert_eq!(got, sent, "{how} {hole}");
+            // The peer gets what was sent, and no more: more than its
+            // receive room waits in the sender's queue till it reads.
+            let into = f.ret(9, &[0, 0x10_0000, 3, 0x22, u64::MAX, 0]);
+            if sent != EFAULT {
+                let all = f.ret(45, &[s, into, sent, MSG_WAITALL, 0, 0]);
+                assert_eq!(all, sent, "peer {how} {hole}");
+            }
+            let more = f.ret(45, &[s, into, 1, MSG_DONTWAIT, 0, 0]);
+            assert_eq!(more, EAGAIN, "peer {how} {hole}");
+        }
+    }
+}
+
 #[test]
 fn a_read_fails_only_where_its_data_reaches_the_page_that_is_gone() {
     use std::sync::atomic::Ordering::SeqCst;
@@ -27787,6 +28015,155 @@ fn a_read_fails_only_where_its_data_reaches_the_page_that_is_gone() {
         assert_eq!(faults(&mut f, read, &[random, end - 8, len]), (8, 1));
         assert_eq!(faults(&mut f, read, &[random, end, len]), (efault, 1));
     }
+}
+
+/// A receive takes memory for what is queued, not for the caller's buffer:
+/// a UDP datagram's length, at most the buffer's, as Linux copies from the
+/// datagram. What it returns is as before: `MSG_TRUNC` gives the datagram's
+/// length and `recvmsg` marks it, `MSG_PEEK` leaves it, and `read` gives it.
+#[test]
+fn a_udp_receive_takes_memory_for_its_datagram_not_its_buffer() {
+    const DONTWAIT: u64 = 0x40;
+    const TRUNC: u64 = 0x20;
+    const PEEK: u64 = 0x2;
+    let mut f = fixture();
+    f.kernel = Kernel::new(f.host.clone()).with_network(crate::NetworkPolicy::new());
+    let (to, len, msg, iov) = (DATA + 0x100, DATA + 0x200, DATA + 0x300, DATA + 0x400);
+    let a = f.ret(41, &[2, 2, 0]);
+    let mut name = [0; 16];
+    name[0] = 2;
+    name[4..8].copy_from_slice(&[127, 0, 0, 1]);
+    f.mem.write(GuestAddr(to), &name).unwrap();
+    assert_eq!(f.ret(49, &[a, to, 16]), 0);
+    f.mem.write(GuestAddr(len), &16u32.to_le_bytes()).unwrap();
+    assert_eq!(f.ret(51, &[a, to, len]), 0);
+    let b = f.ret(41, &[2, 2, 0]);
+    let buf = f.ret(9, &[0, 1 << 20, 3, 0x22, u64::MAX, 0]);
+    let sent: Vec<u8> = (0..100u8).collect();
+    let send = |f: &mut Fixture| {
+        f.mem.write(GuestAddr(DATA + 0x800), &sent).unwrap();
+        assert_eq!(f.ret(44, &[b, DATA + 0x800, 100, 0, to, 16]), 100);
+    };
+    let got = |f: &Fixture, n: usize| {
+        let mut got = vec![0; n];
+        f.mem.read(GuestAddr(buf), &mut got).unwrap();
+        got
+    };
+    send(&mut f);
+    crate::inet::GROWN.set(0);
+    assert_eq!(f.ret(45, &[a, buf, 1 << 20, DONTWAIT, 0, 0]), 100);
+    assert_eq!(crate::inet::GROWN.get(), 100);
+    assert_eq!(got(&f, 100), sent);
+    // MSG_TRUNC gives the datagram's length, the bytes copied cut.
+    send(&mut f);
+    assert_eq!(f.ret(45, &[a, buf, 10, DONTWAIT | TRUNC, 0, 0]), 100);
+    assert_eq!(crate::inet::GROWN.get(), 10);
+    // MSG_PEEK leaves it.
+    send(&mut f);
+    assert_eq!(f.ret(45, &[a, buf, 1 << 20, DONTWAIT | PEEK, 0, 0]), 100);
+    assert_eq!(f.ret(45, &[a, buf, 1 << 20, DONTWAIT, 0, 0]), 100);
+    // recvmsg into a short buffer marks it MSG_TRUNC.
+    send(&mut f);
+    f.mem.write(GuestAddr(iov), &buf.to_le_bytes()).unwrap();
+    f.mem
+        .write(GuestAddr(iov + 8), &10u64.to_le_bytes())
+        .unwrap();
+    let mut header = [0u8; 56];
+    header[16..24].copy_from_slice(&iov.to_le_bytes());
+    header[24..32].copy_from_slice(&1u64.to_le_bytes());
+    f.mem.write(GuestAddr(msg), &header).unwrap();
+    assert_eq!(f.ret(47, &[a, msg, DONTWAIT]), 10);
+    let mut flags = [0; 4];
+    f.mem.read(GuestAddr(msg + 48), &mut flags).unwrap();
+    assert_eq!(u32::from_le_bytes(flags) & TRUNC as u32, TRUNC as u32);
+    assert_eq!(got(&f, 10), sent[..10]);
+    // A read takes it whole.
+    send(&mut f);
+    assert_eq!(f.ret(0, &[a, buf, 1 << 20]), 100);
+    assert_eq!(got(&f, 100), sent);
+}
+
+/// A TCP receive takes memory for what is queued, at most the caller's
+/// buffer, and returns as before: `MSG_PEEK` leaves the bytes, `MSG_TRUNC`
+/// drops as many as asked, and `MSG_WAITALL` gives what came when no more
+/// can (`MSG_DONTWAIT`).
+#[test]
+fn a_tcp_receive_takes_memory_for_what_is_queued_not_its_buffer() {
+    const DONTWAIT: u64 = 0x40;
+    const TRUNC: u64 = 0x20;
+    const PEEK: u64 = 0x2;
+    const WAITALL: u64 = 0x100;
+    let mut f = fixture();
+    let (b, s) = transmit_stamps::connected(&mut f, 0);
+    let buf = f.ret(9, &[0, 1 << 20, 3, 0x22, u64::MAX, 0]);
+    let src = DATA + 0x800;
+    let send = |f: &mut Fixture, bytes: &[u8]| {
+        f.mem.write(GuestAddr(src), bytes).unwrap();
+        assert_eq!(f.ret(1, &[b, src, bytes.len() as u64]), bytes.len() as u64);
+    };
+    let got = |f: &Fixture, n: usize| {
+        let mut got = vec![0; n];
+        f.mem.read(GuestAddr(buf), &mut got).unwrap();
+        got
+    };
+    send(&mut f, b"hello world");
+    crate::inet::GROWN.set(0);
+    assert_eq!(f.ret(45, &[s, buf, 1 << 20, DONTWAIT, 0, 0]), 11);
+    assert_eq!(crate::inet::GROWN.get(), 11);
+    assert_eq!(got(&f, 11), b"hello world");
+    // MSG_PEEK leaves the bytes.
+    send(&mut f, b"abc");
+    assert_eq!(f.ret(45, &[s, buf, 100, DONTWAIT | PEEK, 0, 0]), 3);
+    assert_eq!(f.ret(45, &[s, buf, 100, DONTWAIT, 0, 0]), 3);
+    assert_eq!(got(&f, 3), b"abc");
+    // MSG_TRUNC drops as many as asked.
+    send(&mut f, b"abcdef");
+    assert_eq!(f.ret(45, &[s, buf, 4, DONTWAIT | TRUNC, 0, 0]), 4);
+    assert_eq!(f.ret(45, &[s, buf, 100, DONTWAIT, 0, 0]), 2);
+    assert_eq!(got(&f, 2), b"ef");
+    // MSG_WAITALL with no more to come gives what came.
+    send(&mut f, b"12345");
+    assert_eq!(f.ret(45, &[s, buf, 100, DONTWAIT | WAITALL, 0, 0]), 5);
+    assert_eq!(got(&f, 5), b"12345");
+    // Nothing queued: EAGAIN, as before.
+    assert_eq!(
+        f.ret(45, &[s, buf, 100, DONTWAIT, 0, 0]),
+        errno(Errno::EAGAIN)
+    );
+}
+
+/// A netlink receive takes memory for the next message, at most the
+/// caller's buffer.
+#[test]
+fn a_netlink_receive_takes_memory_for_its_message_not_its_buffer() {
+    let mut f = fixture();
+    f.kernel = Kernel::new(f.host.clone()).with_network(crate::NetworkPolicy::new());
+    let n = f.ret(41, &[16, 3, 0]);
+    assert!((n as i64) >= 0, "{n}");
+    // NLMSG_NOOP with NLM_F_REQUEST | NLM_F_ACK: its answer is an ack.
+    let mut request = [0u8; 16];
+    request[0..4].copy_from_slice(&16u32.to_le_bytes());
+    request[4..6].copy_from_slice(&1u16.to_le_bytes());
+    request[6..8].copy_from_slice(&5u16.to_le_bytes());
+    f.mem.write(GuestAddr(DATA + 0x100), &request).unwrap();
+    assert_eq!(f.ret(44, &[n, DATA + 0x100, 16, 0, 0, 0]), 16);
+    let buf = f.ret(9, &[0, 1 << 20, 3, 0x22, u64::MAX, 0]);
+    crate::inet::GROWN.set(0);
+    let got = f.ret(45, &[n, buf, 1 << 20, 0x40, 0, 0]);
+    assert!(got > 0 && got < 4096, "{got}");
+    assert_eq!(crate::inet::GROWN.get() as u64, got);
+}
+
+/// A further turn of a `MSG_WAITALL` receive puts its bytes after all the
+/// turns before counted, also when `MSG_TRUNC` counted more than it copied.
+#[test]
+fn a_waitall_receive_puts_a_further_turn_after_the_count() {
+    let mut buf = vec![1, 1, 1];
+    crate::inet::join_rest(&mut buf, 5, &[9, 9]);
+    assert_eq!(buf, [1, 1, 1, 0, 0, 9, 9]);
+    let mut buf = vec![1, 1, 1, 1];
+    crate::inet::join_rest(&mut buf, 2, &[9]);
+    assert_eq!(buf, [1, 1, 9]);
 }
 
 mod transmit_stamps {

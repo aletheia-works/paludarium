@@ -596,8 +596,13 @@ kernel.
   `KTIME_MAX`. A requeue wakes `val` waiters and moves up to `val2` more (the
   timeout argument, as Linux reads it) to `uaddr2`'s queue, giving how many
   it took. Negative counts give `EINVAL`, and `CMP_REQUEUE` gives `EAGAIN`
-  when the first word is not `val3`, after both words' checks. It takes the
-  waiters in the order they came, whatever their bitsets. Onto its own word,
+  when the first word is not `val3`, after both words' checks. Waiters wake
+  and move in the order of the priority they had when they began to wait,
+  as Linux's `__futex_queue` sorts them: real-time and deadline ones first,
+  the highest first, then every other task alike, nice and policy aside,
+  and of one priority in the order they came, whatever their bitsets. A
+  moved waiter goes behind the waiters of its priority at the other word.
+  Onto its own word,
   a requeue leaves them where they are and counts each once, as Linux does
   within one hash bucket. `WAKE_OP` changes `uaddr2` atomically by the
   operation `val3` encodes (set, add, or, and-not or xor, its argument
@@ -863,6 +868,18 @@ kernel.
   `/proc/sys/fs/leases-enable` (1 at first) and `/proc/sys/fs/lease-break-time`
   (45 at first) are root's files of mode 0644, which take any `int`
   (`proc_dointvec`).
+
+- Write lifetime hints (`fcntl`'s `F_GET_RW_HINT` and `F_SET_RW_HINT`), as
+  Linux master's `fs/fcntl.c` keeps them: one per inode, so every
+  description of a file and both ends of a pipe share it, and a new file's
+  is `RWH_WRITE_LIFE_NOT_SET` (0). `F_SET_RW_HINT` takes 0 to
+  `RWH_WRITE_LIFE_EXTREME` (5) through any description, and refuses, in
+  this order, an immutable file (`EPERM`, new in master), a caller that
+  neither owns the file nor has `CAP_FOWNER` (`EPERM`), an address it
+  cannot read (`EFAULT`) and a greater hint (`EINVAL`). `F_GET_RW_HINT`
+  copies the hint out as a `u64`. An `O_PATH` descriptor has neither
+  (`EBADF`), and `F_GET_FILE_RW_HINT` and `F_SET_FILE_RW_HINT`, gone from
+  Linux, are `EINVAL`. No write is done differently for a hint.
 
 - `/proc/sys/fs/nr_open` and `/proc/sys/fs/pipe-max-size` (both 1048576 at
   first) are the machine's, root's files of mode 0644 that take an
@@ -9961,6 +9978,10 @@ one only with an `--allow-net`.
   ICMP answer reaches a socket connected there: its next send or receive
   is `ECONNREFUSED`, once, as `SO_ERROR` and `POLLERR` show. A datagram to
   port 53 that no guest socket takes goes to the DNS stub, as before.
+- **Receives take memory for what they take**: a `recv`, `recvfrom` or
+  `recvmsg` of an inet, netlink or MCTP socket takes memory for the
+  datagram or message, or the stream bytes queued, at most the buffer's
+  length, as Linux copies from what is queued, not for the buffer.
 - **UDP `shutdown`** marks the socket, connected or not (one that is not is
   `ENOTCONN` all the same, as Linux's `inet_shutdown` gives it). Shut for
   reading, a receive that would wait ends at once with 0, while datagrams

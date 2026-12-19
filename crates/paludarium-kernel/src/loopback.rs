@@ -553,6 +553,10 @@ impl Link {
     fn micros(&self) -> u64 {
         micros(&self.host)
     }
+    /// `side`'s size goal and unsent bytes ([`Flows::send_room`]).
+    pub(crate) fn send_room(&self, side: usize) -> (u32, u64) {
+        self.flows().send_room(side)
+    }
     /// What `side`'s writes go with from now on.
     pub(crate) fn sending(&self, side: usize, push: Push) {
         self.flows().sending(side, push);

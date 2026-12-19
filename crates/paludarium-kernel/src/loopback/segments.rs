@@ -1193,6 +1193,19 @@ impl Flows {
     pub(crate) fn dead(&self, side: usize) -> bool {
         self.dead[side]
     }
+    /// The size goal of `side`'s sends (`tcp_send_mss`) and how many bytes
+    /// of its last buffer are not sent yet and open to more
+    /// (`tcp_write_queue_tail`), which a send goes on in first: none after
+    /// a write that ended a record.
+    pub(crate) fn send_room(&self, side: usize) -> (u32, u64) {
+        let s = &self.sides[side];
+        let tail = if s.recorded || s.fin {
+            0
+        } else {
+            (s.written - s.next) % u64::from(s.mss)
+        };
+        (s.mss, tail)
+    }
     /// `side` sent `len` bytes; a write that fills its buffer is all pushed
     /// (`tcp_sendmsg_locked`, before `sk_stream_wait_memory`).
     pub(crate) fn write(&mut self, side: usize, len: u64, full: bool, now: u64) {

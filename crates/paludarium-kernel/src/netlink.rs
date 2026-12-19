@@ -43,6 +43,7 @@
 //! and routes as Linux tells them.
 use crate::events::{CLOEXEC, IN, NONBLOCK, OUT, ReadinessHub};
 use crate::inet::Network;
+use crate::inet::Target as ReadTarget;
 use crate::interface::MctpRoute;
 use crate::netdev::{LOOPBACK_INDEX, LOOPBACK_OIF};
 use crate::sockets::Timeout;
@@ -1850,7 +1851,7 @@ impl NetlinkSocket {
     /// Receives one datagram into `buf`, as `netlink_recvmsg`: a pending
     /// error first, `EAGAIN` while there is none; `peek` leaves it. A
     /// dump's `NLMSG_DONE` is queued after it. What it got.
-    fn receive(&self, buf: &mut [u8], peek: bool) -> Result<Got, Errno> {
+    fn receive(&self, buf: &mut ReadTarget<'_>, peek: bool) -> Result<Got, Errno> {
         expire(&self.network, self.clock());
         let mut s = self.lock();
         let got = self.next_datagram(&mut s, buf, peek);
@@ -1863,13 +1864,21 @@ impl NetlinkSocket {
         got
     }
     /// [`Self::receive`] but for its wake.
-    fn next_datagram(&self, s: &mut State, buf: &mut [u8], peek: bool) -> Result<Got, Errno> {
+    fn next_datagram(
+        &self,
+        s: &mut State,
+        target: &mut ReadTarget<'_>,
+        peek: bool,
+    ) -> Result<Got, Errno> {
         if let Some(error) = s.error.take() {
             return Err(error);
         }
         let Some(first) = s.queue.front() else {
             return Err(Errno::EAGAIN);
         };
+        // The caller's length, which `max_recvmsg_len` keeps.
+        let asked = target.len();
+        let buf = target.sized(first.bytes.len())?;
         let n = buf.len().min(first.bytes.len());
         buf[..n].copy_from_slice(&first.bytes[..n]);
         let got = Got {
@@ -1888,7 +1897,7 @@ impl NetlinkSocket {
             // (`netlink_rcv_wake`).
             self.hub.changed();
         }
-        s.longest_read = s.longest_read.max(buf.len()).min(MOST_DUMP_PART);
+        s.longest_read = s.longest_read.max(asked).min(MOST_DUMP_PART);
         if s.queued <= usize::try_from(s.receive_buffer / 2).unwrap_or(0) {
             if !s.rest.is_empty() {
                 let part = dump_part(s);
@@ -1953,7 +1962,8 @@ impl FileHandle for NetlinkSocket {
         Some(self)
     }
     fn read(&self, buf: &mut [u8]) -> Result<usize, Errno> {
-        self.receive(buf, false).map(|got| got.copied)
+        self.receive(&mut ReadTarget::Slice(buf), false)
+            .map(|got| got.copied)
     }
     /// A send to the peer without a calling thread, as the opener: the
     /// system calls that write go through [`crate::netlink::write`], as
@@ -7229,14 +7239,20 @@ pub(crate) fn dispatch(
         }
         45 => {
             let len = crate::sockets::user_buffer(a[1], a[2])?;
-            let mut bytes = vec![0; len];
+            let mut bytes = Vec::new();
             let Got {
                 copied: n,
                 length,
                 from,
                 group,
                 ..
-            } = receive(c, file, socket, &mut bytes, a[3])?;
+            } = receive(
+                c,
+                file,
+                socket,
+                &mut ReadTarget::Grow(&mut bytes, len),
+                a[3],
+            )?;
             // The message is taken: a copy that faults loses it.
             if c.copy_out(a[1], &bytes[..n]) < n {
                 return Err(Errno::EFAULT);
@@ -7254,8 +7270,6 @@ pub(crate) fn dispatch(
             let header = crate::sockets::received_header(c, a[1])?;
             let total = header.iov.iter().map(|(_, len)| len).sum::<usize>();
             let mut bytes = Vec::new();
-            bytes.try_reserve(total).map_err(|_| Errno::ENOMEM)?;
-            bytes.resize(total, 0);
             let Got {
                 copied: n,
                 length,
@@ -7263,7 +7277,13 @@ pub(crate) fn dispatch(
                 group,
                 nsid,
                 credentials,
-            } = receive(c, file, socket, &mut bytes, a[2])?;
+            } = receive(
+                c,
+                file,
+                socket,
+                &mut ReadTarget::Grow(&mut bytes, total),
+                a[2],
+            )?;
             let faulted = header.memory().scatter_in_part(c, &bytes[..n]) < n;
             if header.has_name && !faulted {
                 let name = encode_address(from, group_mask(group));
@@ -7445,7 +7465,7 @@ fn receive(
     c: &mut Context<'_>,
     file: &Arc<dyn FileHandle>,
     socket: &NetlinkSocket,
-    buf: &mut [u8],
+    buf: &mut ReadTarget<'_>,
     flags: u64,
 ) -> Result<Got, Errno> {
     if flags & MSG_OOB != 0 {
@@ -7472,10 +7492,15 @@ pub(crate) fn read_in_part(
     let socket = of(file).ok_or(Errno::EBADF)?;
     let total = segments.iter().map(|&(_, len)| len).sum::<usize>();
     let mut bytes = Vec::new();
-    bytes.try_reserve(total).map_err(|_| Errno::ENOMEM)?;
-    bytes.resize(total, 0);
     let flags = if nowait { MSG_DONTWAIT } else { 0 };
-    let n = receive(c, file, socket, &mut bytes, flags)?.copied;
+    let n = receive(
+        c,
+        file,
+        socket,
+        &mut ReadTarget::Grow(&mut bytes, total),
+        flags,
+    )?
+    .copied;
     if crate::sockets::scatter_in_part(c, segments, &bytes[..n]) < n {
         return Err(Errno::EFAULT);
     }

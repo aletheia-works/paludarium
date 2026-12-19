@@ -35288,6 +35288,96 @@ static int futex_requeue_case(void) {
     printf("futex_requeue moved=%ld woke=%ld result=%ld\n", r, woke, rq_results[3]);
     return 0;
 }
+/* futex-wait-priority: a futex's waiters are woken by priority, the
+   real-time ones first, the highest first, and of one priority the first
+   to come, as Linux's __futex_queue sorts them by normal_prio with every
+   task that is not real-time at MAX_RT_PRIO. A requeue keeps a moved
+   waiter's priority among those at the other word: each there has a
+   priority of its own, as Linux leaves a waiter in place when both words'
+   buckets are one, which would put it before one of its priority that
+   came later. Real-time policies need root. */
+static _Alignas(8) volatile uint32_t wp_words[2];
+static volatile int wp_order[8], wp_count;
+static long wp_result;
+struct wp_waiter {
+    int id, word, policy, priority, nice;
+};
+static void *wp_wait(void *arg) {
+    struct wp_waiter *w = arg;
+    struct sched_param param = {.sched_priority = w->priority};
+    if (w->policy != SCHED_OTHER)
+        syscall(SYS_sched_setscheduler, 0, w->policy, &param);
+    else if (w->nice)
+        setpriority(PRIO_PROCESS, 0, w->nice);
+    struct timespec limit = {RQ_LIMIT, 0};
+    long r = f2_errno(syscall(SYS_futex, &wp_words[w->word], 128, 0, &limit, NULL, 0));
+    if (r) __atomic_store_n(&wp_result, r, __ATOMIC_SEQ_CST);
+    wp_order[__atomic_fetch_add(&wp_count, 1, __ATOMIC_SEQ_CST)] = w->id;
+    return NULL;
+}
+/* Starts the `n` waiters of `w` in turn, each once the one before it
+   waits, then, after moving those at the first word to the second when
+   `requeue`, wakes them one at a time and prints the order they came out
+   in. */
+static int wp_run(const char *label, struct wp_waiter *w, int n, int requeue) {
+    pthread_t t[8];
+    long error = 0;
+    for (int attempt = 0; attempt < RQ_ATTEMPTS; attempt++) {
+        wp_words[0] = wp_words[1] = 0;
+        wp_count = 0;
+        wp_result = 0;
+        long waiting[2] = {0, 0};
+        error = 0;
+        for (int i = 0; i < n; i++) {
+            volatile uint32_t *word = &wp_words[w[i].word];
+            pthread_create(&t[i], NULL, wp_wait, &w[i]);
+            waiting[w[i].word]++;
+            rq_begin();
+            long r;
+            while ((r = rq_old(4 | 128, word, 0, INT_MAX, word, 0)) != waiting[w[i].word]) {
+                if (r < 0 || rq_late()) return 80;
+                sched_yield();
+            }
+        }
+        wp_words[0] = wp_words[1] = 1;
+        volatile uint32_t *from = &wp_words[0];
+        if (requeue) {
+            long moved = rq_old(4 | 128, &wp_words[0], 0, INT_MAX, &wp_words[1], 1);
+            if (moved != waiting[0]) error = 100 + moved;
+            from = &wp_words[1];
+        }
+        for (int i = 0; i < n; i++) {
+            long woke = f2_errno(syscall(SYS_futex, from, 1 | 128, 1, NULL, NULL, 0));
+            if (woke != 1 && !error) error = 200 + woke;
+            rq_begin();
+            while (__atomic_load_n(&wp_count, __ATOMIC_SEQ_CST) <= i && !rq_late()) sched_yield();
+        }
+        for (int i = 0; i < n; i++) pthread_join(t[i], NULL);
+        /* A waiter that woke on its own found 1 and gave -EAGAIN: again. */
+        if (wp_result != -EAGAIN) break;
+    }
+    printf("%s:", label);
+    for (int i = 0; i < wp_count; i++) printf(" %d", wp_order[i]);
+    printf(" error=%ld result=%ld\n", error, wp_result);
+    return 0;
+}
+static int futex_wait_priority_case(void) {
+    /* Nice values, SCHED_BATCH and SCHED_IDLE wait alike, in the order
+       they came. */
+    struct wp_waiter mixed[] = {
+        {0, 0, SCHED_OTHER, 0, 0}, {1, 0, SCHED_FIFO, 10, 0}, {2, 0, SCHED_OTHER, 0, 5},
+        {3, 0, SCHED_RR, 30, 0},   {4, 0, SCHED_FIFO, 10, 0}, {5, 0, SCHED_BATCH, 0, 0},
+        {6, 0, SCHED_IDLE, 0, 0},  {7, 0, SCHED_FIFO, 30, 0},
+    };
+    int r = wp_run("wake", mixed, 8, 0);
+    if (r) return r;
+    /* 0 to 2 at the first word move to the second, where 3 and 4 wait. */
+    struct wp_waiter apart[] = {
+        {0, 0, SCHED_FIFO, 10, 0}, {1, 0, SCHED_FIFO, 30, 0}, {2, 0, SCHED_OTHER, 0, 0},
+        {3, 1, SCHED_FIFO, 20, 0}, {4, 1, SCHED_FIFO, 5, 0},
+    };
+    return wp_run("requeue", apart, 5, 1);
+}
 /* FUTEX_WAKE_OP, as Linux's futex_wake_op and x86's futex atomic op. */
 static _Alignas(8) volatile uint32_t wo_words[2];
 static long wo_results[5];
@@ -57148,6 +57238,7 @@ int main(int argc, char **argv) {
     if (!strcmp(mode, "old-forms")) return old_forms_case();
     if (!strcmp(mode, "futex2")) return futex2_case();
     if (!strcmp(mode, "futex-requeue")) return futex_requeue_case();
+    if (!strcmp(mode, "futex-wait-priority")) return futex_wait_priority_case();
     if (!strcmp(mode, "futex-wake-op")) return futex_wake_op_case();
     if (!strcmp(mode, "kcmp")) return kcmp_case();
     if (!strcmp(mode, "mseal")) return mseal_case();

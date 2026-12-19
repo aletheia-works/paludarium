@@ -87,6 +87,9 @@ cases!(fileattr=>77);
 cases!(cachestat=>78);
 // Only in memory, as files_xattrs.
 cases!(xattr_privileges=>79);
+cases!(rw_hints=>80,host_rw_hints=>80);
+// Only in memory, as xattr_privileges.
+cases!(rw_hints_not_owner=>81);
 cases!(path_descriptor_io=>66,host_path_descriptor_io=>66);
 cases!(wide_arguments=>60,host_wide_arguments=>60);
 // Only on the emulator's own host: the mounted run's recorded clock moves only

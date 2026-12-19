@@ -476,8 +476,12 @@ fn an_ending_thread_passes_on_a_wake_its_pending_futex_may_have_had() {
         let value = owner.map_or(0, |n| ct.tid + n) | bits;
         set_word(&m, a + 8, value);
         let futexes = child.group.futexes.clone();
-        let first = futexes.register(&m, a + 8, false, value, u32::MAX).unwrap();
-        let second = futexes.register(&m, a + 8, false, value, u32::MAX).unwrap();
+        let first = futexes
+            .register(&m, a + 8, false, value, u32::MAX, 120)
+            .unwrap();
+        let second = futexes
+            .register(&m, a + 8, false, value, u32::MAX, 120)
+            .unwrap();
         let head = robust_list(&m, &[], a);
         child.group.set_robust_list(ct.tid, head);
         child.finish_thread(&mut ct, &m);
@@ -557,28 +561,28 @@ fn exit_group_stops_all() {
 #[test]
 fn futex_mismatch() {
     assert!(matches!(
-        futex::Futexes::default().register(&memory(), DATA, false, 1, 1),
+        futex::Futexes::default().register(&memory(), DATA, false, 1, 1, 120),
         Err(Errno::EAGAIN)
     ));
 }
 #[test]
 fn futex_fault() {
     assert!(matches!(
-        futex::Futexes::default().register(&memory(), 0, false, 0, 1),
+        futex::Futexes::default().register(&memory(), 0, false, 0, 1, 120),
         Err(Errno::EFAULT)
     ));
 }
 #[test]
 fn futex_alignment() {
     assert!(matches!(
-        futex::Futexes::default().register(&memory(), DATA + 1, false, 0, 1),
+        futex::Futexes::default().register(&memory(), DATA + 1, false, 0, 1, 120),
         Err(Errno::EINVAL)
     ));
 }
 #[test]
 fn futex_empty_mask() {
     assert!(matches!(
-        futex::Futexes::default().register(&memory(), DATA, false, 0, 0),
+        futex::Futexes::default().register(&memory(), DATA, false, 0, 0, 120),
         Err(Errno::EINVAL)
     ));
 }
@@ -586,8 +590,8 @@ fn futex_empty_mask() {
 fn futex_bitset_selects_waiter() {
     let m = memory();
     let f = futex::Futexes::default();
-    let a = f.register(&m, DATA, true, 0, 1).unwrap();
-    let b = f.register(&m, DATA, true, 0, 2).unwrap();
+    let a = f.register(&m, DATA, true, 0, 1, 120).unwrap();
+    let b = f.register(&m, DATA, true, 0, 2, 120).unwrap();
     assert_eq!(f.wake(&m, DATA, true, 1, 2), Ok(1));
     assert_eq!(a.state.load(Ordering::SeqCst), 0);
     assert_eq!(b.state.load(Ordering::SeqCst), 1);
@@ -597,7 +601,7 @@ fn futex_bitset_selects_waiter() {
 fn futex_private_shared_keys() {
     let m = memory();
     let f = futex::Futexes::default();
-    let a = f.register(&m, DATA, true, 0, 1).unwrap();
+    let a = f.register(&m, DATA, true, 0, 1, 120).unwrap();
     assert_eq!(f.wake(&m, DATA, false, 1, 1), Ok(0));
     assert_eq!(a.state.load(Ordering::SeqCst), 0);
     assert_eq!(f.wake(&m, DATA, true, 1, 1), Ok(1));
@@ -627,7 +631,7 @@ fn futex_shared_memory_keys_reach_other_spaces() {
     });
     let f = futex::Futexes::default();
     let a = f
-        .register(&spaces[0], 0x600008, false, 0, u32::MAX)
+        .register(&spaces[0], 0x600008, false, 0, u32::MAX, 120)
         .unwrap();
     // A private wake names the waker's own space, as Linux's does.
     assert_eq!(f.wake(&spaces[1], 0x700008, true, 1, u32::MAX), Ok(0));
@@ -635,7 +639,9 @@ fn futex_shared_memory_keys_reach_other_spaces() {
     assert_eq!(f.wake(&spaces[1], 0x700008, false, 1, u32::MAX), Ok(1));
     assert_eq!(a.state.load(Ordering::SeqCst), 1);
     // Private memory keeps its words apart per space.
-    let b = f.register(&memory(), DATA, false, 0, u32::MAX).unwrap();
+    let b = f
+        .register(&memory(), DATA, false, 0, u32::MAX, 120)
+        .unwrap();
     assert_eq!(f.wake(&memory(), DATA, false, 1, u32::MAX), Ok(0));
     assert_eq!(f.finish(&b, 2), 2);
 }
@@ -643,7 +649,7 @@ fn futex_shared_memory_keys_reach_other_spaces() {
 fn futex_wake_before_host_wait_retained() {
     let m = memory();
     let f = futex::Futexes::default();
-    let a = f.register(&m, DATA, true, 0, 1).unwrap();
+    let a = f.register(&m, DATA, true, 0, 1, 120).unwrap();
     f.wake(&m, DATA, true, 1, 1).unwrap();
     assert_eq!(a.token.value(), 1);
     assert_eq!(f.finish(&a, 2), 1);
@@ -652,7 +658,7 @@ fn futex_wake_before_host_wait_retained() {
 fn futex_timeout_wins_once() {
     let m = memory();
     let f = futex::Futexes::default();
-    let a = f.register(&m, DATA, true, 0, 1).unwrap();
+    let a = f.register(&m, DATA, true, 0, 1, 120).unwrap();
     assert_eq!(f.finish(&a, 2), 2);
     assert_eq!(f.wake(&m, DATA, true, 1, 1), Ok(0));
     assert_eq!(f.finish(&a, 3), 2);
@@ -1207,7 +1213,7 @@ fn futex_wake_counts_before_it_compares() {
     let m = memory();
     let f = futex::Futexes::default();
     let waiters: Vec<_> = (0..3)
-        .map(|_| f.register(&m, DATA, true, 0, u32::MAX).unwrap())
+        .map(|_| f.register(&m, DATA, true, 0, u32::MAX, 120).unwrap())
         .collect();
     // Linux's `++ret >= nr_wake`: 0 and -1 wake one each.
     assert_eq!(f.wake(&m, DATA, true, 0, u32::MAX), Ok(1));
@@ -1303,7 +1309,7 @@ fn futex_register_all_checks_every_key_before_any_value() {
     // The first differs, but the second's key is bad.
     let misaligned = [word(DATA, 1), word(DATA + 2, 0)];
     assert!(matches!(
-        f.register_all(&m, &misaligned),
+        f.register_all(&m, &misaligned, 120),
         Err(Errno::EINVAL)
     ));
     let unmapped_shared = [
@@ -1314,23 +1320,23 @@ fn futex_register_all_checks_every_key_before_any_value() {
         },
     ];
     assert!(matches!(
-        f.register_all(&m, &unmapped_shared),
+        f.register_all(&m, &unmapped_shared, 120),
         Err(Errno::EFAULT)
     ));
     // Values next, in order: a private word's page only now.
     assert!(matches!(
-        f.register_all(&m, &[word(DATA, 1), word(0x7000_0000, 0)]),
+        f.register_all(&m, &[word(DATA, 1), word(0x7000_0000, 0)], 120),
         Err(Errno::EAGAIN)
     ));
     assert!(matches!(
-        f.register_all(&m, &[word(DATA, 0), word(0x7000_0000, 0)]),
+        f.register_all(&m, &[word(DATA, 0), word(0x7000_0000, 0)], 120),
         Err(Errno::EFAULT)
     ));
     // Nothing stays queued after a failure.
     assert_eq!(f.wake(&m, DATA, true, 9, u32::MAX), Ok(0));
     // Queued, they share a token, and a wake of one leaves the other.
     let waiters = f
-        .register_all(&m, &[word(DATA, 0), word(DATA + 4, 0)])
+        .register_all(&m, &[word(DATA, 0), word(DATA + 4, 0)], 120)
         .unwrap();
     assert!(Arc::ptr_eq(&waiters[0].token, &waiters[1].token));
     assert_eq!(f.wake(&m, DATA + 4, true, 1, u32::MAX), Ok(1));
@@ -1354,7 +1360,10 @@ fn futex_numa_word_names_node_zero() {
         addr: DATA + 4,
         ..numa
     };
-    assert!(matches!(f.register_all(&m, &[odd]), Err(Errno::EINVAL)));
+    assert!(matches!(
+        f.register_all(&m, &[odd], 120),
+        Err(Errno::EINVAL)
+    ));
     // No node becomes node 0; another node is not possible.
     m.write(GuestAddr(DATA + 12), &u32::MAX.to_le_bytes())
         .unwrap();
@@ -1364,9 +1373,12 @@ fn futex_numa_word_names_node_zero() {
     );
     assert_eq!(m.read_u64(GuestAddr(DATA + 8)).unwrap(), 0);
     m.write(GuestAddr(DATA + 12), &1u32.to_le_bytes()).unwrap();
-    assert!(matches!(f.register_all(&m, &[numa]), Err(Errno::EINVAL)));
+    assert!(matches!(
+        f.register_all(&m, &[numa], 120),
+        Err(Errno::EINVAL)
+    ));
     m.write(GuestAddr(DATA + 12), &0u32.to_le_bytes()).unwrap();
-    let waiter = f.register_all(&m, &[numa]).unwrap();
+    let waiter = f.register_all(&m, &[numa], 120).unwrap();
     assert_eq!(
         f.wake_word(&m, DATA + 8, true, true, 1, u32::MAX, true),
         Ok(1)
@@ -1381,9 +1393,9 @@ fn futex_requeue_wakes_then_moves_in_order() {
     // Four at `from` (one with a bitset no wake would match), one at `to`.
     let at_from: Vec<_> = [1, 2, 1, 1]
         .into_iter()
-        .map(|mask| f.register(&m, DATA, true, 0, mask).unwrap())
+        .map(|mask| f.register(&m, DATA, true, 0, mask, 120).unwrap())
         .collect();
-    let at_to = f.register(&m, DATA + 4, true, 0, u32::MAX).unwrap();
+    let at_to = f.register(&m, DATA + 4, true, 0, u32::MAX, 120).unwrap();
     assert_eq!(f.requeue(&m, from, to, -1, 0, None), Err(Errno::EINVAL));
     assert_eq!(f.requeue(&m, from, to, 0, -1, None), Err(Errno::EINVAL));
     // Both keys before the value; the value then (EAGAIN).
@@ -1409,6 +1421,54 @@ fn futex_requeue_wakes_then_moves_in_order() {
     assert_eq!(f.finish(&at_from[2], 2), 2);
     assert_eq!(f.wake(&m, DATA + 4, true, 9, u32::MAX), Ok(0));
     assert_eq!(f.wake(&m, DATA, true, 9, u32::MAX), Ok(1));
+}
+#[test]
+fn a_futex_wakes_the_highest_priority_first_then_the_first_to_come() {
+    let m = memory();
+    let f = futex::Futexes::default();
+    // Priorities as Linux numbers them: nice 0 and nice 10 (120, 130) wait
+    // alike, after real-time 49 and 89 (50, 10) and deadline (-1).
+    let order = |prios: &[i32], at: u64| -> Vec<_> {
+        prios
+            .iter()
+            .map(|&prio| f.register(&m, at, true, 0, u32::MAX, prio).unwrap())
+            .collect()
+    };
+    let waiters = order(&[130, 50, 120, 10, 50, -1], DATA);
+    let mut woken = Vec::new();
+    for _ in 0..waiters.len() {
+        assert_eq!(f.wake(&m, DATA, true, 1, u32::MAX), Ok(1));
+        let index = (0..waiters.len())
+            .find(|&i| !woken.contains(&i) && waiters[i].state.load(Ordering::SeqCst) == 1)
+            .unwrap();
+        woken.push(index);
+    }
+    assert_eq!(woken, [5, 3, 1, 4, 0, 2]);
+    // A wake whose bits a first waiter lacks takes the next by the same
+    // order.
+    let picky = f.register(&m, DATA, true, 0, 1, 10).unwrap();
+    let plain = order(&[120, 50], DATA);
+    assert_eq!(f.wake(&m, DATA, true, 1, 2), Ok(1));
+    assert_eq!(plain[1].state.load(Ordering::SeqCst), 1);
+    assert_eq!(f.wake(&m, DATA, true, 9, u32::MAX), Ok(2));
+    assert_eq!(picky.state.load(Ordering::SeqCst), 1);
+    // A moved waiter keeps its priority: behind the ones of its own at the
+    // other word and before those of a lower one.
+    let at_to = order(&[120, 10], DATA + 4);
+    let at_from = order(&[50, 10, 120], DATA);
+    let (from, to) = ((DATA, true, false), (DATA + 4, true, false));
+    assert_eq!(f.requeue(&m, from, to, 0, 3, None), Ok(3));
+    let moved: Vec<_> = at_from.iter().chain(&at_to).collect();
+    let mut woken = Vec::new();
+    for _ in 0..moved.len() {
+        assert_eq!(f.wake(&m, DATA + 4, true, 1, u32::MAX), Ok(1));
+        let index = (0..moved.len())
+            .find(|&i| !woken.contains(&i) && moved[i].state.load(Ordering::SeqCst) == 1)
+            .unwrap();
+        woken.push(index);
+    }
+    // at_to[1] (10), at_from[1] (10), at_from[0] (50), at_to[0], at_from[2].
+    assert_eq!(woken, [4, 1, 0, 3, 2]);
 }
 /// `FUTEX_WAKE_OP`'s `val3`: the operation, its argument, the comparison
 /// and its argument.
@@ -1466,8 +1526,8 @@ fn futex_wake_op_changes_the_word_then_wakes() {
     // nothing wakes.
     let waiters: Vec<_> = [1, 2, 1]
         .into_iter()
-        .map(|mask| f.register(&m, first, true, 0, mask).unwrap())
-        .chain((0..2).map(|_| f.register(&m, second, true, 7, u32::MAX).unwrap()))
+        .map(|mask| f.register(&m, first, true, 0, mask, 120).unwrap())
+        .chain((0..2).map(|_| f.register(&m, second, true, 7, u32::MAX, 120).unwrap()))
         .collect();
     assert_eq!(
         f.wake_op(&m, first, second, true, 1, 1, wake_op(0, 9, 6, 0)),
@@ -1531,8 +1591,8 @@ fn futex_wake_op_changes_the_word_then_wakes() {
         f.wake_op(&m, first, first, true, 1, 1, wake_op(0, 0, 0, 0)),
         Ok(1)
     );
-    let more = f.register(&m, first, true, 0, u32::MAX).unwrap();
-    let last = f.register(&m, first, true, 0, u32::MAX).unwrap();
+    let more = f.register(&m, first, true, 0, u32::MAX, 120).unwrap();
+    let last = f.register(&m, first, true, 0, u32::MAX, 120).unwrap();
     assert_eq!(
         f.wake_op(&m, first, first, true, 1, 1, wake_op(0, 0, 3, 0)),
         Ok(2)
@@ -1547,7 +1607,7 @@ fn futex_requeue_onto_its_own_word_leaves_waiters_in_place() {
     let f = futex::Futexes::default();
     let word = (DATA, true, false);
     let waiters: Vec<_> = (0..2)
-        .map(|_| f.register(&m, DATA, true, 0, u32::MAX).unwrap())
+        .map(|_| f.register(&m, DATA, true, 0, u32::MAX, 120).unwrap())
         .collect();
     // Each is counted once, and their order stays, as native gives.
     assert_eq!(f.requeue(&m, word, word, 0, 3, None), Ok(2));
@@ -2480,7 +2540,9 @@ fn a_pi_lock_takes_a_free_word_and_refuses_what_linux_master_does() {
     futexes.finish(&waiter, 2);
     // A waiter of the other waits first: the lock refuses to wait behind it.
     pi_set(&mem, 11);
-    let plain = futexes.register(&mem, DATA, true, 11, u32::MAX).unwrap();
+    let plain = futexes
+        .register(&mem, DATA, true, 11, u32::MAX, 120)
+        .unwrap();
     assert!(matches!(lock(true, 10, false), Err(Errno::EINVAL)));
     assert_eq!(
         futexes.unlock_pi(&mem, DATA, true, &pi_caller(11, 0)),
@@ -2684,7 +2746,9 @@ fn a_requeue_pi_refuses_what_linux_refuses() {
     assert_eq!(requeue_to(0, 1, 1, 5), einval, "the same word");
     assert_eq!(requeue_to(1, 1, 1, 6), Err(Errno::EAGAIN));
     // A plain waiter, and one for another lock.
-    let plain = futexes.register(&mem, word(0), true, 5, u32::MAX).unwrap();
+    let plain = futexes
+        .register(&mem, word(0), true, 5, u32::MAX, 120)
+        .unwrap();
     assert_eq!(requeue(1), einval);
     futexes.finish(&plain, 2);
     let other = futexes

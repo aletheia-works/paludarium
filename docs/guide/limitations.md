@@ -757,8 +757,8 @@ still follow 7.0 and are moving to master
   `select` and `recvmmsg` write back, the host terminal's `TCGETS` and
   `TIOCGWINSZ`, a pseudo-terminal's termios, termio and winsize (`TCGETS`,
   `TCGETS2`, `TCGETA`, `TIOCGLCKTRMIOS`, `TIOCGWINSZ`), `F_GETOWN_EX`'s
-  `f_owner_ex`, `prlimit`'s and `getrlimit`'s old limits, the rusage of
-  `wait4` and `waitid`, `capget`'s sets,
+  `f_owner_ex`, `F_GET_RW_HINT`'s hint, `prlimit`'s and `getrlimit`'s old
+  limits, the rusage of `wait4` and `waitid`, `capget`'s sets,
   `gettimeofday`'s timezone, `getrusage`, `times`, `sysinfo`, `uname`,
   `sched_getparam`, `sched_getattr` (whose larger buffer's tail is cleared
   first, as `copy_struct_to_user` does), `sched_rr_get_interval`,
@@ -788,17 +788,37 @@ still follow 7.0 and are moving to master
   the nearest `int`, where 7.0 gives the low 32 bits; `copy_file_range` with
   nothing to copy does not ask `RLIMIT_FSIZE`, where 7.0 may give `EFBIG` and
   `SIGXFSZ`; a negative offset of `fadvise64` or `readahead` is `EINVAL`, where 7.0 takes
-  it; and a write past the end of a memfd with `F_SEAL_GROW` is refused whole
-  (`EPERM`) unless it starts below an earlier 2 MiB boundary, where 7.0 writes
-  up to the last page boundary within the file.
+  it; `F_SET_RW_HINT` on an immutable file is `EPERM`, even from its owner,
+  where 7.0 sets the hint; and a write past the end of a memfd with
+  `F_SEAL_GROW` is refused whole (`EPERM`) unless it starts below an earlier
+  2 MiB boundary, where 7.0 writes up to the last page boundary within the
+  file.
+- **Write hints kept by inode number**: `F_SET_RW_HINT`'s hint is kept by
+  the file's device and inode number, where Linux keeps it on the inode. It
+  goes when paludarium makes a file under that number, when the file's last
+  name is removed or replaced by a rename while nothing holds the file, and
+  when the device's superblock goes. A file that was held then keeps its
+  entry after its last close, until a new file takes its number or the
+  superblock goes, so the table grows by one small entry for each such file.
+  A file that a host program outside paludarium makes under a removed
+  file's number starts with that file's hint, where on Linux it starts with
+  none. A host file keeps its hint while no description holds it, where
+  Linux loses it if it evicts the inode.
 - **Buffers checked whole before a copy**: some calls check that the
   whole buffer can be read or written before they copy, and give `EFAULT`
   if any page of it cannot, where Linux copies only what it needs, up to
   the page that faults. A `write`, `pwrite64` or `writev` to a regular
   file, a pipe or an AF_UNIX stream takes the bytes before such a page, as
-  on Linux, but one to another file (a terminal, an inet socket, among
-  others) gives `EFAULT`, where Linux's write to many of them takes the
-  bytes before the page and returns their count. A datagram longer than its
+  on Linux, but one to another file (a terminal, among others) gives
+  `EFAULT`, where Linux's write to many of them takes the bytes before the
+  page and returns their count. A TCP send takes the whole pieces before
+  the one with such a page, as Linux copies a piece at a time, but counts
+  each send's 32 KiB page fragments from a new page, after the unsent bytes
+  it goes on with. Linux's page fragment belongs to the thread, is shared
+  by its sockets, and goes on in a page while bytes copied into it before
+  are not yet read, so a send after another whose bytes are still unread
+  can stop at another count there. A connection the host carries is cut
+  into pieces of 32768 bytes. A datagram longer than its
   socket ever sends (UDP, netlink, an AF_UNIX datagram or packet socket) is
   `EMSGSIZE` before a byte of it is read, as on Linux: only the checks Linux
   makes first come before it, such as an IPv6 route, netlink's permission
@@ -2254,6 +2274,13 @@ still follow 7.0 and are moving to master
   have their own copy of the file, it is its address in the process: a wake
   by another process, or through another mapping of the file, does not find
   its waiters.
+- **A requeue between words of one futex hash bucket**: a moved waiter goes
+  behind the waiters of its priority at the other word. Linux does that
+  when the two words hash to different buckets; when they share one, it
+  leaves the waiter where it was in the bucket, ahead of the other word's
+  waiters of its priority that came after it. Which words share a bucket
+  depends on Linux's hash, so the differential test gives the waiters of
+  its requeue different priorities, and unit tests cover the order.
 - **userfaultfd, in part**: missing pages, write protection, read-write
   protection and the minor faults of shmem are registered. Linux master's
   `UFFD_FEATURE_RWP_ASYNC` and `UFFDIO_SET_MODE` are not here: `UFFDIO_API`

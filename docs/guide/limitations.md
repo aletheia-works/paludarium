@@ -1162,6 +1162,12 @@ still follow 7.0 and are moving to master
   names the least offset. Linux
   7.0 keeps the fixed offset apart and decides otherwise there, so unit
   tests and `bpf_prog_value_offsets` check it.
+  A pointer to the context keeps its offsets in one too, which a read
+  through it needs to be 0: one it does not know is refused first,
+  named by its bits ("variable ctx access"), and then one below 0 or
+  above, named by its value. Linux 7.0 names the constant it was moved
+  by before it looks at an index, so unit tests and
+  `bpf_prog_context_memory` check it.
   A store at a variable offset over a spill makes the whole slot bytes
   it does not know, as master and the test machines' Linux (Ubuntu's 7.0,
   which has master's fix) do, where the v7.0 tag leaves the spill's

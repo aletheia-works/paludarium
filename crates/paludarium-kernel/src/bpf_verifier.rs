@@ -3343,29 +3343,30 @@ fn known_value(v: u64) -> String {
     }
 }
 
-/// `__check_ptr_off_reg` of the context in `r`, whose offset must be 0:
-/// 7.0 checks the fixed offset `off` before the variable one `var`, where
-/// master, with one offset, checks first that it is known.
+/// `__check_ptr_off_reg` of the context in `r`, whose offset must be 0.
+/// Its fixed offset `off` and variable one `var` are one offset, as in
+/// master (022ac0750883): one it does not know is refused first, by its
+/// bits, and then one below 0 or above it, by its value. Linux 7.0 keeps
+/// the two apart and names the fixed one first.
 fn ctx_offset(r: u8, off: i32, var: Scalar) -> Checked<()> {
-    if off < 0 {
+    let at = moved_by(var, off);
+    let Some(value) = at.known() else {
         return refuse(
+            EACCES,
+            format!("variable ctx access var_off={} disallowed", tnum(at)),
+        );
+    };
+    match value as i64 {
+        0 => Ok(()),
+        off @ ..0 => refuse(
             EACCES,
             format!("negative offset ctx ptr R{r} off={off} disallowed"),
-        );
-    }
-    if off > 0 {
-        return refuse(
+        ),
+        off => refuse(
             EACCES,
             format!("dereference of modified ctx ptr R{r} off={off} disallowed"),
-        );
+        ),
     }
-    if var.known() != Some(0) {
-        return refuse(
-            EACCES,
-            format!("variable ctx access var_off={} disallowed", tnum(var)),
-        );
-    }
-    Ok(())
 }
 
 /// `check_func_arg` of `ARG_PTR_TO_CTX` in `r`, or of
@@ -9367,6 +9368,42 @@ mod tests {
     }
 
     #[test]
+    fn a_context_s_fixed_and_variable_offsets_are_checked_as_one() {
+        // r6 = the context moved by `by`, then by r0 as `index` leaves a
+        // random number; then a load from it.
+        let moved = |by: i32, index: &[Insn]| {
+            let mut p = vec![mov_reg(6, 1), i(0x07, 6, 0, 0, by), call(7)];
+            p.extend_from_slice(index);
+            p.extend([i(0x0f, 6, 0, 0, 0), ldx(size::W, 0, 6, 0), exit()]);
+            p
+        };
+        let eacces = |line: &str| (EACCES, line.to_string());
+        // Master refuses an offset it does not know first, by bits that
+        // hold the fixed offset too; Linux 7.0 names the fixed offset.
+        let bit = [i(0x57, 0, 0, 0, 4)];
+        assert_eq!(
+            refused(&moved(8, &bit)),
+            eacces("variable ctx access var_off=(0x8; 0x4) disallowed")
+        );
+        assert_eq!(
+            refused(&moved(-8, &bit)),
+            eacces("variable ctx access var_off=(0xfffffffffffffff8; 0x4) disallowed")
+        );
+        // A number it knows is part of the one offset, which is named by
+        // its value.
+        let to = |n: i32| [i(0x57, 0, 0, 0, 0), i(0x07, 0, 0, 0, n)];
+        assert_eq!(
+            refused(&moved(0, &to(4))),
+            eacces("dereference of modified ctx ptr R6 off=4 disallowed")
+        );
+        assert_eq!(
+            refused(&moved(8, &to(-12))),
+            eacces("negative offset ctx ptr R6 off=-4 disallowed")
+        );
+        ok(&moved(8, &to(-8)));
+    }
+
+    #[test]
     fn a_context_s_pointer_moved_by_an_unknown_scalar_is_taken_by_nothing() {
         // r6 = the context; r0 = a random number as `index` leaves it;
         // r6 += r0; then `then`.
@@ -9406,13 +9443,13 @@ mod tests {
             refused(&moved(&[and], &[i(0x20, 0, 0, 0, 0), exit()])),
             variable
         );
-        // 7.0 checks the fixed offset first (master the variable one).
+        // Master checks the one offset, unknown, first; 7.0 the fixed one.
         assert_eq!(
             refused(&moved(
                 &[and],
                 &[i(0x07, 6, 0, 0, 4), ldx(size::W, 0, 6, 0), exit()]
             )),
-            eacces("dereference of modified ctx ptr R6 off=4 disallowed")
+            eacces("variable ctx access var_off=(0x0; 0xf) disallowed")
         );
         // Strict alignment, of the known bits, comes first.
         let strict = Options {

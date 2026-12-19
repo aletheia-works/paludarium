@@ -621,7 +621,8 @@ mod linux {
         bpf_prog_context => ("bpf-prog-context", "bpf-prog", root),
         // Its map needs CAP_BPF. Master takes the context for a helper's memory
         // of a BPF_PROG_TYPE_SYSCALL program (ae5ef001aa), and so lists it in
-        // the types a memory argument may have.
+        // the types a memory argument may have; and it keeps the context's
+        // offsets in one (022ac0750883), which it checks in another order.
         bpf_prog_context_memory => ("bpf-prog-context-memory", "bpf-prog", root, latest),
         // Its maps need CAP_BPF.
         bpf_prog_corpus => ("bpf-prog-corpus", "bpf-prog", root),

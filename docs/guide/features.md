@@ -6715,7 +6715,10 @@ kernel.
   and `vms_gather_munmap_vmas` refuse them. Every `mremap`, also one that
   moves nothing, is `ENOMEM` without room for 4 VMAs more, or 5 with
   `MREMAP_DONTUNMAP`, before it looks for the VMA, as Linux master asks
-  (`check_map_count_against_split_early`). When a change is refused
+  (`check_map_count_against_split_early`). When a change that splits one
+  VMA twice is refused only the second split, the first stays, as in
+  Linux: two VMAs that are alike, listed apart in `/proc/<pid>/maps`
+  until a later change merges them. When a change is refused
   the split of the last VMA it reaches, the VMAs before it keep the change,
   as on Linux; a refused end of a `userfaultfd` registration has ended the
   waits of that VMA's part and its pages' write protection first, as

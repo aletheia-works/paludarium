@@ -40719,6 +40719,31 @@ static long mmc_count(void) {
     return count;
 }
 
+/* The VMAs of this process that start in [from, to), as /proc/self/maps
+   lists them, read a part at a time, as a space at vm.max_map_count lists
+   more than mmc_count reads: -1 when it cannot be read. */
+static long mmc_count_in(unsigned long from, unsigned long to) {
+    static char text[1 << 16];
+    int fd = open("/proc/self/maps", O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return -1;
+    long count = 0;
+    size_t kept = 0;
+    ssize_t n;
+    while ((n = read(fd, text + kept, sizeof text - 1 - kept)) > 0) {
+        size_t length = kept + (size_t)n;
+        text[length] = 0;
+        char *line = text;
+        for (char *end; (end = strchr(line, '\n')); line = end + 1) {
+            unsigned long start = strtoul(line, NULL, 16);
+            if (start >= from && start < to) count++;
+        }
+        kept = length - (size_t)(line - text);
+        memmove(text, line, kept);
+    }
+    close(fd);
+    return n < 0 ? -1 : count;
+}
+
 /* What each change of a range that splits a VMA gave: 0 or -errno, and 1
    when it was not made. */
 struct mmc_changes {
@@ -40775,7 +40800,8 @@ static void mmc_show(const char *label, const struct mmc_changes *c) {
    refused split is the first of its step). There a hole in one VMA is
    refused too, by munmap and by a fixed mmap over it, and a new mapping is
    not; with one more, a new mapping and a larger break are refused, which
-   room made again allows. */
+   room made again allows. With room for one split, a change that takes
+   two is refused the second and keeps the first. */
 static int max_map_count_case(void) {
     const char *path = "/proc/sys/vm/max_map_count";
     char buf[64];
@@ -40861,6 +40887,27 @@ static int max_map_count_case(void) {
     int extra_gone = extra == MAP_FAILED ? 1 : munmap(extra, (size_t)(3 * page)) ? -errno : 0;
     long brk_at = syscall(SYS_brk, brk_now + 2 * page);
     long brk_back = syscall(SYS_brk, brk_now);
+    /* Room for one split: a page given back its region's protection
+       merges three VMAs in one, and a new 3-page mapping takes one of the
+       two. A change of its middle page is refused the second split and
+       keeps the first, by mprotect and then, mapped again, by madvise. */
+    int merged = mprotect(region + 2 * page, (size_t)page, PROT_NONE) ? -errno : 0;
+    long kept_added[2] = {0, 0};
+    int kept_error[2] = {1, 1};
+    for (int how = 0; how < 2; how++) {
+        char *kept = mmap(region - 8 * page, (size_t)(3 * page), PROT_READ | PROT_WRITE,
+                          MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0);
+        if (kept == MAP_FAILED) {
+            kept_error[how] = -errno;
+            continue;
+        }
+        unsigned long from = (unsigned long)kept, to = from + 3 * (unsigned long)page;
+        long before = mmc_count_in(from, to);
+        int r = how == 0 ? mprotect(kept + page, (size_t)page, PROT_READ) : madvise(kept + page, (size_t)page, MADV_DONTFORK);
+        kept_error[how] = r ? -errno : 0;
+        kept_added[how] = mmc_count_in(from, to) - before;
+        munmap(kept, (size_t)(3 * page));
+    }
     munmap(region, (size_t)pages * page);
     printf("mprotect: refused-at-expected=%d errno=%d\n", refused == expected, error);
     printf("at the limit: munmap-hole=%d mmap-over-hole=%d new-mapping=%d\n", hole,
@@ -40871,6 +40918,8 @@ static int max_map_count_case(void) {
            brk_at == brk_now + 2 * page, brk_back == brk_now);
     mmc_show("split past the limit", &split);
     mmc_show("whole past the limit", &whole);
+    printf("room for one split: merged=%d mprotect=%d vmas-added=%ld madvise=%d vmas-added=%ld\n", merged,
+           kept_error[0], kept_added[0], kept_error[1], kept_added[1]);
     return 0;
 }
 

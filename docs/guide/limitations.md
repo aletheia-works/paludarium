@@ -383,11 +383,7 @@ still follow 7.0 and are moving to master
   move that shrinks memory for what it drops, gives 0 for an `msync`
   whose length rounds up past the top (`ENOMEM`), and makes what
   `MREMAP_DONTUNMAP` moves next to the place it left one VMA with it if the
-  two are alike, which master (since its 838bb60dc215) keeps apart. A change that splits one VMA
-  twice (`mprotect`, `madvise`, `mlock`, `mseal`, `prctl(PR_SET_VMA)` or a
-  `userfaultfd` registration or its end), of which only the second split is
-  refused, leaves that VMA whole, where Linux keeps the first split: two
-  VMAs that are alike, which the mappings here cannot tell from one.
+  two are alike, which master (since its 838bb60dc215) keeps apart.
   A write of 2 to `fs/suid_dumpable` logs nothing, where Linux logs that 2
   wants an absolute or pipe `kernel.core_pattern`; there is no
   `kernel.core_pattern` here, and its `core` is never one, so a process left

@@ -217,6 +217,14 @@ pub enum MappingKind {
     File,
 }
 
+/// Why [`AddressSpaceData::split_plan`] refuses a change, and where the
+/// first of its two splits is when Linux makes that one before it refuses
+/// the second.
+struct SplitRefused {
+    errno: Errno,
+    first: Option<u64>,
+}
+
 /// A contiguous, page-aligned region of the address space.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Mapping {
@@ -3670,6 +3678,11 @@ struct AddressSpaceData {
     /// the [`AddressSpace`] so that it can read them without the locks.
     code: Arc<CodeCounters>,
     mappings: BTreeMap<u64, Mapping>,
+    /// Where the change under way kept the first of two splits it was
+    /// refused ([`Self::split_room`]): the [`Self::merged`] that ends the
+    /// change leaves that VMA apart, as Linux merges nothing after the
+    /// refusal.
+    kept_split: Option<u64>,
     initial_break: GuestAddr,
     current_break: GuestAddr,
     mmap_top: u64,
@@ -3850,6 +3863,7 @@ impl AddressSpaceData {
             guards: PageRanges::default(),
             poisons: PageRanges::default(),
             uffd_markers: PageRanges::default(),
+            kept_split: None,
             future_lock: None,
             anon_names: AnonNames::default(),
             code: Arc::default(),
@@ -6912,6 +6926,13 @@ impl AddressSpaceData {
     /// and of no file or of the same file at contiguous offsets, as Linux's
     /// `vma_merge` asks for the same `vm_file` and following `vm_pgoff`.
     fn mergeable(&self, a: &Mapping, b: &Mapping) -> bool {
+        self.alike(a, b) && !b.kept_apart
+    }
+
+    /// Whether `a` and the mapping `b` just above it would merge once a
+    /// change Linux merges VMAs after reaches them: [`Self::mergeable`],
+    /// whether or not something kept them apart until then.
+    fn alike(&self, a: &Mapping, b: &Mapping) -> bool {
         a.prot == b.prot
             && a.kind == b.kind
             && a.sealed == b.sealed
@@ -6930,7 +6951,6 @@ impl AddressSpaceData {
             && a.no_exec == b.no_exec
             && a.anon_name == b.anon_name
             && a.moved == b.moved
-            && !b.kept_apart
             && AnonVma::mergeable(a.anon_vma, b.anon_vma)
             && match (self.shared_at(a.start.0), self.shared_at(b.start.0)) {
                 (None, None) => match (self.backing_at(a.start.0), self.backing_at(b.start.0)) {
@@ -6952,6 +6972,25 @@ impl AddressSpaceData {
             }
     }
 
+    /// Whether `m`, one of `pieces` as they were before a change of them
+    /// began, is of one Linux VMA with the piece just below it.
+    fn joins_piece_below(&self, pieces: &[Mapping], m: &Mapping) -> bool {
+        pieces
+            .iter()
+            .find(|p| p.end() == m.start.0)
+            .is_some_and(|below| self.mergeable(below, m))
+    }
+
+    /// Adds `[from, to)` to `ranges`, as part of the last one when that ends
+    /// at `from` and `joins` says it is of the same Linux VMA: Linux goes
+    /// over VMAs, of which a mapping here may be a piece.
+    fn add_range(ranges: &mut Vec<(u64, u64)>, from: u64, to: u64, joins: bool) {
+        match ranges.last_mut() {
+            Some(last) if joins && last.1 == from => last.1 = to,
+            _ => ranges.push((from, to)),
+        }
+    }
+
     /// Keeps the mapping that starts at `start` apart from the one below
     /// ([`Mapping::kept_apart`]).
     fn keep_apart(&mut self, start: u64) {
@@ -6963,8 +7002,9 @@ impl AddressSpaceData {
     /// Ends a change of the mappings in `[start, end)` that Linux merges VMAs
     /// after, and the VMAs that a change kept apart there.
     fn merged(&mut self, start: u64, end: u64) {
-        for (_, m) in self.mappings.range_mut(start..=end) {
-            m.kept_apart = false;
+        let kept = self.kept_split.take();
+        for (&at, m) in self.mappings.range_mut(start..=end) {
+            m.kept_apart &= kept == Some(at);
         }
         self.merge_anon_vmas(start, end);
         self.spread_soft_dirty(start, end);
@@ -8318,7 +8358,7 @@ impl AddressSpaceData {
         }
         let registration = Userfault { context, modes };
         let mut done = Reregistered::default();
-        for m in pieces {
+        for &m in &pieces {
             if m.userfault == Some(registration) {
                 continue;
             }
@@ -8331,7 +8371,8 @@ impl AddressSpaceData {
                 break;
             }
             if m.userfault.is_some_and(|u| u.modes & !modes != 0) {
-                done.woken.push((from, to));
+                let joins = self.joins_piece_below(&pieces, &m);
+                Self::add_range(&mut done.woken, from, to, joins);
             }
             self.split_at(from);
             self.split_at(to);
@@ -8370,12 +8411,13 @@ impl AddressSpaceData {
             return Err(Errno::EINVAL);
         }
         let mut ended = Vec::new();
-        for m in pieces {
+        for &m in &pieces {
             if m.userfault.is_none() {
                 continue;
             }
             let (from, to) = (m.start.0.max(start), m.end().min(end));
-            ended.push((from, to));
+            let joins = self.joins_piece_below(&pieces, &m);
+            Self::add_range(&mut ended, from, to, joins);
             self.userfault_mark(from, to, false, false);
             // One that would split past `vm.max_map_count` ends it with
             // `ENOMEM`, its pages' protection already gone, after those
@@ -9749,9 +9791,9 @@ impl AddressSpaceData {
         let unsplit = |space: &Self| {
             unsplit.then(|| {
                 space
-                    .split_room(addr.0, whole, refused_at, |m| space.protected(m, prot))
+                    .split_plan(addr.0, whole, refused_at, |m| space.protected(m, prot))
                     .err()
-                    .unwrap_or(Errno::EINVAL)
+                    .map_or(Errno::EINVAL, |refused| refused.errno)
             })
         };
         if covered == addr.0 {
@@ -9886,7 +9928,7 @@ impl AddressSpaceData {
                 .next_back()
                 .map(|(_, m)| *m);
             match (tail, self.mappings.get(&first_end)) {
-                (Some(tail), Some(next)) => self.mergeable(&self.protected(&tail, prot), next),
+                (Some(tail), Some(next)) => self.alike(&self.protected(&tail, prot), next),
                 _ => false,
             }
         };
@@ -9905,7 +9947,7 @@ impl AddressSpaceData {
             } else {
                 prev
             };
-            prev.end() == last && self.mergeable(&prev, &self.protected(head, prot))
+            prev.end() == last && self.alike(&prev, &self.protected(head, prot))
         };
         let split_last = last_end > end && changes(last) && !(last >= start && merges_prev());
         if !split_last {
@@ -9918,6 +9960,13 @@ impl AddressSpaceData {
             count + i64::from(split_first)
         };
         if count >= max {
+            // Within one VMA, Linux made the first split before it was
+            // refused the second, and keeps it.
+            if split_first && last <= start {
+                self.split_at(start);
+                self.keep_apart(start);
+                self.kept_split = Some(start);
+            }
             return Err(Errno::ENOMEM);
         }
         Ok(())
@@ -9945,19 +9994,39 @@ impl AddressSpaceData {
     /// range takes its start and that part then merges with the one before,
     /// as the callers change the VMAs in order. When only the second of two
     /// splits is refused, Linux keeps the first, of two parts that are
-    /// alike, which the mappings here cannot tell from one VMA: the VMA is
-    /// left whole. Linux asks for the room of each split before whether the
-    /// memory may be split there (`__split_vma`), so a first split that has
-    /// room and may not be made is `EINVAL` before the second asks; any
-    /// other that may not be made is the caller's to refuse, once this is
-    /// `Ok`.
+    /// alike: [`Self::split_room`] makes it, kept apart
+    /// ([`Mapping::kept_apart`]). Linux asks for the room of each split
+    /// before whether the memory may be split there (`__split_vma`), so a
+    /// first split that has room and may not be made is `EINVAL` before the
+    /// second asks; any other that may not be made is the caller's to
+    /// refuse, once this is `Ok`.
     fn split_room(
-        &self,
+        &mut self,
         start: u64,
         end: u64,
         at: u64,
         change: impl Fn(&Mapping) -> Mapping,
     ) -> Result<(), Errno> {
+        self.split_plan(start, end, at, change).map_err(|refused| {
+            if let Some(first) = refused.first {
+                self.split_at(first);
+                self.keep_apart(first);
+                self.kept_split = Some(first);
+                self.split_unmergeable_shared_where_changed(first);
+            }
+            refused.errno
+        })
+    }
+
+    /// What [`Self::split_room`] finds, changing nothing: why the change is
+    /// refused, and where the first split Linux keeps then is.
+    fn split_plan(
+        &self,
+        start: u64,
+        end: u64,
+        at: u64,
+        change: impl Fn(&Mapping) -> Mapping,
+    ) -> Result<(), SplitRefused> {
         let max = self.max_map_count();
         // A change splits a VMA twice at most: none is refused far below the
         // limit.
@@ -9977,16 +10046,14 @@ impl AddressSpaceData {
         let merges_next = || {
             let tail = self.mappings.range(..last).next_back().map(|(_, m)| *m);
             match (tail, self.mappings.get(&last)) {
-                (Some(tail), Some(next)) => self.mergeable(&change(&tail), next),
+                (Some(tail), Some(next)) => self.alike(&change(&tail), next),
                 _ => false,
             }
         };
         let merges_prev = || {
             let prev = self.mappings.range(..first).next_back().map(|(_, m)| *m);
             match (prev, self.mapping_at(first)) {
-                (Some(prev), Some(head)) => {
-                    prev.end() == first && self.mergeable(&prev, &change(head))
-                }
+                (Some(prev), Some(head)) => prev.end() == first && self.alike(&prev, &change(head)),
                 _ => false,
             }
         };
@@ -9995,10 +10062,17 @@ impl AddressSpaceData {
             i64::from(splits_first) + i64::from(to < last && !(from == first && merges_prev()));
         let count = i64::try_from(self.vma_count()).unwrap_or(i64::MAX);
         if splits > 0 && count + splits > max {
-            return Err(if splits_first && count < max && self.refuses_split(from) {
-                Errno::EINVAL
-            } else {
-                Errno::ENOMEM
+            if splits_first && count < max && self.refuses_split(from) {
+                return Err(SplitRefused {
+                    errno: Errno::EINVAL,
+                    first: None,
+                });
+            }
+            // Room for the first of two splits: Linux makes it.
+            let first = (splits == 2 && count < max).then_some(from);
+            return Err(SplitRefused {
+                errno: Errno::ENOMEM,
+                first,
             });
         }
         Ok(())
@@ -13174,13 +13248,15 @@ mod tests {
             Err(Errno::ENOMEM)
         );
         assert_eq!(prot_at(&space, page(3)), Some(Prot::NONE));
-        // Room for one but not the second: refused too.
+        // Room for one but not the second: refused too, after the first
+        // split, which Linux keeps: two VMAs alike.
         set(4);
         assert_eq!(
             space.protect(page(3), PAGE_SIZE, Prot::READ),
             Err(Errno::ENOMEM)
         );
-        assert_eq!(space.map_count(), 3);
+        assert_eq!(space.map_count(), 4);
+        assert_eq!(prot_at(&space, page(3)), Some(Prot::NONE));
         // The same protection again splits nothing, nor does a part that
         // merges with the VMA before it, even at the limit.
         set(3);
@@ -13388,12 +13464,19 @@ mod tests {
             .unwrap();
         assert_eq!(space.map_count(), 3);
         assert_eq!(get(&space, 15, |m| m.locked.is_some()), Some(true));
-        // Room for one split but not the second: refused, the VMA whole.
+        // Room for one split but not the second: refused after the first,
+        // which Linux keeps: two VMAs alike, until a change joins them.
         set(4);
         assert_eq!(
             space.seal_shared(GuestAddr(page(5)), PAGE_SIZE),
             Err(Errno::ENOMEM)
         );
+        assert_eq!(space.map_count(), 4);
+        assert_eq!(get(&space, 5, |m| m.sealed), Some(false));
+        space.lock(GuestAddr(page(3)), page(16), None).unwrap();
+        space
+            .lock(GuestAddr(page(3)), page(16), Some(Lock::Populated))
+            .unwrap();
         assert_eq!(space.map_count(), 3);
         // A last VMA split past the limit: those before it changed first.
         assert_eq!(

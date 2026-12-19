@@ -310,10 +310,6 @@ paludarium は、まだ若いプロジェクトです。次のことは、今は
   0 にします（master は `ENOMEM`）。また 7.0 では、`MREMAP_DONTUNMAP` が元の場所のすぐ隣に
   動かしたものは、同じ性質なら元と 1 つの VMA になります。master（838bb60dc215 から）は
   分けたままにします。
-  1 つの VMA を 2 回分ける変更（`mprotect`、`madvise`、`mlock`、`mseal`、
-  `prctl(PR_SET_VMA)`、`userfaultfd` の登録とその解除）で 2 回目の分割だけを断られたときは、
-  その VMA を分けないままにします。Linux は 1 回目の分割を残し、同じ 2 つの VMA になりますが、ここの
-  マッピングはそれを 1 つの VMA と区別できません。
   `fs/suid_dumpable` に 2 を書いても何も記録しません。Linux は、2 には絶対パスかパイプの
   `kernel.core_pattern` が要ると記録します。ここには `kernel.core_pattern` がなく、その
   `core` はどちらでもないので、root としてダンプできるプロセスはコアを書きません。

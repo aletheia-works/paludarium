@@ -122,6 +122,11 @@
    7.0, so unit tests check that), each function's stack depth in the log's
    statistics, and a filter whose functions write a map's value through
    pointers to it and to their callers' stacks, which the case reads back.
+   bpf-prog-explained: what master writes after the line that says why it
+   refuses a program, at log level 1: of a jump out of its function, a
+   function that does not end in an exit or a jump, an instruction no path
+   reaches, a jump into the second half of a 64-bit constant, and a helper
+   a socket filter may not call. 7.0 writes none of it.
    bpf-prog-far: what Linux 7.0 decides or words otherwise than master, so
    each row of it: a function with two faults, of which master says first
    that BPF_LD_ABS or bpf_tail_call is in it; and a value's pointer moved
@@ -3181,6 +3186,40 @@ static struct prog_attr chained(int functions, int16_t bytes) {
     return attr(p, n);
 }
 
+/* A program refused, and what the log has from master's explanation of
+   it on, up to the statistics. */
+static void explained(const char *name, const struct insn *insns, unsigned count) {
+    struct prog_attr p = attr(insns, count);
+    memset(log_text, 0, sizeof log_text);
+    long fd = bpf(PROG_LOAD, &p, sizeof p);
+    say("%s: %ld", name, fd < 0 ? fd : 0);
+    if (fd >= 0) close((int)fd);
+    const char *line = strstr(log_text, "\nVerification failed: ");
+    if (!line) return;
+    for (line++; *line && strncmp(line, "processed ", 10);) {
+        const char *end = strchr(line, '\n');
+        int n = end ? (int)(end - line) : (int)strlen(line);
+        say("  |%.*s", n, line);
+        line += n + (end != NULL);
+    }
+}
+#define EXPLAINED(name, ...)                                    \
+    do {                                                        \
+        static const struct insn insns[] = {__VA_ARGS__};       \
+        explained(name, insns, COUNT(insns));                   \
+    } while (0)
+
+/* Every row here needs Linux master: the case is `latest`. */
+static int case_explained(void) {
+    EXPLAINED("a jump out of its function", I(0x05, 0, 0, 5, 0), MOV(0, 0), EXIT());
+    EXPLAINED("no exit at the end", MOV(0, 0), MOV(0, 0));
+    EXPLAINED("an unreachable instruction", MOV(0, 0), EXIT(), EXIT());
+    EXPLAINED("a jump into a 64-bit constant", I(0x15, 1, 0, 1, 0), I(0x18, 0, 0, 0, 7),
+              I(0, 0, 0, 0, 0), MOV(0, 0), EXIT());
+    EXPLAINED("a helper of another type", CALL(9), MOV(0, 0), EXIT());
+    return 0;
+}
+
 /* Every row here needs Linux master: the case is `latest`. */
 static int case_far(void) {
     int array = map(2, 4, 8, 1, 0);
@@ -5524,6 +5563,7 @@ int main(int argc, char **argv) {
     if (!strcmp(mode, "bpf-prog-acqrel")) return case_acqrel();
     if (!strcmp(mode, "bpf-prog-ldabs")) return case_ldabs();
     if (!strcmp(mode, "bpf-prog-calls")) return case_calls();
+    if (!strcmp(mode, "bpf-prog-explained")) return case_explained();
     if (!strcmp(mode, "bpf-prog-far")) return case_far();
     if (!strcmp(mode, "bpf-prog-rewrites")) return case_rewrites();
     if (!strcmp(mode, "bpf-prog-udp")) return case_udp();

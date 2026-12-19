@@ -334,7 +334,8 @@ impl Env {
         self.call(BPF, [0, ATTR, 128, 0, 0, 0])
     }
 
-    /// bpf-prog.c's `reason`: the log's line before "processed ".
+    /// bpf-prog.c's `reason`: the log's line before "processed ", or
+    /// before master's explanation.
     fn reason(&mut self) {
         let log = self.get(LOG, LOG_SIZE as usize);
         let end = log.iter().position(|&b| b == 0).unwrap_or(log.len());
@@ -347,7 +348,14 @@ impl Env {
             self.say("  log -".to_string());
             return;
         };
-        let end = at.saturating_sub(1);
+        // Master explains a refusal after its line, from an empty line and
+        // "Verification failed: " on.
+        let marker = b"\n\nVerification failed: ";
+        let end = text
+            .windows(marker.len())
+            .position(|w| w == marker)
+            .filter(|&e| e < at)
+            .unwrap_or(at.saturating_sub(1));
         let start = text[..end]
             .iter()
             .rposition(|&b| b == b'\n')
@@ -2180,6 +2188,92 @@ fn the_statistics_give_each_function_s_share() {
          subprog 1 (<unknown>) static insns_self 0 insns_total 0 stack 0\n"
             .to_owned()
             + &tail(0)
+    );
+}
+
+/// At level 1, master explains a refusal of the program's shape or of a
+/// helper the type may not use after its line (5ad746166341): its kind,
+/// why, the instruction with the two before and after it, and what to do.
+/// At level 4 alone it does not.
+#[test]
+fn a_refusal_of_the_shape_or_a_helper_is_explained_at_level_1() {
+    let mut e = Env::new();
+    let mut log = |insns: &[Insn], level: u32| {
+        e.put(LOG, &[0; 2048]);
+        let p = ProgAttr {
+            log_level: level,
+            ..ProgAttr::logged(insns.len() as u32)
+        };
+        let r = e.load_with(insns, &p);
+        let text = e.get(LOG, 2048);
+        let end = text.iter().position(|&b| b == 0).unwrap();
+        (r, String::from_utf8(text[..end].to_vec()).unwrap())
+    };
+    let tail = |n: u32| {
+        format!(
+            "processed {n} insns (limit 1000000) max_states_per_insn 0 total_states 0 peak_states 0 mark_read 0\n"
+        )
+    };
+    let out_of_range = [i(0x05, 0, 0, 5, 0), mov(0, 0), exit()];
+    assert_eq!(
+        log(&out_of_range, 1),
+        (
+            -22,
+            "jump out of range from insn 0 to 6\n\
+             \nVerification failed: Program Structure: Jump out of range\n\
+             \nReason:\n  \
+             Instruction 0 jumps to instruction 6, but subprogram 0 only contains instructions 0 through 2. A\n  \
+             branch target must stay inside the same subprogram.\n\
+             \nAt:\n  insn 0\n       | ^-- error: jump out of range\n  \
+             Instruction context:\n  >>> 0 | (05) goto pc+5\n      1 | (b7) r0 = 0\n      2 | (95) exit\n\
+             \nSuggestion:\n  \
+             Keep branch targets within the same subprogram, or use an explicit subprogram call.\n\n"
+                .to_owned()
+                + &tail(0)
+        )
+    );
+    // Not without level 1.
+    assert_eq!(
+        log(&out_of_range, 4).1,
+        "jump out of range from insn 0 to 6\nverification time 0 usec\nstack depth max 0\n\
+         subprog 0 (<unknown>) main insns_self 0 insns_total 0 stack 0\n"
+            .to_owned()
+            + &tail(0)
+    );
+    assert_eq!(
+        log(&[call(9), mov(0, 0), exit()], 1),
+        (
+            -22,
+            "program of this type cannot use helper bpf_skb_store_bytes#9\n\
+             \nVerification failed: Policy: Operation is not allowed\n\
+             \nReason:\n  \
+             The helper bpf_skb_store_bytes#9 is not allowed: this program type does not allow the helper.\n\
+             \nAt:\n  insn 0\n       | ^-- error: policy check failed for helper bpf_skb_store_bytes#9\n  \
+             Instruction context:\n  >>> 0 | (85) call bpf_skb_store_bytes#9\n      1 | (b7) r0 = 0\n      \
+             2 | (95) exit\n\
+             \nSuggestion:\n  \
+             Use a helper allowed for this program type, or move the logic to a compatible program type.\n\n"
+                .to_owned()
+                + &tail(1)
+        )
+    );
+    // The numbers as wide as the last's, and no line past the end.
+    let mut far = vec![mov(0, 0); 11];
+    far.extend([exit(), exit()]);
+    assert_eq!(
+        log(&far, 1),
+        (
+            -22,
+            "unreachable insn 12\n\
+             \nVerification failed: Program Structure: Unreachable instruction\n\
+             \nReason:\n  Instruction 12 is not reachable from the program entry point.\n\
+             \nAt:\n  insn 12\n       | ^-- error: unreachable instruction\n  \
+             Instruction context:\n      10 | (b7) r0 = 0\n      11 | (95) exit\n  >>> 12 | (95) exit\n\
+             \nSuggestion:\n  \
+             Remove the unreachable instruction or add valid control flow that reaches it.\n\n"
+                .to_owned()
+                + &tail(0)
+        )
     );
 }
 

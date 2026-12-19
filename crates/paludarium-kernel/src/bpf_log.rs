@@ -12,6 +12,7 @@ use std::borrow::Cow;
 const ENOSPC: Errno = Errno(28);
 
 /// `BPF_LOG_STATS` and `BPF_LOG_FIXED`, and every bit a level may have.
+const LEVEL1: u32 = 1;
 const STATS: u32 = 4;
 const FIXED: u32 = 8;
 const LEVELS: u32 = 15;
@@ -76,6 +77,12 @@ impl Log {
             return Err(Errno::EINVAL);
         }
         Ok(Log(chosen.copied().unwrap_or_default()))
+    }
+
+    /// Whether the caller asks for level 1 (`BPF_LOG_LEVEL1`), at which
+    /// master explains a refusal after its line.
+    pub(crate) fn wants_explanations(&self) -> bool {
+        self.0.level & LEVEL1 != 0
     }
 
     /// Whether the caller asks for the verifier's statistics.

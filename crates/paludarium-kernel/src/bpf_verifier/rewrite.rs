@@ -293,13 +293,13 @@ fn check_ranges(f: &Facts<'_>, kept: &[usize], patches: &[(usize, usize, usize)]
             lo = mid;
         }
     }
-    Err((
+    super::refuse(
         Errno::ENOMEM,
         format!(
             "insn {} cannot be patched due to 16-bit range",
             patches[hi - 1].2
         ),
-    ))
+    )
 }
 
 #[cfg(test)]

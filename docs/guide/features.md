@@ -8776,7 +8776,10 @@ kernel.
     Linux's `nla_find`, and give 0 for a message in pages.
 
 - The log (`log_level`, `log_buf`, `log_size`) gets the line that says
-  why a program was refused, in Linux master's words, and the "processed %d insns" line, in a fixed
+  why a program was refused, in Linux master's words, at level 1 master's
+  explanation after it for a refusal of the program's shape or of a helper
+  ("Verification failed: ", with the instructions around the one refused,
+  written as master's log writes them), and the "processed %d insns" line, in a fixed
   (`BPF_LOG_FIXED`) or rotating buffer; a log too small is `ENOSPC` and one
   that runs into an unmapped page `EFAULT`, with its text written from the
   start up to that page, in place of the load's result, and

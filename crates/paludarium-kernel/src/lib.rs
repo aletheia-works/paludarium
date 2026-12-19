@@ -33,6 +33,7 @@ mod aio;
 mod blocked;
 mod bpf;
 mod bpf_classic;
+mod bpf_explain;
 mod bpf_fs;
 mod bpf_info;
 mod bpf_interp;

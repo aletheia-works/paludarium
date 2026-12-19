@@ -1235,12 +1235,24 @@ still follow 7.0 and are moving to master
   program's map with a wrong instruction after the one that names it, it
   gives the hash's error, where here the instruction's comes first. The
   log has no trace of each instruction or state, which Linux
-  writes at levels 1 and 2, nor master's diagnostics after an error, so
-  its size (`log_true_size`) is smaller than Linux's. At
+  writes at levels 1 and 2, nor master's explanation after most refusals
+  (below), so its size (`log_true_size`) is smaller than Linux's. At
   level 1 Linux writes that trace and takes it back once it takes the
   program, so a log that runs into an unmapped page holds the trace's
   start before the page, where here it holds the start of the log's own
-  lines. Some lines are worded as master does and the test machines' 7.0
+  lines. At level 1 master explains a refusal after its line
+  (5ad746166341): "Verification failed: " with its kind and problem, the
+  reason, the instruction with the two before and after it as master's
+  log writes instructions, and what to do. It is being added here in
+  stages. So far it is written for the refusals of the program's shape (a
+  jump out of its function or of the program, a function that does not
+  end in an exit or a jump, an instruction no path reaches, a jump into
+  the second half of a 64-bit constant) and of a helper the type may not
+  call; the others have none yet. The test machines' 7.0 writes none of
+  it, so the native comparison reads the log only up to it, and the
+  `latest` case bpf-prog-explained checks it against master. A kfunc call
+  among the instructions written is `call <error>#%d`, as there is no
+  kernel BTF to name it from. Some lines are worded as master does and the test machines' 7.0
   does not, so only unit tests check them: a misaligned access has one
   offset for the pointer, not two, with a small negative one in decimal
   (022ac0750883), a sleepable program is "Program of this type cannot be

@@ -420,6 +420,7 @@ fn verify(
             processed: None,
             max_stack_depth: 0,
             functions: Vec::new(),
+            report: None,
         })
     } else {
         bpf_verifier::check_after(insns, options, &mut maps, || late(c, attr))
@@ -427,6 +428,16 @@ fn verify(
     let result = result.inspect_err(|rejection| {
         if !rejection.line.is_empty() {
             lines.push(rejection.line.clone());
+        }
+        // Master's explanation, which begins and ends with an empty line
+        // (the lines are joined with the newline it ends in).
+        if let Some(report) = rejection
+            .report
+            .as_ref()
+            .filter(|_| log.wants_explanations())
+        {
+            let text = report.text(insns);
+            lines.push(text.strip_suffix('\n').unwrap_or(&text).to_owned());
         }
     });
     let (processed, max, functions) = match &result {

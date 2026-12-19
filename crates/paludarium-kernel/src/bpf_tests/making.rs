@@ -17,7 +17,9 @@ const PROG_LOAD: u64 = 5;
 const INSNS: u64 = DATA + 0xa00;
 const GPL: u64 = DATA + 0xa80;
 const TEXT: u64 = DATA + 0xb00;
-const TEXT_SIZE: u32 = 256;
+/// To the page's end: master explains a refusal of the program's shape
+/// after its line, which a smaller log would cut (`ENOSPC`).
+const TEXT_SIZE: u32 = 0x500;
 const CAP_NET_ADMIN: u64 = 1 << 12;
 const CAP_PERFMON: u64 = 1 << 38;
 const CAP_BPF: u64 = 1 << 39;

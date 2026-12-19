@@ -816,8 +816,8 @@ still follow 7.0 and are moving to master
   buffer's head copies its bytes into the same page and holds it until it
   is read, as on Linux; one read is taken as freeing it at once, where
   Linux may free it a little after the read returns. The 4 KiB page Linux
-  falls back to when it has no 32 KiB one is not followed. A connection the host carries is cut into pieces of 32768
-  bytes. A datagram longer than its
+  falls back to when it has no 32 KiB one is not followed. A connection the
+  host carries is cut into pieces of 32768 bytes. A datagram longer than its
   socket ever sends (UDP, netlink, an AF_UNIX datagram or packet socket) is
   `EMSGSIZE` before a byte of it is read, as on Linux: only the checks Linux
   makes first come before it, such as an IPv6 route, netlink's permission

@@ -5265,7 +5265,7 @@ impl InetSocket {
         (v6, mtu): (bool, usize),
     ) -> Result<Option<Arc<PageHold>>, Errno> {
         let copied = |whole: bool| if whole { Ok(()) } else { Err(Errno::EFAULT) };
-        let Some(fragment) = fragment else {
+        let Some(fragment) = fragment.filter(|_| datagram_paged(len, v6)) else {
             return copied(fault.is_none()).map(|()| None);
         };
         let page = fragment.start();
@@ -9384,6 +9384,20 @@ fn pieces(goal: u32, tail: u64, mut page: u64, readable: u64, len: u64) -> (u64,
     }
     (copied, page, new)
 }
+/// What a UDP datagram's packet takes beside its bytes, of IPv6 if `v6`:
+/// its IP header, the UDP header, and the room for the link header (and an
+/// IPv6 fragment header) ([`datagram_parts`]).
+fn datagram_overhead(v6: bool) -> (usize, usize, usize) {
+    if v6 { (40, 8, 24) } else { (20, 8, 31) }
+}
+/// Whether any packet of a UDP datagram of `len` bytes, of IPv6 if `v6`,
+/// carries its bytes in page fragments ([`datagram_parts`]): none can when
+/// the whole datagram's head would take less than
+/// [`crate::skb::MAX_ALLOC`], as no packet carries more than all of it.
+fn datagram_paged(len: usize, v6: bool) -> bool {
+    let (ip, udp, room) = datagram_overhead(v6);
+    ip + udp + len + room >= crate::skb::MAX_ALLOC
+}
 /// The packets of a UDP datagram of `len` bytes, of IPv6 if `v6`, out
 /// through a device of MTU `mtu`, in order: how many of its bytes each
 /// carries, and whether it carries them in page fragments, as
@@ -9392,7 +9406,7 @@ fn pieces(goal: u32, tail: u64, mut page: u64, readable: u64, len: u64) -> (u64,
 /// part of the UDP header and bytes, and the room for the link header (and
 /// an IPv6 fragment header), as [`packet_truesizes`] counts them.
 fn datagram_parts(len: usize, v6: bool, mtu: usize) -> Vec<(usize, bool)> {
-    let (ip, udp, room) = if v6 { (40, 8, 24) } else { (20, 8, 31) };
+    let (ip, udp, room) = datagram_overhead(v6);
     let paged = |part: usize| ip + part + room >= crate::skb::MAX_ALLOC;
     if ip + udp + len <= mtu {
         return vec![(len, paged(udp + len))];

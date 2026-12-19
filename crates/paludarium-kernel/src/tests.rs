@@ -3443,6 +3443,57 @@ fn a_write_hint_ends_with_its_inode() {
 }
 
 #[test]
+fn a_write_hint_of_a_file_with_no_name_goes_at_its_last_close() {
+    let mut f = fixture();
+    let (none, tmpfs, dir, file, linked, empty, word) = (
+        DATA,
+        DATA + 0x10,
+        DATA + 0x20,
+        DATA + 0x40,
+        DATA + 0x60,
+        DATA + 0x80,
+        DATA + 0x800,
+    );
+    f.mem.write(GuestAddr(none), b"none\0").unwrap();
+    f.mem.write(GuestAddr(tmpfs), b"tmpfs\0").unwrap();
+    f.mem.write(GuestAddr(dir), b"/hint-gone\0").unwrap();
+    f.mem.write(GuestAddr(file), b"/hint-gone/f\0").unwrap();
+    f.mem.write(GuestAddr(linked), b"/hint-gone/l\0").unwrap();
+    f.mem.write(GuestAddr(empty), b"\0").unwrap();
+    f.mem.write_u64(GuestAddr(word), 2).unwrap();
+    assert_eq!(f.ret(83, &[dir, 0o755]), 0);
+    assert_eq!(f.ret(165, &[none, dir, tmpfs, 0, 0]), 0);
+    let hints_left = |f: &Fixture| !f.kernel.files.caches.write_hints.is_empty();
+    // A hint set after the file's last name went, through a description
+    // and a duplicate of it: the inode ends at the last close.
+    let fd = f.ret(2, &[file, 0o102, 0o644]);
+    assert_eq!(f.ret(87, &[file]), 0);
+    assert_eq!(f.ret(72, &[fd, 1036, word]), 0);
+    let dup = f.ret(32, &[fd]);
+    assert_eq!(f.ret(3, &[fd]), 0);
+    assert!(hints_left(&f));
+    assert_eq!(f.ret(3, &[dup]), 0);
+    assert!(!hints_left(&f));
+    // An `O_TMPFILE` file never had a name.
+    let fd = f.ret(2, &[dir, 0o20200002, 0o600]);
+    assert_eq!(f.ret(72, &[fd, 1036, word]), 0);
+    assert_eq!(f.ret(3, &[fd]), 0);
+    assert!(!hints_left(&f));
+    // Linked in, it keeps its inode and its hint.
+    let fd = f.ret(2, &[dir, 0o20200002, 0o600]);
+    assert_eq!(f.ret(72, &[fd, 1036, word]), 0);
+    assert_eq!(
+        f.ret(265, &[fd, empty, (-100i64) as u64, linked, 0x1000]),
+        0
+    );
+    assert_eq!(f.ret(3, &[fd]), 0);
+    let fd = f.ret(2, &[linked, 0, 0]);
+    f.mem.write_u64(GuestAddr(word), u64::MAX).unwrap();
+    assert_eq!(f.ret(72, &[fd, 1035, word]), 0);
+    assert_eq!(f.mem.read_u64(GuestAddr(word)).unwrap(), 2);
+}
+
+#[test]
 fn cachestat_counts_a_files_allocated_pages_in_a_range() {
     let mut f = fixture();
     let (path, range, out) = (DATA + 0x100, DATA + 0x200, DATA + 0x300);

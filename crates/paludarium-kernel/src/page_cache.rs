@@ -126,8 +126,8 @@ impl Drop for Hold {
         }
         // As a description's last close: the removal looks again after it
         // puts its end off, so one of the two sees the other.
-        if self.caches.notify.waiting() && !self.caches.held(self.key) {
-            self.caches.notify.last_closed(self.key);
+        if self.caches.closes_watched() && !self.caches.held(self.key) {
+            self.caches.last_closed(self.key);
         }
     }
 }
@@ -451,8 +451,8 @@ impl Drop for WriteAccess {
         drop(self.closing.take());
         // A program a process ran holds its file (Linux's `exe_file`): a
         // removed one ends once no process runs it, as with a last close.
-        if self.change < 0 && self.caches.notify.waiting() && !self.caches.held(self.key) {
-            self.caches.notify.last_closed(self.key);
+        if self.change < 0 && self.caches.closes_watched() && !self.caches.held(self.key) {
+            self.caches.last_closed(self.key);
         }
     }
 }
@@ -577,6 +577,17 @@ impl PageCaches {
     }
     /// Whether a description of file `key` is open, a [`Hold`] holds it,
     /// a program runs from it, or the kernel keeps an open of it.
+    /// Whether a last close has something to end: a removed file inotify
+    /// waits on, or a write hint of a file with no name.
+    fn closes_watched(&self) -> bool {
+        self.notify.waiting() || self.write_hints.ending()
+    }
+    /// The last description or hold of file `key` is gone: a removed
+    /// file ends now, for inotify and its write hint.
+    fn last_closed(&self, key: Key) {
+        self.notify.last_closed(key);
+        self.write_hints.closed(key);
+    }
     pub(crate) fn held(&self, key: Key) -> bool {
         let kept = self
             .kept
@@ -1601,7 +1612,7 @@ impl Drop for CoherentFile {
             .unwrap_or_else(PoisonError::into_inner)
             .remove(&id);
         if let Some((_, _, found)) = listed
-            && caches.notify.waiting()
+            && caches.closes_watched()
         {
             let key = found.get().copied().or_else(|| {
                 let stat = self.inner.stat().ok()?;
@@ -1610,7 +1621,7 @@ impl Drop for CoherentFile {
             if let Some(key) = key
                 && !caches.held(key)
             {
-                caches.notify.last_closed(key);
+                caches.last_closed(key);
             }
         }
     }
@@ -2119,13 +2130,15 @@ impl CoherentFs {
         let moving = self.inner.metadata(old, false).ok()?;
         (ending != (self.inner.device(old), moving.inode)).then_some(ending)
     }
-    /// The inode `ending` named ends with its last name, unless something
-    /// still holds it: its write hint goes.
+    /// The inode `ending` named ends with its last name, or at the last
+    /// close of what still holds it: its write hint goes then. Marked
+    /// first, so that a close meanwhile or the look here sees it.
     fn name_gone(&self, ending: Option<Key>) {
-        if let Some(key) = ending
-            && !self.caches.held(key)
-        {
-            self.caches.write_hints.forget(key);
+        if let Some(key) = ending {
+            self.caches.write_hints.nameless(key);
+            if !self.caches.held(key) {
+                self.caches.write_hints.forget(key);
+            }
         }
     }
     pub(crate) fn new(inner: Arc<dyn FileSystem>, caches: Arc<PageCaches>) -> Self {
@@ -2413,6 +2426,13 @@ impl HostFs for CoherentFs {
     }
     fn link_file(&self, file: &dyn FileHandle, new: &[u8]) -> Result<(), Errno> {
         self.inner.link_file(file, new)?;
+        if self.caches.write_hints.ending()
+            && let Ok(stat) = self.inner.metadata(new, false)
+        {
+            self.caches
+                .write_hints
+                .named((self.inner.device(new), stat.inode));
+        }
         self.caches.notify.linked(&*self.inner, new);
         Ok(())
     }
@@ -2701,5 +2721,45 @@ mod tests {
         fs.unlink(b"/e", false).unwrap();
         assert_eq!(hints.get(e), 5);
         drop(held);
+    }
+
+    #[test]
+    fn a_write_hint_held_past_its_last_name_goes_at_the_last_close() {
+        let caches = Arc::new(PageCaches::default());
+        let fs = CoherentFs::new(Arc::new(paludarium_vfs::MemFs::new()), Arc::clone(&caches));
+        let hints = &caches.write_hints;
+        let key = |path: &[u8]| (fs.device(path), fs.metadata(path, false).unwrap().inode);
+        let mut keys = Vec::new();
+        for (path, hint) in [(&b"/a"[..], 1), (b"/b", 2), (b"/c", 3), (b"/d", 4)] {
+            drop(fs.open(path, 0o102, 0o600).unwrap());
+            keys.push(key(path));
+            hints.set(key(path), hint);
+        }
+        let [a, b, c, d] = keys[..] else {
+            unreachable!()
+        };
+        // Two descriptions: the hint stays until the second is closed.
+        let first = fs.open(b"/a", 2, 0).unwrap();
+        let second = fs.open(b"/a", 0, 0).unwrap();
+        fs.unlink(b"/a", false).unwrap();
+        drop(first);
+        assert_eq!(hints.get(a), 1);
+        drop(second);
+        assert_eq!(hints.get(a), 0);
+        // A file a rename replaces while it is open.
+        let open = fs.open(b"/b", 0, 0).unwrap();
+        fs.rename(b"/c", b"/b").unwrap();
+        assert_eq!(hints.get(b), 2);
+        drop(open);
+        assert_eq!((hints.get(b), hints.get(c)), (0, 3));
+        // A hold without a description (a working directory's).
+        let hold = caches.hold_of(d);
+        fs.unlink(b"/d", false).unwrap();
+        assert_eq!(hints.get(d), 4);
+        drop(hold);
+        assert_eq!(hints.get(d), 0);
+        // A file still named keeps its hint after its last close.
+        drop(fs.open(b"/b", 2, 0).unwrap());
+        assert_eq!(hints.get(c), 3);
     }
 }

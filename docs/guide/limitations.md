@@ -793,9 +793,16 @@ still follow 7.0 and are moving to master
   if any page of it cannot, where Linux copies only what it needs, up to
   the page that faults. A `write`, `pwrite64` or `writev` to a regular
   file, a pipe or an AF_UNIX stream takes the bytes before such a page, as
-  on Linux, but one to another file (a terminal, an inet socket, among
-  others) gives `EFAULT`, where Linux's write to many of them takes the
-  bytes before the page and returns their count. A datagram longer than its
+  on Linux, but one to another file (a terminal, among others) gives
+  `EFAULT`, where Linux's write to many of them takes the bytes before the
+  page and returns their count. A TCP send takes the whole pieces before
+  the one with such a page, as Linux copies a piece at a time, but counts
+  each send's 32 KiB page fragments from a new page, after the unsent bytes
+  it goes on with. Linux's page fragment belongs to the thread, is shared
+  by its sockets, and goes on in a page while bytes copied into it before
+  are not yet read, so a send after another whose bytes are still unread
+  can stop at another count there. A connection the host carries is cut
+  into pieces of 32768 bytes. A datagram longer than its
   socket ever sends (UDP, netlink, an AF_UNIX datagram or packet socket) is
   `EMSGSIZE` before a byte of it is read, as on Linux: only the checks Linux
   makes first come before it, such as an IPv6 route, netlink's permission

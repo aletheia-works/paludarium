@@ -4429,6 +4429,16 @@ impl InetSocket {
     pub(crate) fn write_as(&self, buf: &[u8], ids: (u32, u32)) -> Result<usize, Errno> {
         self.send(buf, None, (Push::default(), None), ids)
     }
+    /// [`sent_before_fault`] with this TCP socket's size goal and unsent
+    /// bytes on its loopback connection, or for one the host carries with
+    /// [`crate::tcp_info::SND_MSS`] and none.
+    pub(crate) fn sent_before_fault(&self, readable: usize, len: usize) -> usize {
+        let (goal, tail) = Self::joined(&self.lock())
+            .map_or((crate::tcp_info::SND_MSS, 0), |(link, side)| {
+                link.send_room(side)
+            });
+        sent_before_fault(goal, tail, readable, len)
+    }
     /// Sends `bytes` as `push` says, the last of them urgent with
     /// `MSG_OOB`: a TCP socket
     /// never connected, or shut down for sending, is `EPIPE`; a failed one
@@ -8561,11 +8571,19 @@ pub(crate) fn dispatch(
                 let (bytes, faulted) = datagram_bytes(c, &[(a[1], len)], len);
                 return send(c, file, socket, (&bytes, faulted), a[3], to);
             }
-            let mut bytes = vec![0; len];
+            let take = stream_sendable(c, socket, &[(a[1], len)], len)?;
+            let mut bytes = vec![0; take];
             c.mem
                 .read(GuestAddr(a[1]), &mut bytes)
                 .map_err(|_| Errno::EFAULT)?;
-            send(c, file, socket, (&bytes, false), a[3], to)
+            send(
+                c,
+                file,
+                socket,
+                (&bytes, false),
+                cut_short(a[3], take, len),
+                to,
+            )
         }
         45 => {
             let len = crate::sockets::user_buffer(a[1], a[2])?;
@@ -8615,9 +8633,15 @@ pub(crate) fn dispatch(
                 .map_err(|_| Errno::EFAULT)?;
             let len = header.iov.iter().map(|&(_, len)| len).sum();
             let to = destination(c, socket, name.as_deref(), (len, a[2]))?;
+            let mut flags = a[2];
             let (bytes, faulted) = match header.memory() {
                 crate::files::Memory::Guest(segments) if socket.datagram => {
                     datagram_bytes(c, segments, len)
+                }
+                crate::files::Memory::Guest(segments) => {
+                    let take = stream_sendable(c, socket, segments, len)?;
+                    flags = cut_short(flags, take, len);
+                    (stream_bytes(c, segments, take)?, false)
                 }
                 memory => {
                     let mut bytes = Vec::new();
@@ -8633,7 +8657,7 @@ pub(crate) fn dispatch(
                 file,
                 socket,
                 (&bytes, past_packet, faulted),
-                a[2],
+                flags,
                 to,
                 &control,
             )
@@ -9065,6 +9089,92 @@ fn send(
     to: Option<SocketAddr>,
 ) -> Result<u64, Errno> {
     send_with(c, file, socket, (bytes, false, faulted), flags, to, &[])
+}
+/// The bytes of a TCP send of `len` that go when only its first `readable`
+/// can be read. `tcp_sendmsg_locked` copies a piece at a time, each whole
+/// or not at all (`copy_from_iter_full`), and returns the pieces before the
+/// one that faults. A piece ends where its buffer (`skb`) holds `goal`
+/// bytes, counting the `tail` bytes of an unsent one the send goes on in,
+/// or where the 32 KiB page fragment it is copied into ends; a new page
+/// comes when fewer than 32 bytes are left of one (`sk_page_frag_refill`).
+/// The fragment is taken as starting with that unsent buffer.
+pub(crate) fn sent_before_fault(goal: u32, tail: u64, readable: usize, len: usize) -> usize {
+    const FRAGMENT: u64 = 32 * 1024;
+    let goal = u64::from(goal.max(1));
+    let (readable, len) = (readable as u64, len as u64);
+    let (mut buffer, mut page) = (tail % goal, tail % FRAGMENT);
+    let mut copied = 0;
+    while copied < len {
+        if buffer == goal {
+            buffer = 0;
+        }
+        if page + 32 > FRAGMENT {
+            page = 0;
+        }
+        let piece = (goal - buffer).min(len - copied).min(FRAGMENT - page);
+        if copied + piece > readable {
+            break;
+        }
+        copied += piece;
+        buffer += piece;
+        page += piece;
+    }
+    copied as usize
+}
+/// How many bytes of `segments`, `len` in all, a TCP send takes: all of
+/// them when they can all be read, else the pieces before the fault
+/// ([`InetSocket::sent_before_fault`]), and with none of those the copy's
+/// `EFAULT`, which counts the fault as the copy takes it.
+fn stream_sendable(
+    c: &Context<'_>,
+    socket: &InetSocket,
+    segments: &[(u64, usize)],
+    len: usize,
+) -> Result<usize, Errno> {
+    if segments
+        .iter()
+        .all(|&(base, length)| c.mem.check_read(GuestAddr(base), length).is_ok())
+    {
+        return Ok(len);
+    }
+    let mut readable = 0;
+    for &(base, length) in segments {
+        let here = crate::inotify::readable(c, base, length);
+        readable += here;
+        if here < length || readable >= len {
+            break;
+        }
+    }
+    let error = segments
+        .iter()
+        .find_map(|&(base, length)| c.copy_checked(base, length, false).err())
+        .unwrap_or(Errno::EFAULT);
+    match socket.sent_before_fault(readable.min(len), len) {
+        0 => Err(error),
+        take => Ok(take),
+    }
+}
+/// The first `take` bytes of `segments`.
+fn stream_bytes(c: &Context<'_>, segments: &[(u64, usize)], take: usize) -> Result<Vec<u8>, Errno> {
+    let mut bytes = Vec::with_capacity(take);
+    for &(base, length) in segments {
+        let n = length.min(take - bytes.len());
+        if n == 0 {
+            break;
+        }
+        let start = bytes.len();
+        bytes.resize(start + n, 0);
+        c.mem
+            .read(GuestAddr(base), &mut bytes[start..])
+            .map_err(|_| Errno::EFAULT)?;
+    }
+    Ok(bytes)
+}
+/// A send's `flags` for the `take` of its `len` bytes that go: one cut
+/// short by a fault does not end a record, as `MSG_EOR` marks the buffer
+/// only once the whole message is copied.
+fn cut_short(flags: u64, take: usize, len: usize) -> u64 {
+    if take < len { flags & !MSG_EOR } else { flags }
 }
 /// The bytes of a datagram send from `segments`, `len` in all: at most one
 /// past the 65,535 any datagram may hold, which is enough for its length to

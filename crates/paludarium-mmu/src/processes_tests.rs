@@ -252,3 +252,63 @@ fn collapse_gives_the_parent_its_own_pages_and_leaves_a_forked_child_its_own() {
     p.read(GuestAddr(AT), &mut bytes[..1]).unwrap();
     assert_eq!(bytes[0], 1);
 }
+/// A file whose futexes are its own ([`PageSource::futex_file`]).
+struct FutexFile;
+impl PageSource for FutexFile {
+    fn read_at(&self, _: u64, buf: &mut [u8]) -> Result<usize, Errno> {
+        buf.fill(7);
+        Ok(buf.len())
+    }
+    fn size(&self) -> Option<u64> {
+        Some(4 * PAGE_SIZE)
+    }
+    fn identity(&self) -> (u64, u64) {
+        (5, 9)
+    }
+    fn futex_file(&self) -> bool {
+        true
+    }
+}
+#[test]
+fn file_key_names_the_file_and_the_offset_wherever_it_is_mapped() {
+    let source: Arc<dyn PageSource> = Arc::new(FutexFile);
+    let mut p = AddressSpace::new();
+    for (at, offset) in [(0x40000, 0), (0x80000, PAGE_SIZE)] {
+        p.map(
+            Some(GuestAddr(at)),
+            PAGE_SIZE,
+            Prot::READ,
+            MappingKind::File,
+        )
+        .unwrap();
+        p.back_with_file(GuestAddr(at), PAGE_SIZE, Arc::clone(&source), offset)
+            .unwrap();
+    }
+    assert_eq!(p.file_key(GuestAddr(0x40008)), Some(((5, 9), 8)));
+    assert_eq!(
+        p.file_key(GuestAddr(0x80008)),
+        Some(((5, 9), PAGE_SIZE + 8))
+    );
+    // A fork's mapping is the same file's.
+    let c = p.fork().unwrap();
+    assert_eq!(c.file_key(GuestAddr(0x40008)), Some(((5, 9), 8)));
+    // Memory of no file, and a file whose futexes are not its own.
+    struct Other;
+    impl PageSource for Other {
+        fn read_at(&self, _: u64, buf: &mut [u8]) -> Result<usize, Errno> {
+            Ok(buf.len())
+        }
+    }
+    p.map(
+        Some(GuestAddr(0xc0000)),
+        PAGE_SIZE,
+        Prot::READ,
+        MappingKind::File,
+    )
+    .unwrap();
+    p.back_with_file(GuestAddr(0xc0000), PAGE_SIZE, Arc::new(Other), 0)
+        .unwrap();
+    assert_eq!(p.file_key(GuestAddr(0xc0008)), None);
+    let anonymous = space();
+    assert_eq!(anonymous.file_key(GuestAddr(0x10008)), None);
+}

@@ -534,6 +534,15 @@ impl UtsFile {
             self.seen.load(Ordering::SeqCst)
         }
     }
+    /// Has `waiter` hear of what it shows changing: only the two whose
+    /// table entry has a `poll` change.
+    fn watch_wakes(&self, waiter: &Arc<paludarium_host::FirstWakes>) -> bool {
+        if !self.file.writable() {
+            return false;
+        }
+        self.machine.uts_watchers[usize::from(self.file == Uts::Domainname)].add(waiter);
+        true
+    }
 }
 
 /// A file of `/proc/sys/kernel`.
@@ -867,6 +876,8 @@ pub(crate) struct Machine {
     /// How often `kernel.hostname` and `kernel.domainname` changed, in any
     /// UTS namespace (`hostname_poll`, `domainname_poll`).
     uts_events: [AtomicU64; 2],
+    /// Who hears of each one's first change ([`FileHandle::watch_wakes`]).
+    uts_watchers: [paludarium_host::WakeWatchers; 2],
 }
 
 impl Default for Machine {
@@ -900,6 +911,7 @@ impl Default for Machine {
             max_map_count: Arc::new(AtomicI32::new(paludarium_mmu::DEFAULT_MAX_MAP_COUNT)),
             boot_id: std::sync::OnceLock::new(),
             uts_events: Default::default(),
+            uts_watchers: Default::default(),
         }
     }
 }
@@ -943,6 +955,7 @@ impl Machine {
     /// changed: who waits for its file hears of it (`uts_proc_notify`).
     pub(crate) fn uts_changed(&self, domain: bool, hub: &ReadinessHub) {
         self.uts_events[usize::from(domain)].fetch_add(1, Ordering::SeqCst);
+        self.uts_watchers[usize::from(domain)].woke(true, true);
         hub.changed();
     }
     /// Whether new leases may be taken (`leases_enable`).
@@ -3137,6 +3150,14 @@ impl FileHandle for SettingFile {
             crate::events::CHANGED_POLLMASK
         };
         Ok((mask, changes + 1, changes + 1))
+    }
+    /// A change of the host or domain name wakes both ways
+    /// (`proc_sys_poll_notify`); another file never wakes.
+    fn watch_wakes(&self, waiter: &Arc<paludarium_host::FirstWakes>) -> bool {
+        match &self.value {
+            Value::Uts(uts) => uts.watch_wakes(waiter),
+            _ => false,
+        }
     }
     /// The value and a newline, as much as fits, from the start; nothing
     /// from anywhere else (`__do_proc_dointvec`). A string is read from

@@ -6659,6 +6659,135 @@ static void futex_shared_show(const char *label, volatile unsigned *wait_at,
     printf("%s: private wake=%ld shared wake=%ld child status=%d\n", label, private, woke, status);
 }
 
+/* futex-file-key: a shared futex on a page that is still a file's own is
+   the file's, by its inode and the offset (get_futex_key's FUT_OFF_INODE), so
+   it is the same word in every process that maps the file, the program's own
+   segments included, private or shared, at any address. A page a write
+   copied is the process's own. Each wait and wake is bounded, so a word that
+   is not shared ends with a timeout rather than a hang. */
+static const volatile unsigned fk_rodata __attribute__((aligned(64))) = 7;
+static volatile unsigned fk_data __attribute__((aligned(4096))) = 7;
+
+/* Waits (shared) on `word` for its value 7, for 5 s at most: 0 if woken. */
+static int fk_wait(const volatile unsigned *word) {
+    struct timespec limit = {5, 0};
+    long r = syscall(SYS_futex, word, 0 /* FUTEX_WAIT */, 7, &limit, NULL, 0);
+    return r == 0 ? 0 : errno == ETIMEDOUT ? 3 : 1;
+}
+
+/* Wakes (shared) at `word` until a wake reaches a waiter, for `tries` ms at
+   most: what the last wake gave. */
+static long fk_wake(const volatile unsigned *word, int tries) {
+    long woke = 0;
+    for (int i = 0; i < tries && woke == 0; i++) {
+        woke = syscall(SYS_futex, word, 1 /* FUTEX_WAKE */, 1, NULL, NULL, 0);
+        if (woke == 0) usleep(1000);
+    }
+    return woke;
+}
+
+/* The program file's offset of `at`, from /proc/self/maps; -1 if none. */
+static long fk_file_offset(const volatile void *at) {
+    FILE *maps = fopen("/proc/self/maps", "r");
+    if (!maps) return -1;
+    char line[512];
+    long found = -1;
+    while (fgets(line, sizeof line, maps)) {
+        unsigned long start, end, offset;
+        if (sscanf(line, "%lx-%lx %*s %lx", &start, &end, &offset) != 3) continue;
+        if ((unsigned long)at >= start && (unsigned long)at < end) {
+            found = (long)((unsigned long)at - start + offset);
+            break;
+        }
+    }
+    fclose(maps);
+    return found;
+}
+
+/* A child waits on `wait_at` (the fork's own image, or, when `self` is
+   given, a new image of the same file that exec runs); the parent wakes at
+   `wake_at`. */
+static void fk_show(const char *label, const volatile unsigned *wait_at,
+                    const volatile unsigned *wake_at, const char *self, int tries) {
+    fflush(stdout);
+    pid_t child = fork();
+    if (child < 0) {
+        printf("%s: fork failed\n", label);
+        return;
+    }
+    if (!child) {
+        if (self) {
+            /* The running file itself: `self` may be a copy of it. */
+            char *arguments[] = {"/proc/self/exe", "futex-file-key-wait", (char *)self, NULL};
+            execv("/proc/self/exe", arguments);
+            _exit(2);
+        }
+        _exit(fk_wait(wait_at));
+    }
+    long woke = fk_wake(wake_at, tries);
+    int status;
+    waitpid(child, &status, 0);
+    printf("%s: wake=%ld child=%d\n", label, woke, WIFEXITED(status) ? WEXITSTATUS(status) : -1);
+}
+
+static int futex_file_key_case(const char *self) {
+    long offset = fk_file_offset(&fk_rodata);
+    printf("rodata in the file=%d\n", offset >= 0);
+    if (offset < 0) return 80;
+    fk_show("fork, own rodata", &fk_rodata, &fk_rodata, NULL, 2000);
+    fk_show("exec, own rodata", NULL, &fk_rodata, self, 2000);
+    int fd = open("/proc/self/exe", O_RDONLY);
+    if (fd < 0) return 81;
+    long page = offset & ~4095L;
+    char *private = mmap(NULL, 4096, PROT_READ, MAP_PRIVATE, fd, page);
+    char *shared = mmap(NULL, 4096, PROT_READ, MAP_SHARED, fd, page);
+    if (private == MAP_FAILED || shared == MAP_FAILED) return 82;
+    const volatile unsigned *by_private = (const volatile unsigned *)(private + (offset - page));
+    const volatile unsigned *by_shared = (const volatile unsigned *)(shared + (offset - page));
+    printf("mapped word=%u %u\n", *by_private, *by_shared);
+    fk_show("exec, private mapping", NULL, by_private, self, 2000);
+    fk_show("exec, shared mapping", NULL, by_shared, self, 2000);
+    fk_show("fork, private mapping to rodata", by_private, &fk_rodata, NULL, 2000);
+    /* A page each process has written is its own: no wake reaches. */
+    fk_data = 7;
+    fk_show("fork, written data", &fk_data, &fk_data, NULL, 300);
+    /* The child's read-only private mapping of the file is the file's until
+       it writes the page: then the page is the child's, and a wait on it is
+       the child's own. Each round, the parent wakes through its rodata. */
+    int go[2];
+    if (pipe(go)) return 83;
+    fflush(stdout);
+    pid_t child = fork();
+    if (child < 0) return 84;
+    if (!child) {
+        char *mine = mmap(NULL, 4096, PROT_READ, MAP_PRIVATE, fd, page);
+        if (mine == MAP_FAILED) _exit(2);
+        volatile unsigned *word = (volatile unsigned *)(mine + (offset - page));
+        int before = fk_wait(word);
+        if (mprotect(mine, 4096, PROT_READ | PROT_WRITE)) _exit(4);
+        *word = 7;
+        char byte = 1;
+        if (write(go[1], &byte, 1) != 1) _exit(5);
+        int after = fk_wait(word);
+        _exit(before * 16 + after);
+    }
+    long before = fk_wake(&fk_rodata, 2000);
+    char byte;
+    if (read(go[0], &byte, 1) != 1) return 85;
+    long after = fk_wake(&fk_rodata, 300);
+    int status;
+    waitpid(child, &status, 0);
+    int code = WIFEXITED(status) ? WEXITSTATUS(status) : -1;
+    printf("fork, private mapping written: before wake=%ld child=%d after wake=%ld child=%d\n",
+           before, code / 16, after, code % 16);
+    close(go[0]);
+    close(go[1]);
+    munmap(private, 4096);
+    munmap(shared, 4096);
+    close(fd);
+    return 0;
+}
+
 static int futex_shared_cases(void) {
     char *anonymous = mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
     if (anonymous == MAP_FAILED) return 80;
@@ -42668,6 +42797,25 @@ static int uts_sysctl_poll_case(void) {
         }
         result("waker", reaped(pid));
     }
+    /* An epoll tells of its files in the order they changed, and its own
+       poll polls them in that order until one is ready, which has seen its
+       change then, as Linux's ready list holds them. */
+    us_poll(host, 0);
+    us_poll(domain, 0);
+    int order = epoll_create1(0);
+    int order_host = us_add(order, host, EPOLLPRI, 6), order_domain = us_add(order, domain, EPOLLPRI, 7);
+    printf("order add=%d,%d", order_host, order_domain);
+    setdomainname("e", 1);
+    sethostname("twelfth", 7);
+    us_epoll("changed", order, 0);
+    int watcher = epoll_create1(0);
+    int watcher_host = us_add(watcher, host, EPOLLPRI, 8), watcher_domain = us_add(watcher, domain, EPOLLPRI, 9);
+    setdomainname("f", 1);
+    sethostname("thirteenth", 10);
+    int watched = us_poll(watcher, POLLIN);
+    int host_after = us_poll(host, POLLPRI), domain_after = us_poll(domain, POLLPRI);
+    printf(" watcher add=%d,%d poll=%#x host=%#x domain=%#x\n", watcher_host, watcher_domain, watched, host_after,
+           domain_after);
     return 0;
 }
 /* The poll-default case: the files whose file operations have no poll, which
@@ -58437,6 +58585,8 @@ int main(int argc, char **argv) {
     if (!strcmp(mode, "proc-other-child") && argc >= 5) return proc_other_child(argv);
     if (!strcmp(mode, "proc-at-read-child") && argc >= 5) return proc_at_read_child(argv);
     if (!strcmp(mode, "late-handler")) return late_handler_cases();
+    if (!strcmp(mode, "futex-file-key")) return futex_file_key_case(self);
+    if (!strcmp(mode, "futex-file-key-wait")) return fk_wait(&fk_rodata);
     if (!strcmp(mode, "futex-shared")) return futex_shared_cases();
     if (!strcmp(mode, "robust-list-after-exec")) {
         void *head = (void *)1;

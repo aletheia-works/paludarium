@@ -1421,6 +1421,9 @@ impl paludarium_mmu::PageSource for FilePages {
     fn identity(&self) -> (u64, u64) {
         self.cache.key
     }
+    fn futex_file(&self) -> bool {
+        true
+    }
     fn open_file(&self) -> usize {
         Arc::as_ptr(&self.file).cast::<()>() as usize
     }
@@ -1812,6 +1815,9 @@ impl CoherentFile {
 impl FileHandle for CoherentFile {
     fn readiness(&self) -> Result<(u32, u64, u64), Errno> {
         self.inner.readiness()
+    }
+    fn watch_wakes(&self, waiter: &Arc<paludarium_host::FirstWakes>) -> bool {
+        self.inner.watch_wakes(waiter)
     }
     /// The file opened again, in step with the same page cache, which
     /// `O_TRUNC` empties as an open by path does.

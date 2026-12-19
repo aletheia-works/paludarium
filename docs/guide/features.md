@@ -603,9 +603,14 @@ kernel.
   process's address space and the address, so a private wake never reaches
   another process. Process-shared mutexes and semaphores (Python's
   `multiprocessing`) work this way, as does the wake of a robust futex whose
-  owner ends. A shared operation on a read-only anonymous page is `EFAULT`,
-  and on a read-only private mapping's page of a file it names the file, as
-  a shared mapping's does. A wake wakes one waiter even when asked for 0 or fewer, as
+  owner ends. A shared operation on a read-only anonymous page is `EFAULT`.
+  On a page that is still a file's own (of a shared mapping, a read-only
+  private mapping, or a program's segment that execve mapped) it names the
+  file by its device and inode and the offset in it, as Linux names a page
+  of the file's page cache by its inode: a wake through any mapping of the
+  file reaches a waiter on any other, the same program's segments in other
+  processes too. A writable private page is copied by the operation's
+  write fault first, and then names the address space. A wake wakes one waiter even when asked for 0 or fewer, as
   Linux counts before it compares, and a private one does not look at the
   word's page. A timeout too long for Linux's nanoseconds waits until
   `KTIME_MAX`. A requeue wakes `val` waiters and moves up to `val2` more (the
@@ -767,6 +772,19 @@ kernel.
   before it, or `EFAULT` when there were none (`ep_send_events`). An event
   that crosses the end of the mapping has its mask written before its data
   faults, as `epoll_put_uevent` writes it.
+
+- An epoll keeps the files it watches on a ready list in the order Linux's
+  `rdllist` holds them: a file goes at its end when `epoll_ctl` finds it
+  ready and when it wakes, and keeps its place until it is polled.
+  `epoll_wait` takes them from the front: one that is not ready leaves the
+  list, a level-triggered report goes back at its end, and those it did not
+  get to stay in front (`ep_send_events`). A poll of the epoll itself polls
+  them in that order until one is ready, and takes off the list those that
+  are not (`__ep_eventpoll_poll`). An eventfd, or the `hostname` or
+  `domainname` file of `/proc/sys/kernel`, goes where its first wakeup
+  since it was last polled puts it, and a later one leaves it there;
+  another file goes as the epoll finds that it woke
+  ([limitations](./limitations)).
 
 - `pipe` and `pipe2` check their flags (`EINVAL`), make the pipe, take
   the two lowest free descriptors (`EMFILE`) and then write their numbers;

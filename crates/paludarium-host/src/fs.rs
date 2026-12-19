@@ -1,6 +1,72 @@
 //! Typed host filesystem boundary. Guest syscall numbers never cross it.
 use paludarium_types::Errno;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, PoisonError, Weak};
+
+/// The clock of wake-ups ([`wake_stamp`]).
+static WAKEUPS: AtomicU64 = AtomicU64::new(0);
+/// Now, on the clock of the machine's wake-ups, which only goes forward
+/// and is never 0: what a file stamps on the first wake-up a waiter has
+/// not looked at yet ([`FirstWakes`]), and what an epoll stamps on what it
+/// puts on its ready list, so that the list holds its files in the order
+/// Linux's `rdllist` does.
+pub fn wake_stamp() -> u64 {
+    WAKEUPS.fetch_add(1, Ordering::SeqCst) + 1
+}
+
+/// When a file first woke its waiters for input, and for output, since
+/// the waiter last looked ([`Self::take`]), by [`wake_stamp`]; 0 when it has
+/// not, as Linux's `ep_poll_callback` lists an item at its first wake-up
+/// and leaves it where it is at those after.
+#[derive(Default)]
+pub struct FirstWakes {
+    input: AtomicU64,
+    output: AtomicU64,
+}
+impl FirstWakes {
+    /// The first wake-ups for input and for output since the last look.
+    pub fn get(&self) -> (u64, u64) {
+        (
+            self.input.load(Ordering::SeqCst),
+            self.output.load(Ordering::SeqCst),
+        )
+    }
+    /// The waiter looked: what wakes it next is a first wake-up again.
+    pub fn take(&self) {
+        self.input.store(0, Ordering::SeqCst);
+        self.output.store(0, Ordering::SeqCst);
+    }
+}
+
+/// The waiters a file tells of its wake-ups ([`FileHandle::watch_wakes`]).
+#[derive(Default)]
+pub struct WakeWatchers(Mutex<Vec<Weak<FirstWakes>>>);
+impl WakeWatchers {
+    /// One more waiter to tell.
+    pub fn add(&self, waiter: &Arc<FirstWakes>) {
+        let mut waiters = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        waiters.retain(|w| w.strong_count() != 0);
+        waiters.push(Arc::downgrade(waiter));
+    }
+    /// The file woke its waiters for input, for output, or both: each that
+    /// had not heard of a wake-up that way since it last looked hears of
+    /// this one.
+    pub fn woke(&self, input: bool, output: bool) {
+        let at = wake_stamp();
+        let mut waiters = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        waiters.retain(|w| {
+            let Some(w) = w.upgrade() else {
+                return false;
+            };
+            for (moved, first) in [(input, &w.input), (output, &w.output)] {
+                if moved {
+                    let _ = first.compare_exchange(0, at, Ordering::SeqCst, Ordering::SeqCst);
+                }
+            }
+            true
+        });
+    }
+}
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct FileStat {
     pub inode: u64,
@@ -72,6 +138,14 @@ pub trait FileHandle: Send + Sync {
     /// for (`pollwake`, `ep_poll_callback`). Without, any change anywhere
     /// makes a wait look again.
     fn keyed_wakeups(&self) -> bool {
+        false
+    }
+    /// Has the file tell `waiter` of its first wake-ups since the waiter
+    /// last looked ([`FirstWakes`]), so that an epoll puts a file that woke
+    /// on its ready list at its first wake-up, as Linux's `rdllist` does;
+    /// false for a file that does not, which an epoll puts there when it
+    /// finds that it woke.
+    fn watch_wakes(&self, _waiter: &Arc<FirstWakes>) -> bool {
         false
     }
     fn as_any(&self) -> Option<&dyn std::any::Any> {

@@ -170,6 +170,7 @@ impl ReadinessHub {
         self.token.notify();
     }
 }
+pub(crate) use paludarium_host::wake_stamp;
 struct Counter {
     value: u64,
     input_epoch: u64,
@@ -180,6 +181,8 @@ pub(crate) struct EventCounter {
     semaphore: bool,
     flags: AtomicU32,
     hub: Arc<ReadinessHub>,
+    /// Who hears of its first wake-ups ([`FileHandle::watch_wakes`]).
+    watchers: paludarium_host::WakeWatchers,
     /// Its number in `/proc/self/fdinfo` (`eventfd-id`): the lowest one no
     /// other eventfd has, as Linux's `ida_alloc` gives it.
     id: u32,
@@ -209,6 +212,7 @@ impl EventCounter {
             semaphore: flags & 1 != 0,
             flags: AtomicU32::new(2 | flags & NONBLOCK),
             hub,
+            watchers: Default::default(),
             id: {
                 let mut ids = EVENTFD_IDS.lock().unwrap_or_else(PoisonError::into_inner);
                 let id = (0..).find(|id| !ids.contains(id)).unwrap_or(0);
@@ -241,6 +245,7 @@ impl EventCounter {
         s.value = s.value.saturating_add(1);
         s.input_epoch = s.input_epoch.wrapping_add(1);
         drop(s);
+        self.watchers.woke(true, false);
         self.hub.changed();
     }
 }
@@ -252,6 +257,10 @@ impl FileHandle for EventCounter {
             s.input_epoch,
             s.output_epoch,
         ))
+    }
+    fn watch_wakes(&self, waiter: &Arc<paludarium_host::FirstWakes>) -> bool {
+        self.watchers.add(waiter);
+        true
     }
     fn as_any(&self) -> Option<&dyn std::any::Any> {
         Some(self)
@@ -273,6 +282,7 @@ impl FileHandle for EventCounter {
             v
         };
         s.output_epoch = s.output_epoch.wrapping_add(1);
+        self.watchers.woke(false, true);
         buf[..8].copy_from_slice(&value.to_le_bytes());
         self.hub.changed();
         Ok(8)
@@ -294,6 +304,7 @@ impl FileHandle for EventCounter {
         // Linux eventfd wakes its poll callbacks for a successful write even
         // when the counter was already readable; ET consumes each callback.
         s.input_epoch = s.input_epoch.wrapping_add(1);
+        self.watchers.woke(true, false);
         s.value = next;
         self.hub.changed();
         Ok(8)

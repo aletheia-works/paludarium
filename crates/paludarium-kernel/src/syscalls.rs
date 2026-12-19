@@ -2394,8 +2394,8 @@ fn wait_ready(
 type Watched = (u32, i32, Option<(u64, u64)>);
 
 /// The events that wake a wait for input, and for output.
-const INPUT_KEYS: u32 = 0x1 | 0x2 | 0x40 | 0x80;
-const OUTPUT_KEYS: u32 = 0x4 | 0x100 | 0x200;
+pub(crate) const INPUT_KEYS: u32 = 0x1 | 0x2 | 0x40 | 0x80;
+pub(crate) const OUTPUT_KEYS: u32 = 0x4 | 0x100 | 0x200;
 
 /// The input and output generations of `file` if its wake-ups are keyed
 /// ([`FileHandle::keyed_wakeups`]).

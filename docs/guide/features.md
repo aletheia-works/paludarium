@@ -260,13 +260,17 @@ kernel.
   takes no lock against writes, so it can see part of a longer write made
   meanwhile; an error after a piece gives the bytes before it.
 
-- `read`, `write`, `readv`, `writev`, `lseek`, `getdents` and `getdents64` of a regular
-  file or a directory of tmpfs, `/dev/shm`, the host's directories or
-  memfd, and `preadv2` and `pwritev2` at the position, hold the
-  open file description's position lock for the whole call, as Linux's
-  `fdget_pos` takes `f_pos_lock`. Two threads sharing a description wait for
-  each other, so neither sees the position partway through a write that goes
-  in pieces, and each read or write takes a range of its own.
+- `read`, `write`, `readv`, `writev`, `lseek`, `getdents` and `getdents64`
+  of a regular file or a directory, and `preadv2` and `pwritev2` at the
+  position, hold the open file description's position lock for the whole
+  call, as Linux's `fdget_pos` takes `f_pos_lock`. That is every regular
+  file and directory: those of tmpfs, `/dev/shm`, the host's directories and
+  memfd, `/proc`'s and `/proc/sys`'s, a namespace's file, the `/dev`,
+  `/dev/pts` and `/dev/mqueue` directories and a queue's file. Two threads
+  sharing a description wait for each other, so neither sees the position
+  partway through a write that goes in pieces, or a `/proc` file's position
+  step back while a read gives back the byte it read to learn whether any is
+  left, and each read or write takes a range of its own.
 
 - Extended attributes stay with a file in memory, through hard links and
   renames and after its last name is gone. As on Linux, `user.*` is for regular
@@ -1670,7 +1674,8 @@ kernel.
   `UFFD_FEATURE_EXACT_ADDRESS`, `UFFD_FEATURE_MISSING_SHMEM`,
   `UFFD_FEATURE_MISSING_HUGETLBFS`, `UFFD_FEATURE_WP_HUGETLBFS_SHMEM`,
   `UFFD_FEATURE_WP_UNPOPULATED`, `UFFD_FEATURE_POISON`,
-  `UFFD_FEATURE_WP_ASYNC`, `UFFD_FEATURE_MOVE`, `UFFD_FEATURE_RWP`, and the events'
+  `UFFD_FEATURE_WP_ASYNC`, `UFFD_FEATURE_MOVE`, `UFFD_FEATURE_RWP`,
+  `UFFD_FEATURE_RWP_ASYNC` (which needs `UFFD_FEATURE_RWP`, `EINVAL`), and the events'
   `UFFD_FEATURE_EVENT_FORK`, `UFFD_FEATURE_EVENT_REMAP`,
   `UFFD_FEATURE_EVENT_REMOVE` and `UFFD_FEATURE_EVENT_UNMAP` (the `HUGETLBFS` ones as Linux reports them,
   though no hugetlbfs memory can be registered: `UFFDIO_REGISTER` does not
@@ -1771,7 +1776,20 @@ kernel.
   truncation or a hole punched ends it. `mprotect` keeps it; `fork`, `mremap`,
   `UFFDIO_UNREGISTER` and closing the file do with it as with write
   protection; and a page `UFFDIO_MOVE` brings into such a range is protected,
-  while one another fill brings in is not. With `UFFD_FEATURE_WP_ASYNC`, which brings
+  while one another fill brings in is not. With `UFFD_FEATURE_RWP_ASYNC`
+  an access to a protected page does not wait: it ends the page's
+  protection and goes on, as `do_uffd_rwp` does, an instruction's or the
+  kernel's, before any SIGBUS and for a `userfaultfd` of user faults alone
+  too, so that `PAGEMAP_SCAN`'s `PAGE_IS_ACCESSED` (below) tells which
+  pages were accessed. `UFFDIO_SET_MODE`, which Linux 7.0 does not have
+  and `UFFDIO_API` reports, turns it on or off at any time, as the
+  accesses read the `userfaultfd`'s features when they fault: the
+  `struct uffdio_set_mode` is read whole (`EFAULT`), no feature may be both
+  turned on and off, nor any but `UFFD_FEATURE_RWP_ASYNC` named (`EINVAL`),
+  which only a `userfaultfd` with `UFFD_FEATURE_RWP` turns on (`EINVAL`), of
+  an address space that still lives (`ESRCH`); turning it on ends every
+  wait, whose accesses then end their pages' protection, and
+  `/proc/<pid>/fdinfo` shows the features as they are. With `UFFD_FEATURE_WP_ASYNC`, which brings
   `UFFD_FEATURE_WP_UNPOPULATED` (as `/proc/<pid>/fdinfo` shows), a write
   to a write-protected page, an instruction's or a system call's, does not
   fault: it clears the page's protection and goes on, as `do_wp_page`
@@ -3939,11 +3957,11 @@ kernel.
   Landlock domain that leaves no `CLONE_NEWNS` (`EPERM`). A proc file system
   made so shows the PID namespace of the process that made it, and its
   descriptor keeps the detached mount until its last close
-  (`dissolve_on_fput`). `fspick` gives a context of a mount's superblock (at
-  the mount's root, `EINVAL`), whose `FSCONFIG_CMD_RECONFIGURE` changes the
-  flags named and tmpfs's options as `MS_REMOUNT` does (`EPERM` without
-  `CAP_SYS_ADMIN` over the superblock's user namespace, which also leaves
-  the context failed, `EBUSY` from then on).
+  (`dissolve_on_fput`). `fspick` gives a context of a mount's superblock
+  (`EINVAL` anywhere but its root), whose `FSCONFIG_CMD_RECONFIGURE`
+  changes the flags named and tmpfs's options as `MS_REMOUNT` does (`EPERM`
+  without `CAP_SYS_ADMIN` over the superblock's user namespace, which also
+  leaves the context failed, `EBUSY` from then on).
 
 - `mount_setattr` (Linux master's) checks its flags (`EINVAL`), then its
   `struct mount_attr` (`E2BIG` beyond a page or for bytes past it that
@@ -7191,8 +7209,8 @@ kernel.
   Linux master's `do_pagemap_scan` does (Linux 7.0 differs, see limitations):
   - The categories are `PAGE_IS_WPALLOWED`, `WRITTEN`, `FILE`, `PRESENT`,
     `SWAPPED` (a guard, poison or uffd-wp marker), `PFNZERO`, `SOFT_DIRTY`
-    and `GUARD`, from the same state as the entries, and `HUGE` and
-    `ACCESSED`, which no page has.
+    and `GUARD`, from the same state as the entries, `HUGE`, which no page
+    has, and `ACCESSED`.
     - `PAGE_IS_WPALLOWED`: the VMA is registered for write protection by a
       `userfaultfd` with `UFFD_FEATURE_WP_ASYNC`, and is not private
       anonymous memory or has `UFFD_FEATURE_WP_UNPOPULATED`.
@@ -7200,6 +7218,11 @@ kernel.
       registered for write protection: an empty one, also where there is no
       page table, and a present page or marker without uffd-wp. In any other
       VMA no page is written.
+    - `PAGE_IS_ACCESSED`: a present page or marker that is not protected
+      from any access, in a VMA registered for read-write protection
+      (`UFFDIO_REGISTER_MODE_RWP`): one accessed since `UFFDIO_RWPROTECT`
+      protected it, with `UFFD_FEATURE_RWP_ASYNC`. An empty one is not, and
+      in any other VMA no page is.
   - A page is matched by `category_mask`, `category_anyof_mask` and
     `category_inverted`, and reported with the categories of `return_mask`.
     Pages that meet with the same categories are joined into one region.

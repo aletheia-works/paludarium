@@ -223,12 +223,15 @@ master の動作を確かめており、本物のカーネルとは比べてい�
   その間の長い書き込みの一部が見えることがあります。途中の 1 MiB の後でエラーになったときは、
   その前までのバイト数を返します。
 
-- tmpfs、`/dev/shm`、ホストのディレクトリ、memfd の通常のファイルとディレクトリの `read`、`write`、
-  `readv`、`writev`、`lseek`、`getdents`、`getdents64` と、
-  位置を使う `preadv2` と `pwritev2` は、Linux の `fdget_pos` が `f_pos_lock` を取るのと同じく、
-  呼び出しのあいだオープンファイル記述の位置のロックを握ります。同じ記述を使う 2 つのスレッドは
-  互いを待つので、何回かに分けて書く書き込みの途中の位置はどちらにも見えず、読み込みと書き込みは
-  それぞれ自分の範囲を取ります。
+- 通常のファイルとディレクトリの `read`、`write`、`readv`、`writev`、`lseek`、`getdents`、
+  `getdents64` と、位置を使う `preadv2` と `pwritev2` は、Linux の `fdget_pos` が
+  `f_pos_lock` を取るのと同じく、呼び出しのあいだオープンファイル記述の位置のロックを握ります。
+  tmpfs、`/dev/shm`、ホストのディレクトリ、memfd のもの、`/proc` と `/proc/sys` のもの、
+  名前空間のファイル、`/dev`、`/dev/pts`、`/dev/mqueue` のディレクトリ、キューのファイルと、
+  すべての通常のファイルとディレクトリが握ります。同じ記述を使う 2 つのスレッドは互いを待つので、
+  何回かに分けて書く書き込みの途中の位置も、残りがあるかを知るために 1 バイト読んで戻す `/proc`
+  のファイルの読み込みで位置が戻るところも、どちらにも見えず、読み込みと書き込みはそれぞれ自分の
+  範囲を取ります。
 
 - 拡張属性はメモリ上のファイルとともに保持し、ハードリンクや名前の変更のあとも、
   最後の名前がなくなったあとも残ります。Linux と同じく、`user.*` は通常のファイル、
@@ -1467,7 +1470,8 @@ master の動作を確かめており、本物のカーネルとは比べてい�
   `UFFD_FEATURE_EXACT_ADDRESS`、`UFFD_FEATURE_MISSING_SHMEM`、
   `UFFD_FEATURE_MISSING_HUGETLBFS`、`UFFD_FEATURE_WP_HUGETLBFS_SHMEM`、
   `UFFD_FEATURE_WP_UNPOPULATED`、`UFFD_FEATURE_POISON`、`UFFD_FEATURE_WP_ASYNC`、
-  `UFFD_FEATURE_MOVE`、`UFFD_FEATURE_RWP`、それにイベントの `UFFD_FEATURE_EVENT_FORK`、
+  `UFFD_FEATURE_MOVE`、`UFFD_FEATURE_RWP`、`UFFD_FEATURE_RWP_ASYNC`（`UFFD_FEATURE_RWP` が
+  要ります。なければ `EINVAL`）、それにイベントの `UFFD_FEATURE_EVENT_FORK`、
   `UFFD_FEATURE_EVENT_REMAP`、`UFFD_FEATURE_EVENT_REMOVE`、
   `UFFD_FEATURE_EVENT_UNMAP` で（`HUGETLBFS` の
   ものは Linux と同じく示しますが、`UFFDIO_REGISTER` は hugetlb のマッピングを受け付けないので、
@@ -1553,7 +1557,17 @@ master の動作を確かめており、本物のカーネルとは比べてい�
   ないページは保護されず、`MADV_DONTNEED`、切り詰め、穴あけで保護は終わります。`mprotect` は
   保護を残し、`fork`、`mremap`、`UFFDIO_UNREGISTER`、ファイルを閉じることは書き込み保護と同じに
   扱います。`UFFDIO_MOVE` がそのような範囲に移したページは保護され、ほかの操作が埋めたページは
-  保護されません。
+  保護されません。`UFFD_FEATURE_RWP_ASYNC` では、保護されたページへのアクセスは待たず、
+  `do_uffd_rwp` と同じくそのページの保護を外して進みます。命令のアクセスもカーネルのアクセスも、
+  SIGBUS より先にそうなり、ユーザーのフォールトだけの `userfaultfd` でも同じです。そのため
+  `PAGEMAP_SCAN` の `PAGE_IS_ACCESSED`（後述）で、アクセスされたページがわかります。
+  `UFFDIO_SET_MODE`（Linux 7.0 にはなく、`UFFDIO_API` が示します）は、これをいつでも
+  オンやオフにします。アクセスはフォールトのときに `userfaultfd` の機能を読むからです。
+  `struct uffdio_set_mode` は全体を読み（`EFAULT`）、オンとオフの両方にする機能と、
+  `UFFD_FEATURE_RWP_ASYNC` 以外の機能は受け付けず（`EINVAL`）、オンにできるのは
+  `UFFD_FEATURE_RWP` を持つ `userfaultfd` だけで（`EINVAL`）、アドレス空間がまだ
+  なければなりません（`ESRCH`）。オンにするとすべての待ちが終わり、そのアクセスはやり直すときに
+  ページの保護を外します。`/proc/<pid>/fdinfo` は今の機能を示します。
   `UFFD_FEATURE_WP_ASYNC`（`/proc/<pid>/fdinfo` が示すとおり
   `UFFD_FEATURE_WP_UNPOPULATED` を伴います）では、書き込み保護されたページへの
   書き込みは、命令のものもシステムコールのものもフォールトせず、`do_wp_page` と
@@ -3332,10 +3346,9 @@ master の動作を確かめており、本物のカーネルとは比べてい�
   見ます（`EPERM`）。こうして作った proc ファイルシステムは作ったプロセスの PID 名前空間を
   見せ、そのディスクリプタは最後に閉じるまで切り離されたマウントを保ちます
   （`dissolve_on_fput`）。`fspick` はマウントのスーパーブロックのコンテキストを返し
-  （マウントのルートでなければ `EINVAL`）、その `FSCONFIG_CMD_RECONFIGURE` は、
-  名前を挙げたフラグと tmpfs の
-  オプションを `MS_REMOUNT` と同じく変えます（スーパーブロックのユーザー名前空間に
-  対する `CAP_SYS_ADMIN` がなければ `EPERM` で、コンテキストは失敗した状態になり、
+  （マウントのルートでなければ `EINVAL`）、その `FSCONFIG_CMD_RECONFIGURE` は、名前を挙げた
+  フラグと tmpfs のオプションを `MS_REMOUNT` と同じく変えます（スーパーブロックの
+  ユーザー名前空間に対する `CAP_SYS_ADMIN` がなければ `EPERM` で、コンテキストは失敗した状態になり、
   それからは `EBUSY` です）。
 
 - `mount_setattr`（Linux master のもの）は、フラグ（`EINVAL`）、次に
@@ -6045,7 +6058,7 @@ master の動作を確かめており、本物のカーネルとは比べてい�
   ページを種類で探します（Linux 7.0 との違いは制限事項を参照）。
   - 種類は `PAGE_IS_WPALLOWED`、`WRITTEN`、`FILE`、`PRESENT`、`SWAPPED`（ガード、
     ポイズン、uffd-wp のマーカー）、`PFNZERO`、`SOFT_DIRTY`、`GUARD` で、エントリーと
-    同じ状態から決まります。`HUGE` と `ACCESSED` もありますが、そのページはありません。
+    同じ状態から決まります。`HUGE` もありますが、そのページはありません。それに `ACCESSED` です。
     - `PAGE_IS_WPALLOWED`：VMA が `UFFD_FEATURE_WP_ASYNC` を持つ `userfaultfd` に
       書き込み保護で登録されていて、プライベートな匿名メモリでないか、
       `UFFD_FEATURE_WP_UNPOPULATED` を持ちます。
@@ -6053,6 +6066,10 @@ master の動作を確かめており、本物のカーネルとは比べてい�
       いないページです。空のページ（ページテーブルのないところも）と、uffd-wp の
       ない存在するページやマーカーです。ほかの VMA には書き込まれたページは
       ありません。
+    - `PAGE_IS_ACCESSED`：読み書きの保護に登録された VMA（`UFFDIO_REGISTER_MODE_RWP`）の
+      中の、どのアクセスからも保護されていない存在するページやマーカーです。
+      `UFFD_FEATURE_RWP_ASYNC` で、`UFFDIO_RWPROTECT` が保護したあとにアクセスされた
+      ページがこれです。空のページは違い、ほかの VMA にはそのページはありません。
   - ページは `category_mask`、`category_anyof_mask`、`category_inverted` で選ばれ、
     `return_mask` の種類で知らされます。同じ種類で接するページは 1 つの領域に
     まとまります。

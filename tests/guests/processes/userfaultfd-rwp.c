@@ -5,11 +5,16 @@
    mprotect, MADV_DONTNEED, a hole punched into a memfd, its truncation,
    MADV_REMOVE, UFFDIO_COPY, UFFDIO_MOVE, fork and mremap do to the protection
    (the bits of /proc/self/pagemap, the `ur` of smaps), unregistering and
-   closing, fork's event, and SIGBUS rather than a message. On a kernel without
-   the mode it prints what UFFDIO_API gives and ends. UFFD_FEATURE_RWP_ASYNC and
-   UFFDIO_SET_MODE are left out, as the emulator does not have them, and
-   MADV_COLLAPSE, which needs huge pages. It runs as root, for a userfaultfd that
-   the kernel's own faults reach (CAP_SYS_PTRACE). */
+   closing, fork's event, and SIGBUS rather than a message; UFFD_FEATURE_RWP_ASYNC,
+   with which an access ends its page's protection rather than waiting, and
+   UFFDIO_SET_MODE, which turns it on and off, with their errors, the whole of
+   what UFFDIO_API and fdinfo report, and PAGEMAP_SCAN's PAGE_IS_ACCESSED; and
+   where PAGEMAP_SCAN of master differs from 7.0 outside the mode: which pages
+   are written in memory no userfaultfd registered, an unknown ioctl, and a scan
+   once the address space is gone. On a kernel without the mode it prints what
+   UFFDIO_API gives and ends. MADV_COLLAPSE is left out, as it needs huge
+   pages. It runs as root, for a userfaultfd that the kernel's own faults reach
+   (CAP_SYS_PTRACE). */
 #define _GNU_SOURCE
 #include <errno.h>
 #include <fcntl.h>
@@ -29,6 +34,8 @@
 #include <unistd.h>
 #define PAGE 4096
 #define RWP_FEATURE (1ULL << 17)
+#define RWP_ASYNC (1ULL << 18)
+#define WP_ASYNC (1ULL << 15)
 #define EVENT_FORK (1ULL << 1)
 #define SIGBUS_FEATURE (1ULL << 7)
 #define API 0xc018aa3f
@@ -38,6 +45,13 @@
 #define MOVE 0xc028aa05
 #define WRITEPROTECT 0xc018aa06
 #define RWPROTECT 0xc018aa09
+#define SET_MODE 0x4010aa0a
+#define PAGEMAP_SCAN 0xc0606610
+#define IS_WPALLOWED 1
+#define IS_WRITTEN 2
+#define IS_PRESENT 8
+#define IS_ACCESSED (1 << 9)
+struct region { uint64_t start, end, categories; };
 struct msg { uint8_t event, r1; uint16_t r2; uint32_t r3; uint64_t flags, address; uint32_t ptid, pad; };
 
 static const char *err(long r) {
@@ -161,6 +175,134 @@ static void *read_fork(void *arg) {
     f->child = (int)(uint32_t)m.flags;
     return NULL;
 }
+static long set_mode(int fd, uint64_t enable, uint64_t disable) {
+    uint64_t m[2] = {enable, disable};
+    return ioctl(fd, SET_MODE, m);
+}
+/* PAGEMAP_SCAN of the `pages` pages at `at` on `pm`, for the pages with the
+   categories `want` once `inverted` are turned over, any of `any`, reporting
+   `report`: its result and the regions, as offsets from `at` in pages. */
+static void scan(const char *what, int pm, char *at, long pages, uint64_t inverted,
+                 uint64_t want, uint64_t any, uint64_t report) {
+    struct region vec[8];
+    uint64_t a[12] = {96, 0, (uintptr_t)at, (uintptr_t)at + pages * PAGE, 0,
+                      (uintptr_t)vec, 8, 0, inverted, want, any, report};
+    long r = ioctl(pm, PAGEMAP_SCAN, a);
+    printf("%s: %s", what, err(r));
+    for (long i = 0; i < r; i++)
+        printf(" [%ld,%ld)%#llx", (long)(vec[i].start - (uintptr_t)at) / PAGE,
+               (long)(vec[i].end - (uintptr_t)at) / PAGE, (unsigned long long)vec[i].categories);
+    printf("\n");
+}
+/* The API line of the userfaultfd's fdinfo, ioctls and all. */
+static void api_line(const char *what, int fd) {
+    char path[64], line[256];
+    snprintf(path, sizeof path, "/proc/self/fdinfo/%d", fd);
+    FILE *f = fopen(path, "r");
+    while (f && fgets(line, sizeof line, f))
+        if (!strncmp(line, "API:", 4))
+            printf("%s: %s", what, line);
+    if (f)
+        fclose(f);
+}
+static void *read_one(void *arg) {
+    volatile char *at = arg;
+    return (void *)(uintptr_t)*at;
+}
+/* UFFD_FEATURE_RWP_ASYNC and UFFDIO_SET_MODE. */
+static void asynchronous(int out) {
+    int fd = syscall(SYS_userfaultfd, O_NONBLOCK | O_CLOEXEC);
+    uint64_t api[3] = {0xaa, RWP_ASYNC, 0};
+    printf("async alone: %s", err(ioctl(fd, API, api)));
+    printf(" -> %llx %llx %llx\n", (unsigned long long)api[0], (unsigned long long)api[1],
+           (unsigned long long)api[2]);
+    close(fd);
+    fd = syscall(SYS_userfaultfd, O_NONBLOCK | O_CLOEXEC);
+    printf("set mode before API: %s\n", err(set_mode(fd, 0, 0)));
+    uint64_t both[3] = {0xaa, RWP_FEATURE | RWP_ASYNC, 0};
+    printf("async API: %s", err(ioctl(fd, API, both)));
+    printf(" -> %llx %llx %llx\n", (unsigned long long)both[0], (unsigned long long)both[1],
+           (unsigned long long)both[2]);
+    api_line("async fdinfo", fd);
+    int pm = open("/proc/self/pagemap", O_RDONLY);
+    char *a = area(4);
+    printf("async register: %s\n", err(reg(fd, a, 4 * PAGE, 8, NULL)));
+    scan("accessed before", pm, a, 4, 0, 0, IS_PRESENT | IS_ACCESSED, IS_PRESENT | IS_ACCESSED);
+    printf("async protect: %s\n", err(rwp(fd, a, 4 * PAGE, 1)));
+    scan("accessed protected", pm, a, 4, 0, 0, IS_PRESENT | IS_ACCESSED, IS_PRESENT | IS_ACCESSED);
+    try("async read", a, 0);
+    try("async write", a + 2 * PAGE, 1);
+    printf("async write(2): %s\n", err(write(out, a + 3 * PAGE, 1)));
+    int states[4];
+    for (int i = 0; i < 4; i++)
+        states[i] = bits(a + i * PAGE);
+    printf("async pagemap: %d %d %d %d\n", states[0], states[1], states[2], states[3]);
+    struct pollfd p = {fd, POLLIN, 0};
+    printf("async poll: %d\n", poll(&p, 1, 0));
+    /* The pages not accessed since, as a scan for them asks. */
+    scan("not accessed", pm, a, 4, IS_ACCESSED, IS_ACCESSED | IS_PRESENT, 0, IS_ACCESSED);
+    scan("accessed", pm, a, 4, 0, IS_ACCESSED, 0, IS_ACCESSED | IS_WRITTEN | IS_WPALLOWED);
+    /* Its errors. */
+    printf("set mode both: %s\n", err(set_mode(fd, RWP_ASYNC, RWP_ASYNC)));
+    printf("set mode other: %s\n", err(set_mode(fd, WP_ASYNC, 0)));
+    printf("set mode other off: %s\n", err(set_mode(fd, 0, WP_ASYNC)));
+    printf("set mode unknown: %s\n", err(set_mode(fd, 1ULL << 40, 0)));
+    printf("set mode null: %s\n", err(ioctl(fd, SET_MODE, NULL)));
+    int plain = syscall(SYS_userfaultfd, O_NONBLOCK | O_CLOEXEC);
+    uint64_t none[3] = {0xaa, 0, 0};
+    ioctl(plain, API, none);
+    printf("set mode without rwp: %s\n", err(set_mode(plain, RWP_ASYNC, 0)));
+    printf("set mode off without rwp: %s\n", err(set_mode(plain, 0, RWP_ASYNC)));
+    printf("set mode nothing: %s\n", err(set_mode(plain, 0, 0)));
+    close(plain);
+    /* Off: an access waits, until turning it on ends the wait. */
+    printf("set mode off: %s\n", err(set_mode(fd, 0, RWP_ASYNC)));
+    api_line("off fdinfo", fd);
+    printf("protect again: %s\n", err(rwp(fd, a + PAGE, PAGE, 1)));
+    pthread_t t;
+    pthread_create(&t, NULL, read_one, a + PAGE);
+    struct msg m = {0};
+    p.revents = 0;
+    printf("off poll: %d\n", poll(&p, 1, 3000));
+    long n = read(fd, &m, sizeof m);
+    printf("off message: %ld flags %#llx at %ld\n", n, (unsigned long long)m.flags,
+           (long)(m.address - (uintptr_t)a) / PAGE);
+    printf("set mode on: %s\n", err(set_mode(fd, RWP_ASYNC, 0)));
+    void *seen;
+    pthread_join(t, &seen);
+    printf("woken read: %c, pagemap %d\n", (char)(uintptr_t)seen, bits(a + PAGE));
+    close(pm);
+    close(fd);
+}
+/* Where PAGEMAP_SCAN of master differs from 7.0 with no userfaultfd: no page
+   is written outside a VMA registered for write protection, PAGE_IS_ACCESSED
+   is a category, an unknown ioctl is ENOTTY, and a scan of an address space
+   that is gone is ESRCH. */
+static void scan_outside(void) {
+    int pm = open("/proc/self/pagemap", O_RDONLY);
+    char *a = area(3);
+    a[0] = 'a';
+    volatile char c = a[PAGE];
+    (void)c;
+    const uint64_t kinds = IS_WPALLOWED | IS_WRITTEN | IS_PRESENT;
+    scan("unregistered", pm, a, 3, 0, 0, kinds, kinds);
+    printf("unknown ioctl: %s\n", err(ioctl(pm, _IO('f', 0x20), 0)));
+    scan("accessed outside", pm, a, 3, 0, 0, kinds, IS_ACCESSED);
+    pid_t child = fork();
+    if (child == 0) {
+        pause();
+        _exit(0);
+    }
+    char path[64];
+    snprintf(path, sizeof path, "/proc/%d/pagemap", child);
+    int gone = open(path, O_RDONLY);
+    kill(child, SIGKILL);
+    waitpid(child, NULL, 0);
+    scan("gone", gone, a, 3, 0, 0, kinds, kinds);
+    close(gone);
+    close(pm);
+}
+
 int main(void) {
     setvbuf(stdout, NULL, _IONBF, 0);
     struct sigaction sa = {0};
@@ -355,5 +497,8 @@ int main(void) {
     try("sigbus read", u, 0);
     try("sigbus write", u, 1);
     printf("sigbus write(2): %s\n", err(write(pipes[1], u, 1)));
+    close(fd);
+    asynchronous(pipes[1]);
+    scan_outside();
     return 0;
 }

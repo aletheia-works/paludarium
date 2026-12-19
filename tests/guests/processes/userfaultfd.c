@@ -385,8 +385,10 @@ static int case_calls(void) {
     printf("API: %s", err(ioctl(fd, UFFDIO_API, &api)));
     uint64_t used = UFFD_FEATURE_MISSING_SHMEM | UFFD_FEATURE_SIGBUS | UFFD_FEATURE_THREAD_ID |
                     UFFD_FEATURE_EXACT_ADDRESS;
+    /* Without UFFDIO_SET_MODE's bit (0xa), which only Linux master has:
+       userfaultfd-rwp prints the whole. */
     printf(" -> %llx features=%d %llx\n", (unsigned long long)api.api,
-           (api.features & used) == used, (unsigned long long)api.ioctls);
+           (api.features & used) == used, (unsigned long long)(api.ioctls & ~(1ULL << 0xa)));
     api = (struct uffdio_api){UFFD_API, 0, 0};
     printf("API again: %s", err(ioctl(fd, UFFDIO_API, &api)));
     printf(" -> %llx %llx %llx\n", (unsigned long long)api.api,

@@ -100,8 +100,9 @@ still follow 7.0 and are moving to master
   `VM_IO | VM_PFNMAP`, so `mlock` does not fill it, `MADV_DONTNEED` is
   `EINVAL`, `get_user_pages` never reaches it, and its pages 1 and 3 are a bus
   error. `[vdso]` has the 3 pages a build of 7.4-rc7 has, where the test
-  machines' 7.0 has 2, so `VmLib` differs too; the last is zeros here. In a time namespace, Linux brings `[vvar]`'s page 1 in with its page
-  0; here page 0 comes in alone, so `VmRSS` is a page less and page 1 cannot be
+  machines' 7.0 has 2, so `VmLib` differs too; the last is zeros here. In a
+  time namespace, Linux brings `[vvar]`'s page 1 in with its page 0; here
+  page 0 comes in alone, so `VmRSS` is a page less and page 1 cannot be
   read from outside until the process touches it.
 - **`/proc/self/smaps` and `smaps_rollup`, in part**: what they count comes from the emulator's
   page entries. A page of a loaded program's segment that no write changed
@@ -220,12 +221,9 @@ still follow 7.0 and are moving to master
     338964881982), refuses `PAGE_IS_ACCESSED` (`EINVAL`, until the same),
     gives `EINVAL` for an unknown ioctl (until bfc1d9724c78), and finds no
     pages once the address space is gone (until 4fb975471717). The
-    differential tests do not compare these; unit tests cover them.
-  - No page is `PAGE_IS_HUGE`, as there are no huge pages, nor
-    `PAGE_IS_ACCESSED`: Linux master gives it for the pages without
-    protection of a range registered for read-write protection
-    (`UFFDIO_REGISTER_MODE_RWP`), which `PAGEMAP_SCAN` does not follow here
-    yet.
+    differential tests compare these only on the newest tagged kernel (a
+    case marked `latest`); unit tests cover them.
+  - No page is `PAGE_IS_HUGE`, as there are no huge pages.
   - Protecting a guard or poison marker's page leaves it written. Linux
     sets the marker's uffd-wp bit.
   - A 2 MiB block has a page table while one of its pages has an entry or
@@ -306,37 +304,39 @@ still follow 7.0 and are moving to master
   Linux, an AF_UNIX socket of a pair stays in use, in `sockstat`'s `used`
   and in `protocols`, until the other end is closed too; here it goes when
   it is closed. Of `snmp` and `snmp6`, only TCP's, UDP's and ICMP's counters
-  and IP's `OutNoRoutes` count, and the rest are 0: IP's packets; ICMP's `OutErrors` and
-  `InCsumErrors`, as no message here fails to go or is corrupted; TCP's `InCsumErrors`, as no segment is
-  corrupted; and UDP's `SndbufErrors`, `InCsumErrors` and `MemErrors`, as a send here
-  never runs out of buffer and no datagram is corrupted or runs out of
-  memory. `OutNoRoutes` leaves out a listener's answer to a SYN that
-  finds no route back (`inet_csk_route_req`) and an ICMPv6 error that
-  finds none (`icmpv6_xrlim_allow`), as here an answer that goes nowhere
-  looks up no route of its own. Of `netstat`, the counts the
-  [features](./features) name are counted, and the others are 0: nothing
-  here counts the other items of `TcpExt` (such as full listen queues),
-  of `IpExt` (IP's octets and packets by kind) or of `MPTcpExt` (there
-  are no MPTCP sockets). `TCPTimeouts` and `TCPSynRetrans` leave out a
-  client's own SYN sent again after a timeout. `TCPRetransFail` is 0 as on
-  Linux, which counts a retransmission that fails only once its route is
-  found (a queue's or a filter's drop), as none here does.
-  TCP's segments are those of the guest's own connections, on
-  the loopback and between network namespaces: a connection to the outside
-  counts in `ActiveOpens` and `CurrEstab` alone, as its segments are the
-  host's, and neither its failure nor its reset counts. A SYN that leaves
-  through a veth device and is lost counts in `RetransSegs` each time it
-  is sent again, as on Linux. One waiting for a neighbour that nobody
-  answers counts as it goes into that neighbour's queue, when an IPv6
-  one sent again takes another hop, and not while it waits there, as
-  Linux sends nothing again then (`skb_still_in_host_queue`). That such
-  a SYN came to another namespace does not count there. Of ICMPv6,
-  neither what Linux sends again on its timers counts (solicitations, router solicitations, MLD reports), nor
+  and IP's `OutNoRoutes` count, and the rest are 0: IP's packets; ICMP's
+  `OutErrors` and `InCsumErrors`, as no message here fails to go or is
+  corrupted; TCP's `InCsumErrors`, as no segment is corrupted; and UDP's
+  `SndbufErrors`, `InCsumErrors` and `MemErrors`, as a send here never runs
+  out of buffer and no datagram is corrupted or runs out of memory.
+  `OutNoRoutes` leaves out a listener's answer to a SYN that finds no route
+  back (`inet_csk_route_req`) and an ICMPv6 error that finds none
+  (`icmpv6_xrlim_allow`), as here an answer that goes nowhere looks up no
+  route of its own. TCP's segments are those of the guest's own
+  connections, on the loopback and between network namespaces: a
+  connection to the outside counts in `ActiveOpens` and `CurrEstab` alone,
+  as its segments are the host's, and neither its failure nor its reset
+  counts. A SYN that leaves through a veth device and is lost counts in
+  `RetransSegs` each time it is sent again, as on Linux. One waiting for a
+  neighbour that nobody answers counts as it goes into that neighbour's
+  queue, when an IPv6 one sent again takes another hop, and not while it
+  waits there, as Linux sends nothing again then
+  (`skb_still_in_host_queue`). That such a SYN came to another namespace
+  does not count there. Of ICMPv6, neither what Linux sends again on its
+  timers counts (solicitations, router solicitations, MLD reports), nor
   duplicate address detection, nor the probes of a neighbour whose entry
   ages, as none is sent here. A connection that nobody answers ARP or
   neighbour discovery for counts a host unreachable for each SYN that waited
   less than 3 seconds, where on Linux one sent again just then may count
   too, and none once its socket is closed.
+  Of `netstat`, the counts the [features](./features) name are counted,
+  and the others are 0: nothing here counts the other items of `TcpExt`
+  (such as full listen queues), of `IpExt` (IP's octets and packets by
+  kind) or of `MPTcpExt` (there are no MPTCP sockets). `TCPTimeouts` and
+  `TCPSynRetrans` leave out a client's own SYN sent again after a timeout.
+  `TCPRetransFail` is 0 as on Linux, which counts a retransmission that
+  fails only once its route is found (a queue's or a filter's drop), as
+  none here does.
   There is no UDP-Lite, as in Linux master: a socket of `IPPROTO_UDPLITE`
   is `EPROTONOSUPPORT`, there is no `/proc/net/udplite` and `sockstat`,
   `sockstat6`, `snmp` and `snmp6` have no lines of it, where Linux v7.0 has
@@ -358,15 +358,17 @@ still follow 7.0 and are moving to master
   15, though the virtual CPU does not speculate.
 - **The rest of `/proc`, in part**: only the process directories and a few
   system files are made (see [features](./features)). The other system files
-  (`/proc/interrupts`, `/proc/kallsyms`, the files of `/proc/sys` but for the ones of `fs`,
-  `kernel`, `net` and `user` it has and `vm/drop_caches`, `vm/max_map_count`,
-  `vm/admin_reserve_kbytes`, `vm/mmap_min_addr`, `vm/overcommit_kbytes`, `vm/overcommit_memory`, `vm/overcommit_ratio`,
-  `vm/unprivileged_userfaultfd` and `vm/user_reserve_kbytes`, ...) and the other names in
-  the reader's own directory (`stack`, `attr`, ...) are `ENOENT`, as in
-  another process's directory, whatever the filesystem holds there (with
-  `--mount /:/`, the host's `/proc`), where Linux shows them, and root
-  `stack` and the rest of another's. With a security module Linux has `attr`,
-  whose `current` reads `unconfined` under AppArmor; there is none here. `wchan` is `0` for a waiting task too, where Linux names the
+  (`/proc/interrupts`, `/proc/kallsyms`, the files of `/proc/sys` but for
+  the ones of `fs`, `kernel`, `net` and `user` it has and `vm/drop_caches`,
+  `vm/max_map_count`, `vm/admin_reserve_kbytes`, `vm/mmap_min_addr`,
+  `vm/overcommit_kbytes`, `vm/overcommit_memory`, `vm/overcommit_ratio`,
+  `vm/unprivileged_userfaultfd` and `vm/user_reserve_kbytes`, ...) and the
+  other names in the reader's own directory (`stack`, `attr`, ...) are
+  `ENOENT`, as in another process's directory, whatever the filesystem holds
+  there (with `--mount /:/`, the host's `/proc`), where Linux shows them,
+  and root `stack` and the rest of another's. With a security module Linux
+  has `attr`, whose `current` reads `unconfined` under AppArmor; there is
+  none here. `wchan` is `0` for a waiting task too, where Linux names the
   kernel function it waits in for a reader that may read the task: there are
   no kernel functions here to name. A poll of an epoll that watches several
   of `hostname` and `domainname` polls them by descriptor number until one is
@@ -746,44 +748,34 @@ still follow 7.0 and are moving to master
   a regular file, `/proc`'s included, giving the bytes copied and moving the
   file position by them alone; a seq file keeps the rest for the next read.
   `/proc`'s `mem` and `pagemap` and `/proc/sys`'s files give `EFAULT` before
-  reading and keep their position. When nothing fits, a `/proc` file of size
-  0 reads one byte to learn whether any is left and then gives it back, so
-  another thread reading the same description at that moment can see its
-  position step back; Linux holds the position (`f_pos_lock`) for the whole
-  read. The structs of `clock_gettime`, `clock_getres`, `nanosleep`'s
-  remaining time, `getitimer` and `setitimer`, `timer_gettime` and
-  `timer_settime`, `timerfd_gettime` and `timerfd_settime`, `rt_sigaction`,
-  `sigaltstack`, the timeouts that `select` and `recvmmsg` write back, the
-  host terminal's `TCGETS` and `TIOCGWINSZ`, a pseudo-terminal's termios,
-  termio and winsize (`TCGETS`, `TCGETS2`, `TCGETA`, `TIOCGLCKTRMIOS`,
-  `TIOCGWINSZ`), `F_GETOWN_EX`'s `f_owner_ex`, `F_GET_RW_HINT`'s hint,
-  `prlimit`'s and `getrlimit`'s old limits, the rusage of `wait4` and
-  `waitid`, `capget`'s sets, `gettimeofday`'s timezone, `getrusage`,
-  `times`, `sysinfo`, `uname`, `sched_getparam`, `sched_getattr` (whose
-  larger buffer's tail is cleared first, as `copy_struct_to_user` does),
-  `sched_rr_get_interval`, `sched_getaffinity`, the old mask of
-  `rt_sigprocmask`, `rt_sigpending`, `rt_sigtimedwait`'s siginfo, `adjtimex`
-  and `clock_adjtime`, `timer_create`'s ID, `mincore`'s vector,
-  `modify_ldt`'s read, the structs of `stat` and its kin, `statx`, `statfs`,
-  `fstatfs`, `ustat`, `cachestat`, `name_to_handle_at`'s handle,
-  `FS_IOC_FSGETXATTR` and `file_getattr` (a larger struct's rest cleared
-  first, `EFAULT` before the struct when that faults), and the values and
-  lists of the `getxattr` and `listxattr` calls are copied up to that page
-  too. `gettimeofday`'s timeval, `time`, `getcpu`, `arch_prctl`'s
-  `ARCH_GET_FS` and `ARCH_GET_GS`, `wait4`'s status, `waitid`'s siginfo
-  fields (leaving the bytes between them), `get_robust_list`, `getresuid`,
-  `getresgid`, `getgroups` and `name_to_handle_at`'s mount ID (which, when
-  it faults, leaves the handle unwritten) write each field whole or not at
-  all, as `put_user` does. Other kinds of file, and most other calls, write
-  their output whole or not at all, so one that faults leaves the part
-  before the fault unwritten, where Linux has written it.
-- **No position lock outside stored files**: the position lock that
-  `read`, `write`, `lseek`, `getdents` and `getdents64` hold (`f_pos_lock`) belongs to
-  the regular files and directories of tmpfs, `/dev/shm`, the host's
-  directories and memfd. `/proc`'s files and directories, `/proc/sys`'s
-  included, and the `/dev` and mqueue directories have none, so two threads
-  sharing one of their descriptions are not kept apart. Linux holds it for
-  every regular file and directory.
+  reading and keep their position. The structs of `clock_gettime`,
+  `clock_getres`, `nanosleep`'s remaining time, `getitimer` and `setitimer`,
+  `timer_gettime` and `timer_settime`, `timerfd_gettime` and
+  `timerfd_settime`, `rt_sigaction`, `sigaltstack`, the timeouts that
+  `select` and `recvmmsg` write back, the host terminal's `TCGETS` and
+  `TIOCGWINSZ`, a pseudo-terminal's termios, termio and winsize (`TCGETS`,
+  `TCGETS2`, `TCGETA`, `TIOCGLCKTRMIOS`, `TIOCGWINSZ`), `F_GETOWN_EX`'s
+  `f_owner_ex`, `F_GET_RW_HINT`'s hint, `prlimit`'s and `getrlimit`'s old
+  limits, the rusage of `wait4` and `waitid`, `capget`'s sets,
+  `gettimeofday`'s timezone, `getrusage`, `times`, `sysinfo`, `uname`,
+  `sched_getparam`, `sched_getattr` (whose larger buffer's tail is cleared
+  first, as `copy_struct_to_user` does), `sched_rr_get_interval`,
+  `sched_getaffinity`, the old mask of `rt_sigprocmask`, `rt_sigpending`,
+  `rt_sigtimedwait`'s siginfo, `adjtimex` and `clock_adjtime`,
+  `timer_create`'s ID, `mincore`'s vector, `modify_ldt`'s read, the structs
+  of `stat` and its kin, `statx`, `statfs`, `fstatfs`, `ustat`, `cachestat`,
+  `name_to_handle_at`'s handle, `FS_IOC_FSGETXATTR` and `file_getattr` (a
+  larger struct's rest cleared first, `EFAULT` before the struct when that
+  faults), and the values and lists of the `getxattr` and `listxattr` calls
+  are copied up to that page too. `gettimeofday`'s timeval, `time`,
+  `getcpu`, `arch_prctl`'s `ARCH_GET_FS` and `ARCH_GET_GS`, `wait4`'s
+  status, `waitid`'s siginfo fields (leaving the bytes between them),
+  `get_robust_list`, `getresuid`, `getresgid`, `getgroups` and
+  `name_to_handle_at`'s mount ID (which, when it faults, leaves the handle
+  unwritten) write each field whole or not at all, as `put_user` does. Other
+  kinds of file, and most other calls, write their output whole or not at
+  all, so one that faults leaves the part before the fault unwritten, where
+  Linux has written it.
 - **A socket read that faults**: TCP data waiting to be read counts as one segment, as loopback's
   small segments coalesce (`tcp_try_coalesce`), so a read that faults takes
   none of it, where Linux takes the segments it did not join before the
@@ -949,10 +941,11 @@ still follow 7.0 and are moving to master
   call or reaches a checkpoint too, so that what it did there after its
   last one before the event is disabled is counted but has no samples; its
   `cpu-clock` or `task-clock` samples only the time the guest's threads ran
-  on the CPU, where Linux samples the idle task too. Of the side-band records, an `execve` writes the new program's mappings once it
-  has loaded it, the stack's two first and the rest by address: the
-  temporary stack's is placed at the top of 4-level user space with the
-  length of the arguments' pages, where Linux gives where it was. Linux
+  on the CPU, where Linux samples the idle task too. Of the side-band
+  records, an `execve` writes the new program's mappings once it has loaded
+  it, the stack's two first and the rest by address: the temporary stack's
+  is placed at the top of 4-level user space with the length of the
+  arguments' pages, where Linux gives where it was. Linux
   first writes a position-independent program's or interpreter's first
   segment as long as the whole image, before it trims it; a stack that
   grows down as the program touches it writes none; a mapping's inode
@@ -2294,12 +2287,11 @@ still follow 7.0 and are moving to master
   depends on Linux's hash, so the differential test gives the waiters of
   its requeue different priorities, and unit tests cover the order.
 - **userfaultfd, in part**: missing pages, write protection, read-write
-  protection and the minor faults of shmem are registered. Linux master's
-  `UFFD_FEATURE_RWP_ASYNC` and `UFFDIO_SET_MODE` are not here: `UFFDIO_API`
-  does not offer the feature (asking for it is `EINVAL`) or report the ioctl
-  (`EINVAL` too). Linux 7.0 does not have read-write protection at all, so it
-  is compared only on the newest tagged kernel (a case marked `latest`), and
-  unit tests cover it. Where Linux master differs from 7.0 elsewhere it is as
+  protection and the minor faults of shmem are registered. Linux 7.0 does
+  not have read-write protection at all, nor `UFFD_FEATURE_RWP_ASYNC`,
+  `UFFDIO_SET_MODE` or that ioctl's bit in what `UFFDIO_API` and
+  `/proc/<pid>/fdinfo` report, so these are compared only on the newest
+  tagged kernel (a case marked `latest`), and unit tests cover them. Where Linux master differs from 7.0 elsewhere it is as
   master, which the differential tests do not compare: a range may lie below
   `vm.mmap_min_addr`, a registration with fewer modes takes the others away
   and ends the waits there but is `EBUSY` without a write-protect mode the
@@ -2464,9 +2456,10 @@ still follow 7.0 and are moving to master
   only `IFF_UP` and its namespace. A veth end's address without one asked
   comes from a sequence of the emulator's own, not the kernel's random
   numbers; its link watch comes at once, where Linux's may come a second
-  later, and so its operational state is found as it is told of; it has one queue each way, where Linux's has one for each
-  possible CPU, and no `IFLA_AF_SPEC`. The interface
-  requests and netlink change no other flag than `IFF_UP`. The first namespace shows `lo` alone too, where Linux
+  later, and so its operational state is found as it is told of; it has one
+  queue each way, where Linux's has one for each possible CPU, and no
+  `IFLA_AF_SPEC`. The interface requests and netlink change no other flag
+  than `IFF_UP`. The first namespace shows `lo` alone too, where Linux
   shows the host's interfaces. Netlink has only `NETLINK_ROUTE`,
   `NETLINK_SOCK_DIAG` and `NETLINK_GENERIC` (`EPROTONOSUPPORT` for the
   rest). Socket diagnostics tell only of AF_UNIX, TCP and UDP sockets:

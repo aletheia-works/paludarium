@@ -1825,6 +1825,8 @@ pub(crate) fn render_status(s: &Status<'_>) -> Vec<u8> {
 /// procfs readers open relative to it, and its `fd`), with its `stat` and
 /// the position `getdents` has reached in it.
 pub(crate) struct OwnDirectory {
+    /// Its `f_pos_lock` ([`FileHandle::position_lock`]).
+    position_lock: Mutex<()>,
     stat: FileStat,
     position: Mutex<u64>,
     /// Who owns it at each `fstat`, for a process's directory, as Linux's
@@ -1852,6 +1854,7 @@ impl OwnDirectory {
     /// flags, as Linux's `f_flags` does.
     pub(crate) fn opened(flags: u32, stat: FileStat) -> Self {
         Self {
+            position_lock: Mutex::default(),
             status: crate::files::StatusFlags::opened(flags),
             stat,
             position: Mutex::new(0),
@@ -1910,6 +1913,9 @@ impl OwnDirectory {
     }
 }
 impl FileHandle for OwnDirectory {
+    fn position_lock(&self) -> Option<&Mutex<()>> {
+        Some(&self.position_lock)
+    }
     fn as_any(&self) -> Option<&dyn std::any::Any> {
         Some(self)
     }
@@ -2198,6 +2204,8 @@ pub(crate) fn caller_ids() -> Option<(u32, u32)> {
 /// A file of `/proc` whose contents were fixed when it was opened: of size
 /// 0, as Linux's are, and read to the end of its content.
 pub(crate) struct GeneratedFile {
+    /// Its `f_pos_lock` ([`FileHandle::position_lock`]).
+    position_lock: Mutex<()>,
     content: Vec<u8>,
     position: Mutex<usize>,
     /// What a write gives on a descriptor opened for writing.
@@ -2308,6 +2316,7 @@ impl GeneratedFile {
     }
     fn failing_writes(content: Vec<u8>, flags: u32, error: Errno, entry: bool) -> Self {
         Self {
+            position_lock: Mutex::default(),
             status: crate::files::StatusFlags::opened(flags),
             content,
             position: Mutex::new(0),
@@ -2352,6 +2361,9 @@ impl GeneratedFile {
     }
 }
 impl FileHandle for GeneratedFile {
+    fn position_lock(&self) -> Option<&Mutex<()>> {
+        Some(&self.position_lock)
+    }
     fn as_any(&self) -> Option<&dyn std::any::Any> {
         Some(self)
     }
@@ -2882,6 +2894,8 @@ const PAGEMAP_END: u64 = (1 << 47) - 4096;
 /// a count must both be whole entries (`EINVAL`), and nothing is read once
 /// the space is gone or past the end of user space.
 pub(crate) struct PagemapFile {
+    /// Its `f_pos_lock` ([`FileHandle::position_lock`]).
+    position_lock: Mutex<()>,
     memory: MemoryView,
     /// The access mode it was opened with (`O_ACCMODE`), which `F_GETFL`
     /// shows though it has no write operation (Linux's `f_flags`).
@@ -2896,6 +2910,7 @@ pub(crate) struct PagemapFile {
 impl PagemapFile {
     pub(crate) fn open(memory: MemoryView, flags: u32, owner: Owner) -> Self {
         Self {
+            position_lock: Mutex::default(),
             status: crate::files::StatusFlags::opened(flags),
             memory,
             access: flags & 3,
@@ -2910,6 +2925,9 @@ impl PagemapFile {
     }
 }
 impl FileHandle for PagemapFile {
+    fn position_lock(&self) -> Option<&Mutex<()>> {
+        Some(&self.position_lock)
+    }
     fn as_any(&self) -> Option<&dyn std::any::Any> {
         Some(self)
     }
@@ -2997,6 +3015,8 @@ impl FileHandle for PagemapFile {
 /// gives what it moved, and once the space is gone nothing moves. Every
 /// position is taken, as `FOP_UNSIGNED_OFFSET` lets it.
 pub(crate) struct MemFile {
+    /// Its `f_pos_lock` ([`FileHandle::position_lock`]).
+    position_lock: Mutex<()>,
     memory: MemoryView,
     /// The access mode it was opened with (`O_ACCMODE`).
     access: u32,
@@ -3011,6 +3031,7 @@ pub(crate) struct MemFile {
 impl MemFile {
     pub(crate) fn open(memory: MemoryView, flags: u32, owner: Owner) -> Self {
         Self {
+            position_lock: Mutex::default(),
             status: crate::files::StatusFlags::opened(flags),
             memory,
             access: flags & 3,
@@ -3047,6 +3068,9 @@ impl MemFile {
     }
 }
 impl FileHandle for MemFile {
+    fn position_lock(&self) -> Option<&Mutex<()>> {
+        Some(&self.position_lock)
+    }
     fn as_any(&self) -> Option<&dyn std::any::Any> {
         Some(self)
     }
@@ -3146,6 +3170,8 @@ pub(crate) type CurrentMemory = Arc<dyn Fn() -> Result<Option<MemoryView>, Errno
 /// those with one ([`MemoryView::clear_referenced`]). It has no read
 /// operation.
 pub(crate) struct ClearRefsFile {
+    /// Its `f_pos_lock` ([`FileHandle::position_lock`]).
+    position_lock: Mutex<()>,
     memory: CurrentMemory,
     /// The access mode it was opened with (`O_ACCMODE`).
     access: u32,
@@ -3159,6 +3185,7 @@ pub(crate) struct ClearRefsFile {
 impl ClearRefsFile {
     pub(crate) fn open(memory: CurrentMemory, flags: u32, owner: Owner) -> Self {
         Self {
+            position_lock: Mutex::default(),
             status: crate::files::StatusFlags::opened(flags),
             memory,
             access: flags & 3,
@@ -3204,6 +3231,9 @@ fn clear_refs_number(text: &[u8]) -> Result<i64, Errno> {
     Ok(value)
 }
 impl FileHandle for ClearRefsFile {
+    fn position_lock(&self) -> Option<&Mutex<()>> {
+        Some(&self.position_lock)
+    }
     fn as_any(&self) -> Option<&dyn std::any::Any> {
         Some(self)
     }

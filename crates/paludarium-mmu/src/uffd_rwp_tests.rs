@@ -647,3 +647,72 @@ fn no_entry_keeps_write_protection_without_its_registration() {
     write(&m, 0).unwrap();
     write(&m, 1).unwrap();
 }
+
+/// Whether `pagemap` says the page at `page` is protected.
+fn protected_bit(view: &MemoryView, page: u64) -> bool {
+    view.pagemap(at(page), 1).unwrap()[0] & UFFD_BIT != 0
+}
+
+/// `UFFD_FEATURE_RWP_ASYNC`'s end of one page's protection, which the
+/// kernel makes for an access instead of a wait.
+#[test]
+fn an_asynchronous_access_ends_its_page_s_protection_alone() {
+    let (m, view) = space(3, Prot::READ_WRITE);
+    view.userfault_rw_protect(AT, at(3), true).unwrap();
+    assert!(read(&m, 0).is_err());
+    view.userfault_rwp_end(GuestAddr(at(0) + 9));
+    assert_eq!(read(&m, 0), Ok(b'a'));
+    assert_eq!(m.userfault_for(GuestAddr(at(0)), false, false), None);
+    assert!(!protected_bit(&view, 0));
+    assert!(protected_bit(&view, 1));
+    assert!(write(&m, 1).is_err());
+    assert_eq!(m.userfault_for(GuestAddr(at(1)), true, false), WAITS);
+    assert!(counts_follow_marks(&m));
+    // Once the space is gone there is nothing to end.
+    AddressSpace::new().view().userfault_rwp_end(GuestAddr(AT));
+}
+
+#[test]
+fn pagemap_scan_finds_the_pages_accessed_since_their_protection() {
+    let (m, view) = space(3, Prot::READ_WRITE);
+    m.map_shared(
+        Some(GuestAddr(at(3))),
+        2 * PAGE_SIZE,
+        Prot::READ_WRITE,
+        MappingKind::Anonymous,
+    )
+    .unwrap();
+    m.write(GuestAddr(at(3)), b"d").unwrap();
+    view.userfault_rw_protect(AT, at(3), true).unwrap();
+    view.userfault_rw_protect(at(1), at(2), false).unwrap();
+    m.discard_shared(GuestAddr(at(2)), PAGE_SIZE).unwrap();
+    let mut request = Scan {
+        end: at(5),
+        any_of: scan::PRESENT | scan::ACCESSED,
+        returned: scan::ACCESSED | scan::PRESENT,
+        max_pages: u64::MAX,
+        ..Scan::default()
+    };
+    let walk = view.pagemap_scan(AT, &mut request, Some(8)).unwrap();
+    // Page 0 is protected, page 1 accessed, page 2 has no entry, and the
+    // pages of the other mapping, not registered, are never accessed.
+    assert_eq!(
+        walk.regions,
+        vec![
+            [at(0), at(1), scan::PRESENT],
+            [at(1), at(2), scan::PRESENT | scan::ACCESSED],
+            [at(3), at(4), scan::PRESENT],
+        ]
+    );
+    // Inverted, as a scan for the pages not accessed asks.
+    let mut request = Scan {
+        end: at(3),
+        inverted: scan::ACCESSED,
+        required: scan::ACCESSED | scan::PRESENT,
+        returned: scan::ACCESSED,
+        max_pages: u64::MAX,
+        ..Scan::default()
+    };
+    let walk = view.pagemap_scan(AT, &mut request, Some(8)).unwrap();
+    assert_eq!(walk.regions, vec![[at(0), at(1), 0]]);
+}

@@ -2409,6 +2409,7 @@ pub(crate) fn open(
     }
     let net_admin = writers.net_admin(credentials);
     Ok(Arc::new(SettingFile {
+        position_lock: Mutex::default(),
         status: crate::files::StatusFlags::opened(flags),
         value,
         admin: credentials.capable(crate::credentials::CAP_SYS_ADMIN),
@@ -3017,6 +3018,8 @@ pub(crate) fn is_file(file: &dyn std::any::Any) -> bool {
 
 /// An open file of `/proc/sys`.
 struct SettingFile {
+    /// Its `f_pos_lock` ([`FileHandle::position_lock`]).
+    position_lock: Mutex<()>,
     value: Value,
     /// Who may write it, and whether the opener had `CAP_SYS_ADMIN`, for a
     /// write that does not say who makes it.
@@ -3117,6 +3120,9 @@ impl SettingFile {
 }
 
 impl FileHandle for SettingFile {
+    fn position_lock(&self) -> Option<&Mutex<()>> {
+        Some(&self.position_lock)
+    }
     /// `proc_sys_poll`: always ready (`DEFAULT_POLLMASK`), but for a host or
     /// domain name that changed since this file was open or a poll last
     /// told of it ([`polled`]). The changes are the wake-ups' generation.

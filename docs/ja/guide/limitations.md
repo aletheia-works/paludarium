@@ -188,11 +188,9 @@ paludarium は、まだ若いプロジェクトです。次のことは、今は
     ページも書き込まれた（`PAGE_IS_WRITTEN`）とし（338964881982 まで）、
     `PAGE_IS_ACCESSED` を拒み（`EINVAL`。同じコミットまで）、知らない ioctl に `EINVAL` を
     返し（bfc1d9724c78 まで）、アドレス空間がなくなったあとはページを見つけません
-    （4fb975471717 まで）。差分テストはこれらを比べず、単体テストで確かめています。
-  - 大きなページはないので、`PAGE_IS_HUGE` のページはありません。`PAGE_IS_ACCESSED` の
-    ページもありません。Linux の master は、読み書きの保護について登録した範囲
-    （`UFFDIO_REGISTER_MODE_RWP`）の保護されていないページをそう示しますが、ここの
-    `PAGEMAP_SCAN` はまだ従っていません。
+    （4fb975471717 まで）。差分テストはこれらを、タグの付いた最新のカーネルでだけ比べ
+    （`latest` の印が付いたケース）、単体テストでも確かめています。
+  - 大きなページはないので、`PAGE_IS_HUGE` のページはありません。
   - ガードやポイズンのマーカーのページを保護しても、書き込まれたままです。Linux は
     マーカーの uffd-wp ビットを立てます。
   - 2 MiB の区画は、そのページのどれかにエントリーかマーカーがあるあいだページ
@@ -255,11 +253,7 @@ paludarium は、まだ若いプロジェクトです。次のことは、今は
   `SndbufErrors`、`InCsumErrors`、`MemErrors`（ここでは送信がバッファーを使い切ることも、データグラムが壊れたり
   メモリーが足りなくなったりすることもないため）がそうです。`OutNoRoutes` は、SYN への答えで、戻る経路が
   見つからないもの（`inet_csk_route_req`）と、経路が見つからない ICMPv6 のエラー（`icmpv6_xrlim_allow`）を
-  数えません。ここでは、どこにも届かない答えは、自分の経路を探さないためです。`netstat` の値は、[機能](./features) が挙げるものを数え、
-  ほかはすべて 0 です。ここでは、ほかの `TcpExt` の項目（いっぱいになった listen のキューなど）も、`IpExt` の項目
-  （IP の種類ごとのオクテットとパケット）も、`MPTcpExt` の項目（MPTCP のソケットはありません）も数えません。
-  `TCPTimeouts` と `TCPSynRetrans` は、クライアントがタイムアウトのあとで送り直す自分の SYN を数えません。`TCPRetransFail` は Linux と同じく 0 です。Linux が数えるのは、
-  経路が見つかったあとで失敗した送り直し（キューやフィルターが捨てたもの）だけで、ここにはそれがないためです。
+  数えません。ここでは、どこにも届かない答えは、自分の経路を探さないためです。
   TCP のセグメントは、ループバックとネットワーク名前空間の間の、ゲスト自身の接続のものです。外部への接続のセグメントは
   ホストのものなので、`ActiveOpens` と `CurrEstab` だけで数え、失敗もリセットも数えません。veth デバイスから
   出て失われる SYN は、Linux と同じく、送り直すたびに `RetransSegs` に数えます。だれも答えない近隣を待つ SYN は、
@@ -269,7 +263,12 @@ paludarium は、まだ若いプロジェクトです。次のことは、今は
   ICMPv6 では、Linux がタイマーで送り直すもの（近隣要請、ルーター要請、MLD のレポート）、重複アドレス検出、
   エントリが古くなった近隣への探りは、ここでは送らないので数えません。だれも ARP や近隣探索に答えない接続は、
   待った時間が 3 秒に満たない SYN ごとに host unreachable を 1 つ数えます。Linux では、ちょうどそのときに送り直した SYN の分も
-  数えることがあります。ソケットを閉じた後は数えません。
+  数えることがあります。ソケットを閉じた後は数えません。`netstat` の値は、
+  [機能](./features) が挙げるものを数え、ほかはすべて 0 です。ここでは、ほかの `TcpExt` の項目（いっぱいになった listen の
+  キューなど）も、`IpExt` の項目（IP の種類ごとのオクテットとパケット）も、`MPTcpExt` の項目
+  （MPTCP のソケットはありません）も数えません。`TCPTimeouts` と `TCPSynRetrans` は、クライアントがタイムアウトのあとで
+  送り直す自分の SYN を数えません。`TCPRetransFail` は Linux と同じく 0 です。Linux が数えるのは、
+  経路が見つかったあとで失敗した送り直し（キューやフィルターが捨てたもの）だけで、ここにはそれがないためです。
   UDP-Lite は Linux master と同じくありません。`IPPROTO_UDPLITE` のソケットは `EPROTONOSUPPORT` で、
   `/proc/net/udplite` も、`sockstat`、`sockstat6`、`snmp`、`snmp6` のその行もありませんが、Linux v7.0 には
   どれもあります。差分テストは 7.0 で動くのでそれらの行を除き、単体テストで確かめます。`SIOCADDMULTI` と `SIOCDELMULTI` には対応していないので、`dev_mcast` にあるのは
@@ -285,10 +284,11 @@ paludarium は、まだ若いプロジェクトです。次のことは、今は
   ID を返さないので、`initial apicid` はどの CPU でも 0 です。`bugs` は、Linux がファミリー
   15 の AMD の CPU に想定するものを並べますが、仮想 CPU は投機実行をしません。
 - **ほかの `/proc` の一部**：作るのは、プロセスのディレクトリといくつかのシステムの
-  ファイルだけです（[機能](./features) を参照）。ほかのシステムのファイル（`/proc/interrupts`、`/proc/kallsyms`、
-  `/proc/sys` のファイルのうち、`fs`、`kernel`、`net`、`user` にあるものと `vm/drop_caches`、
-  `vm/admin_reserve_kbytes`、`vm/max_map_count`、`vm/mmap_min_addr`、`vm/overcommit_kbytes`、`vm/overcommit_memory`、
-  `vm/overcommit_ratio`、`vm/unprivileged_userfaultfd`、`vm/user_reserve_kbytes` 以外など）と、
+  ファイルだけです（[機能](./features) を参照）。ほかのシステムのファイル（`/proc/interrupts`、
+  `/proc/kallsyms`、`/proc/sys` のファイルのうち、`fs`、`kernel`、`net`、`user` にあるものと
+  `vm/drop_caches`、`vm/admin_reserve_kbytes`、`vm/max_map_count`、`vm/mmap_min_addr`、
+  `vm/overcommit_kbytes`、`vm/overcommit_memory`、`vm/overcommit_ratio`、
+  `vm/unprivileged_userfaultfd`、`vm/user_reserve_kbytes` 以外など）と、
   読むプロセス自身のディレクトリのほかの名前
   （`stack`、`attr` など）は、ほかのプロセスのディレクトリと同じく `ENOENT` です。
   ファイルシステムがそこに何を持っていても（`--mount /:/` ではホストの `/proc`）同じです。
@@ -607,11 +607,9 @@ paludarium は、まだ若いプロジェクトです。次のことは、今は
   通常のファイル（`/proc` のものも含む）の `read`、`readv`、`pread64`、`preadv` も同じで、写したバイト数を
   返し、ファイル位置もその分だけ進めます。seq ファイルは残りを次の読み込みのために取っておきます。
   `/proc` の `mem` と `pagemap`、`/proc/sys` のファイルは読む前に `EFAULT` を返し、位置も
-  変えません。何も書けないとき、大きさ 0 の `/proc` のファイルは残りがあるかを知るために 1 バイト
-  読んで戻すので、同じオープンファイル記述を同じ瞬間に読むほかのスレッドには位置が戻って見える
-  ことがあります。Linux は読み込みのあいだ位置を握っています（`f_pos_lock`）。`clock_gettime`、
-  `clock_getres`、`nanosleep` の残り時間、`getitimer` と `setitimer`、`timer_gettime` と
-  `timer_settime`、`timerfd_gettime` と `timerfd_settime`、`rt_sigaction`、`sigaltstack`、
+  変えません。`clock_gettime`、`clock_getres`、`nanosleep` の残り時間、`getitimer` と
+  `setitimer`、`timer_gettime` と `timer_settime`、`timerfd_gettime` と `timerfd_settime`、
+  `rt_sigaction`、`sigaltstack`、
   `select` と `recvmmsg` が書き戻すタイムアウト、ホストの端末の `TCGETS` と `TIOCGWINSZ` の
   構造体、疑似端末の termios、termio、winsize（`TCGETS`、`TCGETS2`、`TCGETA`、`TIOCGLCKTRMIOS`、
   `TIOCGWINSZ`）、`F_GETOWN_EX` の `f_owner_ex`、`F_GET_RW_HINT` のヒント、
@@ -630,11 +628,6 @@ paludarium は、まだ若いプロジェクトです。次のことは、今は
   （フォールトするとハンドルは書きません）は `put_user` と同じくフィールドごとに丸ごと書くか
   何も書きません。ほかの種類のファイルと、ほかの多くの呼び出しは、出力を丸ごと書くか何も
   書かないので、フォールトするとその前の部分も書かれません。Linux ではそこまでは書かれます。
-- **保存されるファイル以外の位置のロック**：`read`、`write`、`lseek`、`getdents`、`getdents64` が握る位置のロック
-  （`f_pos_lock`）は、tmpfs、`/dev/shm`、ホストのディレクトリ、memfd の通常のファイルとディレクトリに
-  あります。`/proc` のファイルとディレクトリ（`/proc/sys` のものも含む）と、`/dev` と mqueue の
-  ディレクトリにはないので、その記述を共有する 2 つのスレッドは互いを待ちません。Linux はすべての
-  通常のファイルとディレクトリで握ります。
 - **フォールトするソケットの読み込み**：読まれずに待っている TCP のデータは、ループバックの小さなセグメントがつながるのと同じく（`tcp_try_coalesce`）1 つの
   セグメントとして数えるので、フォールトする読み込みは何も受け取りません。Linux では、
   つながらなかったセグメントのうち、フォールトがかかるものより前のものは受け取られます。
@@ -1838,11 +1831,10 @@ paludarium は、まだ若いプロジェクトです。次のことは、今は
   優先度の待ち手より前に残ります。どのワードがバケットを共有するかは Linux のハッシュによるので、
   差分テストの requeue では待ち手の優先度をすべて違えてあり、順番は単体テストで確かめます。
 - **userfaultfd の一部**：登録するのは、ないページと、書き込み保護と、shmem の
-  マイナーフォールトと、読み書きの保護です。Linux の master の `UFFD_FEATURE_RWP_ASYNC` と
-  `UFFDIO_SET_MODE` はありません。`UFFDIO_API` はその機能を提供せず（求めると `EINVAL`）、
-  その ioctl も示しません（呼ぶと `EINVAL`）。Linux 7.0 には読み書きの保護
-  そのものがないので、タグの付いた最新のカーネルでだけ比べ（`latest` の印が付いた
-  ケース）、単体テストでも確かめています。ほかに Linux の master が 7.0 と違うところは
+  マイナーフォールトと、読み書きの保護です。Linux 7.0 には読み書きの保護
+  そのものがなく、`UFFD_FEATURE_RWP_ASYNC` も、`UFFDIO_SET_MODE` も、`UFFDIO_API` と
+  `/proc/<pid>/fdinfo` が示すその ioctl のビットもないので、これらはタグの付いた最新の
+  カーネルでだけ比べ（`latest` の印が付いたケース）、単体テストでも確かめています。ほかに Linux の master が 7.0 と違うところは
   master と同じで、差分テストでは比べません。範囲は `vm.mmap_min_addr` より下でもよく、モードを減らす
   登録はほかのモードを外してそこの待ちを終わらせますが、書き込み保護のモードを外すものは
   `EBUSY` です。`UFFD_FEATURE_WP_ASYNC` は特別なマッピングを登録しません。

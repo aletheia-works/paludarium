@@ -27471,6 +27471,92 @@ fn a_call_on_a_shared_position_waits_for_the_one_in_progress() {
     assert_eq!(&got, b"abcd");
 }
 
+/// Every regular file and directory has a position lock, as Linux's
+/// `do_dentry_open` sets `FMODE_ATOMIC_POS` for each: `/proc`'s files and
+/// directories, `/proc/sys`'s, a namespace's file, the `/dev` and
+/// `/dev/mqueue` directories and a queue's file. A character device has
+/// none.
+#[test]
+fn proc_dev_mqueue_and_namespace_files_have_a_position_lock() {
+    const O_DIRECTORY: u64 = 0o200_000;
+    let mut f = fixture();
+    let queue = put(&mut f, 0, b"/dev/mqueue/position");
+    assert!(f.ret(2, &[queue, 0o102, 0o600]) < 1 << 32);
+    let mut wrong = Vec::new();
+    for (path, flags, has) in [
+        (&b"/proc"[..], O_DIRECTORY, true),
+        (b"/proc/self", O_DIRECTORY, true),
+        (b"/proc/self/fd", O_DIRECTORY, true),
+        (b"/proc/self/task", O_DIRECTORY, true),
+        (b"/proc/self/ns", O_DIRECTORY, true),
+        (b"/proc/sys", O_DIRECTORY, true),
+        (b"/proc/sys/kernel", O_DIRECTORY, true),
+        (b"/proc/net", O_DIRECTORY, true),
+        (b"/proc/self/status", 0, true),
+        (b"/proc/self/maps", 0, true),
+        (b"/proc/self/auxv", 0, true),
+        (b"/proc/self/pagemap", 0, true),
+        (b"/proc/self/mem", 0, true),
+        (b"/proc/self/clear_refs", 1, true),
+        (b"/proc/meminfo", 0, true),
+        (b"/proc/sys/kernel/ostype", 0, true),
+        (b"/proc/self/ns/net", 0, true),
+        (b"/dev", O_DIRECTORY, true),
+        (b"/dev/mqueue", O_DIRECTORY, true),
+        (b"/dev/mqueue/position", 0, true),
+        (b"/dev/pts", O_DIRECTORY, true),
+        (b"/dev/null", 0, false),
+    ] {
+        let at = put(&mut f, 0, path);
+        let fd = f.ret(2, &[at, flags]);
+        let name = String::from_utf8_lossy(path);
+        assert!(fd < 1 << 32, "{name}: {}", fd as i64);
+        let file = f.kernel.files.descriptor(fd).unwrap().file;
+        if file.position_lock().is_some() != has {
+            wrong.push(name.into_owned());
+        }
+        assert_eq!(f.ret(3, &[fd]), 0);
+    }
+    assert_eq!(wrong, Vec::<String>::new());
+}
+
+/// A `getdents64` of `/dev` and a `read` of a `/proc` file of a shared
+/// description wait for the position lock another holds, as Linux's
+/// `fdget_pos`: a `/proc` file's read that gives back the byte it peeked at
+/// is never seen partway.
+#[test]
+fn a_proc_read_and_a_dev_listing_wait_for_the_position_lock() {
+    use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
+    const O_DIRECTORY: u64 = 0o200_000;
+    let mut f = fixture();
+    for (path, flags, n) in [
+        (&b"/dev"[..], O_DIRECTORY, 217),
+        (b"/proc/self/status", 0, 0),
+    ] {
+        let at = put(&mut f, 0, path);
+        let fd = f.ret(2, &[at, flags]);
+        let copy = f.ret(32, &[fd]);
+        let file = f.kernel.files.descriptor(fd).unwrap().file;
+        let done = Arc::new(AtomicBool::new(false));
+        let (holding, held) = std::sync::mpsc::channel();
+        let holder = {
+            let (file, done) = (Arc::clone(&file), Arc::clone(&done));
+            std::thread::spawn(move || {
+                let _held = file.position_lock().unwrap().lock().unwrap();
+                holding.send(()).unwrap();
+                std::thread::sleep(std::time::Duration::from_millis(100));
+                done.store(true, SeqCst);
+            })
+        };
+        held.recv().unwrap();
+        assert!(f.ret(n, &[fd, DATA + 0x400, 512]) > 0);
+        assert!(done.load(SeqCst), "{}", String::from_utf8_lossy(path));
+        holder.join().unwrap();
+        assert_eq!(f.ret(3, &[copy]), 0);
+        assert_eq!(f.ret(3, &[fd]), 0);
+    }
+}
+
 /// The position lock is taken only for a description something else can
 /// reach, as Linux's `file_needs_f_pos_lock` asks of `f_ref`: a second
 /// descriptor, or a table that another task shares.

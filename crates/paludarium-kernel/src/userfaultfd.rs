@@ -49,6 +49,10 @@
 //! too: any access to a page `UFFDIO_RWPROTECT` protected waits, as Linux's
 //! `do_uffd_rwp` has it, until the protection ends. It is of the pages that
 //! have an entry alone, and goes with the entry: there is no marker for it.
+//! With `UFFD_FEATURE_RWP_ASYNC`, which `UFFDIO_SET_MODE` turns on and off
+//! too, the access ends the protection of its page and goes on, as
+//! `do_uffd_rwp` reads the context's features at the fault, so that
+//! `PAGEMAP_SCAN`'s `PAGE_IS_ACCESSED` tells which pages were accessed.
 //!
 //! The events tell the context of changes to its space, as Linux's
 //! non-cooperative mode does: with `UFFD_FEATURE_EVENT_FORK` a `fork`ed
@@ -132,8 +136,11 @@ const FEATURE_MOVE: u64 = 1 << 16;
 /// `UFFD_FEATURE_RWP`: the read-write mode may be registered, which needs
 /// the context to have taken it.
 const FEATURE_RWP: u64 = 1 << 17;
-/// The features `UFFDIO_API` offers: Linux master's but
-/// `UFFD_FEATURE_RWP_ASYNC`, which is not here.
+/// `UFFD_FEATURE_RWP_ASYNC`: an access to a page protected from any access
+/// ends its protection rather than waiting, for a context with
+/// [`FEATURE_RWP`]; `UFFDIO_SET_MODE` turns it on and off.
+const FEATURE_RWP_ASYNC: u64 = 1 << 18;
+/// The features `UFFDIO_API` offers: Linux master's.
 const FEATURES: u64 = FEATURE_PAGEFAULT_FLAG_WP
     | FEATURE_EVENT_FORK
     | FEATURE_EVENT_REMAP
@@ -151,14 +158,16 @@ const FEATURES: u64 = FEATURE_PAGEFAULT_FLAG_WP
     | FEATURE_POISON
     | FEATURE_WP_ASYNC
     | FEATURE_MOVE
-    | FEATURE_RWP;
+    | FEATURE_RWP
+    | FEATURE_RWP_ASYNC;
 /// The context's features once `UFFDIO_API` took them
 /// (`UFFD_FEATURE_INITIALIZED`).
 const INITIALIZED: u32 = 1 << 31;
 
 /// The ioctls of a context (`UFFD_API_IOCTLS`): `UFFDIO_REGISTER`,
-/// `UFFDIO_UNREGISTER` and `UFFDIO_API`, by their numbers.
-const API_IOCTLS: u64 = 1 << 0 | 1 << 1 | 1 << 0x3f;
+/// `UFFDIO_UNREGISTER`, `UFFDIO_SET_MODE` (not in Linux 7.0) and
+/// `UFFDIO_API`, by their numbers.
+const API_IOCTLS: u64 = 1 << 0 | 1 << 1 | 1 << 0xa | 1 << 0x3f;
 /// The ioctls of a registered range: `UFFDIO_WAKE`, `UFFDIO_COPY`,
 /// `UFFDIO_ZEROPAGE`, `UFFDIO_MOVE` and `UFFDIO_POISON`, and
 /// [`WRITEPROTECT_IOCTL`] for one registered for write protection.
@@ -183,6 +192,7 @@ const UFFDIO_WRITEPROTECT: u32 = 0xc018_aa06;
 const UFFDIO_POISON: u32 = 0xc020_aa08;
 const UFFDIO_CONTINUE: u32 = 0xc020_aa07;
 const UFFDIO_RWPROTECT: u32 = 0xc018_aa09;
+const UFFDIO_SET_MODE: u32 = 0x4010_aa0a;
 
 /// `UFFDIO_REGISTER_MODE_WP`.
 const MODE_WP: u64 = 2;
@@ -407,7 +417,7 @@ impl Userfaultfd {
         format!(
             "pending:\t{pending}\ntotal:\t{total}\nAPI:\t{API:x}:{:x}:{:x}\n",
             self.features.load(Ordering::SeqCst),
-            API_IOCTLS | RANGE_IOCTLS | WRITEPROTECT_IOCTL | CONTINUE_IOCTL
+            API_IOCTLS | RANGE_IOCTLS | WRITEPROTECT_IOCTL | CONTINUE_IOCTL | RWPROTECT_IOCTL
         )
         .into_bytes()
     }
@@ -517,6 +527,20 @@ impl Access {
     }
 }
 
+/// Whether `access` to a page protected from any access ends its protection
+/// rather than waiting, as Linux's `do_uffd_rwp` restores the entry when
+/// the context has `UFFD_FEATURE_RWP_ASYNC`, which it reads at the fault:
+/// before any wait or SIGBUS, and for a kernel access in a context of user
+/// faults alone too. The access is then tried again.
+fn rwp_async(context: &Userfaultfd, space: &MemoryView, access: &Access) -> bool {
+    let ends =
+        access.reason == UserfaultReason::Accessed && context.features() & FEATURE_RWP_ASYNC != 0;
+    if ends {
+        space.userfault_rwp_end(GuestAddr(access.address));
+    }
+    ends
+}
+
 /// The fault of an instruction of the calling thread (`access`) on a page
 /// the context numbered `id` registered, which has none or is
 /// write-protected (Linux's `handle_userfault`): `Some(true)` when it
@@ -534,6 +558,9 @@ pub(crate) fn fault(c: &mut Context<'_>, id: u64, access: Access) -> Option<bool
     }
     let address = access.address;
     let features = context.features();
+    if rwp_async(&context, &context.memory, &access) {
+        return Some(false);
+    }
     if features & FEATURE_SIGBUS != 0 {
         return Some(true);
     }
@@ -687,6 +714,18 @@ impl paludarium_mmu::faults::Resolver for KernelCopies {
             },
         )
     }
+    fn serve(&self, space: &MemoryView, addr: u64, write: bool) -> bool {
+        let Some((id, reason)) = space.userfault_for(GuestAddr(addr), write, false) else {
+            return false;
+        };
+        let access = Access {
+            address: addr,
+            write,
+            fetch: false,
+            reason,
+        };
+        find(id).is_some_and(|context| rwp_async(&context, space, &access))
+    }
     fn grow(&self, space: &MemoryView, addr: u64) -> bool {
         const RLIMIT_STACK: usize = 3;
         const RLIMIT_MEMLOCK: usize = 8;
@@ -728,6 +767,9 @@ impl KernelCopies {
             // Released and gone, or its registration would still be there.
             return !Self::still_faults(space, id, &access);
         };
+        if rwp_async(&context, space, &access) {
+            return true;
+        }
         if context.flags & USER_MODE_ONLY != 0 || context.features() & FEATURE_SIGBUS != 0 {
             return false;
         }
@@ -1067,6 +1109,7 @@ pub(crate) fn ioctl(
         UFFDIO_MOVE => move_pages(c, &context, arg),
         UFFDIO_WRITEPROTECT => protect(c, &context, arg, MemoryView::userfault_write_protect),
         UFFDIO_RWPROTECT => protect(c, &context, arg, MemoryView::userfault_rw_protect),
+        UFFDIO_SET_MODE => set_mode(c, &context, arg),
         _ => Err(Errno::EINVAL),
     })
 }
@@ -1113,9 +1156,10 @@ fn validate(start: u64, len: u64) -> Result<(), Errno> {
 }
 
 /// `UFFDIO_API` (`userfaultfd_api`): the version and the features asked
-/// for, which must be ones it offers; the `struct uffdio_api` is written
-/// back with them all and the context's ioctls, or with zeros when it
-/// fails. A context takes its features once (`EINVAL`).
+/// for, which must be ones it offers, and `UFFD_FEATURE_RWP_ASYNC` only with
+/// `UFFD_FEATURE_RWP`; the `struct uffdio_api` is written back with them
+/// all and the context's ioctls, or with zeros when it fails. A context
+/// takes its features once (`EINVAL`).
 fn api(c: &mut Context<'_>, context: &Userfaultfd, arg: u64) -> Result<u64, Errno> {
     let [api, mut features, _] = words::<3>(c, arg)?;
     // Both copy-outs are `copy_to_user`: what fits before a fault is
@@ -1135,6 +1179,9 @@ fn api(c: &mut Context<'_>, context: &Userfaultfd, arg: u64) -> Result<u64, Errn
     }
     if features & FEATURE_WP_ASYNC != 0 {
         features |= FEATURE_WP_UNPOPULATED;
+    }
+    if features & FEATURE_RWP_ASYNC != 0 && features & FEATURE_RWP == 0 {
+        return fail(c, Errno::EINVAL);
     }
     if features & !FEATURES != 0 {
         return fail(c, Errno::EINVAL);
@@ -1230,6 +1277,35 @@ fn end_waits(context: &Userfaultfd, done: paludarium_mmu::Reregistered) -> Resul
         context.wake(from, to - from);
     }
     done.refused.map_or(Ok(()), Err)
+}
+
+/// `UFFDIO_SET_MODE` (`userfaultfd_set_mode`, not in Linux 7.0): the
+/// `struct uffdio_set_mode` read whole (`EFAULT`); no feature both turned
+/// on and off, and none but `UFFD_FEATURE_RWP_ASYNC`, which only a context
+/// with `UFFD_FEATURE_RWP` turns on (`EINVAL`); of a space that lives
+/// (`ESRCH`). The context's features change, which its accesses read as
+/// they fault, and turning `UFFD_FEATURE_RWP_ASYNC` on ends every wait, as
+/// those accesses end their pages' protection now when tried again.
+fn set_mode(c: &mut Context<'_>, context: &Userfaultfd, arg: u64) -> Result<u64, Errno> {
+    let [enable, disable] = words::<2>(c, arg)?;
+    if enable & disable != 0 || (enable | disable) & !FEATURE_RWP_ASYNC != 0 {
+        return Err(Errno::EINVAL);
+    }
+    if enable & FEATURE_RWP_ASYNC != 0 && context.features() & FEATURE_RWP == 0 {
+        return Err(Errno::EINVAL);
+    }
+    if !context.memory.lives() {
+        return Err(Errno(3)); // ESRCH
+    }
+    // Both fit in the 32 bits Linux keeps, as `UFFD_FEATURE_RWP_ASYNC` does.
+    context.features.fetch_or(enable as u32, Ordering::SeqCst);
+    context
+        .features
+        .fetch_and(!(disable as u32), Ordering::SeqCst);
+    if enable & FEATURE_RWP_ASYNC != 0 {
+        context.wake(0, 0);
+    }
+    Ok(0)
 }
 
 /// `UFFDIO_WRITEPROTECT` (`userfaultfd_writeprotect`) and

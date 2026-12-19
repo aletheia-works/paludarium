@@ -35359,6 +35359,108 @@ static int futex_requeue_case(void) {
     printf("futex_requeue moved=%ld woke=%ld result=%ld\n", r, woke, rq_results[3]);
     return 0;
 }
+/* PR_FUTEX_HASH: the size of the address space's own futex hash. It has
+ * none until a task that shares it is made, which gives it four buckets
+ * for each thread a CPU could run, from 16; a size the caller chooses stays,
+ * and 0 (the machine's hash) is for good. A fork or an exec starts with
+ * none. Each part runs in a child of its own. */
+static long fh_prctl(long op, long slots, long extra) {
+    long r = syscall(SYS_prctl, 78L, op, slots, extra, 0L);
+    return r < 0 ? -errno : r;
+}
+static void *fh_idle(void *arg) {
+    (void)arg;
+    for (;;) pause();
+    return NULL;
+}
+static void fh_threads(int n) {
+    for (int i = 0; i < n; i++) {
+        pthread_t t;
+        pthread_create(&t, NULL, fh_idle, NULL);
+    }
+}
+static volatile long fh_seen;
+static void fh_part(const char *self, int part) {
+    switch (part) {
+    case 0:
+        printf("get before threads=%ld\n", fh_prctl(2, 0, 0));
+        fh_threads(1);
+        printf("get after a thread=%ld\n", fh_prctl(2, 0, 0));
+        fh_threads(2);
+        printf("get after 3 threads=%ld\n", fh_prctl(2, 0, 0));
+        break;
+    case 1: {
+        static const long sizes[] = {1, 3, 2, 4, 16, 6, 65536, -1, 0x100000020L};
+        for (unsigned i = 0; i < sizeof sizes / sizeof *sizes; i++) {
+            long r = fh_prctl(1, sizes[i], 0);
+            printf("set %#lx=%ld get=%ld\n", sizes[i], r, fh_prctl(2, 0, 0));
+        }
+        printf("set with arg4=%ld\n", fh_prctl(1, 16, 1));
+        long get = fh_prctl(2, 5, 5);
+        printf("get with args=%ld\n", get);
+        long zero = fh_prctl(0, 0, 0);
+        long three = fh_prctl(3, 0, 0);
+        printf("op 0=%ld op 3=%ld\n", zero, three);
+        fh_threads(2);
+        printf("chosen after threads=%ld\n", fh_prctl(2, 0, 0));
+        long r = fh_prctl(1, 0, 0);
+        printf("set 0=%ld get=%ld\n", r, fh_prctl(2, 0, 0));
+        r = fh_prctl(1, 6, 0);
+        printf("set 6 after 0=%ld\n", r);
+        r = fh_prctl(1, 32, 0);
+        printf("set 32 after 0=%ld get=%ld\n", r, fh_prctl(2, 0, 0));
+        fh_threads(1);
+        printf("after 0 and a thread=%ld\n", fh_prctl(2, 0, 0));
+        break;
+    }
+    case 2: {
+        /* vfork shares the address space, so it grows the hash too. */
+        printf("before vfork=%ld\n", fh_prctl(2, 0, 0));
+        pid_t c = vfork();
+        if (c == 0) {
+            fh_seen = fh_prctl(2, 0, 0);
+            _exit(0);
+        }
+        waitpid(c, NULL, 0);
+        printf("vfork child=%ld after vfork=%ld\n", fh_seen, fh_prctl(2, 0, 0));
+        break;
+    }
+    case 3: {
+        long r = fh_prctl(1, 64, 0);
+        printf("set 64=%ld\n", r);
+        fflush(stdout);
+        pid_t c = fork();
+        if (c == 0) {
+            printf("fork child=%ld\n", fh_prctl(2, 0, 0));
+            fflush(stdout);
+            char *args[] = {"x", "futex-hash-exec", (char *)self, NULL};
+            r = fh_prctl(1, 128, 0);
+            printf("fork child set 128=%ld\n", r);
+            fflush(stdout);
+            execv(self, args);
+            _exit(98);
+        }
+        int status = 0;
+        waitpid(c, &status, 0);
+        printf("child status=%d parent=%ld\n", status, fh_prctl(2, 0, 0));
+        break;
+    }
+    }
+}
+static int futex_hash_case(const char *self) {
+    for (int part = 0; part < 4; part++) {
+        fflush(stdout);
+        pid_t c = fork();
+        if (c == 0) {
+            printf("-- part %d\n", part);
+            fh_part(self, part);
+            fflush(stdout);
+            _exit(0);
+        }
+        waitpid(c, NULL, 0);
+    }
+    return 0;
+}
 /* futex-wait-priority: a futex's waiters are woken by priority, the
    real-time ones first, the highest first, and of one priority the first
    to come, as Linux's __futex_queue sorts them by normal_prio with every
@@ -57309,6 +57411,11 @@ int main(int argc, char **argv) {
     if (!strcmp(mode, "old-forms")) return old_forms_case();
     if (!strcmp(mode, "futex2")) return futex2_case();
     if (!strcmp(mode, "futex-requeue")) return futex_requeue_case();
+    if (!strcmp(mode, "futex-hash")) return futex_hash_case(self);
+    if (!strcmp(mode, "futex-hash-exec")) {
+        printf("after exec=%ld\n", fh_prctl(2, 0, 0));
+        return 0;
+    }
     if (!strcmp(mode, "futex-wait-priority")) return futex_wait_priority_case();
     if (!strcmp(mode, "futex-wake-op")) return futex_wake_op_case();
     if (!strcmp(mode, "kcmp")) return kcmp_case();

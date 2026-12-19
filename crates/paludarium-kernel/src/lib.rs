@@ -83,6 +83,7 @@ mod context_tests;
 #[cfg(test)]
 mod cpu_clock_tests;
 mod futex;
+mod futex_hash;
 mod memfd;
 mod mempolicy;
 #[cfg(test)]

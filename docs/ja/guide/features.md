@@ -594,6 +594,18 @@ master の動作を確かめており、本物のカーネルとは比べてい�
   なければなりません。`-1` は、Linux がスレッドのノードを書くのと同じく 0 になります。待ちを
   シグナルで中断すると `ERESTARTSYS` になるので、停止の後と `SA_RESTART` のハンドラの後にやり直します。
 
+- `prctl(PR_FUTEX_HASH)` は、Linux master と同じく、アドレス空間自身の futex ハッシュの
+  大きさを読み、設定します。スレッドか、ほかに `CLONE_VM` で作るタスクができるまでは
+  ハッシュがありません（`PR_FUTEX_HASH_GET_SLOTS` は 0）。そうしたタスクを作るたびに、
+  作るプロセスのスレッド数（CPU の数までしか数えません）の 4 倍のバケットまで、2 の冪に
+  切り上げて、少なくとも 16 に大きくします。小さくはしません。`PR_FUTEX_HASH_SET_SLOTS` は
+  大きさを `unsigned int` として受け取り、2 以上の 2 の冪でなければなりません（ほかの数や
+  4 つめの引数は `EINVAL`）。そのあとで作るタスクは、その大きさを変えません。大きさ 0 は、
+  アドレス空間自身のハッシュをやめてマシンのハッシュを使い続けるもので、そのあとの
+  `PR_FUTEX_HASH_GET_SLOTS` は 0、大きさの設定は `EBUSY` です。アドレス空間を共有する
+  タスクはハッシュも共有します。`fork` と `execve` は、ハッシュのない新しいアドレス空間で
+  始めます。
+
 - `set_robust_list` と `get_robust_list` は、スレッドごとの robust futex のリストを
   持ちます。glibc と musl の robust mutex に必要です。スレッドが終わるときと `execve`
   のときに、Linux の `exit_robust_list` と同じようにリストをたどります。スレッドが
@@ -7755,6 +7767,7 @@ master の動作を確かめており、本物のカーネルとは比べてい�
   `PR_SET_CHILD_SUBREAPER`（`fork` では受け継がれず、`execve` では残ります）、
   `PR_SET_TIMERSLACK` と `PR_GET_TIMERSLACK`（スレッドごと。`/proc/<pid>/timerslack_ns` を
   見てください）、`PR_TIMER_CREATE_RESTORE_IDS`（プロセスごと。`timer_create` を見てください）、
+  `PR_FUTEX_HASH`（アドレス空間ごと。上の futex を見てください）、
   `PR_SET_NO_NEW_PRIVS`（スレッドごと。スレッドが作るスレッドやプロセスはそれを持って始まり、
   `execve` でも残ります。それを持つスレッドの seccomp の `SECCOMP_FILTER_FLAG_TSYNC` や Landlock の
   `LANDLOCK_RESTRICT_SELF_TSYNC` は、ほかのすべてのスレッドにも与えます。

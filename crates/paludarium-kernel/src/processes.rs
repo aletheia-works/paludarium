@@ -4196,6 +4196,18 @@ impl Kernel {
                         _ => Err(Errno::EINVAL),
                     });
             }
+            // PR_FUTEX_HASH: PR_FUTEX_HASH_SET_SLOTS (1), its size an
+            // unsigned int and nothing after it, or PR_FUTEX_HASH_GET_SLOTS
+            // (2), of the address space ([`crate::futex_hash`]).
+            78 => {
+                let hash = self.group.futex_hash().get();
+                return match a[1] {
+                    1 if a[3] != 0 => Err(Errno::EINVAL),
+                    1 => hash.choose(a[2] as u32).map(|()| 0),
+                    2 => Ok(u64::from(hash.slots())),
+                    _ => Err(Errno::EINVAL),
+                };
+            }
             // PR_SET_TIMERSLACK, which leaves a real-time or deadline
             // thread's as it is, and PR_GET_TIMERSLACK, of the calling
             // thread.
@@ -5244,6 +5256,16 @@ impl Kernel {
         self.group
             .aio()
             .new_process(group.aio(), child_mem.as_deref(), group.numa());
+        // With CLONE_VM it shares the address space's futex hash, which grows
+        // by the maker's threads as for a thread; a copy has none.
+        if child_mem.is_none() {
+            let hash = self.group.futex_hash().get();
+            hash.grow(
+                self.group.threads().len(),
+                self.host.cpu_count().clamp(1, 8192),
+            );
+            group.futex_hash().set(hash);
+        }
         // `copy_process` notes when the child was made (`start_boottime`).
         group.set_started(pid, self.host.clock(ClockId::Boottime).unwrap_or(0));
         inbox.tif().set_blocked(parent.state.signal_mask);

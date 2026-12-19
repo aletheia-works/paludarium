@@ -687,6 +687,20 @@ kernel.
   writes the thread's node there. A signal interrupts the waits with
   `ERESTARTSYS`, so they run again after a stop or an `SA_RESTART` handler.
 
+- `prctl(PR_FUTEX_HASH)` reads and sets the size of the address space's own
+  futex hash, as Linux master's. It has none (`PR_FUTEX_HASH_GET_SLOTS` gives
+  0) until a thread, or another task made with `CLONE_VM`, is made. Each
+  such task then grows it to four buckets for each thread the making
+  process has, counting no more threads than there are CPUs, rounded up
+  to a power of two and at least 16; it never shrinks.
+  `PR_FUTEX_HASH_SET_SLOTS` takes its size as an `unsigned int`, a power of
+  two from 2 (`EINVAL` for another, or for a fourth argument), and tasks
+  made later leave that size as it is. A size of 0 gives up the address
+  space's own hash for the machine's for good: `PR_FUTEX_HASH_GET_SLOTS`
+  then gives 0, and a later size is `EBUSY`. Tasks that share the address
+  space share the hash. A fork or `execve` starts a new address space
+  without one.
+
 - `set_robust_list` and `get_robust_list` keep each thread's list of robust
   futexes, which glibc's and musl's robust mutexes need. When a thread ends or
   calls `execve`, the list is walked as Linux's `exit_robust_list` walks it:
@@ -9249,7 +9263,8 @@ kernel.
   `PR_SET_CHILD_SUBREAPER` (not inherited on `fork`, kept on
   `execve`), `PR_SET_TIMERSLACK` and `PR_GET_TIMERSLACK` (per thread; see
   `/proc/<pid>/timerslack_ns`), `PR_TIMER_CREATE_RESTORE_IDS` (per
-  process; see `timer_create`), `PR_SET_NO_NEW_PRIVS` (per thread: a
+  process; see `timer_create`), `PR_FUTEX_HASH` (per address space; see
+  the futexes above), `PR_SET_NO_NEW_PRIVS` (per thread: a
   thread or process the thread makes starts with it, `execve` keeps it, and
   a seccomp `SECCOMP_FILTER_FLAG_TSYNC` or a Landlock
   `LANDLOCK_RESTRICT_SELF_TSYNC` of a thread that has it gives it to every

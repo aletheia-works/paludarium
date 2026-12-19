@@ -167,6 +167,8 @@ pub struct ThreadGroup {
     numa: crate::mempolicy::Numa,
     /// The aio contexts of its address space.
     aio: crate::aio::Contexts,
+    /// The futex hash of its address space ([`crate::futex_hash`]).
+    futex_hash: crate::futex_hash::Slot,
     /// The namespaces of a thread without its own ([`Task::namespaces`]),
     /// which every process made from this one shares.
     first_namespaces: Arc<crate::namespaces::Namespaces>,
@@ -367,6 +369,7 @@ impl Default for ThreadGroup {
             affinity_changes: std::sync::atomic::AtomicU64::new(0),
             numa: crate::mempolicy::Numa::default(),
             aio: crate::aio::Contexts::default(),
+            futex_hash: crate::futex_hash::Slot::default(),
             first_namespaces: Arc::default(),
             landlock_syncs: AtomicU64::new(0),
             no_new_privs: std::sync::atomic::AtomicBool::new(false),
@@ -741,9 +744,10 @@ impl ThreadGroup {
         drop(tasks);
         drop(ended);
         // And its memory policy; the new address space has none of its own,
-        // and no aio contexts.
+        // no aio contexts and no futex hash.
         self.numa.exec(old_tid, pid);
         self.aio.release();
+        self.futex_hash.renew();
         self.retired
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
@@ -1994,6 +1998,10 @@ impl ThreadGroup {
     /// The aio contexts of the address space ([`crate::aio`]).
     pub(crate) fn aio(&self) -> &crate::aio::Contexts {
         &self.aio
+    }
+    /// The futex hash of the address space ([`crate::futex_hash`]).
+    pub(crate) fn futex_hash(&self) -> &crate::futex_hash::Slot {
+        &self.futex_hash
     }
     /// The lowest CPU thread `tid`'s mask allows, which a thread without
     /// `rseq` reports it runs on (`getcpu`).
@@ -3729,6 +3737,12 @@ impl Kernel {
             &parent.state.credentials,
         )?;
         self.clone_pidfd(flags, a[5], tid, &child_namespaces.pid, mem)?;
+        // A task that shares the address space grows its futex hash, by
+        // the threads there are before it.
+        self.group.futex_hash().get().grow(
+            self.group.threads().len(),
+            self.host.cpu_count().clamp(1, 8192),
+        );
         // Its number in the maker's PID namespace, which is its own.
         let number = child_namespaces.pid.number(tid);
         let mut cpu = parent.cpu.clone();

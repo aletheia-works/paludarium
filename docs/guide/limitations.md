@@ -2311,6 +2311,11 @@ still follow 7.0 and are moving to master
   waiters of its priority that came after it. Which words share a bucket
   depends on Linux's hash, so the differential test gives the waiters of
   its requeue different priorities, and unit tests cover the order.
+- **The size of a futex hash**: `prctl(PR_FUTEX_HASH)` sets and reads the
+  size Linux's would have (see Features), but the futexes here are not kept
+  in buckets, so the size changes nothing else. Every power of two is
+  taken as a size, where Linux gives `ENOMEM` for a hash it cannot
+  allocate.
 - **userfaultfd, in part**: missing pages, write protection, read-write
   protection and the minor faults of shmem are registered. Linux 7.0 does
   not have read-write protection at all, nor `UFFD_FEATURE_RWP_ASYNC`,

@@ -2240,6 +2240,13 @@ still follow 7.0 and are moving to master
   have their own copy of the file, it is its address in the process: a wake
   by another process, or through another mapping of the file, does not find
   its waiters.
+- **A requeue between words of one futex hash bucket**: a moved waiter goes
+  behind the waiters of its priority at the other word. Linux does that
+  when the two words hash to different buckets; when they share one, it
+  leaves the waiter where it was in the bucket, ahead of the other word's
+  waiters of its priority that came after it. Which words share a bucket
+  depends on Linux's hash, so the differential test gives the waiters of
+  its requeue different priorities, and unit tests cover the order.
 - **userfaultfd, in part**: missing pages, write protection, read-write
   protection and the minor faults of shmem are registered. Linux master's
   `UFFD_FEATURE_RWP_ASYNC` and `UFFDIO_SET_MODE` are not here: `UFFDIO_API`

@@ -1964,6 +1964,14 @@ impl ThreadGroup {
                 .subscribe(&wake);
         }
     }
+    /// Thread `tid`'s priority as Linux numbers them (`normal_prio`), from
+    /// its scheduling attributes and nice value
+    /// ([`crate::scheduling::normal_prio`]).
+    pub(crate) fn normal_prio(&self, tid: u32) -> i32 {
+        let sched = self.sched(tid);
+        let nice = self.nice(tid).unwrap_or(0);
+        crate::scheduling::normal_prio(sched.policy, sched.priority, nice)
+    }
     /// The nice value of thread `tid`, if it has one (a live thread, or the
     /// leader of an unreaped process).
     pub(crate) fn nice(&self, tid: u32) -> Option<i32> {
@@ -4038,9 +4046,7 @@ impl Kernel {
             return Err(Errno::ENOSYS);
         }
         let space = self.pid_space(thread.tid);
-        let sched = self.group.sched(thread.tid);
-        let nice = self.group.nice(thread.tid).unwrap_or(0);
-        let prio = crate::scheduling::normal_prio(sched.policy, sched.priority, nice);
+        let prio = self.group.normal_prio(thread.tid);
         let processes = &self.processes;
         let caller = crate::futex::PiCaller {
             task: thread.tid,
@@ -4136,9 +4142,7 @@ impl Kernel {
         } else {
             None
         };
-        let sched = self.group.sched(thread.tid);
-        let nice = self.group.nice(thread.tid).unwrap_or(0);
-        let prio = crate::scheduling::normal_prio(sched.policy, sched.priority, nice);
+        let prio = self.group.normal_prio(thread.tid);
         if op == 12 {
             let space = self.pid_space(thread.tid);
             let processes = &self.processes;
@@ -4238,10 +4242,14 @@ impl Kernel {
         clock: ClockId,
         deadline: Option<u64>,
     ) -> Result<u64, Errno> {
-        let waiter = self
-            .group
-            .futexes
-            .register(mem, uaddr, private, value, mask)?;
+        let waiter = self.group.futexes.register(
+            mem,
+            uaddr,
+            private,
+            value,
+            mask,
+            self.group.normal_prio(thread.tid),
+        )?;
         self.futex_sleep(thread, &[waiter], clock, deadline)
             .map(|_| 0)
     }
@@ -4261,7 +4269,8 @@ impl Kernel {
         }
         let (clock, deadline) = self.futex2_deadline(thread.tid, mem, a[3], a[4] as i32)?;
         let words = futex_words(mem, a[0], a[1])?;
-        let waiters = self.group.futexes.register_all(mem, &words)?;
+        let prio = self.group.normal_prio(thread.tid);
+        let waiters = self.group.futexes.register_all(mem, &words, prio)?;
         self.futex_sleep(thread, &waiters, clock, deadline)
             .map(|index| index as u64)
     }
@@ -4290,7 +4299,8 @@ impl Kernel {
             value: a[1] as u32,
             mask: a[2] as u32,
         };
-        let waiters = self.group.futexes.register_all(mem, &[word])?;
+        let prio = self.group.normal_prio(thread.tid);
+        let waiters = self.group.futexes.register_all(mem, &[word], prio)?;
         self.futex_sleep(thread, &waiters, clock, deadline)
             .map(|_| 0)
     }

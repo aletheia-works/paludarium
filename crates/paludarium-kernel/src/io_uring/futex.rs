@@ -252,7 +252,8 @@ pub(super) fn wait(c: &mut Context<'_>, ring: &Ring, chain: Vec<Request>, held: 
     let queued = if !vector && words[0].mask == 0 {
         Err(Errno::EINVAL)
     } else {
-        c.group.futexes.register_all(c.mem, words)
+        let prio = c.group.normal_prio(c.tid);
+        c.group.futexes.register_all(c.mem, words, prio)
     };
     let waiters = match queued {
         Ok(waiters) => waiters,

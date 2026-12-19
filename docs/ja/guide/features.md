@@ -215,6 +215,14 @@ master の動作を確かめており、本物のカーネルとは比べてい�
   指していても 1 バイトも読まずにすべてを受け取り、`/dev/full` はすべてを拒みます（`ENOSPC`）。
   ただし `/dev/full` には `write_iter` がないので、aio の書き込みは `EINVAL` になります。
 
+- tmpfs、`/dev/shm`、ホストのディレクトリ、memfd の通常のファイルと、`/dev/zero`、`/dev/full`、
+  `/dev/random`、`/dev/urandom` の 1 MiB を超える読み込みは、Linux の `filemap_read` がページを
+  まとめて、`read_iter_zero` が 1 ページずつコピーするのと同じく、1 MiB ずつ進みます。
+  `read`、`pread64`、`readv`、`preadv`、`preadv2`、aio、io_uring のどれでも、要るメモリは
+  読み込みの長さではなく 1 MiB です。Linux と同じく書き込みに対するロックは取らないので、
+  その間の長い書き込みの一部が見えることがあります。途中の 1 MiB の後でエラーになったときは、
+  その前までのバイト数を返します。
+
 - 通常のファイルとディレクトリの `read`、`write`、`readv`、`writev`、`lseek`、`getdents`、
   `getdents64` と、位置を使う `preadv2` と `pwritev2` は、Linux の `fdget_pos` が
   `f_pos_lock` を取るのと同じく、呼び出しのあいだオープンファイル記述の位置のロックを握ります。
@@ -556,6 +564,20 @@ master の動作を確かめており、本物のカーネルとは比べてい�
   `ERESTARTNOINTR` と同じく、ハンドラーの後でも呼び出しをもう一度行わせます。ロックの待ち手に
   行き当たった wake・requeue・`WAKE_OP` は `EINVAL` です。ほかの待ち方の待ち手が先にいるときの
   ロックも `EINVAL` です。
+
+- `FUTEX_WAIT_REQUEUE_PI` は、優先度継承の mutex の条件変数と同じように、ワードで待ちます。
+  `FUTEX_CMP_REQUEUE_PI` に指定のロックへ移されるのを、呼び出し元の時間名前空間の
+  `CLOCK_MONOTONIC`、`FUTEX_CLOCK_REALTIME` 付きならその時計の絶対時刻まで待ちます。
+  requeue は、ワードが `val3` のとき（違えば `EAGAIN`）、1 つを起こし、タイムアウトの引数が
+  示す数まで移します。空いたロックは最初の待ち手のものになり、さらに移すときは
+  `FUTEX_WAITERS` も付きます。その待ち手はロックを持って 0 を返します。ほかの待ち手は、頼まれた
+  数だけ、ロックが持たれていれば 0 でも 1 つ移り、`LOCK_PI` の待ち手と同じく引き上げも込みで
+  ロックを待ち、渡されると 0 を返します。requeue は起こした数と移した数の合計を返します。
+  起こす数が 1 以外、0 未満の数、同じワードを 2 つ、ほかの待ち方やほかのロックの待ち手は
+  `EINVAL` です。ロックを持っている待ち手や自分を待つことになる待ち手は `EDEADLK` で、その
+  待ち手は元のワードに残り、それより前に移したものは移ったままです。この待ち手に行き当たった
+  wake や requeue は `EINVAL` です。シグナルは、移されるまではハンドラーの後でも待ちを
+  もう一度行わせ、移された後は `EWOULDBLOCK` を返させます。
 
 - futex2 の呼び出しは、32 ビットのワードと `FUTEX2_PRIVATE`・`FUTEX2_NUMA`・`FUTEX2_MPOL` を
   Linux と同じ順に確かめて受け付けます。ほかの大きさやフラグは `EINVAL` です。`futex_wake` と
@@ -4750,8 +4772,10 @@ master の動作を確かめており、本物のカーネルとは比べてい�
   （`BINPRM_FLAGS_PATH_INACCESSIBLE`）。どのパスも指さない memfd や削除したファイルは、
   `execveat` でも `/proc/self/fd` のリンクでも、ディスクリプタから動きます
   （`fexecve`）。そのとき `/proc/self/exe` は memfd のリンクか、` (deleted)` の付いた
-  パスを読みます。そのファイルは丸ごと読むので、メモリの上限より大きいものは、
-  セグメントが小さくても `ENOMEM` です。ELF のプログラムでもスクリプトでもないものは、
+  パスを読みます。そのファイルへの `/proc/self/fd` のリンク（`#!/proc/self/fd/3`）は、
+  Linux の `open_exec` がリンクをたどるのと同じく、スクリプトや ELF のプログラムの
+  インタープリターとしてもそのファイルを動かします。そのファイルは丸ごと読むので、
+  メモリの上限より大きいものは、セグメントが小さくても `ENOMEM` です。ELF のプログラムでもスクリプトでもないものは、
   先頭のバイトで `ENOEXEC` になります。Landlock は、削除したファイルの `EXECUTE` を、
   Linux がその dentry から確かめるのと同じく、もとの場所から確かめます。memfd はどの
   階層にも属しません。`AT_EXECVE_CHECK`（Linux 6.14）は `EINVAL` です。

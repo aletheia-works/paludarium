@@ -3029,10 +3029,69 @@ mod exec {
         let (mut c, mut ct, cm) = fork(&mut k, &mut t, &m);
         let name = format!("/proc/{parent}/fd/90");
         assert_eq!(run(&mut c, &mut ct, &cm, name.as_bytes()), 0);
-        // A removed file runs as the program and not as an interpreter.
+        // A removed file runs as the program and as an interpreter.
         k.files.fs().unlink(b"/child", false).unwrap();
-        assert_eq!(run(&mut k, &mut t, &m, b"/fd"), fail(2));
+        assert_eq!(run(&mut k, &mut t, &m, b"/fd"), 0);
         assert_eq!(run(&mut k, &mut t, &m, b"/proc/self/fd/90"), 0);
+    }
+    /// A memfd that a descriptor's link names runs as a script's interpreter
+    /// and as an ELF program's, as Linux's `open_exec` opens the file the
+    /// link leads to, and so does a memfd that is a script itself.
+    #[test]
+    fn a_memfd_runs_as_an_interpreter() {
+        // Position independent, so it does not collide with the program.
+        let mut linker = paludarium_loader::testing::tiny_exec(&[0x90], b"");
+        linker[16] = 3;
+        let via_fd = asks_for(b"/proc/self/fd/91\0");
+        let (mut k, mut t, m) = with_scripts(&[
+            ("/script", b"#!/proc/self/fd/90 one\n"),
+            ("/elf", &via_fd),
+            ("/nested", b"#!/proc/self/fd/92\n"),
+            ("/plain", b"#!/proc/self/fd/93\n"),
+        ]);
+        let buffer = DATA + 16 * PAGE_SIZE;
+        m.map_shared(
+            Some(GuestAddr(buffer)),
+            4 * PAGE_SIZE,
+            Prot::READ_WRITE,
+            MappingKind::Anonymous,
+        )
+        .unwrap();
+        // A memfd holding `bytes`, at descriptor `to`.
+        let mut memfd = |bytes: &[u8], to: u64| {
+            m.write(GuestAddr(DATA + 0x100), b"m\0").unwrap();
+            let fd = syscall(&mut k, &mut t, &m, 319, [DATA + 0x100, 0, 0, 0, 0, 0]);
+            assert!(fd < 1024, "{fd:#x}");
+            m.write(GuestAddr(buffer), bytes).unwrap();
+            let len = bytes.len() as u64;
+            assert_eq!(
+                syscall(&mut k, &mut t, &m, 1, [fd, buffer, len, 0, 0, 0]),
+                len
+            );
+            assert_eq!(syscall(&mut k, &mut t, &m, 33, [fd, to, 0, 0, 0, 0]), to);
+        };
+        memfd(&paludarium_loader::testing::tiny_exec(&[0x90], b""), 90);
+        memfd(&linker, 91);
+        memfd(b"#!/proc/self/fd/90\n", 92);
+        memfd(b"#!/proc/self/fd/90\n", 93);
+        // One no one may execute.
+        assert_eq!(syscall(&mut k, &mut t, &m, 91, [93, 0o644, 0, 0, 0, 0]), 0);
+        assert_eq!(run(&mut k, &mut t, &m, b"/script"), 0);
+        assert_eq!(
+            arguments(&mut k),
+            [&b"/proc/self/fd/90"[..], b"one", b"/script"]
+        );
+        assert_eq!(run(&mut k, &mut t, &m, b"/elf"), 0);
+        assert_eq!(arguments(&mut k), [&b""[..]]);
+        assert_eq!(run(&mut k, &mut t, &m, b"/nested"), 0);
+        assert_eq!(
+            arguments(&mut k),
+            [&b"/proc/self/fd/90"[..], b"/proc/self/fd/92", b"/nested"]
+        );
+        assert_eq!(
+            run(&mut k, &mut t, &m, b"/plain"),
+            Errno::EACCES.to_syscall_return()
+        );
     }
     /// A link that `fs.protected_symlinks` refuses is refused even where it
     /// leads to no file.

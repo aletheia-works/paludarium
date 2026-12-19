@@ -251,6 +251,15 @@ kernel.
   (`ENOSPC`), wherever the buffer points; aio has no write of `/dev/full`
   (`EINVAL`), as it has no `write_iter`.
 
+- A read longer than a MiB of a regular file of tmpfs, `/dev/shm`, the
+  host's directories or memfd, or of `/dev/zero`, `/dev/full`,
+  `/dev/random` or `/dev/urandom`, goes a MiB at a time, as Linux's
+  `filemap_read` copies a batch of pages and `read_iter_zero` a page at a
+  time: by `read`, `pread64`, `readv`, `preadv`, `preadv2`, aio and
+  io_uring, it needs a MiB of memory, not its own length. As on Linux, it
+  takes no lock against writes, so it can see part of a longer write made
+  meanwhile; an error after a piece gives the bytes before it.
+
 - `read`, `write`, `readv`, `writev`, `lseek`, `getdents` and `getdents64`
   of a regular file or a directory, and `preadv2` and `pwritev2` at the
   position, hold the open file description's position lock for the whole
@@ -640,6 +649,24 @@ kernel.
   Linux's `ERESTARTNOINTR` does. A wake, requeue or `WAKE_OP` that meets a
   waiter for the lock is `EINVAL`, as is a lock with a waiter of the other
   waits first.
+
+- `FUTEX_WAIT_REQUEUE_PI` waits on a word, as a condition variable of
+  priority-inheritance mutexes does, for `FUTEX_CMP_REQUEUE_PI` to move it
+  to the lock it names, until an absolute time on `CLOCK_MONOTONIC` in the
+  caller's time namespace or, with `FUTEX_CLOCK_REALTIME`, on that clock.
+  The requeue wakes 1 and moves up to the count its timeout argument
+  gives, once the word holds `val3` (`EAGAIN`). A free lock goes to the
+  first waiter, with `FUTEX_WAITERS` when more are to be moved, and it
+  returns 0 owning it. The others, as many as asked and one even for none
+  when the lock is held, wait for the lock as `LOCK_PI` waiters do, with
+  the raise, and return 0 once it is handed to them. The requeue returns
+  how many it woke and moved. A wake count other than 1, a count below 0,
+  the same word twice, a waiter of another wait or for another lock are
+  `EINVAL`, and a waiter that owns the lock or would wait for itself is
+  `EDEADLK`, which leaves it on its word and those moved before it moved.
+  A wake or a requeue that meets such a waiter is `EINVAL`. A signal runs
+  the wait again, after a handler too, until it is moved, and then gives
+  `EWOULDBLOCK`.
 
 - The futex2 calls take 32-bit words with `FUTEX2_PRIVATE`, `FUTEX2_NUMA`
   and `FUTEX2_MPOL`, checked in Linux's order. Other sizes and flags give
@@ -5633,10 +5660,12 @@ kernel.
   (`BINPRM_FLAGS_PATH_INACCESSIBLE`). A memfd or a removed file, which no
   path names, runs from its descriptor (`fexecve`), through `execveat` or
   a link in `/proc/self/fd`, and `/proc/self/exe` then reads the memfd's
-  link or the path with `(deleted)`. Such a file is read whole, so one
-  larger than the memory limit is `ENOMEM` even when its segments are small,
-  and one that is neither an ELF program nor a script is `ENOEXEC` from its
-  first bytes. Landlock checks a removed one for `EXECUTE` from where it
+  link or the path with `(deleted)`. A link in `/proc/self/fd` to one
+  (`#!/proc/self/fd/3`) runs it as a script's interpreter or an ELF
+  program's too, as Linux's `open_exec` follows the link. Such a file is
+  read whole, so one larger than the memory limit is `ENOMEM` even when its
+  segments are small, and one that is neither an ELF program nor a script
+  is `ENOEXEC` from its first bytes. Landlock checks a removed one for `EXECUTE` from where it
   was, as from its dentry on Linux; a memfd is in no hierarchy.
   `AT_EXECVE_CHECK` (Linux 6.14) is
   `EINVAL`.

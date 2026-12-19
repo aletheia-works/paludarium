@@ -2582,6 +2582,203 @@ fn a_robust_unlock_pi_clears_the_pending_operation_after_the_unlock() {
     assert_eq!(k.group.robust_list(t.tid), Some(0));
 }
 
+/// `FUTEX_CMP_REQUEUE_PI` gives a free lock to the first
+/// `FUTEX_WAIT_REQUEUE_PI` waiter, which wakes owning it, and moves the
+/// rest, as many as asked, to wait for the lock, which an unlock then
+/// hands to them in turn; a held lock gets one waiter moved even when none
+/// is asked for.
+#[test]
+fn a_requeue_pi_gives_a_free_lock_to_the_first_and_moves_the_others() {
+    let futexes = crate::futex::Futexes::default();
+    let mem = memory();
+    let word = |index: u64| DATA + 4 * index;
+    let set = |index, value: u32| {
+        mem.write(GuestAddr(word(index)), &value.to_le_bytes())
+            .unwrap()
+    };
+    let value = |index: u64| {
+        let mut bytes = [0; 4];
+        mem.read(GuestAddr(word(index)), &mut bytes).unwrap();
+        u32::from_le_bytes(bytes)
+    };
+    let caller = |task| crate::futex::PiCaller {
+        task,
+        number: task,
+        prio: 120,
+        number_of: &|task| task,
+        task_of: &|number| (10..6000).contains(&number).then_some((number, true)),
+    };
+    let wait = |task| {
+        futexes
+            .register_requeue_pi(&mem, word(0), true, 5, word(1), (task, 120))
+            .unwrap()
+    };
+    let requeue =
+        |count| futexes.requeue_pi(&mem, (word(0), word(1)), true, 1, count, 5, &caller(10));
+    let state = |waiter: &Arc<crate::futex::Waiter>| waiter.state.load(Ordering::SeqCst);
+    set(0, 5);
+    set(1, 0);
+    let (first, second, third) = (wait(20), wait(21), wait(22));
+    assert_eq!(requeue(1), Ok(2));
+    assert_eq!(value(1), 20 | PI_WAITERS);
+    assert_eq!((state(&first), first.requeued()), (1, false));
+    assert_eq!((state(&second), second.requeued()), (0, true));
+    assert_eq!((state(&third), third.requeued()), (0, false));
+    // The unlock hands the lock on to the moved waiter.
+    assert_eq!(futexes.unlock_pi(&mem, word(1), true, &caller(20)), Ok(0));
+    assert_eq!((state(&second), value(1)), (1, 21 | PI_WAITERS));
+    // A held lock: one waiter is moved for no count, and the word gets
+    // FUTEX_WAITERS.
+    set(1, 30);
+    assert_eq!(requeue(0), Ok(1));
+    assert_eq!(
+        (state(&third), third.requeued(), value(1)),
+        (0, true, 30 | PI_WAITERS)
+    );
+    futexes.finish(&third, 2);
+    // A free word with nothing more to move is left without FUTEX_WAITERS.
+    set(1, 0);
+    let fourth = wait(23);
+    assert_eq!(requeue(0), Ok(1));
+    assert_eq!((state(&fourth), value(1)), (1, 23));
+    assert_eq!(requeue(0), Ok(0), "none waits");
+}
+
+/// `FUTEX_CMP_REQUEUE_PI` refuses its arguments, other waits and a waiter
+/// that would wait for itself as Linux does, and a wake or a requeue that
+/// meets a `FUTEX_WAIT_REQUEUE_PI` waiter is `EINVAL`.
+#[test]
+fn a_requeue_pi_refuses_what_linux_refuses() {
+    let futexes = crate::futex::Futexes::default();
+    let mem = memory();
+    let word = |index: u64| DATA + 4 * index;
+    let set = |index, value: u32| {
+        mem.write(GuestAddr(word(index)), &value.to_le_bytes())
+            .unwrap()
+    };
+    let caller = |task| crate::futex::PiCaller {
+        task,
+        number: task,
+        prio: 120,
+        number_of: &|task| task,
+        task_of: &|number| (10..6000).contains(&number).then_some((number, true)),
+    };
+    let requeue_to = |to: u64, wake, count, compare| {
+        futexes.requeue_pi(
+            &mem,
+            (word(0), word(to)),
+            true,
+            wake,
+            count,
+            compare,
+            &caller(10),
+        )
+    };
+    let requeue = |count| requeue_to(1, 1, count, 5);
+    let einval = Err(Errno::EINVAL);
+    set(0, 5);
+    set(1, 0);
+    assert_eq!(requeue_to(1, 2, 1, 5), einval, "wake not 1");
+    assert_eq!(requeue_to(1, 0, 1, 5), einval, "wake not 1");
+    assert_eq!(requeue_to(1, 1, -1, 5), einval, "below 0");
+    assert_eq!(requeue_to(0, 1, 1, 5), einval, "the same word");
+    assert_eq!(requeue_to(1, 1, 1, 6), Err(Errno::EAGAIN));
+    // A plain waiter, and one for another lock.
+    let plain = futexes.register(&mem, word(0), true, 5, u32::MAX).unwrap();
+    assert_eq!(requeue(1), einval);
+    futexes.finish(&plain, 2);
+    let other = futexes
+        .register_requeue_pi(&mem, word(0), true, 5, word(2), (20, 120))
+        .unwrap();
+    assert_eq!(requeue(1), einval);
+    // A wake or a requeue that meets it.
+    assert_eq!(futexes.wake(&mem, word(0), true, 1, u32::MAX), einval);
+    assert_eq!(
+        futexes.requeue(
+            &mem,
+            (word(0), true, false),
+            (word(3), true, false),
+            1,
+            1,
+            None
+        ),
+        einval
+    );
+    assert_eq!(other.state.load(Ordering::SeqCst), 0);
+    futexes.finish(&other, 2);
+    // Its own word, and a later waiter that owns the lock: EDEADLK, with
+    // those moved before it left moved.
+    let wait = |task| {
+        futexes
+            .register_requeue_pi(&mem, word(0), true, 5, word(1), (task, 120))
+            .unwrap()
+    };
+    set(1, 20);
+    let own = wait(20);
+    assert_eq!(requeue(1), Err(Errno(35)));
+    futexes.finish(&own, 2);
+    set(1, 21);
+    let (first, owner) = (wait(20), wait(21));
+    assert_eq!(requeue(5), Err(Errno(35)));
+    assert!(first.requeued());
+    assert!(!owner.requeued());
+    for waiter in [&first, &owner] {
+        futexes.finish(waiter, 2);
+    }
+}
+
+/// `FUTEX_WAIT_REQUEUE_PI` reads its timeout first, refuses the same word
+/// twice and a word that changed, and ends at its absolute timeout;
+/// `FUTEX_CLOCK_REALTIME` goes with the wait and not with the requeue.
+#[test]
+fn a_wait_requeue_pi_checks_its_words_and_ends_at_its_timeout() {
+    let mut k = kernel();
+    let mut t = thread();
+    let m = memory();
+    let (cond, lock, time) = (DATA + 0x200, DATA + 0x204, DATA + 0x300);
+    set_word(&m, cond, 5);
+    set_word(&m, lock, 0);
+    let mut futex = |op: u64, uaddr2: u64, value: u64, timeout: u64| {
+        k.thread_syscall(&mut t, &m, 202, [cond, op, value, timeout, uaddr2, 0]);
+        t.cpu.gpr[reg::RAX]
+    };
+    m.write_u64(GuestAddr(time), 0).unwrap();
+    m.write_u64(GuestAddr(time + 8), 1_000_000_000).unwrap();
+    assert_eq!(
+        futex(11 | 128, lock, 5, time),
+        Errno::EINVAL.to_syscall_return(),
+        "timespec"
+    );
+    assert_eq!(
+        futex(11 | 128, lock, 5, 8),
+        Errno::EFAULT.to_syscall_return(),
+        "timespec"
+    );
+    m.write_u64(GuestAddr(time + 8), 0).unwrap();
+    assert_eq!(
+        futex(11 | 128, cond, 5, time),
+        Errno::EINVAL.to_syscall_return(),
+        "same"
+    );
+    assert_eq!(
+        futex(11 | 128, lock, 6, time),
+        Errno::EAGAIN.to_syscall_return()
+    );
+    let timedout = Errno(110).to_syscall_return();
+    assert_eq!(futex(11 | 128, lock, 5, time), timedout);
+    assert_eq!(futex(11 | 128 | 256, lock, 5, time), timedout);
+    assert_eq!(
+        futex(12 | 128 | 256, lock, 1, 1),
+        Errno::ENOSYS.to_syscall_return()
+    );
+    // The requeue compares the word with val3, 0 here.
+    assert_eq!(
+        futex(12 | 128, lock, 1, 1),
+        Errno::EAGAIN.to_syscall_return()
+    );
+    assert_eq!(word(&m, lock), 0);
+}
+
 /// A PI lock whose wait would close a cycle of owners that wait for each
 /// other is `EDEADLK`, as Linux's chain walk finds it; so is one that
 /// follows more than `max_lock_depth` (1024) owners that wait.

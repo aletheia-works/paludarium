@@ -151,10 +151,31 @@ pub struct LoadedImage {
 /// The entries of [`LoadedImage::auxv`], `AT_NULL`'s with them.
 pub const AUXV_ENTRIES: usize = 20;
 
-/// Decides about the interpreter a program asks for by name: returns the path
+/// Decides about the interpreter a program asks for by name: returns where
 /// to read it from, with what its mappings keep while they last (as each
 /// of Linux's holds its file), or why it cannot run.
-pub type InterpreterCheck<'a> = &'a mut dyn FnMut(&[u8]) -> Result<(Vec<u8>, Option<Keep>), Errno>;
+pub type InterpreterCheck<'a> =
+    &'a mut dyn FnMut(&[u8]) -> Result<(Interpreter, Option<Keep>), Errno>;
+
+/// Where an interpreter [`InterpreterCheck`] found is read from.
+pub enum Interpreter {
+    /// The path of its file.
+    Path(Vec<u8>),
+    /// A file no path names, a memfd or a removed file, which the name of a
+    /// descriptor's link leads to: its bytes, what its mappings are named,
+    /// and its device and inode.
+    Held {
+        bytes: Arc<[u8]>,
+        name: Vec<u8>,
+        identity: (u64, u64),
+    },
+}
+
+impl From<Vec<u8>> for Interpreter {
+    fn from(path: Vec<u8>) -> Self {
+        Self::Path(path)
+    }
+}
 
 /// What the mappings of a segment keep alive while any part of them lasts:
 /// shared by a split and a fork, given back by an unmap and an exec.
@@ -675,7 +696,7 @@ pub fn load(
     mem: &mut AddressSpace,
 ) -> Result<LoadedImage, LoadError> {
     load_with(fs, path, start, mem, &mut |name| {
-        Ok((paludarium_vfs::normalize_path(name)?, None))
+        Ok((paludarium_vfs::normalize_path(name)?.into(), None))
     })
 }
 
@@ -728,11 +749,11 @@ pub fn load_bytes(
 /// that fails is that error, one too short for an ELF header is EIO, and
 /// anything but an x86-64 ELF program is `ELIBBAD`. Its own `PT_INTERP`, if
 /// any, does not count.
-fn read_interpreter(fs: &dyn FileSystem, path: &[u8]) -> Result<(Arc<[u8]>, ElfInfo), LoadError> {
+fn read_interpreter(bytes: Result<Arc<[u8]>, Errno>) -> Result<(Arc<[u8]>, ElfInfo), LoadError> {
     const EIO: Errno = Errno(5);
     const ELIBBAD: Errno = Errno(80);
     const ELF_HEADER: usize = 64;
-    let bytes = fs.read_file(path).map_err(LoadError::Interpreter)?;
+    let bytes = bytes.map_err(LoadError::Interpreter)?;
     if bytes.len() < ELF_HEADER {
         return Err(LoadError::Interpreter(EIO));
     }
@@ -791,9 +812,23 @@ fn load_image(
             let (fs, check) = files
                 .as_mut()
                 .ok_or(LoadError::Interpreter(Errno::ENOENT))?;
-            let (path, keep) = check(asked).map_err(LoadError::Interpreter)?;
-            let (image, parsed) = read_interpreter(*fs, &path)?;
-            Some((path, image, parsed, keep))
+            let (found, keep) = check(asked).map_err(LoadError::Interpreter)?;
+            Some(match found {
+                Interpreter::Path(path) => {
+                    let (image, parsed) = read_interpreter(fs.read_file(&path))?;
+                    let inode = fs.metadata(&path, true).map_or(0, |stat| stat.inode);
+                    let identity = (fs.device(&path), inode);
+                    (path, identity, image, parsed, keep)
+                }
+                Interpreter::Held {
+                    bytes,
+                    name,
+                    identity,
+                } => {
+                    let (image, parsed) = read_interpreter(Ok(bytes))?;
+                    (name, identity, image, parsed, keep)
+                }
+            })
         }
         None => None,
     };
@@ -822,7 +857,8 @@ fn load_image(
     let mut entry_point = program_entry;
     let mut interpreter_at = 0;
     // A refused segment ends the loading: no interpreter is mapped.
-    if let Some((path, file, parsed, keep)) = interpreter.filter(|_| !refused) {
+    if let Some((path, interpreter_identity, file, parsed, keep)) = interpreter.filter(|_| !refused)
+    {
         let top = paludarium_mmu::DEFAULT_MMAP_TOP;
         let wanted = match mem.bottom_up() {
             // The legacy layout maps it upward from its base, as any other
@@ -833,7 +869,7 @@ fn load_image(
         let (at, _, interpreter_fails, _) = map_segments(
             &file,
             Some(&path),
-            identity(&path),
+            interpreter_identity,
             &parsed,
             mem,
             (wanted, start.map_low),

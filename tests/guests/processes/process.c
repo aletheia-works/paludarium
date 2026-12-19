@@ -6139,6 +6139,107 @@ static int pi_link_start(pthread_t *thread, struct pi_link *t) {
     return t->holding == 1 && pi_until_waiting(t->next);
 }
 
+/* futex-requeue-pi: FUTEX_WAIT_REQUEUE_PI waits on a condition word for
+   FUTEX_CMP_REQUEUE_PI to move it to a PI lock, as a condition variable of
+   PI mutexes does. A free lock goes to the first waiter, which returns 0
+   owning it; the others wait for it as FUTEX_LOCK_PI waiters do, and a
+   held lock gets one moved even when none is asked for. */
+struct rqpi_thread {
+    unsigned *cond, *lock;
+    struct timespec *limit;
+    unsigned tid, seen;
+    long result;
+};
+static long rqpi_futex(unsigned *word, int op, unsigned value, long count, unsigned *other, unsigned compare) {
+    long r = syscall(SYS_futex, word, op, value, count, other, compare);
+    return r < 0 ? -errno : r;
+}
+static void *rqpi_wait(void *argument) {
+    struct rqpi_thread *t = argument;
+    t->tid = pi_tid();
+    t->result = rqpi_futex(t->cond, 11 | 128, 0, (long)t->limit, t->lock, 0);
+    t->seen = *t->lock;
+    if (t->result == 0) pi_futex(t->lock, 7 | 128, NULL);
+    return NULL;
+}
+static int rqpi_start(pthread_t *thread, struct rqpi_thread *t, unsigned *cond, unsigned *lock,
+                    struct timespec *limit) {
+    *t = (struct rqpi_thread){.cond = cond, .lock = lock, .limit = limit};
+    if (pthread_create(thread, NULL, rqpi_wait, t)) return 0;
+    usleep(200000);
+    return 1;
+}
+static void rqpi_show(const char *label, struct rqpi_thread *t) {
+    printf("%s: %ld own=%d waiters=%d\n", label, t->result, (t->seen & PI_ID) == t->tid, !!(t->seen & PI_WAITERS));
+}
+static int futex_requeue_pi_case(void) {
+    unsigned *w = mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (w == MAP_FAILED) return 90;
+    unsigned *cond = &w[0], *lock = &w[1];
+    struct timespec now = pi_after(CLOCK_MONOTONIC, 0);
+    printf("requeue, wake 2: %ld\n", rqpi_futex(cond, 12 | 128, 2, 1, lock, 0));
+    printf("requeue, same word: %ld\n", rqpi_futex(cond, 12 | 128, 1, 1, cond, 0));
+    printf("requeue, changed: %ld\n", rqpi_futex(cond, 12 | 128, 1, 1, lock, 1));
+    printf("requeue, none: %ld\n", rqpi_futex(cond, 12 | 128, 1, 1, lock, 0));
+    printf("requeue, realtime: %ld\n", rqpi_futex(cond, 12 | 128 | 256, 1, 1, lock, 0));
+    printf("wait, same word: %ld\n", rqpi_futex(cond, 11 | 128, 0, (long)&now, cond, 0));
+    printf("wait, changed: %ld\n", rqpi_futex(cond, 11 | 128, 1, (long)&now, lock, 0));
+    printf("wait, timed out: %ld\n", rqpi_futex(cond, 11 | 128, 0, (long)&now, lock, 0));
+    printf("wait, realtime timed out: %ld\n", rqpi_futex(cond, 11 | 128 | 256, 0, (long)&now, lock, 0));
+
+    /* A free lock: the first takes it, the second waits for it. */
+    pthread_t a_thread, b_thread;
+    struct rqpi_thread a, b;
+    if (!rqpi_start(&a_thread, &a, cond, lock, NULL) || !rqpi_start(&b_thread, &b, cond, lock, NULL)) return 91;
+    printf("free, wake: %ld\n", rqpi_futex(cond, 1 | 128, 1, 0, NULL, 0));
+    printf("free, plain requeue: %ld\n", rqpi_futex(cond, 4 | 128, 1, 1, &w[2], 0));
+    printf("free, requeue: %ld\n", rqpi_futex(cond, 12 | 128, 1, 1, lock, 0));
+    pthread_join(a_thread, NULL);
+    pthread_join(b_thread, NULL);
+    rqpi_show("free, first", &a);
+    rqpi_show("free, second", &b);
+    printf("free, after: %#x\n", *lock);
+
+    /* A held lock: one is moved for no count, then has it at the unlock. */
+    unsigned self = pi_tid();
+    *lock = self;
+    struct rqpi_thread c;
+    pthread_t c_thread;
+    if (!rqpi_start(&c_thread, &c, cond, lock, NULL)) return 92;
+    printf("held, requeue: %ld\n", rqpi_futex(cond, 12 | 128, 1, 0, lock, 0));
+    printf("held, word: id-self=%d waiters=%d\n", (*lock & PI_ID) == self, !!(*lock & PI_WAITERS));
+    usleep(100000);
+    printf("held, unlock: %ld\n", pi_futex(lock, 7 | 128, NULL));
+    pthread_join(c_thread, NULL);
+    rqpi_show("held, moved", &c);
+
+    /* A moved waiter's timeout. */
+    *lock = self;
+    struct timespec limit = pi_after(CLOCK_MONOTONIC, 300);
+    struct rqpi_thread d;
+    pthread_t d_thread;
+    if (!rqpi_start(&d_thread, &d, cond, lock, &limit)) return 93;
+    printf("timeout, requeue: %ld\n", rqpi_futex(cond, 12 | 128, 1, 1, lock, 0));
+    pthread_join(d_thread, NULL);
+    printf("timeout, moved: %ld\n", d.result);
+    printf("timeout, word: id-self=%d waiters=%d\n", (*lock & PI_ID) == self, !!(*lock & PI_WAITERS));
+    long unlocked = pi_futex(lock, 7 | 128, NULL);
+    printf("timeout, unlock: %ld word=%#x\n", unlocked, *lock);
+
+    /* A waiter that owns the lock is refused; one before it stays moved. */
+    struct rqpi_thread e;
+    pthread_t e_thread;
+    *lock = 0;
+    if (!rqpi_start(&e_thread, &e, cond, lock, NULL)) return 94;
+    *lock = e.tid;
+    printf("own, requeue: %ld\n", rqpi_futex(cond, 12 | 128, 1, 1, lock, 0));
+    *lock = 0;
+    printf("own, then: %ld\n", rqpi_futex(cond, 12 | 128, 1, 1, lock, 0));
+    pthread_join(e_thread, NULL);
+    rqpi_show("own, first", &e);
+    return 0;
+}
+
 /* futex-pi-deadlock: a lock whose wait would close a cycle of owners that
    wait for each other is EDEADLK, as Linux's chain walk finds it, with
    FUTEX_WAITERS set all the same; a trylock does not look (EAGAIN), and
@@ -57691,6 +57792,7 @@ int main(int argc, char **argv) {
     if (!strcmp(mode, "futex-pi-exec")) return futex_pi_exec_case(self);
     if (!strcmp(mode, "futex-pi-priority")) return futex_pi_priority_case();
     if (!strcmp(mode, "futex-pi-deadlock")) return futex_pi_deadlock_case();
+    if (!strcmp(mode, "futex-requeue-pi")) return futex_requeue_pi_case();
     if (!strcmp(mode, "futex-pi-exec-done")) {
         char byte;
         return read(100, &byte, 1) == 1 ? 0 : 5;

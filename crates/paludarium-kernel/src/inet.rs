@@ -4535,6 +4535,15 @@ impl InetSocket {
         }
         self.send(buf, None, (Push::default(), None), ids)
     }
+    /// [`Self::write_as`] of a TCP socket, with where its bytes end
+    /// ([`Self::send_ended`]).
+    pub(crate) fn write_ended(
+        &self,
+        buf: &[u8],
+        ids: (u32, u32),
+    ) -> Result<(usize, Option<u64>), Errno> {
+        self.send_ended(buf, None, (Push::default(), None), ids)
+    }
     /// [`sent_before_fault`] with this TCP socket's size goal and unsent
     /// bytes on its loopback connection and the thread's `fragment`, or for
     /// one the host carries with [`crate::tcp_info::SND_MSS`], none, and
@@ -4562,7 +4571,7 @@ impl InetSocket {
         &self,
         fragment: &mut PageFragment,
         bytes: &[u8],
-        write: impl FnOnce(&[u8]) -> Result<usize, Errno>,
+        write: impl FnOnce(&[u8]) -> Result<(usize, Option<u64>), Errno>,
     ) -> Result<usize, Errno> {
         let joined = if self.datagram {
             None
@@ -4570,14 +4579,15 @@ impl InetSocket {
             Self::joined(&self.lock())
         };
         let Some((link, side)) = joined else {
-            return write(bytes);
+            return write(bytes).map(|(n, _)| n);
         };
         let page = fragment.start();
         let (goal, tail) = link.send_room(side);
-        let n = write(bytes)?;
+        let (n, end) = write(bytes)?;
         if n > 0 {
             let (_, after, new) = pieces(goal, tail, page, n as u64, n as u64);
-            fragment.copied(page, (after, new), (&link, side, link.written(side)));
+            let end = end.unwrap_or_else(|| link.written(side));
+            fragment.copied(page, (after, new), (&link, side, end));
         }
         Ok(n)
     }
@@ -4595,8 +4605,22 @@ impl InetSocket {
         (push, record): (Push, Option<u32>),
         ids: (u32, u32),
     ) -> Result<usize, Errno> {
+        self.send_ended(bytes, to, (push, record), ids)
+            .map(|(n, _)| n)
+    }
+    /// [`Self::send`], which for TCP also gives where its bytes end in all
+    /// the socket has written to its stream, as its write saw it however
+    /// others write at once ([`Stream::write_ended`]).
+    fn send_ended(
+        &self,
+        bytes: &[u8],
+        to: Option<SocketAddr>,
+        (push, record): (Push, Option<u32>),
+        ids: (u32, u32),
+    ) -> Result<(usize, Option<u64>), Errno> {
         if self.datagram {
-            return self.send_datagram((bytes, false, None), (to, None), ids, &[]);
+            let n = self.send_datagram((bytes, false, None), (to, None), ids, &[])?;
+            return Ok((n, None));
         }
         self.settle();
         let options = *self.options();
@@ -4635,7 +4659,9 @@ impl InetSocket {
             };
             link.sending(side, push);
         }
-        let written = stream.write(bytes);
+        let written = stream.write_ended(bytes);
+        let end = written.as_ref().ok().map(|&(_, end)| end);
+        let written = written.map(|(n, _)| n);
         if let Ok(n) = written
             && n > 0
         {
@@ -4659,7 +4685,7 @@ impl InetSocket {
                 self.signals.full();
                 Err(e)
             }
-            result => result,
+            result => result.map(|n| (n, end)),
         }
     }
 
@@ -9745,7 +9771,7 @@ fn send_with(
                 ..Push::default()
             };
             socket.sent_through(&mut c.process.fragment, part, |part| {
-                socket.send(part, to, (push, record), ids)
+                socket.send_ended(part, to, (push, record), ids)
             })
         },
     )

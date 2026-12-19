@@ -9693,7 +9693,7 @@ fn write_io_with(
                 return socket.write_as(Some(&mut c.process.fragment), &bytes[done..], ids);
             }
             socket.sent_through(&mut c.process.fragment, &bytes[done..], |b| {
-                socket.write_as(None, b, ids)
+                socket.write_ended(b, ids)
             })
         });
     }

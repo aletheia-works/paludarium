@@ -1376,6 +1376,7 @@ impl Kernel {
         // The pages of `/dev/shm`'s files, which the files' first table
         // made, are the machine's charges.
         processes.shmem_charges = files.shmem_charges.clone();
+        processes.wake_clock = Some(paludarium_host::WakeClock::new(Arc::clone(&host)));
         let processes = Arc::new(processes);
         // Every descriptor table grows as the machine's `fs.nr_open` lets it.
         files.nr_open = Arc::clone(&processes.sysctls.nr_open);
@@ -2513,6 +2514,10 @@ impl Kernel {
         // as sleeping (`/proc/<pid>/stat`), and nothing else does.
         let _attached = paludarium_host::blocked::attach(self.inbox.blocked_flag());
         let _entered = self.inbox.tif().enter();
+        // The wake-ups it makes are stamped on its machine's clock.
+        if let Some(clock) = &self.processes.wake_clock {
+            paludarium_host::WakeClock::enter(clock);
+        }
         // `orig_rax`: the call it enters, as it entered it, or -1.
         let orig_rax = if matches!(reason, ExitReason::Syscall { .. }) {
             thread.cpu.gpr[reg::RAX]

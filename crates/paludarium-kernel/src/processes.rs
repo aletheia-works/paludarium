@@ -496,6 +496,8 @@ pub struct Processes {
     /// tmpfs and memfds hold ([`crate::shmem_account`]), which
     /// `Committed_AS` counts.
     pub(crate) shmem_charges: paludarium_mmu::ShmemCharges,
+    /// The machine's clock of wake-ups, which its calls stamp by.
+    pub(crate) wake_clock: Option<Arc<paludarium_host::WakeClock>>,
     /// The machine's keys and keyrings.
     pub(crate) keys: crate::keys::Keys,
     /// The traced tasks ([`crate::ptrace`]).
@@ -547,6 +549,7 @@ impl Processes {
             mqueue_charges: Arc::default(),
             secret_pages: Arc::default(),
             shmem_charges: paludarium_mmu::ShmemCharges::default(),
+            wake_clock: None,
             keys: crate::keys::Keys::default(),
             mqueue_mount: group.namespaces(1).ipc.mq.clone(),
             kcmp_cookies: std::sync::OnceLock::new(),

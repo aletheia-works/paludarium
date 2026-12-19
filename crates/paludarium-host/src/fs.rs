@@ -3,15 +3,95 @@ use paludarium_types::Errno;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, Weak};
 
-/// The clock of wake-ups ([`wake_stamp`]).
+/// The clock of the wake-ups made where no machine's clock was entered
+/// ([`wake_stamp`]).
 static WAKEUPS: AtomicU64 = AtomicU64::new(0);
-/// Now, on the clock of the machine's wake-ups, which only goes forward
-/// and is never 0: what a file stamps on the first wake-up a waiter has
-/// not looked at yet ([`FirstWakes`]), and what an epoll stamps on what it
-/// puts on its ready list, so that the list holds its files in the order
-/// Linux's `rdllist` does.
+/// The clock last entered, for the wake-ups of a host thread that runs no
+/// guest call.
+static RECENT: Mutex<Weak<WakeClock>> = Mutex::new(Weak::new());
+thread_local! {
+    /// The clock of the machine whose guest call this host thread runs.
+    static ENTERED: std::cell::RefCell<Option<Arc<WakeClock>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// A machine's clock of wake-ups, which only goes forward and is never 0.
+/// Once something on the machine wants wake-ups placed in time
+/// ([`Self::time`]), as an epoll watching a timer, whose expiry is noticed
+/// after it happened, it is the machine's monotonic time in nanoseconds,
+/// moved on by one where wake-ups come within one nanosecond or the host's
+/// clock is coarser; before, it counts the wake-ups, so a file no such
+/// epoll needs does not read the host's clock. A count never passes the
+/// time, as each wake-up takes more than a nanosecond.
+pub struct WakeClock {
+    host: Arc<dyn crate::Host>,
+    last: AtomicU64,
+    timed: std::sync::atomic::AtomicBool,
+}
+impl WakeClock {
+    pub fn new(host: Arc<dyn crate::Host>) -> Arc<Self> {
+        Arc::new(Self {
+            host,
+            last: AtomicU64::new(0),
+            timed: std::sync::atomic::AtomicBool::new(false),
+        })
+    }
+    /// The calling host thread runs a guest call of `clock`'s machine.
+    pub fn enter(clock: &Arc<Self>) {
+        ENTERED.with(|entered| {
+            let mut entered = entered.borrow_mut();
+            if entered.as_ref().is_some_and(|e| Arc::ptr_eq(e, clock)) {
+                return;
+            }
+            *entered = Some(Arc::clone(clock));
+            *RECENT.lock().unwrap_or_else(PoisonError::into_inner) = Arc::downgrade(clock);
+        });
+    }
+    /// From now on the wake-ups of the machine whose call the calling host
+    /// thread runs are placed in time.
+    pub fn time() {
+        ENTERED.with(|entered| {
+            if let Some(clock) = &*entered.borrow() {
+                clock.timed.store(true, Ordering::SeqCst);
+            }
+        });
+    }
+    fn stamp(&self) -> u64 {
+        if !self.timed.load(Ordering::SeqCst) {
+            return self.last.fetch_add(1, Ordering::SeqCst) + 1;
+        }
+        let now = self.host.clock(crate::ClockId::Monotonic).unwrap_or(0);
+        let mut last = self.last.load(Ordering::SeqCst);
+        loop {
+            let next = now.max(last + 1);
+            match self
+                .last
+                .compare_exchange(last, next, Ordering::SeqCst, Ordering::SeqCst)
+            {
+                Ok(_) => return next,
+                Err(moved) => last = moved,
+            }
+        }
+    }
+}
+
+/// Now, on the clock of the machine's wake-ups ([`WakeClock`]), which only
+/// goes forward and is never 0: what a file stamps on the first wake-up a
+/// waiter has not looked at yet ([`FirstWakes`]), and what an epoll stamps
+/// on what it puts on its ready list, so that the list holds its files in
+/// the order Linux's `rdllist` does.
 pub fn wake_stamp() -> u64 {
-    WAKEUPS.fetch_add(1, Ordering::SeqCst) + 1
+    if let Some(at) = ENTERED.with(|entered| entered.borrow().as_ref().map(|c| c.stamp())) {
+        return at;
+    }
+    let recent = RECENT
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .upgrade();
+    match recent {
+        Some(clock) => clock.stamp(),
+        None => WAKEUPS.fetch_add(1, Ordering::SeqCst) + 1,
+    }
 }
 
 /// When a file first woke its waiters for input, and for output, since
@@ -57,7 +137,9 @@ impl WakeWatchers {
     /// had not heard of a wake-up that way since it last looked hears of
     /// this one.
     pub fn woke(&self, input: bool, output: bool) {
-        let at = wake_stamp();
+        // Read only for a waiter that has not heard yet, so a file no epoll
+        // watches does not read the clock.
+        let mut at = 0;
         let mut waiters = self.0.lock().unwrap_or_else(PoisonError::into_inner);
         waiters.retain(|(w, heard_input, heard_output)| {
             let Some(w) = w.upgrade() else {
@@ -67,7 +149,10 @@ impl WakeWatchers {
                 (input && *heard_input, &w.input),
                 (output && *heard_output, &w.output),
             ] {
-                if moved {
+                if moved && first.load(Ordering::SeqCst) == 0 {
+                    if at == 0 {
+                        at = wake_stamp();
+                    }
                     let _ = first.compare_exchange(0, at, Ordering::SeqCst, Ordering::SeqCst);
                 }
             }
@@ -461,6 +546,54 @@ pub trait HostFs: Send + Sync {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A host whose monotonic clock is set by hand.
+    #[derive(Default)]
+    struct Clocked(AtomicU64);
+    impl crate::Host for Clocked {
+        fn read_stdin(&self, _: &mut [u8]) -> Result<usize, Errno> {
+            Ok(0)
+        }
+        fn write_stdout(&self, buf: &[u8]) -> Result<usize, Errno> {
+            Ok(buf.len())
+        }
+        fn write_stderr(&self, buf: &[u8]) -> Result<usize, Errno> {
+            Ok(buf.len())
+        }
+        fn random_bytes(&self, buf: &mut [u8]) -> Result<(), crate::Error> {
+            buf.fill(0);
+            Ok(())
+        }
+        fn clock(&self, _: crate::ClockId) -> Result<u64, Errno> {
+            Ok(self.0.load(Ordering::SeqCst))
+        }
+    }
+
+    #[test]
+    fn a_wake_is_counted_then_stamped_at_its_machines_time_and_only_goes_forward() {
+        let host = Arc::new(Clocked::default());
+        let clock = WakeClock::new(Arc::clone(&host) as Arc<dyn crate::Host>);
+        // On another thread, so no other test's clock is entered there.
+        let stamps = std::thread::spawn(move || {
+            WakeClock::enter(&clock);
+            host.0.store(5_000, Ordering::SeqCst);
+            // Counted until something wants them in time.
+            let counted = [wake_stamp(), wake_stamp()];
+            WakeClock::time();
+            let at_time = wake_stamp();
+            // Two in one nanosecond, and a clock that went back.
+            let same = wake_stamp();
+            host.0.store(4_000, Ordering::SeqCst);
+            let back = wake_stamp();
+            host.0.store(0, Ordering::SeqCst);
+            let zero = wake_stamp();
+            host.0.store(9_000, Ordering::SeqCst);
+            (counted, [at_time, same, back, zero, wake_stamp()])
+        })
+        .join()
+        .unwrap();
+        assert_eq!(stamps, ([1, 2], [5_000, 5_001, 5_002, 5_003, 9_000]));
+    }
 
     /// A file and a filesystem that have only the methods they must have.
     struct BareFile;

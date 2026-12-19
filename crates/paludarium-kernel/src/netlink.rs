@@ -1878,7 +1878,7 @@ impl NetlinkSocket {
         };
         // The caller's length, which `max_recvmsg_len` keeps.
         let asked = target.len();
-        let buf = target.sized(first.bytes.len());
+        let buf = target.sized(first.bytes.len())?;
         let n = buf.len().min(first.bytes.len());
         buf[..n].copy_from_slice(&first.bytes[..n]);
         let got = Got {

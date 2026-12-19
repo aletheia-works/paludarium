@@ -761,7 +761,7 @@ impl MctpSocket {
         let mut s = self.lock();
         let first = s.queue.front().ok_or(Errno::EAGAIN)?;
         let length = first.bytes.len() - 1;
-        let buf = buf.sized(length);
+        let buf = buf.sized(length)?;
         let n = buf.len().min(length);
         buf[..n].copy_from_slice(&first.bytes[1..=n]);
         let mut name = vec![AF_MCTP as u8, 0, 0, 0];

@@ -4372,7 +4372,7 @@ impl InetSocket {
             return Ok(Received::bytes(0));
         }
         // At least a byte, so that nothing queued yet still waits.
-        let buf = buf.sized(queued.max(1));
+        let buf = buf.sized(queued.max(1))?;
         let read = match Self::joined(&s) {
             Some((link, side)) => link.read(side, &stream, buf, (peek, inline)),
             None => stream
@@ -4414,7 +4414,7 @@ impl InetSocket {
         }
         let (link, side) = Self::joined(&s).ok_or(Errno::EINVAL)?;
         let byte = link.take_urgent(side, peek).ok_or(Errno::EINVAL)?;
-        let buf = buf.sized(1);
+        let buf = buf.sized(1)?;
         let count = usize::from(!buf.is_empty());
         if let Some(first) = buf.first_mut() {
             *first = byte;
@@ -5765,7 +5765,7 @@ impl InetSocket {
                 Err(Errno::EAGAIN)
             };
         };
-        let buf = buf.sized(bytes.len());
+        let buf = buf.sized(bytes.len())?;
         let n = buf.len().min(bytes.len());
         if !peek {
             if answer {
@@ -9197,16 +9197,19 @@ impl Target<'_> {
         }
     }
     /// The buffer for a receive of `available` bytes at most: all of the
-    /// caller's, or a grown one of that many, within the cap.
-    pub(crate) fn sized(&mut self, available: usize) -> &mut [u8] {
+    /// caller's, or a grown one of that many, within the cap; `ENOMEM` when
+    /// there is no memory for that.
+    pub(crate) fn sized(&mut self, available: usize) -> Result<&mut [u8], Errno> {
         match self {
-            Target::Slice(buf) => buf,
+            Target::Slice(buf) => Ok(buf),
             Target::Grow(buf, cap) => {
+                let len = available.min(*cap);
                 buf.clear();
-                buf.resize(available.min(*cap), 0);
+                buf.try_reserve_exact(len).map_err(|_| Errno::ENOMEM)?;
+                buf.resize(len, 0);
                 #[cfg(test)]
                 GROWN.set(buf.len());
-                buf
+                Ok(buf)
             }
         }
     }
@@ -9324,8 +9327,9 @@ fn receive(
     if socket.datagram || flags & MSG_WAITALL == 0 || peek {
         return Ok(received);
     }
+    // One buffer for the rest, grown again on each turn.
+    let mut more_bytes = Vec::new();
     while received.count > 0 && received.count < buf.len() && !received.at_mark {
-        let mut more_bytes = Vec::new();
         let mut rest = match buf {
             Target::Slice(buf) => Target::Slice(&mut buf[received.count..]),
             Target::Grow(_, cap) => Target::Grow(&mut more_bytes, *cap - received.count),

@@ -8060,3 +8060,37 @@ fn a_write_with_no_route_goes_once_the_route_comes_back() {
     assert_eq!(p.read(), 4);
     assert_eq!(p.info_byte(3), 0);
 }
+/// An epoll lists listening `AF_UNIX` sockets in the order connections
+/// first came to them, as Linux's ready list does, not by descriptor.
+#[test]
+fn an_epoll_lists_unix_listeners_in_the_order_connections_first_came() {
+    const IN: u32 = 1;
+    let mut f = Fixture::new();
+    let address = |f: &mut Fixture, name: u8| {
+        f.mem
+            .write(GuestAddr(DATA + 128), &[1, 0, 0, name])
+            .unwrap();
+    };
+    let listener = |f: &mut Fixture, name: u8| {
+        let fd = f.ret(41, [1, 1, 0, 0, 0, 0]);
+        address(f, name);
+        assert_eq!(f.ret(49, [fd, DATA + 128, 4, 0, 0, 0]), 0);
+        assert_eq!(f.ret(50, [fd, 8, 0, 0, 0, 0]), 0);
+        fd
+    };
+    let connect = |f: &mut Fixture, name: u8| {
+        let fd = f.ret(41, [1, 1, 0, 0, 0, 0]);
+        address(f, name);
+        assert_eq!(f.ret(42, [fd, DATA + 128, 4, 0, 0, 0]), 0);
+    };
+    let (a, b) = (listener(&mut f, b'a'), listener(&mut f, b'b'));
+    let e = f.epoll();
+    assert_eq!(f.add(e, a, IN, 1), 0);
+    assert_eq!(f.add(e, b, IN, 2), 0);
+    connect(&mut f, b'b');
+    connect(&mut f, b'a');
+    connect(&mut f, b'b');
+    assert_eq!(f.poll(e, 0), 2);
+    let second = f.mem.read_u64(GuestAddr(DATA + 80)).unwrap();
+    assert_eq!((f.data(), second), (2, 1));
+}

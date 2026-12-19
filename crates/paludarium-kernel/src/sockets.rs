@@ -4863,8 +4863,10 @@ impl SocketPairEnd {
             .unwrap_or_else(PoisonError::into_inner)[self.side] = peer;
     }
     /// A connection waits on this listening end's socket: `POLL_IN` with
-    /// `O_ASYNC`, and a wake for `poll` and `accept`.
+    /// `O_ASYNC`, a wake for `poll` and `accept`, and the first wakeup of
+    /// the epolls that watch it since they looked.
     pub(crate) fn arrived(&self) {
+        self.lock_sides()[self.side].watchers.woke(true, false);
         self.notify(self.side, Reason::In);
         self.pair.hub.changed();
     }

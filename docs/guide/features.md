@@ -781,7 +781,7 @@ kernel.
   get to stay in front (`ep_send_events`). A poll of the epoll itself polls
   them in that order until one is ready, and takes off the list those that
   are not (`__ep_eventpoll_poll`). An eventfd, a pipe, an `AF_UNIX` socket
-  that is not listening, or the `hostname` or `domainname` file of
+  (a listening one at a connection), or the `hostname` or `domainname` file of
   `/proc/sys/kernel`, goes where its first wakeup
   since it was last polled puts it, and a later one leaves it there;
   another file goes as the epoll finds that it woke

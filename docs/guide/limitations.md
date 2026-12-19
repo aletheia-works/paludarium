@@ -2278,9 +2278,9 @@ still follow 7.0 and are moving to master
   each thread runs on.
 - **epoll's ready list, in part**: an epoll lists the files it watches in
   the order they woke, as Linux's ready list does, only for eventfds, pipes,
-  `AF_UNIX` sockets other than a listening one, and the `hostname` and
-  `domainname` files of `/proc/sys/kernel`. Another file that
-  woke since the epoll last looked goes on the list as the epoll finds it,
+  `AF_UNIX` sockets, and the `hostname` and `domainname` files of
+  `/proc/sys/kernel`. Another file that woke since the epoll last looked
+  goes on the list as the epoll finds it,
   after those, in descriptor order, where Linux lists it as it wakes; this
   is being implemented.
 - **inotify, in part**: when a superblock goes, its files' watches hear

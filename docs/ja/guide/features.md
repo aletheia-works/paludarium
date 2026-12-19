@@ -672,8 +672,8 @@ master の動作を確かめており、本物のカーネルとは比べてい�
   ポーリングされるまでその場所にいます。`epoll_wait` は前から取ります。準備できていないものは
   リストから外れ、レベルトリガーで知らせたものは最後に戻り、取らなかったものは前に残ります
   （`ep_send_events`）。epoll 自身のポーリングも、準備できたものが見つかるまでこの順に見て、
-  準備できていないものをリストから外します（`__ep_eventpoll_poll`）。eventfd、パイプ、listen して
-  いない `AF_UNIX` ソケット、`/proc/sys/kernel` の `hostname`・`domainname` は、前にポーリングされてから最初に起こしたときの
+  準備できていないものをリストから外します（`__ep_eventpoll_poll`）。eventfd、パイプ、`AF_UNIX`
+  ソケット（listen 中のものは接続が来たとき）、`/proc/sys/kernel` の `hostname`・`domainname` は、前にポーリングされてから最初に起こしたときの
   場所に入り、そのあと起こしても動きません。ほかの
   ファイルは、起こしたことを epoll が見つけたときに入ります（[制限](./limitations)）。
 

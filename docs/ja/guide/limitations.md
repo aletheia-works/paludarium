@@ -1905,7 +1905,7 @@ paludarium は、まだ若いプロジェクトです。次のことは、今は
   ファイル（exec が動かすプログラム）は、そのときのパスで開き直すので、なくなっていれば
   開けません。
 - **epoll の準備リストの一部**：epoll が見張るファイルを、Linux の準備リストと同じく起こした順に
-  並べるのは、eventfd、パイプ、listen していない `AF_UNIX` ソケット、`/proc/sys/kernel` の
+  並べるのは、eventfd、パイプ、`AF_UNIX` ソケット、`/proc/sys/kernel` の
   `hostname`・`domainname` だけです。ほかのファイルは、
   epoll が前に見てから起こしていれば、epoll が見つけたときに、それらの後ろへ記述子の番号の順に
   入ります。Linux は起こしたときに入れます。実装中です。

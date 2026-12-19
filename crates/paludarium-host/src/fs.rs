@@ -74,6 +74,15 @@ pub trait FileHandle: Send + Sync {
     fn keyed_wakeups(&self) -> bool {
         false
     }
+    /// When the file last woke its waiters for input and for output, as the
+    /// kernel's clock of wake-ups tells it, which every file that keeps it
+    /// shares: an epoll puts a file that woke on its ready list at that
+    /// time, so that the list holds its files in the order they woke, as
+    /// Linux's `rdllist` does. None for a file that does not keep it, which
+    /// an epoll puts there when it finds that it woke.
+    fn woken_at(&self) -> Option<(u64, u64)> {
+        None
+    }
     fn as_any(&self) -> Option<&dyn std::any::Any> {
         None
     }

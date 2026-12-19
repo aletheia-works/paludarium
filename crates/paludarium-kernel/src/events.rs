@@ -2,7 +2,7 @@
 use crate::syscalls::{Context, Outcome};
 use paludarium_host::{FileHandle, FileStat, WaitToken};
 use paludarium_types::Errno;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
 /// `eventfd(count)`: `eventfd2` without flags, as Linux's
@@ -170,10 +170,23 @@ impl ReadinessHub {
         self.token.notify();
     }
 }
+/// The clock of wake-ups ([`wake_stamp`]).
+static WAKEUPS: AtomicU64 = AtomicU64::new(0);
+/// Now, on the clock of the machine's wake-ups, which only goes forward:
+/// what a file that keeps when it woke stamps on a wake-up
+/// ([`FileHandle::woken_at`]), and what an epoll stamps on what it puts on
+/// its ready list, so that the list holds its files in the order Linux's
+/// `rdllist` does.
+pub(crate) fn wake_stamp() -> u64 {
+    WAKEUPS.fetch_add(1, Ordering::SeqCst) + 1
+}
 struct Counter {
     value: u64,
     input_epoch: u64,
     output_epoch: u64,
+    /// When the input and the output generations last moved
+    /// ([`wake_stamp`]).
+    woken_at: (u64, u64),
 }
 pub(crate) struct EventCounter {
     state: Mutex<Counter>,
@@ -205,6 +218,7 @@ impl EventCounter {
                 value: u64::from(value),
                 input_epoch: u64::from(value != 0),
                 output_epoch: 1,
+                woken_at: (0, 0),
             }),
             semaphore: flags & 1 != 0,
             flags: AtomicU32::new(2 | flags & NONBLOCK),
@@ -240,6 +254,7 @@ impl EventCounter {
         let mut s = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         s.value = s.value.saturating_add(1);
         s.input_epoch = s.input_epoch.wrapping_add(1);
+        s.woken_at.0 = wake_stamp();
         drop(s);
         self.hub.changed();
     }
@@ -252,6 +267,14 @@ impl FileHandle for EventCounter {
             s.input_epoch,
             s.output_epoch,
         ))
+    }
+    fn woken_at(&self) -> Option<(u64, u64)> {
+        Some(
+            self.state
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .woken_at,
+        )
     }
     fn as_any(&self) -> Option<&dyn std::any::Any> {
         Some(self)
@@ -273,6 +296,7 @@ impl FileHandle for EventCounter {
             v
         };
         s.output_epoch = s.output_epoch.wrapping_add(1);
+        s.woken_at.1 = wake_stamp();
         buf[..8].copy_from_slice(&value.to_le_bytes());
         self.hub.changed();
         Ok(8)
@@ -294,6 +318,7 @@ impl FileHandle for EventCounter {
         // Linux eventfd wakes its poll callbacks for a successful write even
         // when the counter was already readable; ET consumes each callback.
         s.input_epoch = s.input_epoch.wrapping_add(1);
+        s.woken_at.0 = wake_stamp();
         s.value = next;
         self.hub.changed();
         Ok(8)

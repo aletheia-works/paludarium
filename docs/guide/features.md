@@ -754,6 +754,18 @@ kernel.
   that crosses the end of the mapping has its mask written before its data
   faults, as `epoll_put_uevent` writes it.
 
+- An epoll keeps the files it watches on a ready list in the order Linux's
+  `rdllist` holds them: a file goes at its end when `epoll_ctl` finds it
+  ready and when it wakes, and keeps its place until it is polled.
+  `epoll_wait` takes them from the front: one that is not ready leaves the
+  list, a level-triggered report goes back at its end, and those it did not
+  get to stay in front (`ep_send_events`). A poll of the epoll itself polls
+  them in that order until one is ready, and takes off the list those that
+  are not (`__ep_eventpoll_poll`). An eventfd, or the `hostname` or
+  `domainname` file of `/proc/sys/kernel`, goes where its wakeup puts it;
+  another file as the epoll finds that it woke
+  ([limitations](./limitations)).
+
 - `pipe` and `pipe2` check their flags (`EINVAL`), make the pipe, take
   the two lowest free descriptors (`EMFILE`) and then write their numbers;
   one that cannot gives `EFAULT` and installs neither (`do_pipe2`).

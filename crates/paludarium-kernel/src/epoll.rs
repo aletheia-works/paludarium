@@ -2,6 +2,7 @@
 //! Weak description references do not prolong a guest's last open descriptor.
 use crate::events::{IN, OUT, ReadinessHub, poll_file};
 use crate::syscalls::{Context, Outcome};
+use crate::syscalls::{INPUT_KEYS, OUTPUT_KEYS};
 use paludarium_host::{FileHandle, FileStat};
 use paludarium_types::{Errno, GuestAddr};
 use std::collections::{BTreeMap, HashSet};
@@ -20,10 +21,13 @@ struct Interest {
     output_epoch: u64,
     previous: u32,
     enabled: bool,
-    /// On Linux's ready list (`rdllist`), whose items `epoll_wait` polls:
-    /// put there by `epoll_ctl` finding the file ready, by a wakeup of the
-    /// file, and again after a level-triggered report.
-    listed: bool,
+    /// Where it is on Linux's ready list (`rdllist`), whose items
+    /// `epoll_wait` polls in order, by the clock of wake-ups
+    /// ([`crate::events::wake_stamp`]); none while it is off the list. It
+    /// goes at the end when `epoll_ctl` finds the file ready, when the file
+    /// wakes (at when it woke, [`FileHandle::woken_at`]), and again after a
+    /// level-triggered report, and keeps its place while it is there.
+    listed: Option<u64>,
     /// The file's generations when this interest last looked, so that a
     /// change since stands for the wakeup that would have listed it.
     seen: (u64, u64),
@@ -54,10 +58,67 @@ impl Interest {
         (mask != 0 && (self.events & ET == 0 || edges)).then_some((mask, input, output))
     }
 }
+/// An interest's key: the descriptor number it was added with, and the
+/// open description's identity.
+type Key = (u32, usize);
 #[derive(Default)]
 struct State {
-    interests: BTreeMap<(u32, usize), Interest>,
-    cursor: usize,
+    interests: BTreeMap<Key, Interest>,
+}
+impl State {
+    /// Puts on the ready list what woke since it was last looked at, as
+    /// Linux's `ep_poll_callback` would have as the file woke: an interest
+    /// in a file with keyed wake-ups once it woke for what it waits for, one
+    /// in another file once it changed at all, or is ready, as any change
+    /// wakes it. A file that keeps when it woke goes where that puts it,
+    /// another at the end, in descriptor order. A one-shot that fired is
+    /// not woken. Gives those that went on the list ready but not woken,
+    /// and the order of the list.
+    fn listen(&mut self) -> (HashSet<Key>, Vec<Key>) {
+        let mut unwoken = HashSet::new();
+        for (&key, i) in &mut self.interests {
+            if i.listed.is_some() || !i.enabled {
+                continue;
+            }
+            let Some(file) = i.file.upgrade() else {
+                continue;
+            };
+            let Ok(ready) = file.readiness() else {
+                continue;
+            };
+            let now = (ready.1, ready.2);
+            let woken = if file.keyed_wakeups() {
+                crate::syscalls::woke(i.events, i.seen, now)
+            } else {
+                now != i.seen
+            };
+            if woken {
+                // The earlier of the ways it woke that it heard.
+                let keyed = file.keyed_wakeups() && i.events & (INPUT_KEYS | OUTPUT_KEYS) != 0;
+                let at = file.woken_at().and_then(|(input, output)| {
+                    let heard = |moved: bool, keys: u32| moved && (!keyed || i.events & keys != 0);
+                    [
+                        heard(now.0 != i.seen.0, INPUT_KEYS).then_some(input),
+                        heard(now.1 != i.seen.1, OUTPUT_KEYS).then_some(output),
+                    ]
+                    .into_iter()
+                    .flatten()
+                    .min()
+                });
+                i.listed = Some(at.unwrap_or_else(crate::events::wake_stamp));
+            } else if !file.keyed_wakeups() && i.reported(ready).is_some() {
+                i.listed = Some(crate::events::wake_stamp());
+                unwoken.insert(key);
+            }
+        }
+        let mut order: Vec<_> = self
+            .interests
+            .iter()
+            .filter_map(|(&key, i)| Some((i.listed?, key)))
+            .collect();
+        order.sort_unstable();
+        (unwoken, order.into_iter().map(|(_, key)| key).collect())
+    }
 }
 pub(crate) struct EpollInstance {
     state: Mutex<State>,
@@ -167,6 +228,8 @@ impl EpollInstance {
         let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         state.interests.retain(|_, i| i.file.strong_count() != 0);
         let key = (fd, identity);
+        // `ep_modify` leaves one on the list where it is.
+        let kept = state.interests.get(&key).and_then(|i| i.listed);
         match op {
             1 if state.interests.contains_key(&key) => return Err(Errno::EEXIST),
             2 => {
@@ -180,7 +243,8 @@ impl EpollInstance {
                 if events & OUT != 0 && mask & OUT == 0 {
                     crate::sockets::polled_full(&file);
                 }
-                let listed = mask & (events | 0x18) & !(ET | ONESHOT) != 0;
+                let ready = mask & (events | 0x18) & !(ET | ONESHOT) != 0;
+                let listed = kept.or_else(|| ready.then(crate::events::wake_stamp));
                 state.interests.insert(
                     key,
                     Interest {
@@ -200,21 +264,30 @@ impl EpollInstance {
         self.hub.changed();
         Ok(())
     }
-    /// A poll of the epoll itself, which polls the files it watches until
-    /// one is ready, as Linux's `__ep_eventpoll_poll` does: what it gives is
-    /// what [`FileHandle::readiness`] gives.
+    /// A poll of the epoll itself, which polls the files on its ready list
+    /// in order until one is ready, as Linux's `__ep_eventpoll_poll` does,
+    /// and takes off the list those that are not: what it gives is what
+    /// [`FileHandle::readiness`] gives.
     pub(crate) fn poll(&self) -> (u32, u64, u64) {
         let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        let ready = state.interests.values_mut().filter(|i| i.enabled).any(|i| {
-            let Some(file) = i.file.upgrade() else {
-                return false;
+        let (_, order) = state.listen();
+        let mut ready = false;
+        for key in order {
+            let Some(i) = state.interests.get_mut(&key) else {
+                continue;
             };
-            let Ok(ready) = poll_file(&*file) else {
-                return false;
-            };
-            i.hear(&*file, (ready.1, ready.2));
-            i.reported(ready).is_some()
-        });
+            if let Some(file) = i.file.upgrade()
+                && let Ok(polled) = poll_file(&*file)
+            {
+                i.hear(&*file, (polled.1, polled.2));
+                i.seen = (polled.1, polled.2);
+                if i.reported(polled).is_some() {
+                    ready = true;
+                    break;
+                }
+            }
+            i.listed = None;
+        }
         (
             u32::from(ready) * IN,
             u64::from(self.hub.token.value()) + 1,
@@ -226,72 +299,57 @@ impl EpollInstance {
         self.collect_within(max, max).0
     }
     /// The ready events, at most `max`, with room to copy only `room` of
-    /// them: a further one that is ready stays so, untaken, as one that
-    /// `ep_send_events` cannot copy goes back on the ready list, and its
-    /// mask comes back with the events (`epoll_put_uevent` writes it
-    /// before the data).
+    /// them, from the ready list in order, as Linux's `ep_send_events`
+    /// takes them: one that is not ready leaves the list, a level-triggered
+    /// report goes back at its end, and what it did not get to stays where
+    /// it was. A further one that is ready stays so, untaken, as one that
+    /// `ep_send_events` cannot copy goes back where it was, and its mask
+    /// comes back with the events (`epoll_put_uevent` writes it before the
+    /// data).
     pub(crate) fn collect_within(&self, max: usize, room: usize) -> (Vec<(u32, u64)>, Option<u32>) {
         let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         state.interests.retain(|_, i| i.file.strong_count() != 0);
-        let keys: Vec<_> = state.interests.keys().copied().collect();
+        let (unwoken, order) = state.listen();
         let mut out = Vec::new();
-        if keys.is_empty() {
-            return (out, None);
-        }
-        let start = state.cursor % keys.len();
-        for offset in 0..keys.len() {
-            let index = (start + offset) % keys.len();
-            let Some(i) = state.interests.get_mut(&keys[index]) else {
+        for key in order {
+            let Some(i) = state.interests.get_mut(&key) else {
                 continue;
             };
-            // Linux's `ep_send_events` polls only what its ready list
-            // holds; one asked to take a write that cannot is noted as full
+            let place = i.listed.take();
+            // One asked to take a write that cannot is noted as full
             // (`polled_full`), so that a read frees room with POLL_OUT.
-            // A file with keyed wake-ups is looked at only while it is on
-            // the list, or once it woke the interest for what it waits for
-            // (`ep_poll_callback`'s key).
-            let mut unlisted = false;
-            let mut polled = None;
-            if let Some(file) = i.file.upgrade()
-                && let Ok((mask, input, output)) = if i.enabled {
-                    poll_file(&*file)
-                } else {
-                    file.readiness()
-                }
-            {
-                polled = Some((mask, input, output));
-                let woken = (input, output) != i.seen;
-                i.hear(&*file, (input, output));
-                let keyed_woken = crate::syscalls::woke(i.events, i.seen, (input, output));
-                unlisted = file.keyed_wakeups() && !i.listed && !keyed_woken;
-                i.seen = (input, output);
-                if (i.listed || woken) && i.enabled && i.events & OUT != 0 && mask & OUT == 0 {
-                    crate::sockets::polled_full(&file);
-                }
-                i.listed = false;
-            }
-            if unlisted {
+            let Some(file) = i.file.upgrade().filter(|_| i.enabled) else {
                 continue;
+            };
+            let Ok(ready) = poll_file(&*file) else {
+                continue;
+            };
+            let (mask, input, output) = ready;
+            i.hear(&*file, (input, output));
+            i.seen = (input, output);
+            if !unwoken.contains(&key) && i.events & OUT != 0 && mask & OUT == 0 {
+                crate::sockets::polled_full(&file);
             }
-            if let Some((mask, input, output)) = polled.and_then(|ready| i.reported(ready)) {
-                if out.len() == room {
-                    i.listed = true;
-                    state.cursor = index;
-                    return (out, Some(mask));
-                }
-                // A level-triggered report goes back on the list.
-                i.listed = i.events & (ET | ONESHOT) == 0;
-                out.push((mask, i.data));
-                i.previous = mask;
-                i.input_epoch = input;
-                i.output_epoch = output;
-                if i.events & ONESHOT != 0 {
-                    i.enabled = false;
-                }
-                state.cursor = index + 1;
-                if out.len() == max {
-                    break;
-                }
+            let Some((mask, input, output)) = i.reported(ready) else {
+                continue;
+            };
+            if out.len() == room {
+                i.listed = place;
+                return (out, Some(mask));
+            }
+            // A level-triggered report goes back on the list, at its end.
+            if i.events & (ET | ONESHOT) == 0 {
+                i.listed = Some(crate::events::wake_stamp());
+            }
+            out.push((mask, i.data));
+            i.previous = mask;
+            i.input_epoch = input;
+            i.output_epoch = output;
+            if i.events & ONESHOT != 0 {
+                i.enabled = false;
+            }
+            if out.len() == max {
+                break;
             }
         }
         (out, None)
@@ -691,5 +749,44 @@ mod events_tests {
         e.control(1, 4, Arc::clone(&f), IN, 2).unwrap();
         assert_eq!(e.collect(1), vec![(IN, 1)]);
         assert_eq!(e.collect(1), vec![(IN, 2)]);
+    }
+    /// Files found ready by `epoll_ctl` go on the ready list in the order
+    /// they were added, not by descriptor number.
+    #[test]
+    fn epoll_lists_files_ready_when_added_in_the_order_they_were_added() {
+        let (e, f) = setup();
+        let (_, g) = setup();
+        f.write(&1u64.to_le_bytes()).unwrap();
+        g.write(&1u64.to_le_bytes()).unwrap();
+        e.control(1, 5, Arc::clone(&f), IN, 5).unwrap();
+        e.control(1, 4, Arc::clone(&g), IN, 4).unwrap();
+        assert_eq!(e.collect(2), vec![(IN, 5), (IN, 4)]);
+    }
+    /// Files that woke go on the ready list in the order they woke.
+    #[test]
+    fn epoll_lists_files_in_the_order_they_woke() {
+        let (e, f) = setup();
+        let (_, g) = setup();
+        e.control(1, 3, Arc::clone(&f), IN, 3).unwrap();
+        e.control(1, 4, Arc::clone(&g), IN, 4).unwrap();
+        g.write(&1u64.to_le_bytes()).unwrap();
+        f.write(&1u64.to_le_bytes()).unwrap();
+        assert_eq!(e.collect(2), vec![(IN, 4), (IN, 3)]);
+    }
+    /// A level-triggered report goes to the end of the ready list, after
+    /// the files it did not get to, and before a file that woke since.
+    #[test]
+    fn a_level_triggered_report_goes_after_what_waits_and_before_what_wakes_next() {
+        let (e, f) = setup();
+        let (_, g) = setup();
+        let (_, h) = setup();
+        f.write(&1u64.to_le_bytes()).unwrap();
+        g.write(&1u64.to_le_bytes()).unwrap();
+        e.control(1, 3, Arc::clone(&f), IN, 3).unwrap();
+        e.control(1, 4, Arc::clone(&g), IN, 4).unwrap();
+        e.control(1, 5, Arc::clone(&h), IN, 5).unwrap();
+        assert_eq!(e.collect(1), vec![(IN, 3)]);
+        h.write(&1u64.to_le_bytes()).unwrap();
+        assert_eq!(e.collect(3), vec![(IN, 4), (IN, 3), (IN, 5)]);
     }
 }

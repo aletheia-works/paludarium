@@ -370,10 +370,7 @@ still follow 7.0 and are moving to master
   has `attr`, whose `current` reads `unconfined` under AppArmor; there is
   none here. `wchan` is `0` for a waiting task too, where Linux names the
   kernel function it waits in for a reader that may read the task: there are
-  no kernel functions here to name. A poll of an epoll that watches several
-  of `hostname` and `domainname` polls them by descriptor number until one is
-  ready, where Linux does in the order they changed, so that of several that
-  changed another may be the one it has seen.
+  no kernel functions here to name.
   `vm/max_map_count` does not bound `mbind`: a policy
   that `mbind` gives part of a VMA does not split it in the mappings here
   (`numa_maps` shows the part), so the VMA counts once and the call is
@@ -2278,6 +2275,12 @@ still follow 7.0 and are moving to master
   `posixtimer_get_target` sends to the thread of the process its interrupt
   finds running, which depends on the CPU the timer was armed on and the one
   each thread runs on.
+- **epoll's ready list, in part**: an epoll lists the files it watches in
+  the order they woke, as Linux's ready list does, only for eventfds and the
+  `hostname` and `domainname` files of `/proc/sys/kernel`. Another file that
+  woke since the epoll last looked goes on the list as the epoll finds it,
+  after those, in descriptor order, where Linux lists it as it wakes; this
+  is being implemented.
 - **inotify, in part**: when a superblock goes, its files' watches hear
   `IN_UNMOUNT` in the order the files got their first mark of any group, as
   on Linux. `/proc/self/fdinfo` lists an epoll's files by

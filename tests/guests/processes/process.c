@@ -42438,6 +42438,25 @@ static int uts_sysctl_poll_case(void) {
         }
         result("waker", reaped(pid));
     }
+    /* An epoll tells of its files in the order they changed, and its own
+       poll polls them in that order until one is ready, which has seen its
+       change then, as Linux's ready list holds them. */
+    us_poll(host, 0);
+    us_poll(domain, 0);
+    int order = epoll_create1(0);
+    int order_host = us_add(order, host, EPOLLPRI, 6), order_domain = us_add(order, domain, EPOLLPRI, 7);
+    printf("order add=%d,%d", order_host, order_domain);
+    setdomainname("e", 1);
+    sethostname("twelfth", 7);
+    us_epoll("changed", order, 0);
+    int watcher = epoll_create1(0);
+    int watcher_host = us_add(watcher, host, EPOLLPRI, 8), watcher_domain = us_add(watcher, domain, EPOLLPRI, 9);
+    setdomainname("f", 1);
+    sethostname("thirteenth", 10);
+    int watched = us_poll(watcher, POLLIN);
+    int host_after = us_poll(host, POLLPRI), domain_after = us_poll(domain, POLLPRI);
+    printf(" watcher add=%d,%d poll=%#x host=%#x domain=%#x\n", watcher_host, watcher_domain, watched, host_after,
+           domain_after);
     return 0;
 }
 /* The poll-default case: the files whose file operations have no poll, which

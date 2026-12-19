@@ -3491,6 +3491,22 @@ fn a_write_hint_of_a_file_with_no_name_goes_at_its_last_close() {
     f.mem.write_u64(GuestAddr(word), u64::MAX).unwrap();
     assert_eq!(f.ret(72, &[fd, 1035, word]), 0);
     assert_eq!(f.mem.read_u64(GuestAddr(word)).unwrap(), 2);
+    assert_eq!(f.ret(3, &[fd]), 0);
+    assert_eq!(f.ret(87, &[linked]), 0);
+    assert!(!hints_left(&f));
+    // A FIFO opened by its path, which the kernel keeps an open of while
+    // an inotify instance is there, ends at its last close too.
+    let fifo = DATA + 0xa0;
+    f.mem.write(GuestAddr(fifo), b"/hint-gone/p\0").unwrap();
+    let inotify = f.ret(294, &[0]);
+    assert_eq!(f.ret(133, &[fifo, 0o010644, 0]), 0);
+    let fd = f.ret(2, &[fifo, 0o4002, 0]);
+    f.mem.write_u64(GuestAddr(word), 2).unwrap();
+    assert_eq!(f.ret(72, &[fd, 1036, word]), 0);
+    assert_eq!(f.ret(87, &[fifo]), 0);
+    assert_eq!(f.ret(3, &[fd]), 0);
+    assert_eq!(f.ret(3, &[inotify]), 0);
+    assert!(!hints_left(&f));
 }
 
 #[test]

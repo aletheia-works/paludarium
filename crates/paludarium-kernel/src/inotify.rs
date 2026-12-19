@@ -402,8 +402,8 @@ impl Drop for Closing {
         // its opens held ends now.
         drop(std::mem::take(&mut self.place));
         let key = (self.device, self.node.inode);
-        if self.caches.notify.waiting() && !self.caches.held(key) {
-            self.caches.notify.last_closed(key);
+        if self.caches.closes_watched() && !self.caches.held(key) {
+            self.caches.last_closed(key);
         }
     }
 }

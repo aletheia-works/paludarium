@@ -575,19 +575,19 @@ impl PageCaches {
         drop(kept);
         place
     }
-    /// Whether a description of file `key` is open, a [`Hold`] holds it,
-    /// a program runs from it, or the kernel keeps an open of it.
     /// Whether a last close has something to end: a removed file inotify
     /// waits on, or a write hint of a file with no name.
-    fn closes_watched(&self) -> bool {
+    pub(crate) fn closes_watched(&self) -> bool {
         self.notify.waiting() || self.write_hints.ending()
     }
     /// The last description or hold of file `key` is gone: a removed
     /// file ends now, for inotify and its write hint.
-    fn last_closed(&self, key: Key) {
+    pub(crate) fn last_closed(&self, key: Key) {
         self.notify.last_closed(key);
         self.write_hints.closed(key);
     }
+    /// Whether a description of file `key` is open, a [`Hold`] holds it,
+    /// a program runs from it, or the kernel keeps an open of it.
     pub(crate) fn held(&self, key: Key) -> bool {
         let kept = self
             .kept

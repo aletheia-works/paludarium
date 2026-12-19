@@ -420,11 +420,6 @@ paludarium は、まだ若いプロジェクトです。次のことは、今は
   取ります。Linux は、`/proc` のリンク（`/proc/self/cwd` など）のあとの `..` をリンク先から
   取ります。消したディレクトリの記述子への `fchroot` は `ENOENT` ですが、Linux はその
   ディレクトリをルートにします。
-  （実装中）シンボリックリンクで `/proc` に入るパス（`/tmp/l` が `/proc` を指すときの
-  `/tmp/l/self/cwd/f`、または `/proc/self/cwd/f` へのリンク）は、ファイルの呼び出し
-  （`stat`、`access` など）では `/proc/self/fd`、`/proc/self/cwd`、`/proc/self/exe` の
-  リンクを飛び越えず（`ENOENT`）、Linux は飛び越えます。Unix ソケットのアドレスは
-  飛び越えます。
 - **`/dev` の名前（一部）**：root は `/dev` に自分の名前を作り、消し、リンクし、名前を変えられ、
   devtmpfs と同じくマシン全体で保ちます。ただしカーネル自身の名前（`/dev/null` など）は、消すことも
   名前を変えることも、rename で置き換えることもできません（`EPERM`）。Linux の root にはできます。

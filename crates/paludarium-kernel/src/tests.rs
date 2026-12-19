@@ -24190,6 +24190,94 @@ fn relative_names_through_proc_links() {
     let p = s(&mut f, b"/tmp/o");
     assert_eq!(f.ret(4, &[p, DATA + 0x400]), 0);
 }
+/// A path that a symbolic link leads into `/proc` jumps through the links
+/// there as the path written out does: `/tmp/l/self/cwd/f` with `/tmp/l`
+/// leading to `/proc`, and a link to `/proc/self/cwd/f` or to
+/// `/proc/self/cwd`, absolute and relative, as Linux's walk follows a
+/// symbolic link and then jumps.
+#[test]
+fn symbolic_links_into_proc_jump_its_links() {
+    let mut f = fixture();
+    let s = |f: &mut Fixture, text: &[u8]| -> u64 {
+        let mut bytes = text.to_vec();
+        bytes.push(0);
+        f.mem.write(GuestAddr(DATA), &bytes).unwrap();
+        DATA
+    };
+    let at = (-100i64) as u64;
+    let ino = |f: &mut Fixture| -> u64 {
+        let mut b = [0u8; 8];
+        f.mem.read(GuestAddr(DATA + 0x408), &mut b).unwrap();
+        u64::from_le_bytes(b)
+    };
+    let p = s(&mut f, b"/tmp/f");
+    let fd = f.ret(2, &[p, 0o101, 0o644]);
+    assert!((fd as i64) >= 0);
+    let p = s(&mut f, b"/tmp/f");
+    assert_eq!(f.ret(4, &[p, DATA + 0x400]), 0);
+    let file = ino(&mut f);
+    let p = s(&mut f, b"/tmp");
+    let tmp = f.ret(2, &[p, 0o2200000, 0]);
+    assert!((tmp as i64) >= 0);
+    let fd_link = format!("/proc/self/fd/{tmp}");
+    for (target, name) in [
+        (&b"/proc"[..], &b"/tmp/l"[..]),
+        (b"../proc", b"/tmp/r"),
+        (b"/proc/self/cwd/f", b"/tmp/s"),
+        (b"/proc/self/cwd", b"/tmp/c"),
+        (fd_link.as_bytes(), b"/tmp/t"),
+    ] {
+        let q = DATA + 0x200;
+        f.mem
+            .write(GuestAddr(q), &[name, &b"\0"[..]].concat())
+            .unwrap();
+        let p = s(&mut f, target);
+        assert_eq!(f.ret(88, &[p, q]), 0);
+    }
+    let p = s(&mut f, b"/tmp");
+    assert_eq!(f.ret(80, &[p]), 0);
+    for path in [
+        &b"/tmp/l/self/cwd/f"[..],
+        b"l/self/cwd/f",
+        b"r/self/cwd/f",
+        b"/tmp/s",
+        b"s",
+        b"/tmp/c/f",
+        b"c/f",
+        b"t/f",
+        b"c/c/f",
+    ] {
+        let name = String::from_utf8_lossy(path).to_string();
+        let p = s(&mut f, path);
+        assert_eq!(f.ret(262, &[at, p, DATA + 0x400, 0]), 0, "stat {name}");
+        assert_eq!(ino(&mut f), file, "stat {name}");
+        let p = s(&mut f, path);
+        assert_eq!(f.ret(269, &[at, p, 0, 0]), 0, "access {name}");
+        let opened = f.ret(257, &[at, p, 0, 0]);
+        assert!((opened as i64) >= 0, "open {name}");
+        f.ret(3, &[opened]);
+    }
+    let p = s(&mut f, b"/tmp/s");
+    assert_eq!(f.ret(262, &[at, p, DATA + 0x400, 0x100]), 0, "lstat");
+    assert_ne!(ino(&mut f), file, "lstat finds the link");
+    let p = s(&mut f, b"c");
+    assert_eq!(f.ret(80, &[p]), 0, "chdir");
+    let n = f.ret(79, &[DATA + 0x1000, 256]);
+    let mut out = vec![0; n as usize];
+    f.mem.read(GuestAddr(DATA + 0x1000), &mut out).unwrap();
+    assert_eq!(out, b"/tmp\0");
+    let p = s(&mut f, b"c/d");
+    assert_eq!(f.ret(258, &[at, p, 0o755]), 0, "mkdirat");
+    let p = s(&mut f, b"/tmp/d");
+    assert_eq!(f.ret(4, &[p, DATA + 0x400]), 0);
+    let p = s(&mut f, b"/tmp/l/self/cwd/d");
+    assert_eq!(f.ret(263, &[at, p, 0x200]), 0, "rmdir");
+    let p = s(&mut f, b"/tmp/c/n");
+    let made = f.ret(257, &[at, p, 0o101, 0o644]);
+    assert!((made as i64) >= 0, "creat");
+    let p = s(&mut f, b"/tmp/n");
+    assert_eq!(f.ret(4, &[p, DATA + 0x400]), 0);
+}
 /// `setns` into a mount namespace leaves failfs's root for that
 /// namespace's root, as `mntns_install` sets the root and working
 /// directory, and a link in `/dev` whose target is absolute, reached from

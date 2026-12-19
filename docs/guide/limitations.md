@@ -520,11 +520,6 @@ still follow 7.0 and are moving to master
   as `/proc/self/cwd`) from its target.
   `fchroot` of a removed directory's descriptor is `ENOENT`, where Linux
   makes it the root.
-  Being fixed: a path that a symbolic link leads into `/proc`
-  (`/tmp/l/self/cwd/f` with `/tmp/l` leading to `/proc`, or a link to
-  `/proc/self/cwd/f`) does not go through the links of `/proc/self/fd`,
-  `/proc/self/cwd` and `/proc/self/exe` in the file calls (`stat`, `access` and others:
-  `ENOENT`), where Linux jumps through them; a Unix socket's address does.
 - **Names in `/dev`, in part**: root makes, removes, links and renames
   names of its own in `/dev` for the whole machine, as devtmpfs keeps them,
   but the kernel's own names there (`/dev/null` and the like) can be

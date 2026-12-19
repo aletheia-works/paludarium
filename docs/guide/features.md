@@ -5927,11 +5927,11 @@ kernel.
   `chdir`, `mount` and others) and those that make, remove or rename its
   last name do it when the path reaches `/proc` or `/dev`: by `..`
   (`../proc/self/cwd/f`), or from a descriptor of `/` or `/proc` or a
-  working directory there. The path of a Unix socket's address is jumped
-  also when a symbolic link leads it into `/proc`; for the other calls, a
-  path that a symbolic link leads into `/proc` is not jumped
-  (`stat("/tmp/l/self/cwd/f")` with `/tmp/l` leading to `/proc` is
-  `ENOENT`, see [Limitations](./limitations)). `chdir` to a magic link
+  working directory there. A path that a symbolic link leads into `/proc`
+  is jumped too, for these calls and the path of a Unix socket's address:
+  `/tmp/l/self/cwd/f` with `/tmp/l` leading to `/proc`, and a link to
+  `/proc/self/cwd/f` or to `/proc/self/cwd` (`/tmp/c/f`), whose walk goes
+  on, through more links, where the jump lands. `chdir` to a magic link
   that is the last name (`/proc/self/cwd`) goes to the directory it leads
   to, which `getcwd` then names. A link that is the last name is not jumped
   through by the calls that make, remove or rename that name (`mkdir`,

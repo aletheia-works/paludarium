@@ -2613,13 +2613,14 @@ fn relative_through_magic_links(c: &Context<'_>, raw: &[u8], p: Vec<u8>) -> Resu
 }
 /// [`Files::named_parent_linked`] for a call that makes or removes the
 /// last name, with a relative `raw` that goes up and into `/proc` or `/dev`
-/// (`../proc/self/cwd/d`), or starts there from a directory, taken through
-/// the magic links before that name as [`name_path`] takes an absolute one
-/// ([`through_to_name`]).
+/// (`../proc/self/cwd/d`), or starts there from a directory, or a path that
+/// a symbolic link leads there (`/tmp/l/self/cwd/d` with `/tmp/l` leading
+/// to `/proc`), taken through the magic links before that name as
+/// [`name_path`] takes an absolute one ([`through_to_name`]).
 fn named_parent_through(c: &Context<'_>, dir: u64, raw: Vec<u8>) -> Result<Vec<u8>, Errno> {
     let relative = raw.first() != Some(&b'/');
-    let p = c.files.named_parent_linked(dir, raw)?;
-    if !relative {
+    let p = c.files.named_parent_linked(dir, raw.clone())?;
+    if !relative && p == c.files.named(dir, raw)? {
         return Ok(p);
     }
     let dotted = generated_dots(c, &p)?;
@@ -12820,8 +12821,12 @@ fn linked_generated(
     error: Errno,
 ) -> Result<(FileStat, u64, u32, Vec<u8>), Errno> {
     let target = generated_target(c, p, follow, error)?;
-    let (stat, device, block_size) = generated_stat(c, &target, follow)?.ok_or(error)?;
-    Ok((stat, device, block_size, target))
+    if let Some((stat, device, block_size)) = generated_stat(c, &target, follow)? {
+        return Ok((stat, device, block_size, target));
+    }
+    // A link of `/proc` on the way led out of the generated files.
+    let stat = c.files.fs().metadata(&target, follow).map_err(|_| error)?;
+    Ok((stat, device(c, &target), path_block_size(&target), target))
 }
 /// The generated path a symbolic link on the way of `p` leads to
 /// ([`into_generated`]) when the file system's own lookup of `p` failed
@@ -12836,14 +12841,40 @@ fn generated_target(
     if error != Errno::ENOENT && error != Errno::ENOTDIR {
         return Err(error);
     }
-    let target = into_generated(&*c.files.fs(), p, follow).ok_or(error)?;
-    if p.ends_with(b"/") {
+    let target = through_generated_links(c, p, follow)?.ok_or(error)?;
+    if p.ends_with(b"/") && Generated::of(&target).kernels() {
         let (stat, ..) = generated_stat(c, &target, true)?.ok_or(error)?;
         if stat.mode & 0o170000 != 0o040000 {
             return Err(Errno::ENOTDIR);
         }
     }
     Ok(target)
+}
+/// Where `p` leads when a symbolic link on the way goes into `/dev` or
+/// `/proc` ([`into_generated`]), jumping through the links there
+/// (`/proc/self/cwd/name`) as the path written out does, and following
+/// the symbolic links of the file system the jump lands on: the generated
+/// path, or the file system's path the walk ends at. `None` when no link
+/// leads into them.
+fn through_generated_links(
+    c: &Context<'_>,
+    p: &[u8],
+    follow: bool,
+) -> Result<Option<Vec<u8>>, Errno> {
+    let mut p = p.to_vec();
+    let mut reached = None;
+    for _ in 0..40 {
+        let Some(target) = into_generated(&*c.files.fs(), &p, follow) else {
+            return Ok(reached);
+        };
+        let jumped = through_magic_links(c, generated_dots(c, &target)?)?;
+        if Generated::of(&jumped).kernels() || c.files.fs().metadata(&jumped, follow).is_ok() {
+            return Ok(Some(jumped));
+        }
+        reached = Some(jumped.clone());
+        p = jumped;
+    }
+    Err(Errno(40)) // ELOOP
 }
 /// Where `path` leads when a symbolic link on the way (its last one only
 /// with `follow`) goes into `/dev` or `/proc`, which no file system here

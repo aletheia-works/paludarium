@@ -26291,6 +26291,68 @@ static int relative_magic_links_case(void) {
     printf("cleaned=%d\n", rmdir(base) == 0);
     return 0;
 }
+// Paths that a symbolic link leads into /proc: the walk follows the link,
+// then jumps through /proc/self/cwd and /proc/self/fd/N as the path written
+// out does.
+static int symlink_magic_links_case(void) {
+    char base[] = "/tmp/paludarium-sym-magic-XXXXXX";
+    if (!mkdtemp(base) || chdir(base)) return 1;
+    int f = open("f", O_CREAT | O_WRONLY | O_CLOEXEC, 0600);
+    int dir = open(".", O_PATH | O_DIRECTORY | O_CLOEXEC);
+    if (f < 0 || dir < 0) return 2;
+    struct stat want, got;
+    if (fstat(f, &want)) return 3;
+    char viafd[64];
+    snprintf(viafd, sizeof viafd, "/proc/self/fd/%d", dir);
+    if (symlink("/proc", "l") || symlink("../../proc", "r") || symlink("/proc/self/cwd/f", "s") ||
+        symlink("/proc/self/cwd", "cd") || symlink(viafd, "t"))
+        return 4;
+    char abs_l[96], abs_s[96];
+    snprintf(abs_l, sizeof abs_l, "%s/l/self/cwd/f", base);
+    snprintf(abs_s, sizeof abs_s, "%s/s", base);
+    struct {
+        const char *name, *path;
+    } rows[] = {
+        {"abs-proc", abs_l}, {"proc", "l/self/cwd/f"}, {"up-proc", "r/self/cwd/f"},
+        {"abs-file", abs_s}, {"file", "s"},           {"cwd", "cd/f"},
+        {"fd", "t/f"},       {"cwd-cwd", "cd/cd/f"},
+    };
+    for (unsigned i = 0; i < sizeof rows / sizeof rows[0]; i++) {
+        int st = stat(rows[i].path, &got);
+        int same = !st && got.st_ino == want.st_ino && got.st_dev == want.st_dev;
+        int ac = rml_e(access(rows[i].path, R_OK));
+        int o = open(rows[i].path, O_RDONLY | O_CLOEXEC);
+        int oe = o < 0 ? errno : 0;
+        if (o >= 0) close(o);
+        printf("%s stat=%d same=%d access=%d open=%d\n", rows[i].name, st ? errno : 0, same, ac, oe);
+    }
+    int ls = lstat("s", &got) == 0 && S_ISLNK(got.st_mode);
+    int m = rml_e(mkdir("cd/d", 0700));
+    int md = rml_e(access("d", F_OK));
+    int rn = rml_e(rename("l/self/cwd/d", "cd/e"));
+    int re = rml_e(access("e", F_OK));
+    char abs_e[96];
+    snprintf(abs_e, sizeof abs_e, "%s/l/self/cwd/e", base);
+    int rd = rml_e(rmdir(abs_e));
+    int c = open("cd/n", O_CREAT | O_WRONLY | O_CLOEXEC, 0600);
+    int ce = c < 0 ? errno : 0;
+    if (c >= 0) close(c);
+    int cn = rml_e(access("n", F_OK));
+    int un = rml_e(unlink("l/self/cwd/n"));
+    printf("lstat=%d mkdir=%d,%d rename=%d,%d rmdir=%d creat=%d,%d unlink=%d\n", ls, m, md, rn, re, rd, ce, cn,
+           un);
+    char cwd[256];
+    int cc = rml_e(chdir("cd"));
+    int sc = getcwd(cwd, sizeof cwd) && !strcmp(cwd, base);
+    printf("chdir=%d,%d\n", cc, sc);
+    close(f);
+    const char *names[] = {"f", "l", "r", "s", "cd", "t"};
+    for (unsigned i = 0; i < sizeof names / sizeof names[0]; i++) unlinkat(dir, names[i], 0);
+    close(dir);
+    if (chdir("/")) return 5;
+    printf("cleaned=%d\n", rmdir(base) == 0);
+    return 0;
+}
 /* The dev-tty-node case: /dev/tty is a node of devtmpfs with or without a
    controlling terminal. Its type, permission bits, owner and number, what
    the calls that do not open it give, and whether /dev lists it. Not its
@@ -57858,6 +57920,7 @@ int main(int argc, char **argv) {
     if (!strcmp(mode, "generated-dev-nodes")) return generated_dev_nodes_case();
     if (!strcmp(mode, "magic-link-names")) return magic_link_names_case();
     if (!strcmp(mode, "relative-magic-links")) return relative_magic_links_case();
+    if (!strcmp(mode, "symlink-magic-links")) return symlink_magic_links_case();
     if (!strcmp(mode, "tmpfs-limits")) return tmpfs_limits_case();
     if (!strcmp(mode, "dev-tty-node")) return dev_tty_node_case();
     if (!strcmp(mode, "shmem-fault-charge")) return shmem_fault_charge_case();

@@ -6280,16 +6280,18 @@ static int futex_pi_deadlock_case(void) {
     printf("three, B waited=%ld A waited=%ld C locked=%ld unlocked=%ld\n", b.waited, a3.waited, c.locked,
            c.unlocked);
 
-    /* The owner's own lock, once others wait and the word has no ID. */
+    /* The owner's own lock, once others wait and the word has no ID. D keeps
+       the lock the unlock hands it until the word is read. */
     memset(w, 0, 64);
     if (pi_futex(&w[5], 6 | 128, NULL)) return 96;
-    struct pi_thread d = {0};
+    struct pi_thread d = {.hold = 1};
     if (!pi_start(&d_thread, &d, &w[5]) || !pi_until_waiting(&w[5])) return 97;
     __atomic_store_n(&w[5], PI_DIED | PI_WAITERS, __ATOMIC_SEQ_CST);
     pi_try("own, marked died", &w[5], 6 | 128, NULL, self, d.tid);
     pi_try("own, marked died, trylock", &w[5], 8 | 128, NULL, self, d.tid);
     __atomic_store_n(&w[5], self | PI_WAITERS, __ATOMIC_SEQ_CST);
     pi_try("own, unlock", &w[5], 7 | 128, NULL, self, d.tid);
+    d.release = 1;
     pthread_join(d_thread, NULL);
     printf("own, D locked=%ld own-id=%d unlocked=%ld\n", d.locked, (d.seen & PI_ID) == d.tid, d.unlocked);
     return 0;

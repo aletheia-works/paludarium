@@ -28739,6 +28739,85 @@ fn a_long_udp_datagram_holds_its_thread_s_page_until_it_is_read() {
     }
 }
 
+/// A transmit stamp that carries a UDP datagram's payload holds the page
+/// fragment the datagram was copied into, as Linux's clone of the datagram
+/// on the error queue does, until the error queue is read; one of
+/// `SOF_TIMESTAMPING_OPT_TSONLY` carries none and holds none. Seen through
+/// a TCP send that faults after a datagram of 20000 bytes that no socket
+/// takes. As counted on Linux 7.0.14 (arm64).
+#[test]
+fn a_udp_transmit_stamp_holds_its_datagram_s_page_until_it_is_read() {
+    const EFAULT: u64 = (-14i64) as u64;
+    const MSG_DONTWAIT: u64 = 0x40;
+    const MSG_ERRQUEUE: u64 = 0x2000;
+    // SOF_TIMESTAMPING_TX_SOFTWARE | SOF_TIMESTAMPING_SOFTWARE, and
+    // SOF_TIMESTAMPING_OPT_TSONLY.
+    const STAMPS: u32 = 0x12;
+    const TSONLY: u32 = 0x800;
+    for (stamps, read_errors, sent) in [
+        (Some(STAMPS), false, 12768),
+        (Some(STAMPS | TSONLY), false, EFAULT),
+        (Some(STAMPS), true, EFAULT),
+        (None, false, EFAULT),
+    ] {
+        let case = format!("{stamps:?} {read_errors}");
+        let mut f = fixture();
+        let (b, b_peer) = transmit_stamps::connected(&mut f, 0);
+        let big = DATA + 0x100;
+        f.mem
+            .write(GuestAddr(big), &(4i32 << 20).to_le_bytes())
+            .unwrap();
+        assert_eq!(f.ret(54, &[b, 1, 7, big, 4]), 0);
+        assert_eq!(f.ret(54, &[b_peer, 1, 8, big, 4]), 0);
+        // A sender connected to a port no socket is bound to.
+        let rx = f.ret(41, &[2, 2, 0]);
+        let name = DATA + 0x400;
+        let mut address = [0u8; 16];
+        address[0] = 2;
+        address[4..8].copy_from_slice(&[127, 0, 0, 1]);
+        f.mem.write(GuestAddr(name), &address).unwrap();
+        assert_eq!(f.ret(49, &[rx, name, 16]), 0, "{case}");
+        f.mem
+            .write(GuestAddr(name + 16), &16u32.to_le_bytes())
+            .unwrap();
+        assert_eq!(f.ret(51, &[rx, name, name + 16]), 0, "{case}");
+        let tx = f.ret(41, &[2, 2, 0]);
+        assert_eq!(f.ret(42, &[tx, name, 16]), 0, "{case}");
+        assert_eq!(f.ret(3, &[rx]), 0, "{case}");
+        if let Some(stamps) = stamps {
+            let at = DATA + 0x500;
+            f.mem.write(GuestAddr(at), &stamps.to_le_bytes()).unwrap();
+            assert_eq!(f.ret(54, &[tx, 1, 37, at, 4]), 0, "{case}");
+        }
+        let base = f.ret(9, &[0, 0x10_0000, 3, 0x22, u64::MAX, 0]);
+        let into = f.ret(9, &[0, 0x2_0000, 3, 0x22, u64::MAX, 0]);
+        assert_eq!(
+            f.ret(44, &[tx, base, 20000, MSG_DONTWAIT, 0, 0]),
+            20000,
+            "{case}"
+        );
+        if read_errors {
+            // A message header with one buffer and room for control messages.
+            let (header, iov, control) = (DATA + 0x600, DATA + 0x700, DATA + 0x800);
+            f.mem.write(GuestAddr(iov), &into.to_le_bytes()).unwrap();
+            f.mem
+                .write(GuestAddr(iov + 8), &0x2_0000u64.to_le_bytes())
+                .unwrap();
+            let mut msg = [0u8; 56];
+            msg[16..24].copy_from_slice(&iov.to_le_bytes());
+            msg[24..32].copy_from_slice(&1u64.to_le_bytes());
+            msg[32..40].copy_from_slice(&control.to_le_bytes());
+            msg[40..48].copy_from_slice(&256u64.to_le_bytes());
+            f.mem.write(GuestAddr(header), &msg).unwrap();
+            let got = f.ret(47, &[tx, header, MSG_ERRQUEUE | MSG_DONTWAIT]);
+            assert!((got as i64) > 0, "{case} {got}");
+        }
+        assert_eq!(f.ret(10, &[base + 28672, 0x1000, 0]), 0);
+        let got = f.ret(44, &[b, base, 28672 + 8192, MSG_DONTWAIT, 0, 0]);
+        assert_eq!(got, sent, "{case}");
+    }
+}
+
 /// `sendfile` and `splice` into a TCP socket leave the thread's page
 /// fragment, as the socket takes their pages as they are
 /// (`MSG_SPLICE_PAGES`): after 8192 bytes by either, unread, a send that
@@ -29493,6 +29572,78 @@ mod transmit_stamps {
             let (errno, origin, info, key, _) = extended(recverr);
             assert_eq!((errno, origin), (42, 4));
             all.push((info, key, got));
+        }
+    }
+
+    /// A transmit stamp of a TCP send that carries its bytes holds the page
+    /// fragment they were copied into, as Linux's clone of their buffer
+    /// does, until the error queue is read, after the bytes are
+    /// acknowledged and read; one of `SOF_TIMESTAMPING_OPT_TSONLY` holds
+    /// none. Seen through a send on a second connection that faults at
+    /// 28672, after 8192 bytes sent and read. As counted on Linux 7.0.14
+    /// (arm64).
+    #[test]
+    fn a_tcp_transmit_stamp_holds_its_bytes_page_until_it_is_read() {
+        const EFAULT: u64 = (-14i64) as u64;
+        const MSG_DONTWAIT: u64 = 0x40;
+        // SOF_TIMESTAMPING_TX_SOFTWARE | SOF_TIMESTAMPING_SOFTWARE,
+        // SOF_TIMESTAMPING_TX_ACK and SOF_TIMESTAMPING_OPT_TSONLY.
+        const STAMPS: u32 = 0x12;
+        const ACKED: u32 = 0x210;
+        const TSONLY: u32 = 0x800;
+        for (flags, read_errors, sent) in [
+            (STAMPS, false, 24576),
+            (STAMPS | TSONLY, false, EFAULT),
+            (ACKED, false, 24576),
+            (0, false, EFAULT),
+            (STAMPS, true, EFAULT),
+        ] {
+            let case = format!("{flags:#x} {read_errors}");
+            let mut f = fixture();
+            let (a, a_peer) = connected(&mut f, flags);
+            // A second connection beside it.
+            let l = f.ret(41, &[2, 1, 0]);
+            let mut name = [0; 16];
+            name[0] = 2;
+            name[4..8].copy_from_slice(&[127, 0, 0, 1]);
+            let at = DATA + 0x500;
+            f.mem.write(GuestAddr(at), &name).unwrap();
+            assert_eq!(f.ret(49, &[l, at, 16]), 0);
+            f.mem
+                .write(GuestAddr(at + 16), &16u32.to_le_bytes())
+                .unwrap();
+            assert_eq!(f.ret(51, &[l, at, at + 16]), 0);
+            assert_eq!(f.ret(50, &[l, 1]), 0);
+            let b = f.ret(41, &[2, 1, 0]);
+            assert_eq!(f.ret(42, &[b, at, 16]), 0);
+            let b_peer = f.ret(43, &[l, 0, 0]);
+            assert!((b_peer as i64) >= 0);
+            let big = DATA + 0x600;
+            f.mem
+                .write(GuestAddr(big), &(4i32 << 20).to_le_bytes())
+                .unwrap();
+            for socket in [a, a_peer, b, b_peer] {
+                assert_eq!(f.ret(54, &[socket, 1, 7, big, 4]), 0);
+                assert_eq!(f.ret(54, &[socket, 1, 8, big, 4]), 0);
+            }
+            let base = f.ret(9, &[0, 0x10_0000, 3, 0x22, u64::MAX, 0]);
+            let into = f.ret(9, &[0, 0x2_0000, 3, 0x22, u64::MAX, 0]);
+            assert_eq!(
+                f.ret(44, &[a, base, 8192, MSG_DONTWAIT, 0, 0]),
+                8192,
+                "{case}"
+            );
+            assert_eq!(
+                f.ret(45, &[a_peer, into, 8192, MSG_DONTWAIT, 0, 0]),
+                8192,
+                "{case}"
+            );
+            if read_errors {
+                assert_eq!(stamps(&mut f, a).len(), 1, "{case}");
+            }
+            assert_eq!(f.ret(10, &[base + 28672, 0x1000, 0]), 0);
+            let got = f.ret(44, &[b, base, 28672 + 8192, MSG_DONTWAIT, 0, 0]);
+            assert_eq!(got, sent, "{case}");
         }
     }
 

@@ -11,7 +11,7 @@
 //! Linux's bind buckets and UDP hash do, for `bind`'s conflicts and to find
 //! a connection's listener or a datagram's receiver.
 use crate::deadlines::{Deadlines, Due, NEVER};
-use crate::inet::InetSocket;
+use crate::inet::{InetSocket, PageHold};
 use core::hash::{Hash, Hasher};
 use core::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use paludarium_host::net::{Driver, Phase, Stream};
@@ -100,7 +100,14 @@ pub(crate) struct Link {
     /// When its timers are next to be run, changed with `flows` locked.
     armed: AtomicU64,
     deadlines: Arc<Deadlines>,
+    /// The transmit stamps made of each side's bytes, from the first up to
+    /// the end of those the stamp's buffer holds, as Linux's clone of it
+    /// does (`__skb_tstamp_tx`): what each holds while it waits.
+    stamps: Mutex<[Vec<Stamped>; 2]>,
 }
+/// A transmit stamp's bytes, from the first up to the end, and what it
+/// holds while it waits.
+type Stamped = (u64, u64, Weak<PageHold>);
 /// Where a side of a connection sends its packets, for the devices'
 /// counters: the tally of its device, and that of the peer that takes
 /// them in, none for the loopback, whose two are one; with the bytes each
@@ -244,6 +251,7 @@ impl Link {
             mibs,
             armed: AtomicU64::new(NEVER),
             deadlines: Arc::clone(deadlines),
+            stamps: Mutex::default(),
         });
         client.set_driver(Arc::clone(&link) as Arc<dyn Driver>);
         server.set_driver(Arc::clone(&link) as Arc<dyn Driver>);
@@ -565,6 +573,22 @@ impl Link {
     /// Whether bytes of `side`'s stream before `end` are still held, as
     /// buffers hold the pages they are in: not yet acknowledged, or not yet
     /// read by the peer; none are once either side was reset.
+    /// A transmit stamp of `side`'s bytes from `start` up to `end` waits
+    /// while `hold` lives.
+    pub(crate) fn stamped(&self, side: usize, (start, end): (u64, u64), hold: &Arc<PageHold>) {
+        let mut stamps = self.stamps.lock().unwrap_or_else(PoisonError::into_inner);
+        let waiting = &mut stamps[side];
+        waiting.retain(|(_, _, held)| held.strong_count() > 0);
+        waiting.push((start, end, Arc::downgrade(hold)));
+    }
+    /// Whether a transmit stamp of any of `side`'s bytes from `first` up
+    /// to `end` waits, which holds the page they were copied into.
+    pub(crate) fn stamps_hold(&self, side: usize, (first, end): (u64, u64)) -> bool {
+        let stamps = self.stamps.lock().unwrap_or_else(PoisonError::into_inner);
+        stamps[side]
+            .iter()
+            .any(|(start, last, held)| *start < end && first < *last && held.strong_count() > 0)
+    }
     pub(crate) fn holds(&self, side: usize, end: u64) -> bool {
         self.first.load(Ordering::SeqCst) != RESET && self.flows().holds(side, end)
     }

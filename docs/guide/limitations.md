@@ -805,7 +805,9 @@ still follow 7.0 and are moving to master
   can start again sooner or later there. A UDP datagram too long for one
   buffer's head copies its bytes into the same page and holds it until it
   is read, as on Linux; one read is taken as freeing it at once, where
-  Linux may free it a little after the read returns. The 4 KiB page Linux
+  Linux may free it a little after the read returns. A transmit stamp
+  that carries a datagram's payload, or a TCP send's bytes, holds their
+  page until the error queue is read, as on Linux. The 4 KiB page Linux
   falls back to when it has no 32 KiB one is not followed. A connection the
   host carries is cut into pieces of 32768 bytes. A datagram longer than its
   socket ever sends (UDP, netlink, an AF_UNIX datagram or packet socket) is

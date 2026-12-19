@@ -606,9 +606,23 @@ impl DecodeCache {
 
     #[cfg(feature = "cost-profile")]
     fn observe_slot(&self, rip: u64, generation: u64) {
-        use jit_cost::{Counter, add};
-        let s = &self.slots[self.slot(rip)];
-        let counter = if s.len == 0 {
+        jit_cost::add(self.slot_counter(rip, generation), 1);
+    }
+
+    /// What a lookup of the block at `rip` under `generation` finds, as the
+    /// cost profile counts it: the slot beside its own counts as its own when
+    /// it holds a block at `rip`.
+    #[cfg(feature = "cost-profile")]
+    fn slot_counter(&self, rip: u64, generation: u64) -> jit_cost::Counter {
+        use jit_cost::Counter;
+        let slot = self.slot(rip);
+        let beside = &self.slots[slot ^ 1];
+        let s = if beside.len > 0 && beside.rip == rip && !self.slots[slot].holds(rip, generation) {
+            beside
+        } else {
+            &self.slots[slot]
+        };
+        if s.len == 0 {
             Counter::DecodeSlotEmpty
         } else if s.rip != rip {
             Counter::DecodeSlotRipCollision
@@ -618,8 +632,7 @@ impl DecodeCache {
             Counter::DecodeHintHit
         } else {
             Counter::DecodedHit
-        };
-        add(counter, 1);
+        }
     }
 }
 

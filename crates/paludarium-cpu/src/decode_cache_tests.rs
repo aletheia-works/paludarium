@@ -98,6 +98,27 @@ fn two_blocks_of_one_slot_both_stay() {
     assert_eq!(look(SECOND, 2), 6);
 }
 
+/// The cost profile counts a block found in the slot beside its own as a
+/// hit, not as a collision.
+#[cfg(feature = "cost-profile")]
+#[test]
+fn the_cost_profile_counts_a_block_beside_its_slot_as_a_hit() {
+    use jit_cost::Counter;
+    let mut cache = DecodeCache::new();
+    cache.block(FIRST, 1, |code| lone(code, FIRST)).unwrap();
+    cache.block(SECOND, 1, |code| lone(code, SECOND)).unwrap();
+    assert!(matches!(cache.slot_counter(SECOND, 1), Counter::DecodedHit));
+    assert!(matches!(cache.slot_counter(FIRST, 1), Counter::DecodedHit));
+    assert!(matches!(
+        cache.slot_counter(THIRD, 1),
+        Counter::DecodeSlotRipCollision
+    ));
+    assert!(matches!(
+        cache.slot_counter(FIRST, 2),
+        Counter::DecodeSlotEpochStale
+    ));
+}
+
 #[test]
 fn a_block_keeps_its_compiled_code_when_it_changes_slots() {
     let mut cache = DecodeCache::new();

@@ -222,9 +222,11 @@ block, when the interpreter reads the generation again. A taken branch,
 the interpreter goes on from the next one.
 
 When the code generation moves on, the interpreter decodes every block again,
-mostly to the same forms. The JIT keeps the code it compiled by its forms (up
-to 65536 blocks) and gives the same code to a block whose forms are the same,
-so a program that maps memory often is not compiled again and again. The
+mostly to the same forms. A change to data mappings alone does not move it on;
+a change to memory that can run does. The JIT keeps the code it compiled by
+its forms (up to 65536 blocks) and gives the same code to a block whose forms
+are the same, so a program that often maps or unmaps memory that can run is
+not compiled again and again. The
 code is shared by every thread and process of the session.
 `PALUDARIUM_JIT_STATS` set in the environment prints, on standard error, how
 many blocks and instructions it has compiled and in how long.

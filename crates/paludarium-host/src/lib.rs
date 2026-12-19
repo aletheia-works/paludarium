@@ -399,9 +399,13 @@ pub trait Host: Send + Sync {
         None
     }
     /// How many CPUs the guest may run on: the host's available parallelism,
-    /// or 1 where it is unknown (WebAssembly).
+    /// or 1 where it is unknown (WebAssembly). It is read once, when it is
+    /// first asked for, and kept, as Linux's count of online CPUs is a value
+    /// at hand: reading it again reads the affinity and the cgroup's files,
+    /// which a thread's creation, among others, asks for every time.
     fn cpu_count(&self) -> usize {
-        std::thread::available_parallelism().map_or(1, std::num::NonZero::get)
+        static CPUS: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+        *CPUS.get_or_init(|| std::thread::available_parallelism().map_or(1, std::num::NonZero::get))
     }
     /// The time slice the host's scheduler gives a thread of the normal
     /// policy, and its tick, as Linux reports them; `None` where the host

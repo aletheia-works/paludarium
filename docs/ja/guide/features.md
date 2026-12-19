@@ -2934,6 +2934,14 @@ master の動作を確かめており、本物のカーネルとは比べてい�
   スレッドは先に譲ります。fork は登録を保ち、新しいスレッド、`CLONE_VM` の子、exec は登録なしで
   始まります。
 
+- Linux master で新しく入った `fchdir(FD_FAILFS_ROOT)`（cdf930a00949）は、作業ディレクトリを
+  共有するタスクの作業ディレクトリを failfs のルートに移します。呼び出し元は問いません。そこからの
+  たどりは `.` と `..` も含めてすべて `EOPNOTSUPP` で、そこを対象にする呼び出し（`AT_FDCWD` と
+  `AT_EMPTY_PATH`）も `EOPNOTSUPP` です。`getcwd` は `(unreachable)/` を返し、
+  `/proc/<pid>/cwd` は `failfs:/` と読めますが、そこをたどると `EOPNOTSUPP` です。絶対パスと
+  ディレクトリの記述子はこれまでどおりで、`fork` の子はこれを保ち、ディレクトリへの `chdir` や
+  `fchdir` で抜けます。
+
 - `chroot` は、Linux の `set_fs_root` と同じく、呼び出し元と作業ディレクトリを共有する
   タスク（`CLONE_FS`）に自分のルートを与えます。その前に Linux と同じ順に確かめます。
   パスのたどり（`ENOENT`、`ENOTDIR`、`ELOOP`、`EACCES`）、ディレクトリの検索の許可

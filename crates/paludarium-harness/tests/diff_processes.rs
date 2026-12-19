@@ -725,8 +725,11 @@ mod linux {
         empty_mntns => ("empty-mntns", "empty-mntns", root, latest),
         exec_fault => ("exec-fault", "process"),
         exec_thread => ("exec-thread", "process"),
-        // Its groups and marks need CAP_SYS_ADMIN.
         exit_signal => ("exit-signal", "wait-clone"),
+        // Only master has FD_FAILFS_ROOT (cdf930a00949); one child runs as
+        // nobody.
+        failfs_cwd => ("failfs-cwd", "failfs-cwd", root, latest),
+        // Its groups and marks need CAP_SYS_ADMIN.
         fanotify_access_perm => ("fanotify-access-perm", "fanotify", root),
         // Its groups and marks need CAP_SYS_ADMIN.
         fanotify_aio_perm => ("fanotify-aio-perm", "fanotify", root),

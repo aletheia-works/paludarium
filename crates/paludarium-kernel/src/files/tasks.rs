@@ -1917,6 +1917,9 @@ pub(super) fn link(task: &Task, entry: TaskEntry) -> Option<Result<Vec<u8>, Errn
         TaskEntry::NetLink => Some(b"self/net".to_vec()),
         TaskEntry::MountsLink => Some(b"self/mounts".to_vec()),
         TaskEntry::Exe => task.holds().then(|| task.view.group.executable()),
+        TaskEntry::Cwd if task.holds() && task.public.files.cwd_in_failfs() => {
+            Some(super::FAILFS_NAME.to_vec())
+        }
         TaskEntry::Cwd => task.holds().then(|| task.public.files.cwd()).flatten(),
         TaskEntry::Root => task.holds().then(|| task.public.files.root()).flatten(),
         TaskEntry::Namespace(entry) => namespace(task, entry).map(|namespace| namespace.link()),

@@ -2091,6 +2091,11 @@ still follow 7.0 and are moving to master
   gives `EINVAL` for `CLOSE_RANGE_EXCEPT` and `CLOSE_RANGE_CLOEXEC_ONLY`, which
   Linux master has (6939539684ce, 06074fbbf092). Unit tests cover them, not
   the differential tests.
+- **A working directory in failfs, where Linux 7.0 differs**: the CI
+  runners' Linux 7.0 gives `EBADF` for `fchdir(FD_FAILFS_ROOT)`, which
+  Linux master takes (cdf930a00949). Unit tests cover it, and a differential
+  test compares it on the latest kernel alone
+  ([The latest kernel](../design/quality#the-latest-kernel)).
 - **Extended attributes, where Linux 7.0 differs**: as in Linux master,
   sockets keep `user.*` attributes (dc0876b9846d, edc664da652c), where the
   CI runners' Linux 7.0 gives `EPERM` and `ENODATA`, and an empty

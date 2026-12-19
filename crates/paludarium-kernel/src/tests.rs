@@ -23687,6 +23687,94 @@ fn fchroot_enters_a_detached_tree_but_no_removed_directory() {
     assert_eq!(read(&mut f, b"/../d/f"), b"tree");
     assert_eq!(read(&mut f, b"/t/d/f"), b"errno 2");
 }
+/// Linux master's `fchdir(FD_FAILFS_ROOT)` moves the working directory to
+/// failfs's root, for any caller: every lookup from it, `.` and `..` too,
+/// and every call that takes it as its file is `EOPNOTSUPP`, `getcwd`
+/// names it as unreachable, and `/proc/self/cwd` reads `failfs:/` but
+/// leads nowhere. Absolute paths and directory descriptors work as before,
+/// and `chdir` leaves it.
+#[test]
+fn a_working_directory_in_failfs_refuses_every_lookup() {
+    const FAILFS_ROOT: u64 = -10004i64 as u64;
+    const AT_FDCWD: u64 = -100i64 as u64;
+    const AT_EMPTY_PATH: u64 = 0x1000;
+    let mut f = fixture();
+    let s = |f: &mut Fixture, at: u64, text: &[u8]| -> u64 {
+        let mut bytes = text.to_vec();
+        bytes.push(0);
+        f.mem.write(GuestAddr(DATA + at), &bytes).unwrap();
+        DATA + at
+    };
+    let cwd = |f: &mut Fixture| -> Vec<u8> {
+        let n = f.ret(79, &[DATA + 0x1000, 256]);
+        let mut out = vec![0; n as usize];
+        f.mem.read(GuestAddr(DATA + 0x1000), &mut out).unwrap();
+        out.pop();
+        out
+    };
+    let link = |f: &mut Fixture, path: &[u8]| -> Vec<u8> {
+        let p = s(f, 0, path);
+        let n = f.ret(89, &[p, DATA + 0x1000, 256]);
+        let mut out = vec![0; n as usize];
+        f.mem.read(GuestAddr(DATA + 0x1000), &mut out).unwrap();
+        out
+    };
+    let p = s(&mut f, 0, b"/w");
+    assert_eq!(f.ret(83, &[p, 0o755]), 0);
+    let p = s(&mut f, 0, b"/w/f");
+    let fd = f.ret(2, &[p, 0o101, 0o644]);
+    f.ret(3, &[fd]);
+    let p = s(&mut f, 0, b"/w");
+    assert_eq!(f.ret(80, &[p]), 0);
+    let dir = f.ret(2, &[p, 0o200000, 0]);
+    assert!((dir as i64) >= 0);
+    assert_eq!(f.ret(81, &[FAILFS_ROOT]), 0);
+    assert_eq!(cwd(&mut f), b"(unreachable)/");
+    for name in [&b"."[..], b"..", b"f"] {
+        let p = s(&mut f, 0, name);
+        assert_eq!(f.ret(2, &[p, 0, 0]), errno(Errno::EOPNOTSUPP));
+        assert_eq!(f.ret(4, &[p, DATA + 0x400]), errno(Errno::EOPNOTSUPP));
+    }
+    let p = s(&mut f, 0, b"d");
+    assert_eq!(f.ret(83, &[p, 0o755]), errno(Errno::EOPNOTSUPP));
+    let p = s(&mut f, 0, b"");
+    assert_eq!(
+        f.ret(262, &[AT_FDCWD, p, DATA + 0x400, AT_EMPTY_PATH]),
+        errno(Errno::EOPNOTSUPP)
+    );
+    assert_eq!(link(&mut f, b"/proc/self/cwd"), b"failfs:/");
+    let p = s(&mut f, 0, b"/proc/self/cwd");
+    assert_eq!(f.ret(2, &[p, 0, 0]), errno(Errno::EOPNOTSUPP));
+    assert_eq!(f.ret(4, &[p, DATA + 0x400]), errno(Errno::EOPNOTSUPP));
+    assert!((f.ret(6, &[p, DATA + 0x400]) as i64) >= 0);
+    let p = s(&mut f, 0, b"/proc/self/cwd/f");
+    assert_eq!(f.ret(2, &[p, 0, 0]), errno(Errno::EOPNOTSUPP));
+    // Absolute paths and directory descriptors are as before.
+    let p = s(&mut f, 0, b"/w/f");
+    assert_eq!(f.ret(4, &[p, DATA + 0x400]), 0);
+    let p = s(&mut f, 0, b"f");
+    assert_eq!(f.ret(262, &[dir, p, DATA + 0x400, 0]), 0);
+    // Another negative number is no descriptor.
+    assert_eq!(f.ret(81, &[-10005i64 as u64]), errno(Errno::EBADF));
+    // chdir and fchdir leave it.
+    let p = s(&mut f, 0, b"/w");
+    assert_eq!(f.ret(80, &[p]), 0);
+    assert_eq!(cwd(&mut f), b"/w");
+    assert_eq!(f.ret(81, &[FAILFS_ROOT]), 0);
+    assert_eq!(f.ret(81, &[dir]), 0);
+    assert_eq!(cwd(&mut f), b"/w");
+    let p = s(&mut f, 0, b"f");
+    assert_eq!(f.ret(4, &[p, DATA + 0x400]), 0);
+    // Any caller may enter it.
+    f.thread.state.credentials = f
+        .thread
+        .state
+        .credentials
+        .setresuid(65534, 65534, 65534)
+        .unwrap();
+    assert_eq!(f.ret(81, &[FAILFS_ROOT]), 0);
+    assert_eq!(cwd(&mut f), b"(unreachable)/");
+}
 /// `/proc`, `/dev` and the directories in them may be the root, as any
 /// directory may be on Linux: below it are the generated files, found by
 /// their paths from there, `..` stops at it, and `/proc/<pid>/mountinfo`

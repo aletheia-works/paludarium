@@ -6,7 +6,7 @@ use crate::credentials::Credentials;
 use crate::syscalls::Context;
 use paludarium_host::{FileHandle, FileStat, Xattrs};
 use paludarium_types::{Errno, GuestAddr};
-use std::sync::{Arc, PoisonError};
+use std::sync::Arc;
 
 const E2BIG: Errno = Errno(7);
 const ERANGE: Errno = Errno(34);
@@ -114,12 +114,7 @@ impl Target {
             Some(raw) => Self::at_name(c, dir, raw, follow),
             None if !walks || dir as i64 >= 0 => Self::at_descriptor(c, dir),
             None if dir as i64 == i64::from(AT_FDCWD) => {
-                let cwd = c
-                    .files
-                    .cwd
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .clone();
+                let cwd = c.files.cwd_path()?;
                 Self::found(c, cwd, follow, None)
             }
             None => Err(Errno::EBADF),

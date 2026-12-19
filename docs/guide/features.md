@@ -3485,6 +3485,15 @@ kernel.
   fork keeps the registration; a new thread, a `CLONE_VM` child and an
   exec start without one.
 
+- `fchdir(FD_FAILFS_ROOT)`, new in Linux master (cdf930a00949), moves the
+  working directory of the tasks that share it to the root of failfs, for
+  any caller. Every lookup from there, `.` and `..` too, and every call that
+  takes it as its file (`AT_EMPTY_PATH` with `AT_FDCWD`) is `EOPNOTSUPP`.
+  `getcwd` gives `(unreachable)/`, and `/proc/<pid>/cwd` reads `failfs:/`,
+  but a walk through it is `EOPNOTSUPP`. Absolute paths and directory
+  descriptors work as before, a child of `fork` keeps it, and `chdir` or
+  `fchdir` of a directory leaves it.
+
 - `chroot` gives the tasks that share the caller's working directory
   (`CLONE_FS`) a root of their own, as Linux's `set_fs_root`, after its
   checks: the path's lookup (`ENOENT`, `ENOTDIR`, `ELOOP`, `EACCES`), search
@@ -5670,10 +5679,9 @@ kernel.
   program's too, as Linux's `open_exec` follows the link. Such a file is
   read whole, so one larger than the memory limit is `ENOMEM` even when its
   segments are small, and one that is neither an ELF program nor a script
-  is `ENOEXEC` from its first bytes. Landlock checks a removed one for `EXECUTE` from where it
-  was, as from its dentry on Linux; a memfd is in no hierarchy.
-  `AT_EXECVE_CHECK` (Linux 6.14) is
-  `EINVAL`.
+  is `ENOEXEC` from its first bytes. Landlock checks a removed one for
+  `EXECUTE` from where it was, as from its dentry on Linux; a memfd is in no
+  hierarchy. `AT_EXECVE_CHECK` (Linux 6.14) is `EINVAL`.
 
 - A program's file and writes to it exclude each other, as Linux's
   `i_writecount` does (`ETXTBSY`). Exec refuses a file that a description

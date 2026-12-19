@@ -1674,6 +1674,10 @@ paludarium は、まだ若いプロジェクトです。次のことは、今は
 - **`close_range` の、Linux 7.0 と違うところ**：CI の Linux 7.0 は、Linux master にある
   `CLOSE_RANGE_EXCEPT` と `CLOSE_RANGE_CLOEXEC_ONLY`（6939539684ce、06074fbbf092）を
   `EINVAL` にします。差分テストではなく単体テストで確かめています。
+- **failfs の作業ディレクトリの、Linux 7.0 と違うところ**：CI のランナーの Linux 7.0 は、
+  Linux master が受け付ける `fchdir(FD_FAILFS_ROOT)`（cdf930a00949）を `EBADF` にします。
+  ユニットテストで確かめ、差分テストは最新のカーネルでだけこれを比べます
+  （[最新のカーネル](../design/quality#the-latest-kernel)）。
 - **拡張属性で Linux 7.0 と違うところ**：Linux master と同じく、ソケットは `user.*` の属性を
   持ちます（dc0876b9846d、edc664da652c）。CI のランナーの Linux 7.0 では `EPERM` と
   `ENODATA` です。空の `security.capability` は `EINVAL` です（0f4a9e682f7f）。7.0 は

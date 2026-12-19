@@ -812,10 +812,11 @@ still follow 7.0 and are moving to master
   into it are not yet acknowledged or read. A received buffer holds its
   page here until its last byte is read; Linux frees one once it is read
   whole, and joins received buffers in ways not followed here, so a page
-  can start again sooner or later there. UDP's and IPv6's paged appends,
-  which take from the same page fragment on Linux, do not move it here,
-  and the 4 KiB page Linux falls back to when it has no 32 KiB one is not
-  followed. A connection the host carries is cut into pieces of 32768
+  can start again sooner or later there. A UDP datagram too long for one
+  buffer's head copies its bytes into the same page and holds it until it
+  is read, as on Linux; one read is taken as freeing it at once, where
+  Linux may free it a little after the read returns. The 4 KiB page Linux
+  falls back to when it has no 32 KiB one is not followed. A connection the host carries is cut into pieces of 32768
   bytes. A datagram longer than its
   socket ever sends (UDP, netlink, an AF_UNIX datagram or packet socket) is
   `EMSGSIZE` before a byte of it is read, as on Linux: only the checks Linux
@@ -831,6 +832,12 @@ still follow 7.0 and are moving to master
   where Linux reads up to the page. Each of these `EFAULT`s counts one
   `page-faults`, as a copy that faults does, where Linux counts none when
   it does not fault (a read whose data does not reach the page).
+- **Corking a UDP datagram, and UDP segmentation offload (in progress)**:
+  `MSG_MORE` and `UDP_CORK` do not hold a datagram back for more to be
+  added, and `UDP_SEGMENT` does not cut one into segments: each send goes
+  as a datagram of its own. On Linux, what such a send adds is copied into
+  the thread's page fragment, which a later TCP send goes on in. These are
+  to be implemented.
 - **Two answers of AF_UNIX sockets that Linux 7.0 gives otherwise**: they
   follow Linux master, so the differential tests leave them out and unit
   tests check them. `SO_PEERPIDFD` with a length under 4 is `EINVAL`

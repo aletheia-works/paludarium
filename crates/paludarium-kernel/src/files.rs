@@ -9683,8 +9683,11 @@ fn write_io_with(
         socket.landlock_send(c, None, 0)?;
         let ids = (c.process.credentials.uid, c.process.credentials.gid);
         return write_total(c, file, bytes.len(), nosignal, dontwait, |c, done| {
+            if socket.is_datagram() {
+                return socket.write_as(Some(&mut c.process.fragment), &bytes[done..], ids);
+            }
             socket.sent_through(&mut c.process.fragment, &bytes[done..], |b| {
-                socket.write_as(b, ids)
+                socket.write_as(None, b, ids)
             })
         });
     }

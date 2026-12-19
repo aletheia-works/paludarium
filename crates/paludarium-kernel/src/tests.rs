@@ -28371,6 +28371,145 @@ fn a_tcp_send_goes_on_in_the_page_its_thread_left_while_it_is_held() {
     }
 }
 
+/// A UDP datagram whose packet's head would be too long for one buffer
+/// copies its bytes into its thread's page fragment, and holds it while it
+/// waits to be read, as a TCP send does: a TCP send that faults after it
+/// goes on in the page, and counts the pieces before the fault from there.
+/// IPv4's go there from 16005 bytes, IPv6's from 15992; an IPv6 one too long
+/// for the loopback's MTU puts the first fragment's 65480 bytes there.
+#[test]
+fn a_long_udp_datagram_holds_its_thread_s_page_until_it_is_read() {
+    const EFAULT: u64 = (-14i64) as u64;
+    const MSG_DONTWAIT: u64 = 0x40;
+    const MSG_PEEK: u64 = 0x2;
+    // What comes before B's send that faults at 28672: what A's
+    // connection leaves unread first, how the datagram goes, and how
+    // long it is.
+    #[derive(Clone, Copy, Debug)]
+    enum Then {
+        Unread,
+        Read,
+        Peeked,
+        ToNone,
+        FaultsAt(u64),
+        TcpThenRead,
+    }
+    let rows = [
+        (0, 2, Then::Unread, 16004, EFAULT),
+        (0, 2, Then::Unread, 16005, 16763),
+        (0, 2, Then::Unread, 20000, 12768),
+        (0, 2, Then::Unread, 40000, 25536),
+        (0, 2, Then::Unread, 65507, EFAULT),
+        (0, 10, Then::Unread, 15991, EFAULT),
+        (0, 10, Then::Unread, 15992, 16776),
+        (0, 10, Then::Unread, 20000, 12768),
+        (0, 10, Then::Unread, 65500, 56),
+        (0, 10, Then::Unread, 65527, 56),
+        (0, 2, Then::Read, 20000, EFAULT),
+        (0, 2, Then::Peeked, 20000, 12768),
+        (0, 2, Then::ToNone, 20000, EFAULT),
+        (8192, 2, Then::ToNone, 20000, 4576),
+        (8192, 2, Then::FaultsAt(28672), 30000, EFAULT),
+        (8192, 2, Then::FaultsAt(20480), 30000, 24576),
+        (0, 2, Then::TcpThenRead, 20000, 8672),
+    ];
+    for (before, family, then, len, sent) in rows {
+        let case = format!("{before} {family} {then:?} {len}");
+        let mut f = fixture();
+        let (a, _a_peer) = transmit_stamps::connected(&mut f, 0);
+        // A second connection beside it.
+        let l = f.ret(41, &[2, 1, 0]);
+        let mut listener = [0; 16];
+        listener[0] = 2;
+        listener[4..8].copy_from_slice(&[127, 0, 0, 1]);
+        let at = DATA + 0x500;
+        f.mem.write(GuestAddr(at), &listener).unwrap();
+        assert_eq!(f.ret(49, &[l, at, 16]), 0);
+        f.mem
+            .write(GuestAddr(at + 16), &16u32.to_le_bytes())
+            .unwrap();
+        assert_eq!(f.ret(51, &[l, at, at + 16]), 0);
+        assert_eq!(f.ret(50, &[l, 1]), 0);
+        let b = f.ret(41, &[2, 1, 0]);
+        assert_eq!(f.ret(42, &[b, at, 16]), 0);
+        let b_peer = f.ret(43, &[l, 0, 0]);
+        assert!((b_peer as i64) >= 0);
+        let big = DATA + 0x100;
+        f.mem
+            .write(GuestAddr(big), &(4i32 << 20).to_le_bytes())
+            .unwrap();
+        for socket in [a, b, b_peer] {
+            assert_eq!(f.ret(54, &[socket, 1, 7, big, 4]), 0);
+            assert_eq!(f.ret(54, &[socket, 1, 8, big, 4]), 0);
+        }
+        // A receiver bound on the loopback, and a sender connected to it.
+        let name = DATA + 0x400;
+        let mut address = [0u8; 28];
+        address[0] = family as u8;
+        let length = if family == 2 {
+            address[4..8].copy_from_slice(&[127, 0, 0, 1]);
+            16
+        } else {
+            address[23] = 1;
+            28
+        };
+        f.mem.write(GuestAddr(name), &address).unwrap();
+        let rx = f.ret(41, &[family, 2, 0]);
+        assert_eq!(f.ret(54, &[rx, 1, 8, big, 4]), 0, "{case}");
+        assert_eq!(f.ret(49, &[rx, name, length]), 0, "{case}");
+        f.mem
+            .write(GuestAddr(name + 28), &(length as u32).to_le_bytes())
+            .unwrap();
+        assert_eq!(f.ret(51, &[rx, name, name + 28]), 0, "{case}");
+        let tx = f.ret(41, &[family, 2, 0]);
+        assert_eq!(f.ret(54, &[tx, 1, 7, big, 4]), 0, "{case}");
+        assert_eq!(f.ret(42, &[tx, name, length]), 0, "{case}");
+        if matches!(then, Then::ToNone) {
+            assert_eq!(f.ret(3, &[rx]), 0, "{case}");
+        }
+        let base = f.ret(9, &[0, 0x10_0000, 3, 0x22, u64::MAX, 0]);
+        let into = f.ret(9, &[0, 0x2_0000, 3, 0x22, u64::MAX, 0]);
+        if before > 0 {
+            let got = f.ret(44, &[a, base, before, MSG_DONTWAIT, 0, 0]);
+            assert_eq!(got, before, "{case}");
+        }
+        let datagram = match then {
+            Then::FaultsAt(hole) => {
+                assert_eq!(f.ret(10, &[base + hole, 0x1000, 0]), 0);
+                let got = f.ret(44, &[tx, base, len, MSG_DONTWAIT, 0, 0]);
+                assert_eq!(f.ret(10, &[base + hole, 0x1000, 3]), 0);
+                got
+            }
+            _ => f.ret(44, &[tx, base, len, MSG_DONTWAIT, 0, 0]),
+        };
+        let expected = if matches!(then, Then::FaultsAt(_)) {
+            EFAULT
+        } else {
+            len
+        };
+        assert_eq!(datagram, expected, "{case}");
+        match then {
+            Then::Read => {
+                let got = f.ret(45, &[rx, into, 0x2_0000, MSG_DONTWAIT, 0, 0]);
+                assert_eq!(got, len, "{case}");
+            }
+            Then::Peeked => {
+                let got = f.ret(45, &[rx, into, 0x2_0000, MSG_DONTWAIT | MSG_PEEK, 0, 0]);
+                assert_eq!(got, len, "{case}");
+            }
+            Then::TcpThenRead => {
+                assert_eq!(f.ret(44, &[a, base, 4096, MSG_DONTWAIT, 0, 0]), 4096);
+                let got = f.ret(45, &[rx, into, 0x2_0000, MSG_DONTWAIT, 0, 0]);
+                assert_eq!(got, len, "{case}");
+            }
+            _ => {}
+        }
+        assert_eq!(f.ret(10, &[base + 28672, 0x1000, 0]), 0);
+        let got = f.ret(44, &[b, base, 28672 + 8192, MSG_DONTWAIT, 0, 0]);
+        assert_eq!(got, sent, "{case}");
+    }
+}
+
 /// `sendfile` and `splice` into a TCP socket leave the thread's page
 /// fragment, as the socket takes their pages as they are
 /// (`MSG_SPLICE_PAGES`): after 8192 bytes by either, unread, a send that

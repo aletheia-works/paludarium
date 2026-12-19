@@ -1782,6 +1782,8 @@ mod linux {
         // Makes network namespaces, and its checks depend on CAP_SYS_ADMIN.
         udp_disconnect => ("udp-disconnect", "udp-disconnect", root),
         // Makes a network namespace with `lo` up (CAP_SYS_ADMIN, CAP_NET_ADMIN).
+        udp_send_pages => ("udp-send-pages", "udp-send-pages", root),
+        // Makes a network namespace with `lo` up (CAP_SYS_ADMIN, CAP_NET_ADMIN).
         udp_tx_timestamps => ("udp-tx-timestamps", "udp-tx-timestamps", root),
         uring_bind_listen => ("uring-bind-listen", "uring-files"),
         // Makes a network namespace with `lo` up (CAP_SYS_ADMIN, CAP_NET_ADMIN).

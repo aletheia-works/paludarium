@@ -18814,6 +18814,77 @@ static int timer_limits_case(void) {
            syscall(SYS_timer_delete, (long)real));
     return 0;
 }
+/* PR_TIMER_CREATE_RESTORE_IDS: with it on, timer_create takes the ID the
+ * caller wrote where the ID goes; a fork starts without it, and exec turns
+ * it off. The IDs given out otherwise go on after the requested one and
+ * come round to 0 past INT_MAX, skipping those in use. */
+#ifndef PR_TIMER_CREATE_RESTORE_IDS
+#define PR_TIMER_CREATE_RESTORE_IDS 77
+#endif
+static long tri_prctl(long value, long extra) {
+    long r = syscall(SYS_prctl, (long)PR_TIMER_CREATE_RESTORE_IDS, value, extra, 0L, 0L);
+    return r < 0 ? -errno : r;
+}
+/* A timer on the monotonic clock, with `want` where its ID goes. */
+static int tri_create(int want, struct sigevent *event) {
+    int id = want;
+    if (syscall(SYS_timer_create, (long)CLOCK_MONOTONIC, event, &id)) return -errno;
+    return id;
+}
+static long tri_raw(long clock, void *id) {
+    return syscall(SYS_timer_create, clock, NULL, id) ? -errno : 0;
+}
+static void tri_after_exec(void) {
+    long restore = tri_prctl(2, 0);
+    printf("after exec restore=%ld id=%d\n", restore, tri_create(-5, NULL));
+}
+static int timer_restore_ids_case(const char *self) {
+    long get = tri_prctl(2, 0);
+    long unknown = tri_prctl(3, 0);
+    long extra = tri_prctl(1, 1);
+    printf("get=%ld unknown=%ld extra=%ld\n", get, unknown, extra);
+    printf("off id=%d\n", tri_create(-5, NULL));
+    long on = tri_prctl(1, 0);
+    get = tri_prctl(2, 0);
+    printf("on=%ld get=%ld\n", on, get);
+    printf("want 7=%d\n", tri_create(7, NULL));
+    printf("want 7 again=%d\n", tri_create(7, NULL));
+    printf("want -1=%d\n", tri_create(-1, NULL));
+    /* The clock is looked at before the requested ID is read. */
+    long unreadable = tri_raw(CLOCK_MONOTONIC, (void *)8);
+    printf("unreadable=%ld bad clock=%ld\n", unreadable, tri_raw(12, (void *)8));
+    /* The IDs handed out go on after the one requested. */
+    long off = tri_prctl(0, 0);
+    printf("off=%ld after 7=%d\n", off, tri_create(-5, NULL));
+    printf("on again=%ld\n", tri_prctl(1, 0));
+    printf("want max=%d\n", tri_create(INT_MAX, NULL));
+    fflush(stdout);
+    pid_t child = fork();
+    if (child == 0) {
+        /* A fork starts with the flag off and its IDs from 0. */
+        long forked = tri_prctl(2, 0);
+        printf("fork restore=%ld id=%d\n", forked, tri_create(-5, NULL));
+        tri_prctl(1, 0);
+        fflush(stdout);
+        char *args[] = {"x", "timer-restore-ids-exec", (char *)self, NULL};
+        execv(self, args);
+        _exit(98);
+    }
+    int status = 0;
+    waitpid(child, &status, 0);
+    printf("child status=%d\n", status);
+    printf("off=%ld\n", tri_prctl(0, 0));
+    /* After INT_MAX the next ID is 0, in use, so 1. */
+    printf("after max=%d\n", tri_create(-5, NULL));
+    /* A sigevent refused uses its ID up. */
+    struct sigevent event;
+    memset(&event, 0, sizeof event);
+    event.sigev_notify = SIGEV_SIGNAL;
+    event.sigev_signo = 65;
+    printf("bad event=%d\n", tri_create(-5, &event));
+    printf("next=%d\n", tri_create(-5, NULL));
+    return 0;
+}
 /* Setting the time, and reading the NTP state. What is printed holds
  * whether or not the host's clock is synchronised, and whatever time is
  * set is the time it already is. */
@@ -57411,6 +57482,11 @@ int main(int argc, char **argv) {
     if (!strcmp(mode, "port-access")) return port_access_case();
     if (!strcmp(mode, "timer-ignored")) return timer_ignored_case();
     if (!strcmp(mode, "timer-limits")) return timer_limits_case();
+    if (!strcmp(mode, "timer-restore-ids")) return timer_restore_ids_case(self);
+    if (!strcmp(mode, "timer-restore-ids-exec")) {
+        tri_after_exec();
+        return 0;
+    }
     if (!strcmp(mode, "cpu-sleep")) return cpu_sleep_case();
     if (!strcmp(mode, "cpu-sleep-others")) return cpu_sleep_others_case();
     if (!strcmp(mode, "cpu-itimer-exec")) {

@@ -1417,15 +1417,31 @@ fn sys_timer_create(c: &mut Context<'_>, a: [u64; 6]) -> Outcome {
                 clock => clock,
             },
         };
-        let (signal, value, thread) = if a[1] == 0 {
-            (Some(14), None, None) // SIGALRM, with the timer ID as its value
+        // With PR_TIMER_CREATE_RESTORE_IDS, the ID the caller wrote where
+        // the ID goes, read once the clock is known.
+        let requested = if c
+            .group
+            .with_timers(c.process, |timers| timers.restore_ids())
+        {
+            let mut bytes = [0; 4];
+            c.mem
+                .read(GuestAddr(a[2]), &mut bytes)
+                .map_err(|_| Errno::EFAULT)?;
+            Some(i32::try_from(u32::from_le_bytes(bytes)).map_err(|_| Errno::EINVAL)?)
+        } else {
+            None
+        };
+        // The sigevent was read in whole at the start; whether it is good
+        // is known only once the timer has its ID, which a bad one uses up.
+        let event = if a[1] == 0 {
+            Ok((Some(14), None, None)) // SIGALRM, with the timer ID as its value
         } else {
             let [value, word, tid] = read_words::<3>(c.mem, a[1])?;
             let (number, notify) = (word as u32 as i32, (word >> 32) as u32);
             (shown.signal, shown.notify) = (number, notify);
             // good_sigevent: the thread must be in this thread group, then the
             // signal must be valid.
-            let thread = (notify == SIGEV_THREAD_ID)
+            (notify == SIGEV_THREAD_ID)
                 .then(|| u32::try_from(tid as u32 as i32).ok())
                 .map(|number| {
                     // `find_vpid`: as the caller's PID namespace numbers it.
@@ -1434,24 +1450,32 @@ fn sys_timer_create(c: &mut Context<'_>, a: [u64; 6]) -> Outcome {
                         .filter(|&tid| c.group.has_member(tid))
                         .ok_or(Errno::EINVAL)
                 })
-                .transpose()?;
-            match notify {
-                SIGEV_SIGNAL | SIGEV_THREAD | SIGEV_THREAD_ID if (1..=64).contains(&number) => {
-                    (Some(number), Some(value), thread)
-                }
-                SIGEV_NONE => (None, Some(value), None),
-                _ => return Err(Errno::EINVAL),
-            }
+                .transpose()
+                .and_then(|thread| match notify {
+                    SIGEV_SIGNAL | SIGEV_THREAD | SIGEV_THREAD_ID if (1..=64).contains(&number) => {
+                        Ok((Some(number), Some(value), thread))
+                    }
+                    SIGEV_NONE => Ok((None, Some(value), None)),
+                    _ => Err(Errno::EINVAL),
+                })
         };
+        let (signal, value, thread) = event.unwrap_or_default();
         let id = c.group.with_timers(c.process, |timers| {
-            timers.create(crate::timers::PosixTimer {
-                clock: clock.unwrap_or_default(),
-                signal,
-                thread: thread.map(|tid| c.processes.task_ref(tid)),
-                shown,
-                ..Default::default()
-            })
+            timers.add(
+                crate::timers::PosixTimer {
+                    clock: clock.unwrap_or_default(),
+                    signal,
+                    thread: thread.map(|tid| c.processes.task_ref(tid)),
+                    shown,
+                    ..Default::default()
+                },
+                requested,
+            )
         })?;
+        if let Err(e) = event {
+            c.group.with_timers(c.process, |timers| timers.delete(id))?;
+            return Err(e);
+        }
         c.group.with_timers(c.process, |timers| {
             if let Ok(timer) = timers.get_mut(id) {
                 timer.value = value.unwrap_or(id as u32 as u64);

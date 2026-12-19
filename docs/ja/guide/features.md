@@ -5225,7 +5225,7 @@ master の動作を確かめており、本物のカーネルとは比べてい�
   たどった先のファイルを `open` は `fd` のリンクと同じく開き直します。
 
 - `timers` は、プロセスの POSIX タイマーを新しいものから順に、Linux の `show_timer`
-  と同じ形で並べます。`ID:`（0 から順に配られます）、`signal:` に与えられたシグナル番号と値
+  と同じ形で並べます。`ID:`（`timer_create` が配ったもの）、`signal:` に与えられたシグナル番号と値
   （`sigev_value` を 16 桁の 16 進で。`sigevent` がなければ `SIGALRM` とタイマーの ID）、
   `notify:` に `signal`、`none`、`thread` のいずれかと、`/pid.` にプロセス、`SIGEV_THREAD_ID`
   なら `/tid.` にスレッド（proc マウントの PID 名前空間での番号。そのスレッドが終わると、
@@ -6335,7 +6335,16 @@ master の動作を確かめており、本物のカーネルとは比べてい�
   要求を読み、次に `TIMER_ABSTIME` 以外の `flags` を断り（`EINVAL`）、そのあとで
   ケーパビリティのない呼び出し元を断ります（`EPERM`）。`timer_create` は、断る前に
   タイマーの ID を書き出します。書き出せない場合（`EFAULT`）と同じく、その ID は
-  使われたことになります。`timer_create` は、呼び出し元のプロセスとスレッドの CPU 時計を
+  使われたことになります。タイマーの ID は、前に配ったものの続きから空いている最初のもので、
+  `INT_MAX` を過ぎると 0 に戻ります。Linux の `posix_timer_add` が `good_sigevent` の確認より
+  前に ID を配るので、断った `sigevent`（`EINVAL`）もその ID を使ったことになります。
+  `prctl(PR_TIMER_CREATE_RESTORE_IDS)` を有効にすると（チェックポイントを戻すためのもの）、
+  `timer_create` は呼び出し元が ID の書き出し先に書いておいた ID を使います。その ID は
+  時計を確かめたあとで読み、読めなければ `EFAULT`、`INT_MAX` を超えれば `EINVAL`、使われて
+  いれば `EBUSY` です。そのあとに配る ID はその続きからです。この設定はプロセスのもので
+  （`PR_TIMER_CREATE_RESTORE_IDS_GET` で読め、後ろの引数は 0 でなければなりません）、
+  `fork` した子は無効で始まり、`execve` は無効にしますが、ID を配る続きの位置は残します。
+  `timer_create` は、呼び出し元のプロセスとスレッドの CPU 時計を
   番号で指しても、ほかのプロセスの CPU 時計を番号で指しても動きます。ほかのプロセスの CPU
   時間でのタイマーは、Linux でそのプロセスのティックが満了させるのと同じく、設定されている
   間はそのプロセスのチェックポイントが満了させ、シグナルは作ったプロセスに届きます。その
@@ -7693,7 +7702,7 @@ master の動作を確かめており、本物のカーネルとは比べてい�
   `SECBIT_NO_CAP_AMBIENT_RAISE` があれば断ります）（どれもスレッドごと）、
   `PR_SET_CHILD_SUBREAPER`（`fork` では受け継がれず、`execve` では残ります）、
   `PR_SET_TIMERSLACK` と `PR_GET_TIMERSLACK`（スレッドごと。`/proc/<pid>/timerslack_ns` を
-  見てください）、
+  見てください）、`PR_TIMER_CREATE_RESTORE_IDS`（プロセスごと。`timer_create` を見てください）、
   `PR_SET_NO_NEW_PRIVS`（スレッドごと。スレッドが作るスレッドやプロセスはそれを持って始まり、
   `execve` でも残ります。それを持つスレッドの seccomp の `SECCOMP_FILTER_FLAG_TSYNC` や Landlock の
   `LANDLOCK_RESTRICT_SELF_TSYNC` は、ほかのすべてのスレッドにも与えます。

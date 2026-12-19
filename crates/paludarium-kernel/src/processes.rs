@@ -4178,6 +4178,24 @@ impl Kernel {
                 );
                 return Ok(0);
             }
+            // PR_TIMER_CREATE_RESTORE_IDS: off (0), on (1), or whether it
+            // is on (2), for the whole process; the arguments after must be
+            // 0.
+            77 => {
+                if a[2] != 0 || a[3] != 0 || a[4] != 0 {
+                    return Err(Errno::EINVAL);
+                }
+                return self
+                    .group
+                    .with_timers(&mut thread.state, |timers| match a[1] {
+                        0 | 1 => {
+                            timers.set_restore_ids(a[1] == 1);
+                            Ok(0)
+                        }
+                        2 => Ok(u64::from(timers.restore_ids())),
+                        _ => Err(Errno::EINVAL),
+                    });
+            }
             // PR_SET_TIMERSLACK, which leaves a real-time or deadline
             // thread's as it is, and PR_GET_TIMERSLACK, of the calling
             // thread.

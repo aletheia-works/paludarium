@@ -1597,6 +1597,7 @@ mod linux {
         processes_time_set => ("time-set", "process"),
         processes_timer_ignored => ("timer-ignored", "process"),
         processes_timer_limits => ("timer-limits", "process"),
+        processes_timer_restore_ids => ("timer-restore-ids", "process"),
         processes_timer_thread => ("timer-thread", "process"),
         // Makes a fanotify group and a userfaultfd for the kernel's faults.
         processes_timer_waits_default => ("timer-waits-default", "timer-waits", root),

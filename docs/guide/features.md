@@ -6198,7 +6198,7 @@ kernel.
   as a link of `fd` does.
 
 - `timers` lists the process's POSIX timers, newest first, as Linux's
-  `show_timer` writes them: `ID:` (handed out from 0), `signal:` the signal
+  `show_timer` writes them: `ID:` (as `timer_create` handed it out), `signal:` the signal
   number and the value given (`sigev_value` in 16 hex digits; without a
   `sigevent`, `SIGALRM` and the timer's ID), `notify:` `signal`, `none` or
   `thread` and `/pid.` the process or, for `SIGEV_THREAD_ID`, `/tid.` the
@@ -7526,7 +7526,17 @@ kernel.
   `TIMER_ABSTIME` (`EINVAL`), then a caller without the capability
   (`EPERM`); `timer_create` writes the timer's ID out before it refuses
   one, and the ID is used up, as it is when it cannot be written
-  (`EFAULT`). `timer_create` also runs on the CPU clocks of the caller's
+  (`EFAULT`). A timer's ID is the first free one from where the last left
+  off, coming round to 0 past `INT_MAX`, and a `sigevent` it refuses
+  (`EINVAL`) uses its ID up, as Linux's `posix_timer_add` hands it out
+  before `good_sigevent` looks. With `prctl(PR_TIMER_CREATE_RESTORE_IDS)`
+  on, for restoring a checkpoint, `timer_create` takes the ID its caller
+  wrote where the ID goes, read once the clock is known (`EFAULT` if it
+  cannot be, `EINVAL` past `INT_MAX`, `EBUSY` if a timer has it), and the
+  IDs handed out go on after it. The setting is the process's
+  (`PR_TIMER_CREATE_RESTORE_IDS_GET` reads it, and the arguments after must
+  be 0): a fork starts without it, and `execve` turns it off but keeps
+  where the IDs go on from. `timer_create` also runs on the CPU clocks of the caller's
   process and threads, and of other processes, by number; a timer on
   another process's CPU time is expired by that process's checkpoints
   while it is armed, as Linux's tick of that process expires it, and its
@@ -9173,7 +9183,8 @@ kernel.
   `SECBIT_NO_CAP_AMBIENT_RAISE` refuses it), all per thread,
   `PR_SET_CHILD_SUBREAPER` (not inherited on `fork`, kept on
   `execve`), `PR_SET_TIMERSLACK` and `PR_GET_TIMERSLACK` (per thread; see
-  `/proc/<pid>/timerslack_ns`), `PR_SET_NO_NEW_PRIVS` (per thread: a
+  `/proc/<pid>/timerslack_ns`), `PR_TIMER_CREATE_RESTORE_IDS` (per
+  process; see `timer_create`), `PR_SET_NO_NEW_PRIVS` (per thread: a
   thread or process the thread makes starts with it, `execve` keeps it, and
   a seccomp `SECCOMP_FILTER_FLAG_TSYNC` or a Landlock
   `LANDLOCK_RESTRICT_SELF_TSYNC` of a thread that has it gives it to every

@@ -460,6 +460,69 @@ fn alarm_clocks_sleep_and_time_with_cap_wake_alarm() {
     assert_eq!(f.mem.read_u64(GuestAddr(DATA + 64)).unwrap() as u32, 2);
 }
 #[test]
+fn timer_create_takes_the_requested_id_while_restoring_ids() {
+    let mut f = fixture();
+    let prctl = |f: &mut Fixture, value: u64, extra: u64| f.ret(157, &[77, value, extra, 0, 0]);
+    let create = |f: &mut Fixture, want: i32, event: u64| {
+        f.mem
+            .write_u64(GuestAddr(DATA + 64), want as u32 as u64)
+            .unwrap();
+        match f.ret(syscalls::nr::TIMER_CREATE, &[1, event, DATA + 64]) {
+            0 => i64::from(f.mem.read_u64(GuestAddr(DATA + 64)).unwrap() as u32 as i32),
+            e => e as i64,
+        }
+    };
+    let einval = errno(Errno::EINVAL) as i64;
+    // GET, and nothing else but OFF and ON; the arguments after must be 0.
+    assert_eq!(prctl(&mut f, 2, 0), 0);
+    assert_eq!(prctl(&mut f, 3, 0), errno(Errno::EINVAL));
+    assert_eq!(prctl(&mut f, 1, 1), errno(Errno::EINVAL));
+    // Off, what the caller wrote is not looked at.
+    assert_eq!(create(&mut f, -5, 0), 0);
+    assert_eq!(prctl(&mut f, 1, 0), 0);
+    assert_eq!(prctl(&mut f, 2, 0), 1);
+    assert_eq!(create(&mut f, 7, 0), 7);
+    assert_eq!(create(&mut f, 7, 0), errno(Errno(16)) as i64);
+    assert_eq!(create(&mut f, -1, 0), einval);
+    // The clock first, then the requested ID's read.
+    assert_eq!(f.ret(syscalls::nr::TIMER_CREATE, &[1, 0, 8]), errno(Errno::EFAULT));
+    assert_eq!(f.ret(syscalls::nr::TIMER_CREATE, &[12, 0, 8]), errno(Errno::EINVAL));
+    // The IDs handed out go on after the one requested.
+    assert_eq!(prctl(&mut f, 0, 0), 0);
+    assert_eq!(create(&mut f, -5, 0), 8);
+    assert_eq!(prctl(&mut f, 1, 0), 0);
+    assert_eq!(create(&mut f, i32::MAX, 0), i64::from(i32::MAX));
+    assert_eq!(prctl(&mut f, 0, 0), 0);
+    // Past INT_MAX the IDs come round to 0, which is in use.
+    assert_eq!(create(&mut f, -5, 0), 1);
+    // A refused sigevent uses its ID up: SIGEV_SIGNAL with signal 65.
+    f.mem.write_u64(GuestAddr(DATA + 128), 0).unwrap();
+    f.mem.write_u64(GuestAddr(DATA + 136), 65).unwrap();
+    assert_eq!(create(&mut f, -5, DATA + 128), einval);
+    assert_eq!(create(&mut f, -5, 0), 3);
+    // /proc/<pid>/timers lists the newest first, whatever their IDs.
+    let listed = f
+        .kernel
+        .group
+        .timers
+        .lock()
+        .unwrap()
+        .listed()
+        .iter()
+        .map(|(id, _)| *id)
+        .collect::<Vec<_>>();
+    assert_eq!(listed, [3, 1, i32::MAX, 8, 7, 0]);
+}
+#[test]
+fn exec_turns_restoring_timer_ids_off_and_keeps_the_next_id() {
+    let mut timers = crate::timers::Timers::default();
+    timers.set_restore_ids(true);
+    assert_eq!(timers.add(Default::default(), Some(4)), Ok(4));
+    timers.clear();
+    assert!(!timers.restore_ids());
+    assert_eq!(timers.create(Default::default()), Ok(5));
+}
+#[test]
 fn time_interrupt_remaining() {
     let mut f = fixture();
     timespec(&mut f, 2, 42);

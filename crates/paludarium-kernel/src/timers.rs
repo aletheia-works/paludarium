@@ -84,26 +84,71 @@ pub(crate) struct PosixTimer {
 /// The timers of one process: not inherited by `fork`, deleted by `exec`.
 #[derive(Debug, Default)]
 pub(crate) struct Timers {
-    next: i32,
+    /// Where the search for a free ID starts: Linux's
+    /// `next_posix_timer_id`, a counter that goes on past `INT_MAX`, of
+    /// which an ID is the low 31 bits.
+    next: u32,
+    /// `PR_TIMER_CREATE_RESTORE_IDS`: `timer_create` takes the ID its
+    /// caller wrote where the ID goes. A fork starts without it, and exec
+    /// turns it off.
+    restore_ids: bool,
+    /// How many timers have been made, and when each was, which
+    /// [`Self::listed`] orders them by.
+    made: u64,
+    born: BTreeMap<i32, u64>,
     table: BTreeMap<i32, PosixTimer>,
 }
 
 impl Timers {
-    /// Linux hands out IDs from 0 upward.
-    pub(crate) fn create(&mut self, timer: PosixTimer) -> Result<i32, Errno> {
-        let id = self.next;
-        self.next = self.next.checked_add(1).ok_or(Errno::EAGAIN)?;
+    /// A new timer, with the ID `requested` (`EBUSY` if a timer has it),
+    /// after which the search for a free ID goes on; or, with none
+    /// requested, the first free ID from there, which comes round to 0
+    /// past `INT_MAX` (`EAGAIN` once every ID is in use).
+    pub(crate) fn add(&mut self, timer: PosixTimer, requested: Option<i32>) -> Result<i32, Errno> {
+        let id = match requested {
+            Some(id) if self.table.contains_key(&id) => return Err(Errno(16)), // EBUSY
+            Some(id) => {
+                self.next = (id as u32).wrapping_add(1);
+                id
+            }
+            None => (0..=i32::MAX as u32)
+                .map(|_| {
+                    let id = (self.next & i32::MAX as u32) as i32;
+                    self.next = self.next.wrapping_add(1);
+                    id
+                })
+                .find(|id| !self.table.contains_key(id))
+                .ok_or(Errno::EAGAIN)?,
+        };
         self.table.insert(id, timer);
+        self.born.insert(id, self.made);
+        self.made += 1;
         Ok(id)
+    }
+    /// A new timer with the first free ID ([`Self::add`]).
+    #[cfg(test)]
+    pub(crate) fn create(&mut self, timer: PosixTimer) -> Result<i32, Errno> {
+        self.add(timer, None)
+    }
+    pub(crate) fn restore_ids(&self) -> bool {
+        self.restore_ids
+    }
+    pub(crate) fn set_restore_ids(&mut self, on: bool) {
+        self.restore_ids = on;
     }
     pub(crate) fn get_mut(&mut self, id: i32) -> Result<&mut PosixTimer, Errno> {
         self.table.get_mut(&id).ok_or(Errno::EINVAL)
     }
     pub(crate) fn delete(&mut self, id: i32) -> Result<(), Errno> {
+        self.born.remove(&id);
         self.table.remove(&id).map(|_| ()).ok_or(Errno::EINVAL)
     }
+    /// exec: every timer goes and IDs are no longer restored, but the
+    /// search for a free ID goes on where it was.
     pub(crate) fn clear(&mut self) {
         self.table.clear();
+        self.born.clear();
+        self.restore_ids = false;
     }
     /// Thread `tid` joins the process: a timer that signals an earlier
     /// thread of that ID, or is on its CPU clock, is that thread's alone
@@ -122,17 +167,16 @@ impl Timers {
             }
         }
     }
-    /// The timers `/proc/<pid>/timers` lists, by ID, newest first, as
-    /// Linux's `signal->posix_timers` list puts each new one at its head.
+    /// The timers `/proc/<pid>/timers` lists, newest first, as Linux's
+    /// `signal->posix_timers` list puts each new one at its head.
     /// One whose signal is kept aside ([`PosixTimer::aside`]) is listed too:
     /// Linux's `ignored_posix_timers` holds it by a node of its own, and it
     /// stays on `posix_timers`.
     pub(crate) fn listed(&self) -> Vec<(i32, PosixTimer)> {
-        self.table
-            .iter()
-            .rev()
-            .map(|(&id, timer)| (id, *timer))
-            .collect()
+        let mut listed: Vec<(i32, PosixTimer)> =
+            self.table.iter().map(|(&id, timer)| (id, *timer)).collect();
+        listed.sort_by_key(|(id, _)| std::cmp::Reverse(self.born.get(id)));
+        listed
     }
     pub(crate) fn get(&self, id: i32) -> Result<&PosixTimer, Errno> {
         self.table.get(&id).ok_or(Errno::EINVAL)

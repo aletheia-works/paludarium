@@ -2903,6 +2903,13 @@ pub trait PageSource: Send + Sync {
     fn identity(&self) -> (u64, u64) {
         (0, 0)
     }
+    /// Whether a shared futex on a page of the file is told apart by the
+    /// file ([`Self::identity`]) and its offset in it, as Linux keys a page
+    /// of a file's page cache by its inode: a regular file's, which every
+    /// mapping of it shows until a private one writes the page.
+    fn futex_file(&self) -> bool {
+        false
+    }
     /// What tells the open file behind this mapping from another (Linux's
     /// `vm_file`), which mappings must share to merge, or 0 if nothing does.
     fn open_file(&self) -> usize {
@@ -11278,6 +11285,16 @@ impl AddressSpace {
         self.locked()
             .shared_at(addr.0)
             .map(|shared| (shared.pages.id, addr.0.wrapping_add(shared.shift)))
+    }
+    /// The file a page at `addr` is of ([`PageSource::futex_file`]), by its
+    /// device and inode, and the offset of `addr` in it; `None` for any
+    /// other memory. Whether the page is still the file's own, not a
+    /// private copy, the caller looks at.
+    #[must_use]
+    pub fn file_key(&self, addr: GuestAddr) -> Option<((u64, u64), u64)> {
+        let data = self.locked();
+        let (source, offset) = data.file_at(addr.0)?;
+        source.futex_file().then(|| (source.identity(), offset))
     }
     /// The page cache a private mapping of a file shows at `addr`, by the
     /// id and the offset that [`Self::shared_offset`] gives for a shared

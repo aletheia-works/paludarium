@@ -1421,6 +1421,9 @@ impl paludarium_mmu::PageSource for FilePages {
     fn identity(&self) -> (u64, u64) {
         self.cache.key
     }
+    fn futex_file(&self) -> bool {
+        true
+    }
     fn open_file(&self) -> usize {
         Arc::as_ptr(&self.file).cast::<()>() as usize
     }

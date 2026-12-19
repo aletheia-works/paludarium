@@ -2296,12 +2296,6 @@ still follow 7.0 and are moving to master
   (since 7.2), which the differential tests compare on the latest kernel
   only: the test machines' 7.0 wakes only when the word has no owner. Unit
   tests cover it too.
-- **Shared futexes in a program's read-only segments**: a word in a
-  read-only private mapping of a file is the file's (`get_futex_key`), but
-  in the segments `execve` maps, of the program and its interpreter, which
-  have their own copy of the file, it is its address in the process: a wake
-  by another process, or through another mapping of the file, does not find
-  its waiters.
 - **A requeue between words of one futex hash bucket**: a moved waiter goes
   behind the waiters of its priority at the other word. Linux does that
   when the two words hash to different buckets; when they share one, it

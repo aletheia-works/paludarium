@@ -10,9 +10,12 @@ use std::{
     },
 };
 /// What a futex word is told apart by, as Linux's `futex_key`: a word in
-/// shared memory by that memory and its offset in it, so that every process
-/// mapping it finds the same queue; any other by the address space and the
-/// address, with private and shared operations apart.
+/// shared memory by that memory and its offset in it, and one in a page
+/// that is still a file's own (a shared mapping of it, a private one not
+/// written, or a segment of a program) by the file's device and inode and
+/// the offset, so that every process mapping it finds the same queue; any
+/// other by the address space and the address, with private and shared
+/// operations apart.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum Key {
     Space {
@@ -22,6 +25,10 @@ enum Key {
     },
     Memory {
         memory: u64,
+        offset: u64,
+    },
+    File {
+        file: (u64, u64),
         offset: u64,
     },
 }
@@ -191,19 +198,26 @@ fn checked_key(
     if !private {
         let (view, page) = (mem.view(), addr & !4095);
         let brought = |write| view.fault_in_pages(page, 1, write) == Some(1);
-        if !brought(true) {
-            if write || !brought(false) {
-                return Err(Errno::EFAULT);
-            }
-            // "A RO anonymous page will never change", nor does the zero
-            // page; a private file mapping's is the file's own.
-            let file = |entry: &u64| entry & paludarium_mmu::pagemap::FILE != 0;
-            if !view.pagemap(page, 1).is_some_and(|e| e.iter().all(file)) {
-                return Err(Errno::EFAULT);
-            }
-            if let Some((memory, offset)) = mem.cache_offset(GuestAddr(addr)) {
-                return Ok(Key::Memory { memory, offset });
-            }
+        let writable = brought(true);
+        if !writable && (write || !brought(false)) {
+            return Err(Errno::EFAULT);
+        }
+        // Whether the page is not anonymous: a file's own, shared memory's
+        // or the zero page, read once it is in (a write to a private
+        // mapping copies it).
+        let file = |entry: &u64| entry & paludarium_mmu::pagemap::FILE != 0;
+        let own = view.pagemap(page, 1).is_some_and(|e| e.iter().all(file));
+        // A read-only anonymous page, or the zero page, cannot be written
+        // by anyone, so no wake could ever come: Linux refuses it. A
+        // private file mapping's page is still the file's own.
+        if !writable && !own {
+            return Err(Errno::EFAULT);
+        }
+        if own && let Some((file, offset)) = mem.file_key(GuestAddr(addr)) {
+            return Ok(Key::File { file, offset });
+        }
+        if !writable && let Some((memory, offset)) = mem.cache_offset(GuestAddr(addr)) {
+            return Ok(Key::Memory { memory, offset });
         }
     }
     Ok(key(mem, addr, private))
@@ -1539,5 +1553,75 @@ pub(crate) fn exit_robust_list(futexes: &Futexes, mem: &AddressSpace, tid: u32, 
             pending_pi,
             true,
         );
+    }
+}
+#[cfg(test)]
+mod file_key_tests {
+    #![allow(clippy::unwrap_used)]
+    use super::{Key, checked_key};
+    use paludarium_mmu::{AddressSpace, MappingKind, PageSource, Prot};
+    use paludarium_types::{Errno, GuestAddr};
+    use std::sync::Arc;
+    const PAGE: u64 = 4096;
+    /// A program file, as the loader's segments and the page cache give
+    /// one: its futexes are its own.
+    struct Program;
+    impl PageSource for Program {
+        fn read_at(&self, _: u64, buf: &mut [u8]) -> Result<usize, Errno> {
+            buf.fill(0);
+            Ok(buf.len())
+        }
+        fn size(&self) -> Option<u64> {
+            Some(4 * PAGE)
+        }
+        fn identity(&self) -> (u64, u64) {
+            (5, 9)
+        }
+        fn futex_file(&self) -> bool {
+            true
+        }
+    }
+    fn mapped(at: u64, offset: u64, prot: Prot) -> AddressSpace {
+        let mut space = AddressSpace::new();
+        space
+            .map(Some(GuestAddr(at)), PAGE, prot, MappingKind::File)
+            .unwrap();
+        space
+            .back_with_file(GuestAddr(at), PAGE, Arc::new(Program), offset)
+            .unwrap();
+        space
+    }
+    /// A read-only private page of a file is the file's in any space at
+    /// any address; once written, a page is its space's own, as Linux keys
+    /// an anonymous page by the `mm`. A private operation is always the
+    /// space's.
+    #[test]
+    fn a_files_page_is_the_files_until_it_is_written() {
+        let file = Key::File {
+            file: (5, 9),
+            offset: PAGE + 8,
+        };
+        let one = mapped(0x40000, PAGE, Prot::READ);
+        let other = mapped(0x80000, PAGE, Prot::READ);
+        assert!(checked_key(&one, 0x40008, false, false, false) == Ok(file));
+        assert!(checked_key(&other, 0x80008, false, false, false) == Ok(file));
+        assert!(checked_key(&one, 0x40008, false, false, true) == Err(Errno::EFAULT));
+        assert!(matches!(
+            checked_key(&one, 0x40008, true, false, false),
+            Ok(Key::Space { private: true, .. })
+        ));
+        let fork = one.fork().unwrap();
+        assert!(checked_key(&fork, 0x40008, false, false, false) == Ok(file));
+        // Writable, the shared wait's write fault copies it.
+        let mut written = mapped(0x40000, PAGE, Prot::READ_WRITE);
+        assert!(matches!(
+            checked_key(&written, 0x40008, false, false, false),
+            Ok(Key::Space { private: false, .. })
+        ));
+        // Read-only again, a copy is an anonymous page: no shared futex.
+        written
+            .protect(GuestAddr(0x40000), PAGE, Prot::READ)
+            .unwrap();
+        assert!(checked_key(&written, 0x40008, false, false, false) == Err(Errno::EFAULT));
     }
 }

@@ -287,6 +287,13 @@ impl PageSource for SegmentFile {
     fn identity(&self) -> (u64, u64) {
         self.identity
     }
+    /// Its pages are the file's, as Linux maps a segment from the file's
+    /// page cache: a shared futex on one is the file's, as on another
+    /// mapping of it. An image read from no file (no inode) names nothing
+    /// another could share, so its futexes stay the process's.
+    fn futex_file(&self) -> bool {
+        self.identity.1 != 0
+    }
     fn size(&self) -> Option<u64> {
         Some(self.size)
     }

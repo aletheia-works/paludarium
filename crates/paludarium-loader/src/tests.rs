@@ -945,3 +945,25 @@ fn the_space_keeps_where_its_vdso_is() {
     mem.unmap(GuestAddr(to), 3 * PAGE_SIZE).unwrap();
     assert_eq!(mem.vdso(), Some(to));
 }
+/// A segment of a program read from a file is the file's for a shared
+/// futex, the same in every process that runs it; one read from no file
+/// is the process's own.
+#[test]
+fn a_segment_is_the_files_for_a_futex_only_when_read_from_one() {
+    let fs = files(&[("/prog", simple_exec())]);
+    let loaded = || {
+        let mut mem = AddressSpace::new();
+        load_with(&fs, b"/prog", &start(&[], &[]), &mut mem, &mut |name| {
+            Ok((name.to_vec().into(), None))
+        })
+        .unwrap();
+        mem
+    };
+    let (one, other) = (loaded(), loaded());
+    let key = one.file_key(GuestAddr(0x401008));
+    assert!(key.is_some_and(|((_, inode), _)| inode != 0));
+    assert_eq!(other.file_key(GuestAddr(0x401008)), key);
+    let mut bare = AddressSpace::new();
+    load_bytes(&simple_exec(), &start(&[b"prog".to_vec()], &[]), &mut bare).unwrap();
+    assert_eq!(bare.file_key(GuestAddr(0x401008)), None);
+}

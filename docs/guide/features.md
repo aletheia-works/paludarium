@@ -603,9 +603,14 @@ kernel.
   process's address space and the address, so a private wake never reaches
   another process. Process-shared mutexes and semaphores (Python's
   `multiprocessing`) work this way, as does the wake of a robust futex whose
-  owner ends. A shared operation on a read-only anonymous page is `EFAULT`,
-  and on a read-only private mapping's page of a file it names the file, as
-  a shared mapping's does. A wake wakes one waiter even when asked for 0 or fewer, as
+  owner ends. A shared operation on a read-only anonymous page is `EFAULT`.
+  On a page that is still a file's own (of a shared mapping, a read-only
+  private mapping, or a program's segment that execve mapped) it names the
+  file by its device and inode and the offset in it, as Linux names a page
+  of the file's page cache by its inode: a wake through any mapping of the
+  file reaches a waiter on any other, the same program's segments in other
+  processes too. A writable private page is copied by the operation's
+  write fault first, and then names the address space. A wake wakes one waiter even when asked for 0 or fewer, as
   Linux counts before it compares, and a private one does not look at the
   word's page. A timeout too long for Linux's nanoseconds waits until
   `KTIME_MAX`. A requeue wakes `val` waiters and moves up to `val2` more (the

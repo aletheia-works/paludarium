@@ -5174,10 +5174,10 @@ impl AddressSpaceData {
     /// ([`Mapping::anon_vma`]), no guards (`VM_MAYBE_GUARD`) and no
     /// registration for protection the child keeps (`VM_UFFD_WP`,
     /// `VM_UFFD_RWP`), which a fault fills again. Such an entry is one of
-    /// shared memory, a page of the file's page cache, or one with no contents of private
-    /// anonymous memory. An entry with contents of its own (an ELF
-    /// segment's, which the loader wrote) stays, as nothing would give them
-    /// back.
+    /// shared memory, a page of a page cache (a file mapping's or an ELF
+    /// segment's, [`Self::back_with_cache`]), which the child's fault maps
+    /// again from the cache, or one with no contents of private anonymous
+    /// memory. An entry with contents of its own stays.
     fn drop_refaultable_pages(&mut self) {
         let mut regions = Vec::new();
         let mut at = self.mappings.keys().next().copied();

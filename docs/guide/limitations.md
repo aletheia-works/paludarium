@@ -211,9 +211,11 @@ still follow 7.0 and are moving to master
   process (`EACCES`), as a lookup of a name there does here too.
 - **`/proc/<pid>/pagemap`, in part**: its entries come from the
   emulator's page entries, as `smaps`'s counts do. A page of a loaded
-  program's segment, which has no page cache, is mapped exclusively
-  (bit 56) by each process that runs the program until a `fork` shares it,
-  where Linux's page cache page is shared by them. The frame number is 0 for every reader, also one
+  program's segment is one of its `execve`'s own page cache, which its
+  forks share, not the file's: processes of separate `execve`s of the
+  program each map it exclusively (bit 56), where Linux's page cache page
+  is shared by them. Using the file's page cache there is being
+  implemented. The frame number is 0 for every reader, also one
   with `CAP_SYS_ADMIN`, to whom Linux shows the physical frame; and
   user space ends at 2^47 bytes, as with 4-level page tables.
 - **`PAGEMAP_SCAN`, in part**:
@@ -1724,11 +1726,6 @@ still follow 7.0 and are moving to master
     before any range (`EINVAL`), as Linux master does; the CI's kernel
     checks it with each range, so with no ranges, or only empty ones, it
     gives 0 there.
-  - In a child of `fork`, `move_pages` shows a page of a program's own
-    ELF segment that the loader wrote and nothing wrote since as there,
-    where Linux copies no page table of a VMA without an `anon_vma`
-    (`-ENOENT` until the child touches the page): the loader's copy is
-    the only one the page has here.
   - A program's ELF segments are backed by the bytes the loader read at
     `execve`. The program's own file cannot be written while it runs
     (`ETXTBSY`), but Linux gives its interpreter's back for writing once it
@@ -2301,9 +2298,10 @@ still follow 7.0 and are moving to master
 - **Shared futexes in a program's read-only segments**: a word in a
   read-only private mapping of a file is the file's (`get_futex_key`), but
   in the segments `execve` maps, of the program and its interpreter, which
-  have their own copy of the file, it is its address in the process: a wake
-  by another process, or through another mapping of the file, does not find
-  its waiters.
+  have a page cache of their own to that `execve` (its forks share it), it
+  is that cache's: a wake by a process of another `execve`, or through
+  another mapping of the file, does not find its waiters. Using the file's
+  page cache there is being implemented.
 - **A requeue between words of one futex hash bucket**: a moved waiter goes
   behind the waiters of its priority at the other word. Linux does that
   when the two words hash to different buckets; when they share one, it

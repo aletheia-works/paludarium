@@ -5548,7 +5548,9 @@ kernel.
   the page tables of a VMA only when Linux's `vma_needs_copy` copies them:
   one with an `anon_vma` (private memory something wrote) or that had guard
   regions. The pages of any other VMA it faults in again, so they are
-  `-ENOENT` until it touches them.
+  `-ENOENT` until it touches them: an ELF segment's or a private file
+  mapping's that nothing wrote it then maps from the page cache the
+  parent's page is in, without reading the file again.
 
 - `uname` reports Linux on x86_64 with the host name `paludarium` and the
   domain name `(none)` of the thread's UTS namespace, until `sethostname` or

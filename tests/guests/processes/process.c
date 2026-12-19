@@ -36607,6 +36607,10 @@ static void pn_statuses(const char *name, long r, const int *status, int n) {
     for (int i = 0; i < n; i++) printf(" %d", status[i]);
     printf("\n");
 }
+/* Three pages of the program's read-only data, from its file: the middle
+   one is all in it. */
+static const char page_nodes_rodata[3 * 4096] = {1};
+
 static int page_nodes_worker(void) {
     long page = 4096;
     if (geteuid() == 0 &&
@@ -36703,6 +36707,9 @@ static int page_nodes_worker(void) {
     long r = pn(syscall(279, 0L, 17L, tail, NULL, many, 0L));
     printf("stat-chunks=%ld first=%d sixteenth=%d seventeenth=%d\n", r, many[0], many[15], many[16]);
 
+    /* A page of the program's own read-only data, read before the fork. */
+    const char *rodata = (const char *)(((unsigned long)page_nodes_rodata + 4096) & ~4095UL);
+    printf("parent-rodata=%d\n", *(const volatile char *)rodata);
     /* A child, which shares the pages until it writes, and a zombie. */
     int gate[2];
     if (pipe(gate)) return 94;
@@ -36721,6 +36728,12 @@ static int page_nodes_worker(void) {
     /* Only pages of a VMA that was written: Linux copies no page table of
      * another (a shared one, say) to a child. */
     pn_statuses("child-stat", pn(syscall(279, (long)kid, 5L, pages, NULL, status, 0L)), status, 5);
+    /* A page of the program's own segment the parent read and nothing
+     * wrote: no anon_vma, so the child has no entry for it. */
+    void *rodata_page[1] = {(void *)rodata};
+    int rodata_status = 0x55;
+    long rodata_r = pn(syscall(279, (long)kid, 1L, rodata_page, NULL, &rodata_status, 0L));
+    printf("child-rodata=%ld status=%d\n", rodata_r, rodata_status);
     printf("child-migrate=%ld\n", pn(syscall(256, (long)kid, 65L, one, one)));
     printf("zombie-stat=%ld\n", pn(syscall(279, (long)zombie, 1L, pages, NULL, status, 0L)));
     printf("zombie-migrate=%ld\n", pn(syscall(256, (long)zombie, 65L, one, one)));

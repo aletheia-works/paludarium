@@ -94,12 +94,14 @@ static void spliced(int fd, enum before how, long first) {
     close(pipe_ends[1]);
 }
 
-
 /* Keeps this task on the CPU it is on. */
 static void one_cpu(void) {
+    int cpu = sched_getcpu();
+    need(cpu >= 0, "sched_getcpu");
+    if (cpu < 0) return;
     cpu_set_t one;
     CPU_ZERO(&one);
-    CPU_SET(sched_getcpu(), &one);
+    CPU_SET(cpu, &one);
     need(!sched_setaffinity(0, sizeof one, &one), "sched_setaffinity");
 }
 

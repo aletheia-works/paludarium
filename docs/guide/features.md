@@ -7064,7 +7064,8 @@ kernel.
   - `sockstat` (`sockstat_seq_show`) and `sockstat6` (`sockstat6_seq_show`),
     as Linux master prints them: the namespace's sockets of every family, each
     counted in the namespace it was made in (`sock_inuse_get`), a closed
-    AF_UNIX one while a socket still holds it as its peer; its TCP and
+    AF_UNIX one while a socket still holds it as its peer or what it sent
+    waits unread; its TCP and
     UDP sockets in their tables (`sock_prot_inuse_get`), a TCP one while it
     listens or connects until it closes or is held in `TIME_WAIT`, a UDP one
     while it has a port; and its connections held in `TIME_WAIT` (`tw`), of
@@ -7077,7 +7078,8 @@ kernel.
     and UDP those in their tables, as `sockstat` counts them; of AF_UNIX
     every one, and a closed one while a socket still holds it as its peer
     (the end of a connection or pair whose other end is open, a datagram
-    socket one is connected to), a stream one under UNIX-STREAM and the
+    socket one is connected to) or what it sent waits unread (`sk_free`
+    waits for `sk_wmem_alloc`), a stream one under UNIX-STREAM and the
     others under UNIX; of netlink every one a
     process made; of MCTP none, as Linux does not count them. What it
     leaves out is in the [limitations](./limitations).

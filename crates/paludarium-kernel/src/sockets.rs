@@ -4721,6 +4721,16 @@ pub(crate) struct SocketPairEnd {
     /// its send buffer ([`Charge`]), as Linux's `sk_wmem_alloc`.
     sent: Arc<AtomicUsize>,
 }
+/// Whether what a closed end sent still waits unread somewhere
+/// ([`SocketPairEnd::sent_watch`]).
+pub(crate) struct SentWatch(Weak<AtomicUsize>);
+impl SentWatch {
+    pub(crate) fn waiting(&self) -> bool {
+        self.0
+            .upgrade()
+            .is_some_and(|sent| sent.load(Ordering::SeqCst) > 0)
+    }
+}
 /// Whether the other end of a closed end's connection is still open
 /// ([`SocketPairEnd::peer_watch`]).
 pub(crate) struct PeerWatch(Weak<Pair>, usize);
@@ -4735,6 +4745,10 @@ impl SocketPairEnd {
     /// What tells, once this end is closed, whether its peer still is open.
     pub(crate) fn peer_watch(&self) -> PeerWatch {
         PeerWatch(Arc::downgrade(&self.pair), self.side)
+    }
+    /// What tells, once this end is closed, whether what it sent waits.
+    pub(crate) fn sent_watch(&self) -> SentWatch {
+        SentWatch(Arc::downgrade(&self.sent))
     }
     /// `SO_SNDBUF` on this end, as Linux keeps it, doubled.
     fn send_buffer(&self) -> usize {

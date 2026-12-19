@@ -60,9 +60,9 @@ pub(crate) struct Names {
     /// Every socket made in the namespace, as Linux's `net->unx.table`
     /// holds them, which `sock_diag` lists.
     all: Mutex<Vec<Weak<UnixSocket>>>,
-    /// Sockets closed while another still holds them ([`Held`]), with
-    /// whether each was a stream.
-    held: Mutex<Vec<(bool, Held)>>,
+    /// Sockets closed while another still holds them, or while what they
+    /// sent waits ([`Kept`]).
+    held: Mutex<Vec<Kept>>,
     /// How long `held` was after it was last pruned.
     held_left: AtomicUsize,
 }
@@ -77,6 +77,15 @@ enum Held {
     Connection(crate::sockets::PeerWatch),
     /// A datagram socket's: while a socket is connected to it.
     Target(Weak<UnixSocket>),
+}
+/// A closed socket still counted in use: while a socket holds it
+/// ([`Held`]), or while a message it sent waits unread, as each holds a
+/// share of its `sk_wmem_alloc` and Linux frees the socket (`sk_free`)
+/// only once that is back to nothing.
+struct Kept {
+    stream: bool,
+    by: Option<Held>,
+    sent: crate::sockets::SentWatch,
 }
 type Bound = BTreeMap<(u32, Vec<u8>), Weak<UnixSocket>>;
 /// How long [`Names`]' `held` may grow before making a socket prunes it.
@@ -118,15 +127,18 @@ impl Names {
         // they go, and a closing socket takes `held`.
         let open = self.sockets();
         let mut held = self.held.lock().unwrap_or_else(PoisonError::into_inner);
-        held.retain(|(_, held)| match held {
-            Held::Connection(peer) => peer.open(),
-            Held::Target(target) => open.iter().any(|socket| {
-                let s = socket.lock();
-                s.to.as_ref()
-                    .is_some_and(|(to, _)| Weak::ptr_eq(to, target))
-            }),
+        held.retain(|kept| {
+            kept.sent.waiting()
+                || kept.by.as_ref().is_some_and(|by| match by {
+                    Held::Connection(peer) => peer.open(),
+                    Held::Target(target) => open.iter().any(|socket| {
+                        let s = socket.lock();
+                        s.to.as_ref()
+                            .is_some_and(|(to, _)| Weak::ptr_eq(to, target))
+                    }),
+                })
         });
-        let streams = held.iter().filter(|(stream, _)| *stream).count();
+        let streams = held.iter().filter(|kept| kept.stream).count();
         self.held_left.store(held.len(), Ordering::Relaxed);
         (streams, held.len())
     }
@@ -1082,19 +1094,24 @@ impl Drop for UnixSocket {
     /// (`unix_release_sock`).
     fn drop(&mut self) {
         let s = std::mem::take(&mut *self.lock());
-        let held = if self.datagram() {
+        let by = if self.datagram() {
             Some(Held::Target(Weak::clone(&self.this)))
         } else {
             let connected = s.peer.is_some() && s.listen.is_none();
             connected.then(|| Held::Connection(self.end.peer_watch()))
         };
-        if let Some(held) = held {
+        let sent = self.end.sent_watch();
+        if by.is_some() || sent.waiting() {
             let mut all = self
                 .names
                 .held
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner);
-            all.push((self.end.kind() == SOCK_STREAM, held));
+            all.push(Kept {
+                stream: self.end.kind() == SOCK_STREAM,
+                by,
+                sent,
+            });
             #[cfg(test)]
             HELD_MOST.with(|most| most.set(most.get().max(all.len())));
         }

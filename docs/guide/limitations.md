@@ -301,11 +301,7 @@ still follow 7.0 and are moving to master
   differential tests do not compare sizes, which depend on the build.
   TCP's and UDP's `memory` is 0, as no socket here takes memory of its
   protocol's, and TCP is never under memory pressure; every `module` is `kernel`, as on
-  those runners, where MCTP is built in. On
-  Linux, a closed AF_UNIX socket whose sent datagrams wait unread stays in
-  use, in `sockstat`'s `used` and in `protocols`, until they are read; here
-  it goes when it is closed, unless a socket still holds it as its peer.
-  Counting it until they are read is being implemented. Of `snmp` and `snmp6`, only TCP's, UDP's and ICMP's counters
+  those runners, where MCTP is built in. Of `snmp` and `snmp6`, only TCP's, UDP's and ICMP's counters
   and IP's `OutNoRoutes` count, and the rest are 0: IP's packets; ICMP's
   `OutErrors` and `InCsumErrors`, as no message here fails to go or is
   corrupted; TCP's `InCsumErrors`, as no segment is corrupted; and UDP's

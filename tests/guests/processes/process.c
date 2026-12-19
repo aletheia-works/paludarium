@@ -57203,6 +57203,23 @@ int main(int argc, char **argv) {
             sockstat_show("half", 1, &tcp_inuse, &tw);
             close(pair[1]);
             sockstat_show("both", 1, &tcp_inuse, &tw);
+            /* A datagram socket that sends to one not connected to it, and
+               closes: Linux frees it once what it sent is read
+               (sk_wmem_alloc), so it counts until then. */
+            struct sockaddr_un kept = {.sun_family = AF_UNIX};
+            memcpy(kept.sun_path, "\0sockstat-kept", 14);
+            socklen_t kept_len = offsetof(struct sockaddr_un, sun_path) + 14;
+            int receiver = socket(AF_UNIX, SOCK_DGRAM, 0);
+            int sender = socket(AF_UNIX, SOCK_DGRAM, 0);
+            int sent = bind(receiver, (void *)&kept, kept_len) == 0 &&
+                       sendto(sender, "x", 1, 0, (void *)&kept, kept_len) == 1;
+            close(sender);
+            printf("sent=%d\n", sent);
+            sockstat_show("unread", 1, &tcp_inuse, &tw);
+            printf("read=%zd\n", recv(receiver, &byte, 1, MSG_DONTWAIT));
+            sockstat_show("read", 1, &tcp_inuse, &tw);
+            close(receiver);
+            sockstat_show("receiver", 1, &tcp_inuse, &tw);
             fflush(stdout);
             _exit(0);
         }

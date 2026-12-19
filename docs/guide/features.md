@@ -8695,9 +8695,13 @@ kernel.
     `OutSegs`), as Linux counts it before it looks up the route, and not as
     one sent again. The probes are counted (`tcpi_probes`, and the
     probe timer's count in socket diagnostics and `/proc/net/tcp`), each
-    one doubles the wait up to 120 s, and the connection ends with
-    `ETIMEDOUT` once `TCP_USER_TIMEOUT` has passed since the first probe,
-    or after 15 probes (`tcp_retries2`).
+    one doubles the wait up to 120 s, and the connection ends once
+    `TCP_USER_TIMEOUT` has passed since the first probe, or after 15
+    probes (`tcp_retries2`): over IPv4 with `ETIMEDOUT`, as its failed
+    send leaves no error, and over IPv6 with the error of the lookup that
+    failed, which its failed send leaves (`inet6_csk_xmit`). `SO_ERROR`
+    reports such a soft error, as one a retransmission leaves, where no
+    error is pending, and clears it (`sk_err_soft`).
   - A peer's window that is full is probed the same way: the probe timer
     (4) sends a segment of no data, numbered the byte before the first one
     not acknowledged (`tcp_xmit_probe_skb`), which counts as a segment but

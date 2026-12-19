@@ -23,6 +23,11 @@
      Each try counts in Ip's OutNoRoutes too (ip_queue_xmit), where the
      retransmissions of the second case count nothing
      (inet_sk_rebuild_header).
+   - The same over IPv6 (fd00:78::1/64 in A, fd00:78::2/64 in B, with no
+     DAD): A's address, and its route, goes before a write, and the
+     failed send leaves its error, ENETUNREACH, as the soft error
+     (inet6_csk_xmit), which the connection ends with; each try counts in
+     Ip6OutNoRoutes.
    Before all that, while A has no route to B, a connect or a send of TCP
    or UDP is ENETUNREACH and counts in OutNoRoutes (ip_route_connect,
    udp_sendmsg); an IPv6 socket's to an IPv4-mapped address counts there
@@ -67,6 +72,7 @@
 #define VETH_INFO_PEER 1
 #define IFA_ADDRESS 1
 #define IFA_LOCAL 2
+#define IFA_F_NODAD 2
 #define A_INDEX 1000
 #define B_INDEX 1001
 
@@ -175,6 +181,18 @@ static void address_of(int fd, unsigned short type, int index, const char *ip, i
     put(&b, IFA_ADDRESS, &in, 4);
     request(fd, type, type == RTM_NEWADDR ? NLM_F_CREATE | NLM_F_EXCL : 0, &b, label);
 }
+/* Adds, or removes with RTM_DELADDR, the IPv6 address `ip`/64, with no
+   DAD, on the device of `index`. */
+static void address6(int fd, unsigned short type, int index, const char *ip, const char *label) {
+    struct body b = {0};
+    struct ifaddrmsg_ a = {.family = AF_INET6, .prefix = 64, .flags = IFA_F_NODAD, .index = index};
+    struct in6_addr in;
+    inet_pton(AF_INET6, ip, &in);
+    raw(&b, &a, sizeof a);
+    put(&b, IFA_LOCAL, &in, 16);
+    put(&b, IFA_ADDRESS, &in, 16);
+    request(fd, type, type == RTM_NEWADDR ? NLM_F_CREATE | NLM_F_EXCL : 0, &b, label);
+}
 static void address(int fd, int index, const char *ip, const char *label) {
     address_of(fd, RTM_NEWADDR, index, ip, 24, label);
 }
@@ -226,7 +244,7 @@ static void child(int in, int out) {
     side = "B";
     if (unshare(CLONE_NEWNET) < 0) printf("B: unshare=%d\n", -errno);
     int ctl = route_socket(0), links = route_socket(1);
-    int listener = -1, conn = -1;
+    int listener = -1, listener6 = -1, conn = -1;
     fflush(stdout);
     if (write(out, "r", 1) != 1) _exit(2);
     for (char command; read(in, &command, 1) == 1;) {
@@ -239,8 +257,16 @@ static void child(int in, int out) {
             struct sockaddr_in any = at("0.0.0.0", 5000);
             printf("B: bind=%ld\n", result(bind(listener, (void *)&any, sizeof any)));
             printf("B: listen=%ld\n", result(listen(listener, 4)));
-        } else if (command == 'a') {
-            conn = (int)result(accept(listener, NULL, NULL));
+        } else if (command == '6') {
+            address6(ctl, RTM_NEWADDR, B_INDEX, "fd00:78::2", "add fd00:78::2/64");
+            listener6 = socket(AF_INET6, SOCK_STREAM, 0);
+            int only = 1;
+            setsockopt(listener6, IPPROTO_IPV6, IPV6_V6ONLY, &only, sizeof only);
+            struct sockaddr_in6 any6 = {.sin6_family = AF_INET6, .sin6_port = htons(5001)};
+            printf("B: bind6=%ld\n", result(bind(listener6, (void *)&any6, sizeof any6)));
+            printf("B: listen6=%ld\n", result(listen(listener6, 4)));
+        } else if (command == 'a' || command == 'A') {
+            conn = (int)result(accept(command == 'a' ? listener : listener6, NULL, NULL));
             printf("B: accept=%d\n", conn >= 0 ? 0 : conn);
         } else if (command == 'P') {
             address_of(ctl, RTM_DELADDR, B_INDEX, "10.78.0.2", 24, "remove 10.78.0.2");
@@ -468,6 +494,29 @@ int main(int argc, char **argv) {
     printf("A: no route at first: OutNoRoutes as tries=%d\n", (unsigned long long)counted == later[0] - was[0]);
     close(c);
     address(ctl, A_INDEX, "10.78.0.1", "add 10.78.0.1/24 again");
+
+    /* Over IPv6, A's route is gone before the write: the failed send
+       leaves its error as the soft error, which the connection ends
+       with. */
+    address6(ctl, RTM_NEWADDR, A_INDEX, "fd00:78::1", "add fd00:78::1/64");
+    b_does("6");
+    c = socket(AF_INET6, SOCK_STREAM, 0);
+    unsigned timeout = 2200;
+    printf("A: v6 no route at first: user timeout=%ld\n",
+           result(setsockopt(c, IPPROTO_TCP, TCP_USER_TIMEOUT, &timeout, sizeof timeout)));
+    struct sockaddr_in6 to6 = {.sin6_family = AF_INET6, .sin6_port = htons(5001)};
+    inet_pton(AF_INET6, "fd00:78::2", &to6.sin6_addr);
+    printf("A: v6 no route at first: connect=%ld\n", result(connect(c, (void *)&to6, sizeof to6)));
+    b_does("A");
+    address6(ctl, RTM_DELADDR, A_INDEX, "fd00:78::1", "remove fd00:78::1");
+    counted = no_routes(1);
+    printf("A: v6 no route at first: write=%ld\n", result(write(c, "none", 4)));
+    error_now(c, "v6 no route at first");
+    printf("A: v6 no route at first: Ip6OutNoRoutes+%ld\n", no_routes(1) - counted);
+    ends(c, "v6 no route at first");
+    counted = no_routes(1) - counted;
+    printf("A: v6 no route at first: Ip6OutNoRoutes tried again=%d\n", counted > 1);
+    close(c);
 
     fflush(stdout);
     if (write(to_b[1], "x", 1) != 1) printf("A: B gone\n");

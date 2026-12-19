@@ -681,6 +681,10 @@ impl Link {
     pub(crate) fn set_quick(&self, side: usize, value: i32) {
         self.with_flows(|flows, now| flows.set_quick(side, value, now));
     }
+    /// Takes `side`'s soft error ([`Flows::take_soft`]).
+    pub(crate) fn take_soft_error(&self, side: usize) -> Option<Errno> {
+        self.with_flows(|flows, _| flows.take_soft(side)).map(Errno)
+    }
     /// The segments `side` has sent and received.
     pub(crate) fn segments(&self, side: usize) -> Counts {
         self.with_flows(|flows, now| flows.counts(side, now))

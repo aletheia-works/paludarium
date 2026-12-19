@@ -514,6 +514,41 @@ fn a_retransmission_with_no_route_counts_over_ipv6() {
     }
 }
 
+/// A segment that finds no route as it is first sent leaves the lookup's
+/// error as the soft error over IPv6 (`inet6_csk_xmit`), which the
+/// connection ends with at its timeout; over IPv4 it leaves none
+/// (`ip_queue_xmit`), and the connection times out with `ETIMEDOUT`.
+#[test]
+fn a_send_with_no_route_leaves_its_error_over_ipv6() {
+    for (v6, path, soft) in [
+        (false, UNROUTED, None),
+        (false, REJECTED, None),
+        (true, UNROUTED, Some(101)),
+        (true, REJECTED, Some(113)),
+    ] {
+        let mut f = over(v6);
+        f.set_user_timeout(0, 2200, 0);
+        f.set_paths([path, Path::Open], 0);
+        write(&mut f, 0, 100, PLAIN, 0);
+        f.advance(3000 * MS);
+        assert_eq!(f.verdict(0), Some(Verdict::TimedOut(soft)), "{v6} {path:?}");
+    }
+}
+
+/// `SO_ERROR` takes the soft error a failed send left, once; the probes
+/// that try again leave it again, which the connection ends with.
+#[test]
+fn a_soft_error_is_taken_once() {
+    let mut f = over(true);
+    f.set_user_timeout(0, 2200, 0);
+    f.set_paths([UNROUTED, Path::Open], 0);
+    write(&mut f, 0, 100, PLAIN, 0);
+    assert_eq!(f.take_soft(0), Some(101));
+    assert_eq!(f.take_soft(0), None);
+    f.advance(3000 * MS);
+    assert_eq!(f.verdict(0), Some(Verdict::TimedOut(Some(101))));
+}
+
 #[test]
 fn a_delayed_acknowledgement_s_time_grows_to_200_ms() {
     let mut f = flows();

@@ -3828,6 +3828,15 @@ impl InetSocket {
         s.note();
         s.error.take()
     }
+    /// Takes the error `SO_ERROR` reports: the pending one, else a TCP
+    /// connection's soft error, which it clears (`sk_err_soft`).
+    fn take_reported_error(&self) -> Option<Errno> {
+        if let Some(error) = self.take_error() {
+            return Some(error);
+        }
+        let joined = Self::joined(&self.lock());
+        joined.and_then(|(link, side)| link.take_soft_error(side))
+    }
     /// Makes `error` the pending error without reporting it, as
     /// `do_recvmmsg` writes `sk_err`.
     pub(crate) fn store_error(&self, error: Errno) {
@@ -10385,7 +10394,8 @@ fn size_buffers(stream: &Stream, options: &Options) {
 }
 /// `getsockopt` of an inet socket: the options [`set_option`] keeps (the
 /// device as `SO_BINDTODEVICE`'s name and `SO_BINDTOIFINDEX`'s index), and
-/// `SO_TYPE`, `SO_ERROR` (which takes the pending error), `SO_ACCEPTCONN`,
+/// `SO_TYPE`, `SO_ERROR` (which takes the pending error, else a TCP
+/// connection's soft error), `SO_ACCEPTCONN`,
 /// `SO_PROTOCOL`, `SO_DOMAIN`, `SO_GET_FILTER` (the classic filter, as
 /// [`crate::sockets::get_filter`] gives it) and `SO_BPF_EXTENSIONS`. A
 /// level the socket does not have is
@@ -10482,7 +10492,7 @@ fn get_option(c: &mut Context<'_>, socket: &InetSocket, a: [u64; 6]) -> Result<u
                         2
                     }
                 }
-                (1, 4) => socket.take_error().map_or(0, |e| e.0),
+                (1, 4) => socket.take_reported_error().map_or(0, |e| e.0),
                 (1, 6) => i32::from(options.broadcast),
                 (1, 7) => options.send_buffer,
                 (1, 8) => options.receive_buffer,

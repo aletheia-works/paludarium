@@ -9657,7 +9657,7 @@ IPv4 address or an IPv6 one (`[::1]`), each with a port or for every port
   - **Readiness**: `poll`, `select` and `epoll` see what Linux's `tcp_poll`
     reports: hung up and writable before connecting, nothing while
     connecting, `POLLIN` with data or at the end of input (with
-    `POLLRDHUP`), `POLLOUT` while the send buffer has room, `POLLHUP` once
+    `POLLRDHUP`), `POLLOUT` once the send buffer's room is at least half of what waits in it, `POLLHUP` once
     both directions are shut, and `POLLERR` while an error waits.
   - **`shutdown`**, `getsockname` (the host's address and port once
     connected), `getpeername`, `bind`, `FIONREAD`/`SIOCINQ` and

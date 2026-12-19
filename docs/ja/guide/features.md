@@ -8106,8 +8106,8 @@ master の動作を確かめており、本物のカーネルとは比べてい�
     送ります。接続したことのないソケットの受信は `ENOTCONN` です。
   - **準備状態**：`poll`、`select`、`epoll` は Linux の `tcp_poll` と同じものを
     見ます。接続する前は切断と書き込み可能、接続している間は何もなし、データか入力の
-    終わりがあれば `POLLIN`（終わりなら `POLLRDHUP` も）、送信のバッファに空きが
-    あれば `POLLOUT`、両方向を閉じたら `POLLHUP`、誤りが残っていれば `POLLERR`
+    終わりがあれば `POLLIN`（終わりなら `POLLRDHUP` も）、送信のバッファの空きが
+    待っている分の半分以上あれば `POLLOUT`、両方向を閉じたら `POLLHUP`、誤りが残っていれば `POLLERR`
     です。
   - **`shutdown`**、`getsockname`（接続したあとはホストのアドレスとポート）、
     `getpeername`、`bind`、`FIONREAD`／`SIOCINQ`、`SIOCOUTQ`。

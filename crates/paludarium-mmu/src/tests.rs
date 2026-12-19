@@ -3437,3 +3437,50 @@ fn mremap_dontunmap_keeps_the_place_it_left_apart_from_the_moved_vma() {
     m.protect(at, 2 * PAGE_SIZE, Prot::READ).unwrap();
     assert_eq!(m.map_count(), 1);
 }
+
+/// A file of its one byte throughout, which counts its reads.
+struct Filled(u8, std::sync::atomic::AtomicUsize);
+
+impl PageSource for Filled {
+    fn read_at(&self, _: u64, buf: &mut [u8]) -> Result<usize, Errno> {
+        self.1.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        buf.fill(self.0);
+        Ok(buf.len())
+    }
+}
+
+#[test]
+fn a_forked_child_maps_the_segment_pages_nothing_wrote_from_their_cache() {
+    let m = AddressSpace::new();
+    let at = m
+        .map_shared(None, 2 * PAGE_SIZE, Prot::READ, MappingKind::ElfSegment)
+        .unwrap();
+    let file = Arc::new(Filled(0x5a, std::sync::atomic::AtomicUsize::new(0)));
+    let source: Arc<dyn PageSource> = file.clone();
+    // As the loader backs a segment: with a page cache of its own.
+    m.back_with_cache(
+        at,
+        2 * PAGE_SIZE,
+        &SharedPages::new().with_source(source),
+        0,
+    )
+    .unwrap();
+    let reads = || file.1.load(std::sync::atomic::Ordering::SeqCst);
+    let present =
+        |space: &AddressSpace| space.view().pagemap(at.0, 1).unwrap()[0] & pagemap::PRESENT;
+    let mut byte = [0];
+    m.read(at, &mut byte).unwrap();
+    assert_eq!(present(&m), pagemap::PRESENT);
+    let read = reads();
+    assert!(read > 0);
+    // Linux copies no page table of a VMA without an `anon_vma`: the child
+    // has no entry, and its first access maps the cache's page, which the
+    // file is not read for again.
+    let child = m.fork().unwrap();
+    assert_eq!(present(&child), 0);
+    assert_eq!(present(&m), pagemap::PRESENT);
+    child.read(at, &mut byte).unwrap();
+    assert_eq!(byte, [0x5a]);
+    assert_eq!(present(&child), pagemap::PRESENT);
+    assert_eq!(reads(), read);
+}

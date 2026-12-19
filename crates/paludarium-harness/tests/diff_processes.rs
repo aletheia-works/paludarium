@@ -1150,6 +1150,7 @@ mod linux {
         processes_futex_pi => ("futex-pi", "process"),
         processes_futex_pi_deadlock => ("futex-pi-deadlock", "process"),
         processes_futex_pi_exec => ("futex-pi-exec", "process"),
+        processes_futex_pi_lender => ("futex-pi-lender", "process"),
         processes_futex_pi_other_process => ("futex-pi-other-process", "process"),
         processes_futex_pi_priority => ("futex-pi-priority", "process"),
         processes_futex_requeue => ("futex-requeue", "process"),
@@ -1344,6 +1345,7 @@ mod linux {
         processes_open_flags => ("open-flags", "process"),
         // Copies mounts with OPEN_TREE_CLONE, which needs CAP_SYS_ADMIN.
         processes_open_tree_links => ("open-tree-links", "open-tree-links", root),
+        processes_open_tree_removed => ("open-tree-removed", "open-tree-removed", root),
         processes_orphaned_group => ("orphaned-group", "process"),
         processes_overcommit_guess => ("overcommit-guess", "process"),
         processes_overcommit_sysctl => ("overcommit-sysctl", "process"),
@@ -1597,6 +1599,7 @@ mod linux {
         processes_stop_cont_handler => ("stop-cont-handler", "process"),
         processes_stop_restart => ("stop-restart", "process"),
         processes_straddle_copy_out => ("straddle-copy-out", "process"),
+        processes_symlink_magic_links => ("symlink-magic-links", "process"),
         processes_sysctl_constants => ("sysctl-constants", "process"),
         processes_sysctl_limits => ("sysctl-limits", "process"),
         processes_sysinfo => ("sysinfo", "process"),
@@ -1782,6 +1785,8 @@ mod linux {
         trap_flag_syscall => ("trap-flag-syscall", "single-step"),
         // Makes network namespaces, and its checks depend on CAP_SYS_ADMIN.
         udp_disconnect => ("udp-disconnect", "udp-disconnect", root),
+        // Makes a network namespace with `lo` up (CAP_SYS_ADMIN, CAP_NET_ADMIN).
+        udp_send_pages => ("udp-send-pages", "udp-send-pages", root),
         // Makes a network namespace with `lo` up (CAP_SYS_ADMIN, CAP_NET_ADMIN).
         udp_tx_timestamps => ("udp-tx-timestamps", "udp-tx-timestamps", root),
         uring_bind_listen => ("uring-bind-listen", "uring-files"),

@@ -2093,6 +2093,7 @@ impl Network {
             v6,
             lost: _,
             marks: _,
+            ref page,
         } = out;
         let peer_index = self.peer_index(index);
         self.count(index, &frames::udp(v6, bytes.len(), mtu, frames::ETHERNET));
@@ -2146,7 +2147,7 @@ impl Network {
                     dst: there.veth_link(peer_index as i32).0,
                     mtu,
                 };
-                receiver.deliver_on(from, bytes, peer_index, sent, way);
+                receiver.deliver_on(from, bytes, peer_index, sent, (way, page.as_ref()));
             }
             None if refused => return Some(Unsent::Refused(out, icmp_ttl)),
             None => {}
@@ -2951,6 +2952,9 @@ struct Datagram {
     bytes: Vec<u8>,
     /// What it takes of the receive buffer ([`truesize`]).
     size: usize,
+    /// The page fragment of its sender's thread that it holds, for one
+    /// whose bytes were copied there ([`PageFragment`]).
+    _page: Option<Arc<PageHold>>,
 }
 /// Where a datagram came, which `IP_PKTINFO`, `IPV6_RECVPKTINFO` and the
 /// `ORIGDSTADDR` options give.
@@ -3174,6 +3178,8 @@ struct Out {
     lost: usize,
     /// The stamps it asks for, made as its first packet goes.
     marks: Option<Marks>,
+    /// The page fragment its bytes were copied into, which it holds.
+    page: Option<Arc<PageHold>>,
 }
 impl Out {
     /// What each of its packets takes of what may wait for a neighbour,
@@ -4518,7 +4524,15 @@ impl InetSocket {
         Self::joined(&self.lock()).is_some_and(|(link, side)| link.urgent_state(side).1)
     }
     /// `write` for the task whose real user and group IDs are `ids`.
-    pub(crate) fn write_as(&self, buf: &[u8], ids: (u32, u32)) -> Result<usize, Errno> {
+    pub(crate) fn write_as(
+        &self,
+        fragment: Option<&mut PageFragment>,
+        buf: &[u8],
+        ids: (u32, u32),
+    ) -> Result<usize, Errno> {
+        if self.datagram {
+            return self.send_datagram((buf, false, None), (None, fragment), ids, &[]);
+        }
         self.send(buf, None, (Push::default(), None), ids)
     }
     /// [`sent_before_fault`] with this TCP socket's size goal and unsent
@@ -4582,7 +4596,7 @@ impl InetSocket {
         ids: (u32, u32),
     ) -> Result<usize, Errno> {
         if self.datagram {
-            return self.send_datagram((bytes, false, false), to, ids, &[]);
+            return self.send_datagram((bytes, false, None), (to, None), ids, &[]);
         }
         self.settle();
         let options = *self.options();
@@ -5236,6 +5250,33 @@ impl InetSocket {
         };
         Ok(SocketAddr::new(ip, bound.port()))
     }
+    /// Copies a datagram of `len` bytes, of IPv6 if `v6`, out through a
+    /// device of MTU `mtu`, as `__ip_append_data` (or `__ip6_append_data`)
+    /// does: what goes in page fragments goes in its thread's `fragment`,
+    /// if any, in pieces ([`datagram_pieces`]). With a `fault`, the bytes
+    /// from there cannot be read: the copy is `EFAULT`, and the fragment
+    /// stays past the pieces before it, which no buffer holds. Else it
+    /// gives what the datagram's buffers hold the fragment's page with,
+    /// for one with bytes there. A datagram the host carries has no
+    /// fragment: the host's kernel holds its pages.
+    fn copy_datagram(
+        fragment: Option<&mut PageFragment>,
+        (len, fault): (usize, Option<usize>),
+        (v6, mtu): (bool, usize),
+    ) -> Result<Option<Arc<PageHold>>, Errno> {
+        let copied = |whole: bool| if whole { Ok(()) } else { Err(Errno::EFAULT) };
+        let Some(fragment) = fragment.filter(|_| datagram_paged(len, v6)) else {
+            return copied(fault.is_none()).map(|()| None);
+        };
+        let page = fragment.start();
+        let parts = datagram_parts(len, v6, mtu);
+        let Some((whole, after, new)) = datagram_pieces(&parts, page, fault.unwrap_or(len)) else {
+            return copied(fault.is_none()).map(|()| None);
+        };
+        let hold = whole.then(|| Arc::new(PageHold));
+        fragment.copied_datagram(page, (after, new), hold.as_ref());
+        copied(whole).map(|()| hold)
+    }
     /// Sends a datagram to `to`, or the connected peer: on the loopback to
     /// the guest socket that takes it, if any, as Linux's loopback delivers
     /// it at once; else a DNS query to the stub, to port 53 at any address.
@@ -5244,29 +5285,31 @@ impl InetSocket {
     /// error goes first, and a socket shut down for sending is `EPIPE`.
     fn send_datagram(
         &self,
-        (bytes, past_packet, faulted): (&[u8], bool, bool),
-        to: Option<SocketAddr>,
+        (bytes, past_packet, fault): (&[u8], bool, Option<usize>),
+        (to, fragment): (Option<SocketAddr>, Option<&mut PageFragment>),
         ids: (u32, u32),
         control: &[u8],
     ) -> Result<usize, Errno> {
         let v6 = to
             .or_else(|| self.lock().peer)
             .map(|to| plain(to.ip()).is_ipv6());
-        let sent = self.send_datagram_out((bytes, past_packet, faulted), to, ids, control)?;
+        let sent =
+            self.send_datagram_out((bytes, past_packet, fault), (to, fragment), ids, control)?;
         // `udp_send_skb`'s `OutDatagrams`, of the datagram's IP version.
         if let Some(v6) = v6 {
             self.network.mib.udp(v6, crate::snmp::Udp::OutDatagrams);
         }
         Ok(sent)
     }
-    /// Sends a datagram ([`Self::send_datagram`]), uncounted. With
-    /// `faulted`, a byte of it could not be read: the send is `EFAULT`
-    /// where Linux copies it, once its length, route and socket are
-    /// checked ([`datagram_bytes`]).
+    /// Sends a datagram ([`Self::send_datagram`]), uncounted. With a
+    /// `fault`, only its bytes before that could be read: the send is
+    /// `EFAULT` where Linux copies it, once its length, route and socket
+    /// are checked ([`datagram_bytes`]). A guest's datagram is copied
+    /// through its thread's `fragment` ([`Self::copy_datagram`]).
     fn send_datagram_out(
         &self,
-        (bytes, past_packet, faulted): (&[u8], bool, bool),
-        to: Option<SocketAddr>,
+        (bytes, past_packet, fault): (&[u8], bool, Option<usize>),
+        (to, mut fragment): (Option<SocketAddr>, Option<&mut PageFragment>),
         ids: (u32, u32),
         control: &[u8],
     ) -> Result<usize, Errno> {
@@ -5284,7 +5327,9 @@ impl InetSocket {
         };
         // Where the datagram is copied in, once its route, source and
         // socket are checked: a byte that cannot be read is `EFAULT`.
-        let copied = || if faulted { Err(Errno::EFAULT) } else { Ok(()) };
+        let mut copied = |v6: bool, mtu: usize| {
+            Self::copy_datagram(fragment.as_deref_mut(), (bytes.len(), fault), (v6, mtu))
+        };
         // A datagram that goes in one packet of `mtu` bytes goes from its
         // own pages when asked to, and `EMSGSIZE` where they are more than
         // the packet holds (`zerocopy_fill_skb_from_iter`), which queues no
@@ -5413,7 +5458,7 @@ impl InetSocket {
                 return Err(EMSGSIZE);
             }
             sendable(&mut s)?;
-            copied()?;
+            let hold = copied(v6, self.network.veth_link(index).1)?;
             fits(v6, self.network.veth_link(index).1)?;
             let mut sent = self.sent(
                 &mut s,
@@ -5511,7 +5556,7 @@ impl InetSocket {
                         },
                     };
                     let iif = if own { index as u32 } else { peer_index };
-                    receiver.deliver_on(from, bytes, iif, &sent, way);
+                    receiver.deliver_on(from, bytes, iif, &sent, (way, hold.as_ref()));
                 }
                 return Ok(bytes.len());
             }
@@ -5532,7 +5577,8 @@ impl InetSocket {
                 let lo = crate::netdev::LOOPBACK_OIF;
                 match self.ports().receiver(plain_to, from, lo) {
                     Some(receiver) => {
-                        receiver.deliver_on(from, bytes, lo, &sent, arrival::Way::Loopback);
+                        let way = (arrival::Way::Loopback, hold.as_ref());
+                        receiver.deliver_on(from, bytes, lo, &sent, way);
                     }
                     None => self.network.mib.udp(v6, crate::snmp::Udp::NoPorts),
                 }
@@ -5554,6 +5600,7 @@ impl InetSocket {
                 v6,
                 lost: 0,
                 marks,
+                page: hold,
             };
             self.unicast_out(out, reach);
             return Ok(bytes.len());
@@ -5578,7 +5625,7 @@ impl InetSocket {
             }
             sendable(&mut s)?;
             let from = self.datagram_source(&mut s, dest, oif, &options)?;
-            copied()?;
+            let hold = copied(dest.is_ipv6(), arrival::LO_MTU)?;
             fits(dest.is_ipv6(), arrival::LO_MTU)?;
             let sent = self.sent(
                 &mut s,
@@ -5610,7 +5657,8 @@ impl InetSocket {
                 } else {
                     dif
                 };
-                receiver.deliver_on(from, bytes, iif, &sent, arrival::Way::Loopback);
+                let way = (arrival::Way::Loopback, hold.as_ref());
+                receiver.deliver_on(from, bytes, iif, &sent, way);
                 return Ok(bytes.len());
             }
             // A nested namespace has no stub.
@@ -5635,7 +5683,10 @@ impl InetSocket {
             return Err(ENETUNREACH);
         } else {
             sendable(&mut s)?;
-            copied()?;
+            // The host carries it: its kernel holds the pages.
+            if fault.is_some() {
+                return Err(Errno::EFAULT);
+            }
         }
         if let Some(mut query) = parse_query(bytes, to) {
             query.seq = s.received;
@@ -5699,7 +5750,7 @@ impl InetSocket {
         bytes: &[u8],
         iif: u32,
         sent: &arrival::Sent,
-        way: arrival::Way,
+        (way, page): (arrival::Way, Option<&Arc<PageHold>>),
     ) {
         let from = scoped(from, iif);
         let filter = self.lock().filtering.filter.clone();
@@ -5756,6 +5807,9 @@ impl InetSocket {
             came: self.host.clock(paludarium_host::ClockId::Realtime).ok(),
             bytes: bytes[..kept].to_vec(),
             size,
+            // A filter that keeps none of its bytes frees their pages
+            // (`pskb_trim`).
+            _page: page.filter(|_| kept > 0).cloned(),
         });
         drop(s);
         self.signals.waking(Reason::In);
@@ -5863,6 +5917,7 @@ impl InetSocket {
                         answering,
                     },
                     size: answer.len(),
+                    _page: None,
                     bytes: answer,
                 };
                 Some((answer, true))
@@ -8764,8 +8819,8 @@ pub(crate) fn dispatch(
             };
             let to = destination(c, socket, name.as_deref(), (len, a[3]))?;
             if socket.datagram {
-                let (bytes, faulted) = datagram_bytes(c, &[(a[1], len)], len);
-                return send(c, file, socket, (&bytes, faulted), a[3], to);
+                let (bytes, fault) = datagram_bytes(c, &[(a[1], len)], len);
+                return send(c, file, socket, (&bytes, fault), a[3], to);
             }
             let take = stream_sendable(c, socket, &[(a[1], len)], len)?;
             let mut bytes = vec![0; take];
@@ -8776,7 +8831,7 @@ pub(crate) fn dispatch(
                 c,
                 file,
                 socket,
-                (&bytes, false),
+                (&bytes, None),
                 cut_short(a[3], take, len),
                 to,
             )
@@ -8831,19 +8886,19 @@ pub(crate) fn dispatch(
             let len = header.iov.iter().map(|&(_, len)| len).sum();
             let to = destination(c, socket, name.as_deref(), (len, a[2]))?;
             let mut flags = a[2];
-            let (bytes, faulted) = match header.memory() {
+            let (bytes, fault) = match header.memory() {
                 crate::files::Memory::Guest(segments) if socket.datagram => {
                     datagram_bytes(c, segments, len)
                 }
                 crate::files::Memory::Guest(segments) => {
                     let take = stream_sendable(c, socket, segments, len)?;
                     flags = cut_short(flags, take, len);
-                    (stream_bytes(c, segments, take)?, false)
+                    (stream_bytes(c, segments, take)?, None)
                 }
                 memory => {
                     let mut bytes = Vec::new();
                     memory.gather(c, &mut bytes)?;
-                    (bytes, false)
+                    (bytes, None)
                 }
             };
             // One that more may be added to is copied, as `__ip_append_data`
@@ -8853,7 +8908,7 @@ pub(crate) fn dispatch(
                 c,
                 file,
                 socket,
-                (&bytes, past_packet, faulted),
+                (&bytes, past_packet, fault),
                 flags,
                 to,
                 &control,
@@ -9280,11 +9335,11 @@ fn send(
     c: &mut Context<'_>,
     file: &Arc<dyn FileHandle>,
     socket: &InetSocket,
-    (bytes, faulted): (&[u8], bool),
+    (bytes, fault): (&[u8], Option<usize>),
     flags: u64,
     to: Option<SocketAddr>,
 ) -> Result<u64, Errno> {
-    send_with(c, file, socket, (bytes, false, faulted), flags, to, &[])
+    send_with(c, file, socket, (bytes, false, fault), flags, to, &[])
 }
 /// The bytes of a TCP send of `len` that go when only its first `readable`
 /// can be read. `tcp_sendmsg_locked` copies a piece at a time, each whole
@@ -9329,18 +9384,123 @@ fn pieces(goal: u32, tail: u64, mut page: u64, readable: u64, len: u64) -> (u64,
     }
     (copied, page, new)
 }
-/// The page a thread copies its TCP sends into (`current->task_frag`),
-/// shared by every socket it sends on: where the next copy goes in it, and
-/// the connections whose bytes there are not yet acknowledged or not yet
-/// read, each with its side and the end of its last bytes in the page in
-/// that side's stream. Those bytes' buffers hold the page, so a send goes
-/// on in it after them; once none holds it, a send starts it again
-/// (`skb_page_frag_refill`). Linux frees a received buffer only once it is
-/// read whole, which is taken here as its last byte being read.
+/// What a UDP datagram's packet takes beside its bytes, of IPv6 if `v6`:
+/// its IP header, the UDP header, and the room for the link header (and an
+/// IPv6 fragment header) ([`datagram_parts`]).
+fn datagram_overhead(v6: bool) -> (usize, usize, usize) {
+    if v6 { (40, 8, 24) } else { (20, 8, 31) }
+}
+/// Whether any packet of a UDP datagram of `len` bytes, of IPv6 if `v6`,
+/// carries its bytes in page fragments ([`datagram_parts`]): none can when
+/// the whole datagram's head would take less than
+/// [`crate::skb::MAX_ALLOC`], as no packet carries more than all of it.
+fn datagram_paged(len: usize, v6: bool) -> bool {
+    let (ip, udp, room) = datagram_overhead(v6);
+    ip + udp + len + room >= crate::skb::MAX_ALLOC
+}
+/// The packets of a UDP datagram of `len` bytes, of IPv6 if `v6`, out
+/// through a device of MTU `mtu`, in order: how many of its bytes each
+/// carries, and whether it carries them in page fragments, as
+/// `__ip_append_data` (or `__ip6_append_data`) puts them where a packet's
+/// head would take [`crate::skb::MAX_ALLOC`] or more: its IP header, its
+/// part of the UDP header and bytes, and the room for the link header (and
+/// an IPv6 fragment header), as [`packet_truesizes`] counts them.
+fn datagram_parts(len: usize, v6: bool, mtu: usize) -> Vec<(usize, bool)> {
+    let (ip, udp, room) = datagram_overhead(v6);
+    let paged = |part: usize| ip + part + room >= crate::skb::MAX_ALLOC;
+    if ip + udp + len <= mtu {
+        return vec![(len, paged(udp + len))];
+    }
+    let most = if v6 {
+        ((mtu - ip) & !7) - 8
+    } else {
+        (mtu - ip) & !7
+    };
+    let mut left = udp + len;
+    let mut parts = Vec::new();
+    while left > 0 {
+        let part = left.min(most);
+        let header = if parts.is_empty() { udp } else { 0 };
+        parts.push((part - header, paged(part)));
+        left -= part;
+    }
+    parts
+}
+/// How a datagram of `parts` ([`datagram_parts`]) whose first `readable`
+/// bytes can be read is copied into a thread's page fragment, found at
+/// `page`: `None` when it has no part in page fragments, else whether all
+/// of it was copied, where in its page the fragment is after the pieces
+/// that were, and whether it took a new page. Each piece of a part in page
+/// fragments ends where its part or the page does, and is copied whole or
+/// not at all, as is a part in the packet's head; the copy stops at the
+/// first that faults.
+fn datagram_pieces(
+    parts: &[(usize, bool)],
+    mut page: u64,
+    readable: usize,
+) -> Option<(bool, u64, bool)> {
+    if !parts.iter().any(|&(_, paged)| paged) {
+        return None;
+    }
+    let (mut at, mut new) = (0, false);
+    for &(len, paged) in parts {
+        if !paged {
+            if at + len > readable {
+                return Some((false, page, new));
+            }
+            at += len;
+            continue;
+        }
+        let mut left = len as u64;
+        while left > 0 {
+            if page + 32 > FRAGMENT {
+                page = 0;
+                new = true;
+            }
+            let piece = left.min(FRAGMENT - page);
+            if at + piece as usize > readable {
+                return Some((false, page, new));
+            }
+            at += piece as usize;
+            left -= piece;
+            page += piece;
+        }
+    }
+    Some((true, page, new))
+}
+/// What a datagram's buffers hold while they wait to be read: the page
+/// fragment its bytes were copied into ([`PageFragment`]).
+pub(crate) struct PageHold;
+/// What holds a thread's page fragment: the bytes of a connection's side
+/// up to an end in its stream, or a datagram's buffers.
+enum Holder {
+    Stream(std::sync::Weak<Link>, usize, u64),
+    Datagram(std::sync::Weak<PageHold>),
+}
+impl Holder {
+    fn holds(&self) -> bool {
+        match self {
+            Self::Stream(link, side, end) => {
+                link.upgrade().is_some_and(|link| link.holds(*side, *end))
+            }
+            Self::Datagram(hold) => hold.strong_count() > 0,
+        }
+    }
+}
+/// The page a thread copies its TCP sends and its long UDP datagrams into
+/// (`current->task_frag`), shared by every socket it sends on: where the
+/// next copy goes in it, and what of those is not yet done with: the
+/// connections whose bytes there are not yet acknowledged or not yet read,
+/// each with its side and the end of its last bytes in the page in that
+/// side's stream, and the datagrams not yet read. Their buffers hold the
+/// page, so a send goes on in it after them; once none holds it, a send
+/// starts it again (`skb_page_frag_refill`). Linux frees a received buffer
+/// only once it is read whole, which is taken here as its last byte being
+/// read.
 #[derive(Default)]
 pub(crate) struct PageFragment {
     offset: Option<u64>,
-    holders: Vec<(std::sync::Weak<Link>, usize, u64)>,
+    holders: Vec<Holder>,
 }
 /// A new task starts with no page (`copy_process`).
 impl Clone for PageFragment {
@@ -9367,10 +9527,7 @@ impl PageFragment {
     /// Where the next copy goes in the page: after the bytes copied there
     /// while a buffer holds it, else at its start.
     pub(crate) fn start(&self) -> u64 {
-        let held = self
-            .holders
-            .iter()
-            .any(|(link, side, end)| link.upgrade().is_some_and(|link| link.holds(*side, *end)));
+        let held = self.holders.iter().any(Holder::holds);
         self.offset.filter(|_| held).unwrap_or(0)
     }
     /// A send from `page` copied pieces that leave the fragment at
@@ -9381,20 +9538,46 @@ impl PageFragment {
         (after, new): (u64, bool),
         (link, side, end): (&Arc<Link>, usize, u64),
     ) {
+        self.moved(page, (after, new));
+        let this = self.holders.iter_mut().find_map(|holder| match holder {
+            Holder::Stream(held, held_side, held_end)
+                if *held_side == side && std::ptr::eq(held.as_ptr(), Arc::as_ptr(link)) =>
+            {
+                Some(held_end)
+            }
+            _ => None,
+        });
+        match this {
+            Some(held_end) => *held_end = end,
+            None => self
+                .holders
+                .push(Holder::Stream(Arc::downgrade(link), side, end)),
+        }
+    }
+    /// A datagram's copy from `page` left the fragment at `after`, in a
+    /// `new` page ([`datagram_pieces`]); `hold`, when it was copied whole,
+    /// is what its buffers hold the page with.
+    fn copied_datagram(
+        &mut self,
+        page: u64,
+        (after, new): (u64, bool),
+        hold: Option<&Arc<PageHold>>,
+    ) {
+        self.moved(page, (after, new));
+        if let Some(hold) = hold {
+            self.holders.push(Holder::Datagram(Arc::downgrade(hold)));
+        }
+    }
+    /// A copy from `page` left the fragment at `after`, in a `new` page:
+    /// what held the page it left no longer counts, nor does what no longer
+    /// holds the page.
+    fn moved(&mut self, page: u64, (after, new): (u64, bool)) {
         if new || page == 0 {
             self.holders.clear();
         } else {
-            self.holders.retain(|(link, side, end)| {
-                link.upgrade().is_some_and(|link| link.holds(*side, *end))
-            });
+            self.holders.retain(Holder::holds);
         }
         self.offset = Some(after);
-        match self.holders.iter_mut().find(|(held, held_side, _)| {
-            *held_side == side && std::ptr::eq(held.as_ptr(), Arc::as_ptr(link))
-        }) {
-            Some(holder) => holder.2 = end,
-            None => self.holders.push((Arc::downgrade(link), side, end)),
-        }
     }
 }
 /// How many bytes of `segments`, `len` in all, a TCP send takes: all of
@@ -9454,12 +9637,17 @@ fn cut_short(flags: u64, take: usize, len: usize) -> u64 {
 }
 /// The bytes of a datagram send from `segments`, `len` in all: at most one
 /// past the 65,535 any datagram may hold, which is enough for its length to
-/// be refused, and whether a byte of those could not be read, which is
-/// `EFAULT` only where the datagram is copied ([`InetSocket::send_datagram`]).
+/// be refused, and, where a byte of those could not be read, how many could
+/// before it: that is `EFAULT` only where the datagram is copied
+/// ([`InetSocket::send_datagram`]).
 /// Linux checks its length, and for IPv6 its route, before it copies a byte
 /// (`udp_sendmsg`, `__ip6_append_data`), so bytes it never reaches are
 /// neither read nor reserved.
-fn datagram_bytes(c: &Context<'_>, segments: &[(u64, usize)], len: usize) -> (Vec<u8>, bool) {
+fn datagram_bytes(
+    c: &Context<'_>,
+    segments: &[(u64, usize)],
+    len: usize,
+) -> (Vec<u8>, Option<usize>) {
     let mut bytes = vec![0; len.min(65_536)];
     let mut done = 0;
     for &(base, length) in segments {
@@ -9473,14 +9661,14 @@ fn datagram_bytes(c: &Context<'_>, segments: &[(u64, usize)], len: usize) -> (Ve
                 .read(GuestAddr(base), &mut bytes[done..done + readable])
                 .is_err()
         {
-            return (bytes, true);
+            return (bytes, Some(done));
         }
         done += readable;
         if readable < want {
-            return (bytes, true);
+            return (bytes, Some(done));
         }
     }
-    (bytes, false)
+    (bytes, None)
 }
 /// A `write` or `writev` of a UDP socket from `segments`, `len` in all
 /// ([`datagram_bytes`]): its datagram filters run as the writer.
@@ -9494,21 +9682,23 @@ pub(crate) fn write_guest(
 ) -> Result<u64, Errno> {
     let socket = of(file).ok_or(ENOTSOCK)?;
     socket.landlock_send(c, None, 0)?;
-    let (bytes, faulted) = datagram_bytes(c, segments, len);
+    let (bytes, fault) = datagram_bytes(c, segments, len);
     let ids = (c.process.credentials.uid, c.process.credentials.gid);
-    crate::files::write_with(c, file, &bytes, nosignal, dontwait, |b| {
-        socket.send_datagram((b, false, faulted), None, ids, &[])
+    crate::files::write_total(c, file, bytes.len(), nosignal, dontwait, |c, done| {
+        let fragment = Some(&mut c.process.fragment);
+        socket.send_datagram((&bytes[done..], false, fault), (None, fragment), ids, &[])
     })
 }
 /// [`send`] with sendmsg's control buffer `control`, which a datagram's
 /// [`DatagramControl`] reads and TCP passes over. With the bytes, whether
 /// they are [`MessageHeader::past_packet`](crate::sockets::MessageHeader),
-/// and whether a datagram's could not all be read ([`datagram_bytes`]).
+/// and, for a datagram's that could not all be read, how many could before
+/// the first that could not ([`datagram_bytes`]).
 fn send_with(
     c: &mut Context<'_>,
     file: &Arc<dyn FileHandle>,
     socket: &InetSocket,
-    (bytes, past_packet, faulted): (&[u8], bool, bool),
+    (bytes, past_packet, fault): (&[u8], bool, Option<usize>),
     flags: u64,
     to: Option<SocketAddr>,
     control: &[u8],
@@ -9540,7 +9730,13 @@ fn send_with(
         |c, done| {
             let part = &bytes[done..];
             if socket.datagram {
-                return socket.send_datagram((part, past_packet, faulted), to, ids, control);
+                let fragment = Some(&mut c.process.fragment);
+                return socket.send_datagram(
+                    (part, past_packet, fault),
+                    (to, fragment),
+                    ids,
+                    control,
+                );
             }
             let push = Push {
                 more: flags & MSG_MORE != 0,
@@ -11436,6 +11632,7 @@ mod tests {
                 v6: false,
                 lost: 0,
                 marks: None,
+                page: None,
             },
             sizes: vec![768],
         });
@@ -12028,6 +12225,7 @@ mod tests {
                     },
                     bytes: Vec::new(),
                     size: 2304,
+                    _page: None,
                 });
             }
         }

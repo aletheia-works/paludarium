@@ -6118,6 +6118,8 @@ struct pi_link {
     unsigned tid;
     volatile int holding;
     long waited;
+    int hold; /* `next`, once it is its, is kept until `release` */
+    volatile int release;
 };
 static void *pi_link_main(void *argument) {
     struct pi_link *t = argument;
@@ -6129,6 +6131,7 @@ static void *pi_link_main(void *argument) {
     __atomic_store_n(&t->holding, 1, __ATOMIC_SEQ_CST);
     struct timespec limit = pi_after(CLOCK_REALTIME, 10000);
     t->waited = pi_futex(t->next, 6 | 128, &limit);
+    while (t->hold && !t->release) usleep(1000);
     if (t->waited == 0) pi_futex(t->next, 7 | 128, NULL);
     pi_futex(t->own, 7 | 128, NULL);
     return NULL;
@@ -6252,21 +6255,24 @@ static int futex_pi_deadlock_case(void) {
     unsigned self = pi_tid();
     pthread_t a_thread, b_thread, c_thread, d_thread;
 
-    /* Two: A holds w[0] and waits for w[1], the caller's. */
+    /* Two: A holds w[0] and waits for w[1], the caller's. A keeps w[1], once
+       the unlock hands it over, until the word is read. */
     if (pi_futex(&w[1], 6 | 128, NULL)) return 91;
-    struct pi_link a = {.own = &w[0], .next = &w[1]};
+    struct pi_link a = {.own = &w[0], .next = &w[1], .hold = 1};
     if (!pi_link_start(&a_thread, &a)) return 92;
     pi_try("two, trylock", &w[0], 8 | 128, NULL, self, a.tid);
     pi_try("two, lock", &w[0], 6 | 128, NULL, self, a.tid);
     pi_try("two, unlock awaited", &w[1], 7 | 128, NULL, self, a.tid);
+    a.release = 1;
     pthread_join(a_thread, NULL);
     printf("two, A waited=%ld\n", a.waited);
 
     /* Three: B holds w[3] and waits for w[4], the caller's; A holds w[2]
-       and waits for w[3]. C, outside the cycle, waits for w[2]. */
+       and waits for w[3]. C, outside the cycle, waits for w[2]. B keeps w[4]
+       until the word is read. */
     memset(w, 0, 64);
     if (pi_futex(&w[4], 6 | 128, NULL)) return 93;
-    struct pi_link b = {.own = &w[3], .next = &w[4]}, a3 = {.own = &w[2], .next = &w[3]};
+    struct pi_link b = {.own = &w[3], .next = &w[4], .hold = 1}, a3 = {.own = &w[2], .next = &w[3]};
     if (!pi_link_start(&b_thread, &b) || !pi_link_start(&a_thread, &a3)) return 94;
     pi_try("three, lock", &w[2], 6 | 128, NULL, self, a3.tid);
     struct pi_thread c = {0};
@@ -6274,6 +6280,7 @@ static int futex_pi_deadlock_case(void) {
     if (!pi_start(&c_thread, &c, &w[2])) return 95;
     usleep(200000);
     pi_try("three, unlock awaited", &w[4], 7 | 128, NULL, self, b.tid);
+    b.release = 1;
     pthread_join(b_thread, NULL);
     pthread_join(a_thread, NULL);
     pthread_join(c_thread, NULL);
@@ -6330,14 +6337,17 @@ static void *pi_hold(void *argument) {
     pi_futex(t->word, 7 | 128, NULL);
     return NULL;
 }
-/* Waits up to `ms` for `word`, then lets it go. */
+/* Waits up to `ms` for `word`, then lets it go; with `nice`, sets its nice
+   value to it first. */
 struct pi_timed {
     unsigned *word;
     long ms, locked;
     volatile int done;
+    int nice;
 };
 static void *pi_timed_main(void *argument) {
     struct pi_timed *t = argument;
+    if (t->nice) setpriority(PRIO_PROCESS, pi_tid(), t->nice);
     struct timespec limit = pi_after(CLOCK_REALTIME, t->ms);
     t->locked = pi_futex(t->word, 6 | 128, &limit);
     if (t->locked == 0) pi_futex(t->word, 7 | 128, NULL);
@@ -6384,6 +6394,58 @@ static int futex_pi_priority_case(void) {
     pthread_join(holder_thread, NULL);
     pthread_join(second_thread, NULL);
     printf("second locked=%ld\n", second.locked);
+    return 0;
+}
+
+/* futex-pi-lender: of the first waiters of an owner's two locks, all of
+   equal rank as none is real-time, the one first longest lends its
+   priority. A waiter that becomes first only as the one before it gives
+   up comes after the first of the other lock, though it came earlier. */
+struct pi_two {
+    unsigned *words;
+    unsigned tid;
+    volatile int holding, release;
+};
+static void *pi_two_main(void *argument) {
+    struct pi_two *t = argument;
+    t->tid = pi_tid();
+    setpriority(PRIO_PROCESS, t->tid, 10);
+    if (pi_futex(&t->words[0], 6 | 128, NULL) || pi_futex(&t->words[1], 6 | 128, NULL)) {
+        __atomic_store_n(&t->holding, -1, __ATOMIC_SEQ_CST);
+        return NULL;
+    }
+    __atomic_store_n(&t->holding, 1, __ATOMIC_SEQ_CST);
+    while (!t->release) usleep(1000);
+    pi_futex(&t->words[0], 7 | 128, NULL);
+    pi_futex(&t->words[1], 7 | 128, NULL);
+    return NULL;
+}
+static int futex_pi_lender_case(void) {
+    unsigned *words = mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (words == MAP_FAILED) return 90;
+    pthread_t holder_thread, gives_up_thread, behind_thread, other_thread;
+    struct pi_two holder = {.words = words};
+    if (pthread_create(&holder_thread, NULL, pi_two_main, &holder)) return 91;
+    while (!__atomic_load_n(&holder.holding, __ATOMIC_SEQ_CST)) usleep(1000);
+    if (holder.holding != 1) return 92;
+    /* Word 0: one of nice 5 that gives up, and one of nice 0 behind it.
+       Word 1: one of nice 5, which comes after both. */
+    struct pi_timed gives_up = {.word = &words[0], .ms = 1000, .nice = 5};
+    struct pi_timed behind = {.word = &words[0], .ms = 10000};
+    struct pi_timed other = {.word = &words[1], .ms = 10000, .nice = 5};
+    if (pthread_create(&gives_up_thread, NULL, pi_timed_main, &gives_up) || !pi_until_waiting(&words[0])) return 93;
+    if (pthread_create(&behind_thread, NULL, pi_timed_main, &behind)) return 94;
+    usleep(200000);
+    if (pthread_create(&other_thread, NULL, pi_timed_main, &other) || !pi_until_waiting(&words[1])) return 95;
+    printf("three waiters: owner %d\n", pi_stat_priority(holder.tid));
+    while (!__atomic_load_n(&gives_up.done, __ATOMIC_SEQ_CST)) usleep(1000);
+    pthread_join(gives_up_thread, NULL);
+    printf("first gave up: %ld, owner %d\n", gives_up.locked, pi_stat_priority(holder.tid));
+    holder.release = 1;
+    pthread_join(holder_thread, NULL);
+    pthread_join(behind_thread, NULL);
+    pthread_join(other_thread, NULL);
+    printf("behind locked=%ld, other locked=%ld\n", behind.locked, other.locked);
     return 0;
 }
 
@@ -26420,6 +26482,84 @@ static int relative_magic_links_case(void) {
     printf("cleaned=%d\n", rmdir(base) == 0);
     return 0;
 }
+// Paths that a symbolic link leads into /proc: the walk follows the link,
+// then jumps through /proc/self/cwd and /proc/self/fd/N as the path written
+// out does.
+static int symlink_magic_links_case(void) {
+    char base[] = "/tmp/paludarium-sym-magic-XXXXXX";
+    if (!mkdtemp(base) || chdir(base)) return 1;
+    int f = open("f", O_CREAT | O_WRONLY | O_CLOEXEC, 0600);
+    int dir = open(".", O_PATH | O_DIRECTORY | O_CLOEXEC);
+    if (f < 0 || dir < 0) return 2;
+    struct stat want, got;
+    if (fstat(f, &want)) return 3;
+    char viafd[64];
+    snprintf(viafd, sizeof viafd, "/proc/self/fd/%d", dir);
+    if (symlink("/proc", "l") || symlink("../../proc", "r") || symlink("/proc/self/cwd/f", "s") ||
+        symlink("/proc/self/cwd", "cd") || symlink(viafd, "t"))
+        return 4;
+    char abs_l[96], abs_s[96];
+    snprintf(abs_l, sizeof abs_l, "%s/l/self/cwd/f", base);
+    snprintf(abs_s, sizeof abs_s, "%s/s", base);
+    struct {
+        const char *name, *path;
+    } rows[] = {
+        {"abs-proc", abs_l}, {"proc", "l/self/cwd/f"}, {"up-proc", "r/self/cwd/f"},
+        {"abs-file", abs_s}, {"file", "s"},           {"cwd", "cd/f"},
+        {"fd", "t/f"},       {"cwd-cwd", "cd/cd/f"},
+    };
+    for (unsigned i = 0; i < sizeof rows / sizeof rows[0]; i++) {
+        int st = stat(rows[i].path, &got);
+        int same = !st && got.st_ino == want.st_ino && got.st_dev == want.st_dev;
+        int ac = rml_e(access(rows[i].path, R_OK));
+        int o = open(rows[i].path, O_RDONLY | O_CLOEXEC);
+        int oe = o < 0 ? errno : 0;
+        if (o >= 0) close(o);
+        printf("%s stat=%d same=%d access=%d open=%d\n", rows[i].name, st ? errno : 0, same, ac, oe);
+    }
+    int ls = lstat("s", &got) == 0 && S_ISLNK(got.st_mode);
+    int m = rml_e(mkdir("cd/d", 0700));
+    int md = rml_e(access("d", F_OK));
+    int rn = rml_e(rename("l/self/cwd/d", "cd/e"));
+    int re = rml_e(access("e", F_OK));
+    char abs_e[96];
+    snprintf(abs_e, sizeof abs_e, "%s/l/self/cwd/e", base);
+    int rd = rml_e(rmdir(abs_e));
+    int c = open("cd/n", O_CREAT | O_WRONLY | O_CLOEXEC, 0600);
+    int ce = c < 0 ? errno : 0;
+    if (c >= 0) close(c);
+    int cn = rml_e(access("n", F_OK));
+    int un = rml_e(unlink("l/self/cwd/n"));
+    printf("lstat=%d mkdir=%d,%d rename=%d,%d rmdir=%d creat=%d,%d unlink=%d\n", ls, m, md, rn, re, rd, ce, cn,
+           un);
+    /* A trailing slash after the file the jump reaches, a target that is
+       missing, and links that lead to each other. */
+    char slash_l[96], slash_s[96];
+    snprintf(slash_l, sizeof slash_l, "%s/", abs_l);
+    snprintf(slash_s, sizeof slash_s, "%s/", abs_s);
+    const char *slashed[] = {slash_l, "cd/f/", slash_s, "s/"};
+    for (unsigned i = 0; i < sizeof slashed / sizeof slashed[0]; i++) {
+        int st = rml_e(stat(slashed[i], &got));
+        printf("slash %u stat=%d\n", i, st);
+    }
+    if (symlink("/proc/self/cwd/missing", "g") || symlink("/proc/self/cwd/b", "a") ||
+        symlink("/proc/self/cwd/a", "b"))
+        return 6;
+    int dg = rml_e(stat("g", &got));
+    int lp = rml_e(stat("a", &got));
+    printf("dangling=%d loop=%d\n", dg, lp);
+    char cwd[256];
+    int cc = rml_e(chdir("cd"));
+    int sc = getcwd(cwd, sizeof cwd) && !strcmp(cwd, base);
+    printf("chdir=%d,%d\n", cc, sc);
+    close(f);
+    const char *names[] = {"f", "l", "r", "s", "cd", "t", "g", "a", "b"};
+    for (unsigned i = 0; i < sizeof names / sizeof names[0]; i++) unlinkat(dir, names[i], 0);
+    close(dir);
+    if (chdir("/")) return 5;
+    printf("cleaned=%d\n", rmdir(base) == 0);
+    return 0;
+}
 /* The dev-tty-node case: /dev/tty is a node of devtmpfs with or without a
    controlling terminal. Its type, permission bits, owner and number, what
    the calls that do not open it give, and whether /dev lists it. Not its
@@ -36953,6 +37093,10 @@ static void pn_statuses(const char *name, long r, const int *status, int n) {
     for (int i = 0; i < n; i++) printf(" %d", status[i]);
     printf("\n");
 }
+/* Three pages of the program's read-only data, from its file: the middle
+   one is all in it. */
+static const char page_nodes_rodata[3 * 4096] = {1};
+
 static int page_nodes_worker(void) {
     long page = 4096;
     if (geteuid() == 0 &&
@@ -37049,6 +37193,9 @@ static int page_nodes_worker(void) {
     long r = pn(syscall(279, 0L, 17L, tail, NULL, many, 0L));
     printf("stat-chunks=%ld first=%d sixteenth=%d seventeenth=%d\n", r, many[0], many[15], many[16]);
 
+    /* A page of the program's own read-only data, read before the fork. */
+    const char *rodata = (const char *)(((unsigned long)page_nodes_rodata + 4096) & ~4095UL);
+    printf("parent-rodata=%d\n", *(const volatile char *)rodata);
     /* A child, which shares the pages until it writes, and a zombie. */
     int gate[2];
     if (pipe(gate)) return 94;
@@ -37067,6 +37214,12 @@ static int page_nodes_worker(void) {
     /* Only pages of a VMA that was written: Linux copies no page table of
      * another (a shared one, say) to a child. */
     pn_statuses("child-stat", pn(syscall(279, (long)kid, 5L, pages, NULL, status, 0L)), status, 5);
+    /* A page of the program's own segment the parent read and nothing
+     * wrote: no anon_vma, so the child has no entry for it. */
+    void *rodata_page[1] = {(void *)rodata};
+    int rodata_status = 0x55;
+    long rodata_r = pn(syscall(279, (long)kid, 1L, rodata_page, NULL, &rodata_status, 0L));
+    printf("child-rodata=%ld status=%d\n", rodata_r, rodata_status);
     printf("child-migrate=%ld\n", pn(syscall(256, (long)kid, 65L, one, one)));
     printf("zombie-stat=%ld\n", pn(syscall(279, (long)zombie, 1L, pages, NULL, status, 0L)));
     printf("zombie-migrate=%ld\n", pn(syscall(256, (long)zombie, 65L, one, one)));
@@ -40848,6 +41001,31 @@ static long mmc_count(void) {
     return count;
 }
 
+/* The VMAs of this process that start in [from, to), as /proc/self/maps
+   lists them, read a part at a time, as a space at vm.max_map_count lists
+   more than mmc_count reads: -1 when it cannot be read. */
+static long mmc_count_in(unsigned long from, unsigned long to) {
+    static char text[1 << 16];
+    int fd = open("/proc/self/maps", O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return -1;
+    long count = 0;
+    size_t kept = 0;
+    ssize_t n;
+    while ((n = read(fd, text + kept, sizeof text - 1 - kept)) > 0) {
+        size_t length = kept + (size_t)n;
+        text[length] = 0;
+        char *line = text;
+        for (char *end; (end = strchr(line, '\n')); line = end + 1) {
+            unsigned long start = strtoul(line, NULL, 16);
+            if (start >= from && start < to) count++;
+        }
+        kept = length - (size_t)(line - text);
+        memmove(text, line, kept);
+    }
+    close(fd);
+    return n < 0 ? -1 : count;
+}
+
 /* What each change of a range that splits a VMA gave: 0 or -errno, and 1
    when it was not made. */
 struct mmc_changes {
@@ -40904,7 +41082,8 @@ static void mmc_show(const char *label, const struct mmc_changes *c) {
    refused split is the first of its step). There a hole in one VMA is
    refused too, by munmap and by a fixed mmap over it, and a new mapping is
    not; with one more, a new mapping and a larger break are refused, which
-   room made again allows. */
+   room made again allows. With room for one split, a change that takes
+   two is refused the second and keeps the first. */
 static int max_map_count_case(void) {
     const char *path = "/proc/sys/vm/max_map_count";
     char buf[64];
@@ -40990,6 +41169,27 @@ static int max_map_count_case(void) {
     int extra_gone = extra == MAP_FAILED ? 1 : munmap(extra, (size_t)(3 * page)) ? -errno : 0;
     long brk_at = syscall(SYS_brk, brk_now + 2 * page);
     long brk_back = syscall(SYS_brk, brk_now);
+    /* Room for one split: a page given back its region's protection
+       merges three VMAs in one, and a new 3-page mapping takes one of the
+       two. A change of its middle page is refused the second split and
+       keeps the first, by mprotect and then, mapped again, by madvise. */
+    int merged = mprotect(region + 2 * page, (size_t)page, PROT_NONE) ? -errno : 0;
+    long kept_added[2] = {0, 0};
+    int kept_error[2] = {1, 1};
+    for (int how = 0; how < 2; how++) {
+        char *kept = mmap(region - 8 * page, (size_t)(3 * page), PROT_READ | PROT_WRITE,
+                          MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0);
+        if (kept == MAP_FAILED) {
+            kept_error[how] = -errno;
+            continue;
+        }
+        unsigned long from = (unsigned long)kept, to = from + 3 * (unsigned long)page;
+        long before = mmc_count_in(from, to);
+        int r = how == 0 ? mprotect(kept + page, (size_t)page, PROT_READ) : madvise(kept + page, (size_t)page, MADV_DONTFORK);
+        kept_error[how] = r ? -errno : 0;
+        kept_added[how] = mmc_count_in(from, to) - before;
+        munmap(kept, (size_t)(3 * page));
+    }
     munmap(region, (size_t)pages * page);
     printf("mprotect: refused-at-expected=%d errno=%d\n", refused == expected, error);
     printf("at the limit: munmap-hole=%d mmap-over-hole=%d new-mapping=%d\n", hole,
@@ -41000,6 +41200,8 @@ static int max_map_count_case(void) {
            brk_at == brk_now + 2 * page, brk_back == brk_now);
     mmc_show("split past the limit", &split);
     mmc_show("whole past the limit", &whole);
+    printf("room for one split: merged=%d mprotect=%d vmas-added=%ld madvise=%d vmas-added=%ld\n", merged,
+           kept_error[0], kept_added[0], kept_error[1], kept_added[1]);
     return 0;
 }
 
@@ -57464,6 +57666,23 @@ int main(int argc, char **argv) {
             sockstat_show("half", 1, &tcp_inuse, &tw);
             close(pair[1]);
             sockstat_show("both", 1, &tcp_inuse, &tw);
+            /* A datagram socket that sends to one not connected to it, and
+               closes: Linux frees it once what it sent is read
+               (sk_wmem_alloc), so it counts until then. */
+            struct sockaddr_un kept = {.sun_family = AF_UNIX};
+            memcpy(kept.sun_path, "\0sockstat-kept", 14);
+            socklen_t kept_len = offsetof(struct sockaddr_un, sun_path) + 14;
+            int receiver = socket(AF_UNIX, SOCK_DGRAM, 0);
+            int sender = socket(AF_UNIX, SOCK_DGRAM, 0);
+            int sent = bind(receiver, (void *)&kept, kept_len) == 0 &&
+                       sendto(sender, "x", 1, 0, (void *)&kept, kept_len) == 1;
+            close(sender);
+            printf("sent=%d\n", sent);
+            sockstat_show("unread", 1, &tcp_inuse, &tw);
+            printf("read=%zd\n", recv(receiver, &byte, 1, MSG_DONTWAIT));
+            sockstat_show("read", 1, &tcp_inuse, &tw);
+            close(receiver);
+            sockstat_show("receiver", 1, &tcp_inuse, &tw);
             fflush(stdout);
             _exit(0);
         }
@@ -58006,6 +58225,7 @@ int main(int argc, char **argv) {
     if (!strcmp(mode, "generated-dev-nodes")) return generated_dev_nodes_case();
     if (!strcmp(mode, "magic-link-names")) return magic_link_names_case();
     if (!strcmp(mode, "relative-magic-links")) return relative_magic_links_case();
+    if (!strcmp(mode, "symlink-magic-links")) return symlink_magic_links_case();
     if (!strcmp(mode, "tmpfs-limits")) return tmpfs_limits_case();
     if (!strcmp(mode, "dev-tty-node")) return dev_tty_node_case();
     if (!strcmp(mode, "shmem-fault-charge")) return shmem_fault_charge_case();
@@ -58559,6 +58779,7 @@ int main(int argc, char **argv) {
     if (!strcmp(mode, "futex-pi-other-process")) return futex_pi_other_process_case();
     if (!strcmp(mode, "futex-pi-exec")) return futex_pi_exec_case(self);
     if (!strcmp(mode, "futex-pi-priority")) return futex_pi_priority_case();
+    if (!strcmp(mode, "futex-pi-lender")) return futex_pi_lender_case();
     if (!strcmp(mode, "futex-pi-deadlock")) return futex_pi_deadlock_case();
     if (!strcmp(mode, "futex-requeue-pi")) return futex_requeue_pi_case();
     if (!strcmp(mode, "futex-pi-exec-done")) {

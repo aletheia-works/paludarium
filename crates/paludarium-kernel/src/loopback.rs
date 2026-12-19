@@ -346,7 +346,7 @@ impl Link {
                 let edge = if gone(peer) {
                     u64::MAX
                 } else {
-                    flows.moved(1 - from) + peer.room() as u64
+                    flows.moved(1 - from) + peer.advertise() as u64
                 };
                 flows.window(1 - from, edge, now);
                 let ready = own.readiness();

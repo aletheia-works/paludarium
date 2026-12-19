@@ -1111,6 +1111,19 @@ impl FileHandle for PipeEnd {
     fn as_any(&self) -> Option<&dyn std::any::Any> {
         Some(self)
     }
+    /// Its end's wake-ups; for a description of both ends, input as the
+    /// read end wakes and output as the write end does, as its readiness
+    /// takes them.
+    fn watch_wakes(&self, waiter: &Arc<paludarium_host::FirstWakes>) -> bool {
+        match &self.writer {
+            Some(writer) => {
+                self.endpoint.watch_ways(waiter, true, false);
+                writer.watch_ways(waiter, false, true);
+            }
+            None => self.endpoint.watch_ways(waiter, true, true),
+        }
+        true
+    }
     fn read(&self, bytes: &mut [u8]) -> Result<usize, Errno> {
         if self.reader {
             // A read of nothing does not take the pipe (`anon_pipe_read`).
@@ -4343,6 +4356,8 @@ struct Side {
     write_shutdown: bool,
     input_epoch: u64,
     output_epoch: u64,
+    /// Who hears of the first wake-ups ([`FileHandle::watch_wakes`]).
+    watchers: paludarium_host::WakeWatchers,
     /// SOCK_DGRAM: a send found the peer closed, so this side has no peer
     /// any more (`ECONNREFUSED` once, then `ENOTCONN`).
     disconnected: bool,
@@ -4395,6 +4410,19 @@ struct Side {
     /// `SO_TIMESTAMP` and its kin: what this end receives as messages comes
     /// with the time it was sent.
     timestamps: Timestamps,
+}
+impl Side {
+    /// It woke its waiters for input: the generation moves, and who has
+    /// not heard of a wake-up that way since it last looked hears of this.
+    fn wake_input(&mut self) {
+        self.input_epoch = self.input_epoch.wrapping_add(1);
+        self.watchers.woke(true, false);
+    }
+    /// It woke its waiters for output.
+    fn wake_output(&mut self) {
+        self.output_epoch = self.output_epoch.wrapping_add(1);
+        self.watchers.woke(false, true);
+    }
 }
 /// The flags `SO_TIMESTAMP`, `SO_TIMESTAMPNS` and their `_NEW` forms set,
 /// as Linux's `SOCK_RCVTSTAMP`, `SOCK_RCVTSTAMPNS` and `SOCK_TSTAMP_NEW`;
@@ -4721,6 +4749,16 @@ pub(crate) struct SocketPairEnd {
     /// its send buffer ([`Charge`]), as Linux's `sk_wmem_alloc`.
     sent: Arc<AtomicUsize>,
 }
+/// Whether what a closed end sent still waits unread somewhere
+/// ([`SocketPairEnd::sent_watch`]).
+pub(crate) struct SentWatch(Weak<AtomicUsize>);
+impl SentWatch {
+    pub(crate) fn waiting(&self) -> bool {
+        self.0
+            .upgrade()
+            .is_some_and(|sent| sent.load(Ordering::SeqCst) > 0)
+    }
+}
 /// Whether the other end of a closed end's connection is still open
 /// ([`SocketPairEnd::peer_watch`]).
 pub(crate) struct PeerWatch(Weak<Pair>, usize);
@@ -4735,6 +4773,10 @@ impl SocketPairEnd {
     /// What tells, once this end is closed, whether its peer still is open.
     pub(crate) fn peer_watch(&self) -> PeerWatch {
         PeerWatch(Arc::downgrade(&self.pair), self.side)
+    }
+    /// What tells, once this end is closed, whether what it sent waits.
+    pub(crate) fn sent_watch(&self) -> SentWatch {
+        SentWatch(Arc::downgrade(&self.sent))
     }
     /// `SO_SNDBUF` on this end, as Linux keeps it, doubled.
     fn send_buffer(&self) -> usize {
@@ -4833,7 +4875,7 @@ impl SocketPairEnd {
             let mut sides = self.lock_sides();
             let peer = &mut sides[1 - self.side];
             peer.reset = true;
-            peer.input_epoch = peer.input_epoch.wrapping_add(1);
+            peer.wake_input();
             Self::notice(&sides, 1 - self.side, Reason::Error)
         };
         self.pair.hub.changed();
@@ -5048,8 +5090,8 @@ impl SocketPairEnd {
             if sides[side].closed {
                 sides[side].closed = false;
                 for side in sides.iter_mut() {
-                    side.input_epoch = side.input_epoch.wrapping_add(1);
-                    side.output_epoch = side.output_epoch.wrapping_add(1);
+                    side.wake_input();
+                    side.wake_output();
                 }
                 break;
             }
@@ -5070,11 +5112,11 @@ impl SocketPairEnd {
             .unwrap_or_else(PoisonError::into_inner);
         if how == 0 || how == 2 {
             sides[self.side].read_shutdown = true;
-            sides[self.side].input_epoch = sides[self.side].input_epoch.wrapping_add(1);
+            sides[self.side].wake_input();
         }
         if how == 1 || how == 2 {
             sides[self.side].write_shutdown = true;
-            sides[1 - self.side].input_epoch = sides[1 - self.side].input_epoch.wrapping_add(1);
+            sides[1 - self.side].wake_input();
         }
         // A stream or packet peer hangs up when both directions shut down in
         // one call, and has data (its end) when only writing does, as Linux's
@@ -5368,7 +5410,7 @@ impl SocketPairEnd {
                 write.piece = Piece::Taken;
                 write.len = 0;
             }
-            sides[1 - self.side].output_epoch = sides[1 - self.side].output_epoch.wrapping_add(1);
+            sides[1 - self.side].wake_output();
             self.pair.hub.changed();
         }
         Ok(Received {
@@ -5478,7 +5520,7 @@ impl SocketPairEnd {
             }
         }
         Self::consumed(own, message.len);
-        sides[1 - self.side].output_epoch = sides[1 - self.side].output_epoch.wrapping_add(1);
+        sides[1 - self.side].wake_output();
         self.pair.hub.changed();
         let mut received = Received {
             count,
@@ -5690,7 +5732,7 @@ impl SocketPairEnd {
         }
         Self::consumed(&mut sides[self.side], received.count);
         if full || consumed_write {
-            sides[1 - self.side].output_epoch = sides[1 - self.side].output_epoch.wrapping_add(1);
+            sides[1 - self.side].wake_output();
         }
         self.pair.hub.changed();
         received.length = received.count;
@@ -5811,7 +5853,7 @@ impl SocketPairEnd {
     fn take_raw(&self, side: usize, count: usize) {
         let mut sides = self.lock_sides();
         Self::drop_front(&mut sides[side], count);
-        sides[1 - side].output_epoch = sides[1 - side].output_epoch.wrapping_add(1);
+        sides[1 - side].wake_output();
         drop(sides);
         self.pair.hub.changed();
     }
@@ -5823,7 +5865,7 @@ impl SocketPairEnd {
         let full = own.pipe_bufs.len() >= self.pair.slots();
         if Self::drop_front(own, count) || full {
             let peer = &mut sides[1 - self.side];
-            peer.output_epoch = peer.output_epoch.wrapping_add(1);
+            peer.wake_output();
         }
         drop(sides);
         self.pair.hub.changed();
@@ -5858,7 +5900,7 @@ impl Drop for SocketPairEnd {
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
         sides[self.side].closed = true;
-        sides[1 - self.side].input_epoch = sides[1 - self.side].input_epoch.wrapping_add(1);
+        sides[1 - self.side].wake_input();
         // The last writer of a pipe gives its reader `POLL_IN`, its last
         // reader the writer `POLL_OUT` (`pipe_release`); a stream or packet
         // socket's peer hangs up (`unix_release_sock`).
@@ -6086,9 +6128,27 @@ impl Drop for Collecting {
         COLLECTING.set(false);
     }
 }
+impl SocketPairEnd {
+    /// Has `waiter` hear of this end's first wake-ups for input, for
+    /// output, or both ([`FileHandle::watch_wakes`]).
+    pub(crate) fn watch_ways(
+        &self,
+        waiter: &Arc<paludarium_host::FirstWakes>,
+        input: bool,
+        output: bool,
+    ) {
+        self.lock_sides()[self.side]
+            .watchers
+            .add_ways(waiter, input, output);
+    }
+}
 impl FileHandle for SocketPairEnd {
     fn with_xattrs(&self, f: &mut dyn FnMut(&mut paludarium_host::Xattrs)) -> Result<(), Errno> {
         self.xattrs.with(f)
+    }
+    fn watch_wakes(&self, waiter: &Arc<paludarium_host::FirstWakes>) -> bool {
+        self.watch_ways(waiter, true, true);
+        true
     }
     fn as_any(&self) -> Option<&dyn std::any::Any> {
         Some(self)
@@ -6338,7 +6398,7 @@ impl SocketPairEnd {
             let mut sides = self.lock_sides();
             let own = &mut sides[self.side];
             own.error = Some(error);
-            own.input_epoch = own.input_epoch.wrapping_add(1);
+            own.wake_input();
             Self::notice(&sides, self.side, Reason::Error)
         };
         self.pair.hub.changed();
@@ -6365,8 +6425,8 @@ impl SocketPairEnd {
         }
         own.bytes.clear();
         own.pipe_bufs.clear();
-        own.input_epoch = own.input_epoch.wrapping_add(1);
-        own.output_epoch = own.output_epoch.wrapping_add(1);
+        own.wake_input();
+        own.wake_output();
         Some(own.writes.drain(..).map(|write| write.passed).collect())
     }
     /// A datagram `sender` sent joins this end's queue, unless reading is
@@ -6409,7 +6469,7 @@ impl SocketPairEnd {
             .try_reserve(buf.len())
             .map_err(|_| Errno::ENOMEM)?;
         own.writes.try_reserve(1).map_err(|_| Errno::ENOMEM)?;
-        own.input_epoch = own.input_epoch.wrapping_add(1);
+        own.wake_input();
         own.bytes.extend(buf.iter().copied());
         own.writes.push_back(Write {
             len: buf.len(),
@@ -6516,7 +6576,7 @@ impl SocketPairEnd {
                 .try_reserve(buf.len())
                 .map_err(|_| Errno::ENOMEM)?;
             peer.writes.try_reserve(1).map_err(|_| Errno::ENOMEM)?;
-            peer.input_epoch = peer.input_epoch.wrapping_add(1);
+            peer.wake_input();
             peer.bytes.extend(buf.iter().copied());
             peer.writes.push_back(Write {
                 len: buf.len(),
@@ -6589,7 +6649,7 @@ impl SocketPairEnd {
                 .try_reserve(kept.len())
                 .map_err(|_| Errno::ENOMEM)?;
             peer.writes.try_reserve(1).map_err(|_| Errno::ENOMEM)?;
-            peer.input_epoch = peer.input_epoch.wrapping_add(1);
+            peer.wake_input();
             peer.bytes.extend(kept.iter().copied());
             peer.writes.push_back(Write {
                 len: kept.len(),
@@ -6672,7 +6732,7 @@ impl SocketPairEnd {
             .map_err(|_| Errno::ENOMEM)?;
         for chunk in buf[..count].chunks(part) {
             // Additional bytes wake a readable peer's poll callback as well.
-            peer.input_epoch = peer.input_epoch.wrapping_add(1);
+            peer.wake_input();
             peer.bytes.extend(chunk.iter().copied());
             peer.writes.push_back(Write {
                 len: chunk.len(),
@@ -6770,7 +6830,7 @@ impl SocketPairEnd {
                 write.piece = Piece::Data;
             }
         }
-        peer.input_epoch = peer.input_epoch.wrapping_add(1);
+        peer.wake_input();
         peer.bytes.push_back(byte);
         peer.writes.push_back(Write {
             len: 1,

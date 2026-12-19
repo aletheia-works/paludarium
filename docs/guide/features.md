@@ -780,8 +780,9 @@ kernel.
   list, a level-triggered report goes back at its end, and those it did not
   get to stay in front (`ep_send_events`). A poll of the epoll itself polls
   them in that order until one is ready, and takes off the list those that
-  are not (`__ep_eventpoll_poll`). An eventfd, a pseudo-terminal, or the
-  `hostname` or `domainname` file of `/proc/sys/kernel`, goes where its first wakeup
+  are not (`__ep_eventpoll_poll`). An eventfd, a pipe, an `AF_UNIX` socket
+  that is not listening, a pseudo-terminal, or the `hostname` or
+  `domainname` file of `/proc/sys/kernel`, goes where its first wakeup
   since it was last polled puts it, and a later one leaves it there;
   another file goes as the epoll finds that it woke
   ([limitations](./limitations)).
@@ -3957,7 +3958,13 @@ kernel.
   into the copy, and `..` stays at its root. What is generated in `/proc`
   and `/dev`, a directory or a file, is copied as a bind mount shows it. A
   memfd, a pipe or a socket is on an internal mount that is copied for no
-  one (`EINVAL`). With `OPEN_TREE_NAMESPACE`, which needs `CAP_SYS_ADMIN` in
+  one (`EINVAL`). A removed file or directory is the root of its copy, which
+  stays in no tree: the descriptor's link and that of a file opened through
+  it read `/ (deleted)`, `fstat` shows the file with no links, `linkat` from
+  it is `EXDEV`, and `move_mount` attaches it nowhere (`ENOENT`, `EINVAL`
+  for a file onto a directory or the other way round). A removed directory,
+  its copy or a descriptor of it opened by `.`, lists nothing, not even `.`
+  and `..`, and makes no name (`ENOENT`). With `OPEN_TREE_NAMESPACE`, which needs `CAP_SYS_ADMIN` in
   the caller's user namespace (`EPERM`, before the lookup), it gives a
   descriptor of a new mount namespace that user namespace owns (Linux
   master's `create_new_namespace`), as `/proc/<pid>/ns/mnt` opens one
@@ -5580,7 +5587,9 @@ kernel.
   the page tables of a VMA only when Linux's `vma_needs_copy` copies them:
   one with an `anon_vma` (private memory something wrote) or that had guard
   regions. The pages of any other VMA it faults in again, so they are
-  `-ENOENT` until it touches them.
+  `-ENOENT` until it touches them: an ELF segment's or a private file
+  mapping's that nothing wrote it then maps from the page cache the
+  parent's page is in, without reading the file again.
 
 - `uname` reports Linux on x86_64 with the host name `paludarium` and the
   domain name `(none)` of the thread's UTS namespace, until `sethostname` or
@@ -5945,11 +5954,11 @@ kernel.
   `chdir`, `mount` and others) and those that make, remove or rename its
   last name do it when the path reaches `/proc` or `/dev`: by `..`
   (`../proc/self/cwd/f`), or from a descriptor of `/` or `/proc` or a
-  working directory there. The path of a Unix socket's address is jumped
-  also when a symbolic link leads it into `/proc`; for the other calls, a
-  path that a symbolic link leads into `/proc` is not jumped
-  (`stat("/tmp/l/self/cwd/f")` with `/tmp/l` leading to `/proc` is
-  `ENOENT`, see [Limitations](./limitations)). `chdir` to a magic link
+  working directory there. A path that a symbolic link leads into `/proc`
+  is jumped too, for these calls and the path of a Unix socket's address:
+  `/tmp/l/self/cwd/f` with `/tmp/l` leading to `/proc`, and a link to
+  `/proc/self/cwd/f` or to `/proc/self/cwd` (`/tmp/c/f`), whose walk goes
+  on, through more links, where the jump lands. `chdir` to a magic link
   that is the last name (`/proc/self/cwd`) goes to the directory it leads
   to, which `getcwd` then names. A link that is the last name is not jumped
   through by the calls that make, remove or rename that name (`mkdir`,
@@ -6720,7 +6729,10 @@ kernel.
   and `vms_gather_munmap_vmas` refuse them. Every `mremap`, also one that
   moves nothing, is `ENOMEM` without room for 4 VMAs more, or 5 with
   `MREMAP_DONTUNMAP`, before it looks for the VMA, as Linux master asks
-  (`check_map_count_against_split_early`). When a change is refused
+  (`check_map_count_against_split_early`). When a change that splits one
+  VMA twice is refused only the second split, the first stays, as in
+  Linux: two VMAs that are alike, listed apart in `/proc/<pid>/maps`
+  until a later change merges them. When a change is refused
   the split of the last VMA it reaches, the VMAs before it keep the change,
   as on Linux; a refused end of a `userfaultfd` registration has ended the
   waits of that VMA's part and its pages' write protection first, as
@@ -7090,7 +7102,8 @@ kernel.
   - `sockstat` (`sockstat_seq_show`) and `sockstat6` (`sockstat6_seq_show`),
     as Linux master prints them: the namespace's sockets of every family, each
     counted in the namespace it was made in (`sock_inuse_get`), a closed
-    AF_UNIX one while a socket still holds it as its peer; its TCP and
+    AF_UNIX one while a socket still holds it as its peer or what it sent
+    waits unread; its TCP and
     UDP sockets in their tables (`sock_prot_inuse_get`), a TCP one while it
     listens or connects until it closes or is held in `TIME_WAIT`, a UDP one
     while it has a port; and its connections held in `TIME_WAIT` (`tw`), of
@@ -7103,7 +7116,8 @@ kernel.
     and UDP those in their tables, as `sockstat` counts them; of AF_UNIX
     every one, and a closed one while a socket still holds it as its peer
     (the end of a connection or pair whose other end is open, a datagram
-    socket one is connected to), a stream one under UNIX-STREAM and the
+    socket one is connected to) or what it sent waits unread (`sk_free`
+    waits for `sk_wmem_alloc`), a stream one under UNIX-STREAM and the
     others under UNIX; of netlink every one a
     process made; of MCTP none, as Linux does not count them. What it
     leaves out is in the [limitations](./limitations).
@@ -8899,6 +8913,17 @@ kernel.
     set back when the probes began; a peer that does not answer ends it
     after 15. Once the time has passed, an answer leaves the timer 2 ms,
     as Linux master does (Linux 7.0 waited the whole probe time).
+  - A segment the peer's window does not take whole waits, though the
+    window is open, rather than go as a small piece (`tcp_snd_wnd_test`):
+    while nothing is in flight the probe timer then sends the part that
+    fits (`tcp_write_wakeup`), and a loss probe sends new data only if it
+    fits. A write larger than the window is cut at it, less a last piece
+    smaller than a segment that Nagle's algorithm holds
+    (`tcp_mss_split_point`), and segments are at most half the largest
+    window the peer has offered (`tcp_bound_to_half_wnd`), so a small
+    window takes whole ones. The reader's side tells the sender of the room
+    a read frees only once that is at least twice the window it last told
+    it, or the buffer was full.
   - What a side ends with, as it goes into `TIME_WAIT` or its `LAST_ACK`
     ends, is kept for the next connection between the same two addresses
     in its network namespace, as Linux's `tcp_metrics` keeps it
@@ -9693,7 +9718,7 @@ IPv4 address or an IPv6 one (`[::1]`), each with a port or for every port
   - **Readiness**: `poll`, `select` and `epoll` see what Linux's `tcp_poll`
     reports: hung up and writable before connecting, nothing while
     connecting, `POLLIN` with data or at the end of input (with
-    `POLLRDHUP`), `POLLOUT` while the send buffer has room, `POLLHUP` once
+    `POLLRDHUP`), `POLLOUT` once the send buffer's room is at least half of what waits in it, `POLLHUP` once
     both directions are shut, and `POLLERR` while an error waits.
   - **`shutdown`**, `getsockname` (the host's address and port once
     connected), `getpeername`, `bind`, `FIONREAD`/`SIOCINQ` and

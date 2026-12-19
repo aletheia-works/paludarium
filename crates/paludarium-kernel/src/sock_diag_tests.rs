@@ -874,6 +874,37 @@ fn a_closed_socket_counts_in_use_while_its_peer_holds_it() {
     assert_eq!(delta(&mut e), [0, 0, 0, 0]);
 }
 
+/// A closed datagram socket stays in `sockstat`'s `used` and in
+/// `protocols` while what it sent waits unread, though nothing holds it as
+/// its peer, as Linux frees it (`sk_free`) only once its `sk_wmem_alloc`
+/// is back to nothing: until the receiver reads the datagram, or closes.
+#[test]
+fn a_closed_sender_counts_in_use_while_what_it_sent_waits() {
+    let mut e = Env::new();
+    e.ok(UNSHARE, [CLONE_NEWNET, 0, 0, 0, 0, 0]);
+    let start = unix_counts(&mut e);
+    let delta = |e: &mut Env| {
+        let now = unix_counts(e);
+        std::array::from_fn::<isize, 4, _>(|i| now[i] as isize - start[i] as isize)
+    };
+    for read in [true, false] {
+        let receiver = e.socket(SOCK_DGRAM);
+        e.name(b"\0kept");
+        e.ok(BIND, [receiver, NAME, 2 + 5, 0, 0, 0]);
+        let sender = e.socket(SOCK_DGRAM);
+        e.put(VALUE, b"x");
+        e.ok(SENDTO, [sender, VALUE, 1, 0, NAME, 2 + 5]);
+        e.ok(CLOSE, [sender, 0, 0, 0, 0, 0]);
+        assert_eq!(delta(&mut e), [2, 0, 2, 1], "read {read}");
+        if read {
+            e.ok(RECVFROM, [receiver, BUFFER, 16, 0, 0, 0]);
+            assert_eq!(delta(&mut e), [1, 0, 1, 1]);
+        }
+        e.ok(CLOSE, [receiver, 0, 0, 0, 0, 0]);
+        assert_eq!(delta(&mut e), [0, 0, 0, 0], "read {read}");
+    }
+}
+
 /// The closed sockets kept for counting are let go of as sockets are made
 /// (once the list has doubled), not only as `/proc` is read, so a guest
 /// that makes and closes sockets and never reads it does not grow the list.

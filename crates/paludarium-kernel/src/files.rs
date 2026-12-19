@@ -2613,13 +2613,14 @@ fn relative_through_magic_links(c: &Context<'_>, raw: &[u8], p: Vec<u8>) -> Resu
 }
 /// [`Files::named_parent_linked`] for a call that makes or removes the
 /// last name, with a relative `raw` that goes up and into `/proc` or `/dev`
-/// (`../proc/self/cwd/d`), or starts there from a directory, taken through
-/// the magic links before that name as [`name_path`] takes an absolute one
-/// ([`through_to_name`]).
+/// (`../proc/self/cwd/d`), or starts there from a directory, or a path that
+/// a symbolic link leads there (`/tmp/l/self/cwd/d` with `/tmp/l` leading
+/// to `/proc`), taken through the magic links before that name as
+/// [`name_path`] takes an absolute one ([`through_to_name`]).
 fn named_parent_through(c: &Context<'_>, dir: u64, raw: Vec<u8>) -> Result<Vec<u8>, Errno> {
     let relative = raw.first() != Some(&b'/');
-    let p = c.files.named_parent_linked(dir, raw)?;
-    if !relative {
+    let p = c.files.named_parent_linked(dir, raw.clone())?;
+    if !relative && p == c.files.named(dir, raw)? {
         return Ok(p);
     }
     let dotted = generated_dots(c, &p)?;
@@ -4369,9 +4370,13 @@ fn directory_entries(
     old: bool,
 ) -> Result<u64, Errno> {
     let d = c.files.descriptor(fd)?;
-    if d.file.stat()?.mode & 0o170000 != 0o040000 {
+    let stat = d.file.stat()?;
+    if stat.mode & 0o170000 != 0o040000 {
         return Err(Errno::ENOTDIR);
     }
+    // A removed directory lists nothing, not even `.` and `..`, as Linux's
+    // `iterate_dir` gives a dead directory (`IS_DEADDIR`).
+    let removed = stat.links == 0 && !Generated::of(&d.path).kernels();
     // A task's directory lists nothing once the task is gone
     // (`proc_pident_readdir`).
     if proc_task_gone(&d) {
@@ -4379,6 +4384,7 @@ fn directory_entries(
     }
     let task = task_path(c, &d.path);
     let entries = match own_entry(c, &d.path) {
+        _ if removed => Vec::new(),
         _ if tasks::is_root(&d.path) => tasks::root_entries(c),
         _ if let Some(crate::sysctl::Entry::Directory(directory)) =
             crate::sysctl::entry(c, &d.path) =>
@@ -9683,8 +9689,11 @@ fn write_io_with(
         socket.landlock_send(c, None, 0)?;
         let ids = (c.process.credentials.uid, c.process.credentials.gid);
         return write_total(c, file, bytes.len(), nosignal, dontwait, |c, done| {
+            if socket.is_datagram() {
+                return socket.write_as(Some(&mut c.process.fragment), &bytes[done..], ids);
+            }
             socket.sent_through(&mut c.process.fragment, &bytes[done..], |b| {
-                socket.write_as(b, ids)
+                socket.write_as(None, b, ids)
             })
         });
     }
@@ -10084,6 +10093,176 @@ impl FileHandle for PathOnly {
     }
     fn set_flags(&self, _: u32) -> Result<(), Errno> {
         Err(Errno::EBADF)
+    }
+}
+/// The root of a detached copy of a removed file's mount, which
+/// `open_tree(OPEN_TREE_CLONE)` gives: the file itself, which its link in
+/// `/proc/self/fd` names `/ (deleted)` as the root of a mount in no tree,
+/// and an open through that link names the same. No `linkat` names it
+/// (`EXDEV`) and no `move_mount` attaches it, as on Linux, where the
+/// unlinked root keeps the copy out of every tree.
+pub(crate) struct DetachedRoot {
+    file: Arc<dyn FileHandle>,
+    /// What an open through its link opens again: the description the
+    /// copy was made from.
+    source: Arc<dyn FileHandle>,
+    /// The copy's own `O_PATH` descriptor, which `linkat`, `move_mount`
+    /// and another copy know by its type; an open through its link shows
+    /// the file's own type instead.
+    own: bool,
+}
+impl DetachedRoot {
+    /// The copy of `source`, opened `O_PATH` as `file`.
+    pub(crate) fn copy(
+        file: Arc<dyn FileHandle>,
+        source: Arc<dyn FileHandle>,
+    ) -> Arc<dyn FileHandle> {
+        Arc::new(Self {
+            file,
+            source,
+            own: true,
+        })
+    }
+    /// Whether `file` is such a copy's own descriptor.
+    pub(crate) fn is(file: &dyn FileHandle) -> bool {
+        file.as_any().is_some_and(|v| v.is::<Self>())
+    }
+}
+impl FileHandle for DetachedRoot {
+    fn write_lock(&self) -> Option<Arc<std::sync::Mutex<()>>> {
+        self.file.write_lock()
+    }
+    fn position_lock(&self) -> Option<&std::sync::Mutex<()>> {
+        self.file.position_lock()
+    }
+    fn readiness(&self) -> Result<(u32, u64, u64), Errno> {
+        self.file.readiness()
+    }
+    fn keyed_wakeups(&self) -> bool {
+        self.file.keyed_wakeups()
+    }
+    fn as_any(&self) -> Option<&dyn std::any::Any> {
+        if self.own {
+            Some(self)
+        } else {
+            self.file.as_any()
+        }
+    }
+    fn stdio_channel(&self) -> Option<u32> {
+        self.file.stdio_channel()
+    }
+    fn guest_path_hint(&self) -> Option<Vec<u8>> {
+        self.file.guest_path_hint()
+    }
+    fn dentry_path(&self) -> Option<(Vec<u8>, bool)> {
+        self.file.dentry_path()
+    }
+    fn out_of_mount(&self) -> bool {
+        true
+    }
+    fn left_mount(&self) -> Option<(Vec<u8>, Option<Vec<u8>>)> {
+        self.file.left_mount()
+    }
+    fn detached_name(&self) -> Option<(Vec<u8>, bool)> {
+        self.file.detached_name()
+    }
+    fn notify_event(&self, mask: u32) -> bool {
+        self.file.notify_event(mask)
+    }
+    fn leasable(&self) -> bool {
+        self.file.leasable()
+    }
+    fn kept_open_flags(&self) -> u32 {
+        self.file.kept_open_flags()
+    }
+    fn read(&self, buf: &mut [u8]) -> Result<usize, Errno> {
+        self.file.read(buf)
+    }
+    fn write(&self, buf: &[u8]) -> Result<usize, Errno> {
+        self.file.write(buf)
+    }
+    fn seek(&self, offset: i64, whence: u32) -> Result<u64, Errno> {
+        self.file.seek(offset, whence)
+    }
+    fn stat(&self) -> Result<FileStat, Errno> {
+        self.file.stat()
+    }
+    fn truncate(&self, size: u64) -> Result<(), Errno> {
+        self.file.truncate(size)
+    }
+    fn flock(&self, op: u32) -> Result<(), Errno> {
+        self.file.flock(op)
+    }
+    fn flags(&self) -> u32 {
+        self.file.flags()
+    }
+    fn set_flags(&self, flags: u32) -> Result<(), Errno> {
+        self.file.set_flags(flags)
+    }
+    fn with_xattrs(&self, f: &mut dyn FnMut(&mut paludarium_host::Xattrs)) -> Result<(), Errno> {
+        self.file.with_xattrs(f)
+    }
+    fn with_attributes(&self, f: &mut dyn FnMut(&mut u32)) -> Result<(), Errno> {
+        self.file.with_attributes(f)
+    }
+    fn cached_pages(&self, first: u64, last: u64) -> u64 {
+        self.file.cached_pages(first, last)
+    }
+    fn shmem_pages(&self) -> bool {
+        self.file.shmem_pages()
+    }
+    fn huge_placement(&self) -> bool {
+        self.file.huge_placement()
+    }
+    fn set_mode(&self, mode: u32) -> Result<(), Errno> {
+        self.file.set_mode(mode)
+    }
+    fn set_owner(&self, uid: Option<u32>, gid: Option<u32>) -> Result<(), Errno> {
+        self.file.set_owner(uid, gid)
+    }
+    fn set_times(&self, atime: Option<i128>, mtime: Option<i128>) -> Result<(), Errno> {
+        self.file.set_times(atime, mtime)
+    }
+    fn file_system(&self) -> Option<u64> {
+        self.file.file_system()
+    }
+    fn sync(&self) -> Result<(), Errno> {
+        self.file.sync()
+    }
+    fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<usize, Errno> {
+        self.file.read_at(offset, buf)
+    }
+    fn write_at(&self, offset: u64, buf: &[u8]) -> Result<usize, Errno> {
+        self.file.write_at(offset, buf)
+    }
+    fn write_at_unappended(&self, offset: u64, buf: &[u8]) -> Result<usize, Errno> {
+        self.file.write_at_unappended(offset, buf)
+    }
+    fn zero_range(&self, offset: u64, len: u64) -> Result<(), Errno> {
+        self.file.zero_range(offset, len)
+    }
+    fn write_back(&self, offset: u64, buf: &[u8]) -> Result<(), Errno> {
+        self.file.write_back(offset, buf)
+    }
+    fn allocate(&self, offset: u64, len: u64) -> Result<(), Errno> {
+        self.file.allocate(offset, len)
+    }
+    fn charge(&self, offset: u64, len: u64) -> Result<(), Errno> {
+        self.file.charge(offset, len)
+    }
+    fn uncharge(&self, offset: u64, len: u64) {
+        self.file.uncharge(offset, len)
+    }
+    fn fault(&self, offset: u64, order: u8, advised: Option<bool>) -> Result<(), Errno> {
+        self.file.fault(offset, order, advised)
+    }
+    fn reopen(&self, flags: u32) -> Result<Arc<dyn FileHandle>, Errno> {
+        let file = self.source.reopen(flags)?;
+        Ok(Arc::new(Self {
+            file: Arc::clone(&file),
+            source: file,
+            own: false,
+        }))
     }
 }
 pub(crate) struct StandardFile {
@@ -10928,6 +11107,31 @@ pub(crate) fn open_tree_path(
     c.files.fill(fd, opened);
     Ok(u64::from(fd))
 }
+/// [`open_tree_path`] for `OPEN_TREE_CLONE` of a removed file or
+/// directory, the descriptor `d` it ends at: the root of a detached copy of
+/// its mount ([`DetachedRoot`]).
+pub(crate) fn open_tree_copy(
+    c: &mut Context<'_>,
+    (dir, raw): (u64, Vec<u8>),
+    nofollow: bool,
+    cloexec: u64,
+    d: &Descriptor,
+) -> Result<u64, Errno> {
+    let how = if raw.is_empty() {
+        O_EMPTYPATH
+    } else if nofollow {
+        0o400000 // O_NOFOLLOW
+    } else {
+        0
+    };
+    let flags = u64::from(O_PATH | how) | cloexec;
+    let (fd, mut opened) = open_with(c, dir, raw, flags, 0, 0, true)?;
+    opened.opened = Some(OPEN_TREE);
+    opened.file = DetachedRoot::copy(opened.file, Arc::clone(&d.file));
+    let fd = fd.ok_or(Errno::EBADF)?;
+    c.files.fill(fd, opened);
+    Ok(u64::from(fd))
+}
 /// The descriptor whose file no path names (a memfd, a pipe, a socket or a
 /// removed file) that the walk to `raw` from `dir` ends at through its link
 /// in a process's `fd` directory, its last link followed with `follow`, or
@@ -11004,6 +11208,17 @@ pub(crate) fn open_with(
     }
     let flags = flags & !u64::from(O_EMPTYPATH);
     if raw.is_empty() && asked & O_EMPTYPATH != 0 {
+        return open_empty(c, dir, asked, mode, resolve, reserve);
+    }
+    // `.` from a descriptor of a removed directory, which no path names:
+    // the directory itself, where Linux's walk stays.
+    if raw == b"."
+        && dir as i32 != -100
+        && let Ok(d) = c.files.descriptor(dir)
+        && let Ok(stat) = d.file.stat()
+        && stat.mode & 0o170000 == 0o040000
+        && stat.links == 0
+    {
         return open_empty(c, dir, asked, mode, resolve, reserve);
     }
     let regular = resolve & OPENAT2_REGULAR != 0;
@@ -12820,8 +13035,12 @@ fn linked_generated(
     error: Errno,
 ) -> Result<(FileStat, u64, u32, Vec<u8>), Errno> {
     let target = generated_target(c, p, follow, error)?;
-    let (stat, device, block_size) = generated_stat(c, &target, follow)?.ok_or(error)?;
-    Ok((stat, device, block_size, target))
+    if let Some((stat, device, block_size)) = generated_stat(c, &target, follow)? {
+        return Ok((stat, device, block_size, target));
+    }
+    // A link of `/proc` on the way led out of the generated files.
+    let stat = c.files.fs().metadata(&target, follow).map_err(|_| error)?;
+    Ok((stat, device(c, &target), path_block_size(&target), target))
 }
 /// The generated path a symbolic link on the way of `p` leads to
 /// ([`into_generated`]) when the file system's own lookup of `p` failed
@@ -12836,14 +13055,50 @@ fn generated_target(
     if error != Errno::ENOENT && error != Errno::ENOTDIR {
         return Err(error);
     }
-    let target = into_generated(&*c.files.fs(), p, follow).ok_or(error)?;
+    let target = through_generated_links(c, p, follow)?.ok_or(error)?;
+    // The jump leaves the trailing slash behind; it still asks for a
+    // directory, wherever the walk ends.
     if p.ends_with(b"/") {
-        let (stat, ..) = generated_stat(c, &target, true)?.ok_or(error)?;
-        if stat.mode & 0o170000 != 0o040000 {
+        let mode = if Generated::of(&target).kernels() {
+            generated_stat(c, &target, true)?.ok_or(error)?.0.mode
+        } else {
+            c.files
+                .fs()
+                .metadata(&target, true)
+                .map_err(|_| error)?
+                .mode
+        };
+        if mode & 0o170000 != 0o040000 {
             return Err(Errno::ENOTDIR);
         }
     }
     Ok(target)
+}
+/// Where `p` leads when a symbolic link on the way goes into `/dev` or
+/// `/proc` ([`into_generated`]), jumping through the links there
+/// (`/proc/self/cwd/name`) as the path written out does, and following
+/// the symbolic links of the file system the jump lands on: the generated
+/// path, or the file system's path the walk ends at. `None` when no link
+/// leads into them.
+fn through_generated_links(
+    c: &Context<'_>,
+    p: &[u8],
+    follow: bool,
+) -> Result<Option<Vec<u8>>, Errno> {
+    let mut p = p.to_vec();
+    let mut reached = None;
+    for _ in 0..40 {
+        let Some(target) = into_generated(&*c.files.fs(), &p, follow) else {
+            return Ok(reached);
+        };
+        let jumped = through_magic_links(c, generated_dots(c, &target)?)?;
+        if Generated::of(&jumped).kernels() || c.files.fs().metadata(&jumped, follow).is_ok() {
+            return Ok(Some(jumped));
+        }
+        reached = Some(jumped.clone());
+        p = jumped;
+    }
+    Err(Errno(40)) // ELOOP
 }
 /// Where `path` leads when a symbolic link on the way (its last one only
 /// with `follow`) goes into `/dev` or `/proc`, which no file system here

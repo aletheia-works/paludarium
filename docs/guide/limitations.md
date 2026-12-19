@@ -211,9 +211,11 @@ still follow 7.0 and are moving to master
   process (`EACCES`), as a lookup of a name there does here too.
 - **`/proc/<pid>/pagemap`, in part**: its entries come from the
   emulator's page entries, as `smaps`'s counts do. A page of a loaded
-  program's segment, which has no page cache, is mapped exclusively
-  (bit 56) by each process that runs the program until a `fork` shares it,
-  where Linux's page cache page is shared by them. The frame number is 0 for every reader, also one
+  program's segment is one of its `execve`'s own page cache, which its
+  forks share, not the file's: processes of separate `execve`s of the
+  program each map it exclusively (bit 56), where Linux's page cache page
+  is shared by them. Using the file's page cache there is being
+  implemented. The frame number is 0 for every reader, also one
   with `CAP_SYS_ADMIN`, to whom Linux shows the physical frame; and
   user space ends at 2^47 bytes, as with 4-level page tables.
 - **`PAGEMAP_SCAN`, in part**:
@@ -301,11 +303,7 @@ still follow 7.0 and are moving to master
   differential tests do not compare sizes, which depend on the build.
   TCP's and UDP's `memory` is 0, as no socket here takes memory of its
   protocol's, and TCP is never under memory pressure; every `module` is `kernel`, as on
-  those runners, where MCTP is built in. On
-  Linux, a closed AF_UNIX socket whose sent datagrams wait unread stays in
-  use, in `sockstat`'s `used` and in `protocols`, until they are read; here
-  it goes when it is closed, unless a socket still holds it as its peer.
-  Counting it until they are read is being implemented. Of `snmp` and `snmp6`, only TCP's, UDP's and ICMP's counters
+  those runners, where MCTP is built in. Of `snmp` and `snmp6`, only TCP's, UDP's and ICMP's counters
   and IP's `OutNoRoutes` count, and the rest are 0: IP's packets; ICMP's
   `OutErrors` and `InCsumErrors`, as no message here fails to go or is
   corrupted; TCP's `InCsumErrors`, as no segment is corrupted; and UDP's
@@ -383,11 +381,7 @@ still follow 7.0 and are moving to master
   move that shrinks memory for what it drops, gives 0 for an `msync`
   whose length rounds up past the top (`ENOMEM`), and makes what
   `MREMAP_DONTUNMAP` moves next to the place it left one VMA with it if the
-  two are alike, which master (since its 838bb60dc215) keeps apart. A change that splits one VMA
-  twice (`mprotect`, `madvise`, `mlock`, `mseal`, `prctl(PR_SET_VMA)` or a
-  `userfaultfd` registration or its end), of which only the second split is
-  refused, leaves that VMA whole, where Linux keeps the first split: two
-  VMAs that are alike, which the mappings here cannot tell from one.
+  two are alike, which master (since its 838bb60dc215) keeps apart.
   A write of 2 to `fs/suid_dumpable` logs nothing, where Linux logs that 2
   wants an absolute or pipe `kernel.core_pattern`; there is no
   `kernel.core_pattern` here, and its `core` is never one, so a process left
@@ -517,11 +511,6 @@ still follow 7.0 and are moving to master
   as `/proc/self/cwd`) from its target.
   `fchroot` of a removed directory's descriptor is `ENOENT`, where Linux
   makes it the root.
-  Being fixed: a path that a symbolic link leads into `/proc`
-  (`/tmp/l/self/cwd/f` with `/tmp/l` leading to `/proc`, or a link to
-  `/proc/self/cwd/f`) does not go through the links of `/proc/self/fd`,
-  `/proc/self/cwd` and `/proc/self/exe` in the file calls (`stat`, `access` and others:
-  `ENOENT`), where Linux jumps through them; a Unix socket's address does.
 - **Names in `/dev`, in part**: root makes, removes, links and renames
   names of its own in `/dev` for the whole machine, as devtmpfs keeps them,
   but the kernel's own names there (`/dev/null` and the like) can be
@@ -659,7 +648,8 @@ still follow 7.0 and are moving to master
     MSS and reordering Linux starts with. What Linux's TCP measures or
     tunes takes the values of a loopback connection in the simplest case:
     the round trip (30 µs) and the timeout, rates and pacing it gives, and
-    the windows, which never grow, so the send MSS stays 32 KiB and no
+    the windows, which never grow, so the send MSS stays 32 KiB (or half
+    the largest window the peer has offered, if that is less) and no
     acknowledgement goes for a grown window; the window scale its handshake
     offered stays. The segments, and so what waits in the sender and how
     long, are Linux's ([Network](./features#network)) while the
@@ -812,11 +802,12 @@ still follow 7.0 and are moving to master
   into it are not yet acknowledged or read. A received buffer holds its
   page here until its last byte is read; Linux frees one once it is read
   whole, and joins received buffers in ways not followed here, so a page
-  can start again sooner or later there. UDP's and IPv6's paged appends,
-  which take from the same page fragment on Linux, do not move it here,
-  and the 4 KiB page Linux falls back to when it has no 32 KiB one is not
-  followed. A connection the host carries is cut into pieces of 32768
-  bytes. A datagram longer than its
+  can start again sooner or later there. A UDP datagram too long for one
+  buffer's head copies its bytes into the same page and holds it until it
+  is read, as on Linux; one read is taken as freeing it at once, where
+  Linux may free it a little after the read returns. The 4 KiB page Linux
+  falls back to when it has no 32 KiB one is not followed. A connection the
+  host carries is cut into pieces of 32768 bytes. A datagram longer than its
   socket ever sends (UDP, netlink, an AF_UNIX datagram or packet socket) is
   `EMSGSIZE` before a byte of it is read, as on Linux: only the checks Linux
   makes first come before it, such as an IPv6 route, netlink's permission
@@ -831,6 +822,12 @@ still follow 7.0 and are moving to master
   where Linux reads up to the page. Each of these `EFAULT`s counts one
   `page-faults`, as a copy that faults does, where Linux counts none when
   it does not fault (a read whose data does not reach the page).
+- **Corking a UDP datagram, and UDP segmentation offload (in progress)**:
+  `MSG_MORE` and `UDP_CORK` do not hold a datagram back for more to be
+  added, and `UDP_SEGMENT` does not cut one into segments: each send goes
+  as a datagram of its own. On Linux, what such a send adds is copied into
+  the thread's page fragment, which a later TCP send goes on in. These are
+  to be implemented.
 - **Two answers of AF_UNIX sockets that Linux 7.0 gives otherwise**: they
   follow Linux master, so the differential tests leave them out and unit
   tests check them. `SO_PEERPIDFD` with a length under 4 is `EINVAL`
@@ -1740,11 +1737,6 @@ still follow 7.0 and are moving to master
     before any range (`EINVAL`), as Linux master does; the CI's kernel
     checks it with each range, so with no ranges, or only empty ones, it
     gives 0 there.
-  - In a child of `fork`, `move_pages` shows a page of a program's own
-    ELF segment that the loader wrote and nothing wrote since as there,
-    where Linux copies no page table of a VMA without an `anon_vma`
-    (`-ENOENT` until the child touches the page): the loader's copy is
-    the only one the page has here.
   - A program's ELF segments are backed by the bytes the loader read at
     `execve`. The program's own file cannot be written while it runs
     (`ETXTBSY`), but Linux gives its interpreter's back for writing once it
@@ -1985,8 +1977,7 @@ still follow 7.0 and are moving to master
   `nosymfollow` on a proc file system or on a bind mount of what is
   generated in `/proc` or `/dev` (or with `mount_setattr` on a tree that has
   one), proc's own options (`hidepid`, `gid`, `subset`), `open_tree`'s copy
-  of a descriptor's link to a removed file (Linux copies a mount of the file
-  itself), `open_tree`'s copy of a link itself in `/proc` or `/dev`
+  of a link itself in `/proc` or `/dev`
   (`AT_SYMLINK_NOFOLLOW`), and a namespace with `/proc` or `/dev` as its
   root (`OPEN_TREE_NAMESPACE`, and `FSMOUNT_NAMESPACE` of a proc file
   system), give `EOPNOTSUPP`, so a program learns they are not supported, as
@@ -2286,9 +2277,9 @@ still follow 7.0 and are moving to master
   finds running, which depends on the CPU the timer was armed on and the one
   each thread runs on.
 - **epoll's ready list, in part**: an epoll lists the files it watches in
-  the order they woke, as Linux's ready list does, only for eventfds,
-  pseudo-terminals and the `hostname` and `domainname` files of
-  `/proc/sys/kernel`. Another file that
+  the order they woke, as Linux's ready list does, only for eventfds, pipes,
+  `AF_UNIX` sockets other than a listening one, pseudo-terminals, and the
+  `hostname` and `domainname` files of `/proc/sys/kernel`. Another file that
   woke since the epoll last looked goes on the list as the epoll finds it,
   after those, in descriptor order, where Linux lists it as it wakes; this
   is being implemented.
@@ -2303,9 +2294,6 @@ still follow 7.0 and are moving to master
   Features), with these differences from Linux:
   - The raised priority shows only in `/proc/<pid>/stat`: the emulator
     does not schedule by priority, so the owner does not run sooner.
-  - Of the waiters for an owner's several locks, the one that lends its
-    priority is, among equals, the one that came first. Linux takes the
-    one that became first of its lock first.
   - Deadline tasks all rank the same among the waiters. Linux orders them by
     their deadlines.
 - **The vDSO's robust futex unlock functions**: they and the clearing of
@@ -2784,10 +2772,10 @@ still follow 7.0 and are moving to master
   mounted in the guest shows that file under other numbers, and a device's
   `st_rdev` is 0, as a host device's number is not passed on. `tee` and
   `vmsplice` take no stream, even one with a pipe behind it (`EINVAL` and
-  `EBADF`), where on Linux that stream is the pipe itself. A Windows host shows only a regular
-  file's or a directory's type, with size, owner and time 0, and no
-  position (`lseek`, `pread64` and `pwrite64` are `ESPIPE`, and an offset
-  for it in `splice` is `EINVAL`).
+  `EBADF`), where on Linux that stream is the pipe itself. A Windows host
+  shows only a regular file's or a directory's type, with size, owner and
+  time 0, and no position (`lseek`, `pread64` and `pwrite64` are `ESPIPE`,
+  and an offset for it in `splice` is `EINVAL`).
 - **Core files**: a core is written as with the kernel's default
   `core_pattern` (`core` in the working directory); a host that pipes cores to
   a crash handler (systemd-coredump, apport) is not modelled.

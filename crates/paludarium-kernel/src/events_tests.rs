@@ -3821,8 +3821,12 @@ fn loopback_buffers_follow_the_sizes_the_guest_sets() {
     let client = loopback_client(&mut f, port);
     let server = f.ret(43, [listener, 0, 0, 0, 0, 0]);
     let whole = 2 * paludarium_host::net::BUFFER as u64;
-    assert_eq!(fill(&mut f, client), whole);
-    assert_eq!(drain(&mut f, server), whole);
+    // All but the last of the receive window, which, smaller than a
+    // segment, waits for the probe timer (`tcp_snd_wnd_test`) and so keeps
+    // that much of the send buffer; reading takes it all.
+    let sent = fill(&mut f, client);
+    assert!(sent < whole && sent > whole - 65536, "{sent}");
+    assert_eq!(drain(&mut f, server), sent);
     // SO_SNDBUF 4096 (8192 doubled) on the client, SO_RCVBUF 4096 on the
     // listener, which its connections take: 8192 waiting, 4096 arrived.
     let small = f.ret(41, [2, 1, 0, 0, 0, 0]);
@@ -4807,11 +4811,14 @@ fn an_async_tcp_socket_signals_its_owner() {
     assert_eq!(taken(&f), [(2, 0x304)]);
     stream.receive(b"abc");
     assert_eq!(taken(&f), [(1, 0x41)]);
-    // A full buffer found by a write makes room signal POLL_OUT, once.
+    // A full buffer found by a write signals POLL_OUT once the room is
+    // half of what waits, and only once.
     let big = vec![0; paludarium_host::net::BUFFER];
     f.mem.write(GuestAddr(DATA + 0x400), &big[..4096]).unwrap();
     while f.ret(44, [fd, DATA + 0x400, 4096, 0x40, 0, 0]) == 4096 {}
-    stream.take(10);
+    stream.take(paludarium_host::net::BUFFER / 4);
+    assert_eq!(taken(&f), []);
+    stream.take(paludarium_host::net::BUFFER / 8);
     stream.take(10);
     assert_eq!(taken(&f), [(2, 0x304)]);
     assert_eq!(f.ret(48, [fd, 1, 0, 0, 0, 0]), 0);

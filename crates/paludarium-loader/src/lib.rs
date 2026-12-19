@@ -411,13 +411,12 @@ fn map_segments(
                 _keep: keep.cloned(),
                 size,
             };
-            mem.back_with_file(
-                page_start,
-                file_end.0 - page_start.0,
-                Arc::new(source),
-                offset,
-            )
-            .map_err(LoadError::Errno)?;
+            // The segment's own page cache, which a fork shares: a page
+            // nothing wrote is the cache's, as Linux maps a file's page-cache
+            // page, until the mapping writes it.
+            let cache = paludarium_mmu::SharedPages::new().with_source(Arc::new(source));
+            mem.back_with_cache(page_start, file_end.0 - page_start.0, &cache, offset)
+                .map_err(LoadError::Errno)?;
         }
         // The file pages come in from the file as they are touched, as
         // Linux maps them; only the bss part of the last one is cleared now,

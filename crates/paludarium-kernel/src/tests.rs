@@ -23460,6 +23460,115 @@ fn statmount_and_listmount_by_unique_ids() {
     assert_eq!(f.mem.read_u64(GuestAddr(out + 144)).unwrap(), listed[2]);
 }
 
+/// `OPEN_TREE_CLONE` of a removed file or directory copies a mount whose
+/// root is that file, as Linux does: a descriptor of the same file, which
+/// its link names `/ (deleted)`, that a link through `/proc/self/fd`
+/// reopens, that no `linkat` names (`EXDEV`) and that `move_mount` attaches
+/// nowhere (`ENOENT`, onto a directory `EINVAL`). A removed directory's
+/// copy lists nothing and takes no new name (`ENOENT`).
+#[test]
+fn open_tree_copies_a_removed_file_and_directory() {
+    let mut f = fixture();
+    let fdcwd = (-100i64) as u64;
+    let (empty, clone, recursive) = (0x1000, 1, 0x8000);
+    let link = |f: &mut Fixture, fd: u64| -> Vec<u8> {
+        let p = put(f, 0x300, format!("/proc/self/fd/{fd}").as_bytes());
+        let n = f.ret(89, &[p, DATA + 0x400, 256]);
+        assert!((n as i64) >= 0, "readlink {fd}: {}", n as i64);
+        let mut out = vec![0; n as usize];
+        f.mem.read(GuestAddr(DATA + 0x400), &mut out).unwrap();
+        out
+    };
+    let stat = |f: &mut Fixture, fd: u64| -> (u64, u64) {
+        assert_eq!(f.ret(5, &[fd, DATA + 0x600]), 0);
+        (
+            f.mem.read_u64(GuestAddr(DATA + 0x608)).unwrap(),
+            f.mem.read_u64(GuestAddr(DATA + 0x610)).unwrap(),
+        )
+    };
+    let nothing = put(&mut f, 0x10, b"");
+    let v = put(&mut f, 0x20, b"/tmp/v");
+    let fd = f.ret(2, &[v, 0o102, 0o644]);
+    assert!((fd as i64) >= 0);
+    f.mem.write(GuestAddr(DATA + 0x700), b"hello").unwrap();
+    assert_eq!(f.ret(1, &[fd, DATA + 0x700, 5]), 5);
+    let (inode, _) = stat(&mut f, fd);
+    assert_eq!(f.ret(87, &[v]), 0);
+    // Without a copy, the file itself.
+    let plain = f.ret(428, &[fd, nothing, empty]);
+    assert!((plain as i64) >= 0, "{}", plain as i64);
+    assert_eq!(link(&mut f, plain), b"/tmp/v (deleted)");
+    let deep = f.ret(428, &[fd, nothing, empty | clone | recursive]);
+    assert!((deep as i64) >= 0, "{}", deep as i64);
+    let by_link = put(&mut f, 0x40, format!("/proc/self/fd/{fd}").as_bytes());
+    let via = f.ret(428, &[fdcwd, by_link, clone]);
+    assert!((via as i64) >= 0, "{}", via as i64);
+    assert_eq!(link(&mut f, via), b"/ (deleted)");
+    let copy = f.ret(428, &[fd, nothing, empty | clone]);
+    assert!((copy as i64) >= 0, "{}", copy as i64);
+    assert_eq!(stat(&mut f, copy), (inode, 0));
+    assert_eq!(link(&mut f, copy), b"/ (deleted)");
+    let again = f.ret(428, &[copy, nothing, empty | clone]);
+    assert!((again as i64) >= 0, "{}", again as i64);
+    assert_eq!(link(&mut f, again), b"/ (deleted)");
+    // Reopened through its link, the data and the name are the copy's.
+    let by_copy = put(&mut f, 0x60, format!("/proc/self/fd/{copy}").as_bytes());
+    let opened = f.ret(2, &[by_copy, 2, 0]);
+    assert!((opened as i64) >= 0, "{}", opened as i64);
+    assert_eq!(f.ret(17, &[opened, DATA + 0x780, 5, 0]), 5);
+    let mut read = [0u8; 5];
+    f.mem.read(GuestAddr(DATA + 0x780), &mut read).unwrap();
+    assert_eq!(&read, b"hello");
+    assert_eq!(link(&mut f, opened), b"/ (deleted)");
+    let re = put(&mut f, 0x80, b"/tmp/re");
+    assert_eq!(
+        f.ret(265, &[copy, nothing, fdcwd, re, empty]),
+        errno(Errno(18)) // EXDEV
+    );
+    // Attached nowhere.
+    let (dt, t) = (put(&mut f, 0xa0, b"/tmp/dt"), put(&mut f, 0xc0, b"/tmp/t"));
+    assert_eq!(f.ret(83, &[dt, 0o755]), 0);
+    assert!((f.ret(2, &[t, 0o101, 0o644]) as i64) >= 0);
+    let from_empty = 4;
+    assert_eq!(
+        f.ret(429, &[copy, nothing, fdcwd, dt, from_empty]),
+        errno(Errno::EINVAL)
+    );
+    assert_eq!(
+        f.ret(429, &[copy, nothing, fdcwd, t, from_empty]),
+        errno(Errno::ENOENT)
+    );
+    // A removed directory.
+    let g = put(&mut f, 0xe0, b"/tmp/g");
+    assert_eq!(f.ret(83, &[g, 0o755]), 0);
+    let dir = f.ret(2, &[g, 0o200000, 0]);
+    assert!((dir as i64) >= 0);
+    let (dir_inode, _) = stat(&mut f, dir);
+    assert_eq!(f.ret(84, &[g]), 0);
+    let dcopy = f.ret(428, &[dir, nothing, empty | clone]);
+    assert!((dcopy as i64) >= 0, "{}", dcopy as i64);
+    assert_eq!(stat(&mut f, dcopy), (dir_inode, 0));
+    assert_eq!(link(&mut f, dcopy), b"/ (deleted)");
+    let x = put(&mut f, 0x100, b"x");
+    assert_eq!(f.ret(258, &[dcopy, x, 0o755]), errno(Errno::ENOENT));
+    assert_eq!(f.ret(257, &[dcopy, x, 0o101, 0o644]), errno(Errno::ENOENT));
+    let dot = put(&mut f, 0x110, b".");
+    let listing = f.ret(257, &[dcopy, dot, 0o200000, 0]);
+    assert!((listing as i64) >= 0, "{}", listing as i64);
+    assert_eq!(f.ret(217, &[listing, DATA + 0x800, 0x400]), 0);
+    assert_eq!(
+        f.ret(429, &[dcopy, nothing, fdcwd, dt, from_empty]),
+        errno(Errno::ENOENT)
+    );
+    // The kernel's internal mounts still copy nothing.
+    let pipe = DATA + 0x900;
+    assert_eq!(f.ret(22, &[pipe]), 0);
+    let read_end = f.mem.read_u64(GuestAddr(pipe)).unwrap() & 0xffff_ffff;
+    assert_eq!(
+        f.ret(428, &[read_end, nothing, empty | clone]),
+        errno(Errno::EINVAL)
+    );
+}
 /// `open_tree` gives a descriptor of a file or of a detached copy of its
 /// mount, which `move_mount` attaches; a copy no one attached goes with
 /// its descriptor.
@@ -24189,6 +24298,126 @@ fn relative_names_through_proc_links() {
     assert!((fd as i64) >= 0, "creat");
     let p = s(&mut f, b"/tmp/o");
     assert_eq!(f.ret(4, &[p, DATA + 0x400]), 0);
+}
+/// A path that a symbolic link leads into `/proc` jumps through the links
+/// there as the path written out does: `/tmp/l/self/cwd/f` with `/tmp/l`
+/// leading to `/proc`, and a link to `/proc/self/cwd/f` or to
+/// `/proc/self/cwd`, absolute and relative, as Linux's walk follows a
+/// symbolic link and then jumps.
+#[test]
+fn symbolic_links_into_proc_jump_its_links() {
+    let mut f = fixture();
+    let s = |f: &mut Fixture, text: &[u8]| -> u64 {
+        let mut bytes = text.to_vec();
+        bytes.push(0);
+        f.mem.write(GuestAddr(DATA), &bytes).unwrap();
+        DATA
+    };
+    let at = (-100i64) as u64;
+    let ino = |f: &mut Fixture| -> u64 {
+        let mut b = [0u8; 8];
+        f.mem.read(GuestAddr(DATA + 0x408), &mut b).unwrap();
+        u64::from_le_bytes(b)
+    };
+    let p = s(&mut f, b"/tmp/f");
+    let fd = f.ret(2, &[p, 0o101, 0o644]);
+    assert!((fd as i64) >= 0);
+    let p = s(&mut f, b"/tmp/f");
+    assert_eq!(f.ret(4, &[p, DATA + 0x400]), 0);
+    let file = ino(&mut f);
+    let p = s(&mut f, b"/tmp");
+    let tmp = f.ret(2, &[p, 0o2200000, 0]);
+    assert!((tmp as i64) >= 0);
+    let fd_link = format!("/proc/self/fd/{tmp}");
+    for (target, name) in [
+        (&b"/proc"[..], &b"/tmp/l"[..]),
+        (b"../proc", b"/tmp/r"),
+        (b"/proc/self/cwd/f", b"/tmp/s"),
+        (b"/proc/self/cwd", b"/tmp/c"),
+        (fd_link.as_bytes(), b"/tmp/t"),
+    ] {
+        let q = DATA + 0x200;
+        f.mem
+            .write(GuestAddr(q), &[name, &b"\0"[..]].concat())
+            .unwrap();
+        let p = s(&mut f, target);
+        assert_eq!(f.ret(88, &[p, q]), 0);
+    }
+    let p = s(&mut f, b"/tmp");
+    assert_eq!(f.ret(80, &[p]), 0);
+    for path in [
+        &b"/tmp/l/self/cwd/f"[..],
+        b"l/self/cwd/f",
+        b"r/self/cwd/f",
+        b"/tmp/s",
+        b"s",
+        b"/tmp/c/f",
+        b"c/f",
+        b"t/f",
+        b"c/c/f",
+    ] {
+        let name = String::from_utf8_lossy(path).to_string();
+        let p = s(&mut f, path);
+        assert_eq!(f.ret(262, &[at, p, DATA + 0x400, 0]), 0, "stat {name}");
+        assert_eq!(ino(&mut f), file, "stat {name}");
+        let p = s(&mut f, path);
+        assert_eq!(f.ret(269, &[at, p, 0, 0]), 0, "access {name}");
+        let opened = f.ret(257, &[at, p, 0, 0]);
+        assert!((opened as i64) >= 0, "open {name}");
+        f.ret(3, &[opened]);
+    }
+    let p = s(&mut f, b"/tmp/s");
+    assert_eq!(f.ret(262, &[at, p, DATA + 0x400, 0x100]), 0, "lstat");
+    assert_ne!(ino(&mut f), file, "lstat finds the link");
+    let p = s(&mut f, b"c");
+    assert_eq!(f.ret(80, &[p]), 0, "chdir");
+    let n = f.ret(79, &[DATA + 0x1000, 256]);
+    let mut out = vec![0; n as usize];
+    f.mem.read(GuestAddr(DATA + 0x1000), &mut out).unwrap();
+    assert_eq!(out, b"/tmp\0");
+    let p = s(&mut f, b"c/d");
+    assert_eq!(f.ret(258, &[at, p, 0o755]), 0, "mkdirat");
+    let p = s(&mut f, b"/tmp/d");
+    assert_eq!(f.ret(4, &[p, DATA + 0x400]), 0);
+    let p = s(&mut f, b"/tmp/l/self/cwd/d");
+    assert_eq!(f.ret(263, &[at, p, 0x200]), 0, "rmdir");
+    let p = s(&mut f, b"/tmp/c/n");
+    let made = f.ret(257, &[at, p, 0o101, 0o644]);
+    assert!((made as i64) >= 0, "creat");
+    let p = s(&mut f, b"/tmp/n");
+    assert_eq!(f.ret(4, &[p, DATA + 0x400]), 0);
+    // A trailing slash after a file the jump reaches is ENOTDIR, a target
+    // that is missing ENOENT, and links that lead to each other ELOOP.
+    for path in [&b"/tmp/l/self/cwd/f/"[..], b"/tmp/c/f/", b"/tmp/s/", b"s/"] {
+        let name = String::from_utf8_lossy(path).to_string();
+        let p = s(&mut f, path);
+        let got = f.ret(262, &[at, p, DATA + 0x400, 0]);
+        assert_eq!(got, errno(Errno::ENOTDIR), "stat {name}");
+    }
+    for (target, name) in [
+        (&b"/proc/self/cwd/missing"[..], &b"/tmp/g"[..]),
+        (b"/proc/self/cwd/b", b"/tmp/a"),
+        (b"/proc/self/cwd/a", b"/tmp/b"),
+    ] {
+        let q = DATA + 0x200;
+        f.mem
+            .write(GuestAddr(q), &[name, &b"\0"[..]].concat())
+            .unwrap();
+        let p = s(&mut f, target);
+        assert_eq!(f.ret(88, &[p, q]), 0);
+    }
+    let p = s(&mut f, b"/tmp/g");
+    assert_eq!(
+        f.ret(262, &[at, p, DATA + 0x400, 0]),
+        errno(Errno::ENOENT),
+        "dangling"
+    );
+    let p = s(&mut f, b"/tmp/a");
+    assert_eq!(
+        f.ret(262, &[at, p, DATA + 0x400, 0]),
+        errno(Errno(40)),
+        "loop"
+    );
 }
 /// `setns` into a mount namespace leaves failfs's root for that
 /// namespace's root, as `mntns_install` sets the root and working
@@ -28368,6 +28597,145 @@ fn a_tcp_send_goes_on_in_the_page_its_thread_left_while_it_is_held() {
         let start = f.thread.state.fragment.start();
         assert_eq!(f.thread.state.clone().fragment.start(), 0, "{case}");
         assert_eq!(start > 0, sent != EFAULT || !read, "{case}");
+    }
+}
+
+/// A UDP datagram whose packet's head would be too long for one buffer
+/// copies its bytes into its thread's page fragment, and holds it while it
+/// waits to be read, as a TCP send does: a TCP send that faults after it
+/// goes on in the page, and counts the pieces before the fault from there.
+/// IPv4's go there from 16005 bytes, IPv6's from 15992; an IPv6 one too long
+/// for the loopback's MTU puts the first fragment's 65480 bytes there.
+#[test]
+fn a_long_udp_datagram_holds_its_thread_s_page_until_it_is_read() {
+    const EFAULT: u64 = (-14i64) as u64;
+    const MSG_DONTWAIT: u64 = 0x40;
+    const MSG_PEEK: u64 = 0x2;
+    // What comes before B's send that faults at 28672: what A's
+    // connection leaves unread first, how the datagram goes, and how
+    // long it is.
+    #[derive(Clone, Copy, Debug)]
+    enum Then {
+        Unread,
+        Read,
+        Peeked,
+        ToNone,
+        FaultsAt(u64),
+        TcpThenRead,
+    }
+    let rows = [
+        (0, 2, Then::Unread, 16004, EFAULT),
+        (0, 2, Then::Unread, 16005, 16763),
+        (0, 2, Then::Unread, 20000, 12768),
+        (0, 2, Then::Unread, 40000, 25536),
+        (0, 2, Then::Unread, 65507, EFAULT),
+        (0, 10, Then::Unread, 15991, EFAULT),
+        (0, 10, Then::Unread, 15992, 16776),
+        (0, 10, Then::Unread, 20000, 12768),
+        (0, 10, Then::Unread, 65500, 56),
+        (0, 10, Then::Unread, 65527, 56),
+        (0, 2, Then::Read, 20000, EFAULT),
+        (0, 2, Then::Peeked, 20000, 12768),
+        (0, 2, Then::ToNone, 20000, EFAULT),
+        (8192, 2, Then::ToNone, 20000, 4576),
+        (8192, 2, Then::FaultsAt(28672), 30000, EFAULT),
+        (8192, 2, Then::FaultsAt(20480), 30000, 24576),
+        (0, 2, Then::TcpThenRead, 20000, 8672),
+    ];
+    for (before, family, then, len, sent) in rows {
+        let case = format!("{before} {family} {then:?} {len}");
+        let mut f = fixture();
+        let (a, _a_peer) = transmit_stamps::connected(&mut f, 0);
+        // A second connection beside it.
+        let l = f.ret(41, &[2, 1, 0]);
+        let mut listener = [0; 16];
+        listener[0] = 2;
+        listener[4..8].copy_from_slice(&[127, 0, 0, 1]);
+        let at = DATA + 0x500;
+        f.mem.write(GuestAddr(at), &listener).unwrap();
+        assert_eq!(f.ret(49, &[l, at, 16]), 0);
+        f.mem
+            .write(GuestAddr(at + 16), &16u32.to_le_bytes())
+            .unwrap();
+        assert_eq!(f.ret(51, &[l, at, at + 16]), 0);
+        assert_eq!(f.ret(50, &[l, 1]), 0);
+        let b = f.ret(41, &[2, 1, 0]);
+        assert_eq!(f.ret(42, &[b, at, 16]), 0);
+        let b_peer = f.ret(43, &[l, 0, 0]);
+        assert!((b_peer as i64) >= 0);
+        let big = DATA + 0x100;
+        f.mem
+            .write(GuestAddr(big), &(4i32 << 20).to_le_bytes())
+            .unwrap();
+        for socket in [a, b, b_peer] {
+            assert_eq!(f.ret(54, &[socket, 1, 7, big, 4]), 0);
+            assert_eq!(f.ret(54, &[socket, 1, 8, big, 4]), 0);
+        }
+        // A receiver bound on the loopback, and a sender connected to it.
+        let name = DATA + 0x400;
+        let mut address = [0u8; 28];
+        address[0] = family as u8;
+        let length = if family == 2 {
+            address[4..8].copy_from_slice(&[127, 0, 0, 1]);
+            16
+        } else {
+            address[23] = 1;
+            28
+        };
+        f.mem.write(GuestAddr(name), &address).unwrap();
+        let rx = f.ret(41, &[family, 2, 0]);
+        assert_eq!(f.ret(54, &[rx, 1, 8, big, 4]), 0, "{case}");
+        assert_eq!(f.ret(49, &[rx, name, length]), 0, "{case}");
+        f.mem
+            .write(GuestAddr(name + 28), &(length as u32).to_le_bytes())
+            .unwrap();
+        assert_eq!(f.ret(51, &[rx, name, name + 28]), 0, "{case}");
+        let tx = f.ret(41, &[family, 2, 0]);
+        assert_eq!(f.ret(54, &[tx, 1, 7, big, 4]), 0, "{case}");
+        assert_eq!(f.ret(42, &[tx, name, length]), 0, "{case}");
+        if matches!(then, Then::ToNone) {
+            assert_eq!(f.ret(3, &[rx]), 0, "{case}");
+        }
+        let base = f.ret(9, &[0, 0x10_0000, 3, 0x22, u64::MAX, 0]);
+        let into = f.ret(9, &[0, 0x2_0000, 3, 0x22, u64::MAX, 0]);
+        if before > 0 {
+            let got = f.ret(44, &[a, base, before, MSG_DONTWAIT, 0, 0]);
+            assert_eq!(got, before, "{case}");
+        }
+        let datagram = match then {
+            Then::FaultsAt(hole) => {
+                assert_eq!(f.ret(10, &[base + hole, 0x1000, 0]), 0);
+                let got = f.ret(44, &[tx, base, len, MSG_DONTWAIT, 0, 0]);
+                assert_eq!(f.ret(10, &[base + hole, 0x1000, 3]), 0);
+                got
+            }
+            _ => f.ret(44, &[tx, base, len, MSG_DONTWAIT, 0, 0]),
+        };
+        let expected = if matches!(then, Then::FaultsAt(_)) {
+            EFAULT
+        } else {
+            len
+        };
+        assert_eq!(datagram, expected, "{case}");
+        match then {
+            Then::Read => {
+                let got = f.ret(45, &[rx, into, 0x2_0000, MSG_DONTWAIT, 0, 0]);
+                assert_eq!(got, len, "{case}");
+            }
+            Then::Peeked => {
+                let got = f.ret(45, &[rx, into, 0x2_0000, MSG_DONTWAIT | MSG_PEEK, 0, 0]);
+                assert_eq!(got, len, "{case}");
+            }
+            Then::TcpThenRead => {
+                assert_eq!(f.ret(44, &[a, base, 4096, MSG_DONTWAIT, 0, 0]), 4096);
+                let got = f.ret(45, &[rx, into, 0x2_0000, MSG_DONTWAIT, 0, 0]);
+                assert_eq!(got, len, "{case}");
+            }
+            _ => {}
+        }
+        assert_eq!(f.ret(10, &[base + 28672, 0x1000, 0]), 0);
+        let got = f.ret(44, &[b, base, 28672 + 8192, MSG_DONTWAIT, 0, 0]);
+        assert_eq!(got, sent, "{case}");
     }
 }
 

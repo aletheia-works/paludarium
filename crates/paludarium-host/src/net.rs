@@ -78,6 +78,8 @@ struct State {
     /// The most bytes `received` and `sending` hold.
     receive_limit: usize,
     send_limit: usize,
+    /// The room the sender last heard of ([`Stream::advertise`]).
+    told: usize,
     send_shut: bool,
     closed: bool,
     arrivals: u64,
@@ -119,6 +121,7 @@ impl Stream {
                 sending: VecDeque::new(),
                 receive_limit: BUFFER,
                 send_limit: BUFFER,
+                told: BUFFER,
                 send_shut: false,
                 closed: false,
                 arrivals: 0,
@@ -223,8 +226,14 @@ impl Stream {
             if !peek {
                 let was_full = s.received.len() >= s.receive_limit;
                 s.received.drain(..n);
+                // A read tells the sender of the room it frees only once
+                // that is at least twice what the sender last heard of, so
+                // that a slow reader does not open the window a little at
+                // a time; until then the sender waits, or its probe asks.
+                let room = s.receive_limit.saturating_sub(s.received.len());
+                let grown = room >= s.told.saturating_mul(2);
                 drop(s);
-                if was_full {
+                if was_full || grown {
                     self.kick();
                 }
             }
@@ -272,9 +281,15 @@ impl Stream {
         let s = self.lock();
         let failed = matches!(s.phase, Phase::Failed(_));
         let open = s.phase == Phase::Open;
+        // A write takes any room, but the stream reads as writable only
+        // once the room is at least half of what waits to be sent, as
+        // Linux's `tcp_poll` asks (`sk_stream_is_writeable`): an
+        // acknowledgement of a little does not wake a writer.
+        let waits = s.sending.len();
+        let room = s.send_limit.saturating_sub(waits);
         Readiness {
             readable: !s.received.is_empty() || s.received_end || failed,
-            writable: failed || (open && (s.send_shut || s.sending.len() < s.send_limit)),
+            writable: failed || (open && (s.send_shut || (room > 0 && room >= waits / 2))),
             read_closed: s.received_end || failed,
             write_closed: s.send_shut || s.closed,
             failed,
@@ -334,6 +349,13 @@ impl Stream {
     pub fn room(&self) -> usize {
         let s = self.lock();
         s.receive_limit.saturating_sub(s.received.len())
+    }
+    /// [`Self::room`], as the sender is told it: a later read tells it
+    /// again only once the room has at least doubled.
+    pub fn advertise(&self) -> usize {
+        let mut s = self.lock();
+        s.told = s.receive_limit.saturating_sub(s.received.len());
+        s.told
     }
     /// Adds received bytes, stamped with the clock's time; returns how
     /// many fitted.
@@ -571,6 +593,21 @@ mod tests {
         assert!(stream.readiness().read_closed);
         assert_eq!(stream.read(&mut buf, false), Ok(0));
         assert!(wakes.load(Ordering::SeqCst) >= 5);
+    }
+
+    /// A full stream reads as writable again only once the room is at
+    /// least half of what waits, though a write takes any room.
+    #[test]
+    fn a_full_stream_is_writable_once_a_third_is_free() {
+        let stream = Stream::new("127.0.0.1:80".parse().unwrap());
+        stream.connected(None);
+        assert_eq!(stream.write(&vec![7; BUFFER]), Ok(BUFFER));
+        assert!(!stream.readiness().writable);
+        let _ = stream.take(BUFFER / 4);
+        assert!(!stream.readiness().writable);
+        assert_eq!(stream.write(b"x"), Ok(1));
+        let _ = stream.take(BUFFER / 8);
+        assert!(stream.readiness().writable);
     }
 
     #[test]

@@ -3,8 +3,8 @@
 // descriptor of one beside them. Without a copy it opens the file itself as
 // O_PATH, whose status flags are O_PATH alone; OPEN_TREE_CLONE copies no
 // internal mount (EINVAL), and OPEN_TREE_NAMESPACE needs a directory
-// (ENOTDIR). A removed file's OPEN_TREE_CLONE is left out: Linux copies a
-// mount of the file itself, which the emulator does not (limitations.md).
+// (ENOTDIR). A removed file's OPEN_TREE_CLONE copies a mount of the file
+// itself (open-tree-removed.c has the rest of what that copy does).
 // Then mount's MS_BIND of the same links, in a mount namespace of its own:
 // internal mounts bind none (EINVAL), the link of a file removed in that
 // namespace is ENOENT, and that of one opened before is on a mount of the
@@ -102,7 +102,7 @@ int main(void) {
     char path[] = "/tmp/open-tree-links-XXXXXX";
     int f = mkstemp(path);
     unlink(path);
-    each("removed", f, 0);
+    each("removed", f, 1);
     int s = socket(AF_UNIX, SOCK_STREAM, 0);
     each("socket", s, 1);
     each("dir", open("/tmp", O_RDONLY | O_DIRECTORY), 1);

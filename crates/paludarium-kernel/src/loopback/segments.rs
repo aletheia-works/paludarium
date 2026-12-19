@@ -55,6 +55,9 @@ const HEADER: u32 = 32;
 const TCP_HEADER: u32 = 20;
 /// The window each side offers, after scaling.
 const WINDOW: u32 = 65_536;
+/// The smallest a segment is cut to for a small window: 68 bytes, less a
+/// header with timestamps.
+const HALF_WINDOW_MSS_MIN: u64 = 36;
 /// A round trip of the loopback, 8 times over as `srtt_us` keeps it.
 const SRTT: u64 = 8 * 30;
 /// Its variation, 4 times over as `mdev_us` keeps it.
@@ -394,6 +397,8 @@ struct Side {
     /// What `mss` is once the peer has sent a window.
     bound: u32,
     advertised: u32,
+    /// The largest window the peer has offered (`max_window`).
+    max_window: u64,
     no_delay: bool,
     cork: bool,
     /// `TCP_NAGLE_PUSH`: what waits goes, until a write makes a new buffer.
@@ -458,6 +463,7 @@ impl Side {
             mss,
             bound,
             advertised,
+            max_window: 0,
             no_delay: false,
             cork: false,
             pushed: false,
@@ -510,6 +516,27 @@ impl Side {
     fn window(&self) -> u64 {
         self.edge
             .saturating_sub(self.next - u64::from(self.fin_sent))
+    }
+    /// The most a segment carries for the largest window the peer has
+    /// offered: half of it once that is more than a default segment, so
+    /// that a small window takes whole segments rather than waiting for
+    /// one larger than it (`tcp_bound_to_half_wnd`).
+    fn half_window(&self) -> u32 {
+        let w = self.max_window;
+        if w == 0 {
+            return u32::MAX;
+        }
+        let cutoff = if w > u64::from(MSS_DEFAULT) { w / 2 } else { w };
+        u32::try_from(cutoff.max(HALF_WINDOW_MSS_MIN)).unwrap_or(u32::MAX)
+    }
+    /// Whether the next segment to go fits the window whole: a sender
+    /// holds one that does not (`tcp_snd_wnd_test`), rather than send a
+    /// sliver of it, so as not to fill a window that opens a little at a
+    /// time with small segments. Only the probe timer then sends what fits
+    /// (`tcp_write_wakeup`). An end alone always fits.
+    fn fits(&self) -> bool {
+        let data = (self.written - self.next).saturating_sub(u64::from(self.fin));
+        self.window() >= data.min(u64::from(self.mss))
     }
     fn packets_out(&self) -> u32 {
         self.in_flight.iter().map(|sent| sent.segments).sum()
@@ -981,8 +1008,13 @@ impl Flows {
     /// `to` takes data up to `edge`, counted from the connection's start.
     pub(crate) fn window(&mut self, to: usize, edge: u64, now: u64) {
         self.advance(now);
+        let offered = edge.saturating_sub(self.sides[to].came);
         let s = &mut self.sides[1 - to];
         s.edge = edge;
+        if offered > s.max_window {
+            s.max_window = offered;
+            s.mss = s.mss.min(s.half_window());
+        }
         if s.blocked && s.window() > 0 {
             s.blocked = false;
             // The peer's window update, an acknowledgement (`tcp_ack`).
@@ -1546,7 +1578,7 @@ impl Flows {
         let s = &mut self.sides[side];
         if s.probe.is_none() {
             let out = s.packets_out();
-            if s.written > s.next && (s.window() > 0 || s.written - s.next == u64::from(s.fin)) {
+            if s.written > s.next && s.fits() {
                 self.transmit(side, Nagle::Push, true);
                 let s = &mut self.sides[side];
                 if s.packets_out() > out {
@@ -1721,13 +1753,10 @@ impl Flows {
             // Urgent data goes one segment to a packet (`tcp_write_xmit`).
             let urgent = s.urgent > s.una;
             let quota = if probe || urgent { 1 } else { quota };
-            let mut len = data.min(u64::from(quota) * u64::from(s.mss)) as u32;
-            if u64::from(len) > window {
-                len = window as u32;
+            if !probe && !s.fits() {
                 s.blocked = true;
+                break;
             }
-            let last = u64::from(len) == data;
-            let part = len % s.mss;
             let holds = match nagle {
                 Nagle::Push => false,
                 Nagle::Cork => true,
@@ -1736,6 +1765,20 @@ impl Flows {
                     !s.pushed && (s.cork || nagle)
                 }
             };
+            let mut len = data.min(u64::from(quota) * u64::from(s.mss)) as u32;
+            if u64::from(len) > window {
+                // Cut at the window (`tcp_mss_split_point`), less a last
+                // part smaller than a segment that Nagle holds; the probe
+                // sends what fits whatever.
+                len = window as u32;
+                s.blocked = true;
+                let part = len % s.mss;
+                if !probe && part != 0 && holds && !timeless {
+                    len -= part;
+                }
+            }
+            let last = u64::from(len) == data;
+            let part = len % s.mss;
             if part != 0 && last && !s.fin && !urgent && holds && !timeless {
                 len -= part;
                 if len == 0 {
@@ -2215,7 +2258,7 @@ impl Flows {
         let has_data = packet.len > 0 || packet.fin;
         let s = &mut self.sides[side];
         // The peer's window has come.
-        s.mss = s.bound;
+        s.mss = s.bound.min(s.half_window());
         s.counts.ack_came = Some(now);
         // `tcp_replace_ts_recent`.
         if start <= s.acked {
@@ -2363,7 +2406,7 @@ impl Flows {
         if s.written == s.next {
             return;
         }
-        if s.window() > 0 {
+        if s.fits() {
             s.window_opened();
             if matches!(s.timer, Some((Timer::Window, _))) {
                 s.timer = None;

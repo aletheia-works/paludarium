@@ -812,6 +812,24 @@ mod events_tests {
         f.write(&1u64.to_le_bytes()).unwrap();
         assert_eq!(e.collect(2), vec![(IN, 3), (IN, 4)]);
     }
+    /// Pipes and socket pairs go on the ready list at their first wake-up
+    /// since they were polled too.
+    #[test]
+    fn epoll_lists_pipes_and_sockets_in_the_order_they_first_woke() {
+        let hub: Arc<ReadinessHub> = Arc::default();
+        let e = EpollInstance::new(Arc::clone(&hub));
+        let [a_read, a_write] = crate::sockets::PipeEnd::pair(0, Arc::clone(&hub)).unwrap();
+        let [b_read, b_write] = crate::sockets::PipeEnd::pair(0, Arc::clone(&hub)).unwrap();
+        let [c, c_peer] = crate::sockets::SocketPairEnd::pair(0x801, Arc::clone(&hub)).unwrap();
+        e.control(1, 3, a_read.clone(), IN, 3).unwrap();
+        e.control(1, 4, b_read.clone(), IN, 4).unwrap();
+        e.control(1, 5, c.clone(), IN, 5).unwrap();
+        c_peer.write(b"c").unwrap();
+        b_write.write(b"b").unwrap();
+        a_write.write(b"a").unwrap();
+        c_peer.write(b"c").unwrap();
+        assert_eq!(e.collect(3), vec![(IN, 5), (IN, 4), (IN, 3)]);
+    }
     /// A level-triggered report goes to the end of the ready list, after
     /// the files it did not get to, and before a file that woke since.
     #[test]

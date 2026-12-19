@@ -73,7 +73,12 @@ static void lookups(void) {
     struct statfs sf;
     char handle[128] = {0}, statx_buffer[256];
     int mount_id;
-    printf("fchdir=%d\n", failed(fchdir(FAILFS_ROOT)));
+    int entered = failed(fchdir(FAILFS_ROOT));
+    printf("fchdir=%d\n", entered);
+    /* A kernel without failfs leaves the working directory where it was,
+       which the calls below would change, and after chdir("..") its
+       parent, /tmp: the run stops there. */
+    if (entered) return;
     cwd("in failfs");
     printf("open .=%d\n", failed(open(".", O_RDONLY)));
     printf("open ..=%d\n", failed(open("..", O_RDONLY)));

@@ -605,6 +605,18 @@ master の動作を確かめており、本物のカーネルとは比べてい�
   なければなりません。`-1` は、Linux がスレッドのノードを書くのと同じく 0 になります。待ちを
   シグナルで中断すると `ERESTARTSYS` になるので、停止の後と `SA_RESTART` のハンドラの後にやり直します。
 
+- `prctl(PR_FUTEX_HASH)` は、Linux master と同じく、アドレス空間自身の futex ハッシュの
+  大きさを読み、設定します。スレッドか、ほかに `CLONE_VM` で作るタスクができるまでは
+  ハッシュがありません（`PR_FUTEX_HASH_GET_SLOTS` は 0）。そうしたタスクを作るたびに、
+  作るプロセスのスレッド数（CPU の数までしか数えません）の 4 倍のバケットまで、2 の冪に
+  切り上げて、少なくとも 16 に大きくします。小さくはしません。`PR_FUTEX_HASH_SET_SLOTS` は
+  大きさを `unsigned int` として受け取り、2 以上の 2 の冪でなければなりません（ほかの数や
+  4 つめの引数は `EINVAL`）。そのあとで作るタスクは、その大きさを変えません。大きさ 0 は、
+  アドレス空間自身のハッシュをやめてマシンのハッシュを使い続けるもので、そのあとの
+  `PR_FUTEX_HASH_GET_SLOTS` は 0、大きさの設定は `EBUSY` です。アドレス空間を共有する
+  タスクはハッシュも共有します。`fork` と `execve` は、ハッシュのない新しいアドレス空間で
+  始めます。
+
 - `set_robust_list` と `get_robust_list` は、スレッドごとの robust futex のリストを
   持ちます。glibc と musl の robust mutex に必要です。スレッドが終わるときと `execve`
   のときに、Linux の `exit_robust_list` と同じようにリストをたどります。スレッドが
@@ -4984,13 +4996,20 @@ master の動作を確かめており、本物のカーネルとは比べてい�
   削除したディレクトリと開いていないディスクリプタは `ENOENT`、ディレクトリでない
   ファイルは `ENOTDIR` です。ほかのプロセスの `fd` のリンク（`/proc/<pid>/fd/3/name`）も、
   Linux の `proc_fd_link` と同じく、そのディスクリプタを見てよい読み手なら同じように
-  たどり（見てはいけなければ `EACCES`）、プロセスが終わった後は `ENOENT` です。絶対パスを取るファイルの呼び出しはこう扱います（`RESOLVE_*` フラグ付きの
-  `openat2` は自身の解決の中で扱います）。`execve` も同じで、`/proc/self/fd/3/program` は
-  ディスクリプタ 3 が持つディレクトリの中の `program` を動かします。`#!` の行や
-  ELF のプログラムが示すインタプリタの名前と、Unix ソケットのアドレスのパスも同じで、
-  シンボリックリンクで `/proc` に入るパスも扱います。ほかの呼び出しでは、
-  シンボリックリンクや `..` で `/proc` に入るパスは扱いません。`/proc` のディスクリプタや
-  `/proc` の中の作業ディレクトリからの相対パスも扱いません。最後の名前であるリンクは、その名前を作る、消す、名前を
+  たどり（見てはいけなければ `EACCES`）、プロセスが終わった後は `ENOENT` です。
+  ファイルの呼び出しは、絶対パスをこう扱います（`RESOLVE_*` フラグ付きの `openat2` は
+  自身の解決の中で扱います）。`execve` も同じで、`/proc/self/fd/3/program` は
+  ディスクリプタ 3 が持つディレクトリの中の `program` を動かします。`#!` の行や ELF の
+  プログラムが示すインタプリタの名前も同じです。相対パスは、パスをたどる呼び出し
+  （`stat`、`access`、`open`、`chdir`、`mount` など）と、最後の名前を作る、消す、名前を
+  変える呼び出しが、パスが `/proc` や `/dev` に入るときに扱います。`..` で入るパス
+  （`../proc/self/cwd/f`）と、`/` や `/proc` のディスクリプタ、そこにある作業ディレクトリ
+  からのパスです。Unix ソケットのアドレスのパスは、シンボリックリンクで `/proc` に入る
+  ときも扱います。ほかの呼び出しは、シンボリックリンクで `/proc` に入るパスを扱いません
+  （`/tmp/l` が `/proc` を指すとき、`stat("/tmp/l/self/cwd/f")` は `ENOENT` です。
+  [制限](./limitations)を参照）。最後の名前がマジックリンクの `chdir`
+  （`/proc/self/cwd`）は、リンクの先のディレクトリに移り、
+  `getcwd` はその名前を返します。最後の名前であるリンクは、その名前を作る、消す、名前を
   変える呼び出し（`mkdir`、`mknod`、`symlink`、`link`、`unlink`、`rmdir`、`rename`、
   `O_CREAT` 付きの `open`）では、末尾にスラッシュがあっても飛び越えません。Linux の親までの
   探索と同じく、呼び出しはリンクそのものを見つけます。`mkdir("/proc/self/fd/0/")` は
@@ -6040,6 +6059,10 @@ master の動作を確かめており、本物のカーネルとは比べてい�
   違いがなければそのもの、なければ自分のものです。`fork` した子の VMA はそれぞれ自分の
   ものを持ち、`anon_vma` のない VMA とはまとまりません。書き込まれた後に `mremap` で動いた
   無名メモリはページオフセット（`vm_pgoff`）を保つので、移った先の隣とまとまりません。
+  `fork` した子は VMA をそのまま受け取り（`dup_mmap`）、`MREMAP_DONTUNMAP` が元の場所の
+  すぐ隣に動かしたものは元とは別の VMA です（`copy_vma`）。こうして分かれたまま同じに
+  なった VMA（子がロックを失ったものなど）は、Linux が後で VMA をまとめる変更（`mprotect`、
+  `mlock`、`madvise` など）がつなぐまで分かれたままです。
 
 - `/proc/self/smaps` は、`maps` の各行のあとに Linux の `show_smap` と同じ項目を
   続け、`maps` と同じように読めます。大きさ、ページの中身（`Rss`、`Pss`、`Pss_Dirty`、
@@ -7448,8 +7471,9 @@ master の動作を確かめており、本物のカーネルとは比べてい�
     属性の検索は Linux の `nla_find` と同じで、ページにあるメッセージには 0 を返します。
 
 - ログ（`log_level`、`log_buf`、`log_size`）には、プログラムを断った理由の行（Linux
-  master の言い方）、レベル 1 ではプログラムの形か helper の拒否についてそのあとに master の説明
-  （"Verification failed: " と、断った命令の前後を master のログと同じ形で書いたもの）、
+  master の言い方）、レベル 1 ではプログラムの形、helper、経路のレジスタとメモリの一部の拒否について
+  そのあとに master の説明（"Verification failed: " と、断った命令の前後を master のログと同じ形で
+  書いたもの。経路の拒否には、経路がそれまでにしたことも）、
   "processed %d insns" の行を、固定
   （`BPF_LOG_FIXED`）か回転するバッファに書きます。小さすぎるログは `ENOSPC`、マップされていない
   ページにかかるログは、はじめからそのページの前までを書いて `EFAULT` で、読み込みの結果に代わります。`log_true_size` はログの長さです。
@@ -7798,6 +7822,7 @@ master の動作を確かめており、本物のカーネルとは比べてい�
   `PR_SET_CHILD_SUBREAPER`（`fork` では受け継がれず、`execve` では残ります）、
   `PR_SET_TIMERSLACK` と `PR_GET_TIMERSLACK`（スレッドごと。`/proc/<pid>/timerslack_ns` を
   見てください）、`PR_TIMER_CREATE_RESTORE_IDS`（プロセスごと。`timer_create` を見てください）、
+  `PR_FUTEX_HASH`（アドレス空間ごと。上の futex を見てください）、
   `PR_SET_NO_NEW_PRIVS`（スレッドごと。スレッドが作るスレッドやプロセスはそれを持って始まり、
   `execve` でも残ります。それを持つスレッドの seccomp の `SECCOMP_FILTER_FLAG_TSYNC` や Landlock の
   `LANDLOCK_RESTRICT_SELF_TSYNC` は、ほかのすべてのスレッドにも与えます。

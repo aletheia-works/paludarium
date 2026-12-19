@@ -235,6 +235,13 @@ pub struct Mapping {
     /// address: what `mremap` moved it by once it had an `anon_vma`. VMAs
     /// merge only where it is the same.
     pub moved: u64,
+    /// The Linux VMA that holds it starts here, apart from the one just
+    /// below though the two are alike: a `fork`ed child's VMAs, which
+    /// `dup_mmap` copies one for one, and what `MREMAP_DONTUNMAP` moves next
+    /// to the place it left, which Linux master's `copy_vma` does not merge
+    /// with it. A change Linux merges VMAs after ends it
+    /// ([`AddressSpaceData::merged`]).
+    pub kept_apart: bool,
     /// `mseal` sealed it (Linux's `VM_SEALED`): it is not unmapped, moved,
     /// resized or given another protection (EPERM), and its anonymous
     /// read-only pages are not discarded.
@@ -4960,6 +4967,17 @@ impl AddressSpaceData {
         copy.min_addr = Arc::clone(&self.min_addr);
         copy.max_map_count = Arc::clone(&self.max_map_count);
         copy.mappings = self.mappings.clone();
+        // Each Linux VMA is copied as it is: what the child's lost locks and
+        // registrations make alike stays apart.
+        let mut below: Option<&Mapping> = None;
+        for m in self.mappings.values() {
+            if below.is_some_and(|b| b.end() == m.start.0 && !self.mergeable(b, m))
+                && let Some(child) = copy.mappings.get_mut(&m.start.0)
+            {
+                child.kept_apart = true;
+            }
+            below = Some(m);
+        }
         copy.anon_names = self.anon_names.clone();
         copy.dump_filter = self.dump_filter;
         copy.thp_disable = self.thp_disable;
@@ -6562,6 +6580,7 @@ impl AddressSpaceData {
                 kind,
                 anon_vma: None,
                 moved: 0,
+                kept_apart: false,
                 sealed: false,
                 dont_fork: false,
                 wipe_on_fork: false,
@@ -6662,6 +6681,7 @@ impl AddressSpaceData {
         let tail = Mapping {
             start: GuestAddr(at),
             length: m.end() - at,
+            kept_apart: false,
             ..m
         };
         self.mappings.insert(start, head);
@@ -6912,6 +6932,7 @@ impl AddressSpaceData {
             && a.no_exec == b.no_exec
             && a.anon_name == b.anon_name
             && a.moved == b.moved
+            && !b.kept_apart
             && AnonVma::mergeable(a.anon_vma, b.anon_vma)
             && match (self.shared_at(a.start.0), self.shared_at(b.start.0)) {
                 (None, None) => match (self.backing_at(a.start.0), self.backing_at(b.start.0)) {
@@ -6933,9 +6954,20 @@ impl AddressSpaceData {
             }
     }
 
+    /// Keeps the mapping that starts at `start` apart from the one below
+    /// ([`Mapping::kept_apart`]).
+    fn keep_apart(&mut self, start: u64) {
+        if let Some(m) = self.mappings.get_mut(&start) {
+            m.kept_apart = true;
+        }
+    }
+
     /// Ends a change of the mappings in `[start, end)` that Linux merges VMAs
-    /// after.
+    /// after, and the VMAs that a change kept apart there.
     fn merged(&mut self, start: u64, end: u64) {
+        for (_, m) in self.mappings.range_mut(start..=end) {
+            m.kept_apart = false;
+        }
         self.merge_anon_vmas(start, end);
         self.spread_soft_dirty(start, end);
     }
@@ -12193,6 +12225,16 @@ impl AddressSpace {
         let result = data.remap(addr, old_len, new_len, how);
         if let Ok(at) = result {
             data.merged(at.0, at.0.saturating_add(new_len));
+            // `copy_vma` does not merge what `MREMAP_DONTUNMAP` moves with
+            // the VMA it leaves (Linux master, since its 838bb60dc215).
+            if how.keep_old {
+                if addr.0.saturating_add(old_len) == at.0 {
+                    data.keep_apart(at.0);
+                }
+                if at.0.saturating_add(new_len) == addr.0 {
+                    data.keep_apart(addr.0);
+                }
+            }
         }
         result
     }

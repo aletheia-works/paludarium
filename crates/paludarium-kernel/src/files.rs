@@ -2595,6 +2595,39 @@ pub(crate) fn string(c: &Context<'_>, addr: u64) -> Result<Vec<u8>, Errno> {
     }
     Err(Errno::ENAMETOOLONG)
 }
+/// `p`, the path the relative `raw` names, taken through the magic links
+/// on the way ([`through_magic_links`]) when it goes up and into `/proc` or
+/// `/dev` (`../proc/self/cwd/f`), or starts there from a directory
+/// (`proc/self/fd/3/f` from `/`): [`path`] only finds them in a path that
+/// starts at the root, and Linux's walk jumps through them from wherever
+/// it began.
+fn relative_through_magic_links(c: &Context<'_>, raw: &[u8], p: Vec<u8>) -> Result<Vec<u8>, Errno> {
+    if raw.first() == Some(&b'/') {
+        return Ok(p);
+    }
+    let dotted = generated_dots(c, &p)?;
+    if !dotted.starts_with(b"/proc/") && !dotted.starts_with(b"/dev/") {
+        return Ok(p);
+    }
+    through_magic_links(c, dotted)
+}
+/// [`Files::named_parent_linked`] for a call that makes or removes the
+/// last name, with a relative `raw` that goes up and into `/proc` or `/dev`
+/// (`../proc/self/cwd/d`), or starts there from a directory, taken through
+/// the magic links before that name as [`name_path`] takes an absolute one
+/// ([`through_to_name`]).
+fn named_parent_through(c: &Context<'_>, dir: u64, raw: Vec<u8>) -> Result<Vec<u8>, Errno> {
+    let relative = raw.first() != Some(&b'/');
+    let p = c.files.named_parent_linked(dir, raw)?;
+    if !relative {
+        return Ok(p);
+    }
+    let dotted = generated_dots(c, &p)?;
+    if !dotted.starts_with(b"/proc/") && !dotted.starts_with(b"/dev/") {
+        return Ok(p);
+    }
+    through_to_name(c, dotted)
+}
 /// `EOPNOTSUPP` for a walk of `p` that follows a link in `/dev` from
 /// failfs's root: each one's target is absolute, and starts again at a
 /// root that refuses every lookup.
@@ -2616,7 +2649,7 @@ fn lookup(
     raw: Vec<u8>,
     follow: bool,
 ) -> Result<(Vec<u8>, crate::permissions::Found), Errno> {
-    let p = c.files.path(dir, raw.clone())?;
+    let p = relative_through_magic_links(c, &raw, c.files.path(dir, raw.clone())?)?;
     no_dev_link_from_failfs(c, &p, follow)?;
     crate::permissions::may_follow_links(c.files, &c.process.credentials, dir, &raw, follow)?;
     let p = match follow {
@@ -2812,7 +2845,7 @@ fn change_generated_file(
 /// file it shows, as `mount` and `umount2` find a mount
 /// ([`Files::named`]).
 fn lookup_named(c: &Context<'_>, dir: u64, raw: Vec<u8>, follow: bool) -> Result<Vec<u8>, Errno> {
-    let p = c.files.named(dir, raw.clone())?;
+    let p = relative_through_magic_links(c, &raw, c.files.named(dir, raw.clone())?)?;
     let credentials = &c.process.credentials;
     crate::permissions::may_follow_links(c.files, credentials, dir, &raw, follow)?;
     crate::permissions::search(c.files, credentials, dir, &raw, follow)?;
@@ -3513,7 +3546,7 @@ fn access(c: &Context<'_>, dir: u64, ptr: u64, mode: u64, flags: u64) -> Result<
         let d = c.files.descriptor(dir)?;
         (d.file.stat()?, d.path, false)
     } else {
-        let p = c.files.path(dir, raw.clone())?;
+        let p = relative_through_magic_links(c, &raw, c.files.path(dir, raw.clone())?)?;
         crate::permissions::may_follow_links(c.files, &creds, dir, &raw, follow)?;
         crate::permissions::search(c.files, &creds, dir, &raw, follow)?;
         // A link on the way to a generated file is checked there, on its
@@ -4164,7 +4197,7 @@ fn link(c: &Context<'_>, n: u64, a: [u64; 6]) -> Result<u64, Errno> {
     if !(old_raw.is_empty() && flags & AT_EMPTY_PATH != 0) {
         let new_raw = name_path(c, new_ptr)?;
         let old_name = queue_name(&c.files.path(old_dir, old_raw.clone())?);
-        let new_name = queue_name(&c.files.named_parent_linked(new_dir, new_raw.clone())?);
+        let new_name = queue_name(&named_parent_through(c, new_dir, new_raw.clone())?);
         if old_name.is_some() || new_name.is_some() {
             return link_queue(
                 c,
@@ -4180,7 +4213,7 @@ fn link(c: &Context<'_>, n: u64, a: [u64; 6]) -> Result<u64, Errno> {
         let d = c.files.descriptor(old_dir)?;
         if crate::mqueue::is_queue(&*d.file) {
             let new_raw = name_path(c, new_ptr)?;
-            let new = c.files.named_parent_linked(new_dir, new_raw.clone())?;
+            let new = named_parent_through(c, new_dir, new_raw.clone())?;
             let name = queue_name(&new);
             match &name {
                 Some(name) if crate::mqueue::mounted_there(c, name)? => {
@@ -4237,7 +4270,7 @@ fn link(c: &Context<'_>, n: u64, a: [u64; 6]) -> Result<u64, Errno> {
         }
     };
     let new_raw = name_path(c, new_ptr)?;
-    let new = c.files.named_parent_linked(new_dir, new_raw.clone())?;
+    let new = named_parent_through(c, new_dir, new_raw.clone())?;
     if let Followed::Path { path, .. } = &target
         && let Some(found) = generated_names::link_from(c, &old_raw, path, follow)
     {
@@ -8968,6 +9001,12 @@ pub(crate) fn run(c: &mut Context<'_>, n: u64, a: [u64; 6]) -> Result<u64, Errno
                                 return Err(Errno::ENOTDIR);
                             }
                             Some(Followed::File(d)) => d.path,
+                            // A magic link to a directory (`/proc/self/cwd`,
+                            // `/proc/self/fd/3`) is jumped through, so the
+                            // working directory is where it leads.
+                            None if let Some(target) = magic_link_directory(c, &p) => {
+                                jumped_to(target?)?
+                            }
                             None if Generated::of(&p).kernels() => p,
                             // The directory itself, its `.`, `..` and links
                             // taken, as Linux keeps the dentry the walk ends
@@ -9142,8 +9181,8 @@ pub(crate) fn run(c: &mut Context<'_>, n: u64, a: [u64; 6]) -> Result<u64, Errno
             } else {
                 ((a[0], name_path(c, a[1])?), (a[2], name_path(c, a[3])?))
             };
-            let old = c.files.named_parent_linked(old_dir, old_raw.clone())?;
-            let new = c.files.named_parent_linked(new_dir, new_raw.clone())?;
+            let old = named_parent_through(c, old_dir, old_raw.clone())?;
+            let new = named_parent_through(c, new_dir, new_raw.clone())?;
             let names = (queue_name(&old), queue_name(&new));
             if names.0.is_some() || names.1.is_some() {
                 let walks = ((old_dir, &old_raw[..]), (new_dir, &new_raw[..]));
@@ -9221,7 +9260,7 @@ pub(crate) fn run(c: &mut Context<'_>, n: u64, a: [u64; 6]) -> Result<u64, Errno
             } else {
                 (a[0], name_path(c, a[1])?, a[2])
             };
-            let p = c.files.named_parent_linked(dir, raw.clone())?;
+            let p = named_parent_through(c, dir, raw.clone())?;
             if queue_root(&p) {
                 return Err(Errno::EEXIST);
             }
@@ -9282,7 +9321,7 @@ pub(crate) fn run(c: &mut Context<'_>, n: u64, a: [u64; 6]) -> Result<u64, Errno
             } else {
                 ((-100i32) as u64, name_path(c, a[0])?, n == 84)
             };
-            let p = c.files.named_parent_linked(at_dir, raw.clone())?;
+            let p = named_parent_through(c, at_dir, raw.clone())?;
             if let Some(name) = paludarium_vfs::normalize_path(&p)
                 .ok()
                 .as_deref()
@@ -9321,7 +9360,7 @@ pub(crate) fn run(c: &mut Context<'_>, n: u64, a: [u64; 6]) -> Result<u64, Errno
             } else {
                 (a[1], name_path(c, a[2])?)
             };
-            let p = c.files.named_parent_linked(dir, raw.clone())?;
+            let p = named_parent_through(c, dir, raw.clone())?;
             if queue_root(&p) {
                 return Err(Errno::EEXIST);
             }
@@ -11012,7 +11051,7 @@ pub(crate) fn open_with(
             };
         }
     }
-    let p = c.files.named(dir, raw.clone())?;
+    let p = relative_through_magic_links(c, &raw, c.files.named(dir, raw.clone())?)?;
     let flags = u32::try_from(flags).map_err(|_| Errno::EINVAL)?;
     let flags = path_flags(flags);
     if flags & 3 == 3 {
@@ -13443,7 +13482,7 @@ pub(crate) fn new_socket_name(c: &Context<'_>, raw: Vec<u8>) -> Result<(Vec<u8>,
     let (raw, p) = jumped(
         raw,
         |raw| through_to_name(c, raw),
-        |raw| c.files.named_parent_linked(AT_FDCWD, raw.to_vec()),
+        |raw| named_parent_through(c, AT_FDCWD, raw.to_vec()),
     )?;
     if queue_root(&p) {
         return Err(Errno::EEXIST);
@@ -14752,7 +14791,7 @@ fn mknod(c: &mut Context<'_>, dir: u64, raw: &[u8], mode: u32, dev: u32) -> Resu
         kind,
         0 | 0o100000 | 0o010000 | 0o140000 | 0o020000 | 0o060000
     ) {
-        let p = c.files.named_parent_linked(dir, raw.to_vec())?;
+        let p = named_parent_through(c, dir, raw.to_vec())?;
         if queue_root(&p) {
             return Err(Errno::EEXIST);
         }
@@ -14775,7 +14814,7 @@ fn mknod(c: &mut Context<'_>, dir: u64, raw: &[u8], mode: u32, dev: u32) -> Resu
         0o040000 => return Err(Errno::EPERM),
         _ => return Err(Errno::EINVAL),
     }
-    let p = c.files.named_parent_linked(dir, raw.to_vec())?;
+    let p = named_parent_through(c, dir, raw.to_vec())?;
     crate::bpf_fs::lookup(c, &p)?;
     let created = crate::permissions::create(c.files, &c.process.credentials, dir, raw, false)?;
     let device = matches!(kind, 0o020000 | 0o060000);

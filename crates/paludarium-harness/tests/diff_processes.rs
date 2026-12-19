@@ -1145,6 +1145,7 @@ mod linux {
         processes_fork_page_tables => ("fork-page-tables", "process"),
         processes_fsize_limit => ("fsize-limit", "process"),
         processes_futex2 => ("futex2", "process"),
+        processes_futex_hash => ("futex-hash", "process"),
         processes_futex_pi => ("futex-pi", "process"),
         processes_futex_pi_deadlock => ("futex-pi-deadlock", "process"),
         processes_futex_pi_exec => ("futex-pi-exec", "process"),
@@ -1486,6 +1487,7 @@ mod linux {
         processes_ptrace_stop_exit_code => ("ptrace-stop-exit-code", "process"),
         processes_ptrace_stop_signal => ("ptrace-stop-signal", "process"),
         processes_read_modify_write => ("read-modify-write", "read-modify-write"),
+        processes_relative_magic_links => ("relative-magic-links", "process"),
         processes_remounts => ("remounts", "process"),
         processes_rename_names => ("rename-names", "process"),
         processes_reparent => ("reparent", "process"),
@@ -1675,6 +1677,10 @@ mod linux {
         processes_vdso_robust_unlock => ("vdso-robust-unlock", "process", latest),
         processes_vector_flags => ("vector-flags", "process"),
         processes_vma_merges => ("vma-merges", "process"),
+        // Linux master's `copy_vma` keeps what `MREMAP_DONTUNMAP` moves next
+        // to the place it left apart from it (since its 838bb60dc215); 7.0
+        // merges them.
+        processes_vma_merges_dontunmap => ("vma-merges-dontunmap", "process", latest),
         processes_vma_names => ("vma-names", "process"),
         processes_vsyscall_entries => ("vsyscall-entries", "process"),
         processes_vsyscall_immutable => ("vsyscall-immutable", "sa-immutable"),

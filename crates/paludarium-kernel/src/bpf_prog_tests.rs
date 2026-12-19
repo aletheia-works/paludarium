@@ -2085,7 +2085,7 @@ fn a_refusal_before_the_instructions_logs_no_statistics() {
     let mut e = Env::new();
     let mut log = |insns: &[Insn], fd_array: u64, level: u32| {
         e.put(IN, &1000i32.to_le_bytes());
-        e.put(LOG, &[0; 128]);
+        e.put(LOG, &[0; 2048]);
         let p = ProgAttr {
             fd_array,
             fd_array_cnt: u32::from(fd_array != 0),
@@ -2093,7 +2093,7 @@ fn a_refusal_before_the_instructions_logs_no_statistics() {
             ..ProgAttr::logged(insns.len() as u32)
         };
         let r = e.load_with(insns, &p);
-        let text = e.get(LOG, 128);
+        let text = e.get(LOG, 2048);
         let end = text.iter().position(|&b| b == 0).unwrap();
         (r, String::from_utf8(text[..end].to_vec()).unwrap())
     };
@@ -2113,10 +2113,12 @@ fn a_refusal_before_the_instructions_logs_no_statistics() {
             (-22, "invalid bpf_ld_imm64 insn\n".into())
         );
     }
+    // A refusal on a path has them, after master's explanation.
     let (r, text) = log(&[exit()], 0, 1);
     assert_eq!(r, -13);
     assert!(
-        text.starts_with("R0 !read_ok\nprocessed 1 insns "),
+        text.starts_with("R0 !read_ok\n\nVerification failed: ")
+            && text.contains("\nprocessed 1 insns "),
         "{text}"
     );
 }
@@ -2234,6 +2236,1643 @@ fn a_circle_of_calls_is_explained_where_master_closes_it() {
          Rewrite the recursion as an explicit bounded loop, or split the logic so subprogram calls do not\n  \
          form a cycle.\n\
          \nprocessed 0 insns (limit 1000000) max_states_per_insn 0 total_states 0 peak_states 0 mark_read 0\n"
+    );
+}
+
+/// At level 1 master explains a refusal of a path's registers or memory
+/// with what the path did before that led to it (its "causal path"): each
+/// branch it took, and what happened to the register, back through the
+/// moves that copied it and to the value that did not read the one before.
+/// Past 64 of those, the first and last 32. The texts are master's.
+#[test]
+fn a_refusal_on_a_path_is_explained_with_what_led_to_it() {
+    let mut e = Env::new();
+    let array = e.map(2, 4, 8, 1, 0);
+    let hash = e.map(1, 4, 8, 1, 0);
+    let mut explained = |insns: &[Insn]| -> String {
+        e.put(LOG, &[0; LOG_SIZE as usize]);
+        let p = ProgAttr::logged(insns.len() as u32);
+        assert_eq!(e.load_with(insns, &p), -13);
+        let text = e.get(LOG, LOG_SIZE as usize);
+        let end = text.iter().position(|&b| b == 0).unwrap();
+        let text = String::from_utf8(text[..end].to_vec()).unwrap();
+        let from = text.find("Verification failed: ").unwrap();
+        let to = text.find("\nprocessed ").unwrap();
+        text[from..to].to_owned()
+    };
+    let adds = |n: usize| {
+        let mut p = vec![mov(1, 0)];
+        p.extend(std::iter::repeat_n(add(1, 1), n));
+        p.extend([ldx_w(0, 1, 0), exit()]);
+        p
+    };
+    // Master writes a map's BPF_LD_IMM64 with the map's kernel address,
+    // here with its descriptor.
+    let address = |text: &str| text.replace("0xffff8aa30fef4000", &format!("{array:#x}"));
+    // a register never written
+    assert_eq!(
+        explained(&[mov_reg(0, 2), exit()]),
+        address(
+            r#"Verification failed: Register Type Safety: Unreadable register
+
+Reason:
+  R2 has never been initialized on this path, so the verifier cannot use it as an input.
+
+At:
+  insn 0
+       | ^-- error: R2 is not readable
+  Instruction context:
+  >>> 0 | (bf) r0 = r2
+      1 | (95) exit
+
+Causal path:
+  no retained diagnostic events on this path
+
+Suggestion:
+  Initialize R2 on every path before this instruction.
+"#
+        )
+    );
+    // R0 at the exit
+    assert_eq!(
+        explained(&[exit()]),
+        address(
+            r#"Verification failed: Register Type Safety: Unreadable register
+
+Reason:
+  R0 has never been initialized on this path, so the verifier cannot use it as an input.
+
+At:
+  insn 0
+       | ^-- error: R0 is not readable
+  Instruction context:
+  >>> 0 | (95) exit
+
+Causal path:
+  no retained diagnostic events on this path
+
+Suggestion:
+  Initialize R0 on every path before this instruction.
+"#
+        )
+    );
+    // a register a call clobbers
+    assert_eq!(
+        explained(&[mov(2, 1), call(7), mov_reg(0, 2), exit()]),
+        address(
+            r#"Verification failed: Register Type Safety: Unreadable register
+
+Reason:
+  R2 is not readable here. A previous operation invalidated this register, so the verifier cannot
+  use it as an input.
+
+At:
+  insn 2
+       | ^-- error: R2 is not readable
+  Instruction context:
+      0 | (b7) r2 = 1
+      1 | (85) call bpf_get_prandom_u32#7
+  >>> 2 | (bf) r0 = r2
+      3 | (95) exit
+
+Causal path:
+  insn 0
+       | ^-- update: R2 changed from uninitialized value to integer scalar value 1
+  Instruction context:
+  >>> 0 | (b7) r2 = 1
+      1 | (85) call bpf_get_prandom_u32#7
+      2 | (bf) r0 = r2
+
+  insn 1
+       | ^-- invalidated: R2: call invalidated this caller-saved register; previous value was
+       |     integer scalar value 1
+  Instruction context:
+      0 | (b7) r2 = 1
+  >>> 1 | (85) call bpf_get_prandom_u32#7
+      2 | (bf) r0 = r2
+      3 | (95) exit
+
+Suggestion:
+  Avoid using the register after it is invalidated, or initialize it again before this instruction.
+"#
+        )
+    );
+    // a register written on one way only
+    assert_eq!(
+        explained(&[call(7), jeq(0, 0, 1), mov(3, 1), mov_reg(0, 3), exit()]),
+        address(
+            r#"Verification failed: Register Type Safety: Unreadable register
+
+Reason:
+  R3 has never been initialized on this path, so the verifier cannot use it as an input.
+
+At:
+  insn 3
+       | ^-- error: R3 is not readable
+  Instruction context:
+      1 | (15) if r0 == 0x0 goto pc+1
+      2 | (b7) r3 = 1
+  >>> 3 | (bf) r0 = r3
+      4 | (95) exit
+
+Causal path:
+  insn 1
+       | ^-- branch: took the true branch of this conditional, goto followed
+  Instruction context:
+      0 | (85) call bpf_get_prandom_u32#7
+  >>> 1 | (15) if r0 == 0x0 goto pc+1
+      2 | (b7) r3 = 1
+      3 | (bf) r0 = r3
+
+Suggestion:
+  Initialize R3 on every path before this instruction.
+"#
+        )
+    );
+    // a scalar for the context
+    assert_eq!(
+        explained(&[mov(1, 1), call(46), exit()]),
+        address(
+            r#"Verification failed: Call Type Safety: Invalid call argument
+
+Reason:
+  The first argument (R1) to bpf_get_socket_cookie does not satisfy the verifier contract: it has
+  type scalar, but this argument accepts ctx.
+
+At:
+  insn 1
+       | ^-- error: invalid first argument (R1) for bpf_get_socket_cookie
+  Instruction context:
+      0 | (b7) r1 = 1
+  >>> 1 | (85) call bpf_get_socket_cookie#46
+      2 | (95) exit
+
+Causal path:
+  insn 0
+       | ^-- update: R1 changed from context pointer at offset 0 to integer scalar value 1
+  Instruction context:
+  >>> 0 | (b7) r1 = 1
+      1 | (85) call bpf_get_socket_cookie#46
+      2 | (95) exit
+
+Suggestion:
+  Pass the original program context pointer or preserve it before modifying registers.
+"#
+        )
+    );
+    // a scalar read through
+    assert_eq!(
+        explained(&[mov(1, 0), ldx_w(0, 1, 0), exit()]),
+        address(
+            r#"Verification failed: Register Type Safety: Invalid dereference
+
+Reason:
+  R1 is an integer scalar here, not a pointer to memory.
+
+At:
+  insn 1
+       | ^-- error: invalid dereference of R1 (an integer scalar)
+  Instruction context:
+      0 | (b7) r1 = 0
+  >>> 1 | (61) r0 = *(u32 *)(r1 +0)
+      2 | (95) exit
+
+Causal path:
+  insn 0
+       | ^-- update: R1 changed from context pointer at offset 0 to integer scalar value 0
+  Instruction context:
+  >>> 0 | (b7) r1 = 0
+      1 | (61) r0 = *(u32 *)(r1 +0)
+      2 | (95) exit
+
+Suggestion:
+  Preserve a pointer-valued register where needed, or reload and revalidate the pointer after scalar
+  arithmetic, helper calls, or other operations that can invalidate it.
+"#
+        )
+    );
+    // a scalar moved and read through
+    assert_eq!(
+        explained(&[call(7), mov_reg(1, 0), add(1, 8), ldx_w(0, 1, 0), exit()]),
+        address(
+            r#"Verification failed: Register Type Safety: Invalid dereference
+
+Reason:
+  R1 is an integer scalar here, not a pointer to memory.
+
+At:
+  insn 3
+       | ^-- error: invalid dereference of R1 (an integer scalar)
+  Instruction context:
+      1 | (bf) r1 = r0
+      2 | (07) r1 += 8
+  >>> 3 | (61) r0 = *(u32 *)(r1 +0)
+      4 | (95) exit
+
+Causal path:
+  insn 0
+       | ^-- update: R0 changed from uninitialized value to integer scalar with unknown value
+  Instruction context:
+  >>> 0 | (85) call bpf_get_prandom_u32#7
+      1 | (bf) r1 = r0
+      2 | (07) r1 += 8
+
+  insn 1
+       | ^-- update: R1 changed from uninitialized value to integer scalar with unknown value
+  Instruction context:
+      0 | (85) call bpf_get_prandom_u32#7
+  >>> 1 | (bf) r1 = r0
+      2 | (07) r1 += 8
+      3 | (61) r0 = *(u32 *)(r1 +0)
+
+Suggestion:
+  Preserve a pointer-valued register where needed, or reload and revalidate the pointer after scalar
+  arithmetic, helper calls, or other operations that can invalidate it.
+"#
+        )
+    );
+    // past the value
+    assert_eq!(
+        explained(
+            &[
+                &key4(array)[..],
+                &[call(1), jeq(0, 0, 1), ldx_dw(0, 0, 8), exit()]
+            ]
+            .concat()
+        ),
+        address(
+            r#"Verification failed: Memory Safety: Access outside bounds
+
+Reason:
+  The verifier cannot prove offset + access_size <= object_size. Here, the minimal bound for a
+  memory access is 8 and is outside of the object of size 8. R0 is map_value; offset is constant 8;
+  access_size is 8; object_size is 8.
+
+At:
+  insn 7
+       | ^-- error: access may be outside object bounds
+  Instruction context:
+      5 | (85) call bpf_map_lookup_elem#1
+      6 | (15) if r0 == 0x0 goto pc+1
+  >>> 7 | (79) r0 = *(u64 *)(r0 +8)
+      8 | (95) exit
+
+Causal path:
+  insn 5
+       | ^-- update: R0 changed from uninitialized value to map value at offset 0
+  Instruction context:
+      3 | (bf) r2 = r10
+      4 | (07) r2 += -4
+  >>> 5 | (85) call bpf_map_lookup_elem#1
+      6 | (15) if r0 == 0x0 goto pc+1
+      7 | (79) r0 = *(u64 *)(r0 +8)
+
+  insn 6
+       | ^-- branch: took the false branch of this conditional, goto not followed
+  Instruction context:
+      4 | (07) r2 += -4
+      5 | (85) call bpf_map_lookup_elem#1
+  >>> 6 | (15) if r0 == 0x0 goto pc+1
+      7 | (79) r0 = *(u64 *)(r0 +8)
+      8 | (95) exit
+
+Suggestion:
+  Add or adjust a bounds check that proves offset + access_size stays within the object.
+"#
+        )
+    );
+    // past the value moved
+    assert_eq!(
+        explained(
+            &[
+                &key4(array)[..],
+                &[call(1), jeq(0, 0, 2), add(0, 4), ldx_dw(0, 0, 0), exit()]
+            ]
+            .concat()
+        ),
+        address(
+            r#"Verification failed: Memory Safety: Access outside bounds
+
+Reason:
+  The verifier cannot prove offset + access_size <= object_size. Here, the minimal bound for a
+  memory access is 4 and is outside of the object of size 8. R0 is map_value; offset is constant 4;
+  access_size is 8; object_size is 8.
+
+At:
+  insn 8
+       | ^-- error: access may be outside object bounds
+  Instruction context:
+      6 | (15) if r0 == 0x0 goto pc+2
+      7 | (07) r0 += 4
+  >>> 8 | (79) r0 = *(u64 *)(r0 +0)
+      9 | (95) exit
+
+Causal path:
+  insn 5
+       | ^-- update: R0 changed from uninitialized value to map value at offset 0
+  Instruction context:
+      3 | (bf) r2 = r10
+      4 | (07) r2 += -4
+  >>> 5 | (85) call bpf_map_lookup_elem#1
+      6 | (15) if r0 == 0x0 goto pc+2
+      7 | (07) r0 += 4
+
+  insn 6
+       | ^-- branch: took the false branch of this conditional, goto not followed
+  Instruction context:
+      4 | (07) r2 += -4
+      5 | (85) call bpf_map_lookup_elem#1
+  >>> 6 | (15) if r0 == 0x0 goto pc+2
+      7 | (07) r0 += 4
+      8 | (79) r0 = *(u64 *)(r0 +0)
+
+  insn 7
+       | ^-- update: R0 changed from map value at offset 0 to map value at offset 4
+  Instruction context:
+      5 | (85) call bpf_map_lookup_elem#1
+      6 | (15) if r0 == 0x0 goto pc+2
+  >>> 7 | (07) r0 += 4
+      8 | (79) r0 = *(u64 *)(r0 +0)
+      9 | (95) exit
+
+Suggestion:
+  Add or adjust a bounds check that proves offset + access_size stays within the object.
+"#
+        )
+    );
+    // the value at an index
+    assert_eq!(
+        explained(
+            &[
+                &key4(array)[..],
+                &[
+                    call(1),
+                    jeq(0, 0, 5),
+                    mov_reg(6, 0),
+                    call(7),
+                    i(0x57, 0, 0, 0, 15),
+                    i(0x0f, 6, 0, 0, 0),
+                    ldx_dw(0, 6, 0),
+                    exit()
+                ]
+            ]
+            .concat()
+        ),
+        address(
+            r#"Verification failed: Memory Safety: Access outside bounds
+
+Reason:
+  The verifier cannot prove offset + access_size <= object_size. Here, the maximal bound for a
+  memory access is 23: start 15 + access_size 8, beyond object_size 8. R6 is map_value; offset is
+  variable: known bits 0x0, unknown mask 0xf; signed range [0, 15], unsigned range [0, 15];
+  access_size is 8; object_size is 8.
+
+At:
+  insn 11
+       | ^-- error: access may be outside object bounds
+  Instruction context:
+       9 | (57) r0 &= 15
+      10 | (0f) r6 += r0
+  >>> 11 | (79) r0 = *(u64 *)(r6 +0)
+      12 | (95) exit
+
+Causal path:
+  insn 5
+       | ^-- update: R0 changed from uninitialized value to map value at offset 0
+  Instruction context:
+       3 | (bf) r2 = r10
+       4 | (07) r2 += -4
+  >>>  5 | (85) call bpf_map_lookup_elem#1
+       6 | (15) if r0 == 0x0 goto pc+5
+       7 | (bf) r6 = r0
+
+  insn 6
+       | ^-- branch: took the false branch of this conditional, goto not followed
+  Instruction context:
+       4 | (07) r2 += -4
+       5 | (85) call bpf_map_lookup_elem#1
+  >>>  6 | (15) if r0 == 0x0 goto pc+5
+       7 | (bf) r6 = r0
+       8 | (85) call bpf_get_prandom_u32#7
+
+  insn 7
+       | ^-- update: R6 changed from uninitialized value to map value at offset 0
+  Instruction context:
+       5 | (85) call bpf_map_lookup_elem#1
+       6 | (15) if r0 == 0x0 goto pc+5
+  >>>  7 | (bf) r6 = r0
+       8 | (85) call bpf_get_prandom_u32#7
+       9 | (57) r0 &= 15
+
+  insn 10
+       | ^-- update: R6 changed from map value at offset 0 to map value with variable offset: known
+       |     bits 0x0, unknown mask 0xf, signed range [0, 15], unsigned range [0, 15]
+  Instruction context:
+       8 | (85) call bpf_get_prandom_u32#7
+       9 | (57) r0 &= 15
+  >>> 10 | (0f) r6 += r0
+      11 | (79) r0 = *(u64 *)(r6 +0)
+      12 | (95) exit
+
+Suggestion:
+  Add or adjust a bounds check that proves offset + access_size stays within the object.
+"#
+        )
+    );
+    // the map's pointer moved
+    assert_eq!(
+        explained(&[
+            i(0x18, 1, 1, 0, array as i32),
+            i(0, 0, 0, 0, 0),
+            add(1, 8),
+            mov(0, 0),
+            exit()
+        ]),
+        address(
+            r#"Verification failed: Register Type Safety: Pointer arithmetic is not allowed
+
+Reason:
+  R1 holds map_ptr. This pointer kind does not allow offset arithmetic.
+
+At:
+  insn 2
+       | ^-- error: pointer arithmetic is not allowed
+  Instruction context:
+      0 | (18) r1 = 0xffff8aa30fef4000
+  >>> 2 | (07) r1 += 8
+      3 | (b7) r0 = 0
+      4 | (95) exit
+
+Causal path:
+  insn 0
+       | ^-- update: R1 changed from integer scalar with unknown value to map pointer
+  Instruction context:
+  >>> 0 | (18) r1 = 0xffff8aa30fef4000
+      2 | (07) r1 += 8
+
+Suggestion:
+  Do not change this pointer's offset; use it only in operations accepted for its kind.
+"#
+        )
+    );
+    // a key of a scalar
+    assert_eq!(
+        explained(&[
+            i(0x18, 1, 1, 0, array as i32),
+            i(0, 0, 0, 0, 0),
+            mov(2, 0),
+            call(1),
+            mov(0, 0),
+            exit()
+        ]),
+        address(
+            r#"Verification failed: Call Type Safety: Invalid call argument
+
+Reason:
+  The second argument (R2) to bpf_map_lookup_elem does not satisfy the verifier contract: the
+  pointer may be NULL, but this call requires a non-NULL pointer.
+
+At:
+  insn 3
+       | ^-- error: invalid second argument (R2) for bpf_map_lookup_elem
+  Instruction context:
+      2 | (b7) r2 = 0
+  >>> 3 | (85) call bpf_map_lookup_elem#1
+      4 | (b7) r0 = 0
+      5 | (95) exit
+
+Causal path:
+  insn 2
+       | ^-- update: R2 changed from uninitialized value to integer scalar value 0
+  Instruction context:
+      0 | (18) r1 = 0xffff8aa30fef4000
+  >>> 2 | (b7) r2 = 0
+      3 | (85) call bpf_map_lookup_elem#1
+      4 | (b7) r0 = 0
+
+Suggestion:
+  Add a NULL check and make the call only on the non-NULL path.
+"#
+        )
+    );
+    // a constant over a constant
+    assert_eq!(
+        explained(&[mov(1, 1), mov(1, 2), ldx_w(0, 1, 0), exit()]),
+        address(
+            r#"Verification failed: Register Type Safety: Invalid dereference
+
+Reason:
+  R1 is an integer scalar here, not a pointer to memory.
+
+At:
+  insn 2
+       | ^-- error: invalid dereference of R1 (an integer scalar)
+  Instruction context:
+      0 | (b7) r1 = 1
+      1 | (b7) r1 = 2
+  >>> 2 | (61) r0 = *(u32 *)(r1 +0)
+      3 | (95) exit
+
+Causal path:
+  insn 1
+       | ^-- update: R1 changed from integer scalar value 1 to integer scalar value 2
+  Instruction context:
+      0 | (b7) r1 = 1
+  >>> 1 | (b7) r1 = 2
+      2 | (61) r0 = *(u32 *)(r1 +0)
+      3 | (95) exit
+
+Suggestion:
+  Preserve a pointer-valued register where needed, or reload and revalidate the pointer after scalar
+  arithmetic, helper calls, or other operations that can invalidate it.
+"#
+        )
+    );
+    // a call's result over a constant
+    assert_eq!(
+        explained(&[mov(0, 1), call(7), mov_reg(1, 0), ldx_w(0, 1, 0), exit()]),
+        address(
+            r#"Verification failed: Register Type Safety: Invalid dereference
+
+Reason:
+  R1 is an integer scalar here, not a pointer to memory.
+
+At:
+  insn 3
+       | ^-- error: invalid dereference of R1 (an integer scalar)
+  Instruction context:
+      1 | (85) call bpf_get_prandom_u32#7
+      2 | (bf) r1 = r0
+  >>> 3 | (61) r0 = *(u32 *)(r1 +0)
+      4 | (95) exit
+
+Causal path:
+  insn 1
+       | ^-- update: R0 changed from integer scalar value 1 to integer scalar with unknown value
+  Instruction context:
+      0 | (b7) r0 = 1
+  >>> 1 | (85) call bpf_get_prandom_u32#7
+      2 | (bf) r1 = r0
+      3 | (61) r0 = *(u32 *)(r1 +0)
+
+  insn 2
+       | ^-- update: R1 changed from uninitialized value to integer scalar with unknown value
+  Instruction context:
+      0 | (b7) r0 = 1
+      1 | (85) call bpf_get_prandom_u32#7
+  >>> 2 | (bf) r1 = r0
+      3 | (61) r0 = *(u32 *)(r1 +0)
+      4 | (95) exit
+
+Suggestion:
+  Preserve a pointer-valued register where needed, or reload and revalidate the pointer after scalar
+  arithmetic, helper calls, or other operations that can invalidate it.
+"#
+        )
+    );
+    // a load over a constant
+    assert_eq!(
+        explained(&[mov(6, 1), ldx_w(6, 1, 0), ldx_w(0, 6, 0), exit()]),
+        address(
+            r#"Verification failed: Register Type Safety: Invalid dereference
+
+Reason:
+  R6 is an integer scalar here, not a pointer to memory.
+
+At:
+  insn 2
+       | ^-- error: invalid dereference of R6 (an integer scalar)
+  Instruction context:
+      0 | (b7) r6 = 1
+      1 | (61) r6 = *(u32 *)(r1 +0)
+  >>> 2 | (61) r0 = *(u32 *)(r6 +0)
+      3 | (95) exit
+
+Causal path:
+  insn 1
+       | ^-- update: R6 changed from integer scalar value 1 to integer scalar with signed range [0,
+       |     4294967295], unsigned range [0, 4294967295]
+  Instruction context:
+      0 | (b7) r6 = 1
+  >>> 1 | (61) r6 = *(u32 *)(r1 +0)
+      2 | (61) r0 = *(u32 *)(r6 +0)
+      3 | (95) exit
+
+Suggestion:
+  Preserve a pointer-valued register where needed, or reload and revalidate the pointer after scalar
+  arithmetic, helper calls, or other operations that can invalidate it.
+"#
+        )
+    );
+    // a copy over a constant
+    assert_eq!(
+        explained(&[mov(1, 1), mov(2, 5), mov_reg(1, 2), ldx_w(0, 1, 0), exit()]),
+        address(
+            r#"Verification failed: Register Type Safety: Invalid dereference
+
+Reason:
+  R1 is an integer scalar here, not a pointer to memory.
+
+At:
+  insn 3
+       | ^-- error: invalid dereference of R1 (an integer scalar)
+  Instruction context:
+      1 | (b7) r2 = 5
+      2 | (bf) r1 = r2
+  >>> 3 | (61) r0 = *(u32 *)(r1 +0)
+      4 | (95) exit
+
+Causal path:
+  insn 1
+       | ^-- update: R2 changed from uninitialized value to integer scalar value 5
+  Instruction context:
+      0 | (b7) r1 = 1
+  >>> 1 | (b7) r2 = 5
+      2 | (bf) r1 = r2
+      3 | (61) r0 = *(u32 *)(r1 +0)
+
+  insn 2
+       | ^-- update: R1 changed from integer scalar value 1 to integer scalar value 5
+  Instruction context:
+      0 | (b7) r1 = 1
+      1 | (b7) r2 = 5
+  >>> 2 | (bf) r1 = r2
+      3 | (61) r0 = *(u32 *)(r1 +0)
+      4 | (95) exit
+
+Suggestion:
+  Preserve a pointer-valued register where needed, or reload and revalidate the pointer after scalar
+  arithmetic, helper calls, or other operations that can invalidate it.
+"#
+        )
+    );
+    // an add of a register
+    assert_eq!(
+        explained(&[
+            mov(1, 1),
+            mov(2, 5),
+            i(0x0f, 1, 2, 0, 0),
+            ldx_w(0, 1, 0),
+            exit()
+        ]),
+        address(
+            r#"Verification failed: Register Type Safety: Invalid dereference
+
+Reason:
+  R1 is an integer scalar here, not a pointer to memory.
+
+At:
+  insn 3
+       | ^-- error: invalid dereference of R1 (an integer scalar)
+  Instruction context:
+      1 | (b7) r2 = 5
+      2 | (0f) r1 += r2
+  >>> 3 | (61) r0 = *(u32 *)(r1 +0)
+      4 | (95) exit
+
+Causal path:
+  insn 0
+       | ^-- update: R1 changed from context pointer at offset 0 to integer scalar value 1
+  Instruction context:
+  >>> 0 | (b7) r1 = 1
+      1 | (b7) r2 = 5
+      2 | (0f) r1 += r2
+
+  insn 2
+       | ^-- update: R1 changed from integer scalar value 1 to integer scalar value 6
+  Instruction context:
+      0 | (b7) r1 = 1
+      1 | (b7) r2 = 5
+  >>> 2 | (0f) r1 += r2
+      3 | (61) r0 = *(u32 *)(r1 +0)
+      4 | (95) exit
+
+Suggestion:
+  Preserve a pointer-valued register where needed, or reload and revalidate the pointer after scalar
+  arithmetic, helper calls, or other operations that can invalidate it.
+"#
+        )
+    );
+    // a register cleared by a call, then set
+    assert_eq!(
+        explained(&[
+            mov(2, 1),
+            call(7),
+            mov(2, 3),
+            mov_reg(1, 2),
+            ldx_w(0, 1, 0),
+            exit()
+        ]),
+        address(
+            r#"Verification failed: Register Type Safety: Invalid dereference
+
+Reason:
+  R1 is an integer scalar here, not a pointer to memory.
+
+At:
+  insn 4
+       | ^-- error: invalid dereference of R1 (an integer scalar)
+  Instruction context:
+      2 | (b7) r2 = 3
+      3 | (bf) r1 = r2
+  >>> 4 | (61) r0 = *(u32 *)(r1 +0)
+      5 | (95) exit
+
+Causal path:
+  insn 2
+       | ^-- update: R2 changed from uninitialized value to integer scalar value 3
+  Instruction context:
+      0 | (b7) r2 = 1
+      1 | (85) call bpf_get_prandom_u32#7
+  >>> 2 | (b7) r2 = 3
+      3 | (bf) r1 = r2
+      4 | (61) r0 = *(u32 *)(r1 +0)
+
+  insn 3
+       | ^-- update: R1 changed from uninitialized value to integer scalar value 3
+  Instruction context:
+      1 | (85) call bpf_get_prandom_u32#7
+      2 | (b7) r2 = 3
+  >>> 3 | (bf) r1 = r2
+      4 | (61) r0 = *(u32 *)(r1 +0)
+      5 | (95) exit
+
+Suggestion:
+  Preserve a pointer-valued register where needed, or reload and revalidate the pointer after scalar
+  arithmetic, helper calls, or other operations that can invalidate it.
+"#
+        )
+    );
+    // the stack's pointer moved
+    assert_eq!(
+        explained(&[mov_reg(2, 10), add(2, -8), call(7), mov_reg(0, 2), exit()]),
+        address(
+            r#"Verification failed: Register Type Safety: Unreadable register
+
+Reason:
+  R2 is not readable here. A previous operation invalidated this register, so the verifier cannot
+  use it as an input.
+
+At:
+  insn 3
+       | ^-- error: R2 is not readable
+  Instruction context:
+      1 | (07) r2 += -8
+      2 | (85) call bpf_get_prandom_u32#7
+  >>> 3 | (bf) r0 = r2
+      4 | (95) exit
+
+Causal path:
+  insn 0
+       | ^-- update: R2 changed from uninitialized value to stack pointer at offset 0
+  Instruction context:
+  >>> 0 | (bf) r2 = r10
+      1 | (07) r2 += -8
+      2 | (85) call bpf_get_prandom_u32#7
+
+  insn 1
+       | ^-- update: R2 changed from stack pointer at offset 0 to stack pointer at offset -8
+  Instruction context:
+      0 | (bf) r2 = r10
+  >>> 1 | (07) r2 += -8
+      2 | (85) call bpf_get_prandom_u32#7
+      3 | (bf) r0 = r2
+
+  insn 2
+       | ^-- invalidated: R2: call invalidated this caller-saved register; previous value was stack
+       |     pointer at offset -8
+  Instruction context:
+      0 | (bf) r2 = r10
+      1 | (07) r2 += -8
+  >>> 2 | (85) call bpf_get_prandom_u32#7
+      3 | (bf) r0 = r2
+      4 | (95) exit
+
+Suggestion:
+  Avoid using the register after it is invalidated, or initialize it again before this instruction.
+"#
+        )
+    );
+    // a 32-bit constant
+    assert_eq!(
+        explained(&[i(0xb4, 2, 0, 0, -1), call(7), mov_reg(0, 2), exit()]),
+        address(
+            r#"Verification failed: Register Type Safety: Unreadable register
+
+Reason:
+  R2 is not readable here. A previous operation invalidated this register, so the verifier cannot
+  use it as an input.
+
+At:
+  insn 2
+       | ^-- error: R2 is not readable
+  Instruction context:
+      0 | (b4) w2 = -1
+      1 | (85) call bpf_get_prandom_u32#7
+  >>> 2 | (bf) r0 = r2
+      3 | (95) exit
+
+Causal path:
+  insn 0
+       | ^-- update: R2 changed from uninitialized value to integer scalar value 4294967295
+  Instruction context:
+  >>> 0 | (b4) w2 = -1
+      1 | (85) call bpf_get_prandom_u32#7
+      2 | (bf) r0 = r2
+
+  insn 1
+       | ^-- invalidated: R2: call invalidated this caller-saved register; previous value was
+       |     integer scalar value 4294967295
+  Instruction context:
+      0 | (b4) w2 = -1
+  >>> 1 | (85) call bpf_get_prandom_u32#7
+      2 | (bf) r0 = r2
+      3 | (95) exit
+
+Suggestion:
+  Avoid using the register after it is invalidated, or initialize it again before this instruction.
+"#
+        )
+    );
+    // a signed range
+    assert_eq!(
+        explained(&[
+            call(7),
+            mov_reg(2, 0),
+            i(0x57, 2, 0, 0, 15),
+            add(2, -8),
+            call(7),
+            mov_reg(0, 2),
+            exit()
+        ]),
+        address(
+            r#"Verification failed: Register Type Safety: Unreadable register
+
+Reason:
+  R2 is not readable here. A previous operation invalidated this register, so the verifier cannot
+  use it as an input.
+
+At:
+  insn 5
+       | ^-- error: R2 is not readable
+  Instruction context:
+      3 | (07) r2 += -8
+      4 | (85) call bpf_get_prandom_u32#7
+  >>> 5 | (bf) r0 = r2
+      6 | (95) exit
+
+Causal path:
+  insn 0
+       | ^-- update: R0 changed from uninitialized value to integer scalar with unknown value
+  Instruction context:
+  >>> 0 | (85) call bpf_get_prandom_u32#7
+      1 | (bf) r2 = r0
+      2 | (57) r2 &= 15
+
+  insn 1
+       | ^-- update: R2 changed from uninitialized value to integer scalar with unknown value
+  Instruction context:
+      0 | (85) call bpf_get_prandom_u32#7
+  >>> 1 | (bf) r2 = r0
+      2 | (57) r2 &= 15
+      3 | (07) r2 += -8
+
+  insn 2
+       | ^-- update: R2 changed from integer scalar with unknown value to integer scalar with signed
+       |     range [0, 15], unsigned range [0, 15]
+  Instruction context:
+      0 | (85) call bpf_get_prandom_u32#7
+      1 | (bf) r2 = r0
+  >>> 2 | (57) r2 &= 15
+      3 | (07) r2 += -8
+      4 | (85) call bpf_get_prandom_u32#7
+
+  insn 3
+       | ^-- update: R2 changed from integer scalar with signed range [0, 15], unsigned range [0,
+       |     15] to integer scalar with signed range [-8, 7], unsigned range [0, U64_MAX]
+  Instruction context:
+      1 | (bf) r2 = r0
+      2 | (57) r2 &= 15
+  >>> 3 | (07) r2 += -8
+      4 | (85) call bpf_get_prandom_u32#7
+      5 | (bf) r0 = r2
+
+  insn 4
+       | ^-- invalidated: R2: call invalidated this caller-saved register; previous value was
+       |     integer scalar with signed range [-8, 7], unsigned range [0, U64_MAX]
+  Instruction context:
+      2 | (57) r2 &= 15
+      3 | (07) r2 += -8
+  >>> 4 | (85) call bpf_get_prandom_u32#7
+      5 | (bf) r0 = r2
+      6 | (95) exit
+
+Suggestion:
+  Avoid using the register after it is invalidated, or initialize it again before this instruction.
+"#
+        )
+    );
+    // a hash's value before its check
+    assert_eq!(
+        explained(
+            &[
+                &key4(hash)[..],
+                &[call(1), mov_reg(2, 0), call(7), mov_reg(0, 2), exit()]
+            ]
+            .concat()
+        ),
+        address(
+            r#"Verification failed: Register Type Safety: Unreadable register
+
+Reason:
+  R2 is not readable here. A previous operation invalidated this register, so the verifier cannot
+  use it as an input.
+
+At:
+  insn 8
+       | ^-- error: R2 is not readable
+  Instruction context:
+      6 | (bf) r2 = r0
+      7 | (85) call bpf_get_prandom_u32#7
+  >>> 8 | (bf) r0 = r2
+      9 | (95) exit
+
+Causal path:
+  insn 5
+       | ^-- update: R0 changed from uninitialized value to nullable map value at offset 0
+  Instruction context:
+      3 | (bf) r2 = r10
+      4 | (07) r2 += -4
+  >>> 5 | (85) call bpf_map_lookup_elem#1
+      6 | (bf) r2 = r0
+      7 | (85) call bpf_get_prandom_u32#7
+
+  insn 6
+       | ^-- update: R2 changed from uninitialized value to nullable map value at offset 0
+  Instruction context:
+      4 | (07) r2 += -4
+      5 | (85) call bpf_map_lookup_elem#1
+  >>> 6 | (bf) r2 = r0
+      7 | (85) call bpf_get_prandom_u32#7
+      8 | (bf) r0 = r2
+
+  insn 7
+       | ^-- invalidated: R2: call invalidated this caller-saved register; previous value was
+       |     nullable map value at offset 0
+  Instruction context:
+      5 | (85) call bpf_map_lookup_elem#1
+      6 | (bf) r2 = r0
+  >>> 7 | (85) call bpf_get_prandom_u32#7
+      8 | (bf) r0 = r2
+      9 | (95) exit
+
+Suggestion:
+  Avoid using the register after it is invalidated, or initialize it again before this instruction.
+"#
+        )
+    );
+    // 70 adds
+    assert_eq!(
+        explained(&adds(70)),
+        address(
+            r#"Verification failed: Register Type Safety: Invalid dereference
+
+Reason:
+  R1 is an integer scalar here, not a pointer to memory.
+
+At:
+  insn 71
+       | ^-- error: invalid dereference of R1 (an integer scalar)
+  Instruction context:
+      69 | (07) r1 += 1
+      70 | (07) r1 += 1
+  >>> 71 | (61) r0 = *(u32 *)(r1 +0)
+      72 | (95) exit
+
+Causal path:
+  insn 0
+       | ^-- update: R1 changed from context pointer at offset 0 to integer scalar value 0
+  Instruction context:
+  >>>  0 | (b7) r1 = 0
+       1 | (07) r1 += 1
+       2 | (07) r1 += 1
+
+  insn 1
+       | ^-- update: R1 changed from integer scalar value 0 to integer scalar value 1
+  Instruction context:
+       0 | (b7) r1 = 0
+  >>>  1 | (07) r1 += 1
+       2 | (07) r1 += 1
+       3 | (07) r1 += 1
+
+  insn 2
+       | ^-- update: R1 changed from integer scalar value 1 to integer scalar value 2
+  Instruction context:
+       0 | (b7) r1 = 0
+       1 | (07) r1 += 1
+  >>>  2 | (07) r1 += 1
+       3 | (07) r1 += 1
+       4 | (07) r1 += 1
+
+  insn 3
+       | ^-- update: R1 changed from integer scalar value 2 to integer scalar value 3
+  Instruction context:
+       1 | (07) r1 += 1
+       2 | (07) r1 += 1
+  >>>  3 | (07) r1 += 1
+       4 | (07) r1 += 1
+       5 | (07) r1 += 1
+
+  insn 4
+       | ^-- update: R1 changed from integer scalar value 3 to integer scalar value 4
+  Instruction context:
+       2 | (07) r1 += 1
+       3 | (07) r1 += 1
+  >>>  4 | (07) r1 += 1
+       5 | (07) r1 += 1
+       6 | (07) r1 += 1
+
+  insn 5
+       | ^-- update: R1 changed from integer scalar value 4 to integer scalar value 5
+  Instruction context:
+       3 | (07) r1 += 1
+       4 | (07) r1 += 1
+  >>>  5 | (07) r1 += 1
+       6 | (07) r1 += 1
+       7 | (07) r1 += 1
+
+  insn 6
+       | ^-- update: R1 changed from integer scalar value 5 to integer scalar value 6
+  Instruction context:
+       4 | (07) r1 += 1
+       5 | (07) r1 += 1
+  >>>  6 | (07) r1 += 1
+       7 | (07) r1 += 1
+       8 | (07) r1 += 1
+
+  insn 7
+       | ^-- update: R1 changed from integer scalar value 6 to integer scalar value 7
+  Instruction context:
+       5 | (07) r1 += 1
+       6 | (07) r1 += 1
+  >>>  7 | (07) r1 += 1
+       8 | (07) r1 += 1
+       9 | (07) r1 += 1
+
+  insn 8
+       | ^-- update: R1 changed from integer scalar value 7 to integer scalar value 8
+  Instruction context:
+       6 | (07) r1 += 1
+       7 | (07) r1 += 1
+  >>>  8 | (07) r1 += 1
+       9 | (07) r1 += 1
+      10 | (07) r1 += 1
+
+  insn 9
+       | ^-- update: R1 changed from integer scalar value 8 to integer scalar value 9
+  Instruction context:
+       7 | (07) r1 += 1
+       8 | (07) r1 += 1
+  >>>  9 | (07) r1 += 1
+      10 | (07) r1 += 1
+      11 | (07) r1 += 1
+
+  insn 10
+       | ^-- update: R1 changed from integer scalar value 9 to integer scalar value 10
+  Instruction context:
+       8 | (07) r1 += 1
+       9 | (07) r1 += 1
+  >>> 10 | (07) r1 += 1
+      11 | (07) r1 += 1
+      12 | (07) r1 += 1
+
+  insn 11
+       | ^-- update: R1 changed from integer scalar value 10 to integer scalar value 11
+  Instruction context:
+       9 | (07) r1 += 1
+      10 | (07) r1 += 1
+  >>> 11 | (07) r1 += 1
+      12 | (07) r1 += 1
+      13 | (07) r1 += 1
+
+  insn 12
+       | ^-- update: R1 changed from integer scalar value 11 to integer scalar value 12
+  Instruction context:
+      10 | (07) r1 += 1
+      11 | (07) r1 += 1
+  >>> 12 | (07) r1 += 1
+      13 | (07) r1 += 1
+      14 | (07) r1 += 1
+
+  insn 13
+       | ^-- update: R1 changed from integer scalar value 12 to integer scalar value 13
+  Instruction context:
+      11 | (07) r1 += 1
+      12 | (07) r1 += 1
+  >>> 13 | (07) r1 += 1
+      14 | (07) r1 += 1
+      15 | (07) r1 += 1
+
+  insn 14
+       | ^-- update: R1 changed from integer scalar value 13 to integer scalar value 14
+  Instruction context:
+      12 | (07) r1 += 1
+      13 | (07) r1 += 1
+  >>> 14 | (07) r1 += 1
+      15 | (07) r1 += 1
+      16 | (07) r1 += 1
+
+  insn 15
+       | ^-- update: R1 changed from integer scalar value 14 to integer scalar value 15
+  Instruction context:
+      13 | (07) r1 += 1
+      14 | (07) r1 += 1
+  >>> 15 | (07) r1 += 1
+      16 | (07) r1 += 1
+      17 | (07) r1 += 1
+
+  insn 16
+       | ^-- update: R1 changed from integer scalar value 15 to integer scalar value 16
+  Instruction context:
+      14 | (07) r1 += 1
+      15 | (07) r1 += 1
+  >>> 16 | (07) r1 += 1
+      17 | (07) r1 += 1
+      18 | (07) r1 += 1
+
+  insn 17
+       | ^-- update: R1 changed from integer scalar value 16 to integer scalar value 17
+  Instruction context:
+      15 | (07) r1 += 1
+      16 | (07) r1 += 1
+  >>> 17 | (07) r1 += 1
+      18 | (07) r1 += 1
+      19 | (07) r1 += 1
+
+  insn 18
+       | ^-- update: R1 changed from integer scalar value 17 to integer scalar value 18
+  Instruction context:
+      16 | (07) r1 += 1
+      17 | (07) r1 += 1
+  >>> 18 | (07) r1 += 1
+      19 | (07) r1 += 1
+      20 | (07) r1 += 1
+
+  insn 19
+       | ^-- update: R1 changed from integer scalar value 18 to integer scalar value 19
+  Instruction context:
+      17 | (07) r1 += 1
+      18 | (07) r1 += 1
+  >>> 19 | (07) r1 += 1
+      20 | (07) r1 += 1
+      21 | (07) r1 += 1
+
+  insn 20
+       | ^-- update: R1 changed from integer scalar value 19 to integer scalar value 20
+  Instruction context:
+      18 | (07) r1 += 1
+      19 | (07) r1 += 1
+  >>> 20 | (07) r1 += 1
+      21 | (07) r1 += 1
+      22 | (07) r1 += 1
+
+  insn 21
+       | ^-- update: R1 changed from integer scalar value 20 to integer scalar value 21
+  Instruction context:
+      19 | (07) r1 += 1
+      20 | (07) r1 += 1
+  >>> 21 | (07) r1 += 1
+      22 | (07) r1 += 1
+      23 | (07) r1 += 1
+
+  insn 22
+       | ^-- update: R1 changed from integer scalar value 21 to integer scalar value 22
+  Instruction context:
+      20 | (07) r1 += 1
+      21 | (07) r1 += 1
+  >>> 22 | (07) r1 += 1
+      23 | (07) r1 += 1
+      24 | (07) r1 += 1
+
+  insn 23
+       | ^-- update: R1 changed from integer scalar value 22 to integer scalar value 23
+  Instruction context:
+      21 | (07) r1 += 1
+      22 | (07) r1 += 1
+  >>> 23 | (07) r1 += 1
+      24 | (07) r1 += 1
+      25 | (07) r1 += 1
+
+  insn 24
+       | ^-- update: R1 changed from integer scalar value 23 to integer scalar value 24
+  Instruction context:
+      22 | (07) r1 += 1
+      23 | (07) r1 += 1
+  >>> 24 | (07) r1 += 1
+      25 | (07) r1 += 1
+      26 | (07) r1 += 1
+
+  insn 25
+       | ^-- update: R1 changed from integer scalar value 24 to integer scalar value 25
+  Instruction context:
+      23 | (07) r1 += 1
+      24 | (07) r1 += 1
+  >>> 25 | (07) r1 += 1
+      26 | (07) r1 += 1
+      27 | (07) r1 += 1
+
+  insn 26
+       | ^-- update: R1 changed from integer scalar value 25 to integer scalar value 26
+  Instruction context:
+      24 | (07) r1 += 1
+      25 | (07) r1 += 1
+  >>> 26 | (07) r1 += 1
+      27 | (07) r1 += 1
+      28 | (07) r1 += 1
+
+  insn 27
+       | ^-- update: R1 changed from integer scalar value 26 to integer scalar value 27
+  Instruction context:
+      25 | (07) r1 += 1
+      26 | (07) r1 += 1
+  >>> 27 | (07) r1 += 1
+      28 | (07) r1 += 1
+      29 | (07) r1 += 1
+
+  insn 28
+       | ^-- update: R1 changed from integer scalar value 27 to integer scalar value 28
+  Instruction context:
+      26 | (07) r1 += 1
+      27 | (07) r1 += 1
+  >>> 28 | (07) r1 += 1
+      29 | (07) r1 += 1
+      30 | (07) r1 += 1
+
+  insn 29
+       | ^-- update: R1 changed from integer scalar value 28 to integer scalar value 29
+  Instruction context:
+      27 | (07) r1 += 1
+      28 | (07) r1 += 1
+  >>> 29 | (07) r1 += 1
+      30 | (07) r1 += 1
+      31 | (07) r1 += 1
+
+  insn 30
+       | ^-- update: R1 changed from integer scalar value 29 to integer scalar value 30
+  Instruction context:
+      28 | (07) r1 += 1
+      29 | (07) r1 += 1
+  >>> 30 | (07) r1 += 1
+      31 | (07) r1 += 1
+      32 | (07) r1 += 1
+
+  insn 31
+       | ^-- update: R1 changed from integer scalar value 30 to integer scalar value 31
+  Instruction context:
+      29 | (07) r1 += 1
+      30 | (07) r1 += 1
+  >>> 31 | (07) r1 += 1
+      32 | (07) r1 += 1
+      33 | (07) r1 += 1
+
+  7 intermediate causal-history events omitted
+
+  insn 39
+       | ^-- update: R1 changed from integer scalar value 38 to integer scalar value 39
+  Instruction context:
+      37 | (07) r1 += 1
+      38 | (07) r1 += 1
+  >>> 39 | (07) r1 += 1
+      40 | (07) r1 += 1
+      41 | (07) r1 += 1
+
+  insn 40
+       | ^-- update: R1 changed from integer scalar value 39 to integer scalar value 40
+  Instruction context:
+      38 | (07) r1 += 1
+      39 | (07) r1 += 1
+  >>> 40 | (07) r1 += 1
+      41 | (07) r1 += 1
+      42 | (07) r1 += 1
+
+  insn 41
+       | ^-- update: R1 changed from integer scalar value 40 to integer scalar value 41
+  Instruction context:
+      39 | (07) r1 += 1
+      40 | (07) r1 += 1
+  >>> 41 | (07) r1 += 1
+      42 | (07) r1 += 1
+      43 | (07) r1 += 1
+
+  insn 42
+       | ^-- update: R1 changed from integer scalar value 41 to integer scalar value 42
+  Instruction context:
+      40 | (07) r1 += 1
+      41 | (07) r1 += 1
+  >>> 42 | (07) r1 += 1
+      43 | (07) r1 += 1
+      44 | (07) r1 += 1
+
+  insn 43
+       | ^-- update: R1 changed from integer scalar value 42 to integer scalar value 43
+  Instruction context:
+      41 | (07) r1 += 1
+      42 | (07) r1 += 1
+  >>> 43 | (07) r1 += 1
+      44 | (07) r1 += 1
+      45 | (07) r1 += 1
+
+  insn 44
+       | ^-- update: R1 changed from integer scalar value 43 to integer scalar value 44
+  Instruction context:
+      42 | (07) r1 += 1
+      43 | (07) r1 += 1
+  >>> 44 | (07) r1 += 1
+      45 | (07) r1 += 1
+      46 | (07) r1 += 1
+
+  insn 45
+       | ^-- update: R1 changed from integer scalar value 44 to integer scalar value 45
+  Instruction context:
+      43 | (07) r1 += 1
+      44 | (07) r1 += 1
+  >>> 45 | (07) r1 += 1
+      46 | (07) r1 += 1
+      47 | (07) r1 += 1
+
+  insn 46
+       | ^-- update: R1 changed from integer scalar value 45 to integer scalar value 46
+  Instruction context:
+      44 | (07) r1 += 1
+      45 | (07) r1 += 1
+  >>> 46 | (07) r1 += 1
+      47 | (07) r1 += 1
+      48 | (07) r1 += 1
+
+  insn 47
+       | ^-- update: R1 changed from integer scalar value 46 to integer scalar value 47
+  Instruction context:
+      45 | (07) r1 += 1
+      46 | (07) r1 += 1
+  >>> 47 | (07) r1 += 1
+      48 | (07) r1 += 1
+      49 | (07) r1 += 1
+
+  insn 48
+       | ^-- update: R1 changed from integer scalar value 47 to integer scalar value 48
+  Instruction context:
+      46 | (07) r1 += 1
+      47 | (07) r1 += 1
+  >>> 48 | (07) r1 += 1
+      49 | (07) r1 += 1
+      50 | (07) r1 += 1
+
+  insn 49
+       | ^-- update: R1 changed from integer scalar value 48 to integer scalar value 49
+  Instruction context:
+      47 | (07) r1 += 1
+      48 | (07) r1 += 1
+  >>> 49 | (07) r1 += 1
+      50 | (07) r1 += 1
+      51 | (07) r1 += 1
+
+  insn 50
+       | ^-- update: R1 changed from integer scalar value 49 to integer scalar value 50
+  Instruction context:
+      48 | (07) r1 += 1
+      49 | (07) r1 += 1
+  >>> 50 | (07) r1 += 1
+      51 | (07) r1 += 1
+      52 | (07) r1 += 1
+
+  insn 51
+       | ^-- update: R1 changed from integer scalar value 50 to integer scalar value 51
+  Instruction context:
+      49 | (07) r1 += 1
+      50 | (07) r1 += 1
+  >>> 51 | (07) r1 += 1
+      52 | (07) r1 += 1
+      53 | (07) r1 += 1
+
+  insn 52
+       | ^-- update: R1 changed from integer scalar value 51 to integer scalar value 52
+  Instruction context:
+      50 | (07) r1 += 1
+      51 | (07) r1 += 1
+  >>> 52 | (07) r1 += 1
+      53 | (07) r1 += 1
+      54 | (07) r1 += 1
+
+  insn 53
+       | ^-- update: R1 changed from integer scalar value 52 to integer scalar value 53
+  Instruction context:
+      51 | (07) r1 += 1
+      52 | (07) r1 += 1
+  >>> 53 | (07) r1 += 1
+      54 | (07) r1 += 1
+      55 | (07) r1 += 1
+
+  insn 54
+       | ^-- update: R1 changed from integer scalar value 53 to integer scalar value 54
+  Instruction context:
+      52 | (07) r1 += 1
+      53 | (07) r1 += 1
+  >>> 54 | (07) r1 += 1
+      55 | (07) r1 += 1
+      56 | (07) r1 += 1
+
+  insn 55
+       | ^-- update: R1 changed from integer scalar value 54 to integer scalar value 55
+  Instruction context:
+      53 | (07) r1 += 1
+      54 | (07) r1 += 1
+  >>> 55 | (07) r1 += 1
+      56 | (07) r1 += 1
+      57 | (07) r1 += 1
+
+  insn 56
+       | ^-- update: R1 changed from integer scalar value 55 to integer scalar value 56
+  Instruction context:
+      54 | (07) r1 += 1
+      55 | (07) r1 += 1
+  >>> 56 | (07) r1 += 1
+      57 | (07) r1 += 1
+      58 | (07) r1 += 1
+
+  insn 57
+       | ^-- update: R1 changed from integer scalar value 56 to integer scalar value 57
+  Instruction context:
+      55 | (07) r1 += 1
+      56 | (07) r1 += 1
+  >>> 57 | (07) r1 += 1
+      58 | (07) r1 += 1
+      59 | (07) r1 += 1
+
+  insn 58
+       | ^-- update: R1 changed from integer scalar value 57 to integer scalar value 58
+  Instruction context:
+      56 | (07) r1 += 1
+      57 | (07) r1 += 1
+  >>> 58 | (07) r1 += 1
+      59 | (07) r1 += 1
+      60 | (07) r1 += 1
+
+  insn 59
+       | ^-- update: R1 changed from integer scalar value 58 to integer scalar value 59
+  Instruction context:
+      57 | (07) r1 += 1
+      58 | (07) r1 += 1
+  >>> 59 | (07) r1 += 1
+      60 | (07) r1 += 1
+      61 | (07) r1 += 1
+
+  insn 60
+       | ^-- update: R1 changed from integer scalar value 59 to integer scalar value 60
+  Instruction context:
+      58 | (07) r1 += 1
+      59 | (07) r1 += 1
+  >>> 60 | (07) r1 += 1
+      61 | (07) r1 += 1
+      62 | (07) r1 += 1
+
+  insn 61
+       | ^-- update: R1 changed from integer scalar value 60 to integer scalar value 61
+  Instruction context:
+      59 | (07) r1 += 1
+      60 | (07) r1 += 1
+  >>> 61 | (07) r1 += 1
+      62 | (07) r1 += 1
+      63 | (07) r1 += 1
+
+  insn 62
+       | ^-- update: R1 changed from integer scalar value 61 to integer scalar value 62
+  Instruction context:
+      60 | (07) r1 += 1
+      61 | (07) r1 += 1
+  >>> 62 | (07) r1 += 1
+      63 | (07) r1 += 1
+      64 | (07) r1 += 1
+
+  insn 63
+       | ^-- update: R1 changed from integer scalar value 62 to integer scalar value 63
+  Instruction context:
+      61 | (07) r1 += 1
+      62 | (07) r1 += 1
+  >>> 63 | (07) r1 += 1
+      64 | (07) r1 += 1
+      65 | (07) r1 += 1
+
+  insn 64
+       | ^-- update: R1 changed from integer scalar value 63 to integer scalar value 64
+  Instruction context:
+      62 | (07) r1 += 1
+      63 | (07) r1 += 1
+  >>> 64 | (07) r1 += 1
+      65 | (07) r1 += 1
+      66 | (07) r1 += 1
+
+  insn 65
+       | ^-- update: R1 changed from integer scalar value 64 to integer scalar value 65
+  Instruction context:
+      63 | (07) r1 += 1
+      64 | (07) r1 += 1
+  >>> 65 | (07) r1 += 1
+      66 | (07) r1 += 1
+      67 | (07) r1 += 1
+
+  insn 66
+       | ^-- update: R1 changed from integer scalar value 65 to integer scalar value 66
+  Instruction context:
+      64 | (07) r1 += 1
+      65 | (07) r1 += 1
+  >>> 66 | (07) r1 += 1
+      67 | (07) r1 += 1
+      68 | (07) r1 += 1
+
+  insn 67
+       | ^-- update: R1 changed from integer scalar value 66 to integer scalar value 67
+  Instruction context:
+      65 | (07) r1 += 1
+      66 | (07) r1 += 1
+  >>> 67 | (07) r1 += 1
+      68 | (07) r1 += 1
+      69 | (07) r1 += 1
+
+  insn 68
+       | ^-- update: R1 changed from integer scalar value 67 to integer scalar value 68
+  Instruction context:
+      66 | (07) r1 += 1
+      67 | (07) r1 += 1
+  >>> 68 | (07) r1 += 1
+      69 | (07) r1 += 1
+      70 | (07) r1 += 1
+
+  insn 69
+       | ^-- update: R1 changed from integer scalar value 68 to integer scalar value 69
+  Instruction context:
+      67 | (07) r1 += 1
+      68 | (07) r1 += 1
+  >>> 69 | (07) r1 += 1
+      70 | (07) r1 += 1
+      71 | (61) r0 = *(u32 *)(r1 +0)
+
+  insn 70
+       | ^-- update: R1 changed from integer scalar value 69 to integer scalar value 70
+  Instruction context:
+      68 | (07) r1 += 1
+      69 | (07) r1 += 1
+  >>> 70 | (07) r1 += 1
+      71 | (61) r0 = *(u32 *)(r1 +0)
+      72 | (95) exit
+
+Suggestion:
+  Preserve a pointer-valued register where needed, or reload and revalidate the pointer after scalar
+  arithmetic, helper calls, or other operations that can invalidate it.
+"#
+        )
+    );
+}
+
+/// The way a jump whose way is known went is the step's own, also for a
+/// jump of 0 whose two ways meet; and an atomic operation's fetch, a value
+/// read from memory, ends the walk back as a load does. (Master's output
+/// was not sampled for these two.)
+#[test]
+fn a_known_jump_and_a_fetch_are_named_as_they_went() {
+    let mut e = Env::new();
+    let mut marks = |insns: &[Insn]| -> Vec<String> {
+        e.put(LOG, &[0; LOG_SIZE as usize]);
+        assert_eq!(
+            e.load_with(insns, &ProgAttr::logged(insns.len() as u32)),
+            -13
+        );
+        let text = e.get(LOG, LOG_SIZE as usize);
+        let end = text.iter().position(|&b| b == 0).unwrap();
+        let text = String::from_utf8(text[..end].to_vec()).unwrap();
+        let causes = &text[text.find("Causal path:").unwrap()..text.find("Suggestion:").unwrap()];
+        causes
+            .lines()
+            .filter_map(|l| l.trim_start().strip_prefix("| ^-- "))
+            .map(str::to_owned)
+            .collect()
+    };
+    // R1 is 0, so the jump of 0 is taken.
+    assert_eq!(
+        marks(&[mov(1, 0), jeq(1, 0, 0), mov_reg(0, 2), exit()]),
+        ["branch: took the true branch of this conditional, goto followed"]
+    );
+    // R1 gets the 0 stored at fp-8 fetched and added to: the walk ends
+    // there, before the two constants.
+    assert_eq!(
+        marks(&[
+            i(0x7a, 10, 0, -8, 0),
+            mov(1, 1),
+            mov(1, 2),
+            i(0xdb, 10, 1, -8, 0x01),
+            ldx_w(0, 1, 0),
+            exit(),
+        ]),
+        ["update: R1 changed from integer scalar value 2 to integer scalar value 0"]
     );
 }
 
@@ -2481,11 +4120,11 @@ fn a_tail_call_goes_to_the_program_at_the_index_at_most_33_times() {
     let jumps = e.map(PROG_ARRAY, 4, 4, 2, 0);
     assert!(count >= 0 && jumps >= 0, "{count} {jumps}");
     let log = |e: &mut Env| {
-        let log = e.get(LOG, 256);
+        let log = e.get(LOG, LOG_SIZE as usize);
         String::from_utf8_lossy(&log[..log.iter().position(|&b| b == 0).unwrap()]).into_owned()
     };
     let load = |e: &mut Env, insns: &[Insn]| {
-        e.put(LOG, &[0; 256]);
+        e.put(LOG, &[0; LOG_SIZE as usize]);
         e.load_with(insns, &ProgAttr::logged(insns.len() as u32))
     };
     // A program that adds 1 to the count, then calls the program at the

@@ -24068,6 +24068,128 @@ fn a_root_in_failfs_refuses_every_absolute_path() {
     assert_eq!(f.ret(4, &[p, DATA + 0x400]), 0);
     assert_eq!(cwd(&mut f), b"/");
 }
+/// A relative path into `/proc` or `/dev`, from the working directory or
+/// from a descriptor's directory, finds what the absolute path finds, as
+/// Linux's walk goes up to `/` and down again.
+#[test]
+fn relative_paths_reach_proc_and_dev() {
+    let mut f = fixture();
+    let s = |f: &mut Fixture, text: &[u8]| -> u64 {
+        let mut bytes = text.to_vec();
+        bytes.push(0);
+        f.mem.write(GuestAddr(DATA), &bytes).unwrap();
+        DATA
+    };
+    let p = s(&mut f, b"/tmp/f");
+    let fd = f.ret(2, &[p, 0o101, 0o644]);
+    assert!((fd as i64) >= 0);
+    let p = s(&mut f, b"/");
+    let top = f.ret(2, &[p, 0o2200000, 0]);
+    assert!((top as i64) >= 0);
+    let p = s(&mut f, b"/tmp");
+    assert_eq!(f.ret(80, &[p]), 0);
+    for path in [
+        &b"/proc/self/cwd/f"[..],
+        b"../proc/self/cwd/f",
+        b"../proc/self/status",
+        b"../proc/self/fd/0",
+        b"./../proc/self/cwd/f",
+        b"../dev/null",
+        b"../dev/fd/0",
+    ] {
+        let p = s(&mut f, path);
+        let at = 0xffff_ff9c_u64 | 0xffff_ffff_0000_0000;
+        assert_eq!(
+            f.ret(262, &[at, p, DATA + 0x400, 0]),
+            0,
+            "{}",
+            String::from_utf8_lossy(path)
+        );
+        let opened = f.ret(257, &[at, p, 0, 0]);
+        assert!((opened as i64) >= 0, "{}", String::from_utf8_lossy(path));
+        f.ret(3, &[opened]);
+        assert_eq!(
+            f.ret(269, &[at, p, 0, 0]),
+            0,
+            "access {}",
+            String::from_utf8_lossy(path)
+        );
+        assert_eq!(
+            f.ret(332, &[at, p, 0, 0x7ff, DATA + 0x400]),
+            0,
+            "statx {}",
+            String::from_utf8_lossy(path)
+        );
+    }
+    let p = s(&mut f, b"/proc/self/cwd");
+    assert_eq!(f.ret(80, &[p]), 0);
+    let n = f.ret(79, &[DATA + 0x1000, 256]);
+    let mut out = vec![0; n as usize];
+    f.mem.read(GuestAddr(DATA + 0x1000), &mut out).unwrap();
+    assert_eq!(out, b"/tmp\0", "absolute");
+    let p = s(&mut f, b"../proc/self/cwd");
+    assert_eq!(f.ret(80, &[p]), 0);
+    let n = f.ret(79, &[DATA + 0x1000, 256]);
+    let mut out = vec![0; n as usize];
+    f.mem.read(GuestAddr(DATA + 0x1000), &mut out).unwrap();
+    assert_eq!(out, b"/tmp\0");
+    for path in [&b"proc/self/cwd/f"[..], b"proc/self/status", b"dev/null"] {
+        let p = s(&mut f, path);
+        assert_eq!(
+            f.ret(262, &[top, p, DATA + 0x400, 0]),
+            0,
+            "{}",
+            String::from_utf8_lossy(path)
+        );
+        let opened = f.ret(257, &[top, p, 0, 0]);
+        assert!((opened as i64) >= 0, "{}", String::from_utf8_lossy(path));
+        f.ret(3, &[opened]);
+    }
+}
+/// The calls that make or remove a name take a relative path into a
+/// magic link (`../proc/self/cwd/d`) to the directory it leads to, as the
+/// absolute path does.
+#[test]
+fn relative_names_through_proc_links() {
+    let mut f = fixture();
+    let s = |f: &mut Fixture, text: &[u8]| -> u64 {
+        let mut bytes = text.to_vec();
+        bytes.push(0);
+        f.mem.write(GuestAddr(DATA), &bytes).unwrap();
+        DATA
+    };
+    let at = (-100i64) as u64;
+    let p = s(&mut f, b"/tmp");
+    assert_eq!(f.ret(80, &[p]), 0);
+    let p = s(&mut f, b"../proc/self/cwd/d");
+    assert_eq!(f.ret(258, &[at, p, 0o755]), 0, "mkdirat");
+    let p = s(&mut f, b"/tmp/d");
+    assert_eq!(f.ret(4, &[p, DATA + 0x400]), 0);
+    let p = s(&mut f, b"../proc/self/cwd/d");
+    assert_eq!(f.ret(263, &[at, p, 0x200]), 0, "rmdir");
+    let p = s(&mut f, b"../proc/self/cwd/n");
+    assert_eq!(f.ret(259, &[at, p, 0o100644, 0]), 0, "mknodat");
+    let p = s(&mut f, b"../proc/self/cwd/n");
+    let q = DATA + 0x200;
+    f.mem.write(GuestAddr(q), b"../proc/self/cwd/m\0").unwrap();
+    assert_eq!(f.ret(316, &[at, p, at, q, 0]), 0, "renameat2");
+    f.mem.write(GuestAddr(q), b"../proc/self/cwd/l\0").unwrap();
+    let p = s(&mut f, b"../proc/self/cwd/m");
+    assert_eq!(f.ret(265, &[at, p, at, q, 0]), 0, "linkat");
+    let p = s(&mut f, b"x");
+    assert_eq!(f.ret(266, &[p, at, q]), errno(Errno::EEXIST), "symlinkat");
+    let p = s(&mut f, b"/tmp/l");
+    assert_eq!(f.ret(4, &[p, DATA + 0x400]), 0);
+    let p = s(&mut f, b"../proc/self/cwd/m");
+    assert_eq!(f.ret(263, &[at, p, 0]), 0, "unlinkat");
+    let p = s(&mut f, b"/tmp/m");
+    assert_eq!(f.ret(4, &[p, DATA + 0x400]), errno(Errno::ENOENT));
+    let p = s(&mut f, b"../proc/self/cwd/o");
+    let fd = f.ret(257, &[at, p, 0o101, 0o644]);
+    assert!((fd as i64) >= 0, "creat");
+    let p = s(&mut f, b"/tmp/o");
+    assert_eq!(f.ret(4, &[p, DATA + 0x400]), 0);
+}
 /// `setns` into a mount namespace leaves failfs's root for that
 /// namespace's root, as `mntns_install` sets the root and working
 /// directory, and a link in `/dev` whose target is absolute, reached from

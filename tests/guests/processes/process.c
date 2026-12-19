@@ -6280,16 +6280,18 @@ static int futex_pi_deadlock_case(void) {
     printf("three, B waited=%ld A waited=%ld C locked=%ld unlocked=%ld\n", b.waited, a3.waited, c.locked,
            c.unlocked);
 
-    /* The owner's own lock, once others wait and the word has no ID. */
+    /* The owner's own lock, once others wait and the word has no ID. D keeps
+       the lock the unlock hands it until the word is read. */
     memset(w, 0, 64);
     if (pi_futex(&w[5], 6 | 128, NULL)) return 96;
-    struct pi_thread d = {0};
+    struct pi_thread d = {.hold = 1};
     if (!pi_start(&d_thread, &d, &w[5]) || !pi_until_waiting(&w[5])) return 97;
     __atomic_store_n(&w[5], PI_DIED | PI_WAITERS, __ATOMIC_SEQ_CST);
     pi_try("own, marked died", &w[5], 6 | 128, NULL, self, d.tid);
     pi_try("own, marked died, trylock", &w[5], 8 | 128, NULL, self, d.tid);
     __atomic_store_n(&w[5], self | PI_WAITERS, __ATOMIC_SEQ_CST);
     pi_try("own, unlock", &w[5], 7 | 128, NULL, self, d.tid);
+    d.release = 1;
     pthread_join(d_thread, NULL);
     printf("own, D locked=%ld own-id=%d unlocked=%ld\n", d.locked, (d.seen & PI_ID) == d.tid, d.unlocked);
     return 0;
@@ -9265,6 +9267,21 @@ static int vma_merges_case(void) {
     munmap(a + 2 * vm_page, (size_t)vm_page);
     printf("named parts: %ld %d\n", named,
            vn_count((uintptr_t)a, (uintptr_t)(a + 4 * vm_page), "[anon:part]"));
+    /* A forked child copies each VMA as it is: those its lost lock makes
+       alike stay apart, until a change merges them. */
+    a = vm_range(3);
+    if (mlock2(a + vm_page, (size_t)vm_page, 1)) return 86;
+    fflush(stdout);
+    pid_t unlocked = fork();
+    if (unlocked == 0) {
+        vm_show("child of a lock", a, 3);
+        mprotect(a, (size_t)(3 * vm_page), PROT_READ);
+        vm_show("child of a lock, protected", a, 3);
+        fflush(stdout);
+        _exit(0);
+    }
+    waitpid(unlocked, NULL, 0);
+    munlock(a + vm_page, (size_t)vm_page);
     /* A forked child's VMAs each have an anon_vma of their own, and what it
        maps next to one does not merge with it. */
     a = vm_range(5);
@@ -9290,6 +9307,23 @@ static int vma_merges_case(void) {
              MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0) == MAP_FAILED) return 85;
     vm_show("parent with more", a, 5);
     printf("child: %d\n", WIFEXITED(status) ? WEXITSTATUS(status) : -1);
+    return 0;
+}
+/* The vma-merges-dontunmap case: what MREMAP_DONTUNMAP moves next to the
+   place it left stays apart from it in Linux master (since its
+   838bb60dc215, where 7.0 merges them), until a change merges them. */
+static int vma_merges_dontunmap_case(void) {
+    vm_page = sysconf(_SC_PAGESIZE);
+    printf("start\n");
+    fflush(stdout);
+    char *a = vm_range(2);
+    if (!a) return 80;
+    if (mremap(a, (size_t)vm_page, (size_t)vm_page, MREMAP_MAYMOVE | MREMAP_FIXED | 4,
+               a + vm_page) != a + vm_page)
+        return 81;
+    vm_show("moved next to it", a, 2);
+    mprotect(a, (size_t)(2 * vm_page), PROT_READ);
+    vm_show("protected", a, 2);
     return 0;
 }
 /* The page-faults case: getrusage's and wait4's ru_minflt count the
@@ -26176,6 +26210,87 @@ static int magic_link_names_case(void) {
     printf("status=%d\n", reaped(child));
     return 0;
 }
+/* The relative-magic-links case: a relative path whose .. leads into
+   /proc or /dev, or that starts there from a descriptor of / or /proc,
+   jumps through the magic links on the way as the absolute path does, for
+   the calls that look it up and those that make, remove or rename its last
+   name; chdir to /proc/self/cwd stays where the link leads. Only errno
+   values and whether the same file was found are printed. */
+static int rml_e(int rc) { return rc < 0 ? errno : 0; }
+static int relative_magic_links_case(void) {
+    char base[] = "/tmp/paludarium-rel-magic-XXXXXX";
+    if (!mkdtemp(base) || chdir(base)) return 1;
+    int f = open("f", O_CREAT | O_WRONLY | O_CLOEXEC, 0600);
+    int dir = open(".", O_PATH | O_DIRECTORY | O_CLOEXEC);
+    int top = open("/", O_PATH | O_DIRECTORY | O_CLOEXEC);
+    int proc = open("/proc", O_PATH | O_DIRECTORY | O_CLOEXEC);
+    if (f < 0 || dir < 0 || top < 0 || proc < 0) return 2;
+    struct stat want, got;
+    if (fstat(f, &want)) return 3;
+    char viafd[64];
+    snprintf(viafd, sizeof viafd, "../../dev/fd/%d/f", dir);
+    struct {
+        const char *name;
+        int at;
+        const char *path;
+    } rows[] = {
+        {"cwd-up", AT_FDCWD, "../../proc/self/cwd/f"},
+        {"cwd-dot-up", AT_FDCWD, "./.././../proc/self/cwd/f"},
+        {"cwd-thread", AT_FDCWD, "../../proc/thread-self/cwd/f"},
+        {"cwd-devfd", AT_FDCWD, viafd},
+        {"top", top, "proc/self/cwd/f"},
+        {"proc", proc, "self/cwd/f"},
+    };
+    for (unsigned i = 0; i < sizeof rows / sizeof rows[0]; i++) {
+        int st = fstatat(rows[i].at, rows[i].path, &got, 0);
+        int same = !st && got.st_ino == want.st_ino && got.st_dev == want.st_dev;
+        int ac = rml_e(faccessat(rows[i].at, rows[i].path, R_OK, 0));
+        int o = openat(rows[i].at, rows[i].path, O_RDONLY | O_CLOEXEC);
+        int oe = o < 0 ? errno : 0;
+        if (o >= 0) close(o);
+        printf("%s stat=%d same=%d access=%d open=%d\n", rows[i].name, st ? errno : 0, same, ac, oe);
+    }
+    const char *up = "../../proc/self/cwd/";
+    char a[64], b[64];
+#define RML_AT(buf, name) snprintf(buf, sizeof buf, "%s%s", up, name)
+    RML_AT(a, "d");
+    int m = rml_e(mkdir(a, 0700));
+    int md = rml_e(access("d", F_OK));
+    RML_AT(b, "e");
+    int rn = rml_e(rename(a, b));
+    int re = rml_e(access("e", F_OK));
+    int rd = rml_e(rmdir(b));
+    RML_AT(a, "g");
+    int l = rml_e(link("f", a));
+    int ls = rml_e(fstatat(AT_FDCWD, "g", &got, 0)) == 0 && got.st_ino == want.st_ino;
+    RML_AT(b, "s");
+    int sy = rml_e(symlink("f", b));
+    int u = rml_e(unlink(a));
+    int ug = access("g", F_OK) < 0 ? errno : 0;
+    int us = rml_e(unlink(b));
+    RML_AT(a, "c");
+    int c = open(a, O_CREAT | O_WRONLY | O_CLOEXEC, 0600);
+    int ce = c < 0 ? errno : 0;
+    if (c >= 0) close(c);
+    int cc = rml_e(unlinkat(dir, "c", 0));
+#undef RML_AT
+    printf("mkdir=%d,%d rename=%d,%d rmdir=%d link=%d,%d symlink=%d unlink=%d,%d,%d creat=%d,%d\n", m, md,
+           rn, re, rd, l, ls, sy, u, ug, us, ce, cc);
+    char cwd[256];
+    int cu = rml_e(chdir("../../proc/self/cwd"));
+    int su = getcwd(cwd, sizeof cwd) && !strcmp(cwd, base);
+    int ca = rml_e(chdir("/proc/self/cwd"));
+    int sa = getcwd(cwd, sizeof cwd) && !strcmp(cwd, base);
+    printf("chdir up=%d,%d absolute=%d,%d\n", cu, su, ca, sa);
+    close(f);
+    unlinkat(dir, "f", 0);
+    close(dir);
+    close(top);
+    close(proc);
+    if (chdir("/")) return 4;
+    printf("cleaned=%d\n", rmdir(base) == 0);
+    return 0;
+}
 /* The dev-tty-node case: /dev/tty is a node of devtmpfs with or without a
    controlling terminal. Its type, permission bits, owner and number, what
    the calls that do not open it give, and whether /dev lists it. Not its
@@ -35458,6 +35573,108 @@ static int futex_requeue_case(void) {
         if (rq_results[3] != -EAGAIN) break;
     }
     printf("futex_requeue moved=%ld woke=%ld result=%ld\n", r, woke, rq_results[3]);
+    return 0;
+}
+/* PR_FUTEX_HASH: the size of the address space's own futex hash. It has
+ * none until a task that shares it is made, which gives it four buckets
+ * for each thread a CPU could run, from 16; a size the caller chooses stays,
+ * and 0 (the machine's hash) is for good. A fork or an exec starts with
+ * none. Each part runs in a child of its own. */
+static long fh_prctl(long op, long slots, long extra) {
+    long r = syscall(SYS_prctl, 78L, op, slots, extra, 0L);
+    return r < 0 ? -errno : r;
+}
+static void *fh_idle(void *arg) {
+    (void)arg;
+    for (;;) pause();
+    return NULL;
+}
+static void fh_threads(int n) {
+    for (int i = 0; i < n; i++) {
+        pthread_t t;
+        pthread_create(&t, NULL, fh_idle, NULL);
+    }
+}
+static volatile long fh_seen;
+static void fh_part(const char *self, int part) {
+    switch (part) {
+    case 0:
+        printf("get before threads=%ld\n", fh_prctl(2, 0, 0));
+        fh_threads(1);
+        printf("get after a thread=%ld\n", fh_prctl(2, 0, 0));
+        fh_threads(2);
+        printf("get after 3 threads=%ld\n", fh_prctl(2, 0, 0));
+        break;
+    case 1: {
+        static const long sizes[] = {1, 3, 2, 4, 16, 6, 65536, -1, 0x100000020L};
+        for (unsigned i = 0; i < sizeof sizes / sizeof *sizes; i++) {
+            long r = fh_prctl(1, sizes[i], 0);
+            printf("set %#lx=%ld get=%ld\n", sizes[i], r, fh_prctl(2, 0, 0));
+        }
+        printf("set with arg4=%ld\n", fh_prctl(1, 16, 1));
+        long get = fh_prctl(2, 5, 5);
+        printf("get with args=%ld\n", get);
+        long zero = fh_prctl(0, 0, 0);
+        long three = fh_prctl(3, 0, 0);
+        printf("op 0=%ld op 3=%ld\n", zero, three);
+        fh_threads(2);
+        printf("chosen after threads=%ld\n", fh_prctl(2, 0, 0));
+        long r = fh_prctl(1, 0, 0);
+        printf("set 0=%ld get=%ld\n", r, fh_prctl(2, 0, 0));
+        r = fh_prctl(1, 6, 0);
+        printf("set 6 after 0=%ld\n", r);
+        r = fh_prctl(1, 32, 0);
+        printf("set 32 after 0=%ld get=%ld\n", r, fh_prctl(2, 0, 0));
+        fh_threads(1);
+        printf("after 0 and a thread=%ld\n", fh_prctl(2, 0, 0));
+        break;
+    }
+    case 2: {
+        /* vfork shares the address space, so it grows the hash too. */
+        printf("before vfork=%ld\n", fh_prctl(2, 0, 0));
+        pid_t c = vfork();
+        if (c == 0) {
+            fh_seen = fh_prctl(2, 0, 0);
+            _exit(0);
+        }
+        waitpid(c, NULL, 0);
+        printf("vfork child=%ld after vfork=%ld\n", fh_seen, fh_prctl(2, 0, 0));
+        break;
+    }
+    case 3: {
+        long r = fh_prctl(1, 64, 0);
+        printf("set 64=%ld\n", r);
+        fflush(stdout);
+        pid_t c = fork();
+        if (c == 0) {
+            printf("fork child=%ld\n", fh_prctl(2, 0, 0));
+            fflush(stdout);
+            char *args[] = {"x", "futex-hash-exec", (char *)self, NULL};
+            r = fh_prctl(1, 128, 0);
+            printf("fork child set 128=%ld\n", r);
+            fflush(stdout);
+            execv(self, args);
+            _exit(98);
+        }
+        int status = 0;
+        waitpid(c, &status, 0);
+        printf("child status=%d parent=%ld\n", status, fh_prctl(2, 0, 0));
+        break;
+    }
+    }
+}
+static int futex_hash_case(const char *self) {
+    for (int part = 0; part < 4; part++) {
+        fflush(stdout);
+        pid_t c = fork();
+        if (c == 0) {
+            printf("-- part %d\n", part);
+            fh_part(self, part);
+            fflush(stdout);
+            _exit(0);
+        }
+        waitpid(c, NULL, 0);
+    }
     return 0;
 }
 /* futex-wait-priority: a futex's waiters are woken by priority, the
@@ -57552,6 +57769,11 @@ int main(int argc, char **argv) {
     if (!strcmp(mode, "old-forms")) return old_forms_case();
     if (!strcmp(mode, "futex2")) return futex2_case();
     if (!strcmp(mode, "futex-requeue")) return futex_requeue_case();
+    if (!strcmp(mode, "futex-hash")) return futex_hash_case(self);
+    if (!strcmp(mode, "futex-hash-exec")) {
+        printf("after exec=%ld\n", fh_prctl(2, 0, 0));
+        return 0;
+    }
     if (!strcmp(mode, "futex-wait-priority")) return futex_wait_priority_case();
     if (!strcmp(mode, "futex-wake-op")) return futex_wake_op_case();
     if (!strcmp(mode, "kcmp")) return kcmp_case();
@@ -57648,6 +57870,7 @@ int main(int argc, char **argv) {
     if (!strcmp(mode, "generated-changes")) return generated_changes_case();
     if (!strcmp(mode, "generated-dev-nodes")) return generated_dev_nodes_case();
     if (!strcmp(mode, "magic-link-names")) return magic_link_names_case();
+    if (!strcmp(mode, "relative-magic-links")) return relative_magic_links_case();
     if (!strcmp(mode, "tmpfs-limits")) return tmpfs_limits_case();
     if (!strcmp(mode, "dev-tty-node")) return dev_tty_node_case();
     if (!strcmp(mode, "shmem-fault-charge")) return shmem_fault_charge_case();
@@ -58242,6 +58465,7 @@ int main(int argc, char **argv) {
     if (!strcmp(mode, "chroot-names-child")) return chroot_names_child();
     if (!strcmp(mode, "maps-root")) return maps_root_case();
     if (!strcmp(mode, "vma-merges")) return vma_merges_case();
+    if (!strcmp(mode, "vma-merges-dontunmap")) return vma_merges_dontunmap_case();
     if (!strcmp(mode, "proc-mem")) return proc_mem_case();
     if (!strcmp(mode, "page-faults")) return page_faults_case(self);
     if (!strcmp(mode, "ptrace-stop-signal")) return ptrace_stop_signal_case();

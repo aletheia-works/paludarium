@@ -385,10 +385,10 @@ still follow 7.0 and are moving to master
   and `msync` are as Linux master's where 7.0 differs, which the
   differential tests do not compare: 7.0 asks for room for 6 VMAs, and only
   of a call that names a new address (else for 4, once it moves), charges a
-  move that shrinks memory for what it drops, and gives 0 for an `msync`
-  whose length rounds up past the top (`ENOMEM`). What `MREMAP_DONTUNMAP`
-  moves next to the place it left is one VMA with it if the two are alike,
-  where master keeps them apart. A change that splits one VMA
+  move that shrinks memory for what it drops, gives 0 for an `msync`
+  whose length rounds up past the top (`ENOMEM`), and makes what
+  `MREMAP_DONTUNMAP` moves next to the place it left one VMA with it if the
+  two are alike, which master (since its 838bb60dc215) keeps apart. A change that splits one VMA
   twice (`mprotect`, `madvise`, `mlock`, `mseal`, `prctl(PR_SET_VMA)` or a
   `userfaultfd` registration or its end), of which only the second split is
   refused, leaves that VMA whole, where Linux keeps the first split: two
@@ -522,6 +522,11 @@ still follow 7.0 and are moving to master
   as `/proc/self/cwd`) from its target.
   `fchroot` of a removed directory's descriptor is `ENOENT`, where Linux
   makes it the root.
+  Being fixed: a path that a symbolic link leads into `/proc`
+  (`/tmp/l/self/cwd/f` with `/tmp/l` leading to `/proc`, or a link to
+  `/proc/self/cwd/f`) does not go through the links of `/proc/self/fd`,
+  `/proc/self/cwd` and `/proc/self/exe` in the file calls (`stat`, `access` and others:
+  `ENOENT`), where Linux jumps through them; a Unix socket's address does.
 - **Names in `/dev`, in part**: root makes, removes, links and renames
   names of its own in `/dev` for the whole machine, as devtmpfs keeps them,
   but the kernel's own names there (`/dev/null` and the like) can be
@@ -1245,8 +1250,22 @@ still follow 7.0 and are moving to master
   end in an exit or a jump, an instruction no path reaches, a jump into
   the second half of a 64-bit constant, a call that closes a circle of
   calls, named at the call master meets first) and of a helper the type
-  may not call; the others (of registers, memory, references and the
-  rest) have none yet. A loop has none either: Linux takes a bounded one
+  may not call; and of a path's registers and memory where it is about a
+  register not readable, a number read through, a helper's argument that
+  is not the context or that may be NULL, a map's value read past its
+  bounds, or a map's pointer moved. For those, master also writes what the
+  path did before ("Causal path"): each branch it took, and what happened
+  to the register, back through the moves that copied it and to a value
+  that did not read the one before it, which is kept here for each path
+  as it is walked; of more than 64 such events, the first and last 32.
+  Among the instructions, master writes a map's BPF_LD_IMM64 with the
+  map's kernel address, which differs on every boot even on Linux, so no
+  run gives a value to compare; here it is the map's descriptor, and the
+  native comparison leaves out the rows that show one. Master keeps only so many events of
+  a path ("older causal-history events not retained"), which a path of
+  301 changes did not reach on master; here every event is kept. The
+  others (of the stack, the context, references and the rest) have none
+  yet. A loop has none either: Linux takes a bounded one
   from the privileged loaders this verifier is for, so master explains
   nothing there, and the refusal here is the emulator's own (above). The
   test machines' 7.0 writes none of it, so the native comparison reads
@@ -1914,9 +1933,6 @@ still follow 7.0 and are moving to master
     would run it in that segment or fault.
   - `mincore` counts a page of a file as in memory whenever it lies within the
     file, where Linux asks its page cache.
-  - Adjacent VMAs never written that a `fork`ed child's lost locks or
-    `userfaultfd` registrations make alike are one VMA in
-    `/proc/<pid>/maps`, where Linux merges none at a `fork`.
   - `mmap` with
     `MAP_LOCKED` checks `can_do_mlock` (`EPERM`) and room under
     `RLIMIT_MEMLOCK` (`EAGAIN`) before it finds room for the mapping
@@ -2309,6 +2325,11 @@ still follow 7.0 and are moving to master
   waiters of its priority that came after it. Which words share a bucket
   depends on Linux's hash, so the differential test gives the waiters of
   its requeue different priorities, and unit tests cover the order.
+- **The size of a futex hash**: `prctl(PR_FUTEX_HASH)` sets and reads the
+  size Linux's would have (see Features), but the futexes here are not kept
+  in buckets, so the size changes nothing else. Every power of two is
+  taken as a size, where Linux gives `ENOMEM` for a hash it cannot
+  allocate.
 - **userfaultfd, in part**: missing pages, write protection, read-write
   protection and the minor faults of shmem are registered. Linux 7.0 does
   not have read-write protection at all, nor `UFFD_FEATURE_RWP_ASYNC`,

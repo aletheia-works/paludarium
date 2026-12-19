@@ -5,7 +5,10 @@
    once they are; a page with fewer than 32 bytes left gives way to a new
    one, and a piece that faults moves nothing; sendfile and splice, whose
    pages a socket takes as they are, move nothing either. Each case runs in a child of
-   its own, which starts with no page. In a network namespace of its own, so
+   its own, which starts with no page, kept on one CPU: Linux frees a read
+   buffer at once only on the CPU that allocated it, and on another a little
+   later (skb_attempt_defer_free), so a row that reads would otherwise hold
+   the page or not as the scheduler moves the child. In a network namespace of its own, so
    as root. What prepares the row is told of only as it fails. */
 #define _GNU_SOURCE
 #include <arpa/inet.h>
@@ -91,12 +94,23 @@ static void spliced(int fd, enum before how, long first) {
     close(pipe_ends[1]);
 }
 
+/* Keeps this task on the CPU it is on. */
+static void one_cpu(void) {
+    int cpu = sched_getcpu();
+    need(cpu >= 0, "sched_getcpu");
+    if (cpu < 0) return;
+    cpu_set_t one;
+    CPU_ZERO(&one);
+    CPU_SET(cpu, &one);
+    need(!sched_setaffinity(0, sizeof one, &one), "sched_setaffinity");
+}
 
 /* A child: `first` bytes on connection A as `before` says, and with
    `on_a` 2 or 3 as many more by sendfile or splice; then the faulting send
    with a hole at `hole` on A itself (`on_a` 1) or on B. */
 static void run(const char *name, enum before before, long first, int on_a, long hole) {
     int a, a_peer, b, b_peer;
+    one_cpu();
     connection(&a, &a_peer);
     connection(&b, &b_peer);
     printf("%s, hole %ld:", name, hole);

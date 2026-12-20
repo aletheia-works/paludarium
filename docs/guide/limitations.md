@@ -2364,8 +2364,11 @@ still follow 7.0 and are moving to master
   gets them, not when the host's network stack received the packets, so
   two such connections, or one and another file, can be listed in an
   order other than the one their packets came in. With more than one
-  machine in a process, the bytes are not placed in time. This is being
-  implemented too.
+  machine in a process, the bytes are not placed in time. The receive
+  stamp of such bytes (`SO_TIMESTAMP` and its kin) is the time the last
+  bytes the emulator's side had got came to it, even when the stream
+  takes only some of them, where Linux gives the time the last segment
+  read came to the host's network stack. This is being implemented too.
 - **inotify, in part**: when a superblock goes, its files' watches hear
   `IN_UNMOUNT` in the order the files got their first mark of any group, as
   on Linux. `/proc/self/fdinfo` lists an epoll's files by

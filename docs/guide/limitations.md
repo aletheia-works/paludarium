@@ -1805,6 +1805,15 @@ still follow 7.0 and are moving to master
     the state Linux starts with. The auxiliary clocks (`CLOCK_AUX`) cannot
     be turned on, as there is no `/sys/kernel/time/aux_clocks`, so they
     stay off, as they start on Linux (see [Features](./features.md)).
+  - When the host's clock is set, or the host is suspended, the emulator
+    does not see it as it happens. A `CLOCK_REALTIME` or `CLOCK_BOOTTIME`
+    timerfd's expiry that an epoll notices later is placed on its ready
+    list by how far the timer's clock was ahead of the monotonic one when
+    it was last looked at, so where the host's clock moved in between,
+    Linux places it at its own time and this does not; and
+    `TFD_TIMER_CANCEL_ON_SET` never cancels a timer with `ECANCELED` when
+    the host's realtime clock is set, where Linux does. This is being
+    implemented.
   - The host's I/O ports cannot be used: `iopl` above level 0 and `ioperm`
     turning ports on give `EPERM` even to a caller with `CAP_SYS_RAWIO`, as
     a kernel locked down against port access gives, where Linux without
@@ -2278,9 +2287,9 @@ still follow 7.0 and are moving to master
   each thread runs on.
 - **epoll's ready list, in part**: an epoll lists the files it watches in
   the order they woke, as Linux's ready list does, only for eventfds, pipes,
-  `AF_UNIX` sockets, pseudo-terminals, and the `hostname` and `domainname`
-  files of `/proc/sys/kernel`. Another file that woke since the epoll last
-  looked goes on the list as the epoll finds it,
+  `AF_UNIX` sockets, pseudo-terminals, timerfds, and the `hostname` and
+  `domainname` files of `/proc/sys/kernel`. Another file that woke since the
+  epoll last looked goes on the list as the epoll finds it,
   after those, in descriptor order, where Linux lists it as it wakes; this
   is being implemented.
 - **inotify, in part**: when a superblock goes, its files' watches hear

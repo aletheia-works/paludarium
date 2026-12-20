@@ -155,8 +155,15 @@ impl WakeWatchers {
     /// had not heard of a wake-up that way since it last looked hears of
     /// this one.
     pub fn woke(&self, input: bool, output: bool) {
+        self.woke_with(input, output, wake_stamp);
+    }
+    /// As [`Self::woke`], for a wake-up stamped by `stamp`, which runs only
+    /// for a waiter that has not heard yet: a timer's expiry, noticed after
+    /// it came, is stamped at its deadline ([`WakeClock::time`]).
+    pub fn woke_with(&self, input: bool, output: bool, stamp: impl FnOnce() -> u64) {
         // Read only for a waiter that has not heard yet, so a file no epoll
         // watches does not read the clock.
+        let mut stamp = Some(stamp);
         let mut at = 0;
         let mut waiters = self.0.lock().unwrap_or_else(PoisonError::into_inner);
         waiters.retain(|(w, heard_input, heard_output)| {
@@ -168,8 +175,8 @@ impl WakeWatchers {
                 (output && *heard_output, &w.output),
             ] {
                 if moved && first.load(Ordering::SeqCst) == 0 {
-                    if at == 0 {
-                        at = wake_stamp();
+                    if let Some(stamp) = stamp.take() {
+                        at = stamp().max(1);
                     }
                     let _ = first.compare_exchange(0, at, Ordering::SeqCst, Ordering::SeqCst);
                 }

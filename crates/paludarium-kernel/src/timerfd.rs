@@ -6,7 +6,7 @@ use crate::events::{CLOEXEC, IN, NONBLOCK};
 use crate::syscalls::{Context, Outcome, read_words, write_words};
 use paludarium_host::{ClockId, FileHandle, FileStat, Host};
 use paludarium_types::Errno;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
 const TIMER_ABSTIME: u64 = 1;
@@ -64,6 +64,8 @@ fn create(c: &mut Context<'_>, a: [u64; 6]) -> Result<u64, Errno> {
         clockid: a[0] as i32,
         state: Mutex::new(State::default()),
         flags: AtomicU32::new(2 | flags & NONBLOCK),
+        watchers: paludarium_host::WakeWatchers::default(),
+        watched: AtomicBool::new(false),
     });
     c.files
         .install(timer, flags & CLOEXEC != 0, c.group.nofile())
@@ -153,13 +155,17 @@ struct State {
     /// read or `timerfd_gettime` has moved it on yet (`ctx->expired`): its
     /// callback counted the first expiry only, and the timer stays at it.
     expired: Option<u64>,
+    /// How far the timer's clock was ahead of the monotonic clock when it
+    /// was last looked at, while an epoll watches it: an expiry noticed
+    /// later is placed on the monotonic clock by it, as the host's clock
+    /// may have been set since.
+    offset: Option<u64>,
 }
 impl State {
-    /// Counts the expirations up to `now`, rearming a periodic timer.
-    fn advance(&mut self, now: u64) {
-        let Some(deadline) = self.deadline.filter(|&d| now >= d) else {
-            return;
-        };
+    /// Counts the expirations up to `now`, rearming a periodic timer; the
+    /// first one's time, if there was one.
+    fn advance(&mut self, now: u64) -> Option<u64> {
+        let deadline = self.deadline.filter(|&d| now >= d)?;
         let expirations = match (now - deadline).checked_div(self.interval) {
             None => {
                 self.deadline = None;
@@ -182,6 +188,7 @@ impl State {
         }
         self.ticks = self.ticks.saturating_add(expirations);
         self.input_epoch = self.input_epoch.wrapping_add(1);
+        Some(deadline)
     }
     /// `struct itimerspec`: the interval and the time to the next expiry.
     fn setting(&self, now: u64) -> [u64; 4] {
@@ -202,6 +209,11 @@ pub(crate) struct TimerFile {
     clockid: i32,
     state: Mutex<State>,
     flags: AtomicU32,
+    /// The epoll interests told of its first expiry since they looked,
+    /// placed at the expiry's time, as Linux's `timerfd_tmrproc` wakes them
+    /// then ([`FileHandle::watch_wakes`]).
+    watchers: paludarium_host::WakeWatchers,
+    watched: AtomicBool,
 }
 impl TimerFile {
     /// What `/proc/self/fdinfo` adds for the timer, as Linux's
@@ -235,7 +247,24 @@ impl TimerFile {
     /// The state with its expirations counted up to `now`.
     fn lock(&self, now: u64) -> std::sync::MutexGuard<'_, State> {
         let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        state.advance(now);
+        let expired = state.advance(now);
+        if !self.watched.load(Ordering::SeqCst) {
+            return state;
+        }
+        // The monotonic clock needs no placing; another is placed by how far
+        // it was ahead at the look before this one, and this look's is kept.
+        let ahead = match self.clock {
+            ClockId::Monotonic => 0,
+            _ => {
+                let monotonic = self.host.clock(ClockId::Monotonic).unwrap_or(now);
+                let ahead = now.saturating_sub(monotonic);
+                state.offset.replace(ahead).unwrap_or(ahead)
+            }
+        };
+        if let Some(deadline) = expired {
+            self.watchers
+                .woke_with(true, false, || deadline.saturating_sub(ahead));
+        }
         state
     }
     fn current(&self) -> Result<std::sync::MutexGuard<'_, State>, Errno> {
@@ -243,6 +272,14 @@ impl TimerFile {
     }
 }
 impl FileHandle for TimerFile {
+    /// Its expiries, placed in time on the machine's clock of wake-ups,
+    /// which from now on places every wake-up in time.
+    fn watch_wakes(&self, waiter: &Arc<paludarium_host::FirstWakes>) -> bool {
+        paludarium_host::WakeClock::time();
+        self.watchers.add(waiter);
+        self.watched.store(true, Ordering::SeqCst);
+        true
+    }
     fn readiness(&self) -> Result<(u32, u64, u64), Errno> {
         let state = self.current()?;
         Ok((u32::from(state.ticks != 0) * IN, state.input_epoch, 0))
@@ -298,6 +335,8 @@ mod tests {
             clockid: 0,
             state: Mutex::new(State::default()),
             flags: AtomicU32::new(2),
+            watchers: paludarium_host::WakeWatchers::default(),
+            watched: AtomicBool::new(false),
         }
     }
     #[test]

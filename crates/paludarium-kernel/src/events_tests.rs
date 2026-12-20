@@ -8094,3 +8094,31 @@ fn an_epoll_lists_unix_listeners_in_the_order_connections_first_came() {
     let second = f.mem.read_u64(GuestAddr(DATA + 80)).unwrap();
     assert_eq!((f.data(), second), (2, 1));
 }
+
+/// An epoll lists a timerfd at its expiry, as Linux's timer callback wakes
+/// it then, so before an eventfd written after the deadline even when the
+/// epoll first looks at both later, and not by descriptor.
+#[test]
+fn an_epoll_lists_a_timerfd_at_its_deadline() {
+    const IN: u32 = 1;
+    let mut f = Fixture::new();
+    f.host.now.store(1_000_000_000, Ordering::SeqCst);
+    let a = f.event(0);
+    let t = f.ret(283, [1, 0, 0, 0, 0, 0]); // timerfd_create(CLOCK_MONOTONIC)
+    // Due in 1000 ns, once.
+    for (i, word) in [0u64, 0, 0, 1000].into_iter().enumerate() {
+        f.mem
+            .write_u64(GuestAddr(DATA + 128 + 8 * i as u64), word)
+            .unwrap();
+    }
+    assert_eq!(f.ret(286, [t, 0, DATA + 128, 0, 0, 0]), 0);
+    let e = f.epoll();
+    assert_eq!(f.add(e, a, IN, 1), 0);
+    assert_eq!(f.add(e, t, IN, 2), 0);
+    // The timer expires, and the eventfd is written after.
+    f.host.now.store(1_000_002_000, Ordering::SeqCst);
+    assert_eq!(f.put(a, 1), 8);
+    assert_eq!(f.poll(e, 0), 2);
+    let second = f.mem.read_u64(GuestAddr(DATA + 80)).unwrap();
+    assert_eq!((f.data(), second), (2, 1));
+}

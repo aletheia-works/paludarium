@@ -673,7 +673,7 @@ master の動作を確かめており、本物のカーネルとは比べてい�
   リストから外れ、レベルトリガーで知らせたものは最後に戻り、取らなかったものは前に残ります
   （`ep_send_events`）。epoll 自身のポーリングも、準備できたものが見つかるまでこの順に見て、
   準備できていないものをリストから外します（`__ep_eventpoll_poll`）。eventfd、パイプ、`AF_UNIX`
-  ソケット（listen 中のものは接続が来たとき）、疑似端末、`/proc/sys/kernel` の `hostname`・`domainname` は、前にポーリングされてから最初に起こしたときの
+  ソケット（listen 中のものは接続が来たとき）、疑似端末、timerfd（満了した時刻に）、`/proc/sys/kernel` の `hostname`・`domainname` は、前にポーリングされてから最初に起こしたときの
   場所に入り、そのあと起こしても動きません。ほかの
   ファイルは、起こしたことを epoll が見つけたときに入ります（[制限](./limitations)）。
 
@@ -7520,7 +7520,10 @@ master の動作を確かめており、本物のカーネルとは比べてい�
 
 - timerfd は `CLOCK_REALTIME`、`CLOCK_MONOTONIC`、`CLOCK_BOOTTIME` で動き、
   絶対時刻と周期の指定ができます。読むと前回からの
-  満了の回数を返し、満了すると `poll` と `epoll` から読めるように見えます。
+  満了の回数を返し、満了すると `poll` と `epoll` から読めるように見えます。epoll は、前に見てから
+  最初の満了を、epoll が後で気づいたときでも、Linux のタイマーのコールバックと同じく満了した時刻の
+  場所に並べます。`CLOCK_REALTIME` と `CLOCK_BOOTTIME` のタイマーの満了は、前に見たときに
+  その時計が単調時計からどれだけ進んでいたかで、単調時計の時刻に直します。
   `TFD_TIMER_CANCEL_ON_SET` は受け付けますが、ゲストは時計を設定できないので取り消しは
   起きません。アラームの時計は `CLOCK_REALTIME` と `CLOCK_BOOTTIME` として動き、
   `CAP_WAKE_ALARM` が要ります（`EPERM`。知らないフラグの `EINVAL` が先です）。

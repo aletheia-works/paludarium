@@ -8094,6 +8094,7 @@ fn an_epoll_lists_unix_listeners_in_the_order_connections_first_came() {
     let second = f.mem.read_u64(GuestAddr(DATA + 80)).unwrap();
     assert_eq!((f.data(), second), (2, 1));
 }
+
 /// An epoll lists a signal file at the signal that woke it, as Linux's
 /// `signalfd_notify` wakes its waiters as the signal is sent, so before an
 /// eventfd written after it, not by descriptor.
@@ -8116,4 +8117,51 @@ fn an_epoll_lists_a_signal_file_at_the_signal_that_woke_it() {
     assert_eq!(f.poll(e, 0), 2);
     let second = f.mem.read_u64(GuestAddr(DATA + 80)).unwrap();
     assert_eq!((f.data(), second), (2, 1));
+}
+
+/// A signal file's mask changed through `signalfd4` wakes it, as Linux
+/// wakes `signalfd_wqh`, and a later signal leaves it where the first one
+/// put it.
+#[test]
+fn an_epoll_lists_a_signal_file_at_its_first_wake_and_at_a_mask_change() {
+    const IN: u32 = 1;
+    const SIGUSR1: u64 = 10;
+    const SIGUSR2: u64 = 12;
+    const SIGRTMIN: u64 = 34;
+    let mut f = Fixture::new();
+    let a = f.event(0);
+    let blocked = [SIGUSR1, SIGUSR2, SIGRTMIN]
+        .iter()
+        .fold(0u64, |s, n| s | 1 << (n - 1));
+    f.mem.write_u64(GuestAddr(DATA + 128), blocked).unwrap();
+    assert_eq!(f.ret(14, [0, DATA + 128, 0, 8, 0, 0]), 0); // SIG_BLOCK
+    let mask = |f: &mut Fixture, set: u64| f.mem.write_u64(GuestAddr(DATA + 136), set).unwrap();
+    mask(&mut f, 1 << (SIGRTMIN - 1));
+    let s = f.ret(289, [-1i64 as u64, DATA + 136, 8, 0, 0, 0]);
+    let e = f.epoll();
+    assert_eq!(f.add(e, a, IN, 1), 0);
+    assert_eq!(f.add(e, s, IN, 2), 0);
+    let pid = f.ret(39, [0; 6]);
+    // Queued twice: the second signal does not move the file.
+    let queue = |f: &mut Fixture| assert_eq!(f.ret(62, [pid, SIGRTMIN, 0, 0, 0, 0]), 0);
+    queue(&mut f);
+    assert_eq!(f.put(a, 1), 8);
+    queue(&mut f);
+    assert_eq!(f.poll(e, 0), 2);
+    let second = |f: &Fixture| f.mem.read_u64(GuestAddr(DATA + 80)).unwrap();
+    assert_eq!((f.data(), second(&f)), (2, 1));
+    // Emptied, the files leave the list.
+    let mut info = [0u8; 256];
+    assert_eq!(f.ret(0, [s, DATA + 256, 256, 0, 0, 0]), 256);
+    f.mem.read(GuestAddr(DATA + 256), &mut info).unwrap();
+    assert_eq!(f.ret(0, [a, DATA + 32, 8, 0, 0, 0]), 8);
+    // SIGUSR2 is pending but not taken; the mask comes to take it, and an
+    // eventfd is written after.
+    assert_eq!(f.ret(62, [pid, SIGUSR2, 0, 0, 0, 0]), 0);
+    assert_eq!(f.poll(e, 0), 0);
+    mask(&mut f, 1 << (SIGUSR2 - 1));
+    assert_eq!(f.ret(289, [s, DATA + 136, 8, 0, 0, 0]), s);
+    assert_eq!(f.put(a, 1), 8);
+    assert_eq!(f.poll(e, 0), 2);
+    assert_eq!((f.data(), second(&f)), (2, 1));
 }

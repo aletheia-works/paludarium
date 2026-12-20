@@ -4950,7 +4950,9 @@ master の動作を確かめており、本物のカーネルとは比べてい�
   呼び出し元のマウント名前空間のマウントの一覧で、Linux と同じく `self/mounts` への
   シンボリックリンク（0777、大きさ 11）である `/proc/mounts` も同じです（ルートは `tmpfs`、
   `--mount` ごとに `hostfs`。ホストのパスは見せません。起動したときからの `/proc` は
-  `proc`、`/dev` は `devtmpfs`、`/dev/shm` は tmpfs です。`mount` が作った tmpfs とバインドの
+  `proc`、`/dev` は `devtmpfs`、`/dev/pts` は `devpts`（devpts の
+  `gid=5,mode=620,ptmxmode=000` 付き）、`/dev/shm` は tmpfs、`/dev/mqueue` は `mqueue` です。
+  `mount` が作った tmpfs とバインドの
   マウントは、ソースと、`mountinfo` ではルートとして見せるディレクトリ、マウントと
   スーパーブロックが読み出し専用かどうか、伝播の種類とともに出します）。`chroot` のあとは、Linux の `seq_path_root` と同じく、
   マウントポイントをプロセスのルートから見せ、ルートの下にないものは出しません。
@@ -4975,14 +4977,14 @@ master の動作を確かめており、本物のカーネルとは比べてい�
   `df` はどのファイルシステムも表示します。起動時からあるカーネルのマウントは、実機が
   作る順に、ルートと `--mount` のあとで空いている一番小さい番号から番号を持ちます。
   `/dev` の devtmpfs が最初で、次に sysfs のために取っておく番号、`/proc` の procfs、
-  `/dev/shm` の tmpfs と続きます。バインドマウントは、Linux と同じく、ソースと同じ
+  `/dev/pts` の devpts、`/dev/shm` の tmpfs、`/dev/mqueue` の mqueue と続きます。バインドマウントは、Linux と同じく、ソースと同じ
   `st_dev` を持つので、`df` はそのデバイスを一度表示したあとは出しません。パスから開いたのではないパイプ・ソケット・pidfd・
   memfd・`memfd_secret` のファイル・名前空間のファイル・匿名 inode（eventfd や epoll
   など）は、Linux と同じく、それぞれのファイルシステム（pipefs・sockfs・pidfs・内部の
   tmpfs・secretmem・nsfs・anon_inodefs）が持つデバイスにあり、どれもマウントのもの
   ではありません。名前から開いた FIFO はそれを持つファイルシステムのファイルで、
   `fstatfs` は名前を消したあともそのファイルシステムを返します。`ustat` は、マウントの `st_dev` なら空きブロックと空き inode の数を
-  `statfs` と同じく返し（procfs では何も空いていません。devtmpfs も、カーネルが
+  `statfs` と同じく返し（procfs・devpts・mqueue では何も空いていません。devtmpfs も、カーネルが
   マウントしたままの制限のないものなので同じです。制限事項を参照）、それらのデバイスなら何も空いていない（0）と返します。Linux の `simple_statfs`
   と、制限のない内部の tmpfs も 0 を返すからです。ほかのデバイスなら `EINVAL` です。
 

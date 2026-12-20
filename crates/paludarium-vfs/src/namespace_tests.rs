@@ -359,6 +359,7 @@ fn a_file_binds_onto_a_file_only() {
 fn null() -> GeneratedSource {
     GeneratedSource {
         kind: "devtmpfs",
+        options: "",
         device: 5,
         base: b"/dev".to_vec(),
         path: b"/null".to_vec(),
@@ -510,6 +511,7 @@ fn a_generated_file_system_is_wholly_there_until_a_locked_mount_covers_it() {
     let (lower, fs) = machine();
     let proc = GeneratedSource {
         kind: "proc",
+        options: "",
         device: 3,
         base: b"/proc".to_vec(),
         path: b"/".to_vec(),

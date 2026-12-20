@@ -9,6 +9,9 @@ use super::*;
 pub struct GeneratedSource {
     /// Its file system's type, as mountinfo shows it (`devtmpfs`, `proc`).
     pub kind: &'static str,
+    /// The options its superblock shows in mountinfo after `rw` or `ro`
+    /// (`,gid=5,mode=620,ptmxmode=000` for a devpts), none for most.
+    pub options: &'static str,
     /// Its file system's device, as `stat` gives it.
     pub device: u64,
     /// Where its file system is, from the machine's root (`/dev`, `/proc`).
@@ -522,20 +525,22 @@ impl NamespacedFs {
         }
     }
     /// The mounts Linux has from start-up of the kernel's own files:
-    /// `proc` on `/proc`, `devices` on `/dev` (stand-ins,
-    /// [`GeneratedSource::shallow`], so the lower filesystem need have
-    /// neither, and what it has there is not reached), and the tmpfs `shm`
-    /// on `/dev/shm`, as systemd mounts them. Before any other mount.
+    /// `proc` on `/proc`, `devices` on `/dev`, `pts` on `/dev/pts` and
+    /// `queues` on `/dev/mqueue` (stand-ins, [`GeneratedSource::shallow`],
+    /// so the lower filesystem need have none of them, and what it has
+    /// there is not reached), and the tmpfs `shm` on `/dev/shm`, as systemd
+    /// mounts them. Before any other mount.
     ///
     /// Each is a superblock with a device of its own, the lowest minors
     /// free after the boot mounts', in the order a machine makes them: the
     /// devtmpfs the kernel mounts while it starts, then sysfs (a number
-    /// kept for it), proc and the tmpfs on `/dev/shm`, as systemd mounts
-    /// them.
+    /// kept for it), proc, devpts, the tmpfs on `/dev/shm` and mqueue, as
+    /// systemd mounts them.
     pub fn mount_devices(
         &self,
         mut proc: GeneratedSource,
         mut devices: GeneratedSource,
+        [mut pts, mut queues]: [GeneratedSource; 2],
         shm: NewTmpfs,
     ) -> Result<(), Errno> {
         let entries = self.table.snapshot();
@@ -548,6 +553,7 @@ impl NamespacedFs {
         // sysfs's, which no mount shows yet.
         Numbers::take(minors, 1);
         proc.device = device(Numbers::take(minors, 1));
+        pts.device = device(Numbers::take(minors, 1));
         let on_boot = |source: &GeneratedSource| {
             let point = source.machine_path(b"/");
             (entries[self.table.boot_index(&entries, &point)].id(), point)
@@ -556,11 +562,14 @@ impl NamespacedFs {
         let proc = self.generated_entry(proc, parent, point, 0, 0);
         let (parent, point) = on_boot(&devices);
         let devices = self.generated_entry(devices, parent, point.clone(), 0, 0);
-        let shm = self.new_entry(shm, devices.id(), joined(&point, b"/shm"));
+        let point = pts.machine_path(b"/");
+        let pts = self.generated_entry(pts, devices.id(), point, 0, 0);
+        let shm = self.new_entry(shm, devices.id(), joined(&devices.point, b"/shm"));
+        queues.device = device(Numbers::take(minors, 1));
+        let point = queues.machine_path(b"/");
+        let queues = self.generated_entry(queues, devices.id(), point, 0, 0);
         self.table.update(|entries| {
-            entries.push(proc);
-            entries.push(devices);
-            entries.push(shm);
+            entries.extend([proc, devices, pts, shm, queues]);
             Ok(())
         })
     }

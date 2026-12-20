@@ -3778,7 +3778,7 @@ impl FileSystem for NamespacedFs {
                             _ => e.root.clone(),
                         },
                         String::new(),
-                        String::new(),
+                        fs.0.options.to_owned(),
                     ),
                     Backing::Memory(sb) => {
                         let settings = lock(&sb.settings);

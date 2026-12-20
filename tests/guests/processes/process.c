@@ -35567,15 +35567,23 @@ static int old_forms_case(void) {
         for (size_t k = 0; k < sizeof ust; k++) zero &= ust[k] == 0;
         printf("ustat %s own=%d ret=%ld zero=%d\n", internal_names[i], own, r, zero);
     }
-    /* /proc and /dev: procfs and devtmpfs, each a device of its own, which
-     * mountinfo names too. procfs has nothing free; devtmpfs's counts are
-     * the machine's (udev mounts it with limits), so only its answer
-     * shows. */
-    const char *mounted[] = {"/proc", "/dev"}, *inside[] = {"/proc/self/status", "/dev/null"};
-    dev_t mounted_dev[2] = {0, 0};
-    for (unsigned m = 0; m < sizeof mounted / sizeof *mounted; ++m) {
+    /* /proc, /dev, /dev/pts and /dev/mqueue: procfs, devtmpfs, devpts and
+     * mqueue, each a device of its own, which mountinfo names too. All but
+     * devtmpfs have nothing free; devtmpfs's counts are the machine's (udev
+     * mounts it with limits), so only its answer shows. A queue is a file
+     * on mqueue. */
+    if (syscall(SYS_mq_open, "old-forms-queue", (long)(O_RDWR | O_CREAT), 0600L, NULL) < 0)
+        return 88;
+    const char *mounted[] = {"/proc", "/dev", "/dev/pts", "/dev/mqueue"},
+               *inside[] = {"/proc/self/status", "/dev/null", "/dev/pts/ptmx",
+                            "/dev/mqueue/old-forms-queue"};
+    enum { MOUNTED = sizeof mounted / sizeof *mounted };
+    dev_t mounted_dev[MOUNTED] = {0};
+    int apart = 1;
+    for (unsigned m = 0; m < MOUNTED; ++m) {
         struct stat at, in;
         if (stat(mounted[m], &at) || stat(inside[m], &in)) return 87;
+        for (unsigned before = 0; before < m; ++before) apart &= mounted_dev[before] != at.st_dev;
         mounted_dev[m] = at.st_dev;
         int listed = 0;
         FILE *info = fopen("/proc/self/mountinfo", "r");
@@ -35594,10 +35602,11 @@ static int old_forms_case(void) {
         for (size_t k = 0; k < sizeof ust; k++) zero &= ust[k] == 0;
         printf("ustat %s own=%d file-on-it=%d listed=%d ret=%ld", mounted[m], at.st_dev != st.st_dev,
                in.st_dev == at.st_dev, listed, r);
-        if (!m) printf(" zero=%d", zero);
+        if (strcmp(mounted[m], "/dev")) printf(" zero=%d", zero);
         printf("\n");
     }
-    printf("proc and dev apart=%d\n", mounted_dev[0] != mounted_dev[1]);
+    syscall(SYS_mq_unlink, "old-forms-queue");
+    printf("kernel mounts apart=%d\n", apart);
 
     char *shared = mmap(NULL, 3 * 4096, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
     if (shared == MAP_FAILED) return 84;

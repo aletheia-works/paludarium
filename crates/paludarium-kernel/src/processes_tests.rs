@@ -4387,7 +4387,7 @@ mod namespaces {
             String::from_utf8(bytes).unwrap()
         };
         // The first namespace is as it was.
-        assert_eq!(mountinfo(&mut k, &mut t).lines().count(), 6);
+        assert_eq!(mountinfo(&mut k, &mut t).lines().count(), 8);
         // In the copy without recursion, the tmpfs is the root, and the
         // mount below is not there.
         let (top, below) = (put(&m, 0xc0, "/f"), put(&m, 0xe0, "/in/y"));

@@ -5870,8 +5870,9 @@ kernel.
   list the mounts of the caller's mount namespace, and so does `/proc/mounts`,
   a symbolic link to `self/mounts` (0777, of size 11), as on Linux
   (`tmpfs` for the root, `hostfs` for each `--mount`, without host paths,
-  `proc` for `/proc`, `devtmpfs` for `/dev` and the tmpfs on `/dev/shm`
-  from start-up,
+  `proc` for `/proc`, `devtmpfs` for `/dev`, `devpts` for `/dev/pts` (with
+  devpts's `gid=5,mode=620,ptmxmode=000`), the tmpfs on `/dev/shm` and
+  `mqueue` for `/dev/mqueue` from start-up,
   and the tmpfs and bind mounts `mount` made, with their sources and, in
   `mountinfo`, the directory each shows as its root, whether the mount
   and its superblock are read-only, and its propagation). After `chroot` they show each mount point
@@ -5900,8 +5901,8 @@ kernel.
   its mounts' lines in `mountinfo` say, so `df` lists every file system.
   The kernel's own from start-up are numbered as a machine makes them, from
   the lowest minor free after the root's and the `--mount`s': devtmpfs on
-  `/dev` first, then a number kept for sysfs, procfs on `/proc` and the
-  tmpfs on `/dev/shm`. A
+  `/dev` first, then a number kept for sysfs, procfs on `/proc`, devpts on
+  `/dev/pts`, the tmpfs on `/dev/shm` and mqueue on `/dev/mqueue`. A
   bind mount shares its source's `st_dev`, as in Linux, so `df` leaves it
   out once it has listed that device. A pipe, a socket, a
   pidfd, a memfd, a `memfd_secret` file, a namespace file and an anonymous
@@ -5911,7 +5912,8 @@ kernel.
   mount's. A fifo opened by its name is a file of the file system that
   holds it, and `fstatfs` gives that one, after the name is removed too.
   `ustat` of a mount's `st_dev` gives its free blocks and inodes, as
-  `statfs` of it does (none for procfs, nor for devtmpfs, which has no
+  `statfs` of it does (none for procfs, devpts and mqueue, nor for
+  devtmpfs, which has no
   limits as the kernel mounts it; see limitations),
   of one of those devices none (0, as Linux's `simple_statfs` and the
   internal tmpfs, which has no limits, give), and of any other device

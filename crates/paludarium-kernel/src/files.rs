@@ -287,6 +287,7 @@ fn first_table(
     let flags = |p: &[u8]| generated_mount(p).map_or(0, |(_, _, flags)| flags);
     let proc = paludarium_vfs::GeneratedSource {
         kind: "proc",
+        options: "",
         device: lower.device(b"/proc"),
         base: b"/proc".to_vec(),
         path: b"/".to_vec(),
@@ -300,6 +301,7 @@ fn first_table(
     };
     let devices = paludarium_vfs::GeneratedSource {
         kind: "devtmpfs",
+        options: "",
         device: lower.device(b"/dev"),
         base: b"/dev".to_vec(),
         path: b"/".to_vec(),
@@ -311,10 +313,44 @@ fn first_table(
         kept: None,
         backing: Some(dev_names.clone()),
     };
+    // devpts and mqueue, which the kernel answers for by their paths: the
+    // stand-ins' roots are what a walk sees going through.
+    let below_dev = |kind, options, base: &[u8], stat| paludarium_vfs::GeneratedSource {
+        kind,
+        options,
+        device: 0,
+        base: base.to_vec(),
+        path: b"/".to_vec(),
+        stat,
+        flags: flags(base),
+        shallow: true,
+        mount_namespace: None,
+        instance: 0,
+        kept: None,
+        backing: None,
+    };
+    let pts = below_dev(
+        "devpts",
+        crate::pty::MOUNT_OPTIONS,
+        b"/dev/pts",
+        crate::pty::directory_stat(),
+    );
+    let queues = below_dev(
+        "mqueue",
+        "",
+        b"/dev/mqueue",
+        FileStat {
+            inode: 1,
+            mode: 0o041_777,
+            links: 2,
+            ..FileStat::default()
+        },
+    );
     // A new table has no mount yet that would refuse these.
     let _ = paludarium_vfs::NamespacedFs::new(Arc::clone(lower), Arc::clone(&table)).mount_devices(
         proc,
         devices,
+        [pts, queues],
         crate::mounts::device_shm(clock, shmem_charges),
     );
     table
@@ -3048,6 +3084,7 @@ pub(crate) fn generated_source(
     let view = crate::proc_mounts::current().filter(|_| kind == "proc");
     Ok(paludarium_vfs::GeneratedSource {
         kind,
+        options: "",
         device: view.as_ref().map_or(device, |view| view.device),
         base: base.to_vec(),
         path: under(base).unwrap_or_default(),
@@ -3073,6 +3110,7 @@ pub(crate) fn proc_root(
     let (stat, device, _) = generated_stat(c, b"/proc", true)?.ok_or(Errno::ENOENT)?;
     Ok(paludarium_vfs::GeneratedSource {
         kind: "proc",
+        options: "",
         device,
         base: b"/proc".to_vec(),
         path: b"/".to_vec(),
@@ -4548,14 +4586,17 @@ fn put_name(put: &impl Fn(u64, &[u8]) -> bool, at: u64, name: &[u8]) -> bool {
 }
 /// `ustat(dev, ubuf)`, as Linux's: the free blocks and inodes of the
 /// filesystem whose device `dev` is, in the "new" encoding `stat`'s
-/// `st_dev` has (`new_decode_dev`), else `EINVAL`. The devices here are the
-/// mounts' superblocks' (0:1 the root, as [`device`] numbers them), as
-/// `user_get_super` finds them, with each one's counts as `statfs` gives
-/// them: none free for procfs (`simple_statfs`) and for the devtmpfs on
-/// `/dev`, a tmpfs of no limits as the kernel mounts it, and the internal
-/// file systems'
-/// ([`Internal`]), which have none free, as their `simple_statfs`
-/// and the `shmem_statfs` of a tmpfs of no limits give. The 32-byte
+/// `st_dev` has (`new_decode_dev`), else `EINVAL`.
+///
+/// The devices are the mounts' superblocks' (0:1 the root, as [`device`]
+/// numbers them), as `user_get_super` finds them, each with the counts
+/// `statfs` gives it. procfs, devpts and mqueue have none free
+/// (`simple_statfs`), and neither has the devtmpfs on `/dev`, a tmpfs of
+/// no limits as the kernel mounts it. The internal file systems'
+/// ([`Internal`]) are devices too, with none free, as their
+/// `simple_statfs` and the `shmem_statfs` of a tmpfs of no limits give.
+///
+/// The 32-byte
 /// `struct ustat` has an `int f_tfree`, which takes the count's low bits as
 /// C's conversion does, and an `unsigned long f_tinode`; its names are
 /// empty.

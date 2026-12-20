@@ -54,6 +54,9 @@ const FLIP: usize = 640 * 1024;
 /// The master reads from its line discipline's buffer and the flip buffer
 /// behind it.
 const OUTPUT_LIMIT: usize = BUFFER + FLIP;
+/// What mountinfo shows of `/dev/pts`'s superblock after `rw`: the group
+/// and mode below, and the mode of its `ptmx` ([`ptmx_stat`]).
+pub(crate) const MOUNT_OPTIONS: &str = ",gid=5,mode=620,ptmxmode=000";
 /// The devpts group a slave belongs to and its mode, as distributions mount
 /// devpts (`gid=5,mode=620`).
 pub(crate) const TTY_GROUP: u32 = 5;

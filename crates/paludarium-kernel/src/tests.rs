@@ -4782,11 +4782,14 @@ fn statfs_and_the_generated_mount_table() {
     let table = b"21 1 0:1 / / rw,relatime - tmpfs tmpfs rw\n\
 22 21 0:4 / /proc rw,nosuid,nodev,noexec,relatime - proc proc rw\n\
 23 21 0:2 / /dev rw,nosuid,noexec,relatime - devtmpfs devtmpfs rw\n\
-24 23 0:5 / /dev/shm rw,nosuid,nodev - tmpfs tmpfs rw,inode64\n";
+24 23 0:5 / /dev/pts rw,nosuid,noexec,relatime - devpts devpts rw,gid=5,mode=620,ptmxmode=000\n\
+25 23 0:6 / /dev/shm rw,nosuid,nodev - tmpfs tmpfs rw,inode64\n\
+26 23 0:7 / /dev/mqueue rw,nosuid,nodev,noexec,relatime - mqueue mqueue rw\n";
     let fd = f.ret(2, &[mounts, 0, 0]);
-    assert_eq!(f.ret(0, &[fd, buf, 0x100]), table.len() as u64);
+    let whole = DATA + 0x1000;
+    assert_eq!(f.ret(0, &[fd, whole, 0x400]), table.len() as u64);
     let mut read = vec![0; table.len()];
-    f.mem.read(GuestAddr(buf), &mut read).unwrap();
+    f.mem.read(GuestAddr(whole), &mut read).unwrap();
     assert_eq!(read, table);
     assert_eq!(f.ret(4, &[mounts, buf]), 0);
     assert_eq!(f.mem.read_u64(GuestAddr(buf)).unwrap(), 4); // st_dev 0:4, procfs's
@@ -17824,14 +17827,18 @@ mod old_forms {
         let root = device(&mut f, "/");
         let dev = device(&mut f, "/dev");
         let proc = device(&mut f, "/proc");
+        let pts = device(&mut f, "/dev/pts");
         let shm = device(&mut f, "/dev/shm");
-        // Each a superblock of its own, as devtmpfs, procfs and the tmpfs
-        // systemd mounts on /dev/shm are, numbered in the order a machine
-        // makes them: devtmpfs at boot, then (after sysfs) proc and shm.
-        assert_eq!([root, dev, proc, shm], [1, 2, 4, 5]);
+        let queues = device(&mut f, "/dev/mqueue");
+        // Each a superblock of its own, as devtmpfs, procfs, devpts, mqueue
+        // and the tmpfs systemd mounts on /dev/shm are, numbered in the
+        // order a machine makes them: devtmpfs at boot, then (after sysfs)
+        // proc, devpts, shm and mqueue.
+        assert_eq!([root, dev, proc, pts, shm, queues], [1, 2, 4, 5, 6, 7]);
         assert_eq!(device(&mut f, "/dev/null"), dev);
         assert_eq!(device(&mut f, "/proc/self/status"), proc);
         assert_eq!(device(&mut f, "/proc/sys/kernel/ostype"), proc);
+        assert_eq!(device(&mut f, "/dev/pts/ptmx"), pts);
         // mountinfo names the same devices.
         f.mem
             .write(GuestAddr(path), b"/proc/self/mountinfo\0")
@@ -17841,15 +17848,25 @@ mod old_forms {
         let mut b = vec![0u8; usize::try_from(n).unwrap()];
         f.mem.read(GuestAddr(DATA + 0x1000), &mut b).unwrap();
         let info = String::from_utf8(b).unwrap();
-        for line in [" 0:4 / /proc ", " 0:2 / /dev ", " 0:5 / /dev/shm "] {
+        for line in [
+            " 0:4 / /proc ",
+            " 0:2 / /dev ",
+            " 0:5 / /dev/pts rw,nosuid,noexec,relatime - devpts devpts \
+             rw,gid=5,mode=620,ptmxmode=000\n",
+            " 0:6 / /dev/shm ",
+            " 0:7 / /dev/mqueue rw,nosuid,nodev,noexec,relatime - mqueue mqueue rw\n",
+        ] {
             assert!(info.contains(line), "{line}: {info}");
         }
-        // ustat of procfs finds nothing free, as `simple_statfs` gives.
-        f.mem.write(GuestAddr(out), &[0xff; 32]).unwrap();
-        assert_eq!(f.ret(136, &[proc, out]), 0);
-        let mut counts = [0xffu8; 32];
-        f.mem.read(GuestAddr(out), &mut counts).unwrap();
-        assert_eq!(counts, [0; 32]);
+        // ustat of procfs, devpts and mqueue finds nothing free, as their
+        // `simple_statfs` gives.
+        for device in [proc, pts, queues] {
+            f.mem.write(GuestAddr(out), &[0xff; 32]).unwrap();
+            assert_eq!(f.ret(136, &[device, out]), 0);
+            let mut counts = [0xffu8; 32];
+            f.mem.read(GuestAddr(out), &mut counts).unwrap();
+            assert_eq!(counts, [0; 32], "{device}");
+        }
     }
     #[test]
     fn internal_file_systems_have_devices_of_their_own_with_nothing_free() {
@@ -23428,19 +23445,19 @@ fn statmount_and_listmount_by_unique_ids() {
             .map(|i| f.mem.read_u64(GuestAddr(ids + 8 * i)).unwrap())
             .collect()
     };
-    // From the root: the root, `/proc`, `/dev` and `/dev/shm` from
-    // start-up, and both, in order.
+    // From the root: the root, `/proc`, `/dev`, `/dev/pts`, `/dev/shm`
+    // and `/dev/mqueue` from start-up, and both, in order.
     let all = req(&mut f, 0x100, [32, u64::MAX, 0, 0]);
-    assert_eq!(f.ret(458, &[all, ids, 10, 0]), 6);
-    let every = read_ids(&mut f, 6);
+    assert_eq!(f.ret(458, &[all, ids, 10, 0]), 8);
+    let every = read_ids(&mut f, 8);
     assert!(every.windows(2).all(|w| w[0] < w[1]));
-    let listed = [every[0], every[4], every[5]];
+    let listed = [every[0], every[6], every[7]];
     assert_eq!(listed[0], paludarium_vfs::UNIQUE_OFFSET + 2);
-    assert_eq!(f.ret(458, &[all, ids, 10, 1]), 6);
+    assert_eq!(f.ret(458, &[all, ids, 10, 1]), 8);
     assert_eq!(read_ids(&mut f, 1)[0], listed[2]);
     // After the last one given, and from a mount.
     let after = req(&mut f, 0x120, [32, u64::MAX, listed[0], 0]);
-    assert_eq!(f.ret(458, &[after, ids, 10, 0]), 5);
+    assert_eq!(f.ret(458, &[after, ids, 10, 0]), 7);
     let below = req(&mut f, 0x140, [32, listed[1], 0, 0]);
     assert_eq!(f.ret(458, &[below, ids, 10, 0]), 1);
     assert_eq!(read_ids(&mut f, 1)[0], listed[2]);
@@ -23774,11 +23791,11 @@ fn unshare_newns_copies_the_mounts() {
     let fd = f.ret(2, &[inside, 0o102, 0o600]);
     assert_eq!(f.ret(3, &[fd]), 0);
     let first = String::from_utf8(whole(&mut f, b"/proc/self/mountinfo")).unwrap();
-    assert!(first.starts_with("21 1 0:1 / / ") && first.contains("\n25 21 0:6 / /tmp/m "));
+    assert!(first.starts_with("21 1 0:1 / / ") && first.contains("\n27 21 0:8 / /tmp/m "));
     assert_eq!(f.ret(272, &[0x2_0000]), 0);
     let copy = String::from_utf8(whole(&mut f, b"/proc/self/mountinfo")).unwrap();
     assert!(
-        copy.starts_with("26 1 0:1 / / ") && copy.contains("\n30 26 0:6 / /tmp/m "),
+        copy.starts_with("28 1 0:1 / / ") && copy.contains("\n34 28 0:8 / /tmp/m "),
         "{copy}"
     );
     let stat = DATA + 0x400;
@@ -23790,7 +23807,7 @@ fn unshare_newns_copies_the_mounts() {
     assert!(!Arc::ptr_eq(&first_table, &f.kernel.files.mount_table()));
     let lower =
         paludarium_vfs::NamespacedFs::new(Arc::new(paludarium_vfs::MemFs::new()), first_table);
-    assert_eq!(paludarium_vfs::FileSystem::mounts(&lower).len(), 5);
+    assert_eq!(paludarium_vfs::FileSystem::mounts(&lower).len(), 7);
 }
 
 /// chroot keeps absolute paths, links and `..` inside the new root, and
@@ -24671,7 +24688,7 @@ fn chroot_into_generated_directories_finds_their_files() {
             .map(|line| line.split(|&b| b == b' ').nth(4).unwrap())
             .collect();
         let expected: &[&[u8]] = if root == b"/dev" {
-            &[b"/", b"/shm"]
+            &[b"/", b"/pts", b"/shm", b"/mqueue"]
         } else {
             &[b"/"]
         };

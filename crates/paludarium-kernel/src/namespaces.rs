@@ -482,6 +482,7 @@ impl Namespace {
     pub(crate) fn mounted(self: &Arc<Self>) -> paludarium_vfs::GeneratedSource {
         paludarium_vfs::GeneratedSource {
             kind: "nsfs",
+            options: "",
             device: DEVICE,
             base: MOUNTED.to_vec(),
             path: [&b"/"[..], &self.link()].concat(),

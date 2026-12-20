@@ -171,6 +171,73 @@ fn instructions_that_fail_cleanly_change_nothing_on_a_bad_stack() {
     }
 }
 
+/// The SSE floating-point instructions read every operand before they write
+/// anything, so a bad read leaves the `xmm` registers as they were.
+#[test]
+fn floating_point_instructions_change_nothing_on_a_bad_read() {
+    for code in [
+        &[0xf2, 0x0f, 0x58, 0x03][..],   // addsd xmm0, [rbx]
+        &[0xf2, 0x0f, 0x5c, 0x03],       // subsd xmm0, [rbx]
+        &[0xf2, 0x0f, 0x59, 0x03],       // mulsd xmm0, [rbx]
+        &[0xf3, 0x0f, 0x5e, 0x03],       // divss xmm0, [rbx]
+        &[0x0f, 0x58, 0x03],             // addps xmm0, [rbx]
+        &[0x66, 0x0f, 0x2f, 0x03],       // comisd xmm0, [rbx]
+        &[0xf2, 0x48, 0x0f, 0x2a, 0x03], // cvtsi2sd xmm0, qword [rbx]
+        &[0xf2, 0x48, 0x0f, 0x2d, 0x03], // cvtsd2si rax, [rbx]
+        &[0x0f, 0x5a, 0x03],             // cvtps2pd xmm0, [rbx]
+        &[0xf2, 0x0f, 0xc2, 0x03, 0x01], // cmpltsd xmm0, [rbx]
+    ] {
+        fails_with_nothing_changed(code, |s| {
+            s.gpr[reg::RBX] = 0x7000;
+            s.xmm[0] = 0x4000_0000_0000_0000_3ff0_0000_0000_0000;
+        });
+    }
+}
+
+/// An unmasked SIMD exception: the instruction stops before it writes its
+/// destination or the flags, and only `mxcsr` takes the exception's flag.
+#[test]
+fn floating_point_instructions_change_only_mxcsr_on_an_unmasked_exception() {
+    const ONE: u128 = 0x3ff0_0000_0000_0000;
+    const NAN: u128 = 0x7ff8_0000_0000_0000;
+    for (code, a, b, flag) in [
+        (&[0xf2, 0x0f, 0x5e, 0xc1][..], ONE, 0, 1 << 2), // divsd xmm0, xmm1: divide by zero
+        (&[0x66, 0x0f, 0x2f, 0xc1], ONE, NAN, 1),        // comisd xmm0, xmm1: invalid
+        (&[0xf2, 0x0f, 0x58, 0xc1], NAN | 1, ONE, 0),    // addsd: a quiet NaN raises nothing
+    ] {
+        assert!(exec::fails_cleanly(&decoded(code)), "{code:02x?}");
+        let (mut s, m) = fixture(code);
+        s.xmm[0] = a;
+        s.xmm[1] = b;
+        s.mxcsr = 0x1f80 & !(1 << 9) & !(1 << 7);
+        s.rflags |= flag::CF | flag::ZF;
+        let before = s.clone();
+        let result = step(&mut s, &m);
+        if flag == 0 {
+            assert!(result.is_ok(), "{code:02x?}");
+            continue;
+        }
+        assert!(
+            matches!(result, Err(ExitReason::FloatingPointFault { .. })),
+            "{code:02x?}"
+        );
+        assert_eq!(s.mxcsr, before.mxcsr | flag, "{code:02x?}");
+        s.mxcsr = before.mxcsr;
+        assert_eq!(s, before, "{code:02x?}");
+    }
+}
+
+/// The carry flag's own instructions can neither fail nor touch the vector
+/// state.
+#[test]
+fn carry_flag_instructions_need_no_snapshot() {
+    for code in [&[0xf8][..], &[0xf9], &[0xf5]] {
+        let insn = decoded(code);
+        assert!(exec::keeps_vector_state(&insn), "{code:02x?}");
+        assert!(exec::fails_cleanly(&insn), "{code:02x?}");
+    }
+}
+
 #[test]
 fn a_pop_to_read_only_memory_puts_the_stack_pointer_back() {
     // pop [rbx]: the stack pointer has moved when the write fails.

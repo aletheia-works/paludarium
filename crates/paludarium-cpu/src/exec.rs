@@ -172,11 +172,80 @@ pub(crate) fn keeps_vector_state(i: &Instruction) -> bool {
             | Mnemonic::JmpFar
             | Mnemonic::CallFar
             | Mnemonic::RetFar
+            | Mnemonic::Clc
+            | Mnemonic::Stc
+            | Mnemonic::Cmc
     );
     general
         && !i
             .operands()
             .any(|o| matches!(o, Operand::Register(Register::Xmm(_))))
+}
+
+/// Whether `m` is one of the SSE floating-point instructions that
+/// [`Exec::floating`] runs. Each reads all of its operands, then
+/// computes, then stops on an unmasked exception, which changes only
+/// `mxcsr`, and only then writes its destination or the flags.
+pub(crate) fn is_floating(m: Mnemonic) -> bool {
+    matches!(
+        m,
+        Mnemonic::Addpd
+            | Mnemonic::Addps
+            | Mnemonic::Addsd
+            | Mnemonic::Subps
+            | Mnemonic::Mulps
+            | Mnemonic::Divps
+            | Mnemonic::Minps
+            | Mnemonic::Maxps
+            | Mnemonic::Minpd
+            | Mnemonic::Maxpd
+            | Mnemonic::Sqrtpd
+            | Mnemonic::Cmpps
+            | Mnemonic::Cmppd
+            | Mnemonic::Cvtps2pd
+            | Mnemonic::Cvtpd2ps
+            | Mnemonic::Cvtps2dq
+            | Mnemonic::Cvtpd2dq
+            | Mnemonic::Cvttpd2dq
+            | Mnemonic::Cvtdq2pd
+            | Mnemonic::Cvtsd2si
+            | Mnemonic::Cvtss2si
+            | Mnemonic::Rcpps
+            | Mnemonic::Rcpss
+            | Mnemonic::Rsqrtps
+            | Mnemonic::Rsqrtss
+            | Mnemonic::Subpd
+            | Mnemonic::Subsd
+            | Mnemonic::Mulpd
+            | Mnemonic::Mulsd
+            | Mnemonic::Divpd
+            | Mnemonic::Divsd
+            | Mnemonic::Divss
+            | Mnemonic::Sqrtps
+            | Mnemonic::Sqrtsd
+            | Mnemonic::Minsd
+            | Mnemonic::Maxsd
+            | Mnemonic::CmpsdSse
+            | Mnemonic::Comisd
+            | Mnemonic::Ucomisd
+            | Mnemonic::Ucomiss
+            | Mnemonic::Cvtdq2ps
+            | Mnemonic::Cvtsi2sd
+            | Mnemonic::Cvtss2sd
+            | Mnemonic::Cvttps2dq
+            | Mnemonic::Cvttsd2si
+            | Mnemonic::Cvttss2si
+            | Mnemonic::Addss
+            | Mnemonic::Subss
+            | Mnemonic::Mulss
+            | Mnemonic::Minss
+            | Mnemonic::Maxss
+            | Mnemonic::Sqrtss
+            | Mnemonic::Cmpss
+            | Mnemonic::Comiss
+            | Mnemonic::Cvtsi2ss
+            | Mnemonic::Cvtsd2ss
+    )
 }
 
 /// Whether `i` changes no register before the last thing that can make it
@@ -219,8 +288,14 @@ pub(crate) fn fails_cleanly(i: &Instruction) -> bool {
         | Mnemonic::PopSegment
         | Mnemonic::JmpFar
         | Mnemonic::CallFar
-        | Mnemonic::RetFar => true,
+        | Mnemonic::RetFar
+        | Mnemonic::Clc
+        | Mnemonic::Stc
+        | Mnemonic::Cmc => true,
         Mnemonic::Pop => matches!(i.operand(0), Some(Operand::Register(_))),
+        // A register destination; an exception leaves only `mxcsr`
+        // changed, as a snapshot would.
+        m if is_floating(m) => matches!(i.operand(0), Some(Operand::Register(_))),
         _ => false,
     }
 }
@@ -1950,66 +2025,7 @@ impl Exec<'_> {
         use crate::softfloat::{self as fp, F32, F64, Operation as O};
         use Mnemonic as M;
         let m = self.i.mnemonic;
-        let supported = matches!(
-            m,
-            M::Addpd
-                | M::Addps
-                | M::Addsd
-                | M::Subps
-                | M::Mulps
-                | M::Divps
-                | M::Minps
-                | M::Maxps
-                | M::Minpd
-                | M::Maxpd
-                | M::Sqrtpd
-                | M::Cmpps
-                | M::Cmppd
-                | M::Cvtps2pd
-                | M::Cvtpd2ps
-                | M::Cvtps2dq
-                | M::Cvtpd2dq
-                | M::Cvttpd2dq
-                | M::Cvtdq2pd
-                | M::Cvtsd2si
-                | M::Cvtss2si
-                | M::Rcpps
-                | M::Rcpss
-                | M::Rsqrtps
-                | M::Rsqrtss
-                | M::Subpd
-                | M::Subsd
-                | M::Mulpd
-                | M::Mulsd
-                | M::Divpd
-                | M::Divsd
-                | M::Divss
-                | M::Sqrtps
-                | M::Sqrtsd
-                | M::Minsd
-                | M::Maxsd
-                | M::CmpsdSse
-                | M::Comisd
-                | M::Ucomisd
-                | M::Ucomiss
-                | M::Cvtdq2ps
-                | M::Cvtsi2sd
-                | M::Cvtss2sd
-                | M::Cvttps2dq
-                | M::Cvttsd2si
-                | M::Cvttss2si
-                | M::Addss
-                | M::Subss
-                | M::Mulss
-                | M::Minss
-                | M::Maxss
-                | M::Sqrtss
-                | M::Cmpss
-                | M::Comiss
-                | M::Cvtsi2ss
-                | M::Cvtsd2ss
-        );
-        if !supported {
+        if !is_floating(m) {
             return Err(Stop::Invalid);
         }
         let dst = op(self.i, 0)?;

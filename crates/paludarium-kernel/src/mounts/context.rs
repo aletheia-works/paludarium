@@ -699,13 +699,21 @@ fn fsmount(c: &mut Context<'_>, fd: u64, flags: u64, attrs: u64) -> Result<u64, 
                 *made = Some(Made::Dev(options));
                 return Err(Errno::EOPNOTSUPP);
             }
-            let root = crate::files::devtmpfs_root(c, mount_flags)?;
+            // A mount not made leaves the superblock to mount, as
+            // `vfs_create_mount` failing leaves Linux's context.
             let source = options.source.clone().unwrap_or_else(|| b"none".to_vec());
-            let (point, pin, id, _) = c
-                .files
-                .namespaced()
-                .mount_detached_generated_again(root, source, 0, false)?;
-            (point, pin, id)
+            let mounted = crate::files::devtmpfs_root(c, mount_flags).and_then(|root| {
+                c.files
+                    .namespaced()
+                    .mount_detached_generated_again(root, source, 0, false)
+            });
+            match mounted {
+                Ok((point, pin, id, _)) => (point, pin, id),
+                Err(errno) => {
+                    *made = Some(Made::Dev(options));
+                    return Err(errno);
+                }
+            }
         }
     };
     // `vfs_clean_context`: the context now reconfigures the new mount.

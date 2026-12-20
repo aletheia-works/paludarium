@@ -4047,8 +4047,9 @@ kernel.
 
 - `fsopen`, `fsconfig`, `fsmount` and `fspick` (Linux master's
   `fs/fsopen.c`) make a tmpfs, a BPF file system or a proc file system,
-  or mount the kernel's own devtmpfs again, through a file system context, a descriptor (`anon_inode:[fscontext]`)
-  that `fsconfig` fills and acts on. `fsopen` needs `CAP_SYS_ADMIN` over the
+  or mount the kernel's own devtmpfs again, through a file system context,
+  a descriptor (`anon_inode:[fscontext]`) that `fsconfig` fills and acts
+  on. `fsopen` needs `CAP_SYS_ADMIN` over the
   mount namespace (`EPERM`) and known flags (`EINVAL`), and any type but
   those is `ENODEV`. `fsconfig` checks each command's arguments (`EINVAL`,
   `EOPNOTSUPP` for an unknown command), then the descriptor (`EBADF`,

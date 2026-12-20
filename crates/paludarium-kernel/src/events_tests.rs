@@ -339,6 +339,8 @@ type Action = Box<dyn FnOnce() + Send>;
 #[derive(Default)]
 struct TestHost {
     now: AtomicU64,
+    /// How far `CLOCK_REALTIME` is ahead of the other clocks.
+    realtime_ahead: AtomicU64,
     action: Mutex<Option<Action>>,
     /// The connections and lookups the guest started, for a test to drive.
     streams: Mutex<Vec<Arc<paludarium_host::net::Stream>>>,
@@ -408,8 +410,12 @@ impl Host for TestHost {
         }
         Ok(())
     }
-    fn clock(&self, _: ClockId) -> Result<u64, Errno> {
-        Ok(self.now.load(Ordering::SeqCst))
+    fn clock(&self, id: ClockId) -> Result<u64, Errno> {
+        let now = self.now.load(Ordering::SeqCst);
+        Ok(match id {
+            ClockId::Realtime => now + self.realtime_ahead.load(Ordering::SeqCst),
+            _ => now,
+        })
     }
     fn wait_on(
         &self,
@@ -8116,6 +8122,34 @@ fn an_epoll_lists_a_timerfd_at_its_deadline() {
     assert_eq!(f.add(e, a, IN, 1), 0);
     assert_eq!(f.add(e, t, IN, 2), 0);
     // The timer expires, and the eventfd is written after.
+    f.host.now.store(1_000_002_000, Ordering::SeqCst);
+    assert_eq!(f.put(a, 1), 8);
+    assert_eq!(f.poll(e, 0), 2);
+    let second = f.mem.read_u64(GuestAddr(DATA + 80)).unwrap();
+    assert_eq!((f.data(), second), (2, 1));
+}
+
+/// A `CLOCK_REALTIME` timerfd's expiry is placed on the monotonic clock by
+/// how far the realtime clock was ahead, so it still comes before an
+/// eventfd written after its deadline.
+#[test]
+fn an_epoll_lists_a_realtime_timerfd_at_its_deadline_on_the_monotonic_clock() {
+    const IN: u32 = 1;
+    let mut f = Fixture::new();
+    f.host.now.store(1_000_000_000, Ordering::SeqCst);
+    f.host.realtime_ahead.store(5_000_000_000, Ordering::SeqCst);
+    let a = f.event(0);
+    let t = f.ret(283, [0, 0, 0, 0, 0, 0]); // timerfd_create(CLOCK_REALTIME)
+    // Due in 1000 ns, once.
+    for (i, word) in [0u64, 0, 0, 1000].into_iter().enumerate() {
+        f.mem
+            .write_u64(GuestAddr(DATA + 128 + 8 * i as u64), word)
+            .unwrap();
+    }
+    assert_eq!(f.ret(286, [t, 0, DATA + 128, 0, 0, 0]), 0);
+    let e = f.epoll();
+    assert_eq!(f.add(e, a, IN, 1), 0);
+    assert_eq!(f.add(e, t, IN, 2), 0);
     f.host.now.store(1_000_002_000, Ordering::SeqCst);
     assert_eq!(f.put(a, 1), 8);
     assert_eq!(f.poll(e, 0), 2);

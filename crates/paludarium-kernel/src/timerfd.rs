@@ -262,8 +262,9 @@ impl TimerFile {
             }
         };
         if let Some(deadline) = expired {
-            self.watchers
-                .woke_with(true, false, || deadline.saturating_sub(ahead));
+            self.watchers.woke_with(true, false, || {
+                paludarium_host::wake_stamp_at(deadline.saturating_sub(ahead))
+            });
         }
         state
     }

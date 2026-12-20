@@ -24,11 +24,14 @@ thread_local! {
 /// A machine's clock of wake-ups, which only goes forward and is never 0.
 /// Once something on the machine wants wake-ups placed in time
 /// ([`Self::time`]), as an epoll watching a timer, whose expiry is noticed
-/// after it happened, it is the machine's monotonic time in nanoseconds,
-/// moved on by one where wake-ups come within one nanosecond or the host's
-/// clock is coarser; before, it counts the wake-ups, so a file no such
-/// epoll needs does not read the host's clock. A count never passes the
-/// time, as each wake-up takes more than a nanosecond.
+/// after it happened, it is the machine's monotonic time in half
+/// nanoseconds: a wake-up as it happens takes an even stamp, moved on by
+/// two where wake-ups come within one nanosecond or the host's clock is
+/// coarser, and a timer's expiry placed at its deadline
+/// ([`wake_stamp_at`]) the odd one after the deadline's, as Linux's timer
+/// fires after it. Before, it counts the wake-ups, so a file no such epoll
+/// needs does not read the host's clock. A count never passes the time, as
+/// each wake-up takes more than a nanosecond.
 pub struct WakeClock {
     host: Arc<dyn crate::Host>,
     last: AtomicU64,
@@ -64,15 +67,28 @@ impl WakeClock {
     /// The next stamp. A count never passes the time, as each wake-up takes
     /// more than a nanosecond, so a stamp counted before [`Self::time`] is
     /// below every one placed in time after it; a host that cannot read the
-    /// clock moves it on by one.
+    /// clock moves it on by two.
     fn stamp(&self) -> u64 {
         if !self.timed.load(Ordering::SeqCst) {
             return self.last.fetch_add(1, Ordering::SeqCst) + 1;
         }
         let now = self.host.clock(crate::ClockId::Monotonic).unwrap_or(0);
+        self.advance(|last| now.saturating_mul(2).max((last + 2) & !1))
+    }
+    /// The stamp of a timer's expiry at `deadline` on the monotonic clock,
+    /// noticed after it: the odd one just after the deadline's, so after
+    /// every wake-up that happened by then and before every one after it;
+    /// the clock moves on past it, so later stamps are above it.
+    fn stamp_at(&self, deadline: u64) -> u64 {
+        let at = deadline.saturating_mul(2) | 1;
+        self.advance(|last| last.max(at));
+        at
+    }
+    /// Moves the clock on to what `next` gives for its last stamp.
+    fn advance(&self, next: impl Fn(u64) -> u64) -> u64 {
         let mut last = self.last.load(Ordering::SeqCst);
         loop {
-            let next = now.max(last + 1);
+            let next = next(last);
             match self
                 .last
                 .compare_exchange(last, next, Ordering::SeqCst, Ordering::SeqCst)
@@ -95,21 +111,37 @@ impl Drop for WakeClock {
 /// on what it puts on its ready list, so that the list holds its files in
 /// the order Linux's `rdllist` does.
 pub fn wake_stamp() -> u64 {
-    if let Some(clock) = ENTERED.with(|entered| entered.borrow().upgrade()) {
-        return clock.stamp();
-    }
-    let recent = if CLOCKS.load(Ordering::SeqCst) == 1 {
-        RECENT
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .upgrade()
-    } else {
-        None
-    };
-    match recent {
+    match stamping_clock() {
         Some(clock) => clock.stamp(),
         None => WAKEUPS.fetch_add(1, Ordering::SeqCst) + 1,
     }
+}
+
+/// As [`wake_stamp`], for a timer's expiry at `deadline` on the monotonic
+/// clock that was noticed after it: placed at the deadline once the
+/// machine's wake-ups are placed in time, and as it is noticed before.
+pub fn wake_stamp_at(deadline: u64) -> u64 {
+    match stamping_clock() {
+        Some(clock) if clock.timed.load(Ordering::SeqCst) => clock.stamp_at(deadline),
+        Some(clock) => clock.stamp(),
+        None => WAKEUPS.fetch_add(1, Ordering::SeqCst) + 1,
+    }
+}
+
+/// The clock of the machine whose call the calling host thread runs; for
+/// a thread that runs none, the only machine's, as no other's stamps can
+/// be compared with it.
+fn stamping_clock() -> Option<Arc<WakeClock>> {
+    if let Some(clock) = ENTERED.with(|entered| entered.borrow().upgrade()) {
+        return Some(clock);
+    }
+    if CLOCKS.load(Ordering::SeqCst) != 1 {
+        return None;
+    }
+    RECENT
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .upgrade()
 }
 
 /// When a file first woke its waiters for input, and for output, since
@@ -159,7 +191,7 @@ impl WakeWatchers {
     }
     /// As [`Self::woke`], for a wake-up stamped by `stamp`, which runs only
     /// for a waiter that has not heard yet: a timer's expiry, noticed after
-    /// it came, is stamped at its deadline ([`WakeClock::time`]).
+    /// it came, is stamped at its deadline ([`wake_stamp_at`]).
     pub fn woke_with(&self, input: bool, output: bool, stamp: impl FnOnce() -> u64) {
         // Read only for a waiter that has not heard yet, so a file no epoll
         // watches does not read the clock.
@@ -626,7 +658,7 @@ mod tests {
         })
         .join()
         .unwrap();
-        assert_eq!(stamps, ([1, 2], [5_000, 5_001, 5_002, 5_003, 9_000]));
+        assert_eq!(stamps, ([1, 2], [10_000, 10_002, 10_004, 10_006, 18_000]));
     }
 
     #[test]
@@ -653,16 +685,41 @@ mod tests {
         })
         .join()
         .unwrap();
-        assert_eq!(with_error, [1, 2]);
+        assert_eq!(with_error, [2, 4]);
         assert_eq!(dropped, 1, "only the test holds the host");
         // With only this machine, a thread that runs no call stamps by it.
         let alone = std::thread::spawn(wake_stamp).join().unwrap();
-        assert_eq!((alone, last(&a)), (7_000, 7_000));
+        assert_eq!((alone, last(&a)), (14_000, 14_000));
         // With two, by neither: their stamps are not comparable.
         let b = WakeClock::new(Arc::new(Clocked::default()));
         let neither = std::thread::spawn(wake_stamp).join().unwrap();
-        assert_eq!((last(&a), last(&b)), (7_000, 0));
-        assert!(neither < 7_000);
+        assert_eq!((last(&a), last(&b)), (14_000, 0));
+        assert!(neither < 14_000);
+    }
+
+    #[test]
+    fn an_expiry_is_placed_just_after_its_deadline_and_later_wakes_after_it() {
+        let _one = MACHINES.lock().unwrap_or_else(PoisonError::into_inner);
+        let host = Arc::new(Clocked(AtomicU64::new(5_000)));
+        let clock = WakeClock::new(Arc::clone(&host) as Arc<dyn crate::Host>);
+        let stamps = std::thread::spawn(move || {
+            WakeClock::enter(&clock);
+            // Before the clock is timed, an expiry is counted as noticed.
+            let counted = wake_stamp_at(1_000);
+            WakeClock::time();
+            let at_deadline = wake_stamp();
+            host.0.store(6_000, Ordering::SeqCst);
+            let after = wake_stamp();
+            // Expiries at the deadline of a wake-up, and after the last.
+            let tied = wake_stamp_at(5_000);
+            let late = wake_stamp_at(6_000);
+            // Noticed in the same nanosecond: still after it.
+            let next = wake_stamp();
+            (counted, [at_deadline, tied, after, late, next])
+        })
+        .join()
+        .unwrap();
+        assert_eq!(stamps, (1, [10_000, 10_001, 12_000, 12_001, 12_002]));
     }
 
     /// A file and a filesystem that have only the methods they must have.

@@ -94,10 +94,11 @@ still follow 7.0 and are moving to master
   first's contract, the opaque state a C library asks it for, is not a
   system call's, and SGX is not emulated; a C library falls back to
   `getrandom(2)`. `smaps` counts a touched page of `[vvar]` and `[vdso]` as
-  shared by every process (`Shared_Clean`, `Pss` 0), as if the many
+  shared by every process (`Shared_Clean`, `Pss` 0), and
+  `/proc/<pid>/pagemap` does not call it exclusive (bit 56), as if the many
   processes of a running machine mapped it, where Linux counts the
   processes that do: one that only a few map has a share of `Pss`, and one
-  that only the caller maps is `Private_Clean`. What Linux shows hangs on
+  that only the caller maps is `Private_Clean` and exclusive. What Linux shows hangs on
   what else runs on the machine, so a count of its own processes would
   not make it the same. A time namespace's own page 0 of `[vvar]` is
   counted by the namespace's processes that map it, as on Linux.

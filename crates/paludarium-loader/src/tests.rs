@@ -432,7 +432,7 @@ fn the_vdso_and_its_data_lie_together_below_the_interpreter() {
 
 /// A touched page of `[vvar]` or `[vdso]` is shared by the whole machine,
 /// as every process on Linux maps the same pages: `Shared_Clean`, with no
-/// `Pss`.
+/// `Pss`, and not exclusive in `/proc/<pid>/pagemap` (bit 56).
 #[test]
 fn the_vdso_s_pages_are_shared_by_the_whole_machine() {
     let fs = files(&[
@@ -458,6 +458,8 @@ fn the_vdso_s_pages_are_shared_by_the_whole_machine() {
             (1, 1, 0, 0),
             "{at:#x}"
         );
+        let entry = mem.view().pagemap(at, 1).unwrap()[0];
+        assert_eq!(entry >> 56 & 1, 0, "{at:#x}");
     }
 }
 

@@ -4771,7 +4771,16 @@ impl AddressSpaceData {
         if shared || pte.cache || pte.pristine || (pte.file && mapping.anon_vma.is_none()) {
             entry |= pagemap::FILE;
         }
-        if pte.frame.maps() == 1 {
+        // A page the whole machine shares, as `smaps` counts it ([`Self::usage`]),
+        // is not the process's alone; one a write copied is.
+        let anonymous =
+            !shared && !pte.cache && !pte.pristine && (!pte.file || mapping.anon_vma.is_some());
+        let machine = !shared
+            && !anonymous
+            && self
+                .backing_at(page)
+                .is_some_and(|backing| backing.source.shared_by_machine());
+        if pte.frame.maps() == 1 && !machine {
             entry |= pagemap::EXCLUSIVE;
         }
         (entry, false)

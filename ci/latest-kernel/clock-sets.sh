@@ -24,6 +24,12 @@ move() {
   target=$((now + $1 * 1000000000))
   date -s "@${target:0:-9}.${target: -9}" > /dev/null
 }
+# Answers $1 on `done`, giving up after ten seconds if no one opens it (the
+# test died mid-request), so that the "end" run-suites.sh sends still comes.
+answer() {
+  timeout 10 bash -c 'echo "$1" > "$2"' _ "$1" "$dir/done" ||
+    echo "clock-sets: no one took the answer \"$1\"" >&2
+}
 finish() {
   [ "$net" -ne 0 ] && move $((-net))
   rm -rf "$dir"
@@ -44,11 +50,11 @@ while true; do
   if [ -z "$by" ] || [ "$count" -ge "$limit" ] || [ $((net + by)) -gt "$most" ] ||
     [ $((net + by)) -lt $((-most)) ]; then
     echo "clock-sets: refused \"$word\" (moved $net s, $count times)" >&2
-    echo refused > "$dir/done"
+    answer refused
     continue
   fi
   move "$by"
   net=$((net + by))
   count=$((count + 1))
-  echo "done" > "$dir/done"
+  answer "done"
 done

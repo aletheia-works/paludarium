@@ -1776,8 +1776,8 @@ fn set_cpu_timer(
 /// keeps every relative realtime hrtimer; an absolute one on a
 /// realtime-family clock, and a relative one on `CLOCK_REALTIME_ALARM` or
 /// `CLOCK_TAI`, on the realtime clock, which a set moves them with; and a
-/// boot-time clock's on the boot-time clock. An absolute expiry is on the caller's time namespace's
-/// clock.
+/// boot-time clock's on the boot-time clock. An absolute expiry is on the
+/// caller's time namespace's clock.
 fn sys_timer_settime(c: &mut Context<'_>, a: [u64; 6]) -> Outcome {
     outcome((|| {
         if a[2] == 0 {

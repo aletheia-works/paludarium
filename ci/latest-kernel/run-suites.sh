@@ -72,7 +72,8 @@ started=$SECONDS
 # shellcheck disable=SC2046 # one argument per case
 (cd crates/paludarium-harness && PALUDARIUM_CLOCK_SETS=1 timeout -k 10 600 "$root/$binary" --ignored \
   --test-threads=1 --exact $(cat /vm/logs/clock_sets.cases) --nocapture < /dev/null) > /vm/logs/clock_sets.log 2>&1
-say "clock_sets ended with $? after $((SECONDS - started)) s: $(grep -aE '^test result:' /vm/logs/clock_sets.log | tail -1)"
+status=$?
+say "clock_sets ended with $status after $((SECONDS - started)) s: $(grep -aE '^test result:' /vm/logs/clock_sets.log | tail -1)"
 [ -p "$clock/request" ] && echo end > "$clock/request"
 wait $helper
 say "clock_sets: the realtime clock was $before s ahead of the time since boot, and is $(offset) s"

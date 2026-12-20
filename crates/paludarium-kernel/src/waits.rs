@@ -132,9 +132,12 @@ fn awake(host: &dyn Host, now: u64, base: u64, asleep: u64) -> u64 {
 /// runs at once under its new policy, as Linux's replenishment then leaves
 /// it be: the wait looks at the policy every [`SIT_OUT_SLICE`]. A host that
 /// cannot wait, or whose clock cannot be read, gives the runtime back at
-/// once rather than spin.
+/// once rather than spin. The task is still runnable on Linux, only not
+/// picked, so `/proc` shows it running (`R`): its waits here mark a flag of
+/// their own, not the one `/proc` reads.
 fn sit_out(host: &dyn Host, group: &ThreadGroup, tid: u32, base: u64, until: u64) {
     let asleep = crate::host_cpu_time(host).saturating_sub(base);
+    let _runnable = paludarium_host::blocked::attach(&std::sync::Arc::default());
     loop {
         let now = host.clock(ClockId::Monotonic).unwrap_or(until);
         if now >= until {
@@ -316,5 +319,40 @@ mod tests {
         group.change_sched(5, |sched| sched.policy = 0);
         sit_out(&host, &group, 5, 1000 * MS, 1100 * MS);
         assert_eq!(host.clock(ClockId::Monotonic), Ok(1015 * MS));
+    }
+
+    /// A throttled task is not asleep: the flag `/proc` reads as sleeping
+    /// is never set while it waits for its next period, and is back as it
+    /// was after.
+    #[test]
+    fn a_throttled_task_is_shown_running() {
+        use std::sync::atomic::Ordering;
+        let host = RecordingHost::new();
+        let group = throttled_group(&host);
+        host.set_clock(ClockId::Monotonic, 1015 * MS);
+        let flag = Arc::new(AtomicBool::new(false));
+        let (done, seen) = (
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(AtomicBool::new(false)),
+        );
+        let watcher = {
+            let (flag, done, seen) = (Arc::clone(&flag), Arc::clone(&done), Arc::clone(&seen));
+            std::thread::spawn(move || {
+                while !done.load(Ordering::SeqCst) {
+                    if flag.load(Ordering::SeqCst) {
+                        seen.store(true, Ordering::SeqCst);
+                    }
+                }
+            })
+        };
+        {
+            let _attached = paludarium_host::blocked::attach(&flag);
+            throttle(&host, &group, 5, Some(1000 * MS));
+        }
+        done.store(true, Ordering::SeqCst);
+        watcher.join().unwrap();
+        assert_eq!(host.clock(ClockId::Monotonic), Ok(1100 * MS));
+        assert!(!seen.load(Ordering::SeqCst));
+        assert!(!flag.load(Ordering::SeqCst));
     }
 }

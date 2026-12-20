@@ -30383,6 +30383,26 @@ mod udp_segment {
         assert_eq!(receive(&mut f, a).0, EAGAIN);
     }
 
+    /// A datagram in segments to port 53 elsewhere, which the stub takes,
+    /// is checked as any other: more than 128 segments is `EINVAL`, there
+    /// as when a corked one goes.
+    #[test]
+    fn a_datagram_to_the_stub_is_checked_too() {
+        let mut f = networked();
+        let to = DATA + 0x400;
+        let mut address = [0u8; 16];
+        address[0] = 2;
+        address[2..4].copy_from_slice(&53u16.to_be_bytes());
+        address[4..8].copy_from_slice(&[192, 0, 2, 1]);
+        f.mem.write(GuestAddr(to), &address).unwrap();
+        let tx = udp(&mut f, 2);
+        assert_eq!(set(&mut f, tx, UDP_SEGMENT, 100, 4), 0);
+        assert_eq!(send(&mut f, tx, 12_801, 0, (to, 16)), EINVAL);
+        assert_eq!(send(&mut f, tx, 12_800, 0, (to, 16)), 12_800);
+        assert_eq!(send(&mut f, tx, 6_400, MSG_MORE, (to, 16)), 6_400);
+        assert_eq!(send(&mut f, tx, 6_401, 0, (to, 16)), EINVAL);
+    }
+
     /// What `udp_send_skb` refuses once the datagram is made: more than 128
     /// segments (`EINVAL`), and a segment with its headers longer than the
     /// route takes (`EMSGSIZE`). A segment as long as the datagram, or

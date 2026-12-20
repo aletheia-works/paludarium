@@ -6112,17 +6112,20 @@ impl InetSocket {
             if fault.is_some() {
                 return Err(Errno::EFAULT);
             }
+            let v6 = plain(to.ip()).is_ipv6();
             if corks {
-                let v6 = plain(to.ip()).is_ipv6();
                 s.cork = Some(Cork::new(
                     to,
                     bytes,
                     (raw_control, ids),
-                    (None, arrival::LO_MTU, 0),
+                    (None, arrival::LO_MTU, segment),
                     v6,
                 ));
                 return Ok(bytes.len());
             }
+            // Its segments are checked as any datagram's are as it goes,
+            // though the stub takes it whole.
+            segments(segment, bytes.len(), v6, arrival::LO_MTU)?;
         }
         if let Some(mut query) = parse_query(bytes, to) {
             query.seq = s.received;

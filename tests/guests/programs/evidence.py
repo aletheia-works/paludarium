@@ -40,35 +40,7 @@ COREUTILS_LICENSE_SUFFIX = (
 # allowed the same way until aube, ripgrep and coreutils lock 1.0.230.
 # serde_json 1.0.151 (coreutils) and 1.0.154 (aube, ripgrep) have three advisories
 # filed on 2026-12-06; the user allowed them on 2026-12-11 until each locks 1.0.157.
-ADVISORY_EXCEPTIONS = [
-    {
-        "crate": "serde@1.0.229",
-        "reason": "is yanked",
-    },
-    {
-        "crate": "serde_core@1.0.229",
-        "reason": "is yanked; locked through serde",
-    },
-    {
-        "crate": "serde_derive@1.0.229",
-        "reason": "is yanked; locked through serde",
-    },
-    {
-        "id": "RUSTSEC-2026-0649",
-        "crate": "serde_json@1.0.154",
-        "reason": "lets a RawValue from a Map skip JSON validation; fixed in 1.0.157",
-    },
-    {
-        "id": "RUSTSEC-2026-0650",
-        "crate": "serde_json@1.0.154",
-        "reason": "can overflow the stack past the nesting limit; fixed in 1.0.157",
-    },
-    {
-        "id": "RUSTSEC-2026-0659",
-        "crate": "serde_json@1.0.154",
-        "reason": "can give a non-UTF-8 error for a bool map key; fixed in 1.0.156",
-    },
-]
+ADVISORY_EXCEPTIONS = []
 COREUTILS_ADVISORY_EXCEPTIONS = [
     {
         "crate": "pin-project-lite@0.2.17",

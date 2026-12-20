@@ -2337,9 +2337,13 @@ still follow 7.0 and are moving to master
   the runtime runs out, the deadline moves on by a period. A wakeup too
   late for the runtime left starts a new period. A task that has used up
   its runtime waits until its next period, as Linux throttles it. Being
-  implemented: the emulator sees that the runtime has run out only between
-  runs of the task's code, so the wait can start up to one run late (at
-  least 5,000 instructions). Its wait counts as a voluntary context switch,
+  implemented: Linux stops the task when the runtime runs out, by a
+  high-resolution timer, while the emulator does not interrupt a run of the
+  task's code and sees it only when the run ends. Each run is given half the
+  runtime left, at the rate the last run went at, and at least 5,000
+  instructions, so the task goes on past the end of its runtime by up to
+  about 5,000 instructions, or by more if a run goes over twice as slowly
+  as the last. Its wait counts as a voluntary context switch,
   where Linux counts an involuntary one. A task made another
   policy while it waits goes on up to 1 ms later, where Linux runs it at
   once.

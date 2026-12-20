@@ -1452,9 +1452,11 @@ paludarium は、まだ若いプロジェクトです。次のことは、今は
   - スワップとクォータはありません。ホストのファイルへの `swapon` は `EINVAL` を返します。
     ext4 の上の Linux は、スワップの署名のあるファイルならスワップに使います。ホストの
     ファイルへの `quotactl_fd` は `ENOSYS` を返しますが、ext4 なら答えを返します。
-  - `/dev` は、カーネルがマウントしたままの制限のない devtmpfs なので、`statfs` と
-    `ustat` はブロックも inode も、空きと全体のどちらも 0 を返します。udev が `size=` と
-    `nr_inodes=` を付けてマウントし直す実機では、その制限と残りを返します。
+  - `/dev` のマウントし直し（`MS_REMOUNT`）は、オプションがあってもなくても
+    `EOPNOTSUPP` を返します。Linux は devtmpfs を tmpfs として設定し直し、udev が渡す
+    `size=` と `nr_inodes=` を受け付けます。そのあとの `statfs` と `ustat` は、その制限と
+    残りを返します。これは実装中です。それまでの `/dev` はカーネルがマウントしたままの
+    制限のないもので、ブロックも inode も 0 を返します。Linux のそのマウントと同じです。
   - ファイルハンドル（`name_to_handle_at` と、`/proc/self/fdinfo` にある inotify の
     ウォッチのもの）の世代は 0（memfd では 1）です。tmpfs は inode ごとに乱数で選びます。ホストの
     ディレクトリのファイルは NFS のエクスポートがないファイルシステムのものとして扱います

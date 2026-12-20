@@ -1838,10 +1838,12 @@ still follow 7.0 and are moving to master
   - There is no swap and no quota: `swapon` of a host file gives `EINVAL`
     where Linux on ext4 swaps on a file with a swap signature, and
     `quotactl_fd` of a host file gives `ENOSYS` where ext4 answers.
-  - `/dev` is devtmpfs as the kernel mounts it, without limits, so `statfs`
-    and `ustat` of it give no blocks or inodes, free or in all. On a
-    machine whose udev mounts it again with `size=` and `nr_inodes=`, they
-    give those limits and what is left of them.
+  - A remount of `/dev` (`MS_REMOUNT`) gives `EOPNOTSUPP`, with any
+    options or none, where Linux reconfigures the devtmpfs as a tmpfs,
+    taking `size=` and `nr_inodes=` as udev gives them; `statfs` and `ustat`
+    of it then give those limits and what is left of them. This is being
+    implemented. Until then `/dev` stays as the kernel mounts it, without
+    limits, and they give no blocks or inodes, as Linux's do of that mount.
   - A file handle (`name_to_handle_at`, an inotify watch's in
     `/proc/self/fdinfo`) has the generation 0 (1 for a memfd), where tmpfs
     picks a random one for each inode. A file of a host's directory is taken as one of a

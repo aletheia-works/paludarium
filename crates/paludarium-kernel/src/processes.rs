@@ -5008,6 +5008,9 @@ impl Kernel {
                 Kind::Cgroup => mine.cgroup = new,
                 Kind::Time => {
                     new.offsets.freeze();
+                    if !Arc::ptr_eq(&new, &mine.time) {
+                        crate::namespaces::join_time(mem, &new);
+                    }
                     mine.time = new.clone();
                     mine.time_for_children = new;
                 }
@@ -5216,6 +5219,12 @@ impl Kernel {
         let empty = flags & crate::namespaces::CLONE_EMPTY_MNTNS;
         crate::namespaces::empty_mounts_allowed(empty, &credentials, self.files.chrooted())?;
         let mut child_namespaces = own.for_child(namespaces, flags & 0x100 != 0, &credentials)?;
+        // A child that enters another time namespace (`timens_on_fork`).
+        if let Some(child_mem) = &child_mem
+            && !Arc::ptr_eq(&child_namespaces.time, &own.time)
+        {
+            crate::namespaces::join_time(child_mem, &child_namespaces.time);
+        }
         crate::netconf::inherit_new(&child_namespaces, namespaces, self.files.network.as_ref());
         child_namespaces.user = Arc::clone(&credentials.user.0);
         let mounts = (namespaces & crate::namespaces::CLONE_NEWNS != 0).then(|| {
@@ -7095,6 +7104,9 @@ impl Kernel {
         // The program runs in the namespaces of the thread that ran it, and
         // in the time namespace its children take.
         let namespaces = self.group.namespaces(thread.tid).exec();
+        if namespaces.time.time_page().is_some() {
+            crate::namespaces::join_time(&memory, &namespaces.time);
+        }
         // A thread other than the leader takes the leader's number, and its
         // own goes, as Linux's `exchange_tids`.
         if thread.tid != self.process.pid {

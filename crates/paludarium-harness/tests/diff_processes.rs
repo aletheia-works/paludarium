@@ -1697,6 +1697,9 @@ mod linux {
         processes_vma_names => ("vma-names", "process"),
         processes_vsyscall_entries => ("vsyscall-entries", "process"),
         processes_vsyscall_immutable => ("vsyscall-immutable", "sa-immutable"),
+        // Linux master's `[vvar]` is of pages (`VM_MIXEDMAP`), a time
+        // namespace's own page 0 among them; 7.0's is `VM_IO | VM_PFNMAP`.
+        processes_vvar_time_namespace => ("vvar-time-namespace", "process", root, latest),
         processes_waitid => ("waitid", "process"),
         processes_wnohang => ("wnohang", "process"),
         processes_x87 => ("x87", "process"),

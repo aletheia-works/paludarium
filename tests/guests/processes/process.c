@@ -44422,6 +44422,74 @@ static int time_offset_waits_case(void) {
     result("g", reaped(g));
     return 0;
 }
+/* A time namespace's own page of [vvar], as Linux master gives it
+   (vdso_join_timens, vvar_fault): a fork that enters a new time namespace
+   starts with none of [vvar] in, though its parent had pages of it; its
+   page 0 is the namespace's, private to the one process that maps it and
+   shared once a second process of the namespace does, and brings page 1,
+   the machine's time data, in with it. Only what does not hang on the
+   machine's other processes is printed: page 0's counts, which only the
+   namespace's processes make, and which pages are in. */
+static void vtn_show(const char *when) {
+    vdm_scan();
+    unsigned long start = vdm_areas[0].start;
+    char smaps[65536], head[32];
+    snprintf(head, sizeof head, "%lx-", start);
+    long rss = -1, shared = -1, private = -1;
+    char *at = proc_read("/proc/self/smaps", smaps, sizeof smaps) > 0 ? strstr(smaps, head) : NULL;
+    if (at) {
+        char *k = strstr(at, "Rss:");
+        if (k) sscanf(k + 4, "%ld", &rss);
+        k = strstr(at, "Shared_Clean:");
+        if (k) sscanf(k + 13, "%ld", &shared);
+        k = strstr(at, "Private_Clean:");
+        if (k) sscanf(k + 14, "%ld", &private);
+    }
+    unsigned long long e[4] = {0};
+    int entries = open("/proc/self/pagemap", O_RDONLY | O_CLOEXEC);
+    ssize_t got = pread(entries, e, sizeof e, start / 4096 * 8);
+    if (got != (ssize_t)sizeof e) memset(e, 0, sizeof e);
+    close(entries);
+    /* The machine's pages are shared by its other processes. */
+    printf("%s rss=%ld shared=%ld private=%ld in=%d%d%d%d page0-exclusive=%d\n", when, rss, shared, private,
+           (int)(e[0] >> 63), (int)(e[1] >> 63), (int)(e[2] >> 63), (int)(e[3] >> 63), (int)(e[0] >> 56 & 1));
+    fflush(stdout);
+}
+static int vvar_time_namespace_case(void) {
+    vdm_scan();
+    volatile unsigned char *vvar = (volatile unsigned char *)vdm_areas[0].start;
+    (void)vvar[0];
+    (void)vvar[2 * 4096];
+    if (syscall(SYS_unshare, 0x80 /* CLONE_NEWTIME */)) {
+        printf("unshare errno=%d\n", errno);
+        return 0;
+    }
+    int go[2], back[2];
+    if (pipe(go) || pipe(back)) return 1;
+    pid_t a = fork();
+    if (a == 0) {
+        vtn_show("joined");
+        (void)vvar[0];
+        vtn_show("page0");
+        const char token = 'v';
+        char got;
+        pid_t b = fork();
+        if (b == 0) {
+            vtn_show("forked");
+            if (write(back[1], &token, sizeof token) != sizeof token) _exit(1);
+            if (read(go[0], &got, sizeof got) != sizeof got) _exit(1);
+            _exit(0);
+        }
+        if (read(back[0], &got, sizeof got) != sizeof got) _exit(1);
+        vtn_show("with-second");
+        if (write(go[1], &token, sizeof token) != sizeof token) _exit(1);
+        waitpid(b, NULL, 0);
+        vtn_show("second-gone");
+        _exit(0);
+    }
+    waitpid(a, NULL, 0);
+    return 0;
+}
 int main(int argc, char **argv) {
     if (getenv("PALUDARIUM_EMPTY_ARGV")) return exec_arguments_empty(argc, argv);
     if (argc >= 1 && !strncmp(argv[0], "./interp", 8)) return script_show(argc, argv);
@@ -58646,6 +58714,7 @@ int main(int argc, char **argv) {
     if (!strcmp(mode, "gone-leader-files")) return gone_leader_files_case();
     if (!strcmp(mode, "smaps-rollup")) return smaps_rollup_case();
     if (!strcmp(mode, "vdso-mappings")) return vdso_mappings_case();
+    if (!strcmp(mode, "vvar-time-namespace")) return vvar_time_namespace_case();
     if (!strcmp(mode, "vsyscall-entries")) return vsyscall_entries_case();
     if (!strcmp(mode, "thread-caps-status")) return thread_caps_status_case();
     if (!strcmp(mode, "zombie-ns-links")) return zombie_ns_links_case();

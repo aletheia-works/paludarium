@@ -15,7 +15,7 @@
 //! opaque state) is not a system call's, and SGX is not emulated (see the
 //! limitations).
 
-use paludarium_mmu::{PageSource, vm};
+use paludarium_mmu::{PageSource, SharedPages, vm};
 use paludarium_types::{Errno, LINUX_VERSION_CODE};
 use std::sync::{Arc, OnceLock};
 
@@ -563,6 +563,9 @@ pub(crate) struct VvarPages {
     /// `VM_MIXEDMAP`, or `VM_IO | VM_PFNMAP`.
     pub(crate) kind: u64,
     pub(crate) pages: u64,
+    /// A time namespace's own page of `[vvar]` ([`time_namespace_page`]),
+    /// not the machine's.
+    pub(crate) namespace: bool,
 }
 impl PageSource for VvarPages {
     fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<usize, Errno> {
@@ -598,9 +601,18 @@ impl PageSource for VvarPages {
         false
     }
     /// Linux's `vvar_fault` gives every process the same pages of the
-    /// vDSO's data; `[vvar_vclock]` has none.
+    /// vDSO's data, but a time namespace's own page only to the processes
+    /// in it; `[vvar_vclock]` has none.
     fn shared_by_machine(&self) -> bool {
-        self.kind & vm::PFNMAP == 0
+        self.kind & vm::PFNMAP == 0 && !self.namespace
+    }
+    fn time_data(&self) -> bool {
+        self.name == b"[vvar]"
+    }
+    /// Linux's `vvar_fault` maps the machine's time data with a time
+    /// namespace's page.
+    fn brings_next(&self) -> bool {
+        self.namespace
     }
     fn vma_flags(&self, flags: u64) -> u64 {
         (flags & !(vm::ACCOUNT | vm::MAYWRITE | vm::MAYEXEC))
@@ -617,7 +629,27 @@ pub(crate) fn vvar() -> Arc<dyn PageSource> {
         name: b"[vvar]",
         kind: vm::MIXEDMAP,
         pages: VVAR_PAGES,
+        namespace: false,
     })
+}
+/// The machine's `[vvar]`, whose page 0 a process in the first time
+/// namespace shows.
+#[must_use]
+pub fn machine_time_data() -> Arc<dyn PageSource> {
+    vvar()
+}
+/// A time namespace's own page of `[vvar]`, its page 0 for the processes
+/// in it, as Linux's `timens_setup_vdso_clock_data` page: of zeros here,
+/// as the machine's are, shared by those processes and counted by how many
+/// map it.
+#[must_use]
+pub fn time_namespace_page() -> SharedPages {
+    SharedPages::new().with_source(Arc::new(VvarPages {
+        name: b"[vvar]",
+        kind: vm::MIXEDMAP,
+        pages: 1,
+        namespace: true,
+    }))
 }
 /// `[vvar_vclock]`: the paravirtual and Hyper-V clocks' pages, neither
 /// read here.
@@ -626,6 +658,7 @@ pub(crate) fn vvar_vclock() -> Arc<dyn PageSource> {
         name: b"[vvar_vclock]",
         kind: vm::IO | vm::PFNMAP,
         pages: VCLOCK_PAGES,
+        namespace: false,
     })
 }
 /// `[vdso]`.

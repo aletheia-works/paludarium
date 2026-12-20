@@ -285,9 +285,22 @@ pub(crate) struct Namespace {
     owner: Option<Arc<Namespace>>,
     /// A time namespace's clock offsets.
     pub offsets: TimeOffsets,
+    /// A time namespace's own page of `[vvar]` ([`Namespace::time_page`]),
+    /// made as a process first enters it.
+    vvar: TimePage,
     /// Its place in the counts of its maker's namespaces; a first one, which
     /// nobody made, has none.
     counted: Option<Arc<Counted>>,
+}
+/// A time namespace's own page of `[vvar]`, once made.
+#[derive(Default)]
+struct TimePage(OnceLock<paludarium_mmu::SharedPages>);
+impl std::fmt::Debug for TimePage {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_tuple("TimePage")
+            .field(&self.0.get().map(paludarium_mmu::SharedPages::id))
+            .finish()
+    }
 }
 /// Whether any time namespace has had an offset set: until one has, every
 /// clock reads as the first namespace's, with no namespace to look up.
@@ -410,6 +423,7 @@ impl Namespace {
             users: crate::users::Users::default(),
             owner,
             offsets: TimeOffsets::default(),
+            vvar: TimePage::default(),
             counted,
         })
     }
@@ -444,6 +458,7 @@ impl Namespace {
             owner: users.parent().cloned(),
             users,
             offsets: TimeOffsets::default(),
+            vvar: TimePage::default(),
             counted,
         })
     }
@@ -675,6 +690,18 @@ impl Namespace {
             .numbers
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
+    }
+    /// The page 0 of `[vvar]` of the processes in this time namespace,
+    /// its own ([`paludarium_loader::vdso::time_namespace_page`]); none in
+    /// the first one, whose processes show the machine's.
+    pub(crate) fn time_page(&self) -> Option<paludarium_mmu::SharedPages> {
+        self.counted.as_ref()?;
+        Some(
+            self.vvar
+                .0
+                .get_or_init(paludarium_loader::vdso::time_namespace_page)
+                .clone(),
+        )
     }
     /// Whether this is the first PID namespace.
     pub(crate) fn is_first(&self) -> bool {
@@ -1178,6 +1205,15 @@ impl Namespaces {
         new.time.offsets.freeze();
         new
     }
+}
+
+/// Makes `mem`'s `[vvar]` that of a process that has entered the time
+/// namespace `time`, as Linux's `vdso_join_timens`: its pages go, and its
+/// page 0 is from then on the namespace's.
+pub(crate) fn join_time(mem: &paludarium_mmu::AddressSpace, time: &Namespace) {
+    let machine = paludarium_loader::vdso::machine_time_data();
+    // The discard of `[vvar]`'s own pages finds no hole.
+    let _ = mem.join_time_namespace(time.time_page().as_ref(), &machine);
 }
 
 /// An open namespace file of `/proc/<pid>/ns` (Linux's nsfs): a handle

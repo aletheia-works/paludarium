@@ -2504,6 +2504,73 @@ mod exec {
         }
     }
 
+    /// A time namespace has a `[vvar]` page of its own, its page 0, shared
+    /// by the processes in it and counted by how many map it, as Linux
+    /// master's: a fork that enters a new time namespace starts with none of
+    /// `[vvar]` in (`vdso_join_timens`), page 0 brings page 1 (the machine's
+    /// time data) in with it, and page 0 is private to the only process
+    /// that maps it, shared (with its share of `Pss`) by two. The process
+    /// that made the namespace is not in it, and keeps the machine's.
+    #[test]
+    fn a_time_namespace_has_a_vvar_page_of_its_own() {
+        const SHIFT: u32 = paludarium_mmu::Usage::PSS_SHIFT;
+        // Arguments that are all zero past the first two.
+        let two = |first: u64, second: u64| {
+            let mut args = [0; 6];
+            args[..2].copy_from_slice(&[first, second]);
+            args
+        };
+        let (mut k, mut t, m) = exec_setup();
+        assert_eq!(syscall(&mut k, &mut t, &m, 59, two(DATA, 0)), 0);
+        let m = k.take_exec_memory().unwrap();
+        let vvar = m.vdso().unwrap() - 6 * PAGE_SIZE;
+        let page = |n: u64| vvar + n * PAGE_SIZE;
+        // Pages in, shared clean, private clean and Pss in bytes.
+        let usage = |m: &AddressSpace, n: u64| {
+            let u = m.view().usage(page(n), page(n + 1)).unwrap();
+            (u.resident, u.shared_clean, u.private_clean, u.pss >> SHIFT)
+        };
+        let exclusive =
+            |m: &AddressSpace, n: u64| m.view().pagemap(page(n), 1).unwrap()[0] >> 56 & 1;
+        const MACHINE: (u64, u64, u64, u64) = (1, 1, 0, 0);
+        m.read(GuestAddr(page(0)), &mut [0]).unwrap();
+        m.read(GuestAddr(page(2)), &mut [0]).unwrap();
+        assert_eq!(syscall(&mut k, &mut t, &m, 272, two(0x80, 0)), 0);
+        let (mut a, mut at, am) = fork(&mut k, &mut t, &m);
+        // Joining the namespace emptied the child's `[vvar]`.
+        for n in 0..4 {
+            assert_eq!(usage(&am, n).0, 0, "page {n}");
+        }
+        am.read(GuestAddr(page(0)), &mut [0]).unwrap();
+        assert_eq!(usage(&am, 0), (1, 0, 1, PAGE_SIZE));
+        assert_eq!(exclusive(&am, 0), 1);
+        assert_eq!(usage(&am, 1), MACHINE);
+        // A second process in the namespace shares it.
+        let (mut b, mut bt, bm) = fork(&mut a, &mut at, &am);
+        assert_eq!(usage(&am, 0), (1, 1, 0, PAGE_SIZE / 2));
+        assert_eq!(usage(&bm, 0), (1, 1, 0, PAGE_SIZE / 2));
+        assert_eq!(exclusive(&am, 0), 0);
+        finish(&mut b, &mut bt, &bm, ExitStatus::Exited(0));
+        drop(bm);
+        assert_eq!(usage(&am, 0), (1, 0, 1, PAGE_SIZE));
+        // The unsharer stays in the first namespace.
+        assert_eq!(usage(&m, 0), MACHINE);
+        assert_eq!(usage(&m, 2), MACHINE);
+        // Until it enters the namespace by `setns`, which empties its
+        // `[vvar]` too; its page 0 is then the one the child maps.
+        let scratch = syscall(&mut k, &mut t, &m, 9, [0, PAGE_SIZE, 3, 0x22, u64::MAX, 0]);
+        let path = format!("/proc/{}/ns/time\0", at.tid);
+        m.write(GuestAddr(scratch), path.as_bytes()).unwrap();
+        let fd = syscall(&mut k, &mut t, &m, 2, two(scratch, 0));
+        assert_eq!(syscall(&mut k, &mut t, &m, 308, two(fd, 0x80)), 0);
+        for n in 0..4 {
+            assert_eq!(usage(&m, n).0, 0, "page {n}");
+        }
+        m.read(GuestAddr(page(0)), &mut [0]).unwrap();
+        assert_eq!(usage(&m, 0), (1, 1, 0, PAGE_SIZE / 2));
+        assert_eq!(usage(&am, 0), (1, 1, 0, PAGE_SIZE / 2));
+    }
+
     /// An exec without arguments is given an empty one (`argc` 1), as Linux
     /// gives it since `do_execveat_common` adds it.
     #[test]

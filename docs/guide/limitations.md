@@ -94,17 +94,18 @@ still follow 7.0 and are moving to master
   first's contract, the opaque state a C library asks it for, is not a
   system call's, and SGX is not emulated; a C library falls back to
   `getrandom(2)`. `smaps` counts a touched page of `[vvar]` and `[vdso]` as
-  shared by every process (`Shared_Clean`, `Pss` 0), as Linux does, but in
-  a time namespace `[vvar]`'s page 0 too, which on Linux is the namespace's
-  own, shared only by its processes; this is being implemented. `[vvar]` is as in Linux
-  master, which the differential tests do not compare: in 7.0 it is
+  shared by every process (`Shared_Clean`, `Pss` 0), as if the many
+  processes of a running machine mapped it, where Linux counts the
+  processes that do: one that only a few map has a share of `Pss`, and one
+  that only the caller maps is `Private_Clean`. What Linux shows hangs on
+  what else runs on the machine, so a count of its own processes would
+  not make it the same. A time namespace's own page 0 of `[vvar]` is
+  counted by the namespace's processes that map it, as on Linux.
+  `[vvar]` is as in Linux master, which the differential tests do not compare: in 7.0 it is
   `VM_IO | VM_PFNMAP`, so `mlock` does not fill it, `MADV_DONTNEED` is
   `EINVAL`, `get_user_pages` never reaches it, and its pages 1 and 3 are a bus
   error. `[vdso]` has the 3 pages a build of 7.4-rc7 has, where the test
-  machines' 7.0 has 2, so `VmLib` differs too; the last is zeros here. In a
-  time namespace, Linux brings `[vvar]`'s page 1 in with its page 0; here
-  page 0 comes in alone, so `VmRSS` is a page less and page 1 cannot be
-  read from outside until the process touches it.
+  machines' 7.0 has 2, so `VmLib` differs too; the last is zeros here.
 - **`/proc/self/smaps` and `smaps_rollup`, in part**: what they count comes from the emulator's
   page entries. A page of a loaded program's segment that no write changed
   is its file's, as on Linux, but each process that runs the program has

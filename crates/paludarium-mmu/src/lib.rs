@@ -2975,6 +2975,18 @@ pub trait PageSource: Send + Sync {
     fn shared_by_machine(&self) -> bool {
         false
     }
+    /// Whether this is the memory of `[vvar]`, whose page 0 a process that
+    /// enters a time namespace takes from that namespace
+    /// ([`AddressSpaceData::join_time_namespace`]).
+    fn time_data(&self) -> bool {
+        false
+    }
+    /// Whether a fault on a page of this memory brings the next page of the
+    /// VMA in with it, as Linux's `vvar_fault` maps the machine's time data
+    /// with a time namespace's own page.
+    fn brings_next(&self) -> bool {
+        false
+    }
     /// Whether a VMA of this memory may be split (the VMA's
     /// `vm_ops->may_split`): a perf event's ring buffer's and the vDSO's
     /// (`special_mapping_split`) may not, so that an `munmap`, `mprotect`, `mremap`, `madvise` or `mseal` that would
@@ -4269,6 +4281,40 @@ impl AddressSpaceData {
         let source = pages.source.clone().ok_or(Errno::EINVAL)?;
         self.back(addr, len, source, Some(pages.clone()), offset)
     }
+    /// The `[vvar]` of a process that enters another time namespace
+    /// ([`PageSource::time_data`]), as Linux's `vdso_join_timens` zaps it:
+    /// its pages lose their entries, and its page 0 shows from then on
+    /// `page`, the namespace's own page (a page cache with its file,
+    /// [`SharedPages::with_source`]), or `machine`, the first namespace's,
+    /// which is the machine's.
+    pub fn join_time_namespace(
+        &mut self,
+        page: Option<&SharedPages>,
+        machine: &Arc<dyn PageSource>,
+    ) -> Result<(), Errno> {
+        let areas: Vec<(u64, u64, u64)> = self
+            .backing
+            .iter()
+            .filter(|(_, backing)| backing.source.time_data())
+            .map(|(&at, backing)| (at, backing.end, backing.shift))
+            .collect();
+        let mut first_pages = Vec::new();
+        for (at, end, shift) in areas {
+            // Where the backing's offset 0 is, if it has it still.
+            let first = 0u64.wrapping_sub(shift);
+            if (at..end).contains(&first) {
+                first_pages.push(first);
+            }
+            self.discard(GuestAddr(at), end - at)?;
+        }
+        for first in first_pages {
+            match page {
+                Some(page) => self.back_with_cache(GuestAddr(first), PAGE_SIZE, page, 0)?,
+                None => self.back_with_file(GuestAddr(first), PAGE_SIZE, Arc::clone(machine), 0)?,
+            }
+        }
+        Ok(())
+    }
     fn back(
         &mut self,
         addr: GuestAddr,
@@ -4999,6 +5045,38 @@ impl AddressSpaceData {
             *entry = Some(new);
         }
     }
+    /// After a fault on `page`, which had no entry, gives one to the next
+    /// page of the same VMA too where its memory brings it in
+    /// ([`PageSource::brings_next`]) and it has none, as Linux's
+    /// `vvar_fault` maps the machine's time data with a time namespace's
+    /// page.
+    fn bring_next(&self, directory: &mut Directory, page: u64) {
+        if !self
+            .backing_at(page)
+            .is_some_and(|backing| backing.source.brings_next())
+        {
+            return;
+        }
+        let next = page + PAGE_SIZE;
+        let Some(prot) = self
+            .mapping_at(next)
+            .filter(|m| m.start.0 <= page)
+            .map(|m| m.prot)
+        else {
+            return;
+        };
+        let (dir, slot) = page_index(next);
+        let table = directory.entry(dir).or_insert_with(PageTable::new);
+        let Some(entry) = table.pages.get_mut(slot).filter(|entry| entry.is_none()) else {
+            return;
+        };
+        let new = self.page(next, prot);
+        if !self.try_fill_from_file(next, &new) {
+            return;
+        }
+        self.recount(next, None, Some(&new));
+        *entry = Some(new);
+    }
     /// Whether `page` lies in a loaded program's segment that keeps its file
     /// to read its pages from ([`Self::back_with_file`]), as they are first
     /// touched or once `MADV_DONTNEED` dropped them.
@@ -5296,9 +5374,10 @@ impl AddressSpaceData {
 
     /// Drops the page entries of a forked child that Linux's `fork` does not
     /// copy (`vma_needs_copy`): those of a VMA with no `anon_vma`
-    /// ([`Mapping::anon_vma`]), no guards (`VM_MAYBE_GUARD`) and no
+    /// ([`Mapping::anon_vma`]), no guards (`VM_MAYBE_GUARD`), no
     /// registration for protection the child keeps (`VM_UFFD_WP`,
-    /// `VM_UFFD_RWP`), which a fault fills again. Such an entry is one of
+    /// `VM_UFFD_RWP`) and none of `VM_PFNMAP` and `VM_MIXEDMAP` (as
+    /// `[vvar]`'s), which a fault fills again. Such an entry is one of
     /// shared memory, a page of a page cache (a file mapping's or an ELF
     /// segment's, [`Self::back_with_cache`]), which the child's fault maps
     /// again from the cache, or one with no contents of private anonymous
@@ -5312,6 +5391,8 @@ impl AddressSpaceData {
             };
             let copies = self.mappings.range(first..last).any(|(_, m)| {
                 m.anon_vma.is_some() || m.maybe_guard || m.keeps_protection_on_fork()
+            }) || self.backing_at(first).is_some_and(|backing| {
+                backing.source.vma_flags(0) & (vm::PFNMAP | vm::MIXEDMAP) != 0
             });
             if !copies {
                 regions.push((first, last, self.shared_at(first).is_some()));
@@ -5767,6 +5848,9 @@ impl AddressSpaceData {
                     // which maps nothing around.
                     if missing && matches!(access, Access::Read | Access::Fetch | Access::Dump) {
                         self.fault_around(&mut directory, page);
+                    }
+                    if missing {
+                        self.bring_next(&mut directory, page);
                     }
                 }
             }
@@ -12501,6 +12585,14 @@ impl AddressSpace {
         offset: u64,
     ) -> Result<(), Errno> {
         self.locked().back_with_cache(addr, len, pages, offset)
+    }
+    /// See [`AddressSpaceData::join_time_namespace`].
+    pub fn join_time_namespace(
+        &self,
+        page: Option<&SharedPages>,
+        machine: &Arc<dyn PageSource>,
+    ) -> Result<(), Errno> {
+        self.locked().join_time_namespace(page, machine)
     }
     /// See [`AddressSpaceData::check_private_anonymous`].
     pub fn check_private_anonymous(&self, addr: GuestAddr, len: u64) -> Result<(), Errno> {

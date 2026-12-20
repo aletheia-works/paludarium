@@ -5722,8 +5722,16 @@ kernel.
   write through `/proc/<pid>/mem`), and moved by `mremap`, but not grown
   (`EFAULT`). None of the three is split: an `munmap`, `mprotect`, `mremap`,
   `mseal` or the like of a part of one that would split it is `EINVAL`.
-  `statm` counts the three, a `fork` keeps them where they are, and a core
-  holds them whole, as Linux's `always_dump_vma` dumps a special mapping.
+  `statm` counts the three, a `fork` keeps them where they are, with the
+  pages of `[vvar]` the parent has in, and a core holds them whole, as
+  Linux's `always_dump_vma` dumps a special mapping. A process in a time
+  namespace other than the first has the namespace's own page as `[vvar]`'s
+  page 0, as Linux master has: shared by the namespace's processes that map
+  it, so `smaps` counts it as private to the only one and with a share of
+  `Pss` for each of several, and a fault on it brings page 1, the machine's
+  time data, in too. A process that enters the namespace, by a `fork`,
+  `setns` or `execve`, starts with none of `[vvar]` in, as Linux's
+  `vdso_join_timens` empties it.
 
 - The `vsyscall` page is Linux's default (`CONFIG_LEGACY_VSYSCALL_XONLY`):
   a gate area at `ffffffffff600000`, no mapping of the process, which is the

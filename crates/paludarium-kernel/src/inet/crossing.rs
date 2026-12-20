@@ -25,6 +25,10 @@ pub(super) struct End {
     pub(super) bound: u32,
     pub(super) out: i32,
     pub(super) hash: u32,
+    /// The narrowest scope of the IPv4 routes its lookups take, as its
+    /// socket's `SO_DONTROUTE` was when it connected
+    /// ([`crate::multipath::Flow::scope`]).
+    pub(super) scope: u8,
 }
 
 struct Crossing {
@@ -173,6 +177,7 @@ impl Network {
     fn path_of(&self, end: &End, there: &Arc<Self>, now: Option<u64>) -> Path {
         let keys = crate::multipath::Flow {
             socket_hash: end.hash,
+            scope: end.scope,
             ..crate::multipath::Flow::socket(super::FLOW_TCP, end.own.port(), end.peer.port())
         };
         let to = SocketAddr::new(plain(end.peer.ip()), end.peer.port());
@@ -202,6 +207,7 @@ impl Network {
             socket_hash: end.hash,
             answer_hash: 0,
             label: 0,
+            scope: end.scope,
         };
         self.end_path(index, &flow, (end.own.ip(), end.peer.ip()), there, now)
     }
@@ -212,6 +218,7 @@ impl Network {
     fn hop_of(&self, end: &End, now: Option<u64>) -> Option<Hop> {
         let keys = crate::multipath::Flow {
             socket_hash: end.hash,
+            scope: end.scope,
             ..crate::multipath::Flow::socket(super::FLOW_TCP, end.own.port(), end.peer.port())
         };
         let to = SocketAddr::new(plain(end.peer.ip()), end.peer.port());

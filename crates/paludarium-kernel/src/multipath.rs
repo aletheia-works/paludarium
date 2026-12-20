@@ -66,7 +66,11 @@ const TCP: u8 = 6;
 /// the one it tells of (`icmp_route_lookup`, `icmp6_send`), rather than a
 /// flow alone, with the flow hash that packet carries, 0 for none: its
 /// sender's (`skb_set_hash_from_sk` of `sk_txhash`). A TCP flow alone has
-/// its connection's there (`sk_txhash`, or a request's `txhash`).
+/// its connection's there (`sk_txhash`, or a request's `txhash`). No hash
+/// takes its `scope`, the narrowest of the IPv4 routes it may take
+/// (`flowi4_scope`): any (`RT_SCOPE_UNIVERSE`, 0), or only those of link
+/// scope or narrower for a socket that does not route (`SO_DONTROUTE`,
+/// `MSG_DONTROUTE`: `ip_sock_rt_scope`, `ip_sendmsg_scope`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct Flow {
     pub proto: u8,
@@ -75,6 +79,7 @@ pub(crate) struct Flow {
     pub label: u32,
     pub packet: bool,
     pub socket_hash: u32,
+    pub scope: u8,
 }
 
 impl Flow {
@@ -375,6 +380,7 @@ mod tests {
             label: 0,
             packet,
             socket_hash: 0,
+            scope: 0,
         };
         let h = |p, f| seed.hash4(p, a, b, f);
         // 0 and 2 take the addresses alone, 1 the ports too, either way.

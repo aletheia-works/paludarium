@@ -4273,12 +4273,23 @@ impl Addresses {
     pub(crate) fn lookup4_flow(&self, ip: Ipv4Addr, tos: u8, oif: u32) -> Result<Route4, Errno> {
         self.lookup4_in(ip, SCOPE_UNIVERSE, oif, tos)
     }
+    /// [`Self::lookup4_flow`] of no TOS, among the routes of `scope` or
+    /// narrower.
+    pub(crate) fn lookup4_scoped(
+        &self,
+        ip: Ipv4Addr,
+        scope: u8,
+        oif: u32,
+    ) -> Result<Route4, Errno> {
+        self.lookup4_in(ip, scope, oif, 0)
+    }
     /// The route a packet of `tos` and `flow` to `ip` from `src` (none for
     /// a source not chosen yet) leaves by, through `oif` where one is
     /// named, as `ip_route_output_key_hash_rcu` finds it:
-    /// [`Self::lookup4_flow`]'s, of a multipath one the hop
-    /// [`Self::path4`] takes, but where `oif` is named, which chooses the
-    /// hop itself (`fib_select_path`). The devices come in `order`, as
+    /// [`Self::lookup4_flow`]'s, among the routes of the flow's scope or
+    /// narrower, of a multipath one the hop [`Self::path4`] takes, but
+    /// where `oif` is named, which chooses the hop itself
+    /// (`fib_select_path`). The devices come in `order`, as
     /// [`Self::select4`] takes them.
     pub(crate) fn output4(
         &self,
@@ -4289,7 +4300,7 @@ impl Addresses {
         flow: crate::multipath::Flow,
         order: &[i32],
     ) -> Result<Route4, Errno> {
-        let route = self.lookup4_flow(ip, tos, oif)?;
+        let route = self.lookup4_in(ip, flow.scope, oif, tos)?;
         if oif != 0 || route.kind == Kind::Local {
             return Ok(route);
         }
@@ -4596,6 +4607,7 @@ impl Addresses {
             label: flow.label,
             packet: flow.packet,
             socket_hash: flow.socket_hash,
+            scope: SCOPE_UNIVERSE,
         };
         let hash = i64::from(self.multipath_seed.hash6(self.multipath6, src, ip, keys));
         let mut weight = 0u64;

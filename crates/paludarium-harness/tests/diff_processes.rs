@@ -832,6 +832,9 @@ mod linux {
         ip_autoflowlabel => ("ip-autoflowlabel", "ip-options", root),
         // Makes network namespaces, and its checks depend on CAP_SYS_ADMIN.
         ip_cmsg => ("ip-cmsg", "ip-options", root),
+        // Makes a network namespace, an address and a route in it (so as
+        // root).
+        ip_dontroute => ("ip-dontroute", "ip-options", root),
         // Makes a network namespace (so as root), and its last rows run as
         // nobody, without CAP_NET_RAW or CAP_NET_ADMIN.
         ip_mark => ("ip-mark", "ip-options", root),

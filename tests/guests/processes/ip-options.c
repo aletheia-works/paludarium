@@ -436,6 +436,127 @@ static int mark_rows(void) {
     printf("nobody's child ended %d nobody\n", ended);
     return 0;
 }
+/* One rtnetlink request of `type` with NLM_F_CREATE and NLM_F_EXCL, and the
+   error its acknowledgement gives. */
+static int rtnl_new(int nl, unsigned short type, const void *body, unsigned size) {
+    unsigned char out[128] = {0}, back[256];
+    unsigned total = 16 + size;
+    unsigned short kind_flags[2] = {type, 0x605};
+    memcpy(out, &total, 4);
+    memcpy(out + 4, kind_flags, 4);
+    memcpy(out + 16, body, size);
+    send(nl, out, total, 0);
+    int error = 1;
+    if (recv(nl, back, sizeof back, 0) >= 20) memcpy(&error, back + 16, 4);
+    return error;
+}
+/* An attribute of `kind` holding `size` bytes of `value`, at `at`. */
+static unsigned attr(unsigned char *at, unsigned short kind, const void *value, unsigned short size) {
+    unsigned short head[2] = {(unsigned short)(4 + size), kind};
+    memcpy(at, head, 4);
+    memcpy(at + 4, value, size);
+    return 4 + ((size + 3u) & ~3u);
+}
+#ifndef SO_DONTROUTE
+#define SO_DONTROUTE 5
+#endif
+/* SO_DONTROUTE (SOCK_LOCALROUTE) and MSG_DONTROUTE: an IPv4 lookup takes
+   only routes of link scope or narrower (ip_sock_rt_scope,
+   ip_sendmsg_scope). With 10.1.0.1/24 on lo and 10.9.0.0/16 by way of
+   10.1.0.2, a send past that gateway, a datagram socket's connect and a TCP
+   connect are ENETUNREACH, while 10.1.0.2 on the link still goes. IPv6
+   keeps the value, and an accepted connection takes its listener's. */
+static int dontroute_rows(void) {
+    printf("unshare=%ld\n", result(unshare(CLONE_NEWNET)));
+    struct ifreq ifr = {0};
+    strcpy(ifr.ifr_name, "lo");
+    int u = socket(AF_INET, SOCK_DGRAM, 0);
+    ioctl(u, SIOCGIFFLAGS, &ifr);
+    ifr.ifr_flags |= IFF_UP;
+    printf("lo up=%ld\n", result(ioctl(u, SIOCSIFFLAGS, &ifr)));
+    close(u);
+    int nl = socket(AF_NETLINK, SOCK_RAW, 0);
+    unsigned char body[64] = {0}, own[4] = {10, 1, 0, 1}, far_net[4] = {10, 9, 0, 0}, gateway[4] = {10, 1, 0, 2};
+    int lo = 1;
+    /* ifaddrmsg: AF_INET, /24, no flags, universe scope, lo. */
+    body[0] = AF_INET;
+    body[1] = 24;
+    memcpy(body + 4, &lo, 4);
+    unsigned size = 8;
+    size += attr(body + size, 2, own, 4);
+    size += attr(body + size, 1, own, 4);
+    int added = rtnl_new(nl, 20, body, size);
+    printf("address 10.1.0.1/24 on lo: error=%d\n", added);
+    /* rtmsg: AF_INET, /16, main table, boot, universe, unicast. */
+    unsigned char head[12] = {AF_INET, 16, 0, 0, 254, 3, 0, 1};
+    memset(body, 0, sizeof body);
+    memcpy(body, head, sizeof head);
+    size = sizeof head;
+    size += attr(body + size, 1, far_net, 4);
+    size += attr(body + size, 5, gateway, 4);
+    size += attr(body + size, 4, &lo, 4);
+    added = rtnl_new(nl, 24, body, size);
+    printf("10.9.0.0/16 by way of 10.1.0.2: error=%d\n", added);
+    close(nl);
+
+    struct sockaddr_in far = {.sin_family = AF_INET, .sin_port = htons(9)}, near = far;
+    inet_pton(AF_INET, "10.9.0.5", &far.sin_addr);
+    inet_pton(AF_INET, "10.1.0.2", &near.sin_addr);
+    struct sockaddr *past = (void *)&far, *on_link = (void *)&near;
+    socklen_t len = sizeof far;
+    int d = socket(AF_INET, SOCK_DGRAM, 0);
+    int initially = got(d, SOL_SOCKET, SO_DONTROUTE);
+    printf("datagram: dontroute %d at first\n", initially);
+    long out = result(sendto(d, "a", 1, 0, past, len));
+    printf("  past the gateway: sent %ld\n", out);
+    out = result(sendto(d, "b", 1, MSG_DONTROUTE, past, len));
+    printf("  past the gateway, MSG_DONTROUTE: sent %ld\n", out);
+    out = result(sendto(d, "c", 1, MSG_DONTROUTE, on_link, len));
+    printf("  on the link, MSG_DONTROUTE: sent %ld\n", out);
+    opt(d, SOL_SOCKET, SO_DONTROUTE, 1, 4, "set 1");
+    out = result(sendto(d, "d", 1, 0, past, len));
+    printf("  past the gateway: sent %ld\n", out);
+    out = result(sendto(d, "e", 1, 0, on_link, len));
+    printf("  on the link: sent %ld\n", out);
+    long joined = result(connect(d, past, len));
+    printf("  connect past the gateway: %ld\n", joined);
+    opt(d, SOL_SOCKET, SO_DONTROUTE, 0, 4, "set 0");
+    joined = result(connect(d, past, len));
+    printf("  connect past the gateway: %ld\n", joined);
+    close(d);
+
+    int t = socket(AF_INET, SOCK_STREAM, 0);
+    opt(t, SOL_SOCKET, SO_DONTROUTE, 7, 4, "stream: set 7");
+    joined = result(connect(t, past, len));
+    printf("  connect past the gateway: %ld\n", joined);
+    close(t);
+
+    int six = socket(AF_INET6, SOCK_DGRAM, 0);
+    opt(six, SOL_SOCKET, SO_DONTROUTE, 1, 4, "IPv6 datagram: set 1");
+    struct sockaddr_in6 self6 = {.sin6_family = AF_INET6, .sin6_port = htons(9), .sin6_addr = IN6ADDR_LOOPBACK_INIT};
+    struct sockaddr *own6 = (void *)&self6;
+    out = result(sendto(six, "f", 1, MSG_DONTROUTE, own6, sizeof self6));
+    printf("  to ::1, MSG_DONTROUTE: sent %ld\n", out);
+    close(six);
+
+    int listener = socket(AF_INET, SOCK_STREAM, 0);
+    struct sockaddr_in here = {.sin_family = AF_INET};
+    inet_pton(AF_INET, "127.0.0.1", &here.sin_addr);
+    struct sockaddr *at = (void *)&here;
+    socklen_t here_len = sizeof here;
+    bind(listener, at, here_len);
+    listen(listener, 1);
+    getsockname(listener, at, &here_len);
+    opt(listener, SOL_SOCKET, SO_DONTROUTE, 1, 4, "listener: set 1");
+    int client = socket(AF_INET, SOCK_STREAM, 0);
+    joined = result(connect(client, at, here_len));
+    int server = accept(listener, NULL, NULL);
+    int inherited = got(server, SOL_SOCKET, SO_DONTROUTE);
+    printf("  connect=%ld accepted: dontroute %d", joined, inherited);
+    int own_flag = got(client, SOL_SOCKET, SO_DONTROUTE);
+    printf(" client: dontroute %d\n", own_flag);
+    return 0;
+}
 static int cmsg_rows(void) {
     printf("unshare=%ld\n", result(unshare(CLONE_NEWNET)));
     struct ifreq ifr = {0};
@@ -1567,6 +1688,7 @@ int main(int argc, char **argv) {
     setvbuf(stdout, NULL, _IOLBF, 0);
     if (!strcmp(argv[1], "ip-ttl")) return ttl_rows();
     if (!strcmp(argv[1], "ip-mark")) return mark_rows();
+    if (!strcmp(argv[1], "ip-dontroute")) return dontroute_rows();
     if (!strcmp(argv[1], "ip-cmsg")) return cmsg_rows();
     if (!strcmp(argv[1], "ip-pktinfo")) return pktinfo_rows();
     if (!strcmp(argv[1], "ip-recverr")) return recverr_rows();

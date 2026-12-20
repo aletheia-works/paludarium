@@ -4711,6 +4711,7 @@ fn lookup(
         label: 0,
         packet: true,
         socket_hash: 0,
+        scope: 0,
     };
     // The device it comes in on alone, before the addresses: the groups it
     // has joined, its forwarding, and the reverse path filtering that counts.

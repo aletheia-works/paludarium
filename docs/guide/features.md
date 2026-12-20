@@ -9887,7 +9887,10 @@ IPv4 address or an IPv6 one (`[::1]`), each with a port or for every port
     `SO_SNDBUF`, `SO_RCVBUF`, `SO_RCVTIMEO`, `SO_SNDTIMEO`, `SO_LINGER`,
     `SO_PRIORITY`, `SO_MARK` (with `CAP_NET_RAW` or `CAP_NET_ADMIN`, else
     `EPERM`; a change lets the route a connection keeps go, and no policy
-    rule matches it here), `SO_BROADCAST`, `SO_OOBINLINE`, `TCP_NODELAY` (which reaches
+    rule matches it here), `SO_DONTROUTE` (an IPv4 lookup then takes only
+    routes of link scope or narrower, as one for a send with
+    `MSG_DONTROUTE` does; every set lets the route a connection keeps go;
+    IPv6 keeps the value), `SO_BROADCAST`, `SO_OOBINLINE`, `TCP_NODELAY` (which reaches
     the host), `TCP_CORK` (which does not), `TCP_KEEPIDLE`, `TCP_KEEPINTVL`,
     `TCP_KEEPCNT`, `TCP_QUICKACK`, `TCP_USER_TIMEOUT`, `TCP_NOTSENT_LOWAT`,
     `TCP_INFO` (read only), `UDP_CORK`, `UDP_SEGMENT`, `UDP_GRO`, `IP_TOS`, `IP_TTL`, `IP_MINTTL`, `IP_RECVTTL`, `IP_RECVTOS`,

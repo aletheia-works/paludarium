@@ -223,6 +223,7 @@ const POLLHUP: u32 = 0x10;
 const POLLRDHUP: u32 = 0x2000;
 const MSG_OOB: u64 = 0x1;
 const MSG_PEEK: u64 = 0x2;
+const MSG_DONTROUTE: u64 = 0x4;
 const MSG_TRUNC: u64 = 0x20;
 const MSG_EOR: u64 = 0x80;
 const MSG_CTRUNC: u32 = 0x8;
@@ -725,7 +726,7 @@ impl Network {
             && oif != 0
             && !ip.is_unspecified()
         {
-            return self.route4_through(to, ip, oif, now);
+            return self.route4_through(to, ip, (oif, keys.scope), now);
         }
         if let (Some(IpAddr::V4(src)), IpAddr::V4(ip)) = (from.map(plain), to.ip())
             && !src.is_unspecified()
@@ -845,7 +846,7 @@ impl Network {
                 .map(|(route, _)| route.metrics),
             IpAddr::V4(ip) if oif != 0 => self
                 .addresses_at(now)
-                .lookup4_flow(ip, 0, oif)
+                .lookup4_scoped(ip, keys.scope, oif)
                 .map(|route| route.metrics),
             IpAddr::V4(ip) => {
                 let order = self.devices().order();
@@ -1011,6 +1012,7 @@ impl Network {
             socket_hash: if error { flow.socket_hash } else { 0 },
             answer_hash: 0,
             label: 0,
+            scope: crate::interface::SCOPE_UNIVERSE,
         };
         let back = self.back4(&there, from, to, &answer, now);
         Self::answered(there, flow, (answer.oif, 0), back)
@@ -1210,7 +1212,7 @@ impl Network {
             i32::try_from(route.oif).ok()?
         } else {
             let at = SocketAddr::new(IpAddr::V4(from), 0);
-            match there.route4_through(at, from, flow.oif, now) {
+            match there.route4_through(at, from, (flow.oif, flow.scope), now) {
                 Ok(Dest::Veth(back, Cast::Unicast)) => back,
                 _ => return None,
             }
@@ -1553,8 +1555,8 @@ impl Network {
     /// device `oif`, as `ip_route_output_key_hash_rcu` routes it with one
     /// named: `ENODEV` for none of it, `ENETUNREACH` while it is down; to
     /// a local group (224.0.0.0/24) or the limited broadcast address out
-    /// through it at once; else by the tables' routes through it only,
-    /// and where none goes, out through it, on link. Through `lo` a
+    /// through it at once; else by the tables' routes through it only, of
+    /// `scope` or narrower, and where none goes, out through it, on link. Through `lo` a
     /// unicast one goes so too, and comes back in on it, whatever its
     /// address; a group and the limited broadcast address come back in
     /// too, and so does an address its broadcast route has (as
@@ -1564,7 +1566,7 @@ impl Network {
         &self,
         to: SocketAddr,
         ip: Ipv4Addr,
-        oif: u32,
+        (oif, scope): (u32, u8),
         now: Option<u64>,
     ) -> Result<Dest, Errno> {
         use crate::interface::Kind;
@@ -1590,7 +1592,7 @@ impl Network {
         {
             return Ok(Dest::Veth(index, cast));
         }
-        match self.addresses_at(now).lookup4_flow(ip, 0, oif) {
+        match self.addresses_at(now).lookup4_scoped(ip, scope, oif) {
             Ok(route) if route.kind == Kind::Local => {
                 if self.is_up() {
                     Ok(Dest::Here(to))
@@ -1817,6 +1819,7 @@ impl Network {
             socket_hash: keys.socket_hash,
             answer_hash: 0,
             label: keys.label,
+            scope: keys.scope,
         };
         let _ = self.reach(answer.index, to, from, &flow, now);
     }
@@ -2708,6 +2711,8 @@ struct Cork {
     sends: u32,
     /// The size of its segments, its first send's (`cork->gso_size`), or 0.
     segment: u16,
+    /// Its first send had `MSG_DONTROUTE`, whose route it goes by.
+    dont_route: bool,
 }
 
 impl Cork {
@@ -2736,6 +2741,7 @@ impl Cork {
             ip,
             sends: 1,
             segment,
+            dont_route: false,
         }
     }
 }
@@ -3232,6 +3238,9 @@ struct Flow {
     /// sends goes ([`arrival::Sent::label`]); a lookup of a flow alone takes
     /// none, as no socket here sets one (`flowi6_get_flowlabel`).
     label: u32,
+    /// The narrowest scope of the IPv4 routes it takes
+    /// ([`crate::multipath::Flow::scope`]).
+    scope: u8,
 }
 impl Flow {
     /// The keys of its hash besides its addresses: a packet's with its flow
@@ -3241,6 +3250,7 @@ impl Flow {
             packet: self.packet,
             socket_hash: self.socket_hash,
             label: if self.packet { self.label } else { 0 },
+            scope: self.scope,
             ..crate::multipath::Flow::socket(self.proto, self.sport, self.dport)
         }
     }
@@ -3483,6 +3493,11 @@ struct Options {
     /// `SO_MARK`, which an accepted connection takes from its listener
     /// (`inet_request_mark`). No policy rule matches it here.
     mark: i32,
+    /// `SO_DONTROUTE` (`SOCK_LOCALROUTE`): an IPv4 lookup of its own takes
+    /// only routes of link scope or narrower ([`Options::route_scope`]).
+    /// An accepted connection takes it from its listener (`sk_clone_lock`
+    /// copies `sk_flags`).
+    dont_route: bool,
     linger: Option<i32>,
     send_buffer: i32,
     receive_buffer: i32,
@@ -3593,6 +3608,17 @@ struct Options {
     auto_label: Option<bool>,
 }
 impl Options {
+    /// The narrowest scope of the IPv4 routes its lookups take
+    /// (`ip_sock_rt_scope`): link scope with `SO_DONTROUTE`, else any; and
+    /// link scope for a datagram sent with `MSG_DONTROUTE` too
+    /// (`ip_sendmsg_scope`). IPv6's lookups take any.
+    fn route_scope(&self, dont_route: bool) -> u8 {
+        if self.dont_route || dont_route {
+            crate::interface::SCOPE_LINK
+        } else {
+            crate::interface::SCOPE_UNIVERSE
+        }
+    }
     /// The device a datagram to the IPv6 address `to` goes out through, of
     /// no scope ID (`udpv6_sendmsg`, `ip6_datagram_flow_key_init`): the
     /// socket's, else the sticky `IPV6_PKTINFO`'s, else
@@ -3626,6 +3652,7 @@ impl Default for Options {
             out_of_band_inline: false,
             priority: 0,
             mark: 0,
+            dont_route: false,
             linger: None,
             send_buffer: 16384,
             receive_buffer: 131_072,
@@ -4766,12 +4793,7 @@ impl InetSocket {
         ids: (u32, u32),
     ) -> Result<usize, Errno> {
         if self.datagram {
-            return self.send_datagram(
-                (buf, false, None),
-                (None, fragment),
-                (ids, false, false),
-                &[],
-            );
+            return self.send_datagram((buf, false, None), (None, fragment), (ids, 0, false), &[]);
         }
         self.send(buf, None, (Push::default(), None), ids)
     }
@@ -4859,8 +4881,7 @@ impl InetSocket {
         ids: (u32, u32),
     ) -> Result<(usize, Option<u64>), Errno> {
         if self.datagram {
-            let n =
-                self.send_datagram((bytes, false, None), (to, None), (ids, false, false), &[])?;
+            let n = self.send_datagram((bytes, false, None), (to, None), (ids, 0, false), &[])?;
             return Ok((n, None));
         }
         self.settle();
@@ -5022,7 +5043,7 @@ impl InetSocket {
                     // SYN goes with, and which chooses an IPv6 hop
                     // (`tcp_v6_connect`).
                     s.txhash = u32::from_le_bytes(self.random()).max(1);
-                    let keys = Self::connecting(&s, plain_to);
+                    let keys = Self::connecting(&s, plain_to, &options);
                     let dest = self.routed(
                         plain_to,
                         self.network
@@ -5341,7 +5362,11 @@ impl InetSocket {
             IpAddr::V4(_) => options.device4(device),
         };
         let through = (oif, device != 0);
-        let keys = crate::multipath::Flow::socket(FLOW_UDP, bound.port(), to.port());
+        // `ip4_datagram_connect` looks up as `ip_sock_rt_scope` says.
+        let keys = crate::multipath::Flow {
+            scope: options.route_scope(false),
+            ..crate::multipath::Flow::socket(FLOW_UDP, bound.port(), to.port())
+        };
         let route = self.routed(
             to,
             self.network.route(to, source, through, keys, self.now()),
@@ -5676,7 +5701,7 @@ impl InetSocket {
         let sent = self.send_datagram_out(
             (&cork.bytes, false, None),
             (Some(cork.to), None),
-            (cork.ids, true),
+            (cork.ids, true, cork.dont_route),
             step,
         )?;
         self.network
@@ -5691,7 +5716,9 @@ impl InetSocket {
     /// `sock_alloc_send_pskb` checks them, a connected socket's pending
     /// error goes first, and a socket shut down for sending is `EPIPE`.
     ///
-    /// With `more` (`MSG_MORE`), or while `UDP_CORK` is set, the datagram
+    /// Of the send's `flags`, `MSG_DONTROUTE` sends an IPv4 one by a route
+    /// of link scope or narrower ([`Options::route_scope`]). With
+    /// `MSG_MORE`, or while `UDP_CORK` is set, the datagram
     /// waits for more, once checked and copied as its send would be; a send
     /// while one waits adds to it, and one without either sends it
     /// (`udp_sendmsg`'s `corkreq`).
@@ -5699,10 +5726,11 @@ impl InetSocket {
         &self,
         (bytes, past_packet, fault): (&[u8], bool, Option<usize>),
         (to, fragment): (Option<SocketAddr>, Option<&mut PageFragment>),
-        (ids, more, may_mark): ((u32, u32), bool, bool),
+        (ids, flags, may_mark): ((u32, u32), u64, bool),
         control: &[u8],
     ) -> Result<usize, Errno> {
-        let corking = more || self.options().udp_cork;
+        let corking = flags & MSG_MORE != 0 || self.options().udp_cork;
+        let dont_route = flags & MSG_DONTROUTE != 0;
         let waits = self.lock().cork.as_ref().map(|cork| cork.v4);
         if let Some(waits_v4) = waits {
             // An IPv6 socket's send to an IPv4 address adds to no IPv6
@@ -5728,14 +5756,14 @@ impl InetSocket {
         }
         if corking {
             let step = Step::Cork(control);
-            let sender = (ids, may_mark);
+            let sender = (ids, may_mark, dont_route);
             return self.send_datagram_out((bytes, false, fault), (to, fragment), sender, step);
         }
         let v6 = to
             .or_else(|| self.lock().peer)
             .map(|to| plain(to.ip()).is_ipv6());
         let step = Step::Send(control);
-        let sender = (ids, may_mark);
+        let sender = (ids, may_mark, dont_route);
         let sent =
             self.send_datagram_out((bytes, past_packet, fault), (to, fragment), sender, step)?;
         // `udp_send_skb`'s `OutDatagrams`, of the datagram's IP version.
@@ -5756,7 +5784,7 @@ impl InetSocket {
         &self,
         (bytes, past_packet, fault): (&[u8], bool, Option<usize>),
         (to, mut fragment): (Option<SocketAddr>, Option<&mut PageFragment>),
-        (ids, may_mark): ((u32, u32), bool),
+        (ids, may_mark, dont_route): ((u32, u32), bool, bool),
         step: Step<'_>,
     ) -> Result<usize, Errno> {
         let options = *self.options();
@@ -5863,6 +5891,7 @@ impl InetSocket {
             socket_hash: s.txhash,
             answer_hash: 0,
             label: 0,
+            scope: options.route_scope(dont_route),
         };
         // A connected socket's send takes the route it keeps, if that holds,
         // or keeps the one it looks up (`ip6_sk_dst_lookup_flow`): but one to
@@ -5936,7 +5965,8 @@ impl InetSocket {
             fits(v6, mtu)?;
             if corks {
                 let cork = (hold, mtu, segment);
-                s.cork = Some(Cork::new(to, bytes, (raw_control, ids), cork, v6));
+                let cork = Cork::new(to, bytes, (raw_control, ids), cork, v6);
+                s.cork = Some(Cork { dont_route, ..cork });
                 return Ok(bytes.len());
             }
             let mut sent = self.sent(
@@ -6119,7 +6149,7 @@ impl InetSocket {
                     (hold, mtu, segment),
                     dest.is_ipv6(),
                 );
-                s.cork = Some(cork);
+                s.cork = Some(Cork { dont_route, ..cork });
                 return Ok(bytes.len());
             }
             let mut sent = self.sent(
@@ -6187,13 +6217,14 @@ impl InetSocket {
             }
             let v6 = plain(to.ip()).is_ipv6();
             if corks {
-                s.cork = Some(Cork::new(
+                let cork = Cork::new(
                     to,
                     bytes,
                     (raw_control, ids),
                     (None, arrival::LO_MTU, segment),
                     v6,
-                ));
+                );
+                s.cork = Some(Cork { dont_route, ..cork });
                 return Ok(bytes.len());
             }
         }
@@ -7143,7 +7174,9 @@ impl InetSocket {
             ),
         );
         if let Some(client) = client {
-            let (hash, bound) = (client.lock().txhash, client.options().device);
+            let hash = client.lock().txhash;
+            let own = *client.options();
+            let bound = (own.device, own.route_scope(false));
             Self::watch_crossing((client, hash, bound), &child, link, (from, to, veth, dif));
         }
         if open {
@@ -7485,12 +7518,12 @@ impl InetSocket {
         let shake = arrival::Shake::answer(&names, now, now);
         sent.syn_kept(filter, way, window, shake, &self.host)
     }
-    /// Watches the connection `link` from `client` (with its flow hash and
-    /// the device it is bound to) at `from` to `child` at `to`, if it goes
-    /// out through the veth end `veth` and comes in on `dif` there
-    /// ([`crossing::watch`]).
+    /// Watches the connection `link` from `client` (with its flow hash, and
+    /// the device it is bound to and its routes' scope) at `from` to
+    /// `child` at `to`, if it goes out through the veth end `veth` and
+    /// comes in on `dif` there ([`crossing::watch`]).
     fn watch_crossing(
-        (client, hash, bound): (&InetSocket, u32, u32),
+        (client, hash, (bound, scope)): (&InetSocket, u32, (u32, u8)),
         child: &InetSocket,
         link: &OnceLock<Arc<Link>>,
         (from, to, veth, dif): (SocketAddr, SocketAddr, Option<i32>, u32),
@@ -7504,6 +7537,7 @@ impl InetSocket {
             joined.look_routes([lo, lo], true);
             return;
         };
+        let theirs = *child.options();
         crossing::watch(
             joined,
             [
@@ -7514,14 +7548,16 @@ impl InetSocket {
                     bound,
                     out,
                     hash,
+                    scope,
                 },
                 crossing::End {
                     network: Arc::downgrade(&child.network),
                     own: to,
                     peer: from,
-                    bound: child.options().device,
+                    bound: theirs.device,
                     out: dif.cast_signed(),
                     hash: 0,
+                    scope: theirs.route_scope(false),
                 },
             ],
         );
@@ -7687,9 +7723,10 @@ impl InetSocket {
     }
     /// What chooses the hop of a connection to `to` of the socket whose
     /// state is `s`: its ports and its flow hash.
-    fn connecting(s: &State, to: SocketAddr) -> crate::multipath::Flow {
+    fn connecting(s: &State, to: SocketAddr, options: &Options) -> crate::multipath::Flow {
         crate::multipath::Flow {
             socket_hash: s.txhash,
+            scope: options.route_scope(false),
             ..crate::multipath::Flow::socket(FLOW_TCP, s.route_sport, to.port())
         }
     }
@@ -7755,7 +7792,7 @@ impl InetSocket {
         // `ip_route_connect` looks an IPv4 route up again from the source
         // its first lookup gave, which may take another hop of a
         // multipath one.
-        let keys = Self::connecting(s, to);
+        let keys = Self::connecting(s, to, options);
         let index = match self.network.route(
             to,
             Some(from.ip()),
@@ -7783,6 +7820,7 @@ impl InetSocket {
             socket_hash: s.txhash,
             answer_hash: u32::from_le_bytes(self.random()).max(1),
             label: 0,
+            scope: options.route_scope(false),
         };
         let failing = match self
             .network
@@ -7984,7 +8022,7 @@ impl InetSocket {
                 ),
             );
             Self::watch_crossing(
-                (self, s.txhash, options.device),
+                (self, s.txhash, (options.device, options.route_scope(false))),
                 &child,
                 &link,
                 (from, to, veth, dif),
@@ -8043,7 +8081,7 @@ impl InetSocket {
         to: SocketAddr,
         options: &Options,
     ) -> Result<SocketAddr, Errno> {
-        let keys = Self::connecting(s, to);
+        let keys = Self::connecting(s, to, options);
         let source = self
             .network
             .source_through(to, options.device, keys, self.now());
@@ -8096,7 +8134,7 @@ impl InetSocket {
         let options = *self.options();
         let mut s = self.lock();
         s.txhash = u32::from_le_bytes(self.random()).max(1);
-        let keys = Self::connecting(&s, to);
+        let keys = Self::connecting(&s, to, &options);
         let device = (options.device, options.device != 0);
         let (now, IpAddr::V6(ip)) = (self.now(), to.ip()) else {
             return Tried::Unsent;
@@ -8124,6 +8162,7 @@ impl InetSocket {
             socket_hash: s.txhash,
             answer_hash: u32::from_le_bytes(self.random()).max(1),
             label: 0,
+            scope: options.route_scope(false),
         };
         // The same hop as the last one tried, which has not answered.
         let hop = (index, self.network.next_hop6(index, ip, &flow, now));
@@ -10324,7 +10363,7 @@ pub(crate) fn write_guest(
         socket.send_datagram(
             (&bytes[done..], false, fault),
             (None, fragment),
-            (ids, false, false),
+            (ids, 0, false),
             &[],
         )
     })
@@ -10375,7 +10414,7 @@ fn send_with(
                 return socket.send_datagram(
                     (part, past_packet, fault),
                     (to, fragment),
-                    (ids, flags & MSG_MORE != 0, may_mark),
+                    (ids, flags, may_mark),
                     control,
                 );
             }
@@ -11505,7 +11544,7 @@ fn set_option(c: &mut Context<'_>, socket: &InetSocket, a: [u64; 6]) -> Result<u
             let seconds = i32::from_le_bytes([raw[4], raw[5], raw[6], raw[7]]);
             socket.options().linger = (on != 0).then_some(seconds);
         }
-        (1, 2 | 6 | 7 | 8 | 9 | 10 | 12 | 15 | 36 | 62)
+        (1, 2 | 5 | 6 | 7 | 8 | 9 | 10 | 12 | 15 | 36 | 62)
         | (6, 1 | 3 | 4 | 5 | 6 | 12 | 18 | 25)
         | (17, 1 | 103 | 104)
         | (0, 1)
@@ -11556,6 +11595,12 @@ fn set_option(c: &mut Context<'_>, socket: &InetSocket, a: [u64; 6]) -> Result<u
                         options.mark = value;
                         socket.drop_route(&mut socket.lock());
                     }
+                }
+                // `SO_DONTROUTE`, which lets the route kept go whatever it
+                // was (`sk_setsockopt`'s `sk_dst_reset`).
+                (1, 5) => {
+                    options.dont_route = value != 0;
+                    socket.drop_route(&mut socket.lock());
                 }
                 // `SO_BINDTOIFINDEX`, of any index not negative.
                 (1, 62) => bind_to_device(c, socket, &mut options, value)?,
@@ -11811,6 +11856,7 @@ fn get_option(c: &mut Context<'_>, socket: &InetSocket, a: [u64; 6]) -> Result<u
                     }
                 }
                 (1, 4) => socket.take_reported_error().map_or(0, |e| e.0),
+                (1, 5) => i32::from(options.dont_route),
                 (1, 6) => i32::from(options.broadcast),
                 (1, 7) => options.send_buffer,
                 (1, 8) => options.receive_buffer,
@@ -12309,6 +12355,7 @@ mod tests {
                     socket_hash: 0,
                     answer_hash: 0,
                     label: 0,
+                    scope: 0,
                 };
                 let (route, _) = network
                     .route6(to, flow.src, (named, false), flow.keys(), None)
@@ -12357,6 +12404,7 @@ mod tests {
                     socket_hash: 0,
                     answer_hash: 0,
                     label: 0,
+                    scope: 0,
                 },
                 sent: arrival::Sent::new(from, to, 0, None, 0, 0, (0, 0)),
                 own_mac: [0; 6],

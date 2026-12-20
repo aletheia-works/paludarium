@@ -1847,10 +1847,14 @@ paludarium は、まだ若いプロジェクトです。次のことは、今は
   `ENOPROTOOPT` で断ります。Linux は受け付けます。AF_UNIX とインターネット以外の
   ソケットのフィルターと、[機能](./features)に挙げていない IP、IPv6、TCP、UDP のレベルの
   オプション（`IP_RETOPTS`、`UDP_CORK`、`UDP_SEGMENT`、`UDP_GRO` を除く UDP のものすべてなど）と、
-  `SO_RCVMARK` と、インターネットのソケットの `SO_DONTROUTE` です。この 2 つは、`SO_DONTROUTE` の接続が持つ経路への
-  効き目も含めて実装中です。インターネットのソケットの `SO_MARK` は保持しますが、パケットはそれを
+  `SO_RCVMARK` です。`SO_RCVMARK` は実装中です。インターネットのソケットの `SO_MARK` は保持しますが、パケットはそれを
   運びません。ソケットのフィルターが読むパケットのマーク（`SKF_AD_MARK`）は 0 です。Linux の
-  パケットは、送り手のマークを運びます（`skb->mark`）。
+  パケットは、送り手のマークを運びます（`skb->mark`）。`SO_DONTROUTE` のソケットは、IPv4 の
+  経路を、リンクより狭いスコープのものだけから引きます。次の 3 つは実装中です。
+  リスナーの応答は、どの経路でも使います。Linux は狭いスコープのものだけを使います
+  （`inet_csk_route_req`）。ゲストのネットワークの上で、接続したあとにこれを設定した接続は、
+  セグメントが通ってきた経路を使い続けます。Linux は、次のセグメントでリンクのスコープの中から
+  引き直します。最初の名前空間では、ゲストのネットワークの外の宛先は、ホストの経路で出ていきます。
   TCP Fast Open は再現していません。接続していないソケットの
   `MSG_FASTOPEN` 付きの `sendto` と `sendmsg` は、フラグのないときと同じく `EPIPE` です。
   Linux は接続します。
@@ -1858,7 +1862,9 @@ paludarium は、まだ若いプロジェクトです。次のことは、今は
   ことはしません。`IP_PKTINFO`、`IP_RETOPTS`、`IP_PROTOCOL`、`IPV6_PKTINFO`、`IPV6_FLOWINFO`、
   拡張ヘッダー、`IPV6_DONTFRAG`（長さだけ）、`SOL_SOCKET` の `SO_MARK` と
   `SO_PRIORITY` です。TCP のソケットの `sendmsg` も、
-  `SO_MARK` と `SO_PRIORITY` の 2 つを確かめます。ホストが運ぶ TCP の接続は、
+  `SO_MARK` と `SO_PRIORITY` の 2 つを確かめます。`SO_MARK` のメッセージは、オプションと同じく
+  `CAP_NET_RAW` か `CAP_NET_ADMIN` が要り、なければ、長さを確かめる前に `EPERM` です。
+  ホストが運ぶ TCP の接続は、
   `IPV6_UNICAST_HOPS` が -1 のとき、セグメントが今通る経路のホップ数の上限を読みます。
   Linux は持っている経路のものを読みます。
   セキュリティモジュールは再現していないので、`SO_PASSSEC` は

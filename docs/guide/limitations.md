@@ -2315,12 +2315,17 @@ still follow 7.0 and are moving to master
   other than AF_UNIX and internet ones, and the options of the IP, IPv6,
   TCP and UDP levels that the [features](./features) do not list, such as
   `IP_RETOPTS` and every UDP one but `UDP_CORK`, `UDP_SEGMENT` and
-  `UDP_GRO`, and `SO_RCVMARK`, and `SO_DONTROUTE` of an internet socket,
-  with what it does to the route a connection keeps; those two are being
-  implemented. An internet socket's `SO_MARK` is kept, but its packets do
-  not carry it: a socket filter reads 0 for a packet's mark
-  (`SKF_AD_MARK`), where Linux's packets carry their sender's
-  (`skb->mark`). TCP
+  `UDP_GRO`, and `SO_RCVMARK`, which is being implemented. An internet
+  socket's `SO_MARK` is kept, but its packets do not carry it: a socket
+  filter reads 0 for a packet's mark (`SKF_AD_MARK`), where Linux's
+  packets carry their sender's (`skb->mark`). `SO_DONTROUTE` keeps a
+  socket's IPv4 lookups to routes of link scope or narrower, and these
+  three of them are being implemented: a listener's answers, which take
+  any route, where Linux's take only such (`inet_csk_route_req`); a
+  connection on the guest's networks set to it once connected, which
+  keeps the routes its segments took, where Linux's next segment looks up
+  within link scope; and, in the first namespace, a destination off the
+  guest's networks, which goes out by the host's routes. TCP
   Fast Open is not modelled: `sendto` and `sendmsg` with `MSG_FASTOPEN` of a
   socket that is not connected are `EPIPE`, as without the flag, where Linux
   connects it. A
@@ -2329,7 +2334,8 @@ still follow 7.0 and are moving to master
   `IPV6_PKTINFO`, `IPV6_FLOWINFO`, the extension headers and
   `IPV6_DONTFRAG` (their lengths only), and `SOL_SOCKET`'s
   `SO_MARK` and `SO_PRIORITY`. A TCP socket's `sendmsg` checks those two
-  as well. A TCP connection the host carries reads, for an
+  as well. `SO_MARK`'s message, like the option, needs `CAP_NET_RAW` or
+  `CAP_NET_ADMIN`, else it is `EPERM`, before its length is checked. A TCP connection the host carries reads, for an
   `IPV6_UNICAST_HOPS` of -1, the hop limit of the route its segments take
   now, where Linux reads the route it kept. No security module is modelled, so `SO_PASSSEC`
   brings no `SCM_SECURITY` and `SO_PEERSEC` is `ENOPROTOOPT`, as on a Linux

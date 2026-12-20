@@ -8281,7 +8281,9 @@ master の動作を確かめており、本物のカーネルとは比べてい�
     `SO_RCVBUF`、`SO_RCVTIMEO`、`SO_SNDTIMEO`、`SO_LINGER`、`SO_PRIORITY`、
     `SO_MARK`（`CAP_NET_RAW` か `CAP_NET_ADMIN` が要り、なければ `EPERM` です。変えると、
     接続が持つ経路を手放します。ここでは、どのポリシールールにも当たりません）、
-    `SO_BROADCAST`、`SO_OOBINLINE`、`TCP_NODELAY`（ホストにも伝えます）、
+    `SO_DONTROUTE`（IPv4 の経路を引くとき、リンクより狭いスコープの経路だけを使います。
+    `MSG_DONTROUTE` を付けた送信も同じです。設定するたびに、接続が持つ経路を手放します。
+    IPv6 は値を保持するだけです）、`SO_BROADCAST`、`SO_OOBINLINE`、`TCP_NODELAY`（ホストにも伝えます）、
     `TCP_CORK`（ホストには伝えません）、`TCP_KEEPIDLE`、`TCP_KEEPINTVL`、
     `TCP_KEEPCNT`、`TCP_QUICKACK`、`TCP_USER_TIMEOUT`、`TCP_NOTSENT_LOWAT`、`TCP_INFO`（読み出しのみ）、
     `UDP_CORK`、`UDP_SEGMENT`、`UDP_GRO`、`IP_TOS`、`IP_TTL`、`IP_MINTTL`、`IP_RECVTTL`、

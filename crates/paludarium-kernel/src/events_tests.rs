@@ -2561,9 +2561,9 @@ fn a_connected_tcp_socket_reads_its_route_s_hop_limit() {
     assert_eq!(int_option(&mut f, listener, 41, 16), (0, 44));
 }
 /// A connected TCP socket that lets its route go, as a new `IP_TOS`,
-/// `IPV6_TCLASS` or `SO_MARK` makes it (`sk_dst_reset`), reads `all`'s `hop_limit`
-/// until its next segment looks the route up again; the same value again
-/// lets nothing go.
+/// `IPV6_TCLASS` or `SO_MARK` makes it (`sk_dst_reset`), reads `all`'s
+/// `hop_limit` until its next segment looks the route up again; the same
+/// value again lets nothing go, but `SO_DONTROUTE` lets it go each time.
 #[test]
 fn a_tcp_socket_reads_all_s_hop_limit_until_a_segment_looks_its_route_up() {
     let mut f = network_fixture(&[]);
@@ -2623,6 +2623,12 @@ fn a_tcp_socket_reads_all_s_hop_limit_until_a_segment_looks_its_route_up() {
     assert_eq!(int_option(&mut f, client, 41, 16), (0, 33));
     set(&mut f, 1, 36, 5);
     assert_eq!(int_option(&mut f, client, 41, 16), (0, 33));
+    set(&mut f, 1, 5, 1);
+    assert_eq!(int_option(&mut f, client, 41, 16), (0, 44));
+    send(&mut f);
+    assert_eq!(int_option(&mut f, client, 41, 16), (0, 33));
+    set(&mut f, 1, 5, 1);
+    assert_eq!(int_option(&mut f, client, 41, 16), (0, 44));
     // The accepted socket kept its own throughout.
     assert_eq!(int_option(&mut f, server, 41, 16), (0, 33));
 }
@@ -8163,6 +8169,68 @@ impl PathLost {
     fn read(&mut self) -> u64 {
         self.f.ret(45, [self.server, DATA + 0x800, 64, 0x40, 0, 0])
     }
+}
+
+/// `SO_DONTROUTE` of an IPv4 socket, read back, keeps its lookups to the
+/// routes of link scope or narrower (`ip_sock_rt_scope`): past a gateway,
+/// a send, a datagram socket's connect and a TCP connect are
+/// `ENETUNREACH`, while the gateway's own link still goes. A send with
+/// `MSG_DONTROUTE` is kept so alone (`ip_sendmsg_scope`).
+#[test]
+fn a_socket_that_does_not_route_takes_no_gateway() {
+    let mut p = PathLost::new();
+    let f = &mut p.f;
+    enter(f, p.ns_a);
+    // 10.9.0.0/16 via 10.0.0.2, out through va, in the main table.
+    let attribute = |kind: u16, value: &[u8]| {
+        let mut out = (4 + value.len() as u16).to_le_bytes().to_vec();
+        out.extend(kind.to_le_bytes());
+        out.extend(value);
+        out
+    };
+    let mut route = vec![2, 16, 0, 0, 254, 3, 0, 1, 0, 0, 0, 0];
+    route.extend(attribute(1, &[10, 9, 0, 0]));
+    route.extend(attribute(5, &[10, 0, 0, 2]));
+    route.extend(attribute(4, &1000u32.to_le_bytes()));
+    let netlink = f.ret(41, [16, 3, 0, 0, 0, 0]);
+    let len = netlink_request(f, DATA, 24, 0x605, 1, &route);
+    assert_eq!(f.ret(44, [netlink, DATA, len, 0, 0, 0]), len);
+    assert_eq!(netlink_replies(f, netlink)[0].4[..4], [0; 4]);
+    let name = |f: &mut Fixture, at: u64, ip: [u8; 4]| {
+        let mut name = [0u8; 16];
+        name[0] = 2;
+        name[2..4].copy_from_slice(&9u16.to_be_bytes());
+        name[4..8].copy_from_slice(&ip);
+        f.mem.write(GuestAddr(at), &name).unwrap();
+    };
+    // Clear of `int_option`'s room at `DATA + 0x200`.
+    let (far, near) = (DATA + 0x500, DATA + 0x540);
+    name(f, far, [10, 9, 0, 5]);
+    name(f, near, [10, 0, 0, 2]);
+    let unreachable = Errno(101).to_syscall_return();
+    let udp = f.ret(41, [2, 2, 0, 0, 0, 0]);
+    let send =
+        |f: &mut Fixture, to: u64, flags: u64| f.ret(44, [udp, DATA + 0x300, 1, flags, to, 16]);
+    let dont_route = |f: &mut Fixture, fd: u64, on: i32| {
+        f.mem
+            .write(GuestAddr(DATA + 0x280), &on.to_le_bytes())
+            .unwrap();
+        assert_eq!(f.ret(54, [fd, 1, 5, DATA + 0x280, 4, 0]), 0);
+    };
+    assert_eq!(int_option(f, udp, 1, 5), (0, 0));
+    assert_eq!(send(f, far, 0), 1);
+    assert_eq!(send(f, far, 4), unreachable);
+    assert_eq!(send(f, near, 4), 1);
+    dont_route(f, udp, 1);
+    assert_eq!(int_option(f, udp, 1, 5), (0, 1));
+    assert_eq!(send(f, far, 0), unreachable);
+    assert_eq!(send(f, near, 0), 1);
+    assert_eq!(f.ret(42, [udp, far, 16, 0, 0, 0]), unreachable);
+    dont_route(f, udp, 0);
+    assert_eq!(f.ret(42, [udp, far, 16, 0, 0, 0]), 0);
+    let tcp = f.ret(41, [2, 1, 0, 0, 0, 0]);
+    dont_route(f, tcp, 1);
+    assert_eq!(f.ret(42, [tcp, far, 16, 0, 0, 0]), unreachable);
 }
 
 /// A connection whose peer's address goes loses what it sends, as Linux's

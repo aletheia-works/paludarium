@@ -1624,6 +1624,8 @@ mod linux {
         // Signals a root process's thread as nobody.
         processes_thread_signals => ("thread-signals", "process", root),
         processes_time_calls => ("time-calls", "process"),
+        // Makes a time namespace and enters it.
+        processes_time_namespace_sharers => ("time-namespace-sharers", "process", root),
         // Makes a time namespace with offsets and waits to absolute times in it.
         processes_time_offset_waits => ("time-offset-waits", "process", root),
         // Makes time namespaces, and its writes depend on CAP_SYS_TIME.

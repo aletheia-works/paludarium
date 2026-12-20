@@ -44789,6 +44789,90 @@ static int tsc_off_exec_case(void) {
     return 0;
 }
 
+/* The time-namespace-sharers case: after unshare(CLONE_NEWTIME) a task that
+   shares its parent's memory (clone with CLONE_VM, vfork, a new thread)
+   stays in the parent's own time namespace, where a fork's child takes the
+   one for children; after a setns to that one, all of them are in it. Names
+   are compared, not printed, as their inode numbers differ. */
+static char tns_where[64];
+static void tns_name(const char *entry, char *into, size_t room) {
+    char link[80] = "/proc/thread-self/ns/";
+    strncat(link, entry, sizeof link - strlen(link) - 1);
+    ssize_t got = readlink(link, into, room - 1);
+    into[got > 0 ? got : 0] = 0;
+}
+static int tns_note(void *unused) {
+    (void)unused;
+    tns_name("time", tns_where, sizeof tns_where);
+    syscall(SYS_exit, 0);
+    return 0;
+}
+static void *tns_note_thread(void *unused) {
+    (void)unused;
+    tns_name("time", tns_where, sizeof tns_where);
+    return NULL;
+}
+/* Where `tns_where` is, against the caller's two namespaces. */
+static const char *tns_place(const char *own, const char *kids) {
+    int mine = !strcmp(tns_where, own), theirs = !strcmp(tns_where, kids);
+    return !tns_where[0] ? "nowhere" : mine && theirs ? "both" : mine ? "own" : theirs ? "children's" : "elsewhere";
+}
+static void tns_round(const char *stage) {
+    char own[64], kids[64];
+    tns_name("time", own, sizeof own);
+    tns_name("time_for_children", kids, sizeof kids);
+    printf("%s: own and children's %s\n", stage, strcmp(own, kids) ? "differ" : "match");
+    static char stack[65536] __attribute__((aligned(16)));
+    unsigned long kinds[] = { CLONE_VM | SIGCHLD, CLONE_VM | CLONE_VFORK | SIGCHLD };
+    const char *names[] = { "clone-vm", "clone-vm-vfork" };
+    for (unsigned k = 0; k < 2; k++) {
+        tns_where[0] = 0;
+        int made = clone(tns_note, stack + sizeof stack, kinds[k], NULL);
+        int why = made < 0 ? errno : 0;
+        if (made > 0) waitpid(made, NULL, __WALL);
+        printf("%s: %s=%d in %s\n", stage, names[k], why, tns_place(own, kids));
+    }
+    tns_where[0] = 0;
+    pthread_t helper;
+    int failed = pthread_create(&helper, NULL, tns_note_thread, NULL);
+    if (!failed) pthread_join(helper, NULL);
+    printf("%s: thread=%d in %s\n", stage, failed, tns_place(own, kids));
+    int line[2];
+    if (pipe(line)) return;
+    fflush(stdout);
+    pid_t copy = fork();
+    if (!copy) {
+        tns_name("time", tns_where, sizeof tns_where);
+        ssize_t put = write(line[1], tns_where, sizeof tns_where);
+        _exit(put == (ssize_t)sizeof tns_where ? 0 : 1);
+    }
+    close(line[1]);
+    tns_where[0] = 0;
+    if (read(line[0], tns_where, sizeof tns_where) != (ssize_t)sizeof tns_where) tns_where[0] = 0;
+    close(line[0]);
+    waitpid(copy, NULL, 0);
+    printf("%s: fork in %s\n", stage, tns_place(own, kids));
+    tns_where[0] = 0;
+    pid_t borrowed = vfork();
+    if (!borrowed) {
+        tns_name("time", tns_where, sizeof tns_where);
+        _exit(0);
+    }
+    int refused = borrowed < 0 ? errno : 0;
+    const char *place = tns_place(own, kids);
+    printf("%s: vfork=%d in %s\n", stage, refused, place);
+}
+static int time_namespace_sharers_case(void) {
+    tns_round("first");
+    printf("unshare=%ld\n", sc_err(unshare(0x80 /* CLONE_NEWTIME */)));
+    tns_round("unshared");
+    int handle = open("/proc/thread-self/ns/time_for_children", O_RDONLY | O_CLOEXEC);
+    printf("setns=%ld\n", sc_err(setns(handle, 0x80)));
+    close(handle);
+    tns_round("entered");
+    return 0;
+}
+
 /* A time namespace's own page of [vvar], as Linux master gives it
    (vdso_join_timens, vvar_fault): a fork that enters a new time namespace
    starts with none of [vvar] in, though its parent had pages of it; its
@@ -59096,6 +59180,7 @@ int main(int argc, char **argv) {
     if (!strcmp(mode, "thread-caps-status")) return thread_caps_status_case();
     if (!strcmp(mode, "zombie-ns-links")) return zombie_ns_links_case();
     if (!strcmp(mode, "time-offsets")) return time_offsets_case();
+    if (!strcmp(mode, "time-namespace-sharers")) return time_namespace_sharers_case();
     if (!strcmp(mode, "time-offset-waits")) return time_offset_waits_case();
     if (!strcmp(mode, "userns-nondumpable-read")) return userns_nondumpable_read_case(self);
     if (!strcmp(mode, "userns-nondumpable-target")) return userns_nondumpable_target();

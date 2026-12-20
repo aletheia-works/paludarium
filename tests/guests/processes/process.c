@@ -41856,8 +41856,8 @@ static void prem_options(const char *where) {
     printf("options: %s\n", found);
 }
 /* What nobody, with no other group, sees in the proc file system at `dir`:
-   the processes listed, and the stat of pid 1, root's, and the open of its
-   status. */
+   the processes listed, and of pid 1, root's: its stat, the open of its
+   status, and the open of its directory and a chdir into it. */
 static void prem_seen(const char *label, const char *dir) {
     fflush(stdout);
     pid_t p = fork();
@@ -41877,8 +41877,13 @@ static void prem_seen(const char *label, const char *dir) {
         int fd = open(path, O_RDONLY);
         int opened = fd < 0 ? errno : 0;
         if (fd >= 0) close(fd);
-        printf("%s: listed=%d stat=%d open=%d remount=%d\n", label, listed, statted, opened,
-               prem_result(mount("none", dir, NULL, MS_REMOUNT, "hidepid=0")));
+        snprintf(path, sizeof path, "%s/1", dir);
+        fd = open(path, O_RDONLY | O_DIRECTORY);
+        int entered = fd < 0 ? errno : 0;
+        if (fd >= 0) close(fd);
+        int changed = prem_result(chdir(path));
+        printf("%s: listed=%d stat=%d open=%d dir=%d chdir=%d remount=%d\n", label, listed, statted, opened,
+               entered, changed, prem_result(mount("none", dir, NULL, MS_REMOUNT, "hidepid=0")));
         fflush(stdout);
         _exit(0);
     }

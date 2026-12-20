@@ -3687,6 +3687,9 @@ fn access(c: &Context<'_>, dir: u64, ptr: u64, mode: u64, flags: u64) -> Result<
             return Err(Errno::EACCES);
         }
     }
+    // A process's own directory asks its permission whatever the mode, an
+    // existence check too.
+    task_directory_entered(c, &at)?;
     match crate::sysctl::entry(c, &at) {
         Some(crate::sysctl::Entry::User(_)) => crate::sysctl::user_access(&creds, mode)?,
         _ => crate::permissions::permission(&creds, &stat, mode as u32)?,
@@ -9106,6 +9109,7 @@ pub(crate) fn run(c: &mut Context<'_>, n: u64, a: [u64; 6]) -> Result<u64, Errno
                         if stat.mode & 0o170000 != 0o040000 {
                             return Err(Errno::ENOTDIR);
                         }
+                        task_directory_entered(c, &file)?;
                         shown
                     }
                     None => {
@@ -9141,6 +9145,7 @@ pub(crate) fn run(c: &mut Context<'_>, n: u64, a: [u64; 6]) -> Result<u64, Errno
                 }
             } else {
                 let d = c.files.descriptor(a[0])?;
+                task_directory_entered(c, &d.path)?;
                 out = Some(
                     d.file
                         .left_mount()
@@ -9163,6 +9168,7 @@ pub(crate) fn run(c: &mut Context<'_>, n: u64, a: [u64; 6]) -> Result<u64, Errno
             if stat.mode & 0o170000 != 0o040000 {
                 return Err(Errno::ENOTDIR);
             }
+            task_directory_entered(c, &p)?;
             if !crate::permissions::unchecked(&c.process.credentials) {
                 crate::permissions::permission(
                     &c.process.credentials,
@@ -12003,6 +12009,14 @@ fn resolve_scoped(
     }
     Ok(p)
 }
+/// [`tasks::entered`] for a process's own directory at `path`, if it is one.
+fn task_directory_entered(c: &Context<'_>, path: &[u8]) -> Result<(), Errno> {
+    if let Some(task_path) = task_path(c, path) {
+        let task = tasks::find(c, &task_path)?;
+        tasks::entered(c, &task, &task_path)?;
+    }
+    Ok(())
+}
 /// Where this process's `exe` or `cwd` link at `path` leads, or another
 /// task's.
 fn own_link_target(c: &Context<'_>, path: &[u8]) -> Option<Vec<u8>> {
@@ -12277,6 +12291,9 @@ fn open_path(
         ))
     } else if let Some(path) = task_path(c, p) {
         let task = tasks::find(c, &path)?;
+        if flags & O_PATH == 0 {
+            tasks::entered(c, &task, &path)?;
+        }
         let link = tasks::link(&task, path.entry).is_some();
         // What the file is, and whose: an open checks a regular file's mode
         // for its owner first, as Linux's `may_open` does before the file's

@@ -22047,6 +22047,73 @@ fn proc_options_hide_processes_on_a_mount_and_a_remount() {
     assert_eq!(options(&mut f, "/tmp/p"), "rw,hidepid=invisible,subset=pid");
     assert_eq!(seen(&mut f, "/tmp/p"), (false, enoent, enoent, false));
 }
+
+/// With `hidepid=noaccess`, a process the reader may not trace keeps its
+/// directory for `stat` and an `O_PATH` open, but an open of it, `access`
+/// and `chdir` or `fchdir` into it are `EPERM`, as are the threads' under
+/// it; the reader's own directory, and the file system's group, are not
+/// refused.
+#[test]
+fn hidepid_noaccess_refuses_a_hidden_process_directory() {
+    const O_PATH: u64 = 0o10000000;
+    const O_DIRECTORY: u64 = 0o200000;
+    let mut f = fixture();
+    let (proc, dir) = (put(&mut f, 0, b"proc"), put(&mut f, 0x10, b"/tmp/p"));
+    assert_eq!(f.ret(83, &[dir, 0o755]), 0);
+    // In a mount namespace of its own, whose mounts are private.
+    assert_eq!(f.ret(272, &[0x20000]), 0);
+    let root = put(&mut f, 0xe0, b"/");
+    assert_eq!(f.ret(165, &[0, root, 0, (1 << 14) | (1 << 18), 0]), 0);
+    let data = put(&mut f, 0x40, b"hidepid=noaccess");
+    assert_eq!(f.ret(165, &[proc, dir, proc, 0, data]), 0);
+    // A child that stays root, which another user may not trace.
+    let child = f.ret(57, &[0; 6]) as u32;
+    let _child = f.kernel.take_child().unwrap();
+    let own = f.ret(39, &[]);
+    let eperm = errno(Errno::EPERM);
+    // As nobody, with no other group but its own.
+    let as_nobody = |f: &mut Fixture, gid: u64| {
+        assert_eq!(f.ret(119, &[gid, gid, 0]), 0);
+        assert_eq!(f.ret(117, &[65534, 65534, 0]), 0);
+    };
+    let back = |f: &mut Fixture| {
+        assert_eq!(f.ret(117, &[u64::MAX, 0, u64::MAX]), 0);
+        assert_eq!(f.ret(119, &[u64::MAX, 0, u64::MAX]), 0);
+    };
+    let directory = |f: &mut Fixture, pid: u64| {
+        let path = put(f, 0x200, format!("/tmp/p/{pid}").as_bytes());
+        let stat = f.ret(4, &[path, DATA + 0x400]);
+        let opened = f.ret(2, &[path, O_DIRECTORY]);
+        if (opened as i64) >= 0 {
+            f.ret(3, &[opened]);
+        }
+        let held = f.ret(2, &[path, O_PATH | O_DIRECTORY]);
+        assert!((held as i64) >= 0);
+        let fchdir = f.ret(81, &[held]);
+        f.ret(3, &[held]);
+        let access = f.ret(21, &[path, 0]);
+        let chdir = f.ret(80, &[path]);
+        let thread = put(f, 0x300, format!("/tmp/p/{pid}/task/{pid}").as_bytes());
+        let thread = f.ret(4, &[thread, DATA + 0x400]);
+        let to_root = put(f, 0x380, b"/");
+        assert_eq!(f.ret(80, &[to_root]), 0);
+        let opened = if (opened as i64) >= 0 { 0 } else { opened };
+        (stat, opened, fchdir, access, chdir, thread)
+    };
+    as_nobody(&mut f, 65534);
+    assert_eq!(
+        directory(&mut f, u64::from(child)),
+        (0, eperm, eperm, eperm, eperm, eperm)
+    );
+    assert_eq!(directory(&mut f, own), (0, 0, 0, 0, 0, 0));
+    back(&mut f);
+    // The file system's group is not refused.
+    let data = put(&mut f, 0x40, b"gid=65534");
+    assert_eq!(f.ret(165, &[proc, dir, proc, 32, data]), 0);
+    as_nobody(&mut f, 65534);
+    assert_eq!(directory(&mut f, u64::from(child)), (0, 0, 0, 0, 0, 0));
+    back(&mut f);
+}
 /// A proc file system mounted read-only (`MS_RDONLY`, the option `ro`, or
 /// `fsmount`'s attribute) refuses every call that writes one of its files
 /// (`EROFS`), elsewhere and on `/proc` itself, until it is made writable

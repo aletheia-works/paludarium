@@ -2152,12 +2152,6 @@ still follow 7.0 and are moving to master
   (`FAN_MARK_MOUNT`); once that path no longer leads to the file's file
   system (renamed or replaced since), the event is the first mount's of
   that file system.
-- **`hidepid=noaccess` and a process's own directory**: with it, the names
-  in a process's directory are `EPERM` for a reader it hides from, as on
-  Linux, but that directory itself opens and lists for that reader, where
-  Linux refuses it (`EPERM`, `proc_pid_permission`). This is being
-  implemented. A unit test checks the rest; the differential tests compare
-  `hidepid` on a proc file system of the guest's own.
 - **A poll of `mountinfo` and `mounts`, where Linux 7.0 differs**: as in
   Linux master (0ae44a20835e), a propagation type that `mount` gives and a
   peer group that `MOVE_MOUNT_SET_GROUP` gives are changes it tells of. Some

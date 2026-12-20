@@ -3155,7 +3155,8 @@ master の動作を確かめており、本物のカーネルとは比べてい�
   `1`/`noaccess`、`2`/`invisible`、`4`/`ptraceable` で（ほかの値は `EINVAL`）、`gid=` は呼び出し元の
   ユーザー名前空間で対応づけたグループ、`subset=pid` です。`invisible` では、読み取りモードで
   トレースできない読み手には、ほかのプロセスのディレクトリは一覧に出ず、なく（`ENOENT`）、
-  `noaccess` ではその中の名前がその読み手には `EPERM` です。`gid` のグループの人には隠しません
+  `noaccess` ではその中の名前と、ディレクトリそのものを開くこと、`access`、そこへの `chdir` が
+  その読み手には `EPERM` です（`stat` と `O_PATH` での open はできます）。`gid` のグループの人には隠しません
   （`ptraceable` を除く）。`subset=pid` では `self`、`thread-self`、プロセスだけが残ります。remount
   には、そのファイルシステムの PID 名前空間を持つユーザー名前空間での `CAP_SYS_ADMIN`
   （`EPERM`）が要ります。そのファイルシステムのどのマウントの見え方も変わり、`subset` は変えられず

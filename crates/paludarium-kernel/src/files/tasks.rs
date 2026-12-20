@@ -47,7 +47,7 @@ pub(super) struct Task {
 /// through may hide it from the reader ([`hidden`]).
 pub(super) fn find(c: &Context<'_>, path: &TaskPath) -> Result<Task, Errno> {
     let task = found(c, path)?;
-    hidden(c, &task, path.entry)?;
+    hidden(c, &task, path)?;
     Ok(task)
 }
 /// [`find`] whatever the `/proc` it is reached through hides.
@@ -65,15 +65,31 @@ fn found(c: &Context<'_>, path: &TaskPath) -> Result<Task, Errno> {
 /// What the `/proc` the call came through hides of `task` from the reader
 /// (`hidepid`, `proc_pid_lookup` and `proc_pid_permission`): with
 /// `invisible` or `ptraceable`, its directory is not there (`ENOENT`), and
-/// with `noaccess` the names in it may not be reached (`EPERM`), unless the
-/// reader may trace it in read mode, or, but for `ptraceable`, is in the
-/// file system's group (`gid`).
-fn hidden(c: &Context<'_>, task: &Task, entry: TaskEntry) -> Result<(), Errno> {
+/// with `noaccess` the names in it, a thread's directory under `task`
+/// included, may not be reached (`EPERM`), unless the reader may trace it
+/// in read mode, or, but for `ptraceable`, is in the file system's group
+/// (`gid`). The directory itself is there for `stat` ([`entered`]).
+fn hidden(c: &Context<'_>, task: &Task, path: &TaskPath) -> Result<(), Errno> {
     use crate::proc_mounts::{HIDEPID_INVISIBLE, HIDEPID_NO_ACCESS};
     if !shown_to(c, task, HIDEPID_INVISIBLE) {
         return Err(Errno::ENOENT);
     }
-    if entry != TaskEntry::Directory && !shown_to(c, task, HIDEPID_NO_ACCESS) {
+    if (path.entry != TaskEntry::Directory || path.tid.is_some())
+        && !shown_to(c, task, HIDEPID_NO_ACCESS)
+    {
+        return Err(Errno::EPERM);
+    }
+    Ok(())
+}
+/// The permission check of a process's own directory at `path` that an
+/// open, `access` or `chdir` makes (`proc_pid_permission`, whatever it asks
+/// for): `EPERM` where `hidepid=noaccess` hides `task` from the reader
+/// ([`hidden`]), as a `stat` of it does not.
+pub(super) fn entered(c: &Context<'_>, task: &Task, path: &TaskPath) -> Result<(), Errno> {
+    if path.entry == TaskEntry::Directory
+        && path.tid.is_none()
+        && !shown_to(c, task, crate::proc_mounts::HIDEPID_NO_ACCESS)
+    {
         return Err(Errno::EPERM);
     }
     Ok(())

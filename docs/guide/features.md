@@ -3758,7 +3758,9 @@ kernel.
   group as the caller's user namespace maps it, and `subset=pid`. With
   `invisible`, another process's directory is not listed and is not there
   (`ENOENT`) for a reader that may not trace it in read mode, and with
-  `noaccess` the names in it are `EPERM` for that reader; members of the
+  `noaccess` the names in it, and an open of the directory itself, `access`
+  and `chdir` into it, are `EPERM` for that reader, which may still `stat`
+  it and open it with `O_PATH`; members of the
   `gid` group are not hidden from, but with `ptraceable`. `subset=pid`
   leaves `self`, `thread-self` and the processes alone. A remount needs
   `CAP_SYS_ADMIN` over the user namespace that owns the file system's PID

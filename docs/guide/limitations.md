@@ -189,11 +189,11 @@ still follow 7.0 and are moving to master
   that is an unsigned `int` (`fs.nr_open`, `fs.pipe-max-size`,
   `fib_multipath_hash_seed`, `fib_multipath_hash_policy`,
   `fib_multipath_hash_fields`, `fib_multipath_use_neigh`,
-  `tcp_shrink_window`, `auto_flowlabels` and `ip_default_ttl`) returns
-  the bytes it read and moves the file past them (b96b5c6708ea), where
-  7.0 returns the whole write's length and leaves the file where it was;
-  and `icmp_ratelimit` and IPv6's `icmp/ratelimit` read back a negative
-  value as written
+  `tcp_shrink_window`, `tcp_notsent_lowat`, `auto_flowlabels` and
+  `ip_default_ttl`) returns the bytes it read and moves the file past them
+  (b96b5c6708ea), where 7.0 returns the whole write's length and leaves the
+  file where it was; and `icmp_ratelimit` and IPv6's `icmp/ratelimit` read
+  back a negative value as written
   (e955f14fa846) and refuse one past `INT_MAX` (`EINVAL`, afdf35cfae0d), where 7.0 shows the first as
   a large number and cuts the second to 32 bits. Unit tests check these; the differential tests do not compare
   them.
@@ -647,6 +647,11 @@ still follow 7.0 and are moving to master
     differs from master. One the guest does
     not set holds 256 KiB, where Linux grows it as it tunes the connection
     (to megabytes).
+  - `TCP_NOTSENT_LOWAT` and `net.ipv4.tcp_notsent_lowat` act only on the
+    loopback: a connection the host carries is writable, and takes a
+    write, as its send buffer allows. On the loopback, the `SIGIO` an
+    `O_ASYNC` socket gets for room as its data goes does not wait for the
+    mark, where Linux's `sk_stream_write_space` does.
   - `tcp_info` (`TCP_INFO`, `INET_DIAG_INFO`) has what the loopback
     carries as Linux counts it: the state, options, window scales,
     listener's queue, bytes sent, acknowledged, received and not yet sent,
@@ -2578,7 +2583,7 @@ still follow 7.0 and are moving to master
   `route_localnet` to be as built, which have no files. `/proc/sys/net` has only `ip_forward`,
   `fib_multipath_hash_seed`, `fib_multipath_hash_policy`,
   `fib_multipath_hash_fields`, `fib_multipath_use_neigh`,
-  `tcp_shrink_window`, `auto_flowlabels`, `ip_default_ttl`, ICMP's limits (whose
+  `tcp_shrink_window`, `tcp_notsent_lowat`, `auto_flowlabels`, `ip_default_ttl`, ICMP's limits (whose
   `icmp_msgs_per_sec` and `icmp_msgs_burst` start at Linux master's 10000,
   where 7.0's start at 1000 and 50; unit tests check them, as the
   differential tests run on 7.0) and the `forwarding`,

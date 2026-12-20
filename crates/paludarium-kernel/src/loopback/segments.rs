@@ -1324,6 +1324,30 @@ impl Flows {
         };
         (s.mss, tail)
     }
+    /// The bytes `side` has written and not sent (`write_seq - snd_nxt`).
+    pub(crate) fn unsent(&self, side: usize) -> u64 {
+        let s = &self.sides[side];
+        s.written - u64::from(s.fin) - (s.next - u64::from(s.fin_sent))
+    }
+    /// How many of `len` bytes a write of `side` takes before what it has
+    /// not sent reaches `lowat` (`TCP_NOTSENT_LOWAT`): the last buffer, if
+    /// it is open to more, fills first; each new one needs fewer than
+    /// `lowat` bytes not sent (`sk_stream_memory_free`), not counting the
+    /// whole buffers the peer's window lets go at once (`tcp_push_one`).
+    pub(crate) fn below_lowat(&self, side: usize, len: u64, lowat: u64) -> u64 {
+        let (goal, tail) = self.send_room(side);
+        let goal = u64::from(goal).max(1);
+        let window = self.sides[side].window();
+        let mut unsent = self.unsent(side);
+        let mut taken = if tail > 0 { len.min(goal - tail) } else { 0 };
+        unsent += taken;
+        while taken < len && unsent.saturating_sub(window) < lowat {
+            let piece = (len - taken).min(goal);
+            taken += piece;
+            unsent += piece;
+        }
+        taken
+    }
     /// `side` sent `len` bytes; a write that fills its buffer is all pushed
     /// (`tcp_sendmsg_locked`, before `sk_stream_wait_memory`).
     pub(crate) fn write(&mut self, side: usize, len: u64, full: bool, now: u64) {

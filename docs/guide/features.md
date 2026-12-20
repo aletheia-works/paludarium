@@ -6854,7 +6854,7 @@ kernel.
   `hop_limit`, `ipv4/fib_multipath_hash_seed`,
   `ipv4/fib_multipath_use_neigh`, `fib_multipath_hash_policy` and
   `fib_multipath_hash_fields` of `ipv4` and of `ipv6`,
-  `ipv4/ip_default_ttl`, `ipv4/tcp_shrink_window` and
+  `ipv4/ip_default_ttl`, `ipv4/tcp_notsent_lowat`, `ipv4/tcp_shrink_window` and
   `ipv6/auto_flowlabels`, and ICMP's limits:
   `ipv4/icmp_msgs_burst`, `icmp_msgs_per_sec`, `icmp_ratelimit` and
   `icmp_ratemask`, and `ipv6/icmp/ratelimit` and `ratemask`. They and their
@@ -9790,11 +9790,20 @@ IPv4 address or an IPv6 one (`[::1]`), each with a port or for every port
   - **Readiness**: `poll`, `select` and `epoll` see what Linux's `tcp_poll`
     reports: hung up and writable before connecting, nothing while
     connecting, `POLLIN` with data or at the end of input (with
-    `POLLRDHUP`), `POLLOUT` once the send buffer's room is at least half of what waits in it, `POLLHUP` once
+    `POLLRDHUP`), `POLLOUT` once the send buffer's room is at least half of what waits in it
+    and, on the loopback, twice what is written and not sent is below the
+    low-water mark (`tcp_stream_memory_free`), `POLLHUP` once
     both directions are shut, and `POLLERR` while an error waits. The
     peer's end wakes every waiter, as `tcp_fin`'s `sk_state_change` does, so
     an edge-triggered `epoll` that waits for output alone reports the
     still-writable connection again.
+  - **`TCP_NOTSENT_LOWAT`**: the low-water mark of a socket, any value
+    (read back as set, 0 at first), or while it is 0 its network
+    namespace's `net.ipv4.tcp_notsent_lowat` (`UINT_MAX` in a new one,
+    `proc_douintvec`). On the loopback a write fills its last buffer, then
+    takes a new one only while what is not sent, past what the peer's
+    window lets go, is below the mark (`sk_stream_memory_free`); setting it
+    wakes a writer it lets go.
   - **`shutdown`**, `getsockname` (the host's address and port once
     connected), `getpeername`, `bind`, `FIONREAD`/`SIOCINQ` and
     `SIOCOUTQ`.
@@ -9803,8 +9812,8 @@ IPv4 address or an IPv6 one (`[::1]`), each with a port or for every port
     `SO_SNDBUF`, `SO_RCVBUF`, `SO_RCVTIMEO`, `SO_SNDTIMEO`, `SO_LINGER`,
     `SO_PRIORITY`, `SO_BROADCAST`, `SO_OOBINLINE`, `TCP_NODELAY` (which reaches
     the host), `TCP_CORK` (which does not), `TCP_KEEPIDLE`, `TCP_KEEPINTVL`,
-    `TCP_KEEPCNT`, `TCP_QUICKACK`, `TCP_USER_TIMEOUT`, `TCP_INFO` (read
-    only), `UDP_CORK`, `IP_TOS`, `IP_TTL`, `IP_MINTTL`, `IP_RECVTTL`, `IP_RECVTOS`,
+    `TCP_KEEPCNT`, `TCP_QUICKACK`, `TCP_USER_TIMEOUT`, `TCP_NOTSENT_LOWAT`,
+    `TCP_INFO` (read only), `UDP_CORK`, `IP_TOS`, `IP_TTL`, `IP_MINTTL`, `IP_RECVTTL`, `IP_RECVTOS`,
     `IP_PKTINFO`, `IP_RECVORIGDSTADDR`, `IP_RECVOPTS` (whose options no
     packet here carries, so it adds no message), `IP_RECVERR`,
     `IP_RECVERR_RFC4884`,

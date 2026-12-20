@@ -3492,6 +3492,8 @@ struct Options {
     keep_count: i32,
     quick_ack: bool,
     user_timeout: i32,
+    /// `TCP_NOTSENT_LOWAT`: 0 for the namespace's `tcp_notsent_lowat`.
+    notsent_lowat: u32,
     type_of_service: i32,
     /// `IPV6_TCLASS`: the traffic class of what an IPv6 socket sends.
     traffic_class: u8,
@@ -3625,6 +3627,7 @@ impl Default for Options {
             keep_count: 9,
             quick_ack: true,
             user_timeout: 0,
+            notsent_lowat: 0,
             type_of_service: 0,
             traffic_class: 0,
             v6_only: false,
@@ -3968,6 +3971,33 @@ impl InetSocket {
         }
     }
     /// This socket's loopback connection and side, once it has opened.
+    /// The socket's `TCP_NOTSENT_LOWAT`, or while that is 0 its network
+    /// namespace's `tcp_notsent_lowat` (`tcp_notsent_lowat`).
+    fn notsent_lowat(&self, options: &Options) -> u64 {
+        u64::from(match options.notsent_lowat {
+            0 => self.network.addresses().notsent_lowat,
+            own => own,
+        })
+    }
+    /// Whether what a loopback connection has written and not sent,
+    /// doubled for a wakeup or a poll (`wake` 1), is below the low-water
+    /// mark (`tcp_stream_memory_free`). The host's connections have no
+    /// such mark here.
+    fn memory_free(&self, s: &State, options: &Options, wake: u32) -> bool {
+        Self::joined(s)
+            .is_none_or(|(link, side)| link.unsent(side) << wake < self.notsent_lowat(options))
+    }
+    /// How many of `len` bytes a write to a loopback connection takes
+    /// below the low-water mark ([`Link::below_lowat`]).
+    fn lowat_takes(&self, s: &State, options: &Options, len: usize) -> usize {
+        match Self::joined(s) {
+            Some((link, side)) => {
+                let lowat = self.notsent_lowat(options);
+                link.below_lowat(side, len as u64, lowat) as usize
+            }
+            None => len,
+        }
+    }
     fn joined(s: &State) -> Option<(Arc<Link>, usize)> {
         let (slot, side) = s.link.as_ref()?;
         Some((Arc::clone(slot.get()?), *side))
@@ -4794,7 +4824,14 @@ impl InetSocket {
             };
             link.sending(side, push);
         }
-        let written = stream.write_ended(bytes);
+        let whole = bytes.is_empty();
+        // Pieces past the low-water mark wait (`sk_stream_memory_free`).
+        let bytes = &bytes[..self.lowat_takes(&s, &options, bytes.len())];
+        let written = if bytes.is_empty() && !whole {
+            Err(Errno::EAGAIN)
+        } else {
+            stream.write_ended(bytes)
+        };
         let end = written.as_ref().ok().map(|&(_, end)| end);
         let written = written.map(|(n, _)| n);
         if let Ok(n) = written
@@ -8236,13 +8273,17 @@ impl FileHandle for InetSocket {
             Phase::Connecting => 0,
             Phase::Failed(_) => IN | OUT | POLLHUP | POLLRDHUP,
             Phase::Open => {
-                if was_open && !ready.writable {
+                // What is written and not sent must be less than half the
+                // low-water mark too (`tcp_stream_memory_free`, woken).
+                let writable =
+                    ready.writable && (ready.write_closed || self.memory_free(&s, &options, 1));
+                if was_open && !writable {
                     self.signals.full();
                 }
                 let read_end = ready.read_closed || s.read_shut;
                 (u32::from(urgent) * crate::events::PRI)
                     | (u32::from(readable || s.read_shut) * IN)
-                    | (u32::from(ready.writable) * OUT)
+                    | (u32::from(writable) * OUT)
                     | (u32::from(read_end) * POLLRDHUP)
                     | (u32::from(read_end && ready.write_closed) * POLLHUP)
             }
@@ -10752,7 +10793,8 @@ fn set_multicast4(
 }
 /// `setsockopt` of an inet socket: the `SOL_SOCKET` options a client sets,
 /// `IPPROTO_TCP`'s `TCP_NODELAY`, keepalive timing (1 to 32767 seconds, at
-/// most 127 probes), `TCP_CORK`, `TCP_QUICKACK` and `TCP_USER_TIMEOUT`,
+/// most 127 probes), `TCP_CORK`, `TCP_QUICKACK`, `TCP_USER_TIMEOUT` and
+/// `TCP_NOTSENT_LOWAT` ([`InetSocket::below_lowat`]),
 /// `IP_TOS` and `IPV6_V6ONLY`, and the filter options (`SO_ATTACH_FILTER`,
 /// `SO_DETACH_FILTER`, `SO_LOCK_FILTER` and `SO_ATTACH_BPF`, as
 /// [`crate::sockets::set_filter`] takes them), and the device the socket
@@ -11232,7 +11274,7 @@ fn set_option(c: &mut Context<'_>, socket: &InetSocket, a: [u64; 6]) -> Result<u
             socket.options().linger = (on != 0).then_some(seconds);
         }
         (1, 2 | 6 | 7 | 8 | 9 | 10 | 12 | 15 | 62)
-        | (6, 1 | 3 | 4 | 5 | 6 | 12 | 18)
+        | (6, 1 | 3 | 4 | 5 | 6 | 12 | 18 | 25)
         | (17, 1)
         | (0, 1)
         | (41, 26) => {
@@ -11318,6 +11360,20 @@ fn set_option(c: &mut Context<'_>, socket: &InetSocket, a: [u64; 6]) -> Result<u
                 (6, 18) => {
                     options.user_timeout = value;
                     socket.joins(&options, &socket.lock());
+                }
+                // Any value, kept as unsigned; a writer it lets go is woken
+                // (`sk_write_space`).
+                (6, 25) => {
+                    options.notsent_lowat = value.cast_unsigned();
+                    let s = socket.lock();
+                    let writable = s.stream.as_ref().is_some_and(|stream| {
+                        stream.readiness().writable && socket.memory_free(&s, &options, 1)
+                    });
+                    drop(s);
+                    if writable {
+                        socket.signals.space();
+                    }
+                    socket.hub.changed();
                 }
                 // A new type of service sets the priority too
                 // (`__ip_sock_set_tos`, `rt_tos2priority`); TCP keeps its own
@@ -11535,6 +11591,7 @@ fn get_option(c: &mut Context<'_>, socket: &InetSocket, a: [u64; 6]) -> Result<u
                 (6, 6) => options.keep_count,
                 (6, 12) => i32::from(options.quick_ack),
                 (6, 18) => options.user_timeout,
+                (6, 25) => options.notsent_lowat.cast_signed(),
                 (0, 1) => options.type_of_service,
                 // `IP_TTL`: the namespace's `ip_default_ttl` while none.
                 (0, 2) if options.unicast_ttl < 0 => {

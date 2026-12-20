@@ -248,7 +248,8 @@ impl Directory {
 /// ([`crate::netconf`]): `ipv4/fib_multipath_hash_seed`, and each family's
 /// `fib_multipath_hash_policy` and `fib_multipath_hash_fields`
 /// ([`crate::multipath`]), `ipv4/fib_multipath_use_neigh`, `ipv4/ip_forward` (`all`'s forwarding),
-/// `ipv4/ip_default_ttl`, `ipv4/tcp_shrink_window`, `ipv6/auto_flowlabels`, ICMP's limits
+/// `ipv4/ip_default_ttl`, `ipv4/tcp_notsent_lowat`, `ipv4/tcp_shrink_window`,
+/// `ipv6/auto_flowlabels`, ICMP's limits
 /// ([`crate::inet::icmp_limit`]: `ipv4/icmp_msgs_burst`,
 /// `icmp_msgs_per_sec`, `icmp_ratelimit` and `icmp_ratemask`, and
 /// `ipv6/icmp/ratelimit` and `ratemask`),
@@ -272,6 +273,8 @@ pub(crate) enum Net {
     AutoFlowlabels,
     /// IPv4's `ip_default_ttl`.
     DefaultTtl,
+    /// `tcp_notsent_lowat`.
+    NotsentLowat,
     /// `icmp_ratelimit`, IPv6's `icmp/ratelimit` where `true`.
     IcmpRatelimit(bool),
     /// IPv4's `icmp_ratemask`.
@@ -1359,6 +1362,7 @@ fn net_entry(rest: &[u8], network: &crate::inet::Network) -> Option<Entry> {
         b"/ipv6/fib_multipath_hash_fields" => return Some(Entry::Net(Net::HashFields(true))),
         b"/ipv6/fib_multipath_hash_policy" => return Some(Entry::Net(Net::HashPolicy(true))),
         b"/ipv4/ip_default_ttl" => return Some(Entry::Net(Net::DefaultTtl)),
+        b"/ipv4/tcp_notsent_lowat" => return Some(Entry::Net(Net::NotsentLowat)),
         b"/ipv4/icmp_msgs_burst" => return Some(Entry::Net(Net::IcmpBurst)),
         b"/ipv4/icmp_msgs_per_sec" => return Some(Entry::Net(Net::IcmpPerSecond)),
         b"/ipv4/icmp_ratelimit" => return Some(Entry::Net(Net::IcmpRatelimit(false))),
@@ -1545,6 +1549,7 @@ fn entries_of(directory: Directory, network: Option<&crate::inet::Network>) -> V
             (b"icmp_ratemask", DT_REG),
             (b"ip_default_ttl", DT_REG),
             (b"ip_forward", DT_REG),
+            (b"tcp_notsent_lowat", DT_REG),
             (b"tcp_shrink_window", DT_REG),
         ],
         Directory::Ipv6 => vec![
@@ -1690,6 +1695,7 @@ fn child(
             b"fib_multipath_hash_seed" => Some(Entry::Net(Net::HashSeed)),
             b"fib_multipath_use_neigh" => Some(Entry::Net(Net::UseNeigh)),
             b"ip_default_ttl" => Some(Entry::Net(Net::DefaultTtl)),
+            b"tcp_notsent_lowat" => Some(Entry::Net(Net::NotsentLowat)),
             b"icmp_msgs_burst" => Some(Entry::Net(Net::IcmpBurst)),
             b"icmp_msgs_per_sec" => Some(Entry::Net(Net::IcmpPerSecond)),
             b"icmp_ratelimit" => Some(Entry::Net(Net::IcmpRatelimit(false))),
@@ -2210,6 +2216,7 @@ fn net_line(network: &crate::inet::Network, file: Net) -> Vec<u8> {
         Net::ShrinkWindow => u32::from(addresses.shrink_window.load(Ordering::SeqCst)),
         Net::AutoFlowlabels => u32::from(addresses.auto_flowlabels6),
         Net::DefaultTtl => u32::from(addresses.default_ttl4),
+        Net::NotsentLowat => addresses.notsent_lowat,
         _ => {
             drop(addresses);
             return line(net_value(network, file));
@@ -2272,6 +2279,7 @@ fn net_value(network: &crate::inet::Network, file: Net) -> i32 {
         | Net::ShrinkWindow
         | Net::AutoFlowlabels
         | Net::DefaultTtl
+        | Net::NotsentLowat
         | Net::IcmpRatelimit(_)
         | Net::IcmpRatemask
         | Net::IcmpRatemask6
@@ -2294,7 +2302,8 @@ fn net_value(network: &crate::inet::Network, file: Net) -> i32 {
         | Net::UseNeigh
         | Net::ShrinkWindow
         | Net::AutoFlowlabels
-        | Net::DefaultTtl => 0,
+        | Net::DefaultTtl
+        | Net::NotsentLowat => 0,
         Net::IcmpRatelimit(_)
         | Net::IcmpRatemask
         | Net::IcmpRatemask6
@@ -2610,7 +2619,7 @@ impl NetFile {
     ///   `proc_dou8vec_minmax`), and
     ///   IPv6's `auto_flowlabels` (0 to 3, `proc_dou8vec_minmax`), and
     ///   IPv4's `ip_default_ttl` (1 to 255, `proc_dou8vec_minmax`), `EINVAL`
-    ///   out of range.
+    ///   out of range, and `tcp_notsent_lowat` (`proc_douintvec`, any).
     /// - `rp_filter` (`devinet_conf_proc`) takes one so, and marks the
     ///   device as set whatever comes of it.
     /// - IPv6's (`addrconf_sysctl_disable`, `addrconf_sysctl_forward`) take
@@ -2697,6 +2706,15 @@ impl NetFile {
                     .filter(|value| *value <= 3)
                     .ok_or(Errno::EINVAL)?;
                 self.network.addresses().auto_flowlabels6 = value;
+                advance(position, taken)
+            }
+            // `proc_douintvec`: any unsigned `int`, as the seed.
+            Net::NotsentLowat => {
+                if *position != 0 {
+                    return advance(position, buf.len());
+                }
+                let (value, taken) = parse_unsigned(buf)?;
+                self.network.addresses().notsent_lowat = value;
                 advance(position, taken)
             }
             // `proc_dou8vec_minmax`, 1 to 255.
@@ -3955,6 +3973,7 @@ mod tests {
             Net::ShrinkWindow,
             Net::AutoFlowlabels,
             Net::DefaultTtl,
+            Net::NotsentLowat,
         ] {
             let net = NetFile {
                 file,

@@ -8598,3 +8598,83 @@ fn an_epoll_watching_for_output_lists_tcp_connections_at_their_peers_ends() {
     // The end is one edge.
     assert_eq!(f.poll(e, 0), 0);
 }
+
+/// `TCP_NOTSENT_LOWAT` (`tcp_stream_memory_free`): a loopback socket reads
+/// as writable only while twice what it has written and not sent is less
+/// than the mark, its own or, while that is 0, its network namespace's
+/// `tcp_notsent_lowat` (`UINT_MAX` there to begin with). Any value is kept,
+/// a negative one read back as written.
+#[test]
+fn a_socket_with_bytes_held_is_writable_below_its_low_water_mark() {
+    let mut f = network_fixture(&[]);
+    let call = |f: &mut Fixture, number: u64, given: &[u64]| {
+        let mut args = [0; 6];
+        args[..given.len()].copy_from_slice(given);
+        f.ret(number, args)
+    };
+    let option = |f: &mut Fixture, fd: u64, name: u64, value: i32| {
+        f.mem
+            .write(GuestAddr(DATA + 0x200), &value.to_le_bytes())
+            .unwrap();
+        call(f, 54, &[fd, 6, name, DATA + 0x200, 4])
+    };
+    let lowat = |f: &mut Fixture, fd: u64| {
+        f.mem
+            .write(GuestAddr(DATA + 0x208), &4u32.to_le_bytes())
+            .unwrap();
+        assert_eq!(call(f, 55, &[fd, 6, 25, DATA + 0x200, DATA + 0x208]), 0);
+        let mut raw = [0; 4];
+        f.mem.read(GuestAddr(DATA + 0x200), &mut raw).unwrap();
+        i32::from_le_bytes(raw)
+    };
+    let namespace = |f: &mut Fixture, value: &[u8]| {
+        f.mem
+            .write(
+                GuestAddr(DATA + 0x400),
+                b"/proc/sys/net/ipv4/tcp_notsent_lowat\0",
+            )
+            .unwrap();
+        let fd = call(f, 257, &[-100i64 as u64, DATA + 0x400, 1]);
+        f.mem.write(GuestAddr(DATA + 0x500), value).unwrap();
+        assert_eq!(
+            call(f, 1, &[fd, DATA + 0x500, value.len() as u64]),
+            value.len() as u64
+        );
+        assert_eq!(call(f, 3, &[fd]), 0);
+    };
+    assert_eq!(
+        read_file(&mut f, b"/proc/sys/net/ipv4/tcp_notsent_lowat\0"),
+        "4294967295\n"
+    );
+    let (listener, port) = loopback_listener(&mut f, 8);
+    let client = loopback_client(&mut f, port);
+    let _server = call(&mut f, 43, &[listener]);
+    assert_eq!(lowat(&mut f, client), 0);
+    // Corked, 100 bytes wait to be sent.
+    assert_eq!(option(&mut f, client, 3, 1), 0);
+    assert_eq!(call(&mut f, 1, &[client, DATA, 100]), 100);
+    let out = |f: &mut Fixture| readable(f, client) & crate::events::OUT != 0;
+    assert!(out(&mut f));
+    for (mark, writable) in [(50, false), (200, false), (201, true), (-1, true)] {
+        assert_eq!(option(&mut f, client, 25, mark), 0);
+        assert_eq!(lowat(&mut f, client), mark);
+        assert_eq!(out(&mut f), writable, "{mark}");
+    }
+    // While its own is 0, the namespace's.
+    assert_eq!(option(&mut f, client, 25, 0), 0);
+    namespace(&mut f, b"200");
+    assert!(!out(&mut f));
+    namespace(&mut f, b"201");
+    assert!(out(&mut f));
+    // Short of an `int`, `EINVAL`.
+    f.mem.write(GuestAddr(DATA + 0x200), &[1, 0]).unwrap();
+    assert_eq!(
+        call(&mut f, 54, &[client, 6, 25, DATA + 0x200, 2]),
+        Errno::EINVAL.to_syscall_return()
+    );
+    // Sent, nothing is held.
+    namespace(&mut f, b"1");
+    assert!(!out(&mut f));
+    assert_eq!(option(&mut f, client, 3, 0), 0);
+    assert!(out(&mut f));
+}

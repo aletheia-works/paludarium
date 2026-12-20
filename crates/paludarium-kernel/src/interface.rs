@@ -1417,6 +1417,9 @@ pub(crate) struct Addresses {
     /// IPv4's `fib_multipath_use_neigh`: a multipath route's lookups pass
     /// over a hop whose gateway's neighbour is not valid ([`Self::path4`]).
     pub use_neigh4: bool,
+    /// IPv4's `tcp_notsent_lowat`, `UINT_MAX` in a new namespace: the most
+    /// a TCP socket without its own `TCP_NOTSENT_LOWAT` holds unsent.
+    pub notsent_lowat: u32,
     /// IPv4's `tcp_shrink_window`, which a loopback connection's receiver
     /// reads each time it chooses its window.
     pub shrink_window: std::sync::Arc<std::sync::atomic::AtomicBool>,
@@ -1539,6 +1542,7 @@ impl Addresses {
             multipath4: crate::multipath::Policy::default(),
             multipath6: crate::multipath::Policy::default(),
             use_neigh4: false,
+            notsent_lowat: u32::MAX,
             shrink_window: std::sync::Arc::default(),
             auto_flowlabels6: 1,
             default_ttl4: 64,

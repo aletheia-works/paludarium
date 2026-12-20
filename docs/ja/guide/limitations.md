@@ -163,8 +163,9 @@ paludarium は、まだ若いプロジェクトです。次のことは、今は
   値を書くと、4 つのどれも設定しません（242bac52294e）。7.0 ではその前の値を設定します。
   符号なしの `int` の sysctl（`fs.nr_open`、`fs.pipe-max-size`、`fib_multipath_hash_seed`、
   `fib_multipath_hash_policy`、`fib_multipath_hash_fields`、`fib_multipath_use_neigh`、
-  `tcp_shrink_window`、`auto_flowlabels`、`ip_default_ttl`）への書き込みは、読んだバイト数を返し、
-  ファイルの位置をその後ろへ進めます（b96b5c6708ea）。7.0 では書いた長さをすべて返し、位置を動かしません。
+  `tcp_shrink_window`、`tcp_notsent_lowat`、`auto_flowlabels`、`ip_default_ttl`）への書き込みは、
+  読んだバイト数を返し、ファイルの位置をその後ろへ進めます（b96b5c6708ea）。7.0 では書いた長さを
+  すべて返し、位置を動かしません。
   `icmp_ratelimit` と IPv6 の `icmp/ratelimit` は、負の値を書いたとおりに読み返し（e955f14fa846）、`INT_MAX` を
   超える値を拒みます（`EINVAL`、afdf35cfae0d）。7.0 では、負の値は大きな数に見え、超える値は
   32 ビットに切ります。これらは単体テストで
@@ -526,6 +527,10 @@ paludarium は、まだ若いプロジェクトです。次のことは、今は
     読まれるのを待つものがあれば数えずに捨てます。CI のカーネルは master と違うので、単体テストで
     確かめます。設定しない側は 256 KiB で、Linux は接続を
     調整しながら（メガバイト単位まで）大きくします。
+  - `TCP_NOTSENT_LOWAT` と `net.ipv4.tcp_notsent_lowat` が効くのはループバックだけです。ホストが運ぶ
+    接続は、送信バッファの許すかぎり書き込み可能で、書き込みを受け取ります。ループバックでも、
+    `O_ASYNC` のソケットがデータが出ていって空きができたときに受け取る `SIGIO` は、低水位を待ちません。
+    Linux の `sk_stream_write_space` は待ちます。
   - `tcp_info`（`TCP_INFO`、`INET_DIAG_INFO`）は、ループバックが運んだものを Linux と同じく
     数えたものを持ちます。状態、オプション、ウィンドウスケール、リスナーのキュー、送った
     バイト・確認応答を受けたバイト・受け取ったバイト・まだ送っていないバイト、そして
@@ -2062,8 +2067,8 @@ paludarium は、まだ若いプロジェクトです。次のことは、今は
   フィルターを 2 にします）。ファイルのない `accept_local`、`send_redirects`、
   `shared_media`、`route_localnet` は組み込みの値とします。`/proc/sys/net` にあるのは、`ip_forward`、
   `fib_multipath_hash_seed`、`fib_multipath_hash_policy`、`fib_multipath_hash_fields`、
-  `fib_multipath_use_neigh`、`tcp_shrink_window`、`auto_flowlabels`、`ip_default_ttl`、ICMP の制限
-  （`icmp_msgs_per_sec` と
+  `fib_multipath_use_neigh`、`tcp_shrink_window`、`tcp_notsent_lowat`、`auto_flowlabels`、
+  `ip_default_ttl`、ICMP の制限（`icmp_msgs_per_sec` と
   `icmp_msgs_burst` の初めの値は Linux master の 10000 で、7.0 では 1000 と 50 です。差分テストは 7.0 で
   動くので、単体テストで確かめます）と、`all`、`default`、`lo`、veth の端の
   `forwarding`、`rp_filter`、`accept_dad`、`disable_ipv6`、`hop_limit` だけで、Linux にはもっとたくさんあります。

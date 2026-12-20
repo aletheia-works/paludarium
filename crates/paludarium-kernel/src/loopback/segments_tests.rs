@@ -908,3 +908,29 @@ fn a_side_keeps_its_route_until_its_next_packet() {
     write(&mut f, 0, 10, PLAIN, 0);
     assert_eq!(f.kept_route(0), None);
 }
+
+/// A write takes what fills its last buffer, then a new buffer only while
+/// what is not sent, past what the window lets go, is below the low-water
+/// mark (`sk_stream_memory_free`, `TCP_NOTSENT_LOWAT`).
+#[test]
+fn a_write_stops_at_the_low_water_mark() {
+    let mut f = flows();
+    f.window(1, 1000, 0);
+    write(&mut f, 0, 5000, PLAIN, 0);
+    let unsent = f.unsent(0);
+    assert!(unsent > 0, "{unsent}");
+    let (goal, tail) = f.send_room(0);
+    let goal = u64::from(goal);
+    let open = if tail > 0 { goal - tail } else { 0 };
+    // At the mark, only the last buffer's room.
+    assert_eq!(f.below_lowat(0, 100_000, unsent), open);
+    // One byte below it, a buffer more.
+    assert_eq!(f.below_lowat(0, 100_000, unsent + open + 1), open + goal);
+    // With no mark, all of it.
+    assert_eq!(f.below_lowat(0, 100_000, u64::from(u32::MAX)), 100_000);
+    // A window that takes it all lets every buffer go.
+    let mut f = flows();
+    f.window(1, 10_000_000, 0);
+    assert_eq!(f.unsent(0), 0);
+    assert_eq!(f.below_lowat(0, 100_000, 1), 100_000);
+}

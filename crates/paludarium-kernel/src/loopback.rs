@@ -568,6 +568,15 @@ impl Link {
     fn micros(&self) -> u64 {
         micros(&self.host)
     }
+    /// `side`'s bytes not sent ([`Flows::unsent`]).
+    pub(crate) fn unsent(&self, side: usize) -> u64 {
+        self.flows().unsent(side)
+    }
+    /// How much of a write of `len` bytes `side` takes below `lowat`
+    /// ([`Flows::below_lowat`]).
+    pub(crate) fn below_lowat(&self, side: usize, len: u64, lowat: u64) -> u64 {
+        self.flows().below_lowat(side, len, lowat)
+    }
     /// `side`'s size goal and unsent bytes ([`Flows::send_room`]).
     pub(crate) fn send_room(&self, side: usize) -> (u32, u64) {
         self.flows().send_room(side)

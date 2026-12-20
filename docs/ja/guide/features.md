@@ -5776,8 +5776,8 @@ master の動作を確かめており、本物のカーネルとは比べてい�
   `ipv6/conf/<デバイス>/accept_dad`、`disable_ipv6`、`forwarding`、`hop_limit`、
   `ipv4/fib_multipath_hash_seed`、`ipv4/fib_multipath_use_neigh`、`ipv4` と `ipv6` それぞれの
   `fib_multipath_hash_policy` と `fib_multipath_hash_fields`、`ipv4/ip_default_ttl`、
-  `ipv4/tcp_shrink_window`、`ipv6/auto_flowlabels`、ICMP の制限の `ipv4/icmp_msgs_burst`、
-  `icmp_msgs_per_sec`、
+  `ipv4/tcp_shrink_window`、`ipv4/tcp_notsent_lowat`、`ipv6/auto_flowlabels`、ICMP の制限の
+  `ipv4/icmp_msgs_burst`、`icmp_msgs_per_sec`、
   `icmp_ratelimit`、`icmp_ratemask` と `ipv6/icmp/ratelimit`、`ratemask` です。
   ファイルとディレクトリは、
   ネットワーク名前空間を持つユーザー名前空間の root のもので、ファイルは 0644 です。
@@ -8210,9 +8210,15 @@ master の動作を確かめており、本物のカーネルとは比べてい�
   - **準備状態**：`poll`、`select`、`epoll` は Linux の `tcp_poll` と同じものを
     見ます。接続する前は切断と書き込み可能、接続している間は何もなし、データか入力の
     終わりがあれば `POLLIN`（終わりなら `POLLRDHUP` も）、送信のバッファの空きが
-    待っている分の半分以上あれば `POLLOUT`、両方向を閉じたら `POLLHUP`、誤りが残っていれば `POLLERR`
-    です。相手の終わりは、`tcp_fin` の `sk_state_change` と同じくすべての待ち手を起こすので、
+    待っている分の半分以上あり、ループバックでは書いてまだ送っていない分の 2 倍が低水位より
+    小さければ `POLLOUT`（`tcp_stream_memory_free`）、両方向を閉じたら `POLLHUP`、誤りが残っていれば
+    `POLLERR` です。相手の終わりは、`tcp_fin` の `sk_state_change` と同じくすべての待ち手を起こすので、
     出力だけを待つエッジトリガーの `epoll` も、まだ書ける接続をもう一度報告します。
+  - **`TCP_NOTSENT_LOWAT`**：ソケットの低水位です。どんな値でも取り（設定したとおりに読み返し、
+    初めは 0）、0 の間はネットワーク名前空間の `net.ipv4.tcp_notsent_lowat`（新しい名前空間では
+    `UINT_MAX`、`proc_douintvec`）を使います。ループバックでは、書き込みは最後のバッファを満たし、
+    新しいバッファは、送っていない分（相手のウィンドウがすぐ送らせる分を除く）が低水位より小さい
+    ときだけ取ります（`sk_stream_memory_free`）。設定すると、それで書けるようになった書き手を起こします。
   - **`shutdown`**、`getsockname`（接続したあとはホストのアドレスとポート）、
     `getpeername`、`bind`、`FIONREAD`／`SIOCINQ`、`SIOCOUTQ`。
   - **オプション**：`SO_TYPE`、`SO_DOMAIN`、`SO_PROTOCOL`、`SO_ERROR`、
@@ -8220,7 +8226,7 @@ master の動作を確かめており、本物のカーネルとは比べてい�
     `SO_RCVBUF`、`SO_RCVTIMEO`、`SO_SNDTIMEO`、`SO_LINGER`、`SO_PRIORITY`、
     `SO_BROADCAST`、`SO_OOBINLINE`、`TCP_NODELAY`（ホストにも伝えます）、
     `TCP_CORK`（ホストには伝えません）、`TCP_KEEPIDLE`、`TCP_KEEPINTVL`、
-    `TCP_KEEPCNT`、`TCP_QUICKACK`、`TCP_USER_TIMEOUT`、`TCP_INFO`（読み出しのみ）、
+    `TCP_KEEPCNT`、`TCP_QUICKACK`、`TCP_USER_TIMEOUT`、`TCP_NOTSENT_LOWAT`、`TCP_INFO`（読み出しのみ）、
     `UDP_CORK`、`IP_TOS`、`IP_TTL`、`IP_MINTTL`、`IP_RECVTTL`、`IP_RECVTOS`、`IP_PKTINFO`、
     `IP_RECVORIGDSTADDR`、`IP_RECVOPTS`（ここのパケットはオプションを持たないので、
     メッセージを加えません）、`IP_RECVERR`、`IP_RECVERR_RFC4884`、`IPV6_UNICAST_HOPS`、

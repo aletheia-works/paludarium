@@ -1477,11 +1477,10 @@ paludarium は、まだ若いプロジェクトです。次のことは、今は
     （`EINVAL`、"Cannot retroactively limit"）。Linux master のそのマウントと同じです。実機の
     `/dev` によくある上限は、ユーザー空間（Ubuntu の initramfs や systemd）が最初に `size=` と
     `nr_inodes=` を付けてマウントしたもので、マウントし直しで付くものではありません。そこでは
-    マウントし直しで上限を変えられます。mountinfo は `/dev` の tmpfs のオプションを示しません。
-    `mount` での型 `devtmpfs` の新しいマウントは Linux と同じくそのスーパーブロックをもう一度
-    マウントしますが、`/dev` の bind と同じく、カーネル自身の名前だけを見せ、root が `/dev` に
-    足した名前は見せません。`fsopen("devtmpfs")` で作るものも同じです。そのコンテキストの
-    `FSMOUNT_NAMESPACE` 付きの `fsmount` は `EOPNOTSUPP` で、これは実装中です。
+    マウントし直しで上限を変えられます。mountinfo は `/dev` の tmpfs のオプションを示さず、
+    Linux と同じくそのスーパーブロックをもう一度マウントする、型 `devtmpfs` の新しいマウント
+    （`mount` でも `fsopen` でも）のものも示しません。そのコンテキストの `FSMOUNT_NAMESPACE`
+    付きの `fsmount` は `EOPNOTSUPP` で、これは実装中です。
   - ファイルハンドル（`name_to_handle_at` と、`/proc/self/fdinfo` にある inotify の
     ウォッチのもの）の世代は 0（memfd では 1）です。tmpfs は inode ごとに乱数で選びます。ホストの
     ディレクトリのファイルは NFS のエクスポートがないファイルシステムのものとして扱います
@@ -1626,7 +1625,7 @@ paludarium は、まだ若いプロジェクトです。次のことは、今は
   `/dev/shm` をアンマウントすると、その名前は見つからず（`ENOENT`）、`/dev` の一覧にも出ません。Linux では
   devtmpfs の空のディレクトリが見えます。
   ファイルシステムのコンテキストが作るのは、`mount` と同じく tmpfs、BPF、proc の
-  ファイルシステムだけで、記録する
+  ファイルシステムと、カーネル自身の devtmpfs をもう一度マウントするものだけで、記録する
   メッセージはパラメーターとマウントし直しのものだけです。起動したときからある
   スーパーブロックのコンテキストは、共通のフラグ（`ro`、`sync` など）しか受け取りません。
   コンテキストはスーパーブロックをそのマウントで持つので、そのマウントがなくなると

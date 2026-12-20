@@ -1333,8 +1333,8 @@ master の動作を確かめており、本物のカーネルとは比べてい�
   （`ENOMEM`、`MAP_FIXED_NOREPLACE` では `EEXIST`）、ファイルを確かめる前に、この空きと、
   `MAP_LOCKED` なら 0 より大きい `RLIMIT_MEMLOCK`（`EPERM`）を確かめます。`mremap` は、
   VMA を作り直せると分かってから（seal されていれば `EPERM`、範囲が VMA の終わりを
-  超えれば `EFAULT`）、長さの差の空きを確かめます。ロックした VMA を短くして移すときも
-  確かめます。ロックした VMA は、`MADV_DONTNEED`、`MADV_FREE`、`MADV_COLD`、
+  超えれば `EFAULT`）、伸ばす分の空きを確かめます。ロックした VMA を短くして移すときは
+  確かめません。ロックした VMA は、`MADV_DONTNEED`、`MADV_FREE`、`MADV_COLD`、
   `MADV_PAGEOUT`、`MADV_REMOVE`、`MADV_GUARD_INSTALL` を断り（`EINVAL`。前の VMA は
   指定を受けたあとです）、`MS_INVALIDATE` の `msync` も断ります（`EBUSY`）。
   `MADV_DONTNEED_LOCKED` は受け付けます。`fork` の子と、`MREMAP_DONTUNMAP` が残す元の

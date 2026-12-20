@@ -30221,8 +30221,8 @@ mod udp_cork {
 /// As Linux's `do_mmap`, `mmap` finds where a locked mapping goes (`ENOMEM`,
 /// `EEXIST` for a range in use) before it looks at what it may lock
 /// (`EPERM`, `EAGAIN`), and that before its file (`EACCES`); `mremap` asks a
-/// locked VMA's room after the VMA's own checks (`EPERM` sealed), for the
-/// difference of the lengths, a move to a shorter one included.
+/// locked VMA's room after the VMA's own checks (`EPERM` sealed), for what
+/// it grows by: a move to a shorter length asks none.
 #[test]
 fn mmap_and_mremap_check_a_lock_s_room_where_linux_does() {
     const MSEAL: u64 = 462;
@@ -30282,10 +30282,7 @@ fn mmap_and_mremap_check_a_lock_s_room_where_linux_does() {
         f.ret(mremap, &[a, 3 * page, 4 * page, 1, 0]),
         errno(Errno::EFAULT)
     );
-    assert_eq!(
-        f.ret(mremap, &[a, 2 * page, page, 3, to]),
-        errno(Errno::EAGAIN)
-    );
+    assert_eq!(f.ret(mremap, &[a, 2 * page, page, 3, to]), to);
     assert_eq!(f.ret(mremap, &[b, page, page, 3, to]), to);
     assert_eq!(f.ret(MSEAL, &[to, page, 0]), 0);
     assert_eq!(

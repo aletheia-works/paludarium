@@ -7750,7 +7750,9 @@ impl AddressSpaceData {
         if new_len > old_len && fixed {
             return Err(Errno::EFAULT);
         }
-        let delta = old_len.abs_diff(new_len) / PAGE_SIZE;
+        // Only what grows asks room: Linux takes a shrink's length as the
+        // old one there and is done before it asks.
+        let delta = new_len.saturating_sub(old_len) / PAGE_SIZE;
         if delta > 0
             && self.mapping_at(addr.0).is_some_and(|m| m.locked.is_some())
             && delta.saturating_add(self.locked_pages()) > lock_limit

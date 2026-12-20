@@ -3602,10 +3602,10 @@ fn mremap_asks_room_for_what_a_locked_vma_adds_after_the_vma_s_own_checks() {
         m.remap_locking(a, 3 * PAGE_SIZE, 4 * PAGE_SIZE, may_move, limit),
         Err(Errno::EFAULT)
     );
-    // A move to a shorter length asks room for the difference too.
+    // A move to a shorter length asks none.
     assert_eq!(
         m.remap_locking(a, 2 * PAGE_SIZE, PAGE_SIZE, move_to, limit),
-        Err(Errno::EAGAIN)
+        Ok(to)
     );
     // One of the same length adds nothing.
     assert_eq!(

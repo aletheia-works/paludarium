@@ -7952,8 +7952,8 @@ static void mc_smaps(const char *label, void *at) {
    before it looks at what MAP_LOCKED may lock (EPERM with no limit, EAGAIN
    past it), and that before its file (EACCES for one not open for reading).
    mremap looks at the VMA (EPERM sealed, EFAULT past its end) before what a
-   locked one adds, which is the difference of the lengths, also when it
-   moves to a shorter one. Each row is the errno, 0 for success. */
+   locked one adds, which is what it grows by: a move to a shorter length
+   adds nothing. Each row is the errno, 0 for success. */
 #define MLO(call) ((call) == MAP_FAILED ? (long)-errno : 0L)
 static int map_locked_order_case(void) {
     long page = 4096;

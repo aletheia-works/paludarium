@@ -70,6 +70,8 @@
 #define RTA_PRIORITY 6
 #define RTA_PREFSRC 7
 #define RTA_TABLE 15
+#define RTA_METRICS 8
+#define RTAX_HOPLIMIT 10
 #define RTNH_F_ONLINK 4
 #define RTM_F_FIB_MATCH 0x2000
 #define NUD_REACHABLE 0x02
@@ -281,6 +283,31 @@ static void route6(int fd, unsigned short type, unsigned short flags, const char
     }
     if (oif) put32(&b, RTA_OIF, (unsigned)oif);
     request(fd, type, flags, &b, label);
+}
+/* A route to `dst`/128 through `via` on `oif` with a hop limit metric of
+   `hops` (RTA_METRICS's RTAX_HOPLIMIT), added or removed by `type`. */
+static void host_route(int fd, unsigned short type, const char *dst, const char *via, int oif, unsigned hops,
+                       const char *label) {
+    struct body b = {0};
+    unsigned char rtm[12] = {AF_INET6, 128, 0, 0, 254, 3, 0, 1};
+    unsigned char ip[16];
+    raw(&b, rtm, sizeof rtm);
+    inet_pton(AF_INET6, dst, ip);
+    put(&b, RTA_DST, ip, 16);
+    inet_pton(AF_INET6, via, ip);
+    put(&b, RTA_GATEWAY, ip, 16);
+    put32(&b, RTA_OIF, (unsigned)oif);
+    size_t metrics = begin(&b, RTA_METRICS);
+    put32(&b, RTAX_HOPLIMIT, hops);
+    end(&b, metrics);
+    request(fd, type, type == RTM_NEWROUTE ? NLM_F_CREATE | NLM_F_EXCL : 0, &b, label);
+}
+/* The hop limit a socket that set none reads (IPV6_UNICAST_HOPS). */
+static int hop_limit(int fd) {
+    int value = -2;
+    socklen_t len = sizeof value;
+    if (getsockopt(fd, IPPROTO_IPV6, IPV6_UNICAST_HOPS, &value, &len) < 0) return -errno;
+    return value;
 }
 /* Describes an IPv6 route message: table, type, protocol, flags,
    destination, gateway, the device it comes in on and the one it goes
@@ -591,7 +618,21 @@ int main(int argc, char **argv) {
     to = at("2001:db8:2::2", 5000);
     printf("A: connect=%ld\n", result(connect(c, (void *)&to, sizeof to)));
     show_name(c, 0, 0, "connected from");
+    /* The connection keeps the route it connected by (va's 64) when a
+       route of its own hop limit comes, until its next segment looks the
+       route up; it keeps that one when it goes. Their notices are not
+       shown. */
+    int hops[4];
+    hops[0] = hop_limit(c);
+    host_route(ctl, RTM_NEWROUTE, "2001:db8:2::2", "fe80::ff:fe00:b", A_INDEX, 9, "a route of hop limit 9");
+    hops[1] = hop_limit(c);
     printf("A: write=%ld\n", result(write(c, "ping", 4)));
+    hops[2] = hop_limit(c);
+    host_route(ctl, RTM_DELROUTE, "2001:db8:2::2", "fe80::ff:fe00:b", A_INDEX, 9, "remove it");
+    hops[3] = hop_limit(c);
+    drain(routes);
+    printf("A: hop limit: connected %d, new route %d, written %d, route gone %d\n", hops[0], hops[1], hops[2],
+           hops[3]);
     B_DOES("a");
     char buf[16] = {0};
     printf("A: read=%ld \"%s\"\n", result(read(c, buf, sizeof buf - 1)), buf);

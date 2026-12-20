@@ -11,6 +11,7 @@
 #include <fcntl.h>
 #include <net/if.h>
 #include <netinet/in.h>
+#include <netinet/tcp.h>
 #include <poll.h>
 #include <sched.h>
 #include <stdio.h>
@@ -245,6 +246,27 @@ static int ttl_rows(void) {
     int listener_hops = got(listener, IPPROTO_IPV6, IPV6_UNICAST_HOPS);
     printf("  tcp: before=%d connect=%ld client=%d accepted=%d listener=%d\n", before, joined,
            client_hops, server_hops, listener_hops);
+    /* A new IP_TOS or IPV6_TCLASS lets the kept route go (sk_dst_reset):
+       all's 55 until the next segment looks it up again; the same value
+       again keeps it. */
+    int on = 1;
+    setsockopt(tcp, IPPROTO_TCP, TCP_NODELAY, &on, sizeof on);
+    int reads[6];
+    int tos = 0x10;
+    setsockopt(tcp, IPPROTO_IP, IP_TOS, &tos, sizeof tos);
+    reads[0] = got(tcp, IPPROTO_IPV6, IPV6_UNICAST_HOPS);
+    write(tcp, "a", 1);
+    reads[1] = got(tcp, IPPROTO_IPV6, IPV6_UNICAST_HOPS);
+    setsockopt(tcp, IPPROTO_IP, IP_TOS, &tos, sizeof tos);
+    reads[2] = got(tcp, IPPROTO_IPV6, IPV6_UNICAST_HOPS);
+    int class = 0x20;
+    setsockopt(tcp, IPPROTO_IPV6, IPV6_TCLASS, &class, sizeof class);
+    reads[3] = got(tcp, IPPROTO_IPV6, IPV6_UNICAST_HOPS);
+    write(tcp, "b", 1);
+    reads[4] = got(tcp, IPPROTO_IPV6, IPV6_UNICAST_HOPS);
+    reads[5] = got(accepted, IPPROTO_IPV6, IPV6_UNICAST_HOPS);
+    printf("  tcp route: tos %d, sent %d, same tos %d, tclass %d, sent %d; accepted %d\n",
+           reads[0], reads[1], reads[2], reads[3], reads[4], reads[5]);
     close(accepted);
     close(tcp);
     close(listener);

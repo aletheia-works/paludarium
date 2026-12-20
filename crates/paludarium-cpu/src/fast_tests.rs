@@ -482,6 +482,10 @@ const FORMS: &[&[u8]] = &[
 
 /// Instructions that must keep running in [`exec::execute`].
 const OTHERS: &[&[u8]] = &[
+    // rdtsc and rdtscp, which fault while the thread's counter is off
+    // ([`crate::CpuState::tsc_faults`]): the interpreter checks that.
+    &[0x0f, 0x31],
+    &[0x0f, 0x01, 0xf9],
     // A string move and store with 32-bit addresses, and the other
     // repeated strings.
     &[0x67, 0xf3, 0xa4],

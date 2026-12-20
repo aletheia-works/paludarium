@@ -828,12 +828,17 @@ still follow 7.0 and are moving to master
   where Linux reads up to the page. Each of these `EFAULT`s counts one
   `page-faults`, as a copy that faults does, where Linux counts none when
   it does not fault (a read whose data does not reach the page).
-- **Corking a UDP datagram, and UDP segmentation offload (in progress)**:
-  `MSG_MORE` and `UDP_CORK` do not hold a datagram back for more to be
-  added, and `UDP_SEGMENT` does not cut one into segments: each send goes
-  as a datagram of its own. On Linux, what such a send adds is copied into
-  the thread's page fragment, which a later TCP send goes on in. These are
-  to be implemented.
+- **UDP segmentation offload (in progress)**: `UDP_SEGMENT` does not cut
+  a datagram into segments: each send goes as a datagram of its own. This
+  is to be implemented.
+- **A corked UDP datagram**: while one waits, `SIOCOUTQ` gives 0, where
+  Linux gives the memory its buffers take. Its route is looked up again as
+  it goes, where Linux keeps the one its first send found. An IPv4
+  socket's send that would add to it checks its address first, where
+  Linux adds to it whatever the address is. On a device whose MTU is
+  16 KiB or more, a corked datagram longer than the MTU puts the bytes a
+  new packet takes from the last one in that packet's head, which may
+  leave the thread's page fragment elsewhere than Linux does.
 - **Two answers of AF_UNIX sockets that Linux 7.0 gives otherwise**: they
   follow Linux master, so the differential tests leave them out and unit
   tests check them. `SO_PEERPIDFD` with a length under 4 is `EINVAL`
@@ -2239,7 +2244,7 @@ still follow 7.0 and are moving to master
   whose effect is not modelled, where Linux takes them: filters on sockets
   other than AF_UNIX and internet ones, and the options of the IP, IPv6,
   TCP and UDP levels that the [features](./features) do not list, such as
-  `IP_RETOPTS` and every UDP one, and `SO_MARK` of an internet socket. TCP
+  `IP_RETOPTS` and every UDP one but `UDP_CORK`, and `SO_MARK` of an internet socket. TCP
   Fast Open is not modelled: `sendto` and `sendmsg` with `MSG_FASTOPEN` of a
   socket that is not connected are `EPIPE`, as without the flag, where Linux
   connects it. A

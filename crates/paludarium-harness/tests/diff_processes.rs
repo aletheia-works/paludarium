@@ -1784,6 +1784,8 @@ mod linux {
         trap_flag_rep => ("trap-flag-rep", "single-step"),
         trap_flag_signal => ("trap-flag-signal", "single-step"),
         trap_flag_syscall => ("trap-flag-syscall", "single-step"),
+        // Makes a network namespace with `lo` up (CAP_SYS_ADMIN, CAP_NET_ADMIN).
+        udp_cork => ("udp-cork", "udp-cork", root),
         // Makes network namespaces, and its checks depend on CAP_SYS_ADMIN.
         udp_disconnect => ("udp-disconnect", "udp-disconnect", root),
         // Makes a network namespace with `lo` up (CAP_SYS_ADMIN, CAP_NET_ADMIN).

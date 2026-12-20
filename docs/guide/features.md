@@ -9737,7 +9737,7 @@ IPv4 address or an IPv6 one (`[::1]`), each with a port or for every port
     `SO_PRIORITY`, `SO_BROADCAST`, `SO_OOBINLINE`, `TCP_NODELAY` (which reaches
     the host), `TCP_CORK` (which does not), `TCP_KEEPIDLE`, `TCP_KEEPINTVL`,
     `TCP_KEEPCNT`, `TCP_QUICKACK`, `TCP_USER_TIMEOUT`, `TCP_INFO` (read
-    only), `IP_TOS`, `IP_TTL`, `IP_MINTTL`, `IP_RECVTTL`, `IP_RECVTOS`,
+    only), `UDP_CORK`, `IP_TOS`, `IP_TTL`, `IP_MINTTL`, `IP_RECVTTL`, `IP_RECVTOS`,
     `IP_PKTINFO`, `IP_RECVORIGDSTADDR`, `IP_RECVOPTS` (whose options no
     packet here carries, so it adds no message), `IP_RECVERR`,
     `IP_RECVERR_RFC4884`,
@@ -10172,7 +10172,16 @@ one only with an `--allow-net`.
   TCP's sends pass over the address. A datagram holds up to 65507 bytes
   over IPv4 and 65527 over IPv6 (`EMSGSIZE`), may be empty, and is cut to
   the reader's buffer (`MSG_TRUNC`); `FIONREAD` gives the first one's
-  length. Each takes of the receive buffer what x86-64 Linux 7.0 counts as its `sk_buff`'s
+  length. A send with `MSG_MORE`, or any while `UDP_CORK` is set, holds
+  its datagram back, checked and copied as its send would be. Later sends
+  add to it without looking at their address, and the first with neither
+  sends it, as clearing `UDP_CORK` does: to where its first send was to go,
+  or where an IPv4 connect since says. A send that would take it past the
+  most a datagram holds is `EMSGSIZE` and drops it, as closing the socket
+  does; an IPv6 socket's send to an IPv4 address adds nothing to one of
+  IPv6 (`EINVAL`). What a send adds goes in the room its last packet has,
+  in the thread's page fragment, which the datagram holds until it is
+  read. Each takes of the receive buffer what x86-64 Linux 7.0 counts as its `sk_buff`'s
   `truesize`, and one that would take it past `SO_RCVBUF` while another, or
   a queued error, takes of it is dropped, as `__udp_enqueue_schedule_skb`
   drops it; an empty buffer takes one of any size. A read gives back

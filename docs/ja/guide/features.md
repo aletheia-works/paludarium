@@ -8176,7 +8176,7 @@ master の動作を確かめており、本物のカーネルとは比べてい�
     `SO_BROADCAST`、`SO_OOBINLINE`、`TCP_NODELAY`（ホストにも伝えます）、
     `TCP_CORK`（ホストには伝えません）、`TCP_KEEPIDLE`、`TCP_KEEPINTVL`、
     `TCP_KEEPCNT`、`TCP_QUICKACK`、`TCP_USER_TIMEOUT`、`TCP_INFO`（読み出しのみ）、
-    `IP_TOS`、`IP_TTL`、`IP_MINTTL`、`IP_RECVTTL`、`IP_RECVTOS`、`IP_PKTINFO`、
+    `UDP_CORK`、`IP_TOS`、`IP_TTL`、`IP_MINTTL`、`IP_RECVTTL`、`IP_RECVTOS`、`IP_PKTINFO`、
     `IP_RECVORIGDSTADDR`、`IP_RECVOPTS`（ここのパケットはオプションを持たないので、
     メッセージを加えません）、`IP_RECVERR`、`IP_RECVERR_RFC4884`、`IPV6_UNICAST_HOPS`、
     `IPV6_MINHOPCOUNT`、`IPV6_TCLASS`、`IPV6_RECVHOPLIMIT`、`IPV6_RECVTCLASS`、
@@ -8548,7 +8548,14 @@ TCP のソケットは、ゲスト自身のループバックの上で Linux と
   `EINVAL` です。TCP の送信はアドレスを見ません。
   データグラムは IPv4 で 65507 バイト、IPv6 で 65527 バイトまでで（超えると
   `EMSGSIZE`）、空でもよく、読み手のバッファに切り詰められます（`MSG_TRUNC`）。
-  `FIONREAD` は最初のものの長さです。それぞれは、x86-64 の Linux 7.0 が `sk_buff` の
+  `FIONREAD` は最初のものの長さです。`MSG_MORE` 付きの送信と、`UDP_CORK` を設定している間の
+  送信は、送信と同じく確かめてコピーしたうえで、データグラムを留めておきます。あとの送信は
+  アドレスを見ずにそれに足し、どちらもない最初の送信が、`UDP_CORK` を外すのと同じく、それを
+  送ります。行き先は、最初の送信の宛先か、その後の IPv4 の接続の宛先です。データグラムの
+  最大を超えさせる送信は `EMSGSIZE` で、留めていたものを捨てます。ソケットを閉じても
+  捨てます。IPv6 のソケットの IPv4 のアドレスへの送信は、IPv6 のものには足しません
+  （`EINVAL`）。送信で足した分は最後のパケットの空きに、スレッドの page fragment を使って
+  入り、データグラムは読まれるまでそのページを保持します。それぞれは、x86-64 の Linux 7.0 が `sk_buff` の
   `truesize` として数える分を受信バッファから取り、ほかのものか積まれたエラーが取っている間に
   `SO_RCVBUF` を超えさせるものは、`__udp_enqueue_schedule_skb` と同じく捨てられます。
   空のバッファは、どの大きさのものでも 1 つ取ります。読んだデータグラムが取っていた分は、

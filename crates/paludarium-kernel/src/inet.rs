@@ -2682,6 +2682,74 @@ enum Answer {
     Lookup(Arc<Lookup>),
 }
 
+/// A UDP datagram that waits for more (`up->pending` and the socket's write
+/// queue): where it goes, as its first send or a later connect says
+/// (`inet->cork.fl`), its bytes so far, what its first send gave of the
+/// rest, and its last packet, whose room later bytes go in.
+struct Cork {
+    to: SocketAddr,
+    /// Of an IPv4 destination (`AF_INET`), which an IPv6 socket's sends to
+    /// an IPv6 one cannot add to.
+    v4: bool,
+    bytes: Vec<u8>,
+    control: Vec<u8>,
+    ids: (u32, u32),
+    /// What its buffers hold the thread's page fragment with, from its
+    /// first byte copied there.
+    page: Option<Arc<PageHold>>,
+    /// The length of its last packet so far, headers and all (`skb->len`).
+    packet: usize,
+    /// The MTU of the device it goes out through, and the IP header of
+    /// each of its packets.
+    mtu: usize,
+    ip: usize,
+    /// How many sends made it, each of which takes a stamp key
+    /// (`sk_tskey`) where the socket numbers its stamps.
+    sends: u32,
+}
+
+impl Cork {
+    /// A datagram of `bytes` to `to`, of IPv6 if `v6`, that its first send,
+    /// with `control` from the task of `ids`, corks: copied with `page`, out
+    /// through a device of MTU `mtu`.
+    fn new(
+        to: SocketAddr,
+        bytes: &[u8],
+        (control, ids): (&[u8], (u32, u32)),
+        (page, mtu): (Option<Arc<PageHold>>, usize),
+        v6: bool,
+    ) -> Self {
+        let (ip, udp, _) = datagram_overhead(v6);
+        let parts = datagram_parts(bytes.len(), v6, mtu);
+        let last = parts.last().map_or(0, |&(len, _)| len);
+        Self {
+            to,
+            v4: !v6,
+            bytes: bytes.to_vec(),
+            control: control.to_vec(),
+            ids,
+            page,
+            packet: ip + last + if parts.len() == 1 { udp } else { 0 },
+            mtu,
+            ip,
+            sends: 1,
+        }
+    }
+}
+
+/// What a datagram send does ([`InetSocket::send_datagram_out`]), with the
+/// control messages its sendmsg gave.
+enum Step<'a> {
+    /// Sends it.
+    Send(&'a [u8]),
+    /// Checks and copies it as its send would, then corks it to wait for
+    /// more ([`Cork`]).
+    Cork(&'a [u8]),
+    /// Sends what waited, which its first send checked and copied: its
+    /// page, and how many sends made it.
+    Push(&'a [u8], Option<Arc<PageHold>>, u32),
+}
+
 #[derive(Default)]
 struct State {
     // TCP.
@@ -2726,6 +2794,9 @@ struct State {
     old_peer: Option<IpAddr>,
     /// A connected IPv6 socket's route, which its sends take while it holds.
     kept6: Option<Kept6>,
+    /// A UDP datagram corked by `MSG_MORE` or `UDP_CORK`, which later sends
+    /// add to until one sends it (`up->pending`).
+    cork: Option<Cork>,
     queries: VecDeque<Query>,
     /// Datagrams other guest sockets sent this one on the loopback.
     inbox: VecDeque<Datagram>,
@@ -3414,6 +3485,8 @@ struct Options {
     send_timeout: Timeout,
     no_delay: bool,
     cork: bool,
+    /// `UDP_CORK`: a UDP socket's sends wait for more until it is cleared.
+    udp_cork: bool,
     keep_idle: i32,
     keep_interval: i32,
     keep_count: i32,
@@ -3546,6 +3619,7 @@ impl Default for Options {
             send_timeout: Timeout::Forever,
             no_delay: false,
             cork: false,
+            udp_cork: false,
             keep_idle: 7200,
             keep_interval: 75,
             keep_count: 9,
@@ -4289,6 +4363,25 @@ impl InetSocket {
     /// (`SCM_TS_OPT_ID`), else the socket's next (`__ip_append_data`,
     /// `__ip6_append_data`). No device here makes the hardware or
     /// completion stamps, which number it all the same.
+    /// A corked datagram's stamp key is its first send's, and each later
+    /// send that added to it took one more (`__ip_append_data`'s
+    /// `hold_tskey`), which its push, `step`, now passes over, where it is
+    /// `stamped` with keys the socket numbers.
+    fn passed_keys(
+        s: &mut State,
+        options: &Options,
+        control: &DatagramControl,
+        stamped: bool,
+        step: &Step<'_>,
+    ) {
+        if let Step::Push(_, _, sends) = step
+            && stamped
+            && options.timestamps.numbered()
+            && control.key.is_none()
+        {
+            s.tskey = s.tskey.wrapping_add(sends - 1);
+        }
+    }
     fn marks(s: &mut State, options: &Options, control: &DatagramControl) -> Option<Marks> {
         let timestamps = options.timestamps;
         let record = control
@@ -4546,7 +4639,7 @@ impl InetSocket {
         ids: (u32, u32),
     ) -> Result<usize, Errno> {
         if self.datagram {
-            return self.send_datagram((buf, false, None), (None, fragment), ids, &[]);
+            return self.send_datagram((buf, false, None), (None, fragment), (ids, false), &[]);
         }
         self.send(buf, None, (Push::default(), None), ids)
     }
@@ -4634,7 +4727,7 @@ impl InetSocket {
         ids: (u32, u32),
     ) -> Result<(usize, Option<u64>), Errno> {
         if self.datagram {
-            let n = self.send_datagram((bytes, false, None), (to, None), ids, &[])?;
+            let n = self.send_datagram((bytes, false, None), (to, None), (ids, false), &[])?;
             return Ok((n, None));
         }
         self.settle();
@@ -5111,6 +5204,7 @@ impl InetSocket {
                 s.bound = Some(name);
                 s.peer = Some(to);
                 s.kept6 = kept;
+                corked_to(s, to);
             }
             // Out through a veth end, from the address its route leaves
             // from, which Linux's `__mkroute_output` takes from no
@@ -5135,6 +5229,7 @@ impl InetSocket {
                 s.bound = Some(name);
                 s.peer = Some(to);
                 s.kept6 = kept;
+                corked_to(s, to);
             }
             Dest::Away => {
                 // Off the loopback the port moves to the host's address the
@@ -5154,6 +5249,7 @@ impl InetSocket {
                 self.ports().connect(&self.this, from, Some(to));
                 s.bound = Some(from);
                 s.peer = Some(address);
+                corked_to(s, address);
                 // No route of the guest's networks to keep, nor the one an
                 // earlier connect kept (`ip6_datagram_dst_update`).
                 s.kept6 = None;
@@ -5318,24 +5414,173 @@ impl InetSocket {
         fragment.copied_datagram(page, (after, new), hold.as_ref());
         copied(whole).map(|()| hold)
     }
+    /// Adds `bytes` to the corked datagram, of which those from `fault` on
+    /// cannot be read, as `__ip_append_data` does: past the most a datagram
+    /// holds it is `EMSGSIZE`, an error queued as a datagram's own would be;
+    /// else each byte goes in the room its last packet has up to the MTU,
+    /// in page fragments of the thread's `fragment`, or in a new packet,
+    /// whose head takes them where it would be shorter than
+    /// [`crate::skb::MAX_ALLOC`]. The copy stops at the first piece that
+    /// faults (`EFAULT`).
+    fn add_to_cork(
+        &self,
+        bytes: &[u8],
+        fault: Option<usize>,
+        fragment: Option<&mut PageFragment>,
+    ) -> Result<(), Errno> {
+        let options = *self.options();
+        let mut s = self.lock();
+        let Some(cork) = s.cork.as_mut() else {
+            return Ok(());
+        };
+        let v6 = !cork.v4;
+        let most = if v6 { 65_527 } else { 65_507 };
+        if cork.bytes.len() + bytes.len() > most {
+            let (to, mtu) = (cork.to, cork.mtu);
+            let to = SocketAddr::new(plain(to.ip()), to.port());
+            if Self::too_long(&mut s, &options, to, mtu) {
+                drop(s);
+                self.report_error();
+            }
+            return Err(EMSGSIZE);
+        }
+        let (mtu, ip) = (cork.mtu, cork.ip);
+        let room = datagram_overhead(v6).2;
+        let most_packet = ((mtu - ip) & !7) + ip - if v6 { 8 } else { 0 };
+        let readable = fault.unwrap_or(bytes.len());
+        let mut pages = fragment.map(|fragment| {
+            let page = fragment.start();
+            (fragment, page, page, false)
+        });
+        let (mut at, mut left, mut packet) = (0, bytes.len(), cork.packet);
+        let mut whole = true;
+        while left > 0 {
+            let mut copy = mtu.saturating_sub(packet);
+            if copy < left {
+                copy = most_packet.saturating_sub(packet);
+            }
+            if copy == 0 {
+                // A new packet, which takes what the last has past the most
+                // a fragment holds (`fraggap`).
+                let gap = packet.saturating_sub(most_packet);
+                let data = (left + gap).min(most_packet - ip);
+                if data + ip + room < crate::skb::MAX_ALLOC {
+                    let take = data - gap;
+                    if at + take > readable {
+                        whole = false;
+                        break;
+                    }
+                    (at, left, packet) = (at + take, left - take, data + ip);
+                } else {
+                    // Its head holds the IP header and the gap, and its
+                    // bytes go in page fragments.
+                    packet = ip + gap;
+                }
+                continue;
+            }
+            let mut piece = copy.min(left);
+            if let Some((_, _, page, new)) = pages.as_mut() {
+                if *page + 32 > FRAGMENT {
+                    (*page, *new) = (0, true);
+                }
+                piece = piece.min((FRAGMENT - *page) as usize);
+                if at + piece > readable {
+                    whole = false;
+                    break;
+                }
+                *page += piece as u64;
+            } else if at + piece > readable {
+                whole = false;
+                break;
+            }
+            (at, left, packet) = (at + piece, left - piece, packet + piece);
+        }
+        if let Some((fragment, start, after, new)) = pages {
+            if whole && (after != start || new) && cork.page.is_none() {
+                cork.page = Some(Arc::new(PageHold));
+            }
+            let hold = cork.page.as_ref().filter(|_| whole);
+            fragment.copied_datagram(start, (after, new), hold);
+        }
+        if !whole {
+            return Err(Errno::EFAULT);
+        }
+        cork.bytes.extend_from_slice(bytes);
+        cork.packet = packet;
+        cork.sends += 1;
+        Ok(())
+    }
+    /// Sends the corked datagram, if any, as its first send's address and
+    /// control messages, or a later connect, say (`udp_push_pending_frames`),
+    /// counted as any datagram sent.
+    fn push_cork(&self) -> Result<usize, Errno> {
+        let Some(cork) = self.lock().cork.take() else {
+            return Ok(0);
+        };
+        let step = Step::Push(&cork.control, cork.page.clone(), cork.sends);
+        let sent = self.send_datagram_out(
+            (&cork.bytes, false, None),
+            (Some(cork.to), None),
+            cork.ids,
+            step,
+        )?;
+        self.network
+            .mib
+            .udp(!cork.v4, crate::snmp::Udp::OutDatagrams);
+        Ok(sent)
+    }
     /// Sends a datagram to `to`, or the connected peer: on the loopback to
     /// the guest socket that takes it, if any, as Linux's loopback delivers
     /// it at once; else a DNS query to the stub, to port 53 at any address.
     /// Any other destination is `ENETUNREACH`. Then, as Linux's
     /// `sock_alloc_send_pskb` checks them, a connected socket's pending
     /// error goes first, and a socket shut down for sending is `EPIPE`.
+    ///
+    /// With `more` (`MSG_MORE`), or while `UDP_CORK` is set, the datagram
+    /// waits for more, once checked and copied as its send would be; a send
+    /// while one waits adds to it, and one without either sends it
+    /// (`udp_sendmsg`'s `corkreq`).
     fn send_datagram(
         &self,
         (bytes, past_packet, fault): (&[u8], bool, Option<usize>),
         (to, fragment): (Option<SocketAddr>, Option<&mut PageFragment>),
-        ids: (u32, u32),
+        (ids, more): ((u32, u32), bool),
         control: &[u8],
     ) -> Result<usize, Errno> {
+        let corking = more || self.options().udp_cork;
+        let waits = self.lock().cork.as_ref().map(|cork| cork.v4);
+        if let Some(waits_v4) = waits {
+            // An IPv6 socket's send to an IPv4 address adds to no IPv6
+            // datagram (`udp_sendmsg`: `EINVAL`), and IPv4 takes no more
+            // than 65535 bytes at once, before what waits (`EMSGSIZE`);
+            // else the send's address is not looked at.
+            if !waits_v4 && to.is_some_and(|to| plain(to.ip()).is_ipv4()) {
+                return Err(Errno::EINVAL);
+            }
+            if waits_v4 && bytes.len() > 65_535 {
+                return Err(EMSGSIZE);
+            }
+            // What cannot be added drops all that waits
+            // (`udp_flush_pending_frames`).
+            if let Err(error) = self.add_to_cork(bytes, fault, fragment) {
+                self.lock().cork = None;
+                return Err(error);
+            }
+            if !corking {
+                self.push_cork()?;
+            }
+            return Ok(bytes.len());
+        }
+        if corking {
+            let step = Step::Cork(control);
+            return self.send_datagram_out((bytes, false, fault), (to, fragment), ids, step);
+        }
         let v6 = to
             .or_else(|| self.lock().peer)
             .map(|to| plain(to.ip()).is_ipv6());
+        let step = Step::Send(control);
         let sent =
-            self.send_datagram_out((bytes, past_packet, fault), (to, fragment), ids, control)?;
+            self.send_datagram_out((bytes, past_packet, fault), (to, fragment), ids, step)?;
         // `udp_send_skb`'s `OutDatagrams`, of the datagram's IP version.
         if let Some(v6) = v6 {
             self.network.mib.udp(v6, crate::snmp::Udp::OutDatagrams);
@@ -5347,12 +5592,15 @@ impl InetSocket {
     /// `EFAULT` where Linux copies it, once its length, route and socket
     /// are checked ([`datagram_bytes`]). A guest's datagram is copied
     /// through its thread's `fragment` ([`Self::copy_datagram`]).
+    ///
+    /// As `step` says, it may instead be corked to wait for more, or be
+    /// what waited ([`Step`]).
     fn send_datagram_out(
         &self,
         (bytes, past_packet, fault): (&[u8], bool, Option<usize>),
         (to, mut fragment): (Option<SocketAddr>, Option<&mut PageFragment>),
         ids: (u32, u32),
-        control: &[u8],
+        step: Step<'_>,
     ) -> Result<usize, Errno> {
         let options = *self.options();
         let mut s = self.lock();
@@ -5361,23 +5609,33 @@ impl InetSocket {
         let sport = self.autobind(&mut s, &options)?.port();
         let connected = to.is_none();
         let to = to.or(s.peer).ok_or(EDESTADDRREQ)?;
+        let (raw_control, corks) = match &step {
+            Step::Send(control) | Step::Push(control, ..) => (*control, false),
+            Step::Cork(control) => (*control, true),
+        };
+        // What waited was checked as its first part went: its buffer was
+        // made then (`sock_alloc_send_skb`).
         let sendable = |s: &mut State| match s.error.take() {
+            _ if matches!(step, Step::Push(..)) => Ok(()),
             Some(error) => Err(error),
             None if s.write_shut => Err(Errno::EPIPE),
             None => Ok(()),
         };
         // Where the datagram is copied in, once its route, source and
-        // socket are checked: a byte that cannot be read is `EFAULT`.
-        let mut copied = |v6: bool, mtu: usize| {
-            Self::copy_datagram(fragment.as_deref_mut(), (bytes.len(), fault), (v6, mtu))
+        // socket are checked: a byte that cannot be read is `EFAULT`. What
+        // waited was copied as it was added.
+        let mut copied = |v6: bool, mtu: usize| match &step {
+            Step::Push(_, page, _) => Ok(page.clone()),
+            _ => Self::copy_datagram(fragment.as_deref_mut(), (bytes.len(), fault), (v6, mtu)),
         };
         // A datagram that goes in one packet of `mtu` bytes goes from its
         // own pages when asked to, and `EMSGSIZE` where they are more than
         // the packet holds (`zerocopy_fill_skb_from_iter`), which queues no
-        // error. One that goes in fragments is copied.
+        // error. One that goes in fragments is copied, as is one that waits
+        // for more, whose checksum no device takes.
         let fits = |v6: bool, mtu: usize| {
             let headers = if v6 { 48 } else { 28 };
-            if past_packet && bytes.len() + headers <= mtu {
+            if past_packet && !corks && bytes.len() + headers <= mtu {
                 return Err(crate::sockets::refuse_for_pieces());
             }
             Ok(())
@@ -5396,7 +5654,7 @@ impl InetSocket {
         // Then sendmsg's control messages, by the destination's family
         // (`udp_sendmsg`, `udpv6_sendmsg`).
         let control = DatagramControl::read(
-            control,
+            raw_control,
             plain_to.is_ipv4(),
             self.family == Family::V6,
             options.timestamps.numbered(),
@@ -5501,6 +5759,11 @@ impl InetSocket {
             sendable(&mut s)?;
             let hold = copied(v6, self.network.veth_link(index).1)?;
             fits(v6, self.network.veth_link(index).1)?;
+            if corks {
+                let mtu = self.network.veth_link(index).1;
+                s.cork = Some(Cork::new(to, bytes, (raw_control, ids), (hold, mtu), v6));
+                return Ok(bytes.len());
+            }
             let mut sent = self.sent(
                 &mut s,
                 (from, plain_to),
@@ -5509,6 +5772,7 @@ impl InetSocket {
                 (index, metric),
             );
             let marks = Self::marks(&mut s, &options, &control);
+            Self::passed_keys(&mut s, &options, &control, marks.is_some(), &step);
             if v6 {
                 flow.label = sent.label();
             }
@@ -5670,6 +5934,17 @@ impl InetSocket {
             let from = self.datagram_source(&mut s, dest, oif, &options)?;
             let hold = copied(dest.is_ipv6(), arrival::LO_MTU)?;
             fits(dest.is_ipv6(), arrival::LO_MTU)?;
+            if corks {
+                let cork = Cork::new(
+                    to,
+                    bytes,
+                    (raw_control, ids),
+                    (hold, arrival::LO_MTU),
+                    dest.is_ipv6(),
+                );
+                s.cork = Some(cork);
+                return Ok(bytes.len());
+            }
             let sent = self.sent(
                 &mut s,
                 (from, dest),
@@ -5678,6 +5953,7 @@ impl InetSocket {
                 (crate::netdev::LOOPBACK_INDEX, 0),
             );
             let marks = Self::marks(&mut s, &options, &control);
+            Self::passed_keys(&mut s, &options, &control, marks.is_some(), &step);
             drop(s);
             let now = self.now();
             self.network.output(dest.ip(), now);
@@ -5729,6 +6005,17 @@ impl InetSocket {
             // The host carries it: its kernel holds the pages.
             if fault.is_some() {
                 return Err(Errno::EFAULT);
+            }
+            if corks {
+                let v6 = plain(to.ip()).is_ipv6();
+                s.cork = Some(Cork::new(
+                    to,
+                    bytes,
+                    (raw_control, ids),
+                    (None, arrival::LO_MTU),
+                    v6,
+                ));
+                return Ok(bytes.len());
             }
         }
         if let Some(mut query) = parse_query(bytes, to) {
@@ -9432,6 +9719,16 @@ fn pieces(goal: u32, tail: u64, mut page: u64, readable: u64, len: u64) -> (u64,
 /// What a UDP datagram's packet takes beside its bytes, of IPv6 if `v6`:
 /// its IP header, the UDP header, and the room for the link header (and an
 /// IPv6 fragment header) ([`datagram_parts`]).
+/// An IPv4 connect to `to` makes it where a corked IPv4 datagram goes, as
+/// both use the socket's `inet->cork.fl` (`ip4_datagram_connect`).
+fn corked_to(s: &mut State, to: SocketAddr) {
+    if let Some(cork) = s.cork.as_mut()
+        && cork.v4
+        && plain(to.ip()).is_ipv4()
+    {
+        cork.to = to;
+    }
+}
 fn datagram_overhead(v6: bool) -> (usize, usize, usize) {
     if v6 { (40, 8, 24) } else { (20, 8, 31) }
 }
@@ -9738,7 +10035,12 @@ pub(crate) fn write_guest(
     let ids = (c.process.credentials.uid, c.process.credentials.gid);
     crate::files::write_total(c, file, bytes.len(), nosignal, dontwait, |c, done| {
         let fragment = Some(&mut c.process.fragment);
-        socket.send_datagram((&bytes[done..], false, fault), (None, fragment), ids, &[])
+        socket.send_datagram(
+            (&bytes[done..], false, fault),
+            (None, fragment),
+            (ids, false),
+            &[],
+        )
     })
 }
 /// [`send`] with sendmsg's control buffer `control`, which a datagram's
@@ -9786,7 +10088,7 @@ fn send_with(
                 return socket.send_datagram(
                     (part, past_packet, fault),
                     (to, fragment),
-                    ids,
+                    (ids, flags & MSG_MORE != 0),
                     control,
                 );
             }
@@ -10890,6 +11192,7 @@ fn set_option(c: &mut Context<'_>, socket: &InetSocket, a: [u64; 6]) -> Result<u
         }
         (1, 2 | 6 | 7 | 8 | 9 | 10 | 12 | 15 | 62)
         | (6, 1 | 3 | 4 | 5 | 6 | 12 | 18)
+        | (17, 1)
         | (0, 1)
         | (41, 26) => {
             let value = if level == 0 {
@@ -10931,6 +11234,17 @@ fn set_option(c: &mut Context<'_>, socket: &InetSocket, a: [u64; 6]) -> Result<u
                 // `SO_BINDTOIFINDEX`, of any index not negative.
                 (1, 62) => bind_to_device(c, socket, &mut options, value)?,
                 (6, _) if !tcp => return Err(ENOPROTOOPT),
+                (17, _) if tcp => return Err(ENOPROTOOPT),
+                // Clearing it sends what waits (`udp_push_pending_frames`),
+                // whatever that gives.
+                (17, 1) => {
+                    options.udp_cork = value != 0;
+                    if value == 0 {
+                        drop(options);
+                        let _ = socket.push_cork();
+                        return Ok(0);
+                    }
+                }
                 (6, 1) => {
                     options.no_delay = value != 0;
                     let s = socket.lock();
@@ -11174,6 +11488,7 @@ fn get_option(c: &mut Context<'_>, socket: &InetSocket, a: [u64; 6]) -> Result<u
                 }),
                 (6, 1) => i32::from(options.no_delay),
                 (6, 3) => i32::from(options.cork),
+                (17, 1) => i32::from(options.udp_cork),
                 (6, 4) => options.keep_idle,
                 (6, 5) => options.keep_interval,
                 (6, 6) => options.keep_count,

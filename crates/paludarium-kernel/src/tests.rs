@@ -29857,3 +29857,322 @@ fn a_signal_clears_the_pending_op_of_an_interrupted_robust_unlock() {
     assert_eq!(f.ret(274, &[0, DATA, DATA + 8]), 0); // get_robust_list
     assert_eq!(f.mem.read_u64(GuestAddr(DATA)).unwrap(), 0);
 }
+
+/// Corking a UDP datagram (`MSG_MORE`, `UDP_CORK`): what receivers get and
+/// what each call returns, as counted on Linux 7.0.14 (arm64).
+mod udp_cork {
+    use super::*;
+
+    const EAGAIN: u64 = (-11i64) as u64;
+    const EINVAL: u64 = (-22i64) as u64;
+    const EMSGSIZE: u64 = (-90i64) as u64;
+    const ENOPROTOOPT: u64 = (-92i64) as u64;
+    const EFAULT: u64 = (-14i64) as u64;
+    const MSG_MORE: u64 = 0x8000;
+    const MSG_DONTWAIT: u64 = 0x40;
+    const SOL_UDP: u64 = 17;
+    const UDP_CORK: u64 = 1;
+    /// What datagrams are sent from and read into, mapped by [`space`].
+    const OUT: u64 = 0x4000_0000;
+    const INTO: u64 = OUT + 0x10_0000;
+
+    /// Maps [`OUT`] and [`INTO`].
+    pub(super) fn space(f: &mut Fixture) {
+        assert_eq!(f.ret(9, &[OUT, 0x20_0000, 3, 0x32, u64::MAX, 0]), OUT);
+    }
+
+    /// A UDP socket of `family` bound on the loopback; its address is at
+    /// `name`, and its length returned.
+    pub(super) fn receiver(f: &mut Fixture, family: u64, name: u64) -> (u64, u64) {
+        let mut address = [0u8; 28];
+        address[0] = family as u8;
+        let length = if family == 2 {
+            address[4..8].copy_from_slice(&[127, 0, 0, 1]);
+            16
+        } else {
+            address[23] = 1;
+            28
+        };
+        f.mem.write(GuestAddr(name), &address).unwrap();
+        let rx = f.ret(41, &[family, 2, 0]);
+        let big = DATA + 0x100;
+        f.mem
+            .write(GuestAddr(big), &(4i32 << 20).to_le_bytes())
+            .unwrap();
+        assert_eq!(f.ret(54, &[rx, 1, 8, big, 4]), 0);
+        assert_eq!(f.ret(49, &[rx, name, length]), 0);
+        f.mem
+            .write(GuestAddr(name + 28), &(length as u32).to_le_bytes())
+            .unwrap();
+        assert_eq!(f.ret(51, &[rx, name, name + 28]), 0);
+        (rx, length)
+    }
+    /// The lengths of the datagrams waiting on `fd`, then the error that
+    /// ends them.
+    pub(super) fn drain(f: &mut Fixture, fd: u64) -> Vec<u64> {
+        let mut got = Vec::new();
+        loop {
+            let n = f.ret(45, &[fd, INTO, 0x1_0000, MSG_DONTWAIT, 0, 0]);
+            got.push(n);
+            if (n as i64) < 0 {
+                return got;
+            }
+        }
+    }
+    fn send(f: &mut Fixture, fd: u64, len: u64, flags: u64, to: (u64, u64)) -> u64 {
+        f.ret(44, &[fd, OUT, len, flags, to.0, to.1])
+    }
+    fn set(f: &mut Fixture, fd: u64, name: u64, value: i32, len: u64) -> u64 {
+        let at = DATA + 0x200;
+        f.mem.write(GuestAddr(at), &value.to_le_bytes()).unwrap();
+        f.ret(54, &[fd, SOL_UDP, name, at, len])
+    }
+    /// getsockopt's result, the 4 bytes at its value, which start as -7,
+    /// and the length it gives.
+    fn get(f: &mut Fixture, fd: u64, name: u64, len: u32) -> (u64, i32, u32) {
+        let at = DATA + 0x210;
+        f.mem.write(GuestAddr(at), &(-7i32).to_le_bytes()).unwrap();
+        f.mem.write(GuestAddr(at + 8), &len.to_le_bytes()).unwrap();
+        let ret = f.ret(55, &[fd, SOL_UDP, name, at, at + 8]);
+        let (mut value, mut len) = ([0; 4], [0; 4]);
+        f.mem.read(GuestAddr(at), &mut value).unwrap();
+        f.mem.read(GuestAddr(at + 8), &mut len).unwrap();
+        (ret, i32::from_le_bytes(value), u32::from_le_bytes(len))
+    }
+    /// A fixture whose kernel has a network.
+    pub(super) fn networked() -> Fixture {
+        let mut f = fixture();
+        f.kernel = Kernel::new(f.host.clone()).with_network(crate::NetworkPolicy::new());
+        space(&mut f);
+        f
+    }
+    fn udp(f: &mut Fixture, family: u64) -> u64 {
+        f.ret(41, &[family, 2, 0])
+    }
+
+    /// `MSG_MORE` holds a datagram back, and the next send without it
+    /// adds its bytes and sends it where the first was to go.
+    #[test]
+    fn a_send_without_more_sends_what_waits_where_it_was_to_go() {
+        let mut f = networked();
+        let (a, al) = receiver(&mut f, 2, DATA + 0x400);
+        let (b, bl) = receiver(&mut f, 2, DATA + 0x480);
+        let tx = udp(&mut f, 2);
+        assert_eq!(send(&mut f, tx, 2, MSG_MORE, (DATA + 0x400, al)), 2);
+        assert_eq!(drain(&mut f, a), [EAGAIN]);
+        assert_eq!(send(&mut f, tx, 3, 0, (DATA + 0x480, bl)), 3);
+        assert_eq!(drain(&mut f, a), [5, EAGAIN]);
+        assert_eq!(drain(&mut f, b), [EAGAIN]);
+    }
+
+    /// `UDP_CORK` holds sends back until it is cleared, which sends them
+    /// as one; cleared with nothing waiting, it sends nothing. A send of
+    /// nothing with `MSG_MORE` waits, and one of nothing after it sends a
+    /// datagram of nothing.
+    #[test]
+    fn udp_cork_holds_sends_until_it_is_cleared() {
+        let mut f = networked();
+        let (a, al) = receiver(&mut f, 2, DATA + 0x400);
+        let (b, bl) = receiver(&mut f, 2, DATA + 0x480);
+        let tx = udp(&mut f, 2);
+        assert_eq!(set(&mut f, tx, UDP_CORK, 1, 4), 0);
+        assert_eq!(get(&mut f, tx, UDP_CORK, 4), (0, 1, 4));
+        assert_eq!(send(&mut f, tx, 5, 0, (DATA + 0x400, al)), 5);
+        assert_eq!(send(&mut f, tx, 7, 0, (DATA + 0x480, bl)), 7);
+        assert_eq!(drain(&mut f, a), [EAGAIN]);
+        assert_eq!(set(&mut f, tx, UDP_CORK, 0, 4), 0);
+        assert_eq!(drain(&mut f, a), [12, EAGAIN]);
+        assert_eq!(drain(&mut f, b), [EAGAIN]);
+        assert_eq!(get(&mut f, tx, UDP_CORK, 4), (0, 0, 4));
+
+        assert_eq!(set(&mut f, tx, UDP_CORK, 1, 4), 0);
+        assert_eq!(set(&mut f, tx, UDP_CORK, 0, 4), 0);
+        assert_eq!(drain(&mut f, a), [EAGAIN]);
+        assert_eq!(send(&mut f, tx, 0, MSG_MORE, (DATA + 0x400, al)), 0);
+        assert_eq!(drain(&mut f, a), [EAGAIN]);
+        assert_eq!(send(&mut f, tx, 0, 0, (DATA + 0x400, al)), 0);
+        assert_eq!(drain(&mut f, a), [0, EAGAIN]);
+    }
+
+    /// Past the most a datagram holds, a send that would add to one is
+    /// `EMSGSIZE` and drops what waits: 65507 bytes for IPv4, and an
+    /// IPv6 one holds more than 65488.
+    #[test]
+    fn a_send_past_the_most_a_datagram_holds_drops_what_waits() {
+        let mut f = networked();
+        let (a, al) = receiver(&mut f, 2, DATA + 0x400);
+        let tx = udp(&mut f, 2);
+        let big = DATA + 0x100;
+        f.mem
+            .write(GuestAddr(big), &(4i32 << 20).to_le_bytes())
+            .unwrap();
+        assert_eq!(f.ret(54, &[tx, 1, 7, big, 4]), 0);
+        assert_eq!(send(&mut f, tx, 65000, MSG_MORE, (DATA + 0x400, al)), 65000);
+        assert_eq!(send(&mut f, tx, 507, MSG_MORE, (DATA + 0x400, al)), 507);
+        assert_eq!(send(&mut f, tx, 1, MSG_MORE, (DATA + 0x400, al)), EMSGSIZE);
+        assert_eq!(drain(&mut f, a), [EAGAIN]);
+        assert_eq!(send(&mut f, tx, 4, 0, (DATA + 0x400, al)), 4);
+        assert_eq!(drain(&mut f, a), [4, EAGAIN]);
+
+        let (a6, al6) = receiver(&mut f, 10, DATA + 0x500);
+        let tx6 = udp(&mut f, 10);
+        assert_eq!(f.ret(54, &[tx6, 1, 7, big, 4]), 0);
+        assert_eq!(
+            send(&mut f, tx6, 65000, MSG_MORE, (DATA + 0x500, al6)),
+            65000
+        );
+        assert_eq!(send(&mut f, tx6, 487, MSG_MORE, (DATA + 0x500, al6)), 487);
+        assert_eq!(send(&mut f, tx6, 1, MSG_MORE, (DATA + 0x500, al6)), 1);
+        assert_eq!(send(&mut f, tx6, 0, 0, (DATA + 0x500, al6)), 0);
+        assert_eq!(drain(&mut f, a6), [65488, EAGAIN]);
+    }
+
+    /// What waits is dropped as the socket closes; a connect makes the
+    /// connected address where it goes, and a disconnect leaves that.
+    #[test]
+    fn what_waits_goes_where_a_connect_says_and_not_after_a_close() {
+        let mut f = networked();
+        let (a, al) = receiver(&mut f, 2, DATA + 0x400);
+        let (b, bl) = receiver(&mut f, 2, DATA + 0x480);
+        let tx = udp(&mut f, 2);
+        assert_eq!(send(&mut f, tx, 9, MSG_MORE, (DATA + 0x400, al)), 9);
+        assert_eq!(f.ret(3, &[tx]), 0);
+        assert_eq!(drain(&mut f, a), [EAGAIN]);
+
+        let tx = udp(&mut f, 2);
+        assert_eq!(send(&mut f, tx, 9, MSG_MORE, (DATA + 0x400, al)), 9);
+        assert_eq!(f.ret(42, &[tx, DATA + 0x480, bl]), 0);
+        assert_eq!(drain(&mut f, a), [EAGAIN]);
+        assert_eq!(drain(&mut f, b), [EAGAIN]);
+        assert_eq!(send(&mut f, tx, 2, 0, (0, 0)), 2);
+        assert_eq!(drain(&mut f, a), [EAGAIN]);
+        assert_eq!(drain(&mut f, b), [11, EAGAIN]);
+        assert_eq!(send(&mut f, tx, 4, MSG_MORE, (0, 0)), 4);
+        f.mem.write(GuestAddr(DATA + 0x600), &[0u8; 16]).unwrap();
+        assert_eq!(f.ret(42, &[tx, DATA + 0x600, 16]), 0);
+        assert_eq!(drain(&mut f, a), [EAGAIN]);
+        assert_eq!(drain(&mut f, b), [EAGAIN]);
+        assert_eq!(send(&mut f, tx, 1, 0, (DATA + 0x400, al)), 1);
+        assert_eq!(drain(&mut f, a), [EAGAIN]);
+        assert_eq!(drain(&mut f, b), [5, EAGAIN]);
+    }
+
+    /// An IPv6 socket's datagram to an IPv4 address takes what its later
+    /// sends to IPv6 ones add; one to an IPv6 address takes nothing from a
+    /// send to an IPv4 one (`EINVAL`).
+    #[test]
+    fn an_ipv6_socket_adds_to_an_ipv4_datagram_but_not_the_other_way() {
+        let mut f = networked();
+        let (a, al) = receiver(&mut f, 2, DATA + 0x400);
+        let (a6, al6) = receiver(&mut f, 10, DATA + 0x500);
+        let _ = al;
+        let mut port = [0; 2];
+        f.mem.read(GuestAddr(DATA + 0x402), &mut port).unwrap();
+        let mut mapped = [0u8; 28];
+        mapped[0] = 10;
+        mapped[2..4].copy_from_slice(&port);
+        mapped[18] = 0xff;
+        mapped[19] = 0xff;
+        mapped[20..24].copy_from_slice(&[127, 0, 0, 1]);
+        f.mem.write(GuestAddr(DATA + 0x600), &mapped).unwrap();
+        let tx = udp(&mut f, 10);
+        assert_eq!(send(&mut f, tx, 3, MSG_MORE, (DATA + 0x600, 28)), 3);
+        assert_eq!(send(&mut f, tx, 4, 0, (DATA + 0x500, al6)), 4);
+        assert_eq!(drain(&mut f, a), [7, EAGAIN]);
+        assert_eq!(drain(&mut f, a6), [EAGAIN]);
+        assert_eq!(send(&mut f, tx, 3, MSG_MORE, (DATA + 0x500, al6)), 3);
+        assert_eq!(send(&mut f, tx, 4, 0, (DATA + 0x600, 28)), EINVAL);
+        assert_eq!(drain(&mut f, a), [EAGAIN]);
+        assert_eq!(drain(&mut f, a6), [EAGAIN]);
+    }
+
+    /// Shut down for writing, a socket still adds to what waits and sends
+    /// it, as only a datagram's first buffer checks.
+    #[test]
+    fn a_socket_shut_for_writing_still_adds_to_what_waits() {
+        let mut f = networked();
+        let (a, al) = receiver(&mut f, 2, DATA + 0x400);
+        let tx = udp(&mut f, 2);
+        assert_eq!(f.ret(42, &[tx, DATA + 0x400, al]), 0);
+        assert_eq!(send(&mut f, tx, 9, MSG_MORE, (0, 0)), 9);
+        assert_eq!(f.ret(48, &[tx, 1]), 0);
+        assert_eq!(drain(&mut f, a), [EAGAIN]);
+        assert_eq!(send(&mut f, tx, 2, 0, (0, 0)), 2);
+        assert_eq!(set(&mut f, tx, UDP_CORK, 0, 4), 0);
+        assert_eq!(drain(&mut f, a), [11, EAGAIN]);
+    }
+
+    /// `UDP_CORK` takes an `int` of at least 4 bytes, and gives up to 4;
+    /// other UDP options are refused, and a TCP socket has none.
+    #[test]
+    fn udp_cork_takes_an_int_and_other_udp_options_are_refused() {
+        let mut f = networked();
+        let tx = udp(&mut f, 2);
+        assert_eq!(set(&mut f, tx, UDP_CORK, 1, 2), EINVAL);
+        assert_eq!(set(&mut f, tx, UDP_CORK, 1, 8), 0);
+        assert_eq!(get(&mut f, tx, UDP_CORK, 2), (0, -65535, 2));
+        assert_eq!(get(&mut f, tx, UDP_CORK, 0), (0, -7, 0));
+        assert_eq!(set(&mut f, tx, 99, 1, 4), ENOPROTOOPT);
+        assert_eq!(get(&mut f, tx, 99, 4), (ENOPROTOOPT, -7, 4));
+        assert_eq!(set(&mut f, tx, UDP_CORK, 7, 4), 0);
+        assert_eq!(get(&mut f, tx, UDP_CORK, 4), (0, 1, 4));
+        let tcp = f.ret(41, &[2, 1, 0]);
+        assert_eq!(set(&mut f, tcp, UDP_CORK, 1, 4), ENOPROTOOPT);
+    }
+
+    /// What a send adds to a waiting datagram goes in its thread's page
+    /// fragment, which holds the page while it waits and until it is read,
+    /// and lets it go once dropped: a TCP send faulting at 28672 counts
+    /// from there. A datagram first long enough to be paged starts there.
+    #[test]
+    fn what_a_send_adds_holds_its_thread_s_page() {
+        const MSG_DONTWAIT: u64 = 0x40;
+        #[derive(Clone, Copy, Debug)]
+        enum Then {
+            Wait,
+            Send,
+            Read,
+            Close,
+        }
+        for (first, adds, then, sent) in [
+            (100, &[][..], Then::Wait, EFAULT),
+            (100, &[8000][..], Then::Wait, 24768),
+            (100, &[8000][..], Then::Send, 24768),
+            (100, &[8000][..], Then::Read, EFAULT),
+            (100, &[8000, 3000][..], Then::Wait, 21768),
+            (20000, &[3000][..], Then::Wait, 9768),
+            (100, &[8000][..], Then::Close, EFAULT),
+        ] {
+            let case = format!("{first} {adds:?} {then:?}");
+            let mut f = fixture();
+            let (b, b_peer) = transmit_stamps::connected(&mut f, 0);
+            space(&mut f);
+            let (rx, al) = receiver(&mut f, 2, DATA + 0x400);
+            let big = DATA + 0x100;
+            let tx = udp(&mut f, 2);
+            for socket in [tx, b, b_peer] {
+                assert_eq!(f.ret(54, &[socket, 1, 7, big, 4]), 0);
+                assert_eq!(f.ret(54, &[socket, 1, 8, big, 4]), 0);
+            }
+            let base = f.ret(9, &[0, 0x10_0000, 3, 0x22, u64::MAX, 0]);
+            let to = (DATA + 0x400, al);
+            let datagram = |f: &mut Fixture, len: u64, flags: u64| {
+                f.ret(44, &[tx, base, len, flags, to.0, to.1])
+            };
+            assert_eq!(datagram(&mut f, first, MSG_MORE), first, "{case}");
+            for (i, &add) in adds.iter().enumerate() {
+                let last = i + 1 == adds.len() && matches!(then, Then::Send | Then::Read);
+                let flags = if last { 0 } else { MSG_MORE };
+                assert_eq!(datagram(&mut f, add, flags), add, "{case}");
+            }
+            match then {
+                Then::Read => assert_eq!(drain(&mut f, rx)[0], first + 8000, "{case}"),
+                Then::Close => assert_eq!(f.ret(3, &[tx]), 0),
+                _ => {}
+            }
+            assert_eq!(f.ret(10, &[base + 28672, 0x1000, 0]), 0);
+            let got = f.ret(44, &[b, base, 28672 + 8192, MSG_DONTWAIT, 0, 0]);
+            assert_eq!(got, sent, "{case}");
+        }
+    }
+}

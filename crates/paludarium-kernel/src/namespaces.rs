@@ -492,7 +492,8 @@ impl Namespace {
             mount_namespace: (self.kind == Kind::Mnt).then(|| self.id()),
             instance: 0,
             kept: Some(paludarium_vfs::Kept(
-                Arc::clone(self) as Arc<dyn std::any::Any + Send + Sync>
+                Arc::clone(self) as Arc<dyn std::any::Any + Send + Sync>,
+                None,
             )),
             backing: None,
         }

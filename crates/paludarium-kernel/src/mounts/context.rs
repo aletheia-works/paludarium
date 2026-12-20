@@ -85,13 +85,14 @@ enum Purpose {
         made: Option<Made>,
     },
     /// The superblock of mount `mount` (`FS_CONTEXT_FOR_RECONFIGURE`), and
-    /// the options asked of it. `held` keeps the mount table of the
+    /// the options asked of it, a proc file system's own in `proc`. `held` keeps the mount table of the
     /// namespace `FSMOUNT_NAMESPACE` made, and is never read: it only keeps
     /// the table, where the mount is found, alive after the namespace has
     /// ended, as Linux's context holds the superblock.
     Reconfigure {
         mount: u64,
         asked: Box<Tmpfs>,
+        proc: Box<Procfs>,
         held: Option<Arc<paludarium_vfs::MountTable>>,
     },
 }
@@ -279,6 +280,7 @@ fn fspick(c: &mut Context<'_>, dfd: u64, ptr: u64, flags: u64) -> Result<u64, Er
     let purpose = Purpose::Reconfigure {
         mount: target.id,
         asked: Box::new(Tmpfs::fresh(c, None)),
+        proc: Box::new(Procfs::fresh(None)),
         held: None,
     };
     let context = FsContext::new(purpose, Phase::ReconfParams, true);
@@ -363,8 +365,9 @@ fn fsconfig(c: &mut Context<'_>, a: [u64; 6]) -> Result<u64, Errno> {
     // `finish_clean_context`: a context mounted or reconfigured gathers
     // parameters for the next reconfiguration.
     if state.phase == Phase::AwaitingReconf {
-        if let Purpose::Reconfigure { asked, .. } = &mut state.purpose {
+        if let Purpose::Reconfigure { asked, proc, .. } = &mut state.purpose {
             **asked = Tmpfs::fresh(c, None);
+            **proc = Procfs::fresh(None);
         }
         state.phase = Phase::ReconfParams;
     }
@@ -412,9 +415,15 @@ fn fsconfig(c: &mut Context<'_>, a: [u64; 6]) -> Result<u64, Errno> {
                 Purpose::Mount {
                     options: Options::Proc(options),
                     ..
-                } => options.parse(&key, value),
+                } => options.parse(c, &key, value, false),
                 Purpose::Reconfigure { asked, .. } if kind == "tmpfs" => {
                     asked.parse(c, &key, value)
+                }
+                Purpose::Reconfigure { asked, proc, .. } if kind == procfs::KIND => {
+                    let parsed = proc.parse(c, &key, value, true);
+                    asked.sb_set = proc.sb_set;
+                    asked.sb_clear = proc.sb_clear;
+                    parsed
                 }
                 // A BPF file system parses into a context its reconfigure
                 // drops, the common flags aside.
@@ -508,7 +517,10 @@ fn reconfigure(c: &Context<'_>, state: &mut State) -> Result<u64, Errno> {
     if state.phase != Phase::ReconfParams {
         return Err(EBUSY);
     }
-    let Purpose::Reconfigure { mount, asked, .. } = &state.purpose else {
+    let Purpose::Reconfigure {
+        mount, asked, proc, ..
+    } = &state.purpose
+    else {
         return Err(EBUSY);
     };
     let Some(found) = c.files.namespaced().target_of(*mount) else {
@@ -520,7 +532,8 @@ fn reconfigure(c: &Context<'_>, state: &mut State) -> Result<u64, Errno> {
         return Err(Errno::EPERM);
     }
     let asked = (**asked).clone();
-    let result = changed(c, &found, &asked);
+    let proc = (found.kind == procfs::KIND).then(|| (**proc).clone());
+    let result = changed(c, &found, &asked, proc.as_ref());
     match result {
         Ok(()) => {
             state.phase = Phase::AwaitingReconf;
@@ -535,8 +548,13 @@ fn reconfigure(c: &Context<'_>, state: &mut State) -> Result<u64, Errno> {
 }
 
 /// `reconfigure_super` of `found`'s superblock with the flags `asked`
-/// named, and its options.
-fn changed(c: &Context<'_>, found: &Target, asked: &Tmpfs) -> Result<(), Refused> {
+/// named, and its options (a proc file system's in `proc`).
+fn changed(
+    c: &Context<'_>,
+    found: &Target,
+    asked: &Tmpfs,
+    proc: Option<&Procfs>,
+) -> Result<(), Refused> {
     let mask = asked.sb_set | asked.sb_clear;
     if mask & !MS_RMT_MASK != 0 {
         return Err(Errno::EINVAL.into());
@@ -546,7 +564,7 @@ fn changed(c: &Context<'_>, found: &Target, asked: &Tmpfs) -> Result<(), Refused
     } else {
         found.read_only.superblock
     };
-    reconfigure_superblock(c, found, asked, read_only, mask, asked.sb_set, None)
+    reconfigure_superblock(c, found, (asked, proc), read_only, mask, asked.sb_set, None)
 }
 
 /// `fsmount(fs_fd, flags, attr_flags)`, as Linux master's: the flags
@@ -646,6 +664,7 @@ fn fsmount(c: &mut Context<'_>, fd: u64, flags: u64, attrs: u64) -> Result<u64, 
     state.purpose = Purpose::Reconfigure {
         mount: id,
         asked: Box::new(Tmpfs::fresh(c, None)),
+        proc: Box::new(Procfs::fresh(None)),
         held: None,
     };
     state.phase = Phase::AwaitingReconf;

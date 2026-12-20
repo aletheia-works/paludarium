@@ -9,14 +9,102 @@
 //! contents take it when they are opened. The kernel's own `/proc`, and a
 //! path that came through no such mount, shows the first PID namespace.
 use std::cell::RefCell;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 
 use crate::namespaces::Namespace;
 
+/// `hidepid`'s values (`enum proc_hidepid`): every process's directory
+/// open to all, those of processes the reader may not trace (`ptrace`'s
+/// read mode) open to none but their names, or not there at all, and the
+/// last of those whatever the group.
+pub(crate) const HIDEPID_OFF: u32 = 0;
+pub(crate) const HIDEPID_NO_ACCESS: u32 = 1;
+pub(crate) const HIDEPID_INVISIBLE: u32 = 2;
+pub(crate) const HIDEPID_NOT_PTRACEABLE: u32 = 4;
+
+/// A proc file system's options (`proc_fs_info`): `hidepid`, the group
+/// (a kernel ID) whose members it does not hide processes from (`gid`),
+/// and whether it has the process directories alone (`subset=pid`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Options {
+    pub(crate) hidepid: u32,
+    pub(crate) gid: u32,
+    pub(crate) pid_only: bool,
+}
+impl Options {
+    /// What mountinfo shows of them after the common options
+    /// (`proc_show_options`): the group when it is not root's (as the first
+    /// user namespace numbers it), `hidepid` when it hides anything, and
+    /// `subset=pid`.
+    pub(crate) fn shown(&self) -> String {
+        let mut shown = String::new();
+        if self.gid != 0 {
+            let gid = if self.gid == u32::MAX {
+                65534
+            } else {
+                self.gid
+            };
+            shown.push_str(&format!(",gid={gid}"));
+        }
+        let hidepid = match self.hidepid {
+            HIDEPID_NO_ACCESS => Some("noaccess"),
+            HIDEPID_INVISIBLE => Some("invisible"),
+            HIDEPID_NOT_PTRACEABLE => Some("ptraceable"),
+            _ => None,
+        };
+        if let Some(hidepid) = hidepid {
+            shown.push_str(&format!(",hidepid={hidepid}"));
+        }
+        if self.pid_only {
+            shown.push_str(",subset=pid");
+        }
+        shown
+    }
+}
+
+/// What a proc file system keeps ([`paludarium_vfs::Kept`]): the PID
+/// namespace it shows, none for the kernel's own `/proc`, and its options,
+/// which a remount changes for every mount of it.
+#[derive(Debug, Default)]
+pub(crate) struct Super {
+    pid: Option<Arc<Namespace>>,
+    options: Mutex<Options>,
+}
+impl Super {
+    /// Its options as they are now.
+    pub(crate) fn options(&self) -> Options {
+        *self.options.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+    /// Its options become `options`.
+    pub(crate) fn set_options(&self, options: Options) {
+        *self.options.lock().unwrap_or_else(PoisonError::into_inner) = options;
+    }
+    /// The file system's [`paludarium_vfs::Kept`], which shows its options
+    /// in mountinfo.
+    pub(crate) fn kept(this: &Arc<Self>) -> paludarium_vfs::Kept {
+        let shown = Arc::clone(this);
+        paludarium_vfs::Kept(
+            Arc::clone(this) as Arc<dyn std::any::Any + Send + Sync>,
+            Some(Arc::new(move || shown.options().shown())),
+        )
+    }
+    /// The user namespace that owns it (`s_user_ns`): its PID
+    /// namespace's owner, the first one for the kernel's own `/proc`.
+    pub(crate) fn owner(&self) -> &Namespace {
+        self.pid
+            .as_deref()
+            .map_or(crate::users::first(), Namespace::owner)
+    }
+    /// The proc file system that `kept` is of, if it is one.
+    pub(crate) fn of(kept: &paludarium_vfs::Kept) -> Option<Arc<Self>> {
+        Arc::clone(&kept.0).downcast::<Self>().ok()
+    }
+}
+
 /// A proc file system's own: the PID namespace whose IDs and processes it
-/// shows, and its device. The namespace is kept as the file system keeps
-/// it ([`paludarium_vfs::Kept`]), which a descriptor holding this need not
-/// look into to be sent between threads.
+/// shows, its options, and its device. They are kept as the file system
+/// keeps them ([`paludarium_vfs::Kept`]), which a descriptor holding this
+/// need not look into to be sent between threads.
 #[derive(Debug)]
 pub(crate) struct View {
     pid: paludarium_vfs::Kept,
@@ -30,7 +118,15 @@ impl View {
     }
     /// Its PID namespace.
     pub(crate) fn space(&self) -> Option<&Namespace> {
-        self.pid.0.downcast_ref()
+        self.pid.0.downcast_ref::<Super>()?.pid.as_deref()
+    }
+    /// Its file system's options.
+    pub(crate) fn options(&self) -> Options {
+        self.pid
+            .0
+            .downcast_ref::<Super>()
+            .map(Super::options)
+            .unwrap_or_default()
     }
     /// The task (a global ID) that has `number` in its PID namespace
     /// (`find_pid_ns`).
@@ -45,7 +141,7 @@ impl View {
     /// the kernel's own `/proc`.
     pub(crate) fn of(instance: u64, kept: Option<&paludarium_vfs::Kept>) -> Option<Arc<Self>> {
         let pid = kept?.clone();
-        (instance != 0 && pid.0.is::<Namespace>()).then(|| {
+        (instance != 0 && pid.0.is::<Super>()).then(|| {
             Arc::new(Self {
                 pid,
                 device: instance,
@@ -57,11 +153,28 @@ impl View {
     pub(crate) fn kept_again(&self) -> paludarium_vfs::Kept {
         self.pid.clone()
     }
-    /// What a proc file system made by a process in PID namespace `pid`
-    /// keeps of it ([`paludarium_vfs::GeneratedSource::kept`]).
-    pub(crate) fn kept(pid: &Arc<Namespace>) -> paludarium_vfs::Kept {
-        paludarium_vfs::Kept(Arc::clone(pid) as Arc<dyn std::any::Any + Send + Sync>)
+    /// What a proc file system made by a process in PID namespace `pid`,
+    /// with `options`, keeps ([`paludarium_vfs::GeneratedSource::kept`]).
+    pub(crate) fn kept(pid: &Arc<Namespace>, options: Options) -> paludarium_vfs::Kept {
+        Super::kept(&Arc::new(Super {
+            pid: Some(Arc::clone(pid)),
+            options: Mutex::new(options),
+        }))
     }
+}
+
+/// The options of the `/proc` the running system call came through: the
+/// proc file system it reached, else the kernel's own (`files`').
+pub(crate) fn options(files: &crate::files::Files) -> Options {
+    current().map_or_else(|| files.proc_super.options(), |view| view.options())
+}
+/// Whether a `/proc` with `subset=pid` has the name `name` at its top:
+/// `self`, `thread-self` and the processes' numbers
+/// (`proc_root_lookup`, `proc_pid_lookup`).
+pub(crate) fn in_subset(name: &[u8]) -> bool {
+    name == b"self"
+        || name == b"thread-self"
+        || !name.is_empty() && name.iter().all(u8::is_ascii_digit)
 }
 
 thread_local! {

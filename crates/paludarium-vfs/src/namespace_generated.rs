@@ -55,9 +55,14 @@ impl std::fmt::Debug for GeneratedBacking {
         f.write_str("GeneratedBacking")
     }
 }
-/// What the kernel keeps with a file system it makes the files of.
+/// What the kernel keeps with a file system it makes the files of, and
+/// what shows the file system's own options in mountinfo as they are now
+/// (`,hidepid=invisible`), none for no options of its own.
 #[derive(Clone)]
-pub struct Kept(pub Arc<dyn std::any::Any + Send + Sync>);
+pub struct Kept(
+    pub Arc<dyn std::any::Any + Send + Sync>,
+    pub Option<Arc<dyn Fn() -> String + Send + Sync>>,
+);
 impl std::fmt::Debug for Kept {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str("Kept")

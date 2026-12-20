@@ -6,6 +6,9 @@ use paludarium_types::Errno;
 use paludarium_vfs::mount_flags as mnt;
 
 use super::{Refused, Value, common_flag};
+use crate::proc_mounts::{
+    HIDEPID_INVISIBLE, HIDEPID_NO_ACCESS, HIDEPID_NOT_PTRACEABLE, HIDEPID_OFF, Options,
+};
 use crate::syscalls::Context;
 
 /// Its type's name, as `mount` takes it and mountinfo shows it.
@@ -13,13 +16,23 @@ pub(super) const KIND: &str = "proc";
 const CAP_SYS_ADMIN: u64 = 21;
 const MS_RDONLY: u64 = 1;
 
-/// What a mount was asked for: its source and the superblock flags the
-/// options set and clear.
+/// What a mount was asked for: its source, the superblock flags the
+/// options set and clear, and proc's own options with those it named
+/// (`proc_fs_context`'s `mask`).
 #[derive(Clone)]
 pub(super) struct Procfs {
     source: Option<Vec<u8>>,
-    sb_set: u64,
-    sb_clear: u64,
+    pub(super) sb_set: u64,
+    pub(super) sb_clear: u64,
+    asked: Options,
+    named: Named,
+}
+/// The options of proc's own a mount or a remount named.
+#[derive(Clone, Copy, Default)]
+struct Named {
+    gid: bool,
+    hidepid: bool,
+    subset: bool,
 }
 impl Procfs {
     /// The options before any is parsed (`proc_init_fs_context`).
@@ -28,21 +41,101 @@ impl Procfs {
             source,
             sb_set: 0,
             sb_clear: 0,
+            asked: Options::default(),
+            named: Named::default(),
         }
     }
-    /// One parameter (`vfs_parse_fs_param`): a common superblock flag, then
-    /// proc's own (`proc_parse_param`), then the source; any other is
-    /// `EINVAL` (`proc: Unknown parameter`). `hidepid`, `gid` and `subset`,
-    /// which hide other processes' directories or the files that are not
-    /// theirs, are not supported (`EOPNOTSUPP`).
-    pub(super) fn parse(&mut self, key: &[u8], value: Value<'_>) -> Result<(), Refused> {
+    /// One parameter (`vfs_parse_fs_param`) of a new mount, or of a
+    /// remount with `reconfigure`: a common superblock flag, then proc's own
+    /// (`proc_parse_param`), then the source; any other is `EINVAL`
+    /// (`proc: Unknown parameter`). `gid` is a number (`fs_param_is_u32`),
+    /// the group as the caller's user namespace maps it, which no mapping
+    /// leaves no one's; `hidepid` a number of `0`, `1`, `2` or `4`, or the
+    /// name of one; `subset` names `pid` alone; each needs a value, not
+    /// empty (`Bad value`). `pidns` cannot change on a remount (`EBUSY`),
+    /// and a new mount with it, which would show another PID namespace, is
+    /// not supported (`EOPNOTSUPP`).
+    pub(super) fn parse(
+        &mut self,
+        c: &Context<'_>,
+        key: &[u8],
+        value: Value<'_>,
+        reconfigure: bool,
+    ) -> Result<(), Refused> {
         if let Some((on, off)) = common_flag(key) {
             self.sb_set = (self.sb_set | on) & !off;
             self.sb_clear = (self.sb_clear | off) & !on;
             return Ok(());
         }
+        let bad = || {
+            Refused::plain(format!(
+                "proc: Bad value for '{}'",
+                String::from_utf8_lossy(key)
+            ))
+        };
+        let string = || match value {
+            Value::String(text) if !text.is_empty() => Ok(text),
+            _ => Err(bad()),
+        };
         match key {
-            b"hidepid" | b"gid" | b"subset" => Err(Errno::EOPNOTSUPP.into()),
+            b"gid" => {
+                let id = crate::kstrto::uint(string()?, 0).map_err(|_| bad())?;
+                // make_kgid in the caller's user namespace, INVALID_GID for
+                // an ID it does not map.
+                self.asked.gid = c
+                    .process
+                    .credentials
+                    .user
+                    .kernel_of(crate::users::Ids::Group, id)
+                    .unwrap_or(u32::MAX);
+                self.named.gid = true;
+                Ok(())
+            }
+            b"hidepid" => {
+                let text = string()?;
+                let unknown = || {
+                    Refused::plain(format!(
+                        "proc: unknown value of hidepid - {}",
+                        String::from_utf8_lossy(text)
+                    ))
+                };
+                self.asked.hidepid = match crate::kstrto::uint(text, 0) {
+                    Ok(
+                        number @ (HIDEPID_OFF
+                        | HIDEPID_NO_ACCESS
+                        | HIDEPID_INVISIBLE
+                        | HIDEPID_NOT_PTRACEABLE),
+                    ) => number,
+                    Ok(_) => return Err(unknown()),
+                    Err(_) => match text {
+                        b"off" => HIDEPID_OFF,
+                        b"noaccess" => HIDEPID_NO_ACCESS,
+                        b"invisible" => HIDEPID_INVISIBLE,
+                        b"ptraceable" => HIDEPID_NOT_PTRACEABLE,
+                        _ => return Err(unknown()),
+                    },
+                };
+                self.named.hidepid = true;
+                Ok(())
+            }
+            b"subset" => {
+                for name in string()?.split(|&b| b == b',').filter(|n| !n.is_empty()) {
+                    if name != b"pid" {
+                        return Err(Refused::plain(format!(
+                            "proc: unsupported subset option - {}",
+                            String::from_utf8_lossy(name)
+                        )));
+                    }
+                    self.asked.pid_only = true;
+                }
+                self.named.subset = true;
+                Ok(())
+            }
+            b"pidns" if reconfigure => Err(Refused {
+                errno: Errno(16),
+                message: "proc: cannot reconfigure pidns for existing procfs".into(),
+            }),
+            b"pidns" => Err(Errno::EOPNOTSUPP.into()),
             // vfs_parse_fs_param_source.
             b"source" => {
                 let Value::String(value) = value else {
@@ -59,6 +152,25 @@ impl Procfs {
                 String::from_utf8_lossy(key)
             ))),
         }
+    }
+    /// `proc_apply_options`: the options a file system that had `old`
+    /// takes from those named, on a remount with `reconfigure`, where
+    /// `subset` may not change (`EINVAL`).
+    pub(super) fn applied(&self, old: Options, reconfigure: bool) -> Result<Options, Refused> {
+        if reconfigure && self.named.subset && self.asked.pid_only != old.pid_only {
+            return Err(Refused::plain("proc: subset=pid cannot be changed".into()));
+        }
+        let mut new = old;
+        if self.named.gid {
+            new.gid = self.asked.gid;
+        }
+        if self.named.hidepid {
+            new.hidepid = self.asked.hidepid;
+        }
+        if self.named.subset {
+            new.pid_only = self.asked.pid_only;
+        }
+        Ok(new)
     }
     /// `do_new_mount` and `do_new_mount_fc` of the parsed options on the
     /// resolved `target`, with the superblock flags `sb_flags` and the mount
@@ -97,7 +209,8 @@ impl Procfs {
             return Err(Errno::EOPNOTSUPP);
         }
         let read_only = self.read_only(sb_flags);
-        let root = crate::files::proc_root(c, mount_flags, &namespaces.pid)?;
+        let options = self.applied(Options::default(), false)?;
+        let root = crate::files::proc_root(c, mount_flags, &namespaces.pid, options)?;
         let source = self.source.unwrap_or_else(|| b"none".to_vec());
         namespaced.mount_generated(target, root, source, locks, read_only)?;
         Ok(0)
@@ -145,7 +258,8 @@ impl Procfs {
         }
         let read_only = self.read_only(0);
         let pid = c.group.namespaces(c.tid).pid.clone();
-        let root = crate::files::proc_root(c, mount_flags, &pid)?;
+        let options = self.applied(Options::default(), false)?;
+        let root = crate::files::proc_root(c, mount_flags, &pid, options)?;
         let source = self.source.unwrap_or_else(|| b"none".to_vec());
         let (point, pin, id, _) = c
             .files

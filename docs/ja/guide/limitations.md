@@ -1462,11 +1462,14 @@ paludarium は、まだ若いプロジェクトです。次のことは、今は
   - スワップとクォータはありません。ホストのファイルへの `swapon` は `EINVAL` を返します。
     ext4 の上の Linux は、スワップの署名のあるファイルならスワップに使います。ホストの
     ファイルへの `quotactl_fd` は `ENOSYS` を返しますが、ext4 なら答えを返します。
-  - `/dev` のマウントし直し（`MS_REMOUNT`）は、オプションがあってもなくても
-    `EOPNOTSUPP` を返します。Linux は devtmpfs を tmpfs として設定し直し、udev が渡す
-    `size=` と `nr_inodes=` を受け付けます。そのあとの `statfs` と `ustat` は、その制限と
-    残りを返します。これは実装中です。それまでの `/dev` はカーネルがマウントしたままの
-    制限のないもので、ブロックも inode も 0 を返します。Linux のそのマウントと同じです。
+  - `/dev` は、カーネルが起動のときにマウントするままの、大きさにも inode にも上限のない
+    devtmpfs です。`statfs` と `ustat` はブロックも inode も 0 を返し、マウントし直し
+    （`MS_REMOUNT`）は `size=0` と `nr_inodes=0` を受け付けますが、上限を付けるのは断ります
+    （`EINVAL`、"Cannot retroactively limit"）。Linux master のそのマウントと同じです。実機の
+    `/dev` によくある上限は、ユーザー空間（Ubuntu の initramfs や systemd）が最初に `size=` と
+    `nr_inodes=` を付けてマウントしたもので、マウントし直しで付くものではありません。そこでは
+    マウントし直しで上限を変えられます。mountinfo は `/dev` の tmpfs のオプションを示さず、
+    Linux では同じスーパーブロックになる型 `devtmpfs` の新しいマウントは `ENODEV` です。そのマウントは実装中です。
   - ファイルハンドル（`name_to_handle_at` と、`/proc/self/fdinfo` にある inotify の
     ウォッチのもの）の世代は 0（memfd では 1）です。tmpfs は inode ごとに乱数で選びます。ホストの
     ディレクトリのファイルは NFS のエクスポートがないファイルシステムのものとして扱います
@@ -1576,8 +1579,8 @@ paludarium は、まだ若いプロジェクトです。次のことは、今は
   確認を通ったあと、生成される `/proc` や `/dev`（とその中のファイル。`/dev/shm` とその下を除く）へのほかのマウントやその移動、
   proc ファイルシステムや `/proc` と `/dev` に
   生成されるもののバインドマウントに付ける `nosymfollow`（それを含む木への
-  `mount_setattr` も）、proc 自身のオプション
-  （`hidepid`、`gid`、`subset`）、`/proc` や `/dev` のリンク自身の `open_tree` の写し
+  `mount_setattr` も）、新しい proc ファイルシステムの
+  `pidns`、`/proc` や `/dev` のリンク自身の `open_tree` の写し
   （`AT_SYMLINK_NOFOLLOW`）、`/proc` や `/dev` をルートにした名前空間
   （`OPEN_TREE_NAMESPACE` と、proc ファイルシステムの `FSMOUNT_NAMESPACE`）は
   `EOPNOTSUPP` で、プログラムはできないことを知れます。`mount` で `/proc` に作った proc
@@ -1695,6 +1698,11 @@ paludarium は、まだ若いプロジェクトです。次のことは、今は
   マウントも同じです。そのパスがもうそのファイルのファイルシステムに届かない（その後に
   名前が変わった、置き換わった）とき、イベントはそのファイルシステムの最初のマウントの
   ものになります。
+- **`hidepid=noaccess` とプロセスのディレクトリそのもの**：これを付けると、隠す相手の読み手には、
+  プロセスのディレクトリの中の名前は Linux と同じく `EPERM` です。ただし、そのディレクトリ
+  そのものはその読み手でも開けて一覧でき、Linux では断られます（`EPERM`、
+  `proc_pid_permission`）。これは実装中です。残りは単体テストで確かめ、差分テストはゲスト自身の proc
+  ファイルシステムで `hidepid` を比べます。
 - **`mountinfo` と `mounts` のポーリングの、Linux 7.0 と違うところ**：Linux master と同じく
   （0ae44a20835e）、`mount` で変えた伝播の種類と、`MOVE_MOUNT_SET_GROUP` で変えたピア
   グループも、変化として知らせます。CI のランナーの Linux 7.0 には、この変更が入ったもの

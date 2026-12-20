@@ -3128,8 +3128,8 @@ master の動作を確かめており、本物のカーネルとは比べてい�
 
 - 型が `proc` の `mount` は、Linux の `fs/proc/root.c` と同じく、新しい proc ファイルシステムを
   作ります。型までの確認は同じで、そのあと次を確かめます。共通の `sync`、`dirsync`、`lazytime`、
-  `mand`、`ro` とその反対と `source` のほかのオプションは `EINVAL` です（proc 自身の
-  `hidepid`、`gid`、`subset` はできず、`EOPNOTSUPP` です）。呼び出し元の PID 名前空間を持つ
+  `mand`、`ro` とその反対と `source`、proc 自身の `gid`、`hidepid`、`subset` のほかのオプションは
+  `EINVAL` です（ほかの PID 名前空間を見せる `pidns` はできず、`EOPNOTSUPP` です）。呼び出し元の PID 名前空間を持つ
   ユーザー名前空間での `CAP_SYS_ADMIN`（`EPERM`）が要ります。最初のユーザー名前空間が持たない
   マウント名前空間では、すでに丸ごと見えている proc ファイルシステムが要り、新しいものはその
   ロックされた読み出し専用とアクセス時刻のフラグを保ち、そのロックを受け継ぎます
@@ -3147,7 +3147,20 @@ master の動作を確かめており、本物のカーネルとは比べてい�
   検索でその見え方を保ちます。そこのファイルのバインドマウントも同じで、mountinfo はその
   ルートをそこでの名前で示します。リンク、`getcwd`、`/proc/self/cwd` はマウントを通った
   場所の名前を示します。`statfs` は `PROC_SUPER_MAGIC` を返し、mountinfo と mounts はソース（なければ `none`）、
-  フラグ、`rw` と一緒に並べます。
+  フラグ、`rw`、そのあとに自身のオプションと一緒に並べます。
+
+- proc 自身のオプションは、Linux の `proc_parse_param` と `proc_reconfigure` と同じく、新しい
+  proc ファイルシステムでも、その remount やカーネル自身の `/proc` の remount（`MS_REMOUNT`、
+  またはそれを設定し直すコンテキストへの `fsconfig`）でも使えます。`hidepid=` は `0`/`off`、
+  `1`/`noaccess`、`2`/`invisible`、`4`/`ptraceable` で（ほかの値は `EINVAL`）、`gid=` は呼び出し元の
+  ユーザー名前空間で対応づけたグループ、`subset=pid` です。`invisible` では、読み取りモードで
+  トレースできない読み手には、ほかのプロセスのディレクトリは一覧に出ず、なく（`ENOENT`）、
+  `noaccess` ではその中の名前がその読み手には `EPERM` です。`gid` のグループの人には隠しません
+  （`ptraceable` を除く）。`subset=pid` では `self`、`thread-self`、プロセスだけが残ります。remount
+  には、そのファイルシステムの PID 名前空間を持つユーザー名前空間での `CAP_SYS_ADMIN`
+  （`EPERM`）が要ります。そのファイルシステムのどのマウントの見え方も変わり、`subset` は変えられず
+  （`EINVAL`）、`pidns` も付けられません（`EBUSY`）。mountinfo は `gid=`（0 でないとき）、名前で
+  `hidepid=`、`subset=pid` を示します。
 
 - `MS_BIND` 付きの `mount` は、`CAP_SYS_ADMIN` までの同じ確認のあと、Linux の
   `do_loopback` と同じくバインドマウントを作ります。ソースが要り（ないものや空のものは
@@ -3225,7 +3238,9 @@ master の動作を確かめており、本物のカーネルとは比べてい�
   するものへの `noswap`、クォータのないものへのクォータ、クォータの上限の変更は
   `EINVAL`。`size`、`nr_blocks`、`nr_inodes`、`huge`、`inode32`、`inode64`、`mpol` は
   変わり、`mode`、`uid`、`gid` は変わりません）。そのあとマウントは呼び出しのフラグを
-  持ちます。
+  持ちます。カーネルが大きさにも inode にも上限なしでマウントする devtmpfs の `/dev` も、
+  その tmpfs として同じく設定し直します。`size=0` と `nr_inodes=0` は受け付け、上限は
+  `EINVAL` です。
 
 - `nosymfollow` のマウントにあるシンボリックリンクは、Linux の `pick_link` と同じく
   たどりません。途中でそれを通るパスや、最後のそれをたどるパスは `ELOOP` です。どの

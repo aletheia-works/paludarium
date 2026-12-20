@@ -783,8 +783,15 @@ fn mount(c: &mut Context<'_>, a: [u64; 6]) -> Result<u64, Errno> {
     let refused = crate::files::takes_no_mount(c, target.as_deref(), place, true)?;
     let target = match target {
         Some(target) => target,
-        // A proc file system may go on the kernel's own `/proc`.
-        None if new_proc && crate::files::names_proc(c, a[1], true)? => b"/proc".to_vec(),
+        // A proc file system may go on the kernel's own `/proc`, which a
+        // remount changes too.
+        None if (new_proc || flags & MS_REMOUNT != 0)
+            && crate::files::names_proc(c, a[1], true)? =>
+        {
+            b"/proc".to_vec()
+        }
+        // The kernel's own devtmpfs, which a remount reconfigures.
+        None if flags & MS_REMOUNT != 0 && crate::files::names_dev(c, a[1])? => b"/dev".to_vec(),
         // An entry that takes no mount is none's root, for a change of one.
         None if refused
             && (flags & MS_REMOUNT != 0
@@ -847,7 +854,7 @@ fn mount(c: &mut Context<'_>, a: [u64; 6]) -> Result<u64, Errno> {
             let Some((key, value)) = option_pair(option) else {
                 continue;
             };
-            options.parse(key, Value::of(value))?;
+            options.parse(c, key, Value::of(value), false)?;
         }
         return options.mount(c, &target, refused, sb_flags, mount_flags);
     }
@@ -1087,9 +1094,10 @@ fn common_options(sb_flags: u64) -> String {
 /// `reconfigure_super` changes only the flags a remount may
 /// (`MS_RMT_MASK`, an option naming another is `EINVAL`), making it
 /// read-only only with no file open for writing on its mounts (`EBUSY`),
-/// then tmpfs's own (`shmem_reconfigure`, `EINVAL`). The mount then takes
-/// `flags`. A mount from start-up keeps no options but whether it is
-/// read-only: a `hostfs` one takes only the common ones.
+/// then tmpfs's own (`shmem_reconfigure`, `EINVAL`) or a proc file
+/// system's (`proc_reconfigure`, [`procfs::Procfs::applied`]). The mount
+/// then takes `flags`. A mount from start-up keeps no options but whether
+/// it is read-only: a `hostfs` one takes only the common ones.
 fn remount(
     c: &Context<'_>,
     found: &Target,
@@ -1105,11 +1113,16 @@ fn remount(
         return Err(Errno::EPERM);
     }
     let mut asked = Tmpfs::fresh(c, None);
+    let mut proc = (found.kind == procfs::KIND).then(|| procfs::Procfs::fresh(None));
     for option in data.map(split_options).unwrap_or_default() {
         let Some((key, value)) = option_pair(option) else {
             continue;
         };
-        if found.kind == "tmpfs" {
+        if let Some(proc) = &mut proc {
+            proc.parse(c, key, Value::of(value), true)?;
+            asked.sb_set = proc.sb_set;
+            asked.sb_clear = proc.sb_clear;
+        } else if found.kind == "tmpfs" || found.kind == DEVTMPFS {
             asked.parse(c, key, Value::of(value))?;
         } else if found.kind == bpffs::KIND {
             // A BPF file system parses its options into a context
@@ -1132,7 +1145,7 @@ fn remount(
     reconfigure_superblock(
         c,
         found,
-        &asked,
+        (&asked, proc.as_ref()),
         requested & MS_RDONLY != 0,
         mask,
         requested,
@@ -1145,11 +1158,12 @@ fn remount(
 /// `reconfigure_super` of `found`'s superblock as `asked` asks, with the
 /// flags in `mask` taken from `requested` and read-only with `read_only`
 /// (`EBUSY` with a file open for writing on it), then tmpfs's own
-/// (`shmem_reconfigure`); the mount then takes `flags`, if any.
+/// (`shmem_reconfigure`) or a proc file system's (`proc_reconfigure`, the
+/// options `proc` asks for, if any); the mount then takes `flags`, if any.
 fn reconfigure_superblock(
     c: &Context<'_>,
     found: &Target,
-    asked: &Tmpfs,
+    (asked, proc): (&Tmpfs, Option<&procfs::Procfs>),
     read_only: bool,
     mask: u64,
     requested: u64,
@@ -1160,6 +1174,34 @@ fn reconfigure_superblock(
         .namespaced()
         .reconfigure(found.id, read_only, flags, &mut |old| {
             let Some((settings, used, files)) = old else {
+                // devtmpfs, a tmpfs the kernel mounted with no limits, whose
+                // names root adds use none of them.
+                if found.kind == DEVTMPFS {
+                    let mut dev = c
+                        .files
+                        .dev_super
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    if let Some(old) = dev.parsed.downcast_ref::<Tmpfs>() {
+                        let mut new = old.reconfigured(asked, 0, 0).map_err(|refused| {
+                            message = refused.message;
+                            refused.errno
+                        })?;
+                        new.sb_flags = old.sb_flags & !mask | requested & mask;
+                        *dev = new.settings();
+                    }
+                    return Ok(None);
+                }
+                let proc_super = found.kept.as_ref().and_then(crate::proc_mounts::Super::of);
+                if let (Some(proc), Some(proc_super)) = (proc, proc_super) {
+                    let new = proc
+                        .applied(proc_super.options(), true)
+                        .map_err(|refused| {
+                            message = refused.message;
+                            refused.errno
+                        })?;
+                    proc_super.set_options(new);
+                }
                 return Ok(None);
             };
             // A BPF file system's superblock changes its flags alone.
@@ -1182,9 +1224,13 @@ fn reconfigure_superblock(
 }
 
 /// Whether the caller has CAP_SYS_ADMIN over the user namespace that owns
-/// the superblock of `found` (the first one for a mount from start-up).
+/// the superblock of `found` (the first one for a mount from start-up, its
+/// PID namespace's owner for a proc file system).
 fn over_superblock(c: &Context<'_>, found: &Target) -> bool {
     let creds = &c.process.credentials;
+    if let Some(proc) = found.kept.as_ref().and_then(crate::proc_mounts::Super::of) {
+        return creds.capable_in(CAP_SYS_ADMIN, proc.owner());
+    }
     match found
         .owner
         .as_ref()
@@ -1765,6 +1811,33 @@ fn new_bpffs(
 /// root owned by root, with the size and inodes a tmpfs has by default, its
 /// files' times from `clock` and their pages charged to `shmem_charges`
 /// ([`crate::shmem_account`]). The first user namespace owns it.
+/// The type's name of the kernel's own `/dev`.
+const DEVTMPFS: &str = "devtmpfs";
+/// The tmpfs settings of the devtmpfs the kernel mounts while it starts
+/// (`devtmpfs_init`, a kernel mount of a tmpfs with `mode=0755`): no size
+/// and no inode limit, as `shmem_fill_super` leaves them for a kernel
+/// mount, and 32-bit inode numbers.
+pub(crate) fn devtmpfs_settings() -> Settings {
+    Tmpfs {
+        blocks: Some(0),
+        inodes: Some(0),
+        mode: 0o755,
+        uid: 0,
+        gid: 0,
+        inode32: true,
+        inums_seen: false,
+        huge: None,
+        mpol: None,
+        noswap: false,
+        quota: (false, false),
+        limits: [None; 4],
+        sb_set: 0,
+        sb_clear: 0,
+        source: None,
+        sb_flags: 0,
+    }
+    .settings()
+}
 pub(crate) fn device_shm(
     clock: Arc<dyn Fn() -> Result<u64, Errno> + Send + Sync>,
     shmem_charges: &paludarium_mmu::ShmemCharges,

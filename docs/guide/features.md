@@ -3721,8 +3721,9 @@ kernel.
 - `mount` of type `proc` makes a new proc file system, as Linux's
   `fs/proc/root.c` does, after the same checks up to the type: the common
   `sync`, `dirsync`, `lazytime`, `mand` and `ro` and their opposites and a
-  `source`, any other option `EINVAL` (proc's own `hidepid`, `gid` and
-  `subset` are not supported, `EOPNOTSUPP`); `CAP_SYS_ADMIN` over the user
+  `source`, and proc's own `gid`, `hidepid` and `subset`, any other option
+  `EINVAL` (`pidns`, which would show another PID namespace, is not
+  supported, `EOPNOTSUPP`); `CAP_SYS_ADMIN` over the user
   namespace that owns the caller's PID namespace (`EPERM`); in a mount
   namespace whose owner is not the first user namespace, a proc file system
   already there whole, whose locked read-only and access-time flags the new
@@ -3746,7 +3747,24 @@ kernel.
   in it, which mountinfo roots at its name there; its links, `getcwd` and
   `/proc/self/cwd` name the places through the mount. `statfs` gives
   `PROC_SUPER_MAGIC`, and mountinfo and mounts list it with its source
-  (`none` without one), its flags and `rw`.
+  (`none` without one), its flags and `rw`, then its own options.
+
+- proc's own options, on a new proc file system and on a remount of one or
+  of the kernel's own `/proc` (`MS_REMOUNT`, or `fsconfig` of a context
+  that reconfigures it), as Linux's `proc_parse_param` and
+  `proc_reconfigure` take them: `hidepid=` `0`/`off`, `1`/`noaccess`,
+  `2`/`invisible` or `4`/`ptraceable` (another value `EINVAL`), `gid=` a
+  group as the caller's user namespace maps it, and `subset=pid`. With
+  `invisible`, another process's directory is not listed and is not there
+  (`ENOENT`) for a reader that may not trace it in read mode, and with
+  `noaccess` the names in it are `EPERM` for that reader; members of the
+  `gid` group are not hidden from, but with `ptraceable`. `subset=pid`
+  leaves `self`, `thread-self` and the processes alone. A remount needs
+  `CAP_SYS_ADMIN` over the user namespace that owns the file system's PID
+  namespace (`EPERM`); it changes what every mount of that file system
+  shows, and may not change `subset` (`EINVAL`) or name `pidns` (`EBUSY`).
+  mountinfo shows `gid=` (when not 0), `hidepid=` by its name and
+  `subset=pid`.
 
 - `mount` with `MS_BIND` makes a bind mount, after the same checks up to
   `CAP_SYS_ADMIN`, as Linux's `do_loopback`: a source (`EINVAL` for none or
@@ -3833,7 +3851,10 @@ kernel.
   without it or below what its files use, `noswap` on one that swaps, a
   quota on one without, a changed quota limit; `size`, `nr_blocks`,
   `nr_inodes`, `huge`, `inode32`, `inode64` and `mpol` change, `mode`,
-  `uid` and `gid` do not). The mount then takes the call's flags.
+  `uid` and `gid` do not). The mount then takes the call's flags. `/dev`,
+  the devtmpfs the kernel mounts with no size and no inode limit, is
+  reconfigured the same way, as the tmpfs it is: `size=0` and `nr_inodes=0`
+  are taken, a limit is `EINVAL`.
 
 - A symbolic link on a `nosymfollow` mount is not followed, as Linux's
   `pick_link`: a path that goes through one or ends in one it would follow

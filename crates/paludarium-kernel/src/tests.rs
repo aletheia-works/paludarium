@@ -21572,11 +21572,8 @@ fn fsopen_makes_a_proc_file_system_that_move_mount_puts_in_place() {
     let made = |f: &mut Fixture| {
         let fd = f.ret(430, &[proc, 0]);
         assert!((fd as i64) >= 0);
-        // Its own options are not supported here; others are not its own.
-        assert_eq!(
-            f.ret(431, &[fd, 1, hidepid, two, 0]),
-            errno(Errno::EOPNOTSUPP)
-        );
+        // Its own options; others are not its own.
+        assert_eq!(f.ret(431, &[fd, 1, hidepid, two, 0]), 0);
         assert_eq!(f.ret(431, &[fd, 0, bogus, 0, 0]), errno(Errno::EINVAL));
         assert_eq!(f.ret(431, &[fd, 6, 0, 0, 0]), 0);
         // nosuid, nodev, noexec.
@@ -21593,7 +21590,9 @@ fn fsopen_makes_a_proc_file_system_that_move_mount_puts_in_place() {
     let mountinfo = String::from_utf8(whole(&mut f, b"/proc/self/mountinfo")).unwrap();
     let line = mountinfo.lines().find(|l| l.contains(" /tmp/fp ")).unwrap();
     assert!(
-        line.ends_with(" / /tmp/fp rw,nosuid,nodev,noexec,relatime - proc none rw"),
+        line.ends_with(
+            " / /tmp/fp rw,nosuid,nodev,noexec,relatime - proc none rw,hidepid=invisible"
+        ),
         "{line}"
     );
     // On the kernel's own `/proc`, on top of it, and gone again.
@@ -21741,9 +21740,9 @@ fn a_proc_file_system_mounts_on_a_directory_and_on_proc() {
     let mount = |f: &mut Fixture, target: u64, flags: u64, data: u64| {
         f.ret(165, &[proc, target, proc, flags, data])
     };
-    // Its own options are not supported; others are not its own.
-    let hidepid = put(&mut f, 0x40, b"hidepid=2");
-    assert_eq!(mount(&mut f, dir, quiet, hidepid), errno(Errno::EOPNOTSUPP));
+    // Its own options take only their values; others are not its own.
+    let hidepid = put(&mut f, 0x40, b"hidepid=5");
+    assert_eq!(mount(&mut f, dir, quiet, hidepid), errno(Errno::EINVAL));
     let bogus = put(&mut f, 0x60, b"bogus");
     assert_eq!(mount(&mut f, dir, quiet, bogus), errno(Errno::EINVAL));
     assert_eq!(mount(&mut f, dir, quiet, 0), 0);
@@ -21797,6 +21796,228 @@ fn a_proc_file_system_mounts_on_a_directory_and_on_proc() {
         f.ret(165, &[proc, on_proc, tmpfs, 0, 0]),
         errno(Errno::EOPNOTSUPP)
     );
+}
+/// A remount of `/dev`, the devtmpfs the kernel mounts with no limits,
+/// reconfigures it as `shmem_reconfigure` does a tmpfs: `size=0` and
+/// `nr_inodes=0` stay unlimited, a limit is `EINVAL`, `mode`, `uid` and
+/// `gid` change nothing, `noswap` and a quota are `EINVAL`, as is an
+/// unknown option; `statfs` and `ustat` still give no blocks or inodes, and
+/// a caller without CAP_SYS_ADMIN is refused (`EPERM`).
+#[test]
+fn a_remount_of_dev_reconfigures_the_kernels_devtmpfs() {
+    fn u32_at(f: &Fixture, at: u64) -> u32 {
+        let mut b = [0; 4];
+        f.mem.read(GuestAddr(at), &mut b).unwrap();
+        u32::from_le_bytes(b)
+    }
+    fn u64_at(f: &Fixture, at: u64) -> u64 {
+        let mut b = [0; 8];
+        f.mem.read(GuestAddr(at), &mut b).unwrap();
+        u64::from_le_bytes(b)
+    }
+    const MS_REMOUNT: u64 = 32;
+    const MS_NOSUID: u64 = 2;
+    let mut f = fixture();
+    let dev = put(&mut f, 0x10, b"/dev");
+    let remount = |f: &mut Fixture, data: &[u8]| {
+        let data = if data.is_empty() {
+            0
+        } else {
+            put(f, 0x40, data)
+        };
+        f.ret(165, &[0, dev, 0, MS_REMOUNT | MS_NOSUID, data])
+    };
+    assert_eq!(f.ret(4, &[dev, DATA + 0x400]), 0);
+    let mode = u32_at(&f, DATA + 0x400 + 24);
+    for (data, want) in [
+        (&b""[..], 0),
+        (b"size=0", 0),
+        (b"nr_inodes=0", 0),
+        (b"size=0,nr_inodes=0,huge=never,inode64", 0),
+        (b"mode=0700,uid=65534,gid=65534", 0),
+        (b"size=1m", errno(Errno::EINVAL)),
+        (b"nr_blocks=1", errno(Errno::EINVAL)),
+        (b"nr_inodes=1", errno(Errno::EINVAL)),
+        (b"noswap", errno(Errno::EINVAL)),
+        (b"usrquota", errno(Errno::EINVAL)),
+        (b"bogus=1", errno(Errno::EINVAL)),
+    ] {
+        let label = String::from_utf8_lossy(data);
+        assert_eq!(remount(&mut f, data), want, "{label}");
+    }
+    // Its root keeps its mode and owner.
+    assert_eq!(f.ret(4, &[dev, DATA + 0x400]), 0);
+    assert_eq!(u32_at(&f, DATA + 0x400 + 24), mode);
+    assert_eq!(u32_at(&f, DATA + 0x400 + 28), 0);
+    // statfs: tmpfs's magic number, no blocks and no inodes.
+    assert_eq!(f.ret(137, &[dev, DATA + 0x500]), 0);
+    assert_eq!(u64_at(&f, DATA + 0x500), 0x0102_1994);
+    assert_eq!(u64_at(&f, DATA + 0x500 + 16), 0);
+    assert_eq!(u64_at(&f, DATA + 0x500 + 40), 0);
+    // setresuid(65534, 65534, 65534): no CAP_SYS_ADMIN.
+    assert_eq!(f.ret(117, &[65534, 65534, 65534]), 0);
+    assert_eq!(remount(&mut f, b""), errno(Errno::EPERM));
+}
+/// A proc file system's own options (`proc_parse_param`), on a new mount
+/// and on a remount of it or of the kernel's own `/proc`
+/// (`proc_reconfigure`): mountinfo shows them; `hidepid` hides the
+/// processes a reader may not trace, but from the file system's group
+/// (`gid`); `subset=pid` leaves the processes alone and cannot change on a
+/// remount, nor can `pidns` (`EBUSY`); a remount needs CAP_SYS_ADMIN.
+#[test]
+fn proc_options_hide_processes_on_a_mount_and_a_remount() {
+    const MS_REMOUNT: u64 = 32;
+    let mut f = fixture();
+    let (proc, dir) = (put(&mut f, 0, b"proc"), put(&mut f, 0x10, b"/tmp/p"));
+    assert_eq!(f.ret(83, &[dir, 0o755]), 0);
+    // In a mount namespace of its own, whose mounts are private.
+    assert_eq!(f.ret(272, &[0x20000]), 0);
+    let root = put(&mut f, 0xe0, b"/");
+    assert_eq!(f.ret(165, &[0, root, 0, (1 << 14) | (1 << 18), 0]), 0);
+    let mount = |f: &mut Fixture, target: &[u8], flags: u64, data: &[u8]| {
+        let target = put(f, 0x100, target);
+        let data = if data.is_empty() {
+            0
+        } else {
+            put(f, 0x40, data)
+        };
+        f.ret(165, &[proc, target, proc, flags, data])
+    };
+    assert_eq!(mount(&mut f, b"/tmp/p", 0, b""), 0);
+    // A child that stays root, which another user may not trace.
+    let child = f.ret(57, &[0; 6]) as u32;
+    let _child = f.kernel.take_child().unwrap();
+    let options = |f: &mut Fixture, at: &str| {
+        let mountinfo = String::from_utf8(whole(f, b"/proc/self/mountinfo")).unwrap();
+        let line = mountinfo
+            .lines()
+            .rev()
+            .find(|l| l.split(' ').nth(4) == Some(at))
+            .unwrap()
+            .to_owned();
+        line.rsplit(' ').next().unwrap().to_owned()
+    };
+    // What nobody sees of the child in the proc file system at `at`: it
+    // listed, its `stat`, and opening its `status`.
+    let seen = |f: &mut Fixture, at: &str| {
+        // setresgid(65534, 65534, 0), setresuid(65534, 65534, 0).
+        assert_eq!(f.ret(119, &[65534, 65534, 0]), 0);
+        assert_eq!(f.ret(117, &[65534, 65534, 0]), 0);
+        let top = put(f, 0x200, at.as_bytes());
+        let fd = f.ret(2, &[top, 0o200000]);
+        assert!((fd as i64) >= 0);
+        let n = f.ret(217, &[fd, DATA + 0x1000, 0x2000]) as usize;
+        let mut buf = vec![0; n];
+        f.mem.read(GuestAddr(DATA + 0x1000), &mut buf).unwrap();
+        f.ret(3, &[fd]);
+        let mut names = Vec::new();
+        let mut at_entry = 0;
+        while at_entry < n {
+            let len = usize::from(u16::from_le_bytes([buf[at_entry + 16], buf[at_entry + 17]]));
+            let name = &buf[at_entry + 19..at_entry + len];
+            let end = name.iter().position(|&b| b == 0).unwrap_or(name.len());
+            names.push(String::from_utf8_lossy(&name[..end]).into_owned());
+            at_entry += len;
+        }
+        let listed = names.contains(&child.to_string());
+        let path = put(f, 0x200, format!("{at}/{child}").as_bytes());
+        let stat = f.ret(4, &[path, DATA + 0x400]);
+        let path = put(f, 0x200, format!("{at}/{child}/status").as_bytes());
+        let open = f.ret(2, &[path, 0]);
+        if (open as i64) >= 0 {
+            f.ret(3, &[open]);
+        }
+        // A remount needs CAP_SYS_ADMIN, which nobody lacks here.
+        let target = put(f, 0x100, at.as_bytes());
+        assert_eq!(
+            f.ret(165, &[proc, target, proc, MS_REMOUNT, 0]),
+            errno(Errno::EPERM)
+        );
+        // setresuid(-1, 0, -1), setresgid(-1, 0, -1).
+        assert_eq!(f.ret(117, &[u64::MAX, 0, u64::MAX]), 0);
+        assert_eq!(f.ret(119, &[u64::MAX, 0, u64::MAX]), 0);
+        let open = if (open as i64) >= 0 { 0 } else { open };
+        (listed, stat, open, names.contains(&"uptime".to_owned()))
+    };
+    let enoent = errno(Errno::ENOENT);
+    let eperm = errno(Errno::EPERM);
+    assert_eq!(seen(&mut f, "/tmp/p"), (true, 0, 0, true));
+    assert_eq!(options(&mut f, "/tmp/p"), "rw");
+    for (data, shown, want) in [
+        (
+            &b"hidepid=2"[..],
+            "rw,hidepid=invisible",
+            (false, enoent, enoent, true),
+        ),
+        (
+            b"hidepid=noaccess",
+            "rw,hidepid=noaccess",
+            (true, 0, eperm, true),
+        ),
+        (
+            b"hidepid=ptraceable",
+            "rw,hidepid=ptraceable",
+            (false, enoent, enoent, true),
+        ),
+        (
+            b"hidepid=invisible,gid=65534",
+            "rw,gid=65534,hidepid=invisible",
+            (true, 0, 0, true),
+        ),
+        (b"hidepid=off", "rw,gid=65534", (true, 0, 0, true)),
+        (b"gid=0", "rw", (true, 0, 0, true)),
+    ] {
+        let label = String::from_utf8_lossy(data);
+        assert_eq!(mount(&mut f, b"/tmp/p", MS_REMOUNT, data), 0, "{label}");
+        assert_eq!(options(&mut f, "/tmp/p"), shown, "{label}");
+        assert_eq!(seen(&mut f, "/tmp/p"), want, "{label}");
+    }
+    for (data, want) in [
+        (&b"hidepid=5"[..], Errno::EINVAL),
+        (b"hidepid=bogus", Errno::EINVAL),
+        (b"hidepid=", Errno::EINVAL),
+        (b"gid", Errno::EINVAL),
+        (b"subset=pid", Errno::EINVAL),
+        (b"subset=bogus", Errno::EINVAL),
+        (b"subset=", Errno::EINVAL),
+        (b"pidns=/proc/self/ns/pid", Errno(16)),
+        (b"bogus=1", Errno::EINVAL),
+        (b"size=1m", Errno::EINVAL),
+    ] {
+        let label = String::from_utf8_lossy(data);
+        assert_eq!(
+            mount(&mut f, b"/tmp/p", MS_REMOUNT, data),
+            errno(want),
+            "{label}"
+        );
+    }
+    assert_eq!(options(&mut f, "/tmp/p"), "rw");
+    // The kernel's own `/proc` takes them too, for every mount of it.
+    assert_eq!(mount(&mut f, b"/proc", MS_REMOUNT, b"hidepid=2"), 0);
+    assert_eq!(options(&mut f, "/proc"), "rw,hidepid=invisible");
+    assert_eq!(seen(&mut f, "/proc"), (false, enoent, enoent, true));
+    assert_eq!(seen(&mut f, "/tmp/p"), (true, 0, 0, true));
+    assert_eq!(mount(&mut f, b"/proc", MS_REMOUNT, b"hidepid=0"), 0);
+    assert_eq!(seen(&mut f, "/proc"), (true, 0, 0, true));
+    // A new mount with them; `subset=pid` has the processes alone, which a
+    // remount keeps, with it named again or not.
+    let path = put(&mut f, 0x100, b"/tmp/p");
+    assert_eq!(f.ret(166, &[path, 0]), 0);
+    assert_eq!(
+        mount(&mut f, b"/tmp/p", 0, b"pidns=/proc/self/ns/pid"),
+        errno(Errno::EOPNOTSUPP)
+    );
+    assert_eq!(mount(&mut f, b"/tmp/p", 0, b"subset=pid"), 0);
+    assert_eq!(options(&mut f, "/tmp/p"), "rw,subset=pid");
+    let uptime = put(&mut f, 0x200, b"/tmp/p/uptime");
+    assert_eq!(f.ret(4, &[uptime, DATA + 0x400]), enoent);
+    let own = put(&mut f, 0x200, b"/tmp/p/self/status");
+    assert_eq!(f.ret(4, &[own, DATA + 0x400]), 0);
+    assert_eq!(seen(&mut f, "/tmp/p"), (true, 0, 0, false));
+    assert_eq!(mount(&mut f, b"/tmp/p", MS_REMOUNT, b"subset=pid"), 0);
+    assert_eq!(mount(&mut f, b"/tmp/p", MS_REMOUNT, b"hidepid=2"), 0);
+    assert_eq!(options(&mut f, "/tmp/p"), "rw,hidepid=invisible,subset=pid");
+    assert_eq!(seen(&mut f, "/tmp/p"), (false, enoent, enoent, false));
 }
 /// A proc file system mounted read-only (`MS_RDONLY`, the option `ro`, or
 /// `fsmount`'s attribute) refuses every call that writes one of its files

@@ -149,6 +149,11 @@ pub struct Files {
     /// The names in the machine's `/dev` that the kernel does not make,
     /// which root adds there and devtmpfs keeps for the whole machine.
     pub(crate) dev_names: paludarium_vfs::GeneratedBacking,
+    /// The kernel's own `/proc`'s options, which a remount of it changes.
+    pub(crate) proc_super: Arc<crate::proc_mounts::Super>,
+    /// The tmpfs settings of the machine's devtmpfs, which a remount of
+    /// `/dev` changes ([`crate::mounts::devtmpfs_settings`]).
+    pub(crate) dev_super: Arc<Mutex<paludarium_vfs::Settings>>,
     /// The machine's shmem charges, which the pages of `/dev/shm`'s files
     /// go to ([`crate::processes::Processes::shmem_charges`]).
     pub(crate) shmem_charges: paludarium_mmu::ShmemCharges,
@@ -274,6 +279,7 @@ fn first_table(
     lower: &Arc<dyn FileSystem>,
     host: Option<&Arc<dyn paludarium_host::Host>>,
     dev_names: &paludarium_vfs::GeneratedBacking,
+    proc_super: &Arc<crate::proc_mounts::Super>,
     shmem_charges: &paludarium_mmu::ShmemCharges,
 ) -> Arc<paludarium_vfs::MountTable> {
     let table = paludarium_vfs::MountTable::new(&**lower);
@@ -296,7 +302,7 @@ fn first_table(
         shallow: true,
         mount_namespace: None,
         instance: 0,
-        kept: None,
+        kept: Some(crate::proc_mounts::Super::kept(proc_super)),
         backing: None,
     };
     let devices = paludarium_vfs::GeneratedSource {
@@ -450,8 +456,9 @@ impl Default for Files {
         let caches = Arc::default();
         let lower: Arc<dyn FileSystem> = Arc::new(fs);
         let dev_names = device_names(None);
+        let proc_super = Arc::default();
         let shmem_charges = paludarium_mmu::ShmemCharges::default();
-        let first_mounts = first_table(&lower, None, &dev_names, &shmem_charges);
+        let first_mounts = first_table(&lower, None, &dev_names, &proc_super, &shmem_charges);
         let readiness = Arc::default();
         released_to_notifiers(&first_mounts, &caches, &readiness);
         let files = Self {
@@ -462,6 +469,8 @@ impl Default for Files {
             devpts: Arc::default(),
             dev_nodes: Arc::default(),
             dev_names,
+            proc_super,
+            dev_super: Arc::new(Mutex::new(crate::mounts::devtmpfs_settings())),
             shmem_charges,
             space: Arc::new(Mutex::new(Space::new(
                 lower,
@@ -960,12 +969,15 @@ impl Files {
     /// Its mounts are the first mount namespace's.
     pub(crate) fn set_file_system(&mut self, fs: Arc<dyn FileSystem>) {
         self.dev_names = device_names(self.host.as_ref());
+        self.proc_super = Arc::default();
+        self.dev_super = Arc::new(Mutex::new(crate::mounts::devtmpfs_settings()));
         let old = std::mem::replace(
             &mut self.first_mounts,
             first_table(
                 &fs,
                 self.host.as_ref(),
                 &self.dev_names,
+                &self.proc_super,
                 &self.shmem_charges,
             ),
         );
@@ -3093,7 +3105,10 @@ pub(crate) fn generated_source(
         shallow: false,
         mount_namespace: None,
         instance: view.as_ref().map_or(0, |view| view.device),
-        kept: view.map(|view| view.kept_again()),
+        kept: match view {
+            Some(view) => Some(view.kept_again()),
+            None => (kind == "proc").then(|| crate::proc_mounts::Super::kept(&c.files.proc_super)),
+        },
         // A bind of `/dev` shows the kernel's own names only, not the ones
         // root added (a limitation the guide lists).
         backing: None,
@@ -3101,11 +3116,13 @@ pub(crate) fn generated_source(
 }
 /// The root of a new proc file system (`proc_fill_super`): the files of
 /// the kernel's own `/proc`, with its `stat` and device, mounted with the
-/// flags `flags` ([`paludarium_vfs::mount_flags`]).
+/// flags `flags` ([`paludarium_vfs::mount_flags`]), showing PID namespace
+/// `pid` with `options` ([`crate::proc_mounts::Options`]).
 pub(crate) fn proc_root(
     c: &Context<'_>,
     flags: u32,
     pid: &Arc<crate::namespaces::Namespace>,
+    options: crate::proc_mounts::Options,
 ) -> Result<paludarium_vfs::GeneratedSource, Errno> {
     let (stat, device, _) = generated_stat(c, b"/proc", true)?.ok_or(Errno::ENOENT)?;
     Ok(paludarium_vfs::GeneratedSource {
@@ -3120,7 +3137,7 @@ pub(crate) fn proc_root(
         mount_namespace: None,
         // The device and the instance the mount gives it.
         instance: 0,
-        kept: Some(crate::proc_mounts::View::kept(pid)),
+        kept: Some(crate::proc_mounts::View::kept(pid, options)),
         backing: None,
     })
 }
@@ -3163,6 +3180,16 @@ fn place_at(c: &Context<'_>, dir: u64, raw: Vec<u8>, follow: bool) -> Result<Vec
         Some(Followed::File(d)) => d.path,
         None => p,
     })
+}
+/// Whether the path at `ptr`, its last link followed, names `/dev` itself,
+/// the kernel's own devtmpfs, which a remount reconfigures.
+pub(crate) fn names_dev(c: &Context<'_>, ptr: u64) -> Result<bool, Errno> {
+    let raw = path(c, ptr)?;
+    if raw.is_empty() {
+        return Ok(false);
+    }
+    let p = place_at(c, (-100i32) as u64, raw, true)?;
+    Ok(paludarium_vfs::normalize_path(&p).is_ok_and(|p| Generated::of(&p) == Generated::DevRoot))
 }
 /// Whether the mount point [`mount_at`] found (`found`) for `raw` from
 /// `dir` is an entry of a process's `fd`, `fdinfo`, `map_files` or `net`,
@@ -14502,6 +14529,9 @@ fn generated_stat_of_last(
     path: &[u8],
     follow: bool,
 ) -> Result<Option<(FileStat, u64, u32)>, Errno> {
+    if outside_subset(c, path) {
+        return Err(Errno::ENOENT);
+    }
     // A `cwd` or `root` link to failfs, followed: its root refuses the
     // jump, once another task's may be looked at.
     if follow
@@ -14535,6 +14565,18 @@ fn generated_stat_of_last(
         return Ok(Some(stat));
     }
     known_stat(c, path, follow)
+}
+/// Whether `path` is below a name at the top of `/proc` that the `/proc`
+/// the call came through does not have, as one with `subset=pid` has only
+/// the processes, `self` and `thread-self` ([`crate::proc_mounts::in_subset`]).
+fn outside_subset(c: &Context<'_>, path: &[u8]) -> bool {
+    let Some(rest) = path.strip_prefix(b"/proc/") else {
+        return false;
+    };
+    let first = rest.split(|&b| b == b'/').next().unwrap_or_default();
+    !first.is_empty()
+        && !crate::proc_mounts::in_subset(first)
+        && crate::proc_mounts::options(c.files).pid_only
 }
 /// Makes the directory at `p`, found and checked by `chroot` or `fchroot`,
 /// the root of every task that shares it (`set_fs_root`). Any directory may

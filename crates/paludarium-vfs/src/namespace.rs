@@ -1365,6 +1365,9 @@ pub struct Target {
     pub kind: &'static str,
     /// A tmpfs superblock's settings; none for the lower file system.
     pub settings: Option<Settings>,
+    /// What the kernel keeps with a file system it makes the files of
+    /// ([`GeneratedSource::kept`]).
+    pub kept: Option<Kept>,
     pub read_only: ReadOnly,
 }
 
@@ -2008,6 +2011,10 @@ impl NamespacedFs {
                 Backing::Generated(fs) => fs.0.kind,
             },
             settings: e.memory().map(|sb| lock(&sb.settings).clone()),
+            kept: match &e.backing {
+                Backing::Generated(fs) => fs.0.kept.clone(),
+                _ => None,
+            },
             read_only: e.read_only(),
         }
     }
@@ -3778,7 +3785,10 @@ impl FileSystem for NamespacedFs {
                             _ => e.root.clone(),
                         },
                         String::new(),
-                        fs.0.options.to_owned(),
+                        fs.0.kept
+                            .as_ref()
+                            .and_then(|kept| kept.1.as_ref())
+                            .map_or_else(|| fs.0.options.to_owned(), |shown| shown()),
                     ),
                     Backing::Memory(sb) => {
                         let settings = lock(&sb.settings);

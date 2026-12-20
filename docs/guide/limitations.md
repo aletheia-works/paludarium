@@ -1855,12 +1855,16 @@ still follow 7.0 and are moving to master
   - There is no swap and no quota: `swapon` of a host file gives `EINVAL`
     where Linux on ext4 swaps on a file with a swap signature, and
     `quotactl_fd` of a host file gives `ENOSYS` where ext4 answers.
-  - A remount of `/dev` (`MS_REMOUNT`) gives `EOPNOTSUPP`, with any
-    options or none, where Linux reconfigures the devtmpfs as a tmpfs,
-    taking `size=` and `nr_inodes=` as udev gives them; `statfs` and `ustat`
-    of it then give those limits and what is left of them. This is being
-    implemented. Until then `/dev` stays as the kernel mounts it, without
-    limits, and they give no blocks or inodes, as Linux's do of that mount.
+  - `/dev` is the devtmpfs as the kernel mounts it while it starts, with
+    no size and no inode limit: `statfs` and `ustat` of it give no blocks
+    or inodes, and a remount (`MS_REMOUNT`) takes `size=0` and
+    `nr_inodes=0` but refuses a limit (`EINVAL`, "Cannot retroactively
+    limit"), as Linux master does of that mount. The limits a machine's
+    `/dev` often has come from user space mounting it first with `size=`
+    and `nr_inodes=` (Ubuntu's initramfs, systemd), not from a remount; a
+    remount there may change them. mountinfo shows none of `/dev`'s tmpfs
+    options, and a new mount of type `devtmpfs`, which on Linux is that same
+    superblock, is `ENODEV`; that mount is being implemented.
   - A file handle (`name_to_handle_at`, an inotify watch's in
     `/proc/self/fdinfo`) has the generation 0 (1 for a memfd), where tmpfs
     picks a random one for each inode. A file of a host's directory is taken as one of a
@@ -1996,7 +2000,7 @@ still follow 7.0 and are moving to master
   `/dev` (or a file in them, but for `/dev/shm` and what is below it),
   `nosymfollow` on a proc file system or on a bind mount of what is
   generated in `/proc` or `/dev` (or with `mount_setattr` on a tree that has
-  one), proc's own options (`hidepid`, `gid`, `subset`), `open_tree`'s copy
+  one), `pidns` on a new proc file system, `open_tree`'s copy
   of a link itself in `/proc` or `/dev`
   (`AT_SYMLINK_NOFOLLOW`), and a namespace with `/proc` or `/dev` as its
   root (`OPEN_TREE_NAMESPACE`, and `FSMOUNT_NAMESPACE` of a proc file
@@ -2133,6 +2137,12 @@ still follow 7.0 and are moving to master
   (`FAN_MARK_MOUNT`); once that path no longer leads to the file's file
   system (renamed or replaced since), the event is the first mount's of
   that file system.
+- **`hidepid=noaccess` and a process's own directory**: with it, the names
+  in a process's directory are `EPERM` for a reader it hides from, as on
+  Linux, but that directory itself opens and lists for that reader, where
+  Linux refuses it (`EPERM`, `proc_pid_permission`). This is being
+  implemented. A unit test checks the rest; the differential tests compare
+  `hidepid` on a proc file system of the guest's own.
 - **A poll of `mountinfo` and `mounts`, where Linux 7.0 differs**: as in
   Linux master (0ae44a20835e), a propagation type that `mount` gives and a
   peer group that `MOVE_MOUNT_SET_GROUP` gives are changes it tells of. Some

@@ -43,8 +43,15 @@ pub(super) struct Task {
 /// The thread of `path`: ENOENT for a process that is not there (reaped,
 /// or never was) and for a thread not in it. A thread's ID other than its
 /// process's names a directory too, which /proc does not list, as on Linux:
-/// that of the process, as the thread sees it.
+/// that of the process, as the thread sees it. The `/proc` it is reached
+/// through may hide it from the reader ([`hidden`]).
 pub(super) fn find(c: &Context<'_>, path: &TaskPath) -> Result<Task, Errno> {
+    let task = found(c, path)?;
+    hidden(c, &task, path.entry)?;
+    Ok(task)
+}
+/// [`find`] whatever the `/proc` it is reached through hides.
+fn found(c: &Context<'_>, path: &TaskPath) -> Result<Task, Errno> {
     let (view, pid) = match c.processes.view(path.pid) {
         Some(view) => (view, path.pid),
         None => {
@@ -54,6 +61,34 @@ pub(super) fn find(c: &Context<'_>, path: &TaskPath) -> Result<Task, Errno> {
     };
     let tid = path.tid.unwrap_or(path.pid);
     shown(c.processes, view, (pid, tid, path.tid.is_some()), c.tid).ok_or(Errno::ENOENT)
+}
+/// What the `/proc` the call came through hides of `task` from the reader
+/// (`hidepid`, `proc_pid_lookup` and `proc_pid_permission`): with
+/// `invisible` or `ptraceable`, its directory is not there (`ENOENT`), and
+/// with `noaccess` the names in it may not be reached (`EPERM`), unless the
+/// reader may trace it in read mode, or, but for `ptraceable`, is in the
+/// file system's group (`gid`).
+fn hidden(c: &Context<'_>, task: &Task, entry: TaskEntry) -> Result<(), Errno> {
+    use crate::proc_mounts::{HIDEPID_INVISIBLE, HIDEPID_NO_ACCESS};
+    if !shown_to(c, task, HIDEPID_INVISIBLE) {
+        return Err(Errno::ENOENT);
+    }
+    if entry != TaskEntry::Directory && !shown_to(c, task, HIDEPID_NO_ACCESS) {
+        return Err(Errno::EPERM);
+    }
+    Ok(())
+}
+/// `has_pid_permissions`: whether the `/proc` the call came through shows
+/// `task` to the reader where it hides processes with `hidepid` from
+/// `least` on.
+fn shown_to(c: &Context<'_>, task: &Task, least: u32) -> bool {
+    let options = crate::proc_mounts::options(c.files);
+    if options.hidepid == crate::proc_mounts::HIDEPID_NOT_PTRACEABLE {
+        return task.may_access(c, false);
+    }
+    options.hidepid < least
+        || crate::permissions::in_group(&c.process.credentials, options.gid)
+        || task.may_access(c, false)
 }
 /// Thread `tid` of process `pid` (a path under `task` when `thread` is
 /// set) with what /proc shows of it to thread `reader`; `None` for a
@@ -2314,8 +2349,11 @@ const ROOT_NAMES: [(&[u8], u8); 25] = [
 /// The entries of /proc: what the filesystem has there that is not a
 /// process (a mounted host's own processes are not the guest's), the files
 /// paludarium generates, and then a directory for every process, zombies
-/// too, as Linux's `proc_pid_readdir` lists them after the rest.
+/// too, as Linux's `proc_pid_readdir` lists them after the rest. A `/proc`
+/// with `subset=pid` has only `self`, `thread-self` and the processes, and
+/// one with `hidepid` from `invisible` on leaves out those it hides.
 pub(super) fn root_entries(c: &Context<'_>) -> Vec<DirectoryEntry> {
+    let options = crate::proc_mounts::options(c.files);
     let mut names: Vec<(Vec<u8>, u8)> = c
         .files
         .fs()
@@ -2333,12 +2371,24 @@ pub(super) fn root_entries(c: &Context<'_>) -> Vec<DirectoryEntry> {
             names.push((name.to_vec(), kind));
         }
     }
+    if options.pid_only {
+        names.retain(|(name, _)| crate::proc_mounts::in_subset(name));
+    }
     // Through a proc file system `mount` made, the processes of its PID
     // namespace, by their numbers there, in their order (`next_tgid`).
     let mut pids: Vec<u32> = c
         .processes
         .pids()
         .into_iter()
+        .filter(|&pid| {
+            let path = TaskPath {
+                pid,
+                tid: None,
+                entry: TaskEntry::Directory,
+            };
+            found(c, &path)
+                .is_ok_and(|task| shown_to(c, &task, crate::proc_mounts::HIDEPID_INVISIBLE))
+        })
         .filter_map(|pid| crate::files::shown_number(pid).filter(|&n| n != 0))
         .collect();
     pids.sort_unstable();

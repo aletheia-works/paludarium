@@ -41793,6 +41793,133 @@ static int proc_mount_case(void) {
     return 0;
 }
 
+/* The proc-remount case, as root: MS_REMOUNT of /dev and of a proc file
+   system. /dev's devtmpfs is one superblock for the whole machine, so only
+   what changes nothing in it is asked, and only what a /dev mounted by the
+   kernel and one mounted first with limits by user space answer alike (the
+   limits themselves, and a remount that sets one, depend on that and are
+   unit tests). The proc file system is a new one in a PID namespace of its
+   own, whose `hidepid` and `gid` decide what nobody sees there. */
+static int prem_result(long r) { return r < 0 ? errno : 0; }
+static void prem_options(const char *where) {
+    FILE *f = fopen("/proc/self/mountinfo", "r");
+    char line[1024], found[512] = "-";
+    while (f && fgets(line, sizeof line, f)) {
+        char point[512], *dash = strstr(line, " - ");
+        if (!dash || sscanf(line, "%*s %*s %*s %*s %511s", point) != 1 || strcmp(point, where)) continue;
+        char type[64], source[256], options[512];
+        if (sscanf(dash + 3, "%63s %255s %511s", type, source, options) == 3) snprintf(found, sizeof found, "%s", options);
+    }
+    if (f) fclose(f);
+    printf("options: %s\n", found);
+}
+/* What nobody, with no other group, sees in the proc file system at `dir`:
+   the processes listed, and the stat of pid 1, root's, and the open of its
+   status. */
+static void prem_seen(const char *label, const char *dir) {
+    fflush(stdout);
+    pid_t p = fork();
+    if (p == 0) {
+        if (setgroups(0, NULL) || setgid(65534) || setuid(65534)) _exit(1);
+        DIR *d = opendir(dir);
+        int listed = 0;
+        struct dirent *e;
+        while (d && (e = readdir(d)))
+            if (e->d_name[0] >= '1' && e->d_name[0] <= '9') listed++;
+        if (d) closedir(d);
+        char path[300];
+        struct stat st;
+        snprintf(path, sizeof path, "%s/1", dir);
+        int statted = prem_result(stat(path, &st));
+        snprintf(path, sizeof path, "%s/1/status", dir);
+        int fd = open(path, O_RDONLY);
+        int opened = fd < 0 ? errno : 0;
+        if (fd >= 0) close(fd);
+        printf("%s: listed=%d stat=%d open=%d remount=%d\n", label, listed, statted, opened,
+               prem_result(mount("none", dir, NULL, MS_REMOUNT, "hidepid=0")));
+        fflush(stdout);
+        _exit(0);
+    }
+    waitpid(p, NULL, 0);
+}
+static int prem_proc(void) {
+    pid_t keep = fork(); /* pid 2, root's */
+    if (keep == 0) {
+        pause();
+        _exit(0);
+    }
+    char dir[] = "/tmp/proc-remount-XXXXXX";
+    if (!mkdtemp(dir)) return 2;
+    printf("mount=%d\n", prem_result(mount("proc", dir, "proc", MS_NOSUID | MS_NODEV | MS_NOEXEC, NULL)));
+    prem_options(dir);
+    prem_seen("none", dir);
+    const char *asked[] = {"hidepid=2", "hidepid=noaccess", "hidepid=ptraceable", "hidepid=invisible,gid=65534",
+                           "hidepid=off", "gid=0"};
+    for (unsigned i = 0; i < sizeof asked / sizeof *asked; i++) {
+        printf("%s=%d\n", asked[i], prem_result(mount("none", dir, NULL, MS_REMOUNT, asked[i])));
+        prem_options(dir);
+        prem_seen(asked[i], dir);
+    }
+    const char *refused[] = {"hidepid=5", "hidepid=bogus", "hidepid=", "gid", "subset=bogus",
+                             "subset=",   "pidns=/proc/self/ns/pid", "bogus=1", "size=1m"};
+    for (unsigned i = 0; i < sizeof refused / sizeof *refused; i++)
+        printf("%s=%d\n", refused[i], prem_result(mount("none", dir, NULL, MS_REMOUNT, refused[i])));
+    printf("umount=%d\n", prem_result(umount2(dir, 0)));
+    printf("subset mount=%d\n", prem_result(mount("proc", dir, "proc", 0, "subset=pid,hidepid=2")));
+    prem_options(dir);
+    char path[300];
+    snprintf(path, sizeof path, "%s/uptime", dir);
+    printf("uptime=%d\n", prem_result(access(path, F_OK)));
+    snprintf(path, sizeof path, "%s/self/status", dir);
+    printf("self=%d\n", prem_result(access(path, F_OK)));
+    printf("subset again=%d\n", prem_result(mount("none", dir, NULL, MS_REMOUNT, "subset=pid")));
+    printf("subset kept=%d\n", prem_result(mount("none", dir, NULL, MS_REMOUNT, NULL)));
+    prem_options(dir);
+    prem_seen("subset", dir);
+    umount2(dir, 0);
+    rmdir(dir);
+    kill(keep, SIGKILL);
+    waitpid(keep, NULL, 0);
+    return 0;
+}
+static int proc_remount_case(void) {
+    fflush(stdout);
+    pid_t child = fork();
+    if (child == 0) {
+        if (syscall(SYS_unshare, CLONE_NEWNS) || mount(NULL, "/", NULL, MS_REC | MS_PRIVATE, NULL)) _exit(80);
+        struct stat before, after;
+        stat("/dev", &before);
+        const char *dev[] = {NULL, "mode=0700", "uid=65534", "noswap", "usrquota", "bogus=1", "nr_inodes=1"};
+        for (unsigned i = 0; i < sizeof dev / sizeof *dev; i++)
+            printf("dev %s=%d\n", dev[i] ? dev[i] : "none",
+                   prem_result(mount("none", "/dev", NULL, MS_REMOUNT | MS_NOSUID, dev[i])));
+        stat("/dev", &after);
+        printf("dev mode kept=%d owner kept=%d\n", (before.st_mode & 07777) == (after.st_mode & 07777),
+               before.st_uid == after.st_uid);
+        fflush(stdout);
+        pid_t nobody = fork();
+        if (nobody == 0) {
+            if (setgroups(0, NULL) || setgid(65534) || setuid(65534)) _exit(1);
+            printf("dev as nobody=%d\n", prem_result(mount("none", "/dev", NULL, MS_REMOUNT | MS_NOSUID, NULL)));
+            fflush(stdout);
+            _exit(0);
+        }
+        waitpid(nobody, NULL, 0);
+        if (syscall(SYS_unshare, CLONE_NEWPID)) _exit(81);
+        pid_t first = fork();
+        if (first == 0) _exit(prem_proc());
+        int status = 0;
+        waitpid(first, &status, 0);
+        printf("proc status=%d\n", WIFEXITED(status) ? WEXITSTATUS(status) : -1);
+        fflush(stdout);
+        _exit(0);
+    }
+    int status = 0;
+    waitpid(child, &status, 0);
+    printf("status=%d\n", WIFEXITED(status) ? WEXITSTATUS(status) : -1);
+    return 0;
+}
+
 /* The proc-cover case: what a container's runtime does to a new /proc, in a
    user, mount and PID namespace of its own: files covered with /dev/null
    (runc's maskedPaths) and files and directories bound on themselves, then
@@ -58268,6 +58395,7 @@ int main(int argc, char **argv) {
     if (!strcmp(mode, "stat-copy-out")) return stat_copy_out_case();
     if (!strcmp(mode, "listing-copy-out")) return listing_copy_out_case();
     if (!strcmp(mode, "proc-mount")) return proc_mount_case();
+    if (!strcmp(mode, "proc-remount")) return proc_remount_case();
     if (!strcmp(mode, "proc-copy")) return proc_copy_case();
     if (!strcmp(mode, "proc-cover")) return proc_cover_case();
     if (!strcmp(mode, "segment-pages")) return segment_pages_case();

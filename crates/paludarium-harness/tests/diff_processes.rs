@@ -1462,6 +1462,8 @@ mod linux {
         processes_proc_patch_state => ("proc-patch-state", "process", root),
         // Reads a process's personality and wchan as other users.
         processes_proc_personality_wchan => ("proc-personality-wchan", "process", root),
+        // Remounts /dev and a proc file system, which takes CAP_SYS_ADMIN, and reads as nobody.
+        processes_proc_remount => ("proc-remount", "process", root),
         // Sets real-time policies, and writes its sched as another user.
         processes_proc_sched => ("proc-sched", "process", root),
         // Reads root's schedstat as another user.

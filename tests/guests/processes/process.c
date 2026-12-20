@@ -19401,7 +19401,7 @@ static void aux_enable_rows_within(const char *path) {
     printf("aux status set=%ld status=%#x\n", r < 0 ? -errno : r, t.status);
     /* Set: the NTP state is cleared but the rate. */
     struct timespec to = {1000, 500000000};
-    printf("aux settime=%ld\n", syscall(SYS_clock_settime, id, &to) ? -errno : 0);
+    printf("aux settime=%ld\n", syscall(SYS_clock_settime, id, &to) ? -(long)errno : 0L);
     r = aux_now(id, &ts);
     printf("aux set gettime=%ld at=%d\n", r, r == 0 && ts.tv_sec == 1000);
     memset(&t, 0, sizeof t);

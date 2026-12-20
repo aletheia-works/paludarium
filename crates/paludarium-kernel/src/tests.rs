@@ -30591,6 +30591,30 @@ mod udp_segment {
         assert_eq!(send(&mut f, tx, 6_401, 0, (to, 16)), EINVAL);
     }
 
+    /// The stub takes each segment as a query of its own, as the wire
+    /// carries them: two status queries in one send get two answers.
+    #[test]
+    fn the_stub_answers_each_segment() {
+        let mut f = networked();
+        let to = DATA + 0x400;
+        let mut address = [0u8; 16];
+        address[0] = 2;
+        address[2..4].copy_from_slice(&53u16.to_be_bytes());
+        address[4..8].copy_from_slice(&[192, 0, 2, 1]);
+        f.mem.write(GuestAddr(to), &address).unwrap();
+        // A status query (opcode 2) of "a.b", which the stub answers at once.
+        let mut query = vec![0x12, 0x34, 0x10, 0x00, 0, 1, 0, 0, 0, 0, 0, 0];
+        query.extend_from_slice(&[1, b'a', 1, b'b', 0, 0, 1, 0, 1]);
+        let two = [query.as_slice(), query.as_slice()].concat();
+        f.mem.write(GuestAddr(OUT), &two).unwrap();
+        let tx = udp(&mut f, 2);
+        assert_eq!(set(&mut f, tx, UDP_SEGMENT, query.len() as i32, 4), 0);
+        assert_eq!(send(&mut f, tx, two.len() as u64, 0, (to, 16)), two.len() as u64);
+        let got = drain(&mut f, tx);
+        assert_eq!(got.len(), 3, "{got:?}");
+        assert_eq!((got[0], got[2]), (got[1], EAGAIN));
+    }
+
     /// What `udp_send_skb` refuses once the datagram is made: more than 128
     /// segments (`EINVAL`), and a segment with its headers longer than the
     /// route takes (`EMSGSIZE`). A segment as long as the datagram, or

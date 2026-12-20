@@ -6152,11 +6152,20 @@ impl InetSocket {
                 ));
                 return Ok(bytes.len());
             }
-            // Its segments are checked as any datagram's are as it goes,
-            // though the stub takes it whole.
-            segments(segment, bytes.len(), v6, arrival::LO_MTU)?;
         }
-        if let Some(mut query) = parse_query(bytes, to) {
+        // The stub takes each segment as the datagram of its own that the
+        // wire carries, checked as any datagram's are as it goes.
+        let v6 = plain(to.ip()).is_ipv6();
+        let pieces: Vec<&[u8]> = match segments(segment, bytes.len(), v6, arrival::LO_MTU)? {
+            0 => vec![bytes],
+            size => bytes.chunks(usize::from(size)).collect(),
+        };
+        let mut ready = 0;
+        let mut queried = false;
+        for piece in pieces {
+            let Some(mut query) = parse_query(piece, to) else {
+                continue;
+            };
             query.seq = s.received;
             s.received += 1;
             start_lookup(&self.network, self.host.as_ref(), &mut query);
@@ -6164,21 +6173,26 @@ impl InetSocket {
             // then wakes this socket's waits, so that a poll the answer ends
             // finds the signal pending: at once, or when the host's lookup
             // ends.
-            let ready = match &query.answer {
-                Answer::Now(_) => true,
+            match &query.answer {
+                Answer::Now(_) => ready += 1,
                 Answer::Lookup(lookup) => {
                     let (signals, hub) = (Arc::clone(&self.signals), Arc::clone(&self.hub));
-                    !lookup.add_waker(Arc::new(move || {
+                    if !lookup.add_waker(Arc::new(move || {
                         signals.waking(Reason::In);
                         hub.changed();
-                    }))
+                    })) {
+                        ready += 1;
+                    }
                 }
-            };
-            s.queries.push_back(query);
-            drop(s);
-            if ready {
-                self.signals.waking(Reason::In);
             }
+            s.queries.push_back(query);
+            queried = true;
+        }
+        drop(s);
+        for _ in 0..ready {
+            self.signals.waking(Reason::In);
+        }
+        if queried {
             self.hub.changed();
         }
         Ok(bytes.len())

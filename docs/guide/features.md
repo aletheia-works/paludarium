@@ -10347,7 +10347,8 @@ one only with an `--allow-net`.
   headers is longer than the route's MTU, and `EINVAL` more than 128
   segments. A socket without `UDP_GRO` reads each segment as a datagram of
   its own; one with it reads the datagram whole, with a `SOL_UDP`
-  `UDP_GRO` control message giving the segments' size.
+  `UDP_GRO` control message giving the segments' size. The DNS stub takes
+  each segment as a query of its own.
 - **Receives take memory for what they take**: a `recv`, `recvfrom` or
   `recvmsg` of an inet, netlink or MCTP socket takes memory for the
   datagram or message, or the stream bytes queued, at most the buffer's

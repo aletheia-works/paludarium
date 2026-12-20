@@ -839,8 +839,7 @@ still follow 7.0 and are moving to master
 - **UDP segments (in progress)**: each segment that a socket without
   `UDP_GRO` reads takes of its receive buffer what a datagram of that
   length alone takes, which is not yet compared with what Linux's cut
-  `sk_buff`s take. A datagram in segments to the DNS stub is taken whole,
-  where Linux cuts it. Both are to be implemented.
+  `sk_buff`s take. This is to be implemented.
 - **A corked UDP datagram**: while one waits, `SIOCOUTQ` gives 0, where
   Linux gives the memory its buffers take. Its route is looked up again as
   it goes, where Linux keeps the one its first send found. An IPv4

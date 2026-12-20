@@ -123,11 +123,11 @@ int main(void) {
     char bytes[100];
     memset(bytes, 'n', sizeof bytes);
     printf("write=%ld\n", result(write(client, bytes, sizeof bytes)));
-    struct tcp_info info;
-    socklen_t info_len = sizeof info;
-    memset(&info, 0, sizeof info);
-    long got = result(getsockopt(client, IPPROTO_TCP, TCP_INFO, &info, &info_len));
-    printf("tcp_info=%ld not sent=%u\n", got, info.tcpi_notsent_bytes);
+    struct tcp_info tcp_state;
+    socklen_t state_len = sizeof tcp_state;
+    memset(&tcp_state, 0, sizeof tcp_state);
+    long state_got = result(getsockopt(client, IPPROTO_TCP, TCP_INFO, &tcp_state, &state_len));
+    printf("tcp_info=%ld not sent=%u\n", state_got, tcp_state.tcpi_notsent_bytes);
     int out = writable(client);
     printf("no mark: out %d\n", out);
     static const int levels[] = {50, 200, 201, -1};

@@ -37,6 +37,8 @@ mod native_fs;
 mod native_net;
 pub mod net;
 #[cfg(not(target_arch = "wasm32"))]
+mod stop_timer;
+#[cfg(not(target_arch = "wasm32"))]
 mod stream;
 pub use fs::{
     DirectoryEntry, FileHandle, FileStat, FirstWakes, FsStats, HostFs, WakeClock, WakeWatchers,
@@ -299,6 +301,9 @@ impl TerminalInfo {
 }
 
 /// Facilities the emulator needs from its host.
+/// A stop armed by [`Host::arm_stop`]: dropping it takes the stop back.
+pub trait ArmedStop: Send {}
+
 pub trait Host: Send + Sync {
     /// Starts one native execution worker; wasm guest Workers are connected by the wasm host.
     fn spawn_thread(&self, task: Box<dyn FnOnce() + Send>) -> Result<Box<dyn ThreadHandle>, Errno> {
@@ -435,6 +440,18 @@ pub trait Host: Send + Sync {
     /// host's virtual clock, which jumps over waits, does not.
     fn clocks_are_real(&self) -> bool {
         true
+    }
+    /// Calls `stop` once `after` nanoseconds of the monotonic clock have
+    /// passed, unless what is returned has gone by then: a timer that ends a
+    /// run of guest code, as Linux's high-resolution timer interrupts a
+    /// task. `None` where the host has no such timer, and the caller ends
+    /// its runs by counting instructions instead.
+    fn arm_stop(
+        &self,
+        _after: u64,
+        _stop: std::sync::Arc<dyn Fn() + Send + Sync>,
+    ) -> Option<Box<dyn ArmedStop>> {
+        None
     }
     /// Waits until a deadline while polling cancellation outside guest memory locks.
     fn wait_until(
@@ -660,6 +677,13 @@ impl Host for NativeHost {
     }
     fn realtime_sets(&self) -> Option<&RealtimeSets> {
         Some(clock::native_realtime_sets())
+    }
+    fn arm_stop(
+        &self,
+        after: u64,
+        stop: std::sync::Arc<dyn Fn() + Send + Sync>,
+    ) -> Option<Box<dyn ArmedStop>> {
+        stop_timer::arm(std::time::Duration::from_nanos(after), stop)
     }
     fn wait_until(
         &self,

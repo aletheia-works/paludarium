@@ -144,6 +144,11 @@ impl Execution {
             }
             // Shorter while a sampling clock counts the thread.
             let budget = kernel.run_budget(self.budget);
+            // A deadline task's run ends as its runtime runs out; the timer
+            // is taken back as the run ends.
+            let _deadline = kernel
+                .run_deadline()
+                .and_then(|left| self.host.arm_stop(left, kernel.run_kicker()));
             // JIT blocks execute at most 64 instructions. Smaller explicit
             // budgets retain exact interpreter checkpoint/kill semantics.
             // With the trap flag set, one instruction runs and traps; checked

@@ -13,6 +13,8 @@ use crate::{ClockId, Host, StdinState, StreamId, TerminalInfo, WaitOutcome};
 pub type Busy = std::sync::Arc<dyn Fn() -> (u64, usize) + Send + Sync>;
 
 struct Streams {
+    /// What each [`Host::arm_stop`] asked for, in nanoseconds.
+    stops: Vec<u64>,
     terminals: [Option<TerminalInfo>; 3],
     monotonic: u64,
     /// How far the boot-time clock runs ahead of the monotonic one: the
@@ -93,6 +95,7 @@ impl Streams {
 impl Default for Streams {
     fn default() -> Self {
         Self {
+            stops: Vec::new(),
             terminals: [None; 3],
             monotonic: 0,
             suspended: 0,
@@ -323,6 +326,11 @@ impl RecordingHost {
             }
         }
     }
+    /// The times [`Host::arm_stop`] was asked to call a stop after, in
+    /// nanoseconds; it arms none.
+    pub fn stops_armed(&self) -> Vec<u64> {
+        self.lock().stops.clone()
+    }
     /// Interrupts the next wait without consulting the host clock.
     pub fn interrupt_next_wait(&self) {
         self.lock().interrupt_wait = true;
@@ -550,6 +558,16 @@ impl Host for RecordingHost {
         #[cfg(not(target_arch = "wasm32"))]
         turns::take();
         Ok(self.lock().now(clock))
+    }
+    /// Recorded ([`Self::stops_armed`]), not armed: runs end as their
+    /// budgets say.
+    fn arm_stop(
+        &self,
+        after: u64,
+        _stop: std::sync::Arc<dyn Fn() + Send + Sync>,
+    ) -> Option<Box<dyn crate::ArmedStop>> {
+        self.lock().stops.push(after);
+        None
     }
     /// Every set of the realtime clock ([`Self::set_clock`]) is one; the
     /// clocks start where they are first looked at.

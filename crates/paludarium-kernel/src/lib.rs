@@ -494,6 +494,9 @@ struct Pace {
     run: Option<(u64, u64)>,
     /// The instructions and the nanoseconds of its last whole run.
     rate: Option<(u64, u64)>,
+    /// The nanoseconds of CPU time a deadline task's runtime has left, as
+    /// of its last checkpoint: `None` for any other task.
+    runtime_left: Option<u64>,
 }
 
 impl Pace {
@@ -2092,6 +2095,23 @@ impl Kernel {
         }
     }
 
+    /// How long the thread's next run may go before its deadline runtime
+    /// runs out, in nanoseconds: the time to arm [`Self::run_kicker`] for,
+    /// as Linux's `HRTICK_DL` timer is armed. `None` for a task with no
+    /// deadline runtime.
+    #[must_use]
+    pub fn run_deadline(&self) -> Option<u64> {
+        self.pace.runtime_left
+    }
+
+    /// What ends the thread's run from elsewhere, as a timer does: it sets
+    /// [`Self::run_stop`].
+    #[must_use]
+    pub fn run_kicker(&self) -> Arc<dyn Fn() + Send + Sync> {
+        let tif = Arc::clone(self.inbox.tif());
+        Arc::new(move || tif.kick())
+    }
+
     /// What a run of the thread's guest code looks at to end early: set
     /// as a signal wakes the thread or the emulator interrupts it, as
     /// Linux's `kick_process` interrupts a running task. The thread clears
@@ -2218,6 +2238,7 @@ impl Kernel {
             let left = deadline
                 .then(|| self.group.deadline_runtime_left(thread.tid))
                 .flatten();
+            self.pace.runtime_left = left;
             self.pace.due = match (sample, left) {
                 (Some(a), Some(b)) => Some(a.min(b)),
                 (a, b) => a.or(b),

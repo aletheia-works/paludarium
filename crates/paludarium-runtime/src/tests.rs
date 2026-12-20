@@ -147,6 +147,45 @@ fn kill_reaches_a_guest_that_runs_without_end() {
     assert_eq!(result, Ok(Ok(ExitStatus::Signaled(signal::SIGKILL))));
 }
 
+/// A deadline task's run is to end as its runtime runs out: the host is
+/// asked for a timer at most the runtime away, as Linux arms `HRTICK_DL`.
+#[test]
+fn a_deadline_task_s_run_is_timed_to_its_runtime() {
+    // sched_setattr(0, DATA, 0); jmp .
+    let code = [
+        0xb8, 0x3a, 0x01, 0, 0, 0x31, 0xff, 0xbe, 0x00, 0x20, 0x40, 0x00, 0x31, 0xd2, 0x0f, 0x05,
+        0xeb, 0xfe,
+    ];
+    // struct sched_attr: size 56, SCHED_DEADLINE, runtime 1 ms, deadline
+    // and period 50 ms.
+    let mut attr = Vec::new();
+    attr.extend_from_slice(&56u32.to_le_bytes());
+    attr.extend_from_slice(&6u32.to_le_bytes());
+    attr.extend_from_slice(&[0; 16]);
+    for ns in [1_000_000u64, 50_000_000, 50_000_000] {
+        attr.extend_from_slice(&ns.to_le_bytes());
+    }
+    let host = Arc::new(RecordingHost::new());
+    let config =
+        Config::new("/prog", vec![b"prog".to_vec()]).with_file("/prog", tiny_exec(&code, &attr));
+    let s = Arc::new(Session::new(config, host.clone()).unwrap());
+    let (done, finished) = std::sync::mpsc::channel();
+    {
+        let s = Arc::clone(&s);
+        std::thread::spawn(move || done.send(s.run()));
+    }
+    let start = std::time::Instant::now();
+    while host.stops_armed().is_empty() && start.elapsed() < Duration::from_secs(20) {
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    s.kill();
+    let result = finished.recv_timeout(Duration::from_secs(20));
+    assert_eq!(result, Ok(Ok(ExitStatus::Signaled(signal::SIGKILL))));
+    let stops = host.stops_armed();
+    assert!(!stops.is_empty());
+    assert!(stops.iter().all(|&ns| ns <= 1_000_000), "{stops:?}");
+}
+
 #[test]
 fn rejects_unsupported_host_mounts_and_missing_programs() {
     let host: Arc<dyn Host> = Arc::new(RecordingHost::new());

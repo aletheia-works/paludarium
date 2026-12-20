@@ -68,6 +68,7 @@ use history::{About, Event, History};
 use paludarium_types::Errno;
 use std::rc::Rc;
 
+mod constant;
 mod history;
 #[cfg(test)]
 mod pins;
@@ -704,6 +705,10 @@ pub(crate) struct Rejection {
     pub(crate) functions: Vec<Function>,
     /// What master writes after the line at log level 1, where it is here.
     pub(crate) report: Option<Box<Report>>,
+    /// The program as the walk had it, where master wrote some of its
+    /// conditional jumps as plain ones first ([`constant`]); the
+    /// explanation lists these instructions.
+    pub(crate) wired: Option<Vec<Insn>>,
 }
 
 /// A function's share of the walk (`bpf_subprog_info`), which master's
@@ -821,14 +826,19 @@ pub(crate) fn check_after(
             max_stack_depth: 0,
             functions: Vec::new(),
             report,
+            wired: None,
         });
     }
+    let mut wired = None;
     let result = late()
         .or_else(|(errno, line)| refuse(errno, line))
         .and_then(|()| structure(insns, options, maps, &mut walk))
-        .and_then(|()| walk.run(insns, options))
+        .and_then(|()| {
+            wired = constant::wire(insns, &walk.starts);
+            walk.run(wired.as_deref().unwrap_or(insns), options)
+        })
         .and_then(|()| walk.max_stack_depth(insns))
-        .and_then(|()| rewrite::len(&walk.facts(insns, options)));
+        .and_then(|()| rewrite::len(&walk.facts(wired.as_deref().unwrap_or(insns), options)));
     match result {
         Ok(len) => Ok(Verified {
             processed: walk.taken.processed,
@@ -854,6 +864,7 @@ pub(crate) fn check_after(
             max_stack_depth: walk.max_depth,
             functions: walk.functions(),
             report,
+            wired,
         }),
     }
 }
@@ -2137,11 +2148,8 @@ enum Store {
 /// How an instruction leaves the walk.
 enum Step {
     Next(usize),
-    /// A comparison of a pointer that cannot be null with 0, whose way is
-    /// known: where it goes, and whether that is its target (taken). The
-    /// history keeps it as a branch, as master does; a comparison of
-    /// numbers whose way is known is a plain [`Step::Next`], which
-    /// master's explanation does not list.
+    /// A conditional jump whose way is known: where it goes, and whether
+    /// that is its target (taken), which the history keeps as a branch.
     Decided(usize, bool),
     /// The fall-through, the target, and what the jump tells on each side.
     Branch(usize, usize, Learn),
@@ -4626,8 +4634,8 @@ fn jmp_op(s: &mut State, insn: Insn, i: usize) -> Checked<Step> {
                         Width::W64
                     };
                     Ok(match Scalar::compare(cond(op), w, x, y) {
-                        Outcome::Always => Step::Next(target),
-                        Outcome::Never => Step::Next(i + 1),
+                        Outcome::Always => Step::Decided(target, true),
+                        Outcome::Never => Step::Decided(i + 1, false),
                         Outcome::Either => Step::Branch(i + 1, target, Learn::Compare(insn)),
                     })
                 }

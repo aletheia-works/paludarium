@@ -3831,12 +3831,52 @@ Suggestion:
 "#
         )
     );
+    // A jump master decides before the walk, from the numbers moved and
+    // added, is listed as the plain jump it became, here one of 0, and is
+    // no event.
+    assert_eq!(
+        explained(&[
+            mov(1, 0),
+            mov(2, 0x7fff_ffff),
+            add(2, 1),
+            jeq(2, 0, 1),
+            mov(9, 0),
+            ldx_w(0, 1, 0),
+            exit(),
+        ]),
+        r#"Verification failed: Register Type Safety: Invalid dereference
+
+Reason:
+  R1 is an integer scalar here, not a pointer to memory.
+
+At:
+  insn 5
+       | ^-- error: invalid dereference of R1 (an integer scalar)
+  Instruction context:
+      3 | (05) goto pc+0
+      4 | (b7) r9 = 0
+  >>> 5 | (61) r0 = *(u32 *)(r1 +0)
+      6 | (95) exit
+
+Causal path:
+  insn 0
+       | ^-- update: R1 changed from context pointer at offset 0 to integer scalar value 0
+  Instruction context:
+  >>> 0 | (b7) r1 = 0
+      1 | (b7) r2 = 2147483647
+      2 | (07) r2 += 1
+
+Suggestion:
+  Preserve a pointer-valued register where needed, or reload and revalidate the pointer after scalar
+  arithmetic, helper calls, or other operations that can invalidate it.
+"#
+    );
 }
 
-/// Master lists a jump whose way is known only when it compares a pointer
-/// that cannot be null with 0, also when another register is walked, and
-/// by the way the step took, also for a jump of 0 whose two ways meet. A
-/// comparison of numbers whose way is known is no event, on any register.
+/// Master lists a conditional jump whose way the walk knows by the way the
+/// step took, also when another register is walked, and also for a jump
+/// of 0 whose two ways meet. One it decided before the walk from the
+/// numbers in registers is a plain jump by then, and no event.
 /// An atomic operation's fetch, a value read from memory, ends the walk
 /// back as a load does (master's output was not sampled for this one).
 #[test]
@@ -3859,18 +3899,23 @@ fn a_known_jump_and_a_fetch_are_named_as_they_went() {
             .map(str::to_owned)
             .collect()
     };
-    // Numbers whose way is known, on the walked register and on another.
+    // A jump master writes as a plain one before the walk is no event; a
+    // number it does not follow (a 64-bit -1) leaves the jump a branch,
+    // which the walk decides.
     let set = "update: R1 changed from context pointer at offset 0 to integer scalar value 0";
-    let mut on = |reg: u8| {
-        let mut p = vec![mov(1, 0), mov(2, 0)];
-        for _ in 0..3 {
-            p.extend([jeq(reg, 1, 1), mov(9, 0)]);
-        }
-        p.extend([ldx_w(0, 1, 0), exit()]);
-        marks(&p)
-    };
-    assert_eq!(on(1), [set]);
-    assert_eq!(on(2), [set]);
+    let tail = |imm: i32| [jeq(2, imm, 1), mov(9, 0), ldx_w(0, 1, 0), exit()];
+    let mut p = vec![mov(1, 0), mov(2, 0x7fff_ffff), add(2, 1)];
+    p.extend(tail(0));
+    assert_eq!(marks(&p), [set]);
+    let mut p = vec![mov(1, 0), mov(2, -1)];
+    p.extend(tail(-1));
+    assert_eq!(
+        marks(&p),
+        [
+            set,
+            "branch: took the true branch of this conditional, goto followed"
+        ]
+    );
     // A lookup's result cannot be null here, so its check is listed,
     // while R6 is walked.
     let mut p = vec![mov(6, 0)];

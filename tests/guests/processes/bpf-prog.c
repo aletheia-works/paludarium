@@ -3354,14 +3354,86 @@ static int case_explained(void) {
     adds[71] = (struct insn)LDX_W(0, 1, 0);
     adds[72] = (struct insn)EXIT();
     explained("seventy changes", adds, COUNT(adds));
-    /* A comparison of numbers whose way is known is not listed, a check of
-       a lookup's result that cannot be null is, also while R6 is walked. */
-    EXPLAINED("numbers compared one way only", MOV(1, 0), JEQ(1, 1, 1), MOV(9, 0), JEQ(1, 1, 1),
-              MOV(9, 0), LDX_W(0, 1, 0), EXIT());
+    /* A check of a lookup's result that cannot be null is listed, also
+       while R6 is walked. */
     EXPLAINED_MAPS("a value checked, then a number read through", KEY4(array), CALL(LOOKUP), MOV(6, 0),
                    JEQ(0, 0, 1), MOV(9, 0), LDX_W(0, 6, 0), EXIT());
     return 0;
 }
+
+/* The end of each row of case_known_jumps: a jump over the read through
+   R1, a number, which is refused. */
+#define OVER(reg, imm) JEQ(reg, imm, 1), MOV(9, 0), LDX_W(0, 1, 0), EXIT()
+#define LOCAL_CALL(off) I(0x85, 0, 1, 0, off)
+
+/* Master writes the conditional jumps it can decide from the numbers in
+   registers as plain ones before the walk: the explanation lists them as
+   goto, and they are no branch. Each row's jump on line OVER is listed as
+   one, or as the comparison it was. Every row needs Linux master: the
+   case is `latest`. */
+static int case_known_jumps(void) {
+    /* What makes a register known. */
+    EXPLAINED("an add", MOV(1, 0), MOV(2, 1), ADD(2, 2), OVER(2, 3));
+    EXPLAINED("a subtraction", MOV(1, 0), MOV(2, 5), I(0x17, 2, 0, 0, 2), OVER(2, 3));
+    EXPLAINED("a 32-bit subtraction", MOV(1, 0), MOV(2, 5), I(0x14, 2, 0, 0, 2), OVER(2, 3));
+    EXPLAINED("an and of registers", MOV(1, 0), MOV(2, 7), MOV(3, 3), I(0x5f, 2, 3, 0, 0), OVER(2, 3));
+    EXPLAINED("a copy", MOV(1, 0), MOV(3, 6), MOV_REG(2, 3), OVER(2, 6));
+    EXPLAINED("a 32-bit -1", MOV(1, 0), I(0xb4, 2, 0, 0, -1), OVER(2, -1));
+    EXPLAINED("a 32-bit add that wraps", MOV(1, 0), I(0xb4, 2, 0, 0, -1), I(0x04, 2, 0, 0, 1), OVER(2, 0));
+    EXPLAINED("a 64-bit constant", MOV(1, 0), LD64(2, 9), OVER(2, 9));
+    EXPLAINED("-5 plus 10", MOV(1, 0), MOV(2, -5), ADD(2, 10), OVER(2, 5));
+    EXPLAINED("an and of an unknown with 0", CALL(7), MOV(1, 0), MOV_REG(2, 0), I(0x57, 2, 0, 0, 0),
+              OVER(2, 0));
+    EXPLAINED("an and of an unknown with a register of 0", CALL(7), MOV(1, 0), MOV(3, 0),
+              MOV_REG(2, 0), I(0x5f, 2, 3, 0, 0), OVER(2, 0));
+    EXPLAINED("two registers compared", MOV(1, 0), MOV(2, 5), MOV(3, 5), I(0x1d, 2, 3, 1, 0), MOV(9, 0),
+              LDX_W(0, 1, 0), EXIT());
+    /* What does not. */
+    EXPLAINED("an or", MOV(1, 0), MOV(2, 4), I(0x47, 2, 0, 0, 1), OVER(2, 5));
+    EXPLAINED("a left shift", MOV(1, 0), MOV(2, 1), I(0x67, 2, 0, 0, 4), OVER(2, 16));
+    EXPLAINED("a product", MOV(1, 0), MOV(2, 3), I(0x27, 2, 0, 0, 4), OVER(2, 12));
+    EXPLAINED("an add of registers", MOV(1, 0), MOV(2, 1), MOV(3, 2), I(0x0f, 2, 3, 0, 0), OVER(2, 3));
+    EXPLAINED("a subtraction of registers", MOV(1, 0), MOV(2, 10), MOV(3, 4), I(0x1f, 2, 3, 0, 0),
+              OVER(2, 6));
+    EXPLAINED("through the stack", MOV(1, 0), MOV(2, 1), I(0x7b, 10, 2, -8, 0), I(0x79, 2, 10, -8, 0),
+              OVER(2, 1));
+    EXPLAINED("learned at a branch", CALL(7), MOV(1, 0), MOV_REG(2, 0), I(0x55, 2, 0, 2, 5), OVER(2, 5));
+    EXPLAINED("after a loop", MOV(1, 0), MOV(2, 0), ADD(2, 1), I(0x55, 2, 0, -2, 3), OVER(2, 3));
+    EXPLAINED("set on one way only", CALL(7), MOV(1, 0), MOV(2, 1), JEQ(0, 0, 1), MOV(2, 2), OVER(2, 1));
+    EXPLAINED("the same on both ways", CALL(7), MOV(1, 0), MOV(2, 1), JEQ(0, 0, 1), MOV(2, 1),
+              OVER(2, 1));
+    EXPLAINED("set on a way never taken", MOV(1, 0), MOV(2, 1), MOV(3, 0), JEQ(3, 0, 1), MOV(2, 2),
+              OVER(2, 1));
+    EXPLAINED("a pointer against 0", MOV(1, 0), MOV_REG(2, 10), OVER(2, 0));
+    /* The upper 32 bits. */
+    EXPLAINED("0x7fffffff plus 1", MOV(1, 0), MOV(2, 0x7fffffff), ADD(2, 1), OVER(2, 0));
+    EXPLAINED("0xffffffff plus 1", MOV(1, 0), I(0xb4, 2, 0, 0, -1), ADD(2, 1), OVER(2, 0));
+    EXPLAINED("0xffffffff minus 1", MOV(1, 0), I(0xb4, 2, 0, 0, -1), I(0x17, 2, 0, 0, 1), OVER(2, 0));
+    EXPLAINED("0xffffffff copied", MOV(1, 0), I(0xb4, 3, 0, 0, -1), MOV_REG(2, 3), OVER(2, 0));
+    EXPLAINED("a 64-bit -1", MOV(1, 0), MOV(2, -1), OVER(2, -1));
+    EXPLAINED("a 64-bit constant past 32 bits", MOV(1, 0), LD64(2, 0x100000000), OVER(2, 0));
+    EXPLAINED("its low half", MOV(1, 0), LD64(2, 0x100000005), I(0x16, 2, 0, 1, 5), MOV(9, 0),
+              LDX_W(0, 1, 0), EXIT());
+    /* Calls. */
+    EXPLAINED("a helper call over R2", MOV(2, 1), CALL(7), MOV(1, 0), OVER(2, 1));
+    EXPLAINED("R6 over a helper call", MOV(6, 1), CALL(7), MOV(1, 0), OVER(6, 1));
+    EXPLAINED("R6 over a function", MOV(6, 1), LOCAL_CALL(5), MOV(1, 0), OVER(6, 1), MOV(6, 2), MOV(0, 0),
+              EXIT());
+    EXPLAINED("inside a function", MOV(6, 1), LOCAL_CALL(2), MOV(0, 0), EXIT(), MOV(1, 0), MOV(2, 4),
+              OVER(2, 4));
+    EXPLAINED("a function's result", LOCAL_CALL(5), MOV(1, 0), OVER(0, 7), MOV(0, 7), EXIT());
+    EXPLAINED("an argument", MOV(3, 4), LOCAL_CALL(2), MOV(0, 0), EXIT(), MOV(1, 0), OVER(3, 4));
+    /* The kinds of jump, on R2 = 5. */
+    EXPLAINED("greater", MOV(1, 0), MOV(2, 5), I(0x25, 2, 0, 1, 3), MOV(9, 0), LDX_W(0, 1, 0), EXIT());
+    EXPLAINED("signed at least", MOV(1, 0), MOV(2, 5), I(0x75, 2, 0, 1, 7), MOV(9, 0), LDX_W(0, 1, 0),
+              EXIT());
+    EXPLAINED("bits set", MOV(1, 0), MOV(2, 5), I(0x45, 2, 0, 1, 4), MOV(9, 0), LDX_W(0, 1, 0), EXIT());
+    EXPLAINED("32-bit less", MOV(1, 0), MOV(2, 5), I(0xa6, 2, 0, 1, 9), MOV(9, 0), LDX_W(0, 1, 0), EXIT());
+    EXPLAINED("not equal", MOV(1, 0), MOV(2, 5), I(0x55, 2, 0, 1, 5), MOV(9, 0), LDX_W(0, 1, 0), EXIT());
+    return 0;
+}
+#undef OVER
+#undef LOCAL_CALL
 #undef EXPLAINED_MAPS
 
 /* Every row here needs Linux master: the case is `latest`. */
@@ -5798,6 +5870,7 @@ int main(int argc, char **argv) {
     if (!strcmp(mode, "bpf-prog-calls")) return case_calls();
     if (!strcmp(mode, "bpf-prog-explained")) return case_explained();
     if (!strcmp(mode, "bpf-prog-far")) return case_far();
+    if (!strcmp(mode, "bpf-prog-known-jumps")) return case_known_jumps();
     if (!strcmp(mode, "bpf-prog-rewrites")) return case_rewrites();
     if (!strcmp(mode, "bpf-prog-udp")) return case_udp();
     if (!strcmp(mode, "bpf-prog-tcp")) return case_tcp();

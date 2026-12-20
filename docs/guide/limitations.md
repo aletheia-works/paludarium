@@ -1247,12 +1247,20 @@ still follow 7.0 and are moving to master
   register not readable, a number read through, a helper's argument that
   is not the context or that may be NULL, a map's value read past its
   bounds, or a map's pointer moved. For those, master also writes what the
-  path did before ("Causal path"): each branch it took (a comparison of
-  numbers whose way is known is none, a check of a pointer that cannot be
-  null against 0 is one), and what happened
+  path did before ("Causal path"): each branch it took, and what happened
   to the register, back through the moves that copied it and to a value
   that did not read the one before it, which is kept here for each path
   as it is walked; of more than 64 such events, the first and last 32.
+  Before the walk, master writes each conditional jump whose way the
+  numbers in registers tell as a plain one (of 0 where it is never
+  taken), so the explanation lists it as `goto` and it is no branch. It
+  follows only numbers moved in, copied, and added, subtracted or anded
+  with a number (and two known registers anded); a call leaves R0 to R5
+  unknown, a function starts with none known, and it decides only on
+  values whose upper 32 bits are clear. This was found from master's
+  explanations, the same here, and the `latest` case bpf-prog-known-jumps
+  checks it. A jump decided only on the walk (a check of a pointer that
+  cannot be null against 0, a number past 32 bits) stays a branch.
   Among the instructions, master writes a map's BPF_LD_IMM64 with the
   map's kernel address, which differs on every boot even on Linux, so no
   run gives a value to compare; here it is the map's descriptor, and the

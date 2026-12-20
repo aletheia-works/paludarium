@@ -428,6 +428,7 @@ fn verify(
             max_stack_depth: 0,
             functions: Vec::new(),
             report: None,
+            wired: None,
         })
     } else {
         bpf_verifier::check_after(insns, options, &mut maps, || late(c, attr))
@@ -443,7 +444,7 @@ fn verify(
             .as_ref()
             .filter(|_| log.wants_explanations())
         {
-            let text = report.text(insns);
+            let text = report.text(rejection.wired.as_deref().unwrap_or(insns));
             lines.push(text.strip_suffix('\n').unwrap_or(&text).to_owned());
         }
     });

@@ -637,6 +637,10 @@ mod linux {
         // (c26e97721b17), and asks of a pointer moved far that its whole offset
         // be near (022ac0750883).
         bpf_prog_far => ("bpf-prog-far", "bpf-prog", root, latest),
+        // It needs CAP_BPF. It reads master's explanation of a refusal
+        // (5ad746166341), which lists the jumps written as plain ones before
+        // the walk.
+        bpf_prog_known_jumps => ("bpf-prog-known-jumps", "bpf-prog", root, latest),
         // Its maps need CAP_BPF.
         bpf_prog_ldabs => ("bpf-prog-ldabs", "bpf-prog", root),
         // Its maps need CAP_BPF.

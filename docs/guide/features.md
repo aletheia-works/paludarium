@@ -281,7 +281,8 @@ kernel.
   call, as Linux's `fdget_pos` takes `f_pos_lock`. That is every regular
   file and directory: those of tmpfs, `/dev/shm`, the host's directories and
   memfd, `/proc`'s and `/proc/sys`'s, a namespace's file, the `/dev`,
-  `/dev/pts` and `/dev/mqueue` directories and a queue's file. Two threads
+  `/dev/pts` and `/dev/mqueue` directories, a queue's file, and `/sys`'s
+  files and directories. Two threads
   sharing a description wait for each other, so neither sees the position
   partway through a write that goes in pieces, or a `/proc` file's position
   step back while a read gives back the byte it read to learn whether any is
@@ -3629,8 +3630,9 @@ kernel.
   working directory that `fchdir` enters through a descriptor out of its
   mount. A child of `fork` keeps the root, a
   rename moves it with its directory, and `setns` into a mount namespace
-  goes back to the machine's root. `/proc`, `/dev` and the directories in
-  them (`/dev/pts`, `/proc/sys`) may be the root, as any directory may on
+  goes back to the machine's root. `/proc`, `/dev`, `/sys` and the
+  directories in them (`/dev/pts`, `/proc/sys`, `/sys/kernel/time`) may be
+  the root, as any directory may on
   Linux: below it are the generated files, `..` stops at it and goes up
   from a directory below it, and
   `/proc/<pid>/mountinfo` lists only the mounts under it. `/proc/self` and

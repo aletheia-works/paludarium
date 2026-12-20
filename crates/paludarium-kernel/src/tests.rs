@@ -24936,7 +24936,7 @@ fn fchroot_to_failfs_without_cap_sys_chroot_needs_no_new_privs() {
     // And a directory still needs CAP_SYS_CHROOT.
     assert_eq!(f.ret(FCHROOT, &[d, 0]), errno(Errno::EPERM));
 }
-/// `/proc`, `/dev` and the directories in them may be the root, as any
+/// `/proc`, `/dev`, `/sys` and the directories in them may be the root, as any
 /// directory may be on Linux: below it are the generated files, found by
 /// their paths from there, `..` stops at it, and `/proc/<pid>/mountinfo`
 /// lists only the mounts under it. `/proc/self` and `/proc/thread-self`
@@ -24979,6 +24979,12 @@ fn chroot_into_generated_directories_finds_their_files() {
             &b"/self/status"[..],
         ),
         (b"/proc", b"self", b"/self/status", b"/null"),
+        (
+            b"/sys",
+            b"kernel",
+            b"/kernel/time/aux_clocks/0/aux_clock_enable",
+            b"/null",
+        ),
     ] {
         let mut f = fixture();
         let p = s(&mut f, 0, b"/proc/self");
@@ -25024,6 +25030,12 @@ fn chroot_into_generated_directories_finds_their_files() {
         (b"/proc/sys", b"kernel", b"/kernel/ostype", b"/self/status"),
         (b"/proc/self", b"status", b"/status", b"/null"),
         (b"/proc/thread-self", b"status", b"/status", b"/null"),
+        (
+            b"/sys/kernel/time",
+            b"aux_clocks",
+            b"/aux_clocks/0/aux_clock_enable",
+            b"/null",
+        ),
     ] {
         let mut f = fixture();
         let p = s(&mut f, 0, deeper);

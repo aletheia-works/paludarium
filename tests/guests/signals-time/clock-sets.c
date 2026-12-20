@@ -8,14 +8,14 @@
 // seconds, rounded, so that the time the sets take does not show.
 //   clock-sets timers|sleeps
 #define _GNU_SOURCE
-#include <errno.h>
-#include <signal.h>
-#include <stdarg.h>
-#include <stdio.h>
-#include <string.h>
-#include <sys/timerfd.h>
-#include <time.h>
-#include <unistd.h>
+#include <errno.h>       // ECANCELED, EAGAIN
+#include <signal.h>      // sigtimedwait, SIGEV_NONE
+#include <stdarg.h>      // say's arguments
+#include <stdio.h>       // the lines asked and printed
+#include <string.h>      // the mode's name
+#include <sys/timerfd.h> // the two timerfds
+#include <time.h>        // POSIX timers and clock_nanosleep
+#include <unistd.h>      // read and write
 
 #define HOUR 3600
 #define CLOCK_TAI_ID 11
@@ -131,10 +131,10 @@ static void timers(void) {
   spec.it_value.tv_sec = 1800;
   timerfd_settime(plain, 0, &spec, 0);
   report("armed", absolute, quiet, periodic, 0, tai, relative, cancel, plain);
-  const char *ways[] = {"back", "forward", "forward", "back"};
-  for (int i = 0; i < 4; i++) {
-    set(ways[i]);
-    if (i == 2) {
+  const char *ways[] = {"back", "forward", "forward", "back", 0};
+  for (const char **way = ways; *way; way++) {
+    set(*way);
+    if (way == ways + 2) {
       // An hour on: the periodic timer's signal has come, with five
       // periods more as overruns. It is taken before the timer is read,
       // which moves a timer whose signal is to come on (`common_timer_get`).
@@ -142,7 +142,7 @@ static void timers(void) {
       int got = sigtimedwait(&alarm, 0, &wait);
       say("signal %d, overrun %d\n", got, timer_getoverrun(periodic));
     }
-    report(ways[i], absolute, quiet, periodic, 1, tai, relative, cancel, plain);
+    report(*way, absolute, quiet, periodic, 1, tai, relative, cancel, plain);
   }
 }
 
@@ -164,13 +164,15 @@ static void sleeps(void) {
   set("back");
 }
 
-int main(int argc, char **argv) {
-  if (argc > 1 && strcmp(argv[1], "timers") == 0) {
+int main(int count, char **words) {
+  const char *mode = count > 1 ? words[1] : "";
+  if (!strcmp(mode, "timers")) {
     timers();
-  } else if (argc > 1 && strcmp(argv[1], "sleeps") == 0) {
-    sleeps();
-  } else {
-    return 2;
+    return 0;
   }
-  return 0;
+  if (!strcmp(mode, "sleeps")) {
+    sleeps();
+    return 0;
+  }
+  return 2;
 }

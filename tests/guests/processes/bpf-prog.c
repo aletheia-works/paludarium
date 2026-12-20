@@ -3354,6 +3354,12 @@ static int case_explained(void) {
     adds[71] = (struct insn)LDX_W(0, 1, 0);
     adds[72] = (struct insn)EXIT();
     explained("seventy changes", adds, COUNT(adds));
+    /* A comparison of numbers whose way is known is not listed, a check of
+       a lookup's result that cannot be null is, also while R6 is walked. */
+    EXPLAINED("numbers compared one way only", MOV(1, 0), JEQ(1, 1, 1), MOV(9, 0), JEQ(1, 1, 1),
+              MOV(9, 0), LDX_W(0, 1, 0), EXIT());
+    EXPLAINED_MAPS("a value checked, then a number read through", KEY4(array), CALL(LOOKUP), MOV(6, 0),
+                   JEQ(0, 0, 1), MOV(9, 0), LDX_W(0, 6, 0), EXIT());
     return 0;
 }
 #undef EXPLAINED_MAPS

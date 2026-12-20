@@ -1227,8 +1227,9 @@ still follow 7.0 and are moving to master
   whose hash is all zeros, which is `EACCES` here; and for another
   program's map with a wrong instruction after the one that names it, it
   gives the hash's error, where here the instruction's comes first. The
-  log has no trace of each instruction or state, which Linux
-  writes at levels 1 and 2, nor master's explanation after most refusals
+  log has no trace yet of each instruction or state, which Linux
+  writes at levels 1 and 2 and which is to be added here after the
+  explanations below, nor master's explanation after most refusals
   (below), so its size (`log_true_size`) is smaller than Linux's. At
   level 1 Linux writes that trace and takes it back once it takes the
   program, so a log that runs into an unmapped page holds the trace's
@@ -1246,16 +1247,19 @@ still follow 7.0 and are moving to master
   register not readable, a number read through, a helper's argument that
   is not the context or that may be NULL, a map's value read past its
   bounds, or a map's pointer moved. For those, master also writes what the
-  path did before ("Causal path"): each branch it took, and what happened
+  path did before ("Causal path"): each branch it took (a comparison of
+  numbers whose way is known is none, a check of a pointer that cannot be
+  null against 0 is one), and what happened
   to the register, back through the moves that copied it and to a value
   that did not read the one before it, which is kept here for each path
   as it is walked; of more than 64 such events, the first and last 32.
   Among the instructions, master writes a map's BPF_LD_IMM64 with the
   map's kernel address, which differs on every boot even on Linux, so no
   run gives a value to compare; here it is the map's descriptor, and the
-  native comparison leaves out the rows that show one. Master keeps only so many events of
-  a path ("older causal-history events not retained"), which a path of
-  301 changes did not reach on master; here every event is kept. The
+  native comparison leaves out the rows that show one. Master keeps at
+  most 441505 events of one verification, of every register, and leaves
+  out the oldest past that ("older causal-history events not retained");
+  that limit is being added here, and until then every event is kept. The
   others (of the stack, the context, references and the rest) have none
   yet. A loop has none either: Linux takes a bounded one
   from the privileged loaders this verifier is for, so master explains

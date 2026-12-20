@@ -2137,8 +2137,11 @@ enum Store {
 /// How an instruction leaves the walk.
 enum Step {
     Next(usize),
-    /// A conditional jump whose way is known: where it goes, and whether
-    /// that is its target (taken), which the history keeps.
+    /// A comparison of a pointer that cannot be null with 0, whose way is
+    /// known: where it goes, and whether that is its target (taken). The
+    /// history keeps it as a branch, as master does; a comparison of
+    /// numbers whose way is known is a plain [`Step::Next`], which
+    /// master's explanation does not list.
     Decided(usize, bool),
     /// The fall-through, the target, and what the jump tells on each side.
     Branch(usize, usize, Learn),
@@ -4623,8 +4626,8 @@ fn jmp_op(s: &mut State, insn: Insn, i: usize) -> Checked<Step> {
                         Width::W64
                     };
                     Ok(match Scalar::compare(cond(op), w, x, y) {
-                        Outcome::Always => Step::Decided(target, true),
-                        Outcome::Never => Step::Decided(i + 1, false),
+                        Outcome::Always => Step::Next(target),
+                        Outcome::Never => Step::Next(i + 1),
                         Outcome::Either => Step::Branch(i + 1, target, Learn::Compare(insn)),
                     })
                 }

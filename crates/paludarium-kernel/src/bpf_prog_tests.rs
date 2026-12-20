@@ -3833,13 +3833,16 @@ Suggestion:
     );
 }
 
-/// The way a jump whose way is known went is the step's own, also for a
-/// jump of 0 whose two ways meet; and an atomic operation's fetch, a value
-/// read from memory, ends the walk back as a load does. (Master's output
-/// was not sampled for these two.)
+/// Master lists a jump whose way is known only when it compares a pointer
+/// that cannot be null with 0, also when another register is walked, and
+/// by the way the step took, also for a jump of 0 whose two ways meet. A
+/// comparison of numbers whose way is known is no event, on any register.
+/// An atomic operation's fetch, a value read from memory, ends the walk
+/// back as a load does (master's output was not sampled for this one).
 #[test]
 fn a_known_jump_and_a_fetch_are_named_as_they_went() {
     let mut e = Env::new();
+    let array = e.map(2, 4, 8, 1, 0);
     let mut marks = |insns: &[Insn]| -> Vec<String> {
         e.put(LOG, &[0; LOG_SIZE as usize]);
         assert_eq!(
@@ -3856,9 +3859,35 @@ fn a_known_jump_and_a_fetch_are_named_as_they_went() {
             .map(str::to_owned)
             .collect()
     };
-    // R1 is 0, so the jump of 0 is taken.
+    // Numbers whose way is known, on the walked register and on another.
+    let set = "update: R1 changed from context pointer at offset 0 to integer scalar value 0";
+    let mut on = |reg: u8| {
+        let mut p = vec![mov(1, 0), mov(2, 0)];
+        for _ in 0..3 {
+            p.extend([jeq(reg, 1, 1), mov(9, 0)]);
+        }
+        p.extend([ldx_w(0, 1, 0), exit()]);
+        marks(&p)
+    };
+    assert_eq!(on(1), [set]);
+    assert_eq!(on(2), [set]);
+    // A lookup's result cannot be null here, so its check is listed,
+    // while R6 is walked.
+    let mut p = vec![mov(6, 0)];
+    p.extend(key4(array));
+    p.extend([call(1), jeq(0, 0, 1), mov(9, 0), ldx_w(0, 6, 0), exit()]);
     assert_eq!(
-        marks(&[mov(1, 0), jeq(1, 0, 0), mov_reg(0, 2), exit()]),
+        marks(&p),
+        [
+            "update: R6 changed from uninitialized value to integer scalar value 0",
+            "branch: took the false branch of this conditional, goto not followed",
+        ]
+    );
+    // A check of 0 of it, whose two ways meet, by the way it went.
+    let mut p = key4(array).to_vec();
+    p.extend([call(1), i(0x55, 0, 0, 0, 0), ldx_dw(0, 0, 8), exit()]);
+    assert_eq!(
+        marks(&p)[1..],
         ["branch: took the true branch of this conditional, goto followed"]
     );
     // R1 gets the 0 stored at fp-8 fetched and added to: the walk ends

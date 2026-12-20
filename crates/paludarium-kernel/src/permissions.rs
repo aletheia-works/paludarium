@@ -917,12 +917,56 @@ impl Renamed {
     }
 }
 
-/// `rename`'s checks, in `vfs_rename`'s order, when both names are on one
-/// filesystem (else EXDEV, which the call finds first): its mount not
-/// read-only (`EROFS`, before the names are looked up); nothing when both
-/// name one file; deleting the old name; deleting the file the new name
-/// replaces, or creating the name; and writing a directory that moves to
-/// another one, whose `..` changes.
+/// What a rename asks of the caller's permissions on the names' files, in
+/// `vfs_rename`'s order, after the security hooks have seen the rename
+/// ([`rename`] finds it): nothing when both names are one file; deleting
+/// the old name; deleting the file the new name replaces, or creating the
+/// name; and writing a directory that moves to another one, whose `..`
+/// changes.
+pub(crate) struct RenameAccess {
+    old_parent: FileStat,
+    source: FileStat,
+    new_parent: FileStat,
+    target: Option<FileStat>,
+    exchange: bool,
+}
+impl RenameAccess {
+    /// The checks, as `creds`.
+    pub(crate) fn check(&self, creds: &Credentials) -> Result<(), Errno> {
+        let Self {
+            old_parent,
+            source,
+            new_parent,
+            target,
+            exchange,
+        } = self;
+        if target.is_some_and(|target| target.inode == source.inode) {
+            return Ok(());
+        }
+        may_delete(creds, old_parent, source)?;
+        match target {
+            Some(target) => may_delete(creds, new_parent, target)?,
+            None => may_create(creds, new_parent)?,
+        }
+        if source.mode & TYPE == DIRECTORY && old_parent.inode != new_parent.inode {
+            permission(creds, source, MAY_WRITE)?;
+        }
+        // An exchange also moves the other directory to the first's parent.
+        if let Some(target) = target.filter(|t| *exchange && t.mode & TYPE == DIRECTORY)
+            && old_parent.inode != new_parent.inode
+        {
+            permission(creds, &target, MAY_WRITE)?;
+        }
+        Ok(())
+    }
+}
+
+/// `rename`'s checks of the names, when both are on one filesystem (else
+/// EXDEV, which the call finds first): its mount not read-only (`EROFS`,
+/// before the names are looked up), then what `do_renameat2` refuses
+/// before the security hooks see the rename. What the rename then asks of
+/// the caller's permissions comes after those hooks ([`RenameAccess`]),
+/// `None` when it asks nothing.
 pub(crate) fn rename(
     files: &Files,
     creds: &Credentials,
@@ -930,7 +974,7 @@ pub(crate) fn rename(
     new: (u64, &[u8]),
     flags: u32,
     devices: impl Fn() -> bool,
-) -> Result<(), Errno> {
+) -> Result<Option<RenameAccess>, Errno> {
     let from = search(files, creds, old.0, last_itself(old.1), false)?;
     let to = search(files, creds, new.0, last_itself(new.1), false)?;
     let names = Renamed::of(files, old, new)?;
@@ -953,11 +997,11 @@ pub(crate) fn rename(
     }
     let (Some(old_parent), Some(source), Some(new_parent)) = (from.parent, from.file, to.parent)
     else {
-        return Ok(());
+        return Ok(None);
     };
     // Another mount is the filesystem's EXDEV.
     if !devices() {
-        return Ok(());
+        return Ok(None);
     }
     // renameat2's: a name RENAME_NOREPLACE would replace, and one
     // RENAME_EXCHANGE would swap with nothing, before any permission.
@@ -968,24 +1012,13 @@ pub(crate) fn rename(
         None if flags & 2 != 0 => return Err(Errno::ENOENT),
         _ => {}
     }
-    if to.file.is_some_and(|target| target.inode == source.inode) {
-        return Ok(());
-    }
-    may_delete(creds, &old_parent, &source)?;
-    match to.file {
-        Some(target) => may_delete(creds, &new_parent, &target)?,
-        None => may_create(creds, &new_parent)?,
-    }
-    if source.mode & TYPE == DIRECTORY && old_parent.inode != new_parent.inode {
-        permission(creds, &source, MAY_WRITE)?;
-    }
-    // An exchange also moves the other directory to the first's parent.
-    if let Some(target) = to.file.filter(|t| flags == 2 && t.mode & TYPE == DIRECTORY)
-        && old_parent.inode != new_parent.inode
-    {
-        permission(creds, &target, MAY_WRITE)?;
-    }
-    Ok(())
+    Ok(Some(RenameAccess {
+        old_parent,
+        source,
+        new_parent,
+        target: to.file,
+        exchange: flags == 2,
+    }))
 }
 
 /// `CAP_MKNOD`, which `RENAME_WHITEOUT` needs.

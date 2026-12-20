@@ -8884,14 +8884,18 @@ TCP のソケットは、ゲスト自身のループバックの上で Linux と
   許します。ルールはデバイスと
   inode で指すので、名前を変えたディレクトリにもついていきます。ファイルを開くと
   `LANDLOCK_ACCESS_FS_READ_FILE`、`WRITE_FILE`、`READ_DIR` を、`execve` とその
-  インタープリタでは `EXECUTE` を確かめます。名前を作るときはディレクトリについて
+  インタープリタでは `EXECUTE` を確かめます。`execve` で確かめるのは、パスがたどり着く
+  プログラムです（`/proc/self/exe` のような `/proc` のリンクを通っても同じです）。
+  名前を作るときはディレクトリについて
   種類ごとの `MAKE_*` を、消すときは `REMOVE_FILE` か `REMOVE_DIR` を、切り詰めるときは
   `TRUNCATE` を確かめます。`TRUNCATE` は、開いたときの結果を開いたファイルの記述が
   持ち続けます。キャラクタデバイスとブロックデバイスへの `ioctl` には `IOCTL_DEV` が要り、
   これも開いたときの結果を持ち続けます。ただし、どのファイルでも答えるコマンド
   （`FIOCLEX`、`FIONBIO`、`FIGETBSZ` など）は除きます。別のディレクトリへのリンクや
   名前の変更には `REFER` が要り、ファイルの権利が増えてはいけません（`EXDEV`）。
-  ファイルの権利を扱わない層は、`REFER` を求めません。
+  ファイルの権利を扱わない層は、`REFER` を求めません。名前の変更では、名前そのものの
+  確認（`ENOENT`、`EEXIST`）の後、ディレクトリへの許可の確認の前に、これらを確かめます。
+  Linux の `security_path_rename` が `vfs_rename` の確認より前にあるのと同じです。
   TCP のソケットの `bind` にはそのポートの `LANDLOCK_ACCESS_NET_BIND_TCP` が、`connect`
   には `CONNECT_TCP` が要ります。その前に、Linux と同じくアドレスを確かめます。
   `AF_UNSPEC` への `connect` は確かめません。UDP のソケットの `bind` には

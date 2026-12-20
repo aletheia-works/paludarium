@@ -10585,14 +10585,19 @@ one only with an `--allow-net`.
   right it handles only beneath the files and directories its rules name, by
   device and inode, so a rule follows a renamed directory. Opening a file
   checks `LANDLOCK_ACCESS_FS_READ_FILE`, `WRITE_FILE`, `READ_DIR` and, for
-  `execve` and its interpreters, `EXECUTE`; making a name checks its
+  `execve` and its interpreters, `EXECUTE`, on the program a path reaches
+  (through a link in `/proc`, such as `/proc/self/exe`, too); making a name
+  checks its
   directory for the `MAKE_*` right of its type, removing one `REMOVE_FILE` or
   `REMOVE_DIR`, and truncating `TRUNCATE`, which an open file description
   keeps from its open. An `ioctl` on a character or block device needs
   `IOCTL_DEV`, kept the same way, except for the commands every file answers
   (`FIOCLEX`, `FIONBIO`, `FIGETBSZ` and the like). A link or rename to another
   directory needs `REFER` and must not give the file more rights than it had
-  (`EXDEV`); a layer that handles no file right does not ask for it. A TCP
+  (`EXDEV`); a layer that handles no file right does not ask for it. A
+  rename meets these checks after its names' own (`ENOENT`, `EEXIST`) and
+  before the caller's permissions on the directories, as Linux's
+  `security_path_rename` comes before `vfs_rename`'s. A TCP
   socket's `bind` needs `LANDLOCK_ACCESS_NET_BIND_TCP` and its
   `connect` `CONNECT_TCP` for the port, with Linux's checks of the address
   first; `connect` to `AF_UNSPEC` is not checked. A UDP socket's `bind` needs

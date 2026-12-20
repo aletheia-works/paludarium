@@ -2189,12 +2189,10 @@ still follow 7.0 and are moving to master
   threads take the new domain for their own checks when they next enter the
   kernel, where Linux waits until they all have. Signals to them meet it at
   once, and `/proc` shows it after each one's next system call; the
-  keyrings in `/proc/keys` count their new credentials at once. A
-  rename's Landlock check comes after its permission checks, where Linux's
-  comes before them, which shows only when both refuse. A rule on a file under
-  `/proc` does not count for `execve`. An open checks the file its path
-  reaches before it opens it (and the file it made after), so another thread
-  renaming the name in between can make the two differ.
+  keyrings in `/proc/keys` count their new credentials at once. An open
+  checks the file its path reaches before it opens it (and the file it made
+  after), so another thread renaming the name in between can make the two
+  differ.
 - **seccomp**: a call that `SECCOMP_FILTER_FLAG_WAIT_KILLABLE_RECV` keeps
   waiting for its listener looks for a fatal signal every 10 ms rather than
   waking for it. Nothing is logged (`SECCOMP_FILTER_FLAG_LOG`,

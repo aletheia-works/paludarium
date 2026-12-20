@@ -2453,6 +2453,57 @@ mod exec {
         assert_eq!(exec(&mut k, &mut t, 1, room), 0);
     }
 
+    /// Landlock's check of an exec (`hook_file_open`) is of the program a
+    /// path reaches, through `/proc/self/exe` too: a rule on `/proc` or a
+    /// directory in it lets none run, and a rule made through
+    /// `/proc/self/exe`, which an `O_PATH` open follows, is the program's
+    /// own.
+    #[test]
+    fn landlock_checks_the_program_a_proc_link_leads_to() {
+        // A system call with its leading arguments, the rest zero.
+        let call = |k: &mut Kernel, t: &mut Thread, m: &AddressSpace, nr, lead: &[u64]| {
+            let mut args = [0; 6];
+            args[..lead.len()].copy_from_slice(lead);
+            syscall(k, t, m, nr, args)
+        };
+        for (rule, runs) in [
+            ("/proc", false),
+            ("/proc/self", false),
+            ("/", true),
+            ("/proc/self/exe", true),
+        ] {
+            let (mut k, mut t, m) = exec_setup();
+            assert_eq!(call(&mut k, &mut t, &m, 59, &[DATA]), 0);
+            let _ = k.take_exec_memory();
+            // A layer that handles EXECUTE and READ_FILE, with one rule.
+            let attr = DATA + 0x100;
+            m.write_u64(GuestAddr(attr), 5).unwrap();
+            let ruleset = call(&mut k, &mut t, &m, 444, &[attr, 8]);
+            m.write(GuestAddr(DATA + 0x200), format!("{rule}\0").as_bytes())
+                .unwrap();
+            let dir = call(&mut k, &mut t, &m, 2, &[DATA + 0x200, 0o10_000_000]);
+            m.write(GuestAddr(attr + 8), &(dir as u32).to_le_bytes())
+                .unwrap();
+            assert_eq!(call(&mut k, &mut t, &m, 445, &[ruleset, 1, attr]), 0);
+            assert_eq!(call(&mut k, &mut t, &m, 446, &[ruleset]), 0);
+            let want = if runs {
+                0
+            } else {
+                Errno::EACCES.to_syscall_return()
+            };
+            m.write(GuestAddr(DATA + 0x300), b"/proc/self/exe\0")
+                .unwrap();
+            assert_eq!(
+                call(&mut k, &mut t, &m, 59, &[DATA + 0x300]),
+                want,
+                "{rule}"
+            );
+            let _ = k.take_exec_memory();
+            m.write(GuestAddr(DATA), b"/child\0").unwrap();
+            assert_eq!(call(&mut k, &mut t, &m, 59, &[DATA]), want, "{rule}");
+        }
+    }
+
     /// An exec without arguments is given an empty one (`argc` 1), as Linux
     /// gives it since `do_execveat_common` adds it.
     #[test]

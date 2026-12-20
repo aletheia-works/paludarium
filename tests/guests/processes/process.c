@@ -49289,6 +49289,37 @@ int main(int argc, char **argv) {
         }
         waitpid(pid, NULL, 0);
 
+        /* Landlock sees a rename before the permissions on its directories:
+           where neither directory may be written and no layer gives REFER,
+           the move is EXDEV, not EACCES. As nobody where the guest is root,
+           who may write in no directory of mode 0555 either. */
+        char p[96], q[96], pf[112], pg[112], qg[112];
+        snprintf(p, sizeof p, "%s/p", top);
+        snprintf(q, sizeof q, "%s/q", top);
+        snprintf(pf, sizeof pf, "%s/f", p);
+        snprintf(pg, sizeof pg, "%s/g", p);
+        snprintf(qg, sizeof qg, "%s/g", q);
+        mkdir(p, 0755);
+        mkdir(q, 0755);
+        close(open(pf, O_CREAT | O_WRONLY, 0644));
+        chmod(p, 0555);
+        chmod(q, 0555);
+        pid = child();
+        if (pid == 0) {
+            long r = ll_ruleset(LL_MAKE_REG | LL_REMOVE_FILE | LL_REFER);
+            ll_rule(r, top, LL_MAKE_REG | LL_REMOVE_FILE);
+            ll_enforce(r);
+            if (geteuid() == 0 && setresuid(65534, 65534, 65534) != 0)
+                _exit(1);
+            result("unwritable-other-dir-rename", ll_call(rename(pf, qg)));
+            result("unwritable-same-dir-rename", ll_call(rename(pf, pg)));
+            fflush(stdout);
+            _exit(0);
+        }
+        waitpid(pid, NULL, 0);
+        chmod(p, 0755);
+        chmod(q, 0755);
+
         /* A rule names the file its descriptor holds, even renamed since. */
         pid = child();
         if (pid == 0) {

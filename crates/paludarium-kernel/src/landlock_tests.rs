@@ -433,6 +433,27 @@ fn a_move_gains_no_right() {
     ]);
 }
 
+/// Landlock looks at a rename before the caller's permissions on the
+/// directories do (`security_path_rename` before `vfs_rename`'s
+/// `may_delete`): where both refuse, Landlock's `EXDEV` is what the rename
+/// gets, not `EACCES`. Its name checks still come first.
+#[test]
+fn a_rename_meets_landlock_before_the_permissions() {
+    const SETRESUID: u64 = 117;
+    let mut e = Env::new();
+    e.two_directories(T);
+    // Neither directory gives the move `REFER`.
+    e.restrict(&[(MOVE, &[(A, RMFILE), (B, MKFILE)])]);
+    // As nobody, who may write in neither directory.
+    assert_eq!(e.call(SETRESUID, [65534, 65534, 65534, 0, 0]), 0);
+    assert_eq!(e.two(RENAME, F, NEW), EXDEV);
+    // Within one directory Landlock asks no `REFER`, so the permission
+    // refuses.
+    assert_eq!(e.two(RENAME, F, "/tmp/t/a/x"), EACCES);
+    // A name that is not there, before either.
+    assert_eq!(e.two(RENAME, "/tmp/t/a/no", NEW), ENOENT);
+}
+
 /// On another mount than the root's, a right `/` allows does not say that
 /// the file had it, unless `/`'s rule leaves nothing to ask.
 #[test]

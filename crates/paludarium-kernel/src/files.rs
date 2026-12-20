@@ -9300,7 +9300,7 @@ pub(crate) fn run(c: &mut Context<'_>, n: u64, a: [u64; 6]) -> Result<u64, Errno
             let (old, new) = (itself(old, &old_raw), itself(new, &new_raw));
             crate::bpf_fs::lookup(c, &old)?;
             crate::bpf_fs::lookup(c, &new)?;
-            crate::permissions::rename(
+            let access = crate::permissions::rename(
                 c.files,
                 &c.process.credentials,
                 (old_dir, &old_raw),
@@ -9329,6 +9329,10 @@ pub(crate) fn run(c: &mut Context<'_>, n: u64, a: [u64; 6]) -> Result<u64, Errno
                 let how = crate::landlock::Move::renaming(flags);
                 let new = (&new_path[..], new_stat.as_ref());
                 crate::landlock::moved(c, how, (&old_path, &old_stat), new)?;
+            }
+            // `vfs_rename`'s checks, after the security hooks', as Linux.
+            if let Some(access) = access {
+                access.check(&c.process.credentials)?;
             }
             let others = c.files.renaming(&old, &new, flags == 2);
             c.files.fs().rename_with(&old, &new, flags)?;

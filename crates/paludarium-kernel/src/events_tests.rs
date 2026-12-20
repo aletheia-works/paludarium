@@ -2560,6 +2560,66 @@ fn a_connected_tcp_socket_reads_its_route_s_hop_limit() {
     assert_eq!(int_option(&mut f, client, 41, 16), (0, 7));
     assert_eq!(int_option(&mut f, listener, 41, 16), (0, 44));
 }
+/// A connected TCP socket that lets its route go, as a new `IP_TOS` or
+/// `IPV6_TCLASS` makes it (`sk_dst_reset`), reads `all`'s `hop_limit`
+/// until its next segment looks the route up again; the same value again
+/// lets nothing go.
+#[test]
+fn a_tcp_socket_reads_all_s_hop_limit_until_a_segment_looks_its_route_up() {
+    let mut f = network_fixture(&[]);
+    let call = |f: &mut Fixture, number: u64, given: &[u64]| {
+        let mut args = [0; 6];
+        args[..given.len()].copy_from_slice(given);
+        f.ret(number, args)
+    };
+    let write = |f: &mut Fixture, path: &[u8], text: &[u8]| {
+        f.mem.write(GuestAddr(DATA), path).unwrap();
+        let fd = call(f, 257, &[-100i64 as u64, DATA, 1]);
+        assert!(fd < 1024, "{fd:#x}");
+        f.mem.write(GuestAddr(DATA + 0x100), text).unwrap();
+        let len = text.len() as u64;
+        assert_eq!(call(f, 1, &[fd, DATA + 0x100, len]), len);
+        assert_eq!(call(f, 3, &[fd]), 0);
+    };
+    write(&mut f, b"/proc/sys/net/ipv6/conf/lo/hop_limit\0", b"33\n");
+    write(&mut f, b"/proc/sys/net/ipv6/conf/all/hop_limit\0", b"44\n");
+    let (listener, _) = version_listener(&mut f, true);
+    let mut address = [0u8; 28];
+    address[0] = 10;
+    address[23] = 1;
+    f.mem
+        .write(GuestAddr(DATA + 0x40), &28u32.to_le_bytes())
+        .unwrap();
+    f.mem.write(GuestAddr(DATA), &address).unwrap();
+    assert_eq!(f.ret(51, [listener, DATA, DATA + 0x40, 0, 0, 0]), 0);
+    f.mem.read(GuestAddr(DATA), &mut address).unwrap();
+    let client = call(&mut f, 41, &[10, 1]);
+    f.mem.write(GuestAddr(DATA), &address).unwrap();
+    assert_eq!(f.ret(42, [client, DATA, 28, 0, 0, 0]), 0);
+    let server = call(&mut f, 43, &[listener]);
+    assert!(server < 1024, "{server:#x}");
+    let set = |f: &mut Fixture, level: u64, name: u64, value: i32| {
+        f.mem
+            .write(GuestAddr(DATA + 0x200), &value.to_le_bytes())
+            .unwrap();
+        assert_eq!(f.ret(54, [client, level, name, DATA + 0x200, 4, 0]), 0);
+    };
+    let send = |f: &mut Fixture| assert_eq!(f.ret(1, [client, DATA + 0x300, 1, 0, 0, 0]), 1);
+    assert_eq!(int_option(&mut f, client, 41, 16), (0, 33));
+    set(&mut f, 0, 1, 0x10);
+    assert_eq!(int_option(&mut f, client, 41, 16), (0, 44));
+    send(&mut f);
+    assert_eq!(int_option(&mut f, client, 41, 16), (0, 33));
+    // The same type of service again keeps the route.
+    set(&mut f, 0, 1, 0x10);
+    assert_eq!(int_option(&mut f, client, 41, 16), (0, 33));
+    set(&mut f, 41, 67, 0x20);
+    assert_eq!(int_option(&mut f, client, 41, 16), (0, 44));
+    send(&mut f);
+    assert_eq!(int_option(&mut f, client, 41, 16), (0, 33));
+    // The accepted socket kept its own throughout.
+    assert_eq!(int_option(&mut f, server, 41, 16), (0, 33));
+}
 #[test]
 fn a_listener_s_least_ttl_holds_for_its_requests() {
     // All but SYNs dropped (`tcp[13] & 2`), so the request waits.

@@ -1804,17 +1804,17 @@ paludarium は、まだ若いプロジェクトです。次のことは、今は
   `ENOPROTOOPT` で断ります。Linux は受け付けます。AF_UNIX とインターネット以外の
   ソケットのフィルターと、[機能](./features)に挙げていない IP、IPv6、TCP、UDP のレベルの
   オプション（`IP_RETOPTS`、`UDP_CORK` を除く UDP のものすべてなど）と、インターネットのソケットの
-  `SO_MARK` です。TCP Fast Open は再現していません。接続していないソケットの
+  `SO_MARK` と `SO_DONTROUTE` です。この 2 つは、接続が持つ経路への効き目も含めて実装中です。
+  TCP Fast Open は再現していません。接続していないソケットの
   `MSG_FASTOPEN` 付きの `sendto` と `sendmsg` は、フラグのないときと同じく `EPIPE` です。
   Linux は接続します。
   データグラムの `sendmsg` は、Linux の受け付けるほかの制御メッセージを確かめますが、それ以上の
   ことはしません。`IP_PKTINFO`、`IP_RETOPTS`、`IP_PROTOCOL`、`IPV6_PKTINFO`、`IPV6_FLOWINFO`、
   拡張ヘッダー、`IPV6_DONTFRAG`（長さだけ）、`UDP_SEGMENT`、`SOL_SOCKET` の `SO_MARK` と
   `SO_PRIORITY` です。TCP のソケットの `sendmsg` も、
-  `SO_MARK` と `SO_PRIORITY` の 2 つを確かめます。接続した TCP のソケットの
-  `IPV6_UNICAST_HOPS` が -1 のときは、セグメントが今通る経路のホップ数の上限を読みます。
-  Linux は持っている経路のものを読みます。`IP_TOS` や `SO_BINDTODEVICE` でその経路を捨てた後は、
-  次のセグメントまで `all` の `hop_limit` を読み、経路が変わった後は古い経路のものを読みます。
+  `SO_MARK` と `SO_PRIORITY` の 2 つを確かめます。ホストが運ぶ TCP の接続は、
+  `IPV6_UNICAST_HOPS` が -1 のとき、セグメントが今通る経路のホップ数の上限を読みます。
+  Linux は持っている経路のものを読みます。
   セキュリティモジュールは再現していないので、`SO_PASSSEC` は
   `SCM_SECURITY` を運ばず、`SO_PEERSEC` は `ENOPROTOOPT` です。モジュールのない
   Linux と同じです。SELinux のある Linux は送り手や相手のコンテキストを渡し、

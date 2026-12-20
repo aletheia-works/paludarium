@@ -765,7 +765,14 @@ pub(crate) struct Flows {
     /// The packets of each side that no route took, since they were last
     /// taken ([`Self::take_no_routes`]).
     no_routes: [u64; 2],
+    /// The route each side keeps ([`Self::kept_route`]), and the one a
+    /// lookup finds now, which its next packet keeps.
+    routes: [(Option<Hop>, Option<Hop>); 2],
 }
+
+/// A route as a socket keeps it for its hop limit: the device it goes out
+/// through and its `RTAX_HOPLIMIT` metric, 0 for none.
+pub(crate) type Hop = (i32, u32);
 
 impl Flows {
     /// A connection whose sides advertise an MSS of `advertised`, made
@@ -832,7 +839,28 @@ impl Flows {
             counted_ext: Default::default(),
             v6: false,
             no_routes: [0; 2],
+            routes: [(None, None); 2],
         }
+    }
+    /// The route `side` keeps (`sk_dst_cache`): the one its last packet
+    /// went by, or none since the socket let it go
+    /// ([`Self::drop_route`]). A change of the routes leaves it until the
+    /// next packet looks again (`__sk_dst_check`).
+    pub(crate) fn kept_route(&self, side: usize) -> Option<Hop> {
+        self.routes[side].0
+    }
+    /// What a lookup for `side`'s packets finds now, kept by the next one;
+    /// with `keep`, kept at once, as a connection keeps the route it
+    /// connects by (`ip6_dst_store`).
+    pub(crate) fn look_route(&mut self, side: usize, found: Option<Hop>, keep: bool) {
+        self.routes[side].1 = found;
+        if keep {
+            self.routes[side].0 = found;
+        }
+    }
+    /// `side`'s socket lets its route go (`sk_dst_reset`).
+    pub(crate) fn drop_route(&mut self, side: usize) {
+        self.routes[side].0 = None;
     }
     /// The connection goes over IPv6, which counts the routes it does not
     /// find as IPv4 does not ([`Self::no_route`]).
@@ -903,6 +931,9 @@ impl Flows {
     /// of it (`tcp_v4_rcv`).
     fn goes(&mut self, packet: &Packet) {
         let path = self.paths[1 - packet.to];
+        // Its lookup keeps the route it finds.
+        let routes = &mut self.routes[1 - packet.to];
+        routes.0 = routes.1;
         self.sent[1 - packet.to].push((packet.tcp_len(), path));
         if path == Path::Open {
             self.count(packet.to, Tcp::InSegs, 1);

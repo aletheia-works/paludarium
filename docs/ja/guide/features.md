@@ -8215,7 +8215,10 @@ master の動作を確かめており、本物のカーネルとは比べてい�
     `ip_default_ttl` で、そのときはそれを読みます）か 1 から 255 を、1 バイトでも取ります。
     `IPV6_UNICAST_HOPS` は `int` で -1 から 255 を取り、-1 のときは、接続したソケットなら経路の
     `hoplimit` のメトリック、なければそのデバイスの `hop_limit`、ほかは `all` のものを読みます
-    （`do_ipv6_getsockopt`）。`IPV6_TCLASS` は `int` で -1（0 になります）から 255 を取り、
+    （`do_ipv6_getsockopt`）。ゲストのネットワーク上の TCP の接続は、最後のセグメントが引いた経路の
+    ものを読みます。新しい `IP_TOS` や `IPV6_TCLASS`、`SO_BINDTODEVICE` で経路を手放すと
+    （`sk_dst_reset`）、次のセグメントまでは `all` のもの、経路が変わると、次のセグメントまでは古い
+    経路のものです（`__sk_dst_check`）。`IPV6_TCLASS` は `int` で -1（0 になります）から 255 を取り、
     それより少ないバイトは `EINVAL` で、TCP は自分の ECN の 2 ビットを残します。IPv6 の
     ソケットのデータグラムとセグメントはそれを伴い、`sock_diag` もそれを示します
     （`INET_DIAG_TCLASS`）。`IP_MINTTL` は 0 から 255 を 1 バイトでも、`IPV6_MINHOPCOUNT` は

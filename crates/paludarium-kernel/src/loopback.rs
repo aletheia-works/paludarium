@@ -21,9 +21,9 @@ use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, Weak};
 
 pub(crate) mod segments;
-pub(crate) use segments::Path;
 pub(crate) use segments::Room;
 use segments::{Counts, Flows, Push, Request, Stamper, Tap, Verdict};
+pub(crate) use segments::{Hop, Path};
 
 const EADDRINUSE: Errno = Errno(98);
 const ECONNRESET: Errno = Errno(104);
@@ -667,6 +667,22 @@ impl Link {
         let short = [0, 1].map(|to| self.sender(1 - to).ttl < self.sender(to).least);
         let answers = [0, 1].map(|to| self.sender(1 - to).answer_ttl < self.sender(to).least);
         self.with_flows(|flows, now| flows.set_short(short, answers, now));
+    }
+    /// The route `side` keeps ([`Flows::kept_route`]).
+    pub(crate) fn kept_route(&self, side: usize) -> Option<Hop> {
+        self.flows().kept_route(side)
+    }
+    /// What lookups for each side's packets find now, kept at once with
+    /// `keep` ([`Flows::look_route`]).
+    pub(crate) fn look_routes(&self, found: [Option<Hop>; 2], keep: bool) {
+        let mut flows = self.flows();
+        for (side, found) in found.into_iter().enumerate() {
+            flows.look_route(side, found, keep);
+        }
+    }
+    /// `side`'s socket lets its route go ([`Flows::drop_route`]).
+    pub(crate) fn drop_route(&self, side: usize) {
+        self.flows().drop_route(side);
     }
     /// What becomes of each side's segments from now on, by the paths
     /// they take ([`Path`]).

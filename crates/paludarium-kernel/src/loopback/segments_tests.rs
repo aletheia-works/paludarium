@@ -886,3 +886,25 @@ fn a_veth_s_mss_is_its_mtu_s() {
     let c = f.counts(0, 120 * MS);
     assert_eq!((c.data_segs_out, c.snd_mss, c.held), (3, 1448, 0));
 }
+
+/// A side keeps the route it connected by when a lookup would now find
+/// another, until its next packet looks again (`__sk_dst_check`); a
+/// dropped route is none until then (`sk_dst_reset`).
+#[test]
+fn a_side_keeps_its_route_until_its_next_packet() {
+    let mut f = flows();
+    f.look_route(0, Some((1000, 0)), true);
+    f.look_route(1, Some((1001, 0)), true);
+    f.look_route(0, Some((1000, 9)), false);
+    assert_eq!(f.kept_route(0), Some((1000, 0)));
+    write(&mut f, 0, 10, PLAIN, 0);
+    assert_eq!(f.kept_route(0), Some((1000, 9)));
+    f.drop_route(0);
+    assert_eq!(f.kept_route(0), None);
+    write(&mut f, 0, 10, PLAIN, 0);
+    assert_eq!(f.kept_route(0), Some((1000, 9)));
+    // A lookup that fails leaves none kept.
+    f.look_route(0, None, false);
+    write(&mut f, 0, 10, PLAIN, 0);
+    assert_eq!(f.kept_route(0), None);
+}

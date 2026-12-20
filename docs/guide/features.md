@@ -9796,7 +9796,11 @@ IPv4 address or an IPv6 one (`[::1]`), each with a port or for every port
     then reads) or 1 to 255, of one byte too; `IPV6_UNICAST_HOPS` takes -1
     to 255 of an `int`, and while -1 reads a connected socket's route's
     `hoplimit` metric, or else the `hop_limit` of its device, and else
-    `all`'s (`do_ipv6_getsockopt`); `IPV6_TCLASS` takes -1 (which is 0)
+    `all`'s (`do_ipv6_getsockopt`). A TCP connection on the guest's own
+    networks reads the route its last segment looked up: after a new
+    `IP_TOS` or `IPV6_TCLASS`, or `SO_BINDTODEVICE`, lets it go
+    (`sk_dst_reset`), `all`'s until its next segment, and after the routes
+    change, the old route's until then (`__sk_dst_check`). `IPV6_TCLASS` takes -1 (which is 0)
     to 255 of an `int`, `EINVAL` for fewer bytes, and TCP keeps its own
     two bits of ECN; an IPv6 socket's datagrams and segments go with it,
     as `sock_diag` shows it (`INET_DIAG_TCLASS`). `IP_MINTTL` takes 0 to

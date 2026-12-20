@@ -3958,6 +3958,15 @@ impl InetSocket {
             hub.changed();
         })
     }
+    /// Lets the route it keeps go (`sk_dst_reset`): a connected datagram
+    /// socket's, and a connection's on the guest's own networks until its
+    /// next segment looks one up.
+    fn drop_route(&self, s: &mut State) {
+        s.kept6 = None;
+        if let Some((link, side)) = Self::joined(s) {
+            link.drop_route(side);
+        }
+    }
     /// This socket's loopback connection and side, once it has opened.
     fn joined(s: &State) -> Option<(Arc<Link>, usize)> {
         let (slot, side) = s.link.as_ref()?;
@@ -7287,7 +7296,13 @@ impl InetSocket {
         link: &OnceLock<Arc<Link>>,
         (from, to, veth, dif): (SocketAddr, SocketAddr, Option<i32>, u32),
     ) {
-        let (Some(out), Some(joined)) = (veth, link.get()) else {
+        let Some(joined) = link.get() else {
+            return;
+        };
+        let Some(out) = veth else {
+            // On the loopback each side keeps the loopback's route.
+            let lo = Some((crate::netdev::LOOPBACK_INDEX, 0));
+            joined.look_routes([lo, lo], true);
             return;
         };
         crossing::watch(
@@ -11016,7 +11031,7 @@ fn set_option(c: &mut Context<'_>, socket: &InetSocket, a: [u64; 6]) -> Result<u
             if options.traffic_class != value {
                 options.traffic_class = value;
                 let mut s = socket.lock();
-                s.kept6 = None;
+                socket.drop_route(&mut s);
                 socket.joins(&options, &s);
             }
         }
@@ -11316,7 +11331,7 @@ fn set_option(c: &mut Context<'_>, socket: &InetSocket, a: [u64; 6]) -> Result<u
                     if options.type_of_service != value {
                         options.type_of_service = value & 0xff;
                         options.priority = tos_priority(value);
-                        socket.lock().kept6 = None;
+                        socket.drop_route(&mut socket.lock());
                         socket.joins(&options, &socket.lock());
                     }
                 }
@@ -11365,7 +11380,7 @@ fn bind_to_device(
     }
     let index = u32::try_from(index).map_err(|_| Errno::EINVAL)?;
     options.device = index;
-    socket.lock().kept6 = None;
+    socket.drop_route(&mut socket.lock());
     socket.ports().set_device(&socket.this, index);
     Ok(())
 }
@@ -11533,27 +11548,33 @@ fn get_option(c: &mut Context<'_>, socket: &InetSocket, a: [u64; 6]) -> Result<u
                 // device of the route a connected socket keeps, else
                 // `all`'s (`do_ipv6_getsockopt`). A TCP connection to an
                 // IPv6 address keeps the route its segments take
-                // (`ip6_dst_store`).
+                // (`ip6_dst_store`): on the guest's own networks, the one
+                // its last segment looked up, whatever has changed since,
+                // or none once the socket let it go
+                // ([`crate::loopback::Link::kept_route`]).
                 (41, 16) if socket.family == Family::V6 => {
-                    let ends = if socket.datagram {
-                        None
+                    let (ends, joined) = if socket.datagram {
+                        (None, None)
                     } else {
-                        InetSocket::ends(&socket.lock())
+                        let s = socket.lock();
+                        (InetSocket::ends(&s), InetSocket::joined(&s))
                     };
+                    let ends = ends.filter(|(_, peer)| plain(peer.ip()).is_ipv6());
                     if options.unicast_hops >= 0 {
                         options.unicast_hops
-                    } else if let Some((own, peer)) =
-                        ends.filter(|(_, peer)| plain(peer.ip()).is_ipv6())
-                    {
+                    } else if let (Some((own, peer)), None) = (ends, &joined) {
                         i32::from(socket.default_ttl(&options, own, peer))
                     } else {
-                        let kept = socket.lock().kept6.map(|kept| {
-                            let index = match kept.dest {
-                                Dest::Veth(index, _) => index,
-                                _ => crate::netdev::LOOPBACK_INDEX,
-                            };
-                            (index, kept.route.metrics[HOPLIMIT_METRIC])
-                        });
+                        let kept = match (ends, joined) {
+                            (Some(_), Some((link, side))) => link.kept_route(side),
+                            _ => socket.lock().kept6.map(|kept| {
+                                let index = match kept.dest {
+                                    Dest::Veth(index, _) => index,
+                                    _ => crate::netdev::LOOPBACK_INDEX,
+                                };
+                                (index, kept.route.metrics[HOPLIMIT_METRIC])
+                            }),
+                        };
                         let devices = socket.network.devices();
                         match kept {
                             // The route's hoplimit metric first.

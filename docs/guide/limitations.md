@@ -2252,7 +2252,9 @@ still follow 7.0 and are moving to master
   whose effect is not modelled, where Linux takes them: filters on sockets
   other than AF_UNIX and internet ones, and the options of the IP, IPv6,
   TCP and UDP levels that the [features](./features) do not list, such as
-  `IP_RETOPTS` and every UDP one but `UDP_CORK`, and `SO_MARK` of an internet socket. TCP
+  `IP_RETOPTS` and every UDP one but `UDP_CORK`, and `SO_MARK` and
+  `SO_DONTROUTE` of an internet socket; those two, with what they do to
+  the route a connection keeps, are being implemented. TCP
   Fast Open is not modelled: `sendto` and `sendmsg` with `MSG_FASTOPEN` of a
   socket that is not connected are `EPIPE`, as without the flag, where Linux
   connects it. A
@@ -2261,11 +2263,9 @@ still follow 7.0 and are moving to master
   `IPV6_PKTINFO`, `IPV6_FLOWINFO`, the extension headers and
   `IPV6_DONTFRAG` (their lengths only), `UDP_SEGMENT`, and `SOL_SOCKET`'s
   `SO_MARK` and `SO_PRIORITY`. A TCP socket's `sendmsg` checks those two
-  as well. A connected TCP socket's `IPV6_UNICAST_HOPS` of -1 reads the
-  hop limit of the route its segments take now, where Linux reads the
-  route it kept: after `IP_TOS` or `SO_BINDTODEVICE` drops that, `all`'s
-  `hop_limit` until its next segment, and the old route's after the
-  routes change. No security module is modelled, so `SO_PASSSEC`
+  as well. A TCP connection the host carries reads, for an
+  `IPV6_UNICAST_HOPS` of -1, the hop limit of the route its segments take
+  now, where Linux reads the route it kept. No security module is modelled, so `SO_PASSSEC`
   brings no `SCM_SECURITY` and `SO_PEERSEC` is `ENOPROTOOPT`, as on a Linux
   without one; with SELinux, Linux gives the sender's or peer's context, and
   with AppArmor `SO_PEERSEC` gives the peer's label. `SO_RCVTIMEO` and

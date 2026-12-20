@@ -8,7 +8,7 @@
 //! ([`recheck`]), and tells the connection ([`Link::set_paths`]).
 
 use super::{Dest, Network, plain};
-use crate::loopback::{Link, Path};
+use crate::loopback::{Hop, Link, Path};
 use core::net::{IpAddr, SocketAddr};
 use paludarium_types::Errno;
 use std::sync::{Arc, Mutex, PoisonError, Weak};
@@ -32,6 +32,8 @@ struct Crossing {
     ends: [End; 2],
     /// What each side's segments met when last looked at.
     paths: [Path; 2],
+    /// The route each side's lookup found then ([`Network::hop_of`]).
+    hops: [Option<Hop>; 2],
 }
 
 /// The crossing connections of every namespace, as a change in one
@@ -43,6 +45,15 @@ pub(super) fn watch(link: &Arc<Link>, ends: [End; 2]) {
     if !link.crosses() {
         return;
     }
+    // Each side keeps the route it connects by.
+    let now = link.clock();
+    let hops = [0, 1].map(|side| {
+        ends[side]
+            .network
+            .upgrade()
+            .and_then(|network| network.hop_of(&ends[side], now))
+    });
+    link.look_routes(hops, true);
     CROSSINGS
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
@@ -50,6 +61,7 @@ pub(super) fn watch(link: &Arc<Link>, ends: [End; 2]) {
             link: Arc::downgrade(link),
             ends,
             paths: [Path::Open; 2],
+            hops,
         });
 }
 
@@ -91,6 +103,9 @@ pub(crate) fn recheck() {
     }
 }
 
+/// A connection whose paths or routes found changed, with the new ones.
+type Told = (Arc<Link>, Option<[Path; 2]>, Option<[Option<Hop>; 2]>);
+
 /// One look at the crossings. No socket's state, nor a namespace's lock,
 /// is held; nor is the list's while it looks.
 fn look() {
@@ -114,22 +129,37 @@ fn look() {
             // A namespace that has gone takes its devices with it.
             _ => Path::Unrouted(super::ENETUNREACH.0),
         });
-        seen.push((link, paths));
+        let hops = [0, 1].map(|side| {
+            networks[side]
+                .as_ref()
+                .and_then(|here| here.hop_of(&ends[side], now))
+        });
+        seen.push((link, paths, hops));
     }
-    let told: Vec<(Arc<Link>, [Path; 2])> = {
+    // What changed of each: its paths, and the routes its lookups find.
+    let told: Vec<Told> = {
         let mut crossings = CROSSINGS.lock().unwrap_or_else(PoisonError::into_inner);
         seen.into_iter()
-            .filter(|(link, paths)| {
-                let weak = Arc::downgrade(link);
-                crossings
+            .filter_map(|(link, paths, hops)| {
+                let weak = Arc::downgrade(&link);
+                let c = crossings
                     .iter_mut()
-                    .find(|c| Weak::ptr_eq(&c.link, &weak))
-                    .is_some_and(|c| core::mem::replace(&mut c.paths, *paths) != *paths)
+                    .find(|c| Weak::ptr_eq(&c.link, &weak))?;
+                let paths = (core::mem::replace(&mut c.paths, paths) != paths).then_some(paths);
+                let hops = (core::mem::replace(&mut c.hops, hops) != hops).then_some(hops);
+                Some((link, paths, hops))
             })
             .collect()
     };
-    for (link, paths) in told {
-        link.set_paths(paths);
+    for (link, paths, hops) in told {
+        // The routes found change what is kept only as the next segment
+        // looks again.
+        if let Some(hops) = hops {
+            link.look_routes(hops, false);
+        }
+        if let Some(paths) = paths {
+            link.set_paths(paths);
+        }
     }
 }
 
@@ -174,6 +204,32 @@ impl Network {
             label: 0,
         };
         self.end_path(index, &flow, (end.own.ip(), end.peer.ip()), there, now)
+    }
+    /// The route a lookup for `end`'s segments finds at `now`, as a socket
+    /// keeps it for its hop limit: the veth end it goes out through and its
+    /// hop limit metric; none where it fails or does not go out through a
+    /// veth end.
+    fn hop_of(&self, end: &End, now: Option<u64>) -> Option<Hop> {
+        let keys = crate::multipath::Flow {
+            socket_hash: end.hash,
+            ..crate::multipath::Flow::socket(super::FLOW_TCP, end.own.port(), end.peer.port())
+        };
+        let to = SocketAddr::new(plain(end.peer.ip()), end.peer.port());
+        let from = Some(plain(end.own.ip()));
+        let Ok(Dest::Veth(index, _)) = self.route(to, from, (end.bound, false), keys, now) else {
+            return None;
+        };
+        // A multipath route keeps the hop it had ([`Self::path_of`]).
+        let oif = if index == end.out {
+            end.bound
+        } else {
+            match self.route(to, from, (end.out.unsigned_abs(), false), keys, now) {
+                Ok(Dest::Veth(kept, _)) if kept == end.out => end.out.unsigned_abs(),
+                _ => end.bound,
+            }
+        };
+        let index = if oif == end.bound { index } else { end.out };
+        Some((index, self.hop_metric(to, from, (oif, false), keys, now)))
     }
     /// What a segment from `from` to `to` out through the veth end `index`
     /// meets at `now`: no carrier, as its peer is down; a neighbour that

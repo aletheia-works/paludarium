@@ -191,9 +191,10 @@ static long queued(int v6, int port) {
     return -1;
 }
 
-/* What `len` bytes in segments of `size` (0 for none) take of a receiver's
+/* What `len` bytes in segments of `size`, sent at once or, if `corks`, in
+   two halves with MSG_MORE on the first, (0 for none) take of a receiver's
    buffer, which takes them whole if `gro`, before it reads them. */
-static void taken(int family, int size, long len, int gro) {
+static void taken(int family, int size, long len, int gro, int corks) {
     struct sockaddr_storage a;
     socklen_t al;
     int rx = receiver(family, &a, &al);
@@ -201,8 +202,11 @@ static void taken(int family, int size, long len, int gro) {
     int tx = sender(family, size);
     int v6 = family == AF_INET6;
     int port = ntohs(v6 ? ((struct sockaddr_in6 *)&a)->sin6_port : ((struct sockaddr_in *)&a)->sin_port);
-    printf("%s %ld in %d%s:", v6 ? "IPv6" : "IPv4", len, size, gro ? " to UDP_GRO" : "");
-    show("sent", to(tx, len, 0, &a, al));
+    const char *ip = v6 ? "IPv6" : "IPv4", *whole = gro ? " to UDP_GRO" : "";
+    const char *corked = corks ? " corked" : "";
+    printf("%s %ld in %d%s%s:", ip, len, size, whole, corked);
+    if (corks) show("more", to(tx, len / 2, MSG_MORE, &a, al));
+    show("sent", to(tx, corks ? len - len / 2 : len, 0, &a, al));
     long rmem = queued(v6, port);
     printf(" queued=%ld", rmem);
     count(rx);
@@ -322,14 +326,18 @@ int main(void) {
     need(area != MAP_FAILED && into != MAP_FAILED, "mmap");
     memset(area, 'x', AREA);
     for (int which = 0; which < 10; which++) row(which);
-    static const struct { int family, size; long len; int gro; } sizes[] = {
-        {AF_INET, 0, 1000, 0},     {AF_INET, 0, 2500, 0},      {AF_INET, 1000, 2500, 0},
-        {AF_INET, 1000, 2500, 1},  {AF_INET, 100, 12800, 0},   {AF_INET, 100, 12800, 1},
-        {AF_INET, 1400, 60000, 0}, {AF_INET, 1400, 60000, 1},  {AF_INET, 65400, 65507, 0},
-        {AF_INET, 3000, 9000, 0},  {AF_INET, 4000, 9000, 1},   {AF_INET6, 1000, 2500, 0},
-        {AF_INET6, 1000, 2500, 1}, {AF_INET6, 1400, 60000, 0}, {AF_INET6, 1400, 60000, 1},
+    static const struct { int family, size; long len; int gro, corks; } sizes[] = {
+        {AF_INET, 0, 1000, 0, 0},     {AF_INET, 0, 2500, 0, 0},      {AF_INET, 1000, 2500, 0, 0},
+        {AF_INET, 1000, 2500, 1, 0},  {AF_INET, 100, 12800, 0, 0},   {AF_INET, 100, 12800, 1, 0},
+        {AF_INET, 1400, 60000, 0, 0}, {AF_INET, 1400, 60000, 1, 0},  {AF_INET, 65400, 65507, 0, 0},
+        {AF_INET, 3000, 9000, 0, 0},  {AF_INET, 4000, 9000, 1, 0},   {AF_INET6, 1000, 2500, 0, 0},
+        {AF_INET6, 1000, 2500, 1, 0}, {AF_INET6, 1400, 60000, 0, 0}, {AF_INET6, 1400, 60000, 1, 0},
+        /* One no longer than its segment size, and corked ones. */
+        {AF_INET, 1000, 500, 0, 0},   {AF_INET, 1000, 500, 1, 0},    {AF_INET6, 1000, 500, 0, 0},
+        {AF_INET, 65508, 65507, 0, 0}, {AF_INET, 1000, 3000, 0, 1},  {AF_INET, 1000, 3000, 1, 1},
+        {AF_INET6, 1000, 3000, 0, 1},
     };
     for (unsigned i = 0; i < sizeof sizes / sizeof *sizes; i++)
-        taken(sizes[i].family, sizes[i].size, sizes[i].len, sizes[i].gro);
+        taken(sizes[i].family, sizes[i].size, sizes[i].len, sizes[i].gro, sizes[i].corks);
     return 0;
 }

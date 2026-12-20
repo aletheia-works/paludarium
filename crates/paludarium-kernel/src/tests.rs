@@ -30603,22 +30603,34 @@ mod udp_segment {
         address[4..8].copy_from_slice(&[192, 0, 2, 1]);
         f.mem.write(GuestAddr(to), &address).unwrap();
         // A status query (opcode 2) of "a.b", which the stub answers at once.
-        // Its ID, its flags, one question and no other records.
-        let mut query = vec![0x12, 0x34, 0x10, 0x00];
-        query.extend_from_slice(&1u16.to_be_bytes());
-        query.resize(12, 0);
-        query.extend_from_slice(&[1, b'a', 1, b'b', 0, 0, 1, 0, 1]);
-        let two = [query.as_slice(), query.as_slice()].concat();
+        // A status query (opcode 2) of "a.b" with ID `id`, which the stub
+        // answers at once: its ID, its flags, one question, no other records.
+        let query = |id: u16| {
+            let mut bytes = id.to_be_bytes().to_vec();
+            bytes.extend_from_slice(&[0x10, 0x00]);
+            bytes.extend_from_slice(&1u16.to_be_bytes());
+            bytes.resize(12, 0);
+            bytes.extend_from_slice(&[1, b'a', 1, b'b', 0, 0, 1, 0, 1]);
+            bytes
+        };
+        let (first, second) = (query(0x1111), query(0x2222));
+        let two = [first.as_slice(), second.as_slice()].concat();
         f.mem.write(GuestAddr(OUT), &two).unwrap();
         let tx = udp(&mut f, 2);
-        assert_eq!(set(&mut f, tx, UDP_SEGMENT, query.len() as i32, 4), 0);
+        assert_eq!(set(&mut f, tx, UDP_SEGMENT, first.len() as i32, 4), 0);
         assert_eq!(
             send(&mut f, tx, two.len() as u64, 0, (to, 16)),
             two.len() as u64
         );
-        let got = drain(&mut f, tx);
-        assert_eq!(got.len(), 3, "{got:?}");
-        assert_eq!((got[0], got[2]), (got[1], EAGAIN));
+        // Each answer carries its own query's ID, in order.
+        for id in [0x1111u16, 0x2222] {
+            let n = f.ret(45, &[tx, INTO, 512, MSG_DONTWAIT, 0, 0]);
+            assert!((n as i64) >= 12, "{n}");
+            let mut head = [0u8; 2];
+            f.mem.read(GuestAddr(INTO), &mut head).unwrap();
+            assert_eq!(u16::from_be_bytes(head), id);
+        }
+        assert_eq!(drain(&mut f, tx), [EAGAIN]);
     }
 
     /// The receive queue /proc/net/udp (or udp6) shows for the socket

@@ -134,6 +134,7 @@ def self_test():
         ({"s": (two, log(passed=2, filtered=5))}, "", "did not end"),
         ({"clock_sets": (two, log(passed=2, filtered=5))}, "", None),
         ({"clock_sets": (two, log("a", filtered=5))}, "", "a new difference"),
+        ({"clock_sets": (set(), "no clock_sets cases listed\n")}, "", "did not end"),
     ):
         problems = judge(suites, known(listed))[0]
         if (wanted is None) != (not problems) or (wanted and wanted not in problems[0]):

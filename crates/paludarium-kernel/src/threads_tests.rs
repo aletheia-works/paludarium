@@ -2956,12 +2956,12 @@ fn a_pi_owner_is_lent_its_first_waiters_priority_along_the_chain() {
     assert_eq!(futexes.lent(10), Some(94));
     let thirteen = pi_waiter(lock(0, 13, 94));
     // 11 becomes real-time 30 (69): first, and lends that.
-    futexes.retune(11, 69, 0, false);
+    futexes.retune(11, 69, None, false);
     assert_eq!(futexes.lent(10), Some(69));
     // 12 goes to 69 and back to 94: it now waits behind 13.
-    futexes.retune(11, 120, 0, false);
-    futexes.retune(12, 69, 0, false);
-    futexes.retune(12, 94, 0, false);
+    futexes.retune(11, 120, None, false);
+    futexes.retune(12, 69, None, false);
+    futexes.retune(12, 94, None, false);
     assert_eq!(futexes.lent(10), Some(94));
     let unlock = |index, task| futexes.unlock_pi(&mem, at(index), true, &pi_caller(task, 0));
     assert_eq!(unlock(0, 10), Ok(0));
@@ -3015,8 +3015,10 @@ fn deadline_waiters_go_in_the_order_of_their_deadlines() {
     let fourteen = pi_waiter(lock(1, 14, 100));
     assert_eq!(futexes.lent(10), Some(-1));
     // 12 gets a new deadline equal to 13's: it goes behind 13.
-    futexes.retune(12, -1, 250, false);
-    futexes.retune(12, -1, 200, false);
+    futexes.retune(12, -1, Some(250), false);
+    futexes.retune(12, -1, Some(200), false);
+    // The same parameters again (no new deadline) leave 13 where it is.
+    futexes.retune(13, -1, None, false);
     let unlock = |index, task| futexes.unlock_pi(&mem, at(index), true, &pi_caller(task, 0));
     assert_eq!(unlock(0, 10), Ok(0));
     assert_eq!(thirteen.state.load(Ordering::SeqCst), 1);
@@ -3074,7 +3076,7 @@ fn a_nice_change_takes_back_a_raise_that_is_not_real_time() {
     let lock = |task, prio| futexes.lock_pi(&mem, DATA, true, &pi_prio_caller(task, prio), false);
     let first = pi_waiter(lock(11, 110));
     assert_eq!(futexes.lent(10), Some(110));
-    futexes.retune(10, 125, 0, true);
+    futexes.retune(10, 125, None, true);
     assert_eq!(futexes.lent(10), None);
     // Another waiter behind the first changes nothing; the first going does.
     let second = pi_waiter(lock(12, 115));
@@ -3083,11 +3085,11 @@ fn a_nice_change_takes_back_a_raise_that_is_not_real_time() {
     assert_eq!(futexes.lent(10), Some(115));
     // A real-time raise stays.
     let real_time = pi_waiter(lock(13, 90));
-    futexes.retune(10, 126, 0, true);
+    futexes.retune(10, 126, None, true);
     assert_eq!(futexes.lent(10), Some(90));
     // A change that is not a nice change keeps what is lent.
     futexes.finish(&real_time, 2);
-    futexes.retune(10, 130, 0, false);
+    futexes.retune(10, 130, None, false);
     assert_eq!(futexes.lent(10), Some(115));
     futexes.finish(&second, 2);
 }

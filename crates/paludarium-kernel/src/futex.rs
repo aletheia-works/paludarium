@@ -715,10 +715,10 @@ pub(crate) enum PiLocked {
 
 /// Counts the places waiters take among a lock's waiters ([`PiWait::arrival`]).
 static ARRIVALS: AtomicU64 = AtomicU64::new(0);
+/// Linux's `MAX_DL_PRIO`: a priority number below it is a deadline one (-1).
+const MAX_DL_PRIO: i32 = 0;
 /// Linux's `MAX_RT_PRIO` and `DEFAULT_PRIO`: a priority number below the
 /// first is a real-time or deadline one.
-/// Priorities below it are deadline tasks' (-1).
-const MAX_DL_PRIO: i32 = 0;
 const MAX_RT_PRIO: i32 = 100;
 const DEFAULT_PRIO: i32 = 120;
 
@@ -963,13 +963,14 @@ impl Futexes {
         Priorities::of(&queues, &raises).effective(task)
     }
     /// Tells the waits that task `task` now has priority `prio`
-    /// ([`PiCaller::prio`]) and deadline `deadline` ([`PiCaller::deadline`])
-    /// and moves its wait, if it waits, and those it lends to, as Linux's
+    /// ([`PiCaller::prio`]) and, when it changed, deadline `deadline`
+    /// ([`PiCaller::deadline`]; `None` keeps the one it waits with), and
+    /// moves its wait, if it waits, and those it lends to, as Linux's
     /// `rt_mutex_adjust_pi`: a new deadline alone moves it behind the
     /// waiters with the same one. With `nice`, the change is a nice change
     /// of a task not real-time (`set_user_nice`), which takes back what it
     /// is lent unless that is a real-time priority.
-    pub fn retune(&self, task: u32, prio: i32, deadline: u64, nice: bool) {
+    pub fn retune(&self, task: u32, prio: i32, deadline: Option<u64>, nice: bool) {
         let mut queues = self.queues.lock().unwrap_or_else(PoisonError::into_inner);
         for waiter in queues.values().flatten() {
             if let Some(pi) = waiter.pi.get()
@@ -977,7 +978,9 @@ impl Futexes {
                 && waiter.state.load(Ordering::SeqCst) == 0
             {
                 pi.normal.store(prio, Ordering::SeqCst);
-                if pi.deadline.swap(deadline, Ordering::SeqCst) != deadline {
+                if let Some(deadline) = deadline
+                    && pi.deadline.swap(deadline, Ordering::SeqCst) != deadline
+                {
                     pi.arrival
                         .store(ARRIVALS.fetch_add(1, Ordering::Relaxed), Ordering::SeqCst);
                 }

@@ -54,3 +54,25 @@ while read -r name binary; do
   wait $suite
   say "$name ended with $? after $((SECONDS - started)) s: $(grep -aE '^test result:' "$log" | tail -1)"
 done < tests.list
+# Last and alone, the rows that set the realtime clock (diff_signals_time's
+# clock_sets, ignored everywhere else), through the root helper, which puts
+# the clock back as it ends.
+clock=/run/paludarium-clock
+binary="$(awk '$1 == "diff_signals_time" { print $2 }' tests.list)"
+"./$binary" --list --ignored 2> /dev/null | sed -n 's/: test$//p' | grep '^clock_sets::' > /vm/logs/clock_sets.cases
+# How far the realtime clock is ahead of the time since boot, in seconds,
+# before and after, which shows the clock put back.
+offset() { awk -v now="$(date +%s.%N)" '{ printf "%.1f", now - $1 }' /proc/uptime; }
+before=$(offset)
+sudo -n bash ci/latest-kernel/clock-sets.sh "$clock" "$(id -un)" &
+helper=$!
+for _ in $(seq 50); do [ -p "$clock/done" ] && break; sleep 0.1; done
+say "clock_sets started"
+started=$SECONDS
+# shellcheck disable=SC2046 # one argument per case
+(cd crates/paludarium-harness && PALUDARIUM_CLOCK_SETS=1 timeout -k 10 600 "$root/$binary" --ignored \
+  --test-threads=1 --exact $(cat /vm/logs/clock_sets.cases) --nocapture < /dev/null) > /vm/logs/clock_sets.log 2>&1
+say "clock_sets ended with $? after $((SECONDS - started)) s: $(grep -aE '^test result:' /vm/logs/clock_sets.log | tail -1)"
+[ -p "$clock/request" ] && echo end > "$clock/request"
+wait $helper
+say "clock_sets: the realtime clock was $before s ahead of the time since boot, and is $(offset) s"

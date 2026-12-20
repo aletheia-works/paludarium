@@ -23,6 +23,11 @@ RESULT = re.compile(
 
 REPORTED = Path(__file__).parents[2] / "crates/paludarium-types/src/lib.rs"
 
+# The suites run-suites.sh runs as a filtered part of a test binary, whose
+# other cases end as filtered out: diff_signals_time's clock_sets, which set
+# the clock and so run last and alone.
+FILTERED = {"clock_sets"}
+
 
 def drift(tag, source):
     """What to say when the emulator does not report the tag's version, or None."""
@@ -55,10 +60,11 @@ def known(text):
     return cases
 
 
-def outcome(cases, log):
-    """A suite's failed and ignored cases, or why its log does not say."""
+def outcome(cases, log, filtered=False):
+    """A suite's failed and ignored cases, or why its log does not say. Only
+    a suite run `filtered` may end with cases filtered out."""
     ends = list(RESULT.finditer(log))
-    if not ends or int(ends[-1][4]) != 0:
+    if not ends or (int(ends[-1][4]) != 0 and not filtered):
         return None, None, "the suite did not end"
     passed, failed, ignored = (int(ends[-1][i]) for i in (1, 2, 3))
     if passed + failed + ignored != len(cases):
@@ -77,7 +83,7 @@ def judge(suites, listed):
     """The problems, and how many cases ran and failed."""
     problems, ran, failures = [], 0, 0
     for suite, (cases, log) in sorted(suites.items()):
-        failed, ignored, broken = outcome(cases, log)
+        failed, ignored, broken = outcome(cases, log, suite in FILTERED)
         if broken:
             problems.append(f"{suite}: {broken}")
             continue
@@ -99,7 +105,7 @@ def judge(suites, listed):
 
 
 def self_test():
-    def log(*failed, passed=1, ignored=0):
+    def log(*failed, passed=1, ignored=0, filtered=0):
         lines = ["noise", "test c ... ignored"] if ignored else ["noise"]
         if failed:
             # A case of diff_processes runs in a process of its own, which prints a result too.
@@ -108,7 +114,7 @@ def self_test():
             lines += ["", "failures:", *(f"    {name}" for name in failed), ""]
         lines.append(
             f"test result: ok. {passed} passed; {len(failed)} failed; {ignored} ignored;"
-            " 0 measured; 0 filtered out; finished in 1s"
+            f" 0 measured; {filtered} filtered out; finished in 1s"
         )
         return "\n".join(lines) + "\n"
 
@@ -125,6 +131,9 @@ def self_test():
         ({"s": (two, log("a").rsplit("\nfailures:", 1)[0])}, "s a r\n", "did not end"),
         ({"s": (two, log("z"))}, "", "does not name"),
         ({"s": (two, log(passed=2))}, "t a r\n", "no such suite"),
+        ({"s": (two, log(passed=2, filtered=5))}, "", "did not end"),
+        ({"clock_sets": (two, log(passed=2, filtered=5))}, "", None),
+        ({"clock_sets": (two, log("a", filtered=5))}, "", "a new difference"),
     ):
         problems = judge(suites, known(listed))[0]
         if (wanted is None) != (not problems) or (wanted and wanted not in problems[0]):

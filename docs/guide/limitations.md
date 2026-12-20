@@ -1836,7 +1836,10 @@ still follow 7.0 and are moving to master
     `adjtimex` or `clock_adjtime` that changes something (on any clock but
     an auxiliary one) give `EPERM` even to a caller with
     `CAP_SYS_TIME`, where Linux sets the clock, its time zone or its NTP
-    state, so the NTP state is only ever read: the host's on native Linux,
+    state. The guest's clocks are the host's, which every other program on
+    the host shares, and a guest's root is not the host's: setting them
+    would change the time of programs outside the guest. So the NTP state
+    is only ever read: the host's on native Linux,
     and elsewhere the one Linux starts with. The host's state
     is read at each call, so two reads can differ when the host's time
     daemon changes it in between (chrony, for one, moves the tick by a few
@@ -1869,9 +1872,12 @@ still follow 7.0 and are moving to master
     later is placed on its ready list by how far the timer's clock was
     ahead of the monotonic one when it was last looked at, where Linux
     places it at its own time. The timerfd ioctl `TFD_IOC_SET_TICKS` is
-    not there. This is being implemented. As neither the guest nor the CI
-    runner's user can set the clock, none of it is compared with a native
-    run; unit tests that set a fake host's clock cover it.
+    not there. This is being implemented. The guest cannot set the clock,
+    nor can CI's runner, so unit tests that set a fake host's clock cover
+    it; the latest-kernel virtual machine, whose clock may be set, compares
+    POSIX timers, timerfds and sleeps across sets with a native run too
+    (`diff_signals_time`'s `clock_sets`, see
+    [Quality](../design/quality.md#the-latest-kernel)).
   - The host's I/O ports cannot be used: `iopl` above level 0 and `ioperm`
     turning ports on give `EPERM` even to a caller with `CAP_SYS_RAWIO`, as
     a kernel locked down against port access gives, where Linux without

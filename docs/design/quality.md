@@ -253,6 +253,13 @@ A listed case is compared only as a whole: while it is in the list, another
 difference in the same case goes unseen there. The runner's kernel still checks
 it on every pull request.
 
+`diff_signals_time`'s `clock_sets` run only here, last and alone: they set the
+virtual machine's realtime clock, which the guest cannot set (the emulator never
+sets the host's clocks), through `ci/latest-kernel/clock-sets.sh`. That helper
+runs as root, only moves the clock an hour back or forward, at most two hours
+away and 32 times, as a case asks through its FIFOs, and puts the clock back as
+it ends. Everywhere else the cases are ignored, and no helper or FIFO is made.
+
 A case of `diff_processes` marked `latest` must match only in this job, for
 what only Linux master has:
 

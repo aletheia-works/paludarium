@@ -185,7 +185,14 @@ fn floating_point_instructions_change_nothing_on_a_bad_read() {
         &[0xf2, 0x48, 0x0f, 0x2a, 0x03], // cvtsi2sd xmm0, qword [rbx]
         &[0xf2, 0x48, 0x0f, 0x2d, 0x03], // cvtsd2si rax, [rbx]
         &[0x0f, 0x5a, 0x03],             // cvtps2pd xmm0, [rbx]
+        &[0x66, 0x0f, 0x5a, 0x03],       // cvtpd2ps xmm0, [rbx]
+        &[0xf3, 0x0f, 0xe6, 0x03],       // cvtdq2pd xmm0, [rbx]
+        &[0xf3, 0x0f, 0x2c, 0x03],       // cvttss2si eax, [rbx]
         &[0xf2, 0x0f, 0xc2, 0x03, 0x01], // cmpltsd xmm0, [rbx]
+        &[0x0f, 0xc2, 0x03, 0x01],       // cmpltps xmm0, [rbx]
+        &[0x0f, 0x2e, 0x03],             // ucomiss xmm0, [rbx]
+        &[0xf2, 0x0f, 0x51, 0x03],       // sqrtsd xmm0, [rbx]
+        &[0x0f, 0x53, 0x03],             // rcpps xmm0, [rbx]
     ] {
         fails_with_nothing_changed(code, |s| {
             s.gpr[reg::RBX] = 0x7000;
@@ -200,9 +207,12 @@ fn floating_point_instructions_change_nothing_on_a_bad_read() {
 fn floating_point_instructions_change_only_mxcsr_on_an_unmasked_exception() {
     const ONE: u128 = 0x3ff0_0000_0000_0000;
     const NAN: u128 = 0x7ff8_0000_0000_0000;
+    const MINUS_ONE: u128 = 0xbff0_0000_0000_0000;
     for (code, a, b, flag) in [
         (&[0xf2, 0x0f, 0x5e, 0xc1][..], ONE, 0, 1 << 2), // divsd xmm0, xmm1: divide by zero
         (&[0x66, 0x0f, 0x2f, 0xc1], ONE, NAN, 1),        // comisd xmm0, xmm1: invalid
+        (&[0xf2, 0x0f, 0x51, 0xc1], ONE, MINUS_ONE, 1),  // sqrtsd xmm0, xmm1: invalid
+        (&[0xf2, 0x0f, 0xc2, 0xc1, 0x01], ONE, NAN, 1),  // cmpltsd xmm0, xmm1: invalid
         (&[0xf2, 0x0f, 0x58, 0xc1], NAN | 1, ONE, 0),    // addsd: a quiet NaN raises nothing
     ] {
         assert!(exec::fails_cleanly(&decoded(code)), "{code:02x?}");

@@ -26540,7 +26540,7 @@ static int symlink_magic_links_case(void) {
            un);
     /* A trailing slash after the file the jump reaches, a target that is
        missing, and links that lead to each other. */
-    char slash_l[96], slash_s[96];
+    char slash_l[sizeof abs_l + 1], slash_s[sizeof abs_s + 1];
     snprintf(slash_l, sizeof slash_l, "%s/", abs_l);
     snprintf(slash_s, sizeof slash_s, "%s/", abs_s);
     const char *slashed[] = {slash_l, "cd/f/", slash_s, "s/"};

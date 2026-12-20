@@ -539,12 +539,15 @@ impl Stream {
         }
         n
     }
-    /// The peer ended its side.
+    /// The peer ended its side. It wakes every waiter, both ways, as
+    /// Linux's `tcp_fin` wakes them with no key (`sk_state_change`): an
+    /// edge-triggered wait for output alone hears it too.
     pub fn end(&self) {
         {
             let mut s = self.lock();
             s.received_end = true;
             s.arrivals += 1;
+            s.departures += 1;
         }
         self.wake(Event::Ended);
     }

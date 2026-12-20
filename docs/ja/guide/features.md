@@ -8194,7 +8194,8 @@ master の動作を確かめており、本物のカーネルとは比べてい�
     見ます。接続する前は切断と書き込み可能、接続している間は何もなし、データか入力の
     終わりがあれば `POLLIN`（終わりなら `POLLRDHUP` も）、送信のバッファの空きが
     待っている分の半分以上あれば `POLLOUT`、両方向を閉じたら `POLLHUP`、誤りが残っていれば `POLLERR`
-    です。
+    です。相手の終わりは、`tcp_fin` の `sk_state_change` と同じくすべての待ち手を起こすので、
+    出力だけを待つエッジトリガーの `epoll` も、まだ書ける接続をもう一度報告します。
   - **`shutdown`**、`getsockname`（接続したあとはホストのアドレスとポート）、
     `getpeername`、`bind`、`FIONREAD`／`SIOCINQ`、`SIOCOUTQ`。
   - **オプション**：`SO_TYPE`、`SO_DOMAIN`、`SO_PROTOCOL`、`SO_ERROR`、

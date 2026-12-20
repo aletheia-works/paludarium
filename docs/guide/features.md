@@ -9767,7 +9767,10 @@ IPv4 address or an IPv6 one (`[::1]`), each with a port or for every port
     reports: hung up and writable before connecting, nothing while
     connecting, `POLLIN` with data or at the end of input (with
     `POLLRDHUP`), `POLLOUT` once the send buffer's room is at least half of what waits in it, `POLLHUP` once
-    both directions are shut, and `POLLERR` while an error waits.
+    both directions are shut, and `POLLERR` while an error waits. The
+    peer's end wakes every waiter, as `tcp_fin`'s `sk_state_change` does, so
+    an edge-triggered `epoll` that waits for output alone reports the
+    still-writable connection again.
   - **`shutdown`**, `getsockname` (the host's address and port once
     connected), `getpeername`, `bind`, `FIONREAD`/`SIOCINQ` and
     `SIOCOUTQ`.

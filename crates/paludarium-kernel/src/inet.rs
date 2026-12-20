@@ -3618,17 +3618,23 @@ struct Signals {
     /// How many times an error was reported (`sk_error_report`), each a
     /// wake-up of `EPOLLERR` that an edge-triggered wait sees.
     reports: AtomicU64,
+    /// The epoll interests told of the socket's first wake-up since they
+    /// looked, as Linux's socket callbacks wake its wait queue
+    /// ([`FileHandle::watch_wakes`]).
+    wakes: paludarium_host::WakeWatchers,
 }
 impl Signals {
-    /// `sk_error_report`: counts the report, then signals `POLL_ERR` with
-    /// `O_ASYNC`.
+    /// `sk_error_report`: counts the report, wakes every waiter, then
+    /// signals `POLL_ERR` with `O_ASYNC`.
     fn error(&self) {
         self.reports.fetch_add(1, Ordering::SeqCst);
+        self.wakes.woke(true, true);
         self.send(Reason::Error);
     }
     /// An urgent byte came, as Linux's `sk_send_sigurg`: `SIGURG` to the
     /// owner, if any, and then `POLL_PRI` with `O_ASYNC`.
     fn urgent(&self) {
+        self.wakes.woke(true, false);
         let owner = self
             .owner
             .lock()
@@ -3669,8 +3675,12 @@ impl Signals {
             Notice { to, owner, reason }.send();
         }
     }
-    /// `SOCK_WAKE_WAITD`: none while a read waits, which the data wakes.
+    /// The socket's waiters wake for `reason`, as Linux's `sk_data_ready`;
+    /// then `SOCK_WAKE_WAITD`: no signal while a read waits, which the data
+    /// wakes.
     fn waking(&self, reason: Reason) {
+        self.wakes
+            .woke(reason != Reason::Out, reason == Reason::Out);
         if !self.waiting.load(Ordering::SeqCst) {
             self.send(reason);
         }
@@ -3709,7 +3719,11 @@ fn stream_waker(
     Arc::new(move |event| {
         let stream = Weak::upgrade(&stream);
         match event {
-            Event::Connected => signals.send(Reason::Out),
+            // `tcp_finish_connect`'s `sk_state_change` wakes every waiter.
+            Event::Connected => {
+                signals.wakes.woke(true, true);
+                signals.send(Reason::Out);
+            }
             Event::Failed => signals.error(),
             Event::Received => signals.waking(Reason::In),
             Event::Ended => {
@@ -3724,6 +3738,7 @@ fn stream_waker(
             }
             Event::Sent => {
                 if stream.as_ref().is_some_and(|s| s.readiness().writable) {
+                    signals.wakes.woke(false, true);
                     signals.space();
                 }
             }
@@ -7831,6 +7846,12 @@ impl Received {
 }
 
 impl FileHandle for InetSocket {
+    /// Its wake-ups, which its connection's events, the datagrams and
+    /// connections that come, and its errors give ([`Signals`]).
+    fn watch_wakes(&self, waiter: &Arc<paludarium_host::FirstWakes>) -> bool {
+        self.signals.wakes.add(waiter);
+        true
+    }
     fn with_xattrs(&self, f: &mut dyn FnMut(&mut paludarium_host::Xattrs)) -> Result<(), Errno> {
         self.xattrs.with(f)
     }

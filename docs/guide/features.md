@@ -783,8 +783,10 @@ kernel.
   are not (`__ep_eventpoll_poll`). An eventfd, a pipe, an `AF_UNIX` socket
   (a listening one when a connection comes), a pseudo-terminal, a signal
   file (woken by each signal of the dispositions of the thread that added
-  it, as Linux's `signalfd_notify`), a timerfd (at its expiry's time), or
-  the `hostname` or `domainname` file of `/proc/sys/kernel`, goes where its
+  it, as Linux's `signalfd_notify`), a timerfd (at its expiry's time), a
+  TCP or UDP socket (as data, a connection, room, the connection's opening
+  or an error comes, as Linux's socket callbacks wake it), or the
+  `hostname` or `domainname` file of `/proc/sys/kernel`, goes where its
   first wakeup
   since it was last polled puts it, and a later one leaves it there;
   another file goes as the epoll finds that it woke

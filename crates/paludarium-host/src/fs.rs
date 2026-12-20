@@ -135,6 +135,12 @@ fn stamping_clock() -> Option<Arc<WakeClock>> {
     if let Some(clock) = ENTERED.with(|entered| entered.borrow().upgrade()) {
         return Some(clock);
     }
+    // The count and the clock last entered are read one after the other: a
+    // machine made or dropped in between can leave the one read here not
+    // the only one, or none. This wake-up is then stamped by the count, or
+    // by a clock its waiter's other stamps did not come from, and an epoll
+    // can list it out of order. Only a wake-up on a thread that runs no
+    // call, while a machine is made or dropped, can meet this.
     if CLOCKS.load(Ordering::SeqCst) != 1 {
         return None;
     }

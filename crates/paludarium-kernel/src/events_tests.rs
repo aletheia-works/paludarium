@@ -8406,3 +8406,97 @@ fn an_epoll_lists_a_realtime_timerfd_at_its_deadline_on_the_monotonic_clock() {
     let second = f.mem.read_u64(GuestAddr(DATA + 80)).unwrap();
     assert_eq!((f.data(), second), (2, 1));
 }
+
+/// Writes a loopback `sockaddr_in` for `port` at `DATA + 128`.
+fn loopback_address(f: &mut Fixture, port: u16) {
+    let mut address = [0u8; 16];
+    address[0] = 2; // AF_INET
+    address[2..4].copy_from_slice(&port.to_be_bytes());
+    address[4..8].copy_from_slice(&[127, 0, 0, 1]);
+    f.mem.write(GuestAddr(DATA + 128), &address).unwrap();
+}
+
+/// An epoll lists listening TCP sockets in the order connections first came
+/// to them, as Linux's `sk_data_ready` of a listener wakes it, not by
+/// descriptor.
+#[test]
+fn an_epoll_lists_tcp_listeners_in_the_order_connections_first_came() {
+    const IN: u32 = 1;
+    let mut f = network_fixture(&["127.0.0.1:80"]);
+    let listener = |f: &mut Fixture, port: u16| {
+        let fd = f.ret(41, [2, 1, 0, 0, 0, 0]);
+        loopback_address(f, port);
+        assert_eq!(f.ret(49, [fd, DATA + 128, 16, 0, 0, 0]), 0);
+        assert_eq!(f.ret(50, [fd, 8, 0, 0, 0, 0]), 0);
+        fd
+    };
+    let connect = |f: &mut Fixture, port: u16| {
+        let fd = f.ret(41, [2, 1, 0, 0, 0, 0]);
+        loopback_address(f, port);
+        assert_eq!(f.ret(42, [fd, DATA + 128, 16, 0, 0, 0]), 0);
+    };
+    let (a, b) = (listener(&mut f, 7001), listener(&mut f, 7002));
+    let e = f.epoll();
+    assert_eq!(f.add(e, a, IN, 1), 0);
+    assert_eq!(f.add(e, b, IN, 2), 0);
+    connect(&mut f, 7002);
+    connect(&mut f, 7001);
+    connect(&mut f, 7002);
+    assert_eq!(f.poll(e, 0), 2);
+    let second = f.mem.read_u64(GuestAddr(DATA + 80)).unwrap();
+    assert_eq!((f.data(), second), (2, 1));
+}
+
+/// An epoll lists UDP sockets in the order datagrams first came to them,
+/// and accepted TCP connections in the order bytes first came, as Linux's
+/// `sk_data_ready` wakes each, not by descriptor.
+#[test]
+fn an_epoll_lists_udp_and_tcp_sockets_in_the_order_data_first_came() {
+    const IN: u32 = 1;
+    let mut f = network_fixture(&["127.0.0.1:80"]);
+    let udp = |f: &mut Fixture, port: u16| {
+        let fd = f.ret(41, [2, 2, 0, 0, 0, 0]);
+        loopback_address(f, port);
+        assert_eq!(f.ret(49, [fd, DATA + 128, 16, 0, 0, 0]), 0);
+        fd
+    };
+    let (a, b, sender) = (udp(&mut f, 7011), udp(&mut f, 7012), udp(&mut f, 7013));
+    let send = |f: &mut Fixture, port: u16| {
+        loopback_address(f, port);
+        assert_eq!(f.ret(44, [sender, DATA, 1, 0, DATA + 128, 16]), 1);
+    };
+    let e = f.epoll();
+    assert_eq!(f.add(e, a, IN, 1), 0);
+    assert_eq!(f.add(e, b, IN, 2), 0);
+    send(&mut f, 7012);
+    send(&mut f, 7011);
+    send(&mut f, 7012);
+    assert_eq!(f.poll(e, 0), 2);
+    let second = f.mem.read_u64(GuestAddr(DATA + 80)).unwrap();
+    assert_eq!((f.data(), second), (2, 1));
+
+    // Two connections to one listener, accepted, and written to the second
+    // first.
+    let listener = f.ret(41, [2, 1, 0, 0, 0, 0]);
+    loopback_address(&mut f, 7021);
+    assert_eq!(f.ret(49, [listener, DATA + 128, 16, 0, 0, 0]), 0);
+    assert_eq!(f.ret(50, [listener, 8, 0, 0, 0, 0]), 0);
+    let mut clients = Vec::new();
+    let mut accepted = Vec::new();
+    for _ in 0..2 {
+        let fd = f.ret(41, [2, 1, 0, 0, 0, 0]);
+        loopback_address(&mut f, 7021);
+        assert_eq!(f.ret(42, [fd, DATA + 128, 16, 0, 0, 0]), 0);
+        clients.push(fd);
+        accepted.push(f.ret(43, [listener, 0, 0, 0, 0, 0]));
+    }
+    let e = f.epoll();
+    assert_eq!(f.add(e, accepted[0], IN, 1), 0);
+    assert_eq!(f.add(e, accepted[1], IN, 2), 0);
+    for i in [1, 0, 1] {
+        assert_eq!(f.ret(1, [clients[i], DATA, 1, 0, 0, 0]), 1);
+    }
+    assert_eq!(f.poll(e, 0), 2);
+    let second = f.mem.read_u64(GuestAddr(DATA + 80)).unwrap();
+    assert_eq!((f.data(), second), (2, 1));
+}

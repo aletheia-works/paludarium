@@ -649,10 +649,7 @@ still follow 7.0 and are moving to master
     (to megabytes).
   - `TCP_NOTSENT_LOWAT` and `net.ipv4.tcp_notsent_lowat` act only on the
     loopback: a connection the host carries is writable, and takes a
-    write, as its send buffer allows. On the loopback, the `SIGIO` an
-    `O_ASYNC` socket gets for room as its data goes does not wait for the
-    mark, where Linux's `sk_stream_write_space` does. Both are being
-    implemented.
+    write, as its send buffer allows. This is being implemented.
   - `tcp_info` (`TCP_INFO`, `INET_DIAG_INFO`) has what the loopback
     carries as Linux counts it: the state, options, window scales,
     listener's queue, bytes sent, acknowledged, received and not yet sent,

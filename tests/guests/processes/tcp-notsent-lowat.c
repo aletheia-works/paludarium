@@ -5,7 +5,11 @@
    with 100 corked bytes not sent (its tcp_info's tcpi_notsent_bytes):
    whether poll reports it writable for
    marks above and below twice those bytes, its own and the namespace's,
-   and once the bytes are sent. */
+   and once the bytes are sent. Last, the SIGIO an O_ASYNC client gets for
+   room: corked with 200 bytes under a mark of 250, which a poll finds not
+   writable, two writes of a segment each (tcpi_snd_mss) go and leave more
+   than half the mark behind, which brings none; uncorked, the rest goes
+   and one comes (sk_stream_write_space). */
 #define _GNU_SOURCE
 #include <arpa/inet.h>
 #include <errno.h>
@@ -14,12 +18,14 @@
 #include <netinet/in.h>
 #include <netinet/tcp.h>
 #include <poll.h>
+#include <signal.h>
 #include <sched.h>
 #include <stdio.h>
 #include <string.h>
 #include <sys/ioctl.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/uio.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -55,6 +61,72 @@ static int writable(int fd) {
     struct pollfd p = {fd, POLLOUT, 0};
     poll(&p, 1, 0);
     return (p.revents & POLLOUT) != 0;
+}
+
+/* The POLL_OUT signals 40 brings, waiting up to `ms` for the first. */
+static int room_signals(long ms) {
+    sigset_t set;
+    sigemptyset(&set);
+    sigaddset(&set, 40);
+    struct timespec wait = {ms / 1000, (ms % 1000) * 1000000};
+    siginfo_t info;
+    int count = 0;
+    while (sigtimedwait(&set, &info, &wait) == 40) {
+        count += info.si_code == POLL_OUT;
+        wait.tv_sec = 0;
+        wait.tv_nsec = 0;
+    }
+    return count;
+}
+static void async_room(void) {
+    sigset_t set;
+    sigemptyset(&set);
+    sigaddset(&set, 40);
+    sigprocmask(SIG_BLOCK, &set, NULL);
+    int listener = socket(AF_INET, SOCK_STREAM, 0);
+    struct sockaddr_in here = {.sin_family = AF_INET, .sin_addr.s_addr = htonl(INADDR_LOOPBACK)};
+    socklen_t size = sizeof here;
+    struct sockaddr *at = (void *)&here;
+    bind(listener, at, size);
+    listen(listener, 1);
+    getsockname(listener, at, &size);
+    int client = socket(AF_INET, SOCK_STREAM, 0);
+    connect(client, at, size);
+    int server = accept(listener, NULL, NULL);
+    struct tcp_info shape;
+    socklen_t shape_len = sizeof shape;
+    memset(&shape, 0, sizeof shape);
+    getsockopt(client, IPPROTO_TCP, TCP_INFO, &shape, &shape_len);
+    long segment = shape.tcpi_snd_mss;
+    fcntl(client, F_SETOWN, getpid());
+    fcntl(client, F_SETSIG, 40);
+    fcntl(client, F_SETFL, O_ASYNC | O_NONBLOCK);
+    mark(client, 250);
+    int on = 1;
+    setsockopt(client, IPPROTO_TCP, TCP_CORK, &on, sizeof on);
+    static char bytes[4096];
+    memset(bytes, 'r', sizeof bytes);
+    long held = result(write(client, bytes, 200));
+    int out = writable(client);
+    room_signals(0);
+    struct iovec pieces[64];
+    int count = 0;
+    for (long left = segment; left > 0 && count < 64; count++) {
+        pieces[count].iov_base = bytes;
+        pieces[count].iov_len = left < 4096 ? (size_t)left : 4096;
+        left -= (long)pieces[count].iov_len;
+    }
+    long first = result(writev(client, pieces, count));
+    long second = result(writev(client, pieces, count));
+    int during = room_signals(0);
+    int off = 0;
+    setsockopt(client, IPPROTO_TCP, TCP_CORK, &off, sizeof off);
+    int after = room_signals(2000);
+    printf("async: held %ld, out %d, segments %s, signals %d, uncorked %d\n", held, out,
+           first == segment && second == segment ? "whole" : "short", during, after);
+    close(client);
+    close(server);
+    close(listener);
 }
 
 int main(void) {
@@ -157,5 +229,6 @@ int main(void) {
     close(client);
     close(server);
     close(listener);
+    async_room();
     return 0;
 }

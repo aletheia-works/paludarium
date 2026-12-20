@@ -3492,8 +3492,6 @@ struct Options {
     keep_count: i32,
     quick_ack: bool,
     user_timeout: i32,
-    /// `TCP_NOTSENT_LOWAT`: 0 for the namespace's `tcp_notsent_lowat`.
-    notsent_lowat: u32,
     type_of_service: i32,
     /// `IPV6_TCLASS`: the traffic class of what an IPv6 socket sends.
     traffic_class: u8,
@@ -3627,7 +3625,6 @@ impl Default for Options {
             keep_count: 9,
             quick_ack: true,
             user_timeout: 0,
-            notsent_lowat: 0,
             type_of_service: 0,
             traffic_class: 0,
             v6_only: false,
@@ -3678,6 +3675,8 @@ impl Filtered for InetSocket {
     }
 }
 
+/// A loopback connection, once it has opened, and the socket's side of it.
+type JoinedSide = (Arc<OnceLock<Arc<Link>>>, usize);
 /// Signal-driven I/O of a socket, as Linux's `sock_wake_async` sends it:
 /// the owner and signal `F_SETOWN` and `F_SETSIG` set, the descriptor
 /// `O_ASYNC` was set through, and its `SOCKWQ_ASYNC_WAITDATA` and
@@ -3699,8 +3698,32 @@ struct Signals {
     /// looked, as Linux's socket callbacks wake its wait queue
     /// ([`FileHandle::watch_wakes`]).
     wakes: paludarium_host::WakeWatchers,
+    /// `TCP_NOTSENT_LOWAT`: 0 for the namespace's `tcp_notsent_lowat`.
+    own_lowat: AtomicU32,
+    /// The namespace's `tcp_notsent_lowat`.
+    namespace_lowat: Arc<AtomicU32>,
+    /// The loopback connection and side whose unsent bytes the mark counts.
+    link: Mutex<Option<JoinedSide>>,
 }
 impl Signals {
+    /// The socket's `TCP_NOTSENT_LOWAT`, or while that is 0 its network
+    /// namespace's `tcp_notsent_lowat` (`tcp_notsent_lowat`).
+    fn notsent_lowat(&self) -> u64 {
+        u64::from(match self.own_lowat.load(Ordering::SeqCst) {
+            0 => self.namespace_lowat.load(Ordering::SeqCst),
+            own => own,
+        })
+    }
+    /// Whether room that came as bytes left wakes the writer: twice what
+    /// was left unsent then is below the mark (`sk_stream_write_space`'s
+    /// `__sk_stream_is_writeable`). It runs under the connection's lock, so
+    /// it reads what the connection kept for it.
+    fn room_free(&self) -> bool {
+        let link = self.link.lock().unwrap_or_else(PoisonError::into_inner);
+        link.as_ref()
+            .and_then(|(slot, side)| Some((slot.get()?, *side)))
+            .is_none_or(|(link, side)| link.unsent_at_arrival(side) << 1 < self.notsent_lowat())
+    }
     /// `sk_error_report`: counts the report, wakes every waiter, then
     /// signals `POLL_ERR` with `O_ASYNC`.
     fn error(&self) {
@@ -3785,8 +3808,8 @@ fn realtime(host: &Arc<dyn paludarium_host::Host>) -> paludarium_host::net::Cloc
 /// (`sk_error_report`), `POLL_IN` for data (`sk_data_ready`), for the
 /// peer's end `POLL_IN`, or `POLL_HUP` once this side has shut down too
 /// (`tcp_fin`), and then `POLL_IN` as for data (`tcp_data_queue` queues the
-/// FIN), and `POLL_OUT` for room after a full buffer
-/// (`sk_stream_write_space`).
+/// FIN), and `POLL_OUT` for room after a full buffer, on the loopback
+/// once below the low-water mark too (`sk_stream_write_space`).
 fn stream_waker(
     signals: &Arc<Signals>,
     hub: &Arc<ReadinessHub>,
@@ -3817,7 +3840,7 @@ fn stream_waker(
                 signals.waking(Reason::In);
             }
             Event::Sent => {
-                if stream.as_ref().is_some_and(|s| s.readiness().writable) {
+                if stream.as_ref().is_some_and(|s| s.readiness().writable) && signals.room_free() {
                     signals.wakes.woke(false, true);
                     signals.space();
                 }
@@ -3902,7 +3925,10 @@ impl InetSocket {
                 multicast_all: family == Family::V4,
                 ..Options::default()
             }),
-            signals: Arc::default(),
+            signals: Arc::new(Signals {
+                namespace_lowat: Arc::clone(&network.addresses().notsent_lowat),
+                ..Signals::default()
+            }),
             cookie: OnceLock::new(),
             xattrs: Default::default(),
             embryo: AtomicBool::new(false),
@@ -3970,28 +3996,20 @@ impl InetSocket {
             link.drop_route(side);
         }
     }
-    /// The socket's `TCP_NOTSENT_LOWAT`, or while that is 0 its network
-    /// namespace's `tcp_notsent_lowat` (`tcp_notsent_lowat`).
-    fn notsent_lowat(&self, options: &Options) -> u64 {
-        u64::from(match options.notsent_lowat {
-            0 => self.network.addresses().notsent_lowat,
-            own => own,
-        })
-    }
     /// Whether what a loopback connection has written and not sent,
     /// doubled for a wakeup or a poll (`wake` 1), is below the low-water
     /// mark (`tcp_stream_memory_free`). The host's connections have no
     /// such mark here.
-    fn memory_free(&self, s: &State, options: &Options, wake: u32) -> bool {
+    fn memory_free(&self, s: &State, wake: u32) -> bool {
         Self::joined(s)
-            .is_none_or(|(link, side)| link.unsent(side) << wake < self.notsent_lowat(options))
+            .is_none_or(|(link, side)| link.unsent(side) << wake < self.signals.notsent_lowat())
     }
     /// How many of `len` bytes a write to a loopback connection takes
     /// below the low-water mark ([`Link::below_lowat`]).
-    fn lowat_takes(&self, s: &State, options: &Options, len: usize) -> usize {
+    fn lowat_takes(&self, s: &State, len: usize) -> usize {
         match Self::joined(s) {
             Some((link, side)) => {
-                let lowat = self.notsent_lowat(options);
+                let lowat = self.signals.notsent_lowat();
                 link.below_lowat(side, len as u64, lowat) as usize
             }
             None => len,
@@ -4830,7 +4848,7 @@ impl InetSocket {
         // error first, as `tcp_sendmsg_locked` checks those before room.
         let sending = was_open && !stream.readiness().write_closed;
         let takes = if sending {
-            self.lowat_takes(&s, &options, bytes.len())
+            self.lowat_takes(&s, bytes.len())
         } else {
             bytes.len()
         };
@@ -7067,7 +7085,11 @@ impl InetSocket {
         }
         let child = InetSocket::new(self.family, false, &self.network, &self.host, &self.hub, 0);
         *child.options() = options;
-        // `sk_clone_lock` copies the listener's `sk_uid`.
+        // `sk_clone_lock` copies the listener's `sk_uid` and mark.
+        child.signals.own_lowat.store(
+            self.signals.own_lowat.load(Ordering::SeqCst),
+            Ordering::SeqCst,
+        );
         child
             .uid
             .store(self.uid.load(Ordering::SeqCst), Ordering::SeqCst);
@@ -7118,6 +7140,11 @@ impl InetSocket {
         let mut s = child.lock();
         s.stream = Some(own);
         s.connection = Connection::Connected;
+        *child
+            .signals
+            .link
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some((Arc::clone(&own_link), 1));
         s.link = Some((own_link, 1));
         s.bound = Some(to);
         s.port_locked = locked;
@@ -7786,6 +7813,11 @@ impl InetSocket {
             }
         };
         let link = Arc::new(OnceLock::new());
+        *self
+            .signals
+            .link
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some((Arc::clone(&link), 0));
         s.link = Some((Arc::clone(&link), 0));
         self.ports().attach(&self.this, (&link, 0));
         // The listener's filter runs before its queue is checked, and a
@@ -8283,8 +8315,7 @@ impl FileHandle for InetSocket {
             Phase::Open => {
                 // What is written and not sent must be less than half the
                 // low-water mark too (`tcp_stream_memory_free`, woken).
-                let writable =
-                    ready.writable && (ready.write_closed || self.memory_free(&s, &options, 1));
+                let writable = ready.writable && (ready.write_closed || self.memory_free(&s, 1));
                 if was_open && !writable {
                     self.signals.full();
                 }
@@ -11372,10 +11403,13 @@ fn set_option(c: &mut Context<'_>, socket: &InetSocket, a: [u64; 6]) -> Result<u
                 // Any value, kept as unsigned; a writer it lets go is woken
                 // (`sk_write_space`).
                 (6, 25) => {
-                    options.notsent_lowat = value.cast_unsigned();
+                    socket
+                        .signals
+                        .own_lowat
+                        .store(value.cast_unsigned(), Ordering::SeqCst);
                     let s = socket.lock();
                     let writable = s.stream.as_ref().is_some_and(|stream| {
-                        stream.readiness().writable && socket.memory_free(&s, &options, 1)
+                        stream.readiness().writable && socket.memory_free(&s, 1)
                     });
                     drop(s);
                     if writable {
@@ -11599,7 +11633,11 @@ fn get_option(c: &mut Context<'_>, socket: &InetSocket, a: [u64; 6]) -> Result<u
                 (6, 6) => options.keep_count,
                 (6, 12) => i32::from(options.quick_ack),
                 (6, 18) => options.user_timeout,
-                (6, 25) => options.notsent_lowat.cast_signed(),
+                (6, 25) => socket
+                    .signals
+                    .own_lowat
+                    .load(Ordering::SeqCst)
+                    .cast_signed(),
                 (0, 1) => options.type_of_service,
                 // `IP_TTL`: the namespace's `ip_default_ttl` while none.
                 (0, 2) if options.unicast_ttl < 0 => {

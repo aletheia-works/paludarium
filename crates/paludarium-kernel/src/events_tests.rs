@@ -8599,6 +8599,81 @@ fn an_epoll_watching_for_output_lists_tcp_connections_at_their_peers_ends() {
     assert_eq!(f.poll(e, 0), 0);
 }
 
+/// The `SIGIO` an `O_ASYNC` loopback socket gets for room waits for the
+/// low-water mark as well (`sk_stream_write_space`): segments that go
+/// while twice what stays unsent reaches the mark bring none, and the last
+/// one does.
+#[test]
+fn an_async_loopback_socket_signals_room_below_its_low_water_mark() {
+    let mut f = network_fixture(&[]);
+    f.thread.state.signal_mask = 1 << 39;
+    let call = |f: &mut Fixture, number: u64, given: &[u64]| {
+        let mut args = [0; 6];
+        args[..given.len()].copy_from_slice(given);
+        f.ret(number, args)
+    };
+    let room_signals = |f: &Fixture| {
+        std::iter::from_fn(|| f.kernel.group.take_process_signal(1 << 39))
+            .filter_map(|signal| signal.queued)
+            .map(|info| i32::from_le_bytes(info[8..12].try_into().unwrap()))
+            .filter(|&code| code == 2)
+            .count()
+    };
+    let tcp_option = |f: &mut Fixture, fd: u64, name: u64, value: i32| {
+        f.mem
+            .write(GuestAddr(DATA + 0x200), &value.to_le_bytes())
+            .unwrap();
+        call(f, 54, &[fd, 6, name, DATA + 0x200, 4])
+    };
+    let (listener, port) = loopback_listener(&mut f, 8);
+    let client = loopback_client(&mut f, port);
+    let _server = call(&mut f, 43, &[listener]);
+    // `tcpi_snd_mss`, from `TCP_INFO`.
+    f.mem
+        .write(GuestAddr(DATA + 0x208), &232u32.to_le_bytes())
+        .unwrap();
+    assert_eq!(
+        call(&mut f, 55, &[client, 6, 11, DATA + 0x300, DATA + 0x208]),
+        0
+    );
+    let mut raw = [0; 4];
+    f.mem.read(GuestAddr(DATA + 0x310), &mut raw).unwrap();
+    let segment = u64::from(u32::from_le_bytes(raw));
+    assert!(segment > 1000, "{segment}");
+    // Signal 40 to this process for its I/O.
+    assert_eq!(call(&mut f, 72, &[client, 8, 1]), 0);
+    assert_eq!(call(&mut f, 72, &[client, 10, 40]), 0);
+    assert_eq!(call(&mut f, 72, &[client, 4, 0o20000 | 0x800]), 0);
+    // Corked, 200 bytes stay; at a mark of 250 the socket is not writable,
+    // which a poll finds.
+    assert_eq!(tcp_option(&mut f, client, 25, 250), 0);
+    assert_eq!(tcp_option(&mut f, client, 3, 1), 0);
+    assert_eq!(call(&mut f, 44, &[client, DATA, 200, 0x40]), 200);
+    assert_eq!(readable(&mut f, client) & crate::events::OUT, 0);
+    room_signals(&f);
+    // Two writes of a segment each, from one buffer of 4096 bytes again
+    // and again (`writev`): each fills a segment, which goes, and leaves
+    // more than half the mark behind it.
+    f.mem.write(GuestAddr(DATA + 0x1000), &[7u8; 4096]).unwrap();
+    let mut iovecs = Vec::new();
+    let mut left = segment;
+    while left > 0 {
+        let piece = left.min(4096);
+        iovecs.extend_from_slice(&(DATA + 0x1000).to_le_bytes());
+        iovecs.extend_from_slice(&piece.to_le_bytes());
+        left -= piece;
+    }
+    f.mem.write(GuestAddr(DATA + 0x2000), &iovecs).unwrap();
+    let count = iovecs.len() as u64 / 16;
+    for _ in 0..2 {
+        assert_eq!(call(&mut f, 20, &[client, DATA + 0x2000, count]), segment);
+    }
+    assert_eq!(room_signals(&f), 0);
+    // Uncorked, they go too.
+    assert_eq!(tcp_option(&mut f, client, 3, 0), 0);
+    assert_eq!(room_signals(&f), 1);
+}
+
 /// `TCP_NOTSENT_LOWAT` (`tcp_stream_memory_free`): a loopback socket reads
 /// as writable only while twice what it has written and not sent is less
 /// than the mark, its own or, while that is 0, its network namespace's

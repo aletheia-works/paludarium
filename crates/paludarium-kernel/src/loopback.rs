@@ -73,6 +73,10 @@ pub(crate) struct Link {
     /// When each side's end reached the other, on the host's monotonic
     /// clock, or [`NOT_ENDED`].
     ended: [AtomicU64; 2],
+    /// What each side had written and not sent when its last bytes reached
+    /// the other ([`Flows::unsent`]), for its waker, which runs with `flows`
+    /// locked.
+    unsent: [AtomicU64; 2],
     host: Arc<dyn paludarium_host::Host>,
     /// The urgent byte toward each side, and what tells each of its arrival.
     urgent: Mutex<[Urgent; 2]>,
@@ -224,6 +228,7 @@ impl Link {
             })),
             first: AtomicU8::new(NO_SIDE),
             ended: [AtomicU64::new(NOT_ENDED), AtomicU64::new(NOT_ENDED)],
+            unsent: [AtomicU64::new(0), AtomicU64::new(0)],
             host: Arc::clone(host),
             urgent: Mutex::default(),
             notify,
@@ -391,6 +396,8 @@ impl Link {
                     let bytes = if closed {
                         Vec::new()
                     } else {
+                        // Its waker reads what is left unsent.
+                        self.unsent[from].store(flows.unsent(from), Ordering::SeqCst);
                         own.take(len as usize)
                     };
                     flows.gave(1 - from, &bytes);
@@ -571,6 +578,11 @@ impl Link {
     /// `side`'s bytes not sent ([`Flows::unsent`]).
     pub(crate) fn unsent(&self, side: usize) -> u64 {
         self.flows().unsent(side)
+    }
+    /// `side`'s bytes not sent when its last bytes arrived, which needs no
+    /// lock of the connection's.
+    pub(crate) fn unsent_at_arrival(&self, side: usize) -> u64 {
+        self.unsent[side].load(Ordering::SeqCst)
     }
     /// How much of a write of `len` bytes `side` takes below `lowat`
     /// ([`Flows::below_lowat`]).

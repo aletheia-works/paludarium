@@ -8220,6 +8220,8 @@ master の動作を確かめており、本物のカーネルとは比べてい�
     `UINT_MAX`、`proc_douintvec`）を使います。ループバックでは、書き込みは最後のバッファを満たし、
     新しいバッファは、送っていない分（相手のウィンドウがすぐ送らせる分を除く）が低水位より小さい
     ときだけ取ります（`sk_stream_memory_free`）。設定すると、それで書けるようになった書き手を起こします。
+    データが出ていって空きができたときの起こしと、`O_ASYNC` のソケットの `SIGIO` も低水位を待ち、
+    送らずに残る分の 2 倍が低水位より小さくなってから来ます（`sk_stream_write_space`）。
   - **`shutdown`**、`getsockname`（接続したあとはホストのアドレスとポート）、
     `getpeername`、`bind`、`FIONREAD`／`SIOCINQ`、`SIOCOUTQ`。
   - **オプション**：`SO_TYPE`、`SO_DOMAIN`、`SO_PROTOCOL`、`SO_ERROR`、

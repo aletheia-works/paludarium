@@ -2216,7 +2216,7 @@ fn net_line(network: &crate::inet::Network, file: Net) -> Vec<u8> {
         Net::ShrinkWindow => u32::from(addresses.shrink_window.load(Ordering::SeqCst)),
         Net::AutoFlowlabels => u32::from(addresses.auto_flowlabels6),
         Net::DefaultTtl => u32::from(addresses.default_ttl4),
-        Net::NotsentLowat => addresses.notsent_lowat,
+        Net::NotsentLowat => addresses.notsent_lowat.load(Ordering::SeqCst),
         _ => {
             drop(addresses);
             return line(net_value(network, file));
@@ -2714,7 +2714,10 @@ impl NetFile {
                     return advance(position, buf.len());
                 }
                 let (value, taken) = parse_unsigned(buf)?;
-                self.network.addresses().notsent_lowat = value;
+                self.network
+                    .addresses()
+                    .notsent_lowat
+                    .store(value, Ordering::SeqCst);
                 advance(position, taken)
             }
             // `proc_dou8vec_minmax`, 1 to 255.

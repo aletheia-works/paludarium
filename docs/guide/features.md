@@ -9805,7 +9805,9 @@ IPv4 address or an IPv6 one (`[::1]`), each with a port or for every port
     `proc_douintvec`). On the loopback a write fills its last buffer, then
     takes a new one only while what is not sent, past what the peer's
     window lets go, is below the mark (`sk_stream_memory_free`); setting it
-    wakes a writer it lets go.
+    wakes a writer it lets go. The wake-up and the `SIGIO` an `O_ASYNC`
+    socket gets for room as its data goes wait for it too: they come once
+    twice what stays unsent is below it (`sk_stream_write_space`).
   - **`shutdown`**, `getsockname` (the host's address and port once
     connected), `getpeername`, `bind`, `FIONREAD`/`SIOCINQ` and
     `SIOCOUTQ`.

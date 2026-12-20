@@ -570,9 +570,6 @@ impl Link {
     pub(crate) fn written(&self, side: usize) -> u64 {
         self.flows().written(side)
     }
-    /// Whether bytes of `side`'s stream before `end` are still held, as
-    /// buffers hold the pages they are in: not yet acknowledged, or not yet
-    /// read by the peer; none are once either side was reset.
     /// A transmit stamp of `side`'s bytes from `start` up to `end` waits
     /// while `hold` lives.
     pub(crate) fn stamped(&self, side: usize, (start, end): (u64, u64), hold: &Arc<PageHold>) {
@@ -589,6 +586,9 @@ impl Link {
             .iter()
             .any(|(start, last, held)| *start < end && first < *last && held.strong_count() > 0)
     }
+    /// Whether bytes of `side`'s stream before `end` are still held, as
+    /// buffers hold the pages they are in: not yet acknowledged, or not yet
+    /// read by the peer; none are once either side was reset.
     pub(crate) fn holds(&self, side: usize, end: u64) -> bool {
         self.first.load(Ordering::SeqCst) != RESET && self.flows().holds(side, end)
     }

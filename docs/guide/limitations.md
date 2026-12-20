@@ -1252,6 +1252,10 @@ still follow 7.0 and are moving to master
   to the register, back through the moves that copied it and to a value
   that did not read the one before it, which is kept here for each path
   as it is walked; of more than 64 such events, the first and last 32.
+  Where a function sets R1, which the caller passed, master names the
+  value before as uninitialized and the emulator the value passed; which
+  registers and changes master does this for is being found out and
+  added.
   Before the walk, master writes each conditional jump whose way the
   numbers in registers tell as a plain one (of 0 where it is never
   taken), so the explanation lists it as `goto` and it is no branch. It

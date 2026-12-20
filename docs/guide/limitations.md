@@ -836,10 +836,6 @@ still follow 7.0 and are moving to master
   where Linux reads up to the page. Each of these `EFAULT`s counts one
   `page-faults`, as a copy that faults does, where Linux counts none when
   it does not fault (a read whose data does not reach the page).
-- **UDP segments (in progress)**: each segment that a socket without
-  `UDP_GRO` reads takes of its receive buffer what a datagram of that
-  length alone takes, which is not yet compared with what Linux's cut
-  `sk_buff`s take. This is to be implemented.
 - **A corked UDP datagram**: while one waits, `SIOCOUTQ` gives 0, where
   Linux gives the memory its buffers take. Its route is looked up again as
   it goes, where Linux keeps the one its first send found. An IPv4

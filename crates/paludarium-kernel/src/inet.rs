@@ -5907,6 +5907,7 @@ impl InetSocket {
             let marks = Self::marks(&mut s, &options, &control);
             Self::passed_keys(&mut s, &options, &control, marks.is_some(), &step);
             sent.segment = segments(segment, bytes.len(), v6, link_mtu)?;
+            sent.paged = segment != 0;
             if v6 {
                 flow.label = sent.label();
             }
@@ -6089,6 +6090,7 @@ impl InetSocket {
             let marks = Self::marks(&mut s, &options, &control);
             Self::passed_keys(&mut s, &options, &control, marks.is_some(), &step);
             sent.segment = segments(segment, bytes.len(), dest.is_ipv6(), arrival::LO_MTU)?;
+            sent.paged = segment != 0;
             drop(s);
             let now = self.now();
             self.network.output(dest.ip(), now);
@@ -6255,7 +6257,13 @@ impl InetSocket {
         let limit = usize::try_from(options.receive_buffer).unwrap_or(0);
         // A datagram from an IPv4 address goes as IPv4, to a dual-stack
         // socket too.
-        let size = truesize(bytes.len(), plain(from.ip()).is_ipv4());
+        let size = if sent.paged {
+            // A small head and its page fragments, as Linux master counts a
+            // datagram sent with a segment size and each segment cut from it.
+            crate::skb::SKB + crate::skb::SMALL_HEAD + bytes.len()
+        } else {
+            truesize(bytes.len(), plain(from.ip()).is_ipv4())
+        };
         let answering = match (plain(from.ip()), sent.to.ip()) {
             (IpAddr::V4(source), IpAddr::V4(to)) if options.pktinfo || options.receive_pktinfo => {
                 Some(self.network.answering(source, to, self.now()))

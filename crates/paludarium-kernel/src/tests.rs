@@ -30603,16 +30603,88 @@ mod udp_segment {
         address[4..8].copy_from_slice(&[192, 0, 2, 1]);
         f.mem.write(GuestAddr(to), &address).unwrap();
         // A status query (opcode 2) of "a.b", which the stub answers at once.
-        let mut query = vec![0x12, 0x34, 0x10, 0x00, 0, 1, 0, 0, 0, 0, 0, 0];
+        // Its ID, its flags, one question and no other records.
+        let mut query = vec![0x12, 0x34, 0x10, 0x00];
+        query.extend_from_slice(&1u16.to_be_bytes());
+        query.resize(12, 0);
         query.extend_from_slice(&[1, b'a', 1, b'b', 0, 0, 1, 0, 1]);
         let two = [query.as_slice(), query.as_slice()].concat();
         f.mem.write(GuestAddr(OUT), &two).unwrap();
         let tx = udp(&mut f, 2);
         assert_eq!(set(&mut f, tx, UDP_SEGMENT, query.len() as i32, 4), 0);
-        assert_eq!(send(&mut f, tx, two.len() as u64, 0, (to, 16)), two.len() as u64);
+        assert_eq!(
+            send(&mut f, tx, two.len() as u64, 0, (to, 16)),
+            two.len() as u64
+        );
         let got = drain(&mut f, tx);
         assert_eq!(got.len(), 3, "{got:?}");
         assert_eq!((got[0], got[2]), (got[1], EAGAIN));
+    }
+
+    /// The receive queue /proc/net/udp (or udp6) shows for the socket
+    /// whose address is at `name`.
+    fn queued(f: &mut Fixture, v6: bool, name: u64) -> u64 {
+        let mut port = [0u8; 2];
+        f.mem.read(GuestAddr(name + 2), &mut port).unwrap();
+        let port = format!(":{:04X} ", u16::from_be_bytes(port));
+        let path = if v6 {
+            &b"/proc/net/udp6\0"[..]
+        } else {
+            b"/proc/net/udp\0"
+        };
+        let (at, into) = (DATA + 0xa00, INTO);
+        f.mem.write(GuestAddr(at), path).unwrap();
+        let fd = f.ret(257, &[(-100i64) as u64, at, 0, 0]);
+        let n = f.ret(0, &[fd, into, 0x1_0000]) as usize;
+        f.ret(3, &[fd]);
+        let mut text = vec![0u8; n];
+        f.mem.read(GuestAddr(into), &mut text).unwrap();
+        let text = String::from_utf8(text).unwrap();
+        let line = text
+            .lines()
+            .find(|line| {
+                line.split_whitespace()
+                    .nth(1)
+                    .is_some_and(|a| a.ends_with(port.trim_end()))
+            })
+            .unwrap();
+        let queues = line.split_whitespace().nth(4).unwrap();
+        u64::from_str_radix(queues.split(':').nth(1).unwrap(), 16).unwrap()
+    }
+
+    /// What a datagram sent with a segment size takes of a receive buffer,
+    /// as Linux master's `rx_queue` showed (fork latest-kernel run
+    /// 50645144431): a small head and its bytes, for each segment, or for
+    /// the whole where `UDP_GRO` takes it so.
+    #[test]
+    fn segments_take_a_small_head_and_their_bytes() {
+        let mut f = networked();
+        for (family, size, len, gro, expected) in [
+            (2, 1000, 2500, false, 5380),
+            (2, 1000, 2500, true, 3460),
+            (2, 100, 12_800, false, 135_680),
+            (2, 100, 12_800, true, 13_760),
+            (2, 1400, 60_000, false, 101_280),
+            (2, 65_400, 65_507, false, 67_427),
+            (2, 3000, 9000, false, 11_880),
+            (2, 4000, 9000, true, 9960),
+            (10, 1000, 2500, false, 5380),
+            (10, 1000, 2500, true, 3460),
+            (10, 1400, 60_000, true, 60_960),
+        ] {
+            let name = DATA + 0x400;
+            let (rx, length) = receiver(&mut f, family, name);
+            if gro {
+                assert_eq!(set(&mut f, rx, UDP_GRO, 1, 4), 0);
+            }
+            let tx = udp(&mut f, family);
+            assert_eq!(set(&mut f, tx, UDP_SEGMENT, size, 4), 0);
+            assert_eq!(send(&mut f, tx, len, 0, (name, length)), len);
+            let got = queued(&mut f, family == 10, name);
+            assert_eq!(got, expected, "{family} {len} in {size} {gro}");
+            f.ret(3, &[tx]);
+            f.ret(3, &[rx]);
+        }
     }
 
     /// What `udp_send_skb` refuses once the datagram is made: more than 128

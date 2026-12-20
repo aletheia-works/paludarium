@@ -171,6 +171,46 @@ static void message(int fd) {
     }
 }
 
+/* The receive queue /proc/net/udp (or udp6) shows for the socket on `port`:
+   the field after its local address, the remote one and the state. */
+static long queued(int v6, int port) {
+    static char text[1 << 16];
+    FILE *proc = fopen(v6 ? "/proc/net/udp6" : "/proc/net/udp", "r");
+    if (!proc) return -2;
+    size_t size = fread(text, 1, sizeof text - 1, proc);
+    fclose(proc);
+    text[size] = 0;
+    char local[16];
+    snprintf(local, sizeof local, ":%04X ", port);
+    for (char *at = strstr(text, local); at; at = strstr(at + 1, local)) {
+        char remote[64];
+        unsigned state, sending, receiving;
+        if (sscanf(at + strlen(local), "%63s %x %x:%x", remote, &state, &sending, &receiving) == 4)
+            return receiving;
+    }
+    return -1;
+}
+
+/* What `len` bytes in segments of `size` (0 for none) take of a receiver's
+   buffer, which takes them whole if `gro`, before it reads them. */
+static void taken(int family, int size, long len, int gro) {
+    struct sockaddr_storage a;
+    socklen_t al;
+    int rx = receiver(family, &a, &al);
+    if (gro) set(rx, GRO_OPTION, 1, 4);
+    int tx = sender(family, size);
+    int v6 = family == AF_INET6;
+    int port = ntohs(v6 ? ((struct sockaddr_in6 *)&a)->sin6_port : ((struct sockaddr_in *)&a)->sin_port);
+    printf("%s %ld in %d%s:", v6 ? "IPv6" : "IPv4", len, size, gro ? " to UDP_GRO" : "");
+    show("sent", to(tx, len, 0, &a, al));
+    long rmem = queued(v6, port);
+    printf(" queued=%ld", rmem);
+    count(rx);
+    printf("\n");
+    close(tx);
+    close(rx);
+}
+
 static void row(int which) {
     struct sockaddr_storage a, a6;
     socklen_t al, al6;
@@ -282,5 +322,14 @@ int main(void) {
     need(area != MAP_FAILED && into != MAP_FAILED, "mmap");
     memset(area, 'x', AREA);
     for (int which = 0; which < 10; which++) row(which);
+    static const struct { int family, size; long len; int gro; } sizes[] = {
+        {AF_INET, 0, 1000, 0},     {AF_INET, 0, 2500, 0},      {AF_INET, 1000, 2500, 0},
+        {AF_INET, 1000, 2500, 1},  {AF_INET, 100, 12800, 0},   {AF_INET, 100, 12800, 1},
+        {AF_INET, 1400, 60000, 0}, {AF_INET, 1400, 60000, 1},  {AF_INET, 65400, 65507, 0},
+        {AF_INET, 3000, 9000, 0},  {AF_INET, 4000, 9000, 1},   {AF_INET6, 1000, 2500, 0},
+        {AF_INET6, 1000, 2500, 1}, {AF_INET6, 1400, 60000, 0}, {AF_INET6, 1400, 60000, 1},
+    };
+    for (unsigned i = 0; i < sizeof sizes / sizeof *sizes; i++)
+        taken(sizes[i].family, sizes[i].size, sizes[i].len, sizes[i].gro);
     return 0;
 }

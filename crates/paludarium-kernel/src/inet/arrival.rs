@@ -85,6 +85,10 @@ pub(super) struct Sent {
     /// (`SKB_GSO_UDP_L4`'s `gso_size`), else 0: a socket that does not take
     /// it whole gets each as a datagram of its own.
     pub(super) segment: u16,
+    /// It was sent with a segment size, which puts all its bytes, and each
+    /// segment's, in page fragments behind a small head
+    /// (`__ip_append_data`'s `paged`).
+    pub(super) paged: bool,
 }
 
 /// What a SYN, or the SYN-ACK that acknowledges it, goes with: its sequence
@@ -176,6 +180,7 @@ impl Sent {
             ttl: HOPS,
             tclass: 0,
             segment: 0,
+            paged: false,
         }
     }
 

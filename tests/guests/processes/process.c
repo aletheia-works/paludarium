@@ -55060,8 +55060,15 @@ int main(int argc, char **argv) {
         result("ignored-errno", errno);
         sigpending(&pending);
         result("ignored-pending", sigismember(&pending, SIGCHLD));
-        errno = 0;
-        result("ignored-gone", kill(pid, 0) == -1 && errno == ESRCH);
+        /* Linux can wake the wait with ECHILD a moment before the child's
+           PID goes, so allow it a few tries to be gone. */
+        int ignored_gone = 0;
+        for (int tries = 0; !ignored_gone && tries < 1000; tries++) {
+            errno = 0;
+            ignored_gone = kill(pid, 0) == -1 && errno == ESRCH;
+            if (!ignored_gone) sched_yield();
+        }
+        result("ignored-gone", ignored_gone);
         result("zombie-kept", reaped(zombie));
         /* SA_NOCLDWAIT with a handler: reaped as well, but SIGCHLD comes. */
         struct sigaction action = { .sa_handler = interrupted, .sa_flags = SA_NOCLDWAIT };

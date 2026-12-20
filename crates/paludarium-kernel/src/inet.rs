@@ -3726,7 +3726,10 @@ fn stream_waker(
             }
             Event::Failed => signals.error(),
             Event::Received => signals.waking(Reason::In),
+            // `tcp_fin`'s `sk_state_change` wakes every waiter, whatever
+            // the interest, as a hang-up needs none.
             Event::Ended => {
+                signals.wakes.woke(true, true);
                 signals.waking(
                     if stream.as_ref().is_some_and(|s| s.readiness().write_closed) {
                         Reason::HangUp

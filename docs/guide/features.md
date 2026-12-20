@@ -9077,7 +9077,10 @@ kernel.
   set to another offset from the monotonic clock than the one the timer
   last saw (its creation's, or its last cancel's): it reads as ready, and
   a read fails with `ECANCELED` once, as does a `timerfd_settime` that
-  arms it again before that read. The guest itself cannot set the clock.
+  arms it again before that read. A one-shot timer that has expired keeps
+  its expiry, as Linux's does, so `timerfd_gettime` shows time left again
+  once the realtime clock is set back before it. The guest itself cannot
+  set the clock.
   A Linux host tells of each set as it happens, through a timerfd of its
   own armed the same way; elsewhere the two clocks are compared as the
   timers are looked at (see [Limitations](./limitations)). The alarm clocks run as

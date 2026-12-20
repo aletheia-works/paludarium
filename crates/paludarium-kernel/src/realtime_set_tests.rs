@@ -231,3 +231,23 @@ fn an_epoll_lists_a_realtime_timerfd_a_set_expired_at_the_set() {
     let second = f.mem.read_u64(GuestAddr(DATA + 384 + 12 + 4)).unwrap();
     assert_eq!((first, second), (2, 1));
 }
+
+/// A one-shot timer that has expired keeps its expiry, which
+/// `timerfd_gettime` counts from (Linux's `timerfd_get_remaining`, never
+/// below 0): once the realtime clock is set back before it, an absolute
+/// realtime one shows that time left again.
+#[test]
+fn an_expired_realtime_timerfd_shows_time_left_again_after_a_set_back() {
+    let mut f = fixture();
+    let fd = timerfd(&mut f, 0);
+    let at = realtime(&f) + HOUR / 12;
+    assert_eq!(arm(&mut f, fd, ABSTIME, at, 0), 0);
+    set_realtime(&f, HOUR as i64);
+    assert_eq!(read(&mut f, fd), Ok(1));
+    assert_eq!(remaining(&mut f, fd), 0);
+    set_realtime(&f, -(HOUR as i64));
+    assert_eq!(remaining(&mut f, fd), HOUR / 12);
+    // A timer disarmed by a zero value shows none.
+    assert_eq!(arm(&mut f, fd, 0, 0, 0), 0);
+    assert_eq!(remaining(&mut f, fd), 0);
+}

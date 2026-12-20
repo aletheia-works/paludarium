@@ -137,6 +137,7 @@ fn settime(c: &mut Context<'_>, a: [u64; 6]) -> Result<u64, Errno> {
         state.clock = clock;
         state.ticks = 0;
         state.expired = None;
+        state.fired = None;
         state.deadline = (value != 0).then(|| {
             if absolute {
                 crate::namespaces::host_time(offsets, timer.clockid, value)
@@ -179,6 +180,11 @@ struct State {
     clock: ClockId,
     /// The next expiry on [`Self::clock`]; `None` when disarmed.
     deadline: Option<u64>,
+    /// The expiry a one-shot timer has had, which it keeps as Linux's
+    /// hrtimer keeps its expiry: `timerfd_gettime` counts the time left
+    /// from it, which a set of the realtime clock back before it makes more
+    /// than none again (`timerfd_get_remaining`).
+    fired: Option<u64>,
     interval: u64,
     /// Expirations not yet read.
     ticks: u64,
@@ -220,6 +226,7 @@ impl Default for State {
         Self {
             clock: ClockId::Monotonic,
             deadline: None,
+            fired: None,
             interval: 0,
             ticks: 0,
             input_epoch: 0,
@@ -242,6 +249,7 @@ impl State {
         let expirations = match (now - deadline).checked_div(self.interval) {
             None => {
                 self.deadline = None;
+                self.fired = Some(deadline);
                 1
             }
             Some(missed) => {
@@ -263,9 +271,14 @@ impl State {
         self.input_epoch = self.input_epoch.wrapping_add(1);
         Some(deadline)
     }
-    /// `struct itimerspec`: the interval and the time to the next expiry.
+    /// `struct itimerspec`: the interval and the time to the next expiry,
+    /// or to the one a one-shot timer has had.
     fn setting(&self, now: u64) -> [u64; 4] {
-        let remaining = self.deadline.map_or(0, |d| d.saturating_sub(now).max(1));
+        let remaining = match (self.deadline, self.fired) {
+            (Some(deadline), _) => deadline.saturating_sub(now).max(1),
+            (None, Some(fired)) => fired.saturating_sub(now),
+            (None, None) => 0,
+        };
         [
             self.interval / 1_000_000_000,
             self.interval % 1_000_000_000,
@@ -298,11 +311,13 @@ impl TimerFile {
         };
         let now = self.host.clock(state.clock).unwrap_or(0);
         // An expired timer stays at its expiry until something moves it on.
+        let fired = state.fired.map_or(0, |d| d.saturating_sub(now));
         let (ticks, remaining) = match state.expired {
-            Some(ticks) => (ticks, 0),
+            Some(ticks) if state.interval != 0 => (ticks, 0),
+            Some(ticks) => (ticks, fired),
             None => (
                 state.ticks,
-                state.deadline.map_or(0, |d| d.saturating_sub(now)),
+                state.deadline.map_or(fired, |d| d.saturating_sub(now)),
             ),
         };
         format!(

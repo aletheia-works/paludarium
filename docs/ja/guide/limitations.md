@@ -1495,9 +1495,8 @@ paludarium は、まだ若いプロジェクトです。次のことは、今は
   - System V IPC の `IPCMNI` は、起動オプション `ipcmni_extend` がないときと同じく、
     いつも 32768 です。
   - POSIX メッセージキューのファイルシステムは、ほかの場所にはマウントできません。
-    `/dev/mqueue` はいつも最初の IPC 名前空間のもので、`/proc/self/mountinfo` には
-    並びません。そこでは `open`、`stat`、`access`、`getdents`、`unlink`、`rmdir`、`statfs`、
-    `mkdir`、`mknod`、`symlink`、`link`、`rename`、`chmod`、`chown`、`utimensat`、`truncate` が
+    `/dev/mqueue` はいつも最初の IPC 名前空間のものです。そこでは `open`、`stat`、
+    `access`、`getdents`、`unlink`、`rmdir`、`statfs`、`mkdir`、`mknod`、`symlink`、`link`、`rename`、`chmod`、`chown`、`utimensat`、`truncate` が
     Linux と同じに動きます。ただし、パスが `/dev/mqueue` そのものを指すときだけです。ほかの
     場所のシンボリックリンクを通ってそこに着くパスは、ホストで引きます。最初の名前空間の
     ルートの時刻は、そこでキューを作るか消すまではホストの起動時刻です。Linux では、起動の
@@ -1602,10 +1601,10 @@ paludarium は、まだ若いプロジェクトです。次のことは、今は
   ます）。生成されるファイルのバインドマウントが見せるファイルは、`statx` と
   `/proc/self/fdinfo` で、バインドマウントのものではなく `/dev` や `/proc` のマウント ID
   を持ちます。Linux が `/proc` と `/dev` の下に持つマウントのうち、表にあるのは `/proc`
-  と `/dev` 自身と `/dev/shm` の tmpfs だけで、`/dev/pts`、`/dev/mqueue`、
-  `/proc/sys/fs/binfmt_misc` はありません。そのため `/proc` や `/dev`（またはその中の
-  ディレクトリ）のバインドマウントも、そこのディレクトリに生成されるものと `/dev/shm` の
-  中身を見せます。Linux では空のマウントポイントです。`MS_REC` でもマウントは付いて
+  と `/dev` 自身、`/dev/pts` の devpts、`/dev/shm` の tmpfs、`/dev/mqueue` の mqueue で、
+  `/proc/sys/fs/binfmt_misc` はありません。`/proc` や `/dev`（またはその中の
+  ディレクトリ）のバインドマウントは、そこのディレクトリに生成されるものと `/dev/pts`、
+  `/dev/shm`、`/dev/mqueue` の中身を見せます。Linux では空のマウントポイントです。`MS_REC` でもマウントは付いて
   きません。`open_tree` の写しも、`AT_RECURSIVE` があっても同じです。権限の低い所有者の名前空間では、`MS_REC` のない `/dev` のバインドマウントは
   Linux がロックされた `/dev/shm` のために断るのと同じく `EINVAL` ですが、`/proc` や
   `/dev/pts` のものは作ります。Linux は下のロックされたマウントのために断ります（`EINVAL`）。

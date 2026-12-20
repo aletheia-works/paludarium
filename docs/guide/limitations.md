@@ -1891,11 +1891,10 @@ still follow 7.0 and are moving to master
   - System V IPC's `IPCMNI` is always 32768, as without the
     `ipcmni_extend` boot option.
   - The POSIX message queues' filesystem cannot be mounted anywhere else:
-    `/dev/mqueue` always shows the first IPC namespace's, and
-    `/proc/self/mountinfo` does not list it. Through it, `open`, `stat`,
-    `access`, `getdents`, `unlink`, `rmdir`, `statfs`, `mkdir`, `mknod`,
-    `symlink`, `link`, `rename`, `chmod`, `chown`, `utimensat` and
-    `truncate` work as on Linux, but only on a path that names
+    `/dev/mqueue` always shows the first IPC namespace's. Through it,
+    `open`, `stat`, `access`, `getdents`, `unlink`, `rmdir`, `statfs`,
+    `mkdir`, `mknod`, `symlink`, `link`, `rename`, `chmod`, `chown`,
+    `utimensat` and `truncate` work as on Linux, but only on a path that names
     `/dev/mqueue` itself: one that reaches it through a symbolic link
     elsewhere is looked up on the host. The first namespace's root has the
     host's boot time until a queue is made or unlinked there, where Linux's is
@@ -2024,11 +2023,12 @@ still follow 7.0 and are moving to master
   for in the namespace the caller is in now). A file a bind mount of a
   generated file shows has, in `statx` and `/proc/self/fdinfo`, the mount ID
   of `/dev` or `/proc`, not the bind mount's. Of the mounts Linux has under
-  `/proc` and `/dev`, the table has only `/proc` and `/dev` themselves and
-  the tmpfs on `/dev/shm`, not `/dev/pts`, `/dev/mqueue` or
-  `/proc/sys/fs/binfmt_misc`: a bind mount of `/proc` or `/dev` (or a
+  `/proc` and `/dev`, the table has `/proc` and `/dev` themselves, devpts
+  on `/dev/pts`, the tmpfs on `/dev/shm` and mqueue on `/dev/mqueue`, not
+  `/proc/sys/fs/binfmt_misc`. A bind mount of `/proc` or `/dev` (or a
   directory in them) still shows what is generated in those directories, and
-  what is in `/dev/shm`, where Linux shows their empty mount points, and
+  what is in `/dev/pts`, `/dev/shm` and `/dev/mqueue`, where Linux shows
+  their empty mount points, and
   with `MS_REC` takes no mount along; `open_tree`'s copy of them is the
   same, with `AT_RECURSIVE`. In a namespace of a less privileged owner a
   bind mount of `/dev` without `MS_REC` is `EINVAL`, as Linux refuses it for

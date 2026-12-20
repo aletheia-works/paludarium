@@ -1661,13 +1661,6 @@ still follow 7.0 and are moving to master
   RLIMIT_MEMLOCK for the whole power of two allocated if it fits (7.0: for
   the region's). A mapping at an offset no region of a ring has is `EINVAL`
   (7.0: `ENOMEM`).
-  No io-wq worker runs: the CPU mask of
-  `IORING_REGISTER_IOWQ_AFF` is read and not kept, and every CPU counts as
-  one the thread's cpuset allows, where Linux refuses a CPU its cpuset
-  leaves out, or one that may be added but is not online (`EINVAL`). The
-  mask is read up to the size of one for the online CPUs, where Linux reads
-  up to the size of one for every CPU that may be added (`nr_cpu_ids`), so
-  a long mask that runs past its mapping may fault there and not here.
   A request that Linux hands to an io-wq worker because a try that may
   not wait would have waited (an open whose path is not in the dentry
   cache, a read of a regular file whose pages are not in memory) runs with
@@ -1734,6 +1727,12 @@ still follow 7.0 and are moving to master
   exactly one request fewer than its events, where Linux's per-CPU counts
   can stop one sooner; and the I/O priority of `IOCB_FLAG_IOPRIO` is checked
   but changes nothing.
+- **CPUs (in progress)**: the CPUs that may be brought up are the online
+  ones, none is offline, and there is no cpuset, so
+  `IORING_REGISTER_IOWQ_AFF` refuses no CPU in its mask, where Linux
+  refuses one that may be brought up but is offline or that the thread's
+  cpuset leaves out (`EINVAL`). Offline CPUs and cpusets are being
+  implemented.
 - **sysfs**: `/sys` has only the switches of the auxiliary clocks and the
   directories on the way to them; any other name is `ENOENT`, where Linux
   has the whole of sysfs. The other files, and `mount -t sysfs`, are being

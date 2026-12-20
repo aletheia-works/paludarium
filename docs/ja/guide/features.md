@@ -2713,8 +2713,9 @@ master の動作を確かめており、本物のカーネルとは比べてい�
   ものはリングとスレッドの上限になり（`RLIMIT_NPROC` まで）、スレッドの前の上限を書き戻します
   （`EFAULT` でも上限は変わります）。io-wq のないスレッドは 0 を書きます。そのあと、リングを
   使ったスレッドはどれもリングの上限を取り、あとで使うスレッドも io-wq を持つときに取ります。
-  `IORING_REGISTER_IOWQ_AFF` は CPU マスクを、マスクの大きさまで読み（ないときは `EINVAL`、
-  `EFAULT`）、`IORING_UNREGISTER_IOWQ_AFF` はそれを戻します（引数があれば `EINVAL`）。
+  `IORING_REGISTER_IOWQ_AFF` は CPU マスクを、立ち上げられるすべての CPU のマスクの大きさまで
+  読み（ないときは `EINVAL`、`EFAULT`）、使う io-wq のワーカーが動かないので保ちません。
+  `IORING_UNREGISTER_IOWQ_AFF` はそれを戻します（引数があれば `EINVAL`）。
   io-wq のないスレッドでは、どちらも `EINVAL` です。`IORING_REGISTER_CLOCK` は、リングの待ちに
   `CLOCK_MONOTONIC` か `CLOCK_BOOTTIME` を取り、相対の時刻も `IORING_ENTER_ABS_TIMER` の時刻も
   その時計のものになります。そのため、`CLOCK_BOOTTIME` の待ちは、ホストの休止で終わりを過ぎると

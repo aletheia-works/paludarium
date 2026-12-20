@@ -168,8 +168,9 @@ pub(super) fn register_max_workers(c: &Context<'_>, ring: &Ring, arg: u64) -> Re
 /// `IORING_REGISTER_IOWQ_AFF` (`io_register_iowq_aff`): a CPU mask of
 /// `len` bytes at `arg`, no more than a CPU mask's size (`EFAULT`), for the
 /// thread's io-wq (`EINVAL` without one). It must name only CPUs the
-/// thread's cpuset allows, which here is every CPU, and bits past the last
-/// CPU are not looked at; with no worker to run, nothing keeps it.
+/// thread's cpuset allows, which here is every CPU, as the CPUs that may be
+/// brought up are the online ones and there is no cpuset; bits past the
+/// last CPU are not looked at. With no worker to run, nothing keeps it.
 pub(super) fn register_affinity(c: &Context<'_>, arg: u64, len: u32) -> Result<u64, Errno> {
     let size = crate::syscalls::active_cpus(c).div_ceil(64) * 8;
     let mut mask = vec![0u8; (len as usize).min(size)];

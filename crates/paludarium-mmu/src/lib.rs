@@ -3423,6 +3423,33 @@ impl Tlb {
         self.used[slot / 64] |= 1 << (slot % 64);
     }
 
+    /// Moves the [`JitSlot`]s filled at `old` on to `new`, when the entries
+    /// they were filled from stay valid at `new`.
+    fn restamp_jit(&self, old: u64, new: u64) {
+        for (word, &used) in self.used.iter().enumerate() {
+            let mut used = used;
+            while used != 0 {
+                let slot = word * 64 + used.trailing_zeros() as usize;
+                let _ = self.jit[slot].epoch.compare_exchange(
+                    old,
+                    new,
+                    Ordering::Relaxed,
+                    Ordering::Relaxed,
+                );
+                used &= used - 1;
+            }
+        }
+    }
+
+    /// Drops the entry of `page`, if it holds one.
+    fn forget(&mut self, page: u64) {
+        let slot = Self::slot(page);
+        if self.entries[slot].as_ref().is_some_and(|e| e.page == page) {
+            self.jit[slot].clear();
+            self.entries[slot] = None;
+        }
+    }
+
     fn flush(&mut self) {
         for (word, used) in self.used.iter_mut().enumerate() {
             while *used != 0 {
@@ -3541,9 +3568,10 @@ const CODE_GENERATIONS_PER_SPACE: u64 = 1 << 40;
 /// The counters of a space that [`AddressSpace::code_generation_cached`]
 /// and the loads through a [`ThreadTlb`] read without the locks.
 struct CodeCounters {
-    /// Bumped whenever executable memory that was fetched from or the
-    /// mappings change, and by every store to the shared mappings and page
-    /// caches the space may run code from (which it [`SharedPages::watch`]es);
+    /// Bumped whenever executable memory that was fetched from changes, or a
+    /// mapping that may run code or is to ([`AddressSpaceData::code_changed`]),
+    /// and by every store to the shared mappings and page caches the space
+    /// may run code from (which it [`SharedPages::watch`]es);
     /// lets the CPU cache decoded instructions safely (see
     /// [`AddressSpaceData::code_generation`]).
     generation: AtomicU64,
@@ -3579,7 +3607,7 @@ impl CodeCounters {
     /// emptied at once, so that the frames it holds go now; the other
     /// threads' go at their next access.
     fn bump_epoch(&self) {
-        self.move_epoch(false);
+        self.move_epoch(false, None);
     }
 
     /// [`Self::bump_epoch`] when no page entry or mapping changes, only what
@@ -3588,16 +3616,46 @@ impl CodeCounters {
     /// moves to the new epoch with them, as its own later stores see what
     /// it did before. Only the other threads' TLBs are emptied.
     fn bump_epoch_keeping_own(&self) {
-        self.move_epoch(true);
+        self.move_epoch(true, None);
     }
 
-    fn move_epoch(&self, keep_own: bool) {
+    /// [`Self::bump_epoch`] before only the entries of the pages from
+    /// `first` to `last` change, as a copy-on-write's do: this thread's own
+    /// TLB forgets those pages and keeps the others, which stay as valid, as
+    /// Linux's `do_wp_page` flushes the one page's entry. The other threads'
+    /// TLBs are emptied.
+    fn bump_epoch_changing(&self, first: u64, last: u64) {
+        self.move_epoch(false, Some((first, last)));
+    }
+
+    fn move_epoch(&self, keep_own: bool, changing: Option<(u64, u64)>) {
         let new = NEXT_EPOCH.fetch_add(1, Ordering::Relaxed);
         let old = self.epoch.swap(new, Ordering::SeqCst);
         THREAD_TLB.with(|cell| {
             if let Ok(mut thread) = cell.try_borrow_mut() {
-                if keep_own && thread.epoch == old {
+                // Entries at `old` were filled after the last change. Every
+                // fill (`remember`) and every change of an entry or a mapping
+                // runs under the space's `Mutex` ([`AddressSpace::locked`]),
+                // held from a change's move of the epoch until the change is
+                // done, and a change moves the epoch first. So no fill comes
+                // between another thread's move and its change, and no change
+                // came between their fill and this move.
+                if (keep_own || changing.is_some()) && thread.epoch == old {
                     thread.epoch = new;
+                    if let Some((first, last)) = changing {
+                        // Stops at `last` without stepping past it, which the
+                        // last page of the address space would overflow.
+                        let mut page = first;
+                        loop {
+                            thread.tlb.forget(page);
+                            if page >= last {
+                                break;
+                            }
+                            page += PAGE_SIZE;
+                        }
+                        // The slots of the entries it keeps stay as valid.
+                        thread.tlb.restamp_jit(old, new);
+                    }
                 } else {
                     thread.tlb.flush();
                 }
@@ -3904,7 +3962,7 @@ impl AddressSpaceData {
 
     /// A counter that changes whenever executable memory that an instruction
     /// was fetched from is written ([`FrameCell::fetched`]) or the mappings
-    /// change (map, unmap, protect), including a store by any space
+    /// that may run code change (map, unmap, protect), including a store by any space
     /// or the kernel to a shared mapping or page cache that this space maps
     /// executable. Decoded instructions cached under one value stay valid
     /// while the value is unchanged. Values of different spaces differ too,
@@ -4131,7 +4189,7 @@ impl AddressSpaceData {
             return Err(Errno::EINVAL);
         }
         self.clear_populated(addr.0, end);
-        self.bump_code_generation();
+        self.code_changed(addr.0, end);
         // Linux's `mmap_region` does not lock a VMA `vma_supports_mlock`
         // refuses, as the rings of AIO and `io_uring` are.
         if pages.source().is_some_and(|source| source.fixed()) {
@@ -5170,7 +5228,7 @@ impl AddressSpaceData {
                 copy.clear_populated(m.start.0, m.end());
                 copy.clear_guards(m.start.0, m.end());
                 copy.poisons.clear(m.start.0, m.end());
-                copy.bump_code_generation();
+                copy.code_changed(m.start.0, m.end());
                 if let Some(child) = copy.mappings.get_mut(&m.start.0) {
                     child.anon_vma = None;
                 }
@@ -5189,6 +5247,31 @@ impl AddressSpaceData {
 
     fn bump_code_generation(&mut self) {
         self.code.generation.fetch_add(1, Ordering::Release);
+    }
+
+    /// Moves the code generation on for a change of what `[start, end)`
+    /// shows, if code may run from a page of it ([`Self::executable`]).
+    /// Nothing decoded came from any other page: one is fetched from only
+    /// while it may run, and losing that moves the generation on. Programs
+    /// map, unmap and protect data all the time, and after each move every
+    /// thread decodes its code again.
+    ///
+    /// Five places change a range from which nothing can have been decoded
+    /// yet, so no guest shows a difference without them. They move the
+    /// generation all the same, as the rule is then one for every change:
+    /// - a forked child's areas advised `MADV_WIPEONFORK` and the entries
+    ///   [`Self::drop_refaultable_pages`] drops: a child has a generation of
+    ///   its own, and its thread starts with nothing decoded;
+    /// - [`Self::grow_down`] and `mremap` growing in place: nothing was
+    ///   mapped in what they add, and a mapping unmapped there moved the
+    ///   generation when it went;
+    /// - [`Self::share_pages`]: it fills a mapping that [`Self::map`] just
+    ///   made, which moved the generation. Only another thread that ran the
+    ///   new mapping between the two calls would have decoded its zeros.
+    fn code_changed(&mut self, start: u64, end: u64) {
+        if self.executable(start, end) {
+            self.bump_code_generation();
+        }
     }
 
     /// Gives each Linux VMA of a forked child that has an `anon_vma` one of
@@ -5237,6 +5320,9 @@ impl AddressSpaceData {
         if regions.is_empty() {
             return;
         }
+        let code = regions
+            .iter()
+            .any(|&(first, last, _)| self.executable(first, last));
         for (first, last, shared) in regions {
             self.for_populated(first, last, |entry| {
                 let refaults = entry
@@ -5247,7 +5333,9 @@ impl AddressSpaceData {
                 }
             });
         }
-        self.bump_code_generation();
+        if code {
+            self.bump_code_generation();
+        }
     }
 
     /// The mappings in address order.
@@ -5280,6 +5368,15 @@ impl AddressSpaceData {
     /// the [`ThreadTlb`]s, as the entries they copy may change.
     fn write_directory(&self) -> RwLockWriteGuard<'_, Directory> {
         self.code.bump_epoch();
+        self.directory
+            .write()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// [`Self::write_directory`] to change only the entries of the pages
+    /// from `first` to `last` ([`CodeCounters::bump_epoch_changing`]).
+    fn write_directory_changing(&self, first: u64, last: u64) -> RwLockWriteGuard<'_, Directory> {
+        self.code.bump_epoch_changing(first, last);
         self.directory
             .write()
             .unwrap_or_else(PoisonError::into_inner)
@@ -5795,6 +5892,7 @@ impl AddressSpaceData {
     /// private mapping and the frames `fork` shares. `true` when a page took
     /// its first write, or the copy of a frame it shared.
     fn prepare_write(&self, addr: GuestAddr, len: usize, access: Access) -> Result<bool, Fault> {
+        let copies_only;
         {
             let directory = self.read_directory();
             self.check(&directory, addr, len, access, false)?;
@@ -5814,8 +5912,28 @@ impl AddressSpaceData {
                 }
                 return Ok(false);
             }
+            // A page that only waits for its copy: the copy changes its own
+            // entry and nothing else, so this thread's TLB keeps the others.
+            let copy_only = |page: u64| {
+                lookup(&directory, page).is_some_and(|p| {
+                    p.cow
+                        && p.marks.lets_write()
+                        && p.soft_dirty
+                        && !p.lazy
+                        && p.frame.get().is_some()
+                        && !self.may_be_truncated(page, p)
+                })
+            };
+            copies_only =
+                len > 0 && chunks(addr, len).all(|(page, _, _)| ready(page) || copy_only(page));
         }
-        let mut directory = self.write_directory();
+        let mut directory = if copies_only {
+            let first = addr.0 & !(PAGE_SIZE - 1);
+            let last = (addr.0 + len as u64 - 1) & !(PAGE_SIZE - 1);
+            self.write_directory_changing(first, last)
+        } else {
+            self.write_directory()
+        };
         self.check(&directory, addr, len, access, true)?;
         for (page, offset, _) in chunks(addr, len) {
             let Some(prot) = self.mapping_at(page).map(|m| m.prot) else {
@@ -5951,6 +6069,34 @@ impl AddressSpaceData {
         for (_, m) in self.mappings.range_mut(addr.0..end) {
             m.no_exec = true;
         }
+    }
+    /// Whether [`Self::mark_written`] would give a mapping in `[addr,
+    /// addr+len)` an `anon_vma`: a borrow that changes nothing need not
+    /// empty the TLBs ([`AddressSpaceGuard`]'s `deref_mut`).
+    fn needs_anon_vma(&self, addr: GuestAddr, len: u64) -> bool {
+        let end = addr.0.saturating_add(len);
+        let mut at = addr.0;
+        while at < end {
+            let Some(m) = self.mapping_at(at) else {
+                at = self
+                    .mappings
+                    .range(at..end)
+                    .next()
+                    .map_or(end, |(&start, _)| start);
+                continue;
+            };
+            if self.shared_at(m.start.0).is_none()
+                && let Some((first, last)) = self.region_at(m.start.0)
+                && self
+                    .mappings
+                    .range(first..last)
+                    .any(|(_, m)| m.anon_vma.is_none())
+            {
+                return true;
+            }
+            at = m.end();
+        }
+        false
     }
     /// Marks the private mappings `[addr, addr+len)` touches written, each
     /// with the whole Linux VMA it is part of, which takes an `anon_vma` if
@@ -6591,7 +6737,10 @@ impl AddressSpaceData {
         if self.overlaps(start, end) {
             return Err(Errno::EEXIST);
         }
-        self.bump_code_generation();
+        // Nothing was mapped here, so this alone tells.
+        if prot.contains(Prot::EXEC) {
+            self.bump_code_generation();
+        }
         self.mappings.insert(
             start,
             Mapping {
@@ -6922,12 +7071,15 @@ impl AddressSpaceData {
             .range(addr.0..end)
             .map(|(&start, _)| start)
             .collect();
+        let code = self.executable(addr.0, end);
         for start in doomed {
             self.mappings.remove(&start);
         }
         self.for_populated(addr.0, end, |entry| *entry = None);
         self.take_rwp_frees(addr.0, end);
-        self.bump_code_generation();
+        if code {
+            self.bump_code_generation();
+        }
     }
 
     /// Whether two mappings would be one Linux VMA when adjacent: the same
@@ -7079,7 +7231,7 @@ impl AddressSpaceData {
                 entry.young.store(false, Ordering::Relaxed);
             }
         });
-        self.code.generation.fetch_add(1, Ordering::Release);
+        self.code_changed(start, end);
     }
     /// `MADV_FREE` of `[start, end)`, a private anonymous range (Linux's
     /// `madvise_free_pte_range`): each page with contents is made old,
@@ -7094,7 +7246,7 @@ impl AddressSpaceData {
             entry.young.store(false, Ordering::Relaxed);
             entry.lazy = true;
         });
-        self.code.generation.fetch_add(1, Ordering::Release);
+        self.code_changed(start, end);
     }
     /// Runs `f` on each page entry of `[start, end)`, with whether its frame
     /// has contents.
@@ -7394,7 +7546,10 @@ impl AddressSpaceData {
         for (start, end) in poisons {
             self.poisons.add(start - old + to, end - old + to);
         }
-        self.bump_code_generation();
+        // For both ranges: `remove` told of what the new one held before.
+        if mapping.prot.contains(Prot::EXEC) {
+            self.bump_code_generation();
+        }
     }
 
     /// `mremap`, with Linux's checks in Linux's order: resizes the mapping
@@ -7605,7 +7760,7 @@ impl AddressSpaceData {
             {
                 entry.end = new_end;
             }
-            self.bump_code_generation();
+            self.code_changed(old_end, new_end);
             return Ok(addr);
         }
         if !how.may_move {
@@ -8993,7 +9148,7 @@ impl AddressSpaceData {
             changed = true;
             moved += PAGE_SIZE;
         }
-        if changed {
+        if changed && (self.executable(src, src + len) || self.executable(dst, dst + len)) {
             self.bump_code_generation();
         }
         (moved, error)
@@ -9095,7 +9250,9 @@ impl AddressSpaceData {
         {
             return false;
         }
-        self.bump_code_generation();
+        if next.prot.contains(Prot::EXEC) {
+            self.bump_code_generation();
+        }
         self.mappings.remove(&next.start.0);
         self.mappings.insert(
             addr,
@@ -9316,7 +9473,7 @@ impl AddressSpaceData {
             }
         }
         self.add_guards(from, to);
-        self.bump_code_generation();
+        self.code_changed(from, to);
         marked.is_none()
     }
 
@@ -9678,7 +9835,7 @@ impl AddressSpaceData {
             return Err(Errno::EIO);
         }
         drop(directory);
-        self.bump_code_generation();
+        self.code_changed(page, page + PAGE_SIZE);
         self.clear_populated(page, page + PAGE_SIZE);
         self.poisons.add(page, page + PAGE_SIZE);
         Ok(())
@@ -9827,7 +9984,10 @@ impl AddressSpaceData {
         self.split_unmergeable_shared(end, prot);
         self.split_at(addr.0);
         self.split_at(end);
-        self.bump_code_generation();
+        // For code that may no longer run, and for memory that now may.
+        if prot.contains(Prot::EXEC) || self.executable(addr.0, end) {
+            self.bump_code_generation();
+        }
         let protected: Vec<Mapping> = self
             .mappings
             .range(addr.0..end)
@@ -10145,7 +10305,8 @@ impl AddressSpaceData {
         for (start, end) in poisoned {
             self.poisons.clear(start, end);
         }
-        if !private.is_empty() || !shared.is_empty() {
+        let discarded = || private.iter().chain(&shared);
+        if discarded().any(|&(start, end)| self.executable(start, end)) {
             self.bump_code_generation();
         }
         for (start, end) in shared {
@@ -11721,7 +11882,8 @@ impl AddressSpace {
         addr: GuestAddr,
         buf: &[u8],
     ) -> Result<(), Fault> {
-        if data.write_with(addr, buf, Access::Write)? {
+        if data.write_with(addr, buf, Access::Write)? && data.needs_anon_vma(addr, buf.len() as u64)
+        {
             data.mark_written(addr, buf.len() as u64);
         }
         Ok(())
@@ -11957,7 +12119,7 @@ impl AddressSpace {
             let result = {
                 let mut data = self.locked();
                 data.read_for_write(addr, buf).map(|first| {
-                    if first {
+                    if first && data.needs_anon_vma(addr, buf.len() as u64) {
                         data.mark_written(addr, buf.len() as u64);
                     }
                 })

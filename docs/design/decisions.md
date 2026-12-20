@@ -51,6 +51,14 @@ Linux's TLB shootdown, no other thread writes through the old page after
 but a store that spans words first waits its turn behind the others to the
 same page (below), so it can last as long as that queue.
 
+A write that copies a page `fork` shares changes only that page's entry. It
+moves the epoch on for the other threads as any change does, but the writing
+thread's own TLB forgets only the copied page and keeps the others, as Linux
+flushes only that page's entry after a copy-on-write fault. A shell's
+subshells, which fork without `exec`, copy page after page, and each copy
+used to empty the TLB, so that the pages already in it were looked up again
+under the lock.
+
 The pages of a private file mapping go in the TLB too: the file's page-cache
 pages, which the mapping shows until it writes them, and the copies it has
 made. Their file can shrink without the address space's lock, by `ftruncate`

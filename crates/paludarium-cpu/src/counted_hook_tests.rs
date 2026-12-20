@@ -207,8 +207,9 @@ fn decode_hint_slot_collision_cannot_transfer_rejection() {
         .unwrap();
     let instruction = paludarium_decoder::decode(&[0x90], GuestAddr(collision)).unwrap();
     cache.put(collision, 1, instruction);
-    assert!(cache.get_with_hint(4096, 1).is_none());
     assert_eq!(hinted(&cache, collision, 1), Some((instruction, false)));
+    // The first block moved to the slot beside with its own.
+    assert_eq!(hinted(&cache, 4096, 1).map(|(_, hint)| hint), Some(true));
 }
 
 #[test]

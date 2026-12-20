@@ -70,8 +70,8 @@ const MAX_ENTRIES: usize = 1 << 17;
 #[cfg(target_family = "wasm")]
 const MAX_ENTRIES: usize = INITIAL_ENTRIES;
 
-/// It doubles when more than one lookup in this many found another block
-/// of the current code generation in its slot. A block left from before a
+/// It doubles when more than one lookup in this many took the place of
+/// a block of the current code generation. A block left from before a
 /// code change does not count, whatever its address: the lookup would miss
 /// in a larger cache too.
 const GROWTH_RATIO: u64 = 64;
@@ -95,15 +95,17 @@ const MAX_BLOCK: usize = 32;
 ///
 /// A block is used only while the address space's
 /// [`AddressSpace::code_generation`] is unchanged, so writes to executable
-/// memory that was fetched from and mapping changes (self-modifying code,
-/// `mprotect`, `munmap`) are always seen. A cache serves one address space:
+/// memory that was fetched from and mapping changes where code may run
+/// (self-modifying code, `mprotect`, `munmap`) are always seen. A cache serves one address space:
 /// make a new one for another (as after `execve`).
 ///
 /// It starts small, as most threads and processes run little code, and
 /// doubles up to [`MAX_ENTRIES`] while the blocks a thread runs often keep
 /// taking each other's slots, or fill the room for instructions.
 pub struct DecodeCache {
-    /// The blocks; a block's slot depends on its address only.
+    /// The blocks. A block is in the slot of its address ([`Self::slot`]),
+    /// or, when another block came there later, in the slot beside it, whose
+    /// number differs in the last bit ([`Self::block_beside`]).
     slots: Vec<Slot>,
     /// The number of slots less one; their number is a power of two.
     mask: u64,
@@ -125,8 +127,8 @@ struct Growth {
     lookups: u64,
     /// `lookups` when the current window started.
     window_start: u64,
-    /// Lookups in the current window that found another block in their
-    /// slot.
+    /// Lookups in the current window that found two other blocks in their
+    /// slot and the one beside it, and took the place of one.
     collisions: u64,
     /// Set when a window decided to grow; done at the next lookup, when no
     /// instruction is borrowed.
@@ -144,7 +146,7 @@ impl Growth {
         entries as u64 / 4
     }
 
-    /// Counts a lookup that found another block in its slot of a cache of
+    /// Counts a lookup that took the place of a block of a cache of
     /// `entries` slots.
     #[cold]
     fn collided(&mut self, entries: usize) {
@@ -290,7 +292,8 @@ struct Slot {
     /// block is compiled on its second entry, once its first has made it as
     /// long as it grows, rather than after [`compile::Compiler::threshold`]
     /// entries: it was hot once, and it is decoded again mostly because a
-    /// mapping changed elsewhere (`mmap`, `brk`, `mprotect`, `munmap`).
+    /// mapping of other code changed (a library mapped, another function
+    /// made by a JIT).
     hot: bool,
 }
 
@@ -336,6 +339,7 @@ impl DecodeCache {
         usize::try_from((rip ^ (rip >> 12)) & mask).unwrap_or(0)
     }
 
+    /// Where a lookup of `rip` looks first, and leaves its block.
     fn slot(&self, rip: u64) -> usize {
         Self::slot_in(self.mask, rip)
     }
@@ -359,7 +363,15 @@ impl DecodeCache {
         let mask = self.mask * 2 + 1;
         let mut slots = vec![Slot::default(); self.slots.len() * 2];
         for slot in self.slots.drain(..).filter(|s| s.len > 0) {
-            slots[Self::slot_in(mask, slot.rip)] = slot;
+            // The blocks of a pair of slots go to pairs that get no others,
+            // so one of the two is free.
+            let first = Self::slot_in(mask, slot.rip);
+            let at = if slots[first].len == 0 {
+                first
+            } else {
+                first ^ 1
+            };
+            slots[at] = slot;
         }
         self.slots = slots;
         self.mask = mask;
@@ -464,12 +476,16 @@ impl DecodeCache {
         let len = (self.code.len() - start).min(MAX_BLOCK);
         self.code.truncate(start + len);
         let slot = self.slot(rip);
-        let entries = self.slots.len();
-        let s = &mut self.slots[slot];
-        if s.holds_other(rip, generation) {
-            self.growth.collided(entries);
+        if self.slots[slot].holds_other(rip, generation) {
+            // That block moves to the slot beside, and takes the place of
+            // the one there.
+            if self.slots[slot ^ 1].holds_other(rip, generation) {
+                self.growth.collided(self.slots.len());
+            }
+            self.slots[slot ^ 1] = self.slots[slot];
         }
         let hot = !self.compiled_at.is_empty() && self.compiled_at.contains(&rip);
+        let s = &mut self.slots[slot];
         *s = Slot {
             rip,
             generation,
@@ -485,6 +501,7 @@ impl DecodeCache {
     /// Where in [`Self::code`] the block at `rip` under `generation` is,
     /// decoded by `decode` unless the cache holds it. `decode` appends the
     /// block's instructions to the vector it is given, the first at `rip`.
+    /// The block is then in the slot of `rip`.
     #[inline]
     fn block(
         &mut self,
@@ -497,7 +514,25 @@ impl DecodeCache {
         if s.holds(rip, generation) {
             return Ok(s.range());
         }
+        if let Some(range) = self.block_beside(rip, generation) {
+            return Ok(range);
+        }
         self.insert(rip, generation, decode)
+    }
+
+    /// The block at `rip` under `generation` from the slot beside its own,
+    /// if it is there; the two blocks change places. So a lookup of the block
+    /// used last reads one slot only, and a block is lost only when three of
+    /// them share two slots.
+    #[inline(never)]
+    fn block_beside(&mut self, rip: u64, generation: u64) -> Option<std::ops::Range<usize>> {
+        let slot = self.slot(rip);
+        let found = self.slots[slot ^ 1];
+        if !found.holds(rip, generation) {
+            return None;
+        }
+        self.slots.swap(slot, slot ^ 1);
+        Some(found.range())
     }
 
     /// Adds to the block at `rip` under `generation`, whose instructions end
@@ -549,12 +584,14 @@ impl DecodeCache {
     /// whether the accelerator has turned it down.
     #[cfg(test)]
     fn get_with_hint(&self, rip: u64, generation: u64) -> Option<(Decoded, Instruction, bool)> {
-        let s = &self.slots[self.slot(rip)];
+        let slot = self.slot(rip);
+        let s = [slot, slot ^ 1]
+            .map(|slot| self.slots[slot])
+            .into_iter()
+            .find(|s| s.holds(rip, generation))?;
         let start = s.start as usize;
-        s.holds(rip, generation).then(|| {
-            let decoded = self.code.decoded[start];
-            (decoded, self.code.instructions[start], decoded.rejected)
-        })
+        let decoded = self.code.decoded[start];
+        Some((decoded, self.code.instructions[start], decoded.rejected))
     }
 
     /// Marks the first instruction of the block at `rip` under
@@ -569,9 +606,23 @@ impl DecodeCache {
 
     #[cfg(feature = "cost-profile")]
     fn observe_slot(&self, rip: u64, generation: u64) {
-        use jit_cost::{Counter, add};
-        let s = &self.slots[self.slot(rip)];
-        let counter = if s.len == 0 {
+        jit_cost::add(self.slot_counter(rip, generation), 1);
+    }
+
+    /// What a lookup of the block at `rip` under `generation` finds, as the
+    /// cost profile counts it: the slot beside its own counts as its own when
+    /// it holds a block at `rip`.
+    #[cfg(feature = "cost-profile")]
+    fn slot_counter(&self, rip: u64, generation: u64) -> jit_cost::Counter {
+        use jit_cost::Counter;
+        let slot = self.slot(rip);
+        let beside = &self.slots[slot ^ 1];
+        let s = if beside.len > 0 && beside.rip == rip && !self.slots[slot].holds(rip, generation) {
+            beside
+        } else {
+            &self.slots[slot]
+        };
+        if s.len == 0 {
             Counter::DecodeSlotEmpty
         } else if s.rip != rip {
             Counter::DecodeSlotRipCollision
@@ -581,8 +632,7 @@ impl DecodeCache {
             Counter::DecodeHintHit
         } else {
             Counter::DecodedHit
-        };
-        add(counter, 1);
+        }
     }
 }
 

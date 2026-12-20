@@ -361,3 +361,203 @@ fn a_first_fetch_keeps_the_pages_its_thread_holds() {
     space.write(GuestAddr(CODE + 1), &[0xc3]).unwrap();
     assert_ne!(cached(&space), before);
 }
+
+/// Where the tests below change the mappings: two pages, away from
+/// everything else.
+const AREA: u64 = 0x4000_0000;
+
+type Change = (&'static str, fn(&AddressSpace));
+
+/// Moves the area's first page to `to`, and gives it `new` bytes.
+fn moves(space: &AddressSpace, old: u64, new: u64, to: Option<u64>, keep_old: bool) {
+    space
+        .remap_shared(
+            GuestAddr(AREA),
+            old,
+            new,
+            Remap {
+                may_move: to.is_some() || keep_old,
+                fixed: to.is_some(),
+                keep_old,
+                new_addr: GuestAddr(to.unwrap_or(0)),
+                low: false,
+                overcommit: Overcommit::Always,
+            },
+        )
+        .unwrap();
+}
+fn maps(space: &AddressSpace, at: u64, prot: Prot) {
+    space
+        .map_backed(
+            Placement::Replacing(GuestAddr(at)),
+            PAGE_SIZE,
+            prot,
+            MappingKind::Anonymous,
+            Backing::None,
+        )
+        .unwrap();
+}
+
+/// The changes of the area's mappings and pages that leave none of it
+/// executable unless it was.
+const CHANGES: &[Change] = &[
+    ("map in its place", |s| maps(s, AREA, Prot::READ_WRITE)),
+    ("unmap", |s| {
+        s.unmap_shared(GuestAddr(AREA), PAGE_SIZE).unwrap();
+    }),
+    ("unmap its end", |s| {
+        s.unmap_shared(GuestAddr(AREA + PAGE_SIZE), PAGE_SIZE)
+            .unwrap();
+    }),
+    ("protect", |s| {
+        s.protect_shared(GuestAddr(AREA), PAGE_SIZE, Prot::READ)
+            .unwrap();
+    }),
+    ("no access", |s| {
+        s.protect_shared(GuestAddr(AREA), 2 * PAGE_SIZE, Prot::NONE)
+            .unwrap();
+    }),
+    ("shrink", |s| {
+        moves(s, 2 * PAGE_SIZE, PAGE_SIZE, None, false)
+    }),
+    ("move", |s| {
+        moves(
+            s,
+            2 * PAGE_SIZE,
+            2 * PAGE_SIZE,
+            Some(AREA + 0x10_0000),
+            false,
+        );
+    }),
+    ("move, left mapped", |s| {
+        moves(s, 2 * PAGE_SIZE, 2 * PAGE_SIZE, None, true);
+    }),
+    ("guard", |s| {
+        s.guard(GuestAddr(AREA), AREA + PAGE_SIZE, true).unwrap();
+    }),
+    ("discard", |s| {
+        s.discard_shared(GuestAddr(AREA), PAGE_SIZE).unwrap();
+    }),
+    ("cold", |s| s.advise_cold(GuestAddr(AREA), AREA + PAGE_SIZE)),
+    ("free", |s| s.advise_free(GuestAddr(AREA), AREA + PAGE_SIZE)),
+    ("poison", |s| s.hw_poison(GuestAddr(AREA)).unwrap()),
+];
+
+/// A space that ran code at [`CODE`] and has two written pages of `prot` in
+/// the area, once each of them may have been fetched from.
+fn with_area(prot: Prot) -> AddressSpace {
+    let space = space();
+    space.write(GuestAddr(CODE), &[0x90]).unwrap();
+    fetch(&space, CODE);
+    space
+        .map_backed(
+            Placement::Replacing(GuestAddr(AREA)),
+            2 * PAGE_SIZE,
+            Prot::READ_WRITE,
+            MappingKind::Anonymous,
+            Backing::None,
+        )
+        .unwrap();
+    for page in [AREA, AREA + PAGE_SIZE] {
+        space.write(GuestAddr(page), &[0x90]).unwrap();
+    }
+    space.mark_written(GuestAddr(AREA), 2 * PAGE_SIZE);
+    space
+        .protect_shared(GuestAddr(AREA), 2 * PAGE_SIZE, prot)
+        .unwrap();
+    if prot.contains(Prot::EXEC) {
+        fetch(&space, AREA);
+        fetch(&space, AREA + PAGE_SIZE);
+    }
+    space
+}
+
+#[test]
+fn a_change_where_code_may_run_makes_it_stale() {
+    for prot in [Prot::READ_EXEC, Prot::READ_WRITE.union(Prot::EXEC)] {
+        for (name, change) in CHANGES {
+            let space = with_area(prot);
+            let before = cached(&space);
+            change(&space);
+            assert_ne!(cached(&space), before, "{name} of {prot:?}");
+        }
+    }
+}
+
+#[test]
+fn a_change_that_makes_memory_executable_makes_code_stale() {
+    let changes: &[Change] = &[
+        ("map in its place", |s| maps(s, AREA, Prot::READ_EXEC)),
+        ("map where nothing was", |s| {
+            maps(s, AREA + 0x10_0000, Prot::READ_EXEC);
+        }),
+        ("protect", |s| {
+            s.protect_shared(GuestAddr(AREA), PAGE_SIZE, Prot::READ_EXEC)
+                .unwrap();
+        }),
+    ];
+    for (name, change) in changes {
+        let space = with_area(Prot::READ_WRITE);
+        let before = cached(&space);
+        change(&space);
+        assert_ne!(cached(&space), before, "{name}");
+    }
+}
+
+/// One change over a page of data and one that may run is a change to code,
+/// whichever comes first.
+#[test]
+fn a_change_of_data_and_code_together_makes_code_stale() {
+    for code in [AREA, AREA + PAGE_SIZE] {
+        let changes: &[Change] = &[
+            ("unmap", |s| {
+                s.unmap_shared(GuestAddr(AREA), 2 * PAGE_SIZE).unwrap();
+            }),
+            ("protect", |s| {
+                s.protect_shared(GuestAddr(AREA), 2 * PAGE_SIZE, Prot::READ)
+                    .unwrap();
+            }),
+            ("guard", |s| {
+                s.guard(GuestAddr(AREA), AREA + 2 * PAGE_SIZE, true)
+                    .unwrap();
+            }),
+            ("discard", |s| {
+                s.discard_shared(GuestAddr(AREA), 2 * PAGE_SIZE).unwrap();
+            }),
+        ];
+        for (name, change) in changes {
+            let space = with_area(Prot::READ_WRITE);
+            space
+                .protect_shared(GuestAddr(code), PAGE_SIZE, Prot::READ_EXEC)
+                .unwrap();
+            fetch(&space, code);
+            let before = cached(&space);
+            change(&space);
+            assert_ne!(cached(&space), before, "{name}, code at {code:#x}");
+        }
+    }
+}
+
+#[test]
+fn a_change_to_data_keeps_decoded_code() {
+    for (name, change) in CHANGES {
+        let space = with_area(Prot::READ_WRITE);
+        let before = cached(&space);
+        change(&space);
+        assert_eq!(cached(&space), before, "{name}");
+    }
+    let changes: &[Change] = &[
+        ("map where nothing was", |s| {
+            maps(s, AREA + 0x10_0000, Prot::READ_WRITE);
+        }),
+        ("grow", |s| {
+            moves(s, 2 * PAGE_SIZE, 3 * PAGE_SIZE, None, false)
+        }),
+    ];
+    for (name, change) in changes {
+        let space = with_area(Prot::READ_WRITE);
+        let before = cached(&space);
+        change(&space);
+        assert_eq!(cached(&space), before, "{name}");
+    }
+}

@@ -63,7 +63,10 @@ branch does not end a block. The interpreter looks up a block only when the
 next instruction is not the next one of the current block: after a branch, a
 system call or a fault, at the end of the block, or when the code generation
 has moved on. Falling through from one instruction to the next needs no
-lookup. With the WebAssembly JIT the loop walks the blocks in the same way,
+lookup. Two blocks whose addresses share a slot of the cache both stay: the one
+used last is in that slot and the other in the slot beside it, where a lookup
+looks second, and they change places when that one is found. With the
+WebAssembly JIT the loop walks the blocks in the same way,
 and offers each instruction to the JIT before running it, unless the JIT has
 turned that instruction down while its block has been cached.
 
@@ -77,7 +80,10 @@ been fetched from, and when pages change under it otherwise: a stack grows down,
 `MADV_GUARD_INSTALL` puts guards on pages, `UFFDIO_MOVE` moves pages, a private
 copy of a page that a truncation left past the end of its file shows the file
 again, or `fork` leaves out of the child the areas advised `MADV_DONTFORK` or
-`MADV_WIPEONFORK` and the pages that a fault fills again. Each page remembers
+`MADV_WIPEONFORK` and the pages that a fault fills again. A change of mappings
+or pages moves it on only where code may run, before the change or after it:
+nothing decoded came from any other page, so programs that map, unmap and
+protect data keep what they have decoded. Each page remembers
 whether an instruction was fetched from it. The mark is never cleared, and the
 copy that copy-on-write or `fork` makes of a page keeps it. A store to an
 executable page that nothing was fetched from leaves the generation, so it makes
@@ -177,9 +183,9 @@ for them, compiles it and maps the code into memory that is never writable
 and executable at once. Until the code is ready, and when compiling fails,
 the interpreter runs the block as before.
 
-A block is decoded again when the code generation moves, which every `mmap`,
-`brk`, `mprotect` and `munmap` that changes a mapping does, and when its slot
-is emptied or taken by another block. Such a block at an address that was
+A block is decoded again when the code generation moves, as `mmap`, `mprotect`
+and `munmap` of memory that may run code do, and when its slot is emptied or
+taken by another block. Such a block at an address that was
 compiled before is handed to the compiler on its second entry, once its first
 has grown it, rather than after the threshold again. The compiler keeps the
 code of the forms it compiled, so the same forms get the same code back
@@ -216,9 +222,11 @@ block, when the interpreter reads the generation again. A taken branch,
 the interpreter goes on from the next one.
 
 When the code generation moves on, the interpreter decodes every block again,
-mostly to the same forms. The JIT keeps the code it compiled by its forms (up
-to 65536 blocks) and gives the same code to a block whose forms are the same,
-so a program that maps memory often is not compiled again and again. The
+mostly to the same forms. A change to data mappings alone does not move it on;
+a change to memory that can run does. The JIT keeps the code it compiled by
+its forms (up to 65536 blocks) and gives the same code to a block whose forms
+are the same, so a program that often maps or unmaps memory that can run is
+not compiled again and again. The
 code is shared by every thread and process of the session.
 `PALUDARIUM_JIT_STATS` set in the environment prints, on standard error, how
 many blocks and instructions it has compiled and in how long.

@@ -99,6 +99,8 @@ fn memory_invalid_range_no_panic() {
 #[test]
 fn memory_partial_protect_invalidates_code_prefix() {
     let mut m = memory(3);
+    m.protect(GuestAddr(0x10000), 12288, Prot::READ_EXEC)
+        .unwrap();
     m.unmap(GuestAddr(0x11000), 4096).unwrap();
     let generation = m.code_generation();
     assert_eq!(

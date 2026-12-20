@@ -75,6 +75,8 @@ struct State {
     received: VecDeque<u8>,
     received_end: bool,
     sending: VecDeque<u8>,
+    /// How many bytes were ever queued to send.
+    queued_in_all: u64,
     /// The most bytes `received` and `sending` hold.
     receive_limit: usize,
     send_limit: usize,
@@ -119,6 +121,7 @@ impl Stream {
                 received: VecDeque::new(),
                 received_end: false,
                 sending: VecDeque::new(),
+                queued_in_all: 0,
                 receive_limit: BUFFER,
                 send_limit: BUFFER,
                 told: BUFFER,
@@ -248,6 +251,12 @@ impl Stream {
     /// Queues bytes to send: `EAGAIN` while connecting or full, `EPIPE`
     /// once this side is shut down, the error of a failed connection.
     pub fn write(&self, buf: &[u8]) -> Result<usize, Errno> {
+        self.write_ended(buf).map(|(n, _)| n)
+    }
+    /// [`Self::write`], which also gives where the bytes it queued end in
+    /// all this stream has queued to send, as one write sees it however
+    /// others go at once.
+    pub fn write_ended(&self, buf: &[u8]) -> Result<(usize, u64), Errno> {
         let mut s = self.lock();
         if let Phase::Failed(e) = s.phase {
             return Err(e);
@@ -261,9 +270,11 @@ impl Stream {
         }
         let n = buf.len().min(room);
         s.sending.extend(&buf[..n]);
+        s.queued_in_all += n as u64;
+        let end = s.queued_in_all;
         drop(s);
         self.kick();
-        Ok(n)
+        Ok((n, end))
     }
     /// Ends this side's sending once what is queued has gone.
     pub fn shutdown_write(&self) {
@@ -608,6 +619,25 @@ mod tests {
         assert_eq!(stream.write(b"x"), Ok(1));
         let _ = stream.take(BUFFER / 8);
         assert!(stream.readiness().writable);
+    }
+
+    #[test]
+    fn a_write_ends_where_all_queued_so_far_ends() {
+        let stream = Stream::new("127.0.0.1:80".parse().unwrap());
+        assert_eq!(stream.write_ended(b"x"), Err(Errno::EAGAIN));
+        stream.connected(None);
+        assert_eq!(stream.write_ended(b"hello"), Ok((5, 5)));
+        assert_eq!(stream.take(3), b"hel");
+        assert_eq!(stream.write(b"abc"), Ok(3));
+        assert_eq!(stream.write_ended(b"de"), Ok((2, 10)));
+        // A write past the room queues and counts what fits; a full
+        // buffer takes none.
+        let big = vec![7; BUFFER];
+        assert_eq!(
+            stream.write_ended(&big),
+            Ok((BUFFER - 7, BUFFER as u64 + 3))
+        );
+        assert_eq!(stream.write_ended(b"x"), Err(Errno::EAGAIN));
     }
 
     #[test]

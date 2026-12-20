@@ -85,6 +85,27 @@ fn a_page_that_fork_shares_is_not_written_through_its_slot() {
 }
 
 #[test]
+fn a_copy_on_write_keeps_the_slots_of_the_other_pages() {
+    let m = space(Prot::READ_WRITE);
+    let other = AT + PAGE_SIZE;
+    m.jit_write_value(GuestAddr(AT), 8, 5).unwrap();
+    m.jit_write_value(GuestAddr(other), 8, 6).unwrap();
+    let child = m.fork().unwrap();
+    assert_eq!(m.jit_read_value(GuestAddr(other), 8), Ok(6));
+    assert_eq!(m.jit_slot(other), (true, other, NO_PAGE));
+    // The copy of the first page leaves the slot of the other one as it was,
+    // for reads only, and the copy's own is for both.
+    m.jit_write_value(GuestAddr(AT), 8, 7).unwrap();
+    assert_eq!(m.jit_slot(other), (true, other, NO_PAGE));
+    assert_eq!(m.jit_slot(AT), (true, AT, AT));
+    // A write to the other page copies it too.
+    m.jit_write_value(GuestAddr(other), 8, 8).unwrap();
+    assert_eq!(m.jit_slot(other), (true, other, other));
+    assert_eq!(child.read_u64(GuestAddr(AT)), Ok(5));
+    assert_eq!(child.read_u64(GuestAddr(other)), Ok(6));
+}
+
+#[test]
 fn clear_refs_takes_writes_back_to_the_locks_until_the_page_is_soft_dirty() {
     let m = space(Prot::READ_WRITE);
     m.jit_write_value(GuestAddr(AT), 8, 5).unwrap();

@@ -62,6 +62,10 @@ pub(crate) struct Sched {
     pub deadline: u64,
     pub period: u64,
     pub dl_flags: u64,
+    /// When, in nanoseconds of the monotonic clock, `sched_setattr` last
+    /// made the thread a deadline task or changed its deadline parameters:
+    /// where its periods start ([`Self::absolute_deadline`]).
+    pub dl_start: u64,
     /// The normal policy's slice `sched_setattr` asked for (`custom_slice`).
     pub slice: Option<u64>,
     /// `uclamp_req`: the minimum and the maximum.
@@ -89,6 +93,7 @@ impl Default for Sched {
             deadline: 0,
             period: 0,
             dl_flags: 0,
+            dl_start: 0,
             slice: None,
             clamps: [
                 Clamp {
@@ -141,6 +146,24 @@ fn valid_policy(policy: u32) -> bool {
 impl Sched {
     pub(crate) fn deadline_policy(&self) -> bool {
         self.policy == SCHED_DEADLINE
+    }
+    /// A deadline task's absolute deadline at `now`, which orders it among
+    /// the waiters for a priority-inheritance lock; 0 for another task.
+    /// The emulator uses up no runtime, so the deadline is that of the
+    /// period `now` falls in, counted from [`Self::dl_start`], as for a task
+    /// that uses its runtime in every period: Linux moves it on by one
+    /// period at each replenishment, and to `now` plus the relative deadline
+    /// at a wakeup past it, which the emulator does not follow yet.
+    pub(crate) fn absolute_deadline(&self, now: u64) -> u64 {
+        if !self.deadline_policy() || self.period == 0 {
+            return 0;
+        }
+        let first = self.dl_start.saturating_add(self.deadline);
+        if now < first {
+            return first;
+        }
+        let periods = (now - first) / self.period + 1;
+        first.saturating_add(periods.saturating_mul(self.period))
     }
     /// Linux's `rt_or_dl_task_policy`.
     pub(crate) fn real_time_or_deadline(&self) -> bool {
@@ -511,6 +534,26 @@ pub(crate) fn best_ioprio(a: u16, b: u16) -> u16 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A deadline task's deadline is that of the period the time falls in,
+    /// counted from when it became one; another task has none.
+    #[test]
+    fn a_deadline_tasks_deadline_is_that_of_the_period_now_falls_in() {
+        let mut sched = Sched {
+            policy: SCHED_DEADLINE,
+            runtime: 10,
+            deadline: 30,
+            period: 100,
+            dl_start: 1000,
+            ..Sched::default()
+        };
+        assert_eq!(sched.absolute_deadline(1000), 1030);
+        assert_eq!(sched.absolute_deadline(1029), 1030);
+        assert_eq!(sched.absolute_deadline(1030), 1130);
+        assert_eq!(sched.absolute_deadline(1345), 1430);
+        sched.policy = SCHED_FIFO;
+        assert_eq!(sched.absolute_deadline(1345), 0);
+    }
 
     #[test]
     fn a_task_made_takes_its_makers_slack_as_its_default() {

@@ -39,8 +39,8 @@ pub mod net;
 #[cfg(not(target_arch = "wasm32"))]
 mod stream;
 pub use fs::{
-    DirectoryEntry, FileHandle, FileStat, FirstWakes, FsStats, HostFs, WakeWatchers, Xattrs,
-    wake_stamp,
+    DirectoryEntry, FileHandle, FileStat, FirstWakes, FsStats, HostFs, WakeClock, WakeWatchers,
+    Xattrs, wake_stamp,
 };
 #[cfg(not(target_arch = "wasm32"))]
 pub use native_fs::NativeFs;

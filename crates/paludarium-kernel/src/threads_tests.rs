@@ -2425,6 +2425,7 @@ fn pi_caller(task: u32, rank: u32) -> crate::futex::PiCaller<'static> {
             1..=99 => 99 - rank.cast_signed(),
             _ => -1,
         },
+        deadline: 0,
         number_of: &|task| task,
         task_of: &|number| (10..20).contains(&number).then_some((number, number < 18)),
     }
@@ -2667,12 +2668,13 @@ fn a_requeue_pi_gives_a_free_lock_to_the_first_and_moves_the_others() {
         task,
         number: task,
         prio: 120,
+        deadline: 0,
         number_of: &|task| task,
         task_of: &|number| (10..6000).contains(&number).then_some((number, true)),
     };
     let wait = |task| {
         futexes
-            .register_requeue_pi(&mem, word(0), true, 5, word(1), (task, 120))
+            .register_requeue_pi(&mem, word(0), true, 5, word(1), (task, 120, 0))
             .unwrap()
     };
     let requeue =
@@ -2722,6 +2724,7 @@ fn a_requeue_pi_refuses_what_linux_refuses() {
         task,
         number: task,
         prio: 120,
+        deadline: 0,
         number_of: &|task| task,
         task_of: &|number| (10..6000).contains(&number).then_some((number, true)),
     };
@@ -2752,7 +2755,7 @@ fn a_requeue_pi_refuses_what_linux_refuses() {
     assert_eq!(requeue(1), einval);
     futexes.finish(&plain, 2);
     let other = futexes
-        .register_requeue_pi(&mem, word(0), true, 5, word(2), (20, 120))
+        .register_requeue_pi(&mem, word(0), true, 5, word(2), (20, 120, 0))
         .unwrap();
     assert_eq!(requeue(1), einval);
     // A wake or a requeue that meets it.
@@ -2774,7 +2777,7 @@ fn a_requeue_pi_refuses_what_linux_refuses() {
     // those moved before it left moved.
     let wait = |task| {
         futexes
-            .register_requeue_pi(&mem, word(0), true, 5, word(1), (task, 120))
+            .register_requeue_pi(&mem, word(0), true, 5, word(1), (task, 120, 0))
             .unwrap()
     };
     set(1, 20);
@@ -2866,6 +2869,7 @@ fn a_pi_lock_that_would_wait_for_itself_is_edeadlk() {
         task,
         number: task,
         prio: 120,
+        deadline: 0,
         number_of: &|task| task,
         task_of: &|number| (10..6000).contains(&number).then_some((number, true)),
     };
@@ -2952,12 +2956,12 @@ fn a_pi_owner_is_lent_its_first_waiters_priority_along_the_chain() {
     assert_eq!(futexes.lent(10), Some(94));
     let thirteen = pi_waiter(lock(0, 13, 94));
     // 11 becomes real-time 30 (69): first, and lends that.
-    futexes.retune(11, 69, false);
+    futexes.retune(11, 69, None, false);
     assert_eq!(futexes.lent(10), Some(69));
     // 12 goes to 69 and back to 94: it now waits behind 13.
-    futexes.retune(11, 120, false);
-    futexes.retune(12, 69, false);
-    futexes.retune(12, 94, false);
+    futexes.retune(11, 120, None, false);
+    futexes.retune(12, 69, None, false);
+    futexes.retune(12, 94, None, false);
     assert_eq!(futexes.lent(10), Some(94));
     let unlock = |index, task| futexes.unlock_pi(&mem, at(index), true, &pi_caller(task, 0));
     assert_eq!(unlock(0, 10), Ok(0));
@@ -2981,6 +2985,53 @@ fn a_pi_owner_is_lent_its_first_waiters_priority_along_the_chain() {
     }
     assert_eq!(futexes.lent(13), None);
     assert_eq!(futexes.lent(14), None);
+}
+
+/// Deadline waiters take the lock and lend in the order of their absolute
+/// deadlines, the earlier first, and of the same deadline the one there
+/// first, as Linux's `rt_waiter_node_less`; a new deadline moves a waiter
+/// behind those with the same one (`rt_mutex_adjust_pi`).
+#[test]
+fn deadline_waiters_go_in_the_order_of_their_deadlines() {
+    let futexes = crate::futex::Futexes::default();
+    let mem = memory();
+    let at = |index: u64| DATA + 8 * index;
+    for index in 0..2 {
+        mem.write(GuestAddr(at(index)), &10u32.to_le_bytes())
+            .unwrap();
+    }
+    let lock = |index, task, deadline| {
+        let caller = crate::futex::PiCaller {
+            deadline,
+            ..pi_caller(task, 100)
+        };
+        futexes.lock_pi(&mem, at(index), true, &caller, false)
+    };
+    // Word 0: 11 (deadline 300) came before 12 (200); 13 (200) after both.
+    let eleven = pi_waiter(lock(0, 11, 300));
+    let twelve = pi_waiter(lock(0, 12, 200));
+    let thirteen = pi_waiter(lock(0, 13, 200));
+    // Word 1, of the same owner: 14 with the earliest deadline lends.
+    let fourteen = pi_waiter(lock(1, 14, 100));
+    assert_eq!(futexes.lent(10), Some(-1));
+    // 12 gets a new deadline equal to 13's: it goes behind 13.
+    futexes.retune(12, -1, Some(250), false);
+    futexes.retune(12, -1, Some(200), false);
+    // The same parameters again (no new deadline) leave 13 where it is.
+    futexes.retune(13, -1, None, false);
+    let unlock = |index, task| futexes.unlock_pi(&mem, at(index), true, &pi_caller(task, 0));
+    assert_eq!(unlock(0, 10), Ok(0));
+    assert_eq!(thirteen.state.load(Ordering::SeqCst), 1);
+    for waiter in [&eleven, &twelve] {
+        assert_eq!(waiter.state.load(Ordering::SeqCst), 0);
+    }
+    // 13 owns word 0 now: 12 (200) is first, before 11 (300).
+    assert_eq!(unlock(0, 13), Ok(0));
+    assert_eq!(twelve.state.load(Ordering::SeqCst), 1);
+    assert_eq!(eleven.state.load(Ordering::SeqCst), 0);
+    for waiter in [&eleven, &fourteen] {
+        futexes.finish(waiter, 2);
+    }
 }
 
 /// Of the first waiters of an owner's locks that wait with the same
@@ -3025,7 +3076,7 @@ fn a_nice_change_takes_back_a_raise_that_is_not_real_time() {
     let lock = |task, prio| futexes.lock_pi(&mem, DATA, true, &pi_prio_caller(task, prio), false);
     let first = pi_waiter(lock(11, 110));
     assert_eq!(futexes.lent(10), Some(110));
-    futexes.retune(10, 125, true);
+    futexes.retune(10, 125, None, true);
     assert_eq!(futexes.lent(10), None);
     // Another waiter behind the first changes nothing; the first going does.
     let second = pi_waiter(lock(12, 115));
@@ -3034,11 +3085,11 @@ fn a_nice_change_takes_back_a_raise_that_is_not_real_time() {
     assert_eq!(futexes.lent(10), Some(115));
     // A real-time raise stays.
     let real_time = pi_waiter(lock(13, 90));
-    futexes.retune(10, 126, true);
+    futexes.retune(10, 126, None, true);
     assert_eq!(futexes.lent(10), Some(90));
     // A change that is not a nice change keeps what is lent.
     futexes.finish(&real_time, 2);
-    futexes.retune(10, 130, false);
+    futexes.retune(10, 130, None, false);
     assert_eq!(futexes.lent(10), Some(115));
     futexes.finish(&second, 2);
 }

@@ -73,6 +73,7 @@ pub(crate) struct RequeueTo {
     key: Key,
     task: u32,
     prio: i32,
+    deadline: u64,
 }
 impl Waiter {
     fn key(&self) -> Key {
@@ -113,6 +114,10 @@ struct PiWait {
     /// already there with the new one, as Linux's waiter tree does.
     placed: AtomicI32,
     arrival: AtomicU64,
+    /// The task's absolute deadline when it took its place
+    /// ([`PiCaller::deadline`]), which orders waiters that both wait as
+    /// deadline tasks ([`PiWait::place`]).
+    deadline: AtomicU64,
     /// The lock was handed to it as its owner ended
     /// ([`Futexes::release_pi`]), so the word has yet to be made its own
     /// ([`Futexes::claim_pi`]).
@@ -123,6 +128,19 @@ struct PiWait {
 /// queues' lock.
 struct PiLock {
     owner: AtomicU32,
+}
+impl PiWait {
+    /// Its place among a lock's waiters when it waits with `prio`
+    /// ([`waiter_prio`]): the lowest priority number first, and of deadline
+    /// waiters the earliest deadline, then the one there first.
+    fn place(&self, prio: i32) -> (i32, u64, u64) {
+        let deadline = if prio < MAX_DL_PRIO {
+            self.deadline.load(Ordering::SeqCst)
+        } else {
+            0
+        };
+        (prio, deadline, self.arrival.load(Ordering::SeqCst))
+    }
 }
 /// The task that locks or unlocks a priority-inheritance futex, as its
 /// futex words name tasks.
@@ -136,6 +154,10 @@ pub(crate) struct PiCaller<'a> {
     /// the real-time priority for a real-time one, and 120 plus the nice
     /// value for the others ([`crate::scheduling::normal_prio`]).
     pub prio: i32,
+    /// Its absolute deadline in nanoseconds of the monotonic clock, which
+    /// orders deadline waiters, the earlier first: 0 for a task that is not
+    /// a deadline task ([`crate::scheduling::Sched::absolute_deadline`]).
+    pub deadline: u64,
     /// The number the caller's PID namespace gives a task (0 for one
     /// outside it).
     pub number_of: &'a dyn Fn(u32) -> u32,
@@ -406,7 +428,7 @@ impl Futexes {
         private: bool,
         value: u32,
         to: u64,
-        (task, prio): (u32, i32),
+        (task, prio, deadline): (u32, i32, u64),
     ) -> Result<Arc<Waiter>, Errno> {
         let key = checked_key(mem, to, private, false, true)?;
         let word = Word {
@@ -416,7 +438,12 @@ impl Futexes {
             value,
             mask: u32::MAX,
         };
-        let requeue = RequeueTo { key, task, prio };
+        let requeue = RequeueTo {
+            key,
+            task,
+            prio,
+            deadline,
+        };
         let mut waiters = self.register_words(mem, &[word], prio, Some(requeue))?;
         Ok(waiters.remove(0))
     }
@@ -688,6 +715,8 @@ pub(crate) enum PiLocked {
 
 /// Counts the places waiters take among a lock's waiters ([`PiWait::arrival`]).
 static ARRIVALS: AtomicU64 = AtomicU64::new(0);
+/// Linux's `MAX_DL_PRIO`: a priority number below it is a deadline one (-1).
+const MAX_DL_PRIO: i32 = 0;
 /// Linux's `MAX_RT_PRIO` and `DEFAULT_PRIO`: a priority number below the
 /// first is a real-time or deadline one.
 const MAX_RT_PRIO: i32 = 100;
@@ -781,9 +810,7 @@ impl<'a> Priorities<'a> {
         let mut firsts: BTreeMap<*const PiLock, (i32, &PiWait)> = BTreeMap::new();
         for &wait in self.owned.get(&task).into_iter().flatten() {
             let prio = self.own(wait.task);
-            let place = |(prio, wait): (i32, &PiWait)| {
-                (waiter_prio(prio), wait.arrival.load(Ordering::SeqCst))
-            };
+            let place = |(prio, wait): (i32, &PiWait)| wait.place(waiter_prio(prio));
             firsts
                 .entry(Arc::as_ptr(&wait.lock))
                 .and_modify(|first| {
@@ -816,11 +843,8 @@ impl<'a> Priorities<'a> {
             .into_iter()
             .min_by_key(|&(prio, wait)| {
                 let since = self.first_since(task, wait).unwrap_or(u64::MAX);
-                (
-                    waiter_prio(prio),
-                    since,
-                    wait.arrival.load(Ordering::SeqCst),
-                )
+                let (prio, deadline, arrival) = wait.place(waiter_prio(prio));
+                (prio, deadline, since, arrival)
             })
             .map(|(prio, wait)| (wait.task, prio));
         self.found.borrow_mut().insert(task, Some(lent));
@@ -919,12 +943,10 @@ impl Futexes {
             let mut waits: Vec<Arc<Waiter>> =
                 places.iter().map(|&at| Arc::clone(&queue[at])).collect();
             waits.sort_by_key(|waiter| {
-                waiter.pi.get().map(|pi| {
-                    (
-                        pi.placed.load(Ordering::SeqCst),
-                        pi.arrival.load(Ordering::SeqCst),
-                    )
-                })
+                waiter
+                    .pi
+                    .get()
+                    .map(|pi| pi.place(pi.placed.load(Ordering::SeqCst)))
             });
             for (at, waiter) in places.into_iter().zip(waits) {
                 queue[at] = waiter;
@@ -941,11 +963,14 @@ impl Futexes {
         Priorities::of(&queues, &raises).effective(task)
     }
     /// Tells the waits that task `task` now has priority `prio`
-    /// ([`PiCaller::prio`]) and moves its wait, if it waits, and those it
-    /// lends to, as Linux's `rt_mutex_adjust_pi`. With `nice`, the change
-    /// is a nice change of a task not real-time (`set_user_nice`), which
-    /// takes back what it is lent unless that is a real-time priority.
-    pub fn retune(&self, task: u32, prio: i32, nice: bool) {
+    /// ([`PiCaller::prio`]) and, when it changed, deadline `deadline`
+    /// ([`PiCaller::deadline`]; `None` keeps the one it waits with), and
+    /// moves its wait, if it waits, and those it lends to, as Linux's
+    /// `rt_mutex_adjust_pi`: a new deadline alone moves it behind the
+    /// waiters with the same one. With `nice`, the change is a nice change
+    /// of a task not real-time (`set_user_nice`), which takes back what it
+    /// is lent unless that is a real-time priority.
+    pub fn retune(&self, task: u32, prio: i32, deadline: Option<u64>, nice: bool) {
         let mut queues = self.queues.lock().unwrap_or_else(PoisonError::into_inner);
         for waiter in queues.values().flatten() {
             if let Some(pi) = waiter.pi.get()
@@ -953,6 +978,12 @@ impl Futexes {
                 && waiter.state.load(Ordering::SeqCst) == 0
             {
                 pi.normal.store(prio, Ordering::SeqCst);
+                if let Some(deadline) = deadline
+                    && pi.deadline.swap(deadline, Ordering::SeqCst) != deadline
+                {
+                    pi.arrival
+                        .store(ARRIVALS.fetch_add(1, Ordering::Relaxed), Ordering::SeqCst);
+                }
             }
         }
         if nice {
@@ -1205,6 +1236,7 @@ impl Futexes {
                     normal: AtomicI32::new(caller.prio),
                     placed: AtomicI32::new(waiter_prio(prio)),
                     arrival: AtomicU64::new(ARRIVALS.fetch_add(1, Ordering::Relaxed)),
+                    deadline: AtomicU64::new(caller.deadline),
                     orphaned: std::sync::atomic::AtomicBool::new(false),
                 }),
                 requeue: None,
@@ -1280,6 +1312,7 @@ impl Futexes {
                 task: target.task,
                 number: (caller.number_of)(target.task),
                 prio: target.prio,
+                deadline: target.deadline,
                 number_of: caller.number_of,
                 task_of: caller.task_of,
             };
@@ -1315,7 +1348,7 @@ impl Futexes {
                 }
                 let task = match &waiter.requeue {
                     Some(target) if waiter.pi.get().is_none() && target.key == second => {
-                        (target.task, target.prio)
+                        (target.task, target.prio, target.deadline)
                     }
                     _ => {
                         error = Some(Errno::EINVAL);
@@ -1338,6 +1371,7 @@ impl Futexes {
                     normal: AtomicI32::new(task.1),
                     placed: AtomicI32::new(waiter_prio(prio)),
                     arrival: AtomicU64::new(ARRIVALS.fetch_add(1, Ordering::Relaxed)),
+                    deadline: AtomicU64::new(task.2),
                     orphaned: std::sync::atomic::AtomicBool::new(false),
                 });
                 *waiter.key.lock().unwrap_or_else(PoisonError::into_inner) = second;

@@ -10135,6 +10135,7 @@ impl AddressSpaceData {
                 self.split_at(start);
                 self.keep_apart(start);
                 self.kept_split = Some(start);
+                self.split_unmergeable_shared_where_changed(start);
             }
             return Err(Errno::ENOMEM);
         }

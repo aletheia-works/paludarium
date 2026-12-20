@@ -2278,9 +2278,9 @@ still follow 7.0 and are moving to master
   each thread runs on.
 - **epoll's ready list, in part**: an epoll lists the files it watches in
   the order they woke, as Linux's ready list does, only for eventfds, pipes,
-  `AF_UNIX` sockets, signal files, and the `hostname` and `domainname`
-  files of `/proc/sys/kernel`. Another file that woke since the epoll last
-  looked goes on the list as the epoll finds it,
+  `AF_UNIX` sockets, pseudo-terminals, signal files, and the `hostname` and
+  `domainname` files of `/proc/sys/kernel`. Another file that woke since the
+  epoll last looked goes on the list as the epoll finds it,
   after those, in descriptor order, where Linux lists it as it wakes; this
   is being implemented.
 - **inotify, in part**: when a superblock goes, its files' watches hear
@@ -2294,8 +2294,13 @@ still follow 7.0 and are moving to master
   Features), with these differences from Linux:
   - The raised priority shows only in `/proc/<pid>/stat`: the emulator
     does not schedule by priority, so the owner does not run sooner.
-  - Deadline tasks all rank the same among the waiters. Linux orders them by
-    their deadlines.
+  - Deadline tasks among the waiters go in the order of their absolute
+    deadlines, as in Linux, but the emulator uses up no runtime, so a
+    task's deadline is that of the period the wait starts in, counted from
+    the `sched_setattr` that made it a deadline task. Linux moves the
+    deadline on by one period when the runtime runs out, and to the time
+    plus the relative deadline at a wakeup past it. Following those is
+    work in progress.
 - **The vDSO's robust futex unlock functions**: they and the clearing of
   the pending operation of a thread stopped inside one are as in Linux
   master, which the differential tests compare on the latest kernel only:

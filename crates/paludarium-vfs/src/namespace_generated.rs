@@ -86,6 +86,10 @@ pub struct GeneratedAt {
     pub flags: u32,
     pub read_only: bool,
     pub kernel_own: bool,
+    /// Whether the mount's file system holds names the kernel does not
+    /// make ([`GeneratedSource::backing`]) away from where the kernel has
+    /// its own: a walk finds those in it as in any other file system.
+    pub backed: bool,
 }
 impl GeneratedSource {
     /// Its path from the machine's root, where the kernel finds it.
@@ -637,6 +641,7 @@ impl NamespacedFs {
                 flags: e.flags,
                 read_only: e.read_only().mount,
                 kernel_own: fs.0.shallow,
+                backed: fs.0.backing.is_some() && !fs.0.shallow,
             }),
             _ => None,
         }

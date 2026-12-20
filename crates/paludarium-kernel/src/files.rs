@@ -1821,6 +1821,11 @@ impl Files {
             crate::proc_mounts::enter(crate::proc_mounts::View::of(at.instance, at.kept.as_ref()));
         };
         let mut at = namespaced.generated_in(&root, p, follow)?;
+        // A name root added in `/dev`, on a mount whose file system holds
+        // them: the walk finds it there, as in any other file system.
+        if at.backed && dev_added(&at.file) {
+            return None;
+        }
         // A walk through a proc file system `mount` made shows its view.
         enter(&at);
         // What is mounted on an entry of the caller's own directory covers
@@ -1901,8 +1906,19 @@ impl Files {
         } else {
             &named[..slash]
         };
+        let backed = self
+            .namespaced()
+            .generated_in(&self.root(), parent, true)
+            .is_some_and(|at| at.backed);
         let (file, _) = self.through_generated(parent, true)?;
-        Some([&file[..], &named[slash..]].concat())
+        let file = [&file[..], &named[slash..]].concat();
+        // A name root added in `/dev`, on a mount whose file system holds
+        // them, is made, removed or renamed there.
+        if backed && dev_added(&file[..file.iter().rposition(|&b| b != b'/').map_or(0, |i| i + 1)])
+        {
+            return None;
+        }
+        Some(file)
     }
     /// The path `joined`, whose `..` would leave `root` as written, with
     /// everything up to its last `..` walked as Linux walks it: a `..`
@@ -3151,11 +3167,132 @@ pub(crate) fn generated_source(
             Some(view) => Some(view.kept_again()),
             None => (kind == "proc").then(|| crate::proc_mounts::Super::kept(&c.files.proc_super)),
         },
-        // A bind of `/dev` shows the kernel's own names only, not the ones
-        // root added (a limitation the guide lists).
+        // A bind of `/dev` holds none of the names root added there: a
+        // call on one goes on at its path in `/dev`, which the caller's walk
+        // reaches through the kernel's own `/dev`.
         backing: None,
     })
 }
+/// Whether `file`, a path from the machine's root, is a name in `/dev`
+/// the kernel does not make, nor one in a directory it makes there: one
+/// root added, or none yet.
+fn dev_added(file: &[u8]) -> bool {
+    let Some(name) = file.strip_prefix(b"/dev/") else {
+        return false;
+    };
+    let dir = match name.iter().rposition(|&b| b == b'/') {
+        Some(i) => &file[..5 + i],
+        None => b"/dev",
+    };
+    crate::devices::entry(file).is_none()
+        && (dir == b"/dev" || crate::devices::entry(dir).is_none())
+}
+/// The names of the kernel's own devtmpfs as a new mount of it holds them
+/// ([`Files::dev_names`]), the names root added, with the kernel's own
+/// names there as the stand-ins a walk goes through, which the kernel then
+/// finds by their paths.
+struct DevNames(paludarium_vfs::GeneratedBacking);
+impl DevNames {
+    /// The file system the names are in.
+    fn fs(&self) -> &dyn FileSystem {
+        &*self.0.0
+    }
+}
+impl HostFs for DevNames {
+    fn open(&self, path: &[u8], flags: u32, mode: u32) -> Result<Arc<dyn FileHandle>, Errno> {
+        self.fs().open(path, flags, mode)
+    }
+    fn metadata(&self, path: &[u8], follow: bool) -> Result<FileStat, Errno> {
+        if !dev_added(&[b"/dev", path].concat()) {
+            return Ok(FileStat {
+                mode: 0o040_555,
+                links: 2,
+                ..FileStat::default()
+            });
+        }
+        self.fs().metadata(path, follow)
+    }
+    fn mkdir(&self, path: &[u8], mode: u32) -> Result<(), Errno> {
+        self.fs().mkdir(path, mode)
+    }
+    fn unlink(&self, path: &[u8], directory: bool) -> Result<(), Errno> {
+        self.fs().unlink(path, directory)
+    }
+    fn link(&self, old: &[u8], new: &[u8]) -> Result<(), Errno> {
+        self.fs().link(old, new)
+    }
+    fn symlink(&self, target: &[u8], path: &[u8]) -> Result<(), Errno> {
+        self.fs().symlink(target, path)
+    }
+    fn readlink(&self, path: &[u8]) -> Result<Vec<u8>, Errno> {
+        self.fs().readlink(path)
+    }
+    fn follow_link(&self, path: &[u8]) -> Result<Vec<u8>, Errno> {
+        self.fs().follow_link(path)
+    }
+    fn rename(&self, old: &[u8], new: &[u8]) -> Result<(), Errno> {
+        self.fs().rename(old, new)
+    }
+    fn rename_with(&self, old: &[u8], new: &[u8], flags: u32) -> Result<(), Errno> {
+        self.fs().rename_with(old, new, flags)
+    }
+    fn read_dir(&self, path: &[u8]) -> Result<Vec<paludarium_host::DirectoryEntry>, Errno> {
+        self.fs().read_dir(path)
+    }
+    fn statfs(&self, path: &[u8]) -> Result<paludarium_host::FsStats, Errno> {
+        self.fs().statfs(path)
+    }
+    fn make_socket(&self, path: &[u8], mode: u32) -> Result<FileStat, Errno> {
+        self.fs().make_socket(path, mode)
+    }
+    fn make_fifo(&self, path: &[u8], mode: u32) -> Result<FileStat, Errno> {
+        self.fs().make_fifo(path, mode)
+    }
+    fn tmpfile(&self, dir: &[u8], flags: u32, mode: u32) -> Result<Arc<dyn FileHandle>, Errno> {
+        self.fs().tmpfile(dir, flags, mode)
+    }
+    fn link_file(&self, file: &dyn FileHandle, new: &[u8]) -> Result<(), Errno> {
+        self.fs().link_file(file, new)
+    }
+    fn with_xattrs(
+        &self,
+        path: &[u8],
+        follow: bool,
+        f: &mut dyn FnMut(&mut paludarium_host::Xattrs),
+    ) -> Result<(), Errno> {
+        self.fs().with_xattrs(path, follow, f)
+    }
+    fn with_attributes(
+        &self,
+        path: &[u8],
+        follow: bool,
+        f: &mut dyn FnMut(&mut u32),
+    ) -> Result<(), Errno> {
+        self.fs().with_attributes(path, follow, f)
+    }
+    fn set_mode(&self, path: &[u8], mode: u32) -> Result<(), Errno> {
+        self.fs().set_mode(path, mode)
+    }
+    fn set_owner(
+        &self,
+        path: &[u8],
+        follow: bool,
+        uid: Option<u32>,
+        gid: Option<u32>,
+    ) -> Result<(), Errno> {
+        self.fs().set_owner(path, follow, uid, gid)
+    }
+    fn set_times(
+        &self,
+        path: &[u8],
+        follow: bool,
+        atime: Option<i128>,
+        mtime: Option<i128>,
+    ) -> Result<(), Errno> {
+        self.fs().set_times(path, follow, atime, mtime)
+    }
+}
+impl FileSystem for DevNames {}
 /// The root of the kernel's own devtmpfs as a new mount of it shows it
 /// (`devtmpfs_get_tree`, which mounts the one superblock again), mounted
 /// with the flags `flags` ([`paludarium_vfs::mount_flags`]): as a bind of
@@ -3177,7 +3314,10 @@ pub(crate) fn devtmpfs_root(
         mount_namespace: None,
         instance: 0,
         kept: None,
-        backing: None,
+        // The one superblock, so the names root added are there too.
+        backing: Some(paludarium_vfs::GeneratedBacking(Arc::new(DevNames(
+            c.files.dev_names.clone(),
+        )))),
     })
 }
 /// The root of a new proc file system (`proc_fill_super`): the files of

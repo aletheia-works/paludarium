@@ -1916,9 +1916,8 @@ still follow 7.0 and are moving to master
     options, nor those of a new mount of type `devtmpfs` (with `mount` or
     `fsopen`), which is that superblock again, as on Linux, also as the root
     of a namespace that `fsmount` with `FSMOUNT_NAMESPACE` gives. In such a
-    namespace a name root makes in its root is `ENOENT`, which is being
-    implemented, and a descriptor of `/proc` opened before entering it is
-    used by its path, which leads into the devtmpfs (`ENOENT`), where Linux
+    namespace a descriptor of `/proc` opened before entering it is used by
+    its path, which leads into the devtmpfs (`ENOENT`), where Linux
     looks up from the `/proc` it was opened on.
   - A file handle (`name_to_handle_at`, an inotify watch's in
     `/proc/self/fdinfo`) has the generation 0 (1 for a memfd), where tmpfs

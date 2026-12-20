@@ -589,7 +589,8 @@ fn fsmount_gives_a_namespace_of_the_new_mount() {
 
 /// `FSMOUNT_NAMESPACE` of a devtmpfs: the root of the new namespace is the
 /// one superblock `/dev` has, a tmpfs, with its device and its nodes, and
-/// the mount's own flags.
+/// the mount's own flags; root makes, renames and removes names there as
+/// in `/dev`, and the names root made in `/dev` are there.
 #[test]
 fn fsmount_gives_a_namespace_of_devtmpfs() {
     const SETNS: u64 = 308;
@@ -601,6 +602,10 @@ fn fsmount_gives_a_namespace_of_devtmpfs() {
     let dev = e.put("/dev");
     assert_eq!(e.call(STAT, [dev, BUF, 0, 0, 0, 0]), 0);
     let device = e.bytes(BUF, 8);
+    let made = e.put("/dev/made-before");
+    let fd = e.call(OPEN, [made, O_WRONLY | 0o100, 0o644, 0, 0, 0]);
+    assert!(fd >= 0, "{fd}");
+    e.close(fd);
     let context = e.made("devtmpfs");
     let ns = e.fsmount(context, NAMESPACE, 0x2);
     assert!(ns >= 0, "{ns}");
@@ -616,6 +621,31 @@ fn fsmount_gives_a_namespace_of_devtmpfs() {
     assert_eq!(e.bytes(BUF, 8), device);
     let null = e.put("/null");
     assert_eq!(e.call(STAT, [null, BUF, 0, 0, 0, 0]), 0);
+    // Root makes names there as in `/dev`, the same superblock: a file and
+    // a directory with a file in it, and the kernel's names stay its own.
+    let file = e.put("/made-in-namespace");
+    let fd = e.call(OPEN, [file, O_WRONLY | 0o100, 0o644, 0, 0, 0]);
+    assert!(fd >= 0, "{fd}");
+    e.close(fd);
+    let dir = e.put("/dir-in-namespace");
+    assert_eq!(e.call(MKDIR, [dir, 0o755, 0, 0, 0, 0]), 0);
+    let below = e.put("/dir-in-namespace/below");
+    let fd = e.call(OPEN, [below, O_WRONLY | 0o100, 0o644, 0, 0, 0]);
+    assert!(fd >= 0, "{fd}");
+    e.close(fd);
+    assert_eq!(e.call(STAT, [null, BUF, 0, 0, 0, 0]), 0);
+    let mode = u32::from_le_bytes(e.bytes(BUF + 24, 4).try_into().unwrap());
+    assert_eq!(mode & 0o170_000, 0o020_000, "{mode:o}");
+    let before = e.put("/made-before");
+    assert_eq!(e.call(STAT, [before, BUF, 0, 0, 0, 0]), 0);
+    let renamed = e.put("/renamed-in-namespace");
+    assert_eq!(e.call(82, [file, renamed, 0, 0, 0, 0]), 0);
+    assert_eq!(e.call(87, [renamed, 0, 0, 0, 0, 0]), 0);
+    assert_eq!(e.call(87, [below, 0, 0, 0, 0, 0]), 0);
+    assert_eq!(e.call(84, [dir, 0, 0, 0, 0, 0]), 0);
+    assert_eq!(e.call(STAT, [renamed, BUF, 0, 0, 0, 0]), -2);
+    // The kernel's own names stay its own.
+    assert_eq!(e.call(87, [null, 0, 0, 0, 0, 0]), -1);
 }
 
 /// `umount2` with `MNT_DETACH` of the root of a namespace `FSMOUNT_NAMESPACE`

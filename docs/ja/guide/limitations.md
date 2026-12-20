@@ -1507,9 +1507,9 @@ paludarium は、まだ若いプロジェクトです。次のことは、今は
     マウントし直しで上限を変えられます。mountinfo は `/dev` の tmpfs のオプションを示さず、
     Linux と同じくそのスーパーブロックをもう一度マウントする、型 `devtmpfs` の新しいマウント
     （`mount` でも `fsopen` でも、`FSMOUNT_NAMESPACE` 付きの `fsmount` が返す名前空間のルートでも）
-    のものも示しません。その名前空間では、ルートに root が名前を作ると `ENOENT` で、これは
-    実装中です。また、入る前に開いた `/proc` のディスクリプタはパスで使われ、それは devtmpfs の
-    中を指すので `ENOENT` になります。Linux はそれを開いた `/proc` から探します。
+    のものも示しません。その名前空間では、入る前に開いた `/proc` のディスクリプタはパスで
+    使われ、それは devtmpfs の中を指すので `ENOENT` になります。Linux はそれを開いた `/proc`
+    から探します。
   - ファイルハンドル（`name_to_handle_at` と、`/proc/self/fdinfo` にある inotify の
     ウォッチのもの）の世代は 0（memfd では 1）です。tmpfs は inode ごとに乱数で選びます。ホストの
     ディレクトリのファイルは NFS のエクスポートがないファイルシステムのものとして扱います

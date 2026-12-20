@@ -344,6 +344,12 @@ static void dev_inside(const char *label) {
     int node = stat("/null", &null) == 0 && S_ISCHR(null.st_mode);
     printf("%s statfs=%d type=%#lx flags=%#lx same device=%d null=%d\n", label, statted, (unsigned long)fs.f_type,
            (unsigned long)(fs.f_flags & (ST_RDONLY | ST_NOSUID | ST_NODEV | ST_NOEXEC | ST_RELATIME)), same, node);
+    /* Root's names there are /dev's, the same superblock. */
+    int wrote = written("/fsmount-namespace-file");
+    int directory = failed(mkdir("/fsmount-namespace-dir", 0755));
+    int removed = wrote ? -1 : failed(unlink("/fsmount-namespace-file"));
+    int rmdir_error = directory ? -1 : failed(rmdir("/fsmount-namespace-dir"));
+    printf("%s write=%d mkdir=%d unlink=%d rmdir=%d\n", label, wrote, directory, removed, rmdir_error);
 }
 
 static void dev_rows(void) {

@@ -457,8 +457,7 @@ still follow 7.0 and are moving to master
   `se.avg.runnable_sum`, `se.avg.util_sum`, `se.avg.load_avg`,
   `se.avg.runnable_avg`, `se.avg.util_avg`, `se.avg.last_update_time` and
   `se.avg.util_est`; 0 as `nr_involuntary_switches` and the NUMA fault
-  counts; and for a deadline task its `dl.runtime` as the runtime it asked
-  for, not what is left of it, and its `dl.deadline` as 0.
+  counts.
   `status` has no `VmPTE`, as there are no page tables whose bytes to
   count. Its `VmPin` counts a registered io_uring buffer's pages on the
   address space that registers it, where Linux counts them on the space
@@ -2316,17 +2315,17 @@ still follow 7.0 and are moving to master
   eventfds within the emulator, where Linux's `eventfd-id` counts the whole
   system's. Changes the host makes to a mounted directory are not seen, and
   a descriptor's place does not follow them.
+- **Deadline tasks**: a `SCHED_DEADLINE` task's runtime and deadline
+  move as in Linux. The CPU time it uses comes off its runtime. Each time
+  the runtime runs out, the deadline moves on by a period. A wakeup too
+  late for the runtime left starts a new period. But a task that has used
+  up its runtime goes on running, where Linux throttles it until its next
+  period. Its runtime is given back at once, where Linux gives it back
+  when that period starts. Throttling it is work in progress.
 - **Priority-inheritance futexes**: the locks and unlocks work (see
   Features), with these differences from Linux:
   - The raised priority shows only in `/proc/<pid>/stat`: the emulator
     does not schedule by priority, so the owner does not run sooner.
-  - Deadline tasks among the waiters go in the order of their absolute
-    deadlines, as in Linux, but the emulator uses up no runtime, so a
-    task's deadline is that of the period the wait starts in, counted from
-    the `sched_setattr` that made it a deadline task. Linux moves the
-    deadline on by one period when the runtime runs out, and to the time
-    plus the relative deadline at a wakeup past it. Following those is
-    work in progress.
 - **The vDSO's robust futex unlock functions**: they and the clearing of
   the pending operation of a thread stopped inside one are as in Linux
   master, which the differential tests compare on the latest kernel only:

@@ -369,8 +369,7 @@ paludarium は、まだ若いプロジェクトです。次のことは、今は
   `se.exec_start`、`se.vruntime`、`se.avg.load_sum`、`se.avg.runnable_sum`、
   `se.avg.util_sum`、`se.avg.load_avg`、`se.avg.runnable_avg`、`se.avg.util_avg`、
   `se.avg.last_update_time`、`se.avg.util_est` を 0 とし、`nr_involuntary_switches` と
-  NUMA のフォールトの数も 0 とします。デッドラインタスクの `dl.runtime` は残りではなく
-  求めた実行時間、`dl.deadline` は 0 とします。
+  NUMA のフォールトの数も 0 とします。
   数えるページテーブルのバイト数がないので、`status` には `VmPTE` がありません。`VmPin` は、
   登録した io_uring のバッファーのページを、それを登録したアドレス空間に数えます。Linux は
   リングを作った空間に数えます。ほかのプロセスのスレッドが
@@ -1846,14 +1845,15 @@ paludarium は、まだ若いプロジェクトです。次のことは、今は
   切れたのを見つけたスレッドへ送り、待っているスレッドが先に見つけたときはリーダーへ送ります。
   Linux の `posixtimer_get_target` は、割り込んだときに動いているプロセスのスレッドへ送り、
   それはタイマーを設定した CPU と、各スレッドが動く CPU で決まります。
+- **デッドラインのタスク**：`SCHED_DEADLINE` のタスクの runtime と期限は、Linux と同じように
+  動きます。使った CPU 時間は runtime から引かれます。runtime を使い切るたびに、期限は
+  1 period 進みます。残りの runtime に間に合わない時刻に起きると、新しい period が始まります。
+  ただ、runtime を使い切ったタスクは、そのまま動き続けます。Linux は、次の period まで止めます
+  （throttle）。runtime はすぐに戻ります。Linux では、その period が始まった時に戻ります。
+  止めることは実装中です。
 - **優先度継承の futex**：ロックとアンロックは動きます（機能を参照）。Linux とは次の点が違います。
   - 上がった優先度が見えるのは `/proc/<pid>/stat` だけです。エミュレーターは優先度で
     スケジュールしないので、持ち主が早く動くことはありません。
-  - 待ち手の中のデッドラインのタスクは、Linux と同じく絶対期限の順に並びます。ただ、エミュレーターは
-    runtime を使わないので、タスクの期限は、デッドラインのタスクにした `sched_setattr` から数えて、
-    待ち始めた時を含む period の期限です。Linux は、runtime を使い切るたびに期限を 1 period 進め、
-    期限を過ぎてから起きた時には、その時刻に相対の期限を足した値にします。この 2 つに合わせることは
-    実装中です。
 - **vDSO の robust futex の unlock 関数**：この関数と、その中で止まったスレッドの保留中の
   操作を消すことは Linux master と同じで、差分テストは最新のカーネルでだけ比べます。
   テスト用マシンの 7.0 にはどちらもないので、C ライブラリーはそこでこの関数を見つけません。

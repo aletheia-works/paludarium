@@ -49,6 +49,20 @@ pub(crate) struct Clamp {
     pub user: bool,
 }
 
+/// Where a deadline task stands: the absolute deadline of its current
+/// period, in nanoseconds of the monotonic clock, the runtime it has left
+/// before then, and its CPU time when that was last brought up to date.
+/// Using up the runtime moves the deadline on by a period and gives the
+/// runtime again ([`Sched::dl_charge`]); a task that wakes too late to use
+/// what it has left by its deadline starts a new period
+/// ([`Sched::dl_wake`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Dl {
+    pub deadline: u64,
+    pub runtime: i64,
+    pub cpu: u64,
+}
+
 /// A thread's scheduling attributes and I/O priority.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Sched {
@@ -62,10 +76,8 @@ pub(crate) struct Sched {
     pub deadline: u64,
     pub period: u64,
     pub dl_flags: u64,
-    /// When, in nanoseconds of the monotonic clock, `sched_setattr` last
-    /// made the thread a deadline task or changed its deadline parameters:
-    /// where its periods start ([`Self::absolute_deadline`]).
-    pub dl_start: u64,
+    /// Where a deadline task stands in its periods ([`Dl`]).
+    pub dl: Dl,
     /// The normal policy's slice `sched_setattr` asked for (`custom_slice`).
     pub slice: Option<u64>,
     /// `uclamp_req`: the minimum and the maximum.
@@ -93,7 +105,7 @@ impl Default for Sched {
             deadline: 0,
             period: 0,
             dl_flags: 0,
-            dl_start: 0,
+            dl: Dl::default(),
             slice: None,
             clamps: [
                 Clamp {
@@ -147,23 +159,112 @@ impl Sched {
     pub(crate) fn deadline_policy(&self) -> bool {
         self.policy == SCHED_DEADLINE
     }
-    /// A deadline task's absolute deadline at `now`, which orders it among
-    /// the waiters for a priority-inheritance lock; 0 for another task.
-    /// The emulator uses up no runtime, so the deadline is that of the
-    /// period `now` falls in, counted from [`Self::dl_start`], as for a task
-    /// that uses its runtime in every period: Linux moves it on by one
-    /// period at each replenishment, and to `now` plus the relative deadline
-    /// at a wakeup past it, which the emulator does not follow yet.
-    pub(crate) fn absolute_deadline(&self, now: u64) -> u64 {
-        if !self.deadline_policy() || self.period == 0 {
-            return 0;
+    /// A deadline task's absolute deadline, which orders it among the
+    /// waiters for a priority-inheritance lock; 0 for another task.
+    pub(crate) fn absolute_deadline(&self) -> u64 {
+        if self.deadline_policy() {
+            self.dl.deadline
+        } else {
+            0
         }
-        let first = self.dl_start.saturating_add(self.deadline);
-        if now < first {
-            return first;
+    }
+    /// The runtime, as a signed count: what is left can go below 0.
+    fn dl_budget(&self) -> i64 {
+        i64::try_from(self.runtime).unwrap_or(i64::MAX)
+    }
+    /// A new period starts `now`: the deadline is the relative deadline
+    /// from now, with the whole runtime, as a task that becomes a deadline
+    /// task gets, and one that wakes too late for what it had.
+    pub(crate) fn dl_new_period(&mut self, now: u64, cpu: u64) {
+        self.dl = Dl {
+            deadline: now.saturating_add(self.deadline),
+            runtime: self.dl_budget(),
+            cpu,
+        };
+    }
+    /// The CPU time the task has used since it was last brought up to date
+    /// (`cpu` now) comes off its runtime. Each time none is left, the
+    /// deadline moves on by a period and the runtime is given again; a
+    /// deadline still before `now` after that starts a new period.
+    pub(crate) fn dl_charge(&mut self, now: u64, cpu: u64) {
+        if !self.deadline_policy() {
+            return;
         }
-        let periods = (now - first) / self.period + 1;
-        first.saturating_add(periods.saturating_mul(self.period))
+        let used = i64::try_from(cpu.saturating_sub(self.dl.cpu)).unwrap_or(i64::MAX);
+        self.dl.cpu = self.dl.cpu.max(cpu);
+        self.dl.runtime = self.dl.runtime.saturating_sub(used);
+        let budget = self.dl_budget();
+        if self.dl.runtime > 0 || budget <= 0 {
+            return;
+        }
+        // As many periods as it takes for some runtime to be left.
+        let periods = self.dl.runtime.unsigned_abs() / budget.unsigned_abs() + 1;
+        self.dl.runtime = self
+            .dl
+            .runtime
+            .saturating_add(budget.saturating_mul(i64::try_from(periods).unwrap_or(i64::MAX)));
+        self.dl.deadline = self
+            .dl
+            .deadline
+            .saturating_add(self.period.saturating_mul(periods));
+        if self.dl.deadline < now {
+            self.dl_new_period(now, cpu);
+        }
+    }
+    /// The task wakes at `now`, its CPU time `cpu`. Past its deadline, or
+    /// with more runtime left than its density lets it use by then, it
+    /// starts a new period; but a task whose deadline is shorter than its
+    /// period keeps a deadline not yet passed, and its runtime is cut to
+    /// what its density allows until then.
+    pub(crate) fn dl_wake(&mut self, now: u64, cpu: u64) {
+        if !self.deadline_policy() {
+            return;
+        }
+        self.dl_charge(now, cpu);
+        let passed = self.dl.deadline < now;
+        if !passed && !self.dl_overflows(now) {
+            return;
+        }
+        if !passed && self.deadline != self.period {
+            let laxity = self.dl.deadline - now;
+            let density = u128::from(ratio(self.deadline, self.runtime));
+            let runtime = (density * u128::from(laxity)) >> 20;
+            self.dl.runtime = i64::try_from(runtime).unwrap_or(i64::MAX);
+            return;
+        }
+        self.dl_new_period(now, cpu);
+    }
+    /// `sched_setattr` gives the task these attributes in place of `was`'s
+    /// at `now`, its CPU time `cpu`. What it used as a deadline task counts
+    /// first. A task made a deadline task, or one whose parameters change,
+    /// starts a new period if its deadline has passed and keeps it
+    /// otherwise; the same attributes again change nothing. A task that
+    /// was a deadline task before keeps the deadline and runtime it had
+    /// then, as Linux keeps them when it leaves the class, but the CPU it
+    /// used in between is not charged. Returns the absolute deadline when
+    /// it changed, for its waits to move.
+    pub(crate) fn dl_set_from(&mut self, was: &mut Sched, now: u64, cpu: u64) -> Option<u64> {
+        was.dl_charge(now, cpu);
+        self.dl = was.dl;
+        if !was.deadline_policy() {
+            self.dl.cpu = cpu;
+        }
+        let params = |sched: &Sched| (sched.policy, sched.runtime, sched.deadline, sched.period);
+        if self.deadline_policy() && params(was) != params(self) && self.dl.deadline < now {
+            self.dl_new_period(now, cpu);
+        }
+        (self.absolute_deadline() != was.absolute_deadline()).then(|| self.absolute_deadline())
+    }
+    /// Whether the runtime left, over the time left to the deadline, is
+    /// more than the runtime over the relative deadline. Both sides are
+    /// taken in units of 1024 ns, as Linux compares them.
+    fn dl_overflows(&self, now: u64) -> bool {
+        const SCALE: u32 = 10;
+        let left = u128::from(self.deadline >> SCALE)
+            * u128::from(u64::try_from(self.dl.runtime.max(0)).unwrap_or(0) >> SCALE);
+        let right = u128::from(self.dl.deadline.saturating_sub(now) >> SCALE)
+            * u128::from(self.runtime >> SCALE);
+        right < left
     }
     /// Linux's `rt_or_dl_task_policy`.
     pub(crate) fn real_time_or_deadline(&self) -> bool {
@@ -535,24 +636,180 @@ pub(crate) fn best_ioprio(a: u16, b: u16) -> u16 {
 mod tests {
     use super::*;
 
-    /// A deadline task's deadline is that of the period the time falls in,
-    /// counted from when it became one; another task has none.
-    #[test]
-    fn a_deadline_tasks_deadline_is_that_of_the_period_now_falls_in() {
+    /// A deadline task with runtime 10, deadline 30 and period `period`,
+    /// whose period started at 1000 with its CPU time 0.
+    fn deadline_task(period: u64) -> Sched {
         let mut sched = Sched {
             policy: SCHED_DEADLINE,
-            runtime: 10,
-            deadline: 30,
-            period: 100,
-            dl_start: 1000,
+            runtime: 10 << 10,
+            deadline: 30 << 10,
+            period: period << 10,
             ..Sched::default()
         };
-        assert_eq!(sched.absolute_deadline(1000), 1030);
-        assert_eq!(sched.absolute_deadline(1029), 1030);
-        assert_eq!(sched.absolute_deadline(1030), 1130);
-        assert_eq!(sched.absolute_deadline(1345), 1430);
+        sched.dl_new_period(1000 << 10, 0);
+        sched
+    }
+
+    /// A new period gives the relative deadline from now and the whole
+    /// runtime; another task has no deadline.
+    #[test]
+    fn a_new_period_gives_the_deadline_from_now_and_the_whole_runtime() {
+        let mut sched = deadline_task(100);
+        assert_eq!(sched.absolute_deadline(), 1030 << 10);
+        assert_eq!(sched.dl.runtime, 10 << 10);
         sched.policy = SCHED_FIFO;
-        assert_eq!(sched.absolute_deadline(1345), 0);
+        assert_eq!(sched.absolute_deadline(), 0);
+    }
+    /// A task that leaves the class and comes back before its deadline
+    /// keeps that deadline and the runtime it had, as Linux keeps them,
+    /// but what it ran in between is not charged; back after its deadline,
+    /// it starts a new period.
+    #[test]
+    fn a_task_back_in_the_class_keeps_its_deadline_until_it_passes() {
+        let mut normal = Sched::default();
+        let mut made = deadline_task(100);
+        made.dl_set_from(&mut normal, 1000 << 10, 0);
+        // It used 4 of its 10, then left.
+        let mut left = Sched {
+            dl: made.dl,
+            ..Sched::default()
+        };
+        let mut was = made;
+        assert_eq!(left.dl_set_from(&mut was, 1004 << 10, 4 << 10), Some(0));
+        assert_eq!(left.dl.runtime, 6 << 10);
+        // Back at 1010, having run 6 more meanwhile.
+        let mut was = left;
+        let mut back = made;
+        assert_eq!(
+            back.dl_set_from(&mut was, 1010 << 10, 10 << 10),
+            Some(1030 << 10)
+        );
+        assert_eq!((back.dl.deadline, back.dl.runtime), (1030 << 10, 6 << 10));
+        back.dl_charge(1012 << 10, 12 << 10);
+        assert_eq!(back.dl.runtime, 4 << 10);
+        // Back after its deadline: a new period.
+        let mut was = left;
+        let mut late = made;
+        late.dl_set_from(&mut was, 1050 << 10, 50 << 10);
+        assert_eq!((late.dl.deadline, late.dl.runtime), (1080 << 10, 10 << 10));
+    }
+
+    /// `sched_setattr` starts a new period for a task made a deadline task
+    /// or given new parameters past its deadline; one given new parameters
+    /// before it keeps it, and the same attributes again keep everything.
+    #[test]
+    fn setattr_starts_a_new_period_only_for_new_parameters_past_the_deadline() {
+        let mut normal = Sched::default();
+        let mut made = deadline_task(100);
+        assert_eq!(
+            made.dl_set_from(&mut normal, 2000 << 10, 0),
+            Some(2030 << 10)
+        );
+        assert_eq!(made.dl.runtime, 10 << 10);
+        // New parameters before the deadline: it is kept.
+        let mut was = made;
+        let mut longer = Sched {
+            period: 200 << 10,
+            ..made
+        };
+        assert_eq!(longer.dl_set_from(&mut was, 2010 << 10, 0), None);
+        assert_eq!(longer.dl.deadline, 2030 << 10);
+        // Past it: a new period from now.
+        let mut was = longer;
+        let mut shorter = Sched {
+            period: 50 << 10,
+            ..longer
+        };
+        assert_eq!(
+            shorter.dl_set_from(&mut was, 2040 << 10, 0),
+            Some(2070 << 10)
+        );
+        // The same attributes again, past the deadline, keep it.
+        let mut was = shorter;
+        let mut same = shorter;
+        assert_eq!(same.dl_set_from(&mut was, 2080 << 10, 0), None);
+        assert_eq!(same.dl.deadline, 2070 << 10);
+        // Leaving the policy takes the deadline away from its waits.
+        let mut was = shorter;
+        let mut fifo = Sched {
+            policy: SCHED_FIFO,
+            ..shorter
+        };
+        assert_eq!(fifo.dl_set_from(&mut was, 2080 << 10, 0), Some(0));
+    }
+
+    /// The CPU it uses comes off its runtime; each runtime used up moves
+    /// the deadline on by a period and gives it again, and a deadline left
+    /// behind `now` starts a new period.
+    #[test]
+    fn using_up_the_runtime_moves_the_deadline_on_by_a_period() {
+        let mut sched = deadline_task(100);
+        sched.dl_charge(1005 << 10, 4 << 10);
+        assert_eq!((sched.dl.deadline, sched.dl.runtime), (1030 << 10, 6 << 10));
+        sched.dl_charge(1010 << 10, 10 << 10);
+        assert_eq!(
+            (sched.dl.deadline, sched.dl.runtime),
+            (1130 << 10, 10 << 10)
+        );
+        // 21 used of 10 left: two periods on, with 9 left.
+        sched.dl_charge(1020 << 10, 31 << 10);
+        assert_eq!((sched.dl.deadline, sched.dl.runtime), (1330 << 10, 9 << 10));
+        // Moved on, the deadline is still behind: a new period from now.
+        sched.dl_charge(2000 << 10, 41 << 10);
+        assert_eq!(
+            (sched.dl.deadline, sched.dl.runtime),
+            (2030 << 10, 10 << 10)
+        );
+        // Another task's CPU time counts for nothing.
+        let mut other = Sched::default();
+        other.dl_charge(2000, 5000);
+        assert_eq!(other.dl, Dl::default());
+    }
+
+    /// A wakeup past the deadline starts a new period, as one does with
+    /// more runtime left than the time to the deadline allows; one that can
+    /// still use what it has keeps it.
+    #[test]
+    fn a_wakeup_too_late_for_its_runtime_starts_a_new_period() {
+        let mut sched = deadline_task(30);
+        sched.dl_wake(1000 << 10, 0);
+        assert_eq!(
+            (sched.dl.deadline, sched.dl.runtime),
+            (1030 << 10, 10 << 10)
+        );
+        // 2 left over 10 to go is less than 10 over 30: it keeps them.
+        sched.dl_wake(1020 << 10, 8 << 10);
+        assert_eq!((sched.dl.deadline, sched.dl.runtime), (1030 << 10, 2 << 10));
+        // 10 left over 20 to go is more: a new period.
+        let mut fresh = deadline_task(30);
+        fresh.dl_wake(1010 << 10, 0);
+        assert_eq!(
+            (fresh.dl.deadline, fresh.dl.runtime),
+            (1040 << 10, 10 << 10)
+        );
+        // Past the deadline: a new period.
+        sched.dl_wake(1060 << 10, 8 << 10);
+        assert_eq!(
+            (sched.dl.deadline, sched.dl.runtime),
+            (1090 << 10, 10 << 10)
+        );
+    }
+
+    /// A task whose deadline is shorter than its period keeps a deadline
+    /// not yet passed as it wakes, with its runtime cut to what its density
+    /// allows by then; past it, it starts a new period.
+    #[test]
+    fn a_constrained_task_keeps_its_deadline_with_less_runtime() {
+        let mut sched = deadline_task(100);
+        sched.dl_wake(1015 << 10, 0);
+        assert_eq!(sched.dl.deadline, 1030 << 10);
+        // A third of the 15 left, in 20-bit fixed point: just under 5.
+        assert_eq!(sched.dl.runtime, (5 << 10) - 1);
+        sched.dl_wake(1040 << 10, 0);
+        assert_eq!(
+            (sched.dl.deadline, sched.dl.runtime),
+            (1070 << 10, 10 << 10)
+        );
     }
 
     #[test]

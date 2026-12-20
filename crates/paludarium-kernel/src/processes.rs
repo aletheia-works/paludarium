@@ -4565,6 +4565,7 @@ impl Kernel {
         let others_bandwidth = self.processes.deadline_bandwidth(&target.group, target.tid);
         let may_nice = caller.capable(crate::credentials::CAP_SYS_NICE);
         let now = self.host.clock(ClockId::Monotonic).unwrap_or(0);
+        let cpu = target.group.last_thread_cpu(target.tid).unwrap_or(0);
         // Decided and made under the lock, so that no other change of the
         // thread's attributes (a write of its timer slack) comes between.
         let change = target.group.change_sched(target.tid, |sched| {
@@ -4577,21 +4578,14 @@ impl Kernel {
                 per_cpu * cpus as u64,
             )?;
             let mut change = change;
-            let params = |sched: &scheduling::Sched| (sched.runtime, sched.deadline, sched.period);
-            // The deadline changes only for a task made a deadline task, one
-            // whose parameters changed, or one that stops being one: the
-            // same parameters again keep it.
-            let renewed = change.sched.deadline_policy()
-                && (!sched.deadline_policy() || params(sched) != params(&change.sched));
-            if renewed {
-                change.sched.dl_start = now;
-            }
-            let deadline = (renewed || sched.deadline_policy() != change.sched.deadline_policy())
-                .then(|| change.sched.absolute_deadline(now));
+            let deadline = change.sched.dl_set_from(sched, now, cpu);
             *sched = change.sched;
             Ok::<_, Errno>((change, deadline))
         })?;
         let (change, deadline) = change;
+        target
+            .group
+            .mark_deadline(target.tid, change.sched.deadline_policy());
         if let Some(nice) = change.nice {
             target.group.update_nice(target.tid, nice);
         }

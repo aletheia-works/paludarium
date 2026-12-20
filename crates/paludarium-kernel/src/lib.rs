@@ -391,6 +391,9 @@ impl Eq for CpuAccount {}
 pub(crate) struct Usage {
     /// Grows only, under [`Self::time`]'s lock.
     cpu: std::sync::atomic::AtomicU64,
+    /// Whether the thread is a deadline task, whose waits bring its
+    /// deadline up to date as they return ([`waits::Deadline`]).
+    pub(crate) deadline: std::sync::atomic::AtomicBool,
     /// What of [`Self::cpu`] the thread's own accounts took as system time
     /// ([`account_cpu`]), never more: grows only, under [`Self::time`]'s
     /// lock.
@@ -456,7 +459,7 @@ impl paludarium_host::ThreadCpuClock for WallClock {
 }
 /// What the host shows of the calling thread's CPU time: the wall time
 /// where it cannot measure it.
-fn host_cpu_time(host: &dyn Host) -> u64 {
+pub(crate) fn host_cpu_time(host: &dyn Host) -> u64 {
     host.thread_cpu_time().unwrap_or_else(|_| monotonic(host))
 }
 /// The clock a timed system call is timed by, [`host_cpu_time`]: a CPU
@@ -1053,6 +1056,11 @@ impl Drop for KernelFaults {
 fn register_usage(group: &ThreadGroup, tid: u32, account: &mut CpuAccount) {
     if !account.registered {
         account.registered = true;
+        // One made a deadline task before it was listed is one still.
+        account.used.deadline.store(
+            group.sched(tid).deadline_policy(),
+            std::sync::atomic::Ordering::SeqCst,
+        );
         group.register_cpu(tid, Arc::clone(&account.used));
     }
 }
@@ -2519,6 +2527,13 @@ impl Kernel {
         if let Some(clock) = &self.processes.wake_clock {
             paludarium_host::WakeClock::enter(clock);
         }
+        // A deadline task's waits bring its deadline up to date as it wakes.
+        let _deadline = waits::Deadline::enter(
+            &self.group,
+            thread.tid,
+            &thread.state.cpu.used,
+            thread.state.cpu.base,
+        );
         // `orig_rax`: the call it enters, as it entered it, or -1.
         let orig_rax = if matches!(reason, ExitReason::Syscall { .. }) {
             thread.cpu.gpr[reg::RAX]

@@ -1416,8 +1416,8 @@ pub(crate) fn render_sched(task: &SchedShow<'_>) -> Vec<u8> {
         ("prio", prio),
     ];
     if sched.policy == SCHED_DEADLINE {
-        rows.push(("dl.runtime", as_i64(sched.runtime)));
-        rows.push(("dl.deadline", 0));
+        rows.push(("dl.runtime", sched.dl.runtime));
+        rows.push(("dl.deadline", as_i64(sched.dl.deadline)));
     } else if fair_policy(sched.policy) {
         rows.push(("se.slice", as_i64(sched.slice.unwrap_or(task.base_slice))));
     }
@@ -4418,7 +4418,8 @@ mod tests {
         assert!(idle.contains(&wide("se.load.weight", "3072")));
         assert!(!idle.contains("se.slice"));
         // A FIFO task has its real-time priority and no slice; a deadline
-        // one its runtime; a task without memory no scan sequence.
+        // one the runtime it has left and its absolute deadline; a task
+        // without memory no scan sequence.
         sched.policy = crate::scheduling::SCHED_FIFO;
         sched.priority = 10;
         let fifo = show(&sched, 0, false);
@@ -4426,9 +4427,14 @@ mod tests {
         assert!(!fifo.contains("se.slice") && !fifo.contains("numa_scan_seq"));
         sched.policy = crate::scheduling::SCHED_DEADLINE;
         sched.runtime = 10_000_000;
+        sched.dl = crate::scheduling::Dl {
+            deadline: 5_030_000_000,
+            runtime: 4_000_000,
+            cpu: 0,
+        };
         let deadline = show(&sched, 0, true);
-        assert!(deadline.contains(&wide("dl.runtime", "10000000")));
-        assert!(deadline.contains(&wide("dl.deadline", "0")));
+        assert!(deadline.contains(&wide("dl.runtime", "4000000")));
+        assert!(deadline.contains(&wide("dl.deadline", "5030000000")));
         assert!(deadline.contains(&wide("prio", "-1")));
     }
     #[test]

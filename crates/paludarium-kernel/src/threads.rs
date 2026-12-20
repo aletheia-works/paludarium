@@ -1976,10 +1976,38 @@ impl ThreadGroup {
         let nice = self.nice(tid).unwrap_or(0);
         crate::scheduling::normal_prio(sched.policy, sched.priority, nice)
     }
-    /// Thread `tid`'s absolute deadline at `now`, if it is a deadline task
-    /// ([`crate::scheduling::Sched::absolute_deadline`]).
+    /// Thread `tid`'s absolute deadline at `now`, if it is a deadline task,
+    /// with the CPU time it has used counted
+    /// ([`crate::scheduling::Sched::dl_charge`]); 0 for another task.
     pub(crate) fn absolute_deadline(&self, tid: u32, now: u64) -> u64 {
-        self.sched(tid).absolute_deadline(now)
+        if !self.sched(tid).deadline_policy() {
+            return 0;
+        }
+        let cpu = self.last_thread_cpu(tid).unwrap_or(0);
+        self.change_sched(tid, |sched| {
+            sched.dl_charge(now, cpu);
+            sched.absolute_deadline()
+        })
+    }
+    /// Thread `tid` is a deadline task now, or is not, as its waits are to
+    /// know without a lock ([`crate::Usage::deadline`]).
+    pub(crate) fn mark_deadline(&self, tid: u32, deadline: bool) {
+        if let Some(used) = self.last_thread_usage(tid) {
+            used.deadline
+                .store(deadline, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+    /// Thread `tid`, a deadline task, wakes at `now` from a wait it started
+    /// with `asleep` of CPU time ([`crate::scheduling::Sched::dl_wake`]);
+    /// its CPU time counts from `awake`, so that a host clock that counts
+    /// the wait does not charge it.
+    pub(crate) fn deadline_woke(&self, tid: u32, now: u64, asleep: u64, awake: u64) {
+        self.change_sched(tid, |sched| {
+            if sched.deadline_policy() {
+                sched.dl_wake(now, asleep);
+                sched.dl.cpu = sched.dl.cpu.max(awake);
+            }
+        });
     }
     /// The nice value of thread `tid`, if it has one (a live thread, or the
     /// leader of an unreaped process).

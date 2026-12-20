@@ -8,6 +8,10 @@ use crate::bpf_explain::{Cause, Kind, Report};
 use std::hash::{Hash, Hasher};
 use std::rc::Rc;
 
+/// The most events of a path, of every register, that master keeps for an
+/// explanation: past it, the oldest are left out.
+const KEPT: usize = 441_505;
+
 /// What a path did, newest first. It is no part of the path's state: two
 /// states that differ only in it are the same, to the memo too.
 #[derive(Clone, Default)]
@@ -16,6 +20,8 @@ pub(super) struct History(Option<Rc<Happened>>);
 pub(super) struct Happened {
     at: usize,
     what: Event,
+    /// How many events the path has had, this one too.
+    count: usize,
     before: History,
 }
 
@@ -74,7 +80,23 @@ impl Drop for History {
 impl History {
     pub(super) fn push(&mut self, at: usize, what: Event) {
         let before = std::mem::take(self);
-        *self = History(Some(Rc::new(Happened { at, what, before })));
+        let count = before.count() + 1;
+        *self = History(Some(Rc::new(Happened {
+            at,
+            what,
+            count,
+            before,
+        })));
+    }
+
+    /// How many events the path has had.
+    fn count(&self) -> usize {
+        self.0.as_ref().map_or(0, |h| h.count)
+    }
+
+    /// How many of the path's oldest events are not kept.
+    fn lost(&self) -> usize {
+        self.count().saturating_sub(KEPT)
     }
 
     fn newest_first(&self) -> impl Iterator<Item = &Happened> {
@@ -125,13 +147,15 @@ impl History {
     /// What led to a refusal about register `reg`, oldest first: walked
     /// back, every branch the path took and what happened to `reg`, whose
     /// history goes on from a move in the register it copied, and ends at
-    /// a value that did not read the one before it.
+    /// a value that did not read the one before it, or at the oldest event
+    /// kept.
     fn causes(&self, reg: u8) -> Vec<Cause> {
         let mut tracked = reg;
         let mut causes: Vec<Cause> = Vec::new();
         let mut ended = false;
+        let lost = self.lost();
         for happened in self.newest_first() {
-            if ended {
+            if ended || happened.count <= lost {
                 break;
             }
             let mark = match happened.what {
@@ -472,6 +496,7 @@ impl About {
             mark,
             suggestion,
             causes: Some(history.causes(reg)),
+            lost: history.lost(),
         }
     }
 }

@@ -40,6 +40,9 @@ pub(crate) struct Report {
     /// refusals of a path's registers and memory; none for the others,
     /// which have no such part.
     pub(crate) causes: Option<Vec<Cause>>,
+    /// How many of the path's oldest events are not kept, of every
+    /// register, which the causal path says at its end.
+    pub(crate) lost: usize,
 }
 
 /// One thing a path did that led to a refusal: the instruction, and what
@@ -75,6 +78,7 @@ impl Report {
             mark: problem.into(),
             suggestion: suggestion.into(),
             causes: None,
+            lost: 0,
         }
     }
 
@@ -93,6 +97,7 @@ impl Report {
             mark: format!("policy check failed for {operation}"),
             suggestion: suggestion.into(),
             causes: None,
+            lost: 0,
         }
     }
 
@@ -149,6 +154,15 @@ impl Report {
             }
             parts.extend(last.iter().map(|cause| cause_text(insns, cause)));
             out += &parts.join("\n");
+            // Right after the last event, with no empty line.
+            if self.lost > 0 {
+                let s = if self.lost == 1 { "" } else { "s" };
+                out += &format!(
+                    "  {} older causal-history event{s} not retained because diagnostic event \
+                     storage reached capacity\n",
+                    self.lost
+                );
+            }
         }
         out += "\nSuggestion:\n";
         out += &wrapped("  ", "  ", &self.suggestion);

@@ -3873,6 +3873,107 @@ Suggestion:
     );
 }
 
+/// Master keeps a path's newest 441505 events, of every register, for its
+/// explanation: a walk back stops at the oldest kept, and the causal path
+/// ends, right after its last event, with how many it left out, also when
+/// the walk ended among those kept. Texts from master's output.
+#[test]
+fn a_path_past_the_kept_events_says_how_many_it_left_out() {
+    const BIG: u64 = 0x1000_0000;
+    let mut e = Env::new();
+    e.m.map_shared(
+        Some(GuestAddr(BIG)),
+        0x40_0000,
+        Prot::READ_WRITE,
+        MappingKind::Anonymous,
+    )
+    .unwrap();
+    let mut causal = |insns: &[Insn]| -> String {
+        e.m.write(GuestAddr(BIG), &insns.concat()).unwrap();
+        e.put(LOG, &[0; LOG_SIZE as usize]);
+        let p = ProgAttr {
+            insns: BIG,
+            ..ProgAttr::logged(insns.len() as u32)
+        };
+        e.put(ATTR, &p.bytes());
+        assert_eq!(e.call(BPF, [PROG_LOAD, ATTR, 168, 0, 0, 0]), -13);
+        let text = e.get(LOG, LOG_SIZE as usize);
+        let end = text.iter().position(|&b| b == 0).unwrap();
+        let text = String::from_utf8(text[..end].to_vec()).unwrap();
+        text[text.find("Causal path:").unwrap()..text.find("Suggestion:").unwrap()].to_owned()
+    };
+    // R1 = 0 and 441505 adds: its first event, the context it was, is the
+    // one left out.
+    let mut p = vec![mov(1, 0)];
+    p.extend(std::iter::repeat_n(add(1, 1), 441_505));
+    p.extend([ldx_w(0, 1, 0), exit()]);
+    let text = causal(&p);
+    assert!(
+        text.starts_with(
+            "Causal path:
+  insn 1
+       | ^-- update: R1 changed from integer scalar value 0 to integer scalar value 1
+  Instruction context:
+           0 | (b7) r1 = 0
+  >>>      1 | (07) r1 += 1
+           2 | (07) r1 += 1
+           3 | (07) r1 += 1
+
+"
+        ),
+        "{text}"
+    );
+    assert!(
+        text.contains("\n\n  441441 intermediate causal-history events omitted\n\n  insn 441474\n"),
+        "{text}"
+    );
+    assert!(
+        text.ends_with(
+            "
+  insn 441505
+       | ^-- update: R1 changed from integer scalar value 441504 to integer scalar value 441505
+  Instruction context:
+      441503 | (07) r1 += 1
+      441504 | (07) r1 += 1
+  >>> 441505 | (07) r1 += 1
+      441506 | (61) r0 = *(u32 *)(r1 +0)
+      441507 | (95) exit
+  1 older causal-history event not retained because diagnostic event storage reached capacity
+
+"
+        ),
+        "{text}"
+    );
+    // R2's 441506 events fill the storage; R1's two are kept.
+    let mut p = vec![mov(2, 0)];
+    p.extend(std::iter::repeat_n(add(2, 1), 441_505));
+    p.extend([mov(1, 0), add(1, 1), ldx_w(0, 1, 0), exit()]);
+    assert_eq!(
+        causal(&p),
+        "Causal path:
+  insn 441506
+       | ^-- update: R1 changed from context pointer at offset 0 to integer scalar value 0
+  Instruction context:
+      441504 | (07) r2 += 1
+      441505 | (07) r2 += 1
+  >>> 441506 | (b7) r1 = 0
+      441507 | (07) r1 += 1
+      441508 | (61) r0 = *(u32 *)(r1 +0)
+
+  insn 441507
+       | ^-- update: R1 changed from integer scalar value 0 to integer scalar value 1
+  Instruction context:
+      441505 | (07) r2 += 1
+      441506 | (b7) r1 = 0
+  >>> 441507 | (07) r1 += 1
+      441508 | (61) r0 = *(u32 *)(r1 +0)
+      441509 | (95) exit
+  3 older causal-history events not retained because diagnostic event storage reached capacity
+
+"
+    );
+}
+
 /// Master lists a conditional jump whose way the walk knows by the way the
 /// step took, also when another register is walked, and also for a jump
 /// of 0 whose two ways meet. One it decided before the walk from the

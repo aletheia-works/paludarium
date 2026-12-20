@@ -1287,10 +1287,12 @@ still follow 7.0 and are moving to master
   Among the instructions, master writes a map's BPF_LD_IMM64 with the
   map's kernel address, which differs on every boot even on Linux, so no
   run gives a value to compare; here it is the map's descriptor, and the
-  native comparison leaves out the rows that show one. Master keeps at
-  most 441505 events of one verification, of every register, and leaves
-  out the oldest past that ("older causal-history events not retained");
-  that limit is being added here, and until then every event is kept. The
+  native comparison leaves out the rows that show one. Master keeps a
+  path's newest 441505 events, of every register, and says after the last
+  event shown how many older ones it left out ("older causal-history
+  events not retained"), as is done here. Such a path is checked by the
+  unit tests only: on master its trace at level 1 (above) fills the log
+  first. The
   others (of the stack, the context, references and the rest) have none
   yet. A loop has none either: Linux takes a bounded one
   from the privileged loaders this verifier is for, so master explains

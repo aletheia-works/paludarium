@@ -411,10 +411,115 @@ pub(crate) fn native_wait(
     }
 }
 
+/// The sets of the host's realtime clock. On Linux a host thread reads a
+/// timerfd armed with `TFD_TIMER_CANCEL_ON_SET`, which each set cancels, so
+/// a look costs nothing and sees every set Linux counts, a resume from
+/// suspension among them. Elsewhere, and where that thread cannot start,
+/// each look compares the clocks ([`RealtimeSets::look`]).
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn native_realtime_sets() -> &'static crate::RealtimeSets {
+    static SETS: crate::RealtimeSets = crate::RealtimeSets::new();
+    #[cfg(target_os = "linux")]
+    {
+        static WATCHED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if *WATCHED.get_or_init(|| watch_sets(&SETS)) {
+            return &SETS;
+        }
+    }
+    if let Some((at, offset)) = read_offset() {
+        SETS.look(at, offset, SKEW);
+    }
+    &SETS
+}
+/// The time between two reads of the clocks, one after the other, that is
+/// taken for no set: as [`read_offset`] retries reads further apart, well
+/// above it.
+#[cfg(not(target_arch = "wasm32"))]
+const SKEW: u64 = 1_000_000;
+/// The monotonic time and how far the realtime clock is ahead of it, read
+/// within 100 µs of each other; `None` where three tries could not.
+#[cfg(not(target_arch = "wasm32"))]
+fn read_offset() -> Option<(u64, i64)> {
+    for _ in 0..3 {
+        let before = since_boot().ok()?;
+        let realtime = native_clock(ClockId::Realtime).ok()?;
+        let after = since_boot().ok()?;
+        if after.saturating_sub(before) <= 100_000 {
+            let middle = before + (after - before) / 2;
+            return Some((after, crate::offset_of(realtime, middle)));
+        }
+    }
+    None
+}
+/// Starts the host thread that notes each set of the realtime clock, as a
+/// timerfd armed far ahead with `TFD_TIMER_CANCEL_ON_SET` fails its read
+/// with `ECANCELED`; false where it cannot.
+#[cfg(target_os = "linux")]
+fn watch_sets(sets: &'static crate::RealtimeSets) -> bool {
+    use rustix::time::{
+        Itimerspec, TimerfdClockId, TimerfdFlags, TimerfdTimerFlags, Timespec, timerfd_create,
+        timerfd_settime,
+    };
+    let Ok(timer) = timerfd_create(TimerfdClockId::Realtime, TimerfdFlags::CLOEXEC) else {
+        return false;
+    };
+    let Some((at, offset)) = read_offset() else {
+        return false;
+    };
+    sets.start(at, offset);
+    let far = Itimerspec {
+        it_interval: Timespec {
+            tv_sec: 0,
+            tv_nsec: 0,
+        },
+        it_value: Timespec {
+            tv_sec: i64::MAX / 2,
+            tv_nsec: 0,
+        },
+    };
+    let flags = TimerfdTimerFlags::ABSTIME | TimerfdTimerFlags::CANCEL_ON_SET;
+    if timerfd_settime(&timer, flags, &far).is_err() {
+        return false;
+    }
+    std::thread::Builder::new()
+        .name("realtime sets".into())
+        .spawn(move || {
+            let mut ticks = [0; 8];
+            loop {
+                match rustix::io::read(&timer, &mut ticks) {
+                    Err(rustix::io::Errno::CANCELED) => {
+                        if let Some((at, offset)) = read_offset() {
+                            sets.note(at, offset);
+                        }
+                    }
+                    Err(rustix::io::Errno::INTR) => {}
+                    _ => return,
+                }
+            }
+        })
+        .is_ok()
+}
+
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod tests {
     use super::*;
     use std::time::Instant;
+    /// The host's realtime clock starts from how far it is ahead of the
+    /// monotonic one, with no set: on Linux the watching thread, elsewhere
+    /// the comparison, counts none while the clock runs.
+    #[test]
+    fn the_host_s_realtime_clock_starts_with_no_set() {
+        let sets = native_realtime_sets();
+        let count = sets.count();
+        let (_, offset) = read_offset().unwrap();
+        assert!(
+            sets.offset().abs_diff(offset) < 1_000_000,
+            "{} {offset}",
+            sets.offset()
+        );
+        std::thread::sleep(Duration::from_millis(20));
+        assert_eq!(native_realtime_sets().count(), count);
+    }
     /// The monotonic clock counts from the host's boot, as Linux's does.
     #[cfg(target_os = "linux")]
     #[test]

@@ -4,13 +4,14 @@
 //! bounded waits.
 use crate::events::{CLOEXEC, IN, NONBLOCK};
 use crate::syscalls::{Context, Outcome, read_words, write_words};
-use paludarium_host::{ClockId, FileHandle, FileStat, Host};
+use paludarium_host::{ClockId, FileHandle, FileStat, Host, RealtimeSets};
 use paludarium_types::Errno;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
 const TIMER_ABSTIME: u64 = 1;
 const TIMER_CANCEL_ON_SET: u64 = 2;
+const ECANCELED: Errno = Errno(125);
 /// Linux's largest time, which a later time saturates to.
 const KTIME_MAX: u64 = i64::MAX as u64;
 
@@ -58,11 +59,25 @@ fn create(c: &mut Context<'_>, a: [u64; 6]) -> Result<u64, Errno> {
     if matches!(a[0] as i32, 8 | 9) {
         crate::syscalls::may_use_alarm(c)?;
     }
+    // Linux's `ctx->moffs`: how far the realtime clock is ahead of the
+    // monotonic one as the timer is made, for the timers that can be set to
+    // cancel (`timerfd_setup_cancel`).
+    let moffs = match clock {
+        ClockId::Realtime => c
+            .shared_host
+            .realtime_sets()
+            .map_or(0, RealtimeSets::offset),
+        _ => 0,
+    };
     let timer = Arc::new(TimerFile {
         host: Arc::clone(c.shared_host),
         clock,
         clockid: a[0] as i32,
-        state: Mutex::new(State::default()),
+        state: Mutex::new(State {
+            clock,
+            moffs,
+            ..State::default()
+        }),
         flags: AtomicU32::new(2 | flags & NONBLOCK),
         watchers: paludarium_host::WakeWatchers::default(),
         watched: AtomicBool::new(false),
@@ -88,9 +103,14 @@ fn as_timer(file: &Arc<dyn FileHandle>) -> &TimerFile {
 }
 
 /// `timerfd_settime(fd, flags, new, old)`, in Linux's order: read `new`, check
-/// the flags and times, find the timer, set it (clearing its count), then
-/// write the old setting out. An absolute time is on the caller's time
-/// namespace's clock.
+/// the flags and times, find the timer, set whether a set of the realtime
+/// clock cancels it, set it (clearing its count), then write the old
+/// setting out. An absolute time is on the caller's time namespace's clock.
+/// A relative time on `CLOCK_REALTIME` runs on the monotonic clock, as
+/// Linux's hrtimers make it, so that no set moves it; on its alarm clock it
+/// stays on the realtime clock (`alarm_start_timer`). A timer armed with a
+/// time once a set it has not read canceled it fails with `ECANCELED`,
+/// writing no old setting.
 fn settime(c: &mut Context<'_>, a: [u64; 6]) -> Result<u64, Errno> {
     let [i_sec, i_nsec, v_sec, v_nsec] = read_words::<4>(c.mem, a[2])?;
     if a[1] as u32 as u64 & !(TIMER_ABSTIME | TIMER_CANCEL_ON_SET) != 0 {
@@ -99,15 +119,26 @@ fn settime(c: &mut Context<'_>, a: [u64; 6]) -> Result<u64, Errno> {
     let (interval, value) = (ktime(i_sec, i_nsec)?, ktime(v_sec, v_nsec)?);
     let file = timer(c, a[0])?;
     let timer = as_timer(&file);
-    let now = timer.host.clock(timer.clock)?;
+    let absolute = a[1] & TIMER_ABSTIME != 0;
+    let clock = if timer.clockid == 0 && !absolute {
+        ClockId::Monotonic
+    } else {
+        timer.clock
+    };
     let offsets = crate::syscalls::time_offsets(c);
     let old = {
-        let mut state = timer.lock(now);
-        let old = state.setting(now);
+        let mut state = timer.current()?;
+        timer.setup_cancel(
+            &mut state,
+            timer.clock == ClockId::Realtime && absolute && a[1] & TIMER_CANCEL_ON_SET != 0,
+        );
+        let old = state.setting(timer.host.clock(state.clock)?);
+        let now = timer.host.clock(clock)?;
+        state.clock = clock;
         state.ticks = 0;
         state.expired = None;
         state.deadline = (value != 0).then(|| {
-            if a[1] & TIMER_ABSTIME != 0 {
+            if absolute {
                 crate::namespaces::host_time(offsets, timer.clockid, value)
             } else {
                 now.saturating_add(value).min(KTIME_MAX)
@@ -116,6 +147,10 @@ fn settime(c: &mut Context<'_>, a: [u64; 6]) -> Result<u64, Errno> {
         // Linux keeps the interval even when the zero value disarms the timer.
         state.interval = interval;
         state.settime_flags = a[1] as u32 & (TIMER_ABSTIME | TIMER_CANCEL_ON_SET) as u32;
+        state.placed = None;
+        if value != 0 && timer.canceled(&mut state) {
+            return Err(ECANCELED);
+        }
         old
     };
     if a[3] != 0 {
@@ -127,9 +162,8 @@ fn settime(c: &mut Context<'_>, a: [u64; 6]) -> Result<u64, Errno> {
 fn gettime(c: &mut Context<'_>, a: [u64; 6]) -> Result<u64, Errno> {
     let file = timer(c, a[0])?;
     let timer = as_timer(&file);
-    let now = timer.host.clock(timer.clock)?;
-    let mut state = timer.lock(now);
-    let setting = state.setting(now);
+    let mut state = timer.current()?;
+    let setting = state.setting(timer.host.clock(state.clock)?);
     // `timerfd_gettime` moves a periodic timer on (`hrtimer_forward_now`).
     if state.interval != 0 {
         state.expired = None;
@@ -139,9 +173,11 @@ fn gettime(c: &mut Context<'_>, a: [u64; 6]) -> Result<u64, Errno> {
     Ok(0)
 }
 
-#[derive(Default)]
 struct State {
-    /// The next expiry on the timer's clock; `None` when disarmed.
+    /// The clock the timer runs on as it was last armed: the monotonic one
+    /// for a relative time on `CLOCK_REALTIME`, else the timer's.
+    clock: ClockId,
+    /// The next expiry on [`Self::clock`]; `None` when disarmed.
     deadline: Option<u64>,
     interval: u64,
     /// Expirations not yet read.
@@ -157,9 +193,46 @@ struct State {
     expired: Option<u64>,
     /// How far the timer's clock was ahead of the monotonic clock when it
     /// was last looked at, while an epoll watches it: an expiry noticed
-    /// later is placed on the monotonic clock by it, as the host's clock
-    /// may have been set since.
+    /// later is placed on the monotonic clock by it, where the host keeps
+    /// no sets of its realtime clock ([`Self::placed`]).
     offset: Option<u64>,
+    /// The count of the realtime clock's sets, and how far it was ahead of
+    /// the monotonic clock, when the timer was last looked at while an
+    /// epoll watches it: an expiry on the realtime clock noticed later is
+    /// placed across the sets since ([`RealtimeSets::expiry`]).
+    placed: Option<(u64, i64)>,
+    /// Whether a set of the realtime clock cancels it: an absolute timer on
+    /// a realtime clock armed with `TFD_TIMER_CANCEL_ON_SET` (Linux's
+    /// `ctx->might_cancel`).
+    might_cancel: bool,
+    /// How far the realtime clock was ahead of the monotonic one as the
+    /// timer was made or its last cancel was read (Linux's `ctx->moffs`): a
+    /// set to another offset cancels it.
+    moffs: i64,
+    /// A set has canceled it and no read has taken that yet (Linux's
+    /// `ctx->moffs == KTIME_MAX`).
+    marked: bool,
+    /// The count of sets it has looked at while it could be canceled.
+    seen: u64,
+}
+impl Default for State {
+    fn default() -> Self {
+        Self {
+            clock: ClockId::Monotonic,
+            deadline: None,
+            interval: 0,
+            ticks: 0,
+            input_epoch: 0,
+            settime_flags: 0,
+            expired: None,
+            offset: None,
+            placed: None,
+            might_cancel: false,
+            moffs: 0,
+            marked: false,
+            seen: 0,
+        }
+    }
 }
 impl State {
     /// Counts the expirations up to `now`, rearming a periodic timer; the
@@ -223,7 +296,7 @@ impl TimerFile {
         let Ok(state) = self.current() else {
             return Vec::new();
         };
-        let now = self.host.clock(self.clock).unwrap_or(0);
+        let now = self.host.clock(state.clock).unwrap_or(0);
         // An expired timer stays at its expiry until something moves it on.
         let (ticks, remaining) = match state.expired {
             Some(ticks) => (ticks, 0),
@@ -244,32 +317,111 @@ impl TimerFile {
         )
         .into_bytes()
     }
-    /// The state with its expirations counted up to `now`.
-    fn lock(&self, now: u64) -> std::sync::MutexGuard<'_, State> {
+    /// The state with its expirations counted up to now, and the sets of
+    /// the realtime clock since it was last looked at taken in.
+    fn current(&self) -> Result<std::sync::MutexGuard<'_, State>, Errno> {
         let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        let now = self.host.clock(state.clock)?;
         let expired = state.advance(now);
+        self.follow_sets(&mut state);
         if !self.watched.load(Ordering::SeqCst) {
-            return state;
+            return Ok(state);
         }
-        // The monotonic clock needs no placing; another is placed by how far
-        // it was ahead at the look before this one, and this look's is kept.
-        let ahead = match self.clock {
-            ClockId::Monotonic => 0,
-            _ => {
-                let monotonic = self.host.clock(ClockId::Monotonic).unwrap_or(now);
-                let ahead = now.saturating_sub(monotonic);
-                state.offset.replace(ahead).unwrap_or(ahead)
-            }
-        };
         if let Some(deadline) = expired {
-            self.watchers.woke_with(true, false, || {
-                paludarium_host::wake_stamp_at(deadline.saturating_sub(ahead))
+            let at = self.expired_at(&mut state, deadline, now);
+            self.watchers
+                .woke_with(true, false, || paludarium_host::wake_stamp_at(at));
+        } else if state.clock != ClockId::Monotonic {
+            // Nothing expired: this look's clocks are kept for the next.
+            self.expired_at(&mut state, 0, now);
+        }
+        Ok(state)
+    }
+    /// When, on the monotonic clock, the expiry at `deadline` on the
+    /// timer's clock happened, its clock being at `now`. The monotonic clock
+    /// needs no placing. The realtime one is placed across the sets since
+    /// the look before this one, where the host keeps them, so that one that
+    /// took the clock past the deadline expired it as it came, as Linux's
+    /// `clock_was_set` fires it. Otherwise the clock is placed by how far it
+    /// was ahead at the look before this one. This look's are kept.
+    fn expired_at(&self, state: &mut State, deadline: u64, now: u64) -> u64 {
+        if state.clock == ClockId::Monotonic {
+            return deadline;
+        }
+        let monotonic = self.host.clock(ClockId::Monotonic).unwrap_or(now);
+        let sets = (state.clock == ClockId::Realtime)
+            .then(|| self.host.realtime_sets())
+            .flatten();
+        if let Some(sets) = sets {
+            let looked = (sets.count(), sets.offset());
+            let (count, offset) = state.placed.replace(looked).unwrap_or(looked);
+            if let Some(at) = sets.expiry(deadline, count, offset, monotonic) {
+                return at;
+            }
+        }
+        let ahead = now.saturating_sub(monotonic);
+        let ahead = state.offset.replace(ahead).unwrap_or(ahead);
+        deadline.saturating_sub(ahead)
+    }
+    /// Takes in the sets of the realtime clock since it was last looked at,
+    /// if one cancels it: a set to an offset other than the one it holds
+    /// marks it, counts an expiry so that it reads as ready, and wakes its
+    /// watchers then, as Linux's `timerfd_clock_was_set` does.
+    fn follow_sets(&self, state: &mut State) {
+        if !state.might_cancel {
+            return;
+        }
+        let Some(sets) = self.host.realtime_sets() else {
+            return;
+        };
+        let count = sets.count();
+        if count == state.seen {
+            return;
+        }
+        let since = sets.since(state.seen);
+        state.seen = count;
+        if state.marked {
+            return;
+        }
+        // Where the sets are no longer all kept, one of them was another.
+        let marking = match since {
+            Some(sets) => sets
+                .into_iter()
+                .find(|set| set.offset != state.moffs)
+                .map(Some),
+            None => Some(None),
+        };
+        let Some(set) = marking else {
+            return;
+        };
+        state.marked = true;
+        state.ticks = state.ticks.saturating_add(1);
+        state.input_epoch = state.input_epoch.wrapping_add(1);
+        if self.watched.load(Ordering::SeqCst) {
+            self.watchers.woke_with(true, false, || match set {
+                Some(set) => paludarium_host::wake_stamp_at(set.at),
+                None => paludarium_host::wake_stamp(),
             });
         }
-        state
     }
-    fn current(&self) -> Result<std::sync::MutexGuard<'_, State>, Errno> {
-        Ok(self.lock(self.host.clock(self.clock)?))
+    /// Puts the timer on the list of those a set cancels, or takes it off,
+    /// as Linux's `timerfd_setup_cancel`: one that joins it takes in only
+    /// the sets after, keeping the offset it holds.
+    fn setup_cancel(&self, state: &mut State, cancels: bool) {
+        if cancels && !state.might_cancel {
+            state.seen = self.host.realtime_sets().map_or(0, RealtimeSets::count);
+        }
+        state.might_cancel = cancels;
+    }
+    /// Whether a set has canceled it, taking that in: it then holds the
+    /// realtime clock's offset of now (Linux's `timerfd_canceled`).
+    fn canceled(&self, state: &mut State) -> bool {
+        if !state.might_cancel || !state.marked {
+            return false;
+        }
+        state.marked = false;
+        state.moffs = self.host.realtime_sets().map_or(0, RealtimeSets::offset);
+        true
     }
 }
 impl FileHandle for TimerFile {
@@ -293,6 +445,12 @@ impl FileHandle for TimerFile {
             return Err(Errno::EINVAL);
         }
         let mut state = self.current()?;
+        // A set cancels the expiries: the reader looks at the clock again.
+        if self.canceled(&mut state) {
+            state.ticks = 0;
+            state.expired = None;
+            return Err(ECANCELED);
+        }
         if state.ticks == 0 {
             return Err(Errno::EAGAIN);
         }

@@ -7567,12 +7567,20 @@ master の動作を確かめており、本物のカーネルとは比べてい�
 
 - timerfd は `CLOCK_REALTIME`、`CLOCK_MONOTONIC`、`CLOCK_BOOTTIME` で動き、
   絶対時刻と周期の指定ができます。読むと前回からの
-  満了の回数を返し、満了すると `poll` と `epoll` から読めるように見えます。epoll は、前に見てから
+  満了の回数を返し、満了すると `poll` と `epoll` から読めるように見えます。`CLOCK_REALTIME` の
+  相対時刻は、Linux のタイマーと同じく単調時計で動くので、時計が設定されても動きません。
+  `CLOCK_REALTIME_ALARM` の相対時刻は realtime の時計のままです。epoll は、前に見てから
   最初の満了を、epoll が後で気づいたときでも、Linux のタイマーのコールバックと同じく満了した時刻の
-  場所に並べます。`CLOCK_REALTIME` と `CLOCK_BOOTTIME` のタイマーの満了は、前に見たときに
-  その時計が単調時計からどれだけ進んでいたかで、単調時計の時刻に直します。
-  `TFD_TIMER_CANCEL_ON_SET` は受け付けますが、ゲストは時計を設定できないので取り消しは
-  起きません。アラームの時計は `CLOCK_REALTIME` と `CLOCK_BOOTTIME` として動き、
+  場所に並べます。`CLOCK_REALTIME` のタイマーの満了は、epoll が前に見てからのホストの realtime の
+  時計の設定をまたいで単調時計の時刻に直すので、設定で時刻を過ぎたものは設定の時刻に並びます。
+  `CLOCK_BOOTTIME` のタイマーの満了は、前に見たときにその時計が単調時計からどれだけ進んでいたかで
+  直します。`TFD_TIMER_CANCEL_ON_SET` を付けた `CLOCK_REALTIME` と `CLOCK_REALTIME_ALARM` の
+  絶対時刻のタイマーは、ホストの realtime の時計が、タイマーが前に見た（作られたときか、前の
+  取り消しを読んだときの）単調時計との差と違う差に設定されると取り消されます。読めるように見え、
+  読むと一度だけ `ECANCELED` で失敗します。その前に設定し直す `timerfd_settime` も `ECANCELED` を
+  返します。ゲスト自身は時計を設定できません。Linux のホストは、同じように設定した自分の
+  timerfd で設定をすぐに知らせます。ほかのホストでは、タイマーを見るときに二つの時計を
+  比べます（[制限](./limitations)を参照）。アラームの時計は `CLOCK_REALTIME` と `CLOCK_BOOTTIME` として動き、
   `CAP_WAKE_ALARM` が要ります（`EPERM`。知らないフラグの `EINVAL` が先です）。
 
 - signalfd（`signalfd`、`signalfd4`）は、読むスレッドに保留されているシグナルのうち

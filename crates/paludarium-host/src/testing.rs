@@ -296,6 +296,8 @@ fn cancelled_within(cancel: &std::sync::atomic::AtomicBool, nanos: u64) -> bool 
 #[derive(Default)]
 pub struct RecordingHost {
     streams: Mutex<Streams>,
+    /// The sets of its realtime clock: each [`Self::set_clock`] of it.
+    sets: crate::RealtimeSets,
     #[cfg(not(target_arch = "wasm32"))]
     turns: turns::Turns,
 }
@@ -314,7 +316,11 @@ impl RecordingHost {
         match clock {
             ClockId::Monotonic => s.monotonic = value,
             ClockId::Boottime => s.suspended = value.saturating_sub(s.monotonic),
-            ClockId::Realtime => s.realtime = value,
+            ClockId::Realtime => {
+                s.realtime = value;
+                self.sets
+                    .note(s.monotonic, crate::offset_of(value, s.monotonic));
+            }
         }
     }
     /// Interrupts the next wait without consulting the host clock.
@@ -540,6 +546,14 @@ impl Host for RecordingHost {
         #[cfg(not(target_arch = "wasm32"))]
         turns::take();
         Ok(self.lock().now(clock))
+    }
+    /// Every set of the realtime clock ([`Self::set_clock`]) is one; the
+    /// clocks start where they are first looked at.
+    fn realtime_sets(&self) -> Option<&crate::RealtimeSets> {
+        let s = self.lock();
+        self.sets
+            .start(s.monotonic, crate::offset_of(s.realtime, s.monotonic));
+        Some(&self.sets)
     }
     fn thread_cpu_time(&self) -> Result<u64, Errno> {
         // WebAssembly has no thread CPU time to measure.

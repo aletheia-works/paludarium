@@ -9062,13 +9062,25 @@ kernel.
 - A timerfd runs on `CLOCK_REALTIME`, `CLOCK_MONOTONIC` or
   `CLOCK_BOOTTIME`, with absolute and periodic settings. A read returns
   the expirations since the last one, and `poll` and `epoll` see it readable
-  once it has expired. An epoll lists it where its first expiry since the
-  epoll last looked puts it, at the expiry's time, as Linux's timer callback
-  wakes it then, even when the epoll first sees the expiry later: a
-  `CLOCK_REALTIME` or `CLOCK_BOOTTIME` timer's expiry is placed on the
-  monotonic clock by how far its clock was ahead when it was last looked
-  at. `TFD_TIMER_CANCEL_ON_SET` is accepted, but the guest
-  cannot set the clock, so it never cancels. The alarm clocks run as
+  once it has expired. A relative time on `CLOCK_REALTIME` runs on the
+  monotonic clock, as Linux's timers make it, so a set of the clock does
+  not move it; one on `CLOCK_REALTIME_ALARM` stays on the realtime clock.
+  An epoll lists it where its first expiry since the epoll last looked
+  puts it, at the expiry's time, as Linux's timer callback wakes it then,
+  even when the epoll first sees the expiry later: a `CLOCK_REALTIME`
+  timer's expiry is placed on the monotonic clock across the sets of the
+  host's realtime clock since the epoll last looked, so one that a set
+  took past its time is listed at the set, and a `CLOCK_BOOTTIME` one by
+  how far its clock was ahead when it was last looked at. An absolute
+  timer on `CLOCK_REALTIME` or `CLOCK_REALTIME_ALARM` armed with
+  `TFD_TIMER_CANCEL_ON_SET` is canceled when the host's realtime clock is
+  set to another offset from the monotonic clock than the one the timer
+  last saw (its creation's, or its last cancel's): it reads as ready, and
+  a read fails with `ECANCELED` once, as does a `timerfd_settime` that
+  arms it again before that read. The guest itself cannot set the clock.
+  A Linux host tells of each set as it happens, through a timerfd of its
+  own armed the same way; elsewhere the two clocks are compared as the
+  timers are looked at (see [Limitations](./limitations)). The alarm clocks run as
   `CLOCK_REALTIME` and `CLOCK_BOOTTIME` and need `CAP_WAKE_ALARM`
   (`EPERM`, after unknown flags give `EINVAL`).
 

@@ -1442,12 +1442,21 @@ paludarium は、まだ若いプロジェクトです。次のことは、今は
     `adjtimex` は `EPERM` を返しますが、ここでは Linux が起動したときの状態を読みます。補助の
     時計（`CLOCK_AUX`）は、`/sys/kernel/time/aux_clocks` がないので有効にできず、Linux の
     起動時と同じく無効のままです（[機能](./features.md)を参照）。
-  - ホストの時計が設定されたときや、ホストがサスペンドしたとき、エミュレータはそのときには
-    気づきません。epoll が後で気づいた `CLOCK_REALTIME` と `CLOCK_BOOTTIME` の timerfd の
-    満了は、前に見たときにタイマーの時計が単調時計からどれだけ進んでいたかで準備リストに
-    並べるので、その間にホストの時計が動いていれば、Linux とは違う場所に並びます。また、
-    ホストの realtime の時計が設定されても、`TFD_TIMER_CANCEL_ON_SET` は `ECANCELED` で
-    タイマーを取り消しません。Linux は取り消します。実装中です。
+  - ホストの realtime の時計の設定にそのときに気づくのは、Linux のホストだけです。ほかの
+    ホストでは、タイマーを見るときに realtime の時計と単調時計を比べて気づくので、1 ms
+    （`Date.now()` と `performance.now()` がミリ秒で数える WebAssembly では 2 ms）未満の設定や、
+    前に見てからの時間の 1000 分の 1 未満の設定には気づきません。Linux はどの設定でも
+    `TFD_TIMER_CANCEL_ON_SET` の timerfd を取り消します。ブラウザーはページに時計の設定を
+    知らせないので、WebAssembly は比べる形のままです。macOS と Windows では、ホスト自身の
+    設定の知らせを使う予定です。`CLOCK_REALTIME` の絶対時刻の POSIX タイマー（`timer_settime`）は、
+    設定したときから単調時計で持つので、時計が設定されても動きません。`CLOCK_REALTIME_ALARM` と
+    `CLOCK_TAI` の相対時刻のタイマーも動きません。Linux はどちらも動かします。`CLOCK_REALTIME` の
+    相対時刻の `clock_nanosleep` は設定で動きますが、Linux は単調時計で動かします。ホストが
+    サスペンドしたとき、epoll が後で気づいた `CLOCK_BOOTTIME` の timerfd の満了は、前に見たときに
+    タイマーの時計が単調時計からどれだけ進んでいたかで準備リストに並べますが、Linux はその時刻に
+    並べます。timerfd の ioctl `TFD_IOC_SET_TICKS` はありません。実装中です。ゲストも CI の
+    ランナーのユーザーも時計を設定できないので、どれもネイティブでの実行とは比べず、偽のホストの
+    時計を設定する単体テストで確かめています。
   - ホストの I/O ポートは使えません。レベル 0 を超える `iopl` と、ポートを使えるようにする
     `ioperm` は、`CAP_SYS_RAWIO` を持つ呼び出し元にも、ポートへのアクセスをロックダウンした
     カーネルと同じく `EPERM` を返します。ロックダウンのない Linux は許します。プロセス

@@ -1834,15 +1834,27 @@ still follow 7.0 and are moving to master
     the state Linux starts with. The auxiliary clocks (`CLOCK_AUX`) cannot
     be turned on, as there is no `/sys/kernel/time/aux_clocks`, so they
     stay off, as they start on Linux (see [Features](./features.md)).
-  - When the host's clock is set, or the host is suspended, the emulator
-    does not see it as it happens. A `CLOCK_REALTIME` or `CLOCK_BOOTTIME`
-    timerfd's expiry that an epoll notices later is placed on its ready
-    list by how far the timer's clock was ahead of the monotonic one when
-    it was last looked at, so where the host's clock moved in between,
-    Linux places it at its own time and this does not; and
-    `TFD_TIMER_CANCEL_ON_SET` never cancels a timer with `ECANCELED` when
-    the host's realtime clock is set, where Linux does. This is being
-    implemented.
+  - A set of the host's realtime clock is seen as it happens only on a
+    Linux host. Elsewhere it is seen by comparing the realtime clock with
+    the monotonic one as timers are looked at, so a set by less than 1 ms
+    (2 ms in WebAssembly, whose `Date.now()` and `performance.now()` count
+    milliseconds), or by less than a thousandth of the time since the last
+    look, is not seen, where Linux cancels a `TFD_TIMER_CANCEL_ON_SET`
+    timerfd for any set. A browser tells a page of no set of its clock, so
+    WebAssembly keeps the comparison; on macOS and Windows the host's own
+    notices of a set are to be used. An absolute `CLOCK_REALTIME` POSIX
+    timer (`timer_settime`) is kept on the monotonic clock from when it is
+    armed, so a set does not move it, and neither does a set move a
+    relative one on `CLOCK_REALTIME_ALARM` or `CLOCK_TAI`, where Linux moves
+    both; a relative `clock_nanosleep` on `CLOCK_REALTIME` is moved by a
+    set, where Linux runs it on the monotonic clock. When the host is
+    suspended, a `CLOCK_BOOTTIME` timerfd's expiry that an epoll notices
+    later is placed on its ready list by how far the timer's clock was
+    ahead of the monotonic one when it was last looked at, where Linux
+    places it at its own time. The timerfd ioctl `TFD_IOC_SET_TICKS` is
+    not there. This is being implemented. As neither the guest nor the CI
+    runner's user can set the clock, none of it is compared with a native
+    run; unit tests that set a fake host's clock cover it.
   - The host's I/O ports cannot be used: `iopl` above level 0 and `ioperm`
     turning ports on give `EPERM` even to a caller with `CAP_SYS_RAWIO`, as
     a kernel locked down against port access gives, where Linux without

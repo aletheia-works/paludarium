@@ -1051,6 +1051,11 @@ mod signals_time_tests {
     include!("signals_time_tests.rs");
 }
 
+mod realtime_set_tests {
+    use super::*;
+    include!("realtime_set_tests.rs");
+}
+
 #[test]
 fn syscall_huge_bad_read_buffer() {
     let mut f = fixture();

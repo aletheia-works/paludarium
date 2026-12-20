@@ -158,6 +158,19 @@ impl Host for WasmHost {
         }
         Ok((value * 1_000_000.0) as u64)
     }
+    /// The browser tells no set of its clock, so each look compares
+    /// `Date.now()` with `performance.now()`: both count milliseconds, so a
+    /// change of 2 ms or more is a set, and a smaller one is not seen.
+    fn realtime_sets(&self) -> Option<&crate::RealtimeSets> {
+        static SETS: crate::RealtimeSets = crate::RealtimeSets::new();
+        if let (Ok(realtime), Ok(monotonic)) = (
+            self.clock(ClockId::Realtime),
+            self.clock(ClockId::Monotonic),
+        ) {
+            SETS.look(monotonic, crate::offset_of(realtime, monotonic), 2_000_000);
+        }
+        Some(&SETS)
+    }
     fn wait_until(
         &self,
         clock: ClockId,

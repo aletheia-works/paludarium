@@ -52,6 +52,8 @@ pub mod testing;
 #[cfg(target_arch = "wasm32")]
 pub mod wasm_net;
 pub use clock::{ClockId, ThreadCpuClock, WaitOutcome};
+mod realtime_sets;
+pub use realtime_sets::{RealtimeSet, RealtimeSets, offset_of};
 
 /// Whether the guest thread a host thread runs is blocked in a wait of the
 /// host ([`Host::wait_on`], [`Host::wait_until`]): what `/proc` shows as
@@ -422,6 +424,12 @@ pub trait Host: Send + Sync {
     fn ntp_state(&self) -> Option<NtpState> {
         None
     }
+    /// The sets of the host's realtime clock noticed so far, as Linux's
+    /// `clock_was_set` tells its timers ([`RealtimeSets`]); `None` where the
+    /// host does not keep them, and the kernel then sees none.
+    fn realtime_sets(&self) -> Option<&RealtimeSets> {
+        None
+    }
     /// Waits until a deadline while polling cancellation outside guest memory locks.
     fn wait_until(
         &self,
@@ -643,6 +651,9 @@ impl Host for NativeHost {
     /// state is the host's too.
     fn ntp_state(&self) -> Option<NtpState> {
         clock::native_ntp_state()
+    }
+    fn realtime_sets(&self) -> Option<&RealtimeSets> {
+        Some(clock::native_realtime_sets())
     }
     fn wait_until(
         &self,

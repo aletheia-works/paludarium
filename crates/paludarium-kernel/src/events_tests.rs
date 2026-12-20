@@ -8599,12 +8599,12 @@ fn an_epoll_watching_for_output_lists_tcp_connections_at_their_peers_ends() {
     assert_eq!(f.poll(e, 0), 0);
 }
 
-/// The `SIGIO` an `O_ASYNC` loopback socket gets for room waits for the
-/// low-water mark as well (`sk_stream_write_space`): segments that go
-/// while twice what stays unsent reaches the mark bring none, and the last
-/// one does.
+/// The `SIGIO` an `O_ASYNC` loopback socket gets for room comes once a poll
+/// found none, and a send forgets that (`tcp_sendmsg_locked` clears
+/// `SOCKWQ_ASYNC_NOSPACE`): corked under its low-water mark, two writes of
+/// a segment each go and bring none, nor does the rest going uncorked.
 #[test]
-fn an_async_loopback_socket_signals_room_below_its_low_water_mark() {
+fn a_send_forgets_that_a_poll_found_no_room() {
     let mut f = network_fixture(&[]);
     f.thread.state.signal_mask = 1 << 39;
     let call = |f: &mut Fixture, number: u64, given: &[u64]| {
@@ -8671,6 +8671,83 @@ fn an_async_loopback_socket_signals_room_below_its_low_water_mark() {
     assert_eq!(room_signals(&f), 0);
     // Uncorked, they go too.
     assert_eq!(tcp_option(&mut f, client, 3, 0), 0);
+    assert_eq!(room_signals(&f), 0);
+}
+
+/// The `SIGIO` an `O_ASYNC` loopback socket gets for room waits for the
+/// low-water mark (`sk_stream_write_space`): with a poll that found none,
+/// bytes the peer's window lets go while twice what stays unsent reaches
+/// the mark bring none, and the last of them one.
+#[test]
+fn an_async_loopback_socket_signals_room_below_its_low_water_mark() {
+    let mut f = network_fixture(&[]);
+    f.thread.state.signal_mask = 1 << 39;
+    let call = |f: &mut Fixture, number: u64, given: &[u64]| {
+        let mut args = [0; 6];
+        args[..given.len()].copy_from_slice(given);
+        f.ret(number, args)
+    };
+    let room_signals = |f: &Fixture| {
+        std::iter::from_fn(|| f.kernel.group.take_process_signal(1 << 39))
+            .filter_map(|signal| signal.queued)
+            .map(|info| i32::from_le_bytes(info[8..12].try_into().unwrap()))
+            .filter(|&code| code == 2)
+            .count()
+    };
+    let option = |f: &mut Fixture, fd: u64, level: u64, name: u64, value: i32| {
+        f.mem
+            .write(GuestAddr(DATA + 0x200), &value.to_le_bytes())
+            .unwrap();
+        call(f, 54, &[fd, level, name, DATA + 0x200, 4])
+    };
+    let unsent = |f: &mut Fixture, fd: u64| {
+        f.mem
+            .write(GuestAddr(DATA + 0x208), &232u32.to_le_bytes())
+            .unwrap();
+        assert_eq!(call(f, 55, &[fd, 6, 11, DATA + 0x300, DATA + 0x208]), 0);
+        let mut raw = [0; 4];
+        f.mem.read(GuestAddr(DATA + 0x300 + 144), &mut raw).unwrap();
+        u32::from_le_bytes(raw)
+    };
+    // The server's small receive buffer holds the client's bytes back.
+    let (listener, port) = loopback_listener(&mut f, 8);
+    assert_eq!(option(&mut f, listener, 1, 8, 2304), 0);
+    let client = loopback_client(&mut f, port);
+    let server = call(&mut f, 43, &[listener]);
+    assert!(server < 1024, "{server:#x}");
+    assert_eq!(option(&mut f, client, 6, 1, 1), 0);
+    assert_eq!(call(&mut f, 72, &[client, 8, 1]), 0);
+    assert_eq!(call(&mut f, 72, &[client, 10, 40]), 0);
+    assert_eq!(call(&mut f, 72, &[client, 4, 0o20000 | 0x800]), 0);
+    f.mem.write(GuestAddr(DATA + 0x1000), &[7u8; 4096]).unwrap();
+    for _ in 0..2 {
+        assert_eq!(call(&mut f, 44, &[client, DATA + 0x1000, 4096, 0x40]), 4096);
+    }
+    let held = unsent(&mut f, client);
+    assert!(held > 1000, "{held}");
+    // At a mark of 1000 the socket is not writable, which a poll finds.
+    assert_eq!(option(&mut f, client, 6, 25, 1000), 0);
+    assert_eq!(readable(&mut f, client) & crate::events::OUT, 0);
+    room_signals(&f);
+    // The server reads a little at a time, until its window lets some go:
+    // more than half the mark stays behind.
+    let mut left = held;
+    for _ in 0..8 {
+        assert!(call(&mut f, 0, &[server, DATA + 0x3000, 512]) > 0);
+        left = unsent(&mut f, client);
+        if left < held {
+            break;
+        }
+    }
+    assert!(left < held && left * 2 >= 1000, "{held} {left}");
+    assert_eq!(room_signals(&f), 0);
+    // It reads the rest, and the last bytes go.
+    let mut read = 0;
+    while unsent(&mut f, client) > 0 && read < 64 {
+        call(&mut f, 0, &[server, DATA + 0x3000, 4096]);
+        read += 1;
+    }
+    assert_eq!(unsent(&mut f, client), 0);
     assert_eq!(room_signals(&f), 1);
 }
 

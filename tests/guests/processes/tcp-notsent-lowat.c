@@ -8,8 +8,14 @@
    and once the bytes are sent. Last, the SIGIO an O_ASYNC client gets for
    room: corked with 200 bytes under a mark of 250, which a poll finds not
    writable, two writes of a segment each (tcpi_snd_mss) go and leave more
-   than half the mark behind, which brings none; uncorked, the rest goes
-   and one comes (sk_stream_write_space). */
+   than half the mark behind; uncorked, the rest goes. Each write forgot
+   that the poll found no room (tcp_sendmsg_locked clears
+   SOCKWQ_ASYNC_NOSPACE), so none comes. Then a client whose server's
+   small receive buffer holds its bytes back: a poll finds it not writable
+   under a mark of 1000; the server reads a little at a time until its
+   window lets some go, which leaves more than half the mark unsent and
+   brings none, and then the rest, whose last bytes bring one
+   (sk_stream_write_space). */
 #define _GNU_SOURCE
 #include <arpa/inet.h>
 #include <errno.h>
@@ -77,6 +83,59 @@ static int room_signals(long ms) {
         wait.tv_nsec = 0;
     }
     return count;
+}
+static unsigned unsent(int fd) {
+    struct tcp_info state;
+    socklen_t state_len = sizeof state;
+    memset(&state, 0, sizeof state);
+    getsockopt(fd, IPPROTO_TCP, TCP_INFO, &state, &state_len);
+    return state.tcpi_notsent_bytes;
+}
+static void window_room(void) {
+    int listener = socket(AF_INET, SOCK_STREAM, 0);
+    struct sockaddr_in here = {.sin_family = AF_INET, .sin_addr.s_addr = htonl(INADDR_LOOPBACK)};
+    socklen_t size = sizeof here;
+    struct sockaddr *at = (void *)&here;
+    int small = 2304;
+    setsockopt(listener, SOL_SOCKET, SO_RCVBUF, &small, sizeof small);
+    bind(listener, at, size);
+    listen(listener, 1);
+    getsockname(listener, at, &size);
+    int client = socket(AF_INET, SOCK_STREAM, 0);
+    long joined = result(connect(client, at, size));
+    int server = accept(listener, NULL, NULL);
+    int on = joined == 0;
+    setsockopt(client, IPPROTO_TCP, TCP_NODELAY, &on, sizeof on);
+    fcntl(client, F_SETOWN, getpid());
+    fcntl(client, F_SETSIG, 40);
+    fcntl(client, F_SETFL, O_ASYNC | O_NONBLOCK);
+    static char bytes[4096];
+    memset(bytes, 'w', sizeof bytes);
+    long wrote = result(write(client, bytes, sizeof bytes));
+    wrote += result(write(client, bytes, sizeof bytes));
+    usleep(20000);
+    unsigned held = unsent(client);
+    mark(client, 1000);
+    int out = writable(client);
+    room_signals(0);
+    unsigned left = held;
+    for (int i = 0; i < 16 && left >= held; i++) {
+        read(server, bytes, 512);
+        usleep(20000);
+        left = unsent(client);
+    }
+    int during = room_signals(0);
+    for (int i = 0; i < 64 && unsent(client) > 0; i++) {
+        read(server, bytes, sizeof bytes);
+        usleep(20000);
+    }
+    int last = room_signals(2000);
+    printf("window: wrote %ld, held over 1000 %d, out %d, some went %d, half the mark left %d, "
+           "signals %d, last %d\n",
+           wrote, held > 1000, out, left < held, left * 2 >= 1000, during, last);
+    close(client);
+    close(server);
+    close(listener);
 }
 static void async_room(void) {
     sigset_t set;
@@ -230,5 +289,6 @@ int main(void) {
     close(server);
     close(listener);
     async_room();
+    window_room();
     return 0;
 }

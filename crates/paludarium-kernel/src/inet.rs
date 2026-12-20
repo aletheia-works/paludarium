@@ -3791,6 +3791,12 @@ impl Signals {
             self.send(Reason::Out);
         }
     }
+    /// `sk_clear_bit(SOCKWQ_ASYNC_NOSPACE)`, as each send on a TCP
+    /// connection makes it: room after it signals only once a write or poll
+    /// finds none again.
+    fn sending(&self) {
+        self.no_space.store(false, Ordering::SeqCst);
+    }
     /// `sk_set_bit(SOCKWQ_ASYNC_NOSPACE)`, which acts only with `O_ASYNC`.
     fn full(&self) {
         if self.on() {
@@ -4847,6 +4853,11 @@ impl InetSocket {
         // a connection open for sending: a shut or failed one gives its
         // error first, as `tcp_sendmsg_locked` checks those before room.
         let sending = was_open && !stream.readiness().write_closed;
+        // `tcp_sendmsg_locked` forgets, before it sends, that a write or
+        // poll found no room.
+        if sending {
+            self.signals.sending();
+        }
         let takes = if sending {
             self.lowat_takes(&s, bytes.len())
         } else {

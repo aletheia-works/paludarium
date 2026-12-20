@@ -50,6 +50,11 @@ pub(crate) struct Tif {
     /// Its process is the init of a nested PID namespace, as its
     /// [`Targets`] say.
     unkillable: AtomicBool,
+    /// A run of its guest code is to end at the next look
+    /// ([`Self::run_stop`]): what Linux's `kick_process` does to a running
+    /// task by an interrupt, as a signal wakes it or the emulator
+    /// interrupts it.
+    kick: AtomicBool,
 }
 
 impl Tif {
@@ -182,13 +187,26 @@ impl Tif {
     /// `signal_wake_up`.
     fn wake_up(&self) {
         self.set_look();
+        self.kick();
         self.wake.store(true, Ordering::SeqCst);
     }
     /// `complete_signal` of signal `number`, directed at this thread.
     pub(crate) fn complete(&self, number: i32) {
         if number == 9 || self.wants(signals::bit(number)) {
             self.set_look();
+            self.kick();
         }
+    }
+    /// Ends a run of its guest code at the next look, as Linux's
+    /// `kick_process` does.
+    pub(crate) fn kick(&self) {
+        self.kick.store(true, Ordering::SeqCst);
+    }
+    /// What its runs of guest code look at to end early: set by
+    /// [`Self::kick`], and cleared by the thread before it looks at its
+    /// signals.
+    pub(crate) fn run_stop(&self) -> &AtomicBool {
+        &self.kick
     }
 }
 
@@ -511,6 +529,29 @@ impl std::fmt::Debug for Seat {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A signal the thread takes ends its run, as Linux's `signal_wake_up`
+    /// kicks a running task; one it blocks does not, and SIGKILL always
+    /// does.
+    #[test]
+    fn a_signal_the_thread_takes_ends_its_run() {
+        let tif = Tif::default();
+        tif.set_blocked(signals::bit(10));
+        tif.complete(10);
+        assert!(!tif.run_stop().load(Ordering::SeqCst));
+        tif.complete(12);
+        assert!(tif.run_stop().load(Ordering::SeqCst));
+        tif.run_stop().store(false, Ordering::SeqCst);
+        tif.set_blocked(u64::MAX);
+        tif.complete(9);
+        assert!(tif.run_stop().load(Ordering::SeqCst));
+        // One for the process that this thread is chosen for.
+        let targets = Targets::default();
+        let chosen = Arc::new(Tif::default());
+        targets.add(7, &chosen);
+        targets.complete(15, Sent::Leader);
+        assert!(chosen.run_stop().load(Ordering::SeqCst));
+    }
 
     #[test]
     fn an_uninterruptible_wait_is_one_until_its_guard_goes() {

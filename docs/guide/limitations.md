@@ -2345,6 +2345,13 @@ still follow 7.0 and are moving to master
 - **Signals ignored at the start**: in WebAssembly and on a Windows host no
   signal starts ignored, where Linux's `execve` keeps the ones the program
   was started with ignored.
+- **A signal to a running thread**: being implemented. Linux interrupts a
+  task that runs user code as soon as a signal it takes is sent to it.
+  Here the thread
+  that runs guest code looks for one at the end of each block the JIT
+  runs, and every 4,096 instructions in the interpreter, so the signal
+  comes up to that much later. The same holds for a kill of the emulator
+  (`Session::kill`).
 - **Notification pipes**: there are no watch queues, so `pipe2` and
   io_uring's `IORING_OP_PIPE` with `O_NOTIFICATION_PIPE` give `EINVAL`,
   where Linux built with `CONFIG_WATCH_QUEUE` makes a pipe that key and

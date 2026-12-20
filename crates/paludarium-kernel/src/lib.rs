@@ -2092,6 +2092,15 @@ impl Kernel {
         }
     }
 
+    /// What a run of the thread's guest code looks at to end early: set
+    /// as a signal wakes the thread or the emulator interrupts it, as
+    /// Linux's `kick_process` interrupts a running task. The thread clears
+    /// it before each [`Self::checkpoint`], which takes in what set it.
+    #[must_use]
+    pub fn run_stop(&self) -> &std::sync::atomic::AtomicBool {
+        self.inbox.tif().run_stop()
+    }
+
     /// Delivers an unblocked pending signal at a CPU/Kernel boundary.
     pub fn checkpoint(&mut self, thread: &mut Thread, mem: &AddressSpace) -> Next {
         let next = self.checkpoint_once(thread, mem);

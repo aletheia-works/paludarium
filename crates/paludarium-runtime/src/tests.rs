@@ -110,6 +110,43 @@ fn kill_stops_an_endless_guest_at_a_budget_boundary() {
     assert_eq!(result, Ok(ExitStatus::Signaled(signal::SIGKILL)));
 }
 
+/// A signal (SIGTERM) sent to a thread running guest code ends its run at once, as
+/// Linux interrupts a running task: with no budget to end the run, the
+/// signal still takes the endless guest down.
+#[test]
+fn a_signal_reaches_a_guest_that_runs_without_end() {
+    let host = Arc::new(RecordingHost::new());
+    let s = Arc::new(session(&[0xeb, 0xfe], host).with_budget(u64::MAX));
+    let (done, finished) = std::sync::mpsc::channel();
+    {
+        let s = Arc::clone(&s);
+        std::thread::spawn(move || done.send(s.run()));
+    }
+    std::thread::sleep(Duration::from_millis(50));
+    s.signal(15).unwrap();
+    let result = finished.recv_timeout(Duration::from_secs(20));
+    if result.is_err() {
+        s.kill();
+    }
+    assert_eq!(result, Ok(Ok(ExitStatus::Signaled(15))));
+}
+
+/// A kill reaches a thread that runs without end through the same stop.
+#[test]
+fn kill_reaches_a_guest_that_runs_without_end() {
+    let host = Arc::new(RecordingHost::new());
+    let s = Arc::new(session(&[0xeb, 0xfe], host).with_budget(u64::MAX));
+    let (done, finished) = std::sync::mpsc::channel();
+    {
+        let s = Arc::clone(&s);
+        std::thread::spawn(move || done.send(s.run()));
+    }
+    std::thread::sleep(Duration::from_millis(50));
+    s.kill();
+    let result = finished.recv_timeout(Duration::from_secs(20));
+    assert_eq!(result, Ok(Ok(ExitStatus::Signaled(signal::SIGKILL))));
+}
+
 #[test]
 fn rejects_unsupported_host_mounts_and_missing_programs() {
     let host: Arc<dyn Host> = Arc::new(RecordingHost::new());

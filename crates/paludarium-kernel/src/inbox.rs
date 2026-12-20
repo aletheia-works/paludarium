@@ -363,6 +363,7 @@ impl SignalInbox {
         // Only the owning worker may acknowledge a control notification.
         // A different worker draining process signals must not erase it.
         self.control_wake.store(true, Ordering::SeqCst);
+        self.tif.kick();
         self.wake.store(true, Ordering::SeqCst);
         self.notify_listeners();
     }
@@ -386,6 +387,7 @@ impl SignalInbox {
         let _queue = self.queue.lock().unwrap_or_else(PoisonError::into_inner);
         self.notify.store(true, Ordering::SeqCst);
         if remote {
+            self.tif.kick();
             self.wake.store(true, Ordering::SeqCst);
             self.notify_listeners();
         }

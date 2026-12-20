@@ -125,6 +125,9 @@ impl Execution {
                 self.processes
                     .stop_all(ExitStatus::Signaled(signal::SIGKILL));
             }
+            // Cleared before the signals are looked at, so that one sent
+            // from here on ends the run that follows.
+            kernel.run_stop().store(false, Ordering::SeqCst);
             // A thread with rseq takes a virtual CPU before it runs.
             let next = match kernel.checkpoint(thread, memory) {
                 Next::Resume => kernel.enter_cpu(thread, memory),
@@ -172,7 +175,7 @@ impl Execution {
                         maximum_block: 64,
                         cache_rejections: self.cache.cache_rejections(),
                     },
-                    &self.kill,
+                    kernel.run_stop(),
                     |state, instruction, deterministic_rejection| {
                         if !self.cache.eligible(instruction) {
                             *deterministic_rejection = true;
@@ -195,10 +198,16 @@ impl Execution {
                     budget,
                     &mut decode,
                     compiler.as_ref(),
-                    &self.kill,
+                    kernel.run_stop(),
                 )
             } else {
-                run_cached_until(&mut thread.cpu, memory, budget, &mut decode, &self.kill)
+                run_cached_until(
+                    &mut thread.cpu,
+                    memory,
+                    budget,
+                    &mut decode,
+                    kernel.run_stop(),
+                )
             };
             // One instruction at a time with the trap flag (set before the
             // run or by it) or a tracer's breakpoints, or ended early by a
@@ -206,7 +215,7 @@ impl Execution {
             if traced
                 || breakpoints.is_some()
                 || thread.cpu.rflags & flag::TF != 0
-                || self.kill.load(Ordering::Relaxed)
+                || kernel.run_stop().load(Ordering::Relaxed)
             {
                 kernel.run_cut_short();
             }

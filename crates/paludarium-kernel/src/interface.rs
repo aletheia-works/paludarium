@@ -1417,6 +1417,9 @@ pub(crate) struct Addresses {
     /// IPv4's `fib_multipath_use_neigh`: a multipath route's lookups pass
     /// over a hop whose gateway's neighbour is not valid ([`Self::path4`]).
     pub use_neigh4: bool,
+    /// IPv4's `tcp_shrink_window`, which a loopback connection's receiver
+    /// reads each time it chooses its window.
+    pub shrink_window: std::sync::Arc<std::sync::atomic::AtomicBool>,
     /// IPv6's `auto_flowlabels`: 0 to 3, 1 (`IP6_DEFAULT_AUTO_FLOW_LABELS`)
     /// as a namespace starts.
     pub auto_flowlabels6: u8,
@@ -1536,6 +1539,7 @@ impl Addresses {
             multipath4: crate::multipath::Policy::default(),
             multipath6: crate::multipath::Policy::default(),
             use_neigh4: false,
+            shrink_window: std::sync::Arc::default(),
             auto_flowlabels6: 1,
             default_ttl4: 64,
         }

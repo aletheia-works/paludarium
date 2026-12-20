@@ -801,3 +801,30 @@ fn a_request_is_dropped_by_a_reset_or_in_time() {
     r.write(5);
     assert_eq!(r.flows.verdict(0), Some(Verdict::Reset));
 }
+
+/// Data sent again into a window shrunk to nothing, while something waits
+/// to be read, is dropped as the window takes none of it
+/// (`TCPZeroWindowDrop`), as Linux master drops it: it ends within the
+/// furthest window offered (`rcv_mwnd_seq`), so `tcp_sequence` lets it on
+/// to `tcp_data_queue`. 7.0 dropped it there, uncounted, as it ended past
+/// the window last offered: not compared with the CI's kernel.
+#[test]
+fn data_sent_again_into_a_shut_window_counts_as_dropped_there() {
+    let mut r = Run::new();
+    r.flows.window(1, 1000, r.now);
+    r.write(100);
+    // Something waits to be read.
+    r.flows.room(1, 1_000_000, false);
+    r.filter(1, Some(|s| (s.len == 0 || s.start != 100).then_some(s.len)));
+    r.write(100);
+    r.filter(1, None);
+    r.flows.window(1, 100, r.now);
+    r.flows.take_counted_ext();
+    let (len, _) = r.until(400);
+    assert_eq!(len, 0);
+    let [_, receiver] = r.flows.take_counted_ext();
+    assert!(
+        receiver.contains(&(crate::snmp::TcpExt::ZeroWindowDrop, 1)),
+        "{receiver:?}"
+    );
+}

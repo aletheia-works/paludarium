@@ -248,7 +248,7 @@ impl Directory {
 /// ([`crate::netconf`]): `ipv4/fib_multipath_hash_seed`, and each family's
 /// `fib_multipath_hash_policy` and `fib_multipath_hash_fields`
 /// ([`crate::multipath`]), `ipv4/fib_multipath_use_neigh`, `ipv4/ip_forward` (`all`'s forwarding),
-/// `ipv4/ip_default_ttl`, `ipv6/auto_flowlabels`, ICMP's limits
+/// `ipv4/ip_default_ttl`, `ipv4/tcp_shrink_window`, `ipv6/auto_flowlabels`, ICMP's limits
 /// ([`crate::inet::icmp_limit`]: `ipv4/icmp_msgs_burst`,
 /// `icmp_msgs_per_sec`, `icmp_ratelimit` and `icmp_ratemask`, and
 /// `ipv6/icmp/ratelimit` and `ratemask`),
@@ -266,6 +266,8 @@ pub(crate) enum Net {
     HashFields(bool),
     /// `fib_multipath_use_neigh`.
     UseNeigh,
+    /// `tcp_shrink_window`.
+    ShrinkWindow,
     /// IPv6's `auto_flowlabels`.
     AutoFlowlabels,
     /// IPv4's `ip_default_ttl`.
@@ -1365,6 +1367,7 @@ fn net_entry(rest: &[u8], network: &crate::inet::Network) -> Option<Entry> {
         b"/ipv6/icmp/ratelimit" => return Some(Entry::Net(Net::IcmpRatelimit(true))),
         b"/ipv6/icmp/ratemask" => return Some(Entry::Net(Net::IcmpRatemask6)),
         b"/ipv4/ip_forward" => return Some(Entry::Net(Net::IpForward)),
+        b"/ipv4/tcp_shrink_window" => return Some(Entry::Net(Net::ShrinkWindow)),
         _ => {}
     }
     let (v6, rest) = if let Some(rest) = rest.strip_prefix(b"/ipv4/conf/") {
@@ -1542,6 +1545,7 @@ fn entries_of(directory: Directory, network: Option<&crate::inet::Network>) -> V
             (b"icmp_ratemask", DT_REG),
             (b"ip_default_ttl", DT_REG),
             (b"ip_forward", DT_REG),
+            (b"tcp_shrink_window", DT_REG),
         ],
         Directory::Ipv6 => vec![
             (b"auto_flowlabels", DT_REG),
@@ -1691,6 +1695,7 @@ fn child(
             b"icmp_ratelimit" => Some(Entry::Net(Net::IcmpRatelimit(false))),
             b"icmp_ratemask" => Some(Entry::Net(Net::IcmpRatemask)),
             b"ip_forward" => Some(Entry::Net(Net::IpForward)),
+            b"tcp_shrink_window" => Some(Entry::Net(Net::ShrinkWindow)),
             _ => None,
         },
         Directory::Ipv6 => match name {
@@ -2202,6 +2207,7 @@ fn net_line(network: &crate::inet::Network, file: Net) -> Vec<u8> {
         Net::HashPolicy(v6) => u32::from(policy(v6).policy),
         Net::HashFields(v6) => policy(v6).fields,
         Net::UseNeigh => u32::from(addresses.use_neigh4),
+        Net::ShrinkWindow => u32::from(addresses.shrink_window.load(Ordering::SeqCst)),
         Net::AutoFlowlabels => u32::from(addresses.auto_flowlabels6),
         Net::DefaultTtl => u32::from(addresses.default_ttl4),
         _ => {
@@ -2263,6 +2269,7 @@ fn net_value(network: &crate::inet::Network, file: Net) -> i32 {
         | Net::HashPolicy(_)
         | Net::HashFields(_)
         | Net::UseNeigh
+        | Net::ShrinkWindow
         | Net::AutoFlowlabels
         | Net::DefaultTtl
         | Net::IcmpRatelimit(_)
@@ -2285,6 +2292,7 @@ fn net_value(network: &crate::inet::Network, file: Net) -> i32 {
         | Net::HashPolicy(_)
         | Net::HashFields(_)
         | Net::UseNeigh
+        | Net::ShrinkWindow
         | Net::AutoFlowlabels
         | Net::DefaultTtl => 0,
         Net::IcmpRatelimit(_)
@@ -2598,7 +2606,8 @@ impl NetFile {
     ///   rest too and left the file where it was); so do
     ///   `fib_multipath_hash_policy` (0 to 3, `proc_dou8vec_minmax`) and
     ///   `fib_multipath_hash_fields` (1 to 0xfff), and
-    ///   `fib_multipath_use_neigh` (0 or 1, `proc_dou8vec_minmax`), and
+    ///   `fib_multipath_use_neigh` and `tcp_shrink_window` (0 or 1,
+    ///   `proc_dou8vec_minmax`), and
     ///   IPv6's `auto_flowlabels` (0 to 3, `proc_dou8vec_minmax`), and
     ///   IPv4's `ip_default_ttl` (1 to 255, `proc_dou8vec_minmax`), `EINVAL`
     ///   out of range.
@@ -2664,6 +2673,18 @@ impl NetFile {
                     return Err(Errno::EINVAL);
                 }
                 self.network.addresses().use_neigh4 = value == 1;
+                advance(position, taken)
+            }
+            Net::ShrinkWindow => {
+                if *position != 0 {
+                    return advance(position, buf.len());
+                }
+                let (value, taken) = parse_unsigned(buf)?;
+                if value > 1 {
+                    return Err(Errno::EINVAL);
+                }
+                let shrink = &self.network.addresses().shrink_window;
+                shrink.store(value == 1, Ordering::SeqCst);
                 advance(position, taken)
             }
             Net::AutoFlowlabels => {
@@ -3931,6 +3952,7 @@ mod tests {
             Net::HashFields(false),
             Net::HashFields(true),
             Net::UseNeigh,
+            Net::ShrinkWindow,
             Net::AutoFlowlabels,
             Net::DefaultTtl,
         ] {

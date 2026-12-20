@@ -163,8 +163,8 @@ paludarium は、まだ若いプロジェクトです。次のことは、今は
   値を書くと、4 つのどれも設定しません（242bac52294e）。7.0 ではその前の値を設定します。
   符号なしの `int` の sysctl（`fs.nr_open`、`fs.pipe-max-size`、`fib_multipath_hash_seed`、
   `fib_multipath_hash_policy`、`fib_multipath_hash_fields`、`fib_multipath_use_neigh`、
-  `auto_flowlabels`、`ip_default_ttl`）への書き込みは、読んだバイト数を返し、ファイルの位置を
-  その後ろへ進めます（b96b5c6708ea）。7.0 では書いた長さをすべて返し、位置を動かしません。
+  `tcp_shrink_window`、`auto_flowlabels`、`ip_default_ttl`）への書き込みは、読んだバイト数を返し、
+  ファイルの位置をその後ろへ進めます（b96b5c6708ea）。7.0 では書いた長さをすべて返し、位置を動かしません。
   `icmp_ratelimit` と IPv6 の `icmp/ratelimit` は、負の値を書いたとおりに読み返し（e955f14fa846）、`INT_MAX` を
   超える値を拒みます（`EINVAL`、afdf35cfae0d）。7.0 では、負の値は大きな数に見え、超える値は
   32 ビットに切ります。これらは単体テストで
@@ -521,10 +521,11 @@ paludarium は、まだ若いプロジェクトです。次のことは、今は
   - ループバックでゲストが設定した `SO_SNDBUF` と `SO_RCVBUF` は、接続のバッファを
     おおまかに決めるだけです（[ループバックのサーバー](./features#loopback-servers)）。
     Linux はセグメントごとの余分も数えるので、誰も読まない送り手が待つまでに入る
-    バイト数は違います。ループバックの受け手が示すウィンドウは、空きを超えません。
-    Linux のウィンドウは、切り上げでウィンドウスケールの 1 刻み未満だけ、またはあとで
-    小さい `SO_RCVBUF` を設定したときに空きを超えることがあり、入らない分は捨てて、
-    送り手に送り直させます。これは実装中です。設定しない側は 256 KiB で、Linux は接続を
+    バイト数は違い、受け手が空きを超えたものを捨てる位置も違います。受け手がこれまでで最も
+    先まで示したウィンドウの中で終わり、最後に示したウィンドウを超えるデータは、そこで捨てた
+    ものとして数えます（`TCPZeroWindowDrop`）。Linux master と同じで（`rcv_mwnd_seq`）、7.0 は
+    読まれるのを待つものがあれば数えずに捨てます。CI のカーネルは master と違うので、単体テストで
+    確かめます。設定しない側は 256 KiB で、Linux は接続を
     調整しながら（メガバイト単位まで）大きくします。
   - `tcp_info`（`TCP_INFO`、`INET_DIAG_INFO`）は、ループバックが運んだものを Linux と同じく
     数えたものを持ちます。状態、オプション、ウィンドウスケール、リスナーのキュー、送った
@@ -2034,7 +2035,8 @@ paludarium は、まだ若いプロジェクトです。次のことは、今は
   フィルターを 2 にします）。ファイルのない `accept_local`、`send_redirects`、
   `shared_media`、`route_localnet` は組み込みの値とします。`/proc/sys/net` にあるのは、`ip_forward`、
   `fib_multipath_hash_seed`、`fib_multipath_hash_policy`、`fib_multipath_hash_fields`、
-  `fib_multipath_use_neigh`、`auto_flowlabels`、`ip_default_ttl`、ICMP の制限（`icmp_msgs_per_sec` と
+  `fib_multipath_use_neigh`、`tcp_shrink_window`、`auto_flowlabels`、`ip_default_ttl`、ICMP の制限
+  （`icmp_msgs_per_sec` と
   `icmp_msgs_burst` の初めの値は Linux master の 10000 で、7.0 では 1000 と 50 です。差分テストは 7.0 で
   動くので、単体テストで確かめます）と、`all`、`default`、`lo`、veth の端の
   `forwarding`、`rp_filter`、`accept_dad`、`disable_ipv6`、`hop_limit` だけで、Linux にはもっとたくさんあります。

@@ -1776,6 +1776,9 @@ mod linux {
         tcp_ack_timer => ("tcp-ack-timer", "tcp-ack-timer", root, latest),
         // Makes a network namespace with `lo` up (CAP_SYS_ADMIN, CAP_NET_ADMIN).
         tcp_send_pages => ("tcp-send-pages", "tcp-send-pages", root),
+        // Writes net.ipv4.tcp_shrink_window in a network namespace of its own,
+        // with `lo` up (CAP_SYS_ADMIN, CAP_NET_ADMIN).
+        tcp_shrink_window => ("tcp-shrink-window", "tcp-shrink-window", root),
         // Makes a network namespace with `lo` up (CAP_SYS_ADMIN, CAP_NET_ADMIN).
         tcp_timers => ("tcp-timers", "tcp-timers", root),
         // Makes a network namespace with `lo` up (CAP_SYS_ADMIN, CAP_NET_ADMIN).

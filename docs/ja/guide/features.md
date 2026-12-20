@@ -5746,7 +5746,8 @@ master の動作を確かめており、本物のカーネルとは比べてい�
   `ipv6/conf/<デバイス>/accept_dad`、`disable_ipv6`、`forwarding`、`hop_limit`、
   `ipv4/fib_multipath_hash_seed`、`ipv4/fib_multipath_use_neigh`、`ipv4` と `ipv6` それぞれの
   `fib_multipath_hash_policy` と `fib_multipath_hash_fields`、`ipv4/ip_default_ttl`、
-  `ipv6/auto_flowlabels`、ICMP の制限の `ipv4/icmp_msgs_burst`、`icmp_msgs_per_sec`、
+  `ipv4/tcp_shrink_window`、`ipv6/auto_flowlabels`、ICMP の制限の `ipv4/icmp_msgs_burst`、
+  `icmp_msgs_per_sec`、
   `icmp_ratelimit`、`icmp_ratemask` と `ipv6/icmp/ratelimit`、`ratemask` です。
   ファイルとディレクトリは、
   ネットワーク名前空間を持つユーザー名前空間の root のもので、ファイルは 0644 です。
@@ -6020,7 +6021,8 @@ master の動作を確かめており、本物のカーネルとは比べてい�
     （`TCPTimeouts`）、送り直した SYN と SYN-ACK（`TCPSynRetrans`）、listen のキューがいっぱいで捨てた SYN と要求の最後の確認応答
     （`ListenOverflows`、`ListenDrops`）、接続済みのソケットに来た SYN（`TCPSYNChallenge`）、それに答える確認応答
     （`TCPChallengeACK`）と、前の答えから 500 ミリ秒たたずに来たので答えなかったもの（`TCPACKSkippedChallenge`）、
-    同じく答えなかった古いセグメントへの答え（`TCPACKSkippedSeq`）、ウィンドウのプローブ（`TCPWinProbe`）を
+    同じく答えなかった古いセグメントへの答え（`TCPACKSkippedSeq`）、ウィンドウのプローブ（`TCPWinProbe`）、
+    ウィンドウ（`BeyondWindow`、`TCPZeroWindowDrop`）や空き（`TCPRcvQDrop`）を超えて捨てたデータを
     数えます（[制限](./limitations) を参照）。
   - `raw`、`raw6`、`icmp`、`icmp6`、`packet` は、ここにない種類のソケットのもので、見出しだけ
     です。Linux master と同じく UDP-Lite がないので、`udplite` はありません（[制限](./limitations) を参照）。
@@ -7472,7 +7474,18 @@ master の動作を確かめており、本物のカーネルとは比べてい�
     倍数に切り（ウィンドウスケールがあれば、その刻みに切り上げます）、空きがバッファの半分未満で、
     しかも 1 セグメント未満かバッファの 16 分の 1 未満なら 0 にし、前に示したウィンドウの残りより
     小さくはしません。読み出しで送り手に伝えるのは、示すウィンドウが前のものの残りの 2 倍以上に
-    なったときだけです（`__tcp_cleanup_rbuf`）。
+    なったときだけです（`__tcp_cleanup_rbuf`）。`net.ipv4.tcp_shrink_window` が 1 でウィンドウスケールが
+    あれば、ウィンドウは空きをスケールの刻みに切り下げたもので、前に示したものより手前で終わることも
+    あります。このファイルは 0 か 1 を取り（`proc_dou8vec_minmax`）、新しいネットワーク名前空間では 0 です。
+  - スケールの刻みに切り上げたウィンドウで空きを超えて入る分は、Linux のメモリには入る余地があるので
+    受け取ります。それより先まで空きを超えて来たデータ（小さい `SO_RCVBUF` の前に示したウィンドウで
+    入りうるもの）は捨てて、送り手に送り直させます（`tcp_try_rmem_schedule`、`TCPRcvQDrop`）。ただし、
+    次に来るはずのもので、読まれるのを待つものがなければ受け取ります。そのあと読み手は、読むまで
+    ウィンドウを示しません（`ICSK_ACK_NOMEM`）。最後に示したウィンドウを超えるデータも捨てますが
+    （`TCPZeroWindowDrop`、`BeyondWindow`）、これまでで最も先まで示したウィンドウの中で終わるものは、
+    そうして数えます（`tcp_sequence` の `rcv_mwnd_seq`）。Linux master と同じです。7.0 は、
+    読まれるのを待つものがあれば数えずに捨てました。送り直すセグメントはウィンドウで切り、
+    ウィンドウが閉じていれば 1 セグメントまるごと送ります（`tcp_retransmit_skb`）。
   - 側が `TIME_WAIT` に入るか `LAST_ACK` を終えたときのものは、Linux の `tcp_metrics` と同じく
     （`tcp_update_metrics`）、そのネットワーク名前空間で同じ 2 つのアドレスの間の次の接続のために
     覚えます。往復時間（長くなればすぐに、短くなれば 8 分の 1 ずつ）、そのばらつき、しきい値と

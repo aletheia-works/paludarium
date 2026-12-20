@@ -727,6 +727,14 @@ pub(crate) struct Flows {
     /// listener's queue, if there is one.
     room: Option<Room>,
     verdicts: [Option<Verdict>; 2],
+    /// Where each side's free room ends, counted from the connection's
+    /// start, and whether nothing waits there to be read; and whether it
+    /// dropped data that did not fit since its reader last looked.
+    rooms: [(u64, bool); 2],
+    refused: [bool; 2],
+    /// Where the furthest window each side has offered ends
+    /// (`rcv_mwnd_seq`).
+    furthest: [u64; 2],
     /// No clock runs, so nothing may wait for a timer.
     timeless: bool,
     /// A timer runs, in no task's call: what it sends, and what that
@@ -804,6 +812,9 @@ impl Flows {
             request: Request::Never,
             room: None,
             verdicts: [None; 2],
+            rooms: [(u64::MAX, true); 2],
+            refused: [false; 2],
+            furthest: [0; 2],
             timeless: now.is_none(),
             timed: false,
             arrivals: Default::default(),
@@ -1009,6 +1020,7 @@ impl Flows {
     pub(crate) fn window(&mut self, to: usize, edge: u64, now: u64) {
         self.advance(now);
         let offered = edge.saturating_sub(self.sides[to].came);
+        self.furthest[to] = self.furthest[to].max(edge);
         let s = &mut self.sides[1 - to];
         s.edge = edge;
         if offered > s.max_window {
@@ -1039,6 +1051,19 @@ impl Flows {
                 || self.end_at[to].is_some()
                 || self.verdicts[to].is_some()
         })
+    }
+    /// `to`'s free room ends at `end`, counted from the connection's start;
+    /// `empty` when nothing waits there to be read.
+    pub(crate) fn room(&mut self, to: usize, end: u64, empty: bool) {
+        self.rooms[to] = (end, empty);
+    }
+    /// Whether data has come to `to` that is not moved there yet.
+    pub(crate) fn waiting(&self, to: usize) -> bool {
+        !self.arrivals[to].is_empty()
+    }
+    /// Whether `to` dropped data that did not fit since it was last asked.
+    pub(crate) fn refused(&mut self, to: usize) -> bool {
+        std::mem::take(&mut self.refused[to])
     }
     /// The size of the segments `side` sends.
     pub(crate) fn segment(&self, side: usize) -> usize {
@@ -2241,25 +2266,14 @@ impl Flows {
     fn receive(&mut self, packet: &Packet, defer: bool) -> bool {
         let side = packet.to;
         let now = self.now;
-        if packet.probe {
-            // Its number is old (`tcp_sequence`): it is dropped before
-            // `tcp_ack`, and answered at once (`tcp_send_dupack`), unless
-            // an answer to a segment out of the window went less than
-            // `tcp_invalid_ratelimit` ago (`tcp_oow_rate_limited`), which
-            // counts it skipped (`TCPACKSkippedSeq`).
-            let s = &mut self.sides[side];
-            if s.answered_old
-                .is_none_or(|at| now.saturating_sub(at) >= CHALLENGE)
-            {
-                s.answered_old = Some(now);
-                self.send_ack(side);
-            } else {
-                self.count_ext(side, TcpExt::AckSkippedSeq);
-            }
+        // A probe's number is old (`tcp_sequence`).
+        if packet.probe || self.past_window(packet) {
+            self.answer_unwanted(side);
             return false;
         }
         let start = packet.start();
         let has_data = packet.len > 0 || packet.fin;
+        let refused = packet.len > 0 && self.refuses(packet);
         let s = &mut self.sides[side];
         // The peer's window has come.
         s.mss = s.bound.min(s.half_window());
@@ -2269,6 +2283,14 @@ impl Flows {
             s.recent = packet.at;
         }
         let plain = start == s.came && !s.fin_came && s.ahead.is_empty() && packet.sacks.is_none();
+        if refused {
+            // Its acknowledgement counts; its data is answered at once.
+            self.ack(packet);
+            self.send_ack(side);
+            self.settle(side);
+            self.transmit(side, Nagle::Own, false);
+            return false;
+        }
         if plain && has_data {
             if packet.len > 0 {
                 self.take(packet);
@@ -2287,6 +2309,81 @@ impl Flows {
         // `tcp_data_snd_check`.
         self.transmit(side, Nagle::Own, false);
         has_data && self.check_ack(side, defer)
+    }
+    /// A segment that is not wanted, a probe's or one past the window, is
+    /// dropped before its acknowledgement counts, and answered at once
+    /// (`tcp_send_dupack`), unless an answer to such a segment went less
+    /// than `tcp_invalid_ratelimit` ago (`tcp_oow_rate_limited`), which
+    /// counts it skipped (`TCPACKSkippedSeq`).
+    fn answer_unwanted(&mut self, side: usize) {
+        let now = self.now;
+        let s = &mut self.sides[side];
+        if s.answered_old
+            .is_none_or(|at| now.saturating_sub(at) >= CHALLENGE)
+        {
+            s.answered_old = Some(now);
+            self.send_ack(side);
+        } else {
+            self.count_ext(side, TcpExt::AckSkippedSeq);
+        }
+    }
+    /// Whether nothing waits to be read at `side`.
+    fn unread_none(&self, side: usize) -> bool {
+        self.rooms[side].1 && self.arrivals[side].is_empty()
+    }
+    /// Whether `packet`'s data ends past the furthest window the side it
+    /// comes to has offered (`tcp_sequence`, Linux master's
+    /// `rcv_mwnd_seq`): dropped if it starts there too, or if something
+    /// waits to be read. A window that shrank does not refuse what was
+    /// sent in the larger one before it; 7.0's limit was the window last
+    /// offered.
+    fn past_window(&self, packet: &Packet) -> bool {
+        let side = packet.to;
+        let s = &self.sides[side];
+        if packet.len == 0 || s.fin_came || self.sides[1 - side].edge == u64::MAX {
+            return false;
+        }
+        let limit = self.furthest[side].max(s.came);
+        packet.end - u64::from(packet.fin) > limit
+            && (packet.start() > limit || !self.unread_none(side))
+    }
+    /// Whether `packet`'s data is dropped as it comes, for the sender to
+    /// send again (`tcp_data_queue`): with no window left (by the one last
+    /// offered) to take it, data that comes next (`TCPZeroWindowDrop`) or
+    /// after a gap (`BeyondWindow`); or past the free room
+    /// (`tcp_try_rmem_schedule`), when the side offers no window until its
+    /// reader looks (`ICSK_ACK_NOMEM`), and drops it unless it comes next
+    /// with nothing waiting to be read (`sk_forced_mem_schedule`), or
+    /// counts it (`TCPRcvQDrop`) if it does come next.
+    fn refuses(&mut self, packet: &Packet) -> bool {
+        let side = packet.to;
+        let came = self.sides[side].came;
+        let end = packet.end - u64::from(packet.fin);
+        if end <= came || self.sides[side].fin_came {
+            return false;
+        }
+        let start = packet.start();
+        let edge = self.sides[1 - side].edge;
+        if start <= came && edge <= came {
+            self.count_ext(side, TcpExt::ZeroWindowDrop);
+            return true;
+        }
+        if start > came && start >= edge {
+            self.count_ext(side, TcpExt::BeyondWindow);
+            return true;
+        }
+        if end <= self.rooms[side].0.max(came) {
+            return false;
+        }
+        self.refused[side] = true;
+        self.sides[1 - side].edge = came;
+        if start == came && self.unread_none(side) {
+            return false;
+        }
+        if start == came {
+            self.count_ext(side, TcpExt::RcvQDrop);
+        }
+        true
     }
     /// Takes in what comes next of `packet`'s data (`tcp_queue_rcv`).
     fn take(&mut self, packet: &Packet) {

@@ -6812,7 +6812,8 @@ kernel.
   `hop_limit`, `ipv4/fib_multipath_hash_seed`,
   `ipv4/fib_multipath_use_neigh`, `fib_multipath_hash_policy` and
   `fib_multipath_hash_fields` of `ipv4` and of `ipv6`,
-  `ipv4/ip_default_ttl` and `ipv6/auto_flowlabels`, and ICMP's limits:
+  `ipv4/ip_default_ttl`, `ipv4/tcp_shrink_window` and
+  `ipv6/auto_flowlabels`, and ICMP's limits:
   `ipv4/icmp_msgs_burst`, `icmp_msgs_per_sec`, `icmp_ratelimit` and
   `icmp_ratemask`, and `ipv6/icmp/ratelimit` and `ratemask`. They and their
   directories belong to the root of the user namespace that owns the
@@ -7165,8 +7166,10 @@ kernel.
     acknowledgements that
     answer them (`TCPChallengeACK`) or are skipped as they come less than
     500 ms after the last answer (`TCPACKSkippedChallenge`), answers to old
-    segments so skipped (`TCPACKSkippedSeq`) and window probes
-    (`TCPWinProbe`) are counted (see the [limitations](./limitations)).
+    segments so skipped (`TCPACKSkippedSeq`), window probes
+    (`TCPWinProbe`), and data dropped past the window (`BeyondWindow`,
+    `TCPZeroWindowDrop`) or the free room (`TCPRcvQDrop`) are counted (see
+    the [limitations](./limitations)).
   - `raw`, `raw6`, `icmp`, `icmp6` and `packet`, of kinds of socket there are
     none of, hold their header alone. There is no `udplite`, as there is no
     UDP-Lite here, as in Linux master (see the
@@ -8930,6 +8933,22 @@ kernel.
     of the buffer, and never less than what is left of the window offered
     before. A read tells the sender only once the window it would offer is
     at least twice what is left of the last one (`__tcp_cleanup_rbuf`).
+    With `net.ipv4.tcp_shrink_window` at 1 and a window scale, the window
+    is the free room cut down to the scale's steps, and may end before the
+    one offered before; the file takes 0 or 1 (`proc_dou8vec_minmax`), 0
+    in a new network namespace.
+  - What a window rounded up to the scale's steps lets in past the free
+    room is kept, as Linux's memory has room for it. Data that comes past
+    the free room further, which a window offered before a smaller
+    `SO_RCVBUF` can let in, is dropped for the sender to send again (`tcp_try_rmem_schedule`, `TCPRcvQDrop`), unless
+    it comes next and nothing waits to be read; the reader then offers no
+    window until it reads (`ICSK_ACK_NOMEM`). Data past the window last
+    offered is dropped too (`TCPZeroWindowDrop`, `BeyondWindow`), and is
+    counted so if it ends within the furthest window offered
+    (`tcp_sequence`'s `rcv_mwnd_seq`), as in Linux master: 7.0 dropped it
+    uncounted when something waited to be read. A segment sent again is
+    cut to the window, or is a segment whole when the window is shut
+    (`tcp_retransmit_skb`).
   - What a side ends with, as it goes into `TIME_WAIT` or its `LAST_ACK`
     ends, is kept for the next connection between the same two addresses
     in its network namespace, as Linux's `tcp_metrics` keeps it

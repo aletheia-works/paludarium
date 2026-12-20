@@ -6707,6 +6707,7 @@ impl InetSocket {
         own.set_clock(realtime(&child.host));
         size_buffers(&own, &options);
         own.set_window_scale(window_scale(&options));
+        own.set_shrink(Arc::clone(&self.network.addresses().shrink_window));
         let joined = Link::join(
             stream,
             &own,
@@ -7296,6 +7297,7 @@ impl InetSocket {
         stream.set_clock(realtime(&self.host));
         size_buffers(&stream, options);
         stream.set_window_scale(window_scale(options));
+        stream.set_shrink(Arc::clone(&self.network.addresses().shrink_window));
         match self.now() {
             Some(now) => {
                 let at = now.saturating_add(failing.0 * 1_000_000_000);

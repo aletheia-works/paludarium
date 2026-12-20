@@ -343,6 +343,12 @@ impl Link {
                 if matches!(own.phase(), Phase::Failed(_)) || flows.dead(from) {
                     continue;
                 }
+                if flows.refused(1 - from) {
+                    peer.refuse();
+                }
+                let unread = peer.queued().0 > 0 || flows.waiting(1 - from);
+                let room_end = flows.moved(1 - from) + peer.room_rounded() as u64;
+                flows.room(1 - from, room_end, !unread);
                 let edge = if gone(peer) {
                     u64::MAX
                 } else {
@@ -396,7 +402,7 @@ impl Link {
                     }
                     break;
                 }
-                peer.receive_late(&bytes, now.saturating_sub(at) * 1000);
+                peer.receive_all_late(&bytes, now.saturating_sub(at) * 1000);
                 self.delivered(1 - from, bytes.len());
             }
             let ended = self.flows().ended(1 - from);

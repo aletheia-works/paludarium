@@ -3790,6 +3790,137 @@ fn a_loopback_close_lingers_while_its_bytes_wait() {
 /// its buffer, as Linux's `__tcp_select_window` keeps it at zero while the
 /// free space is less than that and less than a segment: what a small read
 /// frees does not bring a piece of data that waits.
+/// A window rounded up to the scale's steps may pass the free room by less
+/// than a step; what fills it is kept, as Linux's memory has room for it,
+/// though something waits to be read: a full window drops nothing, and
+/// the sender probes it.
+#[test]
+fn a_full_window_rounded_up_drops_nothing_and_is_probed() {
+    let mut f = network_fixture(&[]);
+    let call = |f: &mut Fixture, number: u64, given: &[u64]| {
+        let mut args = [0; 6];
+        args[..given.len()].copy_from_slice(given);
+        f.ret(number, args)
+    };
+    let listener = call(&mut f, 41, &[2, 1]);
+    inet_address(&f, DATA + 0x100, [127, 0, 0, 1], 0);
+    assert_eq!(call(&mut f, 49, &[listener, DATA + 0x100, 16]), 0);
+    assert_eq!(call(&mut f, 50, &[listener, 8]), 0);
+    let name = name_of(&mut f, 51, listener);
+    let client = loopback_client(&mut f, u16::from_be_bytes([name[2], name[3]]));
+    let _server = call(&mut f, 43, &[listener]);
+    // A byte left unread, and a user timeout of a second (`tcp-timers`).
+    assert_eq!(call(&mut f, 44, &[client, DATA, 1, 0]), 1);
+    f.mem
+        .write(GuestAddr(DATA + 0x200), &1000u32.to_le_bytes())
+        .unwrap();
+    assert_eq!(call(&mut f, 54, &[client, 6, 18, DATA + 0x200, 4]), 0);
+    let (drops, probes) = (
+        tcp_ext(&mut f, "TCPRcvQDrop"),
+        tcp_ext(&mut f, "TCPWinProbe"),
+    );
+    loop {
+        let r = call(&mut f, 44, &[client, DATA, 0x1000, 0x40]);
+        if r == Errno::EAGAIN.to_syscall_return() {
+            break;
+        }
+        assert!(r <= 0x1000, "{r:#x}");
+    }
+    let start = f.host.now.load(Ordering::SeqCst);
+    for millis in (10..=6000).step_by(10) {
+        let now = start + millis * 1_000_000;
+        f.host.now.store(now, Ordering::SeqCst);
+        let deadlines = Arc::clone(&f.kernel.files.readiness.deadlines);
+        deadlines.run(|| Some(now));
+    }
+    assert_eq!(tcp_ext(&mut f, "TCPRcvQDrop"), drops);
+    assert!(tcp_ext(&mut f, "TCPWinProbe") > probes);
+}
+/// A loopback receiver whose `SO_RCVBUF` is made smaller keeps the window
+/// it offered, as Linux does with `tcp_shrink_window` at 0: what then
+/// comes past its room is dropped (`TCPRcvQDrop`) and sent again, and all
+/// of it arrives in order. With `tcp_shrink_window` at 1 and a window
+/// scale, the window shrinks to the room instead, and nothing is dropped.
+#[test]
+fn a_smaller_receive_buffer_drops_what_does_not_fit_unless_the_window_shrinks() {
+    for shrink in [false, true] {
+        let mut f = network_fixture(&[]);
+        let call = |f: &mut Fixture, number: u64, given: &[u64]| {
+            let mut args = [0; 6];
+            args[..given.len()].copy_from_slice(given);
+            f.ret(number, args)
+        };
+        assert_eq!(
+            read_file(&mut f, b"/proc/sys/net/ipv4/tcp_shrink_window\0"),
+            "0\n"
+        );
+        if shrink {
+            f.mem
+                .write(GuestAddr(DATA), b"/proc/sys/net/ipv4/tcp_shrink_window\0")
+                .unwrap();
+            let fd = call(&mut f, 257, &[-100i64 as u64, DATA, 1]);
+            f.mem.write(GuestAddr(DATA + 0x800), b"1\n").unwrap();
+            assert_eq!(call(&mut f, 1, &[fd, DATA + 0x800, 2]), 2);
+            assert_eq!(call(&mut f, 3, &[fd]), 0);
+        }
+        let set_buffer = |f: &mut Fixture, fd: u64, bytes: u32| {
+            f.mem
+                .write(GuestAddr(DATA + 0x200), &bytes.to_le_bytes())
+                .unwrap();
+            assert_eq!(call(f, 54, &[fd, 1, 8, DATA + 0x200, 4]), 0);
+        };
+        // A receive buffer of 256 KiB, with a window scale of 2.
+        let listener = call(&mut f, 41, &[2, 1]);
+        set_buffer(&mut f, listener, 256 << 10);
+        inet_address(&f, DATA + 0x100, [127, 0, 0, 1], 0);
+        assert_eq!(call(&mut f, 49, &[listener, DATA + 0x100, 16]), 0);
+        assert_eq!(call(&mut f, 50, &[listener, 8]), 0);
+        let name = name_of(&mut f, 51, listener);
+        let client = loopback_client(&mut f, u16::from_be_bytes([name[2], name[3]]));
+        let server = call(&mut f, 43, &[listener]);
+        // The buffer is made small once a wide window has been offered.
+        assert_eq!(call(&mut f, 44, &[client, DATA, 1, 0x40]), 1);
+        assert_eq!(call(&mut f, 45, &[server, DATA + 0x1000, 1, 0x40]), 1);
+        set_buffer(&mut f, server, 4096);
+        let start = f.host.now.load(Ordering::SeqCst);
+        let at = |f: &mut Fixture, millis: u64| {
+            let now = start + millis * 1_000_000;
+            f.host.now.store(now, Ordering::SeqCst);
+            let deadlines = Arc::clone(&f.kernel.files.readiness.deadlines);
+            deadlines.run(|| Some(now));
+        };
+        let drops = tcp_ext(&mut f, "TCPRcvQDrop");
+        let whole = (256u64 << 10) + 1;
+        let mut sent = 1;
+        let mut got = 1;
+        let mut millis = 0;
+        while got < whole {
+            assert!(
+                millis < 120_000,
+                "{shrink}: {got} of {whole} by {millis} ms"
+            );
+            while sent < whole {
+                let r = call(&mut f, 44, &[client, DATA, 0x1000, 0x40]);
+                if r == Errno::EAGAIN.to_syscall_return() {
+                    break;
+                }
+                sent += r;
+            }
+            millis += 10;
+            at(&mut f, millis);
+            loop {
+                let r = call(&mut f, 45, &[server, DATA + 0x1000, 0x1000, 0x40]);
+                if r == Errno::EAGAIN.to_syscall_return() {
+                    break;
+                }
+                got += r;
+            }
+        }
+        assert_eq!(got, whole, "{shrink}");
+        let dropped = tcp_ext(&mut f, "TCPRcvQDrop") - drops;
+        assert_eq!(dropped > 0, !shrink, "{shrink}: {dropped} dropped");
+    }
+}
 #[test]
 fn a_small_read_does_not_open_a_full_window() {
     let mut f = network_fixture(&[]);

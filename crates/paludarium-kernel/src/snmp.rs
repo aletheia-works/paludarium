@@ -475,6 +475,7 @@ pub(crate) fn snmp6(mib: &Mib) -> String {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[cfg_attr(not(test), expect(dead_code, reason = "counted as the events are"))]
 pub(crate) enum TcpExt {
+    BeyondWindow = 15,
     ListenOverflows = 22,
     ListenDrops = 23,
     Timeouts = 43,
@@ -485,6 +486,8 @@ pub(crate) enum TcpExt {
     AckSkippedSeq = 108,
     AckSkippedChallenge = 111,
     WinProbe = 112,
+    ZeroWindowDrop = 119,
+    RcvQDrop = 120,
 }
 /// The items of `TcpExt:` (`snmp4_net_list`).
 const TCP_EXT: [&str; 135] = [
@@ -783,6 +786,9 @@ mod tests {
             (TcpExt::AckSkippedSeq, "TCPACKSkippedSeq"),
             (TcpExt::AckSkippedChallenge, "TCPACKSkippedChallenge"),
             (TcpExt::WinProbe, "TCPWinProbe"),
+            (TcpExt::BeyondWindow, "BeyondWindow"),
+            (TcpExt::ZeroWindowDrop, "TCPZeroWindowDrop"),
+            (TcpExt::RcvQDrop, "TCPRcvQDrop"),
         ] {
             assert_eq!(TCP_EXT[item as usize], name, "{item:?}");
         }

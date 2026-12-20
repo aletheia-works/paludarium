@@ -8,6 +8,7 @@
 use core::net::{IpAddr, SocketAddr};
 use paludarium_types::Errno;
 use std::collections::VecDeque;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 /// The most bytes a stream holds in each direction before reads wait for
@@ -88,6 +89,8 @@ struct State {
     /// The receive window's scale, and the size of the segments that come.
     scale: u8,
     segment: usize,
+    /// `tcp_shrink_window` of the connection's network namespace.
+    shrink: Option<Arc<AtomicBool>>,
     send_shut: bool,
     closed: bool,
     arrivals: u64,
@@ -155,6 +158,26 @@ impl State {
         }
     }
 }
+impl State {
+    /// The window to offer with `tcp_shrink_window` on: the free room cut
+    /// to the scale's steps, and none while less than half the buffer is
+    /// free and that is less than a segment, a sixteenth of the buffer, or
+    /// a step. It may end before the one offered before.
+    fn shrunk(&self) -> usize {
+        let full = self.receive_limit;
+        let segment = self.segment.min(full);
+        if segment == 0 {
+            return 0;
+        }
+        let step = 1usize << self.scale;
+        let mut room = full.saturating_sub(self.received.len());
+        room -= room % step;
+        if room < full / 2 && (room < full / 16 || room < segment || room < step) {
+            return 0;
+        }
+        room
+    }
+}
 impl Stream {
     /// A stream connecting to `peer`, for a driver to take.
     #[must_use]
@@ -175,6 +198,7 @@ impl Stream {
                 came: 0,
                 scale: 0,
                 segment: BUFFER,
+                shrink: None,
                 send_shut: false,
                 closed: false,
                 arrivals: 0,
@@ -411,20 +435,40 @@ impl Stream {
         let s = self.lock();
         s.receive_limit.saturating_sub(s.received.len())
     }
+    /// How many more received bytes a window may bring before what comes
+    /// is dropped: the room, and less than a step of the window's scale
+    /// past it, which a window rounded up to the steps may offer and
+    /// Linux's memory has room for.
+    #[must_use]
+    pub fn room_rounded(&self) -> usize {
+        let s = self.lock();
+        let room = s.receive_limit.saturating_sub(s.received.len());
+        room + (1 << s.scale) - 1
+    }
     /// The window the sender is told, past the bytes received, for
     /// segments of `segment` bytes: see [`State::choose`]. It never ends
-    /// before the one told before, nor goes past the free room, since
-    /// bytes that do not fit are not kept: a window Linux rounds up past
-    /// it, or offered before `SO_RCVBUF` shrank, is cut to it.
+    /// before the one told before, though that may pass the free room
+    /// after a smaller `SO_RCVBUF`; what then does not fit is dropped as
+    /// it comes, for the sender to send again ([`Self::room_rounded`]). With `tcp_shrink_window` on and a scale, it is
+    /// [`State::shrunk`] instead.
     pub fn advertise(&self, segment: usize) -> usize {
         let mut s = self.lock();
         s.segment = segment;
-        let left = s.window_left();
-        let mut window = s.choose();
-        if window < left {
-            window = left.next_multiple_of(1 << s.scale);
-        }
-        window = window.min(s.receive_limit.saturating_sub(s.received.len()));
+        let shrinks = s.scale > 0
+            && s.shrink
+                .as_ref()
+                .is_some_and(|shrink| shrink.load(Ordering::SeqCst));
+        let window = if shrinks {
+            s.shrunk()
+        } else {
+            let left = s.window_left();
+            let window = s.choose();
+            if window < left {
+                left.next_multiple_of(1 << s.scale)
+            } else {
+                window
+            }
+        };
         s.told = window;
         s.told_at = s.came;
         window
@@ -433,6 +477,19 @@ impl Stream {
     pub fn set_window_scale(&self, scale: u8) {
         self.lock().scale = scale.min(14);
     }
+    /// Sets the switch, `tcp_shrink_window`, that lets the window shrink.
+    pub fn set_shrink(&self, shrink: Arc<AtomicBool>) {
+        self.lock().shrink = Some(shrink);
+    }
+    /// Bytes that came did not fit and were dropped: the window the sender
+    /// heard of is forgotten, so the next is chosen afresh and none is
+    /// kept for it, as Linux's acknowledgement then offers none
+    /// (`ICSK_ACK_NOMEM`).
+    pub fn refuse(&self) {
+        let mut s = self.lock();
+        s.told = 0;
+        s.told_at = s.came;
+    }
     /// Adds received bytes, stamped with the clock's time; returns how
     /// many fitted.
     pub fn receive(&self, bytes: &[u8]) -> usize {
@@ -440,6 +497,16 @@ impl Stream {
     }
     /// [`Self::receive`] of bytes that came `ago` nanoseconds before now.
     pub fn receive_late(&self, bytes: &[u8], ago: u64) -> usize {
+        self.take_in(bytes, ago, false)
+    }
+    /// [`Self::receive_late`] of bytes a driver has already taken in for
+    /// the stream, as the loopback's segments have: all of them, past the
+    /// limit if need be, as Linux takes a segment that comes while nothing
+    /// waits to be read (`sk_forced_mem_schedule`).
+    pub fn receive_all_late(&self, bytes: &[u8], ago: u64) -> usize {
+        self.take_in(bytes, ago, true)
+    }
+    fn take_in(&self, bytes: &[u8], ago: u64, all: bool) -> usize {
         let clock = self
             .clock
             .lock()
@@ -447,9 +514,13 @@ impl Stream {
             .clone();
         let n = {
             let mut s = self.lock();
-            let n = bytes
-                .len()
-                .min(s.receive_limit.saturating_sub(s.received.len()));
+            let n = if all {
+                bytes.len()
+            } else {
+                bytes
+                    .len()
+                    .min(s.receive_limit.saturating_sub(s.received.len()))
+            };
             s.received.extend(&bytes[..n]);
             s.came += n as u64;
             if n > 0 {
@@ -716,13 +787,30 @@ mod tests {
         scaled.set_window_scale(3);
         assert_eq!(scaled.receive(&[0; 6003]), 6003);
         assert_eq!(scaled.advertise(3000), 3992);
-        // A smaller buffer set later cuts the window to its room.
-        let shrunk = Stream::new("127.0.0.1:80".parse().unwrap());
-        shrunk.connected(None);
-        shrunk.set_limits(BUFFER, 10000);
-        assert_eq!(shrunk.advertise(1000), 10000);
-        shrunk.set_limits(BUFFER, 6000);
-        assert_eq!(shrunk.advertise(1000), 6000);
+        // A smaller buffer set later keeps the window offered; with
+        // `tcp_shrink_window` and a scale, the window shrinks to the room,
+        // cut to the scale's steps.
+        let kept = Stream::new("127.0.0.1:80".parse().unwrap());
+        kept.connected(None);
+        kept.set_limits(BUFFER, 10000);
+        kept.set_window_scale(3);
+        assert_eq!(kept.advertise(1000), 10000);
+        kept.set_limits(BUFFER, 6003);
+        assert_eq!(kept.advertise(1000), 10000);
+        let on = Arc::new(AtomicBool::new(true));
+        kept.set_shrink(Arc::clone(&on));
+        assert_eq!(kept.advertise(1000), 6000);
+        // Less than half free, and less than a segment: none.
+        assert_eq!(kept.receive(&[0; 5000]), 5000);
+        assert_eq!(kept.advertise(2000), 0);
+        // A drop forgets the window told: without shrinking, the next is
+        // chosen afresh.
+        on.store(false, Ordering::SeqCst);
+        kept.refuse();
+        assert_eq!(kept.advertise(2000), 0);
+        // What a driver has taken in is all kept, past the limit.
+        assert_eq!(kept.receive(&[0; 7000]), 1003);
+        assert_eq!(kept.receive_all_late(&[0; 7000], 0), 7000);
     }
 
     #[test]

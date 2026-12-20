@@ -4549,10 +4549,11 @@ fn put_name(put: &impl Fn(u64, &[u8]) -> bool, at: u64, name: &[u8]) -> bool {
 /// `ustat(dev, ubuf)`, as Linux's: the free blocks and inodes of the
 /// filesystem whose device `dev` is, in the "new" encoding `stat`'s
 /// `st_dev` has (`new_decode_dev`), else `EINVAL`. The devices here are the
-/// mounts' superblocks' (0:1 the root, as [`device`] numbers them; procfs
-/// and devtmpfs, which have none free, as `simple_statfs` and the
-/// `shmem_statfs` of a tmpfs of no limits give), as
-/// `user_get_super` finds them, and the internal file systems'
+/// mounts' superblocks' (0:1 the root, as [`device`] numbers them), as
+/// `user_get_super` finds them, with each one's counts as `statfs` gives
+/// them: none free for procfs (`simple_statfs`) and for the devtmpfs on
+/// `/dev`, a tmpfs of no limits as the kernel mounts it, and the internal
+/// file systems'
 /// ([`Internal`]), which have none free, as their `simple_statfs`
 /// and the `shmem_statfs` of a tmpfs of no limits give. The 32-byte
 /// `struct ustat` has an `int f_tfree`, which takes the count's low bits as

@@ -5908,7 +5908,8 @@ kernel.
   mount's. A fifo opened by its name is a file of the file system that
   holds it, and `fstatfs` gives that one, after the name is removed too.
   `ustat` of a mount's `st_dev` gives its free blocks and inodes, as
-  `statfs` of it does (none for procfs and devtmpfs),
+  `statfs` of it does (none for procfs, nor for devtmpfs, which has no
+  limits as the kernel mounts it; see limitations),
   of one of those devices none (0, as Linux's `simple_statfs` and the
   internal tmpfs, which has no limits, give), and of any other device
   `EINVAL`.

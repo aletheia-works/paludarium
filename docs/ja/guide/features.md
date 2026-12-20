@@ -4981,7 +4981,8 @@ master の動作を確かめており、本物のカーネルとは比べてい�
   tmpfs・secretmem・nsfs・anon_inodefs）が持つデバイスにあり、どれもマウントのもの
   ではありません。名前から開いた FIFO はそれを持つファイルシステムのファイルで、
   `fstatfs` は名前を消したあともそのファイルシステムを返します。`ustat` は、マウントの `st_dev` なら空きブロックと空き inode の数を
-  `statfs` と同じく返し（procfs と devtmpfs では何も空いていません）、それらのデバイスなら何も空いていない（0）と返します。Linux の `simple_statfs`
+  `statfs` と同じく返し（procfs では何も空いていません。devtmpfs も、カーネルが
+  マウントしたままの制限のないものなので同じです。制限事項を参照）、それらのデバイスなら何も空いていない（0）と返します。Linux の `simple_statfs`
   と、制限のない内部の tmpfs も 0 を返すからです。ほかのデバイスなら `EINVAL` です。
 
 - ファイルのブロックの大きさ（`st_blksize`、`stx_blksize`、`FIGETBSZ`）は、Linux と

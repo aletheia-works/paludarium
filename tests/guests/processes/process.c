@@ -19492,6 +19492,13 @@ static int clock_aux_case(void) {
                create);
     }
     aux_enable_rows();
+    /* /sys is a mount point: no call removes, renames, unlinks or makes it. */
+    long sys_rmdir = rmdir("/sys") ? -errno : 0;
+    long sys_rename = syscall(SYS_renameat2, AT_FDCWD, "/sys", AT_FDCWD, "/sys-moved", 1) ? -errno : 0;
+    long sys_unlink = unlink("/sys") ? -errno : 0;
+    long sys_mkdir = mkdir("/sys", 0755) ? -errno : 0;
+    printf("sys mount point rmdir=%ld rename=%ld unlink=%ld mkdir=%ld\n", sys_rmdir, sys_rename,
+           sys_unlink, sys_mkdir);
     return 0;
 }
 static int time_set_case(void) {

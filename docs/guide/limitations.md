@@ -2321,7 +2321,9 @@ still follow 7.0 and are moving to master
   implemented: the emulator sees that the runtime has run out only between
   runs of the task's code, so the wait can start up to one run late (at
   least 5,000 instructions). While it waits, `/proc/<pid>/stat` shows it
-  sleeping (`S`), where Linux shows it running (`R`).
+  sleeping (`S`), where Linux shows it running (`R`). A task made another
+  policy while it waits goes on up to 1 ms later, where Linux runs it at
+  once.
 - **Priority-inheritance futexes**: the locks and unlocks work (see
   Features), with these differences from Linux:
   - The raised priority shows only in `/proc/<pid>/stat`: the emulator

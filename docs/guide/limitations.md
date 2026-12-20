@@ -642,8 +642,9 @@ still follow 7.0 and are moving to master
     loopback receiver offers never goes past its free room: Linux's can,
     by less than a window scale step when it rounds up, or after a smaller
     `SO_RCVBUF` set later, and it then drops what does not fit for the
-    sender to send again; this is being implemented. One the guest does not set holds 256 KiB, where
-    Linux grows it as it tunes the connection (to megabytes).
+    sender to send again; this is being implemented. One the guest does
+    not set holds 256 KiB, where Linux grows it as it tunes the connection
+    (to megabytes).
   - `tcp_info` (`TCP_INFO`, `INET_DIAG_INFO`) has what the loopback
     carries as Linux counts it: the state, options, window scales,
     listener's queue, bytes sent, acknowledged, received and not yet sent,

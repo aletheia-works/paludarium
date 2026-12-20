@@ -1806,11 +1806,6 @@ fn new_bpffs(
     options.built(c, sb_flags, mount_flags)
 }
 
-/// The tmpfs on `/dev/shm` from start-up, as systemd mounts it
-/// (`mount_setup`): `mode=01777`, `nosuid`, `nodev` and `strictatime`, its
-/// root owned by root, with the size and inodes a tmpfs has by default, its
-/// files' times from `clock` and their pages charged to `shmem_charges`
-/// ([`crate::shmem_account`]). The first user namespace owns it.
 /// The type's name of the kernel's own `/dev`.
 const DEVTMPFS: &str = "devtmpfs";
 /// The tmpfs settings of the devtmpfs the kernel mounts while it starts
@@ -1838,6 +1833,12 @@ pub(crate) fn devtmpfs_settings() -> Settings {
     }
     .settings()
 }
+
+/// The tmpfs on `/dev/shm` from start-up, as systemd mounts it
+/// (`mount_setup`): `mode=01777`, `nosuid`, `nodev` and `strictatime`, its
+/// root owned by root, with the size and inodes a tmpfs has by default, its
+/// files' times from `clock` and their pages charged to `shmem_charges`
+/// ([`crate::shmem_account`]). The first user namespace owns it.
 pub(crate) fn device_shm(
     clock: Arc<dyn Fn() -> Result<u64, Errno> + Send + Sync>,
     shmem_charges: &paludarium_mmu::ShmemCharges,

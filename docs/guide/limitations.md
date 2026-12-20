@@ -1871,8 +1871,7 @@ still follow 7.0 and are moving to master
     suspended, a `CLOCK_BOOTTIME` timerfd's expiry that an epoll notices
     later is placed on its ready list by how far the timer's clock was
     ahead of the monotonic one when it was last looked at, where Linux
-    places it at its own time. The timerfd ioctl `TFD_IOC_SET_TICKS` is
-    not there. This is being implemented. The guest cannot set the clock,
+    places it at its own time. This is being implemented. The guest cannot set the clock,
     nor can CI's runner, so unit tests that set a fake host's clock cover
     it; the latest-kernel virtual machine, whose clock may be set, compares
     POSIX timers, timerfds and sleeps across sets with a native run too

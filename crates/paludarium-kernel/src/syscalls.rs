@@ -5218,6 +5218,10 @@ fn sys_ioctl(c: &mut Context<'_>, a: [u64; 6]) -> Outcome {
         if let Some(result) = crate::inotify::ioctl(c, &file, a[1], a[2]) {
             return result;
         }
+        // A timerfd's.
+        if let Some(result) = crate::timerfd::ioctl(c, &file, a[1], a[2]) {
+            return result;
+        }
         // A fanotify group's.
         if let Some(result) = crate::fanotify::ioctl(c, &file, a[1], a[2]) {
             return result;

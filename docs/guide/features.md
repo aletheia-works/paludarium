@@ -9126,7 +9126,11 @@ kernel.
   a read fails with `ECANCELED` once, as does a `timerfd_settime` that
   arms it again before that read. A one-shot timer that has expired keeps
   its expiry, as Linux's does, so `timerfd_gettime` shows time left again
-  once the realtime clock is set back before it. The guest itself cannot
+  once the realtime clock is set back before it. `ioctl`'s
+  `TFD_IOC_SET_TICKS` sets the expirations a read gives (`EINVAL` for none),
+  and the file reads as ready; an expired periodic timer still adds the
+  periods it has gone past since, and one a set has canceled fails with
+  `ECANCELED` once. Any other request is `ENOTTY`. The guest itself cannot
   set the clock.
   A Linux host tells of each set as it happens, through a timerfd of its
   own armed the same way; elsewhere the two clocks are compared as the

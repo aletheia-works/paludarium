@@ -12,6 +12,8 @@ use std::sync::{Arc, Mutex, PoisonError};
 const TIMER_ABSTIME: u64 = 1;
 const TIMER_CANCEL_ON_SET: u64 = 2;
 const ECANCELED: Errno = Errno(125);
+/// `TFD_IOC_SET_TICKS`, `_IOW('T', 0, __u64)`.
+const SET_TICKS: u32 = 0x4008_5400;
 /// Linux's largest time, which a later time saturates to.
 const KTIME_MAX: u64 = i64::MAX as u64;
 
@@ -85,6 +87,23 @@ fn create(c: &mut Context<'_>, a: [u64; 6]) -> Result<u64, Errno> {
     c.files
         .install(timer, flags & CLOEXEC != 0, c.group.nofile())
         .map(u64::from)
+}
+
+/// A timerfd's own `ioctl` requests (Linux's `timerfd_ioctl`, built with
+/// checkpoint/restore as distributions build it): `TFD_IOC_SET_TICKS` sets
+/// the expirations a read gives, and any other request is `ENOTTY`. `None`
+/// for any other file.
+pub(crate) fn ioctl(
+    c: &Context<'_>,
+    file: &Arc<dyn FileHandle>,
+    request: u64,
+    argument: u64,
+) -> Option<Result<u64, Errno>> {
+    let timer = file.as_any()?.downcast_ref::<TimerFile>()?;
+    Some(match request as u32 {
+        SET_TICKS => read_words::<1>(c.mem, argument).and_then(|[ticks]| timer.set_ticks(ticks)),
+        _ => Err(Errno::ENOTTY),
+    })
 }
 
 /// The timer file `fd` names: EBADF for no descriptor, EINVAL for another file.
@@ -418,6 +437,34 @@ impl TimerFile {
                 None => paludarium_host::wake_stamp(),
             });
         }
+    }
+    /// `TFD_IOC_SET_TICKS` with `ticks`: none is `EINVAL`, and a set of the
+    /// realtime clock that canceled the timer is `ECANCELED`, taking it in.
+    /// Otherwise the count a read gives is `ticks`, and the file reads as
+    /// ready. An expired periodic timer still adds the periods it has gone
+    /// past since its expiry to it as it is read, as Linux's read does.
+    fn set_ticks(&self, ticks: u64) -> Result<u64, Errno> {
+        if ticks == 0 {
+            return Err(Errno::EINVAL);
+        }
+        let mut state = self.current()?;
+        if self.canceled(&mut state) {
+            return Err(ECANCELED);
+        }
+        let past = state
+            .expired
+            .map_or(0, |counted| state.ticks.saturating_sub(counted));
+        if state.expired.is_some() {
+            state.expired = Some(ticks);
+        }
+        state.ticks = ticks.saturating_add(past);
+        state.input_epoch = state.input_epoch.wrapping_add(1);
+        drop(state);
+        if self.watched.load(Ordering::SeqCst) {
+            self.watchers
+                .woke_with(true, false, paludarium_host::wake_stamp);
+        }
+        Ok(0)
     }
     /// Puts the timer on the list of those a set cancels, or takes it off,
     /// as Linux's `timerfd_setup_cancel`: one that joins it takes in only

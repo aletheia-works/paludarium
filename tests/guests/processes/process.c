@@ -57046,6 +57046,110 @@ int main(int argc, char **argv) {
         close(fd);
         return 0;
     }
+    if (!strcmp(mode, "timerfd-ticks")) {
+        /* TFD_IOC_SET_TICKS, _IOW('T', 0, __u64): the count a read gives. */
+        unsigned long set_ticks = 0x40085400;
+        int fd = timerfd_create(CLOCK_MONOTONIC, TFD_NONBLOCK);
+        unsigned long long ticks = 0, got = 0;
+        errno = 0;
+        result("bad-pointer", ioctl(fd, set_ticks, (void *)8));
+        result("errno", errno);
+        errno = 0;
+        result("zero", ioctl(fd, set_ticks, &ticks));
+        result("errno", errno);
+        errno = 0;
+        result("other-number", ioctl(fd, 0x40085401, &ticks));
+        result("errno", errno);
+        int bytes = -1;
+        errno = 0;
+        result("fionread", ioctl(fd, FIONREAD, &bytes));
+        result("errno", errno);
+        int watcher = epoll_create1(0);
+        struct epoll_event interest = {.events = EPOLLIN | EPOLLET, .data.u64 = 1};
+        epoll_ctl(watcher, EPOLL_CTL_ADD, fd, &interest);
+        struct epoll_event seen;
+        result("ready-before", epoll_wait(watcher, &seen, 1, 0));
+        ticks = 5;
+        result("set", ioctl(fd, set_ticks, &ticks));
+        result("ready-after", epoll_wait(watcher, &seen, 1, 0));
+        struct pollfd look = {.fd = fd, .events = POLLIN};
+        result("poll", poll(&look, 1, 0));
+        result("revents", look.revents);
+        char where[64] = "/proc/self/fdinfo/", info[512];
+        size_t prefix = strlen(where);
+        snprintf(where + prefix, sizeof where - prefix, "%d", fd);
+        int proc = open(where, O_RDONLY);
+        long length = read(proc, info, sizeof info - 1);
+        close(proc);
+        info[length > 0 ? length : 0] = 0;
+        char *line = strstr(info, "ticks:");
+        result("fdinfo-ticks", line ? strtol(line + 6, 0, 10) : -1);
+        result("read", read(fd, &got, 8));
+        result("got", (long)got);
+        errno = 0;
+        result("read-again", read(fd, &got, 8));
+        result("errno", errno);
+        /* Set twice: the second count replaces the first. */
+        ticks = 9;
+        ioctl(fd, set_ticks, &ticks);
+        ticks = 4;
+        ioctl(fd, set_ticks, &ticks);
+        read(fd, &got, 8);
+        result("replaced", (long)got);
+        /* The request is an unsigned int: bits above it are not looked at. */
+        ticks = 6;
+        result("high-bits", ioctl(fd, set_ticks | 1UL << 32, &ticks));
+        read(fd, &got, 8);
+        result("high-bits-got", (long)got);
+        ticks = ~0ULL;
+        ioctl(fd, set_ticks, &ticks);
+        read(fd, &got, 8);
+        result("largest", got == ~0ULL);
+        /* An expired one-shot timer: the count is what a read gives. */
+        struct itimerspec once = {.it_value = {.tv_nsec = 1000000}};
+        timerfd_settime(fd, 0, &once, 0);
+        usleep(20000);
+        ticks = 3;
+        result("expired-set", ioctl(fd, set_ticks, &ticks));
+        read(fd, &got, 8);
+        result("expired-got", (long)got);
+        struct itimerspec left;
+        timerfd_gettime(fd, &left);
+        result("expired-left", left.it_value.tv_sec || left.it_value.tv_nsec);
+        /* An expired periodic one: the periods since its expiry are added. */
+        struct itimerspec periodic = {
+            .it_interval = {.tv_sec = 3600},
+            .it_value = {.tv_nsec = 1000000},
+        };
+        timerfd_settime(fd, 0, &periodic, 0);
+        usleep(20000);
+        ticks = 100;
+        ioctl(fd, set_ticks, &ticks);
+        read(fd, &got, 8);
+        result("periodic-got", (long)got);
+        /* A count on a disarmed timer stays until read. */
+        struct itimerspec off = {0};
+        timerfd_settime(fd, 0, &off, 0);
+        ticks = 2;
+        ioctl(fd, set_ticks, &ticks);
+        timerfd_gettime(fd, &left);
+        result("disarmed-left", left.it_value.tv_sec || left.it_value.tv_nsec);
+        read(fd, &got, 8);
+        result("disarmed-got", (long)got);
+        /* Arming it again clears a count not yet read. */
+        ioctl(fd, set_ticks, &ticks);
+        struct itimerspec later = {.it_value = {.tv_sec = 3600}};
+        timerfd_settime(fd, 0, &later, 0);
+        errno = 0;
+        result("rearmed-read", read(fd, &got, 8));
+        result("errno", errno);
+        /* Not a timerfd's: an eventfd does not take it. */
+        int event = eventfd(0, 0);
+        errno = 0;
+        result("eventfd", ioctl(event, set_ticks, &ticks));
+        result("errno", errno);
+        return 0;
+    }
     if (!strcmp(mode, "clone3-latest")) {
         /* Linux master's CLONE_AUTOREAP, CLONE_NNP and CLONE_PIDFD_AUTOKILL. */
         const unsigned long long autoreap = 1ULL << 34, nnp = 1ULL << 35, autokill = 1ULL << 36;

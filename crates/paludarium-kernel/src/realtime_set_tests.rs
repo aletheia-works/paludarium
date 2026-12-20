@@ -384,3 +384,58 @@ fn an_expired_realtime_timerfd_shows_time_left_again_after_a_set_back() {
     assert_eq!(arm(&mut f, fd, 0, 0, 0), 0);
     assert_eq!(remaining(&mut f, fd), 0);
 }
+
+/// `ioctl(fd, TFD_IOC_SET_TICKS, &ticks)`: its return.
+fn set_ticks(f: &mut Fixture, fd: u64, ticks: u64) -> u64 {
+    f.mem.write_u64(GuestAddr(DATA + 320), ticks).unwrap();
+    f.ret(16, &[fd, 0x4008_5400, DATA + 320])
+}
+
+/// `TFD_IOC_SET_TICKS` on a timer a set has canceled fails with
+/// `ECANCELED`, taking the cancel in as Linux's `timerfd_canceled` does: the
+/// expiry the set counted is then read, and a count is set after it.
+#[test]
+fn setting_the_ticks_of_a_canceled_timerfd_fails_with_ecanceled() {
+    let mut f = fixture();
+    let fd = timerfd(&mut f, 0);
+    let at = realtime(&f) + HOUR;
+    assert_eq!(arm(&mut f, fd, ABSTIME | CANCEL_ON_SET, at, 0), 0);
+    set_realtime(&f, (HOUR / 2) as i64);
+    assert_eq!(set_ticks(&mut f, fd, 5), errno(ECANCELED));
+    assert_eq!(read(&mut f, fd), Ok(1));
+    assert_eq!(set_ticks(&mut f, fd, 5), 0);
+    assert_eq!(read(&mut f, fd), Ok(5));
+}
+
+/// `TFD_IOC_SET_TICKS` sets the count a read gives: none is `EINVAL`, an
+/// unreadable count `EFAULT`, and an expired periodic timer still adds the
+/// periods it has gone past since its expiry as it is read.
+#[test]
+fn setting_a_timerfd_s_ticks_sets_what_a_read_gives() {
+    let mut f = fixture();
+    let fd = timerfd(&mut f, 1);
+    assert_eq!(f.ret(16, &[fd, 0x4008_5400, 8]), errno(Errno::EFAULT));
+    assert_eq!(set_ticks(&mut f, fd, 0), errno(Errno::EINVAL));
+    assert_eq!(f.ret(16, &[fd, 0x4008_5401, DATA + 320]), errno(Errno::ENOTTY));
+    assert_eq!(set_ticks(&mut f, fd, 9), 0);
+    assert_eq!(set_ticks(&mut f, fd, 4), 0);
+    assert_eq!(read(&mut f, fd), Ok(4));
+    assert_eq!(read(&mut f, fd), Err(Errno::EAGAIN));
+    // Bits above the request's 32 are not looked at.
+    assert_eq!(f.ret(16, &[fd, 1 << 32 | 0x4008_5400, DATA + 320]), 0);
+    assert_eq!(read(&mut f, fd), Ok(4));
+    // Every 10 s from 10 s on, looked at 35 s on: three expiries, and the
+    // count set at the first one gains the two since.
+    f.mem
+        .write(
+            GuestAddr(DATA),
+            &[10, 0, 10, 0].map(u64::to_le_bytes).concat(),
+        )
+        .unwrap();
+    assert_eq!(f.ret(286, &[fd, 0, DATA, 0]), 0);
+    let start = monotonic(&f);
+    f.host
+        .set_clock(paludarium_host::ClockId::Monotonic, start + 35_000_000_000);
+    assert_eq!(set_ticks(&mut f, fd, 100), 0);
+    assert_eq!(read(&mut f, fd), Ok(102));
+}

@@ -1640,6 +1640,8 @@ mod linux {
         // Makes a fanotify group and a userfaultfd for the kernel's faults.
         processes_timer_waits_restart => ("timer-waits-restart", "timer-waits", root),
         processes_timerfd => ("timerfd", "process"),
+        // TFD_IOC_SET_TICKS: the count a read gives.
+        processes_timerfd_ticks => ("timerfd-ticks", "process"),
         // Links files as root and as a user, with their opener's credentials and others.
         processes_tmpfile => ("tmpfile", "tmpfile", root),
         processes_tmpfs_huge => ("tmpfs-huge", "process"),

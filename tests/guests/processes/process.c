@@ -35569,10 +35569,10 @@ static int old_forms_case(void) {
      * shows. */
     const char *mounted[] = {"/proc", "/dev"}, *inside[] = {"/proc/self/status", "/dev/null"};
     dev_t mounted_dev[2] = {0, 0};
-    for (int i = 0; i < 2; i++) {
+    for (unsigned m = 0; m < sizeof mounted / sizeof *mounted; ++m) {
         struct stat at, in;
-        if (stat(mounted[i], &at) || stat(inside[i], &in)) return 87;
-        mounted_dev[i] = at.st_dev;
+        if (stat(mounted[m], &at) || stat(inside[m], &in)) return 87;
+        mounted_dev[m] = at.st_dev;
         int listed = 0;
         FILE *info = fopen("/proc/self/mountinfo", "r");
         char line[512];
@@ -35580,7 +35580,7 @@ static int old_forms_case(void) {
             unsigned major_number, minor_number;
             char point[256];
             if (sscanf(line, "%*u %*u %u:%u %*s %255s", &major_number, &minor_number, point) == 3 &&
-                !strcmp(point, mounted[i]))
+                !strcmp(point, mounted[m]))
                 listed = makedev(major_number, minor_number) == at.st_dev;
         }
         if (info) fclose(info);
@@ -35588,9 +35588,9 @@ static int old_forms_case(void) {
         long r = ot_errno(syscall(SYS_ustat, (long)at.st_dev, ust));
         int zero = 1;
         for (size_t k = 0; k < sizeof ust; k++) zero &= ust[k] == 0;
-        printf("ustat %s own=%d file-on-it=%d listed=%d ret=%ld", mounted[i], at.st_dev != st.st_dev,
+        printf("ustat %s own=%d file-on-it=%d listed=%d ret=%ld", mounted[m], at.st_dev != st.st_dev,
                in.st_dev == at.st_dev, listed, r);
-        if (i == 0) printf(" zero=%d", zero);
+        if (!m) printf(" zero=%d", zero);
         printf("\n");
     }
     printf("proc and dev apart=%d\n", mounted_dev[0] != mounted_dev[1]);

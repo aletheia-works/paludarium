@@ -1051,8 +1051,9 @@ still follow 7.0 and are moving to master
   `may_goto` and `unwind_goto`, indirect jumps, and
   `BPF_F_TEST_REG_INVARIANTS` with a conditional jump; and with
   Linux's line, a back-edge ("back-edge from insn %d to %d", where Linux
-  takes a bounded loop from a privileged loader), once the shape's other
-  checks have passed, as Linux makes them past the loop. The
+  takes a bounded loop from a privileged loader; bounded loops are being
+  added), once the shape's other checks have passed, as Linux makes them
+  past the loop. The
   calls and the stack are master's where the test machines' 7.0 differs,
   so the unit tests alone check them: a recursive call is refused before
   the walk ("recursive call from () to ()", `EINVAL`; 7.0 refuses it as the

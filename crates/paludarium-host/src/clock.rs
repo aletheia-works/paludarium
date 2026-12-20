@@ -463,10 +463,6 @@ fn watch_sets(sets: &'static crate::RealtimeSets) -> bool {
     let Ok(timer) = timerfd_create(TimerfdClockId::Realtime, TimerfdFlags::CLOEXEC) else {
         return false;
     };
-    let Some((at, offset)) = read_offset() else {
-        return false;
-    };
-    sets.start(at, offset);
     let far = Itimerspec {
         it_interval: Timespec {
             tv_sec: 0,
@@ -481,6 +477,13 @@ fn watch_sets(sets: &'static crate::RealtimeSets) -> bool {
     if timerfd_settime(&timer, flags, &far).is_err() {
         return false;
     }
+    // The clocks are read once the timer is armed, from which on it sees
+    // every set: one between the two is counted, though the offset already
+    // has it, rather than missed.
+    let Some((at, offset)) = read_offset() else {
+        return false;
+    };
+    sets.start(at, offset);
     std::thread::Builder::new()
         .name("realtime sets".into())
         .spawn(move || {
@@ -506,19 +509,26 @@ mod tests {
     use std::time::Instant;
     /// The host's realtime clock starts from how far it is ahead of the
     /// monotonic one, with no set: on Linux the watching thread, elsewhere
-    /// the comparison, counts none while the clock runs.
+    /// the comparison, counts none while the clock runs. A set the host
+    /// really made meanwhile (a time daemon's step) is counted, and moves
+    /// the offset by at least the threshold.
     #[test]
     fn the_host_s_realtime_clock_starts_with_no_set() {
         let sets = native_realtime_sets();
         let count = sets.count();
         let (_, offset) = read_offset().unwrap();
         assert!(
-            sets.offset().abs_diff(offset) < 1_000_000,
+            sets.offset().abs_diff(offset) < SKEW || sets.count() != count,
             "{} {offset}",
             sets.offset()
         );
         std::thread::sleep(Duration::from_millis(20));
-        assert_eq!(native_realtime_sets().count(), count);
+        let (_, later) = read_offset().unwrap();
+        assert!(
+            native_realtime_sets().count() == count || later.abs_diff(offset) >= SKEW,
+            "a set was counted while the offset moved by {} ns",
+            later.abs_diff(offset)
+        );
     }
     /// The monotonic clock counts from the host's boot, as Linux's does.
     #[cfg(target_os = "linux")]

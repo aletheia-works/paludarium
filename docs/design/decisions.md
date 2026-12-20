@@ -387,6 +387,26 @@ Linux on a CPU with 5-level paging is listed in the
 [limitations](../guide/limitations); the differential tests use no value
 whose result there would depend on the paging depth.
 
+## The vDSO of a running machine
+
+A guest's `[vdso]` and `[vvar]` behave as on a Linux machine that is
+already running many processes, whatever else runs beside the guest. On
+Linux, `smaps` counts these pages by how many processes really map them.
+A process that maps one alone sees it as private, and a few that share it
+each get a share of `Pss`. paludarium counts every touched page of them as
+shared by the whole machine instead: `Shared_Clean`, with no `Pss`. The
+numbers then do not change with what else the host is running, and a
+program sees what it would see on a real system, where many processes map
+those pages. This was decided on 2026-12-19.
+
+For the same reason, the vDSO's clock functions make their system calls
+and read no counter, as Linux's vDSO does on a machine whose clocksource it
+cannot read, such as `hpet` or `acpi_pm`. With the time stamp counter
+turned off (`PR_SET_TSC`, seccomp's strict mode), they therefore do not
+fault. On a machine with the TSC or `kvm-clock`, Linux's vDSO would fault.
+The [limitations](../guide/limitations) list both differences, with their
+reasons.
+
 ## Following the latest Linux
 
 The Linux paludarium reproduces is the latest one, the master branch of

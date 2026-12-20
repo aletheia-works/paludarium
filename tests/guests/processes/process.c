@@ -5989,7 +5989,7 @@ static int futex_pi_case(void) {
        FUTEX_WAITERS put in by the unlock; other waits on the word fail. */
     *word = self;
     pthread_t first_thread, second_thread;
-    struct pi_thread first = {0}, second = {0};
+    struct pi_thread first = {.hold = 1}, second = {0};
     pi_order = 0;
     if (!pi_start(&first_thread, &first, word) || !pi_until_waiting(word)) return 94;
     if (!pi_start(&second_thread, &second, word)) return 95;
@@ -6010,7 +6010,10 @@ static int futex_pi_case(void) {
     pi_try("unlock not-owner with waiters", word, 7 | 128, NULL, self, first.tid);
     pi_try("trylock wrong-id with waiters", word, 8 | 128, NULL, self, first.tid);
     *word = self | PI_WAITERS;
+    /* The first keeps the lock until the word is read, as the signalled
+       one below does. */
     pi_try("unlock to waiters", word, 7 | 128, NULL, self, first.tid);
+    first.release = 1;
     pthread_join(first_thread, NULL);
     pthread_join(second_thread, NULL);
     printf("first: locked=%ld order=%d own-id=%d waiters=%d unlocked=%ld\n", first.locked, first.order,
@@ -6038,13 +6041,16 @@ static int futex_pi_case(void) {
     sigaction(SIGUSR1, &action, NULL);
     *word = self;
     pthread_t signalled_thread;
-    struct pi_thread signalled = {0};
+    struct pi_thread signalled = {.hold = 1};
     pi_handled = 0;
     if (!pi_start(&signalled_thread, &signalled, word) || !pi_until_waiting(word)) return 97;
     syscall(SYS_tgkill, getpid(), signalled.tid, SIGUSR1);
     usleep(200000);
     pi_show("signalled waiting", 0, *word, self, signalled.tid);
+    /* It keeps the lock until the word is read, so that its own unlock
+       cannot clear the word first. */
     pi_try("unlock to signalled", word, 7 | 128, NULL, self, signalled.tid);
+    signalled.release = 1;
     pthread_join(signalled_thread, NULL);
     printf("signalled: locked=%ld handled=%d unlocked=%ld\n", signalled.locked, pi_handled, signalled.unlocked);
     signal(SIGUSR1, SIG_DFL);

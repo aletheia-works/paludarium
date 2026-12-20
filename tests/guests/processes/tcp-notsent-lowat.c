@@ -2,7 +2,8 @@
    of its own (so as root). The sysctl's file and default, the values it
    takes (proc_douintvec), and its value in a second new namespace. The
    option's values on a socket, read back as set. Then a loopback client
-   with 100 corked bytes not sent: whether poll reports it writable for
+   with 100 corked bytes not sent (its tcp_info's tcpi_notsent_bytes):
+   whether poll reports it writable for
    marks above and below twice those bytes, its own and the namespace's,
    and once the bytes are sent. */
 #define _GNU_SOURCE
@@ -122,6 +123,11 @@ int main(void) {
     char bytes[100];
     memset(bytes, 'n', sizeof bytes);
     printf("write=%ld\n", result(write(client, bytes, sizeof bytes)));
+    struct tcp_info info;
+    socklen_t info_len = sizeof info;
+    memset(&info, 0, sizeof info);
+    long got = result(getsockopt(client, IPPROTO_TCP, TCP_INFO, &info, &info_len));
+    printf("tcp_info=%ld not sent=%u\n", got, info.tcpi_notsent_bytes);
     int out = writable(client);
     printf("no mark: out %d\n", out);
     static const int levels[] = {50, 200, 201, -1};

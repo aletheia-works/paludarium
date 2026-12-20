@@ -130,7 +130,9 @@ fn awake(host: &dyn Host, now: u64, base: u64, asleep: u64) -> u64 {
 /// runs a task that is not to run (a kill waits for the period too); it
 /// lasts a period at most. A task made other than a deadline task meanwhile
 /// runs at once under its new policy, as Linux's replenishment then leaves
-/// it be: the wait looks at the policy every [`SIT_OUT_SLICE`].
+/// it be: the wait looks at the policy every [`SIT_OUT_SLICE`]. A host that
+/// cannot wait, or whose clock cannot be read, gives the runtime back at
+/// once rather than spin.
 fn sit_out(host: &dyn Host, group: &ThreadGroup, tid: u32, base: u64, until: u64) {
     let asleep = crate::host_cpu_time(host).saturating_sub(base);
     loop {

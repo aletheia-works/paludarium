@@ -1332,7 +1332,8 @@ pub struct Kernel {
     /// Its thread's faults are refused, for an event to sample each at its
     /// instruction ([`paludarium_mmu::faults::arm`]).
     armed: bool,
-    /// How far its thread runs while a sampling clock counts it.
+    /// How far its thread runs while a sampling clock counts it or while it
+    /// is a deadline task.
     pace: Pace,
     pending_child: Option<(Box<Kernel>, Thread)>,
     processes: Arc<Processes>,

@@ -2560,8 +2560,8 @@ fn a_connected_tcp_socket_reads_its_route_s_hop_limit() {
     assert_eq!(int_option(&mut f, client, 41, 16), (0, 7));
     assert_eq!(int_option(&mut f, listener, 41, 16), (0, 44));
 }
-/// A connected TCP socket that lets its route go, as a new `IP_TOS` or
-/// `IPV6_TCLASS` makes it (`sk_dst_reset`), reads `all`'s `hop_limit`
+/// A connected TCP socket that lets its route go, as a new `IP_TOS`,
+/// `IPV6_TCLASS` or `SO_MARK` makes it (`sk_dst_reset`), reads `all`'s `hop_limit`
 /// until its next segment looks the route up again; the same value again
 /// lets nothing go.
 #[test]
@@ -2617,8 +2617,94 @@ fn a_tcp_socket_reads_all_s_hop_limit_until_a_segment_looks_its_route_up() {
     assert_eq!(int_option(&mut f, client, 41, 16), (0, 44));
     send(&mut f);
     assert_eq!(int_option(&mut f, client, 41, 16), (0, 33));
+    set(&mut f, 1, 36, 5);
+    assert_eq!(int_option(&mut f, client, 41, 16), (0, 44));
+    send(&mut f);
+    assert_eq!(int_option(&mut f, client, 41, 16), (0, 33));
+    set(&mut f, 1, 36, 5);
+    assert_eq!(int_option(&mut f, client, 41, 16), (0, 33));
     // The accepted socket kept its own throughout.
     assert_eq!(int_option(&mut f, server, 41, 16), (0, 33));
+}
+/// `SO_MARK` of an internet socket: 0 at first, any value read back, one
+/// an accepted connection takes from its listener; without `CAP_NET_RAW`
+/// or `CAP_NET_ADMIN`, `EPERM`, after a short value's `EINVAL`.
+#[test]
+fn an_internet_socket_s_mark_needs_its_capabilities() {
+    let mut f = network_fixture(&[]);
+    let call = |f: &mut Fixture, number: u64, given: &[u64]| {
+        let mut args = [0; 6];
+        args[..given.len()].copy_from_slice(given);
+        f.ret(number, args)
+    };
+    let set = |f: &mut Fixture, fd: u64, value: i32, len: u64| {
+        f.mem
+            .write(GuestAddr(DATA + 0x200), &value.to_le_bytes())
+            .unwrap();
+        f.ret(54, [fd, 1, 36, DATA + 0x200, len, 0])
+    };
+    let fail = |e: Errno| e.to_syscall_return();
+    let (listener, port) = loopback_listener(&mut f, 4);
+    assert_eq!(int_option(&mut f, listener, 1, 36), (0, 0));
+    assert_eq!(set(&mut f, listener, -3, 4), 0);
+    assert_eq!(int_option(&mut f, listener, 1, 36), (0, -3));
+    let client = loopback_client(&mut f, port);
+    let server = call(&mut f, 43, &[listener]);
+    assert!(server < 1024, "{server:#x}");
+    assert_eq!(int_option(&mut f, server, 1, 36), (0, -3));
+    assert_eq!(int_option(&mut f, client, 1, 36), (0, 0));
+    // Without the capabilities (`setuid` clears them).
+    assert_eq!(call(&mut f, 105, &[1000]), 0);
+    assert_eq!(set(&mut f, client, 1, 2), fail(Errno::EINVAL));
+    assert_eq!(set(&mut f, client, 1, 4), fail(Errno::EPERM));
+    assert_eq!(int_option(&mut f, client, 1, 36), (0, 0));
+}
+/// A datagram's `SO_MARK` control message: a `u32` goes, another length is
+/// `EINVAL`; without `CAP_NET_RAW` or `CAP_NET_ADMIN` either is `EPERM`,
+/// before its length is checked (`__sock_cmsg_send`).
+#[test]
+fn a_datagram_s_mark_message_needs_its_capabilities() {
+    let mut f = network_fixture(&[]);
+    let call = |f: &mut Fixture, number: u64, given: &[u64]| {
+        let mut args = [0; 6];
+        args[..given.len()].copy_from_slice(given);
+        f.ret(number, args)
+    };
+    let fail = |e: Errno| e.to_syscall_return();
+    let udp = call(&mut f, 41, &[2, 2]);
+    let mut to = [0u8; 16];
+    to[0] = 2;
+    to[2..4].copy_from_slice(&9u16.to_be_bytes());
+    to[4..8].copy_from_slice(&[127, 0, 0, 1]);
+    f.mem.write(GuestAddr(DATA + 0x300), &to).unwrap();
+    let send = |f: &mut Fixture, data_len: usize| {
+        let mut cmsg = vec![0u8; (16 + data_len).next_multiple_of(8)];
+        cmsg[..8].copy_from_slice(&(16 + data_len as u64).to_le_bytes());
+        cmsg[8..12].copy_from_slice(&1i32.to_le_bytes());
+        cmsg[12..16].copy_from_slice(&36i32.to_le_bytes());
+        f.mem.write(GuestAddr(DATA + 0x400), &cmsg).unwrap();
+        // One byte from DATA + 0x380, in one iovec at DATA + 0x500.
+        let mut header = [0u8; 56];
+        header[..8].copy_from_slice(&(DATA + 0x300).to_le_bytes());
+        header[8..12].copy_from_slice(&16u32.to_le_bytes());
+        header[16..24].copy_from_slice(&(DATA + 0x500).to_le_bytes());
+        header[24..32].copy_from_slice(&1u64.to_le_bytes());
+        header[32..40].copy_from_slice(&(DATA + 0x400).to_le_bytes());
+        header[40..48].copy_from_slice(&(cmsg.len() as u64).to_le_bytes());
+        f.mem
+            .write(GuestAddr(DATA + 0x500), &(DATA + 0x380).to_le_bytes())
+            .unwrap();
+        f.mem
+            .write(GuestAddr(DATA + 0x508), &1u64.to_le_bytes())
+            .unwrap();
+        f.mem.write(GuestAddr(DATA + 0x600), &header).unwrap();
+        call(f, 46, &[udp, DATA + 0x600])
+    };
+    assert_eq!(send(&mut f, 4), 1);
+    assert_eq!(send(&mut f, 2), fail(Errno::EINVAL));
+    assert_eq!(call(&mut f, 105, &[1000]), 0);
+    assert_eq!(send(&mut f, 2), fail(Errno::EPERM));
+    assert_eq!(send(&mut f, 4), fail(Errno::EPERM));
 }
 #[test]
 fn a_listener_s_least_ttl_holds_for_its_requests() {

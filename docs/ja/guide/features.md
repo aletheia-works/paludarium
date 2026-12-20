@@ -8271,6 +8271,8 @@ master の動作を確かめており、本物のカーネルとは比べてい�
   - **オプション**：`SO_TYPE`、`SO_DOMAIN`、`SO_PROTOCOL`、`SO_ERROR`、
     `SO_ACCEPTCONN`、`SO_KEEPALIVE`、`SO_REUSEADDR`、`SO_REUSEPORT`、`SO_SNDBUF`、
     `SO_RCVBUF`、`SO_RCVTIMEO`、`SO_SNDTIMEO`、`SO_LINGER`、`SO_PRIORITY`、
+    `SO_MARK`（`CAP_NET_RAW` か `CAP_NET_ADMIN` が要り、なければ `EPERM` です。変えると、
+    接続が持つ経路を手放します。ここでは、どのポリシールールにも当たりません）、
     `SO_BROADCAST`、`SO_OOBINLINE`、`TCP_NODELAY`（ホストにも伝えます）、
     `TCP_CORK`（ホストには伝えません）、`TCP_KEEPIDLE`、`TCP_KEEPINTVL`、
     `TCP_KEEPCNT`、`TCP_QUICKACK`、`TCP_USER_TIMEOUT`、`TCP_NOTSENT_LOWAT`、`TCP_INFO`（読み出しのみ）、

@@ -3480,6 +3480,9 @@ struct Options {
     broadcast: bool,
     out_of_band_inline: bool,
     priority: i32,
+    /// `SO_MARK`, which an accepted connection takes from its listener
+    /// (`inet_request_mark`). No policy rule matches it here.
+    mark: i32,
     linger: Option<i32>,
     send_buffer: i32,
     receive_buffer: i32,
@@ -3622,6 +3625,7 @@ impl Default for Options {
             broadcast: false,
             out_of_band_inline: false,
             priority: 0,
+            mark: 0,
             linger: None,
             send_buffer: 16384,
             receive_buffer: 131_072,
@@ -4734,7 +4738,12 @@ impl InetSocket {
         ids: (u32, u32),
     ) -> Result<usize, Errno> {
         if self.datagram {
-            return self.send_datagram((buf, false, None), (None, fragment), (ids, false), &[]);
+            return self.send_datagram(
+                (buf, false, None),
+                (None, fragment),
+                (ids, false, false),
+                &[],
+            );
         }
         self.send(buf, None, (Push::default(), None), ids)
     }
@@ -4822,7 +4831,8 @@ impl InetSocket {
         ids: (u32, u32),
     ) -> Result<(usize, Option<u64>), Errno> {
         if self.datagram {
-            let n = self.send_datagram((bytes, false, None), (to, None), (ids, false), &[])?;
+            let n =
+                self.send_datagram((bytes, false, None), (to, None), (ids, false, false), &[])?;
             return Ok((n, None));
         }
         self.settle();
@@ -5636,7 +5646,7 @@ impl InetSocket {
         let sent = self.send_datagram_out(
             (&cork.bytes, false, None),
             (Some(cork.to), None),
-            cork.ids,
+            (cork.ids, true),
             step,
         )?;
         self.network
@@ -5659,7 +5669,7 @@ impl InetSocket {
         &self,
         (bytes, past_packet, fault): (&[u8], bool, Option<usize>),
         (to, fragment): (Option<SocketAddr>, Option<&mut PageFragment>),
-        (ids, more): ((u32, u32), bool),
+        (ids, more, may_mark): ((u32, u32), bool, bool),
         control: &[u8],
     ) -> Result<usize, Errno> {
         let corking = more || self.options().udp_cork;
@@ -5688,14 +5698,16 @@ impl InetSocket {
         }
         if corking {
             let step = Step::Cork(control);
-            return self.send_datagram_out((bytes, false, fault), (to, fragment), ids, step);
+            let sender = (ids, may_mark);
+            return self.send_datagram_out((bytes, false, fault), (to, fragment), sender, step);
         }
         let v6 = to
             .or_else(|| self.lock().peer)
             .map(|to| plain(to.ip()).is_ipv6());
         let step = Step::Send(control);
+        let sender = (ids, may_mark);
         let sent =
-            self.send_datagram_out((bytes, past_packet, fault), (to, fragment), ids, step)?;
+            self.send_datagram_out((bytes, past_packet, fault), (to, fragment), sender, step)?;
         // `udp_send_skb`'s `OutDatagrams`, of the datagram's IP version.
         if let Some(v6) = v6 {
             self.network.mib.udp(v6, crate::snmp::Udp::OutDatagrams);
@@ -5714,7 +5726,7 @@ impl InetSocket {
         &self,
         (bytes, past_packet, fault): (&[u8], bool, Option<usize>),
         (to, mut fragment): (Option<SocketAddr>, Option<&mut PageFragment>),
-        ids: (u32, u32),
+        (ids, may_mark): ((u32, u32), bool),
         step: Step<'_>,
     ) -> Result<usize, Errno> {
         let options = *self.options();
@@ -5776,7 +5788,7 @@ impl InetSocket {
             raw_control,
             plain_to.is_ipv4(),
             self.family == Family::V6,
-            options.timestamps.numbered(),
+            (options.timestamps.numbered(), may_mark),
         )?;
         // The size of its segments: a corked one's first send's, else
         // `UDP_SEGMENT`'s control message's, else the socket's. A datagram
@@ -10258,7 +10270,7 @@ pub(crate) fn write_guest(
         socket.send_datagram(
             (&bytes[done..], false, fault),
             (None, fragment),
-            (ids, false),
+            (ids, false, false),
             &[],
         )
     })
@@ -10289,10 +10301,11 @@ fn send_with(
     }
     // TCP ignores the address of a connected socket's send.
     let to = if socket.datagram { to } else { None };
+    let may_mark = may_mark(c, socket);
     let record = if socket.datagram {
         None
     } else {
-        stream_control(control)?
+        stream_control(control, may_mark)?
     };
     let ids = (c.process.credentials.uid, c.process.credentials.gid);
     crate::files::write_total(
@@ -10308,7 +10321,7 @@ fn send_with(
                 return socket.send_datagram(
                     (part, past_packet, fault),
                     (to, fragment),
-                    (ids, flags & MSG_MORE != 0),
+                    (ids, flags & MSG_MORE != 0, may_mark),
                     control,
                 );
             }
@@ -10584,8 +10597,14 @@ struct DatagramControl {
 impl DatagramControl {
     /// The control buffer `control` of a datagram to an IPv4 address (`v4`)
     /// or an IPv6 one, from an IPv6 socket (`v6_socket`) or not, which
-    /// numbers its stamps or not (`numbered`).
-    fn read(control: &[u8], v4: bool, v6_socket: bool, numbered: bool) -> Result<Self, Errno> {
+    /// numbers its stamps or not (`numbered`), from a sender that may set a
+    /// mark (`may_mark`, [`sock_control`]) or not.
+    fn read(
+        control: &[u8],
+        v4: bool,
+        v6_socket: bool,
+        (numbered, may_mark): (bool, bool),
+    ) -> Result<Self, Errno> {
         const CMSG_HEADER: usize = 16;
         let len = |n: usize| CMSG_HEADER + n;
         // `for_each_cmsghdr` with `CMSG_OK`: each header whole in the
@@ -10627,7 +10646,7 @@ impl DatagramControl {
         for (level, kind, data) in messages {
             let size = len(data.len());
             if level == 1 {
-                sock_control(kind, size)?;
+                sock_control(kind, size, may_mark)?;
                 let value = int(data).map(i32::cast_unsigned);
                 match (kind, value) {
                     // `SO_TIMESTAMPING`, either form: only the flags that
@@ -10742,9 +10761,9 @@ impl DatagramControl {
 /// The control buffer of a TCP socket's sendmsg (`sock_cmsg_send`): each
 /// message whole in it (`CMSG_OK`), and of `SOL_SOCKET`'s, each as
 /// [`sock_control`] checks it, `SCM_TS_OPT_ID` refused (`EINVAL`, as
-/// `tcp_sendmsg_locked` makes any error). Gives the flags of an
-/// `SO_TIMESTAMPING` among them, the last one's.
-fn stream_control(control: &[u8]) -> Result<Option<u32>, Errno> {
+/// `tcp_sendmsg_locked` makes any error), `SO_MARK` as `may_mark` allows.
+/// Gives the flags of an `SO_TIMESTAMPING` among them, the last one's.
+fn stream_control(control: &[u8], may_mark: bool) -> Result<Option<u32>, Errno> {
     const CMSG_HEADER: usize = 16;
     let mut record = None;
     let mut at = 0;
@@ -10758,7 +10777,7 @@ fn stream_control(control: &[u8]) -> Result<Option<u32>, Errno> {
             return Err(Errno::EINVAL);
         }
         if level == 1 {
-            sock_control(kind, size)?;
+            sock_control(kind, size, may_mark)?;
             let data = &control[at + CMSG_HEADER..at + size];
             match kind {
                 // `SO_TIMESTAMPING`, either form: only the flags that ask
@@ -10783,18 +10802,29 @@ fn stream_control(control: &[u8]) -> Result<Option<u32>, Errno> {
     Ok(record)
 }
 /// A `SOL_SOCKET` message of a datagram's sendmsg, as `__sock_cmsg_send`
-/// checks it, of `size` bytes: `SO_MARK`, `SO_TIMESTAMPING` (either),
+/// checks it, of `size` bytes: `SO_MARK`, which first needs `CAP_NET_RAW`
+/// or `CAP_NET_ADMIN` over the socket's network (`may_mark`, else
+/// `EPERM`), `SO_TIMESTAMPING` (either),
 /// `SCM_TS_OPT_ID`, `SO_PRIORITY` and `SCM_DEVMEM_DMABUF` of a `u32`, and
 /// `SCM_RIGHTS` and `SCM_CREDENTIALS`, which it passes over; `SCM_TXTIME`
 /// needs `SO_TXTIME`, which no socket has here, and another type is
 /// `EINVAL`. Only `SO_TIMESTAMPING` and `SCM_TS_OPT_ID` do more here
 /// ([`DatagramControl`]).
-fn sock_control(kind: i32, size: usize) -> Result<(), Errno> {
+fn sock_control(kind: i32, size: usize, may_mark: bool) -> Result<(), Errno> {
     match kind {
+        36 if !may_mark => Err(Errno::EPERM),
         36 | 37 | 65 | 81 | 12 | 79 if size == 16 + 4 => Ok(()),
         1 | 2 => Ok(()),
         _ => Err(Errno::EINVAL),
     }
+}
+/// Whether the caller may set `socket`'s mark (`SO_MARK`): with
+/// `CAP_NET_RAW` or `CAP_NET_ADMIN` in the user namespace that owns its
+/// network namespace.
+fn may_mark(c: &Context<'_>, socket: &InetSocket) -> bool {
+    let owner = socket.network.owner();
+    let credentials = &c.process.credentials;
+    credentials.capable_in(CAP_NET_RAW, owner) || credentials.capable_in(CAP_NET_ADMIN, owner)
 }
 /// The priority a type of service gives (`rt_tos2priority`, `ip_tos2prio`):
 /// best effort, bulk, interactive or interactive bulk, by its TOS bits.
@@ -11421,7 +11451,7 @@ fn set_option(c: &mut Context<'_>, socket: &InetSocket, a: [u64; 6]) -> Result<u
             let seconds = i32::from_le_bytes([raw[4], raw[5], raw[6], raw[7]]);
             socket.options().linger = (on != 0).then_some(seconds);
         }
-        (1, 2 | 6 | 7 | 8 | 9 | 10 | 12 | 15 | 62)
+        (1, 2 | 6 | 7 | 8 | 9 | 10 | 12 | 15 | 36 | 62)
         | (6, 1 | 3 | 4 | 5 | 6 | 12 | 18 | 25)
         | (17, 1 | 103 | 104)
         | (0, 1)
@@ -11461,6 +11491,17 @@ fn set_option(c: &mut Context<'_>, socket: &InetSocket, a: [u64; 6]) -> Result<u
                 (1, 12) => {
                     options.priority = value;
                     socket.joins(&options, &socket.lock());
+                }
+                // `SO_MARK`, which lets the route kept go when it changes
+                // (`__sock_set_mark`).
+                (1, 36) => {
+                    if !may_mark(c, socket) {
+                        return Err(Errno::EPERM);
+                    }
+                    if options.mark != value {
+                        options.mark = value;
+                        socket.drop_route(&mut socket.lock());
+                    }
                 }
                 // `SO_BINDTOIFINDEX`, of any index not negative.
                 (1, 62) => bind_to_device(c, socket, &mut options, value)?,
@@ -11723,6 +11764,7 @@ fn get_option(c: &mut Context<'_>, socket: &InetSocket, a: [u64; 6]) -> Result<u
                 (1, 10) => i32::from(options.out_of_band_inline),
                 (1, 12) => options.priority,
                 (1, 15) => i32::from(options.reuse_port),
+                (1, 36) => options.mark,
                 (1, 62) => options.device.cast_signed(),
                 (1, 30) => i32::from(socket.lock().listen.is_some()),
                 (1, 44) => i32::from(socket.with_filter(|slot| slot.locked)),
@@ -12374,7 +12416,7 @@ mod tests {
     #[test]
     fn a_datagram_s_control_messages_are_read_as_linux_reads_them() {
         let int = |v: i32| v.to_le_bytes();
-        let read = |m: &[u8], v4| DatagramControl::read(m, v4, true, false);
+        let read = |m: &[u8], v4| DatagramControl::read(m, v4, true, (false, true));
         // IPv4's: IP_TTL of an int, IP_TOS of an int or a byte.
         let both = [cmsg(0, 2, &int(9), 0), cmsg(0, 1, &[0x20], 0)].concat();
         let got = read(&both, true).unwrap();

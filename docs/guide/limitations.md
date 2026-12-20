@@ -2307,9 +2307,11 @@ still follow 7.0 and are moving to master
   other than AF_UNIX and internet ones, and the options of the IP, IPv6,
   TCP and UDP levels that the [features](./features) do not list, such as
   `IP_RETOPTS` and every UDP one but `UDP_CORK`, `UDP_SEGMENT` and
-  `UDP_GRO`, and `SO_MARK` and `SO_DONTROUTE` of an internet socket; those
-  two, with what they do to the route a connection keeps, are being
-  implemented. TCP
+  `UDP_GRO`, `SO_RCVMARK`, and `SO_DONTROUTE` of an internet socket, which,
+  with what it does to the route a connection keeps, is being implemented.
+  An internet socket's `SO_MARK` is kept, but its packets do not carry it:
+  a socket filter reads 0 for a packet's mark (`SKF_AD_MARK`), where
+  Linux's packets carry their sender's (`skb->mark`). TCP
   Fast Open is not modelled: `sendto` and `sendmsg` with `MSG_FASTOPEN` of a
   socket that is not connected are `EPIPE`, as without the flag, where Linux
   connects it. A

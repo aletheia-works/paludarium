@@ -9994,6 +9994,42 @@ static int proc_stat_sched_case(void) {
     printf("pinned: %d processor-is-getcpu=%d\n", own >= 0,
            own >= 0 && sched_getcpu() == own && ps_field(self, 39) == own);
     pss_show("after the thread", self);
+    /* A deadline task that has used its runtime waits for its next period
+       still runnable, so its state reads as running throughout. */
+    int up[2];
+    if (pipe(up)) return 1;
+    fflush(stdout);
+    pid_t spinner = fork();
+    if (spinner == 0) {
+        unsigned long all[16];
+        memset(all, 0xff, sizeof all);
+        syscall(SYS_sched_setaffinity, 0, sizeof all, all);
+        attr = (typeof(attr)){.size = 48, .policy = 6, .runtime = 1000000, .deadline = 50000000, .period = 50000000};
+        long set = syscall(SYS_sched_setattr, 0, &attr, 0);
+        if (write(up[1], &set, sizeof set) != sizeof set) _exit(1);
+        for (volatile unsigned long spin = 0;; spin++) {
+        }
+    }
+    long set = -1;
+    if (spinner < 0 || read(up[0], &set, sizeof set) != sizeof set) return 1;
+    usleep(20000);
+    char states[8] = "";
+    char stat_path[64];
+    snprintf(stat_path, sizeof stat_path, "/proc/%d/stat", (int)spinner);
+    for (int i = 0; i < 5; i++) {
+        char line[512] = "";
+        int fd = open(stat_path, O_RDONLY);
+        ssize_t got = fd < 0 ? -1 : read(fd, line, sizeof line - 1);
+        if (fd >= 0) close(fd);
+        const char *paren = got > 0 ? strrchr(line, ')') : NULL;
+        states[i] = paren && paren[1] == ' ' ? paren[2] : '?';
+        usleep(10000);
+    }
+    kill(spinner, SIGKILL);
+    int status = 0;
+    waitpid(spinner, &status, 0);
+    printf("throttled spinner: deadline=%ld states=%s killed=%d\n", set, states,
+           WIFSIGNALED(status) && WTERMSIG(status) == SIGKILL);
     return 0;
 }
 /* The pages to touch so that rss shows them: Linux counts rss in

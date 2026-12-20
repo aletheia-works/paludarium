@@ -384,51 +384,56 @@ static int mark_rows(void) {
     printf("lo up=%ld\n", result(ioctl(u, SIOCSIFFLAGS, &ifr)));
     close(u);
     int v4 = bound(AF_INET, "127.0.0.1"), v6 = bound(AF_INET6, "::1");
-    printf("v4: get=%d\n", got(v4, SOL_SOCKET, SO_MARK));
+    int unset_mark = got(v4, SOL_SOCKET, SO_MARK);
+    printf("v4: get=%d unset\n", unset_mark);
     opt(v4, SOL_SOCKET, SO_MARK, 7, 4, "v4 7");
     opt(v4, SOL_SOCKET, SO_MARK, -3, 4, "v4 -3");
     opt(v4, SOL_SOCKET, SO_MARK, 5, 2, "v4 two bytes");
-    printf("v6: get=%d\n", got(v6, SOL_SOCKET, SO_MARK));
+    unset_mark = got(v6, SOL_SOCKET, SO_MARK);
+    printf("v6: get=%d unset\n", unset_mark);
     opt(v6, SOL_SOCKET, SO_MARK, 9, 4, "v6 9");
 
     int listener = socket(AF_INET, SOCK_STREAM, 0);
     struct sockaddr_in here = {.sin_family = AF_INET, .sin_addr.s_addr = htonl(INADDR_LOOPBACK)};
+    struct sockaddr *at = (void *)&here;
     socklen_t size = sizeof here;
-    bind(listener, (struct sockaddr *)&here, size);
+    bind(listener, at, size);
     listen(listener, 1);
-    getsockname(listener, (struct sockaddr *)&here, &size);
+    getsockname(listener, at, &size);
     opt(listener, SOL_SOCKET, SO_MARK, 11, 4, "listener 11");
     int client = socket(AF_INET, SOCK_STREAM, 0);
-    long joined = result(connect(client, (struct sockaddr *)&here, size));
+    long joined = result(connect(client, at, size));
     int server = accept(listener, NULL, NULL);
     int accepted_mark = got(server, SOL_SOCKET, SO_MARK);
     int client_mark = got(client, SOL_SOCKET, SO_MARK);
-    printf("connect=%ld accepted: get=%d client: get=%d\n", joined, accepted_mark, client_mark);
+    printf("connect=%ld accepted: get=%d", joined, accepted_mark);
+    printf(" client: get=%d connected\n", client_mark);
 
     struct sockaddr_in to = {.sin_family = AF_INET};
+    struct sockaddr *dest = (void *)&to;
     socklen_t tlen = sizeof to;
     int r = bound(AF_INET, "127.0.0.1");
-    getsockname(r, (struct sockaddr *)&to, &tlen);
+    getsockname(r, dest, &tlen);
     struct control mark = {0}, half = {0};
     add_int(&mark, SOL_SOCKET, SO_MARK, 5);
     unsigned short two = 5;
     add(&half, SOL_SOCKET, SO_MARK, &two, sizeof two, 0);
-    sent_with(v4, (struct sockaddr *)&to, tlen, &mark, r, "mark message");
-    sent_with(v4, (struct sockaddr *)&to, tlen, &half, r, "two-byte mark message");
+    sent_with(v4, dest, tlen, &mark, r, "mark message");
+    sent_with(v4, dest, tlen, &half, r, "two-byte mark message");
     fflush(stdout);
     pid_t child = fork();
     if (child == 0) {
         if (setgid(65534) || setuid(65534)) _exit(1);
         opt(v4, SOL_SOCKET, SO_MARK, 1, 2, "nobody two bytes");
         opt(v4, SOL_SOCKET, SO_MARK, 1, 4, "nobody 1");
-        sent_with(v4, (struct sockaddr *)&to, tlen, &mark, r, "nobody mark message");
-        sent_with(v4, (struct sockaddr *)&to, tlen, &half, r, "nobody two-byte mark message");
+        sent_with(v4, dest, tlen, &mark, r, "nobody mark message");
+        sent_with(v4, dest, tlen, &half, r, "nobody two-byte mark message");
         fflush(stdout);
         _exit(0);
     }
-    int status;
-    waitpid(child, &status, 0);
-    printf("child status=%d\n", status);
+    int ended;
+    waitpid(child, &ended, 0);
+    printf("nobody's child ended %d nobody\n", ended);
     return 0;
 }
 static int cmsg_rows(void) {

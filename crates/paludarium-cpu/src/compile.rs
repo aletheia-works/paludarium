@@ -206,8 +206,24 @@ pub fn run_compiled(
     cache: &mut DecodeCache,
     compiler: &dyn Compiler,
 ) -> ExitReason {
+    run_compiled_until(state, mem, budget, cache, compiler, &crate::NEVER)
+}
+
+/// [`run_compiled`] that also ends, as if its budget were used up, at the
+/// first block it is to look up once another thread has set `stop`.
+pub fn run_compiled_until(
+    state: &mut CpuState,
+    mem: &AddressSpace,
+    budget: u64,
+    cache: &mut DecodeCache,
+    compiler: &dyn Compiler,
+    stop: &core::sync::atomic::AtomicBool,
+) -> ExitReason {
     let mut left = budget;
     while left > 0 {
+        if stop.load(core::sync::atomic::Ordering::Relaxed) {
+            break;
+        }
         let generation = mem.code_generation_cached();
         let rip = state.rip.0;
         let block = match cache.block(rip, generation, |code| decode_block(state, mem, code)) {

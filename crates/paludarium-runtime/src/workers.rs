@@ -1,8 +1,8 @@
 //! Each real Host worker owns CPU/decoder/thread context and shares only process resources.
 use paludarium_cpu::breakpoints::run_watched;
-use paludarium_cpu::compile::{Compiler, run_compiled};
+use paludarium_cpu::compile::{Compiler, run_compiled_until};
 use paludarium_cpu::{
-    DecodeCache, flag, reg, run_cached, run_cached_with_counted_hook, step_traced,
+    DecodeCache, flag, reg, run_cached_until, run_cached_with_counted_hook_until, step_traced,
 };
 use paludarium_host::{ClockId, Host, ThreadHandle};
 use paludarium_jit::CodeCache;
@@ -163,7 +163,7 @@ impl Execution {
             } else if thread.cpu.rflags & flag::TF != 0 {
                 step_traced(&mut thread.cpu, memory, &mut decode)
             } else if self.accelerated && budget >= 64 {
-                run_cached_with_counted_hook(
+                run_cached_with_counted_hook_until(
                     &mut thread.cpu,
                     memory,
                     budget,
@@ -172,6 +172,7 @@ impl Execution {
                         maximum_block: 64,
                         cache_rejections: self.cache.cache_rejections(),
                     },
+                    &self.kill,
                     |state, instruction, deterministic_rejection| {
                         if !self.cache.eligible(instruction) {
                             *deterministic_rejection = true;
@@ -188,15 +189,16 @@ impl Execution {
                     },
                 )
             } else if let Some(compiler) = &self.compiler {
-                run_compiled(
+                run_compiled_until(
                     &mut thread.cpu,
                     memory,
                     budget,
                     &mut decode,
                     compiler.as_ref(),
+                    &self.kill,
                 )
             } else {
-                run_cached(&mut thread.cpu, memory, budget, &mut decode)
+                run_cached_until(&mut thread.cpu, memory, budget, &mut decode, &self.kill)
             };
             // One instruction at a time with the trap flag (set before the
             // run or by it) or a tracer's breakpoints: not a whole run.

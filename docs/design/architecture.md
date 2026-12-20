@@ -48,7 +48,9 @@ tool, and `paludarium-wasm`, the WebAssembly entry point that becomes
 4. The execution loop calls the kernel to handle the system call, or delivers a
    signal to the guest.
 5. Every 100,000 instructions, the loop checks whether it has been asked to
-   stop. While a sampling `cpu-clock` or `task-clock` counts the thread, a
+   stop. A stop asked for from another thread (`Session::kill`) also ends a
+   run before then: the interpreter looks for it every 4,096 instructions,
+   and the JIT's code at each block. While a sampling `cpu-clock` or `task-clock` counts the thread, a
    run ends about halfway to when the clock is to fire next, and at least
    5,000 instructions in (`Kernel::run_budget`).
 

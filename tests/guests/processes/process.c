@@ -35563,6 +35563,37 @@ static int old_forms_case(void) {
         for (size_t k = 0; k < sizeof ust; k++) zero &= ust[k] == 0;
         printf("ustat %s own=%d ret=%ld zero=%d\n", internal_names[i], own, r, zero);
     }
+    /* /proc and /dev: procfs and devtmpfs, each a device of its own, which
+     * mountinfo names too. procfs has nothing free; devtmpfs's counts are
+     * the machine's (udev mounts it with limits), so only its answer
+     * shows. */
+    const char *mounted[] = {"/proc", "/dev"}, *inside[] = {"/proc/self/status", "/dev/null"};
+    dev_t mounted_dev[2] = {0, 0};
+    for (int i = 0; i < 2; i++) {
+        struct stat at, in;
+        if (stat(mounted[i], &at) || stat(inside[i], &in)) return 87;
+        mounted_dev[i] = at.st_dev;
+        int listed = 0;
+        FILE *info = fopen("/proc/self/mountinfo", "r");
+        char line[512];
+        while (info && fgets(line, sizeof line, info)) {
+            unsigned major_number, minor_number;
+            char point[256];
+            if (sscanf(line, "%*u %*u %u:%u %*s %255s", &major_number, &minor_number, point) == 3 &&
+                !strcmp(point, mounted[i]))
+                listed = makedev(major_number, minor_number) == at.st_dev;
+        }
+        if (info) fclose(info);
+        memset(ust, 0xff, sizeof ust);
+        long r = ot_errno(syscall(SYS_ustat, (long)at.st_dev, ust));
+        int zero = 1;
+        for (size_t k = 0; k < sizeof ust; k++) zero &= ust[k] == 0;
+        printf("ustat %s own=%d file-on-it=%d listed=%d ret=%ld", mounted[i], at.st_dev != st.st_dev,
+               in.st_dev == at.st_dev, listed, r);
+        if (i == 0) printf(" zero=%d", zero);
+        printf("\n");
+    }
+    printf("proc and dev apart=%d\n", mounted_dev[0] != mounted_dev[1]);
 
     char *shared = mmap(NULL, 3 * 4096, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
     if (shared == MAP_FAILED) return 84;

@@ -4971,14 +4971,17 @@ master の動作を確かめており、本物のカーネルとは比べてい�
   変更（`fspick`）、切り離された木の変更は知らせません。`dup` と子は、知らせを受けたか
   どうかを共有します。`mountstats` にはポーリングがなく、`epoll` は受け付けません（`EPERM`）。
   ファイルシステムごとに `mountinfo` のマウントの行と同じ `st_dev` を持つので、
-  `df` はどのファイルシステムも表示します。バインドマウントは、Linux と同じく、ソースと同じ
+  `df` はどのファイルシステムも表示します。起動時からあるカーネルのマウントは、実機が
+  作る順に、ルートと `--mount` のあとで空いている一番小さい番号から番号を持ちます。
+  `/dev` の devtmpfs が最初で、次に sysfs のために取っておく番号、`/proc` の procfs、
+  `/dev/shm` の tmpfs と続きます。バインドマウントは、Linux と同じく、ソースと同じ
   `st_dev` を持つので、`df` はそのデバイスを一度表示したあとは出しません。パスから開いたのではないパイプ・ソケット・pidfd・
   memfd・`memfd_secret` のファイル・名前空間のファイル・匿名 inode（eventfd や epoll
   など）は、Linux と同じく、それぞれのファイルシステム（pipefs・sockfs・pidfs・内部の
   tmpfs・secretmem・nsfs・anon_inodefs）が持つデバイスにあり、どれもマウントのもの
   ではありません。名前から開いた FIFO はそれを持つファイルシステムのファイルで、
   `fstatfs` は名前を消したあともそのファイルシステムを返します。`ustat` は、マウントの `st_dev` なら空きブロックと空き inode の数を
-  返し、それらのデバイスなら何も空いていない（0）と返します。Linux の `simple_statfs`
+  `statfs` と同じく返し（procfs と devtmpfs では何も空いていません）、それらのデバイスなら何も空いていない（0）と返します。Linux の `simple_statfs`
   と、制限のない内部の tmpfs も 0 を返すからです。ほかのデバイスなら `EINVAL` です。
 
 - ファイルのブロックの大きさ（`st_blksize`、`stx_blksize`、`FIGETBSZ`）は、Linux と

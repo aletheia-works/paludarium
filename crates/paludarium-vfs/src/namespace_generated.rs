@@ -526,16 +526,28 @@ impl NamespacedFs {
     /// [`GeneratedSource::shallow`], so the lower filesystem need have
     /// neither, and what it has there is not reached), and the tmpfs `shm`
     /// on `/dev/shm`, as systemd mounts them. Before any other mount.
+    ///
+    /// Each is a superblock with a device of its own, the lowest minors
+    /// free after the boot mounts', in the order a machine makes them: the
+    /// devtmpfs the kernel mounts while it starts, then sysfs (a number
+    /// kept for it), proc and the tmpfs on `/dev/shm`, as systemd mounts
+    /// them.
     pub fn mount_devices(
         &self,
-        proc: GeneratedSource,
-        devices: GeneratedSource,
+        mut proc: GeneratedSource,
+        mut devices: GeneratedSource,
         shm: NewTmpfs,
     ) -> Result<(), Errno> {
         let entries = self.table.snapshot();
         if entries.iter().any(Entry::runtime) {
             return Err(Errno(16)); // EBUSY
         }
+        let minors = &self.table.numbers.minors;
+        let device = |minor: u64| minor & 0xff | (minor & !0xff) << 12;
+        devices.device = device(Numbers::take(minors, 1));
+        // sysfs's, which no mount shows yet.
+        Numbers::take(minors, 1);
+        proc.device = device(Numbers::take(minors, 1));
         let on_boot = |source: &GeneratedSource| {
             let point = source.machine_path(b"/");
             (entries[self.table.boot_index(&entries, &point)].id(), point)

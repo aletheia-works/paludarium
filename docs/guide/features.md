@@ -5894,7 +5894,11 @@ kernel.
   (`fspick`) and a detached tree are none. A `dup` and a child share what
   it has told. `mountstats` has no poll, and `epoll` refuses it (`EPERM`).
   Each file system has its own `st_dev`, as
-  its mounts' lines in `mountinfo` say, so `df` lists every file system. A
+  its mounts' lines in `mountinfo` say, so `df` lists every file system.
+  The kernel's own from start-up are numbered as a machine makes them, from
+  the lowest minor free after the root's and the `--mount`s': devtmpfs on
+  `/dev` first, then a number kept for sysfs, procfs on `/proc` and the
+  tmpfs on `/dev/shm`. A
   bind mount shares its source's `st_dev`, as in Linux, so `df` leaves it
   out once it has listed that device. A pipe, a socket, a
   pidfd, a memfd, a `memfd_secret` file, a namespace file and an anonymous
@@ -5903,7 +5907,8 @@ kernel.
   tmpfs, secretmem, nsfs, anon_inodefs), as on Linux, none of them a
   mount's. A fifo opened by its name is a file of the file system that
   holds it, and `fstatfs` gives that one, after the name is removed too.
-  `ustat` of a mount's `st_dev` gives its free blocks and inodes,
+  `ustat` of a mount's `st_dev` gives its free blocks and inodes, as
+  `statfs` of it does (none for procfs and devtmpfs),
   of one of those devices none (0, as Linux's `simple_statfs` and the
   internal tmpfs, which has no limits, give), and of any other device
   `EINVAL`.

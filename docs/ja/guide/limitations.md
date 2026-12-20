@@ -1452,8 +1452,6 @@ paludarium は、まだ若いプロジェクトです。次のことは、今は
   - スワップとクォータはありません。ホストのファイルへの `swapon` は `EINVAL` を返します。
     ext4 の上の Linux は、スワップの署名のあるファイルならスワップに使います。ホストの
     ファイルへの `quotactl_fd` は `ENOSYS` を返しますが、ext4 なら答えを返します。
-  - `/proc` と `/dev` のファイルの `st_dev` は、そのパスがあるマウントのものなので、
-    `ustat` はそのマウントの数を返します。Linux は procfs や devtmpfs の数を返します。
   - ファイルハンドル（`name_to_handle_at` と、`/proc/self/fdinfo` にある inotify の
     ウォッチのもの）の世代は 0（memfd では 1）です。tmpfs は inode ごとに乱数で選びます。ホストの
     ディレクトリのファイルは NFS のエクスポートがないファイルシステムのものとして扱います

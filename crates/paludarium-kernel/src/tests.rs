@@ -4780,16 +4780,16 @@ fn statfs_and_the_generated_mount_table() {
     assert_eq!(f.ret(138, &[99, buf]), errno(Errno::EBADF));
     // The mount table: readable whole, a regular 0444 file, never writable.
     let table = b"21 1 0:1 / / rw,relatime - tmpfs tmpfs rw\n\
-22 21 0:1 / /proc rw,nosuid,nodev,noexec,relatime - proc proc rw\n\
-23 21 0:1 / /dev rw,nosuid,noexec,relatime - devtmpfs devtmpfs rw\n\
-24 23 0:2 / /dev/shm rw,nosuid,nodev - tmpfs tmpfs rw,inode64\n";
+22 21 0:4 / /proc rw,nosuid,nodev,noexec,relatime - proc proc rw\n\
+23 21 0:2 / /dev rw,nosuid,noexec,relatime - devtmpfs devtmpfs rw\n\
+24 23 0:5 / /dev/shm rw,nosuid,nodev - tmpfs tmpfs rw,inode64\n";
     let fd = f.ret(2, &[mounts, 0, 0]);
     assert_eq!(f.ret(0, &[fd, buf, 0x100]), table.len() as u64);
     let mut read = vec![0; table.len()];
     f.mem.read(GuestAddr(buf), &mut read).unwrap();
     assert_eq!(read, table);
     assert_eq!(f.ret(4, &[mounts, buf]), 0);
-    assert_eq!(f.mem.read_u64(GuestAddr(buf)).unwrap(), 1); // st_dev 0:1
+    assert_eq!(f.mem.read_u64(GuestAddr(buf)).unwrap(), 4); // st_dev 0:4, procfs's
     assert_eq!(
         f.mem.read_u64(GuestAddr(buf + 24)).unwrap() as u32,
         0o100_444
@@ -17801,14 +17801,55 @@ mod old_forms {
         assert_eq!(word(&f, out) & 0xffff_ffff, free & 0xffff_ffff);
         assert_eq!(word(&f, out + 8), word(&f, fs + 48));
         assert_eq!([word(&f, out + 16), word(&f, out + 24)], [0, 0]);
-        // No mount is 0:0 or 0:3 (`/dev/shm` is 0:2), nor 1:1; the minor's
-        // high bits are above the major's.
+        // No mount is 0:0 or 0:3 (sysfs's, not mounted), nor 1:1; the
+        // minor's high bits are above the major's.
         for dev in [0, 3, 0x101, 1 << 20 | 1] {
             assert_eq!(f.ret(136, &[dev, out]), errno(Errno::EINVAL));
         }
         // The register's upper half is not the device's.
         assert_eq!(f.ret(136, &[1 << 32 | 1, out]), 0);
         assert_eq!(f.ret(136, &[1, 0]), errno(Errno::EFAULT));
+    }
+    #[test]
+    fn proc_and_dev_are_on_devices_of_their_own_in_linux_s_order() {
+        let mut f = fixture();
+        let (path, stat, out) = (DATA, DATA + 0x100, DATA + 0x300);
+        let device = |f: &mut Fixture, p: &str| {
+            f.mem
+                .write(GuestAddr(path), format!("{p}\0").as_bytes())
+                .unwrap();
+            assert_eq!(f.ret(4, &[path, stat]), 0, "{p}");
+            f.mem.read_u64(GuestAddr(stat)).unwrap()
+        };
+        let root = device(&mut f, "/");
+        let dev = device(&mut f, "/dev");
+        let proc = device(&mut f, "/proc");
+        let shm = device(&mut f, "/dev/shm");
+        // Each a superblock of its own, as devtmpfs, procfs and the tmpfs
+        // systemd mounts on /dev/shm are, numbered in the order a machine
+        // makes them: devtmpfs at boot, then (after sysfs) proc and shm.
+        assert_eq!([root, dev, proc, shm], [1, 2, 4, 5]);
+        assert_eq!(device(&mut f, "/dev/null"), dev);
+        assert_eq!(device(&mut f, "/proc/self/status"), proc);
+        assert_eq!(device(&mut f, "/proc/sys/kernel/ostype"), proc);
+        // mountinfo names the same devices.
+        f.mem
+            .write(GuestAddr(path), b"/proc/self/mountinfo\0")
+            .unwrap();
+        let fd = f.ret(2, &[path, 0]);
+        let n = f.ret(0, &[fd, DATA + 0x1000, 4000]);
+        let mut b = vec![0u8; usize::try_from(n).unwrap()];
+        f.mem.read(GuestAddr(DATA + 0x1000), &mut b).unwrap();
+        let info = String::from_utf8(b).unwrap();
+        for line in [" 0:4 / /proc ", " 0:2 / /dev ", " 0:5 / /dev/shm "] {
+            assert!(info.contains(line), "{line}: {info}");
+        }
+        // ustat of procfs finds nothing free, as `simple_statfs` gives.
+        f.mem.write(GuestAddr(out), &[0xff; 32]).unwrap();
+        assert_eq!(f.ret(136, &[proc, out]), 0);
+        let mut counts = [0xffu8; 32];
+        f.mem.read(GuestAddr(out), &mut counts).unwrap();
+        assert_eq!(counts, [0; 32]);
     }
     #[test]
     fn internal_file_systems_have_devices_of_their_own_with_nothing_free() {
@@ -23733,11 +23774,11 @@ fn unshare_newns_copies_the_mounts() {
     let fd = f.ret(2, &[inside, 0o102, 0o600]);
     assert_eq!(f.ret(3, &[fd]), 0);
     let first = String::from_utf8(whole(&mut f, b"/proc/self/mountinfo")).unwrap();
-    assert!(first.starts_with("21 1 0:1 / / ") && first.contains("\n25 21 0:3 / /tmp/m "));
+    assert!(first.starts_with("21 1 0:1 / / ") && first.contains("\n25 21 0:6 / /tmp/m "));
     assert_eq!(f.ret(272, &[0x2_0000]), 0);
     let copy = String::from_utf8(whole(&mut f, b"/proc/self/mountinfo")).unwrap();
     assert!(
-        copy.starts_with("26 1 0:1 / / ") && copy.contains("\n30 26 0:3 / /tmp/m "),
+        copy.starts_with("26 1 0:1 / / ") && copy.contains("\n30 26 0:6 / /tmp/m "),
         "{copy}"
     );
     let stat = DATA + 0x400;

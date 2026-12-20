@@ -1838,9 +1838,6 @@ still follow 7.0 and are moving to master
   - There is no swap and no quota: `swapon` of a host file gives `EINVAL`
     where Linux on ext4 swaps on a file with a swap signature, and
     `quotactl_fd` of a host file gives `ENOSYS` where ext4 answers.
-  - A file in `/proc` or `/dev` has the `st_dev` of the mount holding the
-    path, so `ustat` of it gives that mount's counts, where Linux gives
-    procfs's or devtmpfs's.
   - A file handle (`name_to_handle_at`, an inotify watch's in
     `/proc/self/fdinfo`) has the generation 0 (1 for a memfd), where tmpfs
     picks a random one for each inode. A file of a host's directory is taken as one of a

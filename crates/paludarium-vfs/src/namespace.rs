@@ -3853,6 +3853,7 @@ impl FileSystem for NamespacedFs {
         let loc = self.locate(&entries, path);
         match loc.at.map(|i| &entries[i].backing) {
             Some(Backing::Memory(sb)) => sb.device(),
+            Some(Backing::Generated(fs)) => fs.0.device,
             // Its own boot mount's, whose files it shows (not those below).
             Some(Backing::Lower { device, .. }) => *device,
             _ => self.lower.device(&self.backing(&entries, &loc).1),

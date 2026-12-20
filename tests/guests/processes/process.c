@@ -13414,9 +13414,13 @@ static int io_uring_buffers2_case(void) {
     up.offset = 1;
     up.nr = 1;
     uring_show("update-replace", ub2_update(&u, &up, sizeof up));
-    uring_reap(&u, "replaced");
+    /* The replaced buffer's tag posts once nothing holds it: the write
+       that used it lets it go as that request is freed, which after a
+       completion in io-wq is later task work. So it may come at the
+       replace or after, and is waited for once the rest is unregistered. */
     uring_show("unregister", syscall(427, u.fd, 1, NULL, 0));
-    uring_reap(&u, "unregistered");
+    uring_show("tag-wait", uring_enter(u.fd, 0, 1, 1, NULL, 0));
+    uring_reap(&u, "replaced-unregistered");
 
     /* Unregistering posts the tags of what is left, the last slot first. */
     iov[0] = (struct iovec){page, 16};

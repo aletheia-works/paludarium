@@ -15,6 +15,8 @@
 #include <sys/prctl.h>
 #include <sys/resource.h>
 #include <sys/stat.h>
+#include <sys/statfs.h>
+#include <sys/statvfs.h>
 #include <sys/syscall.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -319,6 +321,69 @@ static void below(void) {
     close(dropped);
 }
 
+/* devtmpfs: the one superblock /dev has. Its superblock options are the
+   machine's (an initramfs may have set limits), so its mounts are not
+   listed: statfs gives its type and the mount's flags, stat its device and a
+   node of /dev. */
+static dev_t dev_device;
+
+static int dev_made(void) {
+    int context = (int)syscall(FSOPEN, "devtmpfs", 1);
+    if (context < 0 || configure(context, SET_STRING, "source", "udev") || configure(context, CREATE, NULL, NULL)) {
+        printf("devtmpfs context: %d\n", errno);
+        exit(1);
+    }
+    return context;
+}
+
+static void dev_inside(const char *label) {
+    struct statfs fs = {0};
+    struct stat root = {0}, null = {0};
+    int statted = failed(statfs("/", &fs));
+    int same = stat("/", &root) == 0 && root.st_dev == dev_device;
+    int node = stat("/null", &null) == 0 && S_ISCHR(null.st_mode);
+    printf("%s statfs=%d type=%#lx flags=%#lx same device=%d null=%d\n", label, statted, (unsigned long)fs.f_type,
+           (unsigned long)(fs.f_flags & (ST_RDONLY | ST_NOSUID | ST_NODEV | ST_NOEXEC | ST_RELATIME)), same, node);
+}
+
+static void dev_rows(void) {
+    struct stat dev;
+    if (stat("/dev", &dev)) {
+        printf("dev: %d\n", errno);
+        exit(1);
+    }
+    dev_device = dev.st_dev;
+    int context = dev_made(), fd = mounted(context, NAMESPACE, 0), error = failed(fd);
+    int second = failed(mounted(context, NAMESPACE, 0));
+    printf("devtmpfs fsmount=%d second=%d\n", error, second);
+    entered("devtmpfs", fd, dev_inside);
+    close(fd);
+    close(context);
+    context = dev_made();
+    fd = mounted(context, NAMESPACE, RDONLY | NOSUID);
+    printf("devtmpfs ro fsmount=%d\n", failed(fd));
+    entered("devtmpfs ro", fd, dev_inside);
+    close(fd);
+    close(context);
+    /* Made by root of the first user namespace, mounted from one below. */
+    context = dev_made();
+    fflush(stdout);
+    pid_t child = fork();
+    if (child == 0) {
+        int user = failed(unshare(CLONE_NEWUSER));
+        int groups = set("self/setgroups", "deny"), uids = set("self/uid_map", "0 0 1"), gids = set("self/gid_map", "0 0 1");
+        fd = mounted(context, NAMESPACE, 0);
+        printf("devtmpfs below unshare=%d maps=%d %d %d fsmount=%d\n", user, groups, uids, gids, failed(fd));
+        entered("devtmpfs below", fd, dev_inside);
+        fflush(stdout);
+        _exit(0);
+    }
+    int status = -1;
+    waitpid(child, &status, 0);
+    printf("devtmpfs user namespace status=%d\n", status);
+    close(context);
+}
+
 int main(void) {
     setvbuf(stdout, NULL, _IOFBF, 65536);
     if (unshare(CLONE_NEWNS) || mount(NULL, "/", NULL, MS_REC | MS_PRIVATE, NULL)) {
@@ -338,5 +403,6 @@ int main(void) {
     reconfigured();
     detach_root();
     below();
+    dev_rows();
     return 0;
 }

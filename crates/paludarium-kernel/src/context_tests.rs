@@ -587,6 +587,37 @@ fn fsmount_gives_a_namespace_of_the_new_mount() {
     assert_eq!(e.write_file("/new", "x"), 2);
 }
 
+/// `FSMOUNT_NAMESPACE` of a devtmpfs: the root of the new namespace is the
+/// one superblock `/dev` has, a tmpfs, with its device and its nodes, and
+/// the mount's own flags.
+#[test]
+fn fsmount_gives_a_namespace_of_devtmpfs() {
+    const SETNS: u64 = 308;
+    const NAMESPACE: u64 = 2;
+    const TMPFS_MAGIC: u64 = 0x0102_1994;
+    // `ST_RDONLY`, `ST_NOSUID`, `ST_NODEV`, `ST_NOEXEC`, `ST_RELATIME`.
+    const FLAGS: u64 = 1 | 2 | 4 | 8 | 4096;
+    let mut e = Env::new();
+    let dev = e.put("/dev");
+    assert_eq!(e.call(STAT, [dev, BUF, 0, 0, 0, 0]), 0);
+    let device = e.bytes(BUF, 8);
+    let context = e.made("devtmpfs");
+    let ns = e.fsmount(context, NAMESPACE, 0x2);
+    assert!(ns >= 0, "{ns}");
+    assert_eq!(e.fsmount(context, NAMESPACE, 0), -16);
+
+    assert_eq!(e.call(SETNS, [ns as u64, CLONE_NEWNS, 0, 0, 0, 0]), 0);
+    let slash = e.put("/");
+    assert_eq!(e.call(STATFS, [slash, BUF, 0, 0, 0, 0]), 0);
+    let word = |e: &Env, at: u64| u64::from_le_bytes(e.bytes(BUF + at, 8).try_into().unwrap());
+    assert_eq!(word(&e, 0), TMPFS_MAGIC);
+    assert_eq!(word(&e, 80) & FLAGS, 2 | 4096);
+    assert_eq!(e.call(STAT, [slash, BUF, 0, 0, 0, 0]), 0);
+    assert_eq!(e.bytes(BUF, 8), device);
+    let null = e.put("/null");
+    assert_eq!(e.call(STAT, [null, BUF, 0, 0, 0, 0]), 0);
+}
+
 /// `umount2` with `MNT_DETACH` of the root of a namespace `FSMOUNT_NAMESPACE`
 /// made takes it off the nullfs below: the caller's root and working
 /// directory stay on the mounts they were on, each now apart from the

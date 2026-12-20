@@ -668,9 +668,6 @@ fn fsmount(c: &mut Context<'_>, fd: u64, flags: u64, attrs: u64) -> Result<u64, 
         Procfs::revealing(c, mount_flags)?;
         return Err(Errno::EOPNOTSUPP);
     }
-    if namespace && matches!(made, Some(Made::Dev(_))) {
-        return Err(Errno::EOPNOTSUPP);
-    }
     let Some(new) = made.take() else {
         return Err(EBUSY);
     };

@@ -3866,7 +3866,7 @@ kernel.
   `CAP_SYS_ADMIN` in the first user namespace (`EPERM`, after the options
   are parsed). `fsopen("devtmpfs")` makes a context of it the same way:
   `FSCONFIG_CMD_CREATE` reconfigures the superblock, and `fsmount` mounts it
-  again.
+  again, with `FSMOUNT_NAMESPACE` as the root of a new mount namespace.
 
 - A symbolic link on a `nosymfollow` mount is not followed, as Linux's
   `pick_link`: a path that goes through one or ends in one it would follow

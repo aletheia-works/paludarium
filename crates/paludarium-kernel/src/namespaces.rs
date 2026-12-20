@@ -1212,8 +1212,10 @@ impl Namespaces {
 /// page 0 is from then on the namespace's.
 pub(crate) fn join_time(mem: &paludarium_mmu::AddressSpace, time: &Namespace) {
     let machine = paludarium_loader::vdso::machine_time_data();
-    // The discard of `[vvar]`'s own pages finds no hole.
-    let _ = mem.join_time_namespace(time.time_page().as_ref(), &machine);
+    // The discard of `[vvar]`'s own pages finds no hole, and backing a
+    // page of a VMA that is there fails for none.
+    let joined = mem.join_time_namespace(time.time_page().as_ref(), &machine);
+    debug_assert!(joined.is_ok(), "{joined:?}");
 }
 
 /// An open namespace file of `/proc/<pid>/ns` (Linux's nsfs): a handle

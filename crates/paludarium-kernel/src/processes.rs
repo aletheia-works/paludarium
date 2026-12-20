@@ -7167,7 +7167,11 @@ impl Kernel {
             self.files = files;
         }
         self.group.exec_actions();
+        // The new program starts with fresh registers, but a counter the
+        // thread turned off stays off, as Linux keeps `TIF_NOTSC`.
+        let tsc_faults = thread.cpu.tsc_faults;
         thread.cpu = CpuState::new(image.entry_point, image.initial_stack_pointer);
+        thread.cpu.tsc_faults = tsc_faults;
         self.group.set_program(&image);
         self.group.set_executable(program_name);
         // The exec is done: the program and the interpreter close as the

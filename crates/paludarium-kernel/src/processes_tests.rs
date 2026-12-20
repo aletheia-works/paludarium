@@ -2571,6 +2571,21 @@ mod exec {
         assert_eq!(usage(&am, 0), (1, 1, 0, PAGE_SIZE / 2));
     }
 
+    /// An exec keeps a thread's time stamp counter off, as Linux keeps
+    /// `TIF_NOTSC`.
+    #[test]
+    fn an_exec_keeps_the_time_stamp_counter_off() {
+        for off in [false, true] {
+            let (mut k, mut t, m) = exec_setup();
+            let mut args = [0; 6];
+            args[..2].copy_from_slice(&[26, if off { 2 } else { 1 }]);
+            assert_eq!(syscall(&mut k, &mut t, &m, 157, args), 0);
+            args[..2].copy_from_slice(&[DATA, 0]);
+            assert_eq!(syscall(&mut k, &mut t, &m, 59, args), 0);
+            assert_eq!(t.cpu.tsc_faults, off);
+        }
+    }
+
     /// The vDSO's clock functions make their system calls, as Linux's do
     /// on a machine whose clocksource the vDSO cannot read: with the time
     /// stamp counter off they do not fault, and strict mode kills the

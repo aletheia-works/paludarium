@@ -9830,7 +9830,7 @@ IPv4 address or an IPv6 one (`[::1]`), each with a port or for every port
     `SO_PRIORITY`, `SO_BROADCAST`, `SO_OOBINLINE`, `TCP_NODELAY` (which reaches
     the host), `TCP_CORK` (which does not), `TCP_KEEPIDLE`, `TCP_KEEPINTVL`,
     `TCP_KEEPCNT`, `TCP_QUICKACK`, `TCP_USER_TIMEOUT`, `TCP_NOTSENT_LOWAT`,
-    `TCP_INFO` (read only), `UDP_CORK`, `IP_TOS`, `IP_TTL`, `IP_MINTTL`, `IP_RECVTTL`, `IP_RECVTOS`,
+    `TCP_INFO` (read only), `UDP_CORK`, `UDP_SEGMENT`, `UDP_GRO`, `IP_TOS`, `IP_TTL`, `IP_MINTTL`, `IP_RECVTTL`, `IP_RECVTOS`,
     `IP_PKTINFO`, `IP_RECVORIGDSTADDR`, `IP_RECVOPTS` (whose options no
     packet here carries, so it adds no message), `IP_RECVERR`,
     `IP_RECVERR_RFC4884`,
@@ -10291,6 +10291,16 @@ one only with an `--allow-net`.
   ICMP answer reaches a socket connected there: its next send or receive
   is `ECONNREFUSED`, once, as `SO_ERROR` and `POLLERR` show. A datagram to
   port 53 that no guest socket takes goes to the DNS stub, as before.
+- **UDP segments**: `UDP_SEGMENT`, of the socket or of a `sendmsg`'s
+  control message (a `u16`, which goes over the socket's), cuts a datagram
+  longer than it into segments of that size, the last shorter. It goes as
+  one packet, all its bytes in the thread's page fragment, and the
+  loopback and a veth pair carry it whole; a corked one keeps its first
+  send's size. As it goes, `EMSGSIZE` refuses a segment that with its
+  headers is longer than the route's MTU, and `EINVAL` more than 128
+  segments. A socket without `UDP_GRO` reads each segment as a datagram of
+  its own; one with it reads the datagram whole, with a `SOL_UDP`
+  `UDP_GRO` control message giving the segments' size.
 - **Receives take memory for what they take**: a `recv`, `recvfrom` or
   `recvmsg` of an inet, netlink or MCTP socket takes memory for the
   datagram or message, or the stream bytes queued, at most the buffer's

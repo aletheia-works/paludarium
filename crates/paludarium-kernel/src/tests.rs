@@ -30239,6 +30239,180 @@ fn a_signal_clears_the_pending_op_of_an_interrupted_robust_unlock() {
 
 /// Corking a UDP datagram (`MSG_MORE`, `UDP_CORK`): what receivers get and
 /// what each call returns, as counted on Linux 7.0.14 (arm64).
+mod udp_segment {
+    use super::udp_cork::{INTO, OUT, drain, get, networked, receiver, send, set, udp};
+    use super::*;
+
+    const EAGAIN: u64 = (-11i64) as u64;
+    const EINVAL: u64 = (-22i64) as u64;
+    const EMSGSIZE: u64 = (-90i64) as u64;
+    const ENOPROTOOPT: u64 = (-92i64) as u64;
+    const MSG_MORE: u64 = 0x8000;
+    const MSG_DONTWAIT: u64 = 0x40;
+    const UDP_SEGMENT: u64 = 103;
+    const UDP_GRO: u64 = 104;
+
+    /// sendmsg of `len` bytes to `to` with the control messages `control`.
+    fn send_with(f: &mut Fixture, fd: u64, len: u64, to: (u64, u64), control: &[u8]) -> u64 {
+        let (header, iov, cmsgs) = (DATA + 0x600, DATA + 0x680, DATA + 0x700);
+        f.mem.write(GuestAddr(cmsgs), control).unwrap();
+        let mut iovec = [0u8; 16];
+        iovec[..8].copy_from_slice(&OUT.to_le_bytes());
+        iovec[8..].copy_from_slice(&len.to_le_bytes());
+        f.mem.write(GuestAddr(iov), &iovec).unwrap();
+        let mut msg = [0u8; 56];
+        msg[..8].copy_from_slice(&to.0.to_le_bytes());
+        msg[8..12].copy_from_slice(&(to.1 as u32).to_le_bytes());
+        msg[16..24].copy_from_slice(&iov.to_le_bytes());
+        msg[24..32].copy_from_slice(&1u64.to_le_bytes());
+        msg[32..40].copy_from_slice(&cmsgs.to_le_bytes());
+        msg[40..48].copy_from_slice(&(control.len() as u64).to_le_bytes());
+        f.mem.write(GuestAddr(header), &msg).unwrap();
+        f.ret(46, &[fd, header, 0])
+    }
+    /// `UDP_SEGMENT`'s control message of `size`.
+    fn segment_message(size: u16) -> Vec<u8> {
+        let mut m = vec![0u8; 24];
+        m[..8].copy_from_slice(&18u64.to_le_bytes());
+        m[8..12].copy_from_slice(&17u32.to_le_bytes());
+        m[12..16].copy_from_slice(&103u32.to_le_bytes());
+        m[16..18].copy_from_slice(&size.to_le_bytes());
+        m
+    }
+    /// recvmsg on `fd`: what it gives, and its control messages' level,
+    /// type and first 4 bytes of value.
+    fn receive(f: &mut Fixture, fd: u64) -> (u64, Vec<(u32, u32, i32)>) {
+        let (header, iov, cmsgs) = (DATA + 0x800, DATA + 0x880, DATA + 0x900);
+        let mut iovec = [0u8; 16];
+        iovec[..8].copy_from_slice(&INTO.to_le_bytes());
+        iovec[8..].copy_from_slice(&0x1_0000u64.to_le_bytes());
+        f.mem.write(GuestAddr(iov), &iovec).unwrap();
+        let mut msg = [0u8; 56];
+        msg[16..24].copy_from_slice(&iov.to_le_bytes());
+        msg[24..32].copy_from_slice(&1u64.to_le_bytes());
+        msg[32..40].copy_from_slice(&cmsgs.to_le_bytes());
+        msg[40..48].copy_from_slice(&64u64.to_le_bytes());
+        f.mem.write(GuestAddr(header), &msg).unwrap();
+        let n = f.ret(47, &[fd, header, MSG_DONTWAIT]);
+        let mut back = [0u8; 56];
+        f.mem.read(GuestAddr(header), &mut back).unwrap();
+        let len = u64::from_le_bytes(back[40..48].try_into().unwrap()) as usize;
+        let mut control = vec![0u8; len];
+        f.mem.read(GuestAddr(cmsgs), &mut control).unwrap();
+        let mut got = Vec::new();
+        let mut at = 0;
+        while at + 20 <= control.len() {
+            let word =
+                |i: usize| u32::from_le_bytes(control[at + i..at + i + 4].try_into().unwrap());
+            let size = u64::from_le_bytes(control[at..at + 8].try_into().unwrap()) as usize;
+            if size < 16 {
+                break;
+            }
+            got.push((word(8), word(12), word(16).cast_signed()));
+            at += size.next_multiple_of(8);
+        }
+        (n, got)
+    }
+
+    /// `UDP_SEGMENT` takes an int from 0 to 65535, `UDP_GRO` one that is
+    /// on or off; a TCP socket has neither: `ENOPROTOOPT` to set one,
+    /// `EOPNOTSUPP` to get one.
+    #[test]
+    fn the_segment_size_takes_what_a_u16_holds() {
+        let mut f = networked();
+        let tx = udp(&mut f, 2);
+        assert_eq!(get(&mut f, tx, UDP_SEGMENT, 4), (0, 0, 4));
+        assert_eq!(set(&mut f, tx, UDP_SEGMENT, 1000, 4), 0);
+        assert_eq!(get(&mut f, tx, UDP_SEGMENT, 4), (0, 1000, 4));
+        assert_eq!(set(&mut f, tx, UDP_SEGMENT, 65_535, 4), 0);
+        for bad in [65_536, 70_000, -1] {
+            assert_eq!(set(&mut f, tx, UDP_SEGMENT, bad, 4), EINVAL, "{bad}");
+        }
+        assert_eq!(set(&mut f, tx, UDP_SEGMENT, 9, 2), EINVAL);
+        assert_eq!(get(&mut f, tx, UDP_SEGMENT, 4), (0, 65_535, 4));
+        assert_eq!(set(&mut f, tx, UDP_GRO, 7, 4), 0);
+        assert_eq!(get(&mut f, tx, UDP_GRO, 4), (0, 1, 4));
+        let tcp = f.ret(41, &[2, 1, 0]);
+        assert_eq!(set(&mut f, tcp, UDP_SEGMENT, 1000, 4), ENOPROTOOPT);
+        // `do_ip_getsockopt`: not of `SOL_IP`.
+        assert_eq!(get(&mut f, tcp, UDP_GRO, 4).0, (-95i64) as u64);
+    }
+
+    /// A datagram longer than its segments comes as one datagram for each;
+    /// one no longer comes whole. The control message's size goes over the
+    /// socket's, and a corked datagram is cut as it goes.
+    #[test]
+    fn a_datagram_comes_in_its_segments() {
+        let mut f = networked();
+        let (a, al) = receiver(&mut f, 2, DATA + 0x400);
+        let tx = udp(&mut f, 2);
+        assert_eq!(set(&mut f, tx, UDP_SEGMENT, 1000, 4), 0);
+        assert_eq!(send(&mut f, tx, 2500, 0, (DATA + 0x400, al)), 2500);
+        assert_eq!(drain(&mut f, a), [1000, 1000, 500, EAGAIN]);
+        assert_eq!(send(&mut f, tx, 1000, 0, (DATA + 0x400, al)), 1000);
+        assert_eq!(drain(&mut f, a), [1000, EAGAIN]);
+        let control = segment_message(600);
+        assert_eq!(
+            send_with(&mut f, tx, 1500, (DATA + 0x400, al), &control),
+            1500
+        );
+        assert_eq!(drain(&mut f, a), [600, 600, 300, EAGAIN]);
+        assert_eq!(send(&mut f, tx, 1500, MSG_MORE, (DATA + 0x400, al)), 1500);
+        assert_eq!(send(&mut f, tx, 1500, 0, (DATA + 0x400, al)), 1500);
+        assert_eq!(drain(&mut f, a), [1000, 1000, 1000, EAGAIN]);
+        let v6 = (receiver(&mut f, 10, DATA + 0x480), udp(&mut f, 10));
+        let ((b, bl), tx6) = v6;
+        assert_eq!(set(&mut f, tx6, UDP_SEGMENT, 1000, 4), 0);
+        assert_eq!(send(&mut f, tx6, 2500, 0, (DATA + 0x480, bl)), 2500);
+        assert_eq!(drain(&mut f, b), [1000, 1000, 500, EAGAIN]);
+    }
+
+    /// A socket with `UDP_GRO` takes one whole, and is told the size of its
+    /// segments; one sent in no segments tells it nothing.
+    #[test]
+    fn udp_gro_takes_a_datagram_whole() {
+        let mut f = networked();
+        let (a, al) = receiver(&mut f, 2, DATA + 0x400);
+        assert_eq!(set(&mut f, a, UDP_GRO, 1, 4), 0);
+        let tx = udp(&mut f, 2);
+        assert_eq!(set(&mut f, tx, UDP_SEGMENT, 1000, 4), 0);
+        assert_eq!(send(&mut f, tx, 2500, 0, (DATA + 0x400, al)), 2500);
+        assert_eq!(receive(&mut f, a), (2500, vec![(17, 104, 1000)]));
+        assert_eq!(send(&mut f, tx, 900, 0, (DATA + 0x400, al)), 900);
+        assert_eq!(receive(&mut f, a), (900, vec![]));
+        assert_eq!(receive(&mut f, a).0, EAGAIN);
+    }
+
+    /// What `udp_send_skb` refuses once the datagram is made: more than 128
+    /// segments (`EINVAL`), and a segment with its headers longer than the
+    /// route takes (`EMSGSIZE`). A segment as long as the datagram, or
+    /// longer, sends it whole.
+    #[test]
+    fn the_segments_are_checked_as_the_datagram_goes() {
+        let mut f = networked();
+        let (a, al) = receiver(&mut f, 2, DATA + 0x400);
+        let tx = udp(&mut f, 2);
+        assert_eq!(set(&mut f, tx, UDP_SEGMENT, 500, 4), 0);
+        assert_eq!(send(&mut f, tx, 64_000, 0, (DATA + 0x400, al)), 64_000);
+        assert_eq!(drain(&mut f, a).len(), 129);
+        assert_eq!(send(&mut f, tx, 64_001, 0, (DATA + 0x400, al)), EINVAL);
+        assert_eq!(set(&mut f, tx, UDP_SEGMENT, 65_508, 4), 0);
+        assert_eq!(send(&mut f, tx, 65_507, 0, (DATA + 0x400, al)), 65_507);
+        assert_eq!(drain(&mut f, a), [65_507, EAGAIN]);
+        assert_eq!(set(&mut f, tx, UDP_SEGMENT, 65_400, 4), 0);
+        assert_eq!(send(&mut f, tx, 65_507, 0, (DATA + 0x400, al)), 65_507);
+        assert_eq!(drain(&mut f, a), [65_400, 107, EAGAIN]);
+        let (b, bl) = receiver(&mut f, 10, DATA + 0x480);
+        let tx6 = udp(&mut f, 10);
+        assert_eq!(set(&mut f, tx6, UDP_SEGMENT, 65_488, 4), 0);
+        assert_eq!(send(&mut f, tx6, 65_500, 0, (DATA + 0x480, bl)), 65_500);
+        assert_eq!(drain(&mut f, b), [65_488, 12, EAGAIN]);
+        assert_eq!(set(&mut f, tx6, UDP_SEGMENT, 65_489, 4), 0);
+        assert_eq!(send(&mut f, tx6, 65_500, 0, (DATA + 0x480, bl)), EMSGSIZE);
+        assert_eq!(drain(&mut f, b), [EAGAIN]);
+    }
+}
+
 mod udp_cork {
     use super::*;
 
@@ -30252,8 +30426,8 @@ mod udp_cork {
     const SOL_UDP: u64 = 17;
     const UDP_CORK: u64 = 1;
     /// What datagrams are sent from and read into, mapped by [`space`].
-    const OUT: u64 = 0x4000_0000;
-    const INTO: u64 = OUT + 0x10_0000;
+    pub(super) const OUT: u64 = 0x4000_0000;
+    pub(super) const INTO: u64 = OUT + 0x10_0000;
 
     /// Maps [`OUT`] and [`INTO`].
     pub(super) fn space(f: &mut Fixture) {
@@ -30298,17 +30472,17 @@ mod udp_cork {
             }
         }
     }
-    fn send(f: &mut Fixture, fd: u64, len: u64, flags: u64, to: (u64, u64)) -> u64 {
+    pub(super) fn send(f: &mut Fixture, fd: u64, len: u64, flags: u64, to: (u64, u64)) -> u64 {
         f.ret(44, &[fd, OUT, len, flags, to.0, to.1])
     }
-    fn set(f: &mut Fixture, fd: u64, name: u64, value: i32, len: u64) -> u64 {
+    pub(super) fn set(f: &mut Fixture, fd: u64, name: u64, value: i32, len: u64) -> u64 {
         let at = DATA + 0x200;
         f.mem.write(GuestAddr(at), &value.to_le_bytes()).unwrap();
         f.ret(54, &[fd, SOL_UDP, name, at, len])
     }
     /// getsockopt's result, the 4 bytes at its value, which start as -7,
     /// and the length it gives.
-    fn get(f: &mut Fixture, fd: u64, name: u64, len: u32) -> (u64, i32, u32) {
+    pub(super) fn get(f: &mut Fixture, fd: u64, name: u64, len: u32) -> (u64, i32, u32) {
         let at = DATA + 0x210;
         f.mem.write(GuestAddr(at), &(-7i32).to_le_bytes()).unwrap();
         f.mem.write(GuestAddr(at + 8), &len.to_le_bytes()).unwrap();
@@ -30325,7 +30499,7 @@ mod udp_cork {
         space(&mut f);
         f
     }
-    fn udp(f: &mut Fixture, family: u64) -> u64 {
+    pub(super) fn udp(f: &mut Fixture, family: u64) -> u64 {
         f.ret(41, &[family, 2, 0])
     }
 

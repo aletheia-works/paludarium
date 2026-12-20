@@ -81,6 +81,10 @@ pub(super) struct Sent {
     /// An IPv6 packet's traffic class: its socket's `IPV6_TCLASS`, or what
     /// that control message gave sendmsg (an IPv4 one's is [`Self::tos`]).
     pub(super) tclass: u8,
+    /// The size of the segments it goes in, where it is longer than one
+    /// (`SKB_GSO_UDP_L4`'s `gso_size`), else 0: a socket that does not take
+    /// it whole gets each as a datagram of its own.
+    pub(super) segment: u16,
 }
 
 /// What a SYN, or the SYN-ACK that acknowledges it, goes with: its sequence
@@ -171,6 +175,7 @@ impl Sent {
             ids,
             ttl: HOPS,
             tclass: 0,
+            segment: 0,
         }
     }
 

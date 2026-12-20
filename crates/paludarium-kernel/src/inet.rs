@@ -2706,6 +2706,8 @@ struct Cork {
     /// How many sends made it, each of which takes a stamp key
     /// (`sk_tskey`) where the socket numbers its stamps.
     sends: u32,
+    /// The size of its segments, its first send's (`cork->gso_size`), or 0.
+    segment: u16,
 }
 
 impl Cork {
@@ -2716,11 +2718,11 @@ impl Cork {
         to: SocketAddr,
         bytes: &[u8],
         (control, ids): (&[u8], (u32, u32)),
-        (page, mtu): (Option<Arc<PageHold>>, usize),
+        (page, mtu, segment): (Option<Arc<PageHold>>, usize, u16),
         v6: bool,
     ) -> Self {
         let (ip, udp, _) = datagram_overhead(v6);
-        let parts = datagram_parts(bytes.len(), v6, mtu);
+        let parts = datagram_parts(bytes.len(), v6, mtu, segment != 0);
         let last = parts.last().map_or(0, |&(len, _)| len);
         Self {
             to,
@@ -2733,6 +2735,7 @@ impl Cork {
             mtu,
             ip,
             sends: 1,
+            segment,
         }
     }
 }
@@ -2746,8 +2749,8 @@ enum Step<'a> {
     /// more ([`Cork`]).
     Cork(&'a [u8]),
     /// Sends what waited, which its first send checked and copied: its
-    /// page, and how many sends made it.
-    Push(&'a [u8], Option<Arc<PageHold>>, u32),
+    /// page, how many sends made it, and the size of its segments.
+    Push(&'a [u8], Option<Arc<PageHold>>, u32, u16),
 }
 
 #[derive(Default)]
@@ -3031,6 +3034,9 @@ struct Datagram {
     bytes: Vec<u8>,
     /// What it takes of the receive buffer ([`truesize`]).
     size: usize,
+    /// The size of the segments it was sent in, for a socket that took it
+    /// whole (`UDP_GRO`), else 0.
+    segment: u16,
     /// The page fragment of its sender's thread that it holds, for one
     /// whose bytes were copied there ([`PageFragment`]).
     _page: Option<Arc<PageHold>>,
@@ -3487,6 +3493,12 @@ struct Options {
     cork: bool,
     /// `UDP_CORK`: a UDP socket's sends wait for more until it is cleared.
     udp_cork: bool,
+    /// `UDP_SEGMENT`: the size of the segments a UDP socket's datagrams
+    /// are cut into, or 0 for none (`up->gso_size`).
+    udp_segment: u16,
+    /// `UDP_GRO`: a UDP socket takes a datagram sent in segments whole, and
+    /// says their size (`GRO_ENABLED`, `ACCEPT_L4`).
+    udp_gro: bool,
     keep_idle: i32,
     keep_interval: i32,
     keep_count: i32,
@@ -3622,6 +3634,8 @@ impl Default for Options {
             no_delay: false,
             cork: false,
             udp_cork: false,
+            udp_segment: 0,
+            udp_gro: false,
             keep_idle: 7200,
             keep_interval: 75,
             keep_count: 9,
@@ -4424,7 +4438,7 @@ impl InetSocket {
         stamped: bool,
         step: &Step<'_>,
     ) {
-        if let Step::Push(_, _, sends) = step
+        if let Step::Push(_, _, sends, _) = step
             && stamped
             && options.timestamps.numbered()
             && control.key.is_none()
@@ -5471,14 +5485,14 @@ impl InetSocket {
     fn copy_datagram(
         fragment: Option<&mut PageFragment>,
         (len, fault): (usize, Option<usize>),
-        (v6, mtu): (bool, usize),
+        (v6, mtu, segmented): (bool, usize, bool),
     ) -> Result<Option<Arc<PageHold>>, Errno> {
         let copied = |whole: bool| if whole { Ok(()) } else { Err(Errno::EFAULT) };
-        let Some(fragment) = fragment.filter(|_| datagram_paged(len, v6)) else {
+        let Some(fragment) = fragment.filter(|_| segmented || datagram_paged(len, v6)) else {
             return copied(fault.is_none()).map(|()| None);
         };
         let page = fragment.start();
-        let parts = datagram_parts(len, v6, mtu);
+        let parts = datagram_parts(len, v6, mtu, segmented);
         let Some((whole, after, new)) = datagram_pieces(&parts, page, fault.unwrap_or(len)) else {
             return copied(fault.is_none()).map(|()| None);
         };
@@ -5589,7 +5603,7 @@ impl InetSocket {
         let Some(cork) = self.lock().cork.take() else {
             return Ok(0);
         };
-        let step = Step::Push(&cork.control, cork.page.clone(), cork.sends);
+        let step = Step::Push(&cork.control, cork.page.clone(), cork.sends, cork.segment);
         let sent = self.send_datagram_out(
             (&cork.bytes, false, None),
             (Some(cork.to), None),
@@ -5696,9 +5710,13 @@ impl InetSocket {
         // Where the datagram is copied in, once its route, source and
         // socket are checked: a byte that cannot be read is `EFAULT`. What
         // waited was copied as it was added.
-        let mut copied = |v6: bool, mtu: usize| match &step {
-            Step::Push(_, page, _) => Ok(page.clone()),
-            _ => Self::copy_datagram(fragment.as_deref_mut(), (bytes.len(), fault), (v6, mtu)),
+        let mut copied = |v6: bool, mtu: usize, segment: u16| match &step {
+            Step::Push(_, page, ..) => Ok(page.clone()),
+            _ => Self::copy_datagram(
+                fragment.as_deref_mut(),
+                (bytes.len(), fault),
+                (v6, mtu, segment != 0),
+            ),
         };
         // A datagram that goes in one packet of `mtu` bytes goes from its
         // own pages when asked to, and `EMSGSIZE` where they are more than
@@ -5731,6 +5749,19 @@ impl InetSocket {
             self.family == Family::V6,
             options.timestamps.numbered(),
         )?;
+        // The size of its segments: a corked one's first send's, else
+        // `UDP_SEGMENT`'s control message's, else the socket's. A datagram
+        // that has one goes in a packet as long as any may be
+        // (`IP_MAX_MTU`, `IP6_MAX_MTU`), and its device cuts it.
+        let segment = match &step {
+            Step::Push(.., segment) => *segment,
+            _ => control.segment.unwrap_or(options.udp_segment),
+        };
+        let carried = |v6: bool, mtu: usize| match (segment, v6) {
+            (0, _) => mtu,
+            (_, false) => 65_535,
+            (_, true) => 65_575,
+        };
         // Out through the scope ID's device, of an address that needs one,
         // else the socket's, the sticky `IPV6_PKTINFO`'s, or the one for a
         // group or another address (`udpv6_sendmsg`).
@@ -5820,8 +5851,9 @@ impl InetSocket {
             if cast == Cast::Broadcast && !options.broadcast {
                 return Err(Errno::EACCES);
             }
+            let (own_mac, link_mtu) = self.network.veth_link(index);
+            let mtu = carried(v6, link_mtu);
             if bytes.len() > if v6 { 65_527 } else { 65_507 } {
-                let mtu = self.network.veth_link(index).1;
                 if Self::too_long(&mut s, &options, plain_to, mtu) {
                     drop(s);
                     self.report_error();
@@ -5829,11 +5861,11 @@ impl InetSocket {
                 return Err(EMSGSIZE);
             }
             sendable(&mut s)?;
-            let hold = copied(v6, self.network.veth_link(index).1)?;
-            fits(v6, self.network.veth_link(index).1)?;
+            let hold = copied(v6, mtu, segment)?;
+            fits(v6, mtu)?;
             if corks {
-                let mtu = self.network.veth_link(index).1;
-                s.cork = Some(Cork::new(to, bytes, (raw_control, ids), (hold, mtu), v6));
+                let cork = (hold, mtu, segment);
+                s.cork = Some(Cork::new(to, bytes, (raw_control, ids), cork, v6));
                 return Ok(bytes.len());
             }
             let mut sent = self.sent(
@@ -5845,10 +5877,10 @@ impl InetSocket {
             );
             let marks = Self::marks(&mut s, &options, &control);
             Self::passed_keys(&mut s, &options, &control, marks.is_some(), &step);
+            sent.segment = segments(segment, bytes.len(), v6, link_mtu)?;
             if v6 {
                 flow.label = sent.label();
             }
-            let (own_mac, mtu) = self.network.veth_link(index);
             // A broadcast one, or one to a group, reaches each socket that
             // takes it, here and across the pair, before `sendto` returns,
             // as both copies go through the backlog of the sending CPU.
@@ -5995,8 +6027,9 @@ impl InetSocket {
             if dest.is_ipv4() && bytes.len() > 65_535 {
                 return Err(EMSGSIZE);
             }
+            let mtu = carried(dest.is_ipv6(), arrival::LO_MTU);
             if bytes.len() > most {
-                if Self::too_long(&mut s, &options, dest, arrival::LO_MTU) {
+                if Self::too_long(&mut s, &options, dest, mtu) {
                     drop(s);
                     self.report_error();
                 }
@@ -6004,20 +6037,20 @@ impl InetSocket {
             }
             sendable(&mut s)?;
             let from = self.datagram_source(&mut s, dest, oif, &options)?;
-            let hold = copied(dest.is_ipv6(), arrival::LO_MTU)?;
-            fits(dest.is_ipv6(), arrival::LO_MTU)?;
+            let hold = copied(dest.is_ipv6(), mtu, segment)?;
+            fits(dest.is_ipv6(), mtu)?;
             if corks {
                 let cork = Cork::new(
                     to,
                     bytes,
                     (raw_control, ids),
-                    (hold, arrival::LO_MTU),
+                    (hold, mtu, segment),
                     dest.is_ipv6(),
                 );
                 s.cork = Some(cork);
                 return Ok(bytes.len());
             }
-            let sent = self.sent(
+            let mut sent = self.sent(
                 &mut s,
                 (from, dest),
                 (&options, &control),
@@ -6026,6 +6059,7 @@ impl InetSocket {
             );
             let marks = Self::marks(&mut s, &options, &control);
             Self::passed_keys(&mut s, &options, &control, marks.is_some(), &step);
+            sent.segment = segments(segment, bytes.len(), dest.is_ipv6(), arrival::LO_MTU)?;
             drop(s);
             let now = self.now();
             self.network.output(dest.ip(), now);
@@ -6037,7 +6071,7 @@ impl InetSocket {
             let lo = crate::netdev::LOOPBACK_INDEX;
             let v6 = dest.is_ipv6();
             self.network
-                .count(lo, &frames::udp(v6, bytes.len(), arrival::LO_MTU, 0));
+                .count(lo, &frames::udp(v6, bytes.len(), mtu, 0));
             let dif = self.network.arrival_device(dest, now);
             let receiver = self.ports().receiver(dest, from, dif);
             if let Some(receiver) = receiver {
@@ -6084,7 +6118,7 @@ impl InetSocket {
                     to,
                     bytes,
                     (raw_control, ids),
-                    (None, arrival::LO_MTU),
+                    (None, arrival::LO_MTU, 0),
                     v6,
                 ));
                 return Ok(bytes.len());
@@ -6154,6 +6188,17 @@ impl InetSocket {
         sent: &arrival::Sent,
         (way, page): (arrival::Way, Option<&Arc<PageHold>>),
     ) {
+        // One sent in segments comes whole only to a socket that takes it
+        // so (`UDP_GRO`); to another, each segment comes as a datagram of
+        // its own (`udp_unexpected_gso`, `udp_rcv_segment`).
+        if sent.segment != 0 && !self.options().udp_gro {
+            let mut each = sent.clone();
+            each.segment = 0;
+            for piece in bytes.chunks(usize::from(sent.segment)) {
+                self.deliver_on(from, piece, iif, &each, (way, page));
+            }
+            return;
+        }
         let from = scoped(from, iif);
         let filter = self.lock().filtering.filter.clone();
         let kept = match filter {
@@ -6209,6 +6254,7 @@ impl InetSocket {
             came: self.host.clock(paludarium_host::ClockId::Realtime).ok(),
             bytes: bytes[..kept].to_vec(),
             size,
+            segment: sent.segment,
             // A filter that keeps none of its bytes frees their pages
             // (`pskb_trim`).
             _page: page.filter(|_| kept > 0).cloned(),
@@ -6319,6 +6365,7 @@ impl InetSocket {
                         answering,
                     },
                     size: answer.len(),
+                    segment: 0,
                     _page: None,
                     bytes: answer,
                 };
@@ -6359,6 +6406,7 @@ impl InetSocket {
                 ttl,
                 tos,
                 arrival,
+                segment,
                 ..
             },
             answer,
@@ -6403,6 +6451,7 @@ impl InetSocket {
             ttl,
             tos,
             arrival: Some(arrival),
+            segment,
             ..Received::bytes(n)
         })
     }
@@ -8178,6 +8227,8 @@ struct Received {
     tos: u8,
     /// Where a datagram came.
     arrival: Option<Arrival>,
+    /// The size of the segments a datagram taken whole was sent in, else 0.
+    segment: u16,
 }
 impl Received {
     fn bytes(count: usize) -> Self {
@@ -8191,6 +8242,7 @@ impl Received {
             ttl: 0,
             tos: 0,
             arrival: None,
+            segment: 0,
         }
     }
 }
@@ -9447,6 +9499,11 @@ pub(crate) fn dispatch(
                         flags |= MSG_CTRUNC;
                     }
                 };
+                // A datagram taken whole says the size of its segments, an
+                // `int`, while the socket has `UDP_GRO` (`udp_cmsg_recv`).
+                if received.segment != 0 && options.udp_gro {
+                    put(17, 104, &i32::from(received.segment).to_le_bytes());
+                }
                 let arrival = received.arrival;
                 if let Some(arrival) = arrival.filter(|_| options.receive_pktinfo)
                     && socket.family == Family::V6
@@ -9816,6 +9873,28 @@ fn corked_to(s: &mut State, to: SocketAddr) {
         cork.to = to;
     }
 }
+/// The size of the segments a datagram of `len` bytes, of IPv6 if `v6`,
+/// sent with segments of `segment` bytes (0 for none) through a route of
+/// MTU `mtu`, goes in, as `udp_send_skb` (or `udp_v6_send_skb`) checks it
+/// once it is made: none where it takes no more than one, `EMSGSIZE` where
+/// a segment and its headers are more than the route takes, and `EINVAL`
+/// for more than [`UDP_MAX_SEGMENTS`] segments.
+fn segments(segment: u16, len: usize, v6: bool, mtu: usize) -> Result<u16, Errno> {
+    if segment == 0 {
+        return Ok(0);
+    }
+    let size = usize::from(segment);
+    let headers = if v6 { 48 } else { 28 };
+    if headers + len.min(size) > mtu {
+        return Err(EMSGSIZE);
+    }
+    if len > size * UDP_MAX_SEGMENTS {
+        return Err(Errno::EINVAL);
+    }
+    Ok(if len > size { segment } else { 0 })
+}
+/// The most segments a datagram sent in them goes in (`UDP_MAX_SEGMENTS`).
+const UDP_MAX_SEGMENTS: usize = 128;
 /// What a UDP datagram's packet takes beside its bytes, of IPv6 if `v6`:
 /// its IP header, the UDP header, and the room for the link header (and an
 /// IPv6 fragment header) ([`datagram_parts`]).
@@ -9837,9 +9916,15 @@ fn datagram_paged(len: usize, v6: bool) -> bool {
 /// head would take [`crate::skb::MAX_ALLOC`] or more: its IP header, its
 /// part of the UDP header and bytes, and the room for the link header (and
 /// an IPv6 fragment header), as [`packet_truesizes`] counts them.
-fn datagram_parts(len: usize, v6: bool, mtu: usize) -> Vec<(usize, bool)> {
+/// One sent in segments (`segmented`) goes in one packet whose head has
+/// only its headers, all its bytes in page fragments (`__ip_append_data`'s
+/// `paged`).
+fn datagram_parts(len: usize, v6: bool, mtu: usize, segmented: bool) -> Vec<(usize, bool)> {
     let (ip, udp, room) = datagram_overhead(v6);
     let paged = |part: usize| ip + part + room >= crate::skb::MAX_ALLOC;
+    if segmented {
+        return vec![(len, len > 0)];
+    }
     if ip + udp + len <= mtu {
         return vec![(len, paged(udp + len))];
     }
@@ -10448,6 +10533,8 @@ struct DatagramControl {
     record: Option<u32>,
     /// Its stamps' key, in place of the socket's next.
     key: Option<u32>,
+    /// `UDP_SEGMENT`'s size, in place of the socket's.
+    segment: Option<u16>,
 }
 impl DatagramControl {
     /// The control buffer `control` of a datagram to an IPv4 address (`v4`)
@@ -10459,6 +10546,7 @@ impl DatagramControl {
         // `for_each_cmsghdr` with `CMSG_OK`: each header whole in the
         // buffer, its length at least its header's and not past the buffer.
         let mut messages = Vec::new();
+        let mut segment = None;
         let mut at = 0;
         while control.len() - at >= CMSG_HEADER {
             let word = |i: usize| -> [u8; 4] {
@@ -10473,8 +10561,12 @@ impl DatagramControl {
                 return Err(Errno::EINVAL);
             }
             // `__udp_cmsg_send`: `UDP_SEGMENT`, a `u16`.
-            if level == 17 && !(kind == 103 && size == len(2)) {
-                return Err(Errno::EINVAL);
+            if level == 17 {
+                if !(kind == 103 && size == len(2)) {
+                    return Err(Errno::EINVAL);
+                }
+                let value = &control[at + CMSG_HEADER..at + size];
+                segment = Some(u16::from_le_bytes([value[0], value[1]]));
             }
             messages.push((level, kind, &control[at + CMSG_HEADER..at + size]));
             at += size.next_multiple_of(8);
@@ -10483,7 +10575,10 @@ impl DatagramControl {
             }
         }
         let int = |data: &[u8]| -> Option<i32> { Some(i32::from_le_bytes(data.try_into().ok()?)) };
-        let mut read = Self::default();
+        let mut read = Self {
+            segment,
+            ..Self::default()
+        };
         for (level, kind, data) in messages {
             let size = len(data.len());
             if level == 1 {
@@ -11283,7 +11378,7 @@ fn set_option(c: &mut Context<'_>, socket: &InetSocket, a: [u64; 6]) -> Result<u
         }
         (1, 2 | 6 | 7 | 8 | 9 | 10 | 12 | 15 | 62)
         | (6, 1 | 3 | 4 | 5 | 6 | 12 | 18 | 25)
-        | (17, 1)
+        | (17, 1 | 103 | 104)
         | (0, 1)
         | (41, 26) => {
             let value = if level == 0 {
@@ -11328,6 +11423,11 @@ fn set_option(c: &mut Context<'_>, socket: &InetSocket, a: [u64; 6]) -> Result<u
                 (17, _) if tcp => return Err(ENOPROTOOPT),
                 // Clearing it sends what waits (`udp_push_pending_frames`),
                 // whatever that gives.
+                // `UDP_SEGMENT`: a size `gso_size` holds.
+                (17, 103) => {
+                    options.udp_segment = u16::try_from(value).map_err(|_| Errno::EINVAL)?;
+                }
+                (17, 104) => options.udp_gro = value != 0,
                 (17, 1) => {
                     options.udp_cork = value != 0;
                     if value == 0 {
@@ -11594,6 +11694,8 @@ fn get_option(c: &mut Context<'_>, socket: &InetSocket, a: [u64; 6]) -> Result<u
                 (6, 1) => i32::from(options.no_delay),
                 (6, 3) => i32::from(options.cork),
                 (17, 1) => i32::from(options.udp_cork),
+                (17, 103) => i32::from(options.udp_segment),
+                (17, 104) => i32::from(options.udp_gro),
                 (6, 4) => options.keep_idle,
                 (6, 5) => options.keep_interval,
                 (6, 6) => options.keep_count,
@@ -12259,6 +12361,7 @@ mod tests {
         .concat();
         let got = read(&passed, true).unwrap();
         assert_eq!((got.ttl, got.hops), (None, None));
+        assert_eq!(got.segment, Some(1024));
         // An IPv6 socket's IPV6_PKTINFO to an IPv4 address: IPv4-mapped.
         let mut mapped = [0u8; 20];
         mapped[10..12].copy_from_slice(&[0xff, 0xff]);
@@ -12709,6 +12812,7 @@ mod tests {
                     },
                     bytes: Vec::new(),
                     size: 2304,
+                    segment: 0,
                     _page: None,
                 });
             }

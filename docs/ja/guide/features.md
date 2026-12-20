@@ -8238,7 +8238,8 @@ master の動作を確かめており、本物のカーネルとは比べてい�
     `SO_BROADCAST`、`SO_OOBINLINE`、`TCP_NODELAY`（ホストにも伝えます）、
     `TCP_CORK`（ホストには伝えません）、`TCP_KEEPIDLE`、`TCP_KEEPINTVL`、
     `TCP_KEEPCNT`、`TCP_QUICKACK`、`TCP_USER_TIMEOUT`、`TCP_NOTSENT_LOWAT`、`TCP_INFO`（読み出しのみ）、
-    `UDP_CORK`、`IP_TOS`、`IP_TTL`、`IP_MINTTL`、`IP_RECVTTL`、`IP_RECVTOS`、`IP_PKTINFO`、
+    `UDP_CORK`、`UDP_SEGMENT`、`UDP_GRO`、`IP_TOS`、`IP_TTL`、`IP_MINTTL`、`IP_RECVTTL`、
+    `IP_RECVTOS`、`IP_PKTINFO`、
     `IP_RECVORIGDSTADDR`、`IP_RECVOPTS`（ここのパケットはオプションを持たないので、
     メッセージを加えません）、`IP_RECVERR`、`IP_RECVERR_RFC4884`、`IPV6_UNICAST_HOPS`、
     `IPV6_MINHOPCOUNT`、`IPV6_TCLASS`、`IPV6_RECVHOPLIMIT`、`IPV6_RECVTCLASS`、
@@ -8633,6 +8634,15 @@ TCP のソケットは、ゲスト自身のループバックの上で Linux と
   `ECONNREFUSED` になります（`SO_ERROR` と `POLLERR` にも出ます）。53 番ポートへの
   データグラムで、受け取るゲストのソケットがないものは、これまでどおり DNS の代わりに
   届きます。
+- **UDP のセグメント**：ソケットの `UDP_SEGMENT` か、`sendmsg` の制御メッセージのもの
+  （`u16` で、ソケットのものより優先します）は、それより長いデータグラムをその大きさの
+  セグメントに分けます。最後のものは短くなります。データグラムは 1 つのパケットとして、
+  バイトをすべてスレッドの page fragment に入れて送り、ループバックと veth のペアは
+  分けずに運びます。留めておいたものは、最初の送信の大きさを使います。送るときに、
+  ヘッダーと合わせて経路の MTU より長いセグメントは `EMSGSIZE`、128 を超えるセグメントは
+  `EINVAL` で断ります。`UDP_GRO` のないソケットは、セグメントをそれぞれ 1 つの
+  データグラムとして読みます。あるソケットはデータグラムを分けずに読み、`SOL_UDP` の
+  `UDP_GRO` の制御メッセージがセグメントの大きさを伝えます。
 - **受け取る分だけのメモリ**：inet、netlink、MCTP のソケットの `recv`、`recvfrom`、`recvmsg` は、
   Linux が積まれたものからコピーするのと同じく、バッファの長さではなく、受け取るもの
   （データグラムかメッセージ、またはストリームに積まれたバイト）の分だけ、バッファの長さまでの

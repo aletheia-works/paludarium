@@ -678,8 +678,10 @@ paludarium は、まだ若いプロジェクトです。次のことは、今は
   `IOCB_CMD_PREAD` と `IOCB_CMD_PREADV` も `EFAULT` になりますが、Linux はそのページの手前まで
   読みます。これらの `EFAULT` はどれも、フォールトするコピーと同じく `page-faults` を一つ数えますが、
   Linux はフォールトしないとき（データがそのページに届かない読み出し）は数えません。
-- **UDP のセグメンテーションオフロード（実装中）**：`UDP_SEGMENT` はデータグラムをセグメントに
-  分けません。どの送信もそれぞれ 1 つのデータグラムとして送ります。これは実装する予定です。
+- **UDP のセグメント**：`UDP_GRO` のないソケットが読むセグメントは、それぞれその長さの
+  データグラムを単独で送ったときと同じ分を受信バッファから取ります。Linux が分けた
+  `sk_buff` の取る分とは比べていません。DNS の代わりに届くセグメント付きのデータグラムは、
+  分けずに受け取ります。
 - **留めておいた UDP のデータグラム**：留めている間、`SIOCOUTQ` は 0 ですが、Linux はその
   バッファが使うメモリーを返します。送るときに経路を引き直しますが、Linux は最初の送信で
   見つけたものを使い続けます。IPv4 のソケットの、それに足す送信は先にアドレスを確かめますが、
@@ -1828,14 +1830,14 @@ paludarium は、まだ若いプロジェクトです。次のことは、今は
 - **ソケットのオプション**：`setsockopt` は、効き目を再現していないオプションを
   `ENOPROTOOPT` で断ります。Linux は受け付けます。AF_UNIX とインターネット以外の
   ソケットのフィルターと、[機能](./features)に挙げていない IP、IPv6、TCP、UDP のレベルの
-  オプション（`IP_RETOPTS`、`UDP_CORK` を除く UDP のものすべてなど）と、インターネットのソケットの
-  `SO_MARK` と `SO_DONTROUTE` です。この 2 つは、接続が持つ経路への効き目も含めて実装中です。
+  オプション（`IP_RETOPTS`、`UDP_CORK`、`UDP_SEGMENT`、`UDP_GRO` を除く UDP のものすべてなど）と、
+  インターネットのソケットの `SO_MARK` と `SO_DONTROUTE` です。この 2 つは、接続が持つ経路への効き目も含めて実装中です。
   TCP Fast Open は再現していません。接続していないソケットの
   `MSG_FASTOPEN` 付きの `sendto` と `sendmsg` は、フラグのないときと同じく `EPIPE` です。
   Linux は接続します。
   データグラムの `sendmsg` は、Linux の受け付けるほかの制御メッセージを確かめますが、それ以上の
   ことはしません。`IP_PKTINFO`、`IP_RETOPTS`、`IP_PROTOCOL`、`IPV6_PKTINFO`、`IPV6_FLOWINFO`、
-  拡張ヘッダー、`IPV6_DONTFRAG`（長さだけ）、`UDP_SEGMENT`、`SOL_SOCKET` の `SO_MARK` と
+  拡張ヘッダー、`IPV6_DONTFRAG`（長さだけ）、`SOL_SOCKET` の `SO_MARK` と
   `SO_PRIORITY` です。TCP のソケットの `sendmsg` も、
   `SO_MARK` と `SO_PRIORITY` の 2 つを確かめます。ホストが運ぶ TCP の接続は、
   `IPV6_UNICAST_HOPS` が -1 のとき、セグメントが今通る経路のホップ数の上限を読みます。

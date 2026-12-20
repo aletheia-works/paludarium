@@ -836,9 +836,10 @@ still follow 7.0 and are moving to master
   where Linux reads up to the page. Each of these `EFAULT`s counts one
   `page-faults`, as a copy that faults does, where Linux counts none when
   it does not fault (a read whose data does not reach the page).
-- **UDP segmentation offload (in progress)**: `UDP_SEGMENT` does not cut
-  a datagram into segments: each send goes as a datagram of its own. This
-  is to be implemented.
+- **UDP segments**: each segment that a socket without `UDP_GRO` reads
+  takes of its receive buffer what a datagram of that length alone takes,
+  which is not compared with what Linux's cut `sk_buff`s take. A datagram
+  in segments to the DNS stub is taken whole.
 - **A corked UDP datagram**: while one waits, `SIOCOUTQ` gives 0, where
   Linux gives the memory its buffers take. Its route is looked up again as
   it goes, where Linux keeps the one its first send found. An IPv4
@@ -2289,16 +2290,17 @@ still follow 7.0 and are moving to master
   whose effect is not modelled, where Linux takes them: filters on sockets
   other than AF_UNIX and internet ones, and the options of the IP, IPv6,
   TCP and UDP levels that the [features](./features) do not list, such as
-  `IP_RETOPTS` and every UDP one but `UDP_CORK`, and `SO_MARK` and
-  `SO_DONTROUTE` of an internet socket; those two, with what they do to
-  the route a connection keeps, are being implemented. TCP
+  `IP_RETOPTS` and every UDP one but `UDP_CORK`, `UDP_SEGMENT` and
+  `UDP_GRO`, and `SO_MARK` and `SO_DONTROUTE` of an internet socket; those
+  two, with what they do to the route a connection keeps, are being
+  implemented. TCP
   Fast Open is not modelled: `sendto` and `sendmsg` with `MSG_FASTOPEN` of a
   socket that is not connected are `EPIPE`, as without the flag, where Linux
   connects it. A
   datagram's `sendmsg` checks the other control messages Linux takes but
   does nothing more with them: `IP_PKTINFO`, `IP_RETOPTS`, `IP_PROTOCOL`,
   `IPV6_PKTINFO`, `IPV6_FLOWINFO`, the extension headers and
-  `IPV6_DONTFRAG` (their lengths only), `UDP_SEGMENT`, and `SOL_SOCKET`'s
+  `IPV6_DONTFRAG` (their lengths only), and `SOL_SOCKET`'s
   `SO_MARK` and `SO_PRIORITY`. A TCP socket's `sendmsg` checks those two
   as well. A TCP connection the host carries reads, for an
   `IPV6_UNICAST_HOPS` of -1, the hop limit of the route its segments take

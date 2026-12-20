@@ -4356,13 +4356,6 @@ impl InetSocket {
             }
         }
     }
-    /// The stamps a datagram this socket sends now asks for: its control
-    /// messages' `SOF_TIMESTAMPING_TX_RECORD_MASK` flags, else the
-    /// socket's (`ipcm_init_sk`, `__sock_cmsg_send`). One that asks for any
-    /// takes its key, with `SOF_TIMESTAMPING_OPT_ID`: its control message's
-    /// (`SCM_TS_OPT_ID`), else the socket's next (`__ip_append_data`,
-    /// `__ip6_append_data`). No device here makes the hardware or
-    /// completion stamps, which number it all the same.
     /// A corked datagram's stamp key is its first send's, and each later
     /// send that added to it took one more (`__ip_append_data`'s
     /// `hold_tskey`), which its push, `step`, now passes over, where it is
@@ -4382,6 +4375,13 @@ impl InetSocket {
             s.tskey = s.tskey.wrapping_add(sends - 1);
         }
     }
+    /// The stamps a datagram this socket sends now asks for: its control
+    /// messages' `SOF_TIMESTAMPING_TX_RECORD_MASK` flags, else the
+    /// socket's (`ipcm_init_sk`, `__sock_cmsg_send`). One that asks for any
+    /// takes its key, with `SOF_TIMESTAMPING_OPT_ID`: its control message's
+    /// (`SCM_TS_OPT_ID`), else the socket's next (`__ip_append_data`,
+    /// `__ip6_append_data`). No device here makes the hardware or
+    /// completion stamps, which number it all the same.
     fn marks(s: &mut State, options: &Options, control: &DatagramControl) -> Option<Marks> {
         let timestamps = options.timestamps;
         let record = control
@@ -9716,9 +9716,6 @@ fn pieces(goal: u32, tail: u64, mut page: u64, readable: u64, len: u64) -> (u64,
     }
     (copied, page, new)
 }
-/// What a UDP datagram's packet takes beside its bytes, of IPv6 if `v6`:
-/// its IP header, the UDP header, and the room for the link header (and an
-/// IPv6 fragment header) ([`datagram_parts`]).
 /// An IPv4 connect to `to` makes it where a corked IPv4 datagram goes, as
 /// both use the socket's `inet->cork.fl` (`ip4_datagram_connect`).
 fn corked_to(s: &mut State, to: SocketAddr) {
@@ -9729,6 +9726,9 @@ fn corked_to(s: &mut State, to: SocketAddr) {
         cork.to = to;
     }
 }
+/// What a UDP datagram's packet takes beside its bytes, of IPv6 if `v6`:
+/// its IP header, the UDP header, and the room for the link header (and an
+/// IPv6 fragment header) ([`datagram_parts`]).
 fn datagram_overhead(v6: bool) -> (usize, usize, usize) {
     if v6 { (40, 8, 24) } else { (20, 8, 31) }
 }

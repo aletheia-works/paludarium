@@ -8839,3 +8839,42 @@ fn a_socket_with_bytes_held_is_writable_below_its_low_water_mark() {
         Errno::EPIPE.to_syscall_return()
     );
 }
+
+/// A connection to the host is listed when its bytes came to the host,
+/// not when the emulator took them in, as Linux's `tcp_data_ready` wakes
+/// its waiters as the segment comes: before an eventfd written after they
+/// came, though the emulator took them in later still. So too when the
+/// epoll watched the socket before it connected.
+#[test]
+fn an_epoll_lists_a_host_connection_at_the_time_its_bytes_came() {
+    const IN: u32 = 1;
+    for watched_first in [false, true] {
+        let mut f = network_fixture(&["192.0.2.1:80"]);
+        f.host.open_at_once.store(true, Ordering::SeqCst);
+        f.host.now.store(1_000_000_000, Ordering::SeqCst);
+        let fd = f.ret(41, [2, 1, 0, 0, 0, 0]);
+        let a = f.event(0);
+        let e = f.epoll();
+        if watched_first {
+            assert_eq!(f.add(e, fd, IN, 1), 0);
+        }
+        inet_address(&f, DATA + 0x100, [192, 0, 2, 1], 80);
+        assert_eq!(f.ret(42, [fd, DATA + 0x100, 16, 0, 0, 0]), 0);
+        if !watched_first {
+            assert_eq!(f.add(e, fd, IN, 1), 0);
+        }
+        assert_eq!(f.add(e, a, IN, 2), 0);
+        // Nothing to read yet; the connection's own wake-up is taken.
+        assert_eq!(f.poll(e, 0), 0);
+        // The bytes come to the host at 1 µs; the eventfd is written at
+        // 2 µs; the emulator takes the bytes in at 3 µs.
+        f.host.now.store(1_000_002_000, Ordering::SeqCst);
+        assert_eq!(f.put(a, 1), 8);
+        f.host.now.store(1_000_003_000, Ordering::SeqCst);
+        let stream = f.host.streams.lock().unwrap()[0].clone();
+        assert_eq!(stream.receive_arrived(b"x", 2_000, 1_000_001_000), 1);
+        assert_eq!(f.poll(e, 0), 2, "watched first: {watched_first}");
+        let second = f.mem.read_u64(GuestAddr(DATA + 80)).unwrap();
+        assert_eq!((f.data(), second), (1, 2), "watched first: {watched_first}");
+    }
+}

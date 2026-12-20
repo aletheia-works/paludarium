@@ -42734,7 +42734,7 @@ static int pid_max_case(void) {
     char same[32];
     snprintf(same, sizeof same, "%lld", value);
     printf("first: low=%ld high=%ld negative=%ld same=%ld\n", pm_write("300"), pm_write("4194305"),
-           pm_write("-1"), pm_write(same) == (long)strlen(same));
+           pm_write("-1"), (long)(pm_write(same) == (long)strlen(same)));
     fflush(stdout);
     pid_t child = fork();
     if (child == 0) {

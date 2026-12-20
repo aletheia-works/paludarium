@@ -449,7 +449,7 @@ tests/guests/processes/process.c 27055d3b75f5dd64 reads | statmount across: errn
 tests/guests/processes/process.c 8fc041752aa71e1c reads | %s: errno=%d prefix=%d untouched=%d
 tests/guests/processes/process.c 0b9ade2cf0fba1d4 unchanged | nested: low=%ld high=%ld set=%ld
 tests/guests/processes/process.c c1ef6a18d79369ec unchanged | set_tid: above=%ld init=%ld
-tests/guests/processes/process.c 4928e06e29d4e908 unchanged | first: low=%ld high=%ld negative=%ld same=%ld
+tests/guests/processes/process.c f050b522e5819d1d unchanged | first: low=%ld high=%ld negative=%ld same=%ld
 tests/guests/processes/process.c f1d48b5c19469aed reads | writev %ld at=%ld
 tests/guests/processes/process.c a069b98604be5422 reads | personality machine=%s arch-same=%d release-same=%d
 tests/guests/processes/process.c 13e4cbc343ce3cc0 reads | other read=%d write=%d through=%ld

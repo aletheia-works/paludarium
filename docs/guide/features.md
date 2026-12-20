@@ -786,7 +786,10 @@ kernel.
   file (woken by each signal of the dispositions of the thread that added
   it, as Linux's `signalfd_notify`), a timerfd (at its expiry's time), a
   TCP or UDP socket (as data, a connection, room, the connection's opening
-  or an error comes, as Linux's socket callbacks wake it), or the
+  or an error comes, as Linux's socket callbacks wake it; while an epoll
+  watches a connection to the host, the bytes it gets from the host are
+  placed at the time they came to the emulator, as a timer's expiry is,
+  even when the guest's buffer had no room for them yet), or the
   `hostname` or `domainname` file of `/proc/sys/kernel`, goes where its
   first wakeup
   since it was last polled puts it, and a later one leaves it there;

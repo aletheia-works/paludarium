@@ -3718,6 +3718,12 @@ struct Signals {
     namespace_lowat: Arc<AtomicU32>,
     /// The loopback connection and side whose unsent bytes the mark counts.
     link: Mutex<Option<JoinedSide>>,
+    /// Whether the socket's connection is the host's, whose bytes come
+    /// before the emulator takes them in, and whether an epoll watches it:
+    /// with both, the machine's wake-ups are placed in time
+    /// ([`Self::time_host_wakes`]).
+    host: AtomicBool,
+    watched: AtomicBool,
 }
 impl Signals {
     /// The socket's `TCP_NOTSENT_LOWAT`, or while that is 0 its network
@@ -3737,6 +3743,16 @@ impl Signals {
         link.as_ref()
             .and_then(|(slot, side)| Some((slot.get()?, *side)))
             .is_none_or(|(link, side)| link.unsent_at_arrival(side) << 1 < self.notsent_lowat())
+    }
+    /// Places the machine's wake-ups in time once an epoll watches a
+    /// connection to the host, so that bytes the host took in are listed
+    /// at the time they came ([`Event::ReceivedAt`]), as a timer's expiry
+    /// is; the calling host thread runs a guest call of the socket's
+    /// machine.
+    fn time_host_wakes(&self) {
+        if self.host.load(Ordering::SeqCst) && self.watched.load(Ordering::SeqCst) {
+            paludarium_host::WakeClock::time();
+        }
     }
     /// `sk_error_report`: counts the report, wakes every waiter, then
     /// signals `POLL_ERR` with `O_ASYNC`.
@@ -3799,6 +3815,16 @@ impl Signals {
             self.send(reason);
         }
     }
+    /// [`Self::waking`] for input that came to the host at `at` on its
+    /// monotonic clock, before the emulator took it in: placed at that
+    /// time once the machine's wake-ups are placed in time.
+    fn waking_at(&self, at: u64) {
+        self.wakes
+            .woke_with(true, false, || paludarium_host::wake_stamp_at(at));
+        if !self.waiting.load(Ordering::SeqCst) {
+            self.send(Reason::In);
+        }
+    }
     /// `SOCK_WAKE_SPACE`: `POLL_OUT` once, if the buffer was found full.
     fn space(&self) {
         if self.no_space.swap(false, Ordering::SeqCst) {
@@ -3846,6 +3872,8 @@ fn stream_waker(
             }
             Event::Failed => signals.error(),
             Event::Received => signals.waking(Reason::In),
+            // `tcp_data_ready` wakes its waiters as the segment comes.
+            Event::ReceivedAt(at) => signals.waking_at(at),
             // `tcp_fin`'s `sk_state_change` wakes every waiter, whatever
             // the interest, as a hang-up needs none.
             Event::Ended => {
@@ -5040,6 +5068,8 @@ impl InetSocket {
                                 self.network.mib.tcp(Tcp::ActiveOpens, 1);
                                 stream.set_waker(stream_waker(&self.signals, &self.hub, &stream));
                                 stream.set_clock(realtime(&self.host));
+                                self.signals.host.store(true, Ordering::SeqCst);
+                                self.signals.time_host_wakes();
                                 stream
                             } else if let Some(to) = to {
                                 // Nothing listens there on the guest's own
@@ -8298,6 +8328,8 @@ impl FileHandle for InetSocket {
     /// connections that come, and its errors give ([`Signals`]).
     fn watch_wakes(&self, waiter: &Arc<paludarium_host::FirstWakes>) -> bool {
         self.signals.wakes.add(waiter);
+        self.signals.watched.store(true, Ordering::SeqCst);
+        self.signals.time_host_wakes();
         true
     }
     fn with_xattrs(&self, f: &mut dyn FnMut(&mut paludarium_host::Xattrs)) -> Result<(), Errno> {

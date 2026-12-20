@@ -46,6 +46,10 @@ pub enum Event {
     Failed,
     /// Bytes arrived.
     Received,
+    /// Bytes arrived, the first of them at this time on the host's
+    /// monotonic clock, before the emulator took them in
+    /// ([`Stream::receive_arrived`]).
+    ReceivedAt(u64),
     /// The peer ended its side.
     Ended,
     /// Queued bytes left for the host, freeing room.
@@ -499,6 +503,17 @@ impl Stream {
     pub fn receive_late(&self, bytes: &[u8], ago: u64) -> usize {
         self.take_in(bytes, ago, false)
     }
+    /// [`Self::receive_late`] of bytes whose first came to the host at
+    /// `first` on its monotonic clock, as a driver that notes when bytes
+    /// came, before the stream has room for them, tells: their waiters are
+    /// woken as at that time ([`Event::ReceivedAt`]).
+    pub fn receive_arrived(&self, bytes: &[u8], ago: u64, first: u64) -> usize {
+        let n = self.put_in(bytes, ago, false);
+        if n > 0 {
+            self.wake(Event::ReceivedAt(first));
+        }
+        n
+    }
     /// [`Self::receive_late`] of bytes a driver has already taken in for
     /// the stream, as the loopback's segments have: all of them, past the
     /// limit if need be, as Linux takes a segment that comes while nothing
@@ -507,35 +522,38 @@ impl Stream {
         self.take_in(bytes, ago, true)
     }
     fn take_in(&self, bytes: &[u8], ago: u64, all: bool) -> usize {
+        let n = self.put_in(bytes, ago, all);
+        if n > 0 {
+            self.wake(Event::Received);
+        }
+        n
+    }
+    /// Adds what fits of `bytes` (all of them with `all`), stamped `ago`
+    /// nanoseconds before now; wakes no one.
+    fn put_in(&self, bytes: &[u8], ago: u64, all: bool) -> usize {
         let clock = self
             .clock
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .clone();
-        let n = {
-            let mut s = self.lock();
-            let n = if all {
-                bytes.len()
-            } else {
-                bytes
-                    .len()
-                    .min(s.receive_limit.saturating_sub(s.received.len()))
-            };
-            s.received.extend(&bytes[..n]);
-            s.came += n as u64;
-            if n > 0 {
-                s.arrivals += 1;
-                // Read under the lock, so a later delivery's time is the
-                // one kept; a failed clock keeps the stamp there was.
-                s.stamp = clock
-                    .and_then(|clock| clock())
-                    .map(|now| now.saturating_sub(ago))
-                    .or(s.stamp);
-            }
-            n
+        let mut s = self.lock();
+        let n = if all {
+            bytes.len()
+        } else {
+            bytes
+                .len()
+                .min(s.receive_limit.saturating_sub(s.received.len()))
         };
+        s.received.extend(&bytes[..n]);
+        s.came += n as u64;
         if n > 0 {
-            self.wake(Event::Received);
+            s.arrivals += 1;
+            // Read under the lock, so a later delivery's time is the
+            // one kept; a failed clock keeps the stamp there was.
+            s.stamp = clock
+                .and_then(|clock| clock())
+                .map(|now| now.saturating_sub(ago))
+                .or(s.stamp);
         }
         n
     }
@@ -938,5 +956,27 @@ mod tests {
         now.store(0, Ordering::SeqCst);
         stream.receive(b"c");
         assert_eq!(stream.read_stamped(&mut buf, false), Ok((2, Some(5))));
+    }
+
+    #[test]
+    fn bytes_that_came_earlier_wake_with_their_time_and_are_stamped_then() {
+        let stream = Stream::new(SocketAddr::from(([127, 0, 0, 1], 1)));
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let seen = Arc::clone(&events);
+        stream.set_waker(Arc::new(move |event| {
+            seen.lock().unwrap().push(event);
+        }));
+        stream.set_clock(Arc::new(|| Some(10_000)));
+        stream.set_limits(BUFFER, 2);
+        // The first came at 7 000 on the monotonic clock, the last 1 000
+        // before now on the realtime one.
+        assert_eq!(stream.receive_arrived(b"abc", 1_000, 7_000), 2);
+        assert_eq!(*events.lock().unwrap(), [Event::ReceivedAt(7_000)]);
+        let mut buf = [0; 8];
+        assert_eq!(stream.read_stamped(&mut buf, false), Ok((2, Some(9_000))));
+        // None fits: no one is woken.
+        stream.set_limits(BUFFER, 0);
+        assert_eq!(stream.receive_arrived(b"c", 0, 8_000), 0);
+        assert_eq!(events.lock().unwrap().len(), 1);
     }
 }

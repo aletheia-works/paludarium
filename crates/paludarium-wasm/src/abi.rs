@@ -628,13 +628,22 @@ pub extern "C" fn net_failed(id: u32, errno: u32) -> i32 {
     stream.fail(paludarium_types::Errno(i32::try_from(errno).unwrap_or(5)));
     0
 }
-/// Adds received bytes; returns how many fitted (the rest waits).
+/// Adds received bytes, the first of which came `first_ms` on the
+/// emulator's monotonic clock and the last `ago_ms` before now; returns how
+/// many fitted (the rest waits).
 #[unsafe(no_mangle)]
-pub extern "C" fn net_receive(id: u32, buffer: u32) -> i32 {
+pub extern "C" fn net_receive_at(id: u32, buffer: u32, first_ms: f64, ago_ms: f64) -> i32 {
     let (Some(stream), Some(data)) = (paludarium_host::wasm_net::stream(id), bytes(buffer)) else {
         return -1;
     };
-    i32::try_from(stream.receive(&data)).unwrap_or(i32::MAX)
+    let ns = |ms: f64| {
+        if ms.is_finite() && ms > 0.0 {
+            (ms * 1_000_000.0) as u64
+        } else {
+            0
+        }
+    };
+    i32::try_from(stream.receive_arrived(&data, ns(ago_ms), ns(first_ms))).unwrap_or(i32::MAX)
 }
 /// The peer ended its side.
 #[unsafe(no_mangle)]

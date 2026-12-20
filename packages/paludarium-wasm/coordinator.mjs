@@ -145,10 +145,14 @@ function relaySocket(job, target) {
   };
   return socket;
 }
-/** Passes received bytes on as the stream takes them; the peer's end follows the last of them. */
+/**
+ * Passes received bytes on as the stream takes them, with when the first and the last of them came (on the
+ * emulator's monotonic clock, which this worker's `performance.now()` is), so their waiters wake as at that
+ * time though the stream had no room then; the peer's end follows the last of them.
+ */
 function deliver(entry) {
   if (!entry.pending) return;
-  const accepted = withBytes(entry.pending, id => e.net_receive(entry.id, id));
+  const accepted = withBytes(entry.pending, id => e.net_receive_at(entry.id, id, entry.first, performance.now() - entry.last));
   if (accepted < 0) { entry.socket.destroy(); return; }
   entry.pending = accepted < entry.pending.length ? entry.pending.subarray(accepted) : null;
   if (entry.pending) { entry.socket.pause(); return; }
@@ -205,7 +209,7 @@ async function netRequest(job, request) {
   // Half-open, as TCP: the peer's end leaves this side able to send.
   const socket = job.relay ? relaySocket(job, target) : (await import("node:net")).connect({ host: target.ip, port: target.port, allowHalfOpen: true });
   if (abandoned) { socket.destroy(); return; }
-  const entry = { id: request.id, job, socket, pending: null, open: false, closed: false, blocked: false, ended: false, peerEnded: false, guestClosed: false, released: false };
+  const entry = { id: request.id, job, socket, pending: null, first: 0, last: 0, open: false, closed: false, blocked: false, ended: false, peerEnded: false, guestClosed: false, released: false };
   sockets.set(entry.id, entry); job.sockets.add(entry);
   socket.on("connect", () => {
     if (abandoned || entry.released) return;
@@ -215,6 +219,9 @@ async function netRequest(job, request) {
   });
   socket.on("data", chunk => {
     if (abandoned || entry.released) return;
+    const now = performance.now();
+    if (!entry.pending) entry.first = now;
+    entry.last = now;
     entry.pending = entry.pending ? concat(entry.pending, chunk) : chunk;
     deliver(entry);
   });

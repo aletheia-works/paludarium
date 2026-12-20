@@ -2799,14 +2799,18 @@ impl Counts {
     fn new(opened: Option<u64>, options: &Options) -> Self {
         Self {
             opened,
-            rcv_wscale: tcp_info::receive_wscale(
-                options
-                    .receive_buffer_set
-                    .then_some(options.receive_buffer as u32),
-            ),
+            rcv_wscale: window_scale(options),
             ..Self::default()
         }
     }
+}
+/// The receive window scale a connection with `options` offers.
+fn window_scale(options: &Options) -> u8 {
+    tcp_info::receive_wscale(
+        options
+            .receive_buffer_set
+            .then_some(options.receive_buffer as u32),
+    )
 }
 
 /// Where a queued error comes from (`ee_origin`). `MSG_ZEROCOPY`'s
@@ -6676,6 +6680,7 @@ impl InetSocket {
         own.set_waker(stream_waker(&child.signals, &child.hub, &own));
         own.set_clock(realtime(&child.host));
         size_buffers(&own, &options);
+        own.set_window_scale(window_scale(&options));
         let joined = Link::join(
             stream,
             &own,
@@ -7264,6 +7269,7 @@ impl InetSocket {
         stream.set_waker(stream_waker(&self.signals, &self.hub, &stream));
         stream.set_clock(realtime(&self.host));
         size_buffers(&stream, options);
+        stream.set_window_scale(window_scale(options));
         match self.now() {
             Some(now) => {
                 let at = now.saturating_add(failing.0 * 1_000_000_000);

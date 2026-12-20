@@ -637,9 +637,12 @@ still follow 7.0 and are moving to master
     buffers, a few tens.
   - On the loopback, the `SO_SNDBUF` and `SO_RCVBUF` a guest sets bound a
     connection's buffers only roughly ([Loopback servers](./features#loopback-servers)):
-    Linux also counts each segment's overhead and sizes its window in steps
-    of its own, so a sender that nobody reads fits a different number of
-    bytes before it waits. One the guest does not set holds 256 KiB, where
+    Linux also counts each segment's overhead, so a sender that nobody
+    reads fits a different number of bytes before it waits. The window a
+    loopback receiver offers never goes past its free room: Linux's can,
+    by less than a window scale step when it rounds up, or after a smaller
+    `SO_RCVBUF` set later, and it then drops what does not fit for the
+    sender to send again; this is being implemented. One the guest does not set holds 256 KiB, where
     Linux grows it as it tunes the connection (to megabytes).
   - `tcp_info` (`TCP_INFO`, `INET_DIAG_INFO`) has what the loopback
     carries as Linux counts it: the state, options, window scales,

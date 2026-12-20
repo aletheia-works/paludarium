@@ -8921,9 +8921,14 @@ kernel.
     smaller than a segment that Nagle's algorithm holds
     (`tcp_mss_split_point`), and segments are at most half the largest
     window the peer has offered (`tcp_bound_to_half_wnd`), so a small
-    window takes whole ones. The reader's side tells the sender of the room
-    a read frees only once that is at least twice the window it last told
-    it, or the buffer was full.
+    window takes whole ones.
+  - The reader's side offers its window as Linux's `__tcp_select_window`
+    chooses it: whole segments of the free room (rounded up to the
+    window scale's steps when there is one), nothing while less than half
+    the buffer is free and that is less than a segment or than a sixteenth
+    of the buffer, and never less than what is left of the window offered
+    before. A read tells the sender only once the window it would offer is
+    at least twice what is left of the last one (`__tcp_cleanup_rbuf`).
   - What a side ends with, as it goes into `TIME_WAIT` or its `LAST_ACK`
     ends, is kept for the next connection between the same two addresses
     in its network namespace, as Linux's `tcp_metrics` keeps it

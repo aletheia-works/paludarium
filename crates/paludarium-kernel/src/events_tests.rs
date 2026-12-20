@@ -3786,6 +3786,54 @@ fn a_loopback_close_lingers_while_its_bytes_wait() {
         assert_eq!(f.ret(3, [client, 0, 0, 0, 0, 0]), 0);
     }
 }
+/// A receiver nobody reads offers no window again until a read frees half
+/// its buffer, as Linux's `__tcp_select_window` keeps it at zero while the
+/// free space is less than that and less than a segment: what a small read
+/// frees does not bring a piece of data that waits.
+#[test]
+fn a_small_read_does_not_open_a_full_window() {
+    let mut f = network_fixture(&[]);
+    // A call with the arguments given, the rest 0.
+    let call = |f: &mut Fixture, number: u64, given: &[u64]| {
+        let mut args = [0; 6];
+        args[..given.len()].copy_from_slice(given);
+        f.ret(number, args)
+    };
+    // SO_RCVBUF 10000 on the listener, which its connection takes: a
+    // window of 10000, which the client cuts into segments of 5000.
+    let listener = call(&mut f, 41, &[2, 1]);
+    f.mem
+        .write(GuestAddr(DATA + 0x200), &10000u32.to_le_bytes())
+        .unwrap();
+    assert_eq!(f.ret(54, [listener, 1, 8, DATA + 0x200, 4, 0]), 0);
+    inet_address(&f, DATA + 0x100, [127, 0, 0, 1], 0);
+    assert_eq!(f.ret(49, [listener, DATA + 0x100, 16, 0, 0, 0]), 0);
+    assert_eq!(call(&mut f, 50, &[listener, 8]), 0);
+    let name = name_of(&mut f, 51, listener);
+    let client = loopback_client(&mut f, u16::from_be_bytes([name[2], name[3]]));
+    let server = call(&mut f, 43, &[listener]);
+    while f.ret(44, [client, DATA, 0x1000, 0x40, 0, 0]) != Errno::EAGAIN.to_syscall_return() {}
+    let start = f.host.now.load(Ordering::SeqCst);
+    let at = |f: &mut Fixture, millis: u64| {
+        let now = start + millis * 1_000_000;
+        f.host.now.store(now, Ordering::SeqCst);
+        let deadlines = Arc::clone(&f.kernel.files.readiness.deadlines);
+        deadlines.run(|| Some(now));
+    };
+    at(&mut f, 10);
+    assert_eq!(f.ret(45, [server, DATA + 0x1000, 3000, 0x40, 0, 0]), 3000);
+    // The probe timer finds the window still shut.
+    for millis in [500, 1000, 2000, 4000] {
+        at(&mut f, millis);
+    }
+    assert_eq!(f.ret(45, [server, DATA + 0x1000, 0x4000, 0x40, 0, 0]), 7000);
+    // Then the buffer is empty, and the window opens whole.
+    at(&mut f, 4010);
+    assert_eq!(
+        f.ret(45, [server, DATA + 0x1000, 0x4000, 0x40, 0, 0]),
+        10000
+    );
+}
 #[test]
 fn loopback_buffers_follow_the_sizes_the_guest_sets() {
     let mut f = network_fixture(&[]);

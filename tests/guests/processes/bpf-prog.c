@@ -3365,6 +3365,8 @@ static int case_explained(void) {
    R1, a number, which is refused. */
 #define OVER(reg, imm) JEQ(reg, imm, 1), MOV(9, 0), LDX_W(0, 1, 0), EXIT()
 #define LOCAL_CALL(off) I(0x85, 0, 1, 0, off)
+#define ZERO_FP8 I(0x7a, 10, 0, -8, 0)
+#define AT(op, dst, src) I(0xdb, dst, src, -8, op)
 
 /* Master writes the conditional jumps it can decide from the numbers in
    registers as plain ones before the walk: the explanation lists them as
@@ -3429,6 +3431,26 @@ static int case_known_jumps(void) {
     EXPLAINED("R6 over a function", MOV(6, 1), LOCAL_CALL(5), MOV(1, 0), OVER(6, 1), MOV(6, 2), MOV(0, 0),
               EXIT());
     EXPLAINED("a function's result", LOCAL_CALL(5), MOV(1, 0), OVER(0, 7), MOV(0, 7), EXIT());
+    /* Atomics, on fp-8 = 0: each writes at most one register. */
+    EXPLAINED("an atomic add, its source", MOV(1, 0), ZERO_FP8, MOV(2, 1), AT(0x00, 10, 2), OVER(2, 1));
+    EXPLAINED("an atomic add, R0", MOV(1, 0), ZERO_FP8, MOV(0, 7), MOV(2, 1), AT(0x00, 10, 2), OVER(0, 7));
+    EXPLAINED("a 32-bit atomic add", MOV(1, 0), ZERO_FP8, MOV(2, 1), I(0xc3, 10, 2, -8, 0x00), OVER(2, 1));
+    EXPLAINED("an atomic or", MOV(1, 0), ZERO_FP8, MOV(2, 1), AT(0x40, 10, 2), OVER(2, 1));
+    EXPLAINED("a fetching add, its source", MOV(1, 0), ZERO_FP8, MOV(2, 1), AT(0x01, 10, 2), OVER(2, 1));
+    EXPLAINED("a fetching add, another register", MOV(1, 0), ZERO_FP8, MOV(3, 5), MOV(2, 1),
+              AT(0x01, 10, 2), OVER(3, 5));
+    EXPLAINED("a fetching add, R0", MOV(1, 0), ZERO_FP8, MOV(0, 7), MOV(2, 1), AT(0x01, 10, 2), OVER(0, 7));
+    EXPLAINED("an exchange", MOV(1, 0), ZERO_FP8, MOV(2, 1), AT(0xe1, 10, 2), OVER(2, 1));
+    EXPLAINED("a compare-and-exchange, R0", MOV(1, 0), ZERO_FP8, MOV(0, 1), MOV(2, 1), AT(0xf1, 10, 2),
+              OVER(0, 1));
+    EXPLAINED("a compare-and-exchange, its source", MOV(1, 0), ZERO_FP8, MOV(0, 1), MOV(2, 1),
+              AT(0xf1, 10, 2), OVER(2, 1));
+    EXPLAINED("a load-acquire, its destination", MOV(1, 0), ZERO_FP8, MOV(2, 1), AT(0x100, 2, 10), OVER(2, 1));
+    EXPLAINED("a load-acquire, another register", MOV(1, 0), ZERO_FP8, MOV(3, 5), AT(0x100, 2, 10),
+              OVER(3, 5));
+    EXPLAINED("a store-release, its source", MOV(1, 0), ZERO_FP8, MOV(2, 1), AT(0x110, 10, 2), OVER(2, 1));
+    EXPLAINED("a store-release, R0", MOV(1, 0), ZERO_FP8, MOV(0, 7), MOV(2, 1), AT(0x110, 10, 2),
+              OVER(0, 7));
     /* The kinds of jump, on R2 = 5. */
     EXPLAINED("greater", MOV(1, 0), MOV(2, 5), I(0x25, 2, 0, 1, 3), MOV(9, 0), LDX_W(0, 1, 0), EXIT());
     EXPLAINED("signed at least", MOV(1, 0), MOV(2, 5), I(0x75, 2, 0, 1, 7), MOV(9, 0), LDX_W(0, 1, 0),
@@ -3440,6 +3462,8 @@ static int case_known_jumps(void) {
 }
 #undef OVER
 #undef LOCAL_CALL
+#undef ZERO_FP8
+#undef AT
 #undef EXPLAINED_MAPS
 
 /* Every row here needs Linux master: the case is `latest`. */

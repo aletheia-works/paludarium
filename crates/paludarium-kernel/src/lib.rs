@@ -14,6 +14,7 @@
 
 mod admin;
 mod arguments;
+mod aux_clocks;
 mod coredump;
 mod cpuinfo;
 mod credentials;
@@ -133,6 +134,7 @@ mod sock_diag_tests;
 mod sockets;
 mod syscalls;
 mod sysctl;
+mod sysfs;
 mod syslog;
 mod targets;
 #[cfg(test)]
@@ -1388,6 +1390,8 @@ impl Kernel {
         // The pages of `/dev/shm`'s files, which the files' first table
         // made, are the machine's charges.
         processes.shmem_charges = files.shmem_charges.clone();
+        // And the auxiliary clocks that `/sys` turns on are the machine's.
+        processes.aux_clocks = Arc::clone(&files.aux_clocks);
         processes.wake_clock = Some(paludarium_host::WakeClock::new(Arc::clone(&host)));
         let processes = Arc::new(processes);
         // Every descriptor table grows as the machine's `fs.nr_open` lets it.

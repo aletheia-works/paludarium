@@ -5902,8 +5902,8 @@ kernel.
   a symbolic link to `self/mounts` (0777, of size 11), as on Linux
   (`tmpfs` for the root, `hostfs` for each `--mount`, without host paths,
   `proc` for `/proc`, `devtmpfs` for `/dev`, `devpts` for `/dev/pts` (with
-  devpts's `gid=5,mode=620,ptmxmode=000`), the tmpfs on `/dev/shm` and
-  `mqueue` for `/dev/mqueue` from start-up,
+  devpts's `gid=5,mode=620,ptmxmode=000`), the tmpfs on `/dev/shm`,
+  `mqueue` for `/dev/mqueue` and `sysfs` for `/sys` from start-up,
   and the tmpfs and bind mounts `mount` made, with their sources and, in
   `mountinfo`, the directory each shows as its root, whether the mount
   and its superblock are read-only, and its propagation). After `chroot` they show each mount point
@@ -5932,7 +5932,7 @@ kernel.
   its mounts' lines in `mountinfo` say, so `df` lists every file system.
   The kernel's own from start-up are numbered as a machine makes them, from
   the lowest minor free after the root's and the `--mount`s': devtmpfs on
-  `/dev` first, then a number kept for sysfs, procfs on `/proc`, devpts on
+  `/dev` first, then sysfs on `/sys`, procfs on `/proc`, devpts on
   `/dev/pts`, the tmpfs on `/dev/shm` and mqueue on `/dev/mqueue`. A
   bind mount shares its source's `st_dev`, as in Linux, so `df` leaves it
   out once it has listed that device. A pipe, a socket, a
@@ -7811,16 +7811,33 @@ kernel.
 
 - The auxiliary clocks, `CLOCK_AUX` (16) to `CLOCK_AUX_LAST` (23), of a
   kernel built with `CONFIG_POSIX_AUX_CLOCKS` as the CI runners' is, are
-  there and off, as each is on Linux until root turns it on: reading one
-  with `clock_gettime` gives `ENODEV`, and `clock_getres` gives 1 ns.
-  `clock_settime` reads the time and checks it as for `CLOCK_REALTIME`
-  (`EINVAL`), wants `CAP_SYS_TIME` (`EPERM`), and then gives `ENODEV`.
-  `clock_adjtime` reads the structure and checks it as Linux does: a
-  change wants `CAP_SYS_TIME` (`EPERM`), a tick, an offset to set or a
-  frequency out of range is `EINVAL`, and so are a leap second, a TAI
-  offset and PPS, which an auxiliary clock has none of; then it gives
-  `ENODEV` and writes nothing back. `clock_nanosleep` and `timer_create`
-  give `EOPNOTSUPP`, as Linux has neither on them.
+  the machine's, and each is off until root turns it on, as on Linux.
+  - **The switches:** `/sys/kernel/time/aux_clocks/<n>/aux_clock_enable`
+    is root's file of mode 0644 and size 4096 in the sysfs mounted on
+    `/sys` from start-up (`nosuid`, `nodev`, `noexec`, `relatime`, as
+    systemd mounts it). It reads `0` or `1` and a newline. A write wants
+    `CAP_SYS_TIME` (`EPERM`), then a boolean as `kstrtobool` reads it
+    (`1`, `y`, `on`, `0`, `n`, `off`… else `EINVAL`), and turns the clock on
+    or off, taking the whole write.
+  - **Off,** reading one with `clock_gettime` gives `ENODEV`, and
+    `clock_getres` gives 1 ns. `clock_settime` reads the time and checks
+    it as for `CLOCK_REALTIME` (`EINVAL`), wants `CAP_SYS_TIME` (`EPERM`),
+    and then gives `ENODEV`. `clock_adjtime` reads the structure and
+    checks it as Linux does: a change wants `CAP_SYS_TIME` (`EPERM`), a
+    tick, an offset to set or a frequency out of range is `EINVAL`, and
+    so are a leap second, a TAI offset and PPS, which an auxiliary clock
+    has none of; then it gives `ENODEV` and writes nothing back.
+  - **On,** a clock starts at 0 and runs at the rate of the host's
+    monotonic clock. `clock_settime` sets it, and `clock_adjtime` has its
+    own NTP state, apart from the system clock's: `ADJ_SETOFFSET` steps it
+    (`EINVAL` for a time below 0), and the frequency, tick, status, time
+    constant, errors and `adjtime`'s offset are kept and given back, with
+    the time the call found. Each of its seconds lasts the tick times 100
+    plus the frequency correction, from then on. Turning a clock on or
+    off, setting it and stepping it clear its NTP state but the
+    frequency, tick and time constant.
+  - `clock_nanosleep` and `timer_create` give `EOPNOTSUPP`, as Linux has
+    neither on them.
 
 - `sysinfo` reports a fixed 4 GiB of free memory and no swap, without
   revealing the host's; the uptime is the monotonic clock's, rounded up to

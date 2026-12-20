@@ -488,6 +488,8 @@ pub struct Processes {
     /// The machine's `kernel.perf_event_mlock_kb`, `kernel.perf_event_paranoid`
     /// and `kernel.unprivileged_bpf_disabled`.
     pub(crate) sysctls: Arc<crate::sysctl::Machine>,
+    /// The machine's auxiliary clocks.
+    pub(crate) aux_clocks: Arc<crate::aux_clocks::AuxClocks>,
     /// The `memfd_secret` pages each user has (Linux's `locked_vm` of its
     /// `user_struct`).
     pub(crate) secret_pages: Arc<crate::memfd::SecretPages>,
@@ -556,6 +558,7 @@ impl Processes {
             aio: Arc::default(),
             io_uring: crate::io_uring::Polls::default(),
             sysctls: Arc::default(),
+            aux_clocks: Arc::default(),
             traces: crate::ptrace::Traces::default(),
             bpf_maps: Arc::default(),
             bpf_progs: Arc::default(),

@@ -4789,7 +4789,8 @@ fn statfs_and_the_generated_mount_table() {
 23 21 0:2 / /dev rw,nosuid,noexec,relatime - devtmpfs devtmpfs rw\n\
 24 23 0:5 / /dev/pts rw,nosuid,noexec,relatime - devpts devpts rw,gid=5,mode=620,ptmxmode=000\n\
 25 23 0:6 / /dev/shm rw,nosuid,nodev - tmpfs tmpfs rw,inode64\n\
-26 23 0:7 / /dev/mqueue rw,nosuid,nodev,noexec,relatime - mqueue mqueue rw\n";
+26 23 0:7 / /dev/mqueue rw,nosuid,nodev,noexec,relatime - mqueue mqueue rw\n\
+27 21 0:3 / /sys rw,nosuid,nodev,noexec,relatime - sysfs sysfs rw\n";
     let fd = f.ret(2, &[mounts, 0, 0]);
     let whole = DATA + 0x1000;
     assert_eq!(f.ret(0, &[fd, whole, 0x400]), table.len() as u64);
@@ -17837,11 +17838,12 @@ mod old_forms {
         assert_eq!(word(&f, out) & 0xffff_ffff, free & 0xffff_ffff);
         assert_eq!(word(&f, out + 8), word(&f, fs + 48));
         assert_eq!([word(&f, out + 16), word(&f, out + 24)], [0, 0]);
-        // No mount is 0:0 or 0:3 (sysfs's, not mounted), nor 1:1; the
-        // minor's high bits are above the major's.
-        for dev in [0, 3, 0x101, 1 << 20 | 1] {
+        // No mount is 0:0 or 1:1; the minor's high bits are above the
+        // major's. 0:3 is sysfs's.
+        for dev in [0, 0x101, 1 << 20 | 1] {
             assert_eq!(f.ret(136, &[dev, out]), errno(Errno::EINVAL));
         }
+        assert_eq!(f.ret(136, &[3, out]), 0);
         // The register's upper half is not the device's.
         assert_eq!(f.ret(136, &[1 << 32 | 1, out]), 0);
         assert_eq!(f.ret(136, &[1, 0]), errno(Errno::EFAULT));
@@ -23766,19 +23768,19 @@ fn statmount_and_listmount_by_unique_ids() {
             .map(|i| f.mem.read_u64(GuestAddr(ids + 8 * i)).unwrap())
             .collect()
     };
-    // From the root: the root, `/proc`, `/dev`, `/dev/pts`, `/dev/shm`
-    // and `/dev/mqueue` from start-up, and both, in order.
+    // From the root: the root, `/proc`, `/dev`, `/dev/pts`, `/dev/shm`,
+    // `/dev/mqueue` and `/sys` from start-up, and both, in order.
     let all = req(&mut f, 0x100, [32, u64::MAX, 0, 0]);
-    assert_eq!(f.ret(458, &[all, ids, 10, 0]), 8);
-    let every = read_ids(&mut f, 8);
+    assert_eq!(f.ret(458, &[all, ids, 10, 0]), 9);
+    let every = read_ids(&mut f, 9);
     assert!(every.windows(2).all(|w| w[0] < w[1]));
-    let listed = [every[0], every[6], every[7]];
+    let listed = [every[0], every[7], every[8]];
     assert_eq!(listed[0], paludarium_vfs::UNIQUE_OFFSET + 2);
-    assert_eq!(f.ret(458, &[all, ids, 10, 1]), 8);
+    assert_eq!(f.ret(458, &[all, ids, 10, 1]), 9);
     assert_eq!(read_ids(&mut f, 1)[0], listed[2]);
     // After the last one given, and from a mount.
     let after = req(&mut f, 0x120, [32, u64::MAX, listed[0], 0]);
-    assert_eq!(f.ret(458, &[after, ids, 10, 0]), 7);
+    assert_eq!(f.ret(458, &[after, ids, 10, 0]), 8);
     let below = req(&mut f, 0x140, [32, listed[1], 0, 0]);
     assert_eq!(f.ret(458, &[below, ids, 10, 0]), 1);
     assert_eq!(read_ids(&mut f, 1)[0], listed[2]);
@@ -24112,11 +24114,11 @@ fn unshare_newns_copies_the_mounts() {
     let fd = f.ret(2, &[inside, 0o102, 0o600]);
     assert_eq!(f.ret(3, &[fd]), 0);
     let first = String::from_utf8(whole(&mut f, b"/proc/self/mountinfo")).unwrap();
-    assert!(first.starts_with("21 1 0:1 / / ") && first.contains("\n27 21 0:8 / /tmp/m "));
+    assert!(first.starts_with("21 1 0:1 / / ") && first.contains("\n28 21 0:8 / /tmp/m "));
     assert_eq!(f.ret(272, &[0x2_0000]), 0);
     let copy = String::from_utf8(whole(&mut f, b"/proc/self/mountinfo")).unwrap();
     assert!(
-        copy.starts_with("28 1 0:1 / / ") && copy.contains("\n34 28 0:8 / /tmp/m "),
+        copy.starts_with("29 1 0:1 / / ") && copy.contains("\n36 29 0:8 / /tmp/m "),
         "{copy}"
     );
     let stat = DATA + 0x400;
@@ -24128,7 +24130,7 @@ fn unshare_newns_copies_the_mounts() {
     assert!(!Arc::ptr_eq(&first_table, &f.kernel.files.mount_table()));
     let lower =
         paludarium_vfs::NamespacedFs::new(Arc::new(paludarium_vfs::MemFs::new()), first_table);
-    assert_eq!(paludarium_vfs::FileSystem::mounts(&lower).len(), 7);
+    assert_eq!(paludarium_vfs::FileSystem::mounts(&lower).len(), 8);
 }
 
 /// chroot keeps absolute paths, links and `..` inside the new root, and

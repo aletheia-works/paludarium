@@ -1357,6 +1357,10 @@ paludarium は、まだ若いプロジェクトです。次のことは、今は
   リングが保てる要求はちょうどイベント数より 1 少なく、Linux では CPU ごとの数のために
   それより早く止まることがあります。`IOCB_FLAG_IOPRIO` の I/O 優先度は確かめるだけで何も
   変えません。
+- **sysfs**：`/sys` には補助の時計のスイッチと、そこまでのディレクトリーしかありません。ほかの
+  名前は `ENOENT` です。Linux には sysfs のすべてがあります。ほかのファイルと
+  `mount -t sysfs` は実装中です。呼び出しが書き手を伝えない書き込み（スイッチへの
+  `copy_file_range`）は、`CAP_SYS_TIME` がないものとして扱います。
 - **一部のシステムコール**：実装していないシステムコールは `ENOSYS` を返すので、
   プログラムによってはその機能なしで続けられます。
   - `pwritev2` の `RWF_NOAPPEND` は、Windows のホストでは `O_APPEND` のファイルの追記を
@@ -1436,7 +1440,7 @@ paludarium は、まだ若いプロジェクトです。次のことは、今は
     ほかのスレッドの時間を示す細かさで、Linux では 1 ns、macOS では 1 µs、Windows では
     スケジューラのティック（約 15.6 ms）です。
   - 時刻は設定できません。`settimeofday`、`clock_settime`、何かを変える `adjtimex` と
-    `clock_adjtime` は（無効の補助の時計を除き）、`CAP_SYS_TIME` を持つ呼び出し元にも `EPERM`
+    `clock_adjtime` は（補助の時計を除き）、`CAP_SYS_TIME` を持つ呼び出し元にも `EPERM`
     を返します。Linux は時計、
     タイムゾーン、NTP の状態を設定します。そのため NTP の状態は読むだけです。ネイティブの
     Linux ではホストのもので、それ以外では Linux が起動したときのままです。ホストの状態は
@@ -1444,9 +1448,11 @@ paludarium は、まだ若いプロジェクトです。次のことは、今は
     ティックを数マイクロ秒動かします）、二つの読み取りは異なります。そのためネイティブでの
     実行との比較は、ホストが状態を変えない間だけ一致します。ホストのサンドボックスがその読み取りも
     拒む場合（`CAP_SYS_TIME` のない Docker の既定の seccomp プロファイル）、ネイティブの
-    `adjtimex` は `EPERM` を返しますが、ここでは Linux が起動したときの状態を読みます。補助の
-    時計（`CLOCK_AUX`）は、`/sys/kernel/time/aux_clocks` がないので有効にできず、Linux の
-    起動時と同じく無効のままです（[機能](./features.md)を参照）。
+    `adjtimex` は `EPERM` を返しますが、ここでは Linux が起動したときの状態を読みます。
+  - 補助の時計（`CLOCK_AUX`、[機能](./features.md)を参照）は、新しい速さをすぐに使います。
+    Linux はティックごとにその速さへ近づけます。実装中のこと：`STA_PLL` のもとでの
+    `ADJ_OFFSET`（NTP の PLL と FLL）と `adjtime` のオフセットによる少しずつの調整（保たれて
+    返りますが、時計は動かしません）と、`maxerror` の毎秒の増加。
   - ホストの realtime の時計の設定にそのときに気づくのは、Linux のホストだけです。ほかの
     ホストでは、タイマーを見るときに realtime の時計と単調時計を比べて気づくので、1 ms
     （`Date.now()` と `performance.now()` がミリ秒で数える WebAssembly では 2 ms）未満の設定や、

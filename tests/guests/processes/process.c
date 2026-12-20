@@ -19285,11 +19285,171 @@ static void aux_set_rows(long id, const char *who) {
     long adj_fault = ts_call(SYS_clock_adjtime, id, 8);
     printf(" fault=%ld\n", adj_fault);
 }
+/* An auxiliary clock's switch in sysfs, read from its start. */
+static void aux_switch_show(const char *what, const char *path) {
+    char got[8] = {0};
+    long n = -ENOENT;
+    int sw = open(path, O_RDONLY);
+    if (sw < 0) {
+        n = -errno;
+    } else {
+        n = read(sw, got, 7);
+        close(sw);
+    }
+    printf("aux switch %s read=%ld holds=%c newline=%d\n", what, n, n > 0 ? got[0] : '-',
+           n == 2 && got[1] == '\n');
+}
+/* A write of `text` to the switch: the bytes taken, or -errno. */
+static long aux_switch_write(const char *path, const char *text) {
+    int sw = open(path, O_WRONLY);
+    long taken = sw < 0 ? -errno : write(sw, text, strlen(text));
+    if (sw >= 0) {
+        if (taken < 0) taken = -errno;
+        close(sw);
+    }
+    return taken;
+}
+/* The NTP state clock_adjtime gives of clock `id` with `t` (its time left
+ * out, which moves). */
+static void aux_timex_show(const char *what, long id, struct timex *t) {
+    long r = syscall(SYS_clock_adjtime, id, t);
+    if (r < 0) r = -errno;
+    printf("aux %s result=%ld offset=%ld freq=%ld maxerror=%ld esterror=%ld status=%#x "
+           "constant=%ld precision=%ld tolerance=%ld tick=%ld tai=%d\n",
+           what, r, t->offset, t->freq, t->maxerror, t->esterror, t->status, t->constant,
+           t->precision, t->tolerance, t->tick, t->tai);
+}
+/* Clock `id`'s time, as whole seconds and nanoseconds, or -errno. */
+static long aux_now(long id, struct timespec *ts) {
+    return syscall(SYS_clock_gettime, id, ts) ? -errno : 0;
+}
+/* Turning auxiliary clock 5 (CLOCK_AUX + 5) on through its switch, as root:
+ * it then counts from 0 at the raw clock's rate, and can be set, stepped and
+ * adjusted; off again, it cannot be read. The switch is root's file of mode
+ * 0644 and size 4096, which nobody opens to read only, and whose write
+ * wants CAP_SYS_TIME, then a boolean. The clock is off again at the end. */
+static void aux_enable_rows_within(const char *path) {
+    const long id = 21;
+    struct stat st;
+    long r = stat(path, &st) ? -errno : 0;
+    printf("aux switch stat=%ld mode=%o size=%ld uid=%u\n", r, st.st_mode, (long)st.st_size,
+           st.st_uid);
+    r = stat("/sys/kernel/time/aux_clocks", &st) ? -errno : 0;
+    printf("aux clocks directory stat=%ld mode=%o links=%ld\n", r, st.st_mode,
+           (long)st.st_nlink);
+    aux_switch_show("first", path);
+    /* Without CAP_SYS_TIME, and as nobody, in children. */
+    fflush(stdout);
+    pid_t child = fork();
+    if (!child) {
+        caps_only(CAPS_ALL & ~(1ULL << 25));
+        printf("aux switch without-cap write=%ld\n", aux_switch_write(path, "1"));
+        if (setgroups(0, NULL) || setresgid(65534, 65534, 65534) ||
+            setresuid(65534, 65534, 65534))
+            _exit(90);
+        printf("aux switch nobody write=%ld\n", aux_switch_write(path, "1"));
+        aux_switch_show("nobody", path);
+        fflush(stdout);
+        _exit(0);
+    }
+    int status;
+    waitpid(child, &status, 0);
+    printf("aux switch children status=%d\n", status);
+    long empty = aux_switch_write(path, "");
+    long bad = aux_switch_write(path, "x");
+    printf("aux switch empty=%ld bad=%ld\n", empty, bad);
+    struct timespec ts;
+    printf("aux before gettime=%ld\n", aux_now(id, &ts));
+    printf("aux switch on=%ld\n", aux_switch_write(path, "1\n"));
+    aux_switch_show("on", path);
+    r = aux_now(id, &ts);
+    printf("aux on gettime=%ld near-zero=%d\n", r, r == 0 && ts.tv_sec == 0);
+    printf("aux switch again=%ld\n", aux_switch_write(path, "Y"));
+    struct timex t;
+    memset(&t, 0, sizeof t);
+    aux_timex_show("first", id, &t);
+    memset(&t, 0, sizeof t);
+    t.modes = ADJ_FREQUENCY;
+    t.freq = 100L << 16;
+    aux_timex_show("frequency", id, &t);
+    memset(&t, 0, sizeof t);
+    t.modes = ADJ_FREQUENCY;
+    t.freq = -900L << 16;
+    aux_timex_show("frequency-past", id, &t);
+    memset(&t, 0, sizeof t);
+    t.modes = ADJ_TICK | ADJ_TIMECONST | ADJ_ESTERROR;
+    t.tick = 10100;
+    t.constant = 3;
+    t.esterror = 20;
+    aux_timex_show("tick", id, &t);
+    /* adjtime's offset is kept; a second may drain at most 500 us of it. */
+    memset(&t, 0, sizeof t);
+    t.modes = ADJ_OFFSET_SINGLESHOT;
+    t.offset = 1234;
+    r = syscall(SYS_clock_adjtime, id, &t);
+    printf("aux adjtime set=%ld old=%ld\n", r < 0 ? -errno : r, t.offset);
+    memset(&t, 0, sizeof t);
+    t.modes = ADJ_OFFSET_SS_READ;
+    r = syscall(SYS_clock_adjtime, id, &t);
+    printf("aux adjtime read=%ld kept=%d\n", r < 0 ? -errno : r,
+           t.offset > 1234 - 500 && t.offset <= 1234);
+    /* Synchronised, as it says until a second passes. */
+    memset(&t, 0, sizeof t);
+    t.modes = ADJ_STATUS;
+    t.status = 0;
+    r = syscall(SYS_clock_adjtime, id, &t);
+    printf("aux status set=%ld status=%#x\n", r < 0 ? -errno : r, t.status);
+    /* Set: the NTP state is cleared but the rate. */
+    struct timespec to = {1000, 500000000};
+    printf("aux settime=%ld\n", syscall(SYS_clock_settime, id, &to) ? -errno : 0);
+    r = aux_now(id, &ts);
+    printf("aux set gettime=%ld at=%d\n", r, r == 0 && ts.tv_sec == 1000);
+    memset(&t, 0, sizeof t);
+    aux_timex_show("set", id, &t);
+    /* Stepped back 2 s, then past 0 (EINVAL). */
+    memset(&t, 0, sizeof t);
+    t.modes = ADJ_SETOFFSET;
+    t.time.tv_sec = -2;
+    r = syscall(SYS_clock_adjtime, id, &t);
+    printf("aux setoffset=%ld seconds=%ld\n", r < 0 ? -errno : r, (long)t.time.tv_sec);
+    r = aux_now(id, &ts);
+    printf("aux stepped gettime=%ld at=%d\n", r, r == 0 && ts.tv_sec == 998);
+    memset(&t, 0, sizeof t);
+    t.modes = ADJ_SETOFFSET | ADJ_NANO;
+    t.time.tv_sec = -5000;
+    r = syscall(SYS_clock_adjtime, id, &t);
+    printf("aux setoffset-below-zero=%ld\n", r < 0 ? -errno : r);
+    printf("aux switch off=%ld\n", aux_switch_write(path, "off"));
+    aux_switch_show("off", path);
+    printf("aux off gettime=%ld\n", aux_now(id, &ts));
+    memset(&t, 0, sizeof t);
+    r = syscall(SYS_clock_adjtime, id, &t);
+    printf("aux off adjtime=%ld\n", r < 0 ? -errno : r);
+}
+/* The rows above, in a child, so that the clock, the real one on a native
+ * run, is off again however they end: a crash or an exit in them, or a run
+ * cut short before this one, does not leave it on. */
+static void aux_enable_rows(void) {
+    const char *path = "/sys/kernel/time/aux_clocks/5/aux_clock_enable";
+    long before = aux_switch_write(path, "0");
+    fflush(stdout);
+    pid_t rows = fork();
+    if (rows == 0) {
+        aux_enable_rows_within(path);
+        fflush(stdout);
+        _exit(0);
+    }
+    int status = -1;
+    if (rows > 0)
+        waitpid(rows, &status, 0);
+    long after = aux_switch_write(path, "0");
+    printf("aux rows status=%d off before=%ld after=%ld\n", status, before, after);
+}
 /* The auxiliary clocks, CLOCK_AUX (16) to CLOCK_AUX_LAST (23), of a kernel
  * built with CONFIG_POSIX_AUX_CLOCKS: each is off until root turns it on in
  * /sys/kernel/time/aux_clocks, so it cannot be read (ENODEV) but has a
- * resolution. 15 and 24 are no clock (EINVAL). Nothing here turns one on, so
- * setting one as root changes nothing. */
+ * resolution. 15 and 24 are no clock (EINVAL). Setting one as root while it
+ * is off changes nothing; then one is turned on and off (aux_enable_rows). */
 static int clock_aux_case(void) {
     for (long id = 15; id <= 24; id++) {
         struct timespec ts = {7, 7};
@@ -19331,6 +19491,7 @@ static int clock_aux_case(void) {
         printf("clock %ld nanosleep=%ld fault=%ld timer_create=%ld\n", id, sleep, sleep_fault,
                create);
     }
+    aux_enable_rows();
     return 0;
 }
 static int time_set_case(void) {

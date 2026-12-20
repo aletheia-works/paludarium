@@ -157,6 +157,9 @@ pub struct Files {
     /// The machine's shmem charges, which the pages of `/dev/shm`'s files
     /// go to ([`crate::processes::Processes::shmem_charges`]).
     pub(crate) shmem_charges: paludarium_mmu::ShmemCharges,
+    /// The machine's auxiliary clocks, which `/sys` turns on and off
+    /// ([`crate::processes::Processes::aux_clocks`]).
+    pub(crate) aux_clocks: Arc<crate::aux_clocks::AuxClocks>,
     /// The machine's filesystem through the mount namespace's table, from
     /// the machine's root ([`Self::fs`] keeps to the process's), shared with
     /// the working directory (`CLONE_FS`), as Linux's `fs_struct` holds the
@@ -272,15 +275,17 @@ fn device_names(host: Option<&Arc<dyn paludarium_host::Host>>) -> paludarium_vfs
 }
 /// The first mount namespace's table on `lower`: its mounts, then the
 /// kernel's own `/dev` (a devtmpfs, which the lower filesystem need not
-/// have) and the tmpfs on `/dev/shm`, as Linux has them from start-up,
-/// whose files take their times from `host`'s realtime clock and charge
-/// their pages to `shmem_charges`.
+/// have), the tmpfs on `/dev/shm` and the sysfs on `/sys`
+/// ([`crate::sysfs`], which turns `aux_clocks` on and off), as Linux has
+/// them from start-up, whose files take their times from `host`'s realtime
+/// clock and charge their pages to `shmem_charges`.
 fn first_table(
     lower: &Arc<dyn FileSystem>,
     host: Option<&Arc<dyn paludarium_host::Host>>,
     dev_names: &paludarium_vfs::GeneratedBacking,
     proc_super: &Arc<crate::proc_mounts::Super>,
     shmem_charges: &paludarium_mmu::ShmemCharges,
+    aux_clocks: &Arc<crate::aux_clocks::AuxClocks>,
 ) -> Arc<paludarium_vfs::MountTable> {
     let table = paludarium_vfs::MountTable::new(&**lower);
     let clock: Arc<dyn Fn() -> Result<u64, Errno> + Send + Sync> = match host {
@@ -352,12 +357,39 @@ fn first_table(
             ..FileStat::default()
         },
     );
+    let started = i128::from(clock().unwrap_or(0));
+    let sys = paludarium_vfs::GeneratedSource {
+        kind: "sysfs",
+        options: "",
+        device: lower.device(b"/sys"),
+        base: b"/sys".to_vec(),
+        path: b"/".to_vec(),
+        stat: crate::sysfs::root_stat(started),
+        // As systemd mounts it.
+        flags: {
+            use paludarium_vfs::mount_flags as mnt;
+            mnt::NOSUID | mnt::NODEV | mnt::NOEXEC | mnt::RELATIME
+        },
+        shallow: true,
+        mount_namespace: None,
+        instance: 0,
+        kept: None,
+        backing: Some(crate::sysfs::backing(Arc::clone(aux_clocks), started, {
+            let host = host.cloned();
+            Arc::new(move || {
+                host.as_ref()
+                    .and_then(|host| host.clock(paludarium_host::ClockId::Monotonic).ok())
+                    .unwrap_or(0)
+            })
+        })),
+    };
     // A new table has no mount yet that would refuse these.
     let _ = paludarium_vfs::NamespacedFs::new(Arc::clone(lower), Arc::clone(&table)).mount_devices(
         proc,
         devices,
         [pts, queues],
         crate::mounts::device_shm(clock, shmem_charges),
+        sys,
     );
     table
 }
@@ -458,7 +490,15 @@ impl Default for Files {
         let dev_names = device_names(None);
         let proc_super = Arc::default();
         let shmem_charges = paludarium_mmu::ShmemCharges::default();
-        let first_mounts = first_table(&lower, None, &dev_names, &proc_super, &shmem_charges);
+        let aux_clocks = Arc::default();
+        let first_mounts = first_table(
+            &lower,
+            None,
+            &dev_names,
+            &proc_super,
+            &shmem_charges,
+            &aux_clocks,
+        );
         let readiness = Arc::default();
         released_to_notifiers(&first_mounts, &caches, &readiness);
         let files = Self {
@@ -472,6 +512,7 @@ impl Default for Files {
             proc_super,
             dev_super: Arc::new(Mutex::new(crate::mounts::devtmpfs_settings())),
             shmem_charges,
+            aux_clocks,
             space: Arc::new(Mutex::new(Space::new(
                 lower,
                 Arc::clone(&first_mounts),
@@ -979,6 +1020,7 @@ impl Files {
                 &self.dev_names,
                 &self.proc_super,
                 &self.shmem_charges,
+                &self.aux_clocks,
             ),
         );
         released_to_notifiers(&self.first_mounts, &self.caches, &self.readiness);
@@ -4866,7 +4908,15 @@ pub(crate) fn write_at(
             let position = file.seek(0, 1)?;
             file.seek(offset as i64, 0)?;
             let result = writer
-                .and_then(|writer| crate::sysctl::write_as(file, b, writer))
+                .and_then(|writer| {
+                    crate::sysctl::write_as(file, b, writer).or_else(|| {
+                        crate::sysfs::write(
+                            &**file,
+                            b,
+                            writer.capable(crate::credentials::CAP_SYS_TIME),
+                        )
+                    })
+                })
                 .unwrap_or_else(|| file.write(b));
             file.seek(position as i64, 0)?;
             result
@@ -9798,6 +9848,16 @@ fn write_io_with(
     // A sysctl checks its writer again.
     if let Some(result) = crate::sysctl::write(c, file, bytes) {
         return result;
+    }
+    // So does a switch of an auxiliary clock.
+    if let Some(result) = crate::sysfs::write(
+        &**file,
+        bytes,
+        c.process
+            .credentials
+            .capable(crate::credentials::CAP_SYS_TIME),
+    ) {
+        return result.map(|n| n as u64);
     }
     // A socket's writes carry the credentials of their process.
     if let Some(socket) = file

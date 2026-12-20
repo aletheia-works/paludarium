@@ -1735,6 +1735,11 @@ still follow 7.0 and are moving to master
   exactly one request fewer than its events, where Linux's per-CPU counts
   can stop one sooner; and the I/O priority of `IOCB_FLAG_IOPRIO` is checked
   but changes nothing.
+- **sysfs**: `/sys` has only the switches of the auxiliary clocks and the
+  directories on the way to them; any other name is `ENOENT`, where Linux
+  has the whole of sysfs. The other files, and `mount -t sysfs`, are being
+  implemented. A write whose writer the call does not tell
+  (`copy_file_range` into a switch) is taken as without `CAP_SYS_TIME`.
 - **Some system calls**: unimplemented system calls return `ENOSYS`, so some
   programs can carry on without the feature.
   - `pwritev2`'s `RWF_NOAPPEND` cannot turn an `O_APPEND` file's append off
@@ -1827,7 +1832,7 @@ still follow 7.0 and are moving to master
     scheduler's tick, about 15.6 ms.
   - The time cannot be set: `settimeofday`, `clock_settime` and an
     `adjtimex` or `clock_adjtime` that changes something (on any clock but
-    an auxiliary one, which is off) give `EPERM` even to a caller with
+    an auxiliary one) give `EPERM` even to a caller with
     `CAP_SYS_TIME`, where Linux sets the clock, its time zone or its NTP
     state, so the NTP state is only ever read: the host's on native Linux,
     and elsewhere the one Linux starts with. The host's state
@@ -1837,9 +1842,13 @@ still follow 7.0 and are moving to master
     while the host leaves it as it is. Where the host's sandbox refuses
     even that read (Docker's default seccomp profile without
     `CAP_SYS_TIME`), a native `adjtimex` gives `EPERM`, while here it reads
-    the state Linux starts with. The auxiliary clocks (`CLOCK_AUX`) cannot
-    be turned on, as there is no `/sys/kernel/time/aux_clocks`, so they
-    stay off, as they start on Linux (see [Features](./features.md)).
+    the state Linux starts with.
+  - The auxiliary clocks (`CLOCK_AUX`, see [Features](./features.md)) take
+    a new rate at once, where Linux steers its clock to it tick by tick.
+    Being implemented: the slewing of an `ADJ_OFFSET` under `STA_PLL` (the
+    NTP PLL and FLL) and of `adjtime`'s offset, which are kept and given
+    back but do not move the clock, and the growth of `maxerror` each
+    second.
   - A set of the host's realtime clock is seen as it happens only on a
     Linux host. Elsewhere it is seen by comparing the realtime clock with
     the monotonic one as timers are looked at, so a set by less than 1 ms

@@ -531,10 +531,10 @@ impl NamespacedFs {
     }
     /// The mounts Linux has from start-up of the kernel's own files:
     /// `proc` on `/proc`, `devices` on `/dev`, `pts` on `/dev/pts` and
-    /// `queues` on `/dev/mqueue` (stand-ins, [`GeneratedSource::shallow`],
-    /// so the lower filesystem need have none of them, and what it has
-    /// there is not reached), and the tmpfs `shm` on `/dev/shm`, as systemd
-    /// mounts them. Before any other mount.
+    /// `queues` on `/dev/mqueue` and `sys` on `/sys` (stand-ins,
+    /// [`GeneratedSource::shallow`], so the lower filesystem need have none
+    /// of them, and what it has there is not reached), and the tmpfs `shm`
+    /// on `/dev/shm`, as systemd mounts them. Before any other mount.
     ///
     /// Each is a superblock with a device of its own, the lowest minors
     /// free after the boot mounts', in the order a machine makes them: the
@@ -547,6 +547,7 @@ impl NamespacedFs {
         mut devices: GeneratedSource,
         [mut pts, mut queues]: [GeneratedSource; 2],
         shm: NewTmpfs,
+        mut sys: GeneratedSource,
     ) -> Result<(), Errno> {
         let entries = self.table.snapshot();
         if entries.iter().any(Entry::runtime) {
@@ -555,8 +556,7 @@ impl NamespacedFs {
         let minors = &self.table.numbers.minors;
         let device = |minor: u64| minor & 0xff | (minor & !0xff) << 12;
         devices.device = device(Numbers::take(minors, 1));
-        // sysfs's, which no mount shows yet.
-        Numbers::take(minors, 1);
+        sys.device = device(Numbers::take(minors, 1));
         proc.device = device(Numbers::take(minors, 1));
         pts.device = device(Numbers::take(minors, 1));
         let on_boot = |source: &GeneratedSource| {
@@ -573,8 +573,10 @@ impl NamespacedFs {
         queues.device = device(Numbers::take(minors, 1));
         let point = queues.machine_path(b"/");
         let queues = self.generated_entry(queues, devices.id(), point, 0, 0);
+        let (parent, point) = on_boot(&sys);
+        let sys = self.generated_entry(sys, parent, point, 0, 0);
         self.table.update(|entries| {
-            entries.extend([proc, devices, pts, shm, queues]);
+            entries.extend([proc, devices, pts, shm, queues, sys]);
             Ok(())
         })
     }

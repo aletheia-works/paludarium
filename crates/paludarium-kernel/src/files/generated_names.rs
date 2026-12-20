@@ -105,14 +105,15 @@ fn parent(path: &[u8]) -> Option<Vec<u8>> {
 }
 
 /// The root's directory, when the name `raw` resolves to at `p` is
-/// `/proc` or `/dev` itself, which the machine's root holds with a mount on
-/// it.
+/// `/proc`, `/dev` or `/sys` itself, which the machine's root holds with a
+/// mount on it.
 fn top<'a>(raw: &[u8], p: &[u8]) -> Option<&'a [u8]> {
     let end = p.iter().rposition(|&b| b != b'/').map_or(0, |i| i + 1);
     let written = raw.iter().rposition(|&b| b != b'/').map_or(0, |i| i + 1);
     let last = raw[..written].rsplit(|&b| b == b'/').next().unwrap_or(&[]);
     let named = paludarium_vfs::normalize_path(&p[..end]).ok()?;
-    (super::Generated::of(&named).root() && last != b"." && last != b"..").then_some(b"/")
+    let mounted = super::Generated::of(&named).root() || named == b"/sys";
+    (mounted && last != b"." && last != b"..").then_some(b"/")
 }
 
 /// The file system of the generated directory `dir`, a normalized path.
@@ -539,14 +540,14 @@ fn renamed_top(
         });
     }
     let stat_of = |p: &[u8], raw: &[u8]| -> Option<FileStat> {
-        if top(raw, p).is_some() {
+        // `/sys` is a mount of the table, not a generated directory.
+        let generated = top(raw, p).and_then(|_| {
             generated_stat(c, p, false)
                 .ok()
                 .flatten()
                 .map(|(stat, ..)| stat)
-        } else {
-            fs.metadata(p, false).ok()
-        }
+        });
+        generated.or_else(|| fs.metadata(p, false).ok())
     };
     let old_file = stat_of(&old, old_raw).ok_or(Errno::ENOENT)?;
     let new_file = stat_of(&new, new_raw);

@@ -212,7 +212,8 @@ paludarium は、まだ若いプロジェクトです。次のことは、今は
   1 から 3 で TLB をフラッシュしないので、CPU の TLB がまだ持つページは、アクセスしても
   未参照のままのことがあります。ここでは、次のアクセスで必ず参照になります。
 - **KSM による統合なし**：KSM はページを統合しないので、`/proc/<pid>/ksm_stat` と
-  `ksm_merging_pages` の数は、`ksmd` が動かないとき（`/sys/kernel/mm/ksm/run` が既定の 0）の
+  `ksm_merging_pages` の数は、`ksmd` が動かないとき（`/sys/kernel/mm/ksm/run` が既定の 0。
+  このファイルはここの `/sys` にはありません。下の sysfs を参照）の
   Linux と同じく 0 のままです。`MADV_MERGEABLE` と `MADV_UNMERGEABLE` は、`ksm_mergeable` と
   `smaps` の `VmFlags` が示すフラグを付け外しするだけで、`PR_SET_MEMORY_MERGE` も
   すべてのマッピングについて同じです。
@@ -1631,9 +1632,11 @@ paludarium は、まだ若いプロジェクトです。次のことは、今は
   ファイル自身のマウントを使います（`setns` の前に開いたものも、いまの名前空間で探し
   ます）。生成されるファイルのバインドマウントが見せるファイルは、`statx` と
   `/proc/self/fdinfo` で、バインドマウントのものではなく `/dev` や `/proc` のマウント ID
-  を持ちます。Linux が `/proc` と `/dev` の下に持つマウントのうち、表にあるのは `/proc`
+  を持ちます。`/sys` のバインドマウントが見せるファイルも同じく `/sys` のマウント ID を持ちます。
+  Linux が `/proc` と `/dev` の下に持つマウントのうち、表にあるのは `/proc`
   と `/dev` 自身、`/dev/pts` の devpts、`/dev/shm` の tmpfs、`/dev/mqueue` の mqueue で、
-  `/proc/sys/fs/binfmt_misc` はありません。`/proc` や `/dev`（またはその中の
+  `/proc/sys/fs/binfmt_misc` はありません。init が `/sys` の下にするマウント
+  （`/sys/fs/cgroup` の cgroup2 など）もありません。`/proc` や `/dev`（またはその中の
   ディレクトリ）のバインドマウントは、そこのディレクトリに生成されるものと `/dev/pts`、
   `/dev/shm`、`/dev/mqueue` の中身を見せます。Linux では空のマウントポイントです。`MS_REC` でもマウントは付いて
   きません。`open_tree` の写しも、`AT_RECURSIVE` があっても同じです。権限の低い所有者の名前空間では、`MS_REC` のない `/dev` のバインドマウントは

@@ -26002,6 +26002,43 @@ fn prctl_task_perf_events_take_any_arguments() {
     assert_eq!(f.ret(157, &[32, 1, 2, 3, 4]), 0); // PR_TASK_PERF_EVENTS_ENABLE
 }
 
+/// A bind mount of `/sys` shows sysfs's files. As for `/proc` and `/dev`
+/// (limitations), a file found through it has `/sys`'s mount ID in
+/// `statx`, not the bind mount's.
+#[test]
+fn a_bind_mount_of_sys_shows_its_files() {
+    let mut f = fixture();
+    let (s, sys) = (put(&mut f, 0, b"/tmp/s"), put(&mut f, 0x10, b"/sys"));
+    let switch = put(
+        &mut f,
+        0x40,
+        b"/tmp/s/kernel/time/aux_clocks/0/aux_clock_enable",
+    );
+    assert_eq!(f.ret(83, &[s, 0o755]), 0);
+    assert_eq!(f.ret(165, &[sys, s, 0, 4096, 0]), 0);
+    let fd = f.ret(2, &[switch, 0, 0]);
+    assert!(fd < 1024);
+    assert_eq!(f.ret(0, &[fd, DATA + 0x100, 8]), 2);
+    assert_eq!(f.ret(3, &[fd]), 0);
+    let mount_id = |f: &mut Fixture, path: u64| -> u64 {
+        let buf = DATA + 0x400;
+        assert_eq!(f.ret(332, &[(-100i64) as u64, path, 0, 0x1000, buf]), 0);
+        let mut id = [0; 8];
+        f.mem.read(GuestAddr(buf + 0x90), &mut id).unwrap();
+        u64::from_le_bytes(id)
+    };
+    let (original, file) = (mount_id(&mut f, sys), mount_id(&mut f, switch));
+    assert_eq!(file, original);
+    // And so in /proc/self/fdinfo.
+    let fd = f.ret(2, &[switch, 0, 0]);
+    let info = put(&mut f, 0x80, format!("/proc/self/fdinfo/{fd}").as_bytes());
+    let shown = f.ret(2, &[info, 0, 0]);
+    let n = f.ret(0, &[shown, DATA + 0x800, 0x200]);
+    let mut text = vec![0; n as usize];
+    f.mem.read(GuestAddr(DATA + 0x800), &mut text).unwrap();
+    assert!(String::from_utf8_lossy(&text).contains(&format!("mnt_id:\t{original}\n")));
+}
+
 /// A bind mount of `/proc` or `/dev`, which the kernel generates, shows
 /// what it generates below them; a working directory there is the mount's
 /// place, which `getcwd` names and paths from it go through.
@@ -27644,6 +27681,13 @@ fn the_name_calls_give_linux_s_errors_in_the_generated_directories() {
     assert_eq!(f.ret(84, &[proc_dir]), errno(Errno(16)));
     assert_eq!(f.ret(133, &[proc_dir, 0o10644, 0]), errno(Errno::EEXIST));
     assert_eq!(f.ret(86, &[file, proc_dir]), errno(Errno::EEXIST));
+    // So is /sys, sysfs's mount point, which no call removes or renames.
+    let sys_dir = put(&mut f, 0x300, b"/sys");
+    let elsewhere = put(&mut f, 0x340, b"/y8");
+    assert_eq!(f.ret(84, &[sys_dir]), errno(Errno(16)));
+    assert_eq!(f.ret(82, &[sys_dir, elsewhere]), errno(Errno(16)));
+    assert_eq!(f.ret(87, &[sys_dir]), errno(Errno::EISDIR));
+    assert_eq!(f.ret(83, &[sys_dir, 0o755]), errno(Errno::EEXIST));
     // The mounts in /dev are mount points there: EBUSY to remove or
     // rename, EISDIR to unlink, EEXIST to make.
     let y8 = put(&mut f, 0x340, b"/dev/y8");

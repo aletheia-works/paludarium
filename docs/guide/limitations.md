@@ -246,7 +246,8 @@ still follow 7.0 and are moving to master
   unreferenced; here the next access always marks it.
 - **No KSM merging**: KSM never merges pages, so the counts of
   `/proc/<pid>/ksm_stat` and `ksm_merging_pages` stay 0, as Linux's do
-  while `ksmd` does not run (`/sys/kernel/mm/ksm/run` 0, its default).
+  while `ksmd` does not run (`/sys/kernel/mm/ksm/run` 0, its default; that
+  file is not in `/sys` here, see sysfs below).
   `MADV_MERGEABLE` and `MADV_UNMERGEABLE` only set and clear the flag that
   `ksm_mergeable` and `smaps`'s `VmFlags` show, and so does
   `PR_SET_MEMORY_MERGE` for every mapping.
@@ -2067,11 +2068,13 @@ still follow 7.0 and are moving to master
   finds a mount by where its file now is, in the caller's namespace, where
   Linux takes the file's own mount (one opened before a `setns` is looked
   for in the namespace the caller is in now). A file a bind mount of a
-  generated file shows has, in `statx` and `/proc/self/fdinfo`, the mount ID
-  of `/dev` or `/proc`, not the bind mount's. Of the mounts Linux has under
+  generated file or of `/sys` shows has, in `statx` and
+  `/proc/self/fdinfo`, the mount ID of `/dev`, `/proc` or `/sys`, not the
+  bind mount's. Of the mounts Linux has under
   `/proc` and `/dev`, the table has `/proc` and `/dev` themselves, devpts
   on `/dev/pts`, the tmpfs on `/dev/shm` and mqueue on `/dev/mqueue`, not
-  `/proc/sys/fs/binfmt_misc`. A bind mount of `/proc` or `/dev` (or a
+  `/proc/sys/fs/binfmt_misc`, and it has none of those its init mounts
+  under `/sys` (such as cgroup2 on `/sys/fs/cgroup`). A bind mount of `/proc` or `/dev` (or a
   directory in them) still shows what is generated in those directories, and
   what is in `/dev/pts`, `/dev/shm` and `/dev/mqueue`, where Linux shows
   their empty mount points, and

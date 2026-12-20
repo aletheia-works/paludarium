@@ -5960,10 +5960,9 @@ kernel.
   `/proc/self/cwd/f` or to `/proc/self/cwd` (`/tmp/c/f`), whose walk goes
   on, through more links, where the jump lands. One walk follows at most
   40 links of every kind together, `/proc/self`, a magic link and a
-  symbolic link alike, as Linux counts them (`ELOOP` for the 41st). `chdir`
-  to a magic link
-  that is the last name (`/proc/self/cwd`) goes to the directory it leads
-  to, which `getcwd` then names. A link that is the last name is not jumped
+  symbolic link alike, as Linux counts them (`ELOOP` for the 41st).
+  `chdir` to a magic link that is the last name (`/proc/self/cwd`) goes to
+  the directory it leads to, which `getcwd` then names. A link that is the last name is not jumped
   through by the calls that make, remove or rename that name (`mkdir`,
   `mknod`, `symlink`, `link`, `unlink`, `rmdir`, `rename` and an `open` with
   `O_CREAT`), even with a trailing slash. They find the link itself, as

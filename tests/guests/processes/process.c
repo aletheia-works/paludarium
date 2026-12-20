@@ -26559,12 +26559,15 @@ static int symlink_magic_links_case(void) {
             snprintf(ctarget, sizeof ctarget, "c%d", i + 1);
         if (symlink(ctarget, cname)) return 7;
     }
-    char count_paths[4][96];
+    char count_paths[6][96];
     snprintf(count_paths[0], sizeof count_paths[0], "/proc/%d/cwd/c1", (int)getpid());
     snprintf(count_paths[1], sizeof count_paths[1], "/proc/self/cwd/c1");
     snprintf(count_paths[2], sizeof count_paths[2], "l/%d/cwd/c2", (int)getpid());
     snprintf(count_paths[3], sizeof count_paths[3], "l/self/cwd/c2");
-    for (unsigned i = 0; i < 4; i++) {
+    /* /dev/fd, self and the descriptor's link: three. */
+    snprintf(count_paths[4], sizeof count_paths[4], "/dev/fd/%d/c3", dir);
+    snprintf(count_paths[5], sizeof count_paths[5], "/dev/fd/%d/c2", dir);
+    for (unsigned i = 0; i < 6; i++) {
         int st = rml_e(stat(count_paths[i], &got));
         int ac = rml_e(access(count_paths[i], R_OK));
         int o = open(count_paths[i], O_RDONLY | O_CLOEXEC);

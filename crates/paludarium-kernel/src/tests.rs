@@ -24328,7 +24328,14 @@ fn a_walk_counts_proc_links_and_symbolic_links_together() {
     let l = put(&mut f, 0x280, b"/tmp/l");
     assert_eq!(f.ret(88, &[t, l]), 0);
     let pid = f.ret(39, &[]);
+    let tmp = put(&mut f, 0x200, b"/tmp");
+    let tmp_fd = f.ret(257, &[at, tmp, 0o2200000, 0]);
+    assert!((tmp_fd as i64) >= 0);
     for (path, want) in [
+        // /dev/fd, self and the descriptor's link, then 37: 40.
+        (format!("/dev/fd/{tmp_fd}/c3"), 0),
+        // ... and 38: 41.
+        (format!("/dev/fd/{tmp_fd}/c2"), errno(Errno(40))),
         // cwd and 39: 40 links.
         (format!("/proc/{pid}/cwd/c1"), 0),
         // self, cwd and 39: 41.

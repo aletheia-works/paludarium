@@ -2010,8 +2010,9 @@ still follow 7.0 and are moving to master
   fix mounts on it and loses the mount at the next lookup. A unit test checks
   this; the differential tests do not compare it.
 - **mount and umount2, in part**: `mount` makes only tmpfs, BPF and proc
-  file systems and bind mounts; any other type is `ENODEV`, as from a kernel
-  without it, for `fsopen` too. A proc file system may be mounted, or moved
+  file systems and bind mounts, and mounts the kernel's own devtmpfs again;
+  any other type is `ENODEV`, as from a kernel without it, for `fsopen`
+  too. A proc file system may be mounted, or moved
   with `move_mount`, on the generated `/proc` itself. Once Linux's checks
   before them pass, any other mount on or a move of the generated `/proc` or
   `/dev` (or a file in them, but for `/dev/shm` and what is below it),
@@ -2058,8 +2059,9 @@ still follow 7.0 and are moving to master
   each is made, as on Linux. Once `/dev/shm` is unmounted, its name is not
   found there (`ENOENT`) nor listed in `/dev`, where Linux shows devtmpfs's
   empty directory. A file system context makes only a tmpfs, a BPF, a
-  proc file system and the kernel's own devtmpfs again, as `mount` does, and logs no message but those of its
-  parameters and of a reconfiguration; one of a superblock from start-up
+  proc file system and the kernel's own devtmpfs again, as `mount` does,
+  and logs no message but those of its parameters and of a
+  reconfiguration; one of a superblock from start-up
   takes only the common flags (`ro`, `sync`, ...). A context keeps its
   superblock by its mount, so once that mount is gone its reconfiguration is
   `EINVAL`, where Linux's keeps the superblock. A detached tree from

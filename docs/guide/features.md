@@ -1544,12 +1544,13 @@ kernel.
   `EEXIST` with `MAP_FIXED_NOREPLACE`) and before it looks at the file, as
   Linux's `do_mmap`. `mremap` asks it once the VMA was found fit to remap
   (sealed: `EPERM`, the range past its end: `EFAULT`), for what it grows
-  by; a locked VMA moved to a shorter length asks none. A locked VMA refuses `MADV_DONTNEED`, `MADV_FREE`,
-  `MADV_COLD`, `MADV_PAGEOUT`, `MADV_REMOVE` and `MADV_GUARD_INSTALL`
-  (`EINVAL`, after the VMAs before it took the advice) and `msync` with
-  `MS_INVALIDATE` (`EBUSY`); `MADV_DONTNEED_LOCKED` takes it. A `fork`ed
-  child has no lock, nor does the old range `MREMAP_DONTUNMAP` leaves, and
-  the rings of AIO, `io_uring` and perf events are never locked. Unknown flags of
+  by; a locked VMA moved to a shorter length asks none. A locked VMA
+  refuses `MADV_DONTNEED`, `MADV_FREE`, `MADV_COLD`, `MADV_PAGEOUT`,
+  `MADV_REMOVE` and `MADV_GUARD_INSTALL` (`EINVAL`, after the VMAs before
+  it took the advice) and `msync` with `MS_INVALIDATE` (`EBUSY`);
+  `MADV_DONTNEED_LOCKED` takes it. A `fork`ed child has no lock, nor does
+  the old range `MREMAP_DONTUNMAP` leaves, and the rings of AIO,
+  `io_uring` and perf events are never locked. Unknown flags of
   `mlock2` and `mlockall` give `EINVAL`. Nothing is ever swapped out, so
   memory stays in place without more being done.
 
@@ -5681,9 +5682,9 @@ kernel.
   directory (`CLONE_FS`), or one of a traced thread whose trace began
   with credentials (the tracer's at an attach, the thread's own at
   `PTRACE_TRACEME`, its maker's trace's for a task traced from its start)
-  without `CAP_SYS_PTRACE` in the thread's user namespace. `execve` then makes the saved and
-  filesystem IDs the effective ones and gives the capabilities as Linux's
-  `cap_bprm_creds_from_file` does:
+  without `CAP_SYS_PTRACE` in the thread's user namespace. `execve` then
+  makes the saved and filesystem IDs the effective ones and gives the
+  capabilities as Linux's `cap_bprm_creds_from_file` does:
   - **File capabilities:** a program's `security.capability` gives its
     permitted ones within the bounding set and its inheritable ones within
     the thread's, effective too when its effective flag is set. A revision 3

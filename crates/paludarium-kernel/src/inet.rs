@@ -3970,7 +3970,6 @@ impl InetSocket {
             link.drop_route(side);
         }
     }
-    /// This socket's loopback connection and side, once it has opened.
     /// The socket's `TCP_NOTSENT_LOWAT`, or while that is 0 its network
     /// namespace's `tcp_notsent_lowat` (`tcp_notsent_lowat`).
     fn notsent_lowat(&self, options: &Options) -> u64 {
@@ -3998,6 +3997,7 @@ impl InetSocket {
             None => len,
         }
     }
+    /// This socket's loopback connection and side, once it has opened.
     fn joined(s: &State) -> Option<(Arc<Link>, usize)> {
         let (slot, side) = s.link.as_ref()?;
         Some((Arc::clone(slot.get()?), *side))
@@ -4825,8 +4825,16 @@ impl InetSocket {
             link.sending(side, push);
         }
         let whole = bytes.is_empty();
-        // Pieces past the low-water mark wait (`sk_stream_memory_free`).
-        let bytes = &bytes[..self.lowat_takes(&s, &options, bytes.len())];
+        // Pieces past the low-water mark wait (`sk_stream_memory_free`), on
+        // a connection open for sending: a shut or failed one gives its
+        // error first, as `tcp_sendmsg_locked` checks those before room.
+        let sending = was_open && !stream.readiness().write_closed;
+        let takes = if sending {
+            self.lowat_takes(&s, &options, bytes.len())
+        } else {
+            bytes.len()
+        };
+        let bytes = &bytes[..takes];
         let written = if bytes.is_empty() && !whole {
             Err(Errno::EAGAIN)
         } else {
@@ -10794,7 +10802,7 @@ fn set_multicast4(
 /// `setsockopt` of an inet socket: the `SOL_SOCKET` options a client sets,
 /// `IPPROTO_TCP`'s `TCP_NODELAY`, keepalive timing (1 to 32767 seconds, at
 /// most 127 probes), `TCP_CORK`, `TCP_QUICKACK`, `TCP_USER_TIMEOUT` and
-/// `TCP_NOTSENT_LOWAT` ([`InetSocket::below_lowat`]),
+/// `TCP_NOTSENT_LOWAT` ([`InetSocket::lowat_takes`]),
 /// `IP_TOS` and `IPV6_V6ONLY`, and the filter options (`SO_ATTACH_FILTER`,
 /// `SO_DETACH_FILTER`, `SO_LOCK_FILTER` and `SO_ATTACH_BPF`, as
 /// [`crate::sockets::set_filter`] takes them), and the device the socket

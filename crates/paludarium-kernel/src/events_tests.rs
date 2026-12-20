@@ -8677,4 +8677,13 @@ fn a_socket_with_bytes_held_is_writable_below_its_low_water_mark() {
     assert!(!out(&mut f));
     assert_eq!(option(&mut f, client, 3, 0), 0);
     assert!(out(&mut f));
+    // A mark of 0 lets no new buffer go, but a write after `SHUT_WR` is
+    // still `EPIPE` (`MSG_NOSIGNAL`, `MSG_DONTWAIT`), as Linux checks the
+    // shutdown first.
+    namespace(&mut f, b"0");
+    assert_eq!(call(&mut f, 48, &[client, 1]), 0);
+    assert_eq!(
+        call(&mut f, 44, &[client, DATA, 10, 0x4040]),
+        Errno::EPIPE.to_syscall_return()
+    );
 }

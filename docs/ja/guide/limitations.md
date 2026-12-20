@@ -1477,8 +1477,11 @@ paludarium は、まだ若いプロジェクトです。次のことは、今は
     （`EINVAL`、"Cannot retroactively limit"）。Linux master のそのマウントと同じです。実機の
     `/dev` によくある上限は、ユーザー空間（Ubuntu の initramfs や systemd）が最初に `size=` と
     `nr_inodes=` を付けてマウントしたもので、マウントし直しで付くものではありません。そこでは
-    マウントし直しで上限を変えられます。mountinfo は `/dev` の tmpfs のオプションを示さず、
-    Linux では同じスーパーブロックになる型 `devtmpfs` の新しいマウントは `ENODEV` です。そのマウントは実装中です。
+    マウントし直しで上限を変えられます。mountinfo は `/dev` の tmpfs のオプションを示しません。
+    `mount` での型 `devtmpfs` の新しいマウントは Linux と同じくそのスーパーブロックをもう一度
+    マウントしますが、`/dev` の bind と同じく、カーネル自身の名前だけを見せ、root が `/dev` に
+    足した名前は見せません。`fsopen("devtmpfs")` で作るものも同じです。そのコンテキストの
+    `FSMOUNT_NAMESPACE` 付きの `fsmount` は `EOPNOTSUPP` で、これは実装中です。
   - ファイルハンドル（`name_to_handle_at` と、`/proc/self/fdinfo` にある inotify の
     ウォッチのもの）の世代は 0（memfd では 1）です。tmpfs は inode ごとに乱数で選びます。ホストの
     ディレクトリのファイルは NFS のエクスポートがないファイルシステムのものとして扱います

@@ -3241,7 +3241,12 @@ master の動作を確かめており、本物のカーネルとは比べてい�
   変わり、`mode`、`uid`、`gid` は変わりません）。そのあとマウントは呼び出しのフラグを
   持ちます。カーネルが大きさにも inode にも上限なしでマウントする devtmpfs の `/dev` も、
   その tmpfs として同じく設定し直します。`size=0` と `nr_inodes=0` は受け付け、上限は
-  `EINVAL` です。
+  `EINVAL` です。型 `devtmpfs` の新しいマウントは、Linux の `devtmpfs_get_tree` と同じく
+  そのスーパーブロックをもう一度マウントします。`/dev` のデバイスとファイルを持ち、mountinfo
+  には渡したソースが出ます。オプションは `/dev` のマウントし直しと同じくスーパーブロックを
+  設定し直し、最初のユーザー名前空間での `CAP_SYS_ADMIN` が要ります（オプションを読んだあとで
+  `EPERM`）。`fsopen("devtmpfs")` も同じくそのコンテキストを作り、`FSCONFIG_CMD_CREATE` で
+  スーパーブロックを設定し直し、`fsmount` でもう一度マウントします。
 
 - `nosymfollow` のマウントにあるシンボリックリンクは、Linux の `pick_link` と同じく
   たどりません。途中でそれを通るパスや、最後のそれをたどるパスは `ELOOP` です。どの
@@ -3406,7 +3411,7 @@ master の動作を確かめており、本物のカーネルとは比べてい�
 
 - `fsopen`、`fsconfig`、`fsmount`、`fspick`（Linux master の `fs/fsopen.c`）は、
   ファイルシステムのコンテキストを通して tmpfs、BPF ファイルシステム、
-  proc ファイルシステムを作ります。コンテキストはディスクリプタ
+  proc ファイルシステムを作り、カーネル自身の devtmpfs をもう一度マウントします。コンテキストはディスクリプタ
   （`anon_inode:[fscontext]`）で、`fsconfig` が中身を入れて操作します。
   `fsopen` はマウント名前空間に対する `CAP_SYS_ADMIN`（`EPERM`）と知っているフラグ
   （`EINVAL`）を求め、それら以外の型は `ENODEV` です。`fsconfig` はコマンドごとの

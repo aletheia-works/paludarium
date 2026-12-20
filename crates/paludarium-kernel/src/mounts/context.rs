@@ -102,6 +102,8 @@ enum Options {
     Tmpfs(Box<Tmpfs>),
     Bpf(Box<Bpffs>),
     Proc(Box<Procfs>),
+    /// The kernel's own devtmpfs again, which takes tmpfs's options.
+    Dev(Box<Tmpfs>),
 }
 
 /// The superblock `FSCONFIG_CMD_CREATE` made: a tmpfs's or a BPF file
@@ -110,6 +112,9 @@ enum Options {
 enum Made {
     Memory(NewTmpfs),
     Proc(Box<Procfs>),
+    /// The kernel's own devtmpfs, reconfigured with these options, which
+    /// `fsmount` mounts again.
+    Dev(Box<Tmpfs>),
 }
 
 struct State {
@@ -227,10 +232,11 @@ fn installed(c: &mut Context<'_>, context: FsContext, cloexec: bool) -> Result<u
 
 /// `fsopen(fs_name, flags)`: `CAP_SYS_ADMIN` over the caller's mount
 /// namespace (`EPERM`), the flags (`EINVAL`), the name (`EFAULT`, `EINVAL`
-/// beyond a page), then the type: tmpfs or the BPF file system, or
-/// `ENODEV` for any other, as from a kernel without it. The context starts
-/// from the type's defaults (`shmem_init_fs_context`,
-/// `bpf_init_fs_context`).
+/// beyond a page), then the type: tmpfs, the BPF file system, proc or
+/// devtmpfs, or `ENODEV` for any other, as from a kernel without it. The
+/// context starts from the type's defaults (`shmem_init_fs_context`,
+/// `bpf_init_fs_context`), devtmpfs's from none, as it reconfigures the
+/// kernel's own (`devtmpfs_init_fs_context`).
 fn fsopen(c: &mut Context<'_>, name: u64, flags: u64) -> Result<u64, Errno> {
     let namespaces = c.group.namespaces(c.tid);
     if !may_mount(c, &namespaces.mnt) {
@@ -244,6 +250,7 @@ fn fsopen(c: &mut Context<'_>, name: u64, flags: u64) -> Result<u64, Errno> {
         b"tmpfs" => Options::Tmpfs(Box::new(Tmpfs::fresh(c, None))),
         b"bpf" => Options::Bpf(Box::new(Bpffs::fresh(c, None))),
         b"proc" => Options::Proc(Box::new(Procfs::fresh(None))),
+        super::DEVTMPFS_NAME => Options::Dev(Box::new(Tmpfs::fresh(c, None))),
         _ => return Err(super::ENODEV),
     };
     let purpose = Purpose::Mount {
@@ -397,6 +404,10 @@ fn fsconfig(c: &mut Context<'_>, a: [u64; 6]) -> Result<u64, Errno> {
                     options: Options::Proc(_),
                     ..
                 } => procfs::KIND,
+                Purpose::Mount {
+                    options: Options::Dev(_),
+                    ..
+                } => super::DEVTMPFS,
                 Purpose::Reconfigure { mount, .. } => c
                     .files
                     .namespaced()
@@ -416,6 +427,10 @@ fn fsconfig(c: &mut Context<'_>, a: [u64; 6]) -> Result<u64, Errno> {
                     options: Options::Proc(options),
                     ..
                 } => options.parse(c, &key, value, false),
+                Purpose::Mount {
+                    options: Options::Dev(options),
+                    ..
+                } => options.parse(c, &key, value),
                 Purpose::Reconfigure { asked, .. } if kind == "tmpfs" => {
                     asked.parse(c, &key, value)
                 }
@@ -473,8 +488,18 @@ fn create(c: &Context<'_>, state: &mut State) -> Result<u64, Errno> {
             ..
         }
     );
+    // devtmpfs is not `FS_USERNS_MOUNT`: the first user namespace's.
+    let dev = matches!(
+        state.purpose,
+        Purpose::Mount {
+            options: Options::Dev(_),
+            ..
+        }
+    );
     let capable = if proc {
         Procfs::capable(c)
+    } else if dev {
+        c.process.credentials.capable(super::CAP_SYS_ADMIN)
     } else {
         c.process.credentials.administers_own()
     };
@@ -484,15 +509,21 @@ fn create(c: &Context<'_>, state: &mut State) -> Result<u64, Errno> {
     let Purpose::Mount { options, made } = &mut state.purpose else {
         return Err(EBUSY);
     };
-    let built = match options {
-        Options::Tmpfs(options) => {
-            built_tmpfs(c, (**options).clone(), 0, mnt::RELATIME).map(Made::Memory)
-        }
+    let built: Result<Made, Refused> = match options {
+        Options::Tmpfs(options) => built_tmpfs(c, (**options).clone(), 0, mnt::RELATIME)
+            .map(Made::Memory)
+            .map_err(Refused::from),
         Options::Bpf(options) => (**options)
             .clone()
             .built(c, 0, mnt::RELATIME)
-            .map(Made::Memory),
+            .map(Made::Memory)
+            .map_err(Refused::from),
         Options::Proc(options) => Ok(Made::Proc(options.clone())),
+        // Its options reconfigure the one superblock, whose message a
+        // refusal logs.
+        Options::Dev(options) => {
+            super::devtmpfs_again(c, options).map(|()| Made::Dev(options.clone()))
+        }
     };
     match built {
         Ok(new) => {
@@ -501,9 +532,10 @@ fn create(c: &Context<'_>, state: &mut State) -> Result<u64, Errno> {
             state.phase = Phase::AwaitingMount;
             Ok(0)
         }
-        Err(errno) => {
+        Err(refused) => {
             state.phase = Phase::Failed;
-            Err(errno)
+            state.log(&refused);
+            Err(refused.errno)
         }
     }
 }
@@ -636,6 +668,9 @@ fn fsmount(c: &mut Context<'_>, fd: u64, flags: u64, attrs: u64) -> Result<u64, 
         Procfs::revealing(c, mount_flags)?;
         return Err(Errno::EOPNOTSUPP);
     }
+    if namespace && matches!(made, Some(Made::Dev(_))) {
+        return Err(Errno::EOPNOTSUPP);
+    }
     let Some(new) = made.take() else {
         return Err(EBUSY);
     };
@@ -646,7 +681,7 @@ fn fsmount(c: &mut Context<'_>, fd: u64, flags: u64, attrs: u64) -> Result<u64, 
     // `EBUSY` there too. Making the mount itself does not fail, but for a
     // proc file system `mount_too_revealing` comes first (`EPERM`), which
     // leaves the superblock to mount.
-    let proc = matches!(new, Made::Proc(_));
+    let proc = matches!(new, Made::Proc(_) | Made::Dev(_));
     let (point, pin, id) = match new {
         Made::Memory(mut new) => {
             new.flags = mount_flags;
@@ -659,6 +694,19 @@ fn fsmount(c: &mut Context<'_>, fd: u64, flags: u64, attrs: u64) -> Result<u64, 
                 return Err(errno);
             }
         },
+        Made::Dev(options) => {
+            if mount_flags & mnt::NOSYMFOLLOW != 0 {
+                *made = Some(Made::Dev(options));
+                return Err(Errno::EOPNOTSUPP);
+            }
+            let root = crate::files::devtmpfs_root(c, mount_flags)?;
+            let source = options.source.clone().unwrap_or_else(|| b"none".to_vec());
+            let (point, pin, id, _) = c
+                .files
+                .namespaced()
+                .mount_detached_generated_again(root, source, 0, false)?;
+            (point, pin, id)
+        }
     };
     // `vfs_clean_context`: the context now reconfigures the new mount.
     state.purpose = Purpose::Reconfigure {

@@ -779,6 +779,7 @@ fn mount(c: &mut Context<'_>, a: [u64; 6]) -> Result<u64, Errno> {
     let changes =
         MS_REMOUNT | MS_BIND | MS_SHARED | MS_PRIVATE | MS_SLAVE | MS_UNBINDABLE | MS_MOVE;
     let new_proc = flags & changes == 0 && kind.as_deref() == Some(procfs::KIND.as_bytes());
+    let new_dev = flags & changes == 0 && kind.as_deref() == Some(DEVTMPFS.as_bytes());
     let place = (AT_FDCWD, crate::files::path(c, a[1])?);
     let refused = crate::files::takes_no_mount(c, target.as_deref(), place, true)?;
     let target = match target {
@@ -790,8 +791,11 @@ fn mount(c: &mut Context<'_>, a: [u64; 6]) -> Result<u64, Errno> {
         {
             b"/proc".to_vec()
         }
-        // The kernel's own devtmpfs, which a remount reconfigures.
-        None if flags & MS_REMOUNT != 0 && crate::files::names_dev(c, a[1])? => b"/dev".to_vec(),
+        // The kernel's own devtmpfs, which a remount reconfigures and a new
+        // devtmpfs mounts again.
+        None if (new_dev || flags & MS_REMOUNT != 0) && crate::files::names_dev(c, a[1])? => {
+            b"/dev".to_vec()
+        }
         // An entry that takes no mount is none's root, for a change of one.
         None if refused
             && (flags & MS_REMOUNT != 0
@@ -857,6 +861,16 @@ fn mount(c: &mut Context<'_>, a: [u64; 6]) -> Result<u64, Errno> {
             options.parse(c, key, Value::of(value), false)?;
         }
         return options.mount(c, &target, refused, sb_flags, mount_flags);
+    }
+    if new_dev {
+        return new_devtmpfs(
+            c,
+            source,
+            (&target, refused),
+            data.as_deref(),
+            mount_flags,
+            &namespaces.mnt,
+        );
     }
     let fs = new_tmpfs(c, kind, source, data.as_deref(), sb_flags, mount_flags)?;
     lock_mount(refused)?;
@@ -1155,6 +1169,83 @@ fn remount(
     Ok(0)
 }
 
+/// `shmem_reconfigure` of the kernel's own devtmpfs as `asked` asks, its
+/// superblock flags made from the old ones by `sb_flags`: a tmpfs mounted
+/// with no limits, whose names root adds use none of them.
+fn devtmpfs_reconfigured(
+    c: &Context<'_>,
+    asked: &Tmpfs,
+    sb_flags: impl FnOnce(u64) -> u64,
+) -> Result<(), Refused> {
+    let mut dev = c
+        .files
+        .dev_super
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some(old) = dev.parsed.downcast_ref::<Tmpfs>() {
+        let mut new = old.reconfigured(asked, 0, 0)?;
+        new.sb_flags = sb_flags(old.sb_flags);
+        *dev = new.settings();
+    }
+    Ok(())
+}
+
+/// `devtmpfs_get_tree`'s reconfigure of the kernel's own devtmpfs with the
+/// options `asked` of a new mount of it: its superblock flags kept but for
+/// the options' own `ro` or `rw`.
+fn devtmpfs_again(c: &Context<'_>, asked: &Tmpfs) -> Result<(), Refused> {
+    devtmpfs_reconfigured(c, asked, |old| {
+        (old | asked.sb_set) & !asked.sb_clear & MS_RMT_MASK | old & !MS_RMT_MASK
+    })
+}
+
+/// `do_new_mount` of type devtmpfs, which mounts the kernel's own devtmpfs
+/// again (`devtmpfs_get_tree`), with `source` its name: the options as a
+/// tmpfs takes them, then CAP_SYS_ADMIN in the first user namespace
+/// (`mount_capable`, as the type is not `FS_USERNS_MOUNT`, `EPERM`), then
+/// the one superblock reconfigured with them as a remount of `/dev` would
+/// be (`shmem_reconfigure`, its flags kept but for the options' own `ro` or
+/// `rw`), then the mount on the target with the flags `mount_flags`
+/// ([`lock_mount`], `check_mnt`, `ENOTDIR` for a target that is no
+/// directory). The superblock flags the call gives are those of a context
+/// that mounts nothing new, and change nothing.
+fn new_devtmpfs(
+    c: &Context<'_>,
+    source: Option<Vec<u8>>,
+    (target, refused): (&[u8], bool),
+    data: Option<&[u8]>,
+    mount_flags: u32,
+    ns: &Namespace,
+) -> Result<u64, Errno> {
+    let mut asked = Tmpfs::fresh(c, None);
+    for option in data.map(split_options).unwrap_or_default() {
+        let Some((key, value)) = option_pair(option) else {
+            continue;
+        };
+        asked.parse(c, key, Value::of(value))?;
+    }
+    if !c.process.credentials.capable(CAP_SYS_ADMIN) {
+        return Err(Errno::EPERM);
+    }
+    devtmpfs_again(c, &asked)?;
+    lock_mount(refused)?;
+    if !check_mnt(c, ns) {
+        return Err(Errno::EINVAL);
+    }
+    if !crate::files::mounts_directory(c, target)? {
+        return Err(Errno::ENOTDIR);
+    }
+    if mount_flags & mnt::NOSYMFOLLOW != 0 {
+        return Err(Errno::EOPNOTSUPP);
+    }
+    let root = crate::files::devtmpfs_root(c, mount_flags)?;
+    let source = source.unwrap_or_else(|| b"none".to_vec());
+    c.files
+        .namespaced()
+        .mount_generated_again(target, root, source, 0, false)?;
+    Ok(0)
+}
+
 /// `reconfigure_super` of `found`'s superblock as `asked` asks, with the
 /// flags in `mask` taken from `requested` and read-only with `read_only`
 /// (`EBUSY` with a file open for writing on it), then tmpfs's own
@@ -1177,19 +1268,12 @@ fn reconfigure_superblock(
                 // devtmpfs, a tmpfs the kernel mounted with no limits, whose
                 // names root adds use none of them.
                 if found.kind == DEVTMPFS {
-                    let mut dev = c
-                        .files
-                        .dev_super
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner);
-                    if let Some(old) = dev.parsed.downcast_ref::<Tmpfs>() {
-                        let mut new = old.reconfigured(asked, 0, 0).map_err(|refused| {
+                    devtmpfs_reconfigured(c, asked, |old| old & !mask | requested & mask).map_err(
+                        |refused| {
                             message = refused.message;
                             refused.errno
-                        })?;
-                        new.sb_flags = old.sb_flags & !mask | requested & mask;
-                        *dev = new.settings();
-                    }
+                        },
+                    )?;
                     return Ok(None);
                 }
                 let proc_super = found.kept.as_ref().and_then(crate::proc_mounts::Super::of);
@@ -1808,6 +1892,8 @@ fn new_bpffs(
 
 /// The type's name of the kernel's own `/dev`.
 const DEVTMPFS: &str = "devtmpfs";
+/// [`DEVTMPFS`] as `fsopen` is given it.
+const DEVTMPFS_NAME: &[u8] = DEVTMPFS.as_bytes();
 /// The tmpfs settings of the devtmpfs the kernel mounts while it starts
 /// (`devtmpfs_init`, a kernel mount of a tmpfs with `mode=0755`): no size
 /// and no inode limit, as `shmem_fill_super` leaves them for a kernel

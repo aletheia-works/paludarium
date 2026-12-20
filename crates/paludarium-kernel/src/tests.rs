@@ -21886,6 +21886,136 @@ fn a_remount_of_dev_reconfigures_the_kernels_devtmpfs() {
     assert_eq!(f.ret(117, &[65534, 65534, 65534]), 0);
     assert_eq!(remount(&mut f, b""), errno(Errno::EPERM));
 }
+/// A new mount of type devtmpfs is the kernel's own devtmpfs again
+/// (`devtmpfs_get_tree`): `/dev`'s device and names, mountinfo showing the
+/// type and the source it was given, its options taken as a remount of
+/// `/dev` takes them (a limit `EINVAL`), and a target that is no directory
+/// after them (`ENOTDIR`). An unknown option is refused before a caller
+/// without CAP_SYS_ADMIN in the first user namespace is (`EPERM`).
+#[test]
+fn a_new_devtmpfs_mounts_the_kernels_own_again() {
+    let mut f = fixture();
+    let (kind, target) = (put(&mut f, 0, b"devtmpfs"), put(&mut f, 0x10, b"/tmp/d"));
+    assert_eq!(f.ret(83, &[target, 0o755]), 0);
+    // In a mount namespace of its own, whose mounts are private.
+    assert_eq!(f.ret(272, &[0x20000]), 0);
+    let root = put(&mut f, 0xe0, b"/");
+    assert_eq!(f.ret(165, &[0, root, 0, (1 << 14) | (1 << 18), 0]), 0);
+    let mount = |f: &mut Fixture, at: u64, data: &[u8]| {
+        let data = if data.is_empty() {
+            0
+        } else {
+            put(f, 0x40, data)
+        };
+        let source = put(f, 0x80, b"udev");
+        f.ret(165, &[source, at, kind, 0, data])
+    };
+    for (data, want) in [
+        (&b"size=1m"[..], errno(Errno::EINVAL)),
+        (b"nr_inodes=1", errno(Errno::EINVAL)),
+        (b"noswap", errno(Errno::EINVAL)),
+        (b"bogus=1", errno(Errno::EINVAL)),
+    ] {
+        let label = String::from_utf8_lossy(data);
+        assert_eq!(mount(&mut f, target, data), want, "{label}");
+    }
+    assert_eq!(mount(&mut f, target, b"size=0,mode=0700"), 0);
+    let dev = put(&mut f, 0x100, b"/dev");
+    assert_eq!(f.ret(4, &[dev, DATA + 0x400]), 0);
+    assert_eq!(f.ret(4, &[target, DATA + 0x500]), 0);
+    let read = |f: &Fixture, at: u64, len: usize| {
+        let mut b = vec![0; len];
+        f.mem.read(GuestAddr(at), &mut b).unwrap();
+        b
+    };
+    // The same device, and the same mode: `mode=` changed nothing.
+    assert_eq!(read(&f, DATA + 0x400, 8), read(&f, DATA + 0x500, 8));
+    assert_eq!(
+        read(&f, DATA + 0x400 + 24, 4),
+        read(&f, DATA + 0x500 + 24, 4)
+    );
+    let null = put(&mut f, 0x100, b"/tmp/d/null");
+    assert_eq!(f.ret(4, &[null, DATA + 0x400]), 0);
+    let mountinfo = String::from_utf8(whole(&mut f, b"/proc/self/mountinfo")).unwrap();
+    let line = mountinfo
+        .lines()
+        .find(|l| l.split(' ').nth(4) == Some("/tmp/d"))
+        .unwrap();
+    assert!(line.ends_with(" - devtmpfs udev rw"), "{line}");
+    // A file is no directory to mount it on.
+    let file = put(&mut f, 0x100, b"/tmp/file");
+    let fd = f.ret(2, &[file, 0o101, 0o644]);
+    assert_eq!(f.ret(3, &[fd]), 0);
+    assert_eq!(mount(&mut f, file, b""), errno(Errno::ENOTDIR));
+    // In a user namespace and a mount namespace of its own, CAP_SYS_ADMIN
+    // over the mount namespace (`may_mount`) but not in the first user
+    // namespace (`mount_capable`), which comes after the options.
+    assert_eq!(f.ret(272, &[0x1000_0000 | 0x20000]), 0);
+    assert_eq!(mount(&mut f, target, b"bogus=1"), errno(Errno::EINVAL));
+    assert_eq!(mount(&mut f, target, b"size=1m"), errno(Errno::EPERM));
+    assert_eq!(mount(&mut f, target, b""), errno(Errno::EPERM));
+}
+/// `fsopen("devtmpfs")` makes a context of the kernel's own devtmpfs:
+/// tmpfs's options, which `FSCONFIG_CMD_CREATE` reconfigures the one
+/// superblock with (a limit `EINVAL`), after CAP_SYS_ADMIN in the first user
+/// namespace (`EPERM`); `fsmount` mounts it again, `/dev`'s device and
+/// names, which `move_mount` puts in place.
+#[test]
+fn fsopen_of_devtmpfs_mounts_the_kernels_own_again() {
+    let mut f = fixture();
+    let (kind, dir) = (put(&mut f, 0, b"devtmpfs"), put(&mut f, 0x10, b"/tmp/fd"));
+    assert_eq!(f.ret(83, &[dir, 0o755]), 0);
+    let (source, udev, size, one_m, mode, mode_value, bogus, empty) = (
+        put(&mut f, 0x40, b"source"),
+        put(&mut f, 0x50, b"udev"),
+        put(&mut f, 0x60, b"size"),
+        put(&mut f, 0x70, b"1m"),
+        put(&mut f, 0x80, b"mode"),
+        put(&mut f, 0x90, b"0700"),
+        put(&mut f, 0xa0, b"bogus"),
+        put(&mut f, 0xb0, b""),
+    );
+    // A limit is refused when the superblock is made.
+    let fd = f.ret(430, &[kind, 0]);
+    assert!((fd as i64) >= 0);
+    assert_eq!(f.ret(431, &[fd, 1, size, one_m, 0]), 0);
+    assert_eq!(f.ret(431, &[fd, 6, 0, 0, 0]), errno(Errno::EINVAL));
+    assert_eq!(f.ret(3, &[fd]), 0);
+    let fd = f.ret(430, &[kind, 0]);
+    assert!((fd as i64) >= 0);
+    assert_eq!(f.ret(431, &[fd, 1, source, udev, 0]), 0);
+    assert_eq!(f.ret(431, &[fd, 1, mode, mode_value, 0]), 0);
+    assert_eq!(f.ret(431, &[fd, 0, bogus, 0, 0]), errno(Errno::EINVAL));
+    assert_eq!(f.ret(431, &[fd, 6, 0, 0, 0]), 0);
+    let mount = f.ret(432, &[fd, 0, 0]);
+    assert!((mount as i64) >= 0, "{}", mount as i64);
+    assert_eq!(f.ret(429, &[mount, empty, (-100i64) as u64, dir, 4]), 0);
+    let dev = put(&mut f, 0x100, b"/dev");
+    assert_eq!(f.ret(4, &[dev, DATA + 0x400]), 0);
+    assert_eq!(f.ret(4, &[dir, DATA + 0x500]), 0);
+    let read = |f: &Fixture, at: u64, len: usize| {
+        let mut b = vec![0; len];
+        f.mem.read(GuestAddr(at), &mut b).unwrap();
+        b
+    };
+    // The same device and mode.
+    assert_eq!(read(&f, DATA + 0x400, 8), read(&f, DATA + 0x500, 8));
+    assert_eq!(
+        read(&f, DATA + 0x400 + 24, 4),
+        read(&f, DATA + 0x500 + 24, 4)
+    );
+    let null = put(&mut f, 0x100, b"/tmp/fd/null");
+    assert_eq!(f.ret(4, &[null, DATA + 0x400]), 0);
+    let mountinfo = String::from_utf8(whole(&mut f, b"/proc/self/mountinfo")).unwrap();
+    let line = mountinfo.lines().find(|l| l.contains(" /tmp/fd ")).unwrap();
+    assert!(line.ends_with(" - devtmpfs udev rw"), "{line}");
+    // In a user namespace and a mount namespace of its own: the context, but
+    // not the superblock.
+    assert_eq!(f.ret(272, &[0x1000_0000 | 0x20000]), 0);
+    let fd = f.ret(430, &[kind, 0]);
+    assert!((fd as i64) >= 0);
+    assert_eq!(f.ret(431, &[fd, 6, 0, 0, 0]), errno(Errno::EPERM));
+}
 /// A proc file system's own options (`proc_parse_param`), on a new mount
 /// and on a remount of it or of the kernel's own `/proc`
 /// (`proc_reconfigure`): mountinfo shows them; `hidepid` hides the

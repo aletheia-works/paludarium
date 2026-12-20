@@ -413,6 +413,23 @@ impl NamespacedFs {
         locks: u32,
         read_only: bool,
     ) -> Result<u64, Errno> {
+        let minor = Numbers::take(&self.table.numbers.minors, 1);
+        source.device = minor & 0xff | (minor & !0xff) << 12;
+        source.instance = source.device;
+        self.mount_generated_again(path, source, from, locks, read_only)
+    }
+    /// [`Self::mount_generated`] of a file system the kernel generates that
+    /// is there already, with the device `source` has (`mount -t devtmpfs`,
+    /// a new mount of the kernel's own devtmpfs, `devtmpfs_get_tree`), which
+    /// it returns.
+    pub fn mount_generated_again(
+        &self,
+        path: &[u8],
+        source: GeneratedSource,
+        from: Vec<u8>,
+        locks: u32,
+        read_only: bool,
+    ) -> Result<u64, Errno> {
         self.swept();
         let entries = self.table.snapshot();
         let loc = self.walk(&entries, path, true, false, true)?;
@@ -425,9 +442,6 @@ impl NamespacedFs {
         } else {
             self.table.new_group()
         };
-        let minor = Numbers::take(&self.table.numbers.minors, 1);
-        source.device = minor & 0xff | (minor & !0xff) << 12;
-        source.instance = source.device;
         let device = source.device;
         let mut entry = self.generated_entry(source, parent.id(), loc.path.clone(), locks, group);
         entry.source = from;
@@ -455,10 +469,22 @@ impl NamespacedFs {
         locks: u32,
         read_only: bool,
     ) -> Result<(Vec<u8>, MountPin, u64, u64), Errno> {
-        self.swept();
         let minor = Numbers::take(&self.table.numbers.minors, 1);
         source.device = minor & 0xff | (minor & !0xff) << 12;
         source.instance = source.device;
+        self.mount_detached_generated_again(source, from, locks, read_only)
+    }
+    /// [`Self::mount_detached_generated`] of a file system the kernel
+    /// generates that is there already, with the device `source` has
+    /// (`fsmount` of a devtmpfs context, `devtmpfs_get_tree`).
+    pub fn mount_detached_generated_again(
+        &self,
+        source: GeneratedSource,
+        from: Vec<u8>,
+        locks: u32,
+        read_only: bool,
+    ) -> Result<(Vec<u8>, MountPin, u64, u64), Errno> {
+        self.swept();
         let device = source.device;
         let mut entry = self.generated_entry(source, 0, Vec::new(), locks, 0);
         entry.source = from;

@@ -1878,8 +1878,11 @@ still follow 7.0 and are moving to master
     `/dev` often has come from user space mounting it first with `size=`
     and `nr_inodes=` (Ubuntu's initramfs, systemd), not from a remount; a
     remount there may change them. mountinfo shows none of `/dev`'s tmpfs
-    options, and a new mount of type `devtmpfs`, which on Linux is that same
-    superblock, is `ENODEV`; that mount is being implemented.
+    options. A new mount of type `devtmpfs` with `mount` is that superblock
+    again, as on Linux, but shows only the kernel's own names, not the ones
+    root added in `/dev`, as a bind of `/dev` does, and so does one that
+    `fsopen("devtmpfs")` makes; `fsmount` of that context with
+    `FSMOUNT_NAMESPACE` is `EOPNOTSUPP`, which is being implemented.
   - A file handle (`name_to_handle_at`, an inotify watch's in
     `/proc/self/fdinfo`) has the generation 0 (1 for a memfd), where tmpfs
     picks a random one for each inode. A file of a host's directory is taken as one of a

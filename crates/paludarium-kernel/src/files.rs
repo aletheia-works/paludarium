@@ -3114,6 +3114,30 @@ pub(crate) fn generated_source(
         backing: None,
     })
 }
+/// The root of the kernel's own devtmpfs as a new mount of it shows it
+/// (`devtmpfs_get_tree`, which mounts the one superblock again), mounted
+/// with the flags `flags` ([`paludarium_vfs::mount_flags`]): as a bind of
+/// `/dev`, the kernel's own names only.
+pub(crate) fn devtmpfs_root(
+    c: &Context<'_>,
+    flags: u32,
+) -> Result<paludarium_vfs::GeneratedSource, Errno> {
+    let (stat, device, _) = generated_stat(c, b"/dev", true)?.ok_or(Errno::ENOENT)?;
+    Ok(paludarium_vfs::GeneratedSource {
+        kind: "devtmpfs",
+        options: "",
+        device,
+        base: b"/dev".to_vec(),
+        path: b"/".to_vec(),
+        stat,
+        flags,
+        shallow: false,
+        mount_namespace: None,
+        instance: 0,
+        kept: None,
+        backing: None,
+    })
+}
 /// The root of a new proc file system (`proc_fill_super`): the files of
 /// the kernel's own `/proc`, with its `stat` and device, mounted with the
 /// flags `flags` ([`paludarium_vfs::mount_flags`]), showing PID namespace

@@ -41843,18 +41843,25 @@ static int proc_mount_case(void) {
    unit tests). The proc file system is a new one in a PID namespace of its
    own, whose `hidepid` and `gid` decide what nobody sees there. */
 static int prem_result(long r) { return r < 0 ? errno : 0; }
-static void prem_options(const char *where) {
+/* The superblock's options of the mount at `where`, or with `kind` set its
+   type and source instead. */
+static void prem_mountinfo(const char *where, int kind) {
     FILE *f = fopen("/proc/self/mountinfo", "r");
     char line[1024], found[512] = "-";
     while (f && fgets(line, sizeof line, f)) {
         char point[512], *dash = strstr(line, " - ");
         if (!dash || sscanf(line, "%*s %*s %*s %*s %511s", point) != 1 || strcmp(point, where)) continue;
         char type[64], source[256], options[512];
-        if (sscanf(dash + 3, "%63s %255s %511s", type, source, options) == 3) snprintf(found, sizeof found, "%s", options);
+        if (sscanf(dash + 3, "%63s %255s %511s", type, source, options) != 3) continue;
+        if (kind)
+            snprintf(found, sizeof found, "%s %s", type, source);
+        else
+            snprintf(found, sizeof found, "%s", options);
     }
     if (f) fclose(f);
-    printf("options: %s\n", found);
+    printf("%s: %s\n", kind ? "kind" : "options", found);
 }
+static void prem_options(const char *where) { prem_mountinfo(where, 0); }
 /* What nobody, with no other group, sees in the proc file system at `dir`:
    the processes listed, and of pid 1, root's: its stat, the open of its
    status, and the open of its directory and a chdir into it. */
@@ -41952,6 +41959,26 @@ static int proc_remount_case(void) {
             _exit(0);
         }
         waitpid(nobody, NULL, 0);
+        /* A new devtmpfs is the kernel's own again: its options as a
+           remount takes them, then /dev's device and names. In a container,
+           whose /dev is a tmpfs, the device differs. */
+        char dir[] = "/tmp/devtmpfs-XXXXXX";
+        if (!mkdtemp(dir)) _exit(82);
+        const char *again[] = {"noswap", "usrquota", "bogus=1", "nr_inodes=1"};
+        for (unsigned i = 0; i < sizeof again / sizeof *again; i++)
+            printf("devtmpfs %s=%d\n", again[i], prem_result(mount("udev", dir, "devtmpfs", MS_NOSUID, again[i])));
+        printf("devtmpfs=%d\n", prem_result(mount("udev", dir, "devtmpfs", MS_NOSUID, "mode=0700")));
+        prem_mountinfo(dir, 1);
+        struct stat mounted, null;
+        char path[64];
+        snprintf(path, sizeof path, "%s/null", dir);
+        int same = stat(dir, &mounted) == 0 && mounted.st_dev == after.st_dev;
+        int kept = (mounted.st_mode & 07777) == (after.st_mode & 07777);
+        int device = stat(path, &null) == 0 && S_ISCHR(null.st_mode);
+        printf("devtmpfs same device=%d mode kept=%d null=%d\n", same, kept, device);
+        printf("devtmpfs umount=%d\n", prem_result(umount2(dir, 0)));
+        fflush(stdout);
+        rmdir(dir);
         if (syscall(SYS_unshare, CLONE_NEWPID)) _exit(81);
         pid_t first = fork();
         if (first == 0) _exit(prem_proc());

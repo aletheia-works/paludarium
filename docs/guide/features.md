@@ -3857,7 +3857,14 @@ kernel.
   `uid` and `gid` do not). The mount then takes the call's flags. `/dev`,
   the devtmpfs the kernel mounts with no size and no inode limit, is
   reconfigured the same way, as the tmpfs it is: `size=0` and `nr_inodes=0`
-  are taken, a limit is `EINVAL`.
+  are taken, a limit is `EINVAL`. A new mount of type `devtmpfs` mounts that
+  superblock again, as Linux's `devtmpfs_get_tree` does: `/dev`'s device
+  and files, mountinfo showing the source it was given; its options
+  reconfigure the superblock as a remount of `/dev` does, and it needs
+  `CAP_SYS_ADMIN` in the first user namespace (`EPERM`, after the options
+  are parsed). `fsopen("devtmpfs")` makes a context of it the same way:
+  `FSCONFIG_CMD_CREATE` reconfigures the superblock, and `fsmount` mounts it
+  again.
 
 - A symbolic link on a `nosymfollow` mount is not followed, as Linux's
   `pick_link`: a path that goes through one or ends in one it would follow
@@ -4039,8 +4046,8 @@ kernel.
   slave (`EINVAL`).
 
 - `fsopen`, `fsconfig`, `fsmount` and `fspick` (Linux master's
-  `fs/fsopen.c`) make a tmpfs, a BPF file system or a proc file system
-  through a file system context, a descriptor (`anon_inode:[fscontext]`)
+  `fs/fsopen.c`) make a tmpfs, a BPF file system or a proc file system,
+  or mount the kernel's own devtmpfs again, through a file system context, a descriptor (`anon_inode:[fscontext]`)
   that `fsconfig` fills and acts on. `fsopen` needs `CAP_SYS_ADMIN` over the
   mount namespace (`EPERM`) and known flags (`EINVAL`), and any type but
   those is `ENODEV`. `fsconfig` checks each command's arguments (`EINVAL`,

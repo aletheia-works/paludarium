@@ -3122,7 +3122,13 @@ fn sys_mmap(c: &mut Context<'_>, a: [u64; 6]) -> Outcome {
     }
     if let Some(region) = &region {
         let shared = flags & MAP_SHARED != 0;
-        return match crate::io_uring::mmap(c, region, placement, len, prot, shared) {
+        // A private one that may write is charged, as any is
+        // (`accountable_mapping`).
+        let charge = (!shared
+            && prot.contains(Prot::WRITE)
+            && !(flags & MAP_NORESERVE != 0 && !c.processes.sysctls.strict_overcommit()))
+        .then(|| paludarium_mmu::Charge::Private(overcommit(c)));
+        return match crate::io_uring::mmap(c, region, placement, len, prot, (shared, charge)) {
             Ok(at) => {
                 // `perf_event_mmap` of the new VMA.
                 crate::perf::mapped(c, at);

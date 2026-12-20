@@ -2472,7 +2472,8 @@ kernel.
   of Linux 7.0 complete with `EOPNOTSUPP`, as on a Linux
   built without them, and `IORING_REGISTER_PROBE` reports only these. The
   rings are the sizes, offsets and features Linux gives, and `mmap` of the
-  descriptor shows them. The descriptor is an anonymous inode of its own,
+  descriptor shows them; a private mapping shows them until it writes a
+  page, which becomes its own copy. The descriptor is an anonymous inode of its own,
   as `anon_inode_create_getfile` makes one: `fstat` gives a new inode
   number, mode 0600 without a file type, and the maker's `fsuid` and
   `fsgid`. A request runs while `io_uring_enter` takes it, so

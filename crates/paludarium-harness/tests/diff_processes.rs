@@ -1214,6 +1214,7 @@ mod linux {
         processes_io_uring_poll_add => ("io-uring-poll-add", "process"),
         // Its network namespace needs CAP_SYS_ADMIN.
         processes_io_uring_poll_retry => ("io-uring-poll-retry", "process", root),
+        processes_io_uring_private_map => ("io-uring-private-map", "process"),
         processes_io_uring_recv_waitall => ("io-uring-recv-waitall", "process"),
         processes_io_uring_restrictions => ("io-uring-restrictions", "process"),
         processes_io_uring_ring_fds => ("io-uring-ring-fds", "process"),

@@ -1320,7 +1320,7 @@ paludarium は、まだ若いプロジェクトです。次のことは、今は
   スレッドのものと同じく待たせ続け、要求はファイルの準備ができてから `ECANCELED` で失敗します。
   そのため、差分テストがその前に要求を探すのは、最新のカーネルでだけです。
   登録したバッファーのヒュージページは、バッファーが入っている 4 KiB のページごとに RLIMIT_MEMLOCK を
-  数えます（Linux はヒュージページ全体を、リングごとに 1 回だけ数えます）。リングは共有でしかマップできません（`MAP_PRIVATE` は `EINVAL`）。
+  数えます（Linux はヒュージページ全体を、リングごとに 1 回だけ数えます）。
   `IORING_ASYNC_CANCEL_OP` と `IORING_OP_LAST` 以降の操作を持つ
   `IORING_OP_ASYNC_CANCEL` は、Linux master の `io_async_cancel_prep` と同じく `EINVAL` で断ります
   （85a58309c0d5）。差分テストを走らせるカーネルである Linux 7.0 では要求を見つけない

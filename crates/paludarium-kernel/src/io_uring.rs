@@ -6576,18 +6576,18 @@ pub(crate) fn region(
 /// offset is. A mapping of the rings shows what fits, and past the rings a
 /// page raises `SIGBUS`; one of the entries, of a ring of buffers or of
 /// the ring's region must hold them all (`EFAULT`).
-/// Only a shared mapping is implemented: a private one gives `EINVAL`.
+/// A private mapping, which `charge` charges if it may write, shows the
+/// kernel's pages until it writes one, which then becomes its own copy: Linux
+/// inserts the same pages in either (`vm_insert_pages`), and a write to a
+/// private one copies the page it hits.
 pub(crate) fn mmap(
     c: &mut Context<'_>,
     region: &Region,
     placement: paludarium_mmu::Placement,
     len: u64,
     prot: paludarium_mmu::Prot,
-    shared: bool,
+    (shared, charge): (bool, Option<paludarium_mmu::Charge>),
 ) -> Result<u64, Errno> {
-    if !shared {
-        return Err(Errno::EINVAL);
-    }
     let len = len.checked_next_multiple_of(4096).ok_or(Errno::ENOMEM)?;
     if region
         .whole
@@ -6595,16 +6595,25 @@ pub(crate) fn mmap(
     {
         return Err(Errno::EFAULT);
     }
-    let at = c.mem.map_backed(
-        placement,
-        len,
-        prot,
-        paludarium_mmu::MappingKind::File,
+    let backing = if shared {
         paludarium_mmu::Backing::Shared {
             pages: &region.pages,
             offset: 0,
             writes: paludarium_mmu::SharedWrites::Allowed,
-        },
+        }
+    } else {
+        paludarium_mmu::Backing::Cache {
+            pages: &region.pages,
+            offset: 0,
+        }
+    };
+    let at = c.mem.map_charged(
+        placement,
+        len,
+        prot,
+        paludarium_mmu::MappingKind::File,
+        backing,
+        charge,
     )?;
     c.group.numa().forget(at.0, len);
     Ok(at.0)

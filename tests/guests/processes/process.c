@@ -13316,6 +13316,48 @@ static long ub2_update(struct uring *u, struct ub2_update *up, unsigned size) {
     return syscall(427, u->fd, 16, up, size);
 }
 
+/* A private mapping of a ring's rings: it shows the kernel's pages, and
+   their later stores, until it writes a page, which then is its own. */
+static int io_uring_private_map_case(void) {
+    struct uring u;
+    if (uring_open(&u, 4)) return 90;
+    unsigned char *mine =
+        mmap(NULL, u.array + 4 * u.sq_entries, PROT_READ | PROT_WRITE, MAP_PRIVATE, u.fd, 0);
+    if (mine == MAP_FAILED) {
+        printf("private: errno=%d\n", errno);
+        return 0;
+    }
+    unsigned sq_entries = *u32p(mine, 24);
+    unsigned cq_entries = *u32p(mine, 28);
+    printf("entries: %u %u\n", sq_entries, cq_entries);
+    uring_push(&u, 0, 7);
+    uring_show("nop", uring_enter(u.fd, 1, 1, 1, NULL, 0));
+    unsigned sq_head = *u32p(mine, 0);
+    unsigned sq_tail = *u32p(mine, 4);
+    unsigned cq_tail = *u32p(mine, 12);
+    printf("seen: sq-head=%u sq-tail=%u cq-tail=%u\n", sq_head, sq_tail, cq_tail);
+    /* Its own CQ head: the kernel does not see it, nor it the kernel. */
+    *u32p(mine, 8) = 5;
+    printf("ring cq-head=%u\n", *u32p(u.rings, 8));
+    uring_push(&u, 0, 8);
+    uring_show("nop", uring_enter(u.fd, 1, 1, 1, NULL, 0));
+    uring_reap(&u, "done");
+    unsigned ring_head = *u32p(u.rings, 0);
+    unsigned ring_tail = *u32p(u.rings, 12);
+    unsigned mine_head = *u32p(mine, 0);
+    unsigned mine_cq_head = *u32p(mine, 8);
+    unsigned mine_tail = *u32p(mine, 12);
+    printf("ring: sq-head=%u cq-tail=%u; mine: sq-head=%u cq-head=%u cq-tail=%u\n", ring_head,
+           ring_tail, mine_head, mine_cq_head, mine_tail);
+    /* The entries too map privately. */
+    unsigned char *entries =
+        mmap(NULL, 64 * u.sq_entries, PROT_READ, MAP_PRIVATE, u.fd, 0x10000000);
+    printf("entries private: %s\n", entries == MAP_FAILED ? "failed" : "mapped");
+    if (entries != MAP_FAILED) printf("first entry: user_data=%lu\n", *(unsigned long *)(entries + 32));
+    close(u.fd);
+    return 0;
+}
+
 static int io_uring_buffers2_case(void) {
     struct uring u;
     if (uring_open(&u, 8)) return 80;
@@ -58427,6 +58469,7 @@ int main(int argc, char **argv) {
     if (!strcmp(mode, "io-uring-pinned")) return io_uring_pinned_case();
     if (!strcmp(mode, "io-uring-held-tag")) return io_uring_held_tag_case();
     if (!strcmp(mode, "io-uring-buffers2")) return io_uring_buffers2_case();
+    if (!strcmp(mode, "io-uring-private-map")) return io_uring_private_map_case();
     if (!strcmp(mode, "io-uring-held-buffer")) return io_uring_held_buffer_case();
     if (!strcmp(mode, "io-uring-net")) return io_uring_net_case();
     if (!strcmp(mode, "io-uring-timeout")) return io_uring_timeout_case();

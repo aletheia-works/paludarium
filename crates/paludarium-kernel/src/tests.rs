@@ -8124,7 +8124,7 @@ mod io_uring {
         let mut f = fixture();
         let p = params(&mut f, 0);
         let fd = f.ret(425, &[4, p]);
-        // No address, no other region, no private mapping.
+        // No address, no other region.
         assert_eq!(
             f.ret(9, &[0x30_0000, 4096, 3, MAP_SHARED, fd, 0]),
             errno(Errno::EINVAL)
@@ -8145,7 +8145,6 @@ mod io_uring {
             let ret = f.ret(9, &[hint, 4096, 3, MAP_SHARED, fd, 0x2000_0000]);
             assert_eq!(ret, errno(Errno::EINVAL), "{hint:#x}");
         }
-        assert_eq!(f.ret(9, &[0, 4096, 3, 2, fd, 0]), errno(Errno::EINVAL));
         // The CQ ring's offset, or a page into the region, maps the rings.
         let rings = f.ret(9, &[0, 4096, 1, MAP_SHARED, fd, 0x0800_0000]);
         assert_eq!(u32_at(&f, rings + 24), 4);
@@ -8155,6 +8154,35 @@ mod io_uring {
         let wide = f.ret(9, &[0, 8192, 1, MAP_SHARED, fd, 0]);
         let mut b = [0; 1];
         assert!(f.mem.read(GuestAddr(wide + 4096), &mut b).is_err());
+    }
+
+    #[test]
+    fn a_private_mapping_shows_the_rings_until_it_writes_them() {
+        let mut f = fixture();
+        let r = ring(&mut f);
+        let private = f.ret(9, &[0, 8192, 3, 2, r.fd, 0]);
+        assert!((private as i64) > 0, "mmap gave {}", private as i64);
+        // It shows the rings: the CQ ring's entries, and the kernel's later
+        // stores to a page it has not written.
+        assert_eq!(u32_at(&f, private + 24), u32_at(&f, r.rings + 24));
+        push(&mut f, &r, 0, &sqe(0, 7));
+        assert_eq!(f.ret(426, &[r.fd, 1, 1, GETEVENTS]), 1);
+        assert_eq!(u32_at(&f, private), 1, "the SQ head the kernel moved");
+        // Its write makes the page its own: the ring and the shared mapping
+        // do not see it, and it no longer sees what the kernel stores.
+        f.mem
+            .write(GuestAddr(private + 8), &5u32.to_le_bytes())
+            .unwrap();
+        assert_eq!(u32_at(&f, r.rings + 8), 0, "the CQ head");
+        push(&mut f, &r, 1, &sqe(0, 8));
+        assert_eq!(f.ret(426, &[r.fd, 1, 1, GETEVENTS]), 1);
+        assert_eq!(reap(&mut f, &r), [(7, 0), (8, 0)]);
+        assert_eq!(u32_at(&f, r.rings), 2);
+        assert_eq!(u32_at(&f, private), 1);
+        assert_eq!(u32_at(&f, private + 8), 5);
+        // Past the rings' page it raises SIGBUS, as a shared one does.
+        let mut b = [0; 1];
+        assert!(f.mem.read(GuestAddr(private + 4096), &mut b).is_err());
     }
 
     #[test]

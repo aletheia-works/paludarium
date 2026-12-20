@@ -1686,8 +1686,7 @@ still follow 7.0 and are moving to master
   exits alone: they fail with `ECANCELED` once their files are ready. So the
   differential tests look for them before that on the latest kernel only. A huge page of a
   registered buffer charges RLIMIT_MEMLOCK for each 4 KiB page the buffer
-  has in it, where Linux charges the whole huge page, once a ring. A ring maps only shared (`MAP_PRIVATE` gives
-  `EINVAL`). An `IORING_OP_ASYNC_CANCEL` with `IORING_ASYNC_CANCEL_OP` and an
+  has in it, where Linux charges the whole huge page, once a ring. An `IORING_OP_ASYNC_CANCEL` with `IORING_ASYNC_CANCEL_OP` and an
   operation past `IORING_OP_LAST` is refused with `EINVAL`, as Linux
   master's `io_async_cancel_prep` does (85a58309c0d5). On Linux 7.0, the
   kernel the differential tests run on, it finds no request (`ENOENT`), so

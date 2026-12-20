@@ -837,7 +837,7 @@ pub(crate) fn check_after(
             wired = constant::wire(insns, &walk.starts);
             walk.run(wired.as_deref().unwrap_or(insns), options)
         })
-        .and_then(|()| walk.max_stack_depth(insns))
+        .and_then(|()| walk.max_stack_depth(wired.as_deref().unwrap_or(insns)))
         .and_then(|()| rewrite::len(&walk.facts(wired.as_deref().unwrap_or(insns), options)));
     match result {
         Ok(len) => Ok(Verified {

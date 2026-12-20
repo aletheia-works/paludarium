@@ -138,12 +138,11 @@ fn step(insns: &[Insn], i: usize, mut regs: Regs) -> (Regs, [Option<usize>; 2]) 
         }
         class::ST => (regs, [next, None]),
         class::STX => {
-            // An atomic may fetch into its source or R0, and a
-            // load-acquire reads into its destination.
-            if insn.mode() == super::mode::ATOMIC {
-                regs[dst] = Unknown;
-                regs[src] = Unknown;
-                regs[0] = Unknown;
+            // The register an atomic writes, if any: a fetch's source,
+            // R0 for a compare-and-exchange, a load-acquire's
+            // destination.
+            if let Some((r, _)) = super::def32(insn) {
+                regs[usize::from(r)] = Unknown;
             }
             (regs, [next, None])
         }
@@ -532,6 +531,31 @@ mod tests {
                 "a load-acquire",
                 [r1, &[mov(2, 1), i(0xdb, 2, 10, -8, 0x100)], &tail(2, 1)].concat(),
                 vec![None],
+            ),
+            (
+                "an atomic add keeps its source",
+                [r1, &[mov(2, 1), i(0xdb, 10, 2, -8, 0x00)], &tail(2, 1)].concat(),
+                vec![s],
+            ),
+            (
+                "a fetching add",
+                [r1, &[mov(2, 1), i(0xdb, 10, 2, -8, 0x01)], &tail(2, 1)].concat(),
+                vec![None],
+            ),
+            (
+                "a compare-and-exchange",
+                [
+                    r1,
+                    &[mov(0, 1), mov(2, 1), i(0xdb, 10, 2, -8, 0xf1)],
+                    &tail(0, 1),
+                ]
+                .concat(),
+                vec![None],
+            ),
+            (
+                "a store-release",
+                [r1, &[mov(2, 1), i(0xdb, 10, 2, -8, 0x110)], &tail(2, 1)].concat(),
+                vec![s],
             ),
             (
                 "a pointer",

@@ -232,6 +232,139 @@ fn an_epoll_lists_a_realtime_timerfd_a_set_expired_at_the_set() {
     assert_eq!((first, second), (2, 1));
 }
 
+/// `timer_create(clock, sevp, &id)` with `sevp` SIGEV_NONE, or none (a
+/// SIGALRM to the process), giving the timer's ID.
+fn posix_timer(f: &mut Fixture, clock: u64, signal: bool) -> u64 {
+    let (id, sev) = (DATA + 0x300, DATA + 0x340);
+    f.mem.write_u64(GuestAddr(sev), 0).unwrap();
+    f.mem.write_u64(GuestAddr(sev + 8), 1 << 32).unwrap(); // SIGEV_NONE
+    let sevp = if signal { 0 } else { sev };
+    assert_eq!(f.ret(nr::TIMER_CREATE, &[clock, sevp, id]), 0);
+    u64::from(f.mem.read_u64(GuestAddr(id)).unwrap() as u32)
+}
+/// `timer_settime(timer, flags, {interval, value}, NULL)`.
+fn posix_arm(f: &mut Fixture, timer: u64, flags: u64, interval: u64, value: u64) {
+    let spec = DATA + 0x380;
+    timer_spec(f, spec, interval, value);
+    assert_eq!(f.ret(nr::TIMER_SETTIME, &[timer, flags, spec, 0]), 0);
+}
+/// The seconds `timer_gettime` gives as left.
+fn posix_left(f: &mut Fixture, timer: u64) -> u64 {
+    let state = DATA + 0x3c0;
+    assert_eq!(f.ret(nr::TIMER_GETTIME, &[timer, state]), 0);
+    f.mem.read_u64(GuestAddr(state + 16)).unwrap()
+}
+
+/// An absolute `CLOCK_REALTIME` POSIX timer expires when the realtime clock
+/// reaches it, as Linux's hrtimer on the realtime base does, whatever set
+/// of the clock came between: a set back puts it off.
+#[test]
+fn an_absolute_realtime_posix_timer_follows_a_set_of_the_clock() {
+    let mut f = fixture();
+    let timer = posix_timer(&mut f, 0, false);
+    let at = realtime(&f) + HOUR;
+    posix_arm(&mut f, timer, ABSTIME, 0, at);
+    assert_eq!(posix_left(&mut f, timer), 3600);
+    set_realtime(&f, -(HOUR as i64));
+    assert_eq!(posix_left(&mut f, timer), 7200);
+    set_realtime(&f, 2 * HOUR as i64);
+    assert_eq!(posix_left(&mut f, timer), 0);
+}
+
+/// A set past an absolute `CLOCK_REALTIME` timer sends its signal at once,
+/// and a periodic one counts as overruns the periods the set went past,
+/// as `hrtimer_forward` counts them from the new time.
+#[test]
+fn a_set_past_an_absolute_realtime_posix_timer_sends_its_signal() {
+    let mut f = fixture();
+    let (set, timeout) = (DATA + 0x400, DATA + 0x410);
+    let timer = posix_timer(&mut f, 0, true);
+    let at = realtime(&f) + HOUR;
+    posix_arm(&mut f, timer, ABSTIME, HOUR / 6, at);
+    f.mem.write_u64(GuestAddr(set), 1 << 13).unwrap(); // SIGALRM
+    f.mem.write_u64(GuestAddr(timeout), 0).unwrap();
+    f.mem.write_u64(GuestAddr(timeout + 8), 0).unwrap();
+    assert_eq!(
+        f.ret(nr::RT_SIGTIMEDWAIT, &[set, 0, timeout, 8]),
+        errno(Errno::EAGAIN)
+    );
+    set_realtime(&f, 2 * HOUR as i64);
+    assert_eq!(f.ret(nr::RT_SIGTIMEDWAIT, &[set, 0, timeout, 8]), 14);
+    // Seven periods have passed: one signal and six overruns.
+    assert_eq!(f.ret(nr::TIMER_GETOVERRUN, &[timer]), 6);
+}
+
+/// A relative timer on `CLOCK_TAI` stays on that clock, which a set of the
+/// realtime clock moves with it; one on `CLOCK_REALTIME` runs on the
+/// monotonic clock (`__hrtimer_setup`), which no set moves.
+#[test]
+fn a_set_moves_a_relative_tai_posix_timer_but_not_a_realtime_one() {
+    let mut f = fixture();
+    let tai = posix_timer(&mut f, 11, false);
+    let real = posix_timer(&mut f, 0, false);
+    posix_arm(&mut f, tai, 0, 0, HOUR);
+    posix_arm(&mut f, real, 0, 0, HOUR);
+    set_realtime(&f, (HOUR / 2) as i64);
+    assert_eq!(posix_left(&mut f, tai), 1800);
+    assert_eq!(posix_left(&mut f, real), 3600);
+}
+
+/// A relative `clock_nanosleep` on `CLOCK_REALTIME` sleeps on the monotonic
+/// clock, as Linux turns every relative realtime timer into a monotonic
+/// one: a set back while it sleeps does not make it longer.
+#[test]
+fn a_relative_realtime_clock_nanosleep_is_not_moved_by_a_set() {
+    let mut f = fixture();
+    let req = DATA + 0x440;
+    f.mem.write_u64(GuestAddr(req), 1).unwrap();
+    f.mem.write_u64(GuestAddr(req + 8), 0).unwrap();
+    // The realtime clock is set an hour back once the sleep has begun.
+    let host = Arc::downgrade(&f.host);
+    let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    f.host.hold_jumps(Arc::new(move || {
+        if let Some(host) = host.upgrade()
+            && !done.swap(true, std::sync::atomic::Ordering::SeqCst)
+        {
+            let now = paludarium_host::Host::clock(&*host, paludarium_host::ClockId::Realtime)
+                .unwrap();
+            host.set_clock(paludarium_host::ClockId::Realtime, now - HOUR);
+        }
+        (0, 0)
+    }));
+    let start = monotonic(&f);
+    assert_eq!(f.ret(230, &[0, 0, req, 0]), 0); // clock_nanosleep
+    let slept = monotonic(&f) - start;
+    assert!((1_000_000_000..2_000_000_000).contains(&slept), "{slept}");
+}
+
+/// A `SIGEV_NONE` timer on the realtime clock is never armed on Linux, so a
+/// one-shot one that a set went past shows time left again once the clock
+/// is set back before it (`common_timer_get` reads it from its expiry).
+#[test]
+fn a_set_back_shows_time_left_again_on_a_sigev_none_realtime_timer() {
+    let mut f = fixture();
+    let timer = posix_timer(&mut f, 0, false);
+    let at = realtime(&f) + HOUR / 12;
+    posix_arm(&mut f, timer, ABSTIME, 0, at);
+    // One that sends a signal, far off, has the expiry look at the clock.
+    let far = posix_timer(&mut f, 0, true);
+    let later = realtime(&f) + 10 * HOUR;
+    posix_arm(&mut f, far, ABSTIME, 0, later);
+    set_realtime(&f, HOUR as i64);
+    // A look at the timers, as a wait makes, finds nothing to expire.
+    let (set, timeout) = (DATA + 0x400, DATA + 0x410);
+    f.mem.write_u64(GuestAddr(set), 1 << 13).unwrap();
+    f.mem.write_u64(GuestAddr(timeout), 0).unwrap();
+    f.mem.write_u64(GuestAddr(timeout + 8), 0).unwrap();
+    assert_eq!(
+        f.ret(nr::RT_SIGTIMEDWAIT, &[set, 0, timeout, 8]),
+        errno(Errno::EAGAIN)
+    );
+    assert_eq!(posix_left(&mut f, timer), 0);
+    set_realtime(&f, -(HOUR as i64));
+    assert_eq!(posix_left(&mut f, timer), 300);
+}
+
 /// A one-shot timer that has expired keeps its expiry, which
 /// `timerfd_gettime` counts from (Linux's `timerfd_get_remaining`, never
 /// below 0): once the realtime clock is set back before it, an absolute

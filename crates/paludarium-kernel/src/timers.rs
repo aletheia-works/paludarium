@@ -1,6 +1,9 @@
 //! POSIX per-process timers (`timer_create` and family). Deadlines of the
-//! wall clocks are kept on the monotonic clock, and a `CLOCK_REALTIME`
-//! timer's is converted when armed. Those of the boot-time clocks are kept
+//! wall clocks are kept on the monotonic clock, but for those Linux keeps
+//! on the realtime clock: an absolute expiry on any of them, and a relative
+//! one on `CLOCK_REALTIME_ALARM` or `CLOCK_TAI` ([`PosixTimer::wall`]); a
+//! relative `CLOCK_REALTIME` timer runs on the monotonic clock, as Linux's
+//! `__hrtimer_setup` makes it. Those of the boot-time clocks are kept
 //! on the boot-time clock, so that a suspension of the host counts towards
 //! them. Those of the CPU-time clocks are kept in that CPU time, as Linux's
 //! `cpu_timer` expiry is.
@@ -58,6 +61,12 @@ pub(crate) struct PosixTimer {
     /// SIGEV_THREAD_ID: the thread the signal goes to (Linux's `it_pid`).
     pub thread: Option<crate::processes::TaskRef>,
     pub value: u64,
+    /// Whether this arming's deadline is on the realtime clock, which a
+    /// set of the host's clock moves it with, rather than on the monotonic
+    /// one: a `CLOCK_REALTIME`-family timer armed with `TIMER_ABSTIME`, or
+    /// relative on `CLOCK_REALTIME_ALARM` or `CLOCK_TAI`, which
+    /// `alarm_timer_arm` and the TAI hrtimer base keep on their clock.
+    pub wall: bool,
     pub deadline: Option<u64>,
     pub interval: u64,
     /// Expirations missed while the previous signal was still pending.
@@ -190,16 +199,27 @@ impl Timers {
             .is_some_and(|timer| timer.seq == signal.seq)
     }
     /// The next deadline on the monotonic clock, the boot-time clock being
-    /// `suspended` ahead of it.
-    pub(crate) fn next_deadline(&self, suspended: u64) -> Option<u64> {
+    /// `suspended` ahead of it and the realtime clock `real` (which may be
+    /// behind).
+    pub(crate) fn next_deadline(&self, suspended: u64, real: i64) -> Option<u64> {
         self.table
             .values()
-            .filter(|t| !t.clock.is_cpu())
+            .filter(|t| !t.clock.is_cpu() && !(t.wall && t.signal.is_none()))
             .filter_map(|t| match t.clock {
                 TimerClock::Boottime => t.deadline.map(|d| d.saturating_sub(suspended)),
+                _ if t.wall => t
+                    .deadline
+                    .map(|d| d.saturating_add_signed(real.saturating_neg())),
                 _ => t.deadline,
             })
             .min()
+    }
+    /// Whether a timer whose deadline is on the realtime clock is armed to
+    /// send a signal, so that a set of the clock has to be looked for.
+    pub(crate) fn wall_armed(&self) -> bool {
+        self.table
+            .values()
+            .any(|t| t.wall && t.deadline.is_some() && t.signal.is_some())
     }
     /// The next deadline on the boot-time clock of a timer that sends a
     /// signal.
@@ -248,8 +268,8 @@ impl Timers {
         )
     }
     /// Queues the signal of every timer due at `now`, on the monotonic
-    /// clock, or at `now` and `suspended` on the boot-time clock, into
-    /// `pending`. An
+    /// clock, at `now` and `suspended` on the boot-time clock, or at `now`
+    /// and `real` on the realtime clock, into `pending`. An
     /// expiry while the timer's last signal is still pending counts as an
     /// overrun of that signal instead, as on Linux. The signals of
     /// SIGEV_THREAD_ID timers are returned with their thread instead, for
@@ -263,13 +283,18 @@ impl Timers {
         &mut self,
         pending: &mut ThreadState,
         now: u64,
-        suspended: u64,
+        (suspended, real): (u64, i64),
         queues: impl Fn(i32, Option<u32>) -> bool,
     ) -> Vec<Directed> {
         self.expire_by(
             pending,
             |timer| match timer.clock {
                 TimerClock::Boottime => Some(now.saturating_add(suspended)),
+                // A `SIGEV_NONE` one is never armed on Linux, so nothing
+                // expires it: it is looked at as it is read, which a set of
+                // the clock back can show it time left again by.
+                _ if timer.wall && timer.signal.is_none() => None,
+                _ if timer.wall => Some(now.saturating_add_signed(real)),
                 clock => (!clock.is_cpu()).then_some(now),
             },
             queues,

@@ -1453,10 +1453,10 @@ paludarium は、まだ若いプロジェクトです。次のことは、今は
     前に見てからの時間の 1000 分の 1 未満の設定には気づきません。Linux はどの設定でも
     `TFD_TIMER_CANCEL_ON_SET` の timerfd を取り消します。ブラウザーはページに時計の設定を
     知らせないので、WebAssembly は比べる形のままです。macOS と Windows では、ホスト自身の
-    設定の知らせを使う予定です。`CLOCK_REALTIME` の絶対時刻の POSIX タイマー（`timer_settime`）は、
-    設定したときから単調時計で持つので、時計が設定されても動きません。`CLOCK_REALTIME_ALARM` と
-    `CLOCK_TAI` の相対時刻のタイマーも動きません。Linux はどちらも動かします。`CLOCK_REALTIME` の
-    相対時刻の `clock_nanosleep` は設定で動きますが、Linux は単調時計で動かします。ホストが
+    設定の知らせを使う予定です。realtime の時計で持つ POSIX タイマー（絶対時刻のものと、
+    `CLOCK_REALTIME_ALARM` か `CLOCK_TAI` の相対時刻のもの）は、動いている間ホストのスレッドが
+    10 ms ごとに時計を見るので、設定に 10 ms 以内に気づきます。そのスレッドのない WebAssembly
+    では、プロセスが次にタイマーを見るときに気づきます。Linux は時計が設定されたときに満了させます。ホストが
     サスペンドしたとき、epoll が後で気づいた `CLOCK_BOOTTIME` の timerfd の満了は、前に見たときに
     タイマーの時計が単調時計からどれだけ進んでいたかで準備リストに並べますが、Linux はその時刻に
     並べます。timerfd の ioctl `TFD_IOC_SET_TICKS` はありません。実装中です。ゲストも CI の

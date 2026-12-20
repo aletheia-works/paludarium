@@ -1623,7 +1623,24 @@ fn itimerspec(interval: u64, remaining: u64) -> [u64; 4] {
 }
 
 /// What `timer_gettime` reports: the interval and the time to the next expiry.
-fn timer_state(timer: &crate::timers::PosixTimer, now: u64) -> [u64; 4] {
+fn timer_state(timer: &mut crate::timers::PosixTimer, now: u64) -> [u64; 4] {
+    // A `SIGEV_NONE` timer kept on the realtime clock, which nothing
+    // expires, is moved on by its interval as it is read, and once a
+    // one-shot one has come it shows none left, as Linux's
+    // `common_timer_get` does; one that sends a signal shows 1 ns while its
+    // signal is to come.
+    if timer.wall
+        && timer.signal.is_none()
+        && let Some(expires) = timer.deadline.filter(|&d| now >= d)
+    {
+        if timer.interval == 0 {
+            return itimerspec(0, 0);
+        }
+        let n = (now - expires) / timer.interval + 1;
+        timer.deadline = n
+            .checked_mul(timer.interval)
+            .and_then(|delta| expires.checked_add(delta));
+    }
     let remaining = timer.deadline.map_or(0, |d| d.saturating_sub(now).max(1));
     itimerspec(timer.interval, remaining)
 }
@@ -1737,9 +1754,12 @@ fn set_cpu_timer(
 /// new value, find the timer, set it, then write the old value out. As
 /// Linux's `common_timer_set`, it looks at no flag but `TIMER_ABSTIME`, takes
 /// the value and the interval up to `KTIME_MAX`, and a relative expiry past
-/// it stops there (`ktime_add_safe`). A `CLOCK_REALTIME` timer's expiry
-/// is kept on the monotonic clock, and a boot-time clock's on the
-/// boot-time clock. An absolute expiry is on the caller's time namespace's
+/// it stops there (`ktime_add_safe`). A relative `CLOCK_REALTIME` timer's
+/// expiry is kept on the monotonic clock, as Linux's `__hrtimer_setup`
+/// keeps every relative realtime hrtimer; an absolute one on a
+/// realtime-family clock, and a relative one on `CLOCK_REALTIME_ALARM` or
+/// `CLOCK_TAI`, on the realtime clock, which a set moves them with; and a
+/// boot-time clock's on the boot-time clock. An absolute expiry is on the caller's time namespace's
 /// clock.
 fn sys_timer_settime(c: &mut Context<'_>, a: [u64; 6]) -> Outcome {
     outcome((|| {
@@ -1776,16 +1796,30 @@ fn sys_timer_settime(c: &mut Context<'_>, a: [u64; 6]) -> Outcome {
         }
         let offsets = time_offsets(c);
         c.group.note_suspended(mono, boot);
+        let base_of = |clock| match clock {
+            crate::timers::TimerClock::Boottime => boot,
+            _ => mono,
+        };
+        let mut wall = false;
         let old = c.group.with_timers(c.process, |timers| {
             let timer = timers.get_mut(timer_id(a[0]))?;
+            let old = timer_state(
+                timer,
+                if timer.wall {
+                    real
+                } else {
+                    base_of(timer.clock)
+                },
+            );
+            timer.wall = timer.clock == crate::timers::TimerClock::Realtime
+                && (a[1] & TIMER_ABSTIME != 0 || timer.shown.clock != 0);
             // The clock the deadline is kept on, and the one an absolute
             // expiry is given on.
             let (base, now) = match timer.clock {
+                _ if timer.wall => (real, real),
                 crate::timers::TimerClock::Realtime => (mono, real),
-                crate::timers::TimerClock::Boottime => (boot, boot),
-                _ => (mono, mono),
+                clock => (base_of(clock), base_of(clock)),
             };
-            let old = timer_state(timer, base);
             timer.deadline = (value != 0).then(|| {
                 let delay = if a[1] & TIMER_ABSTIME != 0 {
                     crate::namespaces::host_time(offsets, timer.shown.clock, value)
@@ -1802,13 +1836,16 @@ fn sys_timer_settime(c: &mut Context<'_>, a: [u64; 6]) -> Outcome {
             // drops one of an earlier setting.
             timer.aside = None;
             timer.seq = timer.seq.wrapping_add(1);
+            wall = timer.wall && value != 0 && timer.signal.is_some();
             Ok::<_, Errno>(old)
         })?;
-        if clock == crate::timers::TimerClock::Boottime
-            && value != 0
-            && let Some(view) = c.processes.view(c.process.pid)
-        {
-            view.group.watch_suspension(c.shared_host);
+        if let Some(view) = c.processes.view(c.process.pid) {
+            if clock == crate::timers::TimerClock::Boottime && value != 0 {
+                view.group.watch_clocks(c.shared_host);
+            }
+            if wall {
+                view.group.arm_wall(c.shared_host, (mono, real));
+            }
         }
         if a[3] != 0 {
             write_words(c.mem, a[3], &old)?;
@@ -1833,8 +1870,14 @@ fn sys_timer_gettime(c: &mut Context<'_>, a: [u64; 6]) -> Outcome {
         } else {
             Some(mono)
         };
+        // A timer kept on the realtime clock counts its time left on it.
+        let real = match clock {
+            crate::timers::TimerClock::Realtime => c.host.clock(ClockId::Realtime)?,
+            _ => 0,
+        };
         let state = c.group.with_timers(c.process, |timers| {
             timers.get_mut(timer_id(a[0])).map(|t| match now {
+                Some(_) if t.wall => timer_state(t, real),
                 Some(now) if !clock.is_cpu() => timer_state(t, now),
                 Some(now) if t.deadline.is_some() => {
                     let left = cpu_timer_left(t, now);
@@ -2038,6 +2081,11 @@ fn sys_clock_nanosleep(c: &mut Context<'_>, a: [u64; 6]) -> Outcome {
     }
     let clock = match id_value {
         2 => SleepClock::ProcessCpu,
+        // A relative sleep on CLOCK_REALTIME runs on the monotonic clock,
+        // which a set of the realtime clock does not move, as Linux's
+        // `__hrtimer_setup` turns every relative realtime hrtimer into a
+        // monotonic one; CLOCK_REALTIME_ALARM and CLOCK_TAI keep theirs.
+        0 if a[1] & 1 == 0 => SleepClock::Host(ClockId::Monotonic),
         id => match timer_clock(u64::from(id as u32), Errno::EOPNOTSUPP) {
             Ok(id) => SleepClock::Host(id),
             Err(e) => return err(e),

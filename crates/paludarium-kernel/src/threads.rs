@@ -235,10 +235,19 @@ pub struct ThreadGroup {
     /// one: the time the host was suspended, which the POSIX timers on the
     /// boot-time clocks are converted by ([`Self::note_suspended`]).
     suspended: AtomicU64,
-    /// Whether a thread watches for a suspension of the host to end while
-    /// a POSIX timer on a boot-time clock is armed
-    /// ([`Self::watch_suspension`]).
-    suspension_watched: std::sync::atomic::AtomicBool,
+    /// How far the realtime clock was last seen ahead of the monotonic one
+    /// (behind if negative), which the POSIX timers kept on the realtime
+    /// clock are converted by ([`Self::note_realtime`]).
+    real: std::sync::atomic::AtomicI64,
+    /// Whether a POSIX timer kept on the realtime clock is armed to send a
+    /// signal ([`crate::timers::Timers::wall_armed`]), and the host whose
+    /// realtime clock the expiry then looks at.
+    wall_armed: std::sync::atomic::AtomicBool,
+    wall_host: std::sync::OnceLock<Arc<dyn paludarium_host::Host>>,
+    /// Whether a thread watches the host's clocks while a POSIX timer on a
+    /// boot-time clock, or one kept on the realtime clock, is armed
+    /// ([`Self::watch_clocks`]).
+    clocks_watched: std::sync::atomic::AtomicBool,
     /// The threads sleeping on the process's CPU clock ([`CpuSleep`]).
     cpu_sleepers: std::sync::atomic::AtomicUsize,
     /// The processes with a POSIX timer armed on this one's CPU time, which
@@ -396,7 +405,10 @@ impl Default for ThreadGroup {
             cpu_timers_armed: std::sync::atomic::AtomicBool::new(false),
             posix_cpu_armed: std::sync::atomic::AtomicBool::new(false),
             suspended: AtomicU64::new(0),
-            suspension_watched: std::sync::atomic::AtomicBool::new(false),
+            real: std::sync::atomic::AtomicI64::new(0),
+            wall_armed: std::sync::atomic::AtomicBool::new(false),
+            wall_host: std::sync::OnceLock::new(),
+            clocks_watched: std::sync::atomic::AtomicBool::new(false),
             cpu_sleepers: std::sync::atomic::AtomicUsize::new(0),
             cpu_watchers: Mutex::default(),
             cpu_watched_as: Mutex::default(),
@@ -1606,7 +1618,51 @@ impl ThreadGroup {
         self.timers
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .next_deadline(self.suspended.load(Ordering::SeqCst))
+            .next_deadline(
+                self.suspended.load(Ordering::SeqCst),
+                self.real.load(Ordering::SeqCst),
+            )
+    }
+    /// Keeps how far the realtime clock `real` is ahead of the monotonic
+    /// clock `mono`, read one after the other. A change of 1 ms or more is
+    /// a set of the clock, and every wait looks at the deadlines again; a
+    /// smaller one (slewing, or the time between the two reads) is kept
+    /// without waking them.
+    pub(crate) fn note_realtime(&self, mono: u64, real: u64) {
+        const SKEW: i64 = 1_000_000;
+        let offset = paludarium_host::offset_of(real, mono);
+        let kept = self.real.swap(offset, Ordering::SeqCst);
+        if offset.abs_diff(kept) >= SKEW as u64 {
+            self.timers_changed();
+        }
+    }
+    /// Notes that a POSIX timer kept on the realtime clock of `host` was
+    /// armed to send a signal, at `mono` and `real`: the expiry looks at
+    /// the realtime clock from then on, and a thread watches it
+    /// ([`Self::watch_clocks`]).
+    pub(crate) fn arm_wall(
+        self: &Arc<Self>,
+        host: &Arc<dyn paludarium_host::Host>,
+        (mono, real): (u64, u64),
+    ) {
+        let _ = self.wall_host.set(Arc::clone(host));
+        self.note_realtime(mono, real);
+        self.wall_armed.store(true, Ordering::SeqCst);
+        self.watch_clocks(host);
+    }
+    /// The realtime clock's offset from the monotonic one at `now`, looked
+    /// at again while a timer kept on it is armed, so that an expiry sees a
+    /// set of the clock as Linux's `clock_was_set` makes the hrtimers see
+    /// it: in WebAssembly, which has no thread to watch it, this is where
+    /// a set is noticed.
+    fn real_offset(&self, now: u64) -> i64 {
+        if self.wall_armed.load(Ordering::SeqCst)
+            && let Some(host) = self.wall_host.get()
+            && let Ok(real) = host.clock(ClockId::Realtime)
+        {
+            self.note_realtime(now, real);
+        }
+        self.real.load(Ordering::SeqCst)
     }
     /// Keeps how far the boot-time clock `boot` is ahead of the monotonic
     /// clock `mono`, read one after the other; if that grew by 1 ms or
@@ -1632,61 +1688,60 @@ impl ThreadGroup {
             }
         }
     }
-    /// While a POSIX timer on a boot-time clock is armed to send a signal,
-    /// a thread of the host's looks at the clocks every 10 ms, as a wait
-    /// does ([`crate::deadlines`]), and once a suspension of the host has
-    /// ended, wakes the process's waits, whose deadlines it moves earlier
-    /// ([`Self::note_suspended`]): a timer due by then expires as the host
-    /// resumes, as Linux's `alarmtimer` and boot-time hrtimers do. The
-    /// waits themselves run on the monotonic clock, which a suspension
-    /// stops. WebAssembly has no suspension to see, as its boot-time clock
-    /// is the monotonic one.
-    pub(crate) fn watch_suspension(self: &Arc<Self>, host: &Arc<dyn paludarium_host::Host>) {
-        if cfg!(target_arch = "wasm32") || self.suspension_watched.swap(true, Ordering::SeqCst) {
+    /// While a POSIX timer on a boot-time clock, or one kept on the
+    /// realtime clock, is armed to send a signal, a thread of the host's
+    /// looks at the clocks every 10 ms, as a wait does
+    /// ([`crate::deadlines`]). Once a suspension of the host has ended, or
+    /// the realtime clock was set, it wakes the process's waits, whose
+    /// deadlines it moves ([`Self::note_suspended`],
+    /// [`Self::note_realtime`]): a timer due by then expires as the host
+    /// resumes or as the clock is set, as Linux's `alarmtimer`, boot-time
+    /// and realtime hrtimers do. The waits themselves run on the monotonic
+    /// clock, which neither moves. WebAssembly has no thread to spare: its
+    /// boot-time clock is the monotonic one, and its expiries look at the
+    /// realtime clock themselves ([`Self::real_offset`]).
+    pub(crate) fn watch_clocks(self: &Arc<Self>, host: &Arc<dyn paludarium_host::Host>) {
+        if cfg!(target_arch = "wasm32") || self.clocks_watched.swap(true, Ordering::SeqCst) {
             return;
         }
         let group = Arc::downgrade(self);
         let host = Arc::clone(host);
         let started = std::thread::Builder::new()
-            .name("suspension".into())
+            .name("clocks".into())
             .spawn(move || {
                 loop {
                     std::thread::sleep(std::time::Duration::from_millis(10));
                     let Some(group) = group.upgrade() else { return };
-                    let armed = group
-                        .timers
-                        .lock()
-                        .unwrap_or_else(PoisonError::into_inner)
-                        .next_boot_deadline()
-                        .is_some();
-                    if !armed || group.status().is_some() {
-                        group.suspension_watched.store(false, Ordering::SeqCst);
+                    let armed = || {
+                        let timers = group.timers.lock().unwrap_or_else(PoisonError::into_inner);
+                        (timers.next_boot_deadline().is_some(), timers.wall_armed())
+                    };
+                    let (boot_armed, wall_armed) = armed();
+                    if !(boot_armed || wall_armed) || group.status().is_some() {
+                        group.clocks_watched.store(false, Ordering::SeqCst);
                         // A timer armed as this one stopped watching starts
                         // none of its own.
-                        let again = group
-                            .timers
-                            .lock()
-                            .unwrap_or_else(PoisonError::into_inner)
-                            .next_boot_deadline()
-                            .is_some();
-                        if !again
+                        let (boot_again, wall_again) = armed();
+                        if !(boot_again || wall_again)
                             || group.status().is_some()
-                            || group.suspension_watched.swap(true, Ordering::SeqCst)
+                            || group.clocks_watched.swap(true, Ordering::SeqCst)
                         {
                             return;
                         }
                         continue;
                     }
-                    if let (Ok(mono), Ok(boot)) = (
-                        host.clock(ClockId::Monotonic),
-                        host.clock(ClockId::Boottime),
-                    ) {
-                        group.note_suspended(mono, boot);
+                    if let Ok(mono) = host.clock(ClockId::Monotonic) {
+                        if boot_armed && let Ok(boot) = host.clock(ClockId::Boottime) {
+                            group.note_suspended(mono, boot);
+                        }
+                        if wall_armed && let Ok(real) = host.clock(ClockId::Realtime) {
+                            group.note_realtime(mono, real);
+                        }
                     }
                 }
             });
         if started.is_err() {
-            self.suspension_watched.store(false, Ordering::SeqCst);
+            self.clocks_watched.store(false, Ordering::SeqCst);
         }
     }
     #[cfg(test)]
@@ -1868,6 +1923,8 @@ impl ThreadGroup {
                     .collect();
                 (process, threads, runner)
             });
+        // Before the locks, as a set it notices wakes the waits.
+        let real = self.real_offset(now);
         let mut pending = self
             .process_pending
             .lock()
@@ -1883,9 +1940,10 @@ impl ThreadGroup {
         };
         let mut timers = self.timers.lock().unwrap_or_else(PoisonError::into_inner);
         let suspended = self.suspended.load(Ordering::SeqCst);
-        let mut directed = timers.expire(&mut pending, now, suspended, |number, thread| {
+        let mut directed = timers.expire(&mut pending, now, (suspended, real), |number, thread| {
             self.timer_queues(number, thread, wall)
         });
+        self.wall_armed.store(timers.wall_armed(), Ordering::SeqCst);
         let running = pending.pending.len();
         if let Some((process, threads, runner)) = &cpu {
             // A thread's clock's timers run out on that thread alone.

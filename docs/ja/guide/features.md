@@ -7871,8 +7871,14 @@ master の動作を確かめており、本物のカーネルとは比べてい�
   スレッドが終わったあとは、`timer_settime` は `ESRCH` を返し、`timer_gettime` は何も
   示しません。ほかの時計では、Linux の `common_timer_set` と同じく、`timer_settime` は
   `flags` のうち `TIMER_ABSTIME` しか見ず、値と間隔は `KTIME_MAX` で頭打ちにし、相対時間で
-  `KTIME_MAX` を超える満了もそこで止めます。相対時間の `CLOCK_REALTIME` のタイマーは
-  単調時計で数えます。タイマーは
+  `KTIME_MAX` を超える満了もそこで止めます。相対時間の `CLOCK_REALTIME` のタイマーと、その時計の
+  相対時間の `clock_nanosleep` は、Linux が相対時間の realtime の hrtimer をすべて単調時計の
+  ものにするのと同じく単調時計で数えるので、ホストの realtime の時計を設定してもどちらも
+  動きません。realtime 系の時計の絶対時刻のタイマーと、`CLOCK_REALTIME_ALARM` か `CLOCK_TAI`
+  の相対時間のタイマーは realtime の時計で数えます。時計を戻すと遅れ、越えて進めるとシグナルを
+  送り、周期のあるタイマーは設定で越えた周期をオーバーランに数えます。Linux が動かさない
+  `SIGEV_NONE` のタイマーは読むときだけ見るので、満了した一度きりのタイマーも、時計を戻すと
+  また残り時間を示します。タイマーは
   `fork` では受け継がれず、`execve` で消えます。`rt_sigtimedwait` は、プロセス全体に
   届いてブロックされているシグナルも受け取ります。
 

@@ -1848,12 +1848,12 @@ still follow 7.0 and are moving to master
     look, is not seen, where Linux cancels a `TFD_TIMER_CANCEL_ON_SET`
     timerfd for any set. A browser tells a page of no set of its clock, so
     WebAssembly keeps the comparison; on macOS and Windows the host's own
-    notices of a set are to be used. An absolute `CLOCK_REALTIME` POSIX
-    timer (`timer_settime`) is kept on the monotonic clock from when it is
-    armed, so a set does not move it, and neither does a set move a
-    relative one on `CLOCK_REALTIME_ALARM` or `CLOCK_TAI`, where Linux moves
-    both; a relative `clock_nanosleep` on `CLOCK_REALTIME` is moved by a
-    set, where Linux runs it on the monotonic clock. When the host is
+    notices of a set are to be used. A POSIX timer kept on the realtime
+    clock (an absolute one, or a relative one on `CLOCK_REALTIME_ALARM` or
+    `CLOCK_TAI`) sees a set within 10 ms, as a thread of the host's looks
+    at the clock that often while one is armed; in WebAssembly, which has
+    no such thread, it sees it as the process next looks at its timers,
+    where Linux fires it as the clock is set. When the host is
     suspended, a `CLOCK_BOOTTIME` timerfd's expiry that an epoll notices
     later is placed on its ready list by how far the timer's clock was
     ahead of the monotonic one when it was last looked at, where Linux

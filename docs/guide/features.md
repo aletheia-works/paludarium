@@ -9413,8 +9413,16 @@ kernel.
   `timer_gettime` shows nothing. On the other clocks, as Linux's
   `common_timer_set`, `timer_settime` looks at no flag but `TIMER_ABSTIME`
   and takes the value and the interval up to `KTIME_MAX`, and a relative
-  expiry past `KTIME_MAX` stops there; a relative `CLOCK_REALTIME` timer
-  counts on the monotonic clock. Timers are
+  expiry past `KTIME_MAX` stops there. A relative `CLOCK_REALTIME` timer,
+  and a relative `clock_nanosleep` on it, count on the monotonic clock, as
+  Linux turns every relative realtime hrtimer into a monotonic one, so a
+  set of the host's realtime clock moves neither. An absolute timer on a
+  realtime-family clock, and a relative one on `CLOCK_REALTIME_ALARM` or
+  `CLOCK_TAI`, count on the realtime clock: a set back puts one off, and a
+  set past one sends its signal, a periodic one counting the periods the
+  set went past as overruns. A `SIGEV_NONE` one, which Linux never arms,
+  is looked at only as it is read, so a set back shows a one-shot one that
+  had come time left again. Timers are
   not inherited by `fork` and are deleted by `execve`. `rt_sigtimedwait` also
   takes blocked signals pending for the whole process.
 

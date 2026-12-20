@@ -392,7 +392,9 @@ pub(crate) struct Usage {
     /// Grows only, under [`Self::time`]'s lock.
     cpu: std::sync::atomic::AtomicU64,
     /// Whether the thread is a deadline task, whose waits bring its
-    /// deadline up to date as they return ([`waits::Deadline`]).
+    /// deadline up to date as they return ([`waits::Deadline`]), and which
+    /// waits out the rest of its period once its runtime has run out
+    /// ([`waits::throttle`]).
     pub(crate) deadline: std::sync::atomic::AtomicBool,
     /// What of [`Self::cpu`] the thread's own accounts took as system time
     /// ([`account_cpu`]), never more: grows only, under [`Self::time`]'s
@@ -474,16 +476,16 @@ fn monotonic(host: &dyn Host) -> u64 {
 }
 
 /// The fewest instructions a run is given while a sampling clock counts
-/// its thread ([`Kernel::run_budget`]).
+/// its thread, or while it is a deadline task ([`Kernel::run_budget`]).
 pub const PACE_FLOOR: u64 = 5_000;
 
-/// How far a thread runs while a sampling clock counts it
-/// ([`Kernel::run_budget`]).
+/// How far a thread runs while a sampling clock counts it or while it is a
+/// deadline task ([`Kernel::run_budget`]).
 #[derive(Debug, Default)]
 struct Pace {
     /// The nanoseconds of the thread's CPU time until the first sampling
-    /// clock that counts it fires, as of its last checkpoint: `None` with
-    /// none.
+    /// clock that counts it fires or, if sooner, until a deadline task's
+    /// runtime runs out, as of its last checkpoint: `None` with neither.
     due: Option<u64>,
     /// The instructions its current run was given, and its CPU time then.
     run: Option<(u64, u64)>,
@@ -2008,7 +2010,8 @@ impl Kernel {
 
     /// The instructions the thread is to run before its next checkpoint, at
     /// most `budget`. While a sampling `cpu-clock` or `task-clock` counts
-    /// it, the run ends about halfway to when the first of them is to fire,
+    /// it, or it is a deadline task with runtime left, the run ends about
+    /// halfway to when the first of them is to fire or the runtime runs out,
     /// at the rate the thread ran its last whole run at, so that each
     /// checkpoint has at most about one sample of each, with its own
     /// registers, though a run goes up to twice as slowly as the last. It

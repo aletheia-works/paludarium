@@ -127,13 +127,34 @@ fn awake(host: &dyn Host, now: u64, base: u64, asleep: u64) -> u64 {
 
 /// Thread `tid`, throttled, does not run until its next period starts at
 /// `until`, then has its runtime again. No signal ends the wait, as none
-/// runs a task that is not to run; it lasts a period at most.
+/// runs a task that is not to run (a kill waits for the period too); it
+/// lasts a period at most. A task made other than a deadline task meanwhile
+/// runs at once under its new policy, as Linux's replenishment then leaves
+/// it be: the wait looks at the policy every [`SIT_OUT_SLICE`].
 fn sit_out(host: &dyn Host, group: &ThreadGroup, tid: u32, base: u64, until: u64) {
     let asleep = crate::host_cpu_time(host).saturating_sub(base);
-    let _ = host.wait_until(ClockId::Monotonic, until, &AtomicBool::new(false));
+    loop {
+        let now = host.clock(ClockId::Monotonic).unwrap_or(until);
+        if now >= until {
+            break;
+        }
+        if !group.sched(tid).deadline_policy() {
+            return;
+        }
+        let slice = until.min(now.saturating_add(SIT_OUT_SLICE));
+        if host
+            .wait_until(ClockId::Monotonic, slice, &AtomicBool::new(false))
+            .is_err()
+        {
+            break;
+        }
+    }
     let now = host.clock(ClockId::Monotonic).unwrap_or(0);
     group.deadline_replenish(tid, now, awake(host, now, base, asleep));
 }
+
+/// How often a throttled task's wait looks at its policy, in nanoseconds.
+const SIT_OUT_SLICE: u64 = 1_000_000;
 
 /// Thread `tid` of `group`, a deadline task whose host's CPU clock read
 /// `base` as it started, comes back from the kernel or from a run of its
@@ -281,5 +302,17 @@ mod tests {
         assert_eq!(host.clock(ClockId::Monotonic), Ok(1100 * MS));
         let dl = group.sched(5).dl;
         assert_eq!((dl.deadline, dl.runtime), (1130 * MS, 8 * MS as i64));
+    }
+
+    /// A throttled task made other than a deadline task does not wait for
+    /// its next period: it runs under its new policy at once.
+    #[test]
+    fn a_task_leaving_the_class_stops_sitting_out() {
+        let host = RecordingHost::new();
+        let group = throttled_group(&host);
+        host.set_clock(ClockId::Monotonic, 1015 * MS);
+        group.change_sched(5, |sched| sched.policy = 0);
+        sit_out(&host, &group, 5, 1000 * MS, 1100 * MS);
+        assert_eq!(host.clock(ClockId::Monotonic), Ok(1015 * MS));
     }
 }

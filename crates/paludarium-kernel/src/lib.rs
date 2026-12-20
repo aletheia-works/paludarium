@@ -146,6 +146,7 @@ mod unix;
 mod userfaultfd;
 mod users;
 mod vsyscall;
+mod waits;
 mod write_hints;
 pub use processes::Processes;
 pub use threads::ThreadGroup;

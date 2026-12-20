@@ -6,6 +6,13 @@
    child of its own, which starts with no page. In a network namespace of its
    own, so as root. What prepares a row is told of only as it fails.
 
+   A transmit stamp that carries the datagram's payload holds the page too,
+   until the error queue is read; one of SOF_TIMESTAMPING_OPT_TSONLY holds
+   none. So does one of a TCP send's bytes, sent or acknowledged, after
+   they are read. Each row keeps to one CPU, as tcp-send-pages does: Linux
+   frees a read TCP buffer at once only on the CPU that allocated it, and on
+   another a little later (skb_attempt_defer_free).
+
    A datagram read before the TCP send is left out: Linux may free its
    buffer after the read returns (skb_attempt_defer_free), so the send finds
    the page held in some runs and not in others. */
@@ -23,6 +30,16 @@
 #include <sys/socket.h>
 #include <sys/wait.h>
 #include <unistd.h>
+
+/* <linux/net_tstamp.h>'s, which the guests' headers do not have: the
+   same values as Linux's uapi header. */
+#define SOF_TIMESTAMPING_TX_SOFTWARE (1 << 1)
+#define SOF_TIMESTAMPING_SOFTWARE (1 << 4)
+#define SOF_TIMESTAMPING_TX_ACK (1 << 9)
+#define SOF_TIMESTAMPING_OPT_TSONLY (1 << 11)
+#ifndef SO_TIMESTAMPING
+#define SO_TIMESTAMPING 37
+#endif
 
 #define AREA (1 << 20)
 
@@ -92,16 +109,75 @@ static ssize_t faulting(int fd, long hole, long len) {
 
 static void pause_a_little(void) { poll(NULL, 0, 20); }
 
-enum how { UNREAD, PEEKED, TO_NONE, AFTER_TCP_TO_NONE, AFTER_TCP_FAULTS, OTHER_TASK, THEN_TCP_THEN_READ };
+enum how {
+    UNREAD,
+    PEEKED,
+    TO_NONE,
+    AFTER_TCP_TO_NONE,
+    AFTER_TCP_FAULTS,
+    OTHER_TASK,
+    THEN_TCP_THEN_READ,
+    STAMPED,
+    STAMPED_ONLY,
+    STAMPED_THEN_ERRORS_READ,
+    TCP_STAMPED,
+    TCP_STAMPED_ONLY,
+    TCP_ACK_STAMPED,
+    TCP_STAMPED_THEN_ERRORS_READ,
+};
+
+/* Keeps this task on the CPU it is on. */
+static void one_cpu(void) {
+    cpu_set_t one;
+    CPU_ZERO(&one);
+    CPU_SET(sched_getcpu(), &one);
+    need(!sched_setaffinity(0, sizeof one, &one), "sched_setaffinity");
+}
+
+/* Asks for software transmit stamps as `how` says. */
+static void stamping(int fd, enum how how) {
+    int flags = SOF_TIMESTAMPING_SOFTWARE;
+    flags |= how == TCP_ACK_STAMPED ? SOF_TIMESTAMPING_TX_ACK : SOF_TIMESTAMPING_TX_SOFTWARE;
+    if (how == STAMPED_ONLY || how == TCP_STAMPED_ONLY) flags |= SOF_TIMESTAMPING_OPT_TSONLY;
+    need(!setsockopt(fd, SOL_SOCKET, SO_TIMESTAMPING, &flags, sizeof flags), "SO_TIMESTAMPING");
+}
+
+/* Reads one message of the error queue: how many bytes it held. */
+static ssize_t error_queue(int fd) {
+    char control[512];
+    struct iovec whole = {.iov_base = into, .iov_len = AREA};
+    struct msghdr message;
+    memset(&message, 0, sizeof message);
+    message.msg_control = control;
+    message.msg_controllen = sizeof control;
+    message.msg_iov = &whole;
+    message.msg_iovlen = 1;
+    return recvmsg(fd, &message, MSG_ERRQUEUE | MSG_DONTWAIT);
+}
 
 /* A child: a datagram of `len` bytes over `family` as `how` says, then a
    TCP send on connection B with a hole at 28672. */
 static void run(const char *name, int family, enum how how, long len, long hole) {
     int a, a_peer, b, b_peer, sender, receiver;
+    one_cpu();
     connection(&a, &a_peer);
     connection(&b, &b_peer);
-    datagrams(family, &sender, &receiver, how == TO_NONE || how == AFTER_TCP_TO_NONE);
+    datagrams(family, &sender, &receiver, how == TO_NONE || how == AFTER_TCP_TO_NONE || how >= STAMPED);
     printf("%s, %ld bytes:", name, len);
+    if (how >= TCP_STAMPED) {
+        /* A's bytes, stamped, then read. */
+        stamping(a, how);
+        show(send(a, area, len, MSG_DONTWAIT));
+        pause_a_little();
+        show(recv(a_peer, into, AREA, MSG_DONTWAIT));
+        if (how == TCP_STAMPED_THEN_ERRORS_READ) show(error_queue(a));
+        pause_a_little();
+        show(faulting(b, 28672, 28672 + 8192));
+        printf("\n");
+        fflush(stdout);
+        return;
+    }
+    if (how >= STAMPED) stamping(sender, how);
     if (how == AFTER_TCP_TO_NONE || how == AFTER_TCP_FAULTS) {
         show(send(a, area, 8192, MSG_DONTWAIT));
         pause_a_little();
@@ -119,6 +195,7 @@ static void run(const char *name, int family, enum how how, long len, long hole)
         show(send(sender, area, len, MSG_DONTWAIT));
     }
     pause_a_little();
+    if (how == STAMPED_THEN_ERRORS_READ) show(error_queue(sender));
     if (how == PEEKED) show(recv(receiver, into, AREA, MSG_PEEK | MSG_DONTWAIT));
     if (how == THEN_TCP_THEN_READ) {
         show(send(a, area, 4096, MSG_DONTWAIT));
@@ -166,5 +243,14 @@ int main(void) {
                20480);
     in_a_child("another task's IPv4 unread", AF_INET, OTHER_TASK, 20000, 0);
     in_a_child("IPv4 unread, 4096 unread on A, IPv4 read", AF_INET, THEN_TCP_THEN_READ, 20000, 0);
+    in_a_child("IPv4 to no socket, stamped", AF_INET, STAMPED, 20000, 0);
+    in_a_child("IPv4 to no socket, stamped alone", AF_INET, STAMPED_ONLY, 20000, 0);
+    in_a_child("IPv4 to no socket, stamped, its stamp read", AF_INET, STAMPED_THEN_ERRORS_READ, 20000,
+               0);
+    in_a_child("TCP on A, stamped, read", AF_INET, TCP_STAMPED, 8192, 0);
+    in_a_child("TCP on A, stamped alone, read", AF_INET, TCP_STAMPED_ONLY, 8192, 0);
+    in_a_child("TCP on A, stamped as acknowledged, read", AF_INET, TCP_ACK_STAMPED, 8192, 0);
+    in_a_child("TCP on A, stamped, read, its stamp read", AF_INET, TCP_STAMPED_THEN_ERRORS_READ, 8192,
+               0);
     return 0;
 }

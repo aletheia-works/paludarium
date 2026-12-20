@@ -621,14 +621,15 @@ fn wait(
         let end = now
             .saturating_add(10_000_000)
             .min(crate::signals::next_deadline(c.process).unwrap_or(u64::MAX));
-        let outcome = match c.host.wait_on(
+        let outcome = match crate::waits::on(
+            c.host,
             token,
             ticket,
             Some((ClockId::Monotonic, end)),
             c.cancellation,
         ) {
             Err(error) if error == Errno::ENOSYS => {
-                c.host.wait_until(ClockId::Monotonic, end, c.cancellation)
+                crate::waits::until(c.host, ClockId::Monotonic, end, c.cancellation)
             }
             outcome => outcome,
         };

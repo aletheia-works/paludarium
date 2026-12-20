@@ -833,9 +833,10 @@ impl KernelCopies {
                 paludarium_host::ClockId::Monotonic,
                 now.saturating_add(10_000_000),
             ));
-            match self.host.wait_on(&self.hub.token, ticket, end, &never) {
+            match crate::waits::on(&*self.host, &self.hub.token, ticket, end, &never) {
                 Err(e) if e == Errno::ENOSYS => {
-                    let _ = self.host.wait_until(
+                    let _ = crate::waits::until(
+                        &*self.host,
                         paludarium_host::ClockId::Monotonic,
                         now.saturating_add(1_000_000),
                         &never,
@@ -1616,12 +1617,11 @@ fn wait_read(
             paludarium_host::ClockId::Monotonic,
             now.saturating_add(10_000_000),
         ));
-        if let Err(e) = c
-            .host
-            .wait_on(&c.files.readiness.token, ticket, end, &never)
+        if let Err(e) = crate::waits::on(c.host, &c.files.readiness.token, ticket, end, &never)
             && e == Errno::ENOSYS
         {
-            let _ = c.host.wait_until(
+            let _ = crate::waits::until(
+                c.host,
                 paludarium_host::ClockId::Monotonic,
                 now.saturating_add(1_000_000),
                 &never,

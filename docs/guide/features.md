@@ -781,9 +781,11 @@ kernel.
   get to stay in front (`ep_send_events`). A poll of the epoll itself polls
   them in that order until one is ready, and takes off the list those that
   are not (`__ep_eventpoll_poll`). An eventfd, a pipe, an `AF_UNIX` socket
-  (a listening one when a connection comes), a pseudo-terminal, a timerfd
-  (at its expiry's time), or the `hostname` or `domainname` file of
-  `/proc/sys/kernel`, goes where its first wakeup
+  (a listening one when a connection comes), a pseudo-terminal, a signal
+  file (woken by each signal of the dispositions of the thread that added
+  it, as Linux's `signalfd_notify`), a timerfd (at its expiry's time), or
+  the `hostname` or `domainname` file of `/proc/sys/kernel`, goes where its
+  first wakeup
   since it was last polled puts it, and a later one leaves it there;
   another file goes as the epoll finds that it woke
   ([limitations](./limitations)).
@@ -5959,9 +5961,11 @@ kernel.
   is jumped too, for these calls and the path of a Unix socket's address:
   `/tmp/l/self/cwd/f` with `/tmp/l` leading to `/proc`, and a link to
   `/proc/self/cwd/f` or to `/proc/self/cwd` (`/tmp/c/f`), whose walk goes
-  on, through more links, where the jump lands. `chdir` to a magic link
-  that is the last name (`/proc/self/cwd`) goes to the directory it leads
-  to, which `getcwd` then names. A link that is the last name is not jumped
+  on, through more links, where the jump lands. One walk follows at most
+  40 links of every kind together, `/proc/self`, a magic link and a
+  symbolic link alike, as Linux counts them (`ELOOP` for the 41st).
+  `chdir` to a magic link that is the last name (`/proc/self/cwd`) goes to
+  the directory it leads to, which `getcwd` then names. A link that is the last name is not jumped
   through by the calls that make, remove or rename that name (`mkdir`,
   `mknod`, `symlink`, `link`, `unlink`, `rmdir`, `rename` and an `open` with
   `O_CREAT`), even with a trailing slash. They find the link itself, as
@@ -8923,9 +8927,14 @@ kernel.
     smaller than a segment that Nagle's algorithm holds
     (`tcp_mss_split_point`), and segments are at most half the largest
     window the peer has offered (`tcp_bound_to_half_wnd`), so a small
-    window takes whole ones. The reader's side tells the sender of the room
-    a read frees only once that is at least twice the window it last told
-    it, or the buffer was full.
+    window takes whole ones.
+  - The reader's side offers its window as Linux's `__tcp_select_window`
+    chooses it: whole segments of the free room (rounded up to the
+    window scale's steps when there is one), nothing while less than half
+    the buffer is free and that is less than a segment or than a sixteenth
+    of the buffer, and never less than what is left of the window offered
+    before. A read tells the sender only once the window it would offer is
+    at least twice what is left of the last one (`__tcp_cleanup_rbuf`).
   - What a side ends with, as it goes into `TIME_WAIT` or its `LAST_ACK`
     ends, is kept for the next connection between the same two addresses
     in its network namespace, as Linux's `tcp_metrics` keeps it

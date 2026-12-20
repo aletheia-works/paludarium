@@ -80,8 +80,14 @@ struct State {
     /// The most bytes `received` and `sending` hold.
     receive_limit: usize,
     send_limit: usize,
-    /// The room the sender last heard of ([`Stream::advertise`]).
+    /// The window the sender last heard of ([`Stream::advertise`]), the
+    /// bytes received when it heard it, and all the bytes received.
     told: usize,
+    told_at: u64,
+    came: u64,
+    /// The receive window's scale, and the size of the segments that come.
+    scale: u8,
+    segment: usize,
     send_shut: bool,
     closed: bool,
     arrivals: u64,
@@ -109,6 +115,46 @@ pub struct Stream {
     pub(crate) signal: std::sync::Condvar,
 }
 
+impl State {
+    /// What is left of the window the sender last heard of.
+    fn window_left(&self) -> usize {
+        let end = self.told_at + self.told as u64;
+        usize::try_from(end.saturating_sub(self.came)).unwrap_or(usize::MAX)
+    }
+    /// The window to offer now, as Linux chooses it. While less than half
+    /// the buffer is free, the free room is cut to the scale's steps, and
+    /// none is offered if that is less than a segment or than a sixteenth
+    /// of the buffer. With a scale the window is the room rounded up to a
+    /// step; without one, whole segments of it, unless the window last
+    /// offered is within a segment of the room, or a segment fills the
+    /// buffer and half of it more is free.
+    fn choose(&self) -> usize {
+        let full = self.receive_limit;
+        let mut room = full.saturating_sub(self.received.len());
+        let segment = self.segment.min(full);
+        if segment == 0 {
+            return 0;
+        }
+        let step = 1usize << self.scale;
+        if room < full / 2 {
+            room -= room % step;
+            if room < full / 16 || room < segment {
+                return 0;
+            }
+        }
+        if self.scale > 0 {
+            return room.next_multiple_of(step);
+        }
+        let last = self.told;
+        if last + segment <= room || last > room {
+            room - room % segment
+        } else if segment == full && room > last + full / 2 {
+            room
+        } else {
+            last
+        }
+    }
+}
 impl Stream {
     /// A stream connecting to `peer`, for a driver to take.
     #[must_use]
@@ -124,7 +170,11 @@ impl Stream {
                 queued_in_all: 0,
                 receive_limit: BUFFER,
                 send_limit: BUFFER,
-                told: BUFFER,
+                told: 0,
+                told_at: 0,
+                came: 0,
+                scale: 0,
+                segment: BUFFER,
                 send_shut: false,
                 closed: false,
                 arrivals: 0,
@@ -227,16 +277,16 @@ impl Stream {
             }
             let stamp = s.stamp;
             if !peek {
-                let was_full = s.received.len() >= s.receive_limit;
                 s.received.drain(..n);
-                // A read tells the sender of the room it frees only once
-                // that is at least twice what the sender last heard of, so
-                // that a slow reader does not open the window a little at
-                // a time; until then the sender waits, or its probe asks.
-                let room = s.receive_limit.saturating_sub(s.received.len());
-                let grown = room >= s.told.saturating_mul(2);
+                // A read tells the sender of the window it opens only once
+                // that is at least twice what is left of the one it last
+                // heard of, so that a slow reader does not open the window
+                // a little at a time; until then the sender waits, or its
+                // probe asks.
+                let left = s.window_left();
+                let grown = s.choose() >= left.saturating_mul(2);
                 drop(s);
-                if was_full || grown {
+                if grown {
                     self.kick();
                 }
             }
@@ -361,12 +411,27 @@ impl Stream {
         let s = self.lock();
         s.receive_limit.saturating_sub(s.received.len())
     }
-    /// [`Self::room`], as the sender is told it: a later read tells it
-    /// again only once the room has at least doubled.
-    pub fn advertise(&self) -> usize {
+    /// The window the sender is told, past the bytes received, for
+    /// segments of `segment` bytes: see [`State::choose`]. It never ends
+    /// before the one told before, nor goes past the free room, since
+    /// bytes that do not fit are not kept: a window Linux rounds up past
+    /// it, or offered before `SO_RCVBUF` shrank, is cut to it.
+    pub fn advertise(&self, segment: usize) -> usize {
         let mut s = self.lock();
-        s.told = s.receive_limit.saturating_sub(s.received.len());
-        s.told
+        s.segment = segment;
+        let left = s.window_left();
+        let mut window = s.choose();
+        if window < left {
+            window = left.next_multiple_of(1 << s.scale);
+        }
+        window = window.min(s.receive_limit.saturating_sub(s.received.len()));
+        s.told = window;
+        s.told_at = s.came;
+        window
+    }
+    /// Sets the receive window's scale the connection's handshake offered.
+    pub fn set_window_scale(&self, scale: u8) {
+        self.lock().scale = scale.min(14);
     }
     /// Adds received bytes, stamped with the clock's time; returns how
     /// many fitted.
@@ -386,6 +451,7 @@ impl Stream {
                 .len()
                 .min(s.receive_limit.saturating_sub(s.received.len()));
             s.received.extend(&bytes[..n]);
+            s.came += n as u64;
             if n > 0 {
                 s.arrivals += 1;
                 // Read under the lock, so a later delivery's time is the
@@ -619,6 +685,44 @@ mod tests {
         assert_eq!(stream.write(b"x"), Ok(1));
         let _ = stream.take(BUFFER / 8);
         assert!(stream.readiness().writable);
+    }
+
+    /// The window offered: whole segments without a scale, the room
+    /// rounded up to a step with one, none while less than half the buffer
+    /// and less than a segment is free, and never less than what is left
+    /// of the one offered before.
+    #[test]
+    fn the_window_offered_follows_linux_steps() {
+        let stream = Stream::new("127.0.0.1:80".parse().unwrap());
+        stream.connected(None);
+        stream.set_limits(BUFFER, 10000);
+        assert_eq!(stream.advertise(3000), 9000);
+        assert_eq!(stream.receive(&[0; 9000]), 9000);
+        // 1000 free and 0 left: none.
+        assert_eq!(stream.advertise(3000), 0);
+        let mut buf = [0; 9000];
+        assert_eq!(stream.read(&mut buf[..3000], false), Ok(3000));
+        // 4000 free, less than half but more than a segment: one.
+        assert_eq!(stream.advertise(3000), 3000);
+        assert_eq!(stream.read(&mut buf[..2000], false), Ok(2000));
+        assert_eq!(stream.advertise(3000), 6000);
+        // Bytes that come take from the window, which does not shrink.
+        assert_eq!(stream.receive(&[0; 1000]), 1000);
+        assert_eq!(stream.advertise(3000), 5000);
+        // With a scale of 3, less than half free is cut to 8 bytes.
+        let scaled = Stream::new("127.0.0.1:80".parse().unwrap());
+        scaled.connected(None);
+        scaled.set_limits(BUFFER, 10000);
+        scaled.set_window_scale(3);
+        assert_eq!(scaled.receive(&[0; 6003]), 6003);
+        assert_eq!(scaled.advertise(3000), 3992);
+        // A smaller buffer set later cuts the window to its room.
+        let shrunk = Stream::new("127.0.0.1:80".parse().unwrap());
+        shrunk.connected(None);
+        shrunk.set_limits(BUFFER, 10000);
+        assert_eq!(shrunk.advertise(1000), 10000);
+        shrunk.set_limits(BUFFER, 6000);
+        assert_eq!(shrunk.advertise(1000), 6000);
     }
 
     #[test]

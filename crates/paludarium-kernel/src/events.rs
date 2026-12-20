@@ -82,16 +82,19 @@ pub(crate) fn wait_for(
         .min(crate::signals::next_deadline(c.process).unwrap_or(u64::MAX))
         .min(crate::io_uring::next_deadline(c).unwrap_or(u64::MAX));
     let generation = c.group.timer_generation();
-    let outcome = match c.host.wait_on(
+    let outcome = match crate::waits::on(
+        c.host,
         &c.files.readiness.token,
         ticket,
         Some((paludarium_host::ClockId::Monotonic, end)),
         c.cancellation,
     ) {
-        Err(e) if e == Errno::ENOSYS => {
-            c.host
-                .wait_until(paludarium_host::ClockId::Monotonic, end, c.cancellation)?
-        }
+        Err(e) if e == Errno::ENOSYS => crate::waits::until(
+            c.host,
+            paludarium_host::ClockId::Monotonic,
+            end,
+            c.cancellation,
+        )?,
         result => result?,
     };
     let receipt = c.inbox.drain(c.process);

@@ -5989,7 +5989,7 @@ static int futex_pi_case(void) {
        FUTEX_WAITERS put in by the unlock; other waits on the word fail. */
     *word = self;
     pthread_t first_thread, second_thread;
-    struct pi_thread first = {0}, second = {0};
+    struct pi_thread first = {.hold = 1}, second = {0};
     pi_order = 0;
     if (!pi_start(&first_thread, &first, word) || !pi_until_waiting(word)) return 94;
     if (!pi_start(&second_thread, &second, word)) return 95;
@@ -6010,7 +6010,10 @@ static int futex_pi_case(void) {
     pi_try("unlock not-owner with waiters", word, 7 | 128, NULL, self, first.tid);
     pi_try("trylock wrong-id with waiters", word, 8 | 128, NULL, self, first.tid);
     *word = self | PI_WAITERS;
+    /* The first keeps the lock until the word is read, as the signalled
+       one below does. */
     pi_try("unlock to waiters", word, 7 | 128, NULL, self, first.tid);
+    first.release = 1;
     pthread_join(first_thread, NULL);
     pthread_join(second_thread, NULL);
     printf("first: locked=%ld order=%d own-id=%d waiters=%d unlocked=%ld\n", first.locked, first.order,
@@ -6038,13 +6041,16 @@ static int futex_pi_case(void) {
     sigaction(SIGUSR1, &action, NULL);
     *word = self;
     pthread_t signalled_thread;
-    struct pi_thread signalled = {0};
+    struct pi_thread signalled = {.hold = 1};
     pi_handled = 0;
     if (!pi_start(&signalled_thread, &signalled, word) || !pi_until_waiting(word)) return 97;
     syscall(SYS_tgkill, getpid(), signalled.tid, SIGUSR1);
     usleep(200000);
     pi_show("signalled waiting", 0, *word, self, signalled.tid);
+    /* It keeps the lock until the word is read, so that its own unlock
+       cannot clear the word first. */
     pi_try("unlock to signalled", word, 7 | 128, NULL, self, signalled.tid);
+    signalled.release = 1;
     pthread_join(signalled_thread, NULL);
     printf("signalled: locked=%ld handled=%d unlocked=%ld\n", signalled.locked, pi_handled, signalled.unlocked);
     signal(SIGUSR1, SIG_DFL);
@@ -26548,6 +26554,39 @@ static int symlink_magic_links_case(void) {
     int dg = rml_e(stat("g", &got));
     int lp = rml_e(stat("a", &got));
     printf("dangling=%d loop=%d\n", dg, lp);
+    /* One walk follows 40 links of every kind together, the 41st ELOOP:
+       c1 -> ... -> c39 -> f is 39 links, and cwd, self and l add one each. */
+    char cname[16], ctarget[16];
+    for (int i = 1; i <= 39; i++) {
+        snprintf(cname, sizeof cname, "c%d", i);
+        if (i == 39)
+            snprintf(ctarget, sizeof ctarget, "f");
+        else
+            snprintf(ctarget, sizeof ctarget, "c%d", i + 1);
+        if (symlink(ctarget, cname)) return 7;
+    }
+    char count_paths[6][96];
+    snprintf(count_paths[0], sizeof count_paths[0], "/proc/%d/cwd/c1", (int)getpid());
+    snprintf(count_paths[1], sizeof count_paths[1], "/proc/self/cwd/c1");
+    snprintf(count_paths[2], sizeof count_paths[2], "l/%d/cwd/c2", (int)getpid());
+    snprintf(count_paths[3], sizeof count_paths[3], "l/self/cwd/c2");
+    /* /dev/fd, self and the descriptor's link: three. */
+    snprintf(count_paths[4], sizeof count_paths[4], "/dev/fd/%d/c3", dir);
+    snprintf(count_paths[5], sizeof count_paths[5], "/dev/fd/%d/c2", dir);
+    for (unsigned i = 0; i < 6; i++) {
+        int st = rml_e(stat(count_paths[i], &got));
+        int ac = rml_e(access(count_paths[i], R_OK));
+        int o = open(count_paths[i], O_RDONLY | O_CLOEXEC);
+        int oe = o < 0 ? errno : 0;
+        if (o >= 0) close(o);
+        printf("count %u stat=%d access=%d open=%d\n", i, st, ac, oe);
+    }
+    int lc = rml_e(lstat("/proc/self/cwd/c1", &got));
+    printf("count lstat=%d\n", lc);
+    for (int i = 1; i <= 39; i++) {
+        snprintf(cname, sizeof cname, "c%d", i);
+        unlink(cname);
+    }
     char cwd[256];
     int cc = rml_e(chdir("cd"));
     int sc = getcwd(cwd, sizeof cwd) && !strcmp(cwd, base);

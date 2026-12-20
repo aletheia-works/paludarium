@@ -3915,14 +3915,16 @@ impl Kernel {
             .saturating_add(10_000_000)
             .min(bound);
         let deadline = Some((ClockId::Monotonic, end));
-        match self
-            .host
-            .wait_on(self.processes.changed(), ticket, deadline, wake)
-        {
-            Err(error) if error == Errno::ENOSYS => self
-                .host
-                .wait_until(ClockId::Monotonic, end, wake)
-                .map(drop),
+        match crate::waits::on(
+            &*self.host,
+            self.processes.changed(),
+            ticket,
+            deadline,
+            wake,
+        ) {
+            Err(error) if error == Errno::ENOSYS => {
+                crate::waits::until(&*self.host, ClockId::Monotonic, end, wake).map(drop)
+            }
             result => result.map(drop),
         }
     }
@@ -7081,7 +7083,8 @@ impl Kernel {
                 return Err(Errno(4));
             }
             let now = self.host.clock(ClockId::Monotonic)?;
-            self.host.wait_until(
+            crate::waits::until(
+                &*self.host,
                 ClockId::Monotonic,
                 now.saturating_add(10_000_000),
                 &self.cancellation,

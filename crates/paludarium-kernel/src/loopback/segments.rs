@@ -1040,6 +1040,10 @@ impl Flows {
                 || self.verdicts[to].is_some()
         })
     }
+    /// The size of the segments `side` sends.
+    pub(crate) fn segment(&self, side: usize) -> usize {
+        self.sides[side].mss as usize
+    }
     /// The data moved to `to`.
     pub(crate) fn moved(&self, to: usize) -> u64 {
         self.moved[to]

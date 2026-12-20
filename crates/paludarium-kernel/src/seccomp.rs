@@ -1166,11 +1166,16 @@ pub(crate) fn wait_through_signals(c: &Context<'_>, ticket: u32) {
     };
     let end = now.saturating_add(10_000_000);
     let _sleeps = c.inbox.tif().sleep_killable();
-    if c.host
-        .wait_on(&c.files.readiness.token, ticket, Some((clock, end)), &never)
-        .is_err_and(|e| e == Errno::ENOSYS)
+    if crate::waits::on(
+        c.host,
+        &c.files.readiness.token,
+        ticket,
+        Some((clock, end)),
+        &never,
+    )
+    .is_err_and(|e| e == Errno::ENOSYS)
     {
-        let _ = c.host.wait_until(clock, end, &never);
+        let _ = crate::waits::until(c.host, clock, end, &never);
     }
 }
 

@@ -656,6 +656,9 @@ fn tcp_payload(stream: &Weak<Stream>, segment: &Segment<'_>, data: &mut Vec<u8>)
 /// device. They wait in `queue` for the socket's error queue, and `report`
 /// tells of them (`sk_error_report`).
 pub(super) struct Stamping {
+    /// Whether its stamps are of the stamp alone
+    /// (`SOF_TIMESTAMPING_OPT_TSONLY`), which hold none of the bytes.
+    pub(super) alone: bool,
     /// The addresses, and what is the same of every packet.
     pub(super) sent: Sent,
     pub(super) names: Names,
@@ -710,22 +713,45 @@ impl Stamper for Stamping {
             frame.extend(sent.ipv6(TCP, data.len()));
         }
         frame.extend(data);
+        let end = segment.start + u64::from(segment.len);
+        let page = self.hold((segment.start, end));
         for &kind in kinds {
-            self.queue.push(self.made(kind, key, frame.clone(), device));
+            let bytes = frame.clone();
+            self.queue
+                .push(self.made(kind, key, (bytes, page.clone()), device));
         }
         (self.report)();
         payload
     }
     fn acked(&self, payload: &[u8], key: u64) {
+        let page = self.hold((key, key + 1));
         self.queue
-            .push(self.made(SCM_TSTAMP_ACK, key, payload.to_vec(), 0));
+            .push(self.made(SCM_TSTAMP_ACK, key, (payload.to_vec(), page), 0));
         (self.report)();
     }
 }
 
 impl Stamping {
-    fn made(&self, kind: u32, key: u64, bytes: Vec<u8>, device: u32) -> super::Made {
+    /// What a stamp of the sending side's bytes from `start` up to `end`
+    /// holds the page they were copied into with while it waits
+    /// ([`Link::stamped`]): none for a stamp alone.
+    fn hold(&self, range: (u64, u64)) -> Option<Arc<super::PageHold>> {
+        if self.alone {
+            return None;
+        }
+        let hold = Arc::new(super::PageHold);
+        self.link.upgrade()?.stamped(self.from, range, &hold);
+        Some(hold)
+    }
+    fn made(
+        &self,
+        kind: u32,
+        key: u64,
+        (bytes, page): (Vec<u8>, Option<Arc<super::PageHold>>),
+        device: u32,
+    ) -> super::Made {
         super::Made {
+            page,
             kind,
             key,
             bytes,

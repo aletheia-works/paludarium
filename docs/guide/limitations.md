@@ -637,10 +637,14 @@ still follow 7.0 and are moving to master
     buffers, a few tens.
   - On the loopback, the `SO_SNDBUF` and `SO_RCVBUF` a guest sets bound a
     connection's buffers only roughly ([Loopback servers](./features#loopback-servers)):
-    Linux also counts each segment's overhead and sizes its window in steps
-    of its own, so a sender that nobody reads fits a different number of
-    bytes before it waits. One the guest does not set holds 256 KiB, where
-    Linux grows it as it tunes the connection (to megabytes).
+    Linux also counts each segment's overhead, so a sender that nobody
+    reads fits a different number of bytes before it waits. The window a
+    loopback receiver offers never goes past its free room: Linux's can,
+    by less than a window scale step when it rounds up, or after a smaller
+    `SO_RCVBUF` set later, and it then drops what does not fit for the
+    sender to send again; this is being implemented. One the guest does
+    not set holds 256 KiB, where Linux grows it as it tunes the connection
+    (to megabytes).
   - `tcp_info` (`TCP_INFO`, `INET_DIAG_INFO`) has what the loopback
     carries as Linux counts it: the state, options, window scales,
     listener's queue, bytes sent, acknowledged, received and not yet sent,
@@ -805,7 +809,9 @@ still follow 7.0 and are moving to master
   can start again sooner or later there. A UDP datagram too long for one
   buffer's head copies its bytes into the same page and holds it until it
   is read, as on Linux; one read is taken as freeing it at once, where
-  Linux may free it a little after the read returns. The 4 KiB page Linux
+  Linux may free it a little after the read returns. A transmit stamp
+  that carries a datagram's payload, or a TCP send's bytes, holds their
+  page until the error queue is read, as on Linux. The 4 KiB page Linux
   falls back to when it has no 32 KiB one is not followed. A connection the
   host carries is cut into pieces of 32768 bytes. A datagram longer than its
   socket ever sends (UDP, netlink, an AF_UNIX datagram or packet socket) is
@@ -2287,9 +2293,9 @@ still follow 7.0 and are moving to master
   each thread runs on.
 - **epoll's ready list, in part**: an epoll lists the files it watches in
   the order they woke, as Linux's ready list does, only for eventfds, pipes,
-  `AF_UNIX` sockets, pseudo-terminals, timerfds, and the `hostname` and
-  `domainname` files of `/proc/sys/kernel`. Another file that woke since the
-  epoll last looked goes on the list as the epoll finds it,
+  `AF_UNIX` sockets, pseudo-terminals, signal files, timerfds, and the
+  `hostname` and `domainname` files of `/proc/sys/kernel`. Another file that
+  woke since the epoll last looked goes on the list as the epoll finds it,
   after those, in descriptor order, where Linux lists it as it wakes; this
   is being implemented.
 - **inotify, in part**: when a superblock goes, its files' watches hear

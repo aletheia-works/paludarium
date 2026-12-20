@@ -29,6 +29,10 @@ thread_local! {
     /// wakes the file for each (an edge for edge-triggered epoll).
     static VIEW: Cell<View> =
         const { Cell::new(View { thread: 0, set: 0, immutable: 0, arrivals: 0, epoch: 0 }) };
+    /// The count of the calling thread's dispositions, whose signals wake
+    /// the signal files an epoll adds in the call, as Linux's poll of one
+    /// waits on the caller's `sighand_struct`.
+    static SIGHAND: std::cell::RefCell<Weak<Arrivals>> = const { std::cell::RefCell::new(Weak::new()) };
 }
 #[derive(Clone, Copy)]
 struct View {
@@ -61,6 +65,13 @@ pub(crate) fn observe(process: &ThreadState, inbox: &SignalInbox, group: &Thread
         .wrapping_add(shared_arrivals)
         .wrapping_add(inbox.others_arrivals());
     let thread = std::ptr::from_ref(inbox) as usize;
+    let count = group.signal_arrivals();
+    SIGHAND.with(|sighand| {
+        let mut sighand = sighand.borrow_mut();
+        if !std::ptr::eq(sighand.as_ptr(), Arc::as_ptr(&count)) {
+            *sighand = Arc::downgrade(&count);
+        }
+    });
     VIEW.with(|view| {
         let seen = view.get();
         let changed = set & !seen.set != 0 || arrivals != seen.arrivals;
@@ -93,6 +104,9 @@ pub(crate) fn observe(process: &ThreadState, inbox: &SignalInbox, group: &Thread
 pub(crate) struct Arrivals {
     count: AtomicU64,
     waiters: Mutex<Vec<Weak<crate::events::ReadinessHub>>>,
+    /// The epoll interests in the signal files polled under it, told of
+    /// the first signal since each last looked ([`FileHandle::watch_wakes`]).
+    watchers: paludarium_host::WakeWatchers,
 }
 impl Arrivals {
     pub(crate) fn count(&self) -> u64 {
@@ -104,6 +118,7 @@ impl Arrivals {
             return;
         }
         self.count.fetch_add(added, Ordering::SeqCst);
+        self.watchers.woke(true, false);
         // Woken after the list's lock is let go, which no wait holds.
         let hubs: Vec<_> = self
             .waiters
@@ -125,6 +140,7 @@ impl Arrivals {
         Self {
             count: AtomicU64::new(self.count()),
             waiters: Mutex::default(),
+            watchers: paludarium_host::WakeWatchers::default(),
         }
     }
     /// The waits on `hub` are woken by each signal counted from now on.
@@ -201,6 +217,7 @@ fn create(c: &mut Context<'_>, fd: u64, mask: u64, size: u64, flags: u64) -> Res
     // A waiter on the file looks again with the new mask, as Linux wakes
     // `signalfd_wqh`, which is an edge for edge-triggered epoll.
     signal.updates.fetch_add(1, Ordering::SeqCst);
+    c.group.signal_arrivals().watchers.woke(true, false);
     c.files.readiness.changed();
     Ok(fd as u32 as u64)
 }
@@ -401,6 +418,16 @@ fn siginfo(info: &[u8; 128]) -> [u8; RECORD] {
 }
 
 impl FileHandle for SignalFile {
+    /// The signals of the calling thread's dispositions, which an epoll
+    /// adding the file waits on, as Linux's poll of it waits on the
+    /// caller's `sighand_struct`.
+    fn watch_wakes(&self, waiter: &Arc<paludarium_host::FirstWakes>) -> bool {
+        let Some(count) = SIGHAND.with(|sighand| sighand.borrow().upgrade()) else {
+            return false;
+        };
+        count.watchers.add(waiter);
+        true
+    }
     fn readiness(&self) -> Result<(u32, u64, u64), Errno> {
         let view = VIEW.with(Cell::get);
         let ready = view.set & self.mask.load(Ordering::SeqCst) & !view.immutable != 0;

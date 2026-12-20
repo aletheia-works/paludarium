@@ -70,7 +70,14 @@ to master ([Which Linux it reproduces](../design/quality#which-linux-it-reproduc
   describes this CPU too.
 - `RDTSC` and `RDTSCP` read a counter of the virtual CPU, which moves on with
   each read rather than with time. Every guest in the host process shares that
-  counter, so its values depend on what else has read it. `RDSSP` does nothing
+  counter, so its values depend on what else has read it. A thread whose
+  counter is off, by `PR_SET_TSC` with `PR_TSC_SIGSEGV` or by seccomp's
+  strict mode, takes `SIGSEGV` (`SI_KERNEL`, no address) at either, as
+  Linux's `TIF_NOTSC` makes it; a `fork`, a new thread and `execve` keep
+  that, and `PR_GET_TSC` reads it. The vDSO's clock functions make system
+  calls and read no counter, so they do not fault then, as on a Linux
+  machine whose clocksource the vDSO cannot read (see the limitations).
+  `RDSSP` does nothing
   and `map_shadow_stack` gives `EOPNOTSUPP`, as there are no shadow stacks. `FXSAVE` and `FXRSTOR` keep the x87 state,
   MXCSR and the XMM registers.
 - x87 instructions move values, convert them, compare them and keep the unit's
@@ -9504,7 +9511,8 @@ kernel.
   `SECBIT_NO_CAP_AMBIENT_RAISE` refuses it), all per thread,
   `PR_SET_CHILD_SUBREAPER` (not inherited on `fork`, kept on
   `execve`), `PR_SET_TIMERSLACK` and `PR_GET_TIMERSLACK` (per thread; see
-  `/proc/<pid>/timerslack_ns`), `PR_TIMER_CREATE_RESTORE_IDS` (per
+  `/proc/<pid>/timerslack_ns`), `PR_SET_TSC` and `PR_GET_TSC` (per thread;
+  see `RDTSC` above), `PR_TIMER_CREATE_RESTORE_IDS` (per
   process; see `timer_create`), `PR_FUTEX_HASH` (per address space; see
   the futexes above), `PR_SET_NO_NEW_PRIVS` (per thread: a
   thread or process the thread makes starts with it, `execve` keeps it, and
@@ -10746,7 +10754,8 @@ one only with an `--allow-net`.
 - seccomp limits the system calls a thread makes, as Linux's
   `kernel/seccomp.c` does. Strict mode (`SECCOMP_SET_MODE_STRICT`, or
   `PR_SET_SECCOMP` with 1) allows `read`, `write`, `exit` and `rt_sigreturn`;
-  any other call ends the thread by `SIGKILL`, `exit_group` too. Filter mode
+  any other call ends the thread by `SIGKILL`, `exit_group` too. It turns
+  the thread's time stamp counter off too, as `PR_SET_TSC` does. Filter mode
   (`SECCOMP_SET_MODE_FILTER`, which needs `no_new_privs` or `CAP_SYS_ADMIN`)
   adds a classic BPF program, checked as Linux checks one: first as a
   socket's classic filter is (`bpf_check_classic`), then for the

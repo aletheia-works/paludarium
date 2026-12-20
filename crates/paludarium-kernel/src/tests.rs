@@ -4690,6 +4690,30 @@ fn sigtimedwait_takes_blocked_process_signals_and_times_out() {
         errno(Errno::EINVAL)
     );
 }
+/// PR_GET_TSC stores the calling thread's mode as an int, PR_TSC_ENABLE (1)
+/// until PR_SET_TSC makes it PR_TSC_SIGSEGV (2), which makes its `rdtsc`
+/// fault; another mode, of the argument's low 32 bits, is `EINVAL`.
+#[test]
+fn prctl_turns_the_threads_time_stamp_counter_off_and_on() {
+    let mut f = fixture();
+    let mode = |f: &mut Fixture| {
+        f.mem.write(GuestAddr(DATA), &[0xff; 8]).unwrap();
+        assert_eq!(f.ret(157, &[25, DATA]), 0); // PR_GET_TSC
+        f.mem.read_u64(GuestAddr(DATA)).unwrap()
+    };
+    assert_eq!(mode(&mut f), 0xffff_ffff_0000_0001);
+    assert_eq!(f.ret(157, &[25, 8]), errno(Errno::EFAULT));
+    for bad in [0, 3, 1 << 32] {
+        assert_eq!(f.ret(157, &[26, bad]), errno(Errno::EINVAL), "{bad}");
+    }
+    assert!(!f.thread.cpu.tsc_faults);
+    assert_eq!(f.ret(157, &[26, 1 << 32 | 2]), 0); // PR_SET_TSC
+    assert!(f.thread.cpu.tsc_faults);
+    assert_eq!(mode(&mut f), 0xffff_ffff_0000_0002);
+    assert_eq!(f.ret(157, &[26, 1]), 0);
+    assert!(!f.thread.cpu.tsc_faults);
+    assert_eq!(mode(&mut f), 0xffff_ffff_0000_0001);
+}
 #[test]
 fn prctl_timer_slack_is_the_threads_and_a_real_time_one_has_none() {
     let mut f = fixture();

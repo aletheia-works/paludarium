@@ -2542,6 +2542,9 @@ pub(crate) fn execute(s: &mut CpuState, mem: &AddressSpace, i: &Instruction) -> 
         Mnemonic::Movq => x.sse_movq()?,
         Mnemonic::Punpcklqdq => x.sse_unpack_low_qwords()?,
         Mnemonic::Rdtsc | Mnemonic::Rdtscp => {
+            if x.s.tsc_faults {
+                return Err(Stop::GeneralProtection);
+            }
             let [low, high] = crate::cpuid::time_stamp();
             x.s.gpr[reg::RAX] = u64::from(low);
             x.s.gpr[reg::RDX] = u64::from(high);

@@ -733,6 +733,8 @@ impl Snapshot {
             x87: _,
             rep_fault_flags: _,
             repeat_continuation: _,
+            // Only a system call changes it.
+            tsc_faults: _,
         } = *state;
         Snapshot {
             gpr,
@@ -2041,6 +2043,26 @@ mod tests {
         assert_eq!(area[4], 0x80, "R7 is in use");
         assert_eq!(&area[32..42], &[0, 0, 0, 0, 0, 0, 0, 0x80, 0xff, 0x3f]);
         assert_eq!(s.x87.status_word() >> 11 & 7, 7, "restored");
+    }
+    /// With the counter turned off for the thread, `rdtsc` and `rdtscp`
+    /// fault where they are and write no register.
+    #[test]
+    fn a_turned_off_counter_makes_rdtsc_and_rdtscp_fault() {
+        for code in [&[0x0f, 0x31][..], &[0x0f, 0x01, 0xf9]] {
+            let (mut s, mem) = machine(code);
+            s.tsc_faults = true;
+            s.gpr[0] = 7;
+            s.gpr[1] = 8;
+            s.gpr[2] = 9;
+            assert_eq!(
+                run(&mut s, &mem, 1),
+                ExitReason::GeneralProtection {
+                    rip: GuestAddr(CODE)
+                },
+                "{code:x?}"
+            );
+            assert_eq!(&s.gpr[..3], &[7, 8, 9], "{code:x?}");
+        }
     }
     #[test]
     fn rdtsc_splits_a_counter_that_moves_on() {

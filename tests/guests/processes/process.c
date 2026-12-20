@@ -44658,6 +44658,137 @@ static int time_offset_waits_case(void) {
     result("g", reaped(g));
     return 0;
 }
+/* The tsc-off case: a thread whose time stamp counter is off, by TSC_CHOOSE
+   or by seccomp's strict mode, takes SIGSEGV (SI_KERNEL, no address) at
+   rdtsc and rdtscp, and runs on after its handler returns. The mode goes to
+   a fork, through an exec and to a new thread, and is the calling thread's
+   alone. */
+/* prctl's options and modes for the counter, by number. */
+enum { TSC_READ_MODE = 25, TSC_CHOOSE = 26, TSC_ON = 1, TSC_TRAPS = 2 };
+static int tsc_report = -1;
+/* What the handler saw: the signal, its code, its address, the length of
+   the instruction it stopped at, and whether that was rdtsc (1) or rdtscp. */
+struct tsc_seen { long number, code, addr, length, which; };
+static void tsc_on_fault(int number, siginfo_t *why, void *frame) {
+    ucontext_t *state = frame;
+    const unsigned char *rip = (const unsigned char *)state->uc_mcontext.gregs[REG_RIP];
+    struct tsc_seen seen = { number, why->si_code, (long)why->si_addr, 0, 0 };
+    if (rip[0] == 0x0f && rip[1] == 0x31) seen.length = 2, seen.which = 1;
+    else if (rip[0] == 0x0f && rip[1] == 0x01 && rip[2] == 0xf9) seen.length = 3, seen.which = 2;
+    state->uc_mcontext.gregs[REG_RIP] += seen.length ? seen.length : 1;
+    if (write(tsc_report, &seen, sizeof seen) != (ssize_t)sizeof seen) syscall(SYS_exit, 9);
+}
+static void tsc_counter(int with_aux) {
+    unsigned lo, hi, aux;
+    if (with_aux) __asm__ volatile("rdtscp" : "=a"(lo), "=d"(hi), "=c"(aux));
+    else __asm__ volatile("rdtsc" : "=a"(lo), "=d"(hi));
+}
+static void *tsc_thread_counter(void *unused) {
+    (void)unused;
+    tsc_counter(0);
+    return NULL;
+}
+static void *tsc_thread_off(void *unused) {
+    (void)unused;
+    prctl(TSC_CHOOSE, TSC_TRAPS, 0, 0, 0);
+    return NULL;
+}
+enum { TSC_STRICT, TSC_STRICT_AUX, TSC_OFF, TSC_OFF_AUX, TSC_FORK, TSC_THREAD, TSC_OTHER, TSC_PLAIN };
+/* Runs one way in a child, which may make only strict mode's calls, and
+   prints what its handler saw and how it ended. */
+static void tsc_try(const char *label, int how) {
+    int report[2];
+    if (pipe(report)) return;
+    fflush(stdout);
+    pid_t runner = fork();
+    if (!runner) {
+        tsc_report = report[1];
+        close(report[0]);
+        struct sigaction on_fault = { 0 };
+        on_fault.sa_flags = SA_SIGINFO;
+        on_fault.sa_sigaction = tsc_on_fault;
+        sigaction(SIGSEGV, &on_fault, 0);
+        pthread_t other;
+        if (how == TSC_OTHER) {
+            pthread_create(&other, NULL, tsc_thread_off, NULL);
+            pthread_join(other, NULL);
+        }
+        if (how == TSC_STRICT || how == TSC_STRICT_AUX) prctl(PR_SET_SECCOMP, 1);
+        else if (how != TSC_OTHER && how != TSC_PLAIN) prctl(TSC_CHOOSE, TSC_TRAPS, 0, 0, 0);
+        if (how == TSC_FORK) {
+            pid_t grandchild = fork();
+            if (grandchild == 0) {
+                tsc_counter(0);
+                syscall(SYS_exit, 0);
+            }
+            int ignored;
+            waitpid(grandchild, &ignored, 0);
+        } else if (how == TSC_THREAD) {
+            pthread_create(&other, NULL, tsc_thread_counter, NULL);
+            pthread_join(other, NULL);
+        } else {
+            tsc_counter(how == TSC_STRICT_AUX || how == TSC_OFF_AUX);
+        }
+        const char line[] = "ran on\n";
+        if (write(1, line, sizeof line - 1) < 0) syscall(SYS_exit, 8);
+        syscall(SYS_exit, 0);
+    }
+    close(report[1]);
+    struct tsc_seen seen;
+    int faults = 0;
+    while (read(report[0], &seen, sizeof seen) == (ssize_t)sizeof seen) {
+        printf("%s fault signal=%ld code=%#lx addr=%#lx at=%s\n", label, seen.number,
+               seen.code, seen.addr, seen.which == 1 ? "rdtsc" : seen.which == 2 ? "rdtscp" : "?");
+        faults++;
+    }
+    close(report[0]);
+    int status = 0;
+    waitpid(runner, &status, 0);
+    printf("%s faults=%d status=%#x\n", label, faults, status);
+}
+/* A TSC_READ_MODE into a word that starts all ones: the int it stores. */
+static void tsc_show_mode(const char *label) {
+    unsigned long word = ~0UL;
+    long r = sc_err(prctl(TSC_READ_MODE, &word, 0, 0, 0));
+    printf("%s get=%ld word=%#lx\n", label, r, word);
+}
+static int tsc_off_case(const char *self) {
+    tsc_show_mode("start");
+    printf("get-unmapped=%ld\n", sc_err(prctl(TSC_READ_MODE, (void *)8, 0, 0, 0)));
+    unsigned long modes[] = { 0, 3, 1UL << 32, (1UL << 32) | TSC_ON };
+    for (unsigned i = 0; i < sizeof modes / sizeof *modes; i++)
+        printf("set %#lx=%ld\n", modes[i], sc_err(prctl(TSC_CHOOSE, modes[i], 0, 0, 0)));
+    printf("set-with-more=%ld\n", sc_err(prctl(TSC_CHOOSE, TSC_ON, 5, 6, 7)));
+    tsc_try("strict-rdtsc", TSC_STRICT);
+    tsc_try("strict-rdtscp", TSC_STRICT_AUX);
+    tsc_try("off-rdtsc", TSC_OFF);
+    tsc_try("off-rdtscp", TSC_OFF_AUX);
+    tsc_try("fork", TSC_FORK);
+    tsc_try("new-thread", TSC_THREAD);
+    tsc_try("other-thread", TSC_OTHER);
+    /* The high half of the mode is not read: this turns it off. */
+    fflush(stdout);
+    pid_t execing = fork();
+    if (!execing) {
+        long r = sc_err(prctl(TSC_CHOOSE, (1UL << 32) | TSC_TRAPS, 0, 0, 0));
+        printf("set-high-half=%ld\n", r);
+        tsc_show_mode("after-high-half");
+        fflush(stdout);
+        execl(self, self, "tsc-off-exec", self, (char *)NULL);
+        _exit(98);
+    }
+    int status;
+    waitpid(execing, &status, 0);
+    printf("exec status=%#x\n", status);
+    return 0;
+}
+/* After an exec of a thread whose counter is off. */
+static int tsc_off_exec_case(void) {
+    tsc_show_mode("after-exec");
+    tsc_try("after-exec", TSC_PLAIN);
+    return 0;
+}
+
 /* A time namespace's own page of [vvar], as Linux master gives it
    (vdso_join_timens, vvar_fault): a fork that enters a new time namespace
    starts with none of [vvar] in, though its parent had pages of it; its
@@ -44726,6 +44857,7 @@ static int vvar_time_namespace_case(void) {
     waitpid(a, NULL, 0);
     return 0;
 }
+
 int main(int argc, char **argv) {
     if (getenv("PALUDARIUM_EMPTY_ARGV")) return exec_arguments_empty(argc, argv);
     if (argc >= 1 && !strncmp(argv[0], "./interp", 8)) return script_show(argc, argv);
@@ -58808,6 +58940,8 @@ int main(int argc, char **argv) {
     if (!strcmp(mode, "kcmp")) return kcmp_case();
     if (!strcmp(mode, "mseal")) return mseal_case();
     if (!strcmp(mode, "seccomp")) return seccomp_case(self);
+    if (!strcmp(mode, "tsc-off")) return tsc_off_case(self);
+    if (!strcmp(mode, "tsc-off-exec")) return tsc_off_exec_case();
     if (!strcmp(mode, "memfd-secret")) return memfd_secret_case();
     if (!strcmp(mode, "memfd-secret-memlock")) return memfd_secret_memlock_case();
     if (!strcmp(mode, "mlock-private-copy")) return mlock_private_copy_case();

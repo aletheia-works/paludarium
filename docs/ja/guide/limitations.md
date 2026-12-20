@@ -76,7 +76,11 @@ paludarium は、まだ若いプロジェクトです。次のことは、今は
 - **vDSO の一部**：その関数はシステムコールを呼びます。Linux の vDSO がそうするのは、
   ユーザー空間から読める時計がないときだけです。そのため、Linux の速い経路ならシステム
   コールを呼ばないところでも、seccomp のフィルター、ptrace のトレーサーのシステムコール
-  での停止、システムコールの数え上げには呼び出しが見えます。`[vvar]` は 0 で、Linux では
+  での停止、システムコールの数え上げには呼び出しが見えます。同じ理由で、スレッドの
+  タイムスタンプカウンタを止めていても（`PR_SET_TSC`、seccomp の strict モード）例外に
+  ならず、strict モードではその呼び出しでスレッドが終わります。これは vDSO が読めない
+  clocksource（`hpet`、`acpi_pm`）のマシンの Linux と同じです。TSC や `kvm-clock` なら
+  Linux の vDSO はカウンタを読み、スレッドは `SIGSEGV` を受けます。`[vvar]` は 0 で、Linux では
   時刻が入っていますが、ここでは何も読みません。`__vdso_getrandom` と
   `__vdso_sgx_enter_enclave`（とその弱い別名）はありません。前者の約束事（C ライブラリーが
   求める不透明な状態）はシステムコールのものではなく、SGX はエミュレートしないためで、
@@ -1792,8 +1796,7 @@ paludarium は、まだ若いプロジェクトです。次のことは、今は
 - **seccomp**：`SECCOMP_FILTER_FLAG_WAIT_KILLABLE_RECV` でリスナーの答えを待ち
   続ける呼び出しは、致命的なシグナルで起きるのではなく、10 ミリ秒ごとにそれを
   確かめます。何も記録しません
-  （`SECCOMP_FILTER_FLAG_LOG`、`SECCOMP_RET_LOG`）。strict モードでも、Linux の
-  `TIF_NOTSC` のように `rdtsc` を例外にはしません。`SECCOMP_FILTER_FLAG_TSYNC` の
+  （`SECCOMP_FILTER_FLAG_LOG`、`SECCOMP_RET_LOG`）。`SECCOMP_FILTER_FLAG_TSYNC` の
   後、ほかのスレッドの新しいフィルターが `/proc` に見えるのは、そのスレッドの次の
   システムコールの後からです。
 - **資格情報**：スレッドが変えた ID とケーパビリティは、ファイル、シグナル、資源の上限、

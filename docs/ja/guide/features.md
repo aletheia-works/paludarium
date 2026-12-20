@@ -59,7 +59,12 @@ master の動作を確かめており、本物のカーネルとは比べてい�
   示します。
 - `RDTSC` と `RDTSCP` は仮想 CPU のカウンタを読みます。カウンタは時間ではなく読むたびに
   進みます。ホストのプロセス内のすべてのゲストがこのカウンタを共有するので、値は他のゲストが
-  読んだ回数によって変わります。シャドウスタックがないので、`RDSSP` は何もせず、`map_shadow_stack` は `EOPNOTSUPP` を返します。`FXSAVE` と `FXRSTOR` は
+  読んだ回数によって変わります。`PR_SET_TSC` の `PR_TSC_SIGSEGV` や seccomp の strict
+  モードでカウンタを止めたスレッドは、Linux の `TIF_NOTSC` と同じく、どちらの命令でも
+  `SIGSEGV`（`SI_KERNEL`、アドレスなし）を受けます。`fork`、新しいスレッド、`execve` でも
+  止めたままで、`PR_GET_TSC` で読めます。vDSO の時刻の関数はシステムコールを呼び、
+  カウンタを読まないので、そのときも例外になりません。vDSO が読めない clocksource の
+  マシンの Linux と同じです（制限事項を見てください）。シャドウスタックがないので、`RDSSP` は何もせず、`map_shadow_stack` は `EOPNOTSUPP` を返します。`FXSAVE` と `FXRSTOR` は
   x87 の状態、MXCSR、XMM レジスタを保ちます。
 - x87 の命令は、すべての丸めモードで、値の移動、変換、比較と、制御ワード、状態ワード、
   環境、スタックの操作を行います。すべての丸めモードと精度で、加減乗除と平方根を計算し、
@@ -7947,7 +7952,8 @@ master の動作を確かめており、本物のカーネルとは比べてい�
   `SECBIT_NO_CAP_AMBIENT_RAISE` があれば断ります）（どれもスレッドごと）、
   `PR_SET_CHILD_SUBREAPER`（`fork` では受け継がれず、`execve` では残ります）、
   `PR_SET_TIMERSLACK` と `PR_GET_TIMERSLACK`（スレッドごと。`/proc/<pid>/timerslack_ns` を
-  見てください）、`PR_TIMER_CREATE_RESTORE_IDS`（プロセスごと。`timer_create` を見てください）、
+  見てください）、`PR_SET_TSC` と `PR_GET_TSC`（スレッドごと。上の `RDTSC` を見てください）、
+  `PR_TIMER_CREATE_RESTORE_IDS`（プロセスごと。`timer_create` を見てください）、
   `PR_FUTEX_HASH`（アドレス空間ごと。上の futex を見てください）、
   `PR_SET_NO_NEW_PRIVS`（スレッドごと。スレッドが作るスレッドやプロセスはそれを持って始まり、
   `execve` でも残ります。それを持つスレッドの seccomp の `SECCOMP_FILTER_FLAG_TSYNC` や Landlock の
@@ -9014,7 +9020,7 @@ TCP のソケットは、ゲスト自身のループバックの上で Linux と
   コールを制限します。strict モード（`SECCOMP_SET_MODE_STRICT`、または
   `PR_SET_SECCOMP` の 1）で許されるのは `read`、`write`、`exit`、`rt_sigreturn`
   だけです。ほかの呼び出しは、`exit_group` も含めて、スレッドを `SIGKILL` で
-  終わらせます。フィルターモード（`SECCOMP_SET_MODE_FILTER`。`no_new_privs` か
+  終わらせます。`PR_SET_TSC` と同じく、スレッドのタイムスタンプカウンタも止めます。フィルターモード（`SECCOMP_SET_MODE_FILTER`。`no_new_privs` か
   `CAP_SYS_ADMIN` が要ります）は、クラシック BPF のプログラムを足します。
   プログラムは Linux と同じように、まずソケットのクラシックフィルターと同じく
   （`bpf_check_classic`）、次に seccomp が受け付ける命令か（`seccomp_check_filter`）を

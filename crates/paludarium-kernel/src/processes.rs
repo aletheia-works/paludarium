@@ -4089,7 +4089,8 @@ impl Kernel {
     /// capability module's options ([`crate::credentials::Credentials::prctl`])
     /// per thread, Yama's PR_SET_PTRACER, PR_SET/GET_PDEATHSIG,
     /// PR_SET/GET_DUMPABLE, PR_SET/GET_CHILD_SUBREAPER,
-    /// PR_SET/GET_NO_NEW_PRIVS and PR_SET_VMA ([`set_anon_vma_name`]); any
+    /// PR_SET/GET_NO_NEW_PRIVS, PR_SET/GET_TSC and PR_SET_VMA
+    /// ([`set_anon_vma_name`]); any
     /// other option is EINVAL, as Linux
     /// gives for options it does not know.
     fn prctl(&self, thread: &mut Thread, mem: &AddressSpace, a: [u64; 6]) -> Result<u64, Errno> {
@@ -4216,6 +4217,24 @@ impl Kernel {
                     _ => Err(Errno::EINVAL),
                 };
             }
+            // PR_GET_TSC, which stores PR_TSC_ENABLE (1) or PR_TSC_SIGSEGV
+            // (2) as an int at the second argument, and PR_SET_TSC, which
+            // takes one of them: whether the calling thread's `rdtsc` and
+            // `rdtscp` fault, with SIGSEGV, read as an unsigned int.
+            25 => {
+                let mode: u32 = if thread.cpu.tsc_faults { 2 } else { 1 };
+                mem.write(GuestAddr(a[1]), &mode.to_le_bytes())
+                    .map_err(|_| Errno::EFAULT)?;
+                return Ok(0);
+            }
+            26 => {
+                thread.cpu.tsc_faults = match a[1] as u32 {
+                    1 => false,
+                    2 => true,
+                    _ => return Err(Errno::EINVAL),
+                };
+                return Ok(0);
+            }
             // PR_SET_TIMERSLACK, which leaves a real-time or deadline
             // thread's as it is, and PR_GET_TIMERSLACK, of the calling
             // thread.
@@ -4247,6 +4266,7 @@ impl Kernel {
                         mem,
                         group: &self.group,
                         files: None,
+                        tsc_faults: &mut thread.cpu.tsc_faults,
                     },
                     a[1],
                     a[2],

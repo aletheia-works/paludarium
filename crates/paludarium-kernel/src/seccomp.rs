@@ -548,6 +548,7 @@ pub(crate) fn sys_seccomp(c: &mut Context<'_>, a: [u64; 6]) -> Outcome {
         mem: c.mem,
         group: c.group,
         files: Some((&mut *c.files, c.host)),
+        tsc_faults: &mut c.cpu.tsc_faults,
     };
     Outcome::Return(
         operate(&mut caller, a[0] as u32, a[1] as u32, a[2])
@@ -564,6 +565,8 @@ pub(crate) struct Caller<'a> {
     /// Its files and host, which a listener needs; prctl, which makes
     /// none, has neither.
     pub files: Option<(&'a mut Files, &'a dyn paludarium_host::Host)>,
+    /// Whether its `rdtsc` faults, which strict mode turns on.
+    pub tsc_faults: &'a mut bool,
 }
 
 /// `prctl(PR_SET_SECCOMP, mode, filter)`, which has no flags and takes no
@@ -590,6 +593,8 @@ fn operate(c: &mut Caller<'_>, op: u32, flags: u32, args: u64) -> Result<u64, Er
                 return Err(Errno::EINVAL);
             }
             c.state.seccomp.mode = MODE_STRICT;
+            // Strict mode turns the time stamp counter off too.
+            *c.tsc_faults = true;
             threads.insert(c.tid, c.state.seccomp.clone());
             Ok(0)
         }

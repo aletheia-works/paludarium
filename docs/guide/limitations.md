@@ -88,7 +88,12 @@ still follow 7.0 and are moving to master
 - **The vDSO, in part**: its functions make their system calls, as Linux's
   vDSO does only when no clock can be read from user space, so a seccomp
   filter, a ptrace tracer's syscall stops and syscall counts see a call
-  where Linux's fast path makes none. `[vvar]` holds zeros, where Linux's
+  where Linux's fast path makes none. For the same reason they do not
+  fault while a thread's time stamp counter is off (`PR_SET_TSC`, seccomp's
+  strict mode), and strict mode kills the thread at their call, as Linux
+  does on a machine whose clocksource the vDSO cannot read (`hpet`,
+  `acpi_pm`); with the TSC or `kvm-clock`, Linux's vDSO reads the counter
+  and the thread takes `SIGSEGV`. `[vvar]` holds zeros, where Linux's
   holds the time, which nothing here reads. `__vdso_getrandom` and
   `__vdso_sgx_enter_enclave` (and their weak aliases) are not there: the
   first's contract, the opaque state a C library asks it for, is not a
@@ -2252,8 +2257,7 @@ still follow 7.0 and are moving to master
 - **seccomp**: a call that `SECCOMP_FILTER_FLAG_WAIT_KILLABLE_RECV` keeps
   waiting for its listener looks for a fatal signal every 10 ms rather than
   waking for it. Nothing is logged (`SECCOMP_FILTER_FLAG_LOG`,
-  `SECCOMP_RET_LOG`). Strict mode does not make `rdtsc` fault, as Linux's
-  `TIF_NOTSC` does. After `SECCOMP_FILTER_FLAG_TSYNC`, `/proc` shows another
+  `SECCOMP_RET_LOG`). After `SECCOMP_FILTER_FLAG_TSYNC`, `/proc` shows another
   thread's new filter only after its next system call.
 - **Credentials**: the IDs and capabilities a thread takes are checked on
   files, signals, resource limits, priorities, socket credentials and core

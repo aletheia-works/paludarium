@@ -1647,6 +1647,7 @@ mod linux {
         processes_trailing_slash => ("trailing-slash", "process", root),
         processes_tree_namespace => ("tree-namespace", "process"),
         processes_trees => ("trees", "process"),
+        processes_tsc_off => ("tsc-off", "process"),
         processes_uname => ("uname", "process"),
         processes_unix_abstract => ("unix-abstract", "process"),
         processes_unix_datagram => ("unix-datagram", "process"),

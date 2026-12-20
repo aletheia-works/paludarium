@@ -107,6 +107,10 @@ pub struct CpuState {
     pub rep_fault_flags: RepFaultFlags,
     /// Cleared on completion/fault/different instruction, retained on budget stop.
     pub repeat_continuation: Option<RepeatContinuation>,
+    /// Whether `rdtsc` and `rdtscp` raise a general-protection fault, as
+    /// Linux makes them for a thread it has turned the time stamp counter
+    /// off for (`PR_SET_TSC`, seccomp's strict mode).
+    pub tsc_faults: bool,
 }
 
 impl Default for CpuState {
@@ -123,6 +127,7 @@ impl Default for CpuState {
             x87: X87::default(),
             rep_fault_flags: RepFaultFlags::default(),
             repeat_continuation: None,
+            tsc_faults: false,
         }
     }
 }

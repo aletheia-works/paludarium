@@ -2571,6 +2571,41 @@ mod exec {
         assert_eq!(usage(&am, 0), (1, 1, 0, PAGE_SIZE / 2));
     }
 
+    /// The vDSO's clock functions make their system calls, as Linux's do
+    /// on a machine whose clocksource the vDSO cannot read: with the time
+    /// stamp counter off they do not fault, and strict mode kills the
+    /// thread at the call.
+    #[test]
+    fn the_vdso_clocks_call_the_kernel_with_the_counter_off() {
+        let image = paludarium_loader::vdso::image();
+        for (name, number) in [("clock_gettime", 228), ("gettimeofday", 96)] {
+            let at = paludarium_loader::vdso::symbol(image, &format!("__vdso_{name}"), "LINUX_2.6")
+                .unwrap();
+            for strict in [false, true] {
+                let (mut k, mut t, m) = exec_setup();
+                let mut args = [0; 6];
+                args[0] = DATA;
+                assert_eq!(syscall(&mut k, &mut t, &m, 59, args), 0);
+                let m = k.take_exec_memory().unwrap();
+                let (option, mode) = if strict { (22, 1) } else { (26, 2) };
+                args[..2].copy_from_slice(&[option, mode]);
+                assert_eq!(syscall(&mut k, &mut t, &m, 157, args), 0);
+                assert!(t.cpu.tsc_faults);
+                t.cpu.rip = GuestAddr(m.vdso().unwrap() + at);
+                let reason = paludarium_cpu::run(&mut t.cpu, &m, 16);
+                assert!(
+                    matches!(reason, ExitReason::Syscall { .. }),
+                    "{name}: {reason:?}"
+                );
+                assert_eq!(t.cpu.gpr[reg::RAX], number, "{name}");
+                if strict {
+                    let next = k.handle(&mut t, &m, reason);
+                    assert_eq!(next, Next::Exit(ExitStatus::Signaled(9)), "{name}");
+                }
+            }
+        }
+    }
+
     /// An exec without arguments is given an empty one (`argc` 1), as Linux
     /// gives it since `do_execveat_common` adds it.
     #[test]

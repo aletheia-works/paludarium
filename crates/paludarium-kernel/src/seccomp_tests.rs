@@ -937,3 +937,20 @@ fn seccomp_notify_receives_answers_and_adds_descriptors() {
         ],
     );
 }
+
+/// Strict mode, by `prctl` or by `seccomp`, turns the thread's time stamp
+/// counter off too, so that its `rdtsc` faults.
+#[test]
+fn strict_mode_turns_the_time_stamp_counter_off() {
+    for by_prctl in [true, false] {
+        let mut c = Env::new();
+        assert!(!c.t.cpu.tsc_faults);
+        let r = if by_prctl {
+            c.call(PRCTL, [PR_SET_SECCOMP, 1, 0, 0, 0, 0])
+        } else {
+            c.call0(SECCOMP)
+        };
+        assert_eq!(r, 0, "{by_prctl}");
+        assert!(c.t.cpu.tsc_faults, "{by_prctl}");
+    }
+}

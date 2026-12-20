@@ -108,14 +108,45 @@ fn woke(host: &dyn Host, asleep: Option<u64>) {
         return;
     };
     let now = host.clock(ClockId::Monotonic).unwrap_or(0);
-    // A measured CPU clock did not move as the thread slept; the wall time
-    // standing in for one did, by what is not to count.
-    let awake = if measured(host) {
+    let awake = awake(host, now, base, asleep);
+    if let Some(until) = group.deadline_woke(tid, now, asleep, awake) {
+        sit_out(host, &group, tid, base, until);
+    }
+}
+
+/// The CPU time of a thread that read `asleep` before a wait, at `now`
+/// after it: a measured CPU clock did not move as the thread slept, while
+/// the wall time standing in for one did, by what is not to count.
+fn awake(host: &dyn Host, now: u64, base: u64, asleep: u64) -> u64 {
+    if measured(host) {
         asleep
     } else {
         now.saturating_sub(base)
+    }
+}
+
+/// Thread `tid`, throttled, does not run until its next period starts at
+/// `until`, then has its runtime again. No signal ends the wait, as none
+/// runs a task that is not to run; it lasts a period at most.
+fn sit_out(host: &dyn Host, group: &ThreadGroup, tid: u32, base: u64, until: u64) {
+    let asleep = crate::host_cpu_time(host).saturating_sub(base);
+    let _ = host.wait_until(ClockId::Monotonic, until, &AtomicBool::new(false));
+    let now = host.clock(ClockId::Monotonic).unwrap_or(0);
+    group.deadline_replenish(tid, now, awake(host, now, base, asleep));
+}
+
+/// Thread `tid` of `group`, a deadline task whose host's CPU clock read
+/// `base` as it started, comes back from the kernel or from a run of its
+/// code: with no runtime left, it waits for its next period first. One
+/// whose CPU time is not counted yet (no `base`) has used none.
+pub(crate) fn throttle(host: &dyn Host, group: &ThreadGroup, tid: u32, base: Option<u64>) {
+    let Some(base) = base else {
+        return;
     };
-    group.deadline_woke(tid, now, asleep, awake);
+    let cpu = crate::host_cpu_time(host).saturating_sub(base);
+    if let Some(until) = group.deadline_throttle(tid, cpu) {
+        sit_out(host, group, tid, base, until);
+    }
 }
 
 /// Waits on `token` while it holds `expected`, until `deadline` or
@@ -199,5 +230,56 @@ mod tests {
             .store(true, std::sync::atomic::Ordering::SeqCst);
         assert!(Deadline::enter(&group, 5, &used, None).is_none());
         assert!(Deadline::enter(&group, 5, &used, Some(0)).is_some());
+    }
+
+    /// A deadline task of runtime 10 ms, deadline 30 ms and period 100 ms,
+    /// thread 5 of a group, whose period started at 1000 ms with its CPU
+    /// time 0; the host has no CPU clock, so wall time stands in for it.
+    fn throttled_group(host: &RecordingHost) -> Arc<ThreadGroup> {
+        host.set_clock(ClockId::Monotonic, 1000 * MS);
+        let group = Arc::new(ThreadGroup::default());
+        group.change_sched(5, |sched| {
+            sched.policy = SCHED_DEADLINE;
+            (sched.runtime, sched.deadline, sched.period) = (10 * MS, 30 * MS, 100 * MS);
+            sched.dl_new_period(1000 * MS, 0);
+        });
+        group
+    }
+
+    /// A task that comes back with its runtime used up waits until its
+    /// next period starts, then has it again; the wait uses none of it.
+    #[test]
+    fn a_task_out_of_runtime_sits_out_until_its_next_period() {
+        let host = RecordingHost::new();
+        let group = throttled_group(&host);
+        host.set_clock(ClockId::Monotonic, 1015 * MS);
+        throttle(&host, &group, 5, Some(1000 * MS));
+        assert_eq!(host.clock(ClockId::Monotonic), Ok(1100 * MS));
+        let dl = group.sched(5).dl;
+        assert_eq!(
+            (dl.deadline, dl.runtime, dl.cpu),
+            (1130 * MS, 5 * MS as i64, 100 * MS)
+        );
+        // With runtime left, it goes on at once.
+        throttle(&host, &group, 5, Some(1000 * MS));
+        assert_eq!(host.clock(ClockId::Monotonic), Ok(1100 * MS));
+    }
+
+    /// A task that used up its runtime before a wait does not wake from it
+    /// before its next period.
+    #[test]
+    fn a_wait_ended_with_no_runtime_left_ends_at_the_next_period() {
+        let host = RecordingHost::new();
+        let group = throttled_group(&host);
+        let used = crate::Usage::default();
+        used.deadline
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        let _entered = Deadline::enter(&group, 5, &used, Some(1000 * MS));
+        host.set_clock(ClockId::Monotonic, 1012 * MS);
+        let cancel = AtomicBool::new(false);
+        until(&host, ClockId::Monotonic, 1050 * MS, &cancel).unwrap();
+        assert_eq!(host.clock(ClockId::Monotonic), Ok(1100 * MS));
+        let dl = group.sched(5).dl;
+        assert_eq!((dl.deadline, dl.runtime), (1130 * MS, 8 * MS as i64));
     }
 }

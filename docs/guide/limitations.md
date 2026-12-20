@@ -2316,10 +2316,12 @@ still follow 7.0 and are moving to master
 - **Deadline tasks**: a `SCHED_DEADLINE` task's runtime and deadline
   move as in Linux. The CPU time it uses comes off its runtime. Each time
   the runtime runs out, the deadline moves on by a period. A wakeup too
-  late for the runtime left starts a new period. But a task that has used
-  up its runtime goes on running, where Linux throttles it until its next
-  period. Its runtime is given back at once, where Linux gives it back
-  when that period starts. Throttling it is work in progress.
+  late for the runtime left starts a new period. A task that has used up
+  its runtime waits until its next period, as Linux throttles it. Being
+  implemented: the emulator sees that the runtime has run out only between
+  runs of the task's code, so the wait can start up to one run late (at
+  least 5,000 instructions). While it waits, `/proc/<pid>/stat` shows it
+  sleeping (`S`), where Linux shows it running (`R`).
 - **Priority-inheritance futexes**: the locks and unlocks work (see
   Features), with these differences from Linux:
   - The raised priority shows only in `/proc/<pid>/stat`: the emulator

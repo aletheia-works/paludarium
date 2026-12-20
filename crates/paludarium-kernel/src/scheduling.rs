@@ -183,21 +183,36 @@ impl Sched {
         };
     }
     /// The CPU time the task has used since it was last brought up to date
-    /// (`cpu` now) comes off its runtime. Each time none is left, the
-    /// deadline moves on by a period and the runtime is given again; a
-    /// deadline still before `now` after that starts a new period.
-    pub(crate) fn dl_charge(&mut self, now: u64, cpu: u64) {
+    /// (`cpu` now) comes off its runtime, which can go to 0 or below: the
+    /// task is then throttled until its next period
+    /// ([`Self::dl_throttled_until`]).
+    pub(crate) fn dl_charge(&mut self, cpu: u64) {
         if !self.deadline_policy() {
             return;
         }
         let used = i64::try_from(cpu.saturating_sub(self.dl.cpu)).unwrap_or(i64::MAX);
         self.dl.cpu = self.dl.cpu.max(cpu);
         self.dl.runtime = self.dl.runtime.saturating_sub(used);
+    }
+    /// While a deadline task has no runtime left, when its next period
+    /// starts: its deadline, less the relative deadline, plus the period.
+    pub(crate) fn dl_throttled_until(&self) -> Option<u64> {
+        (self.deadline_policy() && self.dl.runtime <= 0).then(|| {
+            self.dl
+                .deadline
+                .saturating_sub(self.deadline)
+                .saturating_add(self.period)
+        })
+    }
+    /// The next period of a throttled task has come at `now`: its deadline
+    /// moves on by a period, and the runtime is given again, as many times
+    /// as it takes for some to be left. A deadline still before `now` after
+    /// that starts a new period.
+    pub(crate) fn dl_replenish(&mut self, now: u64) {
         let budget = self.dl_budget();
-        if self.dl.runtime > 0 || budget <= 0 {
+        if !self.deadline_policy() || self.dl.runtime > 0 || budget <= 0 {
             return;
         }
-        // As many periods as it takes for some runtime to be left.
         let periods = self.dl.runtime.unsigned_abs() / budget.unsigned_abs() + 1;
         self.dl.runtime = self
             .dl
@@ -208,6 +223,7 @@ impl Sched {
             .deadline
             .saturating_add(self.period.saturating_mul(periods));
         if self.dl.deadline < now {
+            let cpu = self.dl.cpu;
             self.dl_new_period(now, cpu);
         }
     }
@@ -216,11 +232,16 @@ impl Sched {
     /// starts a new period; but a task whose deadline is shorter than its
     /// period keeps a deadline not yet passed, and its runtime is cut to
     /// what its density allows until then.
+    /// A task that has no runtime left is throttled: it wakes only at its
+    /// next period ([`Self::dl_throttled_until`]), with none of this.
     pub(crate) fn dl_wake(&mut self, now: u64, cpu: u64) {
         if !self.deadline_policy() {
             return;
         }
-        self.dl_charge(now, cpu);
+        self.dl_charge(cpu);
+        if self.dl.runtime <= 0 {
+            return;
+        }
         let passed = self.dl.deadline < now;
         if !passed && !self.dl_overflows(now) {
             return;
@@ -244,7 +265,7 @@ impl Sched {
     /// used in between is not charged. Returns the absolute deadline when
     /// it changed, for its waits to move.
     pub(crate) fn dl_set_from(&mut self, was: &mut Sched, now: u64, cpu: u64) -> Option<u64> {
-        was.dl_charge(now, cpu);
+        was.dl_charge(cpu);
         self.dl = was.dl;
         if !was.deadline_policy() {
             self.dl.cpu = cpu;
@@ -685,7 +706,7 @@ mod tests {
             Some(1030 << 10)
         );
         assert_eq!((back.dl.deadline, back.dl.runtime), (1030 << 10, 6 << 10));
-        back.dl_charge(1012 << 10, 12 << 10);
+        back.dl_charge(12 << 10);
         assert_eq!(back.dl.runtime, 4 << 10);
         // Back after its deadline: a new period.
         let mut was = left;
@@ -738,32 +759,52 @@ mod tests {
         assert_eq!(fifo.dl_set_from(&mut was, 2080 << 10, 0), Some(0));
     }
 
-    /// The CPU it uses comes off its runtime; each runtime used up moves
-    /// the deadline on by a period and gives it again, and a deadline left
-    /// behind `now` starts a new period.
+    /// The CPU it uses comes off its runtime. With none left it is throttled
+    /// until its next period, which moves the deadline on by a period and
+    /// gives the runtime again, as many times as it takes; a deadline left
+    /// behind then starts a new period.
     #[test]
-    fn using_up_the_runtime_moves_the_deadline_on_by_a_period() {
+    fn a_task_out_of_runtime_waits_for_its_next_period() {
         let mut sched = deadline_task(100);
-        sched.dl_charge(1005 << 10, 4 << 10);
-        assert_eq!((sched.dl.deadline, sched.dl.runtime), (1030 << 10, 6 << 10));
-        sched.dl_charge(1010 << 10, 10 << 10);
+        sched.dl_charge(4 << 10);
+        assert_eq!(sched.dl.runtime, 6 << 10);
+        assert_eq!(sched.dl_throttled_until(), None);
+        sched.dl_charge(10 << 10);
+        // Its period started at 1000: the next one starts at 1100.
+        assert_eq!(sched.dl_throttled_until(), Some(1100 << 10));
+        sched.dl_replenish(1100 << 10);
         assert_eq!(
             (sched.dl.deadline, sched.dl.runtime),
             (1130 << 10, 10 << 10)
         );
+        assert_eq!(sched.dl_throttled_until(), None);
         // 21 used of 10 left: two periods on, with 9 left.
-        sched.dl_charge(1020 << 10, 31 << 10);
+        sched.dl_charge(31 << 10);
+        assert_eq!(sched.dl_throttled_until(), Some(1200 << 10));
+        sched.dl_replenish(1200 << 10);
         assert_eq!((sched.dl.deadline, sched.dl.runtime), (1330 << 10, 9 << 10));
-        // Moved on, the deadline is still behind: a new period from now.
-        sched.dl_charge(2000 << 10, 41 << 10);
+        // Replenished late, the deadline is still behind: a new period.
+        sched.dl_charge(41 << 10);
+        sched.dl_replenish(2000 << 10);
         assert_eq!(
             (sched.dl.deadline, sched.dl.runtime),
             (2030 << 10, 10 << 10)
         );
         // Another task's CPU time counts for nothing.
         let mut other = Sched::default();
-        other.dl_charge(2000, 5000);
+        other.dl_charge(5000);
         assert_eq!(other.dl, Dl::default());
+        assert_eq!(other.dl_throttled_until(), None);
+    }
+
+    /// A throttled task's wakeup changes nothing: it is up to its next
+    /// period.
+    #[test]
+    fn a_throttled_task_wakes_with_its_deadline_as_it_was() {
+        let mut sched = deadline_task(100);
+        sched.dl_wake(2000 << 10, 10 << 10);
+        assert_eq!((sched.dl.deadline, sched.dl.runtime), (1030 << 10, 0));
+        assert_eq!(sched.dl_throttled_until(), Some(1100 << 10));
     }
 
     /// A wakeup past the deadline starts a new period, as one does with

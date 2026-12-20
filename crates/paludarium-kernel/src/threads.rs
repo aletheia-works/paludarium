@@ -1976,16 +1976,16 @@ impl ThreadGroup {
         let nice = self.nice(tid).unwrap_or(0);
         crate::scheduling::normal_prio(sched.policy, sched.priority, nice)
     }
-    /// Thread `tid`'s absolute deadline at `now`, if it is a deadline task,
-    /// with the CPU time it has used counted
+    /// Thread `tid`'s absolute deadline, if it is a deadline task, with the
+    /// CPU time it has used counted
     /// ([`crate::scheduling::Sched::dl_charge`]); 0 for another task.
-    pub(crate) fn absolute_deadline(&self, tid: u32, now: u64) -> u64 {
+    pub(crate) fn absolute_deadline(&self, tid: u32) -> u64 {
         if !self.sched(tid).deadline_policy() {
             return 0;
         }
         let cpu = self.last_thread_cpu(tid).unwrap_or(0);
         self.change_sched(tid, |sched| {
-            sched.dl_charge(now, cpu);
+            sched.dl_charge(cpu);
             sched.absolute_deadline()
         })
     }
@@ -2000,14 +2000,46 @@ impl ThreadGroup {
     /// Thread `tid`, a deadline task, wakes at `now` from a wait it started
     /// with `asleep` of CPU time ([`crate::scheduling::Sched::dl_wake`]);
     /// its CPU time counts from `awake`, so that a host clock that counts
-    /// the wait does not charge it.
-    pub(crate) fn deadline_woke(&self, tid: u32, now: u64, asleep: u64, awake: u64) {
+    /// the wait does not charge it. Returns when its next period starts if
+    /// it has no runtime left, for it to wait until then
+    /// ([`Self::deadline_replenish`]).
+    pub(crate) fn deadline_woke(&self, tid: u32, now: u64, asleep: u64, awake: u64) -> Option<u64> {
         self.change_sched(tid, |sched| {
-            if sched.deadline_policy() {
-                sched.dl_wake(now, asleep);
-                sched.dl.cpu = sched.dl.cpu.max(awake);
+            if !sched.deadline_policy() {
+                return None;
             }
+            sched.dl_wake(now, asleep);
+            sched.dl.cpu = sched.dl.cpu.max(awake);
+            sched.dl_throttled_until()
+        })
+    }
+    /// Thread `tid`, a deadline task, has used `cpu` of CPU time: when its
+    /// next period starts if it has no runtime left
+    /// ([`crate::scheduling::Sched::dl_throttled_until`]).
+    pub(crate) fn deadline_throttle(&self, tid: u32, cpu: u64) -> Option<u64> {
+        self.change_sched(tid, |sched| {
+            sched.dl_charge(cpu);
+            sched.dl_throttled_until()
+        })
+    }
+    /// Thread `tid` was throttled until now, `now`, and counts its CPU time
+    /// from `awake` ([`crate::scheduling::Sched::dl_replenish`]).
+    pub(crate) fn deadline_replenish(&self, tid: u32, now: u64, awake: u64) {
+        self.change_sched(tid, |sched| {
+            sched.dl_replenish(now);
+            sched.dl.cpu = sched.dl.cpu.max(awake);
         });
+    }
+    /// The runtime thread `tid` has left, if it is a deadline task with
+    /// some: the CPU time until it is throttled.
+    pub(crate) fn deadline_runtime_left(&self, tid: u32) -> Option<u64> {
+        let sched = self.sched(tid);
+        if !sched.deadline_policy() {
+            return None;
+        }
+        u64::try_from(sched.dl.runtime)
+            .ok()
+            .filter(|&left| left > 0)
     }
     /// The nice value of thread `tid`, if it has one (a live thread, or the
     /// leader of an unreaped process).
@@ -4094,8 +4126,7 @@ impl Kernel {
         }
         let space = self.pid_space(thread.tid);
         let prio = self.group.normal_prio(thread.tid);
-        let now = self.host.clock(ClockId::Monotonic).unwrap_or(0);
-        let dl_deadline = self.group.absolute_deadline(thread.tid, now);
+        let dl_deadline = self.group.absolute_deadline(thread.tid);
         let processes = &self.processes;
         let caller = crate::futex::PiCaller {
             task: thread.tid,
@@ -4193,8 +4224,7 @@ impl Kernel {
             None
         };
         let prio = self.group.normal_prio(thread.tid);
-        let now = self.host.clock(ClockId::Monotonic).unwrap_or(0);
-        let dl_deadline = self.group.absolute_deadline(thread.tid, now);
+        let dl_deadline = self.group.absolute_deadline(thread.tid);
         if op == 12 {
             let space = self.pid_space(thread.tid);
             let processes = &self.processes;

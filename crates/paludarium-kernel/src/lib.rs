@@ -2173,9 +2173,20 @@ impl Kernel {
         if sampling {
             self.perf_samples(thread, mem);
         }
-        // A sampling clock that counts it ends its runs by its next sample.
-        if sampling || self.pace.due.is_some() {
-            self.pace.due = sampling
+        // A deadline task with no runtime left waits for its next period.
+        let deadline = thread
+            .state
+            .cpu
+            .used
+            .deadline
+            .load(std::sync::atomic::Ordering::Relaxed);
+        if deadline {
+            waits::throttle(&*self.host, &self.group, thread.tid, thread.state.cpu.base);
+        }
+        // A sampling clock that counts it ends its runs by its next sample,
+        // and a deadline task's runs end as its runtime runs out.
+        if sampling || deadline || self.pace.due.is_some() {
+            let sample = sampling
                 .then(|| {
                     perf::clock_due(
                         &self.processes.perf_events,
@@ -2185,6 +2196,13 @@ impl Kernel {
                     )
                 })
                 .flatten();
+            let left = deadline
+                .then(|| self.group.deadline_runtime_left(thread.tid))
+                .flatten();
+            self.pace.due = match (sample, left) {
+                (Some(a), Some(b)) => Some(a.min(b)),
+                (a, b) => a.or(b),
+            };
         }
         // A fault of its own code that an event samples stops the thread at
         // its instruction.

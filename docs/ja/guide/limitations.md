@@ -1842,8 +1842,8 @@ paludarium は、まだ若いプロジェクトです。次のことは、今は
   `ENOPROTOOPT` で断ります。Linux は受け付けます。AF_UNIX とインターネット以外の
   ソケットのフィルターと、[機能](./features)に挙げていない IP、IPv6、TCP、UDP のレベルの
   オプション（`IP_RETOPTS`、`UDP_CORK`、`UDP_SEGMENT`、`UDP_GRO` を除く UDP のものすべてなど）と、
-  `SO_RCVMARK` と、インターネットのソケットの `SO_DONTROUTE` です。`SO_DONTROUTE` は、接続が持つ経路への効き目も
-  含めて実装中です。インターネットのソケットの `SO_MARK` は保持しますが、パケットはそれを
+  `SO_RCVMARK` と、インターネットのソケットの `SO_DONTROUTE` です。この 2 つは、`SO_DONTROUTE` の接続が持つ経路への
+  効き目も含めて実装中です。インターネットのソケットの `SO_MARK` は保持しますが、パケットはそれを
   運びません。ソケットのフィルターが読むパケットのマーク（`SKF_AD_MARK`）は 0 です。Linux の
   パケットは、送り手のマークを運びます（`skb->mark`）。
   TCP Fast Open は再現していません。接続していないソケットの

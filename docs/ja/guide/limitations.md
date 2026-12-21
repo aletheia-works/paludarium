@@ -1614,12 +1614,14 @@ paludarium は、まだ若いプロジェクトです。次のことは、今は
   引くと外れます。単体テストで確かめ、差分テストでは比べません。
 - **mount と umount2 の一部**：`mount` が作るのは tmpfs、BPF ファイルシステム、proc
   ファイルシステム、バインドマウントと、カーネル自身の devtmpfs をもう一度マウントするもの
-  だけで、ほかの型は、それがないカーネルと同じく `ENODEV` です。`fsopen` も同じです。proc ファイルシステムは、生成される
+  だけで、ほかの型は、それがないカーネルと同じく `ENODEV` です。`fsopen` も同じです。
+  proc ファイルシステム、新しい devtmpfs、`/proc` と `/dev` に生成されるもののバインドマウントに
+  付ける `nosymfollow`（それを含む木への `mount_setattr` も）は `EOPNOTSUPP` で、これは
+  実装中です。Linux はそれをマウントし、そこで出会うリンクは `/proc` のマジックリンクも含めて
+  どれも `ELOOP` です。proc ファイルシステムは、生成される
   `/proc` そのものにもマウントでき、`move_mount` で動かせます。それより前の Linux の
   確認を通ったあと、生成される `/proc` や `/dev`（とその中のファイル。`/dev/shm` とその下を除く）へのほかのマウントやその移動、
-  proc ファイルシステムや `/proc` と `/dev` に
-  生成されるもののバインドマウントに付ける `nosymfollow`（それを含む木への
-  `mount_setattr` も）、新しい proc ファイルシステムの
+  新しい proc ファイルシステムの
   `pidns`、`/proc` や `/dev` のリンク自身の `open_tree` の写し
   （`AT_SYMLINK_NOFOLLOW`）、`/proc` や `/dev` をルートにした名前空間
   （`OPEN_TREE_NAMESPACE` と、proc ファイルシステムの `FSMOUNT_NAMESPACE`）は

@@ -610,8 +610,9 @@ fn changed(
 /// that tree is (`EPERM`). With `FSMOUNT_NAMESPACE`, new in Linux master, it
 /// needs `CAP_SYS_ADMIN` in the caller's user namespace instead (`EPERM`),
 /// and gives a descriptor of a new mount namespace with the mount as its
-/// root, as `open_tree`'s `OPEN_TREE_NAMESPACE` gives one; a proc file
-/// system as the root is not supported (`EOPNOTSUPP`).
+/// root, as `open_tree`'s `OPEN_TREE_NAMESPACE` gives one, the kernel's own
+/// devtmpfs too; a proc file system as the root is not supported
+/// (`EOPNOTSUPP`).
 fn fsmount(c: &mut Context<'_>, fd: u64, flags: u64, attrs: u64) -> Result<u64, Errno> {
     if flags & !(FSMOUNT_CLOEXEC | FSMOUNT_NAMESPACE) != 0 {
         return Err(Errno::EINVAL);

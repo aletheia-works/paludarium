@@ -2049,13 +2049,15 @@ still follow 7.0 and are moving to master
 - **mount and umount2, in part**: `mount` makes only tmpfs, BPF and proc
   file systems and bind mounts, and mounts the kernel's own devtmpfs again;
   any other type is `ENODEV`, as from a kernel without it, for `fsopen`
-  too. A proc file system may be mounted, or moved
+  too. `nosymfollow` on a proc file system, on a new devtmpfs or on a bind
+  mount of what is generated in `/proc` or `/dev` (or with `mount_setattr`
+  on a tree that has one) is `EOPNOTSUPP`, which is being implemented:
+  Linux mounts it, and every link a walk meets there, the magic links of
+  `/proc` too, is `ELOOP`. A proc file system may be mounted, or moved
   with `move_mount`, on the generated `/proc` itself. Once Linux's checks
   before them pass, any other mount on or a move of the generated `/proc` or
   `/dev` (or a file in them, but for `/dev/shm` and what is below it),
-  `nosymfollow` on a proc file system or on a bind mount of what is
-  generated in `/proc` or `/dev` (or with `mount_setattr` on a tree that has
-  one), `pidns` on a new proc file system, `open_tree`'s copy
+  `pidns` on a new proc file system, `open_tree`'s copy
   of a link itself in `/proc` or `/dev`
   (`AT_SYMLINK_NOFOLLOW`), and a namespace with `/proc` or `/dev` as its
   root (`OPEN_TREE_NAMESPACE`, and `FSMOUNT_NAMESPACE` of a proc file

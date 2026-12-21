@@ -44862,10 +44862,26 @@ static void tns_round(const char *stage) {
     const char *place = tns_place(own, kids);
     printf("%s: vfork=%d in %s\n", stage, refused, place);
 }
+/* How many tasks /proc/self/task lists. */
+static int tns_tasks(void) {
+    DIR *listing = opendir("/proc/self/task");
+    if (!listing) return -1;
+    int seen = 0;
+    for (struct dirent *e; (e = readdir(listing));)
+        seen += e->d_name[0] != '.';
+    closedir(listing);
+    return seen;
+}
 static int time_namespace_sharers_case(void) {
     tns_round("first");
     printf("unshare=%ld\n", sc_err(unshare(0x80 /* CLONE_NEWTIME */)));
     tns_round("unshared");
+    /* setns into a time namespace wants the caller alone in its thread
+       group (EUSERS), and a joined thread may not have left it yet. */
+    for (int tries = 0; tns_tasks() > 1 && tries < 5000; tries++) {
+        struct timespec pause = { 0, 1000000 };
+        nanosleep(&pause, NULL);
+    }
     int handle = open("/proc/thread-self/ns/time_for_children", O_RDONLY | O_CLOEXEC);
     printf("setns=%ld\n", sc_err(setns(handle, 0x80)));
     close(handle);

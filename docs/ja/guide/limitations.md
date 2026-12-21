@@ -1465,7 +1465,8 @@ paludarium は、まだ若いプロジェクトです。次のことは、今は
     `TFD_TIMER_CANCEL_ON_SET` の timerfd を取り消します。ブラウザーはページに時計の設定を
     知らせないので、WebAssembly は比べる形のままです。macOS と Windows では、ホスト自身の
     設定の知らせを使う予定です。realtime の時計で持つ POSIX タイマー（絶対時刻のものと、
-    `CLOCK_REALTIME_ALARM` か `CLOCK_TAI` の相対時刻のもの）は、動いている間ホストのスレッドが
+    `CLOCK_REALTIME_ALARM` か `CLOCK_TAI` の相対時刻のもの）は、Linux のホストでは
+    ホストが設定を知らせたときに気づきます。macOS と Windows では、動いている間ホストのスレッドが
     10 ms ごとに時計を見るので、設定に 10 ms 以内に気づきます。そのスレッドのない WebAssembly
     では、プロセスが次にタイマーを見るときに気づきます。Linux は時計が設定されたときに満了させます。ホストが
     サスペンドしたとき、epoll が後で気づいた `CLOCK_BOOTTIME` の timerfd の満了は、前に見たときに

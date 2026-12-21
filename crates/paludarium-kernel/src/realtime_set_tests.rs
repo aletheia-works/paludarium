@@ -439,3 +439,22 @@ fn setting_a_timerfd_s_ticks_sets_what_a_read_gives() {
     assert_eq!(set_ticks(&mut f, fd, 100), 0);
     assert_eq!(read(&mut f, fd), Ok(102));
 }
+
+/// A host that tells of the sets of its realtime clock tells the process
+/// as each is noticed, so its waits look at the realtime POSIX timers at
+/// the set, as Linux's `clock_was_set` fires them, rather than when a thread
+/// next looks at the clock.
+#[test]
+fn a_set_wakes_the_waits_of_a_process_with_a_realtime_posix_timer_at_once() {
+    let mut f = fixture();
+    let timer = posix_timer(&mut f, 0, true);
+    let at = realtime(&f) + 2 * HOUR;
+    posix_arm(&mut f, timer, ABSTIME, 0, at);
+    let before = f.kernel.group.timer_generation();
+    set_realtime(&f, 3 * HOUR as i64);
+    assert!(f.kernel.group.timer_generation() > before);
+    // A set of less than a millisecond wakes nothing.
+    let woken = f.kernel.group.timer_generation();
+    set_realtime(&f, 1000);
+    assert_eq!(f.kernel.group.timer_generation(), woken);
+}

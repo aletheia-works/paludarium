@@ -244,6 +244,9 @@ pub struct ThreadGroup {
     /// realtime clock the expiry then looks at.
     wall_armed: std::sync::atomic::AtomicBool,
     wall_host: std::sync::OnceLock<Arc<dyn paludarium_host::Host>>,
+    /// Whether the host's sets of its realtime clock are told to the
+    /// process as they are noticed ([`Self::arm_wall`]).
+    wall_listening: std::sync::atomic::AtomicBool,
     /// Whether a thread watches the host's clocks while a POSIX timer on a
     /// boot-time clock, or one kept on the realtime clock, is armed
     /// ([`Self::watch_clocks`]).
@@ -407,6 +410,7 @@ impl Default for ThreadGroup {
             suspended: AtomicU64::new(0),
             real: std::sync::atomic::AtomicI64::new(0),
             wall_armed: std::sync::atomic::AtomicBool::new(false),
+            wall_listening: std::sync::atomic::AtomicBool::new(false),
             wall_host: std::sync::OnceLock::new(),
             clocks_watched: std::sync::atomic::AtomicBool::new(false),
             cpu_sleepers: std::sync::atomic::AtomicUsize::new(0),
@@ -1629,8 +1633,12 @@ impl ThreadGroup {
     /// smaller one (slewing, or the time between the two reads) is kept
     /// without waking them.
     pub(crate) fn note_realtime(&self, mono: u64, real: u64) {
+        self.note_offset(paludarium_host::offset_of(real, mono));
+    }
+    /// Keeps `offset` as how far the realtime clock is ahead of the
+    /// monotonic one, waking every wait if it moved by 1 ms or more.
+    fn note_offset(&self, offset: i64) {
         const SKEW: i64 = 1_000_000;
-        let offset = paludarium_host::offset_of(real, mono);
         let kept = self.real.swap(offset, Ordering::SeqCst);
         if offset.abs_diff(kept) >= SKEW as u64 {
             self.timers_changed();
@@ -1639,13 +1647,27 @@ impl ThreadGroup {
     /// Notes that a POSIX timer kept on the realtime clock of `host` was
     /// armed to send a signal, at `mono` and `real`: the expiry looks at
     /// the realtime clock from then on, and a thread watches it
-    /// ([`Self::watch_clocks`]).
+    /// ([`Self::watch_clocks`]). A host that tells of the sets of its clock
+    /// tells the process too, as each is noticed, so that its waits look at
+    /// the timers then, as Linux's `clock_was_set` fires them at the set.
     pub(crate) fn arm_wall(
         self: &Arc<Self>,
         host: &Arc<dyn paludarium_host::Host>,
         (mono, real): (u64, u64),
     ) {
         let _ = self.wall_host.set(Arc::clone(host));
+        if !self.wall_listening.swap(true, Ordering::SeqCst)
+            && let Some(sets) = host.realtime_sets()
+        {
+            let group = Arc::downgrade(self);
+            sets.listen(move |set| {
+                let Some(group) = group.upgrade() else {
+                    return false;
+                };
+                group.note_offset(set.offset);
+                true
+            });
+        }
         self.note_realtime(mono, real);
         self.wall_armed.store(true, Ordering::SeqCst);
         self.watch_clocks(host);

@@ -31,12 +31,26 @@ pub fn offset_of(realtime: u64, monotonic: u64) -> i64 {
     i64::try_from(offset).unwrap_or(if offset < 0 { i64::MIN } else { i64::MAX })
 }
 
+/// Told of each set as it is noted; false once it wants no more.
+type Listener = Box<dyn Fn(RealtimeSet) -> bool + Send + Sync>;
+
+/// Those told of each set as it is noted ([`RealtimeSets::listen`]).
+#[derive(Default)]
+struct Listeners(Mutex<Vec<Listener>>);
+impl std::fmt::Debug for Listeners {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let count = self.0.lock().unwrap_or_else(PoisonError::into_inner).len();
+        write!(f, "{count} listeners")
+    }
+}
+
 /// The sets of the host's realtime clock noticed so far: how many, the
 /// offset as it is, and the latest few.
 #[derive(Debug, Default)]
 pub struct RealtimeSets {
     count: AtomicU64,
     inner: Mutex<Inner>,
+    listeners: Listeners,
 }
 
 #[derive(Debug, Default)]
@@ -59,6 +73,7 @@ impl RealtimeSets {
                 looked: 0,
                 recent: VecDeque::new(),
             }),
+            listeners: Listeners(Mutex::new(Vec::new())),
         }
     }
     fn inner(&self) -> std::sync::MutexGuard<'_, Inner> {
@@ -91,8 +106,26 @@ impl RealtimeSets {
         if inner.recent.len() == KEPT {
             inner.recent.pop_front();
         }
-        inner.recent.push_back(RealtimeSet { at, offset });
+        let set = RealtimeSet { at, offset };
+        inner.recent.push_back(set);
         self.count.fetch_add(1, Ordering::SeqCst);
+        drop(inner);
+        self.listeners
+            .0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .retain(|listener| listener(set));
+    }
+    /// Tells `listener` of each set from now on, as it is noted, until it
+    /// returns false: on a host that tells of its sets, as they happen;
+    /// elsewhere, as a look notices them ([`Self::look`]). It is called on
+    /// the thread that notes the set, and must not listen again.
+    pub fn listen(&self, listener: impl Fn(RealtimeSet) -> bool + Send + Sync + 'static) {
+        self.listeners
+            .0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(Box::new(listener));
     }
     /// For a host that does not tell of its sets: compares the offset read
     /// at `at` with the one before. A change of `skew` or more, or of more
@@ -152,6 +185,26 @@ impl RealtimeSets {
 mod tests {
     use super::*;
 
+    #[test]
+    fn a_listener_is_told_of_each_set_until_it_wants_no_more() {
+        use std::sync::Arc;
+        use std::sync::atomic::AtomicI64;
+        let sets = RealtimeSets::new();
+        let seen = Arc::new(AtomicI64::new(0));
+        let told = Arc::clone(&seen);
+        sets.listen(move |set| {
+            told.store(set.offset, Ordering::SeqCst);
+            set.offset < 20
+        });
+        sets.note(1, 10);
+        assert_eq!(seen.load(Ordering::SeqCst), 10);
+        sets.look(2, 30, 1);
+        assert_eq!(seen.load(Ordering::SeqCst), 30);
+        // It returned false: no longer told.
+        sets.note(3, 40);
+        assert_eq!(seen.load(Ordering::SeqCst), 30);
+        assert_eq!(format!("{:?}", sets.listeners), "0 listeners");
+    }
     #[test]
     fn a_look_counts_a_step_and_follows_slewing() {
         let sets = RealtimeSets::new();

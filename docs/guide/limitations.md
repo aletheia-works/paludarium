@@ -1864,10 +1864,11 @@ still follow 7.0 and are moving to master
     WebAssembly keeps the comparison; on macOS and Windows the host's own
     notices of a set are to be used. A POSIX timer kept on the realtime
     clock (an absolute one, or a relative one on `CLOCK_REALTIME_ALARM` or
-    `CLOCK_TAI`) sees a set within 10 ms, as a thread of the host's looks
-    at the clock that often while one is armed; in WebAssembly, which has
-    no such thread, it sees it as the process next looks at its timers,
-    where Linux fires it as the clock is set. When the host is
+    `CLOCK_TAI`) sees a set as a Linux host tells of it; on macOS and
+    Windows within 10 ms, as a thread of the host's looks at the clock that
+    often while one is armed; in WebAssembly, which has no such thread, as
+    the process next looks at its timers, where Linux fires it as the clock
+    is set. When the host is
     suspended, a `CLOCK_BOOTTIME` timerfd's expiry that an epoll notices
     later is placed on its ready list by how far the timer's clock was
     ahead of the monotonic one when it was last looked at, where Linux

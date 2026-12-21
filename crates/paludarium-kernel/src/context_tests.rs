@@ -587,6 +587,30 @@ fn fsmount_gives_a_namespace_of_the_new_mount() {
     assert_eq!(e.write_file("/new", "x"), 2);
 }
 
+/// A read-only `FSMOUNT_NAMESPACE` of a devtmpfs makes no name in its root:
+/// each call that would is `EROFS`, as Linux's `mnt_want_write` gives.
+#[test]
+fn a_read_only_namespace_of_devtmpfs_makes_no_names() {
+    const SETNS: u64 = 308;
+    const NAMESPACE: u64 = 2;
+    const EROFS: i64 = -30;
+    let mut e = Env::new();
+    let context = e.made("devtmpfs");
+    let ns = e.fsmount(context, NAMESPACE, 0x1);
+    assert!(ns >= 0, "{ns}");
+    assert_eq!(e.call(SETNS, [ns as u64, CLONE_NEWNS, 0, 0, 0, 0]), 0);
+    let file = e.put("/read-only-file");
+    assert_eq!(
+        e.call(OPEN, [file, O_WRONLY | 0o100, 0o644, 0, 0, 0]),
+        EROFS
+    );
+    let dir = e.put("/read-only-dir");
+    assert_eq!(e.call(MKDIR, [dir, 0o755, 0, 0, 0, 0]), EROFS);
+    let target = e.put("null");
+    assert_eq!(e.call(88, [target, file, 0, 0, 0, 0]), EROFS);
+    assert_eq!(e.call(133, [file, 0o010_644, 0, 0, 0, 0]), EROFS);
+}
+
 /// `FSMOUNT_NAMESPACE` of a devtmpfs: the root of the new namespace is the
 /// one superblock `/dev` has, a tmpfs, with its device and its nodes, and
 /// the mount's own flags; root makes, renames and removes names there as

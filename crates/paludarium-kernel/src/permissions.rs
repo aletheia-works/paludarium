@@ -168,6 +168,11 @@ pub(crate) fn want_write_parent(files: &Files, dir: u64, raw: &[u8]) -> Result<(
     let Some(parent) = directory_of(files, dir, raw) else {
         return Ok(());
     };
+    // A directory of the kernel's is by its own path, which the caller's
+    // namespace may not have (a devtmpfs as its root): its mount says.
+    if crate::files::Generated::of(&parent).kernels() {
+        return want_write(files, &parent, true);
+    }
     match files.fs().metadata(&parent, true) {
         Ok(stat) if stat.mode & TYPE == DIRECTORY => want_write(files, &parent, true),
         _ => Ok(()),

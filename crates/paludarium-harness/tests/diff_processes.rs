@@ -848,6 +848,9 @@ mod linux {
         ip_option_checks => ("ip-option-checks", "ip-options", root),
         // Makes network namespaces, and its checks depend on CAP_SYS_ADMIN.
         ip_options => ("ip-options", "ip-options", root),
+        // Connects on the loopback of a network namespace of its own (so as
+        // root), and its last rows run as nobody, without CAP_NET_ADMIN.
+        ip_options_kept => ("ip-options-kept", "ip-options", root),
         // Makes network namespaces, and its checks depend on CAP_SYS_ADMIN.
         ip_pktinfo => ("ip-pktinfo", "ip-options", root),
         // Makes network namespaces, and its checks depend on CAP_SYS_ADMIN.

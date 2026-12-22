@@ -1847,7 +1847,17 @@ paludarium は、まだ若いプロジェクトです。次のことは、今は
   `ENOPROTOOPT` で断ります。Linux は受け付けます。AF_UNIX とインターネット以外の
   ソケットのフィルターと、[機能](./features)に挙げていない IP、IPv6、TCP、UDP のレベルの
   オプション（`IP_RETOPTS`、`UDP_CORK`、`UDP_SEGMENT`、`UDP_GRO` を除く UDP のものすべてなど）と、
-  `SO_RCVMARK` です。`SO_RCVMARK` は実装中です。インターネットのソケットの `SO_MARK` は保持しますが、パケットはそれを
+  `SO_RCVMARK` です。`SO_RCVMARK` は実装中です。インターネットのソケットには、値を保持して
+  返すだけで、ここでは効き目のないオプションがあります。次のものは、Linux では効き目が
+  あります。`SO_BUSY_POLL`、`SO_PREFER_BUSY_POLL`、`SO_BUSY_POLL_BUDGET` は、待つ間に
+  デバイスをポーリングさせます。`SO_TXREHASH` は、答えの来ない接続に別の経路を試させます。
+  `SO_WIFI_STATUS` は、無線デバイスの相手にフレームが届いたかを知らせます。`SO_DEBUG` と
+  `SO_CNX_ADVICE` は、プロトコルに伝わります。`IP_PASSSEC` は、セキュリティモジュールが
+  あれば送り手のセキュリティラベルを渡します。`TCP_THIN_LINEAR_TIMEOUTS` は、送信中の
+  データが少ない接続の再送を等間隔にします。`TCP_RTO_MAX_MS`、`TCP_RTO_MIN_US`、
+  `TCP_DELACK_MAX_US` は、再送までの時間と確認応答までの時間の限度を決めます。ここでは
+  どちらも Linux の既定のままです（実装中です）。`SO_BSDCOMPAT`、`SO_NOFCS`、`TCP_THIN_DUPACK` は、
+  Linux でもこのソケットには何もしません。インターネットのソケットの `SO_MARK` は保持しますが、パケットはそれを
   運びません。ソケットのフィルターが読むパケットのマーク（`SKF_AD_MARK`）は 0 です。Linux の
   パケットは、送り手のマークを運びます（`skb->mark`）。`SO_DONTROUTE` のソケットは、IPv4 の
   経路を、リンクより狭いスコープのものだけから引きます。次の 3 つは実装中です。

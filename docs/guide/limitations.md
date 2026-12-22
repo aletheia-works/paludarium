@@ -2310,6 +2310,20 @@ still follow 7.0 and are moving to master
   TCP and UDP levels that the [features](./features) do not list, such as
   `IP_RETOPTS` and every UDP one but `UDP_CORK`, `UDP_SEGMENT` and
   `UDP_GRO`, and `SO_RCVMARK`, which is being implemented. An internet
+  socket keeps some options and gives them back, and they have no effect
+  here. These have one on Linux: `SO_BUSY_POLL`, `SO_PREFER_BUSY_POLL` and
+  `SO_BUSY_POLL_BUDGET` make a wait poll the device, `SO_TXREHASH` lets a
+  connection that gets no answer try another path, `SO_WIFI_STATUS` tells
+  whether a wireless device's peer had a frame, `SO_DEBUG` and
+  `SO_CNX_ADVICE` reach the protocol, `IP_PASSSEC` gives the sender's
+  security label where a security module is loaded,
+  `TCP_THIN_LINEAR_TIMEOUTS` retries a connection with little on its way at
+  even intervals, and `TCP_RTO_MAX_MS`, `TCP_RTO_MIN_US` and
+  `TCP_DELACK_MAX_US` bound the times until a segment is sent again and
+  until one is acknowledged, which stay Linux's defaults here (this is
+  being implemented).
+  `SO_BSDCOMPAT`, `SO_NOFCS` and `TCP_THIN_DUPACK` do nothing for such a
+  socket on Linux either. An internet
   socket's `SO_MARK` is kept, but its packets do not carry it: a socket
   filter reads 0 for a packet's mark (`SKF_AD_MARK`), where Linux's
   packets carry their sender's (`skb->mark`). `SO_DONTROUTE` keeps a

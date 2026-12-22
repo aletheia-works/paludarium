@@ -1779,12 +1779,99 @@ static int check_rows(void) {
     return 0;
 }
 
+/* ip-options-kept: options that change nothing a program sees, kept and given
+   back: SO_DEBUG, SO_BSDCOMPAT, SO_WIFI_STATUS, SO_NOFCS, SO_BUSY_POLL,
+   SO_CNX_ADVICE, SO_PREFER_BUSY_POLL, SO_BUSY_POLL_BUDGET, SO_TXREHASH,
+   IP_PASSSEC, TCP_THIN_LINEAR_TIMEOUTS, TCP_THIN_DUPACK, TCP_RTO_MAX_MS,
+   TCP_RTO_MIN_US and TCP_DELACK_MAX_US. Each is read, set to values in and
+   out of its range and read again, as root and as nobody; and an accepted
+   connection reads those its listener has. */
+static const int kept[][2] = {{SOL_SOCKET, 1}, {SOL_SOCKET, 14}, {SOL_SOCKET, 41}, {SOL_SOCKET, 43}, {SOL_SOCKET, 46}, {SOL_SOCKET, 53}, {SOL_SOCKET, 69}, {SOL_SOCKET, 70}, {SOL_SOCKET, 74}, {IPPROTO_IP, 18}, {IPPROTO_TCP, 16}, {IPPROTO_TCP, 17}, {IPPROTO_TCP, 44}, {IPPROTO_TCP, 45}, {IPPROTO_TCP, 46}};
+#define KEPT (sizeof kept / sizeof *kept)
+/* What a new socket reads of option `i`: "default" for SO_BUSY_POLL, which is
+   the machine's own net.core.busy_read, when it is that of another new one. */
+static void kept_default(const char *label, int fd, size_t i) {
+    int value = got(fd, kept[i][0], kept[i][1]);
+    if (kept[i][0] == SOL_SOCKET && kept[i][1] == 46) {
+        int other = socket(AF_INET, SOCK_STREAM, 0);
+        int same = other >= 0 && got(other, SOL_SOCKET, 46) == value;
+        close(other);
+        if (same) {
+            printf("%sdefault", label);
+            return;
+        }
+    }
+    printf("%s%d", label, value);
+}
+static void kept_values(const char *who, int family, int type, const char *name) {
+    static const int values[] = {1, 2, -1, -2, 0, 999, 1000, 1001, 65535, 65536, 120000, 120001, 200000, 200001};
+    printf("%s, %s\n", who, name);
+    int fd = socket(family, type, 0);
+    for (size_t i = 0; i < KEPT; i++) {
+        printf("  %d/%d:", kept[i][0], kept[i][1]);
+        kept_default(" ", fd, i);
+        for (size_t v = 0; v < sizeof values / sizeof *values; v++) {
+            printf(" %d=%ld", values[v], result(setsockopt(fd, kept[i][0], kept[i][1], &values[v], sizeof values[v])));
+            printf(",%d", got(fd, kept[i][0], kept[i][1]));
+        }
+        printf("\n");
+    }
+    close(fd);
+}
+static void kept_sockets(const char *who) {
+    kept_values(who, AF_INET, SOCK_STREAM, "IPv4 stream");
+    kept_values(who, AF_INET, SOCK_DGRAM, "IPv4 datagram");
+    kept_values(who, AF_INET6, SOCK_STREAM, "IPv6 stream");
+    kept_values(who, AF_INET6, SOCK_DGRAM, "IPv6 datagram");
+}
+static int kept_rows(void) {
+    printf("unshare=%ld\n", result(unshare(CLONE_NEWNET)));
+    struct ifreq ifr = {0};
+    strcpy(ifr.ifr_name, "lo");
+    int u = socket(AF_INET, SOCK_DGRAM, 0);
+    ioctl(u, SIOCGIFFLAGS, &ifr);
+    ifr.ifr_flags |= IFF_UP;
+    printf("lo up=%ld\n", result(ioctl(u, SIOCSIFFLAGS, &ifr)));
+    close(u);
+    kept_sockets("root");
+    int listener = socket(AF_INET, SOCK_STREAM, 0), client = socket(AF_INET, SOCK_STREAM, 0);
+    for (size_t i = 0; i < KEPT; i++) {
+        const int value = kept[i][0] == IPPROTO_TCP && kept[i][1] >= 44 ? 5000 : kept[i][1] != 74;
+        setsockopt(listener, kept[i][0], kept[i][1], &value, sizeof value);
+    }
+    struct sockaddr_in here = {.sin_family = AF_INET, .sin_addr.s_addr = htonl(INADDR_LOOPBACK)};
+    socklen_t size = sizeof here;
+    bind(listener, (void *)&here, size);
+    listen(listener, 1);
+    getsockname(listener, (void *)&here, &size);
+    printf("connect=%ld\n", result(connect(client, (void *)&here, size)));
+    int server = accept(listener, NULL, NULL);
+    for (size_t i = 0; i < KEPT; i++) {
+        printf("  %d/%d: accepted=%d", kept[i][0], kept[i][1], got(server, kept[i][0], kept[i][1]));
+        kept_default(" client=", client, i);
+        printf("\n");
+    }
+    fflush(stdout);
+    pid_t child = fork();
+    if (child == 0) {
+        if (setgid(65534) || setuid(65534)) _exit(1);
+        kept_sockets("nobody");
+        fflush(stdout);
+        _exit(0);
+    }
+    int status = -1;
+    waitpid(child, &status, 0);
+    printf("child=%d\n", status);
+    return 0;
+}
+
 int main(int argc, char **argv) {
     if (argc < 2) return 99;
     setvbuf(stdout, NULL, _IOLBF, 0);
     if (!strcmp(argv[1], "ip-ttl")) return ttl_rows();
     if (!strcmp(argv[1], "ip-mark")) return mark_rows();
     if (!strcmp(argv[1], "ip-option-checks")) return check_rows();
+    if (!strcmp(argv[1], "ip-options-kept")) return kept_rows();
     if (!strcmp(argv[1], "ip-dontroute")) return dontroute_rows();
     if (!strcmp(argv[1], "ip-cmsg")) return cmsg_rows();
     if (!strcmp(argv[1], "ip-pktinfo")) return pktinfo_rows();

@@ -2784,6 +2784,143 @@ fn a_priority_over_6_needs_a_capability() {
     }
     assert_eq!(int_option(&mut f, fd, 1, 12), (0, 6));
 }
+/// The options kept that change nothing ([`crate::inet`]'s `kept`): what
+/// each reads as first and after each value, as run on Linux 7.4.
+#[test]
+fn options_with_no_effect_are_kept_as_linux_keeps_them() {
+    const NONE: i32 = i32::MIN;
+    const INVALID: i32 = Errno::EINVAL.0;
+    const PERM: i32 = Errno::EPERM.0;
+    let unknown = Errno(92).to_syscall_return();
+    let mut f = network_fixture(&[]);
+    let tcp = f.ret(41, [2, 1, 0, 0, 0, 0]);
+    let udp = f.ret(41, [10, 2, 0, 0, 0, 0]);
+    let set = |f: &mut Fixture, fd: u64, (level, name): (u64, u64), value: i32| {
+        f.mem
+            .write(GuestAddr(DATA + 0x280), &value.to_le_bytes())
+            .unwrap();
+        f.ret(54, [fd, level, name, DATA + 0x280, 4, 0])
+    };
+    // Each option's first value, then values with the error or what is read
+    // after; `NONE` for one no `getsockopt` reads.
+    type Rows = &'static [(i32, i32, i32)];
+    let options: [((u64, u64), i32, Rows); 15] = [
+        ((0, 18), 0, &[(5, 0, 1), (0, 0, 0)]),
+        ((1, 1), 0, &[(5, 0, 1), (0, 0, 0)]),
+        ((1, 14), 0, &[(1, 0, 0)]),
+        ((1, 41), 0, &[(-1, 0, 1), (0, 0, 0)]),
+        ((1, 43), 0, &[(2, 0, 1), (0, 0, 0)]),
+        ((1, 46), 0, &[(1000, 0, 1000), (-1, INVALID, 1000)]),
+        ((1, 53), NONE, &[(1, 0, NONE), (-1, 0, NONE)]),
+        ((1, 69), 0, &[(3, 0, 1), (0, 0, 0)]),
+        (
+            (1, 70),
+            NONE,
+            &[
+                (65535, 0, NONE),
+                (65536, INVALID, NONE),
+                (-1, INVALID, NONE),
+            ],
+        ),
+        (
+            (1, 74),
+            1,
+            &[(0, 0, 0), (2, INVALID, 0), (-1, 0, 1), (-2, INVALID, 1)],
+        ),
+        ((6, 16), 0, &[(1, 0, 1), (2, INVALID, 1), (0, 0, 0)]),
+        ((6, 17), 0, &[(1, 0, 0), (2, INVALID, 0)]),
+        (
+            (6, 44),
+            120_000,
+            &[
+                (999, INVALID, 120_000),
+                (1000, 0, 1000),
+                (120_001, INVALID, 1000),
+            ],
+        ),
+        (
+            (6, 45),
+            200_000,
+            &[
+                (1000, INVALID, 200_000),
+                (1001, 0, 2000),
+                (200_001, INVALID, 2000),
+            ],
+        ),
+        (
+            (6, 46),
+            200_000,
+            &[
+                (1000, INVALID, 200_000),
+                (65536, 0, 66_000),
+                (200_001, INVALID, 66_000),
+            ],
+        ),
+    ];
+    for (option, first, rows) in options {
+        let (level, name) = option;
+        // `SO_TXREHASH` and TCP's are not a UDP socket's.
+        let ours: &[u64] = if level == 6 || name == 74 {
+            &[tcp]
+        } else {
+            &[tcp, udp]
+        };
+        for &fd in ours {
+            let read = |f: &mut Fixture, expected: i32, at: i32| {
+                let (r, value) = int_option(f, fd, level, name);
+                if expected == NONE {
+                    assert_eq!(r, unknown, "{option:?} {at}");
+                } else {
+                    assert_eq!((r, value), (0, expected), "{option:?} {at}");
+                }
+            };
+            read(&mut f, first, NONE);
+            for &(value, error, after) in rows {
+                let result = if error == 0 {
+                    0
+                } else {
+                    Errno(error).to_syscall_return()
+                };
+                assert_eq!(set(&mut f, fd, option, value), result, "{option:?} {value}");
+                read(&mut f, after, value);
+            }
+        }
+    }
+    let unsupported = Errno(95).to_syscall_return();
+    assert_eq!(set(&mut f, udp, (1, 74), 1), unsupported);
+    assert_eq!(int_option(&mut f, udp, 1, 74).0, unsupported);
+    assert_eq!(set(&mut f, udp, (6, 44), 1000), unknown);
+    // A connection takes them from its listener.
+    let (listener, port) = loopback_listener(&mut f, 1);
+    assert_eq!(set(&mut f, listener, (6, 44), 5000), 0);
+    assert_eq!(set(&mut f, listener, (1, 46), 7), 0);
+    let _client = loopback_client(&mut f, port);
+    let server = f.ret(43, [listener, 0, 0, 0, 0, 0]);
+    assert_eq!(int_option(&mut f, server, 6, 44), (0, 5000));
+    assert_eq!(int_option(&mut f, server, 1, 46), (0, 7));
+    // Without `CAP_NET_ADMIN`.
+    let fd = f.ret(41, [2, 1, 0, 0, 0, 0]);
+    assert_eq!(set(&mut f, fd, (1, 70), 5), 0);
+    assert_eq!(f.ret(105, [1000, 0, 0, 0, 0, 0]), 0);
+    for (option, value, error) in [
+        ((1, 1), 1, Errno::EACCES.0),
+        ((1, 1), 0, 0),
+        ((1, 69), 1, PERM),
+        ((1, 69), 0, 0),
+        ((1, 70), 6, PERM),
+        ((1, 70), 65536, PERM),
+        ((1, 70), -1, INVALID),
+        ((1, 70), 5, 0),
+        ((1, 46), 1000, 0),
+    ] {
+        let result = if error == 0 {
+            0
+        } else {
+            Errno(error).to_syscall_return()
+        };
+        assert_eq!(set(&mut f, fd, option, value), result, "{option:?} {value}");
+    }
+}
 #[test]
 fn a_listener_s_least_ttl_holds_for_its_requests() {
     // All but SYNs dropped (`tcp[13] & 2`), so the request waits.

@@ -1,0 +1,183 @@
+//! The socket options an internet socket keeps and gives back, which change
+//! nothing here: those with no effect on Linux either, with the devices and
+//! security modules there are, and hints of when and how fast a kernel works.
+//! Their values and refusals are Linux 7.4's, as run.
+
+use super::{ENOPROTOOPT, EOPNOTSUPP};
+use paludarium_types::Errno;
+
+/// `SOL_SOCKET`.
+const SO_DEBUG: u64 = 1;
+const SO_BSDCOMPAT: u64 = 14;
+const SO_WIFI_STATUS: u64 = 41;
+const SO_NOFCS: u64 = 43;
+const SO_BUSY_POLL: u64 = 46;
+const SO_CNX_ADVICE: u64 = 53;
+const SO_PREFER_BUSY_POLL: u64 = 69;
+const SO_BUSY_POLL_BUDGET: u64 = 70;
+const SO_TXREHASH: u64 = 74;
+/// `IPPROTO_IP`.
+const IP_PASSSEC: u64 = 18;
+/// `IPPROTO_TCP`.
+const TCP_THIN_LINEAR_TIMEOUTS: u64 = 16;
+const TCP_THIN_DUPACK: u64 = 17;
+const TCP_RTO_MAX_MS: u64 = 44;
+const TCP_RTO_MIN_US: u64 = 45;
+const TCP_DELACK_MAX_US: u64 = 46;
+
+/// The values kept, which a connection takes from its listener.
+#[derive(Clone, Copy)]
+pub(super) struct Kept {
+    debug: bool,
+    wifi_status: bool,
+    no_fcs: bool,
+    prefer_busy_poll: bool,
+    tx_rehash: bool,
+    pass_security: bool,
+    thin_timeouts: bool,
+    busy_poll: i32,
+    /// `SO_BUSY_POLL_BUDGET`, which no `getsockopt` reads: a thread without
+    /// `CAP_NET_ADMIN` cannot raise it, not from its first 0 either.
+    budget: u16,
+    /// Milliseconds.
+    rto_max: i32,
+    /// Microseconds, whole milliseconds of them.
+    rto_min: i32,
+    ack_delay_max: i32,
+}
+impl Default for Kept {
+    fn default() -> Self {
+        Self {
+            debug: false,
+            wifi_status: false,
+            no_fcs: false,
+            prefer_busy_poll: false,
+            tx_rehash: true,
+            pass_security: false,
+            thin_timeouts: false,
+            busy_poll: 0,
+            budget: 0,
+            rto_max: 120_000,
+            rto_min: 200_000,
+            ack_delay_max: 200_000,
+        }
+    }
+}
+
+/// Whether `name` of `level` is an option kept here, of a TCP socket or
+/// (`tcp` false) a UDP one.
+pub(super) fn is_kept(level: u64, name: u64, tcp: bool) -> bool {
+    match level {
+        0 => name == IP_PASSSEC,
+        1 => matches!(
+            name,
+            SO_DEBUG
+                | SO_BSDCOMPAT
+                | SO_WIFI_STATUS
+                | SO_NOFCS
+                | SO_BUSY_POLL
+                | SO_CNX_ADVICE
+                | SO_PREFER_BUSY_POLL
+                | SO_BUSY_POLL_BUDGET
+                | SO_TXREHASH
+        ),
+        6 => {
+            tcp && matches!(
+                name,
+                TCP_THIN_LINEAR_TIMEOUTS
+                    | TCP_THIN_DUPACK
+                    | TCP_RTO_MAX_MS
+                    | TCP_RTO_MIN_US
+                    | TCP_DELACK_MAX_US
+            )
+        }
+        _ => false,
+    }
+}
+/// 0 or 1, and no other.
+fn flag(value: i32) -> Result<bool, Errno> {
+    match value {
+        0 => Ok(false),
+        1 => Ok(true),
+        _ => Err(Errno::EINVAL),
+    }
+}
+/// A time of more than 1 to 200 milliseconds, in microseconds, up to a whole
+/// millisecond.
+fn whole_ms(value: i32) -> Result<i32, Errno> {
+    if (1001..=200_000).contains(&value) {
+        Ok((value + 999) / 1000 * 1000)
+    } else {
+        Err(Errno::EINVAL)
+    }
+}
+impl Kept {
+    /// Sets one that [`is_kept`] to `value`, for a thread with
+    /// `CAP_NET_ADMIN` over the socket's network where `admin`.
+    pub(super) fn set(
+        &mut self,
+        (level, name): (u64, u64),
+        value: i32,
+        tcp: bool,
+        admin: bool,
+    ) -> Result<(), Errno> {
+        let on = value != 0;
+        match (level, name) {
+            (0, IP_PASSSEC) => self.pass_security = on,
+            (1, SO_DEBUG) if on && !admin => return Err(Errno::EACCES),
+            (1, SO_DEBUG) => self.debug = on,
+            // Neither is kept.
+            (1, SO_BSDCOMPAT | SO_CNX_ADVICE) => {}
+            (1, SO_WIFI_STATUS) => self.wifi_status = on,
+            (1, SO_NOFCS) => self.no_fcs = on,
+            (1, SO_BUSY_POLL) if value < 0 => return Err(Errno::EINVAL),
+            (1, SO_BUSY_POLL) => self.busy_poll = value,
+            (1, SO_PREFER_BUSY_POLL) if on && !admin => return Err(Errno::EPERM),
+            (1, SO_PREFER_BUSY_POLL) => self.prefer_busy_poll = on,
+            (1, SO_BUSY_POLL_BUDGET) => {
+                if value < 0 {
+                    return Err(Errno::EINVAL);
+                }
+                if value > i32::from(self.budget) && !admin {
+                    return Err(Errno::EPERM);
+                }
+                self.budget = u16::try_from(value).map_err(|_| Errno::EINVAL)?;
+            }
+            (1, SO_TXREHASH) if !tcp => return Err(EOPNOTSUPP),
+            // -1 is the namespace's default, `net.core.txrehash`'s 1.
+            (1, SO_TXREHASH) => self.tx_rehash = value == -1 || flag(value)?,
+            (6, TCP_THIN_LINEAR_TIMEOUTS) => self.thin_timeouts = flag(value)?,
+            // Taken and not kept.
+            (6, TCP_THIN_DUPACK) => {
+                flag(value)?;
+            }
+            (6, TCP_RTO_MAX_MS) if !(1000..=120_000).contains(&value) => {
+                return Err(Errno::EINVAL);
+            }
+            (6, TCP_RTO_MAX_MS) => self.rto_max = value,
+            (6, TCP_RTO_MIN_US) => self.rto_min = whole_ms(value)?,
+            (6, TCP_DELACK_MAX_US) => self.ack_delay_max = whole_ms(value)?,
+            _ => return Err(ENOPROTOOPT),
+        }
+        Ok(())
+    }
+    /// What `getsockopt` gives of one that [`is_kept`].
+    pub(super) fn get(&self, (level, name): (u64, u64), tcp: bool) -> Result<i32, Errno> {
+        Ok(match (level, name) {
+            (0, IP_PASSSEC) => self.pass_security.into(),
+            (1, SO_DEBUG) => self.debug.into(),
+            (1, SO_BSDCOMPAT) | (6, TCP_THIN_DUPACK) => 0,
+            (1, SO_WIFI_STATUS) => self.wifi_status.into(),
+            (1, SO_NOFCS) => self.no_fcs.into(),
+            (1, SO_BUSY_POLL) => self.busy_poll,
+            (1, SO_PREFER_BUSY_POLL) => self.prefer_busy_poll.into(),
+            (1, SO_TXREHASH) if !tcp => return Err(EOPNOTSUPP),
+            (1, SO_TXREHASH) => self.tx_rehash.into(),
+            (6, TCP_THIN_LINEAR_TIMEOUTS) => self.thin_timeouts.into(),
+            (6, TCP_RTO_MAX_MS) => self.rto_max,
+            (6, TCP_RTO_MIN_US) => self.rto_min,
+            (6, TCP_DELACK_MAX_US) => self.ack_delay_max,
+            _ => return Err(ENOPROTOOPT),
+        })
+    }
+}

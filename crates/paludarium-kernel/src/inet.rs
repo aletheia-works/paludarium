@@ -33,6 +33,7 @@ mod crossing;
 pub(crate) use crossing::recheck as recheck_crossings;
 pub(crate) mod frames;
 pub(crate) mod icmp_limit;
+mod kept;
 mod sources;
 use crate::multicast::{Member4, Member6, Membership, Membership6, Mode};
 use crate::snmp::{Tcp, TcpExt};
@@ -3679,6 +3680,8 @@ struct Options {
     /// while none, as the namespace's `auto_flowlabels` says
     /// ([`Network::labels`]).
     auto_label: Option<bool>,
+    /// Those that change nothing here ([`kept`]).
+    kept: kept::Kept,
 }
 impl Options {
     /// The narrowest scope of the IPv4 routes its lookups take
@@ -3777,6 +3780,7 @@ impl Default for Options {
             rfc4884: false,
             rfc4884_6: false,
             auto_label: None,
+            kept: kept::Kept::default(),
         }
     }
 }
@@ -11369,7 +11373,7 @@ fn set_multicast4(
 /// and those a datagram goes out through (`IPV6_MULTICAST_IF`,
 /// `IPV6_UNICAST_IF`, the sticky `IPV6_PKTINFO`), and IPv6's multicast
 /// options and IPv4's ([`set_multicast4`]), with both families' source
-/// filters ([`sources`]).
+/// filters ([`sources`]), and those kept that change nothing ([`kept`]).
 /// `SO_PASSCRED`, `SO_PASSSEC`, `SO_PASSPIDFD`, `SO_PASSPIDFD_THREAD`
 /// and `SO_PASSRIGHTS` are EOPNOTSUPP, as Linux takes them
 /// only on AF_UNIX (`sk_may_scm_recv` adds netlink and Bluetooth for the
@@ -11424,6 +11428,21 @@ fn set_option(c: &mut Context<'_>, socket: &InetSocket, a: [u64; 6]) -> Result<u
         (1, 16 | 34 | 76 | 83 | 86) => {
             option_int(c, at, len)?;
             return Err(EOPNOTSUPP);
+        }
+        _ if kept::is_kept(level, name, tcp) => {
+            let value = if level == 0 {
+                option4_int(c, at, len)?
+            } else {
+                option_int(c, at, len)?
+            };
+            let admin = c
+                .process
+                .credentials
+                .capable_in(CAP_NET_ADMIN, socket.network.owner());
+            socket
+                .options()
+                .kept
+                .set((level, name), value, tcp, admin)?;
         }
         // `SO_ATTACH_FILTER`, `SO_DETACH_FILTER`, `SO_LOCK_FILTER` and
         // `SO_ATTACH_BPF`, as a socket pair takes them; the socket's lock,
@@ -12167,6 +12186,7 @@ fn get_option(c: &mut Context<'_>, socket: &InetSocket, a: [u64; 6]) -> Result<u
         }
         _ => {
             let int = match (level, name) {
+                _ if kept::is_kept(level, name, tcp) => options.kept.get((level, name), tcp)?,
                 (1, 2) => i32::from(options.reuse_address),
                 (1, 3) => {
                     if tcp {

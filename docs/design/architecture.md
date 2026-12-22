@@ -43,6 +43,10 @@ tool, and `paludarium-wasm`, the WebAssembly entry point that becomes
 2. The execution loop makes the CPU run instructions. With the JIT enabled, it
    first asks the code cache for a translated block and falls back to the
    interpreter otherwise.
+   The WebAssembly JIT's code cache is one for a run, shared by all its threads
+   and processes. It grows with use and keeps the 1,024 blocks used last, and
+   up to 65,536 addresses where it compiles nothing, which take at most about
+   8 MiB of the shared memory (outside `limits.memory`).
 3. On a system call or a guest exception, the CPU stops and returns the
    reason. The CPU does not know the kernel.
 4. The execution loop calls the kernel to handle the system call, or delivers a

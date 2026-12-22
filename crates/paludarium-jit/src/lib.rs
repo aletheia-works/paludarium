@@ -29,7 +29,7 @@ pub mod fuzzing {
 
     /// Exercises cache insert/hit/stale/invalidation with bounded keys.
     pub fn cache(bytes: &[u8]) {
-        let cache = super::cache::EpochCache::new();
+        let cache = super::cache::EpochCache::new(1024);
         let mut expected = std::collections::BTreeMap::new();
         for row in bytes.as_chunks::<4>().0.iter().take(512) {
             let space = u64::from(row[1] & 3);

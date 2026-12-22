@@ -8,9 +8,56 @@ struct Entry<T> {
     end: u64,
     translation: T,
     /// The clock at the entry's last use: the least recently used entry has
-    /// the smallest. A hit raises it under the shared lock; an insertion
-    /// into a full cache looks for the smallest under the exclusive one.
+    /// the smallest. A hit raises it under the shared lock.
     access: AtomicU64,
+    /// The stamp [`Entries::order`] has the entry at: its last use as of the
+    /// last exclusive lock that looked at it, so never above `access`.
+    ordered: u64,
+}
+
+type Key = (u64, u64);
+
+/// The entries, and their keys by a stamp each was used at, to find the least
+/// recently used one without looking at them all.
+struct Entries<T> {
+    by_key: BTreeMap<Key, Entry<T>>,
+    order: BTreeMap<u64, Key>,
+    /// The keys [`Self::evict`] has looked at.
+    #[cfg(test)]
+    looked_at: u64,
+}
+impl<T> Entries<T> {
+    fn remove(&mut self, key: &Key) {
+        if let Some(entry) = self.by_key.remove(key) {
+            self.order.remove(&entry.ordered);
+        }
+    }
+    fn clear(&mut self) {
+        self.by_key.clear();
+        self.order.clear();
+    }
+    /// Removes the least recently used entry. The first key in the order is
+    /// its, unless a hit has raised the entry's stamp since: then it moves to
+    /// where that stamp belongs, and the next is looked at. So each hit costs
+    /// one move at most, however many entries there are.
+    fn evict(&mut self) {
+        while let Some((ordered, key)) = self.order.pop_first() {
+            #[cfg(test)]
+            {
+                self.looked_at += 1;
+            }
+            let Some(entry) = self.by_key.get_mut(&key) else {
+                continue;
+            };
+            let access = *entry.access.get_mut();
+            if access == ordered {
+                self.by_key.remove(&key);
+                return;
+            }
+            entry.ordered = access;
+            self.order.insert(access, key);
+        }
+    }
 }
 
 /// Hits, which every guest thread's Worker makes on every block the JIT
@@ -18,7 +65,9 @@ struct Entry<T> {
 /// change to the entries (an insertion, an epoch's removal, invalidation or
 /// the clock's exhaustion) takes it exclusively.
 pub(crate) struct EpochCache<T> {
-    entries: RwLock<BTreeMap<(u64, u64), Entry<T>>>,
+    entries: RwLock<Entries<T>>,
+    /// How many entries it holds at most. It grows with use up to that.
+    limit: usize,
     /// The last stamp handed out. Stamps are unique, so the eviction order
     /// is that of one lock taken for every use.
     clock: AtomicU64,
@@ -37,15 +86,21 @@ impl<T: Clone> EpochCache<T> {
     #[cfg(feature = "cost-profile")]
     pub(crate) fn peek(&self, space: u64, rip: u64, generation: u64) -> Peek<T> {
         let entries = self.entries.read().unwrap_or_else(PoisonError::into_inner);
-        match entries.get(&(space, rip)) {
+        match entries.by_key.get(&(space, rip)) {
             None => Peek::Missing,
             Some(entry) if entry.generation != generation => Peek::Stale,
             Some(entry) => Peek::Present(entry.translation.clone()),
         }
     }
-    pub(crate) fn new() -> Self {
+    pub(crate) fn new(limit: usize) -> Self {
         Self {
-            entries: RwLock::new(BTreeMap::new()),
+            entries: RwLock::new(Entries {
+                by_key: BTreeMap::new(),
+                order: BTreeMap::new(),
+                #[cfg(test)]
+                looked_at: 0,
+            }),
+            limit,
             clock: AtomicU64::new(0),
         }
     }
@@ -62,7 +117,7 @@ impl<T: Clone> EpochCache<T> {
 
     /// The next stamp under the exclusive lock. Evicting all entries on
     /// counter exhaustion is a safe fallback.
-    fn tick_exclusive(&self, entries: &mut BTreeMap<(u64, u64), Entry<T>>) -> u64 {
+    fn tick_exclusive(&self, entries: &mut Entries<T>) -> u64 {
         self.tick().unwrap_or_else(|| {
             entries.clear();
             self.clock.store(1, Ordering::Relaxed);
@@ -85,7 +140,7 @@ impl<T: Clone> EpochCache<T> {
         let key = (space, rip);
         {
             let entries = self.entries.read().unwrap_or_else(PoisonError::into_inner);
-            let entry = entries.get(&key)?;
+            let entry = entries.by_key.get(&key)?;
             if entry.generation == generation {
                 #[cfg(feature = "cost-profile")]
                 paludarium_cpu::jit_cost::add(paludarium_cpu::jit_cost::Counter::CacheHits, 1);
@@ -103,7 +158,7 @@ impl<T: Clone> EpochCache<T> {
             }
         }
         let mut entries = self.entries.write().unwrap_or_else(PoisonError::into_inner);
-        match entries.get(&key) {
+        match entries.by_key.get(&key) {
             Some(entry) if entry.generation != generation => {
                 #[cfg(feature = "cost-profile")]
                 paludarium_cpu::jit_cost::add(
@@ -144,35 +199,39 @@ impl<T: Clone> EpochCache<T> {
         paludarium_cpu::jit_cost::add(paludarium_cpu::jit_cost::Counter::LruUpdates, 1);
         let key = (space, rip);
         entries.remove(&key);
-        // A full cache looks for the oldest stamp among its 1024 entries,
-        // under the exclusive lock: a miss pays it, and a miss also extracts,
-        // emits and compiles a block, which costs far more than the scan.
-        if entries.len() >= 1024
-            && let Some(oldest) = entries
-                .iter()
-                .min_by_key(|(_, entry)| entry.access.load(Ordering::Relaxed))
-                .map(|(&key, _)| key)
-        {
-            entries.remove(&oldest);
+        if entries.by_key.len() >= self.limit {
+            entries.evict();
         }
-        entries.insert(
+        entries.order.insert(access, key);
+        entries.by_key.insert(
             key,
             Entry {
                 generation,
                 end,
                 translation,
                 access: AtomicU64::new(access),
+                ordered: access,
             },
         );
         true
     }
 
+    /// Drops the entries of the page of `address` in every address space,
+    /// looking at each entry. The emulator needs it for no change of code:
+    /// each gives the space a new generation, and an entry of another is
+    /// dropped as it is looked up.
     pub(crate) fn invalidate(&self, address: u64) {
         let page = address & !4095;
         let end = page.checked_add(4096);
         let mut entries = self.entries.write().unwrap_or_else(PoisonError::into_inner);
-        entries
-            .retain(|&(_, start), entry| entry.end <= page || end.is_some_and(|end| start >= end));
+        let Entries { by_key, order, .. } = &mut *entries;
+        by_key.retain(|&(_, start), entry| {
+            let keep = entry.end <= page || end.is_some_and(|end| start >= end);
+            if !keep {
+                order.remove(&entry.ordered);
+            }
+            keep
+        });
     }
 }
 
@@ -180,12 +239,19 @@ impl<T: Clone> EpochCache<T> {
 mod tests {
     use super::*;
 
+    /// Whether neither the entries nor their order hold anything.
+    fn is_empty<T>(cache: &EpochCache<T>) -> bool {
+        let entries = cache.entries.read().unwrap();
+        entries.by_key.is_empty() && entries.order.is_empty()
+    }
+
     #[cfg(feature = "cost-profile")]
     fn snapshot(cache: &EpochCache<Option<u64>>) -> String {
         let entries = cache.entries.read().unwrap();
         format!(
             "{:?}/{}",
             entries
+                .by_key
                 .iter()
                 .map(|(k, e)| {
                     let access = e.access.load(Ordering::Relaxed);
@@ -197,7 +263,7 @@ mod tests {
     }
     #[cfg(feature = "cost-profile")]
     fn unchanged(space: u64, rip: u64, generation: u64, expected: Peek<Option<u64>>) {
-        let cache = EpochCache::new();
+        let cache = EpochCache::new(1024);
         cache.insert(1, 4096, 2, 1, Some(42));
         cache.insert(1, 8192, 2, 1, None);
         let before = snapshot(&cache);
@@ -234,7 +300,7 @@ mod tests {
     #[cfg(feature = "cost-profile")]
     #[test]
     fn peek_does_not_trigger_clock_exhaustion() {
-        let cache = EpochCache::new();
+        let cache = EpochCache::new(1024);
         cache.insert(1, 4096, 1, 1, Some(42));
         cache.clock.store(u64::MAX, Ordering::Relaxed);
         let before = snapshot(&cache);
@@ -244,7 +310,7 @@ mod tests {
     #[cfg(feature = "cost-profile")]
     #[test]
     fn peek_does_not_change_eviction_order() {
-        let cache = EpochCache::new();
+        let cache = EpochCache::new(1024);
         for rip in 0..1024 {
             cache.insert(1, rip, 1, 1, Some(rip));
         }
@@ -255,7 +321,7 @@ mod tests {
     #[cfg(feature = "cost-profile")]
     #[test]
     fn peek_invalidated_mapping_stays_missing() {
-        let cache = EpochCache::new();
+        let cache = EpochCache::new(1024);
         cache.insert(1, 4096, 1, 1, Some(42));
         cache.invalidate(4096);
         let before = snapshot(&cache);
@@ -265,20 +331,20 @@ mod tests {
 
     #[test]
     fn negative_cache_hit_does_not_mutate_recency() {
-        let cache = EpochCache::new();
+        let cache = EpochCache::new(1024);
         cache.insert(1, 4096, 1, 1, None::<u64>);
         let clock = cache.clock.load(Ordering::Relaxed);
         for _ in 0..100 {
             assert_eq!(cache.get_selected(1, 4096, 1, Option::is_some), Some(None));
         }
         assert_eq!(cache.clock.load(Ordering::Relaxed), clock);
-        assert_eq!(cache.entries.read().unwrap().len(), 1);
+        assert_eq!(cache.entries.read().unwrap().by_key.len(), 1);
         assert_eq!(cache.get_selected(1, 4096, 2, Option::is_some), None);
     }
 
     #[test]
     fn cache_lru_preserves_hot_low_rip_and_evicts_oldest() {
-        let cache = EpochCache::new();
+        let cache = EpochCache::new(1024);
         for rip in 0..1024 {
             cache.insert(1, rip * 4096, 1, 1, rip);
         }
@@ -291,29 +357,29 @@ mod tests {
 
     #[test]
     fn cache_lru_epoch_removal_and_invalidation_remove_recency() {
-        let cache = EpochCache::new();
+        let cache = EpochCache::new(1024);
         cache.insert(1, 4096, 1, 1, 42);
         assert_eq!(cache.get(1, 4096, 2), None);
-        assert!(cache.entries.read().unwrap().is_empty());
+        assert!(is_empty(&cache));
         cache.insert(1, 4096, 2, 1, 43);
         cache.invalidate(4096);
-        assert!(cache.entries.read().unwrap().is_empty());
+        assert!(is_empty(&cache));
     }
 
     #[test]
     fn cache_lru_recency_exhaustion_discards_safely() {
-        let cache = EpochCache::new();
+        let cache = EpochCache::new(1024);
         cache.insert(1, 4096, 1, 1, 42);
         cache.clock.store(u64::MAX, Ordering::Relaxed);
         assert_eq!(cache.get(1, 4096, 1), None);
-        assert!(cache.entries.read().unwrap().is_empty());
+        assert!(is_empty(&cache));
         assert!(cache.insert(1, 8192, 1, 1, 43));
         assert_eq!(cache.get(1, 8192, 1), Some(43));
     }
 
     #[test]
     fn cache_returns_only_matching_epoch() {
-        let cache = EpochCache::new();
+        let cache = EpochCache::new(1024);
         assert!(cache.insert(1, 4096, 2, 10, 42));
         assert_eq!(cache.get(1, 4096, 2), Some(42));
         assert_eq!(cache.get(1, 4096, 3), None);
@@ -322,7 +388,7 @@ mod tests {
 
     #[test]
     fn cache_separates_address_spaces() {
-        let cache = EpochCache::new();
+        let cache = EpochCache::new(1024);
         cache.insert(1, 4096, 2, 10, 42);
         cache.insert(2, 4096, 2, 10, 17);
         assert_eq!(cache.get(1, 4096, 2), Some(42));
@@ -331,7 +397,7 @@ mod tests {
 
     #[test]
     fn cache_cross_page_invalidation_covers_entire_block() {
-        let cache = EpochCache::new();
+        let cache = EpochCache::new(1024);
         cache.insert(1, 8191, 2, 10, 42);
         cache.invalidate(8192);
         assert_eq!(cache.get(1, 8191, 2), None);
@@ -339,7 +405,7 @@ mod tests {
 
     #[test]
     fn cache_unrelated_page_is_preserved() {
-        let cache = EpochCache::new();
+        let cache = EpochCache::new(1024);
         cache.insert(1, 4096, 2, 10, 42);
         cache.invalidate(8192);
         assert_eq!(cache.get(1, 4096, 2), Some(42));
@@ -347,7 +413,7 @@ mod tests {
 
     #[test]
     fn cache_rejects_overflow_and_unbounded_blocks() {
-        let cache = EpochCache::new();
+        let cache = EpochCache::new(1024);
         assert!(!cache.insert(1, u64::MAX, 2, 1, 42));
         assert!(!cache.insert(1, 0, 2, 961, 42));
         assert!(!cache.insert(1, 0, 2, 0, 42));
@@ -355,7 +421,7 @@ mod tests {
 
     #[test]
     fn cache_evicts_safely_at_capacity() {
-        let cache = EpochCache::new();
+        let cache = EpochCache::new(1024);
         for index in 0..1025 {
             assert!(cache.insert(1, index, 2, 1, index));
         }
@@ -365,7 +431,7 @@ mod tests {
 
     #[test]
     fn cache_serializes_shared_worker_invalidation() {
-        let cache = std::sync::Arc::new(EpochCache::new());
+        let cache = std::sync::Arc::new(EpochCache::new(1024));
         cache.insert(1, 4096, 2, 10, 42);
         let other = cache.clone();
         std::thread::spawn(move || other.invalidate(4096))
@@ -379,7 +445,7 @@ mod tests {
     /// one as the most recent, and a full cache evicts the least recent.
     #[test]
     fn cache_eviction_order_is_least_recently_used() {
-        let cache = EpochCache::new();
+        let cache = EpochCache::new(1024);
         // Most recent last.
         let mut model: Vec<u64> = Vec::new();
         let mut seed = 0x9e37_79b9_7f4a_7c15_u64;
@@ -408,6 +474,7 @@ mod tests {
             .entries
             .read()
             .unwrap()
+            .by_key
             .keys()
             .map(|&(_, rip)| rip)
             .collect::<Vec<_>>();
@@ -422,7 +489,7 @@ mod tests {
     /// entry's stamp past the stamps of the insertions before them.
     #[test]
     fn cache_shared_hits_keep_entries_and_stamps() {
-        let cache = std::sync::Arc::new(EpochCache::new());
+        let cache = std::sync::Arc::new(EpochCache::new(1024));
         for rip in 0..64 {
             cache.insert(1, rip, 1, 1, rip);
         }
@@ -447,11 +514,75 @@ mod tests {
             inserted + 4 * 1000 * 64
         );
         let entries = cache.entries.read().unwrap();
-        assert_eq!(entries.len(), 64);
+        assert_eq!(entries.by_key.len(), 64);
         assert!(
             entries
+                .by_key
                 .values()
                 .all(|entry| entry.access.load(Ordering::Relaxed) > inserted)
         );
+    }
+
+    /// Filled past its limit it stays at it, gives what the last insertions
+    /// left, and looks at one key for each eviction, not at every entry.
+    #[test]
+    fn cache_past_its_limit_evicts_without_a_scan() {
+        const LIMIT: u64 = 4096;
+        let cache = EpochCache::new(LIMIT as usize);
+        for rip in 0..4 * LIMIT {
+            assert!(cache.insert(1, rip, 1, 1, rip));
+        }
+        {
+            let entries = cache.entries.read().unwrap();
+            assert_eq!(entries.by_key.len() as u64, LIMIT);
+            assert_eq!(entries.order.len() as u64, LIMIT);
+            assert_eq!(entries.looked_at, 3 * LIMIT);
+        }
+        for rip in 0..4 * LIMIT {
+            let expected = (rip >= 3 * LIMIT).then_some(rip);
+            assert_eq!(cache.get(1, rip, 1), expected);
+        }
+        // Each was hit once, so each moves once, and only then.
+        for rip in 4 * LIMIT..6 * LIMIT {
+            assert!(cache.insert(1, rip, 1, 1, rip));
+        }
+        let looked_at = cache.entries.read().unwrap().looked_at;
+        assert_eq!(looked_at, 3 * LIMIT + LIMIT + 2 * LIMIT);
+        assert_eq!(cache.get(1, 5 * LIMIT, 1), Some(5 * LIMIT));
+        assert_eq!(cache.get(1, 4 * LIMIT - 1, 1), None);
+    }
+
+    /// Code that changes takes a new generation: its entries go one by one
+    /// as they are looked up, replaced or evicted, and leave no key behind.
+    #[test]
+    fn cache_drops_entries_of_changed_code_without_a_scan() {
+        let cache = EpochCache::new(64);
+        for rip in 0..64 {
+            cache.insert(1, rip, 1, 1, rip);
+        }
+        for rip in 0..16 {
+            assert_eq!(cache.get(1, rip, 2), None);
+        }
+        for rip in 16..32 {
+            cache.insert(1, rip, 2, 1, 100 + rip);
+        }
+        {
+            let entries = cache.entries.read().unwrap();
+            assert_eq!((entries.by_key.len(), entries.order.len()), (48, 48));
+            assert_eq!(entries.looked_at, 0);
+        }
+        for rip in 64..96 {
+            cache.insert(1, rip, 2, 1, 100 + rip);
+        }
+        let entries = cache.entries.read().unwrap();
+        assert_eq!((entries.by_key.len(), entries.order.len()), (64, 64));
+        assert_eq!(entries.looked_at, 16);
+        for (&key, entry) in &entries.by_key {
+            assert_eq!(entries.order.get(&entry.ordered), Some(&key));
+        }
+        drop(entries);
+        for rip in 16..32 {
+            assert_eq!(cache.get(1, rip, 2), Some(100 + rip));
+        }
     }
 }

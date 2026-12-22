@@ -93,11 +93,21 @@ pub(crate) fn next_module_id() -> Option<u32> {
         .ok()
 }
 
+/// How many compiled blocks a run keeps, and how many refused addresses, for
+/// all its threads and processes together.
+const BLOCKS: usize = 1024;
+const REFUSED: usize = 65_536;
+
 /// A minimal register-only wasm cache. Unsupported instructions, memory,
 /// syscall and fault handling remain entirely in the existing interpreter.
 pub struct WasmCodeCache {
     bridge: Arc<dyn ExecutionBridge>,
-    cache: EpochCache<Option<Arc<Translation>>>,
+    /// The blocks compiled: few, as each holds its code.
+    cache: EpochCache<Arc<Translation>>,
+    /// The addresses no block is compiled at, each a few words: a program
+    /// has tens of thousands of them, and each one not known to be refused
+    /// has its code read and decoded again.
+    refused: EpochCache<()>,
     translated: AtomicU64,
     executed: AtomicU64,
     instructions: AtomicU64,
@@ -110,7 +120,8 @@ impl WasmCodeCache {
     pub fn new(bridge: Arc<dyn ExecutionBridge>) -> Self {
         Self {
             bridge,
-            cache: EpochCache::new(),
+            cache: EpochCache::new(BLOCKS),
+            refused: EpochCache::new(REFUSED),
             translated: AtomicU64::new(0),
             executed: AtomicU64::new(0),
             instructions: AtomicU64::new(0),
@@ -140,10 +151,13 @@ impl WasmCodeCache {
         jit_cost::add(Counter::ObservationLookups, 1);
         let observed = memory.with_code_epoch(space, generation, || {
             match self.cache.peek(space, rip, generation) {
-                Peek::Missing => jit_cost::add(Counter::NextMissing, 1),
+                Peek::Missing => match self.refused.peek(space, rip, generation) {
+                    Peek::Missing => jit_cost::add(Counter::NextMissing, 1),
+                    Peek::Stale => jit_cost::add(Counter::NextEpoch, 1),
+                    Peek::Present(()) => jit_cost::add(Counter::NextNegative, 1),
+                },
                 Peek::Stale => jit_cost::add(Counter::NextEpoch, 1),
-                Peek::Present(None) => jit_cost::add(Counter::NextNegative, 1),
-                Peek::Present(Some(next)) => {
+                Peek::Present(next) => {
                     jit_cost::add(Counter::NextPositive, 1);
                     let field = match self.bridge.diagnostic_prepared(next.id, &next.code) {
                         Some(true) => Counter::NextPrepared,
@@ -171,15 +185,20 @@ impl WasmCodeCache {
         let (translation, space, generation) =
             match self
                 .cache
-                .get_selected(space, state.rip.0, generation, Option::is_some)
+                .get_selected(space, state.rip.0, generation, |_| true)
             {
-                Some(translation) => {
-                    *deterministic_rejection = translation.is_none();
+                Some(translation) => (translation, space, generation),
+                // The refused ones keep the order they came in: a hit
+                // writes nothing.
+                None if self
+                    .refused
+                    .get_selected(space, state.rip.0, generation, |()| false)
+                    .is_some() =>
+                {
+                    *deterministic_rejection = true;
                     #[cfg(feature = "cost-profile")]
-                    if translation.is_none() {
-                        jit_cost::add(Counter::NegativeHits, 1);
-                    }
-                    (translation?, space, generation)
+                    jit_cost::add(Counter::NegativeHits, 1);
+                    return None;
                 }
                 None => {
                     #[cfg(feature = "cost-profile")]
@@ -195,23 +214,23 @@ impl WasmCodeCache {
                         *deterministic_rejection = true;
                         // Cache a deterministic unsupported first instruction too.
                         // Any executable mutation changes its epoch before reuse.
-                        self.cache.insert(
+                        self.refused.insert(
                             snapshot.address_space,
                             state.rip.0,
                             snapshot.generation,
                             snapshot.bytes.len(),
-                            None,
+                            (),
                         );
                         return None;
                     };
                     if block.operations.len() < self.minimum_block {
                         *deterministic_rejection = true;
-                        self.cache.insert(
+                        self.refused.insert(
                             snapshot.address_space,
                             state.rip.0,
                             snapshot.generation,
                             snapshot.bytes.len(),
-                            None,
+                            (),
                         );
                         return None;
                     }
@@ -231,7 +250,7 @@ impl WasmCodeCache {
                         state.rip.0,
                         snapshot.generation,
                         usize::try_from(block.end.checked_sub(block.entry)?).ok()?,
-                        Some(translation.clone()),
+                        translation.clone(),
                     ) {
                         return None;
                     }
@@ -334,6 +353,7 @@ impl CodeCache for WasmCodeCache {
     }
     fn invalidate(&self, page: GuestAddr) {
         self.cache.invalidate(page.0);
+        self.refused.invalidate(page.0);
     }
 }
 
@@ -376,15 +396,15 @@ mod tests {
         let epoch = memory.code_epoch();
         let bridge = Arc::new(ObservingBridge::default());
         let cache = WasmCodeCache::new(bridge.clone());
-        let entry = Some(Arc::new(Translation {
+        let entry = Arc::new(Translation {
             id: if kind == 2 { 18 } else { 17 },
             code: vec![0],
             instruction_count: 1,
-        }));
+        });
         match kind {
             0 => {}
             3 => {
-                cache.cache.insert(epoch.0, 4096, epoch.1, 1, None);
+                cache.refused.insert(epoch.0, 4096, epoch.1, 1, ());
             }
             4 => {
                 cache
@@ -1487,16 +1507,49 @@ mod tests {
         assert!(cache.try_run(&mut first, &memory).is_some());
         assert_eq!(first, expected);
         let (space, generation) = memory.code_epoch();
-        for index in 0..1024u64 {
+        let other = Arc::new(Translation {
+            id: u32::MAX,
+            code: vec![0],
+            instruction_count: 1,
+        });
+        for index in 0..BLOCKS as u64 {
             assert!(
                 cache
                     .cache
-                    .insert(space, (1 << 32) | index, generation, 1, None)
+                    .insert(space, (1 << 32) | index, generation, 1, other.clone())
             );
         }
         let mut second = state;
         assert!(cache.try_run(&mut second, &memory).is_some());
         assert_eq!(second, expected);
         assert_eq!(cache.statistics().translated_blocks, 2);
+    }
+    /// However many addresses are refused, a compiled block stays, and an
+    /// address refused before is known without its code being read again.
+    #[test]
+    fn refused_addresses_do_not_push_out_compiled_blocks() {
+        // `mov eax, 42; mov eax, 42; mov eax, 42; ret`, then `ret`s.
+        let mut code = [0xb8, 42, 0, 0, 0].repeat(3);
+        code.resize(4096, 0xc3);
+        let (state, memory) = machine(&code, 0);
+        let cache = WasmCodeCache::new(Arc::new(NodeBridge)).with_minimum_block(3);
+        let run = |rip: u64| {
+            let mut state = state.clone();
+            state.rip = GuestAddr(rip);
+            cache.try_run_with_hint(&mut state, &memory)
+        };
+        assert!(run(4096).0.is_some());
+        for rip in 4096 + 15..8192 {
+            assert_eq!(run(rip), (None, true));
+        }
+        let (space, generation) = memory.code_epoch();
+        for rip in 4096 + 15..8192 {
+            let known = cache
+                .refused
+                .get_selected(space, rip, generation, |()| false);
+            assert_eq!(known, Some(()));
+        }
+        assert!(run(4096).0.is_some());
+        assert_eq!(cache.statistics().translated_blocks, 1);
     }
 }

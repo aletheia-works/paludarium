@@ -45569,16 +45569,21 @@ static void two_errors(int fd, const char *label) {
     getsockopt(fd, SOL_SOCKET, SO_ERROR, &second, &size);
     printf("%s: SO_ERROR=%d then %d\n", label, first, second);
 }
-/* Waits for a connection for 2.5 seconds at most: how it ends, to a half
-   second. */
-static void waited(int fd, const char *label) {
+/* Waits for a connection for 2.5 seconds at most: how it ends, and how long
+   after `since`, to a half second below. */
+static void waited_since(int fd, const char *label, struct timespec since) {
     struct pollfd p = {.fd = fd, .events = POLLOUT};
-    struct timespec before, after;
-    clock_gettime(CLOCK_MONOTONIC, &before);
+    struct timespec after;
     int n = poll(&p, 1, 2500);
     clock_gettime(CLOCK_MONOTONIC, &after);
-    long ms = (after.tv_sec - before.tv_sec) * 1000 + (after.tv_nsec - before.tv_nsec) / 1000000;
+    long ms = (after.tv_sec - since.tv_sec) * 1000 + (after.tv_nsec - since.tv_nsec) / 1000000;
     printf("%s: poll=%d revents=%#x at %ld\n", label, n, p.revents, ms / 500 * 500);
+}
+/* The same, from the wait's own start. */
+static void waited(int fd, const char *label) {
+    struct timespec now;
+    clock_gettime(CLOCK_MONOTONIC, &now);
+    waited_since(fd, label, now);
 }
 /* route-through-lo's connections to `to`, into the rejecting route, whose
    soft error nothing reads before they fail, are disconnected or connect
@@ -45594,6 +45599,11 @@ static void soft_error_rows(const struct sockaddr_in6 *to) {
     getsockname(listener, (void *)&here, &size);
     enum { UNREAD = 6 };
     int fd[UNREAD];
+    /* The first connection fails as its SYN is sent again, a second after its
+       connect. From its wait, which starts later, it would be just less on a
+       slow machine. */
+    struct timespec start;
+    clock_gettime(CLOCK_MONOTONIC, &start);
     for (int i = 0; i < UNREAD; i++) {
         fd[i] = socket(AF_INET6, SOCK_STREAM | SOCK_NONBLOCK, 0);
         const int most = 255;
@@ -45610,7 +45620,7 @@ static void soft_error_rows(const struct sockaddr_in6 *to) {
     printf("minhopcount 4=%ld\n", netns_result(setsockopt(fd[4], IPPROTO_IPV6, 73, &least, sizeof least)));
     least = 0;
     printf("minhopcount 5=%ld\n", netns_result(setsockopt(fd[5], IPPROTO_IPV6, 73, &least, sizeof least)));
-    waited(fd[0], "unread");
+    waited_since(fd[0], "unread", start);
     two_errors(fd[0], "unread");
     waited(fd[3], "failed");
     printf("connect 3 to ::1=%ld\n", netns_result(connect(fd[3], (void *)&here, sizeof here)));

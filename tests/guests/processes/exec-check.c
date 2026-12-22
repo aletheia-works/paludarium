@@ -268,6 +268,10 @@ static void told(const char *name, int answer) {
     if (child == 0) _exit(-check(name));
     printf("fanotify of %s, answer %d:", name, answer);
     int status = 0, done = 0;
+    /* What was told since the last question, as one: the kernel merges an
+     * event into one still unread, so how many there are depends on when
+     * they are read. */
+    unsigned long long merged = 0;
     while (!done) {
         done = waitpid(child, &status, WNOHANG) == child;
         struct pollfd ready = {group, POLLIN, 0};
@@ -275,8 +279,12 @@ static void told(const char *name, int answer) {
         while ((n = read(group, buf, sizeof buf)) > 0) {
             struct fanotify_event_metadata *event = (void *)buf;
             for (; FAN_EVENT_OK(event, n); event = FAN_EVENT_NEXT(event, n)) {
-                printf(" 0x%llx", (unsigned long long)event->mask);
-                if (event->mask & (FAN_OPEN_PERM | FAN_OPEN_EXEC_PERM | FAN_ACCESS_PERM)) {
+                if (!(event->mask & (FAN_OPEN_PERM | FAN_OPEN_EXEC_PERM | FAN_ACCESS_PERM))) {
+                    merged |= event->mask;
+                } else {
+                    if (merged) printf(" 0x%llx", merged);
+                    merged = 0;
+                    printf(" 0x%llx", (unsigned long long)event->mask);
                     struct fanotify_response response = {event->fd, answer};
                     if (write(group, &response, sizeof response) != sizeof response) printf(" unanswered");
                 }
@@ -284,6 +292,7 @@ static void told(const char *name, int answer) {
             }
         }
     }
+    if (merged) printf(" 0x%llx", merged);
     printf(", result %d\n", -WEXITSTATUS(status));
     close(group);
 }

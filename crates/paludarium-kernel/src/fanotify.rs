@@ -923,6 +923,38 @@ pub(crate) fn answers(c: &mut Context<'_>, pending: Pending) -> Result<bool, Err
     await_answers(c, pending.0)
 }
 
+/// The permission events the operation this thread runs has asked so far,
+/// for [`answers`] before the operation goes on.
+pub(crate) fn asked_so_far() -> Pending {
+    Pending(ASKED.with(|asked| {
+        asked
+            .borrow_mut()
+            .as_mut()
+            .map(std::mem::take)
+            .unwrap_or_default()
+    }))
+}
+
+thread_local! {
+    /// Whether the open this thread makes has had its `FAN_OPEN_PERM`
+    /// answered ([`already_asked`]).
+    static OPEN_ANSWERED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Runs `f`, an open made again after its `FAN_OPEN_PERM` was answered,
+/// which asks it no more.
+pub(crate) fn already_asked<T>(f: impl FnOnce() -> T) -> T {
+    let was = OPEN_ANSWERED.with(|answered| answered.replace(true));
+    let value = f();
+    OPEN_ANSWERED.with(|answered| answered.set(was));
+    value
+}
+
+/// Whether an open now is to ask its `FAN_OPEN_PERM`.
+pub(crate) fn asks_open() -> bool {
+    !OPEN_ANSWERED.with(std::cell::Cell::get)
+}
+
 /// Whether `f`, which tells the groups of a permission event, finds any
 /// group that wants it, without asking it: how an open learns whether its
 /// reads ask `FAN_ACCESS_PERM` (`fsnotify_open_perm_and_set_mode`).
@@ -2501,7 +2533,9 @@ fn copy_event(
     let mut fd: i32 = -Errno::EBADF.0;
     let mut installed = Vec::new();
     if !unpriv && let Body::Path { path, opener, .. } = &event.body {
-        let opened = opener(group.event_flags).and_then(|file| {
+        // `dentry_open_nonotify`, which breaks the file's leases as any open.
+        let opened = crate::leases::breaking(c, group.event_flags, |_| opener(group.event_flags));
+        let opened = opened.and_then(|file| {
             c.files.install_at(
                 file,
                 path.clone(),
@@ -2514,6 +2548,9 @@ fn copy_event(
                 fd = n as i32;
                 installed.push(n);
             }
+            // A signal that ends the wait for a lease is told of as the
+            // kernel's own `ERESTARTSYS`.
+            Err(Errno(4)) if fd_error => fd = -512,
             Err(e) if fd_error => fd = -e.0,
             Err(e) => return Err(e),
         }

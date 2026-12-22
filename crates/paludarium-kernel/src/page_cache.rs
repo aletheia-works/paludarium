@@ -1727,7 +1727,9 @@ impl CoherentFile {
         if flags & O_PATH == 0 && self.quiet.is_none() && crate::inotify::reported_open() {
             self.opened = Some(flags & 3 != 0);
             let asked = crate::fanotify::asked();
-            self.event(crate::fanotify::OPEN_PERM);
+            if crate::fanotify::asks_open() {
+                self.event(crate::fanotify::OPEN_PERM);
+            }
             self.access_perm =
                 crate::fanotify::probing(|| self.event(crate::fanotify::ACCESS_PERM));
             if crate::fanotify::asked() > asked {
@@ -1783,6 +1785,16 @@ impl CoherentFile {
         let device = self.device.copy();
         let key = self.key.get().copied();
         Arc::new(move |flags| {
+            // `do_dentry_open`'s `break_lease`.
+            if crate::leases::any(&caches) {
+                let known = key.unwrap_or_else(|| {
+                    let stat = inner.stat().ok()?;
+                    (stat.mode & 0o170000 == REGULAR).then_some((device.number(), stat.inode))
+                });
+                if let Some(key) = known {
+                    crate::leases::check(&caches, key, flags)?;
+                }
+            }
             let file = CoherentFile {
                 inner: reopen_unchecked(&inner, flags)?,
                 caches: Arc::clone(&caches),
@@ -1826,7 +1838,14 @@ impl FileHandle for CoherentFile {
         if crate::leases::any(&self.caches)
             && let Some(key) = self.key()
         {
-            crate::leases::check(&self.caches, key, flags)?;
+            crate::leases::check(&self.caches, key, flags).inspect_err(|_| {
+                if quiet_now().is_none()
+                    && crate::inotify::reported_open()
+                    && crate::fanotify::asks_open()
+                {
+                    self.event(crate::fanotify::OPEN_PERM);
+                }
+            })?;
         }
         let file = CoherentFile {
             inner: self.inner.reopen(flags)?,
@@ -2283,7 +2302,18 @@ impl HostFs for CoherentFs {
             && stat.mode & 0o170000 == REGULAR
             && (flags & 3 == 0 || !self.inner.read_only(path, follow).mount)
         {
-            crate::leases::check(&self.caches, (device, stat.inode), flags)?;
+            crate::leases::check(&self.caches, (device, stat.inode), flags).inspect_err(|_| {
+                if quiet_now().is_none() {
+                    let place = Place::opened_at(&self.inner, path);
+                    crate::inotify::Closing::ask_open(
+                        &self.caches,
+                        &self.inner,
+                        place,
+                        device,
+                        &stat,
+                    );
+                }
+            })?;
         }
         let quiet = quiet_now();
         // `O_TRUNC` empties the file under its write lock, as

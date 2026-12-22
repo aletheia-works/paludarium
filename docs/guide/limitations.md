@@ -2474,11 +2474,9 @@ still follow 7.0 and are moving to master
   conflicts with the guest's, nor are those that wait for it alone. One that
   waits looks again every 10 ms, where Linux wakes it: until then it is not
   listed once the lock it waited for has gone.
-- **File leases, in part**: the opens `execve` makes of a program, its
-  interpreter and its script, and those of the descriptors fanotify's events
-  give, break no lease, where Linux's do. A lease is broken before
-  `FAN_OPEN_PERM` is asked, where Linux breaks it after, and after
-  Landlock's check of a `truncate`, where Linux breaks it before.
+- **File leases, in part**: `execve` breaks the leases of the files it runs
+  before their `FAN_OPEN_EXEC_PERM` and `FAN_OPEN_PERM` are asked, where
+  Linux breaks each file's after; this is being implemented.
   Delegations (`F_GETDELEG` and `F_SETDELEG`) are `EINVAL`.
 - **fanotify, in part**: `FAN_PRE_ACCESS` is `EOPNOTSUPP` (no file system here
   allows it), and `FAN_FS_ERROR` never comes, as no file system here

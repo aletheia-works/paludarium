@@ -673,6 +673,8 @@ pub(crate) fn restarts_without_handler(number: u64, args: &[u64; 6]) -> bool {
         // open a FIFO or for a lease's break, and truncate, which waits for
         // the break.
         2 | 76 | 85 | 257 | 304 | 437 => true,
+        // execve and execveat, whose opens wait for a lease's break.
+        59 | 322 => true,
         // poll with no timeout, and ppoll, select and pselect6 always: they
         // write the time left back to their timeout, so a restart goes on.
         7 => (args[2] as i32) < 0,

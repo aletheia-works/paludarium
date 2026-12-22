@@ -1321,6 +1321,30 @@ pub struct Process {
     pub pid: u32,
 }
 
+/// What finds the first program's interpreters, by their paths alone. No
+/// process holds a lease yet.
+struct FirstExec<'a> {
+    files: &'a files::Files,
+    credentials: credentials::Credentials,
+}
+
+impl processes::ExecFiles for FirstExec<'_> {
+    fn files(&self) -> &files::Files {
+        self.files
+    }
+    fn credentials(&self) -> &credentials::Credentials {
+        &self.credentials
+    }
+    fn find(&self, name: &[u8]) -> Result<files::Program, paludarium_types::Errno> {
+        self.files
+            .exec_path(name.to_vec())
+            .map(files::Program::Path)
+    }
+    fn break_leases(&mut self, _: page_cache::Key) -> Result<(), paludarium_types::Errno> {
+        Ok(())
+    }
+}
+
 /// The emulated Linux kernel for one process.
 pub struct Kernel {
     host: Arc<dyn Host>,
@@ -1538,12 +1562,10 @@ impl Kernel {
         );
         let mut opens = processes::ExecOpens::default();
         let followed = processes::follow_scripts(
-            &self.files,
-            (&credentials::Credentials::default(), &|name| {
-                self.files
-                    .exec_path(name.to_vec())
-                    .map(crate::files::Program::Path)
-            }),
+            &mut FirstExec {
+                files: &self.files,
+                credentials: credentials::Credentials::default(),
+            },
             (path.to_vec(), processes::Running::Path(loaded)),
             program,
             &mut Vec::new(),

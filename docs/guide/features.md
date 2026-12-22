@@ -930,7 +930,15 @@ kernel.
   `POLL_MSG`), and the opener waits for the holder, its access counted
   already; a wait of `/proc/sys/fs/lease-break-time` seconds (0 or less has
   no end) downgrades or removes the lease itself, `O_NONBLOCK` gives
-  `EWOULDBLOCK` instead, and a signal ends the wait (`ERESTARTSYS`).
+  `EWOULDBLOCK` instead, and a signal ends the wait (`ERESTARTSYS`). So do
+  the opens `execve` makes to read a program, a script and their
+  interpreters, before their `IN_OPEN` and before they find the file open
+  for writing (`ETXTBSY`), and the open of the descriptor a fanotify event
+  is read with, by the flags `fanotify_init` was given: its error is the
+  read's, and the event is gone, or with `FAN_REPORT_FD_ERROR` the
+  descriptor's (-512, `ERESTARTSYS`, for a signal). The guest's own open
+  breaks a lease once its `FAN_OPEN_PERM` is allowed, and a `truncate`
+  before Landlock's check.
   `/proc/sys/fs/leases-enable` (1 at first) and `/proc/sys/fs/lease-break-time`
   (45 at first) are root's files of mode 0644, which take any `int`
   (`proc_dointvec`).

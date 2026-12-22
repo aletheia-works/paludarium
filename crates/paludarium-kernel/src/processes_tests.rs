@@ -3110,6 +3110,54 @@ mod exec {
         finish(&mut l, &mut lt, &lm, ExitStatus::Exited(0));
     }
     #[test]
+    fn execs_opens_break_a_write_lease_and_wait_for_it() {
+        const SIGIO: u64 = 29;
+        let mut linker = paludarium_loader::testing::tiny_exec(&[0x90], b"");
+        linker[16] = 3;
+        let via_ld = asks_for(b"/ld\0");
+        let (mut k, mut t, m) = with_scripts(&[
+            ("/ok", &via_ld),
+            ("/ld", &linker),
+            ("/script", b"#!/child\n"),
+        ]);
+        // The breaks' SIGIO stays pending.
+        t.state.signal_mask |= 1 << (SIGIO - 1);
+        for (leased, runs) in [
+            (&b"/child"[..], &b"/child"[..]),
+            (b"/child", b"/script"),
+            (b"/script", b"/script"),
+            (b"/ok", b"/ok"),
+            (b"/ld", b"/ok"),
+        ] {
+            let fd = open(&mut k, &mut t, &m, leased, 0);
+            assert!(fd < 1024, "{fd:#x}");
+            let lease = |k: &mut Kernel, t: &mut Thread, call: u64, kind: u64| {
+                syscall(k, t, &m, 72, [fd, call, kind, 0, 0, 0])
+            };
+            assert_eq!(lease(&mut k, &mut t, 1024, 1), 0);
+            // A cancellation ends the wait, as a signal does, with the
+            // write lease to become a read lease.
+            k.cancellation
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+            assert_eq!(
+                run(&mut k, &mut t, &m, runs),
+                Errno(4).to_syscall_return(),
+                "{}",
+                leased.escape_ascii()
+            );
+            k.cancellation
+                .store(false, std::sync::atomic::Ordering::SeqCst);
+            assert_eq!(lease(&mut k, &mut t, 1025, 0), 0);
+            // A read lease stands beside exec's open.
+            assert_eq!(lease(&mut k, &mut t, 1024, 0), 0);
+            let (mut c, mut ct, cm) = fork(&mut k, &mut t, &m);
+            assert_eq!(run(&mut c, &mut ct, &cm, runs), 0);
+            finish(&mut c, &mut ct, &cm, ExitStatus::Exited(0));
+            assert_eq!(lease(&mut k, &mut t, 1025, 0), 0);
+            assert_eq!(syscall(&mut k, &mut t, &m, 3, [fd, 0, 0, 0, 0, 0]), 0);
+        }
+    }
+    #[test]
     fn a_memfds_own_descriptor_is_no_writer_but_one_opened_again_is() {
         let (mut k, mut t, m) = exec_setup();
         let image = paludarium_loader::testing::tiny_exec(&[0x90], b"");

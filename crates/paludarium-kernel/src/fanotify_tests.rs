@@ -1295,3 +1295,41 @@ fn a_read_whose_copy_faults_counts_one_page_fault() {
     assert_eq!(f.ret(0, &[fan, DATA + 0x10000, 4096]), errno(Errno::EAGAIN));
     assert_eq!(counted(&f), before);
 }
+
+#[test]
+fn the_open_a_read_makes_for_an_event_breaks_a_lease() {
+    use std::sync::atomic::Ordering::SeqCst;
+    const SIGIO: u64 = 29;
+    const NO_WAIT: u64 = 0o4000;
+    const EAGAIN: i32 = -11;
+    const ERESTARTSYS: i32 = -512;
+    let mut f = fixture();
+    // The breaks' SIGIO stays pending.
+    f.thread.state.signal_mask |= 1 << (SIGIO - 1);
+    // What the read gives for one event of a file with a write lease, and
+    // what the lease is then.
+    let mut read = |report: u64, event_flags: u64, cancelled: bool| {
+        f.touch("/tmp/f");
+        let fan = f.init(NONBLOCK | report, event_flags);
+        assert_eq!(f.mark(fan, ADD, CLOSE_WRITE, "/tmp/f"), 0);
+        f.touch("/tmp/f");
+        let held = f.open("/tmp/f", 0);
+        assert_eq!(f.ret(72, &[held, 1024, 1]), 0);
+        f.kernel.cancellation.store(cancelled, SeqCst);
+        let seen = f.read(fan, 4096);
+        f.kernel.cancellation.store(false, SeqCst);
+        let lease = f.ret(72, &[held, 1025]);
+        assert_eq!(f.ret(72, &[held, 1024, 2]), 0);
+        // The event is gone either way.
+        assert_eq!(f.read(fan, 4096).unwrap_err(), errno(Errno::EAGAIN));
+        f.close(held);
+        f.close(fan);
+        (seen.map(|seen| seen.iter().map(|e| e.fd).collect()), lease)
+    };
+    // The write lease is to become a read lease (0).
+    assert_eq!(read(0, NO_WAIT, false), (Err(errno(Errno::EAGAIN)), 0));
+    assert_eq!(read(REPORT_FD_ERROR, NO_WAIT, false), (Ok(vec![EAGAIN]), 0));
+    // A cancellation ends the wait, as a signal does.
+    assert_eq!(read(0, 0, true), (Err(errno(Errno(4))), 0));
+    assert_eq!(read(REPORT_FD_ERROR, 0, true), (Ok(vec![ERESTARTSYS]), 0));
+}

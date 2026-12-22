@@ -22,7 +22,8 @@
 //! the type the description's lease is to become while a break of it is
 //! pending (`target_leasetype`), its type otherwise, or `F_UNLCK`.
 //!
-//! An open ([`breaking`]) or a `truncate` that conflicts with a lease breaks
+//! An open ([`breaking`]), one of those exec makes of the files it runs
+//! ([`opening`]) or a `truncate` that conflicts with a lease breaks
 //! it as `__break_lease` does: an open for reading only a write lease, any
 //! other both kinds, the opener's own leases too. The first break of a
 //! lease signals its holder (`SIGIO`, or the `F_SETSIG` signal with
@@ -374,12 +375,25 @@ pub(crate) fn breaking<T>(
     mut open: impl FnMut(&mut Context<'_>) -> Result<T, Errno>,
 ) -> Result<T, Errno> {
     let mut _access = None;
+    let mut asked = false;
     loop {
         let outer = OPENS.with(|opens| opens.replace(Opens::Broken));
-        let result = open(c);
+        let result = if asked {
+            crate::fanotify::already_asked(|| open(c))
+        } else {
+            open(c)
+        };
         let Opens::Refused(key) = OPENS.with(|opens| opens.replace(outer)) else {
             return result;
         };
+        // The refused open's `FAN_OPEN_PERM` is answered before it breaks
+        // the lease (`security_file_open` comes before `break_lease`), and
+        // asked once.
+        if !asked {
+            let pending = crate::fanotify::asked_so_far();
+            crate::fanotify::answers(c, pending)?;
+            asked = true;
+        }
         let caches = Arc::clone(&c.files.caches);
         // Given back only once its successor is counted.
         _access = Some(if writes(flags) {
@@ -389,6 +403,18 @@ pub(crate) fn breaking<T>(
         });
         break_lease(c, key, flags)?;
     }
+}
+
+/// Breaks the leases of `key` that an open the kernel makes to read it
+/// conflicts with (`do_open_execat` and `open_exec`), and waits for them with
+/// its read access counted.
+pub(crate) fn opening(c: &mut Context<'_>, key: Key) -> Result<(), Errno> {
+    let caches = Arc::clone(&c.files.caches);
+    if !leases(&caches).iter().any(|l| l.conflicts(key, false)) {
+        return Ok(());
+    }
+    let _access = caches.read_access(key);
+    break_lease(c, key, 0)
 }
 
 /// `__break_lease` of the leases of `key` that an open with `flags`

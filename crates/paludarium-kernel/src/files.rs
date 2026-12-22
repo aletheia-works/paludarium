@@ -9267,15 +9267,23 @@ pub(crate) fn run(c: &mut Context<'_>, n: u64, a: [u64; 6]) -> Result<u64, Errno
         76 => {
             let f = {
                 let (p, found) = looked_up_linked(c, (-100i32) as u64, a[0], true)?;
-                // Landlock's TRUNCATE on the file (`hook_path_truncate`).
-                if let Some(target) = landlock_target(c, &p, true) {
-                    crate::landlock::check(c, &target, crate::landlock::TRUNCATE)?;
-                }
-                match reached(c, &p, true)? {
+                // Landlock's TRUNCATE on the file (`hook_path_truncate`),
+                // after the break of its leases (`vfs_truncate`), but for a
+                // file the kernel generates, which has none, before its
+                // change.
+                let confined = |c: &Context<'_>| match landlock_target(c, &p, true) {
+                    Some(target) => crate::landlock::check(c, &target, crate::landlock::TRUNCATE),
+                    None => Ok(()),
+                };
+                let generated = |path: &[u8]| Generated::of(path).kernels();
+                let file = match reached(c, &p, true)? {
                     // A link in `/proc/self/fd` leads to the descriptor's
                     // file, which the call opens for writing again, as
                     // does a queue's path in `/dev/mqueue`.
                     Some(Followed::Path { path, follow }) => {
+                        if generated(&path) {
+                            confined(c)?;
+                        }
                         if let Some(changed) = change_generated(c, &path, follow, Change::Size) {
                             return changed;
                         }
@@ -9298,6 +9306,9 @@ pub(crate) fn run(c: &mut Context<'_>, n: u64, a: [u64; 6]) -> Result<u64, Errno
                         })?
                     }
                     None => {
+                        if generated(&p) {
+                            confined(c)?;
+                        }
                         if let Some(changed) = change_generated(c, &p, true, Change::Size) {
                             return changed;
                         }
@@ -9322,7 +9333,9 @@ pub(crate) fn run(c: &mut Context<'_>, n: u64, a: [u64; 6]) -> Result<u64, Errno
                             crate::inotify::unnoticed(|| c.files.fs().open(&p, 1, 0))
                         })?
                     }
-                }
+                };
+                confined(c)?;
+                file
             };
             truncate_to(c, &f, a[1], false)
         }

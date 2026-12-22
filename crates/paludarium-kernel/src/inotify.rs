@@ -239,6 +239,24 @@ impl Closing {
         closing.ask_exec();
         Some(closing)
     }
+    /// Asks `FAN_OPEN_PERM` of the guest's open of the file at `place`,
+    /// which a lease refuses before it is made: the open asks it before it
+    /// breaks the lease ([`crate::leases::breaking`]).
+    pub(crate) fn ask_open(
+        caches: &Arc<PageCaches>,
+        fs: &Arc<dyn FileSystem>,
+        place: Place,
+        device: u64,
+        node: &FileStat,
+    ) {
+        if !reported_open() || !crate::fanotify::asks_open() {
+            return;
+        }
+        let mut asking = Self::unopened(caches, fs, Arc::new(Mutex::new(place)), device, node, 0);
+        asking.tell(crate::fanotify::OPEN_PERM);
+        // Never opened, so it tells no close.
+        asking.held = AtomicBool::new(true);
+    }
     /// The device of the file's node.
     pub(crate) fn device(&self) -> u64 {
         self.device

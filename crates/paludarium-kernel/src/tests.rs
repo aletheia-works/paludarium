@@ -5098,7 +5098,7 @@ fn an_open_or_truncate_that_conflicts_breaks_a_lease() {
     assert_eq!(f.ret(3, &[late]), 0);
     // A cancellation ends the wait, as a signal does. The calls that wait
     // run again after one (ERESTARTSYS); ftruncate does not wait.
-    for number in [2, 76, 85, 257, 304, 437] {
+    for number in [2, 59, 76, 85, 257, 304, 322, 437] {
         assert!(crate::signals::restarts_without_handler(number, &[0; 6]));
         assert!(crate::signals::restarts_with_handler(number));
     }

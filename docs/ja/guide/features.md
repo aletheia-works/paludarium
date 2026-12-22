@@ -787,7 +787,13 @@ master の動作を確かめており、本物のカーネルとは比べてい�
   （`SIGIO` か、`F_SETSIG` のシグナルと `POLL_MSG`）を送り、開く側は、読み書きの数に
   先に数えられてから持ち主を待ちます。`/proc/sys/fs/lease-break-time` 秒（0 以下なら
   終わりはありません）待つと、リースを読み込みのリースにするか外します。`O_NONBLOCK` なら
-  待たずに `EWOULDBLOCK` で、シグナルは待ちを終わらせます（`ERESTARTSYS`）。
+  待たずに `EWOULDBLOCK` で、シグナルは待ちを終わらせます（`ERESTARTSYS`）。`execve` が
+  プログラム、スクリプト、そのインタープリターを読むために開くときも同じです。`IN_OPEN` を
+  伝える前、書くために開かれていると分かる（`ETXTBSY`）前に破ります。fanotify のイベントを
+  読むときのディスクリプターも、`fanotify_init` に渡したフラグで開き、同じくリースを破ります。
+  そのエラーは read のエラーになってイベントは失われ、`FAN_REPORT_FD_ERROR` ではディスクリプターの
+  値になります（シグナルなら -512、`ERESTARTSYS`）。ゲスト自身の open は `FAN_OPEN_PERM` が
+  許されてからリースを破り、`truncate` は Landlock の検査の前に破ります。
   `/proc/sys/fs/leases-enable`（最初は 1）と
   `/proc/sys/fs/lease-break-time`（最初は 45）は root のモード 0644 のファイルで、どの `int`
   も受け取ります（`proc_dointvec`）。

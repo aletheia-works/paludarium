@@ -2556,6 +2556,22 @@ impl Processes {
             })
             .sum()
     }
+    /// [`Self::deadline_bandwidth`] with what the tasks that left still take
+    /// now. The caller holds [`crate::sysctl::Machine::rt_share`].
+    pub(crate) fn deadline_taken(
+        &self,
+        host: &dyn paludarium_host::Host,
+        except: Option<(&Arc<ThreadGroup>, u32)>,
+    ) -> i64 {
+        let now = host.clock(ClockId::Monotonic).unwrap_or(0);
+        self.deadline_bandwidth(except) as i64 + self.sysctls.dl_left().taken(now)
+    }
+    /// Counts only the deadline tasks there are, as a read or a write of
+    /// the two files does ([`scheduling::Left::recount`]).
+    pub(crate) fn recount_deadline(&self, host: &dyn paludarium_host::Host) {
+        let now = host.clock(ClockId::Monotonic).unwrap_or(0);
+        self.sysctls.dl_left().recount(now);
+    }
     /// The thread group of the live thread named by its ID, in any process,
     /// as `find_task_by_vpid` finds it.
     pub(crate) fn group_of(&self, named: u32) -> Option<Arc<ThreadGroup>> {
@@ -4714,8 +4730,8 @@ impl Kernel {
         self.apply_sched(thread, &target, &attr)
     }
     /// Decides and makes a change of scheduling attributes
-    /// ([`scheduling::set`]), with the deadline capacity of the machine's
-    /// CPUs ([`scheduling::RtShare::deadline_capacity`]).
+    /// ([`scheduling::set`]), with the machine's share for deadline tasks
+    /// ([`scheduling::Room`]).
     fn apply_sched(
         &self,
         thread: &Thread,
@@ -4738,20 +4754,32 @@ impl Kernel {
         };
         // Held until the change is made ([`crate::sysctl::Machine`]).
         let share = self.processes.sysctls.rt_share();
-        let capacity = share.deadline_capacity(cpus);
-        let others_bandwidth = self
-            .processes
-            .deadline_bandwidth(Some((&target.group, target.tid)));
+        let room = scheduling::Room {
+            share: *share,
+            cpus,
+            others: self
+                .processes
+                .deadline_taken(&*self.host, Some((&target.group, target.tid))),
+        };
         let may_nice = caller.capable(crate::credentials::CAP_SYS_NICE);
         let now = self.host.clock(ClockId::Monotonic).unwrap_or(0);
         let cpu = target.group.last_thread_cpu(target.tid).unwrap_or(0);
+        let asleep = target.tid != thread.tid && target.group.asleep(target.tid);
+        let who = (Arc::downgrade(&target.group), target.tid);
         // Decided and made under the lock, so that no other change of the
         // thread's attributes (a write of its timer slack) comes between.
         let change = target.group.change_sched(target.tid, |sched| {
             decided.sched = *sched;
-            let change = scheduling::set(&decided, attr, may_nice, others_bandwidth, capacity)?;
+            let change = scheduling::set(&decided, attr, may_nice, room)?;
             let mut change = change;
             let deadline = change.sched.dl_set_from(sched, now, cpu);
+            let mut left = self.processes.sysctls.dl_left();
+            if change.sched.deadline_policy() {
+                left.returns(&who);
+            } else if sched.deadline_policy() {
+                left.leaves(sched, now, asleep, Some(who));
+            }
+            drop(left);
             *sched = change.sched;
             Ok::<_, Errno>((change, deadline))
         });

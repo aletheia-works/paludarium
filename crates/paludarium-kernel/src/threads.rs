@@ -2323,6 +2323,11 @@ impl ThreadGroup {
     pub(crate) fn set_login(&self, tid: u32, value: Login) {
         self.tasks().entry(tid).login = Some(value);
     }
+    /// Whether thread `tid` is blocked in a wait.
+    pub(crate) fn asleep(&self, tid: u32) -> bool {
+        let members = self.members.lock().unwrap_or_else(PoisonError::into_inner);
+        members.get(&tid).is_some_and(|inbox| inbox.blocked())
+    }
     /// The bandwidth the group's deadline threads take, but `except`'s.
     pub(crate) fn deadline_bandwidth(&self, except: Option<u32>) -> u64 {
         self.tasks()
@@ -3456,6 +3461,22 @@ impl Kernel {
             .leave_sem_undo_list(tid, self.process.pid, self.wall_seconds());
         self.group.leave_shm(tid);
     }
+    /// Thread `tid`, which ends, counts in the machine's share of deadline
+    /// tasks until its 0-lag time if it is one ([`crate::scheduling::Left`]).
+    fn leave_deadline(&self, tid: u32) {
+        let sysctls = &self.processes.sysctls;
+        let _share = sysctls.rt_share();
+        sysctls.dl_left().ends(&(Arc::downgrade(&self.group), tid));
+        if !self.group.sched(tid).deadline_policy() {
+            return;
+        }
+        let now = self.host.clock(ClockId::Monotonic).unwrap_or(0);
+        let cpu = self.group.last_thread_cpu(tid).unwrap_or(0);
+        self.group.change_sched(tid, |sched| {
+            sched.dl_charge(cpu);
+            sysctls.dl_left().leaves(sched, now, false, None);
+        });
+    }
     /// The time of day in seconds, for System V semaphores' times.
     pub(crate) fn wall_seconds(&self) -> i64 {
         self.host
@@ -3593,6 +3614,7 @@ impl Kernel {
             }
         }
         self.leave_ipc(thread.tid);
+        self.leave_deadline(thread.tid);
         // Its CPU time is told for good, to the perf events that count it
         // and to the wait for its process (`__exit_signal`).
         thread.state.cpu.used.retire();

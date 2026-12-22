@@ -1147,6 +1147,8 @@ mod linux {
         processes_cpu_timer_others => ("cpu-timer-others", "process"),
         // Changes IDs as root.
         processes_credentials => ("credentials", "process", root),
+        // Fills the machine's share of deadline tasks, by Linux master's rules.
+        processes_deadline_left => ("deadline-left", "process", root, latest),
         processes_descriptor_links => ("descriptor-links", "descriptor-links", root),
         processes_dev_shm => ("dev-shm", "process"),
         processes_dev_tty_node => ("dev-tty-node", "process"),

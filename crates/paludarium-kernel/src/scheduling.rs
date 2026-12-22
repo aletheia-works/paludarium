@@ -276,6 +276,15 @@ impl Sched {
         }
         (self.absolute_deadline() != was.absolute_deadline()).then(|| self.absolute_deadline())
     }
+    /// The 0-lag time of a deadline task, which counts in the machine's
+    /// share until then once it has left: its deadline, less the time its
+    /// share takes to give the runtime it has left. Later than the deadline
+    /// for one that used more than it had.
+    fn zero_lag(&self) -> u64 {
+        let left =
+            i128::from(self.dl.runtime) * i128::from(self.period) / i128::from(self.runtime.max(1));
+        u64::try_from(i128::from(self.dl.deadline) - left).unwrap_or(0)
+    }
     /// Whether the runtime left, over the time left to the deadline, is
     /// more than the runtime over the relative deadline. Both sides are
     /// taken in units of 1024 ns, as Linux compares them.
@@ -387,6 +396,71 @@ pub(crate) struct RtShare {
     pub period: i32,
 }
 
+/// Which task a deadline task that left was: its thread group and ID.
+type Who = (std::sync::Weak<crate::ThreadGroup>, u32);
+
+/// A task that left `SCHED_DEADLINE` and still counts, until `until`.
+#[derive(Debug)]
+struct Leaving {
+    until: u64,
+    share: i64,
+    /// Which one, while it may become a deadline task again.
+    who: Option<Who>,
+}
+
+impl Leaving {
+    fn is(&self, who: &Who) -> bool {
+        self.who
+            .as_ref()
+            .is_some_and(|(group, tid)| *tid == who.1 && group.ptr_eq(&who.0))
+    }
+}
+
+/// What the tasks that left `SCHED_DEADLINE` still take of the machine's
+/// share, by their bandwidth ([`Sched::bandwidth`]).
+#[derive(Debug, Default)]
+pub(crate) struct Left {
+    leaving: Vec<Leaving>,
+    /// What tasks made normal as they slept past their 0-lag time left
+    /// behind, until the next recount; less what a recount before the
+    /// 0-lag time of a task left out, which comes off again at that time.
+    stale: i64,
+}
+
+impl Left {
+    /// What they take at `now`, which can be below 0.
+    pub(crate) fn taken(&mut self, now: u64) -> i64 {
+        self.leaving.retain(|task| task.until > now);
+        self.stale + self.leaving.iter().map(|task| task.share).sum::<i64>()
+    }
+    /// The task `was` leaves at `now`: it counts until its 0-lag time, and
+    /// one `asleep` past that until the next recount.
+    pub(crate) fn leaves(&mut self, was: &Sched, now: u64, asleep: bool, who: Option<Who>) {
+        let (until, share) = (was.zero_lag(), was.bandwidth() as i64);
+        if until > now {
+            self.leaving.push(Leaving { until, share, who });
+        } else if asleep {
+            self.stale += share;
+        }
+    }
+    /// The task `who` is a deadline task again, and counts as one.
+    pub(crate) fn returns(&mut self, who: &Who) {
+        self.leaving.retain(|task| !task.is(who));
+    }
+    /// The task `who` ends: another that is given its ID is not it.
+    pub(crate) fn ends(&mut self, who: &Who) {
+        for task in self.leaving.iter_mut().filter(|task| task.is(who)) {
+            task.who = None;
+        }
+    }
+    /// Only the deadline tasks there are count at `now`. A task whose
+    /// 0-lag time is still to come is taken off again then.
+    pub(crate) fn recount(&mut self, now: u64) {
+        self.stale = 0;
+        self.stale = -self.taken(now);
+    }
+}
+
 /// Linux master's.
 impl Default for RtShare {
     fn default() -> Self {
@@ -397,28 +471,36 @@ impl Default for RtShare {
     }
 }
 
+/// Whether `taken` by deadline tasks and what the fair servers of `cpus`
+/// CPUs keep fit in `whole`. A sum below 0, which a share taken off twice
+/// can leave ([`Left`]), fits in nothing: Linux's is unsigned.
+fn fits(taken: i64, cpus: usize, whole: u64) -> bool {
+    let servers = ratio(FAIR_SERVER_PERIOD, FAIR_SERVER_RUNTIME) * cpus as u64;
+    u64::try_from(taken.saturating_add_unsigned(servers)).is_ok_and(|sum| sum <= whole)
+}
+
 impl RtShare {
-    /// The bandwidth deadline tasks may take on a machine with `cpus` CPUs
-    /// online: this share of each, less its fair server's. `None` without a
-    /// limit.
-    pub(crate) fn deadline_capacity(self, cpus: usize) -> Option<u64> {
-        let runtime = u64::try_from(self.runtime).ok()?;
-        let share = ratio(self.period as u64, runtime);
-        Some(share.saturating_sub(ratio(FAIR_SERVER_PERIOD, FAIR_SERVER_RUNTIME)) * cpus as u64)
+    /// Whether deadline tasks may take `sum` in all on a machine with
+    /// `cpus` CPUs online: this share of each, less its fair server's.
+    /// Without a limit they may take anything.
+    pub(crate) fn admits(self, cpus: usize, sum: i64) -> bool {
+        let Ok(runtime) = u64::try_from(self.runtime) else {
+            return true;
+        };
+        fits(sum, cpus, ratio(self.period as u64, runtime) * cpus as u64)
     }
     /// Whether a write may make this the machine's share: `EINVAL` for a
     /// runtime below -1 or above the period, or a period that is not above
     /// 0; `EBUSY` when `taken`, the bandwidth of the machine's deadline
     /// tasks, and its CPUs' fair servers do not fit in it. No limit counts
     /// as the whole of each CPU here.
-    pub(crate) fn check(self, cpus: usize, taken: u64) -> Result<(), Errno> {
+    pub(crate) fn check(self, cpus: usize, taken: i64) -> Result<(), Errno> {
         if self.period < 1 || !(-1..=self.period).contains(&self.runtime) {
             return Err(Errno::EINVAL);
         }
         let share = u64::try_from(self.runtime)
             .map_or(1 << 20, |runtime| ratio(self.period as u64, runtime));
-        let servers = ratio(FAIR_SERVER_PERIOD, FAIR_SERVER_RUNTIME) * cpus as u64;
-        if share * (cpus as u64) < taken + servers {
+        if !fits(taken, cpus, share * cpus as u64) {
             return Err(Errno(16)); // EBUSY
         }
         Ok(())
@@ -478,6 +560,15 @@ pub(crate) struct Target {
     pub base_slice: u64,
 }
 
+/// What a deadline task must fit in: the machine's `share` of its `cpus`
+/// CPUs, of which the other tasks take `others` ([`Left`] too).
+#[derive(Clone, Copy)]
+pub(crate) struct Room {
+    pub share: RtShare,
+    pub cpus: usize,
+    pub others: i64,
+}
+
 /// The change [`set`] decided on: the new attributes, and the new nice
 /// value for a normal policy.
 pub(crate) struct Change {
@@ -491,15 +582,13 @@ pub(crate) struct Change {
 /// (`EINVAL`), then, for a change of anything, the deadline admission:
 /// `EPERM` for a thread that may not run on every CPU, with CAP_SYS_NICE
 /// too, and `EBUSY` when the
-/// bandwidth of every deadline task would pass `capacity` (the deadline
-/// servers' share and the others' already taken off). Without a capacity
-/// ([`RtShare::deadline_capacity`]) neither is asked.
+/// bandwidth of every deadline task would pass the machine's share (`room`).
+/// Without a limit neither is asked.
 pub(crate) fn set(
     target: &Target,
     attr: &Attr,
     may_nice: bool,
-    others_bandwidth: u64,
-    capacity: Option<u64>,
+    room: Room,
 ) -> Result<Change, Errno> {
     let current = target.sched;
     let (policy, reset_on_fork) = match attr.policy {
@@ -547,9 +636,7 @@ pub(crate) fn set(
             nice: None,
         });
     }
-    if policy == SCHED_DEADLINE
-        && let Some(capacity) = capacity
-    {
+    if policy == SCHED_DEADLINE && room.share.runtime >= 0 {
         if !target.every_cpu {
             return Err(Errno::EPERM);
         }
@@ -560,7 +647,7 @@ pub(crate) fn set(
         };
         let wanted = ratio(period, attr.runtime);
         let unchanged_bandwidth = current.deadline_policy() && wanted == current.bandwidth();
-        if !unchanged_bandwidth && others_bandwidth + wanted > capacity {
+        if !unchanged_bandwidth && !room.share.admits(room.cpus, room.others + wanted as i64) {
             return Err(Errno(16)); // EBUSY
         }
     }
@@ -714,6 +801,15 @@ pub(crate) fn best_ioprio(a: u16, b: u16) -> u16 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    /// The default share of 4 CPUs, of which no other task takes any.
+    const NOBODY: Room = Room {
+        share: RtShare {
+            runtime: 1_000_000,
+            period: 1_000_000,
+        },
+        cpus: 4,
+        others: 0,
+    };
 
     /// A deadline task with runtime 10, deadline 30 and period `period`,
     /// whose period started at 1000 with its CPU time 0.
@@ -754,7 +850,7 @@ mod tests {
             ..Attr::default()
         };
         let set_by_root = |target: &Target, attr: &Attr| {
-            set(target, attr, true, 0, Some(u64::MAX)).map(|change| change.sched.policy)
+            set(target, attr, true, NOBODY).map(|change| change.sched.policy)
         };
         assert_eq!(set_by_root(&target, &deadline), Err(Errno::EPERM));
         assert_eq!(set_by_root(&target, &fifo), Ok(SCHED_FIFO));
@@ -780,12 +876,16 @@ mod tests {
             deadline: 100_000_000,
             ..Attr::default()
         };
-        let each = ratio(attr.deadline, attr.runtime);
+        let each = ratio(attr.deadline, attr.runtime) as i64;
         let default = RtShare::default();
         let taken = |share: RtShare, cpus| {
-            let capacity = share.deadline_capacity(cpus);
+            let room = |others| Room {
+                share,
+                cpus,
+                others,
+            };
             (0..4096)
-                .find(|n| set(&target, &attr, true, n * each, capacity).is_err())
+                .find(|n| set(&target, &attr, true, room(n * each)).is_err())
                 .unwrap_or(4096)
         };
         assert_eq!([4, 3, 1].map(|cpus| taken(default, cpus)), [380, 285, 95]);
@@ -793,8 +893,10 @@ mod tests {
             &target,
             &attr,
             true,
-            380 * each,
-            default.deadline_capacity(4),
+            Room {
+                others: 380 * each,
+                ..NOBODY
+            },
         );
         assert_eq!(refused.err(), Some(Errno(16))); // EBUSY
         // With other values of the two files.
@@ -818,17 +920,25 @@ mod tests {
             every_cpu: false,
             ..target
         };
-        assert_eq!(
-            set(&bound, &attr, true, 0, Some(u64::MAX)).err(),
-            Some(Errno::EPERM)
-        );
-        assert!(set(&bound, &attr, true, 0, None).is_ok());
+        assert_eq!(set(&bound, &attr, true, NOBODY).err(), Some(Errno::EPERM));
+        let unlimited = Room {
+            share: RtShare {
+                runtime: -1,
+                ..default
+            },
+            ..NOBODY
+        };
+        assert!(set(&bound, &attr, true, unlimited).is_ok());
+        // A sum below 0, the servers' 5% of each CPU counted, fits in nothing.
+        let percent = |n: i64| n * (1 << 20) / 100;
+        assert!(default.admits(4, percent(-19)) && !default.admits(4, percent(-21)));
+        assert_eq!(default.check(4, percent(-21)), Err(Errno(16)));
     }
     /// What Linux 7.4 gave a write that leaves the two files with these
     /// values, on 4 CPUs.
     #[test]
     fn a_share_of_real_time_must_hold_the_tasks_and_servers_there_are() {
-        let half = ratio(100_000_000, 50_000_000);
+        let half = ratio(100_000_000, 50_000_000) as i64;
         let (ok, invalid, busy) = (Ok(()), Err(Errno::EINVAL), Err(Errno(16)));
         for (runtime, period, tasks, expected) in [
             (-1, 1_000_000, 0, ok),

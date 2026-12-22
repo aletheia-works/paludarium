@@ -2304,7 +2304,13 @@ kernel.
   a privileged caller's too (`EPERM`), and as long as all of them take no more
   than 95% of each CPU, as its fair server keeps 5% (`EBUSY`);
   `/proc/sys/kernel/sched_rt_runtime_us` and `sched_rt_period_us` change that
-  share, and with a runtime of -1 neither is asked.
+  share, and with a runtime of -1 neither is asked. A deadline task that ends
+  or takes another policy still counts, as on Linux master, until the runtime
+  it used would have been its share of the time (its 0-lag time), and one
+  that another made a normal one after that, while it slept, until something
+  reads or writes one of those two files. Such a read or write counts the
+  deadline tasks anew; one that comes before the 0-lag time of a task that
+  left takes its share off once more at that time, until the next.
   `sched_getscheduler`, `sched_getparam` and `sched_getattr` report them, for a
   thread of any process; `sched_getattr` gives a normal policy's nice value
   and its slice as `sched_runtime`, and fills a buffer larger than the

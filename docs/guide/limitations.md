@@ -2419,13 +2419,7 @@ still follow 7.0 and are moving to master
   a descriptor's place does not follow them.
 - **Share of deadline tasks, in part**: there is no
   `sched/fair_server` in debugfs, which sets what each CPU keeps from
-  deadline tasks: it is Linux's default, 5%. Being implemented: on Linux 7.4
-  a task that exits or takes another policy still counts in the share until
-  the runtime it used would have been its share of the time (its 0-lag
-  time), and one that another made a normal one after that, while it slept,
-  until something reads or writes `/proc/sys/kernel/sched_rt_runtime_us` or
-  `sched_rt_period_us`. Here neither counts any more at once, so that
-  another task may be let in where Linux gives `EBUSY`.
+  deadline tasks: it is Linux's default, 5%.
 - **Deadline tasks**: a `SCHED_DEADLINE` task's runtime and deadline
   move as in Linux. The CPU time it uses comes off its runtime. Each time
   the runtime runs out, the deadline moves on by a period. A wakeup too

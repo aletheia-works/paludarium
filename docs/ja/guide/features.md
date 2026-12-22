@@ -1989,6 +1989,11 @@ io_uring に登録した personality と、ワーカーに渡した要求も資�
   （でなければ `EPERM`）、fair server が 5% を取るので、全部のタスクで各 CPU の 95% までに
   収まること（でなければ `EBUSY`）です。この割合は `/proc/sys/kernel/sched_rt_runtime_us` と
   `sched_rt_period_us` で変わり、runtime が -1 ならどちらも調べません。
+  デッドラインのタスクは、終わるかほかのポリシーに変わっても、Linux master と同じく、使った
+  runtime が取り分の時間に見合う時刻（0-lag 時刻）まで数えられます。その時刻の後、寝ている間に
+  ほかのタスクが通常のタスクに戻したものは、この 2 つのファイルのどちらかを何かが読むか書くまで
+  数えられます。読み書きのたびに、いるタスクだけを数え直します。やめたタスクの 0-lag 時刻より
+  前に数え直すと、その時刻に取り分がもう一度引かれ、次に数え直すまで続きます。
   `sched_getscheduler`、`sched_getparam`、`sched_getattr` は、どのプロセスのスレッドでも
   それを返します。`sched_getattr` は、通常のポリシーなら nice 値と、スライスを
   `sched_runtime` として返します。構造体より大きいバッファーの残りは、Linux 6.13

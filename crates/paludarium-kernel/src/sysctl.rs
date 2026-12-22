@@ -905,6 +905,9 @@ pub(crate) struct Machine {
     /// admits a deadline task holds this until it is one, so that no write
     /// finds the tasks fitting in a share they are about to outgrow.
     rt_share: Mutex<crate::scheduling::RtShare>,
+    /// What tasks that left `SCHED_DEADLINE` still take of it, locked with
+    /// it held.
+    dl_left: Mutex<crate::scheduling::Left>,
     unprivileged_userfaultfd: AtomicI32,
     /// `vm.overcommit_memory`, 0 at first (`OVERCOMMIT_GUESS`).
     overcommit_memory: AtomicI32,
@@ -962,6 +965,7 @@ impl Default for Machine {
             perf_event_paranoid: AtomicI32::new(crate::perf::PARANOID),
             unprivileged_bpf_disabled: AtomicI32::new(crate::bpf::UNPRIVILEGED_DISABLED),
             rt_share: Mutex::default(),
+            dl_left: Mutex::default(),
             unprivileged_userfaultfd: AtomicI32::new(0),
             threads_max: AtomicI32::new(THREADS_MAX),
             overcommit_memory: AtomicI32::new(0),
@@ -1122,6 +1126,10 @@ impl Machine {
     /// `kernel.sched_rt_runtime_us` and `kernel.sched_rt_period_us`.
     pub(crate) fn rt_share(&self) -> MutexGuard<'_, crate::scheduling::RtShare> {
         self.rt_share.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+    /// What the tasks that left `SCHED_DEADLINE` still take.
+    pub(crate) fn dl_left(&self) -> MutexGuard<'_, crate::scheduling::Left> {
+        self.dl_left.lock().unwrap_or_else(PoisonError::into_inner)
     }
     /// Yama's `ptrace_scope`: 0 adds nothing to the attach checks, 1 lets
     /// in only an ancestor, a ptracer the target named or one with
@@ -2607,11 +2615,7 @@ fn setting(c: &Context<'_>, entry: Entry) -> Option<(Value, Writers)> {
         ),
         // The machine's: root's, which only root may open to write.
         Entry::Kernel(file @ (Kernel::SchedRtPeriodUs | Kernel::SchedRtRuntimeUs)) => (
-            Value::RtShare(
-                Arc::downgrade(c.processes),
-                crate::cpus::online_count(c.host),
-                file,
-            ),
+            Value::RtShare(Arc::downgrade(c.processes), Arc::clone(c.shared_host), file),
             Writers::Root,
         ),
         Entry::Kernel(file) if !file.ipc() => (
@@ -2831,7 +2835,11 @@ enum Value {
     /// The machine's `kernel.sched_rt_period_us` or
     /// `kernel.sched_rt_runtime_us`, with the processes, whose deadline
     /// tasks a write must leave room for, and how many CPUs they have.
-    RtShare(Weak<crate::processes::Processes>, usize, Kernel),
+    RtShare(
+        Weak<crate::processes::Processes>,
+        Arc<dyn paludarium_host::Host>,
+        Kernel,
+    ),
     /// How many of an item each user of a user namespace may have: that of
     /// who opened it, or the first.
     User(Arc<Ledger>, Arc<Namespace>, Item),
@@ -3216,9 +3224,12 @@ impl Value {
             Self::Keys(limits, file) => keys_line(limits, *file),
             Self::Kernel(ipc, file) => kernel_line(ipc, *file),
             Self::Machine(machine, file) => machine.line(*file),
-            Self::RtShare(processes, _, file) => {
+            Self::RtShare(processes, host, file) => {
                 let processes = processes.upgrade().ok_or(Errno(3))?;
-                processes.sysctls.line(*file)
+                let line = processes.sysctls.line(*file);
+                let _share = processes.sysctls.rt_share();
+                processes.recount_deadline(&**host);
+                line
             }
             Self::Net(net) => net_line(&net.network, net.file),
             Self::DropCaches(machine, _) => line(machine.drop_caches()),
@@ -3317,17 +3328,20 @@ impl Value {
             }
             // `sched_rt_handler`: the share the write leaves is checked as a
             // whole, and refused leaves both files as they were.
-            Self::RtShare(processes, cpus, file) => {
+            Self::RtShare(processes, host, file) => {
                 let processes = processes.upgrade().ok_or(Errno(3))?;
-                let (value, consumed) = parse(buf, None)?;
                 let mut share = processes.sysctls.rt_share();
+                let taken = processes.deadline_taken(&**host, None);
+                // A write that is refused recounts too.
+                processes.recount_deadline(&**host);
+                let (value, consumed) = parse(buf, None)?;
                 let mut new = *share;
                 if *file == Kernel::SchedRtRuntimeUs {
                     new.runtime = value;
                 } else {
                     new.period = value;
                 }
-                new.check(*cpus, processes.deadline_bandwidth(None))?;
+                new.check(crate::cpus::online_count(&**host), taken)?;
                 *share = new;
                 Ok(consumed)
             }
@@ -3476,12 +3490,14 @@ impl SettingFile {
         }
         // `sched_rt_handler` checks the share after a write that sets
         // nothing too.
-        if let Value::RtShare(processes, cpus, _) = &self.value
+        if let Value::RtShare(processes, host, _) = &self.value
             && (buf.is_empty() || *position != 0)
         {
             let processes = processes.upgrade().ok_or(Errno(3))?;
             let share = processes.sysctls.rt_share();
-            share.check(*cpus, processes.deadline_bandwidth(None))?;
+            let taken = processes.deadline_taken(&**host, None);
+            processes.recount_deadline(&**host);
+            share.check(crate::cpus::online_count(&**host), taken)?;
         }
         if buf.is_empty() {
             return Ok(0);

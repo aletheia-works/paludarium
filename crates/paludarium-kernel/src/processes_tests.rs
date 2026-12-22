@@ -14270,6 +14270,181 @@ mod id_reuse {
         t.state.credentials.effective = 0;
         assert_eq!(write(&mut k, &mut t, &m, RUNTIME, "-1"), e(Errno::EACCES));
     }
+    /// 50% of each CPU for deadline threads, taken whole by as many as there
+    /// are CPUs of the children; the last two have no room.
+    struct Full {
+        host: Arc<paludarium_host::testing::RecordingHost>,
+        k: Kernel,
+        t: Thread,
+        m: AddressSpace,
+        children: Vec<(Box<Kernel>, Thread, Arc<AddressSpace>)>,
+        now: u64,
+    }
+    impl Full {
+        const RUNTIME: &str = "/proc/sys/kernel/sched_rt_runtime_us";
+        const MS: u64 = 1_000_000;
+        fn new() -> Self {
+            let (_, t, m) = setup();
+            let host = Arc::new(paludarium_host::testing::RecordingHost::new());
+            let k = Kernel::new(Arc::clone(&host) as _);
+            k.enter_thread(1);
+            let mut full = Self {
+                host,
+                k,
+                t,
+                m,
+                children: Vec::new(),
+                now: 1000 * Self::MS,
+            };
+            full.after(0);
+            full.write("550000", 6);
+            let cpus = full.k.host.cpu_count();
+            for n in 0..cpus + 2 {
+                let child = fork(&mut full.k, &mut full.t, &full.m);
+                full.children.push(child);
+                assert_eq!(full.deadline(n), if n < cpus { 0 } else { e(Errno(16)) });
+            }
+            // The first has used 20 of its 50 ms: its 0-lag time is 40 ms on.
+            full.change(0, |sched| sched.dl.runtime -= 20 * Self::MS as i64);
+            full
+        }
+        fn after(&mut self, ms: u64) {
+            self.now += ms * Self::MS;
+            self.host
+                .set_clock(paludarium_host::ClockId::Monotonic, self.now);
+        }
+        fn write(&mut self, text: &str, expected: u64) {
+            let wrote = write(&mut self.k, &mut self.t, &self.m, Self::RUNTIME, text);
+            assert_eq!(wrote, expected, "{text}");
+        }
+        fn change(&self, n: usize, change: impl FnOnce(&mut crate::scheduling::Sched)) {
+            let (kernel, thread, _) = &self.children[n];
+            kernel.group.change_sched(thread.tid, change);
+        }
+        fn asleep(&self, n: usize) {
+            let flag = self.children[n].0.inbox.blocked_flag();
+            flag.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+        /// `sched_setattr` of child `n` with these words of its attributes.
+        fn set(&mut self, n: usize, attr: [u64; 6]) -> u64 {
+            for (at, word) in (DATA + 0x400..).step_by(8).zip(attr) {
+                self.m.write_u64(GuestAddr(at), word).unwrap();
+            }
+            let pid = u64::from(self.children[n].1.tid);
+            let a = [pid, DATA + 0x400, 0, 0, 0, 0];
+            syscall(&mut self.k, &mut self.t, &self.m, 314, a)
+        }
+        /// 50 ms of every 100.
+        fn deadline(&mut self, n: usize) -> u64 {
+            self.set(n, [48 | 6 << 32, 0, 0, 50 * Self::MS, 100 * Self::MS, 0])
+        }
+        fn normal(&mut self, n: usize) {
+            assert_eq!(self.set(n, [48, 0, 0, 0, 0, 0]), 0);
+        }
+        /// How many of the last two children find room, or have it already.
+        fn room(&mut self) -> usize {
+            let children = self.children.len();
+            (children - 2..children)
+                .filter(|&n| match self.deadline(n) {
+                    0 => true,
+                    error => {
+                        assert_eq!(error, e(Errno(16)));
+                        false
+                    }
+                })
+                .count()
+        }
+    }
+    #[test]
+    fn a_task_that_left_the_deadline_policy_counts_until_its_zero_lag_time() {
+        for asleep in [false, true] {
+            let mut full = Full::new();
+            if asleep {
+                full.asleep(0);
+            }
+            full.normal(0);
+            assert_eq!(full.room(), 0);
+            full.after(39);
+            assert_eq!(full.room(), 0);
+            full.after(1);
+            assert_eq!(full.room(), 1);
+        }
+        let mut full = Full::new();
+        let (mut c, mut ct, cm) = full.children.remove(0);
+        finish(&mut c, &mut ct, &cm, ExitStatus::Exited(0));
+        assert_eq!(full.room(), 0);
+        full.after(40);
+        assert_eq!(full.room(), 1);
+        // One that runs and leaves after that time counts no more at once.
+        let mut full = Full::new();
+        full.after(40);
+        full.normal(0);
+        assert_eq!(full.room(), 1);
+    }
+    #[test]
+    fn a_task_made_normal_long_asleep_counts_until_the_next_recount() {
+        for recount in ["read", "", "x", "550000"] {
+            let mut full = Full::new();
+            full.after(200);
+            full.asleep(0);
+            full.normal(0);
+            full.after(10_000);
+            assert_eq!(full.room(), 0);
+            // An open alone counts nothing anew, nor does the task's end.
+            put_path(&full.m, Full::RUNTIME);
+            let fd = syscall(&mut full.k, &mut full.t, &full.m, 2, [DATA, 0, 0, 0, 0, 0]);
+            assert!(fd < 1024);
+            let (mut c, mut ct, cm) = full.children.remove(0);
+            finish(&mut c, &mut ct, &cm, ExitStatus::Exited(0));
+            assert_eq!(full.room(), 0);
+            match recount {
+                "read" => {
+                    let line = read(&mut full.k, &mut full.t, &full.m, Full::RUNTIME);
+                    assert_eq!(line, b"550000\n");
+                }
+                "x" => full.write("x", e(Errno::EINVAL)),
+                text => full.write(text, text.len() as u64),
+            }
+            assert_eq!(full.room(), 1, "{recount}");
+        }
+    }
+    /// The old share counts as it asks to be a deadline task again, and only
+    /// the new one once it is.
+    #[test]
+    fn a_task_back_before_its_zero_lag_time_counts_once() {
+        let mut full = Full::new();
+        full.normal(0);
+        assert_eq!(full.deadline(0), e(Errno(16)));
+        full.normal(1);
+        full.after(0);
+        assert_eq!(full.deadline(0), 0);
+        assert_eq!(full.room(), 1);
+        // The one let in then is all there is room for.
+        full.after(40);
+        assert_eq!(full.room(), 1);
+    }
+    /// A recount leaves out a task that left, whose 0-lag time takes its
+    /// share off again, as its return does; the next recount puts that right.
+    #[test]
+    fn a_recount_before_the_zero_lag_time_takes_the_share_off_twice() {
+        let mut full = Full::new();
+        full.normal(0);
+        full.write("550000", 6);
+        full.after(40);
+        assert_eq!(full.room(), 2);
+        let mut full = Full::new();
+        full.normal(0);
+        full.write("550000", 6);
+        assert_eq!(full.deadline(0), 0);
+        full.after(40);
+        assert_eq!(full.room(), 1);
+        let mut full = Full::new();
+        full.normal(0);
+        full.write("550000", 6);
+        full.after(40);
+        full.write("550000", 6);
+        assert_eq!(full.room(), 1);
+    }
     #[test]
     fn ns_last_pid_moves_the_next_id_and_asks_the_writer_to_restore() {
         let (mut k, mut t, m) = setup();

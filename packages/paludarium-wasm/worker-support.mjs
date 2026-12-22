@@ -26,7 +26,7 @@ export async function stopWorker(worker) { await worker.terminate(); }
  * The Wasm imports of a worker. `origin` is the emulator's boot, as a `performance.timeOrigin`: the monotonic clock
  * counts from it in every worker, as Linux's counts from its boot.
  */
-export function imports(memory, { spawnTask, cost, net, origin = performance.timeOrigin } = {}) {
+export function imports(memory, { spawnTask, cost, net, stop, origin = performance.timeOrigin } = {}) {
   const sleepWord = new Int32Array(new SharedArrayBuffer(4));
   const jit = jitImports(memory, cost);
   // The guest's network requests go to the coordinator, which owns the sockets; text is copied out of shared memory.
@@ -59,6 +59,12 @@ export function imports(memory, { spawnTask, cost, net, origin = performance.tim
       net_open(id, pointer, length) { try { return request({ op: "open", id, address: text(pointer, length) }); } catch { return -1; } },
       net_resolve(id, pointer, length) { try { return request({ op: "resolve", id, name: text(pointer, length) }); } catch { return -1; } },
       net_kick(id) { request({ op: "kick", id }); },
+      // A timer for a run of guest code, kept by the coordinator, whose event loop is free while the guest runs.
+      stop_arm(id, ms) {
+        try { if (!stop || !Number.isInteger(id) || id <= 0 || !(ms >= 0)) return -1; stop({ op: "arm", id, ms }); return 0; }
+        catch { return -1; }
+      },
+      stop_cancel(id) { try { stop?.({ op: "cancel", id }); } catch { /* the timer then calls a stop no longer kept */ } },
       net_nodelay(id, on) { request({ op: "nodelay", id, on: on !== 0 }); },
       clock_ms(kind) { return kind === 0 ? Date.now() : Math.max(0, performance.timeOrigin + performance.now() - origin); },
       sleep_ms(ms) { Atomics.wait(sleepWord, 0, 0, Math.max(0, Math.min(ms, 10))); },

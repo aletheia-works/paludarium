@@ -919,6 +919,12 @@ pub extern "C" fn session_run(id: u32) -> i32 {
         }
     }
 }
+/// The coordinator's timer for stop `id` ran out
+/// ([`paludarium_host::Host::arm_stop`]).
+#[unsafe(no_mangle)]
+pub extern "C" fn stop_fire(id: u32) {
+    paludarium_host::fire_stop(id);
+}
 #[unsafe(no_mangle)]
 pub extern "C" fn session_kill(id: u32) -> i32 {
     let Some(r) = run(id) else { return -1 };

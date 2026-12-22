@@ -11,6 +11,23 @@ unsafe extern "C" {
     fn clock_ms(kind: i32) -> f64;
     fn sleep_ms(ms: f64);
     fn spawn_task(handle: u32) -> i32;
+    fn stop_arm(id: u32, ms: f64) -> i32;
+    fn stop_cancel(id: u32);
+}
+
+/// A stop the coordinator times ([`crate::stop_table`]): taken back as
+/// this goes.
+struct ArmedInCoordinator(u32);
+
+impl crate::ArmedStop for ArmedInCoordinator {}
+
+impl Drop for ArmedInCoordinator {
+    fn drop(&mut self) {
+        if crate::stop_table::take_back(self.0) {
+            // SAFETY: a scalar number only.
+            unsafe { stop_cancel(self.0) };
+        }
+    }
 }
 #[derive(Default)]
 struct Streams {
@@ -170,6 +187,22 @@ impl Host for WasmHost {
             SETS.look(monotonic, crate::offset_of(realtime, monotonic), 2_000_000);
         }
         Some(&SETS)
+    }
+    /// The coordinator, whose event loop is free while the guest runs,
+    /// keeps the timer and calls the stop by its number
+    /// ([`crate::fire_stop`]).
+    fn arm_stop(
+        &self,
+        after: u64,
+        stop: std::sync::Arc<dyn Fn() + Send + Sync>,
+    ) -> Option<Box<dyn crate::ArmedStop>> {
+        let id = crate::stop_table::keep(stop);
+        // SAFETY: scalars only.
+        if unsafe { stop_arm(id, after as f64 / 1_000_000.0) } != 0 {
+            crate::stop_table::take_back(id);
+            return None;
+        }
+        Some(Box::new(ArmedInCoordinator(id)))
     }
     fn wait_until(
         &self,

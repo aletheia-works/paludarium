@@ -2406,14 +2406,14 @@ still follow 7.0 and are moving to master
   late for the runtime left starts a new period. A task that has used up
   its runtime waits until its next period, as Linux throttles it. Being
   implemented: Linux stops the task when the runtime runs out, by a
-  high-resolution timer. On a native host the emulator arms a timer for the
-  runtime left too, which ends the run at the next block the JIT runs or
-  within 4,096 instructions of the interpreter. In WebAssembly, which has no
-  such timer yet, a run is not interrupted and is seen only when it ends:
-  each run is given half the runtime left, at the rate the last run went at,
-  and at least 5,000 instructions, so the task goes on past the end of its
-  runtime by up to about 5,000 instructions, or by more if a run goes over
-  twice as slowly as the last. Its wait counts as a voluntary context switch,
+  high-resolution timer. The emulator arms a timer for the runtime left too,
+  which ends the run at the next block the JIT or the WebAssembly code cache
+  runs, or within 4,096 instructions of the interpreter. In WebAssembly the
+  timer is the coordinator's `setTimeout`, which counts whole milliseconds at
+  best and fires only while the coordinator's event loop is free, so the task
+  can go on past the end of its runtime by up to about a millisecond or
+  more. Each run is also still given only half the runtime left, at the
+  rate the last run went at, and at least 5,000 instructions. Its wait counts as a voluntary context switch,
   where Linux counts an involuntary one. A task made another
   policy while it waits goes on up to 1 ms later, where Linux runs it at
   once.

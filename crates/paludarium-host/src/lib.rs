@@ -36,6 +36,10 @@ mod native_fs;
 #[cfg(not(target_arch = "wasm32"))]
 mod native_net;
 pub mod net;
+#[cfg(any(target_arch = "wasm32", test))]
+mod stop_table;
+#[cfg(target_arch = "wasm32")]
+pub use stop_table::fire as fire_stop;
 #[cfg(not(target_arch = "wasm32"))]
 mod stop_timer;
 #[cfg(not(target_arch = "wasm32"))]

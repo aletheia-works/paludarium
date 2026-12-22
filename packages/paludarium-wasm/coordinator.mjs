@@ -52,6 +52,18 @@ function jitDiagnostics(job) {
 // net.Socket unless the run names a relay; through a relay (a browser's only
 // way) it is a WebSocket to it (docs/guide/relay.md).
 const sockets = new Map();
+// The timers of runs of guest code, by the number Rust keeps their stops under: one that runs out calls the stop.
+const stopTimers = new Map();
+function stopRequest(request) {
+  if (!request || !Number.isInteger(request.id) || request.id <= 0) return;
+  clearTimeout(stopTimers.get(request.id));
+  stopTimers.delete(request.id);
+  if (request.op !== "arm") return;
+  stopTimers.set(request.id, setTimeout(() => {
+    stopTimers.delete(request.id);
+    if (!abandoned) e.stop_fire(request.id);
+  }, request.ms));
+}
 const concat = (a, b) => { const joined = new Uint8Array(a.length + b.length); joined.set(a); joined.set(b, a.length); return joined; };
 /** A WebSocket to the relay that sends `request` once open, its first message. */
 function relayWebSocket(relay, request) {
@@ -346,6 +358,7 @@ async function launchTask(job, handle) {
     slot.report = report => {
       if (report.type === "spawn-task") void launchTask(job, report.handle);
       else if (report.type === "net") void netRequest(job, report.request);
+      else if (report.type === "stop") stopRequest(report.request);
       else if (report.type === "started") {
         latestDiagnostics.push({ ...report.diagnostics, workerSerial: slot.serial, taskHandle: handle, guestThread: true, regionPointer: pointer,
           coordinatorTls: e.__tls_base.value, coordinatorThreadToken: String(e.thread_token()), sharedMemory: memory.buffer instanceof SharedArrayBuffer, nestedWorker: true });
@@ -396,6 +409,7 @@ async function launch(message) {
       if (report.type === "started") { job.diagnostics = { ...report.diagnostics, workerSerial: slot.serial, regionPointer: pointer, coordinatorTls: e.__tls_base.value, coordinatorThreadToken: String(e.thread_token()), sharedMemory: memory.buffer instanceof SharedArrayBuffer, nestedWorker: true }; latestDiagnostics.push(job.diagnostics); }
       else if (report.type === "spawn-task") void launchTask(job, report.handle);
       else if (report.type === "net") void netRequest(job, report.request);
+      else if (report.type === "stop") stopRequest(report.request);
       else if (report.type === "finished") void finish(job, report.result, report.result < 0 ? errorFor(handle) : null);
       else if (report.type === "failed") fatal(report.error, report.memoryBytes);
     };

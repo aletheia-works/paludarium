@@ -1693,18 +1693,26 @@ static int recverr_cmsg_rows(void) {
 static void unix_checks(const char *who, const int *sockets) {
     /* SO_DEBUG, SO_PRIORITY, SO_SNDBUFFORCE, SO_RCVBUFFORCE, SO_MARK and
        SO_BUSY_POLL; no value past the buffers' limits, which are not the
-       same on every kernel. */
+       same on every kernel. A buffer a refused call leaves is told of as
+       unchanged: its size may be the machine's own net.core.rmem_default. */
     static const int names[] = {1, 12, 32, 33, 36, 46};
     static const int values[] = {0, 1, 6, 7, 50000, -1};
     for (int s = 0; s < 2; s++)
         for (size_t i = 0; i < sizeof names / sizeof *names; i++) {
             /* What SO_SNDBUFFORCE and its kin set, SO_SNDBUF and its read. */
             int read = names[i] == 32 ? SO_SNDBUF : names[i] == 33 ? SO_RCVBUF : names[i];
+            int buffer = names[i] == 32 || names[i] == 33;
             printf("%s, AF_UNIX %s, %d:", who, s ? "datagram" : "stream", names[i]);
             for (size_t v = 0; v < sizeof values / sizeof *values; v++) {
-                if ((names[i] == 32 || names[i] == 33) && values[v] < 0) continue;
-                printf(" %d=%ld", values[v], result(setsockopt(sockets[s], SOL_SOCKET, names[i], &values[v], sizeof values[v])));
-                printf(",%d", got(sockets[s], SOL_SOCKET, read));
+                if (buffer && values[v] < 0) continue;
+                int before = got(sockets[s], SOL_SOCKET, read);
+                long set = result(setsockopt(sockets[s], SOL_SOCKET, names[i], &values[v], sizeof values[v]));
+                int after = got(sockets[s], SOL_SOCKET, read);
+                printf(" %d=%ld", values[v], set);
+                if (buffer && set < 0 && after == before)
+                    printf(",unchanged");
+                else
+                    printf(",%d", after);
             }
             printf(" 3 bytes=%ld\n", result(setsockopt(sockets[s], SOL_SOCKET, names[i], "\1\0\0", 3)));
         }

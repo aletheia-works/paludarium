@@ -4984,13 +4984,14 @@ fn lookup(
     // Its type is broadcast for the limited broadcast address, multicast
     // for a multicast one, and else the table's; a multicast one is local
     // only to a group the device is a member of (`ip_check_mc_rcu`).
+    let member =
+        ip.is_multicast() && i32::try_from(out).is_ok_and(|out| network.in_group4(out, source, ip));
     let (code, mut flags) = if ip.is_broadcast() {
         (
             Kind::Broadcast.code(),
             RTM_F_CLONED | RTCF_LOCAL | RTCF_BROADCAST,
         )
     } else if ip.is_multicast() {
-        let member = i32::try_from(out).is_ok_and(|out| network.in_group4(out, source, ip));
         let local = if member { RTCF_LOCAL } else { 0 };
         (RTN_MULTICAST, RTM_F_CLONED | RTCF_MULTICAST | local)
     } else if kind == Kind::Broadcast {
@@ -5004,8 +5005,6 @@ fn lookup(
     // not one of the limited broadcast address or a broadcast route, nor
     // one to a group the device is in or that no multicast route gives,
     // nor a local one through a device named (other than `lo`).
-    let member =
-        ip.is_multicast() && i32::try_from(out).is_ok_and(|out| network.in_group4(out, source, ip));
     let cached = kept
         .filter(|route| {
             !ip.is_broadcast()

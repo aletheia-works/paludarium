@@ -2247,3 +2247,92 @@ fn reconfigurations_from_two_namespaces_keep_each_others_flags() {
     let line = info.iter().find(|m| m.path == b"/m").unwrap();
     assert_eq!(line.common_options, ",50");
 }
+
+/// The device number of a proc file system `mount` made is the next one's
+/// again once its last mount is gone: a bind mount of a file in it, a copy
+/// in another namespace and a file open on it keep it, and a mount that
+/// fails takes none.
+#[test]
+fn a_generated_file_system_s_device_is_free_once_its_last_mount_goes() {
+    let (lower, fs) = machine();
+    let proc = || GeneratedSource {
+        kind: "proc",
+        base: b"/proc".to_vec(),
+        path: b"/".to_vec(),
+        stat: FileStat {
+            mode: 0o040_555,
+            links: 2,
+            ..FileStat::default()
+        },
+        ..null()
+    };
+    let mount = |path: &[u8]| {
+        fs.mount_generated(
+            path,
+            proc(),
+            b"proc".to_vec(),
+            0,
+            false,
+            CommonFlags::default(),
+        )
+    };
+    let umount = |path: &[u8], detach| {
+        let id = fs.umount_target(path).unwrap().id;
+        fs.umount(id, detach).unwrap();
+    };
+    let device = mount(b"/tmp/m").unwrap();
+    assert_eq!(mount(b"/tmp/f"), Err(Errno::ENOTDIR));
+    umount(b"/tmp/m", false);
+    assert_eq!(mount(b"/tmp/m"), Ok(device));
+    // A bind of a file in it, which the kernel makes from what it shows.
+    let mut file = null();
+    (file.device, file.instance) = (device, device);
+    fs.bind_generated(file, b"/tmp/f", false).unwrap();
+    umount(b"/tmp/m", false);
+    let second = mount(b"/tmp/m").unwrap();
+    assert_ne!(second, device);
+    umount(b"/tmp/f", false);
+    // A copy of the table, as another mount namespace's.
+    let other = NamespacedFs::new(Arc::clone(&lower), fs.table().copy(false));
+    umount(b"/tmp/m", false);
+    assert_eq!(mount(b"/tmp/m"), Ok(device));
+    drop(other);
+    // An open file, once its mount is gone by `MNT_DETACH`.
+    let pin = fs.mount_pin(b"/tmp/m").unwrap();
+    umount(b"/tmp/m", true);
+    assert_eq!(mount(b"/tmp/m"), Ok(second));
+    drop(pin);
+    let (point, pin, _, third) = fs
+        .mount_detached_generated(proc(), b"proc".to_vec(), 0, false, CommonFlags::default())
+        .unwrap();
+    assert_eq!(third, device);
+    drop((point, pin));
+    umount(b"/tmp/m", false);
+    assert_eq!(mount(b"/tmp/m"), Ok(device));
+}
+
+/// A bind mount of a file of a read-only proc file system shares its
+/// superblock.
+#[test]
+fn a_bind_of_a_generated_file_shares_its_read_only_superblock() {
+    let (_, fs) = machine();
+    let source = GeneratedSource {
+        kind: "proc",
+        base: b"/proc".to_vec(),
+        path: b"/".to_vec(),
+        stat: FileStat {
+            mode: 0o040_555,
+            links: 2,
+            ..FileStat::default()
+        },
+        ..null()
+    };
+    let common = CommonFlags::default();
+    let device = fs
+        .mount_generated(b"/tmp/m", source, b"proc".to_vec(), 0, true, common)
+        .unwrap();
+    let mut file = null();
+    (file.device, file.instance) = (device, device);
+    fs.bind_generated(file, b"/tmp/f", false).unwrap();
+    assert!(fs.read_only(b"/tmp/f", true).superblock);
+}

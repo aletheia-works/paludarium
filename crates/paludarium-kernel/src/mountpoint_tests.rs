@@ -223,3 +223,60 @@ fn a_mount_a_rename_moves_onto_another_stays_on_each_that_shares_it() {
     assert_eq!(child.stat("/tmp/s/onto/x"), 0);
     assert_eq!(child.stat("/tmp/p/onto/x"), 0);
 }
+
+const CLOSE: u64 = 3;
+const FSTAT: u64 = 5;
+const MNT_DETACH: u64 = 2;
+
+/// Mounts a new proc file system on `/tmp/d`: its device number.
+fn proc_on(e: &mut Env) -> u64 {
+    let (kind, dir) = (e.put(4, "proc"), e.put(5, "/tmp/d"));
+    assert_eq!(e.call(165, [kind, dir, kind, 0, 0]), 0);
+    assert_eq!(e.call(4, [dir, OUT, 0, 0, 0]), 0);
+    e.m.read_u64(GuestAddr(OUT)).unwrap()
+}
+/// The open file `fd` of a proc file system still reads, on its device.
+fn proc_works(e: &mut Env, fd: u64, device: u64) {
+    assert_eq!(e.call(LSEEK, [fd, 0, 0, 0, 0]), 0);
+    let length = e.call(READ, [fd, OUT, 64, 0, 0]);
+    // The name of a process of no program is empty.
+    assert!(length > 0, "{length}");
+    assert_eq!(text(e, length).last(), Some(&b'\n'));
+    assert_eq!(e.call(FSTAT, [fd, OUT, 0, 0, 0]), 0);
+    assert_eq!(e.m.read_u64(GuestAddr(OUT)).unwrap(), device);
+}
+/// A file open on a proc mount taken away with `MNT_DETACH` works, and the
+/// device number is free once it is closed.
+#[test]
+fn a_file_open_on_a_detached_proc_mount_works_and_keeps_its_number() {
+    let mut e = Env::new();
+    assert_eq!(e.on(MKDIR, "/tmp/d", [0o755, 0]), 0);
+    let mut child = elsewhere(&mut e);
+    let device = proc_on(&mut child);
+    let fd = child.on(OPEN, "/tmp/d/self/comm", [0, 0]) as u64;
+    assert_eq!(child.on(UMOUNT2, "/tmp/d", [0, 0]), EBUSY);
+    assert_eq!(child.on(UMOUNT2, "/tmp/d", [MNT_DETACH, 0]), 0);
+    proc_works(&mut child, fd, device);
+    assert_ne!(proc_on(&mut child), device);
+    assert_eq!(child.on(UMOUNT2, "/tmp/d", [0, 0]), 0);
+    assert_eq!(child.call(CLOSE, [fd, 0, 0, 0, 0]), 0);
+    assert_eq!(proc_on(&mut child), device);
+}
+/// The file open on it does not keep the directory below from its removal
+/// in another namespace, which takes the mount away.
+#[test]
+fn a_file_open_on_a_proc_mount_does_not_keep_its_directory_elsewhere() {
+    let mut e = Env::new();
+    assert_eq!(e.on(MKDIR, "/tmp/d", [0o755, 0]), 0);
+    let mut child = elsewhere(&mut e);
+    let device = proc_on(&mut child);
+    let fd = child.on(OPEN, "/tmp/d/self/comm", [0, 0]) as u64;
+    assert_eq!(e.on(RMDIR, "/tmp/d", [0, 0]), 0);
+    assert_eq!(child.stat("/tmp/d"), ENOENT);
+    proc_works(&mut child, fd, device);
+    assert_eq!(e.on(MKDIR, "/tmp/d", [0o755, 0]), 0);
+    assert_ne!(proc_on(&mut child), device);
+    assert_eq!(child.on(UMOUNT2, "/tmp/d", [0, 0]), 0);
+    assert_eq!(child.call(CLOSE, [fd, 0, 0, 0, 0]), 0);
+    assert_eq!(proc_on(&mut child), device);
+}

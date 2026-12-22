@@ -459,12 +459,21 @@ impl NamespacedFs {
         });
         let Some(own) = own else {
             let locks = Self::copied_locks(entries, &source, of.recurse)?;
+            // It shares the superblock of the file system it is a file of.
+            let state = entries
+                .iter()
+                .find(|e| {
+                    matches!(&e.backing, Backing::Generated(fs)
+                        if source.instance != 0 && fs.0.instance == source.instance)
+                })
+                .map(|e| Arc::clone(&e.token.state));
+            let (at, state) = (at.to_vec(), state.unwrap_or_default());
             return Ok(vec![self.generated_entry(
                 source,
                 parent,
-                at.to_vec(),
+                at,
                 (locks, 0),
-                Arc::default(),
+                state,
             )]);
         };
         let from = Loc {
@@ -597,9 +606,9 @@ impl NamespacedFs {
     /// and it spreads to the peers, as a new tmpfs does. Each is a new
     /// superblock with a device of its own, as `proc_get_tree` makes one
     /// every time, which it gives as its
-    /// [`GeneratedSource::instance`] and returns. The device stays taken.
-    /// With `read_only` the superblock is, and `common` are its other
-    /// flags.
+    /// [`GeneratedSource::instance`] and returns. The device is free again
+    /// once its last mount is gone and nothing on one is open. With
+    /// `read_only` the superblock is, and `common` are its other flags.
     pub fn mount_generated(
         &self,
         path: &[u8],
@@ -609,12 +618,13 @@ impl NamespacedFs {
         read_only: bool,
         common: CommonFlags,
     ) -> Result<u64, Errno> {
-        let minor = Numbers::take(&self.table.numbers.minors, 1);
-        source.device = minor & 0xff | (minor & !0xff) << 12;
-        source.instance = source.device;
-        let device = source.device;
-        let state = SuperState::new(read_only, common);
-        self.graft_generated(path, source, from, locks, state)?;
+        // A detached mount nothing holds any more gives its number back
+        // first.
+        self.swept();
+        let superblock = self.generated_super(read_only, common);
+        let device = superblock.device();
+        (source.device, source.instance) = (device, device);
+        self.graft_generated(path, source, from, locks, superblock.0)?;
         Ok(device)
     }
     /// A superblock for [`Self::mount_generated_super`], read-only with
@@ -699,12 +709,13 @@ impl NamespacedFs {
         read_only: bool,
         common: CommonFlags,
     ) -> Result<(Vec<u8>, MountPin, u64, u64), Errno> {
-        let minor = Numbers::take(&self.table.numbers.minors, 1);
-        source.device = minor & 0xff | (minor & !0xff) << 12;
-        source.instance = source.device;
-        let device = source.device;
-        let state = SuperState::new(read_only, common);
-        let (point, pin, id) = self.detached_generated(source, from, locks, state)?;
+        // A detached mount nothing holds any more gives its number back
+        // first.
+        self.swept();
+        let superblock = self.generated_super(read_only, common);
+        let device = superblock.device();
+        (source.device, source.instance) = (device, device);
+        let (point, pin, id) = self.detached_generated(source, from, locks, superblock.0)?;
         Ok((point, pin, id, device))
     }
     /// [`Self::mount_detached_generated`] of a file system the kernel

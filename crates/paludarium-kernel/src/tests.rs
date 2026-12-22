@@ -22038,6 +22038,50 @@ fn a_working_directory_stays_on_its_mount_when_one_moves_on_top() {
     assert_eq!(f.ret(166, &[under, 0]), 0);
     assert_eq!(f.ret(166, &[under, 0]), errno(Errno::EINVAL));
 }
+/// A proc file system's `st_dev` is the next one's again after `umount2`,
+/// but not while a file in it is open (`MNT_DETACH`).
+#[test]
+fn a_proc_file_system_s_device_is_free_after_its_umount() {
+    let mut f = fixture();
+    let (proc, dir) = (put(&mut f, 0, b"proc"), put(&mut f, 0x10, b"/tmp/p"));
+    let comm = put(&mut f, 0x20, b"/tmp/p/self/comm");
+    assert_eq!(f.ret(83, &[dir, 0o755]), 0);
+    let mounted = |f: &mut Fixture| {
+        assert_eq!(f.ret(165, &[proc, dir, proc, 0, 0]), 0);
+        assert_eq!(f.ret(4, &[dir, DATA + 0x400]), 0);
+        f.mem.read_u64(GuestAddr(DATA + 0x400)).unwrap()
+    };
+    let device = mounted(&mut f);
+    assert_eq!(f.ret(166, &[dir, 0]), 0);
+    assert_eq!(mounted(&mut f), device);
+    let fd = f.ret(2, &[comm, 0, 0]);
+    assert!(fd < 1024, "{fd:#x}");
+    assert_eq!(f.ret(166, &[dir, 0]), errno(Errno(16)));
+    assert_eq!(f.ret(166, &[dir, 2]), 0);
+    assert_ne!(mounted(&mut f), device);
+    assert_eq!(f.ret(3, &[fd]), 0);
+    assert_eq!(f.ret(166, &[dir, 0]), 0);
+    assert_eq!(mounted(&mut f), device);
+}
+/// A bind mount of a file in a read-only proc file system, made writable
+/// itself, is still of the read-only superblock.
+#[test]
+fn a_bind_of_a_file_in_a_read_only_proc_file_system_is_read_only() {
+    let mut f = fixture();
+    let (proc, dir) = (put(&mut f, 0, b"proc"), put(&mut f, 0x10, b"/tmp/p"));
+    let version = put(&mut f, 0x20, b"/tmp/p/version");
+    let file = put(&mut f, 0x40, b"/tmp/file");
+    assert_eq!(f.ret(83, &[dir, 0o755]), 0);
+    let fd = f.ret(2, &[file, 0o101, 0o600]);
+    assert_eq!(f.ret(3, &[fd]), 0);
+    assert_eq!(f.ret(165, &[proc, dir, proc, 1, 0]), 0);
+    assert_eq!(f.ret(165, &[version, file, 0, 0x1000, 0]), 0);
+    assert_eq!(f.ret(165, &[0, file, 0, 0x1020, 0]), 0);
+    assert_eq!(f.ret(137, &[file, DATA + 0x400]), 0);
+    let flags = f.mem.read_u64(GuestAddr(DATA + 0x400 + 80)).unwrap();
+    assert_eq!(flags & 1, 1, "{flags:#x}");
+    assert_eq!(f.ret(90, &[file, 0o444]), errno(Errno(30)));
+}
 /// `mount -t proc` makes a proc file system with the kernel's own `/proc`'s
 /// files, on a directory or on `/proc` itself, which `umount2` takes away
 /// again; mountinfo shows it with its source and flags.

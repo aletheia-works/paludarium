@@ -5151,7 +5151,9 @@ io_uring に登録した personality と、ワーカーに渡した要求も資�
   `df` はどのファイルシステムも表示します。起動時からあるカーネルのマウントは、実機が
   作る順に、ルートと `--mount` のあとで空いている一番小さい番号から番号を持ちます。
   `/dev` の devtmpfs が最初で、次に `/sys` の sysfs、`/proc` の procfs、
-  `/dev/pts` の devpts、`/dev/shm` の tmpfs、`/dev/mqueue` の mqueue と続きます。バインドマウントは、Linux と同じく、ソースと同じ
+  `/dev/pts` の devpts、`/dev/shm` の tmpfs、`/dev/mqueue` の mqueue と続きます。`mount` が作った
+  tmpfs と proc のファイルシステムの番号は、最後のマウントがなくなり、その上で開いているものも
+  なくなると空き、次のものが取ります。バインドマウントは、Linux と同じく、ソースと同じ
   `st_dev` を持つので、`df` はそのデバイスを一度表示したあとは出しません。パスから開いたのではないパイプ・ソケット・pidfd・
   memfd・`memfd_secret` のファイル・名前空間のファイル・匿名 inode（eventfd や epoll
   など）は、Linux と同じく、それぞれのファイルシステム（pipefs・sockfs・pidfs・内部の

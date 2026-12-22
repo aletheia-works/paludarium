@@ -50,10 +50,11 @@ pub(crate) struct Descriptor {
     /// view calls on it take ([`crate::proc_mounts`]); none for the
     /// kernel's own `/proc` and any other file.
     pub(crate) proc_view: Option<Arc<crate::proc_mounts::View>>,
-    /// The detached mount its open file description keeps, as Linux's
-    /// `dissolve_on_fput` keeps the one `fsmount` gives a descriptor of,
-    /// until its last close: a mount of a file system whose files the
-    /// kernel makes, which hold none themselves.
+    /// The mount its open file description keeps in use until its last
+    /// close, of a file system whose files the kernel makes, which hold
+    /// none themselves: the one it was opened through (`umount2` gives
+    /// `EBUSY`), or the detached one that `fsmount` gave it for, as Linux's
+    /// `dissolve_on_fput` keeps it.
     pub(crate) keeps: Option<Arc<paludarium_vfs::MountPin>>,
     /// The keyrings of the credentials its open file description was opened
     /// with, which it keeps until its last close as Linux's `f_cred` keeps
@@ -12454,6 +12455,11 @@ pub(crate) fn open_with(
     match opened {
         Ok(((file, path), landlock)) => {
             let cloexec = flags & 0x80000 != 0;
+            // The mount it came through, in use while it is open.
+            let keeps = shown
+                .as_ref()
+                .and_then(|place| c.files.namespaced().mount_pin(place))
+                .map(Arc::new);
             Ok((
                 fd,
                 Descriptor {
@@ -12464,7 +12470,7 @@ pub(crate) fn open_with(
                     // it take again.
                     proc_view: crate::proc_mounts::current()
                         .filter(|_| Generated::of(&path).kernels()),
-                    keeps: None,
+                    keeps,
                     opener: None,
                     mount_namespace: None,
                     file,

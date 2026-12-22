@@ -1445,6 +1445,8 @@ mod linux {
         processes_proc_login => ("proc-login", "process", root),
         // Follows a link as root, then reads them as an unprivileged user.
         processes_proc_map_files => ("proc-map-files", "process", root),
+        // Follows links, which takes CAP_SYS_ADMIN, and makes a BPF map.
+        processes_proc_map_files_links => ("proc-map-files-links", "process", root),
         processes_proc_maps => ("proc-maps", "process", root),
         processes_proc_mem => ("proc-mem", "process", root),
         // Mounts proc file systems, which takes CAP_SYS_ADMIN.

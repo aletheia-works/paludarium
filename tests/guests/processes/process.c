@@ -23279,6 +23279,92 @@ static int proc_map_files_case(void) {
     rmdir(dir);
     return 0;
 }
+/* The proc-map-files-links case: a link of map_files leads to the file of a
+   mapping that no name leads to: shared anonymous memory, System V shared
+   memory, a ring of io_uring and of AIO, and a BPF array. Root (the case
+   runs as root) stats it, opens it, and where that takes, reads and writes
+   the mapping's bytes through it. Inode numbers are only compared. */
+static void ml_follow(const char *label, unsigned char *mapped, size_t length, int touch) {
+    char link[96], target[256], own[64];
+    struct stat st, opened;
+    mf_name(link, sizeof link, mapped, length);
+    errno = 0;
+    int r = stat(link, &st);
+    printf("%s: stat=%d errno=%d", label, r, r ? errno : 0);
+    if (!r)
+        printf(" mode=%o links=%ld uid=%u gid=%u size=%lld", st.st_mode, (long)st.st_nlink, (unsigned)st.st_uid,
+               (unsigned)st.st_gid, (long long)st.st_size);
+    printf("\n");
+    static const struct {
+        const char *name;
+        int flags;
+    } ways[] = {{"path", O_PATH}, {"read", O_RDONLY}, {"write", O_WRONLY}, {"both", O_RDWR}, {"directory", O_RDONLY | O_DIRECTORY}};
+    for (size_t i = 0; i < sizeof ways / sizeof *ways; i++) {
+        errno = 0;
+        int fd = open(link, ways[i].flags | O_CLOEXEC);
+        printf("%s: open-%s=%d errno=%d", label, ways[i].name, fd < 0 ? -1 : 0, fd < 0 ? errno : 0);
+        if (fd >= 0) {
+            int got = fstat(fd, &opened);
+            printf(" same-file=%d", !got && !r && opened.st_ino == st.st_ino && opened.st_dev == st.st_dev);
+            snprintf(own, sizeof own, "/proc/self/fd/%d", fd);
+            ssize_t n = readlink(own, target, sizeof target - 1);
+            target[n < 0 ? 0 : n] = 0;
+            printf(" named=%s", target);
+            if (touch && ways[i].flags == O_RDWR) {
+                unsigned char byte = 0;
+                mapped[1] = 0x5a;
+                long read_one = pread(fd, &byte, 1, 1);
+                printf(" read=%ld seen=%d", read_one < 0 ? -errno : read_one, byte == 0x5a);
+                byte = 0xa5;
+                long wrote = pwrite(fd, &byte, 1, 2);
+                printf(" write=%ld seen=%d", wrote < 0 ? -errno : wrote, mapped[2] == 0xa5);
+                unsigned char *again = mmap(NULL, 4096, PROT_READ, MAP_SHARED, fd, 0);
+                printf(" mmap=%d", again == MAP_FAILED ? -errno : 0);
+                if (again != MAP_FAILED) {
+                    printf(" same=%d", again[1] == 0x5a && again[2] == 0xa5);
+                    munmap(again, 4096);
+                }
+            }
+            close(fd);
+        }
+        printf("\n");
+    }
+    fflush(stdout);
+}
+static int proc_map_files_links_case(void) {
+    size_t page = 4096;
+    unsigned char *anon = mmap(NULL, 2 * page, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
+    if (anon == MAP_FAILED) return 90;
+    ml_follow("anonymous", anon, 2 * page, 1);
+    int id = shmget(IPC_PRIVATE, 2 * page, IPC_CREAT | 0600);
+    unsigned char *segment = id < 0 ? MAP_FAILED : shmat(id, NULL, 0);
+    if (id >= 0) shmctl(id, IPC_RMID, NULL);
+    if (segment == MAP_FAILED) return 91;
+    ml_follow("sysv", segment, 2 * page, 1);
+    /* struct io_uring_params: 120 bytes, flags at 8. */
+    unsigned char params[120] = {0};
+    int ring = (int)syscall(SYS_io_uring_setup, 4u, params);
+    unsigned char *sqes = ring < 0 ? MAP_FAILED : mmap(NULL, page, PROT_READ | PROT_WRITE, MAP_SHARED, ring, 0x10000000);
+    if (sqes == MAP_FAILED) printf("io_uring: errno=%d\n", errno);
+    else ml_follow("io_uring", sqes, page, 0);
+    unsigned long aio = 0;
+    if (syscall(SYS_io_setup, 1L, &aio)) return 92;
+    /* Its ring's length is maps' to tell: a line that starts at it. */
+    char line[512];
+    unsigned long start, end = 0;
+    FILE *maps = fopen("/proc/self/maps", "r");
+    while (maps && fgets(line, sizeof line, maps))
+        if (sscanf(line, "%lx-%lx", &start, &end) == 2 && start == aio) break;
+    if (maps) fclose(maps);
+    ml_follow("aio", (unsigned char *)aio, end - aio, 0);
+    /* BPF_MAP_CREATE of an array of one 8-byte value, BPF_F_MMAPABLE. */
+    uint32_t attr[32] = {2, 4, 8, 1, 1024};
+    int map = (int)syscall(SYS_bpf, 0, attr, sizeof attr);
+    unsigned char *values = map < 0 ? MAP_FAILED : mmap(NULL, page, PROT_READ | PROT_WRITE, MAP_SHARED, map, 0);
+    if (values == MAP_FAILED) printf("bpf: errno=%d\n", errno);
+    else ml_follow("bpf", values, page, 0);
+    return 0;
+}
 /* The proc-arch-status case: /proc/<pid>/arch_status (0444, of a process
    and of a thread) holds, as Linux's proc_pid_arch_status writes it on
    x86, one "AVX512_elapsed_ms:\t<ms>" line only on a CPU with AVX512F (-1
@@ -59646,6 +59732,7 @@ int main(int argc, char **argv) {
     if (!strcmp(mode, "proc-seek")) return proc_seek_case();
     if (!strcmp(mode, "proc-map-files")) return proc_map_files_case();
     if (!strcmp(mode, "landlock-proc-memory")) return landlock_proc_memory_case();
+    if (!strcmp(mode, "proc-map-files-links")) return proc_map_files_links_case();
     if (!strcmp(mode, "proc-arch-status")) return proc_arch_status_case();
     if (!strcmp(mode, "proc-ksm")) return proc_ksm_case();
     if (!strcmp(mode, "proc-mountstats")) return proc_mountstats_case();

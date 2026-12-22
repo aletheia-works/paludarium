@@ -10628,6 +10628,9 @@ one only with an `--allow-net`.
   pending.
   `SIGCONT` takes the pending stop signals away, and a stop signal the pending
   `SIGCONT`, even one that is then dropped.
+  A `SIGCONT` that comes as a thread has taken a `SIGSTOP` but before it
+  stops takes it away too, and the process does not stop, as Linux takes
+  `SIGSTOP` and starts the stop at once.
 - A signal sent to a process goes to the thread Linux's `complete_signal`
   chooses: the one it is sent to, or else the first that wants it, from the
   thread last chosen so on. That is the leader for `kill` (or the thread whose

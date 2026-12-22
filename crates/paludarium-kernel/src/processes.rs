@@ -267,6 +267,7 @@ impl Drop for TaskCharge {
 
 const SIGHUP: i32 = 1;
 const SIGCONT: i32 = 18;
+const SIGSTOP: i32 = 19;
 /// RLIMIT_CPU ... RLIMIT_RTTIME.
 pub(crate) const RLIMITS: usize = 16;
 const INFINITY: u64 = u64::MAX;
@@ -2381,18 +2382,27 @@ impl Processes {
             .zip(number)
             .map(|((_, event, usage, uid), number)| (number, event, usage, uid)))
     }
-    /// Stops `group` (process `pid`) on `signal`. A new group stop is
-    /// recorded for the parent's wait, and the parent gets SIGCHLD unless it
-    /// ignores it or asked for SA_NOCLDSTOP. Under the table's lock, so a
-    /// SIGCONT from [`Self::signal`] comes wholly before or after it.
-    pub(crate) fn job_stop(&self, pid: u32, group: &ThreadGroup, signal: i32) {
+    /// Stops `group` (process `pid`) on `signal`, sent at discard generation
+    /// `born`. A new group stop is recorded for the parent's wait, and the
+    /// parent gets SIGCHLD unless it ignores it or asked for SA_NOCLDSTOP.
+    /// Under the table's lock, so a SIGCONT from [`Self::signal`] comes
+    /// wholly before or after it. A SIGSTOP that a SIGCONT took away after
+    /// it was sent starts no stop, and false is returned: Linux takes
+    /// SIGSTOP and starts the stop under one hold of the process's lock, so
+    /// such a SIGCONT came before the SIGSTOP was taken and discarded it.
+    /// The job control signals start their stop anyway, as Linux lets go of
+    /// that lock between the two for them.
+    pub(crate) fn job_stop(&self, pid: u32, group: &ThreadGroup, signal: i32, born: u64) -> bool {
         let mut entries = self.entries.lock().unwrap_or_else(PoisonError::into_inner);
+        if signal == SIGSTOP && group.discarded_since(signal, born) {
+            return false;
+        }
         if !group.job_stop() {
-            return;
+            return true;
         }
         group.set_stop_signal(signal);
         let Some(entry) = entries.get_mut(&pid) else {
-            return;
+            return true;
         };
         entry.stop_report = Some(signal);
         entry.continue_report = false;
@@ -2401,7 +2411,7 @@ impl Processes {
         // A parent that traces the process hears of its stops as a tracer
         // only (`ptrace_stop` tells the real parent only when reparented).
         if self.traces.tracer_of(pid) == Some(parent) {
-            return;
+            return true;
         }
         let child = signals::ChildSignal {
             pid,
@@ -2419,6 +2429,7 @@ impl Processes {
                 maker,
             );
         }
+        true
     }
     /// Whether a live process other than `pid` runs in `space` (`CLONE_VM`
     /// without `CLONE_THREAD`), as Linux's `current_is_single_threaded`

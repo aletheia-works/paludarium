@@ -2985,6 +2985,11 @@ impl ThreadGroup {
             inbox.interrupt();
         }
     }
+    /// Whether a SIGCONT took signal `number`, sent at generation `born`,
+    /// away since ([`Self::flush`]).
+    pub(crate) fn discarded_since(&self, number: i32, born: u64) -> bool {
+        self.discards.discarded_since(number, born)
+    }
     pub(crate) fn job_continue(&self) {
         self.stopped.store(false, Ordering::SeqCst);
     }

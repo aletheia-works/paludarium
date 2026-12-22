@@ -2087,6 +2087,27 @@ mod process {
         assert_eq!(syscall(&mut k, &mut t, &m, 61, [pid, DATA, 9, 0, 0, 0]), 0);
     }
     #[test]
+    fn a_sigcont_before_a_taken_sigstop_stops_ends_the_stop() {
+        let (mut k, mut t, m) = setup();
+        let (c, ct, _cm) = fork(&mut k, &mut t, &m);
+        let pid = u64::from(ct.tid);
+        // The child has taken a SIGSTOP in, and SIGCONT comes before it
+        // stops: no stop starts, and the parent hears of none.
+        let born = crate::signals::generation();
+        assert_eq!(syscall(&mut k, &mut t, &m, 62, [pid, 18, 0, 0, 0, 0]), 0);
+        k.processes().job_stop(ct.tid, &c.group, 19, born);
+        assert!(!c.group.is_stopped());
+        assert_eq!(syscall(&mut k, &mut t, &m, 61, [pid, DATA, 3, 0, 0, 0]), 0);
+        // A SIGSTOP sent after the SIGCONT stops it.
+        let born = crate::signals::generation();
+        k.processes().job_stop(ct.tid, &c.group, 19, born);
+        assert!(c.group.is_stopped());
+        assert_eq!(
+            syscall(&mut k, &mut t, &m, 61, [pid, DATA, 3, 0, 0, 0]),
+            pid
+        );
+    }
+    #[test]
     fn child_changes_wake_the_waits_for_a_child() {
         let (mut k, mut t, m) = setup();
         let (mut c, mut ct, cm) = fork(&mut k, &mut t, &m);

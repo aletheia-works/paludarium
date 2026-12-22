@@ -2286,7 +2286,15 @@ impl Kernel {
                 && self.traced(thread.tid)
             {
                 match self.ptrace_signal(thread, signal, &mut restart) {
-                    Some(given) => signal = given,
+                    // What the tracer let through is taken as it resumes: a
+                    // SIGCONT sent while it was stopped does not end a stop
+                    // it starts ([`Processes::job_stop`]).
+                    Some(given) => {
+                        signal = signals::PendingSignal {
+                            born: signals::generation(),
+                            ..given
+                        };
+                    }
                     None => continue,
                 }
             }
@@ -2313,10 +2321,19 @@ impl Kernel {
                 continue;
             }
             if signal.number == 19 || action.handler == 0 && matches!(signal.number, 20..=22) {
+                // A group stop is reported once, by the thread that starts
+                // it. A SIGSTOP that a SIGCONT took away as it was taken here
+                // is dropped.
+                if !self.processes.job_stop(
+                    self.process.pid,
+                    &self.group,
+                    signal.number,
+                    signal.born,
+                ) {
+                    dropped = true;
+                    continue;
+                }
                 thread.state.stopped = true;
-                // A group stop is reported once, by the thread that starts it.
-                self.processes
-                    .job_stop(self.process.pid, &self.group, signal.number);
                 // A traced thread stops for its tracer instead, which may let
                 // it run on.
                 if self.traced(thread.tid) {

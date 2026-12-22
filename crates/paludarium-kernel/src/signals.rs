@@ -192,6 +192,14 @@ impl Discards {
     pub(crate) fn mark(&self, number: i32) {
         stamp(&self.generations, number);
     }
+    /// Whether signal `number` was discarded after generation `born`.
+    pub(crate) fn discarded_since(&self, number: i32, born: u64) -> bool {
+        use std::sync::atomic::Ordering;
+        usize::try_from(number - 1)
+            .ok()
+            .and_then(|i| self.generations.get(i))
+            .is_some_and(|slot| slot.load(Ordering::SeqCst) > born)
+    }
     /// Records that a `sigaction` lifted signal `number`'s `SIG_IGN`, after
     /// which Linux's `posixtimer_sig_unignore` has queued again what was
     /// kept aside.

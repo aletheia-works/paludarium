@@ -392,6 +392,7 @@ fn ipv6_route(network: Option<&Network>, now: Option<u64>) -> String {
                 Kind::Unreachable | Kind::Prohibit | Kind::Blackhole => {
                     flags = RTF_REJECT | RTF_NONEXTHOP;
                 }
+                _ if r.rejects() => flags = RTF_REJECT | RTF_NONEXTHOP,
                 _ => {}
             }
             if r.gateway.is_some() {

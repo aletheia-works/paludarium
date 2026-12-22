@@ -1825,9 +1825,11 @@ paludarium は、まだ若いプロジェクトです。次のことは、今は
   `IP_MINTTL` が、ソケットの `IP_TTL` と既定の TTL の間にあるときだけです。IPv6 の
   `IPV6_MINHOPCOUNT` はどちらとも同じです。
 - **エラーキュー**：`IP_RECVERR` と `IPV6_RECVERR` が積むのは、ここで作る ICMP の
-  エラーである port unreachable と host unreachable（ICMPv6 の address unreachable）、
+  エラーである port unreachable と host unreachable（ICMPv6 の address unreachable）と
+  ICMPv6 の no route、
   ローカルの `EMSGSIZE`、UDP のデータグラムと、ループバックか veth のペアを通る TCP の接続の
-  送信のタイムスタンプだけです。`MSG_ZEROCOPY` の通知と、ホストを通る TCP の接続の
+  送信のタイムスタンプだけです。TCP の接続はそうした ICMP のエラーを積みません。Linux は
+  SYN が持ち帰ったものを積みます（`tcp_v4_err`、`tcp_v6_err`）。これは実装中です。`MSG_ZEROCOPY` の通知と、ホストを通る TCP の接続の
   タイムスタンプは積まず、`SOF_TIMESTAMPING_OPT_STATS` があっても
   `SCM_TIMESTAMPING_OPT_STATS`（`tcp_get_timestamping_opt_stats`）を加えません。バッファーが
   いっぱいで途中で終わったノンブロッキングの TCP の書き込みは、どのバイトにも印を付けません。
@@ -2127,10 +2129,9 @@ paludarium は、まだ若いプロジェクトです。次のことは、今は
   realm、有効期限、送り元の接頭辞、ルーターの優先度、エニーキャスト・マルチキャスト・NAT の
   種類（IPv6 ではブロードキャストも）は `EOPNOTSUPP` です。ポリシーのルール
   （`RTM_NEWRULE`）も `EOPNOTSUPP` なので、ローカル、メイン、既定の表のほかは引き当てに
-  使われません。新しいネットワーク名前空間では、`lo` を通る IPv6 の経路に当たる
-  アドレスへの接続とデータグラムは `ENETUNREACH` です。Linux はその経路を拒む経路にし
-  （`fib6_is_reject`）、そのパケットはどこへも行きません。データグラムは送られ、ICMPv6 の
-  no route が返ってきます。TCP の接続はそれをソフトエラーとし、読むまで `SO_ERROR` に残ります。
+  使われません。`lo` を通る IPv6 の経路に入れた SYN が持ち帰る ICMPv6 の no route を
+  `IPV6_MINHOPCOUNT` で受け取らない接続は、送り直す SYN を何も数えません。Linux はそれぞれを
+  落とされて答えられたものとして数えます。これは実装中です。
   経路のメトリクス（`RTA_METRICS`）は保って見せますが、ソケットの動きは変えません。
   経路が何を持っていても、MTU、ホップ制限、ウィンドウ、輻輳制御は既定のままです。経路が
   指せる輻輳制御は `cubic` と `reno` だけで（ほかは `EINVAL`）、Linux では

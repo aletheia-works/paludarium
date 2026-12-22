@@ -4307,6 +4307,13 @@ master の動作を確かめており、本物のカーネルとは比べてい�
     ゲートウェイ、優先する送り元がおかしいときと、`RTA_FLOWLABEL`、`RTA_VIA`、
     `RTM_F_CLONED` を持つ IPv6 の経路は `EINVAL`、ほかのデバイス（IPv4 ではないデバイス）は
     `ENODEV`、そのデバイスが落ちている間はホストのスコープの IPv4 の経路のほかは `ENETDOWN`）。
+    `lo` を通る `::1` 以外への IPv6 のユニキャストの経路は、Linux と同じく拒む経路です
+    （`fib6_is_reject`）。`/proc/net/ipv6_route` はその旗を `RTF_REJECT` と `RTF_NONEXTHOP`
+    だけとします。それが取るデータグラムや SYN は送られて落とされ（`ip6_pkt_discard_out`）、
+    `Ip6OutNoRoutes` に数えられ、出た元のアドレスからループバックを通って ICMPv6 の no route が
+    答えます。エラーを求める UDP のソケットはそれを積み、保留中のエラーとします（`udpv6_err`）。
+    つなごうとしている TCP のソケットはそれをソフトエラーとし、`SO_ERROR` が一度だけ取ります。
+    1 秒後に送り直す SYN が同じ目に遭うと、`ENETUNREACH` で失敗します（`tcp_v6_err`）。
     `RTM_DELROUTE` は、指したものに合う最初の経路を消します（なければ `ESRCH`）。
     カーネルの経路も消せ、アドレスの変化や `lo` が上がったときに戻ります。`lo` を落とすと、
     ホストのスコープのほかの、`lo` を通る IPv4 の経路と、IPv6 の経路がすべて消えます。

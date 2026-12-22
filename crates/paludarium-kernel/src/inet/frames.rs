@@ -12,7 +12,7 @@ pub(crate) const ARP: usize = ETHERNET + 28;
 const IP4: usize = 20;
 const IP6: usize = 40;
 const FRAGMENT6: usize = 8;
-const UDP: usize = 8;
+pub(crate) const UDP: usize = 8;
 const ICMP: usize = 8;
 /// A neighbour solicitation with the sender's link-layer address, to the
 /// target's solicited-node group, and the solicited advertisement that
@@ -57,12 +57,19 @@ pub(crate) fn udp(v6: bool, data: usize, mtu: usize, link: usize) -> Vec<usize> 
     frames
 }
 
+/// An ICMP error, of IPv6 if `v6`, that answers a packet of `past` bytes
+/// past its IP header, with as much of it as it quotes, out through a
+/// device whose header is `link` bytes.
+pub(crate) fn error(v6: bool, past: usize, link: usize) -> usize {
+    let (header, most) = if v6 { (IP6, QUOTED6) } else { (IP4, QUOTED4) };
+    link + header + ICMP + (header + past).min(most)
+}
+
 /// ICMP's port unreachable that answers a UDP datagram of `data` bytes, of
 /// IPv6 if `v6`, with as much of it as it quotes, out through a device
 /// whose header is `link` bytes.
 pub(crate) fn unreachable(v6: bool, data: usize, link: usize) -> usize {
-    let (header, most) = if v6 { (IP6, QUOTED6) } else { (IP4, QUOTED4) };
-    link + header + ICMP + (header + UDP + data).min(most)
+    error(v6, UDP + data, link)
 }
 
 #[cfg(test)]

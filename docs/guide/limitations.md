@@ -2287,11 +2287,14 @@ still follow 7.0 and are moving to master
   and the default TTL are on different sides of `IP_MINTTL`. IPv6's
   `IPV6_MINHOPCOUNT` is as in both.
 - **The error queue**: `IP_RECVERR` and `IPV6_RECVERR` queue only ICMP's
-  port unreachable and host unreachable (ICMPv6's address unreachable),
-  the ICMP errors made here, a local `EMSGSIZE`, and the transmit stamps
+  port unreachable and host unreachable (ICMPv6's address unreachable)
+  and ICMPv6's no route, the ICMP errors made here, a local `EMSGSIZE`,
+  and the transmit stamps
   of a UDP datagram and of a TCP connection through the loopback or a
-  veth pair. `MSG_ZEROCOPY`'s notices and the stamps of a TCP connection
-  through the host are never queued, `SOF_TIMESTAMPING_OPT_STATS` adds no
+  veth pair. A TCP connection queues none of those ICMP errors, where
+  Linux queues those its SYN brings back (`tcp_v4_err`, `tcp_v6_err`);
+  this is being implemented. `MSG_ZEROCOPY`'s notices and the stamps of a
+  TCP connection through the host are never queued, `SOF_TIMESTAMPING_OPT_STATS` adds no
   `SCM_TIMESTAMPING_OPT_STATS` (`tcp_get_timestamping_opt_stats`), and a
   nonblocking TCP write cut short by a full buffer marks no byte, where
   Linux marks the last it took. A TCP stamp takes of `SO_RCVBUF` what a
@@ -2662,12 +2665,11 @@ still follow 7.0 and are moving to master
   encapsulations, nexthop objects, realms, expiries, source prefixes, router preferences and the
   anycast, multicast and NAT kinds (and broadcast for IPv6) are
   `EOPNOTSUPP`, and so are policy rules (`RTM_NEWRULE`), so no lookup
-  reaches a table but the local, main and default ones. In a new network
-  namespace a connection or datagram to an address that an IPv6 route
-  through `lo` takes is `ENETUNREACH`, where Linux makes that route a
-  rejecting one (`fib6_is_reject`) whose packets go nowhere: a datagram
-  is sent, and ICMPv6's no route comes back, which a TCP connection takes
-  as a soft error, its `SO_ERROR` until read.
+  reaches a table but the local, main and default ones. A connection
+  whose `IPV6_MINHOPCOUNT` refuses the ICMPv6 no route that its SYN into
+  an IPv6 route through `lo` brings back counts nothing for the SYNs it
+  sends again, where Linux counts each as dropped and answered; this is
+  being implemented.
   A route's metrics (`RTA_METRICS`) are kept and shown, but change
   nothing a socket does: its MTU, hop limit, window and congestion control
   are their defaults whatever its route holds. A route may name no

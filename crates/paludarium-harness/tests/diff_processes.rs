@@ -1527,6 +1527,8 @@ mod linux {
         // Makes network namespaces, and its checks depend on CAP_SYS_ADMIN.
         processes_route_selectors => ("route-selectors", "process", root),
         // Makes network namespaces, and its checks depend on CAP_SYS_ADMIN.
+        processes_route_through_lo => ("route-through-lo", "process", root),
+        // Makes network namespaces, and its checks depend on CAP_SYS_ADMIN.
         processes_routes => ("routes", "process", root),
         processes_rseq => ("rseq", "process"),
         processes_sa_immutable => ("sa-immutable", "sa-immutable"),

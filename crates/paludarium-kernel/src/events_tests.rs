@@ -8427,6 +8427,69 @@ fn a_socket_that_does_not_route_through_a_device_leaves_from_its_link_address() 
     assert_eq!(source(f, 1), [10, 0, 0, 1]);
 }
 
+/// In a new network namespace an IPv6 route through `lo` is a rejecting
+/// one (`fib6_is_reject`): a datagram into it is sent and dropped, and
+/// ICMPv6's no route comes back, the pending error only of a socket that
+/// asks for errors (`udpv6_err`); a connection keeps it as its soft error,
+/// which `SO_ERROR` takes once, and fails with it as its SYN is sent again
+/// a second later (`tcp_v6_err`).
+#[test]
+fn an_ipv6_route_through_lo_drops_what_it_takes_and_answers_no_route() {
+    let mut f = Fixture::new();
+    f.host.now.store(PathLost::START, Ordering::SeqCst);
+    assert_eq!(f.ret(272, [0x4000_0000, 0, 0, 0, 0, 0]), 0);
+    interface_request(&f, DATA + 0x400, b"lo", 1);
+    let udp = f.ret(41, [2, 2, 0, 0, 0, 0]);
+    assert_eq!(f.ret(16, [udp, 0x8914, DATA + 0x400, 0, 0, 0]), 0);
+    // 2001:db8:9::/64 dev lo.
+    let ctl = f.ret(41, [16, 3, 0, 0, 0, 0]);
+    let mut route = vec![10, 64, 0, 0, 254, 3, 0, 1, 0, 0, 0, 0];
+    route.extend([20, 0, 1, 0, 0x20, 1, 0x0d, 0xb8, 0, 9]);
+    route.extend([0; 10]);
+    route.extend([8, 0, 4, 0, 1, 0, 0, 0]);
+    let len = netlink_request(&f, DATA, 24, 0x605, 1, &route);
+    assert_eq!(f.ret(44, [ctl, DATA, len, 0, 0, 0]), len);
+    let acks = netlink_replies(&mut f, ctl);
+    assert_eq!(acks.len(), 1);
+    assert_eq!(acks[0].4[..4], [0; 4]);
+    // [2001:db8:9::5]:7.
+    let mut name = vec![10, 0, 0, 7, 0, 0, 0, 0, 0x20, 1, 0x0d, 0xb8, 0, 9];
+    name.extend([0, 0, 0, 0, 0, 0, 0, 0, 0, 5, 0, 0, 0, 0]);
+    f.mem.write(GuestAddr(DATA + 0x600), &name).unwrap();
+    f.mem
+        .write(GuestAddr(DATA + 0x300), &1u32.to_le_bytes())
+        .unwrap();
+    let send = |f: &mut Fixture, fd: u64| f.ret(44, [fd, DATA + 0x400, 2, 0, DATA + 0x600, 28]);
+    let plain = f.ret(41, [10, 2, 0, 0, 0, 0]);
+    assert_eq!(send(&mut f, plain), 2);
+    assert_eq!(int_option(&mut f, plain, 1, 4).1, 0);
+    let asking = f.ret(41, [10, 2, 0, 0, 0, 0]);
+    assert_eq!(f.ret(54, [asking, 41, 25, DATA + 0x300, 4, 0]), 0);
+    assert_eq!(send(&mut f, asking), 2);
+    assert_eq!(int_option(&mut f, asking, 1, 4).1, 101);
+    assert_eq!(int_option(&mut f, asking, 1, 4).1, 0);
+    let tcp = f.ret(41, [10, 0x801, 0, 0, 0, 0]);
+    assert_eq!(
+        f.ret(42, [tcp, DATA + 0x600, 28, 0, 0, 0]),
+        Errno(115).to_syscall_return()
+    );
+    assert_eq!(int_option(&mut f, tcp, 1, 4).1, 101);
+    assert_eq!(int_option(&mut f, tcp, 1, 4).1, 0);
+    let at = |f: &mut Fixture, millis: u64| {
+        let now = PathLost::START + millis * 1_000_000;
+        f.host.now.store(now, Ordering::SeqCst);
+        let deadlines = Arc::clone(&f.kernel.files.readiness.deadlines);
+        deadlines.run(|| Some(now));
+    };
+    at(&mut f, 900);
+    assert_eq!(
+        f.ret(42, [tcp, DATA + 0x600, 28, 0, 0, 0]),
+        Errno(114).to_syscall_return()
+    );
+    at(&mut f, 1000);
+    assert_eq!(int_option(&mut f, tcp, 1, 4).1, 101);
+}
+
 /// A connection whose peer's address goes loses what it sends, as Linux's
 /// does, which the peer drops (`ip_route_input_slow` with forwarding off),
 /// and times out at its user timeout with `ETIMEDOUT`, the peer having had

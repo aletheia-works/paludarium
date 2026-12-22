@@ -1528,6 +1528,41 @@ static void snmp_show(const char *label) {
     }
     printf("\n");
 }
+/* The value of the counter `name` in /proc/net/snmp6, or -1. */
+static long snmp6_counter(const char *name) {
+    FILE *f = fopen("/proc/net/snmp6", "r");
+    char line[256];
+    long value = -1;
+    size_t len = strlen(name);
+    while (f && fgets(line, sizeof line, f)) {
+        if (!strncmp(line, name, len) && (line[len] == ' ' || line[len] == '\t')) value = atol(line + len);
+    }
+    if (f) fclose(f);
+    return value;
+}
+/* The first error queued on `s`, as MSG_ERRQUEUE reads it: the bytes, then
+   IPV6_RECVERR's sock_extended_err and its offender. */
+static void no_route_error(int s, const char *label) {
+    char data[64], control[256];
+    struct sockaddr_in6 name = {0};
+    struct iovec iov = {data, sizeof data};
+    struct msghdr m = {.msg_name = &name, .msg_namelen = sizeof name, .msg_iov = &iov, .msg_iovlen = 1,
+                       .msg_control = control, .msg_controllen = sizeof control};
+    long n = netns_result(recvmsg(s, &m, MSG_ERRQUEUE | MSG_DONTWAIT));
+    printf("%s: recv=%ld", label, n);
+    for (struct cmsghdr *h = n < 0 ? NULL : CMSG_FIRSTHDR(&m); h; h = CMSG_NXTHDR(&m, h)) {
+        if (h->cmsg_level != IPPROTO_IPV6 || h->cmsg_type != IPV6_RECVERR) continue;
+        const unsigned char *d = CMSG_DATA(h);
+        unsigned errno_value;
+        memcpy(&errno_value, d, 4);
+        struct sockaddr_in6 offender;
+        memcpy(&offender, d + 16, sizeof offender);
+        char text[INET6_ADDRSTRLEN] = "";
+        inet_ntop(AF_INET6, &offender.sin6_addr, text, sizeof text);
+        printf(" errno=%u origin=%u type=%u code=%u offender=%s", errno_value, d[4], d[5], d[6], text);
+    }
+    printf("\n");
+}
 /* The snmp-tcp case: the 15 values of /proc/net/snmp's Tcp. */
 static int snmp_tcp_read(long v[15]) {
     char line[512];
@@ -47353,6 +47388,73 @@ int main(int argc, char **argv) {
             b = nl_body(AF_INET, 12);
             nl_put32(&b, 200, 0);
             nl_strict(loose, name.pid, 26, 0, &b, "loose get4 unknown type");
+            fflush(stdout);
+            _exit(0);
+        }
+        result("maker", reaped(maker));
+        return 0;
+    }
+    if (!strcmp(mode, "route-through-lo")) {
+        /* A child makes a network namespace with lo up and an IPv6 route
+           through it, which Linux makes a rejecting one (fib6_is_reject):
+           what goes into it is sent and dropped, and ICMPv6's no route
+           comes back from the address it left from, which a datagram socket
+           asking for errors queues and takes as its error, and which a
+           connection keeps as its soft error, then fails with as its SYN
+           is sent again a second later. */
+        fflush(stdout);
+        pid_t maker = child();
+        if (maker == 0) {
+            printf("unshare=%ld\n", netns_result(syscall(SYS_unshare, CLONE_NEWNET)));
+            int ctl = socket(NL_AF_NETLINK, SOCK_RAW, NL_ROUTE);
+            struct nl_address any = {.family = NL_AF_NETLINK}, name = {0};
+            socklen_t name_len = sizeof name;
+            bind(ctl, (void *)&any, sizeof any);
+            getsockname(ctl, (void *)&name, &name_len);
+            struct nl_link link = {.index = 1, .flags = IFF_UP, .change = IFF_UP};
+            printf("up=%d\n", nl_quiet(ctl, 16, 0, &link, sizeof link));
+            struct nl_rt route = {.family = AF_INET6, .table = 254, .protocol = 3, .kind = 1, .oif = 1};
+            nl_route(ctl, name.pid, 24, 0x600, "2001:db8:9::", 64, route, "add 2001:db8:9::/64 dev lo");
+            FILE *routes = fopen("/proc/net/ipv6_route", "r");
+            char line[256];
+            while (routes && fgets(line, sizeof line, routes)) {
+                if (!strncmp(line, "20010db8000900000000000000000000", 32)) printf("ipv6_route: %s", line);
+            }
+            if (routes) fclose(routes);
+            struct sockaddr_in6 to = {.sin6_family = AF_INET6, .sin6_port = htons(7)};
+            inet_pton(AF_INET6, "2001:db8:9::5", &to.sin6_addr);
+            int error = 0, one = 1;
+            socklen_t size = sizeof error;
+            int plain = socket(AF_INET6, SOCK_DGRAM, 0);
+            printf("send=%ld\n", netns_result(sendto(plain, "hi", 2, 0, (void *)&to, sizeof to)));
+            getsockopt(plain, SOL_SOCKET, SO_ERROR, &error, &size);
+            printf("SO_ERROR=%d\n", error);
+            no_route_error(plain, "plain");
+            int asking = socket(AF_INET6, SOCK_DGRAM, 0);
+            setsockopt(asking, IPPROTO_IPV6, IPV6_RECVERR, &one, sizeof one);
+            printf("send asking=%ld\n", netns_result(sendto(asking, "hi", 2, 0, (void *)&to, sizeof to)));
+            struct pollfd p = {.fd = asking, .events = POLLIN};
+            printf("poll=%d revents=%#x\n", poll(&p, 1, 0), p.revents);
+            no_route_error(asking, "asking");
+            getsockopt(asking, SOL_SOCKET, SO_ERROR, &error, &size);
+            printf("SO_ERROR=%d\n", error);
+            to.sin6_port = htons(80);
+            int tcp = socket(AF_INET6, SOCK_STREAM | SOCK_NONBLOCK, 0);
+            printf("connect=%ld\n", netns_result(connect(tcp, (void *)&to, sizeof to)));
+            getsockopt(tcp, SOL_SOCKET, SO_ERROR, &error, &size);
+            printf("SO_ERROR=%d\n", error);
+            getsockopt(tcp, SOL_SOCKET, SO_ERROR, &error, &size);
+            printf("SO_ERROR again=%d\n", error);
+            p = (struct pollfd){.fd = tcp, .events = POLLOUT};
+            printf("poll=%d revents=%#x\n", poll(&p, 1, 3000), p.revents);
+            getsockopt(tcp, SOL_SOCKET, SO_ERROR, &error, &size);
+            printf("SO_ERROR=%d\n", error);
+            printf("connect again=%ld\n", netns_result(connect(tcp, (void *)&to, sizeof to)));
+            /* Each datagram and each SYN: dropped, and answered. */
+            long no_routes = snmp6_counter("Ip6OutNoRoutes");
+            long out = snmp6_counter("Icmp6OutDestUnreachs");
+            long in = snmp6_counter("Icmp6InDestUnreachs");
+            printf("Ip6OutNoRoutes=%ld Icmp6OutDestUnreachs=%ld Icmp6InDestUnreachs=%ld\n", no_routes, out, in);
             fflush(stdout);
             _exit(0);
         }

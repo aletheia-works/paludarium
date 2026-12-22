@@ -740,6 +740,14 @@ fn ecmp6(route: &Route6) -> bool {
     route.gateway.is_some()
 }
 impl Route6 {
+    /// Whether Linux made it a rejecting route as it was added
+    /// (`fib6_is_reject`): a unicast one through a loopback to another
+    /// destination than `::1`, which takes a packet and drops it, and
+    /// answers with ICMPv6's no route (`ip6_pkt_discard_out`). Its flags
+    /// are then `RTF_REJECT` and `RTF_NONEXTHOP` alone.
+    pub(crate) fn rejects(&self) -> bool {
+        self.kind == Kind::Unicast && self.oif == LOOPBACK_OIF && self.dst != Ipv6Addr::LOCALHOST
+    }
     /// Whether `other` is of the same multipath route as this one: of its
     /// table, prefix and metric, both with a gateway.
     fn sibling_of(&self, other: &Route6) -> bool {

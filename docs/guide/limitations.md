@@ -1851,21 +1851,16 @@ still follow 7.0 and are moving to master
     NTP PLL and FLL) and of `adjtime`'s offset, which are kept and given
     back but do not move the clock, and the growth of `maxerror` each
     second.
-  - A set of the host's realtime clock is seen as it happens only on a
-    Linux or macOS host. Elsewhere it is seen by comparing the realtime
-    clock with the monotonic one as timers are looked at, so a set by less
-    than 1 ms (2 ms in WebAssembly, whose `Date.now()` and
-    `performance.now()` count milliseconds), or by less than a thousandth
-    of the time since the last look, is not seen, where Linux cancels a
-    `TFD_TIMER_CANCEL_ON_SET` timerfd for any set. A browser tells a page of
-    no set of its clock, so WebAssembly keeps the comparison; on Windows
-    the host's own notices of a set are to be used. A POSIX timer kept on the realtime
-    clock (an absolute one, or a relative one on `CLOCK_REALTIME_ALARM` or
-    `CLOCK_TAI`) sees a set as a Linux or macOS host tells of it; on
-    Windows within 10 ms, as a thread of the host's looks at the clock that
-    often while one is armed; in WebAssembly, which has no such thread, as
-    the process next looks at its timers, where Linux fires it as the clock
-    is set. When the host is
+  - A set of the host's realtime clock is seen as the host tells of it
+    on Linux, macOS and Windows. In WebAssembly, as a browser tells a page
+    of no set of its clock, it is seen by comparing the realtime clock with
+    the monotonic one as timers are looked at, so a set by less than 2 ms
+    (`Date.now()` and `performance.now()` count milliseconds), or by less
+    than a thousandth of the time since the last look, is not seen, where
+    Linux cancels a `TFD_TIMER_CANCEL_ON_SET` timerfd for any set; a POSIX
+    timer kept on the realtime clock (an absolute one, or a relative one on
+    `CLOCK_REALTIME_ALARM` or `CLOCK_TAI`) sees a set as the process next
+    looks at its timers, where Linux fires it as the clock is set. When the host is
     suspended, a `CLOCK_BOOTTIME` timerfd's expiry that an epoll notices
     later is placed on its ready list by how far the timer's clock was
     ahead of the monotonic one when it was last looked at, where Linux

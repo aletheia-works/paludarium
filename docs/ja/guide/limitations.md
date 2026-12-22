@@ -1455,17 +1455,14 @@ paludarium は、まだ若いプロジェクトです。次のことは、今は
     Linux はティックごとにその速さへ近づけます。実装中のこと：`STA_PLL` のもとでの
     `ADJ_OFFSET`（NTP の PLL と FLL）と `adjtime` のオフセットによる少しずつの調整（保たれて
     返りますが、時計は動かしません）と、`maxerror` の毎秒の増加。
-  - ホストの realtime の時計の設定にそのときに気づくのは、Linux と macOS のホストだけです。
-    ほかのホストでは、タイマーを見るときに realtime の時計と単調時計を比べて気づくので、1 ms
-    （`Date.now()` と `performance.now()` がミリ秒で数える WebAssembly では 2 ms）未満の設定や、
-    前に見てからの時間の 1000 分の 1 未満の設定には気づきません。Linux はどの設定でも
-    `TFD_TIMER_CANCEL_ON_SET` の timerfd を取り消します。ブラウザーはページに時計の設定を
-    知らせないので、WebAssembly は比べる形のままです。Windows では、ホスト自身の
-    設定の知らせを使う予定です。realtime の時計で持つ POSIX タイマー（絶対時刻のものと、
-    `CLOCK_REALTIME_ALARM` か `CLOCK_TAI` の相対時刻のもの）は、Linux と macOS のホストでは
-    ホストが設定を知らせたときに気づきます。Windows では、動いている間ホストのスレッドが
-    10 ms ごとに時計を見るので、設定に 10 ms 以内に気づきます。そのスレッドのない WebAssembly
-    では、プロセスが次にタイマーを見るときに気づきます。Linux は時計が設定されたときに満了させます。ホストが
+  - ホストの realtime の時計の設定には、Linux、macOS、Windows ではホストが知らせたときに
+    気づきます。ブラウザーはページに時計の設定を知らせないので、WebAssembly では、タイマーを
+    見るときに realtime の時計と単調時計を比べて気づきます。そのため、2 ms（`Date.now()` と
+    `performance.now()` はミリ秒で数えます）未満の設定や、前に見てからの時間の 1000 分の 1
+    未満の設定には気づきません。Linux はどの設定でも `TFD_TIMER_CANCEL_ON_SET` の timerfd を
+    取り消します。realtime の時計で持つ POSIX タイマー（絶対時刻のものと、
+    `CLOCK_REALTIME_ALARM` か `CLOCK_TAI` の相対時刻のもの）も、WebAssembly ではプロセスが次に
+    タイマーを見るときに気づきます。Linux は時計が設定されたときに満了させます。ホストが
     サスペンドしたとき、epoll が後で気づいた `CLOCK_BOOTTIME` の timerfd の満了は、前に見たときに
     タイマーの時計が単調時計からどれだけ進んでいたかで準備リストに並べますが、Linux はその時刻に
     並べます。実装中です。ゲストも CI の

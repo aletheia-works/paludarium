@@ -414,14 +414,15 @@ pub(crate) fn native_wait(
 /// The sets of the host's realtime clock. On Linux a host thread reads a
 /// timerfd armed with `TFD_TIMER_CANCEL_ON_SET`, which each set cancels;
 /// on macOS one waits for the Mach notice of each change of the calendar
-/// clock. Either way a look costs nothing and sees every set Linux counts,
-/// a resume from suspension among them. Elsewhere, where that thread
+/// clock; on Windows a hidden window of its own is sent `WM_TIMECHANGE`.
+/// Each way a look costs nothing and sees every set Linux counts, a resume
+/// from suspension among them. Elsewhere, where that thread
 /// cannot start, and once it has ended, each look compares the clocks
 /// ([`RealtimeSets::look`]).
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn native_realtime_sets() -> &'static crate::RealtimeSets {
     static SETS: crate::RealtimeSets = crate::RealtimeSets::new();
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
     let watching = {
         static WATCHING: AtomicBool = AtomicBool::new(false);
         static STARTED: std::sync::Once = std::sync::Once::new();
@@ -430,7 +431,7 @@ pub(crate) fn native_realtime_sets() -> &'static crate::RealtimeSets {
         });
         WATCHING.load(Ordering::SeqCst)
     };
-    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
     let watching = false;
     seen(&SETS, watching)
 }
@@ -445,9 +446,9 @@ fn seen(sets: &'static crate::RealtimeSets, watching: bool) -> &'static crate::R
 }
 /// Clears its flag as it is dropped: as the thread that tells of the sets
 /// ends, however it ends, or as it cannot start.
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
 struct Watching(&'static AtomicBool);
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
 impl Drop for Watching {
     fn drop(&mut self) {
         self.0.store(false, Ordering::SeqCst);
@@ -626,6 +627,152 @@ fn watch_sets(sets: &'static crate::RealtimeSets, watching: &'static AtomicBool)
         .is_ok()
 }
 
+/// Starts the host thread that notes each set of the realtime clock, as
+/// Windows sends `WM_TIMECHANGE` to each top-level window when its time is
+/// set, and `WM_POWERBROADCAST` with `PBT_APMRESUMEAUTOMATIC` on a resume
+/// from sleep, which stops the monotonic clock (the unbiased interrupt
+/// time) but not the system time. The thread's window is a hidden
+/// top-level one, as a message-only window is sent no broadcast; false
+/// where it cannot be made. `watching` is set while the thread runs.
+#[cfg(windows)]
+fn watch_sets(sets: &'static crate::RealtimeSets, watching: &'static AtomicBool) -> bool {
+    use core::ffi::c_void;
+    use std::cell::Cell;
+    // <winuser.h>.
+    const WM_TIMECHANGE: u32 = 0x001E;
+    const WM_POWERBROADCAST: u32 = 0x0218;
+    const PBT_APMRESUMEAUTOMATIC: usize = 0x0012;
+    type WindowProc = unsafe extern "system" fn(*mut c_void, u32, usize, isize) -> isize;
+    /// `WNDCLASSW`.
+    #[repr(C)]
+    struct WindowClass {
+        style: u32,
+        window_proc: WindowProc,
+        class_extra: i32,
+        window_extra: i32,
+        instance: *mut c_void,
+        icon: *mut c_void,
+        cursor: *mut c_void,
+        background: *mut c_void,
+        menu_name: *const u16,
+        class_name: *const u16,
+    }
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetModuleHandleW(name: *const u16) -> *mut c_void;
+    }
+    #[link(name = "user32")]
+    unsafe extern "system" {
+        fn RegisterClassW(class: *const WindowClass) -> u16;
+        fn CreateWindowExW(
+            extended_style: u32,
+            class_name: *const u16,
+            window_name: *const u16,
+            style: u32,
+            x: i32,
+            y: i32,
+            width: i32,
+            height: i32,
+            parent: *mut c_void,
+            menu: *mut c_void,
+            instance: *mut c_void,
+            param: *mut c_void,
+        ) -> *mut c_void;
+        fn GetMessageW(message: *mut c_void, window: *mut c_void, first: u32, last: u32) -> i32;
+        fn DispatchMessageW(message: *const c_void) -> isize;
+        fn DefWindowProcW(window: *mut c_void, message: u32, w: usize, l: isize) -> isize;
+    }
+    thread_local! {
+        /// The sets the window of this thread notes.
+        static TOLD: Cell<Option<&'static crate::RealtimeSets>> = const { Cell::new(None) };
+    }
+    unsafe extern "system" fn told(window: *mut c_void, message: u32, w: usize, l: isize) -> isize {
+        let resumed = message == WM_POWERBROADCAST && w == PBT_APMRESUMEAUTOMATIC;
+        if (message == WM_TIMECHANGE || resumed)
+            && let Some(sets) = TOLD.get()
+            && let Some((at, offset)) = read_offset()
+        {
+            sets.note(at, offset);
+        }
+        // SAFETY: the arguments are those Windows called the procedure with.
+        unsafe { DefWindowProcW(window, message, w, l) }
+    }
+    let (started, start) = std::sync::mpsc::sync_channel(1);
+    let ending = Watching(watching);
+    let spawned = std::thread::Builder::new()
+        .name("realtime sets".into())
+        .spawn(move || {
+            let _ending = ending;
+            let name: Vec<u16> = "paludarium realtime sets\0".encode_utf16().collect();
+            // SAFETY: no name asks for the program's own module.
+            let instance = unsafe { GetModuleHandleW(std::ptr::null()) };
+            let class = WindowClass {
+                style: 0,
+                window_proc: told,
+                class_extra: 0,
+                window_extra: 0,
+                instance,
+                icon: std::ptr::null_mut(),
+                cursor: std::ptr::null_mut(),
+                background: std::ptr::null_mut(),
+                menu_name: std::ptr::null(),
+                class_name: name.as_ptr(),
+            };
+            // SAFETY: the class and its name live through the call. A class
+            // already registered (by another watcher in this process) fails
+            // here and serves the window below as it is.
+            unsafe { RegisterClassW(&raw const class) };
+            // SAFETY: the class name is live and registered; a window with
+            // no parent and no visible style is a hidden top-level one.
+            let window = unsafe {
+                CreateWindowExW(
+                    0,
+                    name.as_ptr(),
+                    std::ptr::null(),
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    instance,
+                    std::ptr::null_mut(),
+                )
+            };
+            // The clocks are read once the window is made, from which on
+            // it is sent every set: one between the two is counted, though
+            // the offset already has it, rather than missed.
+            let offset = if window.is_null() {
+                None
+            } else {
+                read_offset()
+            };
+            let Some((at, offset)) = offset else {
+                let _ = started.send(false);
+                return;
+            };
+            sets.start(at, offset);
+            TOLD.set(Some(sets));
+            watching.store(true, Ordering::SeqCst);
+            let _ = started.send(true);
+            // Room for a `MSG`, aligned as one.
+            let mut message = [0usize; 8];
+            loop {
+                // SAFETY: the buffer is live, aligned and larger than a
+                // `MSG`; the thread's own messages are taken into it.
+                let got =
+                    unsafe { GetMessageW(message.as_mut_ptr().cast(), std::ptr::null_mut(), 0, 0) };
+                if got <= 0 {
+                    return;
+                }
+                // SAFETY: the message is the one just taken.
+                unsafe { DispatchMessageW(message.as_ptr().cast()) };
+            }
+        });
+    spawned.is_ok() && start.recv() == Ok(true)
+}
+
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod tests {
     use super::*;
@@ -657,7 +804,7 @@ mod tests {
     /// starts, from the offset as it is, and notes none while the clock
     /// runs on: a set it notes moved the offset, as a time daemon's step
     /// of the host's clock does.
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
     #[test]
     fn the_host_tells_of_the_sets_of_its_realtime_clock() {
         let sets: &'static crate::RealtimeSets = Box::leak(Box::new(crate::RealtimeSets::new()));
@@ -690,14 +837,40 @@ mod tests {
     /// Each set of the host's realtime clock is told as it is made, a set
     /// by less than the 1 ms a comparison of the clocks needs among them,
     /// with the offset it leaves; nothing looks at the clocks meanwhile.
-    /// It sets the clock, by an hour and by 500 µs each way, and puts it
-    /// back however it ends: run only as root on a machine made for the
-    /// run, with `PALUDARIUM_CLOCK_SETS=1`.
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    /// It sets the clock, by an hour and by 500 µs each way (Windows sets
+    /// whole milliseconds, so there by up to 1 ms more or less), and puts
+    /// it back however it ends: run only as root (an administrator on
+    /// Windows) on a machine made for the run, with
+    /// `PALUDARIUM_CLOCK_SETS=1`.
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
     #[test]
     #[ignore = "sets the host's realtime clock: run only as root on a throwaway machine"]
     fn a_set_of_the_host_s_realtime_clock_is_told_as_it_is_made() {
         /// Moves the realtime clock by `by` microseconds.
+        #[cfg(windows)]
+        fn move_clock(by: i64) {
+            /// `SYSTEMTIME`.
+            #[repr(C)]
+            struct SystemTime([u16; 8]);
+            #[link(name = "kernel32")]
+            unsafe extern "system" {
+                fn FileTimeToSystemTime(file: *const u64, system: *mut SystemTime) -> i32;
+                fn SetSystemTime(system: *const SystemTime) -> i32;
+            }
+            // A `FILETIME` counts 100 ns from 1601.
+            const FROM_1601: i64 = 116_444_736_000_000_000;
+            let now = native_clock(ClockId::Realtime).unwrap() as i64 / 100;
+            let file = (now + by * 10 + FROM_1601) as u64;
+            let mut system = SystemTime([0; 8]);
+            // SAFETY: both pointers are live and aligned for the call.
+            let converted = unsafe { FileTimeToSystemTime(&raw const file, &raw mut system) };
+            assert_ne!(converted, 0, "{}", std::io::Error::last_os_error());
+            // SAFETY: `system` is a live SYSTEMTIME, in UTC.
+            let set = unsafe { SetSystemTime(&raw const system) };
+            assert_ne!(set, 0, "SetSystemTime: {}", std::io::Error::last_os_error());
+        }
+        /// Moves the realtime clock by `by` microseconds.
+        #[cfg(unix)]
         fn move_clock(by: i64) {
             let now = native_clock(ClockId::Realtime).unwrap() as i64 / 1000 + by;
             let to = libc::timeval {

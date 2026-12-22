@@ -434,6 +434,27 @@ pub(super) fn mapped_open_file(
         .map_or(name.clone(), <[u8]>::to_vec);
     Some(d)
 }
+/// Lets the shared memory whose file `d` is, about to be opened through its
+/// link in `map_files`, end where that file does from now on: only such an
+/// open can make it shorter.
+pub(super) fn ends_as_its_file(c: &Context<'_>, d: &super::Descriptor) {
+    let any = d.file.as_any();
+    let memfd = any.and_then(|any| any.downcast_ref::<crate::memfd::Memfd>());
+    let Some((memory, _)) = memfd.and_then(crate::memfd::Memfd::memory) else {
+        return;
+    };
+    let gave = crate::shared_memory::end(&memory).is_some_and(|end| memory.end_at(end));
+    if gave {
+        for view in c
+            .processes
+            .pids()
+            .into_iter()
+            .filter_map(|pid| c.processes.view(pid))
+        {
+            view.group.memory_barrier();
+        }
+    }
+}
 /// The link's `stat` in `map_files`: 0400, with 0200 when its file is open
 /// for writing, as Linux's `proc_map_files_instantiate` gives it from the
 /// file's `f_mode`, and of size 64. Shared anonymous memory's file is open

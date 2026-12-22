@@ -23341,23 +23341,23 @@ static void ml_follow(const char *label, unsigned char *mapped, size_t length, i
     }
     fflush(stdout);
 }
-/* A segment made shorter through its link has no page past the end in a
+/* Memory made shorter through its link has no page past the end in a
    mapping made before (EFAULT to write from), and zeros there once it grows
    again. */
-static void ml_shorten(unsigned char *mapped, size_t length) {
+static void ml_shorten(const char *label, unsigned char *mapped, size_t length) {
     char link[96];
     int out[2];
     mf_name(link, sizeof link, mapped, length);
     int fd = open(link, O_RDWR | O_CLOEXEC);
     if (fd < 0 || pipe(out)) {
-        printf("shorten: errno=%d\n", errno);
+        printf("%s: shorten errno=%d\n", label, errno);
         return;
     }
     mapped[0] = mapped[4096] = 7;
     static const off_t sizes[] = {4096, 8192};
     for (size_t i = 0; i < 2; i++) {
         int set = ftruncate(fd, sizes[i]);
-        printf("shorten: ftruncate=%d", set);
+        printf("%s: ftruncate=%d", label, set);
         for (size_t at = 0; at < length; at += 4096) {
             errno = 0;
             long n = write(out[1], mapped + at, 1);
@@ -23370,6 +23370,56 @@ static void ml_shorten(unsigned char *mapped, size_t length) {
     close(out[1]);
     close(fd);
 }
+/* Threads of this process and of a child that keep writing the memory's
+   second page as its file is made shorter: each gets SIGBUS, and none of
+   their stores is there once the file grows again. */
+static __thread sigjmp_buf ml_bus;
+static void ml_on_bus(int signal) {
+    (void)signal;
+    siglongjmp(ml_bus, 1);
+}
+static void *ml_writer(void *at) {
+    volatile unsigned long *word = at;
+    if (!sigsetjmp(ml_bus, 1))
+        for (;;) ++*word;
+    return NULL;
+}
+static void ml_shorten_used(unsigned char *mapped, size_t length) {
+    char link[96];
+    mf_name(link, sizeof link, mapped, length);
+    int fd = open(link, O_RDWR | O_CLOEXEC);
+    volatile unsigned long *words = (void *)(mapped + 4096);
+    words[0] = words[1] = words[2] = 0;
+    struct sigaction action = {.sa_handler = ml_on_bus}, old;
+    sigaction(SIGBUS, &action, &old);
+    fflush(stdout);
+    pid_t child = fork();
+    pthread_t thread;
+    if (!child) {
+        if (pthread_create(&thread, NULL, ml_writer, (void *)&words[1])) _exit(1);
+        ml_writer((void *)&words[2]);
+        pthread_join(thread, NULL);
+        _exit(0);
+    }
+    if (fd < 0 || child < 0 || pthread_create(&thread, NULL, ml_writer, (void *)&words[0])) {
+        printf("used: errno=%d\n", errno);
+        exit(94);
+    }
+    int started = 0;
+    for (int i = 0; i < 20000 && !started; i++) {
+        usleep(1000);
+        started = words[0] > 20000 && words[1] > 20000 && words[2] > 20000;
+    }
+    int set = ftruncate(fd, 4096), status = 0;
+    pthread_join(thread, NULL);
+    waitpid(child, &status, 0);
+    int grown = ftruncate(fd, (off_t)length);
+    printf("used: started=%d ftruncate=%d ended=%d grown=%d", started, set,
+           WIFEXITED(status) ? WEXITSTATUS(status) : -WTERMSIG(status), grown);
+    printf(" words=%lu,%lu,%lu\n", words[0], words[1], words[2]);
+    sigaction(SIGBUS, &old, NULL);
+    close(fd);
+}
 static int proc_map_files_links_case(void) {
     size_t page = 4096;
     unsigned char *anon = mmap(NULL, 2 * page, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
@@ -23380,7 +23430,10 @@ static int proc_map_files_links_case(void) {
     if (id >= 0) shmctl(id, IPC_RMID, NULL);
     if (segment == MAP_FAILED) return 91;
     ml_follow("sysv", segment, 2 * page, 1);
-    ml_shorten(segment, 2 * page);
+    ml_shorten("sysv", segment, 2 * page);
+    ml_shorten("anonymous", anon, 2 * page);
+    ml_shorten_used(anon, 2 * page);
+    ml_shorten_used(segment, 2 * page);
     /* struct io_uring_params: 120 bytes, flags at 8. */
     unsigned char params[120] = {0};
     int ring = (int)syscall(SYS_io_uring_setup, 4u, params);

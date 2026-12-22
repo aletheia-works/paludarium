@@ -11835,6 +11835,31 @@ mod proc_other {
             assert_eq!(call(3, [fd, 0, 0, 0]), 0);
         }
     }
+    /// Shared anonymous memory made shorter through its link has no page past
+    /// the end in the mappings made before that, and zeros there once it
+    /// grows again.
+    #[test]
+    fn shared_memory_made_shorter_ends_in_its_mappings() {
+        let (mut k, mut t, m) = setup();
+        let args = [0, 8192, 3, 0x21, u64::MAX, 0];
+        let at = syscall(&mut k, &mut t, &m, 9, args);
+        for page in [0, 4096] {
+            m.write_u64(GuestAddr(at + page), 0x1111).unwrap();
+            assert_eq!(m.read_u64(GuestAddr(at + page)).unwrap(), 0x1111);
+        }
+        let link = format!("/proc/self/map_files/{at:x}-{:x}\0", at + 8192);
+        m.write(GuestAddr(DATA), link.as_bytes()).unwrap();
+        let fd = syscall(&mut k, &mut t, &m, 2, [DATA, 2, 0, 0, 0, 0]);
+        assert!(fd < 1024, "{fd:#x}");
+        let mut resize = |size| syscall(&mut k, &mut t, &m, 77, [fd, size, 0, 0, 0, 0]);
+        assert_eq!(m.read_u64(GuestAddr(at + 4096)).unwrap(), 0x1111);
+        assert_eq!(resize(4096), 0);
+        assert_eq!(m.read_u64(GuestAddr(at)).unwrap(), 0x1111);
+        assert!(m.read_u64(GuestAddr(at + 4096)).unwrap_err().bus);
+        assert!(m.write_u64(GuestAddr(at + 4096), 1).unwrap_err().bus);
+        assert_eq!(resize(8192), 0);
+        assert_eq!(m.read_u64(GuestAddr(at + 4096)).unwrap(), 0);
+    }
     /// A System V segment made shorter through its link has no page past the
     /// end in the mappings made before that, and zeros there once it grows
     /// again; a new `shmat` maps what is there.

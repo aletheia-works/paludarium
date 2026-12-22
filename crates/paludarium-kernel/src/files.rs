@@ -12882,6 +12882,7 @@ fn open_path(
                 return Err(Errno::EEXIST);
             }
             let d = tasks::mapped_open_file(&task, &vma).ok_or(Errno::ENOENT)?;
+            tasks::ends_as_its_file(c, &d);
             let holder = tasks::holder(&task).ok_or(Errno::ENOENT)?;
             return reopen_descriptor(c, &holder, d, flags, mode);
         }

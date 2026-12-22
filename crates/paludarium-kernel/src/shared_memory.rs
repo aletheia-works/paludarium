@@ -24,8 +24,9 @@ const EFBIG: Errno = Errno(27);
 struct Made {
     name: Arc<[u8]>,
     inode: u64,
-    /// How long it is, which the mappings of a System V segment look at
-    /// ([`end`]).
+    /// How long it is, which the memory's mappings look at ([`end`]): a
+    /// System V segment's always, others once the file is opened
+    /// ([`SharedPages::end_at`]).
     size: Arc<FileSize>,
     owner: (u32, u32),
     at: i128,
@@ -109,6 +110,9 @@ impl Contents {
     fn resized(&self, size: u64) {
         let end = end(&self.memory);
         let shrank = end.as_ref().is_some_and(|end| end.set(size));
+        if shrank {
+            self.memory.shortened();
+        }
         self.memory.zero(size, u64::MAX);
         if let Some(end) = end.filter(|_| shrank) {
             end.count_shrink();

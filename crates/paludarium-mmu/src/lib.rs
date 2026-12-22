@@ -2507,7 +2507,38 @@ pub struct SharedPages {
     _charge: Option<Arc<ShmemCharge>>,
     /// What the kernel keeps of the memory's file ([`Self::file`]).
     file: Arc<OnceLock<Arc<dyn std::any::Any + Send + Sync>>>,
+    /// Where the memory ends, once its file can be made shorter
+    /// ([`Self::end_at`]).
+    end: Arc<OnceLock<MemoryEnd>>,
 }
+
+/// Where shared memory ends, and every space that looked at the
+/// end. What its threads remember of the pages ([`AddressSpaceData::remember`])
+/// has no end to check on each access: once the memory is shorter, their
+/// epochs move on ([`SharedPages::shortened`]).
+struct MemoryEnd {
+    size: Arc<FileSize>,
+    spaces: Mutex<Vec<Weak<Mutex<AddressSpaceData>>>>,
+}
+
+impl MemoryEnd {
+    /// The size now, for `space`, whose lock the caller holds until it is
+    /// done with what it does within that size: `space` is here before the
+    /// size is read, so a shortening either is seen or waits for the lock.
+    fn size_for(&self, space: &Weak<Mutex<AddressSpaceData>>) -> u64 {
+        let mut spaces = self.spaces.lock().unwrap_or_else(PoisonError::into_inner);
+        if !spaces.iter().any(|known| known.ptr_eq(space)) {
+            spaces.retain(|known| known.strong_count() > 0);
+            spaces.push(space.clone());
+        }
+        drop(spaces);
+        self.size.get()
+    }
+}
+
+/// Whether any memory was given an end of its own ([`SharedPages::end_at`]):
+/// only then does an access to shared memory look for one.
+static ENDED: AtomicBool = AtomicBool::new(false);
 
 /// Whether a `userfaultfd` ever registered memory for read-write protection
 /// ([`Userfault::RWP`]): only then does anything ask [`SharedPages::frees`].
@@ -2536,6 +2567,34 @@ impl SharedPages {
             source: None,
             _charge: None,
             file: Arc::default(),
+            end: Arc::default(),
+        }
+    }
+    /// Lets the memory end at `size`, which may change from now on: an
+    /// access to a page wholly past it is a bus error, as one past the end
+    /// of a file. Whether this call gave the end, after which each space
+    /// that may map the memory needs an [`AddressSpace::barrier`], as what
+    /// its threads remember of the pages has no end to check. Memory with a
+    /// source ends where that does too.
+    pub fn end_at(&self, size: Arc<FileSize>) -> bool {
+        let spaces = Mutex::default();
+        let gave = self.end.set(MemoryEnd { size, spaces }).is_ok();
+        ENDED.store(true, Ordering::SeqCst);
+        gave
+    }
+    /// The size [`Self::end_at`] gave is smaller now: once this returns, no
+    /// thread of any space reaches a page past it, and no store to one is
+    /// under way. The caller holds no space's lock.
+    pub fn shortened(&self) {
+        let Some(end) = self.end.get() else {
+            return;
+        };
+        let spaces = end.spaces.lock().unwrap_or_else(PoisonError::into_inner);
+        let spaces: Vec<_> = spaces.iter().filter_map(Weak::upgrade).collect();
+        for space in spaces {
+            // The lock waits for the stores that take it, and moving the
+            // epoch on for those that do not.
+            lock_data(&space).code.bump_epoch();
         }
     }
     /// What the kernel keeps of the file the memory is, which every clone
@@ -3785,6 +3844,8 @@ impl Watchers {
 /// their contents.
 struct AddressSpaceData {
     id: u64,
+    /// The data itself, as its [`AddressSpace`] holds it ([`MemoryEnd`]).
+    this: Weak<Mutex<AddressSpaceData>>,
     directory: RwLock<Directory>,
     /// The code generation and the layout ([`CodeCounters`]), shared with
     /// the [`AddressSpace`] so that it can read them without the locks.
@@ -3969,6 +4030,7 @@ impl AddressSpaceData {
     #[must_use]
     pub fn new() -> Self {
         AddressSpaceData {
+            this: Weak::new(),
             id: NEXT_ADDRESS_SPACE_ID.fetch_add(1, Ordering::Relaxed),
             directory: RwLock::new(BTreeMap::new()),
             shared: BTreeMap::new(),
@@ -4640,6 +4702,9 @@ impl AddressSpaceData {
         if let Some((source, offset)) = self.file_at(page) {
             return Some(source.size().is_none_or(|size| offset < size));
         }
+        if self.past_memory_end(page) {
+            return Some(false);
+        }
         if lookup(&self.read_directory(), page).is_some() {
             return Some(true);
         }
@@ -4983,12 +5048,29 @@ impl AddressSpaceData {
         (ScanWalk { regions, stop }, protect)
     }
     /// Whether the file mapping page at `page` lies wholly past the end of
-    /// its file.
+    /// its file, or one of shared memory past the end it was given.
     fn past_file_end(&self, page: u64) -> bool {
         self.file_at(page).is_some_and(|(source, offset)| {
             source
                 .size()
                 .is_some_and(|size| offset >= size.div_ceil(PAGE_SIZE) * PAGE_SIZE)
+        }) || self.past_memory_end(page)
+    }
+    /// The end the shared memory at `page` was given
+    /// ([`SharedPages::end_at`]), and the page's offset in it.
+    fn memory_end(&self, page: u64) -> Option<(&MemoryEnd, u64)> {
+        if !ENDED.load(Ordering::SeqCst) {
+            return None;
+        }
+        let shared = self.shared_at(page)?;
+        let end = shared.pages.end.get()?;
+        Some((end, page.wrapping_add(shared.shift)))
+    }
+    /// Whether the page of shared memory at `page` lies wholly past the end
+    /// it was given.
+    fn past_memory_end(&self, page: u64) -> bool {
+        self.memory_end(page).is_some_and(|(end, offset)| {
+            offset >= end.size_for(&self.this).div_ceil(PAGE_SIZE) * PAGE_SIZE
         })
     }
     /// Reads its file into the new file mapping page `entry` at `page`, which
@@ -5646,7 +5728,7 @@ impl AddressSpaceData {
                 },
                 |p| p.file,
             );
-            if file && self.past_file_end(page) {
+            if file && self.past_file_end(page) || self.past_memory_end(page) {
                 return Err(Fault {
                     bus: true,
                     ..fault(at)
@@ -5792,6 +5874,9 @@ impl AddressSpaceData {
                     shrinks: (!p.cache).then_some(p.shrinks),
                 })
             }
+            // The end is not checked again: a shortening makes the threads
+            // forget the page ([`MemoryEnd`]).
+            _ if self.past_memory_end(page) => return,
             _ => None,
         };
         // The lock is held, so the epoch is the one the entry is valid at.
@@ -10839,6 +10924,10 @@ impl MemoryView {
             .vma_from(addr)?;
         vma.file.filter(|file| file.source).and(source)
     }
+    /// [`AddressSpace::barrier`] of the space, if it is still there.
+    pub fn barrier(&self) {
+        self.with_data(|data| data.code.bump_epoch());
+    }
     /// The shared memory a mapping shows at `addr` ([`SharedPages::alone`]),
     /// if a shared mapping holds it.
     #[must_use]
@@ -11401,11 +11490,14 @@ impl AddressSpace {
     pub fn new() -> Self {
         Self::with_data(AddressSpaceData::new(), Arc::default())
     }
-    fn with_data(data: AddressSpaceData, serialization: Arc<SpaceMutex>) -> Self {
+    fn with_data(mut data: AddressSpaceData, serialization: Arc<SpaceMutex>) -> Self {
         Self {
             out_of_memory: Arc::clone(&data.out_of_memory),
             code: Arc::clone(&data.code),
-            data: Arc::new(Mutex::new(data)),
+            data: Arc::new_cyclic(|this| {
+                data.this = Weak::clone(this);
+                Mutex::new(data)
+            }),
             serialization,
             membarrier: AtomicU32::new(0),
             ldt: Mutex::new(Vec::new()),
@@ -13350,6 +13442,105 @@ mod tests {
             })
             .unwrap();
         assert_eq!(written, [(0, b"shm!".to_vec())]);
+    }
+
+    /// Shared memory given an end is a bus error past it, for a page this
+    /// thread remembered before, in a fork too, and zeros once it grows.
+    #[test]
+    fn shared_memory_given_an_end_is_a_bus_error_past_it() {
+        let space = AddressSpace::new();
+        let at = space
+            .map_shared(
+                None,
+                2 * PAGE_SIZE,
+                Prot::READ_WRITE,
+                MappingKind::Anonymous,
+            )
+            .unwrap();
+        let pages = SharedPages::new();
+        space
+            .share_pages(at, 2 * PAGE_SIZE, &pages, 0, SharedWrites::Allowed)
+            .unwrap();
+        let last = GuestAddr(at.0 + PAGE_SIZE);
+        for _ in 0..2 {
+            space.write_u64(last, 7).unwrap();
+            assert_eq!(space.read_u64(last).unwrap(), 7);
+        }
+        let child = space.fork().unwrap();
+        let size = Arc::new(FileSize::new(2 * PAGE_SIZE));
+        assert!(pages.end_at(Arc::clone(&size)));
+        assert!(!pages.end_at(Arc::clone(&size)));
+        for space in [&space, &child] {
+            space.barrier();
+            assert_eq!(space.read_u64(last).unwrap(), 7);
+        }
+        size.set(1);
+        pages.shortened();
+        pages.zero(1, u64::MAX);
+        for space in [&space, &child] {
+            assert_eq!(space.read_u64(at).unwrap(), 0);
+            assert!(space.read_u64(last).unwrap_err().bus);
+            assert!(space.write_u64(last, 1).unwrap_err().bus);
+        }
+        size.set(2 * PAGE_SIZE);
+        for space in [&space, &child] {
+            assert_eq!(space.read_u64(last).unwrap(), 0);
+        }
+    }
+
+    /// Threads of two spaces that keep reading and writing shared memory,
+    /// the second thread of the space that maps it and one of a fork: once
+    /// the memory is shorter, no store of theirs lands past its end, and
+    /// their next access is a bus error.
+    #[test]
+    fn no_thread_or_fork_reaches_shared_memory_made_shorter() {
+        for round in 0..50 {
+            let space = AddressSpace::new();
+            let at = space
+                .map_shared(None, PAGE_SIZE, Prot::READ_WRITE, MappingKind::Anonymous)
+                .unwrap();
+            let pages = SharedPages::new();
+            space
+                .share_pages(at, PAGE_SIZE, &pages, 0, SharedWrites::Allowed)
+                .unwrap();
+            space.write_u64(at, 1).unwrap();
+            let child = space.fork().unwrap();
+            let size = Arc::new(FileSize::new(PAGE_SIZE));
+            pages.end_at(Arc::clone(&size));
+            space.barrier();
+            child.barrier();
+            let ready = std::sync::Barrier::new(4);
+            std::thread::scope(|scope| {
+                for (n, space) in [&space, &space, &child].into_iter().enumerate() {
+                    let ready = &ready;
+                    scope.spawn(move || {
+                        // Words of their own, over both a load and a store.
+                        let at = GuestAddr(at.0 + 8 * n as u64);
+                        space.write_u64(at, 7).unwrap();
+                        ready.wait();
+                        let end = std::time::Instant::now() + std::time::Duration::from_secs(10);
+                        while space.read_u64(at).is_ok() && space.write_u64(at, 7).is_ok() {
+                            let late = std::time::Instant::now() > end;
+                            assert!(!late, "{round} {n}: not told");
+                        }
+                        assert!(space.read_u64(at).unwrap_err().bus, "{round} {n}");
+                        assert!(space.write_u64(at, 7).unwrap_err().bus, "{round} {n}");
+                    });
+                }
+                ready.wait();
+                for _ in 0..round * 20 {
+                    std::hint::spin_loop();
+                }
+                size.set(0);
+                pages.shortened();
+                pages.zero(0, u64::MAX);
+                for _ in 0..100 {
+                    let mut bytes = [1; 24];
+                    pages.load(0, &mut bytes);
+                    assert_eq!(bytes, [0; 24], "{round}");
+                }
+            });
+        }
     }
 
     #[test]

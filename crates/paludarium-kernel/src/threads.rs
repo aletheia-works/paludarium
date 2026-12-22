@@ -522,6 +522,21 @@ impl ThreadGroup {
                 .unwrap_or_else(PoisonError::into_inner)
                 .is_none()
     }
+    /// [`paludarium_mmu::MemoryView::barrier`] of each address space its
+    /// threads run in.
+    pub(crate) fn memory_barrier(&self) {
+        let memories: Vec<_> = {
+            let tasks = self.tasks();
+            let public = tasks
+                .by_tid
+                .values()
+                .filter_map(|task| task.public.as_ref());
+            public.filter_map(|public| public.memory.clone()).collect()
+        };
+        for memory in memories {
+            memory.barrier();
+        }
+    }
     /// The address spaces its threads run in, as they last published them.
     pub(crate) fn memory_identities(&self) -> Vec<usize> {
         self.tasks()

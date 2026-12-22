@@ -1435,6 +1435,9 @@ impl Kernel {
         let group = Arc::new(ThreadGroup::default());
         group.watch(&files.readiness.deadlines);
         files.opener = files::Opener::new(&group, 1);
+        // The credentials the first program runs with, which the files it
+        // inherits were not opened with.
+        group.set_keyrings(1, keys::Keyrings::default());
         let mut processes = Processes::new(group.clone());
         // The pages of `/dev/shm`'s files, which the files' first table
         // made, are the machine's charges.

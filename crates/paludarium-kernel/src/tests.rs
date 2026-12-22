@@ -2601,6 +2601,24 @@ fn o_tmpfile_makes_a_file_with_no_name_that_linkat_names() {
         -2i64 as u64
     );
 }
+/// The first program's thread links a file by a descriptor it opened with
+/// the credentials it still has, and without `CAP_DAC_READ_SEARCH` not one
+/// it opened before it changed them.
+#[test]
+fn the_first_thread_links_the_file_it_opened_itself() {
+    let mut f = fixture();
+    f.mem.write(GuestAddr(DATA), b"/\0\0").unwrap();
+    f.mem.write(GuestAddr(DATA + 0x10), b"/one\0").unwrap();
+    f.mem.write(GuestAddr(DATA + 0x20), b"/two\0").unwrap();
+    f.thread.state.credentials.effective &= !(1 << 2);
+    // O_TMPFILE with O_RDWR.
+    let fd = f.ret(2, &[DATA, 0o20200002, 0o600]);
+    assert!(fd < 1 << 32, "{fd:#x}");
+    let link = |f: &mut Fixture, to| f.ret(265, &[fd, DATA + 1, -100i64 as u64, to, 0x1000]);
+    assert_eq!(link(&mut f, DATA + 0x10), 0);
+    f.kernel.group.own_keyrings(1);
+    assert_eq!(link(&mut f, DATA + 0x20), errno(Errno::ENOENT));
+}
 #[test]
 fn proc_fd_links_open_again_or_refuse() {
     let mut f = fixture();

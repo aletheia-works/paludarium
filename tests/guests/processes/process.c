@@ -43297,6 +43297,172 @@ static int procm_inner(void) {
     rmdir(dir);
     return 0;
 }
+static void pmode_show(const char *what, const char *root, const char *name) {
+    char path[300];
+    struct stat st = {0};
+    snprintf(path, sizeof path, "%s%s", root, name);
+    int r = procm_result(lstat(path, &st));
+    printf("%s %s: %d %o %u:%u set=%d\n", what, *name ? name : "/", r, st.st_mode, st.st_uid,
+           st.st_gid, st.st_mtime == 1001);
+}
+/* Runs as `uid`: what `root`'s files give it. */
+static void pmode_as(const char *who, uid_t uid, gid_t gid, const char *root) {
+    fflush(stdout);
+    pid_t pid = fork();
+    if (!pid) {
+        char file[300], msg[300];
+        struct stat st;
+        struct timespec times[2] = {{1000, 0}, {1001, 0}};
+        snprintf(file, sizeof file, "%s/execdomains", root);
+        snprintf(msg, sizeof msg, "%s/sysvipc/msg", root);
+        int up = open(root, O_PATH | O_DIRECTORY);
+        if (setgroups(0, NULL) || setresgid(gid, gid, gid) || setresuid(uid, uid, uid)) _exit(1);
+        printf("%s open=%d", who, procm_result(open(file, O_RDONLY) < 0));
+        printf(" O_PATH=%d", procm_result(open(file, O_PATH) < 0));
+        printf(" access=%d", procm_result(access(file, R_OK)));
+        printf(" stat=%d", procm_result(stat(msg, &st)));
+        printf(" at=%d", procm_result(fstatat(up, "execdomains", &st, 0)));
+        printf(" list=%d", procm_result(open(root, O_RDONLY | O_DIRECTORY) < 0));
+        printf(" chmod=%d", procm_result(chmod(file, 0604)));
+        printf(" times=%d", procm_result(utimensat(AT_FDCWD, file, times, 0)));
+        printf(" chown=%d\n", procm_result(chown(file, 0, -1)));
+        fflush(stdout);
+        _exit(0);
+    }
+    waitpid(pid, NULL, 0);
+}
+/* The proc-modes case: a new mode and owner of /proc's own files are kept for
+   the machine, those of the root of a proc file system and its links for that
+   file system, and times for the file system too; they count for other users.
+   All is changed through proc file systems of the case's own, and put back.
+   The machine's /proc keeps its inodes, held open, with the modes they had. */
+static int proc_modes_case(void) {
+    const char *names[] = {"", "/execdomains", "/sysvipc", "/net", "/mounts", "/self", "/sys"};
+    const mode_t modes[] = {0555, 0444, 0555};
+    char a[64], b[64], path[300];
+    snprintf(a, sizeof a, "/tmp/pmode-a-%d", (int)getpid());
+    snprintf(b, sizeof b, "/tmp/pmode-b-%d", (int)getpid());
+    if (unshare(CLONE_NEWNS) || mount(NULL, "/", NULL, MS_REC | MS_PRIVATE, NULL)) return 1;
+    for (int i = 1; i < 5; i++) {
+        snprintf(path, sizeof path, "/proc%s", names[i]);
+        open(path, O_PATH | O_NOFOLLOW | O_CLOEXEC);
+    }
+    mkdir(a, 0755);
+    mkdir(b, 0755);
+    printf("mount=%d\n", procm_result(mount("proc", a, "proc", 0, NULL)));
+    snprintf(path, sizeof path, "%s/execdomains", a);
+    int fd = open(path, O_RDONLY | O_CLOEXEC);
+    struct stat st;
+    printf("chmod=%d", procm_result(chmod(path, 06755)));
+    fstat(fd, &st);
+    printf(" fstat=%o", st.st_mode);
+    printf(" chown=%d", procm_result(chown(path, 11, 12)));
+    fstat(fd, &st);
+    printf(" fstat=%o %u:%u", st.st_mode, st.st_uid, st.st_gid);
+    printf(" fchmod=%d", procm_result(fchmod(fd, 0640)));
+    printf(" fchown=%d", procm_result(fchown(fd, -1, 13)));
+    struct timespec times[2] = {{1000, 0}, {1001, 0}};
+    printf(" futimens=%d\n", procm_result(futimens(fd, times)));
+    snprintf(path, sizeof path, "%s/sysvipc", a);
+    printf("directory chmod=%d", procm_result(chmod(path, 01750)));
+    printf(" chown=%d\n", procm_result(chown(path, 0, 12)));
+    for (int i = 3; i < 6; i++) {
+        snprintf(path, sizeof path, "%s%s", a, names[i]);
+        printf("%s lchown=%d", names[i], procm_result(lchown(path, 11, 12)));
+        printf(" times=%d\n",
+               procm_result(utimensat(AT_FDCWD, path, times, AT_SYMLINK_NOFOLLOW)));
+    }
+    snprintf(path, sizeof path, "%s/sys", a);
+    printf("sysctl chmod=%d", procm_result(chmod(path, 0500)));
+    printf(" chown=%d", procm_result(chown(path, 11, 12)));
+    printf(" times=%d\n", procm_result(utimensat(AT_FDCWD, path, times, 0)));
+    pmode_as("nobody", 65534, 65534, a);
+    pmode_as("owner", 11, 13, a);
+    printf("root chmod=%d", procm_result(chmod(a, 0711)));
+    printf(" chown=%d\n", procm_result(chown(a, 11, 12)));
+    pmode_as("nobody", 65534, 65534, a);
+    printf("root chmod=%d\n", procm_result(chmod(a, 0700)));
+    pmode_as("nobody", 65534, 65534, a);
+    pmode_as("owner", 11, 13, a);
+    printf("mount=%d\n", procm_result(mount("proc", b, "proc", 0, NULL)));
+    for (int i = 0; i < 7; i++) {
+        pmode_show("first", a, names[i]);
+        pmode_show("later", b, names[i]);
+    }
+    for (int i = 0; i < 5; i++) {
+        snprintf(path, sizeof path, "%s%s", a, names[i]);
+        printf("back %d", procm_result(lchown(path, 0, 0)));
+        printf(" %d\n", i < 3 ? procm_result(chmod(path, modes[i])) : 0);
+    }
+    close(fd);
+    umount2(a, 0);
+    umount2(b, 0);
+    rmdir(a);
+    rmdir(b);
+    return 0;
+}
+static void pmode_fstat(const char *what, int fd) {
+    struct stat st = {0};
+    int r = procm_result(fstat(fd, &st));
+    printf(" %s=%d %o %u:%u", what, r, st.st_mode, st.st_uid, st.st_gid);
+}
+/* The proc-net-modes case: the files in /proc/net keep a new mode and owner
+   for their network namespace, one of the case's own here. An open file shows
+   those it was opened with and what is changed through it; what that gives
+   the file's path is printed too. */
+static int proc_net_modes_case(void) {
+    char a[64], path[300];
+    struct stat st;
+    snprintf(a, sizeof a, "/tmp/pnmode-%d", (int)getpid());
+    if (unshare(CLONE_NEWNS | CLONE_NEWNET) || mount(NULL, "/", NULL, MS_REC | MS_PRIVATE, NULL)) return 1;
+    mkdir(a, 0755);
+    printf("mount=%d\n", procm_result(mount("proc", a, "proc", 0, NULL)));
+    snprintf(path, sizeof path, "%s/net/tcp", a);
+    int fd = open("/proc/net/tcp", O_RDONLY | O_CLOEXEC);
+    printf("chmod=%d", procm_result(chmod(path, 06755)));
+    pmode_fstat("open", fd);
+    printf(" chown=%d", procm_result(chown("/proc/net/tcp", 11, 12)));
+    pmode_fstat("open", fd);
+    printf("\n");
+    pmode_show("path", a, "/net/tcp");
+    pmode_show("path", "/proc", "/net/tcp");
+    pmode_show("path", "/proc", "/net/udp");
+    printf("fchown=%d", procm_result(fchown(fd, -1, 13)));
+    pmode_fstat("open", fd);
+    printf("\n");
+    pmode_show("path", "/proc", "/net/tcp");
+    int second = open(path, O_RDONLY | O_CLOEXEC);
+    printf("fchmod=%d", procm_result(fchmod(second, 0640)));
+    pmode_fstat("second", second);
+    pmode_fstat("first", fd);
+    printf("\n");
+    pmode_show("path", "/proc", "/net/tcp");
+    printf("chown=%d\n", procm_result(chown(path, 11, -1)));
+    fflush(stdout);
+    for (int i = 0; i < 2; i++) {
+        uid_t uid = i ? 11 : 65534;
+        pid_t pid = fork();
+        if (!pid) {
+            if (setgroups(0, NULL) || setresgid(uid, uid, uid) || setresuid(uid, uid, uid)) _exit(1);
+            printf("user %u: open=%d", uid, procm_result(open(path, O_RDONLY) < 0));
+            printf(" chmod=%d", procm_result(chmod(path, 0600)));
+            printf(" chown=%d\n", procm_result(chown(path, 0, -1)));
+            fflush(stdout);
+            _exit(0);
+        }
+        waitpid(pid, NULL, 0);
+    }
+    pmode_show("path", a, "/net/tcp");
+    printf("unshare=%d\n", procm_result(unshare(CLONE_NEWNET)));
+    pmode_show("another namespace", a, "/net/tcp");
+    pmode_fstat("open", fd);
+    printf(" stat=%d\n", procm_result(stat(path, &st)));
+    close(fd);
+    close(second);
+    umount2(a, 0);
+    rmdir(a);
+    return 0;
+}
 static int proc_mount_case(void) {
     fflush(stdout);
     pid_t child = fork();
@@ -60889,6 +61055,8 @@ int main(int argc, char **argv) {
     if (!strcmp(mode, "low-segment")) return low_segment_case();
     if (!strcmp(mode, "stat-copy-out")) return stat_copy_out_case();
     if (!strcmp(mode, "listing-copy-out")) return listing_copy_out_case();
+    if (!strcmp(mode, "proc-modes")) return proc_modes_case();
+    if (!strcmp(mode, "proc-net-modes")) return proc_net_modes_case();
     if (!strcmp(mode, "proc-mount")) return proc_mount_case();
     if (!strcmp(mode, "proc-remount")) return proc_remount_case();
     if (!strcmp(mode, "proc-copy")) return proc_copy_case();

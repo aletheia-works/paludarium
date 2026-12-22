@@ -544,10 +544,11 @@ still follow 7.0 and are moving to master
   where Linux 7.4 takes both.
   Only the modification time is kept: their `stat`, like every file's
   here, shows access and change times of 0, where Linux keeps the access
-  time given and sets the change time to the time of each change. A new
-  mode or owner of `/proc` or `/proc`'s system-wide files, which only root
-  may give these files of root's, is `EPERM`, where Linux keeps it, and
-  times set on them are not kept: their `stat` shows the times they had.
+  time given and sets the change time to the time of each change. `/proc`'s
+  own files keep a new mode and owner, and the modification time too. On
+  Linux a proc file system that had already looked at a file shows the mode
+  and owner it had until the file's cached inode goes, where here every one
+  shows the new ones at once, and the times last only as long as that inode.
 - **Access and change times**: `stat` and `statx` give 0 for both, whatever
   the file and its file system, a mounted host directory's too: neither
   `utimensat`, a read nor a change of the file's bytes, mode or owner shows

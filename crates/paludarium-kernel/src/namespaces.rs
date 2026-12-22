@@ -385,6 +385,9 @@ pub(crate) fn host_time(offsets: (i64, i64), id: i32, value: u64) -> u64 {
 pub(crate) struct Sockets {
     pub network: OnceLock<Arc<crate::inet::Network>>,
     pub unix: OnceLock<Arc<crate::unix::Names>>,
+    /// The modes and owners the files in its `/proc/net` were given, by
+    /// their names; the first namespace's too.
+    pub proc_files: Arc<crate::proc_nodes::Nodes>,
 }
 impl std::fmt::Debug for Sockets {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {

@@ -506,6 +506,16 @@ pub(crate) fn walk(
         // as well, as Linux's `may_lookup` does.
         let names = || std::iter::once(&part).chain(pending.iter().rev());
         searched_in_dev(files, creds, &here, names())?;
+        // So are `/proc` and its directories, wherever they are mounted.
+        if let Some(directory) = crate::proc_nodes::directory(files, &here) {
+            permission(creds, &directory, MAY_EXEC)?;
+        }
+        if !pending.is_empty()
+            && let below = join(&[&parts[..], std::slice::from_ref(&part)].concat())
+            && let Some(directory) = crate::proc_nodes::directory(files, &below)
+        {
+            permission(creds, &directory, MAY_EXEC)?;
+        }
         // The kernel's own files are checked where it makes them; a name
         // root added to `/dev`, and what is below it, is walked as on any
         // file system, from `/dev`'s own mode.

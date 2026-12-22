@@ -69,6 +69,8 @@ impl Options {
 pub(crate) struct Super {
     pid: Option<Arc<Namespace>>,
     options: Mutex<Options>,
+    /// What was changed of its root, its links and its files' times.
+    nodes: crate::proc_nodes::Nodes,
 }
 impl Super {
     /// Its options as they are now.
@@ -159,6 +161,7 @@ impl View {
         Super::kept(&Arc::new(Super {
             pid: Some(Arc::clone(pid)),
             options: Mutex::new(options),
+            nodes: crate::proc_nodes::Nodes::default(),
         }))
     }
 }
@@ -180,6 +183,21 @@ pub(crate) fn space(c: &crate::syscalls::Context<'_>) -> Arc<Namespace> {
 /// proc file system it reached, else the kernel's own (`files`').
 pub(crate) fn options(files: &crate::files::Files) -> Options {
     current().map_or_else(|| files.proc_super.options(), |view| view.options())
+}
+/// Runs `f` on what was changed of the files of the `/proc` the running
+/// system call came through ([`crate::proc_nodes`]).
+pub(crate) fn nodes<T>(
+    files: &crate::files::Files,
+    f: impl FnOnce(&crate::proc_nodes::Nodes) -> T,
+) -> T {
+    let view = current();
+    match view
+        .as_ref()
+        .and_then(|view| view.pid.0.downcast_ref::<Super>())
+    {
+        Some(own) => f(&own.nodes),
+        None => f(&files.proc_super.nodes),
+    }
 }
 /// Whether a `/proc` with `subset=pid` has the name `name` at its top:
 /// `self`, `thread-self` and the processes' numbers

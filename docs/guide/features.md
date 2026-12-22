@@ -11005,7 +11005,11 @@ one only with an `--allow-net`.
   `notify_change` makes them there: `chmod`, `chown`, `utimensat` and the
   other time calls check the file's owner and mode as on any file, and
   procfs refuses a new mode of a process's file (`proc_setattr`) and a new
-  mode or owner of a sysctl's (`proc_sys_setattr`), `EPERM`; a
+  mode or owner of a sysctl's (`proc_sys_setattr`), `EPERM`; `/proc`'s
+  system-wide files and directories take new ones for the whole machine,
+  `/proc` itself and its links for the proc file system they are in, and the
+  files in `/proc/net` for their network namespace, and all count for
+  the next open and the next walk through them; a
   pseudo-terminal's slave in `/dev/pts` takes a new mode and owner from its
   owner, and `/dev`, its devices and its links (devtmpfs's), `/dev/pts`
   and `/dev/pts/ptmx` a new mode,

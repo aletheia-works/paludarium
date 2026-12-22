@@ -2108,6 +2108,21 @@ pub(crate) fn namespace_of(
     Ok(task.view.group.namespaces(task.tid).entry(entry).clone())
 }
 
+/// What keeps the mode and owner of the file at `path` when it is one of a
+/// task's `net`, and its name there.
+pub(super) fn net_nodes(
+    c: &Context<'_>,
+    path: &[u8],
+) -> Option<(std::sync::Arc<crate::proc_nodes::Nodes>, &'static [u8])> {
+    let path = super::task_path(c, path)?;
+    let TaskEntry::NetFile(file) = path.entry else {
+        return None;
+    };
+    let task = find(c, &path).ok()?;
+    let namespace = namespace(&task, crate::namespaces::Entry::Net)?;
+    let nodes = std::sync::Arc::clone(&namespace.sockets.proc_files);
+    Some((nodes, file.name()))
+}
 /// `net/<file>` of the task, opened with `flags`, of the network its
 /// namespace has then (`get_proc_task_net`); `ENOENT` once it has none, and
 /// `EACCES` to write but for a few ([`crate::proc_net::File::opens_to_write`]),
@@ -2139,7 +2154,12 @@ pub(super) fn net_file(
     };
     let host = std::sync::Arc::clone(c.shared_host);
     let now = move || host.clock(paludarium_host::ClockId::Monotonic).ok();
-    let file = file.open(source, now, flags, (stat.uid, stat.gid));
+    let kept = crate::proc_nodes::Opened {
+        nodes: std::sync::Arc::clone(&namespace.sockets.proc_files),
+        name: file.name(),
+        stat: std::sync::Mutex::new(stat),
+    };
+    let file = file.open(source, now, flags, kept);
     Ok(std::sync::Arc::new(file))
 }
 
@@ -2182,7 +2202,7 @@ pub(super) fn stat(
             return Ok((stat, device(c, path), SMALL_BLOCK_SIZE));
         }
         TaskEntry::BelowNetFile => return Err(Errno::ENOTDIR),
-        TaskEntry::NetFile(_) => {
+        TaskEntry::NetFile(file) => {
             let net = namespace(task, crate::namespaces::Entry::Net).ok_or(Errno::ENOENT)?;
             let network = net.sockets.network.get();
             let (uid, gid) = network.map_or((0, 0), |network| network.proc_owner);
@@ -2191,6 +2211,7 @@ pub(super) fn stat(
                 gid,
                 ..crate::proc::entry_stat()
             };
+            let stat = net.sockets.proc_files.on(file.name(), stat);
             return Ok((stat, device(c, path), SMALL_BLOCK_SIZE));
         }
         TaskEntry::ThreadLink => crate::proc::self_link_stat(),

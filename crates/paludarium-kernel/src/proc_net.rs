@@ -11,7 +11,7 @@ use crate::interface::{Kind, TABLE_MAIN};
 use crate::users::Ids;
 use core::fmt::Write as _;
 use core::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 /// A file of the directory.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -129,18 +129,18 @@ impl File {
             Self::Snmp | Self::Snmp6 | Self::Netstat | Self::Sockstat | Self::Sockstat6
         )
     }
-    /// Opens it of `source` with `flags`, owned by `owner`
+    /// Opens it of `source` with `flags`, with the mode and owner in `kept`
     /// ([`Network::proc_owner`]). A session without a network has no device.
     pub(crate) fn open(
         self,
         source: Source,
         now: impl Fn() -> Option<u64> + Send + Sync + 'static,
         flags: u32,
-        owner: (u32, u32),
+        kept: crate::proc_nodes::Opened,
     ) -> crate::seq::SeqFile {
         let text = move || self.text(&source, now());
         crate::seq::SeqFile::open(Box::new(crate::seq::Lines(text)), flags)
-            .owned_by(Arc::new(Mutex::new(owner)))
+            .keeping(kept)
             .refusing_writes(paludarium_types::Errno::EACCES)
     }
     fn text(self, source: &Source, now: Option<u64>) -> Vec<u8> {

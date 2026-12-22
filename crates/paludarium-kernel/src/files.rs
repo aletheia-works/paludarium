@@ -146,6 +146,9 @@ pub struct Files {
     pub(crate) devpts: Arc<crate::pty::Devpts>,
     /// What was changed of the machine's `/dev` nodes.
     pub(crate) dev_nodes: Arc<crate::devices::Changes>,
+    /// The modes and owners root gave `/proc`'s system-wide files, shared as
+    /// `dev_nodes` is.
+    pub(crate) proc_nodes: Arc<crate::proc_nodes::Nodes>,
     /// The names in the machine's `/dev` that the kernel does not make,
     /// which root adds there and devtmpfs keeps for the whole machine.
     pub(crate) dev_names: paludarium_vfs::GeneratedBacking,
@@ -538,6 +541,7 @@ impl Default for Files {
             unix: Arc::default(),
             devpts,
             dev_nodes: Arc::default(),
+            proc_nodes: Arc::default(),
             dev_names,
             proc_super,
             dev_super,
@@ -3208,11 +3212,11 @@ enum Change {
 /// system's `setattr`. Procfs refuses a new mode of a process's file
 /// (`proc_setattr`) and a new mode or owner of a sysctl's
 /// (`proc_sys_setattr`) with `EPERM`. A slave in `/dev/pts` keeps a new
-/// mode and owner; times, a size and the owner a process's file takes again
-/// at its next lookup (`pid_revalidate`) leave nothing to keep, nor does a
-/// mode or owner that stays. Any other new mode or owner, which only root
-/// may give these files of root's, is `EPERM`: no other file here keeps
-/// one.
+/// mode and owner; a size and the times and owner a process's file takes again
+/// at its next lookup (`pid_revalidate`) leave nothing to keep. `/proc`
+/// itself, its links, its system-wide files and those in `/proc/net` keep
+/// what is changed ([`crate::proc_nodes`]). Any other new mode or owner is `EPERM`: no
+/// other file here keeps one.
 fn change_generated(
     c: &Context<'_>,
     p: &[u8],
@@ -3251,16 +3255,27 @@ fn change_generated_file(
     let own_link = !follow && matches!(&target[..], b"/proc/self" | b"/proc/thread-self");
     let task = !own_link && dentry(c, &target).is_some();
     let sysctl = crate::sysctl::entry(c, &target).is_some();
+    let net = tasks::net_nodes(c, &target);
+    let kept = net.is_some() || crate::proc_nodes::kept(&target, !follow);
+    let keep = |new| match &net {
+        Some((nodes, name)) => nodes.change(name, new),
+        None => crate::proc_nodes::change(c.files, &target, !follow, new),
+    };
     match change {
         Change::Mode(mode) => {
             if stat.mode & 0o170000 == 0o120000 {
                 return Err(Errno::EOPNOTSUPP);
             }
-            if task || sysctl {
+            if !kept && (task || sysctl) {
                 return Err(Errno::EPERM);
             }
             let mode = crate::permissions::chmod(creds, &stat, mode)?;
-            if let Some(number) = slave {
+            if kept {
+                keep(crate::proc_nodes::Changed {
+                    mode: Some(mode),
+                    ..Default::default()
+                });
+            } else if let Some(number) = slave {
                 crate::pty::set_slave(c, number, Some(mode), None, None)?;
             } else if let Some(entry) = node {
                 c.files
@@ -3274,10 +3289,17 @@ fn change_generated_file(
             if sysctl && (uid.is_some() || gid.is_some()) {
                 return Err(Errno::EPERM);
             }
-            crate::permissions::chown(creds, &stat, uid, gid)?;
+            let keeps_sgid = crate::permissions::chown(creds, &stat, uid, gid)?;
             let stays =
                 uid.is_none_or(|uid| uid == stat.uid) && gid.is_none_or(|gid| gid == stat.gid);
-            if let Some(number) = slave {
+            if kept {
+                keep(crate::proc_nodes::Changed {
+                    mode: mode_after_chown(stat.mode, keeps_sgid),
+                    uid,
+                    gid,
+                    mtime_ns: None,
+                });
+            } else if let Some(number) = slave {
                 crate::pty::set_slave(c, number, None, uid, gid)?;
             } else if let Some(entry) = node {
                 c.files.dev_nodes.change(entry, None, uid, gid, None);
@@ -3289,6 +3311,11 @@ fn change_generated_file(
             crate::permissions::times(creds, &stat, touch, set)?;
             if let Some(entry) = node {
                 c.files.dev_nodes.change(entry, None, None, None, mtime);
+            } else if crate::proc_nodes::times_kept(&target, !follow) {
+                keep(crate::proc_nodes::Changed {
+                    mtime_ns: mtime,
+                    ..Default::default()
+                });
             }
         }
         Change::Size => truncate_permission(c, p, follow, &stat)?,
@@ -4581,6 +4608,9 @@ fn set_times_at(
             c.files.descriptor(a[0])?.file
         };
         let d = c.files.descriptor(a[0])?;
+        if let Some(changed) = change_open(c, &d.path, Change::Times { touch, set, mtime }) {
+            return changed;
+        }
         crate::permissions::want_write(c.files, &d.path, false)?;
         let stat = file.stat()?;
         crate::permissions::times(&c.process.credentials, &stat, touch, set)?;
@@ -4768,6 +4798,10 @@ fn chown_file(
     uid: u64,
     gid: u64,
 ) -> Result<u64, Errno> {
+    if crate::proc_nodes::kept(path, true) {
+        let (uid, gid) = owner_ids(c, uid, gid)?;
+        return change_generated_file(c, path, false, Change::Owner(uid, gid));
+    }
     crate::permissions::want_write(c.files, path, false)?;
     let stat = file.stat()?;
     let (uid, gid) = owner_ids(c, uid, gid)?;
@@ -4832,6 +4866,9 @@ fn fchmodat2(c: &Context<'_>, a: [u64; 6]) -> Result<u64, Errno> {
     let (p, stat) = if raw.is_empty() && a[3] & AT_EMPTY_PATH != 0 {
         if a[0] as i32 != -100 {
             let d = c.files.descriptor(a[0])?;
+            if let Some(changed) = change_open(c, &d.path, Change::Mode(a[2] as u32)) {
+                return changed;
+            }
             crate::permissions::want_write(c.files, &d.path, false)?;
             let mode =
                 crate::permissions::chmod(&c.process.credentials, &d.file.stat()?, a[2] as u32)?;
@@ -5331,6 +5368,9 @@ fn chmod_followed(c: &Context<'_>, target: Followed, mode: u32) -> Result<u64, E
             Ok(0)
         }
         Followed::File(d) => {
+            if let Some(changed) = change_open(c, &d.path, Change::Mode(mode)) {
+                return changed;
+            }
             crate::permissions::want_write(c.files, &d.path, false)?;
             let mode = crate::permissions::chmod(creds, &d.file.stat()?, mode)?;
             d.file.set_mode(mode)?;
@@ -8114,7 +8154,7 @@ fn statx(c: &mut Context<'_>, a: [u64; 6]) -> Result<u64, Errno> {
             } else {
                 let d = c.files.descriptor(dir)?;
                 let device = descriptor_device(c, &d);
-                let stat = d.file.stat()?;
+                let stat = descriptor_stat(c, &d)?;
                 // A named fifo's descriptor is a pipe's to `fstatfs`, so its
                 // device tells what mount it is on.
                 let fifo = stat.mode & 0o170000 == 0o010000 && d.path.first() == Some(&b'/');
@@ -9471,7 +9511,7 @@ pub(crate) fn run(c: &mut Context<'_>, n: u64, a: [u64; 6]) -> Result<u64, Errno
                     return stat(
                         c,
                         a[2],
-                        d.file.stat()?,
+                        descriptor_stat(c, &d)?,
                         descriptor_device(c, &d),
                         descriptor_block_size(c, &d),
                     );
@@ -9505,7 +9545,7 @@ pub(crate) fn run(c: &mut Context<'_>, n: u64, a: [u64; 6]) -> Result<u64, Errno
             stat(
                 c,
                 a[1],
-                d.file.stat()?,
+                descriptor_stat(c, &d)?,
                 descriptor_device(c, &d),
                 descriptor_block_size(c, &d),
             )
@@ -10355,6 +10395,9 @@ pub(crate) fn run(c: &mut Context<'_>, n: u64, a: [u64; 6]) -> Result<u64, Errno
         91 => {
             let file = io_descriptor(c, a[0])?;
             let path = c.files.descriptor(a[0])?.path;
+            if let Some(changed) = change_open(c, &path, Change::Mode(a[1] as u32)) {
+                return changed;
+            }
             crate::permissions::want_write(c.files, &path, false)?;
             let mode =
                 crate::permissions::chmod(&c.process.credentials, &file.stat()?, a[1] as u32)?;
@@ -13166,6 +13209,7 @@ fn open_path(
         if flags & 3 != 0 {
             return Err(Errno::EISDIR);
         }
+        directory_open_check(c, p, flags)?;
         Arc::new(crate::proc::OwnDirectory::opened(
             flags,
             crate::proc::directory_stat(),
@@ -13438,6 +13482,7 @@ fn open_path(
         if flags & 3 != 0 {
             return Err(Errno::EISDIR);
         }
+        directory_open_check(c, p, flags)?;
         Arc::new(crate::proc::OwnDirectory::opened(
             flags,
             crate::proc::directory_stat(),
@@ -15337,7 +15382,10 @@ fn generated_stat(
     generated_directories_on_the_way(c, path, true)?;
     let stat = generated_stat_of_last(c, path, follow)?;
     let fs = c.files.fs();
-    Ok(stat.map(|(stat, device, mode)| (stat, proc_device(&*fs, device), mode)))
+    Ok(stat.map(|(stat, device, mode)| {
+        let stat = crate::proc_nodes::changed(c.files, path, !follow, stat);
+        (stat, proc_device(&*fs, device), mode)
+    }))
 }
 /// `device`, the device of a file the kernel's own `/proc` has, or of
 /// another, as a proc file system `mount` made has it: on its own device
@@ -15806,7 +15854,36 @@ fn own_open_check(c: &Context<'_>, p: &[u8], flags: u32) -> Result<(), Errno> {
     if stat.mode & 0o170000 != 0o100000 {
         return Ok(());
     }
+    let stat = crate::proc_nodes::changed(c.files, p, false, stat);
     crate::permissions::permission(&c.process.credentials, &stat, open_mask(flags))
+}
+/// The open for reading of `/proc` or its directory at `p`, any mode root
+/// gave it checked as [`own_open_check`] checks a file's.
+fn directory_open_check(c: &Context<'_>, p: &[u8], flags: u32) -> Result<(), Errno> {
+    if flags & O_PATH != 0 {
+        return Ok(());
+    }
+    let stat = crate::proc_nodes::changed(c.files, p, false, crate::proc::directory_stat());
+    crate::permissions::permission(&c.process.credentials, &stat, open_mask(flags))
+}
+/// The `stat` of `d`'s open file, with what was changed of a file of
+/// `/proc`'s own since ([`crate::proc_nodes`]).
+fn descriptor_stat(c: &Context<'_>, d: &Descriptor) -> Result<FileStat, Errno> {
+    let stat = d.file.stat()?;
+    Ok(if in_proc(&d.path) {
+        crate::proc_nodes::changed(c.files, &d.path, true, stat)
+    } else {
+        stat
+    })
+}
+/// The change `change` of an open file at `path` when it is one of
+/// `/proc`'s own that keeps it: that of its path.
+fn change_open(c: &Context<'_>, path: &[u8], change: Change) -> Option<Result<u64, Errno>> {
+    let keeps = match change {
+        Change::Times { .. } => crate::proc_nodes::times_kept(path, true),
+        _ => crate::proc_nodes::kept(path, true),
+    };
+    keeps.then(|| change_generated_file(c, path, false, change))
 }
 /// The file of `namespace` as an open with `flags` gives it, which its mode
 /// lets anyone read and nobody may write or truncate (`EPERM`).

@@ -194,10 +194,10 @@ impl Segment {
 /// One `shmat`'s open file of a segment, which its shared mappings hold.
 pub(crate) struct Attachment {
     id: i32,
-    size: u64,
-    /// The same size, which never changes, for the threads' TLBs to check
-    /// without holding the attachment, which would count as a mapping
-    /// ([`PageSource::file_size`]).
+    /// The size of the segment's file, which only an open of it through
+    /// `/proc/<pid>/map_files` changes ([`crate::shared_memory`]), for the
+    /// threads' TLBs to check without holding the attachment, which would
+    /// count as a mapping ([`PageSource::file_size`]).
     file_size: Arc<FileSize>,
     name: Arc<[u8]>,
     /// Told when the last mapping goes, to remove a segment marked for it.
@@ -212,7 +212,7 @@ pub(crate) struct Attachment {
 impl PageSource for Attachment {
     /// A page that has no contents yet is zeros.
     fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<usize, Errno> {
-        let count = usize::try_from(self.size.saturating_sub(offset))
+        let count = usize::try_from(self.file_size.get().saturating_sub(offset))
             .map_or(buf.len(), |n| n.min(buf.len()));
         buf[..count].fill(0);
         Ok(count)
@@ -220,7 +220,10 @@ impl PageSource for Attachment {
     /// No huge page faults in from an empty pool, so an access to any is a
     /// bus error.
     fn size(&self) -> Option<u64> {
-        Some(if self.huge { 0 } else { self.size })
+        Some(if self.huge { 0 } else { self.file_size.get() })
+    }
+    fn shrinks(&self) -> u64 {
+        self.file_size.shrinks()
     }
     fn file_size(&self) -> Option<Arc<FileSize>> {
         (!self.huge).then(|| Arc::clone(&self.file_size))
@@ -311,11 +314,7 @@ impl Attachment {
     /// The size of its segment's file (Linux's `i_size_read`), whole huge
     /// pages for a huge one.
     fn bytes(&self) -> u64 {
-        if self.huge {
-            self.size.next_multiple_of(crate::hugetlb::HUGE_PAGE)
-        } else {
-            self.size
-        }
+        self.file_size.get()
     }
     /// A VMA of this attachment opened or closed, by `by`, as Linux's
     /// `__shm_open` and `__shm_close` stamp the segment: the time and the
@@ -627,12 +626,14 @@ fn shmat(c: &Context<'_>, id: i32, addr: u64, flag: i32) -> Result<u64, Errno> {
         {
             return Err(Errno::EACCES);
         }
-        let size = segment.file_size();
+        // Its file's now, which may have changed.
+        let file_size = crate::shared_memory::end(&segment.memory)
+            .unwrap_or_else(|| Arc::new(FileSize::new(segment.file_size())));
+        let size = file_size.get();
         let attachment = Arc::new(Attachment {
             _counted: counted,
             id: segment.id,
-            size,
-            file_size: Arc::new(FileSize::new(size)),
+            file_size,
             name: Arc::clone(&segment.name),
             table: Arc::downgrade(&shm.0),
             huge: segment.huge,

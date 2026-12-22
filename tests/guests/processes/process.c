@@ -23341,6 +23341,35 @@ static void ml_follow(const char *label, unsigned char *mapped, size_t length, i
     }
     fflush(stdout);
 }
+/* A segment made shorter through its link has no page past the end in a
+   mapping made before (EFAULT to write from), and zeros there once it grows
+   again. */
+static void ml_shorten(unsigned char *mapped, size_t length) {
+    char link[96];
+    int out[2];
+    mf_name(link, sizeof link, mapped, length);
+    int fd = open(link, O_RDWR | O_CLOEXEC);
+    if (fd < 0 || pipe(out)) {
+        printf("shorten: errno=%d\n", errno);
+        return;
+    }
+    mapped[0] = mapped[4096] = 7;
+    static const off_t sizes[] = {4096, 8192};
+    for (size_t i = 0; i < 2; i++) {
+        int set = ftruncate(fd, sizes[i]);
+        printf("shorten: ftruncate=%d", set);
+        for (size_t at = 0; at < length; at += 4096) {
+            errno = 0;
+            long n = write(out[1], mapped + at, 1);
+            printf(" write=%ld errno=%d", n, n < 0 ? errno : 0);
+            if (n == 1) printf(" byte=%d", mapped[at]);
+        }
+        printf("\n");
+    }
+    close(out[0]);
+    close(out[1]);
+    close(fd);
+}
 static int proc_map_files_links_case(void) {
     size_t page = 4096;
     unsigned char *anon = mmap(NULL, 2 * page, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
@@ -23351,6 +23380,7 @@ static int proc_map_files_links_case(void) {
     if (id >= 0) shmctl(id, IPC_RMID, NULL);
     if (segment == MAP_FAILED) return 91;
     ml_follow("sysv", segment, 2 * page, 1);
+    ml_shorten(segment, 2 * page);
     /* struct io_uring_params: 120 bytes, flags at 8. */
     unsigned char params[120] = {0};
     int ring = (int)syscall(SYS_io_uring_setup, 4u, params);

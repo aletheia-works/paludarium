@@ -6,7 +6,7 @@
 use crate::memfd::{Memfd, MemoryFile};
 use crate::syscalls::Context;
 use paludarium_host::{ClockId, FileHandle, FileStat, Host};
-use paludarium_mmu::{MemoryMeter, SharedPages};
+use paludarium_mmu::{FileSize, MemoryMeter, SharedPages};
 use paludarium_types::{Errno, PAGE_SIZE};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
@@ -24,7 +24,9 @@ const EFBIG: Errno = Errno(27);
 struct Made {
     name: Arc<[u8]>,
     inode: u64,
-    size: u64,
+    /// How long it is, which the mappings of a System V segment look at
+    /// ([`end`]).
+    size: Arc<FileSize>,
     owner: (u32, u32),
     at: i128,
     host: Arc<dyn Host>,
@@ -40,13 +42,19 @@ pub(crate) fn made(c: &Context<'_>, memory: &SharedPages, name: &[u8], inode: u6
     let _ = memory.file().set(Arc::new(Made {
         name: name.into(),
         inode,
-        size,
+        size: Arc::new(FileSize::new(size)),
         owner: (credentials.fsuid, credentials.fsgid),
         at: c.host.clock(ClockId::Realtime).map_or(0, i128::from),
         host: Arc::clone(c.shared_host),
         meter: c.mem.memory_meter(),
         file: OnceLock::new(),
     }));
+}
+
+/// Where the file of `memory` keeps its size, if it is one of these.
+pub(crate) fn end(memory: &SharedPages) -> Option<Arc<FileSize>> {
+    let made = memory.file().get()?.downcast_ref::<Made>()?;
+    Some(Arc::clone(&made.size))
 }
 
 /// The file of `memory`, open for reading and writing as its maker has it;
@@ -58,7 +66,7 @@ pub(crate) fn file(memory: SharedPages) -> Option<Memfd> {
         let file = MemoryFile::new(
             &made.host,
             (&made.name, made.inode),
-            made.size,
+            made.size.get(),
             made.owner,
             made.at,
         )
@@ -86,14 +94,25 @@ impl Contents {
         memory: SharedPages,
         flags: u32,
     ) -> Arc<dyn FileHandle> {
-        if flags & O_TRUNC != 0 {
-            memory.zero(0, u64::MAX);
-        }
-        Arc::new(Self {
+        let contents = Self {
             file,
             memory,
             ends: Mutex::default(),
-        })
+        };
+        if flags & O_TRUNC != 0 {
+            contents.resized(0);
+        }
+        Arc::new(contents)
+    }
+    /// The file has `size` bytes now: the mappings see its end, and zeros
+    /// past it if it grows again.
+    fn resized(&self, size: u64) {
+        let end = end(&self.memory);
+        let shrank = end.as_ref().is_some_and(|end| end.set(size));
+        self.memory.zero(size, u64::MAX);
+        if let Some(end) = end.filter(|_| shrank) {
+            end.count_shrink();
+        }
     }
     fn size(&self) -> Result<u64, Errno> {
         Ok(self.file.stat()?.size)
@@ -129,6 +148,9 @@ impl Contents {
         self.memory.store(start, &buf[..count]);
         // Either makes the time it was last written now.
         self.file.truncate(self.size()?.max(end))?;
+        if let Some(size) = self::end(&self.memory) {
+            size.grow_to(end);
+        }
         Ok(count)
     }
 }
@@ -191,7 +213,7 @@ impl FileHandle for Contents {
     }
     fn truncate(&self, size: u64) -> Result<(), Errno> {
         self.file.truncate(size)?;
-        self.memory.zero(size, u64::MAX);
+        self.resized(size);
         Ok(())
     }
     fn flock(&self, op: u32) -> Result<(), Errno> {

@@ -11835,6 +11835,37 @@ mod proc_other {
             assert_eq!(call(3, [fd, 0, 0, 0]), 0);
         }
     }
+    /// A System V segment made shorter through its link has no page past the
+    /// end in the mappings made before that, and zeros there once it grows
+    /// again; a new `shmat` maps what is there.
+    #[test]
+    fn a_segment_made_shorter_ends_in_its_mappings() {
+        let (mut k, mut t, m) = setup();
+        let id = syscall(&mut k, &mut t, &m, 29, [0, 8192, 0o1600, 0, 0, 0]);
+        let at = syscall(&mut k, &mut t, &m, 30, [id, 0, 0, 0, 0, 0]);
+        for page in [0, 4096] {
+            m.write_u64(GuestAddr(at + page), 0x1111).unwrap();
+        }
+        let link = format!("/proc/self/map_files/{at:x}-{:x}\0", at + 8192);
+        m.write(GuestAddr(DATA), link.as_bytes()).unwrap();
+        let fd = syscall(&mut k, &mut t, &m, 2, [DATA, 2, 0, 0, 0, 0]);
+        assert!(fd < 1024, "{fd:#x}");
+        let mut resize = |size| syscall(&mut k, &mut t, &m, 77, [fd, size, 0, 0, 0, 0]);
+        assert_eq!(resize(4096), 0);
+        assert_eq!(m.read_u64(GuestAddr(at)).unwrap(), 0x1111);
+        assert!(m.read_u64(GuestAddr(at + 4096)).is_err());
+        assert!(m.write_u64(GuestAddr(at + 4096), 1).is_err());
+        let short = syscall(&mut k, &mut t, &m, 30, [id, 0, 0, 0, 0, 0]);
+        let vma = m.view().vma_from(short).unwrap();
+        assert_eq!((vma.start, vma.end), (short, short + 4096));
+        let mut resize = |size| syscall(&mut k, &mut t, &m, 77, [fd, size, 0, 0, 0, 0]);
+        assert_eq!(resize(8192), 0);
+        assert_eq!(m.read_u64(GuestAddr(at + 4096)).unwrap(), 0);
+        for at in [at, short] {
+            assert_eq!(syscall(&mut k, &mut t, &m, 67, [at, 0, 0, 0, 0, 0]), 0);
+            assert!(m.read_u64(GuestAddr(at)).is_err());
+        }
+    }
     /// A reader whom the directory's mode lets open the `map_files` of a
     /// process it may not read, as root without `CAP_SYS_PTRACE`,
     /// `CAP_PERFMON` and `CAP_SYS_ADMIN` that of a root with them, lists `.` and `..` and is then `EACCES` each time, as

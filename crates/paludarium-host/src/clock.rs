@@ -631,7 +631,8 @@ fn watch_sets(sets: &'static crate::RealtimeSets, watching: &'static AtomicBool)
 /// Windows sends `WM_TIMECHANGE` to each top-level window when its time is
 /// set, and `WM_POWERBROADCAST` with `PBT_APMRESUMEAUTOMATIC` on a resume
 /// from sleep, which stops the monotonic clock (the unbiased interrupt
-/// time) but not the system time. The thread's window is a hidden
+/// time) but not the system time, which the window asks for
+/// (`RegisterSuspendResumeNotification`). The thread's window is a hidden
 /// top-level one, as a message-only window is sent no broadcast; false
 /// where it cannot be made. `watching` is set while the thread runs.
 #[cfg(windows)]
@@ -642,6 +643,7 @@ fn watch_sets(sets: &'static crate::RealtimeSets, watching: &'static AtomicBool)
     const WM_TIMECHANGE: u32 = 0x001E;
     const WM_POWERBROADCAST: u32 = 0x0218;
     const PBT_APMRESUMEAUTOMATIC: usize = 0x0012;
+    const DEVICE_NOTIFY_WINDOW_HANDLE: u32 = 0;
     type WindowProc = unsafe extern "system" fn(*mut c_void, u32, usize, isize) -> isize;
     /// `WNDCLASSW`.
     #[repr(C)]
@@ -681,6 +683,7 @@ fn watch_sets(sets: &'static crate::RealtimeSets, watching: &'static AtomicBool)
         fn GetMessageW(message: *mut c_void, window: *mut c_void, first: u32, last: u32) -> i32;
         fn DispatchMessageW(message: *const c_void) -> isize;
         fn DefWindowProcW(window: *mut c_void, message: u32, w: usize, l: isize) -> isize;
+        fn RegisterSuspendResumeNotification(recipient: *mut c_void, flags: u32) -> *mut c_void;
     }
     thread_local! {
         /// The sets the window of this thread notes.
@@ -740,6 +743,14 @@ fn watch_sets(sets: &'static crate::RealtimeSets, watching: &'static AtomicBool)
                     std::ptr::null_mut(),
                 )
             };
+            // A window that does not ask for the resume may not be sent it
+            // on a host with Modern Standby; elsewhere this asks for what
+            // is sent anyway. A failure leaves only the time sets told.
+            if !window.is_null() {
+                // SAFETY: the window is the live one just made; it and the
+                // registration are kept for as long as the thread runs.
+                unsafe { RegisterSuspendResumeNotification(window, DEVICE_NOTIFY_WINDOW_HANDLE) };
+            }
             // The clocks are read once the window is made, from which on
             // it is sent every set: one between the two is counted, though
             // the offset already has it, rather than missed.

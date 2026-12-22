@@ -2590,7 +2590,9 @@ impl SharedPages {
             return;
         };
         // The list's lock goes before a space's is taken: an access takes
-        // them the other way around ([`MemoryEnd::size_for`]).
+        // them the other way around ([`MemoryEnd::size_for`]). A space that
+        // joins the list from then on reads the size after that, so the new
+        // one.
         let spaces: Vec<_> = {
             let spaces = end.spaces.lock().unwrap_or_else(PoisonError::into_inner);
             spaces.iter().filter_map(Weak::upgrade).collect()
@@ -13494,19 +13496,25 @@ mod tests {
 
     /// Making shared memory shorter waits for a space's lock without holding
     /// the list of the spaces, which a thread that has that lock takes on an
-    /// access to such a page.
+    /// access to such a page. A space whose first access comes then, which is
+    /// not among those waited for, finds the new end.
     #[test]
     fn making_shared_memory_shorter_holds_no_list_as_it_waits_for_a_space() {
-        let space = AddressSpace::new();
-        let at = space
-            .map_shared(None, PAGE_SIZE, Prot::READ_WRITE, MappingKind::Anonymous)
-            .unwrap();
         let pages = SharedPages::new();
-        space
-            .share_pages(at, PAGE_SIZE, &pages, 0, SharedWrites::Allowed)
-            .unwrap();
-        pages.end_at(Arc::new(FileSize::new(PAGE_SIZE)));
+        let size = Arc::new(FileSize::new(PAGE_SIZE));
+        pages.end_at(Arc::clone(&size));
+        let [(space, at), (late, late_at)] = [(); 2].map(|()| {
+            let space = AddressSpace::new();
+            let at = space
+                .map_shared(None, PAGE_SIZE, Prot::READ_WRITE, MappingKind::Anonymous)
+                .unwrap();
+            space
+                .share_pages(at, PAGE_SIZE, &pages, 0, SharedWrites::Allowed)
+                .unwrap();
+            (space, at)
+        });
         space.write_u64(at, 7).unwrap();
+        assert!(size.set(0));
         let end = pages.end.get().unwrap();
         let held = lock_data(&space.data);
         let before = Arc::strong_count(&space.data);
@@ -13522,10 +13530,14 @@ mod tests {
             // The other thread has found the space, whose lock is held here.
             let found = until(&|| Arc::strong_count(&space.data) > before);
             let free = until(&|| end.spaces.try_lock().is_ok());
+            // Only with the list free, or this would wait for good.
+            let late = free.then(|| late.write_u64(late_at, 8));
             drop(held);
             assert!(found);
             assert!(free, "the list is held");
+            assert!(late.unwrap().is_err(), "past the new end");
         });
+        assert!(space.write_u64(at, 9).is_err());
     }
 
     /// Threads of two spaces that keep reading and writing shared memory,

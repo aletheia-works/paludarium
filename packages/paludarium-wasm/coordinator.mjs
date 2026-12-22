@@ -275,6 +275,9 @@ function fatal(message, memoryBytes) {
   if (abandoned) return;
   abandoned = true;
   for (const job of jobs.values()) { clearTimeout(job.timer); clearInterval(job.poll); }
+  // The stops' timers would call Rust no more, but would keep the event loop waiting.
+  for (const timer of stopTimers.values()) clearTimeout(timer);
+  stopTimers.clear();
   // Termination may abandon Rust locks; no further Rust ABI calls are permitted.
   void Promise.all([...childWorkers].map(stopWorker)).finally(() => port.send({ type: "fatal", error: memoryBytes === undefined ? failure("host", message) : { ...failure("host", message), memoryBytes, heapReserve } }));
 }

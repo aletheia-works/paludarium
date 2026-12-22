@@ -641,7 +641,7 @@ fn text(
                 .map_or(0, |usage| {
                     usage.switches.load(std::sync::atomic::Ordering::SeqCst)
                 }),
-            queued: public.queued,
+            queued: task.view.group.queued_signals(task.tid),
             queue_limit: task.view.queue_limit,
             pending: public.pending,
             blocked: public.blocked,

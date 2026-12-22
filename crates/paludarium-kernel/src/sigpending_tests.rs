@@ -1,0 +1,148 @@
+//! What Linux 7.4 does, by the rows of the measuring program named in each.
+
+use super::*;
+use crate::nproc::{Charge, Counts, Place, User};
+use crate::signals::PendingTarget;
+use crate::users::Most;
+use crate::{SignalInbox, ThreadState, signals};
+
+const USER: User = (1, 1000);
+const OWNER: User = (1, 7);
+const RT: i32 = 40;
+
+/// A task of `USER`, and an account of it with `limit`.
+fn task(owners: Vec<(User, Most)>, limit: u64) -> (Arc<Counts>, Arc<Charge>, Account) {
+    let counts = Arc::new(Counts::default());
+    let place = Place { user: USER, owners };
+    let task = Arc::new(counts.first(place));
+    let account = Account::new(Counted::new(&task), &Arc::new(AtomicU64::new(limit)));
+    (counts, task, account)
+}
+fn queued(number: i32, code: i32) -> PendingSignal {
+    PendingSignal {
+        queued: Some([1; 48]),
+        ..PendingSignal::user(number, code)
+    }
+}
+
+/// `raw_codes`, `kill_standard`, `kill_realtime`, `tgkill_both`: what a user
+/// at its limit gets by the signal and its `si_code`.
+#[test]
+fn a_signal_past_the_limit_goes_by_its_number_and_code() {
+    let (counts, task, account) = task(Vec::new(), 1);
+    let mut first = queued(RT, -1);
+    account.queue(&mut first).unwrap();
+    assert_eq!((counts.signals_of(USER), account.queued()), (1, 1));
+    for (number, code, held) in [
+        (10, 0, Some(true)),
+        (10, 1, Some(true)),
+        (10, 128, Some(true)),
+        (10, -1, Some(false)),
+        (10, -6, Some(false)),
+        (RT, 0, Some(false)),
+        (RT, 1, None),
+        (RT, 128, None),
+        (RT, -1, None),
+        (RT, -6, None),
+    ] {
+        let mut signal = queued(number, code);
+        let result = account.queue(&mut signal);
+        let what = format!("{number} {code}");
+        let Some(held) = held else {
+            assert_eq!(result, Err(Errno::EAGAIN), "{what}");
+            continue;
+        };
+        assert_eq!(result, Ok(()), "{what}");
+        assert_eq!(matches!(signal.share, Share::Held(_)), held, "{what}");
+        let (info, code) = if held { ([1; 48], code) } else { ([0; 48], 0) };
+        assert_eq!((signal.queued, signal.code), (Some(info), code), "{what}");
+        assert_eq!(counts.signals_of(USER), 1 + u64::from(held), "{what}");
+    }
+    assert_eq!(count_timer(&task, 1).err(), Some(Errno::EAGAIN));
+    // SIGKILL counts for nobody.
+    let mut kill = PendingSignal::user(9, 0);
+    account.queue(&mut kill).unwrap();
+    assert_eq!(counts.signals_of(USER), 1);
+    drop(first);
+    assert_eq!(counts.signals_of(USER), 0);
+    assert!(count_timer(&task, 1).is_ok());
+}
+
+/// `ns_inside`, `ns_outside_sees`: a user namespace's signals count for its
+/// owner, up to the owner's limit as it was made.
+#[test]
+fn a_namespaces_signals_count_for_its_owner() {
+    let most = Most {
+        signals: 2,
+        ..Most::UNLIMITED
+    };
+    let (counts, task, _) = task(vec![(OWNER, most)], 50);
+    let held: Vec<_> = (0..9).map_while(|_| count_timer(&task, 50).ok()).collect();
+    assert_eq!(held.len(), 2);
+    let of = |counts: &Counts| (counts.signals_of(USER), counts.signals_of(OWNER));
+    assert_eq!(of(&counts), (2, 2));
+    drop(held);
+    assert_eq!(of(&counts), (0, 0));
+}
+
+/// `two_kills`, `kill_realtime`, `bare_first`, `bare_second`: a signal with
+/// only its number is one with any other of that number.
+#[test]
+fn a_signal_without_its_siginfo_is_one_with_the_others() {
+    let bare = PendingSignal {
+        share: Share::Bare,
+        ..PendingSignal::user(RT, 0)
+    };
+    let mut pending = vec![bare.clone()];
+    assert!(joins(&mut pending, &bare));
+    let thread = PendingSignal {
+        target: PendingTarget::Thread,
+        ..bare.clone()
+    };
+    assert!(!joins(&mut pending, &thread));
+    // One that has its siginfo takes its place.
+    assert!(!joins(&mut pending, &queued(RT, -1)));
+    assert!(pending.is_empty());
+    pending.push(queued(RT, -1));
+    assert!(joins(&mut pending, &bare));
+    assert!(!joins(&mut pending, &queued(RT, -1)));
+    assert!(!joins(&mut pending, &queued(10, 0)));
+    pending.push(queued(10, 0));
+    assert!(joins(&mut pending, &queued(10, 0)));
+}
+
+/// `at_limit`, `two_kills`: an inbox counts what it queues, its thread keeps
+/// the count while the signal is pending, and taking it gives it back.
+#[test]
+fn an_inbox_counts_what_it_queues_until_it_is_taken() {
+    let (counts, task, account) = task(Vec::new(), 2);
+    let inbox = SignalInbox::default();
+    inbox.count_in(account);
+    let mut state = ThreadState {
+        signal_mask: !0,
+        counted: Counted::new(&task),
+        ..ThreadState::default()
+    };
+    let send = |number, code| inbox.send_pending(PendingSignal::thread(number, code));
+    // Counted before the thread first tells what it has, and once.
+    send(10, -6).unwrap();
+    assert_eq!(counts.signals_of(USER), 1);
+    send(10, -6).unwrap();
+    assert_eq!(counts.signals_of(USER), 1);
+    send(RT, -6).unwrap();
+    assert_eq!(send(RT, -6), Err(Errno::EAGAIN));
+    assert_eq!(counts.signals_of(USER), 2);
+    inbox.drain(&mut state);
+    assert_eq!((state.pending.len(), counts.signals_of(USER)), (2, 2));
+    // One more of a number the thread has already is not queued.
+    send(10, -6).unwrap();
+    inbox.drain(&mut state);
+    assert_eq!((state.pending.len(), counts.signals_of(USER)), (2, 2));
+    // One the thread raises itself counts past the limit.
+    signals::queue(&mut state, PendingSignal::user(13, 0));
+    assert_eq!(counts.signals_of(USER), 3);
+    let taken = signals::take_pending(&mut state, 0);
+    assert_eq!((taken.number, counts.signals_of(USER)), (10, 2));
+    drop(state);
+    assert_eq!(counts.signals_of(USER), 0);
+}

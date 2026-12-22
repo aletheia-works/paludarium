@@ -1,0 +1,113 @@
+//! `RLIMIT_SIGPENDING`: what a signal, or a POSIX timer, counts as among
+//! those queued for its receiver's user, and what one past the limit does.
+//!
+//! A signal counts for the real user its receiver has as it is queued, until
+//! it is taken or dropped, and a timer for its maker's until it is deleted
+//! and its signal taken. They count as tasks do ([`crate::nproc`]), but no
+//! user is exempt. Each holds its own part in the count, so that whatever
+//! drops it gives that part back.
+
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use paludarium_types::Errno;
+
+use crate::nproc::{Charge, Counted, SignalCharge};
+use crate::signals::PendingSignal;
+
+/// `RLIMIT_SIGPENDING`'s number.
+pub(crate) const RLIMIT_SIGPENDING: usize = 11;
+
+/// A pending signal's part in its user's count.
+#[derive(Clone, Debug, Default)]
+pub(crate) enum Share {
+    /// None was asked for yet, or none is needed.
+    #[default]
+    Unasked,
+    /// It counts.
+    Held(#[expect(dead_code, reason = "kept for its drop")] Arc<SignalCharge>),
+    /// The limit left no room: only its number is pending.
+    Bare,
+}
+/// How it counts is no part of what a signal says.
+impl PartialEq for Share {
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
+}
+impl Eq for Share {}
+
+/// Whom the signals sent to a thread count for: the thread's task, and its
+/// process's soft limit as it changes.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct Account {
+    task: Counted,
+    limit: Arc<AtomicU64>,
+}
+
+impl Account {
+    pub(crate) fn new(task: Counted, limit: &Arc<AtomicU64>) -> Self {
+        Self {
+            task,
+            limit: Arc::clone(limit),
+        }
+    }
+    /// The signals queued for its user, as `SigQ` shows them.
+    pub(crate) fn queued(&self) -> u64 {
+        self.task.get().map_or(0, |task| task.signals())
+    }
+    /// Counts `signal` as it is queued. At the limit a standard signal that
+    /// `kill` or the kernel sends (`si_code` 0 or more) still counts, any
+    /// other standard one and a real-time one of `kill` lose their siginfo,
+    /// and every other real-time one is not sent (`EAGAIN`).
+    pub(crate) fn queue(&self, signal: &mut PendingSignal) -> Result<(), Errno> {
+        // SIGKILL carries nothing, and a timer's signal counts as its timer.
+        if signal.number == 9 || !matches!(signal.share, Share::Unasked) {
+            return Ok(());
+        }
+        let Some(task) = self.task.get() else {
+            return Ok(());
+        };
+        let standard = signal.number < 32;
+        let limit = (!standard || signal.code < 0).then(|| self.limit.load(Ordering::Relaxed));
+        if let Some(charge) = task.queue_signal(limit) {
+            signal.share = Share::Held(charge);
+        } else if standard || signal.code == 0 {
+            *signal = PendingSignal {
+                share: Share::Bare,
+                target: signal.target,
+                counted: signal.counted,
+                born: signal.born,
+                // `si_pid` and `si_uid` are 0 for any receiver.
+                queued: Some([0; 48]),
+                ..PendingSignal::user(signal.number, 0)
+            };
+        } else {
+            return Err(Errno::EAGAIN);
+        }
+        Ok(())
+    }
+}
+
+/// Counts a POSIX timer that `task` makes: `EAGAIN` at `limit`.
+pub(crate) fn count_timer(task: &Charge, limit: u64) -> Result<Share, Errno> {
+    let charge = task.queue_signal(Some(limit)).ok_or(Errno::EAGAIN)?;
+    Ok(Share::Held(charge))
+}
+
+/// Whether `signal`, sent now, is one with those `pending` for the same
+/// thread or process: a standard one with any of its number, and a real-time
+/// one that has only its number with any too. One that has its siginfo takes
+/// the place of a real-time one that has not.
+pub(crate) fn joins(pending: &mut Vec<PendingSignal>, signal: &PendingSignal) -> bool {
+    let same = |s: &PendingSignal| s.number == signal.number && s.target == signal.target;
+    if signal.number < 32 || matches!(signal.share, Share::Bare) {
+        return pending.iter().any(same);
+    }
+    pending.retain(|s| !(same(s) && matches!(s.share, Share::Bare)));
+    false
+}
+
+#[cfg(test)]
+#[path = "sigpending_tests.rs"]
+mod tests;

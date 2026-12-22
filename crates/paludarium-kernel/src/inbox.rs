@@ -1,4 +1,5 @@
 //! Synchronized runtime-to-Kernel signal transport; it never holds an MMU lock.
+use crate::sigpending::{Account, joins};
 use crate::targets::{Sent, Targets, Tif};
 use crate::{ThreadState, signals};
 use paludarium_types::Errno;
@@ -50,6 +51,8 @@ pub struct SignalInbox {
     /// Its thread began to exit, which tells whether it is the last one
     /// ([`crate::ThreadGroup::exiting`]).
     exits: AtomicBool,
+    /// Whom the signals sent to its thread count for.
+    account: Mutex<Account>,
 }
 impl Default for SignalInbox {
     fn default() -> Self {
@@ -71,6 +74,7 @@ impl Default for SignalInbox {
             task_work: Mutex::default(),
             notify: AtomicBool::default(),
             exits: AtomicBool::default(),
+            account: Mutex::default(),
             wake,
             blocked,
         }
@@ -116,6 +120,14 @@ impl SignalInbox {
     /// Whether [`Self::begin_exit`] ran.
     pub(crate) fn exits(&self) -> bool {
         self.exits.load(Ordering::SeqCst)
+    }
+    /// The signals sent to its thread, and those for the process sent here,
+    /// count in `account`.
+    pub(crate) fn count_in(&self, account: Account) {
+        *self.account.lock().unwrap_or_else(PoisonError::into_inner) = account;
+    }
+    pub(crate) fn account(&self) -> std::sync::MutexGuard<'_, Account> {
+        self.account.lock().unwrap_or_else(PoisonError::into_inner)
     }
     /// Its thread's part in `complete_signal`.
     pub(crate) fn tif(&self) -> &Arc<Tif> {
@@ -267,8 +279,8 @@ impl SignalInbox {
         {
             signal.counted = self.count_sent(signal.number, ignored);
         }
-        queue.push(signal);
         self.tif.complete(signal.number);
+        queue.push(signal);
         self.wake.store(true, Ordering::SeqCst);
         self.notices.fetch_add(1, Ordering::SeqCst);
         drop(queue);
@@ -286,14 +298,18 @@ impl SignalInbox {
     /// for the process is counted by the group
     /// ([`crate::ThreadGroup::send_process_signal_to`]).
     pub(crate) fn send_to(&self, signal: signals::PendingSignal, sent: Sent) -> Result<(), Errno> {
-        self.send_queued(signal, sent).map(|_| ())
+        self.send_queued(signal, sent, Some(self)).map(|_| ())
     }
     /// [`Self::send_to`], and whether it queued the signal: not one already
-    /// waiting here, as a standard signal is kept once.
+    /// waiting here, as a standard signal is kept once. It counts for the
+    /// thread of `receiver`, unless that is none, for one known to be pending
+    /// already; `EAGAIN` for a real-time one past the limit
+    /// ([`Account::queue`]).
     pub(crate) fn send_queued(
         &self,
         signal: signals::PendingSignal,
         sent: Sent,
+        receiver: Option<&Self>,
     ) -> Result<bool, Errno> {
         let number = signal.number;
         if !(1..=64).contains(&number) {
@@ -311,11 +327,23 @@ impl SignalInbox {
             return Ok(false);
         }
         let mut signal = signal;
+        let target = signal.target;
+        // One its thread took in and did not take yet is dropped as it is
+        // drained.
+        let waiting = target == signals::PendingTarget::Thread && self.tif.holds(number);
+        if let Some(receiver) = receiver
+            && !waiting
+        {
+            receiver.account().queue(&mut signal)?;
+        }
+        if joins(&mut queue, &signal) {
+            return Ok(false);
+        }
         if let Some(ignored) = ignored {
             signal.counted = self.count_sent(number, ignored);
         }
         queue.push(signal);
-        match signal.target {
+        match target {
             signals::PendingTarget::Process => self.complete(number, sent),
             signals::PendingTarget::Thread => self.tif.complete(number),
         }
@@ -534,6 +562,13 @@ impl SignalInbox {
             .iter()
             .any(|s| fatal(s.number))
     }
+    /// Takes every signal away.
+    pub(crate) fn clear(&self) {
+        self.queue
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clear();
+    }
     /// Takes every signal `number` away; gives those of the timers.
     pub(crate) fn purge(&self, number: i32) -> Vec<signals::TimerSignal> {
         let mut timers = Vec::new();
@@ -573,7 +608,7 @@ impl SignalInbox {
         };
         queue.retain(|signal| {
             if signal.target == signals::PendingTarget::Thread {
-                signals::queue(process, *signal);
+                signals::queue(process, signal.clone());
                 false
             } else {
                 true
@@ -618,7 +653,7 @@ impl SignalInbox {
         let mut queue = self.queue.lock().unwrap_or_else(PoisonError::into_inner);
         queue.retain(|signal| {
             if signal.target == signals::PendingTarget::Process {
-                signals::queue(process, *signal);
+                signals::queue(process, signal.clone());
                 false
             } else {
                 true

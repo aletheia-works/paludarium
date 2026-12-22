@@ -71,6 +71,12 @@ impl Tif {
     pub(crate) fn set_own(&self, set: u64) {
         self.own.store(set, Ordering::SeqCst);
     }
+    /// Whether standard signal `number` is pending for the thread alone, as
+    /// it last told: not before it first tells, while `own` has every bit.
+    pub(crate) fn holds(&self, number: i32) -> bool {
+        let own = self.own.load(Ordering::SeqCst);
+        (1..32).contains(&number) && own >> 63 == 0 && own >> (number - 1) & 1 != 0
+    }
     /// No standard signal `number` is pending for the thread any more: a
     /// discard took them all away, though the thread drops its own only at
     /// its next drain.

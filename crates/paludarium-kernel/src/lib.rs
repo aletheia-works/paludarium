@@ -29,6 +29,7 @@ mod signalfd;
 #[cfg(test)]
 mod signalfd_tests;
 mod signals;
+mod sigpending;
 mod skb;
 pub use inbox::SignalInbox;
 mod aio;
@@ -1426,7 +1427,7 @@ pub struct Kernel {
 struct Published {
     tid: u32,
     name: [u8; 16],
-    signals: (u64, u64, usize),
+    signals: (u64, u64),
     memory: usize,
     files: [usize; 3],
     credentials: credentials::Credentials,
@@ -1722,6 +1723,8 @@ impl Kernel {
         self.group
             .register(self.process.pid, Arc::clone(&self.inbox));
         self.group.set_program(image);
+        let task = self.processes.first_task();
+        self.group.count_leader(task.clone());
         let ignored = self.host.ignored_signals() & !signals::unblockable();
         let signal_actions: BTreeMap<i32, SignalAction> = (1..=64)
             .filter(|n| ignored & (1u64 << (n - 1)) != 0)
@@ -1739,6 +1742,7 @@ impl Kernel {
             cpu: CpuState::new(image.entry_point, image.initial_stack_pointer),
             state: ThreadState {
                 pid: self.process.pid,
+                counted: task,
                 signal_actions,
                 ..ThreadState::default()
             },
@@ -1980,6 +1984,7 @@ impl Kernel {
                 &mut thread.state,
                 signals::PendingSignal {
                     counted: false,
+                    share: sigpending::Share::Unasked,
                     target: signals::PendingTarget::Thread,
                     number: signal::SIGBUS,
                     code: 2,
@@ -2027,7 +2032,7 @@ impl Kernel {
             .iter()
             .filter(|s| (1..=64).contains(&s.number))
             .fold(0u64, |mask, s| mask | 1 << (s.number - 1));
-        let signals = (state.signal_mask, pending, state.pending.len());
+        let signals = (state.signal_mask, pending);
         let memory = std::ptr::from_ref(mem).addr();
         let files = self.files.identity();
         if self.published.as_ref().is_some_and(|p| {
@@ -2049,7 +2054,6 @@ impl Kernel {
                 name: state.name,
                 blocked: signals.0,
                 pending,
-                queued: signals.2,
                 credentials: state.credentials.clone(),
                 memory: Some(mem.view()),
                 files: self.files.view(),
@@ -2558,6 +2562,7 @@ impl Kernel {
             }
             let stepped = self.ptrace_handler_entering(thread);
             let limits = self.stack_limits(thread, mem);
+            let number = signal.number;
             if signals::install(
                 &mut thread.state,
                 &mut thread.cpu,
@@ -2575,13 +2580,12 @@ impl Kernel {
                 // same action/self-block rules as ordinary signal delivery.
                 thread.state.signal_mask = delivery_mask | action.mask;
                 if action.flags & signals::SA_NODEFER == 0 {
-                    thread.state.signal_mask |= 1u64 << (signal.number - 1);
+                    thread.state.signal_mask |= 1u64 << (number - 1);
                 }
                 thread.state.signal_mask &= !signals::unblockable();
             }
             if action.flags & signals::SA_RESETHAND != 0 {
-                self.group
-                    .set_action(signal.number, SignalAction::default());
+                self.group.set_action(number, SignalAction::default());
             }
             if forced {
                 // Delivered before the handler runs, as Linux's loop on the
@@ -2860,6 +2864,7 @@ impl Kernel {
                 Self::signalled_fault(thread, addr.0, present);
                 Some(signals::PendingSignal {
                     counted: false,
+                    share: sigpending::Share::Unasked,
                     target: signals::PendingTarget::Thread,
                     number: signal::SIGSEGV,
                     code: if mapped { 2 } else { 1 },
@@ -2884,6 +2889,7 @@ impl Kernel {
                 thread.cpu.rip = rip;
                 Some(signals::PendingSignal {
                     counted: false,
+                    share: sigpending::Share::Unasked,
                     target: signals::PendingTarget::Thread,
                     number: signal::SIGILL,
                     code: 2,
@@ -2903,6 +2909,7 @@ impl Kernel {
                 thread.cpu.rip = rip;
                 Some(signals::PendingSignal {
                     counted: false,
+                    share: sigpending::Share::Unasked,
                     target: signals::PendingTarget::Thread,
                     number: signal::SIGFPE,
                     code: 1,
@@ -2934,6 +2941,7 @@ impl Kernel {
                 Self::signalled_fault(thread, addr.0, present);
                 Some(signals::PendingSignal {
                     counted: false,
+                    share: sigpending::Share::Unasked,
                     target: signals::PendingTarget::Thread,
                     number: signal::SIGBUS,
                     code: if poison { signals::BUS_MCEERR_AR } else { 2 },
@@ -2956,6 +2964,7 @@ impl Kernel {
                 thread.cpu.rip = rip;
                 Some(signals::PendingSignal {
                     counted: false,
+                    share: sigpending::Share::Unasked,
                     target: signals::PendingTarget::Thread,
                     number: signal::SIGFPE,
                     code: i32::from(code),
@@ -2985,6 +2994,7 @@ impl Kernel {
                 thread.state.ptrace.debug.dr6 = ptrace::DR_STEP;
                 Some(signals::PendingSignal {
                     counted: false,
+                    share: sigpending::Share::Unasked,
                     target: signals::PendingTarget::Thread,
                     number: signal::SIGTRAP,
                     code: 2,
@@ -3009,6 +3019,7 @@ impl Kernel {
                     u64::from(hits) | if step { ptrace::DR_STEP } else { 0 };
                 Some(signals::PendingSignal {
                     counted: false,
+                    share: sigpending::Share::Unasked,
                     target: signals::PendingTarget::Thread,
                     number: signal::SIGTRAP,
                     code: if step { 2 } else { 4 },
@@ -3030,6 +3041,7 @@ impl Kernel {
                 thread.cpu.rip = rip;
                 Some(signals::PendingSignal {
                     counted: false,
+                    share: sigpending::Share::Unasked,
                     target: signals::PendingTarget::Thread,
                     number: signal::SIGTRAP,
                     code: signals::SI_KERNEL,
@@ -3053,6 +3065,7 @@ impl Kernel {
                 thread.cpu.rip = rip;
                 Some(signals::PendingSignal {
                     counted: false,
+                    share: sigpending::Share::Unasked,
                     target: signals::PendingTarget::Thread,
                     number: signal::SIGSEGV,
                     code: 128,

@@ -623,7 +623,7 @@ fn timer_create_takes_the_requested_id_while_restoring_ids() {
 fn exec_turns_restoring_timer_ids_off_and_keeps_the_next_id() {
     let mut timers = crate::timers::Timers::default();
     timers.set_restore_ids(true);
-    assert_eq!(timers.add(Default::default(), Some(4)), Ok(4));
+    assert_eq!(timers.add(Default::default(), Some(4), Default::default()), Ok(4));
     timers.clear();
     assert!(!timers.restore_ids());
     assert_eq!(timers.create(Default::default()), Ok(5));

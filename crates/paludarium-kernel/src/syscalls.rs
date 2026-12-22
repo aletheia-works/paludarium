@@ -1534,6 +1534,13 @@ fn sys_timer_create(c: &mut Context<'_>, a: [u64; 6]) -> Outcome {
                 clock => clock,
             },
         };
+        // It counts as a queued signal from here on, even one that sends
+        // none, and one that proves bad below.
+        let task = c.processes.counted(c.process);
+        let share = match task {
+            Some(task) => c.group.count_timer(&task)?,
+            None => crate::sigpending::Share::Unasked,
+        };
         // With PR_TIMER_CREATE_RESTORE_IDS, the ID the caller wrote where
         // the ID goes, read once the clock is known.
         let requested = if c
@@ -1589,6 +1596,7 @@ fn sys_timer_create(c: &mut Context<'_>, a: [u64; 6]) -> Outcome {
                     ..Default::default()
                 },
                 requested,
+                share,
             )
         })?;
         if let Err(e) = event {

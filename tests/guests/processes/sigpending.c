@@ -1,0 +1,907 @@
+/* What RLIMIT_SIGPENDING counts and refuses, compared with Linux:
+   sigpending-signals queues signals at and past the limit, sigpending-timers
+   makes POSIX timers, and sigpending-namespace does it in user namespaces.
+   Runs as root: every row runs in a process group of its own, as users no
+   other case has, so that what else runs on the machine does not count. */
+#define _GNU_SOURCE
+#include <errno.h>
+#include <fcntl.h>
+#include <mqueue.h>
+#include <sched.h>
+#include <signal.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/prctl.h>
+#include <sys/resource.h>
+#include <sys/signalfd.h>
+#include <sys/syscall.h>
+#include <sys/time.h>
+#include <sys/wait.h>
+#include <time.h>
+#include <unistd.h>
+
+/* musl has no headers of Linux's own: struct __user_cap_header_struct and
+   struct __user_cap_data_struct. */
+struct cap_header {
+    uint32_t version;
+    int pid;
+};
+struct cap_data {
+    uint32_t effective, permitted, inheritable;
+};
+#define CAP_VERSION_3 0x20080522
+#define CAP_KILL 5
+#define CAP_SYS_ADMIN 21
+#define CAP_SYS_RESOURCE 24
+
+static int next_uid;
+static const char *en(int e) {
+    static char b[4][16];
+    static int k;
+    if (!e) return "ok";
+    if (e == EAGAIN) return "EAGAIN";
+    if (e == EINVAL) return "EINVAL";
+    if (e == EPERM) return "EPERM";
+    if (e == ENOENT) return "ENOENT";
+    if (e == EFAULT) return "EFAULT";
+    if (e == EACCES) return "EACCES";
+    if (e == EBADF) return "EBADF";
+    if (e == EEXIST) return "EEXIST";
+    if (e == E2BIG) return "E2BIG";
+    k = (k + 1) % 4;
+    snprintf(b[k], 16, "errno%d", e);
+    return b[k];
+}
+static int rset(int r, int e) {
+    return syscall(SYS_setresuid, r, e, e) ? errno : 0;
+}
+static void become(int uid) {
+    if (rset(uid, uid)) printf("[setresuid %s] ", en(errno));
+}
+static void caps(uint64_t eff, uint64_t perm) {
+    struct cap_header h = {CAP_VERSION_3, 0};
+    struct cap_data d[2] = {{(uint32_t)eff, (uint32_t)perm, 0}, {eff >> 32, perm >> 32, 0}};
+    if (syscall(SYS_capset, &h, d)) printf("[capset %s] ", en(errno));
+}
+#define BIT(c) (1ULL << (c))
+/* As user `uid` with only capabilities `eff` effective. */
+static void with_caps(int uid, uint64_t eff, uint64_t perm) {
+    prctl(PR_SET_KEEPCAPS, 1, 0, 0, 0);
+    become(uid);
+    caps(eff, perm);
+}
+static int idle(void *a) {
+    (void)a;
+    for (;;) syscall(SYS_pause);
+    return 0;
+}
+static pid_t kids[64];
+static int nkids;
+static void reap(void) {
+    while (nkids) {
+        kill(kids[--nkids], SIGKILL);
+        waitpid(kids[nkids], NULL, __WALL);
+    }
+}
+static const char *run(const char *what) {
+    fflush(stdout);
+    char *argv[] = {"/proc/self/exe", (char *)what, NULL}, *env[] = {NULL};
+    execve("/proc/self/exe", argv, env);
+    return en(errno);
+}
+#define CASE(name) static void name(int u)
+
+#define RT 40
+static int sigq(void) {
+    FILE *f = fopen("/proc/self/status", "r");
+    char l[256];
+    int q = -1;
+    while (f && fgets(l, 256, f))
+        if (!strncmp(l, "SigQ:", 5)) q = atoi(l + 6);
+    if (f) fclose(f);
+    return q;
+}
+static int qof(pid_t p) {
+    char n[64], l[256];
+    snprintf(n, 64, "/proc/%d/status", p);
+    FILE *f = fopen(n, "r");
+    int q = -1;
+    while (f && fgets(l, 256, f))
+        if (!strncmp(l, "SigQ:", 5)) {
+            l[strcspn(l, "\n")] = 0;
+            printf("[%s]", l + 6);
+            q = atoi(l + 6);
+        }
+    if (f) fclose(f);
+    return q;
+}
+static void siglimit(pid_t p, uint64_t s, uint64_t h) {
+    struct rlimit r = {s, h};
+    if (prlimit(p, RLIMIT_SIGPENDING, &r, NULL)) printf("[prlimit %s] ", en(errno));
+}
+static void block(void) {
+    sigset_t a;
+    sigfillset(&a);
+    sigdelset(&a, SIGALRM);
+    sigdelset(&a, SIGSEGV);
+    sigprocmask(SIG_SETMASK, &a, 0);
+}
+static const char *sq(pid_t p, int n, int v) {
+    return en(sigqueue(p, n, (union sigval){v}) ? errno : 0);
+}
+static const char *kl(pid_t p, int n) {
+    return en(kill(p, n) ? errno : 0);
+}
+static void take(int n) {
+    sigset_t s;
+    sigemptyset(&s);
+    sigaddset(&s, n);
+    siginfo_t i;
+    memset(&i, 0x55, sizeof i);
+    struct timespec z = {0, 0};
+    int r = sigtimedwait(&s, &i, &z);
+    if (r < 0)
+        printf("<none> ");
+    else
+        printf("<%d code=%d errno=%d pid=%s uid=%d val=%d> ", r, i.si_code, i.si_errno,
+               i.si_pid == getpid() ? "self"
+               : i.si_pid           ? "other"
+                                    : "0",
+               (int)i.si_uid ? 1 : 0, i.si_code == SI_USER || i.si_code == SI_TKILL ? -1 : i.si_value.sival_int);
+}
+static int fill(int most) {
+    int n = 0;
+    while (n < most && !sigqueue(getpid(), RT, (union sigval){n})) n++;
+    return n;
+}
+/* user, blocked, and `l` signals already queued, which is the limit */
+static void full(int u, int l) {
+    become(u);
+    block();
+    siglimit(0, l, 100);
+    int n = fill(l);
+    if (n != l) printf("[filled %d] ", n);
+}
+static int raw(int n, int code, int thread) {
+    siginfo_t i;
+    memset(&i, 0, sizeof i);
+    i.si_signo = n;
+    i.si_code = code;
+    i.si_pid = getpid();
+    i.si_value.sival_int = 5;
+    return (thread ? syscall(SYS_rt_tgsigqueueinfo, getpid(), getpid(), n, &i)
+                   : syscall(SYS_rt_sigqueueinfo, getpid(), n, &i))
+               ? errno
+               : 0;
+}
+static int mk(timer_t *t, int notify, int n) {
+    struct sigevent e = {.sigev_notify = notify, .sigev_signo = n};
+    e.sigev_value.sival_int = 77;
+    int id;
+    int r = syscall(SYS_timer_create, CLOCK_MONOTONIC, &e, &id);
+    *t = (timer_t)(long)id;
+    return r ? errno : 0;
+}
+static int idof(timer_t t) {
+    return (int)(long)t;
+}
+static void arm(timer_t t) {
+    struct itimerspec i = {.it_value = {0, 1000000}};
+    syscall(SYS_timer_settime, idof(t), 0, &i, 0);
+    usleep(50000);
+}
+static void seg(int n, siginfo_t *i, void *c) {
+    (void)c;
+    printf("sig=%d code=%d addr=%lx q=%d ", n, i->si_code, (long)i->si_addr, sigq());
+    fflush(stdout);
+    reap();
+    _exit(0);
+}
+static pid_t target(int r, int e, int l) {
+    int p[2];
+    char c;
+    (void)!pipe(p);
+    fflush(stdout);
+    pid_t k = fork();
+    if (!k) {
+        block();
+        siglimit(0, l, 100);
+        rset(r, e);
+        (void)!write(p[1], "x", 1);
+        idle(0);
+    }
+    (void)!read(p[0], &c, 1);
+    close(p[0]);
+    close(p[1]);
+    kids[nkids++] = k;
+    return k;
+}
+static void put(const char *f, const char *t) {
+    int fd = open(f, O_WRONLY);
+    if (fd < 0 || write(fd, t, strlen(t)) < 0) printf("[%s %s] ", f, en(errno));
+    close(fd);
+}
+static void newuser(int u) {
+    char b[64];
+    prctl(PR_SET_DUMPABLE, 1);
+    printf("unshare:%s ", en(unshare(CLONE_NEWUSER) ? errno : 0));
+    put("/proc/self/setgroups", "deny");
+    snprintf(b, 64, "0 %d 1", u);
+    put("/proc/self/uid_map", b);
+}
+static int handled;
+static void on(int n) {
+    (void)n;
+    handled++;
+}
+
+CASE(at_limit) {
+    become(u);
+    block();
+    for (int l = 0; l < 4; l++) {
+        siglimit(0, l, 100);
+        int n = fill(9);
+        printf("limit%d:n=%d %s ", l, n, en(errno));
+        printf("q=%d ", sigq());
+        while (n--) {
+            sigset_t s;
+            sigemptyset(&s);
+            sigaddset(&s, RT);
+            struct timespec z = {0, 0};
+            sigtimedwait(&s, 0, &z);
+        }
+        printf("after=%d ", sigq());
+    }
+}
+CASE(kill_standard) {
+    full(u, 2);
+    printf("%s ", kl(getpid(), SIGUSR1));
+    printf("q=%d ", sigq());
+    take(SIGUSR1);
+    printf("taken:q=%d ", sigq());
+}
+CASE(kill_realtime) {
+    full(u, 2);
+    printf("%s ", kl(getpid(), RT + 1));
+    printf("q=%d ", sigq());
+    take(RT + 1);
+    printf("again:%s,", kl(getpid(), RT + 1));
+    printf("%s ", kl(getpid(), RT + 1));
+    take(RT + 1);
+    take(RT + 1);
+}
+CASE(tgkill_both) {
+    full(u, 2);
+    printf("std:%s ", en(syscall(SYS_tgkill, getpid(), getpid(), SIGUSR1) ? errno : 0));
+    take(SIGUSR1);
+    printf("rt:%s ", en(syscall(SYS_tgkill, getpid(), getpid(), RT + 1) ? errno : 0));
+    take(RT + 1);
+}
+CASE(queue_standard) {
+    full(u, 2);
+    printf("%s ", sq(getpid(), SIGUSR1, 7));
+    printf("q=%d ", sigq());
+    take(SIGUSR1);
+}
+CASE(queue_pending) {
+    full(u, 2);
+    siglimit(0, 3, 100);
+    printf("first:%s ", sq(getpid(), SIGUSR1, 7));
+    printf("q=%d ", sigq());
+    printf("second:%s ", sq(getpid(), SIGUSR1, 8));
+    printf("q=%d ", sigq());
+    siglimit(0, 2, 100);
+    printf("over:%s ", sq(getpid(), SIGUSR1, 9));
+    take(SIGUSR1);
+}
+CASE(raw_codes) {
+    full(u, 2);
+    int codes[] = {-1, -2, -6, -60, 0, 1, 0x80};
+    for (int i = 0; i < 7; i++) {
+        printf("code%d:rt=%s ", codes[i], en(raw(RT + 1, codes[i], 0)));
+        take(RT + 1);
+        printf("std=%s ", en(raw(SIGUSR1, codes[i], 0)));
+        take(SIGUSR1);
+    }
+    printf("thread:rt=%s ", en(raw(RT + 1, -1, 1)));
+    printf("std=%s ", en(raw(SIGUSR1, -1, 1)));
+    take(SIGUSR1);
+}
+CASE(signal_zero) {
+    full(u, 2);
+    printf("kill0:%s ", kl(getpid(), 0));
+    printf("queue0:%s ", sq(getpid(), 0, 0));
+}
+CASE(ignored) {
+    full(u, 2);
+    signal(RT + 1, SIG_IGN);
+    signal(SIGUSR1, SIG_IGN);
+    printf("blocked_ignored:rt=%s ", sq(getpid(), RT + 1, 1));
+    sigset_t s;
+    sigemptyset(&s);
+    sigaddset(&s, RT + 1);
+    sigaddset(&s, SIGUSR1);
+    sigprocmask(SIG_UNBLOCK, &s, 0);
+    printf("ignored:rt=%s ", sq(getpid(), RT + 1, 1));
+    printf("std=%s ", sq(getpid(), SIGUSR1, 1));
+}
+CASE(pidfd) {
+    full(u, 2);
+    int fd = syscall(SYS_pidfd_open, getpid(), 0);
+    printf("rt:%s ", en(syscall(SYS_pidfd_send_signal, fd, RT + 1, 0, 0) ? errno : 0));
+    take(RT + 1);
+    printf("std:%s ", en(syscall(SYS_pidfd_send_signal, fd, SIGUSR1, 0, 0) ? errno : 0));
+    take(SIGUSR1);
+}
+CASE(timers) {
+    become(u);
+    block();
+    siglimit(0, 3, 100);
+    timer_t t[9];
+    for (int i = 0; i < 5; i++) {
+        printf("%s ", en(mk(&t[i], SIGEV_SIGNAL, RT + 1)));
+        printf("q=%d ", sigq());
+    }
+    printf("queue:%s ", sq(getpid(), RT, 1));
+    arm(t[0]);
+    printf("fired:q=%d ", sigq());
+    take(RT + 1);
+    printf("taken:q=%d ", sigq());
+    syscall(SYS_timer_delete, idof(t[1]));
+    printf("deleted:q=%d ", sigq());
+}
+CASE(timer_none) {
+    full(u, 2);
+    timer_t t;
+    printf("none:%s ", en(mk(&t, SIGEV_NONE, 0)));
+    printf("signal:%s bad_signal:", en(mk(&t, SIGEV_SIGNAL, RT)));
+    printf("%s ", en(mk(&t, SIGEV_SIGNAL, 99)));
+    int id;
+    printf("null_event:%s bad_clock:", en(syscall(SYS_timer_create, CLOCK_MONOTONIC, 0, &id) ? errno : 0));
+    printf("%s ", en(syscall(SYS_timer_create, 99, 0, &id) ? errno : 0));
+}
+CASE(timer_fires_full) {
+    become(u);
+    block();
+    siglimit(0, 3, 100);
+    timer_t t;
+    mk(&t, SIGEV_SIGNAL, RT + 1);
+    fill(9);
+    arm(t);
+    printf("q=%d ", sigq());
+    take(RT + 1);
+}
+CASE(timer_deleted_pending) {
+    become(u);
+    block();
+    siglimit(0, 3, 100);
+    timer_t t;
+    mk(&t, SIGEV_SIGNAL, RT + 1);
+    arm(t);
+    printf("pending:q=%d ", sigq());
+    syscall(SYS_timer_delete, idof(t));
+    printf("deleted:q=%d ", sigq());
+    take(RT + 1);
+    printf("taken:q=%d ", sigq());
+}
+CASE(timer_exec) {
+    become(u);
+    siglimit(0, 3, 100);
+    timer_t t;
+    mk(&t, SIGEV_SIGNAL, RT + 1);
+    printf("before=%d exec:", sigq());
+    run("ran");
+}
+CASE(child) {
+    full(u, 2);
+    fflush(stdout);
+    pid_t p = fork();
+    if (!p) {
+        printf("child:q=%d ", sigq());
+        take(RT);
+        fflush(stdout);
+        _exit(3);
+    }
+    usleep(100000);
+    printf("q=%d ", sigq());
+    take(SIGCHLD);
+    waitpid(p, 0, 0);
+}
+CASE(itimer) {
+    full(u, 2);
+    sigset_t s;
+    sigemptyset(&s);
+    sigaddset(&s, SIGALRM);
+    alarm(0);
+    sigprocmask(SIG_BLOCK, &s, 0);
+    struct itimerval i = {.it_value = {0, 1000}};
+    setitimer(ITIMER_REAL, &i, 0);
+    usleep(50000);
+    printf("q=%d ", sigq());
+    take(SIGALRM);
+}
+CASE(fault) {
+    full(u, 2);
+    struct sigaction a = {.sa_sigaction = seg, .sa_flags = SA_SIGINFO};
+    sigaction(SIGSEGV, &a, 0);
+    *(volatile int *)0x1230 = 1;
+}
+CASE(pipe_signal) {
+    full(u, 2);
+    int p[2];
+    (void)!pipe(p);
+    close(p[0]);
+    (void)!write(p[1], "x", 1);
+    take(SIGPIPE);
+}
+CASE(fasync) {
+    full(u, 2);
+    int p[2];
+    (void)!pipe(p);
+    fcntl(p[0], F_SETOWN, getpid());
+    fcntl(p[0], 10, RT + 1);
+    fcntl(p[0], F_SETFL, O_ASYNC | O_NONBLOCK);
+    (void)!write(p[1], "x", 1);
+    usleep(20000);
+    printf("rt:");
+    take(RT + 1);
+    printf("io:");
+    take(SIGIO);
+}
+CASE(mq) {
+    full(u, 2);
+    char n[32];
+    snprintf(n, 32, "/q%d", getpid());
+    struct mq_attr at = {.mq_maxmsg = 2, .mq_msgsize = 8};
+    int q = syscall(SYS_mq_open, n + 1, O_CREAT | O_RDWR, 0600, &at);
+    if (q < 0) {
+        printf("mq_open %s ", en(errno));
+        return;
+    }
+    struct sigevent e = {.sigev_notify = SIGEV_SIGNAL, .sigev_signo = RT + 1};
+    e.sigev_value.sival_int = 9;
+    printf("notify:%s ", en(syscall(SYS_mq_notify, q, &e) ? errno : 0));
+    syscall(SYS_mq_timedsend, q, "a", 1, 0, 0);
+    take(RT + 1);
+    syscall(SYS_mq_unlink, n + 1);
+}
+CASE(stop_kill) {
+    full(u, 2);
+    fflush(stdout);
+    pid_t p = fork();
+    if (!p) {
+        idle(0);
+    }
+    printf("stop:%s ", kl(p, SIGSTOP));
+    int st;
+    waitpid(p, &st, WUNTRACED);
+    printf("stopped=%d ", WIFSTOPPED(st));
+    printf("cont:%s ", kl(p, SIGCONT));
+    printf("kill:%s ", kl(p, SIGKILL));
+    waitpid(p, &st, 0);
+    printf("sig=%d ", WTERMSIG(st));
+}
+CASE(sender_receiver) {
+    int v = next_uid + 5000;
+    pid_t p = target(v, v, 2);
+    siglimit(0, 0, 100);
+    printf("root0_to_user:%s,", sq(p, RT, 1));
+    printf("%s,", sq(p, RT, 1));
+    printf("%s ", sq(p, RT, 1));
+    printf("receiver");
+    qof(p);
+    printf(" kill_rt:%s ", kl(p, RT));
+    printf("std:%s ", kl(p, SIGUSR1));
+    qof(p);
+    (void)u;
+}
+CASE(effective) {
+    pid_t p = target(u, 0, 2);
+    int n = 0;
+    while (n < 5 && !sigqueue(p, RT, (union sigval){1})) n++;
+    printf("real_user_euid0:n=%d ", n);
+    qof(p);
+    pid_t q = target(u, u, 5);
+    printf(" other_process");
+    qof(q);
+    n = 0;
+    while (n < 9 && !sigqueue(q, RT, (union sigval){1})) n++;
+    printf(" n=%d ", n);
+}
+CASE(cap_resource) {
+    with_caps(u, BIT(CAP_SYS_RESOURCE) | BIT(CAP_SYS_ADMIN) | BIT(CAP_KILL),
+              BIT(CAP_SYS_RESOURCE) | BIT(CAP_SYS_ADMIN) | BIT(CAP_KILL));
+    block();
+    siglimit(0, 2, 100);
+    printf("n=%d ", fill(9));
+    timer_t t;
+    printf("timer:%s ", en(mk(&t, SIGEV_SIGNAL, RT)));
+}
+CASE(changes_user) {
+    int v = next_uid + 6000;
+    block();
+    siglimit(0, 5, 100);
+    rset(u, 0);
+    printf("n=%d ", fill(3));
+    printf("q=%d ", sigq());
+    syscall(SYS_setresuid, v, 0, 0);
+    printf("changed:q=%d ", sigq());
+    pid_t p = target(u, u, 5);
+    printf("old_user");
+    qof(p);
+    take(RT);
+    printf("taken:");
+    qof(p);
+    siglimit(0, 2, 100);
+    printf("more=%d ", fill(9));
+}
+CASE(exits) {
+    pid_t p = target(u, u, 9);
+    fflush(stdout);
+    pid_t k = fork();
+    if (!k) {
+        full(u, 4);
+        _exit(0);
+    }
+    siginfo_t si;
+    waitid(P_PID, k, &si, WEXITED | WNOWAIT);
+    printf("zombie");
+    qof(p);
+    waitpid(k, 0, 0);
+    printf(" reaped");
+    qof(p);
+}
+CASE(exec_keeps) {
+    full(u, 2);
+    run("ran");
+}
+CASE(lowered) {
+    full(u, 4);
+    siglimit(0, 1, 100);
+    printf("q=%d ", sigq());
+    printf("more:%s ", sq(getpid(), RT, 1));
+    siglimit(0, 5, 100);
+    printf("raised:%s ", sq(getpid(), RT, 1));
+}
+CASE(infinity) {
+    siglimit(0, RLIM_INFINITY, RLIM_INFINITY);
+    become(u);
+    block();
+    printf("n=%d ", fill(200));
+}
+CASE(signalfd_takes) {
+    full(u, 2);
+    sigset_t s;
+    sigemptyset(&s);
+    sigaddset(&s, RT);
+    int fd = signalfd(-1, &s, SFD_NONBLOCK);
+    struct signalfd_siginfo i;
+    printf("read=%d ", (int)read(fd, &i, sizeof i));
+    printf("q=%d ", sigq());
+}
+CASE(ignoring_drops) {
+    full(u, 2);
+    signal(RT, SIG_IGN);
+    printf("q=%d ", sigq());
+}
+CASE(ns_inside) {
+    full(u, 2);
+    siglimit(0, 4, 100);
+    newuser(u);
+    printf("q=%d ", sigq());
+    siglimit(0, 50, 100);
+    printf("raised:n=%d ", fill(9));
+    printf("q=%d ", sigq());
+}
+CASE(ns_outside_sees) {
+    pid_t p = target(u, u, 4);
+    fflush(stdout);
+    int c[2];
+    char x;
+    (void)!pipe(c);
+    pid_t k = fork();
+    if (!k) {
+        become(u);
+        block();
+        siglimit(0, 50, 100);
+        newuser(u);
+        printf("inside=%d ", fill(3));
+        printf("q=%d ", sigq());
+        fflush(stdout);
+        (void)!write(c[1], "x", 1);
+        idle(0);
+    }
+    kids[nkids++] = k;
+    (void)!read(c[0], &x, 1);
+    printf("outside");
+    qof(p);
+    printf(" send:%s,", sq(p, RT, 1));
+    printf("%s ", sq(p, RT, 1));
+}
+/* None at all, as what else root has queued on the machine counts too. */
+CASE(ns_root_made) {
+    char b[64];
+    int p[2], q[2];
+    char c;
+    (void)!pipe(p);
+    (void)!pipe(q);
+    prctl(PR_SET_DUMPABLE, 1);
+    siglimit(0, 0, 100);
+    fflush(stdout);
+    pid_t k = fork();
+    if (!k) {
+        unshare(CLONE_NEWUSER);
+        (void)!write(p[1], "x", 1);
+        (void)!read(q[0], &c, 1);
+        printf("setresuid:%s ", en(rset(1000, 1000)));
+        block();
+        siglimit(0, 50, 100);
+        printf("raised:n=%d ", fill(9));
+        fflush(stdout);
+        _exit(0);
+    }
+    (void)!read(p[0], &c, 1);
+    snprintf(b, 64, "/proc/%d/uid_map", k);
+    char m[64];
+    snprintf(m, 64, "0 0 1\n1000 %d 1\n", u);
+    put(b, m);
+    fflush(stdout);
+    (void)!write(q[1], "x", 1);
+    waitpid(k, 0, 0);
+}
+CASE(handler) {
+    full(u, 3);
+    signal(RT, on);
+    sigset_t s;
+    sigemptyset(&s);
+    sigaddset(&s, RT);
+    sigprocmask(SIG_UNBLOCK, &s, 0);
+    printf("handled=%d ", handled);
+    printf("q=%d ", sigq());
+}
+CASE(two_kills) {
+    become(u);
+    block();
+    siglimit(0, 9, 100);
+    kill(getpid(), SIGUSR1);
+    printf("one:q=%d ", sigq());
+    kill(getpid(), SIGUSR1);
+    printf("two:q=%d ", sigq());
+    kill(getpid(), RT);
+    kill(getpid(), RT);
+    printf("rt_two:q=%d ", sigq());
+    syscall(SYS_tgkill, getpid(), getpid(), SIGUSR1);
+    printf("to_thread:q=%d ", sigq());
+}
+CASE(user_std_over) {
+    full(u, 2);
+    siglimit(0, 0, 100);
+    printf("std:%s ", kl(getpid(), SIGUSR1));
+    printf("q=%d ", sigq());
+    printf("std2:%s ", kl(getpid(), SIGUSR2));
+    printf("q=%d ", sigq());
+    take(SIGUSR1);
+}
+CASE(self_stop) {
+    full(u, 2);
+    fflush(stdout);
+    pid_t p = fork();
+    if (!p) {
+        block();
+        idle(0);
+    }
+    usleep(30000);
+    kill(p, SIGTSTP);
+    kill(p, SIGCONT);
+    printf("child_blocked_stop_cont:q=%d ", sigq());
+}
+CASE(root_queue_unlimited_receiver) {
+    (void)u;
+    int v = next_uid + 5000;
+    pid_t p = target(v, v, 0);
+    printf("queue_std:%s ", sq(p, SIGUSR1, 1));
+    printf("queue_rt:%s ", sq(p, RT, 1));
+    printf("kill_rt:%s ", kl(p, RT));
+    qof(p);
+}
+CASE(timer_limits_of_caller) {
+    become(u);
+    block();
+    siglimit(0, 1, 100);
+    timer_t t;
+    printf("first:%s ", en(mk(&t, SIGEV_SIGNAL, RT)));
+    siglimit(0, 0, 100);
+    arm(t);
+    take(RT);
+    arm(t);
+    take(RT);
+    printf("q=%d ", sigq());
+}
+CASE(timer_ignored) {
+    become(u);
+    block();
+    siglimit(0, 1, 100);
+    signal(RT, SIG_IGN);
+    timer_t t;
+    mk(&t, SIGEV_SIGNAL, RT);
+    sigset_t s;
+    sigemptyset(&s);
+    sigaddset(&s, RT);
+    sigprocmask(SIG_UNBLOCK, &s, 0);
+    arm(t);
+    printf("q=%d ", sigq());
+    syscall(SYS_timer_delete, idof(t));
+    printf("deleted:q=%d ", sigq());
+}
+CASE(timer_thread_and_user) {
+    int v = next_uid + 7000;
+    siglimit(0, 5, 100);
+    rset(u, 0);
+    block();
+    timer_t t;
+    mk(&t, SIGEV_SIGNAL, RT);
+    printf("q=%d ", sigq());
+    syscall(SYS_setresuid, v, 0, 0);
+    printf("changed:q=%d ", sigq());
+    pid_t p = target(u, u, 5);
+    printf("old");
+    qof(p);
+    syscall(SYS_timer_delete, idof(t));
+    printf(" deleted");
+    qof(p);
+}
+CASE(bare_first) {
+    full(u, 2);
+    printf("bare:%s ", kl(getpid(), RT + 1));
+    siglimit(0, 5, 100);
+    printf("queued:%s ", sq(getpid(), RT + 1, 6));
+    printf("q=%d ", sigq());
+    take(RT + 1);
+    take(RT + 1);
+}
+CASE(bare_second) {
+    full(u, 2);
+    siglimit(0, 3, 100);
+    printf("queued:%s ", sq(getpid(), RT + 1, 6));
+    printf("bare:%s ", kl(getpid(), RT + 1));
+    printf("q=%d ", sigq());
+    take(RT + 1);
+    take(RT + 1);
+}
+CASE(both_ways) {
+    full(u, 2);
+    printf("process:%s ", kl(getpid(), RT + 1));
+    printf("thread:%s ", en(raw(RT + 1, 0, 1)));
+    take(RT + 1);
+    take(RT + 1);
+}
+CASE(thread_pending_exits) {
+    pid_t p = target(u, u, 9);
+    fflush(stdout);
+    pid_t k = fork();
+    if (!k) {
+        become(u);
+        block();
+        syscall(SYS_tgkill, getpid(), getpid(), RT);
+        syscall(SYS_tgkill, getpid(), getpid(), SIGUSR1);
+        timer_t t;
+        mk(&t, SIGEV_SIGNAL, RT);
+        printf("ending:q=%d ", sigq());
+        fflush(stdout);
+        _exit(0);
+    }
+    siginfo_t si;
+    waitid(P_PID, k, &si, WEXITED | WNOWAIT);
+    printf("zombie");
+    qof(p);
+    waitpid(k, 0, 0);
+    printf(" reaped");
+    qof(p);
+}
+CASE(group) {
+    pid_t p = target(u, u, 1);
+    pid_t q = target(u, u, 9);
+    setpgid(p, p);
+    setpgid(q, p);
+    printf("fill:%s ", sq(p, RT, 1));
+    printf("group:%s ", kl(-p, RT + 1));
+    qof(q);
+    printf(" std:%s ", kl(-p, SIGUSR1));
+    qof(q);
+}
+static const struct row {
+    const char *name;
+    void (*run)(int);
+} signals[] = {{"at_limit", at_limit},
+               {"kill_standard", kill_standard},
+               {"kill_realtime", kill_realtime},
+               {"tgkill_both", tgkill_both},
+               {"queue_standard", queue_standard},
+               {"queue_pending", queue_pending},
+               {"raw_codes", raw_codes},
+               {"signal_zero", signal_zero},
+               {"ignored", ignored},
+               {"pidfd", pidfd},
+               {"child", child},
+               {"itimer", itimer},
+               {"fault", fault},
+               {"pipe_signal", pipe_signal},
+               {"fasync", fasync},
+               {"mq", mq},
+               {"stop_kill", stop_kill},
+               {"sender_receiver", sender_receiver},
+               {"effective", effective},
+               {"cap_resource", cap_resource},
+               {"changes_user", changes_user},
+               {"exits", exits},
+               {"exec_keeps", exec_keeps},
+               {"lowered", lowered},
+               {"infinity", infinity},
+               {"signalfd_takes", signalfd_takes},
+               {"ignoring_drops", ignoring_drops},
+               {"handler", handler},
+               {"two_kills", two_kills},
+               {"user_std_over", user_std_over},
+               {"self_stop", self_stop},
+               {"root_queue_unlimited_receiver", root_queue_unlimited_receiver},
+               {"bare_first", bare_first},
+               {"bare_second", bare_second},
+               {"both_ways", both_ways},
+               {"thread_pending_exits", thread_pending_exits},
+               {"group", group}},
+  timers_rows[] = {{"timers", timers},
+                   {"timer_none", timer_none},
+                   {"timer_fires_full", timer_fires_full},
+                   {"timer_deleted_pending", timer_deleted_pending},
+                   {"timer_exec", timer_exec},
+                   {"timer_limits_of_caller", timer_limits_of_caller},
+                   {"timer_ignored", timer_ignored},
+                   {"timer_thread_and_user", timer_thread_and_user}},
+  namespaces[] = {{"ns_inside", ns_inside}, {"ns_outside_sees", ns_outside_sees}, {"ns_root_made", ns_root_made}};
+#define MODE(name, rows, uid) {name, rows, sizeof rows / sizeof *rows, uid}
+static const struct {
+    const char *name;
+    const struct row *rows;
+    size_t count;
+    int uid;
+} modes[] = {MODE("sigpending-signals", signals, 40000), MODE("sigpending-timers", timers_rows, 41000),
+             MODE("sigpending-namespace", namespaces, 42000)};
+
+static void row(const struct row *row) {
+    printf("%s: ", row->name);
+    fflush(stdout);
+    next_uid++;
+    pid_t p = fork();
+    if (p == 0) {
+        setpgid(0, 0);
+        alarm(20);
+        row->run(next_uid);
+        fflush(stdout);
+        reap();
+        _exit(0);
+    }
+    int status = 0;
+    waitpid(p, &status, 0);
+    kill(-p, SIGKILL);
+    if (WIFSIGNALED(status)) printf("[signal %d]", WTERMSIG(status));
+    printf("\n");
+    fflush(stdout);
+}
+
+int main(int argc, char **argv) {
+    const char *mode = argc > 1 ? argv[1] : "";
+    /* The program the rows run. */
+    if (!strcmp(mode, "ran")) {
+        printf("ran q=%d ", sigq());
+        return 0;
+    }
+    for (size_t i = 0; i < sizeof modes / sizeof *modes; i++) {
+        if (strcmp(mode, modes[i].name)) continue;
+        next_uid = modes[i].uid;
+        for (size_t r = 0; r < modes[i].count; r++) row(&modes[i].rows[r]);
+        return 0;
+    }
+    return 2;
+}

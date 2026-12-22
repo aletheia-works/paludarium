@@ -87,18 +87,21 @@ impl Maps {
 
 /// The most the users of a new user namespace may have together, counted for
 /// its owner outside, from the limits of the process that makes it.
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct Most {
     /// Bytes of POSIX message queues (`RLIMIT_MSGQUEUE`).
     pub(crate) msgqueue: u64,
     /// Tasks (`RLIMIT_NPROC`).
     pub(crate) tasks: u64,
+    /// Queued signals and POSIX timers (`RLIMIT_SIGPENDING`).
+    pub(crate) signals: u64,
 }
 #[cfg(test)]
 impl Most {
     pub(crate) const UNLIMITED: Self = Self {
         msgqueue: u64::MAX,
         tasks: u64::MAX,
+        signals: u64::MAX,
     };
 }
 

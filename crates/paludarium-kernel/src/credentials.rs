@@ -366,7 +366,7 @@ impl Credentials {
         let mut owners = Vec::new();
         let mut at = &self.user.0;
         while let Some(parent) = at.users.parent() {
-            owners.push(((parent.inode, at.users.owner()), at.users.most().tasks));
+            owners.push(((parent.inode, at.users.owner()), at.users.most()));
             at = parent;
         }
         crate::nproc::Place {

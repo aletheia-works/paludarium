@@ -502,6 +502,7 @@ impl Kernel {
 pub(crate) fn forced_sigsegv() -> signals::PendingSignal {
     signals::PendingSignal {
         counted: false,
+        share: crate::sigpending::Share::Unasked,
         target: signals::PendingTarget::Thread,
         number: paludarium_types::signal::SIGSEGV,
         code: 0x80,

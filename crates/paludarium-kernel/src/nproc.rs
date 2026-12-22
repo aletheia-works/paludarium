@@ -1,5 +1,6 @@
 //! `RLIMIT_NPROC`: how many tasks each user has, and what a user at its
-//! limit may not do.
+//! limit may not do; and how many signals are queued for each, which
+//! [`crate::sigpending`] limits.
 //!
 //! A task counts for its real user from the clone that made it: a thread
 //! until it ends, a process until it is reaped. In a user namespace it also
@@ -10,10 +11,12 @@
 //! instead, whose next exec then fails if its user is still past the limit.
 
 use std::collections::BTreeMap;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 
 use paludarium_types::Errno;
+
+use crate::users::Most;
 
 /// `RLIMIT_NPROC`'s number.
 pub(crate) const RLIMIT_NPROC: usize = 6;
@@ -21,14 +24,14 @@ pub(crate) const RLIMIT_NPROC: usize = 6;
 /// A user namespace, by its inode, and a kernel user ID.
 pub(crate) type User = (u32, u32);
 
-/// Whom a task counts for.
+/// Whom a task, or a signal queued for it, counts for.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct Place {
-    /// Its real user in its user namespace, which `RLIMIT_NPROC` limits.
+    /// Its real user in its user namespace, which its own limits hold for.
     pub(crate) user: User,
     /// The owner of each user namespace it is in, from the inside out, and
-    /// the most tasks that count may have.
-    pub(crate) owners: Vec<(User, u64)>,
+    /// the most those counts may have.
+    pub(crate) owners: Vec<(User, Most)>,
 }
 
 impl Place {
@@ -37,9 +40,14 @@ impl Place {
     }
 }
 
-/// The tasks of each user of the machine; a user with none has no entry.
+/// The tasks of each user of the machine, of whom one with none has no
+/// entry, and the count of the signals queued for each, which the tasks and
+/// the signals that count there keep.
 #[derive(Debug, Default)]
-pub(crate) struct Counts(Mutex<BTreeMap<User, u64>>);
+pub(crate) struct Counts {
+    tasks: Mutex<BTreeMap<User, u64>>,
+    signals: Mutex<BTreeMap<User, Weak<AtomicU64>>>,
+}
 
 type Table<'a> = MutexGuard<'a, BTreeMap<User, u64>>;
 
@@ -63,19 +71,76 @@ fn remove(table: &mut Table<'_>, place: &Place) {
 /// Whether a count of `place` is past its most, `limit` being the user's.
 fn over(table: &Table<'_>, place: &Place, limit: u64) -> bool {
     let past = |user: &User, most| table.get(user).is_some_and(|&count| count > most);
-    past(&place.user, limit) || place.owners.iter().any(|(user, most)| past(user, *most))
+    past(&place.user, limit)
+        || place
+            .owners
+            .iter()
+            .any(|(user, most)| past(user, most.tasks))
+}
+
+/// The counts of queued signals that one [`Place`] adds to: its user's, then
+/// each owner's with the most it may have.
+#[derive(Debug)]
+struct Queues(Vec<(Arc<AtomicU64>, u64)>);
+
+impl Queues {
+    /// Counts one more: not, with nothing counted, when that takes a count
+    /// past its most, `limit` being the user's. With no `limit` it counts
+    /// whatever there is.
+    fn add(&self, limit: Option<u64>) -> bool {
+        for (at, (count, most)) in self.0.iter().enumerate() {
+            let before = count.fetch_add(1, Ordering::Relaxed);
+            let most = if at == 0 {
+                limit
+            } else {
+                limit.and(Some(*most))
+            };
+            if most.is_some_and(|most| before >= most) {
+                Self::take(&self.0[..=at]);
+                return false;
+            }
+        }
+        true
+    }
+    fn take(counts: &[(Arc<AtomicU64>, u64)]) {
+        for (count, _) in counts {
+            count.fetch_sub(1, Ordering::Relaxed);
+        }
+    }
 }
 
 impl Counts {
     fn lock(&self) -> Table<'_> {
-        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+        self.tasks.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+    fn queues(&self, place: &Place) -> Queues {
+        let mut table = self.signals.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut count = |user| {
+            table.get(&user).and_then(Weak::upgrade).unwrap_or_else(|| {
+                table.retain(|_, count| count.strong_count() != 0);
+                let count = Arc::default();
+                table.insert(user, Arc::downgrade(&count));
+                count
+            })
+        };
+        let mut queues = vec![(count(place.user), u64::MAX)];
+        queues.extend(
+            place
+                .owners
+                .iter()
+                .map(|&(user, most)| (count(user), most.signals)),
+        );
+        Queues(queues)
     }
     /// Counts the first task, which no limit stops.
     pub(crate) fn first(self: &Arc<Self>, place: Place) -> Charge {
         add(&mut self.lock(), &place);
         Charge {
             counts: Arc::clone(self),
-            place: Mutex::new(place),
+            place: Mutex::new(Placed {
+                place,
+                queues: None,
+            }),
             exceeded: AtomicBool::new(false),
         }
     }
@@ -84,18 +149,35 @@ impl Counts {
     pub(crate) fn of(&self, user: User) -> u64 {
         self.lock().get(&user).copied().unwrap_or_default()
     }
-    /// Whether no task counts for anyone.
+    /// The signals queued for `user`.
+    #[cfg(test)]
+    pub(crate) fn signals_of(&self, user: User) -> u64 {
+        let table = self.signals.lock().unwrap_or_else(PoisonError::into_inner);
+        let count = table.get(&user).and_then(Weak::upgrade);
+        count.map_or(0, |count| count.load(Ordering::Relaxed))
+    }
+    /// Whether nothing counts for anyone.
     #[cfg(test)]
     pub(crate) fn is_empty(&self) -> bool {
-        self.lock().is_empty()
+        let table = self.signals.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut queued = table.values().filter_map(Weak::upgrade);
+        self.lock().is_empty() && queued.all(|count| count.load(Ordering::Relaxed) == 0)
     }
+}
+
+/// Where a task counts, and the counts of the signals queued there once one
+/// was.
+#[derive(Debug)]
+struct Placed {
+    place: Place,
+    queues: Option<Arc<Queues>>,
 }
 
 /// One task's part in the counts, given back when dropped.
 #[derive(Debug)]
 pub(crate) struct Charge {
     counts: Arc<Counts>,
-    place: Mutex<Place>,
+    place: Mutex<Placed>,
     /// The task's real user changed to one past the limit, and no exec or
     /// clone has gone through since.
     exceeded: AtomicBool,
@@ -107,7 +189,7 @@ impl Charge {
     pub(crate) fn counts(&self) -> Arc<Counts> {
         Arc::clone(&self.counts)
     }
-    fn place(&self) -> MutexGuard<'_, Place> {
+    fn place(&self) -> MutexGuard<'_, Placed> {
         self.place.lock().unwrap_or_else(PoisonError::into_inner)
     }
     /// Counts a task that this one makes, in `place`: `EAGAIN`, with nothing
@@ -124,7 +206,10 @@ impl Charge {
         }
         Ok(Charge {
             counts: Arc::clone(&self.counts),
-            place: Mutex::new(place),
+            place: Mutex::new(Placed {
+                place,
+                queues: None,
+            }),
             exceeded: AtomicBool::new(self.exceeded.swap(false, Ordering::Relaxed)),
         })
     }
@@ -134,7 +219,7 @@ impl Charge {
     pub(crate) fn change_user(&self, new: Place, limit: u64, root: bool) {
         let mut place = self.place();
         let mut table = self.counts.lock();
-        if new.user != place.user {
+        if new.user != place.place.user {
             let exceeded = !root && over(&table, &new, limit);
             self.exceeded.store(exceeded, Ordering::Relaxed);
         }
@@ -147,10 +232,29 @@ impl Charge {
         let mut table = self.counts.lock();
         Self::shift(&mut table, &mut place, new);
     }
-    fn shift(table: &mut Table<'_>, place: &mut Place, new: Place) {
+    fn shift(table: &mut Table<'_>, place: &mut Placed, new: Place) {
         add(table, &new);
-        remove(table, place);
-        *place = new;
+        remove(table, &place.place);
+        *place = Placed {
+            place: new,
+            queues: None,
+        };
+    }
+    fn queues(&self) -> Arc<Queues> {
+        let mut placed = self.place();
+        let Placed { place, queues } = &mut *placed;
+        Arc::clone(queues.get_or_insert_with(|| Arc::new(self.counts.queues(place))))
+    }
+    /// The signals queued for the task's user.
+    pub(crate) fn signals(&self) -> u64 {
+        self.queues().0[0].0.load(Ordering::Relaxed)
+    }
+    /// Counts a signal queued for the task, whose user it stays with; none,
+    /// with nothing counted, when that takes a count past its most. With no
+    /// `limit` it counts whatever there is.
+    pub(crate) fn queue_signal(&self, limit: Option<u64>) -> Option<Arc<SignalCharge>> {
+        let queues = self.queues();
+        queues.add(limit).then(|| Arc::new(SignalCharge(queues)))
     }
     /// What exec asks before anything else: `EAGAIN` for a marked task whose
     /// user is still past `limit`, whoever it is; otherwise the mark goes,
@@ -161,12 +265,23 @@ impl Charge {
             let limit = limit();
             // A task's place is locked before the table.
             let place = self.place();
-            if over(&self.counts.lock(), &place, limit) {
+            if over(&self.counts.lock(), &place.place, limit) {
                 return Err(Errno::EAGAIN);
             }
             self.exceeded.store(false, Ordering::Relaxed);
         }
         Ok(())
+    }
+}
+
+/// One queued signal's, or one timer's, part in the counts, given back when
+/// dropped.
+#[derive(Debug)]
+pub(crate) struct SignalCharge(Arc<Queues>);
+
+impl Drop for SignalCharge {
+    fn drop(&mut self) {
+        Queues::take(&self.0.0);
     }
 }
 
@@ -200,7 +315,7 @@ impl Eq for Counted {}
 impl Drop for Charge {
     fn drop(&mut self) {
         let place = self.place.get_mut().unwrap_or_else(PoisonError::into_inner);
-        remove(&mut self.counts.lock(), place);
+        remove(&mut self.counts.lock(), &place.place);
     }
 }
 

@@ -9896,8 +9896,21 @@ kernel.
   `prlimit64` on another thread, to read
   or to set, needs `CAP_SYS_RESOURCE`, or the caller's real user and group IDs
   to be all of that thread's real, effective and saved ones (`EPERM`, before
-  an unknown resource is noticed); a thread's ID names its process. Four are
+  an unknown resource is noticed); a thread's ID names its process. Five more are
   enforced, as in Linux:
+  - `RLIMIT_SIGPENDING`: the most signals queued for a user's processes,
+    counted for the real user the receiver has as each is sent, against the
+    receiver's soft limit, whoever sends it; root is not exempt. A standard
+    signal counts once, and each POSIX timer counts from `timer_create` until
+    it is deleted. At the limit `timer_create` fails with `EAGAIN`, and so
+    do `sigqueue`, `tgkill` and `tkill` of a real-time signal. A standard
+    signal still comes: from `kill` or the kernel it is whole and counts past
+    the limit, from the others it says only its number (`si_code`, `si_pid`
+    and `si_uid` are 0), as a real-time one from `kill` does. `F_SETSIG`'s
+    real-time signal becomes a plain `SIGIO`, and `mq_notify`'s is lost. The
+    signals of an ended process count until it is reaped, and those in a user
+    namespace count for its owner too, as tasks do, whoever made it. `SigQ`
+    in `/proc/<pid>/status` shows the user's count and the limit.
   - `RLIMIT_NOFILE`: a new descriptor past its soft limit gives `EMFILE` (and
     `open` creates nothing), `dup2`/`dup3` onto a number past it `EBADF`, and
     `F_DUPFD` from one past it `EINVAL`.

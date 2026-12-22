@@ -2,6 +2,7 @@
 //! Each worker owns its Kernel thread context; no process lock spans CPU/I/O/wait.
 use crate::credentials::TaskIds;
 use crate::scheduling::Wake;
+use crate::sigpending::{Account, RLIMIT_SIGPENDING, Share, joins};
 use crate::targets::{Sent, Targets, Tif};
 use crate::{
     AltStack, Kernel, Next, SignalAction, SignalInbox, Thread, ThreadState, futex::Futexes, signals,
@@ -220,6 +221,11 @@ pub struct ThreadGroup {
     /// The RLIMIT_MEMLOCK soft limit, which a fault of a `memfd_secret`
     /// page counts against ([`crate::memfd::enter`]).
     memlock: Arc<AtomicU64>,
+    /// Its RLIMIT_SIGPENDING soft limit, which its inboxes ask too.
+    sigpending: Arc<AtomicU64>,
+    /// The parts in the counts of the signals that were pending for the
+    /// leader alone as it ended, which count until the process is reaped.
+    leader_shares: Mutex<Vec<Share>>,
     pub(crate) futexes: Futexes,
     pub(crate) timers: Mutex<crate::timers::Timers>,
     /// Every thread's CPU time, live or exited, for the process's total,
@@ -361,9 +367,8 @@ pub(crate) const TICK_NSEC: u64 = 1_000_000;
 pub(crate) struct PublicThread {
     pub name: [u8; 16],
     pub blocked: u64,
-    /// The signals pending for it, and how many are queued.
+    /// The signals pending for it.
     pub pending: u64,
-    pub queued: usize,
     pub credentials: crate::credentials::Credentials,
     pub memory: Option<paludarium_mmu::MemoryView>,
     pub files: crate::files::FilesView,
@@ -408,6 +413,10 @@ impl Default for ThreadGroup {
             nofile: AtomicU64::new(1024),
             fsize: AtomicU64::new(u64::MAX),
             memlock: Arc::new(AtomicU64::new(8 << 20)),
+            sigpending: Arc::new(AtomicU64::new(crate::namespace_counts::half_the_threads(
+                crate::syscalls::SYSINFO_RAM,
+            ))),
+            leader_shares: Mutex::default(),
             futexes: Futexes::machine(),
             timers: Mutex::default(),
             cpu: Mutex::default(),
@@ -827,6 +836,7 @@ impl ThreadGroup {
             nofile: AtomicU64::new(self.nofile()),
             fsize: AtomicU64::new(self.fsize()),
             memlock: Arc::new(AtomicU64::new(self.memlock.load(Ordering::SeqCst))),
+            sigpending: Arc::new(AtomicU64::new(self.sigpending.load(Ordering::SeqCst))),
             cpu_timers: Mutex::new(cpu_timers),
             cpu_timers_armed: std::sync::atomic::AtomicBool::new(cpu_timers.armed()),
             // A fork keeps the memory, and so the program's initial stack
@@ -863,13 +873,68 @@ impl ThreadGroup {
     pub(crate) fn memlock(&self) -> &Arc<AtomicU64> {
         &self.memlock
     }
+    /// The signals for the thread that is `task` count in this.
+    pub(crate) fn account(&self, task: crate::nproc::Counted) -> Account {
+        Account::new(task, &self.sigpending)
+    }
+    /// The signals for the process count for the thread that is `task` now,
+    /// its new leader.
+    pub(crate) fn count_leader(&self, task: crate::nproc::Counted) {
+        self.count_pending(task.clone());
+        self.inbox_of_process().count_in(self.account(task));
+    }
+    /// So do those that a timer of the process queues for it.
+    pub(crate) fn count_pending(&self, task: crate::nproc::Counted) {
+        self.process_pending
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .counted = task;
+    }
+    /// Counts a POSIX timer that `task`, a thread of the process, makes.
+    pub(crate) fn count_timer(&self, task: &crate::nproc::Charge) -> Result<Share, Errno> {
+        crate::sigpending::count_timer(task, self.sigpending.load(Ordering::Relaxed))
+    }
+    /// The signals queued for the user of thread `tid`, or of the leader once
+    /// that is no longer a member.
+    pub(crate) fn queued_signals(&self, tid: u32) -> u64 {
+        let inbox = self.member(tid);
+        inbox
+            .unwrap_or_else(|| self.inbox_of_process())
+            .account()
+            .queued()
+    }
+    fn member(&self, tid: u32) -> Option<Arc<SignalInbox>> {
+        self.members
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(&tid)
+            .cloned()
+    }
+    /// The process is reaped: nothing is pending for it any more.
+    pub(crate) fn release_signals(&self) {
+        let clear = |shares: &Mutex<Vec<Share>>| {
+            shares
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .clear();
+        };
+        clear(&self.leader_shares);
+        self.process_pending
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .pending
+            .clear();
+        self.inbox_of_process().clear();
+    }
     /// Takes the new soft limit of an enforced resource (RLIMIT_FSIZE,
-    /// RLIMIT_NOFILE or RLIMIT_MEMLOCK); the others are only recorded.
+    /// RLIMIT_NOFILE, RLIMIT_MEMLOCK or RLIMIT_SIGPENDING); the others are
+    /// only recorded.
     pub(crate) fn set_soft_limit(&self, resource: usize, soft: u64) {
         match resource {
             1 => self.fsize.store(soft, Ordering::SeqCst),
             7 => self.nofile.store(soft, Ordering::SeqCst),
             8 => self.memlock.store(soft, Ordering::SeqCst),
+            RLIMIT_SIGPENDING => self.sigpending.store(soft, Ordering::SeqCst),
             _ => {}
         }
     }
@@ -1350,11 +1415,12 @@ impl ThreadGroup {
             let (Some(inbox), Some(timer)) = (inbox, signal.timer) else {
                 continue;
             };
+            let number = signal.number;
             let sent = inbox.send_timer(signal, queued);
             let mut timers = self.timers.lock().unwrap_or_else(PoisonError::into_inner);
             match sent {
                 Some((id, overrun)) => timers.set_overrun(id, overrun),
-                None if !queued => timers.set_aside(timer, signal.number),
+                None if !queued => timers.set_aside(timer, number),
                 None => {}
             }
         }
@@ -1563,10 +1629,11 @@ impl ThreadGroup {
         local.pending = kept;
         let numbers = back.iter().fold(0, |set, s| set | signals::bit(s.number));
         // A standard signal sent since is one with it (`legacy_queue`).
-        pending
-            .pending
-            .retain(|s| s.number >= 32 || numbers & signals::bit(s.number) == 0);
-        back.append(&mut pending.pending);
+        for signal in pending.pending.drain(..) {
+            if !joins(&mut back, &signal) {
+                back.push(signal);
+            }
+        }
         pending.pending = back;
         numbers
     }
@@ -1645,12 +1712,19 @@ impl ThreadGroup {
                 .pending
                 .iter()
                 .any(|s| s.number == number && s.target == signals::PendingTarget::Process);
-        let queued = self.inbox_of_process().send_queued(
+        let inbox = self.inbox_of_process();
+        // It counts for the thread it is sent through.
+        let named = match sent {
+            Sent::Thread(tid) => self.member(tid),
+            _ => None,
+        };
+        let queued = inbox.send_queued(
             signals::PendingSignal {
                 counted: fresh,
                 ..signal
             },
             sent,
+            fresh.then(|| named.as_ref().unwrap_or(&inbox).as_ref()),
         )?;
         if queued && fresh {
             self.signal_arrivals().add(1);
@@ -2930,6 +3004,12 @@ impl ThreadGroup {
     /// ([`Self::release_program`]), and no process uses the address space's
     /// aio contexts (`exit_aio`).
     fn last_thread_left(&self) {
+        // `exit_itimers`: its timers count no more, unless a signal of theirs
+        // is still pending.
+        self.timers
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clear();
         self.release_program();
         self.aio.release();
     }
@@ -3678,6 +3758,15 @@ impl Kernel {
             members.is_empty()
         };
         drop(core);
+        // What is pending for the leader alone counts until it is reaped.
+        if thread.tid == self.process.pid {
+            let shares = thread.state.pending.iter().map(|s| s.share.clone());
+            self.group
+                .leader_shares
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .extend(shares);
+        }
         // The last thread's exit ends the process's use of its program and
         // of its address space's contexts (`exit_mm`, `exit_aio`), before
         // the exit is told.
@@ -4087,6 +4176,7 @@ impl Kernel {
         state.on_cpu = None;
         state.rseq_notify = false;
         let inbox = Arc::new(SignalInbox::default());
+        inbox.count_in(self.group.account(task.counted()));
         // Its registers are a copy of this thread's in this call, as Linux's
         // `copy_thread` copies `pt_regs` (`/proc/<pid>/syscall`).
         inbox.enter_kernel(self.inbox.entry());

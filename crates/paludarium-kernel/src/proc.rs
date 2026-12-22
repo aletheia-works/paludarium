@@ -1685,7 +1685,7 @@ pub(crate) struct Status<'a> {
     /// The times the task went to sleep (Linux's `nvcsw`): nothing
     /// preempts a guest thread, so its involuntary switches are 0.
     pub switches: u64,
-    pub queued: usize,
+    pub queued: u64,
     pub queue_limit: u64,
     pub pending: u64,
     pub blocked: u64,

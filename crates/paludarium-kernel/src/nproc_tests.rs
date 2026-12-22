@@ -13,6 +13,12 @@ fn at(user: User) -> Place {
         owners: Vec::new(),
     }
 }
+fn most(tasks: u64) -> Most {
+    Most {
+        tasks,
+        ..Most::UNLIMITED
+    }
+}
 /// `count` tasks of `user`, whatever its limit, and the counts they are in.
 fn crowd(user: User, count: usize) -> (Arc<Counts>, Vec<Charge>) {
     let counts = Arc::new(Counts::default());
@@ -59,7 +65,7 @@ fn a_namespace_counts_for_its_owner() {
     let (counts, tasks) = crowd(ALICE, 3);
     let inside = Place {
         user: (2, 1000),
-        owners: vec![(ALICE, 4)],
+        owners: vec![(ALICE, most(4))],
     };
     tasks[0].enter(inside.clone());
     assert_eq!((counts.of(ALICE), counts.of((2, 1000))), (3, 1));
@@ -79,7 +85,7 @@ fn a_limit_inside_a_namespace_counts_its_own_tasks() {
     let (_counts, tasks) = crowd(ALICE, 4);
     let inside = Place {
         user: (2, 1000),
-        owners: vec![(ALICE, 50)],
+        owners: vec![(ALICE, most(50))],
     };
     tasks[0].enter(inside.clone());
     assert_eq!(grow(&tasks[0], &inside, 3).len(), 2);

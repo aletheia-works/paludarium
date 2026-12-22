@@ -12773,6 +12773,54 @@ mod id_reuse {
         );
         assert_ne!(read(&mut k, &mut t, &m, LAST_PID), outer);
     }
+    /// An open file is of the PID namespace of the task that reads or
+    /// writes it, as `pid_ns_ctl_handler` takes `current`'s, not of its
+    /// opener's; and the write asks for a capability over that one's owner.
+    #[test]
+    fn an_open_ns_last_pid_is_of_who_reads_or_writes_it() {
+        let (mut k, mut t, m) = setup();
+        put_path(&m, LAST_PID);
+        let fd = syscall(&mut k, &mut t, &m, 2, [DATA, 2, 0, 0, 0, 0]);
+        assert!(fd < 1 << 12);
+        let (at, len) = (DATA + 0x800, 32);
+        let pread = |k: &mut Kernel, t: &mut Thread, m: &AddressSpace| {
+            let n = syscall(k, t, m, 17, [fd, at, len, 0, 0, 0]);
+            let mut line = vec![0; usize::try_from(n).unwrap()];
+            m.read(GuestAddr(at), &mut line).unwrap();
+            String::from_utf8(line).unwrap()
+        };
+        let pwrite = |k: &mut Kernel, t: &mut Thread, m: &AddressSpace, text: &str| {
+            m.write(GuestAddr(at), text.as_bytes()).unwrap();
+            syscall(k, t, m, 18, [fd, at, text.len() as u64, 0, 0, 0])
+        };
+        // CLONE_NEWUSER with it: the new namespace is the new user's.
+        let flags = NEWPID | 0x1000_0000;
+        let (mut maker, mut mt, mm) = fork(&mut k, &mut t, &m);
+        assert_eq!(
+            syscall(&mut maker, &mut mt, &mm, 272, [flags, 0, 0, 0, 0, 0]),
+            0
+        );
+        // The maker stays in the first namespace, but has lost its rights
+        // over it.
+        let outer = pread(&mut k, &mut t, &m);
+        assert_eq!(pread(&mut maker, &mut mt, &mm), outer);
+        assert_eq!(pwrite(&mut maker, &mut mt, &mm, "900"), e(Errno::EPERM));
+        syscall(&mut maker, &mut mt, &mm, 57, [0; 6]);
+        let (mut i, mut it) = maker.take_child().unwrap();
+        let im = i.take_spawn_memory().unwrap();
+        let outer = pread(&mut k, &mut t, &m);
+        assert_eq!(pread(&mut i, &mut it, &im), "1\n");
+        assert_eq!(pwrite(&mut i, &mut it, &im, "50"), 2);
+        assert_eq!(pread(&mut i, &mut it, &im), "50\n");
+        assert_eq!(syscall(&mut i, &mut it, &im, 57, [0; 6]), 51);
+        assert_eq!(pread(&mut i, &mut it, &im), "51\n");
+        // The opener's went on by one, for that child, and is its own.
+        let (_, child) = i.take_child().unwrap();
+        assert_ne!(pread(&mut k, &mut t, &m), outer);
+        assert_eq!(pread(&mut k, &mut t, &m), format!("{}\n", child.tid));
+        assert_eq!(pwrite(&mut k, &mut t, &m, "900"), 3);
+        assert_eq!(pread(&mut i, &mut it, &im), "51\n");
+    }
     #[test]
     fn a_group_keeps_its_number_in_a_nested_namespace_after_its_leader_is_reaped() {
         let (mut k, mut t, m) = setup();

@@ -4371,8 +4371,9 @@ kernel.
   again those freed, as `alloc_pid`'s `idr_alloc_cyclic`; `fork` and
   `clone` fail with `EAGAIN` when none is free.
   `/proc/sys/kernel/ns_last_pid` (Linux's with `CONFIG_CHECKPOINT_RESTORE`)
-  is the last number the reader's PID namespace handed out in turn, of mode
-  0666 and root's: anyone may open it to write, and a write asks for
+  is the last number the reader's PID namespace handed out in turn, whoever
+  opened the file, of mode 0666 and root's: anyone may open it to write, and
+  a write, which is to the writer's PID namespace, asks for
   `CAP_CHECKPOINT_RESTORE` or `CAP_SYS_ADMIN` over the user namespace that
   owns the namespace (`pid_ns_ctl_handler`, `EPERM`) and takes an `int`
   from 0 to that namespace's own `pid_max` (`EINVAL`); the namespace then

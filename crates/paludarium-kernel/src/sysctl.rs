@@ -485,6 +485,36 @@ impl Uts {
     }
 }
 
+/// The processes, and the process and thread among them whose system call
+/// runs, Linux's `current`.
+fn calling(
+    processes: &Weak<crate::processes::Processes>,
+) -> Result<
+    (
+        Arc<crate::processes::Processes>,
+        Arc<crate::threads::ThreadGroup>,
+        u32,
+    ),
+    Errno,
+> {
+    const ESRCH: Errno = Errno(3);
+    let (pid, tid) = crate::proc::caller();
+    let processes = processes.upgrade().ok_or(ESRCH)?;
+    let group = processes.group_of(pid).ok_or(ESRCH)?;
+    Ok((processes, group, tid))
+}
+
+/// The processes and the PID namespace of the thread whose system call
+/// runs, which `pid_ns_ctl_handler` takes from `current`
+/// (`task_active_pid_ns`) at each read and write.
+fn calling_pid_space(
+    processes: &Weak<crate::processes::Processes>,
+) -> Result<(Arc<crate::processes::Processes>, Arc<Namespace>), Errno> {
+    let (processes, group, tid) = calling(processes)?;
+    let space = Arc::clone(&group.namespaces(tid).pid);
+    Ok((processes, space))
+}
+
 /// An open file of `/proc/sys/kernel` that shows a UTS namespace's field.
 struct UtsFile {
     file: Uts,
@@ -510,13 +540,7 @@ impl UtsFile {
     /// The UTS namespace of the thread whose system call runs, which
     /// Linux's `get_uts` takes from `current`.
     fn namespace(&self) -> Result<Arc<Namespace>, Errno> {
-        const ESRCH: Errno = Errno(3);
-        let (pid, tid) = crate::proc::caller();
-        let group = self
-            .processes
-            .upgrade()
-            .and_then(|processes| processes.group_of(pid))
-            .ok_or(ESRCH)?;
+        let (_, group, tid) = calling(&self.processes)?;
         Ok(Arc::clone(&group.namespaces(tid).uts))
     }
     fn read(&self, buf: &mut [u8], position: &mut u64) -> Result<usize, Errno> {
@@ -2081,7 +2105,7 @@ fn shown(c: &Context<'_>, entry: Entry) -> FileStat {
             ..crate::proc::stat(
                 Value::Inotify(Arc::clone(&c.files.caches.notify))
                     .line()
-                    .len(),
+                    .map_or(0, |line| line.len()),
             )
         },
         Entry::Fanotify(file) => FileStat {
@@ -2112,7 +2136,7 @@ fn shown(c: &Context<'_>, entry: Entry) -> FileStat {
             ..crate::proc::stat(
                 user_value(c, item, matches!(entry, Entry::FirstUser(_)))
                     .line()
-                    .len(),
+                    .map_or(0, |line| line.len()),
             )
         },
         // Mode 0200: root may only write it.
@@ -2391,8 +2415,8 @@ pub(crate) fn open(
         // `pid_ns_ctl_handler`: anyone may open it to write, and a write
         // asks for `checkpoint_restore_ns_capable` over the namespace.
         Entry::NsLastPid => (
-            Value::NsLastPid(Arc::clone(c.processes), pid_space(c)),
-            Writers::PidRestorer(pid_space(c)),
+            Value::NsLastPid(Arc::downgrade(c.processes)),
+            Writers::PidRestorer(Arc::downgrade(c.processes)),
         ),
         Entry::User(item) => (
             user_value(c, item, false),
@@ -2476,13 +2500,21 @@ enum Writers {
     /// whoever has `CAP_SYS_ADMIN` over it (`pid_table_root_permissions`).
     PidAdmin(Arc<Namespace>),
     /// Whoever has `CAP_CHECKPOINT_RESTORE` or `CAP_SYS_ADMIN` over the user
-    /// namespace that owns this PID namespace (`pid_ns_ctl_handler`), asked
-    /// at the write, not at the open.
-    PidRestorer(Arc<Namespace>),
+    /// namespace that owns their own PID namespace (`pid_ns_ctl_handler`),
+    /// asked at the write, not at the open.
+    PidRestorer(Weak<crate::processes::Processes>),
     /// Whoever has `CAP_SYS_RESOURCE` in this user namespace, and not root
     /// without it: the files of `/proc/sys/user` are mode 0666 to them and
     /// 0444 to everyone else.
     UserAdmin(Arc<Namespace>),
+}
+
+/// `checkpoint_restore_ns_capable` over the user namespace that owns
+/// `space`.
+fn may_restore(credentials: &crate::credentials::Credentials, space: &Namespace) -> bool {
+    let owner = space.owner();
+    credentials.capable_in(crate::credentials::CAP_CHECKPOINT_RESTORE, owner)
+        || credentials.capable_in(crate::credentials::CAP_SYS_ADMIN, owner)
 }
 
 impl Writers {
@@ -2491,11 +2523,9 @@ impl Writers {
             Self::None => false,
             Self::Root => credentials.euid == 0,
             Self::Owner(uid) => credentials.euid == *uid,
-            Self::Restorer(space) | Self::PidRestorer(space) => {
-                let owner = space.owner();
-                credentials.capable_in(crate::credentials::CAP_CHECKPOINT_RESTORE, owner)
-                    || credentials.capable_in(crate::credentials::CAP_SYS_ADMIN, owner)
-            }
+            Self::Restorer(space) => may_restore(credentials, space),
+            Self::PidRestorer(processes) => calling_pid_space(processes)
+                .is_ok_and(|(_, space)| may_restore(credentials, &space)),
             Self::UserAdmin(user) => {
                 credentials.capable_in(crate::credentials::CAP_SYS_RESOURCE, user)
             }
@@ -2567,9 +2597,10 @@ enum Value {
     DropCaches(Arc<Machine>, Arc<crate::page_cache::PageCaches>),
     /// The `kernel.pid_max` of the PID namespace of who opened it.
     PidMax(Arc<Namespace>),
-    /// The last number the PID namespace of who opened it handed out in
-    /// turn (`kernel.ns_last_pid`), which the processes keep for the first.
-    NsLastPid(Arc<crate::processes::Processes>, Arc<Namespace>),
+    /// The last number the PID namespace of the thread whose call it is
+    /// handed out in turn (`kernel.ns_last_pid`), which the processes keep
+    /// for the first ([`calling_pid_space`]).
+    NsLastPid(Weak<crate::processes::Processes>),
     /// How many of an item each user of a user namespace may have: that of
     /// who opened it, or the first.
     User(Arc<Ledger>, Arc<Namespace>, Item),
@@ -2907,8 +2938,8 @@ impl NetFile {
 }
 
 impl Value {
-    fn line(&self) -> Vec<u8> {
-        match self {
+    fn line(&self) -> Result<Vec<u8>, Errno> {
+        Ok(match self {
             Self::Mqueue(queues, setting) => {
                 line(setting.of(queues.limits()).0.load(Ordering::SeqCst))
             }
@@ -2921,7 +2952,10 @@ impl Value {
             Self::Net(net) => net_line(&net.network, net.file),
             Self::DropCaches(machine, _) => line(machine.drop_caches()),
             Self::PidMax(pid) => line(pid.pid_max() as i32),
-            Self::NsLastPid(processes, pid) => line(processes.last_pid(pid) as i32),
+            Self::NsLastPid(processes) => {
+                let (processes, pid) = calling_pid_space(processes)?;
+                line(processes.last_pid(&pid) as i32)
+            }
             Self::User(ledger, user, item) => {
                 // At most [`MOST`].
                 line(ledger.limit(user, *item).load(Ordering::SeqCst) as i32)
@@ -2931,7 +2965,7 @@ impl Value {
                 .map_or_else(|| file.string(machine, host.as_ref()), line),
             // A string, read by [`Uts::read`].
             Self::Uts(_) => Vec::new(),
-        }
+        })
     }
     /// What follows a write that went through, one past the start too:
     /// - A set `kernel.shm_rmid_forced` removes the orphans no mapping
@@ -3004,9 +3038,10 @@ impl Value {
             }
             // `proc_dointvec_minmax` from 0 to the namespace's own `pid_max`,
             // then `idr_set_cursor` after the number written.
-            Self::NsLastPid(processes, pid) => {
+            Self::NsLastPid(processes) => {
+                let (processes, pid) = calling_pid_space(processes)?;
                 let (value, consumed) = parse(buf, Some((0, pid.pid_max() as i32)))?;
-                processes.set_last_pid(pid, value as u32);
+                processes.set_last_pid(&pid, value as u32);
                 Ok(consumed)
             }
             Self::User(ledger, user, item) => {
@@ -3221,7 +3256,7 @@ impl FileHandle for SettingFile {
         if *position != 0 || buf.is_empty() {
             return Ok(0);
         }
-        let line = self.value.line();
+        let line = self.value.line()?;
         let count = buf.len().min(line.len());
         buf[..count].copy_from_slice(&line[..count]);
         *position += count as u64;

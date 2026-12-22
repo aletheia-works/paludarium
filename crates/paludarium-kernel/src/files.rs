@@ -4720,7 +4720,18 @@ fn directory_entries(
             {
                 return Err(Errno::EINVAL);
             }
-            tasks::entries(&task, path.entry)
+            let mut entries = tasks::entries(&task, path.entry);
+            // `proc_map_files_readdir` asks `mm_access` after `.` and `..`,
+            // at each call.
+            if path.entry == crate::proc::TaskEntry::MappedFiles
+                && let Err(error) = tasks::may_list_mapped(c, &task)
+            {
+                entries.truncate(2);
+                if d.file.seek(0, 1)? >= 2 {
+                    return Err(error);
+                }
+            }
+            entries
         }
         Some(crate::proc::OwnEntry::Descriptors) => descriptor_entries(c, false),
         Some(crate::proc::OwnEntry::DescriptorInfos) => descriptor_entries(c, true),

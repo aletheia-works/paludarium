@@ -6394,6 +6394,8 @@ kernel.
   mapping of a file, shared anonymous memory's too, named by its start and
   end in hex (`7f00a000-7f00c000`), in address order, as Linux's
   `proc_map_files_readdir` names them; a thread's directory has none. A
+  reader that may open the directory but not read the process lists `.` and
+  `..`, and the next call is `EACCES`, whoever opened it. A
   name is looked up only by a reader that may read the process (`EACCES`),
   in a process that still has memory (a range is `ESRCH` in a zombie, as
   Linux's `mm_access` finds none), and only a mapping's whole range of a file is there (`ENOENT`): two hex

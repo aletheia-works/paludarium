@@ -183,9 +183,7 @@ paludarium は、まだ若いプロジェクトです。次のことは、今は
 - **`/proc/<pid>/map_files` の一部**：通常のファイルでないもののマッピング（共有の無名メモリ、
   System V 共有メモリ、hugetlbfs のファイル、`io_uring` や AIO のリング、BPF マップ）のリンクは
   たどれず（`ENOENT`）、Linux はそのマッピングのファイルを開くか `stat` します。リンク自身の
-  `lstat` と `readlink` は Linux と同じです。ほかのプロセスの `map_files` の一覧はディレクトリの
-  モードだけを確かめ、Linux の `proc_map_files_readdir` はプロセスを読めない読み手も拒みます
-  （`EACCES`）。そこの名前を引くときは、ここでも拒みます。
+  `lstat` と `readlink` は Linux と同じです。
 - **`/proc/<pid>/pagemap` の一部**：エントリーは、`smaps` の値と同じくエミュレーターのページのエントリーから出します。
   読み込んだプログラムのセグメントのページは、ファイルのページキャッシュではなく、その
   `execve` だけのページキャッシュのもので、fork した子とは共有します。別々の `execve` で

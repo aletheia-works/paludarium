@@ -294,12 +294,8 @@ pub(super) fn check(c: &Context<'_>, task: &Task, entry: TaskEntry) -> Result<()
         // read it, as Linux's `proc_map_files_lookup` asks `mm_access`.
         TaskEntry::MappedFile(..) => {
             descriptors_permission(c, task, crate::permissions::MAY_EXEC)?;
-            let memory = task.memory().ok_or(Errno(3))?; // ESRCH
-            if memory.is_of(c.mem) || task.may_access(c, false) {
-                Ok(())
-            } else {
-                Err(Errno::EACCES)
-            }
+            task.memory().ok_or(Errno(3))?; // ESRCH
+            may_list_mapped(c, task)
         }
         // Followed only by a reader that may read the task, as Linux's
         // `proc_fd_access_allowed` checks.
@@ -337,6 +333,15 @@ fn descriptors_permission(c: &Context<'_>, task: &Task, mask: u32) -> Result<(),
     }
     let stat = task.owned(crate::proc::descriptors_stat());
     crate::permissions::permission(&c.process.credentials, &stat, mask)
+}
+/// Whether the reader may see the task's mappings in `map_files` (`EACCES`),
+/// as Linux's `mm_access` decides: those of its own memory, those of a task
+/// it may read, and one without memory, which has none.
+pub(super) fn may_list_mapped(c: &Context<'_>, task: &Task) -> Result<(), Errno> {
+    match task.memory() {
+        Some(memory) if !memory.is_of(c.mem) && !task.may_access(c, false) => Err(Errno::EACCES),
+        _ => Ok(()),
+    }
 }
 /// Whether the caller may follow a link of `map_files`: with CAP_SYS_ADMIN
 /// or CAP_CHECKPOINT_RESTORE in the first user namespace, as Linux's

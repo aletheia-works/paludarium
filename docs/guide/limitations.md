@@ -213,10 +213,7 @@ still follow 7.0 and are moving to master
   an ordinary file (shared anonymous memory, System V shared memory, a
   hugetlbfs file, a ring of `io_uring` or AIO, a BPF map) is not followed
   (`ENOENT`), where Linux opens or `stat`s that mapping's file; its own
-  `lstat` and `readlink` are as on Linux. Listing another process's
-  `map_files` checks only the directory's mode, where Linux's
-  `proc_map_files_readdir` also refuses a reader that may not read the
-  process (`EACCES`), as a lookup of a name there does here too.
+  `lstat` and `readlink` are as on Linux.
 - **`/proc/<pid>/pagemap`, in part**: its entries come from the
   emulator's page entries, as `smaps`'s counts do. A page of a loaded
   program's segment is one of its `execve`'s own page cache, which its

@@ -8397,7 +8397,12 @@ master の動作を確かめており、本物のカーネルとは比べてい�
     2 倍にします。新しい `IP_TOS` は、その TOS ビットから `SO_PRIORITY` も決め
     （`rt_tos2priority`）、`int` の代わりに 1 バイトでも設定できます（`do_ip_setsockopt`）。
     ECN の 2 ビットは、データグラムのソケットでは渡された値になり、TCP では自分のものを
-    保ちます（`__ip_sock_set_tos`）。`SO_TIMESTAMP` とその仲間、`SO_TIMESTAMPING` は AF_UNIX のソケットと同じく
+    保ちます（`__ip_sock_set_tos`）。負の長さはどのレベルでも `EINVAL` です。`SOL_SOCKET` では、
+    `SO_BINDTODEVICE` を除き、`int` より短い長さ（`EINVAL`）と読めないポインター（`EFAULT`）を、
+    名前を見る前に調べます。`SO_PRIORITY` は 0 から 6 までで、`CAP_NET_RAW` か `CAP_NET_ADMIN` が
+    あればどの値でも設定できます（なければ `EPERM`）。`IPV6_V6ONLY` はヌルポインターなら 0 です。
+    ソケットにないレベルを読むと、IPv4 のソケットでは `EOPNOTSUPP`、IPv6 のソケットでは
+    `ENOPROTOOPT` です。`SO_TIMESTAMP` とその仲間、`SO_TIMESTAMPING` は AF_UNIX のソケットと同じく
     設定して読み出せ、`SOF_TIMESTAMPING_OPT_ID` には TCP のソケットの接続が要ります
     （閉じているか待ち受けている間は `EINVAL`）。`SO_BINDTODEVICE` はデバイスの名前を
     15 バイトまで取り（ないデバイスは `ENODEV`）、なしか空の名前ならデバイスなしです。

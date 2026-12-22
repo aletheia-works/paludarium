@@ -11190,6 +11190,14 @@ fn set_multicast4(
 fn set_option(c: &mut Context<'_>, socket: &InetSocket, a: [u64; 6]) -> Result<u64, Errno> {
     let (level, name, at, len) = (a[1], a[2], a[3], a[4]);
     let tcp = !socket.datagram;
+    // No level takes a negative length, and `SOL_SOCKET` reads its `int`
+    // before it looks at the name, but for `SO_BINDTODEVICE`'s.
+    if (len as u32 as i32) < 0 {
+        return Err(Errno::EINVAL);
+    }
+    if level == 1 && name != 25 {
+        option_int(c, at, len)?;
+    }
     match (level, name) {
         (1, _) if Timestamps::is_option(name as u32) => {
             let value = option_int(c, at, len)?;
@@ -11655,10 +11663,18 @@ fn set_option(c: &mut Context<'_>, socket: &InetSocket, a: [u64; 6]) -> Result<u
         | (17, 1 | 103 | 104)
         | (0, 1)
         | (41, 26) => {
-            let value = if level == 0 {
-                option4_int(c, at, len)?
-            } else {
-                option_int(c, at, len)?
+            let value = match level {
+                0 => option4_int(c, at, len)?,
+                // Of no pointer, 0.
+                41 if socket.family == Family::V6 => {
+                    let value = option6_int(c, at, len)?;
+                    if (len as u32 as i32) < 4 {
+                        return Err(Errno::EINVAL);
+                    }
+                    value
+                }
+                41 => return Err(ENOPROTOOPT),
+                _ => option_int(c, at, len)?,
             };
             let mut options = socket.options();
             match (level, name) {
@@ -11687,7 +11703,11 @@ fn set_option(c: &mut Context<'_>, socket: &InetSocket, a: [u64; 6]) -> Result<u
                 }
                 (1, 9) => options.keep_alive = value != 0,
                 (1, 10) => options.out_of_band_inline = value != 0,
+                // `SO_PRIORITY`: 0 to 6 of anyone.
                 (1, 12) => {
+                    if !(0..=6).contains(&value) && !may_mark(c, socket) {
+                        return Err(Errno::EPERM);
+                    }
                     options.priority = value;
                     socket.joins(&options, &socket.lock());
                 }
@@ -11868,7 +11888,8 @@ fn size_buffers(stream: &Stream, options: &Options) {
 /// `SO_PROTOCOL`, `SO_DOMAIN`, `SO_GET_FILTER` (the classic filter, as
 /// [`crate::sockets::get_filter`] gives it) and `SO_BPF_EXTENSIONS`. A
 /// level the socket does not have is
-/// EOPNOTSUPP (setsockopt's is ENOPROTOOPT), as are `SO_PASSCRED`,
+/// EOPNOTSUPP on an IPv4 socket and ENOPROTOOPT on an IPv6 one
+/// (setsockopt's is ENOPROTOOPT on both); EOPNOTSUPP too are `SO_PASSCRED`,
 /// `SO_PASSSEC`, `SO_PASSPIDFD`, `SO_PASSPIDFD_THREAD`, `SO_PASSRIGHTS`
 /// and `SO_PEERPIDFD_THREAD`, which only an AF_UNIX socket records (Linux
 /// master). `SO_PEERPIDFD` finds no peer process
@@ -11891,7 +11912,10 @@ fn get_option(c: &mut Context<'_>, socket: &InetSocket, a: [u64; 6]) -> Result<u
         _ => false,
     };
     if !known {
-        return Err(EOPNOTSUPP);
+        return Err(match socket.family {
+            Family::V4 => EOPNOTSUPP,
+            Family::V6 => ENOPROTOOPT,
+        });
     }
     let value: Vec<u8> = match (level, name) {
         (1, 16 | 34 | 76 | 83 | 86 | 87) => return Err(EOPNOTSUPP),

@@ -126,12 +126,15 @@ def judge(suites, listed):
         expected = {case for name, case in listed if name == suite}
         for case in sorted(failed - expected):
             new += 1
+            problem = f"{suite} {case}: a new difference, not in the list"
             lines = said(case, log) if new <= SHOWN else []
-            # A fenced block in the list item, which keeps the lines apart.
-            block = "\n".join(["", "", "  ```text", *(f"  {line}" for line in lines), "  ```"])
-            problems.append(
-                f"{suite} {case}: a new difference, not in the list" + (block if lines else "")
-            )
+            if lines:
+                # A fenced block in the list item, which keeps the lines apart.
+                block = ["", "", "  ```text", *(f"  {line}" for line in lines), "  ```"]
+                problem += "\n".join(block)
+            else:
+                problem += f"; see the artifact's logs/{suite}.log"
+            problems.append(problem)
         for case in sorted(expected - failed):
             if case not in cases:
                 problems.append(f"{suite} {case}: listed, but there is no such case")
@@ -217,6 +220,8 @@ def self_test():
     problems = judge({"s": (set(many), logs + log(*many, passed=0))}, {})[0]
     if len(problems) != len(many) or sum("```" in problem for problem in problems) != SHOWN:
         raise AssertionError("not every case is named, or not the first ones are shown")
+    if not problems[SHOWN].endswith("; see the artifact's logs/s.log"):
+        raise AssertionError(f"it does not say where the lines are: {problems[SHOWN]}")
     if "  (6 more lines)\n" not in problems[0]:
         raise AssertionError(f"the lines are not cut: {problems[0]}")
     if len("\n".join(problems).encode()) >= 1 << 20:

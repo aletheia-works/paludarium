@@ -412,6 +412,10 @@ fn links_the_kernel_makes_on_a_nosymfollow_mount() {
         ("/proc/self/exe", ELOOP),
         ("/proc/self/cwd", ELOOP),
         ("/proc/self/cwd/.", ELOOP),
+        // `..` comes after the link before it is followed.
+        ("/proc/self/../self", ELOOP),
+        ("/proc/self/cwd/..", ELOOP),
+        ("/proc/1/root/..", ELOOP),
         (&descriptor, ELOOP),
         ("/proc/self/root/tmp", ELOOP),
         ("/proc/1/root", 0),
@@ -429,6 +433,12 @@ fn links_the_kernel_makes_on_a_nosymfollow_mount() {
         assert_eq!(read.min(0), itself, "readlink {path}");
     }
     assert_eq!(e.stat("/proc/1/status"), 0);
+    // A name made, removed or renamed through such a link is not reached.
+    assert_eq!(e.on(MKDIR, "/proc/self/cwd/tmp/n", [0o755, 0]), ELOOP);
+    assert_eq!(e.on(UNLINK, "/proc/self/cwd/tmp/m/f", [0, 0]), ELOOP);
+    let (from, to) = (e.put(0, "/proc/self/cwd/tmp/m/f"), e.put(1, "/tmp/m/g"));
+    assert_eq!(e.call(RENAME, [from, to, 0, 0, 0]), ELOOP);
+    assert_eq!(e.on(STAT, "/tmp/m/f", [out, 0]), 0);
     assert_eq!(e.mount("/proc", MS_REMOUNT | MS_BIND), 0);
     assert_eq!(e.stat("/proc/self"), 0);
 

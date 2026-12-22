@@ -655,9 +655,7 @@ impl NamespacedFs {
     /// kernel's walk then follows none of the links it makes there.
     #[must_use]
     pub fn generated_nosymfollow(&self) -> bool {
-        self.table.snapshot().iter().any(|e| {
-            matches!(e.backing, Backing::Generated(_)) && e.flags & mount_flags::NOSYMFOLLOW != 0
-        })
+        self.table.generated_nosymfollow.load(Ordering::SeqCst)
     }
     /// [`Self::generated`] for a process whose root is the resolved
     /// `root`: an absolute symbolic link on the way starts there, and `..`

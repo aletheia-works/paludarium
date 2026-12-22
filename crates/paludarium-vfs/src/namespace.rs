@@ -793,6 +793,10 @@ pub struct MountTable {
     /// Whether a mount is a bind mount of a file the kernel generates, so
     /// the kernel asks where its paths lead ([`NamespacedFs::generated`]).
     generated: AtomicBool,
+    /// Whether a mount of files the kernel generates is `nosymfollow`, so
+    /// the kernel checks the links it follows
+    /// ([`NamespacedFs::generated_nosymfollow`]).
+    generated_nosymfollow: AtomicBool,
     /// Whether every mount but the boot ones is at `/proc`, `/dev` or `/sys`
     /// or below them, as from start-up (the kernel's `/proc`, `/dev` and
     /// `/sys` and the tmpfs on `/dev/shm`), so a call on a path elsewhere
@@ -862,6 +866,7 @@ impl MountTable {
             entries: RwLock::new(Arc::new(entries)),
             boot_only: AtomicBool::new(true),
             generated: AtomicBool::new(false),
+            generated_nosymfollow: AtomicBool::new(false),
             devices_only: AtomicBool::new(false),
             lower_points: Arc::new(mounts.iter().map(|m| m.path.clone()).collect()),
             mount_hook: Mutex::default(),
@@ -973,6 +978,9 @@ impl MountTable {
             entries: RwLock::new(Arc::new(entries)),
             boot_only: AtomicBool::new(self.boot_only.load(Ordering::SeqCst)),
             generated: AtomicBool::new(self.generated.load(Ordering::SeqCst)),
+            generated_nosymfollow: AtomicBool::new(
+                self.generated_nosymfollow.load(Ordering::SeqCst),
+            ),
             devices_only: AtomicBool::new(self.devices_only.load(Ordering::SeqCst)),
             lower_points: Arc::clone(&self.lower_points),
             mount_hook: Mutex::default(),
@@ -1021,6 +1029,7 @@ impl MountTable {
             entries: RwLock::new(Arc::new(vec![root])),
             boot_only: AtomicBool::new(false),
             generated: AtomicBool::new(false),
+            generated_nosymfollow: AtomicBool::new(false),
             devices_only: AtomicBool::new(false),
             lower_points: Arc::clone(&self.lower_points),
             mount_hook: Mutex::default(),
@@ -1202,6 +1211,13 @@ impl MountTable {
             entries.iter().any(|e| match &e.backing {
                 Backing::Generated(fs) => fs.0.machine_path(b"/") != e.point || fs.0.instance != 0,
                 _ => false,
+            }),
+            Ordering::SeqCst,
+        );
+        self.generated_nosymfollow.store(
+            entries.iter().any(|e| {
+                matches!(e.backing, Backing::Generated(_))
+                    && e.flags & mount_flags::NOSYMFOLLOW != 0
             }),
             Ordering::SeqCst,
         );
@@ -2376,6 +2392,7 @@ impl NamespacedFs {
             entries: RwLock::new(Arc::new(Vec::new())),
             boot_only: AtomicBool::new(false),
             generated: AtomicBool::new(false),
+            generated_nosymfollow: AtomicBool::new(false),
             devices_only: AtomicBool::new(false),
             lower_points: Arc::clone(&self.table.lower_points),
             mount_hook: Mutex::default(),

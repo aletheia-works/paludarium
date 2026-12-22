@@ -15,11 +15,11 @@
 //! working directories of the processes along. Read-only mounts and
 //! superblocks refuse writes (`EROFS`, in the calls that write). What it
 //! does not do yet gives `EOPNOTSUPP` once Linux's checks before it have
-//! passed: a mount on or a move of `/proc` or `/dev`, which hold them (a bind mount of
-//! a file or a directory there shows it), and a move of a mount from
-//! start-up that the lower filesystem shows. It also makes BPF file systems
-//! ([`bpffs`]). Any other file system type is `ENODEV`, as from a kernel
-//! without it.
+//! passed: a mount on or a move of `/proc` or `/dev`, which hold them (a
+//! bind mount of a file or a directory there shows it), and a move of a
+//! mount from start-up that the lower filesystem shows. It also makes BPF
+//! file systems ([`bpffs`]). Any other file system type is `ENODEV`, as
+//! from a kernel without it.
 //!
 //! `umount2` unmounts the mounts `mount` made, and the old root after a
 //! `pivot_root`; a mount from start-up (the root, a `--mount` directory)

@@ -660,6 +660,34 @@ mod blocks {
         }
     }
 
+    /// Compiled code with no end and a budget that never runs out stops at
+    /// the next block once another thread asks.
+    #[test]
+    fn a_stop_from_another_thread_ends_compiled_code_at_the_next_block() {
+        // inc rax; jmp to it
+        let mem = memory(&[0x48, 0xff, 0xc0, 0xeb, 0xfb], CODE);
+        let compiler = Stepping::default();
+        let mut cache = DecodeCache::new();
+        let mut state = CpuState::new(GuestAddr(CODE), GuestAddr(0));
+        let stop = std::sync::atomic::AtomicBool::new(false);
+        let reason = std::thread::scope(|scope| {
+            scope.spawn(|| {
+                std::thread::sleep(std::time::Duration::from_millis(20));
+                stop.store(true, std::sync::atomic::Ordering::Relaxed);
+            });
+            compile::run_compiled_until(&mut state, &mem, u64::MAX, &mut cache, &compiler, &stop)
+        });
+        assert_eq!(
+            reason,
+            ExitReason::BudgetExhausted {
+                rip: GuestAddr(CODE)
+            }
+        );
+        // It ran compiled code before it stopped.
+        assert!(!compiler.ran.lock().unwrap().is_empty());
+        assert!(state.gpr[reg::RAX] > 0);
+    }
+
     #[test]
     fn threshold_1_compiles_an_instruction_first_and_then_its_whole_block() {
         // inc rax; inc rcx; je to the next; dec rdx; jmp to the start

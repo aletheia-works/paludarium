@@ -201,8 +201,13 @@ impl Execution {
                 run_cached_until(&mut thread.cpu, memory, budget, &mut decode, &self.kill)
             };
             // One instruction at a time with the trap flag (set before the
-            // run or by it) or a tracer's breakpoints: not a whole run.
-            if traced || breakpoints.is_some() || thread.cpu.rflags & flag::TF != 0 {
+            // run or by it) or a tracer's breakpoints, or ended early by a
+            // stop: not a whole run.
+            if traced
+                || breakpoints.is_some()
+                || thread.cpu.rflags & flag::TF != 0
+                || self.kill.load(Ordering::Relaxed)
+            {
                 kernel.run_cut_short();
             }
             let next = kernel.handle(thread, memory, reason);

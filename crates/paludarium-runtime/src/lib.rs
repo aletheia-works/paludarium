@@ -308,7 +308,10 @@ impl Session {
     }
 
     /// Requests the guest to stop; it ends with SIGKILL once each thread
-    /// running guest code reaches its next block.
+    /// running guest code reaches its next block (JIT code and the code
+    /// cache) or 4,096 instructions (the interpreter). A thread stepped
+    /// one instruction at a time (trap flag, hardware breakpoints) stops
+    /// after that instruction.
     pub fn kill(&self) {
         self.kill_requested.store(true, Ordering::SeqCst);
         self.signal_inbox.interrupt();

@@ -10630,7 +10630,11 @@ one only with an `--allow-net`.
   `SIGCONT`, even one that is then dropped.
   A `SIGCONT` that comes as a thread has taken a `SIGSTOP` but before it
   stops takes it away too, and the process does not stop, as Linux takes
-  `SIGSTOP` and starts the stop at once.
+  `SIGSTOP` and starts the stop under one hold of the process's lock. A
+  `SIGTSTP`, `SIGTTIN` or `SIGTTOU` taken then still stops it, as Linux lets
+  go of that lock between taking them and stopping. A `SIGSTOP` a tracer
+  gives back is taken as the tracee resumes, so a `SIGCONT` sent while it
+  was stopped for the tracer does not keep it from stopping.
 - A signal sent to a process goes to the thread Linux's `complete_signal`
   chooses: the one it is sent to, or else the first that wants it, from the
   thread last chosen so on. That is the leader for `kill` (or the thread whose

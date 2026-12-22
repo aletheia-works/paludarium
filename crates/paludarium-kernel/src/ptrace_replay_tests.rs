@@ -3238,6 +3238,58 @@ fn a_signal_given_for_another_is_from_the_tracer_or_once_detached_the_parent() {
     assert_eq!(c.tracer_identity(&ct), (ot.tid, 65534));
 }
 
+/// A SIGSTOP the tracer lets through starts the group stop even when a
+/// SIGCONT came while the tracee was stopped for the tracer: the tracee
+/// takes it as it resumes, as Linux goes on from `ptrace_signal` to the stop.
+#[test]
+fn sigstop_given_back_after_a_sigcont_stops() {
+    let mut g = Tracer::new();
+    let (ready_read, ready_write) = g.pipe();
+    let entered = Arc::new(Entered::new(0));
+    let pausing = Arc::clone(&entered);
+    let (child, thread) = g.fork(move |c| {
+        c.sys(PRCTL, [0x5961_6d61, u64::MAX, 0, 0, 0, 0]).unwrap();
+        c.sys(WRITE, [ready_write, HEAP + 0x790, 1, 0, 0, 0])
+            .unwrap();
+        pausing.store(1, std::sync::atomic::Ordering::SeqCst);
+        loop {
+            if let Err(status) = c.call(PAUSE, [0; 6], &mut |_, _, _| None) {
+                return status;
+            }
+        }
+    });
+    g.ready(child, ready_read, &entered);
+    let (told, seen) = std::sync::mpsc::channel::<[u32; 2]>();
+    let (tracer, tracer_thread) = g.fork(move |c| {
+        let at = HEAP + 0xe00;
+        let wait = |c: &mut Tracee| {
+            c.sys(WAIT4, [child, at, 0, 0, 0, 0]).unwrap();
+            read32(&c.m, at)
+        };
+        c.sys(PTRACE, [ATTACH, child, 0, 0, 0, 0]).unwrap();
+        wait(c);
+        c.sys(PTRACE, [CONT, child, 0, 0, 0, 0]).unwrap();
+        c.sys(KILL, [child, SIGSTOP, 0, 0, 0, 0]).unwrap();
+        // The signal-delivery-stop for SIGSTOP, then SIGCONT, then SIGSTOP
+        // given back: the group stop it starts.
+        let delivery = wait(c);
+        c.sys(KILL, [child, SIGCONT, 0, 0, 0, 0]).unwrap();
+        c.sys(PTRACE, [CONT, child, 0, SIGSTOP, 0, 0]).unwrap();
+        told.send([delivery, wait(c)]).unwrap();
+        loop {
+            if let Err(status) = c.call(PAUSE, [0; 6], &mut |_, _, _| None) {
+                return status;
+            }
+        }
+    });
+    assert_eq!(seen.recv_timeout(PATIENCE).unwrap(), [0x137f, 0x137f]);
+    for (pid, thread) in [(tracer, tracer_thread), (child, thread)] {
+        g.call(KILL, [pid, SIGKILL, 0, 0, 0, 0]);
+        g.wait(pid, 0);
+        thread.join().unwrap();
+    }
+}
+
 /// `ptrace-detach-sender`: the sender a tracee's handler sees in a signal
 /// its tracer, not its parent, gave in place of another, with PTRACE_CONT
 /// and with PTRACE_DETACH.

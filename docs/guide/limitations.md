@@ -2346,6 +2346,13 @@ still follow 7.0 and are moving to master
 - **Signals ignored at the start**: in WebAssembly and on a Windows host no
   signal starts ignored, where Linux's `execve` keeps the ones the program
   was started with ignored.
+- **A `SIGCONT` a process sends itself, as another thread stops**: a
+  `SIGCONT` that a thread sends to its own process (`tkill`, `tgkill`,
+  `pidfd_send_signal`) does not wait for a stop another of its threads is
+  starting. If it comes after that thread has taken a `SIGSTOP` and before it
+  stops, the process stops anyway and stays stopped, where Linux takes
+  `SIGSTOP` and starts the stop under one hold of the lock that `SIGCONT`
+  also takes. One from another process is not affected.
 - **Notification pipes**: there are no watch queues, so `pipe2` and
   io_uring's `IORING_OP_PIPE` with `O_NOTIFICATION_PIPE` give `EINVAL`,
   where Linux built with `CONFIG_WATCH_QUEUE` makes a pipe that key and

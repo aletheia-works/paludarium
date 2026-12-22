@@ -983,7 +983,7 @@ mod tests {
             first,
             0xF000_2000,
             &owner,
-            u64::MAX,
+            crate::users::Most::UNLIMITED,
         )
         .unwrap();
         let inside = owner.in_user_namespace(crate::users::UserNs(nested.clone()));

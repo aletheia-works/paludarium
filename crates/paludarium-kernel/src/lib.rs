@@ -101,6 +101,7 @@ mod namespace_counts;
 mod namespaces;
 #[cfg(test)]
 mod nosymfollow_tests;
+mod nproc;
 mod nsfs;
 #[cfg(test)]
 mod nsfs_tests;
@@ -1227,6 +1228,8 @@ pub(crate) fn account_cpu(
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ThreadState {
     pub pid: u32,
+    /// What it counts as in its user's tasks.
+    pub(crate) counted: nproc::Counted,
     /// The page its TCP sends are copied into.
     pub(crate) fragment: crate::inet::PageFragment,
     pub signal_actions: BTreeMap<i32, SignalAction>,

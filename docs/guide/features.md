@@ -9752,7 +9752,17 @@ kernel.
   read and changed; the hard `RLIMIT_NOFILE` goes up to `fs.nr_open`
   (1048576 at first, which root may change through `/proc/sys/fs/nr_open`),
   or to a lower ceiling the embedder sets. Raising a hard limit
-  needs `CAP_SYS_RESOURCE` (`EPERM`). `prlimit64` on another thread, to read
+  needs `CAP_SYS_RESOURCE` (`EPERM`). `RLIMIT_NPROC` is the most tasks of
+  the caller's real user: threads until they end, and processes until they
+  are reaped. Past it `fork`, `vfork`, `clone` and `clone3` fail with
+  `EAGAIN`, but not for real user 0, nor with `CAP_SYS_RESOURCE` or
+  `CAP_SYS_ADMIN` in the first user namespace. A task in a user namespace
+  also counts for the namespace's owner outside it, who may have there as
+  many as the maker's limit was then (any number when the first namespace's
+  root made it). `setuid`, `setreuid` and `setresuid` to a user past the
+  limit go through; the thread's next `execve` then fails with `EAGAIN`,
+  before anything else, unless the user is within the limit again.
+  `prlimit64` on another thread, to read
   or to set, needs `CAP_SYS_RESOURCE`, or the caller's real user and group IDs
   to be all of that thread's real, effective and saved ones (`EPERM`, before
   an unknown resource is noticed); a thread's ID names its process. Four are

@@ -85,19 +85,33 @@ impl Maps {
     }
 }
 
+/// The most the users of a new user namespace may have together, counted for
+/// its owner outside, from the limits of the process that makes it.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct Most {
+    /// Bytes of POSIX message queues (`RLIMIT_MSGQUEUE`).
+    pub(crate) msgqueue: u64,
+    /// Tasks (`RLIMIT_NPROC`).
+    pub(crate) tasks: u64,
+}
+#[cfg(test)]
+impl Most {
+    pub(crate) const UNLIMITED: Self = Self {
+        msgqueue: u64::MAX,
+        tasks: u64::MAX,
+    };
+}
+
 /// What a user namespace holds: its parent, how deep it is, the effective
 /// IDs of the thread that made it (its owner), whether that thread had
-/// CAP_SETFCAP, that thread's `RLIMIT_MSGQUEUE` then, and its maps.
+/// CAP_SETFCAP, the most its users may have, and its maps.
 #[derive(Debug, Default)]
 pub(crate) struct Users {
     parent: Option<Arc<Namespace>>,
     depth: u32,
     owner: u32,
     could_setfcap: bool,
-    /// The most bytes of POSIX message queues the namespace's users may
-    /// charge together, in its parent's count of its owner
-    /// (`set_userns_rlimit_max` of `UCOUNT_RLIMIT_MSGQUEUE`).
-    msgqueue_max: u64,
+    most: Most,
     maps: Mutex<Maps>,
     /// How many namespaces each of its users may have; the first one's are
     /// its machine's ([`crate::namespace_counts::Ledger::limit`]).
@@ -112,8 +126,8 @@ impl Users {
     pub(crate) fn owner(&self) -> u32 {
         self.owner
     }
-    pub(crate) fn msgqueue_max(&self) -> u64 {
-        self.msgqueue_max
+    pub(crate) fn most(&self) -> Most {
+        self.most
     }
 }
 
@@ -136,7 +150,7 @@ impl Namespace {
         parent: &Arc<Namespace>,
         inode: u32,
         creds: &Credentials,
-        msgqueue_max: u64,
+        most: Most,
     ) -> Result<Arc<Namespace>, Errno> {
         if parent.users.depth > MAX_DEPTH {
             return Err(ENOSPC);
@@ -152,7 +166,7 @@ impl Namespace {
             depth: parent.users.depth + 1,
             owner: creds.euid,
             could_setfcap: creds.effective & CAP_SETFCAP != 0,
-            msgqueue_max,
+            most,
             maps: Mutex::new(Maps {
                 setgroups_denied: parent.maps().setgroups_denied,
                 ..Maps::default()
@@ -570,8 +584,14 @@ mod tests {
     #[test]
     fn nobody_shows_as_the_overflow_id_where_65534_is_mapped() {
         let root = Credentials::default();
-        let ns =
-            Namespace::new_user(&Arc::default(), first(), 0xF000_1000, &root, u64::MAX).unwrap();
+        let ns = Namespace::new_user(
+            &Arc::default(),
+            first(),
+            0xF000_1000,
+            &root,
+            Most::UNLIMITED,
+        )
+        .unwrap();
         ns.write_map(Ids::User, b"0 65534 1", &root, &root).unwrap();
         assert_eq!(ns.shown(Ids::User, OVERFLOW), 0);
         assert_eq!(ns.shown(Ids::User, INVALID), OVERFLOW);
@@ -582,8 +602,14 @@ mod tests {
     #[test]
     fn project_ids_are_mapped_by_anyone_once() {
         let root = Credentials::default();
-        let ns =
-            Namespace::new_user(&Arc::default(), first(), 0xF000_1100, &root, u64::MAX).unwrap();
+        let ns = Namespace::new_user(
+            &Arc::default(),
+            first(),
+            0xF000_1100,
+            &root,
+            Most::UNLIMITED,
+        )
+        .unwrap();
         let powerless = Credentials {
             permitted: 0,
             effective: 0,

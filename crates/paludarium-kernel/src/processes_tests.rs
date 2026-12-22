@@ -3926,6 +3926,210 @@ mod exec {
         assert_eq!(t.state.signal_actions[&12].handler, 1);
     }
 }
+/// `RLIMIT_NPROC`, as the rows named here measured it on Linux 7.4.
+mod user_tasks {
+    use super::*;
+    use crate::nproc::{Counts, RLIMIT_NPROC};
+    const THREAD: u64 = 0x10900;
+    const NEWUSER: u64 = 0x1000_0000;
+    const EAGAIN: u64 = Errno::EAGAIN.0.wrapping_neg() as i64 as u64;
+    const USER: u32 = 65534;
+    /// The first user namespace's inode, as its `/proc` link shows it.
+    const FIRST: u32 = 0xEFFF_FFFD;
+
+    fn limit(k: &mut Kernel, t: &mut Thread, m: &AddressSpace, soft: u64) {
+        m.write_u64(GuestAddr(DATA + 0x800), soft).unwrap();
+        m.write_u64(GuestAddr(DATA + 0x808), 100).unwrap();
+        let set = [RLIMIT_NPROC as u64, DATA + 0x800, 0, 0, 0, 0];
+        assert_eq!(syscall(k, t, m, 160, set), 0);
+    }
+    fn become_user(k: &mut Kernel, t: &mut Thread, m: &AddressSpace) {
+        let id = u64::from(USER);
+        assert_eq!(syscall(k, t, m, 117, [id, id, id, 0, 0, 0]), 0);
+    }
+    fn counts(k: &Kernel, t: &Thread) -> Arc<Counts> {
+        k.processes.counted(&t.state).unwrap().counts()
+    }
+    fn thread(k: &mut Kernel, t: &mut Thread, m: &AddressSpace) -> (Box<Kernel>, Thread) {
+        let tid = syscall(k, t, m, 56, [THREAD, 0, 0, 0, 0, 0]);
+        assert!(tid < 1 << 63, "clone: {}", tid as i64);
+        k.take_child().unwrap()
+    }
+
+    /// `at_limit`, `threads`, `zombie`, `root`: children, threads and
+    /// zombies count, each until it ends or is reaped, and root has no limit.
+    #[test]
+    fn a_user_makes_no_task_past_its_limit() {
+        let (mut k, mut t, m) = setup();
+        let all = counts(&k, &t);
+        limit(&mut k, &mut t, &m, 1);
+        let (mut r, mut rt, rm) = fork(&mut k, &mut t, &m);
+        assert_eq!(all.of((FIRST, 0)), 2);
+        limit(&mut r, &mut rt, &rm, 3);
+        become_user(&mut r, &mut rt, &rm);
+        assert_eq!((all.of((FIRST, 0)), all.of((FIRST, USER))), (1, 1));
+        let (mut tk, mut tt) = thread(&mut r, &mut rt, &rm);
+        let (mut c, mut ct, cm) = fork(&mut r, &mut rt, &rm);
+        assert_eq!(all.of((FIRST, USER)), 3);
+        for call in [57, 58] {
+            assert_eq!(syscall(&mut r, &mut rt, &rm, call, [0; 6]), EAGAIN);
+        }
+        let refused = syscall(&mut r, &mut rt, &rm, 56, [THREAD, 0, 0, 0, 0, 0]);
+        assert_eq!(refused, EAGAIN);
+        assert_eq!(all.of((FIRST, USER)), 3);
+        tk.finish_thread(&mut tt, &rm);
+        drop(tk);
+        let _more = thread(&mut r, &mut rt, &rm);
+        let child = u64::from(ct.tid);
+        finish(&mut c, &mut ct, &cm, ExitStatus::Exited(0));
+        drop(c);
+        assert_eq!(syscall(&mut r, &mut rt, &rm, 57, [0; 6]), EAGAIN);
+        let reaped = syscall(&mut r, &mut rt, &rm, 61, [child, 0, 0, 0, 0, 0]);
+        assert_eq!(reaped, child);
+        let _last = fork(&mut r, &mut rt, &rm);
+    }
+
+    /// Whatever stops a clone after it was counted, the count goes back.
+    #[test]
+    fn a_clone_that_fails_gives_its_count_back() {
+        let (mut k, mut t, m) = setup();
+        let all = counts(&k, &t);
+        limit(&mut k, &mut t, &m, 50);
+        let (mut r, mut rt, rm) = fork(&mut k, &mut t, &m);
+        become_user(&mut r, &mut rt, &rm);
+        let one = |all: &Counts| assert_eq!(all.of((FIRST, USER)), 1);
+        let mut fails = |flags: u64, a2: u64, error: i32| {
+            for flags in [flags, flags | THREAD] {
+                let n = syscall(&mut r, &mut rt, &rm, 56, [flags, 0, a2, 0, 0, 0]);
+                assert_eq!(n as i64, -i64::from(error), "clone {flags:#x}");
+                assert!(r.take_child().is_none());
+                one(&all);
+            }
+        };
+        // CLONE_NEWUTS without the capability, then a pidfd that has no
+        // place to be written.
+        fails(0x0400_0000, 0, 1);
+        fails(0x1000, 8, 14);
+        // A set_tid it may not choose.
+        rm.write(GuestAddr(DATA + 0x700), &7u32.to_le_bytes())
+            .unwrap();
+        let mut args = [0u64; 11];
+        args[4] = 17;
+        args[8] = DATA + 0x700;
+        args[9] = 1;
+        let bytes: Vec<u8> = args.iter().flat_map(|v| v.to_le_bytes()).collect();
+        rm.write(GuestAddr(DATA + 0x600), &bytes).unwrap();
+        let n = syscall(&mut r, &mut rt, &rm, 435, [DATA + 0x600, 88, 0, 0, 0, 0]);
+        assert_eq!(n as i64, -1);
+        one(&all);
+        // And the most tasks there may be at all, asked after the user's.
+        k.processes.set_task_limit(1);
+        assert_eq!(syscall(&mut r, &mut rt, &rm, 57, [0; 6]), EAGAIN);
+        one(&all);
+    }
+
+    /// Threads that another's exec, an `exit_group` or a signal from outside
+    /// ends count no more, nor does anything once the machine is gone.
+    #[test]
+    fn tasks_that_end_from_outside_count_no_more() {
+        let (mut k, mut t, m) = exec_setup();
+        let all = counts(&k, &t);
+        // The leader and a second thread end for the exec of a third, which
+        // runs on as another user and is then the leader.
+        let (mut other, mut ot) = thread(&mut k, &mut t, &m);
+        let (mut e, mut et) = thread(&mut k, &mut t, &m);
+        become_user(&mut e, &mut et, &m);
+        assert_eq!((all.of((FIRST, 0)), all.of((FIRST, USER))), (2, 1));
+        k.finish_thread(&mut t, &m);
+        other.finish_thread(&mut ot, &m);
+        drop(other);
+        assert_eq!(all.of((FIRST, 0)), 1);
+        assert_eq!(syscall(&mut e, &mut et, &m, 59, [DATA, 0, 0, 0, 0, 0]), 0);
+        drop(k);
+        assert_eq!((all.of((FIRST, 0)), all.of((FIRST, USER))), (0, 1));
+        let em = e.take_exec_memory().unwrap();
+        // A process of two threads that a signal ends, reaped.
+        let (mut c, mut ct, cm) = fork(&mut e, &mut et, &em);
+        let (mut ck, mut ckt) = thread(&mut c, &mut ct, &cm);
+        assert_eq!(all.of((FIRST, USER)), 3);
+        ck.finish_thread(&mut ckt, &cm);
+        drop(ck);
+        let child = u64::from(ct.tid);
+        finish(&mut c, &mut ct, &cm, ExitStatus::Signaled(9));
+        drop(c);
+        assert_eq!(all.of((FIRST, USER)), 2);
+        assert_eq!(
+            syscall(&mut e, &mut et, &em, 61, [child, 0, 0, 0, 0, 0]),
+            child
+        );
+        assert_eq!(all.of((FIRST, USER)), 1);
+        drop((e, et));
+        assert!(all.is_empty());
+    }
+
+    /// A process that ran a new program is the task it was: what it does to
+    /// its user is its own count's, which goes as it is reaped.
+    #[test]
+    fn exec_keeps_the_count_of_its_task() {
+        let (mut k, mut t, m) = exec_setup();
+        let all = counts(&k, &t);
+        let (mut c, mut ct, cm) = fork(&mut k, &mut t, &m);
+        assert_eq!(syscall(&mut c, &mut ct, &cm, 59, [DATA, 0, 0, 0, 0, 0]), 0);
+        become_user(&mut c, &mut ct, &cm);
+        assert_eq!((all.of((FIRST, 0)), all.of((FIRST, USER))), (1, 1));
+        let child = u64::from(ct.tid);
+        finish(&mut c, &mut ct, &cm, ExitStatus::Exited(0));
+        assert_eq!(
+            syscall(&mut k, &mut t, &m, 61, [child, 0, 0, 0, 0, 0]),
+            child
+        );
+        assert_eq!((all.of((FIRST, 0)), all.of((FIRST, USER))), (1, 0));
+    }
+
+    /// `exec_over`, `exec_fault`: a change to a user past its limit goes
+    /// through, and the next exec does not, before its path is looked at.
+    #[test]
+    fn exec_fails_after_a_change_to_a_user_past_its_limit() {
+        let (mut k, mut t, m) = setup();
+        let (mut a, mut at, am) = fork(&mut k, &mut t, &m);
+        become_user(&mut a, &mut at, &am);
+        let _b = fork(&mut a, &mut at, &am);
+        limit(&mut k, &mut t, &m, 1);
+        become_user(&mut k, &mut t, &m);
+        for call in [59, 322] {
+            assert_eq!(syscall(&mut k, &mut t, &m, call, [8; 6]), EAGAIN);
+        }
+        // Within the limit the mark goes, though the exec fails, and a
+        // lower limit does not bring it back.
+        let fault = Errno::EFAULT.to_syscall_return();
+        for soft in [50, 1] {
+            limit(&mut k, &mut t, &m, soft);
+            assert_eq!(syscall(&mut k, &mut t, &m, 59, [8, 0, 0, 0, 0, 0]), fault);
+        }
+    }
+
+    /// `ns_own_count`, `ns_raised_outside`: a task in a user namespace also
+    /// counts for the namespace's owner, up to the owner's limit then.
+    #[test]
+    fn tasks_in_a_user_namespace_count_for_its_owner() {
+        let (mut k, mut t, m) = setup();
+        let all = counts(&k, &t);
+        let (mut r, mut rt, rm) = fork(&mut k, &mut t, &m);
+        limit(&mut r, &mut rt, &rm, 2);
+        become_user(&mut r, &mut rt, &rm);
+        assert_eq!(
+            syscall(&mut r, &mut rt, &rm, 272, [NEWUSER, 0, 0, 0, 0, 0]),
+            0
+        );
+        let inside = rt.state.credentials.place().user;
+        assert_eq!((all.of((FIRST, USER)), all.of(inside)), (1, 1));
+        limit(&mut r, &mut rt, &rm, 100);
+        let (mut c, mut ct, cm) = fork(&mut r, &mut rt, &rm);
+        assert_eq!((all.of((FIRST, USER)), all.of(inside)), (2, 2));
+        assert_eq!(syscall(&mut c, &mut ct, &cm, 57, [0; 6]), EAGAIN);
+        assert_eq!((all.of((FIRST, USER)), all.of(inside)), (2, 2));
+    }
+}
 mod limits {
     use super::*;
     const THREAD: u64 = 0x10900;
@@ -10201,8 +10405,14 @@ mod set_tid {
         let (k, _t, _m) = setup();
         let processes = &k.processes;
         let first = Namespaces::default();
-        let owner =
-            crate::namespaces::user_for(&first, &user(), CLONE_NEWUSER, u64::MAX, false).unwrap();
+        let owner = crate::namespaces::user_for(
+            &first,
+            &user(),
+            CLONE_NEWUSER,
+            crate::users::Most::UNLIMITED,
+            false,
+        )
+        .unwrap();
         let space = first.for_child(CLONE_NEWPID, false, &owner).unwrap().pid;
         // The user who made the user namespace has every capability in it
         // but none in the first.

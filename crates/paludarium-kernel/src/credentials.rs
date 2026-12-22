@@ -361,6 +361,24 @@ impl Credentials {
     pub(crate) fn may_use(&self, caps: u64) -> bool {
         caps & !self.effective == 0 && self.landlock.leaves(caps)
     }
+    /// Whom a task with these credentials counts for ([`crate::nproc`]).
+    pub(crate) fn place(&self) -> crate::nproc::Place {
+        let mut owners = Vec::new();
+        let mut at = &self.user.0;
+        while let Some(parent) = at.users.parent() {
+            owners.push(((parent.inode, at.users.owner()), at.users.most().tasks));
+            at = parent;
+        }
+        crate::nproc::Place {
+            user: (self.user.0.inode, self.uid),
+            owners,
+        }
+    }
+    /// Whether `RLIMIT_NPROC` does not hold for a thread that makes a task:
+    /// for real user 0, and with a capability over the machine.
+    pub(crate) fn exempt_from_nproc(&self) -> bool {
+        self.uid == 0 || self.capable(CAP_SYS_RESOURCE) || self.capable(1 << 21)
+    }
     /// Whether it has `cap` in the first user namespace (`capable`), as a
     /// capability over the whole machine asks.
     pub(crate) fn capable(&self, cap: u64) -> bool {
@@ -911,6 +929,15 @@ fn commit(c: &mut Context<'_>, new: Credentials) {
     c.group
         .keyrings(c.tid)
         .follow_ids(&c.process.credentials, &new);
+    // The task counts for its new real user, whose limit may mark it.
+    if new.uid != c.process.credentials.uid
+        && let Some(task) = c.processes.counted(c.process)
+    {
+        let limit = c
+            .processes
+            .soft_limit(c.process.pid, crate::nproc::RLIMIT_NPROC);
+        task.change_user(new.place(), limit, new.uid == 0);
+    }
     c.process.credentials = new;
 }
 
@@ -1268,7 +1295,7 @@ mod credentials_tests {
             first(),
             0xF000_2000,
             &root,
-            u64::MAX,
+            crate::users::Most::UNLIMITED,
         )
         .unwrap();
         ns.write_map(Ids::User, b"0 1000 1", &root, &root).unwrap();
@@ -1314,8 +1341,14 @@ mod credentials_tests {
         let root = Credentials::default();
         // Kernel IDs 1000 to 1009 in the outer namespace, 1001 alone in the
         // inner one.
-        let outer =
-            Namespace::new_user(&Arc::default(), first(), 0xF000_3000, &root, u64::MAX).unwrap();
+        let outer = Namespace::new_user(
+            &Arc::default(),
+            first(),
+            0xF000_3000,
+            &root,
+            crate::users::Most::UNLIMITED,
+        )
+        .unwrap();
         outer
             .write_map(Ids::User, b"0 1000 10", &root, &root)
             .unwrap();
@@ -1334,8 +1367,14 @@ mod credentials_tests {
             user: UserNs(Arc::clone(&outer)),
             ..root.clone()
         };
-        let inner =
-            Namespace::new_user(&Arc::default(), &outer, 0xF000_3001, &in_outer, u64::MAX).unwrap();
+        let inner = Namespace::new_user(
+            &Arc::default(),
+            &outer,
+            0xF000_3001,
+            &in_outer,
+            crate::users::Most::UNLIMITED,
+        )
+        .unwrap();
         inner
             .write_map(Ids::User, b"0 1 1", &in_outer, &in_outer)
             .unwrap();

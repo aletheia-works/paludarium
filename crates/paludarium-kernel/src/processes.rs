@@ -174,7 +174,7 @@ struct Entry {
     autogroup: Arc<Autogroup>,
     /// The task the process counts as until it is reaped, as its leader does
     /// in Linux's pids controller even as a zombie.
-    _task: TaskCharge,
+    task: TaskCharge,
     /// The PID namespace it is in (Linux's `task_active_pid_ns`), which
     /// numbers it, and the IDs it is shown, from its own up to the first.
     space: Arc<Namespace>,
@@ -257,11 +257,23 @@ struct TaskCount {
 }
 
 /// One task counted against the session's limit, released when dropped.
-pub(crate) struct TaskCharge(Arc<TaskCount>);
+pub(crate) struct TaskCharge {
+    all: Arc<TaskCount>,
+    /// Its part in what its user has; the task's own state refers to it
+    /// ([`Processes::counted`]).
+    user: Arc<crate::nproc::Charge>,
+}
+
+impl TaskCharge {
+    /// For the state of the thread that is this task.
+    pub(crate) fn counted(&self) -> crate::nproc::Counted {
+        crate::nproc::Counted::new(&self.user)
+    }
+}
 
 impl Drop for TaskCharge {
     fn drop(&mut self) {
-        self.0.live.fetch_sub(1, Ordering::SeqCst);
+        self.all.live.fetch_sub(1, Ordering::SeqCst);
     }
 }
 
@@ -465,6 +477,8 @@ pub struct Processes {
     /// a pidfd or a socket's credentials still have it.
     pid_attrs: Mutex<std::collections::HashMap<u64, std::sync::Weak<PidAttr>>>,
     tasks: Arc<TaskCount>,
+    /// The first process's first thread, whose state is made elsewhere.
+    first_task: crate::nproc::Counted,
     /// The embedder's ceiling on RLIMIT_NOFILE, which no hard limit passes
     /// whatever `fs.nr_open` is ([`Self::set_open_file_limit`]).
     open_file_ceiling: AtomicU64,
@@ -534,6 +548,14 @@ impl Processes {
             live: AtomicU64::new(1),
             max: AtomicU64::new(u64::MAX),
         });
+        let task = TaskCharge {
+            all: Arc::clone(&tasks),
+            user: Arc::new(
+                Arc::<crate::nproc::Counts>::default()
+                    .first(crate::credentials::Credentials::default().place()),
+            ),
+        };
+        let first_task = task.counted();
         let autogroups = Autogroups::default();
         let first_autogroup = autogroups.make();
         Self {
@@ -607,12 +629,13 @@ impl Processes {
                     vfork: None,
                     terminal: None,
                     autogroup: first_autogroup,
-                    _task: TaskCharge(Arc::clone(&tasks)),
+                    task,
                     space,
                     held: false,
                 },
             )])),
             tasks,
+            first_task,
         }
     }
     /// Limits the session to `max` tasks: a clone or fork beyond it fails
@@ -620,8 +643,22 @@ impl Processes {
     pub(crate) fn set_task_limit(&self, max: u64) {
         self.tasks.max.store(max, Ordering::SeqCst);
     }
-    /// Counts one more task, or fails with EAGAIN at the limit.
-    pub(crate) fn charge_task(&self) -> Result<TaskCharge, Errno> {
+    /// Counts one more task, which a thread of state `maker` makes to run
+    /// with credentials `new`, or fails with EAGAIN: past the maker's
+    /// `RLIMIT_NPROC`, unless it is exempt, and at the session's limit,
+    /// which holds for root too.
+    pub(crate) fn charge_task(
+        &self,
+        maker: &crate::ThreadState,
+        new: &crate::credentials::Credentials,
+    ) -> Result<TaskCharge, Errno> {
+        let limit = if maker.credentials.exempt_from_nproc() {
+            None
+        } else {
+            Some(self.soft_limit(maker.pid, crate::nproc::RLIMIT_NPROC))
+        };
+        let maker = self.counted(maker).ok_or(Errno::EAGAIN)?;
+        let user = Arc::new(maker.make(new.place(), limit)?);
         let max = self.tasks.max.load(Ordering::SeqCst);
         self.tasks
             .live
@@ -629,7 +666,48 @@ impl Processes {
                 (live < max).then_some(live + 1)
             })
             .map_err(|_| Errno::EAGAIN)?;
-        Ok(TaskCharge(Arc::clone(&self.tasks)))
+        Ok(TaskCharge {
+            all: Arc::clone(&self.tasks),
+            user,
+        })
+    }
+    /// What the thread of `state` counts as in its user's tasks, which every
+    /// running thread has.
+    pub(crate) fn counted(&self, state: &crate::ThreadState) -> Option<Arc<crate::nproc::Charge>> {
+        let charge = state.counted.or(&self.first_task).get();
+        debug_assert!(charge.is_some(), "a running thread counts as a task");
+        charge
+    }
+    /// Makes `task` the one process `pid` counts as, in place of its old
+    /// leader's.
+    fn count_leader(&self, pid: u32, task: TaskCharge) {
+        let mut entries = self.entries.lock().unwrap_or_else(PoisonError::into_inner);
+        let old = entries
+            .get_mut(&pid)
+            .map(|entry| std::mem::replace(&mut entry.task, task));
+        drop(entries);
+        drop(old);
+    }
+    /// What the users of a user namespace that a thread of process `pid`
+    /// with `creds` makes may have together: as much as the process itself,
+    /// but for the machine's root, whose namespaces' tasks are unlimited.
+    fn namespace_most(
+        &self,
+        pid: u32,
+        creds: &crate::credentials::Credentials,
+    ) -> crate::users::Most {
+        let entries = self.entries.lock().unwrap_or_else(PoisonError::into_inner);
+        let limits = entries.get(&pid).map(|entry| entry.limits());
+        let soft = |resource: usize| limits.as_ref().map_or(u64::MAX, |all| all[resource].0);
+        let root = creds.uid == 0 && creds.user.0.is_first_user();
+        crate::users::Most {
+            msgqueue: soft(12),
+            tasks: if root {
+                u64::MAX
+            } else {
+                soft(crate::nproc::RLIMIT_NPROC)
+            },
+        }
     }
     /// Caps RLIMIT_NOFILE at `max`, as a container started with that limit
     /// and fs.nr_open: raising the hard limit beyond it fails with EPERM,
@@ -1001,7 +1079,7 @@ impl Processes {
                 vfork,
                 terminal,
                 autogroup,
-                _task: task,
+                task,
                 space,
                 held: false,
             },
@@ -4759,12 +4837,14 @@ impl Kernel {
         // unshare_userns, then unshare_nsproxy_namespaces with the
         // credentials it gave.
         let own = self.group.namespaces(thread.tid);
-        let msgqueue = self.processes.soft_limit(self.process.pid, 12);
+        let most = self
+            .processes
+            .namespace_most(self.process.pid, &thread.state.credentials);
         let credentials = crate::namespaces::user_for(
             &own,
             &thread.state.credentials,
             flags,
-            msgqueue,
+            most,
             self.files.chrooted(),
         )?;
         crate::namespaces::check(flags, credentials.administers_own())?;
@@ -4799,6 +4879,11 @@ impl Kernel {
             self.group.set_namespaces(thread.tid, namespaces);
         }
         if credentials != thread.state.credentials {
+            if credentials.user != thread.state.credentials.user
+                && let Some(task) = self.processes.counted(&thread.state)
+            {
+                task.enter(credentials.place());
+            }
             self.group.set_task_ids(thread.tid, credentials.task_ids());
             self.group.own_keyrings(thread.tid);
             thread.state.credentials = credentials;
@@ -5108,6 +5193,11 @@ impl Kernel {
         }
         self.group.set_namespaces(thread.tid, mine);
         if credentials != thread.state.credentials {
+            if credentials.user != thread.state.credentials.user
+                && let Some(task) = self.processes.counted(&thread.state)
+            {
+                task.enter(credentials.place());
+            }
             self.group.set_task_ids(thread.tid, credentials.task_ids());
             self.group.own_keyrings(thread.tid);
             thread.state.credentials = credentials;
@@ -5276,19 +5366,22 @@ impl Kernel {
             .group
             .sched(parent.tid)
             .forked(self.group.nice(parent.tid).unwrap_or(0))?;
-        let task = self.processes.charge_task()?;
         // copy_namespaces; CLONE_NEWIPC leaves the semaphore undo list,
         // which CLONE_SYSVSEM would share.
         // copy_creds first, whose new user namespace the others are in.
         let own = self.group.namespaces(parent.tid);
-        let msgqueue = self.processes.soft_limit(self.process.pid, 12);
+        let most = self
+            .processes
+            .namespace_most(self.process.pid, &parent.state.credentials);
         let credentials = crate::namespaces::user_for(
             &own,
             &parent.state.credentials,
             namespaces,
-            msgqueue,
+            most,
             self.files.chrooted(),
         )?;
+        // The child counts for its own user, in the new user namespace.
+        let task = self.processes.charge_task(&parent.state, &credentials)?;
         // copy_files, before copy_mm: a copy of the table fails when
         // `fs.nr_open` no longer lets one hold its numbers (`EMFILE`).
         let mut files = self
@@ -5453,6 +5546,7 @@ impl Kernel {
                 .write(GuestAddr(a[3]), &space.number(pid).to_le_bytes());
         }
         let release = (flags & 0x4000 != 0).then(|| Arc::new(AtomicBool::new(false)));
+        state.counted = task.counted();
         group.set_task_ids(pid, credentials.task_ids());
         group.set_namespaces(pid, child_namespaces);
         self.processes.insert(
@@ -6476,6 +6570,13 @@ impl Kernel {
         n: u64,
         a: [u64; 6],
     ) -> Result<Execed, Errno> {
+        // Before anything the call names is looked at.
+        if let Some(task) = self.processes.counted(&thread.state) {
+            task.exec(|| {
+                self.processes
+                    .soft_limit(self.process.pid, crate::nproc::RLIMIT_NPROC)
+            })?;
+        }
         // Exec's opens of the files it runs, for inotify, in their order.
         let mut opens = ExecOpens::default();
         // Their permission events (`FAN_OPEN_EXEC_PERM`, `FAN_OPEN_PERM`,
@@ -7203,8 +7304,11 @@ impl Kernel {
         }
         self.group
             .end_exec(thread.tid, self.process.pid, Arc::clone(&self.inbox));
-        // The thread is now the leader, which the process entry counts.
-        self.task = None;
+        // The thread is now the leader, which the process entry counts; the
+        // one it replaces counts no more.
+        if let Some(task) = self.task.take() {
+            self.processes.count_leader(self.process.pid, task);
+        }
         // exec deletes the POSIX timers (the interval timer stays).
         self.group
             .with_timers(&mut thread.state, |timers| timers.clear());
@@ -7278,7 +7382,8 @@ impl Kernel {
             // And the thread's pending signals: `de_thread` frees only the
             // other threads, with what is pending for each of them.
             pending: std::mem::take(&mut thread.state.pending),
-            // The task, and so its page fragment, stays.
+            // The task, and so its count and page fragment, stays.
+            counted: std::mem::take(&mut thread.state.counted),
             fragment: std::mem::take(&mut thread.state.fragment),
             cpu,
             personality,

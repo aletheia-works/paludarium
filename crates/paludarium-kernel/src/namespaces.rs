@@ -91,7 +91,7 @@ pub(crate) fn user_for(
     namespaces: &Namespaces,
     creds: &crate::credentials::Credentials,
     flags: u64,
-    msgqueue: u64,
+    most: crate::users::Most,
     chrooted: bool,
 ) -> Result<crate::credentials::Credentials, Errno> {
     if flags & CLONE_NEWUSER == 0 {
@@ -102,7 +102,7 @@ pub(crate) fn user_for(
         &creds.user.0,
         namespaces.next_inode(),
         creds,
-        msgqueue,
+        most,
     )?;
     if chrooted {
         return Err(Errno::EPERM);

@@ -132,7 +132,7 @@ pub(crate) fn accounts(
     while let Some(parent) = user.users.parent() {
         accounts.push((
             (parent.inode, user.users.owner()),
-            user.users.msgqueue_max(),
+            user.users.most().msgqueue,
         ));
         user = parent;
     }

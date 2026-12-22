@@ -12870,6 +12870,8 @@ fn open_path(
                     | crate::proc::TaskEntry::MountsLink
             ) {
                 target = [&b"/proc/"[..], &target].concat();
+            } else {
+                may_open_target(c, &target, flags)?;
             }
             return open_path(c, &target, flags, mode);
         } else {
@@ -12957,7 +12959,9 @@ fn open_path(
             if flags & O_NOFOLLOW != 0 && flags & O_PATH == 0 {
                 return Err(Errno(40)); // ELOOP
             }
-            return open_path(c, &jumped_to(target)?, flags, mode);
+            let target = jumped_to(target)?;
+            may_open_target(c, &target, flags)?;
+            return open_path(c, &target, flags, mode);
         }
         match entry {
             // `/proc/self` is a link, which O_NOFOLLOW does not follow.
@@ -13111,6 +13115,44 @@ fn reopen(
     let holder = Holder::of(c);
     reopen_descriptor(c, &holder, d, flags, mode)
 }
+/// `may_open` of the file with status `stat` that a link of `/proc` leads
+/// to, as `permissions::open` has it for a file a path names: the caller
+/// needs the permission of the file itself, whoever opened the descriptor
+/// and however. Nothing for `O_PATH` or a symbolic link, nor for a directory
+/// opened to write, which the open finds (`EISDIR`); a file opened as a
+/// directory is `ENOTDIR` first.
+fn may_open_linked(c: &Context<'_>, stat: &FileStat, flags: u32) -> Result<(), Errno> {
+    const O_CREAT: u32 = 0o100;
+    const O_TRUNC: u32 = 0o1000;
+    const O_DIRECTORY: u32 = 0o200000;
+    if flags & O_PATH != 0 {
+        return Ok(());
+    }
+    let mut mask = open_mask(flags);
+    if flags & O_TRUNC != 0 {
+        mask |= crate::permissions::MAY_WRITE;
+    }
+    match stat.mode & 0o170000 {
+        0o120000 => return Ok(()),
+        0o040000 if flags & O_CREAT != 0 || mask & crate::permissions::MAY_WRITE != 0 => {
+            return Ok(());
+        }
+        0o040000 => {}
+        _ if flags & O_DIRECTORY != 0 => return Err(Errno::ENOTDIR),
+        _ => {}
+    }
+    let creds = &c.process.credentials;
+    crate::permissions::permission(creds, stat, mask)?;
+    attributes::may_open(creds, stat, flags)
+}
+/// [`may_open_linked`] of the file at `target`, where a process's `exe`,
+/// `cwd` or `root` leads; one that is not there is the open's to tell.
+fn may_open_target(c: &Context<'_>, target: &[u8], flags: u32) -> Result<(), Errno> {
+    match named(c, target, true) {
+        Ok((stat, ..)) => may_open_linked(c, &stat, flags),
+        Err(_) => Ok(()),
+    }
+}
 /// [`reopen`] of descriptor `d`, this process's or another's.
 fn reopen_descriptor(
     c: &mut Context<'_>,
@@ -13136,6 +13178,7 @@ fn reopen_descriptor(
         .as_any()
         .and_then(|v| v.downcast_ref::<crate::memfd::Memfd>())
     {
+        may_open_linked(c, &memfd.stat()?, flags)?;
         // An open for writing counts as a writer, as through
         // `do_dentry_open`, unlike `memfd_create`'s own descriptor.
         let device = crate::memfd::device(memfd);
@@ -13158,14 +13201,7 @@ fn reopen_descriptor(
         .as_any()
         .is_some_and(|v| v.is::<crate::processes::PidFd>());
     let stat = d.file.stat()?;
-    // `may_open` of the inode the link leads to, as `permissions::open`
-    // has it: none for `O_PATH` or a symbolic link, and for a directory
-    // only when it is not opened to write, which is `EISDIR` first; a
-    // directory's `O_NOATIME` is checked too.
-    let kind = stat.mode & 0o170000;
-    if flags & O_PATH == 0 && kind != 0o120000 && !(kind == 0o040000 && flags & 3 != 0) {
-        attributes::may_open(&c.process.credentials, &stat, flags)?;
-    }
+    may_open_linked(c, &stat, flags)?;
     // A FIFO a path opened: its node opened again, at the same dentry.
     if stat.mode & 0o170000 == 0o010000
         && let Some(result) = crate::fifo::reopen(c, &d.file, &stat, flags)
@@ -13184,6 +13220,9 @@ fn reopen_descriptor(
         _ if d.path.is_empty() && is_pidfd && flags & O_PATH != 0 => {
             Ok((PathOnly::of(Arc::clone(&d.file), flags), Vec::new()))
         }
+        // `O_TRUNC` sets its size, which pidfs lets nobody do
+        // (`EOPNOTSUPP`).
+        _ if d.path.is_empty() && is_pidfd && flags & 0o1000 != 0 => Err(Errno(95)),
         _ if d.path.is_empty() && is_pidfd => Ok((d.file.reopen(flags)?, Vec::new())),
         // A queue `mq_open` gave: its inode, opened again.
         _ if crate::mqueue::is_queue(&*d.file) => {

@@ -6062,7 +6062,11 @@ kernel.
   link: `/proc/self/fd/3`, `/proc/thread-self/fd/3`, `/dev/fd/3`, another
   process's for a caller that may look at it (`EACCES`), and a symbolic
   link that leads to one; `openat2` with `RESOLVE_NO_MAGICLINKS` refuses
-  them all (`ELOOP`). `fchmod`, `fchown`, `futimens` and `ftruncate` of an
+  them all (`ELOOP`). An `open` through the link, or of a process's `exe`,
+  `cwd` or `root`, asks for the caller's permission of the file itself
+  (`EACCES`), by the guest's own IDs also in a mounted host directory,
+  whoever opened the descriptor and however; `O_PATH` asks for none.
+  `fchmod`, `fchown`, `futimens` and `ftruncate` of an
   `O_PATH` descriptor are `EBADF`. A removed file, a memfd or a pipe is reached through the
   descriptor itself (`execve` of a memfd or a removed file runs it, and
   of a pipe is `EACCES`); a symbolic link an

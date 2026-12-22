@@ -2046,6 +2046,98 @@ fn memfd_grow_seal_refuses_a_write_past_the_end() {
     assert_eq!(f.ret(319, &[DATA, 4 | 20 << 26]), errno(Errno(19)));
     assert_eq!(f.ret(319, &[1, 0]), errno(Errno::EFAULT));
 }
+/// An open through a link of `/proc` asks for the permission of the file it
+/// leads to, whoever opened the descriptor and however; `O_PATH` asks none.
+#[test]
+fn opens_through_proc_links_ask_the_files_own_permission() {
+    let mut f = fixture();
+    let denied = errno(Errno::EACCES);
+    let name = put(&mut f, 0, b"/kept");
+    let named = f.ret(2, &[name, 0o102, 0]);
+    let name = put(&mut f, 0, b"/gone");
+    let gone = f.ret(2, &[name, 0o102, 0]);
+    assert_eq!(f.ret(87, &[name]), 0);
+    let name = put(&mut f, 0, b"m");
+    let memfd = f.ret(319, &[name, 0]);
+    assert_eq!(f.ret(77, &[named, 4]), 0);
+    assert_eq!(f.ret(22, &[DATA + 0x80]), 0);
+    let pipe = f.mem.read_u64(GuestAddr(DATA + 0x80)).unwrap() & 0xffff_ffff;
+    let name = put(&mut f, 0, b"/shut");
+    assert_eq!(f.ret(83, &[name, 0o700]), 0);
+    assert_eq!(f.ret(80, &[name]), 0);
+    let root = f.thread.state.credentials.clone();
+    for (mode, read, write) in [(0, false, false), (0o604, true, false), (0o606, true, true)] {
+        for fd in [named, gone, memfd, pipe] {
+            assert_eq!(f.ret(91, &[fd, mode]), 0);
+        }
+        f.thread.state.credentials.fsuid = 1000;
+        f.thread.state.credentials.fsgid = 1000;
+        f.thread.state.credentials.effective = 0;
+        for fd in [named, gone, memfd, pipe] {
+            let link = put(&mut f, 0x40, format!("/proc/self/fd/{fd}").as_bytes());
+            for (flags, may) in [(0, read), (1, write), (2, write), (0o10000000, true)] {
+                let opened = f.ret(2, &[link, flags | 0o4000, 0]);
+                assert_eq!(opened != denied, may, "{fd} mode {mode:o} flags {flags:o}");
+                if may {
+                    assert_eq!(f.ret(3, &[opened]), 0);
+                }
+            }
+        }
+        // Emptying a file takes writing it, though only read.
+        let link = put(&mut f, 0x40, format!("/proc/self/fd/{named}").as_bytes());
+        if !write {
+            assert_eq!(f.ret(2, &[link, 0o1000, 0]), denied);
+        }
+        let link = put(&mut f, 0x40, b"/proc/self/cwd");
+        assert_eq!(f.ret(2, &[link, 0o200000, 0]), denied);
+        f.thread.state.credentials = root.clone();
+    }
+    // The root itself, which another user may search but not read.
+    let slash = put(&mut f, 0, b"/");
+    assert_eq!(f.ret(90, &[slash, 0o711]), 0);
+    f.thread.state.credentials.fsuid = 1000;
+    f.thread.state.credentials.fsgid = 1000;
+    f.thread.state.credentials.effective = 0;
+    let link = put(&mut f, 0x40, b"/proc/self/root");
+    assert_eq!(f.ret(2, &[link, 0o200000, 0]), denied);
+    f.thread.state.credentials = root;
+    // Nothing was emptied, and root opens them all.
+    assert_eq!(f.ret(8, &[named, 0, 2]), 4);
+    let link = put(&mut f, 0x40, b"/proc/self/cwd");
+    assert!(f.ret(2, &[link, 0o200000, 0]) < 1000);
+}
+/// The same in a mounted host directory, of a file the host would open
+/// again: its own user's here, as any file is for an emulator run by the
+/// host's root. The guest's IDs decide, by which the file is root's.
+#[cfg(unix)]
+#[test]
+fn a_host_files_link_asks_the_guests_ids_not_the_hosts() {
+    let mut f = fixture();
+    let host = std::env::temp_dir().join(format!("paludarium-link-ids-{}", std::process::id()));
+    std::fs::create_dir_all(&host).unwrap();
+    let mut mounted = paludarium_vfs::MountedFs::new(paludarium_vfs::MemFs::new());
+    let native = paludarium_host::NativeFs::new(&host).unwrap();
+    mounted.mount(b"/data".to_vec(), Arc::new(native)).unwrap();
+    f.kernel.files.set_file_system(Arc::new(mounted));
+    let name = put(&mut f, 0, b"/data/kept");
+    let kept = f.ret(2, &[name, 0o102, 0o600]);
+    let name = put(&mut f, 0, b"/data/gone");
+    let gone = f.ret(2, &[name, 0o102, 0o600]);
+    assert_eq!(f.ret(87, &[name]), 0);
+    // The host lets this process open it.
+    std::fs::File::open(host.join("kept")).unwrap();
+    f.thread.state.credentials.fsuid = 1000;
+    f.thread.state.credentials.fsgid = 1000;
+    f.thread.state.credentials.effective = 0;
+    for fd in [kept, gone] {
+        let link = put(&mut f, 0x40, format!("/proc/self/fd/{fd}").as_bytes());
+        for flags in [0, 1, 2, 0o1000] {
+            let opened = f.ret(2, &[link, flags, 0]);
+            assert_eq!(opened, errno(Errno::EACCES), "{fd} flags {flags:o}");
+        }
+    }
+    std::fs::remove_dir_all(&host).unwrap();
+}
 #[test]
 fn a_memfd_is_truncated_and_keeps_attributes_through_its_link() {
     let mut f = fixture();
@@ -2648,6 +2740,8 @@ fn proc_fd_links_open_again_or_refuse() {
     let link = format!("/proc/self/fd/{pidfd}\0");
     f.mem.write(GuestAddr(path), link.as_bytes()).unwrap();
     assert_eq!(f.ret(2, &[path, 0o200000]), errno(Errno::ENOTDIR));
+    // Its size is not to be set.
+    assert_eq!(f.ret(2, &[path, 0o1000]), errno(Errno(95)));
     // With `O_PATH` it is no pidfd to the calls that take one; opened to
     // read, it is one again.
     let held = f.ret(2, &[path, 0o10000000]);

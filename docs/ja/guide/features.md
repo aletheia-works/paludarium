@@ -5097,6 +5097,9 @@ master の動作を確かめており、本物のカーネルとは比べてい�
   示しても同じです。`/proc/self/fd/3`、`/proc/thread-self/fd/3`、`/dev/fd/3`、ほかのプロセスの
   もの（そのプロセスを見られない呼び出し元には `EACCES`）、それらにつながるシンボリックリンクの
   どれでも届き、`openat2` の `RESOLVE_NO_MAGICLINKS` はどれも断ります（`ELOOP`）。
+  このリンクや、プロセスの `exe`・`cwd`・`root` を通した `open` は、だれがどのように開いた
+  ディスクリプタでも、ファイルそのものへの呼び出し元の権限を確かめます（`EACCES`）。
+  マウントしたホストのディレクトリでも、ゲストの ID で確かめます。`O_PATH` は確かめません。
   `O_PATH` のディスクリプタへの `fchmod`、`fchown`、`futimens`、`ftruncate` は `EBADF` です。
   削除したファイル、memfd、パイプには
   ディスクリプタ自身を通して届きます（memfd と削除したファイルの `execve` はそれを

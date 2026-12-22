@@ -1279,6 +1279,8 @@ mod linux {
         // Makes network namespaces, and its checks depend on CAP_SYS_ADMIN.
         processes_link_attributes => ("link-attributes", "process", root),
         processes_link_path => ("link-path", "process"),
+        // Opens files of root through the links of `/proc`, as root and as a user.
+        processes_link_permission => ("link-permission", "link-permission", root),
         processes_listing_copy_out => ("listing-copy-out", "process"),
         processes_listings => ("listings", "process"),
         processes_loadavg_running => ("loadavg-running", "process"),

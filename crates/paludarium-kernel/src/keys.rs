@@ -692,6 +692,11 @@ impl Keyrings {
     pub(crate) fn after_exec(&self) -> Self {
         self.for_process()
     }
+    /// How many hold these credentials' keyrings, this one included.
+    #[cfg(test)]
+    pub(crate) fn holders(&self) -> usize {
+        Arc::strong_count(&self.0)
+    }
     /// Whether a thread made from one with these keyrings needs a thread
     /// keyring of its own.
     pub(crate) fn has_thread_keyring(&self) -> bool {

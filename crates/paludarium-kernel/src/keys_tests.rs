@@ -790,15 +790,7 @@ fn a_landlock_tsync_gives_the_callers_sharers_its_new_credentials() {
 fn an_open_file_keeps_its_openers_keyrings_until_its_last_close() {
     let mut f = fixture();
     let session = f.join(Some("s"));
-    let usage = |f: &mut Fixture| {
-        let text = f.read_file("/proc/keys");
-        let line = text
-            .lines()
-            .find(|line| line.starts_with(&format!("{session:08x} ")))
-            .unwrap_or_else(|| panic!("{text}"))
-            .to_owned();
-        line[17..22].trim().parse::<u32>().unwrap()
-    };
+    let usage = |f: &mut Fixture| f.usage(session);
     let fd = f.open("/proc/keys", 0);
     let copy = f.ret(32, &[fd]);
     assert!(serial(fd + 1) && serial(copy + 1), "{fd:#x} {copy:#x}");
@@ -813,4 +805,129 @@ fn an_open_file_keeps_its_openers_keyrings_until_its_last_close() {
     assert_eq!(usage(&mut f), 1);
     assert_eq!(f.ret(3, &[later]), 0);
     assert_eq!(usage(&mut f), 1);
+}
+
+impl Fixture {
+    /// The usage `/proc/keys` gives key `serial`.
+    fn usage(&mut self, serial: u64) -> u32 {
+        let text = self.read_file("/proc/keys");
+        let line = text
+            .lines()
+            .find(|line| line.starts_with(&format!("{serial:08x} ")))
+            .unwrap_or_else(|| panic!("{text}"));
+        line[17..22].trim().parse().unwrap()
+    }
+    /// `mmap` of four pages of `fd`.
+    fn map_file(&mut self, fd: u64, flags: u64) -> u64 {
+        let at = self.ret(9, &[0, 0x4000, 3, flags, fd, 0]);
+        assert_eq!(at & 0xfff, 0, "mmap: {at:#x}");
+        at
+    }
+}
+
+/// A mapping of a file keeps the credentials that opened it, and so their
+/// keyrings, after its descriptor is closed and until the last page of it
+/// goes, by `munmap` or under another mapping, as Linux's `vm_file` does.
+#[test]
+fn a_mapping_keeps_its_files_openers_keyrings_until_its_last_page_goes() {
+    let mut f = fixture();
+    let session = f.join(Some("s"));
+    let name = f.put(b"m");
+    // MAP_SHARED and MAP_PRIVATE.
+    for flags in [1, 2] {
+        let fd = f.ret(319, &[name, 0]);
+        assert_eq!(f.ret(77, &[fd, 0x4000]), 0);
+        let at = f.map_file(fd, flags);
+        f.kernel.group.own_keyrings(1);
+        assert_eq!(f.usage(session), 2);
+        assert_eq!(f.ret(3, &[fd]), 0);
+        assert_eq!(f.usage(session), 2, "closed, flags {flags}");
+        // A page in the middle goes, then the first, then the rest under
+        // private anonymous memory.
+        assert_eq!(f.ret(11, &[at + 0x1000, 0x1000]), 0);
+        assert_eq!(f.ret(11, &[at, 0x1000]), 0);
+        assert_eq!(f.usage(session), 2, "two pages left, flags {flags}");
+        let over = f.ret(9, &[at + 0x2000, 0x2000, 3, 0x32, u64::MAX, 0]);
+        assert_eq!(over, at + 0x2000);
+        assert_eq!(f.usage(session), 1, "mapped over, flags {flags}");
+    }
+}
+
+/// A mapping of a ring of `io_uring` keeps the credentials that made the
+/// ring after its descriptor is closed.
+#[test]
+fn a_mapping_of_a_ring_keeps_its_makers_keyrings() {
+    let mut f = fixture();
+    let session = f.join(Some("s"));
+    f.mem.write(GuestAddr(BUF), &[0; 120]).unwrap();
+    let ring = f.ret(425, &[4, BUF]);
+    assert!(serial(ring + 1), "{ring:#x}");
+    let at = f.map_file(ring, 1);
+    f.kernel.group.own_keyrings(1);
+    assert_eq!(f.usage(session), 2);
+    assert_eq!(f.ret(3, &[ring]), 0);
+    assert_eq!(f.usage(session), 2);
+    assert_eq!(f.ret(11, &[at, 0x4000]), 0);
+    assert_eq!(f.usage(session), 1);
+}
+
+/// So does a mapping of a BPF map and of a perf event's buffer.
+#[test]
+fn a_mapping_of_a_bpf_map_or_a_perf_buffer_keeps_its_openers_keyrings() {
+    let mut f = fixture();
+    let session = f.join(Some("s"));
+    // An array of one page with BPF_F_MMAPABLE, and PERF_COUNT_SW_DUMMY of
+    // the caller, whose buffer is the user page and one of data.
+    let map: (&[u32], _) = (&[2, 4, 4096, 1, 1 << 10], 0x1000);
+    let event: (&[u32], _) = (&[1, 64, 9], 0x2000);
+    for (what, (words, size)) in [("map", map), ("event", event)] {
+        let mut attr: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        attr.resize(128, 0);
+        f.mem.write(GuestAddr(BUF), &attr).unwrap();
+        let fd = if what == "map" {
+            f.ret(321, &[0, BUF, 128])
+        } else {
+            f.ret(298, &[BUF, 0, u64::MAX, u64::MAX, 0])
+        };
+        assert!(serial(fd + 1), "{what}: {fd:#x}");
+        let at = f.ret(9, &[0, size, 3, 1, fd, 0]);
+        assert_eq!(at & 0xfff, 0, "mmap of {what}: {at:#x}");
+        f.kernel.group.own_keyrings(1);
+        assert_eq!(f.usage(session), 2, "{what}");
+        assert_eq!(f.ret(3, &[fd]), 0);
+        assert_eq!(f.usage(session), 2, "{what} closed");
+        assert_eq!(f.ret(11, &[at, size]), 0);
+        assert_eq!(f.usage(session), 1, "{what} unmapped");
+    }
+}
+
+/// An aio context keeps the credentials of the thread that set it up,
+/// which opened its ring's file, and a poll that waits those that opened
+/// its file, until the context is destroyed.
+#[test]
+fn an_aio_context_and_its_polls_keep_keyrings_until_it_is_destroyed() {
+    let mut f = fixture();
+    let session = f.join(Some("s"));
+    let ctxp = BUF + 0x1000;
+    f.mem.write_u64(GuestAddr(ctxp), 0).unwrap();
+    assert_eq!(f.ret(206, &[4, ctxp]), 0);
+    let ctx = f.mem.read_u64(GuestAddr(ctxp)).unwrap();
+    f.kernel.group.own_keyrings(1);
+    assert_eq!(f.usage(session), 2);
+    let event = f.ret(290, &[0, 0]);
+    // IOCB_CMD_POLL (5) of the eventfd for POLLIN.
+    let iocb = BUF + 0x1100;
+    let mut bytes = [0; 64];
+    bytes[16] = 5;
+    bytes[20] = event as u8;
+    bytes[24] = 1;
+    f.mem.write(GuestAddr(iocb), &bytes).unwrap();
+    f.mem.write_u64(GuestAddr(ctxp + 8), iocb).unwrap();
+    assert_eq!(f.ret(209, &[ctx, 1, ctxp + 8]), 1);
+    f.kernel.group.own_keyrings(1);
+    assert_eq!(f.usage(session), 3);
+    assert_eq!(f.ret(3, &[event]), 0);
+    assert_eq!(f.usage(session), 3);
+    assert_eq!(f.ret(207, &[ctx]), 0);
+    assert_eq!(f.usage(session), 1);
 }

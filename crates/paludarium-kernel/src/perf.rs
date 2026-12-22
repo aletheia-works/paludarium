@@ -1801,7 +1801,7 @@ const IOC_FLAG_GROUP: u64 = 1;
 /// `placement`, once `mmap`'s own checks have passed.
 pub(crate) fn mmap(
     c: &mut Context<'_>,
-    file: &Arc<dyn FileHandle>,
+    (file, opener): (&Arc<dyn FileHandle>, Option<crate::keys::Keyrings>),
     placement: paludarium_mmu::Placement,
     len: u64,
     prot: paludarium_mmu::Prot,
@@ -1809,7 +1809,15 @@ pub(crate) fn mmap(
     offset: u64,
 ) -> Option<Result<u64, Errno>> {
     of(file)?;
-    Some(buffer::mmap(c, file, placement, len, prot, shared, offset))
+    Some(buffer::mmap(
+        c,
+        (file, opener),
+        placement,
+        len,
+        prot,
+        shared,
+        offset,
+    ))
 }
 
 /// An event's ioctls, as Linux's `_perf_ioctl`: `ENABLE`, `DISABLE` and

@@ -202,6 +202,9 @@ impl Limits {
 /// names its file.
 struct RingPages {
     size: u64,
+    /// The keyrings of the credentials of the thread that set the context
+    /// up, which the ring's own file keeps (`f_cred`).
+    _opener: crate::keys::Keyrings,
 }
 
 impl PageSource for RingPages {
@@ -243,6 +246,9 @@ struct Poll {
     obj: u64,
     data: u64,
     file: Arc<dyn FileHandle>,
+    /// The keyrings of the credentials that opened the file, which it keeps
+    /// with it (`f_cred`).
+    _opener: Option<crate::keys::Keyrings>,
     /// What it waits for, `POLLERR` and `POLLHUP` always among them.
     events: u32,
     eventfd: Option<Arc<dyn FileHandle>>,
@@ -707,7 +713,11 @@ enum Started {
     /// It ran: its result, for the event.
     Done(i64),
     /// It waits for its file (`IOCB_CMD_POLL`).
-    Waiting(Arc<dyn FileHandle>, u32, Option<(u64, u64)>),
+    Waiting(
+        (Arc<dyn FileHandle>, Option<crate::keys::Keyrings>),
+        u32,
+        Option<(u64, u64)>,
+    ),
 }
 
 /// `struct iocb`, as `io_submit` reads it.
@@ -745,12 +755,12 @@ impl Iocb {
 
 /// A descriptor as Linux's `fget` finds it, which an `O_PATH` one is not
 /// (`EBADF`).
-fn fget(c: &Context<'_>, fd: u32) -> Result<Arc<dyn FileHandle>, Errno> {
-    let file = c.files.descriptor(u64::from(fd))?.file;
-    if file.flags() & O_PATH != 0 {
+fn fget(c: &Context<'_>, fd: u32) -> Result<crate::files::Descriptor, Errno> {
+    let d = c.files.descriptor(u64::from(fd))?;
+    if d.file.flags() & O_PATH != 0 {
         return Err(Errno::EBADF);
     }
-    Ok(file)
+    Ok(d)
 }
 
 /// `io_submit_one`: reads the `iocb` at `user_iocb` (`EFAULT`), checks it
@@ -776,11 +786,12 @@ fn submit_one(c: &mut Context<'_>, ring: &Arc<Ring>, user_iocb: u64) -> Result<(
             c.files.readiness.changed();
             Ok(())
         }
-        Ok(Started::Waiting(file, events, key)) => {
+        Ok(Started::Waiting((file, opener), events, key)) => {
             let poll = Poll {
                 obj: user_iocb,
                 data: iocb.data,
                 file,
+                _opener: opener,
                 events,
                 eventfd,
                 key,
@@ -818,9 +829,9 @@ fn start(
     user_iocb: u64,
     eventfd: &mut Option<Arc<dyn FileHandle>>,
 ) -> Result<Started, Errno> {
-    let file = fget(c, iocb.fildes)?;
+    let crate::files::Descriptor { file, opener, .. } = fget(c, iocb.fildes)?;
     if iocb.flags & FLAG_RESFD != 0 {
-        let counter = fget(c, iocb.resfd)?;
+        let counter = fget(c, iocb.resfd)?.file;
         if !counter
             .as_any()
             .is_some_and(|any| any.is::<crate::events::EventCounter>())
@@ -867,7 +878,7 @@ fn start(
             if mask != 0 {
                 Ok(Started::Done(i64::from(mask)))
             } else if queues == 1 {
-                Ok(Started::Waiting(file, events, key))
+                Ok(Started::Waiting((file, opener), events, key))
             } else {
                 Err(Errno::EINVAL)
             }
@@ -972,7 +983,10 @@ fn setup(c: &mut Context<'_>, nr_events: u32, ctxp: u64) -> Result<u64, Errno> {
     let pages = (HEADER_BYTES + EVENT_BYTES * u64::from(events)).div_ceil(PAGE);
     let mmap_size = pages * PAGE;
     let nr_events = ((mmap_size - HEADER_BYTES) / EVENT_BYTES) as u32;
-    let source = Arc::new(RingPages { size: mmap_size });
+    let source = Arc::new(RingPages {
+        size: mmap_size,
+        _opener: c.group.keyrings(c.tid),
+    });
     let shared = SharedPages::new().with_source(source.clone());
     let meter = c.mem.memory_meter();
     for key in (0..mmap_size).step_by(PAGE as usize) {

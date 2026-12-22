@@ -1976,14 +1976,16 @@ still follow 7.0 and are moving to master
     `setfsuid`, `setuid` and the like change. Credentials that a thread
     lets go of, as it ends or changes them, let go of their keyrings at
     once, where Linux does so after an RCU grace period, so a keyring's
-    usage in `/proc/keys` drops a little later there. The credentials
-    that opened a file (`f_cred`) are kept by its descriptors, by an
-    `SCM_RIGHTS` message that carries it and by an io_uring slot that
-    registers it. Anything else that keeps the file after its last
-    descriptor is closed, a mapping of it or an io_uring request in
-    flight, does not keep them here, where Linux's does: each keyring
-    those credentials held shows a usage one lower here until that ends,
-    if the thread changed its credentials since it opened the file.
+    usage in `/proc/keys` drops a little later there.
+    What else keeps credentials in Linux, and with them their keyrings, is
+    in progress: shared anonymous memory (a shared mapping of `/dev/zero`
+    or of anonymous huge pages too), a System V segment and each attachment
+    of one, whose files the kernel makes,
+    a personality registered with io_uring, an io-wq worker
+    (those it was made with), a connected `AF_UNIX` socket (its peer's)
+    and a traced thread (its tracer's) do not keep them here, so a keyring
+    those credentials held shows a usage one lower than in Linux if the
+    thread that had them changed them since, or ended.
   - `ptrace` requests the features do not list give `EIO`. `PTRACE_ARCH_PRCTL` has only the `fs` and `gs` bases,
     as the emulator's `arch_prctl`, and gives `EINVAL` for the rest.
     `NT_X86_XSTATE` gives `ENODEV`, as on a CPU

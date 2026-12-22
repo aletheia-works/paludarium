@@ -416,6 +416,10 @@ pub(crate) struct WriteAccess {
     /// For a running program's denial, exec's open of its file, which
     /// closes with it (`exe_file`'s last `fput`).
     closing: Option<crate::inotify::Closing>,
+    /// For a running program's denial, the keyrings of the credentials
+    /// exec opened it with, those from before the exec (`exe_file`'s
+    /// `f_cred`).
+    opener: Option<crate::keys::Keyrings>,
     /// For write access, the file's write lock.
     lock: Option<Arc<Mutex<()>>>,
 }
@@ -425,6 +429,12 @@ impl WriteAccess {
     /// ends.
     pub(crate) fn closing(mut self, closing: Option<crate::inotify::Closing>) -> Self {
         self.closing = closing;
+        self
+    }
+    /// This denial, keeping the keyrings of the credentials that opened the
+    /// program.
+    pub(crate) fn opened_with(mut self, keyrings: crate::keys::Keyrings) -> Self {
+        self.opener = Some(keyrings);
         self
     }
     /// Exec's open of the program this denial closes, if any.
@@ -1106,6 +1116,7 @@ impl PageCaches {
             key,
             change,
             closing: None,
+            opener: None,
             lock,
         })
     }
@@ -1222,12 +1233,12 @@ impl FileCache {
     /// The pages for a new mapping of `[offset, offset+len)` of `file`, with
     /// the pages of the file's first `size` bytes filled from it where the
     /// cache has none. A mapping that `may_write` keeps `file` to write the
-    /// pages back through, unless the cache has a handle already. `name` is
-    /// what the mapping shows ([`FileName`]).
+    /// pages back through, unless the cache has a handle already. `opened`
+    /// is what the mapping keeps of the file's description ([`VmFile`]).
     pub(crate) fn map(
         self: &Arc<Self>,
         file: &Arc<dyn FileHandle>,
-        name: Option<FileName>,
+        opened: VmFile,
         offset: u64,
         len: u64,
         may_write: bool,
@@ -1261,21 +1272,21 @@ impl FileCache {
         }));
         // Only a `memfd_secret` file's pages charge anything.
         let secret = charge.is_some();
-        Ok(mapped.with_source(FilePages::new(file, name, self, secret, charge)))
+        Ok(mapped.with_source(FilePages::new(file, opened, self, secret, charge)))
     }
-    /// The pages for a new private mapping of `file`, named `name`, which
-    /// reads them from the file on first touch.
+    /// The pages for a new private mapping of `file`, which keeps `opened`
+    /// and reads them from the file on first touch.
     pub(crate) fn map_private(
         self: &Arc<Self>,
         file: &Arc<dyn FileHandle>,
-        name: Option<FileName>,
+        opened: VmFile,
     ) -> SharedPages {
         self.pages
             .with_owner(Arc::new(Mapped {
                 cache: Arc::clone(self),
                 writable: false,
             }))
-            .with_source(FilePages::new(file, name, self, false, None))
+            .with_source(FilePages::new(file, opened, self, false, None))
     }
     /// Whether a mapping that may write shows the cache.
     pub(crate) fn mapped_writable(&self) -> bool {
@@ -1342,10 +1353,22 @@ pub(crate) enum FileName {
     Moving,
 }
 
+/// What a mapping keeps of the open file description it was made of, beside
+/// its file.
+#[derive(Default)]
+pub(crate) struct VmFile {
+    /// The name the mapping shows.
+    pub(crate) name: Option<FileName>,
+    /// The keyrings of the credentials that opened the file
+    /// ([`crate::files::Descriptor::opener`]), which the mapping keeps
+    /// after the last descriptor is closed, as `vm_file` keeps `f_cred`.
+    pub(crate) _keyrings: Option<crate::keys::Keyrings>,
+}
+
 /// A mapped file as the MMU reads it ([`paludarium_mmu::PageSource`]), with
 /// the size its page cache keeps and the name it shows.
 pub(crate) struct FilePages {
-    name: Option<FileName>,
+    opened: VmFile,
     file: Arc<dyn FileHandle>,
     cache: Arc<FileCache>,
     /// The file is a `memfd_secret` file, whose own handle `file` is not.
@@ -1358,13 +1381,13 @@ pub(crate) struct FilePages {
 impl FilePages {
     pub(crate) fn new(
         file: &Arc<dyn FileHandle>,
-        name: Option<FileName>,
+        opened: VmFile,
         cache: &Arc<FileCache>,
         secret: bool,
         charge: Option<Arc<crate::memfd::SecretCharge>>,
     ) -> Arc<Self> {
         Arc::new(FilePages {
-            name,
+            opened,
             file: Arc::clone(file),
             cache: Arc::clone(cache),
             secret,
@@ -1409,7 +1432,7 @@ impl paludarium_mmu::PageSource for FilePages {
     /// removed or nothing links it, as Linux's `d_path` marks an unlinked
     /// dentry.
     fn name(&self) -> Option<Vec<u8>> {
-        let (mut name, unlinked) = match self.name.as_ref()? {
+        let (mut name, unlinked) = match self.opened.name.as_ref()? {
             FileName::Fixed(name) => (name.clone(), false),
             FileName::Moving => self.file.dentry_path()?,
         };
@@ -2683,9 +2706,9 @@ mod tests {
             let file: Arc<dyn FileHandle> = Arc::new(Tmpfs { shmem });
             let cache = caches.cache(key, None, 2 * PAGE_SIZE);
             let pages = cache
-                .map(&file, None, 0, 2 * PAGE_SIZE, false, None)
+                .map(&file, VmFile::default(), 0, 2 * PAGE_SIZE, false, None)
                 .unwrap();
-            let source = FilePages::new(&file, None, &cache, false, None);
+            let source = FilePages::new(&file, VmFile::default(), &cache, false, None);
             // A memfd's hole is not read ahead and is not held; another
             // file on a tmpfs is not shmem, read ahead whole, holding every
             // page.

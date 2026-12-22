@@ -3062,9 +3062,9 @@ fn sys_mmap(c: &mut Context<'_>, a: [u64; 6]) -> Outcome {
     // the mapping is placed, with the address asked for, which Linux rounds
     // down to its page unless it is fixed (`round_hint_to_min`).
     let asked = if fixed { addr } else { addr & !4095 };
-    let region = match file
+    let region = match descriptor
         .as_ref()
-        .and_then(|file| crate::io_uring::region(file.as_ref(), asked, offset))
+        .and_then(|d| crate::io_uring::region(d, asked, offset))
         .transpose()
     {
         Ok(region) => region,
@@ -3210,7 +3210,7 @@ fn sys_mmap(c: &mut Context<'_>, a: [u64; 6]) -> Outcome {
         && event
         && let Some(result) = crate::perf::mmap(
             c,
-            file,
+            (file, descriptor.as_ref().and_then(|d| d.opener.clone())),
             placement,
             len,
             prot,
@@ -3264,9 +3264,9 @@ fn sys_mmap(c: &mut Context<'_>, a: [u64; 6]) -> Outcome {
     // mapping without it, or maps the range in between.
     let result = match (&file, &descriptor) {
         // A BPF map's mapping shows its values (`bpf_map_mmap`).
-        (Some(file), Some(_)) if crate::bpf::is_map(file.as_ref()) => crate::bpf::mmap(
+        (Some(file), Some(d)) if crate::bpf::is_map(file.as_ref()) => crate::bpf::mmap(
             c,
-            file,
+            (file, d.opener.clone()),
             placement,
             len,
             prot,
@@ -3298,7 +3298,7 @@ fn sys_mmap(c: &mut Context<'_>, a: [u64; 6]) -> Outcome {
                 prot,
                 kind,
                 Backing::Cache {
-                    pages: &cache.map_private(file, crate::files::mapped_name(c, d)),
+                    pages: &cache.map_private(file, crate::files::mapped(c, d)),
                     offset,
                 },
                 charge,
@@ -3527,7 +3527,7 @@ fn shared_file(
     let cache = file_cache(c, d, file)?;
     let pages = cache.map(
         &crate::memfd::pages_source(file),
-        crate::files::mapped_name(c, d),
+        crate::files::mapped(c, d),
         offset,
         len,
         may_write,

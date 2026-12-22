@@ -2483,6 +2483,33 @@ fn exec_setup() -> (Kernel, Thread, AddressSpace) {
 }
 mod exec {
     use super::*;
+    /// A running program keeps the credentials from before its exec, which
+    /// opened it, and their keyrings: until the next exec or the process's
+    /// end, and in a `fork`ed child, which shares the program, too.
+    #[test]
+    fn a_program_keeps_the_keyrings_of_the_credentials_that_opened_it() {
+        const CHILD: [u64; 6] = [DATA, 0, 0, 0, 0, 0];
+        let (mut k, mut t, m) = exec_setup();
+        // KEYCTL_JOIN_SESSION_KEYRING of a new one.
+        assert!(syscall(&mut k, &mut t, &m, 250, [1, 0, 0, 0, 0, 0]) as i64 > 0);
+        let before = k.group.keyrings(t.tid);
+        assert_eq!(before.holders(), 2);
+        assert_eq!(syscall(&mut k, &mut t, &m, 59, CHILD), 0);
+        // The thread has new ones; the program holds the old.
+        assert!(!before.same(&k.group.keyrings(t.tid)));
+        assert_eq!(before.holders(), 2);
+        let (c, ct, _) = fork(&mut k, &mut t, &m);
+        let first = k.group.keyrings(t.tid);
+        assert!(!first.same(&c.group.keyrings(ct.tid)));
+        assert_eq!(syscall(&mut k, &mut t, &m, 59, CHILD), 0);
+        assert_eq!(before.holders(), 2, "the child still runs it");
+        // As the exit of its last thread does.
+        c.group.release_program();
+        assert_eq!(before.holders(), 1);
+        assert_eq!(first.holders(), 2);
+        k.group.release_program();
+        assert_eq!(first.holders(), 1);
+    }
     /// The strings an exec copies are bounded by the caller's
     /// `RLIMIT_STACK` as Linux's `bprm_stack_limits` bounds them: a quarter
     /// of it, at most 6 MiB and at least 128 KiB, less a pointer for each

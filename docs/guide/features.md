@@ -2221,7 +2221,10 @@ kernel.
   that changes nothing changes no credentials. An open file keeps the
   credentials that opened it, and with them their keyrings, until its
   last close, as Linux's `f_cred` does; a copy of its descriptor (`dup`,
-  `SCM_RIGHTS`) shares them. A `LANDLOCK_RESTRICT_SELF_TSYNC` gives every thread new credentials before
+  `SCM_RIGHTS`) shares them, and what keeps the file once its descriptors
+  are closed keeps them too: a mapping of it, an io_uring slot or request,
+  an aio poll. So do the file of an aio context's ring and the program a
+  process runs, which the credentials from before its exec opened. A `LANDLOCK_RESTRICT_SELF_TSYNC` gives every thread new credentials before
   it returns, as Linux's task works do: the threads that shared the
   caller's share its new ones. Revoking a key ends its
   life then, as Linux, whose `revoked_at` shares the expiry's storage,

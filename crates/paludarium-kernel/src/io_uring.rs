@@ -6527,12 +6527,14 @@ pub(crate) struct Region {
 /// (`IORING_OFF_PBUF_RING`, the group's ID from bit 16 of the offset)
 /// or the ring's region (`IORING_MAP_OFF_PARAM_REGION`) whose pages the
 /// kernel gave (another gives `EINVAL`, as in Linux master).
+/// The mapping keeps the keyrings of the credentials that opened the ring,
+/// as its `vm_file` keeps `f_cred`.
 pub(crate) fn region(
-    file: &dyn FileHandle,
+    d: &crate::files::Descriptor,
     addr: u64,
     offset: u64,
 ) -> Option<Result<Region, Errno>> {
-    let ring = file.as_any()?.downcast_ref::<Ring>()?;
+    let ring = d.file.as_any()?.downcast_ref::<Ring>()?;
     if addr != 0 {
         return Some(Err(Errno::EINVAL));
     }
@@ -6567,6 +6569,10 @@ pub(crate) fn region(
             }
         }
         _ => return Some(Err(Errno::EINVAL)),
+    };
+    let pages = match &d.opener {
+        Some(keyrings) => pages.with_owner(Arc::new(keyrings.clone())),
+        None => pages,
     };
     Some(Ok(Region { pages, whole }))
 }

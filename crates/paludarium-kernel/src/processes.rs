@@ -7159,7 +7159,8 @@ impl Kernel {
         self.group
             .with_timers(&mut thread.state, |timers| timers.clear());
         // exec keeps the session keyring (`prepare_exec_creds`).
-        let keyrings = self.group.keyrings(thread.tid).after_exec();
+        let before = self.group.keyrings(thread.tid);
+        let keyrings = before.after_exec();
         // The thread's undo list goes with its new number.
         if thread.tid != self.process.pid
             && let Some(list) = self.group.take_sem_undo_list(thread.tid)
@@ -7193,7 +7194,13 @@ impl Kernel {
         // The exec is done: the program and the interpreter close as the
         // process and the mappings end.
         failing.interpreters.clear();
-        self.group.set_exe_file(failing.exe.take().map(Arc::new));
+        // The credentials from before the exec opened the program.
+        self.group.set_exe_file(
+            failing
+                .exe
+                .take()
+                .map(|exe| Arc::new(exe.opened_with(before))),
+        );
         let ignored = signals::flushed(&thread.state.signal_actions);
         // Its io_uring requests are cancelled and its task work runs, on the
         // old image's memory (`io_uring_task_cancel`).

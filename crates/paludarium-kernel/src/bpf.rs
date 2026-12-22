@@ -2805,7 +2805,7 @@ pub(crate) fn is_map(file: &dyn FileHandle) -> bool {
 /// for the map while it lasts ([`Map::writable_mappings`]).
 pub(crate) fn mmap(
     c: &mut Context<'_>,
-    file: &Arc<dyn FileHandle>,
+    (file, opener): (&Arc<dyn FileHandle>, Option<crate::keys::Keyrings>),
     placement: paludarium_mmu::Placement,
     len: u64,
     prot: paludarium_mmu::Prot,
@@ -2840,6 +2840,7 @@ pub(crate) fn mmap(
                 map: Arc::clone(map.map()),
                 size,
                 writes,
+                _opener: opener,
             })),
         _ => return Err(Errno::EINVAL),
     };
@@ -2897,6 +2898,9 @@ struct Mapped {
     /// Whether its VMAs may write, and so count for the map
     /// (`bpf_map_mmap_open` and `bpf_map_mmap_close`).
     writes: bool,
+    /// The keyrings of the credentials that opened the map's descriptor,
+    /// which the VMA's file keeps (`f_cred`).
+    _opener: Option<crate::keys::Keyrings>,
 }
 
 impl paludarium_mmu::PageSource for Mapped {

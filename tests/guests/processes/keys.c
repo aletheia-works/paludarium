@@ -894,6 +894,209 @@ static int case_proc_files(void) {
     return 0;
 }
 
+/* keys-proc-holders: what else keeps the credentials that opened a file
+   once its descriptor is closed: a mapping of it until its last page goes,
+   in a forked child too, a mapping of an io_uring ring, of a BPF map and
+   of a perf event's buffer, an io_uring request that waits, an aio context
+   and its polls, and a running program, which the credentials from before
+   its exec opened. Each row that ends one comes back to what the
+   credentials left hold. */
+static void ph_change(void) {
+    /* setuid commits credentials even when the ID stays. */
+    if (e(syscall(SYS_setuid, getuid()))) printf("setuid failed\n");
+}
+static void *ph_map(int fd, int flags) {
+    void *at = mmap(NULL, 4 * 4096, PROT_READ | PROT_WRITE, flags, fd, 0);
+    if (at == MAP_FAILED) {
+        printf("mmap failed\n");
+        exit(1);
+    }
+    return at;
+}
+static void ph_mapping(const char *label, int flags) {
+    printf("%s\n", label);
+    int fd = (int)syscall(SYS_memfd_create, "m", 1);
+    if (fd < 0 || ftruncate(fd, 4 * 4096)) printf("memfd failed\n");
+    char *at = ph_map(fd, flags);
+    ph_change();
+    close(fd);
+    pt_settled("closed", 2);
+    munmap(at + 4096, 4096);
+    munmap(at, 4096);
+    pt_settled("two pages left", 2);
+    char *to = mremap(at + 2 * 4096, 2 * 4096, 2 * 4096, MREMAP_MAYMOVE | MREMAP_FIXED, at);
+    printf("moved: %s\n", to == at ? "ok" : "failed");
+    pt_settled("after the move", 2);
+    munmap(at, 2 * 4096);
+    pt_settled("unmapped", 1);
+}
+static void ph_fork(void) {
+    printf("a forked child\n");
+    int hold[2];
+    int fd = (int)syscall(SYS_memfd_create, "m", 1);
+    if (fd < 0 || ftruncate(fd, 4 * 4096)) printf("memfd failed\n");
+    void *at = ph_map(fd, MAP_SHARED);
+    ph_change();
+    close(fd);
+    /* The pipe is made with the credentials the caller still has. */
+    if (pipe2(hold, O_CLOEXEC)) return;
+    pid_t child = fork();
+    if (!child) {
+        char c;
+        start_session();
+        close(hold[1]);
+        _exit(read(hold[0], &c, 1) != 0);
+    }
+    close(hold[0]);
+    munmap(at, 4 * 4096);
+    pt_settled("only the child maps it", 2);
+    close(hold[1]);
+    waitpid(child, NULL, 0);
+    pt_settled("the child is gone", 1);
+}
+/* A shared mapping of `size` bytes of `fd`, whose file maps itself. */
+static void ph_special(const char *label, int fd, size_t size) {
+    printf("%s\n", label);
+    int both = PROT_READ | PROT_WRITE;
+    void *at = fd < 0 ? MAP_FAILED : mmap(NULL, size, both, MAP_SHARED, fd, 0);
+    if (at == MAP_FAILED) {
+        printf("%s: errno %d\n", fd < 0 ? "not made" : "not mapped", errno);
+        return;
+    }
+    ph_change();
+    pt_settled("mapped", 2);
+    close(fd);
+    pt_settled("closed", 2);
+    munmap(at, size);
+    pt_settled("unmapped", 1);
+}
+/* An array map of one page with BPF_F_MMAPABLE. */
+static int ph_bpf_map(void) {
+    unsigned attr[32] = {2, 4, 4096, 1, 1U << 10};
+    return (int)syscall(SYS_bpf, 0, attr, sizeof attr);
+}
+/* PERF_COUNT_SW_DUMMY of the caller: type 1, the attribute's first size,
+   configuration 9. */
+static int ph_perf_event(void) {
+    unsigned attr[16] = {1, 64, 9};
+    long caller = 0, any = -1;
+    return (int)syscall(SYS_perf_event_open, attr, caller, any, any, 0);
+}
+struct ph_ring {
+    int fd;
+    char *rings, *sqes;
+    unsigned params[30];
+};
+static int ph_ring_make(struct ph_ring *r) {
+    memset(r, 0, sizeof *r);
+    r->fd = (int)syscall(425, 4, r->params);
+    if (r->fd < 0) {
+        printf("io_uring_setup failed\n");
+        return -1;
+    }
+    r->rings = mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_SHARED, r->fd, 0);
+    r->sqes = mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_SHARED, r->fd, 0x10000000);
+    return r->rings == MAP_FAILED || r->sqes == MAP_FAILED ? -1 : 0;
+}
+/* Submits one entry: its opcode, descriptor, address, length and, for a
+   poll, events. `params` has the offsets of the queue's fields from word
+   10. */
+static void ph_submit(struct ph_ring *r, int op, int fd, void *addr, unsigned len, unsigned events,
+                      unsigned wait) {
+    unsigned *tail = (unsigned *)(r->rings + r->params[11]);
+    unsigned *array = (unsigned *)(r->rings + r->params[16]);
+    unsigned slot = *tail & 3;
+    char *sqe = r->sqes + slot * 64;
+    memset(sqe, 0, 64);
+    sqe[0] = (char)op;
+    memcpy(sqe + 4, &fd, 4);
+    memcpy(sqe + 16, &addr, 8);
+    memcpy(sqe + 24, &len, 4);
+    memcpy(sqe + 28, &events, 4);
+    uint64_t user = op == 14 ? 2 : 1;
+    memcpy(sqe + 32, &user, 8);
+    array[slot] = slot;
+    __atomic_store_n(tail, *tail + 1, __ATOMIC_RELEASE);
+    long r1 = syscall(426, r->fd, 1, wait, wait ? 1 : 0, NULL, 0);
+    if (r1 != 1) printf("enter: %ld\n", e(r1));
+}
+static void ph_request(const char *label, int op) {
+    printf("%s\n", label);
+    struct ph_ring r;
+    char data[8];
+    if (ph_ring_make(&r)) return;
+    ph_change();
+    pt_settled("ring made", 2);
+    /* A datagram socket that receives nothing, or an eventfd of 0. */
+    int fd = op == 27 ? (int)syscall(SYS_socket, 1, 2, 0) : (int)syscall(SYS_eventfd2, 0, 0);
+    ph_submit(&r, op, fd, op == 6 ? NULL : data, op == 6 ? 0 : 8, op == 6 ? 1 : 0, 0);
+    ph_change();
+    close(fd);
+    pt_settled("waits, closed", 3);
+    /* IORING_OP_ASYNC_CANCEL of the request. */
+    ph_submit(&r, 14, -1, (void *)1, 0, 0, 1);
+    pt_settled("cancelled", 2);
+    close(r.fd);
+    pt_settled("ring closed, mapped", 2);
+    munmap(r.rings, 4096);
+    munmap(r.sqes, 4096);
+    pt_settled("ring unmapped", 1);
+}
+static void ph_aio(void) {
+    printf("aio\n");
+    unsigned long context = 0;
+    printf("io_setup: %ld\n", e(syscall(SYS_io_setup, 4, &context)));
+    ph_change();
+    pt_settled("context made", 2);
+    int fd = (int)syscall(SYS_eventfd2, 0, 0);
+    /* IOCB_CMD_POLL of the eventfd for POLLIN. */
+    uint64_t iocb[8] = {0};
+    iocb[2] = 5 | (uint64_t)(unsigned)fd << 32;
+    iocb[3] = 1;
+    void *list = iocb;
+    printf("io_submit: %ld\n", e(syscall(SYS_io_submit, context, 1, &list)));
+    ph_change();
+    close(fd);
+    pt_settled("poll waits, closed", 3);
+    printf("io_destroy: %ld\n", e(syscall(SYS_io_destroy, context)));
+    pt_settled("destroyed", 1);
+}
+static int case_proc_holders(void) {
+    start_session();
+    pt_session = id_of(SESSION, 0);
+    pt_usage("alone");
+    ph_mapping("a shared mapping", MAP_SHARED);
+    ph_mapping("a private mapping", MAP_PRIVATE);
+    ph_fork();
+    ph_special("a BPF map's mapping", ph_bpf_map(), 4096);
+    /* The user page and one page of data. */
+    ph_special("a perf event's buffer", ph_perf_event(), 2 * 4096);
+    ph_request("an io_uring poll", 6);
+    ph_request("an io_uring read", 22);
+    ph_request("an io_uring recv", 27);
+    ph_aio();
+    printf("a program\n");
+    fflush(stdout);
+    pid_t child = fork();
+    if (child == 0) {
+        char serial[16];
+        snprintf(serial, sizeof serial, "%ld", pt_session);
+        execl(self, self, "keys-holders-child", self, serial, NULL);
+        _exit(9);
+    }
+    waitpid(child, NULL, 0);
+    pt_settled("the program ended", 1);
+    return 0;
+}
+/* The caller still holds the session keyring too. */
+static int case_holders_child(const char *serial) {
+    pt_session = strtol(serial, NULL, 10);
+    pt_settled("after exec", 3);
+    ph_change();
+    pt_settled("credentials changed", 3);
+    return 0;
+}
+
 /* keys-proc-landlock: a Landlock domain restricted with
    LANDLOCK_RESTRICT_SELF_TSYNC gives every thread of the process new
    credentials before the call returns: the threads that shared the
@@ -1059,6 +1262,8 @@ int main(int argc, char **argv) {
     if (!strcmp(mode, "keys-sysctl")) return case_sysctl();
     if (!strcmp(mode, "keys-proc")) return case_proc();
     if (!strcmp(mode, "keys-proc-files")) return case_proc_files();
+    if (!strcmp(mode, "keys-proc-holders")) return case_proc_holders();
+    if (!strcmp(mode, "keys-holders-child") && argc > 3) return case_holders_child(argv[3]);
     if (!strcmp(mode, "keys-proc-threads")) return case_proc_threads();
     if (!strcmp(mode, "keys-proc-landlock")) return case_proc_landlock();
     if (!strcmp(mode, "keys-proc-userns")) return case_proc_userns();

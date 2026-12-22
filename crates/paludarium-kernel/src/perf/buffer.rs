@@ -517,7 +517,7 @@ fn limits(c: &Context<'_>, accounts: &Accounts, user_extra: u64) -> Option<(u64,
 /// to a `fork`ed child nor held in a core dump.
 pub(super) fn mmap(
     c: &mut Context<'_>,
-    file: &Arc<dyn FileHandle>,
+    (file, opener): (&Arc<dyn FileHandle>, Option<crate::keys::Keyrings>),
     placement: Placement,
     len: u64,
     prot: Prot,
@@ -590,7 +590,12 @@ pub(super) fn mmap(
             }
         }
     };
-    let pages = mapped.buffer.pages.with_owner(Arc::clone(&mapped) as _);
+    // The mapping keeps the event's file, and with it the keyrings of the
+    // credentials that opened it (`f_cred`).
+    let pages = mapped
+        .buffer
+        .pages
+        .with_owner(Arc::new((Arc::clone(&mapped), opener)));
     drop(mapped);
     let at = c.mem.map_backed(
         placement,

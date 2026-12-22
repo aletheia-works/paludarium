@@ -10547,7 +10547,7 @@ IPv4 address or an IPv6 one (`[::1]`), each with a port or for every port
     keeps it in a byte), each over the socket's own, to a group too; another level's are passed
     over, and a type that Linux knows not of the family's level or of
     `SOL_SOCKET` is `EINVAL`. `SO_SNDBUF` and `SO_RCVBUF` are at most the default
-    `wmem_max` and `rmem_max` (212992), doubled; a new `IP_TOS` sets
+    `wmem_max` and `rmem_max` of Linux master (4194304), doubled; a new `IP_TOS` sets
     `SO_PRIORITY` from its TOS bits too (`rt_tos2priority`), and takes one
     byte for an `int` (`do_ip_setsockopt`); a datagram socket takes its two
     bits of ECN, and TCP keeps its own (`__ip_sock_set_tos`). A negative

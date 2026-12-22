@@ -8796,7 +8796,7 @@ io_uring に登録した personality と、ワーカーに渡した要求も資�
     RFC 2292 のもの、`IPV6_TCLASS`（`int` で -1 から 255。ホップ限度の -1 はソケットのものですが、
     トラフィッククラスの -1 は、Linux 7.0 が 1 バイトに収めるので 0xff になります）を、ソケットの値より
     優先して取ります。グループへのものも同じです。ほかのレベルのものは読み飛ばし、ファミリーの
-    レベルか `SOL_SOCKET` の Linux の知らない種類は `EINVAL` です。`SO_SNDBUF` と `SO_RCVBUF` は既定の `wmem_max` と `rmem_max`（212992）までを
+    レベルか `SOL_SOCKET` の Linux の知らない種類は `EINVAL` です。`SO_SNDBUF` と `SO_RCVBUF` は、Linux master の既定の `wmem_max` と `rmem_max`（4194304）までを
     2 倍にします。新しい `IP_TOS` は、その TOS ビットから `SO_PRIORITY` も決め
     （`rt_tos2priority`）、`int` の代わりに 1 バイトでも設定できます（`do_ip_setsockopt`）。
     ECN の 2 ビットは、データグラムのソケットでは渡された値になり、TCP では自分のものを

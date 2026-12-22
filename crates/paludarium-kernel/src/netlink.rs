@@ -417,12 +417,8 @@ const ENETUNREACH: Errno = Errno(101);
 const ENOBUFS: Errno = Errno(105);
 const ECONNREFUSED: Errno = Errno(111);
 const EHOSTUNREACH: Errno = Errno(113);
-/// `net.core.rmem_default` and `wmem_default`, and their `_max`.
+/// `net.core.rmem_default` and `wmem_default`.
 const BUFFER_DEFAULT: i32 = 212_992;
-const BUFFER_MAX: i32 = 212_992;
-/// What `sock_setsockopt` keeps at least (`SOCK_MIN_RCVBUF`, `_SNDBUF`).
-const MIN_RECEIVE_BUFFER: i32 = 2304;
-const MIN_SEND_BUFFER: i32 = 4608;
 /// The loopback's MTU, queue length and GSO limits.
 const LO_MTU: u32 = 65536;
 const LO_TXQLEN: u32 = 1000;
@@ -7821,12 +7817,13 @@ fn set_option(c: &mut Context<'_>, socket: &NetlinkSocket, a: [u64; 6]) -> Resul
             socket.lock().receive_timeout = Timeout::from_timeval(word(0), word(8))?;
         }
         (SOL_SOCKET, 7 | 8) => {
-            let value = option_int(c, at, len)?.clamp(0, BUFFER_MAX);
+            let value = option_int(c, at, len)?;
+            let limits = &c.files.readiness.buffers;
             let mut s = socket.lock();
             if name == 7 {
-                s.send_buffer = (value * 2).max(MIN_SEND_BUFFER);
+                s.send_buffer = limits.send(value, false);
             } else {
-                s.receive_buffer = (value * 2).max(MIN_RECEIVE_BUFFER);
+                s.receive_buffer = limits.receive(value, false);
             }
         }
         // `sk_may_scm_recv` lets netlink have these two.

@@ -3403,11 +3403,6 @@ const SO_BPF_EXTENSIONS: u32 = 48;
 const SO_ATTACH_BPF: u32 = 50;
 /// `net.core.wmem_default` and `rmem_default`, a socket's buffers at first.
 const DEFAULT_BUFFER: i32 = 212_992;
-/// `net.core.wmem_max` and `rmem_max`, the most `SO_SNDBUF` takes.
-const MAX_BUFFER: u32 = 212_992;
-/// `SOCK_MIN_SNDBUF` and `SOCK_MIN_RCVBUF`.
-const MIN_SEND_BUFFER: i32 = 4608;
-const MIN_RECEIVE_BUFFER: i32 = 2304;
 
 /// The `SOL_SOCKET` options of one end that its `setsockopt` keeps, as
 /// Linux's `sk_setsockopt` stores them. `SO_OOBINLINE` acts here, and
@@ -3564,16 +3559,6 @@ impl Default for Options {
         }
     }
 }
-/// A socket buffer size as `SO_SNDBUF` or `SO_RCVBUF` sets it: capped at
-/// `MAX_BUFFER` unless forced, doubled for Linux's bookkeeping, and at least
-/// `least`.
-pub(crate) fn buffer_size(value: i32, forced: bool, least: i32) -> i32 {
-    let value = value.cast_unsigned();
-    let value = if forced { value } else { value.min(MAX_BUFFER) };
-    i32::try_from(value.saturating_mul(2))
-        .unwrap_or(i32::MAX)
-        .max(least)
-}
 /// `setsockopt(fd, level, name, value, len)` on a socket pair, as Linux's
 /// `sk_setsockopt`: a socket pair has only `SOL_SOCKET` options
 /// (EOPNOTSUPP for another level), an `int` value of fewer than 4 bytes is
@@ -3687,6 +3672,7 @@ fn set_option_on(
         SO_RCVTIMEO | SO_SNDTIMEO | SO_RCVTIMEO_NEW | SO_SNDTIMEO_NEW => read_words(c, a[3], 16)?,
         _ => Vec::new(),
     };
+    let limits = &c.files.readiness.buffers;
     let mut options = socket
         .options
         .lock()
@@ -3706,7 +3692,7 @@ fn set_option_on(
         SO_RCVLOWAT => options.receive_low_water = if value < 0 { i32::MAX } else { value.max(1) },
         SO_BSDCOMPAT => {}
         SO_SNDBUF | SO_SNDBUFFORCE => {
-            options.send_buffer = buffer_size(value, name == SO_SNDBUFFORCE, MIN_SEND_BUFFER);
+            options.send_buffer = limits.send(value, name == SO_SNDBUFFORCE);
             socket.pair.send_buffers[socket.side].store(
                 usize::try_from(options.send_buffer).unwrap_or(0),
                 Ordering::SeqCst,
@@ -3716,7 +3702,7 @@ fn set_option_on(
             socket.pair.hub.changed();
         }
         SO_RCVBUF | SO_RCVBUFFORCE => {
-            options.receive_buffer = buffer_size(value, name == SO_RCVBUFFORCE, MIN_RECEIVE_BUFFER);
+            options.receive_buffer = limits.receive(value, name == SO_RCVBUFFORCE);
         }
         SO_LINGER => {
             let seconds = i32::from_le_bytes(raw[4..8].try_into().map_err(|_| Errno::EFAULT)?);
@@ -4183,10 +4169,13 @@ impl Drop for Charge {
 /// and the rest, in whole pages and at most `MAX_SKB_FRAGS` (17) of them,
 /// goes in page fragments.
 fn truesize(len: usize) -> usize {
-    use crate::skb::{SHARED_INFO, SKB};
     let pages = crate::bpf_prog::unix_paged(len);
-    let head = (len - pages).next_multiple_of(64) + SHARED_INFO;
-    SKB + pages + head.next_power_of_two()
+    crate::skb::SKB + pages + datagram_head(len).next_power_of_two()
+}
+/// What the head of a datagram of `len` bytes has to hold ([`truesize`]).
+fn datagram_head(len: usize) -> usize {
+    let pages = crate::bpf_prog::unix_paged(len);
+    (len - pages).next_multiple_of(64) + crate::skb::SHARED_INFO
 }
 /// What a stream part of `len` bytes takes of its sender's send buffer, as
 /// x86-64 Linux 7.0 counts the `skb->truesize` `unix_stream_sendmsg`
@@ -6664,7 +6653,8 @@ impl SocketPairEnd {
     /// What a datagram of `len` bytes checks before its data is copied and
     /// where it goes is looked up, as Linux's `unix_dgram_sendmsg`: a socket
     /// that passes credentials is autobound, then the size (`EMSGSIZE`) and
-    /// this end's shutdown (`EPIPE`, as `sock_alloc_send_pskb` finds it).
+    /// this end's shutdown (`EPIPE`, as `sock_alloc_send_pskb` finds it),
+    /// and that its head is not larger than any (`ENOBUFS`).
     /// A packet socket's send, which `unix_seqpacket_sendmsg` hands to it
     /// once the socket is connected ([`Self::check_packet_send`]), finds the
     /// shutdown in its peer's too ([`Self::ended`]).
@@ -6688,6 +6678,10 @@ impl SocketPairEnd {
         let sides = self.lock_sides();
         if sides[self.side].write_shutdown || packet && self.ended(&sides) {
             return Err(Errno(32));
+        }
+        // Once there is room for it, before its memory and where it goes.
+        if datagram_head(len) > crate::skb::MOST_HEAD && self.sent.now() < self.send_buffer() {
+            return Err(Errno(105)); // ENOBUFS
         }
         Ok(())
     }

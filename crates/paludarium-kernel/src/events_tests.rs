@@ -11344,6 +11344,81 @@ fn late_bytes_from_the_host_leave_the_place_a_shutdown_gave() {
     assert_eq!((f.data(), second), (2, 1));
 }
 
+/// `SO_SNDBUF` and `SO_RCVBUF` of every kind of socket take at most
+/// `wmem_max` and `rmem_max`, a negative value being past them. The values
+/// are what Linux 7.4 gave.
+#[test]
+fn buffers_are_at_most_the_limits_of_linux_master() {
+    let mut f = network_fixture(&[]);
+    // TCP, UDP over IPv4 and IPv6, AF_UNIX, AF_NETLINK and AF_MCTP.
+    let kinds = [
+        [2, 1, 0],
+        [2, 2, 0],
+        [10, 2, 0],
+        [1, 1, 0],
+        [1, 2, 0],
+        [16, 3, 0],
+        [45, 2, 0],
+    ];
+    for [family, kind, protocol] in kinds {
+        let fd = f.ret(41, [family, kind, protocol, 0, 0, 0]);
+        assert!((fd as i64) >= 0, "family {family}: {fd:#x}");
+        for (option, least) in [(7, 4608), (8, 2304)] {
+            for (value, kept) in [
+                (0, least),
+                (2304, 4608),
+                (212_992, 425_984),
+                (212_993, 425_986),
+                (4_194_303, 8_388_606),
+                (4_194_304, 8_388_608),
+                (4_194_305, 8_388_608),
+                (-1, 8_388_608),
+            ] {
+                f.mem
+                    .write(GuestAddr(DATA + 0x300), &i32::to_le_bytes(value))
+                    .unwrap();
+                assert_eq!(f.ret(54, [fd, 1, option, DATA + 0x300, 4, 0]), 0);
+                assert_eq!(
+                    int_option(&mut f, fd, 1, option),
+                    (0, kept),
+                    "family {family}, type {kind}, option {option}, {value}"
+                );
+            }
+        }
+    }
+}
+
+/// An AF_UNIX datagram or packet whose head is larger than 4 MiB is
+/// `ENOBUFS`, before its memory and its peer are looked at, however large the
+/// send buffer; one past the buffer is `EMSGSIZE`. The values are Linux's.
+#[test]
+fn a_datagram_has_a_head_of_at_most_4_mib() {
+    const WRITEV: u64 = 20;
+    for kind in [2, 5] {
+        let mut f = network_fixture(&[]);
+        let (from, _to) = pair(&mut f, 53, [1, kind | 0x800, 0, DATA, 0, 0]);
+        let lone = f.ret(41, [1, 2 | 0x800, 0, 0, 0, 0]);
+        f.mem
+            .write(GuestAddr(DATA + 0x300), &i32::to_le_bytes(4 << 20))
+            .unwrap();
+        for fd in [from, lone] {
+            assert_eq!(f.ret(54, [fd, 1, 7, DATA + 0x300, 4, 0]), 0);
+        }
+        let mut send = |fd, len: u64, at: u64| {
+            f.mem.write_u64(GuestAddr(DATA + 0x2000), at).unwrap();
+            f.mem.write_u64(GuestAddr(DATA + 0x2008), len).unwrap();
+            f.ret(WRITEV, [fd, DATA + 0x2000, 1, 0, 0, 0]) as i64
+        };
+        const NOWHERE: u64 = 8;
+        // Up to the largest head it is the memory that is not there.
+        assert_eq!(send(from, 4_263_616, NOWHERE), -14);
+        assert_eq!(send(from, 4_263_617, NOWHERE), -105);
+        assert_eq!(send(from, 8_388_576, NOWHERE), -105);
+        assert_eq!(send(from, 8_388_577, NOWHERE), -90);
+        assert_eq!(send(lone, 4_263_617, NOWHERE), -105);
+    }
+}
+
 #[path = "socket_memory_tests.rs"]
 mod socket_memory_tests;
 /// `EPOLLEXCLUSIVE` is taken and ignored: each epoll that watches the file

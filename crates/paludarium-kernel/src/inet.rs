@@ -13081,11 +13081,11 @@ fn set_option(c: &mut Context<'_>, socket: &InetSocket, a: [u64; 6]) -> Result<u
                 // At most `wmem_max` and `rmem_max`, doubled for Linux's
                 // bookkeeping (`sk_setsockopt`).
                 (1, 7) => {
-                    options.send_buffer = crate::sockets::buffer_size(value, false, 4608);
+                    options.send_buffer = c.files.readiness.buffers.send(value, false);
                     options.send_buffer_set = true;
                 }
                 (1, 8) => {
-                    options.receive_buffer = crate::sockets::buffer_size(value, false, 2304);
+                    options.receive_buffer = c.files.readiness.buffers.receive(value, false);
                     options.receive_buffer_set = true;
                     socket.lock().stamps_follow(&options);
                 }

@@ -103,6 +103,7 @@ mod mctp;
 #[cfg(test)]
 mod mctp_tests;
 mod neigh_parms;
+mod net_core;
 mod netconf;
 mod netdev;
 mod netlink;

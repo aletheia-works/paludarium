@@ -102,6 +102,59 @@ fn a_send_that_does_not_fit_the_memory_limit_ends_its_process() {
     }
 }
 
+/// What a buffer of the most `SO_SNDBUF` and `SO_RCVBUF` take holds past the
+/// default one counts, until the sockets close; and with less memory than it
+/// takes, the send that does not fit ends its process.
+#[test]
+fn the_largest_buffers_count_whole() {
+    const WRITEV: u64 = 20;
+    const MIB: u64 = 1 << 20;
+    for kind in KINDS {
+        for max in [PLENTY, MIB] {
+            let (mut f, meter) = limited(&[], max);
+            let (from, to) = connected(&mut f, kind);
+            set(&mut f, from, (1, 7), 4 << 20);
+            set(&mut f, to, (1, 8), 4 << 20);
+            // The same page many times over: as a queue of AF_UNIX takes few
+            // datagrams, each of them is long.
+            let pages = if matches!(kind, Kind::Unix(2 | 5)) {
+                200
+            } else {
+                15
+            };
+            for page in 0..pages {
+                for (word, value) in [DATA + 0x1000, 0x1000].into_iter().enumerate() {
+                    let at = DATA + 0x2000 + 16 * page + 8 * word as u64;
+                    f.mem.write_u64(GuestAddr(at), value).unwrap();
+                }
+            }
+            let mut ended = false;
+            // More than fits, as UDP tells of no loss.
+            for _ in 0..300 {
+                match f.next(WRITEV, [from, DATA + 0x2000, pages, 0, 0, 0]) {
+                    Next::Resume => {}
+                    next => {
+                        assert_eq!(next, Next::Exit(ExitStatus::Signaled(9)));
+                        ended = true;
+                        break;
+                    }
+                }
+            }
+            let used = meter.used();
+            assert_eq!(ended, max == MIB, "{kind:?}: {used}");
+            if ended {
+                assert!(used <= MIB, "{kind:?}: {used}");
+                continue;
+            }
+            assert!(used > 2 * MIB, "{kind:?}: {used}");
+            for fd in [from, to] {
+                assert_eq!(f.ret(CLOSE, [fd, 0, 0, 0, 0, 0]), 0);
+            }
+            assert_eq!(meter.used(), 0, "{kind:?}");
+        }
+    }
+}
+
 #[test]
 fn what_leaves_a_socket_counts_no_more() {
     for kind in KINDS {

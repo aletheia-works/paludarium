@@ -223,6 +223,8 @@ pub(crate) struct ReadinessHub {
     /// How often something changed that any file may depend on, such as a
     /// setting of `/proc/sys`: each epoll then looks at all its files once.
     pub shared: AtomicU64,
+    /// What a socket's buffers may be (`/proc/sys/net/core`).
+    pub buffers: crate::net_core::BufferLimits,
 }
 impl ReadinessHub {
     /// Something that any file may depend on changed, which wakes nobody:

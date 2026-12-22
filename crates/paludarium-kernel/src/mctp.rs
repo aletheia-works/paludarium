@@ -111,12 +111,8 @@ const EAFNOSUPPORT: Errno = Errno(97);
 const EADDRINUSE: Errno = Errno(98);
 const ENOBUFS: Errno = Errno(105);
 const EHOSTUNREACH: Errno = Errno(113);
-/// `net.core.rmem_default` and `wmem_default`, and their `_max`.
+/// `net.core.rmem_default` and `wmem_default`.
 const BUFFER_DEFAULT: i32 = 212_992;
-const BUFFER_MAX: i32 = 212_992;
-/// What `sock_setsockopt` keeps at least (`SOCK_MIN_RCVBUF`, `_SNDBUF`).
-const MIN_RECEIVE_BUFFER: i32 = 2304;
-const MIN_SEND_BUFFER: i32 = 4608;
 
 /// The MCTP sockets of a network namespace: the binds, in the buckets of
 /// Linux's `binds` hash table, the newest of each first, and the keys of
@@ -1043,12 +1039,13 @@ fn set_option(c: &mut Context<'_>, socket: &MctpSocket, a: [u64; 6]) -> Result<u
             socket.lock().receive_timeout = Timeout::from_timeval(word(0), word(8))?;
         }
         (SOL_SOCKET, 7 | 8) => {
-            let value = option_int(c, at, len)?.clamp(0, BUFFER_MAX);
+            let value = option_int(c, at, len)?;
+            let limits = &c.files.readiness.buffers;
             let mut s = socket.lock();
             if name == 7 {
-                s.send_buffer = (value * 2).max(MIN_SEND_BUFFER);
+                s.send_buffer = limits.send(value, false);
             } else {
-                s.receive_buffer = (value * 2).max(MIN_RECEIVE_BUFFER);
+                s.receive_buffer = limits.receive(value, false);
             }
         }
         (SOL_SOCKET, 16 | 34 | 76 | 83 | 86) => {
@@ -1391,7 +1388,7 @@ mod tests {
     fn a_full_receive_buffer_refuses() {
         let network = Arc::new(Network::isolated(crate::users::first()));
         let socket = socket(&network);
-        socket.lock().receive_buffer = MIN_RECEIVE_BUFFER;
+        socket.lock().receive_buffer = 2304;
         let message = || Message {
             bytes: vec![1],
             net: 1,

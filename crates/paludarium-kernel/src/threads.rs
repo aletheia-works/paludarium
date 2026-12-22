@@ -1664,7 +1664,9 @@ impl ThreadGroup {
                 let Some(group) = group.upgrade() else {
                     return false;
                 };
-                group.note_offset(set.offset);
+                if let Some(set) = set {
+                    group.note_offset(set.offset);
+                }
                 true
             });
         }

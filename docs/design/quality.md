@@ -281,8 +281,10 @@ what only Linux master has:
   `differential` job names every such case.
 
 `ci-ok` does not need this job. A failure is reported as the other nightly checks'
-are, in the Issue that `nightly.yml` opens, which names the job. The job's summary
-names the cases, and its artifact holds what each suite printed. A pull request
+are, in the Issue that `nightly.yml` opens, which names the job. The job's log and
+summary name the cases and show, for the first 30 new differences, up to 20 lines
+of what the harness said of each, with control characters escaped. Its artifact
+holds all that each suite printed. A pull request
 that changes `ci/latest-kernel/` runs the job too, as does the weekly one that
 moves the kernel to the newest tag (`scripts/bump-pins.py kernel`). That one does
 not merge itself, so that the new differences are added to the list first.

@@ -23420,6 +23420,65 @@ static void ml_shorten_used(unsigned char *mapped, size_t length) {
     sigaction(SIGBUS, &old, NULL);
     close(fd);
 }
+/* The file of a mapping of huge pages, of which the pool has none: read as a
+   hole, never written, and of whole huge pages. A mapping of it reserves
+   its pages (ENOMEM), but a segment's, for which shmget did. */
+static void ml_huge(const char *label, unsigned char *mapped) {
+    char link[96];
+    unsigned char bytes[16] = {1};
+    size_t length = 2ul << 20;
+    ml_follow(label, mapped, length, 0);
+    mf_name(link, sizeof link, mapped, length);
+    int fd = open(link, O_RDWR | O_CLOEXEC);
+    if (fd < 0) return;
+    struct statfs fs = {0};
+    struct stat st = {0};
+    long n = pread(fd, bytes, sizeof bytes, 0);
+    printf("%s: read=%ld byte=%d", label, n < 0 ? -errno : n, bytes[0]);
+    n = pread(fd, bytes, sizeof bytes, 2l << 20);
+    printf(" past=%ld", n < 0 ? -errno : n);
+    n = pwrite(fd, bytes, 1, 0);
+    printf(" write=%ld", n < 0 ? -errno : n);
+    n = fcntl(fd, F_GET_SEALS);
+    printf(" seals=%ld", n < 0 ? -errno : n);
+    printf(" flags=%o", fcntl(fd, F_GETFL));
+    printf(" statfs=%d", fstatfs(fd, &fs));
+    printf(" type=%lx block=%ld", (long)fs.f_type, (long)fs.f_bsize);
+    printf(" fstat=%d", fstat(fd, &st));
+    printf(" blksize=%ld blocks=%ld", (long)st.st_blksize, (long)st.st_blocks);
+    int rw = PROT_READ | PROT_WRITE;
+    void *again = mmap(NULL, length, rw, MAP_SHARED, fd, 0);
+    printf(" mmap=%d", again == MAP_FAILED ? -errno : 0);
+    again = mmap(NULL, length, rw, MAP_SHARED | MAP_NORESERVE, fd, 0);
+    printf(" noreserve=%d", again == MAP_FAILED ? -errno : 0);
+    static const long sizes[] = {4096, 0, 4l << 20};
+    for (size_t i = 0; i < 3; i++) {
+        n = ftruncate(fd, sizes[i]);
+        printf(" ftruncate=%ld", n < 0 ? -errno : n);
+        printf(" fstat=%d", fstat(fd, &st));
+        printf(" size=%lld", (long long)st.st_size);
+    }
+    printf("\n");
+    close(fd);
+}
+static void ml_huge_pages(void) {
+    int rw = PROT_READ | PROT_WRITE, none = MAP_HUGETLB | MAP_NORESERVE;
+    unsigned char *at = mmap(NULL, 2ul << 20, rw, MAP_PRIVATE | MAP_ANONYMOUS | none, -1, 0);
+    if (at == MAP_FAILED) printf("huge-private: errno=%d\n", errno);
+    else ml_huge("huge-private", at);
+    at = mmap(NULL, 2ul << 20, rw, MAP_SHARED | MAP_ANONYMOUS | none, -1, 0);
+    if (at == MAP_FAILED) printf("huge-shared: errno=%d\n", errno);
+    else ml_huge("huge-shared", at);
+    int fd = memfd_create("huge", MFD_HUGETLB);
+    at = fd < 0 || ftruncate(fd, 2l << 20) ? MAP_FAILED : mmap(NULL, 2ul << 20, rw, MAP_SHARED | MAP_NORESERVE, fd, 0);
+    if (at == MAP_FAILED) printf("huge-memfd: errno=%d\n", errno);
+    else ml_huge("huge-memfd", at);
+    int id = shmget(IPC_PRIVATE, 2ul << 20, IPC_CREAT | SHM_HUGETLB | SHM_NORESERVE | 0600);
+    at = id < 0 ? MAP_FAILED : shmat(id, NULL, 0);
+    if (id >= 0) shmctl(id, IPC_RMID, NULL);
+    if (at == MAP_FAILED) printf("huge-sysv: errno=%d\n", errno);
+    else ml_huge("huge-sysv", at);
+}
 static int proc_map_files_links_case(void) {
     size_t page = 4096;
     unsigned char *anon = mmap(NULL, 2 * page, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
@@ -23434,6 +23493,7 @@ static int proc_map_files_links_case(void) {
     ml_shorten("anonymous", anon, 2 * page);
     ml_shorten_used(anon, 2 * page);
     ml_shorten_used(segment, 2 * page);
+    ml_huge_pages();
     /* struct io_uring_params: 120 bytes, flags at 8. */
     unsigned char params[120] = {0};
     int ring = (int)syscall(SYS_io_uring_setup, 4u, params);

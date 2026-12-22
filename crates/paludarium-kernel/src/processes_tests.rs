@@ -11835,6 +11835,67 @@ mod proc_other {
             assert_eq!(call(3, [fd, 0, 0, 0]), 0);
         }
     }
+    /// The links of huge page mappings lead to files of hugetlbfs, private,
+    /// shared or a System V segment's, that read as holes.
+    #[test]
+    fn map_files_links_of_huge_pages_open_their_files() {
+        const HUGE: u64 = 2 << 20;
+        let (mut k, mut t, m) = setup();
+        // MAP_NORESERVE | MAP_HUGETLB; IPC_CREAT | SHM_HUGETLB | SHM_NORESERVE.
+        let map = |flags: u64| [0, HUGE, 3, 0x44000 | flags, u64::MAX, 0];
+        let private = syscall(&mut k, &mut t, &m, 9, map(0x22));
+        let shared = syscall(&mut k, &mut t, &m, 9, map(0x21));
+        let id = syscall(&mut k, &mut t, &m, 29, [0, HUGE, 0o15600, 0, 0, 0]);
+        let segment = syscall(&mut k, &mut t, &m, 30, [id, 0, 0, 0, 0, 0]);
+        for (at, name, reserve) in [
+            (
+                private,
+                "/anon_hugepage (deleted)",
+                Errno::ENOMEM.to_syscall_return(),
+            ),
+            (
+                shared,
+                "/anon_hugepage (deleted)",
+                Errno::ENOMEM.to_syscall_return(),
+            ),
+            (segment, "/SYSV00000000 (deleted)", 0),
+        ] {
+            let link = format!("/proc/self/map_files/{at:x}-{:x}\0", at + HUGE);
+            m.write(GuestAddr(DATA), link.as_bytes()).unwrap();
+            let fd = syscall(&mut k, &mut t, &m, 2, [DATA, 2, 0, 0, 0, 0]);
+            assert!(fd < 1024, "{name}: {fd:#x}");
+            assert_eq!(
+                syscall(&mut k, &mut t, &m, 8, [fd, 0, 2, 0, 0, 0]),
+                HUGE,
+                "{name}"
+            );
+            let own = format!("/proc/self/fd/{fd}\0");
+            m.write(GuestAddr(DATA), own.as_bytes()).unwrap();
+            let n = syscall(&mut k, &mut t, &m, 89, [DATA, DATA + 256, 256, 0, 0, 0]);
+            let mut target = vec![0; n as usize];
+            m.read(GuestAddr(DATA + 256), &mut target).unwrap();
+            assert_eq!(target, name.as_bytes());
+            m.write_u64(GuestAddr(DATA), 7).unwrap();
+            let read = syscall(&mut k, &mut t, &m, 17, [fd, DATA, 8, 0, 0, 0]);
+            assert_eq!((read, m.read_u64(GuestAddr(DATA)).unwrap()), (8, 0));
+            let wrote = syscall(&mut k, &mut t, &m, 18, [fd, DATA, 8, 0, 0, 0]);
+            assert_eq!(wrote, Errno::EINVAL.to_syscall_return(), "{name}");
+            let again = syscall(&mut k, &mut t, &m, 9, [0, HUGE, 3, 1, fd, 0]);
+            if reserve == 0 {
+                assert_eq!(again % HUGE, 0, "{name}: {again:#x}");
+            } else {
+                assert_eq!(again, reserve, "{name}");
+            }
+            for size in [0, 2 * HUGE] {
+                let set = syscall(&mut k, &mut t, &m, 77, [fd, size, 0, 0, 0, 0]);
+                assert_eq!(
+                    (set, syscall(&mut k, &mut t, &m, 8, [fd, 0, 2, 0, 0, 0])),
+                    (0, size),
+                    "{name}"
+                );
+            }
+        }
+    }
     /// Shared anonymous memory made shorter through its link has no page past
     /// the end in the mappings made before that, and zeros there once it
     /// grows again.

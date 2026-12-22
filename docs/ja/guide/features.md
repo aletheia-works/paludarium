@@ -5399,7 +5399,8 @@ master の動作を確かめており、本物のカーネルとは比べてい�
   名前空間で `CAP_SYS_ADMIN` か `CAP_CHECKPOINT_RESTORE` を持つものだけで（`EPERM`）、
   たどった先のファイルを `open` は `fd` のリンクと同じく開き直します。
   共有の無名メモリと System V のセグメントもファイルで、読み書きやマッピングはそのメモリの
-  バイトそのものを扱います。`io_uring` や AIO のリング、BPF マップ、perf のバッファは
+  バイトそのものを扱います。ヒュージページのマッピングは hugetlbfs のファイルにつながり、
+  穴として 0 を読みます。`io_uring` や AIO のリング、BPF マップ、perf のバッファは
   種類のない inode で、`stat` で見え、`O_PATH` でだけ開けます（ほかは `ENXIO`）。
 
 - `timers` は、プロセスの POSIX タイマーを新しいものから順に、Linux の `show_timer`

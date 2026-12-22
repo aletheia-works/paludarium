@@ -90,6 +90,18 @@ pub(crate) struct Memfd {
     /// For the file of shared memory that no `memfd_create` made
     /// ([`crate::shared_memory`]), the memory, which its bytes are.
     memory: Option<SharedPages>,
+    /// For the file of huge pages that no `memfd_create` made
+    /// ([`MemoryFile::open_huge`]), what it has of its own.
+    huge_made: Option<HugeMade>,
+}
+/// The file of huge pages that `mmap` or `shmget` made.
+#[derive(Clone)]
+pub(crate) enum HugeMade {
+    Anonymous,
+    /// A System V segment's, whose mappings reserve no page, as `shmget` did
+    /// for them (`S_PRIVATE`): where the segment keeps its size, and the
+    /// memory's own number, as its inode's may be another segment's too.
+    Segment(Arc<paludarium_mmu::FileSize>, u64),
 }
 /// The file of shared memory, which its mappings' links in `map_files` open:
 /// a file of the kernel's own tmpfs as a memfd is, and sealed against seals
@@ -141,6 +153,25 @@ impl MemoryFile {
             charge: None,
             huge: None,
             memory: Some(memory),
+            huge_made: None,
+        })
+    }
+    /// An open of it, on hugetlbfs, for reading and writing.
+    pub(crate) fn open_huge(&self, made: HugeMade) -> Result<Memfd, Errno> {
+        Ok(Memfd {
+            file: opened(&self.fs, None, 2)?,
+            fs: Arc::clone(&self.fs),
+            inode: self.inode,
+            seals: Arc::new(AtomicU32::new(F_SEAL_SEAL)),
+            sealing: Arc::default(),
+            writing: Arc::clone(&self.writing),
+            position: Mutex::default(),
+            name: Arc::clone(&self.name),
+            secret: false,
+            charge: None,
+            huge: Some(Arc::default()),
+            memory: None,
+            huge_made: Some(made),
         })
     }
 }
@@ -186,7 +217,16 @@ impl Memfd {
     /// `end` (`hugetlbfs_file_mmap_prepare`), whatever its seals.
     pub(crate) fn extend_to(&self, end: u64) -> Result<(), Errno> {
         if self.file.stat()?.size < end {
-            self.file.truncate(end)?;
+            self.resize(end)?;
+        }
+        Ok(())
+    }
+    /// Its file has `size` bytes now, and so does the segment of huge pages
+    /// it is.
+    fn resize(&self, size: u64) -> Result<(), Errno> {
+        self.file.truncate(size)?;
+        if let Some(HugeMade::Segment(end, _)) = &self.huge_made {
+            end.set(size);
         }
         Ok(())
     }
@@ -209,9 +249,10 @@ impl Memfd {
     /// file's too (a System V segment's is its ID, in each IPC namespace),
     /// the memory.
     pub(crate) fn key(&self) -> (u64, u64) {
-        match &self.memory {
-            Some(memory) => (u64::MAX, memory.id()),
-            None => (device(self), self.inode),
+        match (&self.memory, &self.huge_made) {
+            (Some(memory), _) => (u64::MAX, memory.id()),
+            (_, Some(HugeMade::Segment(_, id))) => (u64::MAX, *id),
+            _ => (device(self), self.inode),
         }
     }
     /// For shared memory's file, the memory, with the device and inode its
@@ -220,10 +261,19 @@ impl Memfd {
         let memory = self.memory.clone()?;
         Some((memory, (crate::shared_memory::MAPS_DEVICE, self.inode)))
     }
-    /// Its path, `/memfd:<name>`, which no name links, or shared memory's
-    /// (`/dev/zero`, `/SYSV<key>`).
+    /// Whether it is the file of a System V segment or of shared anonymous
+    /// memory, whose mappings may have been made by an open of their own.
+    pub(crate) fn is_shared_memory(&self) -> bool {
+        self.memory.is_some() || self.is_huge_segment()
+    }
+    /// Whether it is the file of a System V segment of huge pages.
+    pub(crate) fn is_huge_segment(&self) -> bool {
+        matches!(self.huge_made, Some(HugeMade::Segment(..)))
+    }
+    /// Its path, `/memfd:<name>`, which no name links, or that of memory no
+    /// `memfd_create` made (`/dev/zero`, `/SYSV<key>`, `/anon_hugepage`).
     pub(crate) fn path(&self) -> Vec<u8> {
-        if self.memory.is_some() {
+        if self.memory.is_some() || self.huge_made.is_some() {
             return self.name.to_vec();
         }
         if self.secret {
@@ -244,6 +294,11 @@ impl Memfd {
             return Err(Errno::EPERM);
         }
         let file = opened(&self.fs, self.memory.as_ref(), flags)?;
+        if flags & 0o1000 != 0
+            && let Some(HugeMade::Segment(end, _)) = &self.huge_made
+        {
+            end.set(0);
+        }
         Ok(Arc::new(Self {
             file,
             fs: Arc::clone(&self.fs),
@@ -257,6 +312,7 @@ impl Memfd {
             charge: None,
             huge: self.huge.clone(),
             memory: self.memory.clone(),
+            huge_made: self.huge_made.clone(),
         }))
     }
     pub(crate) fn seals(&self) -> u32 {
@@ -405,7 +461,7 @@ impl FileHandle for Memfd {
         if (size < old && seals & F_SEAL_SHRINK != 0) || (size > old && seals & F_SEAL_GROW != 0) {
             return Err(Errno::EPERM);
         }
-        self.file.truncate(size)
+        self.resize(size)
     }
     fn flock(&self, op: u32) -> Result<(), Errno> {
         self.file.flock(op)
@@ -625,6 +681,7 @@ pub(crate) fn memfd_create(c: &mut Context<'_>, a: [u64; 6]) -> Result<u64, Errn
         charge: None,
         huge: huge.then(Arc::default),
         memory: None,
+        huge_made: None,
     });
     let device = device(&memfd);
     let file =
@@ -834,6 +891,7 @@ pub(crate) fn memfd_secret(c: &mut Context<'_>, a: [u64; 6]) -> Result<u64, Errn
         charge: Some(charge),
         huge: None,
         memory: None,
+        huge_made: None,
     });
     let file = crate::page_cache::CoherentFile::with_device(
         secret,

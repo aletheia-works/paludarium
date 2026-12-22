@@ -3,7 +3,7 @@
 //! V segment's, `/SYSV<key>`. No name leads to either but the link of a
 //! mapping in `/proc/<pid>/map_files`, which opens it as any other file: its
 //! bytes are the memory's own, which every mapping shows.
-use crate::memfd::{Memfd, MemoryFile};
+use crate::memfd::{HugeMade, Memfd, MemoryFile};
 use crate::syscalls::Context;
 use paludarium_host::{ClockId, FileHandle, FileStat, Host};
 use paludarium_mmu::{FileSize, MemoryMeter, SharedPages};
@@ -32,6 +32,8 @@ struct Made {
     at: i128,
     host: Arc<dyn Host>,
     meter: Option<Arc<MemoryMeter>>,
+    /// Whether it is on hugetlbfs, where no page has bytes.
+    huge: bool,
     file: OnceLock<MemoryFile>,
 }
 
@@ -39,6 +41,15 @@ struct Made {
 /// (without ` (deleted)`) and the number `inode`, and is its `fsuid`'s and
 /// `fsgid`'s.
 pub(crate) fn made(c: &Context<'_>, memory: &SharedPages, name: &[u8], inode: u64, size: u64) {
+    keep(c, memory, (name, inode), size, false);
+}
+
+/// [`made`], for a System V segment of huge pages.
+pub(crate) fn made_huge(c: &Context<'_>, memory: &SharedPages, name: &[u8], inode: u64, size: u64) {
+    keep(c, memory, (name, inode), size, true);
+}
+
+fn keep(c: &Context<'_>, memory: &SharedPages, (name, inode): (&[u8], u64), size: u64, huge: bool) {
     let credentials = &c.process.credentials;
     let _ = memory.file().set(Arc::new(Made {
         name: name.into(),
@@ -48,6 +59,7 @@ pub(crate) fn made(c: &Context<'_>, memory: &SharedPages, name: &[u8], inode: u6
         at: c.host.clock(ClockId::Realtime).map_or(0, i128::from),
         host: Arc::clone(c.shared_host),
         meter: c.mem.memory_meter(),
+        huge,
         file: OnceLock::new(),
     }));
 }
@@ -75,7 +87,12 @@ pub(crate) fn file(memory: SharedPages) -> Option<Memfd> {
         // Another thread's may be there first.
         let _ = made.file.set(file);
     }
-    made.file.get()?.open(memory, 2).ok()
+    let file = made.file.get()?;
+    if made.huge {
+        let segment = HugeMade::Segment(Arc::clone(&made.size), memory.id());
+        return file.open_huge(segment).ok();
+    }
+    file.open(memory, 2).ok()
 }
 
 /// An open of such a file: its size, times, owner and the like are those of

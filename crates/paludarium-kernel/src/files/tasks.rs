@@ -421,6 +421,9 @@ pub(super) fn mapped_open_file(
             return Some(super::Descriptor::unnamed(std::sync::Arc::new(file), false));
         }
     };
+    if let Some(file) = crate::hugetlb::mapped_file(&*source) {
+        return Some(super::Descriptor::unnamed(file, false));
+    }
     if let Some(inode) = super::MappedInode::of(&*source) {
         return Some(super::Descriptor::unnamed(inode, false));
     }
@@ -465,7 +468,7 @@ fn mapped_link_stat(task: &Task, vma: &paludarium_mmu::Vma) -> FileStat {
     let shared_memory = |d: &super::Descriptor| {
         let any = d.file.as_any();
         any.and_then(|v| v.downcast_ref::<crate::memfd::Memfd>())
-            .is_some_and(|memfd| memfd.memory().is_some())
+            .is_some_and(crate::memfd::Memfd::is_shared_memory)
     };
     let writes = match mapped_open_file(task, vma).filter(|d| !shared_memory(d)) {
         Some(d) => d.file.flags() & 3 != 0,

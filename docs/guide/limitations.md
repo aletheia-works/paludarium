@@ -209,9 +209,6 @@ still follow 7.0 and are moving to master
   1024 other than -1 is `EINVAL` (8127ec8458df; 7.0 takes the other negative
   ones), and `SECCOMP_IOCTL_NOTIF_ADDFD` takes an `O_PATH` descriptor
   (54971c806194; 7.0 gives `EBADF`).
-- **`/proc/<pid>/map_files`, in part**: a link of a mapping of a hugetlbfs
-  file is not followed yet (`ENOENT`; being implemented), where Linux opens
-  or `stat`s that file; its own `lstat` and `readlink` are as on Linux.
 - **`/proc/<pid>/pagemap`, in part**: its entries come from the
   emulator's page entries, as `smaps`'s counts do. A page of a loaded
   program's segment is one of its `execve`'s own page cache, which its

@@ -3,7 +3,6 @@
 //! (`hugetlb_reserve_pages`), but with `MAP_NORESERVE` it maps, and an
 //! access raises `SIGBUS` as there is no page to fault in.
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
 
 use paludarium_mmu::{Backing, MappingKind, PageSource, Placement, Prot, SharedPages, vm};
 use paludarium_types::{Errno, GuestAddr};
@@ -26,12 +25,39 @@ struct HugePages {
     inode: u64,
     /// A memfd's device and name; an anonymous mapping's file shows none.
     memfd: Option<(u64, Vec<u8>)>,
+    /// An open of the file it maps, which its link in `map_files` opens
+    /// again.
+    file: Arc<crate::memfd::Memfd>,
     /// Counts the mapping among those that may write a memfd while it
     /// lasts.
     _writable: Option<crate::memfd::WritableMapping>,
 }
 
+/// The file `source` maps, if it is one of huge pages that `mmap` mapped.
+pub(crate) fn mapped_file(source: &dyn PageSource) -> Option<Arc<crate::memfd::Memfd>> {
+    let pages = source.as_any()?.downcast_ref::<HugePages>()?;
+    Some(Arc::clone(&pages.file))
+}
+
+/// The hugetlbfs file of `len` bytes that an anonymous mapping of huge pages
+/// is of (`hugetlb_file_setup`), numbered `inode`.
+fn anonymous_file(c: &Context<'_>, inode: u64, len: u64) -> Result<crate::memfd::Memfd, Errno> {
+    let credentials = &c.process.credentials;
+    let made = c.host.clock(paludarium_host::ClockId::Realtime);
+    crate::memfd::MemoryFile::new(
+        c.shared_host,
+        (b"/anon_hugepage", inode),
+        len,
+        (credentials.fsuid, credentials.fsgid),
+        made.map_or(0, i128::from),
+    )?
+    .open_huge(crate::memfd::HugeMade::Anonymous)
+}
+
 impl PageSource for HugePages {
+    fn as_any(&self) -> Option<&(dyn std::any::Any + Send + Sync)> {
+        Some(self)
+    }
     fn read_at(&self, _: u64, _: &mut [u8]) -> Result<usize, Errno> {
         Ok(0)
     }
@@ -201,7 +227,7 @@ fn map(
     }
     let refused = if !r.offset.is_multiple_of(HUGE_PAGE) {
         Some(Errno::EINVAL)
-    } else if !r.no_reserve {
+    } else if !r.no_reserve && !memfd.is_some_and(crate::memfd::Memfd::is_huge_segment) {
         Some(Errno::ENOMEM)
     } else {
         None
@@ -219,7 +245,6 @@ fn map(
         events.deliver(c);
         return Err(e);
     }
-    static INODES: AtomicU64 = AtomicU64::new(1);
     // A memfd's shared mapping may write it (`VM_MAYWRITE`) when it is open
     // for writing and not sealed against it, as any file's.
     let mut writes = paludarium_mmu::SharedWrites::Allowed;
@@ -238,14 +263,19 @@ fn map(
                 inode: file.stat()?.inode,
                 // It has no link, as `/proc/self/fd` shows.
                 memfd: Some((crate::memfd::device(memfd), memfd.link_target())),
+                file: memfd.reopen(file.flags() & 3)?,
                 _writable: may_write.then(|| memfd.writable_mapping()).flatten(),
             }
         }
-        _ => HugePages {
-            inode: INODES.fetch_add(1, Ordering::Relaxed),
-            memfd: None,
-            _writable: None,
-        },
+        _ => {
+            let inode = crate::files::anonymous_inode();
+            HugePages {
+                inode,
+                memfd: None,
+                file: Arc::new(anonymous_file(c, inode, len)?),
+                _writable: None,
+            }
+        }
     };
     let pages = SharedPages::new().with_source(Arc::new(source));
     let offset = r.offset;

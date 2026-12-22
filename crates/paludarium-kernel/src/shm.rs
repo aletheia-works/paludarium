@@ -548,9 +548,12 @@ fn shmget(c: &Context<'_>, key: i32, size: u64, flag: i32) -> Result<u64, Errno>
     } else {
         SharedPages::new()
     };
-    if !huge {
-        let path = name.trim_suffix(" (deleted)").as_bytes();
-        let inode = u64::from(id as u32);
+    let path = name.trim_suffix(" (deleted)").as_bytes();
+    let inode = u64::from(id as u32);
+    if huge {
+        let size = size.next_multiple_of(crate::hugetlb::HUGE_PAGE);
+        crate::shared_memory::made_huge(c, &memory, path, inode, size);
+    } else {
         crate::shared_memory::made(c, &memory, path, inode, size);
     }
     table.segments.insert(

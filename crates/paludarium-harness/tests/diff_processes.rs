@@ -1068,6 +1068,9 @@ mod linux {
         processes_clear_refs => ("clear-refs", "process", root),
         // Sets the auxiliary clocks as root (ENODEV) and as nobody (EPERM).
         processes_clock_aux => ("clock-aux", "process", root),
+        // Only master takes what a clock slews off the offset as it moves
+        // (d375af5899), where the CI runners' 7.0 takes a second's share at once.
+        processes_clock_aux_slew => ("clock-aux-slew", "process", root, latest),
         processes_cloexec => ("cloexec", "process"),
         processes_clone3 => ("clone3", "process"),
         // Only master has clone3's CLONE_AUTOREAP and CLONE_NNP

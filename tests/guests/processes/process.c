@@ -19572,6 +19572,174 @@ static int clock_aux_case(void) {
            sys_unlink, sys_mkdir);
     return 0;
 }
+/* How long auxiliary clock `id` has run ahead of the raw clock since `from`
+ * (as aux_ahead gave it), and the raw clock then: a reading of the raw clock
+ * on each side, taken again while they are over 20 us apart. */
+static long aux_ahead(long id, long from, long *raw) {
+    struct timespec before, at, after;
+    long low, high;
+    for (int tries = 0; tries < 1000; tries++) {
+        clock_gettime(CLOCK_MONOTONIC_RAW, &before);
+        if (aux_now(id, &at)) return -1;
+        clock_gettime(CLOCK_MONOTONIC_RAW, &after);
+        low = before.tv_sec * 1000000000L + before.tv_nsec;
+        high = after.tv_sec * 1000000000L + after.tv_nsec;
+        if (high - low < 20000) break;
+    }
+    *raw = low + (high - low) / 2;
+    return at.tv_sec * 1000000000L + at.tv_nsec - *raw - from;
+}
+/* Sleeps until raw time `raw`. */
+static void aux_sleep(long raw) {
+    for (;;) {
+        struct timespec now;
+        clock_gettime(CLOCK_MONOTONIC_RAW, &now);
+        long left = raw - now.tv_sec * 1000000000L - now.tv_nsec;
+        if (left <= 0) return;
+        struct timespec nap = {left / 1000000000L, left % 1000000000L};
+        nanosleep(&nap, NULL);
+    }
+}
+/* `got` against `want`, both in nanoseconds: the number only if it is over
+ * 60 us off, as each is read a moment apart. */
+static void aux_near(const char *what, long got, long want) {
+    long off = got - want;
+    if (off > -60000 && off < 60000)
+        printf("aux slew %s: as wanted\n", what);
+    else
+        printf("aux slew %s: %ld, not %ld\n", what, got, want);
+}
+/* A change of clock `id`'s NTP state, then what it gives of it: the offset
+ * only if it is steady. */
+static struct timex aux_change(const char *what, long id, struct timex t, int steady) {
+    long r = syscall(SYS_clock_adjtime, id, &t);
+    if (r < 0) r = -errno;
+    printf("aux slew %s result=%ld maxerror=%ld status=%#x freq=%ld constant=%ld", what, r,
+           t.maxerror, t.status, t.freq, t.constant);
+    if (steady) printf(" offset=%ld", t.offset);
+    printf("\n");
+    return t;
+}
+/* Ends the rows, unprinted, if raw time `limit` has passed: a busy machine
+ * left them too late for what they were to read, and they start again. */
+static void aux_by(long limit) {
+    struct timespec now;
+    clock_gettime(CLOCK_MONOTONIC_RAW, &now);
+    if (now.tv_sec * 1000000000L + now.tv_nsec > limit) _exit(7);
+}
+/* What `modes` reads of clock `id`, and how far it has run ahead (aux_ahead)
+ * within the same millisecond, for the two to be compared. */
+static long aux_with(long id, unsigned modes, long from, struct timex *t, long *raw) {
+    for (;;) {
+        long before, ahead;
+        aux_ahead(id, from, &before);
+        *t = (struct timex){.modes = modes};
+        syscall(SYS_clock_adjtime, id, t);
+        ahead = aux_ahead(id, from, raw);
+        if (*raw - before < 1000000) return ahead;
+        aux_by(before + 400000000);
+    }
+}
+/* What auxiliary clock 6 slews. Its seconds count from when it is turned on,
+ * so each reading is about half a second from the nearest. A native clock
+ * keeps its time constant, frequency and tick while it is off, so the rows
+ * set all they depend on. */
+static void aux_slew_rows(const char *path) {
+    const long id = 22, second = 1000000000L, late = second * 9 / 10;
+    struct timespec now, on;
+    clock_gettime(CLOCK_MONOTONIC_RAW, &now);
+    printf("aux slew on=%ld\n", aux_switch_write(path, "1"));
+    clock_gettime(CLOCK_MONOTONIC_RAW, &on);
+    long raw, zero = aux_ahead(id, 0, &raw), start = -zero;
+    printf("aux slew starts at 0: %d\n",
+           start > now.tv_sec * second + now.tv_nsec - 20000 &&
+               start < on.tv_sec * second + on.tv_nsec + 20000);
+    /* maxerror at its limit makes it unsynchronised as a second begins. */
+    unsigned fresh = ADJ_STATUS | ADJ_MICRO | ADJ_TIMECONST | ADJ_FREQUENCY | ADJ_TICK;
+    aux_change("status", id, (struct timex){.modes = fresh, .tick = 10000}, 1);
+    aux_by(start + late);
+    aux_sleep(start + second * 3 / 2);
+    aux_change("a second later", id, (struct timex){0}, 1);
+    /* An offset counts only under STA_PLL, and up to half a second. */
+    aux_change("no pll", id, (struct timex){.modes = ADJ_OFFSET, .offset = 5000}, 1);
+    unsigned all = ADJ_STATUS | ADJ_NANO | ADJ_MAXERROR | ADJ_TIMECONST;
+    aux_change("pll", id, (struct timex){.modes = all, .status = STA_PLL}, 1);
+    aux_change("most", id, (struct timex){.modes = ADJ_OFFSET, .offset = 600000000}, 1);
+    /* From the next second, a quarter of 8 ms and then of 6 ms. */
+    aux_change("8 ms", id, (struct timex){.modes = ADJ_OFFSET, .offset = 8000000}, 1);
+    aux_near("not yet", aux_ahead(id, zero, &raw), 0);
+    aux_by(start + second + late);
+    struct timex t;
+    for (int i = 2; i < 4; i++) {
+        aux_sleep(start + second * i + second / 2);
+        aux_change("slewing", id, (struct timex){0}, 0);
+        long moved = aux_with(id, 0, zero, &t, &raw), into = raw - start - second * i;
+        aux_by(start + second * i + late);
+        long want = i == 2 ? into / 500 : 2000000 + into / 2000 * 3;
+        aux_near("moved", moved, want);
+        aux_near("left", t.offset, 8000000 - moved);
+    }
+    /* A new time drops it. Then adjtime's time back, 500 us a second, and
+     * what is left of it. */
+    clock_gettime(CLOCK_MONOTONIC_RAW, &now);
+    printf("aux slew set=%ld\n", ts_call(SYS_clock_settime, id, (long)&now));
+    aux_change("set", id, (struct timex){0}, 1);
+    zero = aux_ahead(id, 0, &raw);
+    unsigned adjtime = ADJ_OFFSET_SINGLESHOT;
+    aux_change("adjtime", id, (struct timex){.modes = adjtime, .offset = -800}, 1);
+    aux_by(start + second * 3 + late);
+    aux_sleep(start + second * 9 / 2);
+    aux_change("adjtime left", id, (struct timex){.modes = ADJ_OFFSET_SS_READ}, 0);
+    long moved = aux_with(id, ADJ_OFFSET_SS_READ, zero, &t, &raw);
+    aux_by(start + second * 4 + late);
+    aux_near("moved back", moved, -(raw - start - second * 4) / 2000);
+    aux_near("left to move back", t.offset * 1000, -800000 - moved);
+    aux_sleep(start + second * 13 / 2);
+    aux_near("moved back all", aux_ahead(id, zero, &raw), -800000);
+    aux_change("adjtime done", id, (struct timex){.modes = ADJ_OFFSET_SS_READ}, 1);
+    /* Opposed, 200 us each: the clock stays where it is. */
+    aux_change("pll again", id,
+               (struct timex){.modes = all, .status = STA_PLL, .maxerror = 100}, 1);
+    aux_change("ahead", id, (struct timex){.modes = ADJ_OFFSET, .offset = 800000}, 1);
+    aux_change("back", id, (struct timex){.modes = adjtime, .offset = -200}, 1);
+    aux_by(start + second * 6 + late);
+    aux_sleep(start + second * 15 / 2);
+    aux_near("opposed", aux_ahead(id, zero, &raw), -800000);
+    /* Linux slews by the tick, 300 ns of it in the second that ended the time
+     * back, and one more or less in that second is left to the next, whose
+     * slew then moves these two by up to that much: two ticks are let pass. */
+    t = aux_change("opposed", id, (struct timex){0}, 0);
+    if (t.offset > 599000 && t.offset < 601000)
+        printf("aux slew opposed offset: as wanted\n");
+    else
+        printf("aux slew opposed offset: %ld, not 600000\n", t.offset);
+    aux_change("opposed adjtime", id, (struct timex){.modes = ADJ_OFFSET_SS_READ}, 1);
+    aux_by(start + second * 7 + late);
+}
+/* The rows above, in a child as aux_enable_rows' are, which prints them only
+ * once they are done in time: three tries at most. */
+static int clock_aux_slew_case(void) {
+    const char *path = "/sys/kernel/time/aux_clocks/6/aux_clock_enable";
+    static char held[1 << 16];
+    long before = 0, after = 0;
+    int status = 7 << 8;
+    for (int tries = 0; tries < 3 && status == 7 << 8; tries++) {
+        before = aux_switch_write(path, "0");
+        fflush(stdout);
+        pid_t rows = fork();
+        if (rows == 0) {
+            setvbuf(stdout, held, _IOFBF, sizeof held);
+            aux_slew_rows(path);
+            fflush(stdout);
+            _exit(0);
+        }
+        status = -1;
+        if (rows > 0) waitpid(rows, &status, 0);
+        after = aux_switch_write(path, "0");
+    }
+    printf("aux slew rows status=%d off before=%ld after=%ld\n", status, before, after);
+    return 0;
+}
 static int time_set_case(void) {
     struct timex t;
     memset(&t, 0x5a, sizeof t);
@@ -60481,6 +60649,7 @@ int main(int argc, char **argv) {
     if (!strcmp(mode, "pagemap")) return pagemap_case();
     if (!strcmp(mode, "clear-refs")) return clear_refs_case();
     if (!strcmp(mode, "clock-aux")) return clock_aux_case();
+    if (!strcmp(mode, "clock-aux-slew")) return clock_aux_slew_case();
     if (!strcmp(mode, "map-count")) return map_count_case();
     if (!strcmp(mode, "map-locked-order")) return map_locked_order_case();
     if (!strcmp(mode, "hiwater")) return hiwater_case();

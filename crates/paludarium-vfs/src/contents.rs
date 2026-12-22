@@ -19,7 +19,7 @@
 //! large one does not fit the mount's size (`shmem_get_folio_gfp`).
 use paludarium_types::Errno;
 use std::collections::BTreeMap;
-use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, TryLockError, Weak};
 
 const PAGE: u64 = 4096;
@@ -120,6 +120,9 @@ pub trait Account: Send + Sync {
 /// `shmem_link` reserves one for it. A limit of 0 is none.
 #[derive(Default)]
 pub(crate) struct Usage {
+    /// The file system's directories have no size, as a BPF file system's
+    /// ([`crate::MemFs::mark_bpf`]).
+    pub(crate) unsized_directories: AtomicBool,
     pages: AtomicU64,
     inodes: AtomicU64,
     max_pages: AtomicU64,

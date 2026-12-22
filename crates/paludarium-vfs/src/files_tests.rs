@@ -612,3 +612,57 @@ mod huge_folios {
         assert_eq!(f.write_back(0, &[1; 2 * 4096]), Err(Errno(28)));
     }
 }
+/// A tmpfs directory's size is 40, and 20 more for each name in it
+/// (`BOGO_DIRENT_SIZE`), however the names came and went.
+#[test]
+fn a_directorys_size_counts_its_names() {
+    let fs = MemFs::new();
+    let size = |p: &[u8]| fs.metadata(p, false).unwrap().size;
+    assert_eq!(size(b"/"), 40);
+    fs.mkdir(b"/a", 0o755).unwrap();
+    fs.mkdir(b"/b", 0o755).unwrap();
+    assert_eq!((size(b"/"), size(b"/a")), (80, 40));
+    fs.open(b"/a/file", 66, 0o644).unwrap();
+    fs.link(b"/a/file", b"/a/a-second-and-longer-name").unwrap();
+    fs.symlink(b"/a/file", b"/a/link").unwrap();
+    assert_eq!(size(b"/a"), 100);
+    // A rename in it, out of it, and onto a name that is there.
+    fs.rename(b"/a/link", b"/a/moved").unwrap();
+    assert_eq!(size(b"/a"), 100);
+    fs.rename(b"/a/moved", b"/b/moved").unwrap();
+    assert_eq!((size(b"/a"), size(b"/b")), (80, 60));
+    fs.open(b"/b/other", 66, 0o644).unwrap();
+    fs.rename(b"/b/other", b"/b/moved").unwrap();
+    assert_eq!(size(b"/b"), 60);
+    fs.unlink(b"/b/moved", false).unwrap();
+    assert_eq!(size(b"/b"), 40);
+    // One removed while it is open.
+    let open = fs.open(b"/b", 0o200_000, 0).unwrap();
+    fs.unlink(b"/b", true).unwrap();
+    assert_eq!((open.stat().unwrap().size, size(b"/")), (40, 60));
+}
+/// A BPF file system's directories have no size, whatever is in them.
+#[test]
+fn a_bpf_file_systems_directories_have_no_size() {
+    let fs = MemFs::new();
+    fs.mark_bpf();
+    fs.mkdir(b"/a", 0o755).unwrap();
+    fs.mkdir(b"/a/b", 0o755).unwrap();
+    for path in [&b"/"[..], b"/a", b"/a/b"] {
+        assert_eq!(fs.metadata(path, false).unwrap().size, 0);
+    }
+}
+/// A tmpfs directory is sought from its start and its position only
+/// (`offset_dir_llseek`): it has no end, data or hole.
+#[test]
+fn a_directory_is_not_sought_from_its_end() {
+    let fs = MemFs::new();
+    fs.mkdir(b"/a", 0o755).unwrap();
+    let dir = fs.open(b"/a", 0o200_000, 0).unwrap();
+    assert_eq!(dir.seek(7, 0), Ok(7));
+    for whence in [2, 3, 4, 5] {
+        assert_eq!(dir.seek(0, whence), Err(Errno::EINVAL), "{whence}");
+    }
+    assert_eq!(dir.seek(-8, 1), Err(Errno::EINVAL));
+    assert_eq!(dir.seek(0, 1), Ok(7));
+}

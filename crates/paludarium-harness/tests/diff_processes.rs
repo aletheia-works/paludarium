@@ -729,6 +729,8 @@ mod linux {
         copy_out_tty => ("copy-out-tty", "copy-out"),
         copy_out_userfaultfd => ("copy-out-userfaultfd", "copy-out-security"),
         copy_out_write => ("copy-out-write", "copy-out-ipc"),
+        // Mounts a tmpfs in a namespace it makes.
+        directory_sizes => ("directory-sizes", "directory-sizes", root),
         dnotify_calls => ("dnotify-calls", "inotify"),
         dnotify_events => ("dnotify-events", "inotify"),
         // Writes fs.dir-notify-enable.

@@ -3,6 +3,7 @@
 pub use paludarium_host::{DirectoryEntry, FileHandle, FileStat, FsStats, HostFs};
 use paludarium_types::Errno;
 use std::collections::{BTreeMap, VecDeque};
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 mod contents;
 pub use contents::Account;
@@ -335,6 +336,9 @@ pub trait FileSystem: HostFs {
         })
     }
 }
+/// What each name adds to the size of its directory on tmpfs, however long
+/// it is (`BOGO_DIRENT_SIZE`).
+const DIRECTORY_NAME_SIZE: u64 = 20;
 enum Kind {
     File(Contents),
     Dir(BTreeMap<Vec<u8>, u64>),
@@ -365,9 +369,8 @@ struct Node {
     mtime_ns: i128,
     clock: Arc<dyn Fn() -> Result<u64, Errno> + Send + Sync>,
     /// The inode and the page of a long symbolic link it takes of its
-    /// file system's [`Usage`], until it goes (`shmem_free_inode`); only
-    /// its `Drop` reads it.
-    _charge: Charge,
+    /// file system's [`Usage`], until it goes (`shmem_free_inode`).
+    charge: Charge,
 }
 /// `SHORT_SYMLINK_LEN`: a symbolic link whose target and NUL are no longer
 /// is kept in its inode, a longer one in a page.
@@ -429,7 +432,18 @@ impl Node {
             size: match &self.kind {
                 Kind::File(contents) => contents.len(),
                 Kind::Symlink(b) => b.len() as u64,
-                Kind::Dir(_) | Kind::Special | Kind::Object(_) => 0,
+                Kind::Dir(_)
+                    if self
+                        .charge
+                        .usage
+                        .unsized_directories
+                        .load(Ordering::Relaxed) =>
+                {
+                    0
+                }
+                // As if it had `.` and `..`, each name taking the same.
+                Kind::Dir(names) => (names.len() as u64 + 2) * DIRECTORY_NAME_SIZE,
+                Kind::Special | Kind::Object(_) => 0,
             },
             blocks: match &self.kind {
                 Kind::File(contents) => Some(contents.blocks()),
@@ -476,7 +490,7 @@ struct Tree {
     /// still open.
     usage: Arc<Usage>,
     /// A BPF file system's: a name with a dot is kept for itself, so one
-    /// not there is `EPERM` ([`MemFs::reserve_dotted_names`]).
+    /// not there is `EPERM` ([`MemFs::mark_bpf`]).
     reserves_dotted: bool,
     next: u64,
     owner: u64,
@@ -552,7 +566,7 @@ impl Tree {
                 locks: BTreeMap::new(),
                 mtime_ns,
                 clock: self.clock.clone(),
-                _charge: charge,
+                charge,
             })
         });
         self.nodes.insert(id, node);
@@ -704,11 +718,16 @@ impl MemFs {
         let id = t.insert(path, Kind::Object(object), 0o100000 | (mode & 0o7777))?;
         Ok(lock(&*t.node(id)?).stat(id))
     }
-    /// Makes a missing name with a dot `EPERM` wherever a walk looks it up,
-    /// as `bpf_lookup` keeps such names in a BPF file system's directories
-    /// for itself; one there is found as any other.
-    pub fn reserve_dotted_names(&self) {
-        lock(&self.tree).reserves_dotted = true;
+    /// Makes this a BPF file system. A missing name with a dot is `EPERM`
+    /// wherever a walk looks it up, as `bpf_lookup` keeps such names in its
+    /// directories for itself; one there is found as any other. The size of
+    /// its directories is 0, which only tmpfs counts their names in.
+    pub fn mark_bpf(&self) {
+        let mut tree = lock(&self.tree);
+        tree.reserves_dotted = true;
+        tree.usage
+            .unsized_directories
+            .store(true, Ordering::Relaxed);
     }
     /// The object the file at `path` holds ([`Self::make_object`]), its
     /// last component followed if `follow`; `None` for another file.
@@ -732,7 +751,7 @@ impl MemFs {
         let usage = Arc::<Usage>::default();
         let charge = Charge::root(&usage);
         let root = Node {
-            _charge: charge,
+            charge,
             kind: Kind::Dir(BTreeMap::new()),
             mode: 0o040755,
             owner: (0, 0),

@@ -115,7 +115,8 @@ impl FileHandle for MemFile {
         Ok(written)
     }
     /// `lseek`, with `SEEK_DATA` and `SEEK_HOLE` as tmpfs answers them:
-    /// `ENXIO` for a negative offset or one at or past the end.
+    /// `ENXIO` for a negative offset or one at or past the end. A directory
+    /// has no end to seek from (`offset_dir_llseek`).
     fn seek(&self, off: i64, w: u32) -> Result<u64, Errno> {
         let mut s = lock(&self.state);
         let n = lock(&self.node);
@@ -127,7 +128,7 @@ impl FileHandle for MemFile {
         let base = match w {
             0 => 0,
             1 => s.0,
-            2 => n.stat(self.inode).size,
+            2 if !matches!(n.kind, Kind::Dir(_)) => n.stat(self.inode).size,
             _ => return Err(Errno::EINVAL),
         };
         s.0 = base

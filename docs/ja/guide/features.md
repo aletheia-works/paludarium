@@ -293,6 +293,11 @@ master の動作を確かめており、本物のカーネルとは比べてい�
   未満は `EINVAL`、1 ページを超えるか 16 バイトより後ろに 0 でないバイトがあれば
   `E2BIG` で、`getxattrat` はフラグを受け付けません（`EINVAL`）。
 
+- メモリ上のディレクトリのサイズは tmpfs と同じで、40 に名前 1 つごとに 20 を足した値です
+  （BPF ファイルシステムのディレクトリは Linux と同じく 0）。
+  `lseek` で動かせるのは先頭か今の位置からだけで、`SEEK_END`、`SEEK_DATA`、`SEEK_HOLE` は
+  tmpfs と同じく `EINVAL` です。
+
 - メモリ上の通常のファイルとディレクトリは、tmpfs と同じ inode フラグを保持します。
   `FS_IMMUTABLE_FL`、`FS_APPEND_FL`、`FS_NODUMP_FL`、`FS_NOATIME_FL` の 4 つです。
   `file_getattr` と `file_setattr`（Linux 6.17）、`FS_IOC_GETFLAGS`・

@@ -217,7 +217,7 @@ impl Bpffs {
         let host = Arc::clone(c.shared_host);
         let fs = MemFs::with_clock(Arc::new(move || host.clock(ClockId::Realtime)));
         // `bpf_lookup`: a missing name with a dot is `EPERM`.
-        fs.reserve_dotted_names();
+        fs.mark_bpf();
         fs.set_mode(b"/", S_ISVTX | self.mode)?;
         fs.set_owner(b"/", true, Some(self.uid), Some(self.gid))?;
         let now = c.host.clock(ClockId::Realtime)?;

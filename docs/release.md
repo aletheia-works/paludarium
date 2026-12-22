@@ -447,6 +447,24 @@ get allow-listed environments only (step 3); the allow-list for
 Actions and is proven only by the real publication. A successful workflow alone is not
 enough: registry retrieval/source/provenance verification is required.
 
+Keep main quiet while a version is being published: from the merge of the
+release PR until the `Publish` run's `tag` job has succeeded, merge no other
+pull request and leave auto-merge (dependabot's too) off. A merge cancels
+the `ci.yml` push run of the head being published, which stops its
+evidence, and the next head starts again from the beginning (0.19.0 and
+0.22.0 stopped like this). This is kept by the people merging, not by code.
+
+When Release Please fails to write `release-notes.md` (every Release run
+then stops with "Failed to find file: release-notes.md"), an owner puts the
+file back by hand; no workflow force-pushes that branch. Find the last
+head that had the file, the `after` of its newest `push` before the
+failure, in the branch's activity:
+`gh api 'repos/aletheia-works/paludarium/activity?ref=refs/heads/release-please--branches--main--components--paludarium--release-notes&per_page=10'`,
+check that `release-notes.md` is there at that head, then move the branch
+back to it:
+`gh api -X PATCH repos/aletheia-works/paludarium/git/refs/heads/release-please--branches--main--components--paludarium--release-notes -f sha=<head> -F force=true`.
+The `tag` job finds those notes by itself either way ([Release Please](#release-please)).
+
 ## Official references
 
 - [Cargo publishing](https://doc.rust-lang.org/cargo/reference/publishing.html)

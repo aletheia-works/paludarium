@@ -102,6 +102,20 @@ JSR にはその公開済みのファイルを出します。JSR と npm は同�
 ほかの後の head と同じく release PR より後のコミットを書き足すので、どのリリースにも載らない
 コミットは出ません。0.15.0 は、この形で JSR への最初の問い合わせで止まりました。
 
+版を公開している間は main を静かにします。release PR をマージしてから、その `Publish` の
+run の `tag` job が成功するまで、ほかの PR をマージせず、auto-merge（dependabot のものも）も
+止めておきます。マージすると、公開中の head の `ci.yml` の push の run が取り消されて証拠が止まり、
+次の head は最初からやり直しになります（0.19.0 と 0.22.0 はこれで止まりました）。これはコードではなく、
+マージする人が守ります。
+
+Release Please が `release-notes.md` を書けなかったとき（以後の Release の run はすべて
+"Failed to find file: release-notes.md" で止まります）は、オーナーが手でファイルを戻します。
+このブランチを force-push するワークフローはありません。ブランチの activity
+（`gh api 'repos/aletheia-works/paludarium/activity?ref=refs/heads/release-please--branches--main--components--paludarium--release-notes&per_page=10'`）から、失敗より前のいちばん新しい `push` の `after`、つまりファイルを持っていた
+最後の head を探し、その head に `release-notes.md` があることを確かめてから、ブランチをそこへ戻します：
+`gh api -X PATCH repos/aletheia-works/paludarium/git/refs/heads/release-please--branches--main--components--paludarium--release-notes -f sha=<head> -F force=true`。
+`tag` job はどちらの場合でも自分でそのノートを見つけます。
+
 ## 公開する crate
 
 依存の順に、`paludarium-types`、`paludarium-host`、`paludarium-mmu`、`paludarium-vfs`、

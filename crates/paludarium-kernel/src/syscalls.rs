@@ -5822,10 +5822,14 @@ fn sys_sched_setaffinity(c: &mut Context<'_>, a: [u64; 6]) -> Outcome {
         Ok(target) => target,
         Err(e) => return err(e),
     };
-    // dl_task_check_affinity: a deadline thread keeps every CPU (EBUSY).
+    // dl_task_check_affinity: a deadline thread keeps every CPU (EBUSY),
+    // unless `kernel.sched_rt_runtime_us` is -1.
     let group = other.as_deref().unwrap_or(c.group);
     let online = online(c.host);
-    if group.sched(tid).deadline_policy() && !online.within(&mask) {
+    if group.sched(tid).deadline_policy()
+        && !online.within(&mask)
+        && c.processes.sysctls.rt_share().runtime >= 0
+    {
         return err(Errno(16)); // EBUSY
     }
     if !online.iter().any(|cpu| mask.contains(cpu)) {

@@ -371,23 +371,58 @@ pub(crate) fn ratio(period: u64, runtime: u64) -> u64 {
     ((u128::from(runtime) << 20) / u128::from(period)) as u64
 }
 
-/// The time in each period, in microseconds, that real-time and deadline
-/// tasks may take of a CPU: Linux master's defaults of
-/// `/proc/sys/kernel/sched_rt_runtime_us` and `sched_rt_period_us`, the
-/// files that would change it, which are not here yet.
-const RT_RUNTIME_US: u64 = 1_000_000;
-const RT_PERIOD_US: u64 = 1_000_000;
 /// What a CPU's fair server keeps for normal tasks, by default: the runtime
 /// and period of `sched/fair_server/cpu<n>` in Linux's debugfs, in
 /// nanoseconds.
 const FAIR_SERVER_RUNTIME: u64 = 50_000_000;
 const FAIR_SERVER_PERIOD: u64 = 1_000_000_000;
 
-/// The bandwidth deadline tasks may take on a machine with `cpus` CPUs
-/// online: the real-time share of each, less its fair server's.
-pub(crate) fn deadline_capacity(cpus: usize) -> u64 {
-    let share = ratio(RT_PERIOD_US, RT_RUNTIME_US);
-    share.saturating_sub(ratio(FAIR_SERVER_PERIOD, FAIR_SERVER_RUNTIME)) * cpus as u64
+/// The time in each period, in microseconds, that real-time and deadline
+/// tasks may take of a CPU: the machine's
+/// `/proc/sys/kernel/sched_rt_runtime_us`, -1 for no limit, and
+/// `sched_rt_period_us`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct RtShare {
+    pub runtime: i32,
+    pub period: i32,
+}
+
+/// Linux master's.
+impl Default for RtShare {
+    fn default() -> Self {
+        Self {
+            runtime: 1_000_000,
+            period: 1_000_000,
+        }
+    }
+}
+
+impl RtShare {
+    /// The bandwidth deadline tasks may take on a machine with `cpus` CPUs
+    /// online: this share of each, less its fair server's. `None` without a
+    /// limit.
+    pub(crate) fn deadline_capacity(self, cpus: usize) -> Option<u64> {
+        let runtime = u64::try_from(self.runtime).ok()?;
+        let share = ratio(self.period as u64, runtime);
+        Some(share.saturating_sub(ratio(FAIR_SERVER_PERIOD, FAIR_SERVER_RUNTIME)) * cpus as u64)
+    }
+    /// Whether a write may make this the machine's share: `EINVAL` for a
+    /// runtime below -1 or above the period, or a period that is not above
+    /// 0; `EBUSY` when `taken`, the bandwidth of the machine's deadline
+    /// tasks, and its CPUs' fair servers do not fit in it. No limit counts
+    /// as the whole of each CPU here.
+    pub(crate) fn check(self, cpus: usize, taken: u64) -> Result<(), Errno> {
+        if self.period < 1 || !(-1..=self.period).contains(&self.runtime) {
+            return Err(Errno::EINVAL);
+        }
+        let share = u64::try_from(self.runtime)
+            .map_or(1 << 20, |runtime| ratio(self.period as u64, runtime));
+        let servers = ratio(FAIR_SERVER_PERIOD, FAIR_SERVER_RUNTIME) * cpus as u64;
+        if share * (cpus as u64) < taken + servers {
+            return Err(Errno(16)); // EBUSY
+        }
+        Ok(())
+    }
 }
 
 /// `struct sched_attr` as `sched_setattr` reads it (`sched_copy_attr`).
@@ -457,13 +492,14 @@ pub(crate) struct Change {
 /// `EPERM` for a thread that may not run on every CPU, with CAP_SYS_NICE
 /// too, and `EBUSY` when the
 /// bandwidth of every deadline task would pass `capacity` (the deadline
-/// servers' share and the others' already taken off).
+/// servers' share and the others' already taken off). Without a capacity
+/// ([`RtShare::deadline_capacity`]) neither is asked.
 pub(crate) fn set(
     target: &Target,
     attr: &Attr,
     may_nice: bool,
     others_bandwidth: u64,
-    capacity: u64,
+    capacity: Option<u64>,
 ) -> Result<Change, Errno> {
     let current = target.sched;
     let (policy, reset_on_fork) = match attr.policy {
@@ -511,10 +547,12 @@ pub(crate) fn set(
             nice: None,
         });
     }
-    if policy == SCHED_DEADLINE && !target.every_cpu {
-        return Err(Errno::EPERM);
-    }
-    if policy == SCHED_DEADLINE && attr.flags & FLAG_SUGOV == 0 {
+    if policy == SCHED_DEADLINE
+        && let Some(capacity) = capacity
+    {
+        if !target.every_cpu {
+            return Err(Errno::EPERM);
+        }
         let period = if attr.period == 0 {
             attr.deadline
         } else {
@@ -716,7 +754,7 @@ mod tests {
             ..Attr::default()
         };
         let set_by_root = |target: &Target, attr: &Attr| {
-            set(target, attr, true, 0, u64::MAX).map(|change| change.sched.policy)
+            set(target, attr, true, 0, Some(u64::MAX)).map(|change| change.sched.policy)
         };
         assert_eq!(set_by_root(&target, &deadline), Err(Errno::EPERM));
         assert_eq!(set_by_root(&target, &fifo), Ok(SCHED_FIFO));
@@ -743,14 +781,85 @@ mod tests {
             ..Attr::default()
         };
         let each = ratio(attr.deadline, attr.runtime);
-        let taken = |cpus| {
-            (0..)
-                .find(|n| set(&target, &attr, true, n * each, deadline_capacity(cpus)).is_err())
-                .unwrap_or(0)
+        let default = RtShare::default();
+        let taken = |share: RtShare, cpus| {
+            let capacity = share.deadline_capacity(cpus);
+            (0..4096)
+                .find(|n| set(&target, &attr, true, n * each, capacity).is_err())
+                .unwrap_or(4096)
         };
-        assert_eq!([4, 3, 1].map(taken), [380, 285, 95]);
-        let refused = set(&target, &attr, true, 380 * each, deadline_capacity(4));
+        assert_eq!([4, 3, 1].map(|cpus| taken(default, cpus)), [380, 285, 95]);
+        let refused = set(
+            &target,
+            &attr,
+            true,
+            380 * each,
+            default.deadline_capacity(4),
+        );
         assert_eq!(refused.err(), Some(Errno(16))); // EBUSY
+        // With other values of the two files.
+        for (runtime, period, tasks) in [
+            (950_000, 1_000_000, 360),
+            (900_000, 1_000_000, 340),
+            (500_000, 1_000_000, 180),
+            (100_000, 1_000_000, 20),
+            (60_000, 1_000_000, 4),
+            (50_000, 1_000_000, 0),
+            (-1, 1_000_000, 4096),
+            (1_000_000, 2_000_000, 180),
+            (500_000, 2_000_000, 80),
+            (475_000, 500_000, 360),
+        ] {
+            let share = RtShare { runtime, period };
+            assert_eq!(taken(share, 4), tasks, "{share:?}");
+        }
+        // Without a limit a task of one CPU is taken too.
+        let bound = Target {
+            every_cpu: false,
+            ..target
+        };
+        assert_eq!(
+            set(&bound, &attr, true, 0, Some(u64::MAX)).err(),
+            Some(Errno::EPERM)
+        );
+        assert!(set(&bound, &attr, true, 0, None).is_ok());
+    }
+    /// What Linux 7.4 gave a write that leaves the two files with these
+    /// values, on 4 CPUs.
+    #[test]
+    fn a_share_of_real_time_must_hold_the_tasks_and_servers_there_are() {
+        let half = ratio(100_000_000, 50_000_000);
+        let (ok, invalid, busy) = (Ok(()), Err(Errno::EINVAL), Err(Errno(16)));
+        for (runtime, period, tasks, expected) in [
+            (-1, 1_000_000, 0, ok),
+            (-2, 1_000_000, 0, invalid),
+            (0, 1_000_000, 0, busy),
+            (1, 1_000_000, 0, busy),
+            (50_000, 1_000_000, 0, ok),
+            (1_000_001, 1_000_000, 0, invalid),
+            (1_000_000, 0, 0, invalid),
+            (-1, 0, 0, invalid),
+            (-1, -1, 0, invalid),
+            (1_000_000, 999_999, 0, invalid),
+            (1_000_000, 20_000_001, 0, ok),
+            (1_000_000, i32::MAX, 0, busy),
+            (-1, i32::MAX, 0, ok),
+            (1, 1, 0, ok),
+            (1, 20, 0, ok),
+            (i32::MAX, i32::MAX, 0, ok),
+            (100_000_000, i32::MAX, 0, busy),
+            // With tasks of 50% of a CPU.
+            (950_000, 1_000_000, 7, ok),
+            (550_000, 1_000_000, 7, busy),
+            (950_000, 1_100_000, 7, busy),
+            (-1, 1_000_000, 7, ok),
+            (1_000_000, 1_000_000, 64, busy),
+            (-1, 1_000_000, 64, busy),
+            (-1, 5_000_000, 64, busy),
+        ] {
+            let share = RtShare { runtime, period };
+            assert_eq!(share.check(4, tasks * half), expected, "{share:?} {tasks}");
+        }
     }
     /// A new period gives the relative deadline from now and the whole
     /// runtime; another task has no deadline.

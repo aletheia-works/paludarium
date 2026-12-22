@@ -41100,15 +41100,17 @@ static int ipc_sysctl_case(void) {
     return 0;
 }
 /* The kernel-sysctl case: the machine's perf_event_paranoid,
-   perf_event_mlock_kb and unprivileged_bpf_disabled, read, and refused to
-   another user's write.
-   Root writes nothing: these are the machine's own, the test runner's on
+   perf_event_mlock_kb, unprivileged_bpf_disabled, sched_rt_period_us and
+   sched_rt_runtime_us, read, and refused to another user's write.
+   Root writes only to the last two, what they refuse whatever they hold: these are the machine's own, the test runner's on
    native Linux. perf_event_paranoid's value is not printed: Debian's and
    Ubuntu's kernels default to more than Linux's 2; nor is
-   perf_event_mlock_kb's, which a host may tune, only that it is above 0. */
+   perf_event_mlock_kb's, which a host may tune, only that it is above 0, nor
+   sched_rt_runtime_us's, which differs between kernels. */
 static int kernel_sysctl_case(void) {
-    const char *names[] = {"perf_event_paranoid", "perf_event_mlock_kb", "unprivileged_bpf_disabled"};
-    for (int i = 0; i < 3; i++) {
+    const char *names[] = {"perf_event_paranoid", "perf_event_mlock_kb", "unprivileged_bpf_disabled",
+                           "sched_rt_period_us", "sched_rt_runtime_us"};
+    for (int i = 0; i < 5; i++) {
         char path[96], text[32] = {0};
         snprintf(path, sizeof path, "/proc/sys/kernel/%s", names[i]);
         struct stat st = {0};
@@ -41125,11 +41127,24 @@ static int kernel_sysctl_case(void) {
         if (i == 2) printf(" value=%ld", value);
         printf("\n");
     }
+    static const char *refused[] = {"\n", "abc", "-2", "2147483648", "1x"};
+    for (int i = 3; i < 5; i++) {
+        char path[96];
+        snprintf(path, sizeof path, "/proc/sys/kernel/%s", names[i]);
+        int fd = open(path, O_WRONLY | O_CLOEXEC);
+        printf("%s: refused", names[i]);
+        for (int j = 0; j < 5; j++) {
+            long n = pwrite(fd, refused[j], strlen(refused[j]), 0);
+            printf(" %ld", n < 0 ? -errno : n);
+        }
+        printf("\n");
+        if (fd >= 0) close(fd);
+    }
     fflush(stdout);
     pid_t other = child();
     if (other == 0) {
         if (setgroups(0, NULL) || setresgid(65534, 65534, 65534) || setresuid(65534, 65534, 65534)) _exit(90);
-        for (int i = 0; i < 3; i++) {
+        for (int i = 0; i < 5; i++) {
             char path[96];
             snprintf(path, sizeof path, "/proc/sys/kernel/%s", names[i]);
             errno = 0;

@@ -2463,16 +2463,16 @@ impl Processes {
     }
     /// The thread group of the live thread named by its ID, in any process,
     /// as `find_task_by_vpid` finds it.
-    /// The bandwidth every live deadline thread takes, but thread `tid` of
-    /// `group`.
-    fn deadline_bandwidth(&self, group: &Arc<ThreadGroup>, tid: u32) -> u64 {
+    /// The bandwidth every live deadline thread takes, but `except`'s, a
+    /// thread of a group.
+    pub(crate) fn deadline_bandwidth(&self, except: Option<(&Arc<ThreadGroup>, u32)>) -> u64 {
         let entries = self.entries.lock().unwrap_or_else(PoisonError::into_inner);
         entries
             .values()
             .filter(|entry| entry.status.is_none())
             .map(|entry| {
-                let except = Arc::ptr_eq(&entry.group, group).then_some(tid);
-                entry.group.deadline_bandwidth(except)
+                let except = except.filter(|(group, _)| Arc::ptr_eq(&entry.group, group));
+                entry.group.deadline_bandwidth(except.map(|(_, tid)| tid))
             })
             .sum()
     }
@@ -4628,7 +4628,7 @@ impl Kernel {
     }
     /// Decides and makes a change of scheduling attributes
     /// ([`scheduling::set`]), with the deadline capacity of the machine's
-    /// CPUs ([`scheduling::deadline_capacity`]).
+    /// CPUs ([`scheduling::RtShare::deadline_capacity`]).
     fn apply_sched(
         &self,
         thread: &Thread,
@@ -4649,7 +4649,12 @@ impl Kernel {
             every_cpu,
             base_slice: crate::syscalls::scheduler_slice(&*self.host).slice,
         };
-        let others_bandwidth = self.processes.deadline_bandwidth(&target.group, target.tid);
+        // Held until the change is made ([`crate::sysctl::Machine`]).
+        let share = self.processes.sysctls.rt_share();
+        let capacity = share.deadline_capacity(cpus);
+        let others_bandwidth = self
+            .processes
+            .deadline_bandwidth(Some((&target.group, target.tid)));
         let may_nice = caller.capable(crate::credentials::CAP_SYS_NICE);
         let now = self.host.clock(ClockId::Monotonic).unwrap_or(0);
         let cpu = target.group.last_thread_cpu(target.tid).unwrap_or(0);
@@ -4657,18 +4662,14 @@ impl Kernel {
         // thread's attributes (a write of its timer slack) comes between.
         let change = target.group.change_sched(target.tid, |sched| {
             decided.sched = *sched;
-            let change = scheduling::set(
-                &decided,
-                attr,
-                may_nice,
-                others_bandwidth,
-                scheduling::deadline_capacity(cpus),
-            )?;
+            let change = scheduling::set(&decided, attr, may_nice, others_bandwidth, capacity)?;
             let mut change = change;
             let deadline = change.sched.dl_set_from(sched, now, cpu);
             *sched = change.sched;
             Ok::<_, Errno>((change, deadline))
-        })?;
+        });
+        drop(share);
+        let change = change?;
         let (change, deadline) = change;
         target
             .group

@@ -1978,7 +1978,8 @@ master の動作を確かめており、本物のカーネルとは比べてい�
   既定に戻す -1 を受け付け、ほかは Linux master と同じく `EINVAL` です。デッドラインのタスクは Linux master と
   同じく受け入れます。特権のある呼び出し元でも、スレッドのマスクがすべての CPU を含むこと
   （でなければ `EPERM`）、fair server が 5% を取るので、全部のタスクで各 CPU の 95% までに
-  収まること（でなければ `EBUSY`）です。
+  収まること（でなければ `EBUSY`）です。この割合は `/proc/sys/kernel/sched_rt_runtime_us` と
+  `sched_rt_period_us` で変わり、runtime が -1 ならどちらも調べません。
   `sched_getscheduler`、`sched_getparam`、`sched_getattr` は、どのプロセスのスレッドでも
   それを返します。`sched_getattr` は、通常のポリシーなら nice 値と、スライスを
   `sched_runtime` として返します。構造体より大きいバッファーの残りは、Linux 6.13
@@ -1986,7 +1987,7 @@ master の動作を確かめており、本物のカーネルとは比べてい�
   同じくそれを継ぎます。リセットのフラグがあれば、リアルタイムやデッドラインのタスクの
   子は通常のタスクになり、nice 値は 0、フラグはなくなります。デッドラインのタスクは
   fork できません（`EAGAIN`）。`sched_setaffinity` は、デッドラインのスレッドには
-  すべての CPU を残させます（`EBUSY`）。ホストはどのゲストのスレッドも通常のスレッドと
+  すべての CPU を残させます（`EBUSY`）。ただし、上の runtime が -1 なら残させません。ホストはどのゲストのスレッドも通常のスレッドと
   して動かします。`sched_get_priority_max` と `sched_get_priority_min` は、Linux と同じく
   `SCHED_FIFO` と `SCHED_RR` で 99 と 1、ほかのポリシーで 0 です。
   `sched_rr_get_interval` は、`SCHED_RR` なら 100 ms、`SCHED_FIFO` と `SCHED_DEADLINE` なら
@@ -5673,7 +5674,11 @@ master の動作を確かめており、本物のカーネルとは比べてい�
   と同じく、`CAP_SYS_ADMIN` のある書き手から（ほかの何よりも先に `EPERM` で、空の書き込みや
   先頭より後ろへの書き込みでも同じです）0 から 2 まで（`EINVAL`）を
   取り、いったん 1 になるとほかの値を取りません（`EPERM`）。`perf_event_open` と `bpf` は
-  そのときの値を確かめます。`shm_rmid_forced`（0 か 1。持ち主と書ける者は上限と同じ）を
+  そのときの値を確かめます。同じく root のファイルの `sched_rt_period_us`（1 以上の `int`）と
+  `sched_rt_runtime_us`（制限なしの -1 から period まで。最初は master と同じくどちらも 1000000）は、
+  デッドラインのタスクが各 CPU で取れる割合です。書いた後の割合に、いまあるデッドラインのタスクと
+  各 CPU の fair server（5%）が収まらない書き込みは `EBUSY` です。ここでは、制限なしは各 CPU の
+  全部と数えます。拒まれた書き込みは、どちらのファイルも変えません。`shm_rmid_forced`（0 か 1。持ち主と書ける者は上限と同じ）を
   設定すると、Linux の `shm_close` と `exit_shm` と同じく、セグメントは最後に外れたときに
   消え、作ったスレッドが一度もつながなかったものは、そのスレッドが終わるか名前空間を
   離れたときに消えます。設定したときには、どのマッピングにもない孤児のセグメントを

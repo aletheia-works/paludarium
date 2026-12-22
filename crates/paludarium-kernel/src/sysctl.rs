@@ -598,6 +598,11 @@ pub(crate) enum Kernel {
     PerfEventParanoid,
     Sem,
     SemNextId,
+    /// `kernel.sched_rt_period_us` and `kernel.sched_rt_runtime_us`
+    /// (`kernel/sched/rt.c`), the machine's `int`s: the share of each CPU
+    /// that real-time and deadline tasks may take ([`Machine::rt_share`]).
+    SchedRtPeriodUs,
+    SchedRtRuntimeUs,
     ShmNextId,
     ShmRmidForced,
     Shmall,
@@ -670,7 +675,7 @@ pub(crate) enum Kernel {
 
 /// The `/proc/sys/kernel` files by name, in the order Linux lists them (by
 /// name).
-const KERNEL: [(&[u8], Entry); 28] = [
+const KERNEL: [(&[u8], Entry); 30] = [
     (b"arch", Entry::Uts(Uts::Arch)),
     (b"auto_msgmni", Entry::Kernel(Kernel::AutoMsgmni)),
     (b"cap_last_cap", Entry::Constant(Constant::CapLastCap)),
@@ -702,6 +707,14 @@ const KERNEL: [(&[u8], Entry); 28] = [
         Entry::Kernel(Kernel::PerfEventParanoid),
     ),
     (b"pid_max", Entry::PidMax),
+    (
+        b"sched_rt_period_us",
+        Entry::Kernel(Kernel::SchedRtPeriodUs),
+    ),
+    (
+        b"sched_rt_runtime_us",
+        Entry::Kernel(Kernel::SchedRtRuntimeUs),
+    ),
     (b"sem", Entry::Kernel(Kernel::Sem)),
     (b"sem_next_id", Entry::Kernel(Kernel::SemNextId)),
     (b"shm_next_id", Entry::Kernel(Kernel::ShmNextId)),
@@ -826,6 +839,8 @@ impl Kernel {
                 | Self::PerfEventMlockKb
                 | Self::PerfEventParanoid
                 | Self::UnprivilegedBpfDisabled
+                | Self::SchedRtPeriodUs
+                | Self::SchedRtRuntimeUs
                 | Self::LeasesEnable
                 | Self::LeaseBreakTime
                 | Self::DirNotifyEnable
@@ -873,6 +888,10 @@ pub(crate) struct Machine {
     perf_event_mlock_kb: AtomicI32,
     perf_event_paranoid: AtomicI32,
     unprivileged_bpf_disabled: AtomicI32,
+    /// `kernel.sched_rt_runtime_us` and `kernel.sched_rt_period_us`. Whoever
+    /// admits a deadline task holds this until it is one, so that no write
+    /// finds the tasks fitting in a share they are about to outgrow.
+    rt_share: Mutex<crate::scheduling::RtShare>,
     unprivileged_userfaultfd: AtomicI32,
     /// `vm.overcommit_memory`, 0 at first (`OVERCOMMIT_GUESS`).
     overcommit_memory: AtomicI32,
@@ -927,6 +946,7 @@ impl Default for Machine {
             perf_event_mlock_kb: AtomicI32::new(crate::perf::MLOCK_KB),
             perf_event_paranoid: AtomicI32::new(crate::perf::PARANOID),
             unprivileged_bpf_disabled: AtomicI32::new(crate::bpf::UNPRIVILEGED_DISABLED),
+            rt_share: Mutex::default(),
             unprivileged_userfaultfd: AtomicI32::new(0),
             overcommit_memory: AtomicI32::new(0),
             overcommit_ratio: AtomicI32::new(50),
@@ -1083,6 +1103,10 @@ impl Machine {
     /// in only an ancestor, a ptracer the target named or one with
     /// `CAP_SYS_PTRACE` in its user namespace, 2 only the last, and 3 no one
     /// (`yama_ptrace_access_check`, `yama_ptrace_traceme`).
+    /// `kernel.sched_rt_runtime_us` and `kernel.sched_rt_period_us`.
+    pub(crate) fn rt_share(&self) -> MutexGuard<'_, crate::scheduling::RtShare> {
+        self.rt_share.lock().unwrap_or_else(PoisonError::into_inner)
+    }
     pub(crate) fn ptrace_scope(&self) -> i32 {
         self.ptrace_scope.load(Ordering::SeqCst)
     }
@@ -1118,6 +1142,8 @@ impl Machine {
             _ => {}
         }
         line(match file {
+            Kernel::SchedRtPeriodUs => self.rt_share().period,
+            Kernel::SchedRtRuntimeUs => self.rt_share().runtime,
             Kernel::SuidDumpable => self.suid_dumpable(),
             Kernel::ProtectedHardlinks => self.protected_hardlinks.load(Ordering::SeqCst),
             Kernel::ProtectedFifos => self.protected_fifos.load(Ordering::SeqCst),
@@ -2003,6 +2029,8 @@ fn kernel_line(ipc: &Namespace, file: Kernel) -> Vec<u8> {
         | Kernel::PerfEventMlockKb
         | Kernel::PerfEventParanoid
         | Kernel::UnprivilegedBpfDisabled
+        | Kernel::SchedRtPeriodUs
+        | Kernel::SchedRtRuntimeUs
         | Kernel::LeasesEnable
         | Kernel::LeaseBreakTime
         | Kernel::DirNotifyEnable
@@ -2099,6 +2127,8 @@ fn kernel_write(ipc: &Namespace, file: Kernel, buf: &[u8]) -> Result<usize, Errn
         | Kernel::PerfEventMlockKb
         | Kernel::PerfEventParanoid
         | Kernel::UnprivilegedBpfDisabled
+        | Kernel::SchedRtPeriodUs
+        | Kernel::SchedRtRuntimeUs
         | Kernel::LeasesEnable
         | Kernel::LeaseBreakTime
         | Kernel::DirNotifyEnable
@@ -2484,6 +2514,14 @@ pub(crate) fn open(
             Writers::Owner(owner(c).0),
         ),
         // The machine's: root's, which only root may open to write.
+        Entry::Kernel(file @ (Kernel::SchedRtPeriodUs | Kernel::SchedRtRuntimeUs)) => (
+            Value::RtShare(
+                Arc::downgrade(c.processes),
+                crate::cpus::online_count(c.host),
+                file,
+            ),
+            Writers::Root,
+        ),
         Entry::Kernel(file) if !file.ipc() => (
             Value::Machine(Arc::clone(&c.processes.sysctls), file),
             Writers::Root,
@@ -2717,6 +2755,10 @@ enum Value {
     /// handed out in turn (`kernel.ns_last_pid`), which the processes keep
     /// for the first ([`calling_pid_space`]).
     NsLastPid(Weak<crate::processes::Processes>),
+    /// The machine's `kernel.sched_rt_period_us` or
+    /// `kernel.sched_rt_runtime_us`, with the processes, whose deadline
+    /// tasks a write must leave room for, and how many CPUs they have.
+    RtShare(Weak<crate::processes::Processes>, usize, Kernel),
     /// How many of an item each user of a user namespace may have: that of
     /// who opened it, or the first.
     User(Arc<Ledger>, Arc<Namespace>, Item),
@@ -3101,6 +3143,10 @@ impl Value {
             Self::Keys(limits, file) => keys_line(limits, *file),
             Self::Kernel(ipc, file) => kernel_line(ipc, *file),
             Self::Machine(machine, file) => machine.line(*file),
+            Self::RtShare(processes, _, file) => {
+                let processes = processes.upgrade().ok_or(Errno(3))?;
+                processes.sysctls.line(*file)
+            }
             Self::Net(net) => net_line(&net.network, net.file),
             Self::DropCaches(machine, _) => line(machine.drop_caches()),
             Self::PidMax(pid) => line(pid.pid_max() as i32),
@@ -3194,6 +3240,22 @@ impl Value {
                 let (processes, pid) = calling_pid_space(processes)?;
                 let (value, consumed) = parse(buf, Some((0, pid.pid_max() as i32)))?;
                 processes.set_last_pid(&pid, value as u32);
+                Ok(consumed)
+            }
+            // `sched_rt_handler`: the share the write leaves is checked as a
+            // whole, and refused leaves both files as they were.
+            Self::RtShare(processes, cpus, file) => {
+                let processes = processes.upgrade().ok_or(Errno(3))?;
+                let (value, consumed) = parse(buf, None)?;
+                let mut share = processes.sysctls.rt_share();
+                let mut new = *share;
+                if *file == Kernel::SchedRtRuntimeUs {
+                    new.runtime = value;
+                } else {
+                    new.period = value;
+                }
+                new.check(*cpus, processes.deadline_bandwidth(None))?;
+                *share = new;
                 Ok(consumed)
             }
             Self::User(ledger, user, item) => {
@@ -3338,6 +3400,15 @@ impl SettingFile {
         let mut position = self.position();
         if let Value::Uts(uts) = &self.value {
             return uts.write(buf, &mut position);
+        }
+        // `sched_rt_handler` checks the share after a write that sets
+        // nothing too.
+        if let Value::RtShare(processes, cpus, _) = &self.value
+            && (buf.is_empty() || *position != 0)
+        {
+            let processes = processes.upgrade().ok_or(Errno(3))?;
+            let share = processes.sysctls.rt_share();
+            share.check(*cpus, processes.deadline_bandwidth(None))?;
         }
         if buf.is_empty() {
             return Ok(0);
@@ -3827,7 +3898,7 @@ mod tests {
             lookup(b"/proc/sys/vm/max_map_count", None),
             Some(Entry::Kernel(Kernel::MaxMapCount))
         );
-        assert_eq!(entries_of(Directory::Kernel, None).len(), 34);
+        assert_eq!(entries_of(Directory::Kernel, None).len(), 36);
         assert_eq!(
             lookup(b"/proc/sys/kernel/keys", None),
             Some(Entry::Directory(Directory::Keys))

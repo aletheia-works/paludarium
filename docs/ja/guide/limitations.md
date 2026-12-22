@@ -1896,10 +1896,13 @@ paludarium は、まだ若いプロジェクトです。次のことは、今は
   切れたのを見つけたスレッドへ送り、待っているスレッドが先に見つけたときはリーダーへ送ります。
   Linux の `posixtimer_get_target` は、割り込んだときに動いているプロセスのスレッドへ送り、
   それはタイマーを設定した CPU と、各スレッドが動く CPU で決まります。
-- **リアルタイムとデッドラインのタスクの取り分（実装中）**：デッドラインのタスクが各 CPU で
-  取れる割合を決める `/proc/sys/kernel/sched_rt_runtime_us` と `sched_rt_period_us` も、
-  各 CPU がそこから残す分を決める debugfs の `sched/fair_server` もありません。取り分は
-  Linux master の既定値のものです。`/proc/sys/kernel` の 2 つのファイルは実装中です。
+- **デッドラインのタスクの取り分の一部**：各 CPU がデッドラインのタスクから残す分を決める
+  debugfs の `sched/fair_server` はありません。残す分は Linux の既定の 5% です。次は実装中です。
+  Linux 7.4 では、終了したタスクやポリシーを変えたタスクは、使った runtime が取り分の時間に
+  見合う時刻（0-lag 時刻）まで、割合に数えられたままです。その時刻の後、寝ている間にほかの
+  タスクが通常のタスクに戻したタスクは、`/proc/sys/kernel/sched_rt_runtime_us` か
+  `sched_rt_period_us` を何かが読むか書くまで数えられます。ここではどちらもすぐに
+  数えなくなるので、Linux が `EBUSY` を返すところで、ほかのタスクを受け入れることがあります。
 - **デッドラインのタスク**：`SCHED_DEADLINE` のタスクの runtime と期限は、Linux と同じように
   動きます。使った CPU 時間は runtime から引かれます。runtime を使い切るたびに、期限は
   1 period 進みます。残りの runtime に間に合わない時刻に起きると、新しい period が始まります。

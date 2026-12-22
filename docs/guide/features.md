@@ -2291,7 +2291,9 @@ kernel.
   other is `EINVAL`, as on Linux master), and admits a
   deadline task as Linux master does: only a thread whose mask has every CPU,
   a privileged caller's too (`EPERM`), and as long as all of them take no more
-  than 95% of each CPU, as its fair server keeps 5% (`EBUSY`).
+  than 95% of each CPU, as its fair server keeps 5% (`EBUSY`);
+  `/proc/sys/kernel/sched_rt_runtime_us` and `sched_rt_period_us` change that
+  share, and with a runtime of -1 neither is asked.
   `sched_getscheduler`, `sched_getparam` and `sched_getattr` report them, for a
   thread of any process; `sched_getattr` gives a normal policy's nice value
   and its slice as `sched_runtime`, and fills a buffer larger than the
@@ -2299,7 +2301,7 @@ kernel.
   Linux's `sched_fork` has it: with the reset flag a real-time or deadline
   task's child is a normal one with nice 0 and no flag, and a deadline task
   may not fork (`EAGAIN`); `sched_setaffinity` keeps every CPU for a
-  deadline thread (`EBUSY`). The host still runs every guest thread as a
+  deadline thread (`EBUSY`), unless that runtime is -1. The host still runs every guest thread as a
   normal one. `sched_get_priority_max` and `sched_get_priority_min` give
   Linux's 99 and 1 for `SCHED_FIFO` and `SCHED_RR` and 0 for the other
   policies. `sched_rr_get_interval` gives 100 ms under `SCHED_RR`, 0 under
@@ -6747,7 +6749,13 @@ kernel.
   from a writer with `CAP_SYS_ADMIN` (`EPERM` before anything else, so also
   for an empty write or one past the start), and once 1 it takes no
   other value (`EPERM`), as Linux's `bpf_unpriv_handler`; `perf_event_open`
-  and `bpf` check what they are now. `shm_rmid_forced` (0 or 1, owned and
+  and `bpf` check what they are now. `sched_rt_period_us` (`int` from 1)
+  and `sched_rt_runtime_us` (from -1, no limit, to the period; both 1000000
+  at first, as in master), also root's, are the share of each CPU that
+  deadline tasks may take: a write is `EBUSY` when the deadline tasks there
+  are and each CPU's fair server (5%) do not fit in the share it would leave,
+  where no limit counts as the whole of each CPU, and a refused one changes
+  neither file. `shm_rmid_forced` (0 or 1, owned and
   written as the limits) makes a segment go at its last detach and those
   its maker never attached go when it exits or leaves the namespace, as
   Linux's `shm_close` and `exit_shm` do; setting it removes the orphans no

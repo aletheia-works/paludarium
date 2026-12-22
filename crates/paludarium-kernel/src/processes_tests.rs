@@ -13385,6 +13385,86 @@ mod id_reuse {
         assert_eq!(read(&mut i, &mut it, &im, PID_MAX), b"301\n");
         assert_eq!(read(&mut k, &mut t, &m, PID_MAX), b"5000\n");
     }
+    /// A refused write leaves both files as they were; without a limit a
+    /// deadline thread may leave CPUs and then keeps the limit from coming
+    /// back only while there is no room for it.
+    #[test]
+    fn sched_rt_files_bound_the_deadline_threads_and_hold_those_there_are() {
+        const RUNTIME: &str = "/proc/sys/kernel/sched_rt_runtime_us";
+        const PERIOD: &str = "/proc/sys/kernel/sched_rt_period_us";
+        let (mut k, mut t, m) = setup();
+        let busy = e(Errno(16));
+        for path in [RUNTIME, PERIOD] {
+            assert_eq!(read(&mut k, &mut t, &m, path), b"1000000\n");
+        }
+        for (path, text, expected) in [
+            (RUNTIME, "x", e(Errno::EINVAL)),
+            (RUNTIME, "-2", e(Errno::EINVAL)),
+            (RUNTIME, "1000001", e(Errno::EINVAL)),
+            (RUNTIME, "0", busy),
+            (PERIOD, "0", e(Errno::EINVAL)),
+            (PERIOD, "999999", e(Errno::EINVAL)),
+            (PERIOD, "2147483647", busy),
+        ] {
+            let wrote = write(&mut k, &mut t, &m, path, text);
+            assert_eq!(wrote, expected, "{path} {text}");
+            assert_eq!(read(&mut k, &mut t, &m, RUNTIME), b"1000000\n");
+            assert_eq!(read(&mut k, &mut t, &m, PERIOD), b"1000000\n");
+        }
+        // `sched_setattr` of 90% of a CPU.
+        let deadline = |k: &mut Kernel, t: &mut Thread, pid: u64| {
+            let attr: [u64; 6] = [48 | 6 << 32, 0, 0, 90_000_000, 100_000_000, 0];
+            for (at, word) in (DATA + 0x400..).step_by(8).zip(attr) {
+                m.write_u64(GuestAddr(at), word).unwrap();
+            }
+            syscall(k, t, &m, 314, [pid, DATA + 0x400, 0, 0, 0, 0])
+        };
+        // 5% of each CPU, which its fair server takes.
+        assert_eq!(write(&mut k, &mut t, &m, RUNTIME, "50000"), 5);
+        assert_eq!(write(&mut k, &mut t, &m, RUNTIME, ""), 0);
+        assert_eq!(deadline(&mut k, &mut t, 0), busy);
+        assert_eq!(write(&mut k, &mut t, &m, RUNTIME, "-1"), 2);
+        assert_eq!(read(&mut k, &mut t, &m, RUNTIME), b"-1\n");
+        assert_eq!(deadline(&mut k, &mut t, 0), 0);
+        // Its place on every CPU is not asked for while there is no limit.
+        if k.host.cpu_count() > 1 {
+            m.write_u64(GuestAddr(DATA + 0x400), 1).unwrap();
+            let one = [0, 8, DATA + 0x400, 0, 0, 0];
+            assert_eq!(syscall(&mut k, &mut t, &m, 203, one), 0);
+            assert_eq!(write(&mut k, &mut t, &m, RUNTIME, "1000000"), 7);
+            assert_eq!(syscall(&mut k, &mut t, &m, 203, one), busy);
+        }
+        // It does not fit in what the fair servers leave of this.
+        assert_eq!(write(&mut k, &mut t, &m, RUNTIME, "50000"), busy);
+        assert_eq!(write(&mut k, &mut t, &m, PERIOD, "20000000"), busy);
+        // Without a limit there may be more than the CPUs have, which every
+        // write is refused for then, one that sets nothing too.
+        assert_eq!(write(&mut k, &mut t, &m, RUNTIME, "-1"), 2);
+        // A deadline thread does not fork: `sched_setscheduler` to 0.
+        m.write_u64(GuestAddr(DATA + 0x400), 0).unwrap();
+        let normal = [0, 0, DATA + 0x400, 0, 0, 0];
+        assert_eq!(syscall(&mut k, &mut t, &m, 144, normal), 0);
+        let children: Vec<_> = (0..2 * k.host.cpu_count())
+            .map(|_| fork(&mut k, &mut t, &m))
+            .collect();
+        for (_, child, _) in &children {
+            assert_eq!(deadline(&mut k, &mut t, u64::from(child.tid)), 0);
+        }
+        for text in ["", "-1", "1000000"] {
+            assert_eq!(write(&mut k, &mut t, &m, RUNTIME, text), busy, "{text}");
+        }
+        assert_eq!(write(&mut k, &mut t, &m, RUNTIME, "x"), e(Errno::EINVAL));
+        put_path(&m, PERIOD);
+        let fd = syscall(&mut k, &mut t, &m, 2, [DATA, 1, 0, 0, 0, 0]);
+        let past = [fd, DATA, 1, 3, 0, 0];
+        assert_eq!(syscall(&mut k, &mut t, &m, 18, past), busy);
+        drop(children);
+        // Only root opens them to write.
+        t.state.credentials.euid = 1000;
+        t.state.credentials.fsuid = 1000;
+        t.state.credentials.effective = 0;
+        assert_eq!(write(&mut k, &mut t, &m, RUNTIME, "-1"), e(Errno::EACCES));
+    }
     #[test]
     fn ns_last_pid_moves_the_next_id_and_asks_the_writer_to_restore() {
         let (mut k, mut t, m) = setup();

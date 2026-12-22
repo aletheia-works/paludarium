@@ -10191,8 +10191,16 @@ enum Holder {
     Stream(std::sync::Weak<Link>, usize, (u64, u64)),
     Datagram(std::sync::Weak<PageHold>),
 }
+#[cfg(test)]
+thread_local! {
+    /// How many holders this thread's fragments looked at.
+    pub(crate) static HOLDERS_LOOKED_AT: std::cell::Cell<usize> =
+        const { std::cell::Cell::new(0) };
+}
 impl Holder {
     fn holds(&self) -> bool {
+        #[cfg(test)]
+        HOLDERS_LOOKED_AT.with(|n| n.set(n.get() + 1));
         match self {
             Self::Stream(link, side, (first, end)) => link.upgrade().is_some_and(|link| {
                 link.holds(*side, *end) || link.stamps_hold(*side, (*first, *end))
@@ -10211,11 +10219,27 @@ impl Holder {
 /// starts it again (`skb_page_frag_refill`). Linux frees a received buffer
 /// only once it is read whole, which is taken here as its last byte being
 /// read.
+///
+/// A holder that no longer holds the page never holds it again (what was
+/// read and acknowledged stays so, and a dropped buffer stays dropped), so
+/// such holders are dropped only once the list has doubled, not on every
+/// copy, and each connection side's holder is found through `streams`: a
+/// thread that sends on many connections does not look at all of them on
+/// every send.
 #[derive(Default)]
 pub(crate) struct PageFragment {
     offset: Option<u64>,
     holders: Vec<Holder>,
+    /// Where each connection side's holder is in `holders`, by its link's
+    /// address and the side.
+    streams: std::collections::HashMap<(usize, usize), usize>,
+    /// How long `holders` may grow before those that no longer hold the
+    /// page are dropped.
+    prune_at: usize,
 }
+/// The fewest holders kept before any that no longer hold the page are
+/// dropped.
+const PRUNE_FROM: usize = 16;
 /// A new task starts with no page (`copy_process`).
 impl Clone for PageFragment {
     fn clone(&self) -> Self {
@@ -10241,7 +10265,8 @@ impl PageFragment {
     /// Where the next copy goes in the page: after the bytes copied there
     /// while a buffer holds it, else at its start.
     pub(crate) fn start(&self) -> u64 {
-        let held = self.holders.iter().any(Holder::holds);
+        // The newest holders are the likeliest to hold it still.
+        let held = self.holders.iter().rev().any(Holder::holds);
         self.offset.filter(|_| held).unwrap_or(0)
     }
     /// A send from `page` copied pieces that leave the fragment at
@@ -10253,22 +10278,23 @@ impl PageFragment {
         (link, side, end): (&Arc<Link>, usize, u64),
     ) {
         self.moved(page, (after, new));
-        let this = self.holders.iter_mut().find_map(|holder| match holder {
-            Holder::Stream(held, held_side, (_, held_end))
-                if *held_side == side && std::ptr::eq(held.as_ptr(), Arc::as_ptr(link)) =>
-            {
-                Some(held_end)
+        // Its bytes in this page: those after where the send began in it,
+        // and with them those of its holder there that still holds it.
+        let mut first = end - (after - if new { 0 } else { page });
+        let key = (Arc::as_ptr(link) as usize, side);
+        let holder = |first| Holder::Stream(Arc::downgrade(link), side, (first, end));
+        match self.streams.get(&key) {
+            Some(&at) => {
+                if let Holder::Stream(_, _, (held_first, _)) = &self.holders[at]
+                    && self.holders[at].holds()
+                {
+                    first = *held_first;
+                }
+                self.holders[at] = holder(first);
             }
-            _ => None,
-        });
-        match this {
-            Some(held_end) => *held_end = end,
             None => {
-                // Its bytes in this page: those after where the send began
-                // in it.
-                let first = end - (after - if new { 0 } else { page });
-                self.holders
-                    .push(Holder::Stream(Arc::downgrade(link), side, (first, end)));
+                self.streams.insert(key, self.holders.len());
+                self.holders.push(holder(first));
             }
         }
     }
@@ -10292,8 +10318,17 @@ impl PageFragment {
     fn moved(&mut self, page: u64, (after, new): (u64, bool)) {
         if new || page == 0 {
             self.holders.clear();
-        } else {
+            self.streams.clear();
+            self.prune_at = PRUNE_FROM;
+        } else if self.holders.len() >= self.prune_at.max(PRUNE_FROM) {
             self.holders.retain(Holder::holds);
+            self.streams.clear();
+            for (at, holder) in self.holders.iter().enumerate() {
+                if let Holder::Stream(link, side, _) = holder {
+                    self.streams.insert((link.as_ptr() as usize, *side), at);
+                }
+            }
+            self.prune_at = (2 * self.holders.len()).max(PRUNE_FROM);
         }
         self.offset = Some(after);
     }

@@ -29255,6 +29255,52 @@ fn a_tcp_send_goes_on_in_the_page_its_thread_left_while_it_is_held() {
     }
 }
 
+/// A thread that sends on many connections whose bytes are not yet read
+/// does not look at every one of them on each send: what no longer holds
+/// its page fragment is dropped once their list has doubled, and each
+/// connection's own is found at once. The page is still held while any
+/// bytes wait, and starts again once all are read.
+#[test]
+fn a_thread_sending_on_many_connections_looks_at_few_of_their_holders() {
+    const CONNECTIONS: u64 = 64;
+    let mut f = fixture();
+    f.kernel = Kernel::new(f.host.clone()).with_network(crate::NetworkPolicy::new());
+    let at = DATA + 0x400;
+    let mut name = [0; 16];
+    name[0] = 2;
+    name[4..8].copy_from_slice(&[127, 0, 0, 1]);
+    let l = f.ret(41, &[2, 1, 0]);
+    f.mem.write(GuestAddr(at), &name).unwrap();
+    assert_eq!(f.ret(49, &[l, at, 16]), 0);
+    f.mem
+        .write(GuestAddr(at + 16), &16u32.to_le_bytes())
+        .unwrap();
+    assert_eq!(f.ret(51, &[l, at, at + 16]), 0);
+    assert_eq!(f.ret(50, &[l, CONNECTIONS]), 0);
+    let mut pairs = Vec::new();
+    for _ in 0..CONNECTIONS {
+        let client = f.ret(41, &[2, 1, 0]);
+        assert_eq!(f.ret(42, &[client, at, 16]), 0);
+        let server = f.ret(43, &[l, 0, 0]);
+        assert!((server as i64) >= 0);
+        pairs.push((client, server));
+    }
+    let base = f.ret(9, &[0, 0x1000, 3, 0x22, u64::MAX, 0]);
+    let looked_at = || crate::inet::HOLDERS_LOOKED_AT.with(std::cell::Cell::get);
+    let before = looked_at();
+    for &(client, _) in &pairs {
+        assert_eq!(f.ret(44, &[client, base, 10, 0, 0, 0]), 10);
+    }
+    let looked = looked_at() - before;
+    // Every holder on every send would be about 64 * 63 / 2.
+    assert!(looked < 4 * CONNECTIONS as usize, "{looked}");
+    assert!(f.thread.state.fragment.start() > 0);
+    for &(_, server) in &pairs {
+        assert_eq!(f.ret(45, &[server, base + 0x800, 10, 0, 0, 0]), 10);
+    }
+    assert_eq!(f.thread.state.fragment.start(), 0);
+}
+
 /// A UDP datagram whose packet's head would be too long for one buffer
 /// copies its bytes into its thread's page fragment, and holds it while it
 /// waits to be read, as a TCP send does: a TCP send that faults after it

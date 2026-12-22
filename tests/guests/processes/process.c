@@ -56527,9 +56527,16 @@ int main(int argc, char **argv) {
         result("thread-pidfd-signal", syscall(SYS_pidfd_send_signal, tfd, SIGUSR2, NULL, 0));
         watch.revents = 0;
         result("thread-pidfd-exit", poll(&watch, 1, -1));
-        result("thread-pidfd-exit-events", watch.revents);
+        /* Linux wakes the poll once the thread is a zombie, and hangs the
+           pidfd up only as it reaps it: a poll in between gives POLLIN
+           alone, even after the join. The wait is bounded. */
         void *code = NULL;
         if (pthread_join(target, &code)) return 137;
+        for (int i = 0; i < 5000 && !(watch.revents & POLLHUP); i++) {
+            usleep(1000);
+            poll(&watch, 1, 0);
+        }
+        result("thread-pidfd-exit-events", watch.revents);
         result("thread-pidfd-code", (long)code);
         sigpending(&pending);
         result("thread-pidfd-not-own", sigismember(&pending, SIGUSR2));

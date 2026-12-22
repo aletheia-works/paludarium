@@ -27,35 +27,46 @@ pub mod fuzzing {
         super::emit::emit(&block)
     }
 
-    /// Exercises cache insert/hit/stale/invalidation with bounded keys.
+    /// Exercises cache insert/hit/stale/invalidation/eviction with bounded
+    /// keys, more than the cache holds, against a list by last use.
     pub fn cache(bytes: &[u8]) {
-        let cache = super::cache::EpochCache::new(1024);
-        let mut expected = std::collections::BTreeMap::new();
+        const LIMIT: usize = 8;
+        let cache = super::cache::EpochCache::new(LIMIT);
+        // Key and generation, the least recently used first.
+        let mut expected: Vec<((u64, u64), u64)> = Vec::new();
         for row in bytes.as_chunks::<4>().0.iter().take(512) {
             let space = u64::from(row[1] & 3);
             let rip = u64::from(row[2]) * 4096;
             let generation = u64::from(row[3]);
+            let key = (space, rip);
+            let held = expected.iter().position(|&(other, _)| other == key);
             match row[0] % 3 {
                 0 => {
                     assert!(cache.insert(space, rip, generation, 1, generation));
-                    expected.insert((space, rip), generation);
+                    if let Some(index) = held {
+                        expected.remove(index);
+                    } else if expected.len() == LIMIT {
+                        expected.remove(0);
+                    }
+                    expected.push((key, generation));
                 }
                 1 => {
+                    let wanted = held
+                        .map(|index| expected.remove(index))
+                        .filter(|&(_, value)| value == generation);
                     let actual = cache.get(space, rip, generation);
-                    let wanted = expected
-                        .get(&(space, rip))
-                        .copied()
-                        .filter(|value| *value == generation);
-                    assert_eq!(actual, wanted);
-                    if wanted.is_none() {
-                        expected.remove(&(space, rip));
-                    }
+                    assert_eq!(actual, wanted.map(|(_, value)| value));
+                    expected.extend(wanted);
                 }
                 _ => {
                     cache.invalidate(rip);
-                    expected.retain(|&(_, address), _| address != rip);
+                    expected.retain(|&((_, address), _)| address != rip);
                 }
             }
+        }
+        // What is left is what the list has, evictions included.
+        for (key, generation) in expected {
+            assert_eq!(cache.get(key.0, key.1, generation), Some(generation));
         }
     }
 }

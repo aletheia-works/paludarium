@@ -412,14 +412,15 @@ pub(crate) fn native_wait(
 }
 
 /// The sets of the host's realtime clock. On Linux a host thread reads a
-/// timerfd armed with `TFD_TIMER_CANCEL_ON_SET`, which each set cancels, so
-/// a look costs nothing and sees every set Linux counts, a resume from
-/// suspension among them. Elsewhere, and where that thread cannot start,
-/// each look compares the clocks ([`RealtimeSets::look`]).
+/// timerfd armed with `TFD_TIMER_CANCEL_ON_SET`, which each set cancels;
+/// on macOS one waits for the Mach notice of each change of the calendar
+/// clock. Either way a look costs nothing and sees every set Linux counts,
+/// a resume from suspension among them. Elsewhere, and where that thread
+/// cannot start, each look compares the clocks ([`RealtimeSets::look`]).
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn native_realtime_sets() -> &'static crate::RealtimeSets {
     static SETS: crate::RealtimeSets = crate::RealtimeSets::new();
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     {
         static WATCHED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         if *WATCHED.get_or_init(|| watch_sets(&SETS)) {
@@ -503,6 +504,93 @@ fn watch_sets(sets: &'static crate::RealtimeSets) -> bool {
         .is_ok()
 }
 
+/// Starts the host thread that notes each set of the realtime clock, as
+/// macOS sends a Mach message for each change of its calendar clock
+/// (`HOST_NOTIFY_CALENDAR_CHANGE`): a set of the time, and a wake from
+/// sleep, which stops the monotonic clock (`CLOCK_UPTIME_RAW`) but not the
+/// calendar one; false where it cannot.
+#[cfg(target_os = "macos")]
+fn watch_sets(sets: &'static crate::RealtimeSets) -> bool {
+    use std::mem::size_of;
+    // <mach/host_notify.h>, <mach/port.h>, <mach/message.h>.
+    const HOST_NOTIFY_CALENDAR_CHANGE: i32 = 0;
+    const MACH_PORT_RIGHT_RECEIVE: u32 = 1;
+    const MACH_RCV_MSG: i32 = 2;
+    const KERN_SUCCESS: i32 = 0;
+    unsafe extern "C" {
+        static mach_task_self_: u32;
+        fn mach_host_self() -> u32;
+        fn mach_port_allocate(task: u32, right: u32, name: *mut u32) -> i32;
+        fn host_request_notification(host: u32, kind: i32, port: u32) -> i32;
+        fn mach_msg(
+            message: *mut u8,
+            option: i32,
+            send_size: u32,
+            receive_size: u32,
+            receive_name: u32,
+            timeout: u32,
+            notify: u32,
+        ) -> i32;
+    }
+    // A notice is sent once for each request, which is made again as one
+    // comes, before the clocks are read: no change after the read is
+    // missed.
+    let mut port = 0;
+    // SAFETY: the task's own name is set before the program starts; the
+    // out pointer is a live u32 the call writes the new receive right's
+    // name to.
+    let allocated =
+        unsafe { mach_port_allocate(mach_task_self_, MACH_PORT_RIGHT_RECEIVE, &raw mut port) };
+    if allocated != KERN_SUCCESS {
+        return false;
+    }
+    // SAFETY: plain calls on the host's own name and the port above.
+    let host = unsafe { mach_host_self() };
+    let request = move || {
+        // SAFETY: as above.
+        let requested =
+            unsafe { host_request_notification(host, HOST_NOTIFY_CALENDAR_CHANGE, port) };
+        requested == KERN_SUCCESS
+    };
+    if !request() {
+        return false;
+    }
+    let Some((at, offset)) = read_offset() else {
+        return false;
+    };
+    sets.start(at, offset);
+    std::thread::Builder::new()
+        .name("realtime sets".into())
+        .spawn(move || {
+            // Room for the empty message and the largest trailer, aligned
+            // as a message header.
+            let mut message = [0u64; 32];
+            let size = (message.len() * size_of::<u64>()) as u32;
+            loop {
+                // SAFETY: the buffer is live, aligned and `size` bytes long;
+                // the call only receives into it, on the port above.
+                let received = unsafe {
+                    mach_msg(
+                        message.as_mut_ptr().cast(),
+                        MACH_RCV_MSG,
+                        0,
+                        size,
+                        port,
+                        0,
+                        0,
+                    )
+                };
+                if received != KERN_SUCCESS || !request() {
+                    return;
+                }
+                if let Some((at, offset)) = read_offset() {
+                    sets.note(at, offset);
+                }
+            }
+        })
+        .is_ok()
+}
+
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod tests {
     use super::*;
@@ -529,6 +617,75 @@ mod tests {
             "a set was counted while the offset moved by {} ns",
             later.abs_diff(offset)
         );
+    }
+    /// The thread that is told of the sets of the host's realtime clock
+    /// starts, from the offset as it is, and counts none while the clock
+    /// runs on.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn the_host_tells_of_the_sets_of_its_realtime_clock() {
+        let sets: &'static crate::RealtimeSets = Box::leak(Box::new(crate::RealtimeSets::new()));
+        assert!(watch_sets(sets));
+        let (_, offset) = read_offset().unwrap();
+        assert!(sets.offset().abs_diff(offset) < SKEW || sets.count() != 0);
+        std::thread::sleep(Duration::from_millis(20));
+        let (_, later) = read_offset().unwrap();
+        assert!(sets.count() == 0 || later.abs_diff(offset) >= SKEW);
+    }
+    /// Each set of the host's realtime clock is told as it is made, a set
+    /// by less than the 1 ms a comparison of the clocks needs among them,
+    /// with the offset it leaves; nothing looks at the clocks meanwhile.
+    /// It sets the clock, by an hour and by 500 µs each way, and puts it
+    /// back however it ends: run only as root on a machine made for the
+    /// run, with `PALUDARIUM_CLOCK_SETS=1`.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    #[ignore = "sets the host's realtime clock: run only as root on a throwaway machine"]
+    fn a_set_of_the_host_s_realtime_clock_is_told_as_it_is_made() {
+        /// Moves the realtime clock by `by` microseconds.
+        fn move_clock(by: i64) {
+            let now = native_clock(ClockId::Realtime).unwrap() as i64 / 1000 + by;
+            let to = libc::timeval {
+                tv_sec: (now / 1_000_000) as libc::time_t,
+                tv_usec: (now % 1_000_000) as libc::suseconds_t,
+            };
+            // SAFETY: `to` is a live timeval; no time zone is passed.
+            let set = unsafe { libc::settimeofday(&raw const to, std::ptr::null()) };
+            assert_eq!(set, 0, "settimeofday: {}", std::io::Error::last_os_error());
+        }
+        /// How far the clock was moved, put back as it is dropped.
+        struct Moved(i64);
+        impl Drop for Moved {
+            fn drop(&mut self) {
+                if self.0 != 0 {
+                    move_clock(-self.0);
+                }
+            }
+        }
+        assert_eq!(
+            std::env::var("PALUDARIUM_CLOCK_SETS").as_deref(),
+            Ok("1"),
+            "this sets the host's realtime clock"
+        );
+        let sets = native_realtime_sets();
+        let mut moved = Moved(0);
+        for by in [3_600_000_000, -3_600_000_000, 500, -500] {
+            let (count, before) = (sets.count(), sets.offset());
+            let started = Instant::now();
+            move_clock(by);
+            moved.0 += by;
+            while sets.count() == count && started.elapsed() < Duration::from_secs(1) {
+                std::thread::sleep(Duration::from_micros(100));
+            }
+            let took = started.elapsed();
+            let off = sets.offset() - before - by * 1000;
+            println!("moved {by} µs: told after {took:?}, the offset off by {off} ns");
+            assert!(sets.count() > count, "a set by {by} µs was not told");
+            assert!(
+                off.abs() < 20_000_000,
+                "a set by {by} µs left the offset off by {off} ns"
+            );
+        }
     }
     /// The monotonic clock counts from the host's boot, as Linux's does.
     #[cfg(target_os = "linux")]

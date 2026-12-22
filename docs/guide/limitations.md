@@ -1852,16 +1852,16 @@ still follow 7.0 and are moving to master
     back but do not move the clock, and the growth of `maxerror` each
     second.
   - A set of the host's realtime clock is seen as it happens only on a
-    Linux host. Elsewhere it is seen by comparing the realtime clock with
-    the monotonic one as timers are looked at, so a set by less than 1 ms
-    (2 ms in WebAssembly, whose `Date.now()` and `performance.now()` count
-    milliseconds), or by less than a thousandth of the time since the last
-    look, is not seen, where Linux cancels a `TFD_TIMER_CANCEL_ON_SET`
-    timerfd for any set. A browser tells a page of no set of its clock, so
-    WebAssembly keeps the comparison; on macOS and Windows the host's own
-    notices of a set are to be used. A POSIX timer kept on the realtime
+    Linux or macOS host. Elsewhere it is seen by comparing the realtime
+    clock with the monotonic one as timers are looked at, so a set by less
+    than 1 ms (2 ms in WebAssembly, whose `Date.now()` and
+    `performance.now()` count milliseconds), or by less than a thousandth
+    of the time since the last look, is not seen, where Linux cancels a
+    `TFD_TIMER_CANCEL_ON_SET` timerfd for any set. A browser tells a page of
+    no set of its clock, so WebAssembly keeps the comparison; on Windows
+    the host's own notices of a set are to be used. A POSIX timer kept on the realtime
     clock (an absolute one, or a relative one on `CLOCK_REALTIME_ALARM` or
-    `CLOCK_TAI`) sees a set as a Linux host tells of it; on macOS and
+    `CLOCK_TAI`) sees a set as a Linux or macOS host tells of it; on
     Windows within 10 ms, as a thread of the host's looks at the clock that
     often while one is armed; in WebAssembly, which has no such thread, as
     the process next looks at its timers, where Linux fires it as the clock

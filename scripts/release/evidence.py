@@ -408,10 +408,38 @@ def with_later_commits(notes, commits):
     return "\n\n\n".join(parts) + "\n"
 
 
+def has_section(text, version):
+    return any(heading(line, version) for line in text.splitlines())
+
+
+def saved_at(api, sha):
+    """release-notes.md at commit sha of NOTES_BRANCH, or None when that
+    commit has no such file (Release Please resets the branch to main before
+    it writes the file, so a write that failed leaves a commit without it)."""
+    tree = api.get(f"git/trees/{sha}")
+    policy.require(
+        isinstance(tree.get("tree"), list) and not tree.get("truncated"),
+        f"{NOTES_BRANCH} tree at {sha} incomplete",
+    )
+    if not any(e.get("path") == NOTES_FILE and e.get("type") == "blob" for e in tree["tree"]):
+        return None
+    found = api.get(f"contents/{NOTES_FILE}?ref={sha}")
+    policy.require(
+        found.get("type") == "file" and found.get("encoding") == "base64",
+        f"{NOTES_FILE} on {NOTES_BRANCH} is not a file's contents",
+    )
+    return base64.b64decode(found["content"]).decode()
+
+
 def saved_notes(api, pull, version):
     """The notes Release Please saved to NOTES_BRANCH for a release PR whose
     body only links to them: release-notes.md as the branch had it when the
-    PR merged, since it is rewritten for the next release PR."""
+    PR merged, since it is rewritten for the next release PR.
+
+    When the branch then had no such file with version's section (a write
+    that failed after the branch was reset to main, as on 2026-12-21), the
+    branch's earlier heads before the merge are tried, newest first, from its
+    activity: the last notes Release Please did save for this release."""
     link = f"https://github.com/{policy.REPOSITORY}/blob/{NOTES_BRANCH}/{NOTES_FILE}"
     body = pull["body"] or ""
     policy.require(
@@ -424,12 +452,24 @@ def saved_notes(api, pull, version):
         isinstance(commits, list) and len(commits) == 1,
         f"{NOTES_BRANCH} has no commit before the release PR merged",
     )
-    found = api.get(f"contents/{NOTES_FILE}?ref={commits[0]['sha']}")
-    policy.require(
-        found.get("type") == "file" and found.get("encoding") == "base64",
-        f"{NOTES_FILE} on {NOTES_BRANCH} is not a file's contents",
-    )
-    return base64.b64decode(found["content"]).decode()
+    text = saved_at(api, commits[0]["sha"])
+    if text is not None and has_section(text, version):
+        return text
+    activity = api.get(f"activity?ref=refs/heads/{NOTES_BRANCH}&direction=desc&per_page=100")
+    policy.require(isinstance(activity, list), f"{NOTES_BRANCH} activity unavailable")
+    tried = {commits[0]["sha"]}
+    for event in activity:
+        after = event.get("after") or ""
+        if event.get("timestamp", "") > pull["merged_at"] or set(after) <= {"0"}:
+            continue
+        if after in tried:
+            continue
+        tried.add(after)
+        earlier = saved_at(api, after)
+        if earlier is not None and has_section(earlier, version):
+            return earlier
+    # The notes the branch had, or none: release_notes() says what is missing.
+    return text or ""
 
 
 def release_pr_notes(api, head, version):
@@ -440,9 +480,10 @@ def release_pr_notes(api, head, version):
     release-please branch may still be pending, and head must contain its
     merge commit. Main may have moved on after the release PR was merged (when
     an earlier Publish run stopped); the commits since then are released too,
-    so they are added to the notes, as Release Please would have listed them.
-    A release too large for the PR body has its notes in NOTES_BRANCH
-    ([`saved_notes`]).
+    so they are added to the notes, as Release Please would have listed them,
+    with any that reached main before the merge but after Release Please last
+    updated the PR. A release too large for the PR body has its notes in
+    NOTES_BRANCH ([`saved_notes`]).
     """
     owner = policy.REPOSITORY.split("/")[0]
     pulls = api.get(f"pulls?state=closed&base=main&head={owner}:{RELEASE_BRANCH}&per_page=100")
@@ -462,20 +503,26 @@ def release_pr_notes(api, head, version):
         f"{len(pending):d} merged release PRs are pending (exactly one required)",
     )
     merge = pending[0]["merge_commit_sha"]
-    compare = api.get(f"compare/{merge}...{head}")
-    policy.require(
-        compare["status"] in ("ahead", "identical"),
-        "release PR #{:d} merge commit is not in {}".format(pending[0]["number"], head),
-    )
+    # The commits since the main commit Release Please last listed for the
+    # PR, its head's parent: those after the merge, and those that reached
+    # main while it could not update the PR (2026-12-21: 0.22.0 missed five).
+    compare = api.get(f"compare/{pending[0]['head']['sha']}...{head}")
     commits = compare.get("commits") or []
     policy.require(
         len(commits) == compare.get("ahead_by", 0) and len(commits) < COMPARE_LIMIT,
         f"commits after the release PR incomplete: {len(commits):d} listed",
     )
+    policy.require(
+        any(c["sha"] == merge for c in commits),
+        "release PR #{:d} merge commit is not in {}".format(pending[0]["number"], head),
+    )
     text = pending[0]["body"] or ""
-    if not any(heading(line, version) for line in text.splitlines()):
+    if not has_section(text, version):
         text = saved_notes(api, pending[0], version)
-    return with_later_commits(release_notes(text, version), commits)
+    notes = release_notes(text, version)
+    # Notes saved after the PR head was made may list some already.
+    commits = [c for c in commits if f"/commit/{c['sha']})" not in notes]
+    return with_later_commits(notes, commits)
 
 
 def main(environ=None, api=None, **kwargs):

@@ -45,8 +45,16 @@ release PR をマージするかどうかだけです。詳しい手順と、す
    `release-please--branches--main--components--paludarium--release-notes` ブランチの
    `release-notes.md` に置き、本文にはそこへのリンクだけを書きます。そのときは、release PR を
    マージした時点のそのブランチのファイルからノートを読みます。
-   前の Publish の run が止まっている間に main が進むと、公開するのは release PR の
-   マージコミットより後の main の head になります。そのときは、間に入ったコミットのうち
+   Release Please はそのブランチをまず main に合わせ、それからファイルを書くので、書き込みが
+   失敗すると（0.22.0 では GitHub が "The rule did not run because of a timeout" と答えました）
+   ブランチにファイルが残りません。そのときは、マージより前でこの版のノートを持っていた
+   いちばん新しいブランチの head（ブランチの activity から探します）のファイルを読みます。
+   Release Please のほうは、オーナーがファイルを戻すまで、push のたびに
+   "Failed to find file: release-notes.md" で止まります（戻す head はブランチの activity にあります）。
+   ノートに載っていないコミットも書き足します。前の Publish の run が止まっている間に main が
+   進んで、公開するのが release PR のマージコミットより後の main の head になったときの、
+   マージより後のコミットと、Release Please が最後に PR を更新した後（PR 自身のコミットの親より後）、
+   マージより前に main に入ったコミット（その run が失敗していた間など）です。そのうち
    `feat`、`fix`、`perf`、`revert` を、Release Please と同じ形でそれぞれの節に書き足します。
    互換を壊す変更（`!` か `BREAKING CHANGE:` の footer）は、その説明を
    `⚠ BREAKING CHANGES` の節にも書きます。

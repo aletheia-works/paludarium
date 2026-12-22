@@ -191,12 +191,22 @@ labels `autorelease: pending` and `autorelease: tagged` are managed in
 too large for the body, Release Please saves them to `release-notes.md` on
 the `release-please--branches--main--components--paludarium--release-notes`
 branch and the body only links there; the `tag` job then reads that file as
-the branch had it when the release PR merged. When the head is
-later than the merge commit, the `tag` job adds the commits between them, as
-Release Please lists them: the `feat`, `fix`, `perf` and `revert` commits in
-their sections, and the note of any breaking change (`!` or a
-`BREAKING CHANGE:` footer) under `⚠ BREAKING CHANGES`. They are released
-too, and the next release PR starts after the tag and would not list them.
+the branch had it when the release PR merged. Release Please first resets
+that branch to main and then writes the file, so a write that fails (0.22.0:
+GitHub answered "The rule did not run because of a timeout") leaves the
+branch without it; the `tag` job then takes the file from the branch's last
+earlier head, before the merge, that had this version's notes (from the
+branch's activity), and Release Please itself stops with "Failed to find
+file: release-notes.md" on every push until an owner puts the file back
+(the branch's activity names the head that had it). The `tag` job also adds
+the commits the notes do not list, as Release Please lists them: those
+after the merge commit when the head is later, and those that reached main
+before the merge after Release Please last updated the PR (the parent of
+the PR's own commit), such as while its run failed. The `feat`, `fix`,
+`perf` and `revert` commits go in their sections, and the note of any
+breaking change (`!` or a `BREAKING CHANGE:` footer) under `⚠ BREAKING
+CHANGES`. They are released too, and the next release PR starts after the
+tag and would not list them.
 
 `.github/workflows/release-merge.yml` enables auto-merge on the pending
 release PR every Monday (00:23 UTC) or on dispatch, as in the other
@@ -343,7 +353,7 @@ itself.
    approval). Only after all of
    them succeeded does its `tag` job create tag `v<version>` and the GitHub
    release (notes from the body of the merged release PR, whose merge commit
-   that head must contain, with the commits after it added) on that head
+   that head must contain, with the commits the notes do not list added) on that head
    with the workflow's own token, and move the merged release PR from `autorelease: pending` to
    `autorelease: tagged`, as Release Please does when it tags. A version
    that was not published therefore never gets a tag, and no tag is ever

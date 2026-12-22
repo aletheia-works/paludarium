@@ -657,6 +657,9 @@ FIRST = """Release Please calculated this version from Conventional Commits.
 This PR was generated with [Release Please](https://github.com/googleapis/release-please).
 """
 MERGE = "b" * 40
+# The release PR's own commit, on top of the main commit Release Please
+# listed last; the merge squashes it onto main.
+PR_HEAD = "c" * 40
 
 
 def release_pr(
@@ -672,7 +675,7 @@ def release_pr(
         number=number,
         merged_at="2026-10-20T11:47:24Z" if merged else None,
         user=dict(login=login),
-        head=dict(ref=E.RELEASE_BRANCH, repo=dict(full_name=repository)),
+        head=dict(ref=E.RELEASE_BRANCH, sha=PR_HEAD, repo=dict(full_name=repository)),
         labels=[dict(name=n) for n in labels],
         merge_commit_sha=merge,
         body=body,
@@ -680,16 +683,26 @@ def release_pr(
 
 
 class FakePulls:
-    def __init__(self, pulls, status="ahead", commits=(), ahead_by=None):
-        self.pulls, self.status, self.routes = pulls, status, []
-        self.commits = [dict(sha=sha, commit=dict(message=m)) for sha, m in commits]
+    """compare/PR_HEAD...HEAD lists `before` (commits main got before the
+    merge that the PR did not list), the merge (unless not merged_in) and
+    `commits` (those after it)."""
+
+    def __init__(self, pulls, commits=(), ahead_by=None, before=(), merged_in=True):
+        self.pulls, self.routes = pulls, []
+        merge = ((MERGE, "chore(main): release 0.1.1 (#25)"),) if merged_in else ()
+        self.commits = [
+            dict(sha=sha, commit=dict(message=m)) for sha, m in (*before, *merge, *commits)
+        ]
         self.ahead_by = len(self.commits) if ahead_by is None else ahead_by
 
-    # NOTES_BRANCH's commits by date, and release-notes.md at each.
+    # NOTES_BRANCH's commits by date, and release-notes.md at each (None:
+    # the commit has no such file).
     saved = (
         ("2026-10-20T10:00:00Z", "e" * 40, BODY),
         ("2026-10-21T10:00:00Z", "f" * 40, "## [0.1.2](x)\n"),
     )
+    # The branch's pushes, newest first, as the activity API lists them.
+    activity = ()
 
     def get(self, route):
         self.routes.append(route)
@@ -700,13 +713,30 @@ class FakePulls:
                 rf"commits\?sha={re.escape(E.NOTES_BRANCH)}&until=(\S+)&per_page=1", route
             )[1]
             return [dict(sha=sha) for at, sha, _ in reversed(self.saved) if at <= until][:1]
+        if route.startswith("activity?"):
+            self.assertRoute(
+                route, f"activity?ref=refs/heads/{E.NOTES_BRANCH}&direction=desc&per_page=100"
+            )
+            return [dict(timestamp=at, after=after) for at, after in self.activity]
+        if route.startswith("git/trees/"):
+            text = self.text(route.removeprefix("git/trees/"))
+            names = ["Cargo.toml"] + ([] if text is None else ["release-notes.md"])
+            return dict(tree=[dict(path=n, type="blob") for n in names], truncated=False)
         if route.startswith("contents/"):
-            ref = re.fullmatch(r"contents/release-notes\.md\?ref=(\w+)", route)[1]
-            text = next(text for _, sha, text in self.saved if sha == ref)
+            text = self.text(re.fullmatch(r"contents/release-notes\.md\?ref=(\w+)", route)[1])
             return dict(
                 type="file", encoding="base64", content=base64.b64encode(text.encode()).decode()
             )
-        return dict(status=self.status, ahead_by=self.ahead_by, commits=self.commits)
+        self.assertRoute(route, f"compare/{PR_HEAD}...{HEAD}")
+        return dict(ahead_by=self.ahead_by, commits=self.commits)
+
+    def text(self, ref):
+        return next(text for _, sha, text in self.saved if sha == ref)
+
+    @staticmethod
+    def assertRoute(route, expected):
+        if route != expected:
+            raise AssertionError(f"unexpected route {route}")
 
 
 URL = "https://github.com/" + policy.REPOSITORY
@@ -757,12 +787,8 @@ class ReleaseNotes(unittest.TestCase):
             api.routes,
             [
                 f"pulls?state=closed&base=main&head=aletheia-works:{E.RELEASE_BRANCH}&per_page=100",
-                f"compare/{MERGE}...{HEAD}",
+                f"compare/{PR_HEAD}...{HEAD}",
             ],
-        )
-        self.assertEqual(
-            E.release_pr_notes(FakePulls([release_pr()], "identical"), HEAD, "0.1.1"),
-            E.release_notes(BODY, "0.1.1"),
         )
 
     def test_notes_too_large_for_the_body_come_from_the_notes_branch_at_the_merge(self):
@@ -778,8 +804,9 @@ class ReleaseNotes(unittest.TestCase):
         self.assertEqual(
             api.routes[1:],
             [
-                f"compare/{MERGE}...{HEAD}",
+                f"compare/{PR_HEAD}...{HEAD}",
                 f"commits?sha={E.NOTES_BRANCH}&until=2026-10-20T11:47:24Z&per_page=1",
+                "git/trees/" + "e" * 40,
                 "contents/release-notes.md?ref=" + "e" * 40,
             ],
         )
@@ -795,6 +822,68 @@ class ReleaseNotes(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "0 sections for 0.1.1, and .* links to no"):
             E.release_pr_notes(bare, HEAD, "0.1.1")
         self.assertFalse(any(r.startswith(("commits?", "contents/")) for r in bare.routes))
+
+    def test_notes_whose_write_failed_come_from_the_last_head_that_had_them(self):
+        # 0.22.0 (#1537): Release Please saved the notes (fb59f86), then on a
+        # later push reset the branch to main (fd89426) and its write of
+        # release-notes.md timed out, so the branch had no such file when the
+        # PR merged. The notes it saved last before the merge are used; a
+        # head after the merge (the owner restoring the file) is not.
+        linked = f"{E.TOO_LARGE} https://github.com/{policy.REPOSITORY}/blob/{E.NOTES_BRANCH}/release-notes.md"
+        api = FakePulls([release_pr(body=linked)])
+        api.saved = (
+            ("2026-10-20T09:00:00Z", "1" * 40, "## [0.1.0](x)\n\n* older\n"),
+            ("2026-10-20T10:00:00Z", "e" * 40, BODY),
+            ("2026-10-20T11:00:00Z", "9" * 40, None),
+            ("2026-10-21T10:00:00Z", "f" * 40, "## [0.1.1](x)\n\n* restored later\n"),
+        )
+        api.activity = (
+            ("2026-10-21T10:00:00Z", "f" * 40),
+            ("2026-10-20T11:00:00Z", "9" * 40),
+            ("2026-10-20T10:00:00Z", "e" * 40),
+            ("2026-10-20T09:59:59Z", "0" * 40),
+            ("2026-10-20T09:00:00Z", "1" * 40),
+        )
+        self.assertEqual(E.release_pr_notes(api, HEAD, "0.1.1"), E.release_notes(BODY, "0.1.1"))
+        self.assertEqual(
+            api.routes[2:],
+            [
+                f"commits?sha={E.NOTES_BRANCH}&until=2026-10-20T11:47:24Z&per_page=1",
+                "git/trees/" + "9" * 40,
+                f"activity?ref=refs/heads/{E.NOTES_BRANCH}&direction=desc&per_page=100",
+                "git/trees/" + "e" * 40,
+                "contents/release-notes.md?ref=" + "e" * 40,
+            ],
+        )
+        # No head before the merge had them: stop, naming the missing section.
+        api.activity = api.activity[:2]
+        with self.assertRaisesRegex(ValueError, "0 sections for 0.1.1"):
+            E.release_pr_notes(api, HEAD, "0.1.1")
+
+    def test_commits_main_got_before_the_merge_that_the_pr_missed_are_added(self):
+        # Release Please could not update the PR while main moved on (its
+        # notes run failed), so the merge brought commits the notes do not
+        # list; one the notes do list is not listed twice.
+        listed = "d" * 40
+        notes_body = BODY.replace(
+            "bounded child\n", f"bounded child ([ddddddd]({URL}/commit/{listed}))\n"
+        )
+        api = FakePulls(
+            [release_pr(body=notes_body)],
+            before=(
+                (listed, "fix(harness): run ignored encodings tests in the bounded child"),
+                ("8" * 40, "feat(net): take SO_MARK (#1871)"),
+            ),
+        )
+        self.assertEqual(
+            E.release_pr_notes(api, HEAD, "0.1.1"),
+            "### Features\n\n"
+            f"* **net:** take SO_MARK ([#1871]({URL}/issues/1871)) "
+            f"([8888888]({URL}/commit/{'8' * 40}))\n\n\n"
+            "### Bug Fixes\n\n"
+            "* **harness:** run ignored encodings tests in the bounded child "
+            f"([ddddddd]({URL}/commit/{listed}))\n",
+        )
 
     def test_commits_after_the_release_pr_join_their_sections(self):
         # Main moved on after the release PR merged, so a later head is
@@ -845,7 +934,7 @@ class ReleaseNotes(unittest.TestCase):
 
     def test_an_incomplete_list_of_later_commits_stops(self):
         for pulls in (
-            FakePulls([release_pr()], commits=LATER, ahead_by=6),
+            FakePulls([release_pr()], commits=LATER, ahead_by=7),
             FakePulls([release_pr()], commits=LATER * 50),
         ):
             with self.assertRaisesRegex(ValueError, "after the release PR incomplete"):
@@ -864,9 +953,8 @@ class ReleaseNotes(unittest.TestCase):
             E.release_pr_notes(FakePulls([release_pr(), release_pr(26)]), HEAD, "0.1.1")
 
     def test_head_must_contain_the_release_merge_commit(self):
-        for status in ("behind", "diverged"):
-            with self.assertRaisesRegex(ValueError, "merge commit is not in"):
-                E.release_pr_notes(FakePulls([release_pr()], status), HEAD, "0.1.1")
+        with self.assertRaisesRegex(ValueError, "merge commit is not in"):
+            E.release_pr_notes(FakePulls([release_pr()], merged_in=False), HEAD, "0.1.1")
 
     def test_paginated_listing_or_missing_section_stops(self):
         with self.assertRaisesRegex(ValueError, "paginated"):
@@ -935,6 +1023,16 @@ class EvidenceWorkflow(unittest.TestCase):
         self.assertNotIn("awk", text)
         self.assertNotIn("TRUSTED_PUBLISHERS_REGISTERED", text)
         self.assertEqual(check.validate(ROOT)["validated"], True)
+
+    def test_the_dispatched_coverage_job_has_the_time_the_ci_one_has(self):
+        # The same tests: #1105 gave ci.yml's 45 minutes, quality.yml's kept
+        # 30, and 0.22.0's evidence stopped there three times (2026-12-21).
+        def timeout(workflow):
+            text = (ROOT / ".github/workflows" / workflow).read_text()
+            job = re.search(r"^  coverage:\n(.*?)(?=^  \S)", text, re.M | re.S)[1]
+            return int(re.search(r"^    timeout-minutes: (\d+)$", job, re.M)[1])
+
+        self.assertEqual(timeout("quality.yml"), timeout("ci.yml"))
 
 
 if __name__ == "__main__":

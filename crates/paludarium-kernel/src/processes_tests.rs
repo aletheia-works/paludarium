@@ -11153,6 +11153,38 @@ mod process_mrelease {
         );
         assert_eq!(release(&mut k, &mut t, &m, pidfd, 0), esrch);
     }
+    /// A thread that ends holds its process's core dump as it looks up its
+    /// parent in the process table, so `process_mrelease` must not wait for
+    /// the dump with the table locked: each would wait for the other.
+    #[test]
+    fn it_waits_for_an_exit_with_the_process_table_free() {
+        let (mut k, mut t, m) = setup();
+        let (c, ct, _cm) = fork(&mut k, &mut t, &m);
+        let child = ct.tid;
+        let id = [u64::from(child), 0, 0, 0, 0, 0];
+        let pidfd = syscall(&mut k, &mut t, &m, 434, id) as i64;
+        let kill = [u64::from(child), 9, 0, 0, 0, 0];
+        assert_eq!(syscall(&mut k, &mut t, &m, 62, kill), 0);
+        let own = t.tid;
+        let processes = Arc::clone(&k.processes);
+        let ending = c.group.core.lock().unwrap();
+        std::thread::scope(|scope| {
+            let (started, starts) = std::sync::mpsc::channel();
+            let asked = scope.spawn(move || {
+                started.send(()).unwrap();
+                release(&mut k, &mut t, &m, pidfd, 0)
+            });
+            starts.recv().unwrap();
+            // Long enough for it to reach the dump's lock.
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            let (found, parent) = std::sync::mpsc::channel();
+            scope.spawn(move || found.send(processes.parent_of(child)));
+            let parent = parent.recv_timeout(std::time::Duration::from_secs(10));
+            drop(ending);
+            assert_eq!(asked.join().unwrap(), 0);
+            assert_eq!(parent, Ok(own), "the process table stayed locked");
+        });
+    }
 }
 mod robust_lists {
     use super::*;

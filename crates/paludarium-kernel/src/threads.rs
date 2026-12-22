@@ -261,7 +261,9 @@ pub struct ThreadGroup {
     cpu_watched_as: Mutex<crate::processes::TaskRef>,
     cpu_watched: std::sync::atomic::AtomicBool,
     /// The core dump a fatal signal started, which the last thread to end
-    /// writes. Locked before `members`.
+    /// writes. The outermost lock: a thread that ends holds it as it locks
+    /// `members`, the process table (`Processes::entries`) and more, so
+    /// whoever locks it holds none of them.
     pub(crate) core: Mutex<Option<crate::coredump::Dump>>,
     /// The initial stack pointer of the running program (argc, argv, envp
     /// and the auxiliary vector), for a core dump.

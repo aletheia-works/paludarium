@@ -448,6 +448,8 @@ pub struct Processes {
     /// The first PID namespace, whose numbers are the IDs and whose
     /// `pid_max` they are below.
     first: Arc<Namespace>,
+    /// The process table. Locked after a group's core dump
+    /// ([`ThreadGroup::core`]), never before it.
     entries: Mutex<BTreeMap<u32, Entry>>,
     /// The serials of the IDs in use ([`TaskRef`]); locked after `entries`,
     /// and before a PID namespace's numbers, which [`Self::free`] lets go
@@ -2780,23 +2782,33 @@ impl Processes {
     /// ([`ThreadGroup::will_free_memory`]), and so is every other live
     /// process that runs in its memory. `None` once it has exited, as a
     /// zombie keeps no memory for Linux's `find_lock_task_mm` to find, or
-    /// is reaped (or never was).
+    /// is reaped (or never was). The groups are asked once the entries are
+    /// unlocked: they lock their core dump, which a thread that ends holds
+    /// as it looks up its parent here.
     fn will_free_memory(&self, pid: u32) -> Option<bool> {
-        let entries = self.entries.lock().unwrap_or_else(PoisonError::into_inner);
-        let entry = entries.get(&pid).filter(|entry| entry.status.is_none())?;
-        if !entry.group.will_free_memory() {
+        let (group, others) = {
+            let entries = self.entries.lock().unwrap_or_else(PoisonError::into_inner);
+            let live = |entry: &&Entry| entry.status.is_none();
+            let group = Arc::clone(&entries.get(&pid).filter(live)?.group);
+            let others: Vec<_> = entries
+                .iter()
+                .filter(|&(&other, _)| other != pid)
+                .map(|(_, entry)| entry)
+                .filter(live)
+                .map(|entry| Arc::clone(&entry.group))
+                .collect();
+            (group, others)
+        };
+        if !group.will_free_memory() {
             return Some(false);
         }
-        let spaces = entry.group.memory_identities();
-        Some(entries.iter().all(|(&other, sharer)| {
-            other == pid
-                || sharer.status.is_some()
-                || sharer.group.will_free_memory()
-                || !sharer
-                    .group
-                    .memory_identities()
-                    .iter()
-                    .any(|space| spaces.contains(space))
+        let spaces = group.memory_identities();
+        Some(others.iter().all(|other| {
+            !other
+                .memory_identities()
+                .iter()
+                .any(|space| spaces.contains(space))
+                || other.will_free_memory()
         }))
     }
     /// What `pidfd_open` finds at `pid`: a process (`Ok`), a thread of one

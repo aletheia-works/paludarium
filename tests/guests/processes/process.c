@@ -29156,6 +29156,87 @@ static int shm_hugetlb_case(void) {
            shm_hugetlb_get((size_t)1 << 62, 0));
     return 0;
 }
+/* The memfd-truncate case: a memfd opened again through /proc/self/fd with
+   O_TRUNC is empty in its mappings too (a page past the end is EFAULT to
+   write, not SIGBUS), and zeros once it grows again. An open refused as a
+   program runs from it (ETXTBSY), or with O_PATH, leaves its bytes. */
+static void mt_show(const char *label, int fd, const unsigned char *at, int out) {
+    struct stat st;
+    long long size = fstat(fd, &st) ? -1 : (long long)st.st_size;
+    printf("%s: size=%lld", label, size);
+    for (int page = 0; at && page < 2; page++) {
+        errno = 0;
+        long n = write(out, at + page * 4096, 1);
+        printf(" page%d=%ld errno=%d", page, n, n < 0 ? errno : 0);
+        if (n == 1) printf(" byte=%d", at[page * 4096]);
+    }
+    printf("\n");
+}
+static int memfd_truncate_case(const char *self) {
+    int out[2], in[2], started[2];
+    if (pipe(out) || pipe(in) || pipe2(started, O_CLOEXEC)) return 90;
+    static const struct {
+        const char *name;
+        int flags;
+    } ways[] = {{"read", O_RDONLY | O_TRUNC}, {"write", O_WRONLY | O_TRUNC}, {"both", O_RDWR | O_TRUNC}, {"path", O_PATH | O_TRUNC}};
+    char link[64];
+    for (size_t i = 0; i < sizeof ways / sizeof *ways; i++) {
+        int fd = memfd_create("truncated", 0);
+        if (fd < 0 || ftruncate(fd, 8192)) return 91;
+        unsigned char *at = mmap(NULL, 8192, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+        if (at == MAP_FAILED) return 92;
+        at[0] = at[4096] = 7;
+        snprintf(link, sizeof link, "/proc/self/fd/%d", fd);
+        errno = 0;
+        int again = open(link, ways[i].flags | O_CLOEXEC);
+        printf("%s: open=%d errno=%d\n", ways[i].name, again < 0 ? -1 : 0, again < 0 ? errno : 0);
+        mt_show(ways[i].name, fd, at, out[1]);
+        int grown = ftruncate(fd, 8192);
+        printf("%s: ftruncate=%d\n", ways[i].name, grown);
+        mt_show(ways[i].name, fd, at, out[1]);
+        if (again >= 0) close(again);
+        munmap(at, 8192);
+        close(fd);
+    }
+    /* This program, run from a memfd until its standard input ends. */
+    int program = memfd_create("running", 0), source = open(self, O_RDONLY | O_CLOEXEC);
+    struct stat st;
+    if (program < 0 || source < 0 || fstat(source, &st)) return 93;
+    for (off_t done = 0; done < st.st_size;) {
+        ssize_t n = sendfile(program, source, NULL, (size_t)(st.st_size - done));
+        if (n <= 0) return 94;
+        done += n;
+    }
+    close(source);
+    fflush(stdout);
+    pid_t child = fork();
+    if (!child) {
+        dup2(in[0], 0);
+        close(in[1]);
+        char *args[] = {"process", "memfd-truncate-run", "run", NULL};
+        syscall(SYS_execveat, program, "", args, environ, AT_EMPTY_PATH);
+        _exit(95);
+    }
+    close(started[1]);
+    char byte;
+    /* Its end closes as the exec is done. */
+    if (child < 0 || read(started[0], &byte, 1)) return 96;
+    snprintf(link, sizeof link, "/proc/self/fd/%d", program);
+    /* Not O_RDONLY, which takes no write access and would empty it. */
+    for (size_t i = 1; i < 3; i++) {
+        errno = 0;
+        int again = open(link, ways[i].flags | O_CLOEXEC);
+        printf("running-%s: open=%d errno=%d\n", ways[i].name, again < 0 ? -1 : 0, again < 0 ? errno : 0);
+        int kept = !fstat(program, &st) && st.st_size > 0;
+        printf("running-%s: kept=%d\n", ways[i].name, kept);
+        if (again >= 0) close(again);
+    }
+    close(in[1]);
+    int status = 0;
+    waitpid(child, &status, 0);
+    printf("ended=%d\n", WIFEXITED(status) ? WEXITSTATUS(status) : -1);
+    return 0;
+}
 /* The memfd-hugetlb case: MFD_HUGETLB makes a file on hugetlbfs, with no
    huge page in the pool. Another size is ENODEV; it can't be written, its
    size is whole huge pages, and fallocate has no page to give (ENOSPC). Its
@@ -60312,6 +60393,12 @@ int main(int argc, char **argv) {
     if (!strcmp(mode, "mmap-hugetlb")) return mmap_hugetlb_case();
     if (!strcmp(mode, "shm-hugetlb")) return shm_hugetlb_case();
     if (!strcmp(mode, "memfd-hugetlb")) return memfd_hugetlb_case();
+    if (!strcmp(mode, "memfd-truncate")) return memfd_truncate_case(self);
+    if (!strcmp(mode, "memfd-truncate-run")) {
+        char byte;
+        while (read(0, &byte, 1) > 0) {}
+        return 0;
+    }
     if (!strcmp(mode, "io-uring-placement")) return io_uring_placement_case();
     if (!strcmp(mode, "generated-noexec")) return generated_noexec_case();
     if (!strcmp(mode, "exec-truncated")) return exec_truncated_case();

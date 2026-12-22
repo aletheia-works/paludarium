@@ -1773,6 +1773,16 @@ impl CoherentFile {
         }
         Ok(self)
     }
+    /// This handle, whose open with `flags` emptied the file if they have
+    /// `O_TRUNC`, as its mappings see too.
+    pub(crate) fn truncated(self, flags: u32) -> Self {
+        if flags & O_TRUNC != 0
+            && let Some(cache) = self.cache()
+        {
+            cache.resized(0, 0);
+        }
+        self
+    }
     fn cache(&self) -> Option<Arc<FileCache>> {
         if !self.caches.any() {
             return None;
@@ -1925,12 +1935,8 @@ impl FileHandle for CoherentFile {
             quiet: quiet_now(),
         }
         .writing(flags)?
-        .opened(flags);
-        if flags & O_TRUNC != 0
-            && let Some(cache) = file.cache()
-        {
-            cache.resized(0, 0);
-        }
+        .opened(flags)
+        .truncated(flags);
         Ok(Arc::new(file))
     }
     fn as_any(&self) -> Option<&dyn std::any::Any> {

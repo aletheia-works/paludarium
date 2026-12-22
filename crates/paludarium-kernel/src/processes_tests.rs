@@ -11466,6 +11466,89 @@ mod proc_other {
         assert_eq!(syscall(k, t, m, 3, [fd, 0, 0, 0, 0, 0]), 0);
         Ok(text)
     }
+    /// A memfd of 8192 bytes, the number of its descriptor, and a shared
+    /// mapping of it that stored `0x1111` at its start and in its second
+    /// page.
+    fn mapped_memfd(k: &mut Kernel, t: &mut Thread, m: &AddressSpace) -> (u64, u64) {
+        m.write(GuestAddr(DATA), b"x\0").unwrap();
+        let fd = syscall(k, t, m, 319, [DATA, 2, 0, 0, 0, 0]);
+        assert_eq!(syscall(k, t, m, 77, [fd, 8192, 0, 0, 0, 0]), 0);
+        let at = syscall(k, t, m, 9, [0, 8192, 3, 1, fd, 0]);
+        for page in [0, 4096] {
+            m.write_u64(GuestAddr(at + page), 0x1111).unwrap();
+        }
+        m.write(GuestAddr(DATA), format!("/proc/self/fd/{fd}\0").as_bytes())
+            .unwrap();
+        (fd, at)
+    }
+    fn size_of(k: &mut Kernel, t: &mut Thread, m: &AddressSpace, fd: u64) -> u64 {
+        assert_eq!(syscall(k, t, m, 5, [fd, DATA + 512, 0, 0, 0, 0]), 0);
+        m.read_u64(GuestAddr(DATA + 512 + 48)).unwrap()
+    }
+    /// `O_TRUNC` through a memfd's link empties it for its mappings too: a
+    /// page of one is past the end, and zeros once the file grows again.
+    #[test]
+    fn a_memfd_opened_again_with_o_trunc_is_empty_in_its_mappings() {
+        let (mut k, mut t, m) = setup();
+        for flags in [0o1000, 0o1001, 0o1002] {
+            let (fd, at) = mapped_memfd(&mut k, &mut t, &m);
+            let again = syscall(&mut k, &mut t, &m, 2, [DATA, flags, 0, 0, 0, 0]);
+            assert!(again < 1024, "{flags:o}: {again:#x}");
+            assert_eq!(size_of(&mut k, &mut t, &m, fd), 0, "{flags:o}");
+            for page in [0, 4096] {
+                assert!(m.read_u64(GuestAddr(at + page)).is_err(), "{flags:o}");
+            }
+            assert_eq!(syscall(&mut k, &mut t, &m, 77, [fd, 8192, 0, 0, 0, 0]), 0);
+            for page in [0, 4096] {
+                assert_eq!(m.read_u64(GuestAddr(at + page)).unwrap(), 0, "{flags:o}");
+            }
+        }
+    }
+    /// An open that is refused as a program runs from the memfd
+    /// (`ETXTBSY`) leaves its bytes.
+    #[test]
+    fn a_memfd_a_program_runs_from_keeps_its_bytes() {
+        let (mut k, mut t, m) = setup();
+        let (fd, at) = mapped_memfd(&mut k, &mut t, &m);
+        assert_eq!(syscall(&mut k, &mut t, &m, 11, [at, 8192, 0, 0, 0, 0]), 0);
+        assert_eq!(
+            syscall(&mut k, &mut t, &m, 5, [fd, DATA + 512, 0, 0, 0, 0]),
+            0
+        );
+        let inode = m.read_u64(GuestAddr(DATA + 512 + 8)).unwrap();
+        let running = k
+            .files
+            .caches
+            .deny_write_access((crate::memfd::DEVICE, inode))
+            .unwrap();
+        for flags in [0o1001, 0o1002] {
+            assert_eq!(
+                syscall(&mut k, &mut t, &m, 2, [DATA, flags, 0, 0, 0, 0]),
+                Errno(26).to_syscall_return(),
+                "{flags:o}"
+            );
+            assert_eq!(size_of(&mut k, &mut t, &m, fd), 8192, "{flags:o}");
+        }
+        drop(running);
+    }
+    /// `O_PATH` opens no file, so with `O_TRUNC` it empties none, sealed
+    /// against shrinking or not.
+    #[test]
+    fn a_memfd_opened_by_its_path_alone_keeps_its_bytes() {
+        let (mut k, mut t, m) = setup();
+        let (fd, at) = mapped_memfd(&mut k, &mut t, &m);
+        // F_ADD_SEALS of F_SEAL_SHRINK, the second time.
+        for seal in [false, true] {
+            if seal {
+                let args = [fd, 1033, 2, 0, 0, 0];
+                assert_eq!(syscall(&mut k, &mut t, &m, 72, args), 0);
+            }
+            let path = syscall(&mut k, &mut t, &m, 2, [DATA, 0o10_001_000, 0, 0, 0, 0]);
+            assert!(path < 1024, "{seal}: {path:#x}");
+            assert_eq!(size_of(&mut k, &mut t, &m, fd), 8192, "{seal}");
+            assert_eq!(m.read_u64(GuestAddr(at)).unwrap(), 0x1111, "{seal}");
+        }
+    }
     /// The fields of a `stat` line after the name: `fields[0]` is the
     /// state, the third field.
     fn fields(line: &[u8]) -> Vec<String> {

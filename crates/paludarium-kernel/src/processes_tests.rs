@@ -11521,6 +11521,50 @@ mod proc_other {
             look("name", enoent);
         }
     }
+    /// A reader whom the directory's mode lets open the `map_files` of a
+    /// process it may not read, as root without `CAP_SYS_PTRACE` that of a
+    /// root with it, lists `.` and `..` and is then `EACCES` each time, as
+    /// `proc_map_files_readdir` asks `mm_access` after `dir_emit_dots`. One
+    /// without memory lists nothing more.
+    #[test]
+    fn map_files_of_a_process_the_reader_may_not_read_lists_only_dots() {
+        const CAP_SYS_PTRACE: u64 = 1 << 19;
+        let (mut k, mut t, m) = setup();
+        let (mut child, mut ct, cm) = fork(&mut k, &mut t, &m);
+        // MAP_SHARED | MAP_ANONYMOUS, a mapping of a file to list.
+        let mapping = [0, PAGE_SIZE, 3, 0x21, u64::MAX, 0];
+        assert_eq!(syscall(&mut child, &mut ct, &cm, 9, mapping) % PAGE_SIZE, 0);
+        let path = format!("/proc/{}/map_files\0", ct.tid);
+        m.write(GuestAddr(DATA), path.as_bytes()).unwrap();
+        let eacces = Errno::EACCES.to_syscall_return();
+        let fd = syscall(&mut k, &mut t, &m, 2, [DATA, 0o200000, 0, 0, 0, 0]);
+        assert!(fd < 1024, "{}", fd as i64);
+        // How many bytes a call gives: `.` and `..` take 24 each.
+        let list = |k: &mut Kernel, t: &mut Thread, room: u64| {
+            syscall(k, t, &m, 217, [fd, DATA + 512, room, 0, 0, 0])
+        };
+        let all = t.state.credentials.effective;
+        assert!(list(&mut k, &mut t, 1024) > 48);
+        assert_eq!(syscall(&mut k, &mut t, &m, 8, [fd, 0, 0, 0, 0, 0]), 0);
+        t.state.credentials.effective = all & !CAP_SYS_PTRACE;
+        assert_eq!(list(&mut k, &mut t, 1024), 48);
+        for room in [1024, 1024, 1] {
+            assert_eq!(list(&mut k, &mut t, room), eacces, "{room}");
+        }
+        // One name at a time.
+        assert_eq!(syscall(&mut k, &mut t, &m, 8, [fd, 0, 0, 0, 0, 0]), 0);
+        assert_eq!(list(&mut k, &mut t, 24), 24);
+        assert_eq!(list(&mut k, &mut t, 24), 24);
+        assert_eq!(list(&mut k, &mut t, 24), eacces);
+        // From there on once the reader may read it.
+        t.state.credentials.effective = all;
+        assert!((1..1024).contains(&list(&mut k, &mut t, 1024)));
+        t.state.credentials.effective = all & !CAP_SYS_PTRACE;
+        finish(&mut child, &mut ct, &cm, ExitStatus::Exited(0));
+        assert_eq!(syscall(&mut k, &mut t, &m, 8, [fd, 0, 0, 0, 0, 0]), 0);
+        assert_eq!(list(&mut k, &mut t, 1024), 48);
+        assert_eq!(list(&mut k, &mut t, 1024), 0);
+    }
     /// `smaps_rollup` sums every VMA under one `[rollup]` line, for the
     /// reader's own process and another's, and its open is `ESRCH` once the
     /// other has no memory left, as Linux's `smaps_rollup_open` finds no

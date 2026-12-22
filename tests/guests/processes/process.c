@@ -22932,7 +22932,11 @@ static int proc_seek_case(void) {
    A name that is not a mapping's whole range, or not of a file, or that
    has a leading zero, is not there. Root (the case runs as root) follows a
    link to the file; an unprivileged user may read it but not follow it
-   (EPERM). Addresses are never printed. */
+   (EPERM). Who may open another process's directory but not read the
+   process, as root without CAP_SYS_PTRACE may not read a root with it,
+   lists . and .. alone: the next call is EACCES, each time it is made,
+   whoever opened the directory, until the caller may read it. A zombie's
+   has nothing more to list. Addresses are never printed. */
 static void mf_name(char *out, size_t size, const void *start, size_t length) {
     snprintf(out, size, "/proc/self/map_files/%lx-%lx", (unsigned long)start,
              (unsigned long)start + length);
@@ -23019,6 +23023,68 @@ static void mf_listing(const char *label) {
     printf("%s: listed-as-maps=%d in-order=%d plain-names=%d\n", label, listed == files,
            matching == files, plain);
 }
+/* One getdents64 of `dir`: what it gives, and the names, but for those of
+   links, which are only counted. */
+static void mf_getdents(const char *label, int dir, size_t room) {
+    char buf[4096];
+    long n = syscall(SYS_getdents64, dir, buf, room);
+    printf("%s: errno=%d", label, n < 0 ? errno : 0);
+    int links = 0;
+    for (long at = 0; at < n;) {
+        unsigned short length;
+        memcpy(&length, buf + at + 16, sizeof length);
+        if (buf[at + 18] == DT_LNK) links++;
+        else printf(" %s", buf + at + 19);
+        at += length;
+    }
+    printf(" links=%d\n", links > 0);
+}
+/* A root without CAP_SYS_PTRACE and the map_files of a root with it. */
+static int mf_refused(void) {
+    int hold[2];
+    if (pipe(hold)) return 1;
+    pid_t kid = fork();
+    if (kid == 0) {
+        char c;
+        close(hold[1]);
+        _exit(read(hold[0], &c, 1) == 0 ? 0 : 1);
+    }
+    close(hold[0]);
+    char path[64], name[128];
+    snprintf(path, sizeof path, "/proc/%d/map_files", kid);
+    int before = open(path, O_RDONLY | O_DIRECTORY);
+    caps_only(CAPS_ALL & ~(1ULL << 19)); /* CAP_SYS_PTRACE */
+    int after = open(path, O_RDONLY | O_DIRECTORY);
+    printf("refused: before=%d after=%d\n", before >= 0, after >= 0);
+    mf_getdents("refused-first", after, 4096);
+    mf_getdents("refused-next", after, 4096);
+    mf_getdents("refused-again", after, 4096);
+    mf_getdents("refused-opened-before", before, 4096);
+    mf_getdents("refused-opened-before-next", before, 4096);
+    /* Room for one name at a time. */
+    lseek(after, 0, SEEK_SET);
+    mf_getdents("refused-one", after, 24);
+    mf_getdents("refused-two", after, 24);
+    mf_getdents("refused-three", after, 24);
+    mf_getdents("refused-no-room", after, 1);
+    snprintf(name, sizeof name, "%s/1000-2000", path);
+    struct stat st;
+    int r = lstat(name, &st);
+    printf("refused-name: errno=%d\n", r ? errno : 0);
+    /* The same descriptor, once the caller may read the process. */
+    caps_only(CAPS_ALL);
+    mf_getdents("allowed-next", after, 4096);
+    caps_only(CAPS_ALL & ~(1ULL << 19));
+    close(hold[1]);
+    siginfo_t info;
+    if (waitid(P_PID, (id_t)kid, &info, WEXITED | WNOWAIT)) return 2;
+    lseek(after, 0, SEEK_SET);
+    mf_getdents("zombie-first", after, 4096);
+    mf_getdents("zombie-next", after, 4096);
+    waitpid(kid, NULL, 0);
+    fflush(stdout);
+    return 0;
+}
 static int proc_map_files_case(void) {
     long page = 4096;
     char dir[] = "/tmp/map-files-XXXXXX";
@@ -23087,6 +23153,11 @@ static int proc_map_files_case(void) {
     int status = 0;
     if (child < 0 || waitpid(child, &status, 0) != child) return 96;
     printf("unprivileged: status=%#x\n", status);
+    fflush(stdout);
+    child = fork();
+    if (child == 0) _exit(mf_refused());
+    if (child < 0 || waitpid(child, &status, 0) != child) return 98;
+    printf("refused: status=%#x\n", status);
     /* Once the file is removed, its link says so, as maps does. */
     if (unlink(path)) return 97;
     char deleted[96];

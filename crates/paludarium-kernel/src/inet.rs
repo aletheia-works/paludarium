@@ -73,6 +73,7 @@ const FIRST_OPEN_PORT: u16 = 1024;
 const EADDRNOTAVAIL: Errno = Errno(99);
 const ENETUNREACH: Errno = Errno(101);
 const ECONNABORTED: Errno = Errno(103);
+const ECONNRESET: Errno = Errno(104);
 const EISCONN: Errno = Errno(106);
 const ENOTCONN: Errno = Errno(107);
 const EALREADY: Errno = Errno(114);
@@ -159,9 +160,12 @@ impl Fail {
     }
     /// When its next timeout comes, if that comes before it fails.
     fn next_timeout(&self) -> Option<u64> {
+        self.at_timeout().filter(|&at| at < self.at)
+    }
+    /// When the timeout after those it has had comes.
+    fn at_timeout(&self) -> Option<u64> {
         let seconds = SYN_RETRIES.get(self.timeouts)?;
-        let at = self.start.saturating_add(seconds * 1_000_000_000);
-        (at < self.at).then_some(at)
+        Some(self.start.saturating_add(seconds * 1_000_000_000))
     }
     /// When something next happens to it: a timeout, a try, or its failure.
     fn due(&self) -> u64 {
@@ -194,6 +198,19 @@ impl Fail {
         (self.at, self.error) = match syn {
             Some(syn) => (after(syn + ARP_TIMEOUT), EHOSTUNREACH),
             None => (after(SYN_TIMEOUT), ETIMEDOUT),
+        };
+    }
+    /// The socket took no notice of the no route its SYN sent again at `at`
+    /// brought back ([`InetSocket::open_rejected`]): the next brings
+    /// another; after the last, the handshake's tries run out.
+    fn rejected_again(&mut self) {
+        self.timeouts += 1;
+        (self.at, self.error) = match self.at_timeout() {
+            Some(at) => (at, ENETUNREACH),
+            None => (
+                self.start.saturating_add(SYN_TIMEOUT * 1_000_000_000),
+                ETIMEDOUT,
+            ),
         };
     }
 }
@@ -3516,14 +3533,16 @@ impl State {
     fn source(&self) -> Option<IpAddr> {
         self.bound.filter(|_| !self.device_source).map(|b| b.ip())
     }
-    /// Notes the failure of the stream, once.
+    /// Notes the failure of the stream, once, and that one that opened has
+    /// no soft error of the tries before it (`tcp_ack`).
     fn note(&mut self) {
-        if !self.noted
-            && let Some(stream) = &self.stream
-            && let Phase::Failed(error) = stream.phase()
-        {
-            self.noted = true;
-            self.error = Some(error);
+        match self.stream.as_ref().map(|stream| stream.phase()) {
+            Some(Phase::Failed(error)) if !self.noted => {
+                self.noted = true;
+                self.error = Some(error);
+            }
+            Some(Phase::Open) => self.soft_error = None,
+            _ => {}
         }
     }
 }
@@ -5230,6 +5249,7 @@ impl InetSocket {
                         old.close();
                     }
                     s.noted = false;
+                    s.error = None;
                     s.read_shut = false;
                     s.eof_read = false;
                     s.counts = Counts::new(self.now(), &options);
@@ -7113,13 +7133,17 @@ impl InetSocket {
                 }
                 fail.goes_on();
             }
-            // The SYN sent again at the first timeout is dropped as the
-            // first was, and ICMPv6's no route that answers it ends the
-            // connection ([`InetSocket::open_rejected`]).
-            if fail.at <= now && fail.error == ENETUNREACH {
+            // The SYN sent again at each timeout is dropped as the first
+            // was, and ICMPv6's no route that answers it ends a connection
+            // that takes it then ([`InetSocket::open_rejected`]).
+            while fail.at <= now && fail.error == ENETUNREACH {
                 self.network.mib.tcp_ext(TcpExt::Timeouts, 1);
                 self.network.mib.syn_sent_again(true);
                 self.network.rejected(fail.from, frames::SYN, Some(now));
+                if client.hears_unreachable(fail.from) {
+                    break;
+                }
+                fail.rejected_again();
             }
             if fail.at <= now {
                 if fail.error == ETIMEDOUT {
@@ -7930,9 +7954,9 @@ impl InetSocket {
     /// its SYN is dropped, and ICMPv6's no route comes back while
     /// `connect` holds the socket, which keeps it as its soft error
     /// (`tcp_v6_err`). The SYN sent again at the first timeout meets the
-    /// same, which then ends it with `ENETUNREACH`. A socket whose
-    /// `IPV6_MINHOPCOUNT` refuses those errors tries until the handshake
-    /// times out.
+    /// same, which then ends it with `ENETUNREACH`. While the socket's
+    /// `IPV6_MINHOPCOUNT`, as it is when each comes, refuses those errors,
+    /// it goes on trying until the handshake times out.
     fn open_rejected(
         &self,
         s: &mut State,
@@ -7946,12 +7970,10 @@ impl InetSocket {
             return Err(EADDRNOTAVAIL);
         }
         self.network.rejected(from.ip(), frames::SYN, self.now());
-        let failing = if self.hears_unreachable(from.ip()) {
+        if self.hears_unreachable(from.ip()) {
             s.soft_error = Some(ENETUNREACH);
-            (1, ENETUNREACH)
-        } else {
-            (SYN_TIMEOUT, ETIMEDOUT)
-        };
+        }
+        let failing = (SYN_RETRIES[0], ENETUNREACH);
         Ok(self.unanswered(to, from.ip(), options, failing, (None, None)))
     }
     /// A connection to `to` out through the veth end `index`, or `lo`,
@@ -8448,15 +8470,26 @@ impl InetSocket {
         stream.fail(ECONNREFUSED);
         s.stream = Some(stream);
         s.noted = false;
+        s.error = None;
         s.read_shut = false;
         s.connection = Connection::Connecting;
         Err(EINPROGRESS)
     }
     /// Makes the socket as new, as Linux's `tcp_disconnect`: a loopback
     /// connection is reset, a listener stops, and only a port the guest
-    /// bound itself is kept.
+    /// bound itself is kept, and the soft error. One that was connecting, or
+    /// connected and not closed on both sides, has `ECONNRESET` pending.
     fn renew(&self, s: &mut State) {
         let old = std::mem::take(s);
+        s.soft_error = old.soft_error;
+        s.error = old.stream.as_ref().and_then(|stream| {
+            let ends = match stream.phase() {
+                Phase::Connecting => true,
+                Phase::Open => !closed(stream),
+                Phase::Failed(_) => false,
+            };
+            ends.then_some(ECONNRESET)
+        });
         if old.listen.is_some() {
             self.ports().stop_listening(&self.this);
         }

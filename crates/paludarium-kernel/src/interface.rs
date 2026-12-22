@@ -4048,7 +4048,8 @@ impl Addresses {
     /// gateway the main table has a route to of a kind that is not
     /// unicast nor rejecting, no device, or `lo`. A gateway not link-local
     /// and not on link needs a route to it through that device, without a
-    /// gateway, that does not reject (`ip6_route_check_nh`): the table's
+    /// gateway, that does not reject, as one through `lo` does
+    /// ([`Route6::rejects`], `ip6_route_check_nh`): the table's
     /// asked for, else the local and main tables'; `EHOSTUNREACH` for
     /// none.
     fn gateway6(
@@ -4086,7 +4087,8 @@ impl Addresses {
                     return Err(invalid("Nexthop has invalid gateway"));
                 }
             } else {
-                let usable = |r: &Route6| r.kind.error().is_none() && r.gateway.is_none();
+                let usable =
+                    |r: &Route6| r.kind.error().is_none() && r.gateway.is_none() && !r.rejects();
                 let in_table = table
                     .filter(|table| self.tables6.contains(table))
                     .and_then(|table| self.lookup6_in(table, via, named, &Flow6::default()))

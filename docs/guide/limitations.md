@@ -2665,11 +2665,7 @@ still follow 7.0 and are moving to master
   encapsulations, nexthop objects, realms, expiries, source prefixes, router preferences and the
   anycast, multicast and NAT kinds (and broadcast for IPv6) are
   `EOPNOTSUPP`, and so are policy rules (`RTM_NEWRULE`), so no lookup
-  reaches a table but the local, main and default ones. A connection
-  whose `IPV6_MINHOPCOUNT` refuses the ICMPv6 no route that its SYN into
-  an IPv6 route through `lo` brings back counts nothing for the SYNs it
-  sends again, where Linux counts each as dropped and answered; this is
-  being implemented.
+  reaches a table but the local, main and default ones.
   A route's metrics (`RTA_METRICS`) are kept and shown, but change
   nothing a socket does: its MTU, hop limit, window and congestion control
   are their defaults whatever its route holds. A route may name no

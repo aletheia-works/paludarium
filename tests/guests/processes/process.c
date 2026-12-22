@@ -44993,6 +44993,108 @@ static int vvar_time_namespace_case(void) {
     return 0;
 }
 
+/* What SO_ERROR tells of a connection, twice. */
+static void two_errors(int fd, const char *label) {
+    int first = -1, second = -1;
+    socklen_t size = sizeof first;
+    getsockopt(fd, SOL_SOCKET, SO_ERROR, &first, &size);
+    getsockopt(fd, SOL_SOCKET, SO_ERROR, &second, &size);
+    printf("%s: SO_ERROR=%d then %d\n", label, first, second);
+}
+/* Waits for a connection for 2.5 seconds at most: how it ends, to a half
+   second. */
+static void waited(int fd, const char *label) {
+    struct pollfd p = {.fd = fd, .events = POLLOUT};
+    struct timespec before, after;
+    clock_gettime(CLOCK_MONOTONIC, &before);
+    int n = poll(&p, 1, 2500);
+    clock_gettime(CLOCK_MONOTONIC, &after);
+    long ms = (after.tv_sec - before.tv_sec) * 1000 + (after.tv_nsec - before.tv_nsec) / 1000000;
+    printf("%s: poll=%d revents=%#x at %ld\n", label, n, p.revents, ms / 500 * 500);
+}
+/* route-through-lo's connections to `to`, into the rejecting route, whose
+   soft error nothing reads before they fail, are disconnected or connect
+   elsewhere, or whose IPV6_MINHOPCOUNT, by which they hear the error, is
+   changed before the SYN is sent again. */
+static void soft_error_rows(const struct sockaddr_in6 *to) {
+    struct sockaddr_in6 here = {.sin6_family = AF_INET6, .sin6_addr = in6addr_loopback};
+    const struct sockaddr none = {.sa_family = AF_UNSPEC};
+    socklen_t size = sizeof here;
+    int listener = socket(AF_INET6, SOCK_STREAM, 0);
+    bind(listener, (void *)&here, sizeof here);
+    listen(listener, 8);
+    getsockname(listener, (void *)&here, &size);
+    enum { UNREAD = 6 };
+    int fd[UNREAD];
+    for (int i = 0; i < UNREAD; i++) {
+        fd[i] = socket(AF_INET6, SOCK_STREAM | SOCK_NONBLOCK, 0);
+        const int most = 255;
+        if (i == 5) setsockopt(fd[i], IPPROTO_IPV6, 73, &most, sizeof most);
+        printf("connect %d=%ld\n", i, netns_result(connect(fd[i], (void *)to, sizeof *to)));
+    }
+    printf("disconnect 1=%ld\n", netns_result(connect(fd[1], &none, sizeof none)));
+    two_errors(fd[1], "disconnected");
+    printf("disconnect 2=%ld\n", netns_result(connect(fd[2], &none, sizeof none)));
+    printf("connect 2 to ::1=%ld\n", netns_result(connect(fd[2], (void *)&here, sizeof here)));
+    waited(fd[2], "disconnected, connected to ::1");
+    two_errors(fd[2], "disconnected, connected to ::1");
+    int least = 255;
+    printf("minhopcount 4=%ld\n", netns_result(setsockopt(fd[4], IPPROTO_IPV6, 73, &least, sizeof least)));
+    least = 0;
+    printf("minhopcount 5=%ld\n", netns_result(setsockopt(fd[5], IPPROTO_IPV6, 73, &least, sizeof least)));
+    waited(fd[0], "unread");
+    two_errors(fd[0], "unread");
+    waited(fd[3], "failed");
+    printf("connect 3 to ::1=%ld\n", netns_result(connect(fd[3], (void *)&here, sizeof here)));
+    printf("connect 3 to ::1 again=%ld\n", netns_result(connect(fd[3], (void *)&here, sizeof here)));
+    waited(fd[3], "failed, connected to ::1");
+    two_errors(fd[3], "failed, connected to ::1");
+    waited(fd[5], "heard after the first");
+    two_errors(fd[5], "heard after the first");
+    waited(fd[4], "unheard after the first");
+    two_errors(fd[4], "unheard after the first");
+    for (int i = 0; i < UNREAD; i++) close(fd[i]);
+    /* A listener whose queue one connection fills: the others wait. */
+    struct sockaddr_in6 full = {.sin6_family = AF_INET6, .sin6_addr = in6addr_loopback};
+    int queue = socket(AF_INET6, SOCK_STREAM, 0);
+    bind(queue, (void *)&full, sizeof full);
+    listen(queue, 0);
+    getsockname(queue, (void *)&full, &size);
+    static const char *const labels[] = {"open, disconnected", "waiting, disconnected", "waiting, shut down",
+                                         "rejected, disconnected, waiting", "rejected, shut down"};
+    for (int i = 0; i < 5; i++) {
+        fd[i] = socket(AF_INET6, SOCK_STREAM | SOCK_NONBLOCK, 0);
+        if (i >= 3) connect(fd[i], (void *)to, sizeof *to);
+        if (i == 3) printf("%s: disconnect=%ld\n", labels[i], netns_result(connect(fd[i], &none, sizeof none)));
+        if (i != 4) printf("%s: connect=%ld\n", labels[i], netns_result(connect(fd[i], (void *)&full, sizeof full)));
+        if (i < 2) printf("%s: %ld\n", labels[i], netns_result(connect(fd[i], &none, sizeof none)));
+        if (i == 2 || i == 4) printf("%s: %ld\n", labels[i], netns_result(shutdown(fd[i], SHUT_RDWR)));
+        two_errors(fd[i], labels[i]);
+    }
+    for (int i = 0; i < 5; i++) close(fd[i]);
+    close(queue);
+    close(listener);
+    /* Connections of which one side, or both, are closed. */
+    int pairs = socket(AF_INET6, SOCK_STREAM, 0);
+    here = (struct sockaddr_in6){.sin6_family = AF_INET6, .sin6_addr = in6addr_loopback};
+    bind(pairs, (void *)&here, sizeof here);
+    listen(pairs, 8);
+    getsockname(pairs, (void *)&here, &size);
+    static const char *const sides[] = {"accepted", "peer closed", "shut for writing", "both closed"};
+    for (int i = 0; i < 4; i++) {
+        int own = socket(AF_INET6, SOCK_STREAM, 0);
+        printf("%s: connect=%ld\n", sides[i], netns_result(connect(own, (void *)&here, sizeof here)));
+        int peer = accept(pairs, NULL, NULL);
+        if (i >= 2) shutdown(own, SHUT_WR);
+        if (i & 1) close(peer);
+        usleep(50000);
+        printf("%s: disconnect=%ld\n", sides[i], netns_result(connect(own, &none, sizeof none)));
+        two_errors(own, sides[i]);
+        close(own);
+        if (!(i & 1)) close(peer);
+    }
+    close(pairs);
+}
 int main(int argc, char **argv) {
     if (getenv("PALUDARIUM_EMPTY_ARGV")) return exec_arguments_empty(argc, argv);
     if (argc >= 1 && !strncmp(argv[0], "./interp", 8)) return script_show(argc, argv);
@@ -47415,10 +47517,18 @@ int main(int argc, char **argv) {
             printf("up=%d\n", nl_quiet(ctl, 16, 0, &link, sizeof link));
             struct nl_rt route = {.family = AF_INET6, .table = 254, .protocol = 3, .kind = 1, .oif = 1};
             nl_route(ctl, name.pid, 24, 0x600, "2001:db8:9::", 64, route, "add 2001:db8:9::/64 dev lo");
+            /* Through a gateway on lo, where Linux takes one. */
+            static const char *const gateways[] = {"::1", "fe80::1", "2001:db8:9::1", "2001:db8:c::1"};
+            for (int i = 0; i < 4; i++) {
+                char dst[32];
+                snprintf(dst, sizeof dst, "2001:db8:a%d::", i);
+                route.gw = gateways[i];
+                nl_route(ctl, name.pid, 24, 0x600, dst, 64, route, gateways[i]);
+            }
             FILE *routes = fopen("/proc/net/ipv6_route", "r");
             char line[256];
             while (routes && fgets(line, sizeof line, routes)) {
-                if (!strncmp(line, "20010db8000900000000000000000000", 32)) printf("ipv6_route: %s", line);
+                if (!strncmp(line, "20010db80009", 12) || !strncmp(line, "20010db800a", 11)) printf("ipv6_route: %s", line);
             }
             if (routes) fclose(routes);
             struct sockaddr_in6 to = {.sin6_family = AF_INET6, .sin6_port = htons(7)};
@@ -47455,6 +47565,11 @@ int main(int argc, char **argv) {
             long out = snmp6_counter("Icmp6OutDestUnreachs");
             long in = snmp6_counter("Icmp6InDestUnreachs");
             printf("Ip6OutNoRoutes=%ld Icmp6OutDestUnreachs=%ld Icmp6InDestUnreachs=%ld\n", no_routes, out, in);
+            soft_error_rows(&to);
+            no_routes = snmp6_counter("Ip6OutNoRoutes") - no_routes;
+            out = snmp6_counter("Icmp6OutDestUnreachs") - out;
+            in = snmp6_counter("Icmp6InDestUnreachs") - in;
+            printf("Ip6OutNoRoutes +%ld Icmp6OutDestUnreachs +%ld Icmp6InDestUnreachs +%ld\n", no_routes, out, in);
             fflush(stdout);
             _exit(0);
         }

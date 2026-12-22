@@ -8427,14 +8427,10 @@ fn a_socket_that_does_not_route_through_a_device_leaves_from_its_link_address() 
     assert_eq!(source(f, 1), [10, 0, 0, 1]);
 }
 
-/// In a new network namespace an IPv6 route through `lo` is a rejecting
-/// one (`fib6_is_reject`): a datagram into it is sent and dropped, and
-/// ICMPv6's no route comes back, the pending error only of a socket that
-/// asks for errors (`udpv6_err`); a connection keeps it as its soft error,
-/// which `SO_ERROR` takes once, and fails with it as its SYN is sent again
-/// a second later (`tcp_v6_err`).
-#[test]
-fn an_ipv6_route_through_lo_drops_what_it_takes_and_answers_no_route() {
+/// A network namespace with `lo` up and 2001:db8:9::/64 through it, a
+/// rejecting route, the address [2001:db8:9::5]:7 at `DATA + 0x600` and a 1
+/// at `DATA + 0x300`; with its route netlink socket.
+fn rejecting_route() -> (Fixture, u64) {
     let mut f = Fixture::new();
     f.host.now.store(PathLost::START, Ordering::SeqCst);
     assert_eq!(f.ret(272, [0x4000_0000, 0, 0, 0, 0, 0]), 0);
@@ -8459,6 +8455,25 @@ fn an_ipv6_route_through_lo_drops_what_it_takes_and_answers_no_route() {
     f.mem
         .write(GuestAddr(DATA + 0x300), &1u32.to_le_bytes())
         .unwrap();
+    (f, ctl)
+}
+/// Runs what is due `millis` after [`PathLost::START`].
+fn at_millis(f: &Fixture, millis: u64) {
+    let now = PathLost::START + millis * 1_000_000;
+    f.host.now.store(now, Ordering::SeqCst);
+    let deadlines = Arc::clone(&f.kernel.files.readiness.deadlines);
+    deadlines.run(|| Some(now));
+}
+
+/// In a new network namespace an IPv6 route through `lo` is a rejecting
+/// one (`fib6_is_reject`): a datagram into it is sent and dropped, and
+/// ICMPv6's no route comes back, the pending error only of a socket that
+/// asks for errors (`udpv6_err`); a connection keeps it as its soft error,
+/// which `SO_ERROR` takes once, and fails with it as its SYN is sent again
+/// a second later (`tcp_v6_err`).
+#[test]
+fn an_ipv6_route_through_lo_drops_what_it_takes_and_answers_no_route() {
+    let (mut f, _) = rejecting_route();
     let send = |f: &mut Fixture, fd: u64| f.ret(44, [fd, DATA + 0x400, 2, 0, DATA + 0x600, 28]);
     let plain = f.ret(41, [10, 2, 0, 0, 0, 0]);
     assert_eq!(send(&mut f, plain), 2);
@@ -8475,19 +8490,100 @@ fn an_ipv6_route_through_lo_drops_what_it_takes_and_answers_no_route() {
     );
     assert_eq!(int_option(&mut f, tcp, 1, 4).1, 101);
     assert_eq!(int_option(&mut f, tcp, 1, 4).1, 0);
-    let at = |f: &mut Fixture, millis: u64| {
-        let now = PathLost::START + millis * 1_000_000;
-        f.host.now.store(now, Ordering::SeqCst);
-        let deadlines = Arc::clone(&f.kernel.files.readiness.deadlines);
-        deadlines.run(|| Some(now));
-    };
-    at(&mut f, 900);
+    at_millis(&f, 900);
     assert_eq!(
         f.ret(42, [tcp, DATA + 0x600, 28, 0, 0, 0]),
         Errno(114).to_syscall_return()
     );
-    at(&mut f, 1000);
+    at_millis(&f, 1000);
     assert_eq!(int_option(&mut f, tcp, 1, 4).1, 101);
+}
+
+/// A connection into a rejecting route looks at its `IPV6_MINHOPCOUNT` as
+/// each error comes: one that refuses the first and takes the next fails
+/// with that, and one that takes the first alone keeps it as its soft error
+/// and tries on. A disconnect leaves the soft error, after `ECONNRESET`.
+#[test]
+fn a_rejected_connection_takes_errors_by_its_hop_count_at_each_try() {
+    let (mut f, _) = rejecting_route();
+    f.mem
+        .write(GuestAddr(DATA + 0x304), &255u32.to_le_bytes())
+        .unwrap();
+    f.mem
+        .write(GuestAddr(DATA + 0x308), &0u32.to_le_bytes())
+        .unwrap();
+    let least = |f: &mut Fixture, fd: u64, at: u64| f.ret(54, [fd, 41, 73, DATA + at, 4, 0]);
+    let error = |f: &mut Fixture, fd: u64| int_option(f, fd, 1, 4).1;
+    let [heard, unheard, gone] = [(); 3].map(|()| f.ret(41, [10, 0x801, 0, 0, 0, 0]));
+    assert_eq!(least(&mut f, heard, 0x304), 0);
+    for fd in [heard, unheard, gone] {
+        assert_eq!(
+            f.ret(42, [fd, DATA + 0x600, 28, 0, 0, 0]),
+            Errno(115).to_syscall_return()
+        );
+    }
+    assert_eq!(least(&mut f, heard, 0x308), 0);
+    assert_eq!(least(&mut f, unheard, 0x304), 0);
+    // connect to AF_UNSPEC.
+    f.mem.write(GuestAddr(DATA + 0x700), &[0; 16]).unwrap();
+    assert_eq!(f.ret(42, [gone, DATA + 0x700, 16, 0, 0, 0]), 0);
+    assert_eq!([error(&mut f, gone), error(&mut f, gone)], [104, 101]);
+    assert_eq!(error(&mut f, gone), 0);
+    at_millis(&f, 1000);
+    assert_eq!([error(&mut f, heard), error(&mut f, heard)], [101, 0]);
+    assert_eq!([error(&mut f, unheard), error(&mut f, unheard)], [101, 0]);
+    at_millis(&f, 2500);
+    let again = |f: &mut Fixture| f.ret(42, [unheard, DATA + 0x600, 28, 0, 0, 0]);
+    assert_eq!(again(&mut f), Errno(114).to_syscall_return());
+    // It takes the one at 3 seconds.
+    assert_eq!(least(&mut f, unheard, 0x308), 0);
+    at_millis(&f, 3000);
+    assert_eq!([error(&mut f, unheard), error(&mut f, unheard)], [101, 0]);
+}
+
+/// A disconnect leaves `ECONNRESET` pending on a socket that was connected,
+/// whichever side had closed, but not once both had.
+#[test]
+fn a_disconnected_connection_has_a_reset_pending_unless_both_sides_closed() {
+    let mut f = network_fixture(&[]);
+    let (listener, port) = loopback_listener(&mut f, 8);
+    f.mem.write(GuestAddr(DATA + 0x700), &[0; 16]).unwrap();
+    for (own, peer, pending) in [
+        (false, false, 104),
+        (false, true, 104),
+        (true, false, 104),
+        (true, true, 0),
+    ] {
+        let client = loopback_client(&mut f, port);
+        let accepted = f.ret(43, [listener, 0, 0, 0, 0, 0]);
+        if own {
+            assert_eq!(f.ret(48, [client, 1, 0, 0, 0, 0]), 0);
+        }
+        if peer {
+            assert_eq!(f.ret(3, [accepted, 0, 0, 0, 0, 0]), 0);
+        }
+        assert_eq!(f.ret(42, [client, DATA + 0x700, 16, 0, 0, 0]), 0);
+        assert_eq!(int_option(&mut f, client, 1, 4).1, pending, "{own} {peer}");
+        assert_eq!(int_option(&mut f, client, 1, 4).1, 0);
+    }
+}
+
+/// No IPv6 route goes through a gateway that a rejecting route takes:
+/// `EHOSTUNREACH`, as for one no route takes.
+#[test]
+fn a_gateway_behind_a_rejecting_route_is_unreachable() {
+    let (mut f, ctl) = rejecting_route();
+    // 2001:db8:a::/64 via 2001:db8:9::1 dev lo.
+    let mut route = vec![10, 64, 0, 0, 254, 3, 0, 1, 0, 0, 0, 0];
+    route.extend([20, 0, 1, 0, 0x20, 1, 0x0d, 0xb8, 0, 10]);
+    route.extend([0; 10]);
+    route.extend([20, 0, 5, 0, 0x20, 1, 0x0d, 0xb8, 0, 9]);
+    route.extend([0, 0, 0, 0, 0, 0, 0, 0, 0, 1]);
+    route.extend([8, 0, 4, 0, 1, 0, 0, 0]);
+    let len = netlink_request(&f, DATA, 24, 0x605, 2, &route);
+    assert_eq!(f.ret(44, [ctl, DATA, len, 0, 0, 0]), len);
+    let acks = netlink_replies(&mut f, ctl);
+    assert_eq!(acks[0].4[..4], (-113i32).to_le_bytes());
 }
 
 /// A connection whose peer's address goes loses what it sends, as Linux's

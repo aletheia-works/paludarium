@@ -5752,36 +5752,27 @@ fn affinity_target(
     }
 }
 
-/// The host's CPUs, numbered from 0, as Linux's `cpu_active_mask`.
-pub(crate) fn active_cpus(c: &Context<'_>) -> usize {
-    c.host.cpu_count().clamp(1, 8192)
-}
-
-/// The CPU mask of thread `pid`: the one `sched_setaffinity` gave it, or
-/// every CPU. Linux copies its whole CPU mask, a whole number of 64-bit
-/// words.
+/// The online CPUs thread `pid` may run on: those of the mask
+/// `sched_setaffinity` gave it, or every one. Linux copies its whole CPU
+/// mask, a whole number of 64-bit words.
 fn sys_sched_getaffinity(c: &mut Context<'_>, a: [u64; 6]) -> Outcome {
     let (pid, len) = (a[0] as u32 as i32, a[1] as u32);
-    let cpus = active_cpus(c);
-    if (len as usize) * 8 < cpus || len % 8 != 0 {
+    if (len as usize) * 8 < crate::cpus::possible(c.host) || len % 8 != 0 {
         return err(Errno::EINVAL);
     }
     let (tid, other) = match affinity_target(c, pid) {
         Ok(target) => target,
         Err(e) => return err(e),
     };
-    let words = cpus.div_ceil(64);
-    let set = other.as_deref().unwrap_or(c.group).affinity(tid);
-    let mut mask = vec![0u8; words * 8];
-    for cpu in 0..cpus {
-        let allowed = set.as_ref().is_none_or(|set| {
-            set.get(cpu / 64)
-                .is_some_and(|word| word >> (cpu % 64) & 1 != 0)
-        });
-        if allowed {
-            mask[cpu / 8] |= 1 << (cpu % 8);
-        }
+    let mut set = crate::cpus::online(c.host);
+    if let Some(mask) = other.as_deref().unwrap_or(c.group).affinity(tid) {
+        set.keep(&crate::cpus::Set::of(mask));
     }
+    let mask: Vec<u8> = set
+        .words()
+        .iter()
+        .flat_map(|word| word.to_le_bytes())
+        .collect();
     let copied = mask.len().min(len as usize);
     match copy_whole(c.mem, a[2], &mask[..copied]) {
         Ok(()) => ok(copied as u64),
@@ -5791,31 +5782,22 @@ fn sys_sched_getaffinity(c: &mut Context<'_>, a: [u64; 6]) -> Outcome {
 
 /// `sched_setaffinity`, as Linux's: the mask is read up to the size of a CPU
 /// mask (a shorter one counts the rest as clear, `EFAULT` if it cannot be
-/// read), keeps only the host's CPUs, and an empty result is `EINVAL`. The
-/// mask is kept for `sched_getaffinity` and inherited by new threads and
-/// processes; the host still runs the thread on any of its CPUs. A
-/// `SCHED_DEADLINE` thread's mask must keep every CPU (`EBUSY`).
+/// read), keeps only the CPUs that may be brought up, and is `EINVAL` with
+/// none of them online. The mask is kept for `sched_getaffinity` and
+/// inherited by new threads and processes; the host still runs the thread on
+/// any of its CPUs. A `SCHED_DEADLINE` thread's mask must keep every online
+/// CPU (`EBUSY`).
 fn sys_sched_setaffinity(c: &mut Context<'_>, a: [u64; 6]) -> Outcome {
+    use crate::cpus::{Set, mask_size, online, possible};
     let (pid, len) = (a[0] as u32 as i32, a[1] as usize);
-    let cpus = active_cpus(c);
-    let words = cpus.div_ceil(64);
-    let mut bytes = vec![0u8; words * 8];
+    let mut bytes = vec![0u8; mask_size(c.host)];
     let read = len.min(bytes.len());
     if c.mem.read(GuestAddr(a[2]), &mut bytes[..read]).is_err() {
         return err(Errno::EFAULT);
     }
-    let mut mask: Vec<u64> = bytes
-        .as_chunks::<8>()
-        .0
-        .iter()
-        .map(|word| u64::from_le_bytes(*word))
-        .collect();
-    // Only the CPUs the host has.
-    if !cpus.is_multiple_of(64)
-        && let Some(last) = mask.last_mut()
-    {
-        *last &= (1u64 << (cpus % 64)) - 1;
-    }
+    let words = bytes.as_chunks::<8>().0.iter();
+    let mut mask = Set::of(words.map(|word| u64::from_le_bytes(*word)).collect());
+    mask.keep(&Set::first(possible(c.host)));
     // The mask is read first (EFAULT), then the thread found (ESRCH), and
     // only then is an empty mask refused (EINVAL), as in Linux.
     let (tid, other) = match affinity_target(c, pid) {
@@ -5824,18 +5806,14 @@ fn sys_sched_setaffinity(c: &mut Context<'_>, a: [u64; 6]) -> Outcome {
     };
     // dl_task_check_affinity: a deadline thread keeps every CPU (EBUSY).
     let group = other.as_deref().unwrap_or(c.group);
-    if group.sched(tid).deadline_policy()
-        && !(0..cpus).all(|cpu| {
-            mask.get(cpu / 64)
-                .is_some_and(|word| word >> (cpu % 64) & 1 != 0)
-        })
-    {
+    let online = online(c.host);
+    if group.sched(tid).deadline_policy() && !online.within(&mask) {
         return err(Errno(16)); // EBUSY
     }
-    if mask.iter().all(|&word| word == 0) {
+    if !online.iter().any(|cpu| mask.contains(cpu)) {
         return err(Errno::EINVAL);
     }
-    other.as_deref().unwrap_or(c.group).set_affinity(tid, mask);
+    group.set_affinity(tid, mask.into_words());
     ok(0)
 }
 
@@ -5961,7 +5939,7 @@ fn sys_sched_get_priority(c: &mut Context<'_>, a: [u64; 6]) -> Outcome {
 /// the base slice of 0.75 ms times 1 + log2 of the CPUs (at most 8).
 pub(crate) fn scheduler_slice(host: &dyn Host) -> paludarium_host::SchedulerSlice {
     host.scheduler_slice().unwrap_or_else(|| {
-        let cpus = host.cpu_count().clamp(1, 8192);
+        let cpus = crate::cpus::online_count(host);
         paludarium_host::SchedulerSlice {
             slice: 750_000 * (1 + u64::from(cpus.min(8).ilog2())),
             tick: 1_000_000,
@@ -6139,7 +6117,7 @@ fn sys_membarrier(c: &mut Context<'_>, a: [u64; 6]) -> Outcome {
             let cpu = (flags & FLAG_CPU != 0).then_some(a[2] as u32 as i32);
             let cpus = &c.processes.cpus;
             if let Some(cpu) = cpu.filter(|&cpu| cpu >= 0)
-                && cpu as usize >= c.host.cpu_count().clamp(1, 8192)
+                && cpu as usize >= crate::cpus::possible(c.host)
             {
                 return ok(0);
             }

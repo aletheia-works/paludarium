@@ -493,7 +493,7 @@ const RLIMIT_MEMLOCK: usize = 8;
 /// `CAP_IPC_LOCK`.
 fn limits(c: &Context<'_>, accounts: &Accounts, user_extra: u64) -> Option<(u64, u64)> {
     let kb = i64::from(c.processes.sysctls.perf_event_mlock_kb());
-    let cpus = c.host.cpu_count().max(1) as i64;
+    let cpus = crate::cpus::online_count(c.host) as i64;
     // An `int` of KiB in pages, as an `unsigned long` takes it.
     let user_limit = ((kb >> 2) as u64).wrapping_mul(cpus as u64);
     let uid = c.process.credentials.uid;

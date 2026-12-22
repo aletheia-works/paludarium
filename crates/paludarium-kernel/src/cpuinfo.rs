@@ -190,7 +190,7 @@ fn identify() -> Identity {
     }
 }
 
-/// `/proc/cpuinfo` for `cpus` CPUs, each online. With no topology leaf
+/// `/proc/cpuinfo` for `cpus`, the online ones. With no topology leaf
 /// and no HTT or CmpLegacy bit, Linux takes each CPU for a package of its
 /// own, of one core with one thread, its APIC ID the CPU's number; the
 /// initial APIC ID is the one `cpuid`'s leaf 1 gives. There is no model
@@ -199,7 +199,7 @@ fn identify() -> Identity {
 /// and 0x8000_0006), no time stamp counter in `cpuid`, so no `cpu MHz`,
 /// and no power management (leaf 0x8000_0007). Nothing calibrates a delay
 /// loop, so `bogomips` is 0.
-pub(crate) fn render(cpus: usize) -> Vec<u8> {
+pub(crate) fn render(cpus: &crate::cpus::Set) -> Vec<u8> {
     use std::fmt::Write;
     let id = identify();
     let names = |words: &[u32], names: &[(u16, &str)]| {
@@ -216,7 +216,7 @@ pub(crate) fn render(cpus: usize) -> Vec<u8> {
     let bugs = names(&id.bugs, BUG_NAMES);
     let vendor = String::from_utf8_lossy(&id.vendor);
     let mut out = String::new();
-    for cpu in 0..cpus {
+    for cpu in cpus.iter() {
         let _ = write!(
             out,
             "processor\t: {cpu}\nvendor_id\t: {vendor}\ncpu family\t: {}\nmodel\t\t: {}\n\
@@ -339,7 +339,7 @@ mod tests {
 
     #[test]
     fn each_cpu_has_a_record_in_linux_s_format() {
-        let text = String::from_utf8(render(2)).unwrap();
+        let text = String::from_utf8(render(&crate::cpus::Set::first(2))).unwrap();
         let records: Vec<&str> = text.split_terminator("\n\n").collect();
         assert_eq!(records.len(), 2);
         assert!(text.ends_with("power management:\n\n"));

@@ -809,8 +809,8 @@ impl CpuTimes {
 }
 /// The figures `/proc/stat` reports.
 pub(crate) struct SystemStat {
-    /// The CPUs, as `sched_getaffinity` counts them.
-    pub(crate) cpus: usize,
+    /// The online CPUs.
+    pub(crate) cpus: crate::cpus::Set,
     /// When the system booted, in seconds since the epoch: the real-time
     /// clock less the monotonic one.
     pub(crate) boot_time: u64,
@@ -846,7 +846,7 @@ pub(crate) fn render_system_stat(stat: &SystemStat) -> Vec<u8> {
     let line =
         |time: crate::CpuTime| format!("{} 0 {}{REST}\n", ticks(time.user()), ticks(time.system));
     let mut out = format!("cpu  {}", line(total));
-    for cpu in 0..stat.cpus {
+    for cpu in stat.cpus.iter() {
         out.push_str(&format!("cpu{cpu} {}", line(at(cpu))));
     }
     out.push_str(&format!(
@@ -4446,7 +4446,8 @@ mod tests {
         // The virtual CPU reports no AVX512F, for which Linux's
         // `proc_pid_arch_status` writes nothing.
         assert_eq!(render_arch_status(), b"");
-        let cpuinfo = String::from_utf8(crate::cpuinfo::render(1)).unwrap();
+        let cpuinfo =
+            String::from_utf8(crate::cpuinfo::render(&crate::cpus::Set::first(1))).unwrap();
         assert!(cpuinfo.contains("\nflags\t\t: "));
         assert!(!cpuinfo.split_whitespace().any(|flag| flag == "avx512f"));
     }
@@ -5221,7 +5222,7 @@ mod generated_tests {
         );
         assert_eq!(render_comm(b"name\0rest"), b"name\n");
         let stat = render_system_stat(&SystemStat {
-            cpus: 2,
+            cpus: crate::cpus::Set::first(2),
             boot_time: 1_700_000_000,
             forks: 9,
             running: 1,

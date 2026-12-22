@@ -122,7 +122,7 @@ impl Table {
 impl Cpus {
     fn slots(&self, host: &dyn Host) -> &[AtomicU64] {
         self.slots.get_or_init(|| {
-            (0..host.cpu_count().clamp(1, 8192))
+            (0..crate::cpus::possible(host))
                 .map(|_| AtomicU64::new(0))
                 .collect()
         })

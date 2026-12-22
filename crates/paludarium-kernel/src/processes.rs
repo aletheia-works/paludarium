@@ -4595,12 +4595,9 @@ impl Kernel {
         attr: &scheduling::Attr,
     ) -> Result<u64, Errno> {
         let caller = thread.state.credentials.task_ids();
-        let cpus = self.host.cpu_count().clamp(1, 8192);
+        let cpus = crate::cpus::online_count(&*self.host);
         let every_cpu = target.group.affinity(target.tid).is_none_or(|mask| {
-            (0..cpus).all(|cpu| {
-                mask.get(cpu / 64)
-                    .is_some_and(|word| word >> (cpu % 64) & 1 != 0)
-            })
+            crate::cpus::online(&*self.host).within(&crate::cpus::Set::of(mask))
         });
         let mut decided = scheduling::Target {
             sched: scheduling::Sched::default(),
@@ -5336,7 +5333,7 @@ impl Kernel {
             let hash = self.group.futex_hash().get();
             hash.grow(
                 self.group.threads().len(),
-                self.host.cpu_count().clamp(1, 8192),
+                crate::cpus::online_count(&*self.host),
             );
             group.futex_hash().set(hash);
         }

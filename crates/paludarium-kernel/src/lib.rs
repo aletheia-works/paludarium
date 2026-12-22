@@ -17,6 +17,7 @@ mod arguments;
 mod aux_clocks;
 mod coredump;
 mod cpuinfo;
+mod cpus;
 mod credentials;
 mod inbox;
 mod inotify;

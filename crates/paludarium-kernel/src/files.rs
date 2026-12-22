@@ -15526,9 +15526,7 @@ fn system_file(
     flags: u32,
 ) -> Arc<dyn FileHandle> {
     let content = match entry {
-        crate::proc::SystemEntry::Cpuinfo => {
-            crate::cpuinfo::render(crate::syscalls::active_cpus(c))
-        }
+        crate::proc::SystemEntry::Cpuinfo => crate::cpuinfo::render(&crate::cpus::online(c.host)),
         crate::proc::SystemEntry::Loadavg => {
             // The last number the reader's PID namespace handed out in
             // turn (`idr_get_cursor` of `task_active_pid_ns`, less 1).
@@ -15558,7 +15556,7 @@ fn system_file(
                 .saturating_sub(clock(paludarium_host::ClockId::Boottime))
                 .saturating_add_signed(crate::syscalls::boottime_offset(c).saturating_neg());
             crate::proc::render_system_stat(&crate::proc::SystemStat {
-                cpus: crate::syscalls::active_cpus(c),
+                cpus: crate::cpus::online(c.host),
                 boot_time: boot / 1_000_000_000,
                 forks,
                 running: c.processes.running_tasks(c.tid),

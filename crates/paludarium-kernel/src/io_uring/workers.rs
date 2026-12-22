@@ -88,7 +88,7 @@ pub(super) fn add_task(c: &Context<'_>, ring: &Ring) {
     let new = {
         let mut task = c.inbox.task_work();
         let context = task.context.get_or_insert_with(|| {
-            let cpus = u32::try_from(crate::syscalls::active_cpus(c)).unwrap_or(u32::MAX);
+            let cpus = u32::try_from(crate::cpus::online_count(c.host)).unwrap_or(u32::MAX);
             let bound = ring.queues().sq_entries.min(cpus.saturating_mul(4));
             let mut workers = [bound as i32, nproc as i32];
             if let Some(limits) = limits {
@@ -168,11 +168,11 @@ pub(super) fn register_max_workers(c: &Context<'_>, ring: &Ring, arg: u64) -> Re
 /// `IORING_REGISTER_IOWQ_AFF` (`io_register_iowq_aff`): a CPU mask of
 /// `len` bytes at `arg`, no more than a CPU mask's size (`EFAULT`), for the
 /// thread's io-wq (`EINVAL` without one). It must name only CPUs the
-/// thread's cpuset allows, which here is every CPU, as the CPUs that may be
-/// brought up are the online ones and there is no cpuset; bits past the
-/// last CPU are not looked at. With no worker to run, nothing keeps it.
+/// thread's cpuset allows, which here is every CPU, as there is only the
+/// root cpuset, and that allows every CPU that may be brought up, offline
+/// or not; bits past the last CPU are not looked at. With no worker to run, nothing keeps it.
 pub(super) fn register_affinity(c: &Context<'_>, arg: u64, len: u32) -> Result<u64, Errno> {
-    let size = crate::syscalls::active_cpus(c).div_ceil(64) * 8;
+    let size = crate::cpus::mask_size(c.host);
     let mut mask = vec![0u8; (len as usize).min(size)];
     c.mem
         .read(GuestAddr(arg), &mut mask)

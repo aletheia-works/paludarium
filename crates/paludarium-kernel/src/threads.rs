@@ -3898,7 +3898,7 @@ impl Kernel {
         // the threads there are before it.
         self.group.futex_hash().get().grow(
             self.group.threads().len(),
-            self.host.cpu_count().clamp(1, 8192),
+            crate::cpus::online_count(&*self.host),
         );
         // Its number in the maker's PID namespace, which is its own.
         let number = child_namespaces.pid.number(tid);

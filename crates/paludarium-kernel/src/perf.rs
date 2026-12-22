@@ -1299,7 +1299,7 @@ fn open(c: &mut Context<'_>, a: [u64; 6]) -> Result<u64, Errno> {
         return Err(Errno::EINVAL);
     }
     // perf_event_alloc.
-    let cpus = c.host.cpu_count().max(1);
+    let cpus = crate::cpus::possible(c.host);
     if (cpu < 0 || cpu as usize >= cpus) && (task.is_none() || cpu != -1) {
         return Err(Errno::EINVAL);
     }

@@ -957,7 +957,7 @@ fn setup(c: &mut Context<'_>, nr_events: u32, ctxp: u64) -> Result<u64, Errno> {
         return Err(Errno::EINVAL);
     }
     let max_reqs = nr_events;
-    let cpus = crate::syscalls::active_cpus(c) as u32;
+    let cpus = crate::cpus::possible(c.host) as u32;
     let events = nr_events.max(cpus.saturating_mul(4));
     if events > MAX_EVENTS {
         return Err(Errno::EINVAL);

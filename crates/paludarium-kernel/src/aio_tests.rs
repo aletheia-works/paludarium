@@ -179,7 +179,7 @@ impl Fixture {
 /// The events a context of `nr` has: twice at least four for each CPU,
 /// and two, made as many as fill its pages.
 fn ring_events(host: &RecordingHost, nr: u32) -> u32 {
-    let cpus = host.cpu_count().clamp(1, 8192) as u32;
+    let cpus = crate::cpus::possible(host) as u32;
     let events = nr.max(cpus * 4) * 2 + 2;
     let pages = (32 + 32 * u64::from(events)).div_ceil(4096);
     ((pages * 4096 - 32) / 32) as u32

@@ -1079,7 +1079,7 @@ fn empty(
     {
         return Err(Errno::EINVAL);
     }
-    let cpus = c.host.cpu_count().clamp(1, 8192) as u64;
+    let cpus = crate::cpus::possible(c.host) as u64;
     let max_entries = entries(kind, max_entries, flags, cpus);
     allocate(
         kind,

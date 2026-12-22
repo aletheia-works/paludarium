@@ -4818,6 +4818,12 @@ kernel.
     (`addrconf_join_anycast`, `dev_forward_change`). Each is counted, once
     for each, the newest first (`__ipv6_dev_ac_inc`). Joined anew, it adds
     a route of type `RTN_ANYCAST` to the local table through the device,
+    which lookups find (`RTM_GETROUTE` gives it through `lo`) and which
+    takes packets in through `lo` as a local one does
+    (`ip6_rt_get_dev_rcu`): a datagram to the address comes to a socket
+    bound to `::`, but TCP takes no connection to it and answers no reset
+    (`tcp_v6_conn_request` asks for a local route), so a connect waits
+    until its handshake times out (`ETIMEDOUT`). It
     joins its solicited-node group (a loopback does not) and tells
     `RTNLGRP_IPV6_ACADDR` (39) with `RTM_NEWANYCAST`; left for good, it
     leaves the group, its route goes, if there still, and it tells

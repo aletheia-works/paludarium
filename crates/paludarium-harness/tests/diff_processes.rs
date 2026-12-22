@@ -1958,6 +1958,8 @@ mod linux {
         // Makes network namespaces, and its checks depend on CAP_SYS_ADMIN.
         veth_ipv6_anycast => ("veth-ipv6-anycast", "veth-ipv6-anycast", root),
         // Makes network namespaces, and its checks depend on CAP_SYS_ADMIN.
+        veth_ipv6_anycast_route => ("veth-ipv6-anycast-route", "veth-ipv6-anycast", root),
+        // Makes network namespaces, and its checks depend on CAP_SYS_ADMIN.
         veth_ipv6_ecmp => ("veth-ipv6-ecmp", "veth-ipv6-ecmp", root),
         // Makes network namespaces, and its checks depend on CAP_SYS_ADMIN.
         veth_ipv6_gateway => ("veth-ipv6-gateway", "veth-ipv6-gateway", root),

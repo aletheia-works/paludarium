@@ -4542,13 +4542,7 @@ impl Addresses {
     fn match6(&self, table: u32, ip: Ipv6Addr, oif: u32) -> Option<Route6> {
         self.routes6
             .iter()
-            .filter(|r| {
-                r.table == table
-                    && r.covers(ip)
-                    && (oif == 0 || r.oif == oif)
-                    && !r.dead
-                    && r.kind != Kind::Anycast
-            })
+            .filter(|r| r.table == table && r.covers(ip) && (oif == 0 || r.oif == oif) && !r.dead)
             .min_by_key(|r| (Reverse(r.len), r.metric))
             .copied()
     }
@@ -4566,7 +4560,7 @@ impl Addresses {
         let matched = self
             .routes6
             .iter()
-            .filter(|r| r.table == table && r.covers(ip) && !r.dead && r.kind != Kind::Anycast)
+            .filter(|r| r.table == table && r.covers(ip) && !r.dead)
             .min_by_key(|r| (Reverse(r.len), r.metric, r.oif != oif))?;
         Some(if matched.oif == oif {
             *matched

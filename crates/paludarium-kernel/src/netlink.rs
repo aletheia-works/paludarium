@@ -5234,9 +5234,12 @@ fn input4(
 ///
 /// [`Addresses::lookup6`]: crate::interface::Addresses::lookup6
 /// The device of the `rt6_info` a lookup makes of `route`: `lo` for a
-/// local one (`ip6_rt_get_dev_rcu`), else its own.
+/// local or anycast one (`ip6_rt_get_dev_rcu`), else its own.
 fn dst_device6(route: &crate::interface::Route6) -> u32 {
-    if route.kind == crate::interface::Kind::Local {
+    if matches!(
+        route.kind,
+        crate::interface::Kind::Local | crate::interface::Kind::Anycast
+    ) {
         LOOPBACK_OIF
     } else {
         route.oif

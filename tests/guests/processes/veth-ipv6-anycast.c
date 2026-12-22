@@ -10,7 +10,15 @@
    solicited-node group. Linux makes a device's link-local address, and an
    address's subnet-router anycast one, from its work queue a little after
    what makes them, so the case polls /proc/net/anycast6 until what it
-   waits for is there. No time is shown. */
+   waits for is there. No time is shown.
+
+   Mode veth-ipv6-anycast-route looks an anycast address up and sends to
+   it: its route (RTN_ANYCAST, in the local table) takes packets in through
+   lo, as a local one does (ip6_rt_get_dev_rcu), so a datagram to it comes
+   to a socket bound to ::, while TCP takes in no connection to it
+   (tcp_v6_conn_request asks for RTF_LOCAL) and answers no reset either.
+   Before the address is joined and once it is left, the prefix's route
+   takes them out of va, where nobody answers for the address. */
 #define _GNU_SOURCE
 #include <arpa/inet.h>
 #include <errno.h>
@@ -383,7 +391,116 @@ static int monitor_of(int group) {
     return fd;
 }
 
+/* RTM_GETROUTE of `ip`: the answer's table, type and RTA_OIF, or the
+   error. */
+static void get_route(const char *ip, const char *label) {
+    struct {
+        unsigned len;
+        unsigned short type, flags;
+        unsigned seq, pid;
+        unsigned char rtm[12];
+        unsigned short rta_len, rta_type;
+        unsigned char dst[16];
+    } q = {.len = sizeof q, .type = RTM_GETROUTE, .flags = NLM_F_REQUEST, .seq = ++seq, .rta_len = 20, .rta_type = RTA_DST};
+    q.rtm[0] = AF_INET6;
+    q.rtm[1] = 128;
+    inet_pton(AF_INET6, ip, q.dst);
+    send(ctl, &q, sizeof q, 0);
+    static unsigned char m[8192];
+    long n = result(recv(ctl, m, sizeof m, 0));
+    if (n < 28) {
+        printf("route %s: %s: %ld\n", ip, label, n);
+        return;
+    }
+    if (*(unsigned short *)(m + 4) == NLMSG_ERROR) {
+        printf("route %s: %s: error %d\n", ip, label, *(int *)(m + 16));
+        return;
+    }
+    int oif = 0;
+    for (unsigned at = 28; at + 4 <= *(unsigned *)m;) {
+        unsigned short len = *(unsigned short *)(m + at), kind = *(unsigned short *)(m + at + 2);
+        if (len < 4) break;
+        if (kind == RTA_OIF) oif = *(int *)(m + at + 4);
+        at += (len + 3) & ~3u;
+    }
+    printf("route %s: %s: table %u type %u oif %d\n", ip, label, m[20], m[23], oif);
+}
+/* A datagram to `ip`, port 4000, and what the socket `r` bound to [::]:4000
+   takes in: its length and source, or nothing within 300 ms. */
+static void datagram_to(int r, const char *ip, const char *label) {
+    int u = socket(AF_INET6, SOCK_DGRAM, 0);
+    struct sockaddr_in6 to = {.sin6_family = AF_INET6, .sin6_port = htons(4000)};
+    inet_pton(AF_INET6, ip, &to.sin6_addr);
+    long sent = result(sendto(u, "hi", 2, 0, (void *)&to, sizeof to));
+    struct pollfd p = {.fd = r, .events = POLLIN};
+    char from_text[64] = "none";
+    long got = -1;
+    if (poll(&p, 1, 300) == 1) {
+        struct sockaddr_in6 from;
+        socklen_t size = sizeof from;
+        char buf[16];
+        got = result(recvfrom(r, buf, sizeof buf, 0, (void *)&from, &size));
+        inet_ntop(AF_INET6, &from.sin6_addr, from_text, sizeof from_text);
+    }
+    printf("datagram to %s: %s: sent %ld, came %ld from %s\n", ip, label, sent, got, from_text);
+    close(u);
+}
+/* A connection to `ip`, port 4001, where the socket `l` listens: a
+   non-blocking connect, what it polls within 300 ms and what `l` accepts. */
+static void connect_to(int l, const char *ip, const char *label) {
+    int c = socket(AF_INET6, SOCK_STREAM | SOCK_NONBLOCK, 0);
+    struct sockaddr_in6 to = {.sin6_family = AF_INET6, .sin6_port = htons(4001)};
+    inet_pton(AF_INET6, ip, &to.sin6_addr);
+    long r = result(connect(c, (void *)&to, sizeof to));
+    struct pollfd p = {.fd = c, .events = POLLOUT};
+    long ready = result(poll(&p, 1, 300));
+    int error = 0;
+    socklen_t size = sizeof error;
+    getsockopt(c, SOL_SOCKET, SO_ERROR, &error, &size);
+    int a = accept4(l, NULL, NULL, SOCK_NONBLOCK);
+    printf("connect to %s: %s: %ld, polled %ld 0x%x, error %d, accepted %ld\n", ip, label, r, ready, p.revents, error,
+           a < 0 ? -errno : 1L);
+    if (a >= 0) close(a);
+    close(c);
+}
+static int anycast_route(void) {
+    printf("unshare=%ld\n", result(unshare(CLONE_NEWNET)));
+    ctl = socket(AF_NETLINK, SOCK_RAW, 0);
+    link_flags(1, IFF_UP, "lo up");
+    make_pair();
+    link_flags(VA, IFF_UP, "va up");
+    link_flags(VB, IFF_UP, "vb up");
+    address(RTM_NEWADDR, VA, "2001:db8:1::5", 64, "va's 2001:db8:1::5/64");
+    int r = socket(AF_INET6, SOCK_DGRAM, 0), l = socket(AF_INET6, SOCK_STREAM | SOCK_NONBLOCK, 0), one = 1;
+    setsockopt(l, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one);
+    struct sockaddr_in6 any = {.sin6_family = AF_INET6, .sin6_port = htons(4000)};
+    printf("bind: %ld\n", result(bind(r, (void *)&any, sizeof any)));
+    any.sin6_port = htons(4001);
+    long bound = result(bind(l, (void *)&any, sizeof any));
+    long listening = result(listen(l, 4));
+    printf("listen: %ld %ld\n", bound, listening);
+    int s = socket(AF_INET6, SOCK_DGRAM, 0);
+    get_route("2001:db8:1::77", "not joined");
+    datagram_to(r, "2001:db8:1::77", "not joined");
+    connect_to(l, "2001:db8:1::77", "not joined");
+    join(s, VA, "2001:db8:1::77", "join 2001:db8:1::77 on va");
+    await_anycast("20010db8000100000000000000000077", 1, "joined");
+    get_route("2001:db8:1::77", "joined");
+    datagram_to(r, "2001:db8:1::77", "joined");
+    connect_to(l, "2001:db8:1::77", "joined");
+    connect_to(l, "2001:db8:1::5", "va's own address");
+    leave(s, VA, "2001:db8:1::77", "leave 2001:db8:1::77");
+    await_anycast("20010db8000100000000000000000077", 0, "left");
+    get_route("2001:db8:1::77", "left");
+    datagram_to(r, "2001:db8:1::77", "left");
+    return 0;
+}
+
 int main(int argc, char **argv) {
+    if (argc >= 2 && !strcmp(argv[1], "veth-ipv6-anycast-route")) {
+        setvbuf(stdout, NULL, _IOLBF, 0);
+        return anycast_route();
+    }
     if (argc < 2 || strcmp(argv[1], "veth-ipv6-anycast")) return 99;
     setvbuf(stdout, NULL, _IOLBF, 0);
     printf("unshare=%ld\n", result(unshare(CLONE_NEWNET)));

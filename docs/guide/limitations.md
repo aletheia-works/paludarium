@@ -2579,10 +2579,6 @@ still follow 7.0 and are moving to master
   No IGMP or MLD packet reaches anything: nothing in the guest would see
   one, as raw sockets are `EPERM` and there are no packet sockets
   (`AF_PACKET`).
-  A route lookup passes over the route of an anycast address
-  (`RTN_ANYCAST`), where Linux's finds it: a lookup of one
-  (`RTM_GETROUTE`) gives the route of its prefix, and a packet to one
-  goes out as that route takes it, where Linux takes it in.
   A connection to an address nobody answers ARP or neighbour discovery for fails
   3 seconds after each connect, where Linux's attempts made while the
   neighbour is resolving fail together. An end's neighbour is answered or

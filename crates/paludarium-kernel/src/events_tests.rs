@@ -2903,6 +2903,73 @@ fn veth_fixture() -> Fixture {
     }
     f
 }
+/// An anycast address `va` joins (`IPV6_JOIN_ANYCAST`) takes packets in
+/// by its route (`RTN_ANYCAST`), as a local one does
+/// (`ip6_rt_get_dev_rcu`): a datagram to it comes to a socket bound to
+/// `::`. TCP takes no connection to it and answers no reset
+/// (`tcp_v6_conn_request` asks for a local route), so a connect waits,
+/// and times out. Not joined, or once left, the prefix's route takes
+/// them out of `va`, to no neighbour.
+#[test]
+fn an_anycast_address_takes_datagrams_in_but_no_connection() {
+    const START: u64 = 10_000_000_000;
+    let mut f = veth_fixture();
+    f.host.now.store(START, Ordering::SeqCst);
+    let v6 = |f: &Fixture, at: u64, last: u8, port: u16| -> u64 {
+        let mut name = vec![10, 0];
+        name.extend(port.to_be_bytes());
+        name.extend([0; 4]);
+        name.extend([0x20, 1, 0xd, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, last]);
+        name.extend([0; 4]);
+        f.mem.write(GuestAddr(at), &name).unwrap();
+        at
+    };
+    let any = DATA + 0x500;
+    let mut wildcard = vec![10, 0];
+    wildcard.extend(4000u16.to_be_bytes());
+    wildcard.resize(28, 0);
+    f.mem.write(GuestAddr(any), &wildcard).unwrap();
+    let r = f.ret(41, [10, 2, 0, 0, 0, 0]);
+    assert_eq!(f.ret(49, [r, any, 28, 0, 0, 0]), 0);
+    wildcard[3] = 4001u16.to_be_bytes()[1];
+    wildcard[2] = 4001u16.to_be_bytes()[0];
+    f.mem.write(GuestAddr(any), &wildcard).unwrap();
+    let l = f.ret(41, [10, 1 | 0x800, 0, 0, 0, 0]);
+    assert_eq!(f.ret(49, [l, any, 28, 0, 0, 0]), 0);
+    assert_eq!(f.ret(50, [l, 4, 0, 0, 0, 0]), 0);
+    let u = f.ret(41, [10, 2, 0, 0, 0, 0]);
+    let datagram = |f: &mut Fixture| {
+        let to = v6(f, DATA + 0x600, 0x77, 4000);
+        assert_eq!(f.ret(44, [u, DATA + 0x400, 2, 0, to, 28]), 2);
+        f.ret(45, [r, DATA + 0x800, 16, 0x40, 0, 0])
+    };
+    let eagain = Errno::EAGAIN.to_syscall_return();
+    assert_eq!(datagram(&mut f), eagain);
+    // `va` joins 2001:db8::77.
+    let s = f.ret(41, [10, 2, 0, 0, 0, 0]);
+    let mut request = vec![0x20, 1, 0xd, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x77];
+    request.extend(1000u32.to_le_bytes());
+    f.mem.write(GuestAddr(DATA + 0x700), &request).unwrap();
+    assert_eq!(f.ret(54, [s, 41, 27, DATA + 0x700, 20, 0]), 0);
+    assert_eq!(datagram(&mut f), 2);
+    let c = f.ret(41, [10, 1 | 0x800, 0, 0, 0, 0]);
+    let to = v6(&f, DATA + 0x600, 0x77, 4001);
+    assert_eq!(
+        f.ret(42, [c, to, 28, 0, 0, 0]),
+        Errno(115).to_syscall_return()
+    );
+    assert_eq!(f.ret(288, [l, 0, 0, 0x800, 0, 0]), eagain);
+    assert_eq!(int_option(&mut f, c, 1, 4).1, 0);
+    let deadlines = Arc::clone(&f.kernel.files.readiness.deadlines);
+    let later = START + 132 * 1_000_000_000;
+    f.host.now.store(later, Ordering::SeqCst);
+    deadlines.run(|| Some(later));
+    assert_eq!(int_option(&mut f, c, 1, 4).1, 110);
+    assert_eq!(f.ret(288, [l, 0, 0, 0x800, 0, 0]), eagain);
+    // Left, it goes out again.
+    assert_eq!(f.ret(54, [s, 41, 28, DATA + 0x700, 20, 0]), 0);
+    assert_eq!(datagram(&mut f), eagain);
+}
 #[test]
 fn a_connecting_socket_takes_no_unreachable_of_less_ttl() {
     connecting_past_unreachables(false);

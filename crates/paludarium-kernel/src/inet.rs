@@ -707,7 +707,7 @@ impl Network {
             use crate::interface::Kind;
             let (route, _) = self.route6(ip, from, (oif, strict), keys, now)?;
             return match route.kind {
-                Kind::Local if self.is_up() => Ok(Dest::Here(to)),
+                Kind::Local | Kind::Anycast if self.is_up() => Ok(Dest::Here(to)),
                 Kind::Unicast | Kind::Multicast if route.oif != crate::netdev::LOOPBACK_OIF => {
                     let index = i32::try_from(route.oif).map_err(|_| ENETUNREACH)?;
                     let cast = if ip.is_multicast() {
@@ -717,7 +717,7 @@ impl Network {
                     };
                     Ok(Dest::Veth(index, cast))
                 }
-                Kind::Local => Err(ENETUNREACH),
+                Kind::Local | Kind::Anycast => Err(ENETUNREACH),
                 _ if self.isolated => Err(ENETUNREACH),
                 _ => Ok(Dest::Away),
             };
@@ -758,7 +758,18 @@ impl Network {
                         .addresses_at(now)
                         .output4(ip, 0, 0, source4(from), keys, &order)
                         .map(Some),
-                    IpAddr::V6(ip) => self.route6(ip, from, (0, false), keys, now).map(|_| None),
+                    IpAddr::V6(ip) => match self.route6(ip, from, (0, false), keys, now) {
+                        // An anycast address's route takes it in, as a
+                        // local one does (`ip6_rt_get_dev_rcu`).
+                        Ok((route, _)) if route.kind == Kind::Anycast => {
+                            return if up {
+                                Ok(Dest::Here(to))
+                            } else {
+                                Err(ENETUNREACH)
+                            };
+                        }
+                        found => found.map(|_| None),
+                    },
                 };
                 // A rejecting route's error (`fib_props`, `fib6_prop`).
                 match &found {
@@ -1422,6 +1433,18 @@ impl Network {
             .ok()
             .and_then(|route| addresses.source4(&route, from, &order))
             .unwrap_or(Ipv4Addr::UNSPECIFIED)
+    }
+    /// Whether the route to `ip` is that of an anycast address of the
+    /// namespace's (`RTN_ANYCAST`), not one of its own.
+    fn anycast6(&self, ip: IpAddr, now: Option<u64>) -> bool {
+        let IpAddr::V6(ip) = plain(ip) else {
+            return false;
+        };
+        let addresses = self.addresses_at(now);
+        !addresses.local6(ip)
+            && addresses
+                .lookup6(ip)
+                .is_ok_and(|route| route.kind == crate::interface::Kind::Anycast)
     }
     /// The device a packet to this namespace's own address `ip` comes in on:
     /// that of its local route, which for an IPv6 one is its address's
@@ -7788,6 +7811,20 @@ impl InetSocket {
         if self.family == Family::V6 && options.v6_only && to.is_ipv4() {
             return Err(ENETUNREACH);
         }
+        // To an anycast address, which takes it in by an anycast route,
+        // TCP takes no connection and answers no reset: it asks for a
+        // local route (`tcp_v6_conn_request`, `tcp_v6_send_reset`), so the
+        // handshake times out.
+        if self.network.anycast6(to.ip(), self.now()) {
+            let from = self.loopback_source(s, to, options)?;
+            return Ok(Some(self.unanswered(
+                to,
+                from.ip(),
+                options,
+                (SYN_TIMEOUT, ETIMEDOUT),
+                (None, None),
+            )));
+        }
         let dif = self.network.arrival_device(to, self.now());
         if !self.ports().listens(to, dif) {
             return Ok(None);
@@ -7906,6 +7943,38 @@ impl InetSocket {
         if let Some((index, frame)) = sends {
             self.network.send_out(index, &[frame]);
         }
+        let repath = match to.ip() {
+            IpAddr::V6(ip) => {
+                let hop = self.network.next_hop6(index, ip, &flow, self.now());
+                Some(Repath {
+                    to,
+                    from,
+                    bound,
+                    hop: (index, hop),
+                })
+            }
+            IpAddr::V4(_) => None,
+        };
+        Ok(Some(self.unanswered(
+            to,
+            from.ip(),
+            options,
+            (failing.0, failing.1),
+            (sends, repath),
+        )))
+    }
+    /// A connection to `to` from `from` whose handshake nothing answers:
+    /// it fails with `failing`'s error once `failing`'s seconds are over,
+    /// sending `sends` again with each try and looking its route up again
+    /// by `repath` ([`Fail`]); at once without the host's clock.
+    fn unanswered(
+        &self,
+        to: SocketAddr,
+        from: IpAddr,
+        options: &Options,
+        failing: (u64, Errno),
+        (sends, repath): (Option<(i32, usize)>, Option<Repath>),
+    ) -> Arc<Stream> {
         let stream = Stream::new(to);
         stream.set_waker(stream_waker(&self.signals, &self.hub, &stream));
         stream.set_clock(realtime(&self.host));
@@ -7924,25 +7993,14 @@ impl InetSocket {
                 let fail = Fail {
                     stream: Arc::downgrade(&stream),
                     client: Weak::clone(&self.this),
-                    from: from.ip(),
+                    from,
                     start: now,
                     at,
                     error: failing.1,
                     tries: 0,
                     timeouts: 0,
                     sends,
-                    repath: match to.ip() {
-                        IpAddr::V6(ip) => {
-                            let hop = self.network.next_hop6(index, ip, &flow, Some(now));
-                            Some(Repath {
-                                to,
-                                from,
-                                bound,
-                                hop: (index, hop),
-                            })
-                        }
-                        IpAddr::V4(_) => None,
-                    },
+                    repath,
                 };
                 self.try_at(fail.due());
                 fails.push(fail);
@@ -7950,7 +8008,7 @@ impl InetSocket {
             // Without the host's clock no time passes: it fails at once.
             None => self.gives_up(&stream, failing.1),
         }
-        Ok(Some(stream))
+        stream
     }
     /// Gives back the port a connection bound for itself, keeping the
     /// binding `bound` it had before, as Linux's `tcp_done` does

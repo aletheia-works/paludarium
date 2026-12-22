@@ -19,7 +19,7 @@ use paludarium_mmu::{PageSource, SharedPages, vm};
 use paludarium_types::{Errno, LINUX_VERSION_CODE};
 use std::sync::{Arc, OnceLock};
 
-/// The pages of `[vvar]`, `[vvar_vclock]` and `[vdso]`, as Linux 7.4-rc7 maps
+/// The pages of `[vvar]`, `[vvar_vclock]` and `[vdso]`, as Linux 7.4 maps
 /// them. `[vdso]`'s are of its build: 7.0, the runners' kernel, has 2. The
 /// last here is zeros, as the image takes less.
 pub const VVAR_PAGES: u64 = 4;

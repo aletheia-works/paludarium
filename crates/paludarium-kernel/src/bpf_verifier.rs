@@ -409,7 +409,7 @@ pub(crate) const MAP_MEMBERS: [MapMember; 19] = [
     MapMember("name", 128, 16, false),
 ];
 
-/// `sizeof(struct bpf_map)` of Linux master, as v7.4-rc7 counts it in the
+/// `sizeof(struct bpf_map)` of Linux master, as v7.4 counts it in the
 /// memory of its maps. Upstream v7.0 has 288 too: master's `unsigned long
 /// user` (a04286f6d828) takes the room its `struct mutex` gave up, which has
 /// a pointer where 7.0's has a list. Ubuntu's 7.0 has 296. The members after

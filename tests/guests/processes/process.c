@@ -29992,7 +29992,7 @@ static int thread_caps_status_case(void) {
    (c27e727c9a60), so its VmFlags, MADV_DONTNEED of it, mlock of it without
    access and reads of it from outside are others, and maps zeros for its
    pages 1 and 3 (43648f9f3a67). So is the size of [vdso], which is its
-   build's: 2 pages in the runners' 7.0, 3 in 7.4-rc7. statm counts the three areas, and a fork keeps them where they are. The bytes of [vvar], Linux's time
+   build's: 2 pages in the runners' 7.0, 3 in 7.4. statm counts the three areas, and a fork keeps them where they are. The bytes of [vvar], Linux's time
    data, and whether [vvar_vclock]'s page 0 can be read, which depends on
    the machine's clock, are not printed. */
 struct vdm_area {

@@ -1291,7 +1291,7 @@ fn update_value(
 const ARRAY_HEADER: u64 = MAP_SIZE + 16;
 /// `sizeof(struct bpf_htab)` on x86-64, as Linux master has it since
 /// 1cd28b5354ab, without the per-CPU counter (7.0's is 896). It is the number
-/// v7.4-rc7 counts, with this [`MAP_SIZE`], not one worked out from it, so a change
+/// v7.4 counts, with this [`MAP_SIZE`], not one worked out from it, so a change
 /// there stops the build until it is measured again.
 const HASH_HEADER: u64 = 832;
 const _: () = assert!(
@@ -3532,12 +3532,12 @@ mod tests {
         assert_eq!(hash_element(TYPE_LRU_HASH, 9, 3), 48 + 16 + 8);
     }
 
-    /// The amounts v7.4-rc7 gave for the maps of bpf-memory, bpf-lru,
+    /// The amounts v7.4 gave for the maps of bpf-memory, bpf-lru,
     /// bpf-queue, bpf-bloom and bpf-maps, in a run of the differential tests
     /// on that kernel. The test machines' 7.0 gives others, so the guest's
     /// rows have only how they grow.
     #[test]
-    fn memory_is_what_linux_7_4_rc7_gave() {
+    fn memory_is_what_linux_7_4_gave() {
         let ids = Arc::default();
         let made = |kind, entries, value, flags| shaped(kind, entries, value, flags, &ids, 1);
         for (entries, value, flags, bytes) in [

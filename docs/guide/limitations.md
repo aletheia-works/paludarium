@@ -110,7 +110,7 @@ still follow 7.0 and are moving to master
   `[vvar]` is as in Linux master, which the differential tests do not compare: in 7.0 it is
   `VM_IO | VM_PFNMAP`, so `mlock` does not fill it, `MADV_DONTNEED` is
   `EINVAL`, `get_user_pages` never reaches it, and its pages 1 and 3 are a bus
-  error. `[vdso]` has the 3 pages a build of 7.4-rc7 has, where the test
+  error. `[vdso]` has the 3 pages a build of 7.4 has, where the test
   machines' 7.0 has 2, so `VmLib` differs too; the last is zeros here.
 - **`/proc/self/smaps` and `smaps_rollup`, in part**: what they count comes from the emulator's
   page entries. A page of a loaded program's segment that no write changed
@@ -1376,7 +1376,7 @@ still follow 7.0 and are moving to master
   where master has 16, or 24 with a key longer than 8 bytes
   (26c9dc906692, 0d0421c96f67; an LRU hash's has 48 in both). So the unit
   tests alone check how much these maps take, and the differential tests
-  how it grows; the amounts are those Linux 7.4-rc7 gave in one run of the
+  how it grows; the amounts are those Linux 7.4 gave in one run of the
   differential tests on it. The elements are not taken from
   the machine until they are written: no memory cgroup is charged, and
   only a map larger than the machine's 4 GiB is `ENOMEM`, where Linux may

@@ -256,6 +256,7 @@ pub(crate) fn load(c: &mut Context<'_>, attr: &[u8], log: &Log) -> Result<u64, E
             && prog_flags & flag::ANY_ALIGNMENT == 0,
         test_reg_invariants: prog_flags & flag::TEST_REG_INVARIANTS != 0,
         rnd_hi32: prog_flags & flag::TEST_RND_HI32 != 0,
+        explain: log.wants_explanations(),
     };
     let (verified, maps) = verify(c, attr, log, &insns, options)?;
     // bpf_check_tail_call: a program array it names takes it as its owner,

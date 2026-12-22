@@ -82,7 +82,7 @@ fn reads_and_writes(insn: Insn) -> (Mask, Mask) {
 
 /// Whether the instruction at `i` goes on to the one after it in its
 /// function, and where it jumps.
-fn next(insns: &[Insn], i: usize) -> (bool, Option<usize>) {
+pub(super) fn next(insns: &[Insn], i: usize) -> (bool, Option<usize>) {
     let insn = insns[i];
     if !insn.jumps() || insn.op() == jmp::CALL {
         return (true, None);
@@ -95,25 +95,33 @@ fn next(insns: &[Insn], i: usize) -> (bool, Option<usize>) {
     }
 }
 
+/// What those the instruction at `i` leads to read, by `read`.
+pub(super) fn after<M>(insns: &[Insn], read: &[M], i: usize) -> M
+where
+    M: Copy + Default + std::ops::BitOr<Output = M>,
+{
+    let (on, target) = next(insns, i);
+    let at = |to: usize| read.get(to).copied().unwrap_or_default();
+    let on = if on { at(i + 1) } else { M::default() };
+    on | target.map_or(M::default(), at)
+}
+
 /// What the instruction at `i` and those after it read, of what `read`
 /// has of them.
 fn read_from(insns: &[Insn], read: &[Mask], i: usize) -> Mask {
-    let (on, target) = next(insns, i);
-    let at = |to: usize| read.get(to).copied().unwrap_or(0);
-    let after = if on { at(i + 1) } else { 0 } | target.map_or(0, at);
     let (reads, writes) = reads_and_writes(insns[i]);
-    reads | after & !writes
+    reads | after(insns, read, i) & !writes
 }
 
 /// The jumps of a program by where they land: those to `to` are
 /// `from[first[to]..first[to + 1]]`.
-struct Landings {
+pub(super) struct Landings {
     first: Vec<u32>,
     from: Vec<u32>,
 }
 
 impl Landings {
-    fn new(insns: &[Insn]) -> Landings {
+    pub(super) fn new(insns: &[Insn]) -> Landings {
         let jumps = || {
             (0..insns.len()).filter_map(|i| {
                 let to = next(insns, i).1?;
@@ -139,7 +147,7 @@ impl Landings {
         Landings { first, from }
     }
 
-    fn at(&self, to: usize) -> &[u32] {
+    pub(super) fn at(&self, to: usize) -> &[u32] {
         &self.from[self.first[to] as usize..self.first[to + 1] as usize]
     }
 }
@@ -153,15 +161,28 @@ impl Landings {
 /// `2 + 2 * REGS` times at most. None waits twice, so what waits is no
 /// longer than the program.
 fn reads(insns: &[Insn], landings: &Landings) -> (Vec<Mask>, usize) {
+    solve(insns, landings, 0, |read, i| read_from(insns, read, i))
+}
+
+/// The least that `read_from` gives for each instruction from what it
+/// gives for those it leads to, `nothing` at first, and how many times it
+/// was asked: once each, once more for a jump back, and then at most twice
+/// for each bit of an `M`.
+pub(super) fn solve<M: Copy + PartialEq>(
+    insns: &[Insn],
+    landings: &Landings,
+    nothing: M,
+    read_from: impl Fn(&[M], usize) -> M,
+) -> (Vec<M>, usize) {
     // A BPF_LD_IMM64's second half reads and writes nothing here, so what
     // is before it is read through it.
-    let mut read: Vec<Mask> = vec![0; insns.len()];
+    let mut read = vec![nothing; insns.len()];
     let mut work: Vec<u32> = Vec::new();
     let mut waits = vec![false; insns.len()];
     // Instructions come after those they lead to but where a jump goes
     // back, so one pass from the end finds all else.
     for i in (0..insns.len()).rev() {
-        read[i] = read_from(insns, &read, i);
+        read[i] = read_from(&read, i);
         if next(insns, i).1.is_some_and(|to| to <= i) {
             work.push(i as u32);
             waits[i] = true;
@@ -172,7 +193,7 @@ fn reads(insns: &[Insn], landings: &Landings) -> (Vec<Mask>, usize) {
         let i = i as usize;
         waits[i] = false;
         looked += 1;
-        let now = read_from(insns, &read, i);
+        let now = read_from(&read, i);
         if now == read[i] {
             continue;
         }
@@ -193,18 +214,25 @@ fn reads(insns: &[Insn], landings: &Landings) -> (Vec<Mask>, usize) {
 pub(super) fn forgotten(insns: &[Insn], starts: &[usize]) -> Vec<Mask> {
     let landings = Landings::new(insns);
     let (mut read, _) = reads(insns, &landings);
-    let mut called = starts.iter().skip(1).copied().collect::<Vec<_>>();
-    called.sort_unstable();
     for (i, mask) in read.iter_mut().enumerate() {
-        let after_call = i > 0 && insns[i - 1].jumps() && insns[i - 1].op() == jmp::CALL;
-        // A BPF_JA has nothing forgotten that is not where it lands.
-        let meets = after_call
-            || next(insns, i).1.is_some()
-            || !landings.at(i).is_empty()
-            || called.binary_search(&i).is_ok();
-        *mask = if meets { ALL & !*mask } else { 0 };
+        *mask = if meet(insns, starts, &landings, i) {
+            ALL & !*mask
+        } else {
+            0
+        };
     }
     read
+}
+
+/// Whether paths may meet before the instruction at `i`, as far as master
+/// forgets there what nothing reads.
+pub(super) fn meet(insns: &[Insn], starts: &[usize], landings: &Landings, i: usize) -> bool {
+    let after_call = i > 0 && insns[i - 1].jumps() && insns[i - 1].op() == jmp::CALL;
+    // A BPF_JA has nothing forgotten that is not where it lands.
+    after_call
+        || next(insns, i).1.is_some()
+        || !landings.at(i).is_empty()
+        || i > 0 && starts.binary_search(&i).is_ok()
 }
 
 #[cfg(test)]

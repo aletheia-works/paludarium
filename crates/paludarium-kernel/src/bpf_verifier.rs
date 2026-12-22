@@ -64,7 +64,7 @@
 //!   refuses others), so the verifier allows what Linux allows them:
 //!   pointer leaks, uninitialized stack reads and no Spectre sanitizing.
 use crate::bpf_explain::Report;
-use history::{About, Event, Forgotten, History};
+use history::{About, Event, Forgotten, History, Past, Path, Touched};
 use paludarium_types::Errno;
 use std::rc::Rc;
 
@@ -75,6 +75,7 @@ mod pins;
 mod rewrite;
 mod scalar;
 mod unread;
+mod unread_slots;
 
 use scalar::{Cond, Op, Outcome, Scalar, Width};
 
@@ -279,6 +280,9 @@ pub(crate) struct Options {
     /// `BPF_F_TEST_RND_HI32`, which only the rewrites' length depends on
     /// here ([`rewrite`]).
     pub(crate) rnd_hi32: bool,
+    /// Whether a refusal of a path is to be explained, which takes work
+    /// only the log shows.
+    pub(crate) explain: bool,
 }
 
 /// What the verifier needs of a map a program names by its descriptor.
@@ -2058,6 +2062,18 @@ impl State {
             None => (&mut self.stack, self.subprog),
         }
     }
+    /// What a stack slot holds at its low end, if a spill.
+    fn held(&self, slot: history::Slot) -> Option<Reg> {
+        let stack = match self.callers.get(usize::from(slot.frame)) {
+            Some(caller) => &caller.stack,
+            None => &self.stack,
+        };
+        match *stack.0.get(usize::from(slot.index))? {
+            Slot::Bytes(_) => None,
+            Slot::Spill(reg) => Some(reg),
+            Slot::Narrow { value, link, .. } => Some(Reg::Scalar(value, link)),
+        }
+    }
     /// `mark_ptr_or_null_regs`: every copy of the lookup's result `id`, in
     /// a register or spilled, in any frame, is 0 (a scalar) or a pointer to
     /// a value.
@@ -2307,9 +2323,23 @@ struct Walk {
     /// Each `bpf_map_lookup_elem` reached: the map it looked up, or none
     /// if paths looked up different ones (`map_ptr_state`, poisoned).
     lookups: std::collections::BTreeMap<usize, Option<u8>>,
+    /// What the instruction being walked did to the stacks so far.
+    touched: Touched,
 }
 
 impl Walk {
+    /// Keeps what the slots of the bytes from `least` to `end` of a frame
+    /// hold, which the instruction is about to write.
+    fn touch(&mut self, s: &State, frame: u8, least: i64, end: i64) {
+        for index in Stack::index(end - 1)..=Stack::index(least) {
+            let slot = history::Slot {
+                frame,
+                index: index as u8,
+            };
+            self.touched.write(slot, s.held(slot));
+        }
+    }
+
     /// `add_used_map`: the map of `fd`, as [`Walk::add_map`] adds it.
     fn use_map(&mut self, fd: i32, options: Options, maps: &mut dyn Maps) -> Checked<u8> {
         match maps.map(fd) {
@@ -2491,14 +2521,28 @@ impl Walk {
             }
             state.ids = self.ids;
             let before = state.regs;
+            self.touched.clear();
             let step = match self.step(insns, &mut state, options) {
                 Ok(step) => {
                     self.ids = self.ids.max(state.ids);
                     step
                 }
                 Err(mut refused) => {
-                    if let Some(about) = refused.about.take() {
-                        refused.report = Some(Box::new(about.report(&state.history, insns, at)));
+                    if let Some(about) = refused.about.take().filter(|_| options.explain) {
+                        let value_size = |i: usize| {
+                            let &(map, None) = self.loads.get(&i)? else {
+                                return None;
+                            };
+                            Some(shape_of(&self.maps, map).value_size)
+                        };
+                        let path = Path {
+                            insns,
+                            starts: &self.starts,
+                            value_size: &value_size,
+                            at,
+                            frame,
+                        };
+                        refused.report = Some(Box::new(about.report(&state.history, &path)));
                     }
                     return Err(refused);
                 }
@@ -2508,9 +2552,13 @@ impl Walk {
                     let insn = insns[at];
                     if state.frame() == frame {
                         let now = state.regs;
+                        let read = self.touched.read;
                         state
                             .history
-                            .record(at, insn, &before, &now, &mut state.forgotten);
+                            .record(at, insn, &before, &now, &mut state.forgotten, read);
+                        let mut history = std::mem::take(&mut state.history);
+                        history.record_stack(at, insn, &self.touched, |slot| state.held(slot));
+                        state.history = history;
                     }
                     if state.frame() > frame {
                         state.history.push(at, Event::Entered);
@@ -2836,6 +2884,9 @@ impl Walk {
                     }
                 }
                 let (least, end) = var_stack_bounds(ptr, var, total, bytes, value.is_some())?;
+                if value.is_some() {
+                    self.touched.somewhere = Some((frame, least, end));
+                }
                 let (stack, subprog) = s.stack_of(frame);
                 self.deepen(subprog, -least);
                 match value {
@@ -2878,6 +2929,14 @@ impl Walk {
                 }
                 let caller = frame != s.frame();
                 let mut ids = s.ids;
+                if value.is_some() {
+                    self.touch(s, frame, total, total + bytes);
+                } else {
+                    self.touched.read = Some(history::Slot {
+                        frame,
+                        index: Stack::index(total) as u8,
+                    });
+                }
                 let (stack, subprog) = s.stack_of(frame);
                 self.deepen(subprog, -total);
                 match value {
@@ -3092,29 +3151,31 @@ impl Walk {
                 "invalid access to map value, value_size={size} off={at} size={bytes}\nR{r} {end} value is outside of the allowed memory range"
             )
         };
-        let bounds = |least_side: bool, bound: i64| About::Bounds {
+        let bounds = |past: Past| About::Bounds {
             reg: r,
             size,
             bytes,
             var: at,
             off,
-            least: least_side,
-            bound,
+            past,
         };
-        let line = if below < 0 && !(0..=i64::from(i32::MAX)).contains(&least) {
-            format!(
+        let (line, past) = if below < 0 && !(0..=i64::from(i32::MAX)).contains(&least) {
+            let line = format!(
                 "R{r} min value is negative, either use unsigned index or do a if (index >=0) check."
-            )
+            );
+            (line, Past::Negative(below))
         } else if !inside(least) {
-            return refuse_about(EACCES, outside(least, "min"), bounds(true, least));
+            return refuse_about(EACCES, outside(least, "min"), bounds(Past::Least(least)));
         } else if above >= MAX_VAR_OFF as u64 {
-            format!("R{r} unbounded memory access, make sure to bounds check any such access")
+            let line =
+                format!("R{r} unbounded memory access, make sure to bounds check any such access");
+            (line, Past::Unbounded(above))
         } else if !inside(most) {
-            return refuse_about(EACCES, outside(most, "max"), bounds(false, most));
+            return refuse_about(EACCES, outside(most, "max"), bounds(Past::Most(most)));
         } else {
             return Ok(());
         };
-        refuse(EACCES, line)
+        refuse_about(EACCES, line, bounds(past))
     }
 
     /// `check_helper_mem_access` of a helper's argument in `r`, which
@@ -3376,6 +3437,7 @@ impl Walk {
         match s.regs[usize::from(r)] {
             Reg::Ptr(Ptr::Stack(frame, var), base) if var.known().is_none() => {
                 let (least, end) = var_stack_bounds(r, var, i64::from(base), bytes, true)?;
+                // Master lists no such write.
                 let (stack, subprog) = s.stack_of(frame);
                 self.deepen(subprog, -least);
                 stack_clobber(stack, least, end);
@@ -3412,6 +3474,9 @@ impl Walk {
     /// read, and a spill they touch is gone.
     fn raw_writes(&mut self, s: &mut State, written: Option<(u8, i64)>, bytes: i64) -> Checked<()> {
         if let Some((frame, base)) = written {
+            if bytes > 0 {
+                self.touch(s, frame, base, base + bytes);
+            }
             let (stack, subprog) = s.stack_of(frame);
             self.deepen(subprog, -base);
             for at in base..base + bytes {

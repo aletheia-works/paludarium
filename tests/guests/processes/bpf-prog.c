@@ -3528,6 +3528,275 @@ static int case_explained(void) {
     EXPLAINED("context moved below, passed", ADD(1, -4), CALL(46), MOV(0, 0), EXIT());
     EXPLAINED("context at an index, passed", MOV_REG(6, 1), CALL(7), I(0x57, 0, 0, 0, 4),
               I(0x0f, 6, 0, 0, 0), MOV_REG(1, 6), CALL(46), MOV(0, 0), EXIT());
+    /* An access that may be out of bounds, and a value kept on the stack:
+       followed into its slot and to the register stored there, however the
+       slot was written, broken, read or forgotten. */
+    EXPLAINED_MAPS("value below", KEY4(array), CALL(LOOKUP), JEQ(0, 0, 1), LDX_DW(0, 0, -8), MOV(0, 0),
+                   EXIT());
+    EXPLAINED_MAPS("value written past", KEY4(array), CALL(LOOKUP), JEQ(0, 0, 1), ST_DW(0, 8, 1), MOV(0, 0),
+                   EXIT());
+    EXPLAINED_MAPS("value at a number that may be negative", KEY4(array), CALL(LOOKUP), JEQ(0, 0, 6),
+                   MOV_REG(6, 0), CALL(7), I(0x57, 0, 0, 0, 15), I(0x17, 0, 0, 0, 8), I(0x0f, 6, 0, 0, 0),
+                   LDX_DW(0, 6, 0), MOV(0, 0), EXIT());
+    EXPLAINED_MAPS("value at any 32-bit number", KEY4(array), CALL(LOOKUP), JEQ(0, 0, 5), MOV_REG(6, 0),
+                   CALL(7), I(0xbc, 0, 0, 0, 0), I(0x0f, 6, 0, 0, 0), LDX_DW(0, 6, 0), MOV(0, 0), EXIT());
+    EXPLAINED("context spilled and filled", STX_DW(10, 1, -8), LDX_DW(2, 10, -8), ADD(2, 4), LDX_W(0, 2, 0),
+              MOV(0, 0), EXIT());
+    EXPLAINED("stack pointer spilled and filled", STX_DW(10, 10, -8), LDX_DW(2, 10, -8), I(0x17, 2, 0, 0, 8),
+              MOV(0, 0), EXIT());
+    EXPLAINED_MAPS("null value spilled and filled", KEY4(hash), CALL(LOOKUP), STX_DW(10, 0, -16),
+                   LDX_DW(2, 10, -16), LDX_DW(0, 2, 0), MOV(0, 0), EXIT());
+    EXPLAINED_MAPS("null value checked, spilled and filled", KEY4(hash), CALL(LOOKUP), JEQ(0, 0, 3),
+                   STX_DW(10, 0, -16), LDX_DW(2, 10, -16), LDX_DW(0, 2, 8), MOV(0, 0), EXIT());
+    EXPLAINED_MAPS("null value spilled, checked and filled", KEY4(hash), CALL(LOOKUP), STX_DW(10, 0, -16),
+                   JEQ(0, 0, 2), LDX_DW(2, 10, -16), LDX_DW(0, 2, 8), MOV(0, 0), EXIT());
+    EXPLAINED("any number spilled and filled", CALL(7), STX_DW(10, 0, -8), LDX_DW(2, 10, -8),
+              LDX_DW(0, 2, 0), MOV(0, 0), EXIT());
+    EXPLAINED("any number, its low half spilled", CALL(7), I(0x63, 10, 0, -8, 0), I(0x61, 2, 10, -8, 0),
+              LDX_DW(0, 2, 0), MOV(0, 0), EXIT());
+    EXPLAINED("a number, its low half spilled", MOV(6, 5), I(0x63, 10, 6, -8, 0), I(0x61, 2, 10, -8, 0),
+              LDX_DW(0, 2, 0), MOV(0, 0), EXIT());
+    EXPLAINED("a number, one byte spilled", MOV(6, 5), I(0x73, 10, 6, -8, 0), I(0x71, 2, 10, -8, 0),
+              LDX_DW(0, 2, 0), MOV(0, 0), EXIT());
+    EXPLAINED("a byte of any number stored", CALL(7), I(0x73, 10, 0, -8, 0), I(0x71, 2, 10, -8, 0),
+              LDX_DW(0, 2, 0), MOV(0, 0), EXIT());
+    EXPLAINED("a half in the upper part of a slot", ST_W(10, -4, 5), I(0x61, 2, 10, -4, 0), LDX_DW(0, 2, 0),
+              MOV(0, 0), EXIT());
+    EXPLAINED("a register in the upper part of a slot", MOV(6, 5), I(0x63, 10, 6, -4, 0),
+              I(0x61, 2, 10, -4, 0), LDX_DW(0, 2, 0), MOV(0, 0), EXIT());
+    EXPLAINED("both halves, the lower read", ST_W(10, -8, 5), ST_W(10, -4, 6), I(0x61, 2, 10, -8, 0),
+              LDX_DW(0, 2, 0), MOV(0, 0), EXIT());
+    EXPLAINED("both halves, the upper read", ST_W(10, -8, 5), ST_W(10, -4, 6), I(0x61, 2, 10, -4, 0),
+              LDX_DW(0, 2, 0), MOV(0, 0), EXIT());
+    EXPLAINED("both halves, all read", ST_W(10, -8, 5), ST_W(10, -4, 6), LDX_DW(2, 10, -8), LDX_DW(0, 2, 0),
+              MOV(0, 0), EXIT());
+    EXPLAINED("a spill, its upper half read", ST_DW(10, -8, 5), I(0x61, 2, 10, -4, 0), LDX_DW(0, 2, 0),
+              MOV(0, 0), EXIT());
+    EXPLAINED("a half of 0", ST_W(10, -8, 0), I(0x61, 2, 10, -8, 0), LDX_DW(0, 2, 0), MOV(0, 0), EXIT());
+    EXPLAINED("a slot never written", LDX_DW(2, 10, -8), LDX_DW(0, 2, 0), MOV(0, 0), EXIT());
+    EXPLAINED("another slot written", ST_DW(10, -16, 5), ST_DW(10, -8, 5), LDX_DW(2, 10, -16),
+              LDX_DW(0, 2, 0), MOV(0, 0), EXIT());
+    EXPLAINED("the same number stored twice", ST_DW(10, -8, 5), ST_DW(10, -8, 5), LDX_DW(2, 10, -8),
+              LDX_DW(0, 2, 0), MOV(0, 0), EXIT());
+    EXPLAINED("two numbers stored", ST_DW(10, -8, 5), ST_DW(10, -8, 6), LDX_DW(2, 10, -8), LDX_DW(0, 2, 0),
+              MOV(0, 0), EXIT());
+    EXPLAINED("the context over a number", ST_DW(10, -8, 5), STX_DW(10, 1, -8), LDX_DW(2, 10, -8), ADD(2, 4),
+              LDX_W(0, 2, 0), MOV(0, 0), EXIT());
+    EXPLAINED("a byte over the context", STX_DW(10, 1, -8), I(0x72, 10, 0, -8, 1), LDX_DW(2, 10, -8),
+              LDX_DW(0, 2, 0), MOV(0, 0), EXIT());
+    EXPLAINED("a register's byte over a number", MOV(6, 7), ST_DW(10, -8, 5), I(0x73, 10, 6, -4, 0),
+              LDX_DW(2, 10, -8), LDX_DW(0, 2, 0), MOV(0, 0), EXIT());
+    EXPLAINED("a half over a number, the half read", ST_DW(10, -8, 5), ST_W(10, -8, 6),
+              I(0x61, 2, 10, -8, 0), LDX_DW(0, 2, 0), MOV(0, 0), EXIT());
+    EXPLAINED("a number over a byte", I(0x72, 10, 0, -8, 1), ST_DW(10, -8, 5), LDX_DW(2, 10, -8),
+              LDX_DW(0, 2, 0), MOV(0, 0), EXIT());
+    EXPLAINED("a byte over a byte", I(0x72, 10, 0, -8, 1), I(0x72, 10, 0, -8, 2), I(0x71, 2, 10, -8, 0),
+              LDX_DW(0, 2, 0), MOV(0, 0), EXIT());
+    EXPLAINED("a copied register spilled", MOV(6, 5), MOV_REG(7, 6), STX_DW(10, 7, -8), LDX_DW(2, 10, -8),
+              LDX_DW(0, 2, 0), MOV(0, 0), EXIT());
+    EXPLAINED("a filled register spilled again", ST_DW(10, -8, 5), LDX_DW(6, 10, -8), STX_DW(10, 6, -16),
+              LDX_DW(2, 10, -16), LDX_DW(0, 2, 0), MOV(0, 0), EXIT());
+    EXPLAINED("a filled register changed", ST_DW(10, -8, 5), LDX_DW(2, 10, -8), ADD(2, 1), LDX_DW(0, 2, 0),
+              MOV(0, 0), EXIT());
+    EXPLAINED("a filled register copied", ST_DW(10, -8, 5), LDX_DW(6, 10, -8), MOV_REG(2, 6),
+              LDX_DW(0, 2, 0), MOV(0, 0), EXIT());
+    EXPLAINED("a slot written after the fill", ST_DW(10, -8, 5), LDX_DW(2, 10, -8), ST_DW(10, -8, 6),
+              LDX_DW(0, 2, 0), MOV(0, 0), EXIT());
+    EXPLAINED("a slot through a copied pointer", MOV_REG(6, 10), ADD(6, -8), ST_DW(6, 0, 5), LDX_DW(2, 6, 0),
+              LDX_DW(0, 2, 0), MOV(0, 0), EXIT());
+    EXPLAINED("an atomic add to the slot", ST_DW(10, -8, 5), MOV(6, 1), I(0xdb, 10, 6, -8, 0),
+              LDX_DW(2, 10, -8), LDX_DW(0, 2, 0), MOV(0, 0), EXIT());
+    EXPLAINED("a 32-bit atomic add to the slot", ST_DW(10, -8, 5), MOV(6, 1), I(0xc3, 10, 6, -8, 0),
+              I(0x61, 2, 10, -8, 0), LDX_DW(0, 2, 0), MOV(0, 0), EXIT());
+    EXPLAINED("a fetching add, the slot read", ST_DW(10, -8, 5), MOV(6, 1), I(0xdb, 10, 6, -8, 1),
+              LDX_DW(2, 10, -8), LDX_DW(0, 2, 0), MOV(0, 0), EXIT());
+    EXPLAINED("a store-release to the slot", MOV(6, 5), I(0xdb, 10, 6, -8, 0x110), LDX_DW(2, 10, -8),
+              LDX_DW(0, 2, 0), MOV(0, 0), EXIT());
+    EXPLAINED("a compare and exchange, the slot read", ST_DW(10, -8, 5), MOV(0, 5), MOV(6, 1),
+              I(0xdb, 10, 6, -8, 0xf1), LDX_DW(2, 10, -8), LDX_DW(0, 2, 0), MOV(0, 0), EXIT());
+    EXPLAINED("a slot and a branch", ST_DW(10, -8, 5), CALL(7), JEQ(0, 0, 0), LDX_DW(2, 10, -8),
+              LDX_DW(0, 2, 0), MOV(0, 0), EXIT());
+    EXPLAINED("a slot written on one way", CALL(7), ST_DW(10, -8, 5), JEQ(0, 0, 1), ST_DW(10, -8, 6),
+              LDX_DW(2, 10, -8), LDX_DW(0, 2, 0), MOV(0, 0), EXIT());
+    EXPLAINED("a slot not read again, a branch, written", ST_DW(10, -8, 5), CALL(7), JEQ(0, 0, 0),
+              ST_DW(10, -8, 6), LDX_DW(2, 10, -8), LDX_DW(0, 2, 0), MOV(0, 0), EXIT());
+    EXPLAINED("a slot not read again, a helper, written", ST_DW(10, -8, 5), CALL(7), ST_DW(10, -8, 6),
+              LDX_DW(2, 10, -8), LDX_DW(0, 2, 0), MOV(0, 0), EXIT());
+    EXPLAINED("a number learned after its spill", CALL(7), STX_DW(10, 0, -8), I(0x55, 0, 0, 2, 5),
+              LDX_DW(2, 10, -8), LDX_DW(0, 2, 0), MOV(0, 0), EXIT());
+    EXPLAINED("a helper writes the slot", ST_DW(10, -8, 5), MOV(2, 0), MOV_REG(3, 10), ADD(3, -8), MOV(4, 8),
+              CALL(26), LDX_DW(2, 10, -8), LDX_DW(0, 2, 0), MOV(0, 0), EXIT());
+    EXPLAINED("a helper writes half of the slot", ST_DW(10, -8, 5), MOV(2, 0), MOV_REG(3, 10), ADD(3, -8),
+              MOV(4, 4), CALL(26), LDX_DW(2, 10, -8), LDX_DW(0, 2, 0), MOV(0, 0), EXIT());
+    EXPLAINED("a helper writes a slot not written", MOV(2, 0), MOV_REG(3, 10), ADD(3, -8), MOV(4, 8),
+              CALL(26), LDX_DW(2, 10, -8), LDX_DW(0, 2, 0), MOV(0, 0), EXIT());
+    EXPLAINED("a store at an index", ST_DW(10, -8, 5), CALL(7), I(0x57, 0, 0, 0, 8), MOV_REG(6, 10),
+              ADD(6, -16), I(0x0f, 6, 0, 0, 0), ST_DW(6, 0, 1), LDX_DW(2, 10, -8), LDX_DW(0, 2, 0),
+              MOV(0, 0), EXIT());
+    EXPLAINED("a load at an index", ST_DW(10, -8, 5), ST_DW(10, -16, 5), CALL(7), I(0x57, 0, 0, 0, 8),
+              MOV_REG(6, 10), ADD(6, -16), I(0x0f, 6, 0, 0, 0), LDX_DW(2, 6, 0), LDX_DW(0, 2, 0), MOV(0, 0),
+              EXIT());
+    EXPLAINED("a function writes the caller's slot", ST_DW(10, -8, 5), MOV_REG(1, 10), ADD(1, -8),
+              I(0x85, 0, 1, 0, 4), LDX_DW(2, 10, -8), LDX_DW(0, 2, 0), MOV(0, 0), EXIT(), ST_DW(1, 0, 6),
+              MOV(0, 0), EXIT());
+    EXPLAINED("a function writes the caller's slot, a register", ST_DW(10, -8, 5), MOV_REG(1, 10),
+              ADD(1, -8), I(0x85, 0, 1, 0, 4), LDX_DW(2, 10, -8), LDX_DW(0, 2, 0), MOV(0, 0), EXIT(),
+              MOV(3, 6), STX_DW(1, 3, 0), MOV(0, 0), EXIT());
+    EXPLAINED("a function writes its own slot", ST_DW(10, -8, 5), I(0x85, 0, 1, 0, 4), LDX_DW(2, 10, -8),
+              LDX_DW(0, 2, 0), MOV(0, 0), EXIT(), ST_DW(10, -8, 6), MOV(0, 0), EXIT());
+    EXPLAINED("a function reads the caller's slot", ST_DW(10, -8, 5), MOV_REG(1, 10), ADD(1, -8),
+              I(0x85, 0, 1, 0, 2), MOV(0, 0), EXIT(), LDX_DW(2, 1, 0), LDX_DW(0, 2, 0), MOV(0, 0), EXIT());
+    EXPLAINED("a function returns the caller's slot", ST_DW(10, -8, 5), MOV_REG(1, 10), ADD(1, -8),
+              I(0x85, 0, 1, 0, 4), MOV_REG(2, 0), LDX_DW(0, 2, 0), MOV(0, 0), EXIT(), LDX_DW(0, 1, 0),
+              EXIT());
+    EXPLAINED("a function returns its own slot", I(0x85, 0, 1, 0, 4), MOV_REG(2, 0), LDX_DW(0, 2, 0),
+              MOV(0, 0), EXIT(), ST_DW(10, -8, 5), LDX_DW(0, 10, -8), EXIT());
+    EXPLAINED("a slot across a function", ST_DW(10, -8, 5), I(0x85, 0, 1, 0, 4), LDX_DW(2, 10, -8),
+              LDX_DW(0, 2, 0), MOV(0, 0), EXIT(), MOV(0, 0), EXIT());
+    EXPLAINED("signed load of a byte", ST_DW(10, -8, 5), I(0x91, 2, 10, -8, 0), LDX_DW(0, 2, 0), MOV(0, 0),
+              EXIT());
+    EXPLAINED("a constant spilled in 64 bits", ST_DW(10, -8, -1), LDX_DW(2, 10, -8), LDX_DW(0, 2, 0),
+              MOV(0, 0), EXIT());
+    EXPLAINED("a context unreadable after its fill", STX_DW(10, 1, -8), LDX_DW(1, 10, -8), CALL(7),
+              LDX_W(0, 1, 0), MOV(0, 0), EXIT());
+    EXPLAINED_MAPS("value at a negative number, written", KEY4(hash), CALL(LOOKUP), JEQ(0, 0, 6),
+                   MOV_REG(6, 0), CALL(7), I(0x57, 0, 0, 0, 15), I(0x17, 0, 0, 0, 8), I(0x0f, 6, 0, 0, 0),
+                   ST_DW(6, 0, 1), MOV(0, 0), EXIT());
+    EXPLAINED("upper half read, then written", ST_DW(10, -8, 5), CALL(7), I(0x61, 7, 10, -4, 0),
+              ST_DW(10, -8, 6), LDX_DW(2, 10, -8), LDX_DW(0, 2, 0), MOV(0, 0), EXIT());
+    EXPLAINED("lower half read, then written", ST_DW(10, -8, 5), CALL(7), I(0x61, 7, 10, -8, 0),
+              ST_DW(10, -8, 6), LDX_DW(2, 10, -8), LDX_DW(0, 2, 0), MOV(0, 0), EXIT());
+    EXPLAINED("lower half written, then read", ST_DW(10, -8, 5), CALL(7), ST_W(10, -8, 6),
+              I(0x61, 2, 10, -8, 0), LDX_DW(0, 2, 0), MOV(0, 0), EXIT());
+    EXPLAINED("lower half written, then all read", ST_DW(10, -8, 5), CALL(7), ST_W(10, -8, 6),
+              LDX_DW(2, 10, -8), LDX_DW(0, 2, 0), MOV(0, 0), EXIT());
+    EXPLAINED("both halves written, then all read", ST_DW(10, -8, 5), CALL(7), ST_W(10, -8, 6),
+              ST_W(10, -4, 6), LDX_DW(2, 10, -8), LDX_DW(0, 2, 0), MOV(0, 0), EXIT());
+    EXPLAINED("a byte written, then read", ST_DW(10, -8, 5), CALL(7), I(0x72, 10, 0, -8, 6),
+              I(0x71, 2, 10, -8, 0), LDX_DW(0, 2, 0), MOV(0, 0), EXIT());
+    EXPLAINED("forgotten, its upper half written, that read", ST_DW(10, -8, 5), CALL(7), ST_W(10, -4, 6),
+              I(0x61, 2, 10, -4, 0), LDX_DW(0, 2, 0), MOV(0, 0), EXIT());
+    EXPLAINED("forgotten, an upper byte written, all read", ST_DW(10, -8, 5), CALL(7), I(0x72, 10, 0, -4, 6),
+              LDX_DW(2, 10, -8), LDX_DW(0, 2, 0), MOV(0, 0), EXIT());
+    EXPLAINED("forgotten, a helper writes it", MOV_REG(9, 1), ST_DW(10, -8, 5), CALL(7), MOV_REG(1, 9),
+              MOV(2, 0), MOV_REG(3, 10), ADD(3, -8), MOV(4, 8), CALL(26), LDX_DW(2, 10, -8), LDX_DW(0, 2, 0),
+              MOV(0, 0), EXIT());
+    EXPLAINED("forgotten, a helper writes half", MOV_REG(9, 1), ST_DW(10, -8, 5), CALL(7), MOV_REG(1, 9),
+              MOV(2, 0), MOV_REG(3, 10), ADD(3, -8), MOV(4, 4), CALL(26), LDX_DW(2, 10, -8), LDX_DW(0, 2, 0),
+              MOV(0, 0), EXIT());
+    EXPLAINED("a helper writes at an index", MOV_REG(9, 1), ST_DW(10, -8, 5), CALL(7), I(0x57, 0, 0, 0, 8),
+              MOV_REG(6, 10), ADD(6, -16), I(0x0f, 6, 0, 0, 0), MOV_REG(1, 9), MOV(2, 0), MOV_REG(3, 6),
+              MOV(4, 8), CALL(26), LDX_DW(2, 10, -8), LDX_DW(0, 2, 0), MOV(0, 0), EXIT());
+    EXPLAINED("a store at an index, no spill", CALL(7), I(0x57, 0, 0, 0, 8), MOV_REG(6, 10), ADD(6, -16),
+              I(0x0f, 6, 0, 0, 0), ST_DW(6, 0, 1), LDX_DW(2, 10, -8), LDX_DW(0, 2, 0), MOV(0, 0), EXIT());
+    EXPLAINED("a store at an index elsewhere", ST_DW(10, -8, 5), CALL(7), I(0x57, 0, 0, 0, 8),
+              MOV_REG(6, 10), ADD(6, -32), I(0x0f, 6, 0, 0, 0), ST_DW(6, 0, 1), LDX_DW(2, 10, -8),
+              LDX_DW(0, 2, 0), MOV(0, 0), EXIT());
+    EXPLAINED("a store at an index, then a number", ST_DW(10, -8, 5), CALL(7), I(0x57, 0, 0, 0, 8),
+              MOV_REG(6, 10), ADD(6, -16), I(0x0f, 6, 0, 0, 0), ST_DW(6, 0, 1), ST_DW(10, -8, 6),
+              LDX_DW(2, 10, -8), LDX_DW(0, 2, 0), MOV(0, 0), EXIT());
+    EXPLAINED("a byte at an index", ST_DW(10, -8, 5), CALL(7), I(0x57, 0, 0, 0, 8), MOV_REG(6, 10),
+              ADD(6, -16), I(0x0f, 6, 0, 0, 0), I(0x72, 6, 0, 0, 1), LDX_DW(2, 10, -8), LDX_DW(0, 2, 0),
+              MOV(0, 0), EXIT());
+    EXPLAINED("0 at an index over 0", ST_DW(10, -8, 0), CALL(7), I(0x57, 0, 0, 0, 8), MOV_REG(6, 10),
+              ADD(6, -16), I(0x0f, 6, 0, 0, 0), ST_DW(6, 0, 0), LDX_DW(2, 10, -8), LDX_DW(0, 2, 0),
+              MOV(0, 0), EXIT());
+    EXPLAINED("a branch, a load at an index", ST_DW(10, -8, 5), ST_DW(10, -16, 5), CALL(7), JEQ(0, 3, 1),
+              MOV(7, 1), CALL(7), I(0x57, 0, 0, 0, 8), MOV_REG(6, 10), ADD(6, -16), I(0x0f, 6, 0, 0, 0),
+              LDX_DW(2, 6, 0), LDX_DW(0, 2, 0), MOV(0, 0), EXIT());
+    EXPLAINED("a known jump on to the next", MOV(6, 1), JEQ(6, 1, 0), MOV(2, 1), LDX_DW(0, 2, 0), MOV(0, 0),
+              EXIT());
+    EXPLAINED_MAPS("a null check on to the next", KEY4(array), CALL(LOOKUP), I(0x55, 0, 0, 0, 0), LDX_DW(0, 0, 8),
+                   EXIT());
+    EXPLAINED("a jump on to the next, a number learned", MOV(2, 1), CALL(7), JEQ(0, 7, 0), MOV_REG(2, 0),
+              LDX_DW(0, 2, 0), MOV(0, 0), EXIT());
+    EXPLAINED("a function writes, then reads", ST_DW(10, -8, 5), MOV_REG(1, 10), ADD(1, -8),
+              I(0x85, 0, 1, 0, 2), MOV(0, 0), EXIT(), ST_DW(1, 0, 6), LDX_DW(2, 1, 0), LDX_DW(0, 2, 0),
+              MOV(0, 0), EXIT());
+    EXPLAINED("a function reads, writes, reads", ST_DW(10, -8, 5), MOV_REG(1, 10), ADD(1, -8),
+              I(0x85, 0, 1, 0, 2), MOV(0, 0), EXIT(), LDX_DW(3, 1, 0), ST_DW(1, 0, 6), LDX_DW(2, 1, 0),
+              LDX_DW(0, 2, 0), MOV(0, 0), EXIT());
+    EXPLAINED("a function reads, calls, writes, reads", ST_DW(10, -8, 5), MOV_REG(1, 10), ADD(1, -8),
+              I(0x85, 0, 1, 0, 2), MOV(0, 0), EXIT(), MOV_REG(6, 1), LDX_DW(3, 6, 0), CALL(7),
+              ST_DW(6, 0, 6), LDX_DW(2, 6, 0), LDX_DW(0, 2, 0), MOV(0, 0), EXIT());
+    EXPLAINED("a function calls, writes; the caller reads", ST_DW(10, -8, 5), MOV_REG(1, 10), ADD(1, -8),
+              I(0x85, 0, 1, 0, 4), LDX_DW(2, 10, -8), LDX_DW(0, 2, 0), MOV(0, 0), EXIT(), MOV_REG(6, 1),
+              CALL(7), ST_DW(6, 0, 6), MOV(0, 0), EXIT());
+    EXPLAINED("a function calls, reads", ST_DW(10, -8, 5), MOV_REG(1, 10), ADD(1, -8), I(0x85, 0, 1, 0, 2),
+              MOV(0, 0), EXIT(), MOV_REG(6, 1), CALL(7), LDX_DW(2, 6, 0), LDX_DW(0, 2, 0), MOV(0, 0), EXIT());
+    EXPLAINED("a function writes the slot above", ST_DW(10, -8, 5), ST_DW(10, -16, 7), MOV_REG(1, 10),
+              ADD(1, -16), I(0x85, 0, 1, 0, 2), MOV(0, 0), EXIT(), LDX_DW(3, 1, 0), ST_DW(1, 8, 6),
+              LDX_DW(2, 1, 8), LDX_DW(0, 2, 0), MOV(0, 0), EXIT());
+    EXPLAINED("a function in a function writes", ST_DW(10, -8, 5), MOV_REG(1, 10), ADD(1, -8),
+              I(0x85, 0, 1, 0, 4), LDX_DW(2, 10, -8), LDX_DW(0, 2, 0), MOV(0, 0), EXIT(),
+              I(0x85, 0, 1, 0, 2), MOV(0, 0), EXIT(), MOV(3, 6), STX_DW(1, 3, 0), MOV(0, 0), EXIT());
+    EXPLAINED("the pointer kept on the stack", ST_DW(10, -8, 5), MOV_REG(6, 10), ADD(6, -8),
+              STX_DW(10, 6, -16), CALL(7), LDX_DW(6, 10, -16), LDX_DW(7, 6, 0), ST_DW(10, -8, 6),
+              LDX_DW(2, 10, -8), LDX_DW(0, 2, 0), MOV(0, 0), EXIT());
+    EXPLAINED("a load at an index, then written", ST_DW(10, -8, 5), CALL(7), I(0x57, 0, 0, 0, 8),
+              MOV_REG(6, 10), ADD(6, -16), I(0x0f, 6, 0, 0, 0), LDX_DW(7, 6, 0), ST_DW(10, -8, 6),
+              LDX_DW(2, 10, -8), LDX_DW(0, 2, 0), MOV(0, 0), EXIT());
+    EXPLAINED("a load at an index elsewhere, then written", ST_DW(10, -8, 5), ST_DW(10, -24, 1),
+              ST_DW(10, -32, 1), CALL(7), I(0x57, 0, 0, 0, 8), MOV_REG(6, 10), ADD(6, -32),
+              I(0x0f, 6, 0, 0, 0), LDX_DW(7, 6, 0), ST_DW(10, -8, 6), LDX_DW(2, 10, -8), LDX_DW(0, 2, 0),
+              MOV(0, 0), EXIT());
+    EXPLAINED("the pointer moved by a register", ST_DW(10, -8, 5), CALL(7), MOV_REG(6, 10), MOV(3, -8),
+              I(0x0f, 6, 3, 0, 0), LDX_DW(7, 6, 0), ST_DW(10, -8, 6), LDX_DW(2, 10, -8), LDX_DW(0, 2, 0),
+              MOV(0, 0), EXIT());
+    EXPLAINED("the pointer moved by a register elsewhere", ST_DW(10, -8, 5), ST_DW(10, -16, 1), CALL(7),
+              MOV_REG(6, 10), MOV(3, -16), I(0x0f, 6, 3, 0, 0), LDX_DW(7, 6, 0), ST_DW(10, -8, 6),
+              LDX_DW(2, 10, -8), LDX_DW(0, 2, 0), MOV(0, 0), EXIT());
+    EXPLAINED("the pointer of two ways", ST_DW(10, -8, 5), ST_DW(10, -16, 1), CALL(7), MOV_REG(6, 10),
+              ADD(6, -8), JEQ(0, 0, 1), ADD(6, -8), LDX_DW(7, 6, 0), ST_DW(10, -8, 6), LDX_DW(2, 10, -8),
+              LDX_DW(0, 2, 0), MOV(0, 0), EXIT());
+    EXPLAINED("the pointer of two ways elsewhere", ST_DW(10, -8, 5), ST_DW(10, -16, 1), ST_DW(10, -24, 1),
+              CALL(7), MOV_REG(6, 10), ADD(6, -16), JEQ(0, 0, 1), ADD(6, -8), LDX_DW(7, 6, 0),
+              ST_DW(10, -8, 6), LDX_DW(2, 10, -8), LDX_DW(0, 2, 0), MOV(0, 0), EXIT());
+    EXPLAINED("forgotten at a jump's landing", ST_DW(10, -8, 5), I(0x05, 0, 0, 0, 0), ST_DW(10, -8, 6),
+              LDX_DW(2, 10, -8), LDX_DW(0, 2, 0), MOV(0, 0), EXIT());
+    EXPLAINED("an atomic add between", ST_DW(10, -8, 5), CALL(7), MOV(6, 1), I(0xdb, 10, 6, -8, 0),
+              ST_DW(10, -8, 6), LDX_DW(2, 10, -8), LDX_DW(0, 2, 0), MOV(0, 0), EXIT());
+    EXPLAINED("a fetching add between", ST_DW(10, -8, 5), CALL(7), MOV(6, 1), I(0xdb, 10, 6, -8, 1),
+              ST_DW(10, -8, 6), LDX_DW(2, 10, -8), LDX_DW(0, 2, 0), MOV(0, 0), EXIT());
+    EXPLAINED("a number fetched from a slot", ST_DW(10, -8, 0), MOV(1, 1), MOV(1, 2), I(0xdb, 10, 1, -8, 1),
+              LDX_W(0, 1, 0), EXIT());
+    EXPLAINED("a number exchanged with a slot", ST_DW(10, -8, 5), MOV(1, 2), I(0xdb, 10, 1, -8, 0xe1),
+              LDX_W(0, 1, 0), EXIT());
+    EXPLAINED("a number a compare and exchange found", ST_DW(10, -8, 5), MOV(0, 4), MOV(1, 2),
+              I(0xdb, 10, 1, -8, 0xf1), LDX_W(0, 0, 0), EXIT());
+    EXPLAINED("a load-acquire of a slot", ST_DW(10, -8, 5), I(0xdb, 1, 10, -8, 0x100), LDX_W(0, 1, 0), EXIT());
+    EXPLAINED("forgotten twice", ST_DW(10, -8, 5), CALL(7), ST_DW(10, -8, 6), CALL(7), ST_DW(10, -8, 5),
+              LDX_DW(2, 10, -8), LDX_DW(0, 2, 0), MOV(0, 0), EXIT());
+    EXPLAINED("a pointer of 3 places elsewhere", ST_DW(10, -8, 5), CALL(7), MOV_REG(6, 10), ADD(6, -16),
+              JEQ(0, 1, 1), ADD(6, -8), JEQ(0, 2, 1), ADD(6, -8), LDX_DW(7, 6, 0), ST_DW(10, -8, 6),
+              LDX_DW(2, 10, -8), LDX_DW(0, 2, 0), MOV(0, 0), EXIT());
+    EXPLAINED("a pointer of 4 places elsewhere", ST_DW(10, -8, 5), CALL(7), MOV_REG(6, 10), ADD(6, -16),
+              JEQ(0, 1, 1), ADD(6, -8), JEQ(0, 2, 1), ADD(6, -8), JEQ(0, 3, 1), ADD(6, -8), LDX_DW(7, 6, 0),
+              ST_DW(10, -8, 6), LDX_DW(2, 10, -8), LDX_DW(0, 2, 0), MOV(0, 0), EXIT());
+    EXPLAINED("a pointer of 5 places elsewhere", ST_DW(10, -8, 5), CALL(7), MOV_REG(6, 10), ADD(6, -16),
+              JEQ(0, 1, 1), ADD(6, -8), JEQ(0, 2, 1), ADD(6, -8), JEQ(0, 3, 1), ADD(6, -8), JEQ(0, 4, 1),
+              ADD(6, -8), LDX_DW(7, 6, 0), ST_DW(10, -8, 6), LDX_DW(2, 10, -8), LDX_DW(0, 2, 0), MOV(0, 0),
+              EXIT());
+    EXPLAINED("a pointer elsewhere kept on the stack", ST_DW(10, -8, 5), MOV_REG(6, 10), ADD(6, -24),
+              STX_DW(10, 6, -16), CALL(7), LDX_DW(6, 10, -16), LDX_DW(7, 6, 0), ST_DW(10, -8, 6),
+              LDX_DW(2, 10, -8), LDX_DW(0, 2, 0), MOV(0, 0), EXIT());
+    EXPLAINED("a helper writes at an index, nothing forgotten", ST_DW(10, -8, 5), LDX_W(0, 1, 0),
+              I(0x57, 0, 0, 0, 8), MOV_REG(6, 10), ADD(6, -16), I(0x0f, 6, 0, 0, 0), MOV(2, 0),
+              MOV_REG(3, 6), MOV(4, 8), CALL(26), LDX_DW(2, 10, -8), LDX_DW(0, 2, 0), MOV(0, 0), EXIT());
+    EXPLAINED("a helper writes at an index, then a number", ST_DW(10, -8, 5), LDX_W(0, 1, 0),
+              I(0x57, 0, 0, 0, 8), MOV_REG(6, 10), ADD(6, -16), I(0x0f, 6, 0, 0, 0), MOV(2, 0),
+              MOV_REG(3, 6), MOV(4, 8), CALL(26), ST_DW(10, -8, 6), LDX_DW(2, 10, -8), LDX_DW(0, 2, 0),
+              MOV(0, 0), EXIT());
+    EXPLAINED("a function stores at an index", ST_DW(10, -8, 5), MOV_REG(2, 10), ADD(2, -16),
+              I(0x85, 0, 1, 0, 4), LDX_DW(2, 10, -8), LDX_DW(0, 2, 0), MOV(0, 0), EXIT(), LDX_W(0, 1, 0),
+              I(0x57, 0, 0, 0, 8), I(0x0f, 2, 0, 0, 0), ST_DW(2, 0, 1), MOV(0, 0), EXIT());
+    EXPLAINED("a function loads at an index, then writes", ST_DW(10, -8, 5), MOV_REG(2, 10), ADD(2, -16),
+              I(0x85, 0, 1, 0, 4), LDX_DW(2, 10, -8), LDX_DW(0, 2, 0), MOV(0, 0), EXIT(), LDX_W(0, 1, 0),
+              I(0x57, 0, 0, 0, 8), MOV_REG(3, 2), I(0x0f, 3, 0, 0, 0), LDX_DW(4, 3, 0), MOV(5, 6),
+              STX_DW(2, 5, 8), MOV(0, 0), EXIT());
+    EXPLAINED("a helper writes with a size of a register", MOV_REG(9, 1), ST_DW(10, -8, 5), CALL(7),
+              MOV_REG(1, 9), MOV(2, 0), MOV_REG(3, 10), ADD(3, -8), MOV(5, 8), MOV_REG(4, 5), CALL(26),
+              LDX_DW(2, 10, -8), LDX_DW(0, 2, 0), MOV(0, 0), EXIT());
     return 0;
 }
 

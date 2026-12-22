@@ -1267,8 +1267,8 @@ still follow 7.0 and are moving to master
   through, the context read through once moved, arithmetic a pointer does
   not take (32-bit, before its NULL check, by an offset too far, a map's,
   a stack's subtraction, a pointer taken from a number), a helper's
-  argument that is not the context or that may be NULL, or a map's value
-  read past its bounds. For those, master also writes what the
+  argument that is not the context or that may be NULL, or an access to a
+  map's value that may be out of its bounds. For those, master also writes what the
   path did before ("Causal path"): each branch it took, and what happened
   to the register, back through the moves that copied it and to a value
   that did not read the one before it, which is kept here for each path
@@ -1281,9 +1281,15 @@ still follow 7.0 and are moving to master
   change of its caller's R0, and what gave the function its result
   before it. The branches of a function called are listed too, and what
   it did to its other registers is not; inside a function, nothing from
-  before it began is. Of a value read from the stack, master goes on to
-  what the slot was given ("spilled: stack slot"), which is being added
-  here.
+  before it began is. Of a value read from the stack at a known place, what
+  happened to its slot is listed, back to what was stored there
+  ("spilled: stack slot") and from there to the register it came from; so
+  is a write that broke it, and a store at an offset not known that may
+  have. A slot's value is forgotten as a register's is, by whether its
+  low 4 bytes are read. This is worked out only once a program is
+  refused, from at most 32 million instructions looked at: past that, and
+  on a path with more events than are kept (below), the value before a
+  write may be one that master has forgotten.
   Before the walk, master writes each conditional jump whose way the
   numbers in registers tell as a plain one (of 0 where it is never
   taken), so the explanation lists it as `goto` and it is no branch. It

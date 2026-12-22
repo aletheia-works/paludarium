@@ -2393,10 +2393,11 @@ still follow 7.0 and are moving to master
   emulator read came to a Linux host's network stack, and elsewhere the
   time the last bytes the emulator's side had got came to it, even when
   the stream takes only some of them, where Linux gives the time the last
-  segment the guest read came. This is being implemented too, but for
-  macOS and Windows, where it is a limit of the host: neither tells the
-  emulator when a TCP connection's bytes came to its network stack, and the
-  thread that reads the connection does nothing else. On a heavily loaded
+  segment the guest read came. On a Linux host and in WebAssembly, this is
+  being implemented too. On macOS and Windows, it is a limit of the host
+  that stays: neither tells the emulator when a TCP connection's bytes came
+  to its network stack, and the thread that reads the connection does
+  nothing else. On a heavily loaded
   Mac, over the loopback, that thread had the bytes within about 0.1 ms of
   the send for half of them and 0.4 ms for 99 in 100, and 49 ms at worst
   (three runs of 2000); Windows was not measured.

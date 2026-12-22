@@ -1355,8 +1355,8 @@ paludarium は、まだ若いプロジェクトです。次のことは、今は
   変えません。
 - **CPU（実装中）**：立ち上げられる CPU はオンラインの CPU と同じで、オフラインの CPU も
   cpuset もないので、`IORING_REGISTER_IOWQ_AFF` はマスクのどの CPU も断りません。Linux は、
-  立ち上げられてもオフラインの CPU や、スレッドの cpuset が外す CPU を断ります（`EINVAL`）。
-  オフラインの CPU と cpuset は実装中です。
+  スレッドの cpuset が許さない CPU を断ります（`EINVAL`）。ルートの cpuset はオフラインの CPU も
+  許すので、そこでは Linux もオフラインの CPU を断りません。オフラインの CPU と cpuset は実装中です。
 - **sysfs**：`/sys` には補助の時計のスイッチと、そこまでのディレクトリーしかありません。ほかの
   名前は `ENOENT` です。Linux には sysfs のすべてがあります。ほかのファイルと
   `mount -t sysfs` は実装中です。呼び出しが書き手を伝えない書き込み（スイッチへの

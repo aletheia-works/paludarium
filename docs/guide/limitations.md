@@ -1731,9 +1731,9 @@ still follow 7.0 and are moving to master
 - **CPUs (in progress)**: the CPUs that may be brought up are the online
   ones, none is offline, and there is no cpuset, so
   `IORING_REGISTER_IOWQ_AFF` refuses no CPU in its mask, where Linux
-  refuses one that may be brought up but is offline or that the thread's
-  cpuset leaves out (`EINVAL`). Offline CPUs and cpusets are being
-  implemented.
+  refuses one that the thread's cpuset does not allow (`EINVAL`). The root
+  cpuset allows an offline CPU, so Linux takes one there. Offline CPUs and
+  cpusets are being implemented.
 - **sysfs**: `/sys` has only the switches of the auxiliary clocks and the
   directories on the way to them; any other name is `ENOENT`, where Linux
   has the whole of sysfs. The other files, and `mount -t sysfs`, are being

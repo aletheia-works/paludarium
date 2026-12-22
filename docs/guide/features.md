@@ -3225,9 +3225,10 @@ kernel.
   limits, and one that uses it later takes them with its io-wq.
   `IORING_REGISTER_IOWQ_AFF` reads a CPU mask, up to the size of one for
   every CPU that may be brought up (`EINVAL` for none, `EFAULT`), and does
-  not keep it, as no io-wq worker runs to use it, and `IORING_UNREGISTER_IOWQ_AFF` takes
-  it back (`EINVAL` with an argument); both are `EINVAL` for a thread
-  without an io-wq. `IORING_REGISTER_CLOCK` takes `CLOCK_MONOTONIC` or
+  not keep it, as no io-wq worker runs to use it, and
+  `IORING_UNREGISTER_IOWQ_AFF` takes it back (`EINVAL` with an argument);
+  both are `EINVAL` for a thread without an io-wq.
+  `IORING_REGISTER_CLOCK` takes `CLOCK_MONOTONIC` or
   `CLOCK_BOOTTIME` for the ring's waits, whose times, relative and
   `IORING_ENTER_ABS_TIMER` ones, are then on that clock, so that a wait
   on `CLOCK_BOOTTIME` that a suspension of the host passes ends as the

@@ -1842,6 +1842,57 @@ fn a_copy_finds_its_destination_changed_while_its_source_waited() {
     }
 }
 
+/// A `UFFDIO_COPY` whose source waits fills a mapping of its file made
+/// again meanwhile through the same open file, by another descriptor too,
+/// and is `EAGAIN` for one of the same file through another open.
+#[test]
+fn a_copy_tells_the_open_file_its_destination_maps() {
+    const FTRUNCATE: u64 = 77;
+    const MEMFD_CREATE: u64 = 319;
+    let mut f = fixture();
+    f.kernel.cancellation = f.kernel.inbox.wake_token();
+    let fd = f.ready(NONBLOCK, 0);
+    let words = DATA + 0x5400;
+    f.mem.write(GuestAddr(SRC), b"filled").unwrap();
+    f.mem.write(GuestAddr(DATA + 0x4000), b"file\0").unwrap();
+    let file = f.ret(MEMFD_CREATE, &[DATA + 0x4000, 0]);
+    assert_eq!(f.ret(FTRUNCATE, &[file, 16 * PAGE]), 0);
+    let link = format!("/proc/self/fd/{file}\0");
+    f.mem
+        .write(GuestAddr(DATA + 0x4000), link.as_bytes())
+        .unwrap();
+    let again = f.ret(2, &[DATA + 0x4000, 2, 0]);
+    let copied = f.ret(32, &[file]);
+    let eagain = errno(Errno::EAGAIN);
+    // Shared mappings, then private ones.
+    let mut n = 0;
+    for flags in [0x11, 0x12] {
+        for (by, expected) in [(file, 0), (copied, 0), (again, eagain)] {
+            let (from, to, offset) = (AREA + n * PAGE, AREA + (6 + n) * PAGE, n * PAGE);
+            n += 1;
+            assert_eq!(f.ret(9, &[to, PAGE, 3, flags, file, offset]), to);
+            assert_eq!(f.register(fd, from, PAGE), 0);
+            assert_eq!(f.register(fd, to, PAGE), 0);
+            for (i, word) in [to, from, PAGE, 0, 0].into_iter().enumerate() {
+                let at = words + 8 * i as u64;
+                f.mem.write_u64(GuestAddr(at), word).unwrap();
+            }
+            let args = [fd, COPY, words];
+            let ret = served(&mut f, fd, IOCTL, &args, |call, mem, address| {
+                assert_eq!(address, from);
+                assert_eq!(call(9, &[to, PAGE, 3, flags, by, offset]), to);
+                for (i, word) in [to, PAGE, 1, 0].into_iter().enumerate() {
+                    let at = DATA + 0x5000 + 8 * i as u64;
+                    mem.write_u64(GuestAddr(at), word).unwrap();
+                }
+                assert_eq!(call(IOCTL, &[fd, REGISTER, DATA + 0x5000]), 0);
+                fill(call, mem, fd, address);
+            });
+            assert_eq!(ret, expected, "flags {flags:#x} by {by} of {file}");
+        }
+    }
+}
+
 /// An access through `get_user_pages` that keeps the space's lock fails on a
 /// page a `userfaultfd` should fill: `/proc/<pid>/mem`'s (`EIO`), which
 /// leaves the page missing, and `mprotect`'s population, whose error is

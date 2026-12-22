@@ -2479,10 +2479,7 @@ still follow 7.0 and are moving to master
   `UFFD_EVENT_UNMAP`, a `UFFDIO_CONTINUE` past the file's end is `EFAULT`
   and a fill of a shared mapping there `ENOMEM`, and a `UFFDIO_COPY` is
   `EAGAIN` when its range became other memory while its source was waited
-  for. That last check compares the memory, not the open file: when a
-  mapping of the same file at the same offset through another open took the
-  range's place meanwhile, the copy fills it, where Linux master gives
-  `EAGAIN`. Registered mappings of one
+  for, or a mapping of the same file through another open. Registered mappings of one
   `userfaultfd` that meet are one range of `UFFD_EVENT_REMOVE`, as when Linux's VMAs
   merge, though Linux keeps apart VMAs whose other flags differ; the
   checks before the event look at the range's first mapping, so that

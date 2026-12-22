@@ -429,8 +429,9 @@ pub struct Reregistered {
 /// What a fill of a registered range goes to, which a copy whose source
 /// had to be waited for compares with what it finds then, as Linux's
 /// `mfill_retry_state_changed` does: the modes, whether the memory is
-/// shared, and the file and the offset the mapping shows, if any.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// shared, and the file, the open file and the offset the mapping shows, if
+/// any.
+#[derive(Clone)]
 pub struct FillTarget {
     /// The modes the range is registered with ([`Userfault::modes`]), of
     /// [`Userfault::MISSING`], [`Userfault::WP`], [`Userfault::MINOR`] and
@@ -438,6 +439,17 @@ pub struct FillTarget {
     pub modes: u8,
     shared: bool,
     file: Option<(Option<u64>, u64)>,
+    /// What tells its open file ([`PageSource::open_file`]), kept so that
+    /// no later open can be taken for it.
+    source: Option<Arc<dyn PageSource>>,
+}
+
+impl PartialEq for FillTarget {
+    fn eq(&self, other: &Self) -> bool {
+        let open = |target: &Self| target.source.as_ref().map(|s| s.open_file());
+        (self.modes, self.shared, self.file) == (other.modes, other.shared, other.file)
+            && open(self) == open(other)
+    }
 }
 
 /// The `userfaultfd` a mapping reports its faults to, and why
@@ -9126,11 +9138,16 @@ impl AddressSpaceData {
                 )
             }),
         };
+        let source = match shared {
+            Some(shared) => shared.pages.source.clone(),
+            None => self.backing_at(start).map(|b| Arc::clone(&b.source)),
+        };
         let kinds = Userfault::MISSING | Userfault::PROTECTS | Userfault::MINOR;
         Ok(FillTarget {
             modes: mapping.userfault.map_or(0, |u| u.modes & kinds),
             shared: shared.is_some(),
             file,
+            source,
         })
     }
 

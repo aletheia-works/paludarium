@@ -1939,6 +1939,9 @@ mod linux {
         userfaultfd_move => ("userfaultfd-move", "userfaultfd", root),
         // Its files take the kernel's faults too (CAP_SYS_PTRACE).
         userfaultfd_poison => ("userfaultfd-poison", "userfaultfd", root),
+        // userfaultfd's kernel faults need CAP_SYS_PTRACE. Master looks at the
+        // range of a copy again once its source was waited for; 7.0 fills it.
+        userfaultfd_replaced => ("userfaultfd-replaced", "userfaultfd-replaced", root, latest),
         // Only master has UFFDIO_REGISTER_MODE_RWP; its files take the kernel's faults too.
         userfaultfd_rwp => ("userfaultfd-rwp", "userfaultfd-rwp", root, latest),
         // Its files take the kernel's faults too (CAP_SYS_PTRACE).

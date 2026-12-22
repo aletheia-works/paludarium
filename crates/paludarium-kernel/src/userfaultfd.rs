@@ -1424,7 +1424,7 @@ fn fill(c: &mut Context<'_>, context: &Userfaultfd, arg: u64, kind: Fill) -> Res
         Ok(target)
     };
     let first = target();
-    let mut error = first.err();
+    let mut error = first.as_ref().err().copied();
     let mut page = vec![0; PAGE as usize];
     while error.is_none() && filled < len {
         if matches!(kind, Fill::Copy | Fill::Zeros) && memory.userfault_fill_past_end(dst + filled)

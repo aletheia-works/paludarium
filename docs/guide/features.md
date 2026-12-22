@@ -4823,7 +4823,7 @@ kernel.
     (`ip6_rt_get_dev_rcu`): a datagram to the address comes to a socket
     bound to `::`, but TCP takes no connection to it and answers no reset
     (`tcp_v6_conn_request` asks for a local route), so a connect waits
-    until its handshake times out (`ETIMEDOUT`). It
+    until its handshake times out (`ETIMEDOUT`). Joined anew, it also
     joins its solicited-node group (a loopback does not) and tells
     `RTNLGRP_IPV6_ACADDR` (39) with `RTM_NEWANYCAST`; left for good, it
     leaves the group, its route goes, if there still, and it tells

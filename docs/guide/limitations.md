@@ -655,9 +655,6 @@ still follow 7.0 and are moving to master
     differs from master. One the guest does
     not set holds 256 KiB, where Linux grows it as it tunes the connection
     (to megabytes).
-  - `TCP_NOTSENT_LOWAT` and `net.ipv4.tcp_notsent_lowat` act only on the
-    loopback: a connection the host carries is writable, and takes a
-    write, as its send buffer allows. This is being implemented.
   - `tcp_info` (`TCP_INFO`, `INET_DIAG_INFO`) has what the loopback
     carries as Linux counts it: the state, options, window scales,
     listener's queue, bytes sent, acknowledged, received and not yet sent,

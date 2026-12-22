@@ -5108,6 +5108,68 @@ fn a_socket_pair_is_unnamed_until_it_binds() {
         Errno::EBADF.to_syscall_return()
     );
 }
+/// `TCP_NOTSENT_LOWAT` of a connection the host carries, of 1000 bytes:
+/// what waits in its stream for the host counts as unsent, in buffers of
+/// `SND_MSS`. A write fills the last buffer, but takes no new one once 1000
+/// bytes wait (`sk_stream_memory_free`); it is writable, and room signals
+/// an `O_ASYNC` owner, only once twice what waits is below 1000
+/// (`tcp_stream_memory_free` with `wake`, `sk_stream_write_space`).
+#[test]
+fn a_host_connection_takes_writes_below_its_low_water_mark() {
+    let mut f = network_fixture(&["127.0.0.1"]);
+    f.thread.state.signal_mask = 1 << 39;
+    let room_signals =
+        |f: &Fixture| std::iter::from_fn(|| f.kernel.group.take_process_signal(1 << 39)).count();
+    let fd = f.ret(41, [2, 1 | 0x800, 0, 0, 0, 0]);
+    inet_address(&f, DATA + 0x100, [127, 0, 0, 1], 80);
+    assert_eq!(
+        f.ret(42, [fd, DATA + 0x100, 16, 0, 0, 0]),
+        Errno(115).to_syscall_return()
+    );
+    let stream = f.host.streams.lock().unwrap()[0].clone();
+    stream.connected(None);
+    assert_eq!(f.ret(72, [fd, 8, 1, 0, 0, 0]), 0);
+    assert_eq!(f.ret(72, [fd, 10, 40, 0, 0, 0]), 0);
+    assert_eq!(f.ret(72, [fd, 4, 0o20000 | 0x800, 0, 0, 0]), 0);
+    f.mem
+        .write(GuestAddr(DATA + 0x200), &1000u32.to_le_bytes())
+        .unwrap();
+    assert_eq!(f.ret(54, [fd, 6, 25, DATA + 0x200, 4, 0]), 0);
+    let writable = |f: &mut Fixture| {
+        let mut pollfd = (fd as i32).to_le_bytes().to_vec();
+        pollfd.extend(4u16.to_le_bytes());
+        pollfd.extend(0u16.to_le_bytes());
+        f.mem.write(GuestAddr(DATA + 0x300), &pollfd).unwrap();
+        f.ret(7, [DATA + 0x300, 1, 0, 0, 0, 0]) == 1
+    };
+    // Writes of one 4096-byte page, one or eight at a time (`writev`).
+    f.mem.write(GuestAddr(DATA + 0x1000), &[7u8; 4096]).unwrap();
+    let pages = |f: &mut Fixture, n: u64| {
+        for i in 0..n {
+            let at = DATA + 0x400 + i * 16;
+            f.mem
+                .write(GuestAddr(at), &(DATA + 0x1000).to_le_bytes())
+                .unwrap();
+            f.mem
+                .write(GuestAddr(at + 8), &4096u64.to_le_bytes())
+                .unwrap();
+        }
+        f.ret(20, [fd, DATA + 0x400, n, 0, 0, 0])
+    };
+    assert!(writable(&mut f));
+    assert_eq!(pages(&mut f, 1), 4096);
+    assert!(!writable(&mut f));
+    // The last buffer fills, to 32 KiB: seven pages.
+    assert_eq!(pages(&mut f, 7), 7 * 4096);
+    assert_eq!(pages(&mut f, 1), Errno::EAGAIN.to_syscall_return());
+    assert_eq!(room_signals(&f), 0);
+    stream.take(8 * 4096 - 500);
+    assert!(!writable(&mut f));
+    assert_eq!(room_signals(&f), 0);
+    stream.take(1);
+    assert_eq!(room_signals(&f), 1);
+    assert!(writable(&mut f));
+}
 #[test]
 fn an_async_tcp_socket_signals_its_owner() {
     let mut f = network_fixture(&["127.0.0.1"]);

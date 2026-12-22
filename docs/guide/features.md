@@ -9862,7 +9862,7 @@ IPv4 address or an IPv6 one (`[::1]`), each with a port or for every port
     reports: hung up and writable before connecting, nothing while
     connecting, `POLLIN` with data or at the end of input (with
     `POLLRDHUP`), `POLLOUT` once the send buffer's room is at least half of what waits in it
-    and, on the loopback, twice what is written and not sent is below the
+    and twice what is written and not sent is below the
     low-water mark (`tcp_stream_memory_free`), `POLLHUP` once
     both directions are shut, and `POLLERR` while an error waits. The
     peer's end wakes every waiter, as `tcp_fin`'s `sk_state_change` does, so
@@ -9871,10 +9871,13 @@ IPv4 address or an IPv6 one (`[::1]`), each with a port or for every port
   - **`TCP_NOTSENT_LOWAT`**: the low-water mark of a socket, any value
     (read back as set, 0 at first), or while it is 0 its network
     namespace's `net.ipv4.tcp_notsent_lowat` (`UINT_MAX` in a new one,
-    `proc_douintvec`). On the loopback a write fills its last buffer, then
+    `proc_douintvec`). A write fills its last buffer, then
     takes a new one only while what is not sent, past what the peer's
-    window lets go, is below the mark (`sk_stream_memory_free`); setting it
-    wakes a writer it lets go. The wake-up and the `SIGIO` an `O_ASYNC`
+    window lets go, is below the mark (`sk_stream_memory_free`). On a
+    connection the host carries, what is not sent is what waits in it for
+    the host, as `SIOCOUTQ` reads it, in buffers of 32 KiB, its `TCP_INFO`
+    send MSS; no window lets any go at once. Setting it wakes a writer it
+    lets go. The wake-up and the `SIGIO` an `O_ASYNC`
     socket gets for room as its data goes wait for it too: they come once
     twice what stays unsent is below it (`sk_stream_write_space`). That
     `SIGIO` comes only after a write or poll found no room, and each send

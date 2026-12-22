@@ -3740,13 +3740,21 @@ impl Signals {
     }
     /// Whether room that came as bytes left wakes the writer: twice what
     /// was left unsent then is below the mark (`sk_stream_write_space`'s
-    /// `__sk_stream_is_writeable`). It runs under the connection's lock, so
-    /// it reads what the connection kept for it.
-    fn room_free(&self) -> bool {
-        let link = self.link.lock().unwrap_or_else(PoisonError::into_inner);
-        link.as_ref()
-            .and_then(|(slot, side)| Some((slot.get()?, *side)))
-            .is_none_or(|(link, side)| link.unsent_at_arrival(side) << 1 < self.notsent_lowat())
+    /// `__sk_stream_is_writeable`). On the loopback it runs under the
+    /// connection's lock, so it reads what the connection kept for it;
+    /// else what is unsent is the host's stream's, as `host_unsent` gives
+    /// it.
+    fn room_free(&self, host_unsent: impl FnOnce() -> usize) -> bool {
+        let joined = {
+            let link = self.link.lock().unwrap_or_else(PoisonError::into_inner);
+            link.as_ref()
+                .and_then(|(slot, side)| Some((Arc::clone(slot.get()?), *side)))
+        };
+        let unsent = match joined {
+            Some((link, side)) => link.unsent_at_arrival(side),
+            None => host_unsent() as u64,
+        };
+        unsent << 1 < self.notsent_lowat()
     }
     /// Places the machine's wake-ups in time once an epoll watches a
     /// connection to the host, so that bytes the host took in are listed
@@ -3848,6 +3856,25 @@ impl Signals {
         }
     }
 }
+/// How many of `len` bytes a write to the host takes while `unsent` wait
+/// in its stream, before they reach `lowat` (`TCP_NOTSENT_LOWAT`). The
+/// stream's bytes count as buffers of [`tcp_info::SND_MSS`], as its
+/// `TCP_INFO` counts its segments: the last one, if part full, fills
+/// first, and each new one needs fewer than `lowat` bytes waiting
+/// (`sk_stream_memory_free`). No window of the peer's lets buffers go at
+/// once, as the host takes them.
+fn host_below_lowat(unsent: u64, len: u64, lowat: u64) -> u64 {
+    let goal = u64::from(tcp_info::SND_MSS);
+    let tail = unsent % goal;
+    let mut taken = if tail > 0 { len.min(goal - tail) } else { 0 };
+    let mut waiting = unsent + taken;
+    while taken < len && waiting < lowat {
+        let piece = (len - taken).min(goal);
+        taken += piece;
+        waiting += piece;
+    }
+    taken
+}
 /// The host's real time, which stamps what a stream receives.
 fn realtime(host: &Arc<dyn paludarium_host::Host>) -> paludarium_host::net::Clock {
     let host = Arc::clone(host);
@@ -3892,7 +3919,10 @@ fn stream_waker(
                 signals.waking(Reason::In);
             }
             Event::Sent => {
-                if stream.as_ref().is_some_and(|s| s.readiness().writable) && signals.room_free() {
+                let unsent = || stream.as_ref().map_or(0, |s| s.queued().1);
+                if stream.as_ref().is_some_and(|s| s.readiness().writable)
+                    && signals.room_free(unsent)
+                {
                     signals.wakes.woke(false, true);
                     signals.space();
                 }
@@ -4048,23 +4078,30 @@ impl InetSocket {
             link.drop_route(side);
         }
     }
-    /// Whether what a loopback connection has written and not sent,
-    /// doubled for a wakeup or a poll (`wake` 1), is below the low-water
-    /// mark (`tcp_stream_memory_free`). The host's connections have no
-    /// such mark here.
+    /// Whether what its connection has written and not sent, doubled for
+    /// a wakeup or a poll (`wake` 1), is below the low-water mark
+    /// (`tcp_stream_memory_free`): on the loopback, what its segments have
+    /// not sent; to the host, what waits in its stream for the host. One
+    /// with neither has nothing unsent.
     fn memory_free(&self, s: &State, wake: u32) -> bool {
-        Self::joined(s)
-            .is_none_or(|(link, side)| link.unsent(side) << wake < self.signals.notsent_lowat())
+        let lowat = self.signals.notsent_lowat();
+        match (Self::joined(s), &s.stream) {
+            (Some((link, side)), _) => link.unsent(side) << wake < lowat,
+            (None, Some(stream)) => (stream.queued().1 as u64) << wake < lowat,
+            (None, None) => true,
+        }
     }
-    /// How many of `len` bytes a write to a loopback connection takes
-    /// below the low-water mark ([`Link::below_lowat`]).
+    /// How many of `len` bytes a write takes below the low-water mark: on
+    /// the loopback as its segments are ([`Link::below_lowat`]), to the
+    /// host by its stream ([`host_below_lowat`]).
     fn lowat_takes(&self, s: &State, len: usize) -> usize {
-        match Self::joined(s) {
-            Some((link, side)) => {
-                let lowat = self.signals.notsent_lowat();
-                link.below_lowat(side, len as u64, lowat) as usize
+        let lowat = self.signals.notsent_lowat();
+        match (Self::joined(s), &s.stream) {
+            (Some((link, side)), _) => link.below_lowat(side, len as u64, lowat) as usize,
+            (None, Some(stream)) => {
+                host_below_lowat(stream.queued().1 as u64, len as u64, lowat) as usize
             }
-            None => len,
+            (None, None) => len,
         }
     }
     /// This socket's loopback connection and side, once it has opened.

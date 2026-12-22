@@ -1063,6 +1063,15 @@ impl Files {
                 .namespaced,
         )
     }
+    /// Whether a mount of files the kernel generates is `nosymfollow`,
+    /// read without taking the namespace along.
+    fn generated_nosymfollow(&self) -> bool {
+        self.space
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .namespaced
+            .generated_nosymfollow()
+    }
     /// The mount table the root and working directory are in.
     pub(crate) fn mount_table(&self) -> Arc<paludarium_vfs::MountTable> {
         Arc::clone(self.namespaced().table())
@@ -2632,10 +2641,10 @@ fn no_generated_link_followed(
     follow: bool,
 ) -> Result<(), Errno> {
     const LINK: u32 = 0o120000;
-    let namespaced = c.files.namespaced();
-    if !namespaced.generated_nosymfollow() {
+    if !c.files.generated_nosymfollow() {
         return Ok(());
     }
+    let namespaced = c.files.namespaced();
     let Ok(p) = c.files.named(dir, raw.to_vec()) else {
         return Ok(());
     };

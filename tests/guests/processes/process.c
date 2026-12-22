@@ -24669,6 +24669,11 @@ static int nsy_inner(const char *self) {
     RM("chroot", chroot(nsy_path("b/self")));
     RM("listxattr", syscall(SYS_listxattr, nsy_path("b/self"), text, sizeof text));
     RM("utimes", syscall(SYS_utimes, nsy_path("b/self"), NULL));
+    RM("statx", syscall(SYS_statx, AT_FDCWD, nsy_path("b/self"), 0, 0x7ff, text));
+    RM("statx-itself", syscall(SYS_statx, AT_FDCWD, nsy_path("b/self"), AT_SYMLINK_NOFOLLOW, 0x7ff, text));
+    RM("utimensat", utimensat(AT_FDCWD, nsy_path("b/self"), NULL, 0));
+    RM("readlinkat", readlinkat(AT_FDCWD, nsy_path("b/self"), text, sizeof text) < 0 ? -1 : 0);
+    RM("readlinkat-way", readlinkat(AT_FDCWD, nsy_path("b/self/cwd"), text, sizeof text) < 0 ? -1 : 0);
     RM("own", stat("/proc/self/status", &st));
     RM("unmount", umount2(b, MNT_DETACH));
     printf("\n");

@@ -29,6 +29,11 @@ const MOUNT: u64 = 165;
 const OPENAT: u64 = 257;
 const NEWFSTATAT: u64 = 262;
 const LINKAT: u64 = 265;
+const READLINKAT: u64 = 267;
+const UTIMENSAT: u64 = 280;
+const STATX: u64 = 332;
+/// `AT_SYMLINK_NOFOLLOW`.
+const NOFOLLOW: u64 = 0x100;
 const UNSHARE: u64 = 272;
 const FSOPEN: u64 = 430;
 const FSCONFIG: u64 = 431;
@@ -446,6 +451,28 @@ fn links_the_kernel_makes_on_a_nosymfollow_mount() {
         for path in ["/proc/self", "/proc/self/status"] {
             assert_eq!(e.on(n, path, rest), ELOOP, "{name} {path}");
         }
+    }
+    // The calls that take a directory and flags: the last link is
+    // followed without `AT_SYMLINK_NOFOLLOW`, and found itself with it.
+    for (path, itself) in [("/proc/self", 0), ("/proc/self/status", ELOOP)] {
+        let at = e.put(0, path);
+        assert_eq!(
+            e.call(STATX, [FDCWD, at, 0, 0x7ff, out]),
+            ELOOP,
+            "statx {path}"
+        );
+        assert_eq!(
+            e.call(STATX, [FDCWD, at, NOFOLLOW, 0x7ff, out]),
+            itself,
+            "statx {path}"
+        );
+        assert_eq!(
+            e.call(UTIMENSAT, [FDCWD, at, 0, 0, 0]),
+            ELOOP,
+            "utimensat {path}"
+        );
+        let read = e.call(READLINKAT, [FDCWD, at, out, 64, 0]);
+        assert_eq!(read.min(0), itself, "readlinkat {path}");
     }
     // A name made, removed or renamed through such a link is not reached.
     assert_eq!(e.on(MKDIR, "/proc/self/cwd/tmp/n", [0o755, 0]), ELOOP);

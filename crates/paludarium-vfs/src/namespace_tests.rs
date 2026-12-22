@@ -1755,7 +1755,8 @@ fn an_ended_namespace_names_files_from_the_mount_each_is_in() {
 /// The mounts from start-up are the kernel's own, on `/proc`, `/dev` and
 /// `/sys`: a call on a path that names none of them goes straight through
 /// to the lower filesystem. With `/sys` (#1860) every call walked name by
-/// name, which made aube's install five times as slow.
+/// name, which made aube's install twice as slow and its frozen install five
+/// times as slow.
 #[test]
 fn a_path_outside_the_start_up_mounts_goes_straight_through() {
     let (_, fs) = machine();

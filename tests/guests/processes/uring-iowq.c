@@ -183,9 +183,16 @@ static void affinity(struct ring *r) {
     printf("unaff %ld\n", reg(r->fd, IORING_UNREGISTER_IOWQ_AFF, NULL, 0));
 }
 
-/* IORING_REGISTER_IOWQ_AFF of `len` bytes with only bit `cpu` set. */
+/* The words affinity_bounds asks sched_getaffinity for. */
+#define OWN_WORDS 64
+
+/* IORING_REGISTER_IOWQ_AFF of `len` bytes with only bit `cpu` set. The buffer
+   holds the largest mask sched_getaffinity fills in `OWN_WORDS`, with room for
+   the bits affinity_bounds sets past it; a bit or length beyond the buffer is
+   refused here (-1000, no errno) and never written or read. */
 static long only_bit(int fd, int cpu, unsigned len) {
-    static uint64_t bits[64];
+    static uint64_t bits[OWN_WORDS + 2];
+    if (cpu < 0 || (unsigned)cpu / 64 >= sizeof bits / 8 || len > sizeof bits) return -1000;
     memset(bits, 0, sizeof bits);
     bits[cpu / 64] |= 1ull << (cpu % 64);
     return reg(fd, IORING_REGISTER_IOWQ_AFF, bits, len);
@@ -196,7 +203,7 @@ static long only_bit(int fd, int cpu, unsigned len) {
    unreadable page after them does not fault, and a bit in them for a CPU that
    cannot come up is not refused either. */
 static void affinity_bounds(struct ring *r) {
-    static uint64_t own[64];
+    static uint64_t own[OWN_WORDS];
     long size = syscall(SYS_sched_getaffinity, 0, sizeof own, own);
     if (size <= 0 || size % 8) {
         printf("sched_getaffinity %ld\n", size);

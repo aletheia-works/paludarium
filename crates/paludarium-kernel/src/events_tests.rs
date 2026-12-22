@@ -6299,6 +6299,72 @@ fn socket_timeouts_end_blocking_calls_with_eagain() {
     assert_eq!(get(&mut f, b, 66), (0, 0));
     assert_eq!(f.ret(45, [b, IN, 8, 0, 0, 0]), fail(11));
 }
+/// An AF_UNIX socket's options that need a capability, as Linux checks it:
+/// `SO_DEBUG` turned on is `EACCES` without it, `SO_SNDBUFFORCE`,
+/// `SO_RCVBUFFORCE`, `SO_MARK` and a `SO_PRIORITY` outside 0 to 6 are
+/// `EPERM`, and what they refuse changes nothing. `SO_BUSY_POLL` needs none.
+#[test]
+fn a_unix_socket_s_options_need_their_capabilities() {
+    let mut f = Fixture::new();
+    let fail = |errno: i32| Errno(errno).to_syscall_return();
+    let set = |f: &mut Fixture, fd: u64, name: u64, value: i32| {
+        f.mem
+            .write(GuestAddr(DATA + 0x100), &value.to_le_bytes())
+            .unwrap();
+        f.ret(54, [fd, 1, name, DATA + 0x100, 4, 0])
+    };
+    let sockets = [1, 2].map(|kind| f.ret(41, [1, kind, 0, 0, 0, 0]));
+    for fd in sockets {
+        for (name, value) in [
+            (1, 1),
+            (12, 7),
+            (32, 300_000),
+            (33, 300_000),
+            (36, 5),
+            (46, 9),
+        ] {
+            assert_eq!(set(&mut f, fd, name, value), 0, "{name}");
+        }
+        assert_eq!(set(&mut f, fd, 46, -1), fail(22));
+        assert_eq!(int_option(&mut f, fd, 1, 7), (0, 600_000));
+        assert_eq!(int_option(&mut f, fd, 1, 8), (0, 600_000));
+    }
+    f.thread.state.credentials = f
+        .thread
+        .state
+        .credentials
+        .setresuid(1000, 1000, 1000)
+        .unwrap();
+    for fd in sockets {
+        let refused = [
+            (1, 1, 13),
+            (12, 7, 1),
+            (12, -1, 1),
+            (32, 5000, 1),
+            (33, 5000, 1),
+            (36, 0, 1),
+            (46, -1, 22),
+        ];
+        for (name, value, errno) in refused {
+            assert_eq!(set(&mut f, fd, name, value), fail(errno), "{name} {value}");
+        }
+        let kept = [
+            (1, 1),
+            (12, 7),
+            (7, 600_000),
+            (8, 600_000),
+            (36, 5),
+            (46, 9),
+        ];
+        for (name, value) in kept {
+            assert_eq!(int_option(&mut f, fd, 1, name), (0, value), "{name}");
+        }
+        // What needs none: off, 0 to 6, polling, and buffers in the limits.
+        for (name, value) in [(1, 0), (12, 6), (46, 10), (46, 0), (7, 5000), (8, 5000)] {
+            assert_eq!(set(&mut f, fd, name, value), 0, "{name} {value}");
+        }
+    }
+}
 #[test]
 fn socket_options_are_kept_as_linux_keeps_them() {
     let mut f = Fixture::new();

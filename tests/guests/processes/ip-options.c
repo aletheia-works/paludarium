@@ -1686,8 +1686,29 @@ static int recverr_cmsg_rows(void) {
 /* ip-option-checks: what a socket option's call checks before the option
    itself, at each level and of names there are not: a negative length, and at
    SOL_SOCKET a short one and a pointer to nothing; IPV6_V6ONLY of no pointer;
-   the levels a socket does not have, set and read; and for nobody, without
-   CAP_NET_RAW or CAP_NET_ADMIN, SO_PRIORITY past 6 or below 0. */
+   the levels a socket does not have, set and read; for nobody, without
+   CAP_NET_RAW or CAP_NET_ADMIN, SO_PRIORITY past 6 or below 0; and an
+   AF_UNIX socket's options that need a capability, and SO_BUSY_POLL, which
+   does not, as root and as nobody. */
+static void unix_checks(const char *who, const int *sockets) {
+    /* SO_DEBUG, SO_PRIORITY, SO_SNDBUFFORCE, SO_RCVBUFFORCE, SO_MARK and
+       SO_BUSY_POLL; no value past the buffers' limits, which are not the
+       same on every kernel. */
+    static const int names[] = {1, 12, 32, 33, 36, 46};
+    static const int values[] = {0, 1, 6, 7, 50000, -1};
+    for (int s = 0; s < 2; s++)
+        for (size_t i = 0; i < sizeof names / sizeof *names; i++) {
+            /* What SO_SNDBUFFORCE and its kin set, SO_SNDBUF and its read. */
+            int read = names[i] == 32 ? SO_SNDBUF : names[i] == 33 ? SO_RCVBUF : names[i];
+            printf("%s, AF_UNIX %s, %d:", who, s ? "datagram" : "stream", names[i]);
+            for (size_t v = 0; v < sizeof values / sizeof *values; v++) {
+                if ((names[i] == 32 || names[i] == 33) && values[v] < 0) continue;
+                printf(" %d=%ld", values[v], result(setsockopt(sockets[s], SOL_SOCKET, names[i], &values[v], sizeof values[v])));
+                printf(",%d", got(sockets[s], SOL_SOCKET, read));
+            }
+            printf(" 3 bytes=%ld\n", result(setsockopt(sockets[s], SOL_SOCKET, names[i], "\1\0\0", 3)));
+        }
+}
 static int check_rows(void) {
     static const struct {
         int family, type;
@@ -1698,6 +1719,7 @@ static int check_rows(void) {
        SO_BINDTODEVICE, SO_DOMAIN and names there are not. */
     static const int names[] = {2, 3, 12, 13, 20, 25, 39, 200, 1000};
     const int one = 1;
+    printf("unshare=%ld\n", result(unshare(CLONE_NEWNET)));
     for (size_t k = 0; k < sizeof kinds / sizeof *kinds; k++) {
         int fd = socket(kinds[k].family, kinds[k].type, 0);
         printf("%s\n", kinds[k].name);
@@ -1724,6 +1746,8 @@ static int check_rows(void) {
     int fd = socket(AF_INET, SOCK_DGRAM, 0), v6 = socket(AF_INET6, SOCK_STREAM, 0);
     opt(fd, SOL_SOCKET, SO_PRIORITY, 100, 4, "root 100");
     opt(fd, SOL_SOCKET, SO_PRIORITY, -1, 4, "root -1");
+    int local[2] = {socket(AF_UNIX, SOCK_STREAM, 0), socket(AF_UNIX, SOCK_DGRAM, 0)};
+    unix_checks("root", local);
     fflush(stdout);
     pid_t child = fork();
     if (child == 0) {
@@ -1734,6 +1758,10 @@ static int check_rows(void) {
             opt(v6, SOL_SOCKET, SO_PRIORITY, priorities[i], 4, "nobody IPv6");
         }
         opt(fd, SOL_SOCKET, SO_PRIORITY, 7, 3, "nobody 3 bytes");
+        /* Those root has set, and new ones. */
+        unix_checks("nobody", local);
+        int own[2] = {socket(AF_UNIX, SOCK_STREAM, 0), socket(AF_UNIX, SOCK_DGRAM, 0)};
+        unix_checks("nobody, own", own);
         fflush(stdout);
         _exit(0);
     }

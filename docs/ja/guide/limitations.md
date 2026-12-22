@@ -1873,8 +1873,6 @@ paludarium は、まだ若いプロジェクトです。次のことは、今は
   AppArmor のある Linux は `SO_PEERSEC` で相手のラベルを渡します。
   `SO_RCVTIMEO` と `SO_SNDTIMEO` は 1000 Hz の刻みに丸めます。
   Linux は自分の `CONFIG_HZ` に丸めます。
-  ここではケーパビリティを確かめないので、`CAP_NET_ADMIN` の要るオプション
-  （`SO_DEBUG`、`SO_SNDBUFFORCE` など）も root と同じく設定できます。
 - **起動時に無視するシグナル**：WebAssembly と Windows のホストでは、無視した状態で始める
   シグナルはありません。Linux の `execve` は、プログラムが起動したときに無視していたシグナルを
   無視したまま残します。

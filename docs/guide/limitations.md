@@ -2341,8 +2341,6 @@ still follow 7.0 and are moving to master
   with AppArmor `SO_PEERSEC` gives the peer's label. `SO_RCVTIMEO` and
   `SO_SNDTIMEO` round to a 1000 Hz tick, where Linux rounds to its own
   `CONFIG_HZ`.
-  Capabilities are not checked here, so the options that need
-  `CAP_NET_ADMIN` (`SO_DEBUG`, `SO_SNDBUFFORCE`, …) are set as for root.
 - **Signals ignored at the start**: in WebAssembly and on a Windows host no
   signal starts ignored, where Linux's `execve` keeps the ones the program
   was started with ignored.

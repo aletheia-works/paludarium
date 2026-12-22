@@ -3430,9 +3430,8 @@ pub(crate) fn buffer_size(value: i32, forced: bool, least: i32) -> i32 {
 /// `SO_INQ` is a stream's alone (ENOPROTOOPT otherwise), and makes its
 /// `recvmsg` tell the bytes left (`SCM_INQ`, [`deliver`]).
 /// `SO_RIGHTS_NOTRUNC`, of Linux master, changes nothing here, where no
-/// security module refuses a descriptor, so it is not kept. Capabilities are
-/// not checked here, so the options that need `CAP_NET_ADMIN` are set as for
-/// root.
+/// security module refuses a descriptor, so it is not kept. Without the
+/// capability it needs, an option is refused ([`may_set`]).
 fn set_option(c: &mut Context<'_>, a: [u64; 6]) -> Result<u64, Errno> {
     let file = socket(c, a[0])?;
     set_option_on(c, a, &file)
@@ -3478,6 +3477,7 @@ fn set_option_on(
     if let Some(result) = set_filter(c, socket, name, a[3], len, value) {
         return result;
     }
+    may_set(c, socket, name, value)?;
     if name == SO_PASSCRED {
         socket.lock_sides()[socket.side].pass_credentials = on;
         return Ok(0);
@@ -3575,6 +3575,39 @@ fn set_option_on(
         _ => return Err(Errno(92)),
     }
     Ok(0)
+}
+/// Whether the caller has the capability that setting the option `name` of
+/// `socket` to `value` needs, in the user namespace that owns its network
+/// namespace: `CAP_NET_ADMIN` for a buffer past the limits
+/// (`SO_SNDBUFFORCE`, `SO_RCVBUFFORCE`), and that or `CAP_NET_RAW` for a
+/// mark or a priority outside 0 to 6 (`EPERM`). `SO_DEBUG` is turned on
+/// with `CAP_NET_ADMIN` in the first user namespace alone (`EACCES`).
+/// `SO_BUSY_POLL` needs none, but a negative one is `EINVAL`.
+fn may_set(c: &Context<'_>, socket: &SocketPairEnd, name: u32, value: i32) -> Result<(), Errno> {
+    const CAP_NET_ADMIN: u64 = 1 << 12;
+    const CAP_NET_RAW: u64 = 1 << 13;
+    let unix = socket.unix();
+    let network = unix.as_ref().and_then(|unix| unix.network());
+    let owner = match network {
+        Some(network) => network.owner(),
+        None => crate::users::first(),
+    };
+    let credentials = &c.process.credentials;
+    let admin = || credentials.capable_in(CAP_NET_ADMIN, owner);
+    match name {
+        SO_SNDBUFFORCE | SO_RCVBUFFORCE if !admin() => Err(Errno::EPERM),
+        SO_MARK if !admin() && !credentials.capable_in(CAP_NET_RAW, owner) => Err(Errno::EPERM),
+        SO_PRIORITY
+            if !(0..=6).contains(&value)
+                && !admin()
+                && !credentials.capable_in(CAP_NET_RAW, owner) =>
+        {
+            Err(Errno::EPERM)
+        }
+        SO_DEBUG if value != 0 && !credentials.capable(CAP_NET_ADMIN) => Err(Errno(13)),
+        SO_BUSY_POLL if value < 0 => Err(Errno::EINVAL),
+        _ => Ok(()),
+    }
 }
 /// A socket whose filter `SO_ATTACH_FILTER` and its kin set: an end of a
 /// pair, or an INET socket.

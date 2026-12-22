@@ -60,8 +60,9 @@ export function imports(memory, { spawnTask, cost, net, stop, origin = performan
       net_resolve(id, pointer, length) { try { return request({ op: "resolve", id, name: text(pointer, length) }); } catch { return -1; } },
       net_kick(id) { request({ op: "kick", id }); },
       // A timer for a run of guest code, kept by the coordinator, whose event loop is free while the guest runs.
+      // setTimeout fires at once past 2^31 - 1 ms, so the delay stops there: a stop that comes early only ends a run sooner.
       stop_arm(id, ms) {
-        try { if (!stop || !Number.isInteger(id) || id <= 0 || !(ms >= 0)) return -1; stop({ op: "arm", id, ms }); return 0; }
+        try { if (!stop || !Number.isInteger(id) || id <= 0 || !(ms >= 0)) return -1; stop({ op: "arm", id, ms: Math.min(ms, 0x7fffffff) }); return 0; }
         catch { return -1; }
       },
       stop_cancel(id) { try { stop?.({ op: "cancel", id }); } catch { /* the timer then calls a stop no longer kept */ } },

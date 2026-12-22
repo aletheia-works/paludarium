@@ -3251,7 +3251,7 @@ fn keep_credentials(c: &Context<'_>, request: &mut Request, chain: &mut [Request
     let mut now: Option<Arc<dyn register::Personality>> = None;
     for r in std::iter::once(request).chain(chain.iter_mut()) {
         if r.credentials.is_none() {
-            let now = now.get_or_insert_with(|| Arc::new(c.process.credentials.clone()));
+            let now = now.get_or_insert_with(|| register::current(c));
             r.credentials = Some(Arc::clone(now));
         }
     }
@@ -3338,10 +3338,11 @@ fn issue_link(
         loop {
             // `io_issue_sqe` takes its personality for as long as it runs
             // (`override_creds`).
-            let own = request.credentials.as_ref().map(|credentials| {
-                std::mem::replace(
-                    &mut c.process.credentials,
-                    credentials.credentials().clone(),
+            let own = request.credentials.as_ref().map(|lent| {
+                let credentials = lent.credentials().clone();
+                (
+                    std::mem::replace(&mut c.process.credentials, credentials),
+                    c.files.opener.lent.replace(lent.keyrings().clone()),
                 )
             });
             let done = match &mut request.work {
@@ -3352,8 +3353,9 @@ fn issue_link(
                 }
                 work => run(c, ring, work),
             };
-            if let Some(own) = own {
-                c.process.credentials = own;
+            if let Some((credentials, lent)) = own {
+                c.process.credentials = credentials;
+                c.files.opener.lent = lent;
             }
             // A socket's `SOCKET_URING_OP_TX_TIMESTAMP` posts the stamps it
             // took, or ends with the one it cannot post.

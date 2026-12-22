@@ -2244,7 +2244,12 @@ kernel.
   `SCM_RIGHTS`) shares them, and what keeps the file once its descriptors
   are closed keeps them too: a mapping of it, an io_uring slot or request,
   an aio poll. So do the file of an aio context's ring and the program a
-  process runs, which the credentials from before its exec opened. A `LANDLOCK_RESTRICT_SELF_TSYNC` gives every thread new credentials before
+  process runs, which the credentials from before its exec opened.
+  Credentials are kept as well by a personality registered with io_uring
+  and a request handed to a worker, whose requests open files with them,
+  by an `AF_UNIX` socket (those `SO_PEERCRED` names, until both ends are
+  gone) and by a trace (its tracer's, or the thread's own after
+  `PTRACE_TRACEME`). A `LANDLOCK_RESTRICT_SELF_TSYNC` gives every thread new credentials before
   it returns, as Linux's task works do: the threads that shared the
   caller's share its new ones. Revoking a key ends its
   life then, as Linux, whose `revoked_at` shares the expiry's storage,

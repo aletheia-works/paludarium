@@ -54,11 +54,26 @@ struct Requests {
 /// that make a kernel.
 pub(super) trait Personality: Send + Sync {
     fn credentials(&self) -> &Credentials;
+    fn keyrings(&self) -> &crate::keys::Keyrings;
 }
-impl Personality for Credentials {
+
+/// Credentials that are kept, and the keyrings they hold.
+struct Held(Credentials, crate::keys::Keyrings);
+impl Personality for Held {
     fn credentials(&self) -> &Credentials {
-        self
+        &self.0
     }
+    fn keyrings(&self) -> &crate::keys::Keyrings {
+        &self.1
+    }
+}
+
+/// The credentials the call runs with, to keep (`get_current_cred`).
+pub(super) fn current(c: &Context<'_>) -> Arc<dyn Personality> {
+    Arc::new(Held(
+        c.process.credentials.clone(),
+        c.files.opener.keyrings(),
+    ))
 }
 
 /// `ctx->personalities`, an `xarray` that gives IDs from 1 in turn
@@ -132,9 +147,7 @@ pub(super) fn register_personality(c: &Context<'_>, ring: &Ring) -> Result<u64, 
         .or_else(|| free(1))
         .ok_or(EBUSY)?;
     personalities.next = id + 1;
-    personalities
-        .credentials
-        .insert(id, Arc::new(c.process.credentials.clone()));
+    personalities.credentials.insert(id, current(c));
     Ok(u64::from(id))
 }
 

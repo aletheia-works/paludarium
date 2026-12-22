@@ -931,3 +931,160 @@ fn an_aio_context_and_its_polls_keep_keyrings_until_it_is_destroyed() {
     assert_eq!(f.ret(207, &[ctx]), 0);
     assert_eq!(f.usage(session), 1);
 }
+
+/// A ring of `io_uring`, its two mappings and its parameters.
+struct TestRing {
+    fd: u64,
+    rings: u64,
+    sqes: u64,
+    params: [u8; 120],
+}
+impl Fixture {
+    fn ring(&mut self) -> TestRing {
+        self.mem.write(GuestAddr(BUF), &[0; 120]).unwrap();
+        let fd = self.ret(425, &[4, BUF]);
+        assert!(serial(fd + 1), "{fd:#x}");
+        let mut params = [0; 120];
+        self.mem.read(GuestAddr(BUF), &mut params).unwrap();
+        let rings = self.ret(9, &[0, 0x1000, 3, 1, fd, 0]);
+        let sqes = self.ret(9, &[0, 0x1000, 3, 1, fd, 0x1000_0000]);
+        assert_eq!((rings | sqes) & 0xfff, 0, "{rings:#x} {sqes:#x}");
+        TestRing {
+            fd,
+            rings,
+            sqes,
+            params,
+        }
+    }
+    /// Submits `sqe` as the ring's entry `nth` from its start.
+    fn submit(&mut self, ring: &TestRing, nth: u32, sqe: &[u8; 64]) {
+        let field = |at: usize| {
+            let offset = u32::from_le_bytes(ring.params[at..at + 4].try_into().unwrap());
+            GuestAddr(ring.rings + u64::from(offset))
+        };
+        let (tail, array) = (field(44), field(64));
+        let slot = nth % 4;
+        let at = GuestAddr(ring.sqes + 64 * u64::from(slot));
+        self.mem.write(at, sqe).unwrap();
+        let entry = GuestAddr(array.0 + 4 * u64::from(slot));
+        self.mem.write(entry, &slot.to_le_bytes()).unwrap();
+        self.mem.write(tail, &(nth + 1).to_le_bytes()).unwrap();
+        assert_eq!(self.ret(426, &[ring.fd, 1, 0, 0, 0, 0]), 1);
+    }
+    /// The result of the ring's completion `nth`.
+    fn completed(&mut self, ring: &TestRing, nth: u64) -> i32 {
+        let cqes = u32::from_le_bytes(ring.params[100..104].try_into().unwrap());
+        let mut res = [0; 4];
+        let at = ring.rings + u64::from(cqes) + 16 * nth + 8;
+        self.mem.read(GuestAddr(at), &mut res).unwrap();
+        i32::from_le_bytes(res)
+    }
+    fn close_ring(&mut self, ring: &TestRing) {
+        assert_eq!(self.ret(3, &[ring.fd]), 0);
+        assert_eq!(self.ret(11, &[ring.rings, 0x1000]), 0);
+        assert_eq!(self.ret(11, &[ring.sqes, 0x1000]), 0);
+    }
+}
+
+/// A personality keeps the credentials it was registered with, and so
+/// their keyrings, until it is unregistered or its ring goes, and a file
+/// that a request opens with it takes them.
+#[test]
+fn a_personality_keeps_and_lends_its_keyrings() {
+    let mut f = fixture();
+    let session = f.join(Some("s"));
+    let ring = f.ring();
+    f.kernel.group.own_keyrings(1);
+    assert_eq!(f.usage(session), 2);
+    // IORING_REGISTER_PERSONALITY.
+    let id = f.ret(427, &[ring.fd, 9, 0, 0]);
+    assert_eq!(id, 1);
+    f.kernel.group.own_keyrings(1);
+    assert_eq!(f.usage(session), 3);
+    // IORING_OP_SOCKET of an AF_UNIX stream socket.
+    let mut sqe = [0; 64];
+    (sqe[0], sqe[4], sqe[8], sqe[42]) = (45, 1, 1, id as u8);
+    f.submit(&ring, 0, &sqe);
+    let fd = f.completed(&ring, 0);
+    assert!(fd > 0, "{fd}");
+    // IORING_UNREGISTER_PERSONALITY: the socket keeps them still.
+    assert_eq!(f.ret(427, &[ring.fd, 10, 0, id]), 0);
+    assert_eq!(f.usage(session), 3);
+    assert_eq!(f.ret(3, &[fd as u64]), 0);
+    assert_eq!(f.usage(session), 2);
+    // A file opened after the request takes the thread's own again.
+    let own = f.ret(290, &[0, 0]);
+    assert_eq!(f.usage(session), 2);
+    assert_eq!(f.ret(3, &[own]), 0);
+    assert_eq!(f.ret(427, &[ring.fd, 9, 0, 0]), 2);
+    f.kernel.group.own_keyrings(1);
+    assert_eq!(f.usage(session), 3);
+    f.close_ring(&ring);
+    assert_eq!(f.usage(session), 1);
+}
+
+/// A request handed to an io-wq worker keeps the credentials it was
+/// submitted with while it waits.
+#[test]
+fn an_async_request_keeps_its_submitters_keyrings() {
+    let mut f = fixture();
+    let session = f.join(Some("s"));
+    let ring = f.ring();
+    let event = f.ret(290, &[0, 0]);
+    f.kernel.group.own_keyrings(1);
+    assert_eq!(f.usage(session), 2);
+    // IORING_OP_READ of the eventfd with IOSQE_ASYNC.
+    let mut sqe = [0; 64];
+    (sqe[0], sqe[1], sqe[4], sqe[24], sqe[32]) = (22, 1 << 4, event as u8, 8, 1);
+    sqe[16..24].copy_from_slice(&(BUF + 0x2000).to_le_bytes());
+    f.submit(&ring, 0, &sqe);
+    f.kernel.group.own_keyrings(1);
+    assert_eq!(f.usage(session), 3);
+    // IORING_OP_ASYNC_CANCEL of it.
+    let mut cancel = [0; 64];
+    (cancel[0], cancel[16]) = (14, 1);
+    f.submit(&ring, 1, &cancel);
+    assert_eq!(f.usage(session), 2);
+    f.close_ring(&ring);
+    assert_eq!(f.ret(3, &[event]), 0);
+    assert_eq!(f.usage(session), 1);
+}
+
+/// An `AF_UNIX` socket keeps the credentials it records of its peer, and
+/// so their keyrings: a listener those it last listened with, the socket
+/// connected to it the same, and the one it accepts, or has yet to,
+/// those that connected, until both ends are gone.
+#[test]
+fn a_unix_socket_keeps_its_peers_keyrings() {
+    let mut f = fixture();
+    let session = f.join(Some("s"));
+    let own = |f: &mut Fixture| f.kernel.group.own_keyrings(1);
+    let name = f.put(b"\x01\0\0peer");
+    let listener = f.ret(41, &[1, 1, 0]);
+    let client = f.ret(41, &[1, 1, 0]);
+    assert_eq!(f.ret(49, &[listener, name, 7]), 0);
+    own(&mut f);
+    assert_eq!(f.ret(50, &[listener, 1]), 0);
+    own(&mut f);
+    assert_eq!(f.usage(session), 3);
+    // Listening again records the credentials of now, and lets go of the
+    // ones it had.
+    assert_eq!(f.ret(50, &[listener, 1]), 0);
+    assert_eq!(f.usage(session), 2);
+    own(&mut f);
+    assert_eq!(f.usage(session), 3);
+    assert_eq!(f.ret(42, &[client, name, 7]), 0);
+    own(&mut f);
+    assert_eq!(f.usage(session), 4);
+    let accepted = f.ret(43, &[listener, 0, 0]);
+    assert!(serial(accepted + 1), "{accepted:#x}");
+    own(&mut f);
+    // The accepted socket's file is a fifth.
+    assert_eq!(f.usage(session), 5);
+    assert_eq!(f.ret(3, &[listener]), 0);
+    assert_eq!(f.usage(session), 5);
+    assert_eq!(f.ret(3, &[accepted]), 0);
+    assert_eq!(f.usage(session), 4);
+    assert_eq!(f.ret(3, &[client]), 0);
+    assert_eq!(f.usage(session), 1);
+}

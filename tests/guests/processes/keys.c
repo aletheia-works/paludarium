@@ -898,8 +898,9 @@ static int case_proc_files(void) {
    once its descriptor is closed: a mapping of it until its last page goes,
    in a forked child too, a mapping of an io_uring ring, of a BPF map and
    of a perf event's buffer, an io_uring request that waits, an aio context
-   and its polls, and a running program, which the credentials from before
-   its exec opened. Each row that ends one comes back to what the
+   and its polls, a registered personality and what it opens, an AF_UNIX
+   socket's record of its peer, a trace, and a running program, which the
+   credentials from before its exec opened. Each row that ends one comes back to what the
    credentials left hold. */
 static void ph_change(void) {
     /* setuid commits credentials even when the ID stays. */
@@ -1061,6 +1062,107 @@ static void ph_aio(void) {
     printf("io_destroy: %ld\n", e(syscall(SYS_io_destroy, context)));
     pt_settled("destroyed", 1);
 }
+/* A personality, and a socket that a request makes with it. */
+static void ph_personality(void) {
+    printf("a personality\n");
+    struct ph_ring r;
+    if (ph_ring_make(&r)) return;
+    ph_change();
+    /* IORING_REGISTER_PERSONALITY. */
+    long id = syscall(427, r.fd, 9, NULL, 0);
+    printf("register: %ld\n", e(id));
+    ph_change();
+    pt_settled("registered", 3);
+    /* IORING_OP_SOCKET, an AF_UNIX stream socket. */
+    uint64_t stream = 1;
+    uint16_t lent = (uint16_t)id;
+    memcpy(r.sqes + 8, &stream, 8);
+    memcpy(r.sqes + 42, &lent, 2);
+    r.sqes[0] = 45;
+    r.sqes[4] = 1;
+    *(unsigned *)(r.rings + r.params[16]) = 0;
+    __atomic_store_n((unsigned *)(r.rings + r.params[11]), 1, __ATOMIC_RELEASE);
+    long entered = syscall(426, r.fd, 1, 1, 1, NULL, 0);
+    int fd;
+    memcpy(&fd, r.rings + r.params[25] + 8, 4);
+    printf("enter: %ld, a socket: %d\n", e(entered), fd > 2);
+    /* IORING_UNREGISTER_PERSONALITY. */
+    printf("unregister: %ld\n", e(syscall(427, r.fd, 10, NULL, id)));
+    pt_settled("the socket has it", 3);
+    close(fd);
+    pt_settled("socket closed", 2);
+    munmap(r.rings, 4096);
+    munmap(r.sqes, 4096);
+    printf("register: %ld\n", e(syscall(427, r.fd, 9, NULL, 0)));
+    ph_change();
+    pt_settled("registered again", 3);
+    close(r.fd);
+    pt_settled("ring closed", 1);
+}
+static void ph_peer(void) {
+    printf("a socket's peer\n");
+    /* A name the kernel gives (autobind). */
+    unsigned char name[110] = {1};
+    unsigned len = sizeof name;
+    int listener = (int)syscall(SYS_socket, 1, 1, 0);
+    int client = (int)syscall(SYS_socket, 1, 1, 0);
+    long bound = e(syscall(SYS_bind, listener, name, 2));
+    printf("bind: %ld, name: %ld\n", bound, e(syscall(SYS_getsockname, listener, name, &len)));
+    ph_change();
+    printf("listen: %ld\n", e(syscall(SYS_listen, listener, 1)));
+    ph_change();
+    pt_settled("listens", 3);
+    printf("listen: %ld\n", e(syscall(SYS_listen, listener, 1)));
+    pt_settled("listens again", 2);
+    ph_change();
+    printf("connect: %ld\n", e(syscall(SYS_connect, client, name, len)));
+    ph_change();
+    pt_settled("connected", 4);
+    int accepted = (int)syscall(SYS_accept, listener, NULL, NULL);
+    printf("accept: %d\n", accepted > 2);
+    ph_change();
+    pt_settled("accepted", 5);
+    close(listener);
+    pt_settled("listener closed", 5);
+    close(accepted);
+    pt_settled("accepted closed", 4);
+    close(client);
+    pt_settled("client closed", 1);
+}
+/* A tracer's credentials, which a seize begins with, and a tracee's own,
+   which PTRACE_TRACEME does. The child then has a session of its own. */
+static void ph_trace(const char *label, int itself) {
+    printf("%s\n", label);
+    int told[2];
+    char c;
+    if (pipe2(told, O_CLOEXEC)) return;
+    pid_t child = fork();
+    if (!child) {
+        /* PTRACE_TRACEME is 0. */
+        long r = itself ? e(syscall(SYS_ptrace, 0, 0, 0, 0)) : 0;
+        start_session();
+        c = r ? 'e' : 'o';
+        if (write(told[1], &c, 1) != 1) _exit(1);
+        for (;;) pause();
+    }
+    c = 0;
+    if (read(told[0], &c, 1) != 1) printf("read failed\n");
+    close(told[0]);
+    close(told[1]);
+    printf("child: %c\n", c ? c : '-');
+    pt_settled("another session", itself ? 2 : 1);
+    if (!itself) {
+        /* PTRACE_SEIZE. */
+        printf("seize: %ld\n", e(syscall(SYS_ptrace, 0x4206, child, 0, 0)));
+        ph_change();
+        pt_settled("seized", 2);
+    }
+    int status = 0;
+    kill(child, SIGKILL);
+    while (waitpid(child, &status, 0) == child && WIFSTOPPED(status)) continue;
+    printf("killed: %d\n", WIFSIGNALED(status) ? WTERMSIG(status) : -1);
+    pt_settled("the child is gone", 1);
+}
 static int case_proc_holders(void) {
     start_session();
     pt_session = id_of(SESSION, 0);
@@ -1075,6 +1177,10 @@ static int case_proc_holders(void) {
     ph_request("an io_uring read", 22);
     ph_request("an io_uring recv", 27);
     ph_aio();
+    ph_personality();
+    ph_peer();
+    ph_trace("a tracer", 0);
+    ph_trace("a tracee", 1);
     printf("a program\n");
     fflush(stdout);
     pid_t child = fork();

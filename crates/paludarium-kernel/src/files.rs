@@ -239,16 +239,24 @@ pub struct Files {
 pub(crate) struct Opener {
     group: std::sync::Weak<crate::ThreadGroup>,
     pub(crate) tid: u32,
+    /// The keyrings of the credentials an io_uring request runs with in
+    /// place of the thread's (`override_creds`), for as long as it runs.
+    pub(crate) lent: Option<crate::keys::Keyrings>,
 }
 impl Opener {
     pub(crate) fn new(group: &Arc<crate::ThreadGroup>, tid: u32) -> Self {
         Self {
             group: Arc::downgrade(group),
             tid,
+            lent: None,
         }
     }
-    /// The thread's keyrings; none for a group that is gone.
-    fn keyrings(&self) -> crate::keys::Keyrings {
+    /// The keyrings of the credentials the call runs with: those lent to
+    /// it, or the thread's; none for a group that is gone.
+    pub(crate) fn keyrings(&self) -> crate::keys::Keyrings {
+        if let Some(lent) = &self.lent {
+            return lent.clone();
+        }
         self.group
             .upgrade()
             .map(|group| group.keyrings(self.tid))
@@ -4655,7 +4663,7 @@ fn link(c: &Context<'_>, n: u64, a: [u64; 6]) -> Result<u64, Errno> {
             const CAP_DAC_READ_SEARCH: u64 = 1 << 2;
             if d.opener
                 .as_ref()
-                .is_some_and(|opener| !opener.same(&c.group.keyrings(c.tid)))
+                .is_some_and(|opener| !opener.same(&c.files.opener.keyrings()))
                 && !c.process.credentials.capable(CAP_DAC_READ_SEARCH)
             {
                 return Err(Errno::ENOENT);

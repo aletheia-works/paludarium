@@ -431,6 +431,14 @@ struct Stop {
     debug: Debug,
 }
 
+/// The credentials a trace began with, and the keyrings they hold, which
+/// the trace keeps until it ends.
+#[derive(Clone)]
+pub(crate) struct TracerCredentials {
+    credentials: crate::credentials::Credentials,
+    _keyrings: crate::keys::Keyrings,
+}
+
 /// One traced task, which its process's thread group counts while it is
 /// traced ([`crate::ThreadGroup::traced`]).
 struct Tracee {
@@ -441,7 +449,7 @@ struct Tracee {
     /// The credentials the trace began with (Linux's `ptracer_cred`): the
     /// tracer's at an attach, the tracee's own at `PTRACE_TRACEME`, and
     /// those its maker's trace began with for a task traced from its start.
-    credentials: crate::credentials::Credentials,
+    credentials: TracerCredentials,
     /// The tracee's process.
     pid: u32,
     seized: bool,
@@ -560,6 +568,7 @@ impl Traces {
     pub(crate) fn unsafe_exec(&self, tid: u32, user: &crate::users::UserNs) -> bool {
         self.lock().get(&tid).is_some_and(|t| {
             !t.credentials
+                .credentials
                 .capable_in(crate::credentials::CAP_SYS_PTRACE, user)
         })
     }
@@ -644,7 +653,7 @@ impl crate::Processes {
         tid: u32,
         pid: u32,
         group: &Arc<crate::ThreadGroup>,
-        (tracer, tracer_pid, credentials): (u32, u32, crate::credentials::Credentials),
+        (tracer, tracer_pid, credentials): (u32, u32, TracerCredentials),
         seized: bool,
         options: u32,
     ) -> bool {
@@ -2398,11 +2407,19 @@ impl Kernel {
             thread.tid,
             self.process.pid,
             &self.group,
-            (tracer, parent, thread.state.credentials.clone()),
+            (tracer, parent, self.credentials_of(thread)),
             false,
             0,
         );
         Ok(0)
+    }
+
+    /// The credentials of `thread`, for a trace that begins to keep.
+    fn credentials_of(&self, thread: &Thread) -> TracerCredentials {
+        TracerCredentials {
+            credentials: thread.state.credentials.clone(),
+            _keyrings: self.group.keyrings(thread.tid),
+        }
     }
 
     /// `PTRACE_ATTACH` and `PTRACE_SEIZE` of task `tid`, as Linux's
@@ -2452,11 +2469,7 @@ impl Kernel {
             tid,
             pid,
             &view.group,
-            (
-                thread.tid,
-                self.process.pid,
-                thread.state.credentials.clone(),
-            ),
+            (thread.tid, self.process.pid, self.credentials_of(thread)),
             seize,
             options,
         ) {
@@ -2839,7 +2852,7 @@ mod tests {
             1,
             1,
             &group,
-            (9, 9, thread.state.credentials.clone()),
+            (9, 9, kernel.credentials_of(&thread)),
             false,
             suspend
         ));
@@ -2855,6 +2868,10 @@ mod tests {
         let kernel = Kernel::new(Arc::new(paludarium_host::testing::RecordingHost::new()));
         let group = kernel.group.clone();
         let root = crate::credentials::Credentials::default();
+        let held = |credentials| TracerCredentials {
+            credentials,
+            _keyrings: crate::keys::Keyrings::default(),
+        };
         let user = root.user.clone();
         // Not traced: nothing unsafe.
         assert!(!kernel.processes.traces.unsafe_exec(1, &user));
@@ -2864,13 +2881,36 @@ mod tests {
         assert!(
             kernel
                 .processes
-                .trace(1, 1, &group, (9, 9, plain), false, 0)
+                .trace(1, 1, &group, (9, 9, held(plain)), false, 0)
         );
         assert!(kernel.processes.traces.unsafe_exec(1, &user));
         kernel.processes.untrace(1, None);
         // Traced by credentials with it.
-        assert!(kernel.processes.trace(1, 1, &group, (9, 9, root), false, 0));
+        assert!(
+            kernel
+                .processes
+                .trace(1, 1, &group, (9, 9, held(root)), false, 0)
+        );
         assert!(!kernel.processes.traces.unsafe_exec(1, &user));
+    }
+
+    #[test]
+    fn a_trace_keeps_its_tracers_keyrings_until_it_ends() {
+        let kernel = Kernel::new(Arc::new(paludarium_host::testing::RecordingHost::new()));
+        let group = kernel.group.clone();
+        let thread = Thread::new(1, CpuState::default());
+        kernel
+            .group
+            .set_keyrings(1, crate::keys::Keyrings::default());
+        let keyrings = kernel.group.keyrings(1);
+        let before = keyrings.holders();
+        let held = kernel.credentials_of(&thread);
+        assert!(kernel.processes.trace(1, 1, &group, (9, 9, held), false, 0));
+        // Its thread's credentials change, and the trace keeps the old ones.
+        kernel.group.own_keyrings(1);
+        assert_eq!(keyrings.holders(), before);
+        kernel.processes.untrace(1, None);
+        assert_eq!(keyrings.holders(), before - 1);
     }
 
     #[test]

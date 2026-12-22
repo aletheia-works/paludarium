@@ -3801,7 +3801,7 @@ fn get_option_on(
             // A socket with no peer process: ENODATA.
             let pidfd = socket
                 .peer()
-                .and_then(|peer| peer.pidfd(c.processes, thread))
+                .and_then(|peer| peer.ids.pidfd(c.processes, thread))
                 .ok_or(ENODATA)?;
             let fd = c.files.reserve(c.group.nofile())?;
             pending = Some((fd, pidfd));
@@ -3824,7 +3824,7 @@ fn get_option_on(
         // none process 0, and -1 for the IDs, as Linux's `cred_to_ucred`
         // gives them.
         SO_PEERCRED => {
-            let peer = socket.peer().unwrap_or(Ucred {
+            let peer = socket.peer().map(|peer| peer.ids.clone()).unwrap_or(Ucred {
                 uid: u32::MAX,
                 gid: u32::MAX,
                 ..Ucred::default()
@@ -4068,7 +4068,7 @@ impl Ucred {
     /// What `SO_PEERCRED` records of the calling thread: its process and
     /// effective IDs, as Linux's `prepare_peercred` takes them and
     /// `cred_to_ucred` reads them.
-    pub(crate) fn of_peer(c: &Context<'_>) -> Self {
+    fn of_peer(c: &Context<'_>) -> Self {
         Self {
             uid: c.process.credentials.euid,
             gid: c.process.credentials.egid,
@@ -4103,6 +4103,22 @@ impl Ucred {
         self.numbers
             .as_ref()
             .map_or(0, |numbers| space.number_of(numbers))
+    }
+}
+/// What an AF_UNIX socket records of its peer, as Linux's `sk_peer_pid` and
+/// `sk_peer_cred`: the credentials whole, and so their keyrings, until the
+/// socket goes. The sockets that record the same share it.
+pub(crate) struct PeerRecord {
+    ids: Ucred,
+    _keyrings: crate::keys::Keyrings,
+}
+impl PeerRecord {
+    /// The calling thread's.
+    pub(crate) fn of(c: &Context<'_>) -> Arc<Self> {
+        Arc::new(Self {
+            ids: Ucred::of_peer(c),
+            _keyrings: c.files.opener.keyrings(),
+        })
     }
 }
 /// Who sends a write: the sending process and thread's real IDs, and the
@@ -4677,7 +4693,7 @@ struct Pair {
     /// What each end's `SO_PEERCRED` names, as Linux's `sk_peer_pid` and
     /// `sk_peer_cred`: for a pair, the thread that made it, as
     /// `unix_socketpair` records its credentials.
-    peers: Mutex<[Option<Ucred>; 2]>,
+    peers: Mutex<[Option<Arc<PeerRecord>>; 2]>,
     /// What each end has sent and that waits takes of its send buffer
     /// ([`Charge`]), and that buffer (`SO_SNDBUF`, doubled), which a read
     /// at the other end looks at to wake it, as Linux's `sock_wfree` calls
@@ -4880,7 +4896,7 @@ impl SocketPairEnd {
         let _ = self.pair.clock.set(Arc::clone(host));
     }
     /// What this end's `SO_PEERCRED` names, if anything.
-    pub(crate) fn peer(&self) -> Option<Ucred> {
+    pub(crate) fn peer(&self) -> Option<Arc<PeerRecord>> {
         self.pair
             .peers
             .lock()
@@ -4889,7 +4905,7 @@ impl SocketPairEnd {
     }
     /// This end's `SO_PEERCRED` names `peer`, as Linux's `init_peercred`
     /// and `copy_peercred` set it.
-    pub(crate) fn set_peer(&self, peer: Option<Ucred>) {
+    pub(crate) fn set_peer(&self, peer: Option<Arc<PeerRecord>>) {
         self.pair
             .peers
             .lock()

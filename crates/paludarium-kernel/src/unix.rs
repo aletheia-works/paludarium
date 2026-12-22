@@ -297,10 +297,11 @@ pub(crate) fn pair(c: &Context<'_>, kind: u32) -> Result<[Arc<UnixSocket>; 2], E
         end.set_owner(Some(creds.fsuid), Some(creds.fsgid))?;
     }
     let names = [Address::default(), Address::default()];
+    // SO_PEERCRED names the thread that made the pair, at both ends.
+    let maker = crate::sockets::PeerRecord::of(c);
     let sockets: [Arc<UnixSocket>; 2] = std::array::from_fn(|side| {
         let end = Arc::clone(&ends[side]);
-        // SO_PEERCRED names the thread that made the pair, at both ends.
-        end.set_peer(Some(crate::sockets::Ucred::of_peer(c)));
+        end.set_peer(Some(Arc::clone(&maker)));
         let name = Arc::clone(&names[side]);
         Arc::new_cyclic(|this: &Weak<UnixSocket>| {
             end.attach(Weak::clone(this));
@@ -692,7 +693,7 @@ impl UnixSocket {
                 });
             }
         }
-        self.end.set_peer(Some(crate::sockets::Ucred::of_peer(c)));
+        self.end.set_peer(Some(crate::sockets::PeerRecord::of(c)));
         drop(s);
         // A connect waiting for room may now find it.
         self.hub.changed();
@@ -786,7 +787,7 @@ impl UnixSocket {
         // As unix_stream_connect: the accepted socket names the connecting
         // process, the client the listener's (copy_peercred).
         client.end.set_peer(self.end.peer());
-        spare.set_peer(Some(crate::sockets::Ucred::of_peer(c)));
+        spare.set_peer(Some(crate::sockets::PeerRecord::of(c)));
         // It also takes the listener's SO_PASSCRED, SO_PASSPIDFD and
         // SO_PASSSEC as they are now (sk_scm_recv_flags).
         spare.take_passing(&self.end);

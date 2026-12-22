@@ -205,31 +205,36 @@ impl Ntp {
     /// the next second on, which also corrects the frequency by the time
     /// since the last one, as a PLL does and, after long enough, an FLL.
     /// Without `STA_PLL` it does nothing.
+    ///
+    /// Turning a clock off and on starts its seconds at 0 again but keeps
+    /// `STA_PLL` and the second of the last offset, as on Linux: the next
+    /// offset then counts a negative time, which moves the frequency the
+    /// other way, and a long one wraps in Linux's 64 bits as here.
     fn set_offset(&mut self, offset: i64, now: i64) {
         if self.status & STA_PLL == 0 {
             return;
         }
         let unit = if self.status & STA_NANO != 0 { 1 } else { 1000 };
-        let offset = i128::from(offset.saturating_mul(unit).clamp(-MAX_PHASE, MAX_PHASE));
+        let offset = offset.saturating_mul(unit).clamp(-MAX_PHASE, MAX_PHASE);
         let mut passed = now - self.reference;
         if self.status & STA_FREQHOLD != 0 {
             passed = 0;
         }
         self.reference = now;
-        let mut freq = i128::from(self.freq);
+        let mut change = 0;
         let fll = passed > MAX_PLL || (passed >= MIN_FLL && self.status & STA_FLL != 0);
         self.status &= !STA_MODE;
         if fll {
             self.status |= STA_MODE;
-            freq += (offset << (SCALE_SHIFT - SHIFT_FLL)) / i128::from(passed);
+            change = (offset << (SCALE_SHIFT - SHIFT_FLL)) / passed;
         }
         let constant = self.constant.clamp(0, MAX_CONSTANT) as u32;
         // Offsets far apart do not count for more than this.
         let counted = passed.min(1 << (SHIFT_PLL + 1 + constant));
-        freq += (offset * i128::from(counted)) << (SCALE_SHIFT - 2 * (SHIFT_PLL + 2 + constant));
-        let most = i128::from(MAX_FREQ);
-        self.freq = freq.clamp(-most, most) as i64;
-        self.offset = (offset << SCALE_SHIFT) / HZ * HZ;
+        let pll = offset.wrapping_mul(counted) << (SCALE_SHIFT - 2 * (SHIFT_PLL + 2 + constant));
+        change = pll.wrapping_add(change);
+        self.freq = self.freq.wrapping_add(change).clamp(-MAX_FREQ, MAX_FREQ);
+        self.offset = (i128::from(offset) << SCALE_SHIFT) / HZ * HZ;
     }
 }
 
@@ -767,6 +772,32 @@ mod tests {
             let mut t = timex(ADJ_OFFSET, &[(8, 1_000_000)]);
             clocks.adjust(0, passed * 1000 * MS, &mut t).unwrap();
             assert_eq!(status(&t) & STA_MODE != 0, fll, "{more:#x} {passed}");
+            near(word(&t, 16), freq);
+        }
+    }
+
+    /// Turned off and on, a clock keeps `STA_PLL` and the second of its last
+    /// offset while its seconds start over, so the next offset counts a
+    /// negative time, as on Linux; a long one wraps in 64 bits.
+    #[test]
+    fn an_offset_after_off_and_on_counts_a_negative_time() {
+        for (last, constant, offset, freq) in [
+            // 1 ms * -6 s / 2^8 is -23,437.5 ns a second.
+            (6, 0, 1_000_000, -1_536_000),
+            // Half a second * -2000 s * 2^24 is past 64 bits, and wraps to
+            // the limit on the other side.
+            (2000, 0, 500_000_000, 500 << 16),
+            // A larger constant keeps it within them: -59,604.6 ns a second.
+            (2000, 8, 500_000_000, -3_906_250),
+        ] {
+            let clocks = AuxClocks::default();
+            clocks.turn(0, true, 0);
+            pll(&clocks, last * 1000 * MS, 0, constant);
+            clocks.turn(0, false, 5000 * 1000 * MS);
+            clocks.turn(0, true, 6000 * 1000 * MS);
+            let mut t = timex(ADJ_OFFSET, &[(8, offset)]);
+            clocks.adjust(0, 6000 * 1000 * MS, &mut t).unwrap();
+            assert_eq!(status(&t), STA_PLL | STA_NANO | STA_UNSYNC);
             near(word(&t, 16), freq);
         }
     }

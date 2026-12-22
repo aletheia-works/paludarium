@@ -19715,6 +19715,15 @@ static void aux_slew_rows(const char *path) {
         printf("aux slew opposed offset: %ld, not 600000\n", t.offset);
     aux_change("opposed adjtime", id, (struct timex){.modes = ADJ_OFFSET_SS_READ}, 1);
     aux_by(start + second * 7 + late);
+    /* Off and on, it keeps STA_PLL and the second of its last offset, 6,
+     * while its seconds start at 0: an offset now counts -6 seconds, and
+     * takes the frequency back. */
+    printf("aux slew off=%ld\n", aux_switch_write(path, "0"));
+    clock_gettime(CLOCK_MONOTONIC_RAW, &now);
+    printf("aux slew on again=%ld\n", aux_switch_write(path, "1"));
+    aux_change("on again", id, (struct timex){0}, 1);
+    aux_change("offset again", id, (struct timex){.modes = ADJ_OFFSET, .offset = 1000000}, 1);
+    aux_by(now.tv_sec * second + now.tv_nsec + late);
 }
 /* The rows above, in a child as aux_enable_rows' are, which prints them only
  * once they are done in time: three tries at most. */

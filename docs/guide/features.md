@@ -7950,6 +7950,17 @@ kernel.
     plus the frequency correction, from then on. Turning a clock on or
     off, setting it and stepping it clear its NTP state but the
     frequency, tick and time constant.
+  - **Slewing:** the clock's own seconds count from when it was turned on,
+    whatever time it is set to. As each begins, `maxerror` grows by 500
+    microseconds (past 16 seconds the clock is `STA_UNSYNC`), and the
+    clock takes what the coming second slews: up to 500 microseconds of
+    `adjtime`'s offset, and of an `ADJ_OFFSET` the part the time constant
+    sets, a quarter at 0 and half as much for each step up. Opposed, the
+    two settle what they share without moving the clock. An `ADJ_OFFSET`
+    counts only under `STA_PLL`, up to half a second, and corrects the
+    frequency at once by the time since the last one: as a PLL, and as an
+    FLL (`STA_MODE`) past 2048 seconds, or from 256 under `STA_FLL`; not
+    at all under `STA_FREQHOLD`.
   - `clock_nanosleep` and `timer_create` give `EOPNOTSUPP`, as Linux has
     neither on them.
 

@@ -1847,10 +1847,6 @@ still follow 7.0 and are moving to master
     the state Linux starts with.
   - The auxiliary clocks (`CLOCK_AUX`, see [Features](./features.md)) take
     a new rate at once, where Linux steers its clock to it tick by tick.
-    Being implemented: the slewing of an `ADJ_OFFSET` under `STA_PLL` (the
-    NTP PLL and FLL) and of `adjtime`'s offset, which are kept and given
-    back but do not move the clock, and the growth of `maxerror` each
-    second.
   - A set of the host's realtime clock is seen as the host tells of it
     on Linux, macOS and Windows. In WebAssembly, as a browser tells a page
     of no set of its clock, it is seen by comparing the realtime clock with

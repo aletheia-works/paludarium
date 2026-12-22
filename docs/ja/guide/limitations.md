@@ -1453,9 +1453,7 @@ paludarium は、まだ若いプロジェクトです。次のことは、今は
     拒む場合（`CAP_SYS_TIME` のない Docker の既定の seccomp プロファイル）、ネイティブの
     `adjtimex` は `EPERM` を返しますが、ここでは Linux が起動したときの状態を読みます。
   - 補助の時計（`CLOCK_AUX`、[機能](./features.md)を参照）は、新しい速さをすぐに使います。
-    Linux はティックごとにその速さへ近づけます。実装中のこと：`STA_PLL` のもとでの
-    `ADJ_OFFSET`（NTP の PLL と FLL）と `adjtime` のオフセットによる少しずつの調整（保たれて
-    返りますが、時計は動かしません）と、`maxerror` の毎秒の増加。
+    Linux はティックごとにその速さへ近づけます。
   - ホストの realtime の時計の設定には、Linux、macOS、Windows ではホストが知らせたときに
     気づきます。ブラウザーはページに時計の設定を知らせないので、WebAssembly では、タイマーを
     見るときに realtime の時計と単調時計を比べて気づきます。そのため、2 ms（`Date.now()` と

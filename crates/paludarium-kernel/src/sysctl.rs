@@ -2243,7 +2243,10 @@ fn fanotify_line(limits: &crate::fanotify::Limits, file: Fanotify) -> Vec<u8> {
 
 /// The status of `entry`, as Linux's `proc_sys_make_inode` gives it: an
 /// inode of its own ([`inode`]), and for a file a size of 0, whatever its
-/// value's length, so that `copy_file_range` from it copies nothing.
+/// value's length, so that `copy_file_range` from it copies nothing. A
+/// file of a namespace is the calling thread's namespace's, as Linux looks
+/// the name up in the tables of who walks (`current`),
+/// not of who mounted `/proc`.
 pub(crate) fn stat(c: &Context<'_>, entry: Entry) -> FileStat {
     let mut stat = shown(c, entry);
     stat.inode = inode(entry);
@@ -2582,20 +2585,13 @@ pub(crate) fn open(
         return Err(Errno::EACCES);
     }
     let credentials = &c.process.credentials;
-    let may_write = writers.allow(credentials);
     if flags & 3 != 0 && !writers.may_open(credentials) {
         return Err(Errno::EACCES);
     }
-    let net_admin = writers.net_admin(credentials);
     Ok(Arc::new(SettingFile {
         position_lock: Mutex::default(),
         status: crate::files::StatusFlags::opened(flags),
         value,
-        admin: credentials.capable(crate::credentials::CAP_SYS_ADMIN),
-        ptrace: credentials.capable(crate::credentials::CAP_SYS_PTRACE),
-        rawio: credentials.may_map_low(),
-        net_admin,
-        may_write,
         writers,
         stat: stat(c, entry),
         position: Mutex::new(0),
@@ -2803,7 +2799,7 @@ pub(crate) fn write_as(
     writer: &crate::credentials::Credentials,
 ) -> Option<Result<usize, Errno>> {
     let setting = file.as_any()?.downcast_ref::<SettingFile>()?;
-    Some(setting.write_by(buf, Some(writer)))
+    Some(setting.write_by(buf, writer))
 }
 
 /// What an open sysctl file shows.
@@ -3412,22 +3408,10 @@ struct SettingFile {
     /// Its `f_pos_lock` ([`FileHandle::position_lock`]).
     position_lock: Mutex<()>,
     value: Value,
-    /// Who may write it, and whether the opener had `CAP_SYS_ADMIN`, for a
-    /// write that does not say who makes it.
+    /// Who may write it, asked again of each writer.
     writers: Writers,
-    admin: bool,
-    /// Whether the opener had `CAP_SYS_PTRACE`, which `ptrace_scope` asks
-    /// of a write that does not say who makes it.
-    ptrace: bool,
-    /// Whether the opener had `CAP_SYS_RAWIO`, which `mmap_min_addr` asks
-    /// of a write that does not say who makes it.
-    rawio: bool,
-    /// Whether the opener had `CAP_NET_ADMIN` over the network namespace,
-    /// for a write of `/proc/sys/net` that does not say who makes it.
-    net_admin: bool,
-    /// Whether the opener may write it, which `kernel.ns_last_pid` asks
-    /// of a write that does not say who makes it.
-    may_write: bool,
+    /// Its status at the open, of the opener's namespaces ([`stat`]), as the
+    /// inode Linux found then is.
     stat: FileStat,
     position: Mutex<u64>,
     flags: u32,
@@ -3440,44 +3424,35 @@ impl SettingFile {
         self.position.lock().unwrap_or_else(PoisonError::into_inner)
     }
     /// A write by `writer`, checked again as Linux's `proc_sys_call_handler`
-    /// does (`EPERM`), or, for none, by the opener.
+    /// does (`EPERM`).
     fn write_by(
         &self,
         buf: &[u8],
-        writer: Option<&crate::credentials::Credentials>,
+        writer: &crate::credentials::Credentials,
     ) -> Result<usize, Errno> {
         if self.flags & 3 == 0 {
             return Err(Errno::EBADF);
         }
-        let (admin, ptrace, rawio, net_admin) = match writer {
-            Some(credentials) => {
-                if !self.writers.allow(credentials) {
-                    return Err(Errno::EPERM);
-                }
-                (
-                    credentials.capable(crate::credentials::CAP_SYS_ADMIN),
-                    credentials.capable(crate::credentials::CAP_SYS_PTRACE),
-                    credentials.may_map_low(),
-                    self.writers.net_admin(credentials),
-                )
-            }
-            None if matches!(self.writers, Writers::PidRestorer(_)) && !self.may_write => {
-                return Err(Errno::EPERM);
-            }
-            None => (self.admin, self.ptrace, self.rawio, self.net_admin),
-        };
+        if !self.writers.allow(writer) {
+            return Err(Errno::EPERM);
+        }
         // `yama_dointvec_minmax`, `bpf_unpriv_handler` and
         // `mmap_min_addr_handler` ask before the value's handler looks at
         // what is written or where.
-        match self.value {
-            Value::Machine(_, Kernel::PtraceScope) if !ptrace => return Err(Errno::EPERM),
-            Value::Machine(_, Kernel::MmapMinAddr) if !rawio => return Err(Errno::EPERM),
-            Value::Machine(_, Kernel::UnprivilegedBpfDisabled) if !admin => {
-                return Err(Errno::EPERM);
+        let may = match self.value {
+            Value::Machine(_, Kernel::PtraceScope) => {
+                writer.capable(crate::credentials::CAP_SYS_PTRACE)
             }
-            _ => {}
+            Value::Machine(_, Kernel::MmapMinAddr) => writer.may_map_low(),
+            Value::Machine(_, Kernel::UnprivilegedBpfDisabled) => {
+                writer.capable(crate::credentials::CAP_SYS_ADMIN)
+            }
+            _ => true,
+        };
+        if !may {
+            return Err(Errno::EPERM);
         }
-        let written = self.take(buf, net_admin);
+        let written = self.take(buf, self.writers.net_admin(writer));
         if written.is_ok() {
             self.value.touched();
         }
@@ -3574,9 +3549,10 @@ impl FileHandle for SettingFile {
         *position += count as u64;
         Ok(count)
     }
-    /// A write that does not say who makes it, checked at the open only.
-    fn write(&self, buf: &[u8]) -> Result<usize, Errno> {
-        self.write_by(buf, None)
+    /// Refused: a write is checked against its writer, whom [`write`] and
+    /// [`write_as`] name. No system call comes this way.
+    fn write(&self, _: &[u8]) -> Result<usize, Errno> {
+        Err(Errno::EPERM)
     }
     fn as_any(&self) -> Option<&dyn std::any::Any> {
         Some(self)

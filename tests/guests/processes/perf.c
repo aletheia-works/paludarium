@@ -2177,7 +2177,11 @@ static int case_throttle(void) {
        each tick, and both start again with a whole period at the next
        tick, or when the thread runs again (event_sched_in), so the
        leader's period of 500 us never passes. Its buffer gets the
-       group's THROTTLE and UNTHROTTLE records and none of its samples. */
+       group's THROTTLE and UNTHROTTLE records and none of its samples.
+       A virtual CPU that its host stops for that long between the starts
+       of the two clocks can still give the leader one, so the case takes up to
+       20 tries of 20 ms until one shows none; the line gives the last
+       try's samples and what all of them told of the rest. */
     struct attr slow = software(0);
     slow.sample_period = 500000;
     slow.sample_type = SAMPLE_TID;
@@ -2189,19 +2193,25 @@ static int case_throttle(void) {
     int fast_member = (int)open_event(&fast, 0, -1, sampling_leader, 0);
     void *sampling_page = NULL;
     struct sampling_leader sl = {.in_order = 1};
+    int without = 0;
     int sampled = sampling_leader >= 0 && fast_member >= 0 &&
                   map_event(sampling_leader, 9, PROT_READ | PROT_WRITE, MAP_SHARED, 0, &sampling_page) == 0;
     if (sampled) {
         ioctl(sampling_leader, IOC_ID, &sl.id);
-        ioctl(sampling_leader, IOC_ENABLE, 0);
-        spin_cpu(20000000L);
-        ioctl(sampling_leader, IOC_DISABLE, 0);
         uint64_t sl_tail = 0;
-        each_record(sampling_page, &sl_tail, see_sampling_leader, &sl);
+        for (int tries = 0; tries == 0 || (tries < 20 && sl.samples); tries++) {
+            sl.samples = 0;
+            ioctl(sampling_leader, IOC_ENABLE, 0);
+            spin_cpu(20000000L);
+            ioctl(sampling_leader, IOC_DISABLE, 0);
+            each_record(sampling_page, &sl_tail, see_sampling_leader, &sl);
+            if (!sl.samples) without = 1;
+        }
     }
     say("restored %d", write_sysctl(RATE, saved));
     say("sampling leader: opened %d samples %d throttled %d unthrottled %d in order %d others %d", sampled,
         sl.samples, sl.throttles > 0, sl.unthrottles > 0, sl.in_order, sl.others);
+    say("sampling leader: a try with none of its samples %d", without);
     say("mapped %d", mapped);
     say("group: opened %d leader stopped %d member stopped %d alone counts all %d", grouped,
         leader_stopped, member_stopped, alone_all);

@@ -612,6 +612,65 @@ fn perf_sample_records_faults_loses_pauses_and_writes_backward() {
     );
 }
 
+/// A group's leader that samples slower than a member that throttles the
+/// group each tick takes no sample, however much of the thread's time one
+/// look at the clocks goes through and wherever in a tick it starts: its
+/// buffer has the group's THROTTLE and UNTHROTTLE records in turn alone.
+#[test]
+fn a_leader_its_group_stops_each_tick_takes_no_sample_of_a_long_stretch() {
+    const RECORD_THROTTLE: u32 = 5;
+    const RECORD_UNTHROTTLE: u32 = 6;
+    const RAN: u64 = 20_000_000;
+    let start = 1_000_000_000;
+    for from in [0, 1, 300_000, 995_000, 3_700_000] {
+        for step in [RAN, 7_000_000, 1_000_000, 600_000, 30_000] {
+            let host = Arc::new(paludarium_host::testing::RecordingHost::new());
+            let mut now = start + from;
+            host.set_clock(paludarium_host::ClockId::Monotonic, now);
+            let mut e = Env::new();
+            e.k = Kernel::new(Arc::clone(&host) as Arc<dyn paludarium_host::Host>);
+            e.k.enter_thread(1);
+            // One interrupt a tick throttles.
+            let name = b"/proc/sys/kernel/perf_event_max_sample_rate\0";
+            e.m.write(GuestAddr(ARG), name).unwrap();
+            let rate = e.call(2, [ARG, 1, 0, 0, 0, 0]);
+            e.m.write(GuestAddr(ARG), b"1").unwrap();
+            assert_eq!(e.call(1, [rate as u64, ARG, 1, 0, 0, 0]), 1);
+            let mut attr = Attr::software(0);
+            attr.sample_type = SAMPLE_TID;
+            attr.sample_period = 500_000;
+            attr.flags |= DISABLED;
+            let leader = e.open(&attr);
+            attr.sample_period = 10_000;
+            attr.flags &= !DISABLED;
+            e.m.write(GuestAddr(ATTR), &attr.bytes()).unwrap();
+            let member = e.call(PERF_EVENT_OPEN, [ATTR, 0, u64::MAX, leader as u64, 0, 0]);
+            assert!(leader >= 0 && member >= 0, "{leader} {member}");
+            let page = e.map(leader, 9, PROT_READ | PROT_WRITE);
+            assert_eq!(e.ioctl(leader, IOC_ENABLE, 0), 0);
+            let mut ran = 0;
+            while ran < RAN {
+                let more = step.min(RAN - ran);
+                ran += more;
+                now += more;
+                host.set_clock(paludarium_host::ClockId::Monotonic, now);
+                e.call(GETPID, [0; 6]);
+            }
+            assert_eq!(e.ioctl(leader, IOC_DISABLE, 0), 0);
+            let (mut at, mut kinds) = (0, Vec::new());
+            while at < e.head(page) {
+                let header = e.record(page, 8 * 4096, at, 1)[0];
+                kinds.push(header as u32);
+                at += header >> 48;
+            }
+            let turns = [RECORD_THROTTLE, RECORD_UNTHROTTLE];
+            let expected: Vec<u32> = (0..kinds.len()).map(|i| turns[i % 2]).collect();
+            assert!(kinds.len() > 4, "from {from} step {step}: {kinds:?}");
+            assert_eq!(kinds, expected, "from {from} step {step}");
+        }
+    }
+}
+
 /// An event of a CPU counts and samples what any thread does there while it
 /// is enabled, and nothing of another CPU.
 #[test]

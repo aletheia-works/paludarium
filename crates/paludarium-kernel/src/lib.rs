@@ -1324,30 +1324,6 @@ pub struct Process {
     pub pid: u32,
 }
 
-/// What finds the first program's interpreters, by their paths alone. No
-/// process holds a lease yet.
-struct FirstExec<'a> {
-    files: &'a files::Files,
-    credentials: credentials::Credentials,
-}
-
-impl processes::ExecFiles for FirstExec<'_> {
-    fn files(&self) -> &files::Files {
-        self.files
-    }
-    fn credentials(&self) -> &credentials::Credentials {
-        &self.credentials
-    }
-    fn find(&self, name: &[u8]) -> Result<files::Program, paludarium_types::Errno> {
-        self.files
-            .exec_path(name.to_vec())
-            .map(files::Program::Path)
-    }
-    fn break_leases(&mut self, _: page_cache::Key) -> Result<(), paludarium_types::Errno> {
-        Ok(())
-    }
-}
-
 /// The emulated Linux kernel for one process.
 pub struct Kernel {
     host: Arc<dyn Host>,
@@ -1539,7 +1515,7 @@ impl Kernel {
     /// runs as root, so an interpreter needs one execute bit; `path` itself
     /// is loaded as it is, without that check.
     pub fn first_program(
-        &self,
+        &mut self,
         path: &[u8],
         argv: &mut Vec<Vec<u8>>,
         envp: &[Vec<u8>],
@@ -1565,25 +1541,63 @@ impl Kernel {
                 .sum::<usize>(),
         );
         let mut opens = processes::ExecOpens::default();
-        let followed = processes::follow_scripts(
-            &mut FirstExec {
-                files: &self.files,
-                credentials: credentials::Credentials::default(),
-            },
-            (path.to_vec(), processes::Running::Path(loaded)),
-            program,
-            &mut Vec::new(),
-            (argv, &mut budget),
-            &mut opens,
-        );
+        let followed = self.as_first(|c| {
+            processes::follow_scripts(
+                c,
+                (path.to_vec(), processes::Running::Path(loaded)),
+                program,
+                &mut Vec::new(),
+                (argv, &mut budget),
+                &mut opens,
+            )
+        });
         // Its reads of the files count for the first thread, as an exec's.
         self.group.account_io(self.process.pid, opens.reads());
-        // Its interpreters are found by their paths alone.
+        // One only a descriptor holds would be the host's standard streams'.
         let processes::Running::Path(loaded) = followed?.0 else {
             return Err(paludarium_types::Errno::ENOENT);
         };
         let script = loaded != resolved;
         Ok((loaded, script))
+    }
+
+    /// The path of the interpreter `name` that the first program asks for,
+    /// found as exec finds one, through the links of `/proc` too.
+    pub fn first_interpreter(&mut self, name: &[u8]) -> Result<Vec<u8>, paludarium_types::Errno> {
+        match self.as_first(|c| files::exec_interpreter(c, name))? {
+            files::Program::Path(path) => Ok(path),
+            files::Program::File { .. } => Err(paludarium_types::Errno::ENOENT),
+        }
+    }
+    /// What `run` gives as a call of the first process, before its program is
+    /// loaded: it has no memory or registers yet, but is there in `/proc`.
+    fn as_first<T>(&mut self, run: impl FnOnce(&mut syscalls::Context<'_>) -> T) -> T {
+        let pid = self.process.pid;
+        self.group.register(pid, Arc::clone(&self.inbox));
+        proc::enter(pid, pid, 0);
+        let mut process = ThreadState {
+            pid,
+            ..ThreadState::default()
+        };
+        let mem = AddressSpace::new();
+        // `/proc/thread-self` shows what the thread published. It does so
+        // again once it runs, with its own memory.
+        self.publish(pid, &process, &mem);
+        self.published = None;
+        run(&mut syscalls::Context {
+            number: 59,
+            tid: pid,
+            host: &*self.host,
+            shared_host: &self.host,
+            files: &mut self.files,
+            process: &mut process,
+            cpu: &mut CpuState::default(),
+            mem: &mem,
+            cancellation: &self.cancellation,
+            inbox: &self.inbox,
+            group: &self.group,
+            processes: &self.processes,
+        })
     }
 
     /// The machine's `vm.mmap_min_addr`, which the first program's address

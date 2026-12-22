@@ -463,7 +463,7 @@ impl Session {
         .with_max_map_count(kernel.max_map_count());
         // As `load` finds an interpreter, whose mappings hold its file.
         let image = load_with(&*fs, &loaded, &start, &mut mem, &mut |name| {
-            let path = paludarium_vfs::normalize_path(name)?;
+            let path = kernel.first_interpreter(name)?;
             kernel.first_interpreter_read(&path);
             let keep = kernel.interpreter_keep(&path);
             Ok((path.into(), keep))

@@ -171,6 +171,76 @@ fn first_program_script_of_a_script() {
     );
 }
 
+/// The links of `/proc` in an interpreter's name lead where they do for any
+/// exec, for a script's script too.
+#[test]
+fn first_program_script_finds_its_interpreter_through_proc() {
+    let mut wrong = Vec::new();
+    for name in [
+        "/proc/self/root/bin/interp",
+        "/proc/thread-self/root/bin/interp",
+        "/proc/self/cwd/interp",
+        "/proc/self/cwd/../proc/self/root/bin/interp",
+        "/linked/bin/interp",
+    ] {
+        let mut config = Config::new("/outer", vec![b"outer".to_vec()])
+            .with_file("/bin/interp", interpreter(32))
+            .with_file("/bin/inner", format!("#!{name}\n").into_bytes())
+            .with_file("/outer", b"#!/proc/self/root/bin/inner\n".to_vec())
+            .with_entry(paludarium_vfs::GuestEntry {
+                path: b"/linked".to_vec(),
+                kind: paludarium_vfs::EntryKind::Symlink(b"/proc/self/root".to_vec()),
+                mode: 0o777,
+                mtime_ns: 0,
+            });
+        config.cwd = Some(b"/bin".to_vec());
+        let wanted = b"/proc/self/root/bin/inner\0/outer/bin/interp";
+        match run_script(config) {
+            Ok(output) if output == wanted => {}
+            other => wrong.push((name, other.map_err(|e| e.message))),
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:?}");
+}
+
+/// So do they in the name of the interpreter an ELF program asks for.
+#[test]
+fn first_programs_elf_interpreter_is_found_through_proc() {
+    let exits = |status: u8| {
+        #[rustfmt::skip]
+        let code = [0xb8, 231, 0, 0, 0, 0xbf, status, 0, 0, 0, 0x0f, 0x05];
+        paludarium_loader::testing::tiny_exec(&code, b"")
+    };
+    let mut loader = exits(7);
+    loader[16] = 3; // ET_DYN
+    for (name, runs) in [
+        ("/bin/ld", true),
+        ("/proc/self/root/bin/ld", true),
+        ("/proc/self/root/bin/missing", false),
+    ] {
+        // A third program header, PT_INTERP, and its name in the first page.
+        let mut program = exits(0);
+        let size = name.len() as u64 + 1;
+        program[56] = 3;
+        for (at, value) in [(0, 3), (8, 0x400), (32, size), (40, size), (48, 1)] {
+            program[176 + at..184 + at].copy_from_slice(&u64::to_le_bytes(value));
+        }
+        program[0x400..0x400 + name.len()].copy_from_slice(name.as_bytes());
+        let config = Config::new("/program", vec![b"program".to_vec()])
+            .with_file("/bin/ld", loader.clone())
+            .with_file("/program", program);
+        let session = Session::new(config, Arc::new(RecordingHost::new())).unwrap();
+        match session.run() {
+            Ok(status) => assert_eq!((status, runs), (ExitStatus::Exited(7), true), "{name}"),
+            Err(error) => assert_eq!(
+                (&*error.message, runs),
+                ("the program's interpreter cannot be run", false),
+                "{name}"
+            ),
+        }
+    }
+}
+
 #[test]
 fn first_program_script_errors() {
     let error = |script: &[u8]| {
@@ -191,6 +261,14 @@ fn first_program_script_errors() {
     assert_eq!(
         error(b"#!/script\n"),
         "too many levels of script interpreters"
+    );
+    assert_eq!(
+        error(b"#!/proc/self/root/missing\n"),
+        "the script's interpreter was not found"
+    );
+    assert_eq!(
+        error(b"#!/proc/version\n"),
+        "the script's interpreter may not be run"
     );
     assert_eq!(error(b"not a script\n"), "not an ELF file");
 }

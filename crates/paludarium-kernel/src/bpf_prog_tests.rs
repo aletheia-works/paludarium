@@ -3972,8 +3972,9 @@ fn a_path_past_the_kept_events_says_how_many_it_left_out() {
 
 "
     );
-    // A function's call and return are no events: its R0 = 0, R1 = 0 and
-    // 441503 adds fill the storage, and one add more leaves out the oldest.
+    // A function's call is no event, and its return, which sets R0, is
+    // one: with its R0 = 0, R1 = 0 and 441502 adds they fill the storage,
+    // and one add more leaves out the oldest.
     let left_out = |text: &str| -> Option<String> {
         text.lines()
             .find(|l| l.contains("not retained"))
@@ -3985,9 +3986,9 @@ fn a_path_past_the_kept_events_says_how_many_it_left_out() {
         p.extend([ldx_w(0, 1, 0), exit(), mov(0, 0), exit()]);
         left_out(&causal(&p))
     };
-    assert_eq!(called(441_503), None);
+    assert_eq!(called(441_502), None);
     assert_eq!(
-        called(441_504).as_deref(),
+        called(441_503).as_deref(),
         Some(
             "1 older causal-history event not retained because diagnostic event storage reached \
              capacity"
@@ -4000,7 +4001,8 @@ fn a_path_past_the_kept_events_says_how_many_it_left_out() {
 /// of 0 whose two ways meet. One it decided before the walk from the
 /// numbers in registers is a plain jump by then, and no event.
 /// An atomic operation's fetch, a value read from memory, ends the walk
-/// back as a load does (master's output was not sampled for this one).
+/// back of the register as a load does, and names any value as the one
+/// before (master lists what the slot was given too, not done here yet).
 #[test]
 fn a_known_jump_and_a_fetch_are_named_as_they_went() {
     let mut e = Env::new();
@@ -4068,7 +4070,7 @@ fn a_known_jump_and_a_fetch_are_named_as_they_went() {
             ldx_w(0, 1, 0),
             exit(),
         ]),
-        ["update: R1 changed from integer scalar value 2 to integer scalar value 0"]
+        ["update: R1 changed from integer scalar with unknown value to integer scalar value 0"]
     );
 }
 
@@ -4890,13 +4892,12 @@ fn a_pinned_program_stays_with_its_maps_until_its_last_name_goes() {
     assert_eq!(by_id(&mut e, MAP_GET_FD_BY_ID, map_id), -2);
 }
 
-/// Master names as the value before a write that does not read the
-/// register what the function last gave it since it began or since its
-/// last call, or an uninitialized value, and before one that reads it the
-/// value it had. A function's walk back ends where it began, and a
-/// caller's goes on over the call. Texts from master's output.
+/// Master names as the value before a write the one the register held, or
+/// an uninitialized value where it had forgotten it. A function's walk back
+/// ends where it began, and a caller's goes on over the call. Texts from
+/// master's output.
 #[test]
-fn a_value_before_a_write_is_what_the_function_gave() {
+fn a_value_before_a_write_is_the_one_master_has_not_forgotten() {
     let mut e = Env::new();
     let mut marks = |insns: &[Insn]| -> Vec<String> {
         e.put(LOG, &[0; LOG_SIZE as usize]);
@@ -4908,11 +4909,22 @@ fn a_value_before_a_write_is_what_the_function_gave() {
         let end = text.iter().position(|&b| b == 0).unwrap();
         let text = String::from_utf8(text[..end].to_vec()).unwrap();
         let causes = &text[text.find("Causal path:").unwrap()..text.find("Suggestion:").unwrap()];
-        causes
-            .lines()
-            .filter_map(|l| l.trim_start().strip_prefix("| ^-- "))
-            .map(str::to_owned)
-            .collect()
+        // A mark and the lines it goes on in, which are indented more.
+        let mut marks: Vec<String> = Vec::new();
+        let mut on = false;
+        for line in causes.lines().map(str::trim_start) {
+            if let Some(mark) = line.strip_prefix("| ^-- ") {
+                marks.push(mark.to_owned());
+                on = true;
+            } else if let Some(more) = line.strip_prefix("|     ").filter(|_| on) {
+                let mark = marks.last_mut().unwrap();
+                mark.push(' ');
+                mark.push_str(more.trim_start());
+            } else {
+                on = false;
+            }
+        }
+        marks
     };
     let f = |off: i32| i(0x85, 0, 1, 0, off);
     let read = |reg: u8| ldx_w(0, reg, 0);
@@ -5175,5 +5187,480 @@ fn a_value_before_a_write_is_what_the_function_gave() {
     ];
     for (name, insns, want) in rows {
         assert_eq!(&marks(insns), want, "{name}");
+    }
+    // A number written again over what the function gave nothing is an
+    // update, though the register held it.
+    let passed = [
+        mov(1, 0),
+        f(2),
+        mov(0, 0),
+        exit(),
+        mov(1, 0),
+        read(1),
+        exit(),
+    ];
+    assert_eq!(marks(&passed), [update(1, "", 0)]);
+    let kept = [mov(6, 1), call(7), mov(6, 1), read(6), exit()];
+    assert_eq!(marks(&kept), [update(6, "", 1)]);
+    // A caller's walk leaves out what the function did to its own R6, and
+    // lists the branches it took; a function's walk stops where it began,
+    // before its caller's branches.
+    let own = [
+        mov(6, 1),
+        f(3),
+        add(6, 1),
+        read(6),
+        exit(),
+        mov(6, 7),
+        mov(0, 0),
+        exit(),
+    ];
+    assert_eq!(marks(&own), [update(6, "", 1), update(6, "1", 2)]);
+    let branch = "branch: took the false branch of this conditional, goto not followed";
+    let len = ldx_w(2, 1, 0);
+    let below = [
+        mov(6, 0),
+        f(3),
+        add(6, 1),
+        read(6),
+        exit(),
+        len,
+        jeq(2, 0, 1),
+        mov(0, 0),
+        mov(0, 0),
+        exit(),
+    ];
+    assert_eq!(
+        marks(&below),
+        [update(6, "", 0), branch.to_owned(), update(6, "0", 1)]
+    );
+    let above = [
+        len,
+        jeq(2, 0, 1),
+        mov(9, 0),
+        mov(1, 5),
+        f(2),
+        mov(0, 0),
+        exit(),
+        add(1, 1),
+        read(1),
+        exit(),
+    ];
+    assert_eq!(marks(&above), [update(1, "5", 6)]);
+    // A return is an update of the caller's R0 at the function's exit,
+    // where nothing was, and the walk goes on in the function's R0.
+    let third = [update(0, "", 3), update(0, "", 3)];
+    let plus = |rest: &[String]| [&third[..], rest].concat();
+    let r0 = |insns: &[Insn]| [insns, &[mov(0, 3), exit()]].concat();
+    let fourth = [update(0, "", 3), update(0, "3", 4), update(0, "", 4)];
+    let nothing = "update: R0 changed from uninitialized value to uninitialized value";
+    let unknown =
+        "update: R0 changed from uninitialized value to integer scalar with unknown value";
+    let learned = i(0x55, 6, 0, 1, 5);
+    let rows: &[(&str, Vec<Insn>, Vec<String>)] = &[
+        ("a result", r0(&[f(2), read(0), exit()]), third.to_vec()),
+        (
+            "a result added to",
+            r0(&[f(3), add(0, 1), read(0), exit()]),
+            plus(&[update(0, "3", 4)]),
+        ),
+        (
+            "a result copied",
+            r0(&[f(3), mov_reg(6, 0), read(6), exit()]),
+            plus(&[update(6, "", 3)]),
+        ),
+        (
+            "a result over a number",
+            r0(&[mov(0, 9), f(2), read(0), exit()]),
+            third.to_vec(),
+        ),
+        (
+            "a result, the same",
+            r0(&[mov(0, 3), f(2), read(0), exit()]),
+            third.to_vec(),
+        ),
+        (
+            "a result written over",
+            r0(&[f(3), mov(0, 1), read(0), exit()]),
+            vec![update(0, "", 1)],
+        ),
+        (
+            "added to in it",
+            vec![f(2), read(0), exit(), mov(0, 3), add(0, 1), exit()],
+            fourth.to_vec(),
+        ),
+        (
+            "no R0 set",
+            vec![f(2), read(0), exit(), exit()],
+            vec![nothing.into()],
+        ),
+        (
+            "a branch in it",
+            vec![
+                f(2),
+                read(0),
+                exit(),
+                ldx_w(2, 1, 0),
+                mov(0, 3),
+                jeq(2, 0, 1),
+                add(0, 1),
+                exit(),
+            ],
+            vec![
+                update(0, "", 3),
+                branch.into(),
+                update(0, "3", 4),
+                update(0, "", 4),
+            ],
+        ),
+        (
+            "moved twice",
+            vec![mov(6, 1), mov(6, 1), read(6), exit()],
+            vec![update(6, "1", 1)],
+        ),
+        (
+            "copied after a helper",
+            vec![
+                mov(6, 1),
+                mov(7, 1),
+                call(7),
+                mov_reg(6, 7),
+                read(6),
+                exit(),
+            ],
+            vec![update(7, "", 1), update(6, "", 1)],
+        ),
+        (
+            "a second helper's result",
+            vec![call(7), call(7), read(0), exit()],
+            vec![unknown.into()],
+        ),
+        (
+            "a helper's result over a number",
+            vec![mov(0, 5), call(7), read(0), exit()],
+            vec![unknown.replace("uninitialized value", "integer scalar value 5")],
+        ),
+        (
+            "a helper's result moved over",
+            vec![call(7), mov(0, 5), read(0), exit()],
+            vec![update(0, "", 5)],
+        ),
+        (
+            "learned, written over",
+            vec![ldx_w(6, 1, 0), learned, mov(6, 0), read(6), exit()],
+            vec![update(6, "5", 0)],
+        ),
+        (
+            "the next function's",
+            vec![
+                f(4),
+                mov(1, 5),
+                f(7),
+                mov(0, 0),
+                exit(),
+                ldx_w(2, 1, 0),
+                jeq(2, 0, 1),
+                mov(0, 0),
+                mov(0, 0),
+                exit(),
+                add(1, 1),
+                read(1),
+                exit(),
+            ],
+            vec![update(1, "5", 6)],
+        ),
+        (
+            "two calls deep",
+            vec![
+                mov(6, 0),
+                f(3),
+                add(6, 1),
+                read(6),
+                exit(),
+                f(1),
+                exit(),
+                ldx_w(2, 1, 0),
+                jeq(2, 0, 1),
+                mov(0, 0),
+                mov(0, 0),
+                exit(),
+            ],
+            vec![update(6, "", 0), branch.into(), update(6, "0", 1)],
+        ),
+        (
+            "cleared in a function",
+            vec![mov(2, 4), f(2), read(2), exit(), call(7), exit()],
+            vec![update(2, "", 4)],
+        ),
+    ];
+    for (name, insns, want) in rows {
+        assert_eq!(&marks(insns), want, "{name}");
+    }
+    // Master forgets a register no way on reads, where a function called
+    // begins, after a call, at a conditional jump and where a jump lands.
+    let rows: &[(&str, Vec<Insn>, &[&str])] = &[
+        (
+            "learned in a function, written over",
+            vec![
+                ldx_w(1, 1, 0),
+                f(2),
+                mov(0, 0),
+                exit(),
+                i(0x55, 1, 0, 1, 5),
+                mov(1, 0),
+                read(1),
+                exit(),
+            ],
+            &["update: R1 changed from integer scalar value 5 to integer scalar value 0"],
+        ),
+        (
+            "0 added, then written over",
+            vec![mov(6, 5), call(7), add(6, 0), mov(6, 1), read(6), exit()],
+            &["update: R6 changed from integer scalar value 5 to integer scalar value 1"],
+        ),
+        (
+            "read by a move",
+            vec![
+                mov(6, 5),
+                call(7),
+                mov_reg(7, 6),
+                mov(6, 1),
+                read(6),
+                exit(),
+            ],
+            &["update: R6 changed from integer scalar value 5 to integer scalar value 1"],
+        ),
+        (
+            "read as a pointer",
+            vec![
+                mov_reg(6, 1),
+                call(7),
+                ldx_w(2, 6, 0),
+                mov(6, 1),
+                read(6),
+                exit(),
+            ],
+            &["update: R6 changed from context pointer at offset 0 to integer scalar value 1"],
+        ),
+        (
+            "compared, nothing learned",
+            vec![
+                ldx_w(6, 1, 0),
+                call(7),
+                jeq(6, 7, 1),
+                mov(9, 0),
+                mov(6, 1),
+                read(6),
+                exit(),
+            ],
+            &["update: R6 changed from uninitialized value to integer scalar value 1"],
+        ),
+        (
+            "a copy of it compared",
+            vec![
+                ldx_w(6, 1, 0),
+                mov_reg(7, 6),
+                call(7),
+                i(0x55, 7, 0, 1, 5),
+                mov(6, 1),
+                read(6),
+                exit(),
+            ],
+            &["update: R6 changed from integer scalar value 5 to integer scalar value 1"],
+        ),
+        (
+            "the way taken learned",
+            vec![
+                ldx_w(6, 1, 0),
+                call(7),
+                jeq(6, 5, 2),
+                mov(0, 0),
+                exit(),
+                mov(6, 1),
+                read(6),
+                exit(),
+            ],
+            &["update: R6 changed from uninitialized value to integer scalar value 1"],
+        ),
+        (
+            "a helper's result learned",
+            vec![call(7), i(0x55, 0, 0, 1, 5), mov(0, 1), read(0), exit()],
+            &["update: R0 changed from integer scalar value 5 to integer scalar value 1"],
+        ),
+        (
+            "a packet load after a helper",
+            vec![mov_reg(6, 1), call(7), i(0x20, 0, 0, 0, 0), read(0), exit()],
+            &[
+                "update: R0 changed from integer scalar with unknown value to integer scalar with unknown value",
+            ],
+        ),
+        (
+            "dead at a jump itself",
+            vec![
+                ldx_w(7, 1, 0),
+                mov(6, 5),
+                jeq(7, 3, 2),
+                mov(6, 1),
+                read(6),
+                mov(6, 2),
+                read(6),
+                exit(),
+            ],
+            &["update: R6 changed from uninitialized value to integer scalar value 1"],
+        ),
+        (
+            "read where the jump goes",
+            vec![
+                ldx_w(7, 1, 0),
+                mov(6, 5),
+                jeq(7, 3, 2),
+                mov(6, 1),
+                read(6),
+                read(6),
+                exit(),
+            ],
+            &["update: R6 changed from integer scalar value 5 to integer scalar value 1"],
+        ),
+        (
+            "dead at a goto's target",
+            vec![
+                ldx_w(7, 1, 0),
+                mov(6, 5),
+                jeq(7, 3, 2),
+                mov(9, 0),
+                i(0x05, 0, 0, 1, 0),
+                mov(9, 0),
+                mov(6, 1),
+                read(6),
+                exit(),
+            ],
+            &["update: R6 changed from uninitialized value to integer scalar value 1"],
+        ),
+        (
+            "read only where a known jump never goes",
+            vec![
+                mov(7, 5),
+                mov(6, 5),
+                call(7),
+                mov(7, 5),
+                i(0x55, 7, 0, 2, 5),
+                mov(6, 1),
+                read(6),
+                read(6),
+                exit(),
+            ],
+            &["update: R6 changed from uninitialized value to integer scalar value 1"],
+        ),
+        (
+            "read only where a jump known on the walk never goes",
+            vec![
+                mov(6, 5),
+                call(7),
+                jeq(10, 0, 2),
+                mov(6, 1),
+                read(6),
+                read(6),
+                exit(),
+            ],
+            &["update: R6 changed from integer scalar value 5 to integer scalar value 1"],
+        ),
+        (
+            "R1 dead at a target, then a helper of no argument",
+            vec![
+                ldx_w(7, 1, 0),
+                mov(1, 5),
+                jeq(7, 3, 1),
+                mov(9, 0),
+                call(7),
+                read(1),
+                exit(),
+            ],
+            &[
+                "update: R1 changed from context pointer at offset 0 to integer scalar value 5",
+                "branch: took the false branch of this conditional, goto not followed",
+            ],
+        ),
+        (
+            "R4 passed at a target to a helper of four",
+            vec![
+                mov_reg(6, 1),
+                i(0x7a, 10, 0, -8, 0),
+                ldx_w(7, 1, 0),
+                mov_reg(1, 6),
+                mov(2, 0),
+                mov_reg(3, 10),
+                add(3, -8),
+                mov(4, 4),
+                jeq(7, 3, 1),
+                mov(9, 0),
+                call(26),
+                read(4),
+                exit(),
+            ],
+            &[
+                "update: R4 changed from uninitialized value to integer scalar value 4",
+                "branch: took the false branch of this conditional, goto not followed",
+                "invalidated: R4: call invalidated this caller-saved register; previous value was integer scalar value 4",
+            ],
+        ),
+        (
+            "R2 before a packet load at a target",
+            vec![
+                mov_reg(6, 1),
+                ldx_w(8, 1, 0),
+                mov(2, 5),
+                jeq(8, 3, 1),
+                mov(9, 0),
+                i(0x20, 0, 0, 0, 0),
+                read(2),
+                exit(),
+            ],
+            &[
+                "update: R2 changed from uninitialized value to integer scalar value 5",
+                "branch: took the false branch of this conditional, goto not followed",
+                "invalidated: R2: call invalidated this caller-saved register; previous value was integer scalar value 5",
+            ],
+        ),
+        (
+            "xored with itself",
+            vec![mov(6, 5), call(7), i(0xaf, 6, 6, 0, 0), read(6), exit()],
+            &[
+                "update: R6 changed from uninitialized value to integer scalar value 5",
+                "update: R6 changed from integer scalar value 5 to integer scalar value 0",
+            ],
+        ),
+        (
+            "a constant of 64 bits over a number",
+            vec![
+                mov(6, 5),
+                i(0x18, 6, 0, 0, 3),
+                i(0, 0, 0, 0, 0),
+                read(6),
+                exit(),
+            ],
+            &[
+                "update: R6 changed from integer scalar with unknown value to integer scalar value 3",
+            ],
+        ),
+    ];
+    for (name, insns, want) in rows {
+        assert_eq!(&marks(insns), want, "{name}");
+    }
+    // A fetch names any value as the one before. Master lists what the
+    // slot was given too, which is not done here yet.
+    let store = i(0x7a, 10, 0, -8, 0);
+    for (reg, op) in [(2, 1), (2, 0xe1), (0, 0xf1)] {
+        let insns = [
+            store,
+            mov(0, 0),
+            mov(2, 5),
+            i(0xdb, 10, 2, -8, op),
+            read(reg),
+            exit(),
+        ];
+        let want = format!(
+            "update: R{reg} changed from integer scalar with unknown value to integer scalar value 0"
+        );
+        assert_eq!(marks(&insns).last(), Some(&want), "{op:#x}");
     }
 }

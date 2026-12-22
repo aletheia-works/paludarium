@@ -1271,11 +1271,17 @@ still follow 7.0 and are moving to master
   to the register, back through the moves that copied it and to a value
   that did not read the one before it, which is kept here for each path
   as it is walked; of more than 64 such events, the first and last 32.
-  For a write that does not read the register (a move, a load), master
-  names as the value before the one the function last gave it since it
-  began or since its last call, or an uninitialized value where there is
-  none, so a function's write over an argument passed is one over an
-  uninitialized value; the same is done here.
+  As in master, a move, a load and a helper's result are always listed.
+  The value before is the one the register held, or an uninitialized
+  value where master has forgotten it: master forgets a register that no
+  way on reads, where a function called begins, after a call, at a
+  conditional jump and where a jump lands. A function's return is listed as a
+  change of its caller's R0, and what gave the function its result
+  before it. The branches of a function called are listed too, and what
+  it did to its other registers is not; inside a function, nothing from
+  before it began is. Of a value read from the stack, master goes on to
+  what the slot was given ("spilled: stack slot"), which is being added
+  here.
   Before the walk, master writes each conditional jump whose way the
   numbers in registers tell as a plain one (of 0 where it is never
   taken), so the explanation lists it as `goto` and it is no branch. It
@@ -1295,9 +1301,8 @@ still follow 7.0 and are moving to master
   event shown how many older ones it left out ("older causal-history
   events not retained"), as is done here. Such a path is checked by the
   unit tests only: on master its trace at level 1 (above) fills the log
-  first. The
-  others (of the stack, the context, references and the rest) have none
-  yet. A loop has none either: Linux takes a bounded one
+  first. The others (of the stack, the context, references and the rest)
+  have none yet. A loop has none either: Linux takes a bounded one
   from the privileged loaders this verifier is for, so master explains
   nothing there, and the refusal here is the emulator's own (above). The
   test machines' 7.0 writes none of it, so the native comparison reads

@@ -3358,6 +3358,98 @@ static int case_explained(void) {
        while R6 is walked. */
     EXPLAINED_MAPS("a value checked, then a number read through", KEY4(array), CALL(LOOKUP), MOV(6, 0),
                    JEQ(0, 0, 1), MOV(9, 0), LDX_W(0, 6, 0), EXIT());
+    /* Functions: a return is an update of its caller's R0, whose walk goes
+       on in the function; the branches of a function called are listed,
+       and what it did to its own registers is not. */
+#define FN(off) I(0x85, 0, 1, 0, off)
+    EXPLAINED("a function's result added to", FN(3), ADD(0, 1), LDX_W(0, 0, 0), EXIT(), MOV(0, 3), EXIT());
+    EXPLAINED("a function that sets no R0", FN(2), LDX_W(0, 0, 0), EXIT(), EXIT());
+    EXPLAINED("a branch in a function", MOV(6, 0), FN(3), ADD(6, 1), LDX_W(0, 6, 0), EXIT(), LDX_W(2, 1, 0),
+              JEQ(2, 0, 1), MOV(0, 0), MOV(0, 0), EXIT());
+    EXPLAINED("a function's own R6", MOV(6, 1), FN(3), ADD(6, 1), LDX_W(0, 6, 0), EXIT(), MOV(6, 7), MOV(0, 0),
+              EXIT());
+    EXPLAINED("a number passed, added to", MOV(1, 5), FN(2), MOV(0, 0), EXIT(), ADD(1, 1), LDX_W(0, 1, 0), EXIT());
+    /* A move, a load and a call's result are listed even where the register
+       held the same. The value before is an uninitialized one where nothing
+       would read the register again, from a point where ways may meet: a
+       function's start, after a call, a conditional jump, a jump's landing. */
+    EXPLAINED("the same number moved twice", MOV(6, 1), MOV(6, 1), LDX_W(0, 6, 0), EXIT());
+    EXPLAINED("the same number moved after a helper", MOV(6, 1), CALL(7), MOV(6, 1), LDX_W(0, 6, 0), EXIT());
+    EXPLAINED("a second helper's result", CALL(7), CALL(7), LDX_W(0, 0, 0), EXIT());
+    EXPLAINED("a number learned at a branch, written over", LDX_W(6, 1, 0), I(0x55, 6, 0, 1, 5), MOV(6, 0),
+              LDX_W(0, 6, 0), EXIT());
+    EXPLAINED("learned after a helper, written over", LDX_W(6, 1, 0), CALL(7), I(0x55, 6, 0, 1, 5), MOV(6, 0), LDX_W(0, 6, 0), EXIT());
+    EXPLAINED("learned after a helper, added to", LDX_W(6, 1, 0), CALL(7), I(0x55, 6, 0, 1, 5), ADD(6, 1), LDX_W(0, 6, 0), EXIT());
+    EXPLAINED("learned after a helper, read", LDX_W(6, 1, 0), CALL(7), I(0x55, 6, 0, 1, 5), LDX_W(0, 6, 0), EXIT());
+    EXPLAINED("learned in a function, written over", LDX_W(1, 1, 0), FN(2), MOV(0, 0), EXIT(), I(0x55, 1, 0, 1, 5), MOV(1, 0), LDX_W(0, 1, 0), EXIT());
+    EXPLAINED("learned in a function, read", LDX_W(1, 1, 0), FN(2), MOV(0, 0), EXIT(), I(0x55, 1, 0, 1, 5), LDX_W(0, 1, 0), EXIT());
+    EXPLAINED("0 added", MOV(6, 5), ADD(6, 0), LDX_W(0, 6, 0), EXIT());
+    EXPLAINED("0 added after a helper", MOV(6, 5), CALL(7), ADD(6, 0), LDX_W(0, 6, 0), EXIT());
+    EXPLAINED("0 added, then written over", MOV(6, 5), CALL(7), ADD(6, 0), MOV(6, 1), LDX_W(0, 6, 0), EXIT());
+    EXPLAINED("0 added to an argument", MOV(1, 5), FN(2), MOV(0, 0), EXIT(), ADD(1, 0), LDX_W(0, 1, 0), EXIT());
+    EXPLAINED("unknown and all ones", LDX_W(6, 1, 0), I(0x57, 6, 0, 0, -1), LDX_W(0, 6, 0), EXIT());
+    EXPLAINED("1 added to an unknown value", CALL(7), ADD(0, 1), LDX_W(0, 0, 0), EXIT());
+    EXPLAINED("a register moved to itself", MOV(6, 5), I(0xbf, 6, 6, 0, 0), LDX_W(0, 6, 0), EXIT());
+    EXPLAINED("its low half moved to itself", MOV(6, 5), I(0xbc, 6, 6, 0, 0), LDX_W(0, 6, 0), EXIT());
+    EXPLAINED("0 added to its low half", MOV(6, 5), I(0x04, 6, 0, 0, 0), LDX_W(0, 6, 0), EXIT());
+    EXPLAINED("a packet load", MOV_REG(6, 1), MOV(0, 5), I(0x20, 0, 0, 0, 0), LDX_W(0, 0, 0), EXIT());
+    EXPLAINED("a packet load twice", MOV_REG(6, 1), I(0x20, 0, 0, 0, 0), I(0x20, 0, 0, 0, 0), LDX_W(0, 0, 0), EXIT());
+    EXPLAINED("a packet load, then R2", MOV_REG(6, 1), MOV(2, 5), I(0x20, 0, 0, 0, 0), LDX_W(0, 2, 0), EXIT());
+    EXPLAINED("a packet load, then R7 moved", MOV_REG(6, 1), MOV(7, 5), I(0x20, 0, 0, 0, 0), MOV(7, 6), LDX_W(0, 7, 0), EXIT());
+    EXPLAINED("read by a move", MOV(6, 5), CALL(7), MOV_REG(7, 6), MOV(6, 1), LDX_W(0, 6, 0), EXIT());
+    EXPLAINED("read by a store", MOV(6, 5), CALL(7), STX_DW(10, 6, -8), MOV(6, 1), LDX_W(0, 6, 0), EXIT());
+    EXPLAINED("read by an add", MOV(6, 5), CALL(7), MOV(7, 1), I(0x0f, 7, 6, 0, 0), MOV(6, 1), LDX_W(0, 6, 0), EXIT());
+    EXPLAINED("read as a pointer", MOV_REG(6, 1), CALL(7), LDX_W(2, 6, 0), MOV(6, 1), LDX_W(0, 6, 0), EXIT());
+    EXPLAINED("read by a packet load", MOV_REG(6, 1), CALL(7), I(0x20, 0, 0, 0, 0), MOV(6, 1), LDX_W(0, 6, 0), EXIT());
+    EXPLAINED("read by an atomic add", I(0x7a, 10, 0, -8, 0), MOV(6, 5), CALL(7), I(0xdb, 10, 6, -8, 0), MOV(6, 1), LDX_W(0, 6, 0), EXIT());
+    EXPLAINED("written by a fetching add", I(0x7a, 10, 0, -8, 0), MOV(6, 5), CALL(7), I(0xdb, 10, 6, -8, 1), MOV(6, 1), LDX_W(0, 6, 0), EXIT());
+    EXPLAINED("compared, nothing learned", LDX_W(6, 1, 0), CALL(7), JEQ(6, 7, 1), MOV(9, 0), MOV(6, 1), LDX_W(0, 6, 0), EXIT());
+    EXPLAINED("compared as a 64-bit one, nothing learned", CALL(7), MOV_REG(6, 0), CALL(7), JEQ(6, 7, 1), MOV(9, 0), MOV(6, 1), LDX_W(0, 6, 0), EXIT());
+    EXPLAINED("tested for a bit", LDX_W(6, 1, 0), CALL(7), I(0x45, 6, 0, 1, 1), MOV(9, 0), MOV(6, 1), LDX_W(0, 6, 0), EXIT());
+    EXPLAINED("compared with a register", LDX_W(6, 1, 0), LDX_W(7, 1, 0), CALL(7), I(0x5d, 6, 7, 1, 0), MOV(9, 0), MOV(6, 1), LDX_W(0, 6, 0), EXIT());
+    EXPLAINED("the register compared with", LDX_W(6, 1, 0), LDX_W(7, 1, 0), CALL(7), I(0x5d, 7, 6, 1, 0), MOV(9, 0), MOV(6, 1), LDX_W(0, 6, 0), EXIT());
+    EXPLAINED("a copy of it compared", LDX_W(6, 1, 0), MOV_REG(7, 6), CALL(7), I(0x55, 7, 0, 1, 5), MOV(6, 1), LDX_W(0, 6, 0), EXIT());
+    EXPLAINED("another register compared", LDX_W(6, 1, 0), LDX_W(7, 1, 0), CALL(7), I(0x55, 7, 0, 1, 5), MOV(6, 1), LDX_W(0, 6, 0), EXIT());
+    EXPLAINED("a range learned", LDX_W(6, 1, 0), CALL(7), I(0x25, 6, 0, 1, 10), MOV(9, 0), MOV(6, 1), LDX_W(0, 6, 0), EXIT());
+    EXPLAINED("the way taken learned", LDX_W(6, 1, 0), CALL(7), JEQ(6, 5, 2), MOV(0, 0), EXIT(), MOV(6, 1), LDX_W(0, 6, 0), EXIT());
+    EXPLAINED("half of it learned", LDX_W(6, 1, 0), CALL(7), I(0x56, 6, 0, 1, 5), MOV(6, 1), LDX_W(0, 6, 0), EXIT());
+    EXPLAINED("anded, the same", LDX_W(6, 1, 0), CALL(7), I(0x57, 6, 0, 0, -1), MOV(6, 1), LDX_W(0, 6, 0), EXIT());
+    EXPLAINED("sign-extended", MOV(6, 5), CALL(7), I(0xbf, 6, 6, 8, 0), MOV(6, 1), LDX_W(0, 6, 0), EXIT());
+    EXPLAINED("a helper's result learned", CALL(7), I(0x55, 0, 0, 1, 5), MOV(0, 1), LDX_W(0, 0, 0), EXIT());
+    EXPLAINED("a function's result learned", LDX_W(1, 1, 0), FN(4), I(0x55, 0, 0, 1, 5), MOV(0, 1), LDX_W(0, 0, 0), EXIT(), MOV_REG(0, 1), EXIT());
+    EXPLAINED("a packet load after a helper", MOV_REG(6, 1), CALL(7), I(0x20, 0, 0, 0, 0), LDX_W(0, 0, 0), EXIT());
+    EXPLAINED("a packet load after a function", MOV_REG(6, 1), FN(3), I(0x20, 0, 0, 0, 0), LDX_W(0, 0, 0), EXIT(), MOV(0, 1), EXIT());
+    EXPLAINED("a packet load's result moved over", MOV_REG(6, 1), I(0x20, 0, 0, 0, 0), MOV(0, 1), LDX_W(0, 0, 0), EXIT());
+    EXPLAINED("R1 after a packet load", MOV_REG(6, 1), MOV(1, 4), I(0x20, 0, 0, 0, 0), MOV(1, 1), LDX_W(0, 1, 0), EXIT());
+    EXPLAINED("a sign-extending move", MOV(7, 5), I(0xbf, 6, 7, 8, 0), LDX_W(0, 6, 0), EXIT());
+    EXPLAINED("a 32-bit sign-extending move", MOV(7, -5), I(0xbc, 6, 7, 8, 0), LDX_W(0, 6, 0), EXIT());
+    EXPLAINED("dead at a jump itself", LDX_W(7, 1, 0), MOV(6, 5), JEQ(7, 3, 2), MOV(6, 1), LDX_W(0, 6, 0), MOV(6, 2), LDX_W(0, 6, 0), EXIT());
+    EXPLAINED("read where the jump goes", LDX_W(7, 1, 0), MOV(6, 5), JEQ(7, 3, 2), MOV(6, 1), LDX_W(0, 6, 0), LDX_W(0, 6, 0), EXIT());
+    EXPLAINED("dead at a goto's target", LDX_W(7, 1, 0), MOV(6, 5), JEQ(7, 3, 2), MOV(9, 0), I(0x05, 0, 0, 1, 0), MOV(9, 0), MOV(6, 1), LDX_W(0, 6, 0), EXIT());
+    EXPLAINED("dead at a jump always known", MOV(7, 5), MOV(6, 5), I(0x55, 7, 0, 1, 5), MOV(6, 1), LDX_W(0, 6, 0), EXIT());
+    EXPLAINED("dead at a known jump, both ways", MOV(7, 5), MOV(6, 5), I(0x55, 7, 0, 2, 5), MOV(6, 1), LDX_W(0, 6, 0), MOV(6, 2), LDX_W(0, 6, 0), EXIT());
+    EXPLAINED("read only where a known jump never goes", MOV(7, 5), MOV(6, 5), CALL(7), MOV(7, 5), I(0x55, 7, 0, 2, 5), MOV(6, 1), LDX_W(0, 6, 0), LDX_W(0, 6, 0), EXIT());
+    EXPLAINED("read only where a jump known on the walk never goes", MOV(6, 5), CALL(7), JEQ(10, 0, 2), MOV(6, 1), LDX_W(0, 6, 0), LDX_W(0, 6, 0), EXIT());
+    EXPLAINED("a target of a known jump never taken", MOV(7, 5), MOV(6, 5), I(0x55, 7, 0, 1, 5), MOV(9, 0), MOV(6, 1), LDX_W(0, 6, 0), EXIT());
+    EXPLAINED("a target of a known jump always taken", MOV(7, 5), MOV(6, 5), I(0x15, 7, 0, 1, 5), MOV(9, 0), MOV(6, 1), LDX_W(0, 6, 0), EXIT());
+    EXPLAINED("R2 dead at a target, then a helper of no argument", LDX_W(7, 1, 0), MOV(2, 5), JEQ(7, 3, 1), MOV(9, 0), CALL(7), LDX_W(0, 2, 0), EXIT());
+    EXPLAINED("R1 dead at a target, then a helper of no argument", LDX_W(7, 1, 0), MOV(1, 5), JEQ(7, 3, 1), MOV(9, 0), CALL(7), LDX_W(0, 1, 0), EXIT());
+    EXPLAINED("R5 dead at a target, then a helper of four", MOV_REG(6, 1), ST_DW(10, -8, 0), LDX_W(7, 1, 0), MOV(5, 5), MOV_REG(1, 6), MOV(2, 0), MOV_REG(3, 10), ADD(3, -8), MOV(4, 4), JEQ(7, 3, 1), MOV(9, 0), CALL(26), LDX_W(0, 5, 0), EXIT());
+    EXPLAINED("R4 passed at a target to a helper of four", MOV_REG(6, 1), ST_DW(10, -8, 0), LDX_W(7, 1, 0), MOV_REG(1, 6), MOV(2, 0), MOV_REG(3, 10), ADD(3, -8), MOV(4, 4), JEQ(7, 3, 1), MOV(9, 0), CALL(26), LDX_W(0, 4, 0), EXIT());
+    EXPLAINED("R0 dead at a target, then a helper", LDX_W(7, 1, 0), MOV(0, 5), JEQ(7, 3, 1), MOV(9, 0), CALL(7), LDX_W(0, 0, 0), EXIT());
+    EXPLAINED("R7 before a packet load at a target", MOV_REG(6, 1), LDX_W(8, 1, 0), MOV(7, 5), JEQ(8, 3, 1), MOV(9, 0), I(0x20, 0, 0, 0, 0), MOV(7, 6), LDX_W(0, 7, 0), EXIT());
+    EXPLAINED("R2 before a packet load at a target", MOV_REG(6, 1), LDX_W(8, 1, 0), MOV(2, 5), JEQ(8, 3, 1), MOV(9, 0), I(0x20, 0, 0, 0, 0), LDX_W(0, 2, 0), EXIT());
+    EXPLAINED("R6 of the caller, dead while the function runs", MOV(6, 5), FN(3), MOV(6, 1), LDX_W(0, 6, 0), EXIT(), LDX_W(2, 1, 0), JEQ(2, 0, 1), MOV(0, 0), MOV(0, 0), EXIT());
+    EXPLAINED("xored with itself", MOV(6, 5), CALL(7), I(0xaf, 6, 6, 0, 0), LDX_W(0, 6, 0), EXIT());
+    EXPLAINED("a constant of 64 bits after a helper", MOV(6, 5), CALL(7), I(0x18, 6, 0, 0, 3), I(0, 0, 0, 0, 0), LDX_W(0, 6, 0), EXIT());
+    EXPLAINED("a constant of 64 bits over a number", MOV(6, 5), I(0x18, 6, 0, 0, 3), I(0, 0, 0, 0, 0), LDX_W(0, 6, 0), EXIT());
+    EXPLAINED("the way taken, to its target", LDX_W(6, 1, 0), JEQ(6, 5, 2), MOV(0, 0), EXIT(), ADD(6, 0), MOV(6, 1), LDX_W(0, 6, 0), EXIT());
+    /* A fetch names any value as the one before. */
+    EXPLAINED_MAPS("a fetch from a value", KEY4(array), CALL(LOOKUP), JEQ(0, 0, 3), MOV(2, 5), I(0xdb, 0, 2, 0, 1),
+                   LDX_W(0, 2, 0), EXIT());
+    EXPLAINED_MAPS("a load-acquire from a value", KEY4(array), CALL(LOOKUP), JEQ(0, 0, 3), MOV(2, 5),
+                   I(0xdb, 2, 0, 0, 0x100), LDX_W(0, 2, 0), EXIT());
+#undef FN
     return 0;
 }
 

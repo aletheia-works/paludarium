@@ -3,7 +3,8 @@
 //! refusal was about. Written from master's output at log level 1, not
 //! from how master keeps it.
 
-use super::{Insn, Ptr, REGS, Reg, Scalar, helper_name};
+use super::unread::{Mask, atomic_target};
+use super::{Insn, Ptr, REGS, Reg, Scalar, alu, class, helper_name, jmp, mode};
 use crate::bpf_explain::{Cause, Kind, Report};
 use std::hash::{Hash, Hasher};
 use std::rc::Rc;
@@ -21,7 +22,7 @@ pub(super) struct Happened {
     at: usize,
     what: Event,
     /// How many events the path has had, this one too; where a function
-    /// began or returned is none.
+    /// began is none.
     count: usize,
     before: History,
 }
@@ -42,8 +43,8 @@ pub(super) enum Event {
     /// A function began, called from the frame below: a mark for the walk
     /// back, not counted among the events kept.
     Entered,
-    /// A function returned to the frame below: a mark, as `Entered`.
-    Returned,
+    /// A function returned to the frame below, whose R0 became this.
+    Returned(Reg),
 }
 
 /// What a register's new value came from.
@@ -58,29 +59,22 @@ pub(super) enum From {
     Changed,
 }
 
-/// What each register of the current frame was last given by one of its
-/// instructions, since the frame began or since its last call; at the
-/// first instruction, the program's registers on entry. Master names it as
-/// the value before a write that does not read the register, and an
-/// uninitialized value where there is none. No part of the path's state.
-#[derive(Clone)]
-pub(super) struct Written(pub(super) [Reg; REGS]);
+/// Which registers, a bit for each, master has forgotten the value of
+/// since the current frame last wrote them ([`super::unread`]): it names an
+/// uninitialized value as the one before the next write. No part of the
+/// path's state.
+#[derive(Clone, Copy, Default)]
+pub(super) struct Forgotten(pub(super) Mask);
 
-impl Default for Written {
-    fn default() -> Written {
-        Written([Reg::NotInit; REGS])
-    }
-}
-
-impl PartialEq for Written {
-    fn eq(&self, _: &Written) -> bool {
+impl PartialEq for Forgotten {
+    fn eq(&self, _: &Forgotten) -> bool {
         true
     }
 }
 
-impl Eq for Written {}
+impl Eq for Forgotten {}
 
-impl Hash for Written {
+impl Hash for Forgotten {
     fn hash<H: Hasher>(&self, _: &mut H) {}
 }
 
@@ -112,8 +106,7 @@ impl Drop for History {
 impl History {
     pub(super) fn push(&mut self, at: usize, what: Event) {
         let before = std::mem::take(self);
-        let mark = matches!(what, Event::Entered | Event::Returned);
-        let count = before.count() + usize::from(!mark);
+        let count = before.count() + usize::from(!matches!(what, Event::Entered));
         *self = History(Some(Rc::new(Happened {
             at,
             what,
@@ -137,43 +130,41 @@ impl History {
     }
 
     /// What instruction `at` did to the registers, from `before` to `now`:
-    /// a helper's call (`call`) that left one unreadable invalidated it,
-    /// and any other change of what a register is described as is an
-    /// update, a copy where `insn` moved it from another register.
+    /// a helper's call or a `BPF_LD_ABS` that left one unreadable
+    /// invalidated it; the register it gives a value is updated, even to
+    /// the value it held; and so is another it describes otherwise.
     pub(super) fn record(
         &mut self,
         at: usize,
         insn: Insn,
-        call: bool,
         before: &[Reg; REGS],
         now: &[Reg; REGS],
-        written: &mut Written,
+        forgotten: &mut Forgotten,
     ) {
+        let given = gives(insn);
         for reg in 0..REGS {
             let (old, new) = (before[reg], now[reg]);
-            if old == new {
+            let reg = reg as u8;
+            let given = given.filter(|&(to, _)| to == reg);
+            if old == new && given.is_none() {
                 continue;
             }
-            let reg = reg as u8;
-            if call && new == Reg::NotInit {
+            let bit = 1 << reg;
+            let old = if insn.ldimm64() || fetches(insn) && given.is_some() {
+                // Described as writing over any value.
+                super::UNKNOWN
+            } else if forgotten.0 & bit != 0 {
+                Reg::NotInit
+            } else {
+                old
+            };
+            forgotten.0 &= !bit;
+            if new == Reg::NotInit {
                 if old != Reg::NotInit {
                     self.push(at, Event::Invalidated { reg, old });
                 }
-                continue;
-            }
-            let from = from(insn, reg, call);
-            // A BPF_LD_IMM64 is described as writing over any value, and
-            // another write that does not read the register over what the
-            // frame last gave it.
-            let old = if insn.ldimm64() {
-                super::UNKNOWN
-            } else if call || from == From::Changed {
-                old
-            } else {
-                written.0[usize::from(reg)]
-            };
-            written.0[usize::from(reg)] = new;
-            if describe(old) != describe(new) {
+            } else if given.is_some() || describe(old) != describe(new) {
+                let from = given.map_or(From::Changed, |(_, from)| from);
                 self.push(
                     at,
                     Event::Update {
@@ -188,16 +179,20 @@ impl History {
     }
 
     /// What led to a refusal about register `reg`, oldest first: walked
-    /// back, every branch the path took and what happened to `reg`, whose
-    /// history goes on from a move in the register it copied, and ends at
-    /// a value that did not read the one before it, or at the oldest event
-    /// kept.
+    /// back, every branch the path took, in the functions called too, and
+    /// what happened to `reg`, whose history goes on from a move in the
+    /// register it copied and from a function's result in its R0, and ends
+    /// at a value that did not read the one before it, where the function
+    /// began, or at the oldest event kept.
     fn causes(&self, reg: u8) -> Vec<Cause> {
         let mut tracked = reg;
         let mut causes: Vec<Cause> = Vec::new();
         let mut ended = false;
         let lost = self.lost();
-        for happened in self.this_frame() {
+        // How many calls further in than the function whose register is
+        // walked.
+        let mut inside = 0usize;
+        for happened in self.newest_first() {
             if ended || happened.count <= lost {
                 break;
             }
@@ -214,7 +209,7 @@ impl History {
                     old,
                     new,
                     from,
-                } if reg == tracked => {
+                } if inside == 0 && reg == tracked => {
                     match from {
                         From::Copy(source) => tracked = source,
                         From::Fresh => ended = true,
@@ -226,11 +221,26 @@ impl History {
                         describe(new)
                     )
                 }
-                Event::Invalidated { reg, old } if reg == tracked => format!(
+                Event::Invalidated { reg, old } if inside == 0 && reg == tracked => format!(
                     "invalidated: R{reg}: call invalidated this caller-saved register; previous \
                      value was {}",
                     describe(old)
                 ),
+                // The function's own R0 is walked on.
+                Event::Returned(value) if inside == 0 && tracked == 0 => format!(
+                    "update: R0 changed from {} to {}",
+                    describe(Reg::NotInit),
+                    describe(value)
+                ),
+                Event::Returned(_) => {
+                    inside += 1;
+                    continue;
+                }
+                Event::Entered if inside == 0 => break,
+                Event::Entered => {
+                    inside -= 1;
+                    continue;
+                }
                 _ => continue,
             };
             causes.push(Cause {
@@ -242,67 +252,53 @@ impl History {
         causes
     }
 
-    /// What the current frame did, newest first: from the newest event
-    /// back to where its function began, leaving out what the functions it
-    /// called did.
-    fn this_frame(&self) -> impl Iterator<Item = &Happened> {
-        let mut depth = 0usize;
-        self.newest_first()
-            .map_while(move |happened| match happened.what {
-                Event::Returned => {
-                    depth += 1;
-                    Some(None)
-                }
-                Event::Entered if depth == 0 => None,
-                Event::Entered => {
-                    depth -= 1;
-                    Some(None)
-                }
-                _ if depth > 0 => Some(None),
-                _ => Some(Some(happened)),
-            })
-            .flatten()
-    }
-
-    /// Whether a helper's call left `reg` unreadable on this path.
+    /// Whether a helper's call, or a function that returned nothing, left
+    /// `reg` of the current frame unreadable on this path.
     fn invalidated(&self, reg: u8) -> bool {
-        self.this_frame()
-            .find_map(|h| match h.what {
-                Event::Invalidated { reg: r, .. } if r == reg => Some(true),
-                Event::Update { reg: r, .. } if r == reg => Some(false),
-                _ => None,
-            })
-            .unwrap_or(false)
+        let mut inside = 0usize;
+        for happened in self.newest_first() {
+            match happened.what {
+                Event::Entered if inside == 0 => break,
+                Event::Entered => inside -= 1,
+                Event::Returned(value) if inside == 0 && reg == 0 => return value == Reg::NotInit,
+                Event::Returned(_) => inside += 1,
+                Event::Invalidated { reg: r, .. } if inside == 0 && r == reg => return true,
+                Event::Update { reg: r, .. } if inside == 0 && r == reg => return false,
+                _ => {}
+            }
+        }
+        false
     }
 }
 
-/// What instruction `insn` made register `reg`'s value from: a move of a
-/// register is a copy; a move of a constant, a load, an atomic operation's
-/// fetch (into its source register, or R0 for a compare and exchange) and a
-/// call's result read no value before. A sign-extending move
-/// (`BPF_MOVSX`) is taken as a copy too, which master's output has not
-/// been seen to confirm.
-fn from(insn: Insn, reg: u8, call: bool) -> From {
-    const ALU: u8 = 0x04;
-    const LDX: u8 = 0x01;
-    const STX: u8 = 0x03;
-    const ALU64: u8 = 0x07;
-    const MOV: u8 = 0xb0;
-    const ATOMIC: u8 = 0xc0;
-    const X: u8 = 0x08;
-    let class = insn.code & 0x07;
-    let fetch = class == STX && insn.code & 0xe0 == ATOMIC;
-    if call || insn.ldimm64() || class == LDX || fetch {
-        From::Fresh
-    } else if matches!(class, ALU | ALU64) && insn.code & 0xf0 == MOV && insn.dst == reg {
-        if insn.code & X != 0 {
-            From::Copy(insn.src)
-        } else {
-            From::Fresh
+/// The register `insn` gives a value without reading the one before it,
+/// and from what: a move of a register is a copy (a sign-extending one
+/// too); a move of a constant, a load, a fetch of an atomic operation and
+/// the result of a helper or of a `BPF_LD_ABS` read none.
+fn gives(insn: Insn) -> Option<(u8, From)> {
+    match insn.class() {
+        class::ALU | class::ALU64 if insn.op() == alu::MOV => {
+            let from = if insn.x() {
+                From::Copy(insn.src)
+            } else {
+                From::Fresh
+            };
+            Some((insn.dst, from))
         }
-    } else {
-        From::Changed
+        class::LD if !insn.ldimm64() => Some((0, From::Fresh)),
+        class::LD | class::LDX => Some((insn.dst, From::Fresh)),
+        class::STX if insn.mode() == mode::ATOMIC => {
+            atomic_target(insn).map(|reg| (reg, From::Fresh))
+        }
+        class::JMP if insn.op() == jmp::CALL => Some((0, From::Fresh)),
+        _ => None,
     }
+}
+
+/// Whether `insn` is an atomic operation that fetches the old value from
+/// memory it writes, unlike a load-acquire.
+fn fetches(insn: Insn) -> bool {
+    insn.class() == class::STX && insn.imm & 1 != 0 && insn.mode() == mode::ATOMIC
 }
 
 /// A register's value, as the explanation names it.

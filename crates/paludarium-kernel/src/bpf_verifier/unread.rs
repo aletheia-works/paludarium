@@ -1,0 +1,299 @@
+//! The registers master forgets where paths may meet: those whose value no
+//! way on from there reads. An explanation then names an uninitialized
+//! value as the one before the next write to such a register.
+//!
+//! Found from master's explanations (the call trials of 2026-12-23, run on
+//! 7.4), not from its code: a register is forgotten where a function called
+//! begins, after a call of a function or of a helper, at a conditional
+//! jump and where a jump lands, and nowhere else; the program is read as
+//! it is with the jumps decided beforehand rewritten ([`super::constant`]).
+use super::{Insn, REGS, alu, class, func, helper_params, jmp, mode};
+
+/// A bit for each register.
+pub(super) type Mask = u16;
+
+const ALL: Mask = (1 << REGS) - 1;
+
+fn bit(reg: u8) -> Mask {
+    1 << reg
+}
+
+/// R1 up to the `n`th argument's register.
+fn arguments(n: u8) -> Mask {
+    (1 << (n + 1)) - 2
+}
+
+/// The register an atomic operation gives a value, if it does: a
+/// load-acquire its destination, one that fetches the old value its
+/// source, and a compare and exchange R0.
+pub(super) fn atomic_target(insn: Insn) -> Option<u8> {
+    const LOAD_ACQUIRE: i32 = 0x100;
+    const STORE_RELEASE: i32 = 0x110;
+    const COMPARE_EXCHANGE: i32 = 0xf1;
+    const FETCH: i32 = 1;
+    match insn.imm {
+        LOAD_ACQUIRE => Some(insn.dst),
+        STORE_RELEASE => None,
+        COMPARE_EXCHANGE => Some(0),
+        op => (op & FETCH != 0).then_some(insn.src),
+    }
+}
+
+/// What `insn` reads, and what it writes without reading.
+fn reads_and_writes(insn: Insn) -> (Mask, Mask) {
+    let (dst, src) = (bit(insn.dst), bit(insn.src));
+    let operand = if insn.x() { src } else { 0 };
+    match insn.class() {
+        class::ALU | class::ALU64 if insn.op() == alu::MOV => (operand, dst),
+        class::ALU | class::ALU64 if matches!(insn.op(), alu::NEG | alu::END) => (dst, 0),
+        class::ALU | class::ALU64 => (dst | operand, 0),
+        class::LD if insn.ldimm64() => (0, dst),
+        // Its second half.
+        class::LD if insn.code == 0 => (0, 0),
+        // BPF_LD_ABS and BPF_LD_IND keep every register.
+        class::LD => (ALL, 0),
+        class::LDX => (src, dst),
+        class::ST => (dst, 0),
+        class::STX if insn.mode() == mode::ATOMIC => {
+            let target = atomic_target(insn).map_or(0, bit);
+            match insn.imm {
+                0x100 => (src, target),
+                0xf1 => (dst | src | bit(0), 0),
+                _ => (dst | src, target & !(dst | src)),
+            }
+        }
+        class::STX => (dst | src, 0),
+        _ => match insn.op() {
+            jmp::JA => (0, 0),
+            jmp::EXIT => (bit(0), 0),
+            jmp::CALL => {
+                let n = match insn.imm {
+                    _ if insn.src != 0 => 5,
+                    func::MAP_PUSH_ELEM => 3,
+                    func::MAP_POP_ELEM | func::MAP_PEEK_ELEM => 2,
+                    id => helper_params(id).unwrap_or(5),
+                };
+                (arguments(n), arguments(5) | bit(0))
+            }
+            _ => (dst | operand, 0),
+        },
+    }
+}
+
+/// Whether the instruction at `i` goes on to the one after it in its
+/// function, and where it jumps.
+fn next(insns: &[Insn], i: usize) -> (bool, Option<usize>) {
+    let insn = insns[i];
+    if !insn.jumps() || insn.op() == jmp::CALL {
+        return (true, None);
+    }
+    let target = usize::try_from(i as i64 + insn.jump() + 1).ok();
+    match insn.op() {
+        jmp::EXIT => (false, None),
+        jmp::JA => (false, target),
+        _ => (true, target),
+    }
+}
+
+/// What the instruction at `i` and those after it read, of what `read`
+/// has of them.
+fn read_from(insns: &[Insn], read: &[Mask], i: usize) -> Mask {
+    let (on, target) = next(insns, i);
+    let at = |to: usize| read.get(to).copied().unwrap_or(0);
+    let after = if on { at(i + 1) } else { 0 } | target.map_or(0, at);
+    let (reads, writes) = reads_and_writes(insns[i]);
+    reads | after & !writes
+}
+
+/// The jumps of a program by where they land: those to `to` are
+/// `from[first[to]..first[to + 1]]`.
+struct Landings {
+    first: Vec<u32>,
+    from: Vec<u32>,
+}
+
+impl Landings {
+    fn new(insns: &[Insn]) -> Landings {
+        let jumps = || {
+            (0..insns.len()).filter_map(|i| {
+                let to = next(insns, i).1?;
+                (to < insns.len()).then_some((i, to))
+            })
+        };
+        // Where each one's end, then, as each jump is put before the
+        // last, where they begin.
+        let mut first = vec![0u32; insns.len() + 1];
+        for (_, to) in jumps() {
+            first[to] += 1;
+        }
+        let mut end = 0;
+        for at in &mut first {
+            end += *at;
+            *at = end;
+        }
+        let mut from = vec![0; end as usize];
+        for (i, to) in jumps() {
+            first[to] -= 1;
+            from[first[to] as usize] = i as u32;
+        }
+        Landings { first, from }
+    }
+
+    fn at(&self, to: usize) -> &[u32] {
+        &self.from[self.first[to] as usize..self.first[to + 1] as usize]
+    }
+}
+
+/// The registers read from each instruction on, and how many times an
+/// instruction was looked at to find them.
+///
+/// That is linear in the program, however its jumps go: one is looked at
+/// once, once more if it jumps back, and then only when one of the at most
+/// two it leads to reads more, which each does at most once a register:
+/// `2 + 2 * REGS` times at most. None waits twice, so what waits is no
+/// longer than the program.
+fn reads(insns: &[Insn], landings: &Landings) -> (Vec<Mask>, usize) {
+    // A BPF_LD_IMM64's second half reads and writes nothing here, so what
+    // is before it is read through it.
+    let mut read: Vec<Mask> = vec![0; insns.len()];
+    let mut work: Vec<u32> = Vec::new();
+    let mut waits = vec![false; insns.len()];
+    // Instructions come after those they lead to but where a jump goes
+    // back, so one pass from the end finds all else.
+    for i in (0..insns.len()).rev() {
+        read[i] = read_from(insns, &read, i);
+        if next(insns, i).1.is_some_and(|to| to <= i) {
+            work.push(i as u32);
+            waits[i] = true;
+        }
+    }
+    let mut looked = insns.len();
+    while let Some(i) = work.pop() {
+        let i = i as usize;
+        waits[i] = false;
+        looked += 1;
+        let now = read_from(insns, &read, i);
+        if now == read[i] {
+            continue;
+        }
+        read[i] = now;
+        let before = i.checked_sub(1).filter(|&b| next(insns, b).0);
+        for from in before.map(|b| b as u32).iter().chain(landings.at(i)) {
+            if !std::mem::replace(&mut waits[*from as usize], true) {
+                work.push(*from);
+            }
+        }
+    }
+    (read, looked)
+}
+
+/// For each instruction, the registers forgotten before it: none where no
+/// paths may meet. `starts` are where the functions begin, the main
+/// program's first, where nothing is.
+pub(super) fn forgotten(insns: &[Insn], starts: &[usize]) -> Vec<Mask> {
+    let landings = Landings::new(insns);
+    let (mut read, _) = reads(insns, &landings);
+    let mut called = starts.iter().skip(1).copied().collect::<Vec<_>>();
+    called.sort_unstable();
+    for (i, mask) in read.iter_mut().enumerate() {
+        let after_call = i > 0 && insns[i - 1].jumps() && insns[i - 1].op() == jmp::CALL;
+        // A BPF_JA has nothing forgotten that is not where it lands.
+        let meets = after_call
+            || next(insns, i).1.is_some()
+            || !landings.at(i).is_empty()
+            || called.binary_search(&i).is_ok();
+        *mask = if meets { ALL & !*mask } else { 0 };
+    }
+    read
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn insn(code: u8, dst: u8, src: u8, off: i16, imm: i32) -> Insn {
+        Insn {
+            code,
+            dst,
+            src,
+            off,
+            imm,
+        }
+    }
+
+    /// A 32-bit `BPF_JA` from `i` to `to`.
+    fn goto(i: usize, to: usize) -> Insn {
+        insn(0x06, 0, 0, 0, (to as i64 - i as i64 - 1) as i32)
+    }
+
+    /// The worst program found: `len` instructions, nearly all a chain of
+    /// jumps back, each to the one before it, that ends in a fan of ten
+    /// ways after it, each reading another register. The chain is looked
+    /// at before the ways, and then again for each one's register alone.
+    pub(in super::super) fn chain_back(len: usize) -> Vec<Insn> {
+        const WAYS: usize = 10;
+        let ways = len - 4 * WAYS;
+        let mut p = vec![goto(0, ways - 1), insn(0xbf, 1, 10, 0, 0)];
+        // The fan, the main program's end, and from it to the ways.
+        for _ in 0..WAYS {
+            p.push(insn(0x1d, 1, 1, WAYS as i16 + 1, 0));
+        }
+        p.push(insn(0xb7, 0, 0, 0, 0));
+        p.push(insn(0x95, 0, 0, 0, 0));
+        for way in 0..WAYS {
+            p.push(goto(p.len(), ways + 4 * way + 3));
+        }
+        p.push(goto(p.len(), 1));
+        while p.len() < ways {
+            p.push(goto(p.len(), p.len() - 1));
+        }
+        for reg in 0..WAYS as u8 {
+            // Reads the register and ends; then the way back to that.
+            p.push(insn(0x55, reg, 0, 0, 1));
+            p.push(insn(0xb7, 0, 0, 0, 0));
+            p.push(insn(0x95, 0, 0, 0, 0));
+            p.push(goto(p.len(), p.len() - 3));
+        }
+        p
+    }
+
+    fn check(insns: &[Insn]) -> f64 {
+        let (read, looked) = reads(insns, &Landings::new(insns));
+        // Nothing is left to find.
+        for i in 0..insns.len() {
+            assert_eq!(read[i], read_from(insns, &read, i), "{i}");
+        }
+        assert!(looked <= (2 + 2 * REGS) * insns.len(), "{looked}");
+        looked as f64 / insns.len() as f64
+    }
+
+    /// However a program's jumps go, an instruction is looked at a bounded
+    /// number of times, so that a guest cannot make the pass slow.
+    #[test]
+    fn the_work_is_linear_in_the_program() {
+        let (small, large) = (check(&chain_back(5_000)), check(&chain_back(50_000)));
+        assert!(small > 9.0 && large < small + 1.0, "{small} {large}");
+        // Programs of random jumps, loops among them, and random reads.
+        let mut seed = 1u64;
+        let mut random = |n: usize| {
+            seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+            (seed >> 33) as usize % n
+        };
+        for _ in 0..50 {
+            let len = 2_000;
+            let p: Vec<Insn> = (0..len)
+                .map(|i| {
+                    let reg = random(10) as u8;
+                    let off = (random(len) as i64 - i as i64 - 1) as i16;
+                    match random(4) {
+                        0 => insn(0x15, reg, 0, off, 1),
+                        1 => insn(0x05, 0, 0, off, 0),
+                        2 => insn(0xb7, reg, 0, 0, 0),
+                        _ => insn(0x07, reg, 0, 0, 1),
+                    }
+                })
+                .collect();
+            check(&p);
+        }
+    }
+}

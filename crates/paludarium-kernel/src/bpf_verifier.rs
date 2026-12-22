@@ -64,7 +64,7 @@
 //!   refuses others), so the verifier allows what Linux allows them:
 //!   pointer leaks, uninitialized stack reads and no Spectre sanitizing.
 use crate::bpf_explain::Report;
-use history::{About, Event, History, Written};
+use history::{About, Event, Forgotten, History};
 use paludarium_types::Errno;
 use std::rc::Rc;
 
@@ -74,6 +74,7 @@ mod history;
 mod pins;
 mod rewrite;
 mod scalar;
+mod unread;
 
 use scalar::{Cond, Op, Outcome, Scalar, Width};
 
@@ -1925,9 +1926,9 @@ struct State {
     callers: Vec<Caller>,
     /// What the path did, for an explanation; no part of its identity.
     history: History,
-    /// What the current frame last gave each register, for an explanation;
-    /// no part of its identity.
-    written: Written,
+    /// The registers of the current frame master has forgotten, for an
+    /// explanation; no part of its identity ([`unread`]).
+    forgotten: Forgotten,
 }
 
 impl State {
@@ -2057,7 +2058,7 @@ impl State {
     fn canonical(&self) -> State {
         let mut state = self.clone();
         state.history = History::default();
-        state.written = Written::default();
+        state.forgotten = Forgotten::default();
         state.stack.trim();
         for caller in &mut state.callers {
             caller.stack.trim();
@@ -2467,10 +2468,11 @@ impl Walk {
             subprog: 0,
             callers: Vec::new(),
             history: History::default(),
-            written: Written(regs),
+            forgotten: Forgotten::default(),
         };
         let mut pending: Vec<State> = Vec::new();
         let mut memo = Memo::new(insns);
+        let forgotten = unread::forgotten(insns, &self.starts);
         loop {
             // A state walked before from here: its paths are counted, and
             // left as a path's exit leaves them.
@@ -2508,6 +2510,7 @@ impl Walk {
                 );
             }
             let (at, frame, before) = (state.insn, state.frame(), state.regs);
+            state.forgotten.0 |= forgotten[at];
             let step = match self.step(insns, &mut state, options) {
                 Ok(step) => step,
                 Err(mut refused) => {
@@ -2521,21 +2524,18 @@ impl Walk {
                 Step::Next(next) => {
                     let insn = insns[at];
                     if state.frame() == frame {
-                        let call = insn.code == class::JMP | jmp::CALL && insn.src == 0;
                         let now = state.regs;
                         state
                             .history
-                            .record(at, insn, call, &before, &now, &mut state.written);
+                            .record(at, insn, &before, &now, &mut state.forgotten);
                     }
                     if state.frame() > frame {
                         state.history.push(at, Event::Entered);
                     } else if state.frame() < frame {
-                        state.history.push(at, Event::Returned);
+                        state.history.push(at, Event::Returned(state.regs[0]));
                     }
-                    // A frame begins, or goes on after a call, with nothing
-                    // it gave its registers.
-                    if state.frame() != frame || insn.code == class::JMP | jmp::CALL {
-                        state.written = Written::default();
+                    if state.frame() != frame {
+                        state.forgotten = Forgotten::default();
                     }
                     state.insn = next;
                 }

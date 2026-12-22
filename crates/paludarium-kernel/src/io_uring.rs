@@ -427,6 +427,13 @@ const E2BIG: Errno = Errno(7);
 /// them raises `SIGBUS`, as Linux inserts only the ring's pages.
 struct RingPages {
     size: u64,
+    /// The ring's inode, once a descriptor of the ring maps them.
+    inode: Option<FileStat>,
+}
+/// The `stat` of the ring whose pages a mapping's `source` is, whose inode
+/// is its own.
+pub(crate) fn mapped_stat(source: &(dyn std::any::Any + Send + Sync)) -> Option<FileStat> {
+    source.downcast_ref::<RingPages>()?.inode
 }
 
 impl PageSource for RingPages {
@@ -449,6 +456,19 @@ impl PageSource for RingPages {
     }
     fn linked(&self) -> bool {
         false
+    }
+    fn as_any(&self) -> Option<&(dyn std::any::Any + Send + Sync)> {
+        Some(self)
+    }
+    /// The anonymous inode's name, as `/proc/<pid>/maps` gives it.
+    fn name(&self) -> Option<Vec<u8>> {
+        Some(b"anon_inode:[io_uring]".to_vec())
+    }
+    /// The device and inode the ring's descriptor's `fstat` gives.
+    fn identity(&self) -> (u64, u64) {
+        self.inode.map_or((0, 0), |stat| {
+            (crate::files::Internal::AnonInodes.device(), stat.inode)
+        })
     }
 }
 
@@ -5135,7 +5155,7 @@ fn put(p: &mut [u8], at: usize, value: u32) {
 /// ring's descriptor shares; a page past them raises `SIGBUS`.
 fn ring_pages(c: &Context<'_>, len: u64) -> Result<SharedPages, Errno> {
     let size = len.next_multiple_of(4096);
-    let pages = SharedPages::new().with_source(Arc::new(RingPages { size }));
+    let pages = SharedPages::new().with_source(Arc::new(RingPages { size, inode: None }));
     let meter = c.mem.memory_meter();
     for key in (0..size).step_by(4096) {
         pages.fill(key, &[], meter.as_ref())?;
@@ -6572,6 +6592,15 @@ pub(crate) fn region(
     };
     let pages = match &d.opener {
         Some(keyrings) => pages.with_owner(Arc::new(keyrings.clone())),
+        None => pages,
+    };
+    // The mapping's file is the ring's.
+    let size = pages.source().and_then(|source| source.size());
+    let pages = match size {
+        Some(size) => pages.with_source(Arc::new(RingPages {
+            size,
+            inode: Some(ring.stat),
+        })),
         None => pages,
     };
     Some(Ok(Region { pages, whole }))

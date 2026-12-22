@@ -5398,6 +5398,9 @@ master の動作を確かめており、本物のカーネルとは比べてい�
   名前の後に `(deleted)` が付きます）。たどれるのは、Linux の `proc_map_files_get_link` と同じく最初のユーザー
   名前空間で `CAP_SYS_ADMIN` か `CAP_CHECKPOINT_RESTORE` を持つものだけで（`EPERM`）、
   たどった先のファイルを `open` は `fd` のリンクと同じく開き直します。
+  共有の無名メモリと System V のセグメントもファイルで、読み書きやマッピングはそのメモリの
+  バイトそのものを扱います。`io_uring` や AIO のリング、BPF マップ、perf のバッファは
+  種類のない inode で、`stat` で見え、`O_PATH` でだけ開けます（ほかは `ENXIO`）。
 
 - `timers` は、プロセスの POSIX タイマーを新しいものから順に、Linux の `show_timer`
   と同じ形で並べます。`ID:`（`timer_create` が配ったもの）、`signal:` に与えられたシグナル番号と値

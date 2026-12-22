@@ -127,6 +127,7 @@ mod seccomp_tests;
 mod sem;
 mod seq;
 mod sha256;
+mod shared_memory;
 mod shm;
 mod shmem_account;
 mod snmp;

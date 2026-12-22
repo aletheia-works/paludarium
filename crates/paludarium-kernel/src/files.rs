@@ -8366,9 +8366,11 @@ pub(crate) enum Internal {
     /// The hugetlbfs that `hugetlbfs_init` mounts for its 2 MiB pages, of
     /// `MFD_HUGETLB` memfds.
     Hugetlbfs,
+    /// AIO's, of the files of its rings (`aio_mnt`).
+    Aio,
 }
 impl Internal {
-    const ALL: [Self; 8] = [
+    const ALL: [Self; 9] = [
         Self::Shmem,
         Self::Nsfs,
         Self::Pipefs,
@@ -8377,6 +8379,7 @@ impl Internal {
         Self::Pidfs,
         Self::Secretmem,
         Self::Hugetlbfs,
+        Self::Aio,
     ];
     /// Its device, in `stat`'s encoding (`new_encode_dev`).
     pub(crate) const fn device(self) -> u64 {
@@ -8416,6 +8419,9 @@ pub(crate) fn descriptor_device_in(fs: &dyn FileSystem, d: &Descriptor) -> u64 {
     let any = d.file.as_any();
     if let Some(memfd) = any.and_then(|v| v.downcast_ref::<crate::memfd::Memfd>()) {
         return crate::memfd::device(memfd);
+    }
+    if let Some(inode) = any.and_then(|v| v.downcast_ref::<MappedInode>()) {
+        return inode.device;
     }
     if is_namespace(d) {
         return crate::namespaces::DEVICE;
@@ -10459,6 +10465,71 @@ impl FileHandle for LinkPath {
     }
     fn flags(&self) -> u32 {
         O_PATH | 0o400000
+    }
+    fn set_flags(&self, _: u32) -> Result<(), Errno> {
+        Err(Errno::EBADF)
+    }
+}
+/// The file of a mapping of an inode of no type, as a link of `map_files`
+/// leads to it: a ring of `io_uring` or AIO, a BPF map's values or a perf
+/// buffer. Its inode has no open of its own (`no_open`, `ENXIO`), so only
+/// its `stat`, its device and its name are ever seen, the last two through
+/// `O_PATH`.
+pub(crate) struct MappedInode {
+    stat: FileStat,
+    device: u64,
+    name: Vec<u8>,
+}
+impl MappedInode {
+    /// That of the mapping of `source`, if its inode is one.
+    fn of(source: &dyn paludarium_mmu::PageSource) -> Option<Arc<dyn FileHandle>> {
+        let (device, inode) = source.identity();
+        let stat = if device == Internal::Aio.device() {
+            FileStat {
+                size: source.size().unwrap_or(0),
+                inode,
+                ..anon_inode_stat()
+            }
+        } else if device == Internal::AnonInodes.device() {
+            source
+                .as_any()
+                .and_then(crate::io_uring::mapped_stat)
+                .unwrap_or_else(anon_inode_stat)
+        } else {
+            return None;
+        };
+        Some(Arc::new(Self {
+            stat,
+            device,
+            name: source.name()?,
+        }))
+    }
+}
+impl FileHandle for MappedInode {
+    fn as_any(&self) -> Option<&dyn std::any::Any> {
+        Some(self)
+    }
+    fn read(&self, _: &mut [u8]) -> Result<usize, Errno> {
+        Err(Errno::EBADF)
+    }
+    fn write(&self, _: &[u8]) -> Result<usize, Errno> {
+        Err(Errno::EBADF)
+    }
+    fn seek(&self, _: i64, _: u32) -> Result<u64, Errno> {
+        Err(Errno::EBADF)
+    }
+    fn stat(&self) -> Result<FileStat, Errno> {
+        Ok(self.stat)
+    }
+    fn truncate(&self, _: u64) -> Result<(), Errno> {
+        Err(Errno::EINVAL)
+    }
+    fn flock(&self, _: u32) -> Result<(), Errno> {
+        Err(Errno::EBADF)
+    }
+    /// The mapping's file is open for both (`O_RDWR`).
+    fn flags(&self) -> u32 {
+        2
     }
     fn set_flags(&self, _: u32) -> Result<(), Errno> {
         Err(Errno::EBADF)
@@ -13125,16 +13196,17 @@ fn reopen_descriptor(
     {
         // An open for writing counts as a writer, as through
         // `do_dentry_open`, unlike `memfd_create`'s own descriptor.
-        let device = crate::memfd::device(memfd);
+        let (device, key) = (crate::memfd::device(memfd), memfd.key());
         let file = crate::leases::breaking(c, flags, |c| {
             let caches = &c.files.caches;
             if crate::leases::any(caches) {
-                crate::leases::check(caches, (device, memfd.stat()?.inode), flags)?;
+                crate::leases::check(caches, key, flags)?;
             }
-            crate::page_cache::CoherentFile::with_device(
+            crate::page_cache::CoherentFile::with_key(
                 memfd.reopen(flags)?,
                 Arc::clone(caches),
                 device,
+                Some(key),
             )
             .writing(flags)
         })?;
@@ -14373,6 +14445,9 @@ fn named_target(h: &Holder, d: &Descriptor) -> Result<Vec<u8>, Errno> {
     }
     if let Some(queue) = any.and_then(|v| v.downcast_ref::<crate::mqueue::QueueFile>()) {
         return Ok(queue.link_target());
+    }
+    if let Some(inode) = any.and_then(|v| v.downcast_ref::<MappedInode>()) {
+        return Ok(inode.name.clone());
     }
     // A namespace file names its namespace, as its link in `ns` reads.
     // One opened on a mount of it has the mount's place.

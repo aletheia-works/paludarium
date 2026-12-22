@@ -398,14 +398,32 @@ fn mapped_files(task: &Task) -> Vec<paludarium_mmu::Vma> {
     }
     found
 }
-/// The open file of an ordinary file's mapping, which a link of `map_files`
-/// leads to; `None` for another mapping, such as of shared anonymous memory
-/// or System V shared memory.
+/// The open file of a mapping, which a link of `map_files` leads to: an
+/// ordinary file's, or an inode's of no type ([`super::MappedInode`]);
+/// or shared memory's ([`crate::shared_memory`]); `None` for a mapping of a
+/// hugetlbfs file.
 pub(super) fn mapped_open_file(
     task: &Task,
     vma: &paludarium_mmu::Vma,
 ) -> Option<super::Descriptor> {
-    let source = task.memory()?.vma_source(vma.start)?;
+    let memory = task.memory()?;
+    let source = memory.vma_source(vma.start);
+    let source = match source {
+        Some(source)
+            if !source
+                .as_any()
+                .is_some_and(|any| any.is::<crate::shm::Attachment>()) =>
+        {
+            source
+        }
+        _ => {
+            let file = crate::shared_memory::file(memory.shared_pages(vma.start)?)?;
+            return Some(super::Descriptor::unnamed(std::sync::Arc::new(file), false));
+        }
+    };
+    if let Some(inode) = super::MappedInode::of(&*source) {
+        return Some(super::Descriptor::unnamed(inode, false));
+    }
     let pages = source
         .as_any()?
         .downcast_ref::<crate::page_cache::FilePages>()?;
@@ -419,10 +437,16 @@ pub(super) fn mapped_open_file(
 /// The link's `stat` in `map_files`: 0400, with 0200 when its file is open
 /// for writing, as Linux's `proc_map_files_instantiate` gives it from the
 /// file's `f_mode`, and of size 64. Shared anonymous memory's file is open
-/// for both; another mapping not of an ordinary file is taken as its
-/// `VM_MAYWRITE` tells, which a shared mapping has only when it is.
+/// for both; another mapping not of an ordinary file, as a `shmat`'s, is
+/// taken as its `VM_MAYWRITE` tells, which a shared mapping has only when it
+/// is.
 fn mapped_link_stat(task: &Task, vma: &paludarium_mmu::Vma) -> FileStat {
-    let writes = match mapped_open_file(task, vma) {
+    let shared_memory = |d: &super::Descriptor| {
+        let any = d.file.as_any();
+        any.and_then(|v| v.downcast_ref::<crate::memfd::Memfd>())
+            .is_some_and(|memfd| memfd.memory().is_some())
+    };
+    let writes = match mapped_open_file(task, vma).filter(|d| !shared_memory(d)) {
         Some(d) => d.file.flags() & 3 != 0,
         None => {
             vma.file.as_ref().is_some_and(|file| !file.source)

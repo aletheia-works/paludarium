@@ -52,9 +52,8 @@ const SHMMAX: u64 = u64::MAX - (1 << 24);
 const SHMALL: u64 = u64::MAX - (1 << 24);
 const SHMMNI: usize = 4096;
 const PAGE: u64 = 4096;
-/// The device a segment's file lies on, which `/proc/<pid>/maps` shows:
-/// Linux's internal tmpfs mount, 00:01.
-const DEVICE: u64 = 1;
+/// The device a segment's file lies on, which `/proc/<pid>/maps` shows.
+const DEVICE: u64 = crate::shared_memory::MAPS_DEVICE;
 
 const CAP_IPC_LOCK: u64 = 1 << 14;
 const RLIMIT_MEMLOCK: usize = 8;
@@ -550,6 +549,11 @@ fn shmget(c: &Context<'_>, key: i32, size: u64, flag: i32) -> Result<u64, Errno>
     } else {
         SharedPages::new()
     };
+    if !huge {
+        let path = name.trim_suffix(" (deleted)").as_bytes();
+        let inode = u64::from(id as u32);
+        crate::shared_memory::made(c, &memory, path, inode, size);
+    }
     table.segments.insert(
         ipc::index(id),
         Segment {

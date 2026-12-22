@@ -23324,6 +23324,16 @@ static void ml_follow(const char *label, unsigned char *mapped, size_t length, i
                     printf(" same=%d", again[1] == 0x5a && again[2] == 0xa5);
                     munmap(again, 4096);
                 }
+                /* At the end nothing is read, and a write there makes the
+                   file longer. */
+                long past = pread(fd, &byte, 1, (off_t)length);
+                printf(" past=%ld", past < 0 ? -errno : past);
+                wrote = pwrite(fd, &byte, 1, (off_t)length);
+                printf(" append=%ld", wrote < 0 ? -errno : wrote);
+                got = fstat(fd, &opened);
+                printf(" size=%lld", got ? -1 : (long long)opened.st_size);
+                int seals = fcntl(fd, F_GET_SEALS);
+                printf(" seals=%d", seals < 0 ? -errno : seals);
             }
             close(fd);
         }
@@ -23363,6 +23373,12 @@ static int proc_map_files_links_case(void) {
     unsigned char *values = map < 0 ? MAP_FAILED : mmap(NULL, page, PROT_READ | PROT_WRITE, MAP_SHARED, map, 0);
     if (values == MAP_FAILED) printf("bpf: errno=%d\n", errno);
     else ml_follow("bpf", values, page, 0);
+    /* PERF_TYPE_SOFTWARE, PERF_COUNT_SW_DUMMY, and its size. */
+    uint32_t event[32] = {1, 128, 9};
+    int counter = (int)syscall(SYS_perf_event_open, event, 0, -1, -1, 0L);
+    unsigned char *buffer = counter < 0 ? MAP_FAILED : mmap(NULL, 2 * page, PROT_READ | PROT_WRITE, MAP_SHARED, counter, 0);
+    if (buffer == MAP_FAILED) printf("perf: errno=%d\n", errno);
+    else ml_follow("perf", buffer, 2 * page, 0);
     return 0;
 }
 /* The proc-arch-status case: /proc/<pid>/arch_status (0444, of a process

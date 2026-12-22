@@ -202,6 +202,8 @@ impl Limits {
 /// names its file.
 struct RingPages {
     size: u64,
+    /// The number of its inode, on AIO's own pseudo file system.
+    inode: u64,
     /// The keyrings of the credentials of the thread that set the context
     /// up, which the ring's own file keeps (`f_cred`).
     _opener: crate::keys::Keyrings,
@@ -234,6 +236,9 @@ impl PageSource for RingPages {
     }
     fn name(&self) -> Option<Vec<u8>> {
         Some(b"/[aio] (deleted)".to_vec())
+    }
+    fn identity(&self) -> (u64, u64) {
+        (crate::files::Internal::Aio.device(), self.inode)
     }
     fn open_file(&self) -> usize {
         std::ptr::from_ref(self) as usize
@@ -985,6 +990,7 @@ fn setup(c: &mut Context<'_>, nr_events: u32, ctxp: u64) -> Result<u64, Errno> {
     let nr_events = ((mmap_size - HEADER_BYTES) / EVENT_BYTES) as u32;
     let source = Arc::new(RingPages {
         size: mmap_size,
+        inode: crate::files::anonymous_inode(),
         _opener: c.group.keyrings(c.tid),
     });
     let shared = SharedPages::new().with_source(source.clone());

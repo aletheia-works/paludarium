@@ -1027,15 +1027,30 @@ impl PageCaches {
         meter: Option<Arc<MemoryMeter>>,
         size: u64,
     ) -> Arc<FileCache> {
+        self.cache_in(key, meter, size, None)
+    }
+    /// [`Self::cache`], in `own` if the file has its bytes there, in memory
+    /// it shows other mappings too, with the device and inode its mappings
+    /// show.
+    pub(crate) fn cache_in(
+        self: &Arc<Self>,
+        key: Key,
+        meter: Option<Arc<MemoryMeter>>,
+        size: u64,
+        own: Option<(SharedPages, Key)>,
+    ) -> Arc<FileCache> {
         let mut files = self.files.lock().unwrap_or_else(PoisonError::into_inner);
         if let Some(cache) = files.get(&key).and_then(Weak::upgrade) {
             return cache;
         }
         files.retain(|_, cache| cache.strong_count() > 0);
         self.live.fetch_add(1, Ordering::SeqCst);
+        let in_place = own.is_some();
+        let (pages, shown) = own.unwrap_or_else(|| (SharedPages::new(), key));
         let cache = Arc::new(FileCache {
-            key,
-            pages: SharedPages::new(),
+            shown,
+            in_place,
+            pages,
             writer: Mutex::new(None),
             size: Arc::new(FileSize::new(size)),
             shrinks: Mutex::default(),
@@ -1175,8 +1190,11 @@ impl PageCaches {
 /// The page cache of one file: its pages, keyed by file offset, and the
 /// handle they are written back through.
 pub(crate) struct FileCache {
-    /// The device and inode of the file.
-    key: Key,
+    /// The device and inode its mappings show.
+    shown: Key,
+    /// The pages are where the file has its bytes, which its handles write
+    /// themselves.
+    in_place: bool,
     pages: SharedPages,
     /// A handle open for writing, from the first mapping that may write.
     writer: Mutex<Option<Arc<dyn FileHandle>>>,
@@ -1313,7 +1331,9 @@ impl FileCache {
     /// The file got `data` at `offset`.
     fn wrote(&self, offset: u64, data: &[u8]) {
         self.size.grow_to(offset.saturating_add(data.len() as u64));
-        self.pages.store(offset, data);
+        if !self.in_place {
+            self.pages.store(offset, data);
+        }
     }
     /// The file went from `old` bytes to `size`: what lay past the end reads
     /// as zeros if it grows again.
@@ -1442,10 +1462,12 @@ impl paludarium_mmu::PageSource for FilePages {
         Some(name)
     }
     fn identity(&self) -> (u64, u64) {
-        self.cache.key
+        self.cache.shown
     }
+    /// Shared memory's is told apart by the memory, as every mapping of it
+    /// is.
     fn futex_file(&self) -> bool {
-        true
+        !self.cache.in_place
     }
     fn open_file(&self) -> usize {
         Arc::as_ptr(&self.file).cast::<()>() as usize
@@ -1661,11 +1683,21 @@ impl CoherentFile {
         caches: Arc<PageCaches>,
         device: u64,
     ) -> Self {
+        Self::with_key(inner, caches, device, None)
+    }
+    /// [`Self::with_device`], with the `key` of the file if its `stat` does
+    /// not tell it.
+    pub(crate) fn with_key(
+        inner: Arc<dyn FileHandle>,
+        caches: Arc<PageCaches>,
+        device: u64,
+        key: Option<Key>,
+    ) -> Self {
         let file = CoherentFile {
             inner,
             caches,
             device: Device::Fixed(device),
-            key: OnceLock::new(),
+            key: key.map_or_else(OnceLock::new, |key| OnceLock::from(Some(key))),
             write: None,
             writer: None,
             read: None,
@@ -1691,7 +1723,11 @@ impl CoherentFile {
                 (
                     Arc::downgrade(&self.inner),
                     self.device.copy(),
-                    OnceLock::new(),
+                    self.key
+                        .get()
+                        .copied()
+                        .flatten()
+                        .map_or_else(OnceLock::new, OnceLock::from),
                 ),
             );
     }

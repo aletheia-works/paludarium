@@ -2505,6 +2505,8 @@ pub struct SharedPages {
     /// What the memory charges against overcommit while it lives
     /// ([`Self::charged`]).
     _charge: Option<Arc<ShmemCharge>>,
+    /// What the kernel keeps of the memory's file ([`Self::file`]).
+    file: Arc<OnceLock<Arc<dyn std::any::Any + Send + Sync>>>,
 }
 
 /// Whether a `userfaultfd` ever registered memory for read-write protection
@@ -2533,7 +2535,38 @@ impl SharedPages {
             _owner: None,
             source: None,
             _charge: None,
+            file: Arc::default(),
         }
+    }
+    /// What the kernel keeps of the file the memory is, which every clone
+    /// shares: set once, for memory whose file can be opened again (shared
+    /// anonymous memory, a System V segment). It must not hold the memory,
+    /// which holds it.
+    #[must_use]
+    pub fn file(&self) -> &OnceLock<Arc<dyn std::any::Any + Send + Sync>> {
+        &self.file
+    }
+    /// The same memory by itself, as its file holds it: keeping no owner
+    /// alive and with no source.
+    #[must_use]
+    pub fn alone(&self) -> Self {
+        SharedPages {
+            _owner: None,
+            source: None,
+            ..self.clone()
+        }
+    }
+    /// The keys in `[start, end)` whose pages have contents, in order.
+    #[must_use]
+    pub fn keys_in(&self, start: u64, end: u64) -> Vec<u64> {
+        if end <= start {
+            return Vec::new();
+        }
+        self.lock()
+            .range(start..end)
+            .filter(|(_, frame)| frame.get().is_some())
+            .map(|(&key, _)| key)
+            .collect()
     }
     /// The same memory, charging `pages` to `charges` until the last of its
     /// clones goes, as a shmem file's charge lasts until its inode is
@@ -10805,6 +10838,12 @@ impl MemoryView {
             .unwrap_or_else(PoisonError::into_inner)
             .vma_from(addr)?;
         vma.file.filter(|file| file.source).and(source)
+    }
+    /// The shared memory a mapping shows at `addr` ([`SharedPages::alone`]),
+    /// if a shared mapping holds it.
+    #[must_use]
+    pub fn shared_pages(&self, addr: u64) -> Option<SharedPages> {
+        self.with_data(|data| data.shared_at(addr).map(|shared| shared.pages.alone()))?
     }
     /// Runs `f` on the space, if it still lives, under its locks.
     fn with_data<T>(&self, f: impl FnOnce(&AddressSpaceData) -> T) -> Option<T> {

@@ -3322,6 +3322,14 @@ fn sys_mmap(c: &mut Context<'_>, a: [u64; 6]) -> Outcome {
             if noexec {
                 c.mem.set_no_exec(a, end - a.0);
             }
+            // Shared anonymous memory is a file of its own.
+            if shared
+                && file.is_none()
+                && let Some(memory) = c.mem.view().shared_pages(a.0)
+            {
+                let inode = memory.id();
+                crate::shared_memory::made(c, &memory, b"/dev/zero", inode, end - a.0);
+            }
             if flags & MAP_LOCKED != 0
                 && let Some(lock) = lock
             {
@@ -3542,8 +3550,18 @@ fn file_cache(
     file: &std::sync::Arc<dyn FileHandle>,
 ) -> Result<std::sync::Arc<crate::page_cache::FileCache>, Errno> {
     let stat = file.stat()?;
+    let meter = c.mem.memory_meter();
+    // Shared memory's file has its bytes in the memory.
+    if let Some(memfd) = file
+        .as_any()
+        .and_then(|v| v.downcast_ref::<crate::memfd::Memfd>())
+        && let Some(memory) = memfd.memory()
+    {
+        let caches = &c.files.caches;
+        return Ok(caches.cache_in(memfd.key(), meter, stat.size, Some(memory)));
+    }
     let key = (crate::files::descriptor_device(c, d), stat.inode);
-    Ok(c.files.caches.cache(key, c.mem.memory_meter(), stat.size))
+    Ok(c.files.caches.cache(key, meter, stat.size))
 }
 /// Whether a mapping of a `memfd_secret` file meets `[start, end)`: Linux's
 /// `get_user_pages` refuses its pages (`check_vma_flags`), and its file has

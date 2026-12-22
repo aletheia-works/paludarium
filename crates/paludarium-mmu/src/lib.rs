@@ -2589,8 +2589,12 @@ impl SharedPages {
         let Some(end) = self.end.get() else {
             return;
         };
-        let spaces = end.spaces.lock().unwrap_or_else(PoisonError::into_inner);
-        let spaces: Vec<_> = spaces.iter().filter_map(Weak::upgrade).collect();
+        // The list's lock goes before a space's is taken: an access takes
+        // them the other way around ([`MemoryEnd::size_for`]).
+        let spaces: Vec<_> = {
+            let spaces = end.spaces.lock().unwrap_or_else(PoisonError::into_inner);
+            spaces.iter().filter_map(Weak::upgrade).collect()
+        };
         for space in spaces {
             // The lock waits for the stores that take it, and moving the
             // epoch on for those that do not.
@@ -13486,6 +13490,42 @@ mod tests {
         for space in [&space, &child] {
             assert_eq!(space.read_u64(last).unwrap(), 0);
         }
+    }
+
+    /// Making shared memory shorter waits for a space's lock without holding
+    /// the list of the spaces, which a thread that has that lock takes on an
+    /// access to such a page.
+    #[test]
+    fn making_shared_memory_shorter_holds_no_list_as_it_waits_for_a_space() {
+        let space = AddressSpace::new();
+        let at = space
+            .map_shared(None, PAGE_SIZE, Prot::READ_WRITE, MappingKind::Anonymous)
+            .unwrap();
+        let pages = SharedPages::new();
+        space
+            .share_pages(at, PAGE_SIZE, &pages, 0, SharedWrites::Allowed)
+            .unwrap();
+        pages.end_at(Arc::new(FileSize::new(PAGE_SIZE)));
+        space.write_u64(at, 7).unwrap();
+        let end = pages.end.get().unwrap();
+        let held = lock_data(&space.data);
+        let before = Arc::strong_count(&space.data);
+        std::thread::scope(|scope| {
+            scope.spawn(|| pages.shortened());
+            let by = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            let until = |done: &dyn Fn() -> bool| {
+                while !done() && std::time::Instant::now() < by {
+                    std::thread::yield_now();
+                }
+                done()
+            };
+            // The other thread has found the space, whose lock is held here.
+            let found = until(&|| Arc::strong_count(&space.data) > before);
+            let free = until(&|| end.spaces.try_lock().is_ok());
+            drop(held);
+            assert!(found);
+            assert!(free, "the list is held");
+        });
     }
 
     /// Threads of two spaces that keep reading and writing shared memory,

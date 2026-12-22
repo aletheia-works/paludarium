@@ -300,10 +300,10 @@ impl TerminalInfo {
     }
 }
 
-/// Facilities the emulator needs from its host.
 /// A stop armed by [`Host::arm_stop`]: dropping it takes the stop back.
 pub trait ArmedStop: Send {}
 
+/// Facilities the emulator needs from its host.
 pub trait Host: Send + Sync {
     /// Starts one native execution worker; wasm guest Workers are connected by the wasm host.
     fn spawn_thread(&self, task: Box<dyn FnOnce() + Send>) -> Result<Box<dyn ThreadHandle>, Errno> {

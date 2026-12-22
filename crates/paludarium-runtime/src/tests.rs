@@ -147,6 +147,37 @@ fn kill_reaches_a_guest_that_runs_without_end() {
     assert_eq!(result, Ok(Ok(ExitStatus::Signaled(signal::SIGKILL))));
 }
 
+/// A kill reaches every thread of the guest, each in a run without end:
+/// one beside a main thread that runs without end too, and one whose main
+/// thread has exited.
+#[test]
+fn kill_reaches_every_thread_that_runs_without_end() {
+    // clone(CLONE_VM | CLONE_FS | CLONE_FILES | CLONE_SIGHAND |
+    // CLONE_THREAD, 0, 0, 0, 0); test eax, eax; jz spin;
+    let start = [
+        0xb8, 0x38, 0, 0, 0, 0xbf, 0x00, 0x0f, 0x01, 0x00, 0x31, 0xf6, 0x31, 0xd2, 0x45, 0x31,
+        0xd2, 0x4d, 0x31, 0xc0, 0x0f, 0x05, 0x85, 0xc0, 0x74, 0x09,
+    ];
+    // The main thread: `jmp .` (padded), or exit(0) of the thread alone.
+    let spin = [0xeb, 0xfe, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90];
+    let exit = [0xb8, 0x3c, 0, 0, 0, 0x31, 0xff, 0x0f, 0x05];
+    for main in [spin, exit] {
+        // spin: jmp .
+        let code = [&start[..], &main[..], &[0xeb, 0xfe]].concat();
+        let host = Arc::new(RecordingHost::new());
+        let s = Arc::new(session(&code, host).with_budget(u64::MAX));
+        let (done, finished) = std::sync::mpsc::channel();
+        {
+            let s = Arc::clone(&s);
+            std::thread::spawn(move || done.send(s.run()));
+        }
+        std::thread::sleep(Duration::from_millis(50));
+        s.kill();
+        let result = finished.recv_timeout(Duration::from_secs(20));
+        assert_eq!(result, Ok(Ok(ExitStatus::Signaled(signal::SIGKILL))));
+    }
+}
+
 /// A deadline task's run is to end as its runtime runs out: the host is
 /// asked for a timer at most the runtime away, as Linux arms `HRTICK_DL`.
 #[test]

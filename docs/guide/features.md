@@ -1396,6 +1396,13 @@ kernel.
   refuses the first five options both ways with `EOPNOTSUPP`, as Linux
   takes them only on AF_UNIX.
 
+- Some options of an AF_UNIX socket need a capability in the user namespace
+  that owns its network namespace, and are `EPERM` without it:
+  `SO_SNDBUFFORCE` and `SO_RCVBUFFORCE` need `CAP_NET_ADMIN`; `SO_MARK`, and
+  an `SO_PRIORITY` outside 0 to 6, `CAP_NET_ADMIN` or `CAP_NET_RAW`. Turning
+  `SO_DEBUG` on needs `CAP_NET_ADMIN` in the first user namespace, and is
+  `EACCES` without it. A negative `SO_BUSY_POLL` is `EINVAL`.
+
 - `SO_RCVTIMEO` and `SO_SNDTIMEO` (and their `_NEW` forms) limit how long a
   blocking `recv`, `read`, `send` or `write` on the socket waits, as on
   Linux: past the limit it gives `EAGAIN`, or what it moved, and

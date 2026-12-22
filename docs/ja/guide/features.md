@@ -1203,6 +1203,13 @@ master の動作を確かめており、本物のカーネルとは比べてい�
   `SO_PASSRIGHTS` と `SO_INQ` を引き継ぎます。inet のソケットでは、Linux が AF_UNIX でしか
   受け付けないので、`SO_INQ` を除く 5 つは設定も読み出しも `EOPNOTSUPP` です。
 
+- AF_UNIX のソケットのオプションには、そのネットワーク名前空間を持つユーザー名前空間での
+  ケーパビリティが要るものがあり、なければ `EPERM` です。`SO_SNDBUFFORCE` と
+  `SO_RCVBUFFORCE` には `CAP_NET_ADMIN` が、`SO_MARK` と、0 から 6 までにない
+  `SO_PRIORITY` には `CAP_NET_ADMIN` か `CAP_NET_RAW` が要ります。`SO_DEBUG` を有効に
+  するには最初のユーザー名前空間での `CAP_NET_ADMIN` が要り、なければ `EACCES` です。負の
+  `SO_BUSY_POLL` は `EINVAL` です。
+
 - `SO_RCVTIMEO` と `SO_SNDTIMEO`（と `_NEW` の形）は、Linux と同じく、そのソケットでの
   `recv`、`read`、`send`、`write` が待つ時間を限ります。限りを過ぎると `EAGAIN`、または
   そこまでに動かした分を返し、`MSG_WAITALL` もそこで止まります。0 の `timeval` は

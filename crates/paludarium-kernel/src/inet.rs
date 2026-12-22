@@ -2327,9 +2327,10 @@ impl Network {
     /// For IPv4 through a device `oif` other than 0, as
     /// `ip_route_output_key_hash_rcu` takes it with a device named: an
     /// address of the device's (`inet_select_addr`) of link scope to a local
-    /// group or the limited broadcast address, of any scope to another
-    /// group, and to an address no route through it takes, on link; else
-    /// its route's; 0.0.0.0 for none of these.
+    /// group or the limited broadcast address, of the flow's scope
+    /// (`keys.scope`) to another group, and to an address no route through
+    /// it of that scope takes, on link; else its route's; 0.0.0.0 for none
+    /// of these.
     ///
     /// For IPv6, its route's through the device, if one is named
     /// (`ip6_route_get_saddr`), looked up strictly, as no source is chosen
@@ -2341,7 +2342,7 @@ impl Network {
         keys: crate::multipath::Flow,
         now: Option<u64>,
     ) -> IpAddr {
-        use crate::interface::{SCOPE_LINK, SCOPE_UNIVERSE};
+        use crate::interface::SCOPE_LINK;
         let order = self.devices().order();
         let addresses = self.addresses_at(now);
         if let (IpAddr::V4(ip), Ok(index)) = (plain(to.ip()), i32::try_from(oif))
@@ -2351,9 +2352,9 @@ impl Network {
             let picked = if local_group {
                 addresses.select4(index, None, SCOPE_LINK, &order)
             } else if ip.is_multicast() {
-                addresses.select4(index, None, SCOPE_UNIVERSE, &order)
+                addresses.select4(index, None, keys.scope, &order)
             } else {
-                match addresses.lookup4_flow(ip, 0, oif) {
+                match addresses.lookup4_scoped(ip, keys.scope, oif) {
                     Ok(route) => addresses.source4(&route, ip, &order),
                     Err(_) => addresses.select4(index, None, SCOPE_LINK, &order),
                 }
@@ -5378,7 +5379,8 @@ impl InetSocket {
             .kept6(route, to, source, through, keys, self.now());
         match route {
             Dest::Here(to) => {
-                let from = self.datagram_source(s, to, oif, options)?;
+                let from =
+                    self.datagram_source(s, (to, oif, options.route_scope(false)), options)?;
                 let name = name(from);
                 self.ports().connect(&self.this, name, Some(to));
                 s.bound = Some(name);
@@ -5390,7 +5392,8 @@ impl InetSocket {
             // from, which Linux's `__mkroute_output` takes from no
             // loopback address (`EINVAL`).
             Dest::Veth(index, cast) => {
-                let from = self.datagram_source(s, to, oif, options)?;
+                let from =
+                    self.datagram_source(s, (to, oif, options.route_scope(false)), options)?;
                 if to.is_ipv6() && from.ip().is_unspecified() {
                     return Err(EADDRNOTAVAIL);
                 }
@@ -5544,12 +5547,11 @@ impl InetSocket {
     /// leaves from: this socket's port, on the address it is bound to, or
     /// else, bound to none or to one it sends from the route's source
     /// instead of, `IP_MULTICAST_IF`'s to an IPv4 group, or the route's
-    /// source address.
+    /// source address, looked up at `scope` (`flowi4_scope`).
     fn datagram_source(
         &self,
         s: &mut State,
-        to: SocketAddr,
-        oif: u32,
+        (to, oif, scope): (SocketAddr, u32, u8),
         options: &Options,
     ) -> Result<SocketAddr, Errno> {
         let bound = self.autobind(s, options)?;
@@ -5559,7 +5561,10 @@ impl InetSocket {
             if group && !address.is_unspecified() {
                 IpAddr::V4(address)
             } else {
-                let keys = crate::multipath::Flow::socket(FLOW_UDP, bound.port(), to.port());
+                let keys = crate::multipath::Flow {
+                    scope,
+                    ..crate::multipath::Flow::socket(FLOW_UDP, bound.port(), to.port())
+                };
                 self.network.source_through(to, oif, keys, self.now())
             }
         } else {
@@ -5940,7 +5945,8 @@ impl InetSocket {
             if !v6 && bytes.len() > 65_535 {
                 return Err(EMSGSIZE);
             }
-            let from = self.datagram_source(&mut s, plain_to, oif, &options)?;
+            let scope = options.route_scope(dont_route);
+            let from = self.datagram_source(&mut s, (plain_to, oif, scope), &options)?;
             if v6 && from.ip().is_unspecified() {
                 return Err(EADDRNOTAVAIL);
             }
@@ -6138,7 +6144,8 @@ impl InetSocket {
                 return Err(EMSGSIZE);
             }
             sendable(&mut s)?;
-            let from = self.datagram_source(&mut s, dest, oif, &options)?;
+            let scope = options.route_scope(dont_route);
+            let from = self.datagram_source(&mut s, (dest, oif, scope), &options)?;
             let hold = copied(dest.is_ipv6(), mtu, segment)?;
             fits(dest.is_ipv6(), mtu)?;
             if corks {

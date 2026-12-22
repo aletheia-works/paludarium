@@ -8233,6 +8233,61 @@ fn a_socket_that_does_not_route_takes_no_gateway() {
     assert_eq!(f.ret(42, [tcp, far, 16, 0, 0, 0]), unreachable);
 }
 
+/// Through a device named, a socket that does not route finds no route by
+/// way of a gateway, so it goes on link from an address of the device's of
+/// link scope (`ip_route_output_key_hash_rcu`'s `inet_select_addr(dev_out,
+/// 0, RT_SCOPE_LINK)`), not from the gateway route's preferred source.
+#[test]
+fn a_socket_that_does_not_route_through_a_device_leaves_from_its_link_address() {
+    let mut p = PathLost::new();
+    let ns = p.ns_a;
+    p.address(ns, 1000, 5, true);
+    let f = &mut p.f;
+    enter(f, ns);
+    // 10.9.0.0/16 via 10.0.0.2 from 10.0.0.5, out through va.
+    let attribute = |kind: u16, value: &[u8]| {
+        let mut out = (4 + value.len() as u16).to_le_bytes().to_vec();
+        out.extend(kind.to_le_bytes());
+        out.extend(value);
+        out
+    };
+    let mut route = vec![2, 16, 0, 0, 254, 3, 0, 1, 0, 0, 0, 0];
+    route.extend(attribute(1, &[10, 9, 0, 0]));
+    route.extend(attribute(5, &[10, 0, 0, 2]));
+    route.extend(attribute(4, &1000u32.to_le_bytes()));
+    route.extend(attribute(7, &[10, 0, 0, 5]));
+    let netlink = f.ret(41, [16, 3, 0, 0, 0, 0]);
+    let len = netlink_request(f, DATA, 24, 0x605, 1, &route);
+    assert_eq!(f.ret(44, [netlink, DATA, len, 0, 0, 0]), len);
+    assert_eq!(netlink_replies(f, netlink)[0].4[..4], [0; 4]);
+    let mut far = [0u8; 16];
+    far[0] = 2;
+    far[2..4].copy_from_slice(&9u16.to_be_bytes());
+    far[4..8].copy_from_slice(&[10, 9, 0, 5]);
+    f.mem.write(GuestAddr(DATA + 0x500), &far).unwrap();
+    let source = |f: &mut Fixture, dont_route: i32| {
+        let udp = f.ret(41, [2, 2, 0, 0, 0, 0]);
+        f.mem
+            .write(GuestAddr(DATA + 0x280), &1000i32.to_le_bytes())
+            .unwrap();
+        assert_eq!(f.ret(54, [udp, 1, 62, DATA + 0x280, 4, 0]), 0);
+        f.mem
+            .write(GuestAddr(DATA + 0x280), &dont_route.to_le_bytes())
+            .unwrap();
+        assert_eq!(f.ret(54, [udp, 1, 5, DATA + 0x280, 4, 0]), 0);
+        assert_eq!(f.ret(42, [udp, DATA + 0x500, 16, 0, 0, 0]), 0);
+        f.mem
+            .write(GuestAddr(DATA + 0x5c0), &16u32.to_le_bytes())
+            .unwrap();
+        assert_eq!(f.ret(51, [udp, DATA + 0x580, DATA + 0x5c0, 0, 0, 0]), 0);
+        let mut name = [0u8; 16];
+        f.mem.read(GuestAddr(DATA + 0x580), &mut name).unwrap();
+        [name[4], name[5], name[6], name[7]]
+    };
+    assert_eq!(source(f, 0), [10, 0, 0, 5]);
+    assert_eq!(source(f, 1), [10, 0, 0, 1]);
+}
+
 /// A connection whose peer's address goes loses what it sends, as Linux's
 /// does, which the peer drops (`ip_route_input_slow` with forwarding off),
 /// and times out at its user timeout with `ETIMEDOUT`, the peer having had

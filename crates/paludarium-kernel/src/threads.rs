@@ -3850,7 +3850,7 @@ impl Kernel {
         // SIGCONT goes through the process table all the same: under its lock
         // it comes wholly before or after a stop another thread starts, and
         // the parent hears of the continue ([`crate::Processes::job_stop`]).
-        if process == caller && number != 18 {
+        if process == caller && number != crate::processes::SIGCONT {
             return self.group.send(target, number, space.number(caller), uid);
         }
         let signal = signals::PendingSignal {

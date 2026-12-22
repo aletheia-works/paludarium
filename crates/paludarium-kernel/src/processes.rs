@@ -266,7 +266,7 @@ impl Drop for TaskCharge {
 }
 
 const SIGHUP: i32 = 1;
-const SIGCONT: i32 = 18;
+pub(crate) const SIGCONT: i32 = 18;
 const SIGSTOP: i32 = 19;
 /// RLIMIT_CPU ... RLIMIT_RTTIME.
 pub(crate) const RLIMITS: usize = 16;

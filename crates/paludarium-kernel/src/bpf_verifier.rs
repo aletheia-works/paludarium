@@ -375,7 +375,7 @@ enum Member {
 /// a pointer.
 pub(crate) struct MapMember(pub(crate) &'static str, pub(crate) u32, u32, bool);
 
-/// `struct bpf_map` on x86-64 as Linux master lays it out (v7.4-rc7), the
+/// `struct bpf_map` on x86-64 as Linux master lays it out (v7.4), the
 /// one place the emulator keeps it: the members up to the name, which a
 /// program may read ([`map_member`]) and [`crate::bpf`] fills
 /// (`Map::prog_struct`), with no hole between two, and its size

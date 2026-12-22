@@ -24653,6 +24653,14 @@ static int nsy_inner(const char *self) {
     RM("cwd", stat(nsy_path("b/self/cwd"), &st));
     RM("mounts", stat(nsy_path("b/mounts"), &st));
     RM("uptime", stat(nsy_path("b/uptime"), &st));
+    /* `..` comes after the link before it, which is not followed. */
+    RM("up", stat(nsy_path("b/self/../self"), &st));
+    RM("cwd-up", stat(nsy_path("b/self/cwd/.."), &st));
+    RM("root-up", lstat(nsy_path("b/self/root/.."), &st));
+    /* No name is made, removed or renamed through such a link. */
+    RM("mkdir", mkdir(nsy_path("b/self/cwd/nsy-made"), 0755));
+    RM("unlink", unlink(nsy_path("b/self/cwd/nsy-made")));
+    RM("rename", rename(nsy_path("b/self/cwd/nsy-made"), nsy_path("m/renamed")));
     RM("own", stat("/proc/self/status", &st));
     RM("unmount", umount2(b, MNT_DETACH));
     printf("\n");

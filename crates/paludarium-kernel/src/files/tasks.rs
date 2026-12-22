@@ -100,11 +100,11 @@ pub(super) fn entered(c: &Context<'_>, task: &Task, path: &TaskPath) -> Result<(
 fn shown_to(c: &Context<'_>, task: &Task, least: u32) -> bool {
     let options = crate::proc_mounts::options(c.files);
     if options.hidepid == crate::proc_mounts::HIDEPID_NOT_PTRACEABLE {
-        return task.may_access(c, false);
+        return task.may_access(c);
     }
     options.hidepid < least
         || crate::permissions::in_group(&c.process.credentials, options.gid)
-        || task.may_access(c, false)
+        || task.may_access(c)
 }
 /// Thread `tid` of process `pid` (a path under `task` when `thread` is
 /// set) with what /proc shows of it to thread `reader`; `None` for a
@@ -251,15 +251,24 @@ impl Task {
     }
     /// Whether the reader may see the task's memory and links, as Linux's
     /// `ptrace_may_access` in read mode decides: its own process, or what
-    /// [`crate::credentials::Credentials::may_read_task`] allows, `real`
-    /// being `environ`'s `PTRACE_MODE_REALCREDS`.
-    fn may_access(&self, c: &Context<'_>, real: bool) -> bool {
+    /// [`crate::credentials::Credentials::may_read_task`] allows with the
+    /// filesystem IDs.
+    fn may_access(&self, c: &Context<'_>) -> bool {
         self.pid == c.process.pid
             || c.process.credentials.may_read_task(
                 &self.public.credentials,
                 (self.view.dumpable.user(), &self.view.exec_user),
-                real,
+                false,
             )
+    }
+    /// Whether the reader may see the task's memory, as Linux's `mm_access`
+    /// in read mode decides: its own, that of a task [`Self::may_access`]
+    /// lets it read, and any with `CAP_PERFMON` or `CAP_SYS_ADMIN` in the
+    /// first user namespace.
+    fn may_see_memory(&self, c: &Context<'_>) -> bool {
+        self.memory().is_some_and(|memory| memory.is_of(c.mem))
+            || self.may_access(c)
+            || c.process.credentials.perfmon_capable()
     }
 }
 
@@ -285,8 +294,8 @@ pub(super) fn check(c: &Context<'_>, task: &Task, entry: TaskEntry) -> Result<()
         {
             Err(Errno(3)) // ESRCH
         }
-        TaskEntry::Environ if !task.may_access(c, true) => Err(Errno::EACCES),
-        TaskEntry::Auxv if !task.may_access(c, false) => Err(Errno::EACCES),
+        TaskEntry::Environ if !task.may_see_memory(c) => Err(Errno::EACCES),
+        TaskEntry::Auxv if !task.may_see_memory(c) => Err(Errno::EACCES),
         TaskEntry::Descriptors | TaskEntry::MappedFiles => {
             descriptors_permission(c, task, crate::permissions::MAY_READ)
         }
@@ -301,22 +310,22 @@ pub(super) fn check(c: &Context<'_>, task: &Task, entry: TaskEntry) -> Result<()
         // `proc_fd_access_allowed` checks.
         TaskEntry::Descriptor(_) => {
             descriptors_permission(c, task, crate::permissions::MAY_EXEC)?;
-            if task.may_access(c, false) {
+            if task.may_access(c) {
                 Ok(())
             } else {
                 Err(Errno::EACCES)
             }
         }
-        TaskEntry::DescriptorInfos | TaskEntry::DescriptorInfo(_) if !task.may_access(c, false) => {
+        TaskEntry::DescriptorInfos | TaskEntry::DescriptorInfo(_) if !task.may_access(c) => {
             Err(Errno::EACCES)
         }
         // Without memory, `proc_mem_open` has no mm and checks nothing.
-        TaskEntry::Maps(_) if task.memory().is_some() && !task.may_access(c, false) => {
+        TaskEntry::Maps(_) if task.memory().is_some() && !task.may_see_memory(c) => {
             Err(Errno::EACCES)
         }
-        TaskEntry::Pagemap if !task.may_access(c, false) => Err(Errno::EACCES),
+        TaskEntry::Pagemap if !task.may_see_memory(c) => Err(Errno::EACCES),
         TaskEntry::Exe | TaskEntry::Cwd | TaskEntry::Root | TaskEntry::Namespace(_)
-            if !task.may_access(c, false) =>
+            if !task.may_access(c) =>
         {
             Err(Errno::EACCES)
         }
@@ -335,13 +344,12 @@ fn descriptors_permission(c: &Context<'_>, task: &Task, mask: u32) -> Result<(),
     crate::permissions::permission(&c.process.credentials, &stat, mask)
 }
 /// Whether the reader may see the task's mappings in `map_files` (`EACCES`),
-/// as Linux's `mm_access` decides: those of its own memory, those of a task
-/// it may read, and one without memory, which has none.
+/// ([`Task::may_see_memory`]); one without memory has none to refuse.
 pub(super) fn may_list_mapped(c: &Context<'_>, task: &Task) -> Result<(), Errno> {
-    match task.memory() {
-        Some(memory) if !memory.is_of(c.mem) && !task.may_access(c, false) => Err(Errno::EACCES),
-        _ => Ok(()),
+    if task.memory().is_some() && !task.may_see_memory(c) {
+        return Err(Errno::EACCES);
     }
+    Ok(())
 }
 /// Whether the caller may follow a link of `map_files`: with CAP_SYS_ADMIN
 /// or CAP_CHECKPOINT_RESTORE in the first user namespace, as Linux's
@@ -2030,7 +2038,7 @@ pub(crate) fn namespace_of(
         entry: TaskEntry::Namespace(entry),
     };
     let task = find(c, &path).map_err(|_| ESRCH)?;
-    if !task.may_access(c, false) {
+    if !task.may_access(c) {
         return Err(Errno::EACCES);
     }
     if !task.holds() {

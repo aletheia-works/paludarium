@@ -700,14 +700,9 @@ impl Sender {
     }
 }
 const CAP_BPF: u64 = 1 << 39;
-const CAP_PERFMON: u64 = 1 << 38;
 /// `bpf_capable`.
 fn bpf_capable(credentials: &crate::credentials::Credentials) -> bool {
     credentials.capable(CAP_BPF) || credentials.capable(crate::credentials::CAP_SYS_ADMIN)
-}
-/// `perfmon_capable`.
-fn perfmon_capable(credentials: &crate::credentials::Credentials) -> bool {
-    credentials.capable(CAP_PERFMON) || credentials.capable(crate::credentials::CAP_SYS_ADMIN)
 }
 
 /// `socket(AF_NETLINK, type, protocol)`, as Linux's `netlink_create`:
@@ -743,7 +738,7 @@ pub(crate) fn socket(c: &Context<'_>, a: [u64; 6]) -> Result<Arc<dyn FileHandle>
         namespace,
         opener_admin,
         opener_bpf: bpf_capable(credentials),
-        opener_perfmon: perfmon_capable(credentials),
+        opener_perfmon: credentials.perfmon_capable(),
         opener_pid: c.pid_space().number(c.process.pid),
         opener_uid: c.shown_uid(credentials.uid),
         opener_user: credentials.user.clone(),
@@ -833,7 +828,7 @@ impl NetlinkSocket {
             admin: self.opener_admin && current_admin,
             current_admin,
             bpf: bpf_capable(&c.process.credentials),
-            perfmon: perfmon_capable(&c.process.credentials),
+            perfmon: c.process.credentials.perfmon_capable(),
             uid: c.shown_uid(c.process.credentials.uid),
             cpu: crate::syscalls::cpu(c),
             credentials: ScmCredentials {

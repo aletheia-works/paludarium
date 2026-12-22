@@ -11522,13 +11522,14 @@ mod proc_other {
         }
     }
     /// A reader whom the directory's mode lets open the `map_files` of a
-    /// process it may not read, as root without `CAP_SYS_PTRACE` that of a
-    /// root with it, lists `.` and `..` and is then `EACCES` each time, as
+    /// process it may not read, as root without `CAP_SYS_PTRACE`,
+    /// `CAP_PERFMON` and `CAP_SYS_ADMIN` that of a root with them, lists `.` and `..` and is then `EACCES` each time, as
     /// `proc_map_files_readdir` asks `mm_access` after `dir_emit_dots`. One
     /// without memory lists nothing more.
     #[test]
     fn map_files_of_a_process_the_reader_may_not_read_lists_only_dots() {
-        const CAP_SYS_PTRACE: u64 = 1 << 19;
+        // CAP_SYS_PTRACE, CAP_SYS_ADMIN and CAP_PERFMON.
+        const READERS: u64 = 1 << 19 | 1 << 21 | 1 << 38;
         let (mut k, mut t, m) = setup();
         let (mut child, mut ct, cm) = fork(&mut k, &mut t, &m);
         // MAP_SHARED | MAP_ANONYMOUS, a mapping of a file to list.
@@ -11546,7 +11547,7 @@ mod proc_other {
         let all = t.state.credentials.effective;
         assert!(list(&mut k, &mut t, 1024) > 48);
         assert_eq!(syscall(&mut k, &mut t, &m, 8, [fd, 0, 0, 0, 0, 0]), 0);
-        t.state.credentials.effective = all & !CAP_SYS_PTRACE;
+        t.state.credentials.effective = all & !READERS;
         assert_eq!(list(&mut k, &mut t, 1024), 48);
         for room in [1024, 1024, 1] {
             assert_eq!(list(&mut k, &mut t, room), eacces, "{room}");
@@ -11559,11 +11560,71 @@ mod proc_other {
         // From there on once the reader may read it.
         t.state.credentials.effective = all;
         assert!((1..1024).contains(&list(&mut k, &mut t, 1024)));
-        t.state.credentials.effective = all & !CAP_SYS_PTRACE;
+        t.state.credentials.effective = all & !READERS;
         finish(&mut child, &mut ct, &cm, ExitStatus::Exited(0));
         assert_eq!(syscall(&mut k, &mut t, &m, 8, [fd, 0, 0, 0, 0, 0]), 0);
         assert_eq!(list(&mut k, &mut t, 1024), 48);
         assert_eq!(list(&mut k, &mut t, 1024), 0);
+    }
+    /// `CAP_PERFMON` or `CAP_SYS_ADMIN` in the first user namespace lets a
+    /// reader without `CAP_SYS_PTRACE` see the memory of a process it may
+    /// not trace, as `mm_access` lets it in read mode, but neither open its
+    /// `mem` nor follow its links. `environ` asks for the effective
+    /// capabilities as the others do, not the permitted ones.
+    #[test]
+    fn perfmon_and_admin_see_the_memory_of_a_process_the_reader_may_not_trace() {
+        let (mut k, mut t, m) = setup();
+        let (_child, ct, _cm) = fork(&mut k, &mut t, &m);
+        let eacces = Errno::EACCES.to_syscall_return();
+        let all = t.state.credentials.effective;
+        let (trace, admin, perfmon) = (1 << 19, 1 << 21, 1 << 38);
+        for (dropped, sees) in [
+            (trace, true),
+            (trace | admin, true),
+            (trace | perfmon, true),
+            (trace | admin | perfmon, false),
+        ] {
+            t.state.credentials.effective = all & !dropped;
+            let mut open = |k: &mut Kernel, file: &str| {
+                let path = format!("/proc/{}/{file}\0", ct.tid);
+                m.write(GuestAddr(DATA), path.as_bytes()).unwrap();
+                syscall(k, &mut t, &m, 2, [DATA, 0, 0, 0, 0, 0])
+            };
+            for file in [
+                "environ",
+                "auxv",
+                "maps",
+                "smaps",
+                "smaps_rollup",
+                "pagemap",
+            ] {
+                let fd = open(&mut k, file);
+                assert_eq!(fd < 1024, sees, "{dropped:#x} {file}");
+                assert!(sees || fd == eacces, "{dropped:#x} {file}");
+            }
+            // A range that is no mapping's.
+            let missing = if sees {
+                Errno::ENOENT.to_syscall_return()
+            } else {
+                eacces
+            };
+            assert_eq!(open(&mut k, "map_files/1000-2000"), missing, "{dropped:#x}");
+            for file in ["mem", "exe", "cwd", "fdinfo"] {
+                assert_eq!(open(&mut k, file), eacces, "{dropped:#x} {file}");
+            }
+            // process_madvise(MADV_COLD) of a page of its.
+            t.state.credentials.effective = all;
+            let pidfd = syscall(&mut k, &mut t, &m, 434, [ct.tid.into(), 0, 0, 0, 0, 0]);
+            t.state.credentials.effective = all & !dropped;
+            m.write_u64(GuestAddr(DATA), DATA).unwrap();
+            m.write_u64(GuestAddr(DATA + 8), PAGE_SIZE).unwrap();
+            let advised = syscall(&mut k, &mut t, &m, 440, [pidfd, DATA, 1, 20, 0, 0]);
+            assert_eq!(
+                advised,
+                if sees { PAGE_SIZE } else { eacces },
+                "{dropped:#x}"
+            );
+        }
     }
     /// `smaps_rollup` sums every VMA under one `[rollup]` line, for the
     /// reader's own process and another's, and its open is `ESRCH` once the

@@ -25,6 +25,8 @@ pub(crate) const CAP_SYS_ADMIN: u64 = 1 << 21;
 pub(crate) const CAP_SYS_NICE: u64 = 1 << 23;
 pub(crate) const CAP_SYS_RESOURCE: u64 = 1 << 24;
 pub(crate) const CAP_SYS_TIME: u64 = 1 << 25;
+/// `CAP_PERFMON`.
+const CAP_PERFMON: u64 = 1 << 38;
 pub(crate) const CAP_AUDIT_CONTROL: u64 = 1 << 30;
 const CAP_SYS_TTY_CONFIG: u64 = 1 << 26;
 pub(crate) const CAP_WAKE_ALARM: u64 = 1 << 35;
@@ -363,6 +365,11 @@ impl Credentials {
     /// capability over the whole machine asks.
     pub(crate) fn capable(&self, cap: u64) -> bool {
         self.capable_in(cap, crate::users::first())
+    }
+    /// Whether it has `CAP_PERFMON` or `CAP_SYS_ADMIN` there
+    /// (`perfmon_capable`).
+    pub(crate) fn perfmon_capable(&self) -> bool {
+        self.capable(CAP_PERFMON) || self.capable(CAP_SYS_ADMIN)
     }
     /// The kernel ID of root in the thread's user namespace, which the
     /// capability rules of `set*id` and exec take as root.

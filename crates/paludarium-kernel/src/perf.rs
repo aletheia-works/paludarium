@@ -49,7 +49,6 @@ pub(crate) const MAX_SAMPLE_RATE: i32 = 100_000;
 /// (`DEFAULT_CPU_TIME_MAX_PERCENT`).
 pub(crate) const CPU_TIME_MAX_PERCENT: i32 = 25;
 
-const CAP_PERFMON: u64 = 1 << 38;
 const EACCES: Errno = Errno::EACCES;
 const ESRCH: Errno = Errno(3);
 const ECHILD: Errno = Errno(10);
@@ -230,8 +229,7 @@ fn quarter(b: &[u8], at: usize) -> u16 {
 }
 
 fn perfmon_capable(c: &Context<'_>) -> bool {
-    let credentials = &c.process.credentials;
-    credentials.capable(CAP_PERFMON) || credentials.capable(crate::credentials::CAP_SYS_ADMIN)
+    c.process.credentials.perfmon_capable()
 }
 
 /// `perf_allow_kernel`: `EACCES` with `perf_event_paranoid` above 1,

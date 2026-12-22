@@ -1674,7 +1674,8 @@ kernel.
   (`EPERM`), and its ranges need only be mapped (`ENOMEM`), but
   `MADV_COLLAPSE` collapses them as `madvise` would. The checks come
   in Linux's order: `flags`, the iovecs, the pidfd (`EBADF`, `ESRCH`), the
-  caller's right to read the process (`EACCES`), then the advice.
+  caller's right to see the process's memory, as `/proc/<pid>/maps` asks
+  (`EACCES`), then the advice.
 
 - `process_mrelease` finds its process as `process_madvise` does (`flags`
   must be 0, then `EBADF`, `ESRCH`); a process that has exited has no
@@ -6259,11 +6260,14 @@ kernel.
   thread's own ID names a directory of its process as that thread sees it,
   which `/proc` does not list, as on Linux. As Linux's `ptrace_may_access`
   decides, a reader that is not of the process and has no `CAP_SYS_PTRACE`
-  gets `EACCES` for `environ` unless its real IDs, and for `auxv`, `maps`, `smaps`, `smaps_rollup`, `pagemap`, `mem`, `exe`, `cwd`,
-  `root`, `fdinfo` and the links of `ns` and `fd` unless its filesystem IDs, are every user and group ID of a dumpable
-  process in its user namespace whose permitted capabilities its own cover
-  (its effective ones for the filesystem IDs), as reading another process
-  asks above. `CAP_SYS_PTRACE` in the process's user namespace lets a reader
+  gets `EACCES` for `environ`, `auxv`, `maps`, `smaps`, `smaps_rollup`,
+  `pagemap`, `mem`, `exe`, `cwd`, `root`, `fdinfo` and the links of `ns` and
+  `fd` unless its filesystem IDs are every user and group ID of a dumpable
+  process in its user namespace whose permitted capabilities its effective
+  ones cover, as reading another process asks above. `CAP_PERFMON` or
+  `CAP_SYS_ADMIN` in the first user namespace also lets it have the memory's
+  files (`environ`, `auxv`, `maps`, `smaps`, `smaps_rollup`, `pagemap` and
+  `map_files`), as `mm_access` does, but not the others. `CAP_SYS_PTRACE` in the process's user namespace lets a reader
   in, but for an undumpable process only that capability in the user
   namespace its program runs in does, as Linux's `task_still_dumpable` asks:
   the one it ran the program from, or, for a program it could not read, the

@@ -22933,10 +22933,12 @@ static int proc_seek_case(void) {
    has a leading zero, is not there. Root (the case runs as root) follows a
    link to the file; an unprivileged user may read it but not follow it
    (EPERM). Who may open another process's directory but not read the
-   process, as root without CAP_SYS_PTRACE may not read a root with it,
-   lists . and .. alone: the next call is EACCES, each time it is made,
-   whoever opened the directory, until the caller may read it. A zombie's
-   has nothing more to list. Addresses are never printed. */
+   process, as root without CAP_SYS_PTRACE, CAP_PERFMON and CAP_SYS_ADMIN
+   may not read a root with them, lists . and .. alone: the next call is
+   EACCES, each time it is made, whoever opened the directory, until the
+   caller may read it. A zombie's has nothing more to list. Any of the
+   three lets it see the process's memory: its maps, environ and the like,
+   and process_madvise. Addresses are never printed. */
 static void mf_name(char *out, size_t size, const void *start, size_t length) {
     snprintf(out, size, "/proc/self/map_files/%lx-%lx", (unsigned long)start,
              (unsigned long)start + length);
@@ -23039,7 +23041,30 @@ static void mf_getdents(const char *label, int dir, size_t room) {
     }
     printf(" links=%d\n", links > 0);
 }
-/* A root without CAP_SYS_PTRACE and the map_files of a root with it. */
+/* What a root without `dropped` may see of `kid`, a root with it. */
+static void mf_sees(const char *label, pid_t kid, uint64_t dropped) {
+    static const char *const files[] = {"environ", "auxv", "maps", "smaps", "smaps_rollup", "pagemap",
+                                        "map_files/1000-2000", "mem", "exe", "cwd", "fdinfo", "fd/0"};
+    static char advised[2 * 4096];
+    char path[64];
+    int pidfd = (int)syscall(SYS_pidfd_open, kid, 0);
+    caps_only(CAPS_ALL & ~dropped);
+    printf("%s:", label);
+    for (size_t i = 0; i < sizeof files / sizeof *files; i++) {
+        snprintf(path, sizeof path, "/proc/%d/%s", kid, files[i]);
+        int fd = open(path, O_RDONLY);
+        printf(" %s=%d", files[i], fd < 0 ? errno : 0);
+        if (fd >= 0) close(fd);
+    }
+    struct iovec range = {(void *)(((uintptr_t)advised + 4095) & ~(uintptr_t)4095), 4096};
+    long r = syscall(440 /* process_madvise */, pidfd, &range, 1L, 20 /* MADV_COLD */, 0);
+    printf(" process_madvise=%ld\n", r < 0 ? -errno : r);
+    caps_only(CAPS_ALL);
+    close(pidfd);
+}
+/* A root without the capabilities that let it read a process, and the
+   map_files of a root with them. */
+#define MF_READERS (CAP_BIT(19) | CAP_BIT(21) | CAP_BIT(38)) /* SYS_PTRACE, SYS_ADMIN, PERFMON */
 static int mf_refused(void) {
     int hold[2];
     if (pipe(hold)) return 1;
@@ -23053,7 +23078,11 @@ static int mf_refused(void) {
     char path[64], name[128];
     snprintf(path, sizeof path, "/proc/%d/map_files", kid);
     int before = open(path, O_RDONLY | O_DIRECTORY);
-    caps_only(CAPS_ALL & ~(1ULL << 19)); /* CAP_SYS_PTRACE */
+    mf_sees("without-ptrace", kid, CAP_BIT(19));
+    mf_sees("without-ptrace-admin", kid, CAP_BIT(19) | CAP_BIT(21));
+    mf_sees("without-ptrace-perfmon", kid, CAP_BIT(19) | CAP_BIT(38));
+    mf_sees("without-any", kid, MF_READERS);
+    caps_only(CAPS_ALL & ~MF_READERS);
     int after = open(path, O_RDONLY | O_DIRECTORY);
     printf("refused: before=%d after=%d\n", before >= 0, after >= 0);
     mf_getdents("refused-first", after, 4096);
@@ -23074,7 +23103,7 @@ static int mf_refused(void) {
     /* The same descriptor, once the caller may read the process. */
     caps_only(CAPS_ALL);
     mf_getdents("allowed-next", after, 4096);
-    caps_only(CAPS_ALL & ~(1ULL << 19));
+    caps_only(CAPS_ALL & ~MF_READERS);
     close(hold[1]);
     siginfo_t info;
     if (waitid(P_PID, (id_t)kid, &info, WEXITED | WNOWAIT)) return 2;

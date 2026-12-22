@@ -5892,7 +5892,7 @@ impl Kernel {
                         &public.credentials,
                         (view.dumpable.user(), &view.exec_user),
                         false,
-                    );
+                    ) || thread.state.credentials.perfmon_capable();
                     if !readable {
                         return Err(Errno::EACCES);
                     }

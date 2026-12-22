@@ -2116,7 +2116,7 @@ paludarium は、まだ若いプロジェクトです。次のことは、今は
   `shared_media`、`route_localnet` は組み込みの値とします。`/proc/sys/net` にあるのは、`ip_forward`、
   `fib_multipath_hash_seed`、`fib_multipath_hash_policy`、`fib_multipath_hash_fields`、
   `fib_multipath_use_neigh`、`tcp_shrink_window`、`tcp_notsent_lowat`、`auto_flowlabels`、
-  `ip_default_ttl`、ICMP の制限（`icmp_msgs_per_sec` と
+  `ip_default_ttl`、`ipv4/neigh` と `ipv6/neigh` の近隣の表のパラメーター、ICMP の制限（`icmp_msgs_per_sec` と
   `icmp_msgs_burst` の初めの値は Linux master の 10000 で、7.0 では 1000 と 50 です。差分テストは 7.0 で
   動くので、単体テストで確かめます）と、`all`、`default`、`lo`、veth の端の
   `forwarding`、`rp_filter`、`accept_dad`、`disable_ipv6`、`hop_limit` だけで、Linux にはもっとたくさんあります。
@@ -2180,13 +2180,20 @@ paludarium は、まだ若いプロジェクトです。次のことは、今は
   通信に何も影響しません。Linux の `lo` は、有効でない近隣へのパケットを解決するまで持ちます。
   参照はリクエストとタイマーのものだけを数えます。IPv6 の代理のエントリは
   要請ノードのグループに入りません（`pndisc_constructor`）。`lo` の IPv6 が無効だと
-  いう理由で断るリクエストもありません（`ndisc_allow_add`）。近隣の表のダンプは表の
-  既定の値を返し、sysctl（`net.ipv4.neigh.*`、`net.ipv6.neigh.*`）でもホストのものでも
-  変わりません（ガベージコレクションのしきい値は 128、512、1024 です。AWS のランナーの
-  Linux は 2 つめと 3 つめを 15360 と 16384 に上げています）。
-  到達可能な時間は基準の時間です。Linux では、その半分から 1.5 倍までの乱数です。
-  エントリの大きさとキューのパケットでの長さは、x86-64 の `struct neighbour` と
-  `SKB_TRUESIZE` のものです。表は、Linux master（cda2962b6e2b）と同じくその名前空間の
+  いう理由で断るリクエストもありません（`ndisc_allow_add`）。近隣の表のダンプは
+  `net.ipv4.neigh.*` と `net.ipv6.neigh.*` が設定したパラメーターを返します。最初の
+  名前空間では Linux の組み込みの値で、新しい名前空間はそれを写します。ホストのものでは
+  ありません（ガベージコレクションの
+  しきい値は 128、512、1024 です。AWS のランナーの Linux は 2 つめと 3 つめを 15360 と
+  16384 に上げています）。到達可能な時間は、最後に設定したときの基準の時間です。Linux では、
+  その半分から 1.5 倍までの乱数で、300 秒ごとに引き直します。そのため、IPv6 の `default` の
+  基準の到達可能時間を書いたあと、ここでは前の値のままです。エントリの大きさとキューの
+  パケットでの長さは、x86-64 の `struct neighbour` と `SKB_TRUESIZE` のものです。
+  近隣のタイマーは組み込みの時間（到達可能時間 30 秒、探査までの遅れ 5 秒、探査の間隔
+  1 秒）のままで、パラメーターが設定した時間を使いません（実装中）。veth の端の IPv6 の
+  `retrans_time` や `base_reachable_time` を書いても `RTNLGRP_IPV6_IFINFO` に何も
+  伝えません。Linux はその端を伝えます（実装中）。ここでは veth の端の IPv6 のリンクの
+  メッセージを作らないためです。この 2 つが非推奨だという Linux のログも出しません。表は、Linux master（cda2962b6e2b）と同じくその名前空間の
   近隣を数えます。7.0 はすべての名前空間のものを数えます。統計は 0、ハッシュのキーとマスクは
   新しい表のものです。フラッシュとキーの作り直しからの時間は、マシンの起動から（WebAssembly
   ではエミュレーターが始まってから）のもので、master では名前空間を作ってからのものです。表そのもののパラメーターの参照は 1 です。
@@ -2209,8 +2216,9 @@ paludarium は、まだ若いプロジェクトです。次のことは、今は
   Linux master（8af20defc4ed）と同じく `MCTP_ADDR_NULL` から送ります。CI ランナーの
   Linux 7.0 では `EHOSTUNREACH` です。これもその比較で確かめます。
   IPv4 と IPv6 の設定は、sysctl が組み込みのままのカーネルのものです。Linux の新しい
-  名前空間はホストのものを写します。IPv6 の作成時刻は 0、到達可能時間は 30 秒です。
-  Linux では乱数で決まります。最初の名前空間の `127.0.0.1` と `::1` は時刻 0 に
+  名前空間はホストのものを写します。IPv6 の作成時刻は、`ipv6/neigh/lo` の時間を
+  書いたあとも 0 です。到達可能時間は最後に設定したときの基準の時間（組み込みでは 30 秒）
+  です。Linux では乱数で決まります。最初の名前空間の `127.0.0.1` と `::1` は時刻 0 に
   作られたことになります。Linux では起動の途中で作られます。`NETLINK_EXT_ACK` を
   付けても、paludarium にない機能（経路のカプセル化や、種類を持つリンクなど）のために
   拒んだリクエストにはメッセージを載せません。Linux ならそれを受け付けます。

@@ -223,6 +223,11 @@ pub(crate) enum Directory {
     Conf6,
     Device4(Target),
     Device6(Target),
+    /// `ipv4/neigh`, or `ipv6/neigh` where `true`, and in it `default`'s
+    /// directory (`None`) and a device's, by its index
+    /// ([`crate::neigh_parms`]).
+    Neigh(bool),
+    NeighOf(bool, Option<i32>),
 }
 
 impl Directory {
@@ -240,6 +245,8 @@ impl Directory {
                 | Self::Conf6
                 | Self::Device4(_)
                 | Self::Device6(_)
+                | Self::Neigh(_)
+                | Self::NeighOf(..)
         )
     }
 }
@@ -291,6 +298,9 @@ pub(crate) enum Net {
     Forwarding6(Target),
     AcceptDad(Target),
     HopLimit(Target),
+    /// A value of a neighbour table's parameters, IPv6's where `true`, of
+    /// `default` (`None`) or a device, by its index.
+    Neigh(bool, Option<i32>, crate::neigh_parms::Var),
 }
 
 /// A file of a device's directory, by name, and what it is for a device.
@@ -1372,7 +1382,29 @@ fn net_entry(rest: &[u8], network: &crate::inet::Network) -> Option<Entry> {
         b"/ipv6/icmp/ratemask" => return Some(Entry::Net(Net::IcmpRatemask6)),
         b"/ipv4/ip_forward" => return Some(Entry::Net(Net::IpForward)),
         b"/ipv4/tcp_shrink_window" => return Some(Entry::Net(Net::ShrinkWindow)),
+        b"/ipv4/neigh" => return directory(Directory::Neigh(false)),
+        b"/ipv6/neigh" => return directory(Directory::Neigh(true)),
         _ => {}
+    }
+    let neigh = if let Some(rest) = rest.strip_prefix(b"/ipv4/neigh/") {
+        Some((false, rest))
+    } else {
+        rest.strip_prefix(b"/ipv6/neigh/").map(|rest| (true, rest))
+    };
+    if let Some((v6, rest)) = neigh {
+        let (name, file) = match rest.iter().position(|&b| b == b'/') {
+            Some(at) => (&rest[..at], &rest[at + 1..]),
+            None => (rest, &b""[..]),
+        };
+        let directory = child(Directory::Neigh(v6), name, Some(network))?;
+        return if file.is_empty() {
+            Some(directory)
+        } else {
+            let Entry::Directory(directory) = directory else {
+                return None;
+            };
+            child(directory, file, Some(network))
+        };
     }
     let (v6, rest) = if let Some(rest) = rest.strip_prefix(b"/ipv4/conf/") {
         (false, rest)
@@ -1516,6 +1548,7 @@ fn entries_of(directory: Directory, network: Option<&crate::inet::Network>) -> V
         devices.extend(network.devices().iter().map(|d| d.name.clone()));
     }
     devices.sort();
+    let neighbour_devices: Vec<Vec<u8>>;
     let names: Vec<(&[u8], u8)> = match directory {
         Directory::Sys => vec![
             (b"fs", DT_DIR),
@@ -1549,6 +1582,7 @@ fn entries_of(directory: Directory, network: Option<&crate::inet::Network>) -> V
             (b"icmp_ratemask", DT_REG),
             (b"ip_default_ttl", DT_REG),
             (b"ip_forward", DT_REG),
+            (b"neigh", DT_DIR),
             (b"tcp_notsent_lowat", DT_REG),
             (b"tcp_shrink_window", DT_REG),
         ],
@@ -1558,6 +1592,7 @@ fn entries_of(directory: Directory, network: Option<&crate::inet::Network>) -> V
             (b"fib_multipath_hash_fields", DT_REG),
             (b"fib_multipath_hash_policy", DT_REG),
             (b"icmp", DT_DIR),
+            (b"neigh", DT_DIR),
         ],
         Directory::Icmp6 => vec![(b"ratelimit", DT_REG), (b"ratemask", DT_REG)],
         Directory::Conf4 | Directory::Conf6 => devices
@@ -1566,6 +1601,28 @@ fn entries_of(directory: Directory, network: Option<&crate::inet::Network>) -> V
             .collect(),
         Directory::Device4(_) => CONF4.iter().map(|&(name, _)| (name, DT_REG)).collect(),
         Directory::Device6(_) => CONF6.iter().map(|&(name, _)| (name, DT_REG)).collect(),
+        Directory::Neigh(v6) => {
+            neighbour_devices = neigh_devices(network, v6);
+            neighbour_devices
+                .iter()
+                .map(|name| (name.as_slice(), DT_DIR))
+                .collect()
+        }
+        Directory::NeighOf(_, whose) => {
+            let mut names: Vec<(&[u8], u8)> = crate::neigh_parms::FILES
+                .iter()
+                .chain(
+                    whose
+                        .is_none()
+                        .then_some(&crate::neigh_parms::TABLE_FILES[..])
+                        .into_iter()
+                        .flatten(),
+                )
+                .map(|&(name, _)| (name, DT_REG))
+                .collect();
+            names.sort_unstable();
+            names
+        }
         Directory::Fs => vec![
             (b"aio-max-nr", DT_REG),
             (b"aio-nr", DT_REG),
@@ -1629,6 +1686,24 @@ fn entries_of(directory: Directory, network: Option<&crate::inet::Network>) -> V
         .collect()
 }
 
+/// The names in `ipv4/neigh`, or `ipv6/neigh` where `v6`, by name:
+/// `default` and the devices of `network` of the family, IPv6's those
+/// with IPv6 ([`crate::netconf::has_ipv6`]).
+fn neigh_devices(network: Option<&crate::inet::Network>, v6: bool) -> Vec<Vec<u8>> {
+    let mut names = vec![b"default".to_vec()];
+    if let Some(network) = network {
+        names.extend(
+            network
+                .devices()
+                .iter()
+                .filter(|d| !v6 || crate::netconf::has_ipv6(d))
+                .map(|d| d.name.clone()),
+        );
+    }
+    names.sort();
+    names
+}
+
 /// The directory `directory` is in, none for `/proc/sys`.
 fn parent(directory: Directory) -> Option<Directory> {
     Some(match directory {
@@ -1645,6 +1720,9 @@ fn parent(directory: Directory) -> Option<Directory> {
         Directory::Conf6 | Directory::Icmp6 => Directory::Ipv6,
         Directory::Device4(_) => Directory::Conf4,
         Directory::Device6(_) => Directory::Conf6,
+        Directory::Neigh(false) => Directory::Ipv4,
+        Directory::Neigh(true) => Directory::Ipv6,
+        Directory::NeighOf(v6, _) => Directory::Neigh(v6),
     })
 }
 
@@ -1701,6 +1779,7 @@ fn child(
             b"icmp_ratelimit" => Some(Entry::Net(Net::IcmpRatelimit(false))),
             b"icmp_ratemask" => Some(Entry::Net(Net::IcmpRatemask)),
             b"ip_forward" => Some(Entry::Net(Net::IpForward)),
+            b"neigh" => dir(Directory::Neigh(false)),
             b"tcp_shrink_window" => Some(Entry::Net(Net::ShrinkWindow)),
             _ => None,
         },
@@ -1710,6 +1789,7 @@ fn child(
             b"fib_multipath_hash_fields" => Some(Entry::Net(Net::HashFields(true))),
             b"fib_multipath_hash_policy" => Some(Entry::Net(Net::HashPolicy(true))),
             b"icmp" => dir(Directory::Icmp6),
+            b"neigh" => dir(Directory::Neigh(true)),
             _ => None,
         },
         Directory::Icmp6 => match name {
@@ -1740,6 +1820,26 @@ fn child(
                 .find(|(known, _)| *known == name)
                 .map(|&(_, make)| Entry::Net(make(target)))
         }
+        Directory::Neigh(v6) => {
+            if name == b"default" {
+                return dir(Directory::NeighOf(v6, None));
+            }
+            let devices = network?.devices();
+            let device = devices.by_name(name)?;
+            (!v6 || crate::netconf::has_ipv6(device))
+                .then_some(Entry::Directory(Directory::NeighOf(v6, Some(device.index))))
+        }
+        Directory::NeighOf(v6, whose) => crate::neigh_parms::FILES
+            .iter()
+            .chain(
+                whose
+                    .is_none()
+                    .then_some(&crate::neigh_parms::TABLE_FILES[..])
+                    .into_iter()
+                    .flatten(),
+            )
+            .find(|(known, _)| *known == name)
+            .map(|&(_, var)| Entry::Net(Net::Neigh(v6, whose, var))),
         Directory::Fs => match name {
             b"aio-max-nr" => Some(Entry::Aio(Aio::MaxNr)),
             b"aio-nr" => Some(Entry::Aio(Aio::Nr)),
@@ -2189,6 +2289,20 @@ fn line(value: i32) -> Vec<u8> {
 
 /// The line a file of `/proc/sys/net` of `network` shows.
 fn net_line(network: &crate::inet::Network, file: Net) -> Vec<u8> {
+    if let Net::Neigh(v6, whose, var) = file {
+        let devices = network.devices();
+        let table = if v6 { &devices.neigh6 } else { &devices.neigh4 };
+        let parms = match whose {
+            None => None,
+            Some(index) => match devices.by_index(index) {
+                Some(device) => Some(if v6 { &device.neigh6 } else { &device.neigh4 }),
+                // A device gone: what Linux's file of it would no longer
+                // show.
+                None => return Vec::new(),
+            },
+        };
+        return crate::neigh_parms::line(table, parms, var, v6);
+    }
     if file == Net::IcmpRatemask6 {
         let mask = network
             .icmp_limits
@@ -2284,7 +2398,8 @@ fn net_value(network: &crate::inet::Network, file: Net) -> i32 {
         | Net::IcmpRatemask
         | Net::IcmpRatemask6
         | Net::IcmpPerSecond
-        | Net::IcmpBurst => Target::All,
+        | Net::IcmpBurst
+        | Net::Neigh(..) => Target::All,
         Net::Forwarding(target)
         | Net::RpFilter(target)
         | Net::DisableIpv6(target)
@@ -2303,7 +2418,8 @@ fn net_value(network: &crate::inet::Network, file: Net) -> i32 {
         | Net::ShrinkWindow
         | Net::AutoFlowlabels
         | Net::DefaultTtl
-        | Net::NotsentLowat => 0,
+        | Net::NotsentLowat
+        | Net::Neigh(..) => 0,
         Net::IcmpRatelimit(_)
         | Net::IcmpRatemask
         | Net::IcmpRatemask6
@@ -2787,6 +2903,42 @@ impl NetFile {
                     _ => limits.burst = value,
                 }
                 advance(position, taken)
+            }
+            // Each as its handler takes it ([`crate::neigh_parms`]); past
+            // the start, nothing is set, but the value is marked as set all
+            // the same.
+            Net::Neigh(v6, whose, var) => {
+                let taken = match parsed {
+                    Ok((value, consumed)) => crate::neigh_parms::converted(
+                        var,
+                        v6,
+                        value < 0,
+                        u64::from(value.unsigned_abs()),
+                    )
+                    .map(|value| (Some(value), consumed)),
+                    Err(true) => Ok((None, buf.len())),
+                    Err(false) => Err(Errno::EINVAL),
+                };
+                let value = taken.as_ref().ok().and_then(|&(value, _)| value);
+                // IPv6's handler sets the reachable time anew only for a
+                // device's (`ndisc_ifinfo_sysctl_change`).
+                let reset = taken.is_ok() && (!v6 || whose.is_some());
+                if !self
+                    .network
+                    .devices()
+                    .set_neigh(v6, whose, var, value, reset)
+                {
+                    return Err(Errno::ENOENT);
+                }
+                let (_, consumed) = taken?;
+                // A device's retransmission or base reachable time of IPv6
+                // tells `RTNLGRP_IPV6_IFINFO` of it (`inet6_ifinfo_notify`):
+                // the loopback's, as no other device's IPv6 link message is
+                // made here.
+                if v6 && whose == Some(crate::netdev::LOOPBACK_INDEX) && var.ifinfo() {
+                    crate::netlink::ifinfo6(&self.network);
+                }
+                advance(position, consumed)
             }
             // `proc_dointvec_minmax`, 1 to 255; past the start, the value
             // as it was.
@@ -3826,6 +3978,83 @@ mod tests {
                 b"hop_limit"
             ]
         );
+    }
+
+    #[test]
+    fn neighbour_parameters_are_named_read_and_set_as_linux_s_handlers() {
+        use crate::neigh_parms::Var;
+        let network = Arc::new(crate::inet::Network::isolated(crate::users::first()));
+        let host: Arc<dyn paludarium_host::Host> =
+            Arc::new(paludarium_host::testing::RecordingHost::new());
+        let lo = Some(crate::netdev::LOOPBACK_INDEX);
+        let named = |path: &[u8]| lookup(path, Some(&network));
+        assert_eq!(
+            named(b"/proc/sys/net/ipv4/neigh"),
+            Some(Entry::Directory(Directory::Neigh(false)))
+        );
+        assert_eq!(
+            named(b"/proc/sys/net/ipv6/neigh/lo"),
+            Some(Entry::Directory(Directory::NeighOf(true, lo)))
+        );
+        assert_eq!(
+            named(b"/proc/sys/net/ipv6/neigh/default/gc_thresh3"),
+            Some(Entry::Net(Net::Neigh(true, None, Var::GcThresh3)))
+        );
+        assert_eq!(named(b"/proc/sys/net/ipv4/neigh/lo/gc_thresh3"), None);
+        assert_eq!(named(b"/proc/sys/net/ipv4/neigh/eth0"), None);
+        let names = |d| -> Vec<Vec<u8>> {
+            entries_of(d, Some(&network))
+                .into_iter()
+                .map(|e| e.name)
+                .collect()
+        };
+        assert_eq!(
+            names(Directory::Neigh(false)),
+            [&b"."[..], b"..", b"default", b"lo"]
+        );
+        assert_eq!(names(Directory::NeighOf(false, None)).len(), 2 + 21);
+        assert_eq!(names(Directory::NeighOf(true, lo)).len(), 2 + 17);
+        assert_eq!(names(Directory::Ipv4)[13], b"neigh");
+        let write = |file, text: &[u8], position: u64| {
+            let file = NetFile {
+                file,
+                network: Arc::clone(&network),
+                host: Arc::clone(&host),
+            };
+            file.take(text, &mut { position }, false)
+        };
+        let read = |file| String::from_utf8(net_line(&network, file)).unwrap();
+        let file = |v6, whose, var| Net::Neigh(v6, whose, var);
+        // Each in its unit: IPv4's `retrans_time` in hundredths, IPv6's in
+        // ticks.
+        assert_eq!(read(file(false, None, Var::RetransTime)), "100\n");
+        assert_eq!(read(file(true, None, Var::RetransTime)), "1000\n");
+        assert_eq!(write(file(false, None, Var::RetransTime), b"50", 0), Ok(2));
+        assert_eq!(read(file(false, None, Var::RetransTimeMs)), "500\n");
+        assert_eq!(read(file(false, lo, Var::RetransTimeMs)), "500\n");
+        assert_eq!(
+            write(file(false, None, Var::McastProbes), b"-1", 0),
+            Err(Errno::EINVAL)
+        );
+        // A failed write marks lo's own all the same, so default's no
+        // longer reaches it; a past the start write too.
+        assert_eq!(
+            write(file(false, lo, Var::AppProbes), b"x", 0),
+            Err(Errno::EINVAL)
+        );
+        assert_eq!(write(file(false, lo, Var::UcastProbes), b"8", 1), Ok(1));
+        assert_eq!(write(file(false, None, Var::AppProbes), b"4", 0), Ok(1));
+        assert_eq!(write(file(false, None, Var::UcastProbes), b"9", 0), Ok(1));
+        assert_eq!(write(file(false, None, Var::ProxyQlen), b"9", 0), Ok(1));
+        assert_eq!(read(file(false, lo, Var::AppProbes)), "0\n");
+        assert_eq!(read(file(false, lo, Var::UcastProbes)), "3\n");
+        assert_eq!(read(file(false, lo, Var::ProxyQlen)), "9\n");
+        // The table's own.
+        assert_eq!(write(file(true, None, Var::GcInterval), b"-45", 0), Ok(3));
+        assert_eq!(read(file(true, None, Var::GcInterval)), "-45\n");
+        let devices = network.devices();
+        assert_eq!(devices.neigh6.gc_interval, -45_000);
+        assert_eq!(devices.neigh4.gc_interval, 30_000);
     }
 
     #[test]

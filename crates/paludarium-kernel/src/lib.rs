@@ -74,6 +74,7 @@ mod lsm;
 mod mctp;
 #[cfg(test)]
 mod mctp_tests;
+mod neigh_parms;
 mod netconf;
 mod netdev;
 mod netlink;

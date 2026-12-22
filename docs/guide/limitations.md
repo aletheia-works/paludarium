@@ -2649,7 +2649,8 @@ still follow 7.0 and are moving to master
   `route_localnet` to be as built, which have no files. `/proc/sys/net` has only `ip_forward`,
   `fib_multipath_hash_seed`, `fib_multipath_hash_policy`,
   `fib_multipath_hash_fields`, `fib_multipath_use_neigh`,
-  `tcp_shrink_window`, `tcp_notsent_lowat`, `auto_flowlabels`, `ip_default_ttl`, ICMP's limits (whose
+  `tcp_shrink_window`, `tcp_notsent_lowat`, `auto_flowlabels`, `ip_default_ttl`, the
+  neighbour tables' parameters of `ipv4/neigh` and `ipv6/neigh`, ICMP's limits (whose
   `icmp_msgs_per_sec` and `icmp_msgs_burst` start at Linux master's 10000,
   where 7.0's start at 1000 and 50; unit tests check them, as the
   differential tests run on 7.0) and the `forwarding`,
@@ -2733,13 +2734,22 @@ still follow 7.0 and are moving to master
   references count only those of the request and of its timer. An IPv6
   proxy entry joins no solicited-node group (`pndisc_constructor`), and
   no request is refused for IPv6 disabled on `lo` (`ndisc_allow_add`). A
-  neighbour table dump gives the tables' defaults, which no sysctl
-  (`net.ipv4.neigh.*`, `net.ipv6.neigh.*`) changes, nor the host's (its
-  garbage collection's thresholds are 128, 512 and 1024, where an AWS
-  runner's Linux has its second and third raised to 15360 and 16384): a reachable time of
-  the base one, where Linux's is random from half to one and a half times
-  it; an entry's size and the queue's length in packets of x86-64's
-  `struct neighbour` and `SKB_TRUESIZE`. A table counts the namespace's
+  neighbour table dump gives the parameters `net.ipv4.neigh.*` and
+  `net.ipv6.neigh.*` set, the first namespace's as Linux is built, which
+  a new one copies, not the host's (its garbage collection's thresholds are 128, 512 and 1024, where
+  an AWS runner's Linux has its second and third raised to 15360 and
+  16384): a reachable time of the base one as it was last set, where
+  Linux's is random from half to one and a half times it and is drawn
+  anew every 300 seconds, so after a write of IPv6's `default` base
+  reachable time it stays the old one here; an entry's size and the
+  queue's length in packets of x86-64's `struct neighbour` and
+  `SKB_TRUESIZE`. The neighbours' timers keep the built times (a
+  reachable time of 30 seconds, a delay of 5 before a probe, a second
+  between probes), not those the parameters set (being implemented), and
+  a write of a veth end's IPv6 `retrans_time` or `base_reachable_time`
+  tells `RTNLGRP_IPV6_IFINFO` nothing, where Linux tells of the end (being
+  implemented), as no IPv6 link message of a veth end is made here; nor
+  does it log that the two are deprecated, as Linux does. A table counts the namespace's
   neighbours, as Linux master's does, where 7.0's counts every namespace's
   (cda2962b6e2b); its statistics are 0, its hash key and mask those of a
   new table, and the times since its flush and new key are since the
@@ -2767,8 +2777,9 @@ still follow 7.0 and are moving to master
   Linux 7.0 gives `EHOSTUNREACH`; that comparison has a case
   of it. A link message's IPv4 and IPv6 settings are those of a kernel
   whose sysctls are as built, where Linux's new namespace copies the
-  host's, and IPv6's creation time is 0 and its reachable time 30
-  seconds, where Linux's is random. The first namespace's `127.0.0.1`
+  host's, and IPv6's creation time is 0, even after a write of
+  `ipv6/neigh/lo`'s times, and its reachable time the base one as it was
+  last set (30 seconds as built), where Linux's is random. The first namespace's `127.0.0.1`
   and `::1` were made at 0, where Linux's were made as it booted.
   With `NETLINK_EXT_ACK`, a request refused for a feature paludarium does
   not have (a route's encapsulation, say, or a link of a kind) carries no

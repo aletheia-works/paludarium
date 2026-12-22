@@ -43668,6 +43668,146 @@ static void ns_wrote(const char *name, const char *text) {
     }
     printf("write %s \"%s\"=%ld\n", name, shown, ns_write(name, text));
 }
+/* The names in a directory under /proc/sys/net, in the order it gives
+   them, but . and ..; of ipv4/neigh and ipv6/neigh only default and lo,
+   as a kernel with tunnel modules loaded makes their fallback devices
+   (gre0, sit0 and others) in every new namespace. */
+static void ns_list(const char *name) {
+    int ours = !strcmp(name, "ipv4/neigh") || !strcmp(name, "ipv6/neigh");
+    char path[128];
+    snprintf(path, sizeof path, "/proc/sys/net/%s", name);
+    DIR *dir = opendir(path);
+    printf("list %s:", name);
+    if (!dir) {
+        printf(" %d\n", -errno);
+        return;
+    }
+    for (struct dirent *e; (e = readdir(dir));)
+        if (strcmp(e->d_name, ".") && strcmp(e->d_name, "..") &&
+            (!ours || !strcmp(e->d_name, "default") || !strcmp(e->d_name, "lo")))
+            printf(" %s", e->d_name);
+    closedir(dir);
+    printf("\n");
+}
+/* The neigh-sysctl case: the neighbour tables' parameters under
+   /proc/sys/net/ipv4/neigh and ipv6/neigh, in a network namespace of its
+   own, as root. A new namespace copies the first one's tables, which are
+   the test runner's own on Linux, so it prints only what it wrote, read
+   back in each file's unit; that a device's value follows default's until
+   a write, even one that failed or was past the start, sets it; what a
+   write of lo's IPv6 times tells RTNLGRP_IPV6_IFINFO; and the
+   RTM_GETNEIGHTBL dump after them. Its IPv6 default base reachable time
+   is one whose range no reachable time drawn before reaches, as Linux
+   does not draw it anew at that write. */
+static int neigh_sysctl_case(void) {
+    fflush(stdout);
+    pid_t maker = child();
+    if (maker == 0) {
+        printf("unshare=%ld\n", netns_result(syscall(SYS_unshare, CLONE_NEWNET)));
+        int ctl = socket(NL_AF_NETLINK, SOCK_RAW, NL_ROUTE), mon = socket(NL_AF_NETLINK, SOCK_RAW, NL_ROUTE);
+        struct nl_address any = {.family = NL_AF_NETLINK}, name = {0};
+        socklen_t name_len = sizeof name;
+        bind(ctl, (void *)&any, sizeof any);
+        getsockname(ctl, (void *)&name, &name_len);
+        unsigned port = name.pid;
+        /* RTNLGRP_IPV6_IFINFO (12). */
+        struct nl_address members = {.family = NL_AF_NETLINK, .groups = 0x800};
+        printf("bind=%ld\n", netns_result(bind(mon, (void *)&members, sizeof members)));
+        ns_list("ipv4/neigh");
+        ns_list("ipv6/neigh");
+        ns_list("ipv4/neigh/default");
+        ns_list("ipv6/neigh/lo");
+        struct stat st = {0};
+        long r = stat("/proc/sys/net/ipv4/neigh/lo/retrans_time", &st) ? -errno : 0;
+        printf("stat=%ld mode=%o\n", r, st.st_mode);
+        printf("missing=%ld\n", ns_write("ipv4/neigh/lo/gc_thresh1", "1"));
+        /* Each file's unit, and its bounds. */
+        static const char *const writes[][3] = {
+            {"ipv4/neigh/default/retrans_time", "50", "ipv4/neigh/default/retrans_time_ms"},
+            {"ipv6/neigh/default/retrans_time", "700", "ipv6/neigh/default/retrans_time_ms"},
+            {"ipv4/neigh/default/retrans_time_ms", "1234", "ipv4/neigh/default/retrans_time"},
+            {"ipv4/neigh/default/retrans_time", "214748365", "ipv4/neigh/default/retrans_time"},
+            {"ipv4/neigh/default/retrans_time", "214748364", "ipv4/neigh/default/retrans_time_ms"},
+            {"ipv4/neigh/default/base_reachable_time", "7", "ipv4/neigh/default/base_reachable_time_ms"},
+            {"ipv4/neigh/default/base_reachable_time_ms", "2500", "ipv4/neigh/default/base_reachable_time"},
+            {"ipv4/neigh/default/base_reachable_time", "2147484", "ipv4/neigh/default/base_reachable_time"},
+            {"ipv4/neigh/default/base_reachable_time", "-3", "ipv4/neigh/default/base_reachable_time_ms"},
+            {"ipv4/neigh/default/base_reachable_time", "30", "ipv4/neigh/default/base_reachable_time_ms"},
+            {"ipv6/neigh/default/base_reachable_time_ms", "100000", "ipv6/neigh/default/base_reachable_time"},
+            {"ipv4/neigh/default/unres_qlen", "3", "ipv4/neigh/default/unres_qlen_bytes"},
+            {"ipv4/neigh/default/unres_qlen_bytes", "5000", "ipv4/neigh/default/unres_qlen"},
+            {"ipv4/neigh/default/unres_qlen", "1027507", "ipv4/neigh/default/unres_qlen"},
+            {"ipv4/neigh/default/unres_qlen", "-1", "ipv4/neigh/default/unres_qlen"},
+            {"ipv4/neigh/default/mcast_solicit", "-1", "ipv4/neigh/default/mcast_solicit"},
+            {"ipv4/neigh/default/mcast_solicit", "abc", "ipv4/neigh/default/mcast_solicit"},
+            {"ipv4/neigh/default/interval_probe_time_ms", "999", "ipv4/neigh/default/interval_probe_time_ms"},
+            {"ipv4/neigh/default/interval_probe_time_ms", "86400001", "ipv4/neigh/default/interval_probe_time_ms"},
+            {"ipv4/neigh/default/interval_probe_time_ms", "86400000", "ipv4/neigh/default/interval_probe_time_ms"},
+            {"ipv4/neigh/default/delay_first_probe_time", "-4\n", "ipv4/neigh/default/delay_first_probe_time"},
+            {"ipv4/neigh/default/anycast_delay", "-7", "ipv4/neigh/default/anycast_delay"},
+            {"ipv4/neigh/default/proxy_delay", "33", "ipv4/neigh/default/proxy_delay"},
+            {"ipv4/neigh/default/locktime", "250", "ipv4/neigh/default/locktime"},
+            {"ipv6/neigh/default/locktime", "5", "ipv6/neigh/default/locktime"},
+            {"ipv4/neigh/default/gc_stale_time", "90", "ipv4/neigh/default/gc_stale_time"},
+            {"ipv4/neigh/default/gc_interval", "-45", "ipv4/neigh/default/gc_interval"},
+            {"ipv4/neigh/default/gc_thresh1", "-1", "ipv4/neigh/default/gc_thresh1"},
+            {"ipv4/neigh/default/gc_thresh1", "100", "ipv4/neigh/default/gc_thresh1"},
+            {"ipv4/neigh/default/gc_thresh2", "600", "ipv4/neigh/default/gc_thresh2"},
+            {"ipv4/neigh/default/gc_thresh3", "1200", "ipv4/neigh/default/gc_thresh3"},
+            {"ipv6/neigh/default/gc_thresh3", "1300", "ipv6/neigh/default/gc_thresh3"},
+            {"ipv6/neigh/default/gc_interval", "20", "ipv6/neigh/default/gc_interval"},
+            {"ipv4/neigh/default/proxy_qlen", "40", "ipv4/neigh/default/proxy_qlen"},
+            {"ipv4/neigh/default/mcast_resolicit", "2", "ipv4/neigh/default/mcast_resolicit"},
+        };
+        for (size_t i = 0; i < sizeof writes / sizeof writes[0]; i++) {
+            ns_wrote(writes[i][0], writes[i][1]);
+            printf("  %s=%ld\n", writes[i][2], ns_read(writes[i][2]));
+        }
+        /* default goes to lo while lo has not set its own. */
+        ns_wrote("ipv4/neigh/default/mcast_solicit", "6");
+        ns_wrote("ipv4/neigh/lo/mcast_solicit", "5");
+        ns_wrote("ipv4/neigh/default/mcast_solicit", "7");
+        ns_wrote("ipv4/neigh/lo/app_solicit", "x");
+        ns_wrote("ipv4/neigh/default/app_solicit", "4");
+        int fd = open("/proc/sys/net/ipv4/neigh/lo/ucast_solicit", O_WRONLY | O_CLOEXEC);
+        long seek = (long)lseek(fd, 1, SEEK_SET);
+        long wrote = (long)write(fd, "8", 1);
+        close(fd);
+        printf("past start: seek=%ld write=%ld\n", seek, wrote);
+        ns_wrote("ipv4/neigh/default/ucast_solicit", "9");
+        ns_wrote("ipv4/neigh/default/unres_qlen_bytes", "8000");
+        static const char *const followed[] = {"mcast_solicit", "unres_qlen_bytes", "retrans_time_ms",
+                                                 "base_reachable_time_ms", "gc_stale_time"};
+        for (size_t i = 0; i < sizeof followed / sizeof followed[0]; i++) {
+            char path[96];
+            snprintf(path, sizeof path, "ipv4/neigh/lo/%s", followed[i]);
+            printf("lo %s=%ld\n", followed[i], ns_read(path));
+        }
+        printf("lo ipv6 base_reachable_time_ms=%ld\n", ns_read("ipv6/neigh/lo/base_reachable_time_ms"));
+        printf("lo ipv6 retrans_time=%ld\n", ns_read("ipv6/neigh/lo/retrans_time"));
+        /* Only lo's IPv6 times tell RTNLGRP_IPV6_IFINFO, a write that
+           failed not. */
+        ns_wrote("ipv6/neigh/default/retrans_time_ms", "900");
+        monitor_wait(mon, port, "ipv6 default", 0);
+        ns_wrote("ipv4/neigh/lo/retrans_time_ms", "900");
+        monitor_wait(mon, port, "ipv4 lo", 0);
+        ns_wrote("ipv6/neigh/lo/retrans_time_ms", "x");
+        monitor_wait(mon, port, "ipv6 lo bad", 0);
+        ns_wrote("ipv6/neigh/lo/retrans_time_ms", "800");
+        monitor_wait(mon, port, "ipv6 lo retrans", 0);
+        ns_wrote("ipv6/neigh/lo/base_reachable_time", "20");
+        monitor_wait(mon, port, "ipv6 lo base", 0);
+        ns_wrote("ipv6/neigh/lo/mcast_solicit", "1");
+        monitor_wait(mon, port, "ipv6 lo mcast", 0);
+        /* The dump, with them. */
+        struct nl_body b = nl_body(0, 4);
+        nl_strict(ctl, port, 66, 1, &b, "tables");
+        fflush(stdout);
+        _exit(0);
+    }
+    result("maker", reaped(maker));
+    return 0;
+}
 /* Whether ::1 can be bound, which only an address of the namespace can. */
 static long ns_bind_loopback6(void) {
     int fd = socket(AF_INET6, SOCK_DGRAM, 0);
@@ -59139,6 +59279,7 @@ int main(int argc, char **argv) {
     if (!strcmp(mode, "poll-default")) return poll_default_case();
     if (!strcmp(mode, "uts-sysctl")) return uts_sysctl_case();
     if (!strcmp(mode, "uts-sysctl-poll")) return uts_sysctl_poll_case();
+    if (!strcmp(mode, "neigh-sysctl")) return neigh_sysctl_case();
     if (!strcmp(mode, "net-sysctl")) return net_sysctl_case();
     if (!strcmp(mode, "rseq")) return rseq_case();
     if (!strcmp(mode, "pkey")) return pkey_case();

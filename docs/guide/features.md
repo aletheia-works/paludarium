@@ -5383,8 +5383,9 @@ kernel.
     `neightbl_dump_info`, gives each table the family names (ARP's and
     neighbour discovery's for `AF_UNSPEC`, none for another family) with
     its name, garbage collection's interval and thresholds, its
-    configuration, statistics and default parameters, then each device's
-    parameters, the newest first, which count its neighbours' references:
+    configuration, statistics and `default`'s parameters, then each
+    device's parameters, the newest first, as `/proc/sys/net/ipv4/neigh`
+    and `ipv6/neigh` set them, which count its neighbours' references:
     ARP's of the veth ends and `lo` (`inetdev_init`), neighbour
     discovery's of `lo` and the ends with IPv6 (`ipv6_add_dev`). Strictly, an
     `ndtmsg` short, with padding or with attributes after it is `EINVAL`
@@ -6903,7 +6904,8 @@ kernel.
   `ipv4/fib_multipath_use_neigh`, `fib_multipath_hash_policy` and
   `fib_multipath_hash_fields` of `ipv4` and of `ipv6`,
   `ipv4/ip_default_ttl`, `ipv4/tcp_notsent_lowat`, `ipv4/tcp_shrink_window` and
-  `ipv6/auto_flowlabels`, and ICMP's limits:
+  `ipv6/auto_flowlabels`, the neighbour tables' parameters of
+  `ipv4/neigh/<device>` and `ipv6/neigh/<device>`, and ICMP's limits:
   `ipv4/icmp_msgs_burst`, `icmp_msgs_per_sec`, `icmp_ratelimit` and
   `icmp_ratemask`, and `ipv6/icmp/ratelimit` and `ratemask`. They and their
   directories belong to the root of the user namespace that owns the
@@ -6997,6 +6999,37 @@ kernel.
     written, as in master, and `icmp_msgs_per_sec` and `icmp_msgs_burst`
     take 0 or more (`proc_dointvec_minmax`). These are Linux master's
     defaults (7.0's were 1000 and 50 for the namespace's two).
+  - `ipv4/neigh` and `ipv6/neigh` have a directory for `default` and for
+    each device of the family, `lo` and the veth ends (IPv6's of those with
+    IPv6), as `neigh_sysctl_register` makes them, each with the 17
+    parameters of `neigh_sysctl_template` (`mcast_solicit` to
+    `base_reachable_time_ms`), and `default`'s with the table's
+    `gc_interval` and `gc_thresh1` to `gc_thresh3` besides. The first
+    namespace has them as Linux is built (`arp_tbl`, `nd_tbl`), a new one
+    copies the first one's tables as they are then (`neigh_table_inherit`,
+    with `net.core.neigh_inherit_init_net` at 1, as built, which has no
+    file here), and a device that comes takes `default`'s as they are then
+    (`neigh_parms_alloc`). The
+    times are kept as the ticks of a kernel of 1000 a second, x86-64
+    Ubuntu's, and each file reads and writes them in its own unit: seconds
+    (`base_reachable_time`, `delay_first_probe_time`, `gc_stale_time`,
+    `gc_interval`, any `int`), hundredths of a second (`retrans_time`,
+    `anycast_delay`, `proxy_delay`, `locktime`), or milliseconds
+    (`retrans_time_ms`, `base_reachable_time_ms`, and
+    `interval_probe_time_ms`, from a second to a day); IPv6's
+    `retrans_time` reads and writes the ticks themselves, as
+    `ndisc_ifinfo_sysctl_change` does. The counts take 0 to `INT_MAX`,
+    and `unres_qlen` sets `unres_qlen_bytes` in packets of 2090 bytes. A
+    value out of range, or one a kernel `int` cannot hold, is `EINVAL`. A
+    device's value that no write has set follows `default`'s as it
+    changes; one written once, even by a write that failed or was past the
+    start, keeps its own (`neigh_proc_update`). A base reachable time that
+    is taken sets the reachable time anew, but for IPv6's `default`
+    (`neigh_proc_base_reachable_time`, `ndisc_ifinfo_sysctl_change`). A
+    neighbour table dump gives them all, and `lo`'s `IFLA_INET6_CACHEINFO`
+    its IPv6 reachable and retransmission times; a write of `lo`'s IPv6
+    `retrans_time`, `base_reachable_time` or their `_ms` forms tells
+    `RTNLGRP_IPV6_IFINFO` of `lo` (`inet6_ifinfo_notify`).
   - A link's `IFLA_AF_SPEC` shows them in its IPv4 and IPv6 settings,
     and IPv6 is ready only with `disable_ipv6` off.
 

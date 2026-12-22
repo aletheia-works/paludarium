@@ -3802,7 +3802,7 @@ fn link_message(network: &Network, seq: u32, port: u32, flags: u16, mask: u32) -
     attribute(
         &mut body,
         IFLA_AF_SPEC,
-        &af_spec(network.lo_conf(), up, stats),
+        &af_spec(network.lo_conf(), network.lo_neigh6(), up, stats),
     );
     attribute(&mut body, IFLA_MAP, &[0; 32]);
     attribute(&mut body, IFLA_DEVLINK_PORT | NLA_F_NESTED, &[]);
@@ -3815,10 +3815,16 @@ fn link_message(network: &Network, seq: u32, port: u32, flags: u16, mask: u32) -
 /// duplicate address detection, its MTU), not the host's a new namespace
 /// copies on Linux, but for those `conf` has, as `/proc/sys/net` sets them
 /// ([`crate::netconf`]). IPv6 is ready while `lo` is up with IPv6 on; its
-/// creation time is 0, its reachable time the base 30 seconds, where
-/// Linux's is random; its statistics are zero and left out without
-/// `stats`.
-fn af_spec(conf: (crate::netdev::Conf4, crate::netdev::Conf6), up: bool, stats: bool) -> Vec<u8> {
+/// creation time is 0, its reachable and retransmission times those of
+/// its neighbour discovery's parameters `nd` (the reachable time the base
+/// one as it was last set, where Linux's is random); its statistics are
+/// zero and left out without `stats`.
+fn af_spec(
+    conf: (crate::netdev::Conf4, crate::netdev::Conf6),
+    nd: crate::neigh_parms::Parms,
+    up: bool,
+    stats: bool,
+) -> Vec<u8> {
     let mut inet: [i32; 33] = [
         0, 0, 0, 1, 1, 1, 1, 0, 1, 0, 0, 0, 0, 0, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 10000, 1000,
         0, 0, 0, 0, 1,
@@ -3846,13 +3852,18 @@ fn af_spec(conf: (crate::netdev::Conf4, crate::netdev::Conf6), up: bool, stats: 
     attribute(
         &mut spec,
         u16::from(AF_INET6),
-        &inet6_settings(conf.1, up, stats),
+        &inet6_settings(conf.1, nd, up, stats),
     );
     spec
 }
 /// `lo`'s IPv6 settings, as `inet6_fill_ifla6_attrs` gives them, for
 /// [`af_spec`] and [`inet6_link_message`].
-fn inet6_settings(conf: crate::netdev::Conf6, up: bool, stats: bool) -> Vec<u8> {
+fn inet6_settings(
+    conf: crate::netdev::Conf6,
+    nd: crate::neigh_parms::Parms,
+    up: bool,
+    stats: bool,
+) -> Vec<u8> {
     let mut values: [i32; 60] = [
         0, 64, 65536, 1, 1, 1, 1, -1, 4000, 1000, -1, 172_800, 86400, 3, 600, 16, 0, 1, 1, 1,
         60000, 0, 0, 0, 0, 0, 0, -1, 0, 0, 10000, 1000, 1, 0, 0, 1, 0, 0, 1, 0, 0, 0, 0, 3_600_000,
@@ -3879,11 +3890,12 @@ fn inet6_settings(conf: crate::netdev::Conf6, up: bool, stats: bool) -> Vec<u8> 
     };
     attribute(&mut inet6, IFLA_INET6_FLAGS, &ready.to_le_bytes());
     // `ifla_cacheinfo`: the largest reassembly, creation time, reachable
-    // and retransmission times.
+    // and retransmission times, in milliseconds cut to 32 bits
+    // (`jiffies_to_msecs`).
     attribute(
         &mut inet6,
         IFLA_INET6_CACHEINFO,
-        &words(&[65535, 0, 30000, 1000]),
+        &words(&[65535, 0, nd.reachable, nd.data[4]]),
     );
     attribute(&mut inet6, IFLA_INET6_CONF, &words(&values));
     if stats {
@@ -3913,7 +3925,7 @@ fn inet6_link_message(network: &Network, seq: u32, port: u32, flags: u16) -> Vec
     attribute(
         &mut body,
         IFLA_PROTINFO,
-        &inet6_settings(network.lo_conf().1, up, true),
+        &inet6_settings(network.lo_conf().1, network.lo_neigh6(), up, true),
     );
     message(RTM_NEWLINK, flags, seq, port, &body)
 }
@@ -6536,51 +6548,56 @@ fn neighbour_get(
 /// The parameters of a neighbour table (`struct neigh_parms`), as
 /// `neightbl_fill_parms` puts them in `NDTA_PARMS`: a device's (`lo` or a
 /// veth end, by its index), which each of its neighbours of the family
-/// holds a reference to (`refs`), or the table's own. Each is the table's default, as Linux
-/// starts them (`arp_tbl` and `nd_tbl`): their reachable time is the base
-/// one, where Linux's is a random one from half of it to one and a half
-/// times it (`neigh_rand_reach_time`); the queue's length in packets is
-/// its bytes over `SKB_TRUESIZE(ETH_FRAME_LEN)`, 2090 bytes on x86-64.
-fn neighbour_parms(body: &mut Vec<u8>, v6: bool, device: Option<i32>, refs: u32) {
-    const QUEUE_LEN_BYTES: u32 = 212_992;
+/// holds a reference to (`refs`), or the table's own, `default`'s
+/// ([`crate::neigh_parms`]). The reachable time is the base one as it was
+/// last set, where Linux's is a random one from half of it to one and a
+/// half times it (`neigh_rand_reach_time`); the queue's length in packets
+/// is its bytes over `SKB_TRUESIZE(ETH_FRAME_LEN)`, 2090 bytes on x86-64.
+/// Each time is in milliseconds cut to 32 bits (`jiffies_to_msecs`).
+fn neighbour_parms(
+    body: &mut Vec<u8>,
+    parms: &crate::neigh_parms::Parms,
+    device: Option<i32>,
+    refs: u32,
+) {
     let mut nest = Vec::new();
     let u32_attribute =
         |nest: &mut Vec<u8>, kind: u16, value: u32| attribute(nest, kind, &value.to_le_bytes());
-    let msecs =
-        |nest: &mut Vec<u8>, kind: u16, value: u64| attribute(nest, kind, &value.to_le_bytes());
+    let msecs = |nest: &mut Vec<u8>, kind: u16, value: i32| {
+        attribute(nest, kind, &u64::from(value as u32).to_le_bytes());
+    };
     if let Some(index) = device {
         attribute(&mut nest, 1, &index.to_le_bytes());
     }
+    let data = &parms.data;
     // NDTPA_REFCNT, NDTPA_QUEUE_LENBYTES, NDTPA_QUEUE_LEN,
     // NDTPA_PROXY_QLEN, NDTPA_APP_PROBES, NDTPA_UCAST_PROBES,
     // NDTPA_MCAST_PROBES, NDTPA_MCAST_REPROBES.
+    u32_attribute(&mut nest, 2, refs);
     for (kind, value) in [
-        (2, refs),
-        (16, QUEUE_LEN_BYTES),
-        (8, QUEUE_LEN_BYTES / 2090),
-        (14, 64),
-        (9, 0),
-        (10, 3),
-        (11, 3),
-        (17, 0),
+        (16, data[9]),
+        (8, data[9] / crate::neigh_parms::PACKET_TRUESIZE),
+        (14, data[10]),
+        (9, data[2]),
+        (10, data[1]),
+        (11, data[0]),
+        (17, data[3]),
     ] {
-        u32_attribute(&mut nest, kind, value);
+        u32_attribute(&mut nest, kind, value as u32);
     }
     // NDTPA_REACHABLE_TIME, NDTPA_BASE_REACHABLE_TIME, NDTPA_GC_STALETIME,
     // NDTPA_DELAY_PROBE_TIME, NDTPA_RETRANS_TIME, NDTPA_ANYCAST_DELAY,
-    // NDTPA_PROXY_DELAY, NDTPA_LOCKTIME (none for IPv6) and
-    // NDTPA_INTERVAL_PROBE_TIME_MS, in milliseconds.
-    let lock = if v6 { 0 } else { 1000 };
+    // NDTPA_PROXY_DELAY, NDTPA_LOCKTIME and NDTPA_INTERVAL_PROBE_TIME_MS.
     for (kind, value) in [
-        (3, 30_000),
-        (4, 30_000),
-        (6, 60_000),
-        (7, 5000),
-        (5, 1000),
-        (12, 1000),
-        (13, 800),
-        (15, lock),
-        (19, 5000),
+        (3, parms.reachable),
+        (4, data[5]),
+        (6, data[8]),
+        (7, data[6]),
+        (5, data[4]),
+        (12, data[11]),
+        (13, data[12]),
+        (15, data[13]),
+        (19, data[7]),
     ] {
         msecs(&mut nest, kind, value);
     }
@@ -6647,6 +6664,14 @@ fn neighbour_tables(
             .collect();
         (ends, ends6)
     };
+    let (tables, parms) = {
+        let devices = network.devices();
+        let parms: Vec<_> = devices
+            .iter()
+            .map(|d| (d.index, d.neigh4, d.neigh6))
+            .collect();
+        ((devices.neigh4, devices.neigh6), parms)
+    };
     let addresses = network.addresses();
     let since = (now / 1_000_000) as u32;
     let mut messages = Vec::new();
@@ -6668,9 +6693,11 @@ fn neighbour_tables(
             if v6 { b"ndisc_cache\0" } else { b"arp_cache\0" },
         );
         // NDTA_GC_INTERVAL, then NDTA_THRESH1 to NDTA_THRESH3.
-        attribute(&mut body, 8, &30_000u64.to_le_bytes());
-        for (kind, value) in [(2u16, 128u32), (3, 512), (4, 1024)] {
-            attribute(&mut body, kind, &value.to_le_bytes());
+        let table = if v6 { &tables.1 } else { &tables.0 };
+        let interval = u64::from(table.gc_interval as u32);
+        attribute(&mut body, 8, &interval.to_le_bytes());
+        for (kind, value) in [2u16, 3, 4].into_iter().zip(table.thresh) {
+            attribute(&mut body, kind, &(value as u32).to_le_bytes());
         }
         // `struct ndt_config`: the key's length, an entry's size
         // (`struct neighbour` with its key, on x86-64), the entries, the
@@ -6685,7 +6712,7 @@ fn neighbour_tables(
         attribute(&mut body, 5, &config);
         // `struct ndt_stats`.
         attribute(&mut body, 7, &[0; 88]);
-        neighbour_parms(&mut body, v6, None, 1);
+        neighbour_parms(&mut body, &table.parms, None, 1);
         messages.push(message(RTM_NEWNEIGHTBL, NLM_F_MULTI, seq, port, &body));
         // Each device's, the newest first, as `neigh_parms_alloc` puts each
         // right after the table's: IPv4's of the veth ends too
@@ -6710,7 +6737,11 @@ fn neighbour_tables(
                 1,
                 if v6 { b"ndisc_cache\0" } else { b"arp_cache\0" },
             );
-            neighbour_parms(&mut body, v6, Some(index), 1 + refs);
+            let Some(&(_, four, six)) = parms.iter().find(|(i, ..)| *i == index) else {
+                continue;
+            };
+            let own = if v6 { six } else { four };
+            neighbour_parms(&mut body, &own, Some(index), 1 + refs);
             messages.push(message(RTM_NEWNEIGHTBL, NLM_F_MULTI, seq, port, &body));
         }
     }
@@ -7074,6 +7105,19 @@ pub(crate) fn set_ipv6(network: &Network, on: bool, now: u64) {
         });
     }
     notify(network, notices, None);
+}
+/// Tells `RTNLGRP_IPV6_IFINFO` of `network`'s loopback, as a write of its
+/// IPv6 retransmission or base reachable time does
+/// (`ndisc_ifinfo_sysctl_change`, `inet6_ifinfo_notify`).
+pub(crate) fn ifinfo6(network: &Network) {
+    let notice = Notice {
+        to: None,
+        heard: false,
+        group: RTNLGRP_IPV6_IFINFO,
+        origin: 0,
+        bytes: inet6_link_message(network, 0, 0, 0),
+    };
+    notify(network, vec![notice], None);
 }
 thread_local! {
     /// What a namespace going while a request is taken tells, kept until
@@ -8837,7 +8881,12 @@ mod tests {
         );
         assert_eq!(
             found[4].1,
-            inet6_settings(crate::netdev::Conf6::default(), false, true)
+            inet6_settings(
+                crate::netdev::Conf6::default(),
+                crate::neigh_parms::Parms::built(true),
+                false,
+                true
+            )
         );
         network.set_up(true, 0);
         let link = inet6_link_message(&network, 4, 7, NLM_F_MULTI);

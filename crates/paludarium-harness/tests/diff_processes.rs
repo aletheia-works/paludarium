@@ -1326,6 +1326,8 @@ mod linux {
         // Makes namespaces, and its checks depend on CAP_SYS_ADMIN.
         processes_namespaces => ("namespaces", "process", root),
         // Makes network namespaces, and its checks depend on CAP_SYS_ADMIN.
+        processes_neigh_sysctl => ("neigh-sysctl", "process", root),
+        // Makes network namespaces, and its checks depend on CAP_SYS_ADMIN.
         processes_neighbour_ageing => ("neighbour-ageing", "process", root),
         // Makes network namespaces, and its checks depend on CAP_SYS_ADMIN.
         processes_neighbour_changes => ("neighbour-changes", "process", root),

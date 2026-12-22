@@ -173,6 +173,10 @@ pub(crate) struct Device {
     pub kind: DeviceKind,
     pub conf4: Conf4,
     pub conf6: Conf6,
+    /// Its parameters of ARP's and of neighbour discovery's tables
+    /// ([`crate::neigh_parms`]).
+    pub neigh4: crate::neigh_parms::Parms,
+    pub neigh6: crate::neigh_parms::Parms,
     /// The IPv4 multicast groups it has joined.
     pub groups4: crate::multicast::Groups<core::net::Ipv4Addr>,
     /// The IPv6 ones its sockets have.
@@ -226,6 +230,8 @@ impl Device {
                 accept_dad: -1,
                 ..Conf6::default()
             },
+            neigh4: crate::neigh_parms::Parms::built(false),
+            neigh6: crate::neigh_parms::Parms::built(true),
             groups4: crate::multicast::Groups::default(),
             groups6: crate::multicast::all_nodes(0),
             links: crate::multicast::Links::default(),
@@ -252,6 +258,8 @@ impl Device {
             kind: DeviceKind::Veth,
             conf4: conf.0,
             conf6: conf.1,
+            neigh4: crate::neigh_parms::Parms::built(false),
+            neigh6: crate::neigh_parms::Parms::built(true),
             groups4: crate::multicast::Groups::default(),
             groups6: crate::multicast::Groups::default(),
             links: crate::multicast::Links::ethernet(),
@@ -289,6 +297,9 @@ pub(crate) struct Devices {
     pub default4: Conf4,
     pub all6: Conf6,
     pub default6: Conf6,
+    /// ARP's and neighbour discovery's tables, with `default`'s parameters.
+    pub neigh4: crate::neigh_parms::Table,
+    pub neigh6: crate::neigh_parms::Table,
     /// The changes of the devices' IPv4 groups netlink has yet to tell of
     /// ([`crate::multicast::Told4`]), in their order.
     pub told4: Vec<crate::multicast::Told4>,
@@ -316,6 +327,8 @@ impl Devices {
                 accept_dad: 1,
                 ..Conf6::default()
             },
+            neigh4: crate::neigh_parms::Table::built(false),
+            neigh6: crate::neigh_parms::Table::built(true),
             told4: Vec::new(),
             told6: Vec::new(),
         }
@@ -449,14 +462,52 @@ impl Devices {
         Ok(name.to_vec())
     }
     /// Adds `device`, in the order of the indices, and moves where the next
-    /// unasked index is looked for past one it took so.
-    pub(crate) fn add(&mut self, device: Device, asked: bool) {
+    /// unasked index is looked for past one it took so. Its neighbour
+    /// parameters are the tables' `default`'s as they are now
+    /// (`neigh_parms_alloc`).
+    pub(crate) fn add(&mut self, mut device: Device, asked: bool) {
+        device.neigh4 = self.neigh4.parms.copied();
+        device.neigh6 = self.neigh6.parms.copied();
         if !asked {
             self.next = device.index.saturating_add(1);
         }
         self.made.push(device.index);
         let at = self.list.partition_point(|d| d.index < device.index);
         self.list.insert(at, device);
+    }
+    /// A write of `var` of IPv6's neighbour parameters where `v6`, else
+    /// IPv4's, of `default` (`None`) or the device of `index`
+    /// ([`crate::neigh_parms::set`]): false for a device there is not.
+    pub(crate) fn set_neigh(
+        &mut self,
+        v6: bool,
+        whose: Option<i32>,
+        var: crate::neigh_parms::Var,
+        value: Option<i32>,
+        reset: bool,
+    ) -> bool {
+        fn parms(d: &mut Device, v6: bool) -> &mut crate::neigh_parms::Parms {
+            if v6 { &mut d.neigh6 } else { &mut d.neigh4 }
+        }
+        let table = if v6 {
+            &mut self.neigh6
+        } else {
+            &mut self.neigh4
+        };
+        match whose {
+            None => {
+                let devices = self.list.iter_mut().map(|d| parms(d, v6));
+                crate::neigh_parms::set(table, None, devices, var, value, reset);
+            }
+            Some(index) => {
+                let Some(device) = self.list.iter_mut().find(|d| d.index == index) else {
+                    return false;
+                };
+                let none = core::iter::empty();
+                crate::neigh_parms::set(table, Some(parms(device, v6)), none, var, value, reset);
+            }
+        }
+        true
     }
     /// Removes the device of `index`.
     pub(crate) fn remove(&mut self, index: i32) -> Option<Device> {

@@ -4512,8 +4512,9 @@ master の動作を確かめており、本物のカーネルとは比べてい�
     （`neigh_carrier_down`）、端がなくなるか別の名前空間に移るとすべてが消えます。
   - **近隣の表:** `RTM_GETNEIGHTBL` のダンプは、`neightbl_dump_info` と同じく、
     ファミリーが指す表（`AF_UNSPEC` では ARP と近隣探索の表、ほかのファミリーでは
-    なし）を、名前、ガベージコレクションの間隔としきい値、構成、統計、既定の
+    なし）を、名前、ガベージコレクションの間隔としきい値、構成、統計、`default` の
     パラメーターとともに返し、続けてデバイスごとのパラメーターを新しいものから返します。
+    パラメーターは `/proc/sys/net/ipv4/neigh` と `ipv6/neigh` が設定したものです。
     ARP では veth の端と `lo` のもの（`inetdev_init`）、近隣探索では `lo` と IPv6 を
     持つ端のもの（`ipv6_add_dev`）です。
     それぞれ、その近隣が持つ参照を数えます。厳しく調べるときは、短い `ndtmsg`、詰め物のある
@@ -5810,7 +5811,8 @@ master の動作を確かめており、本物のカーネルとは比べてい�
   `ipv6/conf/<デバイス>/accept_dad`、`disable_ipv6`、`forwarding`、`hop_limit`、
   `ipv4/fib_multipath_hash_seed`、`ipv4/fib_multipath_use_neigh`、`ipv4` と `ipv6` それぞれの
   `fib_multipath_hash_policy` と `fib_multipath_hash_fields`、`ipv4/ip_default_ttl`、
-  `ipv4/tcp_shrink_window`、`ipv4/tcp_notsent_lowat`、`ipv6/auto_flowlabels`、ICMP の制限の
+  `ipv4/tcp_shrink_window`、`ipv4/tcp_notsent_lowat`、`ipv6/auto_flowlabels`、
+  `ipv4/neigh/<デバイス>` と `ipv6/neigh/<デバイス>` の近隣の表のパラメーター、ICMP の制限の
   `ipv4/icmp_msgs_burst`、`icmp_msgs_per_sec`、
   `icmp_ratelimit`、`icmp_ratemask` と `ipv6/icmp/ratelimit`、`ratemask` です。
   ファイルとディレクトリは、
@@ -5887,6 +5889,31 @@ master の動作を確かめており、本物のカーネルとは比べてい�
     どの `int` も取り、書いたとおりに読み返します。`icmp_msgs_per_sec` と `icmp_msgs_burst` は 0 以上を取ります
     （`proc_dointvec_minmax`）。これらは Linux master の既定値です（7.0 では
     名前空間の二つは 1000 と 50 でした）。
+  - `ipv4/neigh` と `ipv6/neigh` には、`neigh_sysctl_register` と同じく、`default` と
+    そのファミリーのデバイス（`lo` と veth の端。IPv6 では IPv6 を持つもの）ごとの
+    ディレクトリがあります。どれにも `neigh_sysctl_template` の 17 のパラメーター
+    （`mcast_solicit` から `base_reachable_time_ms` まで）があり、`default` には表の
+    `gc_interval` と `gc_thresh1` から `gc_thresh3` もあります。最初の名前空間では Linux の
+    組み込みの値（`arp_tbl`、`nd_tbl`）で、新しい名前空間はそのときの最初の名前空間の表を
+    写します（`neigh_table_inherit`。`net.core.neigh_inherit_init_net` は組み込みの 1 で、
+    ここにはファイルがありません）。来たデバイスはそのときの `default` の値を受け取ります
+    （`neigh_parms_alloc`）。時間は 1 秒に 1000 回刻むカーネル（x86-64 の
+    Ubuntu のもの）の刻みで持ち、ファイルごとの単位で読み書きします。秒
+    （`base_reachable_time`、`delay_first_probe_time`、`gc_stale_time`、`gc_interval`。
+    どの `int` でも受け取ります）、100 分の 1 秒（`retrans_time`、`anycast_delay`、
+    `proxy_delay`、`locktime`）、ミリ秒（`retrans_time_ms`、`base_reachable_time_ms`、
+    1 秒から 1 日までの `interval_probe_time_ms`）です。IPv6 の `retrans_time` は、
+    `ndisc_ifinfo_sysctl_change` と同じく刻みそのものを読み書きします。数は 0 から
+    `INT_MAX` までで、`unres_qlen` は `unres_qlen_bytes` を 2090 バイトのパケットの数で
+    設定します。範囲の外の値と、カーネルの `int` に入らない値は `EINVAL` です。書き込みで
+    設定していないデバイスの値は `default` の値の変化に従います。一度書いた値は、失敗した
+    書き込みや先頭より後ろへの書き込みでも、そのデバイスのものになります
+    （`neigh_proc_update`）。受け取った基準の到達可能時間は到達可能時間も設定し直します。
+    IPv6 の `default` だけはしません（`neigh_proc_base_reachable_time`、
+    `ndisc_ifinfo_sysctl_change`）。近隣の表のダンプはこれらをすべて返し、`lo` の
+    `IFLA_INET6_CACHEINFO` は IPv6 の到達可能時間と再送の時間を返します。`lo` の IPv6 の
+    `retrans_time`、`base_reachable_time`、それらの `_ms` を書くと、
+    `RTNLGRP_IPV6_IFINFO` に `lo` を伝えます（`inet6_ifinfo_notify`）。
   - リンクの `IFLA_AF_SPEC` の IPv4 と IPv6 の設定にこれらが出ます。IPv6 は
     `disable_ipv6` が切れているときだけ準備ができています。
 

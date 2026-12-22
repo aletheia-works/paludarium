@@ -2416,6 +2416,13 @@ impl Network {
             .map(|lo| (lo.conf4, lo.conf6))
             .unwrap_or_default()
     }
+    /// The loopback's parameters of neighbour discovery
+    /// ([`crate::neigh_parms`]).
+    pub(crate) fn lo_neigh6(&self) -> crate::neigh_parms::Parms {
+        self.devices()
+            .by_index(crate::netdev::LOOPBACK_INDEX)
+            .map_or_else(|| crate::neigh_parms::Parms::built(true), |lo| lo.neigh6)
+    }
     /// Whether the loopback's IPv6 is off (`disable_ipv6`).
     pub(crate) fn ipv6_off(&self) -> bool {
         self.lo_conf().1.disable_ipv6 != 0

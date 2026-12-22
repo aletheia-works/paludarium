@@ -318,18 +318,28 @@ pub(crate) fn set_disable_ipv6(
 
 /// A new network namespace's settings: `new` takes `first`'s IPv4 `all`
 /// and `default` (`devinet_init_net`), while IPv6's stay as built
-/// (`addrconf_init_net`, which copies none at 0), and its devices take
-/// `default`'s, as they are made.
+/// (`addrconf_init_net`, which copies none at 0), and the neighbour
+/// tables' (`neigh_table_inherit`), and its devices take `default`'s, as
+/// they are made.
 pub(crate) fn inherit(new: &Network, first: &Network) {
-    let (all4, default4) = {
+    let (all4, default4, neigh4, neigh6) = {
         let first = first.devices();
-        (first.all4, first.default4)
+        (
+            first.all4,
+            first.default4,
+            first.neigh4.inherited(),
+            first.neigh6.inherited(),
+        )
     };
     let mut devices = new.devices();
     devices.all4 = all4;
     devices.default4 = default4;
+    devices.neigh4 = neigh4;
+    devices.neigh6 = neigh6;
     for device in devices.iter_mut() {
         device.conf4 = default4;
+        device.neigh4 = neigh4.parms.copied();
+        device.neigh6 = neigh6.parms.copied();
     }
 }
 

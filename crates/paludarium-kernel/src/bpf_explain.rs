@@ -43,6 +43,9 @@ pub(crate) struct Report {
     /// How many of the path's oldest events are not kept, of every
     /// register, which the causal path says at its end.
     pub(crate) lost: usize,
+    /// What is explained before this one, and how many bytes of the
+    /// refusal's line are about that: the log has the two in turn.
+    pub(crate) first: Option<(usize, Box<Report>)>,
 }
 
 /// One thing a path did that led to a refusal: the instruction, and what
@@ -79,6 +82,7 @@ impl Report {
             suggestion: suggestion.into(),
             causes: None,
             lost: 0,
+            first: None,
         }
     }
 
@@ -98,6 +102,7 @@ impl Report {
             suggestion: suggestion.into(),
             causes: None,
             lost: 0,
+            first: None,
         }
     }
 

@@ -435,18 +435,27 @@ fn verify(
         bpf_verifier::check_after(insns, options, &mut maps, || late(c, attr))
     };
     let result = result.inspect_err(|rejection| {
-        if !rejection.line.is_empty() {
-            lines.push(rejection.line.clone());
-        }
         // Master's explanation, which begins and ends with an empty line
         // (the lines are joined with the newline it ends in).
-        if let Some(report) = rejection
+        let text = |report: &bpf_verifier::Report| {
+            let text = report.text(rejection.wired.as_deref().unwrap_or(insns));
+            text.strip_suffix('\n').unwrap_or(&text).to_owned()
+        };
+        let report = rejection
             .report
             .as_ref()
-            .filter(|_| log.wants_explanations())
-        {
-            let text = report.text(rejection.wired.as_deref().unwrap_or(insns));
-            lines.push(text.strip_suffix('\n').unwrap_or(&text).to_owned());
+            .filter(|_| log.wants_explanations());
+        let mut line = rejection.line.as_str();
+        if let Some((bytes, first)) = report.and_then(|report| report.first.as_ref()) {
+            let (own, rest) = line.split_at(*bytes);
+            lines.extend([own.to_owned(), text(first)]);
+            line = rest.strip_prefix('\n').unwrap_or(rest);
+        }
+        if !line.is_empty() {
+            lines.push(line.to_owned());
+        }
+        if let Some(report) = report {
+            lines.push(text(report));
         }
     });
     let (processed, max, functions) = match &result {

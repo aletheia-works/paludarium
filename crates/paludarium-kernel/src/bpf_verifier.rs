@@ -63,8 +63,8 @@
 //! - The loader has `CAP_BPF` and `CAP_PERFMON` ([`crate::bpf_prog`]
 //!   refuses others), so the verifier allows what Linux allows them:
 //!   pointer leaks, uninitialized stack reads and no Spectre sanitizing.
-use crate::bpf_explain::Report;
-use history::{About, Event, Forgotten, History, Past, Path, Touched};
+pub(crate) use crate::bpf_explain::Report;
+use history::{About, Event, Forgotten, History, NoSize, Past, Path, TAKEN_TYPES, Touched};
 use paludarium_types::Errno;
 use std::rc::Rc;
 
@@ -3509,27 +3509,60 @@ impl Walk {
         let (least, len, smin) = match s.regs[4] {
             Reg::Scalar(len, _) => len.bounds(),
             reg => {
-                return refuse(EACCES, format!("R4 type={} expected=scalar", reg_name(reg)));
+                return refuse_about(
+                    EACCES,
+                    format!("R4 type={} expected=scalar", reg_name(reg)),
+                    About::Argument {
+                        reg: 4,
+                        got: reg_name(reg),
+                        takes: "scalar",
+                        suggestion: "Pass an integer scalar length for this memory argument.",
+                    },
+                );
             }
         };
         let sized = if smin < 0 {
-            refuse(
+            refuse_about(
                 EACCES,
                 "R4 min value is negative, either use unsigned or 'var &= const'",
+                About::Size {
+                    reg: 4,
+                    not: NoSize::Negative(smin),
+                },
             )
         } else if least == 0 {
             // Linux prints the bounds as signed numbers.
-            refuse(
+            refuse_about(
                 EACCES,
                 format!("R4 invalid zero-sized read: u64=[0,{}]", len as i64),
+                About::Size {
+                    reg: 4,
+                    not: NoSize::Zero,
+                },
             )
         } else if len >= MAX_VAR_SIZE {
-            refuse(
+            refuse_about(
                 EACCES,
                 "R4 unbounded memory access, use 'var &= const' or 'if (var < const)'",
+                About::Size {
+                    reg: 4,
+                    not: NoSize::Large(len),
+                },
             )
         } else {
-            self.helper_write(s, 3, len as i64)
+            self.helper_write(s, 3, len as i64).map_err(|mut refused| {
+                // Master explains a value's bounds, and then the pair.
+                let first = refused
+                    .about
+                    .take()
+                    .map(|about| (refused.line.len(), about));
+                refused.about = Some(Box::new(About::Memory {
+                    reg: 3,
+                    size: 4,
+                    first,
+                }));
+                refused
+            })
         };
         let written = sized.map_err(|mut refused| {
             let pair = "R3 and R4 memory, len pair leads to invalid memory access";
@@ -3866,12 +3899,17 @@ fn pointer_arg(s: &State, r: u8) -> Checked<()> {
 /// in range (`mem_types`). Master's list ends with the context, which 7.0's
 /// has not: see [`context_memory`].
 fn memory_type(r: u8, reg: Reg) -> Checked<()> {
-    refuse(
+    const TAKES: &str =
+        "fp, pkt, pkt_meta, map_key, map_value, mem, ringbuf_mem, buf, trusted_ptr_, ctx";
+    refuse_about(
         EACCES,
-        format!(
-            "R{r} type={} expected=fp, pkt, pkt_meta, map_key, map_value, mem, ringbuf_mem, buf, trusted_ptr_, ctx",
-            reg_name(reg)
-        ),
+        format!("R{r} type={} expected={TAKES}", reg_name(reg)),
+        About::Argument {
+            reg: r,
+            got: reg_name(reg),
+            takes: TAKES,
+            suggestion: TAKEN_TYPES,
+        },
     )
 }
 
@@ -3917,9 +3955,15 @@ fn map_in(s: &State, r: u8) -> Checked<u8> {
     pointer_arg(s, r)?;
     match s.regs[usize::from(r)] {
         Reg::Ptr(Ptr::Map(map), _) => Ok(map),
-        reg => refuse(
+        reg => refuse_about(
             EACCES,
             format!("R{r} type={} expected=map_ptr", reg_name(reg)),
+            About::Argument {
+                reg: r,
+                got: reg_name(reg),
+                takes: "map_ptr",
+                suggestion: TAKEN_TYPES,
+            },
         ),
     }
 }

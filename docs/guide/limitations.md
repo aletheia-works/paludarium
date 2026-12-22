@@ -1272,9 +1272,11 @@ still follow 7.0 and are moving to master
   through, the context read through once moved, arithmetic a pointer does
   not take (32-bit, before its NULL check, by an offset too far, a map's,
   a stack's subtraction, a pointer taken from a number), a helper's
-  argument that is not the context or that may be NULL, or an access to a
-  map's value that may be out of its bounds. For those, master also writes what the
-  path did before ("Causal path"): each branch it took, and what happened
+  argument (of a type it does not take, that may be NULL, a size that may
+  be 0, negative or too large, or a buffer shorter than its size), or an
+  access to a map's value that may be out of its bounds. For those, master
+  also writes what the path did before ("Causal path"): each branch it
+  took, and what happened
   to the register, back through the moves that copied it and to a value
   that did not read the one before it, which is kept here for each path
   as it is walked; of more than 64 such events, the first and last 32.

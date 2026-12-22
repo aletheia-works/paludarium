@@ -3971,6 +3971,121 @@ static int case_explained(void) {
               MOV_REG(4, 10), ADD(4, -48), JEQ(6, 1, 7), ADD(4, 8), JEQ(6, 2, 5), ADD(4, 8), JEQ(6, 3, 3),
               ADD(4, 8), JEQ(6, 4, 1), ADD(4, 8), LDX_DW(5, 4, 0), LDX_DW(0, 5, 0), ST_DW(10, -8, 6),
               LDX_DW(2, 10, -8), LDX_W(0, 2, 0), MOV(0, 0), EXIT());
+    /* A helper's argument of each kind, and each thing wrong with one. */
+    int queue = map(22, 0, 8, 1, 0), progs = map(3, 4, 4, 1, 0);
+    int readonly = map(1, 4, 8, 1, 0x80), readqueue = map(22, 0, 8, 1, 0x80); /* BPF_F_RDONLY_PROG */
+    EXPLAINED("stack for the map", MOV_REG(1, 10), MOV_REG(2, 10), ADD(2, -4), CALL(LOOKUP), MOV(0, 0),
+              EXIT());
+    EXPLAINED("0 for the map", MOV(1, 0), MOV_REG(2, 10), CALL(LOOKUP), MOV(0, 0), EXIT());
+    EXPLAINED("size of 0", MOV(2, 0), MOV_REG(3, 10), ADD(3, -8), MOV(4, 0), CALL(LOAD_BYTES), MOV(0, 0),
+              EXIT());
+    EXPLAINED("size below 0", MOV(2, 0), MOV_REG(3, 10), ADD(3, -8), MOV(4, -1), CALL(LOAD_BYTES), MOV(0, 0),
+              EXIT());
+    EXPLAINED("size of any number", MOV_REG(6, 1), CALL(7), MOV_REG(4, 0), MOV_REG(1, 6), MOV(2, 0),
+              MOV_REG(3, 10), ADD(3, -8), CALL(LOAD_BYTES), MOV(0, 0), EXIT());
+    EXPLAINED("size past the stack", MOV(2, 0), MOV_REG(3, 10), ADD(3, -8), MOV(4, 16), CALL(LOAD_BYTES),
+              MOV(0, 0), EXIT());
+    EXPLAINED("pointer for the size", MOV(2, 0), MOV_REG(3, 10), ADD(3, -8), MOV_REG(4, 10),
+              CALL(LOAD_BYTES), MOV(0, 0), EXIT());
+    EXPLAINED("context for the buffer", MOV(2, 0), MOV_REG(3, 1), MOV(4, 4), CALL(LOAD_BYTES), MOV(0, 0),
+              EXIT());
+    EXPLAINED("key from a slot, number for the map", ST_DW(10, -8, 5), LDX_DW(1, 10, -8), MOV_REG(2, 10),
+              ADD(2, -8), CALL(LOOKUP), MOV(0, 0), EXIT());
+    EXPLAINED("push, number for the map", MOV(1, 5), CALL(87), MOV(0, 0), EXIT());
+    EXPLAINED("tail call, number for the map", MOV(2, 5), MOV(3, 0), CALL(12), MOV(0, 0), EXIT());
+    EXPLAINED("tail call, context for the map", MOV_REG(2, 1), MOV(3, 0), CALL(12), MOV(0, 0), EXIT());
+    EXPLAINED("tail call, 0 for the map", MOV(2, 0), MOV(3, 0), CALL(12), MOV(0, 0), EXIT());
+    EXPLAINED_MAPS("value for the map", MOV_REG(9, 1), KEY4(hash), CALL(LOOKUP), JEQ(0, 0, 4), MOV_REG(1, 0),
+                   MOV_REG(2, 10), ADD(2, -4), CALL(LOOKUP), MOV(0, 0), EXIT());
+    EXPLAINED_MAPS("update, number for the value", KEY4(hash), MOV(3, 5), MOV(4, 0), CALL(UPDATE), MOV(0, 0),
+                   EXIT());
+    EXPLAINED_MAPS("update, 0 for the value", KEY4(hash), MOV(3, 0), MOV(4, 0), CALL(UPDATE), MOV(0, 0),
+                   EXIT());
+    EXPLAINED_MAPS("update, unread flags", KEY4(hash), MOV_REG(3, 10), ADD(3, -8), CALL(UPDATE), MOV(0, 0),
+                   EXIT());
+    EXPLAINED("number for the buffer", MOV(2, 0), MOV(3, 5), MOV(4, 8), CALL(26), MOV(0, 0), EXIT());
+    EXPLAINED("0 for the buffer", MOV(2, 0), MOV(3, 0), MOV(4, 8), CALL(26), MOV(0, 0), EXIT());
+    EXPLAINED("context moved for the buffer", MOV(2, 0), MOV_REG(3, 1), ADD(3, 4), MOV(4, 8), CALL(26),
+              MOV(0, 0), EXIT());
+    EXPLAINED_MAPS("buffer that may be null", MOV_REG(9, 1), KEY4(hash), CALL(LOOKUP), MOV_REG(3, 0),
+                   MOV_REG(1, 9), MOV(2, 0), MOV(4, 8), CALL(26), MOV(0, 0), EXIT());
+    EXPLAINED_MAPS("buffer past a value", MOV_REG(9, 1), KEY4(hash), CALL(LOOKUP), JEQ(0, 0, 6),
+                   MOV_REG(3, 0), ADD(3, 4), MOV_REG(1, 9), MOV(2, 0), MOV(4, 8), CALL(26), MOV(0, 0),
+                   EXIT());
+    EXPLAINED_MAPS("buffer below a value", MOV_REG(9, 1), KEY4(hash), CALL(LOOKUP), JEQ(0, 0, 6),
+                   MOV_REG(3, 0), ADD(3, -4), MOV_REG(1, 9), MOV(2, 0), MOV(4, 8), CALL(26), MOV(0, 0),
+                   EXIT());
+    EXPLAINED("buffer below the stack", MOV(2, 0), MOV_REG(3, 10), ADD(3, -2056), MOV(4, 8), CALL(26),
+              MOV(0, 0), EXIT());
+    EXPLAINED("buffer at an index past the stack", MOV_REG(9, 1), CALL(7), I(0x57, 0, 0, 0, 8),
+              MOV_REG(3, 10), ADD(3, -8), I(0x0f, 3, 0, 0, 0), MOV_REG(1, 9), MOV(2, 0), MOV(4, 8), CALL(26),
+              MOV(0, 0), EXIT());
+    EXPLAINED("buffer at any index", MOV_REG(9, 1), CALL(7), MOV_REG(3, 10), ADD(3, -8), I(0x0f, 3, 0, 0, 0),
+              MOV_REG(1, 9), MOV(2, 0), MOV(4, 8), CALL(26), MOV(0, 0), EXIT());
+    EXPLAINED("unread size", MOV(2, 0), MOV_REG(3, 10), ADD(3, -8), CALL(26), MOV(0, 0), EXIT());
+    EXPLAINED("unread offset", MOV_REG(3, 10), ADD(3, -8), MOV(4, 8), CALL(26), MOV(0, 0), EXIT());
+    EXPLAINED("size that may be 0", MOV_REG(9, 1), CALL(7), I(0x57, 0, 0, 0, 7), MOV_REG(4, 0),
+              MOV_REG(1, 9), MOV(2, 0), MOV_REG(3, 10), ADD(3, -8), CALL(26), MOV(0, 0), EXIT());
+    EXPLAINED("size that may be past the stack", MOV_REG(9, 1), CALL(7), I(0x57, 0, 0, 0, 15), ADD(0, 1),
+              MOV_REG(4, 0), MOV_REG(1, 9), MOV(2, 0), MOV_REG(3, 10), ADD(3, -8), CALL(26), MOV(0, 0),
+              EXIT());
+    EXPLAINED("size too large", MOV_REG(9, 1), CALL(7), I(0x57, 0, 0, 0, 0x7fffffff), ADD(0, 1),
+              MOV_REG(4, 0), MOV_REG(1, 9), MOV(2, 0), MOV_REG(3, 10), ADD(3, -8), CALL(26), MOV(0, 0),
+              EXIT());
+    EXPLAINED("size of a large number", MOV(2, 0), MOV_REG(3, 10), ADD(3, -8), MOV(4, 0x7fffffff), CALL(26),
+              MOV(0, 0), EXIT());
+    EXPLAINED("context for the size", MOV(2, 0), MOV_REG(3, 10), ADD(3, -8), MOV_REG(4, 1), CALL(26),
+              MOV(0, 0), EXIT());
+    EXPLAINED("size of 0, relative", MOV(2, 0), MOV_REG(3, 10), ADD(3, -8), MOV(4, 0), MOV(5, 0), CALL(68),
+              MOV(0, 0), EXIT());
+    EXPLAINED("size past the stack, relative", MOV(2, 0), MOV_REG(3, 10), ADD(3, -8), MOV(4, 16), MOV(5, 0),
+              CALL(68), MOV(0, 0), EXIT());
+    EXPLAINED("unread header, relative", MOV(2, 0), MOV_REG(3, 10), ADD(3, -8), MOV(4, 8), CALL(68),
+              MOV(0, 0), EXIT());
+    EXPLAINED_MAPS("size past a value", MOV_REG(9, 1), KEY4(hash), CALL(LOOKUP), JEQ(0, 0, 5), MOV_REG(3, 0),
+                   MOV_REG(1, 9), MOV(2, 0), MOV(4, 16), CALL(26), MOV(0, 0), EXIT());
+    EXPLAINED("size from the stack", ST_DW(10, -16, 16), MOV(2, 0), MOV_REG(3, 10), ADD(3, -8),
+              LDX_DW(4, 10, -16), CALL(26), MOV(0, 0), EXIT());
+    EXPLAINED("0 for the context", MOV(1, 0), CALL(46), MOV(0, 0), EXIT());
+    EXPLAINED("stack for the context", MOV_REG(1, 10), CALL(46), MOV(0, 0), EXIT());
+    EXPLAINED("load bytes, number for the context", MOV(1, 5), MOV(2, 0), MOV_REG(3, 10), ADD(3, -8),
+              MOV(4, 8), CALL(26), MOV(0, 0), EXIT());
+    EXPLAINED("cookie, stack for the context", MOV_REG(1, 10), CALL(122), MOV(0, 0), EXIT());
+    EXPLAINED("BPF_LD_ABS, unread context", I(0x30, 0, 0, 0, 0), MOV(0, 0), EXIT());
+    EXPLAINED("BPF_LD_IND, unread index", MOV_REG(6, 1), I(0x50, 0, 2, 0, 0), MOV(0, 0), EXIT());
+    EXPLAINED("a function, its caller's stack past the end", MOV_REG(2, 1), MOV_REG(1, 10),
+              I(0x85, 0, 1, 0, 2), MOV(0, 0), EXIT(), MOV_REG(3, 1), MOV_REG(1, 2), MOV(2, 0), MOV(4, 8),
+              CALL(26), MOV(0, 0), EXIT());
+    /* What master refuses with a line and no explanation. */
+    EXPLAINED_MAPS("tail call, hash for the map", LD_MAP(2, hash), MOV(3, 0), CALL(12), MOV(0, 0), EXIT());
+    EXPLAINED_MAPS("lookup in a program array", KEY4(progs), CALL(LOOKUP), MOV(0, 0), EXIT());
+    EXPLAINED_MAPS("pop from a hash", LD_MAP(1, hash), MOV_REG(2, 10), ADD(2, -8), CALL(88), MOV(0, 0),
+                   EXIT());
+    EXPLAINED_MAPS("delete from a read-only map", KEY4(readonly), CALL(DELETE), MOV(0, 0), EXIT());
+    EXPLAINED_MAPS("pop from a read-only map", LD_MAP(1, readqueue), MOV_REG(2, 10), ADD(2, -8), CALL(88),
+                   MOV(0, 0), EXIT());
+    EXPLAINED_MAPS("context for the key", MOV_REG(2, 1), LD_MAP(1, hash), CALL(LOOKUP), MOV(0, 0), EXIT());
+    EXPLAINED_MAPS("key past the stack", LD_MAP(1, hash), MOV_REG(2, 10), ADD(2, -2), CALL(LOOKUP),
+                   MOV(0, 0), EXIT());
+    EXPLAINED_MAPS("key at the frame pointer", LD_MAP(1, hash), MOV_REG(2, 10), CALL(LOOKUP), MOV(0, 0),
+                   EXIT());
+    EXPLAINED_MAPS("key below the stack", LD_MAP(1, hash), MOV_REG(2, 10), ADD(2, -2052), CALL(LOOKUP),
+                   MOV(0, 0), EXIT());
+    EXPLAINED_MAPS("key at an index past the stack", CALL(7), I(0x57, 0, 0, 0, 8), LD_MAP(1, hash),
+                   MOV_REG(2, 10), ADD(2, -8), I(0x0f, 2, 0, 0, 0), CALL(LOOKUP), MOV(0, 0), EXIT());
+    EXPLAINED_MAPS("key of a queue", LD_MAP(1, queue), MOV_REG(2, 10), ADD(2, -8), CALL(LOOKUP), MOV(0, 0),
+                   EXIT());
+    EXPLAINED_MAPS("update, value past the stack", KEY4(hash), MOV_REG(3, 10), ADD(3, -4), MOV(4, 0),
+                   CALL(UPDATE), MOV(0, 0), EXIT());
+    EXPLAINED_MAPS("push, value past the stack", LD_MAP(1, queue), MOV_REG(2, 10), ADD(2, -4), MOV(3, 0),
+                   CALL(87), MOV(0, 0), EXIT());
+    EXPLAINED_MAPS("pop, context for the value", MOV_REG(2, 1), LD_MAP(1, queue), CALL(88), MOV(0, 0),
+                   EXIT());
+    EXPLAINED_MAPS("pop, value past the stack", LD_MAP(1, queue), MOV_REG(2, 10), ADD(2, -4), CALL(88),
+                   MOV(0, 0), EXIT());
+    EXPLAINED_MAPS("peek, value past the stack", LD_MAP(1, queue), MOV_REG(2, 10), ADD(2, -4), CALL(89),
+                   MOV(0, 0), EXIT());
+    EXPLAINED_MAPS("BPF_LD_ABS, number for the context", MOV(6, 5), I(0x30, 0, 0, 0, 0), MOV(0, 0), EXIT());
     return 0;
 }
 

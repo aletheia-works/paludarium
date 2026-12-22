@@ -629,6 +629,16 @@ pub(super) enum About {
     },
     /// A helper's argument that may be NULL where it may not.
     Null(u8),
+    /// A helper's argument, the size of some memory, that may not be one.
+    Size { reg: u8, not: NoSize },
+    /// A helper's argument that points to no memory of the size in the
+    /// register `size`. Where master explains the memory's own refusal
+    /// first, as many bytes of the log's line are about that.
+    Memory {
+        reg: u8,
+        size: u8,
+        first: Option<(usize, Box<About>)>,
+    },
     /// An access of `bytes` through `reg` past a map value's `size`, the
     /// pointer being at `var` and the access `off` past it.
     Bounds {
@@ -660,6 +670,25 @@ pub(super) enum About {
     Moved { reg: u8, off: i64 },
 }
 
+/// Why a register does not hold the size of some memory.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum NoSize {
+    /// It may be 0.
+    Zero,
+    /// It may be negative: its least value.
+    Negative(i64),
+    /// It may be more than any memory: its greatest value.
+    Large(u64),
+}
+
+/// What to do about an argument of a type its helper does not take.
+pub(super) const TAKEN_TYPES: &str =
+    "Pass a value with one of the accepted pointer or scalar types for this call.";
+
+/// What to do about a size out of its bounds.
+const BOUND_SIZE: &str = "Constrain the memory size to a non-negative value smaller than \
+                          BPF_MAX_VAR_SIZ before this call.";
+
 /// The greatest offset a pointer may have, as the explanations give it.
 const FARTHEST: i64 = super::MAX_VAR_OFF;
 
@@ -679,6 +708,21 @@ impl About {
                 .get(usize::from(reg).wrapping_sub(1))
                 .copied()
                 .unwrap_or("unknown")
+        };
+        // What is wrong with the argument in `reg`, and what to do.
+        let call = |reg: u8, why: String, suggestion: &str| {
+            let (which, to) = (argument(reg), helper());
+            (
+                Kind::Call,
+                "invalid call argument",
+                format!(
+                    "The {which} argument (R{reg}) to {to} does not satisfy the verifier \
+                     contract: {why}"
+                ),
+                format!("invalid {which} argument (R{reg}) for {to}"),
+                suggestion.to_owned(),
+                reg,
+            )
         };
         let (kind, problem, reason, mark, suggestion, reg): (_, _, _, _, String, _) = match *self {
             About::Unreadable(reg) => {
@@ -726,39 +770,58 @@ impl About {
                 got,
                 takes,
                 suggestion,
-            } => (
-                Kind::Call,
-                "invalid call argument",
-                format!(
-                    "The {} argument (R{reg}) to {} does not satisfy the verifier contract: it \
-                     has type {got}, but this argument accepts {takes}.",
-                    argument(reg),
-                    helper()
-                ),
-                format!(
-                    "invalid {} argument (R{reg}) for {}",
-                    argument(reg),
-                    helper()
-                ),
-                suggestion.to_owned(),
+            } => call(
                 reg,
+                format!("it has type {got}, but this argument accepts {takes}."),
+                suggestion,
             ),
-            About::Null(reg) => (
-                Kind::Call,
-                "invalid call argument",
-                format!(
-                    "The {} argument (R{reg}) to {} does not satisfy the verifier contract: the \
-                     pointer may be NULL, but this call requires a non-NULL pointer.",
-                    argument(reg),
-                    helper()
-                ),
-                format!(
-                    "invalid {} argument (R{reg}) for {}",
-                    argument(reg),
-                    helper()
-                ),
-                "Add a NULL check and make the call only on the non-NULL path.".to_owned(),
+            About::Null(reg) => call(
                 reg,
+                "the pointer may be NULL, but this call requires a non-NULL pointer.".to_owned(),
+                "Add a NULL check and make the call only on the non-NULL path.",
+            ),
+            About::Size {
+                reg,
+                not: NoSize::Zero,
+            } => call(
+                reg,
+                format!(
+                    "the memory size in R{reg} may be zero, but the function requires a non-zero \
+                     size."
+                ),
+                "Ensure the memory size is non-zero before this call.",
+            ),
+            About::Size {
+                reg,
+                not: NoSize::Negative(least),
+            } => call(
+                reg,
+                format!(
+                    "the memory size in R{reg} may be negative because its signed minimum is \
+                     {least}."
+                ),
+                BOUND_SIZE,
+            ),
+            About::Size {
+                reg,
+                not: NoSize::Large(most),
+            } => call(
+                reg,
+                format!(
+                    "the memory size in R{reg} may reach {most} bytes, but variable memory \
+                     accesses must stay below {} bytes.",
+                    super::MAX_VAR_SIZE
+                ),
+                BOUND_SIZE,
+            ),
+            About::Memory { reg, size, .. } => call(
+                reg,
+                format!(
+                    "it is the memory pointer in a memory/length pair with R{size}, but R{reg} \
+                     does not provide a verifier-accessible range of the requested length."
+                ),
+                "Pass a stack, map, context, or other verifier-known memory pointer, and keep the \
+                 paired length within that object.",
             ),
             About::Bounds {
                 reg,
@@ -931,6 +994,13 @@ impl About {
             suggestion,
             causes: Some(history.causes(reg, path)),
             lost: history.lost(),
+            first: match self {
+                About::Memory {
+                    first: Some((bytes, about)),
+                    ..
+                } => Some((*bytes, Box::new(about.report(history, path)))),
+                _ => None,
+            },
         }
     }
 }

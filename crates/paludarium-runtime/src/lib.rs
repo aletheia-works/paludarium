@@ -2,8 +2,9 @@
 //!
 //! A [`Session`] places the configured files in the virtual file system,
 //! loads the program, and runs the thread loop (W2, W3): the CPU runs for a
-//! budget of instructions, the kernel handles each stop, and between budget
-//! slices the loop checks whether [`Session::kill`] was requested.
+//! budget of instructions, the kernel handles each stop, and between two runs
+//! the loop checks whether [`Session::kill`] was requested. That, a signal the
+//! thread takes and a deadline task's timer end a run before its budget.
 #![forbid(unsafe_code)]
 // Proving that `Kernel` is `Send` walks every type it holds, its child
 // `Kernel`s' among them, and io_uring's registered buffers (their pinned
@@ -28,8 +29,9 @@ use paludarium_types::{Error, ErrorKind, ExitReason, ExitStatus};
 use paludarium_vfs::{GuestEntry, GuestFile, HostFs, MemFs, MountedFs};
 use workers::Execution;
 
-/// Instructions run between two checks of the kill request
-/// (internal, default 100000).
+/// Instructions a run of guest code goes on for at most, until the loop
+/// checks the kill request and the thread's signals again (internal, default
+/// 100000).
 pub const DEFAULT_BUDGET: u64 = 100_000;
 
 /// A host directory shown to the guest (`--mount`). Implemented by the files

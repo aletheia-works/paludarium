@@ -167,7 +167,14 @@ impl Execution {
                 } else {
                     budget
                 };
-                run_watched(&mut thread.cpu, memory, budget, &mut decode, breakpoints)
+                run_watched(
+                    &mut thread.cpu,
+                    memory,
+                    budget,
+                    &mut decode,
+                    breakpoints,
+                    kernel.run_stop(),
+                )
             } else if thread.cpu.rflags & flag::TF != 0 {
                 step_traced(&mut thread.cpu, memory, &mut decode)
             } else if self.accelerated && budget >= 64 {

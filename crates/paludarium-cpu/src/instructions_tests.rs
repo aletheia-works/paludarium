@@ -406,6 +406,41 @@ fn popf_clearing_the_trap_flag_still_traps_after_itself() {
     assert_eq!(s.rflags & flag::TF, 0);
 }
 
+/// A stop no thread sets.
+static NEVER: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// A run with a breakpoint that is not hit ends as another thread stops it,
+/// as the runs without breakpoints do, however long its budget is.
+#[test]
+fn a_stop_ends_a_run_with_breakpoints() {
+    use crate::breakpoints::{BreakOn, Breakpoint, Breakpoints, run_watched};
+    // jmp .
+    let (mut s, mem) = fixture(&[0xeb, 0xfe]);
+    let mut set = Breakpoints::default();
+    set.0[0] = Some(Breakpoint {
+        address: 0x10800,
+        length: 1,
+        on: BreakOn::Execute,
+    });
+    let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let (done, finished) = std::sync::mpsc::channel();
+    {
+        let stop = std::sync::Arc::clone(&stop);
+        std::thread::spawn(move || {
+            let mut cache = DecodeCache::new();
+            done.send(run_watched(&mut s, &mem, u64::MAX, &mut cache, &set, &stop))
+        });
+    }
+    std::thread::sleep(std::time::Duration::from_millis(50));
+    stop.store(true, std::sync::atomic::Ordering::SeqCst);
+    assert_eq!(
+        finished.recv_timeout(std::time::Duration::from_secs(20)),
+        Ok(ExitReason::BudgetExhausted {
+            rip: GuestAddr(0x10000)
+        })
+    );
+}
+
 #[test]
 fn an_execute_breakpoint_faults_before_its_instruction_once() {
     use crate::breakpoints::{BreakOn, Breakpoint, Breakpoints, run_watched};
@@ -419,7 +454,7 @@ fn an_execute_breakpoint_faults_before_its_instruction_once() {
         on: BreakOn::Execute,
     });
     assert_eq!(
-        run_watched(&mut s, &mem, 10, &mut cache, &set),
+        run_watched(&mut s, &mem, 10, &mut cache, &set, &NEVER),
         ExitReason::HardwareBreakpoint {
             rip: GuestAddr(0x10001),
             hits: 0b100,
@@ -429,7 +464,7 @@ fn an_execute_breakpoint_faults_before_its_instruction_once() {
     assert_ne!(s.rflags & flag::RF, 0);
     // Resumed with RF, the instruction runs.
     assert_eq!(
-        run_watched(&mut s, &mem, 1, &mut cache, &set),
+        run_watched(&mut s, &mem, 1, &mut cache, &set, &NEVER),
         ExitReason::BudgetExhausted {
             rip: GuestAddr(0x10002)
         }
@@ -461,7 +496,7 @@ fn a_data_breakpoint_traps_after_the_access_it_watches() {
         step: false,
     };
     assert_eq!(
-        run_watched(&mut s, &mem, 10, &mut cache, &set),
+        run_watched(&mut s, &mem, 10, &mut cache, &set, &NEVER),
         hit(0x10007)
     );
     // A read does not hit a write breakpoint; a read or write one, it does.
@@ -470,13 +505,13 @@ fn a_data_breakpoint_traps_after_the_access_it_watches() {
     writes_only.0[1].as_mut().unwrap().on = BreakOn::Write;
     let mut probe = s.clone();
     assert_eq!(
-        run_watched(&mut probe, &mem, 1, &mut cache, &writes_only),
+        run_watched(&mut probe, &mem, 1, &mut cache, &writes_only, &NEVER),
         ExitReason::BudgetExhausted {
             rip: GuestAddr(0x1000e)
         }
     );
     assert_eq!(
-        run_watched(&mut s, &mem, 10, &mut cache, &set),
+        run_watched(&mut s, &mem, 10, &mut cache, &set, &NEVER),
         hit(0x1000e)
     );
     // A push writes the stack under rsp.
@@ -486,7 +521,7 @@ fn a_data_breakpoint_traps_after_the_access_it_watches() {
         on: BreakOn::Write,
     });
     assert_eq!(
-        run_watched(&mut s, &mem, 10, &mut cache, &set),
+        run_watched(&mut s, &mem, 10, &mut cache, &set, &NEVER),
         hit(0x1000f)
     );
 }
@@ -506,7 +541,7 @@ fn a_string_instruction_without_a_repeat_hits_a_data_breakpoint() {
         on: BreakOn::Write,
     });
     assert_eq!(
-        run_watched(&mut s, &mem, 10, &mut cache, &set),
+        run_watched(&mut s, &mem, 10, &mut cache, &set, &NEVER),
         ExitReason::HardwareBreakpoint {
             rip: GuestAddr(0x10002),
             hits: 0b1000,
@@ -518,7 +553,7 @@ fn a_string_instruction_without_a_repeat_hits_a_data_breakpoint() {
     s.gpr[reg::RCX] = 3;
     set.0[3].as_mut().unwrap().address = 0x4000_0020;
     assert_eq!(
-        run_watched(&mut s, &mem, 10, &mut cache, &set),
+        run_watched(&mut s, &mem, 10, &mut cache, &set, &NEVER),
         ExitReason::HardwareBreakpoint {
             rip: GuestAddr(0x10002),
             hits: 0b1000,
@@ -527,7 +562,7 @@ fn a_string_instruction_without_a_repeat_hits_a_data_breakpoint() {
     );
     assert_eq!((s.gpr[reg::RCX], s.gpr[reg::RDI]), (1, 0x4000_0028));
     assert_eq!(
-        run_watched(&mut s, &mem, 1, &mut cache, &set),
+        run_watched(&mut s, &mem, 1, &mut cache, &set, &NEVER),
         ExitReason::BudgetExhausted {
             rip: GuestAddr(0x10005)
         }
@@ -576,7 +611,7 @@ fn hits_breakpoint(
         on,
     });
     matches!(
-        run_watched(&mut s, &mem, 1, &mut DecodeCache::new(), &set),
+        run_watched(&mut s, &mem, 1, &mut DecodeCache::new(), &set, &NEVER),
         ExitReason::HardwareBreakpoint { .. }
     )
 }
@@ -632,7 +667,7 @@ fn an_execute_breakpoint_on_a_repeated_string_instruction_hits_once() {
         on: BreakOn::Execute,
     });
     assert_eq!(
-        run_watched(&mut s, &mem, 10, &mut cache, &set),
+        run_watched(&mut s, &mem, 10, &mut cache, &set, &NEVER),
         ExitReason::HardwareBreakpoint {
             rip: GuestAddr(0x10000),
             hits: 1,
@@ -641,7 +676,7 @@ fn an_execute_breakpoint_on_a_repeated_string_instruction_hits_once() {
     );
     // Resumed, it runs every iteration and the nop without hitting again.
     assert_eq!(
-        run_watched(&mut s, &mem, 4, &mut cache, &set),
+        run_watched(&mut s, &mem, 4, &mut cache, &set, &NEVER),
         ExitReason::BudgetExhausted {
             rip: GuestAddr(0x10003)
         }

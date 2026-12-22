@@ -343,6 +343,8 @@ fn accesses(state: &CpuState, insn: &Instruction) -> Vec<Access> {
 /// the breakpoints hit, an execute one before its instruction (with RF set
 /// so that it runs once resumed) and a data one after. With the trap flag
 /// set it runs one instruction, which a data hit reports with the step.
+/// It also ends, as if its budget were used up, before the next instruction
+/// once another thread has set `stop`.
 // Kept out of the caller's loop, which runs the guest at full speed when no
 // breakpoint is set.
 #[inline(never)]
@@ -353,9 +355,13 @@ pub fn run_watched(
     budget: u64,
     cache: &mut DecodeCache,
     breakpoints: &Breakpoints,
+    stop: &core::sync::atomic::AtomicBool,
 ) -> ExitReason {
     let watches_data = breakpoints.watches_data();
     for _ in 0..budget.max(1) {
+        if stop.load(core::sync::atomic::Ordering::Relaxed) {
+            break;
+        }
         let rip = state.rip.0;
         // RF holds back an execute breakpoint for the one instruction it
         // was set before.

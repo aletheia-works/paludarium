@@ -49855,6 +49855,13 @@ int main(int argc, char **argv) {
         return 0;
     }
     if (!strcmp(mode, "landlock")) {
+        /* Unprivileged, as the runner's user is natively: root's
+           CAP_SYS_ADMIN lets it read the environ of a task outside its
+           domain. The change of IDs makes it undumpable. */
+        if (geteuid() == 0 &&
+            (setgroups(0, NULL) || setresgid(65534, 65534, 65534) || setresuid(65534, 65534, 65534) ||
+             prctl(PR_SET_DUMPABLE, 1, 0, 0, 0)))
+            return 90;
         /* A directory with a and b inside, each with a file f; c in a. */
         char top[64], a[80], b[80], af[96], bf[96], ac[96], tmp[128];
         snprintf(top, sizeof top, "/tmp/paludarium-landlock-%d", getpid());

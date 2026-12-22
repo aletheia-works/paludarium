@@ -2382,16 +2382,22 @@ impl Processes {
             .zip(number)
             .map(|((_, event, usage, uid), number)| (number, event, usage, uid)))
     }
+    /// Runs `f` with the table locked, as [`Self::job_stop`] holds it.
+    #[cfg(test)]
+    pub(crate) fn with_table_locked(&self, f: impl FnOnce()) {
+        let _entries = self.entries.lock().unwrap_or_else(PoisonError::into_inner);
+        f();
+    }
     /// Stops `group` (process `pid`) on `signal`, sent at discard generation
     /// `born`. A new group stop is recorded for the parent's wait, and the
     /// parent gets SIGCHLD unless it ignores it or asked for SA_NOCLDSTOP.
-    /// Under the table's lock, so a SIGCONT from [`Self::signal`] comes
-    /// wholly before or after it. A SIGSTOP that a SIGCONT took away after
-    /// it was sent starts no stop, and false is returned: Linux takes
-    /// SIGSTOP and starts the stop under one hold of the process's lock, so
-    /// such a SIGCONT came before the SIGSTOP was taken and discarded it.
-    /// The job control signals start their stop anyway, as Linux lets go of
-    /// that lock between the two for them.
+    /// Under the table's lock, so a SIGCONT another process or a thread of
+    /// this one sends comes wholly before or after it. A SIGSTOP that a
+    /// SIGCONT took away after it was sent starts no stop, and false is
+    /// returned: Linux takes SIGSTOP and starts the stop under one hold of the
+    /// process's lock, so such a SIGCONT came before the SIGSTOP was taken and
+    /// discarded it. The job control signals start their stop anyway, as Linux
+    /// lets go of that lock between the two for them.
     pub(crate) fn job_stop(&self, pid: u32, group: &ThreadGroup, signal: i32, born: u64) -> bool {
         let mut entries = self.entries.lock().unwrap_or_else(PoisonError::into_inner);
         if signal == SIGSTOP && group.discarded_since(signal, born) {
@@ -6293,8 +6299,10 @@ impl Kernel {
         if !(0..=64).contains(&number) {
             return Err(Errno::EINVAL);
         }
-        if scope == PIDFD_SIGNAL_THREAD && pid == thread.tid && given.is_none() {
-            // The thread itself, which may always signal itself.
+        if scope == PIDFD_SIGNAL_THREAD && pid == thread.tid && given.is_none() && number != SIGCONT
+        {
+            // The thread itself, which may always signal itself. SIGCONT
+            // takes the table's lock below, as `tkill`'s does.
             let own = self.pid_space(thread.tid).number(caller);
             return self.group.send(thread.tid, number, own, uid).map(|()| 0);
         }

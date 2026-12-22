@@ -2107,6 +2107,73 @@ mod process {
             pid
         );
     }
+    /// SIGCONT from a thread to itself, by `tkill`, `tgkill` and
+    /// `pidfd_send_signal` with `PIDFD_SIGNAL_THREAD`: the call and its
+    /// arguments, whose first may name the pidfd it needs.
+    fn self_continues(c: &mut Kernel, ct: &mut Thread, cm: &AddressSpace) -> [(u64, [u64; 6]); 3] {
+        let tid = u64::from(ct.tid);
+        let pidfd = syscall(c, ct, cm, 434, [tid, 0, 0, 0, 0, 0]);
+        [
+            (200, [tid, 18, 0, 0, 0, 0]),
+            (234, [tid, tid, 18, 0, 0, 0]),
+            (424, [pidfd, 18, 0, 1, 0, 0]),
+        ]
+    }
+    #[test]
+    fn a_sigcont_to_the_own_process_waits_for_a_stop_that_starts() {
+        for case in 0..3 {
+            let (mut k, mut t, m) = setup();
+            let (mut c, mut ct, cm) = fork(&mut k, &mut t, &m);
+            let (number, arguments) = self_continues(&mut c, &mut ct, &cm)[case];
+            let group = Arc::clone(&c.group);
+            let processes = k.processes();
+            // As `job_stop` has it: under the table's lock it has seen that
+            // no SIGCONT took the SIGSTOP away, and the stop is next.
+            let born = crate::signals::generation();
+            let mut sender = None;
+            processes.with_table_locked(|| {
+                assert!(!group.discarded_since(19, born));
+                let (told, done) = std::sync::mpsc::channel();
+                sender = Some(std::thread::spawn(move || {
+                    let r = syscall(&mut c, &mut ct, &cm, number, arguments);
+                    // No one listens once it has waited for the lock.
+                    let _ = told.send(());
+                    r
+                }));
+                // Time for a SIGCONT that does not wait for the lock to land.
+                let _ = done.recv_timeout(std::time::Duration::from_millis(200));
+                assert!(group.job_stop());
+            });
+            assert_eq!(sender.unwrap().join().unwrap(), 0, "call {number}");
+            assert!(!group.is_stopped(), "call {number}");
+        }
+    }
+    #[test]
+    fn a_sigcont_to_the_own_process_is_a_continue_its_parent_sees() {
+        for case in 0..3 {
+            let (mut k, mut t, m) = setup();
+            let (mut c, mut ct, cm) = fork(&mut k, &mut t, &m);
+            let pid = u64::from(ct.tid);
+            let (number, arguments) = self_continues(&mut c, &mut ct, &cm)[case];
+            // Another thread starts the stop as this one still runs.
+            let born = crate::signals::generation();
+            assert!(k.processes().job_stop(ct.tid, &c.group, 19, born));
+            assert_eq!(syscall(&mut c, &mut ct, &cm, number, arguments), 0);
+            assert!(!c.group.is_stopped(), "call {number}");
+            // WNOHANG, WUNTRACED and WCONTINUED: the continue, no stop.
+            assert_eq!(
+                syscall(&mut k, &mut t, &m, 61, [pid, DATA, 11, 0, 0, 0]),
+                pid,
+                "call {number}"
+            );
+            assert_eq!(
+                m.read_u64(GuestAddr(DATA)).unwrap() as u32,
+                0xffff,
+                "call {number}"
+            );
+            assert_eq!(syscall(&mut k, &mut t, &m, 61, [pid, DATA, 11, 0, 0, 0]), 0);
+        }
+    }
     #[test]
     fn child_changes_wake_the_waits_for_a_child() {
         let (mut k, mut t, m) = setup();

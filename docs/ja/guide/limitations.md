@@ -1878,11 +1878,6 @@ paludarium は、まだ若いプロジェクトです。次のことは、今は
 - **起動時に無視するシグナル**：WebAssembly と Windows のホストでは、無視した状態で始める
   シグナルはありません。Linux の `execve` は、プログラムが起動したときに無視していたシグナルを
   無視したまま残します。
-- **プロセスが自分に送る `SIGCONT` と、ほかのスレッドの停止**：スレッドが自分のプロセスに送る
-  `SIGCONT`（`tkill`、`tgkill`、`pidfd_send_signal`）は、ほかのスレッドが始めようとしている
-  停止を待ちません。そのスレッドが `SIGSTOP` を取り出してから止まるまでの間に来ると、プロセスは
-  そのまま止まり、止まったままになります。Linux は、`SIGCONT` も取るロックを持ったまま
-  `SIGSTOP` を取り出して停止を始めます。ほかのプロセスからの `SIGCONT` では起こりません。
 - **通知パイプ**：ウォッチキューはないので、`O_NOTIFICATION_PIPE` を付けた `pipe2` と
   io_uring の `IORING_OP_PIPE` は `EINVAL` です。`CONFIG_WATCH_QUEUE` 付きでビルドした Linux は、
   鍵とデバイスの通知が投稿されるパイプを作ります。

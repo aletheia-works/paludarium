@@ -2755,6 +2755,11 @@ still follow 7.0 and are moving to master
   new table, and the times since its flush and new key are since the
   machine's boot, where master's are since the namespace was made, or in
   WebAssembly since the emulator began. Its own parameters' references are 1.
+  Each namespace has its own `default` under `ipv4/neigh` and
+  `ipv6/neigh`, as Linux master's does, where the CI runners' Linux 7.0
+  has them only in the first one; the differential tests compare these
+  files only on the newest tagged kernel (a case marked `latest`), and
+  unit tests cover them.
   The options not listed in the features are `ENOPROTOOPT`. A namespace
   ID is given by `RTM_NEWNSID`, by telling of a veth end whose peer is in
   another namespace and by moving a veth end there: Linux's `peernet2id_alloc` gives one on its own

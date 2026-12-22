@@ -1326,7 +1326,9 @@ mod linux {
         // Makes namespaces, and its checks depend on CAP_SYS_ADMIN.
         processes_namespaces => ("namespaces", "process", root),
         // Makes network namespaces, and its checks depend on CAP_SYS_ADMIN.
-        processes_neigh_sysctl => ("neigh-sysctl", "process", root),
+        // Master gives each namespace its own neighbour tables, and so its
+        // own `default` under ipv4/neigh and ipv6/neigh; 7.0 only the first.
+        processes_neigh_sysctl => ("neigh-sysctl", "process", root, latest),
         // Makes network namespaces, and its checks depend on CAP_SYS_ADMIN.
         processes_neighbour_ageing => ("neighbour-ageing", "process", root),
         // Makes network namespaces, and its checks depend on CAP_SYS_ADMIN.

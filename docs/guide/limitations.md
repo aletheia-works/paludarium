@@ -2401,6 +2401,12 @@ still follow 7.0 and are moving to master
   eventfds within the emulator, where Linux's `eventfd-id` counts the whole
   system's. Changes the host makes to a mounted directory are not seen, and
   a descriptor's place does not follow them.
+- **Share of real-time and deadline tasks (in progress)**: there is no
+  `/proc/sys/kernel/sched_rt_runtime_us` or `sched_rt_period_us`, whose
+  ratio is the share of each CPU that deadline tasks may take, nor
+  `sched/fair_server` in debugfs, what each CPU keeps from them. The share is
+  that of Linux master's defaults. The two files of `/proc/sys/kernel` are
+  being implemented.
 - **Deadline tasks**: a `SCHED_DEADLINE` task's runtime and deadline
   move as in Linux. The CPU time it uses comes off its runtime. Each time
   the runtime runs out, the deadline moves on by a period. A wakeup too

@@ -371,6 +371,25 @@ pub(crate) fn ratio(period: u64, runtime: u64) -> u64 {
     ((u128::from(runtime) << 20) / u128::from(period)) as u64
 }
 
+/// The time in each period, in microseconds, that real-time and deadline
+/// tasks may take of a CPU: Linux master's defaults of
+/// `/proc/sys/kernel/sched_rt_runtime_us` and `sched_rt_period_us`, the
+/// files that would change it, which are not here yet.
+const RT_RUNTIME_US: u64 = 1_000_000;
+const RT_PERIOD_US: u64 = 1_000_000;
+/// What a CPU's fair server keeps for normal tasks, by default: the runtime
+/// and period of `sched/fair_server/cpu<n>` in Linux's debugfs, in
+/// nanoseconds.
+const FAIR_SERVER_RUNTIME: u64 = 50_000_000;
+const FAIR_SERVER_PERIOD: u64 = 1_000_000_000;
+
+/// The bandwidth deadline tasks may take on a machine with `cpus` CPUs
+/// online: the real-time share of each, less its fair server's.
+pub(crate) fn deadline_capacity(cpus: usize) -> u64 {
+    let share = ratio(RT_PERIOD_US, RT_RUNTIME_US);
+    share.saturating_sub(ratio(FAIR_SERVER_PERIOD, FAIR_SERVER_RUNTIME)) * cpus as u64
+}
+
 /// `struct sched_attr` as `sched_setattr` reads it (`sched_copy_attr`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct Attr {
@@ -435,7 +454,8 @@ pub(crate) struct Change {
 /// CAP_SYS_NICE, in its order: the policy, the flags, the priority and the
 /// deadline parameters (`EINVAL`), the permission (`EPERM`), the clamps
 /// (`EINVAL`), then, for a change of anything, the deadline admission:
-/// `EPERM` for a thread that may not run on every CPU and `EBUSY` when the
+/// `EPERM` for a thread that may not run on every CPU, with CAP_SYS_NICE
+/// too, and `EBUSY` when the
 /// bandwidth of every deadline task would pass `capacity` (the deadline
 /// servers' share and the others' already taken off).
 pub(crate) fn set(
@@ -491,7 +511,7 @@ pub(crate) fn set(
             nice: None,
         });
     }
-    if !may_nice && policy == SCHED_DEADLINE && !target.every_cpu {
+    if policy == SCHED_DEADLINE && !target.every_cpu {
         return Err(Errno::EPERM);
     }
     if policy == SCHED_DEADLINE && attr.flags & FLAG_SUGOV == 0 {
@@ -671,6 +691,67 @@ mod tests {
         sched
     }
 
+    /// A privileged caller too may not give the policy to a thread that a
+    /// CPU mask keeps off a CPU; other policies do not mind the mask.
+    #[test]
+    fn only_a_thread_that_may_run_on_every_cpu_becomes_a_deadline_task() {
+        let mut target = Target {
+            sched: Sched::default(),
+            nice: 0,
+            nice_limit: 0,
+            rtprio_limit: 0,
+            same_owner: true,
+            every_cpu: false,
+            base_slice: 3_000_000,
+        };
+        let deadline = Attr {
+            policy: Some(SCHED_DEADLINE),
+            runtime: 1_000_000,
+            deadline: 100_000_000,
+            ..Attr::default()
+        };
+        let fifo = Attr {
+            policy: Some(SCHED_FIFO),
+            priority: 1,
+            ..Attr::default()
+        };
+        let set_by_root = |target: &Target, attr: &Attr| {
+            set(target, attr, true, 0, u64::MAX).map(|change| change.sched.policy)
+        };
+        assert_eq!(set_by_root(&target, &deadline), Err(Errno::EPERM));
+        assert_eq!(set_by_root(&target, &fifo), Ok(SCHED_FIFO));
+        target.every_cpu = true;
+        assert_eq!(set_by_root(&target, &deadline), Ok(SCHED_DEADLINE));
+    }
+    /// Tasks of 1% of a CPU each fill 95% of every CPU, as they did on Linux
+    /// 7.4 with 4 CPUs online (380 tasks) and with 3 (285).
+    #[test]
+    fn deadline_tasks_may_take_95_percent_of_each_cpu() {
+        let target = Target {
+            sched: Sched::default(),
+            nice: 0,
+            nice_limit: 0,
+            rtprio_limit: 0,
+            same_owner: true,
+            every_cpu: true,
+            base_slice: 3_000_000,
+        };
+        let attr = Attr {
+            policy: Some(SCHED_DEADLINE),
+            runtime: 1_000_000,
+            deadline: 100_000_000,
+            ..Attr::default()
+        };
+        let each = ratio(attr.deadline, attr.runtime);
+        let taken = |cpus| {
+            (0..)
+                .find(|n| set(&target, &attr, true, n * each, deadline_capacity(cpus)).is_err())
+                .unwrap_or(0)
+        };
+        assert_eq!([4, 3, 1].map(taken), [380, 285, 95]);
+        let refused = set(&target, &attr, true, 380 * each, deadline_capacity(4));
+        assert_eq!(refused.err(), Some(Errno(16))); // EBUSY
+    }
     /// A new period gives the relative deadline from now and the whole
     /// runtime; another task has no deadline.
     #[test]

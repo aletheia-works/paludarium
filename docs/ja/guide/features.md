@@ -1954,9 +1954,10 @@ master の動作を確かめており、本物のカーネルとは比べてい�
   からも戻れず、リセットのフラグも外せません。`sched_setattr` は Linux と同じように
   `struct sched_attr` を読み（大きさを書き戻して `E2BIG`）、`SCHED_FLAG_KEEP_POLICY` と
   `SCHED_FLAG_KEEP_PARAMS` ではポリシーや値を保ちます。使用率のクランプは 0 から 1024 までか、
-  既定に戻す -1 を受け付け、ほかは Linux master と同じく `EINVAL` です。デッドラインのタスクは Linux 6.12 と
-  同じく受け入れます。マスクがすべての CPU を含むこと（でなければ `EPERM`）、各 CPU の
-  95% から fair server の 5% を引いた範囲に収まること（でなければ `EBUSY`）です。
+  既定に戻す -1 を受け付け、ほかは Linux master と同じく `EINVAL` です。デッドラインのタスクは Linux master と
+  同じく受け入れます。特権のある呼び出し元でも、スレッドのマスクがすべての CPU を含むこと
+  （でなければ `EPERM`）、fair server が 5% を取るので、全部のタスクで各 CPU の 95% までに
+  収まること（でなければ `EBUSY`）です。
   `sched_getscheduler`、`sched_getparam`、`sched_getattr` は、どのプロセスのスレッドでも
   それを返します。`sched_getattr` は、通常のポリシーなら nice 値と、スライスを
   `sched_runtime` として返します。構造体より大きいバッファーの残りは、Linux 6.13

@@ -4568,9 +4568,8 @@ impl Kernel {
         self.apply_sched(thread, &target, &attr)
     }
     /// Decides and makes a change of scheduling attributes
-    /// ([`scheduling::set`]), with the deadline capacity of Linux 6.12: 95%
-    /// of each CPU (`sched_rt_runtime_us`), less the 5% its fair server
-    /// takes.
+    /// ([`scheduling::set`]), with the deadline capacity of the machine's
+    /// CPUs ([`scheduling::deadline_capacity`]).
     fn apply_sched(
         &self,
         thread: &Thread,
@@ -4594,8 +4593,6 @@ impl Kernel {
             every_cpu,
             base_slice: crate::syscalls::scheduler_slice(&*self.host).slice,
         };
-        let per_cpu = scheduling::ratio(1_000_000_000, 950_000_000)
-            - scheduling::ratio(1_000_000_000, 50_000_000);
         let others_bandwidth = self.processes.deadline_bandwidth(&target.group, target.tid);
         let may_nice = caller.capable(crate::credentials::CAP_SYS_NICE);
         let now = self.host.clock(ClockId::Monotonic).unwrap_or(0);
@@ -4609,7 +4606,7 @@ impl Kernel {
                 attr,
                 may_nice,
                 others_bandwidth,
-                per_cpu * cpus as u64,
+                scheduling::deadline_capacity(cpus),
             )?;
             let mut change = change;
             let deadline = change.sched.dl_set_from(sched, now, cpu);

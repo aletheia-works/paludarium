@@ -1897,6 +1897,10 @@ paludarium は、まだ若いプロジェクトです。次のことは、今は
   切れたのを見つけたスレッドへ送り、待っているスレッドが先に見つけたときはリーダーへ送ります。
   Linux の `posixtimer_get_target` は、割り込んだときに動いているプロセスのスレッドへ送り、
   それはタイマーを設定した CPU と、各スレッドが動く CPU で決まります。
+- **リアルタイムとデッドラインのタスクの取り分（実装中）**：デッドラインのタスクが各 CPU で
+  取れる割合を決める `/proc/sys/kernel/sched_rt_runtime_us` と `sched_rt_period_us` も、
+  各 CPU がそこから残す分を決める debugfs の `sched/fair_server` もありません。取り分は
+  Linux master の既定値のものです。`/proc/sys/kernel` の 2 つのファイルは実装中です。
 - **デッドラインのタスク**：`SCHED_DEADLINE` のタスクの runtime と期限は、Linux と同じように
   動きます。使った CPU 時間は runtime から引かれます。runtime を使い切るたびに、期限は
   1 period 進みます。残りの runtime に間に合わない時刻に起きると、新しい period が始まります。

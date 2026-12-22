@@ -2266,8 +2266,9 @@ kernel.
   for `SCHED_FLAG_KEEP_POLICY` and `SCHED_FLAG_KEEP_PARAMS`, takes a
   utilization clamp of 0 to 1024 or -1, which puts its default back (any
   other is `EINVAL`, as on Linux master), and admits a
-  deadline task as Linux 6.12 does: on every CPU of its mask (`EPERM`), within
-  95% of each CPU less the 5% its fair server takes (`EBUSY`).
+  deadline task as Linux master does: only a thread whose mask has every CPU,
+  a privileged caller's too (`EPERM`), and as long as all of them take no more
+  than 95% of each CPU, as its fair server keeps 5% (`EBUSY`).
   `sched_getscheduler`, `sched_getparam` and `sched_getattr` report them, for a
   thread of any process; `sched_getattr` gives a normal policy's nice value
   and its slice as `sched_runtime`, and fills a buffer larger than the

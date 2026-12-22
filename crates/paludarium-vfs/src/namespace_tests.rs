@@ -1751,3 +1751,55 @@ fn an_ended_namespace_names_files_from_the_mount_each_is_in() {
         Some(b"/tmp/made".to_vec())
     );
 }
+
+/// The mounts from start-up are the kernel's own, on `/proc`, `/dev` and
+/// `/sys`: a call on a path that names none of them goes straight through
+/// to the lower filesystem. With `/sys` (#1860) every call walked name by
+/// name, which made aube's install five times as slow.
+#[test]
+fn a_path_outside_the_start_up_mounts_goes_straight_through() {
+    let (_, fs) = machine();
+    let source = |kind, base: &[u8]| GeneratedSource {
+        kind,
+        options: "",
+        device: 0,
+        base: base.to_vec(),
+        path: b"/".to_vec(),
+        stat: FileStat {
+            inode: 1,
+            mode: 0o040_555,
+            links: 2,
+            ..FileStat::default()
+        },
+        flags: 0,
+        shallow: true,
+        mount_namespace: None,
+        instance: 0,
+        kept: None,
+        backing: None,
+    };
+    fs.mount_devices(
+        source("proc", b"/proc"),
+        source("devtmpfs", b"/dev"),
+        [
+            source("devpts", b"/dev/pts"),
+            source("mqueue", b"/dev/mqueue"),
+        ],
+        tmpfs(0),
+        source("sysfs", b"/sys"),
+    )
+    .unwrap();
+    assert!(fs.fast_for(b"/tmp/f"));
+    assert!(fs.fast_for(b"/tmp/m/under"));
+    for path in [
+        &b"/sys/kernel"[..],
+        b"/tmp/sys",
+        b"/proc/1",
+        b"/dev/null",
+        b"/tmp/../f",
+    ] {
+        assert!(!fs.fast_for(path), "{}", String::from_utf8_lossy(path));
+    }
+    assert_eq!(fs.metadata(b"/tmp/f", false).unwrap().size, 3);
+    assert!(fs.metadata(b"/sys", false).is_ok());
+}

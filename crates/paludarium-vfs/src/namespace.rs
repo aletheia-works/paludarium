@@ -802,10 +802,10 @@ pub struct MountTable {
     /// Whether a mount is a bind mount of a file the kernel generates, so
     /// the kernel asks where its paths lead ([`NamespacedFs::generated`]).
     generated: AtomicBool,
-    /// Whether every mount but the boot ones is at `/proc` or `/dev` or
-    /// below them, as from start-up (the kernel's `/proc` and `/dev` and the
-    /// tmpfs on `/dev/shm`), so a call on a path elsewhere still goes
-    /// straight through
+    /// Whether every mount but the boot ones is at `/proc`, `/dev` or `/sys`
+    /// or below them, as from start-up (the kernel's `/proc`, `/dev` and
+    /// `/sys` and the tmpfs on `/dev/shm`), so a call on a path elsewhere
+    /// still goes straight through
     /// ([`NamespacedFs::fast_for`]).
     devices_only: AtomicBool,
     /// Where the lower filesystem has its mounts, which it shows itself.
@@ -1382,8 +1382,9 @@ pub struct NamespacedFs {
     /// Whether the root is failfs's, where no link's absolute target is
     /// found ([`FileSystem::failfs_rooted`]).
     failfs: bool,
-    /// Whether the lower filesystem has a `/proc` or a `/dev` of its own,
-    /// where a link into them would lead a call that went straight through.
+    /// Whether the lower filesystem has a `/proc`, a `/dev` or a `/sys` of
+    /// its own, where a link into them would lead a call that went straight
+    /// through.
     lower_devices: bool,
     /// What the kernel told of the types of its own files
     /// ([`Self::telling`]).
@@ -1391,8 +1392,8 @@ pub struct NamespacedFs {
 }
 /// Where the kernel's own files are, the only places mounts from start-up
 /// other than the lower filesystem's are, and the names of them.
-const GENERATED_PLACES: [&[u8]; 2] = [b"/proc", b"/dev"];
-const GENERATED_NAMES: [&[u8]; 2] = [b"proc", b"dev"];
+const GENERATED_PLACES: [&[u8]; 3] = [b"/proc", b"/dev", b"/sys"];
+const GENERATED_NAMES: [&[u8]; 3] = [b"proc", b"dev", b"sys"];
 /// Whether `path` is one of [`GENERATED_PLACES`] or below it.
 fn generated_place(path: &[u8]) -> bool {
     GENERATED_PLACES.iter().any(|place| within(path, place))
@@ -1420,11 +1421,12 @@ impl NamespacedFs {
         self.table.boot_only.load(Ordering::SeqCst)
     }
     /// Whether a call on `path` goes straight through, where every mount
-    /// follows links: with boot mounts alone, or with mounts only in `/proc`
-    /// and `/dev` (as from start-up) for a path that names no `proc`, no
-    /// `dev` and no `..`, under a root outside them, where the lower
-    /// filesystem has no `/proc` or `/dev` a link could lead into (a link
-    /// into the kernel's then fails there, and [`Self::quick`] walks it).
+    /// follows links: with boot mounts alone, or with mounts only in
+    /// `/proc`, `/dev` and `/sys` (as from start-up) for a path that names
+    /// no `proc`, no `dev`, no `sys` and no `..`, under a root outside them,
+    /// where the lower filesystem has no `/proc`, `/dev` or `/sys` a link
+    /// could lead into (a link into the kernel's then fails there, and
+    /// [`Self::quick`] walks it).
     fn fast_for(&self, path: &[u8]) -> bool {
         if self.fast() {
             return true;
@@ -1442,16 +1444,16 @@ impl NamespacedFs {
     }
     /// Whether a call that cannot fail (a device, a mount's ID) on `path`
     /// goes straight through: as [`Self::fast_for`], where the lower
-    /// filesystem finds the file, so no link on the way went into `/proc`
-    /// or `/dev`.
+    /// filesystem finds the file, so no link on the way went into `/proc`,
+    /// `/dev` or `/sys`.
     fn fast_found(&self, path: &[u8], follow: bool) -> bool {
         self.fast()
             || self.fast_for(path)
                 && (self.root != b"/" || self.lower.metadata(path, follow).is_ok())
     }
     /// `call` straight through when [`Self::fast_for`] `paths`: its result,
-    /// but for a missing file (`ENOENT`, `ENOTDIR`) with mounts in `/proc`
-    /// or `/dev`,
+    /// but for a missing file (`ENOENT`, `ENOTDIR`) with mounts in `/proc`,
+    /// `/dev` or `/sys`,
     /// which a link may lead into, so the call walks again (`None`).
     fn quick<T>(
         &self,

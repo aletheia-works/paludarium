@@ -20,7 +20,8 @@ pub(super) struct History(Option<Rc<Happened>>);
 pub(super) struct Happened {
     at: usize,
     what: Event,
-    /// How many events the path has had, this one too.
+    /// How many events the path has had, this one too; where a function
+    /// began or returned is none.
     count: usize,
     before: History,
 }
@@ -38,9 +39,10 @@ pub(super) enum Event {
     Invalidated { reg: u8, old: Reg },
     /// The way a conditional jump went: to its target, or on.
     Branch { taken: bool },
-    /// A function began, called from the frame below.
+    /// A function began, called from the frame below: a mark for the walk
+    /// back, not counted among the events kept.
     Entered,
-    /// A function returned to the frame below.
+    /// A function returned to the frame below: a mark, as `Entered`.
     Returned,
 }
 
@@ -110,7 +112,8 @@ impl Drop for History {
 impl History {
     pub(super) fn push(&mut self, at: usize, what: Event) {
         let before = std::mem::take(self);
-        let count = before.count() + 1;
+        let mark = matches!(what, Event::Entered | Event::Returned);
+        let count = before.count() + usize::from(!mark);
         *self = History(Some(Rc::new(Happened {
             at,
             what,

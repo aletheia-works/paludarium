@@ -3972,6 +3972,27 @@ fn a_path_past_the_kept_events_says_how_many_it_left_out() {
 
 "
     );
+    // A function's call and return are no events: its R0 = 0, R1 = 0 and
+    // 441503 adds fill the storage, and one add more leaves out the oldest.
+    let left_out = |text: &str| -> Option<String> {
+        text.lines()
+            .find(|l| l.contains("not retained"))
+            .map(|l| l.trim_start().to_owned())
+    };
+    let mut called = |adds: usize| -> Option<String> {
+        let mut p = vec![i(0x85, 0, 1, 0, adds as i32 + 3), mov(1, 0)];
+        p.extend(std::iter::repeat_n(add(1, 1), adds));
+        p.extend([ldx_w(0, 1, 0), exit(), mov(0, 0), exit()]);
+        left_out(&causal(&p))
+    };
+    assert_eq!(called(441_503), None);
+    assert_eq!(
+        called(441_504).as_deref(),
+        Some(
+            "1 older causal-history event not retained because diagnostic event storage reached \
+             capacity"
+        )
+    );
 }
 
 /// Master lists a conditional jump whose way the walk knows by the way the

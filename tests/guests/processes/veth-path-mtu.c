@@ -254,15 +254,15 @@ static void got(int fd, int level, int name) {
 
 /* B: does what A writes, a letter and a number at a time: 'r' and 'R', the
    length of the IPv4 or IPv6 datagram that came; 'f', the flags of an IPv4
-   one, 'g' where its ID is random; 't', those of a segment of the connection
+   one, 'F' those of a connected socket's, 'g' where its ID is random; 't', those of a segment of the connection
    that comes. */
-/* Keeps one byte more than: the byte of the IPv4 header with the don't
-   fragment bit, 0x40, and 1 where that is set and the packet's ID is not 0. */
 /* Whether it is the mode of the rows that only Linux master matches: there
    the ID of a packet with the don't fragment bit is 0 for a connection's
-   segments and SYN and a connected socket's datagrams. The other mode does
-   not tell those IDs. */
+   segments and SYN and a connected socket's IP_PMTUDISC_DO or
+   IP_PMTUDISC_PROBE datagrams. The other mode does not tell those IDs. */
 static int ids;
+/* Keeps one byte more than: the byte of the IPv4 header with the don't
+   fragment bit, 0x40, and 1 where that is set and the packet's ID is not 0. */
 static void flags_only(int fd, int tcp) {
     struct sf head[] = {
         {0x30, 0, 0, 12}, /* TCP's data offset */
@@ -320,7 +320,7 @@ static void child(int in, int out) {
             else {
                 long n = result(recv(ready.fd, buf, sizeof buf, MSG_DONTWAIT));
                 if (n > 0 && (command == 'f' || command == 'F')) n -= 1;
-                if (command == 'F' && !ids) n &= ~1L;
+                if (n > 0 && command == 'F' && !ids) n &= ~1L;
                 /* The ID is random. */
                 if (command == 'g') n = (n - 1) & ~1L;
                 printf(command == 'r' || command == 'R' ? " came=%ld" : " flags=%#lx", n);

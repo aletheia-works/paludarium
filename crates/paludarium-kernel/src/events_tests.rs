@@ -5278,6 +5278,51 @@ fn a_full_window_rounded_up_drops_nothing_and_is_probed() {
     assert_eq!(tcp_ext(&mut f, "TCPRcvQDrop"), drops);
     assert!(tcp_ext(&mut f, "TCPWinProbe") > probes);
 }
+/// Each end of a connection offers the window scale of the `SO_RCVBUF` it
+/// had as it connected or listened, which its peer reads in `TCP_INFO` as
+/// that of what it sends; one set later changes neither.
+#[test]
+fn tcp_info_has_the_scale_each_end_s_buffer_gave() {
+    for (client_buffer, server_buffer, scales) in [
+        (0, 0, (10, 10)),
+        (70_000, 0, (1, 10)),
+        (0, 200_000, (10, 2)),
+        (5000, 70_000, (0, 1)),
+    ] {
+        let mut f = network_fixture(&[]);
+        let set = |f: &mut Fixture, fd: u64, bytes: u32| {
+            f.mem
+                .write(GuestAddr(DATA + 0x200), &bytes.to_le_bytes())
+                .unwrap();
+            assert_eq!(f.ret(54, [fd, 1, 8, DATA + 0x200, 4, 0]), 0);
+        };
+        let listener = f.ret(41, [2, 1, 0, 0, 0, 0]);
+        let client = f.ret(41, [2, 1, 0, 0, 0, 0]);
+        for (fd, bytes) in [(client, client_buffer), (listener, server_buffer)] {
+            if bytes > 0 {
+                set(&mut f, fd, bytes);
+            }
+        }
+        inet_address(&f, DATA + 0x100, [127, 0, 0, 1], 0);
+        assert_eq!(f.ret(49, [listener, DATA + 0x100, 16, 0, 0, 0]), 0);
+        assert_eq!(f.ret(50, [listener, 8, 0, 0, 0, 0]), 0);
+        let name = name_of(&mut f, 51, listener);
+        let port = u16::from_be_bytes([name[2], name[3]]);
+        inet_address(&f, DATA + 0x100, [127, 0, 0, 1], port);
+        assert_eq!(f.ret(42, [client, DATA + 0x100, 16, 0, 0, 0]), 0);
+        let server = f.ret(43, [listener, 0, 0, 0, 0, 0]);
+        let (own, theirs) = scales;
+        for later in [false, true] {
+            if later {
+                set(&mut f, client, 3000);
+                set(&mut f, server, 3000);
+            }
+            // The peer's in the low half, the socket's own in the high one.
+            assert_eq!(tcp_info(&mut f, client, 280).1[6], theirs | own << 4);
+            assert_eq!(tcp_info(&mut f, server, 280).1[6], own | theirs << 4);
+        }
+    }
+}
 /// A loopback receiver whose `SO_RCVBUF` is made smaller keeps the window
 /// it offered, as Linux does with `tcp_shrink_window` at 0: what then
 /// comes past its room is dropped (`TCPRcvQDrop`) and sent again, and all
@@ -5285,7 +5330,7 @@ fn a_full_window_rounded_up_drops_nothing_and_is_probed() {
 /// scale, the window shrinks to the room instead, and nothing is dropped.
 #[test]
 fn a_smaller_receive_buffer_drops_what_does_not_fit_unless_the_window_shrinks() {
-    for shrink in [false, true] {
+    for (shrink, connecting) in [(false, false), (true, false), (false, true), (true, true)] {
         let mut f = network_fixture(&[]);
         let call = |f: &mut Fixture, number: u64, given: &[u64]| {
             let mut args = [0; 6];
@@ -5311,19 +5356,33 @@ fn a_smaller_receive_buffer_drops_what_does_not_fit_unless_the_window_shrinks() 
                 .unwrap();
             assert_eq!(call(f, 54, &[fd, 1, 8, DATA + 0x200, 4]), 0);
         };
-        // A receive buffer of 256 KiB, with a window scale of 2.
+        // A receive buffer of 256 KiB, with a window scale of 2, on the
+        // listener or on the socket that connects.
         let listener = call(&mut f, 41, &[2, 1]);
-        set_buffer(&mut f, listener, 256 << 10);
+        if !connecting {
+            set_buffer(&mut f, listener, 256 << 10);
+        }
         inet_address(&f, DATA + 0x100, [127, 0, 0, 1], 0);
         assert_eq!(call(&mut f, 49, &[listener, DATA + 0x100, 16]), 0);
         assert_eq!(call(&mut f, 50, &[listener, 8]), 0);
         let name = name_of(&mut f, 51, listener);
-        let client = loopback_client(&mut f, u16::from_be_bytes([name[2], name[3]]));
+        let client = call(&mut f, 41, &[2, 1]);
+        if connecting {
+            set_buffer(&mut f, client, 256 << 10);
+        }
+        let port = u16::from_be_bytes([name[2], name[3]]);
+        inet_address(&f, DATA + 0x100, [127, 0, 0, 1], port);
+        assert_eq!(call(&mut f, 42, &[client, DATA + 0x100, 16]), 0);
         let server = call(&mut f, 43, &[listener]);
+        let (writer, reader) = if connecting {
+            (server, client)
+        } else {
+            (client, server)
+        };
         // The buffer is made small once a wide window has been offered.
-        assert_eq!(call(&mut f, 44, &[client, DATA, 1, 0x40]), 1);
-        assert_eq!(call(&mut f, 45, &[server, DATA + 0x1000, 1, 0x40]), 1);
-        set_buffer(&mut f, server, 4096);
+        assert_eq!(call(&mut f, 44, &[writer, DATA, 1, 0x40]), 1);
+        assert_eq!(call(&mut f, 45, &[reader, DATA + 0x1000, 1, 0x40]), 1);
+        set_buffer(&mut f, reader, 4096);
         let start = f.host.now.load(Ordering::SeqCst);
         let at = |f: &mut Fixture, millis: u64| {
             let now = start + millis * 1_000_000;
@@ -5339,10 +5398,10 @@ fn a_smaller_receive_buffer_drops_what_does_not_fit_unless_the_window_shrinks() 
         while got < whole {
             assert!(
                 millis < 120_000,
-                "{shrink}: {got} of {whole} by {millis} ms"
+                "{shrink} {connecting}: {got} of {whole} by {millis} ms"
             );
             while sent < whole {
-                let r = call(&mut f, 44, &[client, DATA, 0x1000, 0x40]);
+                let r = call(&mut f, 44, &[writer, DATA, 0x1000, 0x40]);
                 if r == Errno::EAGAIN.to_syscall_return() {
                     break;
                 }
@@ -5351,16 +5410,20 @@ fn a_smaller_receive_buffer_drops_what_does_not_fit_unless_the_window_shrinks() 
             millis += 10;
             at(&mut f, millis);
             loop {
-                let r = call(&mut f, 45, &[server, DATA + 0x1000, 0x1000, 0x40]);
+                let r = call(&mut f, 45, &[reader, DATA + 0x1000, 0x1000, 0x40]);
                 if r == Errno::EAGAIN.to_syscall_return() {
                     break;
                 }
                 got += r;
             }
         }
-        assert_eq!(got, whole, "{shrink}");
+        assert_eq!(got, whole, "{shrink} {connecting}");
         let dropped = tcp_ext(&mut f, "TCPRcvQDrop") - drops;
-        assert_eq!(dropped > 0, !shrink, "{shrink}: {dropped} dropped");
+        assert_eq!(
+            dropped > 0,
+            !shrink,
+            "{shrink} {connecting}: {dropped} dropped"
+        );
     }
 }
 #[test]

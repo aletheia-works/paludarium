@@ -8,7 +8,7 @@
 
 use crate::bpf_interp::{Packet, Skb};
 use crate::loopback::segments::{Segment, Stamper, Tap};
-use crate::loopback::{Link, Names};
+use crate::loopback::{Link, Names, Offer};
 // `SKB_MAX_ALLOC`: past it `__ip_append_data` puts the bytes in pages.
 use crate::skb::MAX_ALLOC;
 use crate::sockets::Filter;
@@ -140,7 +140,7 @@ pub(super) enum Way {
 
 impl Way {
     /// The MTU of the device it comes through.
-    fn mtu(self) -> usize {
+    pub(super) fn mtu(self) -> usize {
         match self {
             Way::Loopback => LO_MTU,
             Way::Veth { mtu, .. } | Way::Looped { mtu, .. } => mtu,
@@ -223,7 +223,7 @@ impl Sent {
         &self,
         filter: &Filter,
         way: Way,
-        window: (u16, u16, u8),
+        window: Offer,
         shake: Shake,
         host: &Arc<dyn paludarium_host::Host>,
     ) -> bool {
@@ -432,7 +432,7 @@ impl Sent {
     /// scale `wscale`.
     /// Its checksum is the pseudo-header's (`CHECKSUM_PARTIAL`,
     /// `__tcp_v4_send_check`).
-    fn syn(&self, (window, mss, wscale): (u16, u16, u8), shake: Shake) -> Vec<u8> {
+    fn syn(&self, (window, mss, wscale): Offer, shake: Shake) -> Vec<u8> {
         let mut h = Vec::with_capacity(40);
         h.extend(self.from.port().to_be_bytes());
         h.extend(self.to.port().to_be_bytes());
@@ -517,7 +517,7 @@ pub(super) struct Listening {
     pub(super) link: Weak<Link>,
     pub(super) wscale: u8,
     /// The window, MSS and window scale of a SYN-ACK.
-    pub(super) syn: (u16, u16, u8),
+    pub(super) syn: Offer,
     pub(super) names: Names,
     pub(super) id: AtomicU16,
     pub(super) host: Arc<dyn paludarium_host::Host>,
@@ -860,29 +860,27 @@ impl super::Network {
     }
 }
 
-/// The window, MSS and window scale of a connection's SYN that comes
-/// `way`, from a socket of receive buffer `rcvbuf` (`tcp_connect_init`):
-/// the MSS is the
-/// device's MTU less the headers (`ipv4_default_advmss`, at most 65,495;
-/// `ip6_default_advmss`), and the window is what half the buffer holds
-/// (`tcp_full_space`, at `TCP_DEFAULT_SCALING_RATIO`), rounded down to
-/// the MSS (`tcp_select_initial_window`), at most 65,535 unscaled; the
-/// scale is what `tcp_rmem[2]` (32 MiB) takes past 16 bits, 10, also for
-/// a larger buffer, until a connection keeps the scale of its handshake.
-pub(super) fn syn_window(rcvbuf: i32, way: Way, v4: bool) -> (u16, u16, u8) {
-    let mtu = way.mtu();
+/// The window, MSS and window scale that a SYN, or with `answer` a SYN-ACK,
+/// offers through a device of `mtu`, from a socket whose receive buffer is
+/// `buffer`'s bytes, set by the guest or not. The window is what half the
+/// buffer holds, in whole segments, which in an answer have the timestamps
+/// too, and at most 65,535, unscaled. The scale is what the most the window
+/// may grow to takes past 16 bits: `tcp_rmem[2]` (32 MiB), or half of a
+/// buffer the guest set.
+pub(super) fn syn_window((buffer, set): (i32, bool), mtu: usize, v4: bool, answer: bool) -> Offer {
     let mss = if v4 {
         (mtu - 40).min(65_495)
     } else {
         (mtu - 60).min(65_535)
     };
-    let space = usize::try_from(rcvbuf).unwrap_or(0) / 2;
-    let window = if space > mss {
-        space - space % mss
+    let segment = if answer { mss - 12 } else { mss };
+    let space = usize::try_from(buffer).unwrap_or(0) / 2;
+    let window = if space > segment {
+        space - space % segment
     } else {
         space
     };
-    let wscale = crate::tcp_info::RMEM_MAX.ilog2().saturating_sub(15) as u8;
+    let wscale = crate::tcp_info::receive_wscale(set.then_some(buffer as u32));
     (window.min(65_535) as u16, mss as u16, wscale)
 }
 
@@ -1025,25 +1023,34 @@ mod tests {
     }
 
     #[test]
-    fn a_syn_has_linux_s_window_and_mss() {
-        assert_eq!(
-            syn_window(131_072, Way::Loopback, true),
-            (65_495, 65_495, 10)
-        );
-        assert_eq!(
-            syn_window(131_072, Way::Loopback, false),
-            (65_476, 65_476, 10)
-        );
-        let veth = Way::Veth {
-            index: 2,
-            src: [0; 6],
-            dst: [0; 6],
-            mtu: 1500,
-        };
-        assert_eq!(syn_window(131_072, veth, true), (64_240, 1460, 10));
-        assert_eq!(syn_window(2304, Way::Loopback, true), (1152, 65_495, 10));
-        // A buffer past 32 MiB leaves the scale at 10.
-        assert_eq!(syn_window(i32::MAX - 1, Way::Loopback, true).2, 10);
+    fn a_handshake_offers_linux_s_window_mss_and_scale() {
+        let unset = (131_072, false);
+        let offers = |buffer, mtu, v4| [false, true].map(|a| syn_window(buffer, mtu, v4, a));
+        let lo = offers(unset, LO_MTU, true);
+        assert_eq!(lo, [(65_495, 65_495, 10), (65_483, 65_495, 10)]);
+        let lo = offers(unset, LO_MTU, false);
+        assert_eq!(lo, [(65_476, 65_476, 10), (65_464, 65_476, 10)]);
+        let veth = offers(unset, 1500, true);
+        assert_eq!(veth, [(64_240, 1460, 10), (65_160, 1460, 10)]);
+        let veth = offers(unset, 1500, false);
+        assert_eq!(veth, [(64_800, 1440, 10), (64_260, 1440, 10)]);
+        // A buffer the guest set bounds the scale, whatever whole segments
+        // of it make the window.
+        for (buffer, windows, scale) in [
+            (10_000, [4380, 4344], 0),
+            (66_000, [32_120, 31_856], 0),
+            (140_000, [65_535; 2], 1),
+            (400_000, [65_535; 2], 2),
+        ] {
+            let of = offers((buffer, true), 1500, true);
+            assert_eq!(of.map(|(window, _, _)| window), windows);
+            assert_eq!(of.map(|(_, _, of)| of), [scale; 2]);
+        }
+        let small = offers((2304, true), LO_MTU, true);
+        assert_eq!(small, [(1152, 65_495, 0); 2]);
+        for (buffer, scale) in [(131_068, 0), (131_072, 1), (400_000, 2)] {
+            assert_eq!(syn_window((buffer, true), 1500, true, false).2, scale);
+        }
     }
 
     #[test]

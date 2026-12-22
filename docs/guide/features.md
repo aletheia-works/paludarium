@@ -9446,12 +9446,12 @@ kernel.
   `tcp_v6_rcv` run `tcp_filter` before `tcp_v4_do_rcv` takes it, and so
   before the accept queue's check: a SYN it drops counts in the
   listener's `sk_drops` and is sent again on the handshake's schedule,
-  as one a full queue dropped. The SYN is Linux 7.0's: a 40-byte TCP
+  as one a full queue dropped. The SYN is the latest Linux's: a 40-byte TCP
   header with a random sequence number, the window that half the
   receive buffer holds rounded down to the MSS, and the options MSS (the
   device's MTU less the headers), SACK permitted, the timestamps (a
   random value, then 0) and a window scale of 10, for `tcp_rmem[2]`'s 32
-  MiB; the IP header, MAC
+  MiB, or that of half the receive buffer the guest set; the IP header, MAC
   header and `__sk_buff` fields as a UDP datagram's (above), with the
   connecting socket's flow hash, which `connect` gives it and each SYN
   sent again draws anew (`sk_rethink_txhash`), and `SKF_AD_PAY_OFFSET`
@@ -10693,8 +10693,8 @@ IPv4 address or an IPv6 one (`[::1]`), each with a port or for every port
     waiting and backlog; a socket that has not connected, Linux's
     defaults; a handshake, its retries, with the timeout doubling past
     `tcp_syn_linear_timeouts`; a connection, its state, options
-    (timestamps, SACK and window scaling), window scales (10, or less for a
-    receive buffer the guest set), the bytes it sent, had acknowledged and
+    (timestamps, SACK and window scaling), both ends' window scales (10, or less for a
+    receive buffer the guest set before the handshake), the bytes it sent, had acknowledged and
     received with its handshake and ends, those not sent yet, its segments
     and the times since data went and came. On the loopback the segments are
     those Linux sends: each write its own, held while a small one waits for

@@ -139,8 +139,8 @@ pub(crate) struct Carried {
     pub(crate) since_sent: u32,
     pub(crate) since_received: u32,
     pub(crate) since_ack: u32,
-    /// This side's receive window scale.
-    pub(crate) rcv_wscale: u8,
+    /// The peer's receive window scale, and this side's.
+    pub(crate) wscale: (u8, u8),
     /// The segments of a loopback connection; a host's are estimated.
     pub(crate) segments: Option<Counts>,
 }
@@ -286,7 +286,7 @@ impl TcpInfo {
             probes: counts.probes,
             backoff: counts.backoff,
             options: OPTIONS,
-            wscale: (wscale(RMEM_MAX), carried.rcv_wscale),
+            wscale: carried.wscale,
             app_limited: true,
             rto: counts.rto,
             ato: counts.ato,
@@ -544,7 +544,7 @@ mod tests {
         let carried = Carried {
             sent: 100,
             received: 70_000,
-            rcv_wscale: 10,
+            wscale: (10, 10),
             ..Carried::default()
         };
         let raw = TcpInfo::connected(1, &carried, 0).bytes();

@@ -101,6 +101,8 @@ pub(crate) struct Link {
     request: AtomicU64,
     opens: OnceLock<Notify>,
     senders: [Mutex<Sender>; 2],
+    /// What each side's handshake offered, once they have ([`Offer`]).
+    offers: OnceLock<[Offer; 2]>,
     /// Where each side's packets go out, for the devices' counters.
     ways: [Option<Way>; 2],
     /// Each side's network's counters of `/proc/net/snmp`, none once the
@@ -146,6 +148,8 @@ pub(crate) struct Names {
     pub(crate) first: [u32; 2],
     pub(crate) stamps: [u32; 2],
 }
+/// The window (unscaled), MSS and window scale a SYN or SYN-ACK offers.
+pub(crate) type Offer = (u16, u16, u8);
 /// What a side's segments go with, which a filter sees: its `SO_PRIORITY`,
 /// `IP_TOS` and `IPV6_TCLASS`, the owner and group of the socket (which a
 /// segment sent by a timer gives as its IDs; one sent in a call gives its
@@ -261,6 +265,7 @@ impl Link {
             request: AtomicU64::new(0),
             opens: OnceLock::new(),
             senders: Default::default(),
+            offers: OnceLock::new(),
             ways,
             mibs,
             armed: AtomicU64::new(NEVER),
@@ -705,6 +710,15 @@ impl Link {
         flows.forget(true);
         self.first.store(RESET, Ordering::SeqCst);
         self.arm(&mut flows);
+    }
+    /// The client's SYN and the server's SYN-ACK offered `offers`, which
+    /// stay.
+    pub(crate) fn set_offers(&self, offers: [Offer; 2]) {
+        let _ = self.offers.set(offers);
+    }
+    /// What `side`'s handshake offered.
+    pub(crate) fn offer(&self, side: usize) -> Offer {
+        self.offers.get().map_or((0, 0, 0), |offers| offers[side])
     }
     /// What `side`'s segments go with from now on.
     pub(crate) fn set_sender(&self, side: usize, sender: Sender) {

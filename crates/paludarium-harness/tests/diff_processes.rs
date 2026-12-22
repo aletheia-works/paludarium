@@ -2370,6 +2370,8 @@ mod linux {
         tcp_timers => ("tcp-timers", "tcp-timers", root),
         // Makes a network namespace with `lo` up (CAP_SYS_ADMIN, CAP_NET_ADMIN).
         tcp_tx_timestamps => ("tcp-tx-timestamps", "tcp-tx-timestamps", root),
+        // Makes a network namespace with `lo` up (CAP_SYS_ADMIN, CAP_NET_ADMIN).
+        tcp_window_scale => ("tcp-window-scale", "tcp-window-scale", root),
         trap_flag => ("trap-flag", "single-step"),
         trap_flag_rep => ("trap-flag-rep", "single-step"),
         trap_flag_signal => ("trap-flag-signal", "single-step"),
@@ -2560,7 +2562,8 @@ mod linux {
         // Makes network namespaces, and its checks depend on CAP_SYS_ADMIN.
         veth_path_mtu => ("veth-path-mtu", "veth-path-mtu", root),
         // Only in master has a packet with the don't fragment bit an ID of 0 where it is a
-        // connection's segment or SYN, or a connected socket's datagram.
+        // connection's segment or SYN, or a connected socket's `IP_PMTUDISC_DO` or
+        // `IP_PMTUDISC_PROBE` datagram.
         veth_path_mtu_ids => ("veth-path-mtu-ids", "veth-path-mtu", root, latest),
         // Makes network namespaces, and its checks depend on CAP_SYS_ADMIN.
         veth_pktinfo => ("veth-pktinfo", "veth-icmp-hop", root),

@@ -824,10 +824,9 @@ still follow 7.0 and are moving to master
     `TCP_METRICS` family, no `tcp_no_metrics_save` or
     `tcp_no_ssthresh_metrics_save`, no check that a peer is known when the
     SYN queue is nearly full (`tcp_peer_is_proven`), and no Fast Open
-    cookies. The peer's
-    window scale is taken as Linux's default, whatever buffer it set; and a connection the host made has
-    its segments estimated, in 32 KiB segments with one acknowledgement
-    for each.
+    cookies. A connection the host carries has Linux's default as its
+    peer's window scale, and its segments estimated, in 32 KiB segments
+    with one acknowledgement for each.
 - **File mappings**: a file mapping shows the file's page cache as on Linux
   (a `MAP_PRIVATE` one in the pages it has not written), but the stores of a
   `MAP_SHARED` mapping reach the file on the host only when the guest reads
@@ -1191,8 +1190,9 @@ still follow 7.0 and are moving to master
   filter runs on the DNS stub's answers, which come through no device
   here; a datagram that Linux sends in fragments across a veth pair comes
   whole, though its filter sees the reassembled one's linear part and
-  checksum; the IPv4 ID, the IPv6 flow label and `skb->hash` are random,
-  as on Linux, but not drawn as Linux draws them.
+  checksum; the IPv4 ID (but for the 0 of a packet that may not be
+  fragmented), the IPv6 flow label and `skb->hash` are random, as on
+  Linux, but not drawn as Linux draws them.
   No JIT compiles a program: the interpreter runs it. Of the helpers'
   values, the processor is 0, the coarse clock is the monotonic
   one, and `CLOCK_TAI` is the real time. A network namespace's cookie
@@ -2880,10 +2880,10 @@ still follow 7.0 and are moving to master
   has the don't fragment bit; what Linux does where the other side
   acknowledges that end only together with its own was not measured, nor
   what a socket that set `IP_MTU_DISCOVER` sends between its close and
-  then, which here follows the option as an open socket's does. A
-  corked datagram, once a `connect` names another destination, is sent or
-  refused as one to that destination is, though it was checked for the
-  first; Linux sends it by the first route. An internet
+  then, which here follows the option as an open socket's does. An
+  IPv4 corked datagram that a `connect` to another IPv4 destination moves
+  there is sent without a new check of its length; what Linux does with
+  it was not measured. An internet
   socket keeps some options and gives them back, and they have no effect
   here. These have one on Linux: `SO_BUSY_POLL`, `SO_PREFER_BUSY_POLL` and
   `SO_BUSY_POLL_BUDGET` make a wait poll the device, `SO_TXREHASH` lets a
@@ -3400,7 +3400,8 @@ still follow 7.0 and are moving to master
   later, and so its operational state is found as it is told of; it has one
   queue each way, where Linux's has one for each possible CPU, and no
   `IFLA_AF_SPEC`. The interface requests and netlink change no other flag
-  than `IFF_UP`. The first namespace shows `lo` alone too, where Linux
+  than `IFF_UP`, and no device's MTU once it is made, `lo`'s included
+  (`SIOCSIFMTU` is `ENOTTY`); changing the MTU is being implemented. The first namespace shows `lo` alone too, where Linux
   shows the host's interfaces. Netlink has only `NETLINK_ROUTE`,
   `NETLINK_SOCK_DIAG` and `NETLINK_GENERIC` (`EPROTONOSUPPORT` for the
   rest). Socket diagnostics tell only of AF_UNIX, TCP and UDP sockets:

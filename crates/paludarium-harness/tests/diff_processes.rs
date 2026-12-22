@@ -1109,6 +1109,7 @@ mod linux {
         processes_exec_pending => ("exec-pending", "exec-pending"),
         processes_exec_truncated => ("exec-truncated", "process"),
         processes_execveat => ("execveat", "process"),
+        processes_exit_cont => ("exit-cont", "process"),
         // Makes network namespaces, and its checks depend on CAP_SYS_ADMIN.
         processes_ext_ack_address_lifetimes => ("ext-ack-address-lifetimes", "process", root),
         // Makes network namespaces, and its checks depend on CAP_SYS_ADMIN.
@@ -1638,6 +1639,7 @@ mod linux {
         // Makes time namespaces, and its writes depend on CAP_SYS_TIME.
         processes_time_offsets => ("time-offsets", "process", root),
         processes_time_set => ("time-set", "process"),
+        processes_timer_cont => ("timer-cont", "process"),
         processes_timer_ignored => ("timer-ignored", "process"),
         processes_timer_limits => ("timer-limits", "process"),
         processes_timer_restore_ids => ("timer-restore-ids", "process"),

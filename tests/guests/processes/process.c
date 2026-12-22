@@ -19159,6 +19159,155 @@ static int timer_ignored_case(void) {
     printf("worker=%d\n", reaped(worker));
     return 0;
 }
+/* The timer-cont case: a one-shot POSIX timer sends SIGCONT to its own
+   process, which has stopped itself. The process is continued whatever it
+   does with SIGCONT (nothing, ignore, block or handle it), and its parent's
+   wait gives the continue. It says that it runs again, then waits for a byte,
+   so that the parent sees the continue before the exit, and exits with what
+   it saw of the signal. */
+static volatile sig_atomic_t tc_handled;
+static void tc_handler(int number) {
+    (void)number;
+    tc_handled++;
+}
+/* The signal that stops child `pid`, waited for, or -1 if it ends. */
+static int tc_stop_of(pid_t pid) {
+    int stop = 0;
+    pid_t got = waitpid(pid, &stop, WUNTRACED);
+    return got == pid && WIFSTOPPED(stop) ? WSTOPSIG(stop) : -1;
+}
+static void tc_child(int part, int go, int resumed) {
+    sigset_t cont, pending;
+    sigemptyset(&cont);
+    sigaddset(&cont, SIGCONT);
+    struct sigaction action = {.sa_flags = SA_RESTART};
+    action.sa_handler = part == 1 ? SIG_IGN : part == 3 ? tc_handler : SIG_DFL;
+    if (sigaction(SIGCONT, &action, NULL)) _exit(90);
+    if (part == 2 && sigprocmask(SIG_BLOCK, &cont, NULL)) _exit(91);
+    /* The last part names the thread (SIGEV_THREAD_ID, 4). */
+    struct thread_event event = {7, SIGCONT, part == 4 ? 4 : SIGEV_SIGNAL, (int)syscall(SYS_gettid), {0}};
+    int id = -1;
+    if (syscall(SYS_timer_create, CLOCK_MONOTONIC, &event, &id)) _exit(92);
+    struct itimerspec soon = {{0, 0}, {0, 500000000}};
+    if (syscall(SYS_timer_settime, id, 0, &soon, NULL)) _exit(93);
+    /* Not raise(): after a raw fork musl's cached tid is the parent's. */
+    if (kill(getpid(), SIGSTOP)) _exit(94);
+    if (write(resumed, "r", 1) != 1) _exit(97);
+    char byte;
+    if (read(go, &byte, 1) != 1) _exit(95);
+    if (sigpending(&pending)) _exit(96);
+    _exit(tc_handled * 10 + sigismember(&pending, SIGCONT));
+}
+/* A timer's stop signal takes a pending SIGCONT away, also one to a thread
+   and one that is ignored, and so dropped. The child blocks SIGCONT, and
+   SIGTSTP where it is not ignored, so nothing stops. */
+static void tc_stop_child(int part) {
+    sigset_t blocked, before, after;
+    sigemptyset(&blocked);
+    sigaddset(&blocked, SIGCONT);
+    if (part != 1) sigaddset(&blocked, SIGTSTP);
+    if (part == 1) signal(SIGTSTP, SIG_IGN);
+    if (sigprocmask(SIG_BLOCK, &blocked, NULL)) _exit(90);
+    if (kill(getpid(), SIGCONT)) _exit(91);
+    if (sigpending(&before)) _exit(92);
+    struct thread_event event = {7, SIGTSTP, part == 2 ? 4 : SIGEV_SIGNAL, (int)syscall(SYS_gettid), {0}};
+    int id = -1;
+    if (syscall(SYS_timer_create, CLOCK_MONOTONIC, &event, &id)) _exit(93);
+    struct itimerspec soon = {{0, 0}, {0, 10000000}};
+    if (syscall(SYS_timer_settime, id, 0, &soon, NULL)) _exit(94);
+    ti_sleep(500000000L);
+    if (sigpending(&after)) _exit(95);
+    _exit(sigismember(&before, SIGCONT) * 4 + sigismember(&after, SIGCONT) * 2 +
+          sigismember(&after, SIGTSTP));
+}
+/* The exit-cont case: a stopped process whose child, made with SIGCONT as
+   its exit signal, exits. That continues the process, and its own parent's
+   wait gives the continue. */
+static void ec_middle(int part, int go, int resumed) {
+    struct sigaction action = {.sa_flags = SA_RESTART};
+    action.sa_handler = part == 1 ? SIG_IGN : part == 2 ? tc_handler : SIG_DFL;
+    if (sigaction(SIGCONT, &action, NULL)) _exit(90);
+    long kid = syscall(SYS_clone, (long)SIGCONT, 0L, 0L, 0L, 0L);
+    if (kid < 0) _exit(91);
+    char byte;
+    if (kid == 0) _exit(read(go, &byte, 1) == 1 ? 0 : 1);
+    if (kill(getpid(), SIGSTOP)) _exit(92);
+    if (write(resumed, "r", 1) != 1) _exit(93);
+    if (read(go, &byte, 1) != 1) _exit(94);
+    int status;
+    /* __WALL: a child whose exit signal is not SIGCHLD. */
+    if (syscall(SYS_wait4, kid, &status, 0x40000000L, NULL) != kid || status) _exit(95);
+    _exit(tc_handled * 10);
+}
+static int exit_cont_case(void) {
+    static const char *const names[] = {"default", "ignored", "handled"};
+    for (int part = 0; part < 3; part++) {
+        int go[2], resumed[2];
+        if (pipe(go) || pipe(resumed)) return 1;
+        pid_t pid = child();
+        if (pid < 0) return 2;
+        if (pid == 0) {
+            close(go[1]);
+            close(resumed[0]);
+            ec_middle(part, go[0], resumed[1]);
+        }
+        close(go[0]);
+        close(resumed[1]);
+        int status = 0;
+        printf("%s stopped=%d", names[part], tc_stop_of(pid));
+        /* The first byte is the child's child's: its parent is stopped. */
+        if (write(go[1], "x", 1) != 1) return 4;
+        struct pollfd runs = {.fd = resumed[0], .events = POLLIN};
+        int ran = poll(&runs, 1, 2000);
+        pid_t continued = waitpid(pid, &status, WNOHANG | WCONTINUED);
+        printf(" resumed=%d continued=%d", ran, continued == pid && WIFCONTINUED(status));
+        /* One that was not continued would never read the byte. */
+        if (ran == 0) kill(pid, SIGCONT);
+        if (write(go[1], "g", 1) != 1) return 5;
+        close(go[1]);
+        printf(" exit=%d\n", reaped(pid));
+        close(resumed[0]);
+    }
+    return 0;
+}
+static int timer_cont_case(void) {
+    static const char *const names[] = {"default", "ignored", "blocked", "handled", "thread"};
+    for (int part = 0; part < 5; part++) {
+        int go[2], resumed[2];
+        if (pipe(go) || pipe(resumed)) return 1;
+        pid_t pid = child();
+        if (pid < 0) return 2;
+        if (pid == 0) {
+            close(go[1]);
+            close(resumed[0]);
+            tc_child(part, go[0], resumed[1]);
+        }
+        close(go[0]);
+        close(resumed[1]);
+        int status = 0;
+        printf("%s stopped=%d", names[part], tc_stop_of(pid));
+        struct pollfd runs = {.fd = resumed[0], .events = POLLIN};
+        int ran = poll(&runs, 1, 2000);
+        pid_t continued = waitpid(pid, &status, WNOHANG | WCONTINUED);
+        printf(" resumed=%d continued=%d", ran, continued == pid && WIFCONTINUED(status));
+        /* One the timer did not continue would never read the byte. */
+        if (ran == 0) kill(pid, SIGCONT);
+        if (write(go[1], "g", 1) != 1) return 4;
+        close(go[1]);
+        printf(" exit=%d\n", reaped(pid));
+        close(resumed[0]);
+    }
+    static const char *const stops[] = {"blocked", "ignored", "thread"};
+    for (int part = 0; part < 3; part++) {
+        pid_t pid = child();
+        if (pid < 0) return 5;
+        if (pid == 0) tc_stop_child(part);
+        int pending = reaped(pid);
+        printf("stop %s cont-before=%d cont-after=%d tstp-after=%d\n", stops[part], pending >> 2,
+               pending >> 1 & 1, pending & 1);
+    }
+    return 0;
+}
 static int timer_limits_case(void) {
     int mono = ct_create(CLOCK_MONOTONIC, SIGEV_NONE, 0, 0);
     int real = ct_create(CLOCK_REALTIME, SIGEV_NONE, 0, 0);
@@ -59505,6 +59654,8 @@ int main(int argc, char **argv) {
         return 0;
     }
     if (!strcmp(mode, "port-access")) return port_access_case();
+    if (!strcmp(mode, "timer-cont")) return timer_cont_case();
+    if (!strcmp(mode, "exit-cont")) return exit_cont_case();
     if (!strcmp(mode, "timer-ignored")) return timer_ignored_case();
     if (!strcmp(mode, "timer-limits")) return timer_limits_case();
     if (!strcmp(mode, "timer-restore-ids")) return timer_restore_ids_case(self);

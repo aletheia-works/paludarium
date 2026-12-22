@@ -4868,3 +4868,291 @@ fn a_pinned_program_stays_with_its_maps_until_its_last_name_goes() {
     assert_eq!(by_id(&mut e, PROG_GET_FD_BY_ID, id), -2);
     assert_eq!(by_id(&mut e, MAP_GET_FD_BY_ID, map_id), -2);
 }
+
+/// Master names as the value before a write that does not read the
+/// register what the function last gave it since it began or since its
+/// last call, or an uninitialized value, and before one that reads it the
+/// value it had. A function's walk back ends where it began, and a
+/// caller's goes on over the call. Texts from master's output.
+#[test]
+fn a_value_before_a_write_is_what_the_function_gave() {
+    let mut e = Env::new();
+    let mut marks = |insns: &[Insn]| -> Vec<String> {
+        e.put(LOG, &[0; LOG_SIZE as usize]);
+        assert_eq!(
+            e.load_with(insns, &ProgAttr::logged(insns.len() as u32)),
+            -13
+        );
+        let text = e.get(LOG, LOG_SIZE as usize);
+        let end = text.iter().position(|&b| b == 0).unwrap();
+        let text = String::from_utf8(text[..end].to_vec()).unwrap();
+        let causes = &text[text.find("Causal path:").unwrap()..text.find("Suggestion:").unwrap()];
+        causes
+            .lines()
+            .filter_map(|l| l.trim_start().strip_prefix("| ^-- "))
+            .map(str::to_owned)
+            .collect()
+    };
+    let f = |off: i32| i(0x85, 0, 1, 0, off);
+    let read = |reg: u8| ldx_w(0, reg, 0);
+    let update = |reg: u8, old: &str, new: i64| {
+        let old = match old {
+            "" => "uninitialized value".to_owned(),
+            v => format!("integer scalar value {v}"),
+        };
+        format!("update: R{reg} changed from {old} to integer scalar value {new}")
+    };
+    let rows: &[(&str, Vec<Insn>, Vec<String>)] = &[
+        (
+            "callee R1, the context",
+            vec![f(2), mov(0, 0), exit(), mov(1, 0), read(1), exit()],
+            vec![update(1, "", 0)],
+        ),
+        (
+            "callee R2, a number",
+            vec![
+                mov(2, 4),
+                f(2),
+                mov(0, 0),
+                exit(),
+                mov(2, 0),
+                read(2),
+                exit(),
+            ],
+            vec![update(2, "", 0)],
+        ),
+        (
+            "callee R5, a number",
+            vec![
+                mov(5, 4),
+                f(2),
+                mov(0, 0),
+                exit(),
+                mov(5, 0),
+                read(5),
+                exit(),
+            ],
+            vec![update(5, "", 0)],
+        ),
+        (
+            "callee R1 written twice",
+            vec![
+                f(2),
+                mov(0, 0),
+                exit(),
+                mov(1, 0),
+                add(1, 1),
+                read(1),
+                exit(),
+            ],
+            vec![update(1, "", 0), update(1, "0", 1)],
+        ),
+        (
+            "callee R1 added to",
+            vec![
+                mov(1, 5),
+                f(2),
+                mov(0, 0),
+                exit(),
+                add(1, 1),
+                read(1),
+                exit(),
+            ],
+            vec![update(1, "5", 6)],
+        ),
+        (
+            "callee copy of an argument",
+            vec![
+                mov(2, 4),
+                f(2),
+                mov(0, 0),
+                exit(),
+                mov_reg(1, 2),
+                read(1),
+                exit(),
+            ],
+            vec![update(1, "", 4)],
+        ),
+        (
+            "callee R6",
+            vec![
+                mov(6, 1),
+                f(2),
+                mov(0, 0),
+                exit(),
+                mov(6, 0),
+                read(6),
+                exit(),
+            ],
+            vec![update(6, "", 0)],
+        ),
+        (
+            "two calls deep",
+            vec![f(1), exit(), f(1), exit(), mov(1, 0), read(1), exit()],
+            vec![update(1, "", 0)],
+        ),
+        (
+            "caller R6 after the call",
+            vec![
+                mov(6, 1),
+                f(3),
+                mov(6, 0),
+                read(6),
+                exit(),
+                mov(0, 0),
+                exit(),
+            ],
+            vec![update(6, "", 0)],
+        ),
+        (
+            "caller R2 after the call",
+            vec![
+                mov(2, 4),
+                f(3),
+                mov(2, 0),
+                read(2),
+                exit(),
+                mov(0, 0),
+                exit(),
+            ],
+            vec![update(2, "", 0)],
+        ),
+        (
+            "middle R6 after the call",
+            vec![
+                f(1),
+                exit(),
+                mov(6, 1),
+                f(3),
+                mov(6, 0),
+                read(6),
+                exit(),
+                mov(0, 0),
+                exit(),
+            ],
+            vec![update(6, "", 0)],
+        ),
+        (
+            "callee mov twice",
+            vec![
+                f(2),
+                mov(0, 0),
+                exit(),
+                mov(1, 0),
+                mov(1, 1),
+                read(1),
+                exit(),
+            ],
+            vec![update(1, "0", 1)],
+        ),
+        (
+            "callee R1 second, after R2",
+            vec![
+                f(2),
+                mov(0, 0),
+                exit(),
+                mov(2, 0),
+                mov(1, 0),
+                read(1),
+                exit(),
+            ],
+            vec![update(1, "", 0)],
+        ),
+        (
+            "callee mov after add",
+            vec![
+                mov(1, 5),
+                f(2),
+                mov(0, 0),
+                exit(),
+                add(1, 1),
+                mov(1, 0),
+                read(1),
+                exit(),
+            ],
+            vec![update(1, "6", 0)],
+        ),
+        (
+            "callee add after mov of another",
+            vec![
+                mov(1, 5),
+                f(2),
+                mov(0, 0),
+                exit(),
+                mov(2, 0),
+                add(1, 1),
+                read(1),
+                exit(),
+            ],
+            vec![update(1, "5", 6)],
+        ),
+        (
+            "caller mov twice, no call",
+            vec![mov(6, 1), mov(6, 0), read(6), exit()],
+            vec![update(6, "1", 0)],
+        ),
+        (
+            "caller mov a step after the call",
+            vec![
+                mov(6, 1),
+                f(4),
+                mov(7, 0),
+                mov(6, 0),
+                read(6),
+                exit(),
+                mov(0, 0),
+                exit(),
+            ],
+            vec![update(6, "", 0)],
+        ),
+        (
+            "caller add after the call",
+            vec![
+                mov(6, 1),
+                f(3),
+                add(6, 1),
+                read(6),
+                exit(),
+                mov(0, 0),
+                exit(),
+            ],
+            vec![update(6, "", 1), update(6, "1", 2)],
+        ),
+        (
+            "caller mov after a helper",
+            vec![mov(6, 1), call(7), mov(6, 0), read(6), exit()],
+            vec![update(6, "", 0)],
+        ),
+        (
+            "caller mov twice after the call",
+            vec![
+                mov(6, 1),
+                f(4),
+                mov(6, 2),
+                mov(6, 0),
+                read(6),
+                exit(),
+                mov(0, 0),
+                exit(),
+            ],
+            vec![update(6, "2", 0)],
+        ),
+        (
+            "callee copy then mov",
+            vec![
+                mov(2, 4),
+                f(2),
+                mov(0, 0),
+                exit(),
+                mov_reg(1, 2),
+                mov(1, 0),
+                read(1),
+                exit(),
+            ],
+            vec![update(1, "4", 0)],
+        ),
+    ];
+    for (name, insns, want) in rows {
+        assert_eq!(&marks(insns), want, "{name}");
+    }
+}

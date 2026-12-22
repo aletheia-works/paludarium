@@ -64,7 +64,7 @@
 //!   refuses others), so the verifier allows what Linux allows them:
 //!   pointer leaks, uninitialized stack reads and no Spectre sanitizing.
 use crate::bpf_explain::Report;
-use history::{About, Event, History};
+use history::{About, Event, History, Written};
 use paludarium_types::Errno;
 use std::rc::Rc;
 
@@ -1925,6 +1925,9 @@ struct State {
     callers: Vec<Caller>,
     /// What the path did, for an explanation; no part of its identity.
     history: History,
+    /// What the current frame last gave each register, for an explanation;
+    /// no part of its identity.
+    written: Written,
 }
 
 impl State {
@@ -2054,6 +2057,7 @@ impl State {
     fn canonical(&self) -> State {
         let mut state = self.clone();
         state.history = History::default();
+        state.written = Written::default();
         state.stack.trim();
         for caller in &mut state.callers {
             caller.stack.trim();
@@ -2463,6 +2467,7 @@ impl Walk {
             subprog: 0,
             callers: Vec::new(),
             history: History::default(),
+            written: Written(regs),
         };
         let mut pending: Vec<State> = Vec::new();
         let mut memo = Memo::new(insns);
@@ -2514,11 +2519,23 @@ impl Walk {
             };
             match step {
                 Step::Next(next) => {
+                    let insn = insns[at];
                     if state.frame() == frame {
-                        let insn = insns[at];
                         let call = insn.code == class::JMP | jmp::CALL && insn.src == 0;
                         let now = state.regs;
-                        state.history.record(at, insn, call, &before, &now);
+                        state
+                            .history
+                            .record(at, insn, call, &before, &now, &mut state.written);
+                    }
+                    if state.frame() > frame {
+                        state.history.push(at, Event::Entered);
+                    } else if state.frame() < frame {
+                        state.history.push(at, Event::Returned);
+                    }
+                    // A frame begins, or goes on after a call, with nothing
+                    // it gave its registers.
+                    if state.frame() != frame || insn.code == class::JMP | jmp::CALL {
+                        state.written = Written::default();
                     }
                     state.insn = next;
                 }

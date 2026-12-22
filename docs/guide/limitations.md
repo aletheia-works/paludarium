@@ -1270,17 +1270,19 @@ still follow 7.0 and are moving to master
   to the register, back through the moves that copied it and to a value
   that did not read the one before it, which is kept here for each path
   as it is walked; of more than 64 such events, the first and last 32.
-  Where a function sets R1, which the caller passed, master names the
-  value before as uninitialized and the emulator the value passed; which
-  registers and changes master does this for is being found out and
-  added.
+  For a write that does not read the register (a move, a load), master
+  names as the value before the one the function last gave it since it
+  began or since its last call, or an uninitialized value where there is
+  none, so a function's write over an argument passed is one over an
+  uninitialized value; the same is done here.
   Before the walk, master writes each conditional jump whose way the
   numbers in registers tell as a plain one (of 0 where it is never
   taken), so the explanation lists it as `goto` and it is no branch. It
   follows only numbers moved in, copied, and added, subtracted or anded
   with a number (and two known registers anded); a call leaves R0 to R5
-  unknown, a function starts with none known, and it decides only on
-  values whose upper 32 bits are clear. This was found from master's
+  unknown, a function starts with none known, an atomic operation makes
+  only the register it writes unknown, and it decides only on values
+  whose upper 32 bits are clear. This was found from master's
   explanations, the same here, and the `latest` case bpf-prog-known-jumps
   checks it. A jump decided only on the walk (a check of a pointer that
   cannot be null against 0, a number past 32 bits) stays a branch.

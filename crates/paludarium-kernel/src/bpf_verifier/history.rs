@@ -38,6 +38,10 @@ pub(super) enum Event {
     Invalidated { reg: u8, old: Reg },
     /// The way a conditional jump went: to its target, or on.
     Branch { taken: bool },
+    /// A function began, called from the frame below.
+    Entered,
+    /// A function returned to the frame below.
+    Returned,
 }
 
 /// What a register's new value came from.
@@ -50,6 +54,32 @@ pub(super) enum From {
     Fresh,
     /// An operation on the old one.
     Changed,
+}
+
+/// What each register of the current frame was last given by one of its
+/// instructions, since the frame began or since its last call; at the
+/// first instruction, the program's registers on entry. Master names it as
+/// the value before a write that does not read the register, and an
+/// uninitialized value where there is none. No part of the path's state.
+#[derive(Clone)]
+pub(super) struct Written(pub(super) [Reg; REGS]);
+
+impl Default for Written {
+    fn default() -> Written {
+        Written([Reg::NotInit; REGS])
+    }
+}
+
+impl PartialEq for Written {
+    fn eq(&self, _: &Written) -> bool {
+        true
+    }
+}
+
+impl Eq for Written {}
+
+impl Hash for Written {
+    fn hash<H: Hasher>(&self, _: &mut H) {}
 }
 
 impl PartialEq for History {
@@ -114,6 +144,7 @@ impl History {
         call: bool,
         before: &[Reg; REGS],
         now: &[Reg; REGS],
+        written: &mut Written,
     ) {
         for reg in 0..REGS {
             let (old, new) = (before[reg], now[reg]);
@@ -127,10 +158,19 @@ impl History {
                 }
                 continue;
             }
-            // A BPF_LD_IMM64 is described as writing over any value.
-            let old = if insn.ldimm64() { super::UNKNOWN } else { old };
+            let from = from(insn, reg, call);
+            // A BPF_LD_IMM64 is described as writing over any value, and
+            // another write that does not read the register over what the
+            // frame last gave it.
+            let old = if insn.ldimm64() {
+                super::UNKNOWN
+            } else if call || from == From::Changed {
+                old
+            } else {
+                written.0[usize::from(reg)]
+            };
+            written.0[usize::from(reg)] = new;
             if describe(old) != describe(new) {
-                let from = from(insn, reg, call);
                 self.push(
                     at,
                     Event::Update {
@@ -154,7 +194,7 @@ impl History {
         let mut causes: Vec<Cause> = Vec::new();
         let mut ended = false;
         let lost = self.lost();
-        for happened in self.newest_first() {
+        for happened in self.this_frame() {
             if ended || happened.count <= lost {
                 break;
             }
@@ -199,9 +239,31 @@ impl History {
         causes
     }
 
+    /// What the current frame did, newest first: from the newest event
+    /// back to where its function began, leaving out what the functions it
+    /// called did.
+    fn this_frame(&self) -> impl Iterator<Item = &Happened> {
+        let mut depth = 0usize;
+        self.newest_first()
+            .map_while(move |happened| match happened.what {
+                Event::Returned => {
+                    depth += 1;
+                    Some(None)
+                }
+                Event::Entered if depth == 0 => None,
+                Event::Entered => {
+                    depth -= 1;
+                    Some(None)
+                }
+                _ if depth > 0 => Some(None),
+                _ => Some(Some(happened)),
+            })
+            .flatten()
+    }
+
     /// Whether a helper's call left `reg` unreadable on this path.
     fn invalidated(&self, reg: u8) -> bool {
-        self.newest_first()
+        self.this_frame()
             .find_map(|h| match h.what {
                 Event::Invalidated { reg: r, .. } if r == reg => Some(true),
                 Event::Update { reg: r, .. } if r == reg => Some(false),

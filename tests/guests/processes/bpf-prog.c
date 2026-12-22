@@ -4086,6 +4086,128 @@ static int case_explained(void) {
     EXPLAINED_MAPS("peek, value past the stack", LD_MAP(1, queue), MOV_REG(2, 10), ADD(2, -4), CALL(89),
                    MOV(0, 0), EXIT());
     EXPLAINED_MAPS("BPF_LD_ABS, number for the context", MOV(6, 5), I(0x30, 0, 0, 0, 0), MOV(0, 0), EXIT());
+    int writeonly = map(1, 4, 8, 1, 0x100); /* BPF_F_WRONLY_PROG */
+    EXPLAINED_MAPS("atomic on the context", MOV(2, 1), I(0xdb, 1, 2, 0, 0), MOV(0, 0), EXIT());
+    EXPLAINED_MAPS("load-acquire of the context", I(0xdb, 2, 1, 0, 0x100), MOV(0, 0), EXIT());
+    EXPLAINED_MAPS("pointer plus pointer", I(0x0f, 1, 10, 0, 0), MOV(0, 0), EXIT());
+    EXPLAINED_MAPS("pointer times pointer", I(0x2f, 1, 10, 0, 0), MOV(0, 0), EXIT());
+    EXPLAINED_MAPS("frame pointer written", MOV(10, 0), MOV(0, 0), EXIT());
+    EXPLAINED_MAPS("frame pointer added to", ADD(10, 8), MOV(0, 0), EXIT());
+    EXPLAINED_MAPS("BPF_LD_ABS without the context", MOV(6, 0), I(0x30, 0, 0, 0, 0), EXIT());
+    EXPLAINED_MAPS("stack pointer returned", I(0x85, 0, 1, 0, 2), MOV(0, 0), EXIT(), MOV_REG(0, 10), EXIT());
+    EXPLAINED_MAPS("map read below", LD_MAP(1, array), LDX_W(0, 1, -4), MOV(0, 0), EXIT());
+    EXPLAINED_MAPS("map written", LD_MAP(1, array), ST_W(1, 0, 1), MOV(0, 0), EXIT());
+    EXPLAINED_MAPS("stack write below", ST_DW(10, -520, 0), MOV(0, 0), EXIT());
+    EXPLAINED_MAPS("stack write above", ST_DW(10, 0, 0), MOV(0, 0), EXIT());
+    EXPLAINED_MAPS("stack write across the top", ST_DW(10, -4, 0), MOV(0, 0), EXIT());
+    EXPLAINED_MAPS("stack read below", LDX_DW(0, 10, -520), EXIT());
+    EXPLAINED_MAPS("stack read above", LDX_DW(0, 10, 8), EXIT());
+    EXPLAINED_MAPS("stack read through a copy", MOV_REG(2, 10), ADD(2, 8), LDX_DW(0, 2, 0), EXIT());
+    EXPLAINED_MAPS("stack read at an index", CALL(7), I(0x57, 0, 0, 0, 15), MOV_REG(2, 10),
+                   I(0x0f, 2, 0, 0, 0), LDX_DW(0, 2, 0), EXIT());
+    EXPLAINED_MAPS("stack write at an index", CALL(7), I(0x57, 0, 0, 0, 15), MOV_REG(2, 10),
+                   I(0x0f, 2, 0, 0, 0), ST_DW(2, 0, 0), MOV(0, 0), EXIT());
+    EXPLAINED_MAPS("stack read at an unbounded index", CALL(7), I(0xbc, 0, 0, 0, 0), MOV_REG(2, 10),
+                   I(0x0f, 2, 0, 0, 0), LDX_DW(0, 2, 0), EXIT());
+    EXPLAINED_MAPS("pointer spilled in part", STX_W(10, 1, -8), MOV(0, 0), EXIT());
+    EXPLAINED_MAPS("pointer filled in part", STX_DW(10, 1, -8), LDX_W(0, 10, -8), EXIT());
+    EXPLAINED_MAPS("pointer filled across", STX_DW(10, 1, -8), ST_DW(10, -16, 0), LDX_DW(0, 10, -12), EXIT());
+    EXPLAINED_MAPS("stack pointer into the caller", MOV_REG(1, 10), I(0x85, 0, 1, 0, 2), MOV(0, 0), EXIT(),
+                   STX_DW(1, 10, -8), MOV(0, 0), EXIT());
+    EXPLAINED_MAPS("context written", ST_W(1, 0, 1), MOV(0, 0), EXIT());
+    EXPLAINED_MAPS("context past its end", LDX_W(0, 1, 4096), EXIT());
+    EXPLAINED_MAPS("context below", LDX_W(0, 1, -4), EXIT());
+    EXPLAINED_MAPS("context moved below", ADD(1, -4), LDX_W(0, 1, 0), EXIT());
+    EXPLAINED_MAPS("context at an index", MOV_REG(6, 1), CALL(7), I(0x57, 0, 0, 0, 4), I(0x0f, 6, 0, 0, 0),
+                   LDX_W(0, 6, 0), EXIT());
+    EXPLAINED_MAPS("value past the stack", ST_W(10, -4, 0), LD_MAP(1, array), MOV_REG(2, 10), ADD(2, -4),
+                   MOV_REG(3, 10), ADD(3, -4), MOV(4, 0), CALL(UPDATE), MOV(0, 0), EXIT());
+    EXPLAINED_MAPS("array popped", LD_MAP(1, array), MOV_REG(2, 10), ADD(2, -8), CALL(POP), MOV(0, 0),
+                   EXIT());
+    EXPLAINED_MAPS("division by 0", MOV(0, 1), I(0x37, 0, 0, 0, 0), EXIT());
+    EXPLAINED_MAPS("shift past 64", MOV(0, 1), I(0x67, 0, 0, 0, 64), EXIT());
+    EXPLAINED_MAPS("a register past R10", MOV(11, 0), MOV(0, 0), EXIT());
+    EXPLAINED_MAPS("an unknown opcode", I(0xff, 0, 0, 0, 0), MOV(0, 0), EXIT());
+    EXPLAINED_MAPS("a reserved field", I(0xb7, 0, 0, 1, 0), EXIT());
+    EXPLAINED_MAPS("calls with too much stack", ST_DW(10, -512, 0), I(0x85, 0, 1, 0, 1), EXIT(),
+                   ST_DW(10, -512, 0), I(0x85, 0, 1, 0, 1), EXIT(), ST_DW(10, -512, 0), I(0x85, 0, 1, 0, 1),
+                   EXIT(), ST_DW(10, -512, 0), I(0x85, 0, 1, 0, 1), EXIT(), ST_DW(10, -512, 0), MOV(0, 0),
+                   EXIT());
+    EXPLAINED_MAPS("a call out of the program", I(0x85, 0, 1, 0, 100), MOV(0, 0), EXIT());
+    EXPLAINED_MAPS("half a 64-bit constant", I(0x18, 0, 0, 0, 1), MOV(0, 0), MOV(0, 0), EXIT());
+    EXPLAINED_MAPS("a 64-bit constant with an offset", I(0x18, 0, 0, 1, 1), I(0, 0, 0, 0, 0), MOV(0, 0),
+                   EXIT());
+    EXPLAINED_MAPS("a 64-bit constant of an unknown kind", I(0x18, 0, 9, 0, 1), I(0, 0, 0, 0, 0), MOV(0, 0),
+                   EXIT());
+    EXPLAINED_MAPS("a map of a bad descriptor", I(0x18, 1, 1, 0, 9999), I(0, 0, 0, 0, 0), MOV(0, 0), EXIT());
+    EXPLAINED_MAPS("a value of a hash", I(0x18, 1, 2, 0, hash), I(0, 0, 0, 0, 0), MOV(0, 0), EXIT());
+    EXPLAINED_MAPS("a value past the array", I(0x18, 1, 2, 0, array), I(0, 0, 0, 0, 100), MOV(0, 0), EXIT());
+    EXPLAINED_MAPS("an address space cast", MOV_REG(2, 10), I(0xbf, 2, 2, 1, 5), MOV(0, 0), EXIT());
+    EXPLAINED_MAPS("an address space cast without an arena", MOV_REG(2, 10), I(0xbf, 2, 2, 1, 1), MOV(0, 0),
+                   EXIT());
+    EXPLAINED_MAPS("may_goto with a number", I(0xe5, 0, 0, 0, 1), MOV(0, 0), EXIT());
+    EXPLAINED_MAPS("an unknown atomic operation", MOV(1, 1), ST_DW(10, -8, 1), I(0xdb, 10, 1, -8, 0x22),
+                   MOV(0, 0), EXIT());
+    EXPLAINED_MAPS("an atomic operation on a byte", MOV(1, 1), ST_DW(10, -8, 1), I(0xd3, 10, 1, -8, 0),
+                   MOV(0, 0), EXIT());
+    EXPLAINED_MAPS("an unknown helper", CALL(9999), MOV(0, 0), EXIT());
+    EXPLAINED_MAPS("a tail call in a function", I(0x85, 0, 1, 0, 2), MOV(0, 0), EXIT(), LD_MAP(2, progs),
+                   MOV(3, 0), CALL(12), MOV(0, 0), EXIT());
+    EXPLAINED_MAPS("BPF_LD_ABS in a function", MOV_REG(6, 1), I(0x85, 0, 1, 0, 2), MOV(0, 0), EXIT(),
+                   MOV_REG(6, 1), I(0x30, 0, 0, 0, 0), MOV(0, 0), EXIT());
+    EXPLAINED_MAPS("too many frames", I(0x85, 0, 1, 0, 2), MOV(0, 0), EXIT(), I(0x85, 0, 1, 0, 2), MOV(0, 0),
+                   EXIT(), I(0x85, 0, 1, 0, 2), MOV(0, 0), EXIT(), I(0x85, 0, 1, 0, 2), MOV(0, 0), EXIT(),
+                   I(0x85, 0, 1, 0, 2), MOV(0, 0), EXIT(), I(0x85, 0, 1, 0, 2), MOV(0, 0), EXIT(),
+                   I(0x85, 0, 1, 0, 2), MOV(0, 0), EXIT(), I(0x85, 0, 1, 0, 2), MOV(0, 0), EXIT(),
+                   I(0x85, 0, 1, 0, 2), MOV(0, 0), EXIT(), MOV(0, 0), EXIT());
+    EXPLAINED_MAPS("a byte off the stack's alignment", MOV(1, 1), I(0x7b, 10, 1, -7, 0), MOV(0, 0), EXIT());
+    EXPLAINED_MAPS("a program array read", LD_MAP(1, progs), LDX_W(0, 1, 0), MOV(0, 0), EXIT());
+    EXPLAINED_MAPS("a read-only value written", MOV_REG(9, 1), KEY4(readonly), CALL(LOOKUP), JEQ(0, 0, 1),
+                   ST_DW(0, 0, 1), MOV(0, 0), EXIT());
+    EXPLAINED_MAPS("a write-only value read", MOV_REG(9, 1), KEY4(writeonly), CALL(LOOKUP), JEQ(0, 0, 1),
+                   LDX_DW(0, 0, 0), MOV(0, 0), EXIT());
+    /* Master explains the pair of a pointer and its size whatever is wrong
+       with the memory, here a size that fits. */
+    EXPLAINED_MAPS("8 bytes loaded into a read-only value", MOV_REG(6, 1), KEY4(readonly), CALL(LOOKUP),
+                   JEQ(0, 0, 5), MOV_REG(3, 0), MOV_REG(1, 6), MOV(2, 0), MOV(4, 8), CALL(LOAD_BYTES),
+                   MOV(0, 0), EXIT());
+    EXPLAINED_MAPS("pop into a read-only value", KEY4(readonly), CALL(LOOKUP), JEQ(0, 0, 4), MOV_REG(2, 0),
+                   LD_MAP(1, queue), CALL(POP), MOV(0, 0), EXIT());
+    EXPLAINED_MAPS("push from a write-only value", KEY4(writeonly), CALL(LOOKUP), JEQ(0, 0, 5),
+                   MOV_REG(2, 0), LD_MAP(1, queue), MOV(3, 0), CALL(PUSH), MOV(0, 0), EXIT());
+    EXPLAINED_MAPS("lookup by a key in a write-only value", KEY4(writeonly), CALL(LOOKUP), JEQ(0, 0, 4),
+                   MOV_REG(2, 0), LD_MAP(1, array), CALL(LOOKUP), MOV(0, 0), EXIT());
+    EXPLAINED_MAPS("a pointer stored in a value", MOV_REG(9, 1), KEY4(hash), CALL(LOOKUP), JEQ(0, 0, 1),
+                   STX_DW(0, 10, 0), MOV(0, 0), EXIT());
+    EXPLAINED_MAPS("a pointer added to a value atomically", MOV_REG(9, 1), KEY4(hash), CALL(LOOKUP),
+                   JEQ(0, 0, 1), I(0xdb, 0, 10, 0, 0), MOV(0, 0), EXIT());
+    EXPLAINED_MAPS("one load, two kinds of pointer", MOV_REG(6, 1), CALL(7), MOV_REG(2, 6), JEQ(0, 0, 2),
+                   ST_DW(10, -8, 1), MOV_REG(2, 10), LDX_W(0, 2, 0), MOV(0, 0), EXIT());
+    EXPLAINED_MAPS("one load, the context and a value's stack", ST_DW(10, -8, 1), MOV_REG(6, 1), CALL(7),
+                   MOV_REG(2, 6), JEQ(0, 0, 2), MOV_REG(2, 10), ADD(2, -8), LDX_W(0, 2, 0), MOV(0, 0),
+                   EXIT());
+    EXPLAINED_MAPS("the stack at a far index", CALL(7), I(0x57, 0, 0, 0, 0x1ffffff8), MOV_REG(2, 10),
+                   I(0x0f, 2, 0, 0, 0), I(0x0f, 2, 0, 0, 0), LDX_DW(0, 2, 0), MOV(0, 0), EXIT());
+    EXPLAINED_MAPS("the stack written at a far index", CALL(7), I(0x57, 0, 0, 0, 0x1ffffff8), MOV_REG(2, 10),
+                   I(0x0f, 2, 0, 0, 0), ST_DW(2, -8, 1), MOV(0, 0), EXIT());
+    EXPLAINED_MAPS("the stack read at an index past it", ST_DW(10, -8, 1), CALL(7), I(0x57, 0, 0, 0, 8),
+                   MOV_REG(2, 10), ADD(2, -8), I(0x0f, 2, 0, 0, 0), LDX_DW(0, 2, 0), MOV(0, 0), EXIT());
+    EXPLAINED_MAPS("the stack below its end, read", LDX_DW(0, 10, -2056), MOV(0, 0), EXIT());
+    EXPLAINED_MAPS("the stack below its end, written", ST_DW(10, -2056, 1), MOV(0, 0), EXIT());
+    EXPLAINED_MAPS("a pointer negated", I(0x87, 1, 0, 0, 0), MOV(0, 0), MOV(0, 0), EXIT());
+    EXPLAINED_MAPS("a pointer shifted", I(0x67, 1, 0, 0, 1), MOV(0, 0), EXIT());
+    EXPLAINED_MAPS("a pointer's bytes swapped", I(0xdc, 1, 0, 0, 16), MOV(0, 0), EXIT());
+    EXPLAINED_MAPS("a pointer anded", MOV_REG(2, 10), I(0x57, 2, 0, 0, -8), MOV(0, 0), EXIT());
+    EXPLAINED_MAPS("a pointer compared with a pointer", MOV_REG(2, 10), I(0x1d, 1, 2, 0, 0), MOV(0, 0),
+                   EXIT());
+    EXPLAINED_MAPS("a pointer taken from another", MOV_REG(2, 10), I(0x1f, 2, 1, 0, 0), MOV(0, 0), EXIT());
+    EXPLAINED_MAPS("a pointer taken from one of its kind", MOV_REG(2, 10), I(0x1f, 2, 10, 0, 0), MOV(0, 0),
+                   EXIT());
+    EXPLAINED_MAPS("a pointer returned", MOV_REG(0, 1), EXIT());
+    EXPLAINED_MAPS("a map returned", LD_MAP(0, hash), EXIT());
+    EXPLAINED_MAPS("a pointer in the socket's mark", STX_DW(1, 10, 48), MOV(0, 0), EXIT());
+    EXPLAINED_MAPS("the context stored through", MOV(2, 1), I(0x63, 1, 2, 48, 0), I(0x63, 1, 10, 48, 0),
+                   MOV(0, 0), EXIT());
     return 0;
 }
 

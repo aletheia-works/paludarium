@@ -1278,10 +1278,10 @@ still follow 7.0 and are moving to master
   be 0, negative or too large, or a buffer shorter than its size), or an
   access to a map's value that may be out of its bounds. For those, master
   also writes what the path did before ("Causal path"): each branch it
-  took, and what happened
-  to the register, back through the moves that copied it and to a value
-  that did not read the one before it, which is kept here for each path
-  as it is walked; of more than 64 such events, the first and last 32.
+  took, and what happened to the register, back through the moves that
+  copied it and to a value that did not read the one before it, which is
+  kept here for each path as it is walked; of more than 64 such events,
+  the first and last 32.
   As in master, a move, a load and a helper's result are always listed.
   The value before is the one the register held, or an uninitialized
   value where master has forgotten it: master forgets a register that no
@@ -1319,8 +1319,13 @@ still follow 7.0 and are moving to master
   event shown how many older ones it left out ("older causal-history
   events not retained"), as is done here. Such a path is checked by the
   unit tests only: on master its trace at level 1 (above) fills the log
-  first. The others (of the stack, the context, references and the rest)
-  have none yet. A loop has none either: Linux takes a bounded one
+  first. Other refusals (of a direct access to the stack or the context,
+  an access not aligned, a map the program may not read or write, an
+  instruction's fields) have the line alone, as on master; but memory
+  passed to a helper with its size is explained as such a pair whatever
+  is wrong with it, a read-only map's value too. Those of what
+  is not verified here yet, such as references, are being added with it.
+  A loop has none either: Linux takes a bounded one
   from the privileged loaders this verifier is for, so master explains
   nothing there, and the refusal here is the emulator's own (above). The
   test machines' 7.0 writes none of it, so the native comparison reads

@@ -6,7 +6,8 @@
 The results are what run-suites.sh left: for each suite, logs/<suite>.cases and
 logs/<suite>.log. It fails for a case that fails and is not listed, for a listed
 case that passes, is ignored or does not exist, for a suite that did not end and
-when the virtual machine did not start them. It also says, without failing, when
+when the virtual machine did not start them. Of each new difference it prints
+what the harness said of it, the lines that differ. It also says, without failing, when
 the kernel's version is not the one the emulator reports.
 """
 
@@ -79,6 +80,21 @@ def outcome(cases, log, filtered=False):
     return names, skipped, None
 
 
+def said(case, log, most=20, width=300):
+    """What `case` said as it failed, each time: its panics' lines, up to the
+    note on backtraces, at most `most` of them, each cut to `width`."""
+    lines, inside = [], False
+    for line in log.replace("\0", "").splitlines():
+        if re.match(rf"thread '{re.escape(case)}' .*panicked at ", line):
+            inside = True
+        elif line.startswith(("note: run with", "test ", "failures:", "thread '")):
+            inside = False
+        if inside and line.strip():
+            lines.append(line[:width])
+    more = len(lines) - most
+    return lines[:most] + ([f"({more} more lines)"] if more > 0 else [])
+
+
 def judge(suites, listed):
     """The problems, and how many cases ran and failed."""
     problems, ran, failures = [], 0, 0
@@ -91,7 +107,8 @@ def judge(suites, listed):
         failures += len(failed)
         expected = {case for name, case in listed if name == suite}
         for case in sorted(failed - expected):
-            problems.append(f"{suite} {case}: a new difference, not in the list")
+            shown = "".join(f"\n      {line}" for line in said(case, log))
+            problems.append(f"{suite} {case}: a new difference, not in the list" + shown)
         for case in sorted(expected - failed):
             if case not in cases:
                 problems.append(f"{suite} {case}: listed, but there is no such case")
@@ -139,6 +156,19 @@ def self_test():
         problems = judge(suites, known(listed))[0]
         if (wanted is None) != (not problems) or (wanted and wanted not in problems[0]):
             raise AssertionError(f"wanted {wanted}: {problems}")
+    differs = (
+        "test a ... \nthread 'a' (7) panicked at x.rs:1:2:\nstdout differs\n  native:   \0n=13\n"
+        "  emulated: n=0\nnote: run with `RUST_BACKTRACE=1`\ntest a ... FAILED\n"
+        "thread 'ab' (8) panicked at x.rs:1:2:\nanother case\n"
+    )
+    wanted = ["thread 'a' (7) panicked at x.rs:1:2:", "stdout differs", "  native:   n=13", "  emulated: n=0"]
+    if said("a", differs) != wanted:
+        raise AssertionError(f"wrong lines: {said('a', differs)}")
+    if said("a", differs, most=1, width=6) != ["thread", "(3 more lines)"]:
+        raise AssertionError("the lines are not cut")
+    problem = judge({"s": (two, differs + log("a"))}, {})[0][0]
+    if not problem.endswith("list" + "".join(f"\n      {line}" for line in wanted)):
+        raise AssertionError(f"the problem does not show its lines: {problem}")
     for text in ("s a\n", "s a r\ns a r\n", "s b r\ns a r\n"):
         try:
             known(text)

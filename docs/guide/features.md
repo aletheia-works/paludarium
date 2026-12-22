@@ -9134,8 +9134,9 @@ kernel.
   `ECANCELED` once. Any other request is `ENOTTY`. The guest itself cannot
   set the clock.
   A Linux host tells of each set as it happens, through a timerfd of its
-  own armed the same way; elsewhere the two clocks are compared as the
-  timers are looked at (see [Limitations](./limitations)). The alarm clocks run as
+  own armed the same way, and a macOS host through a Mach notice of each
+  change of its calendar clock; elsewhere the two clocks are compared as
+  the timers are looked at (see [Limitations](./limitations)). The alarm clocks run as
   `CLOCK_REALTIME` and `CLOCK_BOOTTIME` and need `CAP_WAKE_ALARM`
   (`EPERM`, after unknown flags give `EINVAL`).
 

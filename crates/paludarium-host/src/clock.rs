@@ -415,22 +415,43 @@ pub(crate) fn native_wait(
 /// timerfd armed with `TFD_TIMER_CANCEL_ON_SET`, which each set cancels;
 /// on macOS one waits for the Mach notice of each change of the calendar
 /// clock. Either way a look costs nothing and sees every set Linux counts,
-/// a resume from suspension among them. Elsewhere, and where that thread
-/// cannot start, each look compares the clocks ([`RealtimeSets::look`]).
+/// a resume from suspension among them. Elsewhere, where that thread
+/// cannot start, and once it has ended, each look compares the clocks
+/// ([`RealtimeSets::look`]).
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn native_realtime_sets() -> &'static crate::RealtimeSets {
     static SETS: crate::RealtimeSets = crate::RealtimeSets::new();
     #[cfg(any(target_os = "linux", target_os = "macos"))]
-    {
-        static WATCHED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        if *WATCHED.get_or_init(|| watch_sets(&SETS)) {
-            return &SETS;
-        }
+    let watching = {
+        static WATCHING: AtomicBool = AtomicBool::new(false);
+        static STARTED: std::sync::Once = std::sync::Once::new();
+        STARTED.call_once(|| {
+            watch_sets(&SETS, &WATCHING);
+        });
+        WATCHING.load(Ordering::SeqCst)
+    };
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    let watching = false;
+    seen(&SETS, watching)
+}
+/// `sets`, with the clocks compared first unless a host thread is
+/// `watching` them.
+#[cfg(not(target_arch = "wasm32"))]
+fn seen(sets: &'static crate::RealtimeSets, watching: bool) -> &'static crate::RealtimeSets {
+    if !watching && let Some((at, offset)) = read_offset() {
+        sets.look(at, offset, SKEW);
     }
-    if let Some((at, offset)) = read_offset() {
-        SETS.look(at, offset, SKEW);
+    sets
+}
+/// Clears its flag as it is dropped: as the thread that tells of the sets
+/// ends, however it ends, or as it cannot start.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+struct Watching(&'static AtomicBool);
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+impl Drop for Watching {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::SeqCst);
     }
-    &SETS
 }
 /// The time between two reads of the clocks, one after the other, that is
 /// taken for no set: as [`read_offset`] retries reads further apart, well
@@ -454,9 +475,10 @@ fn read_offset() -> Option<(u64, i64)> {
 }
 /// Starts the host thread that notes each set of the realtime clock, as a
 /// timerfd armed far ahead with `TFD_TIMER_CANCEL_ON_SET` fails its read
-/// with `ECANCELED`; false where it cannot.
+/// with `ECANCELED`; false where it cannot. `watching` is set while the
+/// thread runs.
 #[cfg(target_os = "linux")]
-fn watch_sets(sets: &'static crate::RealtimeSets) -> bool {
+fn watch_sets(sets: &'static crate::RealtimeSets, watching: &'static AtomicBool) -> bool {
     use rustix::time::{
         Itimerspec, TimerfdClockId, TimerfdFlags, TimerfdTimerFlags, Timespec, timerfd_create,
         timerfd_settime,
@@ -485,9 +507,12 @@ fn watch_sets(sets: &'static crate::RealtimeSets) -> bool {
         return false;
     };
     sets.start(at, offset);
+    watching.store(true, Ordering::SeqCst);
+    let ending = Watching(watching);
     std::thread::Builder::new()
         .name("realtime sets".into())
         .spawn(move || {
+            let _ending = ending;
             let mut ticks = [0; 8];
             loop {
                 match rustix::io::read(&timer, &mut ticks) {
@@ -508,9 +533,10 @@ fn watch_sets(sets: &'static crate::RealtimeSets) -> bool {
 /// macOS sends a Mach message for each change of its calendar clock
 /// (`HOST_NOTIFY_CALENDAR_CHANGE`): a set of the time, and a wake from
 /// sleep, which stops the monotonic clock (`CLOCK_UPTIME_RAW`) but not the
-/// calendar one; false where it cannot.
+/// calendar one; false where it cannot. `watching` is set while the
+/// thread runs.
 #[cfg(target_os = "macos")]
-fn watch_sets(sets: &'static crate::RealtimeSets) -> bool {
+fn watch_sets(sets: &'static crate::RealtimeSets, watching: &'static AtomicBool) -> bool {
     use std::mem::size_of;
     // <mach/host_notify.h>, <mach/port.h>, <mach/message.h>.
     const HOST_NOTIFY_CALENDAR_CHANGE: i32 = 0;
@@ -559,9 +585,12 @@ fn watch_sets(sets: &'static crate::RealtimeSets) -> bool {
         return false;
     };
     sets.start(at, offset);
+    watching.store(true, Ordering::SeqCst);
+    let ending = Watching(watching);
     std::thread::Builder::new()
         .name("realtime sets".into())
         .spawn(move || {
+            let _ending = ending;
             // Room for the empty message and the largest trailer, aligned
             // as a message header.
             let mut message = [0u64; 32];
@@ -580,11 +609,17 @@ fn watch_sets(sets: &'static crate::RealtimeSets) -> bool {
                         0,
                     )
                 };
-                if received != KERN_SUCCESS || !request() {
+                if received != KERN_SUCCESS {
                     return;
                 }
+                // The set told of is noted though no further notice can be
+                // asked for, after which the clocks are compared again.
+                let requested = request();
                 if let Some((at, offset)) = read_offset() {
                     sets.note(at, offset);
+                }
+                if !requested {
+                    return;
                 }
             }
         })
@@ -619,18 +654,38 @@ mod tests {
         );
     }
     /// The thread that is told of the sets of the host's realtime clock
-    /// starts, from the offset as it is, and counts none while the clock
-    /// runs on.
+    /// starts, from the offset as it is, and notes none while the clock
+    /// runs on: a set it notes moved the offset, as a time daemon's step
+    /// of the host's clock does.
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[test]
     fn the_host_tells_of_the_sets_of_its_realtime_clock() {
         let sets: &'static crate::RealtimeSets = Box::leak(Box::new(crate::RealtimeSets::new()));
-        assert!(watch_sets(sets));
+        let watching: &'static AtomicBool = Box::leak(Box::new(AtomicBool::new(false)));
+        assert!(watch_sets(sets, watching));
+        assert!(watching.load(Ordering::SeqCst));
+        let started = sets.offset();
         let (_, offset) = read_offset().unwrap();
-        assert!(sets.offset().abs_diff(offset) < SKEW || sets.count() != 0);
+        assert!(started.abs_diff(offset) < SKEW || sets.count() != 0);
         std::thread::sleep(Duration::from_millis(20));
-        let (_, later) = read_offset().unwrap();
-        assert!(sets.count() == 0 || later.abs_diff(offset) >= SKEW);
+        assert!(
+            sets.count() == 0 || sets.offset().abs_diff(started) >= SKEW,
+            "{} sets noted, the offset moved by {} ns",
+            sets.count(),
+            sets.offset().abs_diff(started)
+        );
+    }
+    /// A look compares the clocks, and so counts a set, only where no
+    /// thread tells of the sets: where none started, or once it has ended.
+    #[test]
+    fn a_look_compares_the_clocks_unless_a_thread_tells_of_the_sets() {
+        let sets: &'static crate::RealtimeSets = Box::leak(Box::new(crate::RealtimeSets::new()));
+        let (at, offset) = read_offset().unwrap();
+        sets.start(at, offset - 3_600_000_000_000);
+        seen(sets, true);
+        assert_eq!(sets.count(), 0);
+        seen(sets, false);
+        assert_eq!(sets.count(), 1);
     }
     /// Each set of the host's realtime clock is told as it is made, a set
     /// by less than the 1 ms a comparison of the clocks needs among them,

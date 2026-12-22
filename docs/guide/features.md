@@ -342,9 +342,10 @@ kernel.
   checks one: below 16 bytes is `EINVAL`, above a page or with a nonzero
   byte past the 16 is `E2BIG`, and `getxattrat` takes no flags (`EINVAL`).
 
-- A directory in memory has tmpfs's size, 40 and 20 more for each name in
-  it (a BPF file system's has 0, as on Linux). `lseek` moves it from its start or its current position only:
-  `SEEK_END`, `SEEK_DATA` and `SEEK_HOLE` are `EINVAL`, as on tmpfs.
+- A directory in memory, and `/dev`, has tmpfs's size, 40 and 20 more for
+  each name in it (a BPF file system's has 0, as on Linux). `lseek` moves it
+  from its start or its current position only: `SEEK_END`, `SEEK_DATA` and
+  `SEEK_HOLE` are `EINVAL`, as on tmpfs.
 
 - A regular file or directory in memory keeps tmpfs's inode flags:
   `FS_IMMUTABLE_FL`, `FS_APPEND_FL`, `FS_NODUMP_FL` and `FS_NOATIME_FL`.

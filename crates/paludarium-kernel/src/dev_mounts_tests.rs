@@ -318,3 +318,40 @@ fn a_mount_point_of_dev_stays_by_its_other_mounts_too() {
     assert_eq!(e.on(MKDIR, "/dev/shm", [0o755, 0]), 0);
     assert_eq!(e.stat("/tmp/d/shm"), 0);
 }
+
+/// `/dev` has a tmpfs directory's size and link count, by each mount of it
+/// and each way to its `stat`.
+#[test]
+fn dev_counts_its_names_and_directories() {
+    const FSTAT: u64 = 5;
+    const LINK: u64 = 86;
+    const UNLINK: u64 = 87;
+    fn counted(e: &mut Env, fd: u64) -> (u64, u64) {
+        for path in ["/dev", "/tmp/d"] {
+            assert_eq!(e.stat(path), 0);
+            let word = |at| e.m.read_u64(GuestAddr(OUT + at)).unwrap();
+            let by_path = (word(48), word(16));
+            assert_eq!(e.call(FSTAT, [fd, OUT, 0, 0, 0]), 0);
+            let word = |at| e.m.read_u64(GuestAddr(OUT + at)).unwrap();
+            assert_eq!((word(48), word(16)), by_path, "{path}");
+        }
+        let word = |at| e.m.read_u64(GuestAddr(OUT + at)).unwrap();
+        (word(48), word(16))
+    }
+    let mut e = made();
+    assert_eq!(devtmpfs(&mut e, "/tmp/d"), 0);
+    let fd = e.on(OPEN, "/dev", [0o200_000, 0]) as u64;
+    // With `pts`, `shm` and `mqueue`.
+    let size = 40 + 20 * names(&mut e, "/dev").len() as u64;
+    assert_eq!(counted(&mut e, fd), (size, 5));
+    e.make("/dev/file");
+    assert_eq!(counted(&mut e, fd), (size + 20, 5));
+    assert_eq!(e.on(MKDIR, "/tmp/d/dir", [0o755, 0]), 0);
+    assert_eq!(counted(&mut e, fd), (size + 40, 6));
+    assert_eq!(e.two(LINK, "/dev/file", "/dev/link"), 0);
+    assert_eq!(e.two(RENAME, "/dev/link", "/dev/a-longer-name"), 0);
+    assert_eq!(counted(&mut e, fd), (size + 60, 6));
+    assert_eq!(e.two(RENAME, "/dev/a-longer-name", "/dev/dir/in"), 0);
+    assert_eq!(e.on(UNLINK, "/dev/file", [0, 0]), 0);
+    assert_eq!(counted(&mut e, fd), (size + 20, 6));
+}

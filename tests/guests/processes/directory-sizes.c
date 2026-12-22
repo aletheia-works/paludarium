@@ -1,5 +1,5 @@
 /* The size of a tmpfs directory, which counts its names, and where it may be
-   sought to. */
+   sought to; then /dev's, a devtmpfs's. */
 #define _GNU_SOURCE
 #include <dirent.h>
 #include <errno.h>
@@ -21,6 +21,29 @@ static void sizes(const char *label) {
     printf("%s: top=%ld a=%ld b=%ld\n", label, (long)top.st_size, (long)a.st_size, (long)b.st_size);
 }
 static void made(const char *path) { close(open(path, O_WRONLY | O_CREAT, 0600)); }
+
+/* Whether /dev, open as `dir`, has the size and link count of what it lists:
+   looked at until no other program changed it meanwhile. */
+static void dev(const char *label, DIR *dir) {
+    for (int tries = 0; tries < 200; tries++) {
+        struct stat before, after, path;
+        long names = 0, directories = 0;
+        fstat(dirfd(dir), &before);
+        rewinddir(dir);
+        for (struct dirent *e; (e = readdir(dir));) {
+            names++;
+            directories += e->d_type == DT_DIR;
+        }
+        fstat(dirfd(dir), &after);
+        stat("/dev", &path);
+        if (before.st_size != after.st_size || before.st_nlink != after.st_nlink || path.st_size != after.st_size)
+            continue;
+        if (after.st_size != 20 * names || (long)after.st_nlink != directories) continue;
+        printf("/dev %s: 20 for each entry, a link for each directory\n", label);
+        return;
+    }
+    printf("/dev %s: another size or link count\n", label);
+}
 
 int main(void) {
     char base[] = "/tmp/directory-sizes-XXXXXX";
@@ -72,5 +95,18 @@ int main(void) {
     if (chdir("/")) return 2;
     umount2(base, MNT_DETACH);
     rmdir(base);
+
+    DIR *devices = opendir("/dev");
+    if (!devices) return 3;
+    dev("at first", devices);
+    made("/dev/directory-sizes-file");
+    mkdir("/dev/directory-sizes", 0755);
+    dev("with two more", devices);
+    printf("moved=%d\n", failed(rename("/dev/directory-sizes-file", "/dev/directory-sizes/file")));
+    dev("with one more", devices);
+    printf("whence end errno=%d\n", failed(lseek(dirfd(devices), 0, SEEK_END)));
+    unlink("/dev/directory-sizes/file");
+    rmdir("/dev/directory-sizes");
+    dev("at last", devices);
     return 0;
 }

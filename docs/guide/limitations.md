@@ -2092,8 +2092,6 @@ still follow 7.0 and are moving to master
 - **Rename flags**: on a Windows host, `renameat2` in a mounted directory
   takes neither `RENAME_NOREPLACE` nor `RENAME_EXCHANGE` (`EINVAL`), as a
   Linux filesystem without them.
-- **The size of `/dev`**: `/dev` itself has a size of 0, where Linux gives it
-  40 and 20 more for each name in it. This is being implemented.
 - **File owners**: in a mounted host directory, the owner and group that
   `chown` gives a file, and those of a file a guest makes there, are kept
   only while the emulator runs, not on the host file. The next run sees

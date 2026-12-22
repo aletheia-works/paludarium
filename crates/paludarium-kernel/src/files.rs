@@ -293,6 +293,24 @@ fn device_names(host: Option<&Arc<dyn paludarium_host::Host>>) -> paludarium_vfs
     }
     paludarium_vfs::GeneratedBacking(Arc::new(fs))
 }
+/// `/dev`'s `stat`, as `nodes` keeps its mode, owner and time, with the size
+/// and link count tmpfs gives a directory: `names`, the directories and
+/// root's own names ([`device_names`]), and the kernel's nodes and links,
+/// which are no directories.
+fn dev_stat(nodes: &crate::devices::Changes, names: &paludarium_vfs::GeneratedBacking) -> FileStat {
+    const NAME: u64 = 20;
+    let stat = nodes.stat(crate::devices::Entry::Directory);
+    let Ok(held) = names.0.metadata(b"/", true) else {
+        return stat;
+    };
+    // Without its `.` and `..`, which `held` counts.
+    let own = crate::devices::entries(0).len() as u64 - 2;
+    FileStat {
+        size: held.size + NAME * own,
+        links: held.links,
+        ..stat
+    }
+}
 /// The first mount namespace's table on `lower`: its mounts, then the
 /// kernel's own `/dev` (a devtmpfs, which the lower filesystem need not
 /// have), the tmpfs on `/dev/shm` and the sysfs on `/sys`
@@ -13179,10 +13197,11 @@ fn open_path(
                     )?;
                 }
                 let nodes = Arc::clone(&c.files.dev_nodes);
+                let names = c.files.dev_names.clone();
                 Arc::new(
-                    crate::proc::OwnDirectory::opened(flags, nodes.stat(entry))
+                    crate::proc::OwnDirectory::opened(flags, dev_stat(&nodes, &names))
                         .of_devices()
-                        .stat_from(Arc::new(move || nodes.stat(entry))),
+                        .stat_from(Arc::new(move || dev_stat(&nodes, &names))),
                 )
             }
             crate::devices::Entry::Device(_) if flags & O_DIRECTORY != 0 => {
@@ -15925,6 +15944,11 @@ fn known_stat(
             c.files.dev_nodes.stat(entry),
             device(c, path),
             SMALL_BLOCK_SIZE,
+        ))),
+        Some(crate::devices::Entry::Directory) => Ok(Some((
+            dev_stat(&c.files.dev_nodes, &c.files.dev_names),
+            device(c, path),
+            BLOCK_SIZE,
         ))),
         Some(entry) => Ok(Some((
             c.files.dev_nodes.stat(entry),

@@ -42863,6 +42863,16 @@ static long lp_opened_write(const char *text) {
     long r = pwrite(lp_opened, text, strlen(text), 0);
     return r < 0 ? -errno : r;
 }
+/* The same by sendfile, from a memfd of `text`. */
+static long lp_opened_send(const char *text) {
+    int from = (int)syscall(SYS_memfd_create, "last-pid", 0);
+    if (from < 0 || pwrite(from, text, strlen(text), 0) < 0) return -999;
+    off_t at = 0;
+    long r = sendfile(lp_opened, from, &at, strlen(text));
+    r = r < 0 ? -errno : r;
+    close(from);
+    return r;
+}
 /* What the init of `name` reads and sets through that file. */
 static void lp_through(const char *name, const char *text) {
     long long last = lp_opened_read();
@@ -42881,7 +42891,9 @@ static int lp_owned(void) {
         return 0;
     }
     /* Still in A, whose owner it has no capability over any more. */
-    printf("C: before=%ld\n", lp_opened_write("300"));
+    long written = lp_opened_write("300");
+    long sent = lp_opened_send("300");
+    printf("C: before=%ld sendfile=%ld\n", written, sent);
     fflush(stdout);
     pid_t init = fork();
     if (init == 0) {

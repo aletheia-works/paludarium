@@ -2394,13 +2394,8 @@ still follow 7.0 and are moving to master
   time the last bytes the emulator's side had got came to it, even when
   the stream takes only some of them, where Linux gives the time the last
   segment the guest read came. On a Linux host and in WebAssembly, this is
-  being implemented too. On macOS and Windows, it is a limit of the host
-  that stays: neither tells the emulator when a TCP connection's bytes came
-  to its network stack, and the thread that reads the connection does
-  nothing else. On a heavily loaded
-  Mac, over the loopback, that thread had the bytes within about 0.1 ms of
-  the send for half of them and 0.4 ms for 99 in 100, and 49 ms at worst
-  (three runs of 2000); Windows was not measured.
+  being implemented too; macOS and Windows hosts have an entry of their own
+  below.
 - **inotify, in part**: when a superblock goes, its files' watches hear
   `IN_UNMOUNT` in the order the files got their first mark of any group, as
   on Linux. `/proc/self/fdinfo` lists an epoll's files by
@@ -2906,6 +2901,13 @@ still follow 7.0 and are moving to master
   shows only a regular file's or a directory's type, with size, owner and
   time 0, and no position (`lseek`, `pread64` and `pwrite64` are `ESPIPE`,
   and an offset for it in `splice` is `EINVAL`).
+- **When a connection's bytes came, on macOS and Windows**: neither host
+  tells the emulator when a TCP connection's bytes came to its network
+  stack, so their time is when the thread that reads the connection got
+  them. That thread does nothing else. On a heavily loaded Mac, over the
+  loopback, it had the bytes within about 0.1 ms of the send for half of
+  them and 0.4 ms for 99 in 100, and 49 ms at worst (three runs of 2000).
+  Windows was not measured.
 - **Core files**: a core is written as with the kernel's default
   `core_pattern` (`core` in the working directory); a host that pipes cores to
   a crash handler (systemd-coredump, apport) is not modelled.

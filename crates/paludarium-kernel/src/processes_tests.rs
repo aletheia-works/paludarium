@@ -12805,6 +12805,17 @@ mod id_reuse {
         let outer = pread(&mut k, &mut t, &m);
         assert_eq!(pread(&mut maker, &mut mt, &mm), outer);
         assert_eq!(pwrite(&mut maker, &mut mt, &mm, "900"), e(Errno::EPERM));
+        // Nor may it through `sendfile`, from a memfd.
+        mm.write(GuestAddr(at), b"900\0").unwrap();
+        let memfd = syscall(&mut maker, &mut mt, &mm, 319, [at, 0, 0, 0, 0, 0]);
+        assert_eq!(
+            syscall(&mut maker, &mut mt, &mm, 18, [memfd, at, 3, 0, 0, 0]),
+            3
+        );
+        assert_eq!(
+            syscall(&mut maker, &mut mt, &mm, 40, [fd, memfd, 0, 3, 0, 0]),
+            e(Errno::EPERM)
+        );
         syscall(&mut maker, &mut mt, &mm, 57, [0; 6]);
         let (mut i, mut it) = maker.take_child().unwrap();
         let im = i.take_spawn_memory().unwrap();

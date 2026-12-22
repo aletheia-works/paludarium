@@ -430,6 +430,12 @@ pub trait Host: Send + Sync {
     fn realtime_sets(&self) -> Option<&RealtimeSets> {
         None
     }
+    /// Whether the guest's clocks run with the host's real time, so that a
+    /// time the host's network stack took can be placed on them; a test
+    /// host's virtual clock, which jumps over waits, does not.
+    fn clocks_are_real(&self) -> bool {
+        true
+    }
     /// Waits until a deadline while polling cancellation outside guest memory locks.
     fn wait_until(
         &self,

@@ -542,6 +542,10 @@ impl Host for RecordingHost {
         self.lock().ignored
     }
 
+    /// The clocks are virtual: they jump over waits.
+    fn clocks_are_real(&self) -> bool {
+        false
+    }
     fn clock(&self, clock: ClockId) -> Result<u64, Errno> {
         #[cfg(not(target_arch = "wasm32"))]
         turns::take();

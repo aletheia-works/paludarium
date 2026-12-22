@@ -3755,6 +3755,9 @@ struct Signals {
     /// with both, the machine's wake-ups are placed in time
     /// ([`Self::time_host_wakes`]).
     host: AtomicBool,
+    /// Set the first time an epoll watches the connection and never
+    /// cleared: once placed in time, the machine's wake-ups stay so
+    /// ([`paludarium_host::fs::WakeClock::time`]), as for a timerfd.
     watched: AtomicBool,
 }
 impl Signals {
@@ -5137,6 +5140,7 @@ impl InetSocket {
                                 self.network.mib.tcp(Tcp::ActiveOpens, 1);
                                 stream.set_waker(stream_waker(&self.signals, &self.hub, &stream));
                                 stream.set_clock(realtime(&self.host));
+                                stream.set_arrival_times(c.host.clocks_are_real());
                                 self.signals.host.store(true, Ordering::SeqCst);
                                 self.signals.time_host_wakes();
                                 stream

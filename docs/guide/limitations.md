@@ -2372,18 +2372,21 @@ still follow 7.0 and are moving to master
   Another file that woke since the epoll last looked goes on the list as
   the epoll finds it, after those, in descriptor order, where Linux lists
   it as it wakes; this is being implemented. A connection to the host
-  wakes when the emulator's side of the host got its bytes (natively, as
-  the thread that reads the connection gets them; in WebAssembly, as the
-  worker gets them from Node.js or the relay, even when the guest's
-  buffer has no room yet), and its opening or its end when the emulator
-  gets them, not when the host's network stack received the packets, so
-  two such connections, or one and another file, can be listed in an
-  order other than the one their packets came in. With more than one
-  machine in a process, the bytes are not placed in time. The receive
-  stamp of such bytes (`SO_TIMESTAMP` and its kin) is the time the last
-  bytes the emulator's side had got came to it, even when the stream
-  takes only some of them, where Linux gives the time the last segment
-  read came to the host's network stack. This is being implemented too.
+  wakes for its bytes on a Linux host when the host's network stack
+  received the last of the segments the emulator read at once, where
+  Linux wakes at the first; on macOS and Windows, when the thread that
+  reads the connection gets them; in WebAssembly, when the worker gets
+  them from Node.js or the relay, even when the guest's buffer has no
+  room yet. Its opening and its end wake it when the emulator gets them,
+  not when the host's network stack received the packets. So two such
+  connections, or one and another file, can be listed in an order other
+  than the one their packets came in. With more than one machine in a
+  process, the bytes are not placed in time. The receive stamp of such
+  bytes (`SO_TIMESTAMP` and its kin) is the time the last segment the
+  emulator read came to a Linux host's network stack, and elsewhere the
+  time the last bytes the emulator's side had got came to it, even when
+  the stream takes only some of them, where Linux gives the time the last
+  segment the guest read came. This is being implemented too.
 - **inotify, in part**: when a superblock goes, its files' watches hear
   `IN_UNMOUNT` in the order the files got their first mark of any group, as
   on Linux. `/proc/self/fdinfo` lists an epoll's files by

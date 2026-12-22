@@ -117,6 +117,9 @@ pub struct Stream {
     waker: Mutex<Option<StreamWaker>>,
     driver: Mutex<Option<Arc<dyn Driver>>>,
     clock: Mutex<Option<Clock>>,
+    /// Whether the driver may place bytes at the time the host's network
+    /// stack got them ([`Self::set_arrival_times`]).
+    arrival_times: AtomicBool,
     /// Native drivers wait on this with the state lock.
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) signal: std::sync::Condvar,
@@ -212,6 +215,7 @@ impl Stream {
             waker: Mutex::new(None),
             driver: Mutex::new(None),
             clock: Mutex::new(None),
+            arrival_times: AtomicBool::new(false),
             #[cfg(not(target_arch = "wasm32"))]
             signal: std::sync::Condvar::new(),
         })
@@ -243,6 +247,18 @@ impl Stream {
         if s.stamp.is_none() && !s.received.is_empty() {
             s.stamp = clock();
         }
+    }
+    /// Lets the driver place bytes at the time the host's network stack got
+    /// them, where it can tell ([`Self::receive_arrived`]): only where the
+    /// guest's clocks run with the host's real time, which a test host's
+    /// virtual clock does not ([`crate::Host::clocks_are_real`]). Until
+    /// then, bytes are placed as the driver reads them.
+    pub fn set_arrival_times(&self, on: bool) {
+        self.arrival_times.store(on, Ordering::SeqCst);
+    }
+    /// Whether [`Self::set_arrival_times`] allowed arrival times.
+    pub fn arrival_times(&self) -> bool {
+        self.arrival_times.load(Ordering::SeqCst)
     }
     /// What the driver calls after each change it makes, with the change.
     pub fn set_waker(&self, waker: Arc<dyn Fn(Event) + Send + Sync>) {

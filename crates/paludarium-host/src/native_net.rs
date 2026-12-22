@@ -63,12 +63,42 @@ pub(crate) fn connect(address: SocketAddr) -> Result<Arc<Stream>, Errno> {
 }
 
 /// Reads while the stream has room, until the end, an error or the close.
+/// On Linux the host's kernel stamps each segment as it comes
+/// (`SO_TIMESTAMPNS`), and the bytes are woken and stamped as at that
+/// time; elsewhere, as they are read.
 fn receive(stream: &Stream, mut socket: TcpStream) {
+    #[cfg(target_os = "linux")]
+    let stamped = stamp_segments(&socket);
     let mut buf = vec![0; 64 * 1024];
     while let Some(room) = stream.wait_for_room() {
-        match socket.read(&mut buf[..room.min(64 * 1024)]) {
-            Ok(0) => return stream.end(),
-            Ok(n) => {
+        let buf = &mut buf[..room.min(64 * 1024)];
+        #[cfg(target_os = "linux")]
+        let read = if stamped {
+            read_stamped(&socket, buf)
+        } else {
+            socket.read(buf).map(|n| (n, None))
+        };
+        #[cfg(not(target_os = "linux"))]
+        let read = socket.read(buf).map(|n| (n, None::<u64>));
+        match read {
+            Ok((0, _)) => return stream.end(),
+            Ok((n, Some(stamp))) if stream.arrival_times() => {
+                let now = |clock| crate::clock::native_clock(clock).ok();
+                match (
+                    now(crate::ClockId::Realtime),
+                    now(crate::ClockId::Monotonic),
+                ) {
+                    (Some(realtime), Some(monotonic)) => {
+                        let offset = crate::clock::native_realtime_sets().offset();
+                        let (ago, first) = arrival(stamp, realtime, monotonic, offset);
+                        stream.receive_arrived(&buf[..n], ago, first);
+                    }
+                    _ => {
+                        stream.receive(&buf[..n]);
+                    }
+                }
+            }
+            Ok((n, _)) => {
                 stream.receive(&buf[..n]);
             }
             Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
@@ -80,6 +110,86 @@ fn receive(stream: &Stream, mut socket: TcpStream) {
             }
         }
     }
+}
+
+/// Asks the host's kernel to stamp each segment of `socket` as it comes, on
+/// its realtime clock; false where it will not.
+#[cfg(target_os = "linux")]
+fn stamp_segments(socket: &TcpStream) -> bool {
+    use std::os::fd::AsRawFd;
+    let on: libc::c_int = 1;
+    // SAFETY: the descriptor is the open socket's, and the option's value
+    // is the `int` it reads, of the size given.
+    unsafe {
+        libc::setsockopt(
+            socket.as_raw_fd(),
+            libc::SOL_SOCKET,
+            libc::SO_TIMESTAMPNS,
+            (&raw const on).cast(),
+            core::mem::size_of::<libc::c_int>() as libc::socklen_t,
+        ) == 0
+    }
+}
+
+/// Reads into `buf`, with the stamp on the realtime clock of the last
+/// segment read, when the host's kernel gives one (`SCM_TIMESTAMPNS`).
+#[cfg(target_os = "linux")]
+fn read_stamped(socket: &TcpStream, buf: &mut [u8]) -> std::io::Result<(usize, Option<u64>)> {
+    use std::os::fd::AsRawFd;
+    // Room for one control message of a `struct timespec`, aligned for
+    // its header.
+    let mut control = [0u64; 8];
+    let mut vector = libc::iovec {
+        iov_base: buf.as_mut_ptr().cast(),
+        iov_len: buf.len(),
+    };
+    // SAFETY: a `msghdr` of zeros is a valid empty one.
+    let mut message: libc::msghdr = unsafe { core::mem::zeroed() };
+    message.msg_iov = &raw mut vector;
+    message.msg_iovlen = 1;
+    message.msg_control = control.as_mut_ptr().cast();
+    message.msg_controllen = core::mem::size_of_val(&control) as _;
+    // SAFETY: the descriptor is the open socket's; the message points at
+    // `buf` and `control`, which live through the call, with their sizes.
+    let n = unsafe { libc::recvmsg(socket.as_raw_fd(), &raw mut message, 0) };
+    let n = usize::try_from(n).map_err(|_| std::io::Error::last_os_error())?;
+    let mut stamp = None;
+    // SAFETY: the kernel filled the control messages within the length it
+    // set; the macros walk them within it, and a `SCM_TIMESTAMPNS` one
+    // holds a `struct timespec`, read unaligned.
+    unsafe {
+        let mut header = libc::CMSG_FIRSTHDR(&raw const message);
+        while !header.is_null() {
+            if (*header).cmsg_level == libc::SOL_SOCKET
+                && (*header).cmsg_type == libc::SCM_TIMESTAMPNS
+            {
+                let time: libc::timespec = libc::CMSG_DATA(header)
+                    .cast::<libc::timespec>()
+                    .read_unaligned();
+                stamp = u64::try_from(time.tv_sec)
+                    .ok()
+                    .zip(u64::try_from(time.tv_nsec).ok())
+                    .map(|(seconds, nanoseconds)| {
+                        seconds
+                            .saturating_mul(1_000_000_000)
+                            .saturating_add(nanoseconds)
+                    });
+            }
+            header = libc::CMSG_NXTHDR(&raw const message, header);
+        }
+    }
+    Ok((n, stamp))
+}
+
+/// Where bytes the host stamped at `stamp` on its realtime clock came, now
+/// `realtime` and `monotonic`, the realtime clock `offset` ahead of the
+/// monotonic one: how long before now, and when on the monotonic clock.
+fn arrival(stamp: u64, realtime: u64, monotonic: u64, offset: i64) -> (u64, u64) {
+    let at = (i128::from(stamp) - i128::from(offset)).clamp(0, i128::from(monotonic));
+    (
+        realtime.saturating_sub(stamp),
+        u64::try_from(at).unwrap_or(monotonic),
+    )
 }
 
 /// Writes what the guest queues; shuts the sending down when the guest
@@ -149,6 +259,8 @@ pub(crate) fn resolve(name: &str) -> Result<Arc<Lookup>, Errno> {
 mod tests {
     use super::*;
     use crate::net::Phase;
+    #[cfg(target_os = "linux")]
+    use crate::net::{BUFFER, Event};
     use std::net::TcpListener;
     use std::time::{Duration, Instant};
 
@@ -202,6 +314,91 @@ mod tests {
         until(|| stream.phase() != Phase::Connecting);
         assert_eq!(stream.phase(), Phase::Failed(Errno(111)));
         drop((held, listener));
+    }
+
+    /// Bytes a host stamped when they came: they came that long before
+    /// now on the realtime clock, and, as far as the realtime clock is
+    /// ahead of the monotonic one, at that time on the monotonic clock,
+    /// which is no later than now.
+    #[test]
+    fn bytes_stamped_by_the_host_came_at_their_stamp() {
+        assert_eq!(arrival(9_000, 10_000, 5_000, 4_500), (1_000, 4_500));
+        assert_eq!(arrival(9_000, 10_000, 5_000, -1_000), (1_000, 5_000));
+        assert_eq!(arrival(11_000, 10_000, 5_000, 4_500), (0, 5_000));
+        assert_eq!(arrival(1_000, 10_000, 5_000, 4_500), (9_000, 0));
+    }
+
+    /// On Linux the host's kernel stamps each segment as it comes, so bytes
+    /// that waited for room in the stream wake its waiters as at the time
+    /// they came to the host, not when the stream took them; unless the
+    /// stream takes no arrival times, as for a guest whose clocks are not
+    /// the host's real ones, whose bytes wake as they are read.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn bytes_that_waited_for_room_wake_as_when_they_came_to_the_host() {
+        for times in [true, false] {
+            let (woken, before, room) = woken_after_waiting_for_room(times);
+            let at = woken.iter().find_map(|e| match e {
+                Event::ReceivedAt(at) => Some(*at),
+                _ => None,
+            });
+            if times {
+                assert!(
+                    at.is_some_and(|at| at >= before && at + 20_000_000 < room),
+                    "{woken:?}, written at {before}, room at {room}"
+                );
+            } else {
+                assert!(
+                    at.is_none() && woken.contains(&Event::Received),
+                    "{woken:?}"
+                );
+            }
+        }
+    }
+
+    /// The events of a stream that takes arrival times or not, whose server
+    /// writes a byte while the stream has no room and that gets room 50 ms
+    /// later; with the monotonic times before the write and before the room.
+    #[cfg(target_os = "linux")]
+    fn woken_after_waiting_for_room(times: bool) -> (Vec<Event>, u64, u64) {
+        use std::sync::Mutex;
+        use std::sync::mpsc::channel;
+        let monotonic = || crate::clock::native_clock(crate::ClockId::Monotonic).unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let (go, went) = channel::<()>();
+        let (sent, written) = channel();
+        let server = std::thread::spawn(move || {
+            let (mut peer, _) = listener.accept().unwrap();
+            went.recv().unwrap();
+            let before = monotonic();
+            peer.write_all(b"x").unwrap();
+            sent.send(before).unwrap();
+            went.recv().unwrap();
+        });
+        let stream = connect(address).unwrap();
+        stream.set_limits(BUFFER, 0);
+        stream.set_arrival_times(times);
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let seen = Arc::clone(&events);
+        stream.set_waker(Arc::new(move |event| seen.lock().unwrap().push(event)));
+        until(|| stream.phase() == Phase::Open);
+        go.send(()).unwrap();
+        let before = written.recv().unwrap();
+        std::thread::sleep(Duration::from_millis(50));
+        let room = monotonic();
+        stream.set_limits(BUFFER, BUFFER);
+        until(|| {
+            let woken = events.lock().unwrap();
+            woken
+                .iter()
+                .any(|e| matches!(e, Event::Received | Event::ReceivedAt(_)))
+        });
+        go.send(()).unwrap();
+        server.join().unwrap();
+        stream.close();
+        let woken = events.lock().unwrap().clone();
+        (woken, before, room)
     }
 
     #[test]

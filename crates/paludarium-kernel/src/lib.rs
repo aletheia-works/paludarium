@@ -50,6 +50,8 @@ mod bpf_verifier;
 mod deadlines;
 mod devices;
 mod dnotify;
+#[cfg(test)]
+mod end_host_thread_tests;
 mod epoll;
 mod events;
 #[cfg(test)]

@@ -574,4 +574,15 @@ mod tests {
         file.set_flags(0).unwrap();
         assert_eq!(file.flags(), 2);
     }
+    #[test]
+    fn a_host_thread_that_ends_keeps_no_dispositions() {
+        let count = Arc::new(Arrivals::default());
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                SIGHAND.with(|sighand| *sighand.borrow_mut() = Arc::downgrade(&count));
+                crate::end_host_thread();
+                assert_eq!(Arc::weak_count(&count), 0);
+            });
+        });
+    }
 }

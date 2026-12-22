@@ -268,3 +268,27 @@ pub(crate) fn viewing<T>(view: Option<Arc<View>>, f: impl FnOnce() -> T) -> T {
     CURRENT.with(|current| *current.borrow_mut() = was);
     out
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_host_thread_that_ends_keeps_no_view_and_no_file() {
+        let file_system: Arc<dyn std::any::Any + Send + Sync> = Arc::new(());
+        let view = View {
+            pid: paludarium_vfs::Kept(Arc::clone(&file_system), None),
+            device: 1,
+        };
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                enter(Some(Arc::new(view)));
+                reach(b"/proc/uptime", Through::Place(b"/mnt".to_vec()));
+                assert_eq!(Arc::strong_count(&file_system), 2);
+                crate::end_host_thread();
+                assert_eq!(Arc::strong_count(&file_system), 1);
+                assert_eq!(REACHED.with(|reached| reached.borrow().capacity()), 0);
+            });
+        });
+    }
+}

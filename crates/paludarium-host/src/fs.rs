@@ -62,6 +62,11 @@ impl WakeClock {
     pub(crate) fn leave() {
         ENTERED.with(|entered| *entered.borrow_mut() = Weak::new());
     }
+    /// Whether the calling host thread keeps a clock.
+    #[cfg(test)]
+    pub(crate) fn entered() -> bool {
+        ENTERED.with(|entered| entered.borrow().upgrade().is_some())
+    }
     /// From now on the wake-ups of the machine whose call the calling host
     /// thread runs are placed in time.
     pub fn time() {

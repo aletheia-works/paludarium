@@ -893,6 +893,23 @@ mod tests {
     }
 
     #[test]
+    fn a_thread_that_ends_keeps_no_flag_and_no_clock() {
+        let flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let clock = WakeClock::new(std::sync::Arc::new(NativeHost::new()));
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                drop(blocked::attach(&flag));
+                WakeClock::enter(&clock);
+                assert_eq!(std::sync::Arc::strong_count(&flag), 2);
+                assert!(WakeClock::entered());
+                end_thread();
+                assert_eq!(std::sync::Arc::strong_count(&flag), 1);
+                assert!(!WakeClock::entered());
+            });
+        });
+    }
+
+    #[test]
     fn write_through_reports_full_length() {
         let mut sink = Vec::new();
         assert_eq!(write_through(&mut sink, b"abc"), Ok(3));

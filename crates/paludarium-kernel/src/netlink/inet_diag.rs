@@ -1041,4 +1041,16 @@ mod tests {
             (IPPROTO_TCP, 0x4, 0xfff, 22)
         );
     }
+    #[test]
+    fn a_host_thread_that_ends_gives_back_the_room_of_its_list() {
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                MAPS.with(|maps| maps.borrow_mut().push((3, Errno::EBADF)));
+                drop(Maps);
+                assert_ne!(MAPS.with(|maps| maps.borrow().capacity()), 0);
+                crate::end_host_thread();
+                assert_eq!(MAPS.with(|maps| maps.borrow().capacity()), 0);
+            });
+        });
+    }
 }

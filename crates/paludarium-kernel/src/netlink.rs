@@ -679,6 +679,8 @@ struct Sender {
     /// `CAP_PERFMON` or `CAP_SYS_ADMIN` over it (`perfmon_capable`).
     perfmon: bool,
     uid: u32,
+    /// The CPU the caller runs on ([`crate::syscalls::cpu`]).
+    cpu: u32,
     /// What its datagrams to another socket carry of it (`scm_send`).
     credentials: ScmCredentials,
 }
@@ -833,6 +835,7 @@ impl NetlinkSocket {
             bpf: bpf_capable(&c.process.credentials),
             perfmon: perfmon_capable(&c.process.credentials),
             uid: c.shown_uid(c.process.credentials.uid),
+            cpu: crate::syscalls::cpu(c),
             credentials: ScmCredentials {
                 pid: c.pid_space().number(c.process.pid),
                 uid: c.process.credentials.uid,
@@ -1431,7 +1434,14 @@ impl NetlinkSocket {
             }
             RTM_GETROUTE if matches!(family, AF_INET | AF_INET6) => {
                 lookup_check(payload, s.strict)?;
-                let reply = lookup(&self.network, payload, header.seq, port, sender.uid, now)?;
+                let reply = lookup(
+                    &self.network,
+                    payload,
+                    header.seq,
+                    port,
+                    (sender.uid, sender.cpu),
+                    now,
+                )?;
                 self.deliver(s, 0, 0, reply);
                 Ok(false)
             }
@@ -1987,6 +1997,8 @@ impl FileHandle for NetlinkSocket {
             bpf: self.opener_bpf,
             perfmon: self.opener_perfmon,
             uid: self.opener_uid,
+            // A plain write has no caller's thread to hand: the lowest CPU.
+            cpu: 0,
             credentials: ScmCredentials {
                 pid: self.opener_pid,
                 uid: self.opener.uid,
@@ -4632,7 +4644,7 @@ fn lookup(
     payload: &[u8],
     seq: u32,
     port: u32,
-    uid: u32,
+    (uid, cpu): (u32, u32),
     now: u64,
 ) -> Result<Vec<u8>, Errno> {
     use crate::interface::{Kind, NO_METRICS, SCOPE_HOST, SCOPE_LINK, SCOPE_UNIVERSE};
@@ -4727,7 +4739,7 @@ fn lookup(
             )
         })
     };
-    let addresses = network.addresses();
+    let mut addresses = network.addresses();
     if let Some((index, groups4, forwarding, rp_filter)) = device.filter(|_| iif != 0) {
         let input = Input {
             tos,
@@ -4746,7 +4758,7 @@ fn lookup(
             let four = |value: Option<&[u8]>| -> Result<[u8; 4], Errno> {
                 value.map_or(Ok([0; 4]), |v| v.first_chunk().copied().ok_or(ERANGE))
             };
-            input4(&addresses, four(dst)?, four(src)?, &input, flow4)
+            input4(&mut addresses, four(dst)?, four(src)?, &input, flow4)
         };
     }
     if v6 {
@@ -4824,6 +4836,8 @@ fn lookup(
     // The device the route goes out through (`dev_out`): the one named, a
     // table's route's, or `lo` for a local one.
     let mut out = LOOPBACK_OIF;
+    // The route a table gave, which the lookup may keep.
+    let mut kept = None;
     // Whether the route is made at once, with no table looked in: to a
     // multicast or the limited broadcast address from a source of the
     // loopback's and no device, or through a device to a local multicast
@@ -4902,6 +4916,7 @@ fn lookup(
     } else {
         match addresses.output4(ip, tos, oif, Some(source), flow4, &order) {
             Ok(route) => {
+                kept = Some(route.clone());
                 let from = if route.table == TABLE_LOCAL {
                     TABLE_MAIN
                 } else {
@@ -4985,7 +5000,30 @@ fn lookup(
     } else {
         (kind.code(), RTM_F_CLONED | RTCF_LOCAL)
     };
-    if request_flags & RTM_F_NOTIFY != 0 {
+    // `__mkroute_output` keeps the route of a next hop on each CPU, but
+    // not one of the limited broadcast address or a broadcast route, nor
+    // one to a group the device is in or that no multicast route gives,
+    // nor a local one through a device named (other than `lo`).
+    let member =
+        ip.is_multicast() && i32::try_from(out).is_ok_and(|out| network.in_group4(out, source, ip));
+    let cached = kept
+        .filter(|route| {
+            !ip.is_broadcast()
+                && route.kind != Kind::Broadcast
+                && !(ip.is_multicast() && (member || route.len < 4))
+                && !(route.kind == Kind::Local && oif != 0 && oif != LOOPBACK_OIF)
+        })
+        .map(|route| crate::interface::Cached4::output(&route, cpu));
+    // `inet_rtm_getroute` marks the route it gives (`RTCF_NOTIFY`); one
+    // kept, a later lookup that finds it shows the mark too.
+    if let Some(cached) = cached {
+        if request_flags & RTM_F_NOTIFY != 0 {
+            addresses.notify4(cached);
+        }
+        if addresses.notified4(cached) {
+            flags |= RTM_F_NOTIFY | RTCF_NOTIFY;
+        }
+    } else if request_flags & RTM_F_NOTIFY != 0 {
         flags |= RTM_F_NOTIFY | RTCF_NOTIFY;
     }
     let mut body = vec![
@@ -5076,7 +5114,7 @@ struct Input {
 ///
 /// [`Addresses::validate_source4_on`]: crate::interface::Addresses::validate_source4_on
 fn input4(
-    addresses: &crate::interface::Addresses,
+    addresses: &mut crate::interface::Addresses,
     address: [u8; 4],
     asked_source: [u8; 4],
     input: &Input,
@@ -5181,7 +5219,22 @@ fn input4(
         return Ok(answer);
     }
     let mut flags = RTM_F_CLONED | flags;
-    if input.flags & RTM_F_NOTIFY != 0 {
+    // `ip_route_input_slow` keeps a next hop's route of a local or
+    // broadcast address, or one it forwards by that sends no redirect; not
+    // a group's (`ip_route_input_mc`). [`lookup`] marks it as an output
+    // one.
+    let cached = route
+        .as_ref()
+        .filter(|_| !ip.is_multicast() && flags & RTCF_DOREDIRECT == 0)
+        .map(crate::interface::Cached4::input);
+    if let Some(cached) = cached {
+        if input.flags & RTM_F_NOTIFY != 0 {
+            addresses.notify4(cached);
+        }
+        if addresses.notified4(cached) {
+            flags |= RTM_F_NOTIFY | RTCF_NOTIFY;
+        }
+    } else if input.flags & RTM_F_NOTIFY != 0 {
         flags |= RTM_F_NOTIFY | RTCF_NOTIFY;
     }
     let mut body = vec![
@@ -7814,14 +7867,14 @@ mod tests {
         // them; a lookup's answer has them too.
         let mut lookup_request = vec![AF_INET, 32, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
         attribute(&mut lookup_request, RTA_DST, &[10, 8, 1, 1]);
-        let answer = lookup(&network, &lookup_request, 1, 7, u32::MAX, 0).unwrap();
+        let answer = lookup(&network, &lookup_request, 1, 7, (u32::MAX, 0), 0).unwrap();
         assert!(attributes(&answer[28..]).contains(&(RTA_METRICS, &held[..])));
         // A lookup of the limited broadcast address drops them, as
         // `__mkroute_output` drops the route's `fib_info`.
         assert!(request(RTM_NEWROUTE, 0x600, &[0; 4], 0, Some(&held)).is_ok());
         let mut broadcast = vec![AF_INET, 32, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
         attribute(&mut broadcast, RTA_DST, &[255; 4]);
-        let answer = lookup(&network, &broadcast, 1, 7, u32::MAX, 0).unwrap();
+        let answer = lookup(&network, &broadcast, 1, 7, (u32::MAX, 0), 0).unwrap();
         assert!(
             !attributes(&answer[28..])
                 .iter()
@@ -7829,20 +7882,20 @@ mod tests {
         );
         let mut elsewhere = vec![AF_INET, 32, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
         attribute(&mut elsewhere, RTA_DST, &[192, 0, 2, 1]);
-        let answer = lookup(&network, &elsewhere, 1, 7, u32::MAX, 0).unwrap();
+        let answer = lookup(&network, &elsewhere, 1, 7, (u32::MAX, 0), 0).unwrap();
         assert!(attributes(&answer[28..]).contains(&(RTA_METRICS, &held[..])));
         // So does one of a multicast address through the default route,
         // but not through a multicast route of its own.
         let mut group = vec![AF_INET, 32, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
         attribute(&mut group, RTA_DST, &[224, 0, 0, 1]);
-        let answer = lookup(&network, &group, 1, 7, u32::MAX, 0).unwrap();
+        let answer = lookup(&network, &group, 1, 7, (u32::MAX, 0), 0).unwrap();
         assert!(
             !attributes(&answer[28..])
                 .iter()
                 .any(|&(k, _)| k == RTA_METRICS)
         );
         assert!(request(RTM_NEWROUTE, 0x600, &[224, 0, 0, 0], 4, Some(&held)).is_ok());
-        let answer = lookup(&network, &group, 1, 7, u32::MAX, 0).unwrap();
+        let answer = lookup(&network, &group, 1, 7, (u32::MAX, 0), 0).unwrap();
         assert!(attributes(&answer[28..]).contains(&(RTA_METRICS, &held[..])));
         // A request that names other metrics adds another route; the same
         // again is EEXIST.
@@ -8275,7 +8328,7 @@ mod tests {
             for &(kind, value) in attrs {
                 attribute(&mut payload, kind, value);
             }
-            lookup(&network, &payload, 1, 7, 0, 0).map(|answer| {
+            lookup(&network, &payload, 1, 7, (0, 0), 0).map(|answer| {
                 let found: Vec<(u16, Vec<u8>)> = attributes(&answer[28..])
                     .into_iter()
                     .map(|(k, v)| (k, v.to_vec()))
@@ -8366,6 +8419,47 @@ mod tests {
         assert_eq!(flags(&header), RTM_F_CLONED | RTCF_MULTICAST);
     }
 
+    /// `RTM_F_NOTIFY` marks the route a lookup keeps (`RTCF_NOTIFY`): a
+    /// later lookup through the same next hop on the same CPU, to whatever
+    /// address, shows the mark, until the cache goes as a route changes;
+    /// one on another CPU keeps its own.
+    #[test]
+    fn route_lookups_mark_the_route_they_keep() {
+        let network = Network::isolated(crate::users::first());
+        network.set_up(true, 0);
+        let add = |dst: [u8; 4]| {
+            let mut payload = vec![AF_INET, 16, 0, 0, 254, 3, 253, 1, 0, 0, 0, 0];
+            attribute(&mut payload, RTA_DST, &dst);
+            attribute(&mut payload, RTA_OIF, &1u32.to_le_bytes());
+            let header = Header {
+                len: 0,
+                kind: RTM_NEWROUTE,
+                flags: NLM_F_REQUEST | 0x600,
+                seq: 1,
+            };
+            change_route(&network, &header, &payload).unwrap();
+        };
+        add([10, 9, 0, 0]);
+        // Whether the answer to a lookup of `dst` on `cpu`, asking
+        // `RTM_F_NOTIFY` or not, is marked.
+        let marked = |dst: [u8; 4], notify: bool, cpu: u32| {
+            let mut payload = vec![AF_INET, 0, 0, 0, 0, 0, 0, 0];
+            let flags = if notify { RTM_F_NOTIFY } else { 0 };
+            payload.extend_from_slice(&flags.to_le_bytes());
+            attribute(&mut payload, RTA_DST, &dst);
+            let answer = lookup(&network, &payload, 1, 7, (0, cpu), 0).unwrap();
+            let flags = u32::from_le_bytes(answer[24..28].try_into().unwrap());
+            flags & (RTM_F_NOTIFY | RTCF_NOTIFY)
+        };
+        let mark = RTM_F_NOTIFY | RTCF_NOTIFY;
+        assert_eq!(marked([10, 9, 1, 1], false, 0), 0);
+        assert_eq!(marked([10, 9, 1, 1], true, 0), mark);
+        assert_eq!(marked([10, 9, 1, 2], false, 0), mark);
+        assert_eq!(marked([10, 9, 1, 2], false, 1), 0);
+        add([10, 6, 0, 0]);
+        assert_eq!(marked([10, 9, 1, 2], false, 0), 0);
+    }
+
     #[test]
     fn route_lookups_take_their_source_device_and_tos() {
         let network = Network::isolated(crate::users::first());
@@ -8399,7 +8493,7 @@ mod tests {
             for &(kind, value) in attrs {
                 attribute(&mut payload, kind, value);
             }
-            lookup(&network, &payload, 1, 7, 0, 0).map(|answer| {
+            lookup(&network, &payload, 1, 7, (0, 0), 0).map(|answer| {
                 let found: Vec<(u16, Vec<u8>)> = attributes(&answer[28..])
                     .into_iter()
                     .map(|(k, v)| (k, v.to_vec()))
@@ -9582,7 +9676,7 @@ mod tests {
         attribute(&mut ask, RTA_DST, &[10, 77, 0, 2]);
         let up_answer = {
             set_veth_up(&network, true);
-            lookup(&network, &ask, 1, 7, 0, 0).unwrap()
+            lookup(&network, &ask, 1, 7, (0, 0), 0).unwrap()
         };
         let attributes = attributes(&up_answer[28..]);
         let oif = attributes
@@ -9598,7 +9692,10 @@ mod tests {
         let mut through = ask.clone();
         attribute(&mut through, RTA_OIF, &1000u32.to_le_bytes());
         set_veth_up(&network, false);
-        assert_eq!(lookup(&network, &through, 1, 7, 0, 0), Err(ENETUNREACH));
+        assert_eq!(
+            lookup(&network, &through, 1, 7, (0, 0), 0),
+            Err(ENETUNREACH)
+        );
         // Gone: its address and local route are told of.
         assert_eq!(addresses_gone(&network, 1000).len(), 2);
         assert!(network.addresses().v4.is_empty());
@@ -9633,7 +9730,7 @@ mod tests {
             attribute(&mut ask, RTA_DST, &dst);
             attribute(&mut ask, RTA_SRC, &src);
             attribute(&mut ask, RTA_IIF, &1000u32.to_le_bytes());
-            lookup(&network, &ask, 1, 7, 0, 0)
+            lookup(&network, &ask, 1, 7, (0, 0), 0)
         };
         let shown = |answer: &[u8]| {
             let found = attributes(&answer[28..]);
@@ -9702,7 +9799,7 @@ mod tests {
         let mut six = vec![AF_INET6, 128, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
         attribute(&mut six, RTA_DST, &[0; 16]);
         attribute(&mut six, RTA_IIF, &1000u32.to_le_bytes());
-        assert_eq!(lookup(&network, &six, 1, 7, 0, 0), Err(ENETUNREACH));
+        assert_eq!(lookup(&network, &six, 1, 7, (0, 0), 0), Err(ENETUNREACH));
         // Down, it leaves 224.0.0.1.
         set_veth_up(&network, false);
         assert_eq!(

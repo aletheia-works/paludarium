@@ -47425,9 +47425,22 @@ int main(int argc, char **argv) {
                 nl_select(ctl, port, "::1", 0, 0, NULL, 0, 0, protos[i], label);
             }
             nl_select(ctl, port, "10.9.1.1", 0, 0, NULL, 0, none, 0, "iif none");
-            /* RTM_F_NOTIFY marks the answer. Linux keeps the mark on the
-               route it caches, so this is the last lookup through it. */
+            /* RTM_F_NOTIFY marks the answer, and the route Linux keeps for
+               the next hop on each CPU (RTCF_NOTIFY): pinned to one CPU, a
+               later lookup through it, to whatever address, shows the mark,
+               until a route changes and the cache goes (rt_cache_flush). */
+            cpu_set_t was, one;
+            sched_getaffinity(0, sizeof was, &was);
+            CPU_ZERO(&one);
+            CPU_SET(sched_getcpu(), &one);
+            sched_setaffinity(0, sizeof one, &one);
             nl_select(ctl, port, "10.9.1.1", 0, 0x100, NULL, 0, 0, 0, "notify");
+            nl_select(ctl, port, "10.9.1.1", 0, 0, NULL, 0, 0, 0, "after notify");
+            nl_select(ctl, port, "10.9.2.2", 0, 0, NULL, 0, 0, 0, "after notify, another address");
+            nl_route(ctl, port, 24, add, "10.7.0.0", 16, (struct nl_rt){.family = AF_INET, .table = 254, .protocol = 3, .kind = 1, .scope = 253, .oif = 1},
+                     "add 10.7.0.0/16");
+            nl_select(ctl, port, "10.9.1.1", 0, 0, NULL, 0, 0, 0, "after a route came");
+            sched_setaffinity(0, sizeof was, &was);
             /* IPv6: the source as it is; another device without one. */
             nl_select(ctl, port, "::1", 0, 0, "2001:db8::1", 0, 0, 0, "six from");
             nl_select(ctl, port, "::1", 0, 0, NULL, 1, 0, 0, "six oif lo");

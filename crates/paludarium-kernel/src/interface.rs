@@ -1432,6 +1432,38 @@ pub(crate) struct Addresses {
     /// packet whose socket sets none (`ip4_dst_hoplimit`).
     pub default_ttl4: u8,
     serials6: Serials6,
+    /// The routes IPv4's lookups keep that `RTM_F_NOTIFY` has marked
+    /// (`RTCF_NOTIFY`), until the cache goes ([`Self::flush4`]).
+    notified4: Vec<Cached4>,
+}
+/// A route Linux's IPv4 lookups keep and give again while the cache stands
+/// (`rt_cache_valid`): a next hop's for input (`nhc_rth_input`), or its
+/// output one on each CPU (`nhc_pcpu_rth_output`), so that a later lookup
+/// through the same next hop, to whatever address, finds the same one.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Cached4 {
+    /// The CPU of an output one; none for input.
+    cpu: Option<u32>,
+    /// The route and its next hop, the one a lookup took.
+    route: (u32, Ipv4Addr, u8, u8, u32),
+    hop: (u32, Option<IpAddr>),
+}
+impl Cached4 {
+    /// The output one of `route`'s next hop on `cpu`.
+    pub(crate) fn output(route: &Route4, cpu: u32) -> Self {
+        Self {
+            cpu: Some(cpu),
+            ..Self::input(route)
+        }
+    }
+    /// The input one of `route`'s next hop.
+    pub(crate) fn input(route: &Route4) -> Self {
+        Self {
+            cpu: None,
+            route: (route.table, route.dst, route.len, route.tos, route.priority),
+            hop: (route.oif, route.gateway),
+        }
+    }
 }
 /// What the route an IPv6 socket keeps hangs on ([`Addresses::keeps6`]):
 /// counted up by each change that makes Linux look such a route up again, as
@@ -1540,6 +1572,7 @@ impl Addresses {
             forwarding6: Vec::new(),
             multipath_seed: crate::multipath::Seed::default(),
             serials6: Serials6::default(),
+            notified4: Vec::new(),
             multipath4: crate::multipath::Policy::default(),
             multipath6: crate::multipath::Policy::default(),
             use_neigh4: false,
@@ -2040,6 +2073,7 @@ impl Addresses {
     /// `NETDEV_UP`): the routes each of its addresses has then that are not
     /// there, in the addresses' order (`fib_add_ifaddr`).
     pub(crate) fn device_up4(&mut self, index: i32) -> Vec<Event> {
+        self.flush4();
         // `fib_sync_up` of `RTNH_F_DEAD`: the next hops through it live
         // again, and are not down with its carrier.
         let oif = index.unsigned_abs();
@@ -2148,6 +2182,7 @@ impl Addresses {
     /// down; a route whose next hops are all dead goes (`fib_flush`), as
     /// one through it does as it goes away.
     fn sync_down4(&mut self, oif: u32, gone: bool) {
+        self.flush4();
         let mut kept = Vec::new();
         for mut route in core::mem::take(&mut self.routes4) {
             let mut hops = route.next_hops();
@@ -2782,6 +2817,7 @@ impl Addresses {
             // route through it, and its neighbours (`arp_ifdown`): only
             // the loopback has any.
             if !self.v4.iter().any(|a| a.index == address.index) {
+                self.flush4();
                 self.routes4.retain(|r| r.oif != address.oif());
                 if address.index == LOOPBACK_INDEX {
                     self.flush(false, &mut events);
@@ -3212,6 +3248,7 @@ impl Addresses {
                     Some(i) if i == first => Ok(None),
                     Some(_) => Err(Errno::EEXIST),
                     None => {
+                        self.flush4();
                         self.routes4[first] = new;
                         Ok(Some(F_REPLACE))
                     }
@@ -3230,6 +3267,7 @@ impl Addresses {
         if flags & F_CREATE == 0 {
             return Err(Errno::ENOENT);
         }
+        self.flush4();
         self.routes4.insert(at, new);
         Ok(Some(told | F_CREATE))
     }
@@ -3359,6 +3397,7 @@ impl Addresses {
                 && (route.priority == 0 || r.priority == route.priority)
         };
         if let Some(i) = self.routes4.iter().position(same) {
+            self.flush4();
             events.push(Event::DelRoute4(self.routes4.remove(i)));
         }
     }
@@ -3792,6 +3831,7 @@ impl Addresses {
             })
             .map(|(i, _)| i)
             .ok_or(ESRCH)?;
+        self.flush4();
         Ok(vec![Event::DelRoute4(self.routes4.remove(at))])
     }
     /// Adds the IPv6 route `ask` asks for, as `inet6_rtm_newroute`
@@ -4264,6 +4304,22 @@ impl Addresses {
             found = self.table_lookup4(Self::trie(TABLE_DEFAULT), ip, scope, oif, tos);
         }
         found.map_err(|e| if e == Errno::EAGAIN { ENETUNREACH } else { e })
+    }
+    /// IPv4's route cache goes, and with it what `RTM_F_NOTIFY` marked, as
+    /// each change of its tables and each device going up or down makes it
+    /// go (`rt_cache_flush`).
+    pub(crate) fn flush4(&mut self) {
+        self.notified4.clear();
+    }
+    /// `RTM_F_NOTIFY` marks the kept route `cached` (`RTCF_NOTIFY`).
+    pub(crate) fn notify4(&mut self, cached: Cached4) {
+        if !self.notified4.contains(&cached) {
+            self.notified4.push(cached);
+        }
+    }
+    /// Whether `RTM_F_NOTIFY` has marked the kept route `cached`.
+    pub(crate) fn notified4(&self, cached: Cached4) -> bool {
+        self.notified4.contains(&cached)
     }
     /// The route to `ip`, as an output route's lookup takes it.
     pub(crate) fn lookup4(&self, ip: Ipv4Addr) -> Result<Route4, Errno> {

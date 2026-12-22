@@ -5147,7 +5147,16 @@ kernel.
     `EOPNOTSUPP`; a destination shorter than its family's address is
     `ERANGE` for IPv4 and `EINVAL` for IPv6. With `RTM_F_FIB_MATCH` the
     answer is the table entry that matched (`EHOSTUNREACH` for `0.0.0.0`,
-    which none is).
+    which none is). With `RTM_F_NOTIFY` an IPv4 answer is marked
+    (`RTM_F_NOTIFY`, `RTCF_NOTIFY`), and so is the route the lookup keeps
+    (`inet_rtm_getroute`): a next hop's own for output on each CPU the
+    caller runs on (`nhc_pcpu_rth_output`), and for input (`nhc_rth_input`), so that a later lookup
+    through the same next hop, to whatever address, is marked too, until a
+    route changes or a device goes up or down (`rt_cache_flush`). No route
+    is kept for the limited broadcast address, a broadcast route, a group
+    the device is in or one no multicast route gives, a local one through
+    a device named, an input one that sends a redirect, nor one no table
+    gave.
   - **Route lookup selectors:** a lookup takes what else the request names,
     as `ip route get ... from ... oif ... tos ... ipproto ...` sends it,
     as `ip_route_output_key_hash_rcu` and `ip6_route_output` do. An IPv4

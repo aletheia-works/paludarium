@@ -952,6 +952,7 @@ mod tests {
             bpf,
             perfmon,
             uid: 0,
+            cpu: 0,
             credentials: Default::default(),
         };
         let fds = |fds: &[&[u8]]| {

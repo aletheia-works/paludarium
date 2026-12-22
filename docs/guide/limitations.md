@@ -2690,9 +2690,10 @@ still follow 7.0 and are moving to master
   of `lo`'s, which Linux's prefix route sends to it and drops; an IPv6
   lookup while `lo` is down is `ENETUNREACH` too. A
   lookup's `rta_cacheinfo` counts one reference, where Linux counts the
-  other users of the cached route too.
-  `RTM_F_NOTIFY` marks a lookup's own answer alone, where Linux marks the
-  cached route, so that later lookups through it are marked too.
+  other users of the cached route too. A lookup sent with a plain `write`
+  keeps its route, and so its `RTM_F_NOTIFY` mark, as on the first CPU,
+  where Linux keeps it for the CPU the caller runs on; this is being
+  implemented.
   Notifications go out for the link, its IPv6 information, addresses,
   routes, neighbours and namespace IDs alone, not for the other groups;
   IPv4's routes through `lo` go without one when it goes down, as on

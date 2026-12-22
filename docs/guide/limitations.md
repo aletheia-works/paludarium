@@ -2173,9 +2173,6 @@ still follow 7.0 and are moving to master
   `MNT_EXPIRE`'s mark is cleared by a lookup that ends on the mount and by
   the close of a file on it, but not by a lookup that only passes through
   it, as Linux's every `mntput` does.
-  A directory of the host that is mounted on through one mount of it can be
-  removed or renamed through another (a bind mount and the `--mount` it was
-  made from), where Linux gives `EBUSY`. This is being implemented.
   The mounts from start-up (the root and each `--mount`) cannot be
   unmounted: `umount2` gives `EINVAL` when one is locked (in a mount
   namespace a new user namespace made, where the root is locked too, as
@@ -2201,9 +2198,7 @@ still follow 7.0 and are moving to master
   it. A move or a `pivot_root` takes the roots and working directories
   along, but an open descriptor keeps the path it was opened at for what it
   does by path (`fchdir`, a lookup from it).
-  Mounts are kept by their mount
-  points' paths: `rmdir` of a directory that is a mount point in another
-  namespace leaves that mount there, where Linux detaches it. A detached
+  A detached
   mount's open files keep working, and so does a working directory or a
   root on it, but a descriptor of a directory in it is used by its path,
   which no longer leads there (`fchdir` to it, a lookup from it). For the

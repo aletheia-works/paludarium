@@ -2070,7 +2070,7 @@ fn umount(c: &mut Context<'_>, ptr: u64, flags: u64) -> Result<u64, Errno> {
     if on_proc && found.kernel_own {
         return Err(Errno::EINVAL);
     }
-    if !found.root || !check_mnt(c, &namespaces.mnt) || found.locked {
+    if !found.root || found.detached || !check_mnt(c, &namespaces.mnt) || found.locked {
         return Err(Errno::EINVAL);
     }
     let creds = &c.process.credentials;
@@ -2127,15 +2127,7 @@ fn umount(c: &mut Context<'_>, ptr: u64, flags: u64) -> Result<u64, Errno> {
         namespaced.umount(found.id, false)?;
         return Ok(0);
     }
-    // Each process on a mount that goes stays on it, now alone.
-    let mut kept = Vec::new();
-    c.files
-        .relocate(crate::files::Relocation::Detach, |paths, on| {
-            let (placed, pins) = namespaced.umount_keeping(found.id, paths, on)?;
-            kept = pins;
-            Ok(placed)
-        })?;
-    drop(kept);
+    c.files.detach_mount(found.id)?;
     Ok(0)
 }
 

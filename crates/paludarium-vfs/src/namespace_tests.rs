@@ -183,6 +183,141 @@ fn renames_and_links_stay_on_one_mount_and_mount_points_stay() {
     assert!(fs.mounts().iter().any(|m| m.path == b"/tmp/o/p"));
 }
 
+/// A tmpfs on a directory and a file bound on a file, in one of two
+/// directories that show the same files, through the other: `on` and `by`.
+fn stays_through(fs: &NamespacedFs, on: &[u8], by: &[u8]) {
+    let (at, on) = (
+        |name: &str| [by, b"/", name.as_bytes()].concat(),
+        |name: &str| [on, b"/", name.as_bytes()].concat(),
+    );
+    fs.mkdir(&at("d"), 0o755).unwrap();
+    fs.mkdir(&at("other"), 0o755).unwrap();
+    for name in ["g", "plain"] {
+        fs.open(&at(name), 66, 0o600).unwrap();
+    }
+    fs.link(&at("g"), &at("link")).unwrap();
+    fs.mount(&on("d"), tmpfs(0)).unwrap();
+    fs.bind(&at("plain"), &on("g"), false).unwrap();
+    for (from, to, flags, error) in [
+        ("d", "new", 0, EBUSY),
+        ("other", "d", 0, EBUSY),
+        ("other", "d", 2, EBUSY),
+        ("d", "other", 2, EBUSY),
+        ("g", "new", 0, EBUSY),
+        ("plain", "g", 0, EBUSY),
+        ("plain", "g", 2, EBUSY),
+        // What Linux finds first.
+        ("plain", "d", 0, Errno::EISDIR),
+        ("other", "g", 0, Errno::ENOTDIR),
+        ("other", "d", 1, Errno::EEXIST),
+    ] {
+        let out = fs.rename_with(&at(from), &at(to), flags);
+        assert_eq!(out, Err(error), "{from} {to} {flags}");
+    }
+    assert_eq!(fs.rename(&at("d"), &at("d")), Ok(()));
+    assert_eq!(fs.rename(&at("g"), &at("link")), Ok(()));
+    assert_eq!(fs.unlink(&at("d"), true), Err(EBUSY));
+    assert_eq!(fs.unlink(&at("d"), false), Err(Errno::EISDIR));
+    assert_eq!(fs.unlink(&at("g"), false), Err(EBUSY));
+    assert_eq!(fs.unlink(&at("g"), true), Err(Errno::ENOTDIR));
+    // Another name of the file is no mount point.
+    assert_eq!(fs.unlink(&at("link"), false), Ok(()));
+    for name in ["d", "g"] {
+        let id = fs.target(&on(name)).unwrap().id;
+        fs.umount(id, false).unwrap();
+        assert_eq!(fs.unlink(&at(name), name == "d"), Ok(()));
+    }
+    fs.unlink(&at("other"), true).unwrap();
+    fs.unlink(&at("plain"), false).unwrap();
+}
+#[test]
+fn a_mount_point_is_busy_through_another_mount_of_its_files() {
+    // The root in memory, a directory of the host and a tmpfs.
+    let (_, memory) = machine();
+    let (host, _dir) = machine_with_data("busy");
+    let (_, other) = machine();
+    other.mount(b"/tmp/m", tmpfs(0)).unwrap();
+    for (fs, source) in [
+        (memory, &b"/tmp/m"[..]),
+        (host, b"/data"),
+        (other, b"/tmp/m"),
+    ] {
+        let sub = [source, b"/sub"].concat();
+        fs.mkdir(&sub, 0o755).unwrap();
+        for (from, bind) in [(source, &b"/tmp/b"[..]), (&sub, b"/tmp/c")] {
+            fs.mkdir(bind, 0o755).unwrap();
+            fs.bind(from, bind, false).unwrap();
+            stays_through(&fs, bind, from);
+            stays_through(&fs, from, bind);
+        }
+        stays_through(&fs, b"/tmp/c", b"/tmp/b/sub");
+    }
+}
+/// The directory a mount from start-up covers is not that mount's root.
+#[test]
+fn a_directory_a_boot_mount_covers_is_not_its_files() {
+    let (fs, _dir) = machine_with_data("covered-busy");
+    fs.mkdir(b"/data/d", 0o755).unwrap();
+    fs.mkdir(b"/new/b", 0o755).unwrap();
+    fs.bind(b"/", b"/new/b", false).unwrap();
+    fs.mkdir(b"/new/b/data/d", 0o755).unwrap();
+    fs.mount(b"/data/d", tmpfs(0)).unwrap();
+    assert_eq!(fs.unlink(b"/new/b/data/d", true), Ok(()));
+    assert_eq!(fs.unlink(b"/data/d", true), Err(EBUSY));
+}
+#[test]
+fn a_rename_moves_the_mounts_that_another_mount_shows_below() {
+    let (_, fs) = machine();
+    fs.mkdir(b"/tmp/b", 0o755).unwrap();
+    fs.bind(b"/tmp/m", b"/tmp/b", false).unwrap();
+    fs.mount(b"/tmp/b/under", tmpfs(0)).unwrap();
+    fs.mkdir(b"/tmp/m/top", 0o755).unwrap();
+    fs.mkdir(b"/tmp/m/top/d", 0o755).unwrap();
+    fs.mount(b"/tmp/b/top/d", tmpfs(0)).unwrap();
+    fs.open(b"/tmp/b/top/d/x", 66, 0o600).unwrap();
+    fs.rename(b"/tmp/m/top", b"/tmp/m/moved").unwrap();
+    assert!(fs.metadata(b"/tmp/b/moved/d/x", true).is_ok());
+    assert_eq!(fs.unlink(b"/tmp/m/moved/d", true), Err(EBUSY));
+}
+/// Mounts of another namespace keep no file: each is found, to go with it,
+/// and one on a file that is renamed follows it.
+#[test]
+fn the_mounts_of_another_namespace_on_a_file_are_found() {
+    let (lower, fs) = machine();
+    for dir in [&b"/tmp/d"[..], b"/tmp/e", b"/tmp/new", b"/tmp/b"] {
+        fs.mkdir(dir, 0o755).unwrap();
+    }
+    assert!(fs.mounts_elsewhere(b"/tmp/d").is_empty());
+    let copy = NamespacedFs::new(Arc::clone(&lower), fs.table().copy(false));
+    copy.bind(b"/tmp", b"/tmp/b", false).unwrap();
+    for on in [&b"/tmp/d"[..], b"/tmp/b/e", b"/tmp/new", b"/tmp/m"] {
+        copy.mount(on, tmpfs(0)).unwrap();
+    }
+    copy.bind(b"/tmp/b/f", b"/tmp/f", false).unwrap();
+    copy.mkdir(b"/tmp/d/in", 0o755).unwrap();
+    copy.mount(b"/tmp/d/in", tmpfs(0)).unwrap();
+    copy.open(b"/tmp/m/x", 66, 0o600).unwrap();
+    let points = || -> Vec<Vec<u8>> { copy.mounts().into_iter().skip(1).map(|m| m.path).collect() };
+    assert_eq!(points().len(), 7);
+    let remove = |path: &[u8], directory| {
+        let there = fs.mounts_elsewhere(path);
+        assert_eq!(there.len(), 1, "{}", path.escape_ascii());
+        fs.unlink(path, directory).unwrap();
+        for (other, id) in there {
+            other.umount(id, true).unwrap();
+        }
+    };
+    remove(b"/tmp/d", true);
+    remove(b"/tmp/e", true);
+    remove(b"/tmp/f", false);
+    assert_eq!(points(), [&b"/tmp/b"[..], b"/tmp/new", b"/tmp/m"]);
+    fs.unlink(b"/tmp/m/under", true).unwrap();
+    remove(b"/tmp/new", true);
+    fs.rename(b"/tmp/m", b"/tmp/new").unwrap();
+    assert_eq!(points(), [&b"/tmp/b"[..], b"/tmp/new"]);
+    assert!(copy.metadata(b"/tmp/new/x", true).is_ok());
+}
+
 #[test]
 fn a_mount_in_use_or_covered_is_busy_unless_detached() {
     let (_, fs) = machine();

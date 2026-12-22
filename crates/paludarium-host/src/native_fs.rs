@@ -1349,11 +1349,19 @@ impl HostFs for NativeFs {
             .as_ref()
             .map(|l| l.lock().unwrap_or_else(PoisonError::into_inner));
         if d {
-            self.root.remove_dir(path(p)?)
-        } else {
-            self.root.remove_file(path(p)?)
+            return self.root.remove_dir(path(p)?).map_err(err);
         }
-        .map_err(err)
+        self.root.remove_file(path(p)?).map_err(|error| {
+            // Only Linux says so itself (macOS gives EPERM).
+            if self
+                .metadata(p, false)
+                .is_ok_and(|s| s.mode & 0o170_000 == 0o040_000)
+            {
+                Errno::EISDIR
+            } else {
+                err(error)
+            }
+        })
     }
     fn link(&self, a: &[u8], b: &[u8]) -> Result<(), Errno> {
         self.root

@@ -455,19 +455,21 @@ mod linux {
             // Its files must be on a host's file system, as the native run's
             // /tmp is, whose inodes go once nothing uses them (a tmpfs keeps
             // its own): a host directory of its own is the guest's /tmp, as
-            // the files tests' is.
+            // the files tests' is. The mount points of mountpoint-busy-host
+            // are a host directory's too, those of mountpoint-busy in memory.
             let mut config = config;
-            let host_tmp = (mode == "fanotify-drop-caches").then(|| {
-                let dir =
-                    std::env::temp_dir().join(format!("paludarium-{mode}-{}", std::process::id()));
-                std::fs::create_dir_all(&dir).unwrap();
-                config.mounts.push(paludarium::Mount {
-                    host: dir.clone(),
-                    guest: b"/tmp".to_vec(),
+            let host_tmp =
+                matches!(mode, "fanotify-drop-caches" | "mountpoint-busy-host").then(|| {
+                    let dir = std::env::temp_dir()
+                        .join(format!("paludarium-{mode}-{}", std::process::id()));
+                    std::fs::create_dir_all(&dir).unwrap();
+                    config.mounts.push(paludarium::Mount {
+                        host: dir.clone(),
+                        guest: b"/tmp".to_vec(),
+                    });
+                    host.mount_host_directories();
+                    dir
                 });
-                host.mount_host_directories();
-                dir
-            });
             // Their timers and limits wait for CPU time, which the virtual
             // clock does not pass, and the perf cases' clocks count it.
             if matches!(
@@ -943,6 +945,10 @@ mod linux {
         // (0ae44a20835e), and so do only some of the runners' kernels
         // (7.0.0-1021-aws, not 7.0.0-1018-aws).
         mount_poll_types => ("mount-poll-types", "mount-poll", root, latest),
+        // Mounts in mount namespaces of its own, which needs CAP_SYS_ADMIN.
+        mountpoint_busy => ("mountpoint-busy", "mountpoint-busy", root),
+        // The same, on files of a host directory.
+        mountpoint_busy_host => ("mountpoint-busy-host", "mountpoint-busy", root),
         // Makes IPC and network namespaces of its own, for the namespace's default limits, and
         // becomes an unprivileged user.
         mqueue_accounts => ("mqueue-accounts", "mqueue", root),

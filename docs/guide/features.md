@@ -4275,7 +4275,8 @@ kernel.
   `EBUSY` (a working directory or a root entered before a mount was moved
   on top stays on the mount under it, and one in a mount moved, beneath
   another too, stays on that mount, as on Linux), unless `MNT_DETACH` takes it and those on it away at once, their
-  open files still reading and writing, each apart from the mount it was
+  open files still reading and writing, named from the mount's root in
+  `/proc/<pid>/fd` and `maps`, each apart from the mount it was
   on (`umount_mnt`): a working directory or a root on one stays there,
   where names from it still lead, and `getcwd` marks it `(unreachable)`
   when the root is not on it. Each is on the mount it was entered on, as

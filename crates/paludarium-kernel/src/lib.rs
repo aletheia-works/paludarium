@@ -95,6 +95,8 @@ mod memfd;
 mod mempolicy;
 #[cfg(test)]
 mod mempolicy_tests;
+#[cfg(test)]
+mod mountpoint_tests;
 mod mounts;
 mod mqueue;
 #[cfg(test)]

@@ -154,9 +154,10 @@ pub(crate) struct Place {
     /// `d_path` names `/` until a rename brings it back. `path` goes on
     /// where another mount shows it, if one does.
     out: Option<Out>,
-    /// Where the mount it is named from was, once the mount namespace it
-    /// was opened in ended and detached its mounts (`put_mnt_ns`): Linux's
-    /// `d_path` then names it from that mount's root.
+    /// Where the mount it is named from is, once `MNT_DETACH` took that
+    /// mount, or was, once the mount namespace it was opened in ended and
+    /// detached its mounts (`put_mnt_ns`): Linux's `d_path` then names it
+    /// from that mount's root.
     detached: Option<Vec<u8>>,
     /// For a place the kernel keeps itself, the table of the mount
     /// namespace it was opened in, which [`PageCaches::namespace_ended`]
@@ -518,6 +519,40 @@ impl PageCaches {
             .find(|namespaced| std::ptr::addr_eq(namespaced.as_ptr(), Arc::as_ptr(whole)))
             .and_then(Weak::upgrade)
     }
+    /// Runs `detach`, which takes the mount `id` of `there` and those on it
+    /// away at once (`MNT_DETACH`). Each open description and kept place on
+    /// one stays on it, now alone, and is named from its root, as Linux's
+    /// `d_path` names a file on a detached mount.
+    pub(crate) fn detaching<T>(
+        &self,
+        there: &paludarium_vfs::NamespacedFs,
+        id: u64,
+        detach: impl FnOnce() -> Result<T, Errno>,
+    ) -> Result<T, Errno> {
+        let leaving = there.leaving(id);
+        let mut moved = Vec::new();
+        for (place, opened, pin) in self.pinned_places() {
+            let here = match opened {
+                // On a mount from start-up, which stays.
+                Opened::Description(_) if pin.is_none() => continue,
+                Opened::Description(of) => self.namespaced_of(&of),
+                Opened::Kept(of) => of,
+            };
+            if !here.is_some_and(|here| Arc::ptr_eq(here.table(), there.table())) {
+                continue;
+            }
+            let path = Place::at(&place).0;
+            if let Some(alone) = leaving.alone(&path, pin.as_ref()) {
+                moved.push((place, alone));
+            }
+        }
+        let done = detach()?;
+        for (place, (root, file)) in moved {
+            let mut place = place.lock().unwrap_or_else(PoisonError::into_inner);
+            (place.path, place.detached) = (file, Some(root));
+        }
+        Ok(done)
+    }
     /// Mount namespace `table` has ended ([`paludarium_vfs::MountTable::end`]):
     /// each open description and kept place opened in it is named from
     /// the root of the mount it is in from now on, as Linux's `d_path`
@@ -639,14 +674,23 @@ impl PageCaches {
     /// description's), and each resolved the first time a change of names
     /// looks at it, before the change, from the root it was opened from.
     fn all_places(&self) -> Vec<(Arc<Mutex<Place>>, Opened)> {
+        self.pinned_places()
+            .into_iter()
+            .map(|(place, of, _)| (place, of))
+            .collect()
+    }
+    /// [`Self::all_places`], each with what keeps its mount in use.
+    fn pinned_places(&self) -> Vec<(Arc<Mutex<Place>>, Opened, Option<paludarium_vfs::MountPin>)> {
         let mut places: Vec<_> = {
             let opens = self.opens.lock().unwrap_or_else(PoisonError::into_inner);
             opens
                 .values()
                 .filter_map(|(_, device, _)| match device {
-                    Device::Mount(_, _, place, _, of) => {
-                        Some((Arc::clone(place), Opened::Description(Arc::clone(of))))
-                    }
+                    Device::Mount(_, _, place, pin, of) => Some((
+                        Arc::clone(place),
+                        Opened::Description(Arc::clone(of)),
+                        pin.clone(),
+                    )),
                     Device::Fixed(_) => None,
                 })
                 .collect()
@@ -664,13 +708,14 @@ impl PageCaches {
             // a fixed order: keep the place first.
             places.extend(kept.iter().filter_map(|(_, place, whole)| {
                 let place = place.upgrade()?;
-                Some((place, Opened::Kept(whole.as_ref().and_then(Weak::upgrade))))
+                let whole = whole.as_ref().and_then(Weak::upgrade);
+                Some((place, Opened::Kept(whole), None))
             }));
         }
         // `renamed` moves a place it sees twice twice.
-        places.sort_by_key(|(place, _)| Arc::as_ptr(place).addr());
+        places.sort_by_key(|(place, ..)| Arc::as_ptr(place).addr());
         places.dedup_by(|a, b| Arc::ptr_eq(&a.0, &b.0));
-        for (place, _) in &places {
+        for (place, ..) in &places {
             place
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)

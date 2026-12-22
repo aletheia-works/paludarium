@@ -8009,7 +8009,9 @@ master の動作を確かめており、本物のカーネルとは比べてい�
 - `clone3` は、`struct clone_args` を Linux と同じように確かめ（後ろに足された部分が
   0 でない長い構造体には `E2BIG`）、それが表す `clone` として動きます。
   `CLONE_CLEAR_SIGHAND` は、`execve` と同じように子のシグナルの処理の設定を戻します。`set_tid` は上の PID
-  名前空間で書いたとおりで、`CLONE_INTO_CGROUP` は `EINVAL` を返します。Linux master と同じく、
+  名前空間で書いたとおりで、`CLONE_INTO_CGROUP` は、cgroup のものでないディスクリプターに
+  Linux が返すのと同じ `EBADF` です（ここには cgroup を開けるファイルシステムがありません）。
+  Linux master と同じく、
   `CLONE_AUTOREAP` で作った子は、そのときの親が誰であっても終わったときに刈り取られ、
   シグナルを送りません（その子を待つ wait は `ECHILD` で終わります）。ただし親が
   トレースしているあいだは、親がトレーサーとしてその子を待ち、親がトレースをやめたときに、

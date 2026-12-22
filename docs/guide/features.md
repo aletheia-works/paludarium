@@ -9591,7 +9591,8 @@ kernel.
   longer struct whose extra part is not zero) and then runs as the `clone` it
   describes; `CLONE_CLEAR_SIGHAND` resets the child's actions as `execve` does.
   `set_tid` is as under the PID namespaces above, and `CLONE_INTO_CGROUP`
-  gives `EINVAL`. As in Linux master, `CLONE_AUTOREAP` makes a child that
+  gives `EBADF`, as Linux does for a descriptor that is no cgroup's: there
+  is no cgroup filesystem here to open one from. As in Linux master, `CLONE_AUTOREAP` makes a child that
   is reaped as it exits, whatever its parent then is, with no signal (a
   wait for it ends with `ECHILD`), but while its parent traces it the
   parent waits for it as its tracer, and it is reaped when the parent lets

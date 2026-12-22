@@ -55,6 +55,9 @@ static const char *en(int e) {
     if (e == ENOENT) return "ENOENT";
     if (e == EFAULT) return "EFAULT";
     if (e == EACCES) return "EACCES";
+    if (e == EBADF) return "EBADF";
+    if (e == EEXIST) return "EEXIST";
+    if (e == E2BIG) return "E2BIG";
     k = (k + 1) % 4;
     snprintf(b[k], 16, "errno%d", e);
     return b[k];
@@ -754,6 +757,67 @@ CASE(exec_unshare) {
     printf("exec:");
     printf("%s ", run("ran"));
 }
+/* clone3 with `size` bytes of `args`: 0 or its errno; a child that comes ends
+   at once. */
+static int clone3_error(struct clone3 args, size_t size) {
+    pid_t p = syscall(SYS_clone3, &args, size);
+    if (!p) _exit(0);
+    if (p < 0) return errno;
+    waitpid(p, NULL, __WALL);
+    return 0;
+}
+/* What clone3 says of its arguments at the limit, which is asked after them. */
+CASE(clone3_arguments) {
+    become(u);
+    limit(1, 100);
+    int one = 1;
+    struct clone3 good = {.exit_signal = SIGCHLD}, a;
+    printf("good:%s ", en(clone3_error(good, sizeof good)));
+    printf("size_63:%s ", en(clone3_error(good, 63)));
+    a = good, a.exit_signal = 65;
+    printf("signal:%s ", en(clone3_error(a, sizeof a)));
+    a = good, a.stack = (uintptr_t)&one;
+    printf("stack:%s ", en(clone3_error(a, sizeof a)));
+    a = good, a.set_tid_size = 1;
+    printf("set_tid_size:%s ", en(clone3_error(a, sizeof a)));
+    a.set_tid = 8;
+    printf("set_tid_fault:%s ", en(clone3_error(a, sizeof a)));
+    a = good, a.flags = INTO_CGROUP, a.cgroup = 999;
+    printf("cgroup:%s ", en(clone3_error(a, sizeof a)));
+    printf("cgroup_size_80:%s ", en(clone3_error(a, 80)));
+    a.cgroup = 1ULL << 31;
+    printf("cgroup_large:%s ", en(clone3_error(a, sizeof a)));
+    a.set_tid = 8, a.set_tid_size = 1;
+    printf("cgroup_large_set_tid_fault:%s ", en(clone3_error(a, sizeof a)));
+}
+/* What it says after the limit, as root: a descriptor that is no cgroup's comes
+   last, and leaves neither a task nor a pidfd. */
+CASE(clone3_after) {
+    (void)u;
+    int self = getpid(), word = -1, before = dup(0);
+    close(before);
+    struct clone3 good = {.exit_signal = SIGCHLD, .flags = INTO_CGROUP, .cgroup = 999}, a;
+    printf("closed:%s ", en(clone3_error(good, sizeof good)));
+    int file = open("/proc/self/stat", O_RDONLY);
+    a = good, a.cgroup = file;
+    printf("file:%s ", en(clone3_error(a, sizeof a)));
+    close(file);
+    a = good, a.set_tid = (uintptr_t)&self, a.set_tid_size = 1;
+    printf("taken_id:%s ", en(clone3_error(a, sizeof a)));
+    a = good, a.flags |= CLONE_PIDFD, a.pidfd = 8;
+    printf("pidfd_fault:%s ", en(clone3_error(a, sizeof a)));
+    a.pidfd = (uintptr_t)&word;
+    printf("pidfd:%s ", en(clone3_error(a, sizeof a)));
+    int after = dup(0);
+    close(after);
+    printf("written:%d left:%d ", word == before, after != before);
+    a = good, a.exit_signal = 0;
+    a.flags |= CLONE_VM | CLONE_FS | CLONE_FILES | CLONE_SIGHAND | CLONE_THREAD;
+    printf("thread:%s ", en(clone3_error(a, sizeof a)));
+    a = good, a.flags |= CLONE_NEWUSER | CLONE_FS;
+    printf("newuser_fs:%s ", en(clone3_error(a, sizeof a)));
+    printf("children:%s ", waitpid(-1, NULL, WNOHANG | __WALL) < 0 && errno == ECHILD ? "none" : "some");
+}
 /* The rows of each mode, and the first user of its own, which no other mode's
    rows have: they may run at once. */
 static const struct row {
@@ -774,7 +838,7 @@ static const struct row {
              {"inherit", inherit},
              {"moves", moves},
              {"thread_moves", thread_moves},
-             {"order", order},
+             {"order", order}, {"clone3_arguments", clone3_arguments}, {"clone3_after", clone3_after},
              {"crowd_counts", crowd_counts}},
   execs[] = {{"exec_below", exec_below},
              {"exec_equal", exec_equal},

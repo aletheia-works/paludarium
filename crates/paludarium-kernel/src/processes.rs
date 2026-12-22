@@ -5264,7 +5264,8 @@ impl Kernel {
     /// itself with `CLONE_THREAD` (`PIDFD_THREAD`), and with
     /// `CLONE_PIDFD_AUTOKILL` one whose closing kills the child. Where the
     /// number cannot be written the task is not made (`EFAULT`), and its ID
-    /// is given back.
+    /// is given back. So it is, the pidfd closed again, with
+    /// `CLONE_INTO_CGROUP`, whose descriptor is asked only then (`EBADF`).
     pub(crate) fn clone_pidfd(
         &mut self,
         flags: u64,
@@ -5273,7 +5274,12 @@ impl Kernel {
         space: &Arc<Namespace>,
         mem: &AddressSpace,
     ) -> Result<(), Errno> {
+        let into_cgroup = flags & CLONE_INTO_CGROUP != 0;
         if flags & CLONE_PIDFD == 0 {
+            if into_cgroup {
+                self.processes.abandon(tid);
+                return Err(Errno::EBADF);
+            }
             return Ok(());
         }
         let mut file_flags = 2;
@@ -5289,11 +5295,14 @@ impl Kernel {
         // The ID goes back before the pidfd does, so that one with
         // `CLONE_PIDFD_AUTOKILL` names no task as it closes.
         match self.files.install(pidfd, true, self.group.nofile()) {
-            Ok(fd) if mem.write(GuestAddr(address), &fd.to_le_bytes()).is_ok() => Ok(()),
             Ok(fd) => {
+                let written = mem.write(GuestAddr(address), &fd.to_le_bytes()).is_ok();
+                if written && !into_cgroup {
+                    return Ok(());
+                }
                 self.processes.abandon(tid);
                 self.files.uninstall(fd);
-                Err(Errno::EFAULT)
+                Err(if written { Errno::EBADF } else { Errno::EFAULT })
             }
             Err(e) => {
                 self.processes.abandon(tid);
@@ -5330,6 +5339,7 @@ impl Kernel {
             | CLONE_NNP
             | CLONE_PIDFD
             | CLONE_PIDFD_AUTOKILL
+            | CLONE_INTO_CGROUP
             | crate::namespaces::CLONE_EMPTY_MNTNS
             | crate::namespaces::ALL & !crate::namespaces::CLONE_NEWTIME
             | crate::namespaces::CLONE3_NEWTIME;
@@ -7436,6 +7446,9 @@ impl Kernel {
 /// ([`paludarium_loader::LoadedImage::fails`]).
 type Execed = (Vec<crate::files::Descriptor>, bool);
 
+/// `CLONE_INTO_CGROUP`: the child starts in the cgroup of a descriptor.
+pub(crate) const CLONE_INTO_CGROUP: u64 = 1 << 33;
+
 /// `CLONE_PARENT`: the new process is a child of its maker's parent.
 pub(crate) const CLONE_PARENT: u64 = 0x8000;
 /// `clone3`'s own flag: reset the signal handlers in the child.
@@ -7504,7 +7517,8 @@ pub(crate) fn namespace_flags(flags: u64) -> u64 {
 /// `kernel_clone`), and returns the legacy `clone` arguments: flags with the
 /// exit signal, the stack top, the parent and child TID addresses and the
 /// TLS, then where `CLONE_PIDFD` writes the pidfd; and the numbers of `set_tid`, which [`Processes::allocate_in`]
-/// checks. `CLONE_INTO_CGROUP` is not supported (`EINVAL`).
+/// checks. The descriptor of `CLONE_INTO_CGROUP` is no cgroup's, as none can
+/// be opened here, which [`crate::Kernel::clone_pidfd`] finds.
 pub(crate) fn clone3_args(
     mem: &AddressSpace,
     address: u64,
@@ -7539,11 +7553,13 @@ pub(crate) fn clone3_args(
         tls,
         set_tid,
         set_tid_size,
+        cgroup,
     ] = std::array::from_fn(word);
     if set_tid_size > 32
         || (set_tid == 0) != (set_tid_size == 0)
         || exit_signal & !0xff != 0
         || exit_signal > 64
+        || flags & CLONE_INTO_CGROUP != 0 && (cgroup > i32::MAX as u64 || size < KNOWN)
     {
         return Err(Errno::EINVAL);
     }
@@ -7571,6 +7587,7 @@ pub(crate) fn clone3_args(
             | CLONE_AUTOREAP
             | CLONE_NNP
             | CLONE_PIDFD_AUTOKILL
+            | CLONE_INTO_CGROUP
             | crate::namespaces::CLONE_EMPTY_MNTNS)
         != 0
         || flags & (DETACHED | 0x7f) != 0

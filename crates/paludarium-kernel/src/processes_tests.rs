@@ -4022,6 +4022,25 @@ mod user_tasks {
         let n = syscall(&mut r, &mut rt, &rm, 435, [DATA + 0x600, 88, 0, 0, 0, 0]);
         assert_eq!(n as i64, -1);
         one(&all);
+        // A descriptor that is no cgroup's, as none is here: the pidfd that
+        // was made goes again.
+        let free = |r: &mut Kernel, rt: &mut Thread| {
+            let fd = syscall(r, rt, &rm, 290, [0; 6]);
+            assert_eq!(syscall(r, rt, &rm, 3, [fd, 0, 0, 0, 0, 0]), 0);
+            fd
+        };
+        let next = free(&mut r, &mut rt);
+        for flags in [0x2_0000_0000u64, 0x2_0000_1000] {
+            let mut args = [0u64; 11];
+            (args[0], args[1], args[4], args[10]) = (flags, DATA + 0x700, 17, 999);
+            let bytes: Vec<u8> = args.iter().flat_map(|v| v.to_le_bytes()).collect();
+            rm.write(GuestAddr(DATA + 0x600), &bytes).unwrap();
+            let n = syscall(&mut r, &mut rt, &rm, 435, [DATA + 0x600, 88, 0, 0, 0, 0]);
+            assert_eq!(n as i64, -9, "{flags:#x}");
+            assert!(r.take_child().is_none());
+            one(&all);
+            assert_eq!(free(&mut r, &mut rt), next);
+        }
         // And the most tasks there may be at all, asked after the user's.
         k.processes.set_task_limit(1);
         assert_eq!(syscall(&mut r, &mut rt, &rm, 57, [0; 6]), EAGAIN);

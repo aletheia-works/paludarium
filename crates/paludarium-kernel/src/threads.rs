@@ -3903,6 +3903,7 @@ impl Kernel {
             | 0x400000
             | 0x1000000
             | crate::processes::CLONE_PIDFD
+            | crate::processes::CLONE_INTO_CGROUP
             | crate::namespaces::CLONE_EMPTY_MNTNS
             | crate::namespaces::ALL & !crate::namespaces::CLONE_NEWTIME
             | crate::namespaces::CLONE3_NEWTIME;

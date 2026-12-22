@@ -5810,19 +5810,24 @@ fn clone3_arguments_follow_linux() {
     f.mem.write(GuestAddr(DATA + 90), &[1]).unwrap();
     assert_eq!(args(96), Err(Errno(7)));
     for words in [
-        [0, 0, 0, 0, 0x100, 0, 0, 0],          // exit_signal above CSIGNAL
-        [0x40_0000, 0, 0, 0, 17, 0, 0, 0],     // CLONE_DETACHED
-        [0x11, 0, 0, 0, 0, 0, 0, 0],           // a CSIGNAL bit in the flags
-        [0x1_0000_0800, 0, 0, 0, 0, 0, 0, 0],  // SIGHAND with CLEAR_SIGHAND
-        [0x1_0900, 0, 0, 0, 17, 0, 0, 0],      // THREAD with an exit signal
-        [0, 0, 0, 0, 17, 0, 0x800, 0],         // a size without a stack
-        [0, 0, 0, 0, 17, 0x1000, 0, 0],        // a stack without a size
-        [0, 0, 0, 0, 65, 0, 0, 0],             // not a signal
-        [0x2_0000_0000, 0, 0, 0, 17, 0, 0, 0], // CLONE_INTO_CGROUP
+        [0, 0, 0, 0, 0x100, 0, 0, 0],         // exit_signal above CSIGNAL
+        [0x40_0000, 0, 0, 0, 17, 0, 0, 0],    // CLONE_DETACHED
+        [0x11, 0, 0, 0, 0, 0, 0, 0],          // a CSIGNAL bit in the flags
+        [0x1_0000_0800, 0, 0, 0, 0, 0, 0, 0], // SIGHAND with CLEAR_SIGHAND
+        [0x1_0900, 0, 0, 0, 17, 0, 0, 0],     // THREAD with an exit signal
+        [0, 0, 0, 0, 17, 0, 0x800, 0],        // a size without a stack
+        [0, 0, 0, 0, 17, 0x1000, 0, 0],       // a stack without a size
+        [0, 0, 0, 0, 65, 0, 0, 0],            // not a signal
     ] {
         put(&[&words[..], &[0, 0, 0]].concat());
         assert_eq!(args(88), Err(Errno::EINVAL), "{words:x?}");
     }
+    // CLONE_INTO_CGROUP needs the field that names a descriptor.
+    put(&[0x2_0000_0000, 0, 0, 0, 17, 0, 0, 0, 0, 0, 9]);
+    assert_eq!(args(80), Err(Errno::EINVAL));
+    assert_eq!(args(88), Ok(([0x2_0000_0011, 0, 0, 0, 0, 0], vec![])));
+    put(&[0x2_0000_0000, 0, 0, 0, 17, 0, 0, 0, 0, 0, 1 << 31]);
+    assert_eq!(args(88), Err(Errno::EINVAL));
     // set_tid and its size come together, at most 32 numbers, which are
     // read before the flags are looked at.
     put(&[0, 0, 0, 0, 17, 0, 0, 0, 0, 1, 0]);

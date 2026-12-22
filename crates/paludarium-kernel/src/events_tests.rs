@@ -2908,9 +2908,9 @@ fn veth_fixture() -> Fixture {
 /// (`ip6_rt_get_dev_rcu`): a datagram to it comes to a socket bound to
 /// `::`. TCP takes no connection to it and answers no reset
 /// (`tcp_v6_conn_request` asks for a local route), so a connect waits,
-/// and times out. A join of no device goes to `lo`, the device of that
-/// route. Not joined, or once left, the prefix's route takes them out of
-/// `va`, to no neighbour.
+/// and times out. A join of no device goes to `va`, the device that route
+/// goes through. Not joined, or once left, the prefix's route takes them
+/// out of `va`, to no neighbour.
 #[test]
 fn an_anycast_address_takes_datagrams_in_but_no_connection() {
     const START: u64 = 10_000_000_000;
@@ -2967,17 +2967,15 @@ fn an_anycast_address_takes_datagrams_in_but_no_connection() {
     deadlines.run(|| Some(later));
     assert_eq!(int_option(&mut f, c, 1, 4).1, 110);
     assert_eq!(f.ret(288, [l, 0, 0, 0x800, 0, 0]), eagain);
-    // A join of no device takes the device of the address's route, which
-    // for an anycast one is `lo` (`ip6_rt_get_dev_rcu`), and a host's `lo`
-    // is on no prefix of it.
+    // A join of no device takes the device the address's anycast route
+    // goes through, `va`, not the `lo` a route request answers; another
+    // socket joins it there too, and leaves.
     let other = f.ret(41, [10, 2, 0, 0, 0, 0]);
     let mut anywhere = request.clone();
     anywhere[16..].copy_from_slice(&0u32.to_le_bytes());
     f.mem.write(GuestAddr(DATA + 0x780), &anywhere).unwrap();
-    assert_eq!(
-        f.ret(54, [other, 41, 27, DATA + 0x780, 20, 0]),
-        Errno(99).to_syscall_return()
-    );
+    assert_eq!(f.ret(54, [other, 41, 27, DATA + 0x780, 20, 0]), 0);
+    assert_eq!(f.ret(54, [other, 41, 28, DATA + 0x780, 20, 0]), 0);
     // Left, it goes out again.
     assert_eq!(f.ret(54, [s, 41, 28, DATA + 0x700, 20, 0]), 0);
     assert_eq!(datagram(&mut f), eagain);

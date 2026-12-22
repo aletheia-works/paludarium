@@ -59,14 +59,11 @@ impl Network {
             if index != 0 {
                 named
             } else {
-                // `rt6_lookup`: the route's device, a local or anycast
-                // route's the loopback; none for a rejecting one.
+                // `rt6_lookup`: the route's device, a local route's the
+                // loopback; none for a rejecting one.
                 match addresses.lookup6(address) {
                     Ok(route) if route.kind.error().is_none() => {
-                        if matches!(
-                            route.kind,
-                            crate::interface::Kind::Local | crate::interface::Kind::Anycast
-                        ) {
+                        if route.kind == crate::interface::Kind::Local {
                             Some(LOOPBACK_INDEX)
                         } else {
                             i32::try_from(route.oif).ok()
@@ -214,11 +211,8 @@ mod tests {
                 .map(drop),
             Err(Errno::EPERM)
         );
-        // Of no device, the device of the prefix's route; once joined, of
-        // its anycast route, `lo`, a host's on no prefix of it.
-        assert_eq!(join(&mut members, 0, "2001:db8::9"), Ok(()));
         assert_eq!(join(&mut members, 1000, "2001:db8::9"), Ok(()));
-        assert_eq!(join(&mut members, 0, "2001:db8::9"), Err(EADDRNOTAVAIL));
+        assert_eq!(join(&mut members, 0, "2001:db8::9"), Ok(()));
         assert_eq!(listed(&network), [(1000, "2001:db8::9".into(), 2)]);
         assert_eq!(
             network

@@ -566,8 +566,8 @@ int main(int argc, char **argv) {
     join(s, VB, "2001:db8:1::77", "a host's of va's prefix on vb");
     join(s, 0, "2001:db8:1::77", "of va's prefix on the route's device");
     await_anycast("20010db8000100000000000000000077", 1, "joined as a router");
-    /* Joined, its route is an anycast one, whose device is lo, which does
-       not forward and is on no prefix of it. */
+    /* Joined, its route is an anycast one: a join of no device takes the
+       device it goes through, va, not the lo a route request answers. */
     int u = socket(AF_INET6, SOCK_DGRAM, 0);
     join(u, 0, "2001:db8:1::77", "joined, through the anycast route");
     close(u);

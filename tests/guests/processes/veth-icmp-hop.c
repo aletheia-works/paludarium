@@ -59,6 +59,8 @@ struct sock_extended_err {
 #define IFLA_INFO_DATA 2
 #define VETH_INFO_PEER 1
 #define IFA_LOCAL 2
+#define IFA_FLAGS 8
+#define IFA_F_NODAD 2
 #define RTM_NEWNEIGH 28
 #define NDA_DST 1
 #define NDA_LLADDR 2
@@ -1030,6 +1032,121 @@ static int limit_rows(void) {
     return 0;
 }
 
+static void address6(int fd, int index, const char *ip, const char *label) {
+    struct body b = {0};
+    const unsigned char m[8] = {AF_INET6, 64, IFA_F_NODAD, 0, (unsigned char)index, (unsigned char)(index >> 8), 0, 0};
+    unsigned char in[16];
+    inet_pton(AF_INET6, ip, in);
+    raw(&b, m, sizeof m);
+    put(&b, IFA_LOCAL, in, 16);
+    put32(&b, IFA_FLAGS, IFA_F_NODAD);
+    request(fd, RTM_NEWADDR, NLM_F_CREATE | NLM_F_EXCL, &b, label);
+}
+/* Connections to addresses nobody answers ARP or neighbour discovery for:
+   when each fails, and with what. Those made while the neighbour is
+   resolving fail with it, whatever began that; one made after begins it
+   again. A socket whose IP_MINTTL or IPV6_MINHOPCOUNT is more than the
+   error's own goes on, and its next SYN begins it again or waits with the
+   others: "goes on" tells of one by when the next connection fails. */
+static int together_rows(void) {
+    enum { CONNECT, DATAGRAM, DEAF };
+    static const struct {
+        int at;
+        const char *ip;
+        int how;
+    } all[] = {
+        {0, "10.0.0.9", CONNECT},
+        {0, "2001:db8::9", CONNECT},
+        {0, "10.0.0.7", DATAGRAM},
+        {0, "2001:db8::7", DATAGRAM},
+        {500, "10.0.0.8", DATAGRAM},
+        {500, "2001:db8::8", DATAGRAM},
+        {500, "10.0.0.7", DEAF},
+        {500, "2001:db8::7", DEAF},
+        {1000, "10.0.0.9", CONNECT},
+        {1000, "2001:db8::9", CONNECT},
+        {2000, "10.0.0.9", CONNECT},
+        {2000, "2001:db8::9", CONNECT},
+        {2000, "10.0.0.8", CONNECT},
+        {2000, "2001:db8::8", CONNECT},
+        {5000, "10.0.0.7", CONNECT},
+        {5000, "2001:db8::7", CONNECT},
+        /* A SYN sent again as the neighbour gives up, 3 seconds in, may ask
+           for it anew: these come after that has ended too. */
+        {6500, "10.0.0.9", CONNECT},
+        {6500, "2001:db8::9", CONNECT},
+    };
+    enum { COUNT = sizeof all / sizeof *all, END = 10500 };
+    printf("unshare=%ld\n", result(unshare(CLONE_NEWNET)));
+    int ctl = route_socket(0);
+    events = route_socket(1);
+    int home = open("/proc/self/ns/net", O_RDONLY);
+    printf("unshare=%ld\n", result(unshare(CLONE_NEWNET)));
+    int far = route_socket(0);
+    int far_events = route_socket(1);
+    make_pair(ctl, VA, "va", VB, "vb", 0x0a);
+    set_link(far, 1, 1, "up the other lo");
+    set_link(far, VB, 1, "up vb");
+    drain(events);
+    set_link(ctl, 1, 1, "up lo");
+    set_link(ctl, VA, 1, "up va");
+    wait_running(events, VA, "va running");
+    wait_running(far_events, VB, "vb running");
+    address4(ctl, VA, "10.0.0.1", 24, "add va's address");
+    address4(far, VB, "10.0.0.2", 24, "add vb's address");
+    address6(ctl, VA, "2001:db8::1", "add va's IPv6 address");
+    address6(far, VB, "2001:db8::2", "add vb's IPv6 address");
+    printf("setns=%ld\n", result(setns(home, CLONE_NEWNET)));
+
+    struct pollfd polls[COUNT];
+    long began[COUNT], ended[COUNT];
+    int error[COUNT];
+    struct timespec start;
+    clock_gettime(CLOCK_MONOTONIC, &start);
+    for (int next = 0;;) {
+        long now = since(&start);
+        for (; next < COUNT && all[next].at <= now; next++) {
+            int v6 = strchr(all[next].ip, ':') != NULL;
+            int fd = socket(v6 ? AF_INET6 : AF_INET, (all[next].how == DATAGRAM ? SOCK_DGRAM : SOCK_STREAM) | SOCK_NONBLOCK, 0);
+            const int least = 255;
+            if (all[next].how == DEAF)
+                printf("deaf=%ld\n", result(setsockopt(fd, v6 ? IPPROTO_IPV6 : IPPROTO_IP, v6 ? 73 : 21, &least, sizeof least)));
+            struct sockaddr_in to = {.sin_family = AF_INET, .sin_port = htons(9)};
+            struct sockaddr_in6 to6 = {.sin6_family = AF_INET6, .sin6_port = htons(9)};
+            inet_pton(v6 ? AF_INET6 : AF_INET, all[next].ip, v6 ? (void *)&to6.sin6_addr : (void *)&to.sin_addr);
+            const struct sockaddr *name = v6 ? (void *)&to6 : (void *)&to;
+            socklen_t size = v6 ? sizeof to6 : sizeof to;
+            long r = result(all[next].how == DATAGRAM ? sendto(fd, "d", 1, 0, name, size) : connect(fd, name, size));
+            printf("%s %s at %d: %ld\n", all[next].how == DATAGRAM ? "datagram" : "connect", all[next].ip, all[next].at, r);
+            polls[next] = (struct pollfd){all[next].how == DATAGRAM ? -1 : fd, POLLOUT, 0};
+            began[next] = now;
+            ended[next] = -1;
+            error[next] = 0;
+        }
+        if (now >= END) break;
+        long until = (next < COUNT ? all[next].at : END) - now;
+        if (poll(polls, (nfds_t)next, (int)until) <= 0) continue;
+        for (int i = 0; i < next; i++) {
+            if (polls[i].fd < 0 || !polls[i].revents) continue;
+            socklen_t size = sizeof error[i];
+            ended[i] = since(&start);
+            getsockopt(polls[i].fd, SOL_SOCKET, SO_ERROR, &error[i], &size);
+            polls[i].fd = -1;
+        }
+    }
+    for (int i = 0; i < COUNT; i++) {
+        if (all[i].how == DATAGRAM) continue;
+        printf("%s %s at %d: ", all[i].how == DEAF ? "goes on," : "connect", all[i].ip, all[i].at);
+        /* Linux's timers run late, never early. */
+        if (ended[i] < 0)
+            printf("still connecting\n");
+        else
+            printf("error=%d at %ld\n", error[i], ended[i] / 500 * 500);
+        if (began[i] - all[i].at >= 250) printf("  begun late, at %ld\n", began[i]);
+    }
+    return 0;
+}
+
 int main(int argc, char **argv) {
     if (argc >= 2 && !strcmp(argv[1], "veth-icmp-limit")) {
         setvbuf(stdout, NULL, _IOLBF, 0);
@@ -1046,6 +1163,10 @@ int main(int argc, char **argv) {
     if (argc >= 2 && !strcmp(argv[1], "veth-pktinfo")) {
         setvbuf(stdout, NULL, _IOLBF, 0);
         return pktinfo_rows();
+    }
+    if (argc >= 2 && !strcmp(argv[1], "veth-connect-together")) {
+        setvbuf(stdout, NULL, _IOLBF, 0);
+        return together_rows();
     }
     if (argc >= 2 && !strcmp(argv[1], "veth-recverr")) {
         setvbuf(stdout, NULL, _IOLBF, 0);

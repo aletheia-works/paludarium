@@ -3459,6 +3459,95 @@ fn icmp_counts_the_errors_of_neighbours_that_give_up() {
         assert_eq!(icmp_counts(&mut f).0, [3, unheard, 3, 3, 0, 0, 3]);
     }
 }
+/// Connections made while a neighbour nobody answers for is resolving fail
+/// with it, 3 seconds after its first probe, whatever sent that; one made
+/// after begins it again. One that takes no notice of the error
+/// (`IP_MINTTL`, `IPV6_MINHOPCOUNT`) goes on, and its next SYN begins the
+/// neighbour again for the connections that come then.
+#[test]
+fn connections_fail_together_with_their_neighbour() {
+    const MILLI: u64 = 1_000_000;
+    const START: u64 = 10_000 * MILLI;
+    for v6 in [false, true] {
+        let mut f = Fixture::new();
+        *f.host.random.lock().unwrap() = Some(0);
+        let (ns_a, _) = pair_of_namespaces(&mut f);
+        enter(&mut f, ns_a);
+        let at = |f: &mut Fixture, millis: u64| {
+            let now = START + millis * MILLI;
+            f.host.now.store(now, Ordering::SeqCst);
+            let deadlines = Arc::clone(&f.kernel.files.readiness.deadlines);
+            deadlines.run(|| Some(now));
+        };
+        at(&mut f, 0);
+        // A's loopback is up, for the host unreachable to come.
+        let route = f.ret(41, [16, 3, 0, 0, 0, 0]);
+        let lo = [0u32, 1, 1, 1].map(u32::to_le_bytes).concat();
+        let len = netlink_request(&f, DATA, 16, 0x405, 1, &lo);
+        assert_eq!(f.ret(44, [route, DATA, len, 0, 0, 0]), len);
+        assert_eq!(netlink_replies(&mut f, route)[0].4[..4], [0; 4]);
+        let name = |f: &mut Fixture, last: u8| {
+            let mut name = [0u8; 28];
+            if v6 {
+                name[..4].copy_from_slice(&[10, 0, 0, 9]);
+                name[8..24].copy_from_slice(&documentation(last));
+            } else {
+                name[..8].copy_from_slice(&[2, 0, 0, 9, 10, 0, 0, last]);
+            }
+            f.mem.write(GuestAddr(DATA + 0x200), &name).unwrap();
+            if v6 { 28 } else { 16 }
+        };
+        let family = if v6 { 10 } else { 2 };
+        let connect = |f: &mut Fixture, last: u8, deaf: bool| {
+            let fd = f.ret(41, [family, 1 | 0x800, 0, 0, 0, 0]);
+            if deaf {
+                version_option(f, fd, v6, [(0, 21), (41, 73)], 255);
+            }
+            let size = name(f, last);
+            let r = f.ret(42, [fd, DATA + 0x200, size, 0, 0, 0]);
+            assert_eq!(r, Errno(115).to_syscall_return());
+            fd
+        };
+        let datagram = |f: &mut Fixture, last: u8| {
+            let fd = f.ret(41, [family, 2, 0, 0, 0, 0]);
+            let size = name(f, last);
+            assert_eq!(f.ret(44, [fd, DATA, 1, 0, DATA + 0x200, size]), 1);
+        };
+        let error = |f: &mut Fixture, fd: u64| int_option(f, fd, 1, 4);
+
+        // By a connection, by a datagram, and by a SYN sent again.
+        let first = connect(&mut f, 9, false);
+        datagram(&mut f, 7);
+        at(&mut f, 500);
+        datagram(&mut f, 8);
+        let deaf = connect(&mut f, 7, true);
+        at(&mut f, 2_000);
+        let second = connect(&mut f, 9, false);
+        let third = connect(&mut f, 8, false);
+        at(&mut f, 2_999);
+        assert_eq!(error(&mut f, first), (0, 0), "{v6}");
+        assert_eq!(error(&mut f, second), (0, 0), "{v6}");
+        at(&mut f, 3_000);
+        assert_eq!(error(&mut f, first), (0, 113), "{v6}");
+        assert_eq!(error(&mut f, second), (0, 113), "{v6}");
+        at(&mut f, 3_499);
+        assert_eq!(error(&mut f, third), (0, 0), "{v6}");
+        at(&mut f, 3_500);
+        assert_eq!(error(&mut f, third), (0, 113), "{v6}");
+        // Its neighbour failed: it begins again.
+        let again = connect(&mut f, 9, false);
+        at(&mut f, 5_000);
+        // The deaf one's SYN of 3.5 seconds began this one's.
+        let joins = connect(&mut f, 7, false);
+        at(&mut f, 6_499);
+        assert_eq!(error(&mut f, again), (0, 0), "{v6}");
+        assert_eq!(error(&mut f, joins), (0, 0), "{v6}");
+        at(&mut f, 6_500);
+        assert_eq!(error(&mut f, again), (0, 113), "{v6}");
+        assert_eq!(error(&mut f, joins), (0, 113), "{v6}");
+        assert_eq!(error(&mut f, deaf), (0, 0), "{v6}");
+    }
+}
 /// 2001:db8::`last`.
 fn documentation(last: u8) -> [u8; 16] {
     [0x20, 1, 0xd, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, last]

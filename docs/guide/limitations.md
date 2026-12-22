@@ -2620,9 +2620,7 @@ still follow 7.0 and are moving to master
   No IGMP or MLD packet reaches anything: nothing in the guest would see
   one, as raw sockets are `EPERM` and there are no packet sockets
   (`AF_PACKET`).
-  A connection to an address nobody answers ARP or neighbour discovery for fails
-  3 seconds after each connect, where Linux's attempts made while the
-  neighbour is resolving fail together. An end's neighbour is answered or
+  An end's neighbour is answered or
   not as the peer would answer when it begins to resolve or to delay,
   where Linux asks again with each probe, and so a packet waiting for one
   never goes once it is answered later; `NTF_MANAGED` ones are never

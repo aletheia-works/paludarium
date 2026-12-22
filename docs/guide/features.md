@@ -4753,8 +4753,9 @@ kernel.
     learns of. Answers come back only where the peer's namespace routes
     the source out through an end whose peer is this one's, which takes
     them in there. To a destination nobody answers ARP for, a connection fails with
-    `EHOSTUNREACH` once ARP gives up, 3 seconds later (three probes a
-    second apart, `mcast_probes`), as ICMP's host unreachable tells it
+    `EHOSTUNREACH` once ARP gives up, 3 seconds after the first packet that
+    waited for it (three probes a second apart, `mcast_probes`), so that all
+    that wait by then fail together, as ICMP's host unreachable tells it
     over the loopback (with `ETIMEDOUT` after the handshake's tries where
     the loopback is down, where answers come back to no one, and where the
     socket's `IP_MINTTL` or `IPV6_MINHOPCOUNT` is more than the default TTL

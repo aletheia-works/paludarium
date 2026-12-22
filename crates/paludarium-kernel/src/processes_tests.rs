@@ -11529,6 +11529,13 @@ mod proc_other {
             );
             assert_eq!(size_of(&mut k, &mut t, &m, fd), 8192, "{flags:o}");
         }
+        // `O_PATH` opens no file, whatever the other flags: it needs no
+        // write access and empties nothing.
+        for flags in [0o10_001_000, 0o10_001_001, 0o10_001_002] {
+            let path = syscall(&mut k, &mut t, &m, 2, [DATA, flags, 0, 0, 0, 0]);
+            assert!(path < 1024, "{flags:o}: {path:#x}");
+            assert_eq!(size_of(&mut k, &mut t, &m, fd), 8192, "{flags:o}");
+        }
         drop(running);
     }
     /// `O_PATH` opens no file, so with `O_TRUNC` it empties none, sealed

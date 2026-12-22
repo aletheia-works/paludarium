@@ -2635,6 +2635,11 @@ kernel.
     file, one whose file became ready too (`io_uring_task_cancel`), on the
     old image's memory, and its timeouts too. Each completes with
     `ECANCELED` before the new program runs.
+  - A ring that a request of its own polls, one-shot or multishot, stays
+    after its last descriptor closes, as do two rings that poll each other,
+    for the request holds the ring. It goes, with the files it holds, once
+    the thread that submitted the poll exits, alone or with its process,
+    and the cancellations above end the request.
   - These cancellations loop as `io_uring_cancel_generic` does. The task work
     of the `IORING_SETUP_DEFER_TASKRUN` rings the thread submits to runs
     first, so a request whose file became ready there goes on. Then the

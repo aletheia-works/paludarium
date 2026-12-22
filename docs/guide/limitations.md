@@ -1611,8 +1611,7 @@ still follow 7.0 and are moving to master
   of it. A timeout expires at
   the checkpoints where its process can run: one due while every thread
   sleeps in `nanosleep` completes as the sleep ends, where Linux's timer
-  completes it then. A ring polled by a request of its own stays until
-  that request ends. The setup flags
+  completes it then. The setup flags
   `IORING_SETUP_IOPOLL`, `_SQPOLL`, `_SQ_AFF`, `_ATTACH_WQ` and
   `_HYBRID_IOPOLL`
   give `EINVAL`, and `io_uring_register` has only `IORING_REGISTER_PROBE`,

@@ -626,6 +626,11 @@ impl NamespacedFs {
         if !self.table.generated.load(Ordering::SeqCst) {
             return None;
         }
+        self.generated_mount_of(path, follow)
+    }
+    /// [`Self::generated_of`], the kernel's own `/proc` and `/dev` where
+    /// they are too, whose files it finds without asking.
+    fn generated_mount_of(&self, path: &[u8], follow: bool) -> Option<GeneratedAt> {
         let entries = self.table.snapshot();
         let loc = self.walk(&entries, path, follow, false, true).ok()?;
         let e = &entries[loc.at?];
@@ -646,6 +651,14 @@ impl NamespacedFs {
             _ => None,
         }
     }
+    /// Whether a mount of files the kernel generates is `nosymfollow`: the
+    /// kernel's walk then follows none of the links it makes there.
+    #[must_use]
+    pub fn generated_nosymfollow(&self) -> bool {
+        self.table.snapshot().iter().any(|e| {
+            matches!(e.backing, Backing::Generated(_)) && e.flags & mount_flags::NOSYMFOLLOW != 0
+        })
+    }
     /// [`Self::generated`] for a process whose root is the resolved
     /// `root`: an absolute symbolic link on the way starts there, and `..`
     /// stops there, as the walk of a process under `chroot` goes.
@@ -654,6 +667,24 @@ impl NamespacedFs {
         if root == self.root.as_slice() {
             return self.generated_of(path, follow);
         }
+        self.rooted(root).generated_of(path, follow)
+    }
+    /// [`Self::generated_in`], the kernel's own `/proc` and `/dev` where
+    /// they are too: the mount a walk finds a file the kernel makes on.
+    #[must_use]
+    pub fn generated_mount_in(
+        &self,
+        root: &[u8],
+        path: &[u8],
+        follow: bool,
+    ) -> Option<GeneratedAt> {
+        if root == self.root.as_slice() {
+            return self.generated_mount_of(path, follow);
+        }
+        self.rooted(root).generated_mount_of(path, follow)
+    }
+    /// The same file system for a process whose root is `root`.
+    fn rooted(&self, root: &[u8]) -> Self {
         // The walk reads only the machine's file system and the table.
         Self {
             lower: Arc::clone(&self.lower),
@@ -664,7 +695,6 @@ impl NamespacedFs {
             lower_devices: self.lower_devices,
             types: Vec::new(),
         }
-        .generated_of(path, follow)
     }
     /// The same file system, told which of the resolved paths `types`
     /// names directories (true) and which other files: those of the files

@@ -551,15 +551,6 @@ impl Entry {
     fn runtime(&self) -> bool {
         !matches!(self.backing, Backing::Boot { .. })
     }
-    /// Whether it may take `flags`: `NOSYMFOLLOW` on a mount of files the
-    /// kernel generates, whose links its own walks follow, is not supported
-    /// (`EOPNOTSUPP`).
-    fn takes(&self, flags: u32) -> Result<(), Errno> {
-        if flags & mount_flags::NOSYMFOLLOW != 0 && matches!(self.backing, Backing::Generated(_)) {
-            return Err(Errno::EOPNOTSUPP);
-        }
-        Ok(())
-    }
     /// Whether it is a mount of a mount namespace's file, which no new
     /// namespace takes a copy of: they could keep each other.
     fn shows_mount_namespace(&self) -> bool {
@@ -3406,8 +3397,7 @@ impl NamespacedFs {
     /// read-only with a file open for writing on it `EBUSY`
     /// (`mnt_hold_writers`), changing none. Then each takes `propagation`,
     /// as [`Self::change_type`] gives it. A mount of a detached tree but
-    /// for its root is `EINVAL` (`anon_ns_root`). `NOSYMFOLLOW` on a mount
-    /// of the kernel's own files is not supported ([`Entry::takes`]).
+    /// for its root is `EINVAL` (`anon_ns_root`).
     pub fn set_attributes(
         &self,
         id: u64,
@@ -3451,12 +3441,6 @@ impl NamespacedFs {
             }
             changed.push((*at, flags));
         }
-        // After Linux's checks of every mount of the tree.
-        for (at, flags) in &changed {
-            if let Some(m) = Self::by_id(&entries, *at) {
-                m.takes(*flags)?;
-            }
-        }
         self.table.update(|entries| {
             for (at, flags) in &changed {
                 if let Some(e) = entries.iter_mut().find(|e| e.id() == *at) {
@@ -3486,7 +3470,6 @@ impl NamespacedFs {
             {
                 return Err(EBUSY);
             }
-            e.takes(flags)?;
             e.flags = flags & mount_flags::SETTABLE;
             Ok(())
         })?;
@@ -3519,9 +3502,6 @@ impl NamespacedFs {
                 && state.writers.load(Ordering::SeqCst) != 0
             {
                 return Err(EBUSY);
-            }
-            if let Some(flags) = flags {
-                e.takes(flags)?;
             }
             match e.memory() {
                 Some(sb) => {

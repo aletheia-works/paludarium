@@ -693,10 +693,6 @@ fn fsmount(c: &mut Context<'_>, fd: u64, flags: u64, attrs: u64) -> Result<u64, 
             }
         },
         Made::Dev(options) => {
-            if mount_flags & mnt::NOSYMFOLLOW != 0 {
-                *made = Some(Made::Dev(options));
-                return Err(Errno::EOPNOTSUPP);
-            }
             // A mount not made leaves the superblock to mount, as
             // `vfs_create_mount` failing leaves Linux's context.
             let source = options.source.clone().unwrap_or_else(|| b"none".to_vec());

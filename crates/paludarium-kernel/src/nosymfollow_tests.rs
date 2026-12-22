@@ -13,6 +13,7 @@ const OPEN: u64 = 2;
 const CLOSE: u64 = 3;
 const STAT: u64 = 4;
 const LSTAT: u64 = 6;
+const ACCESS: u64 = 21;
 const SOCKET: u64 = 41;
 const CONNECT: u64 = 42;
 const BIND: u64 = 49;
@@ -51,7 +52,6 @@ const ENOTDIR: i64 = -20;
 const EISDIR: i64 = -21;
 const EINVAL: i64 = -22;
 const ELOOP: i64 = -40;
-const EOPNOTSUPP: i64 = -95;
 
 pub(super) struct Env {
     pub(super) k: Box<Kernel>,
@@ -370,15 +370,17 @@ fn new_mounts_and_the_root_take_nosymfollow() {
     assert_eq!(e.call(MOVE_MOUNT, [made as u64, empty, FDCWD, at, 4]), 0);
     assert_eq!(e.two(SYMLINK, "/tmp/m/f", "/tmp/n/l"), 0);
     assert_eq!(e.stat("/tmp/n/l"), ELOOP);
-    // The kernel's own files do not have it, so a tree with them takes none.
-    let set = e.setattr("/", AT_RECURSIVE, ATTR_NOSYMFOLLOW, 0);
-    assert_eq!(set, EOPNOTSUPP);
-    assert_eq!(e.stat("/tmp/out"), 0);
+    // A tree with the kernel's own files takes it too.
+    assert_eq!(e.setattr("/", AT_RECURSIVE, ATTR_NOSYMFOLLOW, 0), 0);
+    assert_eq!(e.stat("/tmp/out"), ELOOP);
+    assert_eq!(e.stat("/proc/self"), ELOOP);
     let mut e = Env::new();
     assert_eq!(e.on(MKDIR, "/tmp/p", [0o755, 0]), 0);
     assert_eq!(e.bind("/proc", "/tmp/p"), 0);
     let flags = MS_REMOUNT | MS_BIND | NOSYMFOLLOW;
-    assert_eq!(e.mount("/tmp/p", flags), EOPNOTSUPP);
+    assert_eq!(e.mount("/tmp/p", flags), 0);
+    assert_eq!(e.stat("/tmp/p/self"), ELOOP);
+    assert_eq!(e.stat("/proc/self"), 0);
     assert_eq!(e.mount("/tmp/m/d", flags), EINVAL);
     // The root from start-up, where every call went straight through.
     let mut e = Env::new();
@@ -387,6 +389,85 @@ fn new_mounts_and_the_root_take_nosymfollow() {
     assert_eq!(e.open("/tmp/out", 0), ELOOP);
     assert_eq!(e.stat("/tmp/m/l"), 0);
     assert_eq!(e.stat("/tmp/missing"), ENOENT);
+}
+
+/// Linux mounts the files the kernel makes `nosymfollow` too, and a walk
+/// follows none of their links there, the magic links of `/proc` as well:
+/// its own `/proc` and `/dev` remounted, a bind mount of them, a new proc
+/// file system, and a link elsewhere that leads there.
+#[test]
+fn links_the_kernel_makes_on_a_nosymfollow_mount() {
+    let flags = MS_REMOUNT | MS_BIND | NOSYMFOLLOW;
+    let out = DATA + 0x4000;
+    let mut e = Env::new();
+    let fd = e.on(OPEN, "/tmp/m/f", [0, 0]);
+    assert!(fd >= 0);
+    assert_eq!(e.mount("/proc", flags), 0);
+    let descriptor = format!("/proc/self/fd/{fd}");
+    // A link itself is found, and one on the way is not followed.
+    for (path, itself) in [
+        ("/proc/self", 0),
+        ("/proc/self/status", ELOOP),
+        ("/proc/thread-self/stat", ELOOP),
+        ("/proc/self/exe", ELOOP),
+        ("/proc/self/cwd", ELOOP),
+        ("/proc/self/cwd/.", ELOOP),
+        (&descriptor, ELOOP),
+        ("/proc/self/root/tmp", ELOOP),
+        ("/proc/1/root", 0),
+        ("/proc/mounts", 0),
+        ("/proc/net", 0),
+        ("/tmp/m/proc", 0),
+    ] {
+        assert_eq!(e.stat(path), ELOOP, "stat {path}");
+        assert_eq!(e.open(path, 0), ELOOP, "open {path}");
+        assert_eq!(e.on(ACCESS, path, [0, 0]), ELOOP, "access {path}");
+        assert_eq!(e.on(CHDIR, path, [0, 0]), ELOOP, "chdir {path}");
+        assert_eq!(e.on(LSTAT, path, [out, 0]), itself, "lstat {path}");
+        assert_eq!(e.open(path, O_PATH_NOFOLLOW), itself, "O_PATH {path}");
+        let read = e.on(READLINK, path, [out, 64]);
+        assert_eq!(read.min(0), itself, "readlink {path}");
+    }
+    assert_eq!(e.stat("/proc/1/status"), 0);
+    assert_eq!(e.mount("/proc", MS_REMOUNT | MS_BIND), 0);
+    assert_eq!(e.stat("/proc/self"), 0);
+
+    // Its own `/dev`: a device is reached, and a link there is not followed.
+    assert_eq!(e.mount("/dev", flags), 0);
+    for (path, stat, itself) in [
+        ("/dev/null", 0, 0),
+        ("/dev/stdin", ELOOP, 0),
+        ("/dev/fd", ELOOP, 0),
+        ("/dev/fd/", ELOOP, ELOOP),
+        ("/dev/fd/1", ELOOP, ELOOP),
+    ] {
+        assert_eq!(e.stat(path), stat, "stat {path}");
+        assert_eq!(e.on(LSTAT, path, [out, 0]), itself, "lstat {path}");
+    }
+
+    // A bind mount of `/proc` set apart, and a new proc file system.
+    let mut e = Env::new();
+    assert_eq!(e.on(MKDIR, "/tmp/p", [0o755, 0]), 0);
+    assert_eq!(e.bind("/proc", "/tmp/p"), 0);
+    assert_eq!(e.setattr("/tmp/p", 0, ATTR_NOSYMFOLLOW, 0), 0);
+    assert_eq!(e.stat("/tmp/p/self"), ELOOP);
+    assert_eq!(e.on(LSTAT, "/tmp/p/self", [out, 0]), 0);
+    assert_eq!(e.stat("/proc/self/status"), 0);
+    assert_eq!(e.on(MKDIR, "/tmp/q", [0o755, 0]), 0);
+    let (none, at, kind) = (e.put(0, "none"), e.put(1, "/tmp/q"), e.put(2, "proc"));
+    assert_eq!(e.call(MOUNT, [none, at, kind, NOSYMFOLLOW, 0]), 0);
+    assert_eq!(e.stat("/tmp/q/self"), ELOOP);
+    assert_eq!(e.stat("/tmp/q/self/status"), ELOOP);
+    assert_eq!(e.on(LSTAT, "/tmp/q/self", [out, 0]), 0);
+    assert_eq!(e.stat("/tmp/q/1/status"), 0);
+    // A new devtmpfs.
+    assert_eq!(e.on(MKDIR, "/tmp/d", [0o755, 0]), 0);
+    let (none, at, kind) = (e.put(0, "none"), e.put(1, "/tmp/d"), e.put(2, "devtmpfs"));
+    assert_eq!(e.call(MOUNT, [none, at, kind, NOSYMFOLLOW, 0]), 0);
+    assert_eq!(e.stat("/tmp/d/null"), 0);
+    assert_eq!(e.stat("/tmp/d/stdin"), ELOOP);
+    assert_eq!(e.on(LSTAT, "/tmp/d/stdin", [out, 0]), 0);
+    assert_eq!(e.stat("/tmp/d/fd/1"), ELOOP);
 }
 
 /// A trailing slash decides for a name to make before a link there is

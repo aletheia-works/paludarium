@@ -24641,6 +24641,20 @@ static int nsy_inner(const char *self) {
     RM("stat", stat(nsy_path("n/l"), &st));
     close(made);
     close(context);
+    /* The files the kernel makes take it too: a bind mount of /proc made
+       nosymfollow follows none of their links, the magic ones too. */
+    printf("\nkernel");
+    RM("unmount", umount2(b, MNT_DETACH));
+    RM("bind", mount("/proc", b, NULL, MS_BIND | MS_REC, NULL));
+    printf(" set=%d", nsy_setattr(b, 0, 0x200000, 0));
+    RM("self", stat(nsy_path("b/self"), &st));
+    RM("itself", lstat(nsy_path("b/self"), &st));
+    RM("status", stat(nsy_path("b/self/status"), &st));
+    RM("cwd", stat(nsy_path("b/self/cwd"), &st));
+    RM("mounts", stat(nsy_path("b/mounts"), &st));
+    RM("uptime", stat(nsy_path("b/uptime"), &st));
+    RM("own", stat("/proc/self/status", &st));
+    RM("unmount", umount2(b, MNT_DETACH));
     printf("\n");
     fflush(stdout);
     pid_t child = fork();

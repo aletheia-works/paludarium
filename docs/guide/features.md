@@ -3889,7 +3889,11 @@ kernel.
   there. `mount` and a remount (`MS_NOSYMFOLLOW`), `fsmount` and
   `mount_setattr` (`MOUNT_ATTR_NOSYMFOLLOW`) set it; a bind mount and a copy
   of the mount namespace keep it, and it is not one of the flags a less
-  privileged namespace may not clear.
+  privileged namespace may not clear. The files the kernel makes take it
+  too: on a proc file system, on `/proc` or `/dev` remounted, on a bind
+  mount of them and on a new devtmpfs, the links there (`/proc/self`,
+  `/proc/mounts`, `/dev/fd`, `/dev/stdin`, a process's `cwd`, `exe`, `root`
+  and `fd` links) are not followed either.
 
 - A `noexec` mount runs nothing, as Linux's `path_noexec`: `execve` of a
   program there, a script's interpreter there and an ELF interpreter

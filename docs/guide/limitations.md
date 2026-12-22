@@ -524,7 +524,8 @@ still follow 7.0 and are moving to master
   but the kernel's own names there (`/dev/null` and the like) can be
   neither removed nor renamed, nor replaced by a rename (`EPERM`), where
   Linux's root may. A character or block device node is `EPERM` there as
-  elsewhere.
+  elsewhere. A new devtmpfs mount holds the same names, the kernel's and
+  root's, as it is `/dev`'s superblock mounted again.
 - **Changing the generated files, in part**: `/dev`, its devices and its
   links keep a new mode, owner and modification time for the whole machine,
   as devtmpfs's inodes do, and a pseudo-terminal's slave keeps its own.
@@ -2046,11 +2047,7 @@ still follow 7.0 and are moving to master
 - **mount and umount2, in part**: `mount` makes only tmpfs, BPF and proc
   file systems and bind mounts, and mounts the kernel's own devtmpfs again;
   any other type is `ENODEV`, as from a kernel without it, for `fsopen`
-  too. `nosymfollow` on a proc file system, on a new devtmpfs or on a bind
-  mount of what is generated in `/proc` or `/dev` (or with `mount_setattr`
-  on a tree that has one) is `EOPNOTSUPP`, which is being implemented:
-  Linux mounts it, and every link a walk meets there, the magic links of
-  `/proc` too, is `ELOOP`. A proc file system may be mounted, or moved
+  too. A proc file system may be mounted, or moved
   with `move_mount`, on the generated `/proc` itself. Once Linux's checks
   before them pass, any other mount on or a move of the generated `/proc` or
   `/dev` (or a file in them, but for `/dev/shm` and what is below it),

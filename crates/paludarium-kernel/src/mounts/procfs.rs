@@ -3,7 +3,6 @@
 //! before the mount is made, and the mount itself, whose files are those of
 //! the kernel's own `/proc` ([`crate::files::proc_root`]).
 use paludarium_types::Errno;
-use paludarium_vfs::mount_flags as mnt;
 
 use super::{Refused, Value, common_flag};
 use crate::proc_mounts::{
@@ -181,9 +180,7 @@ impl Procfs {
     /// there, whose locked flags the new one keeps, and whose locks it
     /// takes (`mount_too_revealing`, `EPERM`); then, as for a tmpfs, a
     /// target that takes a mount ([`super::lock_mount`]), the caller's
-    /// mounts (`EINVAL`) and a directory (`ENOTDIR`). The new mount's files
-    /// are the kernel's own `/proc`'s, whose links its own walks follow, so
-    /// one with `nosymfollow` is not supported (`EOPNOTSUPP`).
+    /// mounts (`EINVAL`) and a directory (`ENOTDIR`).
     pub(super) fn mount(
         self,
         c: &Context<'_>,
@@ -204,9 +201,6 @@ impl Procfs {
         }
         if !crate::files::mounts_directory(c, target)? {
             return Err(Errno::ENOTDIR);
-        }
-        if mount_flags & mnt::NOSYMFOLLOW != 0 {
-            return Err(Errno::EOPNOTSUPP);
         }
         let read_only = self.read_only(sb_flags);
         let options = self.applied(Options::default(), false)?;
@@ -243,9 +237,8 @@ impl Procfs {
             .ok_or(Errno::EPERM)
     }
     /// `fsmount` of the context's superblock with the mount flags
-    /// `mount_flags`: `mount_too_revealing` (`EPERM`), then, as for
-    /// `mount`, one with `nosymfollow` is not supported (`EOPNOTSUPP`); the
-    /// mount in a detached tree of its own, its path, the pin that keeps it
+    /// `mount_flags`: `mount_too_revealing` (`EPERM`), then the mount in a
+    /// detached tree of its own, its path, the pin that keeps it
     /// and its ID.
     pub(super) fn fsmount(
         self,
@@ -253,9 +246,6 @@ impl Procfs {
         mount_flags: u32,
     ) -> Result<(Vec<u8>, paludarium_vfs::MountPin, u64), Errno> {
         let locks = Self::revealing(c, mount_flags)?;
-        if mount_flags & mnt::NOSYMFOLLOW != 0 {
-            return Err(Errno::EOPNOTSUPP);
-        }
         let read_only = self.read_only(0);
         let pid = c.group.namespaces(c.tid).pid.clone();
         let options = self.applied(Options::default(), false)?;

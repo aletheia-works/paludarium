@@ -2507,7 +2507,9 @@ pub(crate) fn named_at(c: &Context<'_>, name: u64) -> Result<FileStat, Errno> {
 /// `/proc/self/exe`, `/dev/fd`) before its last component taken to where it
 /// leads ([`through_magic_links`]).
 pub(crate) fn path(c: &Context<'_>, addr: u64) -> Result<Vec<u8>, Errno> {
-    through_magic_links(c, string(c, addr)?)
+    let p = string(c, addr)?;
+    no_generated_link_followed(c, AT_FDCWD, &p, false)?;
+    through_magic_links(c, p)
 }
 /// [`path`] for a call that makes or removes the last name (or, for
 /// `rename`, takes it away): only the magic links before it are jumped
@@ -2519,6 +2521,7 @@ fn name_path(c: &Context<'_>, addr: u64) -> Result<Vec<u8>, Errno> {
 }
 /// [`name_path`] of the path `p`.
 fn through_to_name(c: &Context<'_>, p: Vec<u8>) -> Result<Vec<u8>, Errno> {
+    no_generated_link_followed(c, AT_FDCWD, &p, false)?;
     let end = p
         .iter()
         .rposition(|&b| b != b'/')
@@ -2615,6 +2618,81 @@ fn through_magic_links(c: &Context<'_>, mut p: Vec<u8>) -> Result<Vec<u8>, Errno
         p = next;
     }
     Err(Errno(40)) // ELOOP
+}
+/// `ELOOP` for a walk of `raw` from `dir` that follows a link the kernel
+/// makes (`/proc/self`, `/dev/fd`, a process's magic links) on a
+/// `nosymfollow` mount: one on the way, and the last one with `follow` or a
+/// trailing slash, as Linux's `pick_link` refuses a link by its own mount.
+/// A symbolic link elsewhere that leads there is followed first, as the
+/// walk follows it; what the walk fails at is left for the call to find.
+fn no_generated_link_followed(
+    c: &Context<'_>,
+    dir: u64,
+    raw: &[u8],
+    follow: bool,
+) -> Result<(), Errno> {
+    const LINK: u32 = 0o120000;
+    let namespaced = c.files.namespaced();
+    if !namespaced.generated_nosymfollow() {
+        return Ok(());
+    }
+    let Ok(p) = c.files.named(dir, raw.to_vec()) else {
+        return Ok(());
+    };
+    let follow = follow || raw.last() == Some(&b'/');
+    let root = c.files.root();
+    // Where each name ends.
+    let ends: Vec<usize> = (1..=p.len())
+        .filter(|&i| p[i - 1] != b'/' && (i == p.len() || p[i] == b'/'))
+        .collect();
+    let view = crate::proc_mounts::current();
+    let refused = ends.iter().enumerate().any(|(n, &end)| {
+        if n + 1 == ends.len() && !follow {
+            return false;
+        }
+        // The file a walk reached there, where a symbolic link on the way
+        // into `/proc` or `/dev` led ([`into_generated`]).
+        let reached = into_generated(&*c.files.fs(), &p[..end], true);
+        let at = generated_mount_at(&namespaced, &root, reached.as_deref().unwrap_or(&p[..end]));
+        let Some(at) = at.filter(|at| at.flags & paludarium_vfs::mount_flags::NOSYMFOLLOW != 0)
+        else {
+            return false;
+        };
+        crate::proc_mounts::enter(crate::proc_mounts::View::of(at.instance, at.kept.as_ref()));
+        let link = generated_stat(c, &at.file, false)
+            .ok()
+            .flatten()
+            .is_some_and(|(stat, ..)| stat.mode & 0o170000 == LINK);
+        crate::proc_mounts::restore(view.clone());
+        link
+    });
+    if refused {
+        return Err(Errno(40)); // ELOOP
+    }
+    Ok(())
+}
+/// The mount a walk of `p` finds a file the kernel makes on, and the file:
+/// below the kernel's own `/proc` and `/dev`, which show none of their
+/// names to a walk, the names after the last place it found.
+fn generated_mount_at(
+    namespaced: &paludarium_vfs::NamespacedFs,
+    root: &[u8],
+    p: &[u8],
+) -> Option<paludarium_vfs::GeneratedAt> {
+    if let Some(at) = namespaced.generated_mount_in(root, p, true) {
+        return Some(at);
+    }
+    let (at, rest) = (1..p.len())
+        .rev()
+        .filter(|&i| p[i] == b'/')
+        .find_map(|i| Some((namespaced.generated_mount_in(root, &p[..i], true)?, &p[i..])))?;
+    let dots = rest
+        .split(|&b| b == b'/')
+        .any(|name| name == b"." || name == b"..");
+    (!dots).then(|| paludarium_vfs::GeneratedAt {
+        file: [&at.file[..], rest].concat(),
+        ..at
+    })
 }
 /// The path a walk that follows a link in `/proc` to `target` goes on
 /// at: none for failfs's root, which refuses the jump (`EOPNOTSUPP`, its
@@ -2799,6 +2877,7 @@ fn lookup(
     raw: Vec<u8>,
     follow: bool,
 ) -> Result<(Vec<u8>, crate::permissions::Found), Errno> {
+    no_generated_link_followed(c, dir, &raw, follow)?;
     let p = relative_through_magic_links(c, &raw, c.files.path(dir, raw.clone())?)?;
     no_dev_link_from_failfs(c, &p, follow)?;
     jumped_links_within_limit(c, &p, follow)?;
@@ -2996,6 +3075,7 @@ fn change_generated_file(
 /// file it shows, as `mount` and `umount2` find a mount
 /// ([`Files::named`]).
 fn lookup_named(c: &Context<'_>, dir: u64, raw: Vec<u8>, follow: bool) -> Result<Vec<u8>, Errno> {
+    no_generated_link_followed(c, dir, &raw, follow)?;
     let p = relative_through_magic_links(c, &raw, c.files.named(dir, raw.clone())?)?;
     jumped_links_within_limit(c, &p, follow)?;
     let credentials = &c.process.credentials;
@@ -3863,6 +3943,7 @@ fn access(c: &Context<'_>, dir: u64, ptr: u64, mode: u64, flags: u64) -> Result<
         let d = c.files.descriptor(dir)?;
         (d.file.stat()?, d.path, false)
     } else {
+        no_generated_link_followed(c, dir, &raw, follow)?;
         let p = relative_through_magic_links(c, &raw, c.files.path(dir, raw.clone())?)?;
         jumped_links_within_limit(c, &p, follow)?;
         crate::permissions::may_follow_links(c.files, &creds, dir, &raw, follow)?;
@@ -11627,6 +11708,7 @@ pub(crate) fn open_with(
     no_dev_link_from_failfs(c, &p, flags & 0o400000 == 0)?;
     // `O_CREAT | O_EXCL` follows no last link, as `O_NOFOLLOW` does not.
     let excl = flags & 0o300 == 0o300;
+    no_generated_link_followed(c, dir, &raw, flags & 0o400000 == 0 && !excl)?;
     jumped_links_within_limit(c, &p, flags & 0o400000 == 0 && !excl)?;
     // A file the kernel generates, through a bind mount of it: its own
     // path, and the place its link in `/proc/self/fd` names.
@@ -13834,6 +13916,7 @@ pub(crate) fn exec_program(
         return program_of(c.files, descriptor_followed(c.files, held)?);
     }
     let follow = flags & AT_SYMLINK_NOFOLLOW == 0;
+    no_generated_link_followed(c, dir, raw, follow)?;
     let path = match exec_jumped(c, dir, raw, follow)? {
         Some(path) => path,
         None => c.files.path(dir, raw.to_vec())?,

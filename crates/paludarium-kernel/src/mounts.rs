@@ -15,8 +15,7 @@
 //! working directories of the processes along. Read-only mounts and
 //! superblocks refuse writes (`EROFS`, in the calls that write). What it
 //! does not do yet gives `EOPNOTSUPP` once Linux's checks before it have
-//! passed: `MS_NOSYMFOLLOW` on a mount of files the kernel generates, a
-//! mount on or a move of `/proc` or `/dev`, which hold them (a bind mount of
+//! passed: a mount on or a move of `/proc` or `/dev`, which hold them (a bind mount of
 //! a file or a directory there shows it), and a move of a mount from
 //! start-up that the lower filesystem shows. It also makes BPF file systems
 //! ([`bpffs`]). Any other file system type is `ENODEV`, as from a kernel
@@ -1234,9 +1233,6 @@ fn new_devtmpfs(
     }
     if !crate::files::mounts_directory(c, target)? {
         return Err(Errno::ENOTDIR);
-    }
-    if mount_flags & mnt::NOSYMFOLLOW != 0 {
-        return Err(Errno::EOPNOTSUPP);
     }
     let root = crate::files::devtmpfs_root(c, mount_flags)?;
     let source = source.unwrap_or_else(|| b"none".to_vec());

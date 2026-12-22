@@ -3265,7 +3265,10 @@ master の動作を確かめており、本物のカーネルとは比べてい�
   （`/proc/self/fd`）は、そこのファイルへ今までどおり届きます。`mount` とマウントし直し
   （`MS_NOSYMFOLLOW`）、`fsmount` と `mount_setattr`（`MOUNT_ATTR_NOSYMFOLLOW`）で
   付けられます。バインドマウントとマウント名前空間の写しはそれを受け継ぎます。権限の
-  弱い名前空間が外せないフラグには入りません。
+  弱い名前空間が外せないフラグには入りません。カーネルが作るファイルにも付けられます。
+  proc ファイルシステム、マウントし直した `/proc` や `/dev`、それらのバインドマウント、
+  新しい devtmpfs では、そこのリンク（`/proc/self`、`/proc/mounts`、`/dev/fd`、
+  `/dev/stdin`、プロセスの `cwd`・`exe`・`root`・`fd` のリンク）もたどりません。
 
 - `noexec` のマウントは、Linux の `path_noexec` と同じく何も実行しません。そこにある
   プログラム、スクリプトのインタープリター、ELF のインタープリターの `execve` は、許可の

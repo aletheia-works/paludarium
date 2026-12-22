@@ -195,6 +195,11 @@ pub(crate) fn enter(view: Option<Arc<View>>) {
         CURRENT.with(|current| *current.borrow_mut() = view);
     }
 }
+/// Takes `view` back as the running system call's proc file system, none
+/// too: the one it had before a look ahead entered another.
+pub(crate) fn restore(view: Option<Arc<View>>) {
+    CURRENT.with(|current| *current.borrow_mut() = view);
+}
 /// A new system call starts with the kernel's own `/proc`, and has reached
 /// no file of the kernel's through a mount.
 pub(crate) fn reset() {

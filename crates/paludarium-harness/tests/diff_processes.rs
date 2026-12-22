@@ -770,6 +770,8 @@ mod linux {
         // Mounts, confines itself and marks files for fanotify.
         exec_check => ("exec-check", "exec-check", root),
         exec_fault => ("exec-fault", "process"),
+        // Marks files for fanotify's permission events.
+        exec_lease_order => ("exec-lease-order", "exec-lease-order", root),
         exec_thread => ("exec-thread", "process"),
         exit_signal => ("exit-signal", "wait-clone"),
         // Only master has FD_FAILFS_ROOT (cdf930a00949); one child runs as

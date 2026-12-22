@@ -154,15 +154,15 @@ pub(crate) struct Closing {
     device: u64,
     node: FileStat,
     writing: bool,
-    /// Exec's open waits for fanotify's answers to its permission events
-    /// ([`Self::release_through`]): its `IN_OPEN` is held back, and a
-    /// denied one tells no close.
+    /// Exec's open waits for its leases' holders and for fanotify's answers
+    /// to its permission events ([`Self::release_through`]): its `IN_OPEN`
+    /// is held back, and one never made or denied tells no close.
     held: AtomicBool,
     /// Its reads ask `FAN_ACCESS_PERM`, as a group's mark wanted it when
     /// exec opened the file (`FMODE_FSNOTIFY_ACCESS_PERM`).
     access_perm: bool,
     /// How many of exec's permission events had been asked once its open's
-    /// were ([`Self::release_through`]).
+    /// were ([`Self::release_through`]): 0 if it asked none.
     opened_at: usize,
     /// The reads that wait for those answers, each as how many had been
     /// asked once its own was, and whether it read any byte (`IN_ACCESS`).
@@ -280,19 +280,24 @@ impl Closing {
     }
     /// `fsnotify_open_perm_and_set_mode` of exec's open (`__FMODE_EXEC`):
     /// `FAN_OPEN_EXEC_PERM`, then `FAN_OPEN_PERM`, and whether its reads ask
-    /// `FAN_ACCESS_PERM`; then its `IN_OPEN` with `FS_OPEN_EXEC`, held back
-    /// while any is asked, until [`Self::release`].
+    /// `FAN_ACCESS_PERM`. Its `IN_OPEN` with `FS_OPEN_EXEC` is held back
+    /// until [`Self::exec_opened`].
     fn ask_exec(&mut self) {
         let asked = crate::fanotify::asked();
         self.tell(crate::fanotify::OPEN_EXEC_PERM);
         self.tell(crate::fanotify::OPEN_PERM);
-        self.opened_at = crate::fanotify::asked();
-        self.access_perm = crate::fanotify::probing(|| self.tell(crate::fanotify::ACCESS_PERM));
         if crate::fanotify::asked() > asked {
-            self.held = AtomicBool::new(true);
-        } else {
-            self.tell(OPEN | crate::fanotify::OPEN_EXEC);
+            self.opened_at = crate::fanotify::asked();
         }
+        self.access_perm = crate::fanotify::probing(|| self.tell(crate::fanotify::ACCESS_PERM));
+        self.held = AtomicBool::new(true);
+    }
+    /// Exec's open is made, its leases broken: tells its `IN_OPEN`, unless it
+    /// waits for the answers to what the open asked, which are not in yet
+    /// when not `answered` ([`Self::release_through`]). One dropped before
+    /// this was never opened, and tells no close.
+    pub(crate) fn exec_opened(&self, answered: bool) {
+        self.release_through(if answered { usize::MAX } else { 0 });
     }
     /// Tells what an open held back, once `through` of exec's permission
     /// events were let through: its `IN_OPEN` when its open's were, even

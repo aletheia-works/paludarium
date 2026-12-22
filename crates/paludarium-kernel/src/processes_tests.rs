@@ -3361,6 +3361,63 @@ mod exec {
         }
     }
     #[test]
+    fn exec_asks_a_files_open_before_it_breaks_its_lease() {
+        const WRITE_LEASE: u64 = 1;
+        let mut linker = paludarium_loader::testing::tiny_exec(&[0x90], b"");
+        linker[16] = 3;
+        let via_ld = asks_for(b"/ld\0");
+        let (mut k, mut t, m) = with_scripts(&[
+            ("/ok", &via_ld),
+            ("/ld", &linker),
+            ("/script", b"#!/child\n"),
+        ]);
+        // The breaks' SIGIO stays pending.
+        t.state.signal_mask |= 1 << (29 - 1);
+        let name = DATA + 0x200;
+        for (leased, runs) in [
+            (&b"/child"[..], &b"/child"[..]),
+            (b"/child", b"/script"),
+            (b"/script", b"/script"),
+            (b"/ok", b"/ok"),
+            (b"/ld", b"/ok"),
+        ] {
+            // FAN_OPEN_EXEC_PERM, then FAN_OPEN_PERM.
+            for event in [0x4_0000, 0x1_0000] {
+                let what = format!("{} {event:#x}", leased.escape_ascii());
+                let fd = open(&mut k, &mut t, &m, leased, 0);
+                assert!(fd < 1024, "{fd:#x}");
+                let lease = [fd, 1024, WRITE_LEASE, 0, 0, 0];
+                assert_eq!(syscall(&mut k, &mut t, &m, 72, lease), 0);
+                // FAN_CLASS_CONTENT | FAN_NONBLOCK, and inotify's IN_NONBLOCK.
+                let fan = syscall(&mut k, &mut t, &m, 300, [0x6, 0, 0, 0, 0, 0]);
+                let mark = [fan, 1, event, -100i64 as u64, name, 0];
+                assert_eq!(syscall(&mut k, &mut t, &m, 301, mark), 0, "{what}");
+                let watch = syscall(&mut k, &mut t, &m, 294, [0o4000, 0, 0, 0, 0, 0]);
+                // IN_OPEN | IN_CLOSE_NOWRITE.
+                let all = [watch, name, 0x30, 0, 0, 0];
+                assert!(syscall(&mut k, &mut t, &m, 254, all) < 1024);
+                // A child already killed waits for no answer.
+                let (mut c, mut ct, cm) = fork(&mut k, &mut t, &m);
+                let kill = [u64::from(ct.tid), 9, 0, 0, 0, 0];
+                assert_eq!(syscall(&mut c, &mut ct, &cm, 62, kill), 0);
+                assert_eq!(
+                    run(&mut c, &mut ct, &cm, runs),
+                    Errno(4).to_syscall_return(),
+                    "{what}"
+                );
+                let kept = syscall(&mut k, &mut t, &m, 72, [fd, 1025, 0, 0, 0, 0]);
+                assert_eq!(kept, WRITE_LEASE, "{what}");
+                // The open never made tells neither itself nor a close.
+                let told = syscall(&mut k, &mut t, &m, 0, [watch, DATA, 4096, 0, 0, 0]);
+                assert_eq!(told, Errno::EAGAIN.to_syscall_return(), "{what}");
+                finish(&mut c, &mut ct, &cm, ExitStatus::Exited(0));
+                for fd in [watch, fan, fd] {
+                    assert_eq!(syscall(&mut k, &mut t, &m, 3, [fd, 0, 0, 0, 0, 0]), 0);
+                }
+            }
+        }
+    }
+    #[test]
     fn a_memfds_own_descriptor_is_no_writer_but_one_opened_again_is() {
         let (mut k, mut t, m) = exec_setup();
         let image = paludarium_loader::testing::tiny_exec(&[0x90], b"");
@@ -9146,6 +9203,27 @@ mod shm {
             syscall(&mut k, &mut t, &m, 59, [DATA, 0, 0, 0, 0, 0]),
             e(Errno::ENOMEM)
         );
+        // It is refused before the arguments and the environment are read,
+        // of a check too, but once the file is found.
+        for [name, argv, envp, flags, error] in [
+            [DATA, 8, 0, 0, 12],
+            [DATA, 0, 8, 0, 12],
+            [DATA, 8, 0, 0x1_0000, 12],
+            [DATA, 0, 0, 0x1_0000, 12],
+            [DATA + 2, 8, 0, 0, 2],
+        ] {
+            assert_eq!(
+                syscall(
+                    &mut k,
+                    &mut t,
+                    &m,
+                    322,
+                    [-100i64 as u64, name, argv, envp, flags, 0]
+                ),
+                e(Errno(error as i32)),
+                "{name:#x} {argv} {envp} {flags:#x}"
+            );
+        }
         // Room for one: the second page of the strings is refused.
         room(&mut k, &mut t, 2);
         assert_eq!(

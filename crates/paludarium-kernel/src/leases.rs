@@ -407,14 +407,26 @@ pub(crate) fn breaking<T>(
 
 /// Breaks the leases of `key` that an open the kernel makes to read it
 /// conflicts with (`do_open_execat` and `open_exec`), and waits for them with
-/// its read access counted.
-pub(crate) fn opening(c: &mut Context<'_>, key: Key) -> Result<(), Errno> {
+/// its read access counted. What exec has asked fanotify's groups until now,
+/// this open's events last, is answered first, as Linux asks each at once and
+/// an open's before its `break_lease`; `release` is given how many were let
+/// through. Whether any lease was broken, and so those events answered.
+pub(crate) fn opening(
+    c: &mut Context<'_>,
+    key: Key,
+    release: &dyn Fn(usize),
+) -> Result<bool, Errno> {
     let caches = Arc::clone(&c.files.caches);
     if !leases(&caches).iter().any(|l| l.conflicts(key, false)) {
-        return Ok(());
+        return Ok(false);
     }
     let _access = caches.read_access(key);
-    break_lease(c, key, 0)
+    let pending = crate::fanotify::asked_so_far();
+    let (through, answered) = crate::fanotify::answers_through(c, pending);
+    release(through);
+    answered?;
+    break_lease(c, key, 0)?;
+    Ok(true)
 }
 
 /// `__break_lease` of the leases of `key` that an open with `flags`

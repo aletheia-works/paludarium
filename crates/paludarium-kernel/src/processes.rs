@@ -6572,9 +6572,7 @@ impl Kernel {
             return Ok(());
         };
         let (through, answered) = self.permission_answers(thread, mem, Some(gathering.finish()));
-        for opened in opens.0.iter().flatten().chain(exe) {
-            opened.release_through(through);
-        }
+        opens.release_through(through, exe);
         answered.map(drop)
     }
     /// Closes what exec closed, as Linux's `__fput` does on the way back to
@@ -6730,10 +6728,9 @@ impl Kernel {
                 let creds = &c.process.credentials;
                 let (program, readable) =
                     crate::permissions::exec(c.files, creds, dir, &raw, &path)?;
-                break_leases_at(&mut c, &path)?;
-                opens
-                    .0
-                    .push(exec_opened(&self.files, &path, reported_open()));
+                let open = exec_open(c.files, &path, reported_open());
+                let key = leased_at(c.files, &path);
+                opens.open(&mut c, open, key)?;
                 opened = deny_writes(&self.files, &path)?;
                 let unread = unread_by(&program, readable);
                 (
@@ -6753,15 +6750,15 @@ impl Kernel {
                 let creds = &c.process.credentials;
                 let (stat, readable, device) =
                     check_held(c.files, creds, &file, removed.as_deref())?;
-                c.break_leases((device, stat.inode))?;
                 // `do_open_execat` opens the descriptor's file again.
-                opens.0.push(crate::inotify::Closing::of_handle(
-                    &self.files.caches,
-                    &self.files.fs(),
+                let open = crate::inotify::Closing::of_handle(
+                    &c.files.caches,
+                    &c.files.fs(),
                     &file,
                     device,
                     &stat,
-                ));
+                );
+                opens.open(&mut c, open, Some((device, stat.inode)))?;
                 let denied = self.files.caches.deny_write_access((device, stat.inode))?;
                 let unread = unread_by(&stat, readable);
                 (
@@ -6772,6 +6769,10 @@ impl Kernel {
                 )
             }
         };
+        // `alloc_bprm`, before anything of the arguments is read.
+        if !self.stack_page_charged(thread, 0) {
+            return Err(Errno::ENOMEM);
+        }
         // `do_execveat_common`: the pointers are counted, which with the
         // caller's RLIMIT_STACK bound the strings (`bprm_stack_limits`),
         // and then its name, the environment and the arguments are copied
@@ -6972,26 +6973,39 @@ impl Kernel {
         envp: &[Vec<u8>],
         execfn: &[u8],
     ) -> Option<Errno> {
-        const CAP_SYS_ADMIN: u64 = 1 << 21;
         let strings = paludarium_loader::argument_pages(argv, envp, execfn).ok()?;
-        let admin = thread.state.credentials.capable(CAP_SYS_ADMIN);
         let committed = std::cell::OnceCell::new();
-        let refused = (0..strings.max(1)).find(|&taken| {
-            let committed = || {
-                committed
-                    .get_or_init(|| self.processes.committed_pages())
-                    .saturating_add(taken)
-            };
-            !self
-                .processes
-                .overcommit_counted(taken, admin, committed)
-                .take(1)
-        })?;
+        let refused = (0..strings.max(1))
+            .find(|&taken| !self.stack_page_counted(thread, taken, &committed))?;
         Some(if refused == 0 {
             Errno::ENOMEM
         } else {
             Errno(7)
         })
+    }
+    /// Whether overcommit lets a new image have one more page of its stack
+    /// than the `taken` it has.
+    fn stack_page_charged(&self, thread: &Thread, taken: u64) -> bool {
+        self.stack_page_counted(thread, taken, &std::cell::OnceCell::new())
+    }
+    /// [`Self::stack_page_charged`], with the machine's `committed` pages
+    /// counted at most once for all the pages asked of.
+    fn stack_page_counted(
+        &self,
+        thread: &Thread,
+        taken: u64,
+        committed: &std::cell::OnceCell<u64>,
+    ) -> bool {
+        const CAP_SYS_ADMIN: u64 = 1 << 21;
+        let admin = thread.state.credentials.capable(CAP_SYS_ADMIN);
+        let committed = || {
+            committed
+                .get_or_init(|| self.processes.committed_pages())
+                .saturating_add(taken)
+        };
+        self.processes
+            .overcommit_counted(taken, admin, committed)
+            .take(1)
     }
     /// The rest of exec, once the program is known: `raw` is its name,
     /// `path` names the process, and `loaded` is what loads, unless `image`
@@ -7157,14 +7171,16 @@ impl Kernel {
                     let creds = &c.process.credentials;
                     let (stat, may_read, device) =
                         check_held(c.files, creds, &file, removed.as_deref())?;
-                    c.break_leases((device, stat.inode))?;
-                    let closing = Arc::new(Mutex::new(crate::inotify::Closing::of_handle(
+                    let open = crate::inotify::Closing::of_handle(
                         &c.files.caches,
                         &c.files.fs(),
                         &file,
                         device,
                         &stat,
-                    )));
+                    );
+                    let exe = failing.exe.as_ref().and_then(|exe| exe.opened());
+                    opens.open_loader(&mut c, open.as_ref(), Some((device, stat.inode)), exe)?;
+                    let closing = Arc::new(Mutex::new(open));
                     failing.interpreters.push(Arc::clone(&closing));
                     drop(c.files.caches.deny_write_access((device, stat.inode))?);
                     let limit = mem.memory_meter().map_or(u64::MAX, |m| m.max());
@@ -7204,12 +7220,15 @@ impl Kernel {
                 name,
                 &path,
             )?;
-            break_leases_at(&mut c, &path)?;
+            let open = exec_open(c.files, &path, report);
+            let key = leased_at(c.files, &path);
+            let exe = failing.exe.as_ref().and_then(|exe| exe.opened());
+            opens.open_loader(&mut c, open.as_ref(), key, exe)?;
             // Its mappings keep the open, which closes with the last of them
             // (`vm_file`), before they let go of the file. Opened before its
             // denial of writes is taken, it tells its open and close even
             // when that fails (`ETXTBSY`).
-            let closing = Arc::new(Mutex::new(exec_opened(c.files, &path, report)));
+            let closing = Arc::new(Mutex::new(open));
             failing.interpreters.push(Arc::clone(&closing));
             // Denied only while it loads, as `load_elf_binary` gives it back.
             drop(deny_writes(c.files, &path)?);
@@ -7250,9 +7269,7 @@ impl Kernel {
         let (through, answered) = self.permission_answers(thread, mem, pending);
         // The program's own open, which its denial of writes holds.
         let exe = failing.exe.as_ref().and_then(|exe| exe.opened());
-        for opened in opens.0.iter().flatten().chain(exe) {
-            opened.release_through(through);
-        }
+        opens.release_through(through, exe);
         for interpreter in &failing.interpreters {
             if let Some(opened) = &*interpreter.lock().unwrap_or_else(PoisonError::into_inner) {
                 opened.release_through(through);
@@ -7756,8 +7773,13 @@ pub(crate) trait ExecFiles {
     /// The file an interpreter's name leads to.
     fn find(&self, name: &[u8]) -> Result<crate::files::Program, Errno>;
     /// Breaks the leases of the file `key` that exec's open of it to read
-    /// conflicts with, and waits for them ([`crate::leases::opening`]).
-    fn break_leases(&mut self, key: crate::page_cache::Key) -> Result<(), Errno>;
+    /// conflicts with, and waits for them ([`crate::leases::opening`]):
+    /// whether it did.
+    fn break_leases(
+        &mut self,
+        key: crate::page_cache::Key,
+        release: &dyn Fn(usize),
+    ) -> Result<bool, Errno>;
 }
 impl ExecFiles for crate::syscalls::Context<'_> {
     fn files(&self) -> &crate::files::Files {
@@ -7769,22 +7791,23 @@ impl ExecFiles for crate::syscalls::Context<'_> {
     fn find(&self, name: &[u8]) -> Result<crate::files::Program, Errno> {
         crate::files::exec_interpreter(self, name)
     }
-    fn break_leases(&mut self, key: crate::page_cache::Key) -> Result<(), Errno> {
-        crate::leases::opening(self, key)
+    fn break_leases(
+        &mut self,
+        key: crate::page_cache::Key,
+        release: &dyn Fn(usize),
+    ) -> Result<bool, Errno> {
+        crate::leases::opening(self, key, release)
     }
 }
-/// [`ExecFiles::break_leases`] of the file at `path`, before exec's open of
-/// it is told of and denies writes to it (`do_dentry_open`'s `break_lease`).
-fn break_leases_at(c: &mut dyn ExecFiles, path: &[u8]) -> Result<(), Errno> {
-    let files = c.files();
+/// The file at `path`, for [`ExecFiles::break_leases`], when any file has a
+/// lease. It finds the file by its path again, as [`deny_writes`] does: a
+/// rename between the two may break another file's leases.
+fn leased_at(files: &crate::files::Files, path: &[u8]) -> Option<crate::page_cache::Key> {
     if !crate::leases::any(&files.caches) {
-        return Ok(());
+        return None;
     }
-    let Ok(stat) = files.fs().metadata(path, true) else {
-        return Ok(());
-    };
-    let key = (files.fs().device(path), stat.inode);
-    c.break_leases(key)
+    let stat = files.fs().metadata(path, true).ok()?;
+    Some((files.fs().device(path), stat.inode))
 }
 /// A file exec runs on its way to the program: one a path names, or one only
 /// a descriptor holds (a memfd, a removed file), which an interpreter's name
@@ -7822,9 +7845,10 @@ fn take_interpreter(
                 name,
                 &loaded,
             )?;
-            break_leases_at(c, &loaded)?;
+            let open = exec_open(c.files(), &loaded, reported_open());
+            let key = leased_at(c.files(), &loaded);
+            opens.open(c, open, key)?;
             let files = c.files();
-            opens.0.push(exec_opened(files, &loaded, reported_open()));
             drop(deny_writes(files, &loaded)?);
             *unread = unread_by(&program, may_read);
             Ok((Running::Path(loaded), Some(program)))
@@ -7837,15 +7861,16 @@ fn take_interpreter(
         } => {
             let (stat, may_read, device) =
                 check_held(c.files(), c.credentials(), &file, removed.as_deref())?;
-            c.break_leases((device, stat.inode))?;
             let files = c.files();
-            opens.0.push(crate::inotify::Closing::of_handle(
+            let open = crate::inotify::Closing::of_handle(
                 &files.caches,
                 &files.fs(),
                 &file,
                 device,
                 &stat,
-            ));
+            );
+            opens.open(c, open, Some((device, stat.inode)))?;
+            let files = c.files();
             let denied = Box::new(files.caches.deny_write_access((device, stat.inode))?);
             *unread = unread_by(&stat, may_read);
             let running = Running::Held {
@@ -7946,6 +7971,44 @@ pub(crate) struct ExecOpens(
     std::cell::Cell<crate::io_accounting::Io>,
 );
 impl ExecOpens {
+    /// Makes `open`, exec's open of the file `key`, once its leases are
+    /// broken: only then is it told of.
+    fn open(
+        &mut self,
+        c: &mut dyn ExecFiles,
+        open: Option<crate::inotify::Closing>,
+        key: Option<crate::page_cache::Key>,
+    ) -> Result<(), Errno> {
+        self.open_loader(c, open.as_ref(), key, None)?;
+        self.0.push(open);
+        Ok(())
+    }
+    /// [`Self::open`] of a program's ELF interpreter, which is not kept
+    /// here, as the program's own `exe` no longer is.
+    fn open_loader(
+        &self,
+        c: &mut dyn ExecFiles,
+        open: Option<&crate::inotify::Closing>,
+        key: Option<crate::page_cache::Key>,
+        exe: Option<&crate::inotify::Closing>,
+    ) -> Result<(), Errno> {
+        let release = |through| self.release_through(through, exe);
+        let answered = match key {
+            Some(key) => c.break_leases(key, &release)?,
+            None => false,
+        };
+        if let Some(open) = open {
+            open.exec_opened(answered);
+        }
+        Ok(())
+    }
+    /// Tells what these opens and the program's, `exe`, held back
+    /// ([`crate::inotify::Closing::release_through`]).
+    fn release_through(&self, through: usize, exe: Option<&crate::inotify::Closing>) {
+        for opened in self.0.iter().flatten().chain(exe) {
+            opened.release_through(through);
+        }
+    }
     /// Counts a `kernel_read` that read `got` bytes, as `__kernel_read`
     /// counts each read it makes, failing or not.
     fn read(&self, got: usize) {
@@ -8008,11 +8071,12 @@ fn program_capabilities(
     }
 }
 
-/// Tells inotify of exec's open of the file at `path` (`IN_OPEN`, fanotify's
-/// `FAN_OPEN` with `FAN_OPEN_EXEC`), and gives
-/// what tells it of the file's read and its close: none for a file that
-/// cannot be looked at, or when the open is not the guest's (`report`).
-fn exec_opened(
+/// Exec's open of the file at `path`, whose permission events it asks: what
+/// tells inotify of it (`IN_OPEN`, fanotify's `FAN_OPEN` with
+/// `FAN_OPEN_EXEC`) once it is made ([`ExecOpens::open`]), and of the
+/// file's read and its close: none for a file that cannot be looked at, or
+/// when the open is not the guest's (`report`).
+fn exec_open(
     files: &crate::files::Files,
     path: &[u8],
     report: bool,

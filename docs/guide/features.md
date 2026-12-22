@@ -938,7 +938,8 @@ kernel.
   no end) downgrades or removes the lease itself, `O_NONBLOCK` gives
   `EWOULDBLOCK` instead, and a signal ends the wait (`ERESTARTSYS`). So do
   the opens `execve` makes to read a program, a script and their
-  interpreters, before their `IN_OPEN` and before they find the file open
+  interpreters, once that file's `FAN_OPEN_EXEC_PERM` and `FAN_OPEN_PERM`
+  are allowed, before their `IN_OPEN` and before they find the file open
   for writing (`ETXTBSY`), and the open of the descriptor a fanotify event
   is read with, by the flags `fanotify_init` was given: its error is the
   read's, and the event is gone, or with `FAN_REPORT_FD_ERROR` the
@@ -7016,8 +7017,8 @@ kernel.
   master weighs them (see [limitations](./limitations)): a growth refused
   leaves the fault to `SIGSEGV`. `execve` charges the
   new image while the old one is still charged up to its point of no
-  return: the stack's first page (`ENOMEM`), then each page more its
-  strings take (`E2BIG`); past it, the old image is given back unless
+  return: the stack's first page (`ENOMEM`), before its arguments
+  are read, then each page more its strings take (`E2BIG`); past it, the old image is given back unless
   another process (a `vfork` parent) still uses it, and the stack's 128 KiB,
   the segments and the heap refused end the process by `SIGSEGV`.
   `overcommit_ratio` (50 at first) and

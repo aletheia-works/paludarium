@@ -1088,8 +1088,15 @@ static int case_hangup(void) {
             setpgid(0, 0);
             struct sigaction action = {.sa_handler = on_hangup};
             sigaction(SIGHUP, &action, NULL);
+            /* Blocked until it waits: one that came between the check and
+               the wait would leave it waiting for good. */
+            sigset_t hangup, none;
+            sigemptyset(&hangup);
+            sigaddset(&hangup, SIGHUP);
+            sigemptyset(&none);
+            sigprocmask(SIG_BLOCK, &hangup, NULL);
             write(signals_pipe[1], "j", 1);
-            while (!hangups) pause();
+            while (!hangups) sigsuspend(&none);
             _exit(tcgetsid(s) < 0 ? errno : 0);
         }
         setpgid(job, job);

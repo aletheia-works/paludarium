@@ -8112,7 +8112,8 @@ master の動作を確かめており、本物のカーネルとは比べてい�
   オーバーフロー ID です。
 
 - 資源の上限は Linux の既定値（`RLIMIT_NOFILE` は 1024／4096、`RLIMIT_STACK` は
-  8 MiB／無制限など）から始まり、`fork` で受け継がれ、読み書きできます。ハードの
+  8 MiB／無制限など）から始まります。`RLIMIT_NPROC` と `RLIMIT_SIGPENDING` は 16384 で、
+  `sysinfo` が示す 4 GiB のマシンに Linux が許すスレッドの数の半分です。上限は `fork` で受け継がれ、読み書きできます。ハードの
   `RLIMIT_NOFILE` は `fs.nr_open`（最初は 1048576 で、root が `/proc/sys/fs/nr_open` で
   変えられます）まで、埋め込む側がそれより低い天井を決めたときはその値まで上げられます。ハードの上限を上げるには
   `CAP_SYS_RESOURCE` が必要です（`EPERM`）。ほかのスレッドへの `prlimit64` は、読むにも

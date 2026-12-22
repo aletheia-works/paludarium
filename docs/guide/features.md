@@ -9708,7 +9708,9 @@ kernel.
   ID for one it does not map.
 
 - Resource limits start at Linux's defaults (`RLIMIT_NOFILE` 1024/4096,
-  `RLIMIT_STACK` 8 MiB/unlimited, ...), are inherited on `fork` and can be
+  `RLIMIT_STACK` 8 MiB/unlimited, ...; `RLIMIT_NPROC` and
+  `RLIMIT_SIGPENDING` are 16384, half the threads Linux allows a machine
+  with the 4 GiB `sysinfo` reports), are inherited on `fork` and can be
   read and changed; the hard `RLIMIT_NOFILE` goes up to `fs.nr_open`
   (1048576 at first, which root may change through `/proc/sys/fs/nr_open`),
   or to a lower ceiling the embedder sets. Raising a hard limit

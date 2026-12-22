@@ -35,11 +35,16 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 /// The most a limit may be, which a new user namespace's are at first.
 pub(crate) const MOST: u64 = i32::MAX as u64;
-/// The first user namespace's limits on namespaces at first: half the
-/// threads that Linux lets a machine of the memory `sysinfo` reports have,
-/// which is as many as have their kernel stacks (16 KiB each) in an eighth
-/// of it.
-const FIRST: u64 = crate::syscalls::SYSINFO_RAM / (8 * (16 << 10)) / 2;
+/// Half the threads that Linux lets a machine with `ram` bytes of memory
+/// have, which is as many as have their kernel stacks (16 KiB each) in an
+/// eighth of it. The first user namespace's limits on namespaces start
+/// there, and so do the first process's `RLIMIT_NPROC` and
+/// `RLIMIT_SIGPENDING`.
+pub(crate) const fn half_the_threads(ram: u64) -> u64 {
+    ram / (8 * (16 << 10)) / 2
+}
+/// The first user namespace's limits on namespaces at first.
+const FIRST: u64 = half_the_threads(crate::syscalls::SYSINFO_RAM);
 
 /// What a user has a limited number of.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -209,5 +214,26 @@ impl Drop for Counted {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    /// What Linux 7.4 gave in a virtual machine of 1 to 12 GiB: `MemTotal`
+    /// (KiB) and the limits on processes, pending signals and namespaces,
+    /// all alike. Linux counts the memory free as it boots, some 10 MiB less
+    /// than `MemTotal` there, which is 38 of them.
+    #[test]
+    fn half_the_threads_follow_the_memory_as_linux_counts_them() {
+        for (kib, limit) in [
+            (973_552, 3764),
+            (2_004_212, 7790),
+            (3_999_220, 15_583),
+            (8_121_836, 31_687),
+            (12_238_316, 47_767),
+        ] {
+            assert_eq!(super::half_the_threads(kib << 10) - 38, limit, "{kib} KiB");
+        }
+        assert_eq!(super::FIRST, 16_384);
     }
 }

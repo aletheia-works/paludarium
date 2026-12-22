@@ -2511,7 +2511,9 @@ still follow 7.0 and are moving to master
   compare these; unit tests cover them.
 - **Namespaces**: `/proc/sys/user` has no `max_binfmt_misc_interpreters`, as
   there is no binfmt_misc. The first user namespace's limits start from
-  the 4 GiB `sysinfo` reports, not the host's memory. A network, PID or user
+  the 4 GiB `sysinfo` reports, not the host's memory, as do the first
+  process's `RLIMIT_NPROC` and `RLIMIT_SIGPENDING`; Linux starts them from
+  the memory free as it boots, which is a little less. A network, PID or user
   namespace stops counting as soon as nothing keeps it, where Linux may take
   a moment more; a file opened with the credentials of a user namespace does
   not keep that namespace counted, as it does on Linux. The `/proc` files

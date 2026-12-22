@@ -271,8 +271,13 @@ const SIGSTOP: i32 = 19;
 /// RLIMIT_CPU ... RLIMIT_RTTIME.
 pub(crate) const RLIMITS: usize = 16;
 const INFINITY: u64 = u64::MAX;
-/// The limits a fresh Linux process gets from the kernel, with NPROC and
-/// SIGPENDING (which Linux sizes from memory) fixed at 4096.
+/// The NPROC and SIGPENDING limits, soft and hard, which Linux sizes from
+/// the machine's memory.
+const TASK_LIMIT: (u64, u64) = {
+    let most = crate::namespace_counts::half_the_threads(crate::syscalls::SYSINFO_RAM);
+    (most, most)
+};
+/// The limits a fresh Linux process gets from the kernel.
 const DEFAULT_LIMITS: [(u64, u64); RLIMITS] = [
     (INFINITY, INFINITY), // CPU
     (INFINITY, INFINITY), // FSIZE
@@ -280,12 +285,12 @@ const DEFAULT_LIMITS: [(u64, u64); RLIMITS] = [
     (8 << 20, INFINITY),  // STACK
     (0, INFINITY),        // CORE
     (INFINITY, INFINITY), // RSS
-    (4096, 4096),         // NPROC
+    TASK_LIMIT,           // NPROC
     (1024, 4096),         // NOFILE
     (8 << 20, 8 << 20),   // MEMLOCK
     (INFINITY, INFINITY), // AS
     (INFINITY, INFINITY), // LOCKS
-    (4096, 4096),         // SIGPENDING
+    TASK_LIMIT,           // SIGPENDING
     (819_200, 819_200),   // MSGQUEUE
     (0, 0),               // NICE
     (0, 0),               // RTPRIO

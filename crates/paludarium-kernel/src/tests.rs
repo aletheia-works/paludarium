@@ -4291,6 +4291,21 @@ fn resource_limits_are_recorded_in_linux_order() {
     assert_eq!(f.mem.read_u64(GuestAddr(old)).unwrap(), 8 << 20);
     assert_eq!(f.mem.read_u64(GuestAddr(old + 8)).unwrap(), u64::MAX);
 }
+/// Linux gives a user half the threads that fit in the machine: a 128 KiB
+/// part of its memory for each.
+#[test]
+fn the_task_and_signal_limits_come_from_the_memory_sysinfo_reports() {
+    let mut f = fixture();
+    let (info, old) = (DATA + 0x100, DATA);
+    assert_eq!(f.ret(99, &[info]), 0); // sysinfo
+    let half = f.mem.read_u64(GuestAddr(info + 32)).unwrap() / (128 << 10) / 2;
+    for resource in [6, 11] {
+        assert_eq!(f.ret(97, &[resource, old]), 0); // getrlimit
+        for at in [old, old + 8] {
+            assert_eq!(f.mem.read_u64(GuestAddr(at)).unwrap(), half, "{resource}");
+        }
+    }
+}
 #[test]
 fn process_groups_start_outside_the_emulator() {
     let mut f = fixture();

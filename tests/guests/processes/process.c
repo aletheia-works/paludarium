@@ -24661,6 +24661,14 @@ static int nsy_inner(const char *self) {
     RM("mkdir", mkdir(nsy_path("b/self/cwd/nsy-made"), 0755));
     RM("unlink", unlink(nsy_path("b/self/cwd/nsy-made")));
     RM("rename", rename(nsy_path("b/self/cwd/nsy-made"), nsy_path("m/renamed")));
+    /* The other calls that follow the last link. */
+    RM("truncate", truncate(nsy_path("b/self"), 0));
+    RM("chmod", chmod(nsy_path("b/self"), 0755));
+    RM("chown", chown(nsy_path("b/self"), 0, 0));
+    RM("statfs", syscall(SYS_statfs, nsy_path("b/self"), text));
+    RM("chroot", chroot(nsy_path("b/self")));
+    RM("listxattr", syscall(SYS_listxattr, nsy_path("b/self"), text, sizeof text));
+    RM("utimes", syscall(SYS_utimes, nsy_path("b/self"), NULL));
     RM("own", stat("/proc/self/status", &st));
     RM("unmount", umount2(b, MNT_DETACH));
     printf("\n");

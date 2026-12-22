@@ -433,6 +433,20 @@ fn links_the_kernel_makes_on_a_nosymfollow_mount() {
         assert_eq!(read.min(0), itself, "readlink {path}");
     }
     assert_eq!(e.stat("/proc/1/status"), 0);
+    // The other calls that follow the last link.
+    for (name, n, rest) in [
+        ("truncate", 76, [0, 0]),
+        ("chmod", 90, [0o755, 0]),
+        ("chown", 92, [0, 0]),
+        ("statfs", 137, [out, 0]),
+        ("chroot", 161, [0, 0]),
+        ("listxattr", 194, [out, 64]),
+        ("utimes", 235, [0, 0]),
+    ] {
+        for path in ["/proc/self", "/proc/self/status"] {
+            assert_eq!(e.on(n, path, rest), ELOOP, "{name} {path}");
+        }
+    }
     // A name made, removed or renamed through such a link is not reached.
     assert_eq!(e.on(MKDIR, "/proc/self/cwd/tmp/n", [0o755, 0]), ELOOP);
     assert_eq!(e.on(UNLINK, "/proc/self/cwd/tmp/m/f", [0, 0]), ELOOP);

@@ -6267,7 +6267,8 @@ kernel.
   ones cover, as reading another process asks above. `CAP_PERFMON` or
   `CAP_SYS_ADMIN` in the first user namespace also lets it have the memory's
   files (`environ`, `auxv`, `maps`, `smaps`, `smaps_rollup`, `pagemap` and
-  `map_files`), as `mm_access` does, but not the others. `CAP_SYS_PTRACE` in the process's user namespace lets a reader
+  `map_files`), as `mm_access` does, but not the others, even from inside a
+  Landlock domain the process is not in. `CAP_SYS_PTRACE` in the process's user namespace lets a reader
   in, but for an undumpable process only that capability in the user
   namespace its program runs in does, as Linux's `task_still_dumpable` asks:
   the one it ran the program from, or, for a program it could not read, the

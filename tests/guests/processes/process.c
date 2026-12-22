@@ -23114,6 +23114,83 @@ static int mf_refused(void) {
     fflush(stdout);
     return 0;
 }
+/* What the map_files of `kid` list for a root without `dropped`. */
+static void mf_lists(const char *label, pid_t kid, uint64_t dropped) {
+    char path[64], name[128];
+    snprintf(path, sizeof path, "/proc/%d/map_files", kid);
+    caps_only(CAPS_ALL & ~dropped);
+    int dir = open(path, O_RDONLY | O_DIRECTORY);
+    printf("%s: map_files=%d\n", label, dir < 0 ? errno : 0);
+    if (dir >= 0) {
+        snprintf(name, sizeof name, "%s-list", label);
+        mf_getdents(name, dir, 4096);
+        snprintf(name, sizeof name, "%s-list-next", label);
+        mf_getdents(name, dir, 4096);
+        close(dir);
+    }
+    caps_only(CAPS_ALL);
+}
+static void mf_landlock_rows(const char *where, pid_t kid) {
+    static const struct {
+        const char *name;
+        uint64_t dropped;
+    } readers[] = {
+        {"all", 0},
+        {"without-ptrace", CAP_BIT(19)},
+        {"without-admin", CAP_BIT(21)},
+        {"without-admin-perfmon", CAP_BIT(21) | CAP_BIT(38)},
+        {"without-ptrace-admin", CAP_BIT(19) | CAP_BIT(21)},
+        {"without-ptrace-perfmon", CAP_BIT(19) | CAP_BIT(38)},
+        {"without-any", MF_READERS},
+    };
+    char label[96];
+    for (size_t i = 0; i < sizeof readers / sizeof *readers; i++) {
+        snprintf(label, sizeof label, "%s-%s", where, readers[i].name);
+        mf_sees(label, kid, readers[i].dropped);
+        mf_lists(label, kid, readers[i].dropped);
+    }
+}
+/* A process that waits until `hold` closes. */
+static pid_t mf_waiter(int hold[2]) {
+    if (pipe(hold)) _exit(92);
+    fflush(stdout);
+    pid_t kid = fork();
+    if (kid == 0) {
+        char c;
+        close(hold[1]);
+        _exit(read(hold[0], &c, 1) == 0 ? 0 : 1);
+    }
+    close(hold[0]);
+    return kid;
+}
+/* What a root in a Landlock domain, which handles only the making of
+   directories, sees of the memory of a process outside it and of one
+   inside, by its capabilities; and first a root in none. */
+static int landlock_proc_memory_case(void) {
+    int hold[2], held[2];
+    pid_t outside = mf_waiter(hold);
+    mf_landlock_rows("no-domain", outside);
+    fflush(stdout);
+    pid_t confined = fork();
+    if (confined == 0) {
+        close(hold[1]);
+        printf("enforce: errno=%d\n", ll_call(ll_enforce(ll_ruleset(LL_MAKE_DIR))));
+        mf_landlock_rows("outside", outside);
+        pid_t inside = mf_waiter(held);
+        mf_landlock_rows("inside", inside);
+        close(held[1]);
+        waitpid(inside, NULL, 0);
+        fflush(stdout);
+        _exit(0);
+    }
+    int status = 0;
+    waitpid(confined, &status, 0);
+    printf("confined: status=%d\n", status);
+    close(hold[1]);
+    waitpid(outside, NULL, 0);
+    fflush(stdout);
+    return 0;
+}
 static int proc_map_files_case(void) {
     long page = 4096;
     char dir[] = "/tmp/map-files-XXXXXX";
@@ -59325,6 +59402,7 @@ int main(int argc, char **argv) {
     if (!strcmp(mode, "pipe-user-pages")) return pipe_user_pages_case();
     if (!strcmp(mode, "proc-seek")) return proc_seek_case();
     if (!strcmp(mode, "proc-map-files")) return proc_map_files_case();
+    if (!strcmp(mode, "landlock-proc-memory")) return landlock_proc_memory_case();
     if (!strcmp(mode, "proc-arch-status")) return proc_arch_status_case();
     if (!strcmp(mode, "proc-ksm")) return proc_ksm_case();
     if (!strcmp(mode, "proc-mountstats")) return proc_mountstats_case();

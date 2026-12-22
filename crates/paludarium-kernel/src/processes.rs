@@ -1911,7 +1911,7 @@ impl Processes {
                     .get(&orphan)
                     .is_some_and(|entry| entry.status.is_some())
                     && self.traces.tracer_of(orphan).is_none()
-                    && Self::notify_parent(&entries, orphan, false);
+                    && Self::notify_parent(&mut entries, orphan, false);
             }
             // The exiting init of a nested PID namespace reaps a child that
             // has already exited itself, as zap_pid_ns_processes does.
@@ -1939,7 +1939,7 @@ impl Processes {
             // Its tracer hears of the exit first; its parent once the
             // tracer has waited for it or let it go (`EXIT_TRACE`).
             self.traced_exit(&entries, pid, tracer);
-        } else if Self::notify_parent(&entries, pid, self.traces.tracer_of(pid).is_some()) {
+        } else if Self::notify_parent(&mut entries, pid, self.traces.tracer_of(pid).is_some()) {
             self.release(&mut entries, pid);
         }
         self.changed.notify();
@@ -1999,7 +1999,7 @@ impl Processes {
         if entries
             .get(&pid)
             .is_some_and(|entry| entry.status.is_some())
-            && Self::notify_parent(&entries, pid, false)
+            && Self::notify_parent(&mut entries, pid, false)
         {
             self.release(&mut entries, pid);
         }
@@ -2184,9 +2184,11 @@ impl Processes {
     /// reaped at once (true), and with SIGCHLD ignored the parent gets no
     /// signal. A child made with `CLONE_AUTOREAP` is also reaped at once and
     /// sends no signal. One `traced` is neither: its tracer waits for it.
+    /// SIGCONT as the exit signal continues a stopped parent, whose own
+    /// parent sees that.
     /// A child reaped this way does not add its CPU time to the parent's
     /// children's, as in Linux, where only a wait adds it.
-    fn notify_parent(entries: &BTreeMap<u32, Entry>, pid: u32, traced: bool) -> bool {
+    fn notify_parent(entries: &mut BTreeMap<u32, Entry>, pid: u32, traced: bool) -> bool {
         let Some(entry) = entries.get(&pid) else {
             return false;
         };
@@ -2225,6 +2227,8 @@ impl Processes {
             _ => (signals::CLD_EXITED, 0),
         };
         if !(reap && ignored) {
+            let continues =
+                number == SIGCONT && parent.status.is_none() && parent.group.is_stopped();
             let cpu = entry.group.process_times();
             parent.group.notify_exit(
                 number,
@@ -2237,6 +2241,10 @@ impl Processes {
                 },
                 entry.maker,
             );
+            if continues {
+                let parent = entry.parent;
+                Self::report_continue(entries, parent);
+            }
         }
         reap
     }

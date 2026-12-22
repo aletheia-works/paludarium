@@ -10692,9 +10692,10 @@ one only with an `--allow-net`.
   pending.
   `SIGCONT` takes the pending stop signals away, and a stop signal the pending
   `SIGCONT`, even one that is then dropped.
-  A POSIX timer's `SIGCONT` continues a stopped process as one from another
-  process does, whether the process ignores, blocks or handles it, and the
-  parent's `wait4` and `waitid` report it.
+  Those of a POSIX timer do so too. Its `SIGCONT`, and one that is a child's
+  exit signal, continues a stopped process as one from another process does,
+  whether the process ignores, blocks or handles it, and the parent's `wait4`
+  and `waitid` report it.
   A `SIGCONT` that comes as a thread has taken a `SIGSTOP` but before it
   stops takes it away too, and the process does not stop, as Linux takes
   `SIGSTOP` and starts the stop under one hold of the process's lock. A

@@ -2256,6 +2256,33 @@ mod process {
         }
     }
     #[test]
+    fn a_sigcont_as_a_childs_exit_signal_is_a_continue_the_parent_sees() {
+        // Default, ignored and handled, as the exit-cont guest has them.
+        for handler in [0, 1, 0x40_2000] {
+            let (mut k, mut t, m) = setup();
+            let (mut c, mut ct, cm) = fork(&mut k, &mut t, &m);
+            let pid = u64::from(ct.tid);
+            for (at, value) in [(0, handler), (8, 0x0400_0000), (16, 0x40_1000), (24, 0)] {
+                cm.write_u64(GuestAddr(DATA + at), value).unwrap();
+            }
+            let action = [18, DATA, 0, 8, 0, 0];
+            assert_eq!(syscall(&mut c, &mut ct, &cm, 13, action), 0);
+            // clone with SIGCONT as the exit signal.
+            let kid = syscall(&mut c, &mut ct, &cm, 56, [18, 0, 0, 0, 0, 0]);
+            let (mut g, mut gt) = c.take_child().unwrap();
+            assert_eq!(kid, u64::from(gt.tid));
+            let gm = g.take_spawn_memory().unwrap();
+            let born = crate::signals::generation();
+            assert!(k.processes().job_stop(ct.tid, &c.group, 19, born));
+            finish(&mut g, &mut gt, &gm, ExitStatus::Exited(0));
+            assert!(!c.group.is_stopped(), "{handler}");
+            let wait = [pid, DATA, 11, 0, 0, 0];
+            assert_eq!(syscall(&mut k, &mut t, &m, 61, wait), pid, "{handler}");
+            assert_eq!(m.read_u64(GuestAddr(DATA)).unwrap() as u32, 0xffff);
+            assert_eq!(syscall(&mut k, &mut t, &m, 61, wait), 0, "{handler}");
+        }
+    }
+    #[test]
     fn child_changes_wake_the_waits_for_a_child() {
         let (mut k, mut t, m) = setup();
         let (mut c, mut ct, cm) = fork(&mut k, &mut t, &m);

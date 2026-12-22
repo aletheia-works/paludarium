@@ -310,7 +310,7 @@ pub struct ThreadGroup {
     /// What is due in the session with no system call.
     deadlines: std::sync::OnceLock<Arc<crate::deadlines::Deadlines>>,
     /// The process table the group is in, whose parent hears of a continue
-    /// a timer makes ([`Self::timer_continues`]).
+    /// a timer makes ([`Self::timer_prepares`]).
     processes: std::sync::OnceLock<std::sync::Weak<crate::Processes>>,
 }
 /// An interval timer of the process's CPU time, as Linux's `cpu_itimer`:
@@ -1054,7 +1054,7 @@ impl ThreadGroup {
     /// which is `cpu`, and wakes its threads for their signals; whether any
     /// is still armed.
     fn expire_foreign(&self, task: crate::processes::TaskRef, cpu: u64) -> bool {
-        let continues = RefCell::default();
+        let prepares = RefCell::default();
         let (directed, armed) = {
             let mut pending = self
                 .process_pending
@@ -1063,7 +1063,7 @@ impl ThreadGroup {
             let mut timers = self.timers.lock().unwrap_or_else(PoisonError::into_inner);
             let queued = pending.pending.len();
             let directed = timers.expire_foreign(&mut pending, task, cpu, |number, thread| {
-                self.timer_sends(number, thread, Sent::Leader, &continues)
+                self.timer_sends(number, thread, Sent::Leader, &prepares)
             });
             // Counted as they are queued, for the processes sharing the
             // dispositions too ([`Self::count_queued`]).
@@ -1076,7 +1076,7 @@ impl ThreadGroup {
             };
             (directed, (timers.foreign_armed(task), fired))
         };
-        self.timer_continues(&continues.into_inner());
+        self.timer_prepares(&prepares.into_inner());
         self.send_directed(directed);
         // A signal for the process waits in its pending set: the thread it
         // is for looks again.
@@ -1248,35 +1248,46 @@ impl ThreadGroup {
                 .targets
                 .keeps(thread.map_or(sent, Sent::Thread), number)
     }
-    /// [`Self::timer_queues`], which notes in `continues` a SIGCONT for
-    /// [`Self::timer_continues`], whether it is queued or not.
+    /// [`Self::timer_queues`], which notes in `prepares` a SIGCONT or a
+    /// stop signal for [`Self::timer_prepares`], whether it is queued or
+    /// not.
     fn timer_sends(
         &self,
         number: i32,
         thread: Option<u32>,
         sent: Sent,
-        continues: &RefCell<Vec<Option<u32>>>,
+        prepares: &RefCell<Vec<(i32, Option<u32>)>>,
     ) -> bool {
-        if number == 18 {
-            continues.borrow_mut().push(thread);
+        if matches!(number, 18..=22) {
+            prepares.borrow_mut().push((number, thread));
         }
         self.timer_queues(number, thread, sent)
     }
-    /// What Linux's `prepare_signal` does for the SIGCONT of a timer before
-    /// it looks whether the signal is ignored: it takes the pending stop
-    /// signals away and continues the process if it is stopped, which its
-    /// parent hears of. `threads` are those the timers name, none for the
-    /// process; one that has exited is sent nothing. Called with no lock
-    /// held.
-    fn timer_continues(&self, threads: &[Option<u32>]) {
-        if !threads
-            .iter()
-            .any(|thread| thread.is_none_or(|tid| self.has_member(tid)))
-        {
-            return;
+    /// What Linux's `prepare_signal` does for the SIGCONT and the stop
+    /// signals timers `sent` before it looks whether they are ignored:
+    /// SIGCONT takes the pending stop signals away and continues the process
+    /// if it is stopped, which its parent hears of, and a stop signal takes
+    /// a pending SIGCONT away. Each is with the thread its timer names, none
+    /// for the process; one that has exited is sent nothing.
+    ///
+    /// Called with no lock held, once the signals are queued: of those that
+    /// expired together only the last takes others away, so that none goes
+    /// that came after what would take it.
+    fn timer_prepares(&self, sent: &[(i32, Option<u32>)]) {
+        let mut last = None;
+        for &(number, thread) in sent {
+            if thread.is_none_or(|tid| self.has_member(tid)) {
+                last = Some(number);
+                if number == 18 {
+                    self.continue_stopped();
+                }
+            }
         }
-        (19..=22).for_each(|stop| self.flush(stop));
-        self.continue_stopped();
+        match last {
+            Some(18) => (19..=22).for_each(|stop| self.flush(stop)),
+            Some(_) => self.flush(18),
+            None => {}
+        }
     }
     /// Continues the process if it is stopped, and lets its parent see that
     /// ([`crate::Processes::continue_group`]).
@@ -2028,9 +2039,9 @@ impl ThreadGroup {
         };
         let mut timers = self.timers.lock().unwrap_or_else(PoisonError::into_inner);
         let suspended = self.suspended.load(Ordering::SeqCst);
-        let continues = RefCell::default();
+        let prepares = RefCell::default();
         let mut directed = timers.expire(&mut pending, now, (suspended, real), |number, thread| {
-            self.timer_sends(number, thread, wall, &continues)
+            self.timer_sends(number, thread, wall, &prepares)
         });
         self.wall_armed.store(timers.wall_armed(), Ordering::SeqCst);
         let running = pending.pending.len();
@@ -2044,9 +2055,7 @@ impl ThreadGroup {
                         .then(|| threads.get(&tid).copied())
                         .flatten()
                 },
-                |number, thread| {
-                    self.timer_sends(number, thread, Sent::Thread(*runner), &continues)
-                },
+                |number, thread| self.timer_sends(number, thread, Sent::Thread(*runner), &prepares),
             ));
             self.posix_cpu_armed
                 .store(timers.cpu_armed(), Ordering::SeqCst);
@@ -2075,7 +2084,7 @@ impl ThreadGroup {
             })
             .collect();
         drop(pending);
-        self.timer_continues(&continues.into_inner());
+        self.timer_prepares(&prepares.into_inner());
         for (number, sent) in fired {
             self.inbox_of_process().queued_elsewhere(number, sent);
         }
@@ -4817,11 +4826,11 @@ mod exec_thread_tests {
         let group = group();
         group.members.lock().unwrap().remove(&2);
         assert!(group.job_stop());
-        group.timer_continues(&[]);
-        group.timer_continues(&[Some(2)]);
+        group.timer_prepares(&[]);
+        group.timer_prepares(&[(18, Some(2))]);
         assert!(group.is_stopped());
         // Of two timers, one to a live thread is enough.
-        group.timer_continues(&[Some(2), Some(1)]);
+        group.timer_prepares(&[(18, Some(2)), (18, Some(1))]);
         assert!(!group.is_stopped());
     }
     #[test]

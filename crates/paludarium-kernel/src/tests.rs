@@ -4488,6 +4488,55 @@ fn signal_timer(f: &mut Fixture, number: u64) {
     f.mem.write_u64(GuestAddr(sev + 8), number).unwrap(); // SIGEV_SIGNAL
     assert_eq!(f.ret(nr::TIMER_CREATE, &[1, sev, id]), 0);
 }
+/// A timer's stop signal takes a pending SIGCONT away, even one that is
+/// ignored, and its SIGCONT the stop signals; of two that expire together
+/// the later one stays, as the timer-cont guest shows on Linux 7.4 for the
+/// first two.
+#[test]
+fn posix_timers_stop_signal_and_sigcont_take_each_other_away() {
+    let pending = |f: &mut Fixture| {
+        assert_eq!(f.ret(nr::RT_SIGPENDING, &[DATA + 0x200, 8]), 0);
+        f.mem.read_u64(GuestAddr(DATA + 0x200)).unwrap()
+    };
+    let (cont, tstp) = (1 << 17, 1 << 19);
+    let spec = DATA + 0x100;
+    let send = |f: &mut Fixture, number: i32| {
+        f.kernel
+            .group
+            .send_process_signal(crate::signals::PendingSignal::user(number, 0))
+            .unwrap();
+    };
+    for (timer, before, ignored, after) in [
+        (20, 18, false, tstp),
+        (20, 18, true, 0),
+        (18, 20, false, cont),
+    ] {
+        let mut f = fixture();
+        signal_timer(&mut f, timer);
+        if ignored {
+            set_handler(&mut f, 20, 1);
+        }
+        f.thread.state.signal_mask = if ignored { cont } else { cont | tstp };
+        timer_spec(&mut f, spec, 0, 10_000_000);
+        assert_eq!(f.ret(nr::TIMER_SETTIME, &[0, 0, spec, 0]), 0);
+        send(&mut f, before);
+        assert_eq!(pending(&mut f), 1 << (before - 1));
+        expire_at(&mut f, 1_020_000_000);
+        assert_eq!(pending(&mut f), after, "{timer} {before} {ignored}");
+    }
+    for (first, second, after) in [(18, 20, tstp), (20, 18, cont)] {
+        let mut f = fixture();
+        signal_timer(&mut f, first);
+        signal_timer(&mut f, second);
+        f.thread.state.signal_mask = cont | tstp;
+        timer_spec(&mut f, spec, 0, 10_000_000);
+        for id in 0..2 {
+            assert_eq!(f.ret(nr::TIMER_SETTIME, &[id, 0, spec, 0]), 0);
+        }
+        expire_at(&mut f, 1_020_000_000);
+        assert_eq!(pending(&mut f), after, "{first} {second}");
+    }
+}
 /// Takes a pending SIGUSR1 with `rt_sigtimedwait` and no wait; its
 /// `si_overrun`, or the errno.
 fn take_usr1(f: &mut Fixture) -> Result<i32, u64> {

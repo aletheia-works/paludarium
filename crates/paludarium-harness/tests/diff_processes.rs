@@ -1041,6 +1041,9 @@ mod linux {
         proc_net_groups => ("proc-net-groups", "proc-net-groups", root),
         // Makes network namespaces, and its checks depend on CAP_SYS_ADMIN.
         proc_net_sockets => ("proc-net-sockets", "proc-net-sockets", root),
+        // Mounts proc file systems in PID namespaces of its own, which
+        // takes CAP_SYS_ADMIN.
+        proc_view_pids => ("proc-view-pids", "proc-view-pids", root),
         processes_access => ("access", "process"),
         // Makes network namespaces, and its checks depend on CAP_SYS_ADMIN.
         processes_address_lifetimes => ("address-lifetimes", "process", root),

@@ -15444,7 +15444,7 @@ fn fdinfo(c: &Context<'_>, h: &Holder, d: &Descriptor, descriptors: &[Descriptor
     } else if let Some(group) = crate::fanotify::of(&d.file) {
         out.extend(group.fdinfo());
     } else if let Some(pidfd) = crate::processes::pidfd_of(&*d.file) {
-        out.extend(pidfd.fdinfo());
+        out.extend(pidfd.fdinfo(&crate::proc_mounts::space(c)));
     } else if let Some(uffd) = crate::userfaultfd::of(&d.file) {
         out.extend(crate::userfaultfd::fdinfo(uffd));
     } else if let Some(counter) = any.and_then(|a| a.downcast_ref::<crate::events::EventCounter>())

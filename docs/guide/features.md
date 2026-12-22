@@ -900,10 +900,12 @@ kernel.
   numbers it where the lock was taken), the latest first, a merged lock at
   its first one's place and a split one's left piece as new
   (`posix_lock_inode`), each with those that wait for it (`-> `, deeper for
-  one behind another), opens that break a lease too, without those of
-  processes outside the reader's PID
-  namespace. `/proc/<pid>/fdinfo` lists a description's own, its lease last
-  (`show_fd_locks`).
+  one behind another), opens that break a lease too. Processes have their
+  numbers in the PID namespace of the proc file system read, whoever reads
+  it (`locks_translate_pid`): a lock of one outside it is not listed, nor
+  are those that wait for it, and one outside that waits for a listed lock
+  has 0. `/proc/<pid>/fdinfo` lists a description's own, its lease last
+  (`show_fd_locks`), that of a process outside with 0.
 
 - File leases (`fcntl`'s `F_SETLEASE` and `F_GETLEASE`), as Linux's
   `fs/locks.c` takes and gives them back: a read or write lease on an open
@@ -7057,8 +7059,9 @@ kernel.
   hexadecimal, and `f_handle:`, its bytes, the identifier
   `name_to_handle_at` gives with `AT_HANDLE_FID`. A pidfd's adds `Pid:` and
   `NSpid:`, as `pidfd_show_fdinfo`: the number of its process (or thread) in
-  the first PID namespace, that of `/proc`, a zombie's too, or -1 once it is
-  reaped, then its numbers in each namespace below down to its own. A perf
+  the PID namespace of the proc file system read, a zombie's too, 0 for one
+  outside it, or -1 once it is reaped, then its numbers in each namespace
+  below down to its own. A perf
   event's adds the type it was opened with, its PMU's and its configurations,
   as `perf_show_fdinfo`. The other kinds add Linux's lines
   too. After the first four come `lock:` lines (`show_fd_locks`): the

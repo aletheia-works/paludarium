@@ -637,7 +637,8 @@ pub(crate) fn key(c: &Context<'_>, d: &Descriptor) -> Result<Key, Errno> {
 /// The `lock:` lines `/proc/self/fdinfo` has for descriptor `d`, as Linux's
 /// `show_fd_locks`: the description's `flock` lock, then the record locks
 /// set through it that this process or the description owns, in the file's
-/// list, then its lease, numbered from 1 across them.
+/// list, then its lease, numbered from 1 across them. The processes have
+/// their numbers in the proc file system read, 0 for one outside it.
 pub(crate) fn fdinfo(
     c: &Context<'_>,
     d: &Descriptor,
@@ -648,7 +649,7 @@ pub(crate) fn fdinfo(
         return Vec::new();
     };
     let key = (crate::files::descriptor_device_in(fs, d), inode);
-    let space = c.pid_space();
+    let space = crate::proc_mounts::space(c);
     let locks = c.processes.locks();
     let mut shown = Vec::new();
     if let Some((kind, pid)) = locks.flock_of(&d.file) {
@@ -674,13 +675,13 @@ pub(crate) fn fdinfo(
 /// `/proc/locks`, as Linux's `locks_show` prints the locks there are when a
 /// read reaches them: those of each CPU in turn, the latest taken on it
 /// first, each with the requests that wait for it, and without those of
-/// processes the reader's PID namespace does not number, which keep their
-/// places.
+/// processes that have no number in the PID namespace of the proc file
+/// system it is opened in, which keep their places.
 pub(crate) fn proc_file(c: &Context<'_>, flags: u32) -> crate::seq::SeqFile {
     let records = ProcRecords {
         processes: Arc::clone(c.processes),
         caches: Arc::clone(&c.files.caches),
-        space: c.pid_space(),
+        space: crate::proc_mounts::space(c),
     };
     crate::seq::SeqFile::open(Box::new(records), flags)
 }

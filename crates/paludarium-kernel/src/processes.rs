@@ -2522,19 +2522,23 @@ impl Processes {
             entry.dumped = true;
         }
     }
-    /// Task `tid`'s numbers in each PID namespace from the first down to
-    /// its own (Linux's `pid->numbers`), while it is there, a zombie's
-    /// too; none once it is reaped (`pid_has_task`).
-    fn pid_numbers(&self, tid: u32) -> Option<Vec<u32>> {
-        let space = {
+    /// Task `tid`'s numbers in each PID namespace from `from` down to its
+    /// own (Linux's `pid->numbers`), 0 alone for a task outside `from`,
+    /// while it is there, a zombie's too; none once it is reaped
+    /// (`pid_has_task`).
+    fn pid_numbers(&self, tid: u32, from: &Namespace) -> Option<Vec<u32>> {
+        let own = {
             let entries = self.entries.lock().unwrap_or_else(PoisonError::into_inner);
             let pid = process_of(&entries, tid)?;
             Arc::clone(&entries.get(&pid)?.space)
         };
+        if !own.is_within(from) {
+            return Some(vec![0]);
+        }
+        let levels = own.levels().into_iter();
         Some(
-            space
-                .levels()
-                .iter()
+            levels
+                .skip_while(|level| !std::ptr::eq(*level, from))
                 .map(|level| level.number(tid))
                 .collect(),
         )
@@ -3734,12 +3738,12 @@ impl PidFd {
         })
     }
     /// What `/proc/self/fdinfo` adds for it, as Linux's
-    /// `pidfd_show_fdinfo`: `Pid`, its task's number in the first PID
-    /// namespace, that of `/proc`, or -1 once the task is reaped; then
-    /// `NSpid`, that number and the task's in each namespace below it down
-    /// to its own.
-    pub(crate) fn fdinfo(&self) -> Vec<u8> {
-        let Some(numbers) = self.processes.pid_numbers(self.target()) else {
+    /// `pidfd_show_fdinfo`: `Pid`, its task's number in `space`, the PID
+    /// namespace of the proc file system read, 0 for a task outside it, or
+    /// -1 once the task is reaped; then `NSpid`, that number and the task's
+    /// in each namespace below it down to its own.
+    pub(crate) fn fdinfo(&self, space: &Namespace) -> Vec<u8> {
+        let Some(numbers) = self.processes.pid_numbers(self.target(), space) else {
             return b"Pid:\t-1\nNSpid:\t-1\n".to_vec();
         };
         let mut out = format!("Pid:\t{}\nNSpid:", numbers.first().copied().unwrap_or(0));

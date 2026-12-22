@@ -163,6 +163,19 @@ impl View {
     }
 }
 
+/// The PID namespace of the `/proc` the running system call came through
+/// (`proc_pid_ns`), whose numbers its files give processes whoever reads
+/// them: the proc file system's it reached, else the first one.
+pub(crate) fn space(c: &crate::syscalls::Context<'_>) -> Arc<Namespace> {
+    let shown = current().and_then(|view| view.pid.0.downcast_ref::<Super>()?.pid.clone());
+    shown.unwrap_or_else(|| {
+        let mut space = c.pid_space();
+        while let Some(parent) = space.pid_parent().cloned() {
+            space = parent;
+        }
+        space
+    })
+}
 /// The options of the `/proc` the running system call came through: the
 /// proc file system it reached, else the kernel's own (`files`').
 pub(crate) fn options(files: &crate::files::Files) -> Options {

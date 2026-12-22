@@ -9184,6 +9184,80 @@ mod pid_namespaces {
         assert_eq!(number, u64::from(init.1.tid));
         ((k, t, m), init)
     }
+    /// `/proc/locks` and the `lock:`, `Pid:` and `NSpid:` lines of `fdinfo`
+    /// number processes as the PID namespace of the proc file system they
+    /// are read in does, whoever reads them.
+    #[test]
+    fn locks_and_fdinfo_have_the_numbers_of_their_proc_file_system() {
+        let (mut k, mut t, m) = setup();
+        let own = syscall(&mut k, &mut t, &m, 434, [1, 0, 0, 0, 0, 0]);
+        assert!(own < 1 << 12, "{}", own as i64);
+        assert_eq!(syscall(&mut k, &mut t, &m, 272, [NEWPID, 0, 0, 0, 0, 0]), 0);
+        let ((mut i, mut it, im), number) = spawn(&mut k, &mut t, &m);
+        let string = |m: &AddressSpace, at: u64, text: &str| {
+            m.write(GuestAddr(at), format!("{text}\0").as_bytes())
+                .unwrap();
+        };
+        string(&im, DATA, "/tmp/pp");
+        assert_eq!(
+            syscall(&mut i, &mut it, &im, 83, [DATA, 0o755, 0, 0, 0, 0]),
+            0
+        );
+        string(&im, DATA + 64, "proc");
+        let mount = [DATA + 64, DATA, DATA + 64, 0, 0, 0];
+        assert_eq!(syscall(&mut i, &mut it, &im, 165, mount), 0);
+        // A flock lock of each process, on a file of its own.
+        let lock = |k: &mut Kernel, t: &mut Thread, m: &AddressSpace, path: &str| {
+            string(m, DATA, path);
+            let fd = syscall(k, t, m, 2, [DATA, 0o102, 0o600, 0, 0, 0]);
+            assert_eq!(syscall(k, t, m, 73, [fd, 2, 0, 0, 0, 0]), 0);
+            fd
+        };
+        lock(&mut k, &mut t, &m, "/tmp/outer");
+        let inner = lock(&mut i, &mut it, &im, "/tmp/inner");
+        let numbers = |locks: Result<String, u64>| -> Vec<String> {
+            let pid = |line: &str| line.split_whitespace().nth(4).unwrap().to_owned();
+            locks.unwrap().lines().map(pid).collect()
+        };
+        let mut first = [
+            numbers(text(&mut k, &mut t, &m, "/proc/locks")),
+            numbers(text(&mut i, &mut it, &im, "/proc/locks")),
+        ];
+        for list in &mut first {
+            list.sort();
+            assert_eq!(*list, ["1".to_owned(), number.to_string()]);
+        }
+        assert_eq!(numbers(text(&mut k, &mut t, &m, "/tmp/pp/locks")), ["1"]);
+        assert_eq!(numbers(text(&mut i, &mut it, &im, "/tmp/pp/locks")), ["1"]);
+        // The lock in fdinfo.
+        let info = |i: &mut Kernel, it: &mut Thread, proc: &str, fd: u64| {
+            text(i, it, &im, &format!("{proc}/self/fdinfo/{fd}")).unwrap()
+        };
+        let through = info(&mut i, &mut it, "/proc", inner);
+        assert!(
+            through.contains(&format!("FLOCK  ADVISORY  WRITE {number} ")),
+            "{through}"
+        );
+        let through = info(&mut i, &mut it, "/tmp/pp", inner);
+        assert!(through.contains("FLOCK  ADVISORY  WRITE 1 "), "{through}");
+        // A pidfd of the reader, and one of a process outside.
+        let inside = syscall(&mut i, &mut it, &im, 39, [0; 6]);
+        assert_eq!(inside, 1);
+        let inside = syscall(&mut i, &mut it, &im, 434, [1, 0, 0, 0, 0, 0]);
+        for (proc, fd, lines) in [
+            (
+                "/proc",
+                inside,
+                format!("Pid:\t{number}\nNSpid:\t{number}\t1\n"),
+            ),
+            ("/tmp/pp", inside, "Pid:\t1\nNSpid:\t1\n".to_owned()),
+            ("/proc", own, "Pid:\t1\nNSpid:\t1\n".to_owned()),
+            ("/tmp/pp", own, "Pid:\t0\nNSpid:\t0\n".to_owned()),
+        ] {
+            let shown = info(&mut i, &mut it, proc, fd);
+            assert!(shown.ends_with(&lines), "{proc}: {lines:?} in {shown}");
+        }
+    }
     /// `PIDFD_GET_INFO`'s IDs of a task in `fd`, as the caller numbers them
     /// (ID, process, parent), or the error.
     fn pidfd_ids(

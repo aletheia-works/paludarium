@@ -2026,10 +2026,7 @@ still follow 7.0 and are moving to master
   `chown` gives a file, and those of a file a guest makes there, are kept
   only while the emulator runs, not on the host file. The next run sees
   every file there as root's again.
-- **proc file systems, in part**: a pidfd's `fdinfo` gives its `Pid` and
-  `NSpid` from the first PID namespace through any proc file system, where
-  Linux takes them from that of the proc file system the `fdinfo` file is
-  in. Landlock checks a file of a proc file system mounted elsewhere, or
+- **proc file systems, in part**: Landlock checks a file of a proc file system mounted elsewhere, or
   of a bind mount of `/proc`, by its path in the kernel's own `/proc`, so
   a rule on the mount's directory does not reach it. A call that takes two
   paths or descriptors, one through a proc file system `mount` or
@@ -2463,8 +2460,7 @@ still follow 7.0 and are moving to master
   hole is `ENOENT` before the destination is looked at when nothing
   touched the 2 MiB around it here, as when Linux has no page table there,
   which Linux may also have freed or kept otherwise.
-- **`/proc/locks`, in part**: PIDs are those of the reader's PID namespace,
-  where Linux's are those of the one `/proc` was mounted in. A `flock` lock a
+- **`/proc/locks`, in part**: a `flock` lock a
   program on the host holds on a file of the host is not listed, though it
   conflicts with the guest's, nor are those that wait for it alone. One that
   waits looks again every 10 ms, where Linux wakes it: until then it is not

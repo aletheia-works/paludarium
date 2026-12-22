@@ -129,7 +129,8 @@ pub struct Config {
     pub entries: Vec<GuestEntry>,
     pub mounts: Vec<Mount>,
     pub tty: Option<TerminalInfo>,
-    /// Only meaningful in wasm; the native build has no JIT.
+    /// The WebAssembly build's JIT; the native build does not read it, and
+    /// has its own through [`Session::with_compiler`].
     pub jit: bool,
     /// What the guest may take from the host; unlimited by default.
     pub limits: Limits,
@@ -227,7 +228,7 @@ impl Session {
         self.compiler = Some(compiler);
         self
     }
-    /// Validates the configuration. Mounts are not implemented in the core emulator.
+    /// Validates the configuration and opens the mounted host directories.
     pub fn new(config: Config, host: Arc<dyn Host>) -> Result<Self, Error> {
         if let Some(cwd) = &config.cwd
             && (!cwd.starts_with(b"/") || paludarium_vfs::normalize_path(cwd).is_err())

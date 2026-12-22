@@ -40,7 +40,7 @@ fn main() -> Result<(), paludarium::Error> {
   `Some(path)` で指定します。既定の `None` は `/` です）、`mounts`（ホストのディレクトリ。
   下を参照）、`tty`（`Some(TerminalInfo::new(columns, rows))` にすると、ゲストの標準の
   ストリームがその大きさの端末になります。既定の `None` では、端末は `Host` に任せます）、
-  `jit`（使うのは WebAssembly 版だけです。ネイティブ版には JIT がありません）、
+  `jit`（読むのは WebAssembly 版だけです。ネイティブの JIT は[下](#use-the-native-jit)を参照）、
   `limits`、`network` です。
 - `limits` は `Limits` で、既定では上限がありません。`Limits::default().with_tasks(n)`
   は、ゲストが持てるタスクを `n` 個までにします（タスクはスレッドと、回収されるまでの
@@ -63,6 +63,27 @@ fn main() -> Result<(), paludarium::Error> {
   標準入出力をホストのプロセスにつなぎます。
 - `ExitStatus::command_exit_code()` は、コマンドが返す終了コードです。終了コードか、
   128 + シグナルの番号になります。
+
+## ネイティブの JIT を使う {#use-the-native-jit}
+
+`Session` は、コンパイラを渡さなければ、ゲストをインタープリターだけで動かします。
+[コマンド](./cli)は既定で渡しますが、ライブラリは渡しません。コンパイラは別のクレートに
+あるので、`paludarium` と同じ版を足してください。
+
+```sh
+cargo add paludarium-jit-native
+```
+
+```rust
+let mut session = Session::new(config, Arc::new(NativeHost::new()))?;
+if let Some(compiler) = paludarium_jit_native::compiler(paludarium_jit_native::DEFAULT_THRESHOLD) {
+    session = session.with_compiler(compiler);
+}
+```
+
+`compiler(threshold)` は、命令のブロックが `threshold` 回動いたところでコンパイルします
+（[アーキテクチャ](../design/architecture#the-native-jit)）。ホストに JIT がなければ `None`
+です。JIT があるのは x86-64 の Linux のホストだけです。
 
 ## ホストのディレクトリを見せる
 

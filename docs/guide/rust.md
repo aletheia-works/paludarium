@@ -41,8 +41,8 @@ fn main() -> Result<(), paludarium::Error> {
   (host directories, see below), `tty`
   (`Some(TerminalInfo::new(columns, rows))` gives the guest's standard streams
   a terminal of that size; `None`, the default, leaves the terminal to the
-  `Host`), `jit` (used only by the WebAssembly build; the native build has no
-  JIT), `limits` and `network`.
+  `Host`), `jit` (read only by the WebAssembly build; for the native JIT, see
+  [below](#use-the-native-jit)), `limits` and `network`.
 - `limits` is a `Limits`, unlimited by default.
   `Limits::default().with_tasks(n)` lets the guest have at most `n` tasks
   (threads, and processes until they are reaped, as a cgroup's `pids.max`;
@@ -67,6 +67,28 @@ fn main() -> Result<(), paludarium::Error> {
   host process.
 - `ExitStatus::command_exit_code()` is the status a command reports: the exit
   code, or 128 + the signal number.
+
+## Use the native JIT
+
+A `Session` runs the guest in the interpreter unless it is given a compiler;
+the [command](./cli) gives it one by default, the library does not. The
+compiler is in a crate of its own, to be added at the same version as
+`paludarium`:
+
+```sh
+cargo add paludarium-jit-native
+```
+
+```rust
+let mut session = Session::new(config, Arc::new(NativeHost::new()))?;
+if let Some(compiler) = paludarium_jit_native::compiler(paludarium_jit_native::DEFAULT_THRESHOLD) {
+    session = session.with_compiler(compiler);
+}
+```
+
+`compiler(threshold)` compiles a block of instructions once it has run
+`threshold` times ([Architecture](../design/architecture#the-native-jit)). It
+is `None` where the host has no JIT; only Linux on x86-64 hosts has one.
 
 ## Show a host directory
 

@@ -271,7 +271,10 @@ impl Sched {
             self.dl.cpu = cpu;
         }
         let params = |sched: &Sched| (sched.policy, sched.runtime, sched.deadline, sched.period);
-        if self.deadline_policy() && params(was) != params(self) && self.dl.deadline < now {
+        // One that never was a deadline task has no deadline yet (0), also
+        // as the clock starts from 0.
+        let passed = self.dl.deadline == 0 || self.dl.deadline < now;
+        if self.deadline_policy() && params(was) != params(self) && passed {
             self.dl_new_period(now, cpu);
         }
         (self.absolute_deadline() != was.absolute_deadline()).then(|| self.absolute_deadline())
@@ -980,6 +983,20 @@ mod tests {
         assert_eq!(sched.dl.runtime, 10 << 10);
         sched.policy = SCHED_FIFO;
         assert_eq!(sched.absolute_deadline(), 0);
+    }
+    /// The clock may read 0 as a program starts (the tests' virtual one).
+    #[test]
+    fn a_task_made_a_deadline_task_as_the_clock_starts_has_its_runtime() {
+        let mut normal = Sched::default();
+        let mut made = Sched {
+            policy: SCHED_DEADLINE,
+            runtime: 500_000,
+            deadline: 1_000_000,
+            period: 1_000_000,
+            ..Sched::default()
+        };
+        assert_eq!(made.dl_set_from(&mut normal, 0, 0), Some(1_000_000));
+        assert_eq!(made.dl_throttled_until(), None);
     }
     /// A task that leaves the class and comes back before its deadline
     /// keeps that deadline and the runtime it had, as Linux keeps them,

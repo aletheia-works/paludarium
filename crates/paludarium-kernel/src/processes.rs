@@ -3210,6 +3210,52 @@ impl Processes {
             ..signals::PendingSignal::user(number, 0)
         }
     }
+    /// Lets the parent of process `pid`, which a SIGCONT has continued, see
+    /// that in its wait, and sends it SIGCHLD unless it ignores it or asked
+    /// for SA_NOCLDSTOP.
+    fn report_continue(entries: &mut BTreeMap<u32, Entry>, pid: u32) {
+        let Some(entry) = entries.get_mut(&pid) else {
+            return;
+        };
+        entry.stop_report = None;
+        entry.continue_report = true;
+        let (parent, maker) = (entry.parent, entry.maker);
+        let child = signals::ChildSignal {
+            pid,
+            uid: entry.group.task_ids(pid, pid).uid,
+            status: 18,
+            cpu: entry.group.process_times(),
+        };
+        if let Some(parent) = entries.get(&parent)
+            && parent.group.wants_stop_notices()
+        {
+            let pid = parent.space.number(pid);
+            parent.group.notify_child(
+                signals::CLD_CONTINUED,
+                signals::ChildSignal { pid, ..child },
+                maker,
+            );
+        }
+    }
+    /// Continues `group` if it is stopped, for a SIGCONT that no process
+    /// sends (a timer's): its parent sees it as one from [`Self::signal`].
+    /// Under the table's lock, as [`Self::job_stop`].
+    pub(crate) fn continue_group(&self, group: &ThreadGroup) {
+        let mut entries = self.entries.lock().unwrap_or_else(PoisonError::into_inner);
+        if !group.resume() {
+            return;
+        }
+        let pid = entries
+            .iter()
+            .find(|(_, entry)| {
+                entry.status.is_none() && std::ptr::eq(Arc::as_ptr(&entry.group), group)
+            })
+            .map(|(&pid, _)| pid);
+        if let Some(pid) = pid {
+            Self::report_continue(&mut entries, pid);
+        }
+        self.changed.notify();
+    }
     /// Sends `signal` to `pid`, or to its thread `thread`.
     fn deliver(
         entries: &mut BTreeMap<u32, Entry>,
@@ -3271,25 +3317,7 @@ impl Processes {
         if number == 18 && entry.status.is_none() && entry.group.is_stopped() {
             send(&entry.group)?;
             entry.group.job_continue();
-            entry.stop_report = None;
-            entry.continue_report = true;
-            let (parent, maker) = (entry.parent, entry.maker);
-            let child = signals::ChildSignal {
-                pid,
-                uid: entry.group.task_ids(pid, pid).uid,
-                status: 18,
-                cpu: entry.group.process_times(),
-            };
-            if let Some(parent) = entries.get(&parent)
-                && parent.group.wants_stop_notices()
-            {
-                let pid = parent.space.number(pid);
-                parent.group.notify_child(
-                    signals::CLD_CONTINUED,
-                    signals::ChildSignal { pid, ..child },
-                    maker,
-                );
-            }
+            Self::report_continue(entries, pid);
             return Ok(());
         }
         // Whether it ends the whole process from the moment it is sent, as

@@ -10,6 +10,7 @@ use paludarium_host::{ClockId, WaitOutcome};
 use paludarium_mmu::AddressSpace;
 use paludarium_types::{Errno, ExitStatus, GuestAddr};
 use std::{
+    cell::RefCell,
     collections::{BTreeMap, BTreeSet},
     sync::{
         Arc, Mutex, PoisonError,
@@ -308,6 +309,9 @@ pub struct ThreadGroup {
     stop_signal: std::sync::atomic::AtomicI32,
     /// What is due in the session with no system call.
     deadlines: std::sync::OnceLock<Arc<crate::deadlines::Deadlines>>,
+    /// The process table the group is in, whose parent hears of a continue
+    /// a timer makes ([`Self::timer_continues`]).
+    processes: std::sync::OnceLock<std::sync::Weak<crate::Processes>>,
 }
 /// An interval timer of the process's CPU time, as Linux's `cpu_itimer`:
 /// when it expires, in the process's CPU time (0 while it is disarmed), and
@@ -434,6 +438,7 @@ impl Default for ThreadGroup {
             traced: AtomicU32::new(0),
             stop_signal: std::sync::atomic::AtomicI32::new(0),
             deadlines: std::sync::OnceLock::new(),
+            processes: std::sync::OnceLock::new(),
         }
     }
 }
@@ -820,6 +825,7 @@ impl ThreadGroup {
             ),
             first_namespaces: self.first_namespaces.clone(),
             deadlines: self.deadlines.clone(),
+            processes: self.processes.clone(),
             exe_file: Mutex::new(
                 self.exe_file
                     .lock()
@@ -1048,6 +1054,7 @@ impl ThreadGroup {
     /// which is `cpu`, and wakes its threads for their signals; whether any
     /// is still armed.
     fn expire_foreign(&self, task: crate::processes::TaskRef, cpu: u64) -> bool {
+        let continues = RefCell::default();
         let (directed, armed) = {
             let mut pending = self
                 .process_pending
@@ -1056,7 +1063,7 @@ impl ThreadGroup {
             let mut timers = self.timers.lock().unwrap_or_else(PoisonError::into_inner);
             let queued = pending.pending.len();
             let directed = timers.expire_foreign(&mut pending, task, cpu, |number, thread| {
-                self.timer_queues(number, thread, Sent::Leader)
+                self.timer_sends(number, thread, Sent::Leader, &continues)
             });
             // Counted as they are queued, for the processes sharing the
             // dispositions too ([`Self::count_queued`]).
@@ -1069,6 +1076,7 @@ impl ThreadGroup {
             };
             (directed, (timers.foreign_armed(task), fired))
         };
+        self.timer_continues(&continues.into_inner());
         self.send_directed(directed);
         // A signal for the process waits in its pending set: the thread it
         // is for looks again.
@@ -1240,6 +1248,59 @@ impl ThreadGroup {
                 .targets
                 .keeps(thread.map_or(sent, Sent::Thread), number)
     }
+    /// [`Self::timer_queues`], which notes in `continues` a SIGCONT for
+    /// [`Self::timer_continues`], whether it is queued or not.
+    fn timer_sends(
+        &self,
+        number: i32,
+        thread: Option<u32>,
+        sent: Sent,
+        continues: &RefCell<Vec<Option<u32>>>,
+    ) -> bool {
+        if number == 18 {
+            continues.borrow_mut().push(thread);
+        }
+        self.timer_queues(number, thread, sent)
+    }
+    /// What Linux's `prepare_signal` does for the SIGCONT of a timer before
+    /// it looks whether the signal is ignored: it takes the pending stop
+    /// signals away and continues the process if it is stopped, which its
+    /// parent hears of. `threads` are those the timers name, none for the
+    /// process; one that has exited is sent nothing. Called with no lock
+    /// held.
+    fn timer_continues(&self, threads: &[Option<u32>]) {
+        if !threads
+            .iter()
+            .any(|thread| thread.is_none_or(|tid| self.has_member(tid)))
+        {
+            return;
+        }
+        (19..=22).for_each(|stop| self.flush(stop));
+        self.continue_stopped();
+    }
+    /// Continues the process if it is stopped, and lets its parent see that
+    /// ([`crate::Processes::continue_group`]).
+    pub(crate) fn continue_stopped(&self) {
+        if !self.is_stopped() {
+            return;
+        }
+        match self.processes.get().and_then(std::sync::Weak::upgrade) {
+            Some(processes) => processes.continue_group(self),
+            None => {
+                self.resume();
+            }
+        }
+    }
+    /// Ends the group stop, if there is one, and wakes the threads: whether
+    /// there was one.
+    pub(crate) fn resume(&self) -> bool {
+        let stopped = self.stopped.swap(false, Ordering::SeqCst);
+        if stopped {
+            self.targets.resume();
+            self.inbox_of_process().passed_on();
+        }
+        stopped
+    }
     /// Sends the signals of SIGEV_THREAD_ID timers to their threads'
     /// inboxes. A thread that has exited loses its timer's signal, as on
     /// Linux; one Linux drops as ignored, with none of its timer's pending
@@ -1374,9 +1435,8 @@ impl ThreadGroup {
             .get(&number)
             .map_or(0, |action| action.handler);
         let ignored = signals::ignores(handler, number, self.targets.unkillable());
-        if number == 18 && self.stopped.swap(false, Ordering::SeqCst) {
-            self.targets.resume();
-            self.inbox_of_process().passed_on();
+        if number == 18 {
+            self.resume();
         }
         !ignored || matches!(number, 9 | 19) || self.targets.keeps(sent, number)
     }
@@ -1845,6 +1905,10 @@ impl ThreadGroup {
     pub(crate) fn watch(&self, deadlines: &Arc<crate::deadlines::Deadlines>) {
         let _ = self.deadlines.set(Arc::clone(deadlines));
     }
+    /// The group is in `processes`, as are those of its forks.
+    pub(crate) fn enter_table(&self, processes: &Arc<crate::Processes>) {
+        let _ = self.processes.set(Arc::downgrade(processes));
+    }
     /// The thread of `inbox` sleeps until a time it knows beforehand, for as
     /// long as what this gives is kept ([`crate::deadlines`]).
     pub(crate) fn sleeping(
@@ -1964,8 +2028,9 @@ impl ThreadGroup {
         };
         let mut timers = self.timers.lock().unwrap_or_else(PoisonError::into_inner);
         let suspended = self.suspended.load(Ordering::SeqCst);
+        let continues = RefCell::default();
         let mut directed = timers.expire(&mut pending, now, (suspended, real), |number, thread| {
-            self.timer_queues(number, thread, wall)
+            self.timer_sends(number, thread, wall, &continues)
         });
         self.wall_armed.store(timers.wall_armed(), Ordering::SeqCst);
         let running = pending.pending.len();
@@ -1979,7 +2044,9 @@ impl ThreadGroup {
                         .then(|| threads.get(&tid).copied())
                         .flatten()
                 },
-                |number, thread| self.timer_queues(number, thread, Sent::Thread(*runner)),
+                |number, thread| {
+                    self.timer_sends(number, thread, Sent::Thread(*runner), &continues)
+                },
             ));
             self.posix_cpu_armed
                 .store(timers.cpu_armed(), Ordering::SeqCst);
@@ -2008,6 +2075,7 @@ impl ThreadGroup {
             })
             .collect();
         drop(pending);
+        self.timer_continues(&continues.into_inner());
         for (number, sent) in fired {
             self.inbox_of_process().queued_elsewhere(number, sent);
         }
@@ -4743,6 +4811,18 @@ mod exec_thread_tests {
         assert!(!group.retired(1));
         assert_eq!(group.active_threads(), 1);
         assert!(group.members.lock().unwrap().contains_key(&1));
+    }
+    #[test]
+    fn a_timers_sigcont_to_a_thread_that_has_exited_continues_nothing() {
+        let group = group();
+        group.members.lock().unwrap().remove(&2);
+        assert!(group.job_stop());
+        group.timer_continues(&[]);
+        group.timer_continues(&[Some(2)]);
+        assert!(group.is_stopped());
+        // Of two timers, one to a live thread is enough.
+        group.timer_continues(&[Some(2), Some(1)]);
+        assert!(!group.is_stopped());
     }
     #[test]
     fn subsequent_exec_can_acquire_owner() {

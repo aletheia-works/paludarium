@@ -2174,6 +2174,87 @@ mod process {
             assert_eq!(syscall(&mut k, &mut t, &m, 61, [pid, DATA, 11, 0, 0, 0]), 0);
         }
     }
+    /// A parent and its child, and the host they run on.
+    struct ParentAndChild {
+        parent: (Kernel, Thread, AddressSpace),
+        child: (Box<Kernel>, Thread, Arc<AddressSpace>),
+        host: Arc<paludarium_host::testing::RecordingHost>,
+    }
+    /// A child stopped by SIGSTOP, with a timer set to send SIGCONT to it
+    /// (`notify` 0, or 4 for its thread) 1 ms from now, and the mask or
+    /// SIGCONT's handler it has.
+    fn stopped_with_a_timer(notify: u32, handler: u64, mask: u64) -> ParentAndChild {
+        let host = Arc::new(paludarium_host::testing::RecordingHost::new());
+        host.set_clock(paludarium_host::ClockId::Monotonic, 1_000_000_000);
+        let mut k = Kernel::new(Arc::clone(&host) as Arc<dyn paludarium_host::Host>);
+        k.enter_thread(1);
+        let (_, mut t, m) = setup();
+        let (mut c, mut ct, cm) = fork(&mut k, &mut t, &m);
+        let write = |at: u64, value: u64| cm.write_u64(GuestAddr(DATA + at), value).unwrap();
+        // sigaction: the handler, SA_RESTORER, a restorer, no mask.
+        for (at, value) in [(0, handler), (8, 0x0400_0000), (16, 0x40_1000), (24, 0)] {
+            write(at, value);
+        }
+        assert_eq!(syscall(&mut c, &mut ct, &cm, 13, [18, DATA, 0, 8, 0, 0]), 0);
+        write(0, mask);
+        assert_eq!(syscall(&mut c, &mut ct, &cm, 14, [2, DATA, 0, 8, 0, 0]), 0);
+        write(0, 7);
+        write(8, 18 | u64::from(notify) << 32);
+        write(16, u64::from(ct.tid));
+        let made = [1, DATA, DATA + 0x40, 0, 0, 0];
+        assert_eq!(syscall(&mut c, &mut ct, &cm, 222, made), 0);
+        for (at, value) in [(0, 0), (8, 0), (16, 0), (24, 1_000_000)] {
+            write(at, value);
+        }
+        assert_eq!(syscall(&mut c, &mut ct, &cm, 223, [0, 0, DATA, 0, 0, 0]), 0);
+        let born = crate::signals::generation();
+        assert!(k.processes().job_stop(ct.tid, &c.group, 19, born));
+        ParentAndChild {
+            parent: (k, t, m),
+            child: (c, ct, cm),
+            host,
+        }
+    }
+    #[test]
+    fn a_timers_sigcont_is_a_continue_the_parent_sees() {
+        // Default, ignored, blocked, handled, and to the thread, as the
+        // timer-cont guest has them on Linux 7.4; by a thread that waits
+        // and by one at a checkpoint.
+        for (name, notify, handler, mask) in [
+            ("default", 0, 0, 0),
+            ("ignored", 0, 1, 0),
+            ("blocked", 0, 0, 1 << 17),
+            ("handled", 0, 0x40_2000, 0),
+            ("thread", 4, 0, 0),
+        ] {
+            for waits in [false, true] {
+                let made = stopped_with_a_timer(notify, handler, mask);
+                let (mut k, mut t, m) = made.parent;
+                let (mut c, mut ct, cm) = made.child;
+                let host = made.host;
+                let pid = u64::from(ct.tid);
+                // Before the timer's time nothing happens.
+                c.group.expire_due(1_000_500_000);
+                assert!(c.group.is_stopped(), "{name}");
+                host.set_clock(paludarium_host::ClockId::Monotonic, 1_002_000_000);
+                if waits {
+                    c.group.expire_due(1_002_000_000);
+                } else {
+                    c.checkpoint(&mut ct, &cm);
+                }
+                assert!(!c.group.is_stopped(), "{name} {waits}");
+                // WNOHANG, WUNTRACED and WCONTINUED: the continue, no stop.
+                let wait = [pid, DATA, 11, 0, 0, 0];
+                assert_eq!(syscall(&mut k, &mut t, &m, 61, wait), pid, "{name} {waits}");
+                assert_eq!(
+                    m.read_u64(GuestAddr(DATA)).unwrap() as u32,
+                    0xffff,
+                    "{name} {waits}"
+                );
+                assert_eq!(syscall(&mut k, &mut t, &m, 61, wait), 0, "{name} {waits}");
+            }
+        }
+    }
     #[test]
     fn child_changes_wake_the_waits_for_a_child() {
         let (mut k, mut t, m) = setup();

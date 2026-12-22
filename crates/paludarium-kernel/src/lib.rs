@@ -1395,6 +1395,7 @@ impl Kernel {
         processes.aux_clocks = Arc::clone(&files.aux_clocks);
         processes.wake_clock = Some(paludarium_host::WakeClock::new(Arc::clone(&host)));
         let processes = Arc::new(processes);
+        group.enter_table(&processes);
         // Every descriptor table grows as the machine's `fs.nr_open` lets it.
         files.nr_open = Arc::clone(&processes.sysctls.nr_open);
         // And every path walk asks the machine's `fs.protected_symlinks`.
@@ -2165,7 +2166,7 @@ impl Kernel {
             self.group.take_process(&mut thread.state);
         }
         if thread.state.pending.iter().any(|s| s.number == 18) {
-            self.group.job_continue();
+            self.group.continue_stopped();
         }
         // The CPU-time interval timers count what this thread has run since
         // its last system call too, as Linux's tick does, and so do the

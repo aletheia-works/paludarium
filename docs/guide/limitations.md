@@ -527,6 +527,12 @@ still follow 7.0 and are moving to master
   mode or owner of `/proc` or `/proc`'s system-wide files, which only root
   may give these files of root's, is `EPERM`, where Linux keeps it, and
   times set on them are not kept: their `stat` shows the times they had.
+- **Access and change times**: `stat` and `statx` give 0 for both, whatever
+  the file and its file system, a mounted host directory's too: neither
+  `utimensat`, a read nor a change of the file's bytes, mode or owner shows
+  in them. On Linux the access time is the one given or that of a read, as
+  the mount's `relatime` and the like allow, and the change time that of the
+  last change. Only the modification time is kept.
 - **A pipe's times**: a pipe's and a FIFO's access and change times are 0,
   as every file's here, where Linux's pipe takes the time it is made for
   all three, a FIFO's read stamps its access time, and a FIFO's write and

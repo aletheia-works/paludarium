@@ -2952,7 +2952,11 @@ impl Walk {
                         ),
                     );
                 }
-                refuse(EACCES, format!("R{ptr} invalid mem access '{}'", p.name()))
+                refuse_about(
+                    EACCES,
+                    format!("R{ptr} invalid mem access '{}'", p.name()),
+                    About::NullDeref { reg: ptr, ptr: p },
+                )
             }
             Reg::Ptr(Ptr::Value(map, var), base) => {
                 let total = i64::from(base) + i64::from(off);
@@ -3755,9 +3759,10 @@ fn ctx_offset(r: u8, off: i32, var: Scalar) -> Checked<()> {
             EACCES,
             format!("negative offset ctx ptr R{r} off={off} disallowed"),
         ),
-        off => refuse(
+        off => refuse_about(
             EACCES,
             format!("dereference of modified ctx ptr R{r} off={off} disallowed"),
+            About::Moved { reg: r, off },
         ),
     }
 }
@@ -4412,6 +4417,7 @@ fn pointer_math(
     scalar_is_dst: bool,
 ) -> Checked<Reg> {
     let dst = insn.dst;
+    let reg = if scalar_is_dst { insn.src } else { dst };
     let adds_nothing = insn.op() == alu::ADD && scalar.known() == Some(0);
     let fixed_in_place = match ptr {
         Ptr::MaybeNull(..) => Some(", null-check it first"),
@@ -4420,9 +4426,10 @@ fn pointer_math(
     };
     match (insn.op(), insn.class() == class::ALU64, fixed_in_place) {
         (alu::SUB, false, _) => Ok(UNKNOWN),
-        (alu::ADD, false, _) => refuse(
+        (alu::ADD, false, _) => refuse_about(
             EACCES,
             format!("R{dst} 32-bit pointer arithmetic prohibited"),
+            About::Narrow { reg, ptr },
         ),
         (_, _, Some(advice)) => {
             let line = format!(
@@ -4434,11 +4441,18 @@ fn pointer_math(
                     EACCES,
                     line,
                     About::Arithmetic {
-                        reg: dst,
+                        reg,
                         kind: ptr.name(),
                     },
                 ),
-                _ => refuse(EACCES, line),
+                _ => refuse_about(
+                    EACCES,
+                    line,
+                    About::BeforeNullCheck {
+                        reg,
+                        kind: ptr.name(),
+                    },
+                ),
             }
         }
         (alu::ADD | alu::SUB, true, None) => moved_pointer(insn, ptr, base, scalar, scalar_is_dst),
@@ -4462,7 +4476,8 @@ fn near(off: i64) -> bool {
 /// greatest offset is asked where the pointer is used.
 fn moved_pointer(insn: Insn, ptr: Ptr, base: i32, by: Scalar, by_is_dst: bool) -> Checked<Reg> {
     let name = ptr.name();
-    let far = |line: String| refuse(Errno::EINVAL, line);
+    let reg = if by_is_dst { insn.src } else { insn.dst };
+    let far = |line: String| refuse_about(Errno::EINVAL, line, About::FarNumber(reg));
     match (by.known(), by.signed().0) {
         (Some(v), _) if !near(v as i64) => {
             return far(format!(
@@ -4485,15 +4500,20 @@ fn moved_pointer(insn: Insn, ptr: Ptr, base: i32, by: Scalar, by_is_dst: bool) -
     }
     let sub = insn.op() == alu::SUB;
     if sub && by_is_dst {
-        return refuse(
+        return refuse_about(
             EACCES,
             format!("R{} tried to subtract pointer from scalar", insn.dst),
+            About::FromNumber {
+                ptr: insn.src,
+                number: insn.dst,
+            },
         );
     }
     if sub && matches!(ptr, Ptr::Stack(..)) {
-        return refuse(
+        return refuse_about(
             EACCES,
             format!("R{} subtraction from stack pointer prohibited", insn.dst),
+            About::FromStack(insn.dst),
         );
     }
     let how = if sub { Op::Sub } else { Op::Add };
@@ -4514,7 +4534,15 @@ fn moved_pointer(insn: Insn, ptr: Ptr, base: i32, by: Scalar, by_is_dst: bool) -
     let whole = Scalar::moved(Op::Add, var, Scalar::exact(base as u64)).unwrap_or(Scalar::ANY);
     let least = whole.signed().0;
     if !near(least) {
-        return far(format!("{name} pointer offset {least} is not allowed"));
+        return refuse_about(
+            Errno::EINVAL,
+            format!("{name} pointer offset {least} is not allowed"),
+            About::FarPointer {
+                from: reg,
+                reg: insn.dst,
+                ptr,
+            },
+        );
     }
     // A far fixed offset that the variable one makes near is kept in it.
     let (base, var) = if near(base) { (base, var) } else { (0, whole) };

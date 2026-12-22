@@ -1256,9 +1256,12 @@ still follow 7.0 and are moving to master
   the second half of a 64-bit constant, a call that closes a circle of
   calls, named at the call master meets first) and of a helper the type
   may not call; and of a path's registers and memory where it is about a
-  register not readable, a number read through, a helper's argument that
-  is not the context or that may be NULL, a map's value read past its
-  bounds, or a map's pointer moved. For those, master also writes what the
+  register not readable, a number or a pointer that may be NULL read
+  through, the context read through once moved, arithmetic a pointer does
+  not take (32-bit, before its NULL check, by an offset too far, a map's,
+  a stack's subtraction, a pointer taken from a number), a helper's
+  argument that is not the context or that may be NULL, or a map's value
+  read past its bounds. For those, master also writes what the
   path did before ("Causal path"): each branch it took, and what happened
   to the register, back through the moves that copied it and to a value
   that did not read the one before it, which is kept here for each path

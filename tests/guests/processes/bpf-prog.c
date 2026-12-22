@@ -3450,6 +3450,81 @@ static int case_explained(void) {
     EXPLAINED_MAPS("a load-acquire from a value", KEY4(array), CALL(LOOKUP), JEQ(0, 0, 3), MOV(2, 5),
                    I(0xdb, 2, 0, 0, 0x100), LDX_W(0, 2, 0), EXIT());
 #undef FN
+    /* A register of the wrong type: which pointer, and which register is
+       walked where the pointer is the operation's source. */
+    int hash = map(1, 4, 8, 1, 0);
+    uint32_t of[32] = {12, 4, 4, 2, 0, (uint32_t)array};
+    int outer = (int)bpf(0, of, sizeof of);
+    EXPLAINED_MAPS("null value read", KEY4(hash), CALL(LOOKUP), LDX_DW(0, 0, 0), MOV(0, 0), EXIT());
+    EXPLAINED_MAPS("null value copied and read", KEY4(hash), CALL(LOOKUP), MOV_REG(6, 0), LDX_DW(0, 6, 0),
+                   MOV(0, 0), EXIT());
+    EXPLAINED_MAPS("null value written", KEY4(hash), CALL(LOOKUP), ST_DW(0, 0, 1), MOV(0, 0), EXIT());
+    EXPLAINED_MAPS("null value moved", KEY4(hash), CALL(LOOKUP), ADD(0, 4), MOV(0, 0), EXIT());
+    EXPLAINED("32-bit add to a pointer", I(0x04, 1, 0, 0, 1), MOV(0, 0), EXIT());
+    EXPLAINED("number minus pointer", MOV(2, 1), I(0x1f, 2, 1, 0, 0), MOV(0, 0), EXIT());
+    EXPLAINED("stack pointer minus", MOV_REG(1, 10), I(0x17, 1, 0, 0, 8), MOV(0, 0), EXIT());
+    EXPLAINED("far add", ADD(1, 0x20000000), MOV(0, 0), EXIT());
+    EXPLAINED("add of any number", MOV_REG(6, 1), CALL(7), I(0x67, 0, 0, 0, 32), I(0x0f, 6, 0, 0, 0),
+              MOV(0, 0), EXIT());
+    EXPLAINED("add of a far range", MOV_REG(6, 1), CALL(7), I(0x67, 0, 0, 0, 32), I(0xc7, 0, 0, 0, 1),
+              I(0x0f, 6, 0, 0, 0), MOV(0, 0), EXIT());
+    EXPLAINED("two adds to a far one", ADD(1, 0x1fffffff), ADD(1, 0x1fffffff), MOV(0, 0), EXIT());
+    EXPLAINED("context moved", ADD(1, 4), LDX_W(0, 1, 0), EXIT());
+    EXPLAINED_MAPS("null map read", KEY4(outer), CALL(LOOKUP), LDX_W(0, 0, 0), MOV(0, 0), EXIT());
+    EXPLAINED_MAPS("null map written", KEY4(outer), CALL(LOOKUP), ST_W(0, 0, 1), MOV(0, 0), EXIT());
+    EXPLAINED_MAPS("null map moved", KEY4(outer), CALL(LOOKUP), ADD(0, 8), MOV(0, 0), EXIT());
+    EXPLAINED_MAPS("null map passed for the map", KEY4(outer), CALL(LOOKUP), MOV_REG(1, 0), MOV_REG(2, 10),
+                   ADD(2, -4), CALL(LOOKUP), MOV(0, 0), EXIT());
+    EXPLAINED_MAPS("null value, 32-bit add", KEY4(hash), CALL(LOOKUP), I(0x04, 0, 0, 0, 1), MOV(0, 0),
+                   EXIT());
+    EXPLAINED_MAPS("null value added to a number", KEY4(hash), CALL(LOOKUP), MOV(6, 1), I(0x0f, 6, 0, 0, 0),
+                   MOV(0, 0), EXIT());
+    EXPLAINED_MAPS("null value, 32-bit add to a number", KEY4(hash), CALL(LOOKUP), MOV(6, 1),
+                   I(0x0c, 6, 0, 0, 0), MOV(0, 0), EXIT());
+    EXPLAINED_MAPS("null value less a number", KEY4(hash), CALL(LOOKUP), I(0x17, 0, 0, 0, 4), MOV(0, 0),
+                   EXIT());
+    EXPLAINED_MAPS("number less null value", KEY4(hash), CALL(LOOKUP), MOV(6, 1), I(0x1f, 6, 0, 0, 0),
+                   MOV(0, 0), EXIT());
+    EXPLAINED_MAPS("null value multiplied", KEY4(hash), CALL(LOOKUP), I(0x27, 0, 0, 0, 2), MOV(0, 0), EXIT());
+    EXPLAINED_MAPS("null value plus 0", KEY4(hash), CALL(LOOKUP), ADD(0, 0), MOV(0, 0), EXIT());
+    EXPLAINED_MAPS("atomic through null value", KEY4(hash), CALL(LOOKUP), MOV(2, 1), I(0xdb, 0, 2, 0, 0),
+                   MOV(0, 0), EXIT());
+    EXPLAINED_MAPS("null value read past its first bytes", KEY4(hash), CALL(LOOKUP), LDX_W(0, 0, 4),
+                   MOV(0, 0), EXIT());
+    EXPLAINED("stack, 32-bit add", MOV_REG(1, 10), I(0x04, 1, 0, 0, 1), MOV(0, 0), EXIT());
+    EXPLAINED_MAPS("value, 32-bit add", KEY4(hash), CALL(LOOKUP), JEQ(0, 0, 1), I(0x04, 0, 0, 0, 1),
+                   MOV(0, 0), EXIT());
+    EXPLAINED("number, 32-bit add of the context", MOV(2, 1), I(0x0c, 2, 1, 0, 0), MOV(0, 0), EXIT());
+    EXPLAINED("number less the stack", MOV(2, 1), I(0x1f, 2, 10, 0, 0), MOV(0, 0), EXIT());
+    EXPLAINED_MAPS("number less a value", KEY4(hash), CALL(LOOKUP), JEQ(0, 0, 1), MOV(6, 1),
+                   I(0x1f, 6, 0, 0, 0), MOV(0, 0), EXIT());
+    EXPLAINED("stack less a register", MOV_REG(1, 10), MOV(2, 8), I(0x1f, 1, 2, 0, 0), MOV(0, 0), EXIT());
+    EXPLAINED("stack, far add", MOV_REG(1, 10), ADD(1, 0x20000000), MOV(0, 0), EXIT());
+    EXPLAINED("context, far add of a register", MOV(2, 0x20000000), I(0x0f, 1, 2, 0, 0), MOV(0, 0), EXIT());
+    EXPLAINED("far number plus the context", MOV(2, 0x20000000), I(0x0f, 2, 1, 0, 0), MOV(0, 0), EXIT());
+    EXPLAINED("far number less the context", MOV(2, 0x20000000), I(0x1f, 2, 1, 0, 0), MOV(0, 0), EXIT());
+    EXPLAINED("any number plus the context", MOV_REG(6, 1), CALL(7), I(0x0f, 0, 6, 0, 0), MOV(0, 0), EXIT());
+    EXPLAINED("far range plus the context", MOV_REG(6, 1), CALL(7), I(0x67, 0, 0, 0, 32),
+              I(0xc7, 0, 0, 0, 1), I(0x0f, 0, 6, 0, 0), MOV(0, 0), EXIT());
+    EXPLAINED_MAPS("value plus any number", KEY4(hash), CALL(LOOKUP), JEQ(0, 0, 1), MOV_REG(6, 0), CALL(7),
+                   I(0x0f, 6, 0, 0, 0), MOV(0, 0), EXIT());
+    EXPLAINED("stack, two adds to a far one", MOV_REG(1, 10), ADD(1, 0x1fffffff), ADD(1, 0x1fffffff),
+              MOV(0, 0), EXIT());
+    EXPLAINED_MAPS("value, two adds to a far one", KEY4(hash), CALL(LOOKUP), JEQ(0, 0, 1),
+                   ADD(0, 0x1fffffff), ADD(0, 0x1fffffff), MOV(0, 0), EXIT());
+    EXPLAINED("number plus a far context", ADD(1, 0x1fffffff), MOV(2, 0x1fffffff), I(0x0f, 2, 1, 0, 0),
+              MOV(0, 0), EXIT());
+    EXPLAINED_MAPS("value, a far subtract", KEY4(hash), CALL(LOOKUP), JEQ(0, 0, 1),
+                   I(0x17, 0, 0, 0, 0x20000000), MOV(0, 0), EXIT());
+    EXPLAINED_MAPS("value, two subtracts to a far one", KEY4(hash), CALL(LOOKUP), JEQ(0, 0, 1),
+                   I(0x17, 0, 0, 0, 0x1fffffff), I(0x17, 0, 0, 0, 0x1fffffff), MOV(0, 0), EXIT());
+    EXPLAINED("context moved, written", ADD(1, 4), ST_W(1, 48, 1), MOV(0, 0), EXIT());
+    EXPLAINED("context moved, copied and read", ADD(1, 4), MOV_REG(6, 1), LDX_W(0, 6, 0), MOV(0, 0), EXIT());
+    EXPLAINED("context moved for BPF_LD_ABS", MOV_REG(6, 1), ADD(6, 4), I(0x30, 0, 0, 0, 0), MOV(0, 0),
+              EXIT());
+    EXPLAINED("context moved below, passed", ADD(1, -4), CALL(46), MOV(0, 0), EXIT());
+    EXPLAINED("context at an index, passed", MOV_REG(6, 1), CALL(7), I(0x57, 0, 0, 0, 4),
+              I(0x0f, 6, 0, 0, 0), MOV_REG(1, 6), CALL(46), MOV(0, 0), EXIT());
     return 0;
 }
 

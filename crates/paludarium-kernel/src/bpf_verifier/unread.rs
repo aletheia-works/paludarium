@@ -2,7 +2,7 @@
 //! way on from there reads. An explanation then names an uninitialized
 //! value as the one before the next write to such a register.
 //!
-//! Found from master's explanations (the call trials of 2026-12-23, run on
+//! Found from master's explanations (the call trials of 2026-12-22, run on
 //! 7.4), not from its code: a register is forgotten where a function called
 //! begins, after a call of a function or of a helper, at a conditional
 //! jump and where a jump lands, and nowhere else; the program is read as

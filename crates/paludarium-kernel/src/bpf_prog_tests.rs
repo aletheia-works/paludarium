@@ -3873,6 +3873,274 @@ Suggestion:
     );
 }
 
+/// A refusal about a register's type, by master's text but for the
+/// instructions it lists, its lines joined: a pointer that may be NULL
+/// read through or moved, 32-bit arithmetic, a pointer taken from a
+/// number, an offset too far, and the context moved and read through.
+#[test]
+fn a_refusal_of_a_register_s_type_is_explained() {
+    let mut e = Env::new();
+    let (array, hash) = (e.map(2, 4, 8, 1, 0), e.map(1, 4, 8, 1, 0));
+    let mut of = [0u8; 128];
+    for (n, v) in [12, 4, 4, 2, 0, array as u32].into_iter().enumerate() {
+        of[n * 4..n * 4 + 4].copy_from_slice(&v.to_le_bytes());
+    }
+    e.put(ATTR, &of);
+    let outer = e.call(BPF, [0, ATTR, 128, 0, 0, 0]);
+    let rows: &[(&str, Vec<Insn>, i64, &str)] = &[
+        (
+            "null value read",
+            [
+                &key4(hash)[..],
+                &[call(1), i(0x79, 0, 0, 0, 0), mov(0, 0), exit()][..],
+            ]
+            .concat(),
+            -13,
+            "Verification failed: Register Type Safety: Invalid dereference Reason: R0 may be NULL here (a nullable map value pointer). The program could dereference NULL on this path, so the verifier cannot prove this access is safe. At: insn 6 ^-- error: invalid dereference of R0 (a nullable map value pointer) Causal path: insn 5 ^-- update: R0 changed from uninitialized value to nullable map value at offset 0 Suggestion: Add a NULL check before the access and dereference the pointer only on the non-NULL path.",
+        ),
+        (
+            "stack pointer minus",
+            vec![mov_reg(1, 10), i(0x17, 1, 0, 0, 8), mov(0, 0), exit()],
+            -13,
+            "Verification failed: Register Type Safety: Subtraction from stack pointer Reason: R1 is a stack pointer. The verifier does not allow BPF_SUB to move stack pointers. At: insn 1 ^-- error: subtraction from stack pointer Causal path: insn 0 ^-- update: R1 changed from context pointer at offset 0 to stack pointer at offset 0 Suggestion: Use addition from R10 to form stack addresses within the tracked stack frame.",
+        ),
+        (
+            "add of a far range",
+            vec![
+                mov_reg(6, 1),
+                call(7),
+                i(0x67, 0, 0, 0, 32),
+                i(0xc7, 0, 0, 0, 1),
+                i(0x0f, 6, 0, 0, 0),
+                mov(0, 0),
+                exit(),
+            ],
+            -22,
+            "Verification failed: Register Type Safety: Pointer offset is not safe Reason: The scalar offset used with R6 is unbounded or outside the verifier's safe pointer-offset range [-536870912, 536870912]. At: insn 4 ^-- error: pointer offset is not safe Causal path: insn 0 ^-- update: R6 changed from uninitialized value to context pointer at offset 0 Suggestion: Clamp or bounds-check the scalar offset before applying it to the pointer.",
+        ),
+        (
+            "context moved",
+            vec![add(1, 4), ldx_w(0, 1, 0), exit()],
+            -13,
+            "Verification failed: Register Type Safety: Invalid dereference Reason: R1 has offset 4 here, but this pointer type must be dereferenced in its original form. At: insn 1 ^-- error: dereference requires the original a context pointer pointer Causal path: insn 0 ^-- update: R1 changed from context pointer at offset 0 to context pointer at offset 4 Suggestion: Preserve the original pointer in another register, or use only offsets this pointer type permits before dereferencing it.",
+        ),
+        (
+            "null map read",
+            [
+                &key4(outer)[..],
+                &[call(1), ldx_w(0, 0, 0), mov(0, 0), exit()][..],
+            ]
+            .concat(),
+            -13,
+            "Verification failed: Register Type Safety: Invalid dereference Reason: R0 may be NULL here (map_ptr_or_null). The program could dereference NULL on this path, so the verifier cannot prove this access is safe. At: insn 6 ^-- error: invalid dereference of R0 (map_ptr_or_null) Causal path: insn 5 ^-- update: R0 changed from uninitialized value to map pointer Suggestion: Add a NULL check before the access and dereference the pointer only on the non-NULL path.",
+        ),
+        (
+            "null map moved",
+            [
+                &key4(outer)[..],
+                &[call(1), add(0, 8), mov(0, 0), exit()][..],
+            ]
+            .concat(),
+            -13,
+            "Verification failed: Register Type Safety: Pointer arithmetic before NULL check Reason: R0 may be NULL (map_ptr_or_null). Pointer arithmetic is allowed only after the program proves the pointer is non-NULL on this path. At: insn 6 ^-- error: pointer arithmetic before NULL check Causal path: insn 5 ^-- update: R0 changed from uninitialized value to map pointer Suggestion: Make sure that a NULL check precedes any arithmetic performed on the pointer.",
+        ),
+        (
+            "null value added to a number",
+            [
+                &key4(hash)[..],
+                &[call(1), mov(6, 1), i(0x0f, 6, 0, 0, 0), mov(0, 0), exit()][..],
+            ]
+            .concat(),
+            -13,
+            "Verification failed: Register Type Safety: Pointer arithmetic before NULL check Reason: R0 may be NULL (map_value_or_null). Pointer arithmetic is allowed only after the program proves the pointer is non-NULL on this path. At: insn 7 ^-- error: pointer arithmetic before NULL check Causal path: insn 5 ^-- update: R0 changed from uninitialized value to nullable map value at offset 0 Suggestion: Make sure that a NULL check precedes any arithmetic performed on the pointer.",
+        ),
+        (
+            "null value, 32-bit add to a number",
+            [
+                &key4(hash)[..],
+                &[call(1), mov(6, 1), i(0x0c, 6, 0, 0, 0), mov(0, 0), exit()][..],
+            ]
+            .concat(),
+            -13,
+            "Verification failed: Register Type Safety: 32-bit pointer arithmetic Reason: R0 holds a nullable map value pointer. 32-bit ALU operations on pointers discard pointer tracking, so the verifier cannot keep the result as a safe pointer. At: insn 7 ^-- error: 32-bit pointer arithmetic Causal path: insn 5 ^-- update: R0 changed from uninitialized value to nullable map value at offset 0 Suggestion: Use a 64-bit ALU instruction with an allowed, bounded scalar offset.",
+        ),
+        (
+            "null value multiplied",
+            [
+                &key4(hash)[..],
+                &[call(1), i(0x27, 0, 0, 0, 2), mov(0, 0), exit()][..],
+            ]
+            .concat(),
+            -13,
+            "Verification failed: Register Type Safety: Pointer arithmetic before NULL check Reason: R0 may be NULL (map_value_or_null). Pointer arithmetic is allowed only after the program proves the pointer is non-NULL on this path. At: insn 6 ^-- error: pointer arithmetic before NULL check Causal path: insn 5 ^-- update: R0 changed from uninitialized value to nullable map value at offset 0 Suggestion: Make sure that a NULL check precedes any arithmetic performed on the pointer.",
+        ),
+        (
+            "value, 32-bit add",
+            [
+                &key4(hash)[..],
+                &[
+                    call(1),
+                    jeq(0, 0, 1),
+                    i(0x04, 0, 0, 0, 1),
+                    mov(0, 0),
+                    exit(),
+                ][..],
+            ]
+            .concat(),
+            -13,
+            "Verification failed: Register Type Safety: 32-bit pointer arithmetic Reason: R0 holds a map value pointer. 32-bit ALU operations on pointers discard pointer tracking, so the verifier cannot keep the result as a safe pointer. At: insn 7 ^-- error: 32-bit pointer arithmetic Causal path: insn 5 ^-- update: R0 changed from uninitialized value to nullable map value at offset 0 insn 6 ^-- branch: took the false branch of this conditional, goto not followed Suggestion: Use a 64-bit ALU instruction with an allowed, bounded scalar offset.",
+        ),
+        (
+            "map, 32-bit add",
+            vec![
+                i(0x18, 1, 1, 0, array as i32),
+                i(0, 0, 0, 0, 0),
+                i(0x04, 1, 0, 0, 1),
+                mov(0, 0),
+                exit(),
+            ],
+            -13,
+            "Verification failed: Register Type Safety: 32-bit pointer arithmetic Reason: R1 holds map_ptr. 32-bit ALU operations on pointers discard pointer tracking, so the verifier cannot keep the result as a safe pointer. At: insn 2 ^-- error: 32-bit pointer arithmetic Causal path: insn 0 ^-- update: R1 changed from integer scalar with unknown value to map pointer Suggestion: Use a 64-bit ALU instruction with an allowed, bounded scalar offset.",
+        ),
+        (
+            "number, 32-bit add of the context",
+            vec![mov(2, 1), i(0x0c, 2, 1, 0, 0), mov(0, 0), exit()],
+            -13,
+            "Verification failed: Register Type Safety: 32-bit pointer arithmetic Reason: R1 holds a context pointer. 32-bit ALU operations on pointers discard pointer tracking, so the verifier cannot keep the result as a safe pointer. At: insn 1 ^-- error: 32-bit pointer arithmetic Causal path: no retained diagnostic events on this path Suggestion: Use a 64-bit ALU instruction with an allowed, bounded scalar offset.",
+        ),
+        (
+            "number less a value",
+            [
+                &key4(hash)[..],
+                &[
+                    call(1),
+                    jeq(0, 0, 1),
+                    mov(6, 1),
+                    i(0x1f, 6, 0, 0, 0),
+                    mov(0, 0),
+                    exit(),
+                ][..],
+            ]
+            .concat(),
+            -13,
+            "Verification failed: Register Type Safety: Pointer subtracted from scalar Reason: This operation subtracts pointer register R0 from scalar register R6. The verifier only tracks pointer-minus-scalar arithmetic for allowed pointer types. At: insn 8 ^-- error: pointer subtracted from scalar Causal path: insn 5 ^-- update: R0 changed from uninitialized value to nullable map value at offset 0 insn 6 ^-- branch: took the false branch of this conditional, goto not followed Suggestion: Keep the pointer as the base; only add or subtract bounded scalars when permitted.",
+        ),
+        (
+            "number less a map",
+            vec![
+                i(0x18, 1, 1, 0, array as i32),
+                i(0, 0, 0, 0, 0),
+                mov(2, 1),
+                i(0x1f, 2, 1, 0, 0),
+                mov(0, 0),
+                exit(),
+            ],
+            -13,
+            "Verification failed: Register Type Safety: Pointer arithmetic is not allowed Reason: R1 holds map_ptr. This pointer kind does not allow offset arithmetic. At: insn 3 ^-- error: pointer arithmetic is not allowed Causal path: insn 0 ^-- update: R1 changed from integer scalar with unknown value to map pointer Suggestion: Do not change this pointer's offset; use it only in operations accepted for its kind.",
+        ),
+        (
+            "number plus a map",
+            vec![
+                i(0x18, 1, 1, 0, array as i32),
+                i(0, 0, 0, 0, 0),
+                mov(2, 1),
+                i(0x0f, 2, 1, 0, 0),
+                mov(0, 0),
+                exit(),
+            ],
+            -13,
+            "Verification failed: Register Type Safety: Pointer arithmetic is not allowed Reason: R1 holds map_ptr. This pointer kind does not allow offset arithmetic. At: insn 3 ^-- error: pointer arithmetic is not allowed Causal path: insn 0 ^-- update: R1 changed from integer scalar with unknown value to map pointer Suggestion: Do not change this pointer's offset; use it only in operations accepted for its kind.",
+        ),
+        (
+            "far number less the context",
+            vec![mov(2, 0x20000000), i(0x1f, 2, 1, 0, 0), mov(0, 0), exit()],
+            -22,
+            "Verification failed: Register Type Safety: Pointer offset is not safe Reason: The scalar offset used with R1 is unbounded or outside the verifier's safe pointer-offset range [-536870912, 536870912]. At: insn 1 ^-- error: pointer offset is not safe Causal path: no retained diagnostic events on this path Suggestion: Clamp or bounds-check the scalar offset before applying it to the pointer.",
+        ),
+        (
+            "any number plus the context",
+            vec![
+                mov_reg(6, 1),
+                call(7),
+                i(0x0f, 0, 6, 0, 0),
+                mov(0, 0),
+                exit(),
+            ],
+            -22,
+            "Verification failed: Register Type Safety: Pointer offset is not safe Reason: The scalar offset used with R6 is unbounded or outside the verifier's safe pointer-offset range [-536870912, 536870912]. At: insn 2 ^-- error: pointer offset is not safe Causal path: insn 0 ^-- update: R6 changed from uninitialized value to context pointer at offset 0 Suggestion: Clamp or bounds-check the scalar offset before applying it to the pointer.",
+        ),
+        (
+            "value, two adds to a far one",
+            [
+                &key4(hash)[..],
+                &[
+                    call(1),
+                    jeq(0, 0, 1),
+                    add(0, 0x1fffffff),
+                    add(0, 0x1fffffff),
+                    mov(0, 0),
+                    exit(),
+                ][..],
+            ]
+            .concat(),
+            -22,
+            "Verification failed: Register Type Safety: Pointer offset is not safe Reason: After this arithmetic, R0 would be outside the verifier's safe offset range [-536870912, 536870912] for a map value pointer. At: insn 8 ^-- error: pointer offset is not safe Causal path: insn 5 ^-- update: R0 changed from uninitialized value to nullable map value at offset 0 insn 6 ^-- branch: took the false branch of this conditional, goto not followed insn 7 ^-- update: R0 changed from map value at offset 0 to map value at offset 536870911 Suggestion: Tighten the scalar bounds before the arithmetic so the resulting pointer remains within the allowed range.",
+        ),
+        (
+            "number plus a far context",
+            vec![
+                add(1, 0x1fffffff),
+                mov(2, 0x1fffffff),
+                i(0x0f, 2, 1, 0, 0),
+                mov(0, 0),
+                exit(),
+            ],
+            -22,
+            "Verification failed: Register Type Safety: Pointer offset is not safe Reason: After this arithmetic, R2 would be outside the verifier's safe offset range [-536870912, 536870912] for a context pointer. At: insn 2 ^-- error: pointer offset is not safe Causal path: insn 0 ^-- update: R1 changed from context pointer at offset 0 to context pointer at offset 536870911 Suggestion: Tighten the scalar bounds before the arithmetic so the resulting pointer remains within the allowed range.",
+        ),
+        (
+            "context moved for BPF_LD_ABS",
+            vec![
+                mov_reg(6, 1),
+                add(6, 4),
+                i(0x30, 0, 0, 0, 0),
+                mov(0, 0),
+                exit(),
+            ],
+            -13,
+            "Verification failed: Register Type Safety: Invalid dereference Reason: R6 has offset 4 here, but this pointer type must be dereferenced in its original form. At: insn 2 ^-- error: dereference requires the original a context pointer pointer Causal path: insn 0 ^-- update: R6 changed from uninitialized value to context pointer at offset 0 insn 1 ^-- update: R6 changed from context pointer at offset 0 to context pointer at offset 4 Suggestion: Preserve the original pointer in another register, or use only offsets this pointer type permits before dereferencing it.",
+        ),
+        (
+            "context moved, copied and read",
+            vec![add(1, 4), mov_reg(6, 1), ldx_w(0, 6, 0), mov(0, 0), exit()],
+            -13,
+            "Verification failed: Register Type Safety: Invalid dereference Reason: R6 has offset 4 here, but this pointer type must be dereferenced in its original form. At: insn 2 ^-- error: dereference requires the original a context pointer pointer Causal path: insn 0 ^-- update: R1 changed from context pointer at offset 0 to context pointer at offset 4 insn 1 ^-- update: R6 changed from uninitialized value to context pointer at offset 4 Suggestion: Preserve the original pointer in another register, or use only offsets this pointer type permits before dereferencing it.",
+        ),
+    ];
+    for (name, insns, errno, want) in rows {
+        e.put(LOG, &[0; LOG_SIZE as usize]);
+        let got = e.load_with(insns, &ProgAttr::logged(insns.len() as u32));
+        assert_eq!(got, *errno, "{name}");
+        let text = e.get(LOG, LOG_SIZE as usize);
+        let end = text.iter().position(|&b| b == 0).unwrap();
+        let text = String::from_utf8(text[..end].to_vec()).unwrap();
+        let from = text.find("Verification failed: ").unwrap();
+        let to = text.find("\nprocessed ").unwrap();
+        let listed = |line: &&str| {
+            let line = line.trim_start().trim_start_matches(">>>").trim_start();
+            let number = line.split(" | ").next().unwrap();
+            line == "Instruction context:" || number.parse::<u32>().is_ok()
+        };
+        let text: Vec<&str> = text[from..to]
+            .lines()
+            .filter(|line| !listed(line))
+            .flat_map(str::split_whitespace)
+            .filter(|word| *word != "|")
+            .collect();
+        assert_eq!(&text.join(" "), want, "{name}");
+    }
+}
+
 /// Master keeps a path's newest 441505 events, of every register, for its
 /// explanation: a walk back stops at the oldest kept, and the causal path
 /// ends, right after its last event, with how many it left out, also when

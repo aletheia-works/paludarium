@@ -277,6 +277,8 @@ impl History {
 /// the result of a helper or of a `BPF_LD_ABS` read none.
 fn gives(insn: Insn) -> Option<(u8, From)> {
     match insn.class() {
+        // The second half of a 64-bit constant.
+        class::LD if insn.code == 0 => None,
         class::ALU | class::ALU64 if insn.op() == alu::MOV => {
             let from = if insn.x() {
                 From::Copy(insn.src)
@@ -301,6 +303,18 @@ fn fetches(insn: Insn) -> bool {
     insn.class() == class::STX && insn.imm & 1 != 0 && insn.mode() == mode::ATOMIC
 }
 
+/// What a pointer is, as the reasons name it.
+fn noun(ptr: Ptr) -> &'static str {
+    match ptr {
+        Ptr::Ctx(_) => "a context pointer",
+        Ptr::Stack(..) => "a stack pointer",
+        Ptr::Value(..) => "a map value pointer",
+        Ptr::MaybeNull(map, _) if map & super::MAP_OF_MAPS == 0 => "a nullable map value pointer",
+        // Master has no words for a map's.
+        Ptr::Map(_) | Ptr::MaybeNull(..) => ptr.name(),
+    }
+}
+
 /// A register's value, as the explanation names it.
 pub(super) fn describe(reg: Reg) -> String {
     match reg {
@@ -318,12 +332,11 @@ pub(super) fn describe(reg: Reg) -> String {
         Reg::Ptr(p, base) => match p {
             Ptr::Ctx(var) => format!("context pointer {}", at(base, var)),
             Ptr::Stack(_, var) => format!("stack pointer {}", at(base, var)),
-            Ptr::Map(_) => "map pointer".into(),
             Ptr::Value(_, var) => format!("map value {}", at(base, var)),
-            Ptr::MaybeNull(map, _) if map & super::MAP_OF_MAPS != 0 => {
-                "nullable map pointer".into()
+            Ptr::MaybeNull(map, _) if map & super::MAP_OF_MAPS == 0 => {
+                format!("nullable map value {}", at(base, super::FIXED))
             }
-            Ptr::MaybeNull(..) => format!("nullable map value {}", at(base, super::FIXED)),
+            Ptr::Map(_) | Ptr::MaybeNull(..) => "map pointer".into(),
         },
     }
 }
@@ -400,7 +413,27 @@ pub(super) enum About {
     },
     /// Arithmetic on a pointer of a kind that takes none.
     Arithmetic { reg: u8, kind: &'static str },
+    /// A pointer that may be NULL read through.
+    NullDeref { reg: u8, ptr: Ptr },
+    /// Arithmetic on a pointer that may be NULL.
+    BeforeNullCheck { reg: u8, kind: &'static str },
+    /// 32-bit arithmetic on a pointer.
+    Narrow { reg: u8, ptr: Ptr },
+    /// A pointer in `ptr` subtracted from the number in `number`.
+    FromNumber { ptr: u8, number: u8 },
+    /// A subtraction from a stack pointer.
+    FromStack(u8),
+    /// A number too far, or that may be, added to or taken from the pointer
+    /// in the register.
+    FarNumber(u8),
+    /// The pointer in `from` that a number moved too far, into `reg`.
+    FarPointer { from: u8, reg: u8, ptr: Ptr },
+    /// The context read through, or passed for it, `off` from its start.
+    Moved { reg: u8, off: i64 },
 }
+
+/// The greatest offset a pointer may have, as the explanations give it.
+const FARTHEST: i64 = super::MAX_VAR_OFF;
 
 const ORDINALS: [&str; 5] = ["first", "second", "third", "fourth", "fifth"];
 
@@ -545,6 +578,110 @@ impl About {
                 "pointer arithmetic is not allowed".to_owned(),
                 "Do not change this pointer's offset; use it only in operations accepted for its \
                  kind."
+                    .to_owned(),
+                reg,
+            ),
+            About::NullDeref { reg, ptr } => (
+                Kind::RegisterType,
+                "invalid dereference",
+                format!(
+                    "R{reg} may be NULL here ({}). The program could dereference NULL on this \
+                     path, so the verifier cannot prove this access is safe.",
+                    noun(ptr)
+                ),
+                format!("invalid dereference of R{reg} ({})", noun(ptr)),
+                "Add a NULL check before the access and dereference the pointer only on the \
+                 non-NULL path."
+                    .to_owned(),
+                reg,
+            ),
+            About::BeforeNullCheck { reg, kind } => (
+                Kind::RegisterType,
+                "pointer arithmetic before NULL check",
+                format!(
+                    "R{reg} may be NULL ({kind}). Pointer arithmetic is allowed only after the \
+                     program proves the pointer is non-NULL on this path."
+                ),
+                "pointer arithmetic before NULL check".to_owned(),
+                "Make sure that a NULL check precedes any arithmetic performed on the pointer."
+                    .to_owned(),
+                reg,
+            ),
+            About::Narrow { reg, ptr } => (
+                Kind::RegisterType,
+                "32-bit pointer arithmetic",
+                format!(
+                    "R{reg} holds {}. 32-bit ALU operations on pointers discard pointer \
+                     tracking, so the verifier cannot keep the result as a safe pointer.",
+                    noun(ptr)
+                ),
+                "32-bit pointer arithmetic".to_owned(),
+                "Use a 64-bit ALU instruction with an allowed, bounded scalar offset.".to_owned(),
+                reg,
+            ),
+            About::FromNumber { ptr, number } => (
+                Kind::RegisterType,
+                "pointer subtracted from scalar",
+                format!(
+                    "This operation subtracts pointer register R{ptr} from scalar register \
+                     R{number}. The verifier only tracks pointer-minus-scalar arithmetic for \
+                     allowed pointer types."
+                ),
+                "pointer subtracted from scalar".to_owned(),
+                "Keep the pointer as the base; only add or subtract bounded scalars when \
+                 permitted."
+                    .to_owned(),
+                ptr,
+            ),
+            About::FromStack(reg) => (
+                Kind::RegisterType,
+                "subtraction from stack pointer",
+                format!(
+                    "R{reg} is a stack pointer. The verifier does not allow BPF_SUB to move \
+                     stack pointers."
+                ),
+                "subtraction from stack pointer".to_owned(),
+                "Use addition from R10 to form stack addresses within the tracked stack frame."
+                    .to_owned(),
+                reg,
+            ),
+            About::FarNumber(reg) => (
+                Kind::RegisterType,
+                "pointer offset is not safe",
+                format!(
+                    "The scalar offset used with R{reg} is unbounded or outside the verifier's \
+                     safe pointer-offset range [-{FARTHEST}, {FARTHEST}]."
+                ),
+                "pointer offset is not safe".to_owned(),
+                "Clamp or bounds-check the scalar offset before applying it to the pointer."
+                    .to_owned(),
+                reg,
+            ),
+            About::FarPointer { from, reg, ptr } => (
+                Kind::RegisterType,
+                "pointer offset is not safe",
+                format!(
+                    "After this arithmetic, R{reg} would be outside the verifier's safe offset \
+                     range [-{FARTHEST}, {FARTHEST}] for {}.",
+                    noun(ptr)
+                ),
+                "pointer offset is not safe".to_owned(),
+                "Tighten the scalar bounds before the arithmetic so the resulting pointer \
+                 remains within the allowed range."
+                    .to_owned(),
+                from,
+            ),
+            About::Moved { reg, off } => (
+                Kind::RegisterType,
+                "invalid dereference",
+                format!(
+                    "R{reg} has offset {off} here, but this pointer type must be dereferenced in \
+                     its original form."
+                ),
+                // Master's words.
+                "dereference requires the original a context pointer pointer".to_owned(),
+                "Preserve the original pointer in another register, or use only offsets this \
+                 pointer type permits before dereferencing it."
                     .to_owned(),
                 reg,
             ),

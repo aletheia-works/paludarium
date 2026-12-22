@@ -43,7 +43,7 @@ fn main() -> Result<(), paludarium::Error> {
   a terminal of that size; `None`, the default, leaves the terminal to the
   `Host`), `jit` (read only by the WebAssembly build; for the native JIT, see
   [below](#use-the-native-jit)), `limits` and `network`.
-- `limits` is a `Limits`, unlimited by default.
+- `limits` is a `Limits`, which by default adds none to the guest's own.
   `Limits::default().with_tasks(n)` lets the guest have at most `n` tasks
   (threads, and processes until they are reaped, as a cgroup's `pids.max`;
   `clone` and `fork` beyond it fail with `EAGAIN`). The guest's own
@@ -55,7 +55,7 @@ fn main() -> Result<(), paludarium::Error> {
   process with `SIGKILL`, as the OOM killer does, and an `execve` that does
   not fit fails with `ENOMEM` (the field's documentation gives what
   counts). They set the fields `tasks`, `open_files` and `memory`, where `None`
-  is no limit.
+  adds no limit.
 - `network` is `None` by default: the guest has no network.
   `with_network(policy)` sets it to a `NetworkPolicy`, built with
   `NetworkPolicy::new()` and `allow(entry)` for each destination

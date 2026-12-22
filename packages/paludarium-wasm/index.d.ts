@@ -46,7 +46,7 @@ export interface PrivateFileSystem {
   snapshot(): Promise<FileSystemEntry[]>;
   remove(path: string, options?: { recursive?: boolean }): Promise<void>;
 }
-/** Limits on what a guest may take from the host; a limit left out is unlimited. */
+/** Limits on what a guest may take from the host; one left out adds none to the guest's own. */
 export interface Limits {
   /**
    * The most tasks at once (1 to 4294967295): threads, and processes until

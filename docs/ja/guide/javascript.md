@@ -65,7 +65,7 @@ try {
 | `tty` | 端末の大きさ `{ columns, rows }`（0〜65535） |
 | `filesystem` | 使い回す、`createFileSystem()` で作ったファイルシステム（下を参照） |
 | `jit` | `true` にすると、よく通る x86-64 のコードを WebAssembly に変換する（既定は `false`） |
-| `limits` | ゲストに上限を設ける `{ tasks, openFiles, memory }`（既定は上限なし。下を参照） |
+| `limits` | ゲストに上限を設ける `{ tasks, openFiles, memory }`（既定はゲスト自身の上限だけ。下を参照） |
 | `network` | ゲストが届いてよい行き先と、ブラウザではそこに届かせる中継の `{ allow: [...], relay }`（既定はネットワークなし。下を参照） |
 
 このパッケージは、ホストのディレクトリをゲストに見せません。ネットワークは、`network`

@@ -66,7 +66,7 @@ try {
 | `tty` | `{ columns, rows }` (0–65535) to give the guest a terminal size |
 | `filesystem` | A filesystem from `createFileSystem()` to reuse (see below) |
 | `jit` | `true` to translate hot x86-64 code to WebAssembly (default `false`) |
-| `limits` | `{ tasks, openFiles, memory }` to limit the guest (default: no limit; see below) |
+| `limits` | `{ tasks, openFiles, memory }` to limit the guest (default: only the guest's own limits; see below) |
 | `network` | `{ allow: [...], relay }`, the destinations the guest may reach, and in a browser the relay that reaches them (default: no network; see below) |
 
 The package does not expose host directories to the guest, and gives it a

@@ -66,7 +66,8 @@ its validation rules and limits. `cwd` defaults to `/` and must name an existing
 directory. `tty` optionally supplies columns and rows in the range 0–65535.
 `limits: { tasks, openFiles, memory }` optionally caps the guest's tasks
 (`EAGAIN` beyond it), its `RLIMIT_NOFILE` (`EMFILE`) and its memory in bytes
-(`SIGKILL` beyond it, as the OOM killer); all are unlimited by default.
+(`SIGKILL` beyond it, as the OOM killer); by default only the guest's own limits
+hold, which its root can raise, and memory has none.
 No host filesystem mount is exposed by this API. `network: { allow }` gives the
 guest TCP clients and name resolution for what `allow` names, and TCP and UDP
 servers for its own sockets on its loopback; Node.js connects

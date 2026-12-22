@@ -61,8 +61,8 @@ impl TerminalInfo {
     }
 }
 
-/// Limits on what a guest may take from the host; `None` leaves a
-/// resource unlimited, which is the default.
+/// Limits on what a guest may take from the host; `None`, the
+/// default, adds none to the guest's own, which its root can raise.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct Limits {
@@ -134,7 +134,8 @@ pub struct Config {
     /// The WebAssembly build's JIT; the native build does not read it, and
     /// has its own through [`Session::with_compiler`].
     pub jit: bool,
-    /// What the guest may take from the host; unlimited by default.
+    /// What the guest may take from the host; by default only its own
+    /// limits hold.
     pub limits: Limits,
     /// The destinations the guest may reach over TCP, and resolve; no
     /// network without it.

@@ -64,8 +64,8 @@ pub struct Invocation {
     pub mounts: Vec<Mount>,
     /// List the unimplemented system calls the guest called, after the run.
     pub report_enosys: bool,
-    /// `--max-tasks`, `--max-open-files` and `--max-memory`; unlimited
-    /// without them.
+    /// `--max-tasks`, `--max-open-files` and `--max-memory`; only
+    /// the guest's own limits hold without them.
     pub limits: Limits,
     /// What `--allow-net` allows; no network without it.
     pub network: Option<NetworkPolicy>,

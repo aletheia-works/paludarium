@@ -67,7 +67,8 @@ paludarium [--env KEY=VALUE]... [--mount HOST:GUEST]... [--no-jit] [--jit[=N]] [
   a descriptor a file larger than the limit, which it reads whole. A
   program that does not fit at all is not started. File contents and pipe and socket
   buffers are not counted.
-- Without these options there is no limit.
+- Without these options only the guest's own limits hold, which its root can
+  raise, and memory has none.
 - `--allow-net HOST[:PORT]` (or `--allow-net=HOST[:PORT]`) lets the guest
   connect to `HOST` over TCP, on `PORT` or every port, and resolve its name.
   `HOST` is a name, `*.` and a name for its subdomains, an IPv4 address, or

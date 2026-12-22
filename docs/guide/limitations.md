@@ -2964,9 +2964,11 @@ still follow 7.0 and are moving to master
   that every input is safe.
 - Differential references were taken on some recorded AMD and Intel CPUs. On a
   CPU profile not observed yet, the tests stop on purpose.
-- Memory, tasks (threads and processes) and open files are unlimited unless
-  the embedder sets limits, so without them an untrusted program could use up
-  the host's memory. The memory limit counts the guest's pages, not file
+- Unless the embedder sets limits, memory has none, and tasks (threads and
+  processes) and open files have only the guest's own, which its root can
+  raise (`/proc/sys/kernel/threads-max`, `/proc/sys/fs/nr_open`). An embedder
+  that runs an untrusted program has to set them, or it could use up the
+  host's memory. The memory limit counts the guest's pages, not file
   contents, pipe and socket buffers or the emulator's own memory
   ([command line](./cli), [Rust](./rust),
   [JavaScript](./javascript#run-options)).

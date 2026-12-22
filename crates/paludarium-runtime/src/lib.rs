@@ -68,7 +68,9 @@ impl TerminalInfo {
 pub struct Limits {
     /// The most tasks at once: threads, and processes until they are
     /// reaped, as a cgroup's `pids.max`. `clone` and `fork` beyond it fail
-    /// with `EAGAIN`. At least 1, the first process.
+    /// with `EAGAIN`. At least 1, the first process. The guest's
+    /// `/proc/sys/kernel/threads-max` holds as well, with or without this:
+    /// the smaller of the two applies.
     pub tasks: Option<u64>,
     /// The ceiling of `RLIMIT_NOFILE`, as Linux's `fs.nr_open`: the guest
     /// starts with both limits at most this and cannot raise them above it

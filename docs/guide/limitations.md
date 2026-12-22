@@ -2536,10 +2536,11 @@ still follow 7.0 and are moving to master
 - **Limits on tasks and signals**: `RLIMIT_SIGPENDING` can be read and set
   but stops nothing yet: `sigqueue`, `timer_create` and `tgkill` do not fail
   for a user with too many signals waiting, where Linux gives `EAGAIN`. It is
-  being implemented. `RLIMIT_NPROC` counts the guest's tasks only. On Linux
-  the threads the kernel makes for io_uring count for their user too: the
-  workers that run requests, of which there are none here, and the one
-  `IORING_SETUP_SQPOLL` asks for, a flag refused here (`EINVAL`).
+  being implemented. `RLIMIT_NPROC` and `kernel.threads-max` count the guest's
+  tasks only. On Linux the threads the kernel makes for io_uring count for
+  their user too: the workers that run requests, of which there are none here,
+  and the one `IORING_SETUP_SQPOLL` asks for, a flag refused here (`EINVAL`).
+  The kernel's own threads take some of `kernel.threads-max` there.
 - **Namespaces**: `/proc/sys/user` has no `max_binfmt_misc_interpreters`, as
   there is no binfmt_misc. The first user namespace's limits start from
   the 4 GiB `sysinfo` reports, not the host's memory, as do the first

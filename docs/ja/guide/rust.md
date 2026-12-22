@@ -45,7 +45,8 @@ fn main() -> Result<(), paludarium::Error> {
 - `limits` は `Limits` で、既定では上限がありません。`Limits::default().with_tasks(n)`
   は、ゲストが持てるタスクを `n` 個までにします（タスクはスレッドと、回収されるまでの
   プロセスで、cgroup の `pids.max` と同じ数え方です。超える `clone` や `fork` は
-  `EAGAIN` で失敗します）。`with_open_files(n)` は、Linux の `fs.nr_open` と同じように
+  `EAGAIN` で失敗します）。ゲスト自身の `/proc/sys/kernel/threads-max`（最初は 32768）も
+  効き、2 つのうち小さいほうが上限です。`with_open_files(n)` は、Linux の `fs.nr_open` と同じように
   `RLIMIT_NOFILE` の天井を `n` にするので、それ以上ファイルを開くと `EMFILE` になります。
   `with_memory(n)` は、cgroup の `memory.max` と同じように、ゲストが使えるメモリを
   `n` バイトまでにします。超える書き込みをしたプロセスは、OOM killer と同じように

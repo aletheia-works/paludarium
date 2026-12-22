@@ -7587,6 +7587,96 @@ mod shm {
         }
     }
 
+    const THREADS_MAX: &str = "/proc/sys/kernel/threads-max";
+
+    /// As Linux 7.4 had it: at `kernel.threads-max` no one makes a task, root
+    /// neither; a write below the tasks there are ends none of them and only
+    /// stops new ones; a zombie counts until it is reaped.
+    #[test]
+    fn threads_max_stops_new_tasks_and_ends_none() {
+        const THREAD: u64 = 0x10900;
+        let eagain = Errno::EAGAIN.to_syscall_return();
+        let (mut k, mut t, m) = setup();
+        assert_eq!(write_kernel(&mut k, &mut t, &m, "threads-max", b"3"), 1);
+        // The first process, a thread and a child fill it.
+        syscall(&mut k, &mut t, &m, 56, [THREAD, 0, 0, 0, 0, 0]);
+        let _thread = k.take_child().unwrap();
+        let (mut c, mut ct, cm) = fork(&mut k, &mut t, &m);
+        assert_eq!(syscall(&mut k, &mut t, &m, 57, [0; 6]), eagain);
+        assert_eq!(
+            syscall(&mut k, &mut t, &m, 56, [THREAD, 0, 0, 0, 0, 0]),
+            eagain
+        );
+        assert_eq!(write_kernel(&mut k, &mut t, &m, "threads-max", b"1"), 1);
+        assert_eq!(k.processes.task_counts().0, 3);
+        assert_eq!(syscall(&mut c, &mut ct, &cm, 57, [0; 6]), eagain);
+        assert_eq!(syscall(&mut c, &mut ct, &cm, 39, [0; 6]), ct.tid.into());
+        assert_eq!(write_kernel(&mut k, &mut t, &m, "threads-max", b"3"), 1);
+        let child = u64::from(ct.tid);
+        finish(&mut c, &mut ct, &cm, ExitStatus::Exited(0));
+        drop(c);
+        assert_eq!(syscall(&mut k, &mut t, &m, 57, [0; 6]), eagain);
+        assert_eq!(
+            syscall(&mut k, &mut t, &m, 61, [child, 0, 0, 0, 0, 0]),
+            child
+        );
+        let _child = fork(&mut k, &mut t, &m);
+    }
+
+    /// The session's own limit and `kernel.threads-max` hold together: the
+    /// smaller stops a clone, and neither changes what the other reads.
+    #[test]
+    fn the_smaller_of_threads_max_and_the_session_s_limit_holds() {
+        let eagain = Errno::EAGAIN.to_syscall_return();
+        let (k, mut t, m) = setup();
+        let mut k = k.with_task_limit(2);
+        let first = read_proc(&mut k, &mut t, &m, THREADS_MAX);
+        assert_eq!(first, "32768\n");
+        let _one = fork(&mut k, &mut t, &m);
+        assert_eq!(syscall(&mut k, &mut t, &m, 57, [0; 6]), eagain);
+        // A larger threads-max does not raise the session's limit.
+        assert_eq!(write_kernel(&mut k, &mut t, &m, "threads-max", b"99"), 2);
+        assert_eq!(syscall(&mut k, &mut t, &m, 57, [0; 6]), eagain);
+        let (k, mut t, m) = setup();
+        let mut k = k.with_task_limit(3);
+        assert_eq!(write_kernel(&mut k, &mut t, &m, "threads-max", b"2"), 1);
+        let _one = fork(&mut k, &mut t, &m);
+        assert_eq!(syscall(&mut k, &mut t, &m, 57, [0; 6]), eagain);
+    }
+
+    /// One count and one limit for the machine: a child in PID and user
+    /// namespaces of its own reads the same value, counts in the same tasks
+    /// and is stopped with everyone else.
+    #[test]
+    fn threads_max_is_one_for_every_namespace() {
+        const NEWUSER_NEWPID: u64 = 0x3000_0000;
+        let eagain = Errno::EAGAIN.to_syscall_return();
+        let (mut k, mut t, m) = setup();
+        assert_eq!(write_kernel(&mut k, &mut t, &m, "threads-max", b"3"), 1);
+        let n = syscall(&mut k, &mut t, &m, 56, [NEWUSER_NEWPID | 17, 0, 0, 0, 0, 0]);
+        assert!(n < 1 << 63, "clone: {}", n as i64);
+        let (mut c, mut ct) = k.take_child().unwrap();
+        let cm = c.take_spawn_memory().unwrap();
+        assert_eq!(read_proc(&mut c, &mut ct, &cm, THREADS_MAX), "3\n");
+        // Numbered 2 there, the third task of the machine.
+        assert_eq!(syscall(&mut c, &mut ct, &cm, 57, [0; 6]), 2);
+        let _grandchild = c.take_child().unwrap();
+        assert_eq!(syscall(&mut c, &mut ct, &cm, 57, [0; 6]), eagain);
+        assert_eq!(syscall(&mut k, &mut t, &m, 57, [0; 6]), eagain);
+    }
+
+    /// Only user 0 opens it to write.
+    #[test]
+    fn threads_max_is_written_by_root_alone() {
+        let (mut k, mut t, m) = setup();
+        assert_eq!(syscall(&mut k, &mut t, &m, 105, [1000, 0, 0, 0, 0, 0]), 0);
+        assert_eq!(
+            write_kernel(&mut k, &mut t, &m, "threads-max", b"5"),
+            Errno::EACCES.to_syscall_return()
+        );
+        assert_eq!(read_proc(&mut k, &mut t, &m, THREADS_MAX), "32768\n");
+    }
+
     /// A write of `text` to `/proc/sys/kernel/<name>`: its result, or the
     /// open's.
     fn write_kernel(

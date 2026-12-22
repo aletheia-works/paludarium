@@ -46,7 +46,10 @@ paludarium [--env KEY=VALUE]... [--mount HOST:GUEST]... [--no-jit] [--jit[=N]] [
   that paludarium does not implement (they returned `ENOSYS`), by number.
 - `--max-tasks N` lets the guest have at most `N` tasks (at least 1): threads,
   and processes until they are reaped, as a cgroup's `pids.max`. A `clone` or
-  `fork` beyond it fails with `EAGAIN`.
+  `fork` beyond it fails with `EAGAIN`. The guest's own
+  `/proc/sys/kernel/threads-max` (32768 at first) holds as well, with or
+  without this option: the smaller of the two applies, and the file does not
+  show `N`.
 - `--max-open-files N` caps `RLIMIT_NOFILE` at `N` (at most 1048576), as
   Linux's `fs.nr_open`: the guest starts with both limits at most `N` and
   cannot raise them above it (`EPERM`), so opening more files fails with

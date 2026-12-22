@@ -2033,10 +2033,11 @@ paludarium は、まだ若いプロジェクトです。次のことは、今は
 - **タスクとシグナルの上限**：`RLIMIT_SIGPENDING` は、読み書きはできますが、まだ何も
   止めません。Linux では、待っているシグナルが多すぎるユーザーへの `sigqueue`、
   `timer_create`、`tgkill` が `EAGAIN` になりますが、ここでは失敗しません。実装中です。
-  `RLIMIT_NPROC` が数えるのは、ゲストのタスクだけです。Linux では、
+  `RLIMIT_NPROC` と `kernel.threads-max` が数えるのは、ゲストのタスクだけです。Linux では、
   カーネルが io_uring のために作るスレッドも、そのユーザーのタスクに数えます。要求を実行する
   ワーカーはここにはなく、`IORING_SETUP_SQPOLL` で頼むスレッドは、ここではフラグ自体を
-  断ります（`EINVAL`）。
+  断ります（`EINVAL`）。Linux では、カーネル自身のスレッドも `kernel.threads-max` の数に
+  入ります。
 - **名前空間**：binfmt_misc がないので、`/proc/sys/user` に `max_binfmt_misc_interpreters` は
   ありません。最初のユーザー名前空間の上限は、ホストのメモリーではなく、
   `sysinfo` が示す 4 GiB から決めます。最初のプロセスの `RLIMIT_NPROC` と

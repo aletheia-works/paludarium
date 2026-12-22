@@ -44,7 +44,9 @@ paludarium [--env KEY=VALUE]... [--mount HOST:GUEST]... [--no-jit] [--jit[=N]] [
   システムコール（`ENOSYS` を返したもの）の番号を、終わった後に表示します。
 - `--max-tasks N` は、ゲストが持てるタスクを `N` 個（1 以上）までにします。タスクは
   スレッドと、回収されるまでのプロセスで、cgroup の `pids.max` と同じ数え方です。
-  それを超える `clone` や `fork` は `EAGAIN` で失敗します。
+  それを超える `clone` や `fork` は `EAGAIN` で失敗します。このオプションがあってもなくても、
+  ゲスト自身の `/proc/sys/kernel/threads-max`（最初は 32768）も効きます。2 つのうち
+  小さいほうが上限で、このファイルに `N` は出ません。
 - `--max-open-files N` は、`RLIMIT_NOFILE` の天井を `N`（1048576 以下）にします。
   Linux の `fs.nr_open` と同じで、ゲストは両方の上限が `N` 以下の状態で始まり、
   それより上には上げられません（`EPERM`）。そのため、それ以上ファイルを開くと

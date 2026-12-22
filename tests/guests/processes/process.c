@@ -41468,8 +41468,8 @@ static int sysctl_constants_case(void) {
     /* Listings: where the new ones fall among Linux's others, by name (not
        yama, which a kernel without Yama lacks). */
     const char *kernel[] = {"cap_last_cap", "msgmni", "ngroups_max", "osrelease", "perf_event_paranoid",
-                            "random",       "seccomp", "sem"};
-    ksys_order("order-kernel", "/proc/sys/kernel", kernel, 8);
+                            "random",       "seccomp", "sem",         "threads-max"};
+    ksys_order("order-kernel", "/proc/sys/kernel", kernel, 9);
     printf("kinds: random=%d seccomp=%d cap_last_cap=%d actions_avail=%d\n", ksys_lists("/proc/sys/kernel", "random"),
            ksys_lists("/proc/sys/kernel", "seccomp"), ksys_lists("/proc/sys/kernel", "cap_last_cap"),
            ksys_lists("/proc/sys/kernel/seccomp", "actions_avail"));
@@ -41574,8 +41574,8 @@ static int sl_number(const char *path, char *buf, size_t size, long long *value)
     *value = atoll(buf);
     return 1;
 }
-/* The sysctl-limits case: /proc/sys/fs's nr_open and pipe-max-size and
-   /proc/sys/vm's max_map_count. Their values differ from machine to
+/* The sysctl-limits case: /proc/sys/fs's nr_open and pipe-max-size,
+   /proc/sys/vm's max_map_count and /proc/sys/kernel's threads-max. Their values differ from machine to
    machine, so their form shows, and what nr_open and pipe-max-size bound:
    a hard RLIMIT_NOFILE past nr_open, and a pipe of someone other than root
    grown past pipe-max-size. */
@@ -41586,8 +41586,11 @@ static int sysctl_limits_case(void) {
     printf("pipe-max-size: formed=%d\n", sl_number("/proc/sys/fs/pipe-max-size", buf, sizeof buf, &pipe_max));
     int formed = sl_number("/proc/sys/vm/max_map_count", buf, sizeof buf, &map_count);
     printf("max_map_count: formed=%d positive=%d\n", formed, map_count > 0);
-    const char *writable[] = {"/proc/sys/fs/nr_open", "/proc/sys/fs/pipe-max-size"};
-    for (int i = 0; i < 2; i++) {
+    long long threads = 0;
+    formed = sl_number("/proc/sys/kernel/threads-max", buf, sizeof buf, &threads);
+    printf("threads-max: formed=%d within=%d\n", formed, threads >= 1 && threads <= 0x3fffffff);
+    const char *writable[] = {"/proc/sys/fs/nr_open", "/proc/sys/fs/pipe-max-size", "/proc/sys/kernel/threads-max"};
+    for (int i = 0; i < 3; i++) {
         struct stat st;
         int r = stat(writable[i], &st);
         printf("%s: stat=%d mode=%o uid=%u size=%lld\n", writable[i], r, (unsigned)(st.st_mode & 07777),
@@ -41604,6 +41607,8 @@ static int sysctl_limits_case(void) {
     if (child == 0) {
         if (geteuid() == 0 && (setgroups(0, NULL) || setresgid(65534, 65534, 65534) || setresuid(65534, 65534, 65534)))
             _exit(2);
+        int closed = open("/proc/sys/kernel/threads-max", O_WRONLY | O_CLOEXEC);
+        printf("threads-max: other-write=%d\n", closed < 0 ? -errno : 0);
         int p[2];
         if (pipe(p)) _exit(3);
         long start = fcntl(p[0], F_GETPIPE_SZ);

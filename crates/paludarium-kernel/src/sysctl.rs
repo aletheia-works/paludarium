@@ -119,7 +119,9 @@
 //! user namespace that owns the PID namespace, and which that root, or
 //! whoever has `CAP_SYS_ADMIN` over it, may open to write
 //! (`pid_table_root_permissions`), below which the namespace hands out its
-//! numbers ([`crate::namespaces::next_number`]).
+//! numbers ([`crate::namespaces::next_number`]). `threads-max` is the
+//! machine's `int` from 1 to 2^30 - 1, root's of mode 0644: how many tasks
+//! there may be, in every namespace together.
 //!
 //! `/proc/sys/vm` has `unprivileged_userfaultfd`, the machine's as the perf
 //! ones are, 0 or 1 (`proc_dointvec_minmax`), which lets [`crate::userfaultfd`]
@@ -671,11 +673,14 @@ pub(crate) enum Kernel {
     /// many VMAs every address space may have
     /// ([`paludarium_mmu::MaxMapCount`]).
     MaxMapCount,
+    /// `/proc/sys/kernel/threads-max`, the machine's `int`: how many tasks
+    /// it may have ([`crate::processes::Processes::charge_task`]).
+    ThreadsMax,
 }
 
 /// The `/proc/sys/kernel` files by name, in the order Linux lists them (by
 /// name).
-const KERNEL: [(&[u8], Entry); 30] = [
+const KERNEL: [(&[u8], Entry); 31] = [
     (b"arch", Entry::Uts(Uts::Arch)),
     (b"auto_msgmni", Entry::Kernel(Kernel::AutoMsgmni)),
     (b"cap_last_cap", Entry::Constant(Constant::CapLastCap)),
@@ -722,6 +727,7 @@ const KERNEL: [(&[u8], Entry); 30] = [
     (b"shmall", Entry::Kernel(Kernel::Shmall)),
     (b"shmmax", Entry::Kernel(Kernel::Shmmax)),
     (b"shmmni", Entry::Kernel(Kernel::Shmmni)),
+    (b"threads-max", Entry::Kernel(Kernel::ThreadsMax)),
     (
         b"unprivileged_bpf_disabled",
         Entry::Kernel(Kernel::UnprivilegedBpfDisabled),
@@ -862,6 +868,7 @@ impl Kernel {
                 | Self::ProtectedSymlinks
                 | Self::MmapMinAddr
                 | Self::MaxMapCount
+                | Self::ThreadsMax
         )
     }
     /// Whether it is one of the IPC namespace's next IDs.
@@ -876,6 +883,12 @@ impl Kernel {
 /// 128 MiB and 8 MiB, in KiB.
 const USER_RESERVE_KBYTES: u64 = 128 << 10;
 const ADMIN_RESERVE_KBYTES: u64 = 8 << 10;
+
+/// `kernel.threads-max` at first, a task for each 128 KiB of the memory
+/// `sysinfo` reports, and the most it takes, as many tasks as a futex word can
+/// name.
+const THREADS_MAX: i32 = (crate::syscalls::SYSINFO_RAM / (128 << 10)) as i32;
+const MOST_THREADS: i32 = 0x3fff_ffff;
 
 /// The machine's `kernel.perf_cpu_time_max_percent`,
 /// `kernel.perf_event_max_sample_rate`, `kernel.perf_event_mlock_kb`,
@@ -929,6 +942,8 @@ pub(crate) struct Machine {
     /// `vm.max_map_count`, which each address space of the machine shares
     /// ([`paludarium_mmu::AddressSpace::with_max_map_count`]).
     pub(crate) max_map_count: paludarium_mmu::MaxMapCount,
+    /// `kernel.threads-max`.
+    threads_max: AtomicI32,
     /// `kernel.random.boot_id` once drawn (`sysctl_bootid`).
     boot_id: std::sync::OnceLock<[u8; 16]>,
     /// How often `kernel.hostname` and `kernel.domainname` changed, in any
@@ -948,6 +963,7 @@ impl Default for Machine {
             unprivileged_bpf_disabled: AtomicI32::new(crate::bpf::UNPRIVILEGED_DISABLED),
             rt_share: Mutex::default(),
             unprivileged_userfaultfd: AtomicI32::new(0),
+            threads_max: AtomicI32::new(THREADS_MAX),
             overcommit_memory: AtomicI32::new(0),
             overcommit_ratio: AtomicI32::new(50),
             overcommit_kbytes: AtomicU64::new(0),
@@ -1057,6 +1073,10 @@ impl Machine {
     pub(crate) fn dir_notify_enable(&self) -> bool {
         self.dir_notify_enable.load(Ordering::SeqCst) != 0
     }
+    /// How many tasks the machine may have (`kernel.threads-max`).
+    pub(crate) fn threads_max(&self) -> u64 {
+        self.threads_max.load(Ordering::SeqCst) as u64
+    }
     /// What `bpf` checks (`sysctl_unprivileged_bpf_disabled`).
     pub(crate) fn unprivileged_bpf_disabled(&self) -> i32 {
         self.unprivileged_bpf_disabled.load(Ordering::SeqCst)
@@ -1154,6 +1174,7 @@ impl Machine {
             Kernel::OvercommitMemory => self.overcommit_memory.load(Ordering::SeqCst),
             Kernel::OvercommitRatio => self.overcommit_ratio.load(Ordering::SeqCst),
             Kernel::MaxMapCount => self.max_map_count.load(Ordering::SeqCst),
+            Kernel::ThreadsMax => self.threads_max.load(Ordering::SeqCst),
             Kernel::PerfCpuTimeMaxPercent => self.perf_cpu_time_max_percent.load(Ordering::SeqCst),
             Kernel::PerfEventMaxSampleRate => {
                 self.perf_event_max_sample_rate.load(Ordering::SeqCst)
@@ -1332,6 +1353,11 @@ impl Machine {
             Kernel::MaxMapCount => {
                 let (value, consumed) = parse(buf, Some((0, i32::MAX)))?;
                 self.max_map_count.store(value, Ordering::SeqCst);
+                return Ok(consumed);
+            }
+            Kernel::ThreadsMax => {
+                let (value, consumed) = parse(buf, Some((1, MOST_THREADS)))?;
+                self.threads_max.store(value, Ordering::SeqCst);
                 return Ok(consumed);
             }
             _ => {}
@@ -2051,7 +2077,8 @@ fn kernel_line(ipc: &Namespace, file: Kernel) -> Vec<u8> {
         | Kernel::ProtectedRegular
         | Kernel::ProtectedSymlinks
         | Kernel::MmapMinAddr
-        | Kernel::MaxMapCount => Vec::new(),
+        | Kernel::MaxMapCount
+        | Kernel::ThreadsMax => Vec::new(),
     }
 }
 
@@ -2149,7 +2176,8 @@ fn kernel_write(ipc: &Namespace, file: Kernel, buf: &[u8]) -> Result<usize, Errn
         | Kernel::ProtectedRegular
         | Kernel::ProtectedSymlinks
         | Kernel::MmapMinAddr
-        | Kernel::MaxMapCount => Err(Errno::EINVAL),
+        | Kernel::MaxMapCount
+        | Kernel::ThreadsMax => Err(Errno::EINVAL),
     }
 }
 
@@ -3898,7 +3926,7 @@ mod tests {
             lookup(b"/proc/sys/vm/max_map_count", None),
             Some(Entry::Kernel(Kernel::MaxMapCount))
         );
-        assert_eq!(entries_of(Directory::Kernel, None).len(), 36);
+        assert_eq!(entries_of(Directory::Kernel, None).len(), 37);
         assert_eq!(
             lookup(b"/proc/sys/kernel/keys", None),
             Some(Entry::Directory(Directory::Keys))
@@ -4411,6 +4439,37 @@ mod tests {
         }
         assert_eq!(read(Kernel::MaxMapCount), "2147483647\n");
         assert_eq!(machine.max_map_count.load(Ordering::SeqCst), i32::MAX);
+        // `kernel.threads-max`: a 128 KiB part of the memory for each task,
+        // then what Linux 7.4 took and refused.
+        let first = crate::syscalls::SYSINFO_RAM / (128 << 10);
+        assert_eq!(read(Kernel::ThreadsMax), format!("{first}\n"));
+        for (text, now) in [
+            (&b"1"[..], "1\n"),
+            (b"1073741823", "1073741823\n"),
+            (b"0x200", "512\n"),
+            (b"0700", "448\n"),
+            (b" 500", "500\n"),
+        ] {
+            let taken = machine.write(Kernel::ThreadsMax, text);
+            assert_eq!(taken, Ok(text.len()), "{text:?}");
+            assert_eq!(read(Kernel::ThreadsMax), now);
+        }
+        for bad in [
+            &b"0"[..],
+            b"-1",
+            b"1073741824",
+            b"4294967396",
+            b"abc",
+            b"500x",
+            b"+600",
+        ] {
+            assert_eq!(
+                machine.write(Kernel::ThreadsMax, bad),
+                Err(Errno::EINVAL),
+                "{bad:?}"
+            );
+        }
+        assert_eq!(read(Kernel::ThreadsMax), "500\n");
         // `vm.user_reserve_kbytes` and `vm.admin_reserve_kbytes`: any
         // `unsigned long` (`proc_doulongvec_minmax`), 128 MiB and 8 MiB in
         // KiB at first, read as pages.

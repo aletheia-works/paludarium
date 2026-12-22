@@ -46,7 +46,9 @@ fn main() -> Result<(), paludarium::Error> {
 - `limits` is a `Limits`, unlimited by default.
   `Limits::default().with_tasks(n)` lets the guest have at most `n` tasks
   (threads, and processes until they are reaped, as a cgroup's `pids.max`;
-  `clone` and `fork` beyond it fail with `EAGAIN`). `with_open_files(n)`
+  `clone` and `fork` beyond it fail with `EAGAIN`). The guest's own
+  `/proc/sys/kernel/threads-max` (32768 at first) holds as well, and the
+  smaller of the two applies. `with_open_files(n)`
   caps `RLIMIT_NOFILE` at `n`, as Linux's `fs.nr_open`, so opening more
   files fails with `EMFILE`. `with_memory(n)` lets the guest have at most `n`
   bytes of memory, as a cgroup's `memory.max`: a write beyond it ends the

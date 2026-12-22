@@ -74,7 +74,9 @@ network only with `network`.
 
 `limits.tasks` (1 to 4294967295) is the most tasks the guest may have at once:
 threads, and processes until they are reaped, as a cgroup's `pids.max`. A
-`clone` or `fork` beyond it fails with `EAGAIN`. `limits.openFiles` (0 to
+`clone` or `fork` beyond it fails with `EAGAIN`. The guest's own
+`/proc/sys/kernel/threads-max` (32768 at first) holds as well, and the smaller
+of the two applies. `limits.openFiles` (0 to
 1048576) caps `RLIMIT_NOFILE`, as Linux's `fs.nr_open`: the guest starts with
 both limits at most this and cannot raise them above it (`EPERM`), so opening
 more files fails with `EMFILE`. `limits.memory` (0 to 4294967295) is the most

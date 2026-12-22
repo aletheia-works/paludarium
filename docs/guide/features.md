@@ -6777,7 +6777,14 @@ kernel.
   its maker never attached go when it exits or leaves the namespace, as
   Linux's `shm_close` and `exit_shm` do; setting it removes the orphans no
   mapping shows (`shm_destroy_orphaned`). `auto_msgmni` reads 0 and takes 0
-  or 1 to no effect. `shm_next_id`, `sem_next_id` and `msg_next_id` (mode
+  or 1 to no effect. `threads-max`, the machine's and root's as the first
+  ones are, is how many tasks (threads, and processes until they are reaped)
+  there may be in all the namespaces together: 32768 at first, one for each
+  128 KiB of the 4 GiB `sysinfo` reports, and an `int` from 1 to 1073741823
+  (`EINVAL`). At that many, `clone` and `fork` fail with `EAGAIN` for root
+  too; a write below the tasks there are ends none of them. It changes no
+  other limit, and a smaller limit of the embedder's on tasks
+  ([`--max-tasks`](./cli)) holds beside it. `shm_next_id`, `sem_next_id` and `msg_next_id` (mode
   0444, which whoever has `CAP_CHECKPOINT_RESTORE` or `CAP_SYS_ADMIN` over
   the namespace's user namespace may write) are the ID the next object of
   their kind takes, once, -1 for none: a write sets it from 0 to `INT_MAX`,

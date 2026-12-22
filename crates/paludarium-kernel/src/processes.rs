@@ -645,8 +645,8 @@ impl Processes {
     }
     /// Counts one more task, which a thread of state `maker` makes to run
     /// with credentials `new`, or fails with EAGAIN: past the maker's
-    /// `RLIMIT_NPROC`, unless it is exempt, and at the session's limit,
-    /// which holds for root too.
+    /// `RLIMIT_NPROC`, unless it is exempt, and at the session's limit or
+    /// `kernel.threads-max`, which hold for root too.
     pub(crate) fn charge_task(
         &self,
         maker: &crate::ThreadState,
@@ -659,7 +659,11 @@ impl Processes {
         };
         let maker = self.counted(maker).ok_or(Errno::EAGAIN)?;
         let user = Arc::new(maker.make(new.place(), limit)?);
-        let max = self.tasks.max.load(Ordering::SeqCst);
+        let max = self
+            .tasks
+            .max
+            .load(Ordering::SeqCst)
+            .min(self.sysctls.threads_max());
         self.tasks
             .live
             .try_update(Ordering::SeqCst, Ordering::SeqCst, |live| {

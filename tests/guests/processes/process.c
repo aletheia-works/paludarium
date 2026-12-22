@@ -29222,8 +29222,7 @@ static int memfd_truncate_case(const char *self) {
     /* Its end closes as the exec is done. */
     if (child < 0 || read(started[0], &byte, 1)) return 96;
     snprintf(link, sizeof link, "/proc/self/fd/%d", program);
-    /* Not O_RDONLY, which takes no write access and would empty it. */
-    for (size_t i = 1; i < 3; i++) {
+    for (size_t i = 0; i < 3; i++) {
         errno = 0;
         int again = open(link, ways[i].flags | O_CLOEXEC);
         printf("running-%s: open=%d errno=%d\n", ways[i].name, again < 0 ? -1 : 0, again < 0 ? errno : 0);

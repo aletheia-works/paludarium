@@ -11521,7 +11521,7 @@ mod proc_other {
             .caches
             .deny_write_access((crate::memfd::DEVICE, inode))
             .unwrap();
-        for flags in [0o1001, 0o1002] {
+        for flags in [0o1000, 0o1001, 0o1002] {
             assert_eq!(
                 syscall(&mut k, &mut t, &m, 2, [DATA, flags, 0, 0, 0, 0]),
                 Errno(26).to_syscall_return(),

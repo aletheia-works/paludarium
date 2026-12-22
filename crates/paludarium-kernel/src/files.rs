@@ -13216,9 +13216,10 @@ fn reopen_descriptor(
             if crate::leases::any(caches) {
                 crate::leases::check(caches, key, flags)?;
             }
-            // `do_dentry_open` takes write access, which a program running
-            // from the file refuses, before the open empties it.
-            let _access = if flags & 3 != 0 {
+            // `do_dentry_open` takes write access for an open to write, and
+            // `handle_truncate` to empty the file whatever the access mode,
+            // which a program running from it refuses.
+            let _access = if flags & (3 | 0o1000) != 0 {
                 Some(caches.write_access((device, memfd.stat()?.inode))?)
             } else {
                 None

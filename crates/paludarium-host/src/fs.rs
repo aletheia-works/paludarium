@@ -57,6 +57,11 @@ impl WakeClock {
             *RECENT.lock().unwrap_or_else(PoisonError::into_inner) = Arc::downgrade(clock);
         });
     }
+    /// The calling host thread runs no machine's calls any more
+    /// ([`crate::end_thread`]).
+    pub(crate) fn leave() {
+        ENTERED.with(|entered| *entered.borrow_mut() = Weak::new());
+    }
     /// From now on the wake-ups of the machine whose call the calling host
     /// thread runs are placed in time.
     pub fn time() {

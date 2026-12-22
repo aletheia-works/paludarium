@@ -183,7 +183,10 @@ the real work started.
   thread grows that memory crashes the page.
 - To share the whole emulator (the Rust heap and std) between Workers, std is
   rebuilt with atomics, and every run and guest thread gets a stack and TLS of
-  its own, freed when it ends; an idle Worker takes the next thread's.
+  its own, freed when it ends; an idle Worker takes the next thread's. The
+  destructors of thread-locals never run there, so what those own is freed by
+  hand as the thread ends (`end_host_thread`), or a launcher would run out of
+  memory after some 10,000 threads.
 
 ## The JIT as a separate component
 

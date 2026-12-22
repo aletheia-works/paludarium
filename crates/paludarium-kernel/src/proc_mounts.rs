@@ -206,6 +206,11 @@ pub(crate) fn reset() {
     CURRENT.with(|current| *current.borrow_mut() = None);
     REACHED.with(|reached| reached.borrow_mut().clear());
 }
+/// The host thread runs no guest thread any more ([`crate::end_host_thread`]).
+pub(crate) fn leave() {
+    CURRENT.with(|current| current.borrow_mut().take());
+    REACHED.with(|reached| reached.take());
+}
 
 /// A file the kernel generates that the running system call reached through
 /// a mount of it: its own path, by which the call goes on, and the mount.

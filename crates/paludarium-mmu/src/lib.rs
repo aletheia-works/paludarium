@@ -18,7 +18,8 @@ use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, Ordering};
 use std::sync::{
-    Arc, Mutex, MutexGuard, OnceLock, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard, Weak,
+    Arc, LazyLock, Mutex, MutexGuard, OnceLock, PoisonError, RwLock, RwLockReadGuard,
+    RwLockWriteGuard, Weak,
 };
 
 use paludarium_types::{Errno, GuestAddr, PAGE_SIZE, USER_ADDRESS_LIMIT};
@@ -3355,7 +3356,7 @@ static NO_STORING: AtomicU64 = AtomicU64::new(NOT_STORING);
 /// Where compiled code finds what it reads to load and store through a
 /// thread's [`JitSlot`]s ([`AddressSpace::jit_access`]), as addresses in
 /// this process. Each is valid while the space lives and the thread that
-/// asked for them runs, and only on that thread.
+/// asked for them runs (until [`end_thread`]), and only on that thread.
 #[derive(Clone, Copy, Debug)]
 pub struct JitAccess {
     /// The first of [`JIT_SLOTS`] [`JitSlot`]s: the slot of a page is its
@@ -3524,6 +3525,22 @@ impl ThreadTlb {
             storing,
         }
     }
+
+    /// What [`end_thread`] leaves in the place of a thread's TLB, which
+    /// nothing uses: it owns no memory of its own.
+    fn gone() -> Self {
+        static STORING: LazyLock<Arc<AtomicU64>> =
+            LazyLock::new(|| Arc::new(AtomicU64::new(NOT_STORING)));
+        ThreadTlb {
+            epoch: 0,
+            tlb: Tlb {
+                entries: Box::default(),
+                used: [0; TLB_ENTRIES / 64],
+                jit: Box::default(),
+            },
+            storing: Arc::clone(&STORING),
+        }
+    }
 }
 
 impl Drop for ThreadTlb {
@@ -3537,6 +3554,29 @@ impl Drop for ThreadTlb {
 
 thread_local! {
     static THREAD_TLB: RefCell<ThreadTlb> = RefCell::new(ThreadTlb::new());
+}
+
+/// Lets go of all this crate keeps for the calling host thread, as the
+/// thread's end does where the destructors of its thread-locals run. They do
+/// not in WebAssembly, where each execution on a Worker has thread-locals of
+/// its own.
+///
+/// The thread has no TLB from then on: it stays in use for good, so each
+/// access there takes the locks, as one made while the TLB is in use does,
+/// and compiled code gets slots that hold nothing. So no access has to check
+/// for a TLB that is gone.
+pub fn end_thread() {
+    set_current_actor(None);
+    faults::unbind();
+    drop(faults::set_resolver(None));
+    let ended = THREAD_TLB.with(|cell| {
+        let mut thread = cell.try_borrow_mut().ok()?;
+        let ended = std::mem::replace(&mut *thread, ThreadTlb::gone());
+        std::mem::forget(thread);
+        Some(ended)
+    });
+    // Out of the closure, as the last of a space's pages may go with it.
+    drop(ended);
 }
 
 /// What [`ThreadTlb::storing`] holds while no store is under way: no space

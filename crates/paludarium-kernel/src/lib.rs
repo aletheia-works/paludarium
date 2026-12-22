@@ -435,8 +435,8 @@ struct CpuClock {
     clock: Arc<dyn paludarium_host::ThreadCpuClock>,
     /// What it showed as the thread started.
     base: u64,
-    /// The host thread whose time it is.
-    owner: std::thread::ThreadId,
+    /// The host thread whose time it is ([`paludarium_host::thread_number`]).
+    owner: u64,
 }
 impl core::fmt::Debug for CpuClock {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
@@ -694,7 +694,7 @@ impl Usage {
         let Some(clock) = clock.as_ref() else {
             return false;
         };
-        if clock.owner == std::thread::current().id() {
+        if clock.owner == paludarium_host::thread_number() {
             return false;
         }
         let Some(now) = clock.clock.read() else {
@@ -1070,6 +1070,25 @@ fn register_usage(group: &ThreadGroup, tid: u32, account: &mut CpuAccount) {
     }
 }
 
+/// Lets go of all the kernel, the MMU and the host layer keep for the calling
+/// host thread, which runs no guest thread any more, as the thread's end does
+/// where the destructors of its thread-locals run. They do not in WebAssembly,
+/// where each execution on a Worker has thread-locals of its own, so what
+/// they own would stay in the shared memory for good.
+///
+/// These are the ones that keep something between two system calls. The
+/// others give it back before the call that set them returns. What stays is
+/// std's own list of the destructors, some 130 bytes, which only std can free.
+pub fn end_host_thread() {
+    fanotify::leave();
+    memfd::leave();
+    netlink::leave();
+    proc_mounts::leave();
+    signalfd::leave();
+    paludarium_mmu::end_thread();
+    paludarium_host::end_thread();
+}
+
 impl Kernel {
     /// The calling host thread runs `thread` from now on: its faults count
     /// to it from the first one, as Linux's `mm_account_fault` counts each
@@ -1101,7 +1120,7 @@ impl Kernel {
             .unwrap_or_else(std::sync::PoisonError::into_inner) = clock.map(|clock| CpuClock {
             clock,
             base,
-            owner: std::thread::current().id(),
+            owner: paludarium_host::thread_number(),
         });
         ThreadClock(used)
     }

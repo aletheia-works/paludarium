@@ -561,3 +561,36 @@ fn a_change_to_data_keeps_decoded_code() {
         assert_eq!(cached(&space), before, "{name}");
     }
 }
+
+#[test]
+fn a_thread_that_ends_leaves_nothing_and_its_accesses_take_the_locks() {
+    let space = space();
+    for _ in 0..2 {
+        space.write(GuestAddr(DATA), &[1]).unwrap();
+    }
+    let (storing, frame) = THREAD_TLB.with(|cell| {
+        let thread = cell.borrow();
+        let TlbFrame::Bytes(frame) = &thread.tlb.get(DATA).unwrap().frame else {
+            panic!("the page has bytes");
+        };
+        (Arc::downgrade(&thread.storing), Arc::downgrade(frame))
+    });
+    let holders = frame.strong_count();
+    end_thread();
+    // Not in `STORES` either, which every move of an epoch reads.
+    assert_eq!(storing.strong_count(), 0);
+    assert_eq!(frame.strong_count(), holders - 1, "the page's bytes");
+    // Twice each, as a second access would find a page the first remembered.
+    for value in [2, 3] {
+        space.write(GuestAddr(DATA), &[value]).unwrap();
+        let mut read = [0];
+        space.read(GuestAddr(DATA), &mut read).unwrap();
+        assert_eq!(read, [value]);
+        space.code.bump_epoch();
+    }
+    assert_eq!(frame.strong_count(), holders - 1, "no TLB holds the page");
+    // Compiled code gets the slots that hold nothing.
+    let access = space.jit_access();
+    assert_eq!(access.slots, NO_JIT_SLOTS.as_ptr().addr() as u64);
+    end_thread();
+}

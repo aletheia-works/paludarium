@@ -1,0 +1,98 @@
+// What a guest thread's execution keeps for its host thread goes as it ends:
+// each execution has a WebAssembly instance and thread-locals of its own, whose
+// destructors never run, so what they own has to be freed by hand
+// (paludarium_runtime::end_host_thread). Without that, each one kept some
+// 100 KiB: a launcher failed after some 10,000 of them, at 1 GiB.
+//
+// Each case ends many executions one way, and checks that the shared memory
+// stays about the size it was after the first ones, which bring in the
+// Workers and the heap one of them needs.
+import test from "node:test";
+import assert from "node:assert/strict";
+import { readFile } from "node:fs/promises";
+
+// The launcher's memory, which it tells the size of only in diagnostics(),
+// which runs two executions of its own.
+let shared;
+const Memory = WebAssembly.Memory;
+WebAssembly.Memory = function (descriptor) {
+  const memory = new Memory(descriptor);
+  if (descriptor.shared) shared = memory;
+  return memory;
+};
+const { createPaludarium } = await import("../index.mjs");
+
+const KiB = 1024, MiB = 1024 * KiB;
+// What the memory may grow by over 200 executions, which kept 20 MiB.
+const SLACK = 4 * MiB;
+
+// Built from x86-64 assembly (clang -target x86_64-linux-gnu). Each starts 100
+// tasks, one after the other, waits for each to end, and exits 0, or 1 if a
+// system call fails.
+const TASKS = {
+  // fork, _exit(0) in the child, wait4.
+  "a process that exits": "bb64000000b8390000000f054885c07829741eb83d00000048c7c7ffffffff31f631d24531d20f054885c0780dffcb75d4b83c00000031ff0f05b83c000000bf010000000f05",
+  // fork, kill(getpid(), SIGSTOP) in the child, wait4 with WUNTRACED,
+  // kill(child, SIGKILL), wait4.
+  "a process that is killed": "bb64000000b8390000000f054885c07868744f89c5b83d00000089ef31f6ba020000004531d20f054885c0784cb83e00000089efbe090000000f054885c07839b83d00000089ef31f631d24531d20f054885c07824ffcb75acb83c00000031ff0f05b8270000000f0589c7b83e000000be130000000f05ebe9b83c000000bf010000000f05",
+  // fork, execve of the guest itself with an argument, which exits, wait4.
+  "a process that ran execve": "48833c2401773bbb64000000b8390000000f054885c078487431b83d00000048c7c7ffffffff488d7424f831d24531d20f054885c07829837c24f8007522ffcb75cab83c00000031ff0f05488b7c24086a0057574889e631d2b83b0000000f05b83c000000bf010000000f05",
+  // clone with the flags of a thread, exit in it, and a futex wait on its
+  // CLONE_CHILD_CLEARTID word.
+  "a thread that exits": "bb64000000488d6c24c0c7450001000000b838000000bf000f2500488db42400f0ffff31d24989ea4531c00f054885c07827741c8b550085d27411b8ca0000004889ef31f64531d20f05ebe8ffcb75bab83c00000031ff0f05b8e7000000bf010000000f05",
+};
+
+/** A static x86-64 ELF with `code` at 0x401000. */
+function elf(code) {
+  const bytes = Uint8Array.from(code.match(/../g), byte => parseInt(byte, 16));
+  const image = new Uint8Array(4096 + bytes.length), view = new DataView(image.buffer);
+  image.set([0x7f, 0x45, 0x4c, 0x46, 2, 1, 1]);
+  for (const [at, value] of [[16, 2], [18, 62], [52, 64], [54, 56], [56, 1]]) view.setUint16(at, value, true);
+  for (const [at, value] of [[20, 1], [64, 1], [68, 5]]) view.setUint32(at, value, true);
+  for (const [at, value] of [[24, 0x401000], [32, 64], [72, 4096], [80, 0x401000], [88, 0x401000], [96, bytes.length], [104, bytes.length], [112, 4096]]) view.setBigUint64(at, BigInt(value), true);
+  image.set(bytes, 4096);
+  return image;
+}
+const guest = async name => new Uint8Array(await readFile(new URL(`guests/${name}`, import.meta.url)));
+
+/** Runs `program` to its end, and gives how it ended, or its error. */
+async function run(launcher, program, started = () => {}) {
+  const running = launcher.run({ program: "/guest", args: ["/guest"], files: { "/guest": program } });
+  const streams = Promise.allSettled([new Response(running.stdout).arrayBuffer(), new Response(running.stderr).arrayBuffer()]);
+  const ended = running.exited.catch(error => ({ kind: "error", error: error.kind }));
+  started(running);
+  const status = await ended;
+  await streams;
+  return status;
+}
+
+/** Checks that `round`, after `warm` rounds, does not make the memory grow in `more` further ones. */
+async function bounded(warm, more, round) {
+  const launcher = await createPaludarium({ wasmUrl: new URL("../paludarium.wasm", import.meta.url) });
+  const memory = shared;
+  try {
+    for (let i = 0; i < warm; i++) await round(launcher);
+    const before = memory.buffer.byteLength;
+    for (let i = 0; i < more; i++) await round(launcher);
+    const grown = memory.buffer.byteLength - before;
+    assert.ok(grown <= SLACK, `the memory grew by ${grown / KiB} KiB, from ${before / KiB} KiB`);
+  } finally { await launcher.dispose(); }
+}
+
+for (const [name, code] of Object.entries(TASKS)) {
+  test(`${name} leaves no memory in use`, async () => {
+    const program = elf(code);
+    await bounded(1, 2, async launcher => assert.deepEqual(await run(launcher, program), { kind: "exited", code: 0 }));
+  });
+}
+
+test("a run leaves no memory in use, however it ends", async t => {
+  const hello = await guest("hello"), fault = await guest("divide_fault"), infinite = await guest("infinite");
+  await t.test("by exit", () => bounded(20, 200, async launcher => assert.deepEqual(await run(launcher, hello), { kind: "exited", code: 0 })));
+  await t.test("by a signal", () => bounded(20, 200, async launcher => assert.deepEqual(await run(launcher, fault), { kind: "signaled", signal: 8 })));
+  await t.test("by Guest.kill()", () => bounded(20, 200, async launcher => assert.deepEqual(await run(launcher, infinite, running => setTimeout(() => running.kill(), 5)), { kind: "signaled", signal: 9 })));
+  // The program is refused before any guest code runs, so this one kept little before either.
+  await t.test("by an error", () => bounded(20, 200, async launcher => assert.deepEqual(await run(launcher, new TextEncoder().encode("not ELF")), { kind: "error", error: "invalid-program" })));
+});
+
+test("diagnostics() leaves no memory in use", () => bounded(5, 100, launcher => launcher.diagnostics()));

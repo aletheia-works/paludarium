@@ -9,7 +9,6 @@ use paludarium_runtime::{Config, Session, TerminalInfo};
 use paludarium_types::{Error, ErrorKind, ExitStatus};
 use paludarium_vfs::{EntryKind, GuestEntry};
 use std::collections::BTreeMap;
-use std::hash::{Hash, Hasher};
 use std::sync::{
     Arc, Mutex, OnceLock, PoisonError,
     atomic::{AtomicU32, Ordering},
@@ -26,6 +25,17 @@ static FILESYSTEMS: Table<Arc<PrivateFs>> = OnceLock::new();
 static MICRO: Table<paludarium_jit::microbench::DiagnosticBench> = OnceLock::new();
 #[cfg(feature = "cost-profile")]
 static LENGTH: Table<paludarium_jit::microbench::LengthBench> = OnceLock::new();
+/// The part of an execution a Worker spends in Rust. Each execution has a
+/// WebAssembly instance and thread-locals of its own, whose destructors never
+/// run, so as it ends, however it does short of a trap, which ends the whole
+/// launcher, what they own is let go of here. It is made first, to go after all
+/// else the execution lets go of, which uses them.
+struct Execution;
+impl Drop for Execution {
+    fn drop(&mut self) {
+        paludarium_runtime::end_host_thread();
+    }
+}
 struct Run {
     session: Option<Arc<Session>>,
     host: Arc<WasmHost>,
@@ -188,6 +198,7 @@ pub extern "C" fn buffer_pointer(id: u32) -> u32 {
 
 #[unsafe(no_mangle)]
 pub extern "C" fn host_task_run(id: u32) -> i32 {
+    let _ending = Execution;
     paludarium_host::run_task(id).map_or(-1, |()| 0)
 }
 #[unsafe(no_mangle)]
@@ -899,6 +910,7 @@ pub extern "C" fn session_from_config_fs(id: u32, stdin: u32, filesystem: u32) -
 }
 #[unsafe(no_mangle)]
 pub extern "C" fn session_run(id: u32) -> i32 {
+    let _ending = Execution;
     let Some(r) = run(id) else { return -1 };
     let Some(s) = &r.session else { return -2 };
     let result = match &r.filesystem {
@@ -1012,9 +1024,7 @@ pub extern "C" fn region_drop(id: u32) {
 }
 #[unsafe(no_mangle)]
 pub extern "C" fn thread_token() -> u64 {
-    let mut h = std::collections::hash_map::DefaultHasher::new();
-    std::thread::current().id().hash(&mut h);
-    h.finish()
+    paludarium_host::thread_number()
 }
 
 struct SharedSpace {
@@ -1053,6 +1063,7 @@ pub extern "C" fn shared_space_new() -> u32 {
 }
 #[unsafe(no_mangle)]
 pub extern "C" fn shared_space_add(id: u32, iterations: u32) -> i32 {
+    let _ending = Execution;
     let Some(s) = space(id) else { return -1 };
     if iterations > 1_000_000 {
         return -1;

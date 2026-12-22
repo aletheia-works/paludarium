@@ -92,6 +92,11 @@ pub mod blocked {
         }
     }
 
+    /// Lets the cached flag go ([`super::end_thread`]).
+    pub(super) fn detach() {
+        FLAG.with(|current| current.borrow_mut().take());
+    }
+
     /// The flag attached to this host thread, if any.
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn attached() -> Option<Arc<AtomicBool>> {
@@ -147,6 +152,33 @@ pub mod blocked {
             }
         }
     }
+}
+
+/// Which host thread calls: a number no other host thread has had, for as
+/// long as the thread lives. [`std::thread::current`] would tell them apart
+/// too, but keeps an allocation until the thread's destructors run, which in
+/// WebAssembly they never do ([`end_thread`]).
+#[must_use]
+pub fn thread_number() -> u64 {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    std::thread_local! {
+        static NUMBER: core::cell::Cell<u64> = const { core::cell::Cell::new(0) };
+    }
+    NUMBER.with(|number| {
+        if number.get() == 0 {
+            number.set(NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed));
+        }
+        number.get()
+    })
+}
+
+/// Lets go of all this crate keeps for the calling host thread, as the
+/// thread's end does where the destructors of its thread-locals run. They do
+/// not in WebAssembly, where each execution on a Worker has thread-locals of
+/// its own.
+pub fn end_thread() {
+    blocked::detach();
+    fs::WakeClock::leave();
 }
 
 /// The times the calling host thread went to sleep in a wait of the host

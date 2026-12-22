@@ -231,6 +231,10 @@ pub(crate) fn machine(processes: &Arc<crate::processes::Processes>) {
         }
     });
 }
+/// The host thread runs no guest thread any more ([`crate::end_host_thread`]).
+pub(crate) fn leave() {
+    MACHINE.with(|machine| *machine.borrow_mut() = crate::processes::MachineRef::default());
+}
 /// The task of ID `id` on this host thread's machine, which an event keeps.
 fn current_task(id: u32) -> TaskRef {
     MACHINE.with(|machine| machine.borrow().task_ref(id))

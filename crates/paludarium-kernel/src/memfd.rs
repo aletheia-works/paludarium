@@ -574,6 +574,11 @@ pub(crate) fn enter(memlock: &Arc<AtomicU64>) {
     });
 }
 
+/// The host thread runs no guest thread any more ([`crate::end_host_thread`]).
+pub(crate) fn leave() {
+    MEMLOCK.with(|current| current.borrow_mut().take());
+}
+
 /// The `memfd_secret` pages each user has, by kernel user ID: Linux's
 /// `locked_vm` of the `user_struct`, for the whole machine.
 #[derive(Default)]

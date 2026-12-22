@@ -46,6 +46,10 @@ struct View {
     epoch: u64,
 }
 
+/// The host thread runs no guest thread any more ([`crate::end_host_thread`]).
+pub(crate) fn leave() {
+    SIGHAND.with(|sighand| *sighand.borrow_mut() = Weak::new());
+}
 /// Records the signals pending for the calling thread: those in its own
 /// queue or still in its inbox, and the process's. Called as a system call
 /// starts and after every wait, so a file's readiness is the caller's.

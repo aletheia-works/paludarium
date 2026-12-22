@@ -38,7 +38,7 @@ impl Fixture {
         f.host.set_clock(Monotonic, 1_000);
         f.clock.0.store(1_000, SeqCst);
         f.account();
-        let owner = std::thread::spawn(|| std::thread::current().id());
+        let owner = std::thread::spawn(paludarium_host::thread_number);
         *f.used().clock.lock().unwrap() = Some(CpuClock {
             clock: Arc::new(f.clock.clone()),
             base: 1_000,

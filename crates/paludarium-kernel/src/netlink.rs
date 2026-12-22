@@ -7122,6 +7122,10 @@ pub(crate) fn ifinfo6(network: &Network) {
     };
     notify(network, vec![notice], None);
 }
+/// The host thread runs no guest thread any more ([`crate::end_host_thread`]).
+pub(crate) fn leave() {
+    inet_diag::leave();
+}
 thread_local! {
     /// What a namespace going while a request is taken tells, kept until
     /// the requester's socket is unlocked ([`deferring`]).

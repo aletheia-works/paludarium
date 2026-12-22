@@ -117,6 +117,12 @@ impl Drop for Maps {
         MAPS.with(|m| m.borrow_mut().clear());
     }
 }
+/// The host thread runs no guest thread any more
+/// ([`crate::end_host_thread`]): the list, empty between two datagrams,
+/// gives back its room too.
+pub(super) fn leave() {
+    MAPS.with(|m| m.take());
+}
 /// Finds, as the caller of `c` sees them, what each descriptor that a
 /// request of `bytes` names in `INET_DIAG_REQ_SK_BPF_STORAGES` is, for the
 /// kernel to take as it reaches it: `EBADF` for none, and `EINVAL` for

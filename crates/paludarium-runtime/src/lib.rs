@@ -18,7 +18,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 mod workers;
 use paludarium_host::Host;
 use paludarium_jit::{CodeCache, NoopCodeCache};
-pub use paludarium_kernel::{InvalidRule, NetworkPolicy};
+pub use paludarium_kernel::{InvalidRule, NetworkPolicy, end_host_thread};
 use paludarium_kernel::{Kernel, SignalInbox};
 use paludarium_loader::{StartInfo, load_with};
 use paludarium_mmu::{AddressSpace, MemoryMeter};

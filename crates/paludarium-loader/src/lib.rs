@@ -586,13 +586,12 @@ impl StackWriter<'_> {
 /// # Errors
 ///
 /// [`LoadError::TooLarge`] when they do not fit under the top.
-pub fn argument_pages(start: &StartInfo<'_>) -> Result<u64, LoadError> {
-    let held: u64 = start
-        .argv
+pub fn argument_pages(argv: &[Vec<u8>], envp: &[Vec<u8>], execfn: &[u8]) -> Result<u64, LoadError> {
+    let held: u64 = argv
         .iter()
-        .chain(start.envp)
+        .chain(envp)
         .map(Vec::as_slice)
-        .chain([start.execfn])
+        .chain([execfn])
         .map(|s| u64::try_from(s.len()).unwrap_or(u64::MAX).saturating_add(1))
         .fold(0u64, u64::saturating_add);
     let bottom = (STACK_TOP - 8)
@@ -622,7 +621,7 @@ fn build_stack(
     // The pages that hold the strings and `STACK_EXPAND` more within
     // `RLIMIT_STACK`: Linux's `setup_arg_pages` expands the VMA it copied
     // the strings to this far, and no less.
-    let strings_size = argument_pages(start)? * PAGE_SIZE;
+    let strings_size = argument_pages(start.argv, start.envp, start.execfn)? * PAGE_SIZE;
     let size = strings_size
         .max((start.stack_limit & !(PAGE_SIZE - 1)).min(strings_size.saturating_add(STACK_EXPAND)));
     mem.map(

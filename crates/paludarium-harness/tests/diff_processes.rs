@@ -741,6 +741,8 @@ mod linux {
         // Only master has unshare's UNSHARE_EMPTY_MNTNS and clone3's
         // CLONE_EMPTY_MNTNS (9d4e752a24f7), which need CAP_SYS_ADMIN.
         empty_mntns => ("empty-mntns", "empty-mntns", root, latest),
+        // Mounts, confines itself and marks files for fanotify.
+        exec_check => ("exec-check", "exec-check", root),
         exec_fault => ("exec-fault", "process"),
         exec_thread => ("exec-thread", "process"),
         exit_signal => ("exit-signal", "wait-clone"),

@@ -1804,9 +1804,6 @@ paludarium は、まだ若いプロジェクトです。次のことは、今は
   `fs.protected_symlinks` のとおりに断ります。これらと `fs.protected_hardlinks` は、
   最初はカーネルの既定値の 0 です。多くのディストリビューションは
   これらを上げています。
-  `execveat` の `AT_EXECVE_CHECK`（Linux 6.14）は `EINVAL` です。これはユーザー空間が
-  `SECBIT_EXEC_RESTRICT_FILE` のもとでファイルを実行する前に確かめるためのものです。
-  その確かめのための securebits は保って示しますが、ここでは何もそれに従いません。
 - **ソケットのメッセージ**：`sendmsg` と `recvmsg` は、Linux と同じように
   `SCM_RIGHTS` でディスクリプタを、`SCM_CREDENTIALS` で資格情報を受け渡します。
   違いは次のとおりです。

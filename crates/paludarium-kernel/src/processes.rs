@@ -4099,7 +4099,8 @@ impl Kernel {
                 // leader's, but its perf events are its own.
                 let tid = thread.tid;
                 match self.exec(thread, mem, n, a) {
-                    Ok((closed, fails)) => {
+                    Ok(None) => Ok(0),
+                    Ok(Some((closed, fails))) => {
                         self.close_on_exec(thread, mem, closed);
                         // The events that wait for it start counting, as
                         // `begin_new_exec` runs `perf_event_exec` before the
@@ -6573,14 +6574,15 @@ impl Kernel {
         }
     }
     /// Replaces the program; returns the descriptors it closed
-    /// (`FD_CLOEXEC`), for the caller to close.
+    /// (`FD_CLOEXEC`), for the caller to close, or none for a check of the
+    /// program (`AT_EXECVE_CHECK`), which replaces nothing.
     fn exec(
         &mut self,
         thread: &mut Thread,
         mem: &AddressSpace,
         n: u64,
         a: [u64; 6],
-    ) -> Result<Execed, Errno> {
+    ) -> Result<Option<Execed>, Errno> {
         // Before anything the call names is looked at.
         if let Some(task) = self.processes.counted(&thread.state) {
             task.exec(|| {
@@ -6601,7 +6603,8 @@ impl Kernel {
         // An exec that fails before the program loads still asked what its
         // opens and reads asked, as Linux does at each: a denial among them
         // came first, and the opens let through tell their events and close.
-        if done.is_err() {
+        // So does a check, which loads none.
+        if !matches!(done, Ok(Some(_))) {
             self.settle(thread, mem, &mut gathering, &opens, None)?;
         }
         done
@@ -6638,20 +6641,21 @@ impl Kernel {
         a: [u64; 6],
         gathering: &mut Option<crate::fanotify::Gathering>,
         opens: &mut ExecOpens,
-    ) -> Result<Execed, Errno> {
+    ) -> Result<Option<Execed>, Errno> {
         const AT_FDCWD: u64 = -100i64 as u64;
         const AT_SYMLINK_NOFOLLOW: u64 = 0x100;
         const AT_EMPTY_PATH: u64 = 0x1000;
+        const AT_EXECVE_CHECK: u64 = 0x1_0000;
         // execve(path, argv, envp), execveat(dir, path, argv, envp, flags)
         let (dir, a) = if n == 322 {
             (a[0], [a[1], a[2], a[3], a[4], 0, 0])
         } else {
             (AT_FDCWD, [a[0], a[1], a[2], 0, 0, 0])
         };
-        let raw = read_string(mem, a[0], 4096, Errno::ENAMETOOLONG)?;
-        if a[3] & !(AT_SYMLINK_NOFOLLOW | AT_EMPTY_PATH) != 0 {
+        if a[3] & !(AT_SYMLINK_NOFOLLOW | AT_EMPTY_PATH | AT_EXECVE_CHECK) != 0 {
             return Err(Errno::EINVAL);
         }
+        let raw = read_string(mem, a[0], 4096, Errno::ENAMETOOLONG)?;
         // The name the program gets (`AT_EXECFN`, and a script's argument),
         // as Linux's `alloc_bprm` makes it for a path from a descriptor.
         let fd = dir as i32;
@@ -6694,8 +6698,13 @@ impl Kernel {
                     .0
                     .push(exec_opened(&self.files, &path, reported_open()));
                 opened = deny_writes(&self.files, &path)?;
-                let unread = unread_by(program.as_ref(), readable);
-                ((named.clone(), path.clone(), path), program, unread, None)
+                let unread = unread_by(&program, readable);
+                (
+                    (named.clone(), path.clone(), path),
+                    Some(program),
+                    unread,
+                    None,
+                )
             }
             crate::files::Program::File {
                 file,
@@ -6717,7 +6726,7 @@ impl Kernel {
                     &stat,
                 ));
                 let denied = self.files.caches.deny_write_access((device, stat.inode))?;
-                let unread = unread_by(Some(&stat), readable);
+                let unread = unread_by(&stat, readable);
                 (
                     (Vec::new(), Vec::new(), entry),
                     Some(stat),
@@ -6745,6 +6754,14 @@ impl Kernel {
         if argv.is_empty() {
             budget = budget.checked_sub(1).ok_or(Errno(7))?;
             argv.push(Vec::new());
+        }
+        // A check ends here: the file may run, whatever it holds, and is
+        // not read.
+        if a[3] & AT_EXECVE_CHECK != 0 {
+            return match self.strings_uncharged(thread, &argv, &envp, &named) {
+                Some(error) => Err(error),
+                None => Ok(None),
+            };
         }
         let (named_first, first, comm) = start;
         let mut path = comm;
@@ -6840,7 +6857,7 @@ impl Kernel {
                         if done.is_ok() {
                             self.exec_closes = Some(opens.closes());
                         }
-                        return done;
+                        return done.map(Some);
                     }
                 }
             }
@@ -6903,7 +6920,41 @@ impl Kernel {
         if done.is_ok() {
             self.exec_closes = Some(opens.closes());
         }
-        done
+        done.map(Some)
+    }
+    /// What overcommit does not let a new image charge before the point of
+    /// no return, the old one still counted: the stack's first page, which
+    /// `bprm_mm_init` inserts (ENOMEM), then each page `copy_strings` grows
+    /// it by (`get_arg_page`, E2BIG), each weighed with the new space's
+    /// `total_vm` as it then is. Strings too many for the stack are the
+    /// loader's E2BIG.
+    fn strings_uncharged(
+        &self,
+        thread: &Thread,
+        argv: &[Vec<u8>],
+        envp: &[Vec<u8>],
+        execfn: &[u8],
+    ) -> Option<Errno> {
+        const CAP_SYS_ADMIN: u64 = 1 << 21;
+        let strings = paludarium_loader::argument_pages(argv, envp, execfn).ok()?;
+        let admin = thread.state.credentials.capable(CAP_SYS_ADMIN);
+        let committed = std::cell::OnceCell::new();
+        let refused = (0..strings.max(1)).find(|&taken| {
+            let committed = || {
+                committed
+                    .get_or_init(|| self.processes.committed_pages())
+                    .saturating_add(taken)
+            };
+            !self
+                .processes
+                .overcommit_counted(taken, admin, committed)
+                .take(1)
+        })?;
+        Some(if refused == 0 {
+            Errno::ENOMEM
+        } else {
+            Errno(7)
+        })
     }
     /// The rest of exec, once the program is known: `raw` is its name,
     /// `path` names the process, and `loaded` is what loads, unless `image`
@@ -7038,32 +7089,10 @@ impl Kernel {
         if personality & crate::syscalls::ADDR_COMPAT_LAYOUT != 0 {
             memory.set_bottom_up(Some(GuestAddr(TASK_UNMAPPED_BASE)));
         }
-        // What overcommit lets the new image charge before the point of no
-        // return, the old one still counted: the stack's first page, which
-        // `bprm_mm_init` inserts (ENOMEM), then each page `copy_strings`
-        // grows it by (`get_arg_page`, E2BIG), each weighed with the new
-        // space's `total_vm` as it then is. Strings too many for the stack
-        // are the loader's E2BIG.
-        if let Ok(strings) = paludarium_loader::argument_pages(&start) {
-            const CAP_SYS_ADMIN: u64 = 1 << 21;
-            let admin = thread.state.credentials.capable(CAP_SYS_ADMIN);
-            let committed = std::cell::OnceCell::new();
-            let refused = (0..strings.max(1)).find(|&taken| {
-                let committed = || {
-                    committed
-                        .get_or_init(|| self.processes.committed_pages())
-                        .saturating_add(taken)
-                };
-                !self
-                    .processes
-                    .overcommit_counted(taken, admin, committed)
-                    .take(1)
-            });
-            if let Some(taken) = refused {
-                let exe = failing.exe.as_ref().and_then(|exe| exe.opened());
-                self.settle(thread, mem, gathering, opens, exe)?;
-                return Err(if taken == 0 { Errno::ENOMEM } else { Errno(7) });
-            }
+        if let Some(error) = self.strings_uncharged(thread, &argv, &envp, &raw) {
+            let exe = failing.exe.as_ref().and_then(|exe| exe.opened());
+            self.settle(thread, mem, gathering, opens, exe)?;
+            return Err(error);
         }
         // The loader reads the files whole, which is no open of the guest's:
         // exec's own are told of as Linux makes them.
@@ -7118,7 +7147,7 @@ impl Kernel {
                             .unwrap_or_else(PoisonError::into_inner)
                             .as_ref(),
                     );
-                    unread.extend(unread_by(Some(&stat), may_read));
+                    unread.extend(unread_by(&stat, may_read));
                     // Its mappings hold the file itself, which no path keeps.
                     let keep: paludarium_loader::Keep = Arc::new((closing, file));
                     let keep =
@@ -7156,7 +7185,7 @@ impl Kernel {
                     .unwrap_or_else(PoisonError::into_inner)
                     .as_ref(),
             );
-            unread.extend(unread_by(stat.as_ref(), may_read));
+            unread.extend(unread_by(&stat, may_read));
             let keep: paludarium_loader::Keep =
                 Arc::new((closing, c.files.interpreter_keep(&path)));
             // Named as the program is, resolved and marked once removed.
@@ -7226,7 +7255,7 @@ impl Kernel {
         let overcommitted = {
             const CAP_SYS_ADMIN: u64 = 1 << 21;
             let admin = credentials.capable(CAP_SYS_ADMIN);
-            let strings = paludarium_loader::argument_pages(&start)
+            let strings = paludarium_loader::argument_pages(&argv, &envp, &raw)
                 .unwrap_or(1)
                 .max(1);
             let new = memory.view();
@@ -7676,11 +7705,12 @@ fn read_string(
 /// says (undumpable by default), in the nearest user
 /// namespace that maps them
 /// ([`crate::credentials::Credentials::exec_user`]).
-fn unread_by(file: Option<&paludarium_host::FileStat>, may_read: bool) -> Vec<(u32, u32)> {
-    file.filter(|_| !may_read)
-        .map(|file| (file.uid, file.gid))
-        .into_iter()
-        .collect()
+fn unread_by(file: &paludarium_host::FileStat, may_read: bool) -> Vec<(u32, u32)> {
+    if may_read {
+        Vec::new()
+    } else {
+        vec![(file.uid, file.gid)]
+    }
 }
 /// Where exec finds and opens the files it runs.
 pub(crate) trait ExecFiles {
@@ -7759,8 +7789,8 @@ fn take_interpreter(
             let files = c.files();
             opens.0.push(exec_opened(files, &loaded, reported_open()));
             drop(deny_writes(files, &loaded)?);
-            *unread = unread_by(program.as_ref(), may_read);
-            Ok((Running::Path(loaded), program))
+            *unread = unread_by(&program, may_read);
+            Ok((Running::Path(loaded), Some(program)))
         }
         crate::files::Program::File {
             file,
@@ -7780,7 +7810,7 @@ fn take_interpreter(
                 &stat,
             ));
             let denied = Box::new(files.caches.deny_write_access((device, stat.inode))?);
-            *unread = unread_by(Some(&stat), may_read);
+            *unread = unread_by(&stat, may_read);
             let running = Running::Held {
                 file,
                 name,

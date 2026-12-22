@@ -2254,10 +2254,6 @@ still follow 7.0 and are moving to master
   `/dev/shm` that `fs.protected_symlinks` does. These and
   `fs.protected_hardlinks` are 0 at first, the kernel's default, which many
   distributions raise.
-  `execveat`'s `AT_EXECVE_CHECK` (Linux 6.14), with which user space checks
-  a file before it runs it under `SECBIT_EXEC_RESTRICT_FILE`, is `EINVAL`:
-  the securebits for those checks are kept and shown, but nothing here acts
-  on them.
 - **Socket messages**: `sendmsg` and `recvmsg` pass descriptors with
   `SCM_RIGHTS` and credentials with `SCM_CREDENTIALS` as Linux does, with
   these differences:

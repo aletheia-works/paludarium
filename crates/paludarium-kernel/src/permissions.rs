@@ -1155,7 +1155,7 @@ pub(crate) fn truncate(
 }
 
 /// exec's checks (`do_open_execat`, `would_dump`) of the program `raw`
-/// names from the working directory, at `path`: a file it finds must be a
+/// names from the working directory, at `path`: it must be there and a
 /// regular file, not on a `noexec` mount, the thread may execute
 /// (EACCES). Returns the file, whose set-user-ID and set-group-ID bits exec
 /// takes, and whether the thread may also read it; a program it may not
@@ -1166,18 +1166,14 @@ pub(crate) fn exec(
     dir: u64,
     raw: &[u8],
     path: &[u8],
-) -> Result<(Option<FileStat>, bool), Errno> {
+) -> Result<(FileStat, bool), Errno> {
     // A descriptor's own file (`AT_EMPTY_PATH`) is searched for in no
     // directory.
     if !raw.is_empty() {
         may_follow_links(files, creds, dir, raw, true)?;
         search(files, creds, dir, raw, true)?;
     }
-    let stat = match files.fs().metadata(path, true) {
-        Ok(stat) => stat,
-        Err(e) if e == Errno::ENOTDIR => return Err(e),
-        Err(_) => return Ok((None, true)),
-    };
+    let stat = files.fs().metadata(path, true)?;
     if stat.mode & TYPE != REGULAR {
         return Err(Errno::EACCES);
     }
@@ -1197,7 +1193,7 @@ pub(crate) fn exec(
             crate::landlock::READ_FILE | crate::landlock::EXECUTE,
         )?;
     }
-    Ok((Some(stat), readable))
+    Ok((stat, readable))
 }
 
 #[cfg(test)]

@@ -3244,6 +3244,74 @@ mod exec {
         close(&mut k, &mut t, fd);
         finish(&mut l, &mut lt, &lm, ExitStatus::Exited(0));
     }
+    /// `AT_EXECVE_CHECK` says whether a file may run, whatever it holds, and
+    /// runs nothing.
+    #[test]
+    fn a_check_of_a_program_runs_nothing() {
+        const CHECK: u64 = 0x1_0000;
+        const EMPTY_PATH: u64 = 0x1000;
+        const CWD: u64 = -100i64 as u64;
+        let (mut k, mut t, m) = with_scripts(&[
+            ("/text", b"no program"),
+            ("/lost", b"#!/no/interpreter\n"),
+            ("/data", b""),
+        ]);
+        let put = |path: &[u8]| {
+            m.write(GuestAddr(DATA), path).unwrap();
+            m.write(GuestAddr(DATA + path.len() as u64), &[0]).unwrap();
+        };
+        put(b"/data");
+        assert_eq!(
+            syscall(&mut k, &mut t, &m, 90, [DATA, 0o644, 0, 0, 0, 0]),
+            0
+        );
+        let e = |error: Errno| error.to_syscall_return();
+        let name = t.state.name;
+        let kept = open(&mut k, &mut t, &m, b"/child", 0o2000000);
+        let bad = 8;
+        for (path, args, flags, result) in [
+            (&b"/child"[..], 0, CHECK, 0),
+            (b"/text", 0, CHECK, 0),
+            (b"/lost", 0, CHECK, 0),
+            // The file's error comes before the arguments', and a flag's
+            // before the path's.
+            (b"/child", bad, CHECK, e(Errno::EFAULT)),
+            (b"/data", bad, CHECK, e(Errno::EACCES)),
+            (b"/none", bad, CHECK, e(Errno::ENOENT)),
+            (b"/none", bad, CHECK | 0x200, e(Errno::EINVAL)),
+            // A run finds the file first too.
+            (b"/none", bad, 0, e(Errno::ENOENT)),
+            // Without the check the file's bytes count.
+            (b"/text", 0, 0, e(Errno(8))),
+        ] {
+            put(path);
+            assert_eq!(
+                syscall(&mut k, &mut t, &m, 322, [CWD, DATA, args, 0, flags, 0]),
+                result,
+                "{} {flags:#x}",
+                path.escape_ascii()
+            );
+        }
+        assert_eq!(
+            syscall(&mut k, &mut t, &m, 322, [CWD, bad, 0, 0, CHECK | 0x200, 0]),
+            e(Errno::EINVAL)
+        );
+        put(b"");
+        assert_eq!(
+            syscall(
+                &mut k,
+                &mut t,
+                &m,
+                322,
+                [kept, DATA, 0, 0, CHECK | EMPTY_PATH, 0]
+            ),
+            0
+        );
+        assert!(k.take_exec_memory().is_none());
+        assert_eq!(t.state.name, name);
+        // Still open, though marked to close on exec.
+        assert_eq!(syscall(&mut k, &mut t, &m, 72, [kept, 1, 0, 0, 0, 0]), 1);
+    }
     #[test]
     fn execs_opens_break_a_write_lease_and_wait_for_it() {
         const SIGIO: u64 = 29;
@@ -8753,6 +8821,19 @@ mod shm {
             syscall(&mut k, &mut t, &m, 59, [DATA, args, 0, 0, 0, 0]),
             e(Errno(7))
         );
+        // `AT_EXECVE_CHECK` copies the strings too, and lets one with room
+        // for them through.
+        let mut check = |k: &mut Kernel, args: u64| {
+            syscall(
+                k,
+                &mut t,
+                &m,
+                322,
+                [-100i64 as u64, DATA, args, 0, 0x1_0000, 0],
+            )
+        };
+        assert_eq!(check(&mut k, args), e(Errno(7)));
+        assert_eq!(check(&mut k, 0), 0);
         assert!(k.take_exec_memory().is_none());
         // Room for the strings and for what the old image gives back, but not
         // for the 128 KiB the stack then takes: SIGSEGV.

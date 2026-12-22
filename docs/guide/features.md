@@ -5932,7 +5932,15 @@ kernel.
   segments are small, and one that is neither an ELF program nor a script
   is `ENOEXEC` from its first bytes. Landlock checks a removed one for
   `EXECUTE` from where it was, as from its dentry on Linux; a memfd is in no
-  hierarchy. `AT_EXECVE_CHECK` (Linux 6.14) is `EINVAL`.
+  hierarchy.
+
+- `execveat`'s `AT_EXECVE_CHECK` (Linux 6.14) says whether a file may run
+  without running it, for programs that act on `SECBIT_EXEC_RESTRICT_FILE`
+  and `SECBIT_EXEC_DENY_INTERACTIVE`. It finds and opens the file and copies
+  the arguments as a run does, with the same errors, leases broken and
+  `FAN_OPEN_EXEC_PERM` and `FAN_OPEN_PERM` asked, and then closes it: the
+  file is not read, so a text, an empty file and a script or program whose
+  interpreter is missing pass, and the process keeps all it had.
 
 - A program's file and writes to it exclude each other, as Linux's
   `i_writecount` does (`ETXTBSY`). Exec refuses a file that a description

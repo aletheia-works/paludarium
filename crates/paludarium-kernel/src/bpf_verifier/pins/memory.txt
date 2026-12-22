@@ -732,7 +732,7 @@
 0731 22 BPF_ATOMIC uses invalid atomic opcode 61
 0732 13 invalid access to map value, value_size=64 off=124 size=1 | R0 max value is outside of the allowed memory range
 0733 ok 10 16 17
-0734 13 only read from bpf_array is supported
+0734 13 misaligned access off (0x0; 0xffffffffffffffff)+0 size 4
 0735 ok 13 16 16
 0736 13 R0 invalid mem access 'map_value_or_null'
 0737 13 R9 !read_ok
@@ -2361,7 +2361,7 @@
 2360 13 frame pointer is read only
 2361 13 invalid access to map value, value_size=64 off=64 size=4 | R0 min value is outside of the allowed memory range
 2362 ok 11 16 18
-2363 13 misaligned stack access off (0xfffffffffffffff0; 0x8)+4 size 8
+2363 13 misaligned access off (0x0; 0xffffffffffffffff)+4 size 8
 2364 13 read from map forbidden, value_size=64 off=55 size=8
 2365 22 invalid read from stack R2 off=-2 size=4
 2366 13 R7 !read_ok
@@ -2460,7 +2460,7 @@
 2459 13 read from map forbidden, value_size=64 off=56 size=8
 2460 13 invalid access to map value, value_size=64 off=60 size=8 | R0 min value is outside of the allowed memory range
 2461 13 R0 invalid mem access 'map_value_or_null'
-2462 13 variable offset stack pointer cannot be passed into helper function; var_off=(0xffffffffffffffc0; 0x18) off=0 size=8
+2462 13 misaligned access off (0x0; 0xffffffffffffffff)+0 size 8
 2463 13 invalid access to map value, value_size=64 off=89 size=4 | R0 min value is outside of the allowed memory range
 2464 13 R0 invalid mem access 'map_value_or_null'
 2465 13 invalid read from stack R9 off=0 size=8

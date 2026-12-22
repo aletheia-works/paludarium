@@ -15,6 +15,12 @@ pub(super) struct Step {
 impl Step {
     pub(super) const ANY: Step = Step { base: 0, step: 1 };
 
+    /// The rest each value leaves and what it is divided by, but where that
+    /// is any value.
+    pub(super) fn known(self) -> Option<(u16, u16)> {
+        (self.step > 1).then_some((self.base, self.step))
+    }
+
     /// What `v` leaves when divided by `step`, from 0 up.
     fn rest(v: i64, step: u16) -> u16 {
         v.rem_euclid(i64::from(step)) as u16

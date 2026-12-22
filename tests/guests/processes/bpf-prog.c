@@ -4221,6 +4221,441 @@ static int case_explained(void) {
     return 0;
 }
 
+/* What the log has at level 1 before the explanation: each instruction of
+   the refused path, and what the registers and slots hold after it. Of a
+   program taken, the length it says. */
+static void trace_of(const char *name, const struct insn *insns, unsigned count) {
+    struct prog_attr p = attr(insns, count);
+    memset(log_text, 0, sizeof log_text);
+    long fd = bpf(PROG_LOAD, &p, sizeof p);
+    say("%s: %ld", name, fd < 0 ? fd : 0);
+    if (fd >= 0) {
+        close((int)fd);
+        say("  true size %u", p.log_true_size);
+        return;
+    }
+    const char *to = strstr(log_text, "\nVerification failed: ");
+    for (const char *line = log_text; *line && (!to || line < to);) {
+        const char *end = strchr(line, '\n');
+        int n = end ? (int)(end - line) : (int)strlen(line);
+        /* The counts of states are not compared. */
+        if (!strncmp(line, "processed ", 10)) break;
+        const char *address = strstr(line, " = 0x"), *held = strstr(line, "=map_");
+        /* A map's instruction shows its address in the kernel, and the
+           spaces after it make up its length. */
+        if (strstr(line, ": (18) ") && address && held && held < line + n && address < held) {
+            int before = (int)(address - line), rest = before + 3 + (int)strcspn(address + 3, ";");
+            say("  %.*s = a map %.*s", before, line, n - rest, line + rest);
+        } else {
+            say("  %.*s", n, line);
+        }
+        line += n + (end != NULL);
+    }
+}
+#define TRACE(name, ...)                     \
+    do {                                     \
+        struct insn insns[] = {__VA_ARGS__}; \
+        trace_of(name, insns, COUNT(insns)); \
+    } while (0)
+#define FN(off) I(0x85, 0, 1, 0, off)
+static int case_trace(void) {
+    int array = map(2, 4, 8, 1, 0), hash = map(1, 4, 8, 1, 0);
+    TRACE("two numbers copied", CALL(7), MOV_REG(6, 0), CALL(7), MOV_REG(7, 0), MOV_REG(1, 6),
+          MOV_REG(2, 7), STX_DW(10, 1, -8), STX_DW(10, 2, -16), LDX_W(0, 9, 0), MOV(0, 0), EXIT());
+    TRACE("two numbers copied, a call between", CALL(7), MOV_REG(6, 0), MOV_REG(7, 0), CALL(7),
+          MOV_REG(8, 0), STX_DW(10, 8, -8), JEQ(6, 3, 1), MOV(1, 1), ADD(7, 0), ADD(8, 0), ADD(6, 0),
+          LDX_W(0, 9, 0), MOV(0, 0), EXIT());
+    TRACE("a copy written over", CALL(7), MOV_REG(6, 0), MOV(6, 1), MOV_REG(7, 0), MOV_REG(8, 7),
+          LDX_W(0, 9, 0), MOV(0, 0), EXIT());
+    TRACE("the number copied written over", CALL(7), MOV_REG(6, 0), MOV(0, 1), MOV_REG(7, 6),
+          LDX_W(0, 9, 0), MOV(0, 0), EXIT());
+    TRACE("a copy added to", CALL(7), MOV_REG(6, 0), ADD(6, 1), MOV_REG(7, 6), ADD(0, 2), MOV_REG(8, 0),
+          LDX_W(0, 9, 0), MOV(0, 0), EXIT());
+    TRACE("a copy added to twice", CALL(7), MOV_REG(6, 0), ADD(6, 1), ADD(6, 1), I(0x25, 0, 0, 1, 10),
+          MOV_REG(7, 6), MOV_REG(8, 0), LDX_W(0, 9, 0), MOV(0, 0), EXIT());
+    TRACE("a copy taken from", CALL(7), MOV_REG(6, 0), ADD(6, -4), I(0x25, 0, 0, 1, 10), MOV_REG(7, 6),
+          LDX_W(0, 9, 0), MOV(0, 0), EXIT());
+    TRACE("a copy of 32 bits", CALL(7), I(0xbc, 6, 0, 0, 0), I(0xbc, 7, 6, 0, 0), I(0x04, 7, 0, 0, 1),
+          MOV_REG(8, 7), LDX_W(0, 9, 0), MOV(0, 0), EXIT());
+    TRACE("a copy of a small number", CALL(7), I(0x57, 0, 0, 0, 255), I(0xbc, 6, 0, 0, 0), MOV_REG(7, 6),
+          LDX_W(0, 9, 0), MOV(0, 0), EXIT());
+    TRACE("copies learned of", CALL(7), MOV_REG(6, 0), MOV_REG(7, 0), I(0x25, 6, 0, 1, 10), MOV(1, 1),
+          MOV_REG(1, 7), MOV_REG(2, 0), LDX_W(0, 9, 0), MOV(0, 0), EXIT());
+    TRACE("copies known at once", CALL(7), MOV_REG(6, 0), MOV_REG(7, 0), JEQ(6, 5, 1), EXIT(),
+          MOV_REG(1, 7), MOV_REG(2, 0), LDX_W(0, 9, 0), MOV(0, 0), EXIT());
+    TRACE("copies on the second way", CALL(7), MOV_REG(6, 0), JEQ(0, 5, 3), CALL(7), MOV_REG(7, 0), EXIT(),
+          CALL(7), MOV_REG(8, 0), ADD(6, 1), ADD(8, 1), LDX_W(0, 9, 0), MOV(0, 0), EXIT());
+    TRACE("copies in slots", CALL(7), STX_DW(10, 0, -8), LDX_DW(6, 10, -8), CALL(7), STX_DW(10, 0, -16),
+          LDX_DW(7, 10, -16), LDX_W(0, 9, 0), MOV(0, 0), EXIT());
+    TRACE("a small number in a slot", CALL(7), I(0x57, 0, 0, 0, 255), STX_DW(10, 0, -8), LDX_DW(6, 10, -8),
+          LDX_W(7, 10, -8), LDX_W(0, 9, 0), MOV(0, 0), EXIT());
+    TRACE("numbers in half slots", CALL(7), STX_W(10, 0, -8), STX_W(10, 0, -4), LDX_W(6, 10, -8),
+          LDX_W(7, 10, -4), LDX_W(0, 9, 0), MOV(0, 0), EXIT());
+    TRACE("small numbers in half slots", CALL(7), I(0x57, 0, 0, 0, 255), STX_W(10, 0, -8),
+          STX_W(10, 0, -4), LDX_W(6, 10, -8), LDX_W(7, 10, -4), LDX_W(0, 9, 0), MOV(0, 0), EXIT());
+    TRACE("a number of 16 bits in a slot", CALL(7), I(0x57, 0, 0, 0, 255), I(0x6b, 10, 0, -8, 0),
+          I(0x69, 6, 10, -8, 0), LDX_B(7, 10, -8), LDX_W(0, 9, 0), MOV(0, 0), EXIT());
+    TRACE("a register extended", CALL(7), I(0xbf, 6, 0, 8, 0), I(0xbf, 7, 0, 16, 0), I(0xbf, 8, 0, 32, 0),
+          I(0xbc, 1, 0, 8, 0), I(0xbc, 2, 0, 16, 0), LDX_W(0, 9, 0), MOV(0, 0), EXIT());
+    TRACE("a small register extended", CALL(7), I(0x57, 0, 0, 0, 63), I(0xbf, 6, 0, 8, 0),
+          I(0xbc, 7, 0, 8, 0), MOV_REG(8, 6), LDX_W(0, 9, 0), MOV(0, 0), EXIT());
+    TRACE("a number of the context copied", LDX_W(6, 1, 0), MOV_REG(7, 6), LDX_W(8, 1, 8), MOV_REG(2, 8),
+          MOV_REG(3, 7), LDX_W(0, 9, 0), MOV(0, 0), EXIT());
+    TRACE("two unknown compared", CALL(7), MOV_REG(6, 0), CALL(7), I(0x1d, 0, 6, 1, 0), MOV(1, 1),
+          MOV_REG(7, 0), MOV_REG(8, 6), LDX_W(0, 9, 0), MOV(0, 0), EXIT());
+    TRACE("a small one compared with another", CALL(7), MOV_REG(6, 0), I(0x57, 6, 0, 0, 15), CALL(7),
+          I(0x2d, 6, 0, 1, 0), MOV(1, 1), MOV_REG(7, 0), MOV_REG(8, 6), LDX_W(0, 9, 0), MOV(0, 0), EXIT());
+    TRACE("two numbers added", CALL(7), MOV_REG(6, 0), CALL(7), MOV_REG(7, 0), I(0x0f, 6, 7, 0, 0),
+          MOV_REG(8, 6), LDX_W(0, 9, 0), MOV(0, 0), EXIT());
+    TRACE("two lookups", KEY4(array), CALL(LOOKUP), MOV_REG(6, 0), KEY4(array), CALL(LOOKUP),
+          MOV_REG(7, 0), JEQ(6, 0, 3), JEQ(7, 0, 2), MOV_REG(1, 6), MOV_REG(2, 7), ADD(6, 0), ADD(7, 0),
+          LDX_W(0, 9, 0), MOV(0, 0), EXIT());
+    TRACE("a lookup's copies", KEY4(array), CALL(LOOKUP), MOV_REG(6, 0), STX_DW(10, 0, -16), JEQ(6, 0, 3),
+          MOV_REG(1, 0), LDX_DW(2, 10, -16), LDX_DW(3, 1, 0), LDX_W(0, 9, 0), MOV(0, 0), EXIT());
+    TRACE("a number and a lookup", CALL(7), MOV_REG(7, 0), MOV_REG(8, 0), KEY4(array), CALL(LOOKUP),
+          MOV_REG(6, 0), JEQ(0, 0, 2), ADD(7, 0), MOV_REG(1, 0), ADD(8, 0), LDX_W(0, 9, 0), MOV(0, 0),
+          EXIT());
+    TRACE("a lookup of a hash", KEY4(hash), CALL(LOOKUP), JEQ(0, 0, 2), MOV_REG(6, 0), LDX_DW(7, 6, 0),
+          MOV_REG(8, 7), LDX_W(0, 9, 0), MOV(0, 0), EXIT());
+    TRACE("a value at an index", KEY4(array), CALL(LOOKUP), JEQ(0, 0, 5), MOV_REG(6, 0), CALL(7),
+          I(0x57, 0, 0, 0, 4), I(0x0f, 6, 0, 0, 0), LDX_W(7, 6, 0), MOV_REG(8, 6), LDX_W(0, 9, 0),
+          MOV(0, 0), EXIT());
+    TRACE("a value moved", KEY4(array), CALL(LOOKUP), JEQ(0, 0, 2), ADD(0, 4), LDX_W(7, 0, 0),
+          MOV_REG(8, 0), LDX_W(0, 9, 0), MOV(0, 0), EXIT());
+    TRACE("a null value on the second way", KEY4(array), CALL(LOOKUP), MOV_REG(6, 0), I(0x55, 0, 0, 2, 0),
+          MOV(7, 1), EXIT(), MOV_REG(1, 6), ADD(6, 1), LDX_W(0, 9, 0), MOV(0, 0), EXIT());
+    TRACE("a map's value by its address", I(0x18, 6, 2, 0, array), I(0, 0, 0, 0, 4), LDX_W(7, 6, 0),
+          MOV_REG(8, 6), LDX_W(0, 9, 0), MOV(0, 0), EXIT());
+    TRACE("8 bits of the stack or the context", ST_DW(10, -8, 1), MOV_REG(6, 1), CALL(7), MOV_REG(2, 6),
+          JEQ(0, 0, 2), MOV_REG(2, 10), ADD(2, -8), LDX_B(0, 2, 0), LDX_W(0, 9, 0), MOV(0, 0), EXIT());
+    TRACE("16 bits of the stack or the context", ST_DW(10, -8, 1), MOV_REG(6, 1), CALL(7), MOV_REG(2, 6),
+          JEQ(0, 0, 2), MOV_REG(2, 10), ADD(2, -8), LDX_H(0, 2, 0), LDX_W(0, 9, 0), MOV(0, 0), EXIT());
+    TRACE("32 bits of the stack or the context", ST_DW(10, -8, 1), MOV_REG(6, 1), CALL(7), MOV_REG(2, 6),
+          JEQ(0, 0, 2), MOV_REG(2, 10), ADD(2, -8), LDX_W(0, 2, 0), LDX_W(0, 9, 0), MOV(0, 0), EXIT());
+    TRACE("32 bits of one of two slots", ST_DW(10, -8, 1), ST_DW(10, -16, 2), MOV_REG(2, 10), ADD(2, -8),
+          CALL(7), JEQ(0, 0, 1), MOV(3, 1), MOV_REG(2, 10), ADD(2, -8), JEQ(0, 1, 2), MOV_REG(2, 10),
+          ADD(2, -16), LDX_W(3, 2, 0), LDX_W(0, 9, 0), MOV(0, 0), EXIT());
+    TRACE("32 bits of one of two slots, by R6", ST_DW(10, -8, 1), ST_DW(10, -16, 2), MOV_REG(6, 10),
+          ADD(6, -8), CALL(7), JEQ(0, 0, 2), MOV_REG(6, 10), ADD(6, -16), LDX_W(3, 6, 0), LDX_W(0, 9, 0),
+          MOV(0, 0), EXIT());
+    TRACE("32 bits of a slot or of a value", ST_DW(10, -16, 1), KEY4(array), CALL(LOOKUP), JEQ(0, 0, 5),
+          MOV_REG(6, 0), CALL(7), JEQ(0, 0, 2), MOV_REG(6, 10), ADD(6, -16), LDX_W(3, 6, 0),
+          LDX_W(0, 9, 0), MOV(0, 0), EXIT());
+    TRACE("zeros in a slot", ST_W(10, -8, 0), ST_B(10, -3, 0), ST_B(10, -1, 7), LDX_W(6, 10, -8),
+          LDX_B(7, 10, -3), LDX_B(8, 10, -1), LDX_W(0, 9, 0), MOV(0, 0), EXIT());
+    TRACE("halves of a slot written", ST_W(10, -8, 5), ST_W(10, -4, 6), LDX_DW(6, 10, -8),
+          LDX_W(7, 10, -8), LDX_W(8, 10, -4), LDX_W(0, 9, 0), MOV(0, 0), EXIT());
+    TRACE("a pointer in a slot, partly written over", STX_DW(10, 1, -8), ST_B(10, -8, 1), LDX_B(6, 10, -8),
+          LDX_W(0, 9, 0), MOV(0, 0), EXIT());
+    TRACE("a number in a slot, partly written over", ST_DW(10, -8, 5), ST_B(10, -8, 1), LDX_DW(6, 10, -8),
+          LDX_W(0, 9, 0), MOV(0, 0), EXIT());
+    TRACE("a large number in a slot", ST_DW(10, -8, -1), ST_W(10, -16, -1), ST_B(10, -24, -1),
+          LDX_DW(6, 10, -8), LDX_W(7, 10, -16), LDX_B(8, 10, -24), LDX_W(0, 9, 0), MOV(0, 0), EXIT());
+    TRACE("the frame pointer in a slot", STX_DW(10, 10, -8), LDX_DW(6, 10, -8), MOV_REG(7, 6), ADD(7, -16),
+          LDX_W(0, 9, 0), MOV(0, 0), EXIT());
+    TRACE("a helper writes a slot", MOV_REG(6, 1), ST_DW(10, -8, 5), MOV(2, 0), MOV_REG(3, 10), ADD(3, -8),
+          MOV(4, 4), CALL(26), LDX_W(7, 10, -8), LDX_W(8, 10, -4), LDX_W(0, 9, 0), MOV(0, 0), EXIT());
+    TRACE("a helper writes two slots", MOV_REG(6, 1), MOV(2, 0), MOV_REG(3, 10), ADD(3, -16), MOV(4, 16),
+          CALL(26), LDX_DW(7, 10, -8), LDX_DW(8, 10, -16), LDX_W(0, 9, 0), MOV(0, 0), EXIT());
+    TRACE("a helper reads a part of a slot", ST_DW(10, -8, 0), LD_MAP(1, array), MOV_REG(2, 10),
+          ADD(2, -8), CALL(LOOKUP), MOV(6, 1), LDX_W(0, 9, 0), MOV(0, 0), EXIT());
+    TRACE("an atomic add to a slot", ST_DW(10, -8, 5), MOV(6, 1), I(0xdb, 10, 6, -8, 0),
+          I(0xdb, 10, 6, -8, 1), LDX_DW(7, 10, -8), LDX_W(0, 9, 0), MOV(0, 0), EXIT());
+    TRACE("an exchange with a slot", ST_DW(10, -8, 5), MOV(6, 1), I(0xdb, 10, 6, -8, 0xe1), MOV(0, 1),
+          I(0xdb, 10, 6, -8, 0xf1), I(0xc3, 10, 6, -8, 1), LDX_W(0, 9, 0), MOV(0, 0), EXIT());
+    TRACE("a load-acquire and a store-release", ST_DW(10, -8, 5), I(0xdb, 6, 10, -8, 0x100),
+          I(0xdb, 10, 6, -16, 0x110), LDX_DW(7, 10, -16), LDX_W(0, 9, 0), MOV(0, 0), EXIT());
+    TRACE("a value added to", KEY4(array), CALL(LOOKUP), JEQ(0, 0, 3), MOV(6, 1), I(0xdb, 0, 6, 0, 0),
+          I(0xdb, 0, 6, 0, 1), MOV_REG(7, 6), LDX_W(0, 9, 0), MOV(0, 0), EXIT());
+    TRACE("bytes swapped", CALL(7), MOV_REG(6, 0), I(0xdc, 6, 0, 0, 16), MOV_REG(7, 0),
+          I(0xd4, 7, 0, 0, 32), I(0xd7, 0, 0, 0, 64), LDX_W(0, 9, 0), MOV(0, 0), EXIT());
+    TRACE("numbers known", MOV(1, -1), I(0xb4, 2, 0, 0, -1), MOV(3, 0x7fffffff), LD64(4, 0x123456789),
+          LD64(5, -2147483649), MOV(6, 65535), MOV(7, 65536), LD64(8, 0x7fffffffffffffff), LDX_W(0, 9, 0),
+          MOV(0, 0), EXIT());
+    TRACE("numbers known, their halves", MOV(1, -1), I(0x04, 1, 0, 0, 0), LD64(2, 0x100000001),
+          I(0xbc, 3, 2, 0, 0), I(0x84, 2, 0, 0, 0), LDX_W(0, 9, 0), MOV(0, 0), EXIT());
+    TRACE("a function given a number's copies", CALL(7), MOV_REG(6, 0), MOV_REG(1, 0), MOV_REG(2, 6),
+          FN(3), LDX_W(0, 9, 0), MOV(0, 0), EXIT(), MOV_REG(3, 1), MOV_REG(4, 2), MOV_REG(0, 3), EXIT());
+    TRACE("a function in a function", MOV(6, 1), MOV(1, 2), FN(3), LDX_W(0, 9, 0), MOV(0, 0), EXIT(),
+          MOV(6, 3), ADD(1, 1), FN(3), I(0x0f, 0, 6, 0, 0), EXIT(), MOV(0, 0), MOV_REG(0, 1), ADD(0, 1),
+          EXIT());
+    TRACE("a function called twice", MOV(1, 2), FN(5), MOV_REG(6, 0), MOV(1, 3), FN(2), LDX_W(0, 9, 0),
+          EXIT(), MOV_REG(0, 1), EXIT());
+    TRACE("a function given a slot of each frame", ST_DW(10, -8, 5), MOV_REG(1, 10), ADD(1, -8), FN(3),
+          LDX_DW(6, 10, -8), LDX_W(0, 9, 0), EXIT(), ST_DW(10, -8, 6), MOV_REG(2, 10), ADD(2, -8), FN(1),
+          EXIT(), LDX_DW(3, 1, 0), LDX_DW(4, 2, 0), ST_DW(1, 0, 7), ST_DW(2, 0, 8), MOV(0, 0), EXIT());
+    TRACE("a function that branches, the second way", MOV(6, 1), FN(3), LDX_W(0, 9, 0), MOV(0, 0), EXIT(),
+          CALL(7), MOV_REG(7, 0), JEQ(0, 0, 2), MOV(0, 1), EXIT(), MOV(0, 2), LDX_W(0, 9, 0), EXIT());
+    TRACE("a function returns a number of two", FN(3), MOV_REG(6, 0), LDX_W(0, 9, 0), EXIT(), CALL(7),
+          I(0x57, 0, 0, 0, 3), MOV_REG(6, 0), EXIT());
+    TRACE("a function given a lookup", KEY4(array), CALL(LOOKUP), MOV_REG(6, 0), MOV_REG(1, 0), FN(3),
+          LDX_W(0, 9, 0), MOV(0, 0), EXIT(), JEQ(1, 0, 1), LDX_DW(2, 1, 0), MOV(0, 0), EXIT());
+    TRACE("a function given what it does not read", MOV(1, 1), MOV(2, 2), MOV(3, 3), MOV(6, 6), MOV(7, 7),
+          FN(4), MOV_REG(0, 6), LDX_W(0, 9, 0), MOV(0, 0), EXIT(), MOV_REG(0, 2), EXIT());
+    TRACE("packet loads", MOV_REG(6, 1), MOV(7, 1), I(0x20, 0, 0, 0, 0), MOV_REG(8, 0),
+          I(0x30, 0, 0, 0, 0), I(0x48, 0, 7, 0, 0), MOV_REG(1, 0), LDX_W(0, 9, 0), MOV(0, 0), EXIT());
+    TRACE("taken, two ways that never meet", CALL(7), JEQ(0, 0, 3), MOV(0, 1), MOV(0, 2), EXIT(),
+          MOV(0, 0), EXIT());
+    TRACE("taken, three ways", CALL(7), MOV_REG(6, 0), JEQ(0, 0, 4), JEQ(6, 1, 1), EXIT(), MOV(0, 0),
+          EXIT(), MOV(0, 3), ADD(0, 1), EXIT());
+    TRACE("taken, a function", MOV(1, 2), FN(2), ADD(0, 1), EXIT(), MOV_REG(0, 1), EXIT());
+    TRACE("taken, a lookup", KEY4(array), CALL(LOOKUP), JEQ(0, 0, 1), LDX_DW(0, 0, 0), MOV(0, 0), EXIT());
+    TRACE("taken, one way walked again", CALL(7), MOV(6, 1), JEQ(0, 0, 1), MOV(6, 1), MOV_REG(0, 6),
+          ADD(0, 1), ADD(0, 1), EXIT());
+    TRACE("a copy of 32 bits compared with its number", I(0xbf, 6, 1, 0, 0), I(0xb7, 0, 0, 0, 0),
+          I(0x79, 2, 10, -8, 0), I(0xbc, 3, 2, 0, 0), I(0xbf, 4, 2, 0, 0), I(0xb7, 5, 0, 0, 50),
+          I(0x2d, 3, 2, 1, 0), I(0x95, 0, 0, 0, 0), I(0x76, 4, 0, 1, -1), I(0x5, 0, 0, 1, 0),
+          I(0x95, 0, 0, 0, 0), I(0x15, 2, 0, 1, 99), I(0x95, 0, 0, 0, 0), I(0x71, 3, 2, 0, 0),
+          I(0x95, 0, 0, 0, 0));
+    TRACE("a copy of 32 bits taken from, compared", I(0xbf, 6, 1, 0, 0), I(0xb7, 0, 0, 0, 0),
+          I(0x79, 2, 10, -8, 0), I(0xbc, 3, 2, 0, 0), I(0x14, 3, 0, 0, 100), I(0xbc, 4, 3, 0, 0),
+          I(0x17, 4, 0, 0, 100), I(0x17, 4, 0, 0, 1), I(0xbf, 5, 2, 0, 0), I(0x65, 5, 0, 1, 0),
+          I(0x5, 0, 0, 1, 0), I(0x95, 0, 0, 0, 0), I(0xad, 2, 3, 1, 0), I(0x95, 0, 0, 0, 0),
+          I(0x25, 5, 0, 1, 101), I(0x95, 0, 0, 0, 0), I(0x71, 3, 5, 0, 0), I(0x95, 0, 0, 0, 0));
+    TRACE("an ID alone, no jump before", MOV_REG(8, 1), LDX_W(0, 1, 0), MOV_REG(6, 0), MOV(0, 1),
+          MOV(2, 1), MOV(2, 1), MOV(2, 1), MOV(2, 1), MOV(2, 1), LDX_W(3, 8, 0), JEQ(3, 5, 1), MOV(2, 1),
+          MOV_REG(7, 6), ADD(6, 1), LDX_W(0, 9, 0), MOV(0, 0), EXIT());
+    TRACE("an ID alone, one jump before", MOV_REG(8, 1), CALL(7), MOV_REG(6, 0), MOV(0, 1), MOV(2, 1),
+          MOV(2, 1), MOV(2, 1), MOV(2, 1), MOV(2, 1), LDX_W(3, 8, 0), JEQ(3, 5, 1), MOV(2, 1),
+          MOV_REG(7, 6), ADD(6, 1), LDX_W(0, 9, 0), MOV(0, 0), EXIT());
+    TRACE("an ID alone, two jumps before", MOV_REG(8, 1), CALL(7), CALL(7), MOV_REG(6, 0), MOV(0, 1),
+          MOV(2, 1), MOV(2, 1), MOV(2, 1), MOV(2, 1), MOV(2, 1), LDX_W(3, 8, 0), JEQ(3, 5, 1), MOV(2, 1),
+          MOV_REG(7, 6), ADD(6, 1), LDX_W(0, 9, 0), MOV(0, 0), EXIT());
+    TRACE("an ID alone, three jumps before", MOV_REG(8, 1), CALL(7), CALL(7), CALL(7), MOV_REG(6, 0),
+          MOV(0, 1), MOV(2, 1), MOV(2, 1), MOV(2, 1), MOV(2, 1), MOV(2, 1), LDX_W(3, 8, 0), JEQ(3, 5, 1),
+          MOV(2, 1), MOV_REG(7, 6), ADD(6, 1), LDX_W(0, 9, 0), MOV(0, 0), EXIT());
+    TRACE("an ID alone, 2 instructions between", CALL(7), CALL(7), MOV_REG(6, 0), MOV(0, 1), JEQ(6, 5, 0),
+          MOV_REG(7, 6), ADD(6, 1), LDX_W(0, 9, 0), MOV(0, 0), EXIT());
+    TRACE("an ID alone, 3 instructions between", CALL(7), CALL(7), MOV_REG(6, 0), MOV(0, 1), MOV(2, 1),
+          JEQ(6, 5, 0), MOV_REG(7, 6), ADD(6, 1), LDX_W(0, 9, 0), MOV(0, 0), EXIT());
+    TRACE("an ID alone, 4 instructions between", CALL(7), CALL(7), MOV_REG(6, 0), MOV(0, 1), MOV(2, 1),
+          MOV(2, 1), JEQ(6, 5, 0), MOV_REG(7, 6), ADD(6, 1), LDX_W(0, 9, 0), MOV(0, 0), EXIT());
+    TRACE("an ID alone, 5 instructions between", CALL(7), CALL(7), MOV_REG(6, 0), MOV(0, 1), MOV(2, 1),
+          MOV(2, 1), MOV(2, 1), JEQ(6, 5, 0), MOV_REG(7, 6), ADD(6, 1), LDX_W(0, 9, 0), MOV(0, 0), EXIT());
+    TRACE("an ID alone, then two states kept", CALL(7), CALL(7), MOV_REG(6, 0), MOV(0, 1), MOV(2, 1),
+          MOV(2, 1), MOV(2, 1), MOV(2, 1), MOV(2, 1), JEQ(6, 5, 1), MOV(2, 1), MOV_REG(7, 6), CALL(7),
+          MOV_REG(8, 7), MOV(7, 1), MOV(6, 1), MOV(2, 1), MOV(2, 1), MOV(2, 1), MOV(2, 1), MOV(2, 1),
+          JEQ(8, 5, 1), MOV(2, 1), ADD(8, 1), LDX_W(0, 9, 0), MOV(0, 0), EXIT());
+    TRACE("an ID alone, a call where it is kept", CALL(7), CALL(7), MOV_REG(6, 0), MOV(0, 1), MOV(2, 1),
+          MOV(2, 1), MOV(2, 1), MOV(2, 1), MOV(2, 1), CALL(7), MOV_REG(7, 6), ADD(6, 1), LDX_W(0, 9, 0),
+          MOV(0, 0), EXIT());
+    TRACE("a store to a slot or the context, the second way", ST_DW(10, -8, 1), MOV_REG(6, 1), CALL(7),
+          MOV_REG(2, 6), JEQ(0, 0, 2), MOV_REG(2, 10), ADD(2, -8), ST_DW(2, 0, 2), LDX_DW(3, 10, -8),
+          MOV(0, 0), EXIT());
+    TRACE("a store to one of two slots, the second way", ST_DW(10, -8, 1), ST_DW(10, -16, 2),
+          MOV_REG(2, 10), ADD(2, -8), MOV_REG(6, 2), CALL(7), MOV_REG(2, 6), JEQ(0, 0, 2), MOV_REG(2, 10),
+          ADD(2, -16), JEQ(0, 0, 2), MOV(0, 0), EXIT(), ST_DW(2, 0, 2), LDX_DW(3, 10, -8),
+          LDX_DW(4, 10, -16), LDX_W(0, 9, 0), MOV(0, 0), EXIT());
+    TRACE("a store to a slot or a value, the second way", ST_DW(10, -16, 1), KEY4(array), CALL(LOOKUP),
+          JEQ(0, 0, 9), MOV_REG(6, 0), CALL(7), JEQ(0, 0, 3), MOV_REG(6, 10), ADD(6, -16), JEQ(0, 1, 2),
+          ST_DW(6, 0, 2), LDX_DW(3, 10, -16), LDX_W(0, 9, 0), MOV(0, 0), EXIT());
+    TRACE("a low half ored high", CALL(7), I(0x44, 0, 0, 0, -268435456), MOV_REG(6, 0), LDX_W(0, 9, 0),
+          MOV(0, 0), EXIT());
+    TRACE("a number ored high", CALL(7), I(0x47, 0, 0, 0, -268435456), MOV_REG(6, 0), LDX_W(0, 9, 0),
+          MOV(0, 0), EXIT());
+    TRACE("a low half at least far below 0", CALL(7), I(0xc6, 0, 0, 1, -100000), I(0x66, 0, 0, 1, -40000),
+          MOV_REG(6, 0), LDX_W(0, 9, 0), MOV(0, 0), EXIT());
+    TRACE("a number far below 0", CALL(7), I(0xc5, 0, 0, 1, -100000), I(0x65, 0, 0, 1, -40000),
+          MOV_REG(6, 0), LDX_W(0, 9, 0), MOV(0, 0), EXIT());
+    TRACE("copies, one of 32 bits", CALL(7), MOV_REG(6, 0), I(0xbc, 7, 0, 0, 0), MOV_REG(8, 7),
+          MOV_REG(1, 0), I(0xbf, 2, 0, 8, 0), MOV_REG(3, 2), LDX_W(0, 9, 0), MOV(0, 0), EXIT());
+    TRACE("copies, one in a half slot", CALL(7), MOV_REG(6, 0), STX_W(10, 0, -8), LDX_W(7, 10, -8),
+          MOV_REG(8, 7), LDX_B(1, 10, -8), MOV_REG(2, 0), LDX_W(0, 9, 0), MOV(0, 0), EXIT());
+    TRACE("a copy added to, then 32 bits of it", CALL(7), MOV_REG(6, 0), ADD(6, 1), I(0xbc, 7, 6, 0, 0),
+          MOV_REG(8, 7), MOV_REG(1, 6), MOV_REG(2, 0), LDX_W(0, 9, 0), MOV(0, 0), EXIT());
+    TRACE("a copy added to, then its half in a slot", CALL(7), MOV_REG(6, 0), ADD(6, 1), STX_W(10, 6, -8),
+          LDX_W(7, 10, -8), MOV_REG(1, 6), MOV_REG(2, 0), LDX_W(0, 9, 0), MOV(0, 0), EXIT());
+    TRACE("a copy added to in 32 bits", CALL(7), MOV_REG(6, 0), I(0x04, 6, 0, 0, 1), MOV_REG(7, 6),
+          MOV_REG(8, 0), LDX_W(0, 9, 0), MOV(0, 0), EXIT());
+    TRACE("a small copy added to in 32 bits", CALL(7), I(0x57, 0, 0, 0, 255), MOV_REG(6, 0),
+          I(0x04, 6, 0, 0, 1), I(0x25, 0, 0, 1, 10), MOV_REG(7, 6), MOV_REG(8, 0), LDX_W(0, 9, 0),
+          MOV(0, 0), EXIT());
+    TRACE("a copy added to itself", CALL(7), MOV_REG(6, 0), I(0x0f, 6, 6, 0, 0), MOV_REG(7, 6),
+          MOV_REG(8, 0), LDX_W(0, 9, 0), MOV(0, 0), EXIT());
+    TRACE("a copy added to by a number", CALL(7), MOV_REG(6, 0), CALL(7), I(0x0f, 6, 0, 0, 0),
+          MOV_REG(7, 6), MOV_REG(8, 0), LDX_W(0, 9, 0), MOV(0, 0), EXIT());
+    TRACE("a copy added to and in a slot", CALL(7), MOV_REG(6, 0), ADD(6, 1), STX_DW(10, 6, -8),
+          LDX_DW(7, 10, -8), MOV_REG(8, 0), LDX_W(0, 9, 0), MOV(0, 0), EXIT());
+    TRACE("a copy taken less, in 32 bits", CALL(7), I(0x57, 0, 0, 0, 255), MOV_REG(6, 0),
+          I(0x14, 6, 0, 0, 1), I(0x25, 0, 0, 1, 10), MOV_REG(7, 6), MOV_REG(8, 0), LDX_W(0, 9, 0),
+          MOV(0, 0), EXIT());
+    TRACE("five copies learned of", CALL(7), MOV_REG(1, 0), MOV_REG(2, 0), MOV_REG(3, 0), MOV_REG(4, 0),
+          I(0x25, 0, 0, 1, 10), MOV_REG(9, 1), MOV_REG(9, 2), MOV_REG(9, 3), MOV_REG(9, 4), MOV(9, 1),
+          LDX_W(0, 9, 0), MOV(0, 0), EXIT());
+    TRACE("seven copies learned of", CALL(7), MOV_REG(1, 0), MOV_REG(2, 0), MOV_REG(3, 0), MOV_REG(4, 0),
+          MOV_REG(5, 0), MOV_REG(6, 0), I(0x25, 0, 0, 1, 10), MOV_REG(9, 1), MOV_REG(9, 2), MOV_REG(9, 3),
+          MOV_REG(9, 4), MOV_REG(9, 5), MOV_REG(9, 6), MOV(9, 1), LDX_W(0, 9, 0), MOV(0, 0), EXIT());
+    TRACE("seven copies, the last compared", CALL(7), MOV_REG(1, 0), MOV_REG(2, 0), MOV_REG(3, 0),
+          MOV_REG(4, 0), MOV_REG(5, 0), MOV_REG(6, 0), I(0x25, 6, 0, 1, 10), MOV_REG(9, 1), MOV_REG(9, 2),
+          MOV_REG(9, 3), MOV_REG(9, 4), MOV_REG(9, 5), MOV_REG(9, 6), MOV(9, 1), LDX_W(0, 9, 0), MOV(0, 0),
+          EXIT());
+    TRACE("three copies compared with three", CALL(7), MOV_REG(6, 0), MOV_REG(7, 0), LDX_DW(1, 10, -8),
+          MOV_REG(2, 1), MOV_REG(3, 1), I(0x2d, 1, 0, 1, 0), MOV_REG(9, 1), MOV_REG(9, 2), MOV_REG(9, 3),
+          MOV_REG(9, 6), MOV_REG(9, 7), MOV(9, 1), LDX_W(0, 9, 0), MOV(0, 0), EXIT());
+    TRACE("copies compared with each other", CALL(7), MOV_REG(6, 0), MOV_REG(7, 0), I(0x2d, 6, 7, 1, 0),
+          MOV(1, 1), MOV_REG(1, 6), MOV_REG(2, 7), MOV_REG(3, 0), LDX_W(0, 9, 0), MOV(0, 0), EXIT());
+    TRACE("four copies compared with each other", CALL(7), MOV_REG(1, 0), MOV_REG(2, 0), MOV_REG(3, 0),
+          MOV_REG(4, 0), I(0x2d, 1, 2, 1, 0), MOV_REG(9, 1), MOV_REG(9, 2), MOV_REG(9, 3), MOV_REG(9, 4),
+          MOV(9, 1), LDX_W(0, 9, 0), MOV(0, 0), EXIT());
+
+    /* A jump on a number, or on its low half, and the way taken. */
+    static const struct {
+        const char *is;
+        unsigned char code;
+    } jumps[] = {{"above", 0x25},          {"at least", 0x35},          {"below", 0xa5},
+                 {"at most", 0xb5},        {"above, signed", 0x65},     {"at least, signed", 0x75},
+                 {"below, signed", 0xc5},  {"at most, signed", 0xd5},   {"with bits of", 0x45},
+                 {"other than", 0x55}};
+    char name[80];
+    for (unsigned i = 0; i < COUNT(jumps); i++) {
+        unsigned char code = jumps[i].code;
+        snprintf(name, sizeof name, "a number %s 10", jumps[i].is);
+        TRACE(name, CALL(7), MOV_REG(6, 0), I(code, 6, 0, 1, 10), MOV(1, 1), MOV_REG(7, 6), LDX_W(0, 9, 0),
+              MOV(0, 0), EXIT());
+        snprintf(name, sizeof name, "a number %s 10, the way on", jumps[i].is);
+        TRACE(name, CALL(7), MOV_REG(6, 0), I(code, 6, 0, 1, 10), EXIT(), MOV_REG(7, 6), LDX_W(0, 9, 0),
+              MOV(0, 0), EXIT());
+        snprintf(name, sizeof name, "a number %s -3", jumps[i].is);
+        TRACE(name, CALL(7), MOV_REG(6, 0), I(code, 6, 0, 1, -3), EXIT(), MOV_REG(7, 6), LDX_W(0, 9, 0),
+              MOV(0, 0), EXIT());
+        snprintf(name, sizeof name, "a low half %s -3", jumps[i].is);
+        TRACE(name, CALL(7), MOV_REG(6, 0), I(code + 1, 6, 0, 1, -3), EXIT(), MOV_REG(7, 6),
+              LDX_W(0, 9, 0), MOV(0, 0), EXIT());
+    }
+
+    /* Arithmetic on a small number, on any, and on a low half. */
+    static const struct {
+        const char *is;
+        unsigned char code;
+        int imm;
+    } sums[] = {{"anded", 0x57, -16},     {"ored", 0x47, 3},          {"shifted left", 0x67, 3},
+                {"shifted right", 0x77, 3}, {"shifted right, signed", 0xc7, 3}, {"negated", 0x87, 0},
+                {"multiplied", 0x27, 3},  {"divided", 0x37, 3},       {"its rest", 0x97, 3},
+                {"xored", 0xa7, 5},       {"subtracted from", 0x17, 3}};
+    for (unsigned i = 0; i < COUNT(sums); i++) {
+        unsigned char code = sums[i].code;
+        int imm = sums[i].imm;
+        snprintf(name, sizeof name, "a small number %s", sums[i].is);
+        TRACE(name, CALL(7), I(0x57, 0, 0, 0, 63), I(code, 0, 0, 0, imm), MOV_REG(6, 0), LDX_W(0, 9, 0),
+              MOV(0, 0), EXIT());
+        snprintf(name, sizeof name, "a number %s", sums[i].is);
+        TRACE(name, CALL(7), I(code, 0, 0, 0, imm), MOV_REG(6, 0), LDX_W(0, 9, 0), MOV(0, 0), EXIT());
+        snprintf(name, sizeof name, "a low half %s", sums[i].is);
+        TRACE(name, CALL(7), I(code - 3, 0, 0, 0, imm), MOV_REG(6, 0), LDX_W(0, 9, 0), MOV(0, 0), EXIT());
+    }
+    TRACE("zeros read at an index", ST_W(10, -4, 0), ST_DW(10, -16, 0), CALL(7), I(0x57, 0, 0, 0, 7),
+          ADD(0, 7), MOV_REG(2, 10), ADD(2, -16), I(0x0f, 2, 0, 0, 0), LDX_B(3, 2, 0), LDX_W(4, 10, -4),
+          LDX_DW(5, 10, -16), LDX_W(0, 9, 0), MOV(0, 0), EXIT());
+    TRACE("zeros all through read at an index", ST_DW(10, -8, 0), ST_DW(10, -16, 0), CALL(7),
+          I(0x57, 0, 0, 0, 8), MOV_REG(2, 10), ADD(2, -16), I(0x0f, 2, 0, 0, 0), LDX_B(3, 2, 0),
+          LDX_DW(4, 10, -8), LDX_DW(5, 10, -16), LDX_W(0, 9, 0), MOV(0, 0), EXIT());
+    TRACE("zeros of bytes read at an index", ST_B(10, -1, 0), ST_B(10, -2, 0), ST_B(10, -9, 0),
+          ST_B(10, -10, 7), CALL(7), I(0x57, 0, 0, 0, 8), MOV_REG(2, 10), ADD(2, -16), I(0x0f, 2, 0, 0, 0),
+          LDX_B(3, 2, 6), LDX_B(4, 10, -2), LDX_B(5, 10, -10), LDX_B(6, 10, -1), LDX_W(0, 9, 0), MOV(0, 0),
+          EXIT());
+    TRACE("numbers read at an index", ST_DW(10, -8, 5), ST_DW(10, -16, 6), CALL(7), I(0x57, 0, 0, 0, 8),
+          MOV_REG(2, 10), ADD(2, -16), I(0x0f, 2, 0, 0, 0), LDX_DW(3, 2, 0), LDX_DW(4, 10, -8),
+          LDX_DW(5, 10, -16), LDX_W(0, 9, 0), MOV(0, 0), EXIT());
+    TRACE("a slot of zeros, one of nothing, read at an index", ST_DW(10, -16, 0), CALL(7),
+          I(0x57, 0, 0, 0, 8), MOV_REG(2, 10), ADD(2, -16), I(0x0f, 2, 0, 0, 0), LDX_DW(3, 2, 0),
+          LDX_DW(4, 10, -16), LDX_W(0, 9, 0), MOV(0, 0), EXIT());
+    TRACE("a caller's copies, two read after", CALL(7), MOV_REG(6, 0), MOV_REG(7, 0), MOV_REG(8, 0),
+          MOV_REG(9, 0), MOV_REG(1, 0), MOV_REG(2, 0), FN(6), MOV_REG(1, 6), MOV_REG(2, 7), MOV(9, 1),
+          LDX_W(0, 9, 0), MOV(0, 0), EXIT(), MOV_REG(3, 1), I(0x25, 2, 0, 1, 10), MOV(5, 1), MOV_REG(4, 1),
+          MOV_REG(4, 3), MOV(0, 0), EXIT());
+    TRACE("a caller's copies, all read after", CALL(7), MOV_REG(6, 0), MOV_REG(7, 0), MOV_REG(8, 0),
+          MOV_REG(9, 0), MOV_REG(1, 0), MOV_REG(2, 0), FN(8), MOV_REG(1, 6), MOV_REG(2, 7), MOV_REG(3, 8),
+          MOV_REG(4, 9), MOV(9, 1), LDX_W(0, 9, 0), MOV(0, 0), EXIT(), MOV_REG(3, 1), I(0x25, 2, 0, 1, 10),
+          MOV(5, 1), MOV_REG(4, 1), MOV_REG(4, 3), MOV(0, 0), EXIT());
+    TRACE("a caller's copies in slots, none read after", CALL(7), STX_DW(10, 0, -8), STX_DW(10, 0, -16),
+          STX_DW(10, 0, -24), MOV_REG(6, 0), MOV_REG(7, 0), MOV_REG(8, 0), MOV_REG(9, 0), MOV_REG(1, 0),
+          MOV_REG(2, 0), FN(6), MOV_REG(1, 6), MOV_REG(2, 7), MOV(9, 1), LDX_W(0, 9, 0), MOV(0, 0), EXIT(),
+          MOV_REG(3, 1), I(0x25, 2, 0, 1, 10), MOV(5, 1), MOV_REG(4, 1), MOV_REG(4, 3), MOV(0, 0), EXIT());
+    TRACE("the context equal to itself", MOV_REG(6, 1), I(0x1d, 1, 1, 1, 0), MOV(7, 1), MOV(8, 1),
+          LDX_W(0, 9, 0), MOV(0, 0), EXIT());
+    TRACE("a lookup equal to itself", KEY4(array), CALL(LOOKUP), I(0x1d, 0, 0, 1, 0), MOV(7, 1),
+          MOV_REG(8, 0), LDX_W(0, 9, 0), MOV(0, 0), EXIT());
+    TRACE("a number equal to itself, its low half", CALL(7), MOV_REG(6, 0), I(0x1e, 0, 0, 1, 0), MOV(7, 1),
+          MOV_REG(8, 6), LDX_W(0, 9, 0), MOV(0, 0), EXIT());
+    TRACE("the context other than itself", MOV_REG(6, 1), I(0x5d, 1, 1, 1, 0), MOV(7, 1), MOV(8, 1),
+          LDX_W(0, 9, 0), MOV(0, 0), EXIT());
+    TRACE("a lookup other than itself", KEY4(array), CALL(LOOKUP), I(0x5d, 0, 0, 1, 0), MOV(7, 1),
+          MOV_REG(8, 0), LDX_W(0, 9, 0), MOV(0, 0), EXIT());
+    TRACE("a number other than itself, its low half", CALL(7), MOV_REG(6, 0), I(0x5e, 0, 0, 1, 0),
+          MOV(7, 1), MOV_REG(8, 6), LDX_W(0, 9, 0), MOV(0, 0), EXIT());
+    TRACE("the context above itself", MOV_REG(6, 1), I(0x2d, 1, 1, 1, 0), MOV(7, 1), MOV(8, 1),
+          LDX_W(0, 9, 0), MOV(0, 0), EXIT());
+    TRACE("a lookup above itself", KEY4(array), CALL(LOOKUP), I(0x2d, 0, 0, 1, 0), MOV(7, 1), MOV_REG(8, 0),
+          LDX_W(0, 9, 0), MOV(0, 0), EXIT());
+    TRACE("a number above itself, its low half", CALL(7), MOV_REG(6, 0), I(0x2e, 0, 0, 1, 0), MOV(7, 1),
+          MOV_REG(8, 6), LDX_W(0, 9, 0), MOV(0, 0), EXIT());
+    TRACE("the context at most itself", MOV_REG(6, 1), I(0xbd, 1, 1, 1, 0), MOV(7, 1), MOV(8, 1),
+          LDX_W(0, 9, 0), MOV(0, 0), EXIT());
+    TRACE("a lookup at most itself", KEY4(array), CALL(LOOKUP), I(0xbd, 0, 0, 1, 0), MOV(7, 1),
+          MOV_REG(8, 0), LDX_W(0, 9, 0), MOV(0, 0), EXIT());
+    TRACE("a number at most itself, its low half", CALL(7), MOV_REG(6, 0), I(0xbe, 0, 0, 1, 0), MOV(7, 1),
+          MOV_REG(8, 6), LDX_W(0, 9, 0), MOV(0, 0), EXIT());
+    TRACE("the context with bits of itself", MOV_REG(6, 1), I(0x4d, 1, 1, 1, 0), MOV(7, 1), MOV(8, 1),
+          LDX_W(0, 9, 0), MOV(0, 0), EXIT());
+    TRACE("a lookup with bits of itself", KEY4(array), CALL(LOOKUP), I(0x4d, 0, 0, 1, 0), MOV(7, 1),
+          MOV_REG(8, 0), LDX_W(0, 9, 0), MOV(0, 0), EXIT());
+    TRACE("a number with bits of itself, its low half", CALL(7), MOV_REG(6, 0), I(0x4e, 0, 0, 1, 0),
+          MOV(7, 1), MOV_REG(8, 6), LDX_W(0, 9, 0), MOV(0, 0), EXIT());
+    TRACE("a number not 0 with bits of itself", CALL(7), I(0x47, 0, 0, 0, 1), MOV_REG(6, 0),
+          I(0x4d, 0, 0, 1, 0), MOV(7, 1), MOV_REG(8, 6), LDX_W(0, 9, 0), MOV(0, 0), EXIT());
+    TRACE("a number below 0 with bits of itself", CALL(7), I(0x47, 0, 0, 0, -8), MOV_REG(6, 0),
+          I(0x4e, 0, 0, 1, 0), MOV(7, 1), MOV_REG(8, 6), LDX_W(0, 9, 0), MOV(0, 0), EXIT());
+    TRACE("a number other than 0 with bits of itself", CALL(7), I(0x15, 0, 0, 1, 0), I(0x4d, 0, 0, 1, 0),
+          MOV(7, 1), MOV_REG(8, 0), LDX_W(0, 9, 0), MOV(0, 0), EXIT());
+    TRACE("six copies, one compared with itself", CALL(7), MOV_REG(1, 0), MOV_REG(2, 0), MOV_REG(3, 0),
+          MOV_REG(4, 0), MOV_REG(5, 0), MOV_REG(6, 0), I(0xbd, 1, 1, 1, 0), MOV(7, 1), MOV_REG(9, 1),
+          MOV_REG(9, 2), MOV_REG(9, 3), MOV_REG(9, 4), MOV_REG(9, 5), MOV_REG(9, 6), MOV(9, 1),
+          LDX_W(0, 9, 0), MOV(0, 0), EXIT());
+    TRACE("six copies, one with bits of itself", CALL(7), MOV_REG(1, 0), MOV_REG(2, 0), MOV_REG(3, 0),
+          MOV_REG(4, 0), MOV_REG(5, 0), MOV_REG(6, 0), I(0x4d, 1, 1, 1, 0), MOV(7, 1), MOV_REG(9, 1),
+          MOV_REG(9, 2), MOV_REG(9, 3), MOV_REG(9, 4), MOV_REG(9, 5), MOV_REG(9, 6), MOV(9, 1),
+          LDX_W(0, 9, 0), MOV(0, 0), EXIT());
+    TRACE("three copies, one with bits of itself", CALL(7), MOV_REG(6, 0), MOV_REG(7, 0),
+          I(0x4d, 6, 6, 1, 0), MOV(1, 1), MOV_REG(1, 6), MOV_REG(2, 7), MOV_REG(3, 0), LDX_W(0, 9, 0),
+          MOV(0, 0), EXIT());
+    TRACE("three copies, one with some bits", CALL(7), MOV_REG(6, 0), MOV_REG(7, 0), I(0x45, 6, 0, 1, 95),
+          MOV(1, 1), MOV_REG(1, 6), MOV_REG(2, 7), MOV_REG(3, 0), LDX_W(0, 9, 0), MOV(0, 0), EXIT());
+    TRACE("a pointer added to a slot", MOV_REG(6, 1), ST_DW(10, -8, 1), ST_DW(10, -16, 0), MOV_REG(9, 10),
+          MOV_REG(7, 10), MOV_REG(0, 10), I(0xc3, 9, 7, -8, 1), I(0x25, 7, 0, 1, -1), LDX_B(3, 7, 0),
+          MOV(0, 0), EXIT());
+    TRACE("a pointer anded with a slot", MOV_REG(6, 1), ST_DW(10, -8, 1), ST_DW(10, -16, 0), MOV_REG(9, 10),
+          MOV_REG(7, 9), MOV_REG(0, 10), I(0xc3, 9, 7, -12, 81), I(0x55, 7, 0, 1, 1), LDX_B(3, 7, 0),
+          MOV(0, 0), EXIT());
+    TRACE("a slot loaded by an atomic", MOV_REG(6, 1), ST_DW(10, -8, 1), ST_DW(10, -16, 0), MOV_REG(9, 10),
+          MOV_REG(7, 6), MOV_REG(0, 10), I(0xdb, 7, 9, -16, 256), LDX_DW(8, 10, -8), I(0x15, 8, 0, 1, 1),
+          LDX_B(3, 7, 0), MOV(0, 0), EXIT());
+    TRACE("a slot below 512 bytes exchanged", MOV_REG(6, 1), ST_DW(10, -8, 1), ST_DW(10, -16, 0),
+          MOV_REG(9, 10), MOV(7, 3), MOV_REG(0, 10), I(0xdb, 9, 7, -520, 225), LDX_DW(8, 10, -8),
+          I(0x15, 8, 0, 1, 1), LDX_B(3, 7, 0), MOV(0, 0), EXIT());
+    TRACE("a slot below 512 bytes, 8 bytes of it changed", MOV_REG(6, 1), ST_DW(10, -8, 1),
+          ST_DW(10, -16, 0), MOV_REG(9, 10), MOV(7, 63), MOV_REG(0, 10), I(0xdb, 9, 7, -520, 161),
+          I(0x56, 7, 0, 1, 1), LDX_B(3, 7, 0), MOV(0, 0), EXIT());
+    TRACE("a slot below 512 bytes, 4 bytes of it changed", MOV_REG(6, 1), ST_DW(10, -8, 1),
+          ST_DW(10, -16, 0), MOV_REG(9, 10), MOV(7, -1), I(0xc3, 9, 7, -520, 1), I(0x56, 7, 0, 1, 1),
+          LDX_B(3, 7, 0), MOV(0, 0), EXIT());
+    TRACE("an atomic whose address gets the value", MOV_REG(6, 1), ST_DW(10, -8, 1), ST_DW(10, -16, 0),
+          LDX_W(8, 6, 0), I(0x57, 8, 0, 0, 24), MOV_REG(9, 10), ADD(9, -64), I(0xf, 9, 8, 0, 0), MOV(7, 8),
+          MOV(0, 3), I(0xdb, 9, 9, 0, 65), I(0x25, 9, 0, 1, -1), LDX_B(3, 9, 0), MOV(0, 0), EXIT());
+    TRACE("a jump decided, and where it would land", MOV(0, 0), I(0xb4, 2, 0, 0, 65535), MOV(3, 31),
+          MOV(4, 15), I(0xb4, 5, 0, 0, 7), I(0xb6, 4, 0, 1, 64), I(0x5f, 4, 5, 0, 0), I(0x47, 4, 0, 0, -8),
+          I(0xc6, 2, 0, 1, 256), MOV_REG(0, 4), I(0x54, 3, 0, 0, 0), LDX_W(0, 9, 0), EXIT());
+    TRACE("numbers of 16 bits past the signed ones", MOV(0, 0), LDX_W(2, 1, 48), MOV(3, 8),
+          I(0xb4, 4, 0, 0, 255), I(0xb4, 5, 0, 0, 65535), MOV_REG(0, 3), STX_DW(10, 5, -8),
+          LDX_DW(4, 10, -8), I(0x27, 2, 0, 0, 15), I(0x17, 4, 0, 0, 15), I(0xd5, 4, 0, 3, 15),
+          STX_DW(10, 2, -8), LDX_W(2, 10, -8), STX_DW(10, 5, -8), LDX_DW(3, 10, -8), I(0x1c, 4, 5, 0, 0),
+          I(0xa7, 5, 0, 0, 15), I(0x15, 4, 0, 0, 2), LDX_W(0, 9, 0), EXIT());
+    TRACE("a rest of 65535", MOV(0, 0), MOV(2, -8), LDX_W(3, 1, 0), MOV(4, -2147483648),
+          I(0xb4, 5, 0, 0, 8), I(0x97, 2, 0, 0, 65535), LDX_B(0, 3, 0), MOV_REG(0, 4), LDX_W(0, 9, 0),
+          EXIT());
+    return 0;
+}
+#undef FN
+
 /* The end of each row of case_known_jumps: a jump over the read through
    R1, a number, which is refused. */
 #define OVER(reg, imm) JEQ(reg, imm, 1), MOV(9, 0), LDX_W(0, 1, 0), EXIT()
@@ -6825,6 +7260,7 @@ int main(int argc, char **argv) {
     if (!strcmp(mode, "bpf-prog-ldabs")) return case_ldabs();
     if (!strcmp(mode, "bpf-prog-calls")) return case_calls();
     if (!strcmp(mode, "bpf-prog-explained")) return case_explained();
+    if (!strcmp(mode, "bpf-prog-trace")) return case_trace();
     if (!strcmp(mode, "bpf-prog-far")) return case_far();
     if (!strcmp(mode, "bpf-prog-known-jumps")) return case_known_jumps();
     if (!strcmp(mode, "bpf-prog-rewrites")) return case_rewrites();

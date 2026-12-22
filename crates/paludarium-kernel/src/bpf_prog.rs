@@ -27,9 +27,9 @@
 //! - what the verifier does not check yet ([`crate::bpf_verifier`]).
 //!
 //! The log gets the line of the check that refuses a program and the
-//! `processed ... insns` line, not Linux's trace of each instruction (at
-//! log level 1) or of each state (level 2), whose text each kernel
-//! changes.
+//! `processed ... insns` line, and at log level 1 master's trace of the
+//! refused path before them. The trace of each state (level 2) is not
+//! written yet.
 use crate::bpf_info::Asked;
 use crate::bpf_log::Log;
 use crate::bpf_verifier::{self, Insn, Options};
@@ -257,6 +257,7 @@ pub(crate) fn load(c: &mut Context<'_>, attr: &[u8], log: &Log) -> Result<u64, E
         test_reg_invariants: prog_flags & flag::TEST_REG_INVARIANTS != 0,
         rnd_hi32: prog_flags & flag::TEST_RND_HI32 != 0,
         explain: log.wants_explanations(),
+        trace: log.wants_trace(),
     };
     let (verified, maps) = verify(c, attr, log, &insns, options)?;
     // bpf_check_tail_call: a program array it names takes it as its owner,
@@ -430,6 +431,7 @@ fn verify(
             functions: Vec::new(),
             report: None,
             wired: None,
+            trace: Box::default(),
         })
     } else {
         bpf_verifier::check_after(insns, options, &mut maps, || late(c, attr))
@@ -497,7 +499,21 @@ fn verify(
             }
         }
     }
-    let verified = log.leave(c, &text, result.map_err(|r| r.errno))?;
+    // The trace is before the reason a path is refused for, and taken back
+    // once the program is taken.
+    let under = match &result {
+        Ok(v) => v.trace.clone(),
+        Err(r) => {
+            text.insert_str(0, &r.trace.text());
+            (*r.trace).clone()
+        }
+    };
+    let verified = log.leave_over(
+        c,
+        under.under(&text),
+        text.len(),
+        result.map_err(|r| r.errno),
+    )?;
     let used = verified
         .maps
         .iter()

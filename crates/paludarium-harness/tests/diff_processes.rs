@@ -742,6 +742,9 @@ mod linux {
         bpf_prog_tcp => ("bpf-prog-tcp", "bpf-prog", root),
         // Its maps need CAP_BPF.
         bpf_prog_testrun => ("bpf-prog-testrun", "bpf-prog", root),
+        // Its maps need CAP_BPF. It compares the log's trace, which is written
+        // as master writes it.
+        bpf_prog_trace => ("bpf-prog-trace", "bpf-prog", root, latest),
         // Its maps need CAP_BPF.
         bpf_prog_udp => ("bpf-prog-udp", "bpf-prog", root),
         // Its maps need CAP_BPF. Master keeps a value's pointer's fixed and

@@ -314,7 +314,7 @@ pub(super) struct Program<'a> {
     /// The numbers known beforehand, which are the lengths a helper is given.
     numbers: constant::Numbers,
     /// Where paths may meet.
-    meets: Vec<bool>,
+    meets: &'a [bool],
     pub(super) effort: usize,
 }
 
@@ -379,27 +379,26 @@ impl<'a> Program<'a> {
     pub(super) fn new(
         insns: &'a [Insn],
         starts: &'a [usize],
+        meets: &'a [bool],
         map_sizes: &'a dyn Fn(Option<usize>) -> MapSizes,
     ) -> Program<'a> {
-        Program::with(insns, starts, map_sizes, EFFORT)
+        Program::with(insns, starts, meets, map_sizes, EFFORT)
     }
 
     /// The same, looking at `effort` instructions at most.
     pub(super) fn with(
         insns: &'a [Insn],
         starts: &'a [usize],
+        meets: &'a [bool],
         map_sizes: &'a dyn Fn(Option<usize>) -> MapSizes,
         effort: usize,
     ) -> Program<'a> {
-        let landings = Landings::new(insns);
         Program {
             insns,
             starts,
             map_sizes,
             numbers: constant::Numbers::new(insns, starts),
-            meets: (0..insns.len())
-                .map(|i| unread::meet(insns, starts, &landings, i))
-                .collect(),
+            meets,
             effort,
         }
     }
@@ -495,6 +494,9 @@ impl Along {
     }
 }
 
+/// How far down a frame master looks at what is kept in it.
+const LOOKED_AT: i64 = 512;
+
 impl Question<'_, '_> {
     /// Whether `bytes` at `at` of a frame have some of the slot's low half,
     /// and whether all of it.
@@ -544,6 +546,14 @@ impl Question<'_, '_> {
         let to = held.regs[dst].moved(off);
         let loaded = held.loaded(frame, src.moved(off));
         let s = &mut held.regs;
+        // The 8 bytes an atomic operation takes from below what master looks
+        // at may be a pointer to anywhere.
+        let far = |at: At| {
+            bytes == 8
+                && at.places().is_some_and(|(places, _)| {
+                    places.iter().any(|&at| i64::from(at) + off < -LOOKED_AT)
+                })
+        };
         match insn.class() {
             class::ALU | class::ALU64 => {
                 let wide = insn.class() == class::ALU64;
@@ -566,15 +576,21 @@ impl Question<'_, '_> {
             class::LD => s[..=5].fill(At::Elsewhere),
             _ if insn.class() == class::LDX || loads_acquired(insn) => {
                 s[dst] = match loaded {
+                    _ if insn.class() == class::STX && far(src) => At::Anywhere,
                     _ if bytes != 8 => At::Elsewhere,
                     Some(known) => known,
                     None => self.loaded(src),
                 };
             }
             class::STX if insn.mode() == mode::ATOMIC && insn.imm != atomic::STORE_REL => {
-                // What it fetches is a number: no pointer is taken so.
+                // What it fetches else is a number: no pointer is taken so.
+                let fetched = if far(s[dst]) {
+                    At::Anywhere
+                } else {
+                    At::Elsewhere
+                };
                 if let Some(reg) = atomic_target(insn) {
-                    s[usize::from(reg)] = At::Elsewhere;
+                    s[usize::from(reg)] = fetched;
                 }
                 held.put(frame, to, bytes, At::Elsewhere);
             }
@@ -745,8 +761,10 @@ impl Question<'_, '_> {
                 calls.insert(start + i, to);
             }
             let insn = own[i];
-            self.keeps |=
-                insn.class() == class::STX && now.regs[usize::from(insn.src)].in_a_stack();
+            // An atomic operation keeps no pointer, but for a store-release.
+            self.keeps |= insn.class() == class::STX
+                && (insn.mode() != mode::ATOMIC || insn.imm == atomic::STORE_REL)
+                && now.regs[usize::from(insn.src)].in_a_stack();
             self.after(start + i, frame, now);
             if !unread::next(own, i).0 {
                 s = None;

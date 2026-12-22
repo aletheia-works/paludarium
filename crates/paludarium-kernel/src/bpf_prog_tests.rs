@@ -1784,9 +1784,9 @@ fn the_common_attributes_give_a_log() {
     };
     let (acces, einval) = (-13, -22);
     assert_eq!(load(&mut e, &ProgAttr::new(1), 1, LOG_SIZE), acces);
-    let mut text = [0; 11];
+    let mut text = [0; 45];
     e.m.read(GuestAddr(LOG), &mut text).unwrap();
-    assert_eq!(&text, b"R0 !read_ok");
+    assert_eq!(&text, b"0: R1=ctx() R10=fp0\n0: (95) exit\nR0 !read_ok\n");
     // Its length goes to the structure the log is of.
     assert_ne!(word(&e, IN + 16), 0);
     assert_eq!(word(&e, ATTR + 140), 0);
@@ -2117,7 +2117,7 @@ fn a_refusal_before_the_instructions_logs_no_statistics() {
     let (r, text) = log(&[exit()], 0, 1);
     assert_eq!(r, -13);
     assert!(
-        text.starts_with("R0 !read_ok\n\nVerification failed: ")
+        text.starts_with("0: R1=ctx() R10=fp0\n0: (95) exit\nR0 !read_ok\n\nVerification failed: ")
             && text.contains("\nprocessed 1 insns "),
         "{text}"
     );
@@ -7064,7 +7064,8 @@ fn a_path_past_the_kept_events_says_how_many_it_left_out() {
             ..ProgAttr::logged(insns.len() as u32)
         };
         e.put(ATTR, &p.bytes());
-        assert_eq!(e.call(BPF, [PROG_LOAD, ATTR, 168, 0, 0, 0]), -13);
+        // The trace fills the log, which has its end.
+        assert_eq!(e.call(BPF, [PROG_LOAD, ATTR, 168, 0, 0, 0]), -28);
         let text = e.get(LOG, LOG_SIZE as usize);
         let end = text.iter().position(|&b| b == 0).unwrap();
         let text = String::from_utf8(text[..end].to_vec()).unwrap();
@@ -9246,6 +9247,400 @@ fn a_refusal_master_does_not_explain_has_no_explanation() {
     assert!(differ.is_empty(), "{}", differ.join("\n"));
 }
 
+/// At level 1 the log has the walk's trace before a refusal, of the path
+/// it is on alone, and takes it back once a program is taken: its length is
+/// the longest it was, and the buffer keeps what was past the end. Texts and
+/// lengths from master's logs.
+#[test]
+fn the_log_has_the_trace_of_the_refused_path_alone() {
+    let mut e = Env::new();
+    let mut load = |insns: &[Insn], level: u32, size: u32| {
+        e.put(LOG, &[0xee; 4096]);
+        let p = ProgAttr {
+            log_level: level,
+            log_size: size,
+            ..ProgAttr::logged(insns.len() as u32)
+        };
+        let r = e.load_with(insns, &p);
+        let text = e.get(LOG, 4096);
+        let end = text.iter().rposition(|&b| b != 0xee).map_or(0, |i| i + 1);
+        let mut length = [0; 4];
+        e.m.read(GuestAddr(ATTR + 140), &mut length).unwrap();
+        (r.min(0), u32::from_le_bytes(length), text[..end].to_vec())
+    };
+    let processed = |n: u32| {
+        format!(
+            "processed {n} insns (limit 1000000) max_states_per_insn 0 total_states 0 peak_states 0 mark_read 0\n\0"
+        )
+    };
+    let function = |off: i32| i(0x85, 0, 1, 0, off);
+    let two_ways = [call(7), jeq(0, 0, 1), mov(3, 1), mov(0, 0), exit()];
+    let differ = [call(7), jeq(0, 0, 2), mov(0, 1), exit(), mov(0, 0), exit()];
+    let unread = [mov(3, 1), mov(4, 2), call(7), mov(0, 0), exit()];
+    let taken: [(&[Insn], u32, u32, &str); 4] = [
+        (
+            &[mov(0, 1), add(0, 2), exit()],
+            3,
+            124,
+            "     ; R0=3\n2: (95) exit\n\0",
+        ),
+        (
+            &two_ways,
+            7,
+            229,
+            "pc+1 3: R10=fp0\n3: (b7) r0 = 0                        ; R0=0\n4: (95) exit\n\0\
+             (b7) r0 = 0                        ; R0=0\n4: (95) exit\n\0",
+        ),
+        (
+            &differ,
+            6,
+            189,
+            "pc+2 4: R10=fp0\n4: (b7) r0 = 0                        ; R0=0\n5: (95) exit\n\0\
+             1\n3: (95) exit\n\0",
+        ),
+        (
+            &unread,
+            5,
+            209,
+            "     ; R4=2\n2: (85) call bpf_get_prandom_u32#7    ;\n\
+             3: (b7) r0 = 0                        ; R0=0\n4: (95) exit\n\0",
+        ),
+    ];
+    for (insns, n, length, left) in taken {
+        let (r, told, text) = load(insns, 1, 4096);
+        let text = String::from_utf8(text).unwrap();
+        assert_eq!((r, told, text), (0, length, processed(n) + left));
+        // Not all of it fitted, though what is left would.
+        assert_eq!(load(insns, 1, 110).0, -28);
+    }
+    let refused: [(&[Insn], &str); 13] = [
+        (
+            &[call(7), jeq(0, 0, 1), ldx_w(0, 0, 0), mov(0, 0), exit()],
+            "0: R1=ctx() R10=fp0\n\
+             0: (85) call bpf_get_prandom_u32#7    ; R0=scalar()\n\
+             1: (15) if r0 == 0x0 goto pc+1        ; R0=scalar(umin=1)\n\
+             2: (61) r0 = *(u32 *)(r0 +0)\n\
+             R0 invalid mem access 'scalar'\n",
+        ),
+        (
+            &[
+                call(7),
+                jeq(0, 0, 2),
+                mov(0, 1),
+                exit(),
+                ldx_w(0, 0, 0),
+                exit(),
+            ],
+            "0: R1=ctx() R10=fp0\n\
+             0: (85) call bpf_get_prandom_u32#7    ; R0=scalar()\n\
+             1: (15) if r0 == 0x0 goto pc+2 4: R0=0 R10=fp0\n\
+             4: (61) r0 = *(u32 *)(r0 +0)\n\
+             R0 invalid mem access 'scalar'\n",
+        ),
+        (
+            &[
+                call(7),
+                jeq(0, 0, 1),
+                mov(3, 1),
+                mov(4, 2),
+                ldx_w(0, 4, 0),
+                exit(),
+            ],
+            "0: R1=ctx() R10=fp0\n\
+             0: (85) call bpf_get_prandom_u32#7    ; R0=scalar()\n\
+             1: (15) if r0 == 0x0 goto pc+1        ; R0=scalar(umin=1)\n\
+             2: (b7) r3 = 1                        ;\n\
+             3: (b7) r4 = 2                        ; R4=2\n\
+             4: (61) r0 = *(u32 *)(r4 +0)\n\
+             R4 invalid mem access 'scalar'\n",
+        ),
+        (
+            &[
+                i(0x7a, 10, 0, -8, 5),
+                call(7),
+                jeq(0, 0, 2),
+                mov(0, 0),
+                exit(),
+                ldx_dw(2, 10, -8),
+                ldx_dw(0, 2, 0),
+                exit(),
+            ],
+            "0: R1=ctx() R10=fp0\n\
+             0: (7a) *(u64 *)(r10 -8) = 5          ; R10=fp0 fp-8=5\n\
+             1: (85) call bpf_get_prandom_u32#7    ; R0=scalar()\n\
+             2: (15) if r0 == 0x0 goto pc+2 5: R10=fp0 fp-8=5\n\
+             5: (79) r2 = *(u64 *)(r10 -8)         ; R2=5 R10=fp0 fp-8=5\n\
+             6: (79) r0 = *(u64 *)(r2 +0)\n\
+             R2 invalid mem access 'scalar'\n",
+        ),
+        (
+            &[
+                mov(6, 3),
+                call(7),
+                jeq(0, 0, 2),
+                mov(0, 0),
+                exit(),
+                function(2),
+                ldx_w(0, 6, 0),
+                exit(),
+                mov(0, 0),
+                exit(),
+            ],
+            "0: R1=ctx() R10=fp0\n\
+             0: (b7) r6 = 3                        ; R6=3\n\
+             1: (85) call bpf_get_prandom_u32#7    ; R0=scalar()\n\
+             2: (15) if r0 == 0x0 goto pc+2 5: R6=3 R10=fp0\n\
+             5: (85) call pc+2\n\
+             caller:\n R6=3 R10=fp0\ncallee:\n frame1: R10=fp0\n\
+             8: frame1: R10=fp0\n\
+             8: (b7) r0 = 0                        ; frame1: R0=0\n\
+             9: (95) exit\n\
+             returning from callee:\n frame1: R0=0 R10=fp0\nto caller at 6:\n R0=0 R6=3 R10=fp0\n\
+             6: (61) r0 = *(u32 *)(r6 +0)\n\
+             R6 invalid mem access 'scalar'\n",
+        ),
+        // A slot of zeros, one of nothing, read at an index.
+        (
+            &[
+                i(0x7a, 10, 0, -16, 0),
+                call(7),
+                i(0x57, 0, 0, 0, 8),
+                mov_reg(2, 10),
+                add(2, -16),
+                i(0x0f, 2, 0, 0, 0),
+                ldx_dw(3, 2, 0),
+                ldx_dw(4, 10, -16),
+                ldx_w(0, 9, 0),
+                mov(0, 0),
+                exit(),
+            ],
+            "0: R1=ctx() R10=fp0\n\
+             0: (7a) *(u64 *)(r10 -16) = 0         ; R10=fp0 fp-16=0\n\
+             1: (85) call bpf_get_prandom_u32#7    ; R0=scalar()\n\
+             2: (57) r0 &= 8                       ; R0=scalar(smin=smin32=0,smax=umax=smax32=umax32=8,var_off=(0x0; 0x8))\n\
+             3: (bf) r2 = r10                      ; R2=fp0 R10=fp0\n\
+             4: (07) r2 += -16                     ; R2=fp-16\n\
+             5: (0f) r2 += r0                      ; R0=scalar(smin=smin32=0,smax=umax=smax32=umax32=8,var_off=(0x0; 0x8)) R2=fp(smin=smin32=-16,smax=smax32=-8,umin=0xfffffffffffffff0,umax=0xfffffffffffffff8,umin32=0xfffffff0,umax32=0xfffffff8,var_off=(0xfffffffffffffff0; 0x8))\n\
+             6: (79) r3 = *(u64 *)(r2 +0)          ; R2=fp(smin=smin32=-16,smax=smax32=-8,umin=0xfffffffffffffff0,umax=0xfffffffffffffff8,umin32=0xfffffff0,umax32=0xfffffff8,var_off=(0xfffffffffffffff0; 0x8)) R3=scalar() fp-16=0\n\
+             7: (79) r4 = *(u64 *)(r10 -16)        ; R4=0 R10=fp0 fp-16=0\n\
+             8: (61) r0 = *(u32 *)(r9 +0)\n\
+             R9 !read_ok\n",
+        ),
+        // A number not 0 with bits of itself.
+        (
+            &[
+                call(7),
+                i(0x47, 0, 0, 0, 1),
+                mov_reg(6, 0),
+                i(0x4d, 0, 0, 1, 0),
+                mov(7, 1),
+                mov_reg(8, 6),
+                ldx_w(0, 9, 0),
+                mov(0, 0),
+                exit(),
+            ],
+            "0: R1=ctx() R10=fp0\n\
+             0: (85) call bpf_get_prandom_u32#7    ; R0=scalar()\n\
+             1: (47) r0 |= 1                       ; R0=scalar(umin=umin32=1,var_off=(0x1; 0xfffffffffffffffe))\n\
+             2: (bf) r6 = r0                       ; R0=scalar(id=1,umin=umin32=1,var_off=(0x1; 0xfffffffffffffffe)) R6=scalar(id=1,umin=umin32=1,var_off=(0x1; 0xfffffffffffffffe))\n\
+             3: (4d) if r0 & r0 goto pc+1          ; R0=scalar(id=1,umin=umin32=1,var_off=(0x1; 0xfffffffffffffffe)) R6=scalar(id=1,umin=umin32=1,var_off=(0x1; 0xfffffffffffffffe))\n\
+             4: (b7) r7 = 1                        ;\n\
+             5: (bf) r8 = r6                       ; R6=scalar(id=1,umin=umin32=1,var_off=(0x1; 0xfffffffffffffffe)) R8=scalar(id=1,umin=umin32=1,var_off=(0x1; 0xfffffffffffffffe))\n\
+             6: (61) r0 = *(u32 *)(r9 +0)\n\
+             R9 !read_ok\n",
+        ),
+        // Three copies, one with bits of itself.
+        (
+            &[
+                call(7),
+                mov_reg(6, 0),
+                mov_reg(7, 0),
+                i(0x4d, 6, 6, 1, 0),
+                mov(1, 1),
+                mov_reg(1, 6),
+                mov_reg(2, 7),
+                mov_reg(3, 0),
+                ldx_w(0, 9, 0),
+                mov(0, 0),
+                exit(),
+            ],
+            "0: R1=ctx() R10=fp0\n\
+             0: (85) call bpf_get_prandom_u32#7    ; R0=scalar()\n\
+             1: (bf) r6 = r0                       ; R0=scalar(id=1) R6=scalar(id=1)\n\
+             2: (bf) r7 = r0                       ; R0=scalar(id=1) R7=scalar(id=1)\n\
+             3: (4d) if r6 & r6 goto pc+1          ; R0=scalar(id=1) R6=scalar(id=1)\n\
+             4: (b7) r1 = 1                        ;\n\
+             5: (bf) r1 = r6                       ; R1=scalar(id=1) R6=scalar(id=1)\n\
+             6: (bf) r2 = r7                       ; R2=scalar(id=2) R7=scalar(id=2)\n\
+             7: (bf) r3 = r0                       ; R0=scalar(id=1) R3=scalar(id=1)\n\
+             8: (61) r0 = *(u32 *)(r9 +0)\n\
+             R9 !read_ok\n",
+        ),
+        // A caller's copies, two read after.
+        (
+            &[
+                call(7),
+                mov_reg(6, 0),
+                mov_reg(7, 0),
+                mov_reg(8, 0),
+                mov_reg(9, 0),
+                mov_reg(1, 0),
+                mov_reg(2, 0),
+                i(0x85, 0, 1, 0, 6),
+                mov_reg(1, 6),
+                mov_reg(2, 7),
+                mov(9, 1),
+                ldx_w(0, 9, 0),
+                mov(0, 0),
+                exit(),
+                mov_reg(3, 1),
+                i(0x25, 2, 0, 1, 10),
+                mov(5, 1),
+                mov_reg(4, 1),
+                mov_reg(4, 3),
+                mov(0, 0),
+                exit(),
+            ],
+            "0: R1=ctx() R10=fp0\n\
+             0: (85) call bpf_get_prandom_u32#7    ; R0=scalar()\n\
+             1: (bf) r6 = r0                       ; R0=scalar(id=1) R6=scalar(id=1)\n\
+             2: (bf) r7 = r0                       ; R0=scalar(id=1) R7=scalar(id=1)\n\
+             3: (bf) r8 = r0                       ; R0=scalar(id=1) R8=scalar(id=1)\n\
+             4: (bf) r9 = r0                       ; R0=scalar(id=1) R9=scalar(id=1)\n\
+             5: (bf) r1 = r0                       ; R0=scalar(id=1) R1=scalar(id=1)\n\
+             6: (bf) r2 = r0                       ; R2=scalar(id=1)\n\
+             7: (85) call pc+6\n\
+             caller:\n R6=scalar(id=1) R7=scalar(id=1) R10=fp0\n\
+             callee:\n frame1: R1=scalar(id=1) R2=scalar(id=1) R10=fp0\n\
+             14: frame1: R1=scalar(id=1) R2=scalar(id=1) R10=fp0\n\
+             14: (bf) r3 = r1                      ; frame1: R1=scalar(id=1) R3=scalar(id=1)\n\
+             15: (25) if r2 > 0xa goto pc+1        ; frame1: R1=scalar(id=1,smin=smin32=0,smax=umax=smax32=umax32=10,var_off=(0x0; 0xf)) R2=scalar(id=1,smin=smin32=0,smax=umax=smax32=umax32=10,var_off=(0x0; 0xf)) R3=scalar(id=1,smin=smin32=0,smax=umax=smax32=umax32=10,var_off=(0x0; 0xf))\n\
+             16: (b7) r5 = 1                       ; frame1:\n\
+             17: (bf) r4 = r1                      ; frame1: R1=scalar(id=1,smin=smin32=0,smax=umax=smax32=umax32=10,var_off=(0x0; 0xf)) R4=scalar(id=1,smin=smin32=0,smax=umax=smax32=umax32=10,var_off=(0x0; 0xf))\n\
+             18: (bf) r4 = r3                      ; frame1: R3=scalar(id=1,smin=smin32=0,smax=umax=smax32=umax32=10,var_off=(0x0; 0xf)) R4=scalar(id=1,smin=smin32=0,smax=umax=smax32=umax32=10,var_off=(0x0; 0xf))\n\
+             19: (b7) r0 = 0                       ; frame1: R0=0\n\
+             20: (95) exit\n\
+             returning from callee:\n frame1: R0=0 R1=scalar(id=1,smin=smin32=0,smax=umax=smax32=umax32=10,var_off=(0x0; 0xf)) R3=scalar(id=1,smin=smin32=0,smax=umax=smax32=umax32=10,var_off=(0x0; 0xf)) R4=scalar(id=1,smin=smin32=0,smax=umax=smax32=umax32=10,var_off=(0x0; 0xf)) R10=fp0\n\
+             to caller at 8:\n R0=0 R6=scalar(id=1,smin=smin32=0,smax=umax=smax32=umax32=10,var_off=(0x0; 0xf)) R7=scalar(id=1,smin=smin32=0,smax=umax=smax32=umax32=10,var_off=(0x0; 0xf)) R10=fp0\n\
+             8: (bf) r1 = r6                       ; R1=scalar(id=1,smin=smin32=0,smax=umax=smax32=umax32=10,var_off=(0x0; 0xf)) R6=scalar(id=1,smin=smin32=0,smax=umax=smax32=umax32=10,var_off=(0x0; 0xf))\n\
+             9: (bf) r2 = r7                       ; R2=scalar(id=1,smin=smin32=0,smax=umax=smax32=umax32=10,var_off=(0x0; 0xf)) R7=scalar(id=1,smin=smin32=0,smax=umax=smax32=umax32=10,var_off=(0x0; 0xf))\n\
+             10: (b7) r9 = 1                       ; R9=1\n\
+             11: (61) r0 = *(u32 *)(r9 +0)\n\
+             R9 invalid mem access 'scalar'\n",
+        ),
+        // A pointer added to a slot.
+        (
+            &[
+                i(0xbf, 6, 1, 0, 0),
+                i(0x7a, 10, 0, -8, 1),
+                i(0x7a, 10, 0, -16, 0),
+                i(0xbf, 9, 10, 0, 0),
+                i(0xbf, 7, 10, 0, 0),
+                i(0xbf, 0, 10, 0, 0),
+                i(0xc3, 9, 7, -8, 1),
+                i(0x25, 7, 0, 1, -1),
+                i(0x71, 3, 7, 0, 0),
+                i(0xb7, 0, 0, 0, 0),
+                i(0x95, 0, 0, 0, 0),
+            ],
+            "0: R1=ctx() R10=fp0\n\
+             0: (bf) r6 = r1                       ; R1=ctx() R6=ctx()\n\
+             1: (7a) *(u64 *)(r10 -8) = 1          ; R10=fp0 fp-8=1\n\
+             2: (7a) *(u64 *)(r10 -16) = 0         ; R10=fp0 fp-16=0\n\
+             3: (bf) r9 = r10                      ; R9=fp0 R10=fp0\n\
+             4: (bf) r7 = r10                      ; R7=fp0 R10=fp0\n\
+             5: (bf) r0 = r10                      ; R0=fp0 R10=fp0\n\
+             6: (c3) r7 = atomic_fetch_add((u32 *)(r9 -8), r7)     ; R7=1\n\
+             7: (25) if r7 > 0xffffffff goto pc+1          ; R7=1\n\
+             8: (71) r3 = *(u8 *)(r7 +0)\n\
+             R7 invalid mem access 'scalar'\n",
+        ),
+        // A slot below 512 bytes, 8 bytes of it changed.
+        (
+            &[
+                i(0xbf, 6, 1, 0, 0),
+                i(0x7a, 10, 0, -8, 1),
+                i(0x7a, 10, 0, -16, 0),
+                i(0xbf, 9, 10, 0, 0),
+                i(0xb7, 7, 0, 0, 63),
+                i(0xbf, 0, 10, 0, 0),
+                i(0xdb, 9, 7, -520, 161),
+                i(0x56, 7, 0, 1, 1),
+                i(0x71, 3, 7, 0, 0),
+                i(0xb7, 0, 0, 0, 0),
+                i(0x95, 0, 0, 0, 0),
+            ],
+            "0: R1=ctx() R10=fp0\n\
+             0: (bf) r6 = r1                       ; R1=ctx() R6=ctx()\n\
+             1: (7a) *(u64 *)(r10 -8) = 1          ; R10=fp0 fp-8=1\n\
+             2: (7a) *(u64 *)(r10 -16) = 0         ; R10=fp0 fp-16=0\n\
+             3: (bf) r9 = r10                      ; R9=fp0 R10=fp0\n\
+             4: (b7) r7 = 63                       ; R7=63\n\
+             5: (bf) r0 = r10                      ; R0=fp0 R10=fp0\n\
+             6: (db) r7 = atomic64_fetch_xor((u64 *)(r9 -520), r7)         ; R7=scalar() fp-520=mmmmmmmm\n\
+             7: (56) if w7 != 0x1 goto pc+1        ; R7=scalar(smin=0x8000000000000001,smax=0x7fffffff00000001,smin32=umin32=1,smax32=umax32=1,var_off=(0x1; 0xffffffff00000000))\n\
+             8: (71) r3 = *(u8 *)(r7 +0)\n\
+             R7 invalid mem access 'scalar'\n",
+        ),
+        // An atomic whose address gets the value.
+        (
+            &[
+                i(0xbf, 6, 1, 0, 0),
+                i(0x7a, 10, 0, -8, 1),
+                i(0x7a, 10, 0, -16, 0),
+                i(0x61, 8, 6, 0, 0),
+                i(0x57, 8, 0, 0, 24),
+                i(0xbf, 9, 10, 0, 0),
+                i(0x7, 9, 0, 0, -64),
+                i(0xf, 9, 8, 0, 0),
+                i(0xb7, 7, 0, 0, 8),
+                i(0xb7, 0, 0, 0, 3),
+                i(0xdb, 9, 9, 0, 65),
+                i(0x25, 9, 0, 1, -1),
+                i(0x71, 3, 9, 0, 0),
+                i(0xb7, 0, 0, 0, 0),
+                i(0x95, 0, 0, 0, 0),
+            ],
+            "0: R1=ctx() R10=fp0\n\
+             0: (bf) r6 = r1                       ; R1=ctx() R6=ctx()\n\
+             1: (7a) *(u64 *)(r10 -8) = 1          ; R10=fp0 fp-8=1\n\
+             2: (7a) *(u64 *)(r10 -16) = 0         ; R10=fp0 fp-16=0\n\
+             3: (61) r8 = *(u32 *)(r6 +0)          ; R6=ctx() R8=scalar(smin=0,smax=umax=0xffffffff,var_off=(0x0; 0xffffffff))\n\
+             4: (57) r8 &= 24                      ; R8=scalar(smin=smin32=0,smax=umax=smax32=umax32=24,var_off=(0x0; 0x18))\n\
+             5: (bf) r9 = r10                      ; R9=fp0 R10=fp0\n\
+             6: (07) r9 += -64                     ; R9=fp-64\n\
+             7: (0f) r9 += r8                      ; R8=scalar(smin=smin32=0,smax=umax=smax32=umax32=24,var_off=(0x0; 0x18)) R9=fp(smin=smin32=-64,smax=smax32=-40,umin=0xffffffffffffffc0,umax=0xffffffffffffffd8,umin32=0xffffffc0,umax32=0xffffffd8,var_off=(0xffffffffffffffc0; 0x18))\n\
+             8: (b7) r7 = 8                        ; R7=8\n\
+             9: (b7) r0 = 3                        ; R0=3\n\
+             10: (db) r9 = atomic64_fetch_or((u64 *)(r9 +0), r9)\n\
+             misaligned access off (0x0; 0xffffffffffffffff)+0 size 8\n",
+        ),
+        // Refused before the walk.
+        (
+            &[
+                call(7),
+                i(0x05, 0, 0, 1, 0),
+                mov(0, 9),
+                jeq(0, 0, 1),
+                exit(),
+                mov(1, 1),
+                ldx_w(0, 1, 0),
+                exit(),
+            ],
+            "unreachable insn 2\n",
+        ),
+    ];
+    for (insns, trace) in refused {
+        let (r, told, text) = load(insns, 1, 4096);
+        let text = String::from_utf8(text).unwrap();
+        assert!(r < 0 && told as usize == text.len(), "{r} {told}: {text}");
+        // Not each refusal is explained.
+        let end = text.find("\nVerification failed: ");
+        let end = end.or_else(|| text.find("processed ")).unwrap();
+        assert_eq!(&text[..end], trace);
+    }
+}
+
 /// A number copied through every slot of a frame, each long before the
 /// next: what each held is worked out along the whole program, up to a
 /// limit on the work, so the refusal stays quick to explain.
@@ -9278,7 +9673,9 @@ fn a_long_walk_through_the_stack_is_bounded() {
             ..ProgAttr::logged(p.len() as u32)
         };
         e.put(ATTR, &attr.bytes());
-        assert_eq!(e.call(BPF, [PROG_LOAD, ATTR, 168, 0, 0, 0]), -13);
+        // At level 1 the trace fills the log, which has its end.
+        let want = if log_level == 1 { -28 } else { -13 };
+        assert_eq!(e.call(BPF, [PROG_LOAD, ATTR, 168, 0, 0, 0]), want);
         let text = e.get(LOG, LOG_SIZE as usize);
         let end = text.iter().position(|&b| b == 0).unwrap();
         let text = String::from_utf8(text[..end].to_vec()).unwrap();
@@ -9348,7 +9745,8 @@ fn a_refusal_of_the_shape_or_a_helper_is_explained_at_level_1() {
         log(&[call(9), mov(0, 0), exit()], 1),
         (
             -22,
-            "program of this type cannot use helper bpf_skb_store_bytes#9\n\
+            "0: R1=ctx() R10=fp0\n0: (85) call bpf_skb_store_bytes#9\n\
+             program of this type cannot use helper bpf_skb_store_bytes#9\n\
              \nVerification failed: Policy: Operation is not allowed\n\
              \nReason:\n  \
              The helper bpf_skb_store_bytes#9 is not allowed: this program type does not allow the helper.\n\
@@ -9610,24 +10008,24 @@ fn a_tail_call_goes_to_the_program_at_the_index_at_most_33_times() {
     let mut no_r0 = counting(&[mov(3, 0)]);
     no_r0.remove(no_r0.len() - 2);
     assert_eq!(load(&mut e, &no_r0), -13);
-    assert!(log(&mut e).starts_with("R0 !read_ok\n"), "{}", log(&mut e));
+    assert!(log(&mut e).contains("\nR0 !read_ok\n"), "{}", log(&mut e));
     // The arguments: the context, a map, and anything.
     let mut not_context = counting(&[mov(3, 0)]);
     not_context[11] = mov(1, 1);
     assert_eq!(load(&mut e, &not_context), -13);
     let line = log(&mut e);
-    assert!(line.starts_with("R1 type=scalar expected=ctx\n"), "{line}");
+    assert!(line.contains("\nR1 type=scalar expected=ctx\n"), "{line}");
     let mut no_index = counting(&[]);
     no_index.insert(0, mov(3, 0));
     assert_eq!(load(&mut e, &no_index), -13);
-    assert!(log(&mut e).starts_with("R3 !read_ok\n"), "{}", log(&mut e));
+    assert!(log(&mut e).contains("\nR3 !read_ok\n"), "{}", log(&mut e));
     // A map of another type: a line Linux ends with no newline.
     let mut other_map = counting(&[mov(3, 0)]);
     other_map[12] = i(0x18, 2, 1, 0, count as i32);
     assert_eq!(load(&mut e, &other_map), -22);
     let line = log(&mut e);
     assert!(
-        line.starts_with("expected prog array map for tail callprocessed "),
+        line.contains("\nexpected prog array map for tail callprocessed "),
         "{line}"
     );
 }
@@ -9737,18 +10135,18 @@ fn a_program_array_holds_programs_like_its_first() {
     let naming = e.load_with(&names, &ProgAttr::new(4));
     assert!(naming >= 0, "{naming}");
     // A helper other than bpf_tail_call takes no program array.
-    e.put(LOG, &[0; 256]);
+    e.put(LOG, &[0; 1024]);
     let mut lookup = key4(array).to_vec();
     lookup.extend([i(0x85, 0, 0, 0, 1), mov(0, 0), exit()]);
     assert_eq!(
         e.load_with(&lookup, &ProgAttr::logged(lookup.len() as u32)),
         -22
     );
-    let log = e.get(LOG, 256);
+    let log = e.get(LOG, 1024);
     let log =
         String::from_utf8_lossy(&log[..log.iter().position(|&b| b == 0).unwrap()]).into_owned();
     assert!(
-        log.starts_with("cannot pass map_type 3 into func bpf_map_lookup_elem#1\n"),
+        log.contains("\ncannot pass map_type 3 into func bpf_map_lookup_elem#1\n"),
         "{log}"
     );
     // fd_array_map_delete_elem.

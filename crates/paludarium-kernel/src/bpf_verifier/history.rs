@@ -81,6 +81,11 @@ pub(super) struct Touched {
     pub(super) read: Option<Slot>,
     /// Each it wrote, with the value held before.
     pub(super) written: Vec<(Slot, Option<Reg>)>,
+    /// The bytes it wrote or may have, by frame, for the trace.
+    /// Each with whether the trace lists its slots.
+    pub(super) bytes: Vec<(u8, i64, i64, bool)>,
+    /// The lowest byte it read or may have, for the trace.
+    pub(super) loaded: Vec<(u8, i64)>,
     /// The bytes of a frame it wrote some of.
     pub(super) somewhere: Option<(u8, i64, i64)>,
 }
@@ -89,6 +94,8 @@ impl Touched {
     pub(super) fn clear(&mut self) {
         self.read = None;
         self.written.clear();
+        self.bytes.clear();
+        self.loaded.clear();
         self.somewhere = None;
     }
     /// Keeps what `slot` held before the instruction's first write to it.
@@ -381,7 +388,8 @@ impl History {
                         let (program, events) = asked.get_or_insert_with(|| {
                             let mut events: Vec<&Happened> = self.newest_first().collect();
                             events.reverse();
-                            let program = Program::new(path.insns, path.starts, path.map_sizes);
+                            let program =
+                                Program::new(path.insns, path.starts, path.meets, path.map_sizes);
                             (program, events)
                         });
                         !forgotten
@@ -481,6 +489,8 @@ pub(super) struct Path<'a> {
     pub(super) insns: &'a [Insn],
     /// Where each function starts, the main program's first.
     pub(super) starts: &'a [usize],
+    /// Where paths may meet ([`super::unread::meets`]).
+    pub(super) meets: &'a [bool],
     /// The size of a value of the map a BPF_LD_IMM64 names, by where it is.
     pub(super) map_sizes: &'a dyn Fn(Option<usize>) -> MapSizes,
     /// The instruction refused, and the frame it ran in.
@@ -549,7 +559,7 @@ pub(super) fn describe(reg: Reg) -> String {
         Reg::Ptr(p, base) => match p {
             Ptr::Ctx(var) => format!("context pointer {}", at(base, var)),
             Ptr::Stack(_, var) => format!("stack pointer {}", at(base, var)),
-            Ptr::Value(_, var) => format!("map value {}", at(base, var)),
+            Ptr::Value(_, var, _) => format!("map value {}", at(base, var)),
             Ptr::MaybeNull(map, _) if map & super::MAP_OF_MAPS == 0 => {
                 format!("nullable map value {}", at(base, super::FIXED))
             }

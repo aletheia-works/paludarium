@@ -13,6 +13,7 @@ const ENOSPC: Errno = Errno(28);
 
 /// `BPF_LOG_STATS` and `BPF_LOG_FIXED`, and every bit a level may have.
 const LEVEL1: u32 = 1;
+const LEVEL2: u32 = 2;
 const STATS: u32 = 4;
 const FIXED: u32 = 8;
 const LEVELS: u32 = 15;
@@ -85,6 +86,12 @@ impl Log {
         self.0.level & LEVEL1 != 0
     }
 
+    /// Whether the caller asks for the walk's trace as level 1 has it. What
+    /// level 2 (`BPF_LOG_LEVEL2`) has in its place is not here yet.
+    pub(crate) fn wants_trace(&self) -> bool {
+        self.0.level & (LEVEL1 | LEVEL2) == LEVEL1
+    }
+
     /// Whether the caller asks for the verifier's statistics.
     pub(crate) fn wants_statistics(&self) -> bool {
         self.0.level & STATS != 0
@@ -104,13 +111,31 @@ impl Log {
         text: &str,
         outcome: Result<T, Errno>,
     ) -> Result<T, Errno> {
+        self.leave_over(c, text.as_bytes().to_vec(), text.len(), outcome)
+    }
+
+    /// [`Log::leave`] of the first `end` bytes of `written`, the rest being
+    /// what a longer text had there before it was taken back, all of which
+    /// had to fit: the length is the longest the text was.
+    pub(crate) fn leave_over<T>(
+        &self,
+        c: &Context<'_>,
+        written: Vec<u8>,
+        end: usize,
+        outcome: Result<T, Errno>,
+    ) -> Result<T, Errno> {
         let place = &self.0;
-        let silent = text.is_empty() || place.level == 0;
-        let length = if silent { 0 } else { text.len() + 1 };
+        let silent = written.is_empty() || place.level == 0;
+        let length = if silent { 0 } else { written.len() + 1 };
         let mut fault = None;
         if !silent && place.buf != 0 {
+            let text = if length > place.size as usize {
+                &written[..end]
+            } else {
+                &written[..]
+            };
             let written = place
-                .writes(text.as_bytes())
+                .writes(text)
                 .iter()
                 .all(|part| c.copy_out(place.buf, part) == part.len());
             if !written {

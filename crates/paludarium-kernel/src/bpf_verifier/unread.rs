@@ -160,7 +160,7 @@ impl Landings {
 /// two it leads to reads more, which each does at most once a register:
 /// `2 + 2 * REGS` times at most. None waits twice, so what waits is no
 /// longer than the program.
-fn reads(insns: &[Insn], landings: &Landings) -> (Vec<Mask>, usize) {
+pub(super) fn reads(insns: &[Insn], landings: &Landings) -> (Vec<Mask>, usize) {
     solve(insns, landings, 0, |read, i| read_from(insns, read, i))
 }
 
@@ -211,23 +211,33 @@ pub(super) fn solve<M: Copy + PartialEq>(
 /// For each instruction, the registers forgotten before it: none where no
 /// paths may meet. `starts` are where the functions begin, the main
 /// program's first, where nothing is.
-pub(super) fn forgotten(insns: &[Insn], starts: &[usize]) -> Vec<Mask> {
+pub(super) fn forgotten(insns: &[Insn], meets: &[bool]) -> Vec<Mask> {
     let landings = Landings::new(insns);
     let (mut read, _) = reads(insns, &landings);
     for (i, mask) in read.iter_mut().enumerate() {
-        *mask = if meet(insns, starts, &landings, i) {
-            ALL & !*mask
-        } else {
-            0
-        };
+        *mask = if meets[i] { ALL & !*mask } else { 0 };
     }
     read
 }
 
-/// Whether paths may meet before the instruction at `i`, as far as master
-/// forgets there what nothing reads.
-pub(super) fn meet(insns: &[Insn], starts: &[usize], landings: &Landings, i: usize) -> bool {
-    let after_call = i > 0 && insns[i - 1].jumps() && insns[i - 1].op() == jmp::CALL;
+/// Whether the instruction at `i` comes after a call.
+pub(super) fn after_call(insns: &[Insn], i: usize) -> bool {
+    i > 0 && insns[i - 1].jumps() && insns[i - 1].op() == jmp::CALL
+}
+
+/// Where paths may meet, as far as master forgets there what nothing reads:
+/// `given` is the program as it was given, for a jump decided beforehand
+/// ([`super::constant`]) still counts, and so does where it would land.
+pub(super) fn meets(given: &[Insn], starts: &[usize]) -> Vec<bool> {
+    let landings = Landings::new(given);
+    (0..given.len())
+        .map(|i| meet(given, starts, &landings, i))
+        .collect()
+}
+
+/// Whether paths may meet before the instruction at `i`.
+fn meet(insns: &[Insn], starts: &[usize], landings: &Landings, i: usize) -> bool {
+    let after_call = after_call(insns, i);
     // A BPF_JA has nothing forgotten that is not where it lands.
     after_call
         || next(insns, i).1.is_some()

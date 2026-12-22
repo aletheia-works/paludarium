@@ -415,6 +415,10 @@ impl Scalar {
         )
     }
 
+    /// The rest each value leaves and the step it is divided by, if known.
+    pub(super) fn step(self) -> Option<(u16, u16)> {
+        self.step.known()
+    }
     /// The step of a sum of `a` and `b`: of the one not known, moved by
     /// the known one (`b` if both are).
     fn added(a: Scalar, b: Scalar) -> Step {

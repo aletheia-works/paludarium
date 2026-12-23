@@ -9346,7 +9346,7 @@ fn the_log_has_the_trace_of_the_refused_path_alone() {
         let reason = Some("BPF program is too large. Processed 1000001 insn");
         assert_eq!((r, lines.next()), (-28, reason), "{text}");
     }
-    let refused: [(&[Insn], &str); 13] = [
+    let refused: [(&[Insn], &str); 21] = [
         (
             &[call(7), jeq(0, 0, 1), ldx_w(0, 0, 0), mov(0, 0), exit()],
             "0: R1=ctx() R10=fp0\n\
@@ -9647,6 +9647,403 @@ fn the_log_has_the_trace_of_the_refused_path_alone() {
              9: (b7) r0 = 3                        ; R0=3\n\
              10: (db) r9 = atomic64_fetch_or((u64 *)(r9 +0), r9)\n\
              misaligned access off (0x0; 0xffffffffffffffff)+0 size 8\n",
+        ),
+        // A call of a function reads what the function does of its arguments.
+        (
+            &[
+                i(0x61, 6, 1, 0, 0),
+                mov(7, 7),
+                mov(1, 1),
+                mov(2, 2),
+                mov(3, 3),
+                mov(4, 4),
+                mov(5, 5),
+                jeq(6, 3, 2),
+                mov(0, 0),
+                exit(),
+                i(0x85, 0, 1, 0, 4),
+                mov(2, 0),
+                i(0x61, 0, 2, 0, 0),
+                mov(0, 0),
+                exit(),
+                mov(0, 7),
+                exit(),
+            ],
+            "0: R1=ctx() R10=fp0\n\
+             0: (61) r6 = *(u32 *)(r1 +0)          ; R1=ctx() R6=scalar(smin=0,smax=umax=0xffffffff,var_off=(0x0; 0xffffffff))\n\
+             1: (b7) r7 = 7                        ; R7=7\n\
+             2: (b7) r1 = 1                        ; R1=1\n\
+             3: (b7) r2 = 2                        ; R2=2\n\
+             4: (b7) r3 = 3                        ; R3=3\n\
+             5: (b7) r4 = 4                        ; R4=4\n\
+             6: (b7) r5 = 5                        ;\n\
+             7: (15) if r6 == 0x3 goto pc+2 10: R10=fp0\n\
+             10: (85) call pc+4\n\
+             caller:\n\
+             \x20R10=fp0\n\
+             callee:\n\
+             \x20frame1: R10=fp0\n\
+             15: frame1: R10=fp0\n\
+             15: (b7) r0 = 7                       ; frame1: R0=7\n\
+             16: (95) exit\n\
+             returning from callee:\n\
+             \x20frame1: R0=7 R10=fp0\n\
+             to caller at 11:\n\
+             \x20R0=7 R10=fp0\n\
+             11: (b7) r2 = 0                       ; R2=0\n\
+             12: (61) r0 = *(u32 *)(r2 +0)\n\
+             R2 invalid mem access 'scalar'\n",
+        ),
+        (
+            &[
+                i(0x61, 6, 1, 0, 0),
+                mov(7, 7),
+                mov(1, 1),
+                mov(2, 2),
+                mov(3, 3),
+                mov(4, 4),
+                mov(5, 5),
+                jeq(6, 3, 2),
+                mov(0, 0),
+                exit(),
+                i(0x85, 0, 1, 0, 4),
+                mov(2, 0),
+                i(0x61, 0, 2, 0, 0),
+                mov(0, 0),
+                exit(),
+                mov_reg(0, 2),
+                i(0x0f, 0, 4, 0, 0),
+                exit(),
+            ],
+            "0: R1=ctx() R10=fp0\n\
+             0: (61) r6 = *(u32 *)(r1 +0)          ; R1=ctx() R6=scalar(smin=0,smax=umax=0xffffffff,var_off=(0x0; 0xffffffff))\n\
+             1: (b7) r7 = 7                        ; R7=7\n\
+             2: (b7) r1 = 1                        ; R1=1\n\
+             3: (b7) r2 = 2                        ; R2=2\n\
+             4: (b7) r3 = 3                        ; R3=3\n\
+             5: (b7) r4 = 4                        ; R4=4\n\
+             6: (b7) r5 = 5                        ;\n\
+             7: (15) if r6 == 0x3 goto pc+2 10: R2=2 R4=4 R10=fp0\n\
+             10: (85) call pc+4\n\
+             caller:\n\
+             \x20R10=fp0\n\
+             callee:\n\
+             \x20frame1: R2=2 R4=4 R10=fp0\n\
+             15: frame1: R2=2 R4=4 R10=fp0\n\
+             15: (bf) r0 = r2                      ; frame1: R0=2 R2=2\n\
+             16: (0f) r0 += r4                     ; frame1: R0=6 R4=4\n\
+             17: (95) exit\n\
+             returning from callee:\n\
+             \x20frame1: R0=6 R2=2 R4=4 R10=fp0\n\
+             to caller at 11:\n\
+             \x20R0=6 R10=fp0\n\
+             11: (b7) r2 = 0                       ; R2=0\n\
+             12: (61) r0 = *(u32 *)(r2 +0)\n\
+             R2 invalid mem access 'scalar'\n",
+        ),
+        (
+            &[
+                i(0x61, 6, 1, 0, 0),
+                mov(7, 7),
+                mov(1, 1),
+                mov(2, 2),
+                mov(3, 3),
+                mov(4, 4),
+                mov(5, 5),
+                jeq(6, 3, 2),
+                mov(0, 0),
+                exit(),
+                i(0x85, 0, 1, 0, 4),
+                mov(2, 0),
+                i(0x61, 0, 2, 0, 0),
+                mov(0, 0),
+                exit(),
+                mov(2, 1),
+                mov_reg(0, 2),
+                exit(),
+            ],
+            "0: R1=ctx() R10=fp0\n\
+             0: (61) r6 = *(u32 *)(r1 +0)          ; R1=ctx() R6=scalar(smin=0,smax=umax=0xffffffff,var_off=(0x0; 0xffffffff))\n\
+             1: (b7) r7 = 7                        ; R7=7\n\
+             2: (b7) r1 = 1                        ; R1=1\n\
+             3: (b7) r2 = 2                        ; R2=2\n\
+             4: (b7) r3 = 3                        ; R3=3\n\
+             5: (b7) r4 = 4                        ; R4=4\n\
+             6: (b7) r5 = 5                        ;\n\
+             7: (15) if r6 == 0x3 goto pc+2 10: R10=fp0\n\
+             10: (85) call pc+4\n\
+             caller:\n\
+             \x20R10=fp0\n\
+             callee:\n\
+             \x20frame1: R10=fp0\n\
+             15: frame1: R10=fp0\n\
+             15: (b7) r2 = 1                       ; frame1: R2=1\n\
+             16: (bf) r0 = r2                      ; frame1: R0=1 R2=1\n\
+             17: (95) exit\n\
+             returning from callee:\n\
+             \x20frame1: R0=1 R2=1 R10=fp0\n\
+             to caller at 11:\n\
+             \x20R0=1 R10=fp0\n\
+             11: (b7) r2 = 0                       ; R2=0\n\
+             12: (61) r0 = *(u32 *)(r2 +0)\n\
+             R2 invalid mem access 'scalar'\n",
+        ),
+        (
+            &[
+                i(0x61, 6, 1, 0, 0),
+                mov(7, 7),
+                mov(1, 1),
+                mov(2, 2),
+                mov(3, 3),
+                mov(4, 4),
+                mov(5, 5),
+                jeq(6, 3, 2),
+                mov(0, 0),
+                exit(),
+                i(0x85, 0, 1, 0, 4),
+                mov(2, 0),
+                i(0x61, 0, 2, 0, 0),
+                mov(0, 0),
+                exit(),
+                mov(0, 0),
+                jeq(1, 3, 1),
+                mov(2, 1),
+                mov_reg(0, 2),
+                exit(),
+            ],
+            "0: R1=ctx() R10=fp0\n\
+             0: (61) r6 = *(u32 *)(r1 +0)          ; R1=ctx() R6=scalar(smin=0,smax=umax=0xffffffff,var_off=(0x0; 0xffffffff))\n\
+             1: (b7) r7 = 7                        ; R7=7\n\
+             2: (b7) r1 = 1                        ; R1=1\n\
+             3: (b7) r2 = 2                        ; R2=2\n\
+             4: (b7) r3 = 3                        ; R3=3\n\
+             5: (b7) r4 = 4                        ; R4=4\n\
+             6: (b7) r5 = 5                        ;\n\
+             7: (15) if r6 == 0x3 goto pc+2 10: R1=1 R2=2 R10=fp0\n\
+             10: (85) call pc+4\n\
+             caller:\n\
+             \x20R10=fp0\n\
+             callee:\n\
+             \x20frame1: R1=1 R2=2 R10=fp0\n\
+             15: frame1: R1=1 R2=2 R10=fp0\n\
+             15: (b7) r0 = 0                       ; frame1:\n\
+             16: (15) if r1 == 0x3 goto pc+1       ; frame1: R1=1\n\
+             17: (b7) r2 = 1                       ; frame1: R2=1\n\
+             18: (bf) r0 = r2                      ; frame1: R0=1 R2=1\n\
+             19: (95) exit\n\
+             returning from callee:\n\
+             \x20frame1: R0=1 R2=1 R10=fp0\n\
+             to caller at 11:\n\
+             \x20R0=1 R10=fp0\n\
+             11: (b7) r2 = 0                       ; R2=0\n\
+             12: (61) r0 = *(u32 *)(r2 +0)\n\
+             R2 invalid mem access 'scalar'\n",
+        ),
+        (
+            &[
+                i(0x61, 6, 1, 0, 0),
+                mov(7, 7),
+                mov(1, 1),
+                mov(2, 2),
+                mov(3, 3),
+                mov(4, 4),
+                mov(5, 5),
+                jeq(6, 3, 2),
+                mov(0, 0),
+                exit(),
+                i(0x85, 0, 1, 0, 4),
+                mov(2, 0),
+                i(0x61, 0, 2, 0, 0),
+                mov(0, 0),
+                exit(),
+                mov(0, 0),
+                jeq(0, 0, 1),
+                mov_reg(0, 4),
+                exit(),
+            ],
+            "0: R1=ctx() R10=fp0\n\
+             0: (61) r6 = *(u32 *)(r1 +0)          ; R1=ctx() R6=scalar(smin=0,smax=umax=0xffffffff,var_off=(0x0; 0xffffffff))\n\
+             1: (b7) r7 = 7                        ; R7=7\n\
+             2: (b7) r1 = 1                        ; R1=1\n\
+             3: (b7) r2 = 2                        ; R2=2\n\
+             4: (b7) r3 = 3                        ; R3=3\n\
+             5: (b7) r4 = 4                        ; R4=4\n\
+             6: (b7) r5 = 5                        ;\n\
+             7: (15) if r6 == 0x3 goto pc+2 10: R10=fp0\n\
+             10: (85) call pc+4\n\
+             caller:\n\
+             \x20R10=fp0\n\
+             callee:\n\
+             \x20frame1: R10=fp0\n\
+             15: frame1: R10=fp0\n\
+             15: (b7) r0 = 0                       ; frame1: R0=0\n\
+             16: (05) goto pc+1\n\
+             18: (95) exit\n\
+             returning from callee:\n\
+             \x20frame1: R0=0 R10=fp0\n\
+             to caller at 11:\n\
+             \x20R0=0 R10=fp0\n\
+             11: (b7) r2 = 0                       ; R2=0\n\
+             12: (61) r0 = *(u32 *)(r2 +0)\n\
+             R2 invalid mem access 'scalar'\n",
+        ),
+        (
+            &[
+                i(0x61, 6, 1, 0, 0),
+                mov(7, 7),
+                mov(1, 1),
+                mov(2, 2),
+                mov(3, 3),
+                mov(4, 4),
+                mov(5, 5),
+                jeq(6, 3, 2),
+                mov(0, 0),
+                exit(),
+                i(0x85, 0, 1, 0, 4),
+                mov(2, 0),
+                i(0x61, 0, 2, 0, 0),
+                mov(0, 0),
+                exit(),
+                i(0x85, 0, 1, 0, 1),
+                exit(),
+                mov_reg(0, 3),
+                exit(),
+            ],
+            "0: R1=ctx() R10=fp0\n\
+             0: (61) r6 = *(u32 *)(r1 +0)          ; R1=ctx() R6=scalar(smin=0,smax=umax=0xffffffff,var_off=(0x0; 0xffffffff))\n\
+             1: (b7) r7 = 7                        ; R7=7\n\
+             2: (b7) r1 = 1                        ; R1=1\n\
+             3: (b7) r2 = 2                        ; R2=2\n\
+             4: (b7) r3 = 3                        ; R3=3\n\
+             5: (b7) r4 = 4                        ; R4=4\n\
+             6: (b7) r5 = 5                        ;\n\
+             7: (15) if r6 == 0x3 goto pc+2 10: R3=3 R10=fp0\n\
+             10: (85) call pc+4\n\
+             caller:\n\
+             \x20R10=fp0\n\
+             callee:\n\
+             \x20frame1: R3=3 R10=fp0\n\
+             15: frame1: R3=3 R10=fp0\n\
+             15: (85) call pc+1\n\
+             caller:\n\
+             \x20frame1: R10=fp0\n\
+             callee:\n\
+             \x20frame2: R3=3 R10=fp0\n\
+             17: frame2: R3=3 R10=fp0\n\
+             17: (bf) r0 = r3                      ; frame2: R0=3 R3=3\n\
+             18: (95) exit\n\
+             returning from callee:\n\
+             \x20frame2: R0=3 R3=3 R10=fp0\n\
+             to caller at 16:\n\
+             \x20frame1: R0=3 R10=fp0\n\
+             16: (95) exit\n\
+             returning from callee:\n\
+             \x20frame1: R0=3 R10=fp0\n\
+             to caller at 11:\n\
+             \x20R0=3 R10=fp0\n\
+             11: (b7) r2 = 0                       ; R2=0\n\
+             12: (61) r0 = *(u32 *)(r2 +0)\n\
+             R2 invalid mem access 'scalar'\n",
+        ),
+        (
+            &[
+                i(0x61, 6, 1, 0, 0),
+                mov(7, 7),
+                mov(1, 1),
+                mov(2, 2),
+                mov(3, 3),
+                mov(4, 4),
+                mov(5, 5),
+                jeq(6, 3, 2),
+                mov(0, 0),
+                exit(),
+                i(0x85, 0, 1, 0, 4),
+                mov(2, 0),
+                i(0x61, 0, 2, 0, 0),
+                mov(0, 0),
+                exit(),
+                mov(3, 0),
+                i(0x85, 0, 1, 0, 1),
+                exit(),
+                mov_reg(0, 3),
+                exit(),
+            ],
+            "0: R1=ctx() R10=fp0\n\
+             0: (61) r6 = *(u32 *)(r1 +0)          ; R1=ctx() R6=scalar(smin=0,smax=umax=0xffffffff,var_off=(0x0; 0xffffffff))\n\
+             1: (b7) r7 = 7                        ; R7=7\n\
+             2: (b7) r1 = 1                        ; R1=1\n\
+             3: (b7) r2 = 2                        ; R2=2\n\
+             4: (b7) r3 = 3                        ; R3=3\n\
+             5: (b7) r4 = 4                        ; R4=4\n\
+             6: (b7) r5 = 5                        ;\n\
+             7: (15) if r6 == 0x3 goto pc+2 10: R10=fp0\n\
+             10: (85) call pc+4\n\
+             caller:\n\
+             \x20R10=fp0\n\
+             callee:\n\
+             \x20frame1: R10=fp0\n\
+             15: frame1: R10=fp0\n\
+             15: (b7) r3 = 0                       ; frame1: R3=0\n\
+             16: (85) call pc+1\n\
+             caller:\n\
+             \x20frame1: R10=fp0\n\
+             callee:\n\
+             \x20frame2: R3=0 R10=fp0\n\
+             18: frame2: R3=0 R10=fp0\n\
+             18: (bf) r0 = r3                      ; frame2: R0=0 R3=0\n\
+             19: (95) exit\n\
+             returning from callee:\n\
+             \x20frame2: R0=0 R3=0 R10=fp0\n\
+             to caller at 17:\n\
+             \x20frame1: R0=0 R10=fp0\n\
+             17: (95) exit\n\
+             returning from callee:\n\
+             \x20frame1: R0=0 R10=fp0\n\
+             to caller at 11:\n\
+             \x20R0=0 R10=fp0\n\
+             11: (b7) r2 = 0                       ; R2=0\n\
+             12: (61) r0 = *(u32 *)(r2 +0)\n\
+             R2 invalid mem access 'scalar'\n",
+        ),
+        (
+            &[
+                i(0x85, 0, 1, 0, 4),
+                mov(2, 0),
+                i(0x61, 0, 2, 0, 0),
+                mov(0, 0),
+                exit(),
+                i(0x85, 0, 1, 0, 1),
+                exit(),
+                mov(0, 7),
+                exit(),
+            ],
+            "0: R10=fp0\n\
+             0: (85) call pc+4\n\
+             caller:\n\
+             \x20R10=fp0\n\
+             callee:\n\
+             \x20frame1: R10=fp0\n\
+             5: frame1: R10=fp0\n\
+             5: (85) call pc+1\n\
+             caller:\n\
+             \x20frame1: R10=fp0\n\
+             callee:\n\
+             \x20frame2: R10=fp0\n\
+             7: frame2: R10=fp0\n\
+             7: (b7) r0 = 7                        ; frame2: R0=7\n\
+             8: (95) exit\n\
+             returning from callee:\n\
+             \x20frame2: R0=7 R10=fp0\n\
+             to caller at 6:\n\
+             \x20frame1: R0=7 R10=fp0\n\
+             6: (95) exit\n\
+             returning from callee:\n\
+             \x20frame1: R0=7 R10=fp0\n\
+             to caller at 1:\n\
+             \x20R0=7 R10=fp0\n\
+             1: (b7) r2 = 0                        ; R2=0\n\
+             2: (61) r0 = *(u32 *)(r2 +0)\n\
+             R2 invalid mem access 'scalar'\n",
         ),
         // Refused before the walk.
         (

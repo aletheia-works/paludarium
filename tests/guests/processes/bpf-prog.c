@@ -4791,6 +4791,96 @@ static int case_trace(void) {
           I(0x57, 7, 0, 0, 0x40), I(0x4f, 8, 7, 0, 0), MOV_REG(7, 6), I(0x57, 7, 0, 0, 0x40),
           I(0x4f, 8, 7, 0, 0), MOV_REG(7, 6), I(0x57, 7, 0, 0, 0x40), I(0x4f, 8, 7, 0, 0),
           I(0x45, 8, 0, 1, 0x40), LDX_W(0, 8, 0), MOV(0, 0), EXIT());
+    /* A call of a function reads what the function does of its arguments. */
+    TRACE("a function that reads none", LDX_W(6, 1, 0), MOV(7, 7), MOV(1, 1), MOV(2, 2), MOV(3, 3),
+          MOV(4, 4), MOV(5, 5), JEQ(6, 3, 2), MOV(0, 0), EXIT(), I(0x85, 0, 1, 0, 4), MOV(2, 0),
+          LDX_W(0, 2, 0), MOV(0, 0), EXIT(), MOV(0, 7), EXIT());
+    TRACE("a function that reads R1", LDX_W(6, 1, 0), MOV(7, 7), MOV(1, 1), MOV(2, 2), MOV(3, 3),
+          MOV(4, 4), MOV(5, 5), JEQ(6, 3, 2), MOV(0, 0), EXIT(), I(0x85, 0, 1, 0, 4), MOV(2, 0),
+          LDX_W(0, 2, 0), MOV(0, 0), EXIT(), MOV_REG(0, 1), EXIT());
+    TRACE("a function that reads R2", LDX_W(6, 1, 0), MOV(7, 7), MOV(1, 1), MOV(2, 2), MOV(3, 3),
+          MOV(4, 4), MOV(5, 5), JEQ(6, 3, 2), MOV(0, 0), EXIT(), I(0x85, 0, 1, 0, 4), MOV(2, 0),
+          LDX_W(0, 2, 0), MOV(0, 0), EXIT(), MOV_REG(0, 2), EXIT());
+    TRACE("a function that reads R3", LDX_W(6, 1, 0), MOV(7, 7), MOV(1, 1), MOV(2, 2), MOV(3, 3),
+          MOV(4, 4), MOV(5, 5), JEQ(6, 3, 2), MOV(0, 0), EXIT(), I(0x85, 0, 1, 0, 4), MOV(2, 0),
+          LDX_W(0, 2, 0), MOV(0, 0), EXIT(), MOV_REG(0, 3), EXIT());
+    TRACE("a function that reads R4", LDX_W(6, 1, 0), MOV(7, 7), MOV(1, 1), MOV(2, 2), MOV(3, 3),
+          MOV(4, 4), MOV(5, 5), JEQ(6, 3, 2), MOV(0, 0), EXIT(), I(0x85, 0, 1, 0, 4), MOV(2, 0),
+          LDX_W(0, 2, 0), MOV(0, 0), EXIT(), MOV_REG(0, 4), EXIT());
+    TRACE("a function that reads R5", LDX_W(6, 1, 0), MOV(7, 7), MOV(1, 1), MOV(2, 2), MOV(3, 3),
+          MOV(4, 4), MOV(5, 5), JEQ(6, 3, 2), MOV(0, 0), EXIT(), I(0x85, 0, 1, 0, 4), MOV(2, 0),
+          LDX_W(0, 2, 0), MOV(0, 0), EXIT(), MOV_REG(0, 5), EXIT());
+    TRACE("a function that reads R2 and R4", LDX_W(6, 1, 0), MOV(7, 7), MOV(1, 1), MOV(2, 2), MOV(3, 3),
+          MOV(4, 4), MOV(5, 5), JEQ(6, 3, 2), MOV(0, 0), EXIT(), I(0x85, 0, 1, 0, 4), MOV(2, 0),
+          LDX_W(0, 2, 0), MOV(0, 0), EXIT(), MOV_REG(0, 2), I(0x0f, 0, 4, 0, 0), EXIT());
+    TRACE("a function that writes R2, reads it", LDX_W(6, 1, 0), MOV(7, 7), MOV(1, 1), MOV(2, 2),
+          MOV(3, 3), MOV(4, 4), MOV(5, 5), JEQ(6, 3, 2), MOV(0, 0), EXIT(), I(0x85, 0, 1, 0, 4),
+          MOV(2, 0), LDX_W(0, 2, 0), MOV(0, 0), EXIT(), MOV(2, 1), MOV_REG(0, 2), EXIT());
+    TRACE("a function that writes R2 on one way, reads it", LDX_W(6, 1, 0), MOV(7, 7), MOV(1, 1),
+          MOV(2, 2), MOV(3, 3), MOV(4, 4), MOV(5, 5), JEQ(6, 3, 2), MOV(0, 0), EXIT(),
+          I(0x85, 0, 1, 0, 4), MOV(2, 0), LDX_W(0, 2, 0), MOV(0, 0), EXIT(), MOV(0, 0), JEQ(1, 3, 1),
+          MOV(2, 1), MOV_REG(0, 2), EXIT());
+    TRACE("a function that reads R4 on one way", LDX_W(6, 1, 0), MOV(7, 7), MOV(1, 1), MOV(2, 2),
+          MOV(3, 3), MOV(4, 4), MOV(5, 5), JEQ(6, 3, 2), MOV(0, 0), EXIT(), I(0x85, 0, 1, 0, 4),
+          MOV(2, 0), LDX_W(0, 2, 0), MOV(0, 0), EXIT(), MOV(0, 0), JEQ(1, 3, 1), MOV_REG(0, 4), EXIT());
+    TRACE("a function that reads R4 on a way never taken", LDX_W(6, 1, 0), MOV(7, 7), MOV(1, 1),
+          MOV(2, 2), MOV(3, 3), MOV(4, 4), MOV(5, 5), JEQ(6, 3, 2), MOV(0, 0), EXIT(),
+          I(0x85, 0, 1, 0, 4), MOV(2, 0), LDX_W(0, 2, 0), MOV(0, 0), EXIT(), MOV(0, 0), JEQ(0, 0, 1),
+          MOV_REG(0, 4), EXIT());
+    TRACE("a function that keeps R3 in a slot, not read", LDX_W(6, 1, 0), MOV(7, 7), MOV(1, 1), MOV(2, 2),
+          MOV(3, 3), MOV(4, 4), MOV(5, 5), JEQ(6, 3, 2), MOV(0, 0), EXIT(), I(0x85, 0, 1, 0, 4),
+          MOV(2, 0), LDX_W(0, 2, 0), MOV(0, 0), EXIT(), STX_DW(10, 3, -8), MOV(0, 0), EXIT());
+    TRACE("a function that gives them to a function reading R3", LDX_W(6, 1, 0), MOV(7, 7), MOV(1, 1),
+          MOV(2, 2), MOV(3, 3), MOV(4, 4), MOV(5, 5), JEQ(6, 3, 2), MOV(0, 0), EXIT(),
+          I(0x85, 0, 1, 0, 4), MOV(2, 0), LDX_W(0, 2, 0), MOV(0, 0), EXIT(), I(0x85, 0, 1, 0, 1), EXIT(),
+          MOV_REG(0, 3), EXIT());
+    TRACE("a function that gives them to a function reading none", LDX_W(6, 1, 0), MOV(7, 7), MOV(1, 1),
+          MOV(2, 2), MOV(3, 3), MOV(4, 4), MOV(5, 5), JEQ(6, 3, 2), MOV(0, 0), EXIT(),
+          I(0x85, 0, 1, 0, 4), MOV(2, 0), LDX_W(0, 2, 0), MOV(0, 0), EXIT(), I(0x85, 0, 1, 0, 1), EXIT(),
+          MOV(0, 7), EXIT());
+    TRACE("a function that writes R3, gives them to a function reading R3", LDX_W(6, 1, 0), MOV(7, 7),
+          MOV(1, 1), MOV(2, 2), MOV(3, 3), MOV(4, 4), MOV(5, 5), JEQ(6, 3, 2), MOV(0, 0), EXIT(),
+          I(0x85, 0, 1, 0, 4), MOV(2, 0), LDX_W(0, 2, 0), MOV(0, 0), EXIT(), MOV(3, 0),
+          I(0x85, 0, 1, 0, 1), EXIT(), MOV_REG(0, 3), EXIT());
+    TRACE("a function that calls a helper of no arguments", LDX_W(6, 1, 0), MOV(7, 7), MOV(1, 1),
+          MOV(2, 2), MOV(3, 3), MOV(4, 4), MOV(5, 5), JEQ(6, 3, 2), MOV(0, 0), EXIT(),
+          I(0x85, 0, 1, 0, 4), MOV(2, 0), LDX_W(0, 2, 0), MOV(0, 0), EXIT(), CALL(7), EXIT());
+    TRACE("a function that gives R2 to a lookup", LDX_W(6, 1, 0), MOV(7, 7), MOV(1, 1), MOV(2, 2),
+          MOV(3, 3), MOV(4, 4), MOV(5, 5), JEQ(6, 3, 2), MOV(0, 0), EXIT(), I(0x85, 0, 1, 0, 4),
+          MOV(2, 0), LDX_W(0, 2, 0), MOV(0, 0), EXIT(), STX_DW(10, 2, -8), I(0x18, 1, 1, 0, array),
+          I(0, 0, 0, 0, 0), MOV_REG(2, 10), ADD(2, -8), CALL(1), MOV(0, 0), EXIT());
+    TRACE("a function that calls a helper, reads R1 before", LDX_W(6, 1, 0), MOV(7, 7), MOV(1, 1),
+          MOV(2, 2), MOV(3, 3), MOV(4, 4), MOV(5, 5), JEQ(6, 3, 2), MOV(0, 0), EXIT(),
+          I(0x85, 0, 1, 0, 4), MOV(2, 0), LDX_W(0, 2, 0), MOV(0, 0), EXIT(), MOV_REG(8, 1), CALL(7),
+          MOV_REG(0, 8), EXIT());
+    TRACE("a function that writes R7, which its caller reads", LDX_W(6, 1, 0), MOV(7, 7), MOV(1, 1),
+          MOV(2, 2), MOV(3, 3), MOV(4, 4), MOV(5, 5), JEQ(6, 3, 2), MOV(0, 0), EXIT(),
+          I(0x85, 0, 1, 0, 4), MOV_REG(2, 7), LDX_W(0, 2, 0), MOV(0, 0), EXIT(), MOV(7, 1), MOV(0, 0),
+          EXIT());
+    TRACE("a function that writes R7, which its caller does not read", LDX_W(6, 1, 0), MOV(7, 7),
+          MOV(1, 1), MOV(2, 2), MOV(3, 3), MOV(4, 4), MOV(5, 5), JEQ(6, 3, 2), MOV(0, 0), EXIT(),
+          I(0x85, 0, 1, 0, 4), MOV(2, 0), LDX_W(0, 2, 0), MOV(0, 0), EXIT(), MOV(7, 1), MOV(0, 0),
+          EXIT());
+    TRACE("called twice, reads R1", LDX_W(6, 1, 0), MOV(7, 7), MOV(1, 1), MOV(2, 2), MOV(3, 3), MOV(4, 4),
+          MOV(5, 5), JEQ(6, 3, 2), MOV(0, 0), EXIT(), I(0x85, 0, 1, 0, 6), MOV(1, 0), I(0x85, 0, 1, 0, 4),
+          MOV(2, 0), LDX_W(0, 2, 0), MOV(0, 0), EXIT(), MOV_REG(0, 1), EXIT());
+    TRACE("two functions, reading R1 and R5", LDX_W(6, 1, 0), MOV(7, 7), MOV(1, 1), MOV(2, 2), MOV(3, 3),
+          MOV(4, 4), MOV(5, 5), JEQ(6, 3, 2), MOV(0, 0), EXIT(), JEQ(6, 4, 2), I(0x85, 0, 1, 0, 6),
+          I(0x05, 0, 0, 1, 0), I(0x85, 0, 1, 0, 6), MOV(2, 0), LDX_W(0, 2, 0), MOV(0, 0), EXIT(),
+          MOV_REG(0, 1), EXIT(), MOV_REG(0, 5), EXIT());
+    TRACE("a pointer in R3, a meeting, a function reading R3", LDX_W(6, 1, 0), MOV_REG(3, 10), ADD(3, -8),
+          ST_DW(10, -8, 5), STX_DW(10, 3, -16), JEQ(6, 3, 1), MOV(7, 0), I(0x85, 0, 1, 0, 4),
+          LDX_DW(2, 10, -8), LDX_W(0, 2, 0), MOV(0, 0), EXIT(), LDX_DW(0, 3, 0), EXIT());
+    TRACE("a pointer in R3, a meeting, a function reading R1", LDX_W(6, 1, 0), MOV_REG(3, 10), ADD(3, -8),
+          ST_DW(10, -8, 5), STX_DW(10, 3, -16), MOV(1, 1), JEQ(6, 3, 1), MOV(7, 0), I(0x85, 0, 1, 0, 4),
+          LDX_DW(2, 10, -8), LDX_W(0, 2, 0), MOV(0, 0), EXIT(), MOV_REG(0, 1), EXIT());
+    TRACE("a function's own R3, a meeting, a function reading none", I(0x85, 0, 1, 0, 4), MOV(2, 0),
+          LDX_W(0, 2, 0), MOV(0, 0), EXIT(), LDX_W(6, 1, 0), MOV_REG(3, 10), ADD(3, -8), ST_DW(10, -8, 5),
+          STX_DW(10, 3, -16), JEQ(6, 3, 1), MOV(7, 0), I(0x85, 0, 1, 0, 1), EXIT(), MOV(0, 7), EXIT());
+    TRACE("the context given on, read two calls down", I(0x85, 0, 1, 0, 4), MOV(2, 0), LDX_W(0, 2, 0),
+          MOV(0, 0), EXIT(), I(0x85, 0, 1, 0, 1), EXIT(), LDX_W(0, 1, 0), EXIT());
+    TRACE("the context given on, read by none", I(0x85, 0, 1, 0, 4), MOV(2, 0), LDX_W(0, 2, 0), MOV(0, 0),
+          EXIT(), I(0x85, 0, 1, 0, 1), EXIT(), MOV(0, 7), EXIT());
     /* Buffers the text of a program taken does not fit, or that end at a
        page not mapped: what it is refused with, and what is left there. */
     static const struct {

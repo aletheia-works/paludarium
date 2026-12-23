@@ -771,7 +771,7 @@ impl Question<'_, '_> {
                 s = None;
             }
         }
-        let (read, _) = unread::solve(own, &landings, false, |read: &[bool], i| {
+        let (read, _) = unread::solve(own, &landings, None, false, |read: &[bool], i| {
             let (reads, writes) = uses[i];
             reads || !writes && unread::after(own, read, i)
         });

@@ -1694,6 +1694,9 @@ pub(crate) struct Status<'a> {
     pub no_new_privs: bool,
     /// The seccomp mode and the number of filters.
     pub seccomp: (u8, u32),
+    /// The CPUs its affinity allows, offline ones too, and how many may be
+    /// brought up.
+    pub cpus: (&'a crate::cpus::Set, usize),
     pub credentials: &'a crate::credentials::Credentials,
     /// The reader's user namespace, which the IDs are shown in.
     pub reader: &'a crate::namespaces::Namespace,
@@ -1707,8 +1710,9 @@ pub(crate) struct SpaceFlags {
     pub thp_enabled: bool,
 }
 /// `/proc/<pid>/status` in Linux's field order. Of the memory fields
-/// `VmPTE` is not there ([`status_memory_lines`]), and none of the CPU ones
-/// are, as nothing measures them; parsers treat them as optional.
+/// `VmPTE` is not there ([`status_memory_lines`]), as nothing measures it,
+/// nor are the two of speculation; parsers treat them as optional. The
+/// machine has one memory node, which every task may use.
 pub(crate) fn render_status(s: &Status<'_>) -> Vec<u8> {
     let mut name = String::new();
     for &b in s.name.iter().take_while(|&&b| b != 0) {
@@ -1788,6 +1792,8 @@ pub(crate) fn render_status(s: &Status<'_>) -> Vec<u8> {
          SigCgt:\t{:016x}\nCapInh:\t{:016x}\nCapPrm:\t{:016x}\n\
          CapEff:\t{:016x}\nCapBnd:\t{:016x}\nCapAmb:\t{:016x}\n\
          NoNewPrivs:\t{}\nSeccomp:\t{}\nSeccomp_filters:\t{}\n\
+         Cpus_allowed:\t{}\nCpus_allowed_list:\t{}\n\
+         Mems_allowed:\t1\nMems_allowed_list:\t0\n\
          voluntary_ctxt_switches:\t{}\nnonvoluntary_ctxt_switches:\t0\n\
          x86_Thread_features:\t\nx86_Thread_features_locked:\t\n",
         shown(s.parent),
@@ -1816,6 +1822,8 @@ pub(crate) fn render_status(s: &Status<'_>) -> Vec<u8> {
         u8::from(s.no_new_privs),
         s.seccomp.0,
         s.seccomp.1,
+        s.cpus.0.mask(s.cpus.1),
+        s.cpus.0.list(),
         s.switches,
     )
     .into_bytes()
@@ -4802,6 +4810,7 @@ mod tests {
             caught: 1,
             no_new_privs: true,
             seccomp: (2, 3),
+            cpus: (&crate::cpus::Set::of(vec![0b101]), 6),
             credentials: &crate::credentials::Credentials {
                 uid: 1,
                 euid: 2,
@@ -4843,7 +4852,9 @@ mod tests {
             "CapEff:\t0000000000000000\n",
             "CapBnd:\t0000000000000fff\n",
             "CapAmb:\t0000000000000002\n",
-            "NoNewPrivs:\t1\nSeccomp:\t2\nSeccomp_filters:\t3\n",
+            "NoNewPrivs:\t1\nSeccomp:\t2\nSeccomp_filters:\t3\n\
+             Cpus_allowed:\t05\nCpus_allowed_list:\t0,2\n\
+             Mems_allowed:\t1\nMems_allowed_list:\t0\nvoluntary_",
             "voluntary_ctxt_switches:\t7\nnonvoluntary_ctxt_switches:\t0\n",
         ] {
             assert!(text.contains(line), "{line:?} in {text}");

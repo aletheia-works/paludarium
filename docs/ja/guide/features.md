@@ -5275,7 +5275,12 @@ io_uring に登録した personality と、ワーカーに渡した要求も資�
   ファイルの最後には、ゾンビのものでも `x86_Thread_features` と `x86_Thread_features_locked`
   があり、ここにはシャドースタックがないので、ユーザーのシャドースタックを組み込んだ Linux が
   何も有効にもロックもしていないスレッドに示すとおり、どちらも空です。
-  `VmPTE` と CPU の項目は、何も数えていないのでありません。大きさの
+  `VmPTE` は、何も数えていないのでありません。`Speculation_Store_Bypass` と
+  `SpeculationIndirectBranch` もありません（制限を参照）。`Cpus_allowed` と `Cpus_allowed_list` は、
+  ゾンビのものでも、タスクの CPU のマスクと、それを番号と範囲で書いたものです。使いうるすべての
+  CPU か、`sched_setaffinity` がそのスレッドに与えたもので、新しいスレッド、子、`execve` が
+  引き継ぎます。マスクはマシンの CPU 4 個ごとに 16 進の 1 桁で、8 桁ごとに区切ります。
+  `Mems_allowed` と `Mems_allowed_list` は、マシンに 1 つのメモリーノードです（`1` と `0`）。大きさの
   最大値は Linux の `hiwater_vm` です。`vms_complete_munmap_vmas` が `update_hiwater_vm`
   を呼ぶのと同じく、アンマップがマップされたページを取り除くときに記録します。それを置き換える
   固定のマップは、そのあとで自分のページを数えます。`mremap` がページを

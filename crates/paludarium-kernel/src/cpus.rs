@@ -63,6 +63,21 @@ impl Set {
         });
         runs.collect::<Vec<_>>().join(",")
     }
+    /// Its mask as text, a hexadecimal digit for each four of `count` CPUs,
+    /// in groups of eight digits from the lowest (`3,ffffffff` for 34).
+    pub(crate) fn mask(&self, count: usize) -> String {
+        let digits = count.div_ceil(4);
+        let mut text = String::new();
+        for digit in (0..digits).rev() {
+            let word = self.0.get(digit / 16).copied().unwrap_or(0);
+            let bits = (word >> (digit % 16 * 4)) as u32 & 0xf;
+            text.extend(char::from_digit(bits, 16));
+            if digit != 0 && digit.is_multiple_of(8) {
+                text.push(',');
+            }
+        }
+        text
+    }
     /// The mask's words, 64 CPUs in each.
     pub(crate) fn words(&self) -> &[u64] {
         &self.0
@@ -97,6 +112,22 @@ pub(crate) fn online_count(host: &dyn Host) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// As Linux 7.4 shows the masks of machines of 1, 4, 6, 33 and 70 CPUs.
+    #[test]
+    fn a_mask_has_a_digit_for_each_four_cpus() {
+        for (count, every, second) in [
+            (1, "1", "0"),
+            (4, "f", "2"),
+            (6, "3f", "02"),
+            (33, "1,ffffffff", "0,00000002"),
+            (70, "3f,ffffffff,ffffffff", "00,00000000,00000002"),
+        ] {
+            assert_eq!(Set::first(count).mask(count), every);
+            let one = if count == 1 { 0 } else { 0b10 };
+            assert_eq!(Set::of(vec![one]).mask(count), second);
+        }
+    }
 
     #[test]
     fn a_set_holds_the_cpus_of_its_words() {

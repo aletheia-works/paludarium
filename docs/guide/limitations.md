@@ -1765,6 +1765,9 @@ still follow 7.0 and are moving to master
   refuses one that the thread's cpuset does not allow (`EINVAL`). The root
   cpuset allows an offline CPU, so Linux takes one there. Offline CPUs and
   cpusets are being implemented.
+- **Speculation in `status` (in progress)**: `/proc/<pid>/status` has no
+  `Speculation_Store_Bypass` and `SpeculationIndirectBranch` lines, which
+  tell on Linux how the CPU's speculation is held back for the task.
 - **sysfs (in progress)**: `/sys` has only the switches of the auxiliary
   clocks, which CPUs there are (`/sys/devices/system/cpu`, see
   [Features](./features.md)) and the directories on the way to them; any other

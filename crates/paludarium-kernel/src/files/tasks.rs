@@ -509,16 +509,18 @@ pub(super) fn descriptors(task: &Task) -> Vec<(u32, super::Descriptor)> {
 /// The contents of `status`, `statm`, `limits`, `auxv`, `cmdline`
 /// or `comm`, and the others made of the task; `None` for any other entry.
 pub(super) fn content(c: &Context<'_>, task: &Task, entry: TaskEntry) -> Option<Vec<u8>> {
-    text(task, entry, &c.process.credentials.user, c.processes)
+    let cpus = crate::cpus::possible(c.host);
+    text(task, entry, &c.process.credentials.user, c.processes, cpus)
 }
 /// [`content`] of `entry`, the IDs in it as user namespace `reader` sees
 /// them, and what it names, and the pages its address space has pinned, as
-/// `processes` knows them.
+/// `processes` knows them, on a machine of `cpus` CPUs.
 fn text(
     task: &Task,
     entry: TaskEntry,
     reader: &crate::users::UserNs,
     processes: &crate::processes::Processes,
+    cpus: usize,
 ) -> Option<Vec<u8>> {
     let public = &task.public;
     let pins = &processes.perf_events;
@@ -650,6 +652,16 @@ fn text(
             // The task's own, or every task's after a TSYNC gave it.
             no_new_privs: public.no_new_privs || task.view.group.no_new_privs(),
             seccomp: public.seccomp,
+            // Every CPU that may be brought up until `sched_setaffinity`
+            // gives it others.
+            cpus: (
+                &task
+                    .view
+                    .group
+                    .affinity(task.tid)
+                    .map_or_else(|| crate::cpus::Set::first(cpus), crate::cpus::Set::of),
+                cpus,
+            ),
             credentials: &public.credentials,
             reader,
         }),
@@ -1877,6 +1889,7 @@ pub(super) fn text_file(
 ) -> std::sync::Arc<dyn paludarium_host::FileHandle> {
     let (processes, which) = at_read(c.processes, task);
     let opener = c.process.credentials.user.clone();
+    let cpus = crate::cpus::possible(c.host);
     // Read as the proc file system it was opened through shows it.
     let seen = crate::proc_mounts::current();
     let text: crate::proc::Text = std::sync::Arc::new(move || {
@@ -1886,7 +1899,7 @@ pub(super) fn text_file(
             } = AtRead::find(&processes, which)?;
             let (_, reader) = crate::proc::caller();
             let task = shown(&processes, view, which, reader).ok_or(Errno(3))?;
-            Ok(text(&task, entry, &opener, &processes).unwrap_or_default())
+            Ok(text(&task, entry, &opener, &processes, cpus).unwrap_or_default())
         })
     });
     let file = crate::proc::single_file(text, flags, stat, owner);

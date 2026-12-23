@@ -6271,8 +6271,15 @@ kernel.
   process's core until the last thread has written it), `THP_enabled` (0
   once `PR_SET_THP_DISABLE` disabled transparent huge pages for the whole
   space) and `untag_mask`, all ones as nothing enables linear address
-  masking. `VmPTE` and the CPU fields are not there, as nothing counts
-  them. The file ends, a zombie's too, with `x86_Thread_features` and
+  masking. `VmPTE` is not there, as nothing counts it, nor are
+  `Speculation_Store_Bypass` and `SpeculationIndirectBranch` (see
+  limitations). `Cpus_allowed` and `Cpus_allowed_list`, a zombie's too, are
+  the task's CPU mask and the same as numbers and ranges: every CPU that may
+  be brought up, or what `sched_setaffinity` gave the thread, which its new
+  threads, its children and `execve` keep. The mask has a hexadecimal digit
+  for each four of the machine's CPUs, in groups of eight. `Mems_allowed` and
+  `Mems_allowed_list` are the machine's one memory node (`1` and `0`). The
+  file ends, a zombie's too, with `x86_Thread_features` and
   `x86_Thread_features_locked`, both empty, as Linux built with user shadow
   stacks shows a thread that has enabled and locked none, since there are
   no shadow stacks here. The peak of the size is

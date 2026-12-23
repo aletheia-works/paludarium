@@ -755,6 +755,7 @@ mod linux {
         copy_out_tty => ("copy-out-tty", "copy-out"),
         copy_out_userfaultfd => ("copy-out-userfaultfd", "copy-out-security"),
         copy_out_write => ("copy-out-write", "copy-out-ipc"),
+        cpus_allowed => ("cpus-allowed", "cpus-allowed"),
         // Mounts in a mount namespace of its own, which takes CAP_SYS_ADMIN.
         dev_mounts => ("dev-mounts", "dev-mounts", root),
         // Mounts a tmpfs in a namespace it makes.

@@ -4043,10 +4043,15 @@ fn access(c: &Context<'_>, dir: u64, ptr: u64, mode: u64, flags: u64) -> Result<
         };
         (stat, p, follow)
     };
+    // Looked up once, as another thread may put another file there.
+    if follow {
+        held = linked_descriptor(c, &at)?;
+    }
     // Executing a regular file on a `noexec` mount (`path_noexec`): the
     // mount of the file a link in `/proc/self/fd` leads to, not `/proc`'s.
     if mode & 1 != 0 && stat.mode & 0o170000 == 0o100000 {
-        let mounted_at = match followed(c, &at, follow)? {
+        let link = held.clone().filter(|_| follow);
+        let mounted_at = match link.map(|d| descriptor_followed(c.files, d)).transpose()? {
             Some(Followed::Path { path, .. }) => path,
             Some(Followed::File(d)) => d.path,
             None => at.clone(),
@@ -4058,9 +4063,6 @@ fn access(c: &Context<'_>, dir: u64, ptr: u64, mode: u64, flags: u64) -> Result<
     // A process's own directory asks its permission whatever the mode, an
     // existence check too.
     task_directory_entered(c, &at)?;
-    if follow {
-        held = linked_descriptor(c, &at)?;
-    }
     // An open file of /proc/sys is of the namespaces it was opened in.
     let opened = held
         .as_ref()

@@ -118,6 +118,9 @@ static void ask_left(void) {
         int fd = open(path, O_WRONLY | O_CLOEXEC);
         if (fd < 0) _exit(4);
         ask_open("its own", fd);
+        /* The open file alone does not keep its namespace, whose files would
+           soon be gone (ENOENT). */
+        if (open("/proc/self/ns/net", O_RDONLY | O_CLOEXEC) < 0) _exit(6);
         if (unshare(CLONE_NEWUSER | CLONE_NEWNET)) _exit(5);
         ask_open("left", fd);
         char now = allowed(path, W_OK, AT_EACCESS, 'w');

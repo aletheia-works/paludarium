@@ -2596,7 +2596,8 @@ pub(crate) fn open(
 }
 
 /// What the setting `entry` holds for the caller and who may write it;
-/// `None` for a directory.
+/// `None` for a directory. The lookup gives no file of `/proc/sys/net` to a
+/// caller without a network, so none comes here.
 fn setting(c: &Context<'_>, entry: Entry) -> Option<(Value, Writers)> {
     Some(match entry {
         Entry::Directory(_) => return None,

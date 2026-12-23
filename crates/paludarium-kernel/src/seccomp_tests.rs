@@ -630,6 +630,15 @@ fn notify_child(
     c
 }
 
+/// Waits until the thread `flag` is of blocks in a wait of the host.
+fn until_blocked(flag: &std::sync::atomic::AtomicBool) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    while !flag.load(std::sync::atomic::Ordering::SeqCst) {
+        assert!(std::time::Instant::now() < deadline, "never blocked");
+        std::thread::yield_now();
+    }
+}
+
 /// seccomp-notify: a listener's descriptor, receiving and answering the
 /// calls its filter sends, the checks of each request, `ADDFD`, the
 /// listener's close, and `SECCOMP_FILTER_FLAG_WAIT_KILLABLE_RECV`'s
@@ -692,6 +701,7 @@ fn seccomp_notify_receives_answers_and_adds_descriptors() {
     let fd = e.receive_fd(sock);
     let (turns, turns_rx) = std::sync::mpsc::sync_channel::<Turn>(1);
     let (done_tx, done) = std::sync::mpsc::sync_channel(1);
+    let child_blocked = std::sync::Arc::clone(c.k.inbox.blocked_flag());
     let worker = std::thread::spawn(move || notify_child(c, turns_rx, done_tx, parent, lowest));
     // The parent's side of turn `k`: the call it receives.
     let turn = |e: &mut Env, k: u64, show: fn(&mut Env, i64, i64, i64) -> String| {
@@ -835,9 +845,11 @@ fn seccomp_notify_receives_answers_and_adds_descriptors() {
     e.put(BUF, b"/\0");
     let path = e.call(2, [BUF, 0o10000000, 0, 0, 0, 0]);
     assert!(path >= 0);
+    // Each descriptor finds the child asleep, so it wakes for both: it is
+    // awake when the first is added.
+    until_blocked(&child_blocked);
     assert_eq!(e.add(fd, ADDFD, n.id, 1, path, 41, 0, 0), 41);
-    // Time for the child to sleep again.
-    std::thread::sleep(std::time::Duration::from_millis(20));
+    until_blocked(&child_blocked);
     e.close(path);
     let added = e.add(fd, ADDFD, n.id, 1, p0, 40, O_CLOEXEC, 0);
     let answer = e.answer(fd, n.id, 40, 0, 0);

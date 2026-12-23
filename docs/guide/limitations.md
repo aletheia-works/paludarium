@@ -382,9 +382,7 @@ still follow 7.0 and are moving to master
   has `attr`, whose `current` reads `unconfined` under AppArmor; there is
   none here. `wchan` is `0` for a waiting task too, where Linux names the
   kernel function it waits in for a reader that may read the task: there are
-  no kernel functions here to name. A system file named with more than one
-  slash in a row (`/proc//version`, `/proc/sysvipc//msg`) is `ENOENT`, where
-  Linux finds it; this is being implemented.
+  no kernel functions here to name.
   `vm/max_map_count` does not bound `mbind`: a policy
   that `mbind` gives part of a VMA does not split it in the mappings here
   (`numa_maps` shows the part), so the VMA counts once and the call is

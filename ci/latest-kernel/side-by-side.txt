@@ -2,8 +2,9 @@
 # a time: they take seconds and mostly sleep. Any other case runs alone. Add one only
 # if, in its guest, nothing it prints depends on what the whole machine shares (a
 # sysctl, a clock, keys, aio, pty or process numbers, a network namespace not its own,
-# what a link taken down tells of its state, which Linux updates once a second for the
-# whole machine) and nothing has to happen within less than about 200 ms.
+# what a veth end taken down tells of itself, its peer, their routes or neighbours, as
+# Linux finds a lost carrier for the whole machine at once, up to a second later) and
+# nothing has to happen within less than about 200 ms.
 linux::ip_minttl
 linux::ip_tclass
 linux::net_dev_syn_lost
@@ -21,9 +22,6 @@ linux::processes_routes
 linux::processes_socket_rcvlowat
 linux::tcp_shrink_window
 linux::veth_answers
-linux::veth_ipv6
-linux::veth_ipv6_traffic
-linux::veth_neigh
 linux::veth_traffic
 linux::veth_unreachable
 linux::veth_unreachable6

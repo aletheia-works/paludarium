@@ -1,4 +1,5 @@
 //! Kernel-owned event counters and readiness tickets. No host epoll is used.
+use crate::socket_memory::{self, HeldBytes, SocketMemory};
 use crate::syscalls::{Context, Outcome};
 use paludarium_host::{FileHandle, FileStat, WaitToken};
 use paludarium_types::Errno;
@@ -167,8 +168,23 @@ pub(crate) struct ReadinessHub {
     pub graph: Mutex<()>,
     /// What is due with no system call.
     pub deadlines: Arc<crate::deadlines::Deadlines>,
+    /// The memory limit the sockets' bytes count against, if there is one.
+    pub memory: std::sync::OnceLock<Arc<SocketMemory>>,
 }
 impl ReadinessHub {
+    /// Counts `bytes` a socket queues against the memory limit, until the
+    /// guard goes; `None` where they do not fit.
+    pub fn hold(&self, bytes: usize) -> Option<HeldBytes> {
+        match self.memory.get() {
+            Some(memory) => memory.hold(bytes),
+            None => Some(HeldBytes::default()),
+        }
+    }
+    /// [`Self::hold`] for what the running process sends: it ends where that
+    /// does not fit ([`socket_memory::over`]).
+    pub fn hold_sent(&self, bytes: usize) -> Result<HeldBytes, Errno> {
+        self.hold(bytes).ok_or_else(socket_memory::over)
+    }
     pub fn changed(&self) {
         self.token.notify();
     }

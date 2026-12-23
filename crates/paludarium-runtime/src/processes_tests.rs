@@ -275,6 +275,26 @@ fn writes_beyond_the_memory_limit_end_the_process_with_sigkill() {
     assert_eq!(run_with_memory(&code, None).unwrap(), ExitStatus::Exited(0));
 }
 #[test]
+fn the_bytes_a_socket_holds_count_against_the_memory_limit() {
+    // Sends `sends` datagrams of a byte to its own socketpair, then exits.
+    let sending = |sends: u32| {
+        let mut code = vec![
+            0xbf, 1, 0, 0, 0, 0xbe, 2, 0, 0, 0, 0x31, 0xd2, 0x4c, 0x8d, 0x54, 0x24, 0xf8, 0xb8, 53,
+            0, 0, 0, 0x0f, 0x05, 0xbb,
+        ];
+        code.extend_from_slice(&sends.to_le_bytes());
+        code.extend_from_slice(&[
+            0x85, 0xdb, 0x74, 0x19, 0x8b, 0x7c, 0x24, 0xf8, 0x48, 0x8d, 0x74, 0x24, 0xf8, 0xba, 1,
+            0, 0, 0, 0xb8, 1, 0, 0, 0, 0x0f, 0x05, 0xff, 0xcb, 0xeb, 0xe3,
+        ]);
+        code.extend_from_slice(&[0x31, 0xff, 0xb8, 60, 0, 0, 0, 0x0f, 0x05]);
+        code
+    };
+    // 768 bytes each, as Linux counts a buffer of one.
+    let more = loaded_pages(&sending(100)) - loaded_pages(&sending(0));
+    assert_eq!(more, (100 * 768u64).div_ceil(4096));
+}
+#[test]
 fn a_fork_shares_its_pages_and_an_execve_that_does_not_fit_fails_with_enomem() {
     let exit = [0x31, 0xff, 0xb8, 60, 0, 0, 0, 0x0f, 0x05];
     let loaded = loaded_pages(&touching(0, &exit));

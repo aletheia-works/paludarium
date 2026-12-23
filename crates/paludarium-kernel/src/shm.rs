@@ -307,8 +307,10 @@ impl crate::Kernel {
     /// now on, as Linux's `current`: the VMAs of segments it opens and
     /// closes, in any space, it stamps with that process's PID (its
     /// `tgid`) and the time. A process's PID stays as it is, so once, as the
-    /// thread starts, is enough.
+    /// thread starts, is enough. A send that did not fit the memory limit as
+    /// the process this thread ran before ended is not its own.
     pub fn enter_thread(&self, tid: u32) {
+        crate::socket_memory::take_over();
         paludarium_mmu::set_current_actor(Some(Arc::new(Actor {
             pid: self.pid_space(tid).keep(self.process().pid),
             host: Arc::clone(&self.host),

@@ -139,6 +139,7 @@ mod shmem_account;
 mod snmp;
 #[cfg(test)]
 mod sock_diag_tests;
+mod socket_memory;
 mod sockets;
 #[cfg(test)]
 mod superblock_flags_tests;
@@ -1071,6 +1072,13 @@ impl Drop for KernelFaults {
     }
 }
 
+/// Whether the thread's calls needed memory the session's limit had no room
+/// for: a page of `mem`, or what a socket holds of a send.
+fn ran_out_of_memory(mem: &AddressSpace) -> bool {
+    // Both are taken, so that neither is left for a later call.
+    socket_memory::take_over() | mem.take_out_of_memory()
+}
+
 /// Lists the thread's [`Usage`] in its thread group, once.
 fn register_usage(group: &ThreadGroup, tid: u32, account: &mut CpuAccount) {
     if !account.registered {
@@ -1640,6 +1648,13 @@ impl Kernel {
     /// ([`paludarium_mmu::AddressSpace::with_min_addr`]).
     pub fn mmap_min_addr(&self) -> paludarium_mmu::MinAddr {
         Arc::clone(&self.processes.sysctls.mmap_min_addr)
+    }
+    /// Counts what the sockets' buffers hold against `meter`, as the guest's
+    /// pages count ([`paludarium_mmu::AddressSpace::with_memory_meter`]). Set
+    /// before the first program runs.
+    pub fn count_sockets(&self, meter: Arc<paludarium_mmu::MemoryMeter>) {
+        let memory = Arc::new(socket_memory::SocketMemory::new(meter));
+        let _ = self.files.readiness.memory.set(memory);
     }
     /// The machine's `vm.max_map_count`, which the first program's address
     /// space looks at as every later one does
@@ -2260,8 +2275,9 @@ impl Kernel {
         self.publish(thread.tid, &thread.state, mem);
         // A write found no memory under the session's limit: the process
         // ends by SIGKILL, as the cgroup OOM killer ends one, before it can
-        // see the failed write as a fault or EFAULT.
-        if mem.take_out_of_memory() {
+        // see the failed write as a fault or EFAULT. So does a send whose
+        // bytes a socket had no memory for.
+        if ran_out_of_memory(mem) {
             return self.end_for_memory(thread, mem);
         }
         self.sync_actions(thread);
@@ -2373,6 +2389,10 @@ impl Kernel {
             };
             let _walks = page_cache::WalkScope::new();
             io_uring::run_task_work(&mut ctx);
+            // What it wrote or sent may not have fitted either.
+            if ran_out_of_memory(mem) {
+                return self.end_for_memory(thread, mem);
+            }
         }
         let mut delivered = false;
         // Whether a signal was taken and dropped here with no handler run.

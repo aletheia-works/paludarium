@@ -83,7 +83,9 @@ pub struct Limits {
     /// `fork` shares until a write copies it. A write beyond it ends the
     /// process that made it with `SIGKILL`, as the OOM killer does, and an
     /// `execve` that does not fit fails with `ENOMEM`.
-    /// File contents and pipe and socket buffers are not counted.
+    /// The bytes waiting in `AF_UNIX` sockets count too, and a send that
+    /// does not fit ends its process the same way. File contents and the
+    /// buffers of pipes and of other sockets are not counted.
     pub memory: Option<u64>,
 }
 
@@ -465,6 +467,9 @@ impl Session {
         }
         .with_min_addr(kernel.mmap_min_addr())
         .with_max_map_count(kernel.max_map_count());
+        if let Some(meter) = mem.memory_meter() {
+            kernel.count_sockets(meter);
+        }
         // As `load` finds an interpreter, whose mappings hold its file.
         let image = load_with(&*fs, &loaded, &start, &mut mem, &mut |name| {
             let path = kernel.first_interpreter(name)?;

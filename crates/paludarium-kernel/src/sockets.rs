@@ -2,7 +2,9 @@
 //! `O_ASYNC` sends. Buffers and peer lifetime belong to the Kernel.
 use crate::events::{CLOEXEC, IN, NONBLOCK, OUT, PRI, ReadinessHub};
 use crate::fasync::{FileOwner, Notice, O_ASYNC, Reason, Registration};
+use crate::socket_memory::HeldBytes;
 use crate::syscalls::{Context, Outcome};
+use paludarium_host::net::fit;
 use paludarium_host::{FileHandle, FileStat};
 use paludarium_types::Errno;
 use paludarium_types::GuestAddr;
@@ -3982,6 +3984,9 @@ struct Charge {
     sent: Arc<AtomicUsize>,
     size: usize,
     hub: Arc<ReadinessHub>,
+    /// What it takes of the memory limit, as the socket allocates with
+    /// `GFP_KERNEL_ACCOUNT`.
+    _held: HeldBytes,
 }
 impl Drop for Charge {
     /// The sender may send again (`sock_wfree`).
@@ -4843,13 +4848,15 @@ impl SocketPairEnd {
     }
     /// Charges this end's send buffer `size` bytes for a message or part
     /// it sends, until that goes.
-    fn charge(&self, size: usize) -> Charge {
+    fn charge(&self, size: usize) -> Result<Charge, Errno> {
+        let held = self.pair.hub.hold_sent(size)?;
         self.sent.fetch_add(size, Ordering::SeqCst);
-        Charge {
+        Ok(Charge {
             sent: Arc::clone(&self.sent),
             size,
             hub: Arc::clone(&self.pair.hub),
-        }
+            _held: held,
+        })
     }
     /// Whether this socket end may send as `poll` sees it, as Linux's
     /// `unix_writable`: a quarter of its send buffer holds what it has sent
@@ -5571,6 +5578,8 @@ impl SocketPairEnd {
             }
         }
         Self::consumed(own, message.len);
+        fit(&mut own.bytes);
+        fit(&mut own.writes);
         sides[1 - self.side].wake_output();
         self.pair.hub.changed();
         let mut received = Received {
@@ -5780,6 +5789,10 @@ impl SocketPairEnd {
                 }
             }
             own.pipe_take(received.count + dropped);
+        } else {
+            let own = &mut sides[self.side];
+            fit(&mut own.bytes);
+            fit(&mut own.writes);
         }
         Self::consumed(&mut sides[self.side], received.count);
         if full || consumed_write {
@@ -5982,6 +5995,12 @@ impl Drop for SocketPairEnd {
             .iter_mut()
             .filter_map(|write| write.charge.take())
             .collect();
+        // So does the memory of a socket's; a pipe's next reader finds what
+        // its last one left.
+        if !self.is_pipe() {
+            sides[self.side].bytes = VecDeque::new();
+            sides[self.side].writes = VecDeque::new();
+        }
         drop(sides);
         self.pair.hub.changed();
         for notice in notice {
@@ -6474,11 +6493,16 @@ impl SocketPairEnd {
         if own.writes.is_empty() {
             return None;
         }
-        own.bytes.clear();
+        own.bytes = VecDeque::new();
         own.pipe_bufs.clear();
         own.wake_input();
         own.wake_output();
-        Some(own.writes.drain(..).map(|write| write.passed).collect())
+        Some(
+            std::mem::take(&mut own.writes)
+                .into_iter()
+                .map(|write| write.passed)
+                .collect(),
+        )
     }
     /// A datagram `sender` sent joins this end's queue, unless reading is
     /// shut down (`EPIPE`), it passes descriptors this end refuses
@@ -6516,6 +6540,8 @@ impl SocketPairEnd {
             return Err(Errno::EAGAIN);
         }
         let credentials = from.credentials(sender_passes || passes(own));
+        // First what the memory limit has room for.
+        let taken = sender.charge(charge)?;
         own.bytes
             .try_reserve(buf.len())
             .map_err(|_| Errno::ENOMEM)?;
@@ -6530,7 +6556,7 @@ impl SocketPairEnd {
             peeked: false,
             sent: self.pair.sent_at(own),
             from: address,
-            charge: Some(sender.charge(charge)),
+            charge: Some(taken),
         });
         drop(sides);
         if sockets {
@@ -6696,6 +6722,8 @@ impl SocketPairEnd {
                 return Err(Errno::EPERM);
             }
             let kept = &buf[..keep];
+            // A trimmed sk_buff keeps its truesize.
+            let taken = self.charge(truesize(buf.len()))?;
             peer.bytes
                 .try_reserve(kept.len())
                 .map_err(|_| Errno::ENOMEM)?;
@@ -6710,8 +6738,7 @@ impl SocketPairEnd {
                 peeked: false,
                 sent: self.pair.sent_at(peer),
                 from: from.clone(),
-                // A trimmed sk_buff keeps its truesize.
-                charge: Some(self.charge(truesize(buf.len()))),
+                charge: Some(taken),
             });
             self.pair.hub.changed();
             return Ok((buf.len(), false));
@@ -6777,11 +6804,33 @@ impl SocketPairEnd {
         if count > 0 && !passed.is_empty() && peer.refuses_rights {
             return Err(Errno::EPERM);
         }
-        peer.bytes.try_reserve(count).map_err(|_| Errno::ENOMEM)?;
-        peer.writes
-            .try_reserve(count.div_ceil(part))
-            .map_err(|_| Errno::ENOMEM)?;
+        // A pipe's all at once; a socket's parts as each is charged.
+        if pipe {
+            peer.bytes.try_reserve(count).map_err(|_| Errno::ENOMEM)?;
+            peer.writes
+                .try_reserve(count.div_ceil(part))
+                .map_err(|_| Errno::ENOMEM)?;
+        }
+        let mut went = 0;
         for chunk in buf[..count].chunks(part) {
+            let charge = if pipe {
+                None
+            } else {
+                // The parts before one the memory limit has no room for
+                // have gone.
+                match self.charge(stream_truesize(chunk.len())) {
+                    Ok(charge) => Some(charge),
+                    Err(error) if went == 0 => return Err(error),
+                    Err(_) => break,
+                }
+            };
+            if peer.bytes.try_reserve(chunk.len()).is_err() || peer.writes.try_reserve(1).is_err() {
+                if went == 0 {
+                    return Err(Errno::ENOMEM);
+                }
+                break;
+            }
+            went += chunk.len();
             // Additional bytes wake a readable peer's poll callback as well.
             peer.wake_input();
             peer.bytes.extend(chunk.iter().copied());
@@ -6793,7 +6842,7 @@ impl SocketPairEnd {
                 peeked: false,
                 sent: None,
                 from: from.clone(),
-                charge: (!pipe).then(|| self.charge(stream_truesize(chunk.len()))),
+                charge,
             });
         }
         if let Some((merged, new)) = placed {
@@ -6801,7 +6850,7 @@ impl SocketPairEnd {
         }
         let waited = std::mem::take(&mut peer.waiting_data);
         self.pair.hub.changed();
-        Ok((count, waited))
+        Ok((went, waited))
     }
     /// Queues `byte` as the peer's out-of-band byte, after the stream's
     /// data, as Linux's `queue_oob`: an earlier one still unread becomes
@@ -6874,6 +6923,7 @@ impl SocketPairEnd {
         if !passed.is_empty() && peer.refuses_rights {
             return Err(Errno::EPERM);
         }
+        let charge = self.charge(truesize(1))?;
         peer.bytes.try_reserve(1).map_err(|_| Errno::ENOMEM)?;
         peer.writes.try_reserve(1).map_err(|_| Errno::ENOMEM)?;
         for write in &mut peer.writes {
@@ -6891,7 +6941,7 @@ impl SocketPairEnd {
             peeked: false,
             sent: None,
             from,
-            charge: Some(self.charge(truesize(1))),
+            charge: Some(charge),
         });
         let waited = std::mem::take(&mut peer.waiting_data);
         self.pair.hub.changed();
@@ -6980,6 +7030,74 @@ mod events_tests {
         // A plain read reads on across parts.
         let mut buf = vec![0; 200_000];
         assert_eq!(b.receive(&mut buf, true, false).unwrap().count, 100_000);
+    }
+    /// Room set aside for what waits for `end`'s reader.
+    fn room(end: &SocketPairEnd) -> (usize, usize) {
+        let sides = end.lock_sides();
+        let side = &sides[end.side];
+        (side.bytes.capacity(), side.writes.capacity())
+    }
+    #[test]
+    fn a_send_the_memory_limit_refuses_sets_nothing_aside() {
+        for kind in [SOCK_STREAM, SOCK_DGRAM, SOCK_SEQPACKET] {
+            let hub = Arc::new(ReadinessHub::default());
+            let meter = Arc::new(paludarium_mmu::MemoryMeter::new(0));
+            let memory = crate::socket_memory::SocketMemory::new(meter);
+            assert!(hub.memory.set(Arc::new(memory)).is_ok());
+            let [a, b] = SocketPairEnd::pair(kind, hub).unwrap();
+            let (bytes, mut passed) = ([7; 4000], Passed::new());
+            let sent = if kind == SOCK_DGRAM {
+                b.enqueue(&a, &bytes, 4000, &mut passed, &Sender::default(), None)
+            } else {
+                a.send(&bytes, &mut passed, &Sender::default())
+            };
+            assert_eq!(sent, Err(Errno::ENOMEM), "{kind}");
+            assert!(crate::socket_memory::take_over());
+            assert_eq!(room(&b), (0, 0), "{kind}");
+        }
+    }
+    #[test]
+    fn a_closed_socket_keeps_no_memory_for_what_it_never_read() {
+        for kind in [SOCK_STREAM, SOCK_DGRAM, SOCK_SEQPACKET] {
+            let [a, b] = SocketPairEnd::pair(kind, Arc::default()).unwrap();
+            send(&a, &[7; 4000]);
+            assert!(room(&b).0 >= 4000);
+            drop(b);
+            let sides = a.lock_sides();
+            let gone = &sides[1 - a.side];
+            assert_eq!((gone.bytes.capacity(), gone.writes.capacity()), (0, 0));
+        }
+    }
+    #[test]
+    fn a_drained_socket_keeps_little_memory() {
+        for (kind, len) in [
+            (SOCK_STREAM, 1000),
+            (SOCK_DGRAM, 8000),
+            (SOCK_SEQPACKET, 8000),
+        ] {
+            let [a, b] = SocketPairEnd::pair(kind, Arc::default()).unwrap();
+            // As many as wait at once.
+            let bytes = vec![7; len];
+            let send = || a.send(&bytes, &mut Passed::new(), &Sender::default());
+            let count = std::iter::from_fn(|| send().ok()).count();
+            assert!(count * len > 2 * 4 * 4096, "{kind}: {count}");
+            let most = 4 * 4096;
+            assert!(room(&b).0 >= count * len);
+            let mut buf = vec![0; len];
+            for left in (0..count).rev() {
+                assert_eq!(b.receive(&mut buf, true, false).unwrap().count, len);
+                let (bytes, writes) = room(&b);
+                let held = 4 * left * len + most;
+                assert!(bytes <= held, "{kind} {left}: {bytes}");
+                let held = 4 * left * size_of::<Write>() + most;
+                assert!(
+                    writes * size_of::<Write>() <= held,
+                    "{kind} {left}: {writes}"
+                );
+            }
+            let (bytes, writes) = room(&b);
+            assert!(bytes <= 4096 && writes * size_of::<Write>() <= 4096);
+        }
     }
     #[test]
     fn a_message_is_stamped_as_sent_or_as_first_read() {

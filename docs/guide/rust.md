@@ -49,13 +49,13 @@ fn main() -> Result<(), paludarium::Error> {
   `clone` and `fork` beyond it fail with `EAGAIN`). The guest's own
   `/proc/sys/kernel/threads-max` (32768 at first) holds as well, and the
   smaller of the two applies. `with_open_files(n)`
-  caps `RLIMIT_NOFILE` at `n`, as Linux's `fs.nr_open`, so opening more
-  files fails with `EMFILE`. `with_memory(n)` lets the guest have at most `n`
-  bytes of memory, as a cgroup's `memory.max`: a write beyond it ends the
-  process with `SIGKILL`, as the OOM killer does, and an `execve` that does
-  not fit fails with `ENOMEM` (the field's documentation gives what
-  counts). They set the fields `tasks`, `open_files` and `memory`, where `None`
-  adds no limit.
+  caps `RLIMIT_NOFILE` at `n`, as Linux's `fs.nr_open`, so opening more files
+  fails with `EMFILE`. `with_memory(n)` lets the guest have at most `n` bytes
+  of memory, as a cgroup's `memory.max`: a write or an `AF_UNIX` send beyond
+  it ends the process with `SIGKILL`, as the OOM killer does, and an `execve`
+  that does not fit fails with `ENOMEM` (the field's documentation gives what
+  counts). They set the fields `tasks`, `open_files` and `memory`, where
+  `None` adds no limit.
 - `network` is `None` by default: the guest has no network.
   `with_network(policy)` sets it to a `NetworkPolicy`, built with
   `NetworkPolicy::new()` and `allow(entry)` for each destination

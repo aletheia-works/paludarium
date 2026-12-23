@@ -11,7 +11,8 @@
 //!   --report-enosys   list the unimplemented system calls the guest called
 //!   --max-tasks N     at most N threads and unreaped processes (EAGAIN)
 //!   --max-open-files N  cap RLIMIT_NOFILE at N, as fs.nr_open (EMFILE)
-//!   --max-memory N[K|M|G|T]  at most N bytes of guest memory, as memory.max
+//!   --max-memory N[K|M|G|T]  at most N bytes of guest memory and of what
+//!                     waits in its AF_UNIX sockets, as memory.max
 //!   --allow-net HOST[:PORT]  let the guest connect to HOST over TCP, and
 //!                     resolve it (repeatable; no network without it)
 //! ```

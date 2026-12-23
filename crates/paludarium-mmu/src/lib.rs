@@ -1608,7 +1608,8 @@ impl Access {
 
 /// The guest memory of a session, as a cgroup's `memory.current` against
 /// its `memory.max`: a page frame counts from its first write until the last
-/// address space holding it lets it go, once however many share it.
+/// address space holding it lets it go, once however many share it; and so
+/// do the bytes the kernel holds for the guest elsewhere ([`Self::take`]).
 #[derive(Debug)]
 pub struct MemoryMeter {
     max: u64,
@@ -1616,7 +1617,7 @@ pub struct MemoryMeter {
 }
 
 impl MemoryMeter {
-    /// A meter allowing `max` bytes of page frames.
+    /// A meter allowing `max` bytes.
     #[must_use]
     pub const fn new(max: u64) -> Self {
         MemoryMeter {
@@ -1625,24 +1626,35 @@ impl MemoryMeter {
         }
     }
 
-    /// The bytes of page frames it allows.
+    /// The bytes it allows.
     #[must_use]
     pub const fn max(&self) -> u64 {
         self.max
     }
 
-    /// The bytes of page frames held now.
+    /// The bytes held now.
     #[must_use]
     pub fn used(&self) -> u64 {
         self.used.load(Ordering::SeqCst)
     }
 
     fn charge(&self) -> bool {
+        self.take(PAGE_SIZE)
+    }
+
+    /// Counts `bytes` more, unless they do not fit; whether they did.
+    #[must_use]
+    pub fn take(&self, bytes: u64) -> bool {
         self.used
             .try_update(Ordering::SeqCst, Ordering::SeqCst, |used| {
-                used.checked_add(PAGE_SIZE).filter(|&used| used <= self.max)
+                used.checked_add(bytes).filter(|&used| used <= self.max)
             })
             .is_ok()
+    }
+
+    /// Counts `bytes` no more.
+    pub fn give(&self, bytes: u64) {
+        self.used.fetch_sub(bytes, Ordering::SeqCst);
     }
 }
 

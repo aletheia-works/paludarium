@@ -5398,6 +5398,11 @@ fn wait(
     let mut fresh = true;
     let mut ran = false;
     let result = loop {
+        // A send of its own that the memory limit had no room for ends its
+        // process, which waits for no more.
+        if crate::socket_memory::is_over() {
+            break Err(Errno(4)); // EINTR
+        }
         let ticket = c.files.readiness.token.value();
         crate::signalfd::waiting(c);
         if run_waiting(c, file, ring, wanted) {

@@ -185,6 +185,22 @@ impl State {
         room
     }
 }
+/// Gives back the storage `queue` has far more of than what it holds needs:
+/// all past a page of an empty one, and past twice what is held where that
+/// is less than a quarter of it. Its bytes are counted as what it holds, so
+/// what it keeps besides is no more than a few times that.
+pub fn fit<T>(queue: &mut VecDeque<T>) {
+    const PAGE: usize = 4096;
+    let page = PAGE / size_of::<T>().max(1);
+    if queue.capacity() <= page {
+        return;
+    }
+    if queue.is_empty() {
+        *queue = VecDeque::new();
+    } else if queue.capacity() / 4 > queue.len().max(page) {
+        queue.shrink_to(2 * queue.len().max(page));
+    }
+}
 impl Stream {
     /// A stream connecting to `peer`, for a driver to take.
     #[must_use]

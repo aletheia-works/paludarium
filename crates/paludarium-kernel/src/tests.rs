@@ -15145,6 +15145,54 @@ mod io_uring {
         assert_eq!(f.ret(426, &[r.fd, n, 0, 0]), n);
     }
 
+    /// A send past the memory limit ends its process before it runs again,
+    /// as the ring submits it and as task work after what it waited for.
+    #[test]
+    fn a_send_past_the_memory_limit_ends_its_process() {
+        const LINK: u8 = 1 << 2;
+        for waits in [false, true] {
+            let mut f = fixture();
+            let meter = Arc::new(paludarium_mmu::MemoryMeter::new(100));
+            f.kernel.count_sockets(Arc::clone(&meter));
+            let r = ring(&mut f);
+            let (read, write) = a_pipe(&mut f, DATA + 0x300);
+            assert_eq!(f.ret(53, &[1, 1, 0, DATA + 0x340]), 0);
+            let mut send = sqe(26, 2);
+            send[4..8].copy_from_slice(&u32_at(&f, DATA + 0x340).to_le_bytes());
+            send[16..24].copy_from_slice(&DATA.to_le_bytes());
+            send[24..28].copy_from_slice(&1000u32.to_le_bytes());
+            let next = if waits {
+                let mut poll = poll_add(1, read, 1, 0);
+                poll[1] = LINK;
+                submit_only(&mut f, &r, &[poll, send]);
+                f.call(1, &[write, DATA, 1])
+            } else {
+                push(&mut f, &r, 0, &send);
+                f.call(426, &[r.fd, 1, 0, 0])
+            };
+            assert_eq!(next, Next::Exit(ExitStatus::Signaled(9)), "{waits}");
+            assert_eq!(meter.used(), 0);
+        }
+    }
+
+    /// Nor does it wait for more completions than the send gives.
+    #[test]
+    fn a_send_past_the_memory_limit_ends_its_wait_for_completions() {
+        const GETEVENTS: u64 = 1;
+        let mut f = fixture();
+        let meter = Arc::new(paludarium_mmu::MemoryMeter::new(100));
+        f.kernel.count_sockets(Arc::clone(&meter));
+        let r = ring(&mut f);
+        assert_eq!(f.ret(53, &[1, 1, 0, DATA + 0x340]), 0);
+        let mut send = sqe(26, 2);
+        send[4..8].copy_from_slice(&u32_at(&f, DATA + 0x340).to_le_bytes());
+        send[16..24].copy_from_slice(&DATA.to_le_bytes());
+        send[24..28].copy_from_slice(&1000u32.to_le_bytes());
+        push(&mut f, &r, 0, &send);
+        let next = f.call(426, &[r.fd, 1, 2, GETEVENTS, 0, 0]);
+        assert_eq!(next, Next::Exit(ExitStatus::Signaled(9)));
+    }
+
     #[test]
     fn task_work_completes_after_the_submission() {
         const TW: u32 = 1 << 4;

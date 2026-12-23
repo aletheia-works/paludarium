@@ -468,6 +468,11 @@ impl Fixture {
         }
     }
     fn ret(&mut self, n: u64, args: [u64; 6]) -> u64 {
+        assert_eq!(self.next(n, args), Next::Resume);
+        self.thread.cpu.gpr[reg::RAX]
+    }
+    /// What comes after a call.
+    fn next(&mut self, n: u64, args: [u64; 6]) -> Next {
         self.thread.cpu.gpr[reg::RAX] = n;
         for (r, v) in [reg::RDI, reg::RSI, reg::RDX, reg::R10, reg::R8, reg::R9]
             .into_iter()
@@ -475,15 +480,13 @@ impl Fixture {
         {
             self.thread.cpu.gpr[r] = v;
         }
-        let next = self.kernel.handle(
+        self.kernel.handle(
             &mut self.thread,
             &self.mem,
             ExitReason::Syscall {
                 rip: GuestAddr(DATA + 0x3000),
             },
-        );
-        assert_eq!(next, Next::Resume);
-        self.thread.cpu.gpr[reg::RAX]
+        )
     }
     fn event(&mut self, value: u32) -> u64 {
         self.ret(290, [value as u64, 0x800, 0, 0, 0, 0])
@@ -10473,3 +10476,6 @@ fn an_epoll_lists_a_host_connection_at_the_time_its_bytes_came() {
         assert_eq!((f.data(), second), (1, 2), "watched first: {watched_first}");
     }
 }
+
+#[path = "socket_memory_tests.rs"]
+mod socket_memory_tests;

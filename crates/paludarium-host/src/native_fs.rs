@@ -1348,19 +1348,36 @@ impl HostFs for NativeFs {
         let _held = lock
             .as_ref()
             .map(|l| l.lock().unwrap_or_else(PoisonError::into_inner));
-        if d {
-            return self.root.remove_dir(path(p)?).map_err(err);
-        }
-        self.root.remove_file(path(p)?).map_err(|error| {
-            // Only Linux says so itself (macOS gives EPERM).
-            if self
-                .metadata(p, false)
-                .is_ok_and(|s| s.mode & 0o170_000 == 0o040_000)
+        let removed = if d {
+            self.root.remove_dir(path(p)?)
+        } else {
+            self.root.remove_file(path(p)?)
+        };
+        removed.map_err(|error| {
+            // Linux says itself what is of the wrong kind. For a directory
+            // to unlink macOS gives EPERM, whether or not the one above
+            // lets anything be removed, which Linux finds first; Windows
+            // has one ERROR_ACCESS_DENIED.
+            #[cfg(not(target_os = "linux"))]
             {
-                Errno::EISDIR
-            } else {
-                err(error)
+                let unclear = if cfg!(windows) {
+                    true
+                } else {
+                    !d && error.raw_os_error() == Some(1) // EPERM
+                };
+                match self.metadata(p, false).map(|s| is_directory(&s)) {
+                    Ok(true) if unclear && !d => {
+                        #[cfg(target_os = "macos")]
+                        if let Err(refused) = self.changes_names_beside(p) {
+                            return refused;
+                        }
+                        return Errno::EISDIR;
+                    }
+                    Ok(false) if unclear && d => return Errno::ENOTDIR,
+                    _ => {}
+                }
             }
+            err(error)
         })
     }
     fn link(&self, a: &[u8], b: &[u8]) -> Result<(), Errno> {
@@ -1413,13 +1430,24 @@ impl HostFs for NativeFs {
         let _held = lock
             .as_ref()
             .map(|l| l.lock().unwrap_or_else(PoisonError::into_inner));
+        // `a` is in `b`, which is then not empty: Linux finds it first.
+        #[cfg(not(target_os = "linux"))]
+        if a.strip_prefix(b).is_some_and(|rest| rest.starts_with(b"/")) {
+            self.metadata(a, false)?;
+            return Err(Errno(39)); // ENOTEMPTY
+        }
+        #[cfg(windows)]
+        if self.rename_ends_before(a, b)? {
+            return Ok(());
+        }
         self.root
             .rename(path(a)?, &self.root, path(b)?)
             .map_err(err)
     }
     /// The host's own `renameat2` (Linux) or `renameatx_np` (macOS), on the
     /// final names in their parent directories, which are opened within the
-    /// mount. Other hosts have neither flag (`EINVAL`).
+    /// mount. Other hosts have neither flag (`EINVAL`), which Linux finds
+    /// after a name that is missing (`ENOENT`) or in the way (`EEXIST`).
     fn rename_with(&self, a: &[u8], b: &[u8], flags: u32) -> Result<(), Errno> {
         if flags == 0 {
             return self.rename(a, b);
@@ -1452,8 +1480,12 @@ impl HostFs for NativeFs {
         }
         #[cfg(not(any(target_os = "linux", target_os = "android", target_vendor = "apple")))]
         {
-            let _ = (a, b);
-            Err(Errno::EINVAL)
+            self.metadata(a, false)?;
+            match (flags, self.metadata(b, false)) {
+                (1, Ok(_)) => Err(Errno::EEXIST),
+                (2, Err(error)) => Err(error),
+                _ => Err(Errno::EINVAL),
+            }
         }
     }
     fn read_dir(&self, p: &[u8]) -> Result<Vec<DirectoryEntry>, Errno> {
@@ -1491,6 +1523,56 @@ impl HostFs for NativeFs {
                 })
             })
             .collect()
+    }
+}
+#[cfg(not(target_os = "linux"))]
+fn is_directory(stat: &FileStat) -> bool {
+    stat.mode & 0o170_000 == 0o040_000
+}
+#[cfg(target_os = "macos")]
+impl NativeFs {
+    /// Whether the directory `p` is in lets its names be removed, or why
+    /// not.
+    fn changes_names_beside(&self, p: &[u8]) -> Result<(), Errno> {
+        use rustix::fs::{Access, AtFlags};
+        let relative = path(p)?;
+        let above = match relative.parent().filter(|p| !p.as_os_str().is_empty()) {
+            Some(parent) => self.root.open_dir(parent),
+            None => self.root.try_clone(),
+        }
+        .map_err(err)?;
+        rustix::fs::accessat(
+            &above,
+            ".",
+            Access::WRITE_OK | Access::EXEC_OK,
+            AtFlags::EACCESS,
+        )
+        .map_err(|e| err(e.into()))
+    }
+}
+#[cfg(windows)]
+impl NativeFs {
+    /// Whether a rename of `a` to `b` has nothing to do, as the two name one
+    /// file, or the error Linux finds in what they are: Windows would take
+    /// `a` away for the first, and tells the others apart by no error of
+    /// their own.
+    fn rename_ends_before(&self, a: &[u8], b: &[u8]) -> Result<bool, Errno> {
+        let (Ok(old), Ok(new)) = (self.metadata(a, false), self.metadata(b, false)) else {
+            return Ok(false);
+        };
+        if a == b {
+            return Ok(true);
+        }
+        // One name in another case is one the host renames.
+        let lower = |p: &[u8]| String::from_utf8_lossy(p).to_lowercase();
+        if old.links > 1 && old.inode != 0 && old.inode == new.inode && lower(a) != lower(b) {
+            return Ok(true);
+        }
+        match (is_directory(&old), is_directory(&new)) {
+            (true, false) => Err(Errno::ENOTDIR),
+            (false, true) => Err(Errno::EISDIR),
+            _ => Ok(false),
+        }
     }
 }
 fn cap_stat(m: cap_std::fs::Metadata) -> Result<FileStat, Errno> {
@@ -2130,9 +2212,67 @@ mod files_tests {
             assert_eq!((size(b"b"), size(b"d/c")), (Ok(3), Ok(0)));
             assert_eq!(x.fs().rename_with(b"b", b"e", 2), Err(Errno::ENOENT));
         } else {
-            assert_eq!(x.fs().rename_with(b"a", b"b", 1), Err(Errno::EINVAL));
-            assert_eq!(x.fs().rename_with(b"a", b"c", 2), Err(Errno::EINVAL));
+            assert_eq!(x.fs().rename_with(b"a", b"b", 1), Err(Errno::EEXIST));
+            assert_eq!(x.fs().rename_with(b"a", b"c", 1), Err(Errno::EINVAL));
+            assert_eq!(x.fs().rename_with(b"a", b"b", 2), Err(Errno::EINVAL));
+            assert_eq!(x.fs().rename_with(b"a", b"c", 2), Err(Errno::ENOENT));
+            assert_eq!(x.fs().rename_with(b"c", b"a", 1), Err(Errno::ENOENT));
         }
+    }
+    /// What a rename and a removal find in the names' files is Linux's
+    /// error, and two names of one file both stay, whatever the host says.
+    #[test]
+    fn names_of_the_wrong_kind_are_refused_as_on_linux() {
+        let x = Fixture::new();
+        let fs = x.fs();
+        fs.open(b"f", 66, 0o600).unwrap().write(b"abc").unwrap();
+        fs.mkdir(b"d", 0o755).unwrap();
+        fs.mkdir(b"e", 0o755).unwrap();
+        fs.open(b"d/in", 66, 0o600).unwrap();
+        fs.link(b"f", b"link").unwrap();
+        for (from, to, out) in [
+            (&b"f"[..], &b"e"[..], Err(Errno::EISDIR)),
+            (b"e", b"f", Err(Errno::ENOTDIR)),
+            (b"d/in", b"d", Err(Errno(39))),
+            (b"none", b"e", Err(Errno::ENOENT)),
+            (b"f", b"link", Ok(())),
+            (b"f", b"f", Ok(())),
+            (b"e", b"e", Ok(())),
+        ] {
+            let names = [from, b" ", to].concat();
+            assert_eq!(fs.rename(from, to), out, "{}", names.escape_ascii());
+        }
+        assert_eq!(fs.unlink(b"e", false), Err(Errno::EISDIR));
+        assert_eq!(fs.unlink(b"f", true), Err(Errno::ENOTDIR));
+        for name in [&b"f"[..], b"link"] {
+            assert_eq!(
+                fs.metadata(name, false).map(|s| (s.size, s.links)),
+                Ok((3, 2))
+            );
+        }
+        fs.rename(b"f", b"F").unwrap();
+        fs.rename(b"F", b"new").unwrap();
+        assert!(fs.metadata(b"f", false).is_err());
+        fs.rename(b"new", b"link").unwrap();
+        fs.unlink(b"link", false).unwrap();
+    }
+    /// A directory that lets nothing in it be removed is what Linux finds
+    /// first, whatever the name is.
+    #[cfg(unix)]
+    #[test]
+    fn a_directory_that_refuses_a_removal_is_found_before_its_file() {
+        use std::os::unix::fs::PermissionsExt;
+        let x = Fixture::new();
+        x.fs().mkdir(b"d", 0o755).unwrap();
+        x.fs().mkdir(b"d/in", 0o755).unwrap();
+        let shut = x.base.join("root/d");
+        let mode = |mode| std::fs::set_permissions(&shut, PermissionsExt::from_mode(mode)).unwrap();
+        mode(0o555);
+        // Root may write there all the same.
+        let root = std::fs::write(shut.join("probe"), b"").is_ok();
+        let out = x.fs().unlink(b"d/in", false);
+        mode(0o755);
+        assert_eq!(out, Err(if root { Errno::EISDIR } else { Errno(13) }));
     }
     #[test]
     fn native_error_namespace() {

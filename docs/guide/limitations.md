@@ -1293,7 +1293,8 @@ still follow 7.0 and are moving to master
   Before the walk, master writes each conditional jump whose way the
   numbers in registers tell as a plain one (of 0 where it is never
   taken), so the explanation lists it as `goto` and it is no branch. It
-  follows only numbers moved in, copied, and added, subtracted or anded
+  follows only numbers moved in, copied (with the sign extended or not),
+  and added, subtracted or anded
   with a number (and two known registers anded); a call leaves R0 to R5
   unknown, a function starts with none known, an atomic operation makes
   only the register it writes unknown, and it decides only on values

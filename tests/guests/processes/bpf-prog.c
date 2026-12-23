@@ -3849,6 +3849,95 @@ static int case_explained(void) {
     EXPLAINED("a length anded by a register", MOV_REG(6, 1), ST_DW(10, -8, 5), MOV(7, 8), CALL(7),
               JEQ(0, 3, 1), MOV(8, 0), MOV_REG(1, 6), MOV(2, 0), MOV_REG(3, 10), ADD(3, -8), MOV(4, 15),
               I(0x5f, 4, 7, 0, 0), CALL(26), LDX_DW(2, 10, -8), LDX_W(0, 2, 0), MOV(0, 0), EXIT());
+    EXPLAINED_MAPS("a map's value put over a kept pointer by a function", MOV_REG(8, 1),
+                   ST_DW(10, -40, 0), I(0x18, 1, 1, 0, array), I(0, 0, 0, 0, 0), MOV_REG(2, 10),
+                   ADD(2, -40), CALL(1), I(0x55, 0, 0, 2, 0), MOV(0, 0), EXIT(), MOV_REG(9, 0),
+                   ST_DW(10, -32, 1), ST_DW(10, -8, 5), MOV_REG(3, 10), ADD(3, -8), STX_DW(10, 3, -16),
+                   MOV_REG(1, 10), ADD(1, -16), MOV_REG(2, 9), I(0x85, 0, 1, 0, 11), CALL(7),
+                   JEQ(0, 3, 1), MOV(7, 0), LDX_DW(4, 10, -16), ST_DW(4, 0, 9), LDX_DW(5, 10, -8),
+                   ST_DW(10, -8, 6), LDX_DW(2, 10, -8), LDX_W(0, 2, 0), MOV(0, 0), EXIT(),
+                   STX_DW(1, 2, 0), MOV(0, 7), EXIT());
+    EXPLAINED_MAPS("a map's value beside a kept pointer", MOV_REG(8, 1), ST_DW(10, -40, 0),
+                   I(0x18, 1, 1, 0, array), I(0, 0, 0, 0, 0), MOV_REG(2, 10), ADD(2, -40), CALL(1),
+                   I(0x55, 0, 0, 2, 0), MOV(0, 0), EXIT(), MOV_REG(9, 0), ST_DW(10, -32, 1),
+                   ST_DW(10, -8, 5), MOV_REG(3, 10), ADD(3, -8), STX_DW(10, 3, -16), STX_DW(10, 9, -24),
+                   CALL(7), JEQ(0, 3, 1), MOV(7, 0), LDX_DW(4, 10, -24), LDX_DW(5, 4, 0),
+                   ST_DW(10, -8, 6), LDX_DW(2, 10, -8), LDX_W(0, 2, 0), MOV(0, 0), EXIT());
+    EXPLAINED("written through the kept pointer", ST_DW(10, -32, 1), ST_DW(10, -8, 5), MOV_REG(3, 10),
+              ADD(3, -8), STX_DW(10, 3, -16), CALL(7), JEQ(0, 3, 1), MOV(7, 0), LDX_DW(4, 10, -16),
+              ST_DW(4, 0, 9), LDX_DW(2, 10, -8), LDX_W(0, 2, 0), MOV(0, 0), EXIT());
+    EXPLAINED("kept on one way only, fp-8, written", ST_DW(10, -32, 1), ST_DW(10, -8, 5),
+              ST_DW(10, -16, 1), MOV_REG(3, 10), ADD(3, -8), MOV_REG(6, 3), CALL(7), JEQ(0, 9, 1),
+              STX_DW(10, 6, -16), CALL(7), JEQ(0, 3, 1), MOV(7, 0), LDX_DW(4, 10, -16), ST_DW(4, 0, 9),
+              LDX_DW(2, 10, -8), LDX_W(0, 2, 0), MOV(0, 0), EXIT());
+    EXPLAINED("kept on one way only, fp-32, read", ST_DW(10, -32, 1), ST_DW(10, -8, 5), ST_DW(10, -16, 1),
+              MOV_REG(3, 10), ADD(3, -32), MOV_REG(6, 3), CALL(7), JEQ(0, 9, 1), STX_DW(10, 6, -16),
+              CALL(7), JEQ(0, 3, 1), MOV(7, 0), LDX_DW(4, 10, -16), LDX_DW(5, 4, 0), ST_DW(10, -8, 6),
+              LDX_DW(2, 10, -8), LDX_W(0, 2, 0), MOV(0, 0), EXIT());
+    EXPLAINED("kept: in a register on one way, a number on the other, fp-8, written", ST_DW(10, -32, 1),
+              ST_DW(10, -8, 5), MOV_REG(6, 10), ADD(6, -8), CALL(7), JEQ(0, 9, 1), I(0x05, 0, 0, 1, 0),
+              MOV(6, 9), CALL(7), JEQ(0, 3, 1), MOV(7, 0), MOV_REG(4, 6), ST_DW(4, 0, 9),
+              LDX_DW(2, 10, -8), LDX_W(0, 2, 0), MOV(0, 0), EXIT());
+    EXPLAINED("kept: in a register on one way, a number on the other, fp-32, read", ST_DW(10, -32, 1),
+              ST_DW(10, -8, 5), MOV_REG(6, 10), ADD(6, -32), CALL(7), JEQ(0, 9, 1), I(0x05, 0, 0, 1, 0),
+              MOV(6, 9), CALL(7), JEQ(0, 3, 1), MOV(7, 0), MOV_REG(4, 6), LDX_DW(5, 4, 0),
+              ST_DW(10, -8, 6), LDX_DW(2, 10, -8), LDX_W(0, 2, 0), MOV(0, 0), EXIT());
+    EXPLAINED("kept: loaded from one of two places, fp-8, read", ST_DW(10, -32, 1), ST_DW(10, -8, 5),
+              MOV_REG(3, 10), ADD(3, -8), STX_DW(10, 3, -16), STX_DW(10, 3, -24), CALL(7), MOV_REG(6, 10),
+              ADD(6, -24), JEQ(0, 9, 1), ADD(6, 8), CALL(7), JEQ(0, 3, 1), MOV(7, 0), LDX_DW(4, 6, 0),
+              LDX_DW(5, 4, 0), ST_DW(10, -8, 6), LDX_DW(2, 10, -8), LDX_W(0, 2, 0), MOV(0, 0), EXIT());
+    EXPLAINED("another pointer put at one of two places, fp-8, written", ST_DW(10, -32, 1),
+              ST_DW(10, -8, 5), ST_DW(10, -24, 1), MOV_REG(3, 10), ADD(3, -8), STX_DW(10, 3, -16),
+              MOV_REG(7, 10), ADD(7, -8), CALL(7), MOV_REG(5, 10), ADD(5, -16), JEQ(0, 3, 1), ADD(5, -8),
+              I(0x05, 0, 0, 0, 0), ST_DW(10, -48, 0), STX_DW(5, 7, 0), CALL(7), JEQ(0, 3, 1), MOV(7, 0),
+              LDX_DW(4, 10, -16), ST_DW(4, 0, 9), LDX_DW(2, 10, -8), LDX_W(0, 2, 0), MOV(0, 0), EXIT());
+    EXPLAINED("a pointer first put at one of two places, fp-8, written", ST_DW(10, -32, 1),
+              ST_DW(10, -8, 5), ST_DW(10, -24, 1), ST_DW(10, -16, 1), MOV_REG(7, 10), ADD(7, -8), CALL(7),
+              MOV_REG(5, 10), ADD(5, -24), JEQ(0, 3, 1), ADD(5, 8), STX_DW(5, 7, 0), CALL(7),
+              JEQ(0, 3, 1), MOV(7, 0), LDX_DW(4, 10, -16), ST_DW(4, 0, 9), LDX_DW(2, 10, -8),
+              LDX_W(0, 2, 0), MOV(0, 0), EXIT());
+    EXPLAINED("kept: in a function, its caller's pointer, fp-8, written", ST_DW(10, -32, 1),
+              ST_DW(10, -8, 5), MOV_REG(1, 10), ADD(1, -8), MOV_REG(2, 10), ADD(2, -8),
+              I(0x85, 0, 1, 0, 2), MOV(0, 0), EXIT(), MOV_REG(6, 1), MOV_REG(7, 2), CALL(7), JEQ(0, 3, 1),
+              MOV(8, 0), MOV_REG(4, 6), ST_DW(4, 0, 9), LDX_DW(2, 7, 0), LDX_W(0, 2, 0), MOV(0, 0),
+              EXIT());
+    EXPLAINED("a function that does nothing, fp-8, written", ST_DW(10, -32, 1), ST_DW(10, -8, 5),
+              MOV_REG(3, 10), ADD(3, -8), STX_DW(10, 3, -16), I(0x85, 0, 1, 0, 9), CALL(7), JEQ(0, 3, 1),
+              MOV(7, 0), LDX_DW(4, 10, -16), ST_DW(4, 0, 9), LDX_DW(2, 10, -8), LDX_W(0, 2, 0), MOV(0, 0),
+              EXIT(), MOV(0, 7), EXIT());
+    EXPLAINED("a function called after the paths meet, fp-8, written", ST_DW(10, -32, 1),
+              ST_DW(10, -8, 5), MOV_REG(3, 10), ADD(3, -8), STX_DW(10, 3, -16), CALL(7), JEQ(0, 3, 1),
+              MOV(7, 0), I(0x85, 0, 1, 0, 6), LDX_DW(4, 10, -16), ST_DW(4, 0, 9), LDX_DW(2, 10, -8),
+              LDX_W(0, 2, 0), MOV(0, 0), EXIT(), MOV(0, 7), EXIT());
+    EXPLAINED("kept: in a register over a function, fp-8, written", ST_DW(10, -32, 1), ST_DW(10, -8, 5),
+              MOV_REG(6, 10), ADD(6, -8), I(0x85, 0, 1, 0, 9), CALL(7), JEQ(0, 3, 1), MOV(7, 0),
+              MOV_REG(4, 6), ST_DW(4, 0, 9), LDX_DW(2, 10, -8), LDX_W(0, 2, 0), MOV(0, 0), EXIT(),
+              MOV(0, 7), EXIT());
+    EXPLAINED("kept: in a function given a pointer beside, fp-8, written", ST_DW(10, -32, 1),
+              ST_DW(10, -8, 5), ST_DW(10, -24, 1), MOV_REG(3, 10), ADD(3, -8), STX_DW(10, 3, -16),
+              MOV_REG(1, 10), ADD(1, -24), MOV_REG(2, 10), ADD(2, -8), I(0x85, 0, 1, 0, 2), MOV(0, 0),
+              EXIT(), MOV_REG(6, 1), MOV_REG(7, 2), CALL(7), JEQ(0, 3, 1), MOV(8, 0), LDX_DW(4, 6, 8),
+              ST_DW(4, 0, 9), LDX_DW(2, 7, 0), LDX_W(0, 2, 0), MOV(0, 0), EXIT());
+    EXPLAINED("kept: in a function given a pointer beside, fp-32, read", ST_DW(10, -32, 1),
+              ST_DW(10, -8, 5), ST_DW(10, -24, 1), MOV_REG(3, 10), ADD(3, -32), STX_DW(10, 3, -16),
+              MOV_REG(1, 10), ADD(1, -24), MOV_REG(2, 10), ADD(2, -8), I(0x85, 0, 1, 0, 2), MOV(0, 0),
+              EXIT(), MOV_REG(6, 1), MOV_REG(7, 2), CALL(7), JEQ(0, 3, 1), MOV(8, 0), LDX_DW(4, 6, 8),
+              LDX_DW(5, 4, 0), ST_DW(7, 0, 6), LDX_DW(2, 7, 0), LDX_W(0, 2, 0), MOV(0, 0), EXIT());
+    EXPLAINED("a function that keeps a pointer over a call, fp-8, written", ST_DW(10, -32, 1),
+              ST_DW(10, -8, 5), MOV_REG(1, 10), ADD(1, -8), MOV_REG(2, 10), ADD(2, -8),
+              I(0x85, 0, 1, 0, 2), MOV(0, 0), EXIT(), MOV_REG(7, 2), STX_DW(10, 1, -16),
+              I(0x85, 0, 1, 0, 9), CALL(7), JEQ(0, 3, 1), MOV(8, 0), LDX_DW(4, 10, -16), ST_DW(4, 0, 9),
+              LDX_DW(2, 7, 0), LDX_W(0, 2, 0), MOV(0, 0), EXIT(), MOV(0, 7), EXIT());
+    EXPLAINED("kept: call, kept again, a jump that meets, load", LDX_W(6, 1, 0), ST_DW(10, -32, 1),
+              ST_DW(10, -8, 5), MOV_REG(3, 10), ADD(3, -8), STX_DW(10, 3, -16), I(0x85, 0, 1, 0, 11),
+              MOV_REG(3, 10), ADD(3, -8), STX_DW(10, 3, -16), JEQ(6, 3, 1), MOV(7, 0), LDX_DW(4, 10, -16),
+              ST_DW(4, 0, 9), LDX_DW(2, 10, -8), LDX_W(0, 2, 0), MOV(0, 0), EXIT(), MOV(0, 7), EXIT());
+    EXPLAINED("a function's own pointer to itself, call, a jump that meets, load", LDX_W(6, 1, 0),
+              ST_DW(10, -32, 1), ST_DW(10, -8, 5), I(0x85, 0, 1, 0, 2), MOV(0, 0), EXIT(),
+              ST_DW(10, -8, 5), MOV_REG(7, 10), ADD(7, -8), MOV_REG(3, 10), ADD(3, -8),
+              STX_DW(10, 3, -16), I(0x85, 0, 1, 0, 9), CALL(7), JEQ(0, 3, 1), MOV(8, 0),
+              LDX_DW(4, 10, -16), ST_DW(4, 0, 9), LDX_DW(2, 7, 0), LDX_W(0, 2, 0), MOV(0, 0), EXIT(),
+              MOV(0, 7), EXIT());
     return 0;
 }
 

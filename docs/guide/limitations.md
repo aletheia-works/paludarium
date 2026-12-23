@@ -1734,10 +1734,15 @@ still follow 7.0 and are moving to master
   refuses one that the thread's cpuset does not allow (`EINVAL`). The root
   cpuset allows an offline CPU, so Linux takes one there. Offline CPUs and
   cpusets are being implemented.
-- **sysfs**: `/sys` has only the switches of the auxiliary clocks and the
-  directories on the way to them; any other name is `ENOENT`, where Linux
-  has the whole of sysfs. The other files, and `mount -t sysfs`, are being
-  implemented. A write whose writer the call does not tell
+- **sysfs (in progress)**: `/sys` has only the switches of the auxiliary
+  clocks, which CPUs there are (`/sys/devices/system/cpu`, see
+  [Features](./features.md)) and the directories on the way to them; any other
+  name is `ENOENT`, where Linux has the whole of sysfs. Of the CPUs'
+  directory, `modalias`, `uevent`, `crash_hotplug`, `cpufreq`, `cpuidle`,
+  `hotplug`, `power`, `smt` and `vulnerabilities` are not there yet, nor, of
+  a CPU's own, anything but `online` and `cpu_capacity`; turning a CPU off
+  there gives `EBUSY`. The other files, taking a CPU offline and
+  `mount -t sysfs` are being implemented. A write whose writer the call does not tell
   (`copy_file_range` into a switch) is taken as without `CAP_SYS_TIME`.
 - **Some system calls**: unimplemented system calls return `ENOSYS`, so some
   programs can carry on without the feature.

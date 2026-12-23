@@ -374,14 +374,22 @@ fn first_table(
         mount_namespace: None,
         instance: 0,
         kept: None,
-        backing: Some(crate::sysfs::backing(Arc::clone(aux_clocks), started, {
-            let host = host.cloned();
-            Arc::new(move || {
-                host.as_ref()
-                    .and_then(|host| host.clock(paludarium_host::ClockId::Monotonic).ok())
-                    .unwrap_or(0)
-            })
-        })),
+        backing: Some(crate::sysfs::backing(
+            Arc::clone(aux_clocks),
+            started,
+            {
+                let host = host.cloned();
+                Arc::new(move || {
+                    host.as_ref()
+                        .and_then(|host| host.clock(paludarium_host::ClockId::Monotonic).ok())
+                        .unwrap_or(0)
+                })
+            },
+            {
+                let host = host.cloned();
+                Arc::new(move || host.as_deref().map_or(1, crate::cpus::possible))
+            },
+        )),
     };
     // A new table has no mount yet that would refuse these.
     let _ = paludarium_vfs::NamespacedFs::new(Arc::clone(lower), Arc::clone(&table)).mount_devices(
@@ -10143,7 +10151,7 @@ fn write_io_with(
     if let Some(result) = crate::sysctl::write(c, file, bytes) {
         return result;
     }
-    // So does a switch of an auxiliary clock.
+    // So does a switch of an auxiliary clock, and a CPU's.
     if let Some(result) = crate::sysfs::write(
         &**file,
         bytes,

@@ -6669,6 +6669,15 @@ master の動作を確かめており、本物のカーネルとは比べてい�
   返します。動的な時計（`CLOCKFD`）では時刻を読んでから `EINVAL` を返します。ここには
   動的な時計のファイルがないためです。
 
+- `/sys/devices/system/cpu` は、マシンにどの CPU があるかを示します。どれもオンラインです。
+  一覧 `online`、`present`、`possible`、`enabled`、`preferred`（`0-3` と改行）、空の一覧
+  `offline`、`isolated`、`nohz_full`、`housekeeping`、そして 8191 の `kernel_max` があります。
+  どれも root のモード 0444、大きさ 4096 のファイルで、root でも書き込みには開けません
+  （`EACCES`）。ある CPU ごとにディレクトリー `cpu<n>` があり、`cpu_capacity`（1024）と、
+  最初の CPU 以外にはモード 0644 の `online` があって、`1` と読めます。真偽値でないものを書くと
+  `EINVAL` で、オンだと書いても何も変わりません。Linux の sysfs のほかのファイルは実装中です
+  （[制限](./limitations.md)）。
+
 - 補助の時計 `CLOCK_AUX`（16）から `CLOCK_AUX_LAST`（23）は、CI のランナーのように
   `CONFIG_POSIX_AUX_CLOCKS` で作ったカーネルと同じくあり、マシンのものです。Linux と同じく、
   どれも root が有効にするまでは無効です。

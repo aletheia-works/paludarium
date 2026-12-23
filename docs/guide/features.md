@@ -7949,6 +7949,17 @@ kernel.
   dynamic clock (`CLOCKFD`) reads the time and gives `EINVAL`, as no file
   here is one.
 
+- `/sys/devices/system/cpu` tells which CPUs the machine has, all of them
+  online: the lists `online`, `present`, `possible`, `enabled` and
+  `preferred` (`0-3` and a newline), the lists `offline`, `isolated`,
+  `nohz_full` and `housekeeping`, which are empty, and `kernel_max`, 8191.
+  They are root's files of mode 0444 and size 4096, which even root cannot
+  open to write (`EACCES`). Each CPU present has a directory `cpu<n>` with
+  its `cpu_capacity` (1024), and all but the first an `online` of mode 0644,
+  which reads `1`; a write of anything but a boolean is `EINVAL`, and
+  writing that it is on changes nothing. The other files of Linux's sysfs
+  are being implemented ([Limitations](./limitations.md)).
+
 - The auxiliary clocks, `CLOCK_AUX` (16) to `CLOCK_AUX_LAST` (23), of a
   kernel built with `CONFIG_POSIX_AUX_CLOCKS` as the CI runners' is, are
   the machine's, and each is off until root turns it on, as on Linux.

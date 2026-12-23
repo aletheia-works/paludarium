@@ -1,16 +1,20 @@
 //! The machine's sysfs, mounted on `/sys` from start-up as systemd mounts
-//! it: of Linux's files, it has only the switches of the auxiliary clocks,
+//! it: of Linux's files, it has the switches of the auxiliary clocks,
 //! `/sys/kernel/time/aux_clocks/<n>/aux_clock_enable` for `n` from 0 to 7
-//! ([`crate::aux_clocks`]), and the directories on the way to them. Any
-//! other name is not there (`ENOENT`); the other files are being
+//! ([`crate::aux_clocks`]), and which CPUs there are
+//! (`/sys/devices/system/cpu`, [`cpu`]), and the directories on the way to
+//! them. Any other name is not there (`ENOENT`); the other files are being
 //! implemented.
 //!
-//! Its directories are root's, of mode 0755, and the switches root's
-//! files of mode 0644 and size 4096, as `__ATTR_RW` makes them. A switch
-//! reads `0\n` or `1\n`; a write needs `CAP_SYS_TIME` (`EPERM`), then takes
-//! a boolean as `kstrtobool` reads it (`EINVAL`), and turns the clock on or
-//! off, all of it taken whatever it held. No name can be made, removed or
-//! renamed there (`EPERM`, `EACCES` for a file an open would make).
+//! Its directories are root's, of mode 0755 but for the root's 0555, and
+//! its files root's of size 4096: 0644 for one that takes writes and 0444
+//! for the rest, which even root cannot open to write (`EACCES`). A clock's
+//! switch reads `0\n` or `1\n`; a write needs `CAP_SYS_TIME` (`EPERM`), then
+//! takes a boolean as `kstrtobool` reads it (`EINVAL`), and turns the clock
+//! on or off, all of it taken whatever it held. No name can be made, removed
+//! or renamed there (`EPERM`, `EACCES` for a file an open would make).
+
+mod cpu;
 
 use std::sync::{Arc, Mutex, PoisonError};
 
@@ -25,6 +29,7 @@ const SYSFS_MAGIC: u64 = 0x6265_6572;
 const ATTRIBUTE_SIZE: u64 = 4096;
 const DT_DIR: u8 = 4;
 const DT_REG: u8 = 8;
+const EBUSY: Errno = Errno(16);
 const O_ACCMODE: u32 = 3;
 const O_CREAT: u32 = 0o100;
 
@@ -42,11 +47,21 @@ enum Node {
     Clock(usize),
     /// Clock `n`'s switch.
     Enable(usize),
+    Devices,
+    System,
+    /// The CPUs' directory.
+    Cpus,
+    CpusFile(cpu::File),
+    /// CPU `n`'s directory.
+    Cpu(usize),
+    /// CPU `n`'s switch, which the first has none of.
+    CpuOnline(usize),
+    CpuCapacity(usize),
 }
 
 impl Node {
-    /// The name at `path`, from sysfs's root.
-    fn at(path: &[u8]) -> Option<Self> {
+    /// The name at `path`, from sysfs's root, on a machine of `cpus` CPUs.
+    fn at(path: &[u8], cpus: usize) -> Option<Self> {
         let path = path
             .strip_suffix(b"/")
             .filter(|p| !p.is_empty())
@@ -55,8 +70,14 @@ impl Node {
             b"/" | b"" => Self::Root,
             b"/kernel" => Self::Kernel,
             b"/kernel/time" => Self::Time,
+            b"/devices" => Self::Devices,
+            b"/devices/system" => Self::System,
             _ if path == AUX_CLOCKS => Self::AuxClocks,
+            _ if path == cpu::PATH => Self::Cpus,
             _ => {
+                if let Some(rest) = path.strip_prefix(cpu::PATH) {
+                    return Self::of_cpus(rest.strip_prefix(b"/")?, cpus);
+                }
                 let rest = path.strip_prefix(AUX_CLOCKS)?.strip_prefix(b"/")?;
                 let (&n, file) = rest.split_first()?;
                 if !(b'0'..=b'7').contains(&n) {
@@ -71,6 +92,23 @@ impl Node {
             }
         })
     }
+    /// The name at `path` from the CPUs' directory.
+    fn of_cpus(path: &[u8], cpus: usize) -> Option<Self> {
+        if let Some(file) = cpu::File::named(path) {
+            return Some(Self::CpusFile(file));
+        }
+        let (directory, file) = match path.iter().position(|&b| b == b'/') {
+            Some(at) => (&path[..at], Some(&path[at + 1..])),
+            None => (path, None),
+        };
+        let n = cpu::numbered(directory, cpus)?;
+        match file {
+            None => Some(Self::Cpu(n)),
+            Some(b"online") if n != 0 => Some(Self::CpuOnline(n)),
+            Some(b"cpu_capacity") => Some(Self::CpuCapacity(n)),
+            Some(_) => None,
+        }
+    }
     /// Its inode number: the root's is 1, as kernfs's, and the others
     /// follow in the order Linux makes them.
     fn inode(self) -> u64 {
@@ -81,25 +119,58 @@ impl Node {
             Self::AuxClocks => 4,
             Self::Clock(n) => 5 + 2 * n as u64,
             Self::Enable(n) => 6 + 2 * n as u64,
+            Self::Devices => 21,
+            Self::System => 22,
+            Self::Cpus => 23,
+            Self::CpusFile(file) => 24 + file as u64,
+            Self::Cpu(n) => 40 + 3 * n as u64,
+            Self::CpuCapacity(n) => 41 + 3 * n as u64,
+            Self::CpuOnline(n) => 42 + 3 * n as u64,
         }
     }
-    /// The directories in it, and its files.
-    fn children(self) -> Vec<(Vec<u8>, Self)> {
+    /// The directories in it, and its files, on a machine of `cpus` CPUs.
+    fn children(self, cpus: usize) -> Vec<(Vec<u8>, Self)> {
         match self {
-            Self::Root => vec![(b"kernel".to_vec(), Self::Kernel)],
+            Self::Root => vec![
+                (b"kernel".to_vec(), Self::Kernel),
+                (b"devices".to_vec(), Self::Devices),
+            ],
+            Self::Devices => vec![(b"system".to_vec(), Self::System)],
+            Self::System => vec![(b"cpu".to_vec(), Self::Cpus)],
+            Self::Cpus => (0..cpus)
+                .map(|n| (format!("cpu{n}").into_bytes(), Self::Cpu(n)))
+                .chain(
+                    cpu::FILES
+                        .iter()
+                        .map(|&(name, file)| (name.to_vec(), Self::CpusFile(file))),
+                )
+                .collect(),
+            Self::Cpu(n) => {
+                let mut files = vec![(b"cpu_capacity".to_vec(), Self::CpuCapacity(n))];
+                if n != 0 {
+                    files.push((b"online".to_vec(), Self::CpuOnline(n)));
+                }
+                files
+            }
             Self::Kernel => vec![(b"time".to_vec(), Self::Time)],
             Self::Time => vec![(b"aux_clocks".to_vec(), Self::AuxClocks)],
             Self::AuxClocks => (0..crate::aux_clocks::COUNT)
                 .map(|n| (vec![b'0' + n as u8], Self::Clock(n)))
                 .collect(),
             Self::Clock(n) => vec![(b"aux_clock_enable".to_vec(), Self::Enable(n))],
-            Self::Enable(_) => Vec::new(),
+            Self::Enable(_) | Self::CpusFile(_) | Self::CpuOnline(_) | Self::CpuCapacity(_) => {
+                Vec::new()
+            }
         }
     }
     /// The directory it is in; the root is its own.
     fn parent(self) -> Self {
         match self {
-            Self::Root | Self::Kernel => Self::Root,
+            Self::Root | Self::Kernel | Self::Devices => Self::Root,
+            Self::System => Self::Devices,
+            Self::Cpus => Self::System,
+            Self::CpusFile(_) | Self::Cpu(_) => Self::Cpus,
+            Self::CpuOnline(n) | Self::CpuCapacity(n) => Self::Cpu(n),
             Self::Time => Self::Kernel,
             Self::AuxClocks => Self::Time,
             Self::Clock(_) => Self::AuxClocks,
@@ -107,45 +178,74 @@ impl Node {
         }
     }
     fn directory(self) -> bool {
-        !matches!(self, Self::Enable(_))
+        !matches!(
+            self,
+            Self::Enable(_) | Self::CpusFile(_) | Self::CpuOnline(_) | Self::CpuCapacity(_)
+        )
+    }
+    /// Whether it is a file that takes writes.
+    fn writable(self) -> bool {
+        matches!(self, Self::Enable(_) | Self::CpuOnline(_))
     }
 }
 
 /// The raw clock the auxiliary clocks run on, in nanoseconds.
 pub(crate) type Raw = Arc<dyn Fn() -> u64 + Send + Sync>;
+/// How many CPUs the machine has.
+pub(crate) type Count = Arc<dyn Fn() -> usize + Send + Sync>;
 
 /// The machine's sysfs, its times those of when the machine started.
 pub(crate) struct SysFs {
     clocks: Arc<AuxClocks>,
     started: i128,
     raw: Raw,
+    cpus: Count,
+}
+impl SysFs {
+    /// The name at `path`, and how many CPUs there are now.
+    fn at(&self, path: &[u8]) -> Option<(Node, usize)> {
+        let cpus = (self.cpus)();
+        Some((Node::at(path, cpus)?, cpus))
+    }
 }
 
 /// sysfs, its files' times `started` (nanoseconds of the real-time clock),
-/// turning `clocks` on at the time `raw` gives.
+/// turning `clocks` on at the time `raw` gives, for a machine of `cpus` CPUs.
 pub(crate) fn backing(
     clocks: Arc<AuxClocks>,
     started: i128,
     raw: Raw,
+    cpus: Count,
 ) -> paludarium_vfs::GeneratedBacking {
     paludarium_vfs::GeneratedBacking(Arc::new(SysFs {
         clocks,
         started,
         raw,
+        cpus,
     }))
 }
 
-/// The `stat` of `node`, its times `started`.
-fn node_stat(node: Node, started: i128) -> FileStat {
+/// The `stat` of `node` on a machine of `cpus` CPUs, its times `started`.
+fn node_stat(node: Node, cpus: usize, started: i128) -> FileStat {
     let (mode, size, links) = if node.directory() {
         let subdirectories = node
-            .children()
+            .children(cpus)
             .iter()
             .filter(|(_, n)| n.directory())
             .count();
-        (0o040_755, 0, 2 + subdirectories as u64)
+        let mode = if node == Node::Root {
+            0o040_555
+        } else {
+            0o040_755
+        };
+        (mode, 0, 2 + subdirectories as u64)
     } else {
-        (0o100_644, ATTRIBUTE_SIZE, 1)
+        let mode = if node.writable() {
+            0o100_644
+        } else {
+            0o100_444
+        };
+        (mode, ATTRIBUTE_SIZE, 1)
     };
     FileStat {
         inode: node.inode(),
@@ -159,12 +259,12 @@ fn node_stat(node: Node, started: i128) -> FileStat {
 
 /// sysfs's root, as the mount on `/sys` shows it.
 pub(crate) fn root_stat(started: i128) -> FileStat {
-    node_stat(Node::Root, started)
+    node_stat(Node::Root, 1, started)
 }
 
 impl HostFs for SysFs {
     fn open(&self, path: &[u8], flags: u32, _mode: u32) -> Result<Arc<dyn FileHandle>, Errno> {
-        let Some(node) = Node::at(path) else {
+        let Some((node, cpus)) = self.at(path) else {
             // kernfs makes no file an open asks for.
             return Err(if flags & O_CREAT != 0 {
                 Errno::EACCES
@@ -175,9 +275,14 @@ impl HostFs for SysFs {
         if node.directory() && flags & O_ACCMODE != 0 {
             return Err(Errno::EISDIR);
         }
+        // Nor does it open for writing a file with nothing to write.
+        if !node.directory() && !node.writable() && flags & O_ACCMODE != 0 {
+            return Err(Errno::EACCES);
+        }
         Ok(Arc::new(Opened {
             node,
-            stat: node_stat(node, self.started),
+            stat: node_stat(node, cpus, self.started),
+            cpus: Arc::clone(&self.cpus),
             clocks: Arc::clone(&self.clocks),
             raw: Arc::clone(&self.raw),
             flags,
@@ -187,15 +292,16 @@ impl HostFs for SysFs {
         }))
     }
     fn metadata(&self, path: &[u8], _follow: bool) -> Result<FileStat, Errno> {
-        Node::at(path)
-            .map(|node| node_stat(node, self.started))
+        self.at(path)
+            .map(|(node, cpus)| node_stat(node, cpus, self.started))
             .ok_or(Errno::ENOENT)
     }
     fn mkdir(&self, _: &[u8], _: u32) -> Result<(), Errno> {
         Err(Errno::EPERM)
     }
     fn unlink(&self, path: &[u8], _: bool) -> Result<(), Errno> {
-        Node::at(path).map_or(Err(Errno::ENOENT), |_| Err(Errno::EPERM))
+        self.at(path)
+            .map_or(Err(Errno::ENOENT), |_| Err(Errno::EPERM))
     }
     fn link(&self, _: &[u8], _: &[u8]) -> Result<(), Errno> {
         Err(Errno::EPERM)
@@ -204,13 +310,14 @@ impl HostFs for SysFs {
         Err(Errno::EPERM)
     }
     fn readlink(&self, path: &[u8]) -> Result<Vec<u8>, Errno> {
-        Node::at(path).map_or(Err(Errno::ENOENT), |_| Err(Errno::EINVAL))
+        self.at(path)
+            .map_or(Err(Errno::ENOENT), |_| Err(Errno::EINVAL))
     }
     fn rename(&self, _: &[u8], _: &[u8]) -> Result<(), Errno> {
         Err(Errno::EPERM)
     }
     fn read_dir(&self, path: &[u8]) -> Result<Vec<DirectoryEntry>, Errno> {
-        let node = Node::at(path).ok_or(Errno::ENOENT)?;
+        let (node, cpus) = self.at(path).ok_or(Errno::ENOENT)?;
         if !node.directory() {
             return Err(Errno::ENOTDIR);
         }
@@ -227,7 +334,7 @@ impl HostFs for SysFs {
             },
         ];
         entries.extend(
-            node.children()
+            node.children(cpus)
                 .into_iter()
                 .map(|(name, child)| DirectoryEntry {
                     name,
@@ -253,6 +360,7 @@ struct Opened {
     stat: FileStat,
     clocks: Arc<AuxClocks>,
     raw: Raw,
+    cpus: Count,
     flags: u32,
     status: crate::files::StatusFlags,
     position: Mutex<u64>,
@@ -263,10 +371,14 @@ impl Opened {
     fn position(&self) -> std::sync::MutexGuard<'_, u64> {
         self.position.lock().unwrap_or_else(PoisonError::into_inner)
     }
-    /// What a read of a switch gives from its start.
+    /// What a read gives from the file's start.
     fn content(&self) -> Vec<u8> {
         match self.node {
             Node::Enable(n) => vec![b'0' + u8::from(self.clocks.on(n)), b'\n'],
+            Node::CpusFile(file) => file.content((self.cpus)()),
+            // Every CPU is online, and as fast as the others.
+            Node::CpuOnline(_) => b"1\n".to_vec(),
+            Node::CpuCapacity(_) => b"1024\n".to_vec(),
             _ => Vec::new(),
         }
     }
@@ -288,13 +400,16 @@ fn boolean(buf: &[u8]) -> Result<bool, Errno> {
 /// A write of `buf` to `file`, if it is a name of sysfs, by a writer that
 /// has `CAP_SYS_TIME` if `may`: for a switch of an auxiliary clock,
 /// `EPERM` without it, then `EINVAL` for no boolean, else the clock turned
-/// on or off and the whole write taken, a page at most. An empty write
-/// takes nothing and asks nothing. `None` for another file.
+/// on or off and the whole write taken, a page at most. A CPU's switch asks
+/// its writer nothing more than the open did, and takes "on", which it is;
+/// "off" is `EBUSY`, as of a CPU Linux cannot do without, as taking one
+/// offline is being implemented. An empty write takes nothing and asks
+/// nothing. `None` for another file.
 pub(crate) fn write(file: &dyn FileHandle, buf: &[u8], may: bool) -> Option<Result<usize, Errno>> {
     let opened = file.as_any()?.downcast_ref::<Opened>()?;
-    let Node::Enable(n) = opened.node else {
+    if opened.node.directory() {
         return Some(Err(Errno::EISDIR));
-    };
+    }
     if opened.flags & O_ACCMODE == 0 {
         return Some(Err(Errno::EBADF));
     }
@@ -303,11 +418,17 @@ pub(crate) fn write(file: &dyn FileHandle, buf: &[u8], may: bool) -> Option<Resu
     }
     let taken = buf.len().min(ATTRIBUTE_SIZE as usize);
     Some((|| {
-        if !may {
-            return Err(Errno::EPERM);
+        match opened.node {
+            Node::Enable(n) => {
+                if !may {
+                    return Err(Errno::EPERM);
+                }
+                let on = boolean(&buf[..taken])?;
+                opened.clocks.turn(n, on, (opened.raw)());
+            }
+            _ if !boolean(&buf[..taken])? => return Err(EBUSY),
+            _ => {}
         }
-        let on = boolean(&buf[..taken])?;
-        opened.clocks.turn(n, on, (opened.raw)());
         *opened.position() += taken as u64;
         Ok(taken)
     })())
@@ -320,7 +441,7 @@ impl FileHandle for Opened {
     fn as_any(&self) -> Option<&dyn std::any::Any> {
         Some(self)
     }
-    /// What the switch holds now, from where the file is
+    /// What the file holds now, from where the file is
     /// (`sysfs_kf_seq_show`).
     fn read(&self, buf: &mut [u8]) -> Result<usize, Errno> {
         if self.node.directory() {
@@ -401,13 +522,14 @@ mod tests {
             Arc::clone(&clocks),
             0,
             Arc::new(move || read.load(Ordering::SeqCst)),
+            Arc::new(|| 12),
         )
         .0;
         (clocks, fs, raw)
     }
 
-    /// Only the switches and the directories on the way are there, with
-    /// Linux's modes and sizes.
+    /// The switches and the directories on the way are there, with Linux's
+    /// modes and sizes.
     #[test]
     fn sysfs_has_the_switches_of_the_auxiliary_clocks() {
         let (_, fs, _) = sysfs();
@@ -418,7 +540,7 @@ mod tests {
                 .map(|e| e.name)
                 .collect()
         };
-        assert_eq!(names(b"/"), [&b"."[..], b"..", b"kernel"]);
+        assert_eq!(names(b"/"), [&b"."[..], b"..", b"kernel", b"devices"]);
         assert_eq!(names(b"/kernel/time"), [&b"."[..], b"..", b"aux_clocks"]);
         assert_eq!(names(b"/kernel/time/aux_clocks").len(), 10);
         assert_eq!(
@@ -444,6 +566,69 @@ mod tests {
             Some(Errno::EACCES)
         );
         assert_eq!(fs.statfs(b"/").unwrap().kind, SYSFS_MAGIC);
+    }
+
+    /// The CPUs' directory tells which there are, and has one for each.
+    #[test]
+    fn sysfs_tells_which_cpus_there_are() {
+        let (_, fs, _) = sysfs();
+        let read = |name: &str| {
+            let path = format!("/devices/system/cpu/{name}");
+            let file = fs.open(path.as_bytes(), 0, 0).unwrap();
+            let mut buf = [0; 64];
+            let n = file.read_at(0, &mut buf).unwrap();
+            String::from_utf8(buf[..n].to_vec()).unwrap()
+        };
+        for name in ["enabled", "online", "possible", "preferred", "present"] {
+            assert_eq!(read(name), "0-11\n", "{name}");
+        }
+        for name in ["housekeeping", "isolated", "nohz_full", "offline"] {
+            assert_eq!(read(name), "\n", "{name}");
+        }
+        assert_eq!(read("kernel_max"), "8191\n");
+        assert_eq!(read("cpu11/online"), "1\n");
+        assert_eq!(read("cpu0/cpu_capacity"), "1024\n");
+        let stat = |path: &[u8]| fs.metadata(path, true).map(|s| (s.mode, s.links));
+        assert_eq!(stat(b"/"), Ok((0o040_555, 4)));
+        assert_eq!(stat(b"/devices/system/cpu"), Ok((0o040_755, 14)));
+        assert_eq!(stat(b"/devices/system/cpu/cpu3"), Ok((0o040_755, 2)));
+        assert_eq!(stat(b"/devices/system/cpu/online"), Ok((0o100_444, 1)));
+        assert_eq!(stat(b"/devices/system/cpu/cpu1/online"), Ok((0o100_644, 1)));
+        for missing in ["cpu12", "cpu01", "cpu+1", "cpu", "cpu0/online", "online/x"] {
+            let path = format!("/devices/system/cpu/{missing}");
+            assert_eq!(stat(path.as_bytes()), Err(Errno::ENOENT), "{missing}");
+        }
+        // Every name has an inode of its own.
+        let mut inodes = std::collections::BTreeSet::new();
+        let mut names = 0;
+        for directory in [&b"/devices/system/cpu"[..], b"/devices/system/cpu/cpu11"] {
+            for entry in fs.read_dir(directory).unwrap().into_iter().skip(2) {
+                names += 1;
+                inodes.insert(entry.inode);
+            }
+        }
+        assert_eq!((names, inodes.len()), (24, 24));
+    }
+
+    /// A list opens to read alone; a CPU's switch takes "on", and no "off"
+    /// yet.
+    #[test]
+    fn a_cpus_switch_takes_what_it_holds() {
+        let (_, fs, _) = sysfs();
+        let list = b"/devices/system/cpu/online";
+        assert_eq!(fs.open(list, 1, 0).err(), Some(Errno::EACCES));
+        assert_eq!(fs.open(list, 2, 0).err(), Some(Errno::EACCES));
+        let file = fs.open(b"/devices/system/cpu/cpu1/online", 1, 0).unwrap();
+        for (written, result) in [
+            (&b"1"[..], Ok(1)),
+            (b"y\n", Ok(2)),
+            (b"", Ok(0)),
+            (b"2", Err(Errno::EINVAL)),
+            (b"x", Err(Errno::EINVAL)),
+            (b"0", Err(EBUSY)),
+        ] {
+            assert_eq!(write(&*file, written, false), Some(result), "{written:?}");
+        }
     }
 
     /// A switch reads the clock's state; a write needs `CAP_SYS_TIME`, then

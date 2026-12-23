@@ -1359,9 +1359,13 @@ paludarium は、まだ若いプロジェクトです。次のことは、今は
   cpuset もないので、`IORING_REGISTER_IOWQ_AFF` はマスクのどの CPU も断りません。Linux は、
   スレッドの cpuset が許さない CPU を断ります（`EINVAL`）。ルートの cpuset はオフラインの CPU も
   許すので、そこでは Linux もオフラインの CPU を断りません。オフラインの CPU と cpuset は実装中です。
-- **sysfs**：`/sys` には補助の時計のスイッチと、そこまでのディレクトリーしかありません。ほかの
-  名前は `ENOENT` です。Linux には sysfs のすべてがあります。ほかのファイルと
-  `mount -t sysfs` は実装中です。呼び出しが書き手を伝えない書き込み（スイッチへの
+- **sysfs（実装中）**：`/sys` には補助の時計のスイッチ、どの CPU があるか
+  （`/sys/devices/system/cpu`。[機能](./features.md)を参照）と、そこまでのディレクトリーしか
+  ありません。ほかの名前は `ENOENT` です。Linux には sysfs のすべてがあります。CPU の
+  ディレクトリーのうち `modalias`、`uevent`、`crash_hotplug`、`cpufreq`、`cpuidle`、
+  `hotplug`、`power`、`smt`、`vulnerabilities` はまだなく、CPU ごとのディレクトリーには
+  `online` と `cpu_capacity` しかありません。そこで CPU をオフにすると `EBUSY` です。ほかの
+  ファイル、CPU をオフラインにすること、`mount -t sysfs` は実装中です。呼び出しが書き手を伝えない書き込み（スイッチへの
   `copy_file_range`）は、`CAP_SYS_TIME` がないものとして扱います。
 - **一部のシステムコール**：実装していないシステムコールは `ENOSYS` を返すので、
   プログラムによってはその機能なしで続けられます。

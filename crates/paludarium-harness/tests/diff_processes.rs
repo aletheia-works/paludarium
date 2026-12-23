@@ -1819,6 +1819,11 @@ mod linux {
         signalfd_shared_locks => ("signalfd-shared-locks", "signalfd"),
         signalfd_threads => ("signalfd-threads", "signalfd"),
         stale_code => ("stale-code", "stale-code"),
+        // Opens the CPUs' files to write, as root and as nobody.
+        sysfs_cpus => ("sysfs-cpus", "sysfs-cpus", root),
+        // Linux master lists the preferred and the housekeeping CPUs, and
+        // reads an empty nohz_full where no CPU goes without a tick.
+        sysfs_cpus_latest => ("sysfs-cpus-latest", "sysfs-cpus", latest),
         // Makes a network namespace with `lo` up (CAP_SYS_ADMIN, CAP_NET_ADMIN).
         tcp_ack_time => ("tcp-ack-time", "tcp-ack-time", root),
         // Linux master's idiag_timer 5, the delayed acknowledgement's (c698f5cc940d);

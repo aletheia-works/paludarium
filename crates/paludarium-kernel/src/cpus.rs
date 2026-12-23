@@ -5,7 +5,7 @@
 use paludarium_host::Host;
 
 /// Ubuntu's x86-64 `NR_CPUS`, the most CPUs a machine has.
-const NR_CPUS: usize = 8192;
+pub(crate) const NR_CPUS: usize = 8192;
 
 /// A set of CPUs, as the 64-bit words of the mask a program reads.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -44,6 +44,24 @@ impl Set {
     /// Whether every CPU in it is in `mask`.
     pub(crate) fn within(&self, mask: &Self) -> bool {
         self.iter().all(|cpu| mask.contains(cpu))
+    }
+    /// Its CPUs as a list of numbers and ranges (`0-3,6`), empty for none.
+    pub(crate) fn list(&self) -> String {
+        let mut runs: Vec<(usize, usize)> = Vec::new();
+        for cpu in self.iter() {
+            match runs.last_mut() {
+                Some((_, last)) if *last + 1 == cpu => *last = cpu,
+                _ => runs.push((cpu, cpu)),
+            }
+        }
+        let runs = runs.into_iter().map(|(first, last)| {
+            if first == last {
+                first.to_string()
+            } else {
+                format!("{first}-{last}")
+            }
+        });
+        runs.collect::<Vec<_>>().join(",")
     }
     /// The mask's words, 64 CPUs in each.
     pub(crate) fn words(&self) -> &[u64] {
@@ -89,6 +107,16 @@ mod tests {
         let set = Set::of(vec![0b1010, 1]);
         assert_eq!(set.iter().collect::<Vec<_>>(), [1, 3, 64]);
         assert!(set.contains(64) && !set.contains(0) && !set.contains(1000));
+    }
+
+    #[test]
+    fn a_set_lists_its_cpus_in_ranges() {
+        let list = |words: &[u64]| Set::of(words.to_vec()).list();
+        assert_eq!(list(&[]), "");
+        assert_eq!(list(&[1]), "0");
+        assert_eq!(list(&[0b100_1111]), "0-3,6");
+        assert_eq!(list(&[1 << 63 | 0b10, 0b11]), "1,63-65");
+        assert_eq!(Set::first(8192).list(), "0-8191");
     }
 
     #[test]

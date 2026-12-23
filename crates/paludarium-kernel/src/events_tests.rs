@@ -5046,6 +5046,34 @@ fn a_loopback_close_lingers_while_its_bytes_wait() {
         assert_eq!(f.ret(3, [client, 0, 0, 0, 0, 0]), 0);
     }
 }
+/// What an exec closes waits as any close does, though the memory it left ran
+/// out for the processes that still share it.
+#[test]
+fn a_close_on_exec_lingers_when_the_memory_left_ran_out() {
+    let mut f = network_fixture(&[]);
+    let mut fs = paludarium_vfs::MemFs::new();
+    fs.add_file(paludarium_vfs::GuestFile::new(
+        "/child",
+        paludarium_loader::testing::tiny_exec(&[0x90], b""),
+    ))
+    .unwrap();
+    f.kernel = f.kernel.with_file_system(Arc::new(fs));
+    let (listener, port) = loopback_listener(&mut f, 8);
+    let _client = loopback_client(&mut f, port);
+    // accept4 with SOCK_CLOEXEC.
+    let server = f.ret(288, [listener, 0, 0, 0x80000, 0, 0]);
+    while (f.ret(44, [server, DATA, 0x1000, 0x40, 0, 0]) as i64) > 0 {}
+    let linger = [1u32.to_le_bytes(), 1u32.to_le_bytes()].concat();
+    f.mem.write(GuestAddr(DATA + 0x200), &linger).unwrap();
+    assert_eq!(f.ret(54, [server, 1, 13, DATA + 0x200, 8, 0]), 0);
+    f.mem.write(GuestAddr(DATA), b"/child\0").unwrap();
+    let start = f.host.now.load(Ordering::SeqCst);
+    f.mem.set_out_of_memory();
+    assert_eq!(f.next(59, [DATA, 0, 0, 0, 0, 0]), Next::Resume);
+    assert_eq!(f.host.now.load(Ordering::SeqCst), start + SECOND);
+    let own = f.kernel.take_exec_memory().unwrap();
+    assert_eq!(f.kernel.checkpoint(&mut f.thread, &own), Next::Resume);
+}
 /// A receiver nobody reads offers no window again until a read frees half
 /// its buffer, as Linux's `__tcp_select_window` keeps it at zero while the
 /// free space is less than that and less than a segment: what a small read

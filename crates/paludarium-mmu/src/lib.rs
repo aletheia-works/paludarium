@@ -10882,6 +10882,8 @@ pub struct AddressSpace {
     /// The data's `out_of_memory`, so that every checkpoint can read it
     /// without taking the session-wide serialization lock.
     out_of_memory: Arc<AtomicBool>,
+    /// [`Self::ends_out_of_memory`] was called.
+    ended_out_of_memory: AtomicBool,
     /// The kernel's `membarrier` registrations for this space, as Linux's
     /// `mm->membarrier_state`: a fork's copy keeps it, a new space (exec)
     /// has none.
@@ -11595,6 +11597,7 @@ impl AddressSpace {
                 Mutex::new(data)
             }),
             serialization,
+            ended_out_of_memory: AtomicBool::new(false),
             membarrier: AtomicU32::new(0),
             ldt: Mutex::new(Vec::new()),
         }
@@ -11676,6 +11679,12 @@ impl AddressSpace {
     /// Makes [`Self::is_out_of_memory`] true.
     pub fn set_out_of_memory(&self) {
         self.out_of_memory.store(true, Ordering::SeqCst);
+    }
+    /// Whether this is the first call, for the first process that finds it
+    /// [`Self::is_out_of_memory`] to end the others that run here: one of
+    /// them that starts only then finds it so itself.
+    pub fn ends_out_of_memory(&self) -> bool {
+        !self.ended_out_of_memory.swap(true, Ordering::SeqCst)
     }
     /// Private pages are shared until either space writes them, which
     /// copies them; MAP_SHARED pages stay shared. A shared serialization lock

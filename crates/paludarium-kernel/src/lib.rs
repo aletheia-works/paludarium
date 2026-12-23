@@ -1748,7 +1748,10 @@ impl Kernel {
     /// reach, as it was being made, finds `mem` marked
     /// ([`ran_out_of_memory`]).
     fn end_for_memory(&mut self, thread: &mut Thread, mem: &AddressSpace) -> Next {
-        self.processes.kill_sharers(self.process.pid, mem);
+        // The others, which end here too, have nobody left to tell.
+        if mem.ends_out_of_memory() {
+            self.processes.kill_sharers(self.process.pid, mem);
+        }
         self.terminate(thread, signal::SIGKILL)
     }
 

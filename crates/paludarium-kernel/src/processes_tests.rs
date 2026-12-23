@@ -312,6 +312,9 @@ mod process {
         };
         assert_eq!(sharer.handle(&mut sharer_thread, &m, reason), killed);
         let (mut child, mut child_thread) = sharer.take_child().unwrap();
+        // The first to end told every other: each that ends after it tells
+        // nobody again.
+        assert!(sharer.group.killed() && !child.group.killed());
         assert_eq!(child.checkpoint(&mut child_thread, &m), killed);
     }
     /// A `vfork` child that runs another program shares its parent's memory

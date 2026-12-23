@@ -2554,8 +2554,12 @@ impl Processes {
             })
             .map(|(&other, _)| other)
             .collect();
-        for other in sharers {
-            let _ = self.send(&mut entries, other, None, Self::from_kernel(9));
+        for &other in &sharers {
+            let _ = Self::deliver(&mut entries, other, None, Self::from_kernel(9));
+        }
+        drop(entries);
+        if !sharers.is_empty() {
+            self.changed.notify();
         }
     }
     /// The bandwidth every live deadline thread takes, but `except`'s, a
@@ -4136,7 +4140,10 @@ impl Kernel {
                 match self.exec(thread, mem, n, a) {
                     Ok(None) => Ok(0),
                     Ok(Some((closed, fails))) => {
-                        self.close_on_exec(thread, mem, closed);
+                        // They close in the new address space, as after
+                        // Linux's `exec_mmap`: the old one is its sharers'.
+                        let own = self.exec_memory.clone();
+                        self.close_on_exec(thread, own.as_deref().unwrap_or(mem), closed);
                         // The events that wait for it start counting, as
                         // `begin_new_exec` runs `perf_event_exec` before the
                         // tracer's exec stop; then they take the new

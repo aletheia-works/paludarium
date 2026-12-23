@@ -259,6 +259,9 @@ sets the host's clocks), through `ci/latest-kernel/clock-sets.sh`. That helper
 runs as root, only moves the clock an hour back or forward, at most two hours
 away and 32 times, as a case asks through its FIFOs, and puts the clock back as
 it ends. Everywhere else the cases are ignored, and no helper or FIFO is made.
+`diff_processes`' `task_limits` run after them, alone too: they lower
+`kernel.threads-max` to 1, at which nothing on the machine makes a task, and
+the guest puts it back as each row ends.
 
 A case of `diff_processes` marked `latest` must match only in this job, for
 what only Linux master has:

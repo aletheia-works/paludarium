@@ -551,6 +551,22 @@ mod linux {
     /// another difference in it would go unseen there. After `root`, if both.
     /// The entries are sorted by name, one a line, so
     /// that two branches that add cases seldom add them at the same place.
+    /// The rows that set `kernel.threads-max`, below which no one on the
+    /// machine makes a task: only the latest-kernel virtual machine runs
+    /// them (ci/latest-kernel/run-suites.sh), last and alone.
+    mod task_limits {
+        #[test]
+        #[ignore = "sets the host's kernel.threads-max: run only by ci/latest-kernel/run-suites.sh"]
+        fn nproc_machine() {
+            super::case(
+                "linux::task_limits::nproc_machine",
+                "nproc-machine",
+                "nproc",
+                &["root"],
+            );
+        }
+    }
+
     macro_rules! cases {
         ($($name:ident => ($mode:literal, $binary:literal $(, $mark:ident)*)),* $(,)?) => {$(
             #[test]

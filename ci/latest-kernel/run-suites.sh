@@ -88,3 +88,23 @@ else
   say "clock_sets: no cases listed"
   echo "no clock_sets cases listed" > /vm/logs/clock_sets.log
 fi
+# Then the rows that set kernel.threads-max (diff_processes' task_limits,
+# ignored everywhere else), with nothing beside them that needs a new task. The
+# guest puts it back as each row ends.
+binary="$(awk '$1 == "diff_processes" { print $2 }' tests.list)"
+"./$binary" --list --ignored 2> /dev/null | sed -n 's/: test$//p' | grep '^linux::task_limits::' > /vm/logs/task_limits.cases
+: > /vm/logs/task_limits.ignored
+if [ -s /vm/logs/task_limits.cases ]; then
+  before=$(cat /proc/sys/kernel/threads-max)
+  say "task_limits started"
+  started=$SECONDS
+  # shellcheck disable=SC2046 # one argument per case
+  (cd crates/paludarium-harness && timeout -k 10 200 "$root/$binary" --ignored \
+    --test-threads=1 --exact $(cat /vm/logs/task_limits.cases) --nocapture < /dev/null) > /vm/logs/task_limits.log 2>&1
+  status=$?
+  say "task_limits ended with $status after $((SECONDS - started)) s: $(grep -aE '^test result:' /vm/logs/task_limits.log | tail -1)"
+  say "task_limits: kernel.threads-max was $before, and is $(cat /proc/sys/kernel/threads-max)"
+else
+  say "task_limits: no cases listed"
+  echo "no task_limits cases listed" > /vm/logs/task_limits.log
+fi

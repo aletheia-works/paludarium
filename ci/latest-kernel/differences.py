@@ -27,8 +27,9 @@ REPORTED = Path(__file__).parents[2] / "crates/paludarium-types/src/lib.rs"
 
 # The suites run-suites.sh runs as a filtered part of a test binary, whose
 # other cases end as filtered out: diff_signals_time's clock_sets, which set
-# the clock and so run last and alone.
-FILTERED = {"clock_sets"}
+# the clock, and diff_processes' task_limits, which set kernel.threads-max, and
+# so run last and alone.
+FILTERED = {"clock_sets", "task_limits"}
 
 # The new differences whose lines are printed, and how many lines of each, cut
 # to how many characters: together well under the 1 MiB past which GitHub drops

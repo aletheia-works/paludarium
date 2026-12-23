@@ -1,11 +1,15 @@
 /* What RLIMIT_NPROC counts and refuses, compared with Linux: nproc-tasks makes
    tasks at and past the limit, nproc-exec changes to a user past its limit and
-   runs a program, and nproc-namespace does both in user namespaces. Runs as
-   root: every row runs in a process group of its own, as users no other case
-   has, so that what else runs on the machine does not count. */
+   runs a program, and nproc-namespace does both in user namespaces.
+   nproc-machine reaches kernel.threads-max too, which it sets for the whole
+   machine, so natively it runs only in the latest kernel's virtual machine
+   (ci/latest-kernel/run-suites.sh). Runs as root: every row runs in a process
+   group of its own, as users no other case has, so that what else runs on the
+   machine does not count. */
 #define _GNU_SOURCE
 #include <errno.h>
 #include <fcntl.h>
+#include <poll.h>
 #include <sched.h>
 #include <signal.h>
 #include <stdint.h>
@@ -860,6 +864,100 @@ CASE(clone3_after) {
 }
 /* The rows of each mode, and the first user of its own, which no other mode's
    rows have: they may run at once. */
+/* The rows that reach kernel.threads-max. While it is 1 no one on the machine
+   makes a task, so the row's body runs in a child made before, which asks this
+   process, still root, to lower it and to put it back. */
+static int ask[2], answer[2];
+static void machine(char what) {
+    char c;
+    if (write(ask[1], &what, 1) != 1 || read(answer[0], &c, 1) != 1) printf("[no answer] ");
+}
+static void lower(void) { machine('l'); }
+static void restore(void) { machine('r'); }
+static void lowering(int u, void (*body)(int)) {
+    char was[32] = "", now[32] = "", c;
+    int fd = open("/proc/sys/kernel/threads-max", O_RDWR | O_CLOEXEC);
+    ssize_t n = pread(fd, was, sizeof was - 1, 0);
+    if (n <= 0 || pipe2(ask, O_CLOEXEC) || pipe2(answer, O_CLOEXEC)) {
+        printf("[threads-max %s] ", en(errno));
+        return;
+    }
+    pid_t p = fork();
+    if (!p) {
+        close(ask[0]);
+        close(answer[1]);
+        body(u);
+        fflush(stdout);
+        reap();
+        _exit(0);
+    }
+    close(ask[1]);
+    close(answer[0]);
+    struct pollfd wait = {ask[0], POLLIN, 0};
+    /* It is put back whatever the child does, before the row's alarm. */
+    while (poll(&wait, 1, 10000) == 1 && read(ask[0], &c, 1) == 1) {
+        if (c == 'l' ? pwrite(fd, "1", 1, 0) != 1 : pwrite(fd, was, n, 0) != n) break;
+        (void)!write(answer[1], &c, 1);
+    }
+    int back = pwrite(fd, was, n, 0) == n && pread(fd, now, sizeof now - 1, 0) == n && !strcmp(was, now);
+    close(answer[1]);
+    if (!wait.revents) kill(p, SIGKILL);
+    waitpid(p, NULL, 0);
+    printf("back:%s ", back ? "ok" : "no");
+}
+static void both_reached_body(int u) {
+    become(u);
+    limit(1, 100);
+    lower();
+    printf("fork:%s ", once());
+    printf("thread:%s ", en(make(THREAD) < 0 ? errno : 0));
+    restore();
+    printf("user_limit_only:%s ", once());
+    limit(2, 100);
+    printf("neither:%s ", once());
+}
+CASE(both_reached) { lowering(u, both_reached_body); }
+static void root_at_machine_body(int u) {
+    (void)u;
+    limit(1, 100);
+    lower();
+    printf("fork:%s ", once());
+    restore();
+    printf("restored:%s ", once());
+}
+CASE(root_at_machine) { lowering(u, root_at_machine_body); }
+/* A task the machine's limit refused counts for the user no more. */
+static void given_back_body(int u) {
+    become(u);
+    limit(3, 100);
+    lower();
+    for (int i = 0; i < 4; i++) printf("fork:%s ", once());
+    restore();
+    grow(FORK, 5);
+}
+CASE(given_back) { lowering(u, given_back_body); }
+/* The user's limit is asked first: a clone past it leaves the mark that
+   setresuid made, and one the machine's limit refuses takes it away. */
+static void mark_goes_body(int u) {
+    over(u, 5);
+    limit(50, 100);
+    lower();
+    printf("fork:%s ", once());
+    restore();
+    limit(3, 100);
+    printf("exec:");
+    printf("%s ", run("ran"));
+}
+CASE(mark_goes) { lowering(u, mark_goes_body); }
+static void mark_stays_body(int u) {
+    over(u, 5);
+    lower();
+    printf("fork:%s ", once());
+    restore();
+    printf("exec:");
+    printf("%s ", run("ran"));
+}
+CASE(mark_stays) { lowering(u, mark_stays_body); }
 static const struct row {
     const char *name;
     void (*run)(int);
@@ -914,7 +1012,12 @@ static const struct row {
                   {"ns_raised", ns_raised},       {"ns_raised_outside", ns_raised_outside},
                   {"ns_lowered", ns_lowered},     {"ns_own_count", ns_own_count},
                   {"ns_root", ns_root},           {"ns_over_exec", ns_over_exec},
-                  {"ns_two_users", ns_two_users}, {"exec_unshare", exec_unshare}};
+                  {"ns_two_users", ns_two_users}, {"exec_unshare", exec_unshare}},
+  machines[] = {{"both_reached", both_reached},
+                {"root_at_machine", root_at_machine},
+                {"given_back", given_back},
+                {"mark_goes", mark_goes},
+                {"mark_stays", mark_stays}};
 #define MODE(name, rows, uid) {name, rows, sizeof rows / sizeof *rows, uid}
 static const struct {
     const char *name;
@@ -922,7 +1025,7 @@ static const struct {
     size_t count;
     int uid;
 } modes[] = {MODE("nproc-tasks", tasks, 20000), MODE("nproc-exec", execs, 30000),
-             MODE("nproc-namespace", namespaces, 35000)};
+             MODE("nproc-namespace", namespaces, 35000), MODE("nproc-machine", machines, 37000)};
 
 static void row(const struct row *row) {
     printf("%s: ", row->name);

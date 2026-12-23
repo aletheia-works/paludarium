@@ -148,6 +148,22 @@ pub(crate) fn joins(pending: &mut Vec<PendingSignal>, signal: &PendingSignal) ->
     false
 }
 
+/// The signals a timer queued among the process's `pending` from index `from`
+/// on take the place of those that have only their number, whichever that is:
+/// it is one with no other signal. Done once they were counted, as it moves
+/// them.
+pub(crate) fn replace_bare(pending: &mut Vec<PendingSignal>, from: usize) {
+    let sent = pending[from..]
+        .iter()
+        .filter(|s| s.timer.is_some())
+        .fold(0, |set, s| set | crate::signals::bit(s.number));
+    if sent != 0 {
+        pending.retain(|s| {
+            !matches!(s.share, Share::Bare) || sent & crate::signals::bit(s.number) == 0
+        });
+    }
+}
+
 #[cfg(test)]
 #[path = "sigpending_tests.rs"]
 mod tests;

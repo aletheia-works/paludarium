@@ -8218,7 +8218,9 @@ io_uring に登録した personality と、ワーカーに渡した要求も資�
   どのプロセスのスレッドにも届き、`tgkill` はプロセス `tgid` のスレッドにだけ届きます。0 以下の
   ID は先に `EINVAL` を返します。送る相手がなければ、`kill`・`tkill`・`tgkill`・
   `rt_sigqueueinfo`・`rt_tgsigqueueinfo`・`pidfd_send_signal` は無効なシグナルでも `ESRCH`
-  を返し、相手がいれば無効なシグナルは許可より先に `EINVAL` を返します。Linux の
+  を返し、相手がいれば無効なシグナルは許可より先に `EINVAL` を返します。終わった最初の
+  スレッドも、プロセスが回収されるまでは残っていて、そこへの `tkill`、`tgkill`、
+  `rt_tgsigqueueinfo` は成功し、何も積みません。Linux の
   `check_kill_permission` と同じく、スレッドがほかのプロセスに送れるのは、実ユーザー ID か
   実効ユーザー ID が相手の実 ID か保存 ID と同じか、`CAP_KILL` があるときで、`SIGCONT` は
   同じセッションの中でも送れます。そうでなければ `kill`、`tkill`、`tgkill`、`rt_sigqueueinfo`、

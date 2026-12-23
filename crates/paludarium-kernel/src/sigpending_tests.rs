@@ -111,6 +111,33 @@ fn a_signal_without_its_siginfo_is_one_with_the_others() {
     assert!(joins(&mut pending, &queued(10, 0)));
 }
 
+/// `timer_after_bare`: a timer's signal takes the place of one that has only
+/// its number, a standard one's too, and of no other.
+#[test]
+fn a_timers_signal_replaces_one_without_its_siginfo() {
+    let bare = |number| PendingSignal {
+        share: Share::Bare,
+        ..PendingSignal::user(number, 0)
+    };
+    let timer = |number| PendingSignal {
+        timer: Some(crate::signals::TimerSignal {
+            id: 0,
+            overrun: 0,
+            value: 0,
+            seq: 0,
+            periodic: false,
+        }),
+        ..PendingSignal::user(number, crate::signals::SI_TIMER)
+    };
+    let mut pending = vec![bare(RT), queued(RT, -1), bare(12), bare(10), queued(10, 0)];
+    replace_bare(&mut pending, 5);
+    assert_eq!(pending.len(), 5);
+    pending.extend([timer(RT), timer(10)]);
+    replace_bare(&mut pending, 5);
+    let left: Vec<_> = pending.iter().map(|s| (s.number, s.code)).collect();
+    assert_eq!(left, [(RT, -1), (12, 0), (10, 0), (RT, -2), (10, -2)]);
+}
+
 /// `at_limit`, `two_kills`: an inbox counts what it queues, its thread keeps
 /// the count while the signal is pending, and taking it gives it back.
 #[test]

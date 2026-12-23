@@ -4206,6 +4206,29 @@ mod user_signals {
         assert_eq!(all.signals_of(USER_KEY), 2, "SIGPROF");
     }
 
+    /// `timer_after_bare`: a timer that expires while `kill`'s signal of the
+    /// same number waits without its siginfo leaves its own alone.
+    #[test]
+    fn a_timers_signal_takes_a_bare_ones_place() {
+        let (mut k, mut t, m, all, _k) = child(1);
+        let event = [0, RT].into_iter().chain([0, 0, 0, 1000]);
+        for (at, word) in event.enumerate() {
+            m.write_u64(GuestAddr(DATA + 0x940 + 8 * at as u64), word)
+                .unwrap();
+        }
+        let make = [1, DATA + 0x940, DATA + 0xa00, 0, 0, 0];
+        assert_eq!(syscall(&mut k, &mut t, &m, 222, make), 0);
+        // The timer fills the limit, so this has only its number.
+        let pid = u64::from(t.tid);
+        assert_eq!(syscall(&mut k, &mut t, &m, 62, [pid, RT, 0, 0, 0, 0]), 0);
+        assert_eq!(all.signals_of(USER_KEY), 1);
+        let set = [0, 0, DATA + 0x950, 0, 0, 0];
+        assert_eq!(syscall(&mut k, &mut t, &m, 223, set), 0);
+        k.group.expire_timer(&mut t.state, u64::MAX / 2);
+        let taken = || k.group.take_process_signal(!0).map(|signal| signal.code);
+        assert_eq!([taken(), taken()], [Some(crate::signals::SI_TIMER), None]);
+    }
+
     /// `timer_exec_pending`: exec takes a timer's signal with the timer, and
     /// leaves the others.
     #[test]

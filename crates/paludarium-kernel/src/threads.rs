@@ -1162,6 +1162,7 @@ impl ThreadGroup {
             } else {
                 Vec::new()
             };
+            crate::sigpending::replace_bare(&mut pending.pending, queued);
             (directed, (timers.foreign_armed(task), fired))
         };
         self.timer_prepares(&prepares.into_inner());
@@ -1507,6 +1508,7 @@ impl ThreadGroup {
                 }
             }
             self.count_queued(&mut pending, before);
+            crate::sigpending::replace_bare(&mut pending.pending, before);
             (directed, queued)
         };
         if queued {
@@ -1646,19 +1648,20 @@ impl ThreadGroup {
         // Another thread's took one in with its number alone, which its
         // sender could not see here.
         let bare = back.iter().any(|s| matches!(s.share, Share::Bare));
-        // A standard signal sent since is one with it (`legacy_queue`); those
-        // sent since are not compared with each other, as several timers may
-        // each have sent the same.
+        // A standard signal sent since is one with it (`legacy_queue`), but
+        // not a timer's; those sent since were compared as they came.
         let mut since = Vec::new();
         for mut signal in pending.pending.drain(..) {
             if bare && let Share::Held(_, beside) = &mut signal.share {
                 *beside = Beside::Maybe;
             }
-            if !joins(&mut back, &signal) {
+            if signal.timer.is_some() || !joins(&mut back, &signal) {
                 since.push(signal);
             }
         }
+        let from = back.len();
         back.append(&mut since);
+        crate::sigpending::replace_bare(&mut back, from);
         pending.pending = back;
         numbers
     }
@@ -2202,6 +2205,7 @@ impl ThreadGroup {
                 (s.number, sent)
             })
             .collect();
+        crate::sigpending::replace_bare(&mut pending.pending, queued);
         drop(pending);
         self.timer_prepares(&prepares.into_inner());
         for (number, sent) in fired {

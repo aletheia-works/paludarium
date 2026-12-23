@@ -9841,7 +9841,9 @@ kernel.
   first. With nothing to send to, `kill`, `tkill`, `tgkill`,
   `rt_sigqueueinfo`, `rt_tgsigqueueinfo` and `pidfd_send_signal` give `ESRCH`,
   even for an invalid signal; otherwise an invalid signal gives `EINVAL`,
-  before the permission. A thread may signal another process, as Linux's
+  before the permission. A first thread that has ended is still there until
+  its process is reaped: `tkill`, `tgkill` and `rt_tgsigqueueinfo` to it
+  succeed and queue nothing. A thread may signal another process, as Linux's
   `check_kill_permission` decides, when its real or effective user ID is the
   target's real or saved one or it has `CAP_KILL`, and may send `SIGCONT`
   within its session; otherwise `kill`, `tkill`, `tgkill`, `rt_sigqueueinfo`,
@@ -9902,8 +9904,8 @@ kernel.
     counted for the real user the receiver has as each is sent, against the
     receiver's soft limit, whoever sends it; root is not exempt. A standard
     signal counts once, and each POSIX timer counts from `timer_create` until
-    it is deleted, as `execve` does, which takes a signal it sent and that
-    still waits with it. At the limit `timer_create` fails with `EAGAIN`, and so
+    it is deleted. `execve` deletes the timers, and takes away the signals
+    they sent that still wait. At the limit `timer_create` fails with `EAGAIN`, and so
     do `sigqueue`, `tgkill` and `tkill` of a real-time signal. A standard
     signal still comes: from `kill` or the kernel it is whole and counts past
     the limit, from the others it says only its number (`si_code`, `si_pid`

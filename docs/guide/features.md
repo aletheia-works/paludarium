@@ -7436,9 +7436,9 @@ kernel.
   as Linux's `pde_write` gives for a file without a write operation. A
   process's own files give `EINVAL`. Of those in its `net`, `netstat`,
   `snmp`, `snmp6`, `sockstat` and `sockstat6` open so and give `EACCES`;
-  the others do not open (`EACCES`). A `pwrite` is `ESPIPE` but for `auxv`,
-  `cmdline`, `environ`, `pagemap` and `sessionid`, where it gives what a
-  write does. `ftruncate`, and `truncate` by path, take any size up to
+  the others do not open (`EACCES`). A `pwrite`, on a descriptor open only to
+  read too, is `ESPIPE` but for a process's `auxv`, `cmdline`, `environ`,
+  `pagemap` and `sessionid`, where it gives what a write does. `ftruncate`, and `truncate` by path, take any size up to
   2 GiB less one byte (`EFBIG`) and change nothing; those of files of `/sys`
   take any. `truncate` asks for write permission, which root has for all but
   the files of `/proc/sys` without a write bit (`EACCES`).

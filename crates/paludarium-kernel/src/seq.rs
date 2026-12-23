@@ -303,6 +303,12 @@ impl SeqFile {
 pub(crate) fn is_file(file: &dyn std::any::Any) -> bool {
     file.is::<SeqFile>()
 }
+/// Whether `file` is one of these opened with `seq_open`, which takes no
+/// `pwrite` whatever its access mode.
+pub(crate) fn seq_opened(file: &dyn std::any::Any) -> bool {
+    file.downcast_ref::<SeqFile>()
+        .is_some_and(|file| file.seq_opened)
+}
 /// Whether a poll of `file` tells of changes ([`SeqFile::telling`]).
 pub(crate) fn tells(file: &dyn FileHandle) -> bool {
     file.as_any()

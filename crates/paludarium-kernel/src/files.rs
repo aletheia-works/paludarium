@@ -5208,10 +5208,24 @@ fn positioned(
     }) {
         return Err(Errno::ESPIPE);
     }
+    if write && opened_without_pwrite(&file) {
+        return Err(Errno::ESPIPE);
+    }
     if file.flags() & 3 == if write { 0 } else { 1 } {
         return Err(Errno::EBADF);
     }
     Ok(file)
+}
+/// Whether the open took `FMODE_PWRITE` away from the file, as `seq_open`
+/// does. One of `/sys` opened to write has it back.
+fn opened_without_pwrite(file: &Arc<dyn FileHandle>) -> bool {
+    file.as_any().is_some_and(|any| {
+        crate::seq::seq_opened(any)
+            || any
+                .downcast_ref::<crate::proc::GeneratedFile>()
+                .is_some_and(crate::proc::GeneratedFile::seq_opened)
+            || any.is::<crate::sysfs::Opened>() && file.flags() & 3 == 0
+    })
 }
 /// Whether the file's positions are unsigned (Linux's
 /// `FOP_UNSIGNED_OFFSET`, `unsigned_offsets`): `/proc/<pid>/mem`'s, whose

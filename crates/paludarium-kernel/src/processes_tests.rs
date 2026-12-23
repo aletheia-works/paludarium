@@ -7979,6 +7979,15 @@ mod shm {
             assert_eq!(call(77, [fd, 1, 0, 0, 0, 0]), 0, "{path}");
             let unread = Errno::EBADF.to_syscall_return();
             assert_eq!(call(0, [fd, PATH, 8, 0, 0, 0]), unread, "{path}");
+            // Open to read, too, seq_open leaves nowhere to pwrite.
+            let fd = call(2, [PATH, 0, 0, 0, 0, 0]);
+            let refused = if pwrite == ESPIPE {
+                ESPIPE
+            } else {
+                Errno::EBADF
+            };
+            let refused = refused.to_syscall_return();
+            assert_eq!(call(18, [fd, PATH, 1, 0, 0, 0]), refused, "{path}");
         }
         // A list of sockets does not open so.
         m.write(GuestAddr(PATH), b"/proc/self/net/tcp\0").unwrap();

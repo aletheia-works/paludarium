@@ -6228,8 +6228,8 @@ io_uring に登録した personality と、ワーカーに渡した要求も資�
 - root はこれらのシステムのファイルを書き込み用に開けますが、書き込みは `EIO` です。書き込みの
   操作がないファイルに Linux の `pde_write` が返すのと同じです。プロセス自身のファイルへの書き込みは
   `EINVAL` です。その `net` のうち `netstat`、`snmp`、`snmp6`、`sockstat`、`sockstat6` は
-  開けて、書き込みが `EACCES` になり、ほかは開けません（`EACCES`）。`pwrite` は `ESPIPE` ですが、
-  `auxv`、`cmdline`、`environ`、`pagemap`、`sessionid` では書き込みと同じ結果です。
+  開けて、書き込みが `EACCES` になり、ほかは開けません（`EACCES`）。`pwrite` は、読むためだけに開いたものでも `ESPIPE` ですが、
+  プロセスの `auxv`、`cmdline`、`environ`、`pagemap`、`sessionid` では書き込みと同じ結果です。
   `ftruncate` とパスによる `truncate` は、2 GiB より 1 バイト小さい大きさまで受け付けて
   （それより大きいと `EFBIG`）何も変えません。`/sys` のファイルではどの大きさも受け付けます。
   `truncate` は書き込みの許可を確かめます。root はどのファイルにも許可がありますが、書き込みビットの

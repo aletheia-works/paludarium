@@ -2336,6 +2336,11 @@ impl GeneratedFile {
             seq_opened: true,
         }
     }
+    /// Whether Linux opens it with `seq_open`, which takes no `pwrite`
+    /// whatever its access mode.
+    pub(crate) fn seq_opened(&self) -> bool {
+        self.seq_opened
+    }
     /// The same, for a file Linux does not open with `seq_open`, whose
     /// `lseek` is `generic_file_llseek`.
     pub(crate) fn not_seq_opened(self) -> Self {

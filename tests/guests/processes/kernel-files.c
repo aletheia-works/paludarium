@@ -21,9 +21,10 @@ static const char *const files[] = {
     "/proc/self/net/tcp", "/proc/self/net/dev", "/proc/self/fdinfo/1",  "/proc/sys/kernel/ostype",
     "/sys/devices/system/cpu/possible",
 };
-/* Of these, the ones truncate is asked of; the last is no file. */
+/* The ones truncate is asked of; the last is no file. Not /proc/cmdline, whose
+   size is the machine's own command line's. */
 static const char *const sized[] = {
-    "/proc/uptime",           "/proc/cmdline",           "/proc/self/comm",
+    "/proc/uptime",           "/proc/self/comm",
     "/proc/self/status",      "/proc/self/environ",      "/proc/self/net/tcp",
     "/proc/sys/kernel/shmmax", "/proc/sys/kernel/ostype", "/sys/devices/system/cpu/possible",
     "/proc/self",

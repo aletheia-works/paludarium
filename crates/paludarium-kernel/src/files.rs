@@ -404,7 +404,10 @@ fn first_table(
         devices,
         [pts, queues],
         crate::mounts::device_shm(clock, shmem_charges),
-        |superblock| sys.root(&sys.first_super(superblock), sys_flags, true),
+        |superblock| {
+            sys.first_super(&superblock);
+            sys.root(&superblock, sys_flags, true)
+        },
     );
     (table, sys)
 }
@@ -8474,8 +8477,9 @@ pub(crate) fn anon_inode_stat() -> FileStat {
 }
 /// The device of the file a descriptor holds: an internal file system's for
 /// a memfd, a namespace file, a pipe, a socket, a pidfd or a file of no type
-/// (an anonymous inode) that no path opened, else that of the mount holding
-/// its path.
+/// (an anonymous inode) that no path opened, else that of the mount it was
+/// opened on ([`FileHandle::mount_device`]), or for a file that does not know
+/// the one holding its path.
 pub(crate) fn descriptor_device(c: &Context<'_>, d: &Descriptor) -> u64 {
     descriptor_device_in(&*c.files.fs(), d)
 }
@@ -8492,7 +8496,7 @@ pub(crate) fn descriptor_device_in(fs: &dyn FileSystem, d: &Descriptor) -> u64 {
         return crate::namespaces::DEVICE;
     }
     if !d.path.is_empty() {
-        let device = fs.device(&d.path);
+        let device = (d.file.mount_device()).unwrap_or_else(|| fs.device(&d.path));
         // One opened through a proc file system `mount` made is on its own.
         return match &d.proc_view {
             Some(view) if in_proc(&d.path) && device == fs.device(b"/proc") => view.device,
@@ -10659,6 +10663,12 @@ impl FileHandle for PathOnly {
             Shown::Stat(_) => None,
         }
     }
+    fn mount_device(&self) -> Option<u64> {
+        match &self.file {
+            Shown::File(file) => file.mount_device(),
+            Shown::Stat(_) => None,
+        }
+    }
     fn out_of_mount(&self) -> bool {
         match &self.file {
             Shown::File(file) => file.out_of_mount(),
@@ -10772,6 +10782,9 @@ impl FileHandle for DetachedRoot {
     }
     fn dentry_path(&self) -> Option<(Vec<u8>, bool)> {
         self.file.dentry_path()
+    }
+    fn mount_device(&self) -> Option<u64> {
+        self.file.mount_device()
     }
     fn out_of_mount(&self) -> bool {
         true

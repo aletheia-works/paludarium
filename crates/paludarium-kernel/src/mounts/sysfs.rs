@@ -1,14 +1,15 @@
 //! Mounts of sysfs (`mount -t sysfs`): the options its context takes, the
 //! checks before the mount is made, and the mount itself, which shows the
-//! superblock of the caller's network namespace ([`crate::sysfs::Super`]).
+//! superblock of the caller's network namespace
+//! ([`crate::sysfs::SysFs::super_of`]).
 use std::sync::Arc;
 
 use paludarium_types::Errno;
 
-use super::{CAP_SYS_ADMIN, MS_RDONLY, Refused, Value, common_flag};
+use super::{CAP_SYS_ADMIN, MS_RDONLY, Refused, Value, common_flag, common_flags};
 use crate::namespaces::Namespace;
 use crate::syscalls::Context;
-use crate::sysfs::Super;
+use paludarium_vfs::GeneratedSuper;
 
 pub(super) use crate::sysfs::KIND;
 
@@ -67,15 +68,15 @@ impl Sysfs {
         self.source = Some(value.to_vec());
         Ok(())
     }
-    /// The superblock of the network namespace. A new one is read-only when
-    /// the options or `sb_flags` ask for it; one that is there stays as it
-    /// is.
-    pub(super) fn superblock(&self, c: &Context<'_>, sb_flags: u64) -> Arc<Super> {
-        let read_only = (sb_flags | self.sb_set) & !self.sb_clear & MS_RDONLY != 0;
+    /// The superblock of the network namespace, and whether it is new. A new
+    /// one has the flags the options and `sb_flags` ask for; one that is
+    /// there stays as it is.
+    pub(super) fn superblock(&self, c: &Context<'_>, sb_flags: u64) -> (GeneratedSuper, bool) {
+        let flags = (sb_flags | self.sb_set) & !self.sb_clear;
         let namespaced = c.files.namespaced();
-        c.files
-            .sys
-            .super_of(&self.net, || namespaced.generated_super(read_only))
+        c.files.sys.super_of(&self.net, || {
+            namespaced.generated_super(flags & MS_RDONLY != 0, common_flags(flags))
+        })
     }
     /// The mount on the resolved `target` with the superblock flags
     /// `sb_flags` and the mount flags `mount_flags`: where the caller may
@@ -90,28 +91,18 @@ impl Sysfs {
         sb_flags: u64,
         mount_flags: u32,
     ) -> Result<u64, Errno> {
-        let superblock = self.superblock(c, sb_flags);
+        let (superblock, _) = self.superblock(c, sb_flags);
         let locks = super::revealing(c, KIND, mount_flags)?;
         super::lock_mount(refused)?;
         if !super::check_mnt(c, &c.group.namespaces(c.tid).mnt) {
             return Err(Errno::EINVAL);
         }
         let namespaced = crate::files::telling_types(c, &[target]);
-        if namespaced.is_root_of(target, superblock.generated())? {
-            return Err(super::EBUSY);
+        if namespaced.directory(target)? {
+            crate::files::seen_where_mounted(c, None, target)?;
         }
-        if !namespaced.directory(target)? {
-            return Err(Errno::ENOTDIR);
-        }
-        crate::files::seen_where_mounted(c, None, target)?;
         let root = c.files.sys.root(&superblock, mount_flags, false);
-        namespaced.mount_generated_super(
-            target,
-            root,
-            superblock.generated(),
-            self.named(),
-            locks,
-        )?;
+        namespaced.mount_generated_super(target, root, &superblock, self.named(), locks)?;
         Ok(0)
     }
     /// `fsmount` of `superblock` with the mount flags `mount_flags`: the
@@ -120,17 +111,14 @@ impl Sysfs {
     pub(super) fn fsmount(
         &self,
         c: &Context<'_>,
-        superblock: &Arc<Super>,
+        superblock: &GeneratedSuper,
         mount_flags: u32,
     ) -> Result<(Vec<u8>, paludarium_vfs::MountPin, u64), Errno> {
         let locks = super::revealing(c, KIND, mount_flags)?;
         let root = c.files.sys.root(superblock, mount_flags, false);
-        c.files.namespaced().mount_detached_generated_super(
-            root,
-            superblock.generated(),
-            self.named(),
-            locks,
-        )
+        c.files
+            .namespaced()
+            .mount_detached_generated_super(root, superblock, self.named(), locks)
     }
     /// The source mountinfo shows, `none` when no one gave it.
     fn named(&self) -> Vec<u8> {

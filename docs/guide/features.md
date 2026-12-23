@@ -3934,9 +3934,14 @@ kernel.
   `sync`, ...) and a `source` alone; any other option is `EINVAL`.
   - **One superblock** for each network namespace, with one device, which
     `/sys` has from start-up for the first. Only the mount that makes it
-    decides whether it is read-only; a later `MS_RDONLY` makes that mount
-    alone read-only. `MS_REMOUNT` changes it for every mount of it, and
-    `MS_REMOUNT | MS_BIND` changes one mount. The first user namespace owns
+    decides whether it is read-only and has `sync`, `dirsync` or `lazytime`,
+    which mountinfo shows; a later `MS_RDONLY` makes that mount alone
+    read-only. `MS_REMOUNT` changes them, but for `dirsync`, for every mount
+    of it, and `MS_REMOUNT | MS_BIND` changes one mount. It lasts as long as
+    a mount, an open file or a file system context has it; then the watches
+    on it end (`IN_UNMOUNT`). `FSCONFIG_CMD_CREATE_EXCL` refuses one that is
+    there already (`EBUSY`, and it logs `w sysfs: reusing existing filesystem
+    not allowed`). The first user namespace owns
     every one of them, so `MS_REMOUNT` without `MS_BIND` in another is
     `EPERM`, in a network namespace of its own too.
   - **Where:** on a directory (`ENOTDIR`), but not on the root of a mount of

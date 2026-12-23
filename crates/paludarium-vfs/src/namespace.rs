@@ -115,6 +115,16 @@ impl Listed for MountTable {
     }
 }
 impl Numbers {
+    /// The last mount of the superblock with the device minor `minor` is
+    /// freed (`deactivate_super`): the hook hears of it before the device is
+    /// free for another.
+    fn superblock_gone(&self, minor: u64) {
+        let hook = lock(&self.superblocks).clone();
+        if let Some(hook) = hook {
+            hook(minor & 0xff | (minor & !0xff) << 12);
+        }
+        lock(&self.minors).remove(&minor);
+    }
     /// The next unique mount ID.
     fn unique(&self) -> u64 {
         UNIQUE_OFFSET + 1 + self.uniques.fetch_add(1, Ordering::SeqCst)
@@ -180,13 +190,17 @@ impl Numbers {
     }
 }
 
-/// What every mount of a superblock shares: whether it is read-only
-/// (`SB_RDONLY`), and how many files are open for writing on its mounts,
-/// which a remount read-only refuses (`sb_prepare_remount_readonly`).
+/// What every mount of a superblock shares, and every file open on one:
+/// whether it is read-only (`SB_RDONLY`), and how many files are open for
+/// writing on its mounts, which a remount read-only refuses
+/// (`sb_prepare_remount_readonly`); and for a [`GeneratedSuper`] its other
+/// flags and its device.
 #[derive(Default)]
 struct SuperState {
     read_only: AtomicBool,
     writers: AtomicUsize,
+    common: Mutex<CommonFlags>,
+    device: Option<SuperDevice>,
 }
 impl SuperState {
     /// A new superblock's, read-only with `read_only`.
@@ -400,14 +414,8 @@ impl std::fmt::Debug for Settings {
     }
 }
 impl Drop for Superblock {
-    /// Its last mount is freed (`deactivate_super`): the hook hears of it
-    /// before its device is free for another.
     fn drop(&mut self) {
-        let hook = lock(&self.numbers.superblocks).clone();
-        if let Some(hook) = hook {
-            hook(self.device());
-        }
-        lock(&self.numbers.minors).remove(&self.minor);
+        self.numbers.superblock_gone(self.minor);
     }
 }
 impl Superblock {
@@ -769,7 +777,8 @@ pub type EndHook = Arc<dyn Fn(&MountTable) + Send + Sync>;
 /// It may run while a table is being changed, so it must not use one.
 pub type ReleaseHook = Arc<dyn Fn(u64) + Send + Sync>;
 
-/// What a machine's tables tell of a tmpfs superblock as it goes, as
+/// What a machine's tables tell of a tmpfs superblock or a
+/// [`GeneratedSuper`] as it goes, as
 /// Linux's `generic_shutdown_super` calls `fsnotify_sb_delete`: its
 /// device, once its last mount is freed ([`ReleaseHook`]), before the
 /// device is free for another. A hook point for inotify's `IN_UNMOUNT`. It
@@ -1384,6 +1393,8 @@ pub struct Target {
     /// What the kernel keeps with a file system it makes the files of
     /// ([`GeneratedSource::kept`]).
     pub kept: Option<Kept>,
+    /// Its superblock, for one of the kernel's that mounts share.
+    pub generated: Option<GeneratedSuper>,
     pub read_only: ReadOnly,
 }
 
@@ -2058,6 +2069,7 @@ impl NamespacedFs {
                 Backing::Generated(fs) => fs.0.kept.clone(),
                 _ => None,
             },
+            generated: GeneratedSuper::of(&e.token.state),
             read_only: e.read_only(),
         }
     }
@@ -2086,6 +2098,16 @@ impl NamespacedFs {
     /// Each table is told of the mounts it takes in ([`MountHook`]) once
     /// all are added.
     fn attached(&self, tree: Vec<Entry>, spreads: Vec<Spread>) -> Result<(), Errno> {
+        self.attached_unless(tree, spreads, |_| false)
+    }
+    /// [`Self::attached`], or `EBUSY` where `busy` says so of the mounts
+    /// there are as `tree` would go in.
+    fn attached_unless(
+        &self,
+        tree: Vec<Entry>,
+        spreads: Vec<Spread>,
+        busy: impl FnOnce(&[Entry]) -> bool,
+    ) -> Result<(), Errno> {
         let (own, others): (Vec<Spread>, Vec<Spread>) = spreads
             .into_iter()
             .partition(|s| Arc::ptr_eq(&s.table, &self.table));
@@ -2101,6 +2123,9 @@ impl NamespacedFs {
             told.extend(attach(&spread.added));
         }
         self.table.update(|entries| {
+            if busy(entries) {
+                return Err(EBUSY);
+            }
             entries.extend(tree);
             for spread in own {
                 spread.apply(entries);
@@ -3836,7 +3861,7 @@ impl FileSystem for NamespacedFs {
                             "nsfs" => e.root[1..].to_vec(),
                             _ => e.root.clone(),
                         },
-                        String::new(),
+                        lock(&e.token.state.common).shown.clone(),
                         fs.0.kept
                             .as_ref()
                             .and_then(|kept| kept.1.as_ref())
@@ -4357,7 +4382,11 @@ impl HostFs for NamespacedFs {
 
 #[path = "namespace_generated.rs"]
 mod generated;
-pub use generated::{GeneratedAt, GeneratedBacking, GeneratedSource, GeneratedSuper, Kept};
+use generated::SuperDevice;
+pub use generated::{
+    CommonFlags, GeneratedAt, GeneratedBacking, GeneratedSource, GeneratedSuper, Kept,
+    WeakGeneratedSuper,
+};
 
 #[cfg(test)]
 #[path = "namespace_tests.rs"]

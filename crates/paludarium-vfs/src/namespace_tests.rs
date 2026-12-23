@@ -1752,15 +1752,8 @@ fn an_ended_namespace_names_files_from_the_mount_each_is_in() {
     );
 }
 
-/// The mounts from start-up are the kernel's own, on `/proc`, `/dev` and
-/// `/sys`: a call on a path that names none of them goes straight through
-/// to the lower filesystem. With `/sys` (#1860) every call walked name by
-/// name, which made aube's install twice as slow and its frozen install five
-/// times as slow.
-#[test]
-fn a_path_outside_the_start_up_mounts_goes_straight_through() {
-    let (_, fs) = machine();
-    let source = |kind, base: &[u8]| GeneratedSource {
+fn generated_source(kind: &'static str, base: &[u8], shallow: bool) -> GeneratedSource {
+    GeneratedSource {
         kind,
         options: "",
         device: 0,
@@ -1773,12 +1766,46 @@ fn a_path_outside_the_start_up_mounts_goes_straight_through() {
             ..FileStat::default()
         },
         flags: 0,
-        shallow: true,
+        shallow,
         mount_namespace: None,
         instance: 0,
         kept: None,
         backing: None,
-    };
+    }
+}
+/// Of threads that mount one superblock on the same place at once, one
+/// does, whichever looked the place up first.
+#[test]
+fn threads_do_not_mount_a_superblock_on_itself() {
+    let (_, fs) = machine();
+    for _ in 0..200 {
+        let superblock = fs.generated_super(false, CommonFlags::default());
+        let start = std::sync::Barrier::new(4);
+        let mount = || {
+            let source = generated_source("sysfs", b"/sys", false);
+            start.wait();
+            fs.mount_generated_super(b"/tmp/m", source, &superblock, b"s".to_vec(), 0)
+        };
+        let results: Vec<_> = std::thread::scope(|scope| {
+            let threads: Vec<_> = (0..4).map(|_| scope.spawn(mount)).collect();
+            threads.into_iter().map(|t| t.join().unwrap()).collect()
+        });
+        let busy = results.iter().filter(|r| **r == Err(EBUSY)).count();
+        assert_eq!(busy, 3, "{results:?}");
+        let mounted = fs.umount_target(b"/tmp/m").unwrap();
+        fs.umount(mounted.id, false).unwrap();
+    }
+}
+
+/// The mounts from start-up are the kernel's own, on `/proc`, `/dev` and
+/// `/sys`: a call on a path that names none of them goes straight through
+/// to the lower filesystem. With `/sys` (#1860) every call walked name by
+/// name, which made aube's install twice as slow and its frozen install five
+/// times as slow.
+#[test]
+fn a_path_outside_the_start_up_mounts_goes_straight_through() {
+    let (_, fs) = machine();
+    let source = |kind, base| generated_source(kind, base, true);
     fs.mount_devices(
         source("proc", b"/proc"),
         source("devtmpfs", b"/dev"),

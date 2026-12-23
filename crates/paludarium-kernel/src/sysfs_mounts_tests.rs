@@ -8,6 +8,7 @@ const DATA: u64 = 0x60_0000;
 const OPEN: u64 = 2;
 const CLOSE: u64 = 3;
 const READ: u64 = 0;
+const FSTAT: u64 = 5;
 const MKDIR: u64 = 83;
 const READLINK: u64 = 89;
 const CHMOD: u64 = 90;
@@ -19,13 +20,21 @@ const FSOPEN: u64 = 430;
 const FSCONFIG: u64 = 431;
 const FSMOUNT: u64 = 432;
 const MOVE_MOUNT: u64 = 429;
+const INOTIFY_ADD_WATCH: u64 = 254;
+const INOTIFY_INIT1: u64 = 294;
+const IN_NONBLOCK: u64 = 0o4000;
+const IN_DELETE_SELF: u64 = 0x400;
+const MNT_DETACH: u64 = 2;
 const CLONE_NEWNS: u64 = 0x2_0000;
 const CLONE_NEWUSER: u64 = 0x1000_0000;
 const CLONE_NEWNET: u64 = 0x4000_0000;
 const MS_RDONLY: u64 = 1;
+const MS_SYNCHRONOUS: u64 = 16;
 const MS_REMOUNT: u64 = 32;
+const MS_DIRSYNC: u64 = 128;
 const MS_NOATIME: u64 = 1024;
 const MS_BIND: u64 = 4096;
+const MS_LAZYTIME: u64 = 1 << 25;
 const FDCWD: u64 = -100_i64 as u64;
 
 const EPERM: i64 = -1;
@@ -58,8 +67,27 @@ fn stat(e: &mut Env, path: &str) -> [u64; 4] {
 fn device(e: &mut Env, path: &str) -> u64 {
     stat(e, path)[0]
 }
+/// `st_dev` of the open file `fd`.
+fn open_device(e: &mut Env, fd: u64) -> u64 {
+    assert_eq!(e.call(FSTAT, [fd, DATA + 0x5000, 0, 0, 0]), 0);
+    e.m.read_u64(GuestAddr(DATA + 0x5000)).unwrap()
+}
 /// The mount's and the superblock's `ro` or `rw` of the last mount on `at`.
 fn access(e: &mut Env, at: &str) -> (String, String) {
+    let line = shown(e, at);
+    let first = |options: &str| options.split(',').next().unwrap().to_owned();
+    (
+        first(line.split(' ').nth(5).unwrap()),
+        first(line.rsplit(' ').next().unwrap()),
+    )
+}
+/// The superblock's options of the last mount on `at`.
+fn super_options(e: &mut Env, at: &str) -> String {
+    let line = shown(e, at);
+    line.rsplit(' ').next().unwrap().to_owned()
+}
+/// mountinfo's line of the last mount on `at`.
+fn shown(e: &mut Env, at: &str) -> String {
     let fd = e.on(OPEN, "/proc/self/mountinfo", [0, 0]) as u64;
     let mut text = Vec::new();
     loop {
@@ -75,12 +103,14 @@ fn access(e: &mut Env, at: &str) -> (String, String) {
     e.call(CLOSE, [fd, 0, 0, 0, 0]);
     let text = String::from_utf8(text).unwrap();
     let mut found = text.lines().filter(|l| l.split(' ').nth(4) == Some(at));
-    let line = found.next_back().unwrap();
-    let first = |options: &str| options.split(',').next().unwrap().to_owned();
-    (
-        first(line.split(' ').nth(5).unwrap()),
-        first(line.rsplit(' ').next().unwrap()),
-    )
+    found.next_back().unwrap().to_owned()
+}
+/// The oldest message of the context `fs`.
+fn log(e: &mut Env, fs: u64) -> String {
+    let n = e.call(READ, [fs, DATA + 0x5000, 256, 0, 0]);
+    let mut text = vec![0; usize::try_from(n).unwrap()];
+    e.m.read(GuestAddr(DATA + 0x5000), &mut text).unwrap();
+    String::from_utf8(text).unwrap()
 }
 fn pair(mount: &str, superblock: &str) -> (String, String) {
     (mount.to_owned(), superblock.to_owned())
@@ -162,6 +192,99 @@ fn a_network_namespace_has_a_sysfs_of_its_own() {
     assert_eq!(sysfs(&mut e, "/sys", 0, None), 0);
 }
 
+/// The first mount's flags are the superblock's, which a remount changes
+/// for every mount, but for `dirsync`.
+#[test]
+fn a_superblock_of_sysfs_keeps_its_flags() {
+    let mut e = made();
+    assert_eq!(sysfs(&mut e, "/tmp/a", MS_SYNCHRONOUS, None), 0);
+    assert_eq!(super_options(&mut e, "/tmp/a"), "rw");
+    assert_eq!(e.on(UMOUNT2, "/tmp/a", [0, 0]), 0);
+    assert_eq!(e.call(UNSHARE, [CLONE_NEWNET, 0, 0, 0, 0]), 0);
+    let flags = MS_SYNCHRONOUS | MS_DIRSYNC | MS_LAZYTIME;
+    assert_eq!(sysfs(&mut e, "/tmp/a", flags, None), 0);
+    assert_eq!(sysfs(&mut e, "/tmp/b", 0, None), 0);
+    assert_eq!(super_options(&mut e, "/tmp/b"), "rw,sync,dirsync,lazytime");
+    assert_eq!(remount(&mut e, "/tmp/b", 0), 0);
+    assert_eq!(super_options(&mut e, "/tmp/a"), "rw,dirsync");
+    assert_eq!(remount(&mut e, "/tmp/a", MS_SYNCHRONOUS), 0);
+    assert_eq!(super_options(&mut e, "/tmp/b"), "rw,sync,dirsync");
+    assert_eq!(super_options(&mut e, "/sys"), "rw");
+}
+
+/// An open file keeps the superblock once its mount is gone, and a watch
+/// ends with it.
+#[test]
+fn an_open_file_keeps_the_superblock_of_sysfs() {
+    let mut e = made();
+    assert_eq!(e.call(UNSHARE, [CLONE_NEWNET, 0, 0, 0, 0]), 0);
+    assert_eq!(sysfs(&mut e, "/tmp/a", MS_RDONLY, None), 0);
+    let fd = e.on(OPEN, "/tmp/a/kernel", [0, 0]) as u64;
+    assert_eq!(e.on(UMOUNT2, "/tmp/a", [MNT_DETACH, 0]), 0);
+    assert_eq!(sysfs(&mut e, "/tmp/b", 0, None), 0);
+    assert_eq!(super_options(&mut e, "/tmp/b"), "ro");
+    assert_eq!(open_device(&mut e, fd), device(&mut e, "/tmp/b"));
+    let watch = e.call(INOTIFY_INIT1, [IN_NONBLOCK, 0, 0, 0, 0]) as u64;
+    let at = e.put(0, "/tmp/b");
+    assert!(e.call(INOTIFY_ADD_WATCH, [watch, at, IN_DELETE_SELF, 0, 0]) > 0);
+    assert_eq!(e.on(UMOUNT2, "/tmp/b", [0, 0]), 0);
+    let events = [watch, DATA + 0x5000, 256, 0, 0];
+    assert_eq!(e.call(READ, events), -11);
+    assert_eq!(e.call(CLOSE, [fd, 0, 0, 0, 0]), 0);
+    // IN_UNMOUNT of a directory (IN_ISDIR), then IN_IGNORED.
+    assert_eq!(e.call(READ, events), 32);
+    let mask = |at| e.m.read_u64(GuestAddr(DATA + 0x5000 + at)).unwrap() >> 32;
+    assert_eq!((mask(0), mask(16)), (0x4000_2000, 0x8000));
+    assert_eq!(sysfs(&mut e, "/tmp/a", 0, None), 0);
+    assert_eq!(super_options(&mut e, "/tmp/a"), "rw");
+}
+
+/// An open file has the device of the mount it was opened on, also of a
+/// tmpfs, once that is gone from its place and another is there.
+#[test]
+fn an_open_file_keeps_its_device() {
+    let mut e = made();
+    assert_eq!(e.mount("/tmp/a", 0), 0);
+    let own = device(&mut e, "/tmp/a");
+    e.make("/tmp/a/f");
+    let fd = e.on(OPEN, "/tmp/a/f", [0, 0]) as u64;
+    let directory = e.on(OPEN, "/tmp/a", [0, 0]) as u64;
+    assert_eq!(e.on(UMOUNT2, "/tmp/a", [MNT_DETACH, 0]), 0);
+    assert_ne!(device(&mut e, "/tmp/a"), own);
+    assert_eq!(e.mount("/tmp/a", 0), 0);
+    for fd in [fd, directory] {
+        assert_eq!(open_device(&mut e, fd), own);
+    }
+}
+
+/// `FSCONFIG_CMD_CREATE_EXCL` takes only a superblock that is new.
+#[test]
+fn an_exclusive_context_refuses_the_superblock_that_is_there() {
+    let mut e = made();
+    let exclusive = |e: &mut Env| {
+        let kind = e.put(0, "sysfs");
+        let fs = e.call(FSOPEN, [kind, 0, 0, 0, 0]) as u64;
+        (fs, e.call(FSCONFIG, [fs, 8, 0, 0, 0]))
+    };
+    let refused = |e: &mut Env| {
+        let (fs, made) = exclusive(e);
+        assert_eq!(made, EBUSY);
+        assert_eq!(
+            log(e, fs),
+            "w sysfs: reusing existing filesystem not allowed\n"
+        );
+        assert_eq!(e.call(FSCONFIG, [fs, 6, 0, 0, 0]), EBUSY);
+    };
+    refused(&mut e);
+    assert_eq!(e.call(UNSHARE, [CLONE_NEWNET, 0, 0, 0, 0]), 0);
+    let (fs, made) = exclusive(&mut e);
+    assert_eq!(made, 0);
+    // The context has it.
+    refused(&mut e);
+    assert_eq!(e.call(CLOSE, [fs, 0, 0, 0, 0]), 0);
+    assert_eq!(exclusive(&mut e).1, 0);
+}
+
 /// A user namespace mounts only the sysfs of a network namespace it owns,
 /// within the terms of the one it sees.
 #[test]
@@ -198,12 +321,6 @@ fn a_context_mounts_sysfs() {
     let (empty, a) = (e.put(0, ""), e.put(1, "/tmp/a"));
     assert_eq!(e.call(MOVE_MOUNT, [at as u64, empty, FDCWD, a, 4]), 0);
     assert_eq!(device(&mut e, "/tmp/a"), sys);
-    let log = |e: &mut Env, fs| {
-        let n = e.call(READ, [fs, DATA + 0x5000, 256, 0, 0]);
-        let mut text = vec![0; usize::try_from(n).unwrap()];
-        e.m.read(GuestAddr(DATA + 0x5000), &mut text).unwrap();
-        String::from_utf8(text).unwrap()
-    };
     assert_eq!(log(&mut e, fs), "e sysfs: Unknown parameter 'bogus'\n");
 
     let new = CLONE_NEWUSER | CLONE_NEWNS | CLONE_NEWNET;

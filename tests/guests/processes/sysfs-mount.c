@@ -9,6 +9,8 @@
 /* The calls that have no function. */
 #include <sys/syscall.h>
 #define FSMOUNT_NAMESPACE 2
+/* A watch of a mount. */
+#include <sys/inotify.h>
 /* What a mount shows of itself. */
 #include <sys/vfs.h>
 /* A child, and the namespaces it is in. */
@@ -137,6 +139,73 @@ static void remounts(const char *flags, unsigned long superblock) {
     show(one);
     show(two);
 }
+/* fsconfig's FSCONFIG_CMD_CREATE_EXCL, which takes only a new superblock:
+   the context, or -1. */
+static int exclusive(const char *label) {
+    int fs = syscall(SYS_fsopen, "sysfs", 1);
+    printf("%s: fsopen=%d", label, failed(fs));
+    int r = failed(syscall(SYS_fsconfig, fs, 8, NULL, NULL, 0));
+    printf(" exclusive=%d again=%d\n", r, failed(syscall(SYS_fsconfig, fs, 8, NULL, NULL, 0)));
+    messages(fs);
+    if (!r) return fs;
+    close(fs);
+    return -1;
+}
+/* A tmpfs too: an open file has its device once another is in its place. */
+static void replaced(void) {
+    struct stat was = {0}, st = {0}, now = {0};
+    printf("tmpfs: %d\n", failed(mount("none", one, "tmpfs", 0, NULL)));
+    int r = failed(stat(one, &was));
+    int fd = open(one, O_RDONLY | O_DIRECTORY);
+    printf("  stat=%d open=%d", r, failed(fd));
+    printf(" detach=%d", failed(umount2(one, MNT_DETACH)));
+    printf(" another=%d", failed(mount("none", one, "tmpfs", 0, NULL)));
+    r = failed(fstat(fd, &st));
+    int s = failed(stat(one, &now));
+    printf(" fstat=%d stat=%d kept=%d new=%d\n", r, s, st.st_dev == was.st_dev, now.st_dev != was.st_dev);
+    close(fd);
+    umount2(one, MNT_DETACH);
+}
+/* How long a superblock lasts, and its flags but ro. */
+static void superblock(void) {
+    replaced();
+    int fs = exclusive("new");
+    exclusive("there");
+    if (fs >= 0) close(fs);
+    unsigned long flags = MS_RDONLY | MS_SYNCHRONOUS | MS_DIRSYNC | MS_LAZYTIME;
+    printf("first with flags: %d\n", mounted("s", one, flags, NULL));
+    info(one);
+    exclusive("mounted");
+    /* An open file keeps the superblock once its mount is gone. */
+    char kept[96];
+    snprintf(kept, sizeof kept, "%s/kernel", one);
+    int fd = open(kept, O_RDONLY | O_DIRECTORY);
+    printf("open: %d", failed(fd));
+    printf(" detach: %d\n", failed(umount2(one, MNT_DETACH)));
+    exclusive("open");
+    printf("then without: %d\n", mounted("s", two, 0, NULL));
+    struct stat of = {0}, st = {0};
+    int r = failed(fstat(fd, &of)), s = failed(stat(two, &st));
+    printf("  fstat=%d stat=%d same=%d\n", r, s, of.st_dev == st.st_dev);
+    info(two);
+    printf("remount: %d\n", failed(mount(NULL, two, NULL, MS_REMOUNT, NULL)));
+    info(two);
+    printf("remount sync: %d\n", failed(mount(NULL, two, NULL, MS_REMOUNT | MS_SYNCHRONOUS, NULL)));
+    info(two);
+    /* Its last hold ends a watch, and the next mount is of a new one. */
+    int in = inotify_init1(IN_NONBLOCK);
+    printf("watch: %d", failed(inotify_add_watch(in, two, IN_DELETE_SELF)));
+    printf(" umount: %d", failed(umount2(two, 0)));
+    struct inotify_event events[4];
+    printf(" event: %d", (int)read(in, events, sizeof events) > 0);
+    close(fd);
+    memset(events, 0, sizeof events);
+    int n = read(in, events, sizeof events);
+    printf(" closed: %d %x %x\n", n, events[0].mask, n > 16 ? events[1].mask : 0);
+    close(in);
+    printf("again: %d\n", mounted("s", one, 0, NULL));
+    info(one);
+}
 /* The mounts of a network namespace of its own, whose superblock is new. */
 static void network(void) {
     printf("first read-only: %d\n", mounted("s", one, MS_RDONLY, NULL));
@@ -173,11 +242,19 @@ static void within(const char *label, int namespaces, const char *cover, void (*
     fflush(stdout);
     pid_t child = fork();
     if (!child) {
+        /* f is only for the namespaces: outside them it would change what the
+           rest of the machine sees. */
+        int r = 0;
         if (cover) {
-            unshare(CLONE_NEWNS);
-            printf("cover: %d\n", failed(mount("none", cover, "tmpfs", 0, NULL)));
+            r = failed(unshare(CLONE_NEWNS));
+            if (!r) r = failed(mount("none", cover, "tmpfs", 0, NULL));
+            printf("cover: %d\n", r);
         }
-        printf("unshare: %d\n", failed(unshare(namespaces)));
+        if (!r) printf("unshare: %d\n", r = failed(unshare(namespaces)));
+        if (r) {
+            fflush(stdout);
+            _exit(1);
+        }
         if (namespaces & CLONE_NEWUSER) {
             put("/proc/self/setgroups", "deny");
             put("/proc/self/uid_map", "0 0 1");
@@ -192,7 +269,9 @@ static void within(const char *label, int namespaces, const char *cover, void (*
     printf("ended %x\n", status);
 }
 static void nobody(void) {
-    printf("setresuid: %d\n", failed(setresuid(65534, 65534, 65534)));
+    int r = failed(setresuid(65534, 65534, 65534));
+    printf("setresuid: %d\n", r);
+    if (r) return;
     chmod(base, 0755);
     once("nobody", "s", SAFE, NULL);
     printf("chmod: %d\n", failed(chmod("/sys/devices/system", 0700)));
@@ -201,25 +280,28 @@ static void nobody(void) {
    shows too; it is put back. */
 static void attributes(void) {
     char path[256];
-    struct stat was, st;
+    struct stat was = {0}, st = {0};
     struct timespec times[2] = {{1000000000, 0}, {1100000000, 0}};
     printf("== attributes\n");
     if (mounted("s", one, 0, NULL)) return;
     snprintf(path, sizeof path, "%s/devices/system", one);
     int fd = open("/sys/devices/system", O_RDONLY | O_DIRECTORY);
-    printf("stat: %d %o\n", failed(stat(path, &was)), was.st_mode);
+    int r = failed(stat(path, &was));
+    printf("open: %d stat: %d %o\n", failed(fd), r, was.st_mode);
+    /* Without them it could not be put back. */
+    if (fd < 0 || r) return;
     printf("chmod: %d\n", failed(chmod(path, 0711)));
     printf("chown: %d\n", failed(chown(path, 1, 2)));
     printf("utimensat: %d\n", failed(utimensat(AT_FDCWD, path, times, 0)));
-    fstat(fd, &st);
-    printf("in /sys: %o %d %d %ld\n", st.st_mode, (int)st.st_uid, (int)st.st_gid, (long)st.st_mtime);
+    r = failed(fstat(fd, &st));
+    printf("in /sys: %d %o %d %d %ld\n", r, st.st_mode, (int)st.st_uid, (int)st.st_gid, (long)st.st_mtime);
     printf("fchmod: %d\n", failed(fchmod(fd, 0755)));
     printf("fchown: %d\n", failed(fchown(fd, 0, 0)));
     times[0] = was.st_atim;
     times[1] = was.st_mtim;
     printf("futimens: %d\n", failed(futimens(fd, times)));
-    stat(path, &st);
-    printf("back: %o %d %d %d\n", st.st_mode, (int)st.st_uid, (int)st.st_gid, st.st_mtime == was.st_mtime);
+    r = failed(stat(path, &st));
+    printf("back: %d %o %d %d %d\n", r, st.st_mode, (int)st.st_uid, (int)st.st_gid, st.st_mtime == was.st_mtime);
     close(fd);
     umount2(one, MNT_DETACH);
 }
@@ -300,6 +382,7 @@ int main(int argc, char **argv) {
 
     attributes();
     within("a network namespace", CLONE_NEWNS | CLONE_NEWNET, NULL, network);
+    within("a new superblock", CLONE_NEWNS | CLONE_NEWNET, NULL, superblock);
     within("a user namespace", CLONE_NEWNS | CLONE_NEWUSER, NULL, user);
     within("user and network namespaces", CLONE_NEWNS | CLONE_NEWUSER | CLONE_NEWNET, NULL, user);
     within("the same, /sys/kernel covered", CLONE_NEWNS | CLONE_NEWUSER | CLONE_NEWNET, "/sys/kernel", user);

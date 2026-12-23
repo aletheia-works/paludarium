@@ -329,6 +329,11 @@ pub trait FileHandle: Send + Sync {
     fn dentry_path(&self) -> Option<(Vec<u8>, bool)> {
         None
     }
+    /// The device of the mount it was opened on, which stays its own once
+    /// that mount is gone from its place; none if it does not know.
+    fn mount_device(&self) -> Option<u64> {
+        None
+    }
     /// Whether a rename moved the file out of the root of the mount the
     /// description was opened through, which Linux's `d_path` names `/`
     /// ([`Self::dentry_path`] gives that name).

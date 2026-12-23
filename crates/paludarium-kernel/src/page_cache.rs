@@ -1971,6 +1971,12 @@ impl FileHandle for CoherentFile {
             Device::Fixed(_) => self.inner.guest_path_hint(),
         }
     }
+    fn mount_device(&self) -> Option<u64> {
+        match &self.device {
+            Device::Mount(_, device, ..) => Some(*device),
+            Device::Fixed(_) => None,
+        }
+    }
     fn dentry_path(&self) -> Option<(Vec<u8>, bool)> {
         let Device::Mount(_, _, place, ..) = &self.device else {
             return None;

@@ -27,6 +27,7 @@ use std::sync::{Arc, Mutex, PoisonError, Weak};
 
 use paludarium_host::{DirectoryEntry, FileHandle, FileStat, FsStats, HostFs};
 use paludarium_types::Errno;
+use paludarium_vfs::{GeneratedSuper, WeakGeneratedSuper};
 
 use crate::aux_clocks::AuxClocks;
 use crate::namespaces::Namespace;
@@ -243,29 +244,13 @@ impl Changes {
     }
 }
 
-/// A superblock of sysfs, one for each network namespace it is mounted in,
-/// which its mounts keep ([`paludarium_vfs::Kept`]).
-#[derive(Debug)]
-pub(crate) struct Super {
-    generated: paludarium_vfs::GeneratedSuper,
-}
-impl Super {
-    /// The superblock its mounts share.
-    pub(crate) fn generated(&self) -> &paludarium_vfs::GeneratedSuper {
-        &self.generated
-    }
-    /// The superblock of sysfs that `kept` is of, if it is one.
-    pub(crate) fn of(kept: &paludarium_vfs::Kept) -> Option<&Self> {
-        kept.0.downcast_ref()
-    }
-}
-
-/// The superblocks there are: the first network namespace's, and each other
-/// one's with that namespace.
+/// The superblocks there are, one for each network namespace sysfs is
+/// mounted in: the first namespace's, and each other one's with that
+/// namespace.
 #[derive(Debug, Default)]
 struct Supers {
-    first: Weak<Super>,
-    others: Vec<(Weak<Namespace>, Weak<Super>)>,
+    first: WeakGeneratedSuper,
+    others: Vec<(Weak<Namespace>, WeakGeneratedSuper)>,
 }
 
 /// The machine's sysfs, its times those of when the machine started.
@@ -301,24 +286,22 @@ impl SysFs {
         self.changes.change(node, f);
         Ok(())
     }
-    /// The superblock on `/sys` from start-up, the first network
+    /// Takes the superblock on `/sys` from start-up, the first network
     /// namespace's.
-    pub(crate) fn first_super(&self, generated: paludarium_vfs::GeneratedSuper) -> Arc<Super> {
-        let new = Arc::new(Super { generated });
-        self.supers().first = Arc::downgrade(&new);
-        new
+    pub(crate) fn first_super(&self, superblock: &GeneratedSuper) {
+        self.supers().first = superblock.downgrade();
     }
     /// The superblock of network namespace `net`, or a new one from `make`
-    /// when no mount or context has it.
+    /// when no mount, open file or context has it; and whether it is new.
     pub(crate) fn super_of(
         &self,
         net: &Arc<Namespace>,
-        make: impl FnOnce() -> paludarium_vfs::GeneratedSuper,
-    ) -> Arc<Super> {
+        make: impl FnOnce() -> GeneratedSuper,
+    ) -> (GeneratedSuper, bool) {
         let mut supers = self.supers();
         supers
             .others
-            .retain(|(net, kept)| net.strong_count() != 0 && kept.strong_count() != 0);
+            .retain(|(net, kept)| net.strong_count() != 0 && !kept.gone());
         let first = net.id() == crate::namespaces::NET_NS_INIT_ID;
         let there = if first {
             supers.first.upgrade()
@@ -327,17 +310,16 @@ impl SysFs {
             let found = supers.others.iter().find(|(of, _)| same(of));
             found.and_then(|(_, kept)| kept.upgrade())
         };
-        there.unwrap_or_else(|| {
-            let new = Arc::new(Super { generated: make() });
-            if first {
-                supers.first = Arc::downgrade(&new);
-            } else {
-                supers
-                    .others
-                    .push((Arc::downgrade(net), Arc::downgrade(&new)));
-            }
-            new
-        })
+        if let Some(there) = there {
+            return (there, false);
+        }
+        let new = make();
+        if first {
+            supers.first = new.downgrade();
+        } else {
+            supers.others.push((Arc::downgrade(net), new.downgrade()));
+        }
+        (new, true)
     }
     fn supers(&self) -> std::sync::MutexGuard<'_, Supers> {
         self.supers.lock().unwrap_or_else(PoisonError::into_inner)
@@ -347,14 +329,14 @@ impl SysFs {
     /// start-up with `shallow` ([`paludarium_vfs::GeneratedSource::shallow`]).
     pub(crate) fn root(
         self: &Arc<Self>,
-        superblock: &Arc<Super>,
+        superblock: &GeneratedSuper,
         flags: u32,
         shallow: bool,
     ) -> paludarium_vfs::GeneratedSource {
         paludarium_vfs::GeneratedSource {
             kind: KIND,
             options: "",
-            device: superblock.generated.device(),
+            device: superblock.device(),
             base: b"/sys".to_vec(),
             path: b"/".to_vec(),
             stat: node_stat(Node::Root, 1, self.started),
@@ -362,10 +344,7 @@ impl SysFs {
             shallow,
             mount_namespace: None,
             instance: 0,
-            kept: Some(paludarium_vfs::Kept(
-                Arc::clone(superblock) as Arc<dyn std::any::Any + Send + Sync>,
-                None,
-            )),
+            kept: None,
             backing: Some(paludarium_vfs::GeneratedBacking(
                 Arc::clone(self) as Arc<dyn paludarium_vfs::FileSystem>
             )),

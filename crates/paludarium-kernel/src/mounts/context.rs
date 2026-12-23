@@ -116,7 +116,7 @@ enum Made {
     Proc(Box<Procfs>),
     /// The sysfs of a network namespace, whose superblock other mounts may
     /// show too.
-    Sys(Box<Sysfs>, Arc<crate::sysfs::Super>),
+    Sys(Box<Sysfs>, paludarium_vfs::GeneratedSuper),
     /// The kernel's own devtmpfs, reconfigured with these options, which
     /// `fsmount` mounts again.
     Dev(Box<Tmpfs>),
@@ -161,11 +161,15 @@ impl State {
         if refused.message.is_empty() {
             return;
         }
+        self.say('e', &refused.message);
+    }
+    /// Logs `message` at `level`: `e` for an error, `w` for a warning.
+    fn say(&mut self, level: char, message: &str) {
         if self.log.len() == LOG_SIZE {
             self.log.pop_front();
         }
         self.log
-            .push_back(format!("e {}\n", refused.message).into_bytes());
+            .push_back(format!("{level} {message}\n").into_bytes());
     }
 }
 impl FileHandle for FsContext {
@@ -386,7 +390,9 @@ fn fsconfig(c: &mut Context<'_>, a: [u64; 6]) -> Result<u64, Errno> {
         state.phase = Phase::ReconfParams;
     }
     match cmd {
-        FSCONFIG_CMD_CREATE | FSCONFIG_CMD_CREATE_EXCL => create(c, &mut state),
+        FSCONFIG_CMD_CREATE | FSCONFIG_CMD_CREATE_EXCL => {
+            create(c, &mut state, cmd == FSCONFIG_CMD_CREATE_EXCL)
+        }
         FSCONFIG_CMD_RECONFIGURE => reconfigure(c, &mut state),
         _ => {
             if !matches!(state.phase, Phase::CreateParams | Phase::ReconfParams) {
@@ -490,8 +496,9 @@ fn fsconfig(c: &mut Context<'_>, a: [u64; 6]) -> Result<u64, Errno> {
 /// `vfs_cmd_create`: a context gathering parameters for a new superblock
 /// (`EBUSY`), `CAP_SYS_ADMIN` over the caller's user namespace
 /// (`mount_capable`, `EPERM`), then the superblock (`vfs_get_tree`), which
-/// a failure leaves the context without.
-fn create(c: &Context<'_>, state: &mut State) -> Result<u64, Errno> {
+/// a failure leaves the context without. With `exclusive` a superblock that
+/// is there already, which only sysfs's can be, is `EBUSY`.
+fn create(c: &Context<'_>, state: &mut State, exclusive: bool) -> Result<u64, Errno> {
     if state.phase != Phase::CreateParams {
         return Err(EBUSY);
     }
@@ -530,7 +537,12 @@ fn create(c: &Context<'_>, state: &mut State) -> Result<u64, Errno> {
             .map_err(Refused::from),
         Options::Proc(options) => Ok(Made::Proc(options.clone())),
         Options::Sys(options) => {
-            let superblock = options.superblock(c, 0);
+            let (superblock, new) = options.superblock(c, 0);
+            if exclusive && !new {
+                state.phase = Phase::Failed;
+                state.say('w', "sysfs: reusing existing filesystem not allowed");
+                return Err(EBUSY);
+            }
             Ok(Made::Sys(options.clone(), superblock))
         }
         // Its options reconfigure the one superblock, whose message a

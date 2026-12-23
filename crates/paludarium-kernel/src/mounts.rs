@@ -1102,6 +1102,15 @@ fn common_flag(key: &[u8]) -> Option<(u64, u64)> {
     }
 }
 
+/// The superblock flags `sb_flags` but whether it is read-only, and how
+/// mountinfo shows them.
+fn common_flags(sb_flags: u64) -> paludarium_vfs::CommonFlags {
+    paludarium_vfs::CommonFlags {
+        flags: sb_flags & (MS_SYNCHRONOUS | MS_DIRSYNC | MS_MANDLOCK | MS_LAZYTIME),
+        shown: common_options(sb_flags),
+    }
+}
+
 /// The superblock's options as `show_sb_opts` shows them.
 fn common_options(sb_flags: u64) -> String {
     [
@@ -1288,6 +1297,10 @@ fn reconfigure_superblock(
                     )?;
                     return Ok(None);
                 }
+                if let Some(shared) = &found.generated {
+                    let old = shared.common().flags;
+                    shared.set_common(common_flags(old & !mask | requested & mask));
+                }
                 let proc_super = found.kept.as_ref().and_then(crate::proc_mounts::Super::of);
                 if let (Some(proc), Some(proc_super)) = (proc, proc_super) {
                     let new = proc
@@ -1343,7 +1356,7 @@ fn over_superblock(c: &Context<'_>, found: &Target) -> bool {
     if let Some(proc) = found.kept.as_ref().and_then(crate::proc_mounts::Super::of) {
         return creds.capable_in(CAP_SYS_ADMIN, proc.owner());
     }
-    if (found.kept.as_ref()).is_some_and(|kept| crate::sysfs::Super::of(kept).is_some()) {
+    if found.kind == sysfs::KIND {
         return creds.capable(CAP_SYS_ADMIN);
     }
     match found

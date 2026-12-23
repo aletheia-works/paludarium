@@ -427,24 +427,30 @@ fn a_rename_that_changes_the_case_moves_the_mounts() {
     drop(host);
 }
 
-/// Where the directory cannot be listed, a rename between two names of one
-/// file gave it another spelling if it has no second link to be the other.
+/// A rename of a directory to itself, where its own cannot be listed, moves
+/// no mount, with a clone of it held that has it as its root.
 #[test]
-fn a_rename_where_nothing_is_listed_is_of_the_only_name() {
-    let (_, fs) = machine();
-    fs.mkdir(b"/tmp/d", 0o755).unwrap();
-    for file in [&b"/tmp/one"[..], b"/tmp/two"] {
-        fs.open(file, 66, 0o600).unwrap();
+#[cfg(unix)]
+fn a_rename_to_itself_where_nothing_is_listed_moves_no_mount() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let (fs, host) = machine_with_data("itself");
+    for directory in [&b"/data/in"[..], b"/data/in/d"] {
+        fs.mkdir(directory, 0o755).unwrap();
     }
-    fs.link(b"/tmp/two", b"/tmp/link").unwrap();
-    for (path, respelled) in [
-        (&b"/tmp/d"[..], true),
-        (b"/tmp/one", true),
-        (b"/tmp/two", false),
-    ] {
-        let file = fs.metadata(path, false).unwrap();
-        assert_eq!(NamespacedFs::respelled(&fs, path, &file, None), respelled);
-    }
+    let _tree = fs
+        .clone_tree(b"/data/in/d", false, (false, false), || Ok(Arc::new(())))
+        .unwrap();
+    let mode = |mode| {
+        let mode = std::fs::Permissions::from_mode(mode);
+        std::fs::set_permissions(host.0.join("in"), mode).unwrap();
+    };
+    let before = fs.mounts().len();
+    mode(0o300);
+    // A macOS host cannot open the directory.
+    let renamed = fs.rename(b"/data/in/d", b"/data/in/d");
+    mode(0o755);
+    assert!(matches!(renamed, Ok(()) | Err(Errno(13))), "{renamed:?}");
+    assert_eq!(fs.mounts().len(), before);
 }
 
 /// The same of a file with other links in the directory, on such a host: a

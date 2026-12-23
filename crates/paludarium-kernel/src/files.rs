@@ -3621,8 +3621,7 @@ fn place_at(c: &Context<'_>, dir: u64, raw: Vec<u8>, follow: bool) -> Result<Vec
     Ok(match followed(c, &p, follow)? {
         Some(Followed::Path { path, .. }) => path,
         Some(Followed::File(d)) => d.path,
-        // A symbolic link of a file system to one of the kernel's files.
-        None => through_generated_links(c, &p, follow)?.unwrap_or(p),
+        None => p,
     })
 }
 /// Whether the path at `ptr`, its last link followed, names `/dev` itself,
@@ -13508,9 +13507,6 @@ fn open_path(
             // A link on the way to a file the kernel generates.
             Err(e) => {
                 let target = generated_target(c, p, flags & O_NOFOLLOW == 0, e)?;
-                if let Some(error) = generated_names::open_create(c, &target, &target, flags) {
-                    return Err(error);
-                }
                 return open_path(c, &target, flags, mode);
             }
             Ok(file) => file,
@@ -14151,7 +14147,7 @@ fn links_within_limit(
 /// holds: the generated path, with the rest of `path` after it, for the
 /// kernel's own walk to take on (its links, as `/proc/self`). `None` when
 /// the walk stays out of them, or a name on the way is missing.
-pub(crate) fn into_generated(fs: &dyn HostFs, path: &[u8], follow: bool) -> Option<Vec<u8>> {
+fn into_generated(fs: &dyn HostFs, path: &[u8], follow: bool) -> Option<Vec<u8>> {
     into_generated_counted(fs, path, follow).map(|(p, _)| p)
 }
 /// [`into_generated`], with how many symbolic links the walk followed.

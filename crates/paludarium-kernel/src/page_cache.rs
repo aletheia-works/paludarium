@@ -2314,8 +2314,7 @@ impl HostFs for CoherentFs {
         const O_CREAT: u32 = 0o100;
         const O_EXCL: u32 = 0o200;
         const O_DIRECTORY: u32 = 0o200000;
-        // `O_CREAT | O_EXCL` follows no last link either.
-        let follow = flags & O_NOFOLLOW == 0 && flags & (O_CREAT | O_EXCL) != O_CREAT | O_EXCL;
+        let follow = flags & O_NOFOLLOW == 0;
         // The file the path names before the open, with its device: looked
         // up once, at the first check that needs it, and shared by those
         // after it, as nothing between them changes the file system.
@@ -2360,18 +2359,13 @@ impl HostFs for CoherentFs {
         let making =
             flags & O_CREAT != 0 && !self.caches.write_hints.is_empty() && lookup().is_err();
         // Nothing is made or emptied on a read-only mount, whatever the
-        // calls before found. A link to a file the kernel makes, which is
-        // not here, its caller follows next.
+        // calls before found.
         if flags & (O_CREAT | O_TRUNC) != 0
             && flags & O_PATH == 0
             && self.inner.read_only(path, follow).mount
             && match lookup() {
                 Ok((_, stat)) => flags & O_TRUNC != 0 && stat.mode & 0o170000 == REGULAR,
-                Err(_) => {
-                    flags & O_CREAT != 0
-                        && !crate::files::into_generated(&*self.inner, path, follow)
-                            .is_some_and(|to| crate::files::Generated::of(&to).kernels())
-                }
+                Err(_) => flags & O_CREAT != 0,
             }
         {
             return Err(EROFS);

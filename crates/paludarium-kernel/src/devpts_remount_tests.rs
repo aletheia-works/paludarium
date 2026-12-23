@@ -23,6 +23,7 @@ const MKDIR: u64 = 83;
 const SYMLINK: u64 = 88;
 const CHMOD: u64 = 90;
 const CHOWN: u64 = 92;
+const CHROOT: u64 = 161;
 const MOUNT: u64 = 165;
 const FSCONFIG: u64 = 431;
 const FSPICK: u64 = 433;
@@ -185,16 +186,6 @@ fn a_refused_option_changes_nothing() {
     for file in ["/dev/pts/7", "/dev/pts/x", "/proc/self/none"] {
         assert_eq!(remount(&mut e, file, 0, ""), -2, "{file}");
     }
-    // Nor what a symbolic link leads to, but for the root of one.
-    for (link, to, expected) in [
-        ("/tmp/to-ptmx", "/dev/pts/ptmx", EINVAL),
-        ("/tmp/to-new", "/dev/pts/new", -2),
-        ("/tmp/to-pts", PTS, 0),
-    ] {
-        let (to, at) = (e.put(1, to), e.put(2, link));
-        assert_eq!(e.call(SYMLINK, [to, at, 0, 0, 0]), 0);
-        assert_eq!(remount(&mut e, link, 0, ""), expected, "{link}");
-    }
     assert_eq!(remount(&mut e, "/dev/mqueue", 0, ""), EOPNOTSUPP);
 }
 
@@ -246,22 +237,6 @@ fn refuses_changes(e: &mut Env) {
     for file in ["/dev/pts/new", "/dev/pts/7"] {
         assert_eq!(e.on(OPEN, file, [O_CREAT | 1, 0o600]), EROFS, "{file}");
     }
-    // By a symbolic link, which `O_EXCL` does not follow.
-    for (link, to, made) in [
-        ("/tmp/to-slave", "/dev/pts/0", 0),
-        ("/tmp/to-ptmx", "/dev/pts/ptmx", 0),
-        ("/tmp/to-new", "/dev/pts/new", EROFS),
-    ] {
-        let (to, at) = (e.put(1, to), e.put(2, link));
-        assert!([0, EEXIST].contains(&e.call(SYMLINK, [to, at, 0, 0, 0])));
-        let fd = e.on(OPEN, link, [RDWR_NOCTTY | O_CREAT, 0o600]);
-        assert_eq!(fd.min(0), made, "{link}");
-        if fd >= 0 {
-            close(e, fd);
-        }
-        let exclusive = e.on(OPEN, link, [RDWR_NOCTTY | O_CREAT | 0o200, 0o600]);
-        assert_eq!(exclusive, EEXIST, "{link}");
-    }
     // A device is written to all the same.
     assert_eq!(e.on(ACCESS, "/dev/pts/0", [2, 0]), 0);
     assert_eq!(e.open("/dev/pts/0", RDWR_NOCTTY), 0);
@@ -290,7 +265,6 @@ fn flags_of_the_superblock_and_of_the_mount() {
     assert_eq!(remount(&mut e, PTS, quiet, usual), 0);
     // Nobody makes a file there, writable or not.
     assert_eq!(e.on(OPEN, "/dev/pts/new", [0o101, 0o600]), EACCES);
-    assert_eq!(e.on(OPEN, "/tmp/to-new", [0o101, 0o600]), EACCES);
     // `MS_BIND` changes the mount alone, and its options are not read.
     let bind = MS_BIND | quiet | MS_RDONLY;
     assert_eq!(remount(&mut e, PTS, bind, "mode=600"), 0);
@@ -432,6 +406,53 @@ fn a_mode_of_its_directory_is_searched() {
     assert_eq!(e.stat("/dev/pts/0"), 0);
     assert_eq!(e.stat("/tmp/pts/0"), 0);
     close(&mut e, fd);
+}
+
+#[test]
+fn dot_dot_searches_dev_but_from_a_root_in_it() {
+    let mut e = Env::new();
+    let fd = master(&mut e, "/dev/ptmx");
+    assert_eq!(e.on(CHDIR, PTS, [0, 0]), 0);
+    assert_eq!(e.on(CHMOD, "/dev", [0o700, 0]), 0);
+    let root = e.t.state.credentials.clone();
+    let as_other = |e: &mut Env, path: &str| {
+        e.t.state.credentials.fsuid = 1000;
+        e.t.state.credentials.fsgid = 1000;
+        e.t.state.credentials.effective = 0;
+        let found = e.stat(path);
+        e.t.state.credentials = root.clone();
+        found
+    };
+    assert_eq!(as_other(&mut e, "0"), 0);
+    assert_eq!(as_other(&mut e, "../null"), EACCES);
+    assert_eq!(as_other(&mut e, "/dev/pts/0"), EACCES);
+    assert_eq!(e.on(CHROOT, PTS, [0, 0]), 0);
+    assert_eq!(as_other(&mut e, "/0"), 0);
+    assert_eq!(as_other(&mut e, "/../ptmx"), 0);
+    assert_eq!(as_other(&mut e, "../0"), 0);
+    close(&mut e, fd);
+}
+
+/// A link that goes through `/proc` or `/dev` and out again names a file of
+/// the read-only mount, which takes no new one.
+#[test]
+fn a_link_by_way_of_proc_makes_nothing_on_a_read_only_mount() {
+    let mut e = Env::new();
+    assert_eq!(e.on(MKDIR, "/tmp/work", [0o755, 0]), 0);
+    assert_eq!(e.bind("/tmp/work", "/tmp/work"), 0);
+    assert_eq!(remount(&mut e, "/tmp/work", MS_BIND | MS_RDONLY, ""), 0);
+    for (link, to) in [
+        ("/tmp/by-proc", "/proc/../tmp/work/new"),
+        ("/tmp/by-pts", "/dev/pts/../../tmp/work/new"),
+        ("/tmp/direct", "/tmp/work/new"),
+    ] {
+        let (to, at) = (e.put(1, to), e.put(2, link));
+        assert_eq!(e.call(SYMLINK, [to, at, 0, 0, 0]), 0);
+        for flags in [0o101, 0o102, 0o1101] {
+            assert_eq!(e.on(OPEN, link, [flags, 0o600]), EROFS, "{link} {flags:o}");
+            assert_eq!(e.stat("/tmp/work/new"), -2, "{link} {flags:o}");
+        }
+    }
 }
 
 #[test]

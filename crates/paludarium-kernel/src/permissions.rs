@@ -629,6 +629,7 @@ fn searched_in_dev<'a>(
     names: impl Iterator<Item = &'a Vec<u8>>,
 ) -> Result<(), Errno> {
     use crate::devices::Entry;
+    let root = files.root();
     let mut directory = match at {
         b"/dev" => Entry::Directory,
         b"/dev/pts" => Entry::Pts,
@@ -638,6 +639,8 @@ fn searched_in_dev<'a>(
         permission(creds, &files.dev_nodes.stat(directory), MAY_EXEC)?;
         directory = match (directory, &name[..]) {
             (at, b".") => at,
+            // `..` stays at the process's root.
+            (at, b"..") if crate::devices::entry(&root) == Some(at) => at,
             (Entry::Directory, b"pts") => Entry::Pts,
             (Entry::Pts, b"..") => Entry::Directory,
             _ => break,

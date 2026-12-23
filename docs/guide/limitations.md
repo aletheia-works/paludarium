@@ -2104,7 +2104,15 @@ still follow 7.0 and are moving to master
   `/dev` (`/dev/fd/.`), where Linux tells those of the mount it was opened on
   (in progress). A context `fspick` gives cannot reconfigure (`EINVAL`) once
   the mount it was picked at is unmounted, though its superblock is mounted
-  elsewhere, where Linux's holds the superblock itself (in progress). Not
+  elsewhere, where Linux's holds the superblock itself (in progress). A
+  remount of a device's name with a slash after it (`/dev/pts/ptmx/`) is
+  `ENOENT`, where Linux gives `ENOTDIR` (in progress). By a
+  symbolic link of another file system to `/proc`, `/dev` or a file there, a
+  remount is `ENOENT`, where Linux remounts what the link leads to, or gives
+  `EINVAL` for a file that is no mount's root; an open with `O_CREAT` of such
+  a link is `EROFS` on a read-only mount, where Linux opens the file that is
+  there and gives `EEXIST` with `O_EXCL`, and `ENOENT` of a name that is not in
+  a writable `/dev/pts`, where Linux gives `EACCES` (in progress). Not
   supported either are `fspick` of `/proc` or `/dev`
   (but for `/dev/pts`), and an
   idmapped mount (`mount_setattr`'s and `open_tree_attr`'s

@@ -5,7 +5,7 @@
 //! to happen ([`Deadline`]).
 
 use crate::threads::ThreadGroup;
-use paludarium_host::{ClockId, Host, WaitOutcome, WaitToken};
+use paludarium_host::{ClockId, Host, WaitOutcome, WaitToken, switches};
 use paludarium_types::Errno;
 use std::cell::RefCell;
 use std::sync::Weak;
@@ -101,8 +101,10 @@ fn waker() -> Option<(std::sync::Arc<ThreadGroup>, u32, u64)> {
 
 /// The wait that has just ended was a wake-up, as what it waited for came,
 /// though the system call may go on to sleep again, as a transfer does for
-/// its next part: a deadline task counts it now ([`throttle`]).
+/// its next part: that is another context switch, and a deadline task counts
+/// the wake-up now ([`throttle`]).
 pub(crate) fn woken(host: &dyn Host) {
+    switches::over();
     if let Some((group, tid, base)) = waker() {
         throttle(host, &group, tid, Some(base));
     }
@@ -189,6 +191,26 @@ pub(crate) fn throttle(host: &dyn Host, group: &ThreadGroup, tid: u32, base: Opt
     }
 }
 
+/// While it lives, the thread's waits are a sleep apart from the ones before
+/// and after it: a stop for its tracer or the wait for a page, which come
+/// before or in the middle of a system call that may sleep itself. The other
+/// waits of a system call are taken to be one sleep, until one of them was a
+/// wake-up ([`woken`]).
+pub(crate) struct Apart(());
+
+impl Apart {
+    pub(crate) fn new() -> Self {
+        switches::over();
+        Self(())
+    }
+}
+
+impl Drop for Apart {
+    fn drop(&mut self) {
+        switches::over();
+    }
+}
+
 /// Waits on `token` while it holds `expected`, until `deadline` or
 /// `cancel` ([`Host::wait_on`]).
 pub(crate) fn on(
@@ -199,7 +221,7 @@ pub(crate) fn on(
     cancel: &AtomicBool,
 ) -> Result<WaitOutcome, Errno> {
     let asleep = asleep(host);
-    let outcome = host.wait_on(token, expected, deadline, cancel);
+    let outcome = switches::part(|| host.wait_on(token, expected, deadline, cancel));
     woke(host, asleep);
     outcome
 }
@@ -212,7 +234,7 @@ pub(crate) fn until(
     cancel: &AtomicBool,
 ) -> Result<WaitOutcome, Errno> {
     let asleep = asleep(host);
-    let outcome = host.wait_until(clock, deadline, cancel);
+    let outcome = switches::part(|| host.wait_until(clock, deadline, cancel));
     woke(host, asleep);
     outcome
 }
@@ -265,6 +287,42 @@ mod tests {
         drop(entered);
         until(&host, ClockId::Monotonic, 1200 * MS, &cancel).unwrap();
         assert_eq!(group.sched(5).dl, dl);
+    }
+
+    /// The parts of a wait are one sleep, and what comes after a wake-up, or
+    /// after a sleep apart, is another.
+    #[test]
+    fn the_parts_of_a_wait_are_one_sleep() {
+        let host = RecordingHost::new();
+        let cancel = AtomicBool::new(false);
+        let wait = || {
+            for _ in 0..3 {
+                let now = host.clock(ClockId::Monotonic).unwrap();
+                until(&host, ClockId::Monotonic, now + 10 * MS, &cancel).unwrap();
+            }
+        };
+        switches::over();
+        let _ = switches::take();
+        wait();
+        assert_eq!(switches::take(), 1);
+        // Counted already, though what it counted was taken.
+        assert!(switches::slept());
+        wait();
+        assert_eq!(switches::take(), 0);
+        woken(&host);
+        wait();
+        assert_eq!(switches::take(), 1);
+        {
+            let _apart = Apart::new();
+            wait();
+            assert_eq!(switches::take(), 1);
+        }
+        wait();
+        assert_eq!(switches::take(), 1);
+        // A wait of the host's own is none of them.
+        switches::sleep(&mut false);
+        assert_eq!(switches::take(), 1);
+        switches::over();
     }
 
     /// A thread whose CPU time is not counted yet is not followed: its CPU

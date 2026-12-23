@@ -4,7 +4,7 @@ use paludarium_cpu::compile::{Compiler, run_compiled_until};
 use paludarium_cpu::{
     DecodeCache, flag, reg, run_cached_until, run_cached_with_counted_hook_until, step_traced,
 };
-use paludarium_host::{ArmedStop, ClockId, Host, ThreadHandle};
+use paludarium_host::{ArmedStop, ClockId, Host, ThreadHandle, switches};
 use paludarium_jit::CodeCache;
 use paludarium_kernel::{Kernel, Next, Processes, SignalInbox, Thread, ThreadGroup};
 use paludarium_mmu::AddressSpace;
@@ -161,6 +161,7 @@ impl Execution {
     ) -> Result<ExitStatus, Error> {
         let mut decode = DecodeCache::new();
         let mut timer = TimerStop::default();
+        let mut paused = false;
         loop {
             #[cfg(feature = "cost-profile")]
             paludarium_cpu::jit_cost::add(paludarium_cpu::jit_cost::Counter::Checkpoints, 1);
@@ -182,12 +183,17 @@ impl Execution {
                 Next::Exit(status) => return Ok(status),
                 Next::Stopped => {
                     self.stopped.store(true, Ordering::SeqCst);
-                    self.pause()?;
+                    // A stop is one sleep, however often it is looked at.
+                    if !std::mem::replace(&mut paused, true) {
+                        switches::over();
+                    }
+                    switches::part(|| self.pause())?;
                     continue;
                 }
                 _ => self.stopped.store(false, Ordering::SeqCst),
             }
             timer.follow(&*self.host, kernel.run_timer(), || kernel.run_kicker());
+            paused = false;
             // Shorter while a sampling clock counts the thread.
             let budget = kernel.run_budget(self.budget);
             // A deadline task's run ends as its runtime runs out; the timer

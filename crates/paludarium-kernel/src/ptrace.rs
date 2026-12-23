@@ -1087,6 +1087,7 @@ impl Kernel {
             );
         }
         self.processes.changed().notify();
+        let _apart = crate::waits::Apart::new();
         let resumed = loop {
             let ticket = self.processes.changed().value();
             {

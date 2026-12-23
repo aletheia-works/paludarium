@@ -367,6 +367,9 @@ paludarium は、まだ若いプロジェクトです。次のことは、今は
   スレッドが眠った回数だけです。ゲストのスレッドを横取りするものがないためです。そのため
   `status` は、それを `voluntary_ctxt_switches` として示し、`nonvoluntary_ctxt_switches` は
   0 です。`getrusage` と wait の rusage も同じく `ru_nvcsw` に示し、`ru_nivcsw` は 0 です。
+  実装中：1 回の呼び出しのなかで何度も眠るとき、転送の途中の眠りと、io_uring の task work を
+  挟んだ眠り以外は、まとめて 1 回と数えます。Linux はそれぞれを数えます（取らない子の変化で
+  起きた `wait4` や、イベントをほかのスレッドに取られた `epoll_wait` など）。
   同じ理由で、`/proc/<pid>/schedstat` は CPU を待った時間を 0 とし、CPU に乗った回数を
   眠った回数（動いている間はそれより 1 多い数）とします。`/proc/<pid>/autogroup` で
   autogroup に設定した nice 値は保って示しますが、ゲストのスレッドはホストがスケジュール

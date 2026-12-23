@@ -5402,6 +5402,8 @@ fn wait(
         crate::signalfd::waiting(c);
         if run_waiting(c, file, ring, wanted) {
             (fresh, ran) = (true, true);
+            // It woke for that work, and sleeps again.
+            paludarium_host::switches::over();
             wanted = target.wrapping_sub(ring.load_u32(CQ_TAIL));
             continue;
         }

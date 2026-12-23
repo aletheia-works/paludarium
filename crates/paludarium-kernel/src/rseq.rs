@@ -396,6 +396,7 @@ impl Kernel {
         if runner.running.load(Ordering::SeqCst) {
             return Some(false);
         }
+        let _apart = crate::waits::Apart::new();
         let cpus = &self.processes.cpus;
         let count = cpus.slots(&*self.host).len();
         let mask = seat.mask.clone();

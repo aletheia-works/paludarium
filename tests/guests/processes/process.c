@@ -8766,6 +8766,71 @@ static int context_switches_case(void) {
     fflush(stdout);
     _exit(0);
 }
+/* The long-waits case: a call that waits for 60 ms gives up its CPU once
+   (ru_nvcsw), as the task sleeps until what it waits for comes or its time
+   is up, however the kernel measures the time. A task may switch once more
+   for another reason, such as a lock it finds taken, so the case takes the
+   fewest of five tries, and stops at the first that is one. */
+#define LW_NS 60000000L
+static int lw_pipe[2], lw_epoll;
+static uint32_t lw_word;
+static sigset_t lw_usr1;
+/* A child that ends, or writes a byte, 60 ms from now. */
+static pid_t lw_child(int write_byte) {
+    pid_t child = fork();
+    if (child) return child;
+    struct timespec t = {0, LW_NS};
+    nanosleep(&t, NULL);
+    if (write_byte && write(lw_pipe[1], "x", 1) != 1) _exit(1);
+    _exit(0);
+}
+static long lw_wait(int kind) {
+    struct timespec t = {0, LW_NS};
+    struct epoll_event event;
+    struct pollfd in = {lw_pipe[0], POLLIN, 0};
+    char byte;
+    long before, after;
+    pid_t child = kind == 5 || kind == 6 ? lw_child(kind == 5) : 0;
+    before = nvcsw_get(RUSAGE_THREAD);
+    switch (kind) {
+    case 0: nanosleep(&t, NULL); break;
+    case 1: syscall(SYS_futex, &lw_word, 128 /* FUTEX_WAIT_PRIVATE */, 0, &t, NULL, 0); break;
+    case 2: poll(&in, 1, LW_NS / 1000000); break;
+    case 3: epoll_wait(lw_epoll, &event, 1, LW_NS / 1000000); break;
+    case 4: sigtimedwait(&lw_usr1, NULL, &t); break;
+    case 5: if (read(lw_pipe[0], &byte, 1) != 1) return -1; break;
+    case 6: waitpid(child, NULL, 0); break;
+    case 7:
+        /* The child shares this memory, and the parent sleeps until it
+           ends. */
+        if (vfork() == 0) {
+            syscall(SYS_nanosleep, &t, NULL);
+            _exit(0);
+        }
+        break;
+    }
+    after = nvcsw_get(RUSAGE_THREAD);
+    if (kind == 5) waitpid(child, NULL, 0);
+    return after - before;
+}
+static int long_waits_case(void) {
+    static const char *const names[] = {"nanosleep", "futex", "poll", "epoll_wait",
+                                        "sigtimedwait", "read", "wait4", "vfork"};
+    if (pipe(lw_pipe) || (lw_epoll = epoll_create1(0)) < 0) return 1;
+    sigemptyset(&lw_usr1);
+    sigaddset(&lw_usr1, SIGUSR1);
+    sigprocmask(SIG_BLOCK, &lw_usr1, NULL);
+    for (int kind = 0; kind < 8; kind++) {
+        long fewest = -1;
+        for (int tries = 5; tries && fewest != 1; tries--) {
+            long switches = lw_wait(kind);
+            if (fewest < 0 || switches < fewest) fewest = switches;
+        }
+        printf("%s: %ld\n", names[kind], fewest);
+        fflush(stdout);
+    }
+    return 0;
+}
 /* The exec-names case: a program's segments in /proc/self/maps are
    named as /proc/self/exe names the program, as Linux's d_path of the
    vm_file and of exe_file gives both: by the path with its symbolic links
@@ -61555,6 +61620,7 @@ int main(int argc, char **argv) {
     if (!strcmp(mode, "fault-around")) return fault_around_case();
     if (!strcmp(mode, "maxrss")) return maxrss_case(self);
     if (!strcmp(mode, "context-switches")) return context_switches_case();
+    if (!strcmp(mode, "long-waits")) return long_waits_case();
     if (!strcmp(mode, "exec-names")) return exec_names_case();
     if (!strcmp(mode, "exec-names-child")) return exec_names_child();
     if (!strcmp(mode, "rename-names")) return rename_names_case();

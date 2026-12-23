@@ -1340,6 +1340,7 @@ mod linux {
         processes_listings => ("listings", "process"),
         processes_loadavg_running => ("loadavg-running", "process"),
         processes_lock_state => ("lock-state", "process"),
+        processes_long_waits => ("long-waits", "process"),
         // Becomes an unprivileged user, and its checks depend on CAP_SYS_RAWIO.
         processes_low_segment => ("low-segment", "process", root),
         processes_madvise_advice => ("madvise-advice", "process"),

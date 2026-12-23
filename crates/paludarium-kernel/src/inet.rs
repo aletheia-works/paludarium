@@ -9661,6 +9661,8 @@ pub(crate) fn linger(c: &mut Context<'_>, file: &Arc<dyn FileHandle>) {
     let Ok(wait) = crate::sockets::wait_for(c, ticks) else {
         return;
     };
+    // One call may close several.
+    let _apart = crate::waits::Apart::new();
     loop {
         let ticket = c.files.readiness.token.value();
         if socket.lingers().is_none() {

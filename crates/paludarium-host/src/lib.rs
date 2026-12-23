@@ -197,14 +197,39 @@ pub mod switches {
 
     std::thread_local! {
         static TAKEN: Cell<u64> = const { Cell::new(0) };
+        /// Whether the wait is a part of a sleep ([`part`]).
+        static PART: Cell<bool> = const { Cell::new(false) };
+        /// Whether the sleep the parts are of has counted.
+        static COUNTED: Cell<bool> = const { Cell::new(false) };
     }
 
     /// The thread goes to sleep; `slept` says whether this wait has already
     /// counted.
     pub fn sleep(slept: &mut bool) {
-        if !core::mem::replace(slept, true) {
+        if !core::mem::replace(slept, true) && !(PART.get() && COUNTED.replace(true)) {
             TAKEN.with(|taken| taken.set(taken.get().wrapping_add(1)));
         }
+    }
+
+    /// Runs `wait`, a wait that is a part of the thread's sleep: a call
+    /// waits in the host for a short while at a time, and all of that is one
+    /// sleep, which counts once until it is [`over`].
+    pub fn part<T>(wait: impl FnOnce() -> T) -> T {
+        let before = PART.replace(true);
+        let result = wait();
+        PART.set(before);
+        result
+    }
+
+    /// The sleep the last [`part`]s were of is over: the next is another.
+    pub fn over() {
+        COUNTED.set(false);
+    }
+
+    /// Whether the thread has slept in parts since the last [`over`].
+    #[must_use]
+    pub fn slept() -> bool {
+        COUNTED.get()
     }
 
     /// Whether this host thread has slept since the last [`take`].

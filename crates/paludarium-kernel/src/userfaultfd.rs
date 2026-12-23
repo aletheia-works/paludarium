@@ -815,6 +815,7 @@ impl KernelCopies {
         // So it checks for them every 10 ms rather than being woken.
         let never = Arc::new(AtomicBool::new(false));
         let mut fatal = false;
+        let _apart = crate::waits::Apart::new();
         let _sleeps = self.inbox.tif().sleep_killable();
         loop {
             let ticket = self.hub.token.value();
@@ -1595,6 +1596,7 @@ fn wait_read(
         state.epoch += 1;
     }
     context.hub.changed();
+    let _apart = crate::waits::Apart::new();
     let _sleeps = c.inbox.tif().sleep_killable();
     let _shown = c.inbox.tif().sleep_uninterruptible();
     loop {

@@ -26906,6 +26906,46 @@ mod context_switches {
         assert_eq!(f.ret(98, &[u64::MAX, at]), 0);
         assert_eq!(nvcsw(&f, at), 0);
     }
+
+    /// A call that waits longer than 10 ms, the longest its thread waits in
+    /// the host at once, has slept once, as on Linux, which wakes it only as
+    /// what it waits for comes or its time is up.
+    #[test]
+    fn a_long_wait_is_one_context_switch() {
+        const TIME: u64 = DATA + 0x100;
+        const WORD: u64 = DATA + 0x120;
+        const POLLED: u64 = DATA + 0x140;
+        let mut f = fixture();
+        let at = DATA + 0x200;
+        for (at, value) in [(TIME, 0), (TIME + 8, 200_000_000), (WORD, 0), (POLLED, 0)] {
+            f.mem
+                .write(GuestAddr(at), &u64::to_le_bytes(value))
+                .unwrap();
+        }
+        const ETIMEDOUT: u64 = 110u64.wrapping_neg();
+        const EAGAIN: u64 = 11u64.wrapping_neg();
+        for (name, number, args, expected) in [
+            ("nanosleep", 35, vec![TIME, 0], 0),
+            // FUTEX_WAIT_PRIVATE
+            ("futex", 202, vec![WORD, 128, 0, TIME], ETIMEDOUT),
+            ("poll", 7, vec![0, 0, 200], 0),
+            ("select", 23, vec![0, 0, 0, 0, POLLED + 16], 0),
+            // For SIGUSR1, which does not come.
+            ("rt_sigtimedwait", 128, vec![POLLED, 0, TIME, 8], EAGAIN),
+        ] {
+            // The set of rt_sigtimedwait, and select's time, which it takes.
+            for (at, value) in [(POLLED, 1 << 9), (POLLED + 16, 0), (POLLED + 24, 200_000)] {
+                f.mem
+                    .write(GuestAddr(at), &u64::to_le_bytes(value))
+                    .unwrap();
+            }
+            assert_eq!(f.ret(98, &[1, at]), 0);
+            let before = nvcsw(&f, at);
+            assert_eq!(f.ret(number, &args), expected, "{name}");
+            assert_eq!(f.ret(98, &[1, at]), 0);
+            assert_eq!(nvcsw(&f, at) - before, 1, "{name}");
+        }
+    }
 }
 
 mod mapping_names {

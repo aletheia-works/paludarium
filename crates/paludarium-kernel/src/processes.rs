@@ -4020,6 +4020,7 @@ impl Kernel {
             return Ok(());
         };
         let traced = self.processes.traces.tracer_of(thread.tid).is_some();
+        let _apart = crate::waits::Apart::new();
         let _sleeps = self.inbox.tif().sleep_killable();
         let _shown = self.inbox.tif().sleep_uninterruptible();
         // The call that made the child is over: this shows the thread asleep.

@@ -1070,6 +1070,8 @@ pub(crate) fn notify(c: &mut Context<'_>, notify: &Notify) -> Reply {
         id
     };
     notifier.hub.changed();
+    // The call it asks about may sleep itself.
+    let apart = crate::waits::Apart::new();
     let interrupted = loop {
         let ticket = c.files.readiness.token.value();
         let mut s = notifier.lock();
@@ -1114,6 +1116,7 @@ pub(crate) fn notify(c: &mut Context<'_>, notify: &Notify) -> Reply {
             break true;
         }
     };
+    drop(apart);
     let mut s = notifier.lock();
     let index = s.notices.iter().position(|n| n.id == id);
     let notice = index.map(|index| s.notices.remove(index));

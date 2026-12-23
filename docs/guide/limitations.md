@@ -451,6 +451,10 @@ still follow 7.0 and are moving to master
   threads went to sleep, as nothing preempts a guest thread, so `status` shows
   those as `voluntary_ctxt_switches` and 0 as `nonvoluntary_ctxt_switches`,
   and `getrusage` and a wait's rusage as `ru_nvcsw` and 0 as `ru_nivcsw`.
+  Being implemented: a call that sleeps more than once counts only some of
+  its sleeps, those before a part of a transfer or between which io_uring's
+  task work ran, where Linux counts each (a `wait4` woken for a child it does
+  not take, an `epoll_wait` whose event another thread took).
   For the same reason `/proc/<pid>/schedstat` shows 0 as the time a task
   waited for a CPU, and as the times it came onto one those it went to
   sleep, and one more while it runs. The nice value an autogroup's

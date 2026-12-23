@@ -3660,18 +3660,27 @@ impl Waiting {
         neighbour.extend(Self::attribute(2, &[2, 0, 0, 0, 0, last]));
         self.request(28, &neighbour);
     }
+    /// The network of `fd`, a socket of A's.
+    fn network(&self, fd: u64) -> Arc<crate::inet::Network> {
+        let file = self.f.kernel.files.descriptor(fd).unwrap().file;
+        Arc::clone(crate::inet::of(&file).unwrap().network())
+    }
+    fn key(&self, last: u8) -> core::net::IpAddr {
+        match <[u8; 4]>::try_from(self.ip(last)) {
+            Ok(ip) => ip.into(),
+            Err(ip) => <[u8; 16]>::try_from(ip).unwrap().into(),
+        }
+    }
     /// Another thread finds A's neighbour `last`, at an address nothing
     /// has, now, and `tells` those that wait for it, or not yet. A system
     /// call would run what is due as it ends. `fd` is any socket of A's.
     fn resolves(&mut self, fd: u64, last: u8, tells: bool) {
-        let file = self.f.kernel.files.descriptor(fd).unwrap().file;
-        let network = Arc::clone(crate::inet::of(&file).unwrap().network());
-        let ip: core::net::IpAddr = match <[u8; 4]>::try_from(self.ip(last)) {
-            Ok(ip) => ip.into(),
-            Err(ip) => <[u8; 16]>::try_from(ip).unwrap().into(),
-        };
+        self.resolves_to(fd, last, [2, 0, 0, 0, 0, last], tells);
+    }
+    /// [`Self::resolves`], at the address `mac`.
+    fn resolves_to(&mut self, fd: u64, last: u8, mac: [u8; 6], tells: bool) {
+        let (network, ip) = (self.network(fd), self.key(last));
         let now = self.f.host.now.load(Ordering::SeqCst);
-        let mac = [2, 0, 0, 0, 0, last];
         let events = network.addresses().neigh_learn(1000, ip, mac, now);
         assert_eq!(events.len(), 1);
         if tells {
@@ -4055,6 +4064,49 @@ fn a_neighbour_that_resolved_in_time_is_not_unreachable() {
         assert_eq!(t.state(fd), (0, false), "{v6}");
         t.at(131_000);
         assert_eq!(t.state(fd), (110, false), "{v6}");
+    }
+}
+/// The same with a datagram that uses the neighbour after its time was up,
+/// before the connections are told.
+#[test]
+fn a_neighbour_used_since_it_resolved_is_not_unreachable() {
+    for v6 in [false, true] {
+        let mut t = Waiting::new(v6);
+        let fd = t.connect(9, 0);
+        t.at(2_900);
+        t.resolves(fd, 9, false);
+        let now = 13_000_000_000;
+        t.f.host.now.store(now, Ordering::SeqCst);
+        let (network, ip) = (t.network(fd), t.key(9));
+        let (to, ..) = network.addresses().neigh_output(1000, ip, None, now);
+        assert!(to.is_some());
+        t.at(3_000);
+        assert_eq!(t.state(fd), (0, false), "{v6}");
+    }
+}
+/// A SYN whose neighbour resolved went then, though its connection is told
+/// later: no timeout after that counts, however late the timer runs.
+#[test]
+fn a_neighbour_that_resolved_unheard_brings_no_timeout() {
+    for (v6, timer) in [(false, 1_000), (false, 3_000), (true, 1_000), (true, 3_000)] {
+        let mut t = Waiting::new(v6);
+        let fd = t.connect(9, 0);
+        t.at(750);
+        t.answers(9);
+        let network = t.network(fd);
+        // B's end is 1001.
+        let there = {
+            let devices = network.devices();
+            let veth = devices.by_index(1000).and_then(|d| d.veth.as_ref());
+            let peer = veth.and_then(|v| v.peer.as_ref()).unwrap();
+            peer.network.upgrade().unwrap()
+        };
+        let mac = |d: &crate::netdev::Device| d.veth.as_ref().map(|v| v.mac);
+        let mac = there.devices().by_index(1001).and_then(mac).unwrap();
+        t.resolves_to(fd, 9, mac, false);
+        t.at(timer);
+        assert_eq!(t.state(fd), (0, true), "{v6} {timer}");
+        assert_eq!(tcp_ext(&mut t.f, "TCPTimeouts"), 0, "{v6} {timer}");
     }
 }
 /// The last SYN went with the neighbour that gave up: one that resolves

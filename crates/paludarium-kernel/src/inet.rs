@@ -7207,7 +7207,22 @@ impl InetSocket {
                     self.network.mib.tcp_ext(TcpExt::Timeouts, 1);
                 }
             };
+            // Whether its neighbour resolved before it fails, and the thread
+            // that found it has yet to tell ([`Network::send_waiting`]): its
+            // SYN went then, before any later timeout.
+            let resolved = |fail: &mut Fail| {
+                let hop = fail.hop.filter(|_| fail.asks.is_none());
+                let at = hop.and_then(|(index, hop)| {
+                    let addresses = self.network.addresses();
+                    addresses.neigh_resolved(index, hop, fail.at)
+                });
+                if let Some(at) = at {
+                    fail.asks = Some(Asks { at, again: false });
+                }
+                at.is_some()
+            };
             loop {
+                resolved(&mut fail);
                 loop {
                     let until = fail.asks.as_ref().map_or(now, |asks| asks.at.min(now));
                     let timeout = fail.next_timeout().filter(|&at| at <= until);
@@ -7249,14 +7264,7 @@ impl InetSocket {
                     if fail.at > now {
                         break;
                     }
-                    // Its neighbour resolved before it fails, and the thread
-                    // that found it has yet to tell ([`Network::send_waiting`]).
-                    let resolved = fail.hop.and_then(|(index, hop)| {
-                        let addresses = self.network.addresses();
-                        addresses.neigh_resolved(index, hop, fail.at)
-                    });
-                    if let Some(at) = resolved {
-                        fail.asks = Some(Asks { at, again: false });
+                    if resolved(&mut fail) {
                         continue;
                     }
                     if fail.error != EHOSTUNREACH {

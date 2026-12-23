@@ -858,6 +858,8 @@ pub(crate) struct Neighbour {
     /// (`neigh_connected_output`) changes neither.
     pub used: u64,
     pub updated: u64,
+    /// When it last became valid, which no later use or change of it moves.
+    pub resolved: u64,
     /// When it was confirmed: at `confirmed`, or, with `unconfirmed`, two
     /// base reachable times (60 seconds) before it, as `neigh_alloc` and a
     /// new link-layer address set it.
@@ -980,6 +982,7 @@ impl Neighbour {
             probes: 0,
             used: now,
             updated: now,
+            resolved: now,
             confirmed: now,
             unconfirmed: true,
             timer: false,
@@ -1100,6 +1103,9 @@ impl Neighbour {
                     self.probes = 0;
                 }
                 self.state = new;
+                if old & NUD_VALID == 0 {
+                    self.resolved = now;
+                }
                 told = true;
             }
             if fresh {
@@ -1937,6 +1943,7 @@ impl Addresses {
         n.state = NUD_REACHABLE;
         n.lladdr = lladdr;
         n.updated = now;
+        n.resolved = now;
         n.confirmed = now;
         n.unconfirmed = false;
         (Some(lladdr), true, vec![Event::NewNeighbour(*n)])
@@ -1952,13 +1959,13 @@ impl Addresses {
             .filter(|n| n.timer && n.state & NUD_INCOMPLETE != 0)
             .map(|n| n.updated + 3 * SECOND)
     }
-    /// When the neighbour `ip` of the veth end `index` became as it is, if
-    /// it is valid and that was before `end`.
+    /// When the neighbour `ip` of the veth end `index` became valid, if it
+    /// is and that was before `end`.
     pub(crate) fn neigh_resolved(&self, index: i32, ip: IpAddr, end: u64) -> Option<u64> {
         self.neighbours
             .iter()
             .find(|n| n.index == index && n.ip == ip && n.state & NUD_VALID != 0)
-            .map(|n| n.updated)
+            .map(|n| n.resolved)
             .filter(|&at| at < end)
     }
     /// Whether the neighbour `ip` of the veth end `index` is valid.
@@ -1987,6 +1994,9 @@ impl Addresses {
             || (n.state & NUD_VALID != 0 && n.lladdr == lladdr)
         {
             return Vec::new();
+        }
+        if n.state & NUD_VALID == 0 {
+            n.resolved = now;
         }
         n.state = NUD_STALE;
         n.lladdr = lladdr;

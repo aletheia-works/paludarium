@@ -4169,7 +4169,8 @@ kernel.
   `MOVE_MOUNT_*_SYMLINKS` and naming its descriptor when empty with its
   `MOVE_MOUNT_*_EMPTY_PATH`, and a Landlock domain is `EPERM`. A source on
   one of the kernel's internal mounts, such as a pipe, a memfd or a
-  namespace's descriptor, is no mount's root (`EINVAL`). It moves a mount as
+  namespace's descriptor, is no mount's root (`EINVAL`), and a mount that was
+  unmounted and is only held cannot move (`EINVAL`). It moves a mount as
   `MS_MOVE` does, or attaches a tree from `open_tree`: only its root
   (`EINVAL`), not onto its own tree (`EINVAL`); a mount of the namespace
   goes onto no detached tree (`EINVAL`). With `MOVE_MOUNT_BENEATH` the

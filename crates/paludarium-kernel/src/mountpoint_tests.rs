@@ -20,10 +20,13 @@ const MKDIR: u64 = 83;
 const RMDIR: u64 = 84;
 const LINK: u64 = 86;
 const UNLINK: u64 = 87;
+const MMAP: u64 = 9;
 const FCHDIR: u64 = 81;
 const MOUNT: u64 = 165;
 const UNSHARE: u64 = 272;
+const SETNS: u64 = 308;
 const OPEN_TREE: u64 = 428;
+const MOVE_MOUNT: u64 = 429;
 const FDCWD: u64 = (-100i64) as u64;
 const NEWNS: u64 = 0x2_0000;
 const ENOENT: i64 = -2;
@@ -73,12 +76,23 @@ fn still_works(child: &mut Env, fd: u64) {
     assert_eq!(text(child, length), b"(unreachable)/\0");
     assert_eq!(child.stat("held"), 0);
     child.make("new");
+    // A file opened there since is named from the mount's root too.
+    let new = child.on(OPEN, "new", [2, 0]) as u64;
+    assert_eq!(named(child, new), b"/new");
+    assert!(child.call6(MMAP, [0, 4096, 1, 1, new, 0]) > 0);
+    let maps = child.on(OPEN, "/proc/self/maps", [0, 0]) as u64;
+    let length = child.call(READ, [maps, OUT, 0x800, 0, 0]);
+    let maps = String::from_utf8(text(child, length)).unwrap();
+    assert!(maps.contains(" /new\n"), "{maps}");
     assert_eq!(child.on(MKDIR, "in", [0o755, 0]), 0);
     assert_eq!(child.two(RENAME, "new", "in/new"), 0);
     assert_eq!(child.stat("in/new"), 0);
     // Its mount is in no namespace, and has no path.
     assert_eq!(named(child, fd), b"/held");
     assert_eq!(child.on(UMOUNT2, ".", [2, 0]), EINVAL);
+    let (from, to) = (child.put(0, "."), child.put(1, "/tmp/m/d"));
+    let moved = child.call(MOVE_MOUNT, [FDCWD, from, FDCWD, to, 0]);
+    assert_eq!(moved, EINVAL);
     assert_eq!(child.mount("in", 0), ENOENT);
     assert_eq!(child.two(RENAME, "held", "in/held"), 0);
     assert_eq!(named(child, fd), b"/in/held");
@@ -140,7 +154,7 @@ fn what_is_held_on_a_mount_stays_once_it_is_detached() {
 #[test]
 fn a_mount_elsewhere_stays_on_a_file_that_is_not_removed() {
     let mut e = Env::new();
-    let (mut child, _) = holding(&mut e);
+    let (mut child, fd) = holding(&mut e);
     e.make("/tmp/f");
     assert_eq!(e.two(LINK, "/tmp/f", "/tmp/l"), 0);
     assert_eq!(child.bind("/tmp/d/held", "/tmp/f"), 0);
@@ -149,6 +163,7 @@ fn a_mount_elsewhere_stays_on_a_file_that_is_not_removed() {
     assert_eq!(child.on(UNLINK, "/tmp/f", [0, 0]), EBUSY);
     assert_eq!(e.two(RENAME, "/tmp/d", "/tmp/moved"), 0);
     assert_eq!(child.stat("/tmp/moved/held"), 0);
+    assert_eq!(named(&mut child, fd), b"/tmp/moved/held");
     let length = child.call(GETCWD, [OUT, 256, 0, 0, 0]);
     assert_eq!(text(&child, length), b"/tmp/moved\0");
     assert_eq!(e.on(RMDIR, "/tmp/moved", [0, 0]), 0);
@@ -188,6 +203,29 @@ fn a_working_directory_stays_on_a_mount_of_a_copied_tree() {
     assert_eq!(e.stat("f"), 0);
     let fd = e.on(OPEN, "f", [2, 0]) as u64;
     assert_eq!(named(&mut e, fd), b"/f");
+}
+/// The name of the file open as `fd` as Linux's `d_path` gives it, which no
+/// `/proc` is left to show.
+fn named_by_place(e: &Env, fd: u64) -> Vec<u8> {
+    let open = e.k.files.descriptor(fd).unwrap();
+    open.file.dentry_path().unwrap().0
+}
+/// `MNT_DETACH` of the namespace's root names what is open from the root of
+/// the mount each file is on.
+#[test]
+fn a_detached_root_names_its_files_from_their_mounts() {
+    let mut e = Env::new();
+    let at = e.put(0, "/tmp/m");
+    // OPEN_TREE_NAMESPACE | AT_RECURSIVE
+    let made = e.call(OPEN_TREE, [FDCWD, at, 0x8002, 0, 0]);
+    assert!(made >= 0, "{made}");
+    assert_eq!(e.call(SETNS, [made as u64, NEWNS, 0, 0, 0]), 0);
+    let top = e.on(OPEN, "/f", [2, 0]) as u64;
+    let below = e.on(OPEN, "/in/f", [2, 0]) as u64;
+    assert_eq!(named_by_place(&e, below), b"/in/f");
+    assert_eq!(e.on(UMOUNT2, "/", [2, 0]), 0);
+    assert_eq!(named_by_place(&e, top), b"/f");
+    assert_eq!(named_by_place(&e, below), b"/f");
 }
 /// A program that runs from a file under a mount made since keeps its name
 /// once that mount is detached.

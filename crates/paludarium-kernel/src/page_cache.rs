@@ -249,9 +249,16 @@ impl Place {
         }
         Some((place.detached_name()?, place.unlinked))
     }
-    /// The path from the root of the detached mount it is in, if one.
+    /// The path from the root of the detached mount it is in, if one: also
+    /// for a file opened there since, whose path starts with that tree's
+    /// name (`/`, a 0 and a number).
     fn detached_name(&self) -> Option<Vec<u8>> {
-        let rest = below(&self.path, self.detached.as_deref()?)?;
+        let tree = || {
+            let name = self.path.strip_prefix(b"/\0")?;
+            let end = name.iter().position(|&b| b == b'/').unwrap_or(name.len());
+            Some(&self.path[..2 + end])
+        };
+        let rest = below(&self.path, self.detached.as_deref().or_else(tree)?)?;
         Some(if rest.is_empty() {
             b"/".to_vec()
         } else {
@@ -806,8 +813,8 @@ impl PageCaches {
         &self,
         fs: &Arc<dyn FileSystem>,
         whole: &Arc<dyn FileSystem>,
-        old: &[u8],
-        new: &[u8],
+        (old, new): (&[u8], &[u8]),
+        exchange: bool,
     ) -> Option<Moving> {
         let all = self.all_places();
         if all.is_empty() {
@@ -834,16 +841,22 @@ impl PageCaches {
             let Some(((from, to), old_file, new_file)) = &ours else {
                 return Entries::default();
             };
-            let showing = |from, to, file: &Option<Key>| -> Vec<_> {
+            // There, or under a mount on it, which goes along; not at the
+            // name that a rename replaces, whose mount goes.
+            let showing = |from: &paludarium_vfs::Place, to, file: &Option<Key>, on| -> Vec<_> {
                 theirs
                     .paths_showing(from, to)
                     .into_iter()
-                    .filter(|(at, _)| file.is_some() && key(theirs, at) == *file)
+                    .filter(|(at, _)| {
+                        file.is_some()
+                            && (key(theirs, at) == *file
+                                || on && theirs.place_of(at).is_ok_and(|at| at.is(from)))
+                    })
                     .collect()
             };
             Entries {
-                forward: showing(from, to, &Some(*old_file)),
-                backward: showing(to, from, new_file),
+                forward: showing(from, to, &Some(*old_file), true),
+                backward: showing(to, from, new_file, exchange),
             }
         };
         // This namespace's: the entries, then where another mount here (a
@@ -2694,7 +2707,7 @@ impl HostFs for CoherentFs {
         let moved = notify.before_rename(&*self.inner, old, new);
         let places = self
             .caches
-            .before_rename(&self.inner, &self.whole, old, new);
+            .before_rename(&self.inner, &self.whole, (old, new), false);
         let ending = self.replaced(old, new);
         self.inner.rename(old, new)?;
         self.name_gone(ending);
@@ -2707,19 +2720,18 @@ impl HostFs for CoherentFs {
         Ok(())
     }
     fn rename_with(&self, old: &[u8], new: &[u8], flags: u32) -> Result<(), Errno> {
+        let exchange = flags & crate::inotify::EXCHANGE != 0;
         let notify = &self.caches.notify;
         let moved = notify.before_rename(&*self.inner, old, new);
         let places = self
             .caches
-            .before_rename(&self.inner, &self.whole, old, new);
+            .before_rename(&self.inner, &self.whole, (old, new), exchange);
         // An exchange keeps both files.
-        let ending = (flags & crate::inotify::EXCHANGE == 0)
-            .then(|| self.replaced(old, new))
-            .flatten();
+        let ending = (!exchange).then(|| self.replaced(old, new)).flatten();
         self.inner.rename_with(old, new, flags)?;
         self.name_gone(ending);
         if let Some(places) = places {
-            PageCaches::renamed(&places, flags & crate::inotify::EXCHANGE != 0);
+            PageCaches::renamed(&places, exchange);
         }
         if let Some(moved) = moved {
             notify.renamed(&moved, flags, &|key| self.caches.held(key));

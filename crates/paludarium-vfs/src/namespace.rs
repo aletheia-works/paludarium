@@ -2988,7 +2988,11 @@ impl NamespacedFs {
         };
         if detached(&old.point) {
             let tree = old.point.split(|b| *b == b'/').nth(1).unwrap_or_default();
-            if old.parent != old.id() || dest.point.split(|b| *b == b'/').nth(1) == Some(tree) {
+            // One an unmount left alone is in no namespace to move from.
+            if old.token.unmounted.load(Ordering::SeqCst)
+                || old.parent != old.id()
+                || dest.point.split(|b| *b == b'/').nth(1) == Some(tree)
+            {
                 return Err(Errno::EINVAL);
             }
         } else {

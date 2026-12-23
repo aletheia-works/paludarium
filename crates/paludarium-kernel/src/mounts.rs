@@ -2138,17 +2138,8 @@ fn umount(c: &mut Context<'_>, ptr: u64, flags: u64) -> Result<u64, Errno> {
         return Ok(0);
     }
     if found.namespace_root {
-        // Taken off the nullfs below, with each process on it: `kept`
-        // holds the mounts they are on until their roots and working
-        // directories do.
-        let mut kept = Vec::new();
-        c.files
-            .relocate(crate::files::Relocation::Detach, |paths, on| {
-                let (placed, pins) = namespaced.detach_root(flags & MNT_DETACH != 0, paths, on)?;
-                kept = pins;
-                Ok(placed)
-            })?;
-        drop(kept);
+        // Taken off the nullfs below, with each process on it.
+        c.files.detach_root(found.id, flags & MNT_DETACH != 0)?;
         return Ok(0);
     }
     if found.boot {

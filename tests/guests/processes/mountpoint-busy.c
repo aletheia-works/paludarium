@@ -185,6 +185,20 @@ static void path_of(const char *label, int fd) {
         snprintf(link_, sizeof link_, "/proc/self/cwd");
     link_of(label, link_);
 }
+/* The name in /proc/self/maps of a mapping of `fd`. */
+static void mapped(const char *label, int fd) {
+    char line[1024], path[512] = "";
+    void *map = mmap(NULL, 4096, PROT_READ, MAP_SHARED, fd, 0);
+    unsigned long start;
+    if (map == MAP_FAILED) need(-1, "mmap");
+    FILE *f = fopen("/proc/self/maps", "r");
+    while (f && fgets(line, sizeof line, f))
+        if (sscanf(line, "%lx", &start) == 1 && start == (unsigned long)map)
+            sscanf(line, "%*s %*s %*s %*s %*s %511s", path);
+    if (f) fclose(f);
+    munmap(map, 4096);
+    shown(label, path);
+}
 static void hold(void) {
     held.file = open(at("s/d/held"), O_CREAT | O_RDWR, 0644);
     need(held.file, "held");
@@ -220,6 +234,8 @@ static void still_held(void) {
     printf(" %s\n", n < 0 ? "" : strstr(path, base) ? "in BASE" : path);
     int fd = open("new", O_CREAT | O_RDWR, 0644);
     printf("  held open=%d", failed(fd));
+    path_of("new", fd);
+    mapped("mapped", fd);
     printf(" type=%lx", type_of(fd));
     printf(" mkdir=%d", failed(mkdir("dir", 0755)));
     printf(" rename=%d", failed(rename("new", "dir/new")));
@@ -415,7 +431,7 @@ int main(int argc, char **argv) {
         int below = open(at("t/d/x"), O_CREAT | O_RDWR, 0644);
         turn(1, 1);
         printf("  its unlink=%d", failed(unlink(at("t/b"))));
-        printf(" below write=%d", failed(write(below, "x", 1)));
+        path_of("below", below);
         mounts("");
         fflush(stdout);
         _exit(0);
@@ -443,7 +459,8 @@ int main(int argc, char **argv) {
         path_of("cwd", -1);
         printf(" create=%d", failed(open("new", O_CREAT | O_RDWR, 0644)));
         printf(" stat=%d", there("p/d/new"));
-        printf("\n");
+        /* Unmounted, it is in no namespace that it could move from. */
+        printf(" move=%d\n", failed(syscall(429, AT_FDCWD, ".", AT_FDCWD, at("u"), 0)));
         fflush(stdout);
         _exit(0);
     }
@@ -506,6 +523,37 @@ int main(int argc, char **argv) {
     printf("\n");
     need(chdir("/"), "chdir");
     if (tree >= 0) close(tree);
+    /* The names of open files once the root of their namespace is detached,
+       read through a /proc of the namespace before. */
+    printf("root mount=%d", tmpfs("u"));
+    directory("u/in");
+    printf(" %d", tmpfs("u/in"));
+    file("u/f");
+    file("u/in/f");
+    fflush(stdout);
+    child = fork();
+    need(child, "fork");
+    if (child == 0) {
+        int fds = open("/proc/self/fd", O_RDONLY | O_DIRECTORY);
+        int made_ = syscall(OPEN_TREE, AT_FDCWD, at("u"), 2 | RECURSIVE);
+        printf(" open_tree=%d", failed(made_));
+        printf(" setns=%d", failed(setns(made_, CLONE_NEWNS)));
+        int top = open("/f", O_RDONLY), below = open("/in/f", O_RDONLY);
+        for (int i = 0; i < 2; i++) {
+            char name[16], path[2][256] = {"", ""};
+            snprintf(name, 16, "%d", top);
+            if (readlinkat(fds, name, path[0], 255) < 0) exit(1);
+            snprintf(name, 16, "%d", below);
+            if (readlinkat(fds, name, path[1], 255) < 0) exit(1);
+            printf(" top=%s below=%s", path[0], path[1]);
+            if (!i) printf(" umount=%d", failed(umount2("/", MNT_DETACH)));
+        }
+        printf("\n");
+        fflush(stdout);
+        _exit(0);
+    }
+    waitpid(child, NULL, 0);
+    printf("umount=%d\n", unmount("u"));
     /* The files a mount covers, which a bind of the directory above shows:
        a rename in the mount moves neither them nor a mount on them. */
     directory("over");

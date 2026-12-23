@@ -991,6 +991,21 @@ impl Files {
             Ok(())
         })
     }
+    /// `umount2` of the root `id` of this mount namespace
+    /// ([`paludarium_vfs::NamespacedFs::detach_root`]), as
+    /// [`Self::detach_mount`] of another mount.
+    pub(crate) fn detach_root(&self, id: u64, detach: bool) -> Result<(), Errno> {
+        let _moving = self.caches.moving_paths();
+        let there = self.namespaced();
+        // It propagates nowhere, as `detach_root` takes this table's alone.
+        self.caches.detaching(there.leaving(id, false), |_| {
+            let users = self.users_of(there.table());
+            let (placed, kept) = there.detach_root(detach, &users.paths, &users.on)?;
+            self.put(&users, &placed, Relocation::Detach);
+            drop(kept);
+            Ok(())
+        })
+    }
     /// The processes on `table`, with where their roots and working
     /// directories are.
     fn users_of(&self, table: &Arc<paludarium_vfs::MountTable>) -> TableUsers {

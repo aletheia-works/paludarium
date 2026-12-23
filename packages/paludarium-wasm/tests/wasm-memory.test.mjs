@@ -14,6 +14,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
+import { imports, putBuffer, takeBuffer } from "../worker-support.mjs";
 
 // The launcher's memory, which it tells the size of only in diagnostics(),
 // which runs two executions of its own.
@@ -99,6 +100,54 @@ test("a run leaves no memory in use, however it ends", async t => {
   await t.test("by Guest.kill()", () => bounded(20, 200, async launcher => assert.deepEqual(await run(launcher, infinite, running => setTimeout(() => running.kill(), 5)), { kind: "signaled", signal: 9 })));
   // The program is refused before any guest code runs, so this one kept little before either.
   await t.test("by an error", () => bounded(20, 200, async launcher => assert.deepEqual(await run(launcher, new TextEncoder().encode("not ELF")), { kind: "error", error: "invalid-program" })));
+});
+
+// Writes 1 MiB of zeros to stdout for every byte it reads from stdin, and exits
+// 0 at its end, or 1 if a system call fails.
+const WRITES = "b80900000031ffbe00001000ba0300000041ba2200000049c7c0ffffffff4531c90f054885c0784d4889c331c031ff488d7424f8ba010000000f054885c0742c78334989dc41bd00001000b801000000bf010000004c89e64c89ea0f054885c07e134901c44929c575e1ebbfb83c00000031ff0f05b83c000000bf010000000f05";
+
+test("output that was handed over is not kept, however long the run", async () => {
+  const launcher = await createPaludarium({ wasmUrl: new URL("../paludarium.wasm", import.meta.url) });
+  const memory = shared;
+  try {
+    const running = launcher.run({ program: "/guest", args: ["/guest"], files: { "/guest": elf(WRITES) } });
+    // Caught at once: disposing after a failed check would reject it, and hide which check failed.
+    const ended = running.exited.catch(error => ({ kind: "error", error: error.kind }));
+    const stdin = running.stdin.getWriter(), stdout = running.stdout.getReader();
+    // The next MiB is asked for only once this one has come, so no more than one waits at a time.
+    const round = async () => {
+      await stdin.write(new Uint8Array(1));
+      for (let left = MiB; left > 0;) {
+        const { value, done } = await stdout.read();
+        assert.ok(!done && value.length <= left, `${value?.length} bytes with ${left} left`);
+        left -= value.length;
+      }
+    };
+    for (let i = 0; i < 4; i++) await round();
+    const before = memory.buffer.byteLength;
+    for (let i = 0; i < 28; i++) await round();
+    const grown = memory.buffer.byteLength - before;
+    assert.ok(grown <= SLACK, `the memory grew by ${grown / KiB} KiB, from ${before / KiB} KiB`);
+    await stdin.close();
+    assert.equal((await stdout.read()).done, true);
+    assert.deepEqual(await ended, { kind: "exited", code: 0 });
+  } finally { await launcher.dispose(); }
+});
+
+test("session_output gives only what was written since the last call", async () => {
+  // The coordinator asks every 10 ms, so what it gets, and copies, must not be all the output so far.
+  const own = new WebAssembly.Memory({ initial: 128, maximum: 16384, shared: true });
+  const module = await WebAssembly.compile(await readFile(new URL("../paludarium.wasm", import.meta.url)));
+  const e = (await WebAssembly.instantiate(module, imports(own))).exports;
+  const put = bytes => putBuffer(e, bytes, own), text = value => put(new TextEncoder().encode(value));
+  const config = e.config_new(text("/guest"));
+  assert.equal(e.config_file_mode(config, text("/guest"), put(await guest("hello")), 0o755), 0);
+  const session = e.session_from_config_fs(config, put(new Uint8Array()), 0);
+  assert.equal(e.session_run(session), 0);
+  const taken = () => new TextDecoder().decode(takeBuffer(e, e.session_output(session, 1), own));
+  assert.notEqual(taken(), "");
+  assert.equal(taken(), "");
+  e.session_drop(session);
 });
 
 test("diagnostics() leaves no memory in use", () => bounded(5, 100, launcher => launcher.diagnostics()));

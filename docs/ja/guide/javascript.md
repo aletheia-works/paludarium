@@ -44,6 +44,8 @@ try {
   待てます。`stdout` と `stderr` は `Uint8Array` の `ReadableStream` で、
   `exited` は `{ kind: "exited", code }` か `{ kind: "signaled", signal }` になります。
 - `exited` を待つ前に、2 つの出力を読み切り、`stdin` を閉じてください。
+  まだ読んでいない出力は、JavaScript のメモリに上限なくたまります。読むのが遅くても、
+  ゲストは書くのを止めません。
 - `kill()` は、協調的な `SIGKILL` でゲストに止まるよう求めます。ゲストには自動の
   時間切れがないので、必要なら自分で期限を決め、止まらないときは launcher を
   `dispose()` してください。

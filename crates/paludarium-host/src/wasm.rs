@@ -74,19 +74,27 @@ impl WasmHost {
             .unwrap_or_else(PoisonError::into_inner)
             .closed = true;
     }
-    pub fn stdout(&self) -> Vec<u8> {
-        self.streams
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .stdout
-            .clone()
+    /// What the guest wrote to standard output since the last call. It is not
+    /// kept here once taken.
+    pub fn take_stdout(&self) -> Vec<u8> {
+        std::mem::take(
+            &mut self
+                .streams
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .stdout,
+        )
     }
-    pub fn stderr(&self) -> Vec<u8> {
-        self.streams
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .stderr
-            .clone()
+    /// What the guest wrote to standard error since the last call, as
+    /// [`Self::take_stdout`].
+    pub fn take_stderr(&self) -> Vec<u8> {
+        std::mem::take(
+            &mut self
+                .streams
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .stderr,
+        )
     }
 }
 impl Host for WasmHost {

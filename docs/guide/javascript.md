@@ -45,6 +45,8 @@ try {
   and `exited` resolves to `{ kind: "exited", code }` or
   `{ kind: "signaled", signal }`.
 - Drain both output streams and close `stdin` before awaiting `exited`.
+  Output you have not read yet waits in JavaScript's memory, with no limit: a
+  guest does not stop writing because you read slowly.
 - `kill()` asks the guest to stop with a cooperative `SIGKILL`. Guests have no
   automatic deadline: set your own and `dispose()` the launcher if a guest does
   not stop.

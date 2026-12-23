@@ -263,12 +263,11 @@ function errorFor(handle) {
   if (presence & 4) error.syscall = Number(e.session_error_syscall(handle));
   return error;
 }
+/** Passes on what the guest wrote since the last call; Rust no longer keeps it. */
 function flush(job) {
   for (const [stream, name] of [[1, "stdout"], [2, "stderr"]]) {
     const bytes = takeBuffer(e, e.session_output(job.handle, stream), memory);
-    const offset = job.offsets[name];
-    if (bytes.length > offset) port.send({ type: "output", id: job.id, stream: name, bytes: bytes.slice(offset) });
-    job.offsets[name] = bytes.length;
+    if (bytes.length) port.send({ type: "output", id: job.id, stream: name, bytes });
   }
 }
 function fatal(message, memoryBytes) {
@@ -402,7 +401,7 @@ async function launch(message) {
     const tlsPointer = Math.ceil(pointer / tlsAlign) * tlsAlign;
     const stackTop = Math.ceil((tlsPointer + tlsSize) / 16) * 16 + 2 * 1024 * 1024;
     const token = putBuffer(e, new Uint8Array([73]), memory);
-    const job = { id: message.id, handle, region, token, offsets: { stdout: 0, stderr: 0 }, finished: false, diagnostics: null, tasks: new Map(), network: message.options.network !== undefined, relay: message.options.network?.relay, tickets: new Map(), sockets: new Set(), lookups: new Set() };
+    const job = { id: message.id, handle, region, token, finished: false, diagnostics: null, tasks: new Map(), network: message.options.network !== undefined, relay: message.options.network?.relay, tickets: new Map(), sockets: new Set(), lookups: new Set() };
     jobs.set(message.id, job);
     port.send({ type: "accepted", id: message.id });
     const slot = await takeWorker();

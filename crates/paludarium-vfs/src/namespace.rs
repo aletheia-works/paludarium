@@ -2019,20 +2019,20 @@ impl NamespacedFs {
     }
     /// Whether `old` and `new`, which name one file on `fs`, are one name in
     /// upper and lower case that `fs` takes for the same, and not two hard
-    /// links: a host that does so renames it.
+    /// links: a host that does so renames it. Of two links, the directory of
+    /// `new` lists that name as it is spelled.
     fn respelled(fs: &dyn FileSystem, old: &[u8], new: &[u8]) -> bool {
         let lower = |p: &[u8]| String::from_utf8_lossy(p).to_lowercase();
         let split = |p: &[u8]| {
             let at = p.iter().rposition(|&b| b == b'/').map_or(0, |at| at + 1);
             (p[..at].to_vec(), p[at..].to_vec())
         };
-        let ((directory, a), (_, b)) = (split(old), split(new));
+        let ((_, a), (directory, b)) = (split(old), split(new));
         if a == b || lower(old) != lower(new) {
             return false;
         }
-        let there = |names: &[DirectoryEntry], name| names.iter().any(|e| e.name == name);
         fs.read_dir(&directory)
-            .is_ok_and(|names| !(there(&names, a) && there(&names, b)))
+            .is_ok_and(|names| !names.iter().any(|e| e.name == b))
     }
     /// Has the mounts of every table follow a rename of `a` to `b`, paths in
     /// the mount `on` (both swapped with `swap`) ([`Self::followed`]).

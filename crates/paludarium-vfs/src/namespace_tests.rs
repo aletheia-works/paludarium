@@ -424,6 +424,36 @@ fn a_rename_that_changes_the_case_moves_the_mounts() {
     drop(host);
 }
 
+/// Two hard links whose paths differ only in case, in one directory or in
+/// two, are two names where case counts: a rename of one onto the other does
+/// nothing, and the mounts on them stay.
+#[test]
+fn a_rename_of_links_that_differ_in_case_moves_no_mount() {
+    let (_, fs) = machine();
+    for directory in [&b"/tmp/Dir"[..], b"/tmp/DIR"] {
+        fs.mkdir(directory, 0o755).unwrap();
+    }
+    fs.open(b"/tmp/file", 66, 0o600).unwrap();
+    fs.open(b"/tmp/Dir/a", 66, 0o600).unwrap();
+    let copy = NamespacedFs::new(Arc::clone(&fs.lower), fs.table().copy(false));
+    let points =
+        |fs: &NamespacedFs| -> Vec<_> { fs.mounts().into_iter().map(|m| m.path).collect() };
+    for new in [&b"/tmp/DIR/A"[..], b"/tmp/Dir/A"] {
+        fs.link(b"/tmp/Dir/a", new).unwrap();
+        copy.bind(b"/tmp/file", b"/tmp/Dir/a", false).unwrap();
+        let before = points(&copy);
+        fs.rename(b"/tmp/Dir/a", new).unwrap();
+        assert_eq!(points(&copy), before);
+        fs.metadata(b"/tmp/Dir/a", false).unwrap();
+        fs.bind(b"/tmp/file", b"/tmp/Dir/a", false).unwrap();
+        assert_eq!(fs.rename(b"/tmp/Dir/a", new), Ok(()));
+        for fs in [&fs, &copy] {
+            fs.umount(fs.target(b"/tmp/Dir/a").unwrap().id, true)
+                .unwrap();
+        }
+    }
+}
+
 /// The directory `/data` is mounted on at start-up has files of its own,
 /// which a bind mount of the root shows: a rename in `/data` moves neither
 /// them nor a mount on them.

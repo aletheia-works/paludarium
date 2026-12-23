@@ -4430,7 +4430,7 @@ mod tests {
         sched.dl = crate::scheduling::Dl {
             deadline: 5_030_000_000,
             runtime: 4_000_000,
-            cpu: 0,
+            ..Default::default()
         };
         let deadline = show(&sched, 0, true);
         assert!(deadline.contains(&wide("dl.runtime", "4000000")));

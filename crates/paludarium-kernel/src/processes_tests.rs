@@ -14442,6 +14442,19 @@ mod id_reuse {
         assert_eq!(full.getattr(0, 1), [MS.wrapping_neg(), 1100 * MS]);
         assert_eq!(full.getattr(0, 0), [50 * MS, 100 * MS]);
     }
+    /// Made a deadline task as it sleeps, it has no runtime and no deadline
+    /// until it wakes.
+    #[test]
+    fn a_task_made_a_deadline_task_asleep_has_no_period_until_it_wakes() {
+        let mut full = Full::new();
+        full.normal(1);
+        full.change(1, |sched| sched.dl = Default::default());
+        full.after(100);
+        full.asleep(1);
+        assert_eq!(full.deadline(1), 0);
+        assert_eq!(full.getattr(1, 1), [0, 0]);
+        assert_eq!(full.getattr(1, 0), [50 * Full::MS, 100 * Full::MS]);
+    }
     /// A recount leaves out a task that left, whose 0-lag time takes its
     /// share off again, as its return does; the next recount puts that right.
     #[test]

@@ -170,7 +170,8 @@ pub(crate) fn throttle(host: &dyn Host, group: &ThreadGroup, tid: u32, base: Opt
         return;
     };
     let cpu = crate::host_cpu_time(host).saturating_sub(base);
-    if let Some(until) = group.deadline_throttle(tid, cpu) {
+    let now = host.clock(ClockId::Monotonic).unwrap_or(0);
+    if let Some(until) = group.deadline_throttle(tid, now, cpu) {
         sit_out(host, group, tid, base, until);
     }
 }
@@ -289,6 +290,46 @@ mod tests {
         // With runtime left, it goes on at once.
         throttle(&host, &group, 5, Some(1000 * MS));
         assert_eq!(host.clock(ClockId::Monotonic), Ok(1100 * MS));
+    }
+
+    /// A task that another made a deadline task while it waited, whose wait
+    /// tells nothing, starts its first period as it comes back.
+    #[test]
+    fn a_task_made_a_deadline_task_in_its_wait_starts_a_period_as_it_wakes() {
+        let host = RecordingHost::new();
+        let group = throttled_group(&host);
+        group.change_sched(5, |sched| {
+            sched.dl = crate::scheduling::Dl {
+                wakes: true,
+                ..Default::default()
+            };
+        });
+        host.set_clock(ClockId::Monotonic, 1060 * MS);
+        throttle(&host, &group, 5, Some(1000 * MS));
+        assert_eq!(host.clock(ClockId::Monotonic), Ok(1060 * MS));
+        let dl = group.sched(5).dl;
+        assert_eq!(
+            (dl.deadline, dl.runtime, dl.cpu, dl.wakes),
+            (1090 * MS, 10 * MS as i64, 60 * MS, false)
+        );
+        // With a deadline still to come it keeps its runtime: the wait used
+        // none of it.
+        group.change_sched(5, |sched| {
+            sched.dl = crate::scheduling::Dl {
+                deadline: 1300 * MS,
+                runtime: 5 * MS as i64,
+                cpu: 60 * MS,
+                wakes: true,
+            };
+        });
+        host.set_clock(ClockId::Monotonic, 1160 * MS);
+        throttle(&host, &group, 5, Some(1000 * MS));
+        assert_eq!(host.clock(ClockId::Monotonic), Ok(1160 * MS));
+        let dl = group.sched(5).dl;
+        assert_eq!(
+            (dl.deadline, dl.runtime, dl.wakes),
+            (1300 * MS, 5 * MS as i64, false)
+        );
     }
 
     /// A task that used up its runtime before a wait does not wake from it

@@ -2423,7 +2423,8 @@ still follow 7.0 and are moving to master
 - **Deadline tasks**: a `SCHED_DEADLINE` task's runtime and deadline
   move as in Linux. The CPU time it uses comes off its runtime. Each time
   the runtime runs out, the deadline moves on by a period. A wakeup too
-  late for the runtime left starts a new period. A task that has used up
+  late for the runtime left starts a new period; past a deadline shorter
+  than the period, it waits for the next one. A task that has used up
   its runtime waits until its next period, as Linux throttles it. Being
   implemented: Linux stops the task when the runtime runs out, by a
   high-resolution timer. The emulator arms a timer for the runtime left too,

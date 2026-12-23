@@ -4772,7 +4772,7 @@ impl Kernel {
             decided.sched = *sched;
             let change = scheduling::set(&decided, attr, may_nice, room)?;
             let mut change = change;
-            let deadline = change.sched.dl_set_from(sched, now, cpu);
+            let deadline = change.sched.dl_set_from(sched, now, cpu, asleep);
             let mut left = self.processes.sysctls.dl_left();
             if change.sched.deadline_policy() {
                 left.returns(&who);

@@ -1919,6 +1919,7 @@ paludarium は、まだ若いプロジェクトです。次のことは、今は
 - **デッドラインのタスク**：`SCHED_DEADLINE` のタスクの runtime と期限は、Linux と同じように
   動きます。使った CPU 時間は runtime から引かれます。runtime を使い切るたびに、期限は
   1 period 進みます。残りの runtime に間に合わない時刻に起きると、新しい period が始まります。
+  period より短い期限を過ぎて起きたときは、次の period まで待ちます。
   runtime を使い切ったタスクは、Linux の throttle と同じように、次の period まで待ちます。
   実装中のこと：Linux は runtime が尽きたその時点で、高精度タイマーによってタスクを止めます。
   エミュレーターも残りの runtime の分だけタイマーを仕掛け、次の命令のブロックで

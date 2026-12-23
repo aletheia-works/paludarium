@@ -479,6 +479,7 @@ mod linux {
                     | "cpu-sleep-others"
                     | "cpu-clock-running"
                     | "cpu-timer-others"
+                    | "deadline-wake"
                     | "perf-counts"
                     | "perf-exec"
                     | "perf-prctl"
@@ -1149,6 +1150,8 @@ mod linux {
         processes_credentials => ("credentials", "process", root),
         // Fills the machine's share of deadline tasks, by Linux master's rules.
         processes_deadline_left => ("deadline-left", "process", root, latest),
+        // `sched_getattr` with SCHED_GETATTR_FLAG_DL_DYNAMIC, as in master.
+        processes_deadline_wake => ("deadline-wake", "process", root, latest),
         processes_descriptor_links => ("descriptor-links", "descriptor-links", root),
         processes_dev_shm => ("dev-shm", "process"),
         processes_dev_tty_node => ("dev-tty-node", "process"),

@@ -2201,8 +2201,14 @@ impl ThreadGroup {
     /// Thread `tid`, a deadline task, has used `cpu` of CPU time: when its
     /// next period starts if it has no runtime left
     /// ([`crate::scheduling::Sched::dl_throttled_until`]).
-    pub(crate) fn deadline_throttle(&self, tid: u32, cpu: u64) -> Option<u64> {
+    /// A wake-up its wait did not tell of ([`crate::scheduling::Dl::wakes`])
+    /// is counted as of `now`, with none of the wait's time.
+    pub(crate) fn deadline_throttle(&self, tid: u32, now: u64, cpu: u64) -> Option<u64> {
         self.change_sched(tid, |sched| {
+            if sched.dl.wakes {
+                sched.dl.cpu = cpu;
+                sched.dl_wake(now, cpu);
+            }
             sched.dl_charge(cpu);
             sched.dl_throttled_until()
         })

@@ -433,15 +433,12 @@ impl FileHandle for SeqFile {
         }
         Ok(count)
     }
-    /// `ESPIPE`, whatever the access mode, as `seq_open` clears the file's
-    /// `FMODE_PWRITE`, which `pwrite64` checks before anything else; one not
-    /// so opened writes through its position (`ENODEV`), or, where no
-    /// `lseek` goes, from there.
+    /// Where `seq_open` leaves nowhere to `pwrite` (`ESPIPE`, given before
+    /// this is asked), a ring's write, from `offset`; one not so opened
+    /// writes through its position (`ENODEV`), or, where no `lseek` goes,
+    /// from there.
     fn write_at(&self, offset: u64, b: &[u8]) -> Result<usize, Errno> {
-        if self.seq_opened {
-            return Err(Errno::ESPIPE);
-        }
-        if offset <= self.largest {
+        if !self.seq_opened && offset <= self.largest {
             return Err(Errno::ENODEV);
         }
         if !self.writable {
@@ -653,7 +650,8 @@ mod tests {
         // Three bytes in, among the records as they are now.
         assert_eq!(read(&file, 100), b"20\n3\n");
         assert_eq!(file.write(b"x"), Err(Errno::EINVAL));
-        assert_eq!(file.write_at(0, b"x"), Err(Errno::ESPIPE));
+        // A ring's write starts from its own offset.
+        assert_eq!(file.write_at(1, b"x"), Err(Errno::EINVAL));
         assert_eq!(file.seek(0, 0), Ok(0));
         assert_eq!(read(&file, 100), b"10\n20\n3\n");
         // `cmdline` and `environ` write through the position instead.

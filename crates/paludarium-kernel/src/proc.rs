@@ -2400,13 +2400,9 @@ impl FileHandle for GeneratedFile {
             self.write_error
         })
     }
-    /// `ESPIPE`, whatever the access mode, as `seq_open` clears the file's
-    /// `FMODE_PWRITE`; one not so opened gives a write's error, at any
-    /// offset.
+    /// A write's error, at any offset. `pwrite` does not come here where
+    /// `seq_open` leaves nowhere to (`ESPIPE`), but a ring's write does.
     fn write_at(&self, _: u64, buf: &[u8]) -> Result<usize, Errno> {
-        if self.seq_opened {
-            return Err(Errno::ESPIPE);
-        }
         self.write(buf)
     }
     /// Through its position (`ENODEV`), or nothing from where no `lseek`

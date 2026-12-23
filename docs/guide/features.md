@@ -7438,7 +7438,9 @@ kernel.
   `snmp`, `snmp6`, `sockstat` and `sockstat6` open so and give `EACCES`;
   the others do not open (`EACCES`). A `pwrite`, on a descriptor open only to
   read too, is `ESPIPE` but for a process's `auxv`, `cmdline`, `environ`,
-  `pagemap` and `sessionid`, where it gives what a write does. `ftruncate`, and `truncate` by path, take any size up to
+  `pagemap` and `sessionid`, where it gives what a write does. An aio write,
+  `sendfile` and `splice` into a file of `/proc`, but for those of `/proc/sys`,
+  are `EINVAL`, one with a write of its own too. `ftruncate`, and `truncate` by path, take any size up to
   2 GiB less one byte (`EFBIG`) and change nothing; those of files of `/sys`
   take any. `truncate` asks for write permission, which root has for all but
   the files of `/proc/sys` without a write bit (`EACCES`).

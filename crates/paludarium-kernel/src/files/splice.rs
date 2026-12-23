@@ -264,7 +264,7 @@ pub(crate) fn do_splice(
                 return Err(Errno::EINVAL);
             }
             verify_area(start, len)?;
-            if !spliceable(output)? {
+            if !spliceable(output)? || !super::has_write_iter(&**output) {
                 return Err(Errno::EINVAL);
             }
             let how = How::new(flags, nonblocking(input));

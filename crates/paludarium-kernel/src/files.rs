@@ -3069,13 +3069,17 @@ fn size_within_limit(c: &mut Context<'_>, size: u64, len: u64) -> Result<(), Err
 }
 /// Opens the file at `p` for `truncate`, its permission asked. sysfs has
 /// files no open takes to write, but whose size `truncate` may ask to
-/// change.
+/// change; its directories are `EISDIR`.
 fn open_to_truncate(c: &Context<'_>, p: &[u8]) -> Result<Arc<dyn FileHandle>, Errno> {
     let fs = c.files.fs();
     let of_sysfs = fs
         .statfs(p)
         .is_ok_and(|stats| stats.kind == crate::sysfs::SYSFS_MAGIC);
-    fs.open(p, u32::from(!of_sysfs), 0)
+    let file = fs.open(p, u32::from(!of_sysfs), 0)?;
+    if file.stat()?.mode & 0o170000 == DIRECTORY {
+        return Err(Errno::EISDIR);
+    }
+    Ok(file)
 }
 /// What a path call changes of a file it does not open.
 #[derive(Clone, Copy)]
@@ -5224,7 +5228,23 @@ fn opened_without_pwrite(file: &Arc<dyn FileHandle>) -> bool {
             || any
                 .downcast_ref::<crate::proc::GeneratedFile>()
                 .is_some_and(crate::proc::GeneratedFile::seq_opened)
-            || any.is::<crate::sysfs::Opened>() && file.flags() & 3 == 0
+            || any
+                .downcast_ref::<crate::sysfs::Opened>()
+                .is_some_and(crate::sysfs::Opened::is_attribute)
+                && file.flags() & 3 == 0
+    })
+}
+/// Whether the file has a `write_iter` (and `splice_write`), which an aio
+/// write, `splice` and `sendfile` into it need (`EINVAL` without): of
+/// `/proc`'s files only those of `/proc/sys` have one, the others at most
+/// a plain `write`.
+pub(crate) fn has_write_iter(file: &dyn FileHandle) -> bool {
+    !file.as_any().is_some_and(|any| {
+        any.is::<crate::proc::GeneratedFile>()
+            || any.is::<crate::proc::ClearRefsFile>()
+            || any.is::<crate::proc::MemFile>()
+            || any.is::<crate::proc::PagemapFile>()
+            || crate::seq::is_file(any)
     })
 }
 /// Whether the file's positions are unsigned (Linux's
@@ -5921,6 +5941,9 @@ fn send(
     let count = count.min(read_limit(&input, &source).saturating_sub(from));
     if count == 0 {
         return Ok(0);
+    }
+    if !has_write_iter(&*output) {
+        return Err(Errno::EINVAL);
     }
     let sent = if let Some(to) = pipe {
         splice::file_to_pipe(c, &input, from, &output, to, count)?
@@ -10256,7 +10279,7 @@ fn truncate_to(
     by_descriptor: bool,
 ) -> Result<u64, Errno> {
     let by_kernel = made_by_kernel(file);
-    if len > i64::MAX as u64 || by_descriptor && by_kernel && file.flags() & 3 == 0 {
+    if len > i64::MAX as u64 || by_descriptor && file.flags() & 3 == 0 {
         return Err(Errno::EINVAL);
     }
     if len > c.group.fsize() {

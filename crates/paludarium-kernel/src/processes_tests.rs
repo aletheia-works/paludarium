@@ -7998,6 +7998,77 @@ mod shm {
         );
     }
 
+    /// A file of `/proc` has no more than a plain write: `sendfile`,
+    /// `splice` and an aio write into it are `EINVAL`.
+    #[test]
+    fn nothing_but_a_write_moves_bytes_into_a_file_of_proc() {
+        const PATH: u64 = DATA + 0x900;
+        const CONTEXT: u64 = DATA + 0xa00;
+        const ENDS: u64 = DATA + 0xa10;
+        const REQUESTS: u64 = DATA + 0xa20;
+        const REQUEST: u64 = DATA + 0xa40;
+        let (mut k, mut t, m) = setup();
+        let mut call = |number, a| syscall(&mut k, &mut t, &m, number, a);
+        m.write(GuestAddr(PATH), b"from\0").unwrap();
+        let from = call(319, [PATH, 0, 0, 0, 0, 0]);
+        assert_eq!(call(1, [from, PATH, 4, 0, 0, 0]), 4);
+        assert_eq!(call(8, [from, 0, 0, 0, 0, 0]), 0);
+        assert_eq!(call(22, [ENDS, 0, 0, 0, 0, 0]), 0);
+        let mut ends = [0; 8];
+        m.read(GuestAddr(ENDS), &mut ends).unwrap();
+        let [input, output] = [0, 4].map(|at| u64::from(ends[at]));
+        assert_eq!(call(1, [output, PATH, 1, 0, 0, 0]), 1);
+        assert_eq!(call(206, [1, CONTEXT, 0, 0, 0, 0]), 0);
+        let context = m.read_u64(GuestAddr(CONTEXT)).unwrap();
+        m.write_u64(GuestAddr(REQUESTS), REQUEST).unwrap();
+        for path in [
+            "/proc/uptime",
+            "/proc/self/auxv",
+            "/proc/self/net/snmp",
+            "/proc/self/comm",
+            "/proc/self/clear_refs",
+        ] {
+            m.write(GuestAddr(PATH), format!("{path}\0").as_bytes())
+                .unwrap();
+            let fd = call(2, [PATH, 1, 0, 0, 0, 0]);
+            assert!(fd < 1 << 63, "{path}");
+            let refused = Errno::EINVAL.to_syscall_return();
+            assert_eq!(call(40, [fd, from, 0, 1, 0, 0]), refused, "{path}");
+            assert_eq!(call(275, [input, 0, fd, 0, 1, 0]), refused, "{path}");
+            let mut request = [0; 64];
+            request[16] = 1; // IOCB_CMD_PWRITE
+            request[20] = fd as u8;
+            request[24..32].copy_from_slice(&PATH.to_le_bytes());
+            request[32] = 1;
+            m.write(GuestAddr(REQUEST), &request).unwrap();
+            assert_eq!(
+                call(209, [context, 1, REQUESTS, 0, 0, 0]),
+                refused,
+                "{path}"
+            );
+        }
+    }
+
+    /// A directory is not open to write, which every write of it says.
+    #[test]
+    fn a_directory_of_the_kernel_is_not_open_to_write() {
+        const PATH: u64 = DATA + 0x900;
+        let (mut k, mut t, m) = setup();
+        let mut call = |number, a| syscall(&mut k, &mut t, &m, number, a);
+        let paths = "/proc /proc/self /proc/sys /sys /sys/devices /dev /dev/mqueue";
+        for path in paths.split(' ') {
+            m.write(GuestAddr(PATH), format!("{path}\0").as_bytes())
+                .unwrap();
+            let fd = call(2, [PATH, 0, 0, 0, 0, 0]);
+            assert!(fd < 1 << 63, "{path}");
+            let refused = Errno::EBADF.to_syscall_return();
+            assert_eq!(call(1, [fd, PATH, 1, 0, 0, 0]), refused, "{path}");
+            assert_eq!(call(18, [fd, PATH, 1, 0, 0, 0]), refused, "{path}");
+            let refused = Errno::EINVAL.to_syscall_return();
+            assert_eq!(call(77, [fd, 1, 0, 0, 0, 0]), refused, "{path}");
+        }
+    }
+
     /// `truncate` by the path of a file of `/proc` or `/sys` asks as much as
     /// `ftruncate` of the size, and `/proc/sys` its own permission.
     #[test]
@@ -8010,6 +8081,8 @@ mod shm {
             ("/proc/sys/kernel/shmmax", [None, None, Some(TOO_BIG)]),
             ("/proc/sys/kernel/ostype", [Some(Errno::EACCES); 3]),
             ("/sys/devices/system/cpu/possible", [None; 3]),
+            ("/sys", [Some(Errno::EISDIR); 3]),
+            ("/sys/devices", [Some(Errno::EISDIR); 3]),
         ] {
             m.write(GuestAddr(PATH), format!("{path}\0").as_bytes())
                 .unwrap();

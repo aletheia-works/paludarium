@@ -118,6 +118,8 @@ int main(int argc, char **argv) {
     /* Another process, whose descriptors only root may see. */
     pid_t child = fork();
     if (child == 0) {
+        /* No longer than this one, whose alarm it does not inherit. */
+        alarm(20);
         pause();
         _exit(0);
     }
@@ -217,6 +219,7 @@ int main(int argc, char **argv) {
             fflush(stdout);
             pid_t other = fork();
             if (other == 0) {
+                alarm(20);
                 if (root ? chroot(folders[i].name) || chdir("/") : chdir(folders[i].name)) printf("enter: %d\n", errno);
                 become_user();
                 prctl(PR_SET_DUMPABLE, 1);
@@ -250,7 +253,12 @@ int main(int argc, char **argv) {
                 fflush(stdout);
                 _exit(0);
             }
-            waitpid(one, NULL, 0);
+            /* Its row may not go missing unseen, and with no child this
+             * would wait for the other one. */
+            int ended = 0;
+            if (one < 0) printf("no observer: %d\n", errno);
+            else if (waitpid(one, &ended, 0) != one || ended)
+                printf("the observer ended with %#x\n", (unsigned)ended);
             kill(other, SIGKILL);
             waitpid(other, NULL, 0);
         }

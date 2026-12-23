@@ -1605,17 +1605,12 @@ enum Reg {
 /// is what every other copy is told, moved by the difference of their
 /// constants ([`State::sync`]). `id` names them, 0 none.
 ///
-/// Where Linux may count a register among them but it is not sure here
-/// that Linux tells it what a jump tells of the others, as after a
-/// narrower spill or fill of a value that may not fit in it, the copy is
-/// not `sure`: it is counted as one of
-/// them, for the most a jump tells ([`LINKED_REGS`]), but neither tells nor
-/// is told anything. So what is known here stays no more than what Linux
-/// knows.
+/// A narrower move, spill or fill of a value that may not fit in it is no
+/// copy, and leaves the one it is made of as it was: master's log gives it
+/// no ID.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 struct Link {
     id: u32,
-    sure: bool,
     add: Add,
 }
 
@@ -1645,19 +1640,11 @@ impl Link {
     /// One of no copies.
     const NONE: Link = Link {
         id: 0,
-        sure: false,
         add: Add::None,
     };
-    /// The same copies, counted only.
-    fn counted(self) -> Link {
-        Link {
-            sure: false,
-            ..self
-        }
-    }
-    /// The same copies, sure only if `sure`.
-    fn sure_if(self, sure: bool) -> Link {
-        if sure { self } else { self.counted() }
+    /// The same copies, or none where the value may not fit.
+    fn if_fits(self, fits: bool) -> Link {
+        if fits { self } else { Link::NONE }
     }
     /// What is known of `copy`, a copy of the same value, where this one is
     /// `now`: the same if they hold the same, and else `now` moved by what
@@ -1680,9 +1667,7 @@ impl Link {
 }
 
 /// The most copies a jump tells what it tells of the registers it compares
-/// (`LINKED_REGS_MAX`): 6 in 7.0, 5 in master (`BPF_LINKED_REGS_MAX`), so
-/// that where the two decide differently, it does as the one that refuses.
-/// Linux makes the copies past them no copies; here they are counted only
+/// (`BPF_LINKED_REGS_MAX`). The copies past them are no copies then
 /// ([`State::cap_copies`]).
 const LINKED_REGS: usize = 5;
 
@@ -1929,6 +1914,8 @@ struct State {
     /// The registers of the current frame master has forgotten, for an
     /// explanation; no part of its identity ([`unread`]).
     forgotten: Forgotten,
+    /// The last ID given to a value on any way; no part of its identity.
+    ids: u32,
 }
 
 impl State {
@@ -1961,55 +1948,37 @@ impl State {
     }
     /// An ID no copies have.
     fn fresh_link(&mut self) -> u32 {
-        let mut most = 0;
-        self.each_link(|link, _| most = most.max(link.id));
-        most + 1
+        self.ids += 1;
+        self.ids
     }
     /// `assign_scalar_id_before_mov`: register `r` is copied, so a scalar
     /// not known becomes one of copies if it was not, or of new ones if it
-    /// was the value plus a constant; the copy's link, sure only if `sure`
-    /// (that Linux makes it a copy).
-    ///
-    /// Where it is not sure, Linux may have left a register that was the
-    /// value plus a constant one of the value's copies, or made it one of
-    /// new ones: here all those copies are counted only from then on, so
-    /// that no copy is told what Linux may not tell it.
-    fn copy_of(&mut self, r: usize, sure: bool) -> Link {
-        let fresh = self.fresh_link();
+    /// was the value plus a constant; the copy's link. Nothing of it where
+    /// the value may not fit in the copy.
+    fn copy_of(&mut self, r: usize, fits: bool) -> Link {
         let Reg::Scalar(v, link) = self.regs[r] else {
             return Link::NONE;
         };
-        if link.sure && link.add != Add::None {
-            if !sure {
-                self.each_link(|copy, _| {
-                    if copy.id == link.id {
-                        *copy = copy.counted();
-                    }
-                });
-                return link.counted();
-            }
-            self.regs[r] = Reg::Scalar(v, Link::NONE);
-            return self.copy_of(r, true);
-        }
-        let Reg::Scalar(v, link) = &mut self.regs[r] else {
+        if !fits {
             return Link::NONE;
-        };
-        if link.id == 0 {
-            if v.known().is_some() {
-                return Link::NONE;
-            }
-            *link = Link {
-                id: fresh,
-                sure: true,
-                add: Add::None,
-            };
         }
-        link.sure_if(sure)
+        if link.id != 0 && link.add == Add::None {
+            return link;
+        }
+        let link = if v.known().is_some() {
+            Link::NONE
+        } else {
+            Link {
+                id: self.fresh_link(),
+                add: Add::None,
+            }
+        };
+        self.regs[r] = Reg::Scalar(v, link);
+        link
     }
     /// `collect_linked_regs` at a conditional jump, whether or not it is
     /// taken (as master does it): the copies of the source's, then of the
-    /// destination's, past the most a jump tells, are counted only from
-    /// then on.
+    /// destination's, past the most a jump tells, are none from then on.
     fn cap_copies(&mut self, insn: Insn) {
         let id = |reg: Reg| match reg {
             Reg::Scalar(_, link) if link.id != 0 => Some(link.id),
@@ -2024,13 +1993,13 @@ impl State {
                     if count < LINKED_REGS {
                         count += 1;
                     } else {
-                        *link = link.counted();
+                        *link = Link::NONE;
                     }
                 }
             });
         }
     }
-    /// What a jump told of the registers it compares, told to their sure
+    /// What a jump told of the registers it compares, told to their
     /// copies too, in every frame: the source's first, then the
     /// destination's.
     fn sync(&mut self, insn: Insn) {
@@ -2039,13 +2008,12 @@ impl State {
             let Reg::Scalar(now, from) = self.regs[usize::from(r)] else {
                 continue;
             };
-            if !from.sure {
+            if from.id == 0 {
                 continue;
             }
             self.each_link(|copy, v| {
                 if let Some(v) = v
                     && copy.id == from.id
-                    && copy.sure
                 {
                     (*v, *copy) = from.tells(now, *copy).unwrap_or((*v, *copy));
                 }
@@ -2059,6 +2027,7 @@ impl State {
         let mut state = self.clone();
         state.history = History::default();
         state.forgotten = Forgotten::default();
+        state.ids = 0;
         state.stack.trim();
         for caller in &mut state.callers {
             caller.stack.trim();
@@ -2469,6 +2438,7 @@ impl Walk {
             callers: Vec::new(),
             history: History::default(),
             forgotten: Forgotten::default(),
+            ids: 0,
         };
         let mut pending: Vec<State> = Vec::new();
         let mut memo = Memo::new(insns);
@@ -2509,10 +2479,23 @@ impl Walk {
                     ),
                 );
             }
-            let (at, frame, before) = (state.insn, state.frame(), state.regs);
+            let (at, frame) = (state.insn, state.frame());
             state.forgotten.0 |= forgotten[at];
+            // A register nothing reads any more is no copy.
+            for (reg, value) in state.regs[..FP].iter_mut().enumerate() {
+                if let Reg::Scalar(_, link) = value
+                    && forgotten[at] & (1 << reg) != 0
+                {
+                    *link = Link::NONE;
+                }
+            }
+            state.ids = self.ids;
+            let before = state.regs;
             let step = match self.step(insns, &mut state, options) {
-                Ok(step) => step,
+                Ok(step) => {
+                    self.ids = self.ids.max(state.ids);
+                    step
+                }
                 Err(mut refused) => {
                     if let Some(about) = refused.about.take() {
                         refused.report = Some(Box::new(about.report(&state.history, insns, at)));
@@ -2894,7 +2877,7 @@ impl Walk {
                     );
                 }
                 let caller = frame != s.frame();
-                let fresh = s.fresh_link();
+                let mut ids = s.ids;
                 let (stack, subprog) = s.stack_of(frame);
                 self.deepen(subprog, -total);
                 match value {
@@ -2902,7 +2885,11 @@ impl Walk {
                         stack_write(stack, caller, total, bytes, value)?;
                         Ok(Reg::NotInit)
                     }
-                    None => stack_read(stack, total, bytes, fresh),
+                    None => {
+                        let read = stack_read(stack, total, bytes, &mut ids);
+                        s.ids = ids;
+                        read
+                    }
                 }
             }
             Reg::Ptr(Ptr::Ctx(var), base) => {
@@ -3895,8 +3882,7 @@ fn stack_write(stack: &mut Stack, caller: bool, at: i64, bytes: i64, value: Stor
     // The bytes of a narrower spill: the rest keep STACK_ZERO
     // (mark_stack_slot_misc), and a spill's become STACK_MISC.
     // A narrower spill is a copy of the register only if the value fits
-    // in it (`get_reg_width`); Linux's bounds may be narrower than these,
-    // so it may be one there where it is counted only here.
+    // in it (`get_reg_width`).
     let spill = |value: Scalar, link: Link| {
         if bytes == 8 {
             Slot::Spill(Reg::Scalar(value, link))
@@ -3906,7 +3892,7 @@ fn stack_write(stack: &mut Stack, caller: bool, at: i64, bytes: i64, value: Stor
                 value,
                 size,
                 zeros: old.zeros() & !spill_bytes(size),
-                link: link.sure_if(value.fits(u32::from(size) * 8)),
+                link: link.if_fits(value.fits(u32::from(size) * 8)),
             }
         }
     };
@@ -4097,14 +4083,19 @@ fn stack_read_var(stack: &Stack, least: i64, end: i64) -> Reg {
 /// `STACK_ZERO` or all a spill of 0, not some of each.
 ///
 /// A fill is a copy of the spill, which becomes one of copies (with the ID
-/// `fresh`) if it was not, or of new ones if it was the value plus a
+/// after `ids`) if it was not, or of new ones if it was the value plus a
 /// constant: of 8 bytes, or of 4 bytes from a 4-byte spill of a value that
 /// fits in 32 bits. A narrower fill is one of the spill's copies if the
-/// value fits in it, and none if it does not (`get_reg_width`). Where
-/// Linux's bounds may decide either way, as these may be wider, the copy
-/// is counted only.
-fn stack_read(stack: &mut Stack, at: i64, bytes: i64, fresh: u32) -> Checked<Reg> {
+/// value fits in it, and none if it does not (`get_reg_width`).
+fn stack_read(stack: &mut Stack, at: i64, bytes: i64, ids: &mut u32) -> Checked<Reg> {
     let slot = stack.slot(at);
+    let fresh = |ids: &mut u32| {
+        *ids += 1;
+        Link {
+            id: *ids,
+            add: Add::None,
+        }
+    };
     let read = (at..at + bytes).fold(0, |m, at| m | slot_byte(at));
     let known = |known: bool| Ok(if known { value(0) } else { UNKNOWN });
     let held = match slot {
@@ -4118,13 +4109,9 @@ fn stack_read(stack: &mut Stack, at: i64, bytes: i64, fresh: u32) -> Checked<Reg
         Slot::Spill(Reg::Scalar(v, link)) if bytes == 8 => {
             // A spill of the value plus a constant becomes one of new
             // copies, or of none if it is known.
-            let reg = if link.id == 0 || (link.sure && link.add != Add::None) {
+            let reg = if link.id == 0 || link.add != Add::None {
                 let link = if v.known().is_none() {
-                    Link {
-                        id: fresh,
-                        sure: true,
-                        add: Add::None,
-                    }
+                    fresh(ids)
                 } else {
                     Link::NONE
                 };
@@ -4142,27 +4129,11 @@ fn stack_read(stack: &mut Stack, at: i64, bytes: i64, fresh: u32) -> Checked<Reg
             value, size, link, ..
         } => {
             let mut link = link;
-            if at % 8 == 0
-                && bytes == 4
-                && size == 4
-                && (link.id == 0 || (link.sure && link.add != Add::None))
-            {
-                // A known value's bounds are Linux's, so only an unknown
-                // one may fit there and not here.
-                link = match (value.fits(32), value.known()) {
-                    (true, Some(_)) => Link::NONE,
-                    (true, None) => Link {
-                        id: fresh,
-                        sure: true,
-                        add: Add::None,
-                    },
-                    (false, Some(_)) => link,
-                    (false, None) if link.id == 0 => Link {
-                        id: fresh,
-                        sure: false,
-                        add: Add::None,
-                    },
-                    (false, None) => link.counted(),
+            if at % 8 == 0 && bytes == 4 && size == 4 && (link.id == 0 || link.add != Add::None) {
+                link = if value.fits(32) && value.known().is_none() {
+                    fresh(ids)
+                } else {
+                    Link::NONE
                 };
                 if let Slot::Narrow { link: kept, .. } = stack.slot_mut(at) {
                     *kept = link;
@@ -4175,13 +4146,7 @@ fn stack_read(stack: &mut Stack, at: i64, bytes: i64, fresh: u32) -> Checked<Reg
     let spilled = slot.spilled();
     if bytes <= i64::from(spilled.count_ones()) && at % 8 == 0 {
         let (value, link) = held;
-        let link = if value.fits(bytes as u32 * 8) {
-            link
-        } else if value.known().is_some() {
-            Link::NONE
-        } else {
-            link.counted()
-        };
+        let link = link.if_fits(value.fits(bytes as u32 * 8));
         return Ok(Reg::Scalar(value, link));
     }
     known(slot.zero_bytes() & read == read)
@@ -4201,7 +4166,7 @@ fn narrowed(reg: Reg, width: u8, signed: bool) -> Reg {
         return reg;
     };
     // A copy stays one if the load leaves its value as it is.
-    let kept = link.sure_if(v.fits(bytes * 8 - u32::from(signed)));
+    let kept = link.if_fits(v.fits(bytes * 8 - u32::from(signed)));
     let v = if signed {
         v.sign_extended(bytes, Width::W64)
     } else {
@@ -4269,8 +4234,7 @@ fn alu_op(s: &mut State, insn: Insn) -> Checked<()> {
                 // A copy of a scalar is one of its copies, if the move
                 // leaves the value as it is: a 32-bit move of a value
                 // below 2^32, a sign extension of a value whose sign bit
-                // is clear. Where it is not sure here that Linux finds it
-                // so, the copy is counted only.
+                // is clear.
                 let src = usize::from(insn.src);
                 match (wide, insn.off, s.regs[src]) {
                     (true, 0, Reg::Scalar(..)) => {
@@ -4354,21 +4318,15 @@ fn alu_op(s: &mut State, insn: Insn) -> Checked<()> {
 /// keeps them for a privileged loader (`BPF_ADD_CONST`): those of the
 /// value, plus the constant, if it was the value itself and `by` is a
 /// constant of 32 bits (in a 32-bit operation, of a value below 2^32);
-/// otherwise none. Where Linux may know `by` or the value's width better,
-/// the copy is counted only. Master makes no copy of `r += r`, where 7.0
-/// does: as where the two decide differently, it does as the one that
-/// refuses.
+/// otherwise none, as for `r += r`.
 fn added(insn: Insn, link: Link, before: Scalar, by: Scalar) -> Link {
-    if link.id == 0 || !link.sure {
-        return link;
-    }
-    if link.add != Add::None || (insn.x() && insn.src == insn.dst) {
+    if link.id == 0 || link.add != Add::None || (insn.x() && insn.src == insn.dst) {
         return Link::NONE;
     }
     let wide = insn.class() == class::ALU64;
     let constant = if wide { by.known() } else { by.low_known() };
     let Some(constant) = constant else {
-        return link.counted();
+        return Link::NONE;
     };
     let off = if wide {
         match i32::try_from(constant as i64) {
@@ -4378,7 +4336,7 @@ fn added(insn: Insn, link: Link, before: Scalar, by: Scalar) -> Link {
     } else if before.fits(32) {
         constant as u32 as i32
     } else {
-        return link.counted();
+        return Link::NONE;
     };
     let off = if insn.op() == alu::SUB {
         match off.checked_neg() {
@@ -6338,8 +6296,7 @@ mod tests {
                     exit(),
                 ],
             ),
-            // Linux 7.0 tells six copies, master five: the sixth, R7, is
-            // told nothing, as master has it.
+            // Five copies are told: the sixth, R7, is told nothing.
             (
                 "a sixth copy",
                 vec![
@@ -6364,6 +6321,193 @@ mod tests {
             ),
         ];
         for (name, program) in &reached {
+            let r = verify(program, Options::default()).expect_err(name);
+            assert!(
+                r.line.ends_with("invalid mem access 'scalar'"),
+                "{name}: {}",
+                r.line
+            );
+        }
+    }
+
+    #[test]
+    fn only_the_copies_master_counts_are_told() {
+        // R2 or R3 is read through where the copy is not told, or where
+        // telling it leaves less known: the rows of `bpf-prog-copies`.
+        let taken = [
+            (
+                "a sixth copy beside one nothing reads",
+                vec![
+                    i(0xb7, 0, 0, 0, 0),
+                    i(0x79, 2, 10, -8, 0),
+                    i(0xbf, 3, 2, 0, 0),
+                    i(0xbf, 4, 2, 0, 0),
+                    i(0xbf, 5, 2, 0, 0),
+                    i(0xbf, 6, 2, 0, 0),
+                    i(0xbf, 7, 2, 0, 0),
+                    i(0x25, 2, 0, 7, 100),
+                    i(0xbf, 0, 3, 0, 0),
+                    i(0xbf, 0, 4, 0, 0),
+                    i(0xbf, 0, 5, 0, 0),
+                    i(0x25, 7, 0, 1, 100),
+                    i(0x95, 0, 0, 0, 0),
+                    i(0x71, 0, 7, 0, 0),
+                    i(0x95, 0, 0, 0, 0),
+                    i(0x95, 0, 0, 0, 0),
+                ],
+            ),
+            (
+                "a copy plus 5 moved where it may not fit",
+                vec![
+                    i(0xb7, 0, 0, 0, 0),
+                    i(0x79, 2, 10, -8, 0),
+                    i(0x77, 2, 0, 0, 20),
+                    i(0xbf, 3, 2, 0, 0),
+                    i(0x7, 3, 0, 0, 5),
+                    i(0xbc, 4, 3, 0, 0),
+                    i(0x25, 3, 0, 4, 100),
+                    i(0x25, 2, 0, 1, 95),
+                    i(0x95, 0, 0, 0, 0),
+                    i(0x71, 0, 2, 0, 0),
+                    i(0x95, 0, 0, 0, 0),
+                    i(0x95, 0, 0, 0, 0),
+                ],
+            ),
+            (
+                "a copy plus 5 spilled where it may not fit",
+                vec![
+                    i(0xb7, 0, 0, 0, 0),
+                    i(0x79, 2, 10, -8, 0),
+                    i(0x77, 2, 0, 0, 20),
+                    i(0xbf, 3, 2, 0, 0),
+                    i(0x7, 3, 0, 0, 5),
+                    i(0x63, 10, 3, -16, 0),
+                    i(0x25, 3, 0, 4, 100),
+                    i(0x25, 2, 0, 1, 95),
+                    i(0x95, 0, 0, 0, 0),
+                    i(0x71, 0, 2, 0, 0),
+                    i(0x95, 0, 0, 0, 0),
+                    i(0x95, 0, 0, 0, 0),
+                ],
+            ),
+        ];
+        for (name, program) in &taken {
+            let got = verify(program, Options::default());
+            assert!(got.is_ok(), "{name}: {:?}", got.err().map(|r| r.line));
+        }
+        let refused = [
+            (
+                "a sixth copy",
+                vec![
+                    i(0xb7, 0, 0, 0, 0),
+                    i(0x79, 2, 10, -8, 0),
+                    i(0xbf, 3, 2, 0, 0),
+                    i(0xbf, 4, 2, 0, 0),
+                    i(0xbf, 5, 2, 0, 0),
+                    i(0xbf, 6, 2, 0, 0),
+                    i(0xbf, 7, 2, 0, 0),
+                    i(0x25, 2, 0, 8, 100),
+                    i(0xbf, 0, 3, 0, 0),
+                    i(0xbf, 0, 4, 0, 0),
+                    i(0xbf, 0, 5, 0, 0),
+                    i(0xbf, 0, 6, 0, 0),
+                    i(0x25, 7, 0, 1, 100),
+                    i(0x95, 0, 0, 0, 0),
+                    i(0x71, 0, 7, 0, 0),
+                    i(0x95, 0, 0, 0, 0),
+                    i(0x95, 0, 0, 0, 0),
+                ],
+            ),
+            (
+                "a sixth copy, in a slot",
+                vec![
+                    i(0xb7, 0, 0, 0, 0),
+                    i(0x79, 2, 10, -8, 0),
+                    i(0xbf, 3, 2, 0, 0),
+                    i(0xbf, 4, 2, 0, 0),
+                    i(0xbf, 5, 2, 0, 0),
+                    i(0x7b, 10, 2, -16, 0),
+                    i(0x7b, 10, 2, -24, 0),
+                    i(0x25, 2, 0, 9, 100),
+                    i(0xbf, 0, 3, 0, 0),
+                    i(0xbf, 0, 4, 0, 0),
+                    i(0xbf, 0, 5, 0, 0),
+                    i(0x79, 0, 10, -16, 0),
+                    i(0x79, 3, 10, -24, 0),
+                    i(0x25, 3, 0, 1, 100),
+                    i(0x95, 0, 0, 0, 0),
+                    i(0x71, 0, 3, 0, 0),
+                    i(0x95, 0, 0, 0, 0),
+                    i(0x95, 0, 0, 0, 0),
+                ],
+            ),
+            (
+                "copies nothing reads beside those a 32-bit sum made",
+                vec![
+                    i(0xbf, 6, 1, 0, 0),
+                    i(0xb7, 0, 0, 0, 0),
+                    i(0x71, 2, 10, -8, 0),
+                    i(0xbf, 3, 2, 0, 0),
+                    i(0x14, 3, 0, 0, 100),
+                    i(0xbf, 4, 2, 0, 0),
+                    i(0x4, 4, 0, 0, 2147483647),
+                    i(0xb7, 5, 0, 0, 50),
+                    i(0xbf, 7, 2, 0, 0),
+                    i(0x14, 7, 0, 0, 0),
+                    i(0xbf, 8, 2, 0, 0),
+                    i(0x4, 8, 0, 0, 0),
+                    i(0xbc, 9, 2, 0, 0),
+                    i(0x45, 4, 0, 1, 105),
+                    i(0x5, 0, 0, 1, 0),
+                    i(0x95, 0, 0, 0, 0),
+                    i(0x2d, 3, 2, 1, 0),
+                    i(0x5, 0, 0, 1, 0),
+                    i(0x95, 0, 0, 0, 0),
+                    i(0x15, 2, 0, 1, 105),
+                    i(0x95, 0, 0, 0, 0),
+                    i(0x71, 3, 2, 0, 0),
+                    i(0x95, 0, 0, 0, 0),
+                ],
+            ),
+            (
+                "three copies, one nothing reads, two compared",
+                vec![
+                    i(0xbf, 6, 1, 0, 0),
+                    i(0xb7, 0, 0, 0, 0),
+                    i(0x79, 2, 10, -8, 0),
+                    i(0xbf, 3, 2, 0, 0),
+                    i(0x17, 3, 0, 0, 2147483647),
+                    i(0xbf, 4, 2, 0, 0),
+                    i(0xb7, 5, 0, 0, 50),
+                    i(0x2d, 4, 3, 1, 0),
+                    i(0x95, 0, 0, 0, 0),
+                    i(0xa5, 4, 0, 1, 1),
+                    i(0x95, 0, 0, 0, 0),
+                    i(0x71, 3, 4, 0, 0),
+                    i(0x95, 0, 0, 0, 0),
+                ],
+            ),
+            (
+                "a copy plus a constant spilled where it may not fit, compared",
+                vec![
+                    i(0xbf, 6, 1, 0, 0),
+                    i(0xb7, 0, 0, 0, 0),
+                    i(0x61, 2, 6, 0, 0),
+                    i(0xbf, 3, 2, 0, 0),
+                    i(0xbf, 4, 2, 0, 0),
+                    i(0x7, 4, 0, 0, 2147483647),
+                    i(0x63, 10, 4, -16, 0),
+                    i(0xb7, 5, 0, 0, 50),
+                    i(0x6d, 2, 4, 1, 0),
+                    i(0x95, 0, 0, 0, 0),
+                    i(0xb5, 2, 0, 1, 100),
+                    i(0x95, 0, 0, 0, 0),
+                    i(0x71, 3, 2, 0, 0),
+                    i(0x95, 0, 0, 0, 0),
+                ],
+            ),
+        ];
+        for (name, program) in &refused {
             let r = verify(program, Options::default()).expect_err(name);
             assert!(
                 r.line.ends_with("invalid mem access 'scalar'"),

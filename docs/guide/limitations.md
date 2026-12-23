@@ -1159,8 +1159,9 @@ still follow 7.0 and are moving to master
   operation nothing, nor the other way, and `r += r` makes no copy as in
   master (7.0 makes one). A narrower spill or fill is a copy, as in
   Linux, when the value fits in it (a 4-byte fill of a 4-byte spill
-  makes one if the spill was none); where Linux's bounds may say it fits
-  and these do not, it counts among the five but is told nothing. A
+  makes one if the spill was none), and otherwise none. A register nothing
+  reads any more is not among the five, as in master; a slot of the stack
+  nothing reads any more still is here, which is being changed. A
   sign-extending fill is a copy only when the sign bit is clear, as in
   master (7.0 makes one whenever the value fits). It also prunes no
   states: a path that reaches a state another was in is not walked

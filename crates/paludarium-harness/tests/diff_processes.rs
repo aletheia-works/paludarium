@@ -626,6 +626,9 @@ mod linux {
         // the types a memory argument may have; and it keeps the context's
         // offsets in one (022ac0750883), which it checks in another order.
         bpf_prog_context_memory => ("bpf-prog-context-memory", "bpf-prog", root, latest),
+        // It needs CAP_BPF. Master alone counts no copy nothing reads any
+        // more among those a jump tells.
+        bpf_prog_copies => ("bpf-prog-copies", "bpf-prog", root, latest),
         // Its maps need CAP_BPF.
         bpf_prog_corpus => ("bpf-prog-corpus", "bpf-prog", root),
         // Its maps need CAP_BPF.

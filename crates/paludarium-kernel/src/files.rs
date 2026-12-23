@@ -9919,11 +9919,19 @@ pub(crate) fn run(c: &mut Context<'_>, n: u64, a: [u64; 6]) -> Result<u64, Errno
                             return Err(Errno::ENOTDIR);
                         }
                         task_directory_entered(c, &file)?;
-                        shown
+                        // A descriptor's link leads to its own place.
+                        match linked_descriptor(c, &file)? {
+                            Some(d) => {
+                                enter_own(&d);
+                                directory_place(c.files, d)
+                            }
+                            None => shown,
+                        }
                     }
                     None => {
                         let p = lookup_linked(c, (-100i32) as u64, raw, true)?.0;
                         match followed(c, &p, true)? {
+                            Some(_) if let Some(shown) = descriptor_shown(c, &p, true)? => shown,
                             // A symbolic link an `O_PATH | O_NOFOLLOW` descriptor
                             // holds is not followed again: it is no directory.
                             Some(Followed::Path { path, follow }) => {
@@ -9960,18 +9968,7 @@ pub(crate) fn run(c: &mut Context<'_>, n: u64, a: [u64; 6]) -> Result<u64, Errno
                         .left_mount()
                         .map(|(point, root)| Left { point, root }),
                 );
-                match d.shown.clone() {
-                    Some(shown) => shown,
-                    None if d.path.is_empty() || generated(&d.path) => d.path,
-                    // The directory itself, its `.`, `..` and links taken,
-                    // as the descriptor holds the dentry its walk ended at.
-                    None => d
-                        .file
-                        .stat()
-                        .ok()
-                        .and_then(|stat| current_path(c.files, &d, stat.inode))
-                        .unwrap_or(d.path),
-                }
+                directory_place(c.files, d)
             };
             let stat = path_stat(c, &p, true)?;
             if stat.mode & 0o170000 != 0o040000 {
@@ -12341,6 +12338,15 @@ pub(crate) fn open_with(
         Some((file, shown)) => (file, Some(shown)),
         None => (p, None),
     };
+    // A descriptor's link leads to its file, at the place it was opened
+    // through. The rest of the open goes on in the link's file system.
+    let view = crate::proc_mounts::current();
+    if let Ok(Some(d)) = linked_descriptor(c, &p)
+        && flags & O_NOFOLLOW == 0
+    {
+        shown = d.shown;
+    }
+    crate::proc_mounts::restore(view);
     // The walk of `openat2` with `RESOLVE_*` flags, which ends at a path
     // the rest of the open takes as it is.
     let (dir, raw, p) = if resolve == 0 {
@@ -14453,6 +14459,21 @@ fn linked_descriptor(c: &Context<'_>, p: &[u8]) -> Result<Option<Descriptor>, Er
     let task = tasks::find(c, &task_path)?;
     tasks::check(c, &task, task_path.entry)?;
     tasks::descriptor(&task, n).ok_or(Errno::ENOENT).map(Some)
+}
+/// Where the directory `d` holds is: the place it was opened through, for
+/// one the kernel generates, or its path with its `.`, `..` and links taken,
+/// as the descriptor holds the dentry its walk ended at.
+fn directory_place(files: &Files, d: Descriptor) -> Vec<u8> {
+    match d.shown.clone() {
+        Some(shown) => shown,
+        None if d.path.is_empty() || generated(&d.path) => d.path,
+        None => d
+            .file
+            .stat()
+            .ok()
+            .and_then(|stat| current_path(files, &d, stat.inode))
+            .unwrap_or(d.path),
+    }
 }
 /// The link of descriptor `d` leads to the proc file system its file is of,
 /// whichever one the link was found in.

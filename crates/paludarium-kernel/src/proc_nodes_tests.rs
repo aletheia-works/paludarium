@@ -372,3 +372,68 @@ fn a_sysctl_is_the_same_by_a_path_with_more_slashes() {
     let seconds = e.m.read_u64(GuestAddr(OUT + 88)).unwrap();
     assert_eq!(seconds, 1001);
 }
+/// What the link of descriptor `fd` reads.
+fn link(e: &mut Env, fd: i64) -> String {
+    let got = e.on(89, &format!("/proc/self/fd/{fd}"), [OUT, 200]);
+    let mut name = vec![0; usize::try_from(got).unwrap()];
+    e.m.read(GuestAddr(OUT), &mut name).unwrap();
+    String::from_utf8(name).unwrap()
+}
+/// An open that follows a descriptor's link gives the place of its file, not
+/// the place of the link, and goes on from there.
+#[test]
+fn an_open_by_a_descriptors_link_is_at_the_files_own_place() {
+    let mut e = Env::new();
+    mounted(&mut e, "/tmp/p");
+    assert_eq!(e.on(MKDIR, "/tmp/s", [0o755, 0]), 0);
+    let (kind, place, options) = (e.put(4, "proc"), e.put(5, "/tmp/s"), e.put(6, "subset=pid"));
+    assert_eq!(e.call(MOUNT, [kind, place, kind, 0, options]), 0);
+    let mut seen = Vec::new();
+    for at in ["/proc", "/tmp/p", "/tmp"] {
+        let fd = e.on(OPEN, at, [0, 0]);
+        for link_in in ["/proc", "/tmp/p", "/tmp/s"] {
+            let again = e.on(OPEN, &format!("{link_in}/self/fd/{fd}"), [0, 0]);
+            let mut inside = 0;
+            if at != "/tmp" {
+                let name = e.put(4, "uptime");
+                inside = e.call(257, [again as u64, name, 0, 0, 0]).min(0);
+            }
+            let text = link(&mut e, again);
+            seen.push((at, link_in, text, inside));
+        }
+    }
+    let wrong: Vec<_> = seen
+        .iter()
+        .filter(|(at, _, text, inside)| text != at || *inside != 0)
+        .collect();
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+#[test]
+fn a_change_of_directory_by_a_descriptors_link_goes_to_the_files_own_place() {
+    let mut e = Env::new();
+    mounted(&mut e, "/tmp/p");
+    assert_eq!(e.on(MKDIR, "/tmp/s", [0o755, 0]), 0);
+    let (kind, place, options) = (e.put(4, "proc"), e.put(5, "/tmp/s"), e.put(6, "subset=pid"));
+    assert_eq!(e.call(MOUNT, [kind, place, kind, 0, options]), 0);
+    let mut wrong = Vec::new();
+    for at in ["/proc", "/tmp/p", "/tmp"] {
+        let fd = e.on(OPEN, at, [0, 0]);
+        for link_in in ["/proc", "/tmp/p", "/tmp/s"] {
+            let went = e.on(80, &format!("{link_in}/self/fd/{fd}"), [0, 0]);
+            let length = e.call(79, [OUT, 200, 0, 0, 0]);
+            let mut name = vec![0; usize::try_from(length).unwrap() - 1];
+            e.m.read(GuestAddr(OUT), &mut name).unwrap();
+            let name = String::from_utf8(name).unwrap();
+            let inside = if at == "/tmp" {
+                0
+            } else {
+                e.on(OPEN, "uptime", [0, 0]).min(0)
+            };
+            if (went, inside, &name[..]) != (0, 0, at) {
+                wrong.push((at, link_in, went, name, inside));
+            }
+        }
+        assert_eq!(e.on(80, "/", [0, 0]), 0);
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}

@@ -43598,9 +43598,29 @@ static int proc_modes_reached_case(void) {
     snprintf(path, sizeof path, "%s/self/fd/%d", b, other);
     int again = open(path, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
     printf(" directory=%d", procm_result(again < 0));
-    printf(" in it=%d\n", procm_result(openat(again, "uptime", O_RDONLY) < 0));
+    printf(" in it=%d", procm_result(openat(again, "uptime", O_RDONLY) < 0));
+    printf(" chdir=%d", procm_result(chdir(path)));
+    printf(" in it=%d\n", procm_result(open("uptime", O_RDONLY) < 0));
+    if (chdir("/")) return 1;
     close(again);
     close(other);
+    /* The place an open by such a link shows: the file's own. */
+    const char *of[] = {"/proc", a, "/tmp"}, *in[] = {"/proc", a, b};
+    for (int i = 0; i < 9; i++) {
+        char to[300] = "", name[64];
+        other = open(of[i / 3], O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+        snprintf(path, sizeof path, "%s/self/fd/%d", in[i % 3], other);
+        again = open(path, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+        snprintf(name, sizeof name, "/proc/self/fd/%d", again);
+        ssize_t n = readlink(name, to, sizeof to - 1);
+        printf("%d by the link in %d: read=%d", i / 3, i % 3, n > 0);
+        printf(" own place=%d", !strcmp(to, of[i / 3]));
+        printf(" chdir=%d", procm_result(chdir(path)));
+        printf(" own place=%d\n", getcwd(to, sizeof to) && !strcmp(to, of[i / 3]));
+        if (chdir("/")) return 1;
+        close(again);
+        close(other);
+    }
     static const char *absent[] = {"sysvipc", "uptime", "sys", "sys/kernel/ostype", "mounts", "net"};
     for (int i = 0; i < 6; i++) {
         char to[64];

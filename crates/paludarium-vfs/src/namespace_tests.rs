@@ -427,6 +427,26 @@ fn a_rename_that_changes_the_case_moves_the_mounts() {
     drop(host);
 }
 
+/// Where the directory cannot be listed, a rename between two names of one
+/// file gave it another spelling if it has no second link to be the other.
+#[test]
+fn a_rename_where_nothing_is_listed_is_of_the_only_name() {
+    let (_, fs) = machine();
+    fs.mkdir(b"/tmp/d", 0o755).unwrap();
+    for file in [&b"/tmp/one"[..], b"/tmp/two"] {
+        fs.open(file, 66, 0o600).unwrap();
+    }
+    fs.link(b"/tmp/two", b"/tmp/link").unwrap();
+    for (path, respelled) in [
+        (&b"/tmp/d"[..], true),
+        (b"/tmp/one", true),
+        (b"/tmp/two", false),
+    ] {
+        let file = fs.metadata(path, false).unwrap();
+        assert_eq!(NamespacedFs::respelled(&fs, path, &file, None), respelled);
+    }
+}
+
 /// The same of a file with other links in the directory, on such a host: a
 /// name that spells another link moves nothing, and a new spelling of its
 /// own, in another Unicode form too, moves the mounts on it.

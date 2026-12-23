@@ -2018,26 +2018,35 @@ impl NamespacedFs {
         file(old).is_ok_and(|a| a.1 != 0 && file(new).is_ok_and(|b| a == b))
     }
     /// The directory the file `path` is in, with a `/` at its end, and the
-    /// names it lists: none where it cannot be read.
-    fn beside<'a>(fs: &dyn FileSystem, path: &'a [u8]) -> (&'a [u8], Vec<Vec<u8>>) {
+    /// names it lists, unless it cannot be read.
+    fn beside<'a>(fs: &dyn FileSystem, path: &'a [u8]) -> (&'a [u8], Option<Vec<Vec<u8>>>) {
         let at = path.iter().rposition(|&b| b == b'/').unwrap_or(0);
-        let names = fs.read_dir(&path[..at.max(1)]).unwrap_or_default();
-        let names = names.into_iter().map(|e| e.name).collect();
+        let names = fs.read_dir(&path[..at.max(1)]).ok();
+        let names = names.map(|names| names.into_iter().map(|e| e.name).collect());
         (&path[..path.len().min(at + 1)], names)
     }
-    /// Whether a rename of `old`, whose inode is `inode`, to another name of
-    /// the same file gave it another spelling, by the names its directory
-    /// listed `before`: a host that takes the two for one name, as in upper
-    /// and lower case, does so, where a rename between two hard links
-    /// changes nothing.
-    fn respelled(fs: &dyn FileSystem, old: &[u8], inode: u64, before: &[Vec<u8>]) -> bool {
+    /// Whether a rename of `old`, the file `file`, to another name of the
+    /// same file gave it another spelling, by the names its directory listed
+    /// `before`: a host that takes the two for one name, as in upper and
+    /// lower case, does so, where a rename between two hard links changes
+    /// nothing. Where the directory cannot be read, the two are one name of
+    /// a file that has no second link.
+    fn respelled(
+        fs: &dyn FileSystem,
+        old: &[u8],
+        file: &FileStat,
+        before: Option<&[Vec<u8>]>,
+    ) -> bool {
         let (directory, after) = Self::beside(fs, old);
+        let (Some(before), Some(after)) = (before, after) else {
+            return is_directory(file) || file.links == 1;
+        };
         before.iter().any(|name| !after.contains(name))
             && after.iter().any(|name| {
                 !before.contains(name)
                     && fs
                         .metadata(&[directory, name].concat(), false)
-                        .is_ok_and(|new| new.inode == inode)
+                        .is_ok_and(|new| new.inode == file.inode)
             })
     }
     /// Has the mounts of every table follow a rename of `a` to `b`, paths in
@@ -4472,13 +4481,13 @@ impl HostFs for NamespacedFs {
             let places = self.seen_elsewhere(old).zip(self.seen_elsewhere(new));
             let same = places.is_some() && self.one_file(old, new);
             let before = same.then(|| {
-                let inode = self.view.metadata(old, false).map_or(0, |s| s.inode);
-                (inode, Self::beside(&*self.view, old).1)
+                let file = self.view.metadata(old, false).unwrap_or_default();
+                (file, Self::beside(&*self.view, old).1)
             });
             if let Some(out) = self.quick(&[old, new], || self.view.rename_with(old, new, flags)) {
                 out?;
-                let stayed = before.is_some_and(|(inode, before)| {
-                    !Self::respelled(&*self.view, old, inode, &before)
+                let stayed = before.is_some_and(|(file, before)| {
+                    !Self::respelled(&*self.view, old, &file, before.as_deref())
                 });
                 return match places {
                     Some(((on, a), (_, b))) if !stayed => self.renamed(&on, &a, &b, exchange),
@@ -4517,7 +4526,7 @@ impl HostFs for NamespacedFs {
         }
         let before = same.then(|| Self::beside(fs, &a).1);
         fs.rename_with(&a, &b, flags)?;
-        if before.is_some_and(|before| !Self::respelled(fs, &a, source.inode, &before)) {
+        if before.is_some_and(|before| !Self::respelled(fs, &a, &source, before.as_deref())) {
             return Ok(());
         }
         self.renamed(self.entry(&entries, &from), &from.path, &to.path, exchange)

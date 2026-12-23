@@ -1960,6 +1960,11 @@ impl FileHandle for CoherentFile {
             self.event(mask);
             return true;
         }
+        // A read of exec's, whose own open of the file asks it.
+        if mask == crate::inotify::EXEC_ACCESS_PERM {
+            self.event(crate::fanotify::ACCESS_PERM);
+            return true;
+        }
         // A read's `FAN_ACCESS_PERM`, of a description opened to ask it.
         if mask == crate::fanotify::ACCESS_PERM {
             if self.access_perm {

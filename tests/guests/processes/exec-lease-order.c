@@ -1,7 +1,8 @@
 /* The order in which execve breaks the leases of the files it runs and asks
  * their fanotify permission events: each file's opens before its lease, its
  * reads after, and one file after another. The parent holds the leases and lets the
- * child go on, one wait at a time. */
+ * child go on, one wait at a time. It may take the file's name away while the
+ * child waits: what was opened runs. */
 #define _GNU_SOURCE
 #include <errno.h>
 #include <fcntl.h>
@@ -21,12 +22,15 @@
 #define CHECK 0x10000
 
 static char dir[] = "/tmp/exec-lease-order-XXXXXX";
-static const char *names[] = {"program", "script", "outer", "linked", "loader"};
-enum { FILES = sizeof names / sizeof *names };
+static const char *names[] = {"program", "script", "outer", "linked", "loader", "by-link", "/proc/self/fd/60"};
+enum { FILES = sizeof names / sizeof *names, UNNAMED = FILES - 1, LINK = 60 };
+enum { KEPT, REPLACED, MOVED, REMOVED, CHANGES };
+static const char *changes[] = {"", ", replaced", ", moved", ", removed"};
 static int held[FILES];
 
 static void put(const char *name, const void *bytes, size_t len) {
-    int fd = open(name, O_WRONLY | O_CREAT | O_TRUNC, 0600);
+    unlink(name);
+    int fd = open(name, O_WRONLY | O_CREAT | O_EXCL, 0600);
     if (fd < 0 || write(fd, bytes, len) != (ssize_t)len || fchmod(fd, 0755) || close(fd)) {
         printf("cannot write %s: %d\n", name, errno);
         exit(1);
@@ -64,11 +68,40 @@ static void put_program(const char *name, uint64_t at, int code, const char *int
     put(name, image, sizeof image);
 }
 
+/* Every file anew, and one that only a descriptor holds. */
+static void make(void) {
+    char path[96], line[128];
+    put_program("program", 0x400000, 7, NULL);
+    put_program("loader", 0x10000000, 9, NULL);
+    snprintf(path, sizeof path, "%s/loader", dir);
+    put_program("linked", 0x400000, 8, path);
+    put_program("by-link", 0x400000, 8, names[UNNAMED]);
+    int len = snprintf(line, sizeof line, "#!%s/program\n", dir);
+    put("script", line, (size_t)len);
+    len = snprintf(line, sizeof line, "#!%s/script\n", dir);
+    put("outer", line, (size_t)len);
+    /* What takes a name: of a loader, at the loader's address. */
+    put_program("other", 0x400000, 5, NULL);
+    put_program("other-loader", 0x10000000, 6, NULL);
+    put_program("unnamed", 0x10000000, 9, NULL);
+    int fd = open("unnamed", O_PATH);
+    if (fd < 0 || dup2(fd, LINK) != LINK || close(fd) || unlink("unnamed")) printf("no file without a name: %d\n", errno);
+}
+
+/* Takes the name of a file away. */
+static void change(int file, int how) {
+    int bad = how == REPLACED ? rename(!strcmp(names[file], "loader") ? "other-loader" : "other", names[file])
+            : how == MOVED    ? rename(names[file], "moved")
+                              : unlink(names[file]);
+    if (bad) printf(" no change: %d", errno);
+}
+
 /* Runs path, with a write lease of each file and one file's permission event
  * asked. The event is seen by poll only, as reading it would open the file
  * and break its lease; closing the group then lets the child go on. */
-static void one(const char *what, const char *path, int flags, int by_descriptor, int marked, uint64_t mask) {
-    printf("%s, 0x%llx of %s:", what, (unsigned long long)mask, names[marked]);
+static void one(const char *what, const char *path, int flags, int by_descriptor, int marked, uint64_t mask, int how) {
+    make();
+    printf("%s, 0x%llx of %s%s:", what, (unsigned long long)mask, names[marked], changes[how]);
     int group = fanotify_init(FAN_CLASS_CONTENT | FAN_NONBLOCK, O_RDONLY);
     for (int i = 0; i < FILES; i++) {
         held[i] = open(names[i], O_RDONLY);
@@ -83,8 +116,9 @@ static void one(const char *what, const char *path, int flags, int by_descriptor
         close(group);
         char *args[] = {"run", NULL}, *env[] = {NULL};
         int at = by_descriptor ? open(path, O_PATH) : AT_FDCWD;
-        syscall(SYS_execveat, at, by_descriptor ? "" : path, args, env, flags | (by_descriptor ? AT_EMPTY_PATH : 0));
-        _exit(100 + errno);
+        long failed = syscall(SYS_execveat, at, by_descriptor ? "" : path, args, env, flags | (by_descriptor ? AT_EMPTY_PATH : 0));
+        /* A check that lets the file run comes back too. */
+        _exit(failed ? 100 + errno : 99);
     }
     int status = 0, done = 0;
     sigset_t breaks;
@@ -104,6 +138,7 @@ static void one(const char *what, const char *path, int flags, int by_descriptor
         struct pollfd ready = {group, POLLIN, 0};
         if (group >= 0 && poll(&ready, 1, 0) == 1) {
             printf(" asked");
+            if (how != KEPT) change(marked, how);
             close(group);
             group = -1;
         }
@@ -116,33 +151,31 @@ static void one(const char *what, const char *path, int flags, int by_descriptor
 }
 
 int main(void) {
-    alarm(20);
+    alarm(60);
     sigset_t breaks;
     sigemptyset(&breaks);
     sigaddset(&breaks, SIGRTMIN);
     sigprocmask(SIG_BLOCK, &breaks, NULL);
     if (!mkdtemp(dir) || chdir(dir)) return 1;
-    char path[96], line[128];
-    put_program("program", 0x400000, 7, NULL);
-    put_program("loader", 0x10000000, 9, NULL);
-    snprintf(path, sizeof path, "%s/loader", dir);
-    put_program("linked", 0x400000, 8, path);
-    int len = snprintf(line, sizeof line, "#!%s/program\n", dir);
-    put("script", line, (size_t)len);
-    len = snprintf(line, sizeof line, "#!%s/script\n", dir);
-    put("outer", line, (size_t)len);
     /* The files each run opens, as bits of their places in names. */
     const struct { const char *what, *path; int flags, by_descriptor, files; } runs[] = {
         {"program", "program", 0, 0, 1},       {"by descriptor", "program", 0, 1, 1},
         {"checked", "program", CHECK, 0, 1},   {"script", "script", 0, 0, 3},
         {"outer", "outer", 0, 0, 7},           {"linked", "linked", 0, 0, 24},
+        {"by link", "by-link", 0, 0, 96},
     };
     const uint64_t masks[] = {FAN_OPEN_EXEC_PERM, FAN_OPEN_PERM, FAN_ACCESS_PERM};
-    for (size_t r = 0; r < sizeof runs / sizeof *runs; r++)
-        for (int file = 0; file < FILES; file++)
-            for (int m = 0; runs[r].files >> file & 1 && m < 3; m++)
-                one(runs[r].what, runs[r].path, runs[r].flags, runs[r].by_descriptor, file, masks[m]);
-    for (int i = 0; i < FILES; i++) unlink(names[i]);
+    for (int how = KEPT; how < CHANGES; how++)
+        for (size_t r = 0; r < sizeof runs / sizeof *runs; r++)
+            for (int file = 0; file < FILES; file++)
+                for (int m = 0; runs[r].files >> file & 1 && m < 3; m++) {
+                    if (how != KEPT && file == UNNAMED) continue;
+                    one(runs[r].what, runs[r].path, runs[r].flags, runs[r].by_descriptor, file, masks[m], how);
+                }
+    for (int i = 0; i < UNNAMED; i++) unlink(names[i]);
+    unlink("other");
+    unlink("other-loader");
+    unlink("moved");
     if (chdir("/") || rmdir(dir)) printf("left something behind: %d\n", errno);
     return 0;
 }

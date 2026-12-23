@@ -3360,6 +3360,115 @@ mod exec {
             assert_eq!(syscall(&mut k, &mut t, &m, 3, [fd, 0, 0, 0, 0, 0]), 0);
         }
     }
+    /// Execs `runs` in a child, with a write lease of `leased` that its open
+    /// waits for, and lets it go once `meanwhile` ran in the parent: what the
+    /// call gave the child, and its program's name.
+    fn exec_waiting(
+        (k, t, m): &mut (Kernel, Thread, AddressSpace),
+        leased: &[u8],
+        runs: &[u8],
+        meanwhile: impl FnOnce(&mut Kernel, &mut Thread, &AddressSpace),
+    ) -> (Next, u64, [u8; 16]) {
+        // The break's SIGIO stays pending, and the wait has no end.
+        t.state.signal_mask |= 1 << (29 - 1);
+        assert_eq!(sysctl(k, t, m, "fs/lease-break-time", b"0"), 1);
+        let fd = open(k, t, m, leased, 0);
+        assert!(fd < 1024, "{fd:#x}");
+        assert_eq!(syscall(k, t, m, 72, [fd, 1024, 1, 0, 0, 0]), 0);
+        let (mut c, mut ct, cm) = fork(k, t, m);
+        cm.write(GuestAddr(DATA), &[runs, b"\0"].concat()).unwrap();
+        let child = std::thread::spawn(move || {
+            ct.cpu.gpr[reg::RAX] = 59;
+            ct.cpu.gpr[reg::RDI] = DATA;
+            ct.cpu.gpr[reg::RSI] = 0;
+            ct.cpu.gpr[reg::RDX] = 0;
+            let rip = ct.cpu.rip;
+            let next = c.handle(&mut ct, &cm, ExitReason::Syscall { rip });
+            let result = ct.cpu.gpr[reg::RAX];
+            let name = ct.state.name;
+            finish(&mut c, &mut ct, &cm, ExitStatus::Exited(0));
+            (next, result, name)
+        });
+        // F_GETLEASE: F_RDLCK once the lease breaks.
+        while syscall(k, t, m, 72, [fd, 1025, 0, 0, 0, 0]) == 1 {
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        meanwhile(k, t, m);
+        assert_eq!(syscall(k, t, m, 72, [fd, 1024, 2, 0, 0, 0]), 0);
+        let told = child.join().unwrap();
+        assert_eq!(syscall(k, t, m, 3, [fd, 0, 0, 0, 0, 0]), 0);
+        told
+    }
+    /// Writes `text` to `/proc/sys/<name>`.
+    fn sysctl(k: &mut Kernel, t: &mut Thread, m: &AddressSpace, name: &str, text: &[u8]) -> u64 {
+        let fd = open(k, t, m, format!("/proc/sys/{name}").as_bytes(), 1);
+        assert!(fd < 1024, "{fd:#x}");
+        m.write(GuestAddr(DATA + 0x300), text).unwrap();
+        let wrote = syscall(k, t, m, 1, [fd, DATA + 0x300, text.len() as u64, 0, 0, 0]);
+        assert_eq!(syscall(k, t, m, 3, [fd, 0, 0, 0, 0, 0]), 0);
+        wrote
+    }
+    /// An exec looks each name up once: the file it opened, and asked for,
+    /// runs, though its name goes to another file while the open waits.
+    #[test]
+    fn an_exec_runs_the_file_it_opened_whatever_takes_its_name() {
+        let mut linker = paludarium_loader::testing::tiny_exec(&[0x90], b"");
+        linker[16] = 3;
+        let via_ld = asks_for(b"/ld\0");
+        for (leased, runs) in [
+            (&b"/child"[..], &b"/child"[..]),
+            (b"/child", b"/script"),
+            (b"/script", b"/script"),
+            (b"/ok", b"/ok"),
+            (b"/ld", b"/ok"),
+        ] {
+            for how in ["replaced", "moved", "removed"] {
+                let mut parent = with_scripts(&[
+                    ("/ok", &via_ld),
+                    ("/ld", &linker),
+                    ("/script", b"#!/child\n"),
+                    ("/bad", b"no program"),
+                ]);
+                let what = format!("{} {how}", leased.escape_ascii());
+                let (_, result, name) = exec_waiting(&mut parent, leased, runs, |k, t, m| {
+                    let (old, new) = (DATA + 0x400, DATA + 0x500);
+                    m.write(GuestAddr(old), &[leased, b"\0"].concat()).unwrap();
+                    let gone = match how {
+                        "replaced" => {
+                            m.write(GuestAddr(new), b"/bad\0").unwrap();
+                            syscall(k, t, m, 82, [new, old, 0, 0, 0, 0])
+                        }
+                        "moved" => {
+                            m.write(GuestAddr(new), b"/moved\0").unwrap();
+                            syscall(k, t, m, 82, [old, new, 0, 0, 0, 0])
+                        }
+                        _ => syscall(k, t, m, 87, [old, 0, 0, 0, 0, 0]),
+                    };
+                    assert_eq!(gone, 0, "{what}");
+                });
+                assert_eq!(result, 0, "{what}");
+                let end = name.iter().position(|&b| b == 0).unwrap();
+                assert_eq!(name[..end], runs[1..], "{what}");
+            }
+        }
+    }
+    /// The first page of a new image's stack is weighed once, before the
+    /// arguments are read: memory gone while an interpreter's open waits is
+    /// missed past the point of no return, by SIGSEGV.
+    #[test]
+    fn an_exec_weighs_its_first_stack_page_once() {
+        let mut parent = with_scripts(&[("/script", b"#!/child\n")]);
+        let (next, ..) = exec_waiting(&mut parent, b"/child", b"/script", |k, t, m| {
+            for (name, value) in [("overcommit_kbytes", "4"), ("overcommit_memory", "2")] {
+                let name = format!("vm/{name}");
+                assert_eq!(sysctl(k, t, m, &name, value.as_bytes()), 1);
+            }
+        });
+        assert_eq!(
+            next,
+            Next::Exit(ExitStatus::Signaled(crate::signal::SIGSEGV))
+        );
+    }
     #[test]
     fn exec_asks_a_files_open_before_it_breaks_its_lease() {
         const WRITE_LEASE: u64 = 1;

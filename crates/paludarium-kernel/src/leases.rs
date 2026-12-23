@@ -344,6 +344,12 @@ pub(crate) fn any(caches: &PageCaches) -> bool {
     !leases(caches).is_empty()
 }
 
+/// Whether an open of `key` that only reads conflicts with a lease, which
+/// [`opening`] then waits for.
+pub(crate) fn conflict(caches: &PageCaches, key: Key) -> bool {
+    leases(caches).iter().any(|l| l.conflicts(key, false))
+}
+
 /// Where `do_dentry_open` calls `break_lease`: refuses the guest's open of
 /// `key` with `flags` while it conflicts with a lease, which [`breaking`]
 /// then breaks before it opens again.
@@ -417,7 +423,7 @@ pub(crate) fn opening(
     release: &dyn Fn(usize),
 ) -> Result<bool, Errno> {
     let caches = Arc::clone(&c.files.caches);
-    if !leases(&caches).iter().any(|l| l.conflicts(key, false)) {
+    if !conflict(&caches, key) {
         return Ok(false);
     }
     let _access = caches.read_access(key);

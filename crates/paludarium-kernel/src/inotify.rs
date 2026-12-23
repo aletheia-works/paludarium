@@ -134,6 +134,10 @@ pub(crate) fn unnoticed<T>(f: impl FnOnce() -> T) -> T {
     value
 }
 
+/// `FAN_ACCESS_PERM` as [`Closing`] tells it of a file by the descriptor that
+/// holds it: whether that descriptor's own reads ask it does not count.
+pub(crate) const EXEC_ACCESS_PERM: u32 = crate::fanotify::ACCESS_PERM | 1 << 31;
+
 /// An open file the kernel does not otherwise keep as one: a FIFO opened
 /// by its path, which Linux's `fifo_open` makes an ordinary open file, or a
 /// file exec opens (`do_open_execat`), a program, a script or an ELF
@@ -223,15 +227,16 @@ impl Closing {
     /// Tells the watches of exec's open of `file`, which only a descriptor
     /// holds, on `device` with the status `node` (`do_open_execat` of the
     /// descriptor's dentry), and gives what tells them of its close: none
-    /// for an open the kernel makes on its own account.
+    /// when the open is not the guest's (`report`).
     pub(crate) fn of_handle(
         caches: &Arc<PageCaches>,
         fs: &Arc<dyn FileSystem>,
         file: &Arc<dyn FileHandle>,
         device: u64,
         node: &FileStat,
+        report: bool,
     ) -> Option<Self> {
-        if !reported_open() {
+        if !report {
             return None;
         }
         let mut closing = Self::unopened(caches, fs, Arc::default(), device, node, 0);
@@ -256,6 +261,11 @@ impl Closing {
         asking.tell(crate::fanotify::OPEN_PERM);
         // Never opened, so it tells no close.
         asking.held = AtomicBool::new(true);
+    }
+    /// The name the file has now, and whether that was taken away
+    /// ([`Place::name`]).
+    pub(crate) fn name_now(&self) -> (Vec<u8>, bool) {
+        Place::name(&self.place)
     }
     /// The device of the file's node.
     pub(crate) fn device(&self) -> u64 {
@@ -386,7 +396,11 @@ impl Closing {
             return;
         }
         if let Some(file) = &self.file {
-            if !file.notify_event(mask) {
+            let told = match mask {
+                crate::fanotify::ACCESS_PERM => EXEC_ACCESS_PERM,
+                _ => mask,
+            };
+            if !file.notify_event(told) {
                 notify.file_event(None, self.device, &self.node, mask, &|| {
                     Arc::new(|_| Err(Errno::ENOENT)) as crate::fanotify::Opener
                 });

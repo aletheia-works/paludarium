@@ -751,7 +751,11 @@ pub(crate) fn open_create(c: &Context<'_>, raw: &[u8], p: &[u8], flags: u32) -> 
         if name.trailing {
             return Err(Errno::EISDIR);
         }
-        if let Some((stat, ..)) = generated_stat(c, &name.path, follow)? {
+        let found = match generated_stat(c, &name.path, follow) {
+            Err(Errno::ENOENT) if name.holder == Holder::Devpts => None,
+            found => found?,
+        };
+        if let Some((stat, ..)) = found {
             return Ok(there(&stat));
         }
         if name.holder == Holder::Proc {

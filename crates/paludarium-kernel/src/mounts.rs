@@ -743,7 +743,16 @@ fn mount(c: &mut Context<'_>, a: [u64; 6]) -> Result<u64, Errno> {
     let kind = mount_string(c, a[2])?;
     let source = mount_string(c, a[0])?;
     let data = mount_options(c, a[4])?;
-    let target = crate::files::mount_target(c, a[1], true)?;
+    let target = match crate::files::mount_target(c, a[1], true) {
+        // A symbolic link to one of the kernel's files, whose mount a remount
+        // may change.
+        Err(Errno::ENOENT)
+            if a[3] & MS_REMOUNT != 0 && crate::files::generated_there(c, a[1]).is_ok() =>
+        {
+            None
+        }
+        target => target?,
+    };
     // Only the low 32 bits are flags (`do_change_type` takes an int).
     let mut flags = a[3] & 0xffff_ffff;
     if flags & MS_MGC_MSK == MS_MGC_VAL {
@@ -813,6 +822,7 @@ fn mount(c: &mut Context<'_>, a: [u64; 6]) -> Result<u64, Errno> {
         None if flags & MS_REMOUNT != 0
             && !crate::files::names_node(c, a[1], crate::devices::Entry::Mqueue)? =>
         {
+            crate::files::generated_there(c, a[1])?;
             return Err(Errno::EINVAL);
         }
         // An entry that takes no mount is none's root, for a change of one.

@@ -3621,7 +3621,8 @@ fn place_at(c: &Context<'_>, dir: u64, raw: Vec<u8>, follow: bool) -> Result<Vec
     Ok(match followed(c, &p, follow)? {
         Some(Followed::Path { path, .. }) => path,
         Some(Followed::File(d)) => d.path,
-        None => p,
+        // A symbolic link of a file system to one of the kernel's files.
+        None => through_generated_links(c, &p, follow)?.unwrap_or(p),
     })
 }
 /// Whether the path at `ptr`, its last link followed, names `/dev` itself,
@@ -3674,6 +3675,14 @@ fn generated_mount(p: &[u8]) -> Option<(&'static str, &'static [u8], u32)> {
         p.strip_prefix(*base)
             .is_some_and(|rest| rest.is_empty() || rest[0] == b'/')
     })
+}
+/// `ENOENT` for a path at `ptr`, its last link followed, that would name a
+/// file the kernel makes and names none.
+pub(crate) fn generated_there(c: &Context<'_>, ptr: u64) -> Result<(), Errno> {
+    let p = place_at(c, (-100i32) as u64, path(c, ptr)?, true)?;
+    generated_stat(c, &p, true)?
+        .map(|_| ())
+        .ok_or(Errno::ENOENT)
 }
 /// Whether the path at `ptr`, its last link followed, names the node
 /// `entry` where the kernel has it, not in another mount of it.
@@ -12860,6 +12869,16 @@ fn open_tmpfile(
     path.extend_from_slice(format!("#{}", file.stat()?.inode).as_bytes());
     Ok((file, path))
 }
+/// Whether the kernel's `path` in `/dev` or `/dev/pts` is a device that is
+/// there.
+fn a_device(c: &Context<'_>, path: &[u8]) -> bool {
+    use crate::devices::Entry;
+    match crate::devices::entry(path) {
+        Some(Entry::Slave(number)) => number.is_some_and(|n| c.files.devpts.named(n).is_some()),
+        Some(Entry::Device(_) | Entry::Ptmx { .. } | Entry::Userfaultfd | Entry::Tty) => true,
+        _ => false,
+    }
+}
 fn open_path(
     c: &mut Context<'_>,
     p: &[u8],
@@ -12880,6 +12899,11 @@ fn open_path(
         && let Some(link) = LinkPath::of(c, p)?
     {
         return Ok((Arc::new(link), p.to_vec()));
+    }
+    // A device on a mount without devices (`may_open_dev`), once its lookup
+    // found that it is no directory where one is asked for.
+    if flags & (O_PATH | 0o200000) == 0 && a_device(c, p) && mount_says(c.files, p, ST_NODEV) {
+        return Err(Errno::EACCES);
     }
     // `/dev/tty`: the controlling terminal, when it is one of the
     // emulator's pseudo-terminals. It is no directory (`ENOTDIR`), which
@@ -13484,6 +13508,9 @@ fn open_path(
             // A link on the way to a file the kernel generates.
             Err(e) => {
                 let target = generated_target(c, p, flags & O_NOFOLLOW == 0, e)?;
+                if let Some(error) = generated_names::open_create(c, &target, &target, flags) {
+                    return Err(error);
+                }
                 return open_path(c, &target, flags, mode);
             }
             Ok(file) => file,
@@ -14124,7 +14151,7 @@ fn links_within_limit(
 /// holds: the generated path, with the rest of `path` after it, for the
 /// kernel's own walk to take on (its links, as `/proc/self`). `None` when
 /// the walk stays out of them, or a name on the way is missing.
-fn into_generated(fs: &dyn HostFs, path: &[u8], follow: bool) -> Option<Vec<u8>> {
+pub(crate) fn into_generated(fs: &dyn HostFs, path: &[u8], follow: bool) -> Option<Vec<u8>> {
     into_generated_counted(fs, path, follow).map(|(p, _)| p)
 }
 /// [`into_generated`], with how many symbolic links the walk followed.

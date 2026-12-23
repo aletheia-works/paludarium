@@ -18,7 +18,9 @@ const OPEN: u64 = 2;
 const CLOSE: u64 = 3;
 const IOCTL: u64 = 16;
 const ACCESS: u64 = 21;
+const CHDIR: u64 = 80;
 const MKDIR: u64 = 83;
+const SYMLINK: u64 = 88;
 const CHMOD: u64 = 90;
 const CHOWN: u64 = 92;
 const MOUNT: u64 = 165;
@@ -36,6 +38,8 @@ const RDWR_NOCTTY: u64 = 0o402;
 const TIOCSPTLCK: u64 = 0x4004_5431;
 
 const EACCES: i64 = -13;
+const EEXIST: i64 = -17;
+const ENOTDIR: i64 = -20;
 const EINVAL: i64 = -22;
 const ENOSPC: i64 = -28;
 const EROFS: i64 = -30;
@@ -177,6 +181,20 @@ fn a_refused_option_changes_nothing() {
     for file in ["/dev/pts/ptmx", "/dev/null", "/proc/self/comm"] {
         assert_eq!(remount(&mut e, file, 0, ""), EINVAL, "{file}");
     }
+    // Nor is a name that is not there.
+    for file in ["/dev/pts/7", "/dev/pts/x", "/proc/self/none"] {
+        assert_eq!(remount(&mut e, file, 0, ""), -2, "{file}");
+    }
+    // Nor what a symbolic link leads to, but for the root of one.
+    for (link, to, expected) in [
+        ("/tmp/to-ptmx", "/dev/pts/ptmx", EINVAL),
+        ("/tmp/to-new", "/dev/pts/new", -2),
+        ("/tmp/to-pts", PTS, 0),
+    ] {
+        let (to, at) = (e.put(1, to), e.put(2, link));
+        assert_eq!(e.call(SYMLINK, [to, at, 0, 0, 0]), 0);
+        assert_eq!(remount(&mut e, link, 0, ""), expected, "{link}");
+    }
     assert_eq!(remount(&mut e, "/dev/mqueue", 0, ""), EOPNOTSUPP);
 }
 
@@ -215,6 +233,35 @@ fn refuses_changes(e: &mut Env) {
     ] {
         assert_eq!(e.on(call, path, rest), EROFS, "{call} {path}");
     }
+    // One that is there is not made anew; one that is not cannot be.
+    const O_CREAT: u64 = 0o100;
+    for file in ["/dev/pts/0", "/dev/pts/ptmx"] {
+        let fd = e.on(OPEN, file, [RDWR_NOCTTY | O_CREAT, 0o600]);
+        assert!(fd >= 0, "{file}: {fd}");
+        close(e, fd);
+        let made = e.on(OPEN, file, [RDWR_NOCTTY | O_CREAT | 0o200, 0o600]);
+        assert_eq!(made, EEXIST, "{file}");
+        assert_eq!(e.on(MKDIR, file, [0o755, 0]), EEXIST, "{file}");
+    }
+    for file in ["/dev/pts/new", "/dev/pts/7"] {
+        assert_eq!(e.on(OPEN, file, [O_CREAT | 1, 0o600]), EROFS, "{file}");
+    }
+    // By a symbolic link, which `O_EXCL` does not follow.
+    for (link, to, made) in [
+        ("/tmp/to-slave", "/dev/pts/0", 0),
+        ("/tmp/to-ptmx", "/dev/pts/ptmx", 0),
+        ("/tmp/to-new", "/dev/pts/new", EROFS),
+    ] {
+        let (to, at) = (e.put(1, to), e.put(2, link));
+        assert!([0, EEXIST].contains(&e.call(SYMLINK, [to, at, 0, 0, 0])));
+        let fd = e.on(OPEN, link, [RDWR_NOCTTY | O_CREAT, 0o600]);
+        assert_eq!(fd.min(0), made, "{link}");
+        if fd >= 0 {
+            close(e, fd);
+        }
+        let exclusive = e.on(OPEN, link, [RDWR_NOCTTY | O_CREAT | 0o200, 0o600]);
+        assert_eq!(exclusive, EEXIST, "{link}");
+    }
     // A device is written to all the same.
     assert_eq!(e.on(ACCESS, "/dev/pts/0", [2, 0]), 0);
     assert_eq!(e.open("/dev/pts/0", RDWR_NOCTTY), 0);
@@ -241,6 +288,9 @@ fn flags_of_the_superblock_and_of_the_mount() {
     );
     refuses_changes(&mut e);
     assert_eq!(remount(&mut e, PTS, quiet, usual), 0);
+    // Nobody makes a file there, writable or not.
+    assert_eq!(e.on(OPEN, "/dev/pts/new", [0o101, 0o600]), EACCES);
+    assert_eq!(e.on(OPEN, "/tmp/to-new", [0o101, 0o600]), EACCES);
     // `MS_BIND` changes the mount alone, and its options are not read.
     let bind = MS_BIND | quiet | MS_RDONLY;
     assert_eq!(remount(&mut e, PTS, bind, "mode=600"), 0);
@@ -256,6 +306,14 @@ fn flags_of_the_superblock_and_of_the_mount() {
     assert_eq!(master(&mut e, "/dev/pts/ptmx"), EACCES);
     assert_eq!(e.open("/dev/pts/0", RDWR_NOCTTY), EACCES);
     assert_eq!(e.open("/dev/pts/7", RDWR_NOCTTY), -2);
+    // By a symbolic link too, and once it is known to be no directory.
+    for (link, to) in [("/tmp/slave", "/dev/pts/0"), ("/tmp/ptmx", "/dev/pts/ptmx")] {
+        let (to, link_at) = (e.put(1, to), e.put(2, link));
+        assert_eq!(e.call(SYMLINK, [to, link_at, 0, 0, 0]), 0);
+        assert_eq!(e.open(link, RDWR_NOCTTY), EACCES, "{link}");
+        assert_eq!(e.open(link, 0o200_000), ENOTDIR, "{link}");
+    }
+    assert_eq!(e.open("/dev/pts/0", 0o200_000), ENOTDIR);
     let o_path = 0o10_000_000;
     assert!(e.on(OPEN, "/dev/pts/0", [o_path, 0]) >= 0);
     assert_eq!(e.on(CHMOD, "/dev/pts/0", [0o640, 0]), 0);
@@ -341,6 +399,11 @@ fn it_makes_no_name_of_a_callers() {
 fn a_mode_of_its_directory_is_searched() {
     let mut e = Env::new();
     let fd = master(&mut e, "/dev/ptmx");
+    assert_eq!(e.on(MKDIR, "/tmp/pts", [0o755, 0]), 0);
+    assert_eq!(e.bind(PTS, "/tmp/pts"), 0);
+    let (to, link) = (e.put(1, PTS), e.put(2, "/tmp/link"));
+    assert_eq!(e.call(SYMLINK, [to, link, 0, 0, 0]), 0);
+    assert_eq!(e.on(CHDIR, "/dev", [0, 0]), 0);
     assert_eq!(e.on(CHMOD, PTS, [0o700, 0]), 0);
     assert_eq!(owned(&mut e, PTS), (0o040_700, 0, 0));
     let root = e.t.state.credentials.clone();
@@ -348,10 +411,26 @@ fn a_mode_of_its_directory_is_searched() {
     e.t.state.credentials.fsgid = 1000;
     e.t.state.credentials.effective = 0;
     assert_eq!(e.stat(PTS), 0);
-    assert_eq!(e.stat("/dev/pts/0"), EACCES);
+    for path in [
+        "/dev/pts/0",
+        "/dev/./pts/0",
+        "/dev//pts/./0",
+        "/dev/pts/../null",
+        "/dev/pts/.",
+        "pts/0",
+        "./pts/0",
+        "/tmp/pts/0",
+        "/tmp/pts/ptmx",
+        "/tmp/link/0",
+    ] {
+        assert_eq!(e.stat(path), EACCES, "{path}");
+    }
+    assert_eq!(e.stat("/dev/null"), 0);
+    assert_eq!(e.stat("/tmp/pts"), 0);
     assert_eq!(e.open(PTS, 0), EACCES);
     e.t.state.credentials = root;
     assert_eq!(e.stat("/dev/pts/0"), 0);
+    assert_eq!(e.stat("/tmp/pts/0"), 0);
     close(&mut e, fd);
 }
 

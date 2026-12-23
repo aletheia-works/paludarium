@@ -11,6 +11,7 @@
 #include <sys/mount.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 static int failed(long result) { return result < 0 ? errno : 0; }
@@ -84,7 +85,7 @@ static void dev(const char *label, DIR *dir, const char *at) {
 /* An ordinary directory "dev" of a tmpfs that `pivot_root` makes the root,
    as the working directory, by an empty path: its own size and link count,
    and the inode it had before. */
-static void ordinary_dev(void) {
+static void ordinary_dev(int sysfs) {
     char root[] = "/tmp/directory-sizes-root-XXXXXX";
     struct stat before, after;
     if (!mkdtemp(root) || mount("none", root, "tmpfs", 0, NULL) || chdir(root)) {
@@ -94,6 +95,10 @@ static void ordinary_dev(void) {
     mkdir("old", 0755);
     mkdir("dev", 0755);
     mkdir("dev/one", 0755);
+    if (sysfs && mount("none", "dev", "sysfs", 0, NULL)) {
+        printf("sysfs: %d\n", errno);
+        return;
+    }
     if (stat("dev", &before) || syscall(SYS_pivot_root, ".", "old") || chdir("dev")) {
         printf("pivot: %d\n", errno);
         return;
@@ -106,6 +111,13 @@ static void ordinary_dev(void) {
     memcpy(&links, extended + 16, sizeof links);
     memcpy(&inode, extended + 32, sizeof inode);
     memcpy(&size, extended + 40, sizeof size);
+    if (sysfs) {
+        printf("sysfs on dev errno=%d same=%d, statx errno=%d same=%d\n", found,
+               after.st_ino == before.st_ino && after.st_dev == before.st_dev &&
+                   after.st_mode == before.st_mode && after.st_nlink == before.st_nlink,
+               extended_found, inode == before.st_ino && links == before.st_nlink);
+        return;
+    }
     printf("ordinary dev errno=%d size=%ld nlink=%d same=%d\n", found, (long)after.st_size, (int)after.st_nlink,
            after.st_ino == before.st_ino && after.st_dev == before.st_dev);
     printf("ordinary dev statx errno=%d size=%llu nlink=%u same=%d\n", extended_found, size, links,
@@ -236,6 +248,15 @@ int main(void) {
                              "/proc/self/fd", "/sys",      "/sys/kernel"};
     for (int i = 0; i < 7; i++) empty_path(kernels[i]);
     if (chdir("/")) return 7;
-    ordinary_dev();
+    fflush(stdout);
+    pid_t child = fork();
+    if (child == 0) {
+        if (unshare(CLONE_NEWNS)) _exit(1);
+        ordinary_dev(1);
+        fflush(stdout);
+        _exit(0);
+    }
+    waitpid(child, NULL, 0);
+    ordinary_dev(0);
     return 0;
 }

@@ -8188,7 +8188,12 @@ const STATX_ATTR_KNOWN: u64 = 0x1000 | STATX_ATTR_MOUNT_ROOT | 0x0010_0000 | 0x0
 /// `/dev` of its own, whose removal leaves none.
 fn cwd_stat(c: &Context<'_>, cwd: &[u8]) -> Result<FileStat, Errno> {
     let (namespaced, root) = (c.files.namespaced(), c.files.root());
-    if namespaced.generated_mount_in(&root, cwd, true).is_none() {
+    // A sysfs's own files, on whatever it is mounted, are the mount's: the
+    // kernel has none of them by their paths.
+    let kernels = namespaced
+        .generated_mount_in(&root, cwd, true)
+        .is_some_and(|at| at.file != b"/sys" && !at.file.starts_with(b"/sys/"));
+    if !kernels {
         let found = c.files.fs().metadata(cwd, true);
         if found.is_ok() || generated_mount_at(&namespaced, &root, cwd).is_none() {
             return found;

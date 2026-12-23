@@ -850,6 +850,7 @@ impl Link {
     /// `tcp_recvmsg` meets an urgent mark: a read stops before it, and one
     /// that starts there passes over the urgent byte unless it is read
     /// `inline` (`SO_OOBINLINE`), losing it if `MSG_OOB` has not taken it.
+    /// With `peek` it is a peek, that many bytes in.
     /// Returns the count, whether the read ends at the mark, and when the
     /// stream's last bytes came, the time all its unread bytes take
     /// ([`Stream::read_stamped`]).
@@ -858,41 +859,36 @@ impl Link {
         side: usize,
         stream: &Stream,
         buf: &mut [u8],
-        (peek, inline): (bool, bool),
+        (peek, inline): (Option<usize>, bool),
     ) -> Result<(usize, bool, Option<u64>), Errno> {
         if buf.is_empty() {
-            return stream
-                .read_stamped(buf, peek)
-                .map(|(n, stamp)| (n, false, stamp));
+            return match peek {
+                Some(from) => stream.peek_from(from, buf),
+                None => stream.read_stamped(buf, false),
+            }
+            .map(|(n, stamp)| (n, false, stamp));
         }
-        let (copied, mark, stale) = {
+        let (start, mark, stale) = {
             let all = self.urgent();
-            (all[side].copied, all[side].mark, all[side].stale)
+            let start = all[side].copied + peek.unwrap_or(0) as u64;
+            // A peek that starts past the mark does not meet it.
+            let mark = all[side].mark.filter(|&(at, _)| at >= start);
+            (start, mark, all[side].stale)
         };
-        let mut skip = usize::from(!inline && stale == Some(copied));
+        let mut skip = usize::from(!inline && stale == Some(start));
         let mut limit = buf.len();
         if let Some((at, _)) = mark {
-            let ahead = (at.saturating_sub(copied) as usize).saturating_sub(skip);
+            let ahead = ((at - start) as usize).saturating_sub(skip);
             if ahead == 0 {
                 skip += usize::from(!inline);
             } else {
                 limit = limit.min(ahead);
             }
         }
-        let (n, stamp) = if peek {
-            let mut seen = vec![0; skip + limit];
-            let (n, stamp) = stream.read_stamped(&mut seen, true)?;
-            if n > 0 && n <= skip {
-                // Only the urgent byte waits, which a read passes over.
-                return if stream.readiness().read_closed {
-                    Ok((0, false, None))
-                } else {
-                    Err(Errno::EAGAIN)
-                };
-            }
-            let n = n.saturating_sub(skip);
-            buf[..n].copy_from_slice(&seen[skip..skip + n]);
-            (n, stamp)
+        let (n, stamp) = if let Some(from) = peek {
+            // Where only the urgent byte waits, which a read passes over,
+            // there is nothing yet.
+            stream.peek_from(from + skip, &mut buf[..limit])?
         } else {
             let mut passed = 0;
             if skip > 0 {
@@ -907,7 +903,7 @@ impl Link {
             }
             result?
         };
-        let at = mark.is_some_and(|(at, _)| at == copied + (skip + n) as u64);
+        let at = mark.is_some_and(|(at, _)| at == start + (skip + n) as u64);
         Ok((n, at && n > 0, stamp))
     }
     /// `side` read or passed over `count` more bytes; past its mark the

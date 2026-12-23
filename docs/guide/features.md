@@ -10486,6 +10486,25 @@ IPv4 address or an IPv6 one (`[::1]`), each with a port or for every port
     peer's end wakes every waiter, as `tcp_fin`'s `sk_state_change` does, so
     an edge-triggered `epoll` that waits for output alone reports the
     still-writable connection again.
+  - **`SO_RCVLOWAT`**: a TCP connection is readable to `poll`, `select` and
+    `epoll` only once that many bytes wait, the input has ended or little
+    more can come before a read (`tcp_epollin_ready`); at an urgent byte
+    not read inline, one byte more. A blocking read or peek waits for as
+    many, or for its whole buffer if that is smaller or with
+    `MSG_WAITALL`, and returns what has come when its time is up. One that
+    sleeps is woken only by the mark's bytes, however few it asked for, and
+    fewer send no `SIGIO`. 0 counts as 1 and a negative value as `INT_MAX`,
+    but at most half of the receive buffer the guest set, or half of the
+    largest in `tcp_rmem`; without one set, the buffer grows to twice the
+    mark. Setting it wakes a reader whose bytes are there. An accepted
+    connection takes its listener's. A UDP socket keeps the value, which
+    changes nothing.
+  - **`SO_PEEK_OFF`**: where a `MSG_PEEK` starts, on TCP and UDP, as on
+    AF_UNIX sockets: each peek moves it on and each read back, not below 0,
+    by what the call returned. A connection's urgent byte is passed over
+    uncounted, a splice does not move it, and a disconnect sets it to -1. On
+    UDP a peek passes over whole datagrams, and over an empty one already
+    peeked at. An accepted connection takes its listener's.
   - **`TCP_NOTSENT_LOWAT`**: the low-water mark of a socket, any value
     (read back as set, 0 at first), or while it is 0 its network
     namespace's `net.ipv4.tcp_notsent_lowat` (`UINT_MAX` in a new one,
@@ -10510,8 +10529,8 @@ IPv4 address or an IPv6 one (`[::1]`), each with a port or for every port
     `SIOCOUTQ`.
   - **Options**: `SO_TYPE`, `SO_DOMAIN`, `SO_PROTOCOL`, `SO_ERROR`,
     `SO_ACCEPTCONN`, `SO_KEEPALIVE`, `SO_REUSEADDR`, `SO_REUSEPORT`,
-    `SO_SNDBUF`, `SO_RCVBUF`, `SO_RCVTIMEO`, `SO_SNDTIMEO`, `SO_LINGER`,
-    `SO_PRIORITY`, `SO_MARK` (with `CAP_NET_RAW` or `CAP_NET_ADMIN`, else
+    `SO_SNDBUF`, `SO_RCVBUF`, `SO_RCVTIMEO`, `SO_SNDTIMEO`, `SO_RCVLOWAT`,
+    `SO_PEEK_OFF`, `SO_LINGER`, `SO_PRIORITY`, `SO_MARK` (with `CAP_NET_RAW` or `CAP_NET_ADMIN`, else
     `EPERM`; a change lets the route a connection keeps go, and no policy
     rule matches it here), `SO_DONTROUTE` (an IPv4 lookup then takes only
     routes of link scope or narrower, as one for a send with

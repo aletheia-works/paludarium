@@ -10012,6 +10012,9 @@ fn read_waiting(
     {
         return crate::sockets::read(c, file, b, nowait);
     }
+    if let Some(socket) = crate::inet::of(file) {
+        return crate::inet::read(c, file, socket, b, nowait);
+    }
     let result = wait_for_read(c, file, nowait, || file.read(b));
     // A pipe read signals the writer as it ends, with data or not, unless a
     // signal interrupts it, as Linux's `pipe_read`.

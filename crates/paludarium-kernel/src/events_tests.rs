@@ -3233,7 +3233,7 @@ fn a_reset_for_a_client_that_is_gone_has_the_default_ttl() {
         assert_eq!(tcp_counts(&mut f)[2], before + 1, "{v6}");
     }
 }
-/// A SYN-ACK sent again offers the MSS and window of the first: here on a
+/// A SYN-ACK sent again offers the MSS of the first: here on a
 /// connection to the namespace's own address on a veth end, which goes
 /// through the loopback, whatever the MTU of the device that has the
 /// address. The client's filter passes only a SYN-ACK with the loopback's
@@ -5749,6 +5749,176 @@ fn loopback_time_wait_holds_the_port_closed_first() {
     assert_eq!(f.ret(3, [reusing, 0, 0, 0, 0, 0]), 0);
     assert_eq!(bind_on(&mut f, shared, false), in_use);
     assert_eq!(bind_on(&mut f, shared, true), 0);
+}
+/// Sets or reads the `int` option `name` of `SOL_SOCKET`.
+fn socket_int(f: &mut Fixture, fd: u64, name: u64, value: Option<i32>) -> i32 {
+    if let Some(value) = value {
+        f.mem
+            .write(GuestAddr(DATA + 0x300), &value.to_le_bytes())
+            .unwrap();
+        assert_eq!(f.ret(54, [fd, 1, name, DATA + 0x300, 4, 0]), 0, "{value}");
+    }
+    f.mem
+        .write(GuestAddr(DATA + 0x308), &4u32.to_le_bytes())
+        .unwrap();
+    assert_eq!(f.ret(55, [fd, 1, name, DATA + 0x300, DATA + 0x308, 0]), 0);
+    let mut raw = [0; 4];
+    f.mem.read(GuestAddr(DATA + 0x300), &mut raw).unwrap();
+    i32::from_le_bytes(raw)
+}
+fn send_bytes(f: &mut Fixture, fd: u64, bytes: &[u8], flags: u64) {
+    f.mem.write(GuestAddr(DATA), bytes).unwrap();
+    let sent = f.ret(44, [fd, DATA, bytes.len() as u64, flags, 0, 0]);
+    assert_eq!(sent, bytes.len() as u64);
+}
+fn receive_bytes(f: &mut Fixture, fd: u64, len: u64, flags: u64) -> Result<Vec<u8>, i64> {
+    let r = f.ret(45, [fd, DATA + 0x400, len, flags, 0, 0]) as i64;
+    let mut got = vec![0; usize::try_from(r).map_err(|_| r)?];
+    f.mem.read(GuestAddr(DATA + 0x400), &mut got).unwrap();
+    Ok(got)
+}
+/// `SO_RCVLOWAT` of a connection: poll does not find it readable, nor does
+/// a blocking read or peek return, with fewer bytes, until the time is up;
+/// the mark is at most half of the buffer, which grows to hold it unless
+/// the guest set it. Another socket keeps it and is not held back.
+#[test]
+fn so_rcvlowat_holds_a_connections_readers_back() {
+    const LOWAT: u64 = 18;
+    const PEEK: u64 = 2;
+    const DONTWAIT: u64 = 0x40;
+    const WAITALL: u64 = 0x100;
+    let mut f = network_fixture(&[]);
+    let (listener, port) = loopback_listener(&mut f, 16);
+    socket_int(&mut f, listener, LOWAT, Some(77));
+    let client = loopback_client(&mut f, port);
+    let server = f.ret(288, [listener, 0, 0, 0, 0, 0]);
+    assert_eq!(socket_int(&mut f, server, LOWAT, None), 77);
+    socket_int(&mut f, server, LOWAT, Some(10));
+    // SO_RCVTIMEO of 100 ms.
+    let mut time = [0; 16];
+    time[8..].copy_from_slice(&100_000u64.to_le_bytes());
+    f.mem.write(GuestAddr(DATA + 0x300), &time).unwrap();
+    assert_eq!(f.ret(54, [server, 1, 20, DATA + 0x300, 16, 0]), 0);
+    let timed = |f: &mut Fixture, len: u64, flags: u64| {
+        let start = f.host.now.load(Ordering::SeqCst);
+        let got = receive_bytes(f, server, len, flags).map(|bytes| bytes.len());
+        let waited = f.host.now.load(Ordering::SeqCst) - start >= 90_000_000;
+        (got, waited)
+    };
+    send_bytes(&mut f, client, b"01234567", 0);
+    assert_eq!(readable(&mut f, server) & 1, 0);
+    assert_eq!(timed(&mut f, 20, PEEK), (Ok(8), true));
+    assert_eq!(timed(&mut f, 5, PEEK), (Ok(5), false));
+    assert_eq!(timed(&mut f, 20, PEEK | DONTWAIT), (Ok(8), false));
+    assert_eq!(timed(&mut f, 9, PEEK | WAITALL), (Ok(8), true));
+    send_bytes(&mut f, client, b"8", 0);
+    assert_eq!(readable(&mut f, server) & 1, 0);
+    send_bytes(&mut f, client, b"9", 0);
+    assert_eq!(readable(&mut f, server) & 1, 1);
+    socket_int(&mut f, server, LOWAT, Some(11));
+    assert_eq!(readable(&mut f, server) & 1, 0);
+    assert_eq!(timed(&mut f, 20, 0), (Ok(10), true));
+    // The end of the input is no less than any mark.
+    send_bytes(&mut f, client, b"ab", 0);
+    assert_eq!(readable(&mut f, server) & 1, 0);
+    assert_eq!(f.ret(48, [client, 1, 0, 0, 0, 0]), 0);
+    assert_eq!(readable(&mut f, server) & 1, 1);
+    assert_eq!(timed(&mut f, 20, 0), (Ok(2), false));
+
+    let stream = f.ret(41, [2, 1, 0, 0, 0, 0]);
+    assert_eq!(socket_int(&mut f, stream, LOWAT, None), 1);
+    assert_eq!(socket_int(&mut f, stream, LOWAT, Some(0)), 1);
+    assert_eq!(socket_int(&mut f, stream, LOWAT, Some(-5)), 16 << 20);
+    assert_eq!(socket_int(&mut f, stream, 8, None), 32 << 20);
+    socket_int(&mut f, stream, 8, Some(10_000));
+    assert_eq!(socket_int(&mut f, stream, LOWAT, Some(1_000_000)), 10_000);
+    assert_eq!(socket_int(&mut f, stream, 8, None), 20_000);
+
+    let datagram = f.ret(41, [2, 2, 0, 0, 0, 0]);
+    let buffer = socket_int(&mut f, datagram, 8, None);
+    assert_eq!(socket_int(&mut f, datagram, LOWAT, Some(-5)), i32::MAX);
+    assert_eq!(socket_int(&mut f, datagram, 8, None), buffer);
+}
+/// `SO_PEEK_OFF`: a peek starts there and moves it on, a read moves it
+/// back by what it took, not below 0; a peek passes a connection's urgent
+/// byte and whole datagrams on its way. A negative one is none.
+#[test]
+fn so_peek_off_moves_with_peeks_and_reads() {
+    const OFFSET: u64 = 42;
+    const PEEK: u64 = 2;
+    const TRUNC: u64 = 0x20;
+    let again = Err(-i64::from(Errno::EAGAIN.0));
+    let mut f = network_fixture(&[]);
+    let (listener, port) = loopback_listener(&mut f, 16);
+    let client = loopback_client(&mut f, port);
+    let server = f.ret(288, [listener, 0, 0, 0x800, 0, 0]);
+    // What it returns, and where the next peek starts.
+    let look = |f: &mut Fixture, fd: u64, len: u64, flags: u64| {
+        let got = receive_bytes(f, fd, len, flags).map(|b| String::from_utf8(b).unwrap());
+        (got, socket_int(f, fd, OFFSET, None))
+    };
+    let text = |text: &str| Ok(text.to_owned());
+    assert_eq!(look(&mut f, server, 4, PEEK), (again.clone(), -1));
+    socket_int(&mut f, server, OFFSET, Some(0));
+    send_bytes(&mut f, client, b"abcdefghij", 0);
+    assert_eq!(look(&mut f, server, 3, PEEK), (text("abc"), 3));
+    assert_eq!(look(&mut f, server, 3, PEEK), (text("def"), 6));
+    assert_eq!(look(&mut f, server, 2, 0), (text("ab"), 4));
+    assert_eq!(look(&mut f, server, 9, PEEK), (text("ghij"), 8));
+    assert_eq!(look(&mut f, server, 9, PEEK), (again.clone(), 8));
+    assert_eq!(look(&mut f, server, 0, PEEK), (again.clone(), 8));
+    assert_eq!(readable(&mut f, server) & 1, 1);
+    socket_int(&mut f, server, OFFSET, Some(1));
+    assert_eq!(look(&mut f, server, 9, 0), (text("cdefghij"), 0));
+    // The urgent byte is passed over, and not counted.
+    send_bytes(&mut f, client, b"abX", 1);
+    send_bytes(&mut f, client, b"cd", 0);
+    assert_eq!(look(&mut f, server, 9, PEEK), (text("ab"), 2));
+    assert_eq!(look(&mut f, server, 9, PEEK), (text("cd"), 4));
+    assert_eq!(look(&mut f, server, 9, PEEK), (text("d"), 5));
+    assert_eq!(look(&mut f, server, 9, 0), (text("ab"), 3));
+    assert_eq!(look(&mut f, server, 9, 0), (text("cd"), 1));
+    // A splice does not move it.
+    socket_int(&mut f, server, OFFSET, Some(5));
+    send_bytes(&mut f, client, b"kl", 0);
+    assert_eq!(f.ret(22, [DATA + 0x200, 0, 0, 0, 0, 0]), 0);
+    let mut raw = [0; 8];
+    f.mem.read(GuestAddr(DATA + 0x200), &mut raw).unwrap();
+    let pipe = u64::from(u32::from_le_bytes(raw[4..].try_into().unwrap()));
+    assert_eq!(f.ret(275, [server, 0, pipe, 0, 2, 0]), 2);
+    assert_eq!(socket_int(&mut f, server, OFFSET, None), 5);
+    socket_int(&mut f, server, OFFSET, Some(1));
+    // Past all there is, the end.
+    send_bytes(&mut f, client, b"ij", 0);
+    assert_eq!(f.ret(48, [client, 1, 0, 0, 0, 0]), 0);
+    assert_eq!(look(&mut f, server, 9, PEEK), (text("j"), 2));
+    assert_eq!(look(&mut f, server, 9, PEEK), (text(""), 2));
+
+    let socket = f.ret(41, [2, 2 | 0x800, 0, 0, 0, 0]);
+    inet_address(&f, DATA + 0x100, [127, 0, 0, 1], 0);
+    assert_eq!(f.ret(49, [socket, DATA + 0x100, 16, 0, 0, 0]), 0);
+    let name = name_of(&mut f, 51, socket);
+    let own = u16::from_be_bytes([name[2], name[3]]);
+    inet_address(&f, DATA + 0x100, [127, 0, 0, 1], own);
+    assert_eq!(f.ret(42, [socket, DATA + 0x100, 16, 0, 0, 0]), 0);
+    socket_int(&mut f, socket, OFFSET, Some(0));
+    for message in [&b"abcde"[..], b"", b"fgh"] {
+        send_bytes(&mut f, socket, message, 0);
+    }
+    assert_eq!(look(&mut f, socket, 2, PEEK), (text("ab"), 2));
+    // `MSG_TRUNC` gives, and moves by, the whole length.
+    let r = f.ret(45, [socket, DATA + 0x400, 2, PEEK | TRUNC, 0, 0]);
+    assert_eq!((r, socket_int(&mut f, socket, OFFSET, None)), (5, 7));
+    assert_eq!(look(&mut f, socket, 9, PEEK), (text("h"), 8));
+    assert_eq!(look(&mut f, socket, 9, PEEK), (again.clone(), 8));
+    assert_eq!(look(&mut f, socket, 2, 0), (text("ab"), 6));
+    // The empty one is returned once, and passed after that.
+    socket_int(&mut f, socket, OFFSET, Some(0));
+    assert_eq!(look(&mut f, socket, 9, PEEK), (text(""), 0));
+    assert_eq!(look(&mut f, socket, 9, PEEK), (text("fgh"), 3));
+    assert_eq!(look(&mut f, socket, 9, 0), (text(""), 3));
+    socket_int(&mut f, socket, OFFSET, Some(-5));
+    assert_eq!(look(&mut f, socket, 9, PEEK), (text("fgh"), -5));
 }
 #[test]
 fn loopback_urgent_bytes_mark_the_stream_as_linux() {

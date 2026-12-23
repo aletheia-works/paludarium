@@ -400,7 +400,11 @@ fn to_pipe(
         } else {
             let stream = crate::sockets::endpoint(input)
                 .is_some_and(crate::sockets::SocketPairEnd::raises_sigpipe);
-            read_waiting(c, input, &mut piece, how.nonblock && stream)?
+            let nowait = how.nonblock && stream;
+            match crate::inet::of(input) {
+                Some(socket) => crate::inet::splice(c, input, socket, &mut piece, nowait)?,
+                None => read_waiting(c, input, &mut piece, nowait)?,
+            }
         };
         piece.truncate(read);
         piece

@@ -390,8 +390,12 @@ pub fn run_watched(
         };
         match crate::exec::with_rep_iterations(1, || step_cached(state, mem, cache)) {
             Ok(()) => {}
-            // popf set the trap flag: the caller steps on.
-            Err(ExitReason::BudgetExhausted { .. }) if !stepping => {
+            // popf set the trap flag: the caller steps on. The end of the
+            // iterations a run may make ([`crate::allow_iterations`]) comes
+            // so too: that step ran, and may have hit.
+            Err(ExitReason::BudgetExhausted { .. })
+                if !stepping && state.rflags & flag::TF != 0 =>
+            {
                 return ExitReason::BudgetExhausted { rip: state.rip };
             }
             Err(ExitReason::BudgetExhausted { .. }) => {}

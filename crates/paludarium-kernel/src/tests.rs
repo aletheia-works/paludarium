@@ -27806,8 +27806,11 @@ fn a_timer_ends_the_runs_before_it_on_a_host_that_stops_none_in_time() {
     let host = Arc::new(RecordingHost::new());
     let mut kernel = Kernel::new(host.clone());
     // One due in 50 us, at no rate known yet: the floor.
-    kernel.pace.timer = Some((1_050_000, 50_000));
+    kernel.pace.timer = Some(1_050_000);
     assert_eq!(kernel.run_timer(), None);
+    // Far from it, a run without end still comes to the runs above.
+    assert_eq!(kernel.run_budget(u64::MAX), TIMER_RUN);
+    assert_eq!(kernel.run_budget(1_000), 1_000);
     kernel.pace.timer_left = Some(50_000);
     host.set_clock(paludarium_host::ClockId::Monotonic, 1_000_000);
     assert_eq!(kernel.run_budget(100_000), PACE_FLOOR);
@@ -27845,7 +27848,8 @@ fn a_checkpoint_takes_in_the_time_of_the_next_timer() {
         }
         assert_eq!(f.ret(38, &[0, DATA, 0]), 0);
         assert_eq!(f.kernel.checkpoint(&mut f.thread, &f.mem), Next::Resume);
-        let (_, left) = f.kernel.pace.timer.unwrap();
+        let now = monotonic(&*f.kernel.host);
+        let left = f.kernel.pace.timer.unwrap().saturating_sub(now);
         assert!(left <= seconds * 1_000_000_000 + us * 1_000, "{left}");
         assert_eq!(f.kernel.pace.timer_left.is_some(), near);
     }

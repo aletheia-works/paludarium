@@ -526,6 +526,41 @@ fn a_data_breakpoint_traps_after_the_access_it_watches() {
     );
 }
 
+/// The store that makes the last iteration the run may make is told of as any
+/// other, and not lost to the end of the run.
+#[test]
+fn a_watched_store_hits_with_the_last_iteration_of_a_run() {
+    use crate::breakpoints::{BreakOn, Breakpoint, Breakpoints, run_watched};
+    for n in [1, 3] {
+        // rep stosb
+        let (mut s, mem) = fixture(&[0xf3, 0xaa]);
+        s.gpr[reg::RCX] = 5;
+        s.gpr[reg::RDI] = 0x4000_0000;
+        let mut set = Breakpoints::default();
+        set.0[1] = Some(Breakpoint {
+            address: 0x4000_0000 + n - 1,
+            length: 1,
+            on: BreakOn::Write,
+        });
+        crate::allow_iterations(n);
+        let reason = run_watched(&mut s, &mem, n, &mut DecodeCache::new(), &set, &NEVER);
+        crate::allow_iterations(u64::MAX);
+        assert_eq!(
+            reason,
+            ExitReason::HardwareBreakpoint {
+                rip: GuestAddr(0x10000),
+                hits: 0b10,
+                step: false,
+            },
+            "{n}"
+        );
+        assert_eq!(s.gpr[reg::RCX], 5 - n);
+        // It goes on at the same instruction, whose execute breakpoint does
+        // not hit again.
+        assert_ne!(s.rflags & flag::RF, 0);
+    }
+}
+
 #[test]
 fn a_string_instruction_without_a_repeat_hits_a_data_breakpoint() {
     use crate::breakpoints::{BreakOn, Breakpoint, Breakpoints, run_watched};

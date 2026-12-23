@@ -19,12 +19,19 @@ use std::sync::{
 #[derive(Default)]
 struct TimerStop(Option<(u64, Arc<AtomicBool>, Box<dyn ArmedStop>)>);
 impl TimerStop {
-    /// Sees to it that the thread's run ends by its process's next timer
-    /// ([`Kernel::run_timer`]). A stop armed for an earlier time stays, as
-    /// after the timer was set again: its run ends early, and the next look
-    /// arms the one still due.
-    fn follow(&mut self, host: &dyn Host, kernel: &Kernel) {
-        let Some((at, left)) = kernel.run_timer() else {
+    /// Sees to it that the thread's run ends by its process's next timer, at
+    /// `at` ([`Kernel::run_timer`]), by calling what `kicker` gives. A stop
+    /// armed for an earlier time stays, as after the timer was set again or
+    /// taken back: at most one run ends early for it, which costs less than
+    /// taking it back at each call that sets a timer, and the next look arms
+    /// the one still due.
+    fn follow(
+        &mut self,
+        host: &dyn Host,
+        at: Option<u64>,
+        kicker: impl FnOnce() -> Arc<dyn Fn() + Send + Sync>,
+    ) {
+        let Some(at) = at else {
             return;
         };
         if let Some((armed, called, _)) = &self.0
@@ -34,7 +41,7 @@ impl TimerStop {
             return;
         }
         let called = Arc::new(AtomicBool::new(false));
-        let kick = kernel.run_kicker();
+        let kick = kicker();
         let stop = {
             let called = Arc::clone(&called);
             Arc::new(move || {
@@ -42,7 +49,12 @@ impl TimerStop {
                 kick();
             })
         };
-        self.0 = host.arm_stop(left, stop).map(|stop| (at, called, stop));
+        // From now, not from the checkpoint that saw the timer: the thread
+        // may have waited since, for its tracer or for a CPU of its rseq.
+        let now = host.clock(ClockId::Monotonic).unwrap_or(0);
+        self.0 = host
+            .arm_stop(at.saturating_sub(now), stop)
+            .map(|stop| (at, called, stop));
     }
 }
 
@@ -175,7 +187,7 @@ impl Execution {
                 }
                 _ => self.stopped.store(false, Ordering::SeqCst),
             }
-            timer.follow(&*self.host, kernel);
+            timer.follow(&*self.host, kernel.run_timer(), || kernel.run_kicker());
             // Shorter while a sampling clock counts the thread.
             let budget = kernel.run_budget(self.budget);
             // A deadline task's run ends as its runtime runs out; the timer
@@ -369,5 +381,25 @@ impl Execution {
         results
             .pop()
             .unwrap_or_else(|| Err(Error::new(ErrorKind::Internal, "missing worker result")))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use paludarium_host::testing::RecordingHost;
+
+    /// The stop is armed for the time left as it is armed: a thread that
+    /// waited since it saw the timer takes it no later for that, and one
+    /// whose timer came due meanwhile at once.
+    #[test]
+    fn a_timer_s_stop_is_armed_for_the_time_still_left() {
+        let host = RecordingHost::new();
+        for now in [1_000_000, 3_000_000, 6_000_000] {
+            host.set_clock(ClockId::Monotonic, now);
+            TimerStop::default().follow(&host, Some(5_000_000), || Arc::new(|| {}));
+        }
+        TimerStop::default().follow(&host, None, || Arc::new(|| {}));
+        assert_eq!(host.stops_armed(), [4_000_000, 2_000_000, 0]);
     }
 }

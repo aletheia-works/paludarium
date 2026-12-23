@@ -496,6 +496,9 @@ const TIMER_FLOOR: u64 = 500;
 /// How near a timer's time is, in nanoseconds, for the runs before it to be
 /// given fewer instructions: more than any whole run takes.
 const TIMER_NEAR: u64 = 20_000_000;
+/// The most instructions of a run before a timer further away, so that a run
+/// with a larger budget comes to the ones near it.
+const TIMER_RUN: u64 = 100_000;
 
 /// How far a thread runs while a sampling clock counts it, while it is a
 /// deadline task or before a timer of its process ([`Kernel::run_budget`]).
@@ -513,11 +516,10 @@ struct Pace {
     /// of its last checkpoint: `None` for any other task.
     runtime_left: Option<u64>,
     /// The time of the process's next timer on a real-time clock, on the
-    /// host's monotonic clock, and the nanoseconds until then, as of its
-    /// last checkpoint.
-    timer: Option<(u64, u64)>,
-    /// Those nanoseconds, where the host stops no run in time and the timer
-    /// is near.
+    /// host's monotonic clock.
+    timer: Option<u64>,
+    /// The nanoseconds until then, as of the thread's last checkpoint, where
+    /// the host stops no run in time and the timer is near.
     timer_left: Option<u64>,
 }
 
@@ -2118,8 +2120,14 @@ impl Kernel {
     ///
     /// Where the host stops no run in time ([`Host::stops_in_time`]), the
     /// runs before the process's next timer on a real-time clock go three
-    /// quarters of the way to it, and the last of them all of it.
+    /// quarters of the way to it, and the last of them all of it. No run
+    /// until then is given more than [`TIMER_RUN`] instructions.
     pub fn run_budget(&mut self, budget: u64) -> u64 {
+        let budget = if self.pace.timer.is_some() && !self.host.stops_in_time() {
+            budget.min(TIMER_RUN)
+        } else {
+            budget
+        };
         // A run not paced tells nothing of the rate.
         if self.pace.due.is_none() && self.pace.timer_left.is_none() {
             self.pace.run = None;
@@ -2207,12 +2215,12 @@ impl Kernel {
     }
 
     /// When the process's next timer on a real-time clock is due, on the
-    /// host's monotonic clock, and in how many nanoseconds: the time to arm
-    /// [`Self::run_kicker`] for, so that the thread's run ends then as the
-    /// timer interrupts it on Linux. `None` with no such timer, and where
-    /// the host stops no run in time and [`Self::run_budget`] ends it.
+    /// host's monotonic clock: the time to arm [`Self::run_kicker`] for, so
+    /// that the thread's run ends then as the timer interrupts it on Linux.
+    /// `None` with no such timer, and where the host stops no run in time
+    /// and [`Self::run_budget`] ends it.
     #[must_use]
-    pub fn run_timer(&self) -> Option<(u64, u64)> {
+    pub fn run_timer(&self) -> Option<u64> {
         self.pace.timer.filter(|_| self.host.stops_in_time())
     }
 
@@ -2373,13 +2381,11 @@ impl Kernel {
         if let Ok(now) = self.host.clock(paludarium_host::ClockId::Monotonic) {
             self.group.expire_timer_running(&mut thread.state, now);
             // One due already waits for the next checkpoint.
-            self.pace.timer = signals::next_timer(&thread.state)
-                .filter(|&at| at > now)
-                .map(|at| (at, at - now));
+            self.pace.timer = signals::next_timer(&thread.state).filter(|&at| at > now);
             self.pace.timer_left = self
                 .pace
                 .timer
-                .map(|(_, left)| left)
+                .map(|at| at - now)
                 .filter(|&left| left < TIMER_NEAR && !self.host.stops_in_time());
         }
         // A timerfd that has expired may be what a waiting aio poll waits

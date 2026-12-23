@@ -2355,10 +2355,10 @@ still follow 7.0 and are moving to master
   task that runs user code as soon as a signal it takes is sent to it, or a
   timer of its process on a real-time clock (`setitimer`, `timer_settime`)
   is due. Here the thread that runs guest code looks for a signal at the end
-  of each block of instructions, and after each step of up to 4,096
-  iterations of a repeated string instruction (`rep movsb`), so the signal
-  comes up to that much later. The same holds
-  for a kill of the emulator (`Session::kill`). A running thread finds a
+  of each short block of instructions, and after each step of 4,096
+  iterations of a repeated string instruction (`rep movsb`) that has more to
+  run, so the signal comes up to that much later. The same holds for a kill
+  of the emulator (`Session::kill`). A running thread finds a
   timer only at its next system call or after 100,000 instructions, where
   such a step counts as one: usually within a few milliseconds, but only
   after seconds in a loop of long repeated string instructions.

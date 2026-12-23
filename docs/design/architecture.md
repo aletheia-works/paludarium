@@ -57,7 +57,8 @@ tool, and `paludarium-wasm`, the WebAssembly entry point that becomes
    thread (`Session::kill`), and when a timer of the host says that the
    runtime of a `SCHED_DEADLINE` thread has run out (`Host::arm_stop`): the
    interpreter, the JIT's code and the WebAssembly code cache look for that at
-   each block, and at each step of a repeated string instruction. While a
+   each block, and after a step of a repeated string instruction that has
+   more iterations to run. While a
    sampling `cpu-clock` or `task-clock` counts the thread, or while it is a
    `SCHED_DEADLINE` thread, a run ends about halfway to when the clock is to
    fire next or the runtime runs out, and at least 5,000 instructions in

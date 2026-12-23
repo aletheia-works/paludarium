@@ -549,9 +549,10 @@ still follow 7.0 and are moving to master
   Linux a proc file system that had already looked at a file shows the mode
   and owner it had until the file's cached inode goes, where here every one
   shows the new ones at once, and the times last only as long as that inode.
-  A change of mode or owner by the link of another process's descriptor
-  (`/proc/<pid>/fd/3`) to a file on a read-only mount of `/proc` is made,
-  where Linux refuses it (`EROFS`); this is being implemented.
+  A change of mode, owner or times, or a `truncate`, by the link of another
+  process's descriptor (`/proc/<pid>/fd/3`) to a file on a read-only mount of
+  `/proc` does not ask that mount, where Linux refuses it (`EROFS`); this is
+  being implemented.
 - **Access and change times**: `stat` and `statx` give 0 for both, whatever
   the file and its file system, a mounted host directory's too: neither
   `utimensat`, a read nor a change of the file's bytes, mode or owner shows

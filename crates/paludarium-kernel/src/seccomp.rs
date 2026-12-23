@@ -1093,6 +1093,8 @@ pub(crate) fn notify(c: &mut Context<'_>, notify: &Notify) -> Reply {
             addfd.finish(result);
             drop(s);
             notifier.hub.changed();
+            // It woke for that, and sleeps again.
+            paludarium_host::switches::over();
             continue;
         }
         if notice.state == State::Replied {

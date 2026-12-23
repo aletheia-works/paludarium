@@ -146,6 +146,18 @@ impl Env {
         t.cpu.gpr[reg::RAX] as i64
     }
 
+    /// The sleeps of the thread since the last look.
+    fn switches(&mut self) -> u64 {
+        // getpid, which takes the last call's in.
+        self.call0(GETPID);
+        self.t
+            .state
+            .cpu
+            .used
+            .switches
+            .swap(0, std::sync::atomic::Ordering::SeqCst)
+    }
+
     fn call0(&mut self, n: u64) -> i64 {
         self.call(n, [0; 6])
     }
@@ -608,6 +620,8 @@ fn notify_child(
     lowest: i64,
 ) -> Env {
     for (k, show) in turns {
+        // What `show` finds there is this call's.
+        c.switches();
         let r = c.call(GETPPID, [k, 0, 0, 0, 0, 0]);
         let line = show(&mut c, r, parent, lowest);
         c.say(line);
@@ -804,6 +818,9 @@ fn seccomp_notify_receives_answers_and_adds_descriptors() {
     e.put(BUF, b"five");
     e.call(WRITE, [p1 as u64, BUF, 4, 0, 0, 0]);
     let n = turn(&mut e, 5, |c, r, _, _| {
+        // It slept, woke for each descriptor and slept again.
+        let slept = c.switches();
+        assert!(slept >= 2, "{slept}");
         let n = c.call(READ, [40, BUF, 7, 0, 0, 0]);
         let got = String::from_utf8(c.get(BUF, n.max(0) as usize)).unwrap();
         let cloexec = c.call(FCNTL, [40, F_GETFD, 0, 0, 0, 0]);
@@ -819,6 +836,8 @@ fn seccomp_notify_receives_answers_and_adds_descriptors() {
     let path = e.call(2, [BUF, 0o10000000, 0, 0, 0, 0]);
     assert!(path >= 0);
     assert_eq!(e.add(fd, ADDFD, n.id, 1, path, 41, 0, 0), 41);
+    // Time for the child to sleep again.
+    std::thread::sleep(std::time::Duration::from_millis(20));
     e.close(path);
     let added = e.add(fd, ADDFD, n.id, 1, p0, 40, O_CLOEXEC, 0);
     let answer = e.answer(fd, n.id, 40, 0, 0);

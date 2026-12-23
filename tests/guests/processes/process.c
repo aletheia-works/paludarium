@@ -8769,8 +8769,9 @@ static int context_switches_case(void) {
 /* The long-waits case: a call that waits for 60 ms gives up its CPU once
    (ru_nvcsw), as the task sleeps until what it waits for comes or its time
    is up, however the kernel measures the time. A task may switch once more
-   for another reason, such as a lock it finds taken, so the case takes the
-   fewest of five tries, and stops at the first that is one. */
+   for another reason, such as a lock it finds taken, and not at all where the
+   child was done before the wait began, so the case takes the fewest of ten
+   tries that slept, and stops at the first that is one. */
 #define LW_NS 60000000L
 static int lw_pipe[2], lw_epoll;
 static uint32_t lw_word;
@@ -8822,9 +8823,9 @@ static int long_waits_case(void) {
     sigprocmask(SIG_BLOCK, &lw_usr1, NULL);
     for (int kind = 0; kind < 8; kind++) {
         long fewest = -1;
-        for (int tries = 5; tries && fewest != 1; tries--) {
+        for (int tries = 10; tries && fewest != 1; tries--) {
             long switches = lw_wait(kind);
-            if (fewest < 0 || switches < fewest) fewest = switches;
+            if (switches > 0 && (fewest < 0 || switches < fewest)) fewest = switches;
         }
         printf("%s: %ld\n", names[kind], fewest);
         fflush(stdout);

@@ -135,7 +135,6 @@ tests/guests/processes/perf.c 18bd460ebadb6187 unchanged | bpf no fd %ld not a p
 tests/guests/processes/perf.c 66dfd560afd80519 unchanged | modify software type %ld own %ld other type %ld unreadable %
 tests/guests/processes/perf.c 92621b7bd75358bc reads | disabled: on stayed %d off stayed %d at 0 %d
 tests/guests/processes/perf.c c04c5a891ada1932 reads | enabled: on grew %d off grew %d
-tests/guests/processes/perf.c c5436c7c0d78b9ee reads | inherit_thread has it %d plain has it %d
 tests/guests/processes/perf.c a736af88345a040c reads | sleeps: switches %d user %d
 tests/guests/processes/perf.c 5f39ddf7799eba1a unchanged | past limit: within %ld over %ld
 tests/guests/processes/perf.c 3e76f38cb2aad901 separate | write user page %d data page %d

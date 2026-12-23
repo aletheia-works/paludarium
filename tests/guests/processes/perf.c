@@ -165,6 +165,13 @@ static void spin_cpu(long ns) {
     } while ((now.tv_sec - from.tv_sec) * 1000000000L + now.tv_nsec - from.tv_nsec < ns);
 }
 
+/* This thread's CPU time, in nanoseconds. */
+static uint64_t thread_time(void) {
+    struct timespec now;
+    clock_gettime(CLOCK_THREAD_CPUTIME_ID, &now);
+    return (uint64_t)now.tv_sec * 1000000000 + (uint64_t)now.tv_nsec;
+}
+
 static uint64_t count(int fd) {
     uint64_t value = 0;
     if (read(fd, &value, sizeof value) != sizeof value) return (uint64_t)-1;
@@ -541,7 +548,11 @@ static int case_prctl(void) {
    inherit, by itself and in a group, and not to one without it or with
    inherit_thread, which a fork does not inherit. The child reports what an
    event of its own counted, which the inherited one, there from the fork,
-   counts at least. */
+   counts at least. The parent's own time, which a slow fork makes longer
+   than any fixed work of the child, is in every event and is left out. */
+static int has_child(uint64_t grown, uint64_t own, uint64_t counted) {
+    return grown > own + counted / 2;
+}
 static int case_inherit(void) {
     struct attr a = software(1);
     a.flags |= INHERIT;
@@ -557,6 +568,7 @@ static int case_inherit(void) {
     a.read_format = 0;
     int member = (int)open_event(&a, 0, -1, leader, 0);
     say("open %d %d %d %d %d", inherited >= 0, threads_only >= 0, plain >= 0, leader >= 0, member >= 0);
+    uint64_t own = thread_time();
     uint64_t before[3] = {count(inherited), count(threads_only), count(plain)};
     uint64_t group_before[3], group_after[3];
     long n = TRY(read(leader, group_before, sizeof group_before));
@@ -564,11 +576,9 @@ static int case_inherit(void) {
     pipe(pipes);
     pid_t child = fork();
     if (child == 0) {
-        struct attr own = software(1);
-        int mine = (int)open_event(&own, 0, -1, -1, 0);
-        spin();
-        spin();
-        spin();
+        struct attr alone = software(1);
+        int mine = (int)open_event(&alone, 0, -1, -1, 0);
+        spin_cpu(10000000);
         uint64_t counted = count(mine);
         write(pipes[1], &counted, sizeof counted);
         _exit(0);
@@ -578,13 +588,18 @@ static int case_inherit(void) {
     int status;
     waitpid(child, &status, 0);
     long m = TRY(read(leader, group_after, sizeof group_after));
+    uint64_t after[3] = {count(inherited), count(threads_only), count(plain)};
+    own = thread_time() - own;
     say("child status %d counted %d", status, counted > 0);
-    say("inherited has the child %d", count(inherited) - before[0] >= counted);
-    say("inherit_thread has it %d plain has it %d", count(threads_only) - before[1] >= counted,
-        count(plain) - before[2] >= counted);
+    int all = has_child(after[0] - before[0], own, counted);
+    int threads = has_child(after[1] - before[1], own, counted);
+    int none = has_child(after[2] - before[2], own, counted);
+    int led = has_child(group_after[1] - group_before[1], own, counted);
+    int joined = has_child(group_after[2] - group_before[2], own, counted);
+    say("inherited has the child %d", all);
+    say("inherit_thread has it %d plain has it %d", threads, none);
     say("group read %ld %ld nr %llu leader has the child %d member has the child %d", n, m,
-        (unsigned long long)group_after[0], group_after[1] - group_before[1] >= counted,
-        group_after[2] - group_before[2] >= counted);
+        (unsigned long long)group_after[0], led, joined);
     close(member);
     close(leader);
     close(plain);

@@ -261,6 +261,10 @@ impl SignalInbox {
         let timer = signal.timer?;
         let ignored = self.ignores(signal.number, signal.synchronous);
         let mut queue = self.queue.lock().unwrap_or_else(PoisonError::into_inner);
+        // A thread that exits is sent none (`task_can_queue_signal`).
+        if signal.target == signals::PendingTarget::Thread && self.left() {
+            return None;
+        }
         if let Some(queued) = queue
             .iter_mut()
             .find_map(|s| s.timer.as_mut().filter(|t| t.id == timer.id))

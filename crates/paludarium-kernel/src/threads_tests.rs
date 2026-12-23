@@ -711,6 +711,29 @@ fn an_inbox_serves_the_next_thread_after_one_ended() {
     }
 }
 
+/// A timer that finds its thread's inbox as the thread exits leaves no signal
+/// there, which would count for as long as the inbox is kept.
+#[test]
+fn a_timer_sends_a_thread_that_exits_nothing() {
+    let inbox = SignalInbox::default();
+    let signal = || signals::PendingSignal {
+        timer: Some(signals::TimerSignal {
+            id: 3,
+            overrun: 0,
+            value: 0,
+            seq: 0,
+            periodic: false,
+        }),
+        ..signals::PendingSignal::thread(36, signals::SI_TIMER)
+    };
+    assert!(inbox.send_timer(signal(), true).is_some());
+    inbox.leave();
+    assert_eq!(inbox.send_timer(signal(), true), None);
+    let mut state = ThreadState::default();
+    inbox.drain(&mut state);
+    assert!(state.pending.is_empty());
+}
+
 /// A kernel no runtime gave an inbox has one for its first thread and the
 /// process, as it does with one.
 #[test]

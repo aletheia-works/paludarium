@@ -1646,15 +1646,19 @@ impl ThreadGroup {
         // Another thread's took one in with its number alone, which its
         // sender could not see here.
         let bare = back.iter().any(|s| matches!(s.share, Share::Bare));
-        // A standard signal sent since is one with it (`legacy_queue`).
+        // A standard signal sent since is one with it (`legacy_queue`); those
+        // sent since are not compared with each other, as several timers may
+        // each have sent the same.
+        let mut since = Vec::new();
         for mut signal in pending.pending.drain(..) {
             if bare && let Share::Held(_, beside) = &mut signal.share {
                 *beside = Beside::Maybe;
             }
             if !joins(&mut back, &signal) {
-                back.push(signal);
+                since.push(signal);
             }
         }
+        back.append(&mut since);
         pending.pending = back;
         numbers
     }
@@ -4948,6 +4952,32 @@ impl Drop for CpuSleep<'_> {
 #[cfg(test)]
 mod exec_thread_tests {
     use super::*;
+
+    /// A thread that gives back one signal leaves the others that wait for
+    /// the process, though two timers sent the same standard one.
+    #[test]
+    fn giving_a_signal_back_keeps_each_timers() {
+        let group = ThreadGroup::default();
+        let timers = [1, 2].map(|id| signals::PendingSignal {
+            timer: Some(signals::TimerSignal {
+                id,
+                overrun: 0,
+                value: 0,
+                seq: 0,
+                periodic: false,
+            }),
+            ..signals::PendingSignal::user(10, signals::SI_TIMER)
+        });
+        let waiting = || group.process_pending.lock().unwrap();
+        waiting().pending.extend(timers);
+        waiting().pending.push(signals::PendingSignal::user(12, 0));
+        let mut local = ThreadState::default();
+        local.pending.push(signals::PendingSignal::user(12, 0));
+        assert_eq!(group.give_back(&mut local, !0), signals::bit(12));
+        let numbers: Vec<_> = waiting().pending.iter().map(|s| s.number).collect();
+        assert_eq!(numbers, [12, 10, 10]);
+    }
+
     fn group() -> ThreadGroup {
         let group = ThreadGroup::default();
         group.register(1, Arc::default());

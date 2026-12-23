@@ -407,6 +407,31 @@ CASE(timer_exec_pending) {
     printf("before=%d exec:", sigq());
     run("ran");
 }
+/* Two timers' waiting signals of one number stay two, whatever else a handler
+   that blocks everything leaves waiting beside them. */
+CASE(timers_beside_handler) {
+    become(u);
+    block();
+    struct sigaction a = {.sa_handler = on};
+    sigfillset(&a.sa_mask);
+    sigaction(SIGHUP, &a, NULL);
+    sigaction(SIGUSR2, &a, NULL);
+    timer_t t[2];
+    for (int i = 0; i < 2; i++) {
+        mk(&t[i], SIGEV_SIGNAL, SIGUSR1);
+        arm(t[i]);
+    }
+    kill(getpid(), SIGHUP);
+    kill(getpid(), SIGUSR2);
+    printf("q=%d ", sigq());
+    sigset_t s;
+    sigemptyset(&s);
+    sigaddset(&s, SIGHUP);
+    sigaddset(&s, SIGUSR2);
+    sigprocmask(SIG_UNBLOCK, &s, NULL);
+    printf("handled=%d q=%d ", handled, sigq());
+    for (int i = 0; i < 3; i++) take(SIGUSR1);
+}
 CASE(child) {
     full(u, 2);
     fflush(stdout);
@@ -985,7 +1010,8 @@ static const struct row {
                    {"timer_limits_of_caller", timer_limits_of_caller},
                    {"timer_ignored", timer_ignored},
                    {"timer_thread_and_user", timer_thread_and_user},
-                   {"timer_exec_pending", timer_exec_pending}},
+                   {"timer_exec_pending", timer_exec_pending},
+                   {"timers_beside_handler", timers_beside_handler}},
   namespaces[] = {{"ns_inside", ns_inside}, {"ns_outside_sees", ns_outside_sees}, {"ns_root_made", ns_root_made}};
 #define MODE(name, rows, uid) {name, rows, sizeof rows / sizeof *rows, uid}
 static const struct {

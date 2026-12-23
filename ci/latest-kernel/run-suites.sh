@@ -99,7 +99,7 @@ if [ -s /vm/logs/task_limits.cases ]; then
   say "task_limits started"
   started=$SECONDS
   # shellcheck disable=SC2046 # one argument per case
-  (cd crates/paludarium-harness && timeout -k 10 200 "$root/$binary" --ignored \
+  (cd crates/paludarium-harness && PALUDARIUM_TASK_LIMITS=1 timeout -k 10 200 "$root/$binary" --ignored \
     --test-threads=1 --exact $(cat /vm/logs/task_limits.cases) --nocapture < /dev/null) > /vm/logs/task_limits.log 2>&1
   status=$?
   say "task_limits ended with $status after $((SECONDS - started)) s: $(grep -aE '^test result:' /vm/logs/task_limits.log | tail -1)"

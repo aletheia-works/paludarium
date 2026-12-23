@@ -1979,15 +1979,38 @@ pub(crate) fn permission(
     credentials: &crate::credentials::Credentials,
     mode: u64,
 ) -> Result<(), Errno> {
+    match setting(c, entry) {
+        None if mode & 2 != 0 => Err(Errno::EACCES),
+        None => Ok(()),
+        Some((value, writers)) => allows(&value, &writers, credentials, mode),
+    }
+}
+
+/// [`permission`] for the open `file`, by the namespaces it was opened in;
+/// `None` if it is not a setting.
+pub(crate) fn opened_permission(
+    file: &Arc<dyn FileHandle>,
+    credentials: &crate::credentials::Credentials,
+    mode: u64,
+) -> Option<Result<(), Errno>> {
+    let file = file.as_any()?.downcast_ref::<SettingFile>()?;
+    Some(allows(&file.value, &file.writers, credentials, mode))
+}
+
+fn allows(
+    value: &Value,
+    writers: &Writers,
+    credentials: &crate::credentials::Credentials,
+    mode: u64,
+) -> Result<(), Errno> {
     let (run, write, read) = (mode & 1 != 0, mode & 2 != 0, mode & 4 != 0);
-    let allowed = match setting(c, entry) {
-        None => !write,
-        Some((_, writers)) => {
-            !run && !(read && matches!(entry, Entry::DropCaches))
-                && (!write || writers.may_open(credentials))
-        }
-    };
-    if allowed { Ok(()) } else { Err(Errno::EACCES) }
+    if run
+        || read && matches!(value, Value::DropCaches(..))
+        || write && !writers.may_open(credentials)
+    {
+        return Err(Errno::EACCES);
+    }
+    Ok(())
 }
 
 /// The limit on `item` of the caller's user namespace, or of the `first`.

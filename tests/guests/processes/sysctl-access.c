@@ -9,6 +9,7 @@
 #include <stdio.h>
 #include <string.h>
 #include <sys/fsuid.h>
+#include <sys/prctl.h>
 #include <sys/resource.h>
 #include <sys/syscall.h>
 #include <sys/wait.h>
@@ -80,6 +81,92 @@ static void limited(const char *path, const char *text, rlim_t limit) {
     printf("limit %llu %s: child=%d\n", (unsigned long long)limit, path, status);
 }
 
+/* What access by the effective IDs says of the open `fd`, through its link
+   and by its number. */
+static void ask_open(const char *what, int fd) {
+    char link[32];
+    snprintf(link, sizeof link, "/proc/self/fd/%d", fd);
+    char linked[4] = "", held[4] = "";
+    const int modes[] = {R_OK, W_OK, X_OK};
+    for (int i = 0; i < 3; i++) {
+        linked[i] = allowed(link, modes[i], AT_EACCESS, "rwx"[i]);
+        long r = syscall(SYS_faccessat2, fd, "", modes[i], AT_EACCESS | AT_EMPTY_PATH);
+        held[i] = r == 0 ? "rwx"[i] : errno == EACCES ? '-' : '?';
+    }
+    printf("%s: link=%s fd=%s\n", what, linked, held);
+}
+static void put(const char *path, const char *text) {
+    int fd = open(path, O_WRONLY | O_CLOEXEC);
+    if (fd < 0 || write(fd, text, strlen(text)) != (long)strlen(text)) printf("%s: %d\n", path, errno);
+    close(fd);
+}
+/* Opens a setting of a network namespace and leaves for another, in a user
+   namespace of its own each time. */
+static void ask_left(void) {
+    fflush(stdout);
+    pid_t child = fork();
+    if (child == 0) {
+        const char *path = "/proc/sys/net/ipv4/ip_forward";
+        if (setresgid(1000, 1000, 1000) || setresuid(1000, 1000, 1000)) _exit(2);
+        /* Its own /proc/self files are its own only once it may be dumped. */
+        prctl(PR_SET_DUMPABLE, 1);
+        if (unshare(CLONE_NEWUSER | CLONE_NEWNET)) _exit(3);
+        /* Whom its user namespace does not map makes no other one. */
+        put("/proc/self/setgroups", "deny");
+        put("/proc/self/uid_map", "0 1000 1");
+        put("/proc/self/gid_map", "0 1000 1");
+        int fd = open(path, O_WRONLY | O_CLOEXEC);
+        if (fd < 0) _exit(4);
+        ask_open("its own", fd);
+        if (unshare(CLONE_NEWUSER | CLONE_NEWNET)) _exit(5);
+        ask_open("left", fd);
+        char now = allowed(path, W_OK, AT_EACCESS, 'w');
+        printf("by path=%c\n", now);
+        fflush(stdout);
+        _exit(0);
+    }
+    int status = -1;
+    waitpid(child, &status, 0);
+    printf("left: child=%d\n", status);
+}
+
+static volatile sig_atomic_t exceeded;
+static void on_exceeded(int number) { exceeded = number == SIGXFSZ; }
+/* Sizes past the limit for a file that a write past it may still change. */
+static void sized(const char *path) {
+    fflush(stdout);
+    pid_t child = fork();
+    if (child == 0) {
+        int fd = open(path, O_WRONLY | O_CLOEXEC);
+        struct rlimit size = {4, 4};
+        signal(SIGXFSZ, on_exceeded);
+        int only_read = open(path, O_RDONLY | O_CLOEXEC);
+        const off_t most[] = {0x7fffffff, 0x80000000};
+        for (int i = 0; i < 2; i++) {
+            int allocate = fallocate(fd, 0, 0, most[i]) ? errno : 0;
+            int truncate = ftruncate(fd, most[i]) ? errno : 0;
+            printf("%s most+%d: fallocate=%d ftruncate=%d signal=%d\n", path, i, allocate, truncate, exceeded);
+        }
+        printf("%s: read only=%d\n", path, ftruncate(only_read, 0) ? errno : 0);
+        if (fd < 0 || setrlimit(RLIMIT_FSIZE, &size)) _exit(2);
+        const int lengths[] = {1, 4, 100};
+        for (int i = 0; i < 3; i++) {
+            exceeded = 0;
+            int allocate = fallocate(fd, 0, 0, lengths[i]) ? errno : 0;
+            int first = exceeded;
+            exceeded = 0;
+            int truncate = ftruncate(fd, lengths[i]) ? errno : 0;
+            printf("%s %d: fallocate=%d signal=%d ftruncate=%d signal=%d\n", path, lengths[i], allocate, first,
+                   truncate, exceeded);
+        }
+        fflush(stdout);
+        _exit(0);
+    }
+    int status = -1;
+    waitpid(child, &status, 0);
+    printf("sized: child=%d\n", status);
+}
+
 int main(void) {
     /* /proc/sys/net is a network namespace's, which the emulator's first one
        without a network has none of. */
@@ -89,6 +176,11 @@ int main(void) {
     ask("euid root", 1000, 0, 0);
     ask("ruid root", 0, 1000, 1000);
     ask("user", 1000, 1000, 1000);
+    ask_open("drop_caches", open("/proc/sys/vm/drop_caches", O_WRONLY | O_CLOEXEC));
+    ask_open("ostype", open("/proc/sys/kernel/ostype", O_RDONLY | O_CLOEXEC));
+    ask_left();
+    sized("/proc/sys/kernel/shmmax");
+    sized("/proc/self/comm");
     const rlim_t limits[] = {0, 1, 4};
     for (int i = 0; i < 3; i++) {
         limited("/proc/sys/kernel/shmmax", NULL, limits[i]);

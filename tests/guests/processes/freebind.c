@@ -1,0 +1,306 @@
+/* IP_FREEBIND, IP_TRANSPARENT, their IPv6 forms and ip_nonlocal_bind of IPv4
+   and IPv6: the values they take and who may set them; which addresses that
+   are not the machine's a socket may then bind; what one so bound sends and
+   connects as; and that it hears once the address is there. In a network
+   namespace of its own (so as root), whose lo it brings up; its last rows
+   run as nobody. */
+#define _GNU_SOURCE
+#include <arpa/inet.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <net/if.h>
+#include <netinet/in.h>
+#include <poll.h>
+#include <sched.h>
+#include <stdio.h>
+#include <string.h>
+#include <sys/ioctl.h>
+#include <sys/socket.h>
+#include <sys/stat.h>
+#include <sys/wait.h>
+#include <unistd.h>
+
+#ifndef IPV6_TRANSPARENT
+#define IPV6_TRANSPARENT 75
+#endif
+#ifndef IPV6_FREEBIND
+#define IPV6_FREEBIND 78
+#endif
+#define FILE4 "/proc/sys/net/ipv4/ip_nonlocal_bind"
+#define FILE6 "/proc/sys/net/ipv6/ip_nonlocal_bind"
+
+static long result(long r) { return r < 0 ? -errno : r; }
+static long set(int fd, int level, int name, int value) {
+    return result(setsockopt(fd, level, name, &value, sizeof value));
+}
+static int get(int fd, int level, int name) {
+    int value = -99;
+    socklen_t size = sizeof value;
+    return getsockopt(fd, level, name, &value, &size) < 0 ? -errno : value;
+}
+static socklen_t address(struct sockaddr_storage *to, const char *text, int port) {
+    struct sockaddr_in *v4 = (void *)to;
+    struct sockaddr_in6 *v6 = (void *)to;
+    memset(to, 0, sizeof *to);
+    if (inet_pton(AF_INET, text, &v4->sin_addr) == 1) {
+        v4->sin_family = AF_INET;
+        v4->sin_port = htons((unsigned short)port);
+        return sizeof *v4;
+    }
+    inet_pton(AF_INET6, text, &v6->sin6_addr);
+    v6->sin6_family = AF_INET6;
+    v6->sin6_port = htons((unsigned short)port);
+    return sizeof *v6;
+}
+static void name(const char *label, const struct sockaddr_storage *of) {
+    char text[INET6_ADDRSTRLEN] = "";
+    const struct sockaddr_in *v4 = (const void *)of;
+    const struct sockaddr_in6 *v6 = (const void *)of;
+    if (of->ss_family == AF_INET) inet_ntop(AF_INET, &v4->sin_addr, text, sizeof text);
+    if (of->ss_family == AF_INET6) inet_ntop(AF_INET6, &v6->sin6_addr, text, sizeof text);
+    printf("%s %s", label, text);
+}
+static long bind_to(int fd, const char *text, int port) {
+    struct sockaddr_storage to;
+    socklen_t size = address(&to, text, port);
+    return result(bind(fd, (void *)&to, size));
+}
+static int bound_port(int fd) {
+    struct sockaddr_storage own;
+    socklen_t size = sizeof own;
+    getsockname(fd, (void *)&own, &size);
+    return ntohs(((struct sockaddr_in *)&own)->sin_port);
+}
+static void file(const char *path, const char *value) {
+    char text[16] = "";
+    int fd = open(path, O_RDWR);
+    if (fd < 0) {
+        printf("%s: %d\n", path, -errno);
+        return;
+    }
+    if (value) printf("%s: \"%s\" %ld", path, value, result(write(fd, value, strlen(value))));
+    else printf("%s:", path);
+    long n = result(pread(fd, text, sizeof text - 1, 0));
+    printf(" reads %ld %s", n, n > 0 ? text : "\n");
+    close(fd);
+}
+static void put(const char *path, const char *value) {
+    int fd = open(path, O_WRONLY);
+    if (fd >= 0) write(fd, value, 1), close(fd);
+}
+
+/* An option's values, through each level and length. */
+static void values(int family, int type) {
+    int fd = socket(family, type, 0);
+    printf("values, family %d type %d:", family, type);
+    printf(" freebind %d", get(fd, IPPROTO_IP, IP_FREEBIND));
+    printf(" transparent %d\n", get(fd, IPPROTO_IP, IP_TRANSPARENT));
+    static const int options[][2] = {{IPPROTO_IP, IP_FREEBIND},
+                                     {IPPROTO_IP, IP_TRANSPARENT},
+                                     {IPPROTO_IPV6, IPV6_FREEBIND},
+                                     {IPPROTO_IPV6, IPV6_TRANSPARENT}};
+    static const int tried[] = {1, 0, 2, -1};
+    for (int o = 0; o < 4; o++) {
+        int level = options[o][0], option = options[o][1];
+        printf("  %d,%d:", level, option);
+        for (int i = 0; i < 4; i++) {
+            printf(" %d", tried[i]);
+            printf("=%ld", set(fd, level, option, tried[i]));
+            printf(",%d", get(fd, level, option));
+        }
+        printf(" shared %d", get(fd, IPPROTO_IP, option == IPV6_TRANSPARENT ? IP_TRANSPARENT : IP_FREEBIND));
+        int zero = 0;
+        printf(" one byte %ld", result(setsockopt(fd, level, option, &zero, 1)));
+        printf(",%d", get(fd, level, option));
+        printf(" none %ld\n", result(setsockopt(fd, level, option, &zero, 0)));
+        set(fd, level, option, 0);
+    }
+    close(fd);
+}
+
+/* Which addresses each way lets a socket bind. */
+static const char *ways[] = {"no way", "freebind", "transparent", "the file"};
+static void open_way(int fd, int way, int on) {
+    if (way == 1) set(fd, IPPROTO_IP, IP_FREEBIND, on);
+    if (way == 2) set(fd, IPPROTO_IP, IP_TRANSPARENT, on);
+    if (way == 3) put(FILE4, on ? "1" : "0"), put(FILE6, on ? "1" : "0");
+}
+static void binds(int type) {
+    static const char *v4[] = {"192.0.2.1", "255.255.255.255", "127.255.255.255", "224.0.0.9", "0.1.2.3", "240.0.0.1"};
+    static const char *v6[] = {"2001:db8::1", "fe80::1", "ff02::9", "::ffff:192.0.2.1", "::ffff:224.0.0.9", "::2"};
+    for (int way = 0; way < 4; way++) {
+        printf("binds, type %d, %s:", type, ways[way]);
+        for (int i = 0; i < 12; i++) {
+            int fd = socket(i < 6 ? AF_INET : AF_INET6, type, 0);
+            open_way(fd, way, 1);
+            printf(" %ld", bind_to(fd, i < 6 ? v4[i] : v6[i - 6], 0));
+            open_way(fd, way, 0);
+            close(fd);
+        }
+        printf("\n");
+    }
+    /* One file is its own version's alone, but for a mapped address. */
+    for (int which = 0; which < 2; which++) {
+        put(which ? FILE6 : FILE4, "1");
+        printf("binds, type %d, %s alone:", type, which ? "IPv6's" : "IPv4's");
+        static const char *each[] = {"192.0.2.1", "2001:db8::1", "::ffff:192.0.2.1"};
+        for (int i = 0; i < 3; i++) {
+            int fd = socket(i ? AF_INET6 : AF_INET, type, 0);
+            printf(" %ld", bind_to(fd, each[i], 0));
+            close(fd);
+        }
+        printf("\n");
+        put(which ? FILE6 : FILE4, "0");
+    }
+    /* A device named in the address, and a link-local one. */
+    for (int way = 0; way < 3; way++) {
+        struct sockaddr_storage to;
+        socklen_t size = address(&to, "fe80::1", 0);
+        ((struct sockaddr_in6 *)&to)->sin6_scope_id = if_nametoindex("lo");
+        int fd = socket(AF_INET6, type, 0);
+        open_way(fd, way, 1);
+        printf("fe80::1%%lo, type %d, %s: %ld", type, ways[way], result(bind(fd, (void *)&to, size)));
+        ((struct sockaddr_in6 *)&to)->sin6_scope_id = 99;
+        close(fd);
+        fd = socket(AF_INET6, type, 0);
+        open_way(fd, way, 1);
+        printf(" %%99 %ld\n", result(bind(fd, (void *)&to, size)));
+        close(fd);
+    }
+}
+
+/* What one bound to an address not the machine's sends as. */
+static void sends(const char *from, const char *to) {
+    struct sockaddr_storage there, whose;
+    int v6 = strchr(to, ':') != NULL, family = v6 ? AF_INET6 : AF_INET;
+    socklen_t size = address(&there, to, 0);
+    int r = socket(family, SOCK_DGRAM, 0);
+    bind(r, (void *)&there, size);
+    size = address(&there, to, bound_port(r));
+    for (int way = 1; way < 4; way++) {
+        int s = socket(family, SOCK_DGRAM, 0);
+        open_way(s, way, 1);
+        long b = bind_to(s, from, 0);
+        printf("sends from %s, %s: bind %ld", from, ways[way], b);
+        printf(" send %ld", result(sendto(s, "x", 1, 0, (void *)&there, size)));
+        printf(" connect %ld", result(connect(s, (void *)&there, size)));
+        printf(" send %ld", result(send(s, "y", 1, 0)));
+        for (;;) {
+            char byte = 0;
+            struct pollfd p = {r, POLLIN, 0};
+            socklen_t n = sizeof whose;
+            if (poll(&p, 1, 50) != 1) break;
+            recvfrom(r, &byte, 1, 0, (void *)&whose, &n);
+            printf(" came %c", byte);
+            name(" from", &whose);
+        }
+        /* Turned off once bound. */
+        open_way(s, way, 0);
+        printf(" then %ld\n", result(send(s, "z", 1, 0)));
+        poll(NULL, 0, 20);
+        while (recv(r, &whose, 1, MSG_DONTWAIT) > 0) printf("  and came\n");
+        close(s);
+    }
+    close(r);
+    /* A connection. */
+    int l = socket(family, SOCK_STREAM, 0);
+    address(&there, to, 0);
+    bind(l, (void *)&there, size);
+    listen(l, 4);
+    size = address(&there, to, bound_port(l));
+    for (int way = 1; way < 4; way++) {
+        int c = socket(family, SOCK_STREAM | SOCK_NONBLOCK, 0);
+        open_way(c, way, 1);
+        long b = bind_to(c, from, 0);
+        printf("connects from %s, %s: bind %ld", from, ways[way], b);
+        printf(" connect %ld", result(connect(c, (void *)&there, size)));
+        struct pollfd p = {l, POLLIN, 0};
+        printf(" accepts %d\n", poll(&p, 1, 50));
+        open_way(c, way, 0);
+        close(c);
+    }
+    close(l);
+}
+/* A listener and a datagram socket on an address that comes later. */
+static void later(void) {
+    int l = socket(AF_INET, SOCK_STREAM, 0), u = socket(AF_INET, SOCK_DGRAM, 0);
+    set(l, IPPROTO_IP, IP_FREEBIND, 1), set(u, IPPROTO_IP, IP_FREEBIND, 1);
+    printf("later: bind %ld", bind_to(l, "198.51.100.7", 0));
+    printf(" listen %ld", result(listen(l, 4)));
+    printf(" bind %ld", bind_to(u, "198.51.100.7", 0));
+    struct sockaddr_storage at, own;
+    socklen_t size = address(&at, "198.51.100.7", bound_port(l));
+    int c = socket(AF_INET, SOCK_STREAM, 0);
+    printf(" connect %ld", result(connect(c, (void *)&at, size)));
+    close(c);
+    struct ifreq ifr = {.ifr_name = "lo:1"};
+    address(&at, "198.51.100.7", 0);
+    memcpy(&ifr.ifr_addr, &at, sizeof ifr.ifr_addr);
+    int s = socket(AF_INET, SOCK_DGRAM, 0);
+    printf(" address %ld", result(ioctl(s, SIOCSIFADDR, &ifr)));
+    address(&at, "198.51.100.7", bound_port(l));
+    c = socket(AF_INET, SOCK_STREAM, 0);
+    printf(" connect %ld", result(connect(c, (void *)&at, size)));
+    int a = accept(l, NULL, NULL);
+    size = sizeof own;
+    getsockname(a, (void *)&own, &size);
+    name(" accepted at", &own);
+    printf(" freebind %d", get(a, IPPROTO_IP, IP_FREEBIND));
+    size = address(&at, "198.51.100.7", bound_port(u));
+    printf(" send %ld", result(sendto(s, "u", 1, 0, (void *)&at, size)));
+    char byte = '-';
+    recv(u, &byte, 1, 0);
+    printf(" came %c\n", byte);
+    /* A transparent listener's connections are transparent. */
+    int t = socket(AF_INET, SOCK_STREAM, 0);
+    set(t, IPPROTO_IP, IP_TRANSPARENT, 1);
+    size = address(&at, "127.0.0.1", 0);
+    bind(t, (void *)&at, size);
+    listen(t, 1);
+    size = address(&at, "127.0.0.1", bound_port(t));
+    int d = socket(AF_INET, SOCK_STREAM, 0);
+    connect(d, (void *)&at, size);
+    int e = accept(t, NULL, NULL);
+    printf("accepted: transparent %d", get(e, IPPROTO_IP, IP_TRANSPARENT));
+    printf(" freebind %d\n", get(e, IPPROTO_IP, IP_FREEBIND));
+    close(e), close(d), close(t), close(a), close(c), close(s), close(u), close(l);
+}
+
+int main(int argc, char **argv) {
+    if (argc < 2 || strcmp(argv[1], "freebind")) return 99;
+    setvbuf(stdout, NULL, _IOLBF, 0);
+    printf("unshare %ld", result(unshare(CLONE_NEWNET)));
+    int s = socket(AF_INET, SOCK_DGRAM, 0);
+    struct ifreq ifr = {.ifr_name = "lo", .ifr_flags = IFF_UP};
+    printf(" lo %ld\n", result(ioctl(s, SIOCSIFFLAGS, &ifr)));
+    close(s);
+    static const char *const written[] = {NULL, "1", "2", "255", "256", "-1", "x", "0"};
+    for (int i = 0; i < 8; i++) file(FILE4, written[i]);
+    for (int i = 0; i < 8; i++) file(FILE6, written[i]);
+    struct stat st = {0};
+    printf("stat %ld", result(stat(FILE4, &st)));
+    printf(" mode %o\n", (unsigned)st.st_mode);
+    for (int family = 0; family < 2; family++) {
+        values(family ? AF_INET6 : AF_INET, SOCK_STREAM);
+        values(family ? AF_INET6 : AF_INET, SOCK_DGRAM);
+    }
+    binds(SOCK_STREAM), binds(SOCK_DGRAM);
+    sends("192.0.2.1", "127.0.0.1");
+    sends("2001:db8::1", "::1");
+    later();
+    fflush(stdout);
+    pid_t child = fork();
+    if (child == 0) {
+        setgid(65534), setuid(65534);
+        printf("as nobody:\n");
+        values(AF_INET, SOCK_DGRAM), values(AF_INET6, SOCK_DGRAM);
+        int fd = socket(AF_INET, SOCK_DGRAM, 0);
+        printf("wrong length %ld", result(setsockopt(fd, IPPROTO_IP, IP_TRANSPARENT, "\1", 0)));
+        printf(" %ld", result(setsockopt(fd, IPPROTO_IP, IP_TRANSPARENT, "\1", 1)));
+        set(fd, IPPROTO_IP, IP_FREEBIND, 1);
+        printf(" bind %ld\n", bind_to(fd, "192.0.2.1", 0));
+        _exit(0);
+    }
+    waitpid(child, NULL, 0);
+    return 0;
+}

@@ -259,7 +259,8 @@ impl Directory {
 /// ([`crate::netconf`]): `ipv4/fib_multipath_hash_seed`, and each family's
 /// `fib_multipath_hash_policy` and `fib_multipath_hash_fields`
 /// ([`crate::multipath`]), `ipv4/fib_multipath_use_neigh`, `ipv4/ip_forward` (`all`'s forwarding),
-/// `ipv4/ip_default_ttl`, `ipv4/tcp_notsent_lowat`, `ipv4/tcp_shrink_window`,
+/// `ipv4/ip_default_ttl`, `ip_nonlocal_bind` of `ipv4` and of `ipv6`,
+/// `ipv4/tcp_notsent_lowat`, `ipv4/tcp_shrink_window`,
 /// `ipv6/auto_flowlabels`, ICMP's limits
 /// ([`crate::inet::icmp_limit`]: `ipv4/icmp_msgs_burst`,
 /// `icmp_msgs_per_sec`, `icmp_ratelimit` and `icmp_ratemask`, and
@@ -284,6 +285,8 @@ pub(crate) enum Net {
     AutoFlowlabels,
     /// IPv4's `ip_default_ttl`.
     DefaultTtl,
+    /// `ip_nonlocal_bind`, IPv6's where `true`.
+    NonlocalBind(bool),
     /// `tcp_notsent_lowat`.
     NotsentLowat,
     /// `icmp_ratelimit`, IPv6's `icmp/ratelimit` where `true`.
@@ -1461,6 +1464,8 @@ fn net_entry(rest: &[u8], network: &crate::inet::Network) -> Option<Entry> {
         b"/ipv6/fib_multipath_hash_fields" => return Some(Entry::Net(Net::HashFields(true))),
         b"/ipv6/fib_multipath_hash_policy" => return Some(Entry::Net(Net::HashPolicy(true))),
         b"/ipv4/ip_default_ttl" => return Some(Entry::Net(Net::DefaultTtl)),
+        b"/ipv4/ip_nonlocal_bind" => return Some(Entry::Net(Net::NonlocalBind(false))),
+        b"/ipv6/ip_nonlocal_bind" => return Some(Entry::Net(Net::NonlocalBind(true))),
         b"/ipv4/tcp_notsent_lowat" => return Some(Entry::Net(Net::NotsentLowat)),
         b"/ipv4/icmp_msgs_burst" => return Some(Entry::Net(Net::IcmpBurst)),
         b"/ipv4/icmp_msgs_per_sec" => return Some(Entry::Net(Net::IcmpPerSecond)),
@@ -1678,6 +1683,7 @@ fn entries_of(directory: Directory, network: Option<&crate::inet::Network>) -> V
             (b"icmp_ratemask", DT_REG),
             (b"ip_default_ttl", DT_REG),
             (b"ip_forward", DT_REG),
+            (b"ip_nonlocal_bind", DT_REG),
             (b"neigh", DT_DIR),
             (b"tcp_notsent_lowat", DT_REG),
             (b"tcp_shrink_window", DT_REG),
@@ -1688,6 +1694,7 @@ fn entries_of(directory: Directory, network: Option<&crate::inet::Network>) -> V
             (b"fib_multipath_hash_fields", DT_REG),
             (b"fib_multipath_hash_policy", DT_REG),
             (b"icmp", DT_DIR),
+            (b"ip_nonlocal_bind", DT_REG),
             (b"neigh", DT_DIR),
         ],
         Directory::Icmp6 => vec![(b"ratelimit", DT_REG), (b"ratemask", DT_REG)],
@@ -1878,6 +1885,7 @@ fn child(
             b"icmp_ratelimit" => Some(Entry::Net(Net::IcmpRatelimit(false))),
             b"icmp_ratemask" => Some(Entry::Net(Net::IcmpRatemask)),
             b"ip_forward" => Some(Entry::Net(Net::IpForward)),
+            b"ip_nonlocal_bind" => Some(Entry::Net(Net::NonlocalBind(false))),
             b"neigh" => dir(Directory::Neigh(false)),
             b"tcp_shrink_window" => Some(Entry::Net(Net::ShrinkWindow)),
             _ => None,
@@ -1888,6 +1896,7 @@ fn child(
             b"fib_multipath_hash_fields" => Some(Entry::Net(Net::HashFields(true))),
             b"fib_multipath_hash_policy" => Some(Entry::Net(Net::HashPolicy(true))),
             b"icmp" => dir(Directory::Icmp6),
+            b"ip_nonlocal_bind" => Some(Entry::Net(Net::NonlocalBind(true))),
             b"neigh" => dir(Directory::Neigh(true)),
             _ => None,
         },
@@ -2504,6 +2513,7 @@ fn net_line(network: &crate::inet::Network, file: Net) -> Vec<u8> {
         Net::ShrinkWindow => u32::from(addresses.shrink_window.load(Ordering::SeqCst)),
         Net::AutoFlowlabels => u32::from(addresses.auto_flowlabels6),
         Net::DefaultTtl => u32::from(addresses.default_ttl4),
+        Net::NonlocalBind(v6) => u32::from(addresses.nonlocal_bind[usize::from(v6)]),
         Net::NotsentLowat => addresses.notsent_lowat.load(Ordering::SeqCst),
         _ => {
             drop(addresses);
@@ -2567,6 +2577,7 @@ fn net_value(network: &crate::inet::Network, file: Net) -> i32 {
         | Net::ShrinkWindow
         | Net::AutoFlowlabels
         | Net::DefaultTtl
+        | Net::NonlocalBind(_)
         | Net::NotsentLowat
         | Net::IcmpRatelimit(_)
         | Net::IcmpRatemask
@@ -2592,6 +2603,7 @@ fn net_value(network: &crate::inet::Network, file: Net) -> i32 {
         | Net::ShrinkWindow
         | Net::AutoFlowlabels
         | Net::DefaultTtl
+        | Net::NonlocalBind(_)
         | Net::NotsentLowat
         | Net::Neigh(..) => 0,
         Net::IcmpRatelimit(_)
@@ -3132,6 +3144,16 @@ impl NetFile {
                     .store(value, Ordering::SeqCst);
                 // A connection's poll looks at it.
                 self.hub.all_changed();
+                advance(position, taken)
+            }
+            // `proc_dou8vec_minmax` with no bounds: 0 to 255.
+            Net::NonlocalBind(v6) => {
+                if *position != 0 {
+                    return advance(position, buf.len());
+                }
+                let (value, taken) = parse_unsigned(buf)?;
+                let value = u8::try_from(value).map_err(|_| Errno::EINVAL)?;
+                self.network.addresses().nonlocal_bind[usize::from(v6)] = value;
                 advance(position, taken)
             }
             // `proc_dou8vec_minmax`, 1 to 255.
@@ -4364,7 +4386,7 @@ mod tests {
         );
         assert_eq!(names(Directory::NeighOf(false, None)).len(), 2 + 21);
         assert_eq!(names(Directory::NeighOf(true, lo)).len(), 2 + 17);
-        assert_eq!(names(Directory::Ipv4)[13], b"neigh");
+        assert_eq!(names(Directory::Ipv4)[14], b"neigh");
         let write = |file, text: &[u8], position: u64| {
             let file = NetFile {
                 file,
@@ -4558,6 +4580,8 @@ mod tests {
             Net::ShrinkWindow,
             Net::AutoFlowlabels,
             Net::DefaultTtl,
+            Net::NonlocalBind(false),
+            Net::NonlocalBind(true),
             Net::NotsentLowat,
         ] {
             let net = NetFile {

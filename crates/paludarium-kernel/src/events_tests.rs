@@ -5388,6 +5388,92 @@ fn tcp_info_has_the_scale_each_end_s_buffer_gave() {
         }
     }
 }
+/// A socket may bind an address its namespace does not have with
+/// `IP_FREEBIND`, `IP_TRANSPARENT` or `ip_nonlocal_bind`. An IPv4 one sends
+/// from it only when transparent, else `ENETUNREACH`; nothing answers a
+/// connection from it, which times out.
+#[test]
+fn a_socket_binds_an_address_that_is_not_here_when_asked() {
+    let mut f = network_fixture(&[]);
+    let call = |f: &mut Fixture, number: u64, given: &[u64]| {
+        let mut args = [0; 6];
+        args[..given.len()].copy_from_slice(given);
+        f.ret(number, args)
+    };
+    let set = |f: &mut Fixture, fd: u64, level: u64, name: u64, value: i32, len: u64| {
+        f.mem
+            .write(GuestAddr(DATA + 0x200), &value.to_le_bytes())
+            .unwrap();
+        call(f, 54, &[fd, level, name, DATA + 0x200, len])
+    };
+    let away = |f: &mut Fixture, fd: u64| {
+        inet_address(f, DATA + 0x100, [192, 0, 2, 1], 0);
+        call(f, 49, &[fd, DATA + 0x100, 16])
+    };
+    let error = |n: i32| Errno(n).to_syscall_return();
+    // IPv6's options are IPv4's, and take an `int`; IPv4's take a byte.
+    let six = call(&mut f, 41, &[10, 2]);
+    for (ipv6, ipv4) in [(78, 15), (75, 19)] {
+        assert_eq!(set(&mut f, six, 41, ipv6, -1, 4), 0);
+        assert_eq!(int_option(&mut f, six, 0, ipv4), (0, 1));
+        assert_eq!(set(&mut f, six, 41, ipv6, 0, 1), error(22));
+        assert_eq!(set(&mut f, six, 0, ipv4, 0, 0), error(22));
+        assert_eq!(set(&mut f, six, 0, ipv4, 0, 1), 0);
+        assert_eq!(int_option(&mut f, six, 41, ipv6), (0, 0));
+    }
+    let four = call(&mut f, 41, &[2, 2]);
+    assert_eq!(set(&mut f, four, 41, 78, 1, 4), error(92));
+    assert_eq!(away(&mut f, four), error(99));
+
+    // The namespace's file lets any socket, and says so.
+    let path = b"/proc/sys/net/ipv4/ip_nonlocal_bind\0";
+    assert_eq!(read_file(&mut f, path), "0\n");
+    for (value, bound) in [(&b"1\n"[..], 0), (b"0\n", error(99))] {
+        f.mem.write(GuestAddr(DATA), path).unwrap();
+        let file = call(&mut f, 257, &[-100i64 as u64, DATA, 1]);
+        f.mem.write(GuestAddr(DATA + 0x800), value).unwrap();
+        assert_eq!(call(&mut f, 1, &[file, DATA + 0x800, 2]), 2);
+        assert_eq!(call(&mut f, 3, &[file]), 0);
+        let socket = call(&mut f, 41, &[2, 2]);
+        assert_eq!(away(&mut f, socket), bound);
+    }
+
+    // What is sent from there, to a socket that is here.
+    let receiver = call(&mut f, 41, &[2, 2]);
+    inet_address(&f, DATA + 0x100, [127, 0, 0, 1], 0);
+    assert_eq!(call(&mut f, 49, &[receiver, DATA + 0x100, 16]), 0);
+    let name = name_of(&mut f, 51, receiver);
+    let port = u16::from_be_bytes([name[2], name[3]]);
+    for (option, sent) in [(15, error(101)), (19, 1)] {
+        let socket = call(&mut f, 41, &[2, 2]);
+        assert_eq!(set(&mut f, socket, 0, option, 1, 4), 0);
+        assert_eq!(away(&mut f, socket), 0);
+        inet_address(&f, DATA + 0x100, [127, 0, 0, 1], port);
+        assert_eq!(
+            call(&mut f, 44, &[socket, DATA, 1, 0, DATA + 0x100, 16]),
+            sent
+        );
+    }
+    f.mem
+        .write(GuestAddr(DATA + 0x300), &16u32.to_le_bytes())
+        .unwrap();
+    let from = [receiver, DATA + 0x1000, 8, 0x40, DATA + 0x400, DATA + 0x300];
+    assert_eq!(call(&mut f, 45, &from), 1);
+    let mut whose = [0; 8];
+    f.mem.read(GuestAddr(DATA + 0x400), &mut whose).unwrap();
+    assert_eq!(whose[4..], [192, 0, 2, 1]);
+
+    // A connection from there: its answer goes elsewhere.
+    let (listener, port) = loopback_listener(&mut f, 8);
+    for (option, connected) in [(15, error(101)), (19, error(115))] {
+        let client = call(&mut f, 41, &[2, 1 | 0o4000]);
+        assert_eq!(set(&mut f, client, 0, option, 1, 4), 0);
+        assert_eq!(away(&mut f, client), 0);
+        inet_address(&f, DATA + 0x100, [127, 0, 0, 1], port);
+        assert_eq!(call(&mut f, 42, &[client, DATA + 0x100, 16]), connected);
+        assert_eq!(readable(&mut f, listener) & 1, 0);
+    }
+}
 /// A loopback receiver whose `SO_RCVBUF` is made smaller keeps the window
 /// it offered, as Linux does with `tcp_shrink_window` at 0: what then
 /// comes past its room is dropped (`TCPRcvQDrop`) and sent again, and all

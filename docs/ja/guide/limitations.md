@@ -179,7 +179,8 @@ paludarium は、まだ若いプロジェクトです。次のことは、今は
   値を書くと、4 つのどれも設定しません（242bac52294e）。7.0 ではその前の値を設定します。
   符号なしの `int` の sysctl（`fs.nr_open`、`fs.pipe-max-size`、`fib_multipath_hash_seed`、
   `fib_multipath_hash_policy`、`fib_multipath_hash_fields`、`fib_multipath_use_neigh`、
-  `tcp_shrink_window`、`tcp_notsent_lowat`、`auto_flowlabels`、`ip_default_ttl`）への書き込みは、
+  `tcp_shrink_window`、`tcp_notsent_lowat`、`auto_flowlabels`、`ip_default_ttl`、
+  `ip_nonlocal_bind`）への書き込みは、
   読んだバイト数を返し、ファイルの位置をその後ろへ進めます（b96b5c6708ea）。7.0 では書いた長さを
   すべて返し、位置を動かしません。
   `icmp_ratelimit` と IPv6 の `icmp/ratelimit` は、負の値を書いたとおりに読み返し（e955f14fa846）、`INT_MAX` を
@@ -2771,7 +2772,7 @@ paludarium は、まだ若いプロジェクトです。次のことは、今は
   ほかでは、`/proc/sys/net` にあるのは、`ip_forward`、`core` の 4 つのバッファーのファイル、
   `fib_multipath_hash_seed`、`fib_multipath_hash_policy`、`fib_multipath_hash_fields`、
   `fib_multipath_use_neigh`、`tcp_shrink_window`、`tcp_notsent_lowat`、`auto_flowlabels`、
-  `ip_default_ttl`、`ipv4/neigh` と `ipv6/neigh` の近隣の表のパラメーター、ICMP の制限（`icmp_msgs_per_sec` と
+  `ip_default_ttl`、`ip_nonlocal_bind`、`ipv4/neigh` と `ipv6/neigh` の近隣の表のパラメーター、ICMP の制限（`icmp_msgs_per_sec` と
   `icmp_msgs_burst` の初めの値は Linux master の 10000 で、7.0 では 1000 と 50 です。差分テストは 7.0 で
   動くので、単体テストで確かめます）と、`all`、`default`、`lo`、veth の端の
   `forwarding`、`rp_filter`、`accept_dad`、`disable_ipv6`、`hop_limit` だけで、Linux にはもっとたくさんあります。

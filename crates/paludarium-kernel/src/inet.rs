@@ -3870,6 +3870,12 @@ struct Options {
     /// address other than a group goes out through where the socket has
     /// none of its own, 0 for none.
     unicast4: u32,
+    /// `IP_FREEBIND` and `IP_TRANSPARENT`, and IPv6's, which are the same:
+    /// it may bind an address its namespace does not have
+    /// ([`InetSocket::binds_any`]), and, transparent, send to an IPv4
+    /// address from one.
+    freebind: bool,
+    transparent: bool,
     /// `IP_MULTICAST_TTL`, `IP_MULTICAST_LOOP` (whether an IPv4 socket's
     /// datagram to a group comes back here) and `IP_MULTICAST_ALL` (whether
     /// it takes the groups the devices are in for other sockets).
@@ -4040,6 +4046,8 @@ impl Default for Options {
             unicast_device: 0,
             multicast4: (0, Ipv4Addr::UNSPECIFIED),
             unicast4: 0,
+            freebind: false,
+            transparent: false,
             multicast_ttl: 1,
             multicast_loop: true,
             multicast_all: true,
@@ -5696,7 +5704,7 @@ impl InetSocket {
                     if plain_to.is_ipv4()
                         && let Some(bound) = s.bound
                     {
-                        self.mapped_source(bound)?;
+                        self.checked_source(bound, &options)?;
                     }
                     // `ip_route_connect`, `tcp_v6_connect`: one with no port
                     // of its own yet hashes a random one
@@ -5753,6 +5761,18 @@ impl InetSocket {
                     let opened = match dest {
                         Dest::Here(to) => self.open_loopback(&mut s, to, &options)?,
                         Dest::Rejected => Some(self.open_rejected(&mut s, plain_to, &options)?),
+                        // The host has no such address: nothing answers.
+                        Dest::Away if self.bound_elsewhere(&s) => {
+                            let bound = s.bound;
+                            let from = self.loopback_source(&mut s, plain_to, &options)?;
+                            let ends = Ends {
+                                to: plain_to,
+                                from,
+                                bound,
+                            };
+                            let failing = (SYN_TIMEOUT, ETIMEDOUT);
+                            Some(self.unanswered(ends, &options, failing, (None, false, None)))
+                        }
                         Dest::Away => None,
                         // `tcp_v4_connect` takes no broadcast or multicast
                         // route, and `tcp_v6_connect` no multicast address.
@@ -6058,7 +6078,7 @@ impl InetSocket {
     ) -> Result<u64, Errno> {
         let to = SocketAddr::new(plain(address.ip()), address.port());
         if to.is_ipv4() {
-            self.mapped_source(bound)?;
+            self.checked_source(bound, options)?;
         }
         // Bound to a broadcast or multicast address, the socket keeps it as
         // its name, which takes the datagrams (`__ip4_datagram_connect`
@@ -6160,18 +6180,28 @@ impl InetSocket {
     /// multicast address has: `__inet6_bind` keeps that address as
     /// `inet_saddr`, where IPv4's `inet_bind` drops it. So the limited
     /// broadcast address and a group are `EINVAL`, and a subnet's
-    /// broadcast address, which no device has, `ENETUNREACH`.
-    fn mapped_source(&self, bound: SocketAddr) -> Result<(), Errno> {
+    /// broadcast address, which no device has, `ENETUNREACH`. So is any
+    /// other address the namespace does not have, of an IPv4 socket too,
+    /// unless it is transparent (`FLOWI_FLAG_ANYSRC`).
+    fn checked_source(&self, bound: SocketAddr, options: &Options) -> Result<(), Errno> {
         let IpAddr::V4(ip) = bound.ip() else {
             return Ok(());
         };
+        let now = self.now();
+        if !options.transparent
+            && !ip.is_unspecified()
+            && !self.network.broadcast4(ip, now)
+            && !self.network.addresses_at(now).is_local4(ip)
+        {
+            return Err(ENETUNREACH);
+        }
         if self.family != Family::V6 {
             return Ok(());
         }
         if ip.is_broadcast() || ip.is_multicast() {
             return Err(Errno::EINVAL);
         }
-        if self.network.subnet_broadcast4(ip, self.now()) {
+        if !options.transparent && self.network.subnet_broadcast4(ip, now) {
             return Err(ENETUNREACH);
         }
         Ok(())
@@ -6596,7 +6626,13 @@ impl InetSocket {
             && bytes.len() <= 65_535
             && let Some(bound) = s.bound
         {
-            self.mapped_source(bound)?;
+            // One sent as connected goes by the route `connect` found, though
+            // the socket is no longer transparent.
+            let found = Options {
+                transparent: options.transparent || connected,
+                ..options
+            };
+            self.checked_source(bound, &found)?;
         }
         // Then sendmsg's control messages, by the destination's family
         // (`udp_sendmsg`, `udpv6_sendmsg`).
@@ -7053,6 +7089,11 @@ impl InetSocket {
                 // goes back out through it, and which only a socket
                 // connected there, or asking for errors, learns of
                 // (`__udp4_lib_err`).
+                // To an address this namespace does not have, it goes
+                // nowhere here.
+                if self.bound_elsewhere(&self.lock()) {
+                    return Ok(bytes.len());
+                }
                 self.network.output(from.ip(), now);
                 self.network
                     .count(lo, &[frames::unreachable(v6, bytes.len(), 0)]);
@@ -7071,6 +7112,10 @@ impl InetSocket {
             // The host carries it: its kernel holds the pages.
             if fault.is_some() {
                 return Err(Errno::EFAULT);
+            }
+            // From an address that is not here, its answer goes elsewhere.
+            if !corks && self.bound_elsewhere(&s) {
+                return Ok(bytes.len());
             }
             let v6 = plain(to.ip()).is_ipv6();
             if corks {
@@ -7641,11 +7686,30 @@ impl InetSocket {
         }
         self.landlock_port(c)
     }
+    /// Whether a socket of `options` may bind an address its namespace does
+    /// not have (`inet_can_nonlocal_bind`, `ipv6_can_nonlocal_bind`): with
+    /// `IP_FREEBIND`, `IP_TRANSPARENT` or `ip_nonlocal_bind`, of IPv6 for an
+    /// address that is not IPv4-mapped.
+    fn binds_any(&self, options: &Options, v6: bool) -> bool {
+        options.freebind
+            || options.transparent
+            || self.network.addresses().nonlocal_bind[usize::from(v6)] != 0
+    }
+    /// Whether `s` is bound to an address its namespace does not have: what
+    /// answers it goes elsewhere.
+    fn bound_elsewhere(&self, s: &State) -> bool {
+        let now = self.now();
+        s.bound.is_some_and(|bound| match plain(bound.ip()) {
+            ip if ip.is_unspecified() || s.device_source => false,
+            IpAddr::V4(ip) => !self.network.addresses_at(now).is_local4(ip),
+            ip @ IpAddr::V6(_) => !ip.is_multicast() && !self.network.is_local(ip, now),
+        })
+    }
     /// `bind` of a TCP or UDP socket, with Linux's checks in its order
     /// (`__inet_bind`, `__inet6_bind`). The guest's own addresses are the
     /// loopback's and the unspecified one, and the IPv4 multicast and
-    /// broadcast ones Linux takes too; any other is `EADDRNOTAVAIL`. Port 0
-    /// takes an ephemeral port, and one below [`FIRST_OPEN_PORT`] needs
+    /// broadcast ones Linux takes too; any other is `EADDRNOTAVAIL`, unless
+    /// the socket may bind any ([`Self::binds_any`]). Port 0 takes an ephemeral port, and one below [`FIRST_OPEN_PORT`] needs
     /// `CAP_NET_BIND_SERVICE` in the network namespace's user namespace
     /// (`may_serve`), or is `EACCES`.
     fn bind(&self, raw: &[u8], may_serve: bool) -> Result<u64, Errno> {
@@ -7655,7 +7719,9 @@ impl InetSocket {
         let taken = |s: &State| s.bound.is_some() || s.stream.is_some();
         // The addresses the loopback's routes have, which IPv4's local
         // routes keep while it is down.
-        let own = |ip: Ipv4Addr| self.network.bindable(IpAddr::V4(ip), self.now());
+        let any = |v6| self.binds_any(&options, v6);
+        let (any4, any6) = (any(false), any(true));
+        let own = |ip: Ipv4Addr| any4 || self.network.bindable(IpAddr::V4(ip), self.now());
         let address = match self.family {
             Family::V4 => {
                 if raw.len() < 16 {
@@ -7730,7 +7796,9 @@ impl InetSocket {
                         Err(Errno::EINVAL)
                     } else if device != 0 && !self.network.has_device(device) {
                         Err(ENODEV)
-                    } else if ip.is_multicast() || self.network.bindable6_on(ip, device, self.now())
+                    } else if any6
+                        || ip.is_multicast()
+                        || self.network.bindable6_on(ip, device, self.now())
                     {
                         Ok(SocketAddr::from((ip, port)))
                     } else {
@@ -8808,8 +8876,9 @@ impl InetSocket {
         // To an anycast address, which takes it in by an anycast route,
         // TCP takes no connection and answers no reset: it asks for a
         // local route (`tcp_v6_conn_request`, `tcp_v6_send_reset`), so the
-        // handshake times out.
-        if self.network.anycast6(to.ip(), self.now()) {
+        // handshake times out. So does one from an address this namespace
+        // does not have, whose answers go elsewhere.
+        if self.network.anycast6(to.ip(), self.now()) || self.bound_elsewhere(s) {
             let bound = s.bound;
             let from = self.loopback_source(s, to, options)?;
             return Ok(Some(self.unanswered(
@@ -13271,6 +13340,30 @@ fn set_option(c: &mut Context<'_>, socket: &InetSocket, a: [u64; 6]) -> Result<u
             }
             options.unicast_device = index;
         }
+        // `IP_FREEBIND`, `IP_TRANSPARENT` and IPv6's of the same: any value
+        // but 0 sets it, for `IP_TRANSPARENT` with `CAP_NET_RAW` or
+        // `CAP_NET_ADMIN` (`EPERM`); then `EINVAL` for no bytes, or fewer
+        // than an `int`'s of IPv6's.
+        (0, 15 | 19) | (41, 75 | 78) if level == 0 || socket.family == Family::V6 => {
+            let (value, least) = if level == 0 {
+                (option4_int(c, at, len)?, 1)
+            } else {
+                (option6_int(c, at, len)?, 4)
+            };
+            let transparent = matches!(name, 19 | 75);
+            if transparent && value != 0 && !may_mark(c, socket) {
+                return Err(Errno::EPERM);
+            }
+            if (len as u32 as i32) < least {
+                return Err(Errno::EINVAL);
+            }
+            let mut options = socket.options();
+            if transparent {
+                options.transparent = value != 0;
+            } else {
+                options.freebind = value != 0;
+            }
+        }
         // `IP_UNICAST_IF` (`do_ip_setsockopt`), of both families and TCP's
         // too: an `int` exactly (`EINVAL` for another length), an index in
         // network byte order; 0 for none, else a device of the namespace
@@ -13792,6 +13885,10 @@ fn get_option(c: &mut Context<'_>, socket: &InetSocket, a: [u64; 6]) -> Result<u
                 (0, 49) => i32::from(options.multicast_all),
                 // `IP_UNICAST_IF`, in network byte order.
                 (0, 50) => i32::from_le_bytes(options.unicast4.to_be_bytes()),
+                (0, 15) => i32::from(options.freebind),
+                (0, 19) => i32::from(options.transparent),
+                (41, 78) if socket.family == Family::V6 => i32::from(options.freebind),
+                (41, 75) if socket.family == Family::V6 => i32::from(options.transparent),
                 (41, 26) if socket.family == Family::V6 => i32::from(options.v6_only),
                 // `IPV6_MULTICAST_IF`, and `IPV6_UNICAST_IF` in network byte
                 // order; `IPV6_PKTINFO` has no getsockopt (`ENOPROTOOPT`).

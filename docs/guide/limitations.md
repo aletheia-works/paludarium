@@ -209,8 +209,8 @@ still follow 7.0 and are moving to master
   that is an unsigned `int` (`fs.nr_open`, `fs.pipe-max-size`,
   `fib_multipath_hash_seed`, `fib_multipath_hash_policy`,
   `fib_multipath_hash_fields`, `fib_multipath_use_neigh`,
-  `tcp_shrink_window`, `tcp_notsent_lowat`, `auto_flowlabels` and
-  `ip_default_ttl`) returns the bytes it read and moves the file past them
+  `tcp_shrink_window`, `tcp_notsent_lowat`, `auto_flowlabels`,
+  `ip_nonlocal_bind` and `ip_default_ttl`) returns the bytes it read and moves the file past them
   (b96b5c6708ea), where 7.0 returns the whole write's length and leaves the
   file where it was; and `icmp_ratelimit` and IPv6's `icmp/ratelimit` read
   back a negative value as written
@@ -3467,7 +3467,8 @@ still follow 7.0 and are moving to master
   the four buffer files of `core`,
   `fib_multipath_hash_seed`, `fib_multipath_hash_policy`,
   `fib_multipath_hash_fields`, `fib_multipath_use_neigh`,
-  `tcp_shrink_window`, `tcp_notsent_lowat`, `auto_flowlabels`, `ip_default_ttl`, the
+  `tcp_shrink_window`, `tcp_notsent_lowat`, `auto_flowlabels`, `ip_default_ttl`,
+  `ip_nonlocal_bind`, the
   neighbour tables' parameters of `ipv4/neigh` and `ipv6/neigh`, ICMP's limits (whose
   `icmp_msgs_per_sec` and `icmp_msgs_burst` start at Linux master's 10000,
   where 7.0's start at 1000 and 50; unit tests check them, as the

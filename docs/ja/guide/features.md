@@ -6128,6 +6128,7 @@ io_uring に登録した personality と、ワーカーに渡した要求も資�
   `ipv6/conf/<デバイス>/accept_dad`、`disable_ipv6`、`forwarding`、`hop_limit`、
   `ipv4/fib_multipath_hash_seed`、`ipv4/fib_multipath_use_neigh`、`ipv4` と `ipv6` それぞれの
   `fib_multipath_hash_policy` と `fib_multipath_hash_fields`、`ipv4/ip_default_ttl`、
+  `ipv4` と `ipv6` それぞれの `ip_nonlocal_bind`、
   `ipv4/tcp_shrink_window`、`ipv4/tcp_notsent_lowat`、`ipv6/auto_flowlabels`、
   `ipv4/neigh/<デバイス>` と `ipv6/neigh/<デバイス>` の近隣の表のパラメーター、ICMP の制限の
   `ipv4/icmp_msgs_burst`、`icmp_msgs_per_sec`、
@@ -6188,6 +6189,9 @@ io_uring に登録した personality と、ワーカーに渡した要求も資�
     少ないバイトか、値なしで設定するとオフになり、accept したソケットは待ち受けのものを持ちます。
     connect したソケットのフィルターが見る相手のセグメントは、それぞれを送るときの相手のオプションと
     その名前空間の `auto_flowlabels` のとおりにラベルを持ちます（`ip6_xmit`）。
+  - `ip_nonlocal_bind` は 0 から 255 を取り（`proc_dou8vec_minmax`）、どの新しい名前空間でも 0 です。
+    ほかの値なら、その名前空間のソケットは `IP_FREEBIND` と同じく、名前空間にないアドレスにも
+    bind できます。IPv6 のものは、IPv4 射影でない IPv6 のアドレスに効きます。
   - `ip_default_ttl` は 1 から 255 を取り（`proc_dou8vec_minmax`）、どの新しい名前空間でも 64
     （`IPDEFTTL`）です。`IP_TTL` のないソケットが、`hoplimit` のメトリックのない経路で送る IPv4 の
     パケットの TTL で（`ip4_dst_hoplimit`）、そのソケットの `IP_TTL` が経路によらず読む値です。
@@ -8936,7 +8940,15 @@ io_uring に登録した personality と、ワーカーに渡した要求も資�
     （`ip6_dst_check`）まで、それを使います。ノードは、そこかそれより長いプレフィックスに経路が
     足されたとき、ホップが死んだとき、アドレスがなくなったとき、アドレスの重複検出が終わった
     ときに変わります。`SO_BINDTODEVICE`、`SO_BINDTOIFINDEX`、違う `IP_TOS` は、その経路を
-    捨てます。そのあとは、引いた経路を持ちます。`IP_UNICAST_IF` は、IPv4 と IPv6 の
+    捨てます。そのあとは、引いた経路を持ちます。`IP_FREEBIND` と `IP_TRANSPARENT`、それと同じものを
+    IPv6 のソケットで指す `IPV6_FREEBIND` と `IPV6_TRANSPARENT` は、どの値も（IPv4 のものは 1 バイトでも、
+    IPv6 のものは `int` で）取り、0 か 1 を読みます。`IP_TRANSPARENT` を入れるには `CAP_NET_RAW` か
+    `CAP_NET_ADMIN` が要ります（`EPERM`）。どちらかか `ip_nonlocal_bind` があれば、ソケットは
+    名前空間にないアドレスにも bind でき、そのアドレスができれば、そこへ来るものを受け取ります。
+    そうしたアドレスから IPv4 のソケットが送ったり接続したりできるのは `IP_TRANSPARENT` のときだけで
+    （ほかは `ENETUNREACH`）、IPv6 のソケットはいつでもできます。答えはそのアドレスへ行くので、そこからの
+    接続は時間切れになります。accept したソケットは、待ち受けソケットのオプションを持ちます。
+    `IP_UNICAST_IF` は、IPv4 と IPv6 の
     ソケットでも TCP のものでも、デバイスのインデックスをネットワークバイトオーダーで、
     ちょうど `int` の大きさで取り（ほかの長さは `EINVAL`、ないデバイスは
     `EADDRNOTAVAIL`）、0 ならなしです。デバイスに結び付いたソケットでは `EINVAL` です

@@ -1445,6 +1445,10 @@ pub(crate) struct Addresses {
     /// starts, not taken from another (`inet_init_net`). The TTL of a
     /// packet whose socket sets none (`ip4_dst_hoplimit`).
     pub default_ttl4: u8,
+    /// `ip_nonlocal_bind` of IPv4 and of IPv6, 0 to 255, 0 as a namespace
+    /// starts: with any other, its sockets may bind addresses it does not
+    /// have.
+    pub nonlocal_bind: [u8; 2],
     serials6: Serials6,
     /// The routes IPv4's lookups keep that `RTM_F_NOTIFY` has marked
     /// (`RTCF_NOTIFY`), until the cache goes ([`Self::flush4`]).
@@ -1594,6 +1598,7 @@ impl Addresses {
             shrink_window: std::sync::Arc::default(),
             auto_flowlabels6: 1,
             default_ttl4: 64,
+            nonlocal_bind: [0; 2],
         }
     }
     /// A packet goes out through the loopback to `next` at `now`, as

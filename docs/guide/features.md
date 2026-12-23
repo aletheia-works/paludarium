@@ -7293,7 +7293,8 @@ kernel.
   `hop_limit`, `ipv4/fib_multipath_hash_seed`,
   `ipv4/fib_multipath_use_neigh`, `fib_multipath_hash_policy` and
   `fib_multipath_hash_fields` of `ipv4` and of `ipv6`,
-  `ipv4/ip_default_ttl`, `ipv4/tcp_notsent_lowat`, `ipv4/tcp_shrink_window` and
+  `ipv4/ip_default_ttl`, `ip_nonlocal_bind` of `ipv4` and of `ipv6`,
+  `ipv4/tcp_notsent_lowat`, `ipv4/tcp_shrink_window` and
   `ipv6/auto_flowlabels`, the neighbour tables' parameters of
   `ipv4/neigh/<device>` and `ipv6/neigh/<device>`, and ICMP's limits:
   `ipv4/icmp_msgs_burst`, `icmp_msgs_per_sec`, `icmp_ratelimit` and
@@ -7367,6 +7368,10 @@ kernel.
     accepted socket has its listener's. A connected socket's filter sees
     its peer's segments labelled as the peer's option is when each goes,
     and its namespace's `auto_flowlabels` then (`ip6_xmit`).
+  - `ip_nonlocal_bind` takes 0 to 255 (`proc_dou8vec_minmax`), 0 in every
+    new namespace; with any other value the namespace's sockets may bind
+    addresses it does not have, as with `IP_FREEBIND`, IPv6's for the IPv6
+    addresses that are not IPv4-mapped.
   - `ip_default_ttl` takes 1 to 255 (`proc_dou8vec_minmax`), 64
     (`IPDEFTTL`) in every new namespace; it is the TTL of an IPv4 packet
     whose socket has no `IP_TTL` and whose route has no `hoplimit` metric
@@ -10718,6 +10723,16 @@ IPv4 address or an IPv6 one (`[::1]`), each with a port or for every port
     gone dead, an address gone and one whose duplicate address detection
     is done change it, or `SO_BINDTODEVICE`, `SO_BINDTOIFINDEX` or another
     `IP_TOS` drops it; then it keeps the one it looks up.
+    `IP_FREEBIND` and `IP_TRANSPARENT`, and `IPV6_FREEBIND` and
+    `IPV6_TRANSPARENT`, which are the same two of an IPv6 socket, take any
+    value (of one byte too, but an `int` for IPv6's) and read 0 or 1;
+    turning `IP_TRANSPARENT` on needs `CAP_NET_RAW` or `CAP_NET_ADMIN`
+    (`EPERM`). With either, or with `ip_nonlocal_bind`, a socket may bind an
+    address its namespace does not have, and hears what comes to it once it
+    does. From such an address an IPv4 socket sends and connects only when
+    transparent (else `ENETUNREACH`), an IPv6 one always; the answers go to
+    that address, so a connection from it times out. An accepted socket has
+    its listener's options.
     `IP_UNICAST_IF`, of IPv4 and IPv6 sockets and TCP's too, takes the
     index of a device in network byte order (`EADDRNOTAVAIL` for one there
     is not) in an `int` exactly (`EINVAL` for another length), 0 for none,

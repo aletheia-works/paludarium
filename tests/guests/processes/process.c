@@ -41383,9 +41383,10 @@ static int ipc_sysctl_case(void) {
 }
 /* The kernel-sysctl case: the machine's perf_event_paranoid,
    perf_event_mlock_kb, unprivileged_bpf_disabled, sched_rt_period_us and
-   sched_rt_runtime_us, read, and refused to another user's write.
-   Root writes only to the last two, what they refuse whatever they hold: these are the machine's own, the test runner's on
-   native Linux. perf_event_paranoid's value is not printed: Debian's and
+   sched_rt_runtime_us, read, and refused to another user's write. They are
+   the machine's own, the test runner's on native Linux, so root writes only
+   to the last two, and only values that both refuse whatever they hold.
+   perf_event_paranoid's value is not printed: Debian's and
    Ubuntu's kernels default to more than Linux's 2; nor is
    perf_event_mlock_kb's, which a host may tune, only that it is above 0, nor
    sched_rt_runtime_us's, which differs between kernels. */

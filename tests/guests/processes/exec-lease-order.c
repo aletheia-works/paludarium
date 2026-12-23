@@ -2,17 +2,21 @@
  * their fanotify permission events: each file's opens before its lease, its
  * reads after, and one file after another. The parent holds the leases and lets the
  * child go on, one wait at a time. It may take the file's name away while the
- * child waits: what was opened runs. */
+ * child waits: what was opened runs, with the rights its mount leaves it and
+ * the name it lost. */
 #define _GNU_SOURCE
 #include <errno.h>
 #include <fcntl.h>
 #include <poll.h>
+#include <sched.h>
 #include <signal.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/fanotify.h>
+#include <sys/mman.h>
+#include <sys/mount.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
 #include <sys/wait.h>
@@ -24,8 +28,8 @@
 static char dir[] = "/tmp/exec-lease-order-XXXXXX";
 static const char *names[] = {"program", "script", "outer", "linked", "loader", "by-link", "/proc/self/fd/60"};
 enum { FILES = sizeof names / sizeof *names, UNNAMED = FILES - 1, LINK = 60 };
-enum { KEPT, REPLACED, MOVED, REMOVED, CHANGES };
-static const char *changes[] = {"", ", replaced", ", moved", ", removed"};
+enum { KEPT, REPLACED, MOVED, REMOVED, CHANGES, RELINKED = CHANGES };
+static const char *changes[] = {"", ", replaced", ", moved", ", removed", ", removed and linked again"};
 static int held[FILES];
 
 static void put(const char *name, const void *bytes, size_t len) {
@@ -150,7 +154,133 @@ static void one(const char *what, const char *path, int flags, int by_descriptor
     if (group >= 0) close(group);
 }
 
-int main(void) {
+/* What a program that was opened by name is once it runs: whose rights it
+ * has, and what its link and its first mapping show of the file numbered
+ * inode. Being implemented, so not shown: the file its link leads to once
+ * that has no name, and the name of one on a detached mount. */
+static int report(const char *inode, int detached) {
+    char link[128] = "", line[256] = "", device[16] = "", *name;
+    unsigned long long shown = 0;
+    if (readlink("/proc/self/exe", link, sizeof link - 1) < 0) printf(" no link: %d", errno);
+    FILE *maps = fopen("/proc/self/maps", "r");
+    if (!maps || !fgets(line, sizeof line, maps)) printf(" no maps: %d", errno);
+    sscanf(line, "%*s %*s %*s %15s %llu", device, &shown);
+    line[strcspn(line, "\n")] = 0;
+    name = strchr(line, '/');
+    int same = shown == strtoull(inode, NULL, 10), named = name && !strcmp(name, link);
+    int placed = strcmp(device, "00:00") != 0;
+    int user = (int)geteuid(), group = (int)getegid();
+    name = strrchr(link, '/');
+    printf(" user %d group %d, \"%s\", mapped as that %d, inode %d, device %d\n", user, group,
+        detached ? "" : name ? name : link, named, same, placed);
+    return 0;
+}
+static void copy_self(const char *name) {
+    static char bytes[1 << 20];
+    int from = open("/proc/self/exe", O_RDONLY), to = open(name, O_WRONLY | O_CREAT | O_EXCL, 0700);
+    for (ssize_t n; (n = read(from, bytes, sizeof bytes)) > 0;)
+        if (write(to, bytes, (size_t)n) != n) printf("cannot copy: %d\n", errno);
+    if (fchown(to, 5, 6) || fchmod(to, 06755)) printf("no set-ID bits: %d\n", errno);
+    close(from);
+    close(to);
+}
+static void take(int how) {
+    int bad = how == REPLACED ? rename("other", "self") : how == MOVED ? rename("self", "moved") : 0;
+    if (how == RELINKED) bad = link("self", "second");
+    if (how == REMOVED || how == RELINKED) bad |= unlink("self");
+    if (how == RELINKED) bad |= link("second", "self");
+    if (bad) printf(" no change: %d", errno);
+}
+/* A set-ID program, or a script's interpreter, whose name goes: while exec
+ * waits for its lease, or before the event of its open is read. */
+static void taken(int how, int quiet, int script, int leased) {
+    char line[160], inode[32];
+    if (mount("t", "m", "tmpfs", quiet ? MS_NOSUID : 0, NULL) || chdir("m")) printf("no mount: %d\n", errno);
+    copy_self("self");
+    put("other", "nothing", 7);
+    int len = snprintf(line, sizeof line, "#!%s/m/self report\n", dir);
+    put("script", line, (size_t)len);
+    int fd = open("self", O_RDONLY), group = fanotify_init(FAN_CLASS_NOTIF | FAN_NONBLOCK, O_RDONLY);
+    struct stat s = {0}, t = {0};
+    fstat(fd, &s);
+    if (fanotify_mark(group, FAN_MARK_ADD, FAN_OPEN_EXEC, AT_FDCWD, "self")) printf("no mark: %d\n", errno);
+    fcntl(fd, F_SETSIG, SIGRTMIN);
+    if (leased && fcntl(fd, F_SETLEASE, F_WRLCK)) printf("no lease: %d\n", errno);
+    snprintf(inode, sizeof inode, "%llu", (unsigned long long)s.st_ino);
+    printf("%s, nosuid %d, leased %d%s:", script ? "an interpreter" : "a program", quiet, leased, changes[how]);
+    fflush(stdout);
+    pid_t child = fork();
+    if (child == 0) {
+        char *args[] = {"self", "report", "", inode, NULL}, *given[] = {"script", inode, NULL}, *env[] = {NULL};
+        if (script) execve("script", given, env);
+        else execve("self", args, env);
+        printf(" failed: %d\n", errno);
+        fflush(stdout);
+        _exit(1);
+    }
+    if (leased) {
+        sigset_t breaks;
+        sigemptyset(&breaks);
+        sigaddset(&breaks, SIGRTMIN);
+        struct timespec limit = {10, 0};
+        if (sigtimedwait(&breaks, NULL, &limit) != SIGRTMIN) printf(" no break: %d", errno);
+        take(how);
+        fflush(stdout);
+        fcntl(fd, F_SETLEASE, F_UNLCK);
+    }
+    waitpid(child, NULL, 0);
+    if (!leased) take(how);
+    struct fanotify_event_metadata event = {0};
+    int got = read(group, &event, sizeof event) < 0 ? errno : 0;
+    if (!got) fstat(event.fd, &t);
+    printf("  its event %d, its file %d\n", got, t.st_ino == s.st_ino && t.st_dev == s.st_dev);
+    if (!got) close(event.fd);
+    close(group);
+    close(fd);
+    if (chdir("..") || umount2("m", 0)) printf("still mounted: %d\n", errno);
+}
+/* A set-ID file that only a descriptor leads to. */
+static void descriptor_only(int way) {
+    static const char *const ways[] = {"a memfd", "a file", "a removed file", "a removed file, nosuid",
+        "a file of a detached mount", "a removed file of a detached mount"};
+    char inode[32];
+    struct stat s = {0};
+    if (mount("t", "m", "tmpfs", way == 3 ? MS_NOSUID : 0, NULL)) printf("no mount: %d\n", errno);
+    copy_self("m/self");
+    int fd = open("m/self", O_RDONLY | O_CLOEXEC);
+    if (way == 0) {
+        static char bytes[1 << 20];
+        int to = (int)syscall(SYS_memfd_create, "self", MFD_CLOEXEC);
+        for (ssize_t n; (n = read(fd, bytes, sizeof bytes)) > 0;)
+            if (write(to, bytes, (size_t)n) != n) printf("cannot copy: %d\n", errno);
+        if (fchown(to, 5, 6) || fchmod(to, 06755)) printf("no set-ID bits: %d\n", errno);
+        char link[40];
+        snprintf(link, sizeof link, "/proc/self/fd/%d", to);
+        close(fd);
+        fd = open(link, O_RDONLY | O_CLOEXEC);
+        close(to);
+    }
+    if (way != 1 && way != 4) unlink("m/self");
+    if (way >= 4 && umount2("m", MNT_DETACH)) printf("no detach: %d\n", errno);
+    fstat(fd, &s);
+    snprintf(inode, sizeof inode, "%llu", (unsigned long long)s.st_ino);
+    printf("%s:", ways[way]);
+    fflush(stdout);
+    pid_t child = fork();
+    if (child == 0) {
+        char *args[] = {"self", "report", "", inode, way == 4 ? "detached" : NULL, NULL}, *env[] = {NULL};
+        syscall(SYS_execveat, fd, "", args, env, AT_EMPTY_PATH);
+        printf(" failed: %d\n", errno);
+        fflush(stdout);
+        _exit(1);
+    }
+    waitpid(child, NULL, 0);
+    close(fd);
+    if (way < 4 && umount2("m", 0)) printf("still mounted: %d\n", errno);
+}
+
+int main(int argc, char **argv) {
+    if (argc > 3 && !strcmp(argv[1], "report")) return report(argv[3], argc > 4);
     alarm(60);
     sigset_t breaks;
     sigemptyset(&breaks);
@@ -176,6 +306,14 @@ int main(void) {
     unlink("other");
     unlink("other-loader");
     unlink("moved");
+    if (unshare(CLONE_NEWNS) || mount(NULL, "/", NULL, MS_REC | MS_PRIVATE, NULL)) printf("no namespace: %d\n", errno);
+    mkdir("m", 0755);
+    for (int leased = 0; leased < 2; leased++)
+        for (int script = 0; script < 2; script++)
+            for (int quiet = 0; quiet < 2; quiet++)
+                for (int how = KEPT; how <= RELINKED; how++) taken(how, quiet, script, leased);
+    for (int way = 0; way < 6; way++) descriptor_only(way);
+    rmdir("m");
     if (chdir("/") || rmdir(dir)) printf("left something behind: %d\n", errno);
     return 0;
 }

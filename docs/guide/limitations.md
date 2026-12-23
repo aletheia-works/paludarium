@@ -518,6 +518,12 @@ still follow 7.0 and are moving to master
   as `/proc/self/cwd`) from its target.
   `fchroot` of a removed directory's descriptor is `ENOENT`, where Linux
   makes it the root.
+- **The program of a removed file, in part**: being implemented is what
+  `/proc/<pid>/exe` leads to once the program's file has no name, or its
+  mount is detached: `stat` and `open` of the link are `ENOENT`, where Linux
+  finds the file. The link of a program run by a descriptor on a detached
+  mount reads with `(deleted)` at the end, where Linux adds that only once
+  the file's name is removed.
 - **Names in `/dev`, in part**: root makes, removes, links and renames
   names of its own in `/dev` for the whole machine, as devtmpfs keeps them,
   but the kernel's own names there (`/dev/null` and the like) can be
@@ -2540,9 +2546,10 @@ still follow 7.0 and are moving to master
   share a bucket of a group's merge hash follows a hash of the emulator's
   own where Linux's mixes in kernel addresses (of the process, and of a
   path in the non-FID modes), so only events of one task's names in one
-  directory collide as on Linux. A file a
-  descriptor does not hold (a program exec runs) is opened again by the path
-  it had, which fails once it is gone.
+  directory collide as on Linux. The file of a
+  program that exec opened before any fanotify mark was made is opened again,
+  for an event of its close, by the path it had: that fails once the path is
+  gone, and gives another file once one has the path.
 - **Namespaces, where Linux 7.0 differs**: paludarium follows Linux master,
   and the CI runners' Linux 7.0 has none of these changes. A chrooted
   thread enters a user namespace only with `CAP_SYS_CHROOT` in its own

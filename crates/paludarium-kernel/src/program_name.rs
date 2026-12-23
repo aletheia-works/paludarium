@@ -55,6 +55,18 @@ impl ProgramName {
                 .ok();
         Self { path, place, file }
     }
+    /// The program `file`, which exec opened at `place` and which that place's
+    /// name may no longer lead to.
+    pub(crate) fn opened(
+        place: Arc<Mutex<crate::page_cache::Place>>,
+        file: Arc<dyn FileHandle>,
+    ) -> Self {
+        Self {
+            path: Vec::new(),
+            place: Some(place),
+            file: Some(file),
+        }
+    }
     /// The name as Linux's `d_path` gives it now: where its place is,
     /// marked once that name is removed (`d_unlinked`) or nothing links the
     /// file.

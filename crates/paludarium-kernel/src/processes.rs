@@ -6735,13 +6735,13 @@ impl Kernel {
                         opened = deny_writes(&self.files, &now)?;
                         ((named.clone(), now, path), Some(program), unread, None)
                     }
-                    Opened::Held { file, name, key } => {
-                        let denied = self.files.caches.deny_write_access(key)?;
+                    Opened::Held(file) => {
+                        let denied = self.files.caches.deny_write_access(file.key)?;
                         (
                             (Vec::new(), Vec::new(), path),
                             Some(program),
                             unread,
-                            Some((file, name, denied)),
+                            Some((file, denied)),
                         )
                     }
                 }
@@ -6766,13 +6766,14 @@ impl Kernel {
                     reported_open(),
                 );
                 opens.open(&mut c, open, Some((device, stat.inode)))?;
-                let denied = self.files.caches.deny_write_access((device, stat.inode))?;
+                let file = HeldFile::given(file, name, removed, (device, stat.inode));
+                let denied = self.files.caches.deny_write_access(file.key)?;
                 let unread = unread_by(&stat, readable);
                 (
                     (Vec::new(), Vec::new(), entry),
                     Some(stat),
                     unread,
-                    Some((file, name, denied)),
+                    Some((file, denied)),
                 )
             }
         };
@@ -6809,10 +6810,10 @@ impl Kernel {
         let (named_first, first, comm) = start;
         let mut path = comm;
         let image = match image {
-            Some((file, name, denied)) => {
+            Some((file, denied)) => {
                 let mut head = [0; SCRIPT_HEAD];
                 // `prepare_binprm`'s read counts, failing or not.
-                let got = read_from(&*file, &mut head);
+                let got = read_from(&*file.file, &mut head);
                 opens.read(*got.as_ref().unwrap_or(&0));
                 got?;
                 if let Some(Some(opened)) = opens.0.last() {
@@ -6824,14 +6825,14 @@ impl Kernel {
                     // may be sparse and far larger.
                     None if head[..4] != *b"\x7fELF" => return Err(Errno(8)),
                     None => {
-                        let (bytes, capabilities) = held_image(mem, &file)?;
-                        for got in elf_reads(&head, &|at, out| bytes_at(&bytes, at, out)) {
+                        let held = held_image(mem, file)?;
+                        for got in elf_reads(&head, &|at, out| bytes_at(&held.bytes, at, out)) {
                             opens.read(got);
                             if let Some(Some(opened)) = opens.0.last() {
                                 opened.read_some(got > 0);
                             }
                         }
-                        Some((bytes, name, capabilities, denied))
+                        Some((held, denied))
                     }
                     // A script reads itself by its name, which a descriptor
                     // closed on exec leaves to nothing
@@ -6879,16 +6880,15 @@ impl Kernel {
                             }
                             Running::Held {
                                 file,
-                                name,
                                 entry,
                                 denied,
                             } => {
                                 if !by_path {
                                     path = entry;
                                 }
-                                let (bytes, capabilities) = held_image(mem, &file)?;
+                                let held = held_image(mem, file)?;
                                 let exe = (*denied).closing(opens.0.pop().flatten());
-                                (Vec::new(), Some((bytes, name, capabilities)), Some(exe))
+                                (Vec::new(), Some(held), Some(exe))
                             }
                         };
                         let done = self.exec_image(
@@ -6912,10 +6912,10 @@ impl Kernel {
             None => None,
         };
         let (loaded, program, image, exe) = match image {
-            Some((bytes, name, capabilities, denied)) => (
+            Some((held, denied)) => (
                 Vec::new(),
                 program,
-                Some((bytes, name, capabilities)),
+                Some(held),
                 Some(denied.closing(opens.0.pop().flatten())),
             ),
             None => {
@@ -6936,17 +6936,10 @@ impl Kernel {
                             .map(|exe| exe.closing(opens.0.pop().flatten()));
                         (loaded, program, None, exe)
                     }
-                    Running::Held {
-                        file, name, denied, ..
-                    } => {
-                        let (bytes, capabilities) = held_image(mem, &file)?;
+                    Running::Held { file, denied, .. } => {
+                        let held = held_image(mem, file)?;
                         let exe = (*denied).closing(opens.0.pop().flatten());
-                        (
-                            Vec::new(),
-                            program,
-                            Some((bytes, name, capabilities)),
-                            Some(exe),
-                        )
+                        (Vec::new(), program, Some(held), Some(exe))
                     }
                 }
             }
@@ -7044,7 +7037,7 @@ impl Kernel {
             .and_then(|()| match &held {
                 // The program's file capabilities: a held file's, read
                 // before its bytes, or those of the file the path names.
-                Some((_, _, capabilities)) => Ok(capabilities.clone()),
+                Some(held) => Ok(held.capabilities.clone()),
                 None => program_capabilities(|f| self.files.fs().with_xattrs(&loaded, true, f)),
             });
         let capabilities = match early {
@@ -7056,21 +7049,15 @@ impl Kernel {
             }
         };
         let no_new_privs = thread.state.no_new_privs;
-        // `mnt_may_suid`: the file that runs (a script's interpreter, as
-        // Linux's `bprm_creds_from_file` takes `bprm->file`) on a `nosuid`
-        // mount, or on a superblock of a user namespace the caller is not
-        // in, gives neither its set-ID bits (`bprm_fill_uid`) nor its file
-        // capabilities (`get_file_caps`).
-        let may_suid = !crate::files::mount_says(&self.files, &loaded, crate::files::ST_NOSUID)
-            && crate::files::resolved(&self.files, &loaded)
-                .and_then(|at| self.files.namespaced().target(&at).ok())
-                .and_then(|found| found.owner)
-                .and_then(|owner| {
-                    owner
-                        .downcast_ref::<crate::namespaces::Namespace>()
-                        .map(|owner| thread.state.credentials.in_user_namespace_of(owner))
-                })
-                .unwrap_or(true);
+        // The file that runs is a script's interpreter, as Linux's
+        // `bprm_creds_from_file` takes `bprm->file`: without, neither its
+        // set-ID bits (`bprm_fill_uid`) nor its file capabilities
+        // (`get_file_caps`) count.
+        let creds = &thread.state.credentials;
+        let may_suid = match &held {
+            Some(held) => held.file.may_suid(&self.files, creds),
+            None => may_suid(&self.files, creds, &loaded),
+        };
         // Linux takes the new credentials once the loader has read the
         // program and opened its interpreter (`begin_new_exec`), so their
         // error comes after the loader's.
@@ -7089,9 +7076,9 @@ impl Kernel {
             .unwrap_or_else(|_| (thread.state.credentials.clone(), false));
         // The program's name, which `/proc/<pid>/exe`, the maps and a
         // core take as Linux's `d_path` gives it: resolved, and marked
-        // ` (deleted)` once its file goes. A held file's name is fixed.
+        // ` (deleted)` once its file goes.
         let program_name = match &held {
-            Some((_, name, _)) => crate::program_name::ProgramName::fixed(name.clone()),
+            Some(held) => held.file.name.clone(),
             None => crate::program_name::ProgramName::of(&self.files, &loaded),
         };
         let program_keep = program_name.keep(None);
@@ -7178,8 +7165,10 @@ impl Kernel {
                     let creds = &c.process.credentials;
                     let (stat, may_read) =
                         crate::permissions::exec(c.files, creds, -100i64 as u64, name, &path)?;
-                    let open = exec_open(c.files, &path, report);
-                    let opened = opens.open_path_loader(&mut c, open.as_ref(), path, exe)?;
+                    let leased = leased_at(c.files, &path);
+                    let open = exec_open(c.files, &path, report, leased.as_ref());
+                    let opened =
+                        opens.open_path_loader(&mut c, open.as_ref(), (path, leased), exe)?;
                     (stat, may_read, open, opened)
                 }
                 crate::files::Program::File {
@@ -7197,7 +7186,8 @@ impl Kernel {
                     );
                     let key = (device, stat.inode);
                     opens.open_loader(&mut c, open.as_ref(), Some(key), exe)?;
-                    (stat, may_read, open, Opened::Held { file, name, key })
+                    let held = HeldFile::given(file, name, removed, key);
+                    (stat, may_read, open, Opened::Held(held))
                 }
             };
             // Its mappings keep the open, which closes with the last of them
@@ -7208,7 +7198,9 @@ impl Kernel {
             failing.interpreters.push(Arc::clone(&closing));
             let path = match opened {
                 Opened::Path(path) => path,
-                Opened::Held { file, name, key } => {
+                Opened::Held(HeldFile {
+                    file, name, key, ..
+                }) => {
                     drop(c.files.caches.deny_write_access(key)?);
                     let limit = mem.memory_meter().map_or(u64::MAX, |m| m.max());
                     let bytes: Arc<[u8]> = read_whole(&*file, limit)?.into();
@@ -7230,11 +7222,10 @@ impl Kernel {
                     unread.extend(unread_by(&stat, may_read));
                     // Its mappings hold the file itself, which no path keeps.
                     let keep: paludarium_loader::Keep = Arc::new((closing, file));
-                    let keep =
-                        crate::program_name::ProgramName::fixed(name.clone()).keep(Some(keep));
+                    let keep = name.keep(Some(keep));
                     let held = paludarium_loader::Interpreter::Held {
                         bytes,
-                        name,
+                        name: name.get(),
                         identity: key,
                     };
                     return Ok((held, Some(keep)));
@@ -7259,10 +7250,10 @@ impl Kernel {
             Ok((path.into(), Some(keep)))
         };
         let loaded_image = crate::inotify::unopened(|| match &held {
-            Some((bytes, name, _)) => paludarium_loader::load_file_with(
+            Some(HeldProgram { file, bytes, .. }) => paludarium_loader::load_file_with(
                 fs,
                 bytes,
-                name,
+                (&file.name.get(), file.key),
                 &start,
                 &mut memory,
                 &mut interpreter,
@@ -7809,30 +7800,93 @@ impl ExecFiles for crate::syscalls::Context<'_> {
         crate::leases::opening(self, key, release)
     }
 }
-/// What `/proc` adds to the name of a file that lost it.
-const DELETED: &[u8] = b" (deleted)";
 /// What exec opened at a path, once the open no longer waits: the path the
 /// file has now, or the file itself when no name leads to it.
 enum Opened {
     Path(Vec<u8>),
-    Held {
-        file: Arc<dyn paludarium_host::FileHandle>,
-        /// What `/proc/self/exe` reads.
-        name: Vec<u8>,
-        key: crate::page_cache::Key,
-    },
+    Held(HeldFile),
 }
+/// A file exec runs that no name leads to.
+pub(crate) struct HeldFile {
+    file: Arc<dyn paludarium_host::FileHandle>,
+    /// What `/proc/self/exe` reads.
+    name: crate::program_name::ProgramName,
+    key: crate::page_cache::Key,
+    /// The path it had; none for a memfd, which is on no mount a namespace
+    /// has.
+    removed: Option<Vec<u8>>,
+}
+impl HeldFile {
+    /// The file a descriptor gives, named `name`, which had the path
+    /// `removed`.
+    fn given(
+        file: Arc<dyn paludarium_host::FileHandle>,
+        name: Vec<u8>,
+        removed: Option<Vec<u8>>,
+        key: crate::page_cache::Key,
+    ) -> Self {
+        Self {
+            file,
+            name: crate::program_name::ProgramName::fixed(name),
+            key,
+            removed,
+        }
+    }
+    /// [`may_suid`] of the mount it was opened through, wherever that is now:
+    /// one the caller's mount namespace does not have gives nothing.
+    fn may_suid(
+        &self,
+        files: &crate::files::Files,
+        creds: &crate::credentials::Credentials,
+    ) -> bool {
+        let Some(path) = &self.removed else {
+            return false;
+        };
+        if let Some(mount) = self.file.mount_held() {
+            return files.namespaced().target_attached(mount).is_some_and(|on| {
+                on.flags & paludarium_vfs::mount_flags::NOSUID == 0 && owner_holds(creds, &on)
+            });
+        }
+        // One from start-up, which the folders it was in still are on.
+        let mut at = &path[..];
+        while at.len() > 1 && files.fs().metadata(at, false).is_err() {
+            let end = at.iter().rposition(|&b| b == b'/').unwrap_or(0);
+            at = &at[..end.max(1)];
+        }
+        may_suid(files, creds, at)
+    }
+}
+/// `mnt_may_suid` of the mount the file at `path` is on: one that is
+/// `nosuid`, or whose superblock is of a user namespace the caller is not
+/// in, gives no set-ID bits and no file capabilities.
+fn may_suid(
+    files: &crate::files::Files,
+    creds: &crate::credentials::Credentials,
+    path: &[u8],
+) -> bool {
+    !crate::files::mount_says(files, path, crate::files::ST_NOSUID)
+        && crate::files::resolved(files, path)
+            .and_then(|at| files.namespaced().target(&at).ok())
+            .is_none_or(|on| owner_holds(creds, &on))
+}
+/// Whether the caller is in the user namespace that owns the superblock of
+/// the mount `on` (`current_in_userns`).
+fn owner_holds(creds: &crate::credentials::Credentials, on: &paludarium_vfs::Target) -> bool {
+    on.owner
+        .as_ref()
+        .and_then(|owner| owner.downcast_ref::<crate::namespaces::Namespace>())
+        .is_none_or(|owner| creds.in_user_namespace_of(owner))
+}
+/// What [`leased_at`] finds.
+type Leased = (
+    crate::page_cache::Key,
+    Option<Arc<dyn paludarium_host::FileHandle>>,
+);
 /// The file at `path`, whose leases exec's open of it breaks, and the file
 /// itself, as other tasks may take the path away while the open waits: none
 /// without a lease to break, when it does not wait. It finds the file by its
 /// path again, as [`deny_writes`] does.
-fn leased_at(
-    files: &crate::files::Files,
-    path: &[u8],
-) -> Option<(
-    crate::page_cache::Key,
-    Option<Arc<dyn paludarium_host::FileHandle>>,
-)> {
+fn leased_at(files: &crate::files::Files, path: &[u8]) -> Option<Leased> {
     if !crate::leases::any(&files.caches) {
         return None;
     }
@@ -7858,9 +7912,7 @@ fn last_name(path: &[u8]) -> &[u8] {
 pub(crate) enum Running {
     Path(Vec<u8>),
     Held {
-        file: Arc<dyn paludarium_host::FileHandle>,
-        /// What `/proc/self/exe` reads.
-        name: Vec<u8>,
+        file: HeldFile,
         /// The name of its directory entry, which names the process.
         entry: Vec<u8>,
         /// The denial of writes to it, held while it runs.
@@ -7895,11 +7947,10 @@ fn take_interpreter(
                     drop(deny_writes(files, &loaded)?);
                     Running::Path(loaded)
                 }
-                Opened::Held { file, name, key } => Running::Held {
+                Opened::Held(file) => Running::Held {
+                    entry: last_name(file.removed.as_deref().unwrap_or_default()).to_vec(),
+                    denied: Box::new(files.caches.deny_write_access(file.key)?),
                     file,
-                    entry: last_name(&name[..name.len() - DELETED.len()]).to_vec(),
-                    name,
-                    denied: Box::new(files.caches.deny_write_access(key)?),
                 },
             };
             *unread = unread_by(&program, may_read);
@@ -7924,11 +7975,11 @@ fn take_interpreter(
             );
             opens.open(c, open, Some((device, stat.inode)))?;
             let files = c.files();
-            let denied = Box::new(files.caches.deny_write_access((device, stat.inode))?);
+            let file = HeldFile::given(file, name, removed, (device, stat.inode));
+            let denied = Box::new(files.caches.deny_write_access(file.key)?);
             *unread = unread_by(&stat, may_read);
             let running = Running::Held {
                 file,
-                name,
                 entry,
                 denied,
             };
@@ -7939,16 +7990,18 @@ fn take_interpreter(
 /// The bytes of a file only a descriptor holds that runs as an ELF program,
 /// with its file capabilities: read whole, but no more of it than the memory
 /// limit of `mem` could hold (ENOMEM), as a file may be sparse and far larger.
-fn held_image(
-    mem: &AddressSpace,
-    file: &Arc<dyn paludarium_host::FileHandle>,
-) -> Result<(Vec<u8>, Option<Vec<u8>>), Errno> {
+fn held_image(mem: &AddressSpace, file: HeldFile) -> Result<HeldProgram, Errno> {
     let limit = mem.memory_meter().map_or(u64::MAX, |m| m.max());
-    if file.stat()?.size > limit {
+    if file.file.stat()?.size > limit {
         return Err(Errno::ENOMEM);
     }
-    let capabilities = program_capabilities(|f| file.with_xattrs(f))?;
-    Ok((read_whole(&**file, limit)?, capabilities))
+    let capabilities = program_capabilities(|f| file.file.with_xattrs(f))?;
+    let bytes = read_whole(&*file.file, limit)?;
+    Ok(HeldProgram {
+        file,
+        bytes,
+        capabilities,
+    })
 }
 /// Follows the `#!` lines from `named`, the program as exec was given it, at
 /// `loaded`, to the program that runs, as Linux's `load_script` does: each
@@ -7975,7 +8028,9 @@ pub(crate) fn follow_scripts(
             Running::Path(path) => read_head(c.files(), path),
             Running::Held { file, .. } => {
                 let mut head = [0; SCRIPT_HEAD];
-                read_from(&**file, &mut head).ok().map(|got| (head, got))
+                read_from(&*file.file, &mut head)
+                    .ok()
+                    .map(|got| (head, got))
             }
         };
         let Some((head, got)) = program.as_ref().and_then(|_| head(&loaded)) else {
@@ -7986,7 +8041,7 @@ pub(crate) fn follow_scripts(
             // The program `load_elf_binary` takes reads more of itself.
             let reads = match &loaded {
                 Running::Path(path) => elf_reads(&head, &path_reader(c.files(), path)),
-                Running::Held { file, .. } => elf_reads(&head, &handle_reader(&**file)),
+                Running::Held { file, .. } => elf_reads(&head, &handle_reader(&*file.file)),
             };
             for got in reads {
                 opens.read(got);
@@ -8039,8 +8094,9 @@ impl ExecOpens {
     /// [`Self::open`] of the file at `path`, and what it opened: the file that
     /// was there before it waited, as Linux looks a name up once.
     fn open_path(&mut self, c: &mut dyn ExecFiles, path: Vec<u8>) -> Result<Opened, Errno> {
-        let open = exec_open(c.files(), &path, reported_open());
-        let opened = self.open_path_loader(c, open.as_ref(), path, None)?;
+        let leased = leased_at(c.files(), &path);
+        let open = exec_open(c.files(), &path, reported_open(), leased.as_ref());
+        let opened = self.open_path_loader(c, open.as_ref(), (path, leased), None)?;
         self.0.push(open);
         Ok(opened)
     }
@@ -8049,24 +8105,42 @@ impl ExecOpens {
         &self,
         c: &mut dyn ExecFiles,
         open: Option<&crate::inotify::Closing>,
-        path: Vec<u8>,
+        (path, leased): (Vec<u8>, Option<Leased>),
         exe: Option<&crate::inotify::Closing>,
     ) -> Result<Opened, Errno> {
-        let leased = leased_at(c.files(), &path);
         self.open_loader(c, open, leased.as_ref().map(|(key, _)| *key), exe)?;
         let Some((key, Some(file))) = leased else {
             return Ok(Opened::Path(path));
         };
-        if key_at(c.files(), &path) == Some(key) {
-            return Ok(Opened::Path(path));
+        let place = open.map(crate::inotify::Closing::place);
+        // A name taken away stays so, though another link to the file has it
+        // by now.
+        let (now, gone) = place.map_or_else(
+            || (path.clone(), false),
+            |place| crate::page_cache::Place::name(place),
+        );
+        if !gone {
+            for name in [path, now.clone()] {
+                if key_at(c.files(), &name) == Some(key) {
+                    return Ok(Opened::Path(name));
+                }
+            }
         }
-        // Renamed, removed, or both.
-        let (name, gone) = open.map_or((path, true), crate::inotify::Closing::name_now);
-        if !gone && key_at(c.files(), &name) == Some(key) {
-            return Ok(Opened::Path(name));
-        }
-        let name = [&name[..], DELETED].concat();
-        Ok(Opened::Held { file, name, key })
+        let name = match place {
+            Some(place) => {
+                crate::program_name::ProgramName::opened(Arc::clone(place), Arc::clone(&file))
+            }
+            None => {
+                let name = [&now[..], b" (deleted)"].concat();
+                crate::program_name::ProgramName::fixed(name)
+            }
+        };
+        Ok(Opened::Held(HeldFile {
+            file,
+            name,
+            key,
+            removed: Some(now),
+        }))
     }
     /// [`Self::open`] of a program's ELF interpreter, which is not kept
     /// here, as the program's own `exe` no longer is.
@@ -8139,9 +8213,12 @@ impl Drop for FailingExec {
         }
     }
 }
-/// The bytes of a program that no path names, the name `/proc/self/exe`
-/// reads of it, and its file capabilities.
-type HeldProgram = (Vec<u8>, Vec<u8>, Option<Vec<u8>>);
+/// A program that no path names, its bytes and its file capabilities.
+struct HeldProgram {
+    file: HeldFile,
+    bytes: Vec<u8>,
+    capabilities: Option<Vec<u8>>,
+}
 
 /// A program's `security.capability` attribute, which exec reads
 /// (`get_vfs_caps_from_disk`) through `with`: none where the file keeps no
@@ -8160,11 +8237,14 @@ fn program_capabilities(
 /// tells inotify of it (`IN_OPEN`, fanotify's `FAN_OPEN` with
 /// `FAN_OPEN_EXEC`) once it is made ([`ExecOpens::open`]), and of the
 /// file's read and its close: none for a file that cannot be looked at, or
-/// when the open is not the guest's (`report`).
+/// when the open is not the guest's (`report`). The file is held besides
+/// where its events may open it once its name leads elsewhere: while the open
+/// waits for the leases `leased` found, or with a fanotify group to read them.
 fn exec_open(
     files: &crate::files::Files,
     path: &[u8],
     report: bool,
+    leased: Option<&Leased>,
 ) -> Option<crate::inotify::Closing> {
     if !report {
         return None;
@@ -8172,13 +8252,20 @@ fn exec_open(
     let path = crate::files::resolved(files, path)?;
     let node = files.fs().metadata(&path, false).ok()?;
     let device = files.fs().device(&path);
+    let file = match leased {
+        Some((_, file)) => file.clone(),
+        None if files.caches.fanotify_marks() => {
+            crate::inotify::unnoticed(|| files.fs().open(&path, 0, 0)).ok()
+        }
+        None => None,
+    };
     Some(crate::inotify::Closing::exec(
         &files.caches,
         &files.fs(),
         &files.namespaced(),
         &path,
-        device,
-        &node,
+        (device, &node),
+        file,
     ))
 }
 /// What exec checks of a file no path names (a memfd, or a removed file

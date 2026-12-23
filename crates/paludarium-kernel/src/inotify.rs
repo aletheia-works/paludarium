@@ -151,9 +151,10 @@ pub(crate) struct Closing {
     caches: Arc<PageCaches>,
     fs: Arc<dyn FileSystem>,
     place: Arc<Mutex<Place>>,
-    /// For a file exec runs from a descriptor (a memfd, a removed file):
-    /// its handle, which tells its events where its own dentry is, or with
-    /// no place when it has none.
+    /// For a file exec runs from a descriptor (a memfd, a removed file), or
+    /// by a path that may lead elsewhere by the time an event is read: its
+    /// handle, which tells its events where its own dentry is, or with no
+    /// place when it has none.
     file: Option<Arc<dyn FileHandle>>,
     device: u64,
     node: FileStat,
@@ -262,10 +263,9 @@ impl Closing {
         // Never opened, so it tells no close.
         asking.held = AtomicBool::new(true);
     }
-    /// The name the file has now, and whether that was taken away
-    /// ([`Place::name`]).
-    pub(crate) fn name_now(&self) -> (Vec<u8>, bool) {
-        Place::name(&self.place)
+    /// Where the file of an open by its path is.
+    pub(crate) fn place(&self) -> &Arc<Mutex<Place>> {
+        &self.place
     }
     /// The device of the file's node.
     pub(crate) fn device(&self) -> u64 {
@@ -274,17 +274,19 @@ impl Closing {
     /// [`open`](Self::open) of a program exec runs or its interpreter
     /// (`do_open_execat`, `__FMODE_EXEC`): `fsnotify_open` adds
     /// `FS_OPEN_EXEC` to its `IN_OPEN`, which fanotify hears as
-    /// `FAN_OPEN_EXEC` and inotify does not.
+    /// `FAN_OPEN_EXEC` and inotify does not. With `file`, the file itself, its
+    /// events open that whatever has its name by then.
     pub(crate) fn exec(
         caches: &Arc<PageCaches>,
         fs: &Arc<dyn FileSystem>,
         whole: &Arc<paludarium_vfs::NamespacedFs>,
         path: &[u8],
-        device: u64,
-        node: &FileStat,
+        (device, node): (u64, &FileStat),
+        file: Option<Arc<dyn FileHandle>>,
     ) -> Self {
         let place = caches.keep_place(fs, whole, (device, node.inode), path);
         let mut closing = Self::unopened(caches, fs, place, device, node, 0);
+        closing.file = file;
         closing.ask_exec();
         closing
     }

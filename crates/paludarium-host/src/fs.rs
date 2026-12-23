@@ -334,6 +334,12 @@ pub trait FileHandle: Send + Sync {
     fn mount_device(&self) -> Option<u64> {
         None
     }
+    /// The number of the mount it was opened through and holds, which stays
+    /// its own wherever that mount is now; none for a file on no mount, or
+    /// on one from start-up, which its path finds.
+    fn mount_held(&self) -> Option<u64> {
+        None
+    }
     /// Whether a rename moved the file out of the root of the mount the
     /// description was opened through, which Linux's `d_path` names `/`
     /// ([`Self::dentry_path`] gives that name).

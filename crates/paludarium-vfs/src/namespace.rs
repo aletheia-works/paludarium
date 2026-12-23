@@ -339,6 +339,11 @@ impl MountPin {
     pub fn keep_while_detached(&self, what: Arc<dyn std::any::Any + Send + Sync>) {
         *lock(&self.0.token().kept) = Some(what);
     }
+    /// The mount's number.
+    #[must_use]
+    pub fn id(&self) -> u64 {
+        self.0.token().id
+    }
     fn take(&self) {
         let token = self.0.token();
         token.pins.fetch_add(1, Ordering::SeqCst);
@@ -1985,6 +1990,14 @@ impl NamespacedFs {
         let table = self.holder(id)?;
         let entries = table.snapshot();
         let e = Self::by_id(&entries, id).filter(|e| !e.hidden)?;
+        Some(self.target_entry(&entries, e, true))
+    }
+    /// [`Self::target_of`] in this namespace alone, for a mount attached to
+    /// it (`check_mnt`): none for another's, or for a detached one.
+    #[must_use]
+    pub fn target_attached(&self, id: u64) -> Option<Target> {
+        let entries = self.table.snapshot();
+        let e = Self::by_id(&entries, id).filter(|e| !e.hidden && !detached(&e.point))?;
         Some(self.target_entry(&entries, e, true))
     }
     /// The table that has mount `id`, whichever namespace's it is.

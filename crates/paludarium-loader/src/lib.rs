@@ -724,21 +724,24 @@ pub fn load_with(
     })?;
     // Linux names the file by its plain absolute path.
     let name = paludarium_vfs::normalize_path(path).unwrap_or_else(|_| path.to_vec());
-    load_image(&bytes, Some(&name), start, mem, Some((fs, interpreter)))
+    let file = Some((&name[..], None));
+    load_image(&bytes, file, start, mem, Some((fs, interpreter)))
 }
 
 /// Loads the program `bytes`, read from a file that `name` names in
 /// `/proc/self/exe` and the maps, as [`load_with`] loads one from a path: a
-/// memfd or a removed file, which `execveat` runs through its descriptor.
+/// memfd or a removed file, which `execveat` runs through its descriptor,
+/// whose mappings show its `identity`, a device and an inode.
 pub fn load_file_with(
     fs: &dyn FileSystem,
     bytes: &[u8],
-    name: &[u8],
+    (name, identity): (&[u8], (u64, u64)),
     start: &StartInfo<'_>,
     mem: &mut AddressSpace,
     interpreter: InterpreterCheck<'_>,
 ) -> Result<LoadedImage, LoadError> {
-    load_image(bytes, Some(name), start, mem, Some((fs, interpreter)))
+    let file = Some((name, Some(identity)));
+    load_image(bytes, file, start, mem, Some((fs, interpreter)))
 }
 
 /// Loads an ELF image from memory.
@@ -802,10 +805,13 @@ fn interpreter_low(info: &ElfInfo, mem: &AddressSpace, base: u64) -> Result<u64,
         .ok_or(LoadError::Interpreter(Errno(12)))
 }
 
-/// Loads an ELF image, read from the file `name` if it has one.
+/// The file an image is read from: its name, and its identity unless the name
+/// finds it.
+type ImageFile<'a> = (&'a [u8], Option<(u64, u64)>);
+/// Loads an ELF image, read from `file` if it has one.
 fn load_image(
     bytes: &[u8],
-    name: Option<&[u8]>,
+    file: Option<ImageFile<'_>>,
     start: &StartInfo<'_>,
     mem: &mut AddressSpace,
     mut files: Option<(&dyn FileSystem, InterpreterCheck<'_>)>,
@@ -843,7 +849,10 @@ fn load_image(
             (fs.device(path), inode)
         })
     };
-    let own = name.map_or((0, 0), identity);
+    let name = file.map(|(name, _)| name);
+    let own = file.map_or((0, 0), |(name, known)| {
+        known.unwrap_or_else(|| identity(name))
+    });
     let (base, highest, mut fails, refused) = map_segments(
         bytes,
         name,

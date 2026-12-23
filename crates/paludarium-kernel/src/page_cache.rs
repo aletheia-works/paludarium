@@ -585,6 +585,10 @@ impl PageCaches {
         drop(kept);
         place
     }
+    /// Whether any fanotify mark exists.
+    pub(crate) fn fanotify_marks(&self) -> bool {
+        self.notify.fan.active()
+    }
     /// Whether a last close has something to end: a removed file inotify
     /// waits on, or a write hint of a file with no name.
     pub(crate) fn closes_watched(&self) -> bool {
@@ -1988,6 +1992,12 @@ impl FileHandle for CoherentFile {
         match &self.device {
             Device::Mount(_, _, place, ..) => Some(Place::at(place).0),
             Device::Fixed(_) => self.inner.guest_path_hint(),
+        }
+    }
+    fn mount_held(&self) -> Option<u64> {
+        match &self.device {
+            Device::Mount(_, _, _, pin, _) => pin.as_ref().map(paludarium_vfs::MountPin::id),
+            Device::Fixed(_) => None,
         }
     }
     fn mount_device(&self) -> Option<u64> {

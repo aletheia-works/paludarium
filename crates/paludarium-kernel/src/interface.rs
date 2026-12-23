@@ -1901,7 +1901,8 @@ impl Addresses {
     /// `answer`, it is reachable at that address (`arp_process`'s reply, or
     /// a solicited neighbour advertisement, told of); unanswered, it is
     /// incomplete, its first probe sent, and the packet waits for what
-    /// never comes ([`Neighbour::arp_timer`]).
+    /// never comes ([`Neighbour::arp_timer`]), as does one that finds it
+    /// so, which asks nothing (`__neigh_event_send`).
     pub(crate) fn neigh_output(
         &mut self,
         index: i32,
@@ -1921,14 +1922,15 @@ impl Addresses {
         if n.state & NUD_VALID != 0 {
             return (Some(n.lladdr), false, Vec::new());
         }
-        if n.state & NUD_INCOMPLETE == 0 {
+        let begins = n.state & NUD_INCOMPLETE == 0;
+        if begins {
             n.probes = 4;
             n.state = NUD_INCOMPLETE;
             n.updated = now;
             n.timer = true;
         }
         let Some(lladdr) = answer else {
-            return (None, true, Vec::new());
+            return (None, begins, Vec::new());
         };
         n.state = NUD_REACHABLE;
         n.lladdr = lladdr;
@@ -6914,7 +6916,10 @@ mod tests {
         assert!(a.expire(start + SECOND).is_empty());
         assert_eq!(find(&a, "10.77.0.9").probes, 5);
         // A packet more waits with the first.
-        let _ = a.neigh_output(1000, ip4("10.77.0.9"), None, start + SECOND);
+        assert!(
+            !a.neigh_output(1000, ip4("10.77.0.9"), None, start + SECOND)
+                .1
+        );
         assert_eq!(a.neigh_gives_up(1000, ip4("10.77.0.9")), gives_up);
         assert_eq!(told(&a.expire(start + 3 * SECOND)), ["+10.77.0.9 0x20 6"]);
         assert_eq!(a.neigh_gives_up(1000, ip4("10.77.0.9")), None);

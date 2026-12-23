@@ -3548,6 +3548,226 @@ fn connections_fail_together_with_their_neighbour() {
         assert_eq!(error(&mut f, deaf), (0, 0), "{v6}");
     }
 }
+/// Two namespaces ([`pair_of_namespaces`]) at 10 seconds, A's loopback up,
+/// for what waits for a neighbour that nobody has at first.
+struct Waiting {
+    f: Fixture,
+    ns_a: u64,
+    ns_b: u64,
+    v6: bool,
+}
+impl Waiting {
+    fn new(v6: bool) -> Self {
+        let mut f = Fixture::new();
+        *f.host.random.lock().unwrap() = Some(0);
+        let (ns_a, ns_b) = pair_of_namespaces(&mut f);
+        enter(&mut f, ns_a);
+        let mut this = Self { f, ns_a, ns_b, v6 };
+        this.request(16, &[0u32, 1, 1, 1].map(u32::to_le_bytes).concat());
+        this.at(0);
+        this
+    }
+    /// Runs what is due `millis` after the start.
+    fn at(&mut self, millis: u64) {
+        let now = 10_000_000_000 + millis * 1_000_000;
+        self.f.host.now.store(now, Ordering::SeqCst);
+        let deadlines = Arc::clone(&self.f.kernel.files.readiness.deadlines);
+        deadlines.run(|| Some(now));
+    }
+    fn attribute(kind: u16, value: &[u8]) -> Vec<u8> {
+        let mut out = (4 + value.len() as u16).to_le_bytes().to_vec();
+        out.extend(kind.to_le_bytes());
+        out.extend(value);
+        out.resize(out.len().next_multiple_of(4), 0);
+        out
+    }
+    fn request(&mut self, kind: u16, payload: &[u8]) {
+        let f = &mut self.f;
+        let fd = f.ret(41, [16, 3, 0, 0, 0, 0]);
+        let len = netlink_request(f, DATA, kind, 0x405, 1, payload);
+        assert_eq!(f.ret(44, [fd, DATA, len, 0, 0, 0]), len);
+        assert_eq!(netlink_replies(f, fd)[0].4[..4], [0; 4], "{kind}");
+        assert_eq!(f.ret(3, [fd, 0, 0, 0, 0, 0]), 0);
+    }
+    fn ip(&self, last: u8) -> Vec<u8> {
+        if self.v6 {
+            documentation(last).to_vec()
+        } else {
+            vec![10, 0, 0, last]
+        }
+    }
+    fn family(&self) -> u8 {
+        if self.v6 { 10 } else { 2 }
+    }
+    /// B has `last` too, and listens on port 9.
+    fn answers(&mut self, last: u8) {
+        enter(&mut self.f, self.ns_b);
+        let mut address = vec![self.family(), if self.v6 { 64 } else { 24 }, 2, 0];
+        address.extend(1001u32.to_le_bytes());
+        address.extend(Self::attribute(2, &self.ip(last)));
+        self.request(20, &address);
+        let size = self.name(last);
+        let family = u64::from(self.family());
+        let listener = self.f.ret(41, [family, 1 | 0x800, 0, 0, 0, 0]);
+        let f = &mut self.f;
+        assert_eq!(f.ret(49, [listener, DATA + 0x200, size, 0, 0, 0]), 0);
+        assert_eq!(f.ret(50, [listener, 8, 0, 0, 0, 0]), 0);
+        enter(&mut self.f, self.ns_a);
+    }
+    /// A's neighbour `last` is at an address nothing has, for good.
+    fn misplaced(&mut self, last: u8) {
+        let mut neighbour = vec![self.family(), 0, 0, 0];
+        neighbour.extend(1000i32.to_le_bytes());
+        neighbour.extend([0x80, 0, 0, 0]);
+        neighbour.extend(Self::attribute(1, &self.ip(last)));
+        neighbour.extend(Self::attribute(2, &[2, 0, 0, 0, 0, last]));
+        self.request(28, &neighbour);
+    }
+    fn name(&mut self, last: u8) -> u64 {
+        let mut name = [0u8; 28];
+        let ip = self.ip(last);
+        let at = if self.v6 { 8 } else { 4 };
+        name[..4].copy_from_slice(&[self.family(), 0, 0, 9]);
+        name[at..at + ip.len()].copy_from_slice(&ip);
+        self.f.mem.write(GuestAddr(DATA + 0x200), &name).unwrap();
+        if self.v6 { 28 } else { 16 }
+    }
+    /// A nonblocking connection to `last`, with the lowest TTL `least`.
+    fn connect(&mut self, last: u8, least: u8) -> u64 {
+        let family = u64::from(self.family());
+        let fd = self.f.ret(41, [family, 1 | 0x800, 0, 0, 0, 0]);
+        self.takes_from(fd, least);
+        let size = self.name(last);
+        let r = self.f.ret(42, [fd, DATA + 0x200, size, 0, 0, 0]);
+        assert_eq!(r, Errno(115).to_syscall_return());
+        fd
+    }
+    /// `IP_MINTTL` or `IPV6_MINHOPCOUNT`.
+    fn takes_from(&mut self, fd: u64, least: u8) {
+        version_option(&mut self.f, fd, self.v6, [(0, 21), (41, 73)], least);
+    }
+    fn datagram(&mut self, last: u8) {
+        let family = u64::from(self.family());
+        let fd = self.f.ret(41, [family, 2, 0, 0, 0, 0]);
+        let size = self.name(last);
+        let r = self.f.ret(44, [fd, DATA, 1, 0, DATA + 0x200, size]);
+        assert_eq!(r, 1);
+    }
+    /// The socket's `SO_ERROR`, and whether it is connected.
+    fn state(&mut self, fd: u64) -> (i32, bool) {
+        let f = &mut self.f;
+        f.mem
+            .write(GuestAddr(DATA + 0x300), &28u32.to_le_bytes())
+            .unwrap();
+        let peer = f.ret(52, [fd, DATA + 0x200, DATA + 0x300, 0, 0, 0]);
+        (int_option(f, fd, 1, 4).1, peer == 0)
+    }
+}
+/// The SYN that waits for a neighbour goes once that resolves, as
+/// `__neigh_update` sends what waits: it opens the connection, or is lost,
+/// which brings no host unreachable, only the end of its tries.
+#[test]
+fn a_syn_goes_once_its_neighbour_resolves() {
+    for v6 in [false, true] {
+        let mut t = Waiting::new(v6);
+        // Datagrams ask first, so that the connections wait 0.4 seconds.
+        t.datagram(9);
+        t.datagram(8);
+        t.at(2_600);
+        let opens = t.connect(9, 0);
+        let lost = t.connect(8, 0);
+        t.at(2_700);
+        t.answers(9);
+        t.datagram(9);
+        t.misplaced(8);
+        t.at(2_700);
+        assert_eq!(t.state(opens), (0, true), "{v6}");
+        assert_eq!(t.state(lost), (0, false), "{v6}");
+        t.at(100_000);
+        assert_eq!(t.state(lost), (0, false), "{v6}");
+        t.at(2_600 + 131_000);
+        assert_eq!(t.state(lost), (110, false), "{v6}");
+    }
+}
+/// The SYN sent again after a host unreachable the socket took no notice of
+/// goes where its neighbour is valid by then: it opens the connection, or
+/// is lost, and no host unreachable comes for it.
+#[test]
+fn a_syn_sent_again_goes_where_its_neighbour_resolved() {
+    for v6 in [false, true] {
+        let mut t = Waiting::new(v6);
+        let opens = t.connect(9, 255);
+        let lost = t.connect(8, 255);
+        t.at(3_200);
+        for fd in [opens, lost] {
+            assert_eq!(t.state(fd), (0, false), "{v6}");
+            t.takes_from(fd, 0);
+        }
+        t.answers(9);
+        t.misplaced(8);
+        t.at(3_999);
+        assert_eq!(t.state(opens), (0, false), "{v6}");
+        t.at(4_000);
+        assert_eq!(t.state(opens), (0, true), "{v6}");
+        t.at(100_000);
+        assert_eq!(t.state(lost), (0, false), "{v6}");
+        t.at(131_000);
+        assert_eq!(t.state(lost), (110, false), "{v6}");
+    }
+}
+/// An IPv6 SYN sent again by another hop, where it is lost, or by no route,
+/// waits no more for the neighbour that gave up: no host unreachable comes.
+#[test]
+fn a_syn_sent_again_elsewhere_leaves_the_neighbour_that_gave_up() {
+    for elsewhere in [true, false] {
+        let mut t = Waiting::new(true);
+        let route = |last: u8| {
+            let mut far = documentation(0);
+            far[5] = 9;
+            let mut route = vec![10, 64, 0, 0, 254, 3, 0, 1, 0, 0, 0, 0];
+            route.extend(Waiting::attribute(1, &far));
+            route.extend(Waiting::attribute(5, &documentation(last)));
+            route.extend(Waiting::attribute(4, &1000u32.to_le_bytes()));
+            route
+        };
+        t.misplaced(4);
+        t.request(24, &route(3));
+        let fd = t.f.ret(41, [10, 1 | 0x800, 0, 0, 0, 0]);
+        t.takes_from(fd, 255);
+        let mut name = [0u8; 28];
+        name[..4].copy_from_slice(&[10, 0, 0, 9]);
+        name[8..24].copy_from_slice(&documentation(9));
+        name[13] = 9;
+        t.f.mem.write(GuestAddr(DATA + 0x200), &name).unwrap();
+        let r = t.f.ret(42, [fd, DATA + 0x200, 28, 0, 0, 0]);
+        assert_eq!(r, Errno(115).to_syscall_return());
+        t.at(3_200);
+        assert_eq!(t.state(fd), (0, false));
+        t.takes_from(fd, 0);
+        t.request(25, &route(3));
+        if elsewhere {
+            t.request(24, &route(4));
+        }
+        t.at(100_000);
+        assert_eq!(t.state(fd), (0, false), "{elsewhere}");
+        t.at(131_000);
+        assert_eq!(t.state(fd), (110, false), "{elsewhere}");
+    }
+}
+/// What joins the wait for a neighbour asks nothing of its own: one ARP
+/// request or neighbour solicitation goes for all.
+#[test]
+fn a_neighbour_is_asked_for_once() {
+    for v6 in [false, true] {
+        let mut t = Waiting::new(v6);
+        let sent = |t: &mut Waiting| device(&mut t.f, t.ns_a, "va")[3];
+        let before = sent(&mut t);
+        t.datagram(9);
+        t.datagram(9);
+        t.connect(9, 0);
+        assert_eq!(sent(&mut t) - before, 1, "{v6}");
+    }
+}
 /// 2001:db8::`last`.
 fn documentation(last: u8) -> [u8; 16] {
     [0x20, 1, 0xd, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, last]
@@ -3609,6 +3829,23 @@ fn pair_of_namespaces(f: &mut Fixture) -> (u64, u64) {
         request(f, route, 20, &address);
     }
     (ns_a, ns_b)
+}
+/// A device's received bytes and packets, and its sent ones.
+fn device(f: &mut Fixture, ns: u64, name: &str) -> [u64; 4] {
+    enter(f, ns);
+    let text = read_file(f, b"/proc/net/dev\0");
+    let line = text
+        .lines()
+        .find(|line| line.trim_start().starts_with(&format!("{name}:")))
+        .unwrap();
+    let fields: Vec<u64> = line
+        .split_once(':')
+        .unwrap()
+        .1
+        .split_whitespace()
+        .map(|field| field.parse().unwrap())
+        .collect();
+    [fields[0], fields[1], fields[8], fields[9]]
 }
 fn enter(f: &mut Fixture, ns: u64) {
     assert_eq!(f.ret(308, [ns, 0x4000_0000, 0, 0, 0, 0]), 0);
@@ -3973,23 +4210,6 @@ fn a_lost_syn_is_sent_again_but_one_waiting_for_its_neighbour_is_not() {
         f.host.now.store(now, Ordering::SeqCst);
         let deadlines = Arc::clone(&f.kernel.files.readiness.deadlines);
         deadlines.run(|| Some(now));
-    };
-    // A device's received bytes and packets, and its sent ones.
-    let device = |f: &mut Fixture, ns: u64, name: &str| {
-        enter(f, ns);
-        let text = read_file(f, b"/proc/net/dev\0");
-        let line = text
-            .lines()
-            .find(|line| line.trim_start().starts_with(&format!("{name}:")))
-            .unwrap();
-        let fields: Vec<u64> = line
-            .split_once(':')
-            .unwrap()
-            .1
-            .split_whitespace()
-            .map(|field| field.parse().unwrap())
-            .collect();
-        [fields[0], fields[1], fields[8], fields[9]]
     };
     let retrans = |f: &mut Fixture| {
         enter(f, ns_a);

@@ -2981,6 +2981,18 @@ still follow 7.0 and are moving to master
   every host, where Linux gives what the filesystem has allocated so far,
   which some (ext4 with delayed allocation, overlayfs) count later than
   `st_blocks`.
+- **Mounts in a host directory that ignores case**: on a host whose file
+  system takes `old` and `OLD` for one name (macOS and Windows by default),
+  a mount on a file or directory of a mounted host directory is found only by
+  the spelling it was made with, or by the new one once a rename changed it.
+  Another spelling leads to the host's file under the mount, which `rmdir` or
+  `unlink` can then remove. Linux finds the mount by each spelling of a name
+  in a directory that ignores case. This is being implemented.
+- **A host directory that cannot be listed, on macOS**: in a directory of a
+  mounted host directory that the user may search but not read (such as mode
+  `0300`), each call on a name in it gives `EACCES` on a macOS host
+  (`stat`, `open`, `mkdir`, `unlink`, `rename`). Linux needs no read
+  permission for them. This is being implemented.
 - **Errors of a mounted host directory on macOS and Windows**: a macOS
   host's `EPERM` (a locked file, or a directory its privacy settings
   protect) reaches the guest as `EACCES`. A name with a character Windows

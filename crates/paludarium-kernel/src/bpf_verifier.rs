@@ -34,9 +34,8 @@
 //! rejects programs Linux accepts, and never the other way round.
 //! - What is known of a scalar ([`scalar`]: its known bits and the values
 //!   it and its low half may have) is never more than master knows, and
-//!   less in places: so a jump
-//!   decided here is decided by master the same way, and one master
-//!   decides may be walked both ways here.
+//!   less in places: so a jump decided here is decided by master the same
+//!   way, and one master decides may be walked both ways here.
 //! - No state is pruned: every path is counted, against the same limit of
 //!   1,000,000 instructions and 8,192 pending branches, which Linux's
 //!   pruning only keeps it further from. A path that reaches a state one
@@ -2405,7 +2404,8 @@ struct Walk {
     /// What the instruction being walked did to the stacks so far.
     touched: Touched,
     /// Where each slot asked about is read, by its frame and place, and how
-    /// much more may be looked at for it.
+    /// much more may be looked at for all of them together: past that, a
+    /// slot is taken as read, so no more is accepted for it.
     slot_reads: HashMap<(u8, i64), Option<unread_slots::Read>>,
     slot_effort: usize,
     /// Where paths may meet ([`unread::meets`]).

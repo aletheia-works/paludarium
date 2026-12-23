@@ -1201,8 +1201,10 @@ still follow 7.0 and are moving to master
   master (7.0 makes one). A narrower spill or fill is a copy, as in
   Linux, when the value fits in it (a 4-byte fill of a 4-byte spill
   makes one if the spill was none), and otherwise none. A copy nothing
-  reads any more is not among the five, as in master. A
-  sign-extending fill is a copy only when the sign bit is clear, as in
+  reads any more is not among the five, as in master; for the slots of the
+  stack, at most 32 million instructions are looked at to tell, and past
+  that, which only a very long program may reach, a slot stays among them,
+  so a program master takes may be refused. A sign-extending fill is a copy only when the sign bit is clear, as in
   master (7.0 makes one whenever the value fits). It also prunes no
   states: a path that reaches a state another was in is not walked
   again, but its instructions are counted all the same, so a program

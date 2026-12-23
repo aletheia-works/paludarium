@@ -7842,18 +7842,15 @@ impl HeldFile {
         let Some(path) = &self.removed else {
             return false;
         };
-        if let Some(mount) = self.file.mount_held() {
-            return files.namespaced().target_attached(mount).is_some_and(|on| {
-                on.flags & paludarium_vfs::mount_flags::NOSUID == 0 && owner_holds(creds, &on)
-            });
-        }
-        // One from start-up, which the folders it was in still are on.
-        let mut at = &path[..];
-        while at.len() > 1 && files.fs().metadata(at, false).is_err() {
-            let end = at.iter().rposition(|&b| b == b'/').unwrap_or(0);
-            at = &at[..end.max(1)];
-        }
-        may_suid(files, creds, at)
+        let space = files.namespaced();
+        let on = match (self.file.mount_held(), self.file.mount_device()) {
+            (Some(mount), _) => space.target_attached(mount),
+            (None, Some(device)) => space.target_from_start(device),
+            (None, None) => return may_suid(files, creds, path),
+        };
+        on.is_some_and(|on| {
+            on.flags & paludarium_vfs::mount_flags::NOSUID == 0 && owner_holds(creds, &on)
+        })
     }
 }
 /// `mnt_may_suid` of the mount the file at `path` is on: one that is
@@ -8311,9 +8308,12 @@ fn check_held(
         )?;
     }
     // A memfd is on a device of its own, a secret or huge one on its file
-    // system's; a removed file still on its mount's.
+    // system's; a removed file still on that of the mount it was opened on,
+    // whatever is at its path now.
     let device = match removed {
-        Some(path) => files.fs().device(path),
+        Some(path) => file
+            .mount_device()
+            .unwrap_or_else(|| files.fs().device(path)),
         None => file
             .as_any()
             .and_then(|any| any.downcast_ref::<crate::memfd::Memfd>())

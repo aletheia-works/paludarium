@@ -242,7 +242,7 @@ static void taken(int how, int quiet, int script, int leased) {
 /* A set-ID file that only a descriptor leads to. */
 static void descriptor_only(int way) {
     static const char *const ways[] = {"a memfd", "a file", "a removed file", "a removed file, nosuid",
-        "a file of a detached mount", "a removed file of a detached mount"};
+        "a file of a detached mount", "a removed file of a detached mount", "a removed file below a nosuid mount"};
     char inode[32];
     struct stat s = {0};
     if (mount("t", "m", "tmpfs", way == 3 ? MS_NOSUID : 0, NULL)) printf("no mount: %d\n", errno);
@@ -261,7 +261,8 @@ static void descriptor_only(int way) {
         close(to);
     }
     if (way != 1 && way != 4) unlink("m/self");
-    if (way >= 4 && umount2("m", MNT_DETACH)) printf("no detach: %d\n", errno);
+    if ((way == 4 || way == 5) && umount2("m", MNT_DETACH)) printf("no detach: %d\n", errno);
+    if (way == 6 && mount("t", "m", "tmpfs", MS_NOSUID, NULL)) printf("no mount over it: %d\n", errno);
     fstat(fd, &s);
     snprintf(inode, sizeof inode, "%llu", (unsigned long long)s.st_ino);
     printf("%s:", ways[way]);
@@ -276,7 +277,8 @@ static void descriptor_only(int way) {
     }
     waitpid(child, NULL, 0);
     close(fd);
-    if (way < 4 && umount2("m", 0)) printf("still mounted: %d\n", errno);
+    if (way == 6 && umount2("m", 0)) printf("still covered: %d\n", errno);
+    if (way != 4 && way != 5 && umount2("m", 0)) printf("still mounted: %d\n", errno);
 }
 
 int main(int argc, char **argv) {
@@ -312,7 +314,7 @@ int main(int argc, char **argv) {
         for (int script = 0; script < 2; script++)
             for (int quiet = 0; quiet < 2; quiet++)
                 for (int how = KEPT; how <= RELINKED; how++) taken(how, quiet, script, leased);
-    for (int way = 0; way < 6; way++) descriptor_only(way);
+    for (int way = 0; way < 7; way++) descriptor_only(way);
     rmdir("m");
     if (chdir("/") || rmdir(dir)) printf("left something behind: %d\n", errno);
     return 0;

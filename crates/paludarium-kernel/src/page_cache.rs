@@ -1642,6 +1642,34 @@ fn quiet_now() -> Option<AtomicU32> {
 }
 /// The flags `F_SETFL` changes.
 const SETTABLE: u32 = 0o2000 | 0o4000 | 0o20000 | 0o40000 | 0o1000000;
+/// [`reopen_unchecked`], or for a file of a host that cannot open one again
+/// by its handle (`ENXIO`), an open of its name while that still leads to it.
+fn reopened(
+    inner: &Arc<dyn FileHandle>,
+    device: &Device,
+    flags: u32,
+) -> Result<Arc<dyn FileHandle>, Errno> {
+    let result = reopen_unchecked(inner, flags);
+    let Device::Mount(fs, number, place, ..) = device else {
+        return result;
+    };
+    let Err(error @ Errno(6)) = result else {
+        return result;
+    };
+    let stat = inner.stat()?;
+    let (path, unlinked) = Place::at(place);
+    let named = !unlinked
+        && matches!(stat.mode & 0o170000, REGULAR | 0o040000)
+        && fs.device(&path) == *number
+        && fs
+            .metadata(&path, false)
+            .is_ok_and(|now| now.inode == stat.inode);
+    if named {
+        fs.open(&path, flags, 0)
+    } else {
+        Err(error)
+    }
+}
 /// `inner.reopen(flags)`, or for a directory opened for writing by fanotify
 /// (`dentry_open`, which does not refuse it) the same opened for reading.
 fn reopen_unchecked(inner: &Arc<dyn FileHandle>, flags: u32) -> Result<Arc<dyn FileHandle>, Errno> {
@@ -1877,7 +1905,7 @@ impl CoherentFile {
                 }
             }
             let file = CoherentFile {
-                inner: reopen_unchecked(&inner, flags)?,
+                inner: reopened(&inner, &device, flags)?,
                 caches: Arc::clone(&caches),
                 device: device.copy(),
                 key: key.map_or_else(OnceLock::new, OnceLock::from),
@@ -2789,6 +2817,57 @@ mod tests {
         }
         fn set_flags(&self, _: u32) -> Result<(), Errno> {
             Ok(())
+        }
+    }
+
+    /// The file at `/f` of the file system, opened on a host whose files open
+    /// no second time by their handle.
+    struct OpensOnce(Arc<dyn FileSystem>);
+    impl FileHandle for OpensOnce {
+        fn read(&self, _: &mut [u8]) -> Result<usize, Errno> {
+            Ok(0)
+        }
+        fn write(&self, b: &[u8]) -> Result<usize, Errno> {
+            Ok(b.len())
+        }
+        fn seek(&self, _: i64, _: u32) -> Result<u64, Errno> {
+            Ok(0)
+        }
+        fn stat(&self) -> Result<FileStat, Errno> {
+            self.0.metadata(b"/f", false)
+        }
+        fn truncate(&self, _: u64) -> Result<(), Errno> {
+            Ok(())
+        }
+        fn flock(&self, _: u32) -> Result<(), Errno> {
+            Ok(())
+        }
+        fn flags(&self) -> u32 {
+            0
+        }
+        fn set_flags(&self, _: u32) -> Result<(), Errno> {
+            Ok(())
+        }
+    }
+    #[test]
+    fn an_event_opens_a_file_by_its_name_where_the_host_has_no_other_way() {
+        let fs: Arc<dyn FileSystem> = Arc::new(paludarium_vfs::MemFs::new());
+        for name in [&b"/f"[..], b"/g"] {
+            drop(fs.open(name, 0o102, 0o600).unwrap());
+        }
+        let once: Arc<dyn FileHandle> = Arc::new(OpensOnce(Arc::clone(&fs)));
+        let inode = once.stat().unwrap().inode;
+        for (at, found) in [(&b"/f"[..], Ok(inode)), (b"/g", Err(Errno(6)))] {
+            let device = Device::Mount(
+                Arc::clone(&fs),
+                fs.device(at),
+                Arc::new(Mutex::new(Place::opened_at(&fs, at))),
+                None,
+                Arc::clone(&fs),
+            );
+            let opened = reopened(&once, &device, 0);
+            let opened = opened.map(|file| file.stat().unwrap().inode);
+            assert_eq!(opened, found);
         }
     }
 

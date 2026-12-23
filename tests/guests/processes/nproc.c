@@ -40,6 +40,9 @@ struct cap_data {
 #ifndef CLONE_PIDFD
 #define CLONE_PIDFD 0x1000
 #endif
+#ifndef AT_EXECVE_CHECK
+#define AT_EXECVE_CHECK 0x10000
+#endif
 #ifndef SYS_clone3
 #define SYS_clone3 435
 #endif
@@ -161,6 +164,11 @@ static const char *run(const char *what) {
     char *argv[] = {"nproc", (char *)what, NULL}, *env[] = {NULL};
     execve("/proc/self/exe", argv, env);
     return en(errno);
+}
+/* Asks whether `path` may run, and runs nothing. */
+static const char *check(const char *path, int flags) {
+    char *argv[] = {"nproc", NULL}, *env[] = {NULL};
+    return en(syscall(SYS_execveat, AT_FDCWD, path, argv, env, AT_EXECVE_CHECK | flags) ? errno : 0);
 }
 /* execve in a child would lose the mark, so the case's own process does it. */
 #define CASE(name) static void name(int u)
@@ -362,6 +370,38 @@ CASE(exec_enoent_over) {
     over(u, 5);
     execve("/no/such", av, av + 1);
     printf("missing_over:%s ", en(errno));
+}
+CASE(check_over) {
+    over(u, 5);
+    printf("check:%s ", check("/proc/self/exe", 0));
+    printf("missing:%s ", check("/no/such", 0));
+    printf("flags:%s ", check("/proc/self/exe", 1));
+    printf("exec:%s ", run("ran"));
+}
+/* Whether a check that is let through takes the mark from the exec after. */
+CASE(check_raised_lowered) {
+    over(u, 5);
+    limit(50, 100);
+    printf("check:%s ", check("/proc/self/exe", 0));
+    limit(3, 100);
+    printf("exec:");
+    printf("%s ", run("ran"));
+}
+CASE(check_missing_lowered) {
+    over(u, 5);
+    limit(50, 100);
+    printf("missing:%s ", check("/no/such", 0));
+    limit(3, 100);
+    printf("exec:");
+    printf("%s ", run("ran"));
+}
+CASE(check_flags_lowered) {
+    over(u, 5);
+    limit(50, 100);
+    printf("flags:%s ", check("/proc/self/exe", 1));
+    limit(3, 100);
+    printf("exec:");
+    printf("%s ", run("ran"));
 }
 CASE(exec_fork_first) {
     over(u, 5);
@@ -847,6 +887,10 @@ static const struct row {
              {"exec_raised_lowered", exec_raised_lowered},
              {"exec_enoent", exec_enoent},
              {"exec_enoent_over", exec_enoent_over},
+             {"check_over", check_over},
+             {"check_raised_lowered", check_raised_lowered},
+             {"check_missing_lowered", check_missing_lowered},
+             {"check_flags_lowered", check_flags_lowered},
              {"exec_fork_first", exec_fork_first},
              {"exec_unmarked", exec_unmarked},
              {"exec_same_id", exec_same_id},

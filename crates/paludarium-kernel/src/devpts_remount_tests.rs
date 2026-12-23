@@ -1,0 +1,367 @@
+//! Remounts of `/dev/pts`: the options they take, what a new terminal is
+//! then, and what a read-only or `nodev` one refuses. The expected results
+//! are Linux 7.4's.
+//!
+//! No differential test compares them. A native run would change the options
+//! of the one devpts the machine's other tests make terminals in, and a
+//! devpts of the guest's own, mounted over `/dev/pts`, is not supported here
+//! (`mount` of type `devpts` is `ENODEV`).
+#![allow(clippy::unwrap_used, clippy::panic)]
+use crate::nosymfollow_tests::Env;
+use paludarium_types::GuestAddr;
+
+const DATA: u64 = 0x60_0000;
+const OUT: u64 = DATA + 0x4000;
+const FDCWD: u64 = -100_i64 as u64;
+const READ: u64 = 0;
+const OPEN: u64 = 2;
+const CLOSE: u64 = 3;
+const IOCTL: u64 = 16;
+const ACCESS: u64 = 21;
+const MKDIR: u64 = 83;
+const CHMOD: u64 = 90;
+const CHOWN: u64 = 92;
+const MOUNT: u64 = 165;
+const FSCONFIG: u64 = 431;
+const FSPICK: u64 = 433;
+const MS_RDONLY: u64 = 1;
+const MS_NOSUID: u64 = 2;
+const MS_NODEV: u64 = 4;
+const MS_NOEXEC: u64 = 8;
+const MS_SYNCHRONOUS: u64 = 16;
+const MS_REMOUNT: u64 = 32;
+const MS_MANDLOCK: u64 = 64;
+const MS_BIND: u64 = 4096;
+const RDWR_NOCTTY: u64 = 0o402;
+const TIOCSPTLCK: u64 = 0x4004_5431;
+
+const EACCES: i64 = -13;
+const EINVAL: i64 = -22;
+const ENOSPC: i64 = -28;
+const EROFS: i64 = -30;
+const EOPNOTSUPP: i64 = -95;
+
+const PTS: &str = "/dev/pts";
+/// What distributions mount it with.
+const USUAL: &str = "gid=5,mode=620";
+
+fn remount(e: &mut Env, at: &str, flags: u64, data: &str) -> i64 {
+    let (at, data) = (e.put(1, at), e.put(2, data));
+    e.call(MOUNT, [0, at, 0, MS_REMOUNT | flags, data])
+}
+/// The mount's and the superblock's options in the last mountinfo line of
+/// `at`.
+fn shown(e: &mut Env, at: &str) -> String {
+    let fd = e.on(OPEN, "/proc/self/mountinfo", [0, 0]);
+    assert!(fd >= 0);
+    let mut text = Vec::new();
+    loop {
+        let n = e.call(READ, [fd as u64, OUT, 0x1000, 0, 0]);
+        if n <= 0 {
+            break;
+        }
+        let mut bytes = vec![0; n as usize];
+        e.m.read(GuestAddr(OUT), &mut bytes).unwrap();
+        text.extend(bytes);
+    }
+    e.call(CLOSE, [fd as u64, 0, 0, 0, 0]);
+    let text = String::from_utf8(text).unwrap();
+    let line = text
+        .lines()
+        .rfind(|line| line.split(' ').nth(4) == Some(at))
+        .unwrap();
+    let own = line.split(' ').nth(5).unwrap();
+    format!("{own} {}", line.rsplit(' ').next().unwrap())
+}
+/// The mode, owner and group of `path`.
+fn owned(e: &mut Env, path: &str) -> (u32, u32, u32) {
+    assert_eq!(e.stat(path), 0, "{path}");
+    let word = |at| e.m.read_u64(GuestAddr(OUT + at)).unwrap();
+    (word(24) as u32, (word(24) >> 32) as u32, word(32) as u32)
+}
+fn master(e: &mut Env, ptmx: &str) -> i64 {
+    let fd = e.on(OPEN, ptmx, [RDWR_NOCTTY, 0]);
+    if fd >= 0 {
+        let zero = e.put(3, "\0\0\0");
+        assert_eq!(e.call(IOCTL, [fd as u64, TIOCSPTLCK, zero, 0, 0]), 0);
+    }
+    fd
+}
+fn close(e: &mut Env, fd: i64) {
+    assert_eq!(e.call(CLOSE, [fd as u64, 0, 0, 0, 0]), 0);
+}
+
+#[test]
+fn a_remount_starts_from_the_default_options() {
+    let mut e = Env::new();
+    let first = master(&mut e, "/dev/ptmx");
+    assert_eq!(owned(&mut e, "/dev/pts/0"), (0o020_620, 0, 5));
+    assert_eq!(e.on(CHMOD, "/dev/pts/ptmx", [0o604, 0]), 0);
+    assert_eq!(owned(&mut e, "/dev/pts/ptmx"), (0o020_604, 0, 0));
+    // The options, what the superblock shows, the mode of `ptmx`, and a new
+    // slave's mode, owner and group.
+    let none = "mode=600,ptmxmode=000";
+    for (data, options, ptmx, slave) in [
+        ("", none, 0, (0o600, 0, 0)),
+        (USUAL, "gid=5,mode=620,ptmxmode=000", 0, (0o620, 0, 5)),
+        (
+            "uid=7,gid=8,mode=666,ptmxmode=666",
+            "uid=7,gid=8,mode=666,ptmxmode=666",
+            0o666,
+            (0o666, 7, 8),
+        ),
+        ("mode=17777", "mode=7777,ptmxmode=000", 0, (0o7777, 0, 0)),
+        (
+            "ptmxmode=17777",
+            "mode=600,ptmxmode=7777",
+            0o7777,
+            (0o600, 0, 0),
+        ),
+        ("mode=0644,mode=600", none, 0, (0o600, 0, 0)),
+        ("max=1048576", none, 0, (0o600, 0, 0)),
+        ("max=0x10", "mode=600,ptmxmode=000,max=16", 0, (0o600, 0, 0)),
+        ("max=010", "mode=600,ptmxmode=000,max=8", 0, (0o600, 0, 0)),
+        ("newinstance", none, 0, (0o600, 0, 0)),
+        ("source=x", none, 0, (0o600, 0, 0)),
+        ("sync", "sync,mode=600,ptmxmode=000", 0, (0o600, 0, 0)),
+        (",,mode=611,", "mode=611,ptmxmode=000", 0, (0o611, 0, 0)),
+        ("uid=0", "uid=0,mode=600,ptmxmode=000", 0, (0o600, 0, 0)),
+        ("mode=0", "mode=000,ptmxmode=000", 0, (0, 0, 0)),
+    ] {
+        assert_eq!(remount(&mut e, PTS, 0, data), 0, "{data}");
+        assert_eq!(shown(&mut e, PTS), format!("rw,relatime rw,{options}"));
+        assert_eq!(owned(&mut e, "/dev/pts/ptmx"), (0o020_000 | ptmx, 0, 0));
+        let fd = master(&mut e, "/dev/ptmx");
+        let (mode, uid, gid) = slave;
+        assert_eq!(
+            owned(&mut e, "/dev/pts/1"),
+            (0o020_000 | mode, uid, gid),
+            "{data}"
+        );
+        close(&mut e, fd);
+    }
+    // The terminal that was there keeps its own.
+    assert_eq!(owned(&mut e, "/dev/pts/0"), (0o020_620, 0, 5));
+    close(&mut e, first);
+}
+
+#[test]
+fn a_refused_option_changes_nothing() {
+    let mut e = Env::new();
+    let before = shown(&mut e, PTS);
+    for data in [
+        "mode=9",
+        "mode=",
+        "mode",
+        "max=0",
+        "max=1048577",
+        "max=-1",
+        "newinstance=1",
+        "bogus",
+        "uid=-1",
+        "uid=4294967295",
+        "uid=4294967296",
+        "gid=x",
+        "gid=",
+        "uid",
+        "nosuid",
+        "dirsync",
+        "gid=5,bogus",
+        "MODE=600",
+        "source=x,source=y",
+    ] {
+        assert_eq!(remount(&mut e, PTS, 0, data), EINVAL, "{data}");
+        assert_eq!(shown(&mut e, PTS), before, "{data}");
+    }
+    // Neither a file of it nor another one of the kernel's is a mount.
+    for file in ["/dev/pts/ptmx", "/dev/null", "/proc/self/comm"] {
+        assert_eq!(remount(&mut e, file, 0, ""), EINVAL, "{file}");
+    }
+    assert_eq!(remount(&mut e, "/dev/mqueue", 0, ""), EOPNOTSUPP);
+}
+
+#[test]
+fn max_is_how_many_numbers_there_are() {
+    let mut e = Env::new();
+    let first = master(&mut e, "/dev/ptmx");
+    assert_eq!(remount(&mut e, PTS, 0, "max=2"), 0);
+    let second = master(&mut e, "/dev/ptmx");
+    assert!(second >= 0);
+    assert_eq!(master(&mut e, "/dev/ptmx"), ENOSPC);
+    // Fewer than are open: those stay, and only a number below it is free.
+    assert_eq!(remount(&mut e, PTS, 0, "max=1"), 0);
+    close(&mut e, second);
+    assert_eq!(master(&mut e, "/dev/ptmx"), ENOSPC);
+    close(&mut e, first);
+    let again = master(&mut e, "/dev/ptmx");
+    assert!(again >= 0);
+    assert_eq!(e.stat("/dev/pts/0"), 0);
+    close(&mut e, again);
+}
+
+/// What a read-only superblock and a read-only mount of it both refuse.
+fn refuses_changes(e: &mut Env) {
+    let fd = master(e, "/dev/ptmx");
+    assert!(fd >= 0);
+    let own = master(e, "/dev/pts/ptmx");
+    assert!(own >= 0);
+    close(e, own);
+    for (call, path, rest) in [
+        (CHMOD, "/dev/pts/0", [0o640, 0]),
+        (CHOWN, "/dev/pts/0", [3, 4]),
+        (CHMOD, "/dev/pts/ptmx", [0o606, 0]),
+        (CHMOD, PTS, [0o755, 0]),
+        (MKDIR, "/dev/pts/d", [0o755, 0]),
+    ] {
+        assert_eq!(e.on(call, path, rest), EROFS, "{call} {path}");
+    }
+    // A device is written to all the same.
+    assert_eq!(e.on(ACCESS, "/dev/pts/0", [2, 0]), 0);
+    assert_eq!(e.open("/dev/pts/0", RDWR_NOCTTY), 0);
+    close(e, fd);
+}
+
+#[test]
+fn flags_of_the_superblock_and_of_the_mount() {
+    let mut e = Env::new();
+    let quiet = MS_NOSUID | MS_NOEXEC;
+    let usual = "gid=5,mode=620,ptmxmode=666";
+    assert_eq!(
+        remount(&mut e, PTS, quiet | MS_SYNCHRONOUS | MS_MANDLOCK, USUAL),
+        0
+    );
+    assert_eq!(
+        shown(&mut e, PTS),
+        "rw,nosuid,noexec,relatime rw,sync,mand,gid=5,mode=620,ptmxmode=000"
+    );
+    assert_eq!(remount(&mut e, PTS, quiet | MS_RDONLY, usual), 0);
+    assert_eq!(
+        shown(&mut e, PTS),
+        format!("ro,nosuid,noexec,relatime ro,{usual}")
+    );
+    refuses_changes(&mut e);
+    assert_eq!(remount(&mut e, PTS, quiet, usual), 0);
+    // `MS_BIND` changes the mount alone, and its options are not read.
+    let bind = MS_BIND | quiet | MS_RDONLY;
+    assert_eq!(remount(&mut e, PTS, bind, "mode=600"), 0);
+    assert_eq!(
+        shown(&mut e, PTS),
+        format!("ro,nosuid,noexec,relatime rw,{usual}")
+    );
+    refuses_changes(&mut e);
+    // On a `nodev` mount only the `ptmx` of `/dev` itself opens.
+    assert_eq!(remount(&mut e, PTS, MS_BIND | MS_NODEV, ""), 0);
+    let fd = master(&mut e, "/dev/ptmx");
+    assert!(fd >= 0);
+    assert_eq!(master(&mut e, "/dev/pts/ptmx"), EACCES);
+    assert_eq!(e.open("/dev/pts/0", RDWR_NOCTTY), EACCES);
+    assert_eq!(e.open("/dev/pts/7", RDWR_NOCTTY), -2);
+    let o_path = 0o10_000_000;
+    assert!(e.on(OPEN, "/dev/pts/0", [o_path, 0]) >= 0);
+    assert_eq!(e.on(CHMOD, "/dev/pts/0", [0o640, 0]), 0);
+    assert_eq!(e.on(CHOWN, "/dev/pts/0", [3, 4]), 0);
+    assert_eq!(owned(&mut e, "/dev/pts/0"), (0o020_640, 3, 4));
+    close(&mut e, fd);
+}
+
+#[test]
+fn another_mount_of_it_has_the_same_options() {
+    let mut e = Env::new();
+    assert_eq!(e.on(MKDIR, "/tmp/pts", [0o755, 0]), 0);
+    assert_eq!(e.bind(PTS, "/tmp/pts"), 0);
+    let options = "gid=9,mode=602,ptmxmode=000";
+    assert_eq!(remount(&mut e, "/tmp/pts", 0, "gid=9,mode=602"), 0);
+    for at in ["/tmp/pts", PTS] {
+        let line = shown(&mut e, at);
+        assert!(line.ends_with(&format!(" rw,{options}")), "{line}");
+    }
+    let fd = master(&mut e, "/dev/ptmx");
+    assert_eq!(owned(&mut e, "/tmp/pts/0"), (0o020_602, 0, 9));
+    close(&mut e, fd);
+}
+
+#[test]
+fn a_context_picks_it() {
+    let mut e = Env::new();
+    // Set, then reconfigure: a refused option leaves the others as they
+    // are, and the reconfiguration takes the defaults.
+    for (key, value, set, says, options) in [
+        ("mode", "622", 0, "", "mode=622"),
+        (
+            "bogus",
+            "1",
+            EINVAL,
+            "e devpts: Unknown parameter 'bogus'\n",
+            "mode=600",
+        ),
+        (
+            "max",
+            "0",
+            EINVAL,
+            "e max must be greater than 0\n",
+            "mode=600",
+        ),
+        ("max", "1048577", EINVAL, "e max out of range\n", "mode=600"),
+    ] {
+        let pts = e.put(0, PTS);
+        let fd = e.call(FSPICK, [FDCWD, pts, 0, 0, 0]);
+        assert!(fd >= 0, "{fd}");
+        let fd = fd as u64;
+        let (at, text) = (e.put(1, key), e.put(2, value));
+        assert_eq!(e.call(FSCONFIG, [fd, 1, at, text, 0]), set, "{key}={value}");
+        assert_eq!(e.call(FSCONFIG, [fd, 7, 0, 0, 0]), 0);
+        let n = e.call(READ, [fd, OUT, 256, 0, 0]);
+        let mut said = vec![0; usize::try_from(n).unwrap_or(0)];
+        e.m.read(GuestAddr(OUT), &mut said).unwrap();
+        assert_eq!(String::from_utf8(said).unwrap(), says);
+        assert_eq!(
+            shown(&mut e, PTS),
+            format!("rw,nosuid,noexec,relatime rw,{options},ptmxmode=000")
+        );
+        close(&mut e, fd as i64);
+    }
+}
+
+#[test]
+fn it_makes_no_name_of_a_callers() {
+    let mut e = Env::new();
+    let eperm = -1;
+    assert_eq!(e.on(MKDIR, "/dev/pts/d", [0o755, 0]), eperm);
+    assert_eq!(e.on(MKDIR, "/dev/pts/ptmx", [0o755, 0]), -17);
+    assert_eq!(e.stat("/dev/pts/d"), -2);
+    let root = e.t.state.credentials.clone();
+    e.t.state.credentials.fsuid = 1000;
+    e.t.state.credentials.fsgid = 1000;
+    e.t.state.credentials.effective = 0;
+    assert_eq!(e.on(MKDIR, "/dev/pts/d", [0o755, 0]), EACCES);
+    e.t.state.credentials = root;
+}
+
+#[test]
+fn a_mode_of_its_directory_is_searched() {
+    let mut e = Env::new();
+    let fd = master(&mut e, "/dev/ptmx");
+    assert_eq!(e.on(CHMOD, PTS, [0o700, 0]), 0);
+    assert_eq!(owned(&mut e, PTS), (0o040_700, 0, 0));
+    let root = e.t.state.credentials.clone();
+    e.t.state.credentials.fsuid = 1000;
+    e.t.state.credentials.fsgid = 1000;
+    e.t.state.credentials.effective = 0;
+    assert_eq!(e.stat(PTS), 0);
+    assert_eq!(e.stat("/dev/pts/0"), EACCES);
+    assert_eq!(e.open(PTS, 0), EACCES);
+    e.t.state.credentials = root;
+    assert_eq!(e.stat("/dev/pts/0"), 0);
+    close(&mut e, fd);
+}
+
+#[test]
+fn a_remount_of_dev_makes_its_own_nodes_read_only() {
+    let mut e = Env::new();
+    assert_eq!(remount(&mut e, "/dev", MS_RDONLY, ""), 0);
+    assert_eq!(e.on(CHMOD, "/dev/null", [0o600, 0]), EROFS);
+    // devpts is another mount.
+    assert_eq!(e.on(CHMOD, "/dev/pts/ptmx", [0o600, 0]), 0);
+    assert_eq!(remount(&mut e, "/dev", 0, ""), 0);
+    assert_eq!(e.on(CHMOD, "/dev/null", [0o600, 0]), 0);
+}

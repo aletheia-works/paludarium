@@ -3944,6 +3944,22 @@ kernel.
   `FSCONFIG_CMD_CREATE` reconfigures the superblock, and `fsmount` mounts it
   again, with `FSMOUNT_NAMESPACE` as the root of a new mount namespace.
 
+- A remount of `/dev/pts` (`MS_REMOUNT`, or `fsconfig` of a context `fspick`
+  gives) takes devpts's options as Linux 7.4 does: `uid` and `gid` (the
+  owner and group of a slave made from then on, else those of whoever opens
+  its master), `mode` (its permission bits), `ptmxmode` (those of
+  `/dev/pts/ptmx`, which it takes at each remount whatever a `chmod` gave
+  it), `max` (how many numbers there are, up to 1048576: a master past them
+  opens with `ENOSPC`) and `newinstance` (which changes nothing); any other,
+  or a bad value, is `EINVAL`. An option it does not name goes back to its
+  default (`mode=600,ptmxmode=000`, no owner, no group), not to what it was,
+  and terminals there already stay as they are. mountinfo shows the options
+  as they are now. A read-only mount or superblock refuses a new mode, owner
+  or time of a file there by its path (`EROFS`), but terminals are made,
+  opened and written to all the same; on a `nodev` one the slaves and
+  `/dev/pts/ptmx` open with `EACCES`. A `/proc` or `/dev` remounted
+  read-only refuses such changes to its own files too.
+
 - `mount` of type `sysfs`, and `fsopen("sysfs")`, mount the sysfs of the
   caller's network namespace, with the same files as `/sys`. They need
   `CAP_SYS_ADMIN` over the user namespace that owns that network namespace
@@ -6074,7 +6090,7 @@ kernel.
   a symbolic link to `self/mounts` (0777, of size 11), as on Linux
   (`tmpfs` for the root, `hostfs` for each `--mount`, without host paths,
   `proc` for `/proc`, `devtmpfs` for `/dev`, `devpts` for `/dev/pts` (with
-  devpts's `gid=5,mode=620,ptmxmode=000`), the tmpfs on `/dev/shm`,
+  devpts's `gid=5,mode=620,ptmxmode=000` until a remount changes them), the tmpfs on `/dev/shm`,
   `mqueue` for `/dev/mqueue` and `sysfs` for `/sys` from start-up,
   and the tmpfs and bind mounts `mount` made, with their sources and, in
   `mountinfo`, the directory each shows as its root, whether the mount
@@ -7772,13 +7788,14 @@ kernel.
 
 - **Pseudo-terminals**, as Linux's devpts, `pty.c` and N_TTY line discipline
   make them. Each open of `/dev/ptmx` (5:2, mode 0666, root's and group 5,
-  `tty`, as udev leaves it; also devpts's own `/dev/pts/ptmx`, mode 0 and
+  `tty`, as udev leaves it; also devpts's own `/dev/pts/ptmx`, mode 0 until a
+  remount or a `chmod` changes it and
   root's, which without `CAP_DAC_OVERRIDE` opens with `EACCES`) makes a
   pair (through another mount of `/dev`, a terminal of the devpts mounted on
   `pts` beside `ptmx` there: `ENODEV` with none on it, `ENOENT` for a bind
   mount of `/dev/ptmx` alone), whose master's `fstat` is the node it was
   opened through, and whose slave is `/dev/pts/<n>`, the lowest free number: a character device (136:n, mode 0620, group 5, owned by
-  the opener) that `/dev/pts` lists while the master is open. The slave is
+  the opener, until a remount changes devpts's options) that `/dev/pts` lists while the master is open. The slave is
   locked until `TIOCSPTLCK` unlocks it, which with `TIOCGPTN` and
   `TIOCGPTLCK` makes `posix_openpt`, `grantpt`, `unlockpt`, `ptsname` and
   `openpty` work, and `TIOCGPTPEER` opens it from the master, in the
@@ -10960,12 +10977,14 @@ one only with an `--allow-net`.
   procfs refuses a new mode of a process's file (`proc_setattr`) and a new
   mode or owner of a sysctl's (`proc_sys_setattr`), `EPERM`; a
   pseudo-terminal's slave in `/dev/pts` takes a new mode and owner from its
-  owner, and `/dev`, its devices and its links (devtmpfs's) a new mode,
+  owner, and `/dev`, its devices and its links (devtmpfs's), `/dev/pts`
+  and `/dev/pts/ptmx` a new mode,
   owner and modification time for the whole machine, which their `stat`,
   the `fstat` of their open files and the next open's permission check see
   (`fchmod`, `fchown` and `futimens` of an open device change it too);
-  a new mode of `/dev` itself is searched on the way to any name there and
-  checked by an open of it, and an open `/dev` shows it at each `fstat`. `truncate` of a regular file there that the caller may write
+  a new mode of `/dev` or `/dev/pts` itself is searched on the way to any
+  name there and
+  checked by an open of it, and an open one shows it at each `fstat`. `truncate` of a regular file there that the caller may write
   succeeds and changes nothing, of a directory is `EISDIR` and of a device
   `EINVAL`. `chdir` and `fchdir` make a directory there the working
   directory, which `getcwd` names and relative paths start from. Root

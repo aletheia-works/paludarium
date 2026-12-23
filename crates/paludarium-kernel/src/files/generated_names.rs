@@ -212,22 +212,24 @@ fn directory(c: &Context<'_>, name: &Name) -> Result<FileStat, Errno> {
 /// files the kernel generates, whose names then stay as they are.
 fn writable_mount(c: &Context<'_>, name: &Name) -> Result<(), Errno> {
     // A walk by the directory's own path has not looked for a mount yet.
-    let of_dir = || c.files.generated_flags(&name.dir);
-    let flags = of_dir().or_else(|| {
-        c.files.through_generated(&name.dir, true)?;
-        of_dir()
-    });
-    match flags {
+    if crate::proc_mounts::reached(&name.dir).is_none() {
+        let _ = c.files.through_generated(&name.dir, true);
+    }
+    match c.files.generated_flags(&name.dir) {
         Some((_, true)) => Err(EROFS),
         _ => Ok(()),
     }
 }
 
 /// The lookup of the name in its directory: its file, none for one that is
-/// not there in `/dev` (a negative dentry), and `ENOENT` in `/proc`, whose
-/// lookups find only what is there.
+/// not there in `/dev` or `/dev/pts` (a negative dentry), and `ENOENT` in
+/// `/proc`, whose lookups find only what is there.
 fn looked_up(c: &Context<'_>, name: &Name) -> Result<Option<FileStat>, Errno> {
-    match generated_stat(c, &name.path, false)? {
+    let found = match generated_stat(c, &name.path, false) {
+        Err(Errno::ENOENT) if name.holder == Holder::Devpts => return Ok(None),
+        found => found?,
+    };
+    match found {
         Some((stat, ..)) => Ok(Some(stat)),
         // `/dev/shm`, a mount of the file system's own.
         None if mount_point(c, name) => Ok(c.files.fs().metadata(&name.path, false).ok()),

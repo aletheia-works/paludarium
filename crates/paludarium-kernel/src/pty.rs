@@ -54,13 +54,64 @@ const FLIP: usize = 640 * 1024;
 /// The master reads from its line discipline's buffer and the flip buffer
 /// behind it.
 const OUTPUT_LIMIT: usize = BUFFER + FLIP;
-/// What mountinfo shows of `/dev/pts`'s superblock after `rw`: the group
-/// and mode below, and the mode of its `ptmx` ([`ptmx_stat`]).
-pub(crate) const MOUNT_OPTIONS: &str = ",gid=5,mode=620,ptmxmode=000";
-/// The devpts group a slave belongs to and its mode, as distributions mount
-/// devpts (`gid=5,mode=620`).
+/// The `tty` group, which distributions give a devpts's slaves.
 pub(crate) const TTY_GROUP: u32 = 5;
-const SLAVE_MODE: u32 = 0o620;
+/// The most terminals the option `max` of a devpts may name.
+pub(crate) const MAX_TERMINALS: u32 = 1 << 20;
+/// The options of a devpts, which a remount changes
+/// ([`Devpts::set_options`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct MountOptions {
+    /// The owner and the group of a new slave; none for those of whoever
+    /// opens its master.
+    pub(crate) uid: Option<u32>,
+    pub(crate) gid: Option<u32>,
+    /// The permission bits of a new slave.
+    pub(crate) mode: u32,
+    /// Those of its own `ptmx`.
+    pub(crate) ptmx_mode: u32,
+    /// How many numbers its slaves may have.
+    pub(crate) max: u32,
+}
+impl Default for MountOptions {
+    /// Those of a devpts mounted with none.
+    fn default() -> Self {
+        Self {
+            uid: None,
+            gid: None,
+            mode: 0o600,
+            ptmx_mode: 0,
+            max: MAX_TERMINALS,
+        }
+    }
+}
+impl MountOptions {
+    /// Those distributions mount `/dev/pts` with.
+    fn from_start_up() -> Self {
+        Self {
+            gid: Some(TTY_GROUP),
+            mode: 0o620,
+            ..Self::default()
+        }
+    }
+    /// What mountinfo shows of them after `rw` or `ro`.
+    fn shown(&self) -> String {
+        let mut shown = String::new();
+        for (name, id) in [("uid", self.uid), ("gid", self.gid)] {
+            if let Some(id) = id {
+                shown.push_str(&format!(",{name}={id}"));
+            }
+        }
+        shown.push_str(&format!(
+            ",mode={:03o},ptmxmode={:03o}",
+            self.mode, self.ptmx_mode
+        ));
+        if self.max < MAX_TERMINALS {
+            shown.push_str(&format!(",max={}", self.max));
+        }
+        shown
+    }
+}
 /// The majors of the pseudo-terminal slaves and of `/dev/tty`, `/dev/ptmx`.
 const SLAVE_MAJOR: u64 = 136;
 pub(crate) const TTYAUX_MAJOR: u64 = 5;
@@ -419,7 +470,7 @@ fn upper(c: u8) -> u8 {
 }
 
 impl State {
-    fn new(uid: u32) -> Self {
+    fn new(uid: u32, gid: u32, mode: u32) -> Self {
         Self {
             termios: Termios::SLAVE,
             window: [0; 4],
@@ -450,8 +501,8 @@ impl State {
             packet: false,
             pktstatus: 0,
             uid,
-            gid: TTY_GROUP,
-            mode: SLAVE_MODE,
+            gid,
+            mode,
             edges: [0; 4],
             watchers: Default::default(),
             ldisc_down: false,
@@ -1161,39 +1212,73 @@ impl State {
 }
 
 /// One devpts instance: the pairs by number.
-#[derive(Default)]
 pub(crate) struct Devpts {
+    options: Mutex<MountOptions>,
     terminals: Mutex<BTreeMap<u32, Weak<Terminal>>>,
     /// Linux's `redirect`: the terminal file `TIOCCONS` gave the console's
     /// output, which it holds open until its terminal hangs up.
     redirect: Mutex<Option<Arc<dyn FileHandle>>>,
 }
+impl Default for Devpts {
+    fn default() -> Self {
+        Self {
+            options: Mutex::new(MountOptions::from_start_up()),
+            terminals: Mutex::default(),
+            redirect: Mutex::default(),
+        }
+    }
+}
 impl Devpts {
+    fn options(&self) -> MountOptions {
+        *self.options.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+    /// The options a remount leaves: the terminals made from now on take
+    /// them, and those there are stay as they are.
+    pub(crate) fn set_options(&self, options: MountOptions) {
+        *self.options.lock().unwrap_or_else(PoisonError::into_inner) = options;
+    }
+    /// What a mount of it keeps, which shows its options in mountinfo as
+    /// they are then.
+    pub(crate) fn kept(this: &Arc<Self>) -> paludarium_vfs::Kept {
+        let shown = Arc::clone(this);
+        paludarium_vfs::Kept(
+            Arc::clone(this) as Arc<dyn std::any::Any + Send + Sync>,
+            Some(Arc::new(move || shown.options().shown())),
+        )
+    }
     fn lock(&self) -> MutexGuard<'_, BTreeMap<u32, Weak<Terminal>>> {
         self.terminals
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
     }
     /// A new pair with the lowest free number (`ENOSPC` past
-    /// `kernel.pty.max`), its slave owned by `uid` and locked.
+    /// `kernel.pty.max`, or for a number past the option `max`), its slave
+    /// locked, and owned by `uid` and `gid` unless the options name others.
     fn create(
         self: &Arc<Self>,
         hub: &Arc<ReadinessHub>,
         processes: &Arc<Processes>,
-        uid: u32,
+        (uid, gid): (u32, u32),
     ) -> Result<Arc<Terminal>, Errno> {
+        let options = self.options();
         let mut terminals = self.lock();
         terminals.retain(|_, terminal| terminal.strong_count() != 0);
         if terminals.len() >= PTY_MAX {
             return Err(ENOSPC);
         }
-        let index = (0..).find(|n| !terminals.contains_key(n)).unwrap_or(0);
+        let index = (0..options.max)
+            .find(|n| !terminals.contains_key(n))
+            .ok_or(ENOSPC)?;
         let terminal = Arc::new(Terminal {
             index,
             hub: Arc::clone(hub),
             processes: Arc::downgrade(processes),
             devpts: Arc::downgrade(self),
-            state: Mutex::new(State::new(uid)),
+            state: Mutex::new(State::new(
+                options.uid.unwrap_or(uid),
+                options.gid.unwrap_or(gid),
+                options.mode,
+            )),
         });
         terminals.insert(index, Arc::downgrade(&terminal));
         Ok(terminal)
@@ -1432,7 +1517,8 @@ pub(crate) fn directory_stat() -> FileStat {
     }
 }
 /// `/dev/ptmx`'s `stat`, or with `devpts` that of `/dev/pts/ptmx`, whose
-/// mode is devpts's default `ptmxmode` of 0. `/dev/ptmx` is root's and the
+/// mode is devpts's default `ptmxmode` of 0 until a remount or a `chmod`
+/// changes it. `/dev/ptmx` is root's and the
 /// `tty` group's, as udev leaves it on the hosts Linux runs on; devpts's own
 /// is root's alone.
 pub(crate) fn ptmx_stat(devpts: bool) -> FileStat {
@@ -1534,10 +1620,12 @@ pub(crate) fn open_master(
     if !devpts && let Some(place) = &place {
         c.files.namespaced().devpts_of(place, false)?;
     }
-    let terminal =
-        c.files
-            .devpts
-            .create(&c.files.readiness, c.processes, c.process.credentials.fsuid)?;
+    let creds = &c.process.credentials;
+    let owner = (creds.fsuid, creds.fsgid);
+    let terminal = c
+        .files
+        .devpts
+        .create(&c.files.readiness, c.processes, owner)?;
     Ok(Arc::new(Master {
         terminal,
         flags: AtomicU32::new(flags & (3 | NONBLOCK)),
@@ -2793,7 +2881,7 @@ mod tests {
     use super::*;
 
     fn state() -> State {
-        let mut state = State::new(0);
+        let mut state = State::new(0, TTY_GROUP, 0o620);
         state.slaves = 1;
         state
     }
@@ -2940,7 +3028,7 @@ mod tests {
 
     #[test]
     fn packet_events() {
-        let mut state = State::new(0);
+        let mut state = State::new(0, TTY_GROUP, 0o620);
         state.stop();
         assert_eq!(state.pktstatus, 0);
         state.start();

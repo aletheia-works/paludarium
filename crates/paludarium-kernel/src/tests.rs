@@ -23275,7 +23275,9 @@ fn the_kernels_own_files_are_on_noexec_mounts() {
     ] {
         assert!(mount_says(&f.kernel.files, path, ST_NOEXEC), "{path:?}");
         assert!(!mount_says(&f.kernel.files, path, ST_NOSUID), "{path:?}");
-        assert!(!mount_says(&f.kernel.files, path, ST_NODEV), "{path:?}");
+        // `/proc` is mounted `nodev`; `/dev` and `/dev/pts` have devices.
+        let nodev = path.starts_with(b"/proc");
+        assert_eq!(mount_says(&f.kernel.files, path, ST_NODEV), nodev);
     }
     assert!(!mount_says(&f.kernel.files, b"/tmp/x", ST_NOEXEC));
 }

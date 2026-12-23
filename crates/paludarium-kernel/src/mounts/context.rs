@@ -11,6 +11,7 @@ use paludarium_types::{Errno, GuestAddr};
 use paludarium_vfs::{NewTmpfs, Target, mount_flags as mnt};
 
 use super::bpffs::{self, Bpffs};
+use super::devptsfs::{self, Devpts};
 use super::procfs::{self, Procfs};
 use super::sysfs::{self, Sysfs};
 use super::{
@@ -87,7 +88,8 @@ enum Purpose {
         made: Option<Made>,
     },
     /// The superblock of mount `mount` (`FS_CONTEXT_FOR_RECONFIGURE`), and
-    /// the options asked of it, a proc file system's own in `proc`. `held` keeps the mount table of the
+    /// the options asked of it, a proc file system's own in `proc` and a
+    /// devpts's in `pts`. `held` keeps the mount table of the
     /// namespace `FSMOUNT_NAMESPACE` made, and is never read: it only keeps
     /// the table, where the mount is found, alive after the namespace has
     /// ended, as Linux's context holds the superblock.
@@ -95,6 +97,7 @@ enum Purpose {
         mount: u64,
         asked: Box<Tmpfs>,
         proc: Box<Procfs>,
+        pts: Box<Devpts>,
         held: Option<Arc<paludarium_vfs::MountTable>>,
     },
 }
@@ -283,7 +286,7 @@ fn fsopen(c: &mut Context<'_>, name: u64, flags: u64) -> Result<u64, Errno> {
 /// followed unless `FSPICK_SYMLINK_NOFOLLOW`, an empty path naming `dfd`
 /// with `FSPICK_EMPTY_PATH`), then the root of a mount (`EINVAL`), whose
 /// superblock the context reconfigures. `/proc` and `/dev`, which the kernel
-/// generates, are not supported (`EOPNOTSUPP`).
+/// generates, are not supported (`EOPNOTSUPP`), but for `/dev/pts`.
 fn fspick(c: &mut Context<'_>, dfd: u64, ptr: u64, flags: u64) -> Result<u64, Errno> {
     let namespaces = c.group.namespaces(c.tid);
     if !may_mount(c, &namespaces.mnt) {
@@ -296,7 +299,19 @@ fn fspick(c: &mut Context<'_>, dfd: u64, ptr: u64, flags: u64) -> Result<u64, Er
     let empty = flags & FSPICK_EMPTY_PATH != 0;
     let raw = crate::files::path(c, ptr)?;
     let follow = flags & FSPICK_SYMLINK_NOFOLLOW == 0;
-    let found = crate::files::mount_at(c, dfd, raw, follow, empty)?.ok_or(Errno::EOPNOTSUPP)?;
+    let found = match crate::files::mount_at(c, dfd, raw.clone(), follow, empty)? {
+        Some(found) => found,
+        None if crate::files::names_node_at(
+            c,
+            (dfd, raw),
+            (follow, empty),
+            crate::devices::Entry::Pts,
+        )? =>
+        {
+            b"/dev/pts".to_vec()
+        }
+        None => return Err(Errno::EOPNOTSUPP),
+    };
     let target = c.files.namespaced().target(&found)?;
     if !target.root {
         return Err(Errno::EINVAL);
@@ -305,6 +320,7 @@ fn fspick(c: &mut Context<'_>, dfd: u64, ptr: u64, flags: u64) -> Result<u64, Er
         mount: target.id,
         asked: Box::new(Tmpfs::fresh(c, None)),
         proc: Box::new(Procfs::fresh(None)),
+        pts: Box::default(),
         held: None,
     };
     let context = FsContext::new(purpose, Phase::ReconfParams, true);
@@ -389,9 +405,13 @@ fn fsconfig(c: &mut Context<'_>, a: [u64; 6]) -> Result<u64, Errno> {
     // `finish_clean_context`: a context mounted or reconfigured gathers
     // parameters for the next reconfiguration.
     if state.phase == Phase::AwaitingReconf {
-        if let Purpose::Reconfigure { asked, proc, .. } = &mut state.purpose {
+        if let Purpose::Reconfigure {
+            asked, proc, pts, ..
+        } = &mut state.purpose
+        {
             **asked = Tmpfs::fresh(c, None);
             **proc = Procfs::fresh(None);
+            **pts = Devpts::default();
         }
         state.phase = Phase::ReconfParams;
     }
@@ -466,6 +486,9 @@ fn fsconfig(c: &mut Context<'_>, a: [u64; 6]) -> Result<u64, Errno> {
                     asked.sb_set = proc.sb_set;
                     asked.sb_clear = proc.sb_clear;
                     parsed
+                }
+                Purpose::Reconfigure { asked, pts, .. } if kind == devptsfs::KIND => {
+                    pts.parse(c, asked, &key, value)
                 }
                 // A BPF file system parses into a context its reconfigure
                 // drops, the common flags aside.
@@ -587,7 +610,11 @@ fn reconfigure(c: &Context<'_>, state: &mut State) -> Result<u64, Errno> {
         return Err(EBUSY);
     }
     let Purpose::Reconfigure {
-        mount, asked, proc, ..
+        mount,
+        asked,
+        proc,
+        pts,
+        ..
     } = &state.purpose
     else {
         return Err(EBUSY);
@@ -602,7 +629,13 @@ fn reconfigure(c: &Context<'_>, state: &mut State) -> Result<u64, Errno> {
     }
     let asked = (**asked).clone();
     let proc = (found.kind == procfs::KIND).then(|| (**proc).clone());
-    let result = changed(c, &found, &asked, state.named, proc.as_ref());
+    let pts = (found.kind == devptsfs::KIND).then(|| (**pts).clone());
+    let result = changed(
+        c,
+        &found,
+        (&asked, proc.as_ref(), pts.as_ref()),
+        state.named,
+    );
     match result {
         Ok(()) => {
             state.phase = Phase::AwaitingReconf;
@@ -617,19 +650,20 @@ fn reconfigure(c: &Context<'_>, state: &mut State) -> Result<u64, Errno> {
 }
 
 /// `reconfigure_super` of `found`'s superblock with the flags `asked` sets
-/// of those `mask` has, and its options (a proc file system's in `proc`).
+/// of those `mask` has, and its options (a proc file system's in `proc`, a
+/// devpts's in `pts`).
 fn changed(
     c: &Context<'_>,
     found: &Target,
-    asked: &Tmpfs,
+    (asked, proc, pts): (&Tmpfs, Option<&Procfs>, Option<&Devpts>),
     mask: u64,
-    proc: Option<&Procfs>,
 ) -> Result<(), Refused> {
     if mask & !MS_RMT_MASK != 0 {
         return Err(Errno::EINVAL.into());
     }
     let read_only = (mask & MS_RDONLY != 0).then_some(asked.sb_set & MS_RDONLY != 0);
-    reconfigure_superblock(c, found, (asked, proc), read_only, mask, asked.sb_set, None)
+    let asked_of = (asked, proc, pts);
+    reconfigure_superblock(c, found, asked_of, read_only, mask, asked.sb_set, None)
 }
 
 /// `fsmount(fs_fd, flags, attr_flags)`, as Linux master's: the flags
@@ -774,6 +808,7 @@ fn fsmount(c: &mut Context<'_>, fd: u64, flags: u64, attrs: u64) -> Result<u64, 
         mount: id,
         asked: Box::new(Tmpfs::fresh(c, None)),
         proc: Box::new(Procfs::fresh(None)),
+        pts: Box::default(),
         held: None,
     };
     state.phase = Phase::AwaitingReconf;

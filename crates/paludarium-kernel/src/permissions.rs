@@ -501,15 +501,14 @@ pub(crate) fn walk(
     let mut links = 0;
     while let Some(part) = pending.pop() {
         let here = join(&parts);
-        // A walk that starts in `/dev` (the working directory or a
-        // descriptor of it) searches it too, for any name, `.` and `..` as
-        // well, as Linux's `may_lookup` does.
-        if here == b"/dev" {
-            permission(
-                creds,
-                &files.dev_nodes.stat(crate::devices::Entry::Directory),
-                MAY_EXEC,
-            )?;
+        // A walk that starts in `/dev` or `/dev/pts` (the working directory
+        // or a descriptor of it) searches it too, for any name, `.` and `..`
+        // as well, as Linux's `may_lookup` does.
+        let searched = |entry| permission(creds, &files.dev_nodes.stat(entry), MAY_EXEC);
+        match &here[..] {
+            b"/dev" => searched(crate::devices::Entry::Directory)?,
+            b"/dev/pts" => searched(crate::devices::Entry::Pts)?,
+            _ => {}
         }
         // The kernel's own files are checked where it makes them; a name
         // root added to `/dev`, and what is below it, is walked as on any
@@ -548,13 +547,17 @@ pub(crate) fn walk(
             .last()
             .is_some_and(|next| added_below_dev(&candidate, next));
         // `/dev` itself is searched with any mode root gave it, on the way
-        // to any name there, the kernel's own as well.
+        // to any name there, the kernel's own as well, and so is `/dev/pts`.
         if candidate == b"/dev" && !pending.is_empty() {
-            permission(
-                creds,
-                &files.dev_nodes.stat(crate::devices::Entry::Directory),
-                MAY_EXEC,
-            )?;
+            searched(crate::devices::Entry::Directory)?;
+        }
+        let into_pts = match &candidate[..] {
+            b"/dev" => pending.len() > 1 && pending.last().is_some_and(|next| next == b"pts"),
+            b"/dev/pts" => !last,
+            _ => false,
+        };
+        if into_pts {
+            searched(crate::devices::Entry::Pts)?;
         }
         if crate::files::generated(&candidate) && !into_added {
             return Ok(Found::default());
@@ -647,6 +650,16 @@ pub(crate) fn search(
     walk(files, creds, dir, raw, follow)
 }
 
+/// Whether the kernel's `path` in `/dev` or `/dev/pts` is a device that is
+/// there.
+fn kernels_device(files: &Files, path: &[u8]) -> bool {
+    use crate::devices::Entry;
+    match crate::devices::entry(path) {
+        Some(Entry::Slave(number)) => number.is_some_and(|n| files.devpts.named(n).is_some()),
+        Some(Entry::Device(_) | Entry::Ptmx { .. } | Entry::Userfaultfd | Entry::Tty) => true,
+        _ => false,
+    }
+}
 /// `open`'s checks (`may_open`, `may_o_create`): reading or writing the
 /// file it opens, as its access mode and `O_TRUNC` ask, or writing and
 /// searching the directory a new file goes into. Returns that directory's
@@ -684,10 +697,11 @@ pub(crate) fn open(
     // it, before its permission.
     if flags & O_PATH == 0
         && let Ok(path) = files.path(dir, raw.to_vec())
-        && files
-            .fs()
-            .metadata(&path, follow)
-            .is_ok_and(|stat| matches!(stat.mode & TYPE, 0o020000 | 0o060000))
+        && (kernels_device(files, &path)
+            || files
+                .fs()
+                .metadata(&path, follow)
+                .is_ok_and(|stat| matches!(stat.mode & TYPE, 0o020000 | 0o060000)))
         && crate::files::mount_says(files, &path, crate::files::ST_NODEV)
     {
         return Err(Errno::EACCES);

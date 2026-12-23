@@ -526,8 +526,11 @@ still follow 7.0 and are moving to master
   elsewhere. A new devtmpfs mount holds the same names, the kernel's and
   root's, as it is `/dev`'s superblock mounted again.
 - **Changing the generated files, in part**: `/dev`, its devices and its
-  links keep a new mode, owner and modification time for the whole machine,
+  links, `/dev/pts` and `/dev/pts/ptmx` keep a new mode, owner and modification time for the whole machine,
   as devtmpfs's inodes do, and a pseudo-terminal's slave keeps its own.
+  A slave's times are not kept (in progress): a time set by its path
+  succeeds and changes nothing, and `futimens` of an open slave is `EPERM`,
+  where Linux 7.4 takes both.
   Only the modification time is kept: their `stat`, like every file's
   here, shows access and change times of 0, where Linux keeps the access
   time given and sets the change time to the time of each change. A new
@@ -2077,12 +2080,13 @@ still follow 7.0 and are moving to master
   file systems and bind mounts, and mounts sysfs and the kernel's own
   devtmpfs again;
   any other type is `ENODEV`, as from a kernel without it, for `fsopen`
-  too. A proc file system may be mounted, or moved
+  too. That includes a new devpts, which Linux mounts as an instance with
+  terminals of its own (in progress). A proc file system may be mounted, or moved
   with `move_mount`, on the generated `/proc` itself. Once Linux's checks
   before them pass, any other mount on or a move of the generated `/proc` or
   `/dev` (or a file in them, but for `/dev/shm`, the names root made in
   `/dev` and what is below these),
-  a remount of `/dev/pts` or `/dev/mqueue` (in progress; Linux 7.4 takes it),
+  a remount of `/dev/mqueue` (in progress; Linux 7.4 takes it),
   `pidns` on a new proc file system, `open_tree`'s copy
   of a link itself in `/proc` or `/dev`
   (`AT_SYMLINK_NOFOLLOW`), and a namespace with `/proc` or `/dev` as its
@@ -2098,7 +2102,8 @@ still follow 7.0 and are moving to master
   later shows such files tells the flags of the mount now at the place it was
   opened at, or of the mount from start-up for one reached by a link of
   `/dev` (`/dev/fd/.`), where Linux tells those of the mount it was opened on
-  (in progress). Not supported either are `fspick` of `/proc` or `/dev`, and an
+  (in progress). Not supported either are `fspick` of `/proc` or `/dev`
+  (but for `/dev/pts`), and an
   idmapped mount (`mount_setattr`'s and `open_tree_attr`'s
   `MOUNT_ATTR_IDMAP`, after the checks of its user namespace's descriptor).
   The differential test of `FSMOUNT_NAMESPACE`, new in Linux master, runs on

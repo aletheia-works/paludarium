@@ -52,6 +52,8 @@ mod deadlines;
 #[cfg(test)]
 mod dev_mounts_tests;
 mod devices;
+#[cfg(test)]
+mod devpts_remount_tests;
 mod dnotify;
 #[cfg(test)]
 mod end_host_thread_tests;

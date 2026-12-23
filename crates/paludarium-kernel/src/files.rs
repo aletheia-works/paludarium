@@ -296,11 +296,12 @@ fn device_names(host: Option<&Arc<dyn paludarium_host::Host>>) -> paludarium_vfs
 /// ([`crate::sysfs`], which turns `aux_clocks` on and off), as Linux has
 /// them from start-up, whose files take their times from `host`'s realtime
 /// clock and charge their pages to `shmem_charges`. The machine's sysfs
-/// comes with it.
+/// comes with it. `devpts` is on `/dev/pts`.
 fn first_table(
     lower: &Arc<dyn FileSystem>,
     host: Option<&Arc<dyn paludarium_host::Host>>,
     dev_names: &paludarium_vfs::GeneratedBacking,
+    devpts: &Arc<crate::pty::Devpts>,
     proc_super: &Arc<crate::proc_mounts::Super>,
     shmem_charges: &paludarium_mmu::ShmemCharges,
     aux_clocks: &Arc<crate::aux_clocks::AuxClocks>,
@@ -348,9 +349,9 @@ fn first_table(
     };
     // devpts and mqueue, which the kernel answers for by their paths: the
     // stand-ins' roots are what a walk sees going through.
-    let below_dev = |kind, options, base: &[u8], stat| paludarium_vfs::GeneratedSource {
+    let below_dev = |kind, base: &[u8], stat, kept| paludarium_vfs::GeneratedSource {
         kind,
-        options,
+        options: "",
         device: 0,
         base: base.to_vec(),
         path: b"/".to_vec(),
@@ -359,18 +360,17 @@ fn first_table(
         shallow: true,
         mount_namespace: None,
         instance: 0,
-        kept: None,
+        kept,
         backing: None,
     };
     let pts = below_dev(
         "devpts",
-        crate::pty::MOUNT_OPTIONS,
         b"/dev/pts",
         crate::pty::directory_stat(),
+        Some(crate::pty::Devpts::kept(devpts)),
     );
     let queues = below_dev(
         "mqueue",
-        "",
         b"/dev/mqueue",
         FileStat {
             inode: 1,
@@ -378,6 +378,7 @@ fn first_table(
             links: 2,
             ..FileStat::default()
         },
+        None,
     );
     let started = i128::from(clock().unwrap_or(0));
     let sys = crate::sysfs::SysFs::new(
@@ -515,6 +516,7 @@ impl Default for Files {
         let caches = Arc::default();
         let lower: Arc<dyn FileSystem> = Arc::new(fs);
         let dev_names = device_names(None);
+        let devpts = Arc::default();
         let proc_super = Arc::default();
         let shmem_charges = paludarium_mmu::ShmemCharges::default();
         let aux_clocks = Arc::default();
@@ -522,6 +524,7 @@ impl Default for Files {
             &lower,
             None,
             &dev_names,
+            &devpts,
             &proc_super,
             &shmem_charges,
             &aux_clocks,
@@ -533,7 +536,7 @@ impl Default for Files {
             terminal_size: None,
             network: None,
             unix: Arc::default(),
-            devpts: Arc::default(),
+            devpts,
             dev_nodes: Arc::default(),
             dev_names,
             proc_super,
@@ -1043,6 +1046,7 @@ impl Files {
             &fs,
             self.host.as_ref(),
             &self.dev_names,
+            &self.devpts,
             &self.proc_super,
             &self.shmem_charges,
             &self.aux_clocks,
@@ -1903,9 +1907,15 @@ impl Files {
     }
     /// The mount flags ([`paludarium_vfs::mount_flags`]) of the mount the
     /// running call reached the kernel's `file` through, and whether it is
-    /// read-only; none for one on the mount it has from start-up.
+    /// read-only: the kernel's own for a file no other was noted for, which
+    /// a remount may have changed since start-up.
     pub(crate) fn generated_flags(&self, file: &[u8]) -> Option<(u32, bool)> {
-        match crate::proc_mounts::reached(file)? {
+        let Some(through) = crate::proc_mounts::reached(file) else {
+            let (_, base, _) = generated_mount(file)?;
+            let own = self.namespaced().kernels_own_flags(base);
+            return own.map(|(flags, read_only, _)| (flags, read_only));
+        };
+        match through {
             crate::proc_mounts::Through::Mount {
                 flags, read_only, ..
             } => Some((flags, read_only)),
@@ -3237,9 +3247,8 @@ const ST_RELATIME: u64 = 0x1000;
 /// `may_open_dev`, `MNT_NOSUID` for `mnt_may_suid`). A file the kernel
 /// generates is on the mount Linux has there ([`generated_mount`]), all of
 /// them `noexec` (so `mmap` with `PROT_EXEC` of `/dev/zero` is `EPERM`, and
-/// `access` with `X_OK` `EACCES`); their `nosuid` and `nodev` refuse
-/// nothing, as no file there has a set-ID bit or is a device on a `nodev`
-/// mount, and are left out. The callers give a link's target, so a file
+/// `access` with `X_OK` `EACCES`); their `nosuid` refuses nothing, as no
+/// file there has a set-ID bit, and is left out. The callers give a link's target, so a file
 /// reached through `/proc/self/fd` or `/proc/self/exe` is on its own mount.
 pub(crate) fn mount_says(files: &Files, path: &[u8], flag: u64) -> bool {
     if path.is_empty() {
@@ -3375,7 +3384,9 @@ pub(crate) fn generated_source(
         instance: view.as_ref().map_or(0, |view| view.device),
         kept: match view {
             Some(view) => Some(view.kept_again()),
-            None => (kind == "proc").then(|| crate::proc_mounts::Super::kept(&c.files.proc_super)),
+            None if kind == "proc" => Some(crate::proc_mounts::Super::kept(&c.files.proc_super)),
+            None if kind == "devpts" => Some(crate::pty::Devpts::kept(&c.files.devpts)),
+            None => None,
         },
         // The names in `/dev` that are not the kernel's nodes are there too.
         backing: (p == b"/dev").then(|| dev_backing(c)),
@@ -3663,6 +3674,29 @@ fn generated_mount(p: &[u8]) -> Option<(&'static str, &'static [u8], u32)> {
         p.strip_prefix(*base)
             .is_some_and(|rest| rest.is_empty() || rest[0] == b'/')
     })
+}
+/// Whether the path at `ptr`, its last link followed, names the node
+/// `entry` where the kernel has it, not in another mount of it.
+pub(crate) fn names_node(
+    c: &Context<'_>,
+    ptr: u64,
+    entry: crate::devices::Entry,
+) -> Result<bool, Errno> {
+    names_node_at(c, ((-100i32) as u64, path(c, ptr)?), (true, false), entry)
+}
+/// [`names_node`] of the path `raw` from `dir`, as [`names_proc_at`] takes
+/// them, its last link followed with `follow`.
+pub(crate) fn names_node_at(
+    c: &Context<'_>,
+    (dir, raw): (u64, Vec<u8>),
+    (follow, empty): (bool, bool),
+    entry: crate::devices::Entry,
+) -> Result<bool, Errno> {
+    if raw.is_empty() && !empty {
+        return Ok(false);
+    }
+    let p = place_at(c, dir, raw, follow)?;
+    Ok(paludarium_vfs::normalize_path(&p).is_ok_and(|p| crate::devices::entry(&p) == Some(entry)))
 }
 /// The normalized path `p` with `/proc/self` and `/proc/thread-self`
 /// taken as the links they are, to the caller's own directories.
@@ -12888,10 +12922,6 @@ fn open_path(
     let file: Arc<dyn FileHandle> = if let Some(entry) = crate::devices::entry(p) {
         const O_DIRECTORY: u32 = 0o200000;
         match entry {
-            crate::devices::Entry::Pts if flags & 3 != 0 => return Err(Errno::EISDIR),
-            crate::devices::Entry::Pts => Arc::new(
-                crate::proc::OwnDirectory::opened(flags, crate::pty::directory_stat()).of_devices(),
-            ),
             crate::devices::Entry::Slave(None) => return Err(Errno::ENOENT),
             crate::devices::Entry::Mqueue => crate::mqueue::MountedRoot::open(c, flags)?,
             crate::devices::Entry::Queue => {
@@ -12925,10 +12955,12 @@ fn open_path(
                 opened => opened?,
             },
             // A directory opens only for reading, a device not as one.
-            crate::devices::Entry::Directory if flags & 3 != 0 => return Err(Errno::EISDIR),
-            // `may_open` of the mode `/dev` has now, and an `fstat` that
-            // shows it as it is then.
-            crate::devices::Entry::Directory => {
+            crate::devices::Entry::Directory | crate::devices::Entry::Pts if flags & 3 != 0 => {
+                return Err(Errno::EISDIR);
+            }
+            // `may_open` of the mode `/dev` or `/dev/pts` has now, and an
+            // `fstat` that shows it as it is then.
+            crate::devices::Entry::Directory | crate::devices::Entry::Pts => {
                 if flags & O_PATH == 0 {
                     crate::permissions::permission(
                         &c.process.credentials,
@@ -15601,7 +15633,7 @@ fn known_stat(
         Some(
             entry @ (crate::devices::Entry::Pts | crate::devices::Entry::Ptmx { devpts: true }),
         ) => Ok(Some((
-            crate::devices::stat(entry),
+            c.files.dev_nodes.stat(entry),
             device(c, path),
             SMALL_BLOCK_SIZE,
         ))),

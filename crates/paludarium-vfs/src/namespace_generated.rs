@@ -178,6 +178,14 @@ impl GeneratedSource {
     pub(super) fn machine_path(&self, rest: &[u8]) -> Vec<u8> {
         joined(&self.base, &joined(&self.path, rest))
     }
+    /// Whether its root is at `path` ([`Self::machine_path`] of `/`), which
+    /// for a whole file system needs no path put together.
+    fn is_machine_path(&self, path: &[u8]) -> bool {
+        if self.path == b"/" {
+            return self.base == path;
+        }
+        self.machine_path(b"/") == path
+    }
 }
 
 /// The stand-in a walk sees for a bind mount of a generated file: its root
@@ -887,7 +895,7 @@ impl NamespacedFs {
         let entries = self.table.snapshot();
         let e = entries.iter().find(|e| {
             matches!(&e.backing, Backing::Generated(fs)
-                if fs.0.shallow && fs.0.instance == 0 && fs.0.machine_path(b"/") == base)
+                if fs.0.shallow && fs.0.instance == 0 && fs.0.is_machine_path(base))
         })?;
         let common = e.token.state.common.load(Ordering::SeqCst);
         Some((e.flags, e.read_only().mount, common))

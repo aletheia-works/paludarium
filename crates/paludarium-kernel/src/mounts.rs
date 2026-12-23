@@ -37,6 +37,7 @@ use crate::syscalls::{Context, Outcome};
 
 mod bpffs;
 mod context;
+mod devptsfs;
 mod procfs;
 mod sysfs;
 pub(crate) use context::{FsContext, sys_fsconfig, sys_fsmount, sys_fsopen, sys_fspick};
@@ -801,6 +802,19 @@ fn mount(c: &mut Context<'_>, a: [u64; 6]) -> Result<u64, Errno> {
         None if (new_dev || flags & MS_REMOUNT != 0) && crate::files::names_dev(c, a[1])? => {
             b"/dev".to_vec()
         }
+        // devpts, which a remount reconfigures too.
+        None if flags & MS_REMOUNT != 0
+            && crate::files::names_node(c, a[1], crate::devices::Entry::Pts)? =>
+        {
+            b"/dev/pts".to_vec()
+        }
+        // Another file the kernel generates is no mount's root, but for the
+        // queues' file system, whose remount is not supported.
+        None if flags & MS_REMOUNT != 0
+            && !crate::files::names_node(c, a[1], crate::devices::Entry::Mqueue)? =>
+        {
+            return Err(Errno::EINVAL);
+        }
         // An entry that takes no mount is none's root, for a change of one.
         None if refused
             && (flags & MS_REMOUNT != 0
@@ -1133,7 +1147,8 @@ fn common_options(sb_flags: u64) -> String {
 /// (`MS_RMT_MASK`, an option naming another is `EINVAL`), making it
 /// read-only only with no file open for writing on its mounts (`EBUSY`),
 /// then tmpfs's own (`shmem_reconfigure`, `EINVAL`) or a proc file
-/// system's (`proc_reconfigure`, [`procfs::Procfs::applied`]). The mount
+/// system's (`proc_reconfigure`, [`procfs::Procfs::applied`]) or a
+/// devpts's, whose options start at their defaults. The mount
 /// then takes `flags`. A mount from start-up keeps no options but whether
 /// it is read-only: a `hostfs` one takes only the common ones.
 fn remount(
@@ -1152,6 +1167,7 @@ fn remount(
     }
     let mut asked = Tmpfs::fresh(c, None);
     let mut proc = (found.kind == procfs::KIND).then(|| procfs::Procfs::fresh(None));
+    let mut pts = (found.kind == devptsfs::KIND).then(devptsfs::Devpts::default);
     for option in data.map(split_options).unwrap_or_default() {
         let Some((key, value)) = option_pair(option) else {
             continue;
@@ -1160,6 +1176,8 @@ fn remount(
             proc.parse(c, key, Value::of(value), true)?;
             asked.sb_set = proc.sb_set;
             asked.sb_clear = proc.sb_clear;
+        } else if let Some(pts) = &mut pts {
+            pts.parse(c, &mut asked, key, Value::of(value))?;
         } else if found.kind == "tmpfs" || found.kind == DEVTMPFS {
             asked.parse(c, key, Value::of(value))?;
         } else if found.kind == bpffs::KIND {
@@ -1183,7 +1201,7 @@ fn remount(
     reconfigure_superblock(
         c,
         found,
-        (&asked, proc.as_ref()),
+        (&asked, proc.as_ref(), pts.as_ref()),
         Some(requested & MS_RDONLY != 0),
         mask,
         requested,
@@ -1258,12 +1276,13 @@ fn new_devtmpfs(
 /// flags in `mask` taken from `requested` and read-only with `read_only`,
 /// or as it is with none
 /// (`EBUSY` with a file open for writing on it), then tmpfs's own
-/// (`shmem_reconfigure`) or a proc file system's (`proc_reconfigure`, the
-/// options `proc` asks for, if any); the mount then takes `flags`, if any.
+/// (`shmem_reconfigure`), a proc file system's (`proc_reconfigure`, the
+/// options `proc` asks for, if any) or a devpts's (those in `pts`, if any);
+/// the mount then takes `flags`, if any.
 fn reconfigure_superblock(
     c: &Context<'_>,
     found: &Target,
-    (asked, proc): (&Tmpfs, Option<&procfs::Procfs>),
+    (asked, proc, pts): (&Tmpfs, Option<&procfs::Procfs>, Option<&devptsfs::Devpts>),
     read_only: Option<bool>,
     mask: u64,
     requested: u64,
@@ -1282,6 +1301,15 @@ fn reconfigure_superblock(
                         message = refused.message;
                         refused.errno
                     })?;
+                    return Ok(None);
+                }
+                // devpts, of which the machine has one: its `ptmx` takes its
+                // mode again, whatever a `chmod` had given it.
+                if let Some(pts) = pts {
+                    let ptmx = crate::devices::Entry::Ptmx { devpts: true };
+                    let mode = Some(pts.options.ptmx_mode);
+                    c.files.devpts.set_options(pts.options);
+                    c.files.dev_nodes.change(ptmx, mode, None, None, None);
                     return Ok(None);
                 }
                 let proc_super = found.kept.as_ref().and_then(crate::proc_mounts::Super::of);

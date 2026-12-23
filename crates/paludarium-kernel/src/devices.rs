@@ -131,12 +131,19 @@ pub(crate) fn directory_stat() -> FileStat {
         ..FileStat::default()
     }
 }
-/// What `chmod`, `chown` and `utimensat` changed of `/dev`'s own nodes,
-/// one devtmpfs for the whole machine, by inode: Linux keeps them in the
-/// node's inode for as long as the machine runs.
+/// What `chmod`, `chown` and `utimensat` changed of `/dev`'s own nodes and
+/// of devpts's directory and `ptmx`, one devtmpfs and one devpts for the
+/// whole machine, by whose the node is and its inode: Linux keeps them in
+/// the node's inode for as long as the machine runs.
 #[derive(Default)]
 pub(crate) struct Changes {
-    nodes: Mutex<BTreeMap<u64, Changed>>,
+    nodes: Mutex<BTreeMap<(bool, u64), Changed>>,
+}
+/// `entry`, whose inode is `inode`, as [`Changes`] keeps it: a node of
+/// devpts's has an inode one of devtmpfs's may have too.
+fn node_key(entry: Entry, inode: u64) -> (bool, u64) {
+    let devpts = matches!(entry, Entry::Pts | Entry::Ptmx { devpts: true });
+    (devpts, inode)
 }
 #[derive(Clone, Copy, Default)]
 struct Changed {
@@ -154,7 +161,7 @@ impl Changes {
             return stat;
         }
         let nodes = self.nodes.lock().unwrap_or_else(PoisonError::into_inner);
-        let Some(changed) = nodes.get(&stat.inode) else {
+        let Some(changed) = nodes.get(&node_key(entry, stat.inode)) else {
             return stat;
         };
         FileStat {
@@ -181,7 +188,7 @@ impl Changes {
             return;
         }
         let mut nodes = self.nodes.lock().unwrap_or_else(PoisonError::into_inner);
-        let changed = nodes.entry(stat(entry).inode).or_default();
+        let changed = nodes.entry(node_key(entry, stat(entry).inode)).or_default();
         changed.mode = mode.map(|mode| mode & 0o7777).or(changed.mode);
         changed.uid = uid.or(changed.uid);
         changed.gid = gid.or(changed.gid);
@@ -206,7 +213,6 @@ impl Node {
     pub(crate) fn stat(&self) -> FileStat {
         self.changes.stat(self.entry)
     }
-    /// devpts's own nodes are not kept: `EPERM`, as before.
     pub(crate) fn set_mode(&self, mode: u32) -> Result<(), Errno> {
         self.change(Some(mode), None, None, None)
     }
@@ -230,14 +236,11 @@ impl Node {
         Ok(())
     }
 }
-/// Whether `entry` is one of devtmpfs's own nodes, which [`Changes`]
-/// keeps: not devpts's (`pts`, its `ptmx`, a slave), nor the mqueue
-/// file system's.
+/// Whether `entry` is a node [`Changes`] keeps, one of devtmpfs's own or
+/// devpts's directory and `ptmx`: not a slave, which its terminal keeps, nor
+/// the mqueue file system's.
 pub(crate) fn changeable(entry: Entry) -> bool {
-    !matches!(
-        entry,
-        Entry::Pts | Entry::Ptmx { devpts: true } | Entry::Slave(_) | Entry::Mqueue | Entry::Queue
-    )
+    !matches!(entry, Entry::Slave(_) | Entry::Mqueue | Entry::Queue)
 }
 pub(crate) fn stat(entry: Entry) -> FileStat {
     match entry {
@@ -528,7 +531,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn changes_stay_with_the_node_and_not_with_devpts() {
+    fn changes_stay_with_the_node() {
         let changes = Arc::new(Changes::default());
         let full = Entry::Device(Kind::Full);
         changes.change(full, Some(0o100_600), Some(65534), None, Some(7));
@@ -548,9 +551,15 @@ mod tests {
         assert_eq!(changes.stat(full).mode, 0o020_644);
         // devpts's own ptmx is not devtmpfs's.
         let ptmx = Entry::Ptmx { devpts: true };
-        assert_eq!(Node::new(ptmx, &changes).set_mode(0o666), Err(Errno::EPERM));
-        changes.change(ptmx, Some(0o666), None, None, None);
-        assert_eq!(changes.stat(ptmx).mode, 0o020_000);
+        assert_eq!(Node::new(ptmx, &changes).set_mode(0o604), Ok(()));
+        assert_eq!(changes.stat(ptmx).mode, 0o020_604);
+        for own in [Entry::Ptmx { devpts: false }, Entry::Link(b"/proc/self/fd")] {
+            assert_eq!(changes.stat(own), super::stat(own));
+        }
+        // devpts's directory has the inode `/dev` itself has.
+        changes.change(Entry::Pts, Some(0o711), None, None, None);
+        assert_eq!(changes.stat(Entry::Pts).mode, 0o040_711);
+        assert_eq!(changes.stat(Entry::Directory).mode, 0o040_755);
     }
 
     #[test]

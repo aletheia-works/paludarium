@@ -31443,4 +31443,31 @@ fn shared_memory_keeps_the_keyrings_of_the_credentials_it_was_made_with() {
         assert_eq!(f.ret(67, &[at]), 0);
         assert_eq!((makers.holders(), keyrings.holders()), (1, 1));
     }
+    // A pin of the pages, as a registered buffer of io_uring is, holds
+    // neither the files nor the attachment that shm_nattch counts.
+    let map = |f: &mut Fixture| f.ret(nr::MMAP, &[0, 0x1000, 3, 0x21, u64::MAX, 0]);
+    let (keyrings, at) = held(&mut f, map);
+    let pinned = f.mem.pin(GuestAddr(at), 8).unwrap();
+    assert_eq!(f.ret(nr::MUNMAP, &[at, 0x1000]), 0);
+    assert_eq!(keyrings.holders(), 1);
+    pinned.write(0, b"still");
+    let (makers, id) = held(&mut f, |f| f.ret(29, &[0, 0x1000, 0o1600]));
+    let (keyrings, at) = held(&mut f, |f| f.ret(30, &[id, 0, 0]));
+    let segment = f.mem.pin(GuestAddr(at), 8).unwrap();
+    assert_eq!(f.ret(67, &[at]), 0);
+    assert_eq!((makers.holders(), keyrings.holders()), (2, 1));
+    // shmctl's IPC_STAT.
+    assert_eq!(f.ret(31, &[id, 2, DATA]), 0);
+    let mut attached = [0; 8];
+    f.mem.read(GuestAddr(DATA + 88), &mut attached).unwrap();
+    assert_eq!(u64::from_le_bytes(attached), 0);
+    // A store through the pin is the segment's.
+    segment.write(0, b"pinned");
+    let at = f.ret(30, &[id, 0, 0]);
+    let mut bytes = [0; 6];
+    f.mem.read(GuestAddr(at), &mut bytes).unwrap();
+    assert_eq!(&bytes, b"pinned");
+    assert_eq!(f.ret(67, &[at]), 0);
+    assert_eq!(f.ret(31, &[id, 0, 0]), 0);
+    assert_eq!(makers.holders(), 1);
 }

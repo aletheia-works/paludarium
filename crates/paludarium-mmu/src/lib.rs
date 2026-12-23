@@ -2276,15 +2276,16 @@ impl std::ops::Deref for Mapped {
 /// makes it.
 pub struct PinnedFrame {
     frame: Frame,
-    /// The shared memory or page cache the page is of, whose watchers hear
-    /// of a store ([`SharedPages::changed`]).
-    shared: Option<SharedPages>,
+    /// What a store moves on of the shared memory or page cache the page is
+    /// of. The memory itself, and with it the file it is of, does not live
+    /// for a pin.
+    shared: Option<SharedStores>,
     /// The counters of the space that pinned it, for a private page.
     code: Arc<CodeCounters>,
 }
 
 impl PinnedFrame {
-    fn new(frame: Frame, shared: Option<SharedPages>, code: Arc<CodeCounters>) -> Self {
+    fn new(frame: Frame, shared: Option<SharedStores>, code: Arc<CodeCounters>) -> Self {
         frame.pins.fetch_add(1, Ordering::Relaxed);
         PinnedFrame {
             frame,
@@ -2351,7 +2352,7 @@ impl Pinned {
     pub fn write(&self, at: usize, data: &[u8]) {
         let mut done = 0;
         let mut fetched = false;
-        let mut shared: Vec<&SharedPages> = Vec::new();
+        let mut shared: Vec<&SharedStores> = Vec::new();
         for (frame, within, piece) in self.pieces(at, data.len()) {
             if let Some(bytes) = frame.frame.get() {
                 bytes.write(within, &data[done..done + piece]);
@@ -2363,9 +2364,7 @@ impl Pinned {
             }
             done += piece;
             match &frame.shared {
-                Some(pages) if !shared.iter().any(|seen| seen.id() == pages.id()) => {
-                    shared.push(pages)
-                }
+                Some(stores) if !shared.iter().any(|seen| seen.is(stores)) => shared.push(stores),
                 Some(_) => {}
                 None => fetched |= frame.frame.fetched(),
             }
@@ -2374,8 +2373,8 @@ impl Pinned {
         if fetched && let Some(frame) = self.frames.first() {
             frame.code.generation.fetch_add(1, Ordering::Release);
         }
-        for pages in shared {
-            pages.changed();
+        for stores in shared {
+            stores.changed();
         }
     }
 }
@@ -3338,13 +3337,17 @@ struct StoreTarget<'a> {
 }
 
 /// What a store to [`SharedPages`] moves on, without the frames, the
-/// source or the owner, which a thread's TLB must not keep alive.
+/// source or the owner, which a thread's TLB and a pin must not keep alive.
 struct SharedStores {
     generation: Arc<AtomicU64>,
     watchers: Arc<Watchers>,
 }
 
 impl SharedStores {
+    /// Whether both are of the same memory.
+    fn is(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.generation, &other.generation)
+    }
     /// [`SharedPages::changed`].
     fn changed(&self) {
         self.generation.fetch_add(1, Ordering::SeqCst);
@@ -4234,7 +4237,7 @@ impl AddressSpaceData {
             Err(fault) => return Some(Err(fault)),
         }
         let frame = Arc::clone(&lookup(&self.read_directory(), page)?.frame);
-        let shared = self.shared_at(page).map(|shared| shared.pages.clone());
+        let shared = self.shared_at(page).map(|shared| shared.pages.stores());
         Some(Ok(PinnedFrame::new(frame, shared, Arc::clone(&self.code))))
     }
     fn shared_at(&self, page: u64) -> Option<&SharedMapping> {

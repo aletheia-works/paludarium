@@ -1309,7 +1309,45 @@ static void pm_segment(const char *label, size_t size, int flags) {
     printf("shmdt: %ld\n", e(shmdt(second)));
     pt_settled("detached again", 1);
 }
+/* The pages of a registered buffer stay, but not the files they are of. */
+static void pm_registered(int ring, const char *label, void *at) {
+    struct iovec buffer = {at, 4096};
+    /* IORING_REGISTER_BUFFERS. */
+    printf("register: %ld\n", e(syscall(SYS_io_uring_register, ring, 0, &buffer, 1)));
+    pt_usage(label);
+}
+static void pm_pinned(int ring) {
+    printf("registered buffers of io_uring\n");
+    void *at = pm_map(4096, MAP_SHARED | MAP_ANONYMOUS, -1);
+    if (at == MAP_FAILED) return;
+    pm_step("mapped", 2);
+    pm_registered(ring, "registered", at);
+    munmap(at, 4096);
+    pt_settled("unmapped", 1);
+    /* IORING_UNREGISTER_BUFFERS. */
+    printf("unregister: %ld\n", e(syscall(SYS_io_uring_register, ring, 1, NULL, 0)));
+    pt_usage("unregistered");
+    int id = shmget(IPC_PRIVATE, 4096, IPC_CREAT | 0600);
+    pm_step("a segment made", 2);
+    at = shmat(id, NULL, 0);
+    pm_step("attached", 3);
+    pm_registered(ring, "registered", at);
+    printf("shmdt: %ld\n", e(shmdt(at)));
+    pt_settled("detached", 2);
+    struct shmid_ds of;
+    memset(&of, 0, sizeof of);
+    printf("IPC_STAT: %ld", e(shmctl(id, IPC_STAT, &of)));
+    printf(" nattch %lu\n", (unsigned long)of.shm_nattch);
+    printf("IPC_RMID: %ld\n", e(shmctl(id, IPC_RMID, NULL)));
+    pt_settled("removed", 1);
+    printf("unregister: %ld\n", e(syscall(SYS_io_uring_register, ring, 1, NULL, 0)));
+    pt_usage("unregistered");
+}
 static int case_proc_memory(void) {
+    /* The ring's file keeps the credentials from before the session. */
+    char params[120] = {0};
+    int ring = (int)syscall(SYS_io_uring_setup, 1, params);
+    printf("ring: %d\n", ring < 0 ? errno : 0);
     start_session();
     pt_session = id_of(SESSION, 0);
     pt_usage("alone");
@@ -1322,6 +1360,7 @@ static int case_proc_memory(void) {
     pm_huge_file();
     pm_segment("a segment", 4 * 4096, 0);
     pm_segment("a segment of huge pages", HUGE_PAGE, SHM_HUGETLB | SHM_NORESERVE);
+    pm_pinned(ring);
     return 0;
 }
 

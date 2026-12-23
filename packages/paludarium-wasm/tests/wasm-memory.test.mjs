@@ -5,8 +5,12 @@
 // 100 KiB: a launcher failed after some 10,000 of them, at 1 GiB.
 //
 // Each case ends many executions one way, and checks that the shared memory
-// stays about the size it was after the first ones, which bring in the
-// Workers and the heap one of them needs.
+// stops growing. It may still take a few steps after the first executions: each
+// one has a stack of 2 MiB, which the coordinator frees when it hears of the
+// end, a moment after the guest does, so the next execution may start before.
+// The memory grows when more stacks overlap than ever before, and later
+// executions use that room again. What an execution keeps for good makes the
+// memory grow over and over instead.
 import test from "node:test";
 import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
@@ -22,9 +26,9 @@ WebAssembly.Memory = function (descriptor) {
 };
 const { createPaludarium } = await import("../index.mjs");
 
-const KiB = 1024, MiB = 1024 * KiB;
-// What the memory may grow by over 200 executions, which kept 20 MiB.
-const SLACK = 4 * MiB;
+const KiB = 1024;
+// How many times in a row the same executions may make the memory grow.
+const TRIES = 5;
 
 // Built from x86-64 assembly (clang -target x86_64-linux-gnu). Each starts 100
 // tasks, one after the other, waits for each to end, and exits 0, or 1 if a
@@ -66,16 +70,18 @@ async function run(launcher, program, started = () => {}) {
   return status;
 }
 
-/** Checks that `round`, after `warm` rounds, does not make the memory grow in `more` further ones. */
+/** Checks that after `warm` rounds of `round`, a series of `more` further ones comes, among the first `TRIES`, that does not make the memory grow at all. */
 async function bounded(warm, more, round) {
   const launcher = await createPaludarium({ wasmUrl: new URL("../paludarium.wasm", import.meta.url) });
   const memory = shared;
   try {
     for (let i = 0; i < warm; i++) await round(launcher);
-    const before = memory.buffer.byteLength;
-    for (let i = 0; i < more; i++) await round(launcher);
-    const grown = memory.buffer.byteLength - before;
-    assert.ok(grown <= SLACK, `the memory grew by ${grown / KiB} KiB, from ${before / KiB} KiB`);
+    const sizes = [memory.buffer.byteLength / KiB];
+    do {
+      assert.ok(sizes.length <= TRIES, `the memory grew each time, in KiB: ${sizes.join(", ")}`);
+      for (let i = 0; i < more; i++) await round(launcher);
+      sizes.push(memory.buffer.byteLength / KiB);
+    } while (sizes.at(-1) > sizes.at(-2));
   } finally { await launcher.dispose(); }
 }
 

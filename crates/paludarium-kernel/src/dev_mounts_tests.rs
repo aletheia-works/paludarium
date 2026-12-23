@@ -356,6 +356,29 @@ fn dev_counts_its_names_and_directories() {
     assert_eq!(counted(&mut e, fd), (size + 20, 6));
 }
 
+/// The names in `/dev`, and its links' targets, take no blocks
+/// (`st_blocks`), as a tmpfs's do not.
+#[test]
+fn dev_and_its_links_take_no_blocks() {
+    const FSTAT: u64 = 5;
+    const LSTAT: u64 = 6;
+    const STATX: u64 = 332;
+    let mut e = made();
+    let word = |e: &Env, at| e.m.read_u64(GuestAddr(OUT + at)).unwrap();
+    let fd = e.on(OPEN, "/dev", [0o200_000, 0]) as u64;
+    assert_eq!(e.call(FSTAT, [fd, OUT, 0, 0, 0]), 0);
+    assert!(word(&e, 48) > 40);
+    assert_eq!(word(&e, 64), 0);
+    for path in ["/dev", "/dev/fd", "/dev/pts", "/dev/shm"] {
+        assert_eq!(e.on(LSTAT, path, [OUT, 0]), 0);
+        assert_eq!(word(&e, 64), 0, "{path}");
+        let at = e.put(0, path);
+        // AT_SYMLINK_NOFOLLOW; `stx_blocks`.
+        assert_eq!(e.call(STATX, [FDCWD, at, 0x100, 0x7ff, OUT]), 0);
+        assert_eq!(word(&e, 48), 0, "{path}");
+    }
+}
+
 /// The working directory by an empty path (`AT_EMPTY_PATH` with
 /// `AT_FDCWD`) has what `stat` of `.` gives, in each mount of `/dev`.
 #[test]

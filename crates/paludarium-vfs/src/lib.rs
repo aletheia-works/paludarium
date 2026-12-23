@@ -453,7 +453,10 @@ impl Node {
             },
             blocks: match &self.kind {
                 Kind::File(contents) => Some(contents.blocks()),
-                _ => None,
+                // A page where the target is too long for the inode.
+                Kind::Symlink(target) if target.len() + 1 > SHORT_SYMLINK_LEN => Some(8),
+                // A directory's names take none, whatever its size says.
+                Kind::Symlink(_) | Kind::Dir(_) | Kind::Special | Kind::Object(_) => Some(0),
             },
             mode: self.mode,
             uid: self.owner.0,

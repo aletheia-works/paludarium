@@ -259,6 +259,7 @@ pub(crate) fn stat(entry: Entry) -> FileStat {
             mode: 0o120_777,
             links: 1,
             size: target.len() as u64,
+            blocks: Some(0),
             ..FileStat::default()
         },
         Entry::Ptmx { devpts } => FileStat {

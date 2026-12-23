@@ -307,6 +307,7 @@ fn dev_stat(nodes: &crate::devices::Changes, names: &paludarium_vfs::GeneratedBa
     let own = crate::devices::entries(0).len() as u64 - 2;
     FileStat {
         size: held.size + NAME * own,
+        blocks: held.blocks,
         links: held.links,
         ..stat
     }

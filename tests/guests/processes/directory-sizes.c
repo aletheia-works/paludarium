@@ -1,5 +1,5 @@
-/* The size of a tmpfs directory, which counts its names, and where it may be
-   sought to; then /dev's, a devtmpfs's. */
+/* The size of a tmpfs directory, which counts its names and takes no blocks,
+   and where it may be sought to; then /dev's, a devtmpfs's. */
 #define _GNU_SOURCE
 #include <dirent.h>
 #include <errno.h>
@@ -19,7 +19,20 @@ static void sizes(const char *label) {
     stat(".", &top);
     stat("a", &a);
     stat("b", &b);
-    printf("%s: top=%ld a=%ld b=%ld\n", label, (long)top.st_size, (long)a.st_size, (long)b.st_size);
+    printf("%s: top=%ld a=%ld b=%ld", label, (long)top.st_size, (long)a.st_size, (long)b.st_size);
+    printf(" blocks=%ld %ld %ld\n", (long)top.st_blocks, (long)a.st_blocks, (long)b.st_blocks);
+}
+/* A symbolic link to `length` letters: past 127, tmpfs takes a page for it. */
+static void link_blocks(int length) {
+    char target[256];
+    struct stat st = {0};
+    memset(target, 'x', length);
+    target[length] = 0;
+    int made_ = failed(symlink(target, "link"));
+    int found = failed(lstat("link", &st));
+    printf("link of %d errno=%d %d size=%ld blocks=%ld\n", length, made_, found, (long)st.st_size,
+           (long)st.st_blocks);
+    unlink("link");
 }
 static void made(const char *path) { close(open(path, O_WRONLY | O_CREAT, 0600)); }
 
@@ -31,7 +44,7 @@ static void dev(const char *label, DIR *dir) {
         struct stat before, after, path, here;
         char extended[256] = {0};
         unsigned links;
-        unsigned long long size;
+        unsigned long long size, blocks;
         long names = 0, directories = 0;
         fstat(dirfd(dir), &before);
         rewinddir(dir);
@@ -48,13 +61,15 @@ static void dev(const char *label, DIR *dir) {
         }
         memcpy(&links, extended + 16, sizeof links); /* stx_nlink */
         memcpy(&size, extended + 40, sizeof size);   /* stx_size */
+        memcpy(&blocks, extended + 48, sizeof blocks);
         if (here.st_size != after.st_size || here.st_nlink != after.st_nlink || (long)size != after.st_size ||
             links != after.st_nlink)
             continue;
         if (before.st_size != after.st_size || before.st_nlink != after.st_nlink || path.st_size != after.st_size)
             continue;
         if (after.st_size != 20 * names || (long)after.st_nlink != directories) continue;
-        printf("/dev %s: 20 for each entry, a link for each directory\n", label);
+        printf("/dev %s: 20 for each entry, a link for each directory, blocks=%ld %ld %ld %llu\n", label,
+               (long)after.st_blocks, (long)path.st_blocks, (long)here.st_blocks, blocks);
         return;
     }
     printf("/dev %s: another size or link count\n", label);
@@ -93,6 +108,10 @@ int main(void) {
     sizes("unnamed file");
     close(unnamed);
 
+    link_blocks(1);
+    link_blocks(127);
+    link_blocks(128);
+
     int dir = open("b", O_RDONLY | O_DIRECTORY);
     printf("seek set=%ld\n", (long)lseek(dir, 1, SEEK_SET));
     for (int whence = SEEK_END; whence <= SEEK_HOLE + 1; whence++)
@@ -117,6 +136,9 @@ int main(void) {
     DIR *devices = opendir("/dev");
     if (!devices || chdir("/dev")) return 3;
     dev("at first", devices);
+    struct stat fd_link = {0};
+    int fd_found = failed(lstat("/dev/fd", &fd_link));
+    printf("/dev/fd errno=%d size=%ld blocks=%ld\n", fd_found, (long)fd_link.st_size, (long)fd_link.st_blocks);
     char file[] = "/dev/directory-sizes-file-XXXXXX", directory[] = "/dev/directory-sizes-in-XXXXXX", inside[64];
     int new = mkstemp(file);
     if (new < 0) {

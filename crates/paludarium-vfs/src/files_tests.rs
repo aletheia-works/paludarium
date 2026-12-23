@@ -641,6 +641,21 @@ fn a_directorys_size_counts_its_names() {
     fs.unlink(b"/b", true).unwrap();
     assert_eq!((open.stat().unwrap().size, size(b"/")), (40, 60));
 }
+/// The names of a directory take no blocks, whatever its size; a symbolic
+/// link takes a page where its target and NUL go past 128 bytes.
+#[test]
+fn directories_and_short_links_take_no_blocks() {
+    let fs = MemFs::new();
+    fs.mkdir(b"/d", 0o755).unwrap();
+    assert_eq!(fs.metadata(b"/", true).unwrap().blocks, Some(0));
+    assert_eq!(fs.metadata(b"/d", true).unwrap().blocks, Some(0));
+    for (length, blocks) in [(1, 0), (127, 0), (128, 8)] {
+        let path = format!("/l{length}");
+        fs.symlink(&vec![b'x'; length], path.as_bytes()).unwrap();
+        let link = fs.metadata(path.as_bytes(), false).unwrap();
+        assert_eq!((link.size, link.blocks), (length as u64, Some(blocks)));
+    }
+}
 /// A BPF file system's directories have no size, whatever is in them.
 #[test]
 fn a_bpf_file_systems_directories_have_no_size() {

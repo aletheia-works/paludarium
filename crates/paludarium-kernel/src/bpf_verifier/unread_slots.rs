@@ -16,10 +16,10 @@ use std::rc::Rc;
 /// The most places a pointer is followed to, as in master.
 const PLACES: usize = 4;
 
-/// The most instructions looked at for one explanation, which a program
+/// The most instructions looked at for one explanation or walk, which a program
 /// made for it could else make grow with the slots, the calls and the path
 /// together. Past it nothing more is taken as forgotten.
-const EFFORT: usize = 32_000_000;
+pub(super) const EFFORT: usize = 32_000_000;
 
 /// What a register holds, as far as the stacks are concerned.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
@@ -304,7 +304,7 @@ pub(super) struct Program<'a> {
     numbers: constant::Numbers,
     /// Where paths may meet.
     meets: Vec<bool>,
-    effort: usize,
+    pub(super) effort: usize,
 }
 
 /// One slot of one frame asked about: `frame`, and its low end.
@@ -328,6 +328,32 @@ pub(super) enum Turn {
     Back,
 }
 
+/// Where each call of a function reads the 4 bytes asked about, and what
+/// the main program does.
+pub(super) struct Read {
+    ran: HashMap<Call, Rc<Ran>>,
+    first: Rc<Ran>,
+}
+
+impl Read {
+    /// Whether a way on from `at` reads them, in the frame they are of or
+    /// one it called: the functions the path is in were called at `calls`.
+    pub(super) fn from(&self, frame: usize, calls: impl Iterator<Item = usize>, at: usize) -> bool {
+        let mut ran = &self.first;
+        for (f, call) in calls.enumerate() {
+            // Read after the return.
+            if f >= frame && ran.reads(call + 1) {
+                return true;
+            }
+            match ran.calls.get(&call).and_then(|call| self.ran.get(call)) {
+                Some(called) => ran = called,
+                None => return true,
+            }
+        }
+        ran.reads(at)
+    }
+}
+
 /// Whether the slot asked about is forgotten, along a path.
 pub(super) struct Along {
     ran: HashMap<Call, Rc<Ran>>,
@@ -344,6 +370,16 @@ impl<'a> Program<'a> {
         starts: &'a [usize],
         value_size: &'a dyn Fn(usize) -> Option<u32>,
     ) -> Program<'a> {
+        Program::with(insns, starts, value_size, EFFORT)
+    }
+
+    /// The same, looking at `effort` instructions at most.
+    pub(super) fn with(
+        insns: &'a [Insn],
+        starts: &'a [usize],
+        value_size: &'a dyn Fn(usize) -> Option<u32>,
+        effort: usize,
+    ) -> Program<'a> {
         let landings = Landings::new(insns);
         Program {
             insns,
@@ -353,7 +389,7 @@ impl<'a> Program<'a> {
             meets: (0..insns.len())
                 .map(|i| unread::meet(insns, starts, &landings, i))
                 .collect(),
-            effort: EFFORT,
+            effort,
         }
     }
 
@@ -366,6 +402,19 @@ impl<'a> Program<'a> {
     /// The path's start, for the slot of `frame` whose low end is at `at`;
     /// none if that takes too long.
     pub(super) fn along(&mut self, frame: u8, at: i64) -> Option<Along> {
+        let Read { ran, first } = self.read(frame, at)?;
+        Some(Along {
+            ran,
+            frames: vec![(first, 0)],
+            frame: usize::from(frame),
+            at: 0,
+            forgotten: false,
+        })
+    }
+
+    /// Where the 4 bytes at `at` of `frame` are read; none if that takes too
+    /// long.
+    pub(super) fn read(&mut self, frame: u8, at: i64) -> Option<Read> {
         let main = (0, 0, [At::Elsewhere; 5], Vec::new());
         let mut question = Question {
             program: self,
@@ -381,12 +430,9 @@ impl<'a> Program<'a> {
             question.ran.clear();
             first = question.run(main)?;
         }
-        Some(Along {
+        Some(Read {
             ran: question.ran,
-            frames: vec![(first, 0)],
-            frame: usize::from(frame),
-            at: 0,
-            forgotten: false,
+            first,
         })
     }
 

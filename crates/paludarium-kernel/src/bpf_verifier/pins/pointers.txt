@@ -79,7 +79,7 @@
 0078 13 R9 pointer arithmetic on map_ptr prohibited
 0079 13 R9 unbounded memory access, make sure to bounds check any such access
 0080 13 R4 invalid mem access 'scalar'
-0081 13 R8 invalid mem access 'scalar'
+0081 ok 18 32 17
 0082 13 R8 invalid mem access 'scalar'
 0083 22 tail_call is not allowed in subprogs without BTF
 0084 22 math between map_value pointer and -536870912 is not allowed
@@ -94,14 +94,14 @@
 0093 13 invalid access to map value, value_size=64 off=268435464 size=1 | R9 min value is outside of the allowed memory range
 0094 13 R2 invalid mem access 'scalar'
 0095 13 R8 invalid mem access 'scalar'
-0096 13 R2 invalid mem access 'scalar'
+0096 ok 18 32 16
 0097 22 BPF_MOV uses reserved fields
 0098 13 invalid access to map value, value_size=64 off=268435464 size=1 | R9 min value is outside of the allowed memory range
 0099 ok 12 16 19
 0100 22 map_value pointer offset -9223372036854775807 is not allowed
 0101 13 R3 invalid mem access 'scalar'
 0102 13 R2 invalid mem access 'scalar'
-0103 ok 16 16 15
+0103 ok 15 16 13
 0104 ok 12 0 12
 0105 ok 7 16 7
 0106 13 invalid unbounded variable-offset write to stack R9
@@ -142,7 +142,7 @@
 0141 22 math between map_value pointer and register with unbounded min value is not allowed
 0142 22 math between ctx pointer and -536870916 is not allowed
 0143 ok 12 16 11
-0144 13 R3 invalid mem access 'scalar'
+0144 ok 11 16 10
 0145 ok 14 16 11
 0146 22 tail_call is not allowed in subprogs without BTF
 0147 22 math between map_value pointer and register with unbounded min value is not allowed
@@ -331,7 +331,7 @@
 0330 13 R9 min value is negative, either use unsigned index or do a if (index >=0) check.
 0331 22 value 536870919 makes map_value pointer be out of bounds
 0332 ok 10 16 8
-0333 ok 17 16 16
+0333 ok 16 16 13
 0334 13 R8 invalid mem access 'scalar'
 0335 22 last insn is not an exit or jmp
 0336 13 invalid access to map value, value_size=64 off=536870896 size=1 | R9 min value is outside of the allowed memory range
@@ -477,7 +477,7 @@
 0476 13 R8 tried to subtract pointer from scalar
 0477 22 value 536870920 makes fp pointer be out of bounds
 0478 22 math between map_value pointer and register with unbounded min value is not allowed
-0479 ok 16 16 15
+0479 ok 14 16 13
 0480 ok 12 0 10
 0481 ok 12 32 11
 0482 22 last insn is not an exit or jmp
@@ -491,7 +491,7 @@
 0490 22 math between map_value pointer and register with unbounded min value is not allowed
 0491 13 R8 pointer arithmetic on map_ptr prohibited
 0492 22 math between fp pointer and register with unbounded min value is not allowed
-0493 13 R8 invalid mem access 'scalar'
+0493 ok 9 16 8
 0494 13 R8 invalid mem access 'scalar'
 0495 ok 12 0 10
 0496 ok 10 0 10
@@ -519,7 +519,7 @@
 0518 22 map_value pointer offset -9223372036854775808 is not allowed
 0519 ok 15 16 22
 0520 22 math between ctx pointer and register with unbounded min value is not allowed
-0521 13 R8 invalid mem access 'scalar'
+0521 ok 21 32 20
 0522 ok 13 16 12
 0523 ok 9 16 8
 0524 22 LD_ABS is not allowed in subprogs without BTF
@@ -528,7 +528,7 @@
 0527 13 R8 tried to subtract pointer from scalar
 0528 13 R3 invalid mem access 'scalar'
 0529 13 R4 invalid mem access 'scalar'
-0530 13 R5 invalid mem access 'scalar'
+0530 ok 12 32 11
 0531 22 jump out of range from insn 4 to 45
 0532 ok 12 32 12
 0533 13 R9 min value is negative, either use unsigned index or do a if (index >=0) check.
@@ -708,7 +708,7 @@
 0707 22 value -536870912 makes map_value pointer be out of bounds
 0708 13 R8 tried to subtract pointer from scalar
 0709 22 map_value pointer offset -536870918 is not allowed
-0710 ok 15 16 14
+0710 ok 13 16 12
 0711 ok 14 16 13
 0712 ok 13 32 12
 0713 22 LD_ABS is not allowed in subprogs without BTF
@@ -724,7 +724,7 @@
 0723 ok 12 16 19
 0724 ok 10 16 9
 0725 13 R4 invalid mem access 'scalar'
-0726 ok 16 16 15
+0726 ok 15 16 12
 0727 22 tail_call is not allowed in subprogs without BTF
 0728 22 math between ctx pointer and register with unbounded min value is not allowed
 0729 22 math between map_value pointer and register with unbounded min value is not allowed
@@ -737,7 +737,7 @@
 0736 13 variable ctx access var_off=(0x10000000; 0xc) disallowed
 0737 22 map_value pointer offset -9223372036854775808 is not allowed
 0738 13 R4 invalid mem access 'scalar'
-0739 13 R4 invalid mem access 'scalar'
+0739 ok 10 16 9
 0740 13 R8 invalid mem access 'scalar'
 0741 ok 8 0 13
 0742 13 R9 min value is negative, either use unsigned index or do a if (index >=0) check.
@@ -834,7 +834,7 @@
 0833 ok 11 16 18
 0834 22 value -536870919 makes map_value pointer be out of bounds
 0835 13 R9 min value is negative, either use unsigned index or do a if (index >=0) check.
-0836 13 R8 invalid mem access 'scalar'
+0836 ok 10 16 9
 0837 13 R3 invalid mem access 'scalar'
 0838 ok 11 16 8
 0839 22 tail_call is not allowed in subprogs without BTF
@@ -953,7 +953,7 @@
 0952 22 math between map_value pointer and register with unbounded min value is not allowed
 0953 ok 13 32 20
 0954 22 value -536870919 makes fp pointer be out of bounds
-0955 ok 13 0 12
+0955 ok 12 0 9
 0956 13 R4 invalid mem access 'scalar'
 0957 ok 21 32 20
 0958 22 tail_call is not allowed in subprogs without BTF
@@ -976,12 +976,12 @@
 0975 ok 14 16 21
 0976 13 R9 invalid mem access 'scalar'
 0977 13 R2 invalid mem access 'scalar'
-0978 13 R4 invalid mem access 'scalar'
+0978 ok 13 16 12
 0979 22 last insn is not an exit or jmp
 0980 22 math between map_value pointer and register with unbounded min value is not allowed
 0981 22 map_value pointer offset -9223372036854775808 is not allowed
 0982 ok 15 16 22
-0983 13 R8 invalid mem access 'scalar'
+0983 ok 13 16 12
 0984 13 R2 invalid mem access 'scalar'
 0985 13 R5 invalid mem access 'scalar'
 0986 22 jump out of range from insn 3 to 44
@@ -1039,7 +1039,7 @@
 1038 ok 15 16 22
 1039 13 R2 invalid mem access 'scalar'
 1040 ok 13 0 10
-1041 13 R3 invalid mem access 'scalar'
+1041 ok 12 16 11
 1042 22 LD_ABS is not allowed in subprogs without BTF
 1043 13 R9 min value is negative, either use unsigned index or do a if (index >=0) check.
 1044 22 math between map_value pointer and -536870920 is not allowed
@@ -1066,7 +1066,7 @@
 1065 22 map_value pointer offset -536871175 is not allowed
 1066 ok 10 32 10
 1067 13 R2 invalid mem access 'scalar'
-1068 13 R8 invalid mem access 'scalar'
+1068 ok 10 16 9
 1069 ok 10 16 9
 1070 ok 11 0 21
 1071 22 math between map_value pointer and 536870912 is not allowed
@@ -1121,7 +1121,7 @@
 1120 22 value -536870912 makes fp pointer be out of bounds
 1121 13 R9 min value is negative, either use unsigned index or do a if (index >=0) check.
 1122 13 R9 pointer arithmetic on map_ptr prohibited
-1123 ok 17 0 16
+1123 ok 11 0 10
 1124 13 R2 invalid mem access 'scalar'
 1125 ok 13 16 12
 1126 22 BPF_MOV uses reserved fields
@@ -1219,7 +1219,7 @@
 1218 13 R8 pointer arithmetic on map_ptr prohibited
 1219 22 value -536870919 makes fp pointer be out of bounds
 1220 22 math between map_value pointer and 536870920 is not allowed
-1221 ok 10 16 9
+1221 ok 9 16 7
 1222 ok 8 0 7
 1223 13 R3 invalid mem access 'scalar'
 1224 22 LD_ABS is not allowed in subprogs without BTF
@@ -1247,7 +1247,7 @@
 1246 22 map_value pointer offset -805306357 is not allowed
 1247 13 R9 min value is negative, either use unsigned index or do a if (index >=0) check.
 1248 13 invalid unbounded variable-offset read from stack R9
-1249 13 R4 invalid mem access 'scalar'
+1249 ok 10 16 9
 1250 13 R3 invalid mem access 'scalar'
 1251 13 R4 invalid mem access 'scalar'
 1252 ok 6 0 6
@@ -1360,7 +1360,7 @@
 1359 ok 20 16 27
 1360 22 math between map_value pointer and register with unbounded min value is not allowed
 1361 ok 8 16 7
-1362 ok 14 16 13
+1362 ok 11 16 10
 1363 13 R2 invalid mem access 'scalar'
 1364 ok 7 0 12
 1365 22 map_value pointer offset 805306370 is not allowed
@@ -1374,7 +1374,7 @@
 1373 22 math between map_value pointer and register with unbounded min value is not allowed
 1374 13 R9 pointer arithmetic on map_ptr prohibited
 1375 13 R2 invalid mem access 'scalar'
-1376 ok 16 16 15
+1376 ok 15 16 13
 1377 13 R4 invalid mem access 'scalar'
 1378 22 jump out of range from insn 4 to 45
 1379 22 math between fp pointer and -536870920 is not allowed
@@ -1387,7 +1387,7 @@
 1386 22 map_value pointer offset -805306383 is not allowed
 1387 22 math between fp pointer and register with unbounded min value is not allowed
 1388 ok 7 16 7
-1389 ok 15 16 14
+1389 ok 12 16 11
 1390 ok 14 16 13
 1391 13 R2 invalid mem access 'scalar'
 1392 22 jump out of range from insn 3 to 44
@@ -1408,7 +1408,7 @@
 1407 22 math between map_value pointer and register with unbounded min value is not allowed
 1408 22 map_value pointer offset 805306361 is not allowed
 1409 13 variable ctx access var_off=(0xffffff8; 0x7) disallowed
-1410 13 R8 invalid mem access 'scalar'
+1410 ok 9 16 8
 1411 13 R2 invalid mem access 'scalar'
 1412 13 R2 invalid mem access 'scalar'
 1413 22 tail_call is not allowed in subprogs without BTF
@@ -1417,7 +1417,7 @@
 1416 22 math between map_value pointer and 536870916 is not allowed
 1417 13 R4 invalid mem access 'scalar'
 1418 13 R2 invalid mem access 'scalar'
-1419 13 R2 invalid mem access 'scalar'
+1419 ok 10 16 9
 1420 ok 7 0 12
 1421 ok 12 16 12
 1422 ok 12 16 19
@@ -1478,7 +1478,7 @@
 1477 22 math between map_value pointer and -536870916 is not allowed
 1478 ok 15 16 22
 1479 22 math between map_value pointer and register with unbounded min value is not allowed
-1480 13 R2 invalid mem access 'scalar'
+1480 ok 12 16 11
 1481 13 R8 invalid mem access 'scalar'
 1482 13 R4 invalid mem access 'scalar'
 1483 22 jump out of range from insn 3 to 44
@@ -1486,7 +1486,7 @@
 1485 22 math between map_value pointer and 536870913 is not allowed
 1486 ok 13 16 13
 1487 13 R3 invalid mem access 'scalar'
-1488 13 R4 invalid mem access 'scalar'
+1488 ok 13 32 12
 1489 13 R5 invalid mem access 'scalar'
 1490 22 jump out of range from insn 3 to 44
 1491 22 ctx pointer offset 805306361 is not allowed
@@ -1506,7 +1506,7 @@
 1505 22 value -2147483648 makes fp pointer be out of bounds
 1506 ok 20 16 26
 1507 ok 11 16 18
-1508 13 R8 invalid mem access 'scalar'
+1508 ok 12 16 11
 1509 13 R4 invalid mem access 'scalar'
 1510 13 R2 invalid mem access 'scalar'
 1511 22 jump out of range from insn 4 to 45
@@ -1536,7 +1536,7 @@
 1535 22 math between map_value pointer and 536870913 is not allowed
 1536 13 R5 invalid mem access 'scalar'
 1537 ok 11 16 10
-1538 ok 18 16 15
+1538 ok 14 16 11
 1539 22 jump out of range from insn 4 to 45
 1540 22 ctx pointer offset 536870927 is not allowed
 1541 ok 11 32 11
@@ -1660,7 +1660,7 @@
 1659 13 R8 tried to subtract pointer from scalar
 1660 13 R8 tried to subtract pointer from scalar
 1661 22 fp pointer offset 805306348 is not allowed
-1662 13 R3 invalid mem access 'scalar'
+1662 ok 13 16 12
 1663 13 R4 invalid mem access 'scalar'
 1664 13 R8 invalid mem access 'scalar'
 1665 22 last insn is not an exit or jmp
@@ -1697,7 +1697,7 @@
 1696 22 map_value pointer offset -9223372036854775808 is not allowed
 1697 13 R3 invalid mem access 'scalar'
 1698 13 R5 invalid mem access 'scalar'
-1699 13 R5 invalid mem access 'scalar'
+1699 ok 9 16 8
 1700 ok 7 0 7
 1701 13 R8 tried to subtract pointer from scalar
 1702 13 R8 tried to subtract pointer from scalar
@@ -1849,7 +1849,7 @@
 1848 13 R9 subtraction from stack pointer prohibited
 1849 22 ctx pointer offset -536870913 is not allowed
 1850 13 variable ctx access var_off=(0x0; 0xfffffffffffffff8) disallowed
-1851 13 R4 invalid mem access 'scalar'
+1851 ok 14 16 13
 1852 13 R2 invalid mem access 'scalar'
 1853 ok 17 16 16
 1854 22 jump out of range from insn 3 to 44
@@ -1878,7 +1878,7 @@
 1877 22 math between map_value pointer and 536870916 is not allowed
 1878 22 value -2147483648 makes ctx pointer be out of bounds
 1879 13 R8 invalid mem access 'scalar'
-1880 ok 14 16 13
+1880 ok 9 16 8
 1881 ok 9 16 8
 1882 ok 11 0 16
 1883 22 value -536870913 makes map_value pointer be out of bounds
@@ -1899,7 +1899,7 @@
 1898 22 math between map_value pointer and -536870920 is not allowed
 1899 13 R8 pointer arithmetic on map_ptr prohibited
 1900 13 R4 invalid mem access 'scalar'
-1901 13 R4 invalid mem access 'scalar'
+1901 ok 9 16 8
 1902 13 R3 invalid mem access 'scalar'
 1903 22 LD_ABS is not allowed in subprogs without BTF
 1904 ok 8 16 8
@@ -1914,7 +1914,7 @@
 1913 22 fp pointer offset 805306357 is not allowed
 1914 ok 12 16 11
 1915 13 R5 invalid mem access 'scalar'
-1916 13 R5 invalid mem access 'scalar'
+1916 ok 8 16 7
 1917 13 R1 !read_ok
 1918 22 math between map_value pointer and register with unbounded min value is not allowed
 1919 22 math between fp pointer and 536870913 is not allowed
@@ -1941,7 +1941,7 @@
 1940 ok 21 16 28
 1941 13 invalid variable-offset read from stack R9 var_off=(0xffffffffe0000000; 0x1fffffff) off=0 size=1
 1942 ok 13 16 10
-1943 13 R3 invalid mem access 'scalar'
+1943 ok 9 16 8
 1944 13 R8 invalid mem access 'scalar'
 1945 ok 8 0 13
 1946 22 math between fp pointer and 536870916 is not allowed
@@ -1984,7 +1984,7 @@
 1983 22 math between map_value pointer and register with unbounded min value is not allowed
 1984 ok 14 16 13
 1985 ok 9 16 8
-1986 13 R2 invalid mem access 'scalar'
+1986 ok 11 16 10
 1987 22 LD_ABS is not allowed in subprogs without BTF
 1988 13 R9 pointer arithmetic on map_ptr prohibited
 1989 22 value -536870920 makes map_value pointer be out of bounds
@@ -1996,7 +1996,7 @@
 1995 22 math between map_value pointer and register with unbounded min value is not allowed
 1996 13 R9 unbounded memory access, make sure to bounds check any such access
 1997 13 invalid access to map value, value_size=64 off=268435467 size=1 | R9 min value is outside of the allowed memory range
-1998 ok 14 16 13
+1998 ok 13 16 10
 1999 ok 12 16 9
 2000 13 R4 invalid mem access 'scalar'
 2001 22 LD_ABS is not allowed in subprogs without BTF
@@ -2026,12 +2026,12 @@
 2025 22 map_value pointer offset -9223372036854775800 is not allowed
 2026 13 R8 invalid mem access 'scalar'
 2027 13 R3 invalid mem access 'scalar'
-2028 ok 18 16 17
+2028 ok 16 16 15
 2029 22 LD_ABS is not allowed in subprogs without BTF
 2030 22 math between map_value pointer and register with unbounded min value is not allowed
 2031 13 invalid unbounded variable-offset write to stack R9
 2032 22 map_value pointer offset 536870923 is not allowed
-2033 13 R5 invalid mem access 'scalar'
+2033 ok 13 0 12
 2034 13 R4 invalid mem access 'scalar'
 2035 13 R3 invalid mem access 'scalar'
 2036 22 LD_ABS is not allowed in subprogs without BTF
@@ -2054,7 +2054,7 @@
 2053 22 math between fp pointer and register with unbounded min value is not allowed
 2054 ok 14 16 13
 2055 13 R8 invalid mem access 'scalar'
-2056 13 R2 invalid mem access 'scalar'
+2056 ok 9 16 8
 2057 22 LD_ABS is not allowed in subprogs without BTF
 2058 ok 8 16 8
 2059 22 fp pointer offset -9223372036854775808 is not allowed
@@ -2067,7 +2067,7 @@
 2066 22 math between ctx pointer and register with unbounded min value is not allowed
 2067 22 fp pointer offset -536870920 is not allowed
 2068 13 R3 invalid mem access 'scalar'
-2069 13 R4 invalid mem access 'scalar'
+2069 ok 8 0 7
 2070 ok 21 32 18
 2071 22 LD_ABS is not allowed in subprogs without BTF
 2072 ok 16 16 16
@@ -2243,7 +2243,7 @@
 2242 22 ctx pointer offset 536870912 is not allowed
 2243 13 R5 invalid mem access 'scalar'
 2244 13 R8 invalid mem access 'scalar'
-2245 13 R4 invalid mem access 'scalar'
+2245 ok 10 16 9
 2246 22 BPF_MOV uses reserved fields
 2247 13 R9 min value is negative, either use unsigned index or do a if (index >=0) check.
 2248 22 math between fp pointer and register with unbounded min value is not allowed
@@ -2276,7 +2276,7 @@
 2275 ok 17 16 18
 2276 ok 15 16 22
 2277 22 map_value pointer offset -9223372036854775808 is not allowed
-2278 13 R3 invalid mem access 'scalar'
+2278 ok 8 0 7
 2279 ok 9 16 7
 2280 13 R8 invalid mem access 'scalar'
 2281 22 LD_ABS is not allowed in subprogs without BTF
@@ -2376,12 +2376,12 @@
 2375 13 R8 tried to subtract pointer from scalar
 2376 ok 12 16 10
 2377 13 R2 invalid mem access 'scalar'
-2378 13 R8 invalid mem access 'scalar'
+2378 ok 16 16 15
 2379 22 jump out of range from insn 4 to 45
 2380 13 variable ctx access var_off=(0xffffffffefffffe8; 0x4) disallowed
 2381 13 R9 subtraction from stack pointer prohibited
 2382 ok 14 16 21
-2383 13 R3 invalid mem access 'scalar'
+2383 ok 8 16 7
 2384 13 R8 invalid mem access 'scalar'
 2385 ok 11 16 10
 2386 22 tail_call is not allowed in subprogs without BTF
@@ -2474,7 +2474,7 @@
 2473 22 map_value pointer offset -805306369 is not allowed
 2474 13 R3 invalid mem access 'scalar'
 2475 13 R3 invalid mem access 'scalar'
-2476 13 R8 invalid mem access 'scalar'
+2476 ok 10 32 9
 2477 22 jump out of range from insn 7 to 48
 2478 13 R9 subtraction from stack pointer prohibited
 2479 13 only read from bpf_array is supported
@@ -2521,7 +2521,7 @@
 2520 13 R8 tried to subtract pointer from scalar
 2521 ok 15 16 22
 2522 22 math between ctx pointer and register with unbounded min value is not allowed
-2523 13 R5 invalid mem access 'scalar'
+2523 ok 11 16 10
 2524 13 R8 invalid mem access 'scalar'
 2525 13 R5 invalid mem access 'scalar'
 2526 22 LD_ABS is not allowed in subprogs without BTF
@@ -2563,7 +2563,7 @@
 2562 ok 17 32 24
 2563 13 R9 min value is negative, either use unsigned index or do a if (index >=0) check.
 2564 22 ctx pointer offset 536870919 is not allowed
-2565 13 R5 invalid mem access 'scalar'
+2565 ok 13 16 10
 2566 ok 12 16 11
 2567 13 R4 invalid mem access 'scalar'
 2568 22 tail_call is not allowed in subprogs without BTF
@@ -2592,7 +2592,7 @@
 2591 22 map_value pointer offset -536870943 is not allowed
 2592 13 R8 tried to subtract pointer from scalar
 2593 ok 9 16 8
-2594 13 R3 invalid mem access 'scalar'
+2594 ok 19 16 18
 2595 13 R3 invalid mem access 'scalar'
 2596 22 LD_ABS is not allowed in subprogs without BTF
 2597 22 math between map_value pointer and register with unbounded min value is not allowed
@@ -2654,7 +2654,7 @@
 2653 ok 17 16 17
 2654 22 math between map_value pointer and register with unbounded min value is not allowed
 2655 22 fp pointer offset -536870920 is not allowed
-2656 13 R5 invalid mem access 'scalar'
+2656 ok 10 16 9
 2657 ok 10 16 9
 2658 ok 10 16 9
 2659 22 last insn is not an exit or jmp
@@ -2683,7 +2683,7 @@
 2682 ok 18 16 25
 2683 13 R9 min value is negative, either use unsigned index or do a if (index >=0) check.
 2684 13 R8 invalid mem access 'scalar'
-2685 13 R8 invalid mem access 'scalar'
+2685 ok 11 16 10
 2686 ok 15 16 14
 2687 22 BPF_MOV uses reserved fields
 2688 13 R9 pointer arithmetic on map_ptr prohibited
@@ -2705,7 +2705,7 @@
 2704 22 value -536870913 makes map_value pointer be out of bounds
 2705 ok 13 16 11
 2706 ok 9 16 8
-2707 13 R8 invalid mem access 'scalar'
+2707 ok 10 16 9
 2708 22 tail_call is not allowed in subprogs without BTF
 2709 22 value -536870920 makes map_value pointer be out of bounds
 2710 ok 12 16 12
@@ -2745,7 +2745,7 @@
 2744 ok 19 16 26
 2745 ok 16 16 23
 2746 22 math between map_value pointer and -536870916 is not allowed
-2747 13 R5 invalid mem access 'scalar'
+2747 ok 10 16 9
 2748 ok 11 16 10
 2749 ok 10 16 9
 2750 22 LD_ABS is not allowed in subprogs without BTF
@@ -2761,14 +2761,14 @@
 2760 22 math between map_value pointer and -536870916 is not allowed
 2761 13 R3 invalid mem access 'scalar'
 2762 ok 9 16 8
-2763 13 R4 invalid mem access 'scalar'
+2763 ok 11 16 10
 2764 22 LD_ABS is not allowed in subprogs without BTF
 2765 22 math between map_value pointer and 536870920 is not allowed
 2766 ok 22 32 29
 2767 13 R8 tried to subtract pointer from scalar
 2768 13 R9 invalid mem access 'scalar'
 2769 13 R2 invalid mem access 'scalar'
-2770 ok 13 16 12
+2770 ok 12 16 9
 2771 22 jump out of range from insn 4 to 45
 2772 22 map_value pointer offset -9223372036854775808 is not allowed
 2773 ok 17 16 25
@@ -2914,13 +2914,13 @@
 2913 13 variable ctx access var_off=(0x0; 0xffffffffffffffff) disallowed
 2914 13 R8 tried to subtract pointer from scalar
 2915 ok 13 16 12
-2916 ok 11 16 10
+2916 ok 10 16 8
 2917 13 R4 invalid mem access 'scalar'
 2918 22 LD_ABS is not allowed in subprogs without BTF
 2919 22 math between map_value pointer and 536870912 is not allowed
 2920 13 R9 min value is negative, either use unsigned index or do a if (index >=0) check.
 2921 13 R8 tried to subtract pointer from scalar
-2922 13 R8 invalid mem access 'scalar'
+2922 ok 15 16 13
 2923 ok 16 32 15
 2924 ok 19 32 18
 2925 22 tail_call is not allowed in subprogs without BTF
@@ -2935,7 +2935,7 @@
 2934 ok 11 16 11
 2935 13 R9 pointer arithmetic on map_ptr prohibited
 2936 13 R8 invalid mem access 'scalar'
-2937 13 R2 invalid mem access 'scalar'
+2937 ok 9 16 8
 2938 ok 16 16 15
 2939 22 jump out of range from insn 7 to 48
 2940 22 invalid variable-offset read from stack R9 var_off=(0x0; 0xffffffffffffffff) off=0 size=1
@@ -2976,8 +2976,8 @@
 2975 22 value 536870913 makes fp pointer be out of bounds
 2976 22 math between fp pointer and register with unbounded min value is not allowed
 2977 22 math between map_value pointer and 536870920 is not allowed
-2978 13 R8 invalid mem access 'scalar'
-2979 13 R5 invalid mem access 'scalar'
+2978 ok 12 16 11
+2979 ok 8 0 7
 2980 13 R8 invalid mem access 'scalar'
 2981 22 last insn is not an exit or jmp
 2982 ok 11 16 11
@@ -3018,7 +3018,7 @@
 3017 13 R9 pointer arithmetic on map_ptr prohibited
 3018 22 math between map_value pointer and -536870912 is not allowed
 3019 13 R9 min value is negative, either use unsigned index or do a if (index >=0) check.
-3020 ok 28 48 27
+3020 ok 25 48 24
 3021 ok 8 16 7
 3022 13 R8 invalid mem access 'scalar'
 3023 22 LD_ABS is not allowed in subprogs without BTF
@@ -3104,7 +3104,7 @@
 3103 22 value 536870920 makes map_value pointer be out of bounds
 3104 13 R8 invalid mem access 'scalar'
 3105 13 R2 invalid mem access 'scalar'
-3106 13 R8 invalid mem access 'scalar'
+3106 ok 13 16 12
 3107 22 BPF_MOV uses reserved fields
 3108 13 variable ctx access var_off=(0x10000000; 0x1f) disallowed
 3109 ok 14 16 21
@@ -3193,7 +3193,7 @@
 3192 13 R9 min value is negative, either use unsigned index or do a if (index >=0) check.
 3193 ok 12 16 18
 3194 ok 19 16 19
-3195 13 R8 invalid mem access 'scalar'
+3195 ok 13 16 12
 3196 13 R5 invalid mem access 'scalar'
 3197 ok 12 0 11
 3198 22 tail_call is not allowed in subprogs without BTF
@@ -3202,14 +3202,14 @@
 3201 13 invalid access to map value, value_size=64 off=268435440 size=1 | R9 min value is outside of the allowed memory range
 3202 13 R5 invalid mem access 'scalar'
 3203 13 R2 invalid mem access 'scalar'
-3204 ok 14 16 13
+3204 ok 13 16 10
 3205 22 LD_ABS is not allowed in subprogs without BTF
 3206 22 math between fp pointer and register with unbounded min value is not allowed
 3207 22 fp pointer offset -536870934 is not allowed
 3208 ok 18 16 25
-3209 ok 11 16 10
+3209 ok 10 16 8
 3210 13 R2 invalid mem access 'scalar'
-3211 13 R8 invalid mem access 'scalar'
+3211 ok 9 16 8
 3212 22 jump out of range from insn 4 to 45
 3213 13 invalid access to map value, value_size=64 off=268435448 size=1 | R9 min value is outside of the allowed memory range
 3214 ok 20 16 28
@@ -3249,7 +3249,7 @@
 3248 22 map_value pointer offset 805306362 is not allowed
 3249 22 math between map_value pointer and 536870916 is not allowed
 3250 ok 16 16 23
-3251 13 R2 invalid mem access 'scalar'
+3251 ok 15 32 14
 3252 13 R3 invalid mem access 'scalar'
 3253 13 R3 invalid mem access 'scalar'
 3254 22 LD_ABS is not allowed in subprogs without BTF
@@ -3396,7 +3396,7 @@
 3395 ok 10 16 10
 3396 13 R8 tried to subtract pointer from scalar
 3397 22 ctx pointer offset -536870935 is not allowed
-3398 13 R5 invalid mem access 'scalar'
+3398 ok 14 16 13
 3399 ok 13 16 12
 3400 ok 15 16 14
 3401 22 jump out of range from insn 3 to 44
@@ -3404,7 +3404,7 @@
 3403 ok 14 16 14
 3404 13 R8 pointer arithmetic on map_ptr prohibited
 3405 13 R4 invalid mem access 'scalar'
-3406 13 R8 invalid mem access 'scalar'
+3406 ok 15 32 14
 3407 13 R4 invalid mem access 'scalar'
 3408 ok 7 0 7
 3409 13 R8 tried to subtract pointer from scalar

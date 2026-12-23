@@ -34,7 +34,7 @@
 //! rejects programs Linux accepts, and never the other way round.
 //! - What is known of a scalar ([`scalar`]: its known bits and the values
 //!   it and its low half may have) is never more than master knows, and
-//!   less in places (of a jump that compares a register with itself, say): so a jump
+//!   less in places: so a jump
 //!   decided here is decided by master the same way, and one master
 //!   decides may be walked both ways here.
 //! - No state is pruned: every path is counted, against the same limit of
@@ -66,6 +66,7 @@
 pub(crate) use crate::bpf_explain::Report;
 use history::{About, Event, Forgotten, History, NoSize, Past, Path, TAKEN_TYPES, Touched};
 use paludarium_types::Errno;
+use std::collections::HashMap;
 use std::rc::Rc;
 
 mod constant;
@@ -815,6 +816,7 @@ pub(crate) fn check_after(
     let mut walk = Walk {
         seen: vec![false; insns.len()],
         zext: vec![false; insns.len()],
+        slot_effort: unread_slots::EFFORT,
         ..Walk::default()
     };
     if let Err(Refused {
@@ -2003,6 +2005,17 @@ impl State {
             });
         }
     }
+    /// How many copies [`State::cap_copies`] would count.
+    fn copies_told(&mut self, insn: Insn) -> usize {
+        let regs = [Some(insn.dst), insn.x().then_some(insn.src)];
+        let ids = regs.map(|r| match r.map(|r| self.regs[usize::from(r)]) {
+            Some(Reg::Scalar(_, link)) if link.id != 0 => Some(link.id),
+            _ => None,
+        });
+        let mut count = 0;
+        self.each_link(|link, _| count += ids.iter().filter(|&&id| id == Some(link.id)).count());
+        count
+    }
     /// What a jump told of the registers it compares, told to their
     /// copies too, in every frame: the source's first, then the
     /// destination's.
@@ -2325,9 +2338,59 @@ struct Walk {
     lookups: std::collections::BTreeMap<usize, Option<u8>>,
     /// What the instruction being walked did to the stacks so far.
     touched: Touched,
+    /// Where each slot asked about is read, by its frame and place, and how
+    /// much more may be looked at for it.
+    slot_reads: HashMap<(u8, i64), Option<unread_slots::Read>>,
+    slot_effort: usize,
 }
 
 impl Walk {
+    /// Slots no way on from a conditional jump reads hold no copies: master
+    /// has forgotten them, and so does not count them among those it tells.
+    fn drop_unread(&mut self, insns: &[Insn], s: &mut State) {
+        let at = s.insn;
+        let calls: Vec<usize> = s.callers.iter().map(|caller| caller.ret - 1).collect();
+        let (starts, loads, maps) = (&self.starts, &self.loads, &self.maps);
+        let value_size = |i: usize| {
+            let &(map, None) = loads.get(&i)? else {
+                return None;
+            };
+            Some(shape_of(maps, map).value_size)
+        };
+        let mut program = None;
+        let frames = s.callers.iter_mut().map(|caller| &mut caller.stack);
+        for (frame, stack) in frames.chain([&mut s.stack]).enumerate() {
+            for (index, slot) in stack.slots_if(Slot::linked).iter_mut().enumerate() {
+                let link = match slot {
+                    Slot::Spill(Reg::Scalar(_, link)) | Slot::Narrow { link, .. } => link,
+                    _ => continue,
+                };
+                if link.id == 0 {
+                    continue;
+                }
+                let key = (frame as u8, -8 * (index as i64 + 1));
+                let read = self.slot_reads.entry(key).or_insert_with(|| {
+                    program
+                        .get_or_insert_with(|| {
+                            let effort = self.slot_effort;
+                            unread_slots::Program::with(insns, starts, &value_size, effort)
+                        })
+                        .read(key.0, key.1)
+                });
+                let calls = calls.iter().copied();
+                if read
+                    .as_ref()
+                    .is_some_and(|read| !read.from(frame, calls, at))
+                {
+                    *link = Link::NONE;
+                }
+            }
+        }
+        if let Some(program) = program {
+            self.slot_effort = program.effort;
+        }
+    }
+
     /// Keeps what the slots of the bytes from `least` to `end` of a frame
     /// hold, which the instruction is about to write.
     fn touch(&mut self, s: &State, frame: u8, least: i64, end: i64) {
@@ -2519,9 +2582,9 @@ impl Walk {
                     *link = Link::NONE;
                 }
             }
+            self.touched.clear();
             state.ids = self.ids;
             let before = state.regs;
-            self.touched.clear();
             let step = match self.step(insns, &mut state, options) {
                 Ok(step) => {
                     self.ids = self.ids.max(state.ids);
@@ -2669,7 +2732,7 @@ impl Walk {
                 self.same_pointers(i, pointer)?;
                 Ok(next)
             }
-            class::JMP | class::JMP32 => self.jmp_op(s, insn, i),
+            class::JMP | class::JMP32 => self.jmp_op(insns, s, i),
             _ => {
                 if insn.mode() != mode::IMM {
                     ld_abs(s, insn)?;
@@ -3650,7 +3713,8 @@ impl Walk {
     }
 
     /// The jumps: `BPF_JA`, `BPF_EXIT`, a call, and `check_cond_jmp_op`.
-    fn jmp_op(&mut self, s: &mut State, insn: Insn, i: usize) -> Checked<Step> {
+    fn jmp_op(&mut self, insns: &[Insn], s: &mut State, i: usize) -> Checked<Step> {
+        let insn = insns[i];
         if insn.op() == jmp::CALL && insn.src == pseudo::CALL {
             return self.call(s, insn, i);
         }
@@ -3660,6 +3724,9 @@ impl Walk {
         }
         if insn.op() == jmp::EXIT && !s.callers.is_empty() {
             return func_exit(s, insn);
+        }
+        if insn.op() != jmp::JA && s.copies_told(insn) > LINKED_REGS {
+            self.drop_unread(insns, s);
         }
         jmp_op(s, insn, i)
     }
@@ -4745,7 +4812,19 @@ fn jmp_op(s: &mut State, insn: Insn, i: usize) -> Checked<Step> {
                     } else {
                         Width::W64
                     };
-                    Ok(match Scalar::compare(cond(op), w, x, y) {
+                    // A register against itself needs no more to be known.
+                    let itself = insn.x() && insn.dst == insn.src;
+                    let outcome = match op {
+                        jmp::JEQ | jmp::JGE | jmp::JLE | jmp::JSGE | jmp::JSLE if itself => {
+                            Outcome::Always
+                        }
+                        jmp::JNE | jmp::JGT | jmp::JLT | jmp::JSGT | jmp::JSLT if itself => {
+                            Outcome::Never
+                        }
+                        jmp::JSET if itself && x.never_zero(w) => Outcome::Always,
+                        _ => Scalar::compare(cond(op), w, x, y),
+                    };
+                    Ok(match outcome {
                         Outcome::Always => Step::Decided(target, true),
                         Outcome::Never => Step::Decided(i + 1, false),
                         Outcome::Either => Step::Branch(i + 1, target, Learn::Compare(insn)),
@@ -6640,6 +6719,219 @@ mod tests {
                     i(0xb5, 2, 0, 1, 100),
                     i(0x95, 0, 0, 0, 0),
                     i(0x71, 3, 2, 0, 0),
+                    i(0x95, 0, 0, 0, 0),
+                ],
+            ),
+        ];
+        for (name, program) in &refused {
+            let r = verify(program, Options::default()).expect_err(name);
+            assert!(
+                r.line.ends_with("invalid mem access 'scalar'"),
+                "{name}: {}",
+                r.line
+            );
+        }
+    }
+
+    #[test]
+    fn a_register_against_itself_decides_as_master_s() {
+        // R2 is read through where the jump is not decided, or the sixth
+        // copy not told: rows of `bpf-prog-copies`.
+        let taken = [
+            (
+                "a word equal to itself",
+                vec![
+                    i(0xb7, 0, 0, 0, 0),
+                    i(0x79, 2, 10, -8, 0),
+                    i(0x1d, 2, 2, 1, 0),
+                    i(0x71, 0, 2, 0, 0),
+                    i(0x95, 0, 0, 0, 0),
+                ],
+            ),
+            (
+                "a word at least itself",
+                vec![
+                    i(0xb7, 0, 0, 0, 0),
+                    i(0x79, 2, 10, -8, 0),
+                    i(0x3d, 2, 2, 1, 0),
+                    i(0x71, 0, 2, 0, 0),
+                    i(0x95, 0, 0, 0, 0),
+                ],
+            ),
+            (
+                "a word at most itself",
+                vec![
+                    i(0xb7, 0, 0, 0, 0),
+                    i(0x79, 2, 10, -8, 0),
+                    i(0xbd, 2, 2, 1, 0),
+                    i(0x71, 0, 2, 0, 0),
+                    i(0x95, 0, 0, 0, 0),
+                ],
+            ),
+            (
+                "a word signed at least itself",
+                vec![
+                    i(0xb7, 0, 0, 0, 0),
+                    i(0x79, 2, 10, -8, 0),
+                    i(0x7d, 2, 2, 1, 0),
+                    i(0x71, 0, 2, 0, 0),
+                    i(0x95, 0, 0, 0, 0),
+                ],
+            ),
+            (
+                "a word signed at most itself",
+                vec![
+                    i(0xb7, 0, 0, 0, 0),
+                    i(0x79, 2, 10, -8, 0),
+                    i(0xdd, 2, 2, 1, 0),
+                    i(0x71, 0, 2, 0, 0),
+                    i(0x95, 0, 0, 0, 0),
+                ],
+            ),
+            (
+                "a word not equal to itself",
+                vec![
+                    i(0xb7, 0, 0, 0, 0),
+                    i(0x79, 2, 10, -8, 0),
+                    i(0x5d, 2, 2, 1, 0),
+                    i(0x95, 0, 0, 0, 0),
+                    i(0x71, 0, 2, 0, 0),
+                    i(0x95, 0, 0, 0, 0),
+                ],
+            ),
+            (
+                "a word above itself",
+                vec![
+                    i(0xb7, 0, 0, 0, 0),
+                    i(0x79, 2, 10, -8, 0),
+                    i(0x2d, 2, 2, 1, 0),
+                    i(0x95, 0, 0, 0, 0),
+                    i(0x71, 0, 2, 0, 0),
+                    i(0x95, 0, 0, 0, 0),
+                ],
+            ),
+            (
+                "a word below itself",
+                vec![
+                    i(0xb7, 0, 0, 0, 0),
+                    i(0x79, 2, 10, -8, 0),
+                    i(0xad, 2, 2, 1, 0),
+                    i(0x95, 0, 0, 0, 0),
+                    i(0x71, 0, 2, 0, 0),
+                    i(0x95, 0, 0, 0, 0),
+                ],
+            ),
+            (
+                "a word signed above itself",
+                vec![
+                    i(0xb7, 0, 0, 0, 0),
+                    i(0x79, 2, 10, -8, 0),
+                    i(0x6d, 2, 2, 1, 0),
+                    i(0x95, 0, 0, 0, 0),
+                    i(0x71, 0, 2, 0, 0),
+                    i(0x95, 0, 0, 0, 0),
+                ],
+            ),
+            (
+                "a word signed below itself",
+                vec![
+                    i(0xb7, 0, 0, 0, 0),
+                    i(0x79, 2, 10, -8, 0),
+                    i(0xcd, 2, 2, 1, 0),
+                    i(0x95, 0, 0, 0, 0),
+                    i(0x71, 0, 2, 0, 0),
+                    i(0x95, 0, 0, 0, 0),
+                ],
+            ),
+            (
+                "a word's low half equal to itself",
+                vec![
+                    i(0xb7, 0, 0, 0, 0),
+                    i(0x79, 2, 10, -8, 0),
+                    i(0x1e, 2, 2, 1, 0),
+                    i(0x71, 0, 2, 0, 0),
+                    i(0x95, 0, 0, 0, 0),
+                ],
+            ),
+            (
+                "a word's low half above itself",
+                vec![
+                    i(0xb7, 0, 0, 0, 0),
+                    i(0x79, 2, 10, -8, 0),
+                    i(0x2e, 2, 2, 1, 0),
+                    i(0x95, 0, 0, 0, 0),
+                    i(0x71, 0, 2, 0, 0),
+                    i(0x95, 0, 0, 0, 0),
+                ],
+            ),
+            (
+                "a byte plus 5 with bits of itself",
+                vec![
+                    i(0xb7, 0, 0, 0, 0),
+                    i(0x71, 2, 10, -8, 0),
+                    i(0x7, 2, 0, 0, 5),
+                    i(0x4d, 2, 2, 1, 0),
+                    i(0x71, 0, 2, 0, 0),
+                    i(0x95, 0, 0, 0, 0),
+                ],
+            ),
+            (
+                "a number below 0 with bits of itself",
+                vec![
+                    i(0xb7, 0, 0, 0, 0),
+                    i(0x79, 2, 10, -8, 0),
+                    i(0x47, 2, 0, 0, -8),
+                    i(0x4d, 2, 2, 1, 0),
+                    i(0x71, 0, 2, 0, 0),
+                    i(0x95, 0, 0, 0, 0),
+                ],
+            ),
+            (
+                "a sixth copy beside a slot nothing reads",
+                vec![
+                    i(0xb7, 0, 0, 0, 0),
+                    i(0x79, 2, 10, -8, 0),
+                    i(0xbf, 3, 2, 0, 0),
+                    i(0xbf, 4, 2, 0, 0),
+                    i(0xbf, 5, 2, 0, 0),
+                    i(0x7b, 10, 2, -16, 0),
+                    i(0x7b, 10, 2, -24, 0),
+                    i(0x25, 2, 0, 8, 100),
+                    i(0xbf, 0, 3, 0, 0),
+                    i(0xbf, 0, 4, 0, 0),
+                    i(0xbf, 0, 5, 0, 0),
+                    i(0x79, 3, 10, -24, 0),
+                    i(0x25, 3, 0, 1, 100),
+                    i(0x95, 0, 0, 0, 0),
+                    i(0x71, 0, 3, 0, 0),
+                    i(0x95, 0, 0, 0, 0),
+                    i(0x95, 0, 0, 0, 0),
+                ],
+            ),
+        ];
+        for (name, program) in &taken {
+            let got = verify(program, Options::default());
+            assert!(got.is_ok(), "{name}: {:?}", got.err().map(|r| r.line));
+        }
+        let refused = [
+            (
+                "a word with a bit set with bits of itself",
+                vec![
+                    i(0xb7, 0, 0, 0, 0),
+                    i(0x79, 2, 10, -8, 0),
+                    i(0x47, 2, 0, 0, 1),
+                    i(0x4d, 2, 2, 1, 0),
+                    i(0x71, 0, 2, 0, 0),
+                    i(0x95, 0, 0, 0, 0),
+                ],
+            ),
+            (
+                "a byte with bits of itself",
+                vec![
+                    i(0xb7, 0, 0, 0, 0),
+                    i(0x71, 2, 10, -8, 0),
+                    i(0x4d, 2, 2, 1, 0),
+                    i(0x71, 0, 2, 0, 0),
                     i(0x95, 0, 0, 0, 0),
                 ],
             ),

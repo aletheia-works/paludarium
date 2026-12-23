@@ -351,6 +351,27 @@ impl Scalar {
         (least, greatest, self.whole.signed().0)
     }
 
+    /// Whether the value, or its low half, is known not to be 0 by its
+    /// signed bounds: master asks no others.
+    pub(super) fn never_zero(self, w: Width) -> bool {
+        match w {
+            Width::W64 => {
+                let (least, greatest) = self.signed();
+                least > 0 || greatest < 0
+            }
+            Width::W32 => {
+                let (least, greatest) = self.low_bounds().0;
+                least > 0 || greatest < 0
+            }
+        }
+    }
+
+    /// The least and greatest values of the low half, signed and unsigned.
+    pub(super) fn low_bounds(self) -> ((i32, i32), (u32, u32)) {
+        let ((a, b), (c, d)) = (self.half.signed(), self.half.unsigned());
+        ((a as i32, b as i32), (c as u32, d as u32))
+    }
+
     /// The least and greatest values, signed.
     pub(super) fn signed(self) -> (i64, i64) {
         self.whole.signed()

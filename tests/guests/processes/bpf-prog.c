@@ -259,9 +259,10 @@
    falls short of, a read through the number, which is refused wherever
    a path reaches it. Then programs where neither kernel knows enough to
    skip it.
-   bpf-prog-copies: programs whose load depends on which copies of a
-   number are told what a jump tells: five at most, not counting those
-   nothing reads any more, and none of a value that may not fit in it.
+   bpf-prog-copies: programs whose load depends on whether a register
+   compared with itself decides a jump, and on which copies of a number
+   are told what a jump tells: five at most, not counting those nothing
+   reads any more, and none of a value that may not fit in it.
    bpf-prog-corpus: 400 programs from a seeded generator, near the edges
    of what the verifier takes: registers read before they are written,
    the stack and a map's value read and written at their bounds, a
@@ -6200,11 +6201,29 @@ static int case_pin(void) {
     return 0;
 }
 
-/* bpf-prog-copies: which of a number's copies a jump tells. */
+/* bpf-prog-copies: a register compared with itself, and which of a
+   number's copies a jump tells. */
 static int case_copies(void) {
+    LOAD("a word equal to itself", I(0xb7, 0, 0, 0, 0), I(0x79, 2, 10, -8, 0), I(0x1d, 2, 2, 1, 0), I(0x71, 0, 2, 0, 0), I(0x95, 0, 0, 0, 0));
+    LOAD("a word at least itself", I(0xb7, 0, 0, 0, 0), I(0x79, 2, 10, -8, 0), I(0x3d, 2, 2, 1, 0), I(0x71, 0, 2, 0, 0), I(0x95, 0, 0, 0, 0));
+    LOAD("a word at most itself", I(0xb7, 0, 0, 0, 0), I(0x79, 2, 10, -8, 0), I(0xbd, 2, 2, 1, 0), I(0x71, 0, 2, 0, 0), I(0x95, 0, 0, 0, 0));
+    LOAD("a word signed at least itself", I(0xb7, 0, 0, 0, 0), I(0x79, 2, 10, -8, 0), I(0x7d, 2, 2, 1, 0), I(0x71, 0, 2, 0, 0), I(0x95, 0, 0, 0, 0));
+    LOAD("a word signed at most itself", I(0xb7, 0, 0, 0, 0), I(0x79, 2, 10, -8, 0), I(0xdd, 2, 2, 1, 0), I(0x71, 0, 2, 0, 0), I(0x95, 0, 0, 0, 0));
+    LOAD("a word not equal to itself", I(0xb7, 0, 0, 0, 0), I(0x79, 2, 10, -8, 0), I(0x5d, 2, 2, 1, 0), I(0x95, 0, 0, 0, 0), I(0x71, 0, 2, 0, 0), I(0x95, 0, 0, 0, 0));
+    LOAD("a word above itself", I(0xb7, 0, 0, 0, 0), I(0x79, 2, 10, -8, 0), I(0x2d, 2, 2, 1, 0), I(0x95, 0, 0, 0, 0), I(0x71, 0, 2, 0, 0), I(0x95, 0, 0, 0, 0));
+    LOAD("a word below itself", I(0xb7, 0, 0, 0, 0), I(0x79, 2, 10, -8, 0), I(0xad, 2, 2, 1, 0), I(0x95, 0, 0, 0, 0), I(0x71, 0, 2, 0, 0), I(0x95, 0, 0, 0, 0));
+    LOAD("a word signed above itself", I(0xb7, 0, 0, 0, 0), I(0x79, 2, 10, -8, 0), I(0x6d, 2, 2, 1, 0), I(0x95, 0, 0, 0, 0), I(0x71, 0, 2, 0, 0), I(0x95, 0, 0, 0, 0));
+    LOAD("a word signed below itself", I(0xb7, 0, 0, 0, 0), I(0x79, 2, 10, -8, 0), I(0xcd, 2, 2, 1, 0), I(0x95, 0, 0, 0, 0), I(0x71, 0, 2, 0, 0), I(0x95, 0, 0, 0, 0));
+    LOAD("a word's low half equal to itself", I(0xb7, 0, 0, 0, 0), I(0x79, 2, 10, -8, 0), I(0x1e, 2, 2, 1, 0), I(0x71, 0, 2, 0, 0), I(0x95, 0, 0, 0, 0));
+    LOAD("a word's low half above itself", I(0xb7, 0, 0, 0, 0), I(0x79, 2, 10, -8, 0), I(0x2e, 2, 2, 1, 0), I(0x95, 0, 0, 0, 0), I(0x71, 0, 2, 0, 0), I(0x95, 0, 0, 0, 0));
+    LOAD("a byte plus 5 with bits of itself", I(0xb7, 0, 0, 0, 0), I(0x71, 2, 10, -8, 0), I(0x7, 2, 0, 0, 5), I(0x4d, 2, 2, 1, 0), I(0x71, 0, 2, 0, 0), I(0x95, 0, 0, 0, 0));
+    LOAD("a number below 0 with bits of itself", I(0xb7, 0, 0, 0, 0), I(0x79, 2, 10, -8, 0), I(0x47, 2, 0, 0, -8), I(0x4d, 2, 2, 1, 0), I(0x71, 0, 2, 0, 0), I(0x95, 0, 0, 0, 0));
+    LOAD("a word with a bit set with bits of itself", I(0xb7, 0, 0, 0, 0), I(0x79, 2, 10, -8, 0), I(0x47, 2, 0, 0, 1), I(0x4d, 2, 2, 1, 0), I(0x71, 0, 2, 0, 0), I(0x95, 0, 0, 0, 0));
+    LOAD("a byte with bits of itself", I(0xb7, 0, 0, 0, 0), I(0x71, 2, 10, -8, 0), I(0x4d, 2, 2, 1, 0), I(0x71, 0, 2, 0, 0), I(0x95, 0, 0, 0, 0));
     LOAD("a sixth copy", I(0xb7, 0, 0, 0, 0), I(0x79, 2, 10, -8, 0), I(0xbf, 3, 2, 0, 0), I(0xbf, 4, 2, 0, 0), I(0xbf, 5, 2, 0, 0), I(0xbf, 6, 2, 0, 0), I(0xbf, 7, 2, 0, 0), I(0x25, 2, 0, 8, 100), I(0xbf, 0, 3, 0, 0), I(0xbf, 0, 4, 0, 0), I(0xbf, 0, 5, 0, 0), I(0xbf, 0, 6, 0, 0), I(0x25, 7, 0, 1, 100), I(0x95, 0, 0, 0, 0), I(0x71, 0, 7, 0, 0), I(0x95, 0, 0, 0, 0), I(0x95, 0, 0, 0, 0));
     LOAD("a sixth copy beside one nothing reads", I(0xb7, 0, 0, 0, 0), I(0x79, 2, 10, -8, 0), I(0xbf, 3, 2, 0, 0), I(0xbf, 4, 2, 0, 0), I(0xbf, 5, 2, 0, 0), I(0xbf, 6, 2, 0, 0), I(0xbf, 7, 2, 0, 0), I(0x25, 2, 0, 7, 100), I(0xbf, 0, 3, 0, 0), I(0xbf, 0, 4, 0, 0), I(0xbf, 0, 5, 0, 0), I(0x25, 7, 0, 1, 100), I(0x95, 0, 0, 0, 0), I(0x71, 0, 7, 0, 0), I(0x95, 0, 0, 0, 0), I(0x95, 0, 0, 0, 0));
     LOAD("a sixth copy, in a slot", I(0xb7, 0, 0, 0, 0), I(0x79, 2, 10, -8, 0), I(0xbf, 3, 2, 0, 0), I(0xbf, 4, 2, 0, 0), I(0xbf, 5, 2, 0, 0), I(0x7b, 10, 2, -16, 0), I(0x7b, 10, 2, -24, 0), I(0x25, 2, 0, 9, 100), I(0xbf, 0, 3, 0, 0), I(0xbf, 0, 4, 0, 0), I(0xbf, 0, 5, 0, 0), I(0x79, 0, 10, -16, 0), I(0x79, 3, 10, -24, 0), I(0x25, 3, 0, 1, 100), I(0x95, 0, 0, 0, 0), I(0x71, 0, 3, 0, 0), I(0x95, 0, 0, 0, 0), I(0x95, 0, 0, 0, 0));
+    LOAD("a sixth copy beside a slot nothing reads", I(0xb7, 0, 0, 0, 0), I(0x79, 2, 10, -8, 0), I(0xbf, 3, 2, 0, 0), I(0xbf, 4, 2, 0, 0), I(0xbf, 5, 2, 0, 0), I(0x7b, 10, 2, -16, 0), I(0x7b, 10, 2, -24, 0), I(0x25, 2, 0, 8, 100), I(0xbf, 0, 3, 0, 0), I(0xbf, 0, 4, 0, 0), I(0xbf, 0, 5, 0, 0), I(0x79, 3, 10, -24, 0), I(0x25, 3, 0, 1, 100), I(0x95, 0, 0, 0, 0), I(0x71, 0, 3, 0, 0), I(0x95, 0, 0, 0, 0), I(0x95, 0, 0, 0, 0));
     LOAD("a copy plus 5 moved where it may not fit", I(0xb7, 0, 0, 0, 0), I(0x79, 2, 10, -8, 0), I(0x77, 2, 0, 0, 20), I(0xbf, 3, 2, 0, 0), I(0x7, 3, 0, 0, 5), I(0xbc, 4, 3, 0, 0), I(0x25, 3, 0, 4, 100), I(0x25, 2, 0, 1, 95), I(0x95, 0, 0, 0, 0), I(0x71, 0, 2, 0, 0), I(0x95, 0, 0, 0, 0), I(0x95, 0, 0, 0, 0));
     LOAD("a copy plus 5 spilled where it may not fit", I(0xb7, 0, 0, 0, 0), I(0x79, 2, 10, -8, 0), I(0x77, 2, 0, 0, 20), I(0xbf, 3, 2, 0, 0), I(0x7, 3, 0, 0, 5), I(0x63, 10, 3, -16, 0), I(0x25, 3, 0, 4, 100), I(0x25, 2, 0, 1, 95), I(0x95, 0, 0, 0, 0), I(0x71, 0, 2, 0, 0), I(0x95, 0, 0, 0, 0), I(0x95, 0, 0, 0, 0));
     LOAD("copies nothing reads beside those a 32-bit sum made", I(0xbf, 6, 1, 0, 0), I(0xb7, 0, 0, 0, 0), I(0x71, 2, 10, -8, 0), I(0xbf, 3, 2, 0, 0), I(0x14, 3, 0, 0, 100), I(0xbf, 4, 2, 0, 0), I(0x4, 4, 0, 0, 2147483647), I(0xb7, 5, 0, 0, 50), I(0xbf, 7, 2, 0, 0), I(0x14, 7, 0, 0, 0), I(0xbf, 8, 2, 0, 0), I(0x4, 8, 0, 0, 0), I(0xbc, 9, 2, 0, 0), I(0x45, 4, 0, 1, 105), I(0x5, 0, 0, 1, 0), I(0x95, 0, 0, 0, 0), I(0x2d, 3, 2, 1, 0), I(0x5, 0, 0, 1, 0), I(0x95, 0, 0, 0, 0), I(0x15, 2, 0, 1, 105), I(0x95, 0, 0, 0, 0), I(0x71, 3, 2, 0, 0), I(0x95, 0, 0, 0, 0));

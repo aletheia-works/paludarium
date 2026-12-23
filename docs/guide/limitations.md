@@ -1128,9 +1128,10 @@ still follow 7.0 and are moving to master
   values, and so does a case that must match on the newest tagged kernel
   only (`bpf_prog_steps`). What is known is never more than master knows,
   and is less in places, so it may walk both ways of a jump master knows
-  goes one way: master also decides a jump that compares a register with
-  itself, and walks an `AND` or an `OR` of a number that is 0 or -1 once
-  for each. It follows,
+  goes one way: master also walks an `AND` or an `OR` of a number that is
+  0 or -1 once for each. As master does, it decides a jump that compares
+  a register with itself (`BPF_JSET` where its signed bounds leave out 0).
+  It follows,
   as Linux does, a division or a remainder only by a known value (a
   quotient as the interval's ends divided, a remainder below the divisor
   and of the dividend's sign, or the dividend itself when it is already
@@ -1172,9 +1173,8 @@ still follow 7.0 and are moving to master
   operation nothing, nor the other way, and `r += r` makes no copy as in
   master (7.0 makes one). A narrower spill or fill is a copy, as in
   Linux, when the value fits in it (a 4-byte fill of a 4-byte spill
-  makes one if the spill was none), and otherwise none. A register nothing
-  reads any more is not among the five, as in master; a slot of the stack
-  nothing reads any more still is here, which is being changed. A
+  makes one if the spill was none), and otherwise none. A copy nothing
+  reads any more is not among the five, as in master. A
   sign-extending fill is a copy only when the sign bit is clear, as in
   master (7.0 makes one whenever the value fits). It also prunes no
   states: a path that reaches a state another was in is not walked

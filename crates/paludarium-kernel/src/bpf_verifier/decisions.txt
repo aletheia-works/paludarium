@@ -21,7 +21,7 @@
 0020 13 R5 invalid mem access 'scalar'
 0021 13 R2 invalid mem access 'scalar'
 0022 ok 27
-0023 ok 22
+0023 ok 17
 0024 ok 10
 0025 13 R3 invalid mem access 'scalar'
 0026 ok 12
@@ -30,13 +30,13 @@
 0029 ok 10
 0030 13 R2 invalid mem access 'scalar'
 0031 13 R3 invalid mem access 'scalar'
-0032 13 R4 invalid mem access 'scalar'
+0032 ok 37
 0033 ok 12
 0034 13 R3 invalid mem access 'scalar'
 0035 13 R2 invalid mem access 'scalar'
 0036 13 R4 invalid mem access 'scalar'
 0037 13 R5 invalid mem access 'scalar'
-0038 ok 32
+0038 ok 28
 0039 ok 12
 0040 13 R2 invalid mem access 'scalar'
 0041 13 R3 invalid mem access 'scalar'
@@ -105,7 +105,7 @@
 0104 13 R5 invalid mem access 'scalar'
 0105 ok 26
 0106 13 R5 invalid mem access 'scalar'
-0107 ok 44
+0107 ok 34
 0108 13 R4 invalid mem access 'scalar'
 0109 13 R5 invalid mem access 'scalar'
 0110 13 R2 invalid mem access 'scalar'
@@ -115,7 +115,7 @@
 0114 13 R3 invalid mem access 'scalar'
 0115 13 R2 invalid mem access 'scalar'
 0116 13 R2 invalid mem access 'scalar'
-0117 ok 30
+0117 ok 21
 0118 13 R4 invalid mem access 'scalar'
 0119 ok 11
 0120 13 R5 invalid mem access 'scalar'
@@ -174,7 +174,7 @@
 0173 13 R2 invalid mem access 'scalar'
 0174 13 R4 invalid mem access 'scalar'
 0175 ok 17
-0176 ok 11
+0176 ok 7
 0177 ok 12
 0178 13 R4 invalid mem access 'scalar'
 0179 ok 15
@@ -217,9 +217,9 @@
 0216 13 R3 invalid mem access 'scalar'
 0217 13 R2 invalid mem access 'scalar'
 0218 13 R5 invalid mem access 'scalar'
-0219 ok 44
+0219 ok 25
 0220 13 R2 invalid mem access 'scalar'
-0221 ok 25
+0221 ok 23
 0222 ok 16
 0223 13 R4 invalid mem access 'scalar'
 0224 ok 25
@@ -279,9 +279,9 @@
 0278 ok 10
 0279 ok 16
 0280 13 R2 invalid mem access 'scalar'
-0281 ok 23
+0281 ok 19
 0282 ok 10
-0283 ok 17
+0283 ok 14
 0284 ok 15
 0285 13 R4 invalid mem access 'scalar'
 0286 ok 9
@@ -316,12 +316,12 @@
 0315 13 R5 invalid mem access 'scalar'
 0316 ok 13
 0317 13 R5 invalid mem access 'scalar'
-0318 ok 34
+0318 ok 22
 0319 13 R4 invalid mem access 'scalar'
 0320 13 R3 invalid mem access 'scalar'
 0321 ok 10
 0322 13 R5 invalid mem access 'scalar'
-0323 ok 44
+0323 ok 25
 0324 13 R2 invalid mem access 'scalar'
 0325 ok 13
 0326 ok 11
@@ -334,7 +334,7 @@
 0333 22 div by zero
 0334 ok 33
 0335 13 R2 invalid mem access 'scalar'
-0336 ok 17
+0336 ok 13
 0337 ok 16
 0338 ok 23
 0339 ok 14
@@ -374,7 +374,7 @@
 0373 13 R3 invalid mem access 'scalar'
 0374 ok 17
 0375 13 R5 invalid mem access 'scalar'
-0376 ok 27
+0376 ok 20
 0377 13 R2 invalid mem access 'scalar'
 0378 ok 10
 0379 ok 12
@@ -428,7 +428,7 @@
 0427 13 R2 invalid mem access 'scalar'
 0428 13 R3 invalid mem access 'scalar'
 0429 ok 10
-0430 ok 56
+0430 ok 50
 0431 ok 14
 0432 ok 13
 0433 ok 8
@@ -443,7 +443,7 @@
 0442 13 R4 invalid mem access 'scalar'
 0443 ok 8
 0444 13 R3 invalid mem access 'scalar'
-0445 ok 30
+0445 ok 23
 0446 13 R2 invalid mem access 'scalar'
 0447 13 R4 invalid mem access 'scalar'
 0448 ok 11
@@ -464,7 +464,7 @@
 0463 ok 19
 0464 13 R5 invalid mem access 'scalar'
 0465 ok 13
-0466 ok 31
+0466 ok 25
 0467 13 R2 invalid mem access 'scalar'
 0468 ok 10
 0469 ok 10
@@ -513,7 +513,7 @@
 0512 13 R5 invalid mem access 'scalar'
 0513 13 R4 invalid mem access 'scalar'
 0514 13 R4 invalid mem access 'scalar'
-0515 ok 28
+0515 ok 22
 0516 13 R3 invalid mem access 'scalar'
 0517 13 R4 invalid mem access 'scalar'
 0518 ok 9
@@ -552,7 +552,7 @@
 0551 ok 12
 0552 ok 8
 0553 13 R4 invalid mem access 'scalar'
-0554 ok 47
+0554 ok 28
 0555 ok 15
 0556 13 R3 invalid mem access 'scalar'
 0557 ok 9
@@ -564,9 +564,9 @@
 0563 13 R2 invalid mem access 'scalar'
 0564 13 R4 invalid mem access 'scalar'
 0565 ok 22
-0566 ok 14
+0566 ok 10
 0567 ok 13
-0568 ok 15
+0568 ok 13
 0569 ok 9
 0570 13 R3 invalid mem access 'scalar'
 0571 13 R3 invalid mem access 'scalar'
@@ -610,7 +610,7 @@
 0609 ok 32
 0610 13 R3 invalid mem access 'scalar'
 0611 ok 15
-0612 ok 18
+0612 ok 16
 0613 ok 14
 0614 13 R4 invalid mem access 'scalar'
 0615 13 R2 invalid mem access 'scalar'
@@ -679,7 +679,7 @@
 0678 13 R2 invalid mem access 'scalar'
 0679 ok 14
 0680 ok 7
-0681 ok 14
+0681 ok 10
 0682 13 R2 invalid mem access 'scalar'
 0683 13 R5 invalid mem access 'scalar'
 0684 13 R2 invalid mem access 'scalar'
@@ -818,7 +818,7 @@
 0817 ok 16
 0818 ok 16
 0819 13 R2 invalid mem access 'scalar'
-0820 ok 11
+0820 ok 9
 0821 13 R3 invalid mem access 'scalar'
 0822 13 R4 invalid mem access 'scalar'
 0823 ok 16
@@ -918,13 +918,13 @@
 0917 13 R2 invalid mem access 'scalar'
 0918 ok 10
 0919 ok 13
-0920 ok 28
+0920 ok 18
 0921 13 R4 invalid mem access 'scalar'
 0922 ok 7
 0923 13 R3 invalid mem access 'scalar'
 0924 ok 11
 0925 13 R4 invalid mem access 'scalar'
-0926 ok 16
+0926 ok 13
 0927 13 R2 invalid mem access 'scalar'
 0928 13 R5 invalid mem access 'scalar'
 0929 13 R3 invalid mem access 'scalar'
@@ -961,7 +961,7 @@
 0960 13 R3 invalid mem access 'scalar'
 0961 13 R2 invalid mem access 'scalar'
 0962 13 R3 invalid mem access 'scalar'
-0963 ok 194
+0963 ok 128
 0964 ok 11
 0965 13 R3 invalid mem access 'scalar'
 0966 13 R2 invalid mem access 'scalar'
@@ -986,7 +986,7 @@
 0985 13 R2 invalid mem access 'scalar'
 0986 ok 19
 0987 13 R3 invalid mem access 'scalar'
-0988 ok 38
+0988 ok 21
 0989 13 R2 invalid mem access 'scalar'
 0990 ok 21
 0991 ok 11
@@ -1031,7 +1031,7 @@
 1030 13 R3 invalid mem access 'scalar'
 1031 13 R2 invalid mem access 'scalar'
 1032 ok 12
-1033 ok 12
+1033 ok 9
 1034 13 R5 invalid mem access 'scalar'
 1035 13 R5 invalid mem access 'scalar'
 1036 ok 17
@@ -1042,7 +1042,7 @@
 1041 ok 63
 1042 13 R5 invalid mem access 'scalar'
 1043 ok 11
-1044 ok 20
+1044 ok 12
 1045 ok 7
 1046 ok 10
 1047 13 R3 invalid mem access 'scalar'
@@ -1052,7 +1052,7 @@
 1051 13 R5 invalid mem access 'scalar'
 1052 13 R3 invalid mem access 'scalar'
 1053 ok 7
-1054 13 R3 invalid mem access 'scalar'
+1054 13 R5 invalid mem access 'scalar'
 1055 13 R3 invalid mem access 'scalar'
 1056 13 R4 invalid mem access 'scalar'
 1057 13 R3 invalid mem access 'scalar'
@@ -1112,7 +1112,7 @@
 1111 13 R3 invalid mem access 'scalar'
 1112 13 R3 invalid mem access 'scalar'
 1113 13 R5 invalid mem access 'scalar'
-1114 ok 29
+1114 ok 17
 1115 ok 12
 1116 ok 13
 1117 13 R2 invalid mem access 'scalar'
@@ -1178,7 +1178,7 @@
 1177 13 R5 invalid mem access 'scalar'
 1178 13 R3 invalid mem access 'scalar'
 1179 13 R2 invalid mem access 'scalar'
-1180 ok 20
+1180 ok 15
 1181 ok 11
 1182 ok 17
 1183 13 R4 invalid mem access 'scalar'
@@ -1189,7 +1189,7 @@
 1188 ok 11
 1189 ok 12
 1190 ok 15
-1191 ok 36
+1191 ok 26
 1192 ok 20
 1193 ok 10
 1194 ok 18
@@ -1262,7 +1262,7 @@
 1261 13 R2 invalid mem access 'scalar'
 1262 13 R5 invalid mem access 'scalar'
 1263 13 R2 invalid mem access 'scalar'
-1264 ok 21
+1264 ok 14
 1265 13 R3 invalid mem access 'scalar'
 1266 ok 11
 1267 ok 15
@@ -1411,7 +1411,7 @@
 1410 ok 11
 1411 ok 14
 1412 ok 9
-1413 ok 67
+1413 ok 47
 1414 ok 13
 1415 ok 13
 1416 ok 12
@@ -1430,7 +1430,7 @@
 1429 ok 33
 1430 13 R3 invalid mem access 'scalar'
 1431 ok 11
-1432 ok 54
+1432 ok 42
 1433 13 R2 invalid mem access 'scalar'
 1434 ok 15
 1435 ok 15
@@ -1467,7 +1467,7 @@
 1466 22 div by zero
 1467 13 R2 invalid mem access 'scalar'
 1468 ok 16
-1469 ok 37
+1469 ok 22
 1470 ok 17
 1471 ok 26
 1472 ok 11
@@ -1480,7 +1480,7 @@
 1479 ok 14
 1480 13 R5 invalid mem access 'scalar'
 1481 13 R4 invalid mem access 'scalar'
-1482 13 R4 invalid mem access 'scalar'
+1482 ok 7
 1483 ok 19
 1484 13 R2 invalid mem access 'scalar'
 1485 ok 10
@@ -1565,7 +1565,7 @@
 1564 ok 14
 1565 ok 24
 1566 13 R2 invalid mem access 'scalar'
-1567 ok 20
+1567 ok 18
 1568 ok 17
 1569 ok 11
 1570 13 R4 invalid mem access 'scalar'
@@ -1617,11 +1617,11 @@
 1616 ok 9
 1617 13 R2 invalid mem access 'scalar'
 1618 ok 12
-1619 ok 24
+1619 ok 16
 1620 ok 10
 1621 13 R4 invalid mem access 'scalar'
 1622 13 R3 invalid mem access 'scalar'
-1623 ok 25
+1623 ok 14
 1624 13 R3 invalid mem access 'scalar'
 1625 ok 12
 1626 ok 16
@@ -1685,7 +1685,7 @@
 1684 ok 10
 1685 ok 11
 1686 ok 11
-1687 ok 11
+1687 ok 10
 1688 ok 23
 1689 13 R3 invalid mem access 'scalar'
 1690 13 R4 invalid mem access 'scalar'
@@ -1819,7 +1819,7 @@
 1818 13 R4 invalid mem access 'scalar'
 1819 ok 10
 1820 ok 11
-1821 ok 37
+1821 ok 28
 1822 13 R4 invalid mem access 'scalar'
 1823 ok 28
 1824 13 R5 invalid mem access 'scalar'
@@ -1841,11 +1841,11 @@
 1840 13 R4 invalid mem access 'scalar'
 1841 13 R4 invalid mem access 'scalar'
 1842 ok 9
-1843 ok 17
+1843 ok 13
 1844 13 R2 invalid mem access 'scalar'
 1845 13 R3 invalid mem access 'scalar'
 1846 ok 12
-1847 ok 27
+1847 ok 26
 1848 13 R2 invalid mem access 'scalar'
 1849 13 R5 invalid mem access 'scalar'
 1850 13 R5 invalid mem access 'scalar'
@@ -1910,7 +1910,7 @@
 1909 ok 11
 1910 ok 14
 1911 13 R2 invalid mem access 'scalar'
-1912 ok 13
+1912 ok 9
 1913 13 R2 invalid mem access 'scalar'
 1914 13 R2 invalid mem access 'scalar'
 1915 13 R3 invalid mem access 'scalar'
@@ -1962,7 +1962,7 @@
 1961 ok 23
 1962 ok 13
 1963 ok 11
-1964 ok 19
+1964 ok 17
 1965 ok 14
 1966 13 R4 invalid mem access 'scalar'
 1967 ok 20
@@ -1978,7 +1978,7 @@
 1977 13 R2 invalid mem access 'scalar'
 1978 ok 19
 1979 ok 11
-1980 ok 33
+1980 ok 20
 1981 ok 12
 1982 ok 13
 1983 13 R2 invalid mem access 'scalar'
@@ -2004,7 +2004,7 @@
 2003 ok 10
 2004 ok 11
 2005 ok 35
-2006 ok 53
+2006 ok 30
 2007 13 R4 invalid mem access 'scalar'
 2008 ok 12
 2009 ok 13
@@ -2089,7 +2089,7 @@
 2088 13 R3 invalid mem access 'scalar'
 2089 13 R5 invalid mem access 'scalar'
 2090 13 R2 invalid mem access 'scalar'
-2091 ok 43
+2091 ok 19
 2092 ok 9
 2093 ok 22
 2094 ok 9
@@ -2211,7 +2211,7 @@
 2210 ok 20
 2211 ok 11
 2212 ok 15
-2213 ok 24
+2213 ok 16
 2214 13 R2 invalid mem access 'scalar'
 2215 13 R4 invalid mem access 'scalar'
 2216 ok 11
@@ -2230,7 +2230,7 @@
 2229 13 R3 invalid mem access 'scalar'
 2230 ok 22
 2231 13 R2 invalid mem access 'scalar'
-2232 ok 15
+2232 ok 13
 2233 13 R5 invalid mem access 'scalar'
 2234 13 R2 invalid mem access 'scalar'
 2235 13 R5 invalid mem access 'scalar'
@@ -2254,13 +2254,13 @@
 2253 13 R5 invalid mem access 'scalar'
 2254 13 R3 invalid mem access 'scalar'
 2255 13 R2 invalid mem access 'scalar'
-2256 ok 34
+2256 ok 22
 2257 13 R3 invalid mem access 'scalar'
 2258 13 R3 invalid mem access 'scalar'
 2259 ok 13
 2260 13 R2 invalid mem access 'scalar'
 2261 ok 13
-2262 ok 19
+2262 ok 14
 2263 ok 11
 2264 ok 9
 2265 13 R3 invalid mem access 'scalar'
@@ -2272,7 +2272,7 @@
 2271 13 R4 invalid mem access 'scalar'
 2272 13 R4 invalid mem access 'scalar'
 2273 ok 15
-2274 ok 19
+2274 ok 15
 2275 ok 13
 2276 13 R4 invalid mem access 'scalar'
 2277 ok 18
@@ -2291,12 +2291,12 @@
 2290 ok 18
 2291 ok 9
 2292 13 R3 invalid mem access 'scalar'
-2293 ok 19
+2293 ok 12
 2294 22 div by zero
 2295 13 R4 invalid mem access 'scalar'
 2296 ok 12
 2297 ok 8
-2298 ok 40
+2298 ok 32
 2299 ok 16
 2300 13 R4 invalid mem access 'scalar'
 2301 ok 11
@@ -2307,7 +2307,7 @@
 2306 ok 11
 2307 ok 15
 2308 13 R5 invalid mem access 'scalar'
-2309 ok 104
+2309 ok 40
 2310 13 R4 invalid mem access 'scalar'
 2311 ok 15
 2312 13 R2 invalid mem access 'scalar'
@@ -2326,7 +2326,7 @@
 2325 ok 35
 2326 13 R4 invalid mem access 'scalar'
 2327 ok 18
-2328 ok 38
+2328 ok 26
 2329 ok 12
 2330 13 R2 invalid mem access 'scalar'
 2331 ok 18
@@ -2339,7 +2339,7 @@
 2338 13 R3 invalid mem access 'scalar'
 2339 13 R3 invalid mem access 'scalar'
 2340 13 R3 invalid mem access 'scalar'
-2341 ok 18
+2341 ok 15
 2342 ok 25
 2343 13 R5 invalid mem access 'scalar'
 2344 13 R2 invalid mem access 'scalar'
@@ -2353,21 +2353,21 @@
 2352 13 R2 invalid mem access 'scalar'
 2353 13 R5 invalid mem access 'scalar'
 2354 13 R5 invalid mem access 'scalar'
-2355 ok 14
+2355 ok 9
 2356 13 R2 invalid mem access 'scalar'
 2357 13 R2 invalid mem access 'scalar'
-2358 ok 12
+2358 ok 9
 2359 ok 28
 2360 ok 12
 2361 13 R5 invalid mem access 'scalar'
-2362 ok 11
+2362 ok 10
 2363 13 R4 invalid mem access 'scalar'
 2364 13 R4 invalid mem access 'scalar'
 2365 13 R3 invalid mem access 'scalar'
 2366 13 R2 invalid mem access 'scalar'
 2367 22 div by zero
 2368 ok 12
-2369 ok 17
+2369 ok 12
 2370 13 R3 invalid mem access 'scalar'
 2371 ok 15
 2372 13 R5 invalid mem access 'scalar'
@@ -2394,13 +2394,13 @@
 2393 13 R5 invalid mem access 'scalar'
 2394 ok 27
 2395 ok 9
-2396 ok 16
+2396 ok 10
 2397 ok 52
 2398 ok 12
 2399 ok 10
 2400 13 R5 invalid mem access 'scalar'
 2401 13 R3 invalid mem access 'scalar'
-2402 ok 50
+2402 ok 26
 2403 13 R2 invalid mem access 'scalar'
 2404 ok 26
 2405 ok 17
@@ -2443,8 +2443,8 @@
 2442 13 R4 invalid mem access 'scalar'
 2443 13 R4 invalid mem access 'scalar'
 2444 22 div by zero
-2445 ok 12
-2446 ok 26
+2445 ok 9
+2446 ok 18
 2447 13 R5 invalid mem access 'scalar'
 2448 13 R3 invalid mem access 'scalar'
 2449 13 R4 invalid mem access 'scalar'
@@ -2457,7 +2457,7 @@
 2456 ok 9
 2457 ok 13
 2458 13 R4 invalid mem access 'scalar'
-2459 ok 17
+2459 ok 15
 2460 13 R5 invalid mem access 'scalar'
 2461 13 R5 invalid mem access 'scalar'
 2462 13 R4 invalid mem access 'scalar'
@@ -2469,7 +2469,7 @@
 2468 ok 18
 2469 ok 19
 2470 ok 19
-2471 ok 37
+2471 ok 34
 2472 13 R5 invalid mem access 'scalar'
 2473 13 R2 invalid mem access 'scalar'
 2474 13 R2 invalid mem access 'scalar'
@@ -2511,7 +2511,7 @@
 2510 ok 28
 2511 13 R4 invalid mem access 'scalar'
 2512 13 R4 invalid mem access 'scalar'
-2513 ok 35
+2513 ok 30
 2514 ok 30
 2515 ok 26
 2516 13 R5 invalid mem access 'scalar'
@@ -2519,7 +2519,7 @@
 2518 13 R2 invalid mem access 'scalar'
 2519 ok 12
 2520 13 R3 invalid mem access 'scalar'
-2521 ok 14
+2521 ok 11
 2522 13 R3 invalid mem access 'scalar'
 2523 ok 20
 2524 13 R3 invalid mem access 'scalar'
@@ -2602,13 +2602,13 @@
 2601 ok 10
 2602 ok 12
 2603 13 R2 invalid mem access 'scalar'
-2604 ok 24
+2604 ok 13
 2605 13 R5 invalid mem access 'scalar'
 2606 ok 28
 2607 13 R5 invalid mem access 'scalar'
 2608 13 R3 invalid mem access 'scalar'
 2609 13 R2 invalid mem access 'scalar'
-2610 ok 13
+2610 ok 9
 2611 ok 10
 2612 ok 21
 2613 ok 20
@@ -2622,7 +2622,7 @@
 2621 13 R4 invalid mem access 'scalar'
 2622 13 R2 invalid mem access 'scalar'
 2623 13 R2 invalid mem access 'scalar'
-2624 ok 45
+2624 ok 20
 2625 13 R5 invalid mem access 'scalar'
 2626 ok 12
 2627 ok 13
@@ -2687,7 +2687,7 @@
 2686 ok 19
 2687 ok 12
 2688 13 R2 invalid mem access 'scalar'
-2689 ok 52
+2689 ok 20
 2690 ok 15
 2691 13 R2 invalid mem access 'scalar'
 2692 ok 7
@@ -2697,7 +2697,7 @@
 2696 13 R5 invalid mem access 'scalar'
 2697 13 R2 invalid mem access 'scalar'
 2698 13 R4 invalid mem access 'scalar'
-2699 ok 32
+2699 ok 29
 2700 13 R3 invalid mem access 'scalar'
 2701 ok 10
 2702 ok 22
@@ -2715,7 +2715,7 @@
 2714 ok 11
 2715 13 R3 invalid mem access 'scalar'
 2716 ok 14
-2717 ok 11
+2717 ok 10
 2718 ok 20
 2719 ok 11
 2720 ok 27
@@ -2832,7 +2832,7 @@
 2831 13 R4 invalid mem access 'scalar'
 2832 ok 12
 2833 13 R5 invalid mem access 'scalar'
-2834 ok 20
+2834 ok 17
 2835 ok 11
 2836 13 R3 invalid mem access 'scalar'
 2837 13 R4 invalid mem access 'scalar'
@@ -2991,7 +2991,7 @@
 2990 ok 15
 2991 13 R3 invalid mem access 'scalar'
 2992 ok 24
-2993 ok 40
+2993 ok 30
 2994 ok 11
 2995 ok 35
 2996 ok 12

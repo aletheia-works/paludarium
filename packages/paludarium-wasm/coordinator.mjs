@@ -426,6 +426,8 @@ port.listen(async message => {
       module = message.module; memory = message.memory;
       // Dropping a session closes its sockets from here: their kicks come back through the same path.
       e = (await WebAssembly.instantiate(module, imports(memory, { origin, net: request => queueMicrotask(() => void netRequest(null, request)) }))).exports;
+      // A cached paludarium.wasm can be older than this file: refuse it now rather than fail a guest halfway.
+      if (typeof e.session_take_output !== "function") throw Object.assign(new Error("paludarium.wasm is of another version than the JavaScript that loads it"), { kind: "host" });
       if (typeof e.cost_reset === "function") e.cost_reset();
       // In WebKit, growing a shared memory while other threads run in it fails them ("Out of bounds
       // memory access") or crashes the page, so grow it to close to its maximum now, before any guest

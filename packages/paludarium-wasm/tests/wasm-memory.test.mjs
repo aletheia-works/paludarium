@@ -13,7 +13,10 @@
 // memory grow over and over instead.
 import test from "node:test";
 import assert from "node:assert/strict";
-import { readFile } from "node:fs/promises";
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { pathToFileURL } from "node:url";
 import { imports, putBuffer, takeBuffer } from "../worker-support.mjs";
 
 // The launcher's memory, which it tells the size of only in diagnostics(),
@@ -148,6 +151,18 @@ test("session_take_output gives only what was written since the last call", asyn
   assert.notEqual(taken(), "");
   assert.equal(taken(), "");
   e.session_drop(session);
+});
+
+test("the launcher refuses a paludarium.wasm without session_take_output", async () => {
+  // As one of an older version, which a page may still have cached: before any guest runs.
+  const bytes = await readFile(new URL("../paludarium.wasm", import.meta.url)), name = "session_take_output";
+  for (let at = bytes.indexOf(name); at >= 0; at = bytes.indexOf(name, at)) bytes.write("session_old_output_", at);
+  const directory = await mkdtemp(join(tmpdir(), "paludarium-"));
+  try {
+    const older = join(directory, "paludarium.wasm");
+    await writeFile(older, bytes);
+    await assert.rejects(createPaludarium({ wasmUrl: pathToFileURL(older) }), { kind: "host", message: /another version/ });
+  } finally { await rm(directory, { recursive: true }); }
 });
 
 test("diagnostics() leaves no memory in use", () => bounded(5, 100, launcher => launcher.diagnostics()));

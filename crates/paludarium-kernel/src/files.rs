@@ -7736,11 +7736,8 @@ pub(crate) fn wait_for_read_until<T>(
     wait: crate::sockets::Wait,
     mut read: impl FnMut() -> Result<T, Errno>,
 ) -> Result<T, Errno> {
-    // Input, an error or the end of the other side.
-    const READABLE: u32 = crate::events::IN | 0x8 | 0x10;
     let mut slept = false;
     loop {
-        crate::waits::woken_for(c.host, &**file, READABLE, &mut slept);
         let ticket = c.files.readiness.token.value();
         match read() {
             Err(e)
@@ -10349,10 +10346,8 @@ pub(crate) fn write_total(
     let wait = crate::sockets::deadline(c, file, false)?;
     let mut done = 0;
     let mut blocked = false;
-    const WRITABLE: u32 = crate::events::OUT | 0x8 | 0x10;
     let mut slept = false;
     loop {
-        crate::waits::woken_for(c.host, &**file, WRITABLE, &mut slept);
         let ticket = c.files.readiness.token.value();
         let nonblocking = dontwait || file.flags() & crate::events::NONBLOCK != 0;
         let result = write(c, done);

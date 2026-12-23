@@ -108,23 +108,6 @@ pub(crate) fn woken(host: &dyn Host) {
     }
 }
 
-/// A call that has `slept` looks again at `file` for what it waits for, one
-/// of `events`: if that is there, the wait was a wake-up, which counts
-/// before the call takes or gives anything, as a deadline task that has to
-/// wait for its next period does neither until then ([`woken`]).
-pub(crate) fn woken_for(
-    host: &dyn Host,
-    file: &dyn paludarium_host::FileHandle,
-    events: u32,
-    slept: &mut bool,
-) {
-    let there = || file.readiness().is_ok_and(|(mask, ..)| mask & events != 0);
-    if *slept && waker().is_some() && there() {
-        *slept = false;
-        woken(host);
-    }
-}
-
 /// A wait the calling thread started with `asleep` of CPU time has ended: a
 /// deadline task counts its CPU time from now on, and its wake-up as its
 /// system call ends ([`throttle`]), if this was the call's last wait, or as
@@ -389,56 +372,6 @@ mod tests {
         let dl = group.sched(5).dl;
         // A third of the 15 ms left, in 20-bit fixed point.
         assert_eq!((dl.deadline, dl.runtime / 1000), (1230 * MS, 4999));
-    }
-
-    /// A task that wakes past a deadline shorter than its period does not
-    /// run until the next one: it takes and gives nothing before, so that
-    /// another may read what woke it.
-    #[test]
-    fn a_throttled_task_takes_and_gives_nothing_before_its_next_period() {
-        for writes in [false, true] {
-            let host = Arc::new(RecordingHost::new());
-            host.set_clock(ClockId::Monotonic, 1000 * MS);
-            let mut k = crate::Kernel::new(Arc::clone(&host) as _);
-            k.enter_thread(1);
-            let group = throttled_group(&host);
-            let used = crate::Usage::default();
-            used.deadline
-                .store(true, std::sync::atomic::Ordering::SeqCst);
-            let _entered = Deadline::enter(&group, 5, &used, Some(1060 * MS));
-            let at = k.as_first(|c| {
-                let hub = Arc::clone(&c.files.readiness);
-                let [reader, writer] = crate::sockets::PipeEnd::pair(0, hub)
-                    .unwrap()
-                    .map(|end| end as Arc<dyn paludarium_host::FileHandle>);
-                let mut at = None;
-                // The first look finds nothing to do; what the task waits
-                // for comes 60 ms after its period began.
-                let mut tried = false;
-                let mut look = |c: &dyn Fn() -> u64| {
-                    if std::mem::replace(&mut tried, true) {
-                        at = Some(c());
-                        return Ok(1);
-                    }
-                    host.set_clock(ClockId::Monotonic, 1060 * MS);
-                    if !writes {
-                        assert_eq!(writer.write(b"x"), Ok(1));
-                    }
-                    Err(Errno::EAGAIN)
-                };
-                let now = || host.clock(ClockId::Monotonic).unwrap();
-                if writes {
-                    let done =
-                        crate::files::write_total(c, &writer, 1, false, false, |_, _| look(&now));
-                    assert_eq!(done, Ok(1));
-                } else {
-                    let done = crate::files::wait_for_read(c, &reader, false, || look(&now));
-                    assert_eq!(done, Ok(1));
-                }
-                at
-            });
-            assert_eq!(at, Some(1100 * MS), "writes: {writes}");
-        }
     }
 
     /// A task that used up its runtime before a wait does not wake from it

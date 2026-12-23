@@ -2438,6 +2438,12 @@ still follow 7.0 and are moving to master
   counts as a voluntary context switch, where Linux counts an involuntary
   one. A task made another policy while it waits goes on up to 1 ms later,
   where Linux runs it at once.
+  Being implemented too: a blocked read or write counts its wakeup only once
+  it has moved bytes. A task that has to wait for its next period then waits
+  after it took or gave them, where Linux makes it wait before. A blocking call
+  waits in slices of at most 10 ms, and a task made a deadline task, or given
+  new parameters, in the moment between two of them starts its period at
+  once, where Linux starts it as the task wakes.
 - **Priority-inheritance futexes**: the locks and unlocks work (see
   Features), with these differences from Linux:
   - The raised priority shows only in `/proc/<pid>/stat`: the emulator

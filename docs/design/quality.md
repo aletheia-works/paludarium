@@ -263,6 +263,13 @@ it ends. Everywhere else the cases are ignored, and no helper or FIFO is made.
 `kernel.threads-max` to 1, at which nothing on the machine makes a task, and
 the guest puts it back as each row ends.
 
+`ci/latest-kernel/side-by-side.txt` names the cases of `diff_processes` that take
+seconds and mostly sleep. They run first, four at a time, each in a process of its
+own with a log of its own, and show as the suite `side_by_side`; all the others
+run one at a time, as in the `differential` job. Only a case that shares nothing
+with the rest of the machine, and has no short time limits, may be in that list.
+The job fails if a case is in neither part, or in both.
+
 A case of `diff_processes` marked `latest` must match only in this job, for
 what only Linux master has:
 
@@ -285,8 +292,10 @@ what only Linux master has:
 
 `ci-ok` does not need this job. A failure is reported as the other nightly checks'
 are, in the Issue that `nightly.yml` opens, which names the job. The job's log and
-summary name the cases and show, for the first 30 new differences, up to 20 lines
-of what the harness said of each, with control characters escaped. Its artifact
+summary name the cases and show what the harness said of the new differences, with
+control characters escaped: every row that differs, up to 40 of one output, and how
+many more there are. That goes for the first 30 of them, up to 700 lines in all.
+Its first line names the suites whose cases it could not count. Its artifact
 holds all that each suite printed. A pull request
 that changes `ci/latest-kernel/` runs the job too, as does the weekly one that
 moves the kernel to the newest tag (`scripts/bump-pins.py kernel`). That one does

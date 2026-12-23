@@ -22,6 +22,25 @@ dump() {
   done
 }
 cp tests.list /vm/logs/
+# First the cases of diff_processes that mostly sleep (side-by-side.txt), a few at
+# a time, each in a process of its own with a log of its own. The suite itself
+# then runs all the others, one at a time. differences.py checks that each case
+# is in one of the two.
+binary="$(awk '$1 == "diff_processes" { print $2 }' tests.list)"
+"./$binary" --list 2> /dev/null | sed -n 's/: test$//p' > /vm/logs/diff_processes.all
+grep '^linux::' ci/latest-kernel/side-by-side.txt > /vm/logs/side_by_side.cases
+: > /vm/logs/side_by_side.ignored
+mkdir /vm/logs/side_by_side
+say "side_by_side started"
+started=$SECONDS
+# shellcheck disable=SC2016
+(cd crates/paludarium-harness && PALUDARIUM_GUESTS_BUILT=1 exec setsid timeout -k 10 600 perl -e \
+  '$SIG{INT} = $SIG{QUIT} = "DEFAULT"; exec @ARGV or die' \
+  xargs -P 4 -I CASE sh -c '"$0" --exact "$1" --nocapture < /dev/null > "/vm/logs/side_by_side/${1##*::}" 2>&1' \
+  "$root/$binary" CASE < /vm/logs/side_by_side.cases)
+status=$?
+sudo -n pkill -KILL -f "$binary"
+say "side_by_side ended with $status after $((SECONDS - started)) s"
 while read -r name binary; do
   case "$name" in
     diff_processes) limit=1300 ;;
@@ -31,13 +50,19 @@ while read -r name binary; do
   log="/vm/logs/$name.log"
   "./$binary" --list --ignored 2> /dev/null | sed -n 's/: test$//p' > "/vm/logs/$name.ignored"
   "./$binary" --list 2> /dev/null | sed -n 's/: test$//p' > "/vm/logs/$name.cases"
+  others=()
+  if [ "$name" = diff_processes ]; then
+    grep -vxF -f /vm/logs/side_by_side.cases /vm/logs/diff_processes.all > /vm/logs/diff_processes.cases
+    while read -r case; do others+=(--skip "$case"); done < /vm/logs/side_by_side.cases
+    others+=(--exact)
+  fi
   started=$SECONDS
   beat=$SECONDS
   say "$name started"
   # Bash starts a background command with SIGINT and SIGQUIT ignored, which the guests would inherit.
   # shellcheck disable=SC2016
   (cd crates/paludarium-harness && exec setsid perl -e '$SIG{INT} = $SIG{QUIT} = "DEFAULT"; exec @ARGV or die' \
-    "$root/$binary" --nocapture < /dev/null > "$log" 2>&1) &
+    "$root/$binary" --nocapture "${others[@]}" < /dev/null > "$log" 2>&1) &
   suite=$!
   while kill -0 $suite 2> /dev/null; do
     sleep 1

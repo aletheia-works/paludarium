@@ -273,7 +273,9 @@ mod linux {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let dir = workspace_root().join("target/guests/processes");
-        if !in_child() {
+        // The latest-kernel virtual machine runs some cases side by side,
+        // each in a process of its own, with the guests built before.
+        if !in_child() && std::env::var_os("PALUDARIUM_GUESTS_BUILT").is_none() {
             static BUILT: OnceLock<()> = OnceLock::new();
             BUILT.get_or_init(|| {
                 assert!(

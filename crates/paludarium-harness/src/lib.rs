@@ -249,47 +249,107 @@ pub fn run_emulated(
     ))
 }
 
-fn first_difference(a: &[u8], b: &[u8]) -> String {
-    let at = a
+/// The differing rows [`differences`] shows, and the characters of each.
+const ROWS: usize = 40;
+const WIDTH: usize = 240;
+
+/// Where two outputs first differ, and their differing lines, each from both
+/// sides where both have it: at most `ROWS`, then how many more there are.
+fn differences(native: &[u8], emulated: &[u8]) -> String {
+    let at = native
         .iter()
-        .zip(b)
+        .zip(emulated)
         .position(|(x, y)| x != y)
-        .unwrap_or(a.len().min(b.len()));
-    let line_start = a[..at]
-        .iter()
-        .rposition(|&c| c == b'\n')
-        .map_or(0, |p| p + 1);
-    let excerpt = |s: &[u8]| {
-        let end = s[line_start.min(s.len())..]
-            .iter()
-            .position(|&c| c == b'\n')
-            .map_or(s.len(), |p| line_start + p);
-        String::from_utf8_lossy(&s[line_start.min(s.len())..end.max(line_start.min(s.len()))])
-            .into_owned()
+        .unwrap_or(native.len().min(emulated.len()));
+    let mut text = format!(
+        "first difference at byte {at} (native {} bytes, emulated {} bytes)",
+        native.len(),
+        emulated.len(),
+    );
+    let lines = |bytes: &[u8]| -> Vec<String> {
+        String::from_utf8_lossy(bytes)
+            .split_inclusive('\n')
+            .map(str::to_owned)
+            .collect()
     };
-    format!(
-        "first difference at byte {at} (native {} bytes, emulated {} bytes)\n  native:   {}\n  emulated: {}",
-        a.len(),
-        b.len(),
-        excerpt(a),
-        excerpt(b)
-    )
+    let (native, emulated) = (lines(native), lines(emulated));
+    let rows = differing_rows(&native, &emulated);
+    for &(of_native, of_emulated) in rows.iter().take(ROWS) {
+        let native = of_native.map(|row| native[row].as_str());
+        let emulated = of_emulated.map(|row| emulated[row].as_str());
+        // Two long lines may differ only past what is shown: start near there.
+        let skip = match (native, emulated) {
+            (Some(a), Some(b)) => a.chars().zip(b.chars()).take_while(|(x, y)| x == y).count(),
+            _ => 0,
+        };
+        let skip = if skip > WIDTH / 2 {
+            skip - WIDTH / 4
+        } else {
+            0
+        };
+        for (side, line) in [("native:  ", native), ("emulated:", emulated)] {
+            let line = line.unwrap_or("(no such line)");
+            let body = line.strip_suffix('\n').unwrap_or(line);
+            let shown: String = body.chars().skip(skip).take(WIDTH).collect();
+            let before = if skip > 0 { "..." } else { "" };
+            let after = if body.chars().count() > skip + WIDTH {
+                "..."
+            } else {
+                ""
+            };
+            text.push_str(&format!("\n  {side} {before}{shown}{after}"));
+        }
+    }
+    if rows.len() > ROWS {
+        text.push_str(&format!("\n  ({} more rows differ)", rows.len() - ROWS));
+    }
+    text
+}
+
+/// The rows in which `a` and `b` differ, as the index of each side's line: a
+/// line only one of them has does not make every later line differ.
+fn differing_rows(a: &[String], b: &[String]) -> Vec<(Option<usize>, Option<usize>)> {
+    /// The lines looked ahead for the place where both go on alike.
+    const AHEAD: usize = 200;
+    let (mut i, mut j) = (0, 0);
+    let mut rows = Vec::new();
+    while i < a.len() || j < b.len() {
+        if i < a.len() && j < b.len() && a[i] == b[j] {
+            (i, j) = (i + 1, j + 1);
+            continue;
+        }
+        // The nearest such place; of two as near, one that skips as many lines
+        // on both sides.
+        let near = (1..=AHEAD).find_map(|total| {
+            (0..=total)
+                .filter(|&x| i + x < a.len() && j + (total - x) < b.len())
+                .filter(|&x| a[i + x] == b[j + (total - x)])
+                .min_by_key(|&x| (2 * x).abs_diff(total))
+                .map(|x| (x, total - x))
+        });
+        let (x, y) = near.unwrap_or((a.len() - i, b.len() - j));
+        for row in 0..x.max(y) {
+            rows.push(((row < x).then_some(i + row), (row < y).then_some(j + row)));
+        }
+        (i, j) = (i + x, j + y);
+    }
+    rows
 }
 
 /// Compares two outcomes byte for byte; the error describes the
-/// first mismatch.
+/// mismatches.
 pub fn compare(native: &Outcome, emulated: &Outcome) -> Result<(), String> {
     let mut problems = Vec::new();
     if native.stdout != emulated.stdout {
         problems.push(format!(
             "stdout differs: {}",
-            first_difference(&native.stdout, &emulated.stdout)
+            differences(&native.stdout, &emulated.stdout)
         ));
     }
     if native.stderr != emulated.stderr {
         problems.push(format!(
             "stderr differs: {}",
-            first_difference(&native.stderr, &emulated.stderr)
+            differences(&native.stderr, &emulated.stderr)
         ));
     }
     if native.status != emulated.status {
@@ -347,6 +407,47 @@ mod tests {
         assert!(err.contains("native:   two"), "{err}");
         assert!(err.contains("emulated: twX"), "{err}");
         assert!(err.contains("exit status differs"), "{err}");
+    }
+
+    #[test]
+    fn every_differing_row_is_reported() {
+        let error = |a: &str, b: &str| {
+            let (a, b) = (a.as_bytes(), b.as_bytes());
+            let ended = ExitStatus::Exited(0);
+            compare(&outcome(a, ended), &outcome(b, ended)).unwrap_err()
+        };
+        // Lines both have are left out, and one that only a side has does not
+        // make the lines after it differ.
+        let err = error(
+            "one\ntwo\nthree\nfour\nfive\n",
+            "one\n2\nthree\nmore\nfour\n5\n",
+        );
+        assert_eq!(
+            err.lines().skip(1).collect::<Vec<_>>(),
+            [
+                "  native:   two",
+                "  emulated: 2",
+                "  native:   (no such line)",
+                "  emulated: more",
+                "  native:   five",
+                "  emulated: 5",
+            ],
+            "{err}"
+        );
+        // Too many rows are counted.
+        let numbers = |step: usize| -> String {
+            (0..ROWS + 7)
+                .map(|n| format!("{}\n", n * 2 + step))
+                .collect()
+        };
+        let err = error(&numbers(0), &numbers(1));
+        assert_eq!(err.matches("  native:   ").count(), ROWS, "{err}");
+        assert!(err.ends_with("\n  (7 more rows differ)"), "{err}");
+        // A long line is shown where it differs.
+        let long = "x".repeat(5000);
+        let err = error(&format!("{long}yes{long}\n"), &format!("{long}no{long}\n"));
+        assert!(err.contains("xyesx") && err.contains("xnox"), "{err}");
+        assert!(err.len() < 4 * WIDTH, "{err}");
     }
 
     #[test]

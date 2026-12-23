@@ -1,0 +1,29 @@
+# The cases of diff_processes that run-suites.sh runs side by side, first, a few at
+# a time: they take seconds and mostly sleep. Any other case runs alone. Add one only
+# if, in its guest, nothing it prints depends on what the whole machine shares (a
+# sysctl, a clock, keys, aio, pty or process numbers, a network namespace not its own,
+# what a link taken down tells of its state, which Linux updates once a second for the
+# whole machine) and nothing has to happen within less than about 200 ms.
+linux::ip_minttl
+linux::ip_tclass
+linux::net_dev_syn_lost
+linux::processes_address_lifetimes
+linux::processes_ext_ack_address_lifetimes
+linux::processes_ext_ack_routes
+linux::processes_futex_file_key
+linux::processes_ignored_signal_sent_waits
+linux::processes_ignored_signal_waited
+linux::processes_neighbour_ageing
+linux::processes_neighbours
+linux::processes_net_sysctl
+linux::processes_route_through_lo
+linux::processes_routes
+linux::processes_socket_rcvlowat
+linux::tcp_shrink_window
+linux::veth_answers
+linux::veth_ipv6
+linux::veth_ipv6_traffic
+linux::veth_neigh
+linux::veth_traffic
+linux::veth_unreachable
+linux::veth_unreachable6

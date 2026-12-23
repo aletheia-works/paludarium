@@ -1236,6 +1236,8 @@ fn run_counted_policy<const CACHE_REJECTIONS: bool, const SKIP_FIRST_RUN: bool>(
                     jit_cost::Counter::StopUnsupported
                 } else if maximum_block > 0 && budget - consumed < maximum_block {
                     jit_cost::Counter::StopBudget
+                } else if first_run {
+                    jit_cost::Counter::StopFirstRun
                 } else {
                     jit_cost::Counter::StopFallback
                 },
@@ -1252,6 +1254,8 @@ fn run_counted_policy<const CACHE_REJECTIONS: bool, const SKIP_FIRST_RUN: bool>(
                     3
                 } else if maximum_block > 0 && budget - consumed < maximum_block {
                     4
+                } else if first_run {
+                    6
                 } else {
                     5
                 };

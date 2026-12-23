@@ -75,10 +75,13 @@ pub enum Counter {
     ColdExtracts,
     ColdEmits,
     WarmExecutions,
+    /// The accelerator was not asked: an instruction's first run, which its
+    /// policy skips.
+    StopFirstRun,
 }
 
 pub const BASE_FIELDS: usize = 24;
-pub const FIELD_COUNT: usize = Counter::WarmExecutions as usize + 1;
+pub const FIELD_COUNT: usize = Counter::StopFirstRun as usize + 1;
 pub use crate::jit_cost_sites::{
     count as site_count, field as site_field, observe as observe_site,
 };
@@ -328,7 +331,7 @@ mod tests {
     fn cost_fresh_collector_has_complete_zero_population() {
         let c = Collector::new();
         assert_eq!(Counter::BudgetCharged as usize + 1, BASE_FIELDS);
-        assert_eq!(FIELD_COUNT, 120);
+        assert_eq!(FIELD_COUNT, 121);
         assert!((0..FIELD_COUNT).all(|field| c.get(field) == Some(0)));
         assert!(!c.overflow.load(Ordering::Relaxed));
     }

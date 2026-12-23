@@ -38,9 +38,9 @@ test("v3 site denominator includes dropped events",()=>{
 });
 test("v3 site dropped cannot invent observed events",()=>rejectReport(r=>r.rows[1].costProfile.counters.siteDropped="1"));
 test("v3 site negative count rejected",()=>rejectReport(r=>r.rows[1].costProfile.sites.rows.push({space:"1",epoch:"1",rip:"1",classification:"1",count:"-1",descriptor:"x",truncated:false})));
-test("v3 site classification is closed",()=>rejectReport(r=>r.rows[1].costProfile.sites.rows.push({space:"1",epoch:"1",rip:"1",classification:"6",count:"1",descriptor:"x",truncated:false})));
+test("v3 site classification is closed",()=>rejectReport(r=>r.rows[1].costProfile.sites.rows.push({space:"1",epoch:"1",rip:"1",classification:"7",count:"1",descriptor:"x",truncated:false})));
 test("v3 site descriptor bounded",()=>rejectReport(r=>r.rows[1].costProfile.sites.rows.push({space:"1",epoch:"1",rip:"1",classification:"1",count:"1",descriptor:"x".repeat(257),truncated:false})));
-test("v3 snapshot rejects site capacity overflow",()=>assert.throws(()=>costSnapshot({cost_version:()=>3,cost_fields:()=>120,cost_site_count:()=>16385,cost_site_stat:()=>0n})));
+test("v3 snapshot rejects site capacity overflow",()=>assert.throws(()=>costSnapshot({cost_version:()=>3,cost_fields:()=>121,cost_site_count:()=>16385,cost_site_stat:()=>0n})));
 test("cost runner accepts exact two diagnostic observations without claiming performance", () => {
   validateBuildReceipt(build(), receipt.module_sha256);
   assert.equal(validateProfileReport(report(), identity), true);
@@ -129,7 +129,7 @@ test("cost snapshot retains overflow for fail-closed report validation", () => {
   const s = costSnapshot({ cost_version: () => 3, cost_fields: () => COST_FIELDS.length,
     cost_overflow: () => 1, cost_stat: () => 0n, cost_site_count:()=>0, cost_site_stat:()=>0n });
   assert.equal(s.overflow, true);
-  assert.equal(Object.keys(s.counters).length, 120);
+  assert.equal(Object.keys(s.counters).length, 121);
 });
 
 test("v2 refuses historical v1 build/report/collector even with matching digests", () => {

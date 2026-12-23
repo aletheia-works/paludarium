@@ -16,6 +16,7 @@ for name in (
     "hello",
     "infinite",
     "integer",
+    "loop",
     "stdin",
     *sorted(path.name for path in root.iterdir() if path.name.startswith("encodings-")),
 ):

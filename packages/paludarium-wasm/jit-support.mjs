@@ -12,6 +12,7 @@ export const COST_FIELDS = [
   "stopFallback", "stopEpoch", "stopBudget", "stopExit", "stopKill",
   "siteObserved", "siteDropped", "decodeHintHit", "decodeSlotEmpty", "decodeSlotRipCollision",
   "decodeSlotEpochStale", "decodedHit", "coldSnapshots", "coldExtracts", "coldEmits", "warmExecutions",
+  "stopFirstRun",
 ];
 export function costSnapshot(exports) {
   if (typeof exports.cost_version !== "function") return null;

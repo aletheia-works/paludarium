@@ -11,6 +11,9 @@ CODES = {
     "divide_fault": "31d231c931c0f7f1",
     "stdin": "31c031ff48be0020400000000000ba060000000f054889c2b801000000bf010000000f05b83c00000031ff0f05",
     "infinite": "ebfe",
+    # Five turns of rax = rax + 7 - 2, then exit(rax): a block long enough, and run
+    # often enough, for the JIT to compile it, of instructions it translates.
+    "loop": "b90500000031c04883c0074883e8024883e90175f289c7b83c0000000f05",
 }
 
 # Encodings instruction forms execute through the production Session/launcher. These

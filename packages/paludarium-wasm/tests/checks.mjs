@@ -40,14 +40,18 @@ export async function runChecks({ wasmUrl, readGuest, native }) {
       check(observed.stdout === desiredStdout && observed.stderr === row.stderr, `${name}: streams mismatch`);
       results.push({ case: name, pass: true, ...observed });
     }
-    {
-      const observed = await observe(runtime, await readGuest("hello"), undefined, true);
-      check(observed.stdout === expected.get("hello").stdout && observed.stderr === expected.get("hello").stderr
-        && observed.status.kind === "exited" && observed.status.code === expected.get("hello").returncode, "jit-enabled guest comparison failed");
+    // The JIT compiles only code that runs again: the loop's block, and nothing of hello.
+    for (const [name, compiled] of [["hello", false], ["loop", true]]) {
+      const bytes = await readGuest(name), row = expected.get(name);
+      check(row && !row.timed_out && await digest(bytes) === row.sha256, `${name}: native source mismatch`);
+      const observed = await observe(runtime, bytes, undefined, true);
+      check(observed.stdout === row.stdout && observed.stderr === row.stderr
+        && observed.status.kind === "exited" && observed.status.code === row.returncode, `jit-enabled ${name} comparison failed`);
       const diagnostics = await runtime.diagnostics();
       const jit = diagnostics.workers.at(-1)?.jit;
-      check(jit && BigInt(jit.executedBlocks) > 0n && BigInt(jit.executedInstructions) > 0n, "jit-enabled guest executed no translated blocks");
-      results.push({ case: "jit-enabled", pass: true, ...observed, jit });
+      check(jit && BigInt(jit.executedBlocks) > 0n === compiled && BigInt(jit.executedInstructions) > 0n === compiled,
+        `jit-enabled ${name} executed ${compiled ? "no" : "some"} translated blocks`);
+      results.push({ case: `jit-enabled-${name}`, pass: true, ...observed, jit });
     }
     {
       let error;

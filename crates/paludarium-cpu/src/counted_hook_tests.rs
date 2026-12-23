@@ -714,3 +714,47 @@ fn changed_code_has_a_first_run_again() {
         (4096..4100).collect::<Vec<_>>()
     );
 }
+
+/// The cost profile tells a first run, which the accelerator is not asked
+/// about, from an instruction it did not run.
+#[cfg(feature = "cost-profile")]
+#[test]
+fn the_cost_profile_counts_first_runs_apart() {
+    let (mut state, memory) = machine();
+    let mut cache = DecodeCache::new();
+    for _ in 0..2 {
+        state.rip = GuestAddr(4096);
+        run_cached_with_counted_hook(
+            &mut state,
+            &memory,
+            4,
+            &mut cache,
+            AccelerationPolicy {
+                maximum_block: 1,
+                cache_rejections: true,
+                skip_first_run: true,
+            },
+            |_, _, _| None,
+        );
+    }
+    let space = memory.code_epoch().0;
+    let mut classes = (0..jit_cost::site_count())
+        .filter(|&site| jit_cost::site_field(site, 0) == Some(space))
+        .map(|site| [3, 4].map(|field| jit_cost::site_field(site, field).unwrap()))
+        .collect::<Vec<_>>();
+    classes.sort_unstable();
+    // Each of the four instructions: once not asked about, once not run.
+    assert_eq!(
+        classes,
+        [
+            [5, 1],
+            [5, 1],
+            [5, 1],
+            [5, 1],
+            [6, 1],
+            [6, 1],
+            [6, 1],
+            [6, 1]
+        ]
+    );
+}

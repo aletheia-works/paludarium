@@ -52,7 +52,7 @@ export function validateProfileReport(report, identity) {
       for(const field of ["space","epoch","rip","classification","count"])
         need(typeof site[field] === "string" && /^(0|[1-9][0-9]*)$/.test(site[field]) && BigInt(site[field]) <= 0xffffffffffffffffn,"Invalid site integer");
       const key=[site.space,site.epoch,site.rip,site.classification].join(":");
-      need(!keys.has(key) && BigInt(site.count)>0n && BigInt(site.classification)>=1n && BigInt(site.classification)<=5n,"Duplicate/invalid site");keys.add(key);
+      need(!keys.has(key) && BigInt(site.count)>0n && BigInt(site.classification)>=1n && BigInt(site.classification)<=6n,"Duplicate/invalid site");keys.add(key);
       need(typeof site.descriptor==="string" && site.descriptor.length<=256 && typeof site.truncated==="boolean","Invalid site descriptor");
       retained += BigInt(site.count);
     }

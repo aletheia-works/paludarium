@@ -24,7 +24,7 @@ export function validateLengthRow(row){
   need(row.warmupCounters.executedBlocks===(row.kind==='interpreter'?'0':'64')&&
     row.warmupCounters.executedInstructions===(row.kind==='interpreter'?'0':instructions)&&
     row.warmupCounters.interpreterSteps===(row.kind==='interpreter'?instructions:'0'),'warmup actual counters');
-  need(Object.keys(row.counters).join()===COST_FIELDS.join(),'fixed120 counter population');
+  need(Object.keys(row.counters).join()===COST_FIELDS.join(),'fixed121 counter population');
   for(const value of Object.values(row.counters))need(typeof value==='string'&&/^(0|[1-9][0-9]*)$/.test(value)&&BigInt(value)<=0xffffffffffffffffn,'u64 counter');
   need(row.checksum==='65536','exact completed operations');
   if(!row.observe){need(Object.values(row.counters).every(v=>v==='0')&&row.siteCount===row.sitesBefore,'disabled observations changed');return true;}

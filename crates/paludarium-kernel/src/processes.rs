@@ -2461,8 +2461,6 @@ impl Processes {
             other != pid && entry.status.is_none() && entry.group.uses_memory(space)
         })
     }
-    /// The thread group of the live thread named by its ID, in any process,
-    /// as `find_task_by_vpid` finds it.
     /// The bandwidth every live deadline thread takes, but `except`'s, a
     /// thread of a group.
     pub(crate) fn deadline_bandwidth(&self, except: Option<(&Arc<ThreadGroup>, u32)>) -> u64 {
@@ -2476,6 +2474,8 @@ impl Processes {
             })
             .sum()
     }
+    /// The thread group of the live thread named by its ID, in any process,
+    /// as `find_task_by_vpid` finds it.
     pub(crate) fn group_of(&self, named: u32) -> Option<Arc<ThreadGroup>> {
         let entries = self.entries.lock().unwrap_or_else(PoisonError::into_inner);
         entries

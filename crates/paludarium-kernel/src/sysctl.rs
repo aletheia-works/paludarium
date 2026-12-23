@@ -1099,14 +1099,14 @@ impl Machine {
             self.admin_reserve_kbytes.load(Ordering::SeqCst) >> 2,
         )
     }
-    /// Yama's `ptrace_scope`: 0 adds nothing to the attach checks, 1 lets
-    /// in only an ancestor, a ptracer the target named or one with
-    /// `CAP_SYS_PTRACE` in its user namespace, 2 only the last, and 3 no one
-    /// (`yama_ptrace_access_check`, `yama_ptrace_traceme`).
     /// `kernel.sched_rt_runtime_us` and `kernel.sched_rt_period_us`.
     pub(crate) fn rt_share(&self) -> MutexGuard<'_, crate::scheduling::RtShare> {
         self.rt_share.lock().unwrap_or_else(PoisonError::into_inner)
     }
+    /// Yama's `ptrace_scope`: 0 adds nothing to the attach checks, 1 lets
+    /// in only an ancestor, a ptracer the target named or one with
+    /// `CAP_SYS_PTRACE` in its user namespace, 2 only the last, and 3 no one
+    /// (`yama_ptrace_access_check`, `yama_ptrace_traceme`).
     pub(crate) fn ptrace_scope(&self) -> i32 {
         self.ptrace_scope.load(Ordering::SeqCst)
     }

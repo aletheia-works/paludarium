@@ -3823,6 +3823,8 @@ static int case_known_jumps(void) {
     EXPLAINED("a 32-bit subtraction", MOV(1, 0), MOV(2, 5), I(0x14, 2, 0, 0, 2), OVER(2, 3));
     EXPLAINED("an and of registers", MOV(1, 0), MOV(2, 7), MOV(3, 3), I(0x5f, 2, 3, 0, 0), OVER(2, 3));
     EXPLAINED("a copy", MOV(1, 0), MOV(3, 6), MOV_REG(2, 3), OVER(2, 6));
+    EXPLAINED("a copy with its sign", MOV(1, 0), MOV(3, 261), I(0xbf, 2, 3, 8, 0), OVER(2, 5));
+    EXPLAINED("a 32-bit copy with its sign", MOV(1, 0), MOV(3, 255), I(0xbc, 2, 3, 8, 0), OVER(2, 0));
     EXPLAINED("a 32-bit -1", MOV(1, 0), I(0xb4, 2, 0, 0, -1), OVER(2, -1));
     EXPLAINED("a 32-bit add that wraps", MOV(1, 0), I(0xb4, 2, 0, 0, -1), I(0x04, 2, 0, 0, 1), OVER(2, 0));
     EXPLAINED("a 64-bit constant", MOV(1, 0), LD64(2, 9), OVER(2, 9));

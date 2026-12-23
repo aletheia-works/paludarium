@@ -31411,6 +31411,27 @@ fn shared_memory_keeps_the_keyrings_of_the_credentials_it_was_made_with() {
     // A private mapping has no file.
     let map = |f: &mut Fixture| f.ret(nr::MMAP, &[0, 0x3000, 3, 0x22, u64::MAX, 0]);
     assert_eq!(held(&mut f, map).0.holders(), 1);
+    // Nor does one of /dev/zero keep its file, which a shared one replaces
+    // with its own memory's.
+    for (flags, left) in [(2, 1), (1, 2)] {
+        f.mem.write(GuestAddr(DATA), b"/dev/zero\0").unwrap();
+        let (openers, fd) = held(&mut f, |f| f.ret(2, &[DATA, 2]));
+        let map = |f: &mut Fixture| f.ret(nr::MMAP, &[0, 0x1000, 3, flags, fd, 0]);
+        let (keyrings, at) = held(&mut f, map);
+        assert_eq!(
+            (openers.holders(), keyrings.holders()),
+            (2, left),
+            "{flags}"
+        );
+        assert_eq!(f.ret(3, &[fd]), 0);
+        assert_eq!(
+            (openers.holders(), keyrings.holders()),
+            (1, left),
+            "{flags}"
+        );
+        assert_eq!(f.ret(nr::MUNMAP, &[at, 0x1000]), 0);
+        assert_eq!(keyrings.holders(), 1, "{flags}");
+    }
     // The link's open does not keep them.
     let map = |f: &mut Fixture| f.ret(nr::MMAP, &[0, 0x1000, 3, 0x21, u64::MAX, 0]);
     let (keyrings, at) = held(&mut f, map);

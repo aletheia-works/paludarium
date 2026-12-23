@@ -1262,14 +1262,16 @@ static void pm_link(void) {
     if (fd >= 0) close(fd);
     pt_settled("closed", 1);
 }
-static void pm_zero(const char *label, int flags, long mapped) {
+/* The row of a private mapping whose file is closed is the latest kernel's
+   alone (closed): 7.0 keeps the file with the mapping. */
+static void pm_zero(const char *label, int flags, long mapped, int closed) {
     printf("%s\n", label);
     int fd = open("/dev/zero", O_RDWR | O_CLOEXEC);
     pm_step("opened", 2);
     void *at = pm_map(4096, flags, fd);
     pm_step("mapped", 1 + mapped);
     close(fd);
-    pt_settled("closed", mapped);
+    if (closed) pt_settled("closed", mapped);
     if (at != MAP_FAILED) munmap(at, 4096);
     pt_settled("unmapped", 1);
 }
@@ -1355,6 +1357,13 @@ static void pm_pinned(int ring) {
     printf("unregister: %ld\n", e(syscall(SYS_io_uring_register, ring, 1, NULL, 0)));
     pt_usage("unregistered");
 }
+static int case_proc_memory_latest(void) {
+    start_session();
+    pt_session = id_of(SESSION, 0);
+    pt_usage("alone");
+    pm_zero("/dev/zero, private", MAP_PRIVATE, 1, 1);
+    return 0;
+}
 static int case_proc_memory(void) {
     /* The ring's file keeps the credentials from before the session. */
     char params[120] = {0};
@@ -1365,8 +1374,8 @@ static int case_proc_memory(void) {
     pt_usage("alone");
     pm_anonymous();
     pm_link();
-    pm_zero("/dev/zero, shared", MAP_SHARED, 2);
-    pm_zero("/dev/zero, private", MAP_PRIVATE, 1);
+    pm_zero("/dev/zero, shared", MAP_SHARED, 2, 1);
+    pm_zero("/dev/zero, private", MAP_PRIVATE, 1, 0);
     pm_huge("shared huge pages", MAP_SHARED);
     pm_huge("private huge pages", MAP_PRIVATE);
     pm_huge_file();
@@ -1544,6 +1553,7 @@ int main(int argc, char **argv) {
     if (!strcmp(mode, "keys-proc-holders")) return case_proc_holders();
     if (!strcmp(mode, "keys-holders-child") && argc > 3) return case_holders_child(argv[3]);
     if (!strcmp(mode, "keys-proc-memory")) return case_proc_memory();
+    if (!strcmp(mode, "keys-proc-memory-latest")) return case_proc_memory_latest();
     if (!strcmp(mode, "keys-proc-threads")) return case_proc_threads();
     if (!strcmp(mode, "keys-proc-landlock")) return case_proc_landlock();
     if (!strcmp(mode, "keys-proc-userns")) return case_proc_userns();

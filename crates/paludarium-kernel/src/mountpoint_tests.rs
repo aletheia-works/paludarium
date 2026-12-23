@@ -20,9 +20,14 @@ const MKDIR: u64 = 83;
 const RMDIR: u64 = 84;
 const LINK: u64 = 86;
 const UNLINK: u64 = 87;
+const FCHDIR: u64 = 81;
+const MOUNT: u64 = 165;
 const UNSHARE: u64 = 272;
+const OPEN_TREE: u64 = 428;
+const FDCWD: u64 = (-100i64) as u64;
 const NEWNS: u64 = 0x2_0000;
 const ENOENT: i64 = -2;
+const MS_SHARED: u64 = 1 << 20;
 const EBUSY: i64 = -16;
 const EINVAL: i64 = -22;
 
@@ -100,6 +105,20 @@ fn what_is_held_on_a_mount_stays_once_its_directory_is_replaced_elsewhere() {
     assert_eq!(child.stat("/tmp/d/held"), ENOENT);
     still_works(&mut child, fd);
 }
+/// A mount on the one whose directory is removed elsewhere is alone too, as
+/// in Linux master, which the kernel of the comparisons may be older than.
+#[test]
+fn a_mount_below_one_whose_directory_is_removed_is_apart_from_it() {
+    let mut e = Env::new();
+    let (mut child, _) = holding(&mut e);
+    assert_eq!(child.on(MKDIR, "in", [0o755, 0]), 0);
+    assert_eq!(child.mount("/tmp/d/in", 0), 0);
+    let fd = child.on(OPEN, "in/x", [0o102, 0o644]) as u64;
+    assert_eq!(e.on(RMDIR, "/tmp/d", [0, 0]), 0);
+    assert_eq!(named(&mut child, fd), b"/x");
+    assert_eq!(child.stat("in"), 0);
+    assert_eq!(child.stat("in/x"), ENOENT);
+}
 /// The same once the program's own `umount2` takes the mount, with a file
 /// under it, opened before the mount, still at its path.
 #[test]
@@ -136,4 +155,51 @@ fn a_mount_elsewhere_stays_on_a_file_that_is_not_removed() {
     assert_eq!(e.on(UNLINK, "/tmp/f", [0, 0]), 0);
     assert_eq!(child.stat("/tmp/f"), ENOENT);
     assert_eq!(child.stat("/tmp/moved"), ENOENT);
+}
+/// An unmount that propagates leaves what is held on the mounts it takes in
+/// other namespaces usable too.
+#[test]
+fn what_is_held_on_a_mount_stays_once_an_unmount_propagates() {
+    let mut e = Env::new();
+    let at = e.put(1, "/tmp/m");
+    assert_eq!(e.call(MOUNT, [0, at, 0, MS_SHARED, 0]), 0);
+    let mut child = elsewhere(&mut e);
+    assert_eq!(e.mount("/tmp/m/d", 0), 0);
+    let fd = child.on(OPEN, "/tmp/m/d/held", [0o102, 0o644]) as u64;
+    assert_eq!(child.on(CHDIR, "/tmp/m/d", [0, 0]), 0);
+    assert_eq!(e.on(UMOUNT2, "/tmp/m/d", [2, 0]), 0);
+    assert_eq!(child.stat("/tmp/m/d/held"), ENOENT);
+    still_works(&mut child, fd);
+}
+/// A working directory on a mount in a tree `open_tree` copied stays once
+/// the directory the mount is on is removed.
+#[test]
+fn a_working_directory_stays_on_a_mount_of_a_copied_tree() {
+    let mut e = Env::new();
+    let at = e.put(0, "/tmp/m");
+    // OPEN_TREE_CLONE | AT_RECURSIVE
+    let tree = e.call(OPEN_TREE, [FDCWD, at, 0x8001, 0, 0]);
+    assert!(tree >= 0, "{tree}");
+    assert_eq!(e.call(FCHDIR, [tree as u64, 0, 0, 0, 0]), 0);
+    assert_eq!(e.on(CHDIR, "in", [0, 0]), 0);
+    assert_eq!(e.stat("f"), 0);
+    assert_eq!(e.on(UMOUNT2, "/tmp/m/in", [2, 0]), 0);
+    assert_eq!(e.on(RMDIR, "/tmp/m/in", [0, 0]), 0);
+    assert_eq!(e.stat("f"), 0);
+    let fd = e.on(OPEN, "f", [2, 0]) as u64;
+    assert_eq!(named(&mut e, fd), b"/f");
+}
+/// A program that runs from a file under a mount made since keeps its name
+/// once that mount is detached.
+#[test]
+fn what_runs_from_under_a_detached_mount_keeps_its_name() {
+    let mut e = Env::new();
+    let files = &e.k.files;
+    let (fs, whole) = (files.fs(), files.namespaced());
+    let place = files.caches.keep_place(&fs, &whole, (0, 0), b"/tmp/m/d/g");
+    assert_eq!(e.mount("/tmp/m/d", 0), 0);
+    e.make("/tmp/m/d/g");
+    assert_eq!(e.on(UMOUNT2, "/tmp/m/d", [2, 0]), 0);
+    let name = crate::page_cache::Place::name(&place);
+    assert_eq!(name, (b"/tmp/m/d/g".to_vec(), false));
 }

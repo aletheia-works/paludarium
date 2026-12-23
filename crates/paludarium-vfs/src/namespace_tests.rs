@@ -318,6 +318,48 @@ fn the_mounts_of_another_namespace_on_a_file_are_found() {
     assert!(copy.metadata(b"/tmp/new/x", true).is_ok());
 }
 
+/// A rename between two names of one file in a tmpfs that `mount` made does
+/// nothing, so it takes no mount away, and one of another file does.
+#[test]
+fn a_rename_that_does_nothing_replaces_no_mount() {
+    let (lower, fs) = machine();
+    fs.mount(b"/tmp/m", tmpfs(0)).unwrap();
+    for name in [&b"/tmp/m/a"[..], b"/tmp/m/c"] {
+        fs.open(name, 66, 0o600).unwrap();
+    }
+    fs.link(b"/tmp/m/a", b"/tmp/m/b").unwrap();
+    let copy = NamespacedFs::new(Arc::clone(&lower), fs.table().copy(false));
+    copy.bind(b"/tmp/f", b"/tmp/m/b", false).unwrap();
+    assert!(fs.mounts_replaced(b"/tmp/m/a", b"/tmp/m/b").is_empty());
+    assert_eq!(fs.mounts_replaced(b"/tmp/m/c", b"/tmp/m/b").len(), 1);
+    fs.rename(b"/tmp/m/a", b"/tmp/m/b").unwrap();
+    assert!(fs.metadata(b"/tmp/m/a", false).is_ok());
+}
+
+/// The directory `/data` is mounted on at start-up has files of its own,
+/// which a bind mount of the root shows: a rename in `/data` moves neither
+/// them nor a mount on them.
+#[test]
+fn a_rename_moves_nothing_at_its_path_under_a_mount_from_startup() {
+    let (fs, _host) = machine_with_data("under");
+    fs.bind(b"/", b"/new", false).unwrap();
+    fs.mkdir(b"/data/d", 0o755).unwrap();
+    fs.mkdir(b"/new/data/d", 0o755).unwrap();
+    fs.mount(b"/new/data/d", tmpfs(0)).unwrap();
+    let place = |path: &[u8]| fs.place_of(path).unwrap();
+    let (old, new) = (place(b"/data/d"), place(b"/data/e"));
+    let under = place(b"/new/data/d");
+    assert!(!under.is(&old));
+    assert!(under.renamed(&old, &new).is_none());
+    assert!(
+        fs.paths_showing(&old, &new)
+            .iter()
+            .all(|(at, _)| at == b"/data/d")
+    );
+    fs.rename(b"/data/d", b"/data/e").unwrap();
+    assert!(fs.mounts().iter().any(|m| m.path == b"/new/data/d"));
+}
+
 #[test]
 fn a_mount_in_use_or_covered_is_busy_unless_detached() {
     let (_, fs) = machine();

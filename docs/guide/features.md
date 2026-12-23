@@ -3782,9 +3782,13 @@ kernel.
   `relatime` and `nosymfollow`, and tmpfs's options as Linux's `shmem_show_options` prints them. A path
   steps into the topmost mount on each directory it passes, and `..` at a
   mount's root goes to where it is mounted; `rename` and `link` from one
-  mount to another are `EXDEV`, `rmdir`, `unlink` and `rename` of a mount
-  point `EBUSY`, and a rename moves the mounts below the directory it
-  moves. `MS_RDONLY` makes the new mount and its superblock read-only, and
+  mount to another are `EXDEV`. `rmdir`, `unlink` and `rename` of a mount
+  point, and a rename onto one, are `EBUSY`, also through another mount of
+  the file system in the same mount namespace, once the names are of the
+  right kind (`ENOTDIR`, `EISDIR`, `EEXIST` come first). A mount on the file
+  in another namespace, or in a tree `open_tree` copied, goes with it, as
+  with `MNT_DETACH`. A rename moves the mounts on and below the directory it
+  moves, in every namespace. `MS_RDONLY` makes the new mount and its superblock read-only, and
   the `ro` option the superblock alone, as mountinfo's two `ro` fields show.
   A mount on a shared mount is shared too, in a peer group of its own.
 

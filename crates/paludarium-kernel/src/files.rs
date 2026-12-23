@@ -810,6 +810,14 @@ pub(crate) enum Relocation {
     /// takes away; the others stay as they are.
     Detach,
 }
+/// The processes on a mount table ([`Files::users_of`]): the root and then
+/// the working directory of each, from the machine's root, and the unique
+/// IDs of the mounts those are on.
+struct TableUsers {
+    views: Vec<FilesView>,
+    paths: Vec<Vec<u8>>,
+    on: Vec<Option<u64>>,
+}
 impl FilesView {
     /// Puts the root at `root` and the working directory at `cwd`, both
     /// from the machine's root, as the working directory is kept (a path
@@ -897,7 +905,10 @@ impl Files {
         place: impl FnOnce(&[Vec<u8>], &[Option<u64>]) -> Result<Vec<Vec<u8>>, Errno>,
     ) -> Result<(), Errno> {
         let _moving = self.caches.moving_paths();
-        self.relocate_on(&self.mount_table(), how, place)
+        let users = self.users_of(&self.mount_table());
+        let placed = place(&users.paths, &users.on)?;
+        self.put(&users, &placed, how);
+        Ok(())
     }
     /// Takes away the mounts `gone` of other namespaces, which were on a
     /// file that is now removed or replaced
@@ -919,24 +930,30 @@ impl Files {
     /// [`Self::detach_mount`] in the namespace of `there`; the caller holds
     /// [`crate::page_cache::PageCaches::moving_paths`].
     fn detach_on(&self, there: &paludarium_vfs::NamespacedFs, id: u64) -> Result<(), Errno> {
-        // The mounts the processes are on, until they are at their places.
-        let mut kept = Vec::new();
-        self.caches.detaching(there, id, || {
-            self.relocate_on(there.table(), Relocation::Detach, |paths, on| {
-                let (placed, pins) = there.umount_keeping(id, paths, on)?;
-                kept = pins;
-                Ok(placed)
-            })
+        let leaving = there.leaving(id);
+        self.caches.detaching(&leaving, || {
+            let (users, staying): (Vec<_>, Vec<_>) = leaving
+                .iter()
+                .map(|leaving| {
+                    let users = self.users_of(leaving.table());
+                    let staying = leaving.staying(&users.paths, &users.on);
+                    (users, staying)
+                })
+                .unzip();
+            let placed: Vec<_> = staying.iter().map(|stay| stay.placed.clone()).collect();
+            // The mounts the processes are on, until they are at their
+            // places.
+            let kept = there.umount_keeping(id, staying)?;
+            for (users, placed) in users.iter().zip(&placed) {
+                self.put(users, placed, Relocation::Detach);
+            }
+            drop(kept);
+            Ok(())
         })
     }
-    /// [`Self::relocate`] for the processes on `table`; the caller holds
-    /// [`crate::page_cache::PageCaches::moving_paths`].
-    fn relocate_on(
-        &self,
-        table: &Arc<paludarium_vfs::MountTable>,
-        how: Relocation,
-        place: impl FnOnce(&[Vec<u8>], &[Option<u64>]) -> Result<Vec<Vec<u8>>, Errno>,
-    ) -> Result<(), Errno> {
+    /// The processes on `table`, with where their roots and working
+    /// directories are.
+    fn users_of(&self, table: &Arc<paludarium_vfs::MountTable>) -> TableUsers {
         let mut views = self.caches.fs_structs();
         let mut seen = BTreeSet::new();
         views.retain(|v| {
@@ -959,8 +976,17 @@ impl Files {
             let (root, cwd) = v.on_mounts();
             mounts.extend([root, cwd]);
         }
-        let placed = place(&paths, &mounts)?;
-        for ((v, pair), was) in views.iter().zip(placed.chunks(2)).zip(paths.chunks(2)) {
+        TableUsers {
+            views,
+            paths,
+            on: mounts,
+        }
+    }
+    /// Puts the root and then the working directory of each of `users` at
+    /// `placed`, as `how` says.
+    fn put(&self, users: &TableUsers, placed: &[Vec<u8>], how: Relocation) {
+        let was = users.paths.chunks(2);
+        for ((v, pair), was) in users.views.iter().zip(placed.chunks(2)).zip(was) {
             // An unmount leaves alone those not on a mount it takes.
             if how == Relocation::Detach && pair == was {
                 continue;
@@ -969,7 +995,6 @@ impl Files {
                 v.relocate(&self.caches, root.clone(), cwd, how);
             }
         }
-        Ok(())
     }
     /// The roots and working directories of every process, this one too,
     /// that a rename of `old` to `new` (both swapped if `exchange`) moves,

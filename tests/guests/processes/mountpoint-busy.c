@@ -106,13 +106,38 @@ static void through(const char *label, const char *on, const char *by) {
     printf(" rmdir other=%d", failed(rmdir(at(other))));
     printf(" unlink plain=%d\n", failed(unlink(at(plain))));
 }
-/* Waits for the other side, or lets it go on. */
-static void wait_for(int fd) {
+/* A child in a mount namespace of its own, and the parent, take turns: each
+   lets the other go on and waits until it does. A side that ends early closes
+   its pipe, which ends the other. */
+static int in, out;
+static void turn(int go, int wait) {
     char c;
-    if (read(fd, &c, 1) != 1) exit(1);
+    fflush(stdout);
+    if (go && write(out, "x", 1) != 1) exit(1);
+    if (wait && read(in, &c, 1) != 1) {
+        printf("the other side ended\n");
+        exit(1);
+    }
 }
-static void go(int fd) {
-    if (write(fd, "x", 1) != 1) exit(1);
+static pid_t elsewhere(void) {
+    int to[2], from[2];
+    need(pipe(to), "pipe");
+    need(pipe(from), "pipe");
+    fflush(stdout);
+    pid_t child = fork();
+    need(child, "fork");
+    in = child ? from[0] : to[0];
+    out = child ? to[1] : from[1];
+    close(child ? to[0] : to[1]);
+    close(child ? from[1] : from[0]);
+    if (!child) need(unshare(CLONE_NEWNS), "unshare");
+    return child;
+}
+static void ended(pid_t child) {
+    turn(1, 0);
+    waitpid(child, NULL, 0);
+    close(in);
+    close(out);
 }
 
 /* What a program holds on the mount on `s/d`: a file, open and mapped, its
@@ -125,18 +150,25 @@ static long type_of(int fd) {
     struct statfs fs;
     return fstatfs(fd, &fs) ? -1 : (long)fs.f_type;
 }
-/* The path of `fd`, or the working directory's for -1, from this program's
-   directory on. */
+/* A path from this program's directory on. */
+static void shown(const char *label, const char *path) {
+    const char *from = strstr(path, base);
+    printf(" %s=%s%s", label, from ? "BASE" : "", from ? from + strlen(base) : path);
+}
+static void link_of(const char *label, const char *link_) {
+    char path[512] = "";
+    ssize_t n = readlink(link_, path, sizeof path - 1);
+    path[n < 0 ? 0 : n] = 0;
+    shown(label, path);
+}
+/* The path of `fd`, or the working directory's for -1. */
 static void path_of(const char *label, int fd) {
-    char link_[64], path[512] = "", *from;
+    char link_[64];
     if (fd >= 0)
         snprintf(link_, sizeof link_, "/proc/self/fd/%d", fd);
     else
         snprintf(link_, sizeof link_, "/proc/self/cwd");
-    ssize_t n = readlink(link_, path, sizeof path - 1);
-    path[n < 0 ? 0 : n] = 0;
-    from = strstr(path, base);
-    printf(" %s=%s%s", label, from ? "BASE" : "", from ? from + strlen(base) : path);
+    link_of(label, link_);
 }
 static void hold(void) {
     held.file = open(at("s/d/held"), O_CREAT | O_RDWR, 0644);
@@ -167,7 +199,6 @@ static void still_held(void) {
     printf(" fstat=%d", failed(fstat(held.file, &st)));
     printf(" size=%d nlink=%d type=%lx\n", (int)st.st_size, (int)st.st_nlink, type_of(held.file));
     path_of("  held file", held.file);
-    path_of("below", held.below);
     path_of("cwd", -1);
     long n = syscall(SYS_getcwd, path, sizeof path);
     printf(" getcwd=%d", failed(n));
@@ -181,8 +212,7 @@ static void still_held(void) {
     printf(" create=%d", failed(open("made", O_CREAT | O_RDWR, 0644)));
     printf(" unlink=%d", failed(unlink("made")));
     printf(" below write=%d", failed(write(held.below, "x", 1)));
-    printf(" in=%d", failed(stat("in", &st)));
-    printf(" x=%d\n", failed(stat("in/x", &st)));
+    printf(" in=%d\n", failed(stat("in", &st)));
     snprintf(path, sizeof path, "/proc/self/fd/%d", held.file);
     printf("  held again=%d", failed(open(path, O_RDWR)));
     struct stat up, here;
@@ -194,10 +224,63 @@ static void still_held(void) {
     printf(" sync=%d\n", failed(syncfs(held.file)));
 }
 
-int main(void) {
+/* This program, run from the file `run`, before, under and after a mount on
+   the directory of its file. */
+static int from_under(char *directory_) {
+    memcpy(base, directory_, sizeof base - 1);
+    printf("runs");
+    link_of("exe", "/proc/self/exe");
+    printf(" mount=%d", tmpfs("run"));
+    link_of("exe", "/proc/self/exe");
+    printf(" umount=%d", unmount("run"));
+    link_of("exe", "/proc/self/exe");
+    printf("\n");
+    return 0;
+}
+/* A mount on the mount whose directory is removed elsewhere is apart from it
+   too: only Linux master takes them apart. */
+static int below(void) {
+    struct stat st;
+    directory("d");
+    pid_t child = elsewhere();
+    if (child == 0) {
+        printf("mount=%d", tmpfs("d"));
+        directory("d/in");
+        printf(" below=%d", tmpfs("d/in"));
+        int fd = open(at("d/in/x"), O_CREAT | O_RDWR, 0644);
+        need(fd, "x");
+        need(chdir(at("d")), "chdir");
+        turn(1, 1);
+        path_of("file", fd);
+        printf(" in=%d", failed(stat("in", &st)));
+        printf(" x=%d\n", failed(stat("in/x", &st)));
+        fflush(stdout);
+        _exit(0);
+    }
+    turn(0, 1);
+    printf(" rmdir=%d", failed(rmdir(at("d"))));
+    ended(child);
+    printf("rmdir=%d\n", failed(rmdir(base)));
+    return 0;
+}
+static void copy_program(const char *name) {
+    static char buf[65536];
+    int from = open("/proc/self/exe", O_RDONLY);
+    int to = open(at(name), O_CREAT | O_WRONLY, 0755);
+    need(from, "exe");
+    need(to, name);
+    for (ssize_t n; (n = read(from, buf, sizeof buf)) > 0;)
+        if (write(to, buf, n) != n) exit(1);
+    close(from);
+    close(to);
+}
+
+int main(int argc, char **argv) {
+    if (argc == 3 && !strcmp(argv[1], "from-under")) return from_under(argv[2]);
     need(unshare(CLONE_NEWNS), "unshare");
     need(mount(NULL, "/", NULL, MS_REC | MS_PRIVATE, NULL), "private");
     if (!mkdtemp(base)) return 1;
+    if (argc == 2 && !strcmp(argv[1], "mountpoint-busy-below")) return below();
     const char *directories[] = {"s", "s/sub", "b", "c", "t", "u"};
     for (int i = 0; i < 6; i++) directory(directories[i]);
     file("file");
@@ -245,13 +328,8 @@ int main(void) {
     directory("s/g");
     directory("s/h");
     file("s/f");
-    int to[2], from[2];
-    need(pipe(to), "pipe");
-    need(pipe(from), "pipe");
-    fflush(stdout);
-    pid_t child = fork();
+    pid_t child = elsewhere();
     if (child == 0) {
-        need(unshare(CLONE_NEWNS), "unshare");
         printf("elsewhere mounts=%d", tmpfs("s/d"));
         printf(" %d", tmpfs("b/e"));
         printf(" %d", tmpfs("s/g"));
@@ -260,9 +338,7 @@ int main(void) {
         printf(" open=%d\n", failed(bound));
         hold();
         mounts("  its");
-        fflush(stdout);
-        go(from[1]);
-        wait_for(to[0]);
+        turn(1, 1);
         mounts("  its");
         printf("  its d=%d", there("s/d"));
         printf(" e=%d", there("b/e"));
@@ -273,55 +349,154 @@ int main(void) {
         fflush(stdout);
         _exit(0);
     }
-    wait_for(from[0]);
+    turn(0, 1);
     printf("  rmdir=%d", failed(rmdir(at("s/d"))));
     printf(" through another=%d", failed(rmdir(at("s/e"))));
     printf(" rename=%d", move("s/g", "s/new", 0));
     printf(" unlink=%d\n", failed(unlink(at("s/f"))));
-    fflush(stdout);
-    go(to[1]);
-    waitpid(child, NULL, 0);
+    ended(child);
     /* A directory renamed onto one that is mounted on elsewhere. */
-    fflush(stdout);
-    child = fork();
+    child = elsewhere();
     if (child == 0) {
-        need(unshare(CLONE_NEWNS), "unshare");
         printf("onto elsewhere mount=%d", tmpfs("s/new"));
-        fflush(stdout);
-        go(from[1]);
-        wait_for(to[0]);
+        turn(1, 1);
         mounts("");
         fflush(stdout);
         _exit(0);
     }
-    wait_for(from[0]);
+    turn(0, 1);
     printf(" rename=%d", move("s/h", "s/new", 0));
-    fflush(stdout);
-    go(to[1]);
-    waitpid(child, NULL, 0);
+    ended(child);
     /* One with a working directory on it, whose directory is renamed. */
-    fflush(stdout);
-    child = fork();
+    child = elsewhere();
     if (child == 0) {
-        need(unshare(CLONE_NEWNS), "unshare");
         printf("renamed elsewhere mount=%d", tmpfs("s/new"));
         directory("s/new/in");
         need(chdir(at("s/new/in")), "chdir");
-        fflush(stdout);
-        go(from[1]);
-        wait_for(to[0]);
+        turn(1, 1);
         path_of("cwd", -1);
         printf(" in=%d", there("s/last/in"));
         mounts("");
         fflush(stdout);
         _exit(0);
     }
-    wait_for(from[0]);
+    turn(0, 1);
     printf(" rename=%d", move("s/new", "s/last", 0));
-    fflush(stdout);
-    go(to[1]);
-    waitpid(child, NULL, 0);
+    ended(child);
     need(rename(at("s/last"), at("s/new")), "back");
+    /* One on another name of a file of a tmpfs: a rename that does nothing
+       leaves it, and what is open below a renamed directory follows. */
+    file("t/a");
+    need(link(at("t/a"), at("t/b")), "link");
+    directory("t/d");
+    child = elsewhere();
+    if (child == 0) {
+        printf("on a link elsewhere bind=%d", bind_on("file", "t/b"));
+        printf(" mount=%d", tmpfs("t/d"));
+        int below = open(at("t/d/x"), O_CREAT | O_RDWR, 0644);
+        turn(1, 1);
+        printf("  its unlink=%d", failed(unlink(at("t/b"))));
+        printf(" below write=%d", failed(write(below, "x", 1)));
+        mounts("");
+        fflush(stdout);
+        _exit(0);
+    }
+    turn(0, 1);
+    printf(" rename=%d", move("t/a", "t/b", 0));
+    printf(" there=%d", there("t/a"));
+    printf(" directory=%d\n", move("t/d", "t/e", 0));
+    ended(child);
+    /* An unmount that propagates to a mount another namespace uses. */
+    directory("p");
+    printf("shared=%d", tmpfs("p"));
+    printf(" %d", failed(mount(NULL, at("p"), NULL, MS_SHARED, NULL)));
+    directory("p/d");
+    child = elsewhere();
+    if (child == 0) {
+        turn(1, 1);
+        int fd = open(at("p/d/x"), O_CREAT | O_RDWR, 0644);
+        printf(" its open=%d", failed(fd));
+        need(chdir(at("p/d")), "chdir");
+        turn(1, 1);
+        printf("  its there=%d", there("p/d/x"));
+        printf(" write=%d", failed(write(fd, "x", 1)));
+        path_of("file", fd);
+        path_of("cwd", -1);
+        printf(" create=%d", failed(open("new", O_CREAT | O_RDWR, 0644)));
+        printf(" stat=%d", there("p/d/new"));
+        printf("\n");
+        fflush(stdout);
+        _exit(0);
+    }
+    turn(0, 1);
+    printf(" mount=%d", tmpfs("p/d"));
+    turn(1, 1);
+    printf(" umount=%d\n", unmount("p/d"));
+    ended(child);
+    printf("umount=%d\n", unmount("p"));
+    /* A working directory on a mount of a tree `open_tree` copied, whose
+       directory is removed. */
+    directory("s/tree");
+    printf("in a tree mount=%d", tmpfs("b/tree"));
+    file("b/tree/x");
+    tree = syscall(OPEN_TREE, AT_FDCWD, at("b"), CLONE_TREE | RECURSIVE | O_CLOEXEC);
+    printf(" open_tree=%d", failed(tree));
+    printf(" chdir=%d", failed(fchdir(tree)));
+    printf(" %d", failed(chdir("tree")));
+    printf(" umount=%d", unmount("b/tree"));
+    printf(" rmdir=%d", failed(rmdir(at("s/tree"))));
+    struct stat st;
+    printf(" stat=%d", failed(stat("x", &st)));
+    path_of("cwd", -1);
+    printf("\n");
+    need(chdir("/"), "chdir");
+    if (tree >= 0) close(tree);
+    /* The files a mount covers, which a bind of the directory above shows:
+       a rename in the mount moves neither them nor a mount on them. */
+    directory("over");
+    directory("over/m");
+    directory("over/m/d");
+    directory("view");
+    printf("covered mount=%d", tmpfs("over/m"));
+    printf(" bind=%d", bind_on("over", "view"));
+    directory("over/m/d");
+    printf(" on=%d", tmpfs("view/m/d"));
+    need(chdir(at("view/m/d")), "chdir");
+    printf(" rename=%d", move("over/m/d", "over/m/e", 0));
+    path_of("cwd", -1);
+    mounts("");
+    need(chdir("/"), "chdir");
+    printf("  umount=%d", unmount("view"));
+    printf(" %d\n", unmount("over/m"));
+    /* A program under a mount made since it started. */
+    directory("run");
+    copy_program("run/program");
+    fflush(stdout);
+    child = fork();
+    need(child, "fork");
+    if (child == 0) {
+        execl(at("run/program"), "program", "from-under", base, NULL);
+        exit(1);
+    }
+    waitpid(child, NULL, 0);
+    /* A directory in one that lets nothing be removed. */
+    directory("shut");
+    directory("shut/d");
+    fflush(stdout);
+    child = fork();
+    need(child, "fork");
+    if (child == 0) {
+        need(chmod(base, 0755), "chmod");
+        need(setuid(65534), "setuid");
+        printf("refused unlink=%d", failed(unlink(at("shut/d"))));
+        printf(" rmdir=%d\n", failed(rmdir(at("shut/d"))));
+        fflush(stdout);
+        _exit(0);
+    }
+    waitpid(child, NULL, 0);
+    need(unlink(at("run/program")), "program");
+    const char *made[] = {"run", "shut/d", "shut", "over/m/d", "over/m", "over", "view", "p"};
+    for (int i = 0; i < 8; i++) need(rmdir(at(made[i])), made[i]);
     mounts("own");
 
     printf("umounts=%d", unmount("b"));

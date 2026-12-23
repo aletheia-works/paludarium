@@ -3171,9 +3171,13 @@ io_uring に登録した personality と、ワーカーに渡した要求も資�
   `/proc/self/mounts` は、ソース、`nosuid`・`nodev`・`noexec`・`noatime`・`nodiratime`・
   `relatime`・`nosymfollow`、Linux の `shmem_show_options` が出す tmpfs のオプションとともにそれを並べ
   ます。パスは通るディレクトリごとにいちばん上のマウントに入り、マウントのルートでの
-  `..` はマウントした場所に出ます。マウントをまたぐ `rename` と `link` は `EXDEV`、
-  マウントポイントの `rmdir`、`unlink`、`rename` は `EBUSY` で、名前の変更は動かす
-  ディレクトリの下のマウントも動かします。`MS_RDONLY` は新しいマウントとその
+  `..` はマウントした場所に出ます。マウントをまたぐ `rename` と `link` は `EXDEV` です。
+  マウントポイントの `rmdir`、`unlink`、`rename` と、そこへの `rename` は `EBUSY` で、
+  同じマウント名前空間にあるそのファイルシステムの別のマウントを通しても同じです。名前の
+  種類が違うときのエラー（`ENOTDIR`、`EISDIR`、`EEXIST`）が先に出ます。ほかの名前空間や
+  `open_tree` が写した木の中でそのファイルに乗っているマウントは、`MNT_DETACH` と同じく
+  ファイルと一緒に外れます。名前の変更は、動かすディレクトリとその下のマウントを、
+  すべての名前空間で動かします。`MS_RDONLY` は新しいマウントとその
   スーパーブロックを読み出し専用にし、`ro` オプションはスーパーブロックだけをそうします。
   mountinfo の 2 つの `ro` の欄がそれを示します。共有マウントの上のマウントも、自分の
   ピアグループで共有になります。

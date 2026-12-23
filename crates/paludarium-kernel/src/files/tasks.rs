@@ -2097,7 +2097,8 @@ pub(crate) fn namespace_of(
 
 /// `net/<file>` of the task, opened with `flags`, of the network its
 /// namespace has then (`get_proc_task_net`); `ENOENT` once it has none, and
-/// `EACCES` to write (`seq_open_net`), which `O_PATH` does not ask.
+/// `EACCES` to write but for a few ([`crate::proc_net::File::opens_to_write`]),
+/// which `O_PATH` does not ask.
 pub(super) fn net_file(
     c: &Context<'_>,
     task: &Task,
@@ -2109,7 +2110,7 @@ pub(super) fn net_file(
     if flags & O_DIRECTORY != 0 {
         return Err(Errno::ENOTDIR);
     }
-    if flags & 3 != 0 && flags & super::O_PATH == 0 {
+    if flags & 3 != 0 && flags & super::O_PATH == 0 && !file.opens_to_write() {
         return Err(Errno::EACCES);
     }
     // The first one's are the session's, if it has a network.

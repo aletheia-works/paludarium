@@ -120,6 +120,15 @@ impl File {
     pub(crate) fn named(name: &[u8]) -> Option<Self> {
         Self::ALL.into_iter().find(|file| file.name() == name)
     }
+    /// Whether it opens to write, which it then refuses with `EACCES`: one
+    /// shown whole at once (`single_open_net`), not a list
+    /// (`seq_open_net`).
+    pub(crate) fn opens_to_write(self) -> bool {
+        matches!(
+            self,
+            Self::Snmp | Self::Snmp6 | Self::Netstat | Self::Sockstat | Self::Sockstat6
+        )
+    }
     /// Opens it of `source` with `flags`, owned by `owner`
     /// ([`Network::proc_owner`]). A session without a network has no device.
     pub(crate) fn open(
@@ -132,6 +141,7 @@ impl File {
         let text = move || self.text(&source, now());
         crate::seq::SeqFile::open(Box::new(crate::seq::Lines(text)), flags)
             .owned_by(Arc::new(Mutex::new(owner)))
+            .refusing_writes(paludarium_types::Errno::EACCES)
     }
     fn text(self, source: &Source, now: Option<u64>) -> Vec<u8> {
         let network = source.network.as_deref();

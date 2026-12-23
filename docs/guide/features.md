@@ -7268,8 +7268,8 @@ kernel.
   with the namespace it was opened in. Each is 0444 and the root's of the
   user namespace that owns the network namespace, as that mapped it when
   the network namespace was made, else the first's (`proc_net_ns_init`),
-  opens for reading only (`EACCES`, `seq_open_net`), and is made as it is
-  read:
+  opens for reading only (`EACCES`, `seq_open_net`) but for five (above),
+  and is made as it is read:
   - `dev` (`dev_seq_show`), the devices, with their counters (see below);
     `if_inet6`
     (`if6_seq_show`), the IPv6 addresses; `route` (`fib_route_seq_show`),
@@ -7434,7 +7434,14 @@ kernel.
 
 - Root may open these system files for writing, but a write gives `EIO`,
   as Linux's `pde_write` gives for a file without a write operation. A
-  process's own files give `EINVAL`.
+  process's own files give `EINVAL`. Of those in its `net`, `netstat`,
+  `snmp`, `snmp6`, `sockstat` and `sockstat6` open so and give `EACCES`;
+  the others do not open (`EACCES`). A `pwrite` is `ESPIPE` but for `auxv`,
+  `cmdline`, `environ`, `pagemap` and `sessionid`, where it gives what a
+  write does. `ftruncate`, and `truncate` by path, take any size up to
+  2 GiB less one byte (`EFBIG`) and change nothing; those of files of `/sys`
+  take any. `truncate` asks for write permission, which root has for all but
+  the files of `/proc/sys` without a write bit (`EACCES`).
 
 - `/proc/self/maps` lists the VMAs in Linux's format, with adjacent mappings
   merged and split as Linux does: the range, the protection, `s` or `p`, the
@@ -9850,7 +9857,8 @@ kernel.
     `sendfile` and `splice`) stops at the soft limit; one that
     starts at or past it, and a `truncate`/`ftruncate` or `fallocate` that
     grows the file past it, raise `SIGXFSZ` and fail with `EFBIG`. A write to
-    a file of `/proc` or `/sys` is not limited, but its `ftruncate` is.
+    a file of `/proc` or `/sys` is not limited, but its `ftruncate` and
+    `truncate` are.
   - `RLIMIT_CPU`: when the process's CPU time reaches the hard limit it is
     sent `SIGKILL`; when it reaches the soft limit it is sent `SIGXCPU` and
     the soft limit goes up a second, so another comes each second, as

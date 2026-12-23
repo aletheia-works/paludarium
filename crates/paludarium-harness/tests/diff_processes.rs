@@ -893,6 +893,8 @@ mod linux {
         // Makes a network namespace (so as root) for its connections.
         ip_tclass => ("ip-tclass", "ip-options", root),
         ip_ttl => ("ip-ttl", "ip-options", root),
+        // Opens files of /proc and /sys to write that only root may.
+        kernel_files => ("kernel-files", "kernel-files", root),
         // Sets up keyrings as root and becomes other users.
         keys_calls => ("keys-calls", "keys", root),
         // Makes keys as root, as the other keys cases do.

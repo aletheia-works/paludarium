@@ -6104,8 +6104,8 @@ io_uring に登録した personality と、ワーカーに渡した要求も資�
   （`get_proc_task_net`）、誰でも読めます。ゾンビのものは `ENOENT` で、そのディレクトリの一覧は
   `EINVAL` です。開いたファイルは、開いたときの名前空間のままです。どれも 0444 で、ネットワーク
   名前空間を持つユーザー名前空間のルート（ネットワーク名前空間を作ったときの対応によるもので、
-  なければ最初の名前空間のルート。`proc_net_ns_init`）のもので、読むためだけに開け（`EACCES`、`seq_open_net`）、
-  読むたびに作ります。
+  なければ最初の名前空間のルート。`proc_net_ns_init`）のもので、5 つ（上を参照）を除いて
+  読むためだけに開け（`EACCES`、`seq_open_net`）、読むたびに作ります。
   - `dev`（`dev_seq_show`）はデバイスとそのカウンタです（下を参照）。`if_inet6`（`if6_seq_show`）は IPv6 の
     アドレス、`route`（`fib_route_seq_show`）は IPv4 の main の表で、表がなければ空です。
     IPv6 のゲートウェイ（`RTA_VIA`）は 00000000 で、その先頭 4 バイトが 0 でなければ `RTF_GATEWAY` です（`fib_flag_trans`）。
@@ -6227,7 +6227,13 @@ io_uring に登録した personality と、ワーカーに渡した要求も資�
 
 - root はこれらのシステムのファイルを書き込み用に開けますが、書き込みは `EIO` です。書き込みの
   操作がないファイルに Linux の `pde_write` が返すのと同じです。プロセス自身のファイルへの書き込みは
-  `EINVAL` です。
+  `EINVAL` です。その `net` のうち `netstat`、`snmp`、`snmp6`、`sockstat`、`sockstat6` は
+  開けて、書き込みが `EACCES` になり、ほかは開けません（`EACCES`）。`pwrite` は `ESPIPE` ですが、
+  `auxv`、`cmdline`、`environ`、`pagemap`、`sessionid` では書き込みと同じ結果です。
+  `ftruncate` とパスによる `truncate` は、2 GiB より 1 バイト小さい大きさまで受け付けて
+  （それより大きいと `EFBIG`）何も変えません。`/sys` のファイルではどの大きさも受け付けます。
+  `truncate` は書き込みの許可を確かめます。root はどのファイルにも許可がありますが、書き込みビットの
+  ない `/proc/sys` のファイルだけは `EACCES` です。
 
 - `/proc/self/maps` は VMA を Linux の形式で並べます。隣り合うマッピングの併合と
   分割も Linux と同じです。項目は、範囲、保護、`s` か `p`、ファイル内のオフセット、
@@ -8229,7 +8235,7 @@ io_uring に登録した personality と、ワーカーに渡した要求も資�
     止まります。上限かその先から始まる
     書き込みと、ファイルを上限より大きくする `truncate`／`ftruncate` と `fallocate` は、`SIGXFSZ` を
     起こして `EFBIG` で失敗します。`/proc` と `/sys` のファイルへの
-    書き込みには上限がかかりませんが、`ftruncate` にはかかります。
+    書き込みには上限がかかりませんが、`ftruncate` と `truncate` にはかかります。
   - `RLIMIT_CPU`：Linux の `check_process_timers` と同じく、プロセスの CPU 時間がハードの
     上限に届くと `SIGKILL` を送ります。ソフトの上限に届くと `SIGXCPU` を送ってソフトの
     上限を 1 秒上げるので、その後も 1 秒ごとに送ります。秒からナノ秒へは、Linux と同じく

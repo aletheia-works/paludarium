@@ -200,6 +200,13 @@ impl SeqFile {
             ..self
         }
     }
+    /// The same, whose writes give `error`.
+    pub(crate) fn refusing_writes(self, error: Errno) -> Self {
+        Self {
+            unwritable: error,
+            ..self
+        }
+    }
     /// The same, with `writer` as its write operation, as `comm`,
     /// `uid_map`, `gid_map` and `setgroups` have one.
     pub(crate) fn writing(self, writer: Writer) -> Self {

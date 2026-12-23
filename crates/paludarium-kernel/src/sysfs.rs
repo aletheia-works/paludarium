@@ -24,7 +24,7 @@ use paludarium_types::Errno;
 use crate::aux_clocks::AuxClocks;
 
 /// sysfs's magic number (`SYSFS_MAGIC`), as `statfs` gives it.
-const SYSFS_MAGIC: u64 = 0x6265_6572;
+pub(crate) const SYSFS_MAGIC: u64 = 0x6265_6572;
 /// The size a sysfs attribute's `stat` gives: a page.
 const ATTRIBUTE_SIZE: u64 = 4096;
 const DT_DIR: u8 = 4;

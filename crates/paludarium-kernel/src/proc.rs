@@ -2208,8 +2208,11 @@ pub(crate) struct GeneratedFile {
     position_lock: Mutex<()>,
     content: Vec<u8>,
     position: Mutex<usize>,
+    /// The access mode it was opened with (`O_ACCMODE`), or `O_PATH`, which
+    /// opens it for nothing.
+    access: u32,
     /// What a write gives on a descriptor opened for writing.
-    write_error: Option<Errno>,
+    write_error: Errno,
     /// A system-wide file, as Linux's `proc_create` makes one: its mode is
     /// [`entry_stat`]'s, and a write gives `EIO`.
     entry: bool,
@@ -2320,7 +2323,12 @@ impl GeneratedFile {
             status: crate::files::StatusFlags::opened(flags),
             content,
             position: Mutex::new(0),
-            write_error: (flags & 3 != 0).then_some(error),
+            access: if flags & crate::files::O_PATH != 0 {
+                crate::files::O_PATH
+            } else {
+                flags & 3
+            },
+            write_error: error,
             entry,
             entry_size: 0,
             stat: None,
@@ -2368,6 +2376,9 @@ impl FileHandle for GeneratedFile {
         Some(self)
     }
     fn read(&self, buf: &mut [u8]) -> Result<usize, Errno> {
+        if self.access & 3 == 1 {
+            return Err(Errno::EBADF);
+        }
         let mut position = self.position.lock().unwrap_or_else(PoisonError::into_inner);
         let rest = self.content.get(*position..).unwrap_or(&[]);
         let count = buf.len().min(rest.len());
@@ -2378,7 +2389,20 @@ impl FileHandle for GeneratedFile {
     /// These files cannot be written: their error, or EBADF on a
     /// descriptor opened read-only.
     fn write(&self, _: &[u8]) -> Result<usize, Errno> {
-        Err(self.write_error.ok_or(Errno::EBADF)?)
+        Err(if self.access & 3 == 0 {
+            Errno::EBADF
+        } else {
+            self.write_error
+        })
+    }
+    /// `ESPIPE`, whatever the access mode, as `seq_open` clears the file's
+    /// `FMODE_PWRITE`; one not so opened gives a write's error, at any
+    /// offset.
+    fn write_at(&self, _: u64, buf: &[u8]) -> Result<usize, Errno> {
+        if self.seq_opened {
+            return Err(Errno::ESPIPE);
+        }
+        self.write(buf)
     }
     /// Through its position (`ENODEV`), or nothing from where no `lseek`
     /// goes.
@@ -2435,7 +2459,7 @@ impl FileHandle for GeneratedFile {
         Ok(())
     }
     fn flags(&self) -> u32 {
-        self.status.of(0)
+        self.status.of(self.access)
     }
     /// `F_SETFL`, as Linux's `setfl`.
     fn set_flags(&self, flags: u32) -> Result<(), Errno> {

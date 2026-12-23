@@ -7231,7 +7231,7 @@ fn a_refused_argument_of_a_helper_is_explained() {
     e.put(ATTR, &of);
     let outer = e.call(BPF, [0, ATTR, 128, 0, 0, 0]);
     // BPF_F_RDONLY_PROG.
-    let readonly = e.map(2, 4, 8, 1, 0x80);
+    let (readonly, readonly_hash) = (e.map(2, 4, 8, 1, 0x80), e.map(1, 4, 8, 1, 0x80));
     let rows: &[(&str, Vec<Insn>, i64, &str)] = &[
         (
             "stack for the map",
@@ -7871,6 +7871,28 @@ fn a_refused_argument_of_a_helper_is_explained() {
             ],
             -13,
             "Verification failed: Call Type Safety: Invalid call argument Reason: The third argument (R3) to bpf_skb_load_bytes does not satisfy the verifier contract: it is the memory pointer in a memory/length pair with R4, but R3 does not provide a verifier-accessible range of the requested length. At: insn 12 ^-- error: invalid third argument (R3) for bpf_skb_load_bytes Causal path: insn 6 ^-- update: R0 changed from uninitialized value to map value at offset 0 insn 7 ^-- branch: took the false branch of this conditional, goto not followed insn 8 ^-- update: R3 changed from uninitialized value to map value at offset 0 Suggestion: Pass a stack, map, context, or other verifier-known memory pointer, and keep the paired length within that object.",
+        ),
+        (
+            "8 bytes loaded into a hash's read-only value",
+            vec![
+                mov_reg(6, 1),
+                i(0x62, 10, 0, -4, 0),
+                i(0x18, 1, 1, 0, readonly_hash as i32),
+                i(0, 0, 0, 0, 0),
+                mov_reg(2, 10),
+                add(2, -4),
+                call(1),
+                jeq(0, 0, 5),
+                mov_reg(3, 0),
+                mov_reg(1, 6),
+                mov(2, 0),
+                mov(4, 8),
+                call(26),
+                mov(0, 0),
+                exit(),
+            ],
+            -13,
+            "Verification failed: Call Type Safety: Invalid call argument Reason: The third argument (R3) to bpf_skb_load_bytes does not satisfy the verifier contract: it is the memory pointer in a memory/length pair with R4, but R3 does not provide a verifier-accessible range of the requested length. At: insn 12 ^-- error: invalid third argument (R3) for bpf_skb_load_bytes Causal path: insn 6 ^-- update: R0 changed from uninitialized value to nullable map value at offset 0 insn 7 ^-- branch: took the false branch of this conditional, goto not followed insn 8 ^-- update: R3 changed from uninitialized value to map value at offset 0 Suggestion: Pass a stack, map, context, or other verifier-known memory pointer, and keep the paired length within that object.",
         ),
         (
             "buffer below a value",

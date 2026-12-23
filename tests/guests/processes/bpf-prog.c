@@ -4169,9 +4169,14 @@ static int case_explained(void) {
                    LDX_DW(0, 0, 0), MOV(0, 0), EXIT());
     /* Master explains the pair of a pointer and its size whatever is wrong
        with the memory, here a size that fits. */
-    EXPLAINED_MAPS("8 bytes loaded into a read-only value", MOV_REG(6, 1), KEY4(readonly), CALL(LOOKUP),
-                   JEQ(0, 0, 5), MOV_REG(3, 0), MOV_REG(1, 6), MOV(2, 0), MOV(4, 8), CALL(LOAD_BYTES),
-                   MOV(0, 0), EXIT());
+    /* An array's element at a key in range is there, and a hash's may be null. */
+    int readonly_array = map(2, 4, 8, 1, 0x80);
+    EXPLAINED_MAPS("8 bytes loaded into a read-only value", MOV_REG(6, 1), KEY4(readonly_array),
+                   CALL(LOOKUP), JEQ(0, 0, 5), MOV_REG(3, 0), MOV_REG(1, 6), MOV(2, 0), MOV(4, 8),
+                   CALL(LOAD_BYTES), MOV(0, 0), EXIT());
+    EXPLAINED_MAPS("8 bytes loaded into a hash's read-only value", MOV_REG(6, 1), KEY4(readonly),
+                   CALL(LOOKUP), JEQ(0, 0, 5), MOV_REG(3, 0), MOV_REG(1, 6), MOV(2, 0), MOV(4, 8),
+                   CALL(LOAD_BYTES), MOV(0, 0), EXIT());
     EXPLAINED_MAPS("pop into a read-only value", KEY4(readonly), CALL(LOOKUP), JEQ(0, 0, 4), MOV_REG(2, 0),
                    LD_MAP(1, queue), CALL(POP), MOV(0, 0), EXIT());
     EXPLAINED_MAPS("push from a write-only value", KEY4(writeonly), CALL(LOOKUP), JEQ(0, 0, 5),

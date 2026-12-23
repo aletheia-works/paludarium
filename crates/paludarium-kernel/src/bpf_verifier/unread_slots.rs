@@ -9,7 +9,7 @@
 //! a slot of a caller is read on after the return too. It is only asked
 //! once a program is refused, about the slots its explanation comes by.
 use super::unread::{self, Landings, atomic_target};
-use super::{FP, Insn, REGS, alu, class, func, jmp, mode, size};
+use super::{FP, Insn, REGS, alu, atomic, class, constant, func, jmp, mode, size};
 use std::collections::HashMap;
 use std::rc::Rc;
 
@@ -26,7 +26,6 @@ const EFFORT: usize = 32_000_000;
 enum At {
     /// Nothing that points into a stack.
     Elsewhere,
-    Number(i32),
     /// The map of the BPF_LD_IMM64 at this instruction.
     Map(u32),
     /// In a frame's stack, at one of these offsets in order, the last
@@ -175,6 +174,8 @@ pub(super) struct Program<'a> {
     starts: &'a [usize],
     /// The size of a value of the map a BPF_LD_IMM64 names.
     value_size: &'a dyn Fn(usize) -> Option<u32>,
+    /// The numbers known beforehand, which are the lengths a helper is given.
+    numbers: constant::Numbers,
     /// Where paths may meet.
     meets: Vec<bool>,
     effort: usize,
@@ -222,6 +223,7 @@ impl<'a> Program<'a> {
             insns,
             starts,
             value_size,
+            numbers: constant::Numbers::new(insns, starts),
             meets: (0..insns.len())
                 .map(|i| unread::meet(insns, starts, &landings, i))
                 .collect(),
@@ -356,12 +358,14 @@ impl Question<'_, '_> {
         let off = i64::from(insn.off);
         let s = &mut held.regs;
         let (dst, src) = (usize::from(insn.dst), s[usize::from(insn.src)]);
+        let acquires = insn.class() == class::STX
+            && insn.mode() == mode::ATOMIC
+            && insn.imm == atomic::LOAD_ACQ;
         match insn.class() {
             class::ALU | class::ALU64 => {
                 let wide = insn.class() == class::ALU64;
                 s[dst] = match insn.op() {
-                    alu::MOV if !insn.x() => At::Number(insn.imm),
-                    alu::MOV if wide && insn.off == 0 => src,
+                    alu::MOV if wide && insn.x() && insn.off == 0 => src,
                     alu::MOV => At::Elsewhere,
                     alu::ADD | alu::SUB if wide && !insn.x() => {
                         let by = i64::from(insn.imm);
@@ -377,7 +381,7 @@ impl Question<'_, '_> {
             class::LD if insn.ldimm64() => s[dst] = At::Map(i as u32),
             class::LD if insn.code == 0 => {}
             class::LD => s[..=5].fill(At::Elsewhere),
-            class::LDX => {
+            _ if insn.class() == class::LDX || acquires => {
                 let kept = Held::place(frame, src, insn.off).filter(|_| bytes == 8);
                 let kept = kept.and_then(|at| {
                     let i = held.kept.binary_search_by_key(&at, |&(at, _)| at).ok()?;
@@ -385,15 +389,12 @@ impl Question<'_, '_> {
                 });
                 s[dst] = kept.unwrap_or_else(|| self.loaded(src));
             }
-            class::STX if insn.mode() == mode::ATOMIC => {
-                let from = if insn.imm == 0x100 { src } else { s[dst] };
-                let to = s[dst];
+            class::STX if insn.mode() == mode::ATOMIC && insn.imm != atomic::STORE_REL => {
+                let at = s[dst];
                 if let Some(to) = atomic_target(insn) {
-                    s[usize::from(to)] = self.loaded(from);
+                    s[usize::from(to)] = self.loaded(at);
                 }
-                if insn.imm != 0x100 {
-                    held.overwritten(frame, to, off, bytes);
-                }
+                held.overwritten(frame, at, off, bytes);
             }
             class::ST | class::STX => {
                 let to = s[dst];
@@ -407,13 +408,8 @@ impl Question<'_, '_> {
                 }
             }
             class::JMP if insn.op() == jmp::CALL => {
-                // What it is given it may write anywhere.
-                let given = s[1..=5].iter();
-                let given: Vec<At> = given.filter(|at| at.in_a_stack()).copied().collect();
+                // What is kept stays, whatever it is given.
                 s[..=5].fill(At::Elsewhere);
-                for at in given {
-                    held.overwritten(frame, at.lost(), 0, 0);
-                }
             }
             _ => {}
         }
@@ -430,8 +426,8 @@ impl Question<'_, '_> {
         Some(match insn.class() {
             class::LDX => (self.reads(src, off, bytes), false),
             class::STX if insn.mode() == mode::ATOMIC => match insn.imm {
-                0x100 => (self.reads(src, off, bytes), false),
-                0x110 => (false, self.writes(dst, off, bytes)),
+                atomic::LOAD_ACQ => (self.reads(src, off, bytes), false),
+                atomic::STORE_REL => (false, self.writes(dst, off, bytes)),
                 _ => (self.reads(dst, off, bytes), false),
             },
             class::ST | class::STX => (false, self.writes(dst, off, bytes)),
@@ -445,10 +441,12 @@ impl Question<'_, '_> {
                 // before.
                 None => {
                     let (to, bytes) = match insn.imm {
-                        func::SKB_LOAD_BYTES | func::SKB_LOAD_BYTES_RELATIVE => match s[4] {
-                            At::Number(bytes) => (s[3], i64::from(bytes)),
-                            _ => (At::Elsewhere, 0),
-                        },
+                        func::SKB_LOAD_BYTES | func::SKB_LOAD_BYTES_RELATIVE => {
+                            match self.program.numbers.at(i, 4) {
+                                Some(bytes) => (s[3], i64::from(bytes)),
+                                None => (At::Elsewhere, 0),
+                            }
+                        }
                         func::MAP_POP_ELEM | func::MAP_PEEK_ELEM => match s[1] {
                             At::Map(at) => {
                                 let bytes = (self.program.value_size)(at as usize);

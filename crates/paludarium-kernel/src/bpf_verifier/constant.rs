@@ -49,6 +49,22 @@ impl Value {
     }
 }
 
+/// The numbers known at each instruction.
+pub(super) struct Numbers(Vec<Option<Regs>>);
+
+impl Numbers {
+    pub(super) fn new(insns: &[Insn], starts: &[usize]) -> Numbers {
+        Numbers(known(insns, starts))
+    }
+
+    /// What `reg` is at the instruction `i`, if that is known and has no
+    /// bit above the low 32.
+    pub(super) fn at(&self, i: usize, reg: usize) -> Option<u32> {
+        let v = self.0.get(i)?.as_ref()?[reg].narrow()?;
+        u32::try_from(v).ok()
+    }
+}
+
 /// The program with each conditional jump master decides beforehand
 /// written as a `BPF_JA`, or `None` where it decides none. `starts` are
 /// where the functions begin; the instructions have passed the checks of

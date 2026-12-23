@@ -3797,6 +3797,58 @@ static int case_explained(void) {
     EXPLAINED("a helper writes with a size of a register", MOV_REG(9, 1), ST_DW(10, -8, 5), CALL(7),
               MOV_REG(1, 9), MOV(2, 0), MOV_REG(3, 10), ADD(3, -8), MOV(5, 8), MOV_REG(4, 5), CALL(26),
               LDX_DW(2, 10, -8), LDX_DW(0, 2, 0), MOV(0, 0), EXIT());
+    EXPLAINED("a pointer kept by a store, back by a load-acquire", ST_DW(10, -32, 1), ST_DW(10, -8, 5),
+              MOV_REG(3, 10), ADD(3, -32), STX_DW(10, 3, -16), CALL(7), JEQ(0, 3, 1), MOV(8, 0),
+              I(0xdb, 4, 10, -16, 0x100), LDX_DW(5, 4, 0), ST_DW(10, -8, 6), LDX_DW(2, 10, -8),
+              LDX_W(0, 2, 0), MOV(0, 0), EXIT());
+    EXPLAINED("a pointer kept by a store-release, back by a load", ST_DW(10, -32, 1), ST_DW(10, -8, 5),
+              MOV_REG(3, 10), ADD(3, -32), I(0xdb, 10, 3, -16, 0x110), CALL(7), JEQ(0, 3, 1), MOV(8, 0),
+              LDX_DW(4, 10, -16), LDX_DW(5, 4, 0), ST_DW(10, -8, 6), LDX_DW(2, 10, -8), LDX_W(0, 2, 0),
+              MOV(0, 0), EXIT());
+    EXPLAINED("a load-acquire through a pointer", ST_DW(10, -32, 1), ST_DW(10, -8, 5), MOV_REG(3, 10),
+              ADD(3, -32), STX_DW(10, 3, -16), CALL(7), JEQ(0, 3, 1), MOV(8, 0), LDX_DW(4, 10, -16),
+              I(0xdb, 5, 4, 0, 0x100), ST_DW(10, -8, 6), LDX_DW(2, 10, -8), LDX_W(0, 2, 0), MOV(0, 0),
+              EXIT());
+    EXPLAINED("an unused pointer in R5 of a helper", ST_DW(10, -32, 1), ST_DW(10, -8, 5), MOV_REG(3, 10),
+              ADD(3, -32), STX_DW(10, 3, -16), MOV_REG(5, 10), ADD(5, -64), CALL(7), JEQ(0, 3, 1),
+              MOV(8, 0), LDX_DW(4, 10, -16), LDX_DW(5, 4, 0), ST_DW(10, -8, 6), LDX_DW(2, 10, -8),
+              LDX_W(0, 2, 0), MOV(0, 0), EXIT());
+    EXPLAINED("a helper writes beside the kept pointer", MOV_REG(6, 1), ST_DW(10, -32, 1),
+              ST_DW(10, -8, 5), MOV_REG(3, 10), ADD(3, -32), STX_DW(10, 3, -16), MOV_REG(1, 6),
+              MOV(2, 0), MOV_REG(3, 10), ADD(3, -64), MOV(4, 8), CALL(26), JEQ(0, 3, 1), MOV(8, 0),
+              LDX_DW(4, 10, -16), LDX_DW(5, 4, 0), ST_DW(10, -8, 6), LDX_DW(2, 10, -8), LDX_W(0, 2, 0),
+              MOV(0, 0), EXIT());
+    EXPLAINED("a function given a pointer beside it", ST_DW(10, -32, 1), ST_DW(10, -8, 5),
+              MOV_REG(3, 10), ADD(3, -32), STX_DW(10, 3, -16), ST_DW(10, -64, 1), MOV_REG(1, 10),
+              ADD(1, -64), I(0x85, 0, 1, 0, 9), JEQ(0, 3, 1), MOV(8, 0), LDX_DW(4, 10, -16),
+              LDX_DW(5, 4, 0), ST_DW(10, -8, 6), LDX_DW(2, 10, -8), LDX_W(0, 2, 0), MOV(0, 0), EXIT(),
+              LDX_DW(0, 1, 0), EXIT());
+    EXPLAINED("a length copied in 32 bits", MOV_REG(6, 1), ST_DW(10, -8, 5), MOV(7, 8), CALL(7),
+              JEQ(0, 3, 1), MOV(8, 0), MOV_REG(1, 6), MOV(2, 0), MOV_REG(3, 10), ADD(3, -8),
+              I(0xbc, 4, 7, 0, 0), CALL(26), LDX_DW(2, 10, -8), LDX_W(0, 2, 0), MOV(0, 0), EXIT());
+    EXPLAINED("a length copied with its sign, 8 bits", MOV_REG(6, 1), ST_DW(10, -8, 5), MOV(7, 8),
+              CALL(7), JEQ(0, 3, 1), MOV(8, 0), MOV_REG(1, 6), MOV(2, 0), MOV_REG(3, 10), ADD(3, -8),
+              I(0xbf, 4, 7, 8, 0), CALL(26), LDX_DW(2, 10, -8), LDX_W(0, 2, 0), MOV(0, 0), EXIT());
+    EXPLAINED("a length added to", MOV_REG(6, 1), ST_DW(10, -8, 5), CALL(7), JEQ(0, 3, 1), MOV(8, 0),
+              MOV_REG(1, 6), MOV(2, 0), MOV_REG(3, 10), ADD(3, -8), MOV(4, 5), ADD(4, 3), CALL(26),
+              LDX_DW(2, 10, -8), LDX_W(0, 2, 0), MOV(0, 0), EXIT());
+    EXPLAINED("a length multiplied", MOV_REG(6, 1), ST_DW(10, -8, 5), CALL(7), JEQ(0, 3, 1), MOV(8, 0),
+              MOV_REG(1, 6), MOV(2, 0), MOV_REG(3, 10), ADD(3, -8), MOV(4, 4), I(0x27, 4, 0, 0, 2),
+              CALL(26), LDX_DW(2, 10, -8), LDX_W(0, 2, 0), MOV(0, 0), EXIT());
+    EXPLAINED("a length of 64 bits", MOV_REG(6, 1), ST_DW(10, -8, 5), CALL(7), JEQ(0, 3, 1), MOV(8, 0),
+              MOV_REG(1, 6), MOV(2, 0), MOV_REG(3, 10), ADD(3, -8), I(0x18, 4, 0, 0, 8),
+              I(0, 0, 0, 0, 0), CALL(26), LDX_DW(2, 10, -8), LDX_W(0, 2, 0), MOV(0, 0), EXIT());
+    EXPLAINED("a length given to a function", MOV(2, 8), I(0x85, 0, 1, 0, 2), MOV(0, 0), EXIT(),
+              MOV_REG(6, 1), MOV_REG(7, 2), ST_DW(10, -8, 5), CALL(7), JEQ(0, 3, 1), MOV(8, 0),
+              MOV_REG(1, 6), MOV(2, 0), MOV_REG(3, 10), ADD(3, -8), MOV_REG(4, 7), CALL(26),
+              LDX_DW(2, 10, -8), LDX_W(0, 2, 0), MOV(0, 0), EXIT());
+    EXPLAINED("a function reads the kept slot", ST_DW(10, -32, 1), ST_DW(10, -8, 5), MOV_REG(3, 10),
+              ADD(3, -32), STX_DW(10, 3, -16), MOV_REG(1, 10), ADD(1, -16), I(0x85, 0, 1, 0, 10),
+              CALL(7), JEQ(0, 3, 1), MOV(8, 0), LDX_DW(4, 10, -16), LDX_DW(5, 4, 0), ST_DW(10, -8, 6),
+              LDX_DW(2, 10, -8), LDX_W(0, 2, 0), MOV(0, 0), EXIT(), LDX_DW(0, 1, 0), MOV(0, 7), EXIT());
+    EXPLAINED("a length anded by a register", MOV_REG(6, 1), ST_DW(10, -8, 5), MOV(7, 8), CALL(7),
+              JEQ(0, 3, 1), MOV(8, 0), MOV_REG(1, 6), MOV(2, 0), MOV_REG(3, 10), ADD(3, -8), MOV(4, 15),
+              I(0x5f, 4, 7, 0, 0), CALL(26), LDX_DW(2, 10, -8), LDX_W(0, 2, 0), MOV(0, 0), EXIT());
     return 0;
 }
 

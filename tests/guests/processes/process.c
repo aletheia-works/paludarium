@@ -58505,7 +58505,11 @@ int main(int argc, char **argv) {
         int kill_fd = -1;
         result("autokill-no-autoreap", clone3_error((struct clone3_args){autokill | 0x1000, (unsigned long)&kill_fd, 0, 0, 0, 0, 0, 0}));
         /* Reaped as it exits, with no SIGCHLD: a wait blocks until then, and
-           then finds no child. Its own CLONE_PARENT is refused. */
+           then finds no child. Its own CLONE_PARENT is refused. It sends no
+           signal, so a wait without __WALL does not count it, and finds no
+           child at once: the child lives until the parent has seen that. */
+        int waited_for[2];
+        if (pipe(waited_for) < 0) return 1;
         sigset_t chld, pending;
         sigemptyset(&chld);
         sigaddset(&chld, SIGCHLD);
@@ -58519,12 +58523,21 @@ int main(int argc, char **argv) {
             if (r == 0) _exit(0);
             printf("autoreap-sibling=%d\n", r < 0 ? errno : 0);
             fflush(stdout);
+            char c;
+            close(waited_for[1]);
+            (void)!read(waited_for[0], &c, 1);
             usleep(20000);
             _exit(5);
         }
         int status = 0;
         errno = 0;
         long waited = waitpid(pid, &status, 0);
+        printf("autoreap-plain-wait=%ld errno=%d\n", waited == pid ? 0 : waited, errno);
+        result("autoreap-lives", waitpid(pid, &status, __WALL | WNOHANG));
+        close(waited_for[0]);
+        close(waited_for[1]);
+        errno = 0;
+        waited = waitpid(pid, &status, __WALL);
         printf("autoreap-wait=%ld errno=%d\n", waited == pid ? 0 : waited, errno);
         sigpending(&pending);
         result("autoreap-sigchld", sigismember(&pending, SIGCHLD));

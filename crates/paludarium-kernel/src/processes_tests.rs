@@ -12499,6 +12499,38 @@ mod proc_other {
         assert_eq!(hidden[1], seen[1]);
         assert_eq!(hidden[20], seen[20]);
     }
+    /// A thread that sees its group stopped sees the number of that stop,
+    /// not of the one before, while others start and end stops.
+    #[test]
+    fn a_stop_is_seen_with_its_number() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        const STOPS: u64 = 200_000;
+        let (k, _t, _m) = setup();
+        let group = &k.group;
+        // The stops that have ended.
+        let ended = AtomicU64::new(0);
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                for n in 1..=STOPS {
+                    assert!(group.job_stop());
+                    group.job_continue();
+                    ended.store(n, Ordering::SeqCst);
+                }
+            });
+            loop {
+                let ended = ended.load(Ordering::SeqCst);
+                if ended == STOPS {
+                    break;
+                }
+                if group.is_stopped() {
+                    assert!(group.stops() > ended);
+                }
+            }
+        });
+        assert_eq!((group.is_stopped(), group.stops()), (false, STOPS));
+        assert!(group.job_stop() && !group.job_stop());
+        assert_eq!((group.is_stopped(), group.stops()), (true, STOPS + 1));
+    }
     /// A stopped thread sleeps once for each stop, however often it looks,
     /// also when a SIGCONT and the next SIGSTOP come between two looks.
     #[test]

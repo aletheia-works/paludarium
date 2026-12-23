@@ -155,12 +155,38 @@ impl Tasks {
         taken
     }
 }
+/// The group stops of a process: odd while it is stopped, and one more as a
+/// stop starts and as it ends. One word, so that no thread sees a stop with
+/// the number of the one before.
+#[derive(Default)]
+struct GroupStops(std::sync::atomic::AtomicU64);
+
+impl GroupStops {
+    /// Starts a stop; false when there is one.
+    fn start(&self) -> bool {
+        self.0.fetch_or(1, Ordering::SeqCst) & 1 == 0
+    }
+    /// Ends the stop; false when there is none.
+    fn end(&self) -> bool {
+        self.0
+            .try_update(Ordering::SeqCst, Ordering::SeqCst, |stops| {
+                (stops & 1 != 0).then(|| stops.wrapping_add(1))
+            })
+            .is_ok()
+    }
+    fn stopped(&self) -> bool {
+        self.0.load(Ordering::SeqCst) & 1 != 0
+    }
+    /// How many stops have started.
+    fn number(&self) -> u64 {
+        self.0.load(Ordering::SeqCst).div_ceil(2)
+    }
+}
+
 pub struct ThreadGroup {
     exec_owner: AtomicU32,
     retired: Mutex<BTreeSet<u32>>,
-    stopped: std::sync::atomic::AtomicBool,
-    /// How many group stops have started.
-    stops: std::sync::atomic::AtomicU64,
+    stops: GroupStops,
     members: Mutex<BTreeMap<u32, Arc<SignalInbox>>>,
     /// What it keeps for each of its threads ([`Task`]), under one lock.
     tasks: Mutex<Tasks>,
@@ -384,8 +410,7 @@ impl Default for ThreadGroup {
         Self {
             exec_owner: AtomicU32::new(0),
             retired: Mutex::new(BTreeSet::new()),
-            stopped: std::sync::atomic::AtomicBool::new(false),
-            stops: std::sync::atomic::AtomicU64::new(0),
+            stops: GroupStops::default(),
             members: Mutex::new(BTreeMap::new()),
             tasks: Mutex::default(),
             affinity_changes: std::sync::atomic::AtomicU64::new(0),
@@ -1326,7 +1351,7 @@ impl ThreadGroup {
     /// Ends the group stop, if there is one, and wakes the threads: whether
     /// there was one.
     pub(crate) fn resume(&self) -> bool {
-        let stopped = self.stopped.swap(false, Ordering::SeqCst);
+        let stopped = self.stops.end();
         if stopped {
             self.targets.resume();
             self.inbox_of_process().passed_on();
@@ -3050,7 +3075,7 @@ impl ThreadGroup {
             .unwrap_or_else(PoisonError::into_inner) = inbox;
     }
     pub(crate) fn is_stopped(&self) -> bool {
-        self.stopped.load(Ordering::SeqCst)
+        self.stops.stopped()
     }
     /// Whether this process ignores SIGCHLD and whether it set
     /// SA_NOCLDWAIT, which decide if an exiting child is reaped at once.
@@ -3080,15 +3105,11 @@ impl ThreadGroup {
     }
     /// Starts a group stop; false when the group was already stopped.
     pub(crate) fn job_stop(&self) -> bool {
-        let starts = !self.stopped.swap(true, Ordering::SeqCst);
-        if starts {
-            self.stops.fetch_add(1, Ordering::SeqCst);
-        }
-        starts
+        self.stops.start()
     }
     /// How many group stops have started so far.
     pub(crate) fn stops(&self) -> u64 {
-        self.stops.load(Ordering::SeqCst)
+        self.stops.number()
     }
     /// Counts one more traced thread, or one fewer.
     pub(crate) fn set_traced(&self, traced: bool) {
@@ -3128,7 +3149,7 @@ impl ThreadGroup {
         self.discards.discarded_since(number, born)
     }
     pub(crate) fn job_continue(&self) {
-        self.stopped.store(false, Ordering::SeqCst);
+        self.stops.end();
     }
     /// Discards the pending instances of signal `number` in the process and
     /// in every thread of it, as `sigaction` does when it makes the signal
@@ -3284,7 +3305,7 @@ impl ThreadGroup {
             inbox.drain_process(&mut pending);
             self.publish_process(&pending);
             if pending.pending.iter().any(|s| s.number == 18) {
-                self.stopped.store(false, Ordering::SeqCst);
+                self.stops.end();
             }
             if take && !pending.pending.is_empty() {
                 pending.signal_mask = local.signal_mask;
@@ -3295,7 +3316,7 @@ impl ThreadGroup {
                 }
             }
         }
-        local.stopped = self.stopped.load(Ordering::SeqCst);
+        local.stopped = self.stops.stopped();
         sent
     }
     /// Takes the lowest process-directed signal in `set`, even a blocked one

@@ -8707,7 +8707,9 @@ static long nvcsw_get(int who) {
 }
 static void nvcsw_sleep(int times) {
     for (int i = 0; i < times; i++) {
-        struct timespec t = {0, 1000000};
+        /* Longer than the parent's wait moves the virtual clock at once, as
+           in toc_worker, so that each sleep does wait. */
+        struct timespec t = {0, 20000000};
         nanosleep(&t, NULL);
     }
 }
@@ -30488,13 +30490,17 @@ static long pid_status_field(const char *path, const char *name) {
    time, and its status its own voluntary context switches, where the
    process's stat sums its threads' time and its status shows the leader's
    switches. A thread spins for 500 ms of its CPU time and sleeps 20 times
-   while the leader waits for it; only how the counts compare is printed. */
+   while the leader waits for it; only how the counts compare is printed.
+   A sleep whose time has passed before it starts to wait does not switch, on
+   Linux either. On the virtual clock of the tests the leader's wait moves the
+   time by up to 10 ms at once, so each sleep is of 20 ms: before the clock
+   moves again, the thread has had its turns and waits. */
 static void *toc_worker(void *unused) {
     (void)unused;
     struct timespec now;
     do clock_gettime(CLOCK_THREAD_CPUTIME_ID, &now);
     while (now.tv_sec == 0 && now.tv_nsec < 500000000);
-    for (int i = 0; i < 20; i++) nanosleep(&(struct timespec){0, 1000000}, NULL);
+    for (int i = 0; i < 20; i++) nanosleep(&(struct timespec){0, 20000000}, NULL);
     char own[64], leader[64];
     snprintf(own, sizeof own, "/proc/self/task/%ld/stat", (long)syscall(SYS_gettid));
     snprintf(leader, sizeof leader, "/proc/self/task/%d/stat", (int)getpid());

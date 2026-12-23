@@ -159,6 +159,8 @@ pub struct ThreadGroup {
     exec_owner: AtomicU32,
     retired: Mutex<BTreeSet<u32>>,
     stopped: std::sync::atomic::AtomicBool,
+    /// How many group stops have started.
+    stops: std::sync::atomic::AtomicU64,
     members: Mutex<BTreeMap<u32, Arc<SignalInbox>>>,
     /// What it keeps for each of its threads ([`Task`]), under one lock.
     tasks: Mutex<Tasks>,
@@ -383,6 +385,7 @@ impl Default for ThreadGroup {
             exec_owner: AtomicU32::new(0),
             retired: Mutex::new(BTreeSet::new()),
             stopped: std::sync::atomic::AtomicBool::new(false),
+            stops: std::sync::atomic::AtomicU64::new(0),
             members: Mutex::new(BTreeMap::new()),
             tasks: Mutex::default(),
             affinity_changes: std::sync::atomic::AtomicU64::new(0),
@@ -3077,7 +3080,15 @@ impl ThreadGroup {
     }
     /// Starts a group stop; false when the group was already stopped.
     pub(crate) fn job_stop(&self) -> bool {
-        !self.stopped.swap(true, Ordering::SeqCst)
+        let starts = !self.stopped.swap(true, Ordering::SeqCst);
+        if starts {
+            self.stops.fetch_add(1, Ordering::SeqCst);
+        }
+        starts
+    }
+    /// How many group stops have started so far.
+    pub(crate) fn stops(&self) -> u64 {
+        self.stops.load(Ordering::SeqCst)
     }
     /// Counts one more traced thread, or one fewer.
     pub(crate) fn set_traced(&self, traced: bool) {

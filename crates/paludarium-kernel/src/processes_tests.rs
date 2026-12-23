@@ -12499,6 +12499,32 @@ mod proc_other {
         assert_eq!(hidden[1], seen[1]);
         assert_eq!(hidden[20], seen[20]);
     }
+    /// A stopped thread sleeps once for each stop, however often it looks,
+    /// also when a SIGCONT and the next SIGSTOP come between two looks.
+    #[test]
+    fn each_stop_of_a_thread_is_one_context_switch() {
+        let (mut k, mut t, m) = setup();
+        let (mut c, mut ct, cm) = fork(&mut k, &mut t, &m);
+        let pid = u64::from(ct.tid);
+        let mut slept = None;
+        let mut look = |c: &mut Kernel, ct: &mut Thread| {
+            assert_eq!(c.checkpoint(ct, &cm), Next::Stopped);
+            let _ = paludarium_host::switches::take();
+            c.sleep_stopped(&mut slept, || {
+                paludarium_host::switches::sleep(&mut false);
+            });
+            paludarium_host::switches::take()
+        };
+        assert_eq!(syscall(&mut k, &mut t, &m, 62, [pid, 19, 0, 0, 0, 0]), 0);
+        assert_eq!([look(&mut c, &mut ct), look(&mut c, &mut ct)], [1, 0]);
+        for signal in [18, 19] {
+            assert_eq!(
+                syscall(&mut k, &mut t, &m, 62, [pid, signal, 0, 0, 0, 0]),
+                0
+            );
+        }
+        assert_eq!([look(&mut c, &mut ct), look(&mut c, &mut ct)], [1, 0]);
+    }
     /// Another thread shows asleep only while it is blocked in a wait of
     /// the host, which a system call that does not wait never is; the
     /// stops a thread handles hand the host its flag.

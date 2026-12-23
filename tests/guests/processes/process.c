@@ -8792,6 +8792,7 @@ static long lw_wait(int kind) {
     char byte;
     long before, after;
     pid_t child = kind == 5 || kind == 6 ? lw_child(kind == 5) : 0;
+    if (child < 0) return -1;
     before = nvcsw_get(RUSAGE_THREAD);
     switch (kind) {
     case 0: nanosleep(&t, NULL); break;

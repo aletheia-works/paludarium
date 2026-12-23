@@ -3728,8 +3728,9 @@ kernel.
   `ENOTDIR`, `ELOOP`, `EACCES`), `MS_NOUSER` is `EINVAL`, a Landlock domain
   that handles file access `EPERM`, and `CAP_SYS_ADMIN` over the mount
   namespace is needed (`EPERM`). A new mount then needs a type (`EINVAL`)
-  that is `tmpfs`, `bpf` (a BPF file system, below) or `proc` (a proc file
-  system, below; `ENODEV` for any other), options tmpfs takes (`EINVAL`
+  that is `tmpfs`, `bpf` (a BPF file system, below), `proc` (a proc file
+  system, below), `sysfs` or `devtmpfs` (the kernel's own again, both below;
+  `ENODEV` for any other), options tmpfs takes (`EINVAL`
   for any other or a value of the wrong kind: `size`, `nr_blocks`,
   `nr_inodes`, `mode`, `uid`, `gid`, `huge`, `mpol`, `inode32`, `inode64`,
   `noswap`, the quota ones, and the common `sync`, `dirsync`, `lazytime` and
@@ -3925,7 +3926,10 @@ kernel.
   are taken, a limit is `EINVAL`. A new mount of type `devtmpfs` mounts that
   superblock again, as Linux's `devtmpfs_get_tree` does: `/dev`'s device
   and files, mountinfo showing the source it was given; its options
-  reconfigure the superblock as a remount of `/dev` does, and it needs
+  reconfigure the superblock as a remount of `/dev` does, but for its common
+  flags (`ro`, `sync`, `mand`), which they leave as they are, while a remount
+  of any of its mounts changes those for all; it is `EBUSY` on the root of
+  another mount of it, and it needs
   `CAP_SYS_ADMIN` in the first user namespace (`EPERM`, after the options
   are parsed). `fsopen("devtmpfs")` makes a context of it the same way:
   `FSCONFIG_CMD_CREATE` reconfigures the superblock, and `fsmount` mounts it
@@ -4007,8 +4011,10 @@ kernel.
   writing a regular file, a directory or a symbolic link before its
   permission is checked (`sb_permission`). `statfs`'s `f_flags` gives the
   mount's flags (`ST_RDONLY`, `ST_NOSUID`, `ST_NODEV`, `ST_NOEXEC`,
-  `ST_NOATIME`, `ST_NODIRATIME`, `ST_RELATIME`), as `flags_by_mnt` does;
-  for `/proc` and `/dev` those Linux mounts them with: `/proc` and
+  `ST_NOATIME`, `ST_NODIRATIME`, `ST_RELATIME`), as `flags_by_mnt` does,
+  and its superblock's `sync` and `mand` (`ST_SYNCHRONOUS`, `ST_MANDLOCK`),
+  as `flags_by_sb` does, whichever of its mounts set them;
+  `/proc` and `/dev` start with those Linux mounts them with: `/proc` and
   `/dev/mqueue` `nosuid`, `nodev`, `noexec` and `relatime`, `/dev/pts`
   `nosuid`, `noexec` and `relatime`, and the rest of `/dev` (a devtmpfs)
   `nosuid`, `noexec` and `relatime`, as systemd mounts it. `/dev/shm` is a
@@ -4178,7 +4184,10 @@ kernel.
   (`EINVAL` anywhere but its root), whose `FSCONFIG_CMD_RECONFIGURE`
   changes the flags named and tmpfs's options as `MS_REMOUNT` does (`EPERM`
   without `CAP_SYS_ADMIN` over the superblock's user namespace, which also
-  leaves the context failed, `EBUSY` from then on).
+  leaves the context failed, `EBUSY` from then on). A context goes on
+  naming the flags it was given before `fsmount` or an earlier
+  reconfiguration, but no longer sets them, so the next one clears those not
+  given again (`sync`), and is `EINVAL` after a `dirsync`.
 
 - `mount_setattr` (Linux master's) checks its flags (`EINVAL`), then its
   `struct mount_attr` (`E2BIG` beyond a page or for bytes past it that

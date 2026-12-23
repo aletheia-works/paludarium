@@ -8,7 +8,7 @@ use paludarium_host::{ClockId, HostFs};
 use paludarium_types::Errno;
 use paludarium_vfs::{MemFs, NewTmpfs, Settings};
 
-use super::{Refused, Value, common_flag, common_options};
+use super::{Refused, Value, common_flag, common_flags};
 use crate::kstrto;
 use crate::syscalls::Context;
 use crate::users::Ids;
@@ -35,7 +35,6 @@ pub(super) struct Bpffs {
     /// The superblock flags the options set and clear.
     sb_set: u64,
     sb_clear: u64,
-    pub(super) sb_flags: u64,
 }
 
 /// An enum's constants: each name and its value.
@@ -143,7 +142,6 @@ impl Bpffs {
             source,
             sb_set: 0,
             sb_clear: 0,
-            sb_flags: 0,
         }
     }
     /// One parameter: a common superblock flag, the BPF file system's own or
@@ -213,7 +211,6 @@ impl Bpffs {
             return Err(Errno::EPERM);
         }
         let sb_flags = (sb_flags | self.sb_set) & !self.sb_clear;
-        self.sb_flags = sb_flags;
         let host = Arc::clone(c.shared_host);
         let fs = MemFs::with_clock(Arc::new(move || host.clock(ClockId::Realtime)));
         // `bpf_lookup`: a missing name with a dot is `EPERM`.
@@ -226,6 +223,7 @@ impl Bpffs {
         Ok(NewTmpfs {
             fs,
             read_only: sb_flags & MS_RDONLY != 0,
+            common: common_flags(sb_flags),
             settings: self.settings(),
             flags: mount_flags,
             source,
@@ -240,7 +238,6 @@ impl Bpffs {
         Settings {
             blocks: 0,
             inodes: 0,
-            common_options: common_options(self.sb_flags),
             super_options: self.shown(),
             parsed: Arc::new(self),
             // Of the root as it is when read, so a `chmod` or `chown` of it
@@ -481,7 +478,6 @@ mod tests {
             source: None,
             sb_set: 0,
             sb_clear: 0,
-            sb_flags: 0,
         }
     }
 

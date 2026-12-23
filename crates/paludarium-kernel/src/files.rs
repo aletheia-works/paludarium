@@ -151,9 +151,8 @@ pub struct Files {
     pub(crate) dev_names: paludarium_vfs::GeneratedBacking,
     /// The kernel's own `/proc`'s options, which a remount of it changes.
     pub(crate) proc_super: Arc<crate::proc_mounts::Super>,
-    /// The tmpfs settings of the machine's devtmpfs, which a remount of
-    /// `/dev` changes ([`crate::mounts::devtmpfs_settings`]).
-    pub(crate) dev_super: Arc<Mutex<paludarium_vfs::Settings>>,
+    /// The machine's devtmpfs, which a remount of `/dev` changes.
+    pub(crate) dev_super: Arc<crate::mounts::DevSuper>,
     /// The machine's shmem charges, which the pages of `/dev/shm`'s files
     /// go to ([`crate::processes::Processes::shmem_charges`]).
     pub(crate) shmem_charges: paludarium_mmu::ShmemCharges,
@@ -305,7 +304,11 @@ fn first_table(
     proc_super: &Arc<crate::proc_mounts::Super>,
     shmem_charges: &paludarium_mmu::ShmemCharges,
     aux_clocks: &Arc<crate::aux_clocks::AuxClocks>,
-) -> (Arc<paludarium_vfs::MountTable>, Arc<crate::sysfs::SysFs>) {
+) -> (
+    Arc<paludarium_vfs::MountTable>,
+    Arc<crate::sysfs::SysFs>,
+    Arc<crate::mounts::DevSuper>,
+) {
     let table = paludarium_vfs::MountTable::new(&**lower);
     let clock: Arc<dyn Fn() -> Result<u64, Errno> + Send + Sync> = match host {
         Some(host) => {
@@ -398,10 +401,12 @@ fn first_table(
         use paludarium_vfs::mount_flags as mnt;
         mnt::NOSUID | mnt::NODEV | mnt::NOEXEC | mnt::RELATIME
     };
+    let namespaced = paludarium_vfs::NamespacedFs::new(Arc::clone(lower), Arc::clone(&table));
+    let dev_super = namespaced.generated_super(false, paludarium_vfs::CommonFlags::default());
     // A new table has no mount yet that would refuse these.
-    let _ = paludarium_vfs::NamespacedFs::new(Arc::clone(lower), Arc::clone(&table)).mount_devices(
+    let _ = namespaced.mount_devices(
         proc,
-        devices,
+        (devices, &dev_super),
         [pts, queues],
         crate::mounts::device_shm(clock, shmem_charges),
         |superblock| {
@@ -409,7 +414,11 @@ fn first_table(
             sys.root(&superblock, sys_flags, true)
         },
     );
-    (table, sys)
+    (
+        table,
+        sys,
+        Arc::new(crate::mounts::DevSuper::new(dev_super)),
+    )
 }
 /// The machine's filesystem as a mount namespace's table shows it: the
 /// lower filesystem (its mounts from start-up), the table's view of it, and
@@ -509,7 +518,7 @@ impl Default for Files {
         let proc_super = Arc::default();
         let shmem_charges = paludarium_mmu::ShmemCharges::default();
         let aux_clocks = Arc::default();
-        let (first_mounts, sys) = first_table(
+        let (first_mounts, sys, dev_super) = first_table(
             &lower,
             None,
             &dev_names,
@@ -528,7 +537,7 @@ impl Default for Files {
             dev_nodes: Arc::default(),
             dev_names,
             proc_super,
-            dev_super: Arc::new(Mutex::new(crate::mounts::devtmpfs_settings())),
+            dev_super,
             shmem_charges,
             aux_clocks,
             sys,
@@ -1030,8 +1039,7 @@ impl Files {
     pub(crate) fn set_file_system(&mut self, fs: Arc<dyn FileSystem>) {
         self.dev_names = device_names(self.host.as_ref());
         self.proc_super = Arc::default();
-        self.dev_super = Arc::new(Mutex::new(crate::mounts::devtmpfs_settings()));
-        let (table, sys) = first_table(
+        let (table, sys, dev_super) = first_table(
             &fs,
             self.host.as_ref(),
             &self.dev_names,
@@ -1040,6 +1048,7 @@ impl Files {
             &self.aux_clocks,
         );
         self.sys = sys;
+        self.dev_super = dev_super;
         let old = std::mem::replace(&mut self.first_mounts, table);
         released_to_notifiers(&self.first_mounts, &self.caches, &self.readiness);
         // The first namespace goes on with the new table: the old one, as it
@@ -4172,11 +4181,11 @@ fn fifo_place(c: &Context<'_>, d: &Descriptor, stat: &FileStat) -> Option<Vec<u8
 }
 /// `statfs`'s `f_flags` for `path`, whose file system `stats` describes:
 /// the mount's ([`paludarium_vfs::FileSystem::statfs_flags`]) for one a
-/// mount here holds; for `/proc`, `/dev` and the mounts on it the flags
-/// Linux mounts them with ([`generated_mount`]); and `ST_VALID` alone for
-/// the kernel's internal mounts (pipes, sockets, anonymous inodes, pidfs,
-/// secretmem, a queue `mq_open` opened), which `kern_mount` makes with
-/// no flag.
+/// mount here holds; for `/proc`, `/dev` and the mounts on it those of the
+/// mount the call reached the file through, or of the kernel's own; and
+/// `ST_VALID` alone for the kernel's internal mounts (pipes, sockets,
+/// anonymous inodes, pidfs, secretmem, a queue `mq_open` opened), which
+/// `kern_mount` makes with no flag.
 fn mount_statfs_flags(c: &Context<'_>, stats: &paludarium_host::FsStats, path: &[u8]) -> u64 {
     let internal = [
         PID_FS_MAGIC,
@@ -4191,11 +4200,7 @@ fn mount_statfs_flags(c: &Context<'_>, stats: &paludarium_host::FsStats, path: &
     }
     let own = [PROC_SUPER_MAGIC, DEVPTS_SUPER_MAGIC, MQUEUE_MAGIC].contains(&stats.kind);
     if own || generated(path) {
-        let Some((flags, read_only)) = c
-            .files
-            .generated_flags(path)
-            .or_else(|| generated_mount(path).map(|(_, _, flags)| (flags, false)))
-        else {
+        let Some((flags, read_only, common)) = generated_statfs(c, path) else {
             return 0x20;
         };
         use paludarium_vfs::mount_flags as mnt;
@@ -4209,9 +4214,27 @@ fn mount_statfs_flags(c: &Context<'_>, stats: &paludarium_host::FsStats, path: &
         ]
         .into_iter()
         .filter(|(flag, _)| flags & flag != 0)
-        .fold(0x20 | u64::from(read_only), |out, (_, bit)| out | bit);
+        .fold(
+            0x20 | u64::from(read_only) | common & paludarium_vfs::ST_OF_SUPERBLOCK,
+            |out, (_, bit)| out | bit,
+        );
     }
     c.files.fs().statfs_flags(path)
+}
+/// The flags of the mount the running call reached the kernel's `path`
+/// through, or of the kernel's own that holds it: the mount's, whether it
+/// or its superblock is read-only, and its superblock's others. A file the
+/// walk does not find is on the mount its file system's root is on.
+fn generated_statfs(c: &Context<'_>, path: &[u8]) -> Option<(u32, bool, u64)> {
+    let own = generated_mount(path);
+    let place = crate::proc_mounts::reached(path)
+        .map_or_else(|| path.to_vec(), crate::proc_mounts::Through::into_place);
+    let (namespaced, root) = (c.files.namespaced(), c.files.root());
+    let on = |place: &[u8]| namespaced.generated_mount_in(&root, place, false);
+    on(&place)
+        .or_else(|| on(own?.1))
+        .map(|at| (at.flags, at.read_only, at.common))
+        .or_else(|| own.map(|(_, _, flags)| (flags, false, 0)))
 }
 /// `fstatfs`'s `f_flags` for `d`, whose file system `stats` describes: a
 /// memfd is on the kernel's own tmpfs mount, else [`mount_statfs_flags`]

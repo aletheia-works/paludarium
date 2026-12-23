@@ -4,7 +4,7 @@
 //! the kernel's own `/proc` ([`crate::files::proc_root`]).
 use paludarium_types::Errno;
 
-use super::{Refused, Value, common_flag};
+use super::{Refused, Value, common_flag, common_flags};
 use crate::proc_mounts::{
     HIDEPID_INVISIBLE, HIDEPID_NO_ACCESS, HIDEPID_NOT_PTRACEABLE, HIDEPID_OFF, Options,
 };
@@ -202,11 +202,12 @@ impl Procfs {
         if !crate::files::mounts_directory(c, target)? {
             return Err(Errno::ENOTDIR);
         }
-        let read_only = self.read_only(sb_flags);
+        let sb_flags = self.superblock_flags(sb_flags);
+        let (read_only, common) = (sb_flags & MS_RDONLY != 0, common_flags(sb_flags));
         let options = self.applied(Options::default(), false)?;
         let root = crate::files::proc_root(c, mount_flags, &namespaces.pid, options)?;
         let source = self.source.unwrap_or_else(|| b"none".to_vec());
-        namespaced.mount_generated(target, root, source, locks, read_only)?;
+        namespaced.mount_generated(target, root, source, locks, read_only, common)?;
         Ok(0)
     }
     /// `mount_capable` of a proc file system: CAP_SYS_ADMIN over the user
@@ -217,10 +218,10 @@ impl Procfs {
             .credentials
             .capable_in(CAP_SYS_ADMIN, namespaces.pid.owner())
     }
-    /// Whether the superblock flags `sb_flags` and the options make the
-    /// superblock read-only, which is apart from whether the mount is.
-    fn read_only(&self, sb_flags: u64) -> bool {
-        (sb_flags | self.sb_set) & !self.sb_clear & MS_RDONLY != 0
+    /// The superblock's flags, of `sb_flags` and the options: whether it is
+    /// read-only is apart from whether the mount is.
+    fn superblock_flags(&self, sb_flags: u64) -> u64 {
+        (sb_flags | self.sb_set) & !self.sb_clear
     }
     /// `fsmount` of the context's superblock with the mount flags
     /// `mount_flags`: `mount_too_revealing` (`EPERM`), then the mount in a
@@ -232,7 +233,8 @@ impl Procfs {
         mount_flags: u32,
     ) -> Result<(Vec<u8>, paludarium_vfs::MountPin, u64), Errno> {
         let locks = super::revealing(c, KIND, mount_flags)?;
-        let read_only = self.read_only(0);
+        let sb_flags = self.superblock_flags(0);
+        let (read_only, common) = (sb_flags & MS_RDONLY != 0, common_flags(sb_flags));
         let pid = c.group.namespaces(c.tid).pid.clone();
         let options = self.applied(Options::default(), false)?;
         let root = crate::files::proc_root(c, mount_flags, &pid, options)?;
@@ -240,7 +242,7 @@ impl Procfs {
         let (point, pin, id, _) = c
             .files
             .namespaced()
-            .mount_detached_generated(root, source, locks, read_only)?;
+            .mount_detached_generated(root, source, locks, read_only, common)?;
         Ok((point, pin, id))
     }
 }

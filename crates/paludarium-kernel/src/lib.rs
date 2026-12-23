@@ -140,6 +140,8 @@ mod snmp;
 #[cfg(test)]
 mod sock_diag_tests;
 mod sockets;
+#[cfg(test)]
+mod superblock_flags_tests;
 mod syscalls;
 mod sysctl;
 mod sysfs;

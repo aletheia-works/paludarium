@@ -1864,6 +1864,8 @@ mod linux {
         signalfd_shared_locks => ("signalfd-shared-locks", "signalfd"),
         signalfd_threads => ("signalfd-threads", "signalfd"),
         stale_code => ("stale-code", "stale-code"),
+        // Mounts tmpfs, proc, sysfs and bpf (CAP_SYS_ADMIN).
+        superblock_flags => ("superblock-flags", "superblock-flags", root),
         // Who may use a file of /proc/sys, and writes past RLIMIT_FSIZE; makes a
         // network namespace (CAP_SYS_ADMIN) for the files of /proc/sys/net.
         sysctl_access => ("sysctl-access", "sysctl-access", root),

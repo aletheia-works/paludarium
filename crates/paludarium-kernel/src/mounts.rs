@@ -1193,34 +1193,21 @@ fn remount(
     Ok(0)
 }
 
-/// `shmem_reconfigure` of the kernel's own devtmpfs as `asked` asks, its
-/// superblock flags made from the old ones by `sb_flags`: a tmpfs mounted
-/// with no limits, whose names root adds use none of them.
-fn devtmpfs_reconfigured(
-    c: &Context<'_>,
-    asked: &Tmpfs,
-    sb_flags: impl FnOnce(u64) -> u64,
-) -> Result<(), Refused> {
+/// `shmem_reconfigure` of the kernel's own devtmpfs as `asked` asks, a
+/// tmpfs mounted with no limits, whose names root adds use none of them. A
+/// new mount of it does this too (`devtmpfs_get_tree`), whose options leave
+/// the superblock's flags as they are, `ro` too.
+fn devtmpfs_reconfigured(c: &Context<'_>, asked: &Tmpfs) -> Result<(), Refused> {
     let mut dev = c
         .files
         .dev_super
+        .settings
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     if let Some(old) = dev.parsed.downcast_ref::<Tmpfs>() {
-        let mut new = old.reconfigured(asked, 0, 0)?;
-        new.sb_flags = sb_flags(old.sb_flags);
-        *dev = new.settings();
+        *dev = old.reconfigured(asked, 0, 0)?.settings();
     }
     Ok(())
-}
-
-/// `devtmpfs_get_tree`'s reconfigure of the kernel's own devtmpfs with the
-/// options `asked` of a new mount of it: its superblock flags kept but for
-/// the options' own `ro` or `rw`.
-fn devtmpfs_again(c: &Context<'_>, asked: &Tmpfs) -> Result<(), Refused> {
-    devtmpfs_reconfigured(c, asked, |old| {
-        (old | asked.sb_set) & !asked.sb_clear & MS_RMT_MASK | old & !MS_RMT_MASK
-    })
 }
 
 /// `do_new_mount` of type devtmpfs, which mounts the kernel's own devtmpfs
@@ -1228,8 +1215,7 @@ fn devtmpfs_again(c: &Context<'_>, asked: &Tmpfs) -> Result<(), Refused> {
 /// tmpfs takes them, then CAP_SYS_ADMIN in the first user namespace
 /// (`mount_capable`, as the type is not `FS_USERNS_MOUNT`, `EPERM`), then
 /// the one superblock reconfigured with them as a remount of `/dev` would
-/// be (`shmem_reconfigure`, its flags kept but for the options' own `ro` or
-/// `rw`), then the mount on the target with the flags `mount_flags`
+/// be (`shmem_reconfigure`), its flags kept, then the mount on the target with the flags `mount_flags`
 /// ([`lock_mount`], `check_mnt`, `ENOTDIR` for a target that is no
 /// directory). The superblock flags the call gives are those of a context
 /// that mounts nothing new, and change nothing.
@@ -1251,7 +1237,7 @@ fn new_devtmpfs(
     if !c.process.credentials.capable(CAP_SYS_ADMIN) {
         return Err(Errno::EPERM);
     }
-    devtmpfs_again(c, &asked)?;
+    devtmpfs_reconfigured(c, &asked)?;
     lock_mount(refused)?;
     if !check_mnt(c, ns) {
         return Err(Errno::EINVAL);
@@ -1261,9 +1247,10 @@ fn new_devtmpfs(
     }
     let root = crate::files::devtmpfs_root(c, mount_flags)?;
     let source = source.unwrap_or_else(|| b"none".to_vec());
+    let superblock = &c.files.dev_super.superblock;
     c.files
         .namespaced()
-        .mount_generated_again(target, root, source, 0, false)?;
+        .mount_generated_super(target, root, superblock, source, 0)?;
     Ok(0)
 }
 
@@ -1282,24 +1269,19 @@ fn reconfigure_superblock(
     flags: Option<u32>,
 ) -> Result<(), Refused> {
     let mut message = String::new();
+    let common = |old: u64| common_flags(old & !mask | requested & mask);
     c.files
         .namespaced()
-        .reconfigure(found.id, read_only, flags, &mut |old| {
+        .reconfigure(found.id, read_only, flags, Some(&common), &mut |old| {
             let Some((settings, used, files)) = old else {
                 // devtmpfs, a tmpfs the kernel mounted with no limits, whose
                 // names root adds use none of them.
                 if found.kind == DEVTMPFS {
-                    devtmpfs_reconfigured(c, asked, |old| old & !mask | requested & mask).map_err(
-                        |refused| {
-                            message = refused.message;
-                            refused.errno
-                        },
-                    )?;
+                    devtmpfs_reconfigured(c, asked).map_err(|refused| {
+                        message = refused.message;
+                        refused.errno
+                    })?;
                     return Ok(None);
-                }
-                if let Some(shared) = &found.generated {
-                    let old = shared.common().flags;
-                    shared.set_common(common_flags(old & !mask | requested & mask));
                 }
                 let proc_super = found.kept.as_ref().and_then(crate::proc_mounts::Super::of);
                 if let (Some(proc), Some(proc_super)) = (proc, proc_super) {
@@ -1314,19 +1296,13 @@ fn reconfigure_superblock(
                 return Ok(None);
             };
             // A BPF file system's superblock changes its flags alone.
-            if let Some(old) = settings.parsed.downcast_ref::<bpffs::Bpffs>() {
-                let mut new = old.clone();
-                new.sb_flags = old.sb_flags & !mask | requested & mask;
-                return Ok(Some(new.settings()));
-            }
             let Some(old) = settings.parsed.downcast_ref::<Tmpfs>() else {
                 return Ok(None);
             };
-            let mut new = old.reconfigured(asked, used, files).map_err(|refused| {
+            let new = old.reconfigured(asked, used, files).map_err(|refused| {
                 message = refused.message;
                 refused.errno
             })?;
-            new.sb_flags = old.sb_flags & !mask | requested & mask;
             Ok(Some(new.settings()))
         })
         .map_err(|errno| Refused { errno, message })
@@ -1456,8 +1432,6 @@ struct Tmpfs {
     sb_clear: u64,
     /// The source, from the call or a `source` option (`fc->source`).
     source: Option<Vec<u8>>,
-    /// The superblock's flags once mounted (`s_flags`).
-    sb_flags: u64,
 }
 /// `totalram_pages()`: the memory `sysinfo` reports, in pages.
 const RAM_PAGES: u64 = paludarium_vfs::MEMORY_BYTES / PAGE;
@@ -1562,7 +1536,6 @@ impl Tmpfs {
             sb_set: 0,
             sb_clear: 0,
             source,
-            sb_flags: 0,
         }
     }
     /// A common superblock flag (`vfs_parse_sb_flag`), if `key` is one.
@@ -1800,7 +1773,6 @@ impl Tmpfs {
         Settings {
             blocks: self.blocks.unwrap_or(DEFAULT_BLOCKS),
             inodes: self.inodes.unwrap_or(DEFAULT_INODES),
-            common_options: common_options(self.sb_flags),
             super_options: self.shown(),
             parsed: Arc::new(self),
             show: None,
@@ -1938,11 +1910,26 @@ fn new_bpffs(
 const DEVTMPFS: &str = "devtmpfs";
 /// [`DEVTMPFS`] as `fsopen` is given it.
 const DEVTMPFS_NAME: &[u8] = DEVTMPFS.as_bytes();
+/// The machine's devtmpfs, which every mount of the type shows: its
+/// superblock, and its tmpfs settings, which a remount changes too.
+#[derive(Debug)]
+pub(crate) struct DevSuper {
+    pub(crate) superblock: paludarium_vfs::GeneratedSuper,
+    settings: std::sync::Mutex<Settings>,
+}
+impl DevSuper {
+    pub(crate) fn new(superblock: paludarium_vfs::GeneratedSuper) -> Self {
+        Self {
+            superblock,
+            settings: std::sync::Mutex::new(devtmpfs_settings()),
+        }
+    }
+}
 /// The tmpfs settings of the devtmpfs the kernel mounts while it starts
 /// (`devtmpfs_init`, a kernel mount of a tmpfs with `mode=0755`): no size
 /// and no inode limit, as `shmem_fill_super` leaves them for a kernel
 /// mount, and 32-bit inode numbers.
-pub(crate) fn devtmpfs_settings() -> Settings {
+fn devtmpfs_settings() -> Settings {
     Tmpfs {
         blocks: Some(0),
         inodes: Some(0),
@@ -1959,7 +1946,6 @@ pub(crate) fn devtmpfs_settings() -> Settings {
         sb_set: 0,
         sb_clear: 0,
         source: None,
-        sb_flags: 0,
     }
     .settings()
 }
@@ -1989,7 +1975,6 @@ pub(crate) fn device_shm(
         sb_set: 0,
         sb_clear: 0,
         source: None,
-        sb_flags: 0,
     };
     let now = clock().unwrap_or(0);
     let fs = MemFs::with_clock(clock);
@@ -2002,6 +1987,7 @@ pub(crate) fn device_shm(
         fs,
         settings: options.settings(),
         read_only: false,
+        common: common_flags(0),
         flags: mnt::NOSUID | mnt::NODEV,
         source: b"tmpfs".to_vec(),
         owner: None,
@@ -2018,7 +2004,7 @@ fn built_tmpfs(
     mount_flags: u32,
 ) -> Result<NewTmpfs, Errno> {
     let creds = &c.process.credentials;
-    options.sb_flags = (sb_flags | options.sb_set) & !options.sb_clear;
+    let sb_flags = (sb_flags | options.sb_set) & !options.sb_clear;
     let host = Arc::clone(c.shared_host);
     let fs = MemFs::with_clock(Arc::new(move || host.clock(ClockId::Realtime)));
     fs.mark_shmem();
@@ -2029,10 +2015,11 @@ fn built_tmpfs(
     fs.set_owner(b"/", true, Some(options.uid), Some(options.gid))?;
     let now = c.host.clock(ClockId::Realtime)?;
     fs.set_times(b"/", true, None, Some(i128::from(now)))?;
-    let read_only = options.sb_flags & MS_RDONLY != 0;
+    let read_only = sb_flags & MS_RDONLY != 0;
     let source = options.source.take().unwrap_or_else(|| b"none".to_vec());
     Ok(NewTmpfs {
         fs,
+        common: common_flags(sb_flags),
         settings: options.settings(),
         read_only,
         flags: mount_flags,
@@ -2112,7 +2099,7 @@ fn umount(c: &mut Context<'_>, ptr: u64, flags: u64) -> Result<u64, Errno> {
         // `do_umount_root`: its superblock is remounted read-only, the
         // rest as it was (`EBUSY` with a file open for writing on it).
         if !found.read_only.superblock {
-            namespaced.reconfigure(found.id, true, None, &mut |old| {
+            namespaced.reconfigure(found.id, true, None, None, &mut |old| {
                 Ok(old.map(|(settings, ..)| settings.clone()))
             })?;
         }

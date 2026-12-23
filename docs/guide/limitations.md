@@ -2059,6 +2059,7 @@ still follow 7.0 and are moving to master
   before them pass, any other mount on or a move of the generated `/proc` or
   `/dev` (or a file in them, but for `/dev/shm`, the names root made in
   `/dev` and what is below these),
+  a remount of `/dev/pts` or `/dev/mqueue` (in progress; Linux 7.4 takes it),
   `pidns` on a new proc file system, `open_tree`'s copy
   of a link itself in `/proc` or `/dev`
   (`AT_SYMLINK_NOFOLLOW`), and a namespace with `/proc` or `/dev` as its
@@ -2132,11 +2133,10 @@ still follow 7.0 and are moving to master
   Linux checks them (a remount that turns on `noswap` or quotas, or
   changes a quota limit, is `EINVAL`) and shown, but do nothing, and
   `casefold` and `strict_encoding` are `EINVAL`, as from a
-  kernel without `CONFIG_UNICODE`. `statfs`'s `f_flags` leaves out
-  `ST_SYNCHRONOUS` and `ST_MANDLOCK`. A remount read-only is not refused
+  kernel without `CONFIG_UNICODE`. A remount read-only is not refused
   for a file that is unlinked but still open (Linux's `s_remove_count`).
-  A remount of a mount from start-up changes only whether its superblock
-  is read-only: a `hostfs` one takes no option but the common ones
+  A remount of a mount from start-up changes only its superblock's common
+  flags: a `hostfs` one takes no option but the common ones
   (`EINVAL`), and the root's tmpfs options are checked but keep nothing.
   A descriptor's mount, for `EROFS` of `fchmod`, `fchown`, `futimens`,
   `fsetxattr` and the like, is found by the path it was opened at, and for

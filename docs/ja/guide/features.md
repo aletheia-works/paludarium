@@ -3126,7 +3126,8 @@ io_uring に登録した personality と、ワーカーに渡した要求も資�
   `ENOTDIR`、`ELOOP`、`EACCES`）、`MS_NOUSER` は `EINVAL`、ファイルへのアクセスを扱う
   Landlock のドメインは `EPERM` で、マウント名前空間に対する `CAP_SYS_ADMIN` が要ります
   （`EPERM`）。新しいマウントには、型（`EINVAL`）が `tmpfs`、`bpf`（BPF ファイルシステム、
-  後述）、`proc`（proc ファイルシステム、後述）のどれかであること（ほかは `ENODEV`）、
+  後述）、`proc`（proc ファイルシステム、後述）、`sysfs`、`devtmpfs`（カーネル自身の
+  もの。どちらも後述）のどれかであること（ほかは `ENODEV`）、
   tmpfs が受け取るオプション（ほかのもの、種類の違う値は `EINVAL`。`size`、`nr_blocks`、
   `nr_inodes`、`mode`、`uid`、`gid`、`huge`、`mpol`、`inode32`、`inode64`、`noswap`、
   クォータのもの、共通の `sync`、`dirsync`、`lazytime`、`mand` とその反対）、呼び出し元の
@@ -3292,7 +3293,9 @@ io_uring に登録した personality と、ワーカーに渡した要求も資�
   `EINVAL` です。型 `devtmpfs` の新しいマウントは、Linux の `devtmpfs_get_tree` と同じく
   そのスーパーブロックをもう一度マウントします。`/dev` のデバイスとファイルを持ち、mountinfo
   には渡したソースが出ます。オプションは `/dev` のマウントし直しと同じくスーパーブロックを
-  設定し直し、最初のユーザー名前空間での `CAP_SYS_ADMIN` が要ります（オプションを読んだあとで
+  設定し直しますが、共通のフラグ（`ro`、`sync`、`mand`）はそのままです。どのマウントでも、
+  マウントし直せばそのフラグがすべてのマウントで変わります。別のマウントのルートの上には
+  `EBUSY` でマウントできず、最初のユーザー名前空間での `CAP_SYS_ADMIN` が要ります（オプションを読んだあとで
   `EPERM`）。`fsopen("devtmpfs")` も同じくそのコンテキストを作り、`FSCONFIG_CMD_CREATE` で
   スーパーブロックを設定し直し、`fsmount` でもう一度マウントします。`FSMOUNT_NAMESPACE` を付ければ
   新しいマウント名前空間のルートとしてマウントします。
@@ -3362,8 +3365,10 @@ io_uring に登録した personality と、ワーカーに渡した要求も資�
   ディレクトリ、シンボリックリンクに書くことも許可を確かめる前に断ります
   （`sb_permission`）。`statfs` の `f_flags` は、`flags_by_mnt` と同じくマウントの
   フラグ（`ST_RDONLY`、`ST_NOSUID`、`ST_NODEV`、`ST_NOEXEC`、`ST_NOATIME`、
-  `ST_NODIRATIME`、`ST_RELATIME`）を返します。`/proc` と `/dev` では Linux がそれを
-  マウントするときのフラグです。`/proc` と `/dev/mqueue` は `nosuid`・`nodev`・
+  `ST_NODIRATIME`、`ST_RELATIME`）を返し、`flags_by_sb` と同じくスーパーブロックの
+  `sync` と `mand`（`ST_SYNCHRONOUS`、`ST_MANDLOCK`）も、どのマウントで付けたかに
+  よらず返します。`/proc` と `/dev` は、Linux がそれをマウントするときのフラグで
+  始まります。`/proc` と `/dev/mqueue` は `nosuid`・`nodev`・
   `noexec`・`relatime`、`/dev/pts` は `nosuid`・`noexec`・`relatime`、ほかの `/dev`
   （devtmpfs）は systemd がマウントするのと同じく `nosuid`・`noexec`・`relatime` です。
   `/dev/shm` は、systemd がマウントするのと同じく、起動したときから `/dev` の上にある
@@ -3517,7 +3522,9 @@ io_uring に登録した personality と、ワーカーに渡した要求も資�
   （マウントのルートでなければ `EINVAL`）、その `FSCONFIG_CMD_RECONFIGURE` は、名前を挙げた
   フラグと tmpfs のオプションを `MS_REMOUNT` と同じく変えます（スーパーブロックの
   ユーザー名前空間に対する `CAP_SYS_ADMIN` がなければ `EPERM` で、コンテキストは失敗した状態になり、
-  それからは `EBUSY` です）。
+  それからは `EBUSY` です）。`fsmount` や前の設定し直しより前に渡したフラグは、名前を挙げた
+  ことだけが残り、値は残りません。そのため次の設定し直しは、渡し直さなかったもの（`sync`）を
+  消し、`dirsync` を渡していれば `EINVAL` です。
 
 - `mount_setattr`（Linux master のもの）は、フラグ（`EINVAL`）、次に
   `struct mount_attr`（1 ページを超えるか、その後ろに 0 でないバイトがあれば `E2BIG`、

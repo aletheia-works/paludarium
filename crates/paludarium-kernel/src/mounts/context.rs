@@ -15,7 +15,8 @@ use super::procfs::{self, Procfs};
 use super::sysfs::{self, Sysfs};
 use super::{
     AT_FDCWD, CAP_SYS_ADMIN, MS_RDONLY, MS_RMT_MASK, O_CLOEXEC, O_NOFOLLOW, O_PATH, Refused, Tmpfs,
-    Value, built_tmpfs, may_mount, outcome, over_superblock, reconfigure_superblock, user_string,
+    Value, built_tmpfs, common_flag, may_mount, outcome, over_superblock, reconfigure_superblock,
+    user_string,
 };
 use crate::syscalls::{Context, Outcome};
 
@@ -128,6 +129,10 @@ struct State {
     /// It has a superblock (`fc->root`): from `FSCONFIG_CMD_CREATE` on, or
     /// from `fspick`.
     root: bool,
+    /// The common flags its parameters set or cleared so far. `fsmount` and
+    /// a reconfiguration forget which it was and not that they were named,
+    /// so a later reconfiguration clears those not set again.
+    named: u64,
     /// The messages not read yet, oldest first, each as `read` gives it.
     log: VecDeque<Vec<u8>>,
 }
@@ -145,6 +150,7 @@ impl FsContext {
                 phase,
                 purpose,
                 root,
+                named: 0,
                 log: VecDeque::new(),
             }),
             status: AtomicU32::new(O_RDWR),
@@ -483,7 +489,12 @@ fn fsconfig(c: &mut Context<'_>, a: [u64; 6]) -> Result<u64, Errno> {
                 }
             };
             match parsed {
-                Ok(()) => Ok(0),
+                Ok(()) => {
+                    if let Some((set, clear)) = common_flag(&key) {
+                        state.named |= set | clear;
+                    }
+                    Ok(0)
+                }
                 Err(refused) => {
                     state.log(&refused);
                     Err(refused.errno)
@@ -548,7 +559,7 @@ fn create(c: &Context<'_>, state: &mut State, exclusive: bool) -> Result<u64, Er
         // Its options reconfigure the one superblock, whose message a
         // refusal logs.
         Options::Dev(options) => {
-            super::devtmpfs_again(c, options).map(|()| Made::Dev(options.clone()))
+            super::devtmpfs_reconfigured(c, options).map(|()| Made::Dev(options.clone()))
         }
     };
     match built {
@@ -591,7 +602,7 @@ fn reconfigure(c: &Context<'_>, state: &mut State) -> Result<u64, Errno> {
     }
     let asked = (**asked).clone();
     let proc = (found.kind == procfs::KIND).then(|| (**proc).clone());
-    let result = changed(c, &found, &asked, proc.as_ref());
+    let result = changed(c, &found, &asked, state.named, proc.as_ref());
     match result {
         Ok(()) => {
             state.phase = Phase::AwaitingReconf;
@@ -605,15 +616,15 @@ fn reconfigure(c: &Context<'_>, state: &mut State) -> Result<u64, Errno> {
     }
 }
 
-/// `reconfigure_super` of `found`'s superblock with the flags `asked`
-/// named, and its options (a proc file system's in `proc`).
+/// `reconfigure_super` of `found`'s superblock with the flags `asked` sets
+/// of those `mask` has, and its options (a proc file system's in `proc`).
 fn changed(
     c: &Context<'_>,
     found: &Target,
     asked: &Tmpfs,
+    mask: u64,
     proc: Option<&Procfs>,
 ) -> Result<(), Refused> {
-    let mask = asked.sb_set | asked.sb_clear;
     if mask & !MS_RMT_MASK != 0 {
         return Err(Errno::EINVAL.into());
     }
@@ -748,12 +759,13 @@ fn fsmount(c: &mut Context<'_>, fd: u64, flags: u64, attrs: u64) -> Result<u64, 
             // `vfs_create_mount` failing leaves Linux's context.
             let source = options.source.clone().unwrap_or_else(|| b"none".to_vec());
             let mounted = crate::files::devtmpfs_root(c, mount_flags).and_then(|root| {
+                let superblock = &c.files.dev_super.superblock;
                 c.files
                     .namespaced()
-                    .mount_detached_generated_again(root, source, 0, false)
+                    .mount_detached_generated_super(root, superblock, source, 0)
             });
             match mounted {
-                Ok((point, pin, id, _)) => (point, pin, id),
+                Ok(made) => made,
                 Err(errno) => {
                     *made = Some(Made::Dev(options));
                     return Err(errno);

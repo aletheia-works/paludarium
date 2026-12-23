@@ -804,3 +804,44 @@ fn fsmount_s_context_reconfigures_after_its_namespace_ended() {
     assert_eq!(e.fsconfig(context, 0, Some("ro"), None), 0);
     assert_eq!(e.fsconfig(context, 7, None, None), 0);
 }
+
+/// A context keeps which flags it named, not that they were set, once
+/// `fsmount` or a reconfiguration is done: the next reconfiguration clears
+/// those not set again, and one named that a remount does not change
+/// (`dirsync`) refuses it (Linux 7.4's results).
+#[test]
+fn a_context_clears_the_flags_it_named_before() {
+    const MOVE_MOUNT: u64 = 429;
+    // The superblock's options in mountinfo's last line, but tmpfs's own.
+    fn shown(e: &mut Env) -> String {
+        let info = e.whole("/proc/self/mountinfo");
+        let line = info.lines().last().unwrap();
+        assert!(line.contains(" /tmp "), "{line}");
+        let options = line.rsplit(' ').next().unwrap();
+        options.trim_end_matches(",inode64").to_owned()
+    }
+    for kind in ["tmpfs", "proc", "bpf"] {
+        for first in ["sync", "ro", "nomand", "dirsync"] {
+            let label = format!("{kind} {first}");
+            let mut e = Env::new();
+            let name = e.put(kind);
+            let fd = e.call(FSOPEN, [name, 0, 0, 0, 0, 0]);
+            assert_eq!(e.fsconfig(fd, 0, Some(first), None), 0, "{label}");
+            assert_eq!(e.fsconfig(fd, 6, None, None), 0, "{label}");
+            let mount = e.fsmount(fd, 0, 0) as u64;
+            let (empty, at) = (e.put(""), e.put("/tmp"));
+            let moved = e.call(MOVE_MOUNT, [mount, empty, AT_FDCWD, at, 4, 0]);
+            assert_eq!(moved, 0, "{label}");
+            assert_eq!(e.fsconfig(fd, 0, Some("mand"), None), 0, "{label}");
+            if first == "dirsync" {
+                assert_eq!(e.fsconfig(fd, 7, None, None), -22, "{label}");
+                assert_eq!(shown(&mut e), "rw,dirsync", "{label}");
+                continue;
+            }
+            assert_eq!(e.fsconfig(fd, 7, None, None), 0, "{label}");
+            assert_eq!(shown(&mut e), "rw,mand", "{label}");
+            assert_eq!(e.fsconfig(fd, 7, None, None), 0, "{label}");
+            assert_eq!(shown(&mut e), "rw", "{label}");
+        }
+    }
+}

@@ -78,7 +78,8 @@ pub struct CommonFlags {
 }
 /// The superblock of a file system the kernel generates the files of, which
 /// any number of mounts show ([`NamespacedFs::mount_generated_super`]): a
-/// sysfs's, one for each network namespace it is mounted in. A remount of
+/// sysfs's, one for each network namespace it is mounted in, and the one
+/// devtmpfs's. A remount of
 /// one mount changes it for all of them. Its mounts, the files open on them
 /// and whoever has one of these keep it.
 #[derive(Clone)]
@@ -87,7 +88,8 @@ impl GeneratedSuper {
     fn new(numbers: &Arc<Numbers>, read_only: bool, common: CommonFlags) -> Self {
         Self(Arc::new(SuperState {
             read_only: AtomicBool::new(read_only),
-            common: Mutex::new(common),
+            common: AtomicU64::new(common.flags),
+            shown: Mutex::new(common.shown),
             device: Some(SuperDevice {
                 minor: Numbers::take(&numbers.minors, 1),
                 numbers: Arc::clone(numbers),
@@ -104,14 +106,6 @@ impl GeneratedSuper {
     pub fn device(&self) -> u64 {
         let minor = self.0.device.as_ref().map_or(0, |device| device.minor);
         minor & 0xff | (minor & !0xff) << 12
-    }
-    /// Its flags but whether it is read-only.
-    #[must_use]
-    pub fn common(&self) -> CommonFlags {
-        lock(&self.0.common).clone()
-    }
-    pub fn set_common(&self, common: CommonFlags) {
-        *lock(&self.0.common) = common;
     }
     /// One that does not keep it.
     #[must_use]
@@ -170,6 +164,8 @@ pub struct GeneratedAt {
     pub flags: u32,
     pub read_only: bool,
     pub kernel_own: bool,
+    /// Its superblock's other flags ([`CommonFlags::flags`]).
+    pub common: u64,
     /// Whether the mount's file system holds names the kernel does not
     /// make ([`GeneratedSource::backing`]) away from where the kernel has
     /// its own: a walk finds those in it as in any other file system.
@@ -592,7 +588,8 @@ impl NamespacedFs {
     /// superblock with a device of its own, as `proc_get_tree` makes one
     /// every time, which it gives as its
     /// [`GeneratedSource::instance`] and returns. The device stays taken.
-    /// With `read_only` the superblock is.
+    /// With `read_only` the superblock is, and `common` are its other
+    /// flags.
     pub fn mount_generated(
         &self,
         path: &[u8],
@@ -600,26 +597,14 @@ impl NamespacedFs {
         from: Vec<u8>,
         locks: u32,
         read_only: bool,
+        common: CommonFlags,
     ) -> Result<u64, Errno> {
         let minor = Numbers::take(&self.table.numbers.minors, 1);
         source.device = minor & 0xff | (minor & !0xff) << 12;
         source.instance = source.device;
-        self.mount_generated_again(path, source, from, locks, read_only)
-    }
-    /// [`Self::mount_generated`] of a file system the kernel generates that
-    /// is there already, with the device `source` has (`mount -t devtmpfs`,
-    /// a new mount of the kernel's own devtmpfs, `devtmpfs_get_tree`), which
-    /// it returns.
-    pub fn mount_generated_again(
-        &self,
-        path: &[u8],
-        source: GeneratedSource,
-        from: Vec<u8>,
-        locks: u32,
-        read_only: bool,
-    ) -> Result<u64, Errno> {
         let device = source.device;
-        self.graft_generated(path, source, from, locks, SuperState::new(read_only))?;
+        let state = SuperState::new(read_only, common);
+        self.graft_generated(path, source, from, locks, state)?;
         Ok(device)
     }
     /// A superblock for [`Self::mount_generated_super`], read-only with
@@ -631,7 +616,7 @@ impl NamespacedFs {
     }
     /// [`Self::mount_generated`] of a file system the kernel generates whose
     /// superblock `superblock` other mounts may show already (`mount -t
-    /// sysfs`), with its device: `EBUSY` on the root of a mount of the same
+    /// sysfs`, or `devtmpfs`), with its device: `EBUSY` on the root of a mount of the same
     /// superblock, also one that came there since the call began, before
     /// `ENOTDIR`.
     pub fn mount_generated_super(
@@ -694,32 +679,21 @@ impl NamespacedFs {
     /// its own, as [`Self::mount_detached`] makes one, showing `from` as its
     /// source and keeping the flags' locks `locks`; a new superblock with a
     /// device of its own, as [`Self::mount_generated`] gives one, read-only
-    /// with `read_only`. Its path,
-    /// the pin that keeps it, its ID and its device.
+    /// with `read_only` and with the other flags `common`. Its path, the pin
+    /// that keeps it, its ID and its device.
     pub fn mount_detached_generated(
         &self,
         mut source: GeneratedSource,
         from: Vec<u8>,
         locks: u32,
         read_only: bool,
+        common: CommonFlags,
     ) -> Result<(Vec<u8>, MountPin, u64, u64), Errno> {
         let minor = Numbers::take(&self.table.numbers.minors, 1);
         source.device = minor & 0xff | (minor & !0xff) << 12;
         source.instance = source.device;
-        self.mount_detached_generated_again(source, from, locks, read_only)
-    }
-    /// [`Self::mount_detached_generated`] of a file system the kernel
-    /// generates that is there already, with the device `source` has
-    /// (`fsmount` of a devtmpfs context, `devtmpfs_get_tree`).
-    pub fn mount_detached_generated_again(
-        &self,
-        source: GeneratedSource,
-        from: Vec<u8>,
-        locks: u32,
-        read_only: bool,
-    ) -> Result<(Vec<u8>, MountPin, u64, u64), Errno> {
         let device = source.device;
-        let state = SuperState::new(read_only);
+        let state = SuperState::new(read_only, common);
         let (point, pin, id) = self.detached_generated(source, from, locks, state)?;
         Ok((point, pin, id, device))
     }
@@ -814,13 +788,14 @@ impl NamespacedFs {
     ///
     /// Each is a superblock with a device of its own, the lowest minors
     /// free after the boot mounts', in the order a machine makes them: the
-    /// devtmpfs the kernel mounts while it starts, then sysfs (whose
+    /// devtmpfs the kernel mounts while it starts (`dev_super`, which takes
+    /// its device first), then sysfs (whose
     /// superblock `sys` is given), proc, devpts, the tmpfs on `/dev/shm` and mqueue, as
     /// systemd mounts them.
     pub fn mount_devices(
         &self,
         mut proc: GeneratedSource,
-        mut devices: GeneratedSource,
+        (mut devices, dev_super): (GeneratedSource, &GeneratedSuper),
         [mut pts, mut queues]: [GeneratedSource; 2],
         shm: NewTmpfs,
         sys: impl FnOnce(GeneratedSuper) -> GeneratedSource,
@@ -831,7 +806,7 @@ impl NamespacedFs {
         }
         let minors = &self.table.numbers.minors;
         let device = |minor: u64| minor & 0xff | (minor & !0xff) << 12;
-        devices.device = device(Numbers::take(minors, 1));
+        devices.device = dev_super.device();
         let sys_super = self.generated_super(false, CommonFlags::default());
         let mut sys = sys(sys_super.clone());
         sys.device = sys_super.device();
@@ -844,7 +819,8 @@ impl NamespacedFs {
         let (parent, point) = on_boot(&proc);
         let proc = self.generated_entry(proc, parent, point, (0, 0), Arc::default());
         let (parent, point) = on_boot(&devices);
-        let devices = self.generated_entry(devices, parent, point.clone(), (0, 0), Arc::default());
+        let state = Arc::clone(&dev_super.0);
+        let devices = self.generated_entry(devices, parent, point.clone(), (0, 0), state);
         let point = pts.machine_path(b"/");
         let pts = self.generated_entry(pts, devices.id(), point, (0, 0), Arc::default());
         let shm = self.new_entry(shm, devices.id(), joined(&devices.point, b"/shm"));
@@ -894,6 +870,7 @@ impl NamespacedFs {
                 flags: e.flags,
                 read_only: e.read_only().mount,
                 kernel_own: fs.0.shallow,
+                common: e.token.state.common.load(Ordering::SeqCst),
                 backed: fs.0.backing.is_some() && !fs.0.shallow,
             }),
             _ => None,

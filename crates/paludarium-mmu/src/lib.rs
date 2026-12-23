@@ -1903,10 +1903,21 @@ impl FrameData {
 
     #[inline]
     fn write_words(&self, offset: usize, data: &[u8], piece: impl Fn(&AtomicU64, u64, u64)) {
+        // Before each piece but the first, so that a test can come between.
+        #[cfg(test)]
+        let stall = |at: usize| {
+            if at > offset
+                && let Some(stall) = WORD_STALL.get()
+            {
+                std::thread::sleep(stall);
+            }
+        };
         let part = |at: usize, bytes: &[u8]| {
             if bytes.is_empty() {
                 return;
             }
+            #[cfg(test)]
+            stall(at);
             let shift = 8 * (at % WORD_BYTES);
             let value = bytes
                 .iter()
@@ -1925,11 +1936,7 @@ impl FrameData {
         let (whole, tail) = left.as_chunks::<WORD_BYTES>();
         for bytes in whole {
             #[cfg(test)]
-            if at > offset
-                && let Some(stall) = WORD_STALL.get()
-            {
-                std::thread::sleep(stall);
-            }
+            stall(at);
             self.words[at / WORD_BYTES].store(u64::from_le_bytes(*bytes), Ordering::Release);
             at += WORD_BYTES;
         }
@@ -13237,22 +13244,29 @@ mod tests {
     }
 
     #[test]
-    fn writes_of_16_bytes_from_two_threads_leave_one_of_them_whole() {
-        let frame = frame_of(&[]);
-        std::thread::scope(|scope| {
-            let slow = scope.spawn(|| {
-                WORD_STALL.set(Some(std::time::Duration::from_millis(100)));
-                frame.write(16, &[0xaa; 16]);
+    fn writes_of_several_words_from_two_threads_leave_one_of_them_whole() {
+        // Two whole words, the pieces of two, and a whole word between two
+        // pieces.
+        for (offset, len) in [(16, 16), (20, 8), (20, 16)] {
+            let frame = frame_of(&[]);
+            std::thread::scope(|scope| {
+                let slow = scope.spawn(|| {
+                    WORD_STALL.set(Some(std::time::Duration::from_millis(100)));
+                    frame.write(offset, &vec![0xaa; len]);
+                });
+                // While the slow write waits between its pieces, unless it
+                // waits for this one first.
+                std::thread::sleep(std::time::Duration::from_millis(30));
+                frame.write(offset, &vec![0x55; len]);
+                slow.join().unwrap();
             });
-            // While the slow write waits between its words, unless it waits
-            // for this one first.
-            std::thread::sleep(std::time::Duration::from_millis(30));
-            frame.write(16, &[0x55; 16]);
-            slow.join().unwrap();
-        });
-        let mut value = [0; 16];
-        frame.read(16, &mut value);
-        assert!(value == [0xaa; 16] || value == [0x55; 16], "{value:?}");
+            let mut value = vec![0; len];
+            frame.read(offset, &mut value);
+            assert!(
+                value == vec![0xaa; len] || value == vec![0x55; len],
+                "{offset}+{len}: {value:x?}"
+            );
+        }
     }
 
     #[test]

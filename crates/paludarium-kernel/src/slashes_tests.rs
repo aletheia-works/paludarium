@@ -1,0 +1,122 @@
+//! Paths with more than one slash in a row, which name what the path with
+//! one names.
+#![allow(clippy::unwrap_used)]
+use crate::nosymfollow_tests::Env;
+use paludarium_types::GuestAddr;
+
+const OUT: u64 = 0x60_4000;
+const OPEN: u64 = 2;
+const CLOSE: u64 = 3;
+const FSTAT: u64 = 5;
+const LSTAT: u64 = 6;
+
+/// The device and inode a `stat` call wrote.
+fn written(e: &Env) -> (u64, u64) {
+    let word = |at| e.m.read_u64(GuestAddr(OUT + at)).unwrap();
+    (word(0), word(8))
+}
+/// What calls on `path` give: an open's result (0 for a descriptor), and
+/// the status with the file's place.
+fn seen(e: &mut Env, path: &str) -> Vec<(i64, u64, u64)> {
+    let mut all = Vec::new();
+    let fd = e.on(OPEN, path, [0, 0]);
+    if fd >= 0 {
+        assert_eq!(e.call(FSTAT, [fd as u64, OUT, 0, 0, 0]), 0);
+        assert_eq!(e.call(CLOSE, [fd as u64, 0, 0, 0, 0]), 0);
+        let (device, inode) = written(e);
+        all.push((0, device, inode));
+    } else {
+        all.push((fd, 0, 0));
+    }
+    // stat, lstat, access, readlink, chdir, statfs, listxattr.
+    for (n, rest) in [
+        (4, [OUT, 0]),
+        (LSTAT, [OUT, 0]),
+        (21, [4, 0]),
+        (89, [OUT, 100]),
+        (80, [0, 0]),
+        (137, [OUT, 0]),
+        (194, [0, 0]),
+    ] {
+        let got = e.on(n, path, rest);
+        let (device, inode) = if got == 0 && (n == 4 || n == LSTAT) {
+            written(e)
+        } else {
+            (0, 0)
+        };
+        all.push((got, device, inode));
+        assert_eq!(e.on(80, "/", [0, 0]), 0);
+    }
+    all
+}
+#[test]
+fn more_slashes_in_a_row_are_one() {
+    let mut e = Env::new();
+    let null = e.on(OPEN, "/dev/null", [0, 0]);
+    assert_eq!(e.two(88, "/proc//sysvipc//msg", "/tmp/to"), 0);
+    let link = format!("/proc/self/fd/{null}");
+    let mut wrong = Vec::new();
+    for (odd, plain) in [
+        ("//proc/version".to_string(), "/proc/version"),
+        ("/proc//version".to_string(), "/proc/version"),
+        ("/proc///version".to_string(), "/proc/version"),
+        ("/proc/version//".to_string(), "/proc/version/"),
+        ("/proc//".to_string(), "/proc/"),
+        ("/proc/sysvipc//msg".to_string(), "/proc/sysvipc/msg"),
+        ("/proc//sysvipc//".to_string(), "/proc/sysvipc/"),
+        ("/tmp/to".to_string(), "/tmp/to"),
+        ("/proc//self".to_string(), "/proc/self"),
+        ("/proc//self//status".to_string(), "/proc/self/status"),
+        ("/proc//self//fd".to_string(), "/proc/self/fd"),
+        (format!("/proc/self//fd//{null}"), &link[..]),
+        ("/proc//self//cwd".to_string(), "/proc/self/cwd"),
+        ("/proc//net//tcp".to_string(), "/proc/net/tcp"),
+        ("/proc//mounts".to_string(), "/proc/mounts"),
+        (
+            "/proc//sys//kernel//ostype".to_string(),
+            "/proc/sys/kernel/ostype",
+        ),
+        ("/dev//null".to_string(), "/dev/null"),
+        ("//dev/null".to_string(), "/dev/null"),
+        ("/dev//pts//".to_string(), "/dev/pts/"),
+        ("/dev//fd".to_string(), "/dev/fd"),
+        ("/tmp//m//d//g".to_string(), "/tmp/m/d/g"),
+    ] {
+        let (a, b) = (seen(&mut e, &odd), seen(&mut e, plain));
+        if a != b {
+            wrong.push((odd, a, b));
+        }
+    }
+    let version = e.on(OPEN, "/proc/version", [0, 0]);
+    let to = e.on(OPEN, "/tmp/to", [0, 0]);
+    let directory = e.on(OPEN, "/proc", [0, 0]) as u64;
+    let name = e.put(4, "sysvipc//msg");
+    let at = e.call(257, [directory, name, 0, 0, 0]);
+    assert!(
+        wrong.is_empty() && version >= 0 && to >= 0 && at >= 0,
+        "{wrong:#?} {to} {at}"
+    );
+}
+#[test]
+fn a_bind_mounts_source_takes_more_slashes_too() {
+    let mut e = Env::new();
+    for (source, at) in [("/proc//sysvipc", "/tmp/m/d"), ("/dev//null", "/tmp/m/f")] {
+        assert_eq!(e.bind(source, at), 0, "{source}");
+    }
+    let opened = e.on(OPEN, "/tmp//m//d//msg", [0, 0]);
+    assert!(opened >= 0, "{opened}");
+}
+/// `openat2` with `RESOLVE_NO_SYMLINKS`, whose walk is its own.
+#[test]
+fn a_restricted_open_takes_more_slashes_too() {
+    let mut e = Env::new();
+    let how = e.put(5, "");
+    for (i, word) in [0, 0, 4_u64].into_iter().enumerate() {
+        e.m.write_u64(GuestAddr(how + i as u64 * 8), word).unwrap();
+    }
+    for path in ["/proc//sysvipc//msg", "/dev//null"] {
+        let place = e.put(4, path);
+        let opened = e.call(437, [-100_i64 as u64, place, how, 24, 0]);
+        assert!(opened >= 0, "{path} {opened}");
+    }
+}

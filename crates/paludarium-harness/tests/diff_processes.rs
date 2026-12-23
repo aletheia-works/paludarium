@@ -1647,6 +1647,7 @@ mod linux {
         processes_sigqueue => ("sigqueue", "process"),
         processes_sigsuspend => ("sigsuspend", "process"),
         processes_sigsuspend_stop => ("sigsuspend-stop", "process"),
+        processes_slashes => ("slashes", "process"),
         processes_smaps_flags => ("smaps-flags", "process"),
         processes_smaps_rollup => ("smaps-rollup", "process"),
         // Makes a network namespace.

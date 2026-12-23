@@ -136,6 +136,8 @@ mod sha256;
 mod shared_memory;
 mod shm;
 mod shmem_account;
+#[cfg(test)]
+mod slashes_tests;
 mod snmp;
 #[cfg(test)]
 mod sock_diag_tests;

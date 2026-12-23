@@ -46545,6 +46545,62 @@ static void soft_error_rows(const struct sockaddr_in6 *to) {
     }
     close(pairs);
 }
+/* The slashes case: more than one slash in a row names what one names, for
+   the files the kernel makes too. The program's own name stays as given. */
+static int slashes_case(void) {
+    static const char *paths[][2] = {
+        {"//proc/version", "/proc/version"},
+        {"/proc///version", "/proc/version"},
+        {"/proc/sysvipc//msg", "/proc/sysvipc/msg"},
+        {"/proc//sysvipc//", "/proc/sysvipc/"},
+        {"/proc/version//", "/proc/version/"},
+        {"/proc//self", "/proc/self"},
+        {"/proc//self//status", "/proc/self/status"},
+        {"/proc//self//fd//0", "/proc/self/fd/0"},
+        {"/proc//self//cwd", "/proc/self/cwd"},
+        {"/proc//sys//kernel//ostype", "/proc/sys/kernel/ostype"},
+        {"/proc//missing", "/proc/missing"},
+        {"/dev//null", "/dev/null"},
+        {"//dev//fd//0", "/dev/fd/0"},
+        {"/dev//pts//", "/dev/pts/"},
+    };
+    for (size_t i = 0; i < sizeof paths / sizeof *paths; i++) {
+        struct stat st[2][2];
+        char to[2][256];
+        printf("%s:", paths[i][0]);
+        for (int j = 0; j < 2; j++) {
+            const char *path = paths[i][j];
+            memset(st[j], 0, sizeof st[j]);
+            memset(to[j], 0, sizeof to[j]);
+            printf(" %d", procm_result(stat(path, &st[j][0])));
+            printf(" %d", procm_result(lstat(path, &st[j][1])));
+            printf(" %d", procm_result(access(path, F_OK)));
+            printf(" %d", procm_result(readlink(path, to[j], sizeof to[j] - 1) < 0));
+            printf(" %d", procm_result(chdir(path)));
+            if (chdir("/")) return 1;
+            int fd = open(path, O_PATH | O_CLOEXEC);
+            printf(" %d;", procm_result(fd < 0));
+            if (fd >= 0) close(fd);
+        }
+        printf(" same=%d", st[0][0].st_ino == st[1][0].st_ino && st[0][0].st_dev == st[1][0].st_dev);
+        printf(" %d", st[0][1].st_ino == st[1][1].st_ino && st[0][1].st_mode == st[1][1].st_mode);
+        printf(" %d\n", !strcmp(to[0], to[1]));
+    }
+    char link[64], name[] = "slashes", given[] = "as-given";
+    snprintf(link, sizeof link, "/tmp/slashes-%d", (int)getpid());
+    printf("symlink=%d", procm_result(symlink("/proc//sysvipc//msg", link)));
+    printf(" open=%d\n", procm_result(open(link, O_RDONLY) < 0));
+    unlink(link);
+    int proc = open("/proc", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    printf("openat=%d", procm_result(openat(proc, "sysvipc//msg", O_RDONLY) < 0));
+    printf(" made=%d\n", procm_result(mkdir("/proc//self", 0700)));
+    fflush(stdout);
+    char *args[] = {name, name, given, NULL}, *none[] = {NULL};
+    execve("/proc//self//exe", args, none);
+    printf("execve=%d\n", errno);
+    return 1;
+}
+
 int main(int argc, char **argv) {
     if (getenv("PALUDARIUM_EMPTY_ARGV")) return exec_arguments_empty(argc, argv);
     if (argc >= 1 && !strncmp(argv[0], "./interp", 8)) return script_show(argc, argv);
@@ -60136,6 +60192,11 @@ int main(int argc, char **argv) {
         int status = 0;
         waitpid(maker, &status, 0);
         printf("child=%d\n", WIFEXITED(status) ? WEXITSTATUS(status) : -1);
+        return 0;
+    }
+    if (!strcmp(mode, "slashes")) {
+        if (strcmp(self, "as-given")) return slashes_case();
+        printf("name=%s\n", (const char *)getauxval(AT_EXECFN));
         return 0;
     }
     if (!strcmp(mode, "snmp")) {

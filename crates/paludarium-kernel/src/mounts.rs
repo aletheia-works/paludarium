@@ -923,6 +923,7 @@ fn bind(
     ns: &Namespace,
 ) -> Result<u64, Errno> {
     let source = source.filter(|s| !s.is_empty()).ok_or(Errno::EINVAL)?;
+    let source = crate::files::single_slashes(source);
     // A memfd's, a pipe's or a socket's link: the kernel's internal mounts
     // bind none (`__do_loopback`), once the target takes a mount; nor does
     // the mount of another namespace that holds a removed file.
@@ -973,6 +974,7 @@ fn move_mount(
     ns: &Namespace,
 ) -> Result<u64, Errno> {
     let source = source.filter(|s| !s.is_empty()).ok_or(Errno::EINVAL)?;
+    let source = crate::files::single_slashes(source);
     let source = crate::files::mount_path(c, source, true)?.ok_or(Errno::EOPNOTSUPP)?;
     lock_moved(c, &source, refused)?;
     if !check_mnt(c, ns) {

@@ -2574,11 +2574,18 @@ pub(crate) fn named_at(c: &Context<'_>, name: u64) -> Result<FileStat, Errno> {
     let p = c.files.path((-100i32) as u64, raw)?;
     Ok(named(c, &p, true)?.0)
 }
+/// `p` with one slash where it has more in a row, as Linux's walk
+/// (`link_path_walk`) passes over them alike: the names the kernel makes in
+/// `/proc` and `/dev` are found by their paths here.
+pub(crate) fn single_slashes(mut p: Vec<u8>) -> Vec<u8> {
+    p.dedup_by(|next, before| *next == b'/' && *before == b'/');
+    p
+}
 /// The path at `addr`, with a link in `/proc/self/fd` (or `/proc/self/cwd`,
 /// `/proc/self/exe`, `/dev/fd`) before its last component taken to where it
 /// leads ([`through_magic_links`]).
 pub(crate) fn path(c: &Context<'_>, addr: u64) -> Result<Vec<u8>, Errno> {
-    let p = string(c, addr)?;
+    let p = single_slashes(string(c, addr)?);
     no_generated_link_followed(c, AT_FDCWD, &p, false)?;
     through_magic_links(c, p)
 }
@@ -2592,6 +2599,7 @@ fn name_path(c: &Context<'_>, addr: u64) -> Result<Vec<u8>, Errno> {
 }
 /// [`name_path`] of the path `p`.
 fn through_to_name(c: &Context<'_>, p: Vec<u8>) -> Result<Vec<u8>, Errno> {
+    let p = single_slashes(p);
     no_generated_link_followed(c, AT_FDCWD, &p, false)?;
     let end = p
         .iter()
@@ -14282,6 +14290,7 @@ pub(crate) fn exec_program(
         let held = c.files.descriptor(dir)?;
         return program_of(c.files, descriptor_followed(c.files, held)?);
     }
+    let raw = &single_slashes(raw.to_vec());
     let follow = flags & AT_SYMLINK_NOFOLLOW == 0;
     no_generated_link_followed(c, dir, raw, follow)?;
     let path = match exec_jumped(c, dir, raw, follow)? {

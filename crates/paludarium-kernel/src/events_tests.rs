@@ -5474,6 +5474,45 @@ fn a_socket_binds_an_address_that_is_not_here_when_asked() {
         assert_eq!(readable(&mut f, listener) & 1, 0);
     }
 }
+/// A listener on an address its namespace does not have yet (`IP_FREEBIND`)
+/// is not reached before that comes, and is once it has.
+#[test]
+fn a_listener_hears_once_its_address_is_there() {
+    let mut f = network_fixture(&[]);
+    let namespace = f.ret(272, [0x4000_0000, 0, 0, 0, 0, 0]);
+    assert_eq!(namespace, 0);
+    let request = |f: &mut Fixture, kind: u16, payload: &[u8]| {
+        let fd = f.ret(41, [16, 3, 0, 0, 0, 0]);
+        let len = netlink_request(f, DATA, kind, 0x405, 1, payload);
+        assert_eq!(f.ret(44, [fd, DATA, len, 0, 0, 0]), len);
+        assert_eq!(netlink_replies(f, fd)[0].4[..4], [0; 4], "{kind}");
+    };
+    request(&mut f, 16, &[0u32, 1, 1, 1].map(u32::to_le_bytes).concat());
+    let there = [198, 51, 100, 7];
+    let listener = f.ret(41, [2, 1 | 0x800, 0, 0, 0, 0]);
+    f.mem
+        .write(GuestAddr(DATA + 0x200), &1u32.to_le_bytes())
+        .unwrap();
+    assert_eq!(f.ret(54, [listener, 0, 15, DATA + 0x200, 4, 0]), 0);
+    inet_address(&f, DATA + 0x100, there, 7000);
+    assert_eq!(f.ret(49, [listener, DATA + 0x100, 16, 0, 0, 0]), 0);
+    assert_eq!(f.ret(50, [listener, 4, 0, 0, 0, 0]), 0);
+    let connect = |f: &mut Fixture| {
+        let client = f.ret(41, [2, 1, 0, 0, 0, 0]);
+        inet_address(f, DATA + 0x100, there, 7000);
+        f.ret(42, [client, DATA + 0x100, 16, 0, 0, 0])
+    };
+    assert_eq!(connect(&mut f), Errno(101).to_syscall_return());
+    let mut address = vec![2, 32, 0, 0];
+    address.extend(1u32.to_le_bytes());
+    address.extend([8, 0, 2, 0]);
+    address.extend(there);
+    request(&mut f, 20, &address);
+    assert_eq!(connect(&mut f), 0);
+    let accepted = f.ret(43, [listener, 0, 0, 0, 0, 0]);
+    assert!(accepted < 1024, "{accepted:#x}");
+    assert_eq!(name_of(&mut f, 51, accepted)[4..8], there);
+}
 /// A loopback receiver whose `SO_RCVBUF` is made smaller keeps the window
 /// it offered, as Linux does with `tcp_shrink_window` at 0: what then
 /// comes past its room is dropped (`TCPRcvQDrop`) and sent again, and all

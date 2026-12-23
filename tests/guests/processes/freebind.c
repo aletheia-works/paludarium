@@ -8,6 +8,8 @@
 #include <arpa/inet.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <linux/netlink.h>
+#include <linux/rtnetlink.h>
 #include <net/if.h>
 #include <netinet/in.h>
 #include <poll.h>
@@ -17,6 +19,7 @@
 #include <sys/ioctl.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/time.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -221,6 +224,28 @@ static void sends(const char *from, const char *to) {
     }
     close(l);
 }
+/* Gives lo an IPv4 address, by RTM_NEWADDR: the answer's error. */
+static int add_address(const char *text) {
+    struct {
+        struct nlmsghdr header;
+        struct ifaddrmsg message;
+        struct rtattr attribute;
+        struct in_addr address;
+    } ask = {.header = {sizeof ask, RTM_NEWADDR, NLM_F_REQUEST | NLM_F_ACK | NLM_F_CREATE, 1, 0},
+             .message = {.ifa_family = AF_INET, .ifa_prefixlen = 32, .ifa_index = if_nametoindex("lo")},
+             .attribute = {8, IFA_LOCAL}};
+    struct {
+        struct nlmsghdr header;
+        struct nlmsgerr error;
+        char more[256];
+    } answer = {.error.error = -99};
+    int fd = socket(AF_NETLINK, SOCK_RAW, NETLINK_ROUTE);
+    inet_pton(AF_INET, text, &ask.address);
+    send(fd, &ask, sizeof ask, 0);
+    recv(fd, &answer, sizeof answer, 0);
+    close(fd);
+    return answer.error.error;
+}
 /* A listener and a datagram socket on an address that comes later. */
 static void later(void) {
     int l = socket(AF_INET, SOCK_STREAM, 0), u = socket(AF_INET, SOCK_DGRAM, 0);
@@ -233,11 +258,12 @@ static void later(void) {
     int c = socket(AF_INET, SOCK_STREAM, 0);
     printf(" connect %ld", result(connect(c, (void *)&at, size)));
     close(c);
-    struct ifreq ifr = {.ifr_name = "lo:1"};
-    address(&at, "198.51.100.7", 0);
-    memcpy(&ifr.ifr_addr, &at, sizeof ifr.ifr_addr);
+    /* What does not come is shown, rather than waited for. */
+    struct timeval most = {5, 0};
+    setsockopt(l, SOL_SOCKET, SO_RCVTIMEO, &most, sizeof most);
+    setsockopt(u, SOL_SOCKET, SO_RCVTIMEO, &most, sizeof most);
     int s = socket(AF_INET, SOCK_DGRAM, 0);
-    printf(" address %ld", result(ioctl(s, SIOCSIFADDR, &ifr)));
+    printf(" address %d", add_address("198.51.100.7"));
     address(&at, "198.51.100.7", bound_port(l));
     c = socket(AF_INET, SOCK_STREAM, 0);
     printf(" connect %ld", result(connect(c, (void *)&at, size)));

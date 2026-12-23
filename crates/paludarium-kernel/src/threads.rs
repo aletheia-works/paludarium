@@ -1744,11 +1744,16 @@ impl ThreadGroup {
                 .unwrap_or_else(PoisonError::into_inner)
                 .pending
                 .iter()
-                .any(|s| s.number == number && s.target == signals::PendingTarget::Process);
+                .any(|s| {
+                    // Not one a SIGCONT or stop signal took away as it moved
+                    // here from the inbox.
+                    s.number == number
+                        && s.target == signals::PendingTarget::Process
+                        && !self.discards.discarded_since(number, s.born)
+                });
         // One with that signal is not sent, as another thread may take that
-        // one before this is drained. SIGCONT and the stop signals are, as
-        // each takes away the other, which the inbox may still hold.
-        if !fresh && !matches!(number, 18..=22) {
+        // one before this is drained.
+        if !fresh {
             return Ok(());
         }
         let inbox = self.inbox_of_process();

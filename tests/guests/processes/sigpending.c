@@ -307,6 +307,32 @@ CASE(queue_pending) {
     printf("over:%s ", sq(getpid(), SIGUSR1, 9));
     take(SIGUSR1);
 }
+/* A second signal of a number that waits for a sleeping process, or its one
+   thread, counts no more; one the other of the two took away does. */
+CASE(stop_twice) {
+    become(u);
+    siglimit(0, 9, 9); /* the default is the machine's */
+    block();
+    prctl(PR_SET_DUMPABLE, 1);
+    pid_t p = fork();
+    if (p == 0) {
+        for (;;) pause();
+    }
+    int sent[] = {SIGTSTP, SIGTSTP, SIGCONT, SIGCONT, SIGTTIN, SIGTTIN, SIGTSTP, SIGCONT, SIGTTOU};
+    for (int thread = 0; thread < 2; thread++) {
+        for (unsigned i = 0; i < sizeof sent / sizeof *sent; i++) {
+            int r = thread ? syscall(SYS_tgkill, p, p, sent[i]) : kill(p, sent[i]);
+            /* paludarium takes one away from a thread as that looks. */
+            usleep(20000);
+            printf("%d:%s", sent[i], en(r ? errno : 0));
+            qof(p);
+            printf(" ");
+        }
+        kill(p, SIGCONT);
+    }
+    kill(p, SIGKILL);
+    waitpid(p, NULL, 0);
+}
 CASE(raw_codes) {
     full(u, 2);
     int codes[] = {-1, -2, -6, -60, 0, 1, 0x80};
@@ -1259,6 +1285,7 @@ static const struct row {
                {"tgkill_both", tgkill_both},
                {"queue_standard", queue_standard},
                {"queue_pending", queue_pending},
+               {"stop_twice", stop_twice},
                {"raw_codes", raw_codes},
                {"signal_zero", signal_zero},
                {"ignored", ignored},

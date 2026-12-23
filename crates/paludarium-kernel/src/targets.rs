@@ -47,6 +47,10 @@ pub(crate) struct Tif {
     /// queued for it since then without its inbox, which it has not drained
     /// yet ([`Self::queues`] counts on no fewer).
     own: AtomicU64,
+    /// The stop signals and SIGCONT the other took away from it since it
+    /// last began a drain, which may still have them: `own` has none of
+    /// them until the next one ([`Self::begin_drain`]).
+    taken_away: AtomicU64,
     /// Its process is the init of a nested PID namespace, as its
     /// [`Targets`] say.
     unkillable: AtomicBool,
@@ -69,7 +73,15 @@ impl Tif {
         }
     }
     pub(crate) fn set_own(&self, set: u64) {
-        self.own.store(set, Ordering::SeqCst);
+        let taken_away = || !self.taken_away.load(Ordering::SeqCst);
+        self.own.store(set & taken_away(), Ordering::SeqCst);
+        // Of a discard between the two, which cleared it before.
+        self.own.fetch_and(taken_away(), Ordering::SeqCst);
+    }
+    /// The thread drops what was taken away from it, and tells what is left
+    /// ([`Self::set_own`]). Before it does either.
+    pub(crate) fn begin_drain(&self) {
+        self.taken_away.store(0, Ordering::SeqCst);
     }
     /// Whether standard signal `number` is pending for the thread alone, as
     /// it last told: not before it first tells, while `own` has every bit.
@@ -82,8 +94,11 @@ impl Tif {
     /// its next drain.
     pub(crate) fn forget_own(&self, number: i32) {
         if (1..32).contains(&number) {
-            self.own
-                .fetch_and(!(1u64 << (number - 1)), Ordering::SeqCst);
+            let bit = 1u64 << (number - 1);
+            if matches!(number, 18..=22) {
+                self.taken_away.fetch_or(bit, Ordering::SeqCst);
+            }
+            self.own.fetch_and(!bit, Ordering::SeqCst);
         }
     }
     /// Whether its process, the init of a nested PID namespace, drops

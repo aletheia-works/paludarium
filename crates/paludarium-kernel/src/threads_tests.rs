@@ -1755,6 +1755,52 @@ fn a_signal_sent_beside_a_waiting_one_is_not_queued() {
     assert!(group.take_process_signal(signals::bit(10)).is_none());
     assert!(queues(10));
 }
+/// So with the stop signals and SIGCONT, but one the other took away is no
+/// longer waiting, to the process or to a thread that has not seen it.
+#[test]
+fn a_second_stop_signal_is_not_queued_until_sigcont_takes_the_first() {
+    let (group, mut threads) = sleepers(&[1]);
+    let (inbox, state) = &mut threads[0];
+    state.signal_mask = u64::MAX;
+    group.settle_mask(state);
+    let queues = |number, to_thread| {
+        let notices = || inbox.notices() + group.inbox_of_process().notices();
+        let before = notices();
+        if to_thread {
+            let signal = signals::PendingSignal::thread(number, 0);
+            group.send_thread_signal(1, signal).unwrap();
+        } else {
+            group.send_process_from(number, 9, 0).unwrap();
+        }
+        notices() != before
+    };
+    for to_thread in [false, true] {
+        for (first, other) in [(20, 18), (18, 20)] {
+            assert!(queues(first, to_thread), "{first}");
+            // The thread has it, or the process.
+            inbox.drain(state);
+            assert_eq!(
+                group.process_pending_signals().len(),
+                usize::from(!to_thread)
+            );
+            assert!(!queues(first, to_thread), "{first}");
+            assert!(queues(other, to_thread), "{first}");
+            // The thread has not looked since; what it tells as it takes
+            // another signal is no more than what it still has.
+            inbox.tif().set_own(signals::own_set(state));
+            assert!(queues(first, to_thread), "{first}");
+            inbox.drain(state);
+            let own = state.pending.iter().map(|s| s.number);
+            let process = group.process_pending_signals();
+            let left: Vec<i32> = own.chain(process.iter().map(|s| s.number)).collect();
+            assert_eq!(left, [first], "{first}");
+            state.pending.clear();
+            inbox.tif().set_own(0);
+            let set = signals::bit(first);
+            assert_eq!(group.take_process_signal(set).is_some(), !to_thread);
+        }
+    }
+}
 #[test]
 fn a_thread_that_exits_or_blocks_a_signal_leaves_it_to_another() {
     let (group, mut threads) = sleepers(&[1, 2]);

@@ -333,12 +333,7 @@ impl SignalInbox {
         let mut signal = signal;
         let target = signal.target;
         // One its thread took in and did not take yet: this is one with it.
-        // SIGCONT and the stop signals still go to the thread, as each takes
-        // away the other, which the thread may not have seen.
-        if target == signals::PendingTarget::Thread
-            && !matches!(number, 18..=22)
-            && self.tif.holds(number)
-        {
+        if target == signals::PendingTarget::Thread && self.tif.holds(number) {
             return Ok(false);
         }
         receiver.account().queue(&mut signal)?;
@@ -625,6 +620,7 @@ impl SignalInbox {
             .unwrap_or_else(PoisonError::into_inner)
             .clone();
         let mut queue = self.queue.lock().unwrap_or_else(PoisonError::into_inner);
+        self.tif.begin_drain();
         let handed = discards
             .as_ref()
             .map_or(0, |discards| discards.apply_by(process, self.address()));

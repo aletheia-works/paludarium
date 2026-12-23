@@ -118,20 +118,21 @@ static int qof(pid_t p) {
     if (f) fclose(f);
     return q;
 }
+/* How many signals p's user has queued, said to no one. */
+static int queued_for(pid_t p) {
+    char n[64], l[256];
+    snprintf(n, 64, "/proc/%d/status", p);
+    FILE *f = fopen(n, "r");
+    int q = 0;
+    while (f && fgets(l, 256, f))
+        if (!strncmp(l, "SigQ:", 5)) q = atoi(l + 6);
+    if (f) fclose(f);
+    return q;
+}
 /* Waits, for 5 seconds at most, until p's user has no more than most signals
    queued: paludarium lets go of one taken away from a thread as that looks. */
 static void settle(pid_t p, int most) {
-    for (int i = 0; i < 500; i++) {
-        char n[64], l[256];
-        snprintf(n, 64, "/proc/%d/status", p);
-        FILE *f = fopen(n, "r");
-        int q = 0;
-        while (f && fgets(l, 256, f))
-            if (!strncmp(l, "SigQ:", 5)) q = atoi(l + 6);
-        if (f) fclose(f);
-        if (q <= most) return;
-        usleep(10000);
-    }
+    for (int i = 0; i < 500 && queued_for(p) > most; i++) usleep(10000);
 }
 static void siglimit(pid_t p, uint64_t s, uint64_t h) {
     struct rlimit r = {s, h};
@@ -521,6 +522,77 @@ CASE(directed_timers) {
         printf("q=%d ", sigq());
         for (int j = 0; j < 4; j++) take(n[i]);
         for (int j = 0; j < 2; j++) syscall(SYS_timer_delete, idof(t[j]));
+    }
+}
+/* A deleted timer's signal still waits as another timer gets its ID. */
+static void with_id(int id, int n, int value, int thread) {
+    struct sigevent e = {.sigev_notify = thread ? SIGEV_THREAD_ID : SIGEV_SIGNAL, .sigev_signo = n};
+    int tid = syscall(SYS_gettid);
+    memcpy((char *)&e + 16, &tid, sizeof tid);
+    e.sigev_value.sival_int = value;
+    if (syscall(SYS_timer_create, CLOCK_MONOTONIC, &e, &id)) printf("with_id=%s ", en(errno));
+}
+CASE(timer_id_again) {
+    become(u);
+    block();
+    if (prctl(77 /* PR_TIMER_CREATE_RESTORE_IDS */, 1, 0, 0, 0)) printf("restore=%s ", en(errno));
+    int second[] = {SIGUSR2, SIGUSR1};
+    for (int thread = 0; thread < 2; thread++) {
+        for (int i = 0; i < 2; i++) {
+            timer_t t = (timer_t)100L;
+            with_id(100, SIGUSR1, 1, thread);
+            arm(t);
+            syscall(SYS_timer_delete, 100);
+            with_id(100, second[i], 2, thread);
+            arm(t);
+            printf("q=%d ", sigq());
+            take(SIGUSR1);
+            take(second[i]);
+            printf("q=%d ", sigq());
+            syscall(SYS_timer_delete, 100);
+        }
+    }
+}
+/* An interval timer on CPU time that runs out again and again while its signal
+   is blocked has one signal, whenever another process looks. */
+CASE(cpu_timer_again) {
+    become(u);
+    block();
+    fflush(stdout);
+    pid_t p = fork();
+    if (!p) {
+        struct itimerval often = {{0, 10000}, {0, 10000}};
+        setitimer(ITIMER_PROF, &often, NULL);
+        while (clock() < CLOCKS_PER_SEC * 3 / 10) {}
+        struct itimerval none = {{0, 0}, {0, 0}};
+        setitimer(ITIMER_PROF, &none, NULL);
+        printf("q=%d ", sigq());
+        take(SIGPROF);
+        take(SIGPROF);
+        fflush(stdout);
+        _exit(0);
+    }
+    int most = 0;
+    while (!waitpid(p, NULL, WNOHANG)) {
+        int q = queued_for(p);
+        if (q > most) most = q;
+    }
+    printf("most=%d ", most);
+}
+/* A write to a pipe no one reads sends its thread SIGPIPE: one with another for
+   the thread, but not with one for the process. */
+CASE(broken_pipe_beside) {
+    become(u);
+    block();
+    int p[2];
+    if (pipe(p)) return;
+    close(p[0]);
+    for (int thread = 1; thread >= 0; thread--) {
+        printf("sent=%d ", raw(SIGPIPE, SI_QUEUE, thread));
+        printf("write=%s ", en(write(p[1], "x", 1) < 0 ? errno : 0));
+        printf("q=%d ", sigq());
+        take(SIGPIPE);
+        take(SIGPIPE);
     }
 }
 /* A waiting signal of a timer that is set again counts the overruns of the
@@ -1348,6 +1420,9 @@ static const struct row {
                    {"timers_beside_handler", timers_beside_handler},
                    {"timer_after_bare", timer_after_bare},
                    {"directed_timers", directed_timers},
+                   {"timer_id_again", timer_id_again},
+                   {"cpu_timer_again", cpu_timer_again},
+                   {"broken_pipe_beside", broken_pipe_beside},
                    {"timer_set_again", timer_set_again}},
   process_rows[] = {{"process_table", process_table}}, thread_rows[] = {{"thread_table", thread_table}},
   namespaces[] = {{"ns_inside", ns_inside}, {"ns_outside_sees", ns_outside_sees}, {"ns_root_made", ns_root_made}};

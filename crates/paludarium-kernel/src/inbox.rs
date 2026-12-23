@@ -267,7 +267,7 @@ impl SignalInbox {
         }
         if let Some(queued) = queue
             .iter_mut()
-            .find_map(|s| s.timer.as_mut().filter(|t| t.id == timer.id))
+            .find_map(|s| s.timer.as_mut().filter(|t| t.same_timer(&timer)))
         {
             queued.expire_again(&timer);
             return Some((timer.id, queued.overrun));
@@ -352,6 +352,14 @@ impl SignalInbox {
         self.notices.fetch_add(1, Ordering::SeqCst);
         self.notify_listeners();
         Ok(true)
+    }
+    /// Whether signal `number` waits here for the thread alone.
+    pub(crate) fn has_for_thread(&self, number: i32) -> bool {
+        let queue = self.queue.lock().unwrap_or_else(PoisonError::into_inner);
+        let target = signals::PendingTarget::Thread;
+        queue
+            .iter()
+            .any(|s| s.number == number && s.target == target)
     }
     pub(crate) fn subscribe(&self, wake: &Arc<AtomicBool>) {
         let mut listeners = self

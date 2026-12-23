@@ -362,6 +362,9 @@ pub(crate) const CLD_CONTINUED: i32 = 6;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct TimerSignal {
     pub id: i32,
+    /// Which timer the process made it is, as another may get the ID once
+    /// it is deleted.
+    pub made: u64,
     pub overrun: i32,
     pub value: u64,
     /// The timer's [`crate::timers::PosixTimer::seq`] as it expired: a
@@ -372,6 +375,10 @@ pub(crate) struct TimerSignal {
     pub periodic: bool,
 }
 impl TimerSignal {
+    /// Whether both are of one timer, not of two that had one ID in turn.
+    pub(crate) fn same_timer(&self, other: &Self) -> bool {
+        self.id == other.id && self.made == other.made
+    }
     /// Its timer expired once more, as `later` says, while it waits: a timer
     /// has one signal, which counts that as an overrun, or has the later
     /// setting's alone if the timer was set again since.
@@ -559,10 +566,14 @@ pub(crate) fn queue(process: &mut ThreadState, signal: PendingSignal) {
     process.pending.push(signal);
     crate::sigpending::replace_bare(&mut process.pending, from);
 }
-/// Sends `process`'s own thread SIGPIPE, as `send_sig` to `current` does.
-pub(crate) fn broken_pipe(process: &mut ThreadState) {
-    queue(process, PendingSignal::thread(13, 0));
-    refresh_own(process);
+/// Sends `process`'s own thread, whose inbox is `inbox`, SIGPIPE, as
+/// `send_sig` to `current` does: none beside one sent it during the call,
+/// which waits there.
+pub(crate) fn broken_pipe(process: &mut ThreadState, inbox: &crate::SignalInbox) {
+    if !inbox.has_for_thread(13) {
+        queue(process, PendingSignal::thread(13, 0));
+        refresh_own(process);
+    }
 }
 /// The standard signals pending for `process`'s thread alone, each with
 /// the generation it was sent in, as

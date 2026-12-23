@@ -122,6 +122,7 @@ fn a_timers_signal_replaces_one_without_its_siginfo() {
     let timer = |number| PendingSignal {
         timer: Some(crate::signals::TimerSignal {
             id: 0,
+            made: 0,
             overrun: 0,
             value: 0,
             seq: 0,
@@ -145,6 +146,7 @@ fn a_timers_signal_for_a_thread_is_one_with_its_own_only() {
     let timer = |id, overrun, seq| PendingSignal {
         timer: Some(crate::signals::TimerSignal {
             id,
+            made: 0,
             overrun,
             value: 0,
             seq,
@@ -182,6 +184,64 @@ fn a_timers_signal_for_a_thread_is_one_with_its_own_only() {
     inbox.send_timer(timer(1, 0, 1), true);
     inbox.drain(&mut state);
     assert_eq!(left(&state), [(-6, None), (-2, Some((1, 0)))]);
+}
+
+/// `timer_id_again`: the signal of a deleted timer is not that of another
+/// that has its ID since, which queues its own.
+#[test]
+fn a_timers_signal_is_not_one_with_that_of_an_earlier_timer_of_its_id() {
+    let timer = |made, number| PendingSignal {
+        timer: Some(crate::signals::TimerSignal {
+            id: 7,
+            made,
+            overrun: 0,
+            value: made,
+            seq: 1,
+            periodic: false,
+        }),
+        ..PendingSignal::thread(number, crate::signals::SI_TIMER)
+    };
+    let inbox = SignalInbox::default();
+    let mut state = ThreadState {
+        signal_mask: !0,
+        ..ThreadState::default()
+    };
+    // Taken in, and still in the inbox.
+    for drains in [true, false] {
+        state.pending.clear();
+        inbox.send_timer(timer(1, 10), true);
+        if drains {
+            inbox.drain(&mut state);
+        }
+        inbox.send_timer(timer(2, 12), true);
+        inbox.drain(&mut state);
+        let of = |s: &PendingSignal| (s.number, s.timer.map(|t| t.value));
+        let left: Vec<_> = state.pending.iter().map(of).collect();
+        assert_eq!(left, [(10, Some(1)), (12, Some(2))], "{drains}");
+    }
+}
+
+/// The SIGPIPE of a write joins one another thread sent during the call,
+/// which still waits in the inbox.
+#[test]
+fn a_broken_pipe_adds_no_signal_to_one_that_waits_in_the_inbox() {
+    let inbox = SignalInbox::default();
+    let mut state = ThreadState {
+        signal_mask: !0,
+        ..ThreadState::default()
+    };
+    inbox
+        .send_pending(PendingSignal::thread(13, signals::SI_TKILL))
+        .unwrap();
+    signals::broken_pipe(&mut state, &inbox);
+    inbox.drain(&mut state);
+    let left: Vec<_> = state.pending.iter().map(|s| s.code).collect();
+    assert_eq!(left, [signals::SI_TKILL]);
+    // With none, it is sent; and one for the process is another.
+    state.pending.clear();
+    inbox.send_pending(PendingSignal::user(13, 0)).unwrap();
+    signals::broken_pipe(&mut state, &inbox);
+    assert_eq!(state.pending.len(), 1);
 }
 
 /// A signal sent while its thread has one of the number is one with that,

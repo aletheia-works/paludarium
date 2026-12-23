@@ -719,6 +719,7 @@ fn a_timer_sends_a_thread_that_exits_nothing() {
     let signal = || signals::PendingSignal {
         timer: Some(signals::TimerSignal {
             id: 3,
+            made: 0,
             overrun: 0,
             value: 0,
             seq: 0,
@@ -1931,6 +1932,35 @@ fn a_cpu_timer_s_signal_the_runner_blocks_goes_to_another_thread() {
     assert!(leader.tif().looks());
     assert_eq!(group.process_pending_set().0, 1 << 26);
 }
+/// One that runs out again while its signal waits, taken in from the inbox,
+/// queues no second, which its user would have counted until the next drain.
+#[test]
+fn a_cpu_timer_that_runs_out_again_counts_its_signal_once() {
+    let (host, group, [(_, _), (runner, mut running)]) = two_threads();
+    let counts = Arc::new(crate::nproc::Counts::default());
+    let user = (1, 1000);
+    let task = Arc::new(counts.first(crate::nproc::Place {
+        user,
+        owners: Vec::new(),
+    }));
+    let limit = Arc::new(crate::sigpending::Limit::new(9));
+    runner.count_in(crate::sigpending::Account::new(
+        crate::nproc::Counted::new(&task),
+        &limit,
+    ));
+    running.signal_mask = 1 << 26;
+    runner.tif().set_blocked(1 << 26);
+    group.swap_cpu_timer(1, Some((10_000_000, 10_000_000)));
+    for round in 1..3 {
+        let now = 1_000 + round * 40_000_000;
+        host.set_clock(paludarium_host::ClockId::Monotonic, now);
+        crate::account_cpu(&host, &group, &mut running, 2);
+        group.expire_cpu_timers(Some(2), 0);
+        assert_eq!(counts.signals_of(user), 1, "{round}");
+        group.drain_process(&mut running);
+        assert_eq!(group.process_pending_set().0, 1 << 26);
+    }
+}
 /// A thread in `rt_sigtimedwait` chosen for a signal it waits for, which
 /// its mask blocks, keeps that choice when a drain in its wait takes the
 /// look and leaves the signal: the wait takes it from the process's set.
@@ -2368,6 +2398,7 @@ fn a_handed_over_timer_signal_taken_back_is_kept() {
     let discards = signals::Discards::default();
     let timer = |id| signals::TimerSignal {
         id,
+        made: 0,
         overrun: 0,
         value: 0,
         seq: 0,

@@ -10573,7 +10573,7 @@ pub(crate) fn write_total(
                         a.is::<crate::sockets::PipeEnd>() || a.is::<StandardFile>()
                     });
                     if e == Errno(32) && pipe && !nosignal {
-                        crate::signals::broken_pipe(c.process);
+                        crate::signals::broken_pipe(c.process, c.inbox);
                     }
                     return Ok(done as u64);
                 }
@@ -10585,7 +10585,7 @@ pub(crate) fn write_total(
                     .is_none_or(crate::sockets::SocketPairEnd::raises_sigpipe)
                     && crate::inet::of(file).is_none_or(crate::inet::InetSocket::is_stream);
                 if e == Errno(32) && !nosignal && sigpipe {
-                    crate::signals::broken_pipe(c.process);
+                    crate::signals::broken_pipe(c.process, c.inbox);
                 }
                 return Err(e);
             }

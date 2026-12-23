@@ -201,9 +201,17 @@ impl Timers {
     /// delivered as it is taken: not one queued before `timer_settime` set
     /// it again, nor one of a deleted timer.
     pub(crate) fn is_current(&self, signal: &TimerSignal) -> bool {
-        self.table
-            .get(&signal.id)
-            .is_some_and(|timer| timer.seq == signal.seq)
+        self.sent(signal)
+            && self
+                .table
+                .get(&signal.id)
+                .is_some_and(|timer| timer.seq == signal.seq)
+    }
+    /// Whether the timer that sent `signal` is still there, not deleted, nor
+    /// another in its place with its ID.
+    fn sent(&self, signal: &TimerSignal) -> bool {
+        let made = self.born.get(&signal.id).map(|(made, _)| *made);
+        made == Some(signal.made)
     }
     /// The next deadline on the monotonic clock, the boot-time clock being
     /// `suspended` ahead of it and the realtime clock `real` (which may be
@@ -342,11 +350,7 @@ impl Timers {
     ) -> Vec<Directed> {
         let mut directed = Vec::new();
         let born = &self.born;
-        let share = |id| {
-            born.get(&id)
-                .map(|(_, share)| share.clone())
-                .unwrap_or_default()
-        };
+        let of = |id| born.get(&id).cloned().unwrap_or_default();
         for (&id, timer) in &mut self.table {
             let Some(now) = now(timer) else {
                 continue;
@@ -371,6 +375,7 @@ impl Timers {
             let Some(number) = timer.signal else {
                 continue;
             };
+            let (made, share) = of(id);
             let mut missed = i32::try_from(expirations - 1).unwrap_or(i32::MAX);
             let thread = timer.thread.map(|thread| thread.id);
             let queued = queues(number, thread);
@@ -396,12 +401,13 @@ impl Timers {
                     signal: PendingSignal {
                         timer: Some(TimerSignal {
                             id,
+                            made,
                             overrun: missed,
                             value: timer.value,
                             seq: timer.seq,
                             periodic: timer.interval != 0,
                         }),
-                        share: share(id),
+                        share,
                         ..PendingSignal::thread(number, SI_TIMER)
                     },
                     queued,
@@ -410,6 +416,7 @@ impl Timers {
             }
             let signal = TimerSignal {
                 id,
+                made,
                 overrun: missed,
                 value: timer.value,
                 seq: timer.seq,
@@ -418,7 +425,7 @@ impl Timers {
             if let Some(queued) = pending
                 .pending
                 .iter_mut()
-                .find_map(|s| s.timer.as_mut().filter(|t| t.id == id))
+                .find_map(|s| s.timer.as_mut().filter(|t| t.same_timer(&signal)))
             {
                 queued.expire_again(&signal);
                 timer.overrun = queued.overrun;
@@ -435,7 +442,7 @@ impl Timers {
             timer.overrun = missed;
             pending.pending.push(PendingSignal {
                 timer: Some(signal),
-                share: share(id),
+                share,
                 ..PendingSignal::user(number, SI_TIMER)
             });
         }
@@ -452,7 +459,8 @@ impl Timers {
     /// to send that signal and was periodic as it sent it
     /// (`posixtimer_sig_ignore`); it is dropped if not.
     pub(crate) fn set_aside(&mut self, signal: TimerSignal, number: i32) {
-        if let Some(timer) = self.table.get_mut(&signal.id)
+        if self.sent(&signal)
+            && let Some(timer) = self.table.get_mut(&signal.id)
             && timer.signal == Some(number)
             && signal.periodic
         {
@@ -467,11 +475,7 @@ impl Timers {
     pub(crate) fn take_aside(&mut self, number: i32) -> Vec<(Option<u32>, PendingSignal)> {
         let mut taken = Vec::new();
         let born = &self.born;
-        let share = |id| {
-            born.get(&id)
-                .map(|(_, share)| share.clone())
-                .unwrap_or_default()
-        };
+        let of = |id| born.get(&id).cloned().unwrap_or_default();
         for (&id, timer) in &mut self.table {
             if timer.signal != Some(number) {
                 continue;
@@ -479,8 +483,10 @@ impl Timers {
             let Some(overrun) = timer.aside.take() else {
                 continue;
             };
+            let (made, share) = of(id);
             let signal = TimerSignal {
                 id,
+                made,
                 overrun,
                 value: timer.value,
                 seq: timer.aside_seq,
@@ -495,7 +501,7 @@ impl Timers {
                 timer.thread.map(|thread| thread.id),
                 PendingSignal {
                     timer: Some(signal),
-                    share: share(id),
+                    share,
                     ..base
                 },
             ));

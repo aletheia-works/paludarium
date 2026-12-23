@@ -154,7 +154,7 @@ pub(crate) fn joins_own(pending: &mut [PendingSignal], timer: &TimerSignal) -> b
     let last = pending
         .iter_mut()
         .filter_map(|s| s.timer.as_mut())
-        .find(|last| last.id == timer.id);
+        .find(|last| last.same_timer(timer));
     if let Some(last) = last {
         last.expire_again(timer);
         return true;

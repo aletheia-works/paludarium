@@ -1278,19 +1278,7 @@ impl ThreadGroup {
         // The tick lag is in CPU time, and taking it off the user time as
         // well can only make SIGVTALRM later than Linux's, never earlier.
         let user = times.user().saturating_sub(behind);
-        // `check_cpu_itimer` and `check_rlimit` send to the thread that runs,
-        // whose user the signal counts for.
-        let send = |number| {
-            let sent = Sent::Thread(runner);
-            if self.prepare(number, sent) {
-                let inbox = self.inbox_of_process();
-                let _ = inbox.send_queued(
-                    signals::PendingSignal::user(number, 128),
-                    sent,
-                    self.member(runner).as_ref().unwrap_or(&inbox),
-                );
-            }
-        };
+        let mut due = Vec::new();
         // Linux checks ITIMER_PROF first.
         for (index, number, now) in [(1, 27, now), (0, 26, user)] {
             let timer = &mut timers.itimers[index];
@@ -1299,20 +1287,27 @@ impl ThreadGroup {
                     0 => 0,
                     incr => timer.expires.saturating_add(incr),
                 };
-                send(number);
+                due.push(number);
             }
         }
         let (soft, hard) = timers.limit;
         if soft != u64::MAX {
             if hard != u64::MAX && now >= hard.wrapping_mul(1_000_000_000) {
-                send(9);
+                due.push(9);
             } else if now >= soft.wrapping_mul(1_000_000_000) {
-                send(24);
+                due.push(24);
                 timers.limit.0 = soft.wrapping_add(1);
             }
         }
         self.cpu_timers_armed
             .store(timers.armed(), Ordering::SeqCst);
+        drop(timers);
+        // `check_cpu_itimer` and `check_rlimit` send to the thread that runs,
+        // whose user the signal counts for.
+        for number in due {
+            let signal = signals::PendingSignal::user(number, 128);
+            let _ = self.send_process_signal_to(signal, Sent::Thread(runner));
+        }
     }
     pub(crate) fn inbox_of_process(&self) -> Arc<SignalInbox> {
         Arc::clone(
@@ -4982,6 +4977,7 @@ mod exec_thread_tests {
         let timers = [1, 2].map(|id| signals::PendingSignal {
             timer: Some(signals::TimerSignal {
                 id,
+                made: 0,
                 overrun: 0,
                 value: 0,
                 seq: 0,

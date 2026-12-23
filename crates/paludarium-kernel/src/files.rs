@@ -8183,15 +8183,18 @@ const STATX_ATTR_MOUNT_ROOT: u64 = 0x2000;
 const STATX_ATTR_KNOWN: u64 = 0x1000 | STATX_ATTR_MOUNT_ROOT | 0x0010_0000 | 0x0020_0000;
 /// The status of the working directory `cwd` itself, as an empty path names
 /// it: that of the kernel's own file where the mount it is on shows those,
-/// as such a mount may not have what the file has now. The mount tells, and
-/// not the path: a tmpfs may have a `/dev` of its own.
+/// as such a mount may not have what the file has now, or not hold it at all
+/// (`/proc/sys`). The mount tells, and not the path: a tmpfs may have a
+/// `/dev` of its own.
 fn cwd_stat(c: &Context<'_>, cwd: &[u8]) -> Result<FileStat, Errno> {
     let mounted = c
         .files
         .namespaced()
         .generated_mount_in(&c.files.root(), cwd, true);
-    if mounted.is_none() {
-        return c.files.fs().metadata(cwd, true);
+    if mounted.is_none()
+        && let Ok(stat) = c.files.fs().metadata(cwd, true)
+    {
+        return Ok(stat);
     }
     let own = c.files.through_generated(cwd, true);
     let file = own.as_ref().map_or(cwd, |(file, _)| file);

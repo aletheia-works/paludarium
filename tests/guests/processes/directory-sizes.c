@@ -115,6 +115,27 @@ static void ordinary_dev(void) {
     rmdir(covered);
 }
 
+/* Whether a working directory of the kernel's has by an empty path what "."
+   gives. */
+static void empty_path(const char *path) {
+    struct stat dot, here = {0};
+    char extended[256] = {0};
+    unsigned links;
+    unsigned long long inode;
+    if (chdir(path) || stat(".", &dot)) {
+        printf("%s errno=%d\n", path, errno);
+        return;
+    }
+    int found = failed(fstatat(AT_FDCWD, "", &here, AT_EMPTY_PATH));
+    int extended_found = failed(syscall(SYS_statx, AT_FDCWD, "", AT_EMPTY_PATH, 0x7ff, extended));
+    memcpy(&links, extended + 16, sizeof links);
+    memcpy(&inode, extended + 32, sizeof inode);
+    printf("%s by an empty path errno=%d same=%d, statx errno=%d same=%d\n", path, found,
+           here.st_dev == dot.st_dev && here.st_ino == dot.st_ino && here.st_mode == dot.st_mode &&
+               here.st_nlink == dot.st_nlink,
+           extended_found, inode == dot.st_ino && links == dot.st_nlink);
+}
+
 int main(void) {
     char base[] = "/tmp/directory-sizes-XXXXXX";
     setvbuf(stdout, NULL, _IOLBF, 0);
@@ -211,6 +232,10 @@ int main(void) {
     if (chdir("/")) return 6;
     umount2(other, MNT_DETACH);
     rmdir(other);
+    const char *kernels[] = {"/proc",         "/proc/sys", "/proc/sys/kernel", "/proc/self",
+                             "/proc/self/fd", "/sys",      "/sys/kernel"};
+    for (int i = 0; i < 7; i++) empty_path(kernels[i]);
+    if (chdir("/")) return 7;
     ordinary_dev();
     return 0;
 }

@@ -456,3 +456,36 @@ fn an_empty_path_keeps_to_an_ordinary_dev() {
     assert_eq!(e.two(PIVOT_ROOT, "/tmp/d", "/tmp/d/old"), 0);
     assert_eq!(counted(&mut e), before);
 }
+
+/// A working directory in `/proc` or `/sys` has by an empty path what `stat`
+/// of `.` gives, where no file system here holds the directory too.
+#[test]
+fn an_empty_path_finds_the_directories_of_proc() {
+    const CHDIR: u64 = 80;
+    const NEWFSTATAT: u64 = 262;
+    const STATX: u64 = 332;
+    const EMPTY_PATH: u64 = 0x1000;
+    let mut e = made();
+    for dir in [
+        "/proc",
+        "/proc/sys",
+        "/proc/sys/kernel",
+        "/proc/self",
+        "/proc/self/fd",
+        "/sys",
+        "/sys/kernel",
+    ] {
+        assert_eq!(e.on(CHDIR, dir, [0, 0]), 0, "{dir}");
+        assert_eq!(e.stat("."), 0, "{dir}");
+        // The device, inode, links and mode.
+        let word = |e: &Env, at| e.m.read_u64(GuestAddr(OUT + at)).unwrap();
+        let by_name = [word(&e, 0), word(&e, 8), word(&e, 16), word(&e, 24)];
+        let empty = e.put(0, "");
+        assert_eq!(e.call(NEWFSTATAT, [FDCWD, empty, OUT, EMPTY_PATH, 0]), 0);
+        let by_fstatat = [word(&e, 0), word(&e, 8), word(&e, 16), word(&e, 24)];
+        assert_eq!(by_fstatat, by_name, "{dir}");
+        assert_eq!(e.call(STATX, [FDCWD, empty, EMPTY_PATH, 0x7ff, OUT]), 0);
+        let by_statx = [word(&e, 32), u64::from(word(&e, 16) as u32)];
+        assert_eq!(by_statx, by_name[1..3], "{dir}");
+    }
+}

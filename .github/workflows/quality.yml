@@ -450,8 +450,8 @@ jobs:
     # The native results are this kernel's (docs/design/quality.md).
     runs-on: ubuntu-26.04
     # The same tests as ci.yml's coverage job, so the same time: they took
-    # 26 to 30 minutes in December 2026 (tests/release/test_evidence.py).
-    timeout-minutes: 45
+    # 30 to 41 minutes there in December 2026 (tests/release/test_evidence.py).
+    timeout-minutes: 60
     env:
       PALUDARIUM_ENCODINGS_FULL_REPLAY: '1'
       PALUDARIUM_ENCODINGS_NATIVE_OBSERVATIONS: ${{ github.workspace }}/target/encodings-guests/observe.native

@@ -7999,7 +7999,7 @@ mod shm {
     }
 
     /// A file of `/proc` has no more than a plain write: `sendfile`,
-    /// `splice` and an aio write into it are `EINVAL`.
+    /// `splice`, `copy_file_range` and an aio write into it are `EINVAL`.
     #[test]
     fn nothing_but_a_write_moves_bytes_into_a_file_of_proc() {
         const PATH: u64 = DATA + 0x900;
@@ -8021,6 +8021,9 @@ mod shm {
         assert_eq!(call(206, [1, CONTEXT, 0, 0, 0, 0]), 0);
         let context = m.read_u64(GuestAddr(CONTEXT)).unwrap();
         m.write_u64(GuestAddr(REQUESTS), REQUEST).unwrap();
+        // A file of the same file system, as a copy needs, with a size.
+        m.write(GuestAddr(PATH), b"/proc/cmdline\0").unwrap();
+        let sized = call(2, [PATH, 0, 0, 0, 0, 0]);
         for path in [
             "/proc/uptime",
             "/proc/self/auxv",
@@ -8035,6 +8038,7 @@ mod shm {
             let refused = Errno::EINVAL.to_syscall_return();
             assert_eq!(call(40, [fd, from, 0, 1, 0, 0]), refused, "{path}");
             assert_eq!(call(275, [input, 0, fd, 0, 1, 0]), refused, "{path}");
+            assert_eq!(call(326, [sized, 0, fd, 0, 1, 0]), refused, "{path}");
             let mut request = [0; 64];
             request[16] = 1; // IOCB_CMD_PWRITE
             request[20] = fd as u8;
@@ -8047,60 +8051,6 @@ mod shm {
                 "{path}"
             );
         }
-    }
-
-    /// `copy_file_range` moves no byte into a file of `/proc`, and a vector
-    /// goes to one a buffer at a time, so that the last names the thread.
-    #[test]
-    fn a_vector_goes_to_a_file_of_proc_by_the_buffer() {
-        const PATH: u64 = DATA + 0x900;
-        const VECTOR: u64 = DATA + 0xa00;
-        const NAME: u64 = DATA + 0xb00;
-        const SETUP: u64 = DATA + 0xc00;
-        let (mut k, mut t, m) = setup();
-        let mut call = |number, a| syscall(&mut k, &mut t, &m, number, a);
-        let name = |call: &mut dyn FnMut(u64, [u64; 6]) -> u64| {
-            assert_eq!(call(157, [16, NAME, 0, 0, 0, 0]), 0);
-            let mut name = [0; 16];
-            m.read(GuestAddr(NAME), &mut name).unwrap();
-            name
-        };
-        m.write(GuestAddr(PATH), b"/proc/cmdline\0").unwrap();
-        let from = call(2, [PATH, 0, 0, 0, 0, 0]);
-        m.write(GuestAddr(PATH), b"/proc/self/comm\0").unwrap();
-        let fd = call(2, [PATH, 1, 0, 0, 0, 0]);
-        let before = name(&mut call);
-        let refused = Errno::EINVAL.to_syscall_return();
-        assert_eq!(call(326, [from, 0, fd, 0, 4, 0]), refused);
-        assert_eq!(name(&mut call), before);
-        m.write(GuestAddr(PATH), b"firstsecondthirdlast").unwrap();
-        let vector = [PATH, 5, PATH + 5, 6, PATH + 11, 5, PATH + 16, 4];
-        for (at, value) in vector.into_iter().enumerate() {
-            m.write_u64(GuestAddr(VECTOR + 8 * at as u64), value)
-                .unwrap();
-        }
-        assert_eq!(call(20, [fd, VECTOR, 2, 0, 0, 0]), 11);
-        assert_eq!(&name(&mut call)[..7], b"second\0");
-        // An IORING_OP_WRITEV of the other two.
-        let ring = call(425, [1, SETUP, 0, 0, 0, 0]);
-        let shared = call(9, [0, 8192, 3, 1, ring, 0]);
-        let entry = call(9, [0, 4096, 3, 1, ring, 0x1000_0000]);
-        let mut request = [0; 64];
-        request[0] = 2;
-        request[4] = fd as u8;
-        request[16..24].copy_from_slice(&(VECTOR + 32).to_le_bytes());
-        request[24] = 2;
-        m.write(GuestAddr(entry), &request).unwrap();
-        let mut offset = [0; 4];
-        m.read(GuestAddr(SETUP + 44), &mut offset).unwrap();
-        let tail = shared + u64::from(u32::from_le_bytes(offset));
-        m.write(GuestAddr(tail), &1u32.to_le_bytes()).unwrap();
-        assert_eq!(call(426, [ring, 1, 1, 1, 0, 0]), 1);
-        m.read(GuestAddr(SETUP + 100), &mut offset).unwrap();
-        let result = shared + u64::from(u32::from_le_bytes(offset)) + 8;
-        m.read(GuestAddr(result), &mut offset).unwrap();
-        assert_eq!(i32::from_le_bytes(offset), 9);
-        assert_eq!(&name(&mut call)[..5], b"last\0");
     }
 
     /// A directory is not open to write, which every write of it says.

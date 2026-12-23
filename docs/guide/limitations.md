@@ -1761,6 +1761,13 @@ still follow 7.0 and are moving to master
   (`copy_file_range` into a switch) is taken as without `CAP_SYS_TIME`.
 - **Some system calls**: unimplemented system calls return `ENOSYS`, so some
   programs can carry on without the feature.
+  - A `writev` to a file of `/proc` outside `/proc/sys` joins its buffers
+    into one write, where Linux gives the file each as a write of its own:
+    two for `/proc/self/comm` name the thread after both, not the second. So
+    does an `IORING_OP_WRITEV` to `loginuid`, `oom_score_adj` or
+    `clear_refs`. An io_uring write to a file with a write of its own that
+    is read as a seq file, such as `comm` and `setgroups`, is `ESPIPE`, where
+    Linux writes it.
   - `pwritev2`'s `RWF_NOAPPEND` cannot turn an `O_APPEND` file's append off
     on a Windows host, which gives `EOPNOTSUPP` for such a file there.
     A regular file's `RWF_NOWAIT` read never finds its pages uncached

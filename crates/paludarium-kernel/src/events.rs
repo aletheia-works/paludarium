@@ -36,10 +36,17 @@ pub(crate) fn signalled(c: &Context<'_>) -> bool {
     task_sigpending(c) || c.inbox.notified()
 }
 
+/// Whether the process ends before it runs again, as a page or what the call
+/// sent did not fit the memory limit: its `SIGKILL` is as good as pending.
+pub(crate) fn out_of_memory(c: &Context<'_>) -> bool {
+    socket_memory::is_over() || c.mem.is_out_of_memory()
+}
+
 /// [`signalled`] without the task work (`task_sigpending`), which io_uring's
 /// own wait runs instead of ending (`io_cqring_wait_schedule`).
 pub(crate) fn task_sigpending(c: &Context<'_>) -> bool {
     c.group.status().is_some()
+        || out_of_memory(c)
         || crate::signals::next_pending(c.process, true).is_some()
         || (!c.inbox.owns_wake(c.cancellation) && c.cancellation.load(Ordering::SeqCst))
 }

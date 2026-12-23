@@ -3988,7 +3988,7 @@ struct AddressSpaceData {
     max_map_count: MaxMapCount,
     /// A write found no room under the meter since the last
     /// [`AddressSpace::take_out_of_memory`], which reads it without the
-    /// locks.
+    /// locks, as [`AddressSpace::is_out_of_memory`] does.
     out_of_memory: Arc<AtomicBool>,
     /// How many pages it holds, Linux's `get_mm_rss`: the entries
     /// [`Self::counts`] takes, kept as they change, which a store without
@@ -11664,6 +11664,18 @@ impl AddressSpace {
     /// Whether a write found no room under the meter since the last call.
     pub fn take_out_of_memory(&self) -> bool {
         self.out_of_memory.swap(false, Ordering::SeqCst)
+    }
+    /// Whether a write found no room under the meter, or what a program that
+    /// runs here needed elsewhere did ([`Self::set_out_of_memory`]), and
+    /// [`Self::take_out_of_memory`] did not take that since. Every process
+    /// that runs in this space, now or later, ends then.
+    #[must_use]
+    pub fn is_out_of_memory(&self) -> bool {
+        self.out_of_memory.load(Ordering::SeqCst)
+    }
+    /// Makes [`Self::is_out_of_memory`] true.
+    pub fn set_out_of_memory(&self) {
+        self.out_of_memory.store(true, Ordering::SeqCst);
     }
     /// Private pages are shared until either space writes them, which
     /// copies them; MAP_SHARED pages stay shared. A shared serialization lock

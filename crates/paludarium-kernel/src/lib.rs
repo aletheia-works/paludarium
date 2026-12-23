@@ -1073,10 +1073,14 @@ impl Drop for KernelFaults {
 }
 
 /// Whether the thread's calls needed memory the session's limit had no room
-/// for: a page of `mem`, or what a socket holds of a send.
+/// for, a page of `mem` or what a socket holds of a send, or those of another
+/// that runs in `mem` did. `mem` stays marked, so that every task in it ends
+/// as it looks next, one made meanwhile too, and none that left it.
 fn ran_out_of_memory(mem: &AddressSpace) -> bool {
-    // Both are taken, so that neither is left for a later call.
-    socket_memory::take_over() | mem.take_out_of_memory()
+    if socket_memory::take_over() {
+        mem.set_out_of_memory();
+    }
+    mem.is_out_of_memory()
 }
 
 /// Lists the thread's [`Usage`] in its thread group, once.
@@ -1740,7 +1744,9 @@ impl Kernel {
 
     /// Ends the process, which found no memory under the session's limit,
     /// and every other that runs in `mem` (`CLONE_VM`), whichever of them
-    /// needed it, as Linux 7.4 was measured to.
+    /// needed it, as Linux 7.4 was measured to. One the signal does not
+    /// reach, as it was being made, finds `mem` marked
+    /// ([`ran_out_of_memory`]).
     fn end_for_memory(&mut self, thread: &mut Thread, mem: &AddressSpace) -> Next {
         self.processes.kill_sharers(self.process.pid, mem);
         self.terminate(thread, signal::SIGKILL)

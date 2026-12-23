@@ -5668,6 +5668,11 @@ impl SocketPairEnd {
             }
         }
         if own.bytes.is_empty() {
+            // Those places may have been all that was left.
+            if !pipe && !peek {
+                fit(&mut own.bytes);
+                fit(&mut own.writes);
+            }
             drop(sides);
             return if eof {
                 Ok(Received {
@@ -7098,6 +7103,26 @@ mod events_tests {
             let (bytes, writes) = room(&b);
             assert!(bytes <= 4096 && writes * size_of::<Write>() <= 4096);
         }
+    }
+    /// Nor does one whose queue had only the empty places out-of-band bytes
+    /// were taken from.
+    #[test]
+    fn a_socket_drained_of_out_of_band_places_keeps_little_memory() {
+        let [a, b] = pair();
+        let mut buf = [0; 8];
+        let mut most = 0;
+        for _ in 0..200 {
+            let sent = a.send_out_of_band(b'c', &mut Passed::new(), &Sender::default());
+            assert_eq!(sent, Ok(1));
+            assert_eq!(b.receive_out_of_band(&mut buf, false).unwrap().count, 1);
+            most = most.max(room(&b).1 * size_of::<Write>());
+        }
+        assert!(most > 4096, "{most}");
+        assert_eq!(
+            b.receive(&mut buf, true, false).map(|read| read.count),
+            Err(Errno::EAGAIN)
+        );
+        assert!(room(&b).1 * size_of::<Write>() <= 4096);
     }
     #[test]
     fn a_message_is_stamped_as_sent_or_as_first_read() {

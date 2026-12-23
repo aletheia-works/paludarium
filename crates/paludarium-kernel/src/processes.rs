@@ -7516,9 +7516,14 @@ impl Kernel {
         self.group.reset_namespaces(self.process.pid, namespaces);
         thread.state.credentials = credentials;
         self.processes.mark_executed(self.process.pid);
+        let memory = Arc::new(memory);
         // The address space it leaves keeps its peak (`exec_mm_put_old`).
         self.group.keep_peak(mem.resident_pages().0);
-        self.exec_memory = Some(Arc::new(memory));
+        // The process runs in the new space from here on, before its parent
+        // goes on: what ends the parent for the old one
+        // ([`Processes::kill_sharers`]) leaves it alone.
+        self.publish(thread.tid, &thread.state, &memory);
+        self.exec_memory = Some(memory);
         self.release_vfork();
         Ok((closed, image.fails || copy_failed || overcommitted))
     }

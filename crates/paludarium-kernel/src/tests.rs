@@ -15193,6 +15193,31 @@ mod io_uring {
         assert_eq!(next, Next::Exit(ExitStatus::Signaled(9)));
     }
 
+    /// Nor does the wait run the requests that wait to.
+    #[test]
+    fn a_send_past_the_memory_limit_leaves_the_other_requests_undone() {
+        const GETEVENTS: u64 = 1;
+        const TW: u32 = 1 << 4;
+        const SINGLE_ISSUER: u32 = 1 << 12;
+        const DEFER: u32 = 1 << 13;
+        for flags in [0, SINGLE_ISSUER | DEFER] {
+            let mut f = fixture();
+            let meter = Arc::new(paludarium_mmu::MemoryMeter::new(100));
+            f.kernel.count_sockets(Arc::clone(&meter));
+            let r = ring_with(&mut f, flags);
+            assert_eq!(f.ret(53, &[1, 1, 0, DATA + 0x340]), 0);
+            let mut send = sqe(26, 2);
+            send[4..8].copy_from_slice(&u32_at(&f, DATA + 0x340).to_le_bytes());
+            send[16..24].copy_from_slice(&DATA.to_le_bytes());
+            send[24..28].copy_from_slice(&1000u32.to_le_bytes());
+            push(&mut f, &r, 0, &nop(1, TW, 0, 0, 0));
+            push(&mut f, &r, 1, &send);
+            let next = f.call(426, &[r.fd, 2, 2, GETEVENTS, 0, 0]);
+            assert_eq!(next, Next::Exit(ExitStatus::Signaled(9)), "{flags:#x}");
+            assert_eq!(reap(&mut f, &r), [(2, -12)], "{flags:#x}");
+        }
+    }
+
     #[test]
     fn task_work_completes_after_the_submission() {
         const TW: u32 = 1 << 4;

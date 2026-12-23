@@ -119,6 +119,25 @@ fn a_send_of_the_session_before_ends_nobody_on_the_same_host_thread() {
     );
 }
 
+/// Whatever a call goes on to after a send that did not fit, it waits for
+/// nothing: here a socket's room and its data.
+#[test]
+fn a_call_that_sent_what_does_not_fit_waits_for_nothing() {
+    const MSG_DONTWAIT: u64 = 0x40;
+    for full in [true, false] {
+        let (mut f, _meter) = limited(PLENTY);
+        let (from, to) = pair(&mut f, 53, [1, 1, 0, DATA, 0, 0]);
+        while full && (f.ret(SENDTO, [from, DATA, 4000, MSG_DONTWAIT, 0, 0]) as i64) > 0 {}
+        assert_eq!(socket_memory::over(), Errno::ENOMEM);
+        let next = if full {
+            f.next(SENDTO, [from, DATA, 4000, 0, 0, 0])
+        } else {
+            f.next(RECVFROM, [to, DATA, 1, 0, 0, 0])
+        };
+        assert_eq!(next, Next::Exit(ExitStatus::Signaled(9)), "{full}");
+    }
+}
+
 /// A send that does not fit ends the processes that share the sender's memory
 /// (`CLONE_VM`) too, as Linux 7.4 was measured to; but none before the send
 /// is over, and none with a copy.

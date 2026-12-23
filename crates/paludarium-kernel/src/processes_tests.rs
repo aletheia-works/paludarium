@@ -292,6 +292,47 @@ mod process {
             );
         }
     }
+    /// A process made in the memory as the others end does too.
+    #[test]
+    fn a_child_made_in_memory_that_ran_out_ends_as_it_starts() {
+        let killed = Next::Exit(ExitStatus::Signaled(9));
+        let (mut k, mut t, m) = setup();
+        let vm = [0x100 | 17, 0, 0, 0, 0, 0];
+        syscall(&mut k, &mut t, &m, 56, vm);
+        let (mut sharer, mut sharer_thread) = k.take_child().unwrap();
+        assert_eq!(sharer.checkpoint(&mut sharer_thread, &m), Next::Resume);
+        m.set_out_of_memory();
+        assert_eq!(k.checkpoint(&mut t, &m), killed);
+        // It was in the call as the signal came.
+        for (register, value) in [(reg::RAX, 56), (reg::RDI, vm[0]), (reg::RSI, 0)] {
+            sharer_thread.cpu.gpr[register] = value;
+        }
+        let reason = ExitReason::Syscall {
+            rip: GuestAddr(0x400000),
+        };
+        assert_eq!(sharer.handle(&mut sharer_thread, &m, reason), killed);
+        let (mut child, mut child_thread) = sharer.take_child().unwrap();
+        assert_eq!(child.checkpoint(&mut child_thread, &m), killed);
+    }
+    /// A `vfork` child that runs another program shares its parent's memory
+    /// no more from when the parent goes on.
+    #[test]
+    fn a_parent_whose_memory_ran_out_leaves_a_child_that_ran_execve() {
+        let (mut k, mut t, m) = exec_setup();
+        syscall(&mut k, &mut t, &m, 58, [0; 6]);
+        let (mut child, mut child_thread) = k.take_child().unwrap();
+        assert_eq!(child.checkpoint(&mut child_thread, &m), Next::Resume);
+        let exec = [DATA, 0, 0, 0, 0, 0];
+        assert_eq!(syscall(&mut child, &mut child_thread, &m, 59, exec), 0);
+        // Its parent goes on before the child looks at anything again.
+        m.set_out_of_memory();
+        assert_eq!(
+            k.checkpoint(&mut t, &m),
+            Next::Exit(ExitStatus::Signaled(9))
+        );
+        let own = child.take_exec_memory().unwrap();
+        assert_eq!(child.checkpoint(&mut child_thread, &own), Next::Resume);
+    }
     #[test]
     fn sleep_on_another_process_cpu_clock() {
         let host = Arc::new(paludarium_host::testing::RecordingHost::new());

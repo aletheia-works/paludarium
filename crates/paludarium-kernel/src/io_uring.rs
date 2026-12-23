@@ -5206,6 +5206,7 @@ fn enter(c: &mut Context<'_>, a: [u64; 6]) -> Result<u64, Errno> {
         if flags & ENTER_GETEVENTS != 0
             && ring.flags & SETUP_DEFER_TASKRUN != 0
             && local_pending(ring)
+            && !crate::events::out_of_memory(c)
         {
             run_local(
                 c,
@@ -5324,6 +5325,11 @@ fn wait(
     argp: u64,
     argsz: u64,
 ) -> Result<(), Errno> {
+    // A request the memory limit had no room for ends its process, which
+    // runs no other and waits for none.
+    if crate::events::out_of_memory(c) {
+        return Err(Errno(4)); // EINTR
+    }
     let arg = wait_arg(c, ring, flags, argp, argsz)?;
     if ring.flags & SETUP_DEFER_TASKRUN != 0 && ring.others(c.processes.task_ref(c.tid)) {
         return Err(EEXIST);
@@ -5341,6 +5347,10 @@ fn wait(
     }
     if ring.completions() >= min {
         return Ok(());
+    }
+    // So may one of those that ran just now.
+    if crate::events::out_of_memory(c) {
+        return Err(Errno(4));
     }
     let first = ring.load_u32(CQ_TAIL);
     // The queue's tail it waits for, and how much task work of the ring's
@@ -5398,10 +5408,9 @@ fn wait(
     let mut fresh = true;
     let mut ran = false;
     let result = loop {
-        // A send of its own that the memory limit had no room for ends its
-        // process, which waits for no more.
-        if crate::socket_memory::is_over() {
-            break Err(Errno(4)); // EINTR
+        // Or one that ran as it waited.
+        if crate::events::out_of_memory(c) {
+            break Err(Errno(4));
         }
         let ticket = c.files.readiness.token.value();
         crate::signalfd::waiting(c);
@@ -5454,8 +5463,10 @@ fn wait(
         }
         fresh = false;
     };
-    // Whatever ends it, it runs the work that came.
-    run_waiting(c, file, ring, wanted);
+    // Whatever else ends it, it runs the work that came.
+    if !crate::events::out_of_memory(c) {
+        run_waiting(c, file, ring, wanted);
+    }
     if arg.sigmask != 0
         && result == Err(Errno(4))
         && crate::signals::next_pending(c.process, true).is_some()

@@ -1372,7 +1372,7 @@ paludarium は、まだ若いプロジェクトです。次のことは、今は
   ディレクトリーのうち `modalias`、`uevent`、`crash_hotplug`、`cpufreq`、`cpuidle`、
   `hotplug`、`power`、`smt`、`vulnerabilities` はまだなく、CPU ごとのディレクトリーには
   `online` と `cpu_capacity` しかありません。そこで CPU をオフにすると `EBUSY` です。ほかの
-  ファイル、CPU をオフラインにすること、`mount -t sysfs` は実装中です。呼び出しが書き手を伝えない書き込み（スイッチへの
+  ファイルと、CPU をオフラインにすることは実装中です。呼び出しが書き手を伝えない書き込み（スイッチへの
   `copy_file_range`）は、`CAP_SYS_TIME` がないものとして扱います。
 - **一部のシステムコール**：実装していないシステムコールは `ENOSYS` を返すので、
   プログラムによってはその機能なしで続けられます。
@@ -1491,7 +1491,7 @@ paludarium は、まだ若いプロジェクトです。次のことは、今は
   - `syslog` が読むカーネルのログはいつも空です。Linux のログには起動時のメッセージが
     あります。`kernel.dmesg_restrict` はいつも 1 です（`/proc/sys/kernel/dmesg_restrict`、
     `/proc/kmsg`、`/dev/kmsg` はありません）。`sysfs` が知っているファイルシステムの種類は
-    9 つだけで、Linux には何十もあります。そのため、順は同じでも番号は Linux と違います。
+    10 個だけで、Linux には何十もあります。そのため、順は同じでも番号は Linux と違います。
     AppArmor も SELinux もありません。`lsm_list_modules` が並べるのは 4 つのモジュールで、
     Linux が AppArmor のコンテキストを返すところで、`lsm_get_self_attr` は属性を見つけません。
   - カーネルはいつも integrity でロックダウンしています。Secure Boot でない Linux は
@@ -1621,7 +1621,7 @@ paludarium は、まだ若いプロジェクトです。次のことは、今は
   何もマウントできません（`ENOENT`）。その修正のない Linux 7.0 ではマウントでき、次に名前を
   引くと外れます。単体テストで確かめ、差分テストでは比べません。
 - **mount と umount2 の一部**：`mount` が作るのは tmpfs、BPF ファイルシステム、proc
-  ファイルシステム、バインドマウントと、カーネル自身の devtmpfs をもう一度マウントするもの
+  ファイルシステム、バインドマウントと、sysfs とカーネル自身の devtmpfs をもう一度マウントするもの
   だけで、ほかの型は、それがないカーネルと同じく `ENODEV` です。`fsopen` も同じです。
   proc ファイルシステムは、生成される
   `/proc` そのものにもマウントでき、`move_mount` で動かせます。それより前の Linux の
@@ -1649,7 +1649,7 @@ paludarium は、まだ若いプロジェクトです。次のことは、今は
   ファイル自身のマウントを使います（`setns` の前に開いたものも、いまの名前空間で探し
   ます）。生成されるファイルのバインドマウントが見せるファイルは、`statx` と
   `/proc/self/fdinfo` で、バインドマウントのものではなく `/dev` や `/proc` のマウント ID
-  を持ちます。`/sys` のバインドマウントが見せるファイルも同じく `/sys` のマウント ID を持ちます。
+  を持ちます。
   Linux が `/proc` と `/dev` の下に持つマウントのうち、表にあるのは `/proc`
   と `/dev` 自身、`/dev/pts` の devpts、`/dev/shm` の tmpfs、`/dev/mqueue` の mqueue で、
   `/proc/sys/fs/binfmt_misc` はありません。init が `/sys` の下にするマウント
@@ -1657,7 +1657,7 @@ paludarium は、まだ若いプロジェクトです。次のことは、今は
   `/proc` のバインドマウントを作ります。Linux は、`binfmt_misc` のようなロックされた
   マウントが下にあれば断ります（`EINVAL`）。
   ファイルシステムのコンテキストが作るのは、`mount` と同じく tmpfs、BPF、proc の
-  ファイルシステムと、カーネル自身の devtmpfs をもう一度マウントするものだけで、記録する
+  ファイルシステムと、sysfs とカーネル自身の devtmpfs をもう一度マウントするものだけで、記録する
   メッセージはパラメーターとマウントし直しのものだけです。起動したときからある
   スーパーブロックのコンテキストは、共通のフラグ（`ro`、`sync` など）しか受け取りません。
   コンテキストはスーパーブロックをそのマウントで持つので、そのマウントがなくなると

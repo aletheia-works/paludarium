@@ -188,6 +188,15 @@ struct SuperState {
     read_only: AtomicBool,
     writers: AtomicUsize,
 }
+impl SuperState {
+    /// A new superblock's, read-only with `read_only`.
+    fn new(read_only: bool) -> Arc<Self> {
+        Arc::new(Self {
+            read_only: AtomicBool::new(read_only),
+            ..Self::default()
+        })
+    }
+}
 
 /// One mount's identity: its ID, held until the last [`MountPin`] and
 /// the table both let go of it, as Linux frees a mount's ID with it.
@@ -4348,7 +4357,7 @@ impl HostFs for NamespacedFs {
 
 #[path = "namespace_generated.rs"]
 mod generated;
-pub use generated::{GeneratedAt, GeneratedBacking, GeneratedSource, Kept};
+pub use generated::{GeneratedAt, GeneratedBacking, GeneratedSource, GeneratedSuper, Kept};
 
 #[cfg(test)]
 #[path = "namespace_tests.rs"]

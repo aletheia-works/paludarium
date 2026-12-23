@@ -143,6 +143,8 @@ mod sockets;
 mod syscalls;
 mod sysctl;
 mod sysfs;
+#[cfg(test)]
+mod sysfs_mounts_tests;
 mod syslog;
 mod targets;
 #[cfg(test)]

@@ -5147,7 +5147,7 @@ mod generated_tests {
         let filesystems = String::from_utf8(render_filesystems()).unwrap();
         let lines: Vec<&str> = filesystems.lines().collect();
         assert_eq!(lines.len(), crate::filesystems::TYPES.len());
-        assert_eq!(lines[0], "nodev\ttmpfs");
+        assert_eq!(lines[0], "nodev\tsysfs");
         assert!(lines.contains(&"\text4"));
         assert_eq!(
             render_devices(),

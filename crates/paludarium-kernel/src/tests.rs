@@ -21511,10 +21511,10 @@ mod kernel_info {
         let mut f = fixture();
         let einval = errno(Errno::EINVAL);
         let count = f.ret(139, &[3, 0, 0]);
-        assert_eq!(count, 9);
+        assert_eq!(count, 10);
         f.mem.write(GuestAddr(BUF), b"proc\0").unwrap();
         let proc = f.ret(139, &[1, BUF, 0]);
-        assert_eq!(proc, 1);
+        assert_eq!(proc, 2);
         assert_eq!(f.ret(139, &[2, proc, BUF + 0x40]), 0);
         let mut name = [0; 5];
         f.mem.read(GuestAddr(BUF + 0x40), &mut name).unwrap();
@@ -26343,9 +26343,8 @@ fn prctl_task_perf_events_take_any_arguments() {
     assert_eq!(f.ret(157, &[32, 1, 2, 3, 4]), 0); // PR_TASK_PERF_EVENTS_ENABLE
 }
 
-/// A bind mount of `/sys` shows sysfs's files. As for `/proc` and `/dev`
-/// (limitations), a file found through it has `/sys`'s mount ID in
-/// `statx`, not the bind mount's.
+/// A bind mount of `/sys` shows sysfs's files, which have its mount ID in
+/// `statx`, not `/sys`'s.
 #[test]
 fn a_bind_mount_of_sys_shows_its_files() {
     let mut f = fixture();
@@ -26368,8 +26367,9 @@ fn a_bind_mount_of_sys_shows_its_files() {
         f.mem.read(GuestAddr(buf + 0x90), &mut id).unwrap();
         u64::from_le_bytes(id)
     };
-    let (original, file) = (mount_id(&mut f, sys), mount_id(&mut f, switch));
-    assert_eq!(file, original);
+    let (original, bound) = (mount_id(&mut f, sys), mount_id(&mut f, s));
+    assert_ne!(bound, original);
+    assert_eq!(mount_id(&mut f, switch), bound);
     // And so in /proc/self/fdinfo.
     let fd = f.ret(2, &[switch, 0, 0]);
     let info = put(&mut f, 0x80, format!("/proc/self/fdinfo/{fd}").as_bytes());
@@ -26377,7 +26377,7 @@ fn a_bind_mount_of_sys_shows_its_files() {
     let n = f.ret(0, &[shown, DATA + 0x800, 0x200]);
     let mut text = vec![0; n as usize];
     f.mem.read(GuestAddr(DATA + 0x800), &mut text).unwrap();
-    assert!(String::from_utf8_lossy(&text).contains(&format!("mnt_id:\t{original}\n")));
+    assert!(String::from_utf8_lossy(&text).contains(&format!("mnt_id:\t{bound}\n")));
 }
 
 /// A bind mount of `/proc` or `/dev`, which the kernel generates, shows

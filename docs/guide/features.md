@@ -3927,6 +3927,27 @@ kernel.
   `FSCONFIG_CMD_CREATE` reconfigures the superblock, and `fsmount` mounts it
   again, with `FSMOUNT_NAMESPACE` as the root of a new mount namespace.
 
+- `mount` of type `sysfs`, and `fsopen("sysfs")`, mount the sysfs of the
+  caller's network namespace, with the same files as `/sys`. They need
+  `CAP_SYS_ADMIN` over the user namespace that owns that network namespace
+  (`EPERM`, before any option is read), and take the common flags (`ro`,
+  `sync`, ...) and a `source` alone; any other option is `EINVAL`.
+  - **One superblock** for each network namespace, with one device, which
+    `/sys` has from start-up for the first. Only the mount that makes it
+    decides whether it is read-only; a later `MS_RDONLY` makes that mount
+    alone read-only. `MS_REMOUNT` changes it for every mount of it, and
+    `MS_REMOUNT | MS_BIND` changes one mount. The first user namespace owns
+    every one of them, so `MS_REMOUNT` without `MS_BIND` in another is
+    `EPERM`, in a network namespace of its own too.
+  - **Where:** on a directory (`ENOTDIR`), but not on the root of a mount of
+    the same superblock, `/sys` included (`EBUSY`).
+  - **In a mount namespace** whose owner is not the first user namespace, a
+    sysfs must be there whole already, whose locked read-only and
+    access-time flags the new one keeps (`EPERM`); `fsmount` then logs
+    `e VFS: Mount too revealing`, for a proc file system too.
+  - `chmod`, `chown` and `utimensat` change its files and directories for
+    every mount, until the machine ends.
+
 - A symbolic link on a `nosymfollow` mount is not followed, as Linux's
   `pick_link`: a path that goes through one or ends in one it would follow
   is `ELOOP`, for every call, `openat2` with any `RESOLVE_*` flag, `connect`
@@ -4112,7 +4133,7 @@ kernel.
 
 - `fsopen`, `fsconfig`, `fsmount` and `fspick` (Linux master's
   `fs/fsopen.c`) make a tmpfs, a BPF file system or a proc file system,
-  or mount the kernel's own devtmpfs again, through a file system context,
+  or mount sysfs or the kernel's own devtmpfs again, through a file system context,
   a descriptor (`anon_inode:[fscontext]`) that `fsconfig` fills and acts
   on. `fsopen` needs `CAP_SYS_ADMIN` over the
   mount namespace (`EPERM`) and known flags (`EINVAL`), and any type but
@@ -4127,8 +4148,8 @@ kernel.
   parameter (`EBUSY`); a proc file system's user namespace is the one that
   owns the caller's PID namespace, and its options are those `mount` takes
   for it. `fsmount` checks its flags and mount attributes (`EINVAL`), then,
-  for a proc file system, `mount_too_revealing` (`EPERM`) and what `mount`
-  does not support of it (`EOPNOTSUPP`), then mounts it in a detached tree
+  for a proc file system or sysfs, `mount_too_revealing` (`EPERM`) and what `mount`
+  does not support of a proc file system (`EOPNOTSUPP`), then mounts it in a detached tree
   as `open_tree` makes one (`EINVAL` before the superblock is made, `EBUSY`
   once mounted), which `move_mount` attaches, a proc file system on the
   kernel's own `/proc` too (named by its path, or by a descriptor of it or
@@ -8056,7 +8077,7 @@ kernel.
   The buffer size is 256 KiB (`CONFIG_LOG_BUF_SHIFT` 18), and nothing is
   unread.
 
-- `sysfs` numbers the file system types: `tmpfs`, `proc`, `sockfs`, `bpf`,
+- `sysfs` numbers the file system types: `sysfs`, `tmpfs`, `proc`, `sockfs`, `bpf`,
   `pipefs`, `devpts`, `ext4` and `mqueue`, the types of the files paludarium
   gives (a host file's as `ext4`), in the order Linux registers them. Option
   1 gives a name's index, 2 copies an index's name and 3 gives the count; an

@@ -5,11 +5,12 @@ use paludarium_types::{Errno, GuestAddr};
 use crate::syscalls::{Context, Outcome};
 
 /// The types of the files the emulator gives, as their `statfs` names them:
-/// tmpfs, `/proc`, sockets, the BPF file system, pipes, huge pages,
+/// sysfs, tmpfs, `/proc`, sockets, the BPF file system, pipes, huge pages,
 /// pseudo-terminals, POSIX message queues and the host's files (ext4's), in
 /// the order Linux registers them (its boot's initcalls). Linux has many
 /// more.
-pub(crate) const TYPES: [&[u8]; 9] = [
+pub(crate) const TYPES: [&[u8]; 10] = [
+    b"sysfs",
     b"tmpfs",
     b"proc",
     b"sockfs",

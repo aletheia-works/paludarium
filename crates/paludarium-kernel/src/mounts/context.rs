@@ -1,7 +1,7 @@
 //! The file system context of `fsopen` and `fspick` (Linux's `fs_context`,
 //! `fs/fsopen.c`), which `fsconfig` fills and acts on and `fsmount` mounts,
-//! in Linux master's order of checks. Only tmpfs and the BPF file system
-//! are there, as for `mount`.
+//! in Linux master's order of checks. The types are those `mount`
+//! takes.
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -12,6 +12,7 @@ use paludarium_vfs::{NewTmpfs, Target, mount_flags as mnt};
 
 use super::bpffs::{self, Bpffs};
 use super::procfs::{self, Procfs};
+use super::sysfs::{self, Sysfs};
 use super::{
     AT_FDCWD, CAP_SYS_ADMIN, MS_RDONLY, MS_RMT_MASK, O_CLOEXEC, O_NOFOLLOW, O_PATH, Refused, Tmpfs,
     Value, built_tmpfs, may_mount, outcome, over_superblock, reconfigure_superblock, user_string,
@@ -77,7 +78,7 @@ enum Phase {
 
 /// What a context makes or changes.
 enum Purpose {
-    /// A new tmpfs, BPF or proc file system (`FS_CONTEXT_FOR_MOUNT`): its
+    /// A new tmpfs, BPF, proc or sysfs file system (`FS_CONTEXT_FOR_MOUNT`): its
     /// options, then the superblock `FSCONFIG_CMD_CREATE` made, which
     /// `fsmount` takes.
     Mount {
@@ -102,6 +103,7 @@ enum Options {
     Tmpfs(Box<Tmpfs>),
     Bpf(Box<Bpffs>),
     Proc(Box<Procfs>),
+    Sys(Box<Sysfs>),
     /// The kernel's own devtmpfs again, which takes tmpfs's options.
     Dev(Box<Tmpfs>),
 }
@@ -112,6 +114,9 @@ enum Options {
 enum Made {
     Memory(NewTmpfs),
     Proc(Box<Procfs>),
+    /// The sysfs of a network namespace, whose superblock other mounts may
+    /// show too.
+    Sys(Box<Sysfs>, Arc<crate::sysfs::Super>),
     /// The kernel's own devtmpfs, reconfigured with these options, which
     /// `fsmount` mounts again.
     Dev(Box<Tmpfs>),
@@ -232,7 +237,8 @@ fn installed(c: &mut Context<'_>, context: FsContext, cloexec: bool) -> Result<u
 
 /// `fsopen(fs_name, flags)`: `CAP_SYS_ADMIN` over the caller's mount
 /// namespace (`EPERM`), the flags (`EINVAL`), the name (`EFAULT`, `EINVAL`
-/// beyond a page), then the type: tmpfs, the BPF file system, proc or
+/// beyond a page), then the type: tmpfs, the BPF file system, proc, sysfs
+/// (`EPERM` without CAP_SYS_ADMIN over the caller's network namespace) or
 /// devtmpfs, or `ENODEV` for any other, as from a kernel without it. The
 /// context starts from the type's defaults (`shmem_init_fs_context`,
 /// `bpf_init_fs_context`), devtmpfs's from none, as it reconfigures the
@@ -250,6 +256,7 @@ fn fsopen(c: &mut Context<'_>, name: u64, flags: u64) -> Result<u64, Errno> {
         b"tmpfs" => Options::Tmpfs(Box::new(Tmpfs::fresh(c, None))),
         b"bpf" => Options::Bpf(Box::new(Bpffs::fresh(c, None))),
         b"proc" => Options::Proc(Box::new(Procfs::fresh(None))),
+        b"sysfs" => Options::Sys(Box::new(Sysfs::fresh(c, None)?)),
         super::DEVTMPFS_NAME => Options::Dev(Box::new(Tmpfs::fresh(c, None))),
         _ => return Err(super::ENODEV),
     };
@@ -405,6 +412,10 @@ fn fsconfig(c: &mut Context<'_>, a: [u64; 6]) -> Result<u64, Errno> {
                     ..
                 } => procfs::KIND,
                 Purpose::Mount {
+                    options: Options::Sys(_),
+                    ..
+                } => sysfs::KIND,
+                Purpose::Mount {
                     options: Options::Dev(_),
                     ..
                 } => super::DEVTMPFS,
@@ -427,6 +438,10 @@ fn fsconfig(c: &mut Context<'_>, a: [u64; 6]) -> Result<u64, Errno> {
                     options: Options::Proc(options),
                     ..
                 } => options.parse(c, &key, value, false),
+                Purpose::Mount {
+                    options: Options::Sys(options),
+                    ..
+                } => options.parse(&key, value),
                 Purpose::Mount {
                     options: Options::Dev(options),
                     ..
@@ -480,28 +495,23 @@ fn create(c: &Context<'_>, state: &mut State) -> Result<u64, Errno> {
     if state.phase != Phase::CreateParams {
         return Err(EBUSY);
     }
-    // A proc file system's user namespace is its PID namespace's owner.
-    let proc = matches!(
-        state.purpose,
+    let capable = match &state.purpose {
+        // Its user namespace is its PID namespace's owner.
         Purpose::Mount {
             options: Options::Proc(_),
             ..
-        }
-    );
-    // devtmpfs is not `FS_USERNS_MOUNT`: the first user namespace's.
-    let dev = matches!(
-        state.purpose,
+        } => Procfs::capable(c),
+        // Its network namespace's owner.
+        Purpose::Mount {
+            options: Options::Sys(options),
+            ..
+        } => options.capable(c),
+        // devtmpfs is not `FS_USERNS_MOUNT`: the first user namespace's.
         Purpose::Mount {
             options: Options::Dev(_),
             ..
-        }
-    );
-    let capable = if proc {
-        Procfs::capable(c)
-    } else if dev {
-        c.process.credentials.capable(super::CAP_SYS_ADMIN)
-    } else {
-        c.process.credentials.administers_own()
+        } => c.process.credentials.capable(super::CAP_SYS_ADMIN),
+        _ => c.process.credentials.administers_own(),
     };
     if !capable {
         return Err(Errno::EPERM);
@@ -519,6 +529,10 @@ fn create(c: &Context<'_>, state: &mut State) -> Result<u64, Errno> {
             .map(Made::Memory)
             .map_err(Refused::from),
         Options::Proc(options) => Ok(Made::Proc(options.clone())),
+        Options::Sys(options) => {
+            let superblock = options.superblock(c, 0);
+            Ok(Made::Sys(options.clone(), superblock))
+        }
         // Its options reconfigure the one superblock, whose message a
         // refusal logs.
         Options::Dev(options) => {
@@ -661,12 +675,32 @@ fn fsmount(c: &mut Context<'_>, fd: u64, flags: u64, attrs: u64) -> Result<u64, 
     if state.phase != Phase::AwaitingMount {
         return Err(EBUSY);
     }
+    // `mount_too_revealing`, which leaves the superblock to mount.
+    let kind = match &state.purpose {
+        Purpose::Mount {
+            made: Some(Made::Proc(_)),
+            ..
+        } => Some(procfs::KIND),
+        Purpose::Mount {
+            made: Some(Made::Sys(..)),
+            ..
+        } => Some(sysfs::KIND),
+        _ => None,
+    };
+    if let Some(kind) = kind
+        && let Err(errno) = super::revealing(c, kind, mount_flags)
+    {
+        state.log(&Refused {
+            errno,
+            message: "VFS: Mount too revealing".into(),
+        });
+        return Err(errno);
+    }
     let Purpose::Mount { made, .. } = &mut state.purpose else {
         return Err(EBUSY);
     };
     let namespace = flags & FSMOUNT_NAMESPACE != 0;
-    if namespace && matches!(made, Some(Made::Proc(_))) {
-        Procfs::revealing(c, mount_flags)?;
+    if namespace && kind == Some(procfs::KIND) {
         return Err(Errno::EOPNOTSUPP);
     }
     let Some(new) = made.take() else {
@@ -676,9 +710,7 @@ fn fsmount(c: &mut Context<'_>, fd: u64, flags: u64, attrs: u64) -> Result<u64, 
     // cleaned before the descriptor is: a descriptor it cannot have
     // (`EMFILE`) leaves the context cleaned, and the mount goes with the
     // last hold on it (`dissolve_on_fput`), so a second `fsmount` is
-    // `EBUSY` there too. Making the mount itself does not fail, but for a
-    // proc file system `mount_too_revealing` comes first (`EPERM`), which
-    // leaves the superblock to mount.
+    // `EBUSY` there too. Making the mount itself does not fail.
     let proc = matches!(new, Made::Proc(_) | Made::Dev(_));
     let (point, pin, id) = match new {
         Made::Memory(mut new) => {
@@ -689,6 +721,13 @@ fn fsmount(c: &mut Context<'_>, fd: u64, flags: u64, attrs: u64) -> Result<u64, 
             Ok(made) => made,
             Err(errno) => {
                 *made = Some(Made::Proc(options));
+                return Err(errno);
+            }
+        },
+        Made::Sys(options, superblock) => match options.fsmount(c, &superblock, mount_flags) {
+            Ok(made) => made,
+            Err(errno) => {
+                *made = Some(Made::Sys(options, superblock));
                 return Err(errno);
             }
         },

@@ -1750,8 +1750,8 @@ still follow 7.0 and are moving to master
   directory, `modalias`, `uevent`, `crash_hotplug`, `cpufreq`, `cpuidle`,
   `hotplug`, `power`, `smt` and `vulnerabilities` are not there yet, nor, of
   a CPU's own, anything but `online` and `cpu_capacity`; turning a CPU off
-  there gives `EBUSY`. The other files, taking a CPU offline and
-  `mount -t sysfs` are being implemented. A write whose writer the call does not tell
+  there gives `EBUSY`. The other files and taking a CPU offline are being
+  implemented. A write whose writer the call does not tell
   (`copy_file_range` into a switch) is taken as without `CAP_SYS_TIME`.
 - **Some system calls**: unimplemented system calls return `ENOSYS`, so some
   programs can carry on without the feature.
@@ -1891,7 +1891,7 @@ still follow 7.0 and are moving to master
   - The kernel log that `syslog` reads is always empty, where Linux's holds
     its boot messages, and `kernel.dmesg_restrict` is always 1 (there is no
     `/proc/sys/kernel/dmesg_restrict`, `/proc/kmsg` or `/dev/kmsg`).
-    `sysfs` knows only nine file system types, where Linux has dozens, so
+    `sysfs` knows only ten file system types, where Linux has dozens, so
     their indexes differ from Linux's though not their order. There is no
     AppArmor or SELinux: `lsm_list_modules` lists four modules, and
     `lsm_get_self_attr` finds no attribute where Linux gives AppArmor's
@@ -2048,7 +2048,8 @@ still follow 7.0 and are moving to master
   fix mounts on it and loses the mount at the next lookup. A unit test checks
   this; the differential tests do not compare it.
 - **mount and umount2, in part**: `mount` makes only tmpfs, BPF and proc
-  file systems and bind mounts, and mounts the kernel's own devtmpfs again;
+  file systems and bind mounts, and mounts sysfs and the kernel's own
+  devtmpfs again;
   any other type is `ENODEV`, as from a kernel without it, for `fsopen`
   too. A proc file system may be mounted, or moved
   with `move_mount`, on the generated `/proc` itself. Once Linux's checks
@@ -2080,9 +2081,8 @@ still follow 7.0 and are moving to master
   finds a mount by where its file now is, in the caller's namespace, where
   Linux takes the file's own mount (one opened before a `setns` is looked
   for in the namespace the caller is in now). A file a bind mount of a
-  generated file or of `/sys` shows has, in `statx` and
-  `/proc/self/fdinfo`, the mount ID of `/dev`, `/proc` or `/sys`, not the
-  bind mount's. Of the mounts Linux has under
+  generated file shows has, in `statx` and `/proc/self/fdinfo`, the mount
+  ID of `/dev` or `/proc`, not the bind mount's. Of the mounts Linux has under
   `/proc` and `/dev`, the table has `/proc` and `/dev` themselves, devpts
   on `/dev/pts`, the tmpfs on `/dev/shm` and mqueue on `/dev/mqueue`, not
   `/proc/sys/fs/binfmt_misc`, and it has none of those its init mounts
@@ -2090,7 +2090,7 @@ still follow 7.0 and are moving to master
   privileged owner a bind mount of `/proc` without `MS_REC` is made, where
   Linux refuses it (`EINVAL`) if it has a locked mount below, as
   `binfmt_misc`'s. A file system context makes only a tmpfs, a BPF, a
-  proc file system and the kernel's own devtmpfs again, as `mount` does,
+  proc file system, and sysfs and the kernel's own devtmpfs again, as `mount` does,
   and logs no message but those of its parameters and of a
   reconfiguration; one of a superblock from start-up
   takes only the common flags (`ro`, `sync`, ...). A context keeps its

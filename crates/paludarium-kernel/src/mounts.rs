@@ -18,7 +18,8 @@
 //! passed: a mount on or a move of `/proc` or `/dev`, which hold them (a
 //! bind mount of a file or a directory there shows it), and a move of a
 //! mount from start-up that the lower filesystem shows. It also makes BPF
-//! file systems ([`bpffs`]). Any other file system type is `ENODEV`, as
+//! file systems ([`bpffs`]) and proc file systems ([`procfs`]), and mounts
+//! sysfs ([`sysfs`]) and the kernel's own devtmpfs again. Any other file system type is `ENODEV`, as
 //! from a kernel without it.
 //!
 //! `umount2` unmounts the mounts `mount` made, and the old root after a
@@ -37,6 +38,7 @@ use crate::syscalls::{Context, Outcome};
 mod bpffs;
 mod context;
 mod procfs;
+mod sysfs;
 pub(crate) use context::{FsContext, sys_fsconfig, sys_fsmount, sys_fsopen, sys_fspick};
 mod listing;
 pub(crate) use listing::{accessible, sys_listmount, sys_statmount};
@@ -782,6 +784,7 @@ fn mount(c: &mut Context<'_>, a: [u64; 6]) -> Result<u64, Errno> {
         MS_REMOUNT | MS_BIND | MS_SHARED | MS_PRIVATE | MS_SLAVE | MS_UNBINDABLE | MS_MOVE;
     let new_proc = flags & changes == 0 && kind.as_deref() == Some(procfs::KIND.as_bytes());
     let new_dev = flags & changes == 0 && kind.as_deref() == Some(DEVTMPFS.as_bytes());
+    let new_sys = flags & changes == 0 && kind.as_deref() == Some(sysfs::KIND.as_bytes());
     let place = (AT_FDCWD, crate::files::path(c, a[1])?);
     let refused = crate::files::takes_no_mount(c, target.as_deref(), place, true)?;
     let target = match target {
@@ -863,6 +866,16 @@ fn mount(c: &mut Context<'_>, a: [u64; 6]) -> Result<u64, Errno> {
             options.parse(c, key, Value::of(value), false)?;
         }
         return options.mount(c, &target, refused, sb_flags, mount_flags);
+    }
+    if new_sys {
+        let mut options = sysfs::Sysfs::fresh(c, source)?;
+        for option in data.as_deref().map(split_options).unwrap_or_default() {
+            let Some((key, value)) = option_pair(option) else {
+                continue;
+            };
+            options.parse(key, Value::of(value))?;
+        }
+        return options.mount(c, (&target, refused), sb_flags, mount_flags);
     }
     if new_dev {
         return new_devtmpfs(
@@ -1306,13 +1319,32 @@ fn reconfigure_superblock(
         .map_err(|errno| Refused { errno, message })
 }
 
+/// `mount_too_revealing` for a new mount of type `kind` (proc or sysfs)
+/// with the flags `mount_flags`: in a mount namespace the first user
+/// namespace does not own, the locks of a file system of the type already
+/// wholly there, which the new one takes (`EPERM` for none); none else.
+fn revealing(c: &Context<'_>, kind: &str, mount_flags: u32) -> Result<u32, Errno> {
+    let namespaces = c.group.namespaces(c.tid);
+    if std::ptr::eq(namespaces.mnt.owner(), &**crate::users::first()) {
+        return Ok(0);
+    }
+    c.files
+        .namespaced()
+        .fully_visible(kind, mount_flags)
+        .ok_or(Errno::EPERM)
+}
+
 /// Whether the caller has CAP_SYS_ADMIN over the user namespace that owns
-/// the superblock of `found` (the first one for a mount from start-up, its
-/// PID namespace's owner for a proc file system).
+/// the superblock of `found`: the first one for a mount from start-up and
+/// for any sysfs, whoever owns its network namespace (`fc->global`), and
+/// its PID namespace's owner for a proc file system.
 fn over_superblock(c: &Context<'_>, found: &Target) -> bool {
     let creds = &c.process.credentials;
     if let Some(proc) = found.kept.as_ref().and_then(crate::proc_mounts::Super::of) {
         return creds.capable_in(CAP_SYS_ADMIN, proc.owner());
+    }
+    if (found.kept.as_ref()).is_some_and(|kept| crate::sysfs::Super::of(kept).is_some()) {
+        return creds.capable(CAP_SYS_ADMIN);
     }
     match found
         .owner

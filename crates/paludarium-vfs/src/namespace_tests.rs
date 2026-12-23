@@ -1787,7 +1787,7 @@ fn a_path_outside_the_start_up_mounts_goes_straight_through() {
             source("mqueue", b"/dev/mqueue"),
         ],
         tmpfs(0),
-        source("sysfs", b"/sys"),
+        |_| source("sysfs", b"/sys"),
     )
     .unwrap();
     assert!(fs.fast_for(b"/tmp/f"));

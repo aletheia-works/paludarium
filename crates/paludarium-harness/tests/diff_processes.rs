@@ -1839,6 +1839,11 @@ mod linux {
         // Linux master lists the preferred and the housekeeping CPUs, and
         // reads an empty nohz_full where no CPU goes without a tick.
         sysfs_cpus_latest => ("sysfs-cpus-latest", "sysfs-cpus", latest),
+        // Mounts sysfs, in new network and user namespaces too (CAP_SYS_ADMIN),
+        // and changes the mode and owner of a directory in it.
+        sysfs_mount => ("sysfs-mount", "sysfs-mount", root),
+        // Linux master's FSMOUNT_NAMESPACE (0209e31659d6).
+        sysfs_mount_latest => ("sysfs-mount-latest", "sysfs-mount", root, latest),
         // Makes a network namespace with `lo` up (CAP_SYS_ADMIN, CAP_NET_ADMIN).
         tcp_ack_time => ("tcp-ack-time", "tcp-ack-time", root),
         // Linux master's idiag_timer 5, the delayed acknowledgement's (c698f5cc940d);

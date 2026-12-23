@@ -160,6 +160,8 @@ pub struct Files {
     /// The machine's auxiliary clocks, which `/sys` turns on and off
     /// ([`crate::processes::Processes::aux_clocks`]).
     pub(crate) aux_clocks: Arc<crate::aux_clocks::AuxClocks>,
+    /// The machine's sysfs, which `/sys` and each other mount of it show.
+    pub(crate) sys: Arc<crate::sysfs::SysFs>,
     /// The machine's filesystem through the mount namespace's table, from
     /// the machine's root ([`Self::fs`] keeps to the process's), shared with
     /// the working directory (`CLONE_FS`), as Linux's `fs_struct` holds the
@@ -294,7 +296,8 @@ fn device_names(host: Option<&Arc<dyn paludarium_host::Host>>) -> paludarium_vfs
 /// have), the tmpfs on `/dev/shm` and the sysfs on `/sys`
 /// ([`crate::sysfs`], which turns `aux_clocks` on and off), as Linux has
 /// them from start-up, whose files take their times from `host`'s realtime
-/// clock and charge their pages to `shmem_charges`.
+/// clock and charge their pages to `shmem_charges`. The machine's sysfs
+/// comes with it.
 fn first_table(
     lower: &Arc<dyn FileSystem>,
     host: Option<&Arc<dyn paludarium_host::Host>>,
@@ -302,7 +305,7 @@ fn first_table(
     proc_super: &Arc<crate::proc_mounts::Super>,
     shmem_charges: &paludarium_mmu::ShmemCharges,
     aux_clocks: &Arc<crate::aux_clocks::AuxClocks>,
-) -> Arc<paludarium_vfs::MountTable> {
+) -> (Arc<paludarium_vfs::MountTable>, Arc<crate::sysfs::SysFs>) {
     let table = paludarium_vfs::MountTable::new(&**lower);
     let clock: Arc<dyn Fn() -> Result<u64, Errno> + Send + Sync> = match host {
         Some(host) => {
@@ -374,38 +377,26 @@ fn first_table(
         },
     );
     let started = i128::from(clock().unwrap_or(0));
-    let sys = paludarium_vfs::GeneratedSource {
-        kind: "sysfs",
-        options: "",
-        device: lower.device(b"/sys"),
-        base: b"/sys".to_vec(),
-        path: b"/".to_vec(),
-        stat: crate::sysfs::root_stat(started),
-        // As systemd mounts it.
-        flags: {
-            use paludarium_vfs::mount_flags as mnt;
-            mnt::NOSUID | mnt::NODEV | mnt::NOEXEC | mnt::RELATIME
+    let sys = crate::sysfs::SysFs::new(
+        Arc::clone(aux_clocks),
+        started,
+        {
+            let host = host.cloned();
+            Arc::new(move || {
+                host.as_ref()
+                    .and_then(|host| host.clock(paludarium_host::ClockId::Monotonic).ok())
+                    .unwrap_or(0)
+            })
         },
-        shallow: true,
-        mount_namespace: None,
-        instance: 0,
-        kept: None,
-        backing: Some(crate::sysfs::backing(
-            Arc::clone(aux_clocks),
-            started,
-            {
-                let host = host.cloned();
-                Arc::new(move || {
-                    host.as_ref()
-                        .and_then(|host| host.clock(paludarium_host::ClockId::Monotonic).ok())
-                        .unwrap_or(0)
-                })
-            },
-            {
-                let host = host.cloned();
-                Arc::new(move || host.as_deref().map_or(1, crate::cpus::possible))
-            },
-        )),
+        {
+            let host = host.cloned();
+            Arc::new(move || host.as_deref().map_or(1, crate::cpus::possible))
+        },
+    );
+    // As systemd mounts it.
+    let sys_flags = {
+        use paludarium_vfs::mount_flags as mnt;
+        mnt::NOSUID | mnt::NODEV | mnt::NOEXEC | mnt::RELATIME
     };
     // A new table has no mount yet that would refuse these.
     let _ = paludarium_vfs::NamespacedFs::new(Arc::clone(lower), Arc::clone(&table)).mount_devices(
@@ -413,9 +404,9 @@ fn first_table(
         devices,
         [pts, queues],
         crate::mounts::device_shm(clock, shmem_charges),
-        sys,
+        |superblock| sys.root(&sys.first_super(superblock), sys_flags, true),
     );
-    table
+    (table, sys)
 }
 /// The machine's filesystem as a mount namespace's table shows it: the
 /// lower filesystem (its mounts from start-up), the table's view of it, and
@@ -515,7 +506,7 @@ impl Default for Files {
         let proc_super = Arc::default();
         let shmem_charges = paludarium_mmu::ShmemCharges::default();
         let aux_clocks = Arc::default();
-        let first_mounts = first_table(
+        let (first_mounts, sys) = first_table(
             &lower,
             None,
             &dev_names,
@@ -537,6 +528,7 @@ impl Default for Files {
             dev_super: Arc::new(Mutex::new(crate::mounts::devtmpfs_settings())),
             shmem_charges,
             aux_clocks,
+            sys,
             space: Arc::new(Mutex::new(Space::new(
                 lower,
                 Arc::clone(&first_mounts),
@@ -1036,17 +1028,16 @@ impl Files {
         self.dev_names = device_names(self.host.as_ref());
         self.proc_super = Arc::default();
         self.dev_super = Arc::new(Mutex::new(crate::mounts::devtmpfs_settings()));
-        let old = std::mem::replace(
-            &mut self.first_mounts,
-            first_table(
-                &fs,
-                self.host.as_ref(),
-                &self.dev_names,
-                &self.proc_super,
-                &self.shmem_charges,
-                &self.aux_clocks,
-            ),
+        let (table, sys) = first_table(
+            &fs,
+            self.host.as_ref(),
+            &self.dev_names,
+            &self.proc_super,
+            &self.shmem_charges,
+            &self.aux_clocks,
         );
+        self.sys = sys;
+        let old = std::mem::replace(&mut self.first_mounts, table);
         released_to_notifiers(&self.first_mounts, &self.caches, &self.readiness);
         // The first namespace goes on with the new table: the old one, as it
         // goes, tells fanotify of nothing and does not end the namespace.
@@ -1868,6 +1859,11 @@ impl Files {
         // A name in `/dev` that is no node of the kernel's, on a mount whose
         // file system holds them: the walk finds it there, as in any other.
         if at.backed && dev_held(&at.file) {
+            return None;
+        }
+        // Nor has the kernel any of sysfs's names by their paths: the walk
+        // finds each in the mount it reached.
+        if at.file == b"/sys" || at.file.starts_with(b"/sys/") {
             return None;
         }
         // A walk through a proc file system `mount` made shows its view.

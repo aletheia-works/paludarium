@@ -194,7 +194,7 @@ impl Procfs {
             return Err(Errno::EPERM);
         }
         let namespaced = c.files.namespaced();
-        let locks = Self::revealing(c, mount_flags)?;
+        let locks = super::revealing(c, KIND, mount_flags)?;
         super::lock_mount(refused)?;
         if !super::check_mnt(c, &namespaces.mnt) {
             return Err(Errno::EINVAL);
@@ -222,20 +222,6 @@ impl Procfs {
     fn read_only(&self, sb_flags: u64) -> bool {
         (sb_flags | self.sb_set) & !self.sb_clear & MS_RDONLY != 0
     }
-    /// `mount_too_revealing` for a new mount with the flags `mount_flags`:
-    /// in a mount namespace the first user namespace does not own, the
-    /// locks of a proc file system already wholly there, which the new one
-    /// takes (`EPERM` for none); none else.
-    pub(super) fn revealing(c: &Context<'_>, mount_flags: u32) -> Result<u32, Errno> {
-        let namespaces = c.group.namespaces(c.tid);
-        if std::ptr::eq(namespaces.mnt.owner(), &**crate::users::first()) {
-            return Ok(0);
-        }
-        c.files
-            .namespaced()
-            .fully_visible(KIND, mount_flags)
-            .ok_or(Errno::EPERM)
-    }
     /// `fsmount` of the context's superblock with the mount flags
     /// `mount_flags`: `mount_too_revealing` (`EPERM`), then the mount in a
     /// detached tree of its own, its path, the pin that keeps it
@@ -245,7 +231,7 @@ impl Procfs {
         c: &Context<'_>,
         mount_flags: u32,
     ) -> Result<(Vec<u8>, paludarium_vfs::MountPin, u64), Errno> {
-        let locks = Self::revealing(c, mount_flags)?;
+        let locks = super::revealing(c, KIND, mount_flags)?;
         let read_only = self.read_only(0);
         let pid = c.group.namespaces(c.tid).pid.clone();
         let options = self.applied(Options::default(), false)?;

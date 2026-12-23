@@ -12,17 +12,27 @@
 //! switch reads `0\n` or `1\n`; a write needs `CAP_SYS_TIME` (`EPERM`), then
 //! takes a boolean as `kstrtobool` reads it (`EINVAL`), and turns the clock
 //! on or off, all of it taken whatever it held. No name can be made, removed
-//! or renamed there (`EPERM`, `EACCES` for a file an open would make).
+//! or renamed there (`EPERM`, `EACCES` for a file an open would make), but
+//! `chmod`, `chown` and `utimensat` change any of them until the machine
+//! ends.
+//!
+//! It is mounted on `/sys` from start-up, and `mount -t sysfs` mounts it
+//! again: one superblock for each network namespace ([`Super`]), which all
+//! show the same files here, having none of a network namespace's own.
 
 mod cpu;
 
-use std::sync::{Arc, Mutex, PoisonError};
+use std::collections::BTreeMap;
+use std::sync::{Arc, Mutex, PoisonError, Weak};
 
 use paludarium_host::{DirectoryEntry, FileHandle, FileStat, FsStats, HostFs};
 use paludarium_types::Errno;
 
 use crate::aux_clocks::AuxClocks;
+use crate::namespaces::Namespace;
 
+/// Its type's name, as `mount` takes it and mountinfo shows it.
+pub(crate) const KIND: &str = "sysfs";
 /// sysfs's magic number (`SYSFS_MAGIC`), as `statfs` gives it.
 const SYSFS_MAGIC: u64 = 0x6265_6572;
 /// The size a sysfs attribute's `stat` gives: a page.
@@ -194,35 +204,173 @@ pub(crate) type Raw = Arc<dyn Fn() -> u64 + Send + Sync>;
 /// How many CPUs the machine has.
 pub(crate) type Count = Arc<dyn Fn() -> usize + Send + Sync>;
 
+/// What `chmod`, `chown` and `utimensat` changed of a name.
+#[derive(Clone, Copy, Debug, Default)]
+struct Changed {
+    mode: Option<u32>,
+    uid: Option<u32>,
+    gid: Option<u32>,
+    mtime: Option<i128>,
+}
+impl Changed {
+    /// `chown`, which leaves what is `None` as it is.
+    fn own(&mut self, uid: Option<u32>, gid: Option<u32>) {
+        self.uid = uid.or(self.uid);
+        self.gid = gid.or(self.gid);
+    }
+}
+/// What was changed of each name, by its inode number, which every mount and
+/// open file shows.
+#[derive(Debug, Default)]
+struct Changes(Mutex<BTreeMap<u64, Changed>>);
+impl Changes {
+    fn change(&self, node: Node, f: impl FnOnce(&mut Changed)) {
+        let mut changes = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        f(changes.entry(node.inode()).or_default());
+    }
+    /// `stat` with what was changed of the name.
+    fn shown(&self, mut stat: FileStat) -> FileStat {
+        let changes = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(changed) = changes.get(&stat.inode) {
+            if let Some(mode) = changed.mode {
+                stat.mode = stat.mode & !0o7777 | mode & 0o7777;
+            }
+            stat.uid = changed.uid.unwrap_or(stat.uid);
+            stat.gid = changed.gid.unwrap_or(stat.gid);
+            stat.mtime_ns = changed.mtime.unwrap_or(stat.mtime_ns);
+        }
+        stat
+    }
+}
+
+/// A superblock of sysfs, one for each network namespace it is mounted in,
+/// which its mounts keep ([`paludarium_vfs::Kept`]).
+#[derive(Debug)]
+pub(crate) struct Super {
+    generated: paludarium_vfs::GeneratedSuper,
+}
+impl Super {
+    /// The superblock its mounts share.
+    pub(crate) fn generated(&self) -> &paludarium_vfs::GeneratedSuper {
+        &self.generated
+    }
+    /// The superblock of sysfs that `kept` is of, if it is one.
+    pub(crate) fn of(kept: &paludarium_vfs::Kept) -> Option<&Self> {
+        kept.0.downcast_ref()
+    }
+}
+
+/// The superblocks there are: the first network namespace's, and each other
+/// one's with that namespace.
+#[derive(Debug, Default)]
+struct Supers {
+    first: Weak<Super>,
+    others: Vec<(Weak<Namespace>, Weak<Super>)>,
+}
+
 /// The machine's sysfs, its times those of when the machine started.
 pub(crate) struct SysFs {
     clocks: Arc<AuxClocks>,
     started: i128,
     raw: Raw,
     cpus: Count,
+    changes: Arc<Changes>,
+    supers: Mutex<Supers>,
 }
 impl SysFs {
+    /// sysfs, its files' times `started` (nanoseconds of the real-time
+    /// clock), turning `clocks` on at the time `raw` gives, for a machine of
+    /// `cpus` CPUs.
+    pub(crate) fn new(clocks: Arc<AuxClocks>, started: i128, raw: Raw, cpus: Count) -> Arc<Self> {
+        Arc::new(Self {
+            clocks,
+            started,
+            raw,
+            cpus,
+            changes: Arc::default(),
+            supers: Mutex::default(),
+        })
+    }
     /// The name at `path`, and how many CPUs there are now.
     fn at(&self, path: &[u8]) -> Option<(Node, usize)> {
         let cpus = (self.cpus)();
         Some((Node::at(path, cpus)?, cpus))
     }
-}
-
-/// sysfs, its files' times `started` (nanoseconds of the real-time clock),
-/// turning `clocks` on at the time `raw` gives, for a machine of `cpus` CPUs.
-pub(crate) fn backing(
-    clocks: Arc<AuxClocks>,
-    started: i128,
-    raw: Raw,
-    cpus: Count,
-) -> paludarium_vfs::GeneratedBacking {
-    paludarium_vfs::GeneratedBacking(Arc::new(SysFs {
-        clocks,
-        started,
-        raw,
-        cpus,
-    }))
+    fn change(&self, path: &[u8], f: impl FnOnce(&mut Changed)) -> Result<(), Errno> {
+        let (node, _) = self.at(path).ok_or(Errno::ENOENT)?;
+        self.changes.change(node, f);
+        Ok(())
+    }
+    /// The superblock on `/sys` from start-up, the first network
+    /// namespace's.
+    pub(crate) fn first_super(&self, generated: paludarium_vfs::GeneratedSuper) -> Arc<Super> {
+        let new = Arc::new(Super { generated });
+        self.supers().first = Arc::downgrade(&new);
+        new
+    }
+    /// The superblock of network namespace `net`, or a new one from `make`
+    /// when no mount or context has it.
+    pub(crate) fn super_of(
+        &self,
+        net: &Arc<Namespace>,
+        make: impl FnOnce() -> paludarium_vfs::GeneratedSuper,
+    ) -> Arc<Super> {
+        let mut supers = self.supers();
+        supers
+            .others
+            .retain(|(net, kept)| net.strong_count() != 0 && kept.strong_count() != 0);
+        let first = net.id() == crate::namespaces::NET_NS_INIT_ID;
+        let there = if first {
+            supers.first.upgrade()
+        } else {
+            let same = |of: &Weak<Namespace>| std::ptr::eq(of.as_ptr(), Arc::as_ptr(net));
+            let found = supers.others.iter().find(|(of, _)| same(of));
+            found.and_then(|(_, kept)| kept.upgrade())
+        };
+        there.unwrap_or_else(|| {
+            let new = Arc::new(Super { generated: make() });
+            if first {
+                supers.first = Arc::downgrade(&new);
+            } else {
+                supers
+                    .others
+                    .push((Arc::downgrade(net), Arc::downgrade(&new)));
+            }
+            new
+        })
+    }
+    fn supers(&self) -> std::sync::MutexGuard<'_, Supers> {
+        self.supers.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+    /// Its root, as a mount of `superblock` with the flags `flags`
+    /// ([`paludarium_vfs::mount_flags`]) shows it: the one on `/sys` from
+    /// start-up with `shallow` ([`paludarium_vfs::GeneratedSource::shallow`]).
+    pub(crate) fn root(
+        self: &Arc<Self>,
+        superblock: &Arc<Super>,
+        flags: u32,
+        shallow: bool,
+    ) -> paludarium_vfs::GeneratedSource {
+        paludarium_vfs::GeneratedSource {
+            kind: KIND,
+            options: "",
+            device: superblock.generated.device(),
+            base: b"/sys".to_vec(),
+            path: b"/".to_vec(),
+            stat: node_stat(Node::Root, 1, self.started),
+            flags,
+            shallow,
+            mount_namespace: None,
+            instance: 0,
+            kept: Some(paludarium_vfs::Kept(
+                Arc::clone(superblock) as Arc<dyn std::any::Any + Send + Sync>,
+                None,
+            )),
+            backing: Some(paludarium_vfs::GeneratedBacking(
+                Arc::clone(self) as Arc<dyn paludarium_vfs::FileSystem>
+            )),
+        }
+    }
 }
 
 /// The `stat` of `node` on a machine of `cpus` CPUs, its times `started`.
@@ -257,11 +405,6 @@ fn node_stat(node: Node, cpus: usize, started: i128) -> FileStat {
     }
 }
 
-/// sysfs's root, as the mount on `/sys` shows it.
-pub(crate) fn root_stat(started: i128) -> FileStat {
-    node_stat(Node::Root, 1, started)
-}
-
 impl HostFs for SysFs {
     fn open(&self, path: &[u8], flags: u32, _mode: u32) -> Result<Arc<dyn FileHandle>, Errno> {
         let Some((node, cpus)) = self.at(path) else {
@@ -282,6 +425,7 @@ impl HostFs for SysFs {
         Ok(Arc::new(Opened {
             node,
             stat: node_stat(node, cpus, self.started),
+            changes: Arc::clone(&self.changes),
             cpus: Arc::clone(&self.cpus),
             clocks: Arc::clone(&self.clocks),
             raw: Arc::clone(&self.raw),
@@ -293,7 +437,7 @@ impl HostFs for SysFs {
     }
     fn metadata(&self, path: &[u8], _follow: bool) -> Result<FileStat, Errno> {
         self.at(path)
-            .map(|(node, cpus)| node_stat(node, cpus, self.started))
+            .map(|(node, cpus)| self.changes.shown(node_stat(node, cpus, self.started)))
             .ok_or(Errno::ENOENT)
     }
     fn mkdir(&self, _: &[u8], _: u32) -> Result<(), Errno> {
@@ -344,6 +488,27 @@ impl HostFs for SysFs {
         );
         Ok(entries)
     }
+    fn set_mode(&self, path: &[u8], mode: u32) -> Result<(), Errno> {
+        self.change(path, |changed| changed.mode = Some(mode))
+    }
+    fn set_owner(
+        &self,
+        path: &[u8],
+        _follow: bool,
+        uid: Option<u32>,
+        gid: Option<u32>,
+    ) -> Result<(), Errno> {
+        self.change(path, |changed| changed.own(uid, gid))
+    }
+    fn set_times(
+        &self,
+        path: &[u8],
+        _follow: bool,
+        _atime: Option<i128>,
+        mtime: Option<i128>,
+    ) -> Result<(), Errno> {
+        self.change(path, |changed| changed.mtime = mtime.or(changed.mtime))
+    }
     fn statfs(&self, _path: &[u8]) -> Result<FsStats, Errno> {
         Ok(FsStats {
             kind: SYSFS_MAGIC,
@@ -358,6 +523,7 @@ impl paludarium_vfs::FileSystem for SysFs {}
 struct Opened {
     node: Node,
     stat: FileStat,
+    changes: Arc<Changes>,
     clocks: Arc<AuxClocks>,
     raw: Raw,
     cpus: Count,
@@ -490,7 +656,22 @@ impl FileHandle for Opened {
         Ok(*position)
     }
     fn stat(&self) -> Result<FileStat, Errno> {
-        Ok(self.stat)
+        Ok(self.changes.shown(self.stat))
+    }
+    fn set_mode(&self, mode: u32) -> Result<(), Errno> {
+        self.changes
+            .change(self.node, |changed| changed.mode = Some(mode));
+        Ok(())
+    }
+    fn set_owner(&self, uid: Option<u32>, gid: Option<u32>) -> Result<(), Errno> {
+        self.changes
+            .change(self.node, |changed| changed.own(uid, gid));
+        Ok(())
+    }
+    fn set_times(&self, _atime: Option<i128>, mtime: Option<i128>) -> Result<(), Errno> {
+        self.changes
+            .change(self.node, |changed| changed.mtime = mtime.or(changed.mtime));
+        Ok(())
     }
     fn truncate(&self, _: u64) -> Result<(), Errno> {
         Ok(())
@@ -518,13 +699,12 @@ mod tests {
         let clocks = Arc::new(AuxClocks::default());
         let raw = Arc::new(AtomicU64::new(0));
         let read = Arc::clone(&raw);
-        let fs = backing(
+        let fs: Arc<dyn FileSystem> = SysFs::new(
             Arc::clone(&clocks),
             0,
             Arc::new(move || read.load(Ordering::SeqCst)),
             Arc::new(|| 12),
-        )
-        .0;
+        );
         (clocks, fs, raw)
     }
 

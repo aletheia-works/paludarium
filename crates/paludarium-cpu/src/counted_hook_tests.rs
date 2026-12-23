@@ -25,6 +25,7 @@ fn specialized_fallback_equivalence(
                 maximum_block: maximum,
                 cache_rejections: enabled,
                 skip_first_run: false,
+                refuses: &|_| 0,
             },
             |state, _, rejected| {
                 offered.push(state.rip);
@@ -117,6 +118,7 @@ fn hinted_dispatch_matches_interpreter(bytes: &[u8], budget: u64, maximum: u64) 
             maximum_block: maximum,
             cache_rejections: true,
             skip_first_run: false,
+            refuses: &|_| 0,
         },
         |_, _, _| panic!("pre-rejected boundary must bypass accelerator"),
     );
@@ -253,6 +255,7 @@ fn hint_attempt(
             maximum_block: 64,
             cache_rejections: enabled,
             skip_first_run: false,
+            refuses: &|_| 0,
         },
         |_, _, rejected| {
             calls += 1;
@@ -559,6 +562,7 @@ fn offered_in_one_block(
             maximum_block: 1,
             cache_rejections,
             skip_first_run: false,
+            refuses: &|_| 0,
         },
         |state, _, rejected| {
             offered.push(state.rip.0);
@@ -650,6 +654,7 @@ fn offered_after_first_run(
             maximum_block: 1,
             cache_rejections,
             skip_first_run: true,
+            refuses: &|_| 0,
         },
         |state, _, rejected| {
             offered.push(state.rip.0);
@@ -715,6 +720,65 @@ fn changed_code_has_a_first_run_again() {
     );
 }
 
+/// The accelerator is not offered instructions that those decoded after them
+/// show it would turn down. What is found to be worth offering is not looked at
+/// again until the code changes, nor, where refusals are kept, is the rest.
+#[test]
+fn instructions_certain_to_be_turned_down_are_not_offered() {
+    for cache_rejections in [false, true] {
+        let (_, memory) = machine();
+        let mut cache = DecodeCache::new();
+        // Of the 32 `nop`s, those from the fourth to the eighth are short.
+        let mut run = || {
+            let mut state = CpuState::new(GuestAddr(4096), GuestAddr(8192));
+            let (mut asked, mut offered) = (Vec::new(), Vec::new());
+            let seen = std::cell::RefCell::new(&mut asked);
+            run_cached_with_counted_hook(
+                &mut state,
+                &memory,
+                32,
+                &mut cache,
+                AccelerationPolicy {
+                    maximum_block: 1,
+                    cache_rejections,
+                    skip_first_run: true,
+                    refuses: &|following| {
+                        let at = following[0].rip.0 - 4096;
+                        assert_eq!(following.len() as u64, 32 - at);
+                        seen.borrow_mut().push(at);
+                        if (3..8).contains(&at) {
+                            8 - at as usize
+                        } else {
+                            0
+                        }
+                    },
+                },
+                |state, _, _| {
+                    offered.push(state.rip.0 - 4096);
+                    None
+                },
+            );
+            assert_eq!(state.rip.0, 4096 + 32);
+            (asked, offered)
+        };
+        let all = (0..32).collect::<Vec<u64>>();
+        let long = (0..3).chain(8..32).collect::<Vec<u64>>();
+        let first = (0..4).chain(8..32).collect::<Vec<u64>>();
+        // The first run asks about nothing.
+        assert_eq!(run(), (vec![], vec![]));
+        let (second, third) = if cache_rejections {
+            (first, vec![])
+        } else {
+            (all, (3..8).collect())
+        };
+        assert_eq!(run(), (second.clone(), long.clone()));
+        assert_eq!(run(), (third, long.clone()));
+        memory.write_initial(GuestAddr(4096), &[0x90]).unwrap();
+        assert_eq!(run(), (vec![], vec![]));
+        assert_eq!(run(), (second, long));
+    }
+}
+
 /// The cost profile tells a first run, which the accelerator is not asked
 /// about, from an instruction it did not run.
 #[cfg(feature = "cost-profile")]
@@ -733,6 +797,7 @@ fn the_cost_profile_counts_first_runs_apart() {
                 maximum_block: 1,
                 cache_rejections: true,
                 skip_first_run: true,
+                refuses: &|_| 0,
             },
             |_, _, _| None,
         );

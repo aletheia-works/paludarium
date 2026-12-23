@@ -187,13 +187,10 @@ impl Execution {
                         maximum_block: 64,
                         cache_rejections: self.cache.cache_rejections(),
                         skip_first_run: self.cache.skip_first_run(),
+                        refuses: &|following| self.cache.refuses(following),
                     },
                     kernel.run_stop(),
-                    |state, instruction, deterministic_rejection| {
-                        if !self.cache.eligible(instruction) {
-                            *deterministic_rejection = true;
-                            return None;
-                        }
+                    |state, _, deterministic_rejection| {
                         #[cfg(feature = "cost-profile")]
                         paludarium_cpu::jit_cost::add(
                             paludarium_cpu::jit_cost::Counter::HookAttempts,

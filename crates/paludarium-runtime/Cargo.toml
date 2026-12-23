@@ -21,5 +21,8 @@ paludarium-mmu.workspace = true
 paludarium-types.workspace = true
 paludarium-vfs.workspace = true
 
+[dev-dependencies]
+paludarium-decoder.workspace = true
+
 [lints]
 workspace = true

@@ -190,12 +190,16 @@ struct Decoded {
     /// [`exec::fails_cleanly`]: no [`Snapshot`] is needed.
     fails_cleanly: bool,
     /// Whether the accelerator of [`run_cached_with_counted_hook`] has
-    /// turned this instruction down, with `cache_rejections`, so it is not
-    /// offered again while its block is cached.
+    /// turned this instruction down, or certainly would, with
+    /// `cache_rejections`, so it is not offered again while its block is
+    /// cached.
     rejected: bool,
     /// Whether this has come up to be run in its block before, which an
     /// accelerator with `skip_first_run` waits for. Only its policy sets it.
     seen: bool,
+    /// Whether [`AccelerationPolicy::refuses`] has left this instruction to
+    /// the accelerator, so that it is not consulted at every later run too.
+    offered: bool,
 }
 
 impl Decoded {
@@ -207,6 +211,7 @@ impl Decoded {
             fails_cleanly: exec::fails_cleanly(instruction),
             rejected: false,
             seen: false,
+            offered: false,
         }
     }
 }
@@ -1087,7 +1092,7 @@ pub fn run_cached_with_hook(
 /// boundary is shared with fallback execution; rejected boundaries add no fetch.
 /// A hook must report a positive count no larger than `maximum_block` and must
 /// leave state unchanged on rejection, as with `run_cached_with_hook`.
-pub struct AccelerationPolicy {
+pub struct AccelerationPolicy<'a> {
     pub maximum_block: u64,
     /// Opt-in only: rejected boundaries may run interpreted until code changes.
     pub cache_rejections: bool,
@@ -1095,25 +1100,36 @@ pub struct AccelerationPolicy {
     /// interpreted without offering it. Much code runs once, and compiling
     /// it costs more than running it.
     pub skip_first_run: bool,
+    /// Given the instruction to be offered and those decoded after it in its
+    /// cached block, how many of them, from the first, the accelerator would
+    /// certainly turn down. They run interpreted without being offered. 0
+    /// where the accelerator has to be asked, which then holds while the
+    /// block is cached.
+    pub refuses: &'a dyn Fn(&[Instruction]) -> usize,
 }
 
-impl From<u64> for AccelerationPolicy {
+fn refuses_none(_: &[Instruction]) -> usize {
+    0
+}
+
+impl From<u64> for AccelerationPolicy<'_> {
     fn from(maximum_block: u64) -> Self {
         Self {
             maximum_block,
             cache_rejections: false,
             skip_first_run: false,
+            refuses: &refuses_none,
         }
     }
 }
 
 #[inline(never)]
-pub fn run_cached_with_counted_hook(
+pub fn run_cached_with_counted_hook<'a>(
     state: &mut CpuState,
     mem: &AddressSpace,
     budget: u64,
     cache: &mut DecodeCache,
-    policy: impl Into<AccelerationPolicy>,
+    policy: impl Into<AccelerationPolicy<'a>>,
     accelerate: impl FnMut(&mut CpuState, &Instruction, &mut bool) -> Option<(ExitReason, u64)>,
 ) -> ExitReason {
     run_cached_with_counted_hook_until(state, mem, budget, cache, policy, &NEVER, accelerate)
@@ -1123,12 +1139,12 @@ pub fn run_cached_with_counted_hook(
 /// used up, at the first block it is to look up once another thread has
 /// set `stop`.
 #[inline(never)]
-pub fn run_cached_with_counted_hook_until(
+pub fn run_cached_with_counted_hook_until<'a>(
     state: &mut CpuState,
     mem: &AddressSpace,
     budget: u64,
     cache: &mut DecodeCache,
-    policy: impl Into<AccelerationPolicy>,
+    policy: impl Into<AccelerationPolicy<'a>>,
     stop: &AtomicBool,
     mut accelerate: impl FnMut(&mut CpuState, &Instruction, &mut bool) -> Option<(ExitReason, u64)>,
 ) -> ExitReason {
@@ -1139,15 +1155,7 @@ pub fn run_cached_with_counted_hook_until(
         (true, false) => run_counted_policy::<true, false>,
         (true, true) => run_counted_policy::<true, true>,
     };
-    run(
-        state,
-        mem,
-        budget,
-        cache,
-        policy.maximum_block,
-        stop,
-        &mut accelerate,
-    )
+    run(state, mem, budget, cache, &policy, stop, &mut accelerate)
 }
 
 // Keep the invariant policy outside each instruction's dispatch loop.
@@ -1157,10 +1165,11 @@ fn run_counted_policy<const CACHE_REJECTIONS: bool, const SKIP_FIRST_RUN: bool>(
     mem: &AddressSpace,
     budget: u64,
     cache: &mut DecodeCache,
-    maximum_block: u64,
+    policy: &AccelerationPolicy<'_>,
     stop: &AtomicBool,
     mut accelerate: impl FnMut(&mut CpuState, &Instruction, &mut bool) -> Option<(ExitReason, u64)>,
 ) -> ExitReason {
+    let (maximum_block, refuses) = (policy.maximum_block, policy.refuses);
     let mut consumed = 0;
     #[cfg(feature = "cost-profile")]
     let mut observed_chain = jit_cost::Chain::default();
@@ -1168,8 +1177,8 @@ fn run_counted_policy<const CACHE_REJECTIONS: bool, const SKIP_FIRST_RUN: bool>(
     let observed_space = mem.code_epoch().0;
     // As in `run_cached`, a block is looked up only where the instructions
     // do not follow each other in memory; every instruction is still offered
-    // to the accelerator first, unless it has turned the instruction down or
-    // skips the instruction's first run.
+    // to the accelerator first, unless it has turned the instruction down,
+    // would certainly do so, or skips the instruction's first run.
     'blocks: while consumed < budget {
         if stop.load(Ordering::Relaxed) {
             break;
@@ -1217,9 +1226,23 @@ fn run_counted_policy<const CACHE_REJECTIONS: bool, const SKIP_FIRST_RUN: bool>(
                 && !rejected
                 && !std::mem::replace(&mut cache.code.decoded[i].seen, true);
             if !rejected && !first_run && maximum_block > 0 && budget - consumed >= maximum_block {
-                let instruction = cache.code.instructions[i];
-                if let Some((reason, count)) =
-                    accelerate(state, &instruction, &mut deterministic_rejection)
+                let refused = if cache.code.decoded[i].offered {
+                    0
+                } else {
+                    let refused = refuses(&cache.code.instructions[i..end]);
+                    cache.code.decoded[i].offered = refused == 0;
+                    refused
+                };
+                let instruction = &cache.code.instructions[i];
+                if refused > 0 {
+                    deterministic_rejection = true;
+                    if CACHE_REJECTIONS {
+                        for decoded in cache.code.decoded[i..end].iter_mut().take(refused) {
+                            decoded.rejected = true;
+                        }
+                    }
+                } else if let Some((reason, count)) =
+                    accelerate(state, instruction, &mut deterministic_rejection)
                 {
                     assert!(
                         count > 0 && count <= maximum_block,
@@ -1234,7 +1257,7 @@ fn run_counted_policy<const CACHE_REJECTIONS: bool, const SKIP_FIRST_RUN: bool>(
                             generation,
                             observed_rip,
                             1,
-                            &instruction,
+                            instruction,
                         );
                     }
                     if matches!(reason, ExitReason::BudgetExhausted { .. }) {

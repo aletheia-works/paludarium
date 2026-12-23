@@ -105,6 +105,7 @@ impl DiagnosticBench {
                         maximum_block: 64,
                         cache_rejections: true,
                         skip_first_run: false,
+                        refuses: &|_| 0,
                     },
                     |_, _, det| {
                         *det = true;
@@ -208,6 +209,7 @@ impl DiagnosticBench {
                                 maximum_block: 64,
                                 cache_rejections: true,
                                 skip_first_run: false,
+                                refuses: &|_| 0,
                             },
                             |_, _, det| {
                                 *det = true;
@@ -307,6 +309,7 @@ mod tests {
                 maximum_block: 64,
                 cache_rejections: true,
                 skip_first_run: false,
+                refuses: &|_| 0,
             },
             |_, _, _| panic!("every measured boundary must already be rejected"),
         );

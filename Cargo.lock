@@ -521,6 +521,7 @@ name = "paludarium-runtime"
 version = "0.22.0"
 dependencies = [
  "paludarium-cpu",
+ "paludarium-decoder",
  "paludarium-host",
  "paludarium-jit",
  "paludarium-kernel",

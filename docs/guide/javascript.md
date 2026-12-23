@@ -208,6 +208,7 @@ see the design decisions).
 
 With `jit: true`, paludarium translates blocks of x86-64 register instructions
 into WebAssembly modules inside the guest's Worker and caches them. It leaves
-out blocks that a thread runs only once; they and everything else run in the
+out short runs of such instructions, and code that a thread runs only once;
+they and everything else run in the
 interpreter, with the same results. In the measured Node.js run, the whole probe program was about 21 % faster with the JIT. See
 [Testing and verification](../design/quality#jit-and-the-interpreter).

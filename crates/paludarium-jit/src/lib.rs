@@ -86,9 +86,11 @@ pub trait CodeCache: Send + Sync {
     fn skip_first_run(&self) -> bool {
         false
     }
-    /// Optional decoded-boundary filter. Existing caches see every boundary.
-    fn eligible(&self, _instruction: &paludarium_decoder::Instruction) -> bool {
-        true
+    /// Given decoded instructions that follow each other in memory, how many
+    /// of them, from the first, this cache certainly has and makes no code
+    /// for: it is not asked at those. 0 where only asking tells.
+    fn refuses(&self, _following: &[paludarium_decoder::Instruction]) -> usize {
+        0
     }
     /// Runs translated code for `state.rip` if there is any and returns why it
     /// stopped; `None` means "not translated, use the interpreter".
@@ -115,19 +117,12 @@ pub trait CodeCache: Send + Sync {
     fn invalidate(&self, page: GuestAddr);
 }
 
-/// Cheap selection using the interpreter's already-decoded instruction. This
-/// only rejects unsupported first instructions; translation still validates
-/// every instruction and MMU epoch before any execution.
-pub fn eligible_instruction(instruction: &paludarium_decoder::Instruction) -> bool {
-    block::operation(instruction).is_some()
-}
-
 #[cfg(test)]
 mod eligibility_tests {
     use super::*;
     fn check(bytes: &[u8], expected: bool) {
         let instruction = paludarium_decoder::decode(bytes, GuestAddr(4096)).unwrap();
-        assert_eq!(eligible_instruction(&instruction), expected);
+        assert_eq!(block::refuses(&[instruction], 1) == 0, expected);
         assert_eq!(crate::block::extract(bytes, 4096).is_some(), expected);
     }
     #[test]

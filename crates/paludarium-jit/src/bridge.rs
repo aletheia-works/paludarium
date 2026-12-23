@@ -326,8 +326,8 @@ impl CodeCache for WasmCodeCache {
     fn skip_first_run(&self) -> bool {
         true
     }
-    fn eligible(&self, instruction: &paludarium_decoder::Instruction) -> bool {
-        crate::eligible_instruction(instruction)
+    fn refuses(&self, following: &[paludarium_decoder::Instruction]) -> usize {
+        block::refuses(following, self.minimum_block)
     }
     fn try_run(&self, state: &mut CpuState, memory: &AddressSpace) -> Option<ExitReason> {
         self.try_run_counted(state, memory)
@@ -536,6 +536,7 @@ mod tests {
                     maximum_block: 64,
                     cache_rejections: cache.cache_rejections(),
                     skip_first_run: cache.skip_first_run(),
+                    refuses: &|following| cache.refuses(following),
                 },
                 |state, _, rejected| {
                     let (result, refused) = cache.try_run_with_hint(state, &memory);
@@ -545,6 +546,44 @@ mod tests {
             );
             assert_eq!(bridge.prepares.load(Ordering::Relaxed), compiled);
             assert_eq!(cache.statistics().translated_blocks, u64::from(compiled));
+        }
+    }
+    /// Code whose decoded instructions show that it is too short is run again
+    /// and again without the cache being asked; a block long enough is
+    /// compiled from its second run, as ever.
+    #[test]
+    fn code_too_short_is_never_asked_about() {
+        // Two or three times mov eax, 42; then syscall
+        for (moves, fallbacks, translated) in [(2, 0, 0), (3, 0, 1)] {
+            let mut code = [0xb8, 42, 0, 0, 0].repeat(moves);
+            code.extend_from_slice(&[0x0f, 5]);
+            let (mut state, memory) = machine(&code, 0);
+            let cache = WasmCodeCache::new(Arc::new(WarmBridge::default())).with_minimum_block(3);
+            let mut decode = paludarium_cpu::DecodeCache::new();
+            for _ in 0..4 {
+                state.rip = GuestAddr(4096);
+                let exit = paludarium_cpu::run_cached_with_counted_hook(
+                    &mut state,
+                    &memory,
+                    1000,
+                    &mut decode,
+                    paludarium_cpu::AccelerationPolicy {
+                        maximum_block: 64,
+                        cache_rejections: cache.cache_rejections(),
+                        skip_first_run: cache.skip_first_run(),
+                        refuses: &|following| cache.refuses(following),
+                    },
+                    |state, _, rejected| {
+                        let (result, refused) = cache.try_run_with_hint(state, &memory);
+                        *rejected = refused;
+                        result
+                    },
+                );
+                assert!(matches!(exit, ExitReason::Syscall { .. }));
+            }
+            let statistics = cache.statistics();
+            assert_eq!(statistics.fallbacks, fallbacks, "{moves}");
+            assert_eq!(statistics.translated_blocks, translated, "{moves}");
         }
     }
     #[test]

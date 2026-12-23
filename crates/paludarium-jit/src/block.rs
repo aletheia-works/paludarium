@@ -204,6 +204,23 @@ pub(crate) fn operation(instruction: &paludarium_decoder::Instruction) -> Option
     )
 }
 
+/// How many of `following`, decoded instructions that follow each other in
+/// memory, start no block of `minimum` instructions, counted from the first
+/// one: up to the instruction that ends the block before it is long enough.
+/// 0 where the first may start one, also where `following` ends too soon to
+/// tell. [`extract`] still checks every instruction of the block.
+pub(crate) fn refuses(following: &[paludarium_decoder::Instruction], minimum: usize) -> usize {
+    for (before, instruction) in following.iter().take(minimum).enumerate() {
+        match operation(instruction) {
+            None => return before + 1,
+            Some(Operation::Branch { .. }) if before + 1 < minimum => return before + 1,
+            Some(Operation::Branch { .. }) => return 0,
+            Some(_) => {}
+        }
+    }
+    0
+}
+
 /// The complete acceptance predicate for one instruction at the start of
 /// `bytes`: the decoded form and, for vector forms, the raw encoding.
 fn accepted(instruction: &paludarium_decoder::Instruction, bytes: &[u8]) -> Option<Operation> {
@@ -449,6 +466,57 @@ mod tests {
             5,
             Vector::ShuffleDwords(0)
         ));
+    }
+
+    /// What the decoded instructions alone rule out is what reading and
+    /// decoding the code again would refuse, no more and no less.
+    #[test]
+    fn block_refuses_exactly_the_starts_of_short_blocks() {
+        // mov ecx, 4; add rax, 1; pxor xmm0, xmm0; je +0; mov rax, [rdi]; ret
+        let forms: [&[u8]; 6] = [
+            &[0xb9, 4, 0, 0, 0],
+            &[0x48, 0x83, 0xc0, 1],
+            &[0x66, 0x0f, 0xef, 0xc0],
+            &[0x74, 0],
+            &[0x48, 0x8b, 7],
+            &[0xc3],
+        ];
+        // Every sequence of 5 of them, with a `ret` after it.
+        for mut number in 0..6usize.pow(5) {
+            let (mut code, mut starts) = (Vec::new(), Vec::new());
+            for _ in 0..5 {
+                starts.push(code.len());
+                code.extend_from_slice(forms[number % 6]);
+                number /= 6;
+            }
+            starts.push(code.len());
+            code.push(0xc3);
+            let decoded = starts
+                .iter()
+                .map(|&at| decode(&code[at..], GuestAddr(4096 + at as u64)).unwrap())
+                .collect::<Vec<_>>();
+            let length = |i: usize| {
+                extract(&code[starts[i]..], 4096 + starts[i] as u64)
+                    .map_or(0, |block| block.operations.len())
+            };
+            for minimum in 1..=5 {
+                for i in 0..decoded.len() {
+                    let refused = refuses(&decoded[i..], minimum);
+                    assert_eq!(
+                        refused > 0,
+                        length(i) < minimum,
+                        "{code:02x?} {i} {minimum}"
+                    );
+                    assert!((i..i + refused).all(|j| length(j) < minimum));
+                }
+            }
+            // Where the decoded instructions end before the block does, only
+            // asking tells.
+            if length(0) == 2 && !matches!(operation(&decoded[1]), Some(Operation::Branch { .. })) {
+                assert_eq!(refuses(&decoded[..2], 3), 0);
+                assert_eq!(refuses(&decoded, 3), 3);
+            }
+        }
     }
 
     #[test]

@@ -80,7 +80,11 @@ used last is in that slot and the other in the slot beside it, where a lookup
 looks second, and they change places when that one is found. With the
 WebAssembly JIT the loop walks the blocks in the same way,
 and offers each instruction to the JIT before running it, unless the JIT has
-turned that instruction down while its block has been cached. An instruction's
+turned that instruction down while its block has been cached. It does not offer
+one either where the instructions already decoded after it in its block show
+that the JIT would turn it down: the instructions it translates end there after
+fewer than it makes a block of. So the JIT looks nothing up and reads no code
+for those, which are most of a program's code. An instruction's
 first run in a cached block is not offered either, so code that runs only once
 is never compiled: compiling it takes longer than running it. Each thread and
 each block counts for itself, so a loop that a program falls into is offered

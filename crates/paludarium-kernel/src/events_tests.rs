@@ -3445,9 +3445,9 @@ fn icmp_counts_the_errors_of_neighbours_that_give_up() {
         let unheard = u64::from(closed);
         assert_eq!(icmp_counts(&mut f).0, [1, unheard, 1, 1, 0, 0, 1]);
     }
-    // A connect's, one for each SYN that waited: the first ends it, or,
-    // with a lower TTL than it takes, none does.
-    for (least, unheard) in [(64, 2), (65, 0)] {
+    // A connect's, one for the one SYN that waits: it ends it, or, with a
+    // lower TTL than it takes, does not.
+    for least in [64, 65] {
         let mut f = veth_fixture();
         f.host.now.store(start, Ordering::SeqCst);
         let client = f.ret(41, [2, 1 | 0x800, 0, 0, 0, 0]);
@@ -3456,7 +3456,7 @@ fn icmp_counts_the_errors_of_neighbours_that_give_up() {
         let connected = f.ret(42, [client, DATA, 16, 0, 0, 0]);
         assert_eq!(connected, Errno(115).to_syscall_return());
         wait(&mut f, 3);
-        assert_eq!(icmp_counts(&mut f).0, [3, unheard, 3, 3, 0, 0, 3]);
+        assert_eq!(icmp_counts(&mut f).0, [1, 0, 1, 1, 0, 0, 1], "{least}");
     }
 }
 /// Connections made while a neighbour nobody answers for is resolving fail
@@ -3599,14 +3599,40 @@ impl Waiting {
     fn family(&self) -> u8 {
         if self.v6 { 10 } else { 2 }
     }
+    /// An address on neither end's subnet.
+    fn far(&self) -> Vec<u8> {
+        let mut ip = self.ip(9);
+        ip[if self.v6 { 5 } else { 1 }] = 9;
+        ip
+    }
+    /// Adds A's route to [`Self::far`] through `last`, or deletes it.
+    fn route(&mut self, last: u8, adds: bool) {
+        let bits = if self.v6 { 128 } else { 32 };
+        let mut route = vec![self.family(), bits, 0, 0, 254, 3, 0, 1, 0, 0, 0, 0];
+        route.extend(Self::attribute(1, &self.far()));
+        route.extend(Self::attribute(5, &self.ip(last)));
+        route.extend(Self::attribute(4, &1000u32.to_le_bytes()));
+        self.request(if adds { 24 } else { 25 }, &route);
+    }
     /// B has `last` too, and listens on port 9.
     fn answers(&mut self, last: u8) {
+        let ip = self.ip(last);
+        self.has(&ip);
+        self.listens(&ip);
+    }
+    /// B has `ip` too.
+    fn has(&mut self, ip: &[u8]) {
         enter(&mut self.f, self.ns_b);
         let mut address = vec![self.family(), if self.v6 { 64 } else { 24 }, 2, 0];
         address.extend(1001u32.to_le_bytes());
-        address.extend(Self::attribute(2, &self.ip(last)));
+        address.extend(Self::attribute(2, ip));
         self.request(20, &address);
-        let size = self.name(last);
+        enter(&mut self.f, self.ns_a);
+    }
+    /// B listens on port 9 of its `ip`.
+    fn listens(&mut self, ip: &[u8]) {
+        enter(&mut self.f, self.ns_b);
+        let size = self.name_of(ip);
         let family = u64::from(self.family());
         let listener = self.f.ret(41, [family, 1 | 0x800, 0, 0, 0, 0]);
         let f = &mut self.f;
@@ -3624,20 +3650,25 @@ impl Waiting {
         self.request(28, &neighbour);
     }
     fn name(&mut self, last: u8) -> u64 {
+        self.name_of(&self.ip(last))
+    }
+    fn name_of(&mut self, ip: &[u8]) -> u64 {
         let mut name = [0u8; 28];
-        let ip = self.ip(last);
         let at = if self.v6 { 8 } else { 4 };
         name[..4].copy_from_slice(&[self.family(), 0, 0, 9]);
-        name[at..at + ip.len()].copy_from_slice(&ip);
+        name[at..at + ip.len()].copy_from_slice(ip);
         self.f.mem.write(GuestAddr(DATA + 0x200), &name).unwrap();
         if self.v6 { 28 } else { 16 }
     }
     /// A nonblocking connection to `last`, with the lowest TTL `least`.
     fn connect(&mut self, last: u8, least: u8) -> u64 {
+        self.connect_to(&self.ip(last), least)
+    }
+    fn connect_to(&mut self, ip: &[u8], least: u8) -> u64 {
         let family = u64::from(self.family());
         let fd = self.f.ret(41, [family, 1 | 0x800, 0, 0, 0, 0]);
         self.takes_from(fd, least);
-        let size = self.name(last);
+        let size = self.name_of(ip);
         let r = self.f.ret(42, [fd, DATA + 0x200, size, 0, 0, 0]);
         assert_eq!(r, Errno(115).to_syscall_return());
         fd
@@ -3754,6 +3785,129 @@ fn a_syn_sent_again_elsewhere_leaves_the_neighbour_that_gave_up() {
         assert_eq!(t.state(fd), (110, false), "{elsewhere}");
     }
 }
+/// The SYN that waited goes to the neighbour it waited for, whatever its
+/// route is by then.
+#[test]
+fn a_syn_goes_to_the_gateway_it_waited_for() {
+    for v6 in [false, true] {
+        let mut t = Waiting::new(v6);
+        let far = t.far();
+        t.has(&far);
+        t.listens(&far);
+        t.route(3, true);
+        let fd = t.connect_to(&far, 0);
+        t.at(500);
+        t.route(3, false);
+        t.route(4, true);
+        t.answers(3);
+        t.datagram(3);
+        t.at(500);
+        assert_eq!(t.state(fd), (0, true), "{v6}");
+    }
+}
+/// After a host unreachable the socket took no notice of, each SYN sent
+/// again looks for a route, though the last found none.
+#[test]
+fn a_syn_sent_again_finds_the_route_that_came_back() {
+    for v6 in [false, true] {
+        let mut t = Waiting::new(v6);
+        let far = t.far();
+        t.has(&far);
+        t.listens(&far);
+        t.route(3, true);
+        let fd = t.connect_to(&far, 255);
+        t.at(3_200);
+        t.takes_from(fd, 0);
+        t.route(3, false);
+        t.at(4_500);
+        t.route(2, true);
+        t.at(4_999);
+        assert_eq!(t.state(fd), (0, false), "{v6}");
+        t.at(5_000);
+        assert_eq!(t.state(fd), (0, true), "{v6}");
+    }
+}
+/// The last SYN went with the neighbour that gave up: one that resolves
+/// after sends nothing.
+#[test]
+fn a_dropped_syn_does_not_go_once_its_neighbour_resolves() {
+    for v6 in [false, true] {
+        let mut t = Waiting::new(v6);
+        let fd = t.connect(9, 255);
+        // The last SYN goes at 67 seconds.
+        t.at(71_000);
+        t.takes_from(fd, 0);
+        t.answers(9);
+        t.datagram(9);
+        t.at(130_999);
+        assert_eq!(t.state(fd), (0, false), "{v6}");
+        t.at(131_000);
+        assert_eq!(t.state(fd), (110, false), "{v6}");
+    }
+}
+/// A reset with less TTL than the socket takes ends nothing: its SYN goes
+/// again, to a listener that has come by then.
+#[test]
+fn a_reset_of_too_low_a_ttl_leaves_the_connection_trying() {
+    for v6 in [false, true] {
+        let mut t = Waiting::new(v6);
+        let fd = t.connect(9, 255);
+        t.at(3_200);
+        let ip = t.ip(9);
+        t.has(&ip);
+        t.at(4_000);
+        assert_eq!(t.state(fd), (0, false), "{v6}");
+        t.takes_from(fd, 0);
+        t.listens(&ip);
+        t.at(5_000);
+        assert_eq!(t.state(fd), (0, true), "{v6}");
+    }
+}
+/// One SYN waits for a neighbour nobody has, though its timer runs at 1, 2
+/// and 3 seconds: one host unreachable goes for it, and comes back but with
+/// the loopback down, where the connection goes on. The SYN sent again at 4
+/// seconds waits as the first did, and goes once the neighbour resolves.
+#[test]
+fn one_syn_waits_for_its_neighbour_and_brings_one_unreachable() {
+    const RETRANS_SEGS: usize = 7;
+    for (v6, up) in [(false, true), (true, true), (false, false), (true, false)] {
+        let mut t = Waiting::new(v6);
+        if !up {
+            t.request(16, &[0u32, 1, 0, 1].map(u32::to_le_bytes).concat());
+        }
+        let fd = t.connect(9, 0);
+        let counted = |t: &mut Waiting| {
+            let six = icmp_counts(&mut t.f).2;
+            let of = |name: &str| {
+                let line = six.iter().find_map(|line| line.strip_prefix(name));
+                line.map_or(0, |count| count.trim().parse().unwrap())
+            };
+            let four = icmp_counts(&mut t.f).0;
+            let [sent, came]: [u64; 2] = if v6 {
+                ["OutDestUnreachs", "InDestUnreachs"].map(of)
+            } else {
+                [four[6], four[2]]
+            };
+            let sent_again = tcp_counts(&mut t.f)[RETRANS_SEGS];
+            [sent, came, sent_again, tcp_ext(&mut t.f, "TCPTimeouts")]
+        };
+        t.at(2_999);
+        assert_eq!(counted(&mut t), [0, 0, 0, 2], "{v6} {up}");
+        t.at(3_000);
+        assert_eq!(counted(&mut t), [1, u64::from(up), 0, 3], "{v6} {up}");
+        if up {
+            assert_eq!(t.state(fd), (113, false), "{v6}");
+            continue;
+        }
+        assert_eq!(t.state(fd), (0, false), "{v6}");
+        t.at(4_500);
+        assert_eq!(counted(&mut t), [1, 0, 1, 4], "{v6}");
+        t.answers(9);
+        t.datagram(9);
+        t.at(4_500);
+        assert_eq!(t.state(fd), (0, true), "{v6}");
+    }
+}
 /// What joins the wait for a neighbour asks nothing of its own: one ARP
 /// request or neighbour solicitation goes for all.
 #[test]
@@ -3766,6 +3920,50 @@ fn a_neighbour_is_asked_for_once() {
         t.datagram(9);
         t.connect(9, 0);
         assert_eq!(sent(&mut t) - before, 1, "{v6}");
+    }
+}
+/// A request that uses a neighbour (`NTF_USE`) asks for it as a packet
+/// does: once while it is not resolved, and a peer that answers learns who
+/// asked.
+#[test]
+fn a_request_that_uses_a_neighbour_asks_for_it() {
+    const NTF_USE: u8 = 1;
+    for v6 in [false, true] {
+        let mut t = Waiting::new(v6);
+        // The ends' link-local addresses are there.
+        t.at(5000);
+        let family = t.family();
+        let kinds = |t: &mut Waiting, ns: u64| {
+            enter(&mut t.f, ns);
+            let fd = t.f.ret(41, [16, 3, 0, 0, 0, 0]);
+            let mut all = vec![family];
+            all.resize(12, 0);
+            let len = netlink_request(&t.f, DATA, 30, 0x301, 1, &all);
+            assert_eq!(t.f.ret(44, [fd, DATA, len, 0, 0, 0]), len);
+            let found = netlink_replies(&mut t.f, fd);
+            enter(&mut t.f, t.ns_a);
+            found.iter().filter(|reply| reply.0 == 28).count()
+        };
+        let uses = |t: &mut Waiting, last: u8| {
+            let mut neighbour = vec![family, 0, 0, 0];
+            neighbour.extend(1000i32.to_le_bytes());
+            neighbour.extend([0, 0, NTF_USE, 0]);
+            neighbour.extend(Waiting::attribute(1, &t.ip(last)));
+            t.request(28, &neighbour);
+        };
+        let (ns_a, ns_b) = (t.ns_a, t.ns_b);
+        let (here, there) = (kinds(&mut t, ns_a), kinds(&mut t, ns_b));
+        uses(&mut t, 2);
+        assert!(kinds(&mut t, ns_b) > there, "{v6}");
+        if v6 {
+            // Nobody has it: its solicitation, to its group.
+            let sent = device(&mut t.f, ns_a, "va")[3];
+            uses(&mut t, 9);
+            uses(&mut t, 9);
+            assert_eq!(device(&mut t.f, ns_a, "va")[3] - sent, 1);
+            // ::2 and ::9, and their groups.
+            assert_eq!(kinds(&mut t, ns_a) - here, 4);
+        }
     }
 }
 /// 2001:db8::`last`.
@@ -3851,12 +4049,11 @@ fn enter(f: &mut Fixture, ns: u64) {
     assert_eq!(f.ret(308, [ns, 0x4000_0000, 0, 0, 0, 0]), 0);
 }
 /// An IPv6 SYN sent again may take another hop of a multipath route, where
-/// nothing answers either: through 2001:db8::3, which nobody has, it waits
-/// for the neighbour, and is counted once in `RetransSegs` as it goes into
-/// the neighbour's queue, but leaves no frame; through 2001:db8::4, whose
-/// link address is not vb's, it goes out of va and is lost, and counts in
-/// both. Linux sends none again while one waits in a queue
-/// (`skb_still_in_host_queue`).
+/// nothing answers either: one lost through 2001:db8::4, whose link address
+/// is not vb's, may go on to 2001:db8::3, which nobody has, where it waits
+/// for the neighbour: it counts once in `RetransSegs` as it goes into the
+/// neighbour's queue, but leaves no frame. While one waits there none is
+/// sent again, not by the other hop either (`skb_still_in_host_queue`).
 #[test]
 fn an_ipv6_syn_sent_again_to_another_lost_hop_counts_where_it_goes() {
     const SECOND: u64 = 1_000_000_000;
@@ -3955,19 +4152,21 @@ fn an_ipv6_syn_sent_again_to_another_lost_hop_counts_where_it_goes() {
     assert_eq!(syns(before, first), 8);
     at(&mut f, 3_500);
     let after = counted(&mut f);
-    // Of the 48 tries at 1, 2 and 3 seconds, 29 went out of va, and 10
-    // more went into the neighbour's queue: each counts once.
-    assert_eq!(syns(first, after), 29);
-    assert_eq!(after.0 - first.0, 39);
+    // Those lost are sent again at 1, 2 and 3 seconds, out of va, but one
+    // that goes into the neighbour's queue is not after: each counts once.
+    let out = syns(first, after);
+    assert_eq!(out, 9);
+    let queued = after.0 - first.0 - out;
+    assert!((1..=8).contains(&queued) && out + queued < 24, "{queued}");
     for fd in clients {
         abort(&mut f, fd);
     }
 }
 /// Two namespaces where A goes to B's 2001:db8:9::9 by a multipath route
 /// through 2001:db8::2, which answers, and 2001:db8::3, which nobody has;
-/// B listens on port 7000 with `backlog`, if any, and A's 16 nonblocking
-/// sockets connect at 10 seconds. A's loopback is up, for ICMP's host
-/// unreachable to come.
+/// or, where SYNs are `lost`, has a link address not vb's; B listens on port
+/// 7000 with `backlog`, if any, and A's 16 nonblocking sockets connect at 10
+/// seconds. A's loopback is up, for ICMP's host unreachable to come.
 struct SynRetries {
     f: Fixture,
     ns_b: u64,
@@ -3980,7 +4179,7 @@ struct SynRetries {
 }
 impl SynRetries {
     const START: u64 = 10_000_000_000;
-    fn new(backlog: Option<u64>) -> Self {
+    fn new(backlog: Option<u64>, lost: bool) -> Self {
         let mut f = Fixture::new();
         *f.host.random.lock().unwrap() = Some(0);
         let (ns_a, ns_b) = pair_of_namespaces(&mut f);
@@ -4021,6 +4220,15 @@ impl SynRetries {
         enter(&mut f, ns_a);
         let lo = [0u32, 1, 1, 1].map(u32::to_le_bytes).concat();
         request(&mut f, 16, &lo);
+        if lost {
+            // 2001:db8::3 at 02:00:00:00:00:03, for good.
+            let mut neighbour = vec![10, 0, 0, 0];
+            neighbour.extend(1000i32.to_le_bytes());
+            neighbour.extend([0x80, 0, 0, 0]);
+            neighbour.extend(attribute(1, &documentation(3)));
+            neighbour.extend(attribute(2, &[2, 0, 0, 0, 0, 3]));
+            request(&mut f, 28, &neighbour);
+        }
         let mut hops = Vec::new();
         for last in [2, 3] {
             let gateway = attribute(5, &documentation(last));
@@ -4102,12 +4310,11 @@ impl SynRetries {
 }
 /// An IPv6 SYN sent again after a timeout draws a new hash and route, as
 /// Linux master's (`__sk_rethink_txhash_reset_dst`): a connection whose
-/// first SYN took the hop that does not answer may take the other at 1 or
-/// 2 seconds, and opens then; one that took the same hop each time fails
-/// at 3 seconds with the neighbour (`EHOSTUNREACH`).
+/// first SYN was lost through one hop may take the other at 1 or 2 seconds,
+/// and opens then; the others go on trying.
 #[test]
 fn an_ipv6_syn_sent_again_may_take_another_hop() {
-    let mut t = SynRetries::new(Some(64));
+    let mut t = SynRetries::new(Some(64), true);
     let waiting = t.waiting.clone();
     t.at(999);
     assert!(t.states(&waiting).iter().all(|&state| state == (0, false)));
@@ -4115,20 +4322,35 @@ fn an_ipv6_syn_sent_again_may_take_another_hop() {
     let later = t.states(&waiting);
     let opened = later.iter().filter(|&&state| state == (0, true)).count();
     assert!(opened > 0, "{later:?}");
-    t.at(3_000);
-    for (error, connected) in t.states(&waiting) {
-        assert!(connected || error == 113, "{error} {connected}");
-    }
+    assert!(later.iter().all(|&(error, _)| error == 0), "{later:?}");
     // Each one that opened is in the listener's queue.
     let connected = t.clients.len() - waiting.len() + opened;
     assert_eq!(t.accept(), connected);
+}
+/// While a connection's SYN waits for its neighbour none is sent again, not
+/// by a hop that would answer either: each whose first SYN took the hop
+/// nobody has fails with that neighbour at 3 seconds (`EHOSTUNREACH`), and
+/// `RetransSegs` counts none.
+#[test]
+fn an_ipv6_syn_that_waits_is_not_sent_again_by_another_hop() {
+    const RETRANS_SEGS: usize = 7;
+    let mut t = SynRetries::new(Some(64), false);
+    let waiting = t.waiting.clone();
+    t.at(2_999);
+    let later = t.states(&waiting);
+    assert!(later.iter().all(|&state| state == (0, false)), "{later:?}");
+    t.at(3_000);
+    let last = t.states(&waiting);
+    assert!(last.iter().all(|&state| state == (113, false)), "{last:?}");
+    assert_eq!(tcp_counts(&mut t.f)[RETRANS_SEGS], 0);
+    assert_eq!(t.accept(), t.clients.len() - waiting.len());
 }
 /// A SYN sent again by another hop to a port nobody listens on is refused
 /// as a first SYN is: the connection fails with `ECONNREFUSED`, and B
 /// counts the SYN and its reset as for any other refusal.
 #[test]
 fn an_ipv6_syn_sent_again_by_another_hop_may_be_refused() {
-    let mut t = SynRetries::new(None);
+    let mut t = SynRetries::new(None, true);
     // Those whose first SYN took the hop that answers are refused at once.
     let refused_first = t.clients.len() - t.waiting.len();
     assert!(
@@ -4143,7 +4365,7 @@ fn an_ipv6_syn_sent_again_by_another_hop_may_be_refused() {
     assert!(refused > 0, "{last:?}");
     assert!(
         last.iter()
-            .all(|&state| state == (111, false) || state == (113, false)),
+            .all(|&state| state == (111, false) || state == (0, false)),
         "{last:?}"
     );
     // B's counts: a segment in, one out and a reset sent, for each.
@@ -4158,7 +4380,7 @@ fn an_ipv6_syn_sent_again_by_another_hop_may_be_refused() {
 /// a queue of one leaves room for one each time.
 #[test]
 fn an_ipv6_syn_sent_again_by_another_hop_may_wait_for_room() {
-    let mut t = SynRetries::new(Some(0));
+    let mut t = SynRetries::new(Some(0), true);
     // A's SYNs that the full queue dropped: of those that took the hop that
     // answers, until one sent again by that hop joins them. Nobody accepts
     // before 4 seconds, and none gives up before 131.

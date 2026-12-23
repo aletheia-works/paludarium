@@ -2050,6 +2050,8 @@ mod linux {
         // Makes network namespaces, and its checks depend on CAP_SYS_ADMIN.
         veth_recverr => ("veth-recverr", "veth-icmp-hop", root),
         // Makes network namespaces, and its checks depend on CAP_SYS_ADMIN.
+        veth_syn_waits => ("veth-syn-waits", "veth-icmp-hop", root),
+        // Makes network namespaces, and its checks depend on CAP_SYS_ADMIN.
         veth_tcp_path_lost => ("veth-tcp-path-lost", "veth-tcp-path-lost", root),
         // Makes network namespaces, and its checks depend on CAP_SYS_ADMIN.
         veth_traffic => ("veth-traffic", "veth-traffic", root),

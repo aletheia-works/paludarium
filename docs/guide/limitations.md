@@ -332,9 +332,10 @@ still follow 7.0 and are moving to master
   timers counts (solicitations, router solicitations, MLD reports), nor
   duplicate address detection, nor the probes of a neighbour whose entry
   ages, as none is sent here. A connection that nobody answers ARP or
-  neighbour discovery for counts a host unreachable for each SYN that waited
-  less than 3 seconds, where on Linux one sent again just then may count
-  too, and none once its socket is closed.
+  neighbour discovery for counts no host unreachable once its socket is
+  closed. Where a
+  SYN's timeout comes just as the neighbour gives up, Linux may send it
+  again then or not, by which of its timers runs first.
   Of `netstat`, the counts the [features](./features) name are counted,
   and the others are 0: nothing here counts the other items of `TcpExt`,
   of `IpExt` (IP's octets and packets by kind) or of `MPTcpExt` (there are
@@ -2574,8 +2575,9 @@ still follow 7.0 and are moving to master
   the hash of their addresses and protocol; unit tests check it, as the
   differential tests run on 7.0. A SYN sent again after a timeout draws
   a new hash and looks its route up anew, as Linux master's does
-  (`__sk_rethink_txhash_reset_dst`), so that a connection whose first hop
-  does not answer may open through another; unit tests check that too.
+  (`__sk_rethink_txhash_reset_dst`), so that a connection whose first SYN
+  was lost through one hop may open through another; unit tests check that
+  too. None is sent again while one waits for its neighbour.
   A SYN that a listener's full queue dropped is sent again by the hop
   that reached it, and an open connection keeps its path, where Linux
   master's SYN or segment sent again after a timeout may take another

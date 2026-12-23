@@ -146,11 +146,15 @@ impl Mib {
     /// (`tcp_v4_send_reset`): counts both here, and what comes of it to the
     /// `client`'s namespace.
     pub(crate) fn refuses(&self, client: &Self) {
+        self.resets(client);
+        client.tcp(Tcp::AttemptFails, 1);
+    }
+    /// [`Self::refuses`] of a reset the client takes no notice of.
+    pub(crate) fn resets(&self, client: &Self) {
         self.tcp(Tcp::InSegs, 1);
         self.tcp(Tcp::OutSegs, 1);
         self.tcp(Tcp::OutRsts, 1);
         client.tcp(Tcp::InSegs, 1);
-        client.tcp(Tcp::AttemptFails, 1);
     }
     /// A SYN the listener's full accept queue drops (`tcp_conn_request`),
     /// counted as an overflow and as the listener's drop

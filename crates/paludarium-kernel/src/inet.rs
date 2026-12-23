@@ -156,13 +156,21 @@ enum Tried {
     /// Its route no longer leads to a neighbour through a veth end: it is
     /// not sent.
     Unsent,
+    /// A reset answers it, which the socket takes no notice of
+    /// ([`InetSocket::hears_reset`]).
+    Unheard,
 }
 /// A SYN sent again ([`InetSocket::repath`]): the connecting stream, when
 /// its first SYN went, and how many of [`SYN_RETRIES`] it has made.
 type Retrying<'a> = (&'a Arc<Stream>, u64, usize);
 impl Fail {
-    /// When its SYN is next sent again, if that comes before it fails.
+    /// When its SYN is next sent again, if that comes before it fails. None
+    /// is while one waits for its neighbour, whatever hop another would
+    /// take, nor before the one that goes next ([`Fail`]'s `asks`).
     fn next_try(&self) -> Option<u64> {
+        if self.hop.is_some() || self.asks.is_some() {
+            return None;
+        }
         if self.repath.is_none() && self.sends.is_none() {
             return None;
         }
@@ -170,9 +178,11 @@ impl Fail {
         let at = self.start.saturating_add(seconds * 1_000_000_000);
         (at < self.at).then_some(at)
     }
-    /// When its next timeout comes, if that comes before it fails.
+    /// When its next timeout comes, if that comes before it fails: before
+    /// the neighbour's last probe does, where both end at once.
     fn next_timeout(&self) -> Option<u64> {
-        self.at_timeout().filter(|&at| at < self.at)
+        let last = u64::from(self.hop.is_some());
+        self.at_timeout().filter(|&at| at < self.at + last)
     }
     /// When the timeout after those it has had comes.
     fn at_timeout(&self) -> Option<u64> {
@@ -192,21 +202,14 @@ impl Fail {
         let stream = self.stream.upgrade();
         stream.filter(|stream| stream.phase() == Phase::Connecting)
     }
-    /// How many of its SYNs waited for the neighbour that gives up at `at`,
-    /// each of which an error tells of: those since its first probe.
-    fn waited(&self) -> u64 {
-        const SECOND: u64 = 1_000_000_000;
-        let round = self.at.saturating_sub(ARP_TIMEOUT * SECOND)..self.at;
-        let syns = core::iter::once(0).chain(SYN_RETRIES);
-        syns.filter(|&syn| round.contains(&self.start.saturating_add(syn * SECOND)))
-            .count() as u64
-    }
-    /// The socket took no notice of the host unreachable: the next SYN sent
+    /// The socket took no notice of the host unreachable, or was not told of
+    /// it, with the loopback down: the next SYN sent
     /// again waits for the neighbour anew, begun then or by another since
     /// ([`Network::asks_again`]), and brings another once that gives up;
     /// after the last, the handshake's tries run out.
     fn goes_on(&mut self) {
         const SECOND: u64 = 1_000_000_000;
+        self.tried_until(self.at);
         let after = |seconds: u64| self.start.saturating_add(seconds * SECOND);
         let syn = SYN_RETRIES.into_iter().find(|&at| after(at) > self.at);
         self.asks = syn.map(|syn| Asks {
@@ -217,6 +220,8 @@ impl Fail {
             Some(syn) => (after(syn + ARP_TIMEOUT), EHOSTUNREACH),
             None => (after(SYN_TIMEOUT), ETIMEDOUT),
         };
+        // The neighbour dropped the SYN as it gave up.
+        self.hop = None;
     }
     /// Its last SYN waits for `waits`' neighbour of the veth end `index`,
     /// and fails with it; with none, for nothing.
@@ -233,6 +238,13 @@ impl Fail {
         let over = self.start.saturating_add(SYN_TIMEOUT * 1_000_000_000);
         (self.at, self.error) = (over, ETIMEDOUT);
         self.hop = None;
+    }
+    /// Its next SYN sent again looks its route up anew, if one is left.
+    fn asks_next(&mut self) {
+        self.asks = SYN_RETRIES.get(self.tries).map(|&syn| Asks {
+            at: self.start.saturating_add(syn * 1_000_000_000),
+            again: true,
+        });
     }
     /// The tries whose time had come at `at` are over, as its SYN waited.
     fn tried_until(&mut self, at: u64) {
@@ -1022,10 +1034,23 @@ impl Network {
     /// in on that address's device, where the socket bound to `lo` takes
     /// it not.
     fn reach(&self, index: i32, from: IpAddr, to: IpAddr, flow: &Flow, now: Option<u64>) -> Reach {
+        self.reach_by((index, None), from, to, flow, now)
+    }
+    /// [`Self::reach`] by the neighbour `via`, if one is given, whatever the
+    /// route is now: a packet that waited for it keeps the route it was
+    /// sent by (`neigh_update_process_arp_queue`).
+    fn reach_by(
+        &self,
+        (index, via): (i32, Option<IpAddr>),
+        from: IpAddr,
+        to: IpAddr,
+        flow: &Flow,
+        now: Option<u64>,
+    ) -> Reach {
         let (from, to) = match (plain(from), plain(to)) {
             (IpAddr::V4(from), IpAddr::V4(to)) => (from, to),
             (IpAddr::V6(from), IpAddr::V6(to)) => {
-                return self.reach6(index, from, to, flow, now);
+                return self.reach6((index, via), from, to, flow, now);
             }
             _ => return Reach::Unanswered(None),
         };
@@ -1033,7 +1058,7 @@ impl Network {
             self.output(IpAddr::V4(to), now);
             return Reach::Dropped;
         }
-        let hop = self.next_hop4(index, to, flow, now);
+        let hop = via.unwrap_or_else(|| self.next_hop4(index, to, flow, now));
         let lladdr = match hop {
             IpAddr::V4(hop) => self.neighbour4(index, from, hop, now),
             IpAddr::V6(hop) => self.neighbour6(index, None, hop, now),
@@ -1396,13 +1421,16 @@ impl Network {
     ///   else that answer goes nowhere ([`Reach::OneWay`]).
     fn reach6(
         &self,
-        index: i32,
+        (index, via): (i32, Option<IpAddr>),
         from: Ipv6Addr,
         to: Ipv6Addr,
         flow: &Flow,
         now: Option<u64>,
     ) -> Reach {
-        let hop = self.next_hop6(index, to, flow, now);
+        let hop = match via {
+            Some(IpAddr::V6(hop)) => hop,
+            _ => self.next_hop6(index, to, flow, now),
+        };
         let Some(lladdr) = self.neighbour6(index, Some(from), hop, now) else {
             let gives_up = self.addresses().neigh_gives_up(index, hop);
             return Reach::Unanswered(gives_up.map(|at| (at, IpAddr::V6(hop))));
@@ -2057,9 +2085,11 @@ impl Network {
                         at: now,
                         again: false,
                     });
+                    // With the list locked, as each of its times is set, so
+                    // that none takes the place of a later one's.
+                    client.try_at(now);
                 }
             }
-            client.try_at(now);
         }
     }
     /// Keeps `fail`, of `client`, until something next happens to it.
@@ -2067,8 +2097,8 @@ impl Network {
         let (at, hop) = (fail.due(), fail.hop);
         let mut fails = self.fails.lock().unwrap_or_else(PoisonError::into_inner);
         fails.push(fail);
-        drop(fails);
         client.try_at(at);
+        drop(fails);
         // A neighbour that resolved on another thread meanwhile told
         // nothing of it.
         if let Some(hop) = hop
@@ -7208,7 +7238,7 @@ impl InetSocket {
                         break;
                     }
                     Tried::Again => fail.sends.is_some(),
-                    Tried::Elsewhere => true,
+                    Tried::Elsewhere | Tried::Unheard => true,
                     Tried::Unsent => false,
                 };
                 self.network.mib.syn_sent_again(sent);
@@ -7219,19 +7249,20 @@ impl InetSocket {
             while !answered {
                 if let Some(asks) = fail.asks.take_if(|asks| asks.at <= now) {
                     answered = client.asks_again(&mut fail, &stream, &asks);
+                    continue;
                 }
-                if answered || fail.at > now || fail.error != EHOSTUNREACH {
+                if fail.at > now || fail.error != EHOSTUNREACH {
                     break;
                 }
                 let v6 = plain(fail.from).is_ipv6();
-                let (mib, waited) = (&self.network.mib, fail.waited());
-                mib.icmp_out(v6, dest_unreach(v6), waited);
-                mib.icmp_in(v6, dest_unreach(v6), waited);
-                if client.hears_unreachable(fail.from) {
-                    // The first ends the connection, which the others then
-                    // do not find.
-                    mib.icmp_unheard(v6, waited.saturating_sub(1));
-                    break;
+                // For the one SYN that waited. It comes back by the loopback.
+                let mib = &self.network.mib;
+                mib.icmp_out(v6, dest_unreach(v6), 1);
+                if self.network.is_up() {
+                    mib.icmp_in(v6, dest_unreach(v6), 1);
+                    if client.hears_unreachable(fail.from) {
+                        break;
+                    }
                 }
                 fail.goes_on();
             }
@@ -7352,6 +7383,30 @@ impl InetSocket {
             options.min_hopcount
         };
         self.default_ttl(&options, own, SocketAddr::new(own, 0)) >= least
+    }
+    /// Whether this connecting socket of `options` takes the reset that
+    /// answers its SYN from `from` to `to`, sent in the namespace `there` as
+    /// `answer` goes: with the default TTL or hop limit, which must not be
+    /// less than it takes (`tcp_v4_rcv`, `tcp_v6_rcv`).
+    fn hears_reset(
+        &self,
+        there: &Network,
+        answer: &Back,
+        (from, to): (SocketAddr, SocketAddr),
+        options: &Options,
+    ) -> bool {
+        let (from, to) = (
+            SocketAddr::new(plain(from.ip()), from.port()),
+            plain(to.ip()),
+        );
+        let (v6, least) = if to.is_ipv4() {
+            (false, options.min_ttl)
+        } else {
+            (true, options.min_hopcount)
+        };
+        let keys = crate::multipath::Flow::default();
+        let metric = there.hop_metric(from, Some(to), (answer.oif, false), keys, self.now());
+        there.stack_ttl(v6, answer.index, metric) >= least
     }
     /// Its connection's next try, or failure, is at `at`. Called with the
     /// lock held of where that is kept.
@@ -8159,7 +8214,7 @@ impl InetSocket {
                 return Ok(joined);
             }
             Reach::OneWay(_) | Reach::Dropped => (SYN_TIMEOUT, ETIMEDOUT, true, None),
-            Reach::Unanswered(waits) if self.network.is_up() => {
+            Reach::Unanswered(waits) if waits.is_some() || self.network.is_up() => {
                 (ARP_TIMEOUT, EHOSTUNREACH, false, waits)
             }
             Reach::Unanswered(_) => (SYN_TIMEOUT, ETIMEDOUT, false, None),
@@ -8515,17 +8570,23 @@ impl InetSocket {
         // Kept before it is tried, so that a hop that does not answer
         // either is not tried again when the next draw takes it too.
         fail.repath = Some(hop);
-        self.syn_goes(fail, stream, (&mut *s, &options, &flow), (index, now))
+        self.syn_goes(fail, stream, (&mut *s, &options, &flow), (index, None, now))
     }
     /// The SYN `asks` of `fail`'s connection, from this socket, goes: out
     /// where its neighbour is valid now, else it waits for that, begun by
-    /// it or by another since. Whether an answer comes to it.
+    /// it or by another since. One that waited goes by the neighbour it
+    /// waited for; one sent again by its route now, and with none the next
+    /// looks again. Whether an answer comes to it.
     fn asks_again(&self, fail: &mut Fail, stream: &Arc<Stream>, asks: &Asks) -> bool {
         let options = *self.options();
         let mut s = self.lock();
         let Ends { to, from, .. } = fail.ends;
-        let hop = fail.hop.map(|(index, _)| index);
-        let index = if asks.again {
+        let hop = fail.hop.map(|(index, hop)| (index, Some(hop)));
+        let hop = if asks.again {
+            if fail.repath.is_some() {
+                // As each sent again ([`Self::repath`]).
+                s.txhash = u32::from_le_bytes(self.random()).max(1);
+            }
             // With no route there it is not sent.
             let keys = Self::connecting(&s, to, &options);
             let device = (options.device, options.device != 0);
@@ -8533,7 +8594,7 @@ impl InetSocket {
                 .network
                 .route(to, Some(from.ip()), device, keys, Some(asks.at));
             match route {
-                Ok(Dest::Veth(index, _)) => Some(index),
+                Ok(Dest::Veth(index, _)) => Some((index, None)),
                 _ => None,
             }
         } else {
@@ -8541,10 +8602,16 @@ impl InetSocket {
         };
         fail.waits_for_none();
         fail.tried_until(asks.at);
-        let Some(index) = index else { return false };
+        let Some((index, via)) = hop else {
+            fail.asks_next();
+            return false;
+        };
         let flow = self.syn_flow(&s, &fail.ends, &options);
         let at = Some(asks.at);
-        let tried = self.syn_goes(fail, stream, (&mut *s, &options, &flow), (index, at));
+        if let (true, Some(last), IpAddr::V6(ip)) = (asks.again, &mut fail.repath, to.ip()) {
+            *last = (index, self.network.next_hop6(index, ip, &flow, at));
+        }
+        let tried = self.syn_goes(fail, stream, (&mut *s, &options, &flow), (index, via, at));
         if asks.again {
             self.network.mib.syn_sent_again(true);
         }
@@ -8554,44 +8621,60 @@ impl InetSocket {
         matches!(tried, Tried::Answered)
     }
     /// A SYN of `fail`'s connection goes out through the veth end `index`
-    /// at `now`, as [`Self::repath`] says. One that `fail` waited to send
-    /// ([`Fail`]'s `asks`) goes with it, and what becomes of it decides
-    /// when the connection fails; else an earlier one still waits for
-    /// [`Fail`]'s `hop`.
+    /// at `now`, as [`Self::repath`] says, to the neighbour `via`, if one is
+    /// given, else by its route. No other of its SYNs waits then
+    /// ([`Fail::next_try`]), so that what becomes of this one decides when
+    /// the connection fails.
     fn syn_goes(
         &self,
         fail: &mut Fail,
         stream: &Arc<Stream>,
         (s, options, flow): (&mut State, &Options, &Flow),
-        (index, now): (i32, Option<u64>),
+        (index, via, now): (i32, Option<IpAddr>, Option<u64>),
     ) -> Tried {
         let Ends { to, from, bound } = fail.ends;
-        let waited = fail.hop.is_some() && fail.asks.take().is_none();
         // One lost goes out through the hop's veth end; one that waits for
         // a neighbour nobody answers stays in its queue, as later tries
         // then do (`skb_still_in_host_queue`).
-        let (there, answer) = match self.network.reach(index, from.ip(), to.ip(), flow, now) {
-            Reach::Answered(there, answer) => (there, answer),
-            Reach::OneWay(_) | Reach::Dropped => {
-                fail.sends = Some((index, Self::syn_frame(to)));
-                if !waited {
+        let (there, answer) =
+            match self
+                .network
+                .reach_by((index, via), from.ip(), to.ip(), flow, now)
+            {
+                Reach::Answered(there, answer) => (there, answer),
+                Reach::OneWay(_) | Reach::Dropped => {
+                    fail.sends = Some((index, Self::syn_frame(to)));
                     fail.waits_for_none();
+                    return Tried::Elsewhere;
                 }
-                return Tried::Elsewhere;
-            }
-            Reach::Unanswered(waits) => {
-                fail.sends = None;
-                if !waited {
-                    fail.waits_for(index, waits.filter(|_| self.network.is_up()));
+                Reach::Unanswered(waits) => {
+                    fail.sends = None;
+                    fail.waits_for(index, waits);
+                    return Tried::Elsewhere;
                 }
-                return Tried::Elsewhere;
-            }
-        };
+            };
         let keys = crate::multipath::Flow {
             socket_hash: answer.hash,
             ..crate::multipath::Flow::socket(FLOW_TCP, to.port(), from.port())
         };
         there.reply(&answer, from.ip(), to.ip(), keys, self.now());
+        let peer = self.network.peer_index(index);
+        // Its reset (`tcp_v4_send_reset`, `tcp_v6_send_reset`).
+        let reset = || {
+            let syn = Self::syn_frame(to);
+            self.network.count(index, &[syn]);
+            there.count(peer.cast_signed(), &[syn - frames::SYN + frames::RESET]);
+        };
+        if there.ports(false).listener(from, to, peer).is_none()
+            && !self.hears_reset(&there, &answer, (from, to), options)
+        {
+            reset();
+            there.mib.resets(&self.network.mib);
+            fail.sends = None;
+            fail.waits_for_none();
+            fail.asks_next();
+            return Tried::Unheard;
+        }
         let retrying = Some((stream, fail.start, fail.tries));
         if self
             .join(
@@ -8604,13 +8687,7 @@ impl InetSocket {
             )
             .is_none()
         {
-            // Its reset (`tcp_v4_send_reset`, `tcp_v6_send_reset`).
-            let syn = Self::syn_frame(to);
-            self.network.count(index, &[syn]);
-            there.count(
-                self.network.peer_index(index).cast_signed(),
-                &[syn - frames::SYN + frames::RESET],
-            );
+            reset();
             there.mib.refuses(&self.network.mib);
             stream.fail(ECONNREFUSED);
         }

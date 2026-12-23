@@ -1753,7 +1753,9 @@ impl Addresses {
         } else {
             Vec::new()
         };
-        if result.is_ok() && using {
+        // One on a veth end is resolved by what it asks
+        // ([`Self::neigh_output`]), which has to find it as it was.
+        if result.is_ok() && using && device == LOOPBACK_INDEX {
             n.event(now);
         }
         (events, result)

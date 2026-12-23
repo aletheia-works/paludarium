@@ -64,9 +64,23 @@ pub(crate) struct Dl {
     pub deadline: u64,
     pub runtime: i64,
     pub cpu: u64,
-    /// Another task set its attributes while it slept: its wake-up, which
-    /// the wait does not tell of, is still to be counted.
-    pub wakes: bool,
+    /// Whether a wake-up is still to be counted.
+    pub wake: Wake,
+}
+
+/// What is left to count of a deadline task's wake-up. A system call waits
+/// in parts and looks between them, so only its end tells which part ended
+/// the sleep: the wake-up counts ([`Sched::dl_wake`]) as the task goes back
+/// to its own code.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum Wake {
+    #[default]
+    Counted,
+    /// A wait of it has ended, and has left its time out of the CPU time.
+    Waited,
+    /// Another task set its attributes while it slept, in a wait that may
+    /// not know of it: its time is still to be left out too.
+    Set,
 }
 
 /// A thread's scheduling attributes and I/O priority.
@@ -186,7 +200,7 @@ impl Sched {
             deadline: now.saturating_add(self.deadline),
             runtime: self.dl_budget(),
             cpu,
-            wakes: false,
+            wake: Wake::Counted,
         };
     }
     /// The CPU time the task has used since it was last brought up to date
@@ -247,7 +261,7 @@ impl Sched {
         if !self.deadline_policy() {
             return;
         }
-        self.dl.wakes = false;
+        self.dl.wake = Wake::Counted;
         if self.dl.deadline == 0 {
             self.dl_new_period(now, cpu);
             return;
@@ -304,7 +318,7 @@ impl Sched {
         // as the clock starts from 0.
         let passed = self.dl.deadline == 0 || self.dl.deadline < now;
         if self.deadline_policy() && params(was) != params(self) {
-            self.dl.wakes = asleep;
+            self.dl.wake = if asleep { Wake::Set } else { Wake::Counted };
             if passed && !asleep {
                 self.dl_new_period(now, cpu);
             }
@@ -1226,8 +1240,8 @@ mod tests {
         assert_eq!((made.dl.deadline, made.dl.runtime), (0, 0));
         made.dl_wake(1060 << 10, 0);
         assert_eq!(
-            (made.dl.deadline, made.dl.runtime, made.dl.wakes),
-            (1090 << 10, 10 << 10, false)
+            (made.dl.deadline, made.dl.runtime, made.dl.wake),
+            (1090 << 10, 10 << 10, Wake::Counted)
         );
         // New parameters before the deadline: it is kept, as it wakes too.
         let mut was = made;

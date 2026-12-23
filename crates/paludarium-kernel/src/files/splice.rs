@@ -164,18 +164,23 @@ fn space<'a>(
 /// Waits until the pipe `output` has room, as `wait_for_space` does: no
 /// reader is EPIPE with SIGPIPE, and a full pipe EAGAIN with `nonblock`.
 fn wait_for_space(c: &mut Context<'_>, output: &PipeEnd, nonblock: bool) -> Result<(), Errno> {
+    let mut slept = false;
     loop {
         let ticket = c.files.readiness.token.value();
         if !output.has_readers() {
             return Err(broken_pipe(c));
         }
         if output.room() > 0 {
+            if slept {
+                crate::waits::woken(c.host);
+            }
             return Ok(());
         }
         if nonblock {
             return Err(Errno::EAGAIN);
         }
         wait(c, ticket)?;
+        slept = true;
     }
 }
 /// Waits until the pipe `input` has data, as `splice_from_pipe_next` does:
@@ -187,9 +192,13 @@ fn wait_for_data(
     nonblock: bool,
     done: u64,
 ) -> Result<bool, Errno> {
+    let mut slept = false;
     loop {
         let ticket = c.files.readiness.token.value();
         if input.unread_bytes() > 0 {
+            if slept {
+                crate::waits::woken(c.host);
+            }
             return Ok(true);
         }
         if !input.has_writers() || done > 0 {
@@ -199,6 +208,7 @@ fn wait_for_data(
             return Err(Errno::EAGAIN);
         }
         wait(c, ticket)?;
+        slept = true;
     }
 }
 
@@ -564,15 +574,21 @@ fn link(
     input: Option<&Arc<dyn FileHandle>>,
 ) -> Result<Option<usize>, Errno> {
     let retry = input.is_some();
+    let mut slept = false;
     loop {
         let ticket = c.files.readiness.token.value();
         if from.unread_bytes() > 0 || !from.has_writers() {
+            // The wait for room may be another sleep.
+            if slept {
+                crate::waits::woken(c.host);
+            }
             break;
         }
         if how.nonblock {
             return Err(Errno::EAGAIN);
         }
         wait(c, ticket)?;
+        slept = true;
     }
     loop {
         let ticket = c.files.readiness.token.value();

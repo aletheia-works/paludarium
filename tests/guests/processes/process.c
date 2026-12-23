@@ -41610,6 +41610,41 @@ static int deadline_wake_case(void) {
                 if (read(fd, line, sizeof line) < 1) printf("unread\n");
                 close(fd);
             }
+    /* A write of three parts, and a splice that waits for data and then for
+       room, sleep twice: the first wake-up starts a period and the second,
+       before its deadline, keeps it. */
+    for (int spliced = 0; spliced < 2; spliced++) {
+        int parts[2], data[2];
+        char part[4096], all[3 * 4096] = {0};
+        if (pipe(parts) || pipe(data) || fcntl(parts[1], F_SETPIPE_SZ, 4096) != 4096) return 1;
+        if (spliced && write(parts[1], all, 4096) != 4096) return 1;
+        fflush(stdout);
+        pid_t pid = fork();
+        if (!pid) {
+            sigwaitinfo(&set, NULL);
+            ssize_t moved = spliced ? splice(data[0], NULL, parts[1], NULL, 4096, 0) : write(parts[1], all, sizeof all);
+            if (moved != (spliced ? 4096 : (ssize_t)sizeof all)) _exit(93);
+            *dwake_seen = dwake_get(0, 1);
+            if (write(dwake_said[1], "", 1) != 1) _exit(92);
+            pause();
+        }
+        dwake_sleeps(pid);
+        int err = dwake_set(pid, 20, 50, 100);
+        kill(pid, SIGUSR1);
+        usleep(130000);
+        dwake_sleeps(pid);
+        int64_t from = dwake_get(0, 0).now;
+        if (spliced ? write(data[1], all, 4096) != 4096 : read(parts[0], part, sizeof part) != sizeof part) return 1;
+        usleep(20000);
+        dwake_sleeps(pid);
+        if (read(parts[0], part, sizeof part) != sizeof part || read(dwake_said[0], part, 1) != 1) return 1;
+        printf("%s: %d", spliced ? "splice" : "three parts", err);
+        dwake_show("woke", *dwake_seen, from);
+        printf("\n");
+        kill(pid, SIGKILL), waitpid(pid, NULL, 0);
+        close(parts[0]), close(parts[1]), close(data[0]), close(data[1]);
+        usleep(320000);
+    }
     return 0;
 }
 /* The kernel-sysctl case: the machine's perf_event_paranoid,

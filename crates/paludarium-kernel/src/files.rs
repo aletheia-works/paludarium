@@ -7736,6 +7736,7 @@ pub(crate) fn wait_for_read_until<T>(
     wait: crate::sockets::Wait,
     mut read: impl FnMut() -> Result<T, Errno>,
 ) -> Result<T, Errno> {
+    let mut slept = false;
     loop {
         let ticket = c.files.readiness.token.value();
         match read() {
@@ -7755,8 +7756,14 @@ pub(crate) fn wait_for_read_until<T>(
                     }
                     return Err(e);
                 }
+                slept = true;
             }
-            result => return result,
+            result => {
+                if slept {
+                    crate::waits::woken(c.host);
+                }
+                return result;
+            }
         }
     }
 }
@@ -10339,6 +10346,7 @@ pub(crate) fn write_total(
     let wait = crate::sockets::deadline(c, file, false)?;
     let mut done = 0;
     let mut blocked = false;
+    let mut slept = false;
     loop {
         let ticket = c.files.readiness.token.value();
         let nonblocking = dontwait || file.flags() & crate::events::NONBLOCK != 0;
@@ -10352,6 +10360,9 @@ pub(crate) fn write_total(
         }
         match result {
             Ok(count) => {
+                if std::mem::take(&mut slept) {
+                    crate::waits::woken(c.host);
+                }
                 done += count;
                 if count == 0 || done == total || nonblocking || !stream {
                     return Ok(done as u64);
@@ -10372,6 +10383,7 @@ pub(crate) fn write_total(
                     }
                     return if done != 0 { Ok(done as u64) } else { Err(e) };
                 }
+                slept = true;
                 // A datagram sender with no room sleeps on until a quarter
                 // of its send buffer is free, or its time is up, when it
                 // looks once more, as Linux's `sock_alloc_send_pskb` does.

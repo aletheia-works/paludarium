@@ -89,27 +89,39 @@ fn asleep(host: &dyn Host) -> Option<u64> {
     })
 }
 
-/// The calling thread has woken from a wait it started with `asleep` of
-/// CPU time: a deadline task's runtime and deadline follow, by the time
-/// now, and it counts its CPU time from now on.
+/// The deadline task the calling host thread runs a system call of
+/// ([`Waker`]).
+fn waker() -> Option<(std::sync::Arc<ThreadGroup>, u32, u64)> {
+    WAKER.with(|waker| {
+        let waker = waker.borrow();
+        let waker = waker.as_ref()?;
+        Some((waker.group.upgrade()?, waker.tid, waker.base))
+    })
+}
+
+/// The wait that has just ended was a wake-up, as what it waited for came,
+/// though the system call may go on to sleep again, as a transfer does for
+/// its next part: a deadline task counts it now ([`throttle`]).
+pub(crate) fn woken(host: &dyn Host) {
+    if let Some((group, tid, base)) = waker() {
+        throttle(host, &group, tid, Some(base));
+    }
+}
+
+/// A wait the calling thread started with `asleep` of CPU time has ended: a
+/// deadline task counts its CPU time from now on, and its wake-up as its
+/// system call ends ([`throttle`]), if this was the call's last wait, or as
+/// the call goes on ([`woken`]).
 fn woke(host: &dyn Host, asleep: Option<u64>) {
     let Some(asleep) = asleep else {
         return;
     };
-    let Some((group, tid, base)) = WAKER.with(|waker| {
-        waker
-            .borrow()
-            .as_ref()
-            .map(|waker| (waker.group.clone(), waker.tid, waker.base))
-    }) else {
-        return;
-    };
-    let Some(group) = group.upgrade() else {
+    let Some((group, tid, base)) = waker() else {
         return;
     };
     let now = host.clock(ClockId::Monotonic).unwrap_or(0);
     let awake = awake(host, now, base, asleep);
-    if let Some(until) = group.deadline_woke(tid, now, asleep, awake) {
+    if let Some(until) = group.deadline_waited(tid, asleep, awake) {
         sit_out(host, &group, tid, base, until);
     }
 }
@@ -163,7 +175,8 @@ const SIT_OUT_SLICE: u64 = 1_000_000;
 
 /// Thread `tid` of `group`, a deadline task whose host's CPU clock read
 /// `base` as it started, comes back from the kernel or from a run of its
-/// code: with no runtime left, it waits for its next period first. One
+/// code: its wake-up counts now, if it slept, and with no runtime left it
+/// waits for its next period first. One
 /// whose CPU time is not counted yet (no `base`) has used none.
 pub(crate) fn throttle(host: &dyn Host, group: &ThreadGroup, tid: u32, base: Option<u64>) {
     let Some(base) = base else {
@@ -207,7 +220,7 @@ pub(crate) fn until(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::scheduling::SCHED_DEADLINE;
+    use crate::scheduling::{SCHED_DEADLINE, Wake};
     use paludarium_host::testing::RecordingHost;
     use std::sync::Arc;
 
@@ -234,7 +247,14 @@ mod tests {
             .store(true, std::sync::atomic::Ordering::SeqCst);
         let entered = Deadline::enter(&group, 5, &used, Some(1000 * MS));
         assert!(entered.is_some());
-        until(&host, ClockId::Monotonic, 1040 * MS, &cancel).unwrap();
+        // The call waits in parts, and only the last of them is a wake-up.
+        let slept = group.sched(5).dl;
+        for end in [1010, 1020, 1030, 1040] {
+            until(&host, ClockId::Monotonic, end * MS, &cancel).unwrap();
+            let dl = group.sched(5).dl;
+            assert_eq!((dl.deadline, dl.runtime), (slept.deadline, slept.runtime));
+        }
+        throttle(&host, &group, 5, Some(1000 * MS));
         let dl = group.sched(5).dl;
         assert_eq!(
             (dl.deadline, dl.runtime),
@@ -300,7 +320,7 @@ mod tests {
         let group = throttled_group(&host);
         group.change_sched(5, |sched| {
             sched.dl = crate::scheduling::Dl {
-                wakes: true,
+                wake: Wake::Set,
                 ..Default::default()
             };
         });
@@ -309,8 +329,8 @@ mod tests {
         assert_eq!(host.clock(ClockId::Monotonic), Ok(1060 * MS));
         let dl = group.sched(5).dl;
         assert_eq!(
-            (dl.deadline, dl.runtime, dl.cpu, dl.wakes),
-            (1090 * MS, 10 * MS as i64, 60 * MS, false)
+            (dl.deadline, dl.runtime, dl.cpu, dl.wake),
+            (1090 * MS, 10 * MS as i64, 60 * MS, Wake::Counted)
         );
         // With a deadline still to come it keeps its runtime: the wait used
         // none of it.
@@ -319,7 +339,7 @@ mod tests {
                 deadline: 1300 * MS,
                 runtime: 5 * MS as i64,
                 cpu: 60 * MS,
-                wakes: true,
+                wake: Wake::Set,
             };
         });
         host.set_clock(ClockId::Monotonic, 1160 * MS);
@@ -327,9 +347,31 @@ mod tests {
         assert_eq!(host.clock(ClockId::Monotonic), Ok(1160 * MS));
         let dl = group.sched(5).dl;
         assert_eq!(
-            (dl.deadline, dl.runtime, dl.wakes),
-            (1300 * MS, 5 * MS as i64, false)
+            (dl.deadline, dl.runtime, dl.wake),
+            (1300 * MS, 5 * MS as i64, Wake::Counted)
         );
+    }
+
+    /// A call that goes on after a wait, and sleeps again, wakes twice: with
+    /// a deadline shorter than its period, the second wake-up keeps the
+    /// deadline the first started.
+    #[test]
+    fn a_call_that_goes_on_after_a_wait_counts_its_wake_up() {
+        let host = RecordingHost::new();
+        let group = throttled_group(&host);
+        let used = crate::Usage::default();
+        used.deadline
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        let _entered = Deadline::enter(&group, 5, &used, Some(1000 * MS));
+        let cancel = AtomicBool::new(false);
+        until(&host, ClockId::Monotonic, 1200 * MS, &cancel).unwrap();
+        woken(&host);
+        assert_eq!(group.sched(5).dl.deadline, 1230 * MS);
+        until(&host, ClockId::Monotonic, 1215 * MS, &cancel).unwrap();
+        throttle(&host, &group, 5, Some(1000 * MS));
+        let dl = group.sched(5).dl;
+        // A third of the 15 ms left, in 20-bit fixed point.
+        assert_eq!((dl.deadline, dl.runtime / 1000), (1230 * MS, 4999));
     }
 
     /// A task that used up its runtime before a wait does not wake from it

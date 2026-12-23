@@ -1,6 +1,7 @@
 //! Shared process termination, signal dispositions, registry and futex queues.
 //! Each worker owns its Kernel thread context; no process lock spans CPU/I/O/wait.
 use crate::credentials::TaskIds;
+use crate::scheduling::Wake;
 use crate::targets::{Sent, Targets, Tif};
 use crate::{
     AltStack, Kernel, Next, SignalAction, SignalInbox, Thread, ThreadState, futex::Futexes, signals,
@@ -2182,31 +2183,40 @@ impl ThreadGroup {
                 .store(deadline, std::sync::atomic::Ordering::SeqCst);
         }
     }
-    /// Thread `tid`, a deadline task, wakes at `now` from a wait it started
-    /// with `asleep` of CPU time ([`crate::scheduling::Sched::dl_wake`]);
-    /// its CPU time counts from `awake`, so that a host clock that counts
-    /// the wait does not charge it. Returns when its next period starts if
-    /// it has no runtime left, for it to wait until then
-    /// ([`Self::deadline_replenish`]).
-    pub(crate) fn deadline_woke(&self, tid: u32, now: u64, asleep: u64, awake: u64) -> Option<u64> {
+    /// A wait of thread `tid`, a deadline task, which it started with
+    /// `asleep` of CPU time, has ended; its CPU time counts from `awake`, so
+    /// that a host clock that counts the wait does not charge it. Whether it
+    /// has woken, its system call's end tells ([`Self::deadline_throttle`]).
+    /// Returns when its next period starts if it has no runtime left, for it
+    /// to wait until then ([`Self::deadline_replenish`]).
+    pub(crate) fn deadline_waited(&self, tid: u32, asleep: u64, awake: u64) -> Option<u64> {
         self.change_sched(tid, |sched| {
             if !sched.deadline_policy() {
                 return None;
             }
-            sched.dl_wake(now, asleep);
+            sched.dl_charge(asleep);
             sched.dl.cpu = sched.dl.cpu.max(awake);
-            sched.dl_throttled_until()
+            // One made a deadline task as it slept has no period to wait for.
+            let until = sched
+                .dl_throttled_until()
+                .filter(|_| sched.dl.deadline != 0);
+            sched.dl.wake = match until {
+                Some(_) => Wake::Counted,
+                None => Wake::Waited,
+            };
+            until
         })
     }
     /// Thread `tid`, a deadline task, has used `cpu` of CPU time: when its
     /// next period starts if it has no runtime left
     /// ([`crate::scheduling::Sched::dl_throttled_until`]).
-    /// A wake-up its wait did not tell of ([`crate::scheduling::Dl::wakes`])
-    /// is counted as of `now`, with none of the wait's time.
+    /// A wake-up still to be counted ([`Wake`]) is, as of `now`.
     pub(crate) fn deadline_throttle(&self, tid: u32, now: u64, cpu: u64) -> Option<u64> {
         self.change_sched(tid, |sched| {
-            if sched.dl.wakes {
+            if sched.dl.wake == Wake::Set {
                 sched.dl.cpu = cpu;
+            }
+            if sched.dl.wake != Wake::Counted {
                 sched.dl_wake(now, cpu);
             }
             sched.dl_charge(cpu);

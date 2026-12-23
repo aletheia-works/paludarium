@@ -323,15 +323,21 @@ pub trait FileHandle: Send + Sync {
     fn guest_path_hint(&self) -> Option<Vec<u8>> {
         None
     }
+    /// The device of the mount the description was opened through, which it
+    /// stays on wherever its path leads by now: none for a handle that keeps
+    /// no mount.
+    fn opened_device(&self) -> Option<u64> {
+        None
+    }
+    /// The mount the description was opened through, as the kernel keeps
+    /// it: none for a handle that keeps no mount.
+    fn opened_mount(&self) -> Option<Arc<dyn std::any::Any + Send + Sync>> {
+        None
+    }
     /// Where the file is now and whether that name was taken away, as the
     /// dentry the description was opened by tells it (`d_path`): none for a
     /// handle that does not follow its file's renames and removals.
     fn dentry_path(&self) -> Option<(Vec<u8>, bool)> {
-        None
-    }
-    /// The device of the mount it was opened on, which stays its own once
-    /// that mount is gone from its place; none if it does not know.
-    fn mount_device(&self) -> Option<u64> {
         None
     }
     /// Whether a rename moved the file out of the root of the mount the
@@ -507,6 +513,11 @@ pub trait FileHandle: Send + Sync {
     /// path names any more. Kinds without it give `ENXIO`.
     fn reopen(&self, _flags: u32) -> Result<Arc<dyn FileHandle>, Errno> {
         Err(Errno(6))
+    }
+    /// Where the symbolic link this handle holds itself points, with a name
+    /// or without: none for any other file, or where links open as nothing.
+    fn link_target(&self) -> Option<Vec<u8>> {
+        None
     }
 }
 pub trait HostFs: Send + Sync {

@@ -15,7 +15,11 @@ const ENXIO: Errno = Errno(6);
 
 /// The FIFOs of the machine, by the device and inode of their node.
 #[derive(Default)]
-pub(crate) struct Fifos(Mutex<HashMap<(u64, u64), Fifo>>);
+pub(crate) struct Fifos {
+    open: Mutex<HashMap<(u64, u64), Fifo>>,
+    /// The nodes that `O_PATH` descriptors hold ([`node_of`]).
+    nodes: Mutex<Vec<Weak<Node>>>,
+}
 
 #[derive(Default)]
 struct Fifo {
@@ -44,22 +48,56 @@ impl Fifo {
 
 impl Fifos {
     fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<(u64, u64), Fifo>> {
-        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+        self.open.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+    /// Lists `node` for a file handle to find.
+    fn list(&self, node: Node) -> Arc<Node> {
+        let node = Arc::new(node);
+        let mut nodes = self.nodes.lock().unwrap_or_else(PoisonError::into_inner);
+        nodes.retain(|n| n.strong_count() != 0);
+        nodes.push(Arc::downgrade(&node));
+        node
+    }
+    /// Changes the status that each held node of the FIFO `key` shows, as it
+    /// is one inode on Linux.
+    fn change(&self, key: (u64, u64), change: &dyn Fn(&mut FileStat)) {
+        let nodes = self.nodes.lock().unwrap_or_else(PoisonError::into_inner);
+        let held: Vec<_> = nodes.iter().filter_map(Weak::upgrade).collect();
+        drop(nodes);
+        for node in held.iter().filter(|node| node.key == key) {
+            node.change(change);
+        }
+    }
+    /// A node of the FIFO `key` that a descriptor holds.
+    fn held(&self, key: (u64, u64)) -> Option<Arc<Node>> {
+        let nodes = self.nodes.lock().unwrap_or_else(PoisonError::into_inner);
+        let held: Vec<_> = nodes.iter().filter_map(Weak::upgrade).collect();
+        // The last use of one ends outside the lock.
+        drop(nodes);
+        held.into_iter().find(|node| node.key == key)
     }
 }
 
 /// Shows the modification time `mtime` set on the node `key` in the
-/// FIFO's open ends too, as they are that node's inode on Linux.
+/// FIFO's open ends and held nodes too, as they are that node's inode on
+/// Linux.
 pub(crate) fn set_times(c: &Context<'_>, key: (u64, u64), mtime: Option<i128>) {
     let fifos = c.processes.fifos();
     let mut table = fifos.lock();
     if let Some(end) = table.get_mut(&key).and_then(|f| f.live().pop()) {
         let _ = end.set_times(None, mtime);
     }
+    drop(table);
+    if let Some(mtime) = mtime {
+        fifos.change(key, &|stat| stat.mtime_ns = mtime);
+        c.files.caches.change_kept(key, |file| {
+            let _ = file.set_times(None, Some(mtime));
+        });
+    }
 }
 
 /// Shows the mode and owner the node `key` now has in the FIFO's open
-/// ends too, as they are that node's inode on Linux.
+/// ends and held nodes too, as they are that node's inode on Linux.
 pub(crate) fn set_attributes(c: &Context<'_>, key: (u64, u64), node: &FileStat) {
     let fifos = c.processes.fifos();
     let mut table = fifos.lock();
@@ -67,6 +105,28 @@ pub(crate) fn set_attributes(c: &Context<'_>, key: (u64, u64), node: &FileStat) 
         let _ = end.set_owner(Some(node.uid), Some(node.gid));
         let _ = end.set_mode(node.mode & 0o7777);
     }
+    drop(table);
+    fifos.change(key, &|stat| {
+        (stat.mode, stat.uid, stat.gid) = (node.mode, node.uid, node.gid);
+    });
+    c.files.caches.change_kept(key, |file| {
+        let _ = file.set_owner(Some(node.uid), Some(node.gid));
+        let _ = file.set_mode(node.mode & 0o7777);
+    });
+}
+
+/// An open description of the FIFO whose node is `key`, and its name, for a
+/// file handle to open it again ([`reopen`]).
+pub(crate) fn description(
+    c: &Context<'_>,
+    key: (u64, u64),
+) -> Option<(Arc<dyn FileHandle>, Vec<u8>)> {
+    let fifos = c.processes.fifos();
+    let live = fifos.lock().get_mut(&key)?.live();
+    live.into_iter().find_map(|end| {
+        let name = end.closing()?.name();
+        Some((end as Arc<dyn FileHandle>, name))
+    })
 }
 
 /// Opens the FIFO at `path`, whose node, `key` on its device, has the
@@ -83,26 +143,37 @@ pub(crate) fn open(
     // other end, until the kernel keeps its open of it
     // ([`crate::page_cache::PageCaches::looked_up`]).
     let _lookup = c.files.caches.looked_up(key, node);
-    let description = join(c, path, key, node, flags)?;
-    if let Some(closing) = crate::inotify::Closing::opened(
-        &c.files.caches,
-        &c.files.fs(),
-        &c.files.namespaced(),
-        path,
-        key.0,
-        node,
-        flags,
-    ) {
+    // It is on the mount the lookup came to, however that one or the
+    // names change while the open waits.
+    let (fs, space) = (c.files.fs(), c.files.namespaced());
+    let place = c.files.caches.keep_place(&fs, &space, key, path);
+    let on = Some(Arc::new(crate::page_cache::OnMount {
+        pin: fs.mount_pin(path),
+        space,
+    }));
+    let opened = join(c, path, key, node, flags);
+    let closing = opened.as_ref().ok().and_then(|_| {
+        let place = Arc::clone(&place);
+        crate::inotify::Closing::opened(&c.files.caches, (&fs, on), place, key.0, node, flags)
+    });
+    if closing.is_none() {
+        // A name lost while the open waited left the node to this place.
+        c.files.caches.let_go_of(key, place);
+    }
+    let description = opened?;
+    if let Some(closing) = closing {
         description.notify_close(closing);
     }
     Ok(description)
 }
 /// Opens again the FIFO a path opened as `file`, as an open of
 /// `/proc/self/fd` reaches its dentry: [`open`] of the node, whatever names
-/// it now, with its `IN_OPEN` at the same place. `None` for another file.
+/// it now, with its `IN_OPEN` at the same place, or as a file handle decoded
+/// on the mount `on` does. `None` for another file.
 pub(crate) fn reopen(
     c: &mut Context<'_>,
     file: &Arc<dyn FileHandle>,
+    on: Option<&Arc<crate::page_cache::OnMount>>,
     node: &FileStat,
     flags: u32,
 ) -> Option<Result<Arc<dyn FileHandle>, Errno>> {
@@ -111,20 +182,109 @@ pub(crate) fn reopen(
     let key = (closing.device(), node.inode);
     // The pipe is open here, so it has its stamp already.
     Some(join(c, b"", key, node, flags).map(|description| {
-        if let Some(again) = closing.again(&c.files.caches, flags) {
+        if let Some(again) = closing.again(&c.files.caches, on, flags) {
             description.notify_close(again);
         }
         description as Arc<dyn FileHandle>
     }))
 }
+/// The node alone of the FIFO that `file` is an open end of, for an `O_PATH`
+/// open on the mount `on`: it keeps the node, and no end of the pipe.
+pub(crate) fn node_of(
+    c: &Context<'_>,
+    file: &Arc<dyn FileHandle>,
+    on: Option<Arc<crate::page_cache::OnMount>>,
+) -> Option<Arc<Node>> {
+    let end = file.as_any()?.downcast_ref::<PipeEnd>()?;
+    let closing = end.closing()?;
+    let stat = file.stat().ok()?;
+    Some(c.processes.fifos().list(Node {
+        caches: Arc::clone(&c.files.caches),
+        key: (closing.device(), stat.inode),
+        place: closing.place(),
+        on: on.or_else(|| closing.on()),
+        stat: Mutex::new(stat),
+    }))
+}
+/// The node of the FIFO `key` that only such a descriptor holds, as a file
+/// handle decoded on the mount `on` finds it.
+pub(crate) fn held_node(
+    c: &Context<'_>,
+    key: (u64, u64),
+    on: Option<Arc<crate::page_cache::OnMount>>,
+) -> Option<Arc<Node>> {
+    let fifos = c.processes.fifos();
+    let held = fifos.held(key)?;
+    Some(fifos.list(Node {
+        caches: Arc::clone(&held.caches),
+        key,
+        place: Arc::clone(&held.place),
+        on: on.or_else(|| held.on()),
+        stat: Mutex::new(held.stat()),
+    }))
+}
+/// A FIFO's node, which an `O_PATH` descriptor holds ([`node_of`]).
+pub(crate) struct Node {
+    caches: Arc<crate::page_cache::PageCaches>,
+    key: (u64, u64),
+    place: Arc<Mutex<crate::page_cache::Place>>,
+    on: Option<Arc<crate::page_cache::OnMount>>,
+    stat: Mutex<FileStat>,
+}
+impl Node {
+    pub(crate) fn device(&self) -> u64 {
+        self.key.0
+    }
+    pub(crate) fn on(&self) -> Option<Arc<crate::page_cache::OnMount>> {
+        self.on.clone()
+    }
+    pub(crate) fn name(&self) -> (Vec<u8>, bool) {
+        crate::page_cache::Place::name(&self.place)
+    }
+    pub(crate) fn stat(&self) -> FileStat {
+        *self.stat.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+    /// Changes the status it shows; [`set_attributes`] and [`set_times`] tell
+    /// the FIFO's other nodes and its ends.
+    pub(crate) fn change(&self, change: impl FnOnce(&mut FileStat)) {
+        change(&mut self.stat.lock().unwrap_or_else(PoisonError::into_inner));
+    }
+}
+impl Drop for Node {
+    fn drop(&mut self) {
+        let place = std::mem::take(&mut self.place);
+        self.caches.let_go_of(self.key, place);
+    }
+}
+/// Opens the FIFO `key`, of status `node`, which its mount shows no name of
+/// and which has no open end: as [`open`] on the mount `on`, told at its last
+/// place, or else at `path`.
+pub(crate) fn open_nameless(
+    c: &mut Context<'_>,
+    (key, path): ((u64, u64), &[u8]),
+    on: Arc<crate::page_cache::OnMount>,
+    node: &FileStat,
+    flags: u32,
+) -> Result<Arc<dyn FileHandle>, Errno> {
+    let description = join(c, b"", key, node, flags)?;
+    let fs = c.files.fs();
+    let caches = &c.files.caches;
+    if let Some(closing) = caches.nameless_fifo(key, (&fs, path), on, node, flags) {
+        description.notify_close(closing);
+    }
+    Ok(description)
+}
 /// What stamps the time of a write on the FIFO at `path`, whose node
 /// `node` describes: the coarse time now ([`coarse_now`]), unless the FIFO
-/// shows it already (Linux's `inode_needs_update_time`), which its node
-/// takes too while `path` still names it, as the node is the pipe's inode
-/// on Linux. No `IN_ATTRIB` reports it, as the write's own event does.
-fn stamp(c: &Context<'_>, path: &[u8], node: &FileStat) -> Stamp {
+/// shows it already (Linux's `inode_needs_update_time`), which its node,
+/// `key`, takes too while `path` still names it or a descriptor holds it, as
+/// the node is the pipe's inode on Linux. No `IN_ATTRIB` reports it, as the
+/// write's own event does.
+fn stamp(c: &Context<'_>, path: &[u8], key: (u64, u64), node: &FileStat) -> Stamp {
+    let fifos = Arc::downgrade(&c.processes.fifos());
     let host = Arc::clone(c.shared_host);
     let fs = c.files.fs();
+    let caches = Arc::clone(&c.files.caches);
     let path = path.to_vec();
     let inode = node.inode;
     Box::new(move |shown| {
@@ -134,6 +294,13 @@ fn stamp(c: &Context<'_>, path: &[u8], node: &FileStat) -> Stamp {
         }
         if fs.metadata(&path, false).is_ok_and(|n| n.inode == inode) {
             let _ = crate::inotify::unnoticed(|| fs.set_times(&path, false, None, Some(now)));
+        } else {
+            caches.change_kept(key, |file| {
+                let _ = file.set_times(None, Some(now));
+            });
+        }
+        if let Some(fifos) = fifos.upgrade() {
+            fifos.change(key, &|stat| stat.mtime_ns = now);
         }
         Some(now)
     })
@@ -171,7 +338,7 @@ fn join(
             Some(open) => open.open_again(flags)?,
             None => {
                 let [reader, _] = PipeEnd::fifo(node, Arc::clone(&c.files.readiness))?;
-                reader.stamp_writes(stamp(c, path, node));
+                reader.stamp_writes(stamp(c, path, key, node));
                 // Past the hard page limit: `ENOMEM`, as `fifo_open`.
                 reader
                     .start_within(

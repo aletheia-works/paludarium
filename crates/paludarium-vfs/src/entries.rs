@@ -146,13 +146,15 @@ impl MemFs {
                     if matches!(lock(&node).kind, Kind::Dir(_)) {
                         return Err(Errno::EPERM);
                     }
-                    let (parent, name) = t.parent(path)?;
-                    let parent = t.node(parent)?;
+                    let (at, name) = t.parent(path)?;
+                    let parent = t.node(at)?;
                     let Kind::Dir(children) = &mut lock(&parent).kind else {
                         return Err(Errno::ENOTDIR);
                     };
-                    children.insert(name, id);
-                    lock(&node).links += 1;
+                    children.insert(name.clone(), id);
+                    let mut node = lock(&node);
+                    node.links += 1;
+                    node.names.push((at, name));
                 }
             }
         }

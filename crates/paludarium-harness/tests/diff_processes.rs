@@ -824,6 +824,8 @@ mod linux {
         // Mounts in a mount namespace of its own, which needs CAP_SYS_ADMIN.
         // Only master has fsmount's FSMOUNT_NAMESPACE (0209e31659d6).
         fsmount_namespace => ("fsmount-namespace", "fsmount-namespace", root, latest),
+        // Mounts in a mount namespace of its own and writes fs.nr_open.
+        handle_mounts => ("handle-mounts", "handle-mounts", root),
         hw_probe_fxrstor => ("hw-probe-fxrstor", "single-step"),
         hw_probe_fxsave => ("hw-probe-fxsave", "single-step"),
         hw_probe_maskmovdqu => ("hw-probe-maskmovdqu", "single-step"),
@@ -1763,6 +1765,9 @@ mod linux {
         // Linux master keeps the thread that wrote or made a pair: 7.0 has no
         // SO_PASSPIDFD_THREAD, SCM_PIDFD_THREAD or SO_PEERPIDFD_THREAD.
         processes_unix_thread_pidfds => ("unix-thread-pidfds", "process", latest),
+        // Opening by handle needs CAP_DAC_READ_SEARCH, and its mounts
+        // CAP_SYS_ADMIN.
+        processes_unlinked_handle => ("unlinked-handle", "unlinked-handle", root),
         // Makes namespaces, and its checks depend on CAP_SYS_ADMIN.
         processes_unshare => ("unshare", "process", root),
         processes_usage => ("usage", "process"),

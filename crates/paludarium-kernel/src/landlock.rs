@@ -152,12 +152,16 @@ impl Domain {
         places: impl Iterator<Item = &'a [u8]>,
         wanted: u64,
     ) -> Vec<u64> {
+        self.rights_on(places.map(identity), wanted)
+    }
+    /// [`Self::rights`] of one who is at all of `objects`.
+    fn rights_on(&self, objects: impl Iterator<Item = Option<Object>>, wanted: u64) -> Vec<u64> {
         let mut rights: Vec<u64> = self.0.iter().map(|l| wanted & !l.files).collect();
-        for place in places {
+        for object in objects {
             if rights.iter().all(|r| *r == wanted) {
                 break;
             }
-            let Some(object) = identity(place) else {
+            let Some(object) = object else {
                 continue;
             };
             for (right, layer) in rights.iter_mut().zip(&self.0) {
@@ -165,6 +169,11 @@ impl Domain {
             }
         }
         rights
+    }
+    /// What all the layers allow of `wanted` on a file at all of `objects`.
+    fn allowed_beneath(&self, objects: &[Object], wanted: u64) -> u64 {
+        let rights = self.rights_on(objects.iter().copied().map(Some), wanted);
+        rights.iter().fold(wanted, |all, r| all & r)
     }
     /// What all the layers allow of `wanted` on the file at `path`.
     fn allowed(&self, identity: Identity<'_>, path: &[u8], wanted: u64) -> u64 {
@@ -347,6 +356,27 @@ pub(crate) fn open(
     write: bool,
     exec: bool,
 ) -> Result<u64, Errno> {
+    let identity = |p: &[u8]| crate::files::identity(c, p);
+    let allowed = |domain: &Domain, full| domain.allowed(&identity, path, full);
+    open_asked(c, &allowed, stat, (read, write, exec))
+}
+/// [`open`] of a file that is `objects[0]`, below the rest of them.
+pub(crate) fn open_beneath(
+    c: &Context<'_>,
+    objects: &[Object],
+    stat: &FileStat,
+    asked: (bool, bool, bool),
+) -> Result<u64, Errno> {
+    let allowed = |domain: &Domain, full| domain.allowed_beneath(objects, full);
+    open_asked(c, &allowed, stat, asked)
+}
+/// [`open`], with what a domain allows of the rights asked of it.
+fn open_asked(
+    c: &Context<'_>,
+    allowed: &dyn Fn(&Domain, u64) -> u64,
+    stat: &FileStat,
+    (read, write, exec): (bool, bool, bool),
+) -> Result<u64, Errno> {
     let Some(domain) = c.process.credentials.landlock.on_files() else {
         return Ok(FS);
     };
@@ -368,7 +398,7 @@ pub(crate) fn open(
     if is_device(stat) {
         full |= IOCTL_DEV;
     }
-    let allowed = domain.allowed(&|p| crate::files::identity(c, p), path, full);
+    let allowed = allowed(domain, full);
     if request & !allowed != 0 {
         return Err(Errno::EACCES);
     }

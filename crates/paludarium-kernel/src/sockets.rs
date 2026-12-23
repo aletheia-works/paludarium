@@ -1108,6 +1108,12 @@ pub(crate) fn spans(
     })
 }
 impl FileHandle for PipeEnd {
+    fn opened_device(&self) -> Option<u64> {
+        self.closing().map(crate::inotify::Closing::device)
+    }
+    fn opened_mount(&self) -> Option<Arc<dyn std::any::Any + Send + Sync>> {
+        Some(self.closing()?.on()?)
+    }
     fn as_any(&self) -> Option<&dyn std::any::Any> {
         Some(self)
     }

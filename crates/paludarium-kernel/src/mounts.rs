@@ -702,6 +702,42 @@ fn mount_options(c: &Context<'_>, addr: u64) -> Result<Option<Vec<u8>>, Errno> {
 fn may_mount(c: &Context<'_>, ns: &Namespace) -> bool {
     c.process.credentials.capable_in(CAP_SYS_ADMIN, ns.owner())
 }
+/// The directories that a caller with CAP_DAC_READ_SEARCH in its own user
+/// namespace alone may open by their handles ([`handle_reach`]).
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum HandleReach {
+    /// Any of the file system.
+    FileSystem,
+    /// Those below the directory it decodes at, and that one.
+    Below,
+}
+/// How far such a caller may decode handles at the directory `anchor` of
+/// its mount namespace, on `device`: anywhere on a file system whose user namespace it
+/// has CAP_SYS_ADMIN over; else, with that over its mount namespace, below
+/// `anchor`, unless a locked mount there hides what it may not see
+/// (`EPERM`). An `anchor` whose mount another one covers, or which is no
+/// longer attached, is not found by its path: `EPERM` too.
+pub(crate) fn handle_reach(
+    c: &Context<'_>,
+    anchor: &[u8],
+    device: u64,
+) -> Result<HandleReach, Errno> {
+    let namespaced = c.files.namespaced();
+    let fs = c.files.fs();
+    if fs.device(anchor) != device {
+        return Err(Errno::EPERM);
+    }
+    let found = namespaced
+        .target(anchor)
+        .or_else(|_| namespaced.target(&fs.mount_root(anchor)))?;
+    if over_superblock(c, &found) {
+        return Ok(HandleReach::FileSystem);
+    }
+    if !may_mount(c, &c.group.namespaces(c.tid).mnt) || namespaced.locked_below(anchor) {
+        return Err(Errno::EPERM);
+    }
+    Ok(HandleReach::Below)
+}
 /// `check_mnt`: the caller's root and working directory are on the
 /// mounts of its own mount namespace (they may not be after a `setns` of
 /// more than one namespace by a thread sharing them).

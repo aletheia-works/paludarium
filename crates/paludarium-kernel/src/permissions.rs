@@ -157,6 +157,28 @@ pub(crate) fn want_write(files: &Files, path: &[u8], follow: bool) -> Result<(),
     }
     Err(EROFS)
 }
+/// [`want_write`] for the file a descriptor holds: of the mount it was opened
+/// through, wherever that is now, not of what its `path` leads to.
+pub(crate) fn want_write_held(
+    files: &Files,
+    file: &std::sync::Arc<dyn paludarium_host::FileHandle>,
+    path: &[u8],
+) -> Result<(), Errno> {
+    match held_read_only(file) {
+        Some(true) => Err(EROFS),
+        Some(false) => Ok(()),
+        None => want_write(files, path, false),
+    }
+}
+/// Whether the mount `file` was opened through is read-only, wherever it is
+/// now: none for a file that does not know its mount.
+pub(crate) fn held_read_only(
+    file: &std::sync::Arc<dyn paludarium_host::FileHandle>,
+) -> Option<bool> {
+    let on = file.opened_mount()?;
+    let on = on.downcast::<crate::page_cache::OnMount>().ok()?;
+    on.read_only(file.opened_device()?)
+}
 /// `mnt_want_write` of the mount of the directory holding the last name of
 /// `raw` from `dir`, as `unlink`, `rmdir` and `rename` take it once the
 /// directory is found and the name is one (`filename_parentat`): before

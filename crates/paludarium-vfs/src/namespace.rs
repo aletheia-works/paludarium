@@ -232,9 +232,17 @@ struct Token {
     /// Its ID unique until the machine ends (`mnt_id_unique`).
     unique: u64,
     numbers: Arc<Numbers>,
-    /// The superblock of a tmpfs mount, which its open files keep (only
-    /// held).
-    _superblock: Option<Arc<Superblock>>,
+    /// The superblock of a tmpfs mount, which its open files keep.
+    superblock: Option<Arc<Superblock>>,
+    /// Whether it is a mount from start-up, or a copy of one in another
+    /// namespace, which a file on it may keep by no [`MountPin`]: it stays
+    /// one when `pivot_root` makes it movable.
+    boot: bool,
+    /// Whether it was read-only (`MNT_READONLY`) when it left its table.
+    left_read_only: AtomicBool,
+    /// The inode of its root, once something holds it
+    /// ([`NamespacedFs::note_root`]).
+    root: OnceLock<u64>,
     /// How many [`MountPin`]s hold it: Linux's `mnt_count` less the
     /// parent's and the lookup's own references.
     pins: AtomicUsize,
@@ -275,21 +283,25 @@ impl Token {
         superblock: Option<Arc<Superblock>>,
         state: Arc<SuperState>,
     ) -> Arc<Self> {
-        Self::numbered(id, numbers.unique(), numbers, superblock, state)
+        let files = (superblock, state);
+        Self::numbered((id, numbers.unique()), numbers, files, false)
     }
-    /// [`Self::new`] with the unique ID `unique`.
+    /// [`Self::new`] with the unique ID `unique`, a mount from start-up with
+    /// `boot`.
     fn numbered(
-        id: u64,
-        unique: u64,
+        (id, unique): (u64, u64),
         numbers: &Arc<Numbers>,
-        superblock: Option<Arc<Superblock>>,
-        state: Arc<SuperState>,
+        (superblock, state): (Option<Arc<Superblock>>, Arc<SuperState>),
+        boot: bool,
     ) -> Arc<Self> {
         Arc::new(Self {
             id,
             unique,
             numbers: Arc::clone(numbers),
-            _superblock: superblock,
+            superblock,
+            boot,
+            left_read_only: AtomicBool::new(false),
+            root: OnceLock::new(),
             pins: AtomicUsize::new(0),
             writers: AtomicUsize::new(0),
             state,
@@ -339,6 +351,13 @@ impl MountPin {
     pub fn keep_while_detached(&self, what: Arc<dyn std::any::Any + Send + Sync>) {
         *lock(&self.0.token().kept) = Some(what);
     }
+    /// A pin of the same mount that writes to it (`mnt_get_write_access`).
+    #[must_use]
+    pub fn writer(&self) -> Self {
+        let pin = Self(Arc::clone(&self.0), true);
+        pin.take();
+        pin
+    }
     fn take(&self) {
         let token = self.0.token();
         token.pins.fetch_add(1, Ordering::SeqCst);
@@ -366,6 +385,29 @@ impl Drop for MountPin {
         if self.1 {
             token.writers.fetch_sub(1, Ordering::SeqCst);
             token.state.writers.fetch_sub(1, Ordering::SeqCst);
+        }
+    }
+}
+/// What a file open for writing holds of its mount while it is open, which
+/// keeps the superblock from being made read-only.
+pub struct MountWriter(Writes);
+enum Writes {
+    Mount {
+        _pin: MountPin,
+    },
+    /// On a mount from start-up that left its namespace, which nothing pins.
+    Left(Arc<SuperState>),
+}
+impl From<MountPin> for MountWriter {
+    /// Of `pin`, one that writes.
+    fn from(pin: MountPin) -> Self {
+        Self(Writes::Mount { _pin: pin })
+    }
+}
+impl Drop for MountWriter {
+    fn drop(&mut self) {
+        if let Writes::Left(state) = &self.0 {
+            state.writers.fetch_sub(1, Ordering::SeqCst);
         }
     }
 }
@@ -578,6 +620,14 @@ impl Entry {
     fn on_nothing(&self) -> bool {
         self.parent == self.id() && !detached(&self.point)
     }
+    /// The device of its file system.
+    fn device(&self) -> u64 {
+        match &self.backing {
+            Backing::Memory(sb) => sb.device(),
+            Backing::Generated(fs) => fs.0.device,
+            Backing::Boot { device, .. } | Backing::Lower { device, .. } => *device,
+        }
+    }
     /// Made after start-up, by `mount`: a walk steps into it itself.
     fn runtime(&self) -> bool {
         !matches!(self.backing, Backing::Boot { .. })
@@ -622,13 +672,14 @@ impl Entry {
             (true, group) => (0, group),
             (false, group) => (group, self.master),
         };
+        let token = Token::new(
+            Numbers::take(&numbers.ids, 21),
+            numbers,
+            self.memory().cloned(),
+            Arc::clone(&self.token.state),
+        );
         Self {
-            token: Token::new(
-                Numbers::take(&numbers.ids, 21),
-                numbers,
-                self.memory().cloned(),
-                Arc::clone(&self.token.state),
-            ),
+            token,
             parent,
             point,
             backing: match &self.backing {
@@ -674,6 +725,12 @@ pub struct Place {
     path: Vec<u8>,
 }
 impl Place {
+    fn superblock(&self) -> Option<&Superblock> {
+        match &self.backing {
+            Backing::Memory(sb) => Some(sb),
+            Backing::Boot { .. } | Backing::Lower { .. } | Backing::Generated(_) => None,
+        }
+    }
     /// Where it is once a rename moved `old` to `new` (places on one file
     /// system), if it is `old` or below it: what Linux's `d_move` does to
     /// the dentries there.
@@ -853,6 +910,10 @@ pub struct MountTable {
     /// (`mnt_ns->user_ns`); none for the first.
     owner: Mutex<Option<Arc<dyn std::any::Any + Send + Sync>>>,
     numbers: Arc<Numbers>,
+    /// The mounts from start-up that left the namespace, as their devices,
+    /// superblocks and whether each was read-only (`MNT_READONLY`): what is
+    /// open on one may have no [`MountPin`] of it.
+    left: Mutex<Vec<(u64, Arc<SuperState>, bool)>>,
 }
 impl std::fmt::Debug for MountTable {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -875,7 +936,12 @@ impl MountTable {
                 lock(&numbers.minors)
                     .insert(u64::from(paludarium_types::device_numbers(m.device).1));
                 Entry {
-                    token: Token::new(m.id, &numbers, None, numbers.boot_state(m.device)),
+                    token: Token::numbered(
+                        (m.id, numbers.unique()),
+                        &numbers,
+                        (None, numbers.boot_state(m.device)),
+                        true,
+                    ),
                     parent: m.parent,
                     point: m.path.clone(),
                     backing: Backing::Boot {
@@ -904,6 +970,7 @@ impl MountTable {
             mount_hook: Mutex::default(),
             end_hook: Mutex::default(),
             changes: Default::default(),
+            left: Mutex::default(),
             ended: AtomicBool::new(false),
             below,
             namespace,
@@ -988,15 +1055,17 @@ impl MountTable {
             };
             entries.push(Entry {
                 token: Token::numbered(
-                    id,
-                    if e.hidden {
-                        below
-                    } else {
-                        self.numbers.unique()
-                    },
+                    (
+                        id,
+                        if e.hidden {
+                            below
+                        } else {
+                            self.numbers.unique()
+                        },
+                    ),
                     &self.numbers,
-                    e.memory().cloned(),
-                    Arc::clone(&e.token.state),
+                    (e.memory().cloned(), Arc::clone(&e.token.state)),
+                    e.token.boot,
                 ),
                 parent: ids.get(&e.parent).copied().unwrap_or(e.parent),
                 locked: e.locked || locked,
@@ -1018,6 +1087,7 @@ impl MountTable {
             mount_hook: Mutex::default(),
             end_hook: Mutex::default(),
             changes: Default::default(),
+            left: Mutex::default(),
             ended: AtomicBool::new(false),
             below,
             namespace,
@@ -1067,6 +1137,7 @@ impl MountTable {
             mount_hook: Mutex::default(),
             end_hook: Mutex::default(),
             changes: Default::default(),
+            left: Mutex::default(),
             ended: AtomicBool::new(false),
             below: numbers.unique(),
             namespace: next_namespace_id(),
@@ -1261,6 +1332,17 @@ impl MountTable {
                     .all(|e| !e.hidden && generated_place(&e.point) && e.point != b"/"),
             Ordering::SeqCst,
         );
+        for e in guard.iter() {
+            let read_only = e.flags & mount_flags::READONLY != 0;
+            let left = &e.token.left_read_only;
+            if left.load(Ordering::Relaxed) != read_only {
+                left.store(read_only, Ordering::SeqCst);
+            }
+            if e.token.boot && !entries.iter().any(|new| new.token.unique == e.token.unique) {
+                let state = Arc::clone(&e.token.state);
+                lock(&self.left).push((e.device(), state, read_only));
+            }
+        }
         *guard = Arc::new(entries);
         Ok(out)
     }
@@ -1920,7 +2002,7 @@ impl NamespacedFs {
         entries.insert(
             0,
             Entry {
-                token: Token::numbered(parent, below, numbers, None, Arc::default()),
+                token: Token::numbered((parent, below), numbers, Default::default(), false),
                 parent,
                 point: b"/".to_vec(),
                 backing: Backing::Boot { kind, device },
@@ -1955,6 +2037,16 @@ impl NamespacedFs {
             path: e.inside(&loc.path),
             kind: sb.kind,
         }))
+    }
+    /// Whether a locked mount is on the mount of the directory `path`, at it
+    /// or below it (`has_locked_children`).
+    pub fn locked_below(&self, path: &[u8]) -> bool {
+        let entries = self.table.snapshot();
+        let loc = self.locate(&entries, path);
+        let on = self.entry(&entries, &loc).id();
+        entries
+            .iter()
+            .any(|e| e.locked && e.parent == on && e.id() != on && within(&e.point, &loc.path))
     }
     /// What `umount2` and `mount` find at the resolved `path` (whose last
     /// symbolic link is not followed).
@@ -2009,6 +2101,215 @@ impl NamespacedFs {
             backing: e.backing.clone(),
             path: e.inside(&loc.path),
         })
+    }
+    /// The files a mount of `superblock` shows, the machine's own without.
+    fn files_of<'a>(&'a self, superblock: Option<&'a Superblock>) -> &'a dyn FileSystem {
+        superblock.map_or(&*self.lower, |sb| &*sb.fs)
+    }
+    /// The inodes of the directories above `place` in its file system, from
+    /// its own to the root.
+    #[must_use]
+    pub fn directories_at(&self, place: &Place) -> Vec<u64> {
+        let fs = self.files_of(place.superblock());
+        let up = |at: &[u8]| (at != b"/").then(|| parent_path(at));
+        std::iter::successors(up(&place.path), |at| up(at))
+            .map_while(|at| Some(fs.metadata(&at, false).ok()?.inode))
+            .collect()
+    }
+    /// The directories above the one numbered `inode` on the in-memory file
+    /// system of `place`, as they are now: `None` once it is removed.
+    #[must_use]
+    pub fn directories_above(&self, place: &Place, inode: u64) -> Option<Vec<u64>> {
+        self.files_of(place.superblock()).memory_directories(inode)
+    }
+    /// The directories above the file numbered `inode` on the in-memory file
+    /// system of the mount that `pin` keeps, the machine's own without one.
+    #[must_use]
+    pub fn directories_on(&self, pin: Option<&MountPin>, inode: u64) -> Option<Vec<u64>> {
+        let superblock = pin.and_then(|pin| pin.0.token().superblock.as_deref());
+        self.files_of(superblock).memory_directories(inode)
+    }
+    /// Whether the mount that `pin` keeps is read-only, or was as it left this
+    /// namespace; without a pin the one of `device` from start-up, `None` if
+    /// there is none.
+    #[must_use]
+    pub fn read_only_on(&self, pin: Option<&MountPin>, device: u64) -> Option<ReadOnly> {
+        let entries = self.table.snapshot();
+        if let Some(i) = Self::index_of(&entries, pin, device) {
+            return Some(entries[i].read_only());
+        }
+        let left = |state: &SuperState, read_only: bool| {
+            let superblock = state.read_only.load(Ordering::SeqCst);
+            ReadOnly {
+                mount: superblock || read_only,
+                superblock,
+            }
+        };
+        if let Some(pin) = pin {
+            let token = pin.0.token();
+            let read_only = token.left_read_only.load(Ordering::SeqCst);
+            return Some(left(&token.state, read_only));
+        }
+        let gone = lock(&self.table.left);
+        let (_, state, read_only) = gone.iter().rev().find(|(of, ..)| *of == device)?;
+        Some(left(state, *read_only))
+    }
+    /// What a file open for writing holds of the mount that `pin` keeps, or of
+    /// the one of `device` from start-up, one that left this namespace too.
+    #[must_use]
+    pub fn writer_on(&self, pin: Option<&MountPin>, device: u64) -> Option<MountWriter> {
+        if let Some(pin) = pin {
+            return Some(pin.writer().into());
+        }
+        let entries = self.table.snapshot();
+        if let Some(i) = Self::index_of(&entries, None, device) {
+            return Some(MountPin::new(&entries[i].token, true).into());
+        }
+        let gone = lock(&self.table.left);
+        let (_, state, _) = gone.iter().rev().find(|(of, ..)| *of == device)?;
+        state.writers.fetch_add(1, Ordering::SeqCst);
+        Some(MountWriter(Writes::Left(Arc::clone(state))))
+    }
+    /// Whether the mount that `pin` keeps is a tmpfs's, one that is in no
+    /// namespace any more too.
+    #[must_use]
+    pub fn is_tmpfs(pin: &MountPin) -> bool {
+        let superblock = pin.0.token().superblock.as_ref();
+        superblock.is_some_and(|sb| sb.kind == "tmpfs")
+    }
+    /// The index in `entries` of the mount that `pin` keeps, without one of
+    /// the mount of `device` from start-up: none once it left them.
+    fn index_of(entries: &[Entry], pin: Option<&MountPin>, device: u64) -> Option<usize> {
+        let unique = pin.map(|pin| pin.0.token().unique);
+        entries.iter().position(|e| match unique {
+            Some(unique) => e.token.unique == unique,
+            None => e.token.boot && e.device() == device,
+        })
+    }
+    /// The paths at which the mount that `pin` keeps, or the one of `device`
+    /// from start-up, shows the in-memory file numbered `inode`, wherever the
+    /// mount is now: none that another mount hides, nor once it is detached.
+    #[must_use]
+    pub fn memory_paths_on(&self, pin: Option<&MountPin>, device: u64, inode: u64) -> Vec<Vec<u8>> {
+        let entries = self.table.snapshot();
+        Self::index_of(&entries, pin, device).map_or_else(Vec::new, |i| {
+            let loc = Loc {
+                at: entries[i].runtime().then_some(i),
+                path: entries[i].point.clone(),
+            };
+            self.memory_paths_at(&entries, &loc, inode)
+        })
+    }
+    /// Whether `path` leads to a file on the mount that `pin` keeps, or on
+    /// the one of `device` from start-up.
+    #[must_use]
+    pub fn is_on(&self, path: &[u8], pin: Option<&MountPin>, device: u64) -> bool {
+        let entries = self.table.snapshot();
+        let Some(i) = Self::index_of(&entries, pin, device) else {
+            return false;
+        };
+        if self.fast() {
+            return self.table.boot_index(&entries, path) == i;
+        }
+        self.walk(&entries, path, false, false, true)
+            .is_ok_and(|loc| self.entry(&entries, &loc).token.unique == entries[i].token.unique)
+    }
+    /// The paths of the in-memory file numbered `inode` on the mount of `loc`,
+    /// which no other mount hides.
+    fn memory_paths_at(&self, entries: &[Entry], loc: &Loc, inode: u64) -> Vec<Vec<u8>> {
+        let (fs, at) = self.backing(entries, loc);
+        let mut found = fs.memory_paths(&at, inode);
+        // Reached from the mount's root, which a bind mount may not be its
+        // file system's.
+        if let Some(e) = loc.at.map(|i| &entries[i]) {
+            found.retain(|path| within(path, &e.root));
+            for path in &mut found {
+                *path = joined(&e.point, &relative(&e.root, path));
+            }
+        }
+        // A mount on the way, or on the file itself, hides it: the path
+        // leads to another file.
+        found.retain(|path| {
+            self.walk(entries, path, false, false, true)
+                .is_ok_and(|there| there.at == loc.at)
+        });
+        found
+    }
+    /// Keeps with mount `i` of `entries`, which something is about to hold,
+    /// the inode of its root, which a walk up still ends at once the mount
+    /// is in no table ([`Self::climb`]).
+    fn note_root(&self, entries: &[Entry], i: usize) {
+        let e = &entries[i];
+        if e.token.root.get().is_none() {
+            let loc = Loc {
+                at: Some(i),
+                path: e.point.clone(),
+            };
+            if let Ok(stat) = self.lstat(entries, &loc) {
+                let _ = e.token.root.set(stat.inode);
+            }
+        }
+    }
+    /// What a walk up comes to (`follow_up` at each mount's root) from the
+    /// file numbered `file` on the mount that `pin` keeps, without one on the
+    /// mount of `device` from start-up, as the devices and inodes of directories:
+    /// those of `inside`, the ones above the file in its file system from
+    /// the nearest on, up to the mount's root, and then, by where the mounts
+    /// are now and whatever covers them, those above each mount.
+    #[must_use]
+    pub fn climb(
+        &self,
+        pin: Option<&MountPin>,
+        (device, file): (u64, u64),
+        inside: &[u64],
+    ) -> Vec<(u64, u64)> {
+        let token = pin.map(|pin| pin.0.token());
+        let entries = self.table.snapshot();
+        let mut mount = Self::index_of(&entries, pin, device).map(|i| &entries[i]);
+        // On the mount `e`, at `path` in it.
+        let inode = |e: &Entry, path: &[u8]| {
+            let at = e
+                .runtime()
+                .then(|| entries.iter().position(|o| o.id() == e.id()));
+            let loc = Loc {
+                at: at.flatten(),
+                path: path.to_vec(),
+            };
+            Some(self.lstat(&entries, &loc).ok()?.inode)
+        };
+        let root = match (mount, token) {
+            (Some(e), _) => inode(e, &e.point),
+            // One no longer mounted.
+            (None, Some(token)) => token.root.get().copied(),
+            // One from start-up, whose root is its file system's.
+            (None, None) => None,
+        };
+        // A bind mount's root may not be above the file: the walk comes to
+        // the file system's root, and goes on from the mount's.
+        let end = inside.iter().position(|&at| Some(at) == root);
+        let (inside, beside) = match (end, root) {
+            (_, Some(root)) if root == file => (&inside[..0], None),
+            (Some(end), _) => (&inside[..=end], None),
+            (None, root) => (inside, root),
+        };
+        let mut found: Vec<_> = inside
+            .iter()
+            .copied()
+            .chain(beside)
+            .map(|at| (device, at))
+            .collect();
+        while let Some(e) = mount.filter(|e| e.parent != e.id()) {
+            let up = Self::by_id(&entries, e.parent).filter(|up| !up.hidden);
+            if let Some(up) = up {
+                let mut at = e.point.clone();
+                while at != up.point && at != b"/" {
+                    at = parent_path(&at);
+                    found.extend(inode(up, &at).map(|inode| (up.device(), inode)));
+                }
+            }
+            mount = up;
+        }
+        found
     }
     /// Each path from the machine's root at which a mount of this table
     /// shows `old`, with what the same mount shows of `new` (a place on the
@@ -2463,7 +2764,7 @@ impl NamespacedFs {
             })
             .unwrap_or(("rootfs", 0));
         let hidden = Entry {
-            token: Token::numbered(root.parent, below, numbers, None, Arc::default()),
+            token: Token::numbered((root.parent, below), numbers, Default::default(), false),
             parent: root.parent,
             point: b"/".to_vec(),
             backing: Backing::Boot { kind, device },
@@ -2488,6 +2789,7 @@ impl NamespacedFs {
             mount_hook: Mutex::default(),
             end_hook: Mutex::default(),
             changes: Default::default(),
+            left: Mutex::default(),
             ended: AtomicBool::new(false),
             below,
             namespace,
@@ -3980,7 +4282,10 @@ impl FileSystem for NamespacedFs {
         }
         let entries = self.table.snapshot();
         let loc = self.locate(&entries, path);
-        loc.at.map(|i| MountPin::new(&entries[i].token, false))
+        loc.at.map(|i| {
+            self.note_root(&entries, i);
+            MountPin::new(&entries[i].token, false)
+        })
     }
     fn mount_unique(&self, path: &[u8]) -> Option<u64> {
         let entries = self.table.snapshot();
@@ -4047,22 +4352,15 @@ impl FileSystem for NamespacedFs {
             Err(_) => ReadOnly::default(),
         }
     }
-    fn memory_path(&self, anchor: &[u8], inode: u64) -> Option<Vec<u8>> {
-        if self.fast_found(anchor, true) {
-            return self.view.memory_path(anchor, inode);
+    fn memory_paths(&self, anchor: &[u8], inode: u64) -> Vec<Vec<u8>> {
+        if self.fast() {
+            return self.view.memory_paths(anchor, inode);
         }
         let entries = self.table.snapshot();
-        let loc = self.walk(&entries, anchor, true, false, true).ok()?;
-        let (fs, at) = self.backing(&entries, &loc);
-        let found = fs.memory_path(&at, inode)?;
-        match loc.at.map(|i| &entries[i]) {
-            // Reached from the mount's root, which a bind mount may not
-            // be its file system's.
-            Some(e) => {
-                within(&found, &e.root).then(|| joined(&e.point, &relative(&e.root, &found)))
-            }
-            None => Some(found),
-        }
+        let Ok(loc) = self.walk(&entries, anchor, true, false, true) else {
+            return Vec::new();
+        };
+        self.memory_paths_at(&entries, &loc, inode)
     }
 }
 

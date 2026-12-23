@@ -267,15 +267,20 @@ impl FileSystem for MountedFs {
             failfs: self.failfs,
         }))
     }
-    /// The in-memory root's file, where `anchor` is on that root: a path
+    fn memory_directories(&self, inode: u64) -> Option<Vec<u64>> {
+        lock(&self.base.tree).directories_above(inode)
+    }
+    /// The in-memory root's file, where `anchor` is on that root: the paths
     /// that no mount covers.
-    fn memory_path(&self, anchor: &[u8], inode: u64) -> Option<Vec<u8>> {
-        let base = self.mounts.len();
-        let anchor = self.resolve(anchor, true, false).ok()?;
-        if self.route(&anchor).ok()?.0 != base {
-            return None;
+    fn memory_paths(&self, anchor: &[u8], inode: u64) -> Vec<Vec<u8>> {
+        let on_base = |p: &[u8]| self.route(p).is_ok_and(|(i, ..)| i == self.mounts.len());
+        match self.resolve(anchor, true, false) {
+            Ok(anchor) if on_base(&anchor) => {}
+            _ => return Vec::new(),
         }
-        lock(&self.base.tree).path_of(inode, &|p| self.route(p).is_ok_and(|(i, _, _)| i == base))
+        let mut found = lock(&self.base.tree).paths_of(inode);
+        found.retain(|p| on_base(p));
+        found
     }
     fn mounts(&self) -> Vec<MountPoint> {
         let mut out = Vec::new();

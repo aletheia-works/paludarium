@@ -445,11 +445,19 @@ kernel.
   began (`ESTALE` for one nothing has named), always
   opened for reading and writing, with `O_NONBLOCK` and `O_CLOEXEC` as asked,
   which `F_GETFL` shows, and `PIDFD_THREAD` with `O_EXCL`, as Linux master
-  opens it. Elsewhere decoding needs `CAP_DAC_READ_SEARCH` (`EPERM`). A tmpfs
+  opens it. Elsewhere decoding needs `CAP_DAC_READ_SEARCH` (`EPERM`). A caller
+  that has it only in its own user namespace may open directories alone, with
+  `O_DIRECTORY`, on a mount of its mount namespace, whose owner its user
+  namespace maps (`ESTALE`): any of a file system it has `CAP_SYS_ADMIN` over,
+  as one mounted in its own user namespace, and else, with `CAP_SYS_ADMIN`
+  over its mount namespace, those below the directory it decodes at
+  (`ESTALE`), if no locked mount is below that (`EPERM`). A tmpfs
   handle of the in-memory root opens its file, as an open of that file itself
   would: `O_CREAT` finds it (`EEXIST` with `O_EXCL`, `EISDIR` for a directory),
   and a symbolic link is
-  not followed.
+  not followed. A file whose last name is gone opens while a descriptor, a
+  mapping, a working directory or a running program still holds it; an
+  inotify watch does not.
 
 - `fallocate` checks its arguments as Linux's `vfs_fallocate` does, in
   order (`EINVAL`, `EOPNOTSUPP`, `EBADF`, then `ESPIPE`, `EISDIR` or
@@ -6143,6 +6151,7 @@ kernel.
   `cwd` or `root`, asks for the caller's permission of the file itself
   (`EACCES`), by the guest's own IDs also in a mounted host directory,
   whoever opened the descriptor and however; `O_PATH` asks for none.
+  With `O_TRUNC`, that of a pidfd is `EOPNOTSUPP`.
   `fchmod`, `fchown`, `futimens` and `ftruncate` of an
   `O_PATH` descriptor are `EBADF`. A removed file, a memfd or a pipe is reached through the
   descriptor itself (`execve` of a memfd or a removed file runs it, and

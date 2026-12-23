@@ -228,6 +228,7 @@ impl HostFs for MemFs {
             _ => {}
         }
         children.remove(&name);
+        child.unnamed(p, &name);
         if directory {
             n.links -= 1;
             child.links = 0;
@@ -300,8 +301,9 @@ impl HostFs for MemFs {
         if node.links > 0 {
             t.usage.take_inode()?;
         }
-        children.insert(name, file.inode);
+        children.insert(name.clone(), file.inode);
         node.links += 1;
+        node.names.push((p, name));
         node.linkable = false;
         drop(node);
         drop(n);
@@ -326,8 +328,10 @@ impl HostFs for MemFs {
         }
         // `shmem_link`: each new name takes an inode, `ENOSPC` past them.
         t.usage.take_inode()?;
-        children.insert(name, id);
-        lock(&arc).links += 1;
+        children.insert(name.clone(), id);
+        let mut node = lock(&arc);
+        node.links += 1;
+        node.names.push((p, name));
         Ok(())
     }
     fn symlink(&self, target: &[u8], path: &[u8]) -> Result<(), Errno> {
@@ -395,12 +399,15 @@ impl HostFs for MemFs {
         if src_dir && within(&t, id, np)? {
             return Err(Errno::EINVAL);
         }
+        let (from, to) = ((op, &on[..]), (np, &nn[..]));
         if flags == 2 {
             let d = dst.ok_or(Errno::ENOENT)?;
             let dst_dir = matches!(lock(&*t.node(d)?).kind, Kind::Dir(_));
             if dst_dir && within(&t, d, op)? {
                 return Err(Errno::EINVAL);
             }
+            lock(&*t.node(id)?).renamed(from, to);
+            lock(&*t.node(d)?).renamed(to, from);
             if let Kind::Dir(m) = &mut lock(&oa).kind {
                 m.insert(on, d);
             }
@@ -432,6 +439,7 @@ impl HostFs for MemFs {
             let dst_dir = matches!(n.kind, Kind::Dir(_));
             drop(n);
             let mut removed = lock(&a);
+            removed.unnamed(np, &nn);
             if dst_dir {
                 removed.links = 0;
             } else {
@@ -449,6 +457,7 @@ impl HostFs for MemFs {
                 lock(&na).links -= 1;
             }
         }
+        lock(&*t.node(id)?).renamed(from, to);
         if let Kind::Dir(m) = &mut lock(&oa).kind {
             m.remove(&on);
         }
@@ -509,9 +518,14 @@ impl FileSystem for MemFs {
         };
         MountedFs::new(same).failfs_rooted()
     }
-    fn memory_path(&self, anchor: &[u8], inode: u64) -> Option<Vec<u8>> {
+    fn memory_directories(&self, inode: u64) -> Option<Vec<u64>> {
+        lock(&self.tree).directories_above(inode)
+    }
+    fn memory_paths(&self, anchor: &[u8], inode: u64) -> Vec<Vec<u8>> {
         let t = lock(&self.tree);
-        t.resolve(anchor, true).ok()?;
-        t.path_of(inode, &|_| true)
+        match t.resolve(anchor, true) {
+            Ok(_) => t.paths_of(inode),
+            Err(_) => Vec::new(),
+        }
     }
 }

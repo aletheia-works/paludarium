@@ -18855,8 +18855,7 @@ mod inotify {
             f.ret(304, &[(-5i64) as u64, handle, 0]),
             errno(Errno::EBADF)
         );
-        // Another generation, a short handle, another file system, and a
-        // file no name links any more.
+        // Another generation, a short handle and another file system.
         let mut copy = [0u8; 20];
         f.mem.read(GuestAddr(handle), &mut copy).unwrap();
         copy[8] = 1;
@@ -18871,11 +18870,1084 @@ mod inotify {
             f.ret(304, &[in_proc, handle, 0]),
             errno(crate::files::ESTALE)
         );
-        assert_eq!(f.ret(87, &[file]), 0);
-        assert_eq!(f.ret(304, &[cwd, handle, 0]), errno(crate::files::ESTALE));
         // Without CAP_DAC_READ_SEARCH no handle decodes there.
         assert_eq!(f.ret(105, &[1000]), 0);
         assert_eq!(f.ret(304, &[cwd, dir_handle, 0]), errno(Errno::EPERM));
+    }
+    /// A handle of a file on the tmpfs, written at `at`.
+    fn encode_handle(f: &mut Fixture, path: &[u8], at: u64) {
+        let name = put(f, DATA + 0x700, path);
+        f.mem.write(GuestAddr(at), &128u32.to_le_bytes()).unwrap();
+        let cwd = (-100i64) as u64;
+        assert_eq!(f.ret(303, &[cwd, name, at, DATA + 0x780, 0]), 0);
+    }
+    #[test]
+    fn open_by_handle_at_opens_a_removed_file_while_something_holds_it() {
+        let stale = errno(crate::files::ESTALE);
+        let mut f = fixture();
+        let tmp = put(&f, DATA, b"/tmp");
+        let root = f.ret(2, &[tmp, 0o200000]);
+        let (handle, buf) = (DATA + 0x200, DATA + 0x400);
+        let file = put(&f, DATA + 0x40, b"/tmp/gone");
+        let fd = f.ret(2, &[file, 0o102, 0o600]);
+        let text = put(&f, DATA + 0x80, b"held");
+        assert_eq!(f.ret(1, &[fd, text, 4]), 4);
+        encode_handle(&mut f, b"/tmp/gone", handle);
+        assert_eq!(f.ret(87, &[file]), 0);
+        let again = f.ret(304, &[root, handle, 2]);
+        assert!(again > fd && again < 1 << 32, "{again:x}");
+        assert_eq!(f.ret(17, &[again, buf, 8, 0]), 4);
+        // Held by the second alone, then by nothing.
+        assert_eq!(f.ret(3, &[fd]), 0);
+        let third = f.ret(304, &[root, handle, 0]);
+        assert!(third < 1 << 32, "{third:x}");
+        assert_eq!(f.ret(3, &[again]), 0);
+        assert_eq!(f.ret(3, &[third]), 0);
+        assert_eq!(f.ret(304, &[root, handle, 0]), stale);
+        // A directory too.
+        let sub = put(&f, DATA + 0xc0, b"/tmp/sub");
+        assert_eq!(f.ret(83, &[sub, 0o700]), 0);
+        encode_handle(&mut f, b"/tmp/sub", handle);
+        let held = f.ret(2, &[sub, 0o200000]);
+        assert_eq!(f.ret(84, &[sub]), 0);
+        let dir = f.ret(304, &[root, handle, 0o200000]);
+        assert!(dir < 1 << 32, "{dir:x}");
+        assert_eq!(f.ret(3, &[dir]), 0);
+        assert_eq!(f.ret(3, &[held]), 0);
+        assert_eq!(f.ret(304, &[root, handle, 0o200000]), stale);
+        // No `O_PATH` descriptor is a mount to decode on.
+        let path = f.ret(2, &[tmp, 0o10000000]);
+        assert_eq!(f.ret(304, &[path, handle, 0]), errno(Errno::EBADF));
+    }
+    /// Mounts a new tmpfs at `path`.
+    fn mount_tmpfs(f: &mut Fixture, path: &[u8]) {
+        let kind = put(f, DATA + 0x500, b"tmpfs");
+        let at = put(f, DATA + 0x540, path);
+        assert_eq!(f.ret(165, &[kind, at, kind, 0, 0]), 0);
+    }
+    /// What descriptor `fd` reads from its file's start, which is closed.
+    fn text_of(f: &mut Fixture, fd: u64) -> Vec<u8> {
+        assert!(fd < 1 << 32, "{fd:x}");
+        let buf = DATA + 0x580;
+        let read = f.ret(17, &[fd, buf, 16, 0]);
+        let mut text = vec![0; usize::try_from(read).unwrap()];
+        f.mem.read(GuestAddr(buf), &mut text).unwrap();
+        assert_eq!(f.ret(3, &[fd]), 0);
+        text
+    }
+    /// A new file at `path` with `text` in it, open for reading only.
+    fn written(f: &mut Fixture, path: &[u8], text: &[u8]) -> u64 {
+        let name = put(f, DATA + 0x5c0, path);
+        let fd = f.ret(2, &[name, 0o101, 0o644]);
+        let bytes = put(f, DATA + 0x600, text);
+        assert_eq!(f.ret(1, &[fd, bytes, text.len() as u64]), text.len() as u64);
+        assert_eq!(f.ret(3, &[fd]), 0);
+        let fd = f.ret(2, &[name, 0]);
+        assert!(fd < 1 << 32, "{fd:x}");
+        fd
+    }
+    #[test]
+    fn a_handle_never_opens_another_mounts_file() {
+        let stale = errno(crate::files::ESTALE);
+        let mut f = fixture();
+        let dir = put(&f, DATA, b"/tmp/m");
+        let name = put(&f, DATA + 0x40, b"/tmp/m/a");
+        let handle = DATA + 0x200;
+        assert_eq!(f.ret(83, &[dir, 0o755]), 0);
+        mount_tmpfs(&mut f, b"/tmp/m");
+        let lower = written(&mut f, b"/tmp/m/a", b"lower");
+        let below = f.ret(2, &[dir, 0o200000]);
+        encode_handle(&mut f, b"/tmp/m/a", handle);
+        // A mount over it, whose first file has the same number.
+        mount_tmpfs(&mut f, b"/tmp/m");
+        let upper = written(&mut f, b"/tmp/m/a", b"upper");
+        let found = f.ret(304, &[below, handle, 0]);
+        assert_eq!(text_of(&mut f, found), b"lower");
+        // The descriptor's own link does not lead to it either.
+        let link = put(&f, DATA + 0x80, format!("/proc/self/fd/{lower}").as_bytes());
+        let found = f.ret(2, &[link, 0]);
+        assert_eq!(text_of(&mut f, found), b"lower");
+        assert_eq!(f.ret(3, &[upper]), 0);
+        assert_eq!(f.ret(166, &[dir, 0]), 0);
+        assert_eq!(f.ret(87, &[name]), 0);
+        assert_eq!(f.ret(3, &[lower]), 0);
+        assert_eq!(f.ret(304, &[below, handle, 0]), stale);
+    }
+    /// Ends in a Landlock domain that lets files be read only below `path`.
+    fn read_only_below(f: &mut Fixture, path: &[u8]) {
+        const READ_FILE_AND_DIR: u64 = 4 | 8;
+        const O_PATH: u64 = 0o10000000;
+        let name = put(f, DATA + 0x640, path);
+        let folder = f.ret(2, &[name, O_PATH]);
+        let (handled, rule) = (DATA + 0x680, DATA + 0x6c0);
+        let access = READ_FILE_AND_DIR.to_le_bytes();
+        f.mem.write(GuestAddr(handled), &access).unwrap();
+        f.mem.write(GuestAddr(rule), &access).unwrap();
+        let parent = u32::try_from(folder).unwrap().to_le_bytes();
+        f.mem.write(GuestAddr(rule + 8), &parent).unwrap();
+        let rules = f.ret(444, &[handled, 8, 0]);
+        assert!(rules < 1 << 32, "{rules:x}");
+        assert_eq!(f.ret(445, &[rules, 1, rule, 0]), 0);
+        assert_eq!(f.ret(446, &[rules, 0]), 0);
+    }
+    #[test]
+    fn landlock_asks_a_removed_files_own_folders() {
+        const MS_BIND: u64 = 4096;
+        let refused = errno(Errno::EACCES);
+        // Its own folder, one bound over it, a new one at its place, and
+        // one its own moved into.
+        for (way, rule, readable) in [
+            (0, &b"/tmp/d"[..], true),
+            (1, b"/tmp/d", false),
+            (1, b"/tmp", true),
+            (2, b"/tmp/d", false),
+            (3, b"/tmp/o", true),
+        ] {
+            let mut f = fixture();
+            let tmp = put(&f, DATA, b"/tmp");
+            let root = f.ret(2, &[tmp, 0o200000]);
+            let dir = put(&f, DATA + 0x40, b"/tmp/d");
+            let other = put(&f, DATA + 0x80, b"/tmp/o");
+            let name = put(&f, DATA + 0xc0, b"/tmp/d/f");
+            assert_eq!(f.ret(83, &[dir, 0o755]), 0);
+            assert_eq!(f.ret(83, &[other, 0o755]), 0);
+            let held = written(&mut f, b"/tmp/d/f", b"secret");
+            encode_handle(&mut f, b"/tmp/d/f", DATA + 0x200);
+            assert_eq!(f.ret(87, &[name]), 0);
+            if way == 1 {
+                assert_eq!(f.ret(165, &[other, dir, 0, MS_BIND, 0]), 0);
+            } else if way == 2 {
+                assert_eq!(f.ret(84, &[dir]), 0);
+                assert_eq!(f.ret(83, &[dir, 0o755]), 0);
+            } else if way == 3 {
+                let into = put(&f, DATA + 0x100, b"/tmp/o/d");
+                assert_eq!(f.ret(82, &[dir, into]), 0);
+            }
+            read_only_below(&mut f, rule);
+            let found = f.ret(304, &[root, DATA + 0x200, 0]);
+            if readable {
+                assert_eq!(text_of(&mut f, found), b"secret");
+            } else {
+                assert_eq!(found, refused, "{way}");
+            }
+            assert_eq!(f.ret(3, &[held]), 0);
+        }
+    }
+    /// The walk up from a file a handle opens goes along the mount of the
+    /// handle's anchor, where that is now, whatever covers the folders.
+    #[test]
+    fn landlock_goes_up_from_a_handles_file_along_its_mount() {
+        const MS_BIND: u64 = 4096;
+        const MS_MOVE: u64 = 8192;
+        const O_NONBLOCK: u64 = 0o4000;
+        #[derive(Clone, Copy, PartialEq, Debug)]
+        enum Way {
+            Fifo,
+            Covered,
+            Bound,
+            Elsewhere,
+            Outside,
+            Moved,
+        }
+        for (way, rule, readable) in [
+            (Way::Fifo, &b"/tmp/i"[..], true),
+            (Way::Fifo, b"/tmp/o", false),
+            (Way::Covered, b"/tmp/i", true),
+            (Way::Covered, b"/tmp/i/d", false),
+            (Way::Bound, b"/tmp/o", true),
+            (Way::Bound, b"/tmp/i", false),
+            (Way::Elsewhere, b"/tmp/i", true),
+            (Way::Elsewhere, b"/tmp/o", false),
+            (Way::Outside, b"/tmp/i", true),
+            (Way::Outside, b"/tmp/o", true),
+            (Way::Outside, b"/tmp/c", false),
+            (Way::Moved, b"/tmp/o", true),
+            (Way::Moved, b"/tmp/i", false),
+        ] {
+            let mut f = fixture();
+            let tmp = put(&f, DATA, b"/tmp");
+            for name in [
+                &b"/tmp/i"[..],
+                b"/tmp/i/d",
+                b"/tmp/o",
+                b"/tmp/o/b",
+                b"/tmp/c",
+            ] {
+                let name = put(&f, DATA + 0x40, name);
+                assert_eq!(f.ret(83, &[name, 0o755]), 0);
+            }
+            let dir = put(&f, DATA + 0x40, b"/tmp/i/d");
+            let point = put(&f, DATA + 0x80, b"/tmp/o/b");
+            let cover = put(&f, DATA + 0xc0, b"/tmp/c");
+            let name = put(&f, DATA + 0x100, b"/tmp/i/d/f");
+            if way == Way::Moved {
+                mount_tmpfs(&mut f, b"/tmp/i/d");
+            }
+            let held = if way == Way::Fifo {
+                assert_eq!(f.ret(133, &[name, 0o010644, 0]), 0);
+                f.ret(2, &[name, 2])
+            } else {
+                written(&mut f, b"/tmp/i/d/f", b"secret")
+            };
+            encode_handle(&mut f, b"/tmp/i/d/f", DATA + 0x200);
+            // For a file outside it, of another folder than the rules'.
+            let beside = put(&f, DATA + 0x140, b"/tmp/x");
+            assert_eq!(f.ret(83, &[beside, 0o755]), 0);
+            let source = match way {
+                Way::Bound | Way::Elsewhere => Some(dir),
+                Way::Outside => Some(beside),
+                _ => None,
+            };
+            if let Some(source) = source {
+                assert_eq!(f.ret(165, &[source, point, 0, MS_BIND, 0]), 0);
+            }
+            let anchor = match way {
+                Way::Bound | Way::Outside => point,
+                Way::Moved => dir,
+                _ => tmp,
+            };
+            let at = f.ret(2, &[anchor, 0o200000]);
+            if way == Way::Covered {
+                assert_eq!(f.ret(165, &[cover, dir, 0, MS_BIND, 0]), 0);
+            } else {
+                assert_eq!(f.ret(87, &[name]), 0);
+            }
+            if way == Way::Moved {
+                assert_eq!(f.ret(165, &[dir, point, 0, MS_MOVE, 0]), 0);
+            }
+            read_only_below(&mut f, rule);
+            let found = f.ret(304, &[at, DATA + 0x200, O_NONBLOCK]);
+            if readable {
+                assert!(found < 1 << 20, "{way:?} {rule:?}: {found:x}");
+            } else {
+                assert_eq!(found, errno(Errno::EACCES), "{way:?}");
+            }
+            assert_eq!(f.ret(3, &[held]), 0);
+        }
+    }
+    /// A symbolic link is `ELOOP` whatever the rules allow, a socket's file
+    /// `ENXIO` once they allow it, and a file that still has its name is
+    /// under the mount of the handle's anchor, a detached one too.
+    #[test]
+    fn a_handles_file_that_does_not_open_and_a_detached_bind_mount() {
+        const O_PATH_NOFOLLOW: u64 = 0o10400000;
+        const MS_BIND: u64 = 4096;
+        const MNT_DETACH: u64 = 2;
+        let refused = errno(Errno::EACCES);
+        for (kind, rule, expected) in [
+            ("link", &b"/tmp/i"[..], errno(Errno(40))),
+            ("link", b"/tmp/o", errno(Errno(40))),
+            ("socket", b"/tmp/i", errno(Errno(6))),
+            ("socket", b"/tmp/o", refused),
+            ("detached", b"/tmp/i", refused),
+        ] {
+            let mut f = fixture();
+            let tmp = put(&f, DATA, b"/tmp");
+            let dir = put(&f, DATA + 0x40, b"/tmp/i");
+            let other = put(&f, DATA + 0x80, b"/tmp/o");
+            let below = put(&f, DATA + 0xc0, b"/tmp/i/d");
+            let name = put(&f, DATA + 0x100, b"/tmp/i/d/f");
+            for at in [dir, other, below] {
+                assert_eq!(f.ret(83, &[at, 0o755]), 0);
+            }
+            let made = match kind {
+                "link" => f.ret(88, &[other, name]),
+                "socket" => f.ret(133, &[name, 0o140644, 0]),
+                _ => f.ret(133, &[name, 0o100644, 0]),
+            };
+            assert_eq!(made, 0);
+            let held = f.ret(2, &[name, O_PATH_NOFOLLOW]);
+            assert!(held < 1 << 20, "{held:x}");
+            // By its descriptor (`AT_EMPTY_PATH`).
+            let (handle, id) = (DATA + 0x200, DATA + 0x2c0);
+            let empty = put(&f, DATA + 0x140, b"");
+            f.mem
+                .write(GuestAddr(handle), &128u32.to_le_bytes())
+                .unwrap();
+            assert_eq!(f.ret(303, &[held, empty, handle, id, 0x1000]), 0);
+            let at = if kind == "detached" {
+                assert_eq!(f.ret(165, &[below, other, 0, MS_BIND, 0]), 0);
+                let at = f.ret(2, &[other, 0o200000]);
+                assert_eq!(f.ret(166, &[other, MNT_DETACH]), 0);
+                at
+            } else {
+                assert_eq!(f.ret(87, &[name]), 0);
+                f.ret(2, &[tmp, 0o200000])
+            };
+            read_only_below(&mut f, rule);
+            let found = f.ret(304, &[at, handle, 0]);
+            assert_eq!(found, expected, "{kind} {rule:?}");
+        }
+    }
+    /// An open FIFO keeps the mount it was opened on in use until its close,
+    /// as any open file does, and stays open on a mount that is detached.
+    #[test]
+    fn an_open_fifo_keeps_its_mount_in_use() {
+        const MNT_DETACH: u64 = 2;
+        const O_NONBLOCK: u64 = 0o4000;
+        const O_PATH: u64 = 0o10000000;
+        for (what, flags) in [
+            ("read end", O_NONBLOCK),
+            ("write end", 1),
+            ("both ends", 2),
+            ("path only", O_PATH),
+        ] {
+            let mut f = fixture();
+            let dir = put(&f, DATA, b"/tmp/m");
+            let kind = put(&f, DATA + 0x40, b"tmpfs");
+            let name = put(&f, DATA + 0x80, b"/tmp/m/f");
+            assert_eq!(f.ret(83, &[dir, 0o755]), 0);
+            for (how, held) in [(0, errno(Errno(16))), (MNT_DETACH, 0)] {
+                assert_eq!(f.ret(165, &[kind, dir, kind, 0, 0]), 0);
+                assert_eq!(f.ret(133, &[name, 0o010644, 0]), 0);
+                let reader = f.ret(2, &[name, O_NONBLOCK]);
+                let fd = f.ret(2, &[name, flags]);
+                assert!(fd < 1 << 20, "{what} {fd:x}");
+                assert_eq!(f.ret(3, &[reader]), 0);
+                assert_eq!(f.ret(166, &[dir, how]), held, "{what}");
+                assert_eq!(f.ret(3, &[fd]), 0);
+                // Free once closed, or no mount there any more.
+                let after = if how == 0 { 0 } else { errno(Errno::EINVAL) };
+                assert_eq!(f.ret(166, &[dir, 0]), after, "{what}");
+            }
+        }
+    }
+    /// A file with no name that a handle opens is on the mount the handle was
+    /// decoded on, not on that of what holds the file or removed it.
+    #[test]
+    fn a_handle_opens_a_removed_file_on_the_mount_it_is_decoded_on() {
+        const MS_BIND: u64 = 4096;
+        const READ_ONLY: u64 = 1 | 32 | MS_BIND;
+        const O_RDWR_NONBLOCK: u64 = 0o4002;
+        const O_PATH: u64 = 0o10000000;
+        for (what, mode, holding, asked) in [
+            ("file", 0o100644, 2, 2),
+            ("file, path only", 0o100644, 2, O_PATH),
+            ("open fifo", 0o010644, 2, O_RDWR_NONBLOCK),
+            ("open fifo, path only", 0o010644, 2, O_PATH),
+            ("held fifo", 0o010644, O_PATH, O_RDWR_NONBLOCK),
+            ("held fifo, path only", 0o010644, O_PATH, O_PATH),
+        ] {
+            let mut f = fixture();
+            let dir = put(&f, DATA, b"/tmp/i");
+            let other = put(&f, DATA + 0x40, b"/tmp/o");
+            let name = put(&f, DATA + 0x80, b"/tmp/i/g");
+            for at in [dir, other] {
+                assert_eq!(f.ret(83, &[at, 0o755]), 0);
+            }
+            assert_eq!(f.ret(133, &[name, mode, 0]), 0);
+            let holder = f.ret(2, &[name, holding]);
+            assert!(holder < 1 << 20, "{what} {holder:x}");
+            let handle = DATA + 0x200;
+            encode_handle(&mut f, b"/tmp/i/g", handle);
+            assert_eq!(f.ret(165, &[dir, other, 0, MS_BIND, 0]), 0);
+            let at = f.ret(2, &[other, 0o200000]);
+            assert_eq!(f.ret(87, &[name]), 0);
+            let fd = f.ret(304, &[at, handle, asked]);
+            assert!(fd < 1 << 20, "{what} {fd:x}");
+            if what == "file" {
+                // Open for writing, and refused once the mount is read-only.
+                let busy = errno(Errno(16));
+                assert_eq!(f.ret(165, &[0, other, 0, READ_ONLY, 0]), busy);
+                assert_eq!(f.ret(3, &[fd]), 0);
+                assert_eq!(f.ret(165, &[0, other, 0, READ_ONLY, 0]), 0);
+                assert_eq!(f.ret(304, &[at, handle, 2]), errno(Errno(30)));
+                let fd = f.ret(304, &[at, handle, 0]);
+                assert_eq!(f.ret(3, &[at]), 0);
+                assert_eq!(f.ret(166, &[other, 0]), busy);
+                assert_eq!(f.ret(3, &[fd]), 0);
+            } else {
+                assert_eq!(f.ret(3, &[at]), 0);
+                assert_eq!(f.ret(166, &[other, 0]), errno(Errno(16)), "{what}");
+                assert_eq!(f.ret(3, &[fd]), 0);
+            }
+            assert_eq!(f.ret(166, &[other, 0]), 0, "{what}");
+        }
+    }
+    /// A handle is decoded on its descriptor's mount wherever that is by now,
+    /// and not on what the descriptor's path leads to: nothing is written
+    /// through a read-only bind mount, or made in its place.
+    #[test]
+    fn a_handle_is_decoded_on_a_mount_that_moved_or_is_detached() {
+        const MS_BIND: u64 = 4096;
+        const MS_MOVE: u64 = 8192;
+        const READ_ONLY: u64 = 1 | 32 | MS_BIND;
+        const MNT_DETACH: u64 = 2;
+        const O_TMPFILE_RDWR: u64 = 0o20200002;
+        let (erofs, busy) = (errno(Errno(30)), errno(Errno(16)));
+        for (moved, read_only) in [(false, true), (true, true), (false, false), (true, false)] {
+            let mut f = fixture();
+            let dir = put(&f, DATA, b"/tmp/i");
+            let other = put(&f, DATA + 0x40, b"/tmp/o");
+            let third = put(&f, DATA + 0x80, b"/tmp/t");
+            for at in [dir, other, third] {
+                assert_eq!(f.ret(83, &[at, 0o755]), 0);
+            }
+            let fd = written(&mut f, b"/tmp/i/f", b"secret");
+            assert_eq!(f.ret(3, &[fd]), 0);
+            let (file, folder) = (DATA + 0x200, DATA + 0x2c0);
+            encode_handle(&mut f, b"/tmp/i/f", file);
+            encode_handle(&mut f, b"/tmp/i", folder);
+            assert_eq!(f.ret(165, &[dir, other, 0, MS_BIND, 0]), 0);
+            if read_only {
+                assert_eq!(f.ret(165, &[0, other, 0, READ_ONLY, 0]), 0);
+            }
+            let at = f.ret(2, &[other, 0o200000]);
+            if moved {
+                assert_eq!(f.ret(165, &[other, third, 0, MS_MOVE, 0]), 0);
+            } else {
+                assert_eq!(f.ret(166, &[other, MNT_DETACH]), 0);
+            }
+            for (handle, flags) in [(file, 2), (file, 0o1000), (folder, O_TMPFILE_RDWR)] {
+                let fd = f.ret(304, &[at, handle, flags]);
+                if read_only {
+                    assert_eq!(fd, erofs, "{moved} {flags:o}");
+                    continue;
+                }
+                assert!(fd < 1 << 20, "{moved} {flags:o} {fd:x}");
+                if moved {
+                    assert_eq!(f.ret(3, &[at]), 0);
+                    assert_eq!(f.ret(166, &[third, 0]), busy, "{flags:o}");
+                    assert_eq!(f.ret(2, &[third, 0o200000]), at);
+                }
+                assert_eq!(f.ret(3, &[fd]), 0);
+            }
+            if read_only {
+                let fd = f.ret(304, &[at, file, 0]);
+                assert_eq!(text_of(&mut f, fd), b"secret");
+            }
+        }
+    }
+    /// What a handle opened keeps the mount it was decoded on in use, and not
+    /// the one that what held the file is on, once that is closed.
+    #[test]
+    fn a_handle_lets_go_of_the_mount_that_held_its_file() {
+        const MS_BIND: u64 = 4096;
+        const O_PATH: u64 = 0o10000000;
+        for flags in [0, 2, O_PATH] {
+            let mut f = fixture();
+            let dir = put(&f, DATA, b"/tmp/i");
+            let first = put(&f, DATA + 0x40, b"/tmp/a");
+            let other = put(&f, DATA + 0x80, b"/tmp/o");
+            for at in [dir, first, other] {
+                assert_eq!(f.ret(83, &[at, 0o755]), 0);
+                if at != dir {
+                    assert_eq!(f.ret(165, &[dir, at, 0, MS_BIND, 0]), 0);
+                }
+            }
+            let holder = written(&mut f, b"/tmp/a/f", b"secret");
+            encode_handle(&mut f, b"/tmp/a/f", DATA + 0x200);
+            let at = f.ret(2, &[other, 0o200000]);
+            let name = put(&f, DATA + 0xc0, b"/tmp/i/f");
+            assert_eq!(f.ret(87, &[name]), 0);
+            let fd = f.ret(304, &[at, DATA + 0x200, flags]);
+            assert!(fd < 1 << 20, "{flags:o} {fd:x}");
+            let busy = errno(Errno(16));
+            assert_eq!(f.ret(166, &[first, 0]), busy, "{flags:o}");
+            for fd in [holder, at] {
+                assert_eq!(f.ret(3, &[fd]), 0);
+            }
+            assert_eq!(f.ret(166, &[first, 0]), 0, "{flags:o}");
+            assert_eq!(f.ret(166, &[other, 0]), busy, "{flags:o}");
+            assert_eq!(f.ret(3, &[fd]), 0);
+            assert_eq!(f.ret(166, &[other, 0]), 0, "{flags:o}");
+        }
+    }
+    /// In a chroot a handle opens its file, not another one at the file's
+    /// path from the machine's root, whether its mount moved or not.
+    #[test]
+    fn a_handle_opens_its_own_file_in_a_chroot() {
+        const MS_BIND: u64 = 4096;
+        const MS_MOVE: u64 = 8192;
+        for moved in [false, true] {
+            let mut f = fixture();
+            for (i, path) in [
+                &b"/tmp/i"[..],
+                b"/tmp/j",
+                b"/tmp/j/m",
+                b"/tmp/j/to",
+                b"/tmp/j/tmp",
+                b"/tmp/j/tmp/j",
+                b"/tmp/j/tmp/j/m",
+                b"/tmp/j/tmp/j/to",
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let at = put(&f, DATA + 0x20 * i as u64, path);
+                assert_eq!(f.ret(83, &[at, 0o755]), 0);
+            }
+            let (dir, jail) = (DATA, DATA + 0x20);
+            let (mount, to) = (DATA + 0x40, DATA + 0x60);
+            for (path, text) in [
+                (&b"/tmp/i/f"[..], &b"secret"[..]),
+                (b"/tmp/j/tmp/j/m/f", b"wrong"),
+                (b"/tmp/j/tmp/j/to/f", b"wrong"),
+            ] {
+                let fd = written(&mut f, path, text);
+                assert_eq!(f.ret(3, &[fd]), 0);
+            }
+            encode_handle(&mut f, b"/tmp/i/f", DATA + 0x200);
+            assert_eq!(f.ret(165, &[dir, mount, 0, MS_BIND, 0]), 0);
+            let at = f.ret(2, &[mount, 0o200000]);
+            if moved {
+                assert_eq!(f.ret(165, &[mount, to, 0, MS_MOVE, 0]), 0);
+            }
+            assert_eq!(f.ret(161, &[jail]), 0);
+            let fd = f.ret(304, &[at, DATA + 0x200, 0]);
+            assert_eq!(text_of(&mut f, fd), b"secret", "{moved}");
+        }
+    }
+    /// A descriptor from before `pivot_root` is still on the old root, which
+    /// nothing writes to once it is read-only, detached or not, though a
+    /// writable bind mount holds the file.
+    #[test]
+    fn a_handle_writes_nothing_on_a_read_only_old_root() {
+        const MS_BIND: u64 = 4096;
+        const READ_ONLY: u64 = 1 | 32 | MS_BIND;
+        const MNT_DETACH: u64 = 2;
+        for detached in [false, true] {
+            let mut f = fixture();
+            let tmp = put(&f, DATA, b"/tmp");
+            let root = f.ret(2, &[tmp, 0o200000]);
+            let new = put(&f, DATA + 0x40, b"/tmp/n");
+            assert_eq!(f.ret(83, &[new, 0o755]), 0);
+            mount_tmpfs(&mut f, b"/tmp/n");
+            let old = put(&f, DATA + 0x80, b"/tmp/n/old");
+            let bind = put(&f, DATA + 0xc0, b"/tmp/n/w");
+            for at in [old, bind] {
+                assert_eq!(f.ret(83, &[at, 0o755]), 0);
+            }
+            assert_eq!(f.ret(165, &[tmp, bind, 0, MS_BIND, 0]), 0);
+            let holder = written(&mut f, b"/tmp/n/w/f", b"secret");
+            encode_handle(&mut f, b"/tmp/n/w/f", DATA + 0x200);
+            let name = put(&f, DATA + 0x100, b"/tmp/f");
+            assert_eq!(f.ret(87, &[name]), 0);
+            assert_eq!(f.ret(155, &[new, old]), 0);
+            let old = put(&f, DATA + 0x80, b"/old");
+            assert_eq!(f.ret(165, &[0, old, 0, READ_ONLY, 0]), 0);
+            if detached {
+                assert_eq!(f.ret(166, &[old, MNT_DETACH]), 0);
+            }
+            for flags in [2, 0o1000] {
+                let opened = f.ret(304, &[root, DATA + 0x200, flags]);
+                assert_eq!(opened, errno(Errno(30)), "{detached} {flags:o}");
+            }
+            assert_eq!(text_of(&mut f, holder), b"secret");
+        }
+    }
+    /// An `O_PATH` open of a FIFO by handle, where only an open end leads to
+    /// it, is no end of the pipe.
+    #[test]
+    fn a_path_only_fifo_is_no_end_of_its_pipe() {
+        let mut f = fixture();
+        let dir = put(&f, DATA, b"/tmp/i");
+        let name = put(&f, DATA + 0x40, b"/tmp/i/p");
+        assert_eq!(f.ret(83, &[dir, 0o755]), 0);
+        assert_eq!(f.ret(133, &[name, 0o010644, 0]), 0);
+        encode_handle(&mut f, b"/tmp/i/p", DATA + 0x200);
+        let at = f.ret(2, &[dir, 0o200000]);
+        let end = f.ret(2, &[name, 0o4000]);
+        mount_tmpfs(&mut f, b"/tmp/i");
+        let path = f.ret(304, &[at, DATA + 0x200, 0o10000000]);
+        assert!(path < 1 << 20, "{path:x}");
+        assert_eq!(f.ret(3, &[end]), 0);
+        let writer = f.ret(304, &[at, DATA + 0x200, 0o4001]);
+        assert_eq!(writer, errno(Errno(6)));
+    }
+    /// A FIFO that a mount covers, or that lost its name, is one file to its
+    /// open ends and to the descriptors that hold its node alone, whichever
+    /// changes it.
+    #[test]
+    fn a_fifo_out_of_sight_shows_every_change_to_all_that_hold_it() {
+        for removed in [false, true] {
+            fifo_out_of_sight(removed);
+        }
+    }
+    fn fifo_out_of_sight(removed: bool) {
+        const O_PATH: u64 = 0o10000000;
+        const EMPTY: u64 = 0x1000;
+        let mut f = fixture();
+        let dir = put(&f, DATA, b"/tmp/i");
+        let name = put(&f, DATA + 0x40, b"/tmp/i/p");
+        let none = put(&f, DATA + 0x80, b"");
+        assert_eq!(f.ret(83, &[dir, 0o755]), 0);
+        assert_eq!(f.ret(133, &[name, 0o010644, 0]), 0);
+        encode_handle(&mut f, b"/tmp/i/p", DATA + 0x200);
+        let at = f.ret(2, &[dir, 0o200000]);
+        let end = f.ret(2, &[name, 2]);
+        if removed {
+            assert_eq!(f.ret(87, &[name]), 0);
+        } else {
+            mount_tmpfs(&mut f, b"/tmp/i");
+        }
+        let path = f.ret(304, &[at, DATA + 0x200, O_PATH]);
+        let other = f.ret(304, &[at, DATA + 0x200, O_PATH]);
+        // The mode, owner, group and modification time.
+        let shown = |f: &mut Fixture, fd: u64| {
+            assert_eq!(f.ret(5, &[fd, DATA + 0x400]), 0);
+            let word = |at: u64| f.mem.read_u64(GuestAddr(DATA + 0x400 + at)).unwrap();
+            let (owner, group) = (word(24) >> 32, word(32) & 0xffff_ffff);
+            (word(24) & 0o7777, owner, group, word(88))
+        };
+        assert_eq!(f.ret(91, &[end, 0o640]), 0);
+        assert_eq!(f.ret(93, &[end, 5, 6]), 0);
+        for fd in [end, path, other] {
+            let (mode, owner, group, _) = shown(&mut f, fd);
+            assert_eq!((mode, owner, group), (0o640, 5, 6), "{removed} {fd}");
+        }
+        let times = [7u64, 0, 8, 0].map(u64::to_le_bytes).concat();
+        f.mem.write(GuestAddr(DATA + 0x300), &times).unwrap();
+        assert_eq!(f.ret(452, &[path, none, 0o600, EMPTY]), 0);
+        assert_eq!(f.ret(260, &[path, none, 1, 2, EMPTY]), 0);
+        assert_eq!(f.ret(280, &[path, none, DATA + 0x300, EMPTY]), 0);
+        for fd in [end, path, other] {
+            assert_eq!(shown(&mut f, fd), (0o600, 1, 2, 8), "{removed} {fd}");
+        }
+        // With no end left, they still do, and an open asks the mode they show.
+        assert_eq!(f.ret(3, &[end]), 0);
+        assert_eq!(f.ret(452, &[path, none, 0o604, EMPTY]), 0);
+        assert_eq!(shown(&mut f, other), (0o604, 1, 2, 8));
+        let again = f.ret(304, &[at, DATA + 0x200, O_PATH]);
+        assert_eq!(shown(&mut f, again), (0o604, 1, 2, 8));
+    }
+    /// A handle's open that empties a file finds its mount read-only before it
+    /// asks the file's mode, and one that writes its superblock alone.
+    #[test]
+    fn a_handle_finds_its_mount_read_only_before_the_files_mode() {
+        const MS_BIND: u64 = 4096;
+        const READ_ONLY: u64 = 1 | 32;
+        for (superblock, denied) in [(false, Errno::EACCES), (true, Errno(30))] {
+            let mut f = fixture();
+            for (i, path) in [&b"/tmp/i"[..], b"/tmp/o"].into_iter().enumerate() {
+                let at = put(&f, DATA + 0x40 * i as u64, path);
+                assert_eq!(f.ret(83, &[at, 0o755]), 0);
+            }
+            let (dir, other) = (DATA, DATA + 0x40);
+            mount_tmpfs(&mut f, b"/tmp/i");
+            let fd = written(&mut f, b"/tmp/i/f", b"secret");
+            assert_eq!(f.ret(93, &[fd, 5, 5]), 0);
+            assert_eq!(f.ret(3, &[fd]), 0);
+            encode_handle(&mut f, b"/tmp/i/f", DATA + 0x200);
+            assert_eq!(f.ret(165, &[dir, other, 0, MS_BIND, 0]), 0);
+            let bind = if superblock { 0 } else { MS_BIND };
+            assert_eq!(f.ret(165, &[0, other, 0, READ_ONLY | bind, 0]), 0);
+            let at = f.ret(2, &[other, 0o200000]);
+            assert_eq!(f.ret(161, &[dir]), 0);
+            // Without CAP_DAC_OVERRIDE.
+            let (header, data) = (DATA + 0x300, DATA + 0x320);
+            f.mem
+                .write(GuestAddr(header), &0x2008_0522u64.to_le_bytes())
+                .unwrap();
+            let caps = [!2u32, !0, 0, 0x1ff, 0x1ff, 0].map(u32::to_le_bytes);
+            f.mem.write(GuestAddr(data), &caps.concat()).unwrap();
+            assert_eq!(f.ret(126, &[header, data]), 0);
+            for (flags, error) in [(0o1000, Errno(30)), (0o1002, Errno(30)), (2, denied)] {
+                let opened = f.ret(304, &[at, DATA + 0x200, flags]);
+                assert_eq!(opened, errno(error), "{superblock} {flags:o}");
+            }
+        }
+    }
+    /// The status of a file or a FIFO that a handle opened changes only as the
+    /// mount the handle was decoded on allows, detached or covered since, not
+    /// as the one its name leads to now does.
+    #[test]
+    fn a_descriptors_status_changes_as_its_own_mount_allows() {
+        const O_PATH: u64 = 0o10000000;
+        const EMPTY: u64 = 0x1000;
+        const MS_BIND: u64 = 4096;
+        const READ_ONLY: u64 = 1 | 32 | MS_BIND;
+        for (own, denied) in [("read-only", errno(Errno(30))), ("writable", 0)] {
+            for mode in [0o010644, 0o100644] {
+                let mut f = fixture();
+                for (i, path) in [&b"/tmp/i"[..], b"/tmp/o"].into_iter().enumerate() {
+                    let at = put(&f, DATA + 0x40 * i as u64, path);
+                    assert_eq!(f.ret(83, &[at, 0o755]), 0);
+                }
+                let (dir, other) = (DATA, DATA + 0x40);
+                mount_tmpfs(&mut f, b"/tmp/i");
+                let name = put(&f, DATA + 0x80, b"/tmp/i/f");
+                assert_eq!(f.ret(133, &[name, mode, 0]), 0);
+                encode_handle(&mut f, b"/tmp/i/f", DATA + 0x200);
+                // Its handle is found on a detached mount while it is held.
+                assert!(f.ret(2, &[name, O_PATH]) < 1 << 20);
+                let at = if own == "read-only" {
+                    assert_eq!(f.ret(165, &[dir, other, 0, MS_BIND, 0]), 0);
+                    assert_eq!(f.ret(165, &[0, other, 0, READ_ONLY, 0]), 0);
+                    let at = f.ret(2, &[other, 0o200000]);
+                    // MNT_DETACH.
+                    assert_eq!(f.ret(166, &[other, 2]), 0);
+                    at
+                } else {
+                    let at = f.ret(2, &[dir, 0o200000]);
+                    assert_eq!(f.ret(165, &[dir, dir, 0, MS_BIND, 0]), 0);
+                    assert_eq!(f.ret(165, &[0, dir, 0, READ_ONLY, 0]), 0);
+                    at
+                };
+                let none = put(&f, DATA + 0xc0, b"");
+                let times = [7u64, 0, 8, 0].map(u64::to_le_bytes).concat();
+                let times = put(&f, DATA + 0x300, &times);
+                let path = f.ret(304, &[at, DATA + 0x200, O_PATH]);
+                // O_NONBLOCK.
+                let open = f.ret(304, &[at, DATA + 0x200, 0o4000]);
+                assert!(path < 1 << 20 && open < 1 << 20, "{path:x} {open:x}");
+                let link = format!("/proc/self/fd/{path}");
+                let link = put(&f, DATA + 0x100, link.as_bytes());
+                for (n, a) in [
+                    (452, vec![path, none, 0o600, EMPTY]),
+                    (260, vec![path, none, 1, 2, EMPTY]),
+                    (280, vec![path, none, times, EMPTY]),
+                    (91, vec![open, 0o600]),
+                    (93, vec![open, 1, 2]),
+                    (280, vec![open, 0, times, 0]),
+                ] {
+                    assert_eq!(f.ret(n, &a), denied, "{own} {mode:o} {n}");
+                }
+                assert_eq!(f.ret(90, &[link, 0o600]), denied, "{own} {mode:o}");
+                assert_eq!(f.ret(92, &[link, 1, 2]), denied, "{own} {mode:o}");
+                let a = [(-100i64) as u64, link, times, 0];
+                assert_eq!(f.ret(280, &a), denied, "{own} {mode:o}");
+            }
+        }
+    }
+    /// A file open for writing on the old root, detached since, keeps its
+    /// superblock from being made read-only through another mount of it.
+    #[test]
+    fn a_writer_on_a_detached_old_root_keeps_its_superblock_writable() {
+        const MS_BIND: u64 = 4096;
+        const MNT_DETACH: u64 = 2;
+        let mut f = fixture();
+        let tmp = put(&f, DATA, b"/tmp");
+        let root = f.ret(2, &[tmp, 0o200000]);
+        let new = put(&f, DATA + 0x40, b"/tmp/n");
+        assert_eq!(f.ret(83, &[new, 0o755]), 0);
+        mount_tmpfs(&mut f, b"/tmp/n");
+        let old = put(&f, DATA + 0x80, b"/tmp/n/old");
+        let bind = put(&f, DATA + 0xc0, b"/tmp/n/w");
+        for at in [old, bind] {
+            assert_eq!(f.ret(83, &[at, 0o755]), 0);
+        }
+        assert_eq!(f.ret(165, &[tmp, bind, 0, MS_BIND, 0]), 0);
+        let fd = written(&mut f, b"/tmp/f", b"secret");
+        assert_eq!(f.ret(3, &[fd]), 0);
+        encode_handle(&mut f, b"/tmp/f", DATA + 0x200);
+        assert_eq!(f.ret(155, &[new, old]), 0);
+        let old = put(&f, DATA + 0x80, b"/old");
+        assert_eq!(f.ret(166, &[old, MNT_DETACH]), 0);
+        // The bind mount's holds the file.
+        let name = put(&f, DATA + 0x100, b"/w/f");
+        let holder = f.ret(2, &[name, 0]);
+        assert_eq!(f.ret(87, &[name]), 0);
+        let writer = f.ret(304, &[root, DATA + 0x200, 2]);
+        assert!(writer < 1 << 20, "{writer:x}");
+        let bind = put(&f, DATA + 0xc0, b"/w");
+        let read_only = [0, bind, 0, 1 | 32, 0];
+        assert_eq!(f.ret(165, &read_only), errno(Errno(16)));
+        assert_eq!(f.ret(3, &[writer]), 0);
+        assert_eq!(f.ret(165, &read_only), 0);
+        assert_eq!(f.ret(3, &[holder]), 0);
+    }
+    /// `pivot_root` moves the mounts from start-up: a rule above where one is
+    /// now is above its files too, by a descriptor from before.
+    #[test]
+    fn landlock_goes_up_from_a_start_up_mount_that_pivot_root_moved() {
+        for (rule, allowed) in [(&b"/"[..], true), (b"/old", true), (b"/side", false)] {
+            let mut f = fixture();
+            let tmp = put(&f, DATA, b"/tmp");
+            let root = f.ret(2, &[tmp, 0o200000]);
+            let fd = written(&mut f, b"/tmp/f", b"secret");
+            assert_eq!(f.ret(3, &[fd]), 0);
+            encode_handle(&mut f, b"/tmp/f", DATA + 0x200);
+            let new = put(&f, DATA + 0x40, b"/tmp/n");
+            assert_eq!(f.ret(83, &[new, 0o755]), 0);
+            mount_tmpfs(&mut f, b"/tmp/n");
+            let old = put(&f, DATA + 0x80, b"/tmp/n/old");
+            let side = put(&f, DATA + 0xc0, b"/tmp/n/side");
+            for at in [old, side] {
+                assert_eq!(f.ret(83, &[at, 0o755]), 0);
+            }
+            assert_eq!(f.ret(155, &[new, old]), 0);
+            read_only_below(&mut f, rule);
+            let found = f.ret(304, &[root, DATA + 0x200, 0]);
+            if allowed {
+                assert!(found < 1 << 20, "{rule:?} {found:x}");
+            } else {
+                assert_eq!(found, errno(Errno::EACCES), "{rule:?}");
+            }
+        }
+    }
+    /// `O_TMPFILE` asks Landlock about the new file, not its directory, and
+    /// `O_TRUNC`, which cuts nothing, asks no right. By a directory's handle
+    /// a read-only mount comes first.
+    #[test]
+    fn landlock_lets_a_temporary_file_be_opened_with_o_trunc() {
+        const O_TMPFILE_RDWR: u64 = 0o20200002;
+        const O_TRUNC: u64 = 0o1000;
+        const TRUNCATE: u64 = 1 << 14;
+        const MS_BIND: u64 = 4096;
+        const READ_ONLY: u64 = 1 | 32 | MS_BIND;
+        let mut f = fixture();
+        let dir = put(&f, DATA, b"/tmp/i");
+        let other = put(&f, DATA + 0x40, b"/tmp/o");
+        for at in [dir, other] {
+            assert_eq!(f.ret(83, &[at, 0o755]), 0);
+        }
+        encode_handle(&mut f, b"/tmp/i", DATA + 0x200);
+        let root = f.ret(2, &[dir, 0o200000]);
+        assert_eq!(f.ret(165, &[dir, other, 0, MS_BIND, 0]), 0);
+        assert_eq!(f.ret(165, &[0, other, 0, READ_ONLY, 0]), 0);
+        let fixed = f.ret(2, &[other, 0o200000]);
+        let handled = DATA + 0x680;
+        f.mem
+            .write(GuestAddr(handled), &TRUNCATE.to_le_bytes())
+            .unwrap();
+        let rules = f.ret(444, &[handled, 8, 0]);
+        assert!(rules < 1 << 20, "{rules:x}");
+        assert_eq!(f.ret(446, &[rules, 0]), 0);
+        let fd = f.ret(304, &[root, DATA + 0x200, O_TMPFILE_RDWR | O_TRUNC]);
+        assert!(fd < 1 << 20, "{fd:x}");
+        assert_eq!(f.ret(77, &[fd, 1]), errno(Errno::EACCES));
+        let fd = f.ret(2, &[dir, O_TMPFILE_RDWR | O_TRUNC, 0o600]);
+        assert!(fd < 1 << 20, "{fd:x}");
+        assert_eq!(f.ret(77, &[fd, 1]), errno(Errno::EACCES));
+        // Reading files, not directories.
+        let access = 4u64.to_le_bytes();
+        let rule = DATA + 0x6c0;
+        f.mem
+            .write(GuestAddr(handled), &12u64.to_le_bytes())
+            .unwrap();
+        f.mem.write(GuestAddr(rule), &access).unwrap();
+        let parent = u32::try_from(root).unwrap().to_le_bytes();
+        f.mem.write(GuestAddr(rule + 8), &parent).unwrap();
+        let rules = f.ret(444, &[handled, 8, 0]);
+        assert_eq!(f.ret(445, &[rules, 1, rule, 0]), 0);
+        assert_eq!(f.ret(446, &[rules, 0]), 0);
+        let fd = f.ret(2, &[dir, O_TMPFILE_RDWR, 0o600]);
+        assert!(fd < 1 << 20, "{fd:x}");
+        read_only_below(&mut f, b"/proc");
+        for (at, error) in [(root, Errno::EACCES), (fixed, Errno(30))] {
+            let found = f.ret(304, &[at, DATA + 0x200, O_TMPFILE_RDWR]);
+            assert_eq!(found, errno(error));
+        }
+    }
+    /// On the file system from start-up: a rule on the folder a file is in,
+    /// or last got a name in, on those above it up to the root of the mount
+    /// of the handle's anchor, whatever kind of file that is, and on no other.
+    #[test]
+    fn landlock_goes_up_to_the_root_of_the_anchors_mount() {
+        const O_PATH_NOFOLLOW: u64 = 0o10400000;
+        const O_TMPFILE_RDWR: u64 = 0o20200002;
+        const MS_BIND: u64 = 4096;
+        const MNT_DETACH: u64 = 2;
+        const CLONE_NEWNS: u64 = 0x20000;
+        for (kind, rule, allowed) in [
+            ("root", &b"/tmp/i/d"[..], true),
+            ("root", b"/tmp/i", false),
+            ("detached", b"/tmp/i/d", true),
+            ("detached", b"/tmp/i", false),
+            ("copied", b"/tmp/i/d", true),
+            ("copied", b"/tmp/i", false),
+            ("fifo", b"/tmp/i", true),
+            ("fifo", b"/tmp/o", false),
+            ("linked", b"/tmp/o", true),
+            ("linked", b"/tmp/i", false),
+            ("temporary", b"/tmp/i", true),
+            ("temporary", b"/tmp/o", false),
+        ] {
+            let mut f = fixture();
+            let tmp = put(&f, DATA, b"/tmp");
+            let dir = put(&f, DATA + 0x40, b"/tmp/i");
+            let other = put(&f, DATA + 0x80, b"/tmp/o");
+            let below = put(&f, DATA + 0xc0, b"/tmp/i/d");
+            let name = put(&f, DATA + 0x100, b"/tmp/i/d/f");
+            let second = put(&f, DATA + 0x140, b"/tmp/o/f");
+            let pipe = put(&f, DATA + 0x180, b"/tmp/i/p");
+            for at in [dir, other, below] {
+                assert_eq!(f.ret(83, &[at, 0o755]), 0);
+            }
+            assert_eq!(f.ret(133, &[name, 0o100644, 0]), 0);
+            assert_eq!(f.ret(133, &[pipe, 0o010644, 0]), 0);
+            if kind == "linked" {
+                assert_eq!(f.ret(86, &[name, second]), 0);
+            }
+            let folder = matches!(kind, "root" | "temporary");
+            let held = f.ret(2, &[if folder { below } else { name }, O_PATH_NOFOLLOW]);
+            assert!(held < 1 << 20, "{held:x}");
+            let (handle, id) = (DATA + 0x200, DATA + 0x2c0);
+            let empty = put(&f, DATA + 0x1c0, b"");
+            f.mem
+                .write(GuestAddr(handle), &128u32.to_le_bytes())
+                .unwrap();
+            assert_eq!(f.ret(303, &[held, empty, handle, id, 0x1000]), 0);
+            if matches!(kind, "root" | "detached" | "copied") {
+                assert_eq!(f.ret(165, &[below, other, 0, MS_BIND, 0]), 0);
+            }
+            if kind == "copied" {
+                assert_eq!(f.ret(272, &[CLONE_NEWNS]), 0);
+            }
+            let at = match kind {
+                "fifo" => f.ret(2, &[pipe, 2]),
+                "linked" | "temporary" => f.ret(2, &[tmp, 0o200000]),
+                _ => f.ret(2, &[other, 0o200000]),
+            };
+            assert!(at < 1 << 20, "{kind} {at:x}");
+            if matches!(kind, "detached" | "copied") {
+                assert_eq!(f.ret(166, &[other, MNT_DETACH]), 0);
+            }
+            read_only_below(&mut f, rule);
+            let flags = if kind == "temporary" {
+                O_TMPFILE_RDWR
+            } else {
+                0
+            };
+            let found = f.ret(304, &[at, handle, flags]);
+            if allowed {
+                assert!(found < 1 << 20, "{kind} {rule:?} {found:x}");
+            } else {
+                assert_eq!(found, errno(Errno::EACCES), "{kind} {rule:?}");
+            }
+        }
+    }
+    #[test]
+    fn a_landlock_rule_is_on_the_folder_of_a_detached_mount() {
+        const MNT_DETACH: u64 = 2;
+        for (rule, readable) in [(None, true), (Some(&b"/tmp"[..]), false)] {
+            let mut f = fixture();
+            let dir = put(&f, DATA, b"/tmp/d");
+            assert_eq!(f.ret(83, &[dir, 0o755]), 0);
+            mount_tmpfs(&mut f, b"/tmp/d");
+            let root = f.ret(2, &[dir, 0o200000]);
+            let held = written(&mut f, b"/tmp/d/f", b"secret");
+            encode_handle(&mut f, b"/tmp/d/f", DATA + 0x200);
+            let name = put(&f, DATA + 0x40, b"/tmp/d/f");
+            assert_eq!(f.ret(87, &[name]), 0);
+            assert_eq!(f.ret(166, &[dir, MNT_DETACH]), 0);
+            let itself = format!("/proc/self/fd/{root}");
+            read_only_below(&mut f, rule.unwrap_or(itself.as_bytes()));
+            let found = f.ret(304, &[root, DATA + 0x200, 0]);
+            if readable {
+                assert_eq!(text_of(&mut f, found), b"secret");
+            } else {
+                assert_eq!(found, errno(Errno::EACCES));
+            }
+            assert_eq!(f.ret(3, &[held]), 0);
+        }
+    }
+    #[test]
+    fn a_handle_opens_a_file_by_the_name_no_mount_hides() {
+        let mut f = fixture();
+        let tmp = put(&f, DATA, b"/tmp");
+        let root = f.ret(2, &[tmp, 0o200000]);
+        for name in [&b"/tmp/a"[..], b"/tmp/b"] {
+            let dir = put(&f, DATA + 0x40, name);
+            assert_eq!(f.ret(83, &[dir, 0o755]), 0);
+        }
+        let fd = written(&mut f, b"/tmp/a/h", b"linked");
+        assert_eq!(f.ret(3, &[fd]), 0);
+        let first = put(&f, DATA + 0x40, b"/tmp/a/h");
+        let second = put(&f, DATA + 0x80, b"/tmp/b/h");
+        assert_eq!(f.ret(86, &[first, second]), 0);
+        encode_handle(&mut f, b"/tmp/b/h", DATA + 0x200);
+        mount_tmpfs(&mut f, b"/tmp/a");
+        let found = f.ret(304, &[root, DATA + 0x200, 0]);
+        assert_eq!(text_of(&mut f, found), b"linked");
+    }
+    #[test]
+    fn a_refused_open_of_a_removed_file_leaves_its_bytes() {
+        const MS_RDONLY: u64 = 1;
+        const MS_REMOUNT: u64 = 32;
+        const MS_BIND: u64 = 4096;
+        let erofs = errno(Errno(30));
+        let mut f = fixture();
+        let dir = put(&f, DATA, b"/tmp/m");
+        assert_eq!(f.ret(83, &[dir, 0o755]), 0);
+        mount_tmpfs(&mut f, b"/tmp/m");
+        let fd = written(&mut f, b"/tmp/m/f", b"content");
+        let root = f.ret(2, &[dir, 0o200000]);
+        let handle = DATA + 0x200;
+        encode_handle(&mut f, b"/tmp/m/f", handle);
+        let name = put(&f, DATA + 0x40, b"/tmp/m/f");
+        assert_eq!(f.ret(87, &[name]), 0);
+        let flags = MS_REMOUNT | MS_BIND | MS_RDONLY;
+        assert_eq!(f.ret(165, &[0, dir, 0, flags, 0]), 0);
+        // O_RDONLY | O_TRUNC, O_WRONLY and both.
+        for flags in [0o1000, 1, 0o1001] {
+            assert_eq!(f.ret(304, &[root, handle, flags]), erofs);
+        }
+        assert_eq!(text_of(&mut f, fd), b"content");
+    }
+    #[test]
+    fn a_handle_opens_a_removed_fifo_only_its_path_holds() {
+        const NONBLOCK: u64 = 0o4000;
+        const O_PATH: u64 = 0o10000000;
+        let mut f = fixture();
+        let tmp = put(&f, DATA, b"/tmp");
+        let root = f.ret(2, &[tmp, 0o200000]);
+        let handle = DATA + 0x200;
+        let fifo = put(&f, DATA + 0x40, b"/tmp/fifo");
+        assert_eq!(f.ret(133, &[fifo, 0o010600, 0]), 0);
+        encode_handle(&mut f, b"/tmp/fifo", handle);
+        let both = f.ret(2, &[fifo, 2]);
+        assert_eq!(f.ret(87, &[fifo]), 0);
+        let path = f.ret(304, &[root, handle, O_PATH]);
+        assert!(path < 1 << 32, "{path:x}");
+        assert_eq!(f.ret(3, &[both]), 0);
+        // The path is no reader: `ENXIO`.
+        let alone = f.ret(304, &[root, handle, 1 | NONBLOCK]);
+        assert_eq!(alone, errno(Errno(6)));
+        let reader = f.ret(304, &[root, handle, NONBLOCK]);
+        let writer = f.ret(304, &[root, handle, 1 | NONBLOCK]);
+        let text = put(&f, DATA + 0x80, b"ab");
+        assert_eq!(f.ret(1, &[writer, text, 2]), 2);
+        assert_eq!(f.ret(0, &[reader, DATA + 0x400, 8]), 2);
+        for fd in [reader, writer, path] {
+            assert_eq!(f.ret(3, &[fd]), 0);
+        }
+        let stale = errno(crate::files::ESTALE);
+        assert_eq!(f.ret(304, &[root, handle, O_PATH]), stale);
+    }
+    #[test]
+    fn a_user_namespaces_root_opens_the_handles_of_directories_alone() {
+        const DIRECTORY: u64 = 0o200000;
+        let mut f = fixture();
+        let tmp = put(&f, DATA, b"/tmp");
+        let (dir, file, other) = (DATA + 0x200, DATA + 0x280, DATA + 0x300);
+        for (name, at) in [(&b"/tmp/dir"[..], dir), (b"/tmp/other", other)] {
+            let path = put(&f, DATA + 0x40, name);
+            assert_eq!(f.ret(83, &[path, 0o700]), 0);
+            encode_handle(&mut f, name, at);
+        }
+        let path = put(&f, DATA + 0x40, b"/tmp/other");
+        assert_eq!(f.ret(92, &[path, 1000, 1000]), 0);
+        let path = put(&f, DATA + 0x40, b"/tmp/file");
+        assert!(f.ret(2, &[path, 0o102, 0o600]) < 1 << 32);
+        encode_handle(&mut f, b"/tmp/file", file);
+        let before = f.ret(2, &[tmp, DIRECTORY]);
+        // A user and a mount namespace of its own, where only root is mapped.
+        assert_eq!(f.ret(272, &[0x1002_0000]), 0);
+        for (name, text) in [
+            (&b"/proc/self/setgroups"[..], &b"deny"[..]),
+            (b"/proc/self/uid_map", b"0 0 1"),
+            (b"/proc/self/gid_map", b"0 0 1"),
+        ] {
+            let path = put(&f, DATA + 0x40, name);
+            let map = f.ret(2, &[path, 1]);
+            let bytes = put(&f, DATA + 0x80, text);
+            assert_eq!(
+                f.ret(1, &[map, bytes, text.len() as u64]),
+                text.len() as u64
+            );
+        }
+        let here = f.ret(2, &[tmp, DIRECTORY]);
+        let opened = f.ret(304, &[here, dir, DIRECTORY]);
+        assert!(opened > here && opened < 1 << 32, "{opened:x}");
+        // Not by the first namespace's mount, nor without `O_DIRECTORY`.
+        assert_eq!(f.ret(304, &[before, dir, DIRECTORY]), errno(Errno::EPERM));
+        assert_eq!(f.ret(304, &[here, dir, 0]), errno(Errno::EPERM));
+        // No file, and no directory whose owner is not mapped.
+        let stale = errno(crate::files::ESTALE);
+        assert_eq!(f.ret(304, &[here, file, DIRECTORY]), stale);
+        assert_eq!(f.ret(304, &[here, other, DIRECTORY]), stale);
     }
     #[test]
     fn pidfds_have_pidfs_handles_that_anyone_opens() {

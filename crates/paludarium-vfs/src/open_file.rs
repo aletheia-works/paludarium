@@ -45,6 +45,12 @@ impl FileHandle for MemFile {
             state: Mutex::new((0, flags)),
         }))
     }
+    fn link_target(&self) -> Option<Vec<u8>> {
+        match &lock(&self.node).kind {
+            Kind::Symlink(target) => Some(target.clone()),
+            _ => None,
+        }
+    }
     fn guest_path_hint(&self) -> Option<Vec<u8>> {
         let t = lock(&self.tree);
         let mut q = VecDeque::from([(1, b"/".to_vec())]);

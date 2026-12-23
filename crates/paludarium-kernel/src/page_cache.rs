@@ -65,6 +65,14 @@ pub(crate) struct PageCaches {
     /// with, as their mappings hold theirs. They keep a removed file there
     /// for inotify too.
     holds: Mutex<HashMap<Key, usize>>,
+    /// The files of the in-memory file systems that lost their last name
+    /// while something held them, each with a handle, as a [`Hold`], a
+    /// running program and a FIFO's description keep none: what a file
+    /// handle opens ([`Self::nameless`]). They go with the last holder.
+    nameless: Mutex<HashMap<Key, Nameless>>,
+    /// Held while a rename moves the directories removed files are in
+    /// ([`Above::now`]).
+    along: Mutex<()>,
     /// The places of the open files the kernel keeps itself
     /// ([`crate::inotify::Closing`]: a FIFO opened by its path, the files
     /// exec opens), by their file, which renames move as they move a
@@ -101,6 +109,14 @@ pub(crate) struct Hold {
 }
 
 impl Hold {
+    /// The device of the file it holds.
+    pub(crate) fn device(&self) -> u64 {
+        self.key.0
+    }
+    /// What keeps its mount.
+    pub(crate) fn pin(&self) -> Option<paludarium_vfs::MountPin> {
+        self.pin.clone()
+    }
     /// Another hold on the same file, as `copy_fs_struct` takes one.
     pub(crate) fn copy(&self) -> Hold {
         let mut hold = self.caches.hold_of(self.key);
@@ -124,6 +140,7 @@ impl Drop for Hold {
                 }
             }
         }
+        self.caches.let_go(self.key);
         // As a description's last close: the removal looks again after it
         // puts its end off, so one of the two sees the other.
         if self.caches.closes_watched() && !self.caches.held(self.key) {
@@ -136,7 +153,54 @@ impl Drop for Hold {
 /// its device comes from, and its file's key once a look found it, which
 /// its close uses even if the file cannot be looked at then.
 type Open = (Weak<dyn FileHandle>, Device, OnceLock<Key>);
+/// A file with no name left in [`PageCaches`]' `nameless`: its handle, and
+/// its device and place.
+type Nameless = (Arc<dyn FileHandle>, Device);
 
+/// The mount an open description, or a working directory, is on: the mount
+/// namespace's files that it was opened in, and what keeps the mount, none for
+/// one from start-up while no other mount is.
+pub(crate) struct OnMount {
+    pub(crate) space: Arc<paludarium_vfs::NamespacedFs>,
+    pub(crate) pin: Option<paludarium_vfs::MountPin>,
+}
+
+/// The directories a file with no name left is in, by their inodes from its
+/// own up to the root of its file system: another directory may be at the
+/// path of one since, on a mount over it or made there anew. A rename moves
+/// the directories that still have a name, so only the removed ones and
+/// where the last of them was are kept as they were.
+#[derive(Clone)]
+struct Above {
+    space: Weak<paludarium_vfs::NamespacedFs>,
+    at: paludarium_vfs::Place,
+    directories: Vec<u64>,
+}
+impl Above {
+    /// Those above `path`, a path from the root of `space`.
+    fn of(space: &Arc<paludarium_vfs::NamespacedFs>, path: &[u8]) -> Option<Self> {
+        let at = space.place_of(path).ok()?;
+        Some(Above {
+            space: Arc::downgrade(space),
+            directories: space.directories_at(&at),
+            at,
+        })
+    }
+    /// Those it is in now.
+    fn now(mut self) -> Self {
+        if let Some(space) = self.space.upgrade() {
+            let named = self.directories.iter().enumerate().find_map(|(i, &at)| {
+                let above = space.directories_above(&self.at, at)?;
+                Some((i, above))
+            });
+            if let Some((i, above)) = named {
+                self.directories.truncate(i + 1);
+                self.directories.extend(above);
+            }
+        }
+        self
+    }
+}
 /// Where an open description's file is, as Linux's dentry keeps it, which
 /// inotify reports its events at: the path it was opened at, its symbolic
 /// links resolved, from the root it was opened from, once a rename or a
@@ -146,6 +210,8 @@ type Open = (Weak<dyn FileHandle>, Device, OnceLock<Key>);
 #[derive(Default)]
 pub(crate) struct Place {
     path: Vec<u8>,
+    /// The directories it is in, once its last name was taken away.
+    above: Option<Above>,
     /// The file system that resolves the path, until it has.
     unresolved: Option<Arc<dyn FileSystem>>,
     unlinked: bool,
@@ -185,6 +251,7 @@ impl Place {
     fn new(fs: &Arc<dyn FileSystem>, path: &[u8]) -> Self {
         Place {
             path: path.to_vec(),
+            above: None,
             unresolved: Some(Arc::clone(fs)),
             unlinked: false,
             out: None,
@@ -459,6 +526,9 @@ impl Drop for WriteAccess {
         drop(writes);
         // `__fput` reports the close before it lets go of the dentry.
         drop(self.closing.take());
+        if self.change < 0 {
+            self.caches.let_go(self.key);
+        }
         // A program a process ran holds its file (Linux's `exe_file`): a
         // removed one ends once no process runs it, as with a last close.
         if self.change < 0 && self.caches.closes_watched() && !self.caches.held(self.key) {
@@ -518,6 +588,16 @@ impl PageCaches {
             .find(|namespaced| std::ptr::addr_eq(namespaced.as_ptr(), Arc::as_ptr(whole)))
             .and_then(Weak::upgrade)
     }
+    /// The mount that `device` keeps, if a mount namespace had it.
+    fn on_mount(&self, device: &Device) -> Option<Arc<OnMount>> {
+        let Device::Mount(_, _, _, pin, whole) = device else {
+            return None;
+        };
+        Some(Arc::new(OnMount {
+            space: self.namespaced_of(whole)?,
+            pin: pin.clone(),
+        }))
+    }
     /// Mount namespace `table` has ended ([`paludarium_vfs::MountTable::end`]):
     /// each open description and kept place opened in it is named from
     /// the root of the mount it is in from now on, as Linux's `d_path`
@@ -539,6 +619,7 @@ impl PageCaches {
                 place.detached = table.detached_point(&place.path);
             }
         }
+        self.places_let_go();
     }
     /// The working directories and roots there are now.
     pub(crate) fn fs_structs(&self) -> Vec<crate::files::FilesView> {
@@ -633,6 +714,180 @@ impl PageCaches {
                 .get(&key)
                 .is_some_and(|&count| count < 0)
     }
+    /// Lets go of `place`, which an open of file `key` kept, as `__fput` does
+    /// of the dentry: a removed file the last of its opens held ends now.
+    pub(crate) fn let_go_of(&self, key: Key, place: Arc<Mutex<Place>>) {
+        drop(place);
+        self.let_go(key);
+        if self.closes_watched() && !self.held(key) {
+            self.last_closed(key);
+        }
+    }
+    /// Changes the removed FIFO `key` by the handle kept of it, if one is:
+    /// its open ends have a status of their own. Watches hear of the call
+    /// that asks for this, not of the change here.
+    pub(crate) fn change_kept(&self, key: Key, change: impl FnOnce(&dyn FileHandle)) {
+        let nameless = self.nameless.lock().unwrap_or_else(PoisonError::into_inner);
+        let kept = nameless.get(&key).map(|(file, _)| Arc::clone(file));
+        drop(nameless);
+        if let Some(file) = kept {
+            crate::inotify::unnoticed(|| change(&*file));
+        }
+    }
+    /// Lets go of the handle kept of file `key` once nothing else holds
+    /// the file.
+    pub(crate) fn let_go(&self, key: Key) {
+        let lock = || self.nameless.lock().unwrap_or_else(PoisonError::into_inner);
+        let own = match lock().get(&key) {
+            Some((_, Device::Mount(_, _, place, ..))) => Arc::downgrade(place),
+            _ => return,
+        };
+        // The handle's own place is among the kept ones, and an open that
+        // the kernel keeps may share it.
+        let kept = self
+            .kept
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .iter()
+            .any(|(known, place, _)| {
+                *known == key && place.strong_count() > usize::from(place.ptr_eq(&own))
+            });
+        if !kept && !self.held_otherwise(key) {
+            // Dropped with the list unlocked: it may let go of a mount.
+            let gone = lock().remove(&key);
+            drop(gone);
+        }
+    }
+    /// Lets go of the removed files whose last holder went while a list of
+    /// the kept places ([`Self::all_places`]), now dropped, still held their
+    /// places.
+    fn places_let_go(&self) {
+        let keys: Vec<Key> = {
+            let nameless = self.nameless.lock().unwrap_or_else(PoisonError::into_inner);
+            nameless.keys().copied().collect()
+        };
+        if keys.is_empty() {
+            return;
+        }
+        let opened: std::collections::HashSet<Key> = {
+            let opens = self.opens.lock().unwrap_or_else(PoisonError::into_inner);
+            let keys = opens.values().filter_map(|(_, _, found)| found.get());
+            keys.copied().collect()
+        };
+        for key in keys.into_iter().filter(|key| !opened.contains(key)) {
+            self.let_go(key);
+        }
+    }
+    /// The directories, by device and inode, that a walk up from the file
+    /// `key` on the mount `on` comes to, whatever is at their paths: those it
+    /// is in, or was last in once it has no name
+    /// ([`paludarium_vfs::NamespacedFs::climb`]).
+    pub(crate) fn directories_above(&self, key: Key, on: &OnMount) -> Vec<Key> {
+        let space = &on.space;
+        let of = |device: &Device| match device {
+            Device::Mount(_, _, place, ..) => Some(Arc::clone(place)),
+            Device::Fixed(_) => None,
+        };
+        let kept = {
+            let nameless = self.nameless.lock().unwrap_or_else(PoisonError::into_inner);
+            nameless.get(&key).and_then(|(_, device)| of(device))
+        };
+        // A file `O_TMPFILE` made is only among the open ones.
+        let places = kept.map_or_else(
+            || {
+                let opens = self.opens.lock().unwrap_or_else(PoisonError::into_inner);
+                opens
+                    .values()
+                    .filter(|(_, _, found)| found.get() == Some(&key))
+                    .filter_map(|(_, device, _)| of(device))
+                    .collect()
+            },
+            |place| vec![place],
+        );
+        let above = places.iter().find_map(|place| {
+            let place = place.lock().unwrap_or_else(PoisonError::into_inner);
+            place.above.clone()
+        });
+        let inside = match above {
+            Some(above) => above.now().directories,
+            None => space
+                .directories_on(on.pin.as_ref(), key.1)
+                .unwrap_or_default(),
+        };
+        space.climb(on.pin.as_ref(), key, &inside)
+    }
+    /// What tells the watches of an open with `flags` of the FIFO `key`,
+    /// which its mount shows no name of, at its last place or else at `path`
+    /// in `fs`, and later of its close. The open is on the mount `on`.
+    pub(crate) fn nameless_fifo(
+        self: &Arc<Self>,
+        key: Key,
+        (fs, path): (&Arc<dyn FileSystem>, &[u8]),
+        on: Arc<OnMount>,
+        node: &FileStat,
+        flags: u32,
+    ) -> Option<crate::inotify::Closing> {
+        let listed = {
+            let nameless = self.nameless.lock().unwrap_or_else(PoisonError::into_inner);
+            match nameless.get(&key) {
+                Some((_, Device::Mount(fs, _, place, ..))) => {
+                    Some((Arc::clone(fs), Arc::clone(place)))
+                }
+                _ => None,
+            }
+        };
+        // One that has a name, which its mount does not show: at the place
+        // it was found at.
+        let (fs, place) = listed.unwrap_or_else(|| {
+            let whole = &on.space;
+            (Arc::clone(fs), self.keep_place(fs, whole, key, path))
+        });
+        let on = Some(on);
+        crate::inotify::Closing::opened(self, (&fs, on), place, key.0, node, flags)
+    }
+    /// An `O_PATH` description of the file `key`, which something of the
+    /// machine still holds though no name may link it, at the place of what
+    /// holds it, as a file handle finds the inode's dentry: none for a file
+    /// nothing holds (a FIFO's descriptions are its own,
+    /// [`crate::fifo::description`]). It is on the mount `on`, or without one
+    /// on that of what holds it.
+    pub(crate) fn nameless(
+        self: &Arc<Self>,
+        key: Key,
+        on: Option<&Arc<OnMount>>,
+    ) -> Option<Result<Arc<dyn FileHandle>, Errno>> {
+        let opened = {
+            let opens = self.opens.lock().unwrap_or_else(PoisonError::into_inner);
+            opens.values().find_map(|(file, device, found)| {
+                if device.number() != key.0 || found.get().is_some_and(|&known| known != key) {
+                    return None;
+                }
+                let file = file.upgrade()?;
+                let inode = file.stat().ok()?.inode;
+                (*found.get_or_init(|| (device.number(), inode)) == key)
+                    .then(|| (file, device.copy()))
+            })
+        };
+        let (file, device) = opened.or_else(|| {
+            let nameless = self.nameless.lock().unwrap_or_else(PoisonError::into_inner);
+            let (file, device) = nameless.get(&key)?;
+            Some((Arc::clone(file), device.copy()))
+        })?;
+        // The mount of what held it is no matter of a description on `on`.
+        let device = match (device, on) {
+            (Device::Mount(fs, number, place, _, whole), Some(_)) => {
+                Device::Mount(fs, number, place, None, whole)
+            }
+            (device, _) => device,
+        };
+        Some(file.reopen(O_PATH).map(|inner| {
+            let mut again = CoherentFile::with_device(inner, Arc::clone(self), key.0);
+            again.device = device;
+            again.decoded = on.cloned();
+            again.list();
+            Arc::new(again) as Arc<dyn FileHandle>
+        }))
+    }
     /// The places of the open descriptions of the machine's files and of
     /// those the kernel keeps itself, each with what it was opened in,
     /// through whichever root of it, each once (a reopen shares its
@@ -683,6 +938,7 @@ impl PageCaches {
     /// still, where no later walk follows it.
     pub(crate) fn settle_places(&self) {
         drop(self.all_places());
+        self.places_let_go();
     }
     /// Each of the places `all` with the index in `entries` of what a change
     /// of names in `whole` is as the mount namespace it was opened in shows
@@ -892,6 +1148,7 @@ impl PageCaches {
     /// entry that the rename replaced is unlinked, keeping its name. One
     /// out of its mount that comes back under its root is at it again.
     fn renamed(
+        &self,
         Moving {
             places,
             entries,
@@ -914,8 +1171,10 @@ impl PageCaches {
             let rest = if rest.is_empty() { b"/" } else { rest };
             Some(if forward { to } else { from }.below(rest))
         };
-        for (place, index) in places {
-            let mut place = place.lock().unwrap_or_else(PoisonError::into_inner);
+        // The unlinked files that move with a directory above them.
+        let mut along = Vec::new();
+        for (shared, index) in places {
+            let mut place = shared.lock().unwrap_or_else(PoisonError::into_inner);
             let Entries { forward, backward } = &entries[*index];
             // An unlinked dentry is no entry of its own any more, though one
             // of a directory above it may move.
@@ -937,10 +1196,16 @@ impl PageCaches {
                 && moves_entry(&rest, place.unlinked)
             {
                 place.moved(&to, &rest, goes(true, &rest));
+                if place.above.is_some() {
+                    along.push(shared);
+                }
             } else if let Some((rest, to)) = first(backward, &place.path) {
                 if exchange {
                     if moves_entry(&rest, place.unlinked) {
                         place.moved(&to, &rest, goes(false, &rest));
+                        if place.above.is_some() {
+                            along.push(shared);
+                        }
                     }
                 } else if rest.is_empty() {
                     place.unlinked = true;
@@ -986,6 +1251,14 @@ impl PageCaches {
                 place.path = at;
                 place.out = None;
             }
+        }
+        // Looked up with no place locked, one rename after another.
+        let _one = self.along.lock().unwrap_or_else(PoisonError::into_inner);
+        for place in along {
+            let lock = || place.lock().unwrap_or_else(PoisonError::into_inner);
+            let above = lock().above.clone();
+            let above = above.map(Above::now);
+            lock().above = above;
         }
     }
     /// A hold on the file at `path` in `fs`, by the key inotify knows it
@@ -1585,6 +1858,9 @@ pub(crate) struct CoherentFile {
     inner: Arc<dyn FileHandle>,
     caches: Arc<PageCaches>,
     device: Device,
+    /// For a file with no name that a file handle opened: the mount the
+    /// handle was decoded on, which it is on, wherever what held the file is.
+    decoded: Option<Arc<OnMount>>,
     /// The file's key, found on first use, or none for a file that is not
     /// regular and so cannot be mapped shared.
     key: OnceLock<Option<Key>>,
@@ -1596,7 +1872,7 @@ pub(crate) struct CoherentFile {
     read: Option<ReadAccess>,
     /// What its mount's count of writers holds for it while it lasts
     /// (`mnt_get_write_access`).
-    writer: Option<paludarium_vfs::MountPin>,
+    writer: Option<paludarium_vfs::MountWriter>,
     /// For a description the guest opened, whether for writing: its last
     /// close is `IN_CLOSE_WRITE` or `IN_CLOSE_NOWRITE` (`fsnotify_close`).
     opened: Option<bool>,
@@ -1667,22 +1943,92 @@ impl Drop for CoherentFile {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .remove(&id);
-        if let Some((_, _, found)) = listed
-            && caches.closes_watched()
+        let nameless = !caches
+            .nameless
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .is_empty();
+        if let Some((_, place, found)) = listed
+            && (nameless || caches.closes_watched())
         {
             let key = found.get().copied().or_else(|| {
                 let stat = self.inner.stat().ok()?;
                 Some((self.device.number(), stat.inode))
             });
-            if let Some(key) = key
-                && !caches.held(key)
-            {
-                caches.last_closed(key);
+            if let Some(key) = key {
+                // Its place goes first, which the kept handle may share.
+                let device = Device::Fixed(self.device.number());
+                drop((place, std::mem::replace(&mut self.device, device)));
+                caches.let_go(key);
+                if caches.closes_watched() && !caches.held(key) {
+                    caches.last_closed(key);
+                }
             }
         }
     }
 }
 
+thread_local! {
+    /// The mount a file handle was decoded on, while this thread opens a file
+    /// for it by a path on another one ([`decoded_on`]).
+    static DECODED: std::cell::RefCell<Option<Arc<OnMount>>> =
+        const { std::cell::RefCell::new(None) };
+}
+/// Runs `f`, whose opens are on the mount `on`, whatever their paths lead to.
+pub(crate) fn decoded_on<T>(on: Option<Arc<OnMount>>, f: impl FnOnce() -> T) -> T {
+    let was = DECODED.with(|decoded| decoded.replace(on));
+    let value = f();
+    let on = DECODED.with(|decoded| decoded.replace(was));
+    drop(on);
+    value
+}
+fn decoded_now() -> Option<Arc<OnMount>> {
+    DECODED.with(|decoded| decoded.borrow().clone())
+}
+impl OnMount {
+    /// Whether this mount, one of `device`, is read-only.
+    pub(crate) fn read_only(&self, device: u64) -> Option<bool> {
+        let read_only = self.space.read_only_on(self.pin.as_ref(), device)?;
+        Some(read_only.mount)
+    }
+    /// `EROFS` for an open with `flags` that this mount, one of `device`,
+    /// refuses before the file's mode is asked, of a regular file: one that
+    /// empties it on a read-only mount (`mnt_want_write`), and one that writes
+    /// it on a read-only superblock (`sb_permission`).
+    pub(crate) fn may_open(
+        &self,
+        device: u64,
+        stat: &paludarium_host::FileStat,
+        flags: u32,
+    ) -> Result<(), Errno> {
+        const O_PATH: u32 = 0o10000000;
+        const O_DIRECTORY: u32 = 0o200000;
+        let cuts = flags & O_TRUNC != 0;
+        if stat.mode & 0o170000 != REGULAR
+            || flags & (O_PATH | O_DIRECTORY) != 0
+            || !(cuts || flags & 3 != 0)
+        {
+            return Ok(());
+        }
+        match self.space.read_only_on(self.pin.as_ref(), device) {
+            Some(on) if on.superblock || cuts && on.mount => Err(EROFS),
+            _ => Ok(()),
+        }
+    }
+    /// What a file open for writing on this mount, one of `device`, holds.
+    fn writer(&self, device: u64) -> Option<paludarium_vfs::MountWriter> {
+        self.space.writer_on(self.pin.as_ref(), device)
+    }
+    /// Whether this is a tmpfs mount, in a namespace or not.
+    pub(crate) fn is_tmpfs(&self) -> bool {
+        let pin = self.pin.as_ref();
+        pin.is_some_and(paludarium_vfs::NamespacedFs::is_tmpfs)
+    }
+    /// Whether `path` leads to a file on this mount, one of `device`.
+    pub(crate) fn shows(&self, path: &[u8], device: u64) -> bool {
+        self.space.is_on(path, self.pin.as_ref(), device)
+    }
+}
 impl CoherentFile {
     /// `inner`, with the device of its own (a memfd's), listed among the
     /// open descriptions, which keep the file there for inotify.
@@ -1705,6 +2051,7 @@ impl CoherentFile {
             inner,
             caches,
             device: Device::Fixed(device),
+            decoded: decoded_now(),
             key: key.map_or_else(OnceLock::new, |key| OnceLock::from(Some(key))),
             write: None,
             writer: None,
@@ -1767,17 +2114,16 @@ impl CoherentFile {
             self.write = Some(self.caches.write_access(key)?);
             // `file_get_write_access`: then the mount's (`EROFS` on a
             // read-only one).
-            if let Device::Mount(fs, _, place, ..) = &self.device {
-                let path = place
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .path
-                    .clone();
-                if fs.read_only(&path, true).mount {
-                    return Err(EROFS);
-                }
-                self.writer = fs.mount_writer(&path, true);
+            if self.on_read_only_mount() {
+                return Err(EROFS);
             }
+            self.writer = match (&self.device, &self.decoded) {
+                (device, Some(on)) => on.writer(device.number()),
+                (Device::Mount(fs, _, place, ..), None) => {
+                    fs.mount_writer(&Place::at(place).0, true).map(Into::into)
+                }
+                (Device::Fixed(_), None) => None,
+            };
         }
         Ok(self)
     }
@@ -1790,6 +2136,18 @@ impl CoherentFile {
             cache.resized(0, 0);
         }
         self
+    }
+    /// Whether the mount this file is on, or its superblock, is read-only.
+    fn on_read_only_mount(&self) -> bool {
+        if let Some(on) = &self.decoded
+            && let Some(read_only) = on.read_only(self.device.number())
+        {
+            return read_only;
+        }
+        match &self.device {
+            Device::Mount(fs, _, place, ..) => fs.read_only(&Place::at(place).0, true).mount,
+            Device::Fixed(_) => false,
+        }
     }
     fn cache(&self) -> Option<Arc<FileCache>> {
         if !self.caches.any() {
@@ -1876,6 +2234,7 @@ impl CoherentFile {
                 inner: reopen_unchecked(&inner, flags)?,
                 caches: Arc::clone(&caches),
                 device: device.copy(),
+                decoded: decoded_now(),
                 key: key.map_or_else(OnceLock::new, OnceLock::from),
                 write: None,
                 writer: None,
@@ -1924,10 +2283,23 @@ impl FileHandle for CoherentFile {
                 }
             })?;
         }
+        // What the truncation needs comes before it: a mount that may be
+        // written (`EROFS`), and no program running from the file
+        // (`ETXTBSY`).
+        let _truncating = match self.key() {
+            Some(key) if flags & O_TRUNC != 0 && flags & O_PATH == 0 => {
+                if self.on_read_only_mount() {
+                    return Err(EROFS);
+                }
+                Some(self.caches.write_access(key)?)
+            }
+            _ => None,
+        };
         let file = CoherentFile {
             inner: self.inner.reopen(flags)?,
             caches: Arc::clone(&self.caches),
             device: self.device.copy(),
+            decoded: self.decoded.clone(),
             key: self
                 .key
                 .get()
@@ -1946,6 +2318,9 @@ impl FileHandle for CoherentFile {
         .opened(flags)
         .truncated(flags);
         Ok(Arc::new(file))
+    }
+    fn link_target(&self) -> Option<Vec<u8>> {
+        self.inner.link_target()
     }
     fn as_any(&self) -> Option<&dyn std::any::Any> {
         self.inner.as_any()
@@ -1985,11 +2360,14 @@ impl FileHandle for CoherentFile {
             Device::Fixed(_) => self.inner.guest_path_hint(),
         }
     }
-    fn mount_device(&self) -> Option<u64> {
-        match &self.device {
-            Device::Mount(_, device, ..) => Some(*device),
-            Device::Fixed(_) => None,
+    fn opened_device(&self) -> Option<u64> {
+        Some(self.device.number())
+    }
+    fn opened_mount(&self) -> Option<Arc<dyn std::any::Any + Send + Sync>> {
+        if let Some(on) = &self.decoded {
+            return Some(Arc::clone(on) as _);
         }
+        Some(self.caches.on_mount(&self.device)?)
     }
     fn dentry_path(&self) -> Option<(Vec<u8>, bool)> {
         let Device::Mount(_, _, place, ..) = &self.device else {
@@ -2234,6 +2612,86 @@ impl CoherentFs {
         let moving = self.inner.metadata(old, false).ok()?;
         (ending != (self.inner.device(old), moving.inode)).then_some(ending)
     }
+    /// A handle of the file `path` names, before that name goes, for
+    /// [`PageCaches::nameless`]: only of a file of an in-memory file system,
+    /// whose handles decode, that loses its last name while something holds
+    /// it. `moving` is what a rename puts there, which
+    /// may be the same file.
+    fn losing_name(&self, path: &[u8], moving: Option<&[u8]>) -> Option<(Key, Nameless)> {
+        let key = |path: &[u8]| {
+            let stat = self.inner.metadata(path, false).ok()?;
+            Some((stat, (self.inner.device(path), stat.inode)))
+        };
+        let (stat, file) = key(path)?;
+        if stat.mode & 0o170000 != 0o040000 && stat.links > 1
+            || !self.caches.held(file)
+            || self.inner.statfs(path).ok()?.kind != paludarium_vfs::TMPFS_MAGIC
+            || moving.is_some_and(|moving| key(moving).is_none_or(|(_, moved)| moved == file))
+        {
+            return None;
+        }
+        const O_NOFOLLOW: u32 = 0o400000;
+        let handle = self.inner.open(path, O_PATH | O_NOFOLLOW, 0).ok()?;
+        let place = match self.caches.namespaced_of(&self.whole) {
+            Some(whole) => self.caches.keep_place(&self.inner, &whole, file, path),
+            None => Arc::new(Mutex::new(Place::new(&self.inner, path))),
+        };
+        let entry = entry_path(&*self.inner, path);
+        let above = self
+            .caches
+            .namespaced_of(&self.whole)
+            .and_then(|space| Above::of(&space, entry.as_deref().unwrap_or(path)));
+        {
+            let mut place = place.lock().unwrap_or_else(PoisonError::into_inner);
+            if let Some(entry) = entry {
+                place.path = entry;
+            }
+            place.unresolved = None;
+            place.unlinked = true;
+            place.above = above;
+        }
+        let device = Device::Mount(
+            Arc::clone(&self.inner),
+            file.0,
+            place,
+            // What holds the file keeps its own mount in use.
+            None,
+            Arc::clone(&self.whole),
+        );
+        Some((file, (handle, device)))
+    }
+    /// Lists the handle of a file whose last name went, which something held
+    /// ([`Self::losing_name`]), until [`PageCaches::let_go`].
+    fn list_nameless(&self, lost: Option<(Key, Nameless)>) {
+        if let Some((key, nameless)) = lost {
+            let was = self
+                .caches
+                .nameless
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .insert(key, nameless);
+            drop(was);
+        }
+    }
+    /// What follows a rename that is `done`, or failed: the file that
+    /// `losing` keeps lost its last name, and `places` moved.
+    fn after_rename(
+        &self,
+        done: Result<(), Errno>,
+        losing: Option<(Key, Nameless)>,
+        places: Option<Moving>,
+        exchange: bool,
+    ) -> Result<(), Errno> {
+        if done.is_ok() {
+            self.list_nameless(losing);
+            if let Some(places) = &places {
+                self.caches.renamed(places, exchange);
+            }
+        }
+        drop(places);
+        self.caches.places_let_go();
+        done
+    }
     /// The inode `ending` named ends with its last name, or at the last
     /// close of what still holds it: its write hint goes then. Marked
     /// first, so that a close meanwhile or the look here sees it.
@@ -2300,8 +2758,8 @@ impl FileSystem for CoherentFs {
     fn statfs_flags(&self, path: &[u8]) -> u64 {
         self.inner.statfs_flags(path)
     }
-    fn memory_path(&self, anchor: &[u8], inode: u64) -> Option<Vec<u8>> {
-        self.inner.memory_path(anchor, inode)
+    fn memory_paths(&self, anchor: &[u8], inode: u64) -> Vec<Vec<u8>> {
+        self.inner.memory_paths(anchor, inode)
     }
 }
 
@@ -2421,16 +2879,28 @@ impl HostFs for CoherentFs {
                 .write_hints
                 .forget((self.inner.device(path), stat.inode));
         }
+        let mut place = Place::opened_at(&self.inner, path);
+        // A symbolic link opened itself is where it is, not where it leads.
+        if flags & (O_PATH | O_NOFOLLOW) == O_PATH | O_NOFOLLOW
+            && inner
+                .stat()
+                .is_ok_and(|stat| stat.mode & 0o170000 == 0o120000)
+            && let Some(entry) = entry_path(&*self.inner, path)
+        {
+            place.path = entry;
+            place.unresolved = None;
+        }
         let file = CoherentFile {
             inner,
             caches: Arc::clone(&self.caches),
             device: Device::Mount(
                 Arc::clone(&self.inner),
                 self.inner.device(path),
-                Arc::new(Mutex::new(Place::opened_at(&self.inner, path))),
+                Arc::new(Mutex::new(place)),
                 self.inner.mount_pin(path),
                 Arc::clone(&self.whole),
             ),
+            decoded: decoded_now(),
             key: OnceLock::new(),
             write: None,
             writer: None,
@@ -2491,15 +2961,22 @@ impl HostFs for CoherentFs {
         let removed = notify.before_removal(&*self.inner, path);
         let places = self.caches.before_unlink(&self.inner, &self.whole, path);
         let ending = self.last_name(path);
-        self.inner.unlink(path, directory)?;
-        self.name_gone(ending);
-        // `d_delete`: an open description's dentry stays, unhashed.
-        for place in &places {
-            place
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .unlinked = true;
+        let losing = self.losing_name(path, None);
+        let done = self.inner.unlink(path, directory);
+        if done.is_ok() {
+            // `d_delete`: an open description's dentry stays, unhashed.
+            for place in &places {
+                place
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .unlinked = true;
+            }
+            self.list_nameless(losing);
         }
+        drop(places);
+        self.caches.places_let_go();
+        done?;
+        self.name_gone(ending);
         if let Some(removed) = removed {
             notify.unlinked(&removed, directory, &|key| self.caches.held(key));
         }
@@ -2522,6 +2999,10 @@ impl HostFs for CoherentFs {
         let mut place = Place::opened_at(&self.inner, &path);
         place.unresolved = None;
         place.unlinked = true;
+        place.above = self
+            .caches
+            .namespaced_of(&self.whole)
+            .and_then(|space| Above::of(&space, &path));
         let file = CoherentFile {
             inner,
             caches: Arc::clone(&self.caches),
@@ -2532,6 +3013,7 @@ impl HostFs for CoherentFs {
                 self.inner.mount_pin(dir),
                 Arc::clone(&self.whole),
             ),
+            decoded: decoded_now(),
             key: OnceLock::new(),
             write: None,
             writer: None,
@@ -2582,11 +3064,10 @@ impl HostFs for CoherentFs {
             .caches
             .before_rename(&self.inner, &self.whole, old, new);
         let ending = self.replaced(old, new);
-        self.inner.rename(old, new)?;
+        let losing = self.losing_name(new, Some(old));
+        let done = self.inner.rename(old, new);
+        self.after_rename(done, losing, places, false)?;
         self.name_gone(ending);
-        if let Some(places) = places {
-            PageCaches::renamed(&places, false);
-        }
         if let Some(moved) = moved {
             notify.renamed(&moved, 0, &|key| self.caches.held(key));
         }
@@ -2602,11 +3083,13 @@ impl HostFs for CoherentFs {
         let ending = (flags & crate::inotify::EXCHANGE == 0)
             .then(|| self.replaced(old, new))
             .flatten();
-        self.inner.rename_with(old, new, flags)?;
+        let losing = (flags & crate::inotify::EXCHANGE == 0)
+            .then(|| self.losing_name(new, Some(old)))
+            .flatten();
+        let done = self.inner.rename_with(old, new, flags);
+        let exchange = flags & crate::inotify::EXCHANGE != 0;
+        self.after_rename(done, losing, places, exchange)?;
         self.name_gone(ending);
-        if let Some(places) = places {
-            PageCaches::renamed(&places, flags & crate::inotify::EXCHANGE != 0);
-        }
         if let Some(moved) = moved {
             notify.renamed(&moved, flags, &|key| self.caches.held(key));
         }

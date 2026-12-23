@@ -1944,12 +1944,21 @@ still follow 7.0 and are moving to master
     file system without NFS export (`EOPNOTSUPP`, or the `FILEID_INO64_GEN`
     identifier with `AT_HANDLE_FID`), where Linux gives the handle of that
     file system (ext4's, say). `open_by_handle_at` decodes only pidfs's
-    handles and, with `CAP_DAC_READ_SEARCH`, those of the in-memory root's
-    tmpfs, of a file a name still links (Linux also opens one that is
-    unlinked but open); on another mount (a host's directory, a memfd's) it
-    gives `ESTALE`. A caller without `CAP_DAC_READ_SEARCH` gets `EPERM`
-    there even for a directory with `O_DIRECTORY`, where Linux 6.10 and
-    later let one with `CAP_SYS_ADMIN` over the mount in. A namespace file
+    handles, a memfd's and those of the in-memory root's tmpfs; on a host's
+    directory it gives `ESTALE`. Being implemented: a directory that a mount
+    covers and a file on a mount that is covered, detached or of another
+    mount namespace, unless something holds them open or another mount shows
+    the file where the descriptor's path leads, a file outside the root of the bind mount it
+    is decoded on, and a removed directory that only a file removed from it
+    still holds (`ESTALE`, where Linux opens them); on a covered or detached
+    mount, a caller with the capability in its own user namespace alone
+    (`EPERM`, also where Linux lets it decode); `O_TMPFILE` in a removed directory
+    or on a detached mount (`EISDIR`); the access mode 3 (`EINVAL`, where Linux opens the file
+    for neither reading nor writing); the name `/proc/self/fd` shows of a
+    removed file through a bind mount, of a file on a detached mount and of
+    one whose name made last is covered or outside the bind mount; and the
+    link count of an open FIFO, which stays what it
+    was when the FIFO was opened. A namespace file
     has no nsfs handle (`EOPNOTSUPP`, where Linux 6.18 gives one of type
     `FILEID_NSFS`), so nothing decodes on nsfs (`ESTALE`).
   - A process the first process makes with `CLONE_PARENT` has its parent

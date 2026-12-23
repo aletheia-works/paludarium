@@ -302,11 +302,17 @@ pub trait FileSystem: HostFs {
     fn mount_writer(&self, _path: &[u8], _follow: bool) -> Option<MountPin> {
         None
     }
-    /// The path of the file numbered `inode` on the in-memory file system
+    /// The paths of the file numbered `inode` on the in-memory file system
     /// that holds `anchor`, as a tmpfs file handle decoded on that mount
-    /// reaches the file: `None` when `anchor` is on another file system, or
+    /// reaches the file: none when `anchor` is on another file system, or
     /// when no name the guest reaches links the file.
-    fn memory_path(&self, _anchor: &[u8], _inode: u64) -> Option<Vec<u8>> {
+    fn memory_paths(&self, _anchor: &[u8], _inode: u64) -> Vec<Vec<u8>> {
+        Vec::new()
+    }
+    /// The inodes of the directories above the one numbered `inode` on the
+    /// in-memory file system here, or above a file by its first name, from
+    /// the nearest to the root: `None` when no name links it.
+    fn memory_directories(&self, _inode: u64) -> Option<Vec<u64>> {
         None
     }
     fn read_file(&self, path: &[u8]) -> Result<Arc<[u8]>, Errno> {
@@ -362,6 +368,9 @@ struct Node {
     /// `FS_APPEND_FL`, `FS_NODUMP_FL` and `FS_NOATIME_FL`.
     attributes: u32,
     links: u64,
+    /// The names that link it, each its directory and name there, the last
+    /// made at the end: a rename changes one where it is. The root has none.
+    names: Vec<(u64, Vec<u8>)>,
     /// Linux's `I_LINKABLE`: a file `O_TMPFILE` made without `O_EXCL`,
     /// until it is given a name.
     linkable: bool,
@@ -418,6 +427,20 @@ impl Drop for Charge {
     }
 }
 impl Node {
+    /// A rename of its name `from`, a directory and the name there, to `to`.
+    fn renamed(&mut self, from: (u64, &[u8]), to: (u64, &[u8])) {
+        let own = self
+            .names
+            .iter_mut()
+            .find(|(at, own)| (*at, &own[..]) == from);
+        if let Some(own) = own {
+            *own = (to.0, to.1.to_vec());
+        }
+    }
+    /// Its name `name` in directory `at` goes.
+    fn unnamed(&mut self, at: u64, name: &[u8]) {
+        self.names.retain(|(up, own)| (*up, &own[..]) != (at, name));
+    }
     /// A file's large folio past its end split, what that frees
     /// ([`Contents::split_end`]).
     fn split_end(&mut self) -> u64 {
@@ -517,27 +540,53 @@ impl Tree {
         }
         Ok(())
     }
-    /// The first path, breadth first and in name order, that links node
-    /// `id` and that `reached` takes; the root's is `/`.
-    fn path_of(&self, id: u64, reached: &dyn Fn(&[u8]) -> bool) -> Option<Vec<u8>> {
-        let mut queue = VecDeque::from([(1, b"/".to_vec())]);
-        while let Some((at, path)) = queue.pop_front() {
-            if at == id && reached(&path) {
-                return Some(path);
-            }
-            let node = self.node(at).ok()?;
-            if let Kind::Dir(children) = &lock(&node).kind {
-                for (name, &child) in children {
-                    let mut next = path.clone();
-                    if next.last() != Some(&b'/') {
-                        next.push(b'/');
-                    }
-                    next.extend_from_slice(name);
-                    queue.push_back((child, next));
-                }
-            }
+    /// The paths that link node `id`, by the name made last first; the root's
+    /// is `/`.
+    fn paths_of(&self, id: u64) -> Vec<Vec<u8>> {
+        if id == 1 {
+            return vec![b"/".to_vec()];
         }
-        None
+        let Ok(node) = self.node(id) else {
+            return Vec::new();
+        };
+        let names = lock(&node).names.clone();
+        names
+            .into_iter()
+            .rev()
+            .filter_map(|(directory, name)| {
+                let mut parts = vec![name];
+                self.climb(directory, |_, part| parts.push(part.to_vec()))?;
+                let mut path = Vec::new();
+                for part in parts.iter().rev() {
+                    path.push(b'/');
+                    path.extend_from_slice(part);
+                }
+                Some(path)
+            })
+            .collect()
+    }
+    /// The directories above node `id`, by the name made last, which Linux's
+    /// `d_find_any_alias` finds, from the nearest to the root.
+    fn directories_above(&self, id: u64) -> Option<Vec<u64>> {
+        let node = self.node(id).ok()?;
+        let last = lock(&node).names.last().map(|(directory, _)| *directory);
+        let mut above = Vec::new();
+        if let Some(directory) = last {
+            self.climb(directory, |at, _| above.push(at))?;
+            above.push(1);
+        }
+        Some(above)
+    }
+    /// Tells `each` of directory `at` and those above it, but for the root,
+    /// with its name: `None` if one is not there.
+    fn climb(&self, mut at: u64, mut each: impl FnMut(u64, &[u8])) -> Option<()> {
+        while at != 1 {
+            let node = self.node(at).ok()?;
+            let (up, name) = lock(&node).names.last()?.clone();
+            each(at, &name);
+            at = up;
+        }
+        Some(())
     }
     fn node(&self, id: u64) -> Result<Arc<Mutex<Node>>, Errno> {
         self.nodes.get(&id).cloned().ok_or(Errno::ENOENT)
@@ -562,6 +611,7 @@ impl Tree {
                 xattrs: Default::default(),
                 attributes: 0,
                 links,
+                names: Vec::new(),
                 linkable: false,
                 locks: BTreeMap::new(),
                 mtime_ns,
@@ -681,6 +731,7 @@ impl Tree {
                 child.mode |= 0o2000;
             }
         }
+        lock(&*self.node(id)?).names.push((p, name.clone()));
         children.insert(name, id);
         if directory {
             n.links += 1;
@@ -758,6 +809,7 @@ impl MemFs {
             xattrs: Default::default(),
             attributes: 0,
             links: 2,
+            names: Vec::new(),
             linkable: false,
             locks: BTreeMap::new(),
             mtime_ns: 0,
@@ -845,9 +897,9 @@ mod namespace;
 pub use namespace::{
     CommonFlags, EndHook, Escape, FIRST_NAMESPACE_ID, GeneratedAt, GeneratedBacking,
     GeneratedSource, GeneratedSuper, InUse, Kept, MemoryAt, MountChange, MountHook, MountPin,
-    MountTable, NamespacedFs, NewTmpfs, Place, Propagation, Reach, ReleaseHook, ST_OF_SUPERBLOCK,
-    Settings, Show, Shown, SuperblockHook, Target, UNIQUE_OFFSET, WeakGeneratedSuper,
-    keeping_expiry, mount_flags, next_namespace_id,
+    MountTable, MountWriter, NamespacedFs, NewTmpfs, Place, Propagation, Reach, ReleaseHook,
+    ST_OF_SUPERBLOCK, Settings, Show, Shown, SuperblockHook, Target, UNIQUE_OFFSET,
+    WeakGeneratedSuper, keeping_expiry, mount_flags, next_namespace_id,
 };
 
 mod open_file;

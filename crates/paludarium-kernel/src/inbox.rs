@@ -300,18 +300,17 @@ impl SignalInbox {
     /// for the process is counted by the group
     /// ([`crate::ThreadGroup::send_process_signal_to`]).
     pub(crate) fn send_to(&self, signal: signals::PendingSignal, sent: Sent) -> Result<(), Errno> {
-        self.send_queued(signal, sent, Some(self)).map(|_| ())
+        self.send_queued(signal, sent, self).map(|_| ())
     }
     /// [`Self::send_to`], and whether it queued the signal: not one already
     /// waiting here, as a standard signal is kept once. It counts for the
-    /// thread of `receiver`, unless that is none, for one known to be pending
-    /// already; `EAGAIN` for a real-time one past the limit
+    /// thread of `receiver`; `EAGAIN` for a real-time one past the limit
     /// ([`Account::queue`]).
     pub(crate) fn send_queued(
         &self,
         signal: signals::PendingSignal,
         sent: Sent,
-        receiver: Option<&Self>,
+        receiver: &Self,
     ) -> Result<bool, Errno> {
         let number = signal.number;
         if !(1..=64).contains(&number) {
@@ -342,9 +341,7 @@ impl SignalInbox {
         {
             return Ok(false);
         }
-        if let Some(receiver) = receiver {
-            receiver.account().queue(&mut signal)?;
-        }
+        receiver.account().queue(&mut signal)?;
         if joins(&mut queue, &signal) {
             return Ok(false);
         }

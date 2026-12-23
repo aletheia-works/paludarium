@@ -1287,7 +1287,7 @@ impl ThreadGroup {
                 let _ = inbox.send_queued(
                     signals::PendingSignal::user(number, 128),
                     sent,
-                    Some(self.member(runner).as_ref().unwrap_or(&inbox)),
+                    self.member(runner).as_ref().unwrap_or(&inbox),
                 );
             }
         };
@@ -1745,6 +1745,12 @@ impl ThreadGroup {
                 .pending
                 .iter()
                 .any(|s| s.number == number && s.target == signals::PendingTarget::Process);
+        // One with that signal is not sent, as another thread may take that
+        // one before this is drained. SIGCONT and the stop signals are, as
+        // each takes away the other, which the inbox may still hold.
+        if !fresh && !matches!(number, 18..=22) {
+            return Ok(());
+        }
         let inbox = self.inbox_of_process();
         // It counts for the thread it is sent through.
         let named = match sent {
@@ -1758,7 +1764,7 @@ impl ThreadGroup {
                 ..signal
             },
             sent,
-            fresh.then(|| named.as_ref().unwrap_or(&inbox).as_ref()),
+            named.as_ref().unwrap_or(&inbox),
         )?;
         if queued && fresh {
             self.signal_arrivals().add(1);

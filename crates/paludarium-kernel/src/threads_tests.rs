@@ -1732,6 +1732,29 @@ fn a_signal_wakes_the_thread_complete_signal_chooses() {
     send(9);
     assert!(threads.iter().all(|(inbox, _)| inbox.tif().looks()));
 }
+/// A standard signal sent while the process has one of its number is one with
+/// it, so whichever thread takes that one never finds another.
+#[test]
+fn a_signal_sent_beside_a_waiting_one_is_not_queued() {
+    let (group, _threads) = sleepers(&[1, 2]);
+    let inbox = group.inbox_of_process();
+    let queues = |number| {
+        let before = inbox.notices();
+        group.send_process_from(number, 9, 0).unwrap();
+        inbox.notices() != before
+    };
+    assert!(queues(10));
+    // Drained, it waits for the process.
+    assert_eq!(group.process_pending_signals().len(), 1);
+    assert!(!queues(10));
+    // A real-time one is always one more.
+    assert!(queues(40));
+    assert_eq!(group.process_pending_signals().len(), 2);
+    assert!(queues(40));
+    assert!(group.take_process_signal(signals::bit(10)).is_some());
+    assert!(group.take_process_signal(signals::bit(10)).is_none());
+    assert!(queues(10));
+}
 #[test]
 fn a_thread_that_exits_or_blocks_a_signal_leaves_it_to_another() {
     let (group, mut threads) = sleepers(&[1, 2]);

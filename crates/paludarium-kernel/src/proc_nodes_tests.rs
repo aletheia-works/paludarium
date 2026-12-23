@@ -212,6 +212,7 @@ fn an_empty_path_names_the_working_directory_in_proc() {
 fn an_open_file_shows_its_new_mode_by_an_empty_path_and_its_link() {
     let mut e = Env::new();
     mounted(&mut e, "/tmp/p");
+    let mut found = Vec::new();
     for (path, link) in [("/proc/version", false), ("/tmp/p", true)] {
         let fd = e.on(OPEN, path, [0, 0]) as u64;
         assert_eq!(e.on(CHMOD, path, [0o600, 0]), 0);
@@ -221,11 +222,23 @@ fn an_open_file_shows_its_new_mode_by_an_empty_path_and_its_link() {
         assert_eq!(e.call(439, [fd, empty, 4, EMPTY_PATH, 0]), EACCES, "{path}");
         let through = format!("/proc/self/fd/{fd}");
         assert_eq!(e.on(21, &through, [4, 0]), EACCES, "{path}");
+        found.push((path, "open", e.on(OPEN, &through, [0, 0])));
+        if link {
+            found.push((path, "fchroot", e.call(472, [fd, 0, 0, 0, 0])));
+        }
         assert_eq!(e.on(4, &through, [OUT, 0]), 0);
         let kind = if link { 0o040_000 } else { 0o100_000 };
         assert_eq!(written(&e).0, kind | 0o600, "{path}");
         e.t.state.credentials = user;
     }
+    // An open through the link, and `fchroot`, go by the new mode too.
+    let refused = |path, what| (path, what, EACCES);
+    let all = [
+        refused("/proc/version", "open"),
+        refused("/tmp/p", "open"),
+        refused("/tmp/p", "fchroot"),
+    ];
+    assert_eq!(found, all);
 }
 #[test]
 fn a_proc_with_only_the_processes_has_no_closed_directory() {

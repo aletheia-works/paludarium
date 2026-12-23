@@ -43528,6 +43528,24 @@ static int proc_modes_reached_case(void) {
         _exit(0);
     }
     waitpid(asks, NULL, 0);
+    /* An open file again by its link, and fchroot to an open directory. */
+    int held = open(file, O_RDONLY | O_CLOEXEC);
+    printf("chmod=%d", procm_result(chmod(dir, 0700)));
+    printf(" %d\n", procm_result(chmod(file, 0600)));
+    fflush(stdout);
+    asks = fork();
+    if (!asks) {
+        if (setgroups(0, NULL) || setresgid(65534, 65534, 65534)) _exit(1);
+        if (setresuid(65534, 65534, 65534)) _exit(1);
+        snprintf(path, sizeof path, "/proc/self/fd/%d", held);
+        printf("held: open=%d", procm_result(open(path, O_RDONLY) < 0));
+        printf(" fchroot=%d\n", procm_result(syscall(472, up, 0)));
+        fflush(stdout);
+        _exit(0);
+    }
+    waitpid(asks, NULL, 0);
+    close(held);
+    printf("chmod=%d\n", procm_result(chmod(file, 0444)));
     printf("back=%d", procm_result(chmod(a, 0555)));
     printf(" %d\n", procm_result(chown(a, 0, 0)));
     if (chdir("/")) return 1;

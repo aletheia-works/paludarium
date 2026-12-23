@@ -10070,7 +10070,7 @@ pub(crate) fn run(c: &mut Context<'_>, n: u64, a: [u64; 6]) -> Result<u64, Errno
                 return Ok(0);
             }
             let d = c.files.descriptor(a[0])?;
-            let stat = d.file.stat()?;
+            let stat = descriptor_stat(c, &d)?;
             if stat.mode & 0o170000 != 0o040000 {
                 return Err(Errno::ENOTDIR);
             }
@@ -13808,7 +13808,7 @@ fn reopen_descriptor(
         .file
         .as_any()
         .is_some_and(|v| v.is::<crate::processes::PidFd>());
-    let stat = d.file.stat()?;
+    let stat = descriptor_stat(c, &d)?;
     may_open_linked(c, &stat, flags)?;
     // A FIFO a path opened: its node opened again, at the same dentry.
     if stat.mode & 0o170000 == 0o010000

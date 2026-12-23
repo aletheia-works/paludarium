@@ -12,7 +12,7 @@
 //! (`follow_dotdot`).
 use crate::*;
 use std::collections::BTreeSet;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{OnceLock, RwLock};
 
 /// Linux's per-mount flags (`MNT_*`), as a mount keeps them.
@@ -241,6 +241,9 @@ struct Token {
     /// How many of them are files open for writing (`mnt_writers`).
     writers: AtomicUsize,
     state: Arc<SuperState>,
+    /// The flags the mount has ([`Entry::flags`]), and keeps once it left its
+    /// table: those a file opened on it goes by, wherever the mount is.
+    flags: AtomicU32,
     /// `MNT_EXPIRE`'s mark (`mnt_expiry_mark`), which any use of the
     /// mount clears (`mntput`).
     expiry: AtomicBool,
@@ -296,6 +299,7 @@ impl Token {
             pins: AtomicUsize::new(0),
             writers: AtomicUsize::new(0),
             state,
+            flags: AtomicU32::new(0),
             expiry: AtomicBool::new(false),
             unmounted: AtomicBool::new(false),
             kept: Mutex::default(),
@@ -348,10 +352,10 @@ impl MountPin {
     pub fn keep_while_detached(&self, what: Arc<dyn std::any::Any + Send + Sync>) {
         *lock(&self.0.token().kept) = Some(what);
     }
-    /// The mount's number.
+    /// The mount it is on.
     #[must_use]
-    pub fn id(&self) -> u64 {
-        self.0.token().id
+    pub fn mount(&self) -> HeldMount {
+        HeldMount(Arc::clone(&self.0))
     }
     fn take(&self) {
         let token = self.0.token();
@@ -386,6 +390,30 @@ impl Drop for MountPin {
 impl std::fmt::Debug for MountPin {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(f, "MountPin({})", self.0.token().id)
+    }
+}
+
+/// The mount a file was opened on, which stays its own once the mount is
+/// covered, moved, detached or in another mount namespace. It does not keep
+/// the mount in use, as a [`MountPin`] does.
+#[derive(Clone)]
+pub struct HeldMount(Arc<dyn Pinned>);
+impl HeldMount {
+    /// The mount's number.
+    #[must_use]
+    pub fn id(&self) -> u64 {
+        self.0.token().id
+    }
+    /// The mount's flags now ([`mount_flags`]), or those it left its
+    /// namespace with, `READONLY` for a read-only superblock too.
+    #[must_use]
+    pub fn flags(&self) -> u32 {
+        let token = self.0.token();
+        let mut flags = token.flags.load(Ordering::SeqCst);
+        if token.state.read_only.load(Ordering::SeqCst) {
+            flags |= mount_flags::READONLY;
+        }
+        flags
     }
 }
 
@@ -1016,6 +1044,7 @@ impl MountTable {
     /// `table`, which the changes of a peer group now reach.
     fn registered(table: Self) -> Arc<Self> {
         let table = Arc::new(table);
+        Self::flags_kept(&table.snapshot());
         let listed: Arc<dyn Listed> = Arc::clone(&table) as Arc<dyn Listed>;
         lock(&table.numbers.tables).push(Arc::downgrade(&listed));
         table
@@ -1333,6 +1362,12 @@ impl MountTable {
             hook(changes, false);
         }
     }
+    /// Gives each mount's identity the flags the mount has ([`HeldMount`]).
+    fn flags_kept(entries: &[Entry]) {
+        for e in entries {
+            e.token.flags.store(e.flags, Ordering::SeqCst);
+        }
+    }
     fn snapshot(&self) -> Arc<Vec<Entry>> {
         Arc::clone(&self.entries.read().unwrap_or_else(PoisonError::into_inner))
     }
@@ -1374,6 +1409,7 @@ impl MountTable {
                     .all(|e| !e.hidden && generated_place(&e.point) && e.point != b"/"),
             Ordering::SeqCst,
         );
+        Self::flags_kept(&entries);
         *guard = Arc::new(entries);
         Ok(out)
     }
@@ -4380,17 +4416,15 @@ impl FileSystem for NamespacedFs {
         let loc = self.locate(&entries, path);
         Some(self.entry(&entries, &loc).token.unique)
     }
-    fn mount_from_start(&self, device: u64) -> Option<u64> {
+    fn held_mount(&self, path: &[u8]) -> Option<HeldMount> {
         let entries = self.table.snapshot();
-        let on_device = entries.iter().filter(|e| {
-            !e.hidden
-                && matches!(
-                    e.backing,
-                    Backing::Boot { device: of, .. } | Backing::Lower { device: of, .. }
-                        if of == device
-                )
-        });
-        on_device.map(Entry::id).min()
+        let token = if self.fast_found(path, true) {
+            &entries[self.table.boot_index(&entries, path)].token
+        } else {
+            let loc = self.locate(&entries, path);
+            &self.entry(&entries, &loc).token
+        };
+        Some(HeldMount(Arc::clone(token) as Arc<dyn Pinned>))
     }
     /// A boot mount's too, which a remount read-only of it also checks;
     /// while there are only boot mounts, the one whose mount point the

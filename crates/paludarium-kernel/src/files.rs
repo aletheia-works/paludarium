@@ -3551,6 +3551,16 @@ pub(crate) fn mount_says(files: &Files, path: &[u8], flag: u64) -> bool {
     }
     files.fs().statfs_flags(path) & flag != 0
 }
+/// `path_noexec` of the file `file` holds, which is at `path`: of the mount
+/// it was opened on, wherever that is now, or for one that does not know its
+/// mount, or one of the kernel's own files, of the one at `path`
+/// ([`mount_says`]).
+pub(crate) fn runs_nothing(files: &Files, file: &dyn FileHandle, path: &[u8]) -> bool {
+    match file.mount_flags().filter(|_| !generated(path)) {
+        Some(flags) => flags & paludarium_vfs::mount_flags::NOEXEC != 0,
+        None => mount_says(files, path, ST_NOEXEC),
+    }
+}
 /// [`mount_target`] of a directory, its links followed (`LOOKUP_FOLLOW |
 /// LOOKUP_DIRECTORY`, `ENOTDIR` for another file).
 pub(crate) fn mount_directory(c: &Context<'_>, ptr: u64) -> Result<Option<Vec<u8>>, Errno> {
@@ -4823,14 +4833,14 @@ fn set_times_at(
         if let Some(changed) = change_open(c, &d.path, Change::Times { touch, set, mtime }) {
             return changed;
         }
-        crate::permissions::want_write(c.files, &d.path, false)?;
+        crate::permissions::want_write_held(c.files, &*d.file, &d.path)?;
         let stat = file.stat()?;
         crate::permissions::times(&c.process.credentials, &stat, touch, set)?;
         return set_descriptor_times(c, &d, &file, &stat, atime, mtime).map(|()| 0);
     }
     let follow = a[3] & AT_SYMLINK_NOFOLLOW == 0;
     let (p, found) = looked_up_linked(c, a[0], a[1], follow)?;
-    match reached(c, &p, follow)? {
+    match reached_to_change(c, &p, follow, reached)? {
         Some(Followed::Path { path, follow }) => {
             let change = Change::Times { touch, set, mtime };
             if let Some(changed) = change_generated(c, &path, follow, change) {
@@ -4844,7 +4854,7 @@ fn set_times_at(
             return Ok(0);
         }
         Some(Followed::File(d)) => {
-            crate::permissions::want_write(c.files, &d.path, false)?;
+            crate::permissions::want_write_held(c.files, &*d.file, &d.path)?;
             let stat = d.file.stat()?;
             crate::permissions::times(&c.process.credentials, &stat, touch, set)?;
             return set_descriptor_times(c, &d, &d.file, &stat, atime, mtime).map(|()| 0);
@@ -5014,7 +5024,7 @@ fn chown_file(
         let (uid, gid) = owner_ids(c, uid, gid)?;
         return change_generated_file(c, path, false, Change::Owner(uid, gid));
     }
-    crate::permissions::want_write(c.files, path, false)?;
+    crate::permissions::want_write_held(c.files, &**file, path)?;
     let stat = file.stat()?;
     let (uid, gid) = owner_ids(c, uid, gid)?;
     let keeps_sgid = crate::permissions::chown(&c.process.credentials, &stat, uid, gid)?;
@@ -5042,7 +5052,7 @@ fn chown_path(
     uid: u64,
     gid: u64,
 ) -> Result<u64, Errno> {
-    match reached_inode(c, path, follow)? {
+    match reached_to_change(c, path, follow, reached_inode)? {
         Some(Followed::Path { path, follow }) => return chown_path(c, &path, follow, uid, gid),
         Some(Followed::File(d)) => return chown_file(c, &d.file, &d.path, uid, gid),
         None => {}
@@ -5081,7 +5091,7 @@ fn fchmodat2(c: &Context<'_>, a: [u64; 6]) -> Result<u64, Errno> {
             if let Some(changed) = change_open(c, &d.path, Change::Mode(a[2] as u32)) {
                 return changed;
             }
-            crate::permissions::want_write(c.files, &d.path, false)?;
+            crate::permissions::want_write_held(c.files, &*d.file, &d.path)?;
             let mode =
                 crate::permissions::chmod(&c.process.credentials, &d.file.stat()?, a[2] as u32)?;
             d.file.set_mode(mode)?;
@@ -5097,7 +5107,7 @@ fn fchmodat2(c: &Context<'_>, a: [u64; 6]) -> Result<u64, Errno> {
     } else {
         let follow = a[3] & AT_SYMLINK_NOFOLLOW == 0;
         let (p, _) = lookup_linked(c, a[0], raw, follow)?;
-        if let Some(target) = reached_inode(c, &p, follow)? {
+        if let Some(target) = reached_to_change(c, &p, follow, reached_inode)? {
             return chmod_followed(c, target, a[2] as u32);
         }
         if let Some(changed) = change_generated(c, &p, follow, Change::Mode(a[2] as u32)) {
@@ -5586,7 +5596,7 @@ fn chmod_followed(c: &Context<'_>, target: Followed, mode: u32) -> Result<u64, E
             if let Some(changed) = change_open(c, &d.path, Change::Mode(mode)) {
                 return changed;
             }
-            crate::permissions::want_write(c.files, &d.path, false)?;
+            crate::permissions::want_write_held(c.files, &*d.file, &d.path)?;
             let mode = crate::permissions::chmod(creds, &d.file.stat()?, mode)?;
             d.file.set_mode(mode)?;
             fifo_node_takes_attributes(c, &d.file, &d.path);
@@ -10097,7 +10107,7 @@ pub(crate) fn run(c: &mut Context<'_>, n: u64, a: [u64; 6]) -> Result<u64, Errno
                         crate::permissions::truncate(
                             &c.process.credentials,
                             &d.file.stat()?,
-                            || crate::permissions::want_write(c.files, &d.path, false),
+                            || crate::permissions::want_write_held(c.files, &*d.file, &d.path),
                         )?;
                         crate::leases::breaking(c, 1, |_| {
                             crate::inotify::unnoticed(|| d.file.reopen(1))
@@ -10656,7 +10666,7 @@ pub(crate) fn run(c: &mut Context<'_>, n: u64, a: [u64; 6]) -> Result<u64, Errno
                 (looked_up_linked(c, a[0], a[1], true)?, a[2])
             };
             let (p, found) = p;
-            if let Some(target) = reached_inode(c, &p, true)? {
+            if let Some(target) = reached_to_change(c, &p, true, reached_inode)? {
                 return chmod_followed(c, target, mode as u32);
             }
             if let Some(changed) = change_generated(c, &p, true, Change::Mode(mode as u32)) {
@@ -10679,7 +10689,7 @@ pub(crate) fn run(c: &mut Context<'_>, n: u64, a: [u64; 6]) -> Result<u64, Errno
             if let Some(changed) = change_open(c, &path, Change::Mode(a[1] as u32)) {
                 return changed;
             }
-            crate::permissions::want_write(c.files, &path, false)?;
+            crate::permissions::want_write_held(c.files, &*file, &path)?;
             let mode =
                 crate::permissions::chmod(&c.process.credentials, &file.stat()?, a[1] as u32)?;
             file.set_mode(mode)?;
@@ -11199,6 +11209,12 @@ impl FileHandle for LinkPath {
     fn as_any(&self) -> Option<&dyn std::any::Any> {
         Some(self)
     }
+    fn mount_held(&self) -> Option<u64> {
+        self.itself.as_ref()?.mount_held()
+    }
+    fn mount_flags(&self) -> Option<u32> {
+        self.itself.as_ref()?.mount_flags()
+    }
     fn read(&self, _: &mut [u8]) -> Result<usize, Errno> {
         Err(Errno::EBADF)
     }
@@ -11353,6 +11369,12 @@ impl FileHandle for PathOnly {
             Shown::Stat(_) => None,
         }
     }
+    fn mount_flags(&self) -> Option<u32> {
+        match &self.file {
+            Shown::File(file) => file.mount_flags(),
+            Shown::Stat(_) => None,
+        }
+    }
     fn out_of_mount(&self) -> bool {
         match &self.file {
             Shown::File(file) => file.out_of_mount(),
@@ -11469,6 +11491,12 @@ impl FileHandle for DetachedRoot {
     }
     fn mount_device(&self) -> Option<u64> {
         self.file.mount_device()
+    }
+    fn mount_held(&self) -> Option<u64> {
+        self.file.mount_held()
+    }
+    fn mount_flags(&self) -> Option<u32> {
+        self.file.mount_flags()
     }
     fn out_of_mount(&self) -> bool {
         true
@@ -15488,6 +15516,33 @@ pub(crate) fn new_socket_name(c: &Context<'_>, raw: Vec<u8>) -> Result<(Vec<u8>,
         Some(error) => Err(error),
         None => Ok((raw, p)),
     }
+}
+/// What `reach`, [`reached`] or [`reached_inode`], gives a call that changes
+/// the file's mode, owner or times. A link in `/proc/self/fd` leads to a
+/// descriptor whose name another mount may show: `EROFS` when its own mount
+/// is read-only, and its file through the descriptor when only the other one
+/// is. The descriptor is looked up first, as `reach` may enter another proc
+/// file system, whose `self` is not the caller's.
+fn reached_to_change(
+    c: &Context<'_>,
+    p: &[u8],
+    follow: bool,
+    reach: fn(&Context<'_>, &[u8], bool) -> Result<Option<Followed>, Errno>,
+) -> Result<Option<Followed>, Errno> {
+    let held = linked_descriptor(c, p).ok().flatten();
+    let target = reach(c, p, follow)?;
+    if let Some(Followed::Path { path, follow }) = &target
+        && let Some(d) = held
+        && let Some(own) = crate::permissions::held_read_only(&*d.file, &d.path)
+    {
+        if own {
+            return Err(Errno(30));
+        }
+        if crate::permissions::want_write(c.files, path, *follow).is_err() {
+            return Ok(Some(Followed::File(d)));
+        }
+    }
+    Ok(target)
 }
 /// What a call that changes the file path `p` names reaches ([`followed`]),
 /// or the file of the queue a path in `/dev/mqueue` names, which no

@@ -742,10 +742,10 @@ impl PageCaches {
             opens
                 .values()
                 .filter_map(|(_, device, _)| match device {
-                    Device::Mount(_, _, place, pin, of) => Some((
+                    Device::Mount(_, _, place, on, of) => Some((
                         Arc::clone(place),
                         Opened::Description(Arc::clone(of)),
-                        pin.as_ref().map(paludarium_vfs::MountPin::unique),
+                        on.pin.as_ref().map(paludarium_vfs::MountPin::unique),
                     )),
                     Device::Fixed(_) => None,
                 })
@@ -1689,17 +1689,36 @@ impl paludarium_mmu::PageSource for FilePages {
     }
 }
 
+/// The mount a description is on.
+#[derive(Clone)]
+struct OnMount {
+    /// What keeps it in use while the description lasts, as Linux's `f_path`
+    /// holds it: none for one from start-up while no other mount is.
+    pin: Option<paludarium_vfs::MountPin>,
+    held: Option<paludarium_vfs::HeldMount>,
+}
+impl OnMount {
+    /// The one holding `path` in `fs`.
+    fn at(fs: &dyn FileSystem, path: &[u8]) -> Self {
+        let pin = fs.mount_pin(path);
+        let held = match &pin {
+            Some(pin) => Some(pin.mount()),
+            None => fs.held_mount(path),
+        };
+        Self { pin, held }
+    }
+}
+
 /// Where a file handle's device comes from.
 enum Device {
     /// The mount holding the path it was opened at: the file system, the
-    /// mount's device then, where the file is, what keeps the mount in
-    /// use while the description lasts (as Linux's `f_path` holds it), and
-    /// the file system whole, whose names a root of it (`chroot`) shares.
+    /// mount's device then, where the file is, the mount, and the file
+    /// system whole, whose names a root of it (`chroot`) shares.
     Mount(
         Arc<dyn FileSystem>,
         u64,
         Arc<Mutex<Place>>,
-        Option<paludarium_vfs::MountPin>,
+        OnMount,
         Arc<dyn FileSystem>,
     ),
     /// A device of its own (a memfd's).
@@ -1715,11 +1734,11 @@ impl Device {
     /// reopen), which shares its place.
     fn copy(&self) -> Device {
         match self {
-            Device::Mount(fs, device, place, pin, whole) => Device::Mount(
+            Device::Mount(fs, device, place, on, whole) => Device::Mount(
                 Arc::clone(fs),
                 *device,
                 Arc::clone(place),
-                pin.clone(),
+                on.clone(),
                 Arc::clone(whole),
             ),
             Device::Fixed(device) => Device::Fixed(*device),
@@ -1917,6 +1936,13 @@ impl CoherentFile {
                 ),
             );
     }
+    /// The mount it was opened on.
+    fn held_mount(&self) -> Option<&paludarium_vfs::HeldMount> {
+        match &self.device {
+            Device::Mount(_, _, _, on, _) => on.held.as_ref(),
+            Device::Fixed(_) => None,
+        }
+    }
     /// The file's key, as `stat` names it, or none for a file that is not
     /// regular.
     pub(crate) fn key(&self) -> Option<Key> {
@@ -1951,7 +1977,12 @@ impl CoherentFile {
                     .unwrap_or_else(PoisonError::into_inner)
                     .path
                     .clone();
-                if fs.read_only(&path, true).mount {
+                let own = self.mount_flags();
+                let read_only = own.map_or_else(
+                    || fs.read_only(&path, true).mount,
+                    |flags| flags & paludarium_vfs::mount_flags::READONLY != 0,
+                );
+                if read_only {
                     return Err(EROFS);
                 }
                 self.writer = fs.mount_writer(&path, true);
@@ -2168,17 +2199,11 @@ impl FileHandle for CoherentFile {
             Device::Fixed(_) => self.inner.guest_path_hint(),
         }
     }
-    fn mount_from_start(&self) -> Option<u64> {
-        match &self.device {
-            Device::Mount(fs, device, _, None, _) => fs.mount_from_start(*device),
-            Device::Mount(..) | Device::Fixed(_) => None,
-        }
-    }
     fn mount_held(&self) -> Option<u64> {
-        match &self.device {
-            Device::Mount(_, _, _, pin, _) => pin.as_ref().map(paludarium_vfs::MountPin::id),
-            Device::Fixed(_) => None,
-        }
+        self.held_mount().map(paludarium_vfs::HeldMount::id)
+    }
+    fn mount_flags(&self) -> Option<u32> {
+        self.held_mount().map(paludarium_vfs::HeldMount::flags)
     }
     fn mount_device(&self) -> Option<u64> {
         match &self.device {
@@ -2483,6 +2508,9 @@ impl FileSystem for CoherentFs {
     fn mount_unique(&self, path: &[u8]) -> Option<u64> {
         self.inner.mount_unique(path)
     }
+    fn held_mount(&self, path: &[u8]) -> Option<paludarium_vfs::HeldMount> {
+        self.inner.held_mount(path)
+    }
     fn mount_writer(&self, path: &[u8], follow: bool) -> Option<paludarium_vfs::MountPin> {
         self.inner.mount_writer(path, follow)
     }
@@ -2624,7 +2652,7 @@ impl HostFs for CoherentFs {
                 Arc::clone(&self.inner),
                 self.inner.device(path),
                 Arc::new(Mutex::new(Place::opened_at(&self.inner, path))),
-                self.inner.mount_pin(path),
+                OnMount::at(&*self.inner, path),
                 Arc::clone(&self.whole),
             ),
             key: OnceLock::new(),
@@ -2728,7 +2756,7 @@ impl HostFs for CoherentFs {
                 Arc::clone(&self.inner),
                 self.inner.device(dir),
                 Arc::new(Mutex::new(place)),
-                self.inner.mount_pin(dir),
+                OnMount::at(&*self.inner, dir),
                 Arc::clone(&self.whole),
             ),
             key: OnceLock::new(),
@@ -3017,7 +3045,7 @@ mod tests {
                 Arc::clone(&fs),
                 fs.device(at),
                 Arc::new(Mutex::new(Place::opened_at(&fs, at))),
-                None,
+                OnMount::at(&*fs, at),
                 Arc::clone(&fs),
             );
             let opened = reopened(&once, &device, 0);

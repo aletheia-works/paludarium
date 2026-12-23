@@ -1,0 +1,138 @@
+//! The mount an open file goes by, which is the one it was opened on wherever
+//! that is by now. The expected results are Linux 7.4's.
+#![allow(clippy::unwrap_used, clippy::panic)]
+use crate::nosymfollow_tests::Env;
+use paludarium_types::GuestAddr;
+
+const TIMES: u64 = 0x60_5000;
+const OPEN: u64 = 2;
+const MMAP: u64 = 9;
+const MKDIR: u64 = 83;
+const UNLINK: u64 = 87;
+const CHMOD: u64 = 90;
+const FCHMOD: u64 = 91;
+const CHOWN: u64 = 92;
+const FCHOWN: u64 = 93;
+const MKNOD: u64 = 133;
+const MOUNT: u64 = 165;
+const UMOUNT2: u64 = 166;
+const FCHOWNAT: u64 = 260;
+const UNSHARE: u64 = 272;
+const UTIMENSAT: u64 = 280;
+const FCHMODAT2: u64 = 452;
+const MS_RDONLY: u64 = 1;
+const MS_NOEXEC: u64 = 8;
+const MS_REMOUNT: u64 = 32;
+const MS_BIND: u64 = 4096;
+const MNT_DETACH: u64 = 2;
+const CLONE_NEWNS: u64 = 0x2_0000;
+const O_PATH: u64 = 0o10000000;
+const O_NONBLOCK: u64 = 0o4000;
+const AT_EMPTY_PATH: u64 = 0x1000;
+const EROFS: i64 = -30;
+const EPERM: i64 = -1;
+
+/// A tmpfs on `/tmp/a`, and an empty `/tmp/b`.
+fn made() -> Env {
+    let mut e = Env::new();
+    for dir in ["/tmp/a", "/tmp/b"] {
+        assert_eq!(e.on(MKDIR, dir, [0o755, 0]), 0);
+    }
+    let (at, kind) = (e.put(0, "/tmp/a"), e.put(1, "tmpfs"));
+    assert_eq!(e.call(MOUNT, [kind, at, kind, 0, 0]), 0);
+    e
+}
+/// Binds `from` on `/tmp/b`, unless it is empty, whose mount then has `flags`.
+fn bind(e: &mut Env, from: &str, flags: u64) {
+    let at = e.put(1, "/tmp/b");
+    if !from.is_empty() {
+        let from = e.put(0, from);
+        assert_eq!(e.call(MOUNT, [from, at, 0, MS_BIND, 0]), 0);
+    }
+    let flags = MS_REMOUNT | MS_BIND | flags;
+    assert_eq!(e.call(MOUNT, [0, at, 0, flags, 0]), 0);
+}
+/// Where the mount of a file opened on `/tmp/b` is once `place` ran, and
+/// whether its flag counts.
+const WAYS: [(&str, bool); 6] = [
+    ("there", true),
+    ("set since", true),
+    ("detached", true),
+    ("covered by one set", false),
+    ("covered by one not set", true),
+    ("another namespace's is set", false),
+];
+/// Mounts `/tmp/b` for [`WAYS`]'s `way`.
+fn before(e: &mut Env, way: &str, flag: u64) {
+    let first = matches!(way, "there" | "detached" | "covered by one not set");
+    bind(e, "/tmp/a", if first { flag } else { 0 });
+}
+fn place(e: &mut Env, way: &str, flag: u64) {
+    match way {
+        "set since" => bind(e, "", flag),
+        "detached" => assert_eq!(e.on(UMOUNT2, "/tmp/b", [MNT_DETACH, 0]), 0),
+        "covered by one set" => bind(e, "/tmp/a", flag),
+        "covered by one not set" => bind(e, "/tmp/a", 0),
+        "another namespace's is set" => {
+            assert_eq!(e.call(UNSHARE, [CLONE_NEWNS, 0, 0, 0, 0]), 0);
+            bind(e, "", flag);
+        }
+        _ => {}
+    }
+}
+fn opened(e: &mut Env, path: &str, flags: u64) -> u64 {
+    let fd = e.on(OPEN, path, [flags, 0]);
+    u64::try_from(fd).unwrap_or_else(|_| panic!("{path}: {fd}"))
+}
+
+#[test]
+fn a_descriptors_file_changes_as_its_own_mount_allows() {
+    for (way, read_only) in WAYS {
+        for (kind, removed) in [(0o100644, false), (0o010644, false), (0o100644, true)] {
+            let mut e = made();
+            assert_eq!(e.on(MKNOD, "/tmp/a/f", [kind, 0]), 0);
+            before(&mut e, way, MS_RDONLY);
+            let open = opened(&mut e, "/tmp/b/f", O_NONBLOCK);
+            let path = opened(&mut e, "/tmp/b/f", O_PATH);
+            if removed {
+                assert_eq!(e.on(UNLINK, "/tmp/a/f", [0, 0]), 0);
+            }
+            place(&mut e, way, MS_RDONLY);
+            let times = [7u64, 0, 8, 0].map(u64::to_le_bytes).concat();
+            e.m.write(GuestAddr(TIMES), &times).unwrap();
+            let none = e.put(0, "");
+            let link = e.put(1, &format!("/proc/self/fd/{path}"));
+            let here = (-100i64) as u64;
+            for (n, a) in [
+                (FCHMOD, [open, 0o600, 0, 0, 0]),
+                (FCHOWN, [open, 1, 2, 0, 0]),
+                (UTIMENSAT, [open, 0, TIMES, 0, 0]),
+                (FCHMODAT2, [path, none, 0o600, AT_EMPTY_PATH, 0]),
+                (FCHOWNAT, [path, none, 1, 2, AT_EMPTY_PATH]),
+                (UTIMENSAT, [path, none, TIMES, AT_EMPTY_PATH, 0]),
+                (CHMOD, [link, 0o600, 0, 0, 0]),
+                (CHOWN, [link, 1, 2, 0, 0]),
+                (UTIMENSAT, [here, link, TIMES, 0, 0]),
+            ] {
+                let expected = if read_only { EROFS } else { 0 };
+                assert_eq!(e.call(n, a), expected, "{way} {kind:o} {removed} {n}");
+            }
+        }
+    }
+}
+
+#[test]
+fn a_file_maps_to_run_as_its_own_mount_allows() {
+    const READ_EXEC: u64 = 5;
+    const MAP_PRIVATE: u64 = 2;
+    for (way, noexec) in WAYS {
+        let mut e = made();
+        assert_eq!(e.on(MKNOD, "/tmp/a/f", [0o100755, 0]), 0);
+        before(&mut e, way, MS_NOEXEC);
+        let fd = opened(&mut e, "/tmp/b/f", 0);
+        place(&mut e, way, MS_NOEXEC);
+        let mapped = e.call(MMAP, [0, 4096, READ_EXEC, MAP_PRIVATE, fd]);
+        assert_eq!(mapped == EPERM, noexec, "{way}: {mapped:x}");
+        assert!(noexec || mapped > 0, "{way}: {mapped:x}");
+    }
+}

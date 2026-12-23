@@ -281,10 +281,9 @@ pub trait FileSystem: HostFs {
     fn mount_unique(&self, _path: &[u8]) -> Option<u64> {
         None
     }
-    /// The number of the mount of `device` from start-up in this mount
-    /// namespace, which was made before every bind mount of its files; none
-    /// once it is gone.
-    fn mount_from_start(&self, _device: u64) -> Option<u64> {
+    /// The mount holding `path`, for a file opened there: none where there
+    /// are no mounts.
+    fn held_mount(&self, _path: &[u8]) -> Option<HeldMount> {
         None
     }
     /// `statfs`'s `f_flags` for `path`: `ST_VALID`, and `ST_RELATIME` as
@@ -845,10 +844,10 @@ pub use mount::MountedFs;
 mod namespace;
 pub use namespace::{
     Along, CommonFlags, Departure, EndHook, Escape, FIRST_NAMESPACE_ID, GeneratedAt,
-    GeneratedBacking, GeneratedSource, GeneratedSuper, InUse, Kept, Leaving, MemoryAt, MountChange,
-    MountHook, MountPin, MountTable, NamespacedFs, NewTmpfs, Place, Propagation, Reach,
-    ReleaseHook, ST_OF_SUPERBLOCK, Settings, Show, Showing, Shown, Staying, SuperblockHook, Target,
-    UNIQUE_OFFSET, WeakGeneratedSuper, keeping_expiry, mount_flags, next_namespace_id,
+    GeneratedBacking, GeneratedSource, GeneratedSuper, HeldMount, InUse, Kept, Leaving, MemoryAt,
+    MountChange, MountHook, MountPin, MountTable, NamespacedFs, NewTmpfs, Place, Propagation,
+    Reach, ReleaseHook, ST_OF_SUPERBLOCK, Settings, Show, Showing, Shown, Staying, SuperblockHook,
+    Target, UNIQUE_OFFSET, WeakGeneratedSuper, keeping_expiry, mount_flags, next_namespace_id,
 };
 
 mod open_file;

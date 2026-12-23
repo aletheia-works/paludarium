@@ -156,6 +156,8 @@ pub(crate) struct Closing {
     /// handle, which tells its events where its own dentry is, or with no
     /// place when it has none.
     file: Option<Arc<dyn FileHandle>>,
+    /// For a FIFO, the mount it was opened on.
+    mount: Option<paludarium_vfs::HeldMount>,
     device: u64,
     node: FileStat,
     writing: bool,
@@ -216,14 +218,24 @@ impl Closing {
         {
             node = now;
         }
-        Some(Self::open_at(
+        let again = Self::open_at(
             caches,
             &self.fs,
             Arc::clone(&self.place),
             self.device,
             &node,
             flags,
-        ))
+        );
+        Some(again.on(self.mount.clone()))
+    }
+    /// This open, of a FIFO on `mount`.
+    pub(crate) fn on(mut self, mount: Option<paludarium_vfs::HeldMount>) -> Self {
+        self.mount = mount;
+        self
+    }
+    /// The mount the FIFO was opened on.
+    pub(crate) fn mount(&self) -> Option<&paludarium_vfs::HeldMount> {
+        self.mount.as_ref()
     }
     /// Tells the watches of exec's open of `file`, which only a descriptor
     /// holds, on `device` with the status `node` (`do_open_execat` of the
@@ -359,6 +371,7 @@ impl Closing {
             fs: Arc::clone(fs),
             place,
             file: None,
+            mount: None,
             device,
             node: *node,
             writing: flags & 3 != 0,

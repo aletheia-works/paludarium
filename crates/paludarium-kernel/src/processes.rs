@@ -7900,8 +7900,7 @@ impl HeldFile {
         let Some(path) = &self.removed else {
             return false;
         };
-        let mount = self.file.mount_held();
-        let on = match mount.or_else(|| self.file.mount_from_start()) {
+        let on = match self.file.mount_held() {
             Some(mount) => files.namespaced().target_attached(mount),
             None if self.file.mount_device().is_some() => None,
             None => return may_suid(files, creds, path),
@@ -8340,7 +8339,7 @@ fn check_held(
     }
     // A removed file is still on its mount (`path_noexec`).
     if let Some(path) = removed
-        && crate::files::mount_says(files, path, crate::files::ST_NOEXEC)
+        && crate::files::runs_nothing(files, &**file, path)
     {
         return Err(Errno::EACCES);
     }

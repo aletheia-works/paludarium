@@ -157,6 +157,30 @@ pub(crate) fn want_write(files: &Files, path: &[u8], follow: bool) -> Result<(),
     }
     Err(EROFS)
 }
+/// [`want_write`] for the file a descriptor opened at `path` holds: of the
+/// mount it was opened on, wherever that is now, not of the one its path
+/// leads to.
+pub(crate) fn want_write_held(
+    files: &Files,
+    file: &dyn paludarium_host::FileHandle,
+    path: &[u8],
+) -> Result<(), Errno> {
+    match held_read_only(file, path) {
+        Some(true) => Err(EROFS),
+        Some(false) => Ok(()),
+        None => want_write(files, path, false),
+    }
+}
+/// Whether the mount `file` was opened on, at `path`, is read-only: none for
+/// one that does not know its mount, and for one of the kernel's own files,
+/// whose mount its path gives.
+pub(crate) fn held_read_only(file: &dyn paludarium_host::FileHandle, path: &[u8]) -> Option<bool> {
+    if crate::files::Generated::of(path).kernels() {
+        return None;
+    }
+    let flags = file.mount_flags()?;
+    Some(flags & paludarium_vfs::mount_flags::READONLY != 0)
+}
 /// `mnt_want_write` of the mount of the directory holding the last name of
 /// `raw` from `dir`, as `unlink`, `rmdir` and `rename` take it once the
 /// directory is found and the name is one (`filename_parentat`): before

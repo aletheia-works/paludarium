@@ -83,6 +83,7 @@ pub(crate) fn open(
     // other end, until the kernel keeps its open of it
     // ([`crate::page_cache::PageCaches::looked_up`]).
     let _lookup = c.files.caches.looked_up(key, node);
+    let mount = c.files.fs().held_mount(path);
     let description = join(c, path, key, node, flags)?;
     if let Some(closing) = crate::inotify::Closing::opened(
         &c.files.caches,
@@ -93,7 +94,7 @@ pub(crate) fn open(
         node,
         flags,
     ) {
-        description.notify_close(closing);
+        description.notify_close(closing.on(mount));
     }
     Ok(description)
 }

@@ -1110,6 +1110,12 @@ impl FileHandle for PipeEnd {
     fn as_any(&self) -> Option<&dyn std::any::Any> {
         Some(self)
     }
+    fn mount_held(&self) -> Option<u64> {
+        Some(self.closing()?.mount()?.id())
+    }
+    fn mount_flags(&self) -> Option<u32> {
+        Some(self.closing()?.mount()?.flags())
+    }
     /// Its end's wake-ups; for a description of both ends, input as the
     /// read end wakes and output as the write end does, as its readiness
     /// takes them.

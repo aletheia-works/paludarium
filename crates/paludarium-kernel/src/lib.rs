@@ -115,6 +115,8 @@ mod nproc;
 mod nsfs;
 #[cfg(test)]
 mod nsfs_tests;
+#[cfg(test)]
+mod own_mount_tests;
 mod page_cache;
 mod pagemap_scan;
 mod perf;

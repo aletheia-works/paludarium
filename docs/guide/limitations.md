@@ -2244,11 +2244,15 @@ still follow 7.0 and are moving to master
   A remount of a mount from start-up changes only its superblock's common
   flags: a `hostfs` one takes no option but the common ones
   (`EINVAL`), and the root's tmpfs options are checked but keep nothing.
-  A descriptor's mount, for `EROFS` of `fchmod`, `fchown`, `futimens`,
-  `fsetxattr` and the like, is found by the path it was opened at, and for
-  `noexec` of `mmap` by where its file now is, so a remount or a mount on
-  that path since the open counts, where Linux's keeps the file's own
-  mount.
+  `fchmod`, `fchown`, `futimens` and their calls by a link in
+  `/proc/self/fd` ask the mount the file was opened on for `EROFS`, and
+  `mmap` asks it for `noexec`, wherever that mount is now, as Linux does. The
+  other calls find a descriptor's mount by the path it was opened at, or by
+  where the file now is, so a remount or a mount on that path since the open
+  counts, where Linux's keep the file's own mount: `fsetxattr`,
+  `fremovexattr`, `FS_IOC_SETFLAGS` and `fstatfs` by a descriptor, and an
+  open, `truncate`, `access` or an exec by a link in `/proc/self/fd` to a file
+  that still has a name there. This is being implemented.
   `MNT_EXPIRE`'s mark is cleared by a lookup that ends on the mount and by
   the close of a file on it, but not by a lookup that only passes through
   it, as Linux's every `mntput` does.

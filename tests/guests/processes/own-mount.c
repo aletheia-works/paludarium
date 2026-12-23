@@ -1,0 +1,195 @@
+/* The mount an open file goes by is the one it was opened on, wherever that is
+ * by now: for a change of its mode, owner and times by its descriptor and by
+ * the link in /proc/self/fd, for a mapping that may run, and for running it. */
+#define _GNU_SOURCE
+#include <errno.h>
+#include <fcntl.h>
+#include <sched.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/mman.h>
+#include <sys/mount.h>
+#include <sys/stat.h>
+#include <sys/syscall.h>
+#include <sys/wait.h>
+#include <unistd.h>
+
+static void check(const char *what, int failed) {
+    if (failed) printf("%s: %d\n", what, errno);
+}
+/* The bind mount at at, or one made there of from, with flags. */
+static void bind_with(const char *from, const char *at, unsigned long flags) {
+    if (from) check("bind", mount(from, at, NULL, MS_BIND, NULL));
+    check("remount", mount(NULL, at, NULL, MS_REMOUNT | MS_BIND | flags, NULL));
+}
+
+/* Where the mount a file was opened on is, and which mounts have the flag. */
+enum way { THERE, SINCE, DETACHED, COVERED, UNCOVERED, COPIED, COPY_ONLY, MOVED, PIVOTED, WAYS };
+static const char *const ways[WAYS] = {
+    [THERE] = "set",
+    [SINCE] = "set since",
+    [DETACHED] = "set, detached",
+    [COVERED] = "covered by one set",
+    [UNCOVERED] = "set, covered by one not set",
+    [COPIED] = "set, in a new namespace not set",
+    [COPY_ONLY] = "in a new namespace set",
+    [MOVED] = "set, moved",
+    [PIVOTED] = "the old root, set, detached",
+};
+/* The mount the file is opened on, which "a" is another of. */
+static const char *at_first(enum way way) { return way == PIVOTED ? "/" : "b"; }
+static int set_at_first(enum way way) {
+    return way != SINCE && way != COVERED && way != COPY_ONLY && way != PIVOTED;
+}
+static void before(enum way way, unsigned long flag) {
+    if (way != PIVOTED) bind_with("a", "b", set_at_first(way) ? flag : 0);
+}
+static void after(enum way way, unsigned long flag) {
+    switch (way) {
+    case SINCE: bind_with(NULL, "b", flag); break;
+    case DETACHED: check("detach", umount2("b", MNT_DETACH)); break;
+    case COVERED: bind_with("a", "b", flag); break;
+    case UNCOVERED: bind_with("a", "b", 0); break;
+    case COPIED:
+        check("unshare", unshare(CLONE_NEWNS));
+        bind_with(NULL, "b", 0);
+        break;
+    case COPY_ONLY:
+        check("unshare", unshare(CLONE_NEWNS));
+        bind_with(NULL, "b", flag);
+        break;
+    case MOVED: check("move", mount("b", "c", NULL, MS_MOVE, NULL)); break;
+    case PIVOTED:
+        check("tmpfs", mount("t", "c", "tmpfs", 0, NULL));
+        check("mkdir", mkdir("c/old", 0755) || mkdir("c/proc", 0755));
+        check("proc", mount("/proc", "c/proc", NULL, MS_BIND | MS_REC, NULL));
+        check("pivot_root", (int)syscall(SYS_pivot_root, "c", "c/old") || chdir("/"));
+        bind_with(NULL, "/old", flag);
+        check("detach", umount2("/old", MNT_DETACH));
+        break;
+    default: break;
+    }
+}
+
+enum kind { FILE_, FOLDER, FIFO, REMOVED, UNNAMED, KINDS };
+static const char *const kinds[KINDS] = {
+    [FILE_] = "a file",
+    [FOLDER] = "a folder",
+    [FIFO] = "a fifo",
+    [REMOVED] = "a removed file",
+    [UNNAMED] = "an unnamed file",
+};
+static void changed(enum way way, enum kind kind) {
+    char name[80] = "a/f", path[100];
+    /* The old root has a file of its own there, which goes with the end. */
+    if (way == PIVOTED) snprintf(name, sizeof name, "/own-mount-%d", (int)getpid());
+    if (kind == FOLDER) {
+        check("mkdir", mkdir(name, 0755));
+    } else if (kind == FIFO) {
+        check("mkfifo", mkfifo(name, 0644));
+    } else if (kind != UNNAMED) {
+        check("make", close(open(name, O_RDWR | O_CREAT | O_EXCL, 0644)));
+    }
+    before(way, kind == UNNAMED ? 0 : MS_RDONLY);
+    snprintf(path, sizeof path, "%s/%s", at_first(way), way == PIVOTED ? name + 1 : "f");
+    int fd, only;
+    if (kind == UNNAMED) {
+        /* Without a writer, for which the mount could not be read-only. */
+        char link[40];
+        int writer = open(at_first(way), O_TMPFILE | O_WRONLY, 0644);
+        check("unnamed", writer < 0);
+        snprintf(link, sizeof link, "/proc/self/fd/%d", writer);
+        fd = open(link, O_RDONLY);
+        only = open(link, O_PATH);
+        close(writer);
+        if (set_at_first(way)) bind_with(NULL, "b", MS_RDONLY);
+    } else {
+        fd = open(path, O_RDONLY | O_NONBLOCK);
+        only = open(path, O_PATH);
+    }
+    check("open", fd < 0 || only < 0);
+    if (kind == REMOVED || (way == PIVOTED && kind != UNNAMED)) {
+        check("remove", kind == FOLDER ? rmdir(name) : unlink(name));
+    }
+    after(way, MS_RDONLY);
+    const struct timespec times[2] = {{7, 0}, {8, 0}};
+    int mode = fchmod(fd, 0640) ? errno : 0;
+    int owner = fchown(fd, 3, 4) ? errno : 0;
+    int time = futimens(fd, times) ? errno : 0;
+    printf("read-only, %s, %s: %d %d %d", ways[way], kinds[kind], mode, owner, time);
+    mode = syscall(452, only, "", 0600, AT_EMPTY_PATH) ? errno : 0;
+    owner = fchownat(only, "", 1, 2, AT_EMPTY_PATH) ? errno : 0;
+    time = (int)syscall(SYS_utimensat, only, "", times, AT_EMPTY_PATH) ? errno : 0;
+    printf(", as a path %d %d %d", mode, owner, time);
+    char link[40];
+    snprintf(link, sizeof link, "/proc/self/fd/%d", only);
+    mode = chmod(link, 0604) ? errno : 0;
+    owner = chown(link, 5, 6) ? errno : 0;
+    time = utimensat(AT_FDCWD, link, times, 0) ? errno : 0;
+    struct stat s = {0};
+    fstat(fd, &s);
+    printf(", by the link %d %d %d, now %o %d %d %d\n", mode, owner, time, s.st_mode & 07777, (int)s.st_uid,
+           (int)s.st_gid, s.st_mtime == 8);
+}
+static void run(enum way way, enum kind kind) {
+    char name[80] = "a/f", path[100];
+    if (way == PIVOTED) snprintf(name, sizeof name, "/own-mount-%d", (int)getpid());
+    int made = open(name, O_RDWR | O_CREAT | O_EXCL, 0755);
+    /* A file of no kind that runs: ENOEXEC once it may. */
+    check("make", made < 0 || write(made, "none", 4) != 4 || fchmod(made, 0755) || close(made));
+    before(way, MS_NOEXEC);
+    snprintf(path, sizeof path, "%s/%s", at_first(way), way == PIVOTED ? name + 1 : "f");
+    int fd = open(path, O_RDONLY);
+    check("open", fd < 0);
+    if (kind == REMOVED || way == PIVOTED) check("remove", unlink(name));
+    after(way, MS_NOEXEC);
+    void *at = mmap(NULL, 4096, PROT_READ | PROT_EXEC, MAP_PRIVATE, fd, 0);
+    int mapped = at == MAP_FAILED ? errno : 0;
+    at = mmap(NULL, 4096, PROT_READ, MAP_PRIVATE, fd, 0);
+    int later = at == MAP_FAILED || mprotect(at, 4096, PROT_READ | PROT_EXEC) ? errno : 0;
+    printf("noexec, %s, %s: mapped %d, protected %d", ways[way], kinds[kind], mapped, later);
+    if (kind == REMOVED) {
+        char *none[] = {NULL};
+        syscall(SYS_execveat, fd, "", none, none, AT_EMPTY_PATH);
+        printf(", run %d", errno);
+    }
+    printf("\n");
+}
+/* Runs f(way, kind) in a mount namespace and a tmpfs of its own. */
+static void apart(void (*f)(enum way, enum kind), enum way way, enum kind kind) {
+    fflush(stdout);
+    pid_t pid = fork();
+    if (pid == 0) {
+        alarm(20);
+        check("unshare", unshare(CLONE_NEWNS));
+        check("tmpfs", mount("t", ".", "tmpfs", 0, NULL));
+        /* The tmpfs is over the folder this is in. */
+        char here[80];
+        check("folder", !getcwd(here, sizeof here) || chdir(here));
+        check("folders", mkdir("a", 0755) || mkdir("b", 0755) || mkdir("c", 0755));
+        f(way, kind);
+        fflush(stdout);
+        _exit(0);
+    }
+    int status = 0;
+    if (pid < 0 || waitpid(pid, &status, 0) != pid || status) printf("a child ended with %#x\n", (unsigned)status);
+}
+
+int main(void) {
+    char dir[] = "/tmp/own-mount-XXXXXX";
+    alarm(100);
+    umask(0);
+    if (unshare(CLONE_NEWNS) || mount(NULL, "/", NULL, MS_REC | MS_PRIVATE, NULL)) {
+        printf("no mount namespace: %d\n", errno);
+        return 1;
+    }
+    if (!mkdtemp(dir) || chdir(dir)) return 1;
+    for (int way = 0; way < WAYS; way++) {
+        for (int kind = 0; kind < KINDS; kind++) apart(changed, way, kind);
+        apart(run, way, FILE_);
+        apart(run, way, REMOVED);
+    }
+    if (chdir("/") || rmdir(dir)) printf("left something: %d\n", errno);
+    return 0;
+}

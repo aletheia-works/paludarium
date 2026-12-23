@@ -1432,7 +1432,7 @@ impl HostFs for NativeFs {
             .map(|l| l.lock().unwrap_or_else(PoisonError::into_inner));
         // `a` is in `b`, which is then not empty: Linux finds it first.
         #[cfg(not(target_os = "linux"))]
-        if a.strip_prefix(b).is_some_and(|rest| rest.starts_with(b"/")) {
+        if self.holds(b, a) {
             self.metadata(a, false)?;
             return Err(Errno(39)); // ENOTEMPTY
         }
@@ -1536,6 +1536,30 @@ impl HostFs for NativeFs {
 #[cfg(not(target_os = "linux"))]
 fn is_directory(stat: &FileStat) -> bool {
     stat.mode & 0o170_000 == 0o040_000
+}
+#[cfg(not(target_os = "linux"))]
+impl NativeFs {
+    /// Whether the name `p` is in the directory `directory` or in one below
+    /// it, wherever the links in its path lead.
+    fn holds(&self, directory: &[u8], p: &[u8]) -> bool {
+        let found = || {
+            if !is_directory(&self.metadata(directory, false)?) {
+                return Ok(false);
+            }
+            let directory = self.key(directory, false)?;
+            let p = path(p)?;
+            let above = p.parent().filter(|p| !p.as_os_str().is_empty());
+            let above = above.unwrap_or(Path::new("."));
+            let above = self.root.canonicalize(above).map_err(err)?;
+            Ok::<_, Errno>(above.ancestors().any(|above| {
+                !above.as_os_str().is_empty()
+                    && self
+                        .key(&bytes(above), false)
+                        .is_ok_and(|key| key == directory)
+            }))
+        };
+        found().unwrap_or(false)
+    }
 }
 #[cfg(target_os = "macos")]
 impl NativeFs {
@@ -2287,6 +2311,33 @@ mod files_tests {
         assert!(fs.metadata(b"f", false).is_err());
         fs.rename(b"new", b"link").unwrap();
         fs.unlink(b"link", false).unwrap();
+    }
+    /// Whether the renamed file is in the directory it would replace is told
+    /// by where the links on its way lead, not by the path.
+    #[cfg(unix)]
+    #[test]
+    fn a_rename_onto_a_directory_above_follows_the_links_on_the_way() {
+        let x = Fixture::new();
+        let fs = x.fs();
+        for directory in [&b"d"[..], b"d/in", b"beside"] {
+            fs.mkdir(directory, 0o755).unwrap();
+        }
+        for file in [&b"d/in/f"[..], b"beside/f"] {
+            fs.open(file, 66, 0o600).unwrap();
+        }
+        fs.symlink(b"../beside", b"d/jump").unwrap();
+        fs.symlink(b"../d/in", b"beside/back").unwrap();
+        for (from, out) in [
+            (&b"d/in/f"[..], Errno(39)),
+            (b"d/jump", Errno(39)),
+            (b"d/jump/f", Errno::EISDIR),
+            (b"beside/f", Errno::EISDIR),
+            (b"beside/back/f", Errno(39)),
+            (b"beside/back", Errno::EISDIR),
+            (b"d/in/none", Errno::ENOENT),
+        ] {
+            assert_eq!(fs.rename(from, b"d"), Err(out), "{}", from.escape_ascii());
+        }
     }
     /// A directory that lets nothing in it be removed is what Linux finds
     /// first, whatever the name is.

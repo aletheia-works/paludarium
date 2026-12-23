@@ -31471,3 +31471,51 @@ fn shared_memory_keeps_the_keyrings_of_the_credentials_it_was_made_with() {
     assert_eq!(f.ret(31, &[id, 0, 0]), 0);
     assert_eq!(makers.holders(), 1);
 }
+
+#[test]
+fn a_pin_of_a_files_page_keeps_its_cache_but_not_its_openers_keyrings() {
+    use syscalls::nr;
+    // Makes a memfd with MFD_ALLOW_SEALING, maps it and pins its page; its
+    // keyrings are no thread's afterwards.
+    fn made(f: &mut Fixture) -> (crate::keys::Keyrings, u64, u64, paludarium_mmu::Pinned) {
+        f.mem.write(GuestAddr(DATA), b"m\0").unwrap();
+        f.kernel.group.own_keyrings(1);
+        let keyrings = f.kernel.group.keyrings(1);
+        let fd = f.ret(319, &[DATA, 2]);
+        f.kernel.group.own_keyrings(1);
+        assert_eq!(f.ret(77, &[fd, 0x1000]), 0);
+        let at = f.ret(nr::MMAP, &[0, 0x1000, 3, 1, fd, 0]);
+        let pinned = f.mem.pin(GuestAddr(at), 8).unwrap();
+        (keyrings, fd, at, pinned)
+    }
+    let mut f = fixture();
+    let pread = |f: &mut Fixture, fd: u64| {
+        let mut bytes = [0; 6];
+        assert_eq!(f.ret(17, &[fd, DATA + 0x100, 6, 0]), 6);
+        f.mem.read(GuestAddr(DATA + 0x100), &mut bytes).unwrap();
+        bytes
+    };
+    let (_, fd, at, pinned) = made(&mut f);
+    assert_eq!(f.ret(nr::MUNMAP, &[at, 0x1000]), 0);
+    // What is stored through the pin is the file's, for reads and for a new
+    // mapping, and F_ADD_SEALS of F_SEAL_WRITE waits for the pin (EBUSY).
+    pinned.write(0, b"pinned");
+    assert_eq!(&pread(&mut f, fd), b"pinned");
+    let again = f.ret(nr::MMAP, &[0, 0x1000, 1, 1, fd, 0]);
+    pinned.write(0, b"stored");
+    let mut bytes = [0; 6];
+    f.mem.read(GuestAddr(again), &mut bytes).unwrap();
+    assert_eq!(&bytes, b"stored");
+    assert_eq!(f.ret(nr::MUNMAP, &[again, 0x1000]), 0);
+    assert_eq!(f.ret(72, &[fd, 1033, 8]), errno(Errno(16)));
+    pinned.write(0, b"ending");
+    drop(pinned);
+    assert_eq!(&pread(&mut f, fd), b"ending");
+    assert_eq!(f.ret(72, &[fd, 1033, 8]), 0);
+    // The pin does not hold the open file.
+    let (keyrings, fd, at, _pinned) = made(&mut f);
+    assert_eq!(f.ret(3, &[fd]), 0);
+    assert_eq!(keyrings.holders(), 2);
+    assert_eq!(f.ret(nr::MUNMAP, &[at, 0x1000]), 0);
+    assert_eq!(keyrings.holders(), 1);
+}

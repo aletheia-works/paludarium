@@ -1327,6 +1327,18 @@ static void pm_pinned(int ring) {
     /* IORING_UNREGISTER_BUFFERS. */
     printf("unregister: %ld\n", e(syscall(SYS_io_uring_register, ring, 1, NULL, 0)));
     pt_usage("unregistered");
+    int fd = (int)syscall(SYS_memfd_create, "m", 0);
+    if (fd < 0 || ftruncate(fd, 4096)) printf("memfd: %d\n", errno);
+    pm_step("a memfd made", 2);
+    at = pm_map(4096, MAP_SHARED, fd);
+    if (at == MAP_FAILED) return;
+    pm_registered(ring, "registered", at);
+    close(fd);
+    pt_settled("closed", 2);
+    munmap(at, 4096);
+    pt_settled("unmapped", 1);
+    printf("unregister: %ld\n", e(syscall(SYS_io_uring_register, ring, 1, NULL, 0)));
+    pt_usage("unregistered");
     int id = shmget(IPC_PRIVATE, 4096, IPC_CREAT | 0600);
     pm_step("a segment made", 2);
     at = shmat(id, NULL, 0);

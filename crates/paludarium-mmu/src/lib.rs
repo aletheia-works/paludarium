@@ -2280,16 +2280,19 @@ pub struct PinnedFrame {
     /// of. The memory itself, and with it the file it is of, does not live
     /// for a pin.
     shared: Option<SharedStores>,
+    /// What the memory's file keeps for a pin ([`PageSource::pinned`]).
+    _kept: Option<Arc<dyn std::any::Any + Send + Sync>>,
     /// The counters of the space that pinned it, for a private page.
     code: Arc<CodeCounters>,
 }
 
 impl PinnedFrame {
-    fn new(frame: Frame, shared: Option<SharedStores>, code: Arc<CodeCounters>) -> Self {
+    fn new(frame: Frame, shared: Option<&SharedPages>, code: Arc<CodeCounters>) -> Self {
         frame.pins.fetch_add(1, Ordering::Relaxed);
         PinnedFrame {
             frame,
-            shared,
+            shared: shared.map(SharedPages::stores),
+            _kept: shared.and_then(|pages| pages.source.as_ref()?.pinned()),
             code,
         }
     }
@@ -3115,6 +3118,12 @@ pub trait PageSource: Send + Sync {
     /// access reaches only the pages that are there.
     fn faults_remotely(&self) -> bool {
         true
+    }
+    /// What a pin of one of the pages keeps alive after the mapping: a page
+    /// cache, whose file does not have the pinned page's bytes until the cache
+    /// writes them back. It is not the open file, which a pin does not hold.
+    fn pinned(&self) -> Option<Arc<dyn std::any::Any + Send + Sync>> {
+        None
     }
     /// Whether the memory is a `memfd_secret` file's (Linux's
     /// `vma_is_secretmem`), whose pages the kernel may not reach: `get_user_pages`
@@ -4237,7 +4246,7 @@ impl AddressSpaceData {
             Err(fault) => return Some(Err(fault)),
         }
         let frame = Arc::clone(&lookup(&self.read_directory(), page)?.frame);
-        let shared = self.shared_at(page).map(|shared| shared.pages.stores());
+        let shared = self.shared_at(page).map(|shared| &shared.pages);
         Some(Ok(PinnedFrame::new(frame, shared, Arc::clone(&self.code))))
     }
     fn shared_at(&self, page: u64) -> Option<&SharedMapping> {

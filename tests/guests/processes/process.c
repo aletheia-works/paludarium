@@ -11558,6 +11558,25 @@ static int io_uring_transfers_case(void) {
         bufs[0] = (struct iovec){bad[i].base, bad[i].len};
         uring_show(bad[i].label, syscall(427, ut.fd, 0, bufs, 1));
     }
+    /* A memfd's page, mapped no longer: a read into the buffer is the
+       file's, and its writes cannot be sealed until the buffer goes. */
+    int from = memfd_create("from", 0), sealed = memfd_create("sealed", MFD_ALLOW_SEALING);
+    if (from < 0 || sealed < 0 || write(from, "stored", 6) != 6 || ftruncate(sealed, 4096)) return 91;
+    char *shown = mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_SHARED, sealed, 0);
+    if (shown == MAP_FAILED) return 91;
+    bufs[0] = (struct iovec){shown, 4096};
+    uring_show("register-memfd", syscall(427, ut.fd, 0, bufs, 1));
+    munmap(shown, 4096);
+    ut_entry(4, from, 0, shown, 6);
+    ut_run("read-fixed-memfd");
+    char stored[7] = "";
+    printf("memfd: %zd", pread(sealed, stored, 6, 0));
+    printf(" %s\n", stored);
+    uring_show("seal-pinned", fcntl(sealed, F_ADD_SEALS, F_SEAL_WRITE));
+    uring_show("unregister-memfd", syscall(427, ut.fd, 1, NULL, 0));
+    uring_show("seal-unpinned", fcntl(sealed, F_ADD_SEALS, F_SEAL_WRITE));
+    close(from);
+    close(sealed);
     bufs[0] = (struct iovec){page, 4096};
     bufs[1] = (struct iovec){page + 2 * 4096, 1};
     uring_show("register-second-bad", syscall(427, ut.fd, 0, bufs, 2));

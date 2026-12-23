@@ -1206,7 +1206,8 @@ pub(crate) struct FileCache {
     /// only while no later one is as small: the first one after a count is
     /// the smallest since ([`paludarium_mmu::PageSource::shrunk_since`]).
     shrinks: Mutex<Vec<(u64, u64)>>,
-    /// The mappings that may write, which `F_SEAL_WRITE` refuses to seal.
+    /// The mappings that may write, those whose pages something still pins
+    /// among them, which `F_SEAL_WRITE` refuses to seal.
     writable: AtomicUsize,
     /// The pages' generation when they were last written back: a store
     /// bumps it again after it marks its page dirty, so a store that a
@@ -1284,13 +1285,14 @@ impl FileCache {
             writer.get_or_insert_with(|| Arc::clone(file));
             self.writable.fetch_add(1, Ordering::SeqCst);
         }
-        let mapped = self.pages.with_owner(Arc::new(Mapped {
+        let mapped = Arc::new(Mapped {
             cache: Arc::clone(self),
             writable: may_write,
-        }));
+        });
         // Only a `memfd_secret` file's pages charge anything.
         let secret = charge.is_some();
-        Ok(mapped.with_source(FilePages::new(file, opened, self, secret, charge)))
+        let source = FilePages::new(file, opened, mapped, secret, charge);
+        Ok(self.pages.with_source(source))
     }
     /// The pages for a new private mapping of `file`, which keeps `opened`
     /// and reads them from the file on first touch.
@@ -1299,12 +1301,12 @@ impl FileCache {
         file: &Arc<dyn FileHandle>,
         opened: VmFile,
     ) -> SharedPages {
+        let mapped = Arc::new(Mapped {
+            cache: Arc::clone(self),
+            writable: false,
+        });
         self.pages
-            .with_owner(Arc::new(Mapped {
-                cache: Arc::clone(self),
-                writable: false,
-            }))
-            .with_source(FilePages::new(file, opened, self, false, None))
+            .with_source(FilePages::new(file, opened, mapped, false, None))
     }
     /// Whether a mapping that may write shows the cache.
     pub(crate) fn mapped_writable(&self) -> bool {
@@ -1390,7 +1392,9 @@ pub(crate) struct VmFile {
 pub(crate) struct FilePages {
     opened: VmFile,
     file: Arc<dyn FileHandle>,
-    cache: Arc<FileCache>,
+    /// The mapping's hold on the cache, which a pin of its pages keeps
+    /// too: `F_SEAL_WRITE` waits for that as well (`memfd_wait_for_pins`).
+    mapped: Arc<Mapped>,
     /// The file is a `memfd_secret` file, whose own handle `file` is not.
     secret: bool,
     /// What the pages of a `memfd_secret` file charge as faults bring
@@ -1399,17 +1403,17 @@ pub(crate) struct FilePages {
 }
 
 impl FilePages {
-    pub(crate) fn new(
+    fn new(
         file: &Arc<dyn FileHandle>,
         opened: VmFile,
-        cache: &Arc<FileCache>,
+        mapped: Arc<Mapped>,
         secret: bool,
         charge: Option<Arc<crate::memfd::SecretCharge>>,
     ) -> Arc<Self> {
         Arc::new(FilePages {
             opened,
             file: Arc::clone(file),
-            cache: Arc::clone(cache),
+            mapped,
             secret,
             charge,
         })
@@ -1421,20 +1425,24 @@ impl FilePages {
 }
 
 impl paludarium_mmu::PageSource for FilePages {
+    fn pinned(&self) -> Option<Arc<dyn std::any::Any + Send + Sync>> {
+        Some(Arc::clone(&self.mapped) as _)
+    }
     fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<usize, Errno> {
         self.file.read_at(offset, buf)
     }
     fn size(&self) -> Option<u64> {
-        Some(self.cache.size.get())
+        Some(self.mapped.cache.size.get())
     }
     fn shrinks(&self) -> u64 {
-        self.cache.size.shrinks()
+        self.mapped.cache.size.shrinks()
     }
     fn file_size(&self) -> Option<Arc<FileSize>> {
-        Some(Arc::clone(&self.cache.size))
+        Some(Arc::clone(&self.mapped.cache.size))
     }
     fn shrunk_since(&self, count: u64) -> Option<u64> {
         let shrinks = self
+            .mapped
             .cache
             .shrinks
             .lock()
@@ -1462,12 +1470,12 @@ impl paludarium_mmu::PageSource for FilePages {
         Some(name)
     }
     fn identity(&self) -> (u64, u64) {
-        self.cache.shown
+        self.mapped.cache.shown
     }
     /// Shared memory's is told apart by the memory, as every mapping of it
     /// is.
     fn futex_file(&self) -> bool {
-        !self.cache.in_place
+        !self.mapped.cache.in_place
     }
     fn open_file(&self) -> usize {
         Arc::as_ptr(&self.file).cast::<()>() as usize
@@ -1484,7 +1492,7 @@ impl paludarium_mmu::PageSource for FilePages {
             return charge.admit(offset);
         }
         !self.shmem()
-            || self.cache.pages.contains(offset)
+            || self.mapped.cache.pages.contains(offset)
             || self.file.fault(offset, fit.order, fit.advised).is_ok()
     }
     fn secret(&self) -> bool {
@@ -2774,7 +2782,11 @@ mod tests {
             let pages = cache
                 .map(&file, VmFile::default(), 0, 2 * PAGE_SIZE, false, None)
                 .unwrap();
-            let source = FilePages::new(&file, VmFile::default(), &cache, false, None);
+            let mapped = Arc::new(Mapped {
+                cache: Arc::clone(&cache),
+                writable: false,
+            });
+            let source = FilePages::new(&file, VmFile::default(), mapped, false, None);
             // A memfd's hole is not read ahead and is not held; another
             // file on a tmpfs is not shmem, read ahead whole, holding every
             // page.

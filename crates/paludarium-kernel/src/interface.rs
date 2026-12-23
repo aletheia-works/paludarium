@@ -1952,6 +1952,15 @@ impl Addresses {
             .filter(|n| n.timer && n.state & NUD_INCOMPLETE != 0)
             .map(|n| n.updated + 3 * SECOND)
     }
+    /// When the neighbour `ip` of the veth end `index` became as it is, if
+    /// it is valid and that was before `end`.
+    pub(crate) fn neigh_resolved(&self, index: i32, ip: IpAddr, end: u64) -> Option<u64> {
+        self.neighbours
+            .iter()
+            .find(|n| n.index == index && n.ip == ip && n.state & NUD_VALID != 0)
+            .map(|n| n.updated)
+            .filter(|&at| at < end)
+    }
     /// Whether the neighbour `ip` of the veth end `index` is valid.
     pub(crate) fn neigh_valid(&self, index: i32, ip: IpAddr) -> bool {
         self.neighbours

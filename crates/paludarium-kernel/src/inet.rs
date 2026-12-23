@@ -217,12 +217,16 @@ impl Fail {
         self.hop = None;
     }
     /// Its last SYN waits for `waits`' neighbour of the veth end `index`,
-    /// and fails with it; with none, for nothing.
+    /// and fails with it, or as its tries run out, if that comes first;
+    /// with none, for nothing.
     fn waits_for(&mut self, index: i32, waits: Option<(u64, IpAddr)>) {
         let Some((gives_up, hop)) = waits else {
             return self.waits_for_none();
         };
-        (self.at, self.error) = (gives_up, EHOSTUNREACH);
+        self.waits_for_none();
+        if gives_up < self.at {
+            (self.at, self.error) = (gives_up, EHOSTUNREACH);
+        }
         self.hop = Some((index, hop));
     }
     /// Its last SYN waits for no neighbour: no error comes for it, and
@@ -7197,66 +7201,85 @@ impl InetSocket {
             // an answer by its route then. What comes after the one that
             // goes next is that one's to count.
             let mut answered = false;
-            loop {
-                let until = fail.asks.as_ref().map_or(now, |asks| asks.at.min(now));
-                let timeout = fail.next_timeout().filter(|&at| at <= until);
-                let try_at = fail.next_try().filter(|&at| at <= now);
-                // A try comes with the timeout of its time.
-                if timeout.is_some_and(|at| try_at.is_none_or(|t| at <= t)) {
-                    fail.timeouts += 1;
-                    self.network.mib.tcp_ext(TcpExt::Timeouts, 1);
-                }
-                if try_at.is_none() {
-                    if timeout.is_none() {
-                        break;
-                    }
-                    continue;
-                }
-                fail.tries += 1;
-                let sent = match client.repath(&mut fail, &stream) {
-                    Tried::Answered => {
-                        answered = true;
-                        true
-                    }
-                    Tried::Lost | Tried::Unheard => true,
-                    Tried::Unsent => false,
-                };
-                self.network.mib.syn_sent_again(sent);
-                if answered {
-                    break;
-                }
-                if let Some((index, frame)) = fail.sends.filter(|_| sent) {
-                    self.network.send_out(index, &[frame]);
-                }
-            }
             let passes = |fail: &mut Fail, until: u64| {
                 while fail.next_timeout().is_some_and(|at| at <= until) {
                     fail.timeouts += 1;
                     self.network.mib.tcp_ext(TcpExt::Timeouts, 1);
                 }
             };
-            while !answered {
-                if let Some(asks) = fail.asks.take_if(|asks| asks.at <= now) {
-                    passes(&mut fail, asks.at);
-                    answered = client.asks_again(&mut fail, &stream, &asks);
-                    continue;
-                }
-                if fail.at > now || fail.error != EHOSTUNREACH {
-                    break;
-                }
-                let gives_up = fail.at;
-                passes(&mut fail, gives_up);
-                let v6 = plain(fail.from).is_ipv6();
-                // For the one SYN that waited. It comes back by the loopback.
-                let mib = &self.network.mib;
-                mib.icmp_out(v6, dest_unreach(v6), 1);
-                if self.network.is_up() {
-                    mib.icmp_in(v6, dest_unreach(v6), 1);
-                    if client.hears_unreachable(fail.from) {
+            loop {
+                loop {
+                    let until = fail.asks.as_ref().map_or(now, |asks| asks.at.min(now));
+                    let timeout = fail.next_timeout().filter(|&at| at <= until);
+                    let try_at = fail.next_try().filter(|&at| at <= now);
+                    // A try comes with the timeout of its time.
+                    if timeout.is_some_and(|at| try_at.is_none_or(|t| at <= t)) {
+                        fail.timeouts += 1;
+                        self.network.mib.tcp_ext(TcpExt::Timeouts, 1);
+                    }
+                    if try_at.is_none() {
+                        if timeout.is_none() {
+                            break;
+                        }
+                        continue;
+                    }
+                    fail.tries += 1;
+                    let sent = match client.repath(&mut fail, &stream) {
+                        Tried::Answered => {
+                            answered = true;
+                            true
+                        }
+                        Tried::Lost | Tried::Unheard => true,
+                        Tried::Unsent => false,
+                    };
+                    self.network.mib.syn_sent_again(sent);
+                    if answered {
                         break;
                     }
+                    if let Some((index, frame)) = fail.sends.filter(|_| sent) {
+                        self.network.send_out(index, &[frame]);
+                    }
                 }
-                fail.goes_on();
+                while !answered {
+                    if let Some(asks) = fail.asks.take_if(|asks| asks.at <= now) {
+                        passes(&mut fail, asks.at);
+                        answered = client.asks_again(&mut fail, &stream, &asks);
+                        continue;
+                    }
+                    if fail.at > now {
+                        break;
+                    }
+                    // Its neighbour resolved before it fails, and the thread
+                    // that found it has yet to tell ([`Network::send_waiting`]).
+                    let resolved = fail.hop.and_then(|(index, hop)| {
+                        let addresses = self.network.addresses();
+                        addresses.neigh_resolved(index, hop, fail.at)
+                    });
+                    if let Some(at) = resolved {
+                        fail.asks = Some(Asks { at, again: false });
+                        continue;
+                    }
+                    if fail.error != EHOSTUNREACH {
+                        break;
+                    }
+                    let gives_up = fail.at;
+                    passes(&mut fail, gives_up);
+                    let v6 = plain(fail.from).is_ipv6();
+                    // For the one SYN that waited. It comes back by the loopback.
+                    let mib = &self.network.mib;
+                    mib.icmp_out(v6, dest_unreach(v6), 1);
+                    if self.network.is_up() {
+                        mib.icmp_in(v6, dest_unreach(v6), 1);
+                        if client.hears_unreachable(fail.from) {
+                            break;
+                        }
+                    }
+                    fail.goes_on();
+                }
+                // Those due since the one that waited went are still to go.
+                if answered || fail.next_try().is_none_or(|at| at > now) {
+                    break;
+                }
             }
             if answered {
                 continue;

@@ -3660,6 +3660,24 @@ impl Waiting {
         neighbour.extend(Self::attribute(2, &[2, 0, 0, 0, 0, last]));
         self.request(28, &neighbour);
     }
+    /// Another thread finds A's neighbour `last`, at an address nothing
+    /// has, now, and `tells` those that wait for it, or not yet. A system
+    /// call would run what is due as it ends. `fd` is any socket of A's.
+    fn resolves(&mut self, fd: u64, last: u8, tells: bool) {
+        let file = self.f.kernel.files.descriptor(fd).unwrap().file;
+        let network = Arc::clone(crate::inet::of(&file).unwrap().network());
+        let ip: core::net::IpAddr = match <[u8; 4]>::try_from(self.ip(last)) {
+            Ok(ip) => ip.into(),
+            Err(ip) => <[u8; 16]>::try_from(ip).unwrap().into(),
+        };
+        let now = self.f.host.now.load(Ordering::SeqCst);
+        let mac = [2, 0, 0, 0, 0, last];
+        let events = network.addresses().neigh_learn(1000, ip, mac, now);
+        assert_eq!(events.len(), 1);
+        if tells {
+            network.send_waiting(&events);
+        }
+    }
     fn name(&mut self, last: u8) -> u64 {
         self.name_of(&self.ip(last))
     }
@@ -3979,6 +3997,64 @@ fn a_late_timer_counts_each_timeout_once() {
         enter(&mut t.f, t.ns_b);
         // As it came, and as it was sent again twice.
         assert_eq!(tcp_ext(&mut t.f, "ListenOverflows"), 3, "{v6}");
+    }
+}
+/// A timer that runs late still sends the tries that came due after the SYN
+/// that waited went, by their route then, before the connection times out.
+#[test]
+fn a_late_timer_sends_the_tries_after_the_syn_that_waited() {
+    for v6 in [false, true] {
+        let mut t = Waiting::new(v6);
+        let far = t.far();
+        t.has(&far);
+        t.listens(&far);
+        t.route(3, true);
+        let fd = t.connect_to(&far, 0);
+        t.at(500);
+        t.route(3, false);
+        t.route(4, true);
+        t.answers(4);
+        t.at(750);
+        // It resolves to an address nothing has: that SYN is lost.
+        t.resolves(fd, 3, true);
+        t.at(131_500);
+        assert_eq!(t.state(fd), (0, true), "{v6}");
+    }
+}
+/// A neighbour a late try asks for keeps the handshake no longer than its
+/// tries last.
+#[test]
+fn a_late_try_does_not_put_off_the_end_of_the_handshake() {
+    for v6 in [false, true] {
+        let mut t = Waiting::new(v6);
+        let far = t.far();
+        t.misplaced(3);
+        t.route(3, true);
+        let fd = t.connect_to(&far, 0);
+        t.route(3, false);
+        t.route(4, true);
+        t.at(130_000);
+        assert_eq!(t.state(fd), (0, false), "{v6}");
+        t.at(130_999);
+        assert_eq!(t.state(fd), (0, false), "{v6}");
+        t.at(131_000);
+        assert_eq!(t.state(fd), (110, false), "{v6}");
+    }
+}
+/// A neighbour that resolved in time counts though the thread that found it
+/// has yet to tell the connections as their time is up.
+#[test]
+fn a_neighbour_that_resolved_in_time_is_not_unreachable() {
+    for v6 in [false, true] {
+        let mut t = Waiting::new(v6);
+        let fd = t.connect(9, 0);
+        t.at(2_900);
+        t.resolves(fd, 9, false);
+        t.at(3_000);
+        // The SYN went, to an address nothing has.
+        assert_eq!(t.state(fd), (0, false), "{v6}");
+        t.at(131_000);
+        assert_eq!(t.state(fd), (110, false), "{v6}");
     }
 }
 /// The last SYN went with the neighbour that gave up: one that resolves

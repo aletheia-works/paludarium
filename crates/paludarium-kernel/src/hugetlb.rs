@@ -31,6 +31,9 @@ struct HugePages {
     /// Counts the mapping among those that may write a memfd while it
     /// lasts.
     _writable: Option<crate::memfd::WritableMapping>,
+    /// The keyrings of the credentials that opened the memfd, or that an
+    /// anonymous mapping's file was made with.
+    _keyrings: Option<crate::keys::Keyrings>,
 }
 
 /// The file `source` maps, if it is one of huge pages that `mmap` mapped.
@@ -125,6 +128,8 @@ pub(crate) struct Request {
     pub refused_type: Option<Errno>,
     /// A `MFD_HUGETLB` memfd to map, rather than anonymous memory.
     pub file: Option<Arc<dyn paludarium_host::FileHandle>>,
+    /// The keyrings of the credentials that opened the memfd.
+    pub opener: Option<crate::keys::Keyrings>,
 }
 
 /// `len` in whole huge pages of the size `flags` gives, the default 2 MiB
@@ -265,6 +270,7 @@ fn map(
                 memfd: Some((crate::memfd::device(memfd), memfd.link_target())),
                 file: memfd.reopen(file.flags() & 3)?,
                 _writable: may_write.then(|| memfd.writable_mapping()).flatten(),
+                _keyrings: r.opener.clone(),
             }
         }
         _ => {
@@ -274,6 +280,7 @@ fn map(
                 memfd: None,
                 file: Arc::new(anonymous_file(c, inode, len)?),
                 _writable: None,
+                _keyrings: Some(c.files.opener.keyrings()),
             }
         }
     };

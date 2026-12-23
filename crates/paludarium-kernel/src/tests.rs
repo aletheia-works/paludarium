@@ -31377,3 +31377,70 @@ fn mmap_and_mremap_check_a_lock_s_room_where_linux_does() {
         errno(Errno::EPERM)
     );
 }
+/// A file the kernel makes for shared memory keeps the keyrings of the
+/// credentials it was made with, or attached with, while a mapping of it is
+/// there; an open of it by its link has its own opener's.
+#[test]
+fn shared_memory_keeps_the_keyrings_of_the_credentials_it_was_made_with() {
+    use syscalls::nr;
+    const HUGE: u64 = 2 << 20;
+    // How many hold them after `make`, once the thread has new ones; this
+    // test is one.
+    fn held(
+        f: &mut Fixture,
+        make: impl FnOnce(&mut Fixture) -> u64,
+    ) -> (crate::keys::Keyrings, u64) {
+        f.kernel.group.own_keyrings(1);
+        let keyrings = f.kernel.group.keyrings(1);
+        let made = make(f);
+        assert!(made < 1 << 47, "{}", made as i64);
+        f.kernel.group.own_keyrings(1);
+        (keyrings, made)
+    }
+    let mut f = fixture();
+    f.thread.state.credentials.effective = u64::MAX >> 23;
+    // MAP_ANONYMOUS, shared, and with MAP_HUGETLB and MAP_NORESERVE both
+    // shared and private.
+    for (flags, len) in [(0x21, 0x3000), (0x44021, HUGE), (0x44022, HUGE)] {
+        let map = |f: &mut Fixture| f.ret(nr::MMAP, &[0, len, 3, flags, u64::MAX, 0]);
+        let (keyrings, at) = held(&mut f, map);
+        assert_eq!(keyrings.holders(), 2, "{flags:#x}");
+        assert_eq!(f.ret(nr::MUNMAP, &[at, len]), 0);
+        assert_eq!(keyrings.holders(), 1, "{flags:#x}");
+    }
+    // A private mapping has no file.
+    let map = |f: &mut Fixture| f.ret(nr::MMAP, &[0, 0x3000, 3, 0x22, u64::MAX, 0]);
+    assert_eq!(held(&mut f, map).0.holders(), 1);
+    // The link's open does not keep them.
+    let map = |f: &mut Fixture| f.ret(nr::MMAP, &[0, 0x1000, 3, 0x21, u64::MAX, 0]);
+    let (keyrings, at) = held(&mut f, map);
+    let link = format!("/proc/self/map_files/{at:x}-{:x}\0", at + 0x1000);
+    f.mem.write(GuestAddr(DATA), link.as_bytes()).unwrap();
+    let (openers, fd) = held(&mut f, |f| f.ret(2, &[DATA, 2]));
+    assert_eq!((keyrings.holders(), openers.holders()), (2, 2));
+    assert_eq!(f.ret(nr::MUNMAP, &[at, 0x1000]), 0);
+    assert_eq!((keyrings.holders(), openers.holders()), (1, 2));
+    assert_eq!(f.ret(3, &[fd]), 0);
+    assert_eq!(openers.holders(), 1);
+    // A memfd of huge pages: MFD_HUGETLB, mapped shared by other
+    // credentials, which it does not keep.
+    f.mem.write(GuestAddr(DATA), b"m\0").unwrap();
+    let (openers, fd) = held(&mut f, |f| f.ret(319, &[DATA, 4]));
+    let (keyrings, at) = held(&mut f, |f| f.ret(nr::MMAP, &[0, HUGE, 3, 0x4001, fd, 0]));
+    assert_eq!(f.ret(3, &[fd]), 0);
+    assert_eq!((keyrings.holders(), openers.holders()), (1, 2));
+    assert_eq!(f.ret(nr::MUNMAP, &[at, HUGE]), 0);
+    assert_eq!(openers.holders(), 1);
+    // A System V segment, and one of huge pages (SHM_HUGETLB and
+    // SHM_NORESERVE): shmget, shmat, shmctl's IPC_RMID and shmdt.
+    for (flags, len) in [(0o1600, 0x3000), (0o1600 | 0o14000, HUGE)] {
+        let (makers, id) = held(&mut f, |f| f.ret(29, &[0, len, flags]));
+        assert_eq!(makers.holders(), 2);
+        let (keyrings, at) = held(&mut f, |f| f.ret(30, &[id, 0, 0]));
+        assert_eq!(keyrings.holders(), 2);
+        assert_eq!(f.ret(31, &[id, 0, 0]), 0);
+        assert!(makers.holders() > 1 && keyrings.holders() == 2);
+        assert_eq!(f.ret(67, &[at]), 0);
+        assert_eq!((makers.holders(), keyrings.holders()), (1, 1));
+    }
+}

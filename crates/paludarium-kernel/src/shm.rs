@@ -167,6 +167,8 @@ struct Segment {
     /// Whether it is a hugetlbfs file's (`SHM_HUGETLB`), of whole huge
     /// pages from an empty pool.
     huge: bool,
+    /// The keyrings of the credentials it was made with, which its file has.
+    keyrings: crate::keys::Keyrings,
 }
 
 impl Segment {
@@ -207,6 +209,10 @@ pub(crate) struct Attachment {
     /// The segment's IPC namespace still counts while this is mapped
     /// (Linux's `shm_file_data` holds it).
     _counted: Option<Arc<Counted>>,
+    /// The keyrings of the credentials that attached it, which this open has,
+    /// and of those that made the segment, whose own file it holds too
+    /// (`shm_file_data`).
+    _keyrings: [crate::keys::Keyrings; 2],
 }
 
 impl PageSource for Attachment {
@@ -477,6 +483,7 @@ fn shmget(c: &Context<'_>, key: i32, size: u64, flag: i32) -> Result<u64, Errno>
     let owner = ipc::capable(c, CAP_IPC_OWNER);
     let shm = segments(c);
     let creator = c.group.shm_creator(c.tid, &shm);
+    let keyrings = c.files.opener.keyrings();
     // What overcommit allows a new segment, found before the table is held
     // as it may look at every address space.
     let mut overcommit = crate::syscalls::overcommit(c);
@@ -573,6 +580,7 @@ fn shmget(c: &Context<'_>, key: i32, size: u64, flag: i32) -> Result<u64, Errno>
             attachments: Vec::new(),
             locker: None,
             huge,
+            keyrings,
         },
     );
     table.pages += pages;
@@ -619,6 +627,7 @@ fn shmat(c: &Context<'_>, id: i32, addr: u64, flag: i32) -> Result<u64, Errno> {
     }
     let (attachment, size) = {
         let owner = ipc::capable(c, CAP_IPC_OWNER);
+        let keyrings = c.files.opener.keyrings();
         let shm = segments(c);
         let mut table = shm.lock();
         let counted = table.counted.clone();
@@ -640,6 +649,7 @@ fn shmat(c: &Context<'_>, id: i32, addr: u64, flag: i32) -> Result<u64, Errno> {
             name: Arc::clone(&segment.name),
             table: Arc::downgrade(&shm.0),
             huge: segment.huge,
+            _keyrings: [keyrings, segment.keyrings.clone()],
         });
         segment
             .attachments

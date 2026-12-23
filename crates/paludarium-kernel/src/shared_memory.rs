@@ -64,6 +64,14 @@ fn keep(c: &Context<'_>, memory: &SharedPages, (name, inode): (&[u8], u64), size
     }));
 }
 
+/// What a mapping of the caller's new shared anonymous memory keeps alive:
+/// the keyrings of the credentials its file is made with (`f_cred`). An open
+/// of the file through `map_files` has its own opener's, so they are not in
+/// [`Made`], which that open keeps too.
+pub(crate) fn owner(c: &Context<'_>) -> Arc<dyn std::any::Any + Send + Sync> {
+    Arc::new(c.files.opener.keyrings())
+}
+
 /// Where the file of `memory` keeps its size, if it is one of these.
 pub(crate) fn end(memory: &SharedPages) -> Option<Arc<FileSize>> {
     let made = memory.file().get()?.downcast_ref::<Made>()?;

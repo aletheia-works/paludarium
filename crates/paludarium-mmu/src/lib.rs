@@ -2465,8 +2465,12 @@ pub enum Backing<'a> {
     /// Zero-filled pages that `fork` shares (`MAP_SHARED | MAP_ANONYMOUS`),
     /// as [`AddressSpace::mark_shared`] makes them; the writes are those
     /// of the file mapped, `/dev/zero` open only for reading making them
-    /// [`SharedWrites::ReadOnly`].
-    SharedAnonymous(SharedWrites),
+    /// [`SharedWrites::ReadOnly`]. The mapping and its copies keep the
+    /// owner, if there is one, alive ([`SharedPages::with_owner`]).
+    SharedAnonymous(
+        SharedWrites,
+        Option<&'a Arc<dyn std::any::Any + Send + Sync>>,
+    ),
     /// `pages` from key `offset` on ([`AddressSpace::share_pages`]).
     Shared {
         pages: &'a SharedPages,
@@ -4268,13 +4272,15 @@ impl AddressSpaceData {
     /// Marks a newly created mapping as Linux MAP_SHARED, independently of VM sharing,
     /// with `writes` (`VM_SHARED` and `VM_MAYWRITE`, which `do_mmap` clears
     /// for a file open only for reading).
-    /// Its file charges `charge`'s pages to its charges while it lives.
+    /// Its file charges `charge`'s pages to its charges while it lives, and
+    /// the mapping keeps `owner` alive.
     fn mark_shared(
         &mut self,
         addr: GuestAddr,
         len: u64,
         charge: Option<(ShmemCharges, u64)>,
         writes: SharedWrites,
+        owner: Option<&Arc<dyn std::any::Any + Send + Sync>>,
     ) -> Result<(), Errno> {
         let end = checked_range(addr, len)?;
         if !self
@@ -4307,6 +4313,9 @@ impl AddressSpaceData {
         let mut pages = SharedPages::with_frames(frames);
         if let Some((charges, charged)) = charge {
             pages = pages.charged(&charges, charged);
+        }
+        if let Some(owner) = owner {
+            pages = pages.with_owner(Arc::clone(owner));
         }
         self.shared.insert(
             addr.0,
@@ -11640,7 +11649,7 @@ impl AddressSpace {
     /// Marks a newly created mapping as Linux MAP_SHARED, independently of VM sharing.
     pub fn mark_shared(&self, addr: GuestAddr, len: u64) -> Result<(), Errno> {
         self.locked()
-            .mark_shared(addr, len, None, SharedWrites::Allowed)
+            .mark_shared(addr, len, None, SharedWrites::Allowed, None)
     }
     /// Makes the newly created mapping `[addr, addr+len)` show `pages` from
     /// key `offset` on, a file's page cache from that file offset, as a
@@ -11743,7 +11752,9 @@ impl AddressSpace {
         let at = data.map(Some(GuestAddr(at)), len, prot, kind)?;
         let attached = match backing {
             Backing::None => Ok(()),
-            Backing::SharedAnonymous(writes) => data.mark_shared(at, len, shmem, writes),
+            Backing::SharedAnonymous(writes, owner) => {
+                data.mark_shared(at, len, shmem, writes, owner)
+            }
             Backing::Shared {
                 pages,
                 offset,
@@ -13759,7 +13770,7 @@ mod tests {
                 3 * PAGE_SIZE - 1,
                 Prot::READ_WRITE,
                 MappingKind::Anonymous,
-                Backing::SharedAnonymous(SharedWrites::Allowed),
+                Backing::SharedAnonymous(SharedWrites::Allowed, None),
                 charge(room),
             )
         };

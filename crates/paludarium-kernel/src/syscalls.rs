@@ -3049,6 +3049,7 @@ fn sys_mmap(c: &mut Context<'_>, a: [u64; 6]) -> Outcome {
                 _ => Some(Errno::EINVAL),
             },
             file: file.clone().filter(|_| huge_file),
+            opener: descriptor.as_ref().and_then(|d| d.opener.clone()),
         };
         return crate::hugetlb::mmap(c, &request, |c| {
             new_lock(c, flags, len)?;
@@ -3304,12 +3305,14 @@ fn sys_mmap(c: &mut Context<'_>, a: [u64; 6]) -> Outcome {
                 charge,
             )
         }),
+        // The kernel makes its file with the caller's credentials
+        // (`shmem_zero_setup`), whose keyrings the mapping keeps.
         _ if shared => c.mem.map_charged(
             placement,
             len,
             prot,
             kind,
-            Backing::SharedAnonymous(zero_writes),
+            Backing::SharedAnonymous(zero_writes, Some(&crate::shared_memory::owner(c))),
             charge,
         ),
         _ => c

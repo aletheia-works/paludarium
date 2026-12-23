@@ -885,6 +885,8 @@ mod linux {
         // Restricts itself without no_new_privs, which needs CAP_SYS_ADMIN.
         keys_proc_landlock => ("keys-proc-landlock", "keys", root),
         // Makes keys as root, as the other keys cases do.
+        keys_proc_memory => ("keys-proc-memory", "keys", root),
+        // Makes keys as root, as the other keys cases do.
         keys_proc_threads => ("keys-proc-threads", "keys", root),
         // Maps uid 0 into the user namespaces it joins and makes.
         keys_proc_userns => ("keys-proc-userns", "keys", root),

@@ -1974,12 +1974,9 @@ still follow 7.0 and are moving to master
     once, where Linux does so after an RCU grace period, so a keyring's
     usage in `/proc/keys` drops a little later there.
     What else keeps credentials in Linux, and with them their keyrings, is
-    in progress: shared anonymous memory (a shared mapping of `/dev/zero`
-    or of anonymous huge pages too), a System V segment and each attachment
-    of one, whose files the kernel makes, and an io-wq worker (those it
-    was made with) do not keep them here, so a keyring
-    those credentials held shows a usage one lower than in Linux if the
-    thread that had them changed them since, or ended.
+    in progress: an io-wq worker does not keep those it was made with here,
+    so a keyring those credentials held shows a usage one lower than in
+    Linux if the thread that had them changed them since, or ended.
   - `ptrace` requests the features do not list give `EIO`. `PTRACE_ARCH_PRCTL` has only the `fs` and `gs` bases,
     as the emulator's `arch_prctl`, and gives `EINVAL` for the rest.
     `NT_X86_XSTATE` gives `ENODEV`, as on a CPU

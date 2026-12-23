@@ -2246,7 +2246,11 @@ kernel.
   `SCM_RIGHTS`) shares them, and what keeps the file once its descriptors
   are closed keeps them too: a mapping of it, an io_uring slot or request,
   an aio poll. So do the file of an aio context's ring and the program a
-  process runs, which the credentials from before its exec opened.
+  process runs, which the credentials from before its exec opened. The
+  files the kernel makes for shared memory keep those they were made with:
+  shared anonymous memory's (`/dev/zero`'s and huge pages' too) while it is
+  mapped, a System V segment's while the segment is there, and each
+  attachment's, which those that attached it opened.
   Credentials are kept as well by a personality registered with io_uring
   and a request handed to a worker, whose requests open files with them,
   by an `AF_UNIX` socket (those `SO_PEERCRED` names, until both ends are

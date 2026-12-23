@@ -316,9 +316,11 @@ impl Stream {
         let mut s = self.lock();
         if !s.received.is_empty() {
             let n = buf.len().min(s.received.len());
-            for (to, from) in buf.iter_mut().zip(s.received.iter()) {
-                *to = *from;
-            }
+            // In whole pieces: the queue's bytes lie in at most two.
+            let (first, second) = s.received.as_slices();
+            let split = n.min(first.len());
+            buf[..split].copy_from_slice(&first[..split]);
+            buf[split..n].copy_from_slice(&second[..n - split]);
             let stamp = s.stamp;
             if !peek {
                 s.received.drain(..n);
@@ -750,6 +752,56 @@ mod tests {
             seen.fetch_add(1, Ordering::SeqCst);
         }));
         wakes
+    }
+
+    /// Every length read from a queue whose bytes wrap around the end of its
+    /// buffer: within the first piece, exactly to its end and past it, and
+    /// none and more than there are.
+    #[test]
+    fn a_read_takes_the_bytes_in_order_across_the_queues_wrap_around() {
+        let wrapped = || {
+            let stream = Stream::new("127.0.0.1:80".parse().unwrap());
+            stream.connected(None);
+            // Fill the buffer, take from its front, and add as much again:
+            // what was added goes on at the buffer's start.
+            assert_eq!(stream.receive(&[0; 64]), 64);
+            let spare = {
+                let s = stream.lock();
+                s.received.capacity() - s.received.len()
+            };
+            assert_eq!(stream.receive(&vec![0; spare]), spare);
+            let kept = 7;
+            let total = 64 + spare;
+            let mut sink = vec![0; total - kept];
+            assert_eq!(stream.read(&mut sink, false), Ok(total - kept));
+            let added: Vec<u8> = (1..=20).collect();
+            assert_eq!(stream.receive(&added), 20);
+            let mut expected = vec![0; kept];
+            expected.extend(added);
+            let (first, second) = {
+                let s = stream.lock();
+                let (first, second) = s.received.as_slices();
+                (first.len(), second.len())
+            };
+            assert_eq!((first, second), (kept, 20), "the queue does not wrap");
+            (stream, expected)
+        };
+        for len in 0..=30 {
+            let (stream, expected) = wrapped();
+            let n = len.min(expected.len());
+            let mut buf = vec![0xff; len];
+            for peek in [true, false] {
+                buf.fill(0xff);
+                assert_eq!(stream.read(&mut buf, peek), Ok(n), "{len} {peek}");
+                assert_eq!(buf[..n], expected[..n], "{len} {peek}");
+                assert!(buf[n..].iter().all(|&byte| byte == 0xff), "{len} {peek}");
+            }
+            let mut rest = vec![0; expected.len()];
+            if n < expected.len() {
+                assert_eq!(stream.read(&mut rest, false), Ok(expected.len() - n));
+                assert_eq!(rest[..expected.len() - n], expected[n..], "{len}");
+            }
+        }
     }
 
     #[test]

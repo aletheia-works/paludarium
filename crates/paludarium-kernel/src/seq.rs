@@ -313,6 +313,12 @@ pub(crate) fn seq_opened(file: &dyn std::any::Any) -> bool {
     file.downcast_ref::<SeqFile>()
         .is_some_and(|file| file.seq_opened)
 }
+/// Whether `file` keeps a new mode and owner itself ([`SeqFile::keeping`]).
+pub(crate) fn keeps(file: &dyn FileHandle) -> bool {
+    file.as_any()
+        .and_then(|any| any.downcast_ref::<SeqFile>())
+        .is_some_and(|file| file.kept.is_some())
+}
 /// Whether a poll of `file` tells of changes ([`SeqFile::telling`]).
 pub(crate) fn tells(file: &dyn FileHandle) -> bool {
     file.as_any()

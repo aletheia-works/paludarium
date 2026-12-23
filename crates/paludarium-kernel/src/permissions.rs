@@ -477,8 +477,13 @@ pub(crate) fn walk(
         None if raw.first() == Some(&b'/') => (files.root(), raw),
         None => (files.path(dir, b".".to_vec())?, raw),
     };
-    let Some(start) = crate::files::resolved(files, &start) else {
-        return Ok(Found::default());
+    // `/proc`'s own directories have no place in the file system.
+    let start = match crate::files::resolved(files, &start) {
+        Some(start) => start,
+        None => match paludarium_vfs::normalize_path(&start) {
+            Ok(own) if crate::proc_nodes::directory(files, &own).is_some() => own,
+            _ => return Ok(Found::default()),
+        },
     };
     let components = |path: &[u8]| -> Vec<Vec<u8>> {
         path.split(|&b| b == b'/')
@@ -507,14 +512,33 @@ pub(crate) fn walk(
         let names = || std::iter::once(&part).chain(pending.iter().rev());
         searched_in_dev(files, creds, &here, names())?;
         // So are `/proc` and its directories, wherever they are mounted.
-        if let Some(directory) = crate::proc_nodes::directory(files, &here) {
-            permission(creds, &directory, MAY_EXEC)?;
+        let in_proc = crate::proc_nodes::directory(files, &here);
+        if let Some(directory) = &in_proc {
+            permission(creds, directory, MAY_EXEC)?;
         }
-        if !pending.is_empty()
+        if !matches!(&part[..], b"." | b"..")
+            && !pending.is_empty()
             && let below = join(&[&parts[..], std::slice::from_ref(&part)].concat())
             && let Some(directory) = crate::proc_nodes::directory(files, &below)
         {
             permission(creds, &directory, MAY_EXEC)?;
+            // The walk goes on from one of `/proc`'s directories to the
+            // other, by their names alone.
+            if in_proc.is_some() {
+                parts.push(part);
+                continue;
+            }
+        }
+        if in_proc.is_some() && crate::files::generated(&here) {
+            match &part[..] {
+                b"." => continue,
+                b".." if here != b"/proc" && parts != root => {
+                    parts.pop();
+                    continue;
+                }
+                b".." if parts == root => continue,
+                _ => {}
+            }
         }
         // The kernel's own files are checked where it makes them; a name
         // root added to `/dev`, and what is below it, is walked as on any

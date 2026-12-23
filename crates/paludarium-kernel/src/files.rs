@@ -1453,6 +1453,15 @@ impl Files {
             .unwrap_or_else(PoisonError::into_inner)
             .clone())
     }
+    /// [`Self::cwd_path`] as a call that names the working directory itself
+    /// reaches it: a directory the kernel generates by its own path, through
+    /// the mount that shows it ([`Self::through_generated`]).
+    fn cwd_reached(&self) -> Result<Vec<u8>, Errno> {
+        let cwd = self.cwd_path()?;
+        Ok(self
+            .through_generated(&cwd, false)
+            .map_or(cwd, |(file, _)| file))
+    }
     /// What the mappings of the ELF interpreter at `path` keep: a hold on
     /// its file, as each of Linux's mappings holds its file (`vm_file`).
     pub(crate) fn interpreter_keep(&self, path: &[u8]) -> Option<paludarium_loader::Keep> {
@@ -4244,10 +4253,15 @@ fn access(c: &Context<'_>, dir: u64, ptr: u64, mode: u64, flags: u64) -> Result<
     // The descriptor asked about, by its number or through its link.
     let mut held = None;
     let (stat, at, follow) = if raw.is_empty() && flags & AT_EMPTY_PATH != 0 {
-        let d = c.files.descriptor(dir)?;
-        let found = (d.file.stat()?, d.path.clone(), false);
-        held = Some(d);
-        found
+        if dir as i32 == -100 {
+            let cwd = c.files.cwd_reached()?;
+            (named(c, &cwd, true)?.0, cwd, true)
+        } else {
+            let d = c.files.descriptor(dir)?;
+            let found = (descriptor_stat(c, &d)?, d.path.clone(), false);
+            held = Some(d);
+            found
+        }
     } else {
         no_generated_link_followed(c, dir, &raw, follow)?;
         let p = relative_through_magic_links(c, &raw, c.files.path(dir, raw.clone())?)?;
@@ -4830,7 +4844,7 @@ fn chown_path(
     uid: u64,
     gid: u64,
 ) -> Result<u64, Errno> {
-    match reached(c, path, follow)? {
+    match reached_inode(c, path, follow)? {
         Some(Followed::Path { path, follow }) => return chown_path(c, &path, follow, uid, gid),
         Some(Followed::File(d)) => return chown_file(c, &d.file, &d.path, uid, gid),
         None => {}
@@ -4876,13 +4890,16 @@ fn fchmodat2(c: &Context<'_>, a: [u64; 6]) -> Result<u64, Errno> {
             fifo_node_takes_attributes(c, &d.file, &d.path);
             return Ok(0);
         }
-        let cwd = c.files.cwd_path()?;
+        let cwd = c.files.cwd_reached()?;
+        if let Some(changed) = change_generated(c, &cwd, true, Change::Mode(a[2] as u32)) {
+            return changed;
+        }
         let stat = c.files.fs().metadata(&cwd, true)?;
         (cwd, stat)
     } else {
         let follow = a[3] & AT_SYMLINK_NOFOLLOW == 0;
         let (p, _) = lookup_linked(c, a[0], raw, follow)?;
-        if let Some(target) = reached(c, &p, follow)? {
+        if let Some(target) = reached_inode(c, &p, follow)? {
             return chmod_followed(c, target, a[2] as u32);
         }
         if let Some(changed) = change_generated(c, &p, follow, Change::Mode(a[2] as u32)) {
@@ -5392,7 +5409,7 @@ fn fchownat(c: &Context<'_>, a: [u64; 6]) -> Result<u64, Errno> {
             let d = c.files.descriptor(a[0])?;
             return chown_file(c, &d.file, &d.path, a[2], a[3]);
         }
-        let cwd = c.files.cwd_path()?;
+        let cwd = c.files.cwd_reached()?;
         return chown_path(c, &cwd, true, a[2], a[3]);
     }
     let follow = a[4] & AT_SYMLINK_NOFOLLOW == 0;
@@ -8142,9 +8159,10 @@ fn statx(c: &mut Context<'_>, a: [u64; 6]) -> Result<u64, Errno> {
         if raw.is_empty() && flags & AT_EMPTY_PATH != 0 {
             if dir as i32 == -100 {
                 let cwd = c.files.cwd_path()?;
+                let (stat, device, _) = named(c, &c.files.cwd_reached()?, true)?;
                 (
-                    c.files.fs().metadata(&cwd, true)?,
-                    device(c, &cwd),
+                    stat,
+                    device,
                     path_block_size(&cwd),
                     c.files.fs().with_attributes(&cwd, true, noop).is_ok(),
                     cwd.clone(),
@@ -9502,7 +9520,7 @@ pub(crate) fn run(c: &mut Context<'_>, n: u64, a: [u64; 6]) -> Result<u64, Errno
                 // With AT_FDCWD, the working directory itself, as Linux's
                 // `vfs_fstatat` hands a dfd that is no descriptor to statx.
                 if raw.is_empty() && a[3] & 0x1000 != 0 && a[0] as i32 == -100 {
-                    let cwd = c.files.cwd_path()?;
+                    let cwd = c.files.cwd_reached()?;
                     let (s, device, _) = named(c, &cwd, true)?;
                     return stat(c, a[2], s, device, path_block_size(&cwd));
                 }
@@ -10375,7 +10393,7 @@ pub(crate) fn run(c: &mut Context<'_>, n: u64, a: [u64; 6]) -> Result<u64, Errno
                 (looked_up_linked(c, a[0], a[1], true)?, a[2])
             };
             let (p, found) = p;
-            if let Some(target) = reached(c, &p, true)? {
+            if let Some(target) = reached_inode(c, &p, true)? {
                 return chmod_followed(c, target, mode as u32);
             }
             if let Some(changed) = change_generated(c, &p, true, Change::Mode(mode as u32)) {
@@ -14986,6 +15004,18 @@ fn reached(c: &Context<'_>, p: &[u8], follow: bool) -> Result<Option<Followed>, 
         landlock: crate::landlock::FS,
     })))
 }
+/// [`reached`] for a new mode or owner: an open file of `/proc/net` is
+/// reached through its descriptor, as its path may name that of another
+/// network namespace by now.
+fn reached_inode(c: &Context<'_>, p: &[u8], follow: bool) -> Result<Option<Followed>, Errno> {
+    if follow
+        && let Some(d) = linked_descriptor(c, p)?
+        && crate::seq::keeps(&*d.file)
+    {
+        return Ok(Some(Followed::File(d)));
+    }
+    reached(c, p, follow)
+}
 /// What a link in `/proc/self/fd` reads: the path of a file on a mount
 /// (marked ` (deleted)` once removed), `pipe:[<inode>]`, `socket:[<inode>]`,
 /// `anon_inode:[<kind>]` for a file of no type (`anon_inode:inotify` and
@@ -15871,7 +15901,9 @@ fn directory_open_check(c: &Context<'_>, p: &[u8], flags: u32) -> Result<(), Err
 fn descriptor_stat(c: &Context<'_>, d: &Descriptor) -> Result<FileStat, Errno> {
     let stat = d.file.stat()?;
     Ok(if in_proc(&d.path) {
-        crate::proc_nodes::changed(c.files, &d.path, true, stat)
+        crate::proc_mounts::viewing(d.proc_view.clone(), || {
+            crate::proc_nodes::changed(c.files, &d.path, true, stat)
+        })
     } else {
         stat
     })
@@ -16009,7 +16041,7 @@ fn other_generated_stat(
             let d = c.files.descriptor(u64::from(n)).ok()?;
             if follow {
                 return Some((
-                    d.file.stat().ok()?,
+                    descriptor_stat(c, &d).ok()?,
                     descriptor_device(c, &d),
                     descriptor_block_size(c, &d),
                 ));

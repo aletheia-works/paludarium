@@ -150,13 +150,15 @@ pub(crate) fn changed(files: &Files, path: &[u8], link: bool, stat: FileStat) ->
 }
 /// The `stat` of the directory at `path`, from the machine's root, when it
 /// is one of `/proc`'s that may have another mode than 0555, for a walk to
-/// search it: none while nothing was changed.
+/// search it: none while nothing was changed, and for one a proc file
+/// system with only the processes (`subset=pid`) does not have.
 pub(crate) fn directory(files: &Files, path: &[u8]) -> Option<FileStat> {
     if !files.proc_nodes.any.load(Ordering::Acquire) {
         return None;
     }
     let of = |path: &[u8]| {
-        (path == b"/proc" || crate::proc::is_sysvipc(path))
+        (path == b"/proc"
+            || crate::proc::is_sysvipc(path) && !crate::proc_mounts::options(files).pid_only)
             .then(|| changed(files, path, false, crate::proc::directory_stat()))
     };
     if matches!(Generated::of(path), Generated::ProcRoot | Generated::Proc) {

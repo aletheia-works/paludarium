@@ -128,3 +128,125 @@ fn a_file_of_proc_net_keeps_them_for_its_network_namespace() {
     assert_eq!(e.on(OPEN, "/proc/net/tcp", [0, 0]), EACCES);
     assert_eq!(e.on(CHMOD, "/proc/net/tcp", [0o644, 0]), EPERM);
 }
+const CWD: u64 = -100i64 as u64;
+const EMPTY_PATH: u64 = 0x1000;
+/// The device a `stat` call wrote.
+fn device_written(e: &Env) -> u64 {
+    let mut bytes = [0; 8];
+    e.m.read(GuestAddr(OUT), &mut bytes).unwrap();
+    u64::from_le_bytes(bytes)
+}
+/// `newfstatat(dir, path, .., flags)`.
+fn at(e: &mut Env, dir: u64, path: &str, flags: u64) -> i64 {
+    let path = e.put(4, path);
+    e.call(262, [dir, path, OUT, flags, 0])
+}
+#[test]
+fn a_walk_searches_the_directory_of_proc_it_starts_in() {
+    for place in ["/proc", "/tmp/p"] {
+        let mut e = Env::new();
+        mounted(&mut e, "/tmp/p");
+        let below = format!("{place}/sysvipc");
+        let root = e.on(OPEN, place, [0o10000000, 0]) as u64;
+        let fd = e.on(OPEN, &below, [0o10000000, 0]) as u64;
+        assert_eq!(e.on(80, &below, [0, 0]), 0);
+        assert_eq!(e.on(CHMOD, &below, [0o700, 0]), 0);
+        become_user(&mut e, 1000);
+        for (dir, path) in [
+            (fd, "msg"),
+            (fd, "."),
+            (fd, ".."),
+            (CWD, "msg"),
+            (CWD, ".."),
+            (CWD, "../version"),
+            (root, "sysvipc/msg"),
+            (root, "./sysvipc/../sysvipc/msg"),
+        ] {
+            assert_eq!(at(&mut e, dir, path, 0), EACCES, "{place} {path}");
+        }
+        assert_eq!(at(&mut e, root, "sysvipc", 0), 0);
+        assert_eq!(at(&mut e, root, "version", 0), 0);
+        // An empty path looks nothing up in it.
+        assert_eq!(at(&mut e, CWD, "", EMPTY_PATH), 0);
+    }
+}
+#[test]
+fn a_walk_from_an_open_directory_searches_a_closed_root_above_it() {
+    let mut e = Env::new();
+    let fd = e.on(OPEN, "/proc/sysvipc", [0o10000000, 0]) as u64;
+    assert_eq!(e.on(CHMOD, "/proc", [0o700, 0]), 0);
+    become_user(&mut e, 1000);
+    assert_eq!(at(&mut e, fd, "msg", 0), 0);
+    assert_eq!(at(&mut e, fd, "..", 0), 0);
+    assert_eq!(at(&mut e, fd, "../version", 0), EACCES);
+}
+#[test]
+fn an_empty_path_names_the_working_directory_in_proc() {
+    for (dir, open) in [
+        ("/proc", 0o711),
+        ("/tmp/p", 0o711),
+        ("/tmp/p/sysvipc", 0o701),
+    ] {
+        let mut e = Env::new();
+        mounted(&mut e, "/tmp/p");
+        assert_eq!(e.on(80, dir, [0, 0]), 0);
+        let empty = e.put(5, "");
+        assert_eq!(e.call(452, [CWD, empty, open, EMPTY_PATH, 0]), 0, "{dir}");
+        assert_eq!(e.call(260, [CWD, empty, 11, 12, EMPTY_PATH]), 0, "{dir}");
+        let now = (0o040_000 | open as u32, 11, 12);
+        assert_eq!(of(&mut e, dir), now);
+        let device = device_written(&e);
+        assert_eq!(at(&mut e, CWD, "", EMPTY_PATH), 0);
+        assert_eq!((written(&e), device_written(&e)), (now, device), "{dir}");
+        assert_eq!(e.call(332, [CWD, empty, EMPTY_PATH, 0x7ff, OUT]), 0);
+        let mut stx = [0; 32];
+        e.m.read(GuestAddr(OUT), &mut stx).unwrap();
+        let word = |at: usize| u32::from_le_bytes(stx[at..at + 4].try_into().unwrap());
+        assert_eq!((word(28) & 0xffff, word(20), word(24)), now, "{dir}");
+        become_user(&mut e, 1000);
+        assert_eq!(e.call(439, [CWD, empty, 4, EMPTY_PATH, 0]), EACCES);
+        assert_eq!(e.call(439, [CWD, empty, 1, EMPTY_PATH, 0]), 0);
+    }
+}
+#[test]
+fn an_open_file_shows_its_new_mode_by_an_empty_path_and_its_link() {
+    let mut e = Env::new();
+    mounted(&mut e, "/tmp/p");
+    for (path, link) in [("/proc/version", false), ("/tmp/p", true)] {
+        let fd = e.on(OPEN, path, [0, 0]) as u64;
+        assert_eq!(e.on(CHMOD, path, [0o600, 0]), 0);
+        let user = e.t.state.credentials.clone();
+        become_user(&mut e, 1000);
+        let empty = e.put(5, "");
+        assert_eq!(e.call(439, [fd, empty, 4, EMPTY_PATH, 0]), EACCES, "{path}");
+        let through = format!("/proc/self/fd/{fd}");
+        assert_eq!(e.on(21, &through, [4, 0]), EACCES, "{path}");
+        assert_eq!(e.on(4, &through, [OUT, 0]), 0);
+        let kind = if link { 0o040_000 } else { 0o100_000 };
+        assert_eq!(written(&e).0, kind | 0o600, "{path}");
+        e.t.state.credentials = user;
+    }
+}
+#[test]
+fn a_proc_with_only_the_processes_has_no_closed_directory() {
+    let mut e = Env::new();
+    assert_eq!(e.on(MKDIR, "/tmp/s", [0o755, 0]), 0);
+    let (kind, place, options) = (e.put(4, "proc"), e.put(5, "/tmp/s"), e.put(6, "subset=pid"));
+    assert_eq!(e.call(MOUNT, [kind, place, kind, 0, options]), 0);
+    assert_eq!(e.on(CHMOD, "/proc/sysvipc", [0o700, 0]), 0);
+    become_user(&mut e, 1000);
+    assert_eq!(e.on(LSTAT, "/tmp/s/sysvipc/msg", [OUT, 0]), -2);
+    assert_eq!(e.on(LSTAT, "/proc/sysvipc/msg", [OUT, 0]), EACCES);
+}
+#[test]
+fn a_change_through_the_link_of_an_open_file_of_proc_net_is_that_files() {
+    let mut e = Env::new();
+    let fd = e.on(OPEN, "/proc/net/tcp", [0, 0]) as u64;
+    assert_eq!(e.call(272, [0x4000_0000, 0, 0, 0, 0]), 0);
+    let through = format!("/proc/self/fd/{fd}");
+    assert_eq!(e.on(CHMOD, &through, [0o640, 0]), 0);
+    assert_eq!(e.on(CHOWN, &through, [11, 12]), 0);
+    assert_eq!(e.call(FSTAT, [fd, OUT, 0, 0, 0]), 0);
+    assert_eq!(written(&e), (0o100_640, 11, 12));
+    assert_eq!(of(&mut e, "/proc/net/tcp"), (0o100_444, 0, 0));
+}

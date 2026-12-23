@@ -2277,7 +2277,7 @@ pub(super) fn stat(
             if follow {
                 let holder = holder(task).ok_or(Errno::ENOENT)?;
                 return Ok((
-                    d.file.stat()?,
+                    super::descriptor_stat(c, &d)?,
                     holder.device(&d),
                     super::descriptor_block_size(c, &d),
                 ));

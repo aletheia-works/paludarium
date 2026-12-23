@@ -43463,6 +43463,162 @@ static int proc_net_modes_case(void) {
     rmdir(a);
     return 0;
 }
+/* Runs as nobody: an open of `path`, and a look at `name` from `dir`. */
+static void pmode_nobody(const char *what, const char *path, int dir, const char *name) {
+    fflush(stdout);
+    pid_t pid = fork();
+    if (!pid) {
+        struct stat st;
+        if (setgroups(0, NULL) || setresgid(65534, 65534, 65534)) _exit(1);
+        if (setresuid(65534, 65534, 65534)) _exit(1);
+        printf("%s: open=%d", what, procm_result(open(path, O_RDONLY) < 0));
+        printf(" at=%d\n", procm_result(fstatat(dir, name, &st, 0)));
+        fflush(stdout);
+        _exit(0);
+    }
+    waitpid(pid, NULL, 0);
+}
+/* What the file of the working directory gives by an empty path. */
+static void pmode_here(const char *what) {
+    struct stat st = {0};
+    struct statx stx = {0};
+    printf("%s: fstatat=%d", what, procm_result(fstatat(AT_FDCWD, "", &st, AT_EMPTY_PATH)));
+    printf(" %o %u:%u", st.st_mode, st.st_uid, st.st_gid);
+    printf(" statx=%d", procm_result(statx(AT_FDCWD, "", AT_EMPTY_PATH, STATX_BASIC_STATS, &stx)));
+    printf(" %o %u:%u\n", stx.stx_mode, stx.stx_uid, stx.stx_gid);
+}
+/* The proc-modes-reached case: a new mode of /proc's own files counts however
+   they are reached: from an open directory or the working directory, by an
+   empty path, a link of /proc/self/fd, a bind mount made before the change,
+   and below another proc file system. */
+static int proc_modes_reached_case(void) {
+    char a[64], b[64], c[64], path[300], dir[300], file[300];
+    snprintf(a, sizeof a, "/tmp/pmr-a-%d", (int)getpid());
+    snprintf(b, sizeof b, "/tmp/pmr-b-%d", (int)getpid());
+    snprintf(c, sizeof c, "/tmp/pmr-c-%d", (int)getpid());
+    if (unshare(CLONE_NEWNS | CLONE_NEWNET) || mount(NULL, "/", NULL, MS_REC | MS_PRIVATE, NULL)) return 1;
+    mkdir(a, 0755);
+    mkdir(b, 0755);
+    close(open(c, O_CREAT | O_WRONLY | O_CLOEXEC, 0644));
+    printf("mount=%d\n", procm_result(mount("proc", a, "proc", 0, NULL)));
+    snprintf(dir, sizeof dir, "%s/sysvipc", a);
+    snprintf(file, sizeof file, "%s/execdomains", a);
+    int up = open(dir, O_PATH | O_DIRECTORY | O_CLOEXEC);
+    snprintf(path, sizeof path, "%s/msg", dir);
+    printf("chmod=%d\n", procm_result(chmod(dir, 0700)));
+    pmode_nobody("directory", path, up, "msg");
+    printf("chdir=%d\n", procm_result(chdir(dir)));
+    pmode_nobody("working directory", "msg", AT_FDCWD, "msg");
+    pmode_nobody("its dots", ".", AT_FDCWD, "..");
+    printf("fchmodat2=%d", procm_result(syscall(452, AT_FDCWD, "", 0701, AT_EMPTY_PATH)));
+    printf(" fchownat=%d\n", procm_result(fchownat(AT_FDCWD, "", 0, 12, AT_EMPTY_PATH)));
+    pmode_here("sysvipc");
+    printf("chdir=%d", procm_result(chdir(a)));
+    printf(" fchmodat2=%d", procm_result(syscall(452, AT_FDCWD, "", 0711, AT_EMPTY_PATH)));
+    printf(" fchownat=%d\n", procm_result(fchownat(AT_FDCWD, "", 11, 12, AT_EMPTY_PATH)));
+    pmode_here("root");
+    fflush(stdout);
+    pid_t asks = fork();
+    if (!asks) {
+        if (setgroups(0, NULL) || setresgid(65534, 65534, 65534)) _exit(1);
+        if (setresuid(65534, 65534, 65534)) _exit(1);
+        printf("empty: read=%d", procm_result(syscall(439, AT_FDCWD, "", R_OK, AT_EMPTY_PATH)));
+        printf(" search=%d\n", procm_result(syscall(439, AT_FDCWD, "", X_OK, AT_EMPTY_PATH)));
+        fflush(stdout);
+        _exit(0);
+    }
+    waitpid(asks, NULL, 0);
+    printf("back=%d", procm_result(chmod(a, 0555)));
+    printf(" %d\n", procm_result(chown(a, 0, 0)));
+    if (chdir("/")) return 1;
+    /* The way up from an open directory below a closed root. */
+    printf("chmod=%d", procm_result(chmod(dir, 0555)));
+    printf(" %d\n", procm_result(chmod(a, 0700)));
+    pmode_nobody("a name", path, up, "msg");
+    pmode_nobody("the way up", path, up, "..");
+    pmode_nobody("a name above", path, up, "../execdomains");
+    pmode_nobody("a name back down", path, up, "../sysvipc/msg");
+    printf("chmod=%d\n", procm_result(chmod(a, 0555)));
+    /* Another proc file system on one of its directories. */
+    printf("nested=%d", procm_result(mount("proc", dir, "proc", 0, NULL)));
+    printf(" chmod=%d\n", procm_result(chmod(a, 0700)));
+    snprintf(path, sizeof path, "%s/execdomains", dir);
+    pmode_nobody("below another's root", path, AT_FDCWD, path);
+    printf("chmod=%d", procm_result(chmod(a, 0555)));
+    printf(" %d\n", procm_result(chmod(dir, 0700)));
+    pmode_nobody("below its own root", path, AT_FDCWD, path);
+    printf("umount=%d\n", procm_result(umount2(dir, 0)));
+    /* One without the directory. */
+    printf("subset=%d", procm_result(mount("proc", b, "proc", 0, "subset=pid")));
+    printf(" chmod=%d\n", procm_result(chmod(dir, 0700)));
+    snprintf(path, sizeof path, "%s/sysvipc/msg", b);
+    pmode_nobody("subset", path, AT_FDCWD, path);
+    printf("umount=%d\n", procm_result(umount2(b, 0)));
+    /* Bind mounts, with the modes changed after them. */
+    printf("chmod=%d", procm_result(chmod(file, 0600)));
+    printf(" bind=%d", procm_result(mount(dir, b, NULL, MS_BIND, NULL)));
+    printf(" %d\n", procm_result(mount(file, c, NULL, MS_BIND, NULL)));
+    snprintf(path, sizeof path, "%s/msg", b);
+    pmode_nobody("bound directory before", path, AT_FDCWD, path);
+    pmode_nobody("bound file before", c, AT_FDCWD, c);
+    printf("chmod=%d", procm_result(chmod(dir, 0755)));
+    printf(" %d\n", procm_result(chmod(file, 0644)));
+    pmode_show("bound directory", b, "");
+    pmode_show("bound file", c, "");
+    pmode_nobody("bound directory opened up", path, AT_FDCWD, path);
+    pmode_nobody("bound file opened up", c, AT_FDCWD, c);
+    printf("chmod=%d", procm_result(chmod(b, 0700)));
+    printf(" %d\n", procm_result(chmod(c, 0600)));
+    pmode_show("directory", a, "/sysvipc");
+    pmode_show("file", a, "/execdomains");
+    pmode_nobody("bound directory closed", path, AT_FDCWD, path);
+    pmode_nobody("bound file closed", c, AT_FDCWD, c);
+    printf("umount=%d", procm_result(umount2(b, 0)));
+    printf(" %d\n", procm_result(umount2(c, 0)));
+    /* An open file, by an empty path and its link. */
+    chmod(file, 0644);
+    int fd = open(file, O_RDONLY);
+    printf("chmod=%d\n", procm_result(chmod(file, 0600)));
+    snprintf(path, sizeof path, "/proc/self/fd/%d", fd);
+    fflush(stdout);
+    pid_t pid = fork();
+    if (!pid) {
+        struct stat st = {0};
+        if (setgroups(0, NULL) || setresgid(65534, 65534, 65534)) _exit(1);
+        if (setresuid(65534, 65534, 65534)) _exit(1);
+        printf("descriptor: empty=%d", procm_result(syscall(439, fd, "", R_OK, AT_EMPTY_PATH)));
+        printf(" access=%d", procm_result(access(path, R_OK)));
+        printf(" open=%d", procm_result(open(path, O_RDONLY) < 0));
+        printf(" stat=%d", procm_result(stat(path, &st)));
+        printf(" %o\n", st.st_mode);
+        fflush(stdout);
+        _exit(0);
+    }
+    waitpid(pid, NULL, 0);
+    printf("back=%d", procm_result(chmod(file, 0444)));
+    printf(" %d", procm_result(chown(dir, 0, 0)));
+    printf(" %d\n", procm_result(chmod(dir, 0555)));
+    close(fd);
+    /* One of another network namespace, changed through its link. */
+    fd = open("/proc/net/tcp", O_RDONLY);
+    snprintf(path, sizeof path, "/proc/self/fd/%d", fd);
+    printf("unshare=%d", procm_result(unshare(CLONE_NEWNET)));
+    printf(" chmod=%d", procm_result(chmod(path, 0640)));
+    printf(" chown=%d", procm_result(chown(path, 11, 12)));
+    pmode_fstat("open", fd);
+    printf("\n");
+    struct stat st = {0};
+    printf("through the link: %d", procm_result(stat(path, &st)));
+    printf(" %o %u:%u\n", st.st_mode, st.st_uid, st.st_gid);
+    pmode_show("this namespace", "/proc", "/net/tcp");
+    close(fd);
+    close(up);
+    umount2(a, 0);
+    unlink(c);
+    rmdir(a);
+    rmdir(b);
+    return 0;
+}
 static int proc_mount_case(void) {
     fflush(stdout);
     pid_t child = fork();
@@ -61057,6 +61213,7 @@ int main(int argc, char **argv) {
     if (!strcmp(mode, "listing-copy-out")) return listing_copy_out_case();
     if (!strcmp(mode, "proc-modes")) return proc_modes_case();
     if (!strcmp(mode, "proc-net-modes")) return proc_net_modes_case();
+    if (!strcmp(mode, "proc-modes-reached")) return proc_modes_reached_case();
     if (!strcmp(mode, "proc-mount")) return proc_mount_case();
     if (!strcmp(mode, "proc-remount")) return proc_remount_case();
     if (!strcmp(mode, "proc-copy")) return proc_copy_case();

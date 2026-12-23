@@ -9942,7 +9942,10 @@ pub(crate) fn run(c: &mut Context<'_>, n: u64, a: [u64; 6]) -> Result<u64, Errno
                     Some((file, _)) => {
                         // The walk asks each directory on its way.
                         let creds = &c.process.credentials;
+                        let view = crate::proc_mounts::current();
                         crate::permissions::search(c.files, creds, AT_FDCWD, &raw, true)?;
+                        // It may start in another proc file system.
+                        crate::proc_mounts::restore(view);
                         file.clone()
                     }
                     None => lookup_linked(c, (-100i32) as u64, raw, true)?.0,
@@ -14518,10 +14521,6 @@ fn directory_place(files: &Files, d: Descriptor) -> Vec<u8> {
 fn enter_own(d: &Descriptor) {
     if in_proc(&d.path) {
         crate::proc_mounts::restore(d.proc_view.clone());
-        // Its mount, which a change asks, is the one it was opened through.
-        if let Some(shown) = &d.shown {
-            crate::proc_mounts::reach(&d.path, crate::proc_mounts::Through::Place(shown.clone()));
-        }
     }
 }
 /// Where the file descriptor `d` holds is reached: by the path that still

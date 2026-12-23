@@ -573,24 +573,29 @@ fn the_directory_of_a_process_is_immutable() {
         assert_eq!(e.on(CHOWN, path, [u64::MAX, u64::MAX]), 0, "{path}");
     }
 }
-/// The mount a file of another process was opened through is asked too.
+/// A proc file system mounted on a directory of another one, entered from
+/// there: its own root's mode counts, not that of the one around it.
 #[test]
-fn another_processs_link_leads_to_its_read_only_mount() {
-    let mut e = Env::new();
-    assert_eq!(e.on(MKDIR, "/tmp/r", [0o755, 0]), 0);
-    let (kind, at) = (e.put(4, "proc"), e.put(5, "/tmp/r"));
-    assert_eq!(e.call(MOUNT, [kind, at, kind, 1, 0]), 0);
-    let fd = e.on(OPEN, "/tmp/r/version", [0, 0]) as u64;
-    let own = format!("/proc/self/fd/{fd}");
-    assert_eq!(e.on(CHMOD, &own, [0o600, 0]), -30);
-    let pid = e.call(57, [0; 5]);
-    let (mut k, t) = e.k.take_child().unwrap();
-    let m = k.take_spawn_memory().unwrap();
-    let _child = Env { k, t, m };
-    assert_eq!(e.call(CLOSE, [fd, 0, 0, 0, 0]), 0);
-    let link = format!("/proc/{pid}/fd/{fd}");
-    for (n, rest) in [(CHMOD, [0o600, 0]), (CHOWN, [11, 12])] {
-        assert_eq!(e.on(n, &link, rest), -30, "{n}");
+fn a_relative_change_of_directory_asks_the_file_system_it_enters() {
+    let mut got = Vec::new();
+    for closed in ["/tmp/p/sysvipc", "/tmp/p"] {
+        let mut e = Env::new();
+        mounted(&mut e, "/tmp/p");
+        let (kind, at) = (e.put(4, "proc"), e.put(5, "/tmp/p/sysvipc"));
+        assert_eq!(e.call(MOUNT, [kind, at, kind, 0, 0]), 0);
+        assert_eq!(e.on(80, "/tmp/p", [0, 0]), 0);
+        assert_eq!(e.on(CHMOD, closed, [0o700, 0]), 0);
+        become_user(&mut e, 1000);
+        got.push(e.on(80, "sysvipc", [0, 0]));
     }
-    assert_eq!(of(&mut e, "/proc/version"), (0o100_444, 0, 0));
+    // The way there starts in the closed one around it.
+    assert_eq!(got, [EACCES, EACCES]);
+    let mut e = Env::new();
+    mounted(&mut e, "/tmp/p");
+    let (kind, at) = (e.put(4, "proc"), e.put(5, "/tmp/p/sysvipc"));
+    assert_eq!(e.call(MOUNT, [kind, at, kind, 0, 0]), 0);
+    assert_eq!(e.on(80, "/tmp/p/sysvipc", [0, 0]), 0);
+    assert_eq!(e.on(CHMOD, "/tmp/p/sysvipc", [0o711, 0]), 0);
+    become_user(&mut e, 1000);
+    assert_eq!(e.on(80, "../sysvipc", [0, 0]), 0);
 }

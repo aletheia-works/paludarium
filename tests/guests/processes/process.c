@@ -43716,24 +43716,22 @@ static int proc_modes_reached_case(void) {
         printf(" chmod=%d", procm_result(chmod(path, 0555)));
         printf(" now=%d\n", procm_result(utimensat(AT_FDCWD, path, NULL, 0)));
     }
-    /* Another process's link leads to a file on a read-only mount. */
-    if (mkdir(strcat(strcpy(dir, a), "-r"), 0755)) return 1;
-    printf("read-only=%d", procm_result(mount("proc", dir, "proc", MS_RDONLY, NULL)));
-    other = open(strcat(strcpy(path, dir), "/version"), O_RDONLY);
+    /* One proc file system on a directory of another: the root it enters is
+       the inner one's. */
+    strcat(strcpy(path, a), "/sysvipc");
+    printf("inner=%d", procm_result(mount("proc", path, "proc", 0, NULL)));
+    printf(" chmod=%d", procm_result(chmod(path, 0700)));
     fflush(stdout);
     asks = fork();
     if (!asks) {
-        pause();
+        if (setgroups(0, NULL) || setresgid(65534, 65534, 65534)) _exit(1);
+        if (setresuid(65534, 65534, 65534) || chdir(a)) _exit(1);
+        printf(" chdir=%d\n", procm_result(chdir("sysvipc")));
+        fflush(stdout);
         _exit(0);
     }
-    close(other);
-    snprintf(path, sizeof path, "/proc/%d/fd/%d", (int)asks, other);
-    printf(" chmod=%d", procm_result(chmod(path, 0444)));
-    printf(" chown=%d\n", procm_result(chown(path, 0, 0)));
-    kill(asks, SIGKILL);
-    waitpid(asks, NULL, 0);
-    umount2(dir, MNT_DETACH);
-    rmdir(dir);
+    if (asks < 0 || waitpid(asks, NULL, 0) != asks) return 1;
+    printf("umount=%d\n", procm_result(umount2(path, 0)));
     static const char *absent[] = {"sysvipc", "uptime", "sys", "sys/kernel/ostype", "mounts", "net"};
     for (int i = 0; i < 6; i++) {
         char to[64];

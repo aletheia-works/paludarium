@@ -72,6 +72,7 @@ jobs:
           RUSTUP_TOOLCHAIN: stable
       # rerun-unacquired.yml's decision, from main, after each CI run.
       - run: python3 -B scripts/ci-rerun.py --self-test
+      - run: python3 -B scripts/processes-part.py --self-test
       # The nightly comparison on the latest kernel, and its list of known differences.
       - run: python3 -B ci/latest-kernel/differences.py --self-test
       - id: groups
@@ -410,9 +411,15 @@ jobs:
   # second. So compiled code, not the interpreter, runs the guests'
   # instructions.
   differential-jit:
-    name: differential tests with the native JIT (x86-64 Linux)
+    name: differential tests with the native JIT (x86-64 Linux), part ${{ matrix.part }}
     needs: [changes, quick]
     if: ${{ !cancelled() && needs.quick.result == 'success' && needs.changes.outputs.rust == 'true' }}
+    # Two jobs of about the same length: the first runs every other suite and some
+    # of diff_processes' cases, the second the rest of them.
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [1, 2]
     runs-on: ubuntu-26.04
     timeout-minutes: 60
     steps:
@@ -422,6 +429,8 @@ jobs:
       - name: Install the pinned Rust toolchain
         uses: ./.github/actions/rust-toolchain
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          save-if: ${{ matrix.part == 1 }}
       - uses: ./.github/actions/guest-toolchain
         with:
           packages: musl-tools
@@ -453,14 +462,24 @@ jobs:
           if [ -e /proc/sys/kernel/apparmor_restrict_unprivileged_userns ]; then
             sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
           fi
+      # How long the tests take goes by it.
+      - name: Show the runner's processor
+        run: lscpu | grep 'Model name'
       # diff_events and diff_threads run the emulator's binary, with --jit=1
       # from PALUDARIUM_TEST_JIT.
       - name: Build the emulator's binary
+        if: matrix.part == 1
         run: cargo build --locked -p paludarium
       - name: Differential tests with the native JIT
+        if: matrix.part == 1
         env:
           PALUDARIUM_TEST_JIT: "1"
-        run: cargo test --locked -p paludarium-harness --test diff_core --test diff_instructions --test parallel_instructions --test diff_signals_time --test diff_terminal --test diff_encodings --test diff_processes --test diff_network --test diff_events --test diff_threads --test diff_files -- --nocapture
+        run: cargo test --locked -p paludarium-harness --test diff_core --test diff_instructions --test parallel_instructions --test diff_signals_time --test diff_terminal --test diff_encodings --test diff_network --test diff_events --test diff_threads --test diff_files -- --nocapture
+      - name: This part of diff_processes with the native JIT
+        if: ${{ !cancelled() }}
+        env:
+          PALUDARIUM_TEST_JIT: "1"
+        run: python3 -B scripts/processes-part.py ${{ matrix.part }} --test diff_processes
 
   coverage:
     name: line coverage >= 80%

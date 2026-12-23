@@ -428,7 +428,10 @@ fn an_empty_path_counts_the_names_of_dev_too() {
 /// not that of the kernel's `/dev`.
 #[test]
 fn an_empty_path_keeps_to_an_ordinary_dev() {
+    const FORK: u64 = 57;
     const CHDIR: u64 = 80;
+    const UNSHARE: u64 = 272;
+    const NEWNS: u64 = 0x2_0000;
     const PIVOT_ROOT: u64 = 155;
     const NEWFSTATAT: u64 = 262;
     const STATX: u64 = 332;
@@ -453,8 +456,22 @@ fn an_empty_path_keeps_to_an_ordinary_dev() {
     };
     let before = counted(&mut e);
     assert_eq!(before[2..], [3, 60]);
-    assert_eq!(e.two(PIVOT_ROOT, "/tmp/d", "/tmp/d/old"), 0);
-    assert_eq!(counted(&mut e), before);
+    // In a mount namespace of the child's own, whose root the tmpfs becomes.
+    assert!(e.call(FORK, [0; 5]) > 0);
+    let (mut k, t) = e.k.take_child().unwrap();
+    let m = k.take_spawn_memory().unwrap();
+    let mut child = Env { k, t, m };
+    assert_eq!(child.call(UNSHARE, [NEWNS, 0, 0, 0, 0]), 0);
+    assert_eq!(child.two(PIVOT_ROOT, "/tmp/d", "/tmp/d/old"), 0);
+    assert_eq!(counted(&mut child), before);
+    // Removed by its other path, it is still not the kernel's own.
+    for dir in ["/tmp/d/dev/one", "/tmp/d/dev"] {
+        assert_eq!(e.on(RMDIR, dir, [0, 0]), 0, "{dir}");
+    }
+    let empty = child.put(0, "");
+    let by_fstatat = child.call(NEWFSTATAT, [FDCWD, empty, OUT, EMPTY_PATH, 0]);
+    let by_statx = child.call(STATX, [FDCWD, empty, EMPTY_PATH, 0x7ff, OUT]);
+    assert_eq!([by_fstatat, by_statx], [-2, -2]);
 }
 
 /// A working directory in `/proc` or `/sys` has by an empty path what `stat`

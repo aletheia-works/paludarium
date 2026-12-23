@@ -106,6 +106,10 @@ static void over_proc(unsigned long flags) {
     printf(" over=%d\n", failed(mount("none", "/proc", "proc", flags, NULL)));
     tell("/proc", "/proc", -1, -1);
     tell("status", "/proc/self/status", -1, -1);
+    tell("by a dot", "/proc/self/fd/.", -1, -1);
+    tell("by two", "/proc/self/fd/../status", -1, -1);
+    tell("/dev/fd", "/dev/fd", -1, -1);
+    tell("/dev/fd by a dot", "/dev/fd/.", -1, -1);
     /* The machine's own flags differ, but it has neither of these. */
     tell("/proc before", NULL, before[0], BOTH);
     tell("status before", NULL, before[1], BOTH);

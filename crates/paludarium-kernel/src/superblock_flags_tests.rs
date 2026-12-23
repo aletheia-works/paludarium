@@ -206,6 +206,17 @@ fn an_open_file_of_proc_keeps_its_mounts_flags() {
     let fds = ["/proc", "/proc/self/status"].map(|at| e.on(OPEN, at, [0, 0]) as u64);
     assert_eq!(mount(&mut e, "proc", "/proc", MS_SYNCHRONOUS), 0);
     assert_eq!(flags(&mut e, "/proc"), 0x1030);
+    // A path the kernel's own links and dots lead on is on the new one.
+    for path in [
+        "/dev/fd/.",
+        "/dev/fd/..",
+        "/dev/fd",
+        "/proc/./self",
+        "/proc/self/fd/.",
+        "/proc/self/fd/../status",
+    ] {
+        assert_eq!(flags(&mut e, path), 0x1030, "{path}");
+    }
     for fd in fds {
         assert_eq!(e.call(FSTATFS, [fd, OUT, 0, 0, 0]), 0);
         assert_eq!(e.m.read_u64(GuestAddr(OUT + 80)).unwrap(), 0x102e);

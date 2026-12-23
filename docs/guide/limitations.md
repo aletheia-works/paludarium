@@ -2073,8 +2073,9 @@ still follow 7.0 and are moving to master
   read-only while a file is open for writing through it, where Linux gives
   `EBUSY`. `fstatfs` of a file of `/proc` or `/dev` opened while a mount made
   later shows such files tells the flags of the mount now at the place it was
-  opened at, where Linux tells those of the mount it was opened on (in
-  progress). Not supported either are `fspick` of `/proc` or `/dev`, and an
+  opened at, or of the mount from start-up for one reached by a link of
+  `/dev` (`/dev/fd/.`), where Linux tells those of the mount it was opened on
+  (in progress). Not supported either are `fspick` of `/proc` or `/dev`, and an
   idmapped mount (`mount_setattr`'s and `open_tree_attr`'s
   `MOUNT_ATTR_IDMAP`, after the checks of its user namespace's descriptor).
   The differential test of `FSMOUNT_NAMESPACE`, new in Linux master, runs on

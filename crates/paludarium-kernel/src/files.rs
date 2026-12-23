@@ -4187,8 +4187,14 @@ fn fifo_place(c: &Context<'_>, d: &Descriptor, stat: &FileStat) -> Option<Vec<u8
 /// mount the call reached the file through, or of the kernel's own; and
 /// `ST_VALID` alone for the kernel's internal mounts (pipes, sockets,
 /// anonymous inodes, pidfs, secretmem, a queue `mq_open` opened), which
-/// `kern_mount` makes with no flag.
-fn mount_statfs_flags(c: &Context<'_>, stats: &paludarium_host::FsStats, path: &[u8]) -> u64 {
+/// `kern_mount` makes with no flag. With `opened` it is the path of an open
+/// file, which stays on its mount whatever is mounted over it.
+fn mount_statfs_flags(
+    c: &Context<'_>,
+    stats: &paludarium_host::FsStats,
+    path: &[u8],
+    opened: bool,
+) -> u64 {
     let internal = [
         PID_FS_MAGIC,
         ANON_INODE_FS_MAGIC,
@@ -4203,7 +4209,7 @@ fn mount_statfs_flags(c: &Context<'_>, stats: &paludarium_host::FsStats, path: &
     let own = [PROC_SUPER_MAGIC, DEVPTS_SUPER_MAGIC, MQUEUE_MAGIC].contains(&stats.kind);
     let namespace = stats.kind == NSFS_MAGIC;
     if own || namespace || generated(path) {
-        let Some((flags, read_only, common)) = generated_statfs(c, path, namespace) else {
+        let Some((flags, read_only, common)) = generated_statfs(c, path, namespace, opened) else {
             return 0x20;
         };
         use paludarium_vfs::mount_flags as mnt;
@@ -4228,10 +4234,23 @@ fn mount_statfs_flags(c: &Context<'_>, stats: &paludarium_host::FsStats, path: &
 /// through, or of the kernel's own that holds it: the mount's, whether it
 /// or its superblock is read-only, and its superblock's others. A
 /// `namespace` file is on a mount of its own (a bind of it) or on nsfs's
-/// internal one (none), never on the proc mount its link is on.
-fn generated_statfs(c: &Context<'_>, path: &[u8], namespace: bool) -> Option<(u32, bool, u64)> {
+/// internal one (none), never on the proc mount its link is on. A path the
+/// call went on to by a link or a `.` of the kernel's (`/dev/fd/.`) is on
+/// the mount a walk of it finds; an `opened` file no mount was noted for is
+/// on the kernel's own.
+fn generated_statfs(
+    c: &Context<'_>,
+    path: &[u8],
+    namespace: bool,
+    opened: bool,
+) -> Option<(u32, bool, u64)> {
     use crate::proc_mounts::Through;
     let holds = |kind: &str| !namespace || kind == "nsfs";
+    let on = |place: &[u8]| {
+        generated_mount_at(&c.files.namespaced(), &c.files.root(), place)
+            .filter(|at| holds(at.kind))
+            .map(|at| (at.flags, at.read_only, at.common))
+    };
     let through = match crate::proc_mounts::reached(path) {
         Some(Through::Mount {
             flags,
@@ -4240,13 +4259,9 @@ fn generated_statfs(c: &Context<'_>, path: &[u8], namespace: bool) -> Option<(u3
             kind,
             ..
         }) => holds(kind).then_some((flags, read_only, common)),
-        Some(Through::Place(place)) => c
-            .files
-            .namespaced()
-            .generated_mount_in(&c.files.root(), &place, false)
-            .filter(|at| holds(at.kind))
-            .map(|at| (at.flags, at.read_only, at.common)),
-        None => None,
+        Some(Through::Place(place)) => on(&place),
+        None if opened => None,
+        None => on(path),
     };
     if through.is_some() || namespace {
         return through;
@@ -4271,7 +4286,7 @@ fn descriptor_statfs_flags(
         return 0x20;
     }
     let place = d.file.stat().ok().and_then(|stat| fifo_place(c, d, &stat));
-    mount_statfs_flags(c, stats, place.as_deref().unwrap_or(&d.path))
+    mount_statfs_flags(c, stats, place.as_deref().unwrap_or(&d.path), true)
 }
 /// Linux's 120-byte `struct statfs` of the file system on `device`, with
 /// `f_flags` and `f_fsid` [`crate::fanotify::fsid`]'s.
@@ -10129,7 +10144,8 @@ pub(crate) fn run(c: &mut Context<'_>, n: u64, a: [u64; 6]) -> Result<u64, Errno
             // that file's mount.
             let flags = match linked_descriptor(c, &p)? {
                 Some(d) => descriptor_statfs_flags(c, &d, &stats),
-                None => mount_statfs_flags(c, &stats, &p),
+                // As one in `/dev` leads to `/proc` (`/dev/fd`).
+                None => mount_statfs_flags(c, &stats, &dev_followed(&p, true), false),
             };
             write_statfs(c, a[1], stats, watched_device(c, &p, true), flags)
         }

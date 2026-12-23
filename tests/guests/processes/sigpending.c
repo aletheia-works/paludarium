@@ -509,6 +509,221 @@ CASE(timer_set_again) {
         syscall(SYS_timer_delete, idof(t));
     }
 }
+/* Every way a timer's signal waits, beside what, and ends: for the process or
+   one thread, by a standard and a real-time number, with room for another
+   signal's siginfo or none. A signal shows as t<timer>, with + for overruns,
+   or as s<si_code>. */
+static struct {
+    int n, thread, room;
+    timer_t t[2];
+} cell;
+static void seen(int code, int value, int overrun) {
+    if (code == SI_TIMER)
+        printf(" t%d%s", value, overrun > 0 ? "+" : overrun ? "?" : "");
+    else
+        printf(" s%d", code);
+}
+static void take_all(int n) {
+    sigset_t s;
+    sigemptyset(&s);
+    sigaddset(&s, n);
+    struct timespec z = {0, 0};
+    siginfo_t i;
+    for (int j = 0; j < 6 && sigtimedwait(&s, &i, &z) == n; j++) {
+        seen(i.si_code, i.si_value.sival_int, i.si_overrun);
+        if (i.si_code == SI_TIMER)
+            printf("%s", syscall(SYS_timer_getoverrun, i.si_timerid) == i.si_overrun ? "" : "!");
+    }
+}
+static void cell_make(int i) {
+    struct sigevent e = {.sigev_notify = cell.thread ? SIGEV_THREAD_ID : SIGEV_SIGNAL, .sigev_signo = cell.n};
+    e.sigev_value.sival_int = i + 1;
+    int tid = syscall(SYS_gettid), id = -1;
+    memcpy((char *)&e + 16, &tid, sizeof tid);
+    if (syscall(SYS_timer_create, CLOCK_MONOTONIC, &e, &id)) printf("[timer %s]", en(errno));
+    cell.t[i] = (timer_t)(long)id;
+}
+/* Every `every` ms, if not 0. */
+static void cell_arm(int i, int every) {
+    struct itimerspec s = {.it_value = {0, 1000000}, .it_interval = {0, every * 1000000}};
+    syscall(SYS_timer_settime, idof(cell.t[i]), 0, &s, 0);
+    usleep(every ? every * 2500 : 5000);
+}
+static void cell_send(void) {
+    /* At the limit these two are left with their number alone. */
+    raw(cell.n, cell.n < 32 || cell.room ? SI_QUEUE : SI_USER, cell.thread);
+}
+static void cell_info(int n, siginfo_t *i, void *c) {
+    (void)n;
+    (void)c;
+    seen(i->si_code, i->si_value.sival_int, i->si_overrun);
+}
+static void cell_inside(int n) {
+    (void)n;
+    printf(" (");
+    take_all(cell.n);
+    printf(" )");
+}
+static void cell_again(int n) {
+    (void)n;
+    cell_arm(0, 0);
+    printf(" (");
+    take_all(cell.n);
+    printf(" )");
+}
+static void cell_leave(int n) {
+    (void)n;
+    cell_arm(0, 0);
+}
+static void unblock(int a, int b) {
+    sigset_t s;
+    sigemptyset(&s);
+    sigaddset(&s, a);
+    if (b) sigaddset(&s, b);
+    sigprocmask(SIG_UNBLOCK, &s, NULL);
+}
+/* SIGHUP's handler, which blocks everything, runs before the cell's signal is
+   delivered to its own. */
+static void cell_first(void (*handler)(int)) {
+    struct sigaction a = {.sa_handler = handler}, b = {.sa_sigaction = cell_info, .sa_flags = SA_SIGINFO};
+    sigfillset(&a.sa_mask);
+    sigfillset(&b.sa_mask);
+    sigaction(SIGHUP, &a, NULL);
+    sigaction(cell.n, &b, NULL);
+    raw(SIGHUP, SI_QUEUE, cell.thread);
+    unblock(SIGHUP, cell.n);
+}
+static void end_take(void) {}
+static void end_handler(void) {
+    struct sigaction a = {.sa_sigaction = cell_info, .sa_flags = SA_SIGINFO};
+    sigfillset(&a.sa_mask);
+    sigaction(cell.n, &a, NULL);
+    unblock(cell.n, 0);
+}
+static void end_delete(void) {
+    syscall(SYS_timer_delete, idof(cell.t[0]));
+}
+static void end_remake(void) {
+    end_delete();
+    cell_make(0);
+    cell_arm(0, 0);
+}
+static void end_set_again(void) {
+    cell_arm(0, 0);
+}
+static void end_set_later(void) {
+    struct itimerspec s = {.it_value = {1000, 0}};
+    syscall(SYS_timer_settime, idof(cell.t[0]), 0, &s, 0);
+}
+static void end_disarm(void) {
+    struct itimerspec s = {.it_value = {0, 0}};
+    syscall(SYS_timer_settime, idof(cell.t[0]), 0, &s, 0);
+}
+static void end_ignored(void) {
+    signal(cell.n, SIG_IGN);
+    signal(cell.n, SIG_DFL);
+}
+static void end_ignored_again(void) {
+    signal(cell.n, SIG_IGN);
+    cell_arm(0, 0);
+    signal(cell.n, SIG_DFL);
+}
+static void end_inside(void) {
+    cell_first(cell_inside);
+}
+static void end_inside_again(void) {
+    cell_first(cell_again);
+}
+static void end_after(void) {
+    cell_first(cell_leave);
+}
+static void end_signalfd(void) {
+    sigset_t s;
+    sigemptyset(&s);
+    sigaddset(&s, cell.n);
+    int fd = signalfd(-1, &s, SFD_NONBLOCK);
+    struct signalfd_siginfo i;
+    for (int j = 0; j < 6 && read(fd, &i, sizeof i) == sizeof i; j++) seen(i.ssi_code, i.ssi_int, i.ssi_overrun);
+    close(fd);
+}
+static void end_exec(void) {
+    printf(" exec:%s", run(cell.n < 32 ? "left-standard" : "left-real-time"));
+}
+static void wait_alone(void) {
+    cell_arm(0, 0);
+}
+static void wait_after(void) {
+    cell_send();
+    cell_arm(0, 0);
+}
+static void wait_before(void) {
+    cell_arm(0, 0);
+    cell_send();
+}
+static void wait_often(void) {
+    cell_arm(0, 30);
+}
+static void wait_two(void) {
+    cell_arm(0, 0);
+    cell_arm(1, 0);
+}
+static void wait_between(void) {
+    cell_arm(0, 0);
+    cell_send();
+    cell_arm(1, 0);
+}
+static void wait_two_after(void) {
+    cell_send();
+    cell_arm(0, 0);
+    cell_arm(1, 0);
+}
+static void table(int u, int thread) {
+#define WAY(name) {#name, name}
+    static const struct {
+        const char *name;
+        void (*run)(void);
+    } waits[] = {WAY(wait_alone), WAY(wait_after), WAY(wait_before), WAY(wait_often),
+                 WAY(wait_two), WAY(wait_between), WAY(wait_two_after)},
+      ends[] = {WAY(end_take), WAY(end_handler), WAY(end_delete), WAY(end_remake), WAY(end_set_again),
+                WAY(end_set_later), WAY(end_disarm), WAY(end_ignored), WAY(end_ignored_again), WAY(end_inside),
+                WAY(end_inside_again), WAY(end_after), WAY(end_signalfd), WAY(end_exec)};
+    become(u);
+    alarm(100);
+    for (unsigned w = 0; w < sizeof waits / sizeof *waits; w++)
+        for (unsigned e = 0; e < sizeof ends / sizeof *ends; e++)
+            for (int i = 0; i < 4; i++) {
+                fflush(stdout);
+                pid_t p = fork();
+                if (!p) {
+                    cell.thread = thread;
+                    cell.n = i & 1 ? RT : SIGUSR1;
+                    cell.room = i & 2;
+                    block();
+                    siglimit(0, 100, 100);
+                    cell_make(0);
+                    cell_make(1);
+                    if (!cell.room) siglimit(0, 1, 100);
+                    printf("\n%s %s %s %s:", waits[w].name, ends[e].name, cell.n < 32 ? "standard" : "real-time",
+                           cell.room ? "room" : "full");
+                    waits[w].run();
+                    ends[e].run();
+                    printf(" |");
+                    take_all(cell.n);
+                    printf(" q=%d", sigq());
+                    fflush(stdout);
+                    _exit(0);
+                }
+                int status = -1;
+                waitpid(p, &status, 0);
+                if (status) printf(" [status %x]", status);
+            }
+}
+CASE(process_table) {
+    table(u, 0);
+}
+CASE(thread_table) {
+    table(u, 1);
+}
 CASE(child) {
     full(u, 2);
     fflush(stdout);
@@ -1092,6 +1307,7 @@ static const struct row {
                    {"timer_after_bare", timer_after_bare},
                    {"directed_timers", directed_timers},
                    {"timer_set_again", timer_set_again}},
+  process_rows[] = {{"process_table", process_table}}, thread_rows[] = {{"thread_table", thread_table}},
   namespaces[] = {{"ns_inside", ns_inside}, {"ns_outside_sees", ns_outside_sees}, {"ns_root_made", ns_root_made}};
 #define MODE(name, rows, uid) {name, rows, sizeof rows / sizeof *rows, uid}
 static const struct {
@@ -1100,7 +1316,9 @@ static const struct {
     size_t count;
     int uid;
 } modes[] = {MODE("sigpending-signals", signals, 40000), MODE("sigpending-timers", timers_rows, 41000),
-             MODE("sigpending-namespace", namespaces, 42000)};
+             MODE("sigpending-namespace", namespaces, 42000),
+             MODE("sigpending-process-timers", process_rows, 43000),
+             MODE("sigpending-thread-timers", thread_rows, 44000)};
 
 static void row(const struct row *row) {
     printf("%s: ", row->name);
@@ -1128,6 +1346,11 @@ int main(int argc, char **argv) {
     /* The program the rows run. */
     if (!strcmp(mode, "ran")) {
         printf("ran q=%d ", sigq());
+        return 0;
+    }
+    if (!strncmp(mode, "left-", 5)) {
+        take_all(strcmp(mode, "left-standard") ? RT : SIGUSR1);
+        printf(" q=%d", sigq());
         return 0;
     }
     for (size_t i = 0; i < sizeof modes / sizeof *modes; i++) {

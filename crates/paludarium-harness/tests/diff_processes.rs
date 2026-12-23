@@ -1872,8 +1872,12 @@ mod linux {
         signalfd_threads => ("signalfd-threads", "signalfd"),
         // Becomes users of its own and makes user namespaces.
         sigpending_namespace => ("sigpending-namespace", "sigpending", root),
+        // Becomes a user of its own, whose timers it counts.
+        sigpending_process_timers => ("sigpending-process-timers", "sigpending", root),
         // Becomes users of its own, whose signals it counts.
         sigpending_signals => ("sigpending-signals", "sigpending", root),
+        // Becomes a user of its own, whose timers it counts.
+        sigpending_thread_timers => ("sigpending-thread-timers", "sigpending", root),
         // Becomes users of its own, whose timers it counts.
         sigpending_timers => ("sigpending-timers", "sigpending", root),
         stale_code => ("stale-code", "stale-code"),

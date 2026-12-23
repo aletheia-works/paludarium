@@ -424,6 +424,30 @@ fn a_rename_that_changes_the_case_moves_the_mounts() {
     drop(host);
 }
 
+/// One name is respelled only in one directory, and only where that does
+/// not list the new spelling: `DIR` may take `A` for its `a` (an ext4
+/// directory with `FS_CASEFOLD_FL`) where `Dir` beside it does not.
+#[test]
+fn a_name_is_respelled_in_its_own_directory_only() {
+    let (fs, _) = machine();
+    for directory in [&b"/tmp/Dir"[..], b"/tmp/DIR"] {
+        fs.mkdir(directory, 0o755).unwrap();
+    }
+    fs.open(b"/tmp/Dir/a", 66, 0o600).unwrap();
+    fs.link(b"/tmp/Dir/a", b"/tmp/DIR/a").unwrap();
+    fs.link(b"/tmp/Dir/a", b"/tmp/Dir/b").unwrap();
+    for (new, respelled) in [
+        (&b"/tmp/Dir/a"[..], false),
+        (b"/tmp/Dir/b", false),
+        (b"/tmp/DIR/a", false),
+        (b"/tmp/DIR/A", false),
+        (b"/tmp/Dir/A", true),
+    ] {
+        let found = NamespacedFs::respelled(&*fs, b"/tmp/Dir/a", new);
+        assert_eq!(found, respelled, "{}", new.escape_ascii());
+    }
+}
+
 /// Two hard links whose paths differ only in case, in one directory or in
 /// two, are two names where case counts: a rename of one onto the other does
 /// nothing, and the mounts on them stay.

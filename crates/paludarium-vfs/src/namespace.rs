@@ -2017,22 +2017,23 @@ impl NamespacedFs {
         };
         file(old).is_ok_and(|a| a.1 != 0 && file(new).is_ok_and(|b| a == b))
     }
-    /// Whether `old` and `new`, which name one file on `fs`, are one name in
-    /// upper and lower case that `fs` takes for the same, and not two hard
-    /// links: a host that does so renames it. Of two links, the directory of
-    /// `new` lists that name as it is spelled.
+    /// Whether `old` and `new`, which name one file on `fs`, are one name
+    /// spelled in two ways, as in upper and lower case, that `fs` takes for
+    /// the same: a host that does so renames it. Two hard links are not, and
+    /// are in two directories, or the one they are in lists `new` as it is
+    /// spelled.
     fn respelled(fs: &dyn FileSystem, old: &[u8], new: &[u8]) -> bool {
-        let lower = |p: &[u8]| String::from_utf8_lossy(p).to_lowercase();
         let split = |p: &[u8]| {
             let at = p.iter().rposition(|&b| b == b'/').map_or(0, |at| at + 1);
             (p[..at].to_vec(), p[at..].to_vec())
         };
-        let ((_, a), (directory, b)) = (split(old), split(new));
-        if a == b || lower(old) != lower(new) {
-            return false;
-        }
-        fs.read_dir(&directory)
-            .is_ok_and(|names| !names.iter().any(|e| e.name == b))
+        let ((from, a), (to, b)) = (split(old), split(new));
+        let inode = |directory: &[u8]| fs.metadata(directory, true).map(|s| s.inode);
+        a != b
+            && (from == to || inode(&from).is_ok_and(|from| inode(&to) == Ok(from)))
+            && fs
+                .read_dir(&to)
+                .is_ok_and(|names| !names.iter().any(|e| e.name == b))
     }
     /// Has the mounts of every table follow a rename of `a` to `b`, paths in
     /// the mount `on` (both swapped with `swap`) ([`Self::followed`]).

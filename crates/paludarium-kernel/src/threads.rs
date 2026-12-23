@@ -2165,6 +2165,15 @@ impl ThreadGroup {
             sched.absolute_deadline()
         })
     }
+    /// Where thread `tid`, a deadline task, stands, with the CPU time it has
+    /// used counted ([`crate::scheduling::Sched::dl_charge`]).
+    pub(crate) fn deadline_now(&self, tid: u32) -> crate::scheduling::Dl {
+        let cpu = self.last_thread_cpu(tid).unwrap_or(0);
+        self.change_sched(tid, |sched| {
+            sched.dl_charge(cpu);
+            sched.dl
+        })
+    }
     /// Thread `tid` is a deadline task now, or is not, as its waits are to
     /// know without a lock ([`crate::Usage::deadline`]).
     pub(crate) fn mark_deadline(&self, tid: u32, deadline: bool) {

@@ -49,6 +49,9 @@ pub(crate) struct Clamp {
     pub user: bool,
 }
 
+/// `SCHED_GETATTR_FLAG_DL_DYNAMIC`: what a deadline task has left now.
+pub(crate) const FLAG_DYNAMIC: u32 = 1;
+
 /// Where a deadline task stands: the absolute deadline of its current
 /// period, in nanoseconds of the monotonic clock, the runtime it has left
 /// before then, and its CPU time when that was last brought up to date.

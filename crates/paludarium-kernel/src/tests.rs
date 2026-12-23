@@ -586,7 +586,11 @@ fn scheduling_policies_are_kept_and_reported() {
     assert_eq!(f.ret(nr::SCHED_GETATTR, &[0, 0, 56, 0]), einval);
     assert_eq!(f.ret(nr::SCHED_GETATTR, &[0, DATA, 47, 0]), einval);
     assert_eq!(f.ret(nr::SCHED_GETATTR, &[0, DATA, 56, 1]), einval);
-    assert_eq!(f.ret(nr::SCHED_GETATTR, &[99, DATA, 56, 0]), esrch);
+    assert_eq!(f.ret(nr::SCHED_GETATTR, &[0, DATA, 56, 2]), einval);
+    for flags in [0, 1, 2] {
+        assert_eq!(f.ret(nr::SCHED_GETATTR, &[99, DATA, 56, flags]), esrch);
+    }
+    assert_eq!(f.ret(nr::SCHED_GETATTR, &[99, DATA, 47, 1]), einval);
     assert_eq!(f.ret(nr::SCHED_GETATTR, &[0, DATA, 48, 0]), 0);
     assert_eq!(f.mem.read_value(GuestAddr(DATA), 4).unwrap(), 48);
     // Without CAP_SYS_NICE, a real-time policy needs RLIMIT_RTPRIO.

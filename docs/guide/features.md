@@ -2314,7 +2314,10 @@ kernel.
   `sched_getscheduler`, `sched_getparam` and `sched_getattr` report them, for a
   thread of any process; `sched_getattr` gives a normal policy's nice value
   and its slice as `sched_runtime`, and fills a buffer larger than the
-  structure with zeros, as Linux 6.13 and later. New threads and processes inherit them, as
+  structure with zeros, as Linux 6.13 and later. With
+  `SCHED_GETATTR_FLAG_DL_DYNAMIC` it gives, for a deadline task (`EINVAL` for
+  another), the runtime it has left and its absolute deadline by the monotonic
+  clock. New threads and processes inherit them, as
   Linux's `sched_fork` has it: with the reset flag a real-time or deadline
   task's child is a normal one with nice 0 and no flag, and a deadline task
   may not fork (`EAGAIN`); `sched_setaffinity` keeps every CPU for a

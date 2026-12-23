@@ -14338,6 +14338,13 @@ mod id_reuse {
         fn deadline(&mut self, n: usize) -> u64 {
             self.set(n, [48 | 6 << 32, 0, 0, 50 * Self::MS, 100 * Self::MS, 0])
         }
+        /// The runtime and deadline `sched_getattr` gives of child `n`.
+        fn getattr(&mut self, n: usize, flags: u64) -> [u64; 2] {
+            let pid = u64::from(self.children[n].1.tid);
+            let a = [pid, DATA + 0x500, 48, flags, 0, 0];
+            assert_eq!(syscall(&mut self.k, &mut self.t, &self.m, 315, a), 0);
+            [24, 32].map(|at| self.m.read_u64(GuestAddr(DATA + 0x500 + at)).unwrap())
+        }
         fn normal(&mut self, n: usize) {
             assert_eq!(self.set(n, [48, 0, 0, 0, 0, 0]), 0);
         }
@@ -14422,6 +14429,18 @@ mod id_reuse {
         // The one let in then is all there is room for.
         full.after(40);
         assert_eq!(full.room(), 1);
+    }
+    /// With `SCHED_GETATTR_FLAG_DL_DYNAMIC`: the runtime it has left, below 0
+    /// once it used more, and the deadline by the monotonic clock.
+    #[test]
+    fn a_deadline_task_tells_what_it_has_left_and_its_absolute_deadline() {
+        const MS: u64 = Full::MS;
+        let mut full = Full::new();
+        assert_eq!(full.getattr(0, 0), [50 * MS, 100 * MS]);
+        assert_eq!(full.getattr(0, 1), [30 * MS, 1100 * MS]);
+        full.change(0, |sched| sched.dl.runtime -= 31 * MS as i64);
+        assert_eq!(full.getattr(0, 1), [MS.wrapping_neg(), 1100 * MS]);
+        assert_eq!(full.getattr(0, 0), [50 * MS, 100 * MS]);
     }
     /// A recount leaves out a task that left, whose 0-lag time takes its
     /// share off again, as its return does; the next recount puts that right.

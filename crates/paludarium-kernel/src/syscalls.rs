@@ -6001,20 +6001,28 @@ fn sys_sched_rr_get_interval(c: &mut Context<'_>, a: [u64; 6]) -> Outcome {
 
 /// `sched_getattr(pid, attr, size, flags)`, as Linux's: `EINVAL` for a
 /// NULL `attr`, a negative `pid`, a size outside 48 (`SCHED_ATTR_SIZE_VER0`)
-/// to a page or any flag; then the thread (`ESRCH`); and the attributes,
+/// to a page; then the thread (`ESRCH`); then `EINVAL` for an unknown flag,
+/// or [`FLAG_DYNAMIC`](crate::scheduling::FLAG_DYNAMIC) of a task that is no
+/// deadline one, which gives the runtime a deadline task has left now, below
+/// 0 for one that used more, and its absolute deadline, by the monotonic
+/// clock, in place of the two it asked for; and the attributes,
 /// cut to `size` with `size` written as what was copied (at most 56) and
 /// zeros after them in a larger buffer, as Linux 6.13's
 /// `copy_struct_to_user`. A normal policy reports its nice value and its slice as `sched_runtime`.
 fn sys_sched_getattr(c: &mut Context<'_>, a: [u64; 6]) -> Outcome {
-    use crate::scheduling::{FLAG_ALL, FLAG_RESET_ON_FORK, rt_policy};
+    use crate::scheduling::{FLAG_ALL, FLAG_DYNAMIC, FLAG_RESET_ON_FORK, rt_policy};
     let (pid, size, flags) = (a[0] as u32 as i32, a[2] as u32, a[3] as u32);
-    if a[1] == 0 || pid < 0 || !(48..=4096).contains(&size) || flags != 0 {
+    if a[1] == 0 || pid < 0 || !(48..=4096).contains(&size) {
         return err(Errno::EINVAL);
     }
     let (sched, nice) = match sched_target(c, a[0]) {
         Ok(target) => target,
         Err(e) => return err(e),
     };
+    let dynamic = flags == FLAG_DYNAMIC && sched.deadline_policy();
+    if flags != 0 && !dynamic {
+        return err(Errno::EINVAL);
+    }
     let mut sched_flags = if sched.reset_on_fork {
         FLAG_RESET_ON_FORK
     } else {
@@ -6027,6 +6035,10 @@ fn sys_sched_getattr(c: &mut Context<'_>, a: [u64; 6]) -> Outcome {
         deadline = sched.deadline;
         period = sched.period;
         sched_flags |= sched.dl_flags;
+        if dynamic && let Ok((tid, other)) = affinity_target(c, pid) {
+            let dl = other.as_deref().unwrap_or(c.group).deadline_now(tid);
+            (runtime, deadline) = (dl.runtime as u64, dl.deadline);
+        }
     } else if rt_policy(sched.policy) {
         priority = sched.priority;
     } else {

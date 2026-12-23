@@ -1997,7 +1997,9 @@ io_uring に登録した personality と、ワーカーに渡した要求も資�
   `sched_getscheduler`、`sched_getparam`、`sched_getattr` は、どのプロセスのスレッドでも
   それを返します。`sched_getattr` は、通常のポリシーなら nice 値と、スライスを
   `sched_runtime` として返します。構造体より大きいバッファーの残りは、Linux 6.13
-  以降と同じく 0 で埋めます。新しいスレッドとプロセスは Linux の `sched_fork` と
+  以降と同じく 0 で埋めます。`SCHED_GETATTR_FLAG_DL_DYNAMIC` を付けると、デッドラインの
+  タスクなら（ほかは `EINVAL`）、残りの runtime と、モノトニック時計での絶対的なデッドラインを
+  返します。新しいスレッドとプロセスは Linux の `sched_fork` と
   同じくそれを継ぎます。リセットのフラグがあれば、リアルタイムやデッドラインのタスクの
   子は通常のタスクになり、nice 値は 0、フラグはなくなります。デッドラインのタスクは
   fork できません（`EAGAIN`）。`sched_setaffinity` は、デッドラインのスレッドには

@@ -27799,6 +27799,66 @@ fn a_sampling_clock_ends_each_run_about_halfway_to_when_it_is_to_fire() {
     assert_eq!(kernel.pace.rate, Some((PACE_FLOOR, 10_000)));
 }
 
+/// Where the host stops no run in time, the runs before a timer go three
+/// quarters of the way to it, and the last of them all of it.
+#[test]
+fn a_timer_ends_the_runs_before_it_on_a_host_that_stops_none_in_time() {
+    let host = Arc::new(RecordingHost::new());
+    let mut kernel = Kernel::new(host.clone());
+    // One due in 50 us, at no rate known yet: the floor.
+    kernel.pace.timer = Some((1_050_000, 50_000));
+    assert_eq!(kernel.run_timer(), None);
+    kernel.pace.timer_left = Some(50_000);
+    host.set_clock(paludarium_host::ClockId::Monotonic, 1_000_000);
+    assert_eq!(kernel.run_budget(100_000), PACE_FLOOR);
+    // That run took 10 us: 500 instructions a microsecond, 37.5 us of them.
+    host.set_clock(paludarium_host::ClockId::Monotonic, 1_010_000);
+    kernel.pace.ran(&*host);
+    assert_eq!(kernel.run_budget(100_000), 18_750);
+    // Half of it would be less than the floor: all of it.
+    kernel.pace.timer_left = Some(19_000);
+    assert_eq!(kernel.run_budget(100_000), 9_500);
+    kernel.pace.timer_left = Some(4_000);
+    assert_eq!(kernel.run_budget(100_000), 2_000);
+    kernel.pace.timer_left = Some(10);
+    assert_eq!(kernel.run_budget(100_000), TIMER_FLOOR);
+    // The sooner of it and a sampling clock.
+    kernel.pace.due = Some(10_000_000);
+    assert_eq!(kernel.run_budget(100_000), TIMER_FLOOR);
+    kernel.pace.timer_left = Some(10_000_000);
+    kernel.pace.due = Some(50_000);
+    assert_eq!(kernel.run_budget(100_000), 12_500);
+    assert_eq!(kernel.run_budget(100), 100);
+}
+
+/// The checkpoint takes the next timer in: near, it paces the runs; far, or
+/// with the runs' whole budget, it does not.
+#[test]
+fn a_checkpoint_takes_in_the_time_of_the_next_timer() {
+    let mut f = fixture();
+    // setitimer(ITIMER_REAL, {0, 5 ms}) and then of 5 s.
+    for (seconds, us, near) in [(0u64, 5_000u64, true), (5, 0, false)] {
+        for (at, value) in [(0, 0), (8, 0), (16, seconds), (24, us)] {
+            f.mem
+                .write(GuestAddr(DATA + at), &u64::to_le_bytes(value))
+                .unwrap();
+        }
+        assert_eq!(f.ret(38, &[0, DATA, 0]), 0);
+        assert_eq!(f.kernel.checkpoint(&mut f.thread, &f.mem), Next::Resume);
+        let (_, left) = f.kernel.pace.timer.unwrap();
+        assert!(left <= seconds * 1_000_000_000 + us * 1_000, "{left}");
+        assert_eq!(f.kernel.pace.timer_left.is_some(), near);
+    }
+    // Set to 0, it is gone.
+    f.mem.write(GuestAddr(DATA), &[0; 32]).unwrap();
+    assert_eq!(f.ret(38, &[0, DATA, 0]), 0);
+    assert_eq!(f.kernel.checkpoint(&mut f.thread, &f.mem), Next::Resume);
+    assert_eq!(
+        (f.kernel.pace.timer, f.kernel.pace.timer_left),
+        (None, None)
+    );
+}
+
 #[test]
 fn the_first_thread_keeps_the_signals_the_host_started_with_ignored() {
     let host = Arc::new(RecordingHost::new());

@@ -52,17 +52,23 @@ tool, and `paludarium-wasm`, the WebAssembly entry point that becomes
 4. The execution loop calls the kernel to handle the system call, or delivers a
    signal to the guest.
 5. Every 100,000 instructions, the loop checks whether it has been asked to
-   stop, and the thread's signals. A run also ends before then when a signal
+   stop, and the thread's signals, and also after as many iterations of
+   repeated string instructions, but for those in the native JIT's code, where
+   a step of up to 4,096 iterations counts as one instruction. A run also ends before then when a signal
    the thread takes is sent to it, when a stop is asked for from another
    thread (`Session::kill`), and when a timer of the host says that the
-   runtime of a `SCHED_DEADLINE` thread has run out (`Host::arm_stop`): the
-   interpreter, the JIT's code and the WebAssembly code cache look for that at
+   runtime of a `SCHED_DEADLINE` thread has run out or, on a native host, that
+   a timer of the process (`setitimer`, `timer_settime`) is due
+   (`Host::arm_stop`): the interpreter, the JIT's code and the WebAssembly code cache look for that at
    each block, and after a step of a repeated string instruction that has
    more iterations to run. While a
    sampling `cpu-clock` or `task-clock` counts the thread, or while it is a
    `SCHED_DEADLINE` thread, a run ends about halfway to when the clock is to
    fire next or the runtime runs out, and at least 5,000 instructions in
-   (`Kernel::run_budget`).
+   (`Kernel::run_budget`). In WebAssembly, whose timers are too coarse to end
+   a run, the runs in the last 20 ms before a timer of the process is due are
+   shortened too: each goes three quarters of the way to it, and the last one
+   all of it.
 
 The kernel owns the register state of each thread; the CPU only runs the state
 it is given.

@@ -215,6 +215,48 @@ fn kill_reaches_every_thread_that_runs_without_end() {
     }
 }
 
+/// A timer ends the run of a thread that makes no system call and has a
+/// budget that never runs out: one timer, one set again to a sooner time, and
+/// one set again to a later time.
+#[test]
+fn a_timer_ends_a_run_without_end() {
+    for times in [
+        &[(0u64, 20_000u64)][..],
+        &[(1000, 0), (0, 20_000)],
+        &[(0, 10_000), (0, 40_000)],
+    ] {
+        let mut code = Vec::new();
+        let mut data = Vec::new();
+        for (i, (seconds, us)) in times.iter().enumerate() {
+            // setitimer(ITIMER_REAL, DATA + 32 * i, 0)
+            code.extend_from_slice(&[0xb8, 38, 0, 0, 0, 0x31, 0xff, 0xbe]);
+            code.extend_from_slice(&(0x40_2000 + 32 * i as u32).to_le_bytes());
+            code.extend_from_slice(&[0x31, 0xd2, 0x0f, 0x05]);
+            for value in [0, 0, *seconds, *us] {
+                data.extend_from_slice(&value.to_le_bytes());
+            }
+        }
+        // jmp .
+        code.extend_from_slice(&[0xeb, 0xfe]);
+        let config = Config::new("/prog", vec![b"prog".to_vec()])
+            .with_file("/prog", tiny_exec(&code, &data));
+        let host = Arc::new(paludarium_host::NativeHost::new());
+        let s = Arc::new(Session::new(config, host).unwrap().with_budget(u64::MAX));
+        let (done, finished) = std::sync::mpsc::channel();
+        {
+            let s = Arc::clone(&s);
+            std::thread::spawn(move || done.send(s.run()));
+        }
+        let result = finished.recv_timeout(Duration::from_secs(20));
+        s.kill();
+        assert_eq!(
+            result,
+            Ok(Ok(ExitStatus::Signaled(14))), // SIGALRM
+            "{times:?}"
+        );
+    }
+}
+
 /// A deadline task's run is to end as its runtime runs out: the host is
 /// asked for a timer at most the runtime away, as Linux arms `HRTICK_DL`.
 #[test]

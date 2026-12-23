@@ -4,7 +4,7 @@ use paludarium_cpu::compile::{Compiler, run_compiled_until};
 use paludarium_cpu::{
     DecodeCache, flag, reg, run_cached_until, run_cached_with_counted_hook_until, step_traced,
 };
-use paludarium_host::{ClockId, Host, ThreadHandle};
+use paludarium_host::{ArmedStop, ClockId, Host, ThreadHandle};
 use paludarium_jit::CodeCache;
 use paludarium_kernel::{Kernel, Next, Processes, SignalInbox, Thread, ThreadGroup};
 use paludarium_mmu::AddressSpace;
@@ -13,6 +13,38 @@ use std::sync::{
     Arc, Mutex, PoisonError,
     atomic::{AtomicBool, Ordering},
 };
+
+/// The stop armed for the next timer of a thread's process, kept from one run
+/// to the next: arming one for each run would cost each system call.
+#[derive(Default)]
+struct TimerStop(Option<(u64, Arc<AtomicBool>, Box<dyn ArmedStop>)>);
+impl TimerStop {
+    /// Sees to it that the thread's run ends by its process's next timer
+    /// ([`Kernel::run_timer`]). A stop armed for an earlier time stays, as
+    /// after the timer was set again: its run ends early, and the next look
+    /// arms the one still due.
+    fn follow(&mut self, host: &dyn Host, kernel: &Kernel) {
+        let Some((at, left)) = kernel.run_timer() else {
+            return;
+        };
+        if let Some((armed, called, _)) = &self.0
+            && *armed <= at
+            && !called.load(Ordering::SeqCst)
+        {
+            return;
+        }
+        let called = Arc::new(AtomicBool::new(false));
+        let kick = kernel.run_kicker();
+        let stop = {
+            let called = Arc::clone(&called);
+            Arc::new(move || {
+                called.store(true, Ordering::SeqCst);
+                kick();
+            })
+        };
+        self.0 = host.arm_stop(left, stop).map(|stop| (at, called, stop));
+    }
+}
 
 pub(crate) struct Execution {
     host: Arc<dyn Host>,
@@ -116,6 +148,7 @@ impl Execution {
         memory: &mut Arc<AddressSpace>,
     ) -> Result<ExitStatus, Error> {
         let mut decode = DecodeCache::new();
+        let mut timer = TimerStop::default();
         loop {
             #[cfg(feature = "cost-profile")]
             paludarium_cpu::jit_cost::add(paludarium_cpu::jit_cost::Counter::Checkpoints, 1);
@@ -142,6 +175,7 @@ impl Execution {
                 }
                 _ => self.stopped.store(false, Ordering::SeqCst),
             }
+            timer.follow(&*self.host, kernel);
             // Shorter while a sampling clock counts the thread.
             let budget = kernel.run_budget(self.budget);
             // A deadline task's run ends as its runtime runs out; the timer
@@ -149,6 +183,7 @@ impl Execution {
             let _deadline = kernel
                 .run_deadline()
                 .and_then(|left| self.host.arm_stop(left, kernel.run_kicker()));
+            paludarium_cpu::allow_iterations(budget);
             // JIT blocks execute at most 64 instructions. Smaller explicit
             // budgets retain exact interpreter checkpoint/kill semantics.
             // With the trap flag set, one instruction runs and traps; checked

@@ -86,7 +86,13 @@ pub const FX_WRITTEN: usize = 416;
 
 /// Registers of one guest thread. Owned by the kernel's thread;
 /// the CPU only executes on it.
+///
+/// Aligned to a cache line: every guest instruction reads or writes it, and
+/// without that its place, and with it the speed of the WebAssembly JIT's
+/// code (up to 19% measured), changes with the types and stack frames around
+/// it.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[repr(align(64))]
 pub struct CpuState {
     /// rax ..= r15, indexed by [`reg`].
     pub gpr: [u64; 16],

@@ -38,7 +38,9 @@ pub(crate) enum Stop {
     /// single-stepped; the state already points past it.
     TrapFlagSet,
     /// A repeated string instruction ran [`REP_CHUNK`] iterations, or up to
-    /// a fault, and is to run again: the state still points at it.
+    /// a fault, and is to run again: the state still points at it. Or it
+    /// ended, and with it the ones that ended since the last such stop ran
+    /// that many: the state points past it.
     Unfinished,
 }
 
@@ -76,6 +78,33 @@ thread_local! {
     /// The iterations a repeated string instruction runs in one step: one
     /// while each is to be watched ([`with_rep_iterations`]).
     static REP_ITERATIONS: std::cell::Cell<u64> = const { std::cell::Cell::new(REP_CHUNK) };
+    /// The iterations of the last steps of repeated string instructions
+    /// since [`Stop::Unfinished`] last told of them.
+    static REP_ENDED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    /// The iterations left to the runs ([`allow_iterations`]).
+    static REP_LEFT: std::cell::Cell<u64> = const { std::cell::Cell::new(u64::MAX) };
+}
+
+/// [`crate::allow_iterations`].
+pub(crate) fn allow_iterations(n: u64) {
+    REP_LEFT.set(n);
+}
+
+/// Takes the iterations [`Stop::Unfinished`] tells of from those the runs may
+/// make; false when none are left.
+pub(crate) fn iterations_left() -> bool {
+    let left = REP_LEFT.get();
+    if left != u64::MAX {
+        REP_LEFT.set(left.saturating_sub(REP_ITERATIONS.get()));
+    }
+    REP_LEFT.get() != 0
+}
+
+/// Forgets the iterations run so far, so that what a test runs next stops
+/// as the same instruction does on another thread.
+#[cfg(test)]
+pub(crate) fn forget_iterations() {
+    REP_ENDED.set(0);
 }
 
 /// Runs `f` with each repeated string instruction running at most `n`
@@ -1276,7 +1305,34 @@ impl Exec<'_> {
         Ok(())
     }
 
+    /// One step of string instruction `m`; false when the run is to look
+    /// again, from where the state points. A repeated one's iterations take
+    /// the time of as many instructions, so the run is told of each
+    /// [`REP_CHUNK`] of them ([`iterations_left`]), by a step that leaves
+    /// iterations or, past the instruction, by the last step of one. Told
+    /// here, no other instruction pays for it.
     fn string(&mut self, m: Mnemonic) -> Result<bool> {
+        let count = self.s.gpr[reg::RCX];
+        if !self.iterate(m)? {
+            return Ok(false);
+        }
+        if self.i.rep != RepPrefix::None {
+            // At most a chunk, whatever the high half that a 32-bit count
+            // leaves out.
+            let ran = u64::from(count.wrapping_sub(self.s.gpr[reg::RCX]) as u32);
+            let ended = REP_ENDED.get() + ran;
+            if ended >= REP_CHUNK {
+                REP_ENDED.set(ended - REP_CHUNK);
+                self.s.rip = self.i.next_rip();
+                self.s.repeat_continuation = None;
+                return Ok(false);
+            }
+            REP_ENDED.set(ended);
+        }
+        Ok(true)
+    }
+
+    fn iterate(&mut self, m: Mnemonic) -> Result<bool> {
         let size = self.i.implicit_size;
         let step = if self.s.flag(flag::DF) {
             0u64.wrapping_sub(u64::from(size))

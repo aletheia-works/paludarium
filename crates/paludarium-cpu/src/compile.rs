@@ -211,6 +211,9 @@ pub fn run_compiled(
 
 /// [`run_compiled`] that also ends, as if its budget were used up, at the
 /// first block it is to look up once another thread has set `stop`.
+// A function of its own: inlined, the loop's machine code, and its speed,
+// changes with what else the caller does between runs.
+#[inline(never)]
 pub fn run_compiled_until(
     state: &mut CpuState,
     mem: &AddressSpace,

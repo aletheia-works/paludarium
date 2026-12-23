@@ -633,7 +633,9 @@ fn every_form_does_what_the_interpreter_does() {
             let (fast_memory, slow_memory) = (space(code, &data), space(code, &data));
             let mut fast_state = before.clone();
             let mut slow_state = before.clone();
+            exec::forget_iterations();
             let slow = exec::execute(&mut slow_state, &slow_memory, &instruction);
+            exec::forget_iterations();
             match exec::execute_fast(
                 &mut fast_state,
                 &fast_memory,

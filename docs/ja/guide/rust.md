@@ -102,8 +102,8 @@ config.mounts.push(Mount { host: "/srv/data".into(), guest: b"/work".to_vec() })
 
 `Session` は、別のスレッドと共有できます。
 
-- `kill()` はゲストに止まるよう求めます。インタプリタが次に確かめたとき
-  （`DEFAULT_BUDGET` ＝ 100,000 命令ごと）に、`SIGKILL` で終わります。
+- `kill()` は、ゲストに止まるよう求めます。1 回の実行（`DEFAULT_BUDGET` ＝ 100,000 命令）の
+  終わりを待たず、各スレッドが走っている短い命令のブロックの終わりで、`SIGKILL` で終わります。
 - `signal(number)` は、ゲストのプロセスに Linux のシグナルを送ります。ゲストの外から
   送るので、PID 名前空間の外の送り主と同じく、`si_code` は `SI_USER`、`si_pid` は 0
   になります。

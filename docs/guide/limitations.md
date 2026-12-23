@@ -2363,17 +2363,22 @@ still follow 7.0 and are moving to master
 - **Signals ignored at the start**: in WebAssembly and on a Windows host no
   signal starts ignored, where Linux's `execve` keeps the ones the program
   was started with ignored.
-- **A signal to a running thread**: being implemented. Linux interrupts a
+- **A signal to a running thread**: Linux interrupts a
   task that runs user code as soon as a signal it takes is sent to it, or a
   timer of its process on a real-time clock (`setitimer`, `timer_settime`)
   is due. Here the thread that runs guest code looks for a signal at the end
   of each short block of instructions, and after each step of 4,096
   iterations of a repeated string instruction (`rep movsb`) that has more to
   run, so the signal comes up to that much later. The same holds for a kill
-  of the emulator (`Session::kill`). A running thread finds a
-  timer only at its next system call or after 100,000 instructions, where
-  such a step counts as one: usually within a few milliseconds, but only
-  after seconds in a loop of long repeated string instructions.
+  of the emulator (`Session::kill`). On a native host a timer ends the run
+  so too, as soon as a thread of the host wakes for it. In WebAssembly no
+  timer does: the runs before its time are made shorter by how fast the last
+  one was, so the signal is usually about a tenth of a millisecond late, and
+  later where the code turns slower at once. A running thread learns of a
+  timer that another thread has set only at its next system call or after
+  100,000 instructions: usually within a few milliseconds, but up to about a
+  second in a loop of long repeated string instructions that the native JIT
+  runs, where a step counts as one instruction.
 - **Notification pipes**: there are no watch queues, so `pipe2` and
   io_uring's `IORING_OP_PIPE` with `O_NOTIFICATION_PIPE` give `EINVAL`,
   where Linux built with `CONFIG_WATCH_QUEUE` makes a pipe that key and

@@ -862,18 +862,30 @@ fn execute_decoded(
         // The run ends early; the caller steps on from here.
         Stop::TrapFlagSet => ExitReason::BudgetExhausted { rip: state.rip },
         // See `unfinished`.
-        Stop::Unfinished => ExitReason::BudgetExhausted { rip },
+        Stop::Unfinished => ExitReason::BudgetExhausted { rip: state.rip },
     })
 }
 
 /// Whether [`execute_decoded`] gave `reason` for a repeated string
-/// instruction with iterations left, which is to run again, and not for a
-/// `popf` that set the trap flag. It comes as an error so that no other
-/// instruction pays for the question.
+/// instruction whose run goes on, and not for a `popf` that set the trap flag
+/// or at the end of the iterations the run may make ([`allow_iterations`]).
+/// It comes as an error so that no other instruction pays for the question.
 #[cold]
 #[inline(never)]
 fn unfinished(state: &CpuState, reason: &ExitReason) -> bool {
-    matches!(reason, ExitReason::BudgetExhausted { .. }) && state.rflags & flag::TF == 0
+    matches!(reason, ExitReason::BudgetExhausted { .. })
+        && state.rflags & flag::TF == 0
+        && exec::iterations_left()
+}
+
+/// Lets the runs of this host thread from here on make `n` iterations of
+/// repeated string instructions in all, or about that: the run that made them
+/// ends as if its budget were used up. An iteration takes about as long as an
+/// instruction, while the budget of a run counts a step of thousands as one,
+/// so a run that is to take no longer than its budget says is given both.
+/// Without a call the iterations have no end.
+pub fn allow_iterations(n: u64) {
+    exec::allow_iterations(n);
 }
 
 /// One step of an instruction, whether it is to run again or not.
@@ -999,6 +1011,8 @@ pub fn run_cached(
 /// next block once another thread has set `stop`. A repeated string
 /// instruction with iterations left ends its block at each step, since a
 /// step takes as long as thousands of other instructions.
+// A function of its own, as `run_compiled_until`.
+#[inline(never)]
 pub fn run_cached_until(
     state: &mut CpuState,
     mem: &AddressSpace,
@@ -1446,6 +1460,50 @@ mod tests {
             assert!(
                 (0..50).any(|i| (1..COUNT).contains(&left_after(100 * i))),
                 "{opcode:#x} was never stopped between two steps"
+            );
+        }
+    }
+
+    /// The iterations of repeated string instructions count as instructions,
+    /// many of a few as well as a few of many, so that a run of them takes
+    /// about the time of any other run.
+    #[test]
+    fn a_run_counts_the_iterations_of_repeated_string_instructions() {
+        const DATA: u64 = 0x10_0000;
+        const BUDGET: u64 = 100_000;
+        for each in [1, 30, 1000, exec::REP_CHUNK, 3 * exec::REP_CHUNK + 1] {
+            let mut memory = AddressSpace::new();
+            for (at, size, prot) in [(0x1000, 0x1000, 5), (DATA, 0x4000, 3)] {
+                memory
+                    .map(
+                        Some(GuestAddr(at)),
+                        size,
+                        Prot::from_bits(prot).unwrap(),
+                        MappingKind::Anonymous,
+                    )
+                    .unwrap();
+            }
+            // again: mov ecx, each; mov edi, DATA; rep stosb; inc ebx;
+            // jmp again
+            let mut code = vec![0xb9];
+            code.extend_from_slice(&(each as u32).to_le_bytes());
+            code.push(0xbf);
+            code.extend_from_slice(&(DATA as u32).to_le_bytes());
+            code.extend_from_slice(&[0xf3, 0xaa, 0xff, 0xc3, 0xeb, 0xf0]);
+            memory.write_initial(GuestAddr(0x1000), &code).unwrap();
+            let mut state = CpuState::new(GuestAddr(0x1000), GuestAddr(0));
+            exec::forget_iterations();
+            allow_iterations(BUDGET);
+            let reason = run(&mut state, &memory, BUDGET);
+            assert!(matches!(reason, ExitReason::BudgetExhausted { .. }));
+            // The iterations of its turns, or for few a turn their other five
+            // instructions, use the budget up.
+            let turns = state.gpr[reg::RBX];
+            let ran = turns * each.max(5);
+            assert!(
+                (BUDGET - 2 * (each + exec::REP_CHUNK)..BUDGET + each + exec::REP_CHUNK)
+                    .contains(&ran),
+                "{each} iterations a turn: {turns} turns"
             );
         }
     }

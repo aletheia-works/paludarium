@@ -489,6 +489,12 @@ pub trait Host: Send + Sync {
     ) -> Option<Box<dyn ArmedStop>> {
         None
     }
+    /// Whether [`Host::arm_stop`] calls its stop as soon as the time has
+    /// passed, as far as the host's threads wake in time. Where it does not,
+    /// a run that is to end at a time is given fewer instructions instead.
+    fn stops_in_time(&self) -> bool {
+        false
+    }
     /// Waits until a deadline while polling cancellation outside guest memory locks.
     fn wait_until(
         &self,
@@ -720,6 +726,9 @@ impl Host for NativeHost {
         stop: std::sync::Arc<dyn Fn() + Send + Sync>,
     ) -> Option<Box<dyn ArmedStop>> {
         stop_timer::arm(std::time::Duration::from_nanos(after), stop)
+    }
+    fn stops_in_time(&self) -> bool {
+        true
     }
     fn wait_until(
         &self,

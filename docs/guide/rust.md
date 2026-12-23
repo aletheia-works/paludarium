@@ -108,8 +108,9 @@ mounted directory, and neither `..` nor a symbolic link can lead outside it.
 
 `Session` can be shared with another thread:
 
-- `kill()` asks the guest to stop. It ends with `SIGKILL` the next time the
-  interpreter checks (every `DEFAULT_BUDGET` = 100,000 instructions).
+- `kill()` asks the guest to stop. It ends with `SIGKILL` at the end of the
+  short block of instructions that each of its threads runs, not only when
+  its run of `DEFAULT_BUDGET` = 100,000 instructions is over.
 - `signal(number)` sends a Linux signal to the guest process. It comes from
   outside the guest, so its `si_code` is `SI_USER` and its `si_pid` is 0, as
   for a sender outside a PID namespace.

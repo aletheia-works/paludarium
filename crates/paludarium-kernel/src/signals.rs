@@ -1032,7 +1032,15 @@ pub(crate) fn fatal_pending(process: &ThreadState) -> bool {
 /// The earliest deadline of the interval timer, the POSIX timers and what is
 /// due in the session ([`crate::deadlines`]).
 pub(crate) fn next_deadline(process: &ThreadState) -> Option<u64> {
-    [process.timer.deadline, process.posix_deadline, process.due]
+    [next_timer(process), process.due]
+        .into_iter()
+        .flatten()
+        .min()
+}
+/// The earliest deadline of the interval timer and the POSIX timers, on the
+/// host's monotonic clock.
+pub(crate) fn next_timer(process: &ThreadState) -> Option<u64> {
+    [process.timer.deadline, process.posix_deadline]
         .into_iter()
         .flatten()
         .min()

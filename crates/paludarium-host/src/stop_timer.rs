@@ -36,7 +36,13 @@ fn service() -> Option<&'static Service> {
         }));
         std::thread::Builder::new()
             .name("paludarium-stop-timer".into())
-            .spawn(move || run(service))
+            .spawn(move || {
+                // Linux lets a thread's timed waits end up to 50 us late to
+                // save wake-ups; one that did would make each stop as late.
+                #[cfg(target_os = "linux")]
+                let _ = rustix::thread::set_current_timer_slack(std::num::NonZeroU64::new(1));
+                run(service);
+            })
             .ok()
             .map(|_| service)
     })

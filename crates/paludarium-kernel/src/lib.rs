@@ -490,9 +490,15 @@ fn monotonic(host: &dyn Host) -> u64 {
 /// The fewest instructions a run is given while a sampling clock counts
 /// its thread, or while it is a deadline task ([`Kernel::run_budget`]).
 pub const PACE_FLOOR: u64 = 5_000;
+/// The fewest instructions of the run that ends at the time of the process's
+/// next timer ([`Kernel::run_budget`]).
+const TIMER_FLOOR: u64 = 500;
+/// How near a timer's time is, in nanoseconds, for the runs before it to be
+/// given fewer instructions: more than any whole run takes.
+const TIMER_NEAR: u64 = 20_000_000;
 
-/// How far a thread runs while a sampling clock counts it or while it is a
-/// deadline task ([`Kernel::run_budget`]).
+/// How far a thread runs while a sampling clock counts it, while it is a
+/// deadline task or before a timer of its process ([`Kernel::run_budget`]).
 #[derive(Debug, Default)]
 struct Pace {
     /// The nanoseconds of the thread's CPU time until the first sampling
@@ -506,9 +512,23 @@ struct Pace {
     /// The nanoseconds of CPU time a deadline task's runtime has left, as
     /// of its last checkpoint: `None` for any other task.
     runtime_left: Option<u64>,
+    /// The time of the process's next timer on a real-time clock, on the
+    /// host's monotonic clock, and the nanoseconds until then, as of its
+    /// last checkpoint.
+    timer: Option<(u64, u64)>,
+    /// Those nanoseconds, where the host stops no run in time and the timer
+    /// is near.
+    timer_left: Option<u64>,
 }
 
 impl Pace {
+    /// The instructions the thread runs in `ns` nanoseconds, at the rate of
+    /// its last whole run.
+    fn within(&self, ns: u64) -> Option<u64> {
+        let (instructions, took) = self.rate?;
+        let n = u128::from(ns) * u128::from(instructions) / u128::from(took.max(1));
+        Some(u64::try_from(n).unwrap_or(u64::MAX))
+    }
     /// The run ran all it was given: the rate it ran at.
     fn ran(&mut self, host: &dyn Host) {
         if let Some((instructions, from)) = self.run.take() {
@@ -2095,20 +2115,32 @@ impl Kernel {
     /// checkpoint has at most about one sample of each, with its own
     /// registers, though a run goes up to twice as slowly as the last. It
     /// is not an interrupt: a run is at least [`PACE_FLOOR`] instructions.
+    ///
+    /// Where the host stops no run in time ([`Host::stops_in_time`]), the
+    /// runs before the process's next timer on a real-time clock go three
+    /// quarters of the way to it, and the last of them all of it.
     pub fn run_budget(&mut self, budget: u64) -> u64 {
         // A run not paced tells nothing of the rate.
-        let Some(due) = self.pace.due else {
+        if self.pace.due.is_none() && self.pace.timer_left.is_none() {
             self.pace.run = None;
             return budget;
-        };
-        let n = match self.pace.rate {
-            Some((instructions, ns)) => {
-                let n = u128::from(due) * u128::from(instructions) / (2 * u128::from(ns.max(1)));
-                u64::try_from(n).unwrap_or(u64::MAX)
+        }
+        let halfway = |due| self.pace.within(due).unwrap_or(0) / 2;
+        let sampled = self.pace.due.map(|due| halfway(due).max(PACE_FLOOR));
+        let timed = self.pace.timer_left.map(|left| {
+            let Some(whole) = self.pace.within(left) else {
+                return PACE_FLOOR;
+            };
+            if whole / 2 < PACE_FLOOR {
+                whole.max(TIMER_FLOOR)
+            } else {
+                whole / 4 * 3
             }
-            None => PACE_FLOOR,
-        };
-        let n = n.max(PACE_FLOOR).min(budget);
+        });
+        let n = [sampled, timed]
+            .into_iter()
+            .flatten()
+            .fold(budget, u64::min);
         self.pace.run = Some((n, host_cpu_time(&*self.host)));
         n
     }
@@ -2172,6 +2204,16 @@ impl Kernel {
     #[must_use]
     pub fn run_deadline(&self) -> Option<u64> {
         self.pace.runtime_left
+    }
+
+    /// When the process's next timer on a real-time clock is due, on the
+    /// host's monotonic clock, and in how many nanoseconds: the time to arm
+    /// [`Self::run_kicker`] for, so that the thread's run ends then as the
+    /// timer interrupts it on Linux. `None` with no such timer, and where
+    /// the host stops no run in time and [`Self::run_budget`] ends it.
+    #[must_use]
+    pub fn run_timer(&self) -> Option<(u64, u64)> {
+        self.pace.timer.filter(|_| self.host.stops_in_time())
     }
 
     /// What ends the thread's run from elsewhere, as a timer does: it sets
@@ -2330,6 +2372,15 @@ impl Kernel {
         }
         if let Ok(now) = self.host.clock(paludarium_host::ClockId::Monotonic) {
             self.group.expire_timer_running(&mut thread.state, now);
+            // One due already waits for the next checkpoint.
+            self.pace.timer = signals::next_timer(&thread.state)
+                .filter(|&at| at > now)
+                .map(|at| (at, at - now));
+            self.pace.timer_left = self
+                .pace
+                .timer
+                .map(|(_, left)| left)
+                .filter(|&left| left < TIMER_NEAR && !self.host.stops_in_time());
         }
         // A timerfd that has expired may be what a waiting aio poll waits
         // for, in this process or another: it completes here as the program

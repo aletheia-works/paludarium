@@ -280,7 +280,7 @@ int main(int argc, char **argv) {
     need(unshare(CLONE_NEWNS), "unshare");
     need(mount(NULL, "/", NULL, MS_REC | MS_PRIVATE, NULL), "private");
     if (!mkdtemp(base)) return 1;
-    if (argc == 2 && !strcmp(argv[1], "mountpoint-busy-below")) return below();
+    if (argc > 1 && !strcmp(argv[1], "mountpoint-busy-below")) return below();
     const char *directories[] = {"s", "s/sub", "b", "c", "t", "u"};
     for (int i = 0; i < 6; i++) directory(directories[i]);
     file("file");
@@ -434,6 +434,42 @@ int main(int argc, char **argv) {
     printf(" umount=%d\n", unmount("p/d"));
     ended(child);
     printf("umount=%d\n", unmount("p"));
+    /* Mounts on two mounts of one directory that share them, one of which is
+       moved onto the other by a rename elsewhere, and one, which has a mount
+       on it that a third mount shares, goes with its directory. */
+    directory("s/from");
+    directory("s/onto");
+    directory("s/gone");
+    directory("v");
+    child = elsewhere();
+    if (child == 0) {
+        printf("peers bind=%d", bind_on("s", "s"));
+        printf(" shared=%d", failed(mount(NULL, at("s"), NULL, MS_SHARED, NULL)));
+        printf(" bind=%d", bind_on("s", "p"));
+        printf(" mounts=%d", tmpfs("s/from"));
+        file("s/from/x");
+        printf(" %d", tmpfs("s/onto"));
+        printf(" %d", tmpfs("s/gone"));
+        printf(" bind=%d", bind_on("s/gone", "v"));
+        directory("s/gone/in");
+        printf(" mount=%d", tmpfs("s/gone/in"));
+        turn(1, 1);
+        printf("  its x=%d", there("s/onto/x"));
+        printf(" %d", there("p/onto/x"));
+        printf(" umount=%d", unmount("v/in"));
+        printf(" %d", unmount("v"));
+        printf(" %d", unmount("p/onto"));
+        printf(" x=%d", there("s/onto/x"));
+        mounts("");
+        fflush(stdout);
+        _exit(0);
+    }
+    turn(0, 1);
+    printf(" rename=%d", move("s/from", "s/onto", 0));
+    printf(" rmdir=%d\n", failed(rmdir(at("s/gone"))));
+    ended(child);
+    printf("rmdir=%d", failed(rmdir(at("s/onto"))));
+    printf(" %d\n", failed(rmdir(at("v"))));
     /* A working directory on a mount of a tree `open_tree` copied, whose
        directory is removed. */
     directory("s/tree");

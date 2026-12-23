@@ -336,6 +336,94 @@ fn a_rename_that_does_nothing_replaces_no_mount() {
     assert!(fs.metadata(b"/tmp/m/a", false).is_ok());
 }
 
+/// Two mounts of one directory in a namespace of its own, which share what
+/// is mounted on them: `/tmp/m` and `/tmp/b`.
+fn peers() -> (NamespacedFs, NamespacedFs) {
+    let (lower, fs) = machine();
+    for dir in [&b"/tmp/b"[..], b"/tmp/m/from", b"/tmp/m/onto"] {
+        fs.mkdir(dir, 0o755).unwrap();
+    }
+    let copy = NamespacedFs::new(Arc::clone(&lower), fs.table().copy(false));
+    copy.bind(b"/tmp/m", b"/tmp/m", false).unwrap();
+    let id = copy.target(b"/tmp/m").unwrap().id;
+    copy.change_type(id, Propagation::Shared, false).unwrap();
+    copy.bind(b"/tmp/m", b"/tmp/b", false).unwrap();
+    (fs, copy)
+}
+fn points(fs: &NamespacedFs) -> Vec<Vec<u8>> {
+    let mut points: Vec<_> = fs.mounts().into_iter().skip(1).map(|m| m.path).collect();
+    points.sort();
+    points
+}
+
+/// A rename onto a directory another namespace has a mount on takes that
+/// mount away, and not the one that moves there, on each mount that shows
+/// the two.
+#[test]
+fn a_rename_onto_a_mount_elsewhere_keeps_the_one_that_moves() {
+    let (fs, copy) = peers();
+    copy.mount(b"/tmp/m/from", tmpfs(0)).unwrap();
+    copy.open(b"/tmp/m/from/x", 66, 0o600).unwrap();
+    copy.mount(b"/tmp/m/onto", tmpfs(0)).unwrap();
+    assert_eq!(points(&copy).len(), 6);
+    let gone = fs.mounts_replaced(b"/tmp/m/from", b"/tmp/m/onto");
+    assert_eq!(gone.len(), 2);
+    fs.rename(b"/tmp/m/from", b"/tmp/m/onto").unwrap();
+    for (there, id) in gone {
+        let departure = there.leaving(id, false);
+        there.umount_keeping(departure, Vec::new()).unwrap();
+    }
+    let left = [&b"/tmp/b"[..], b"/tmp/b/onto", b"/tmp/m", b"/tmp/m/onto"];
+    assert_eq!(points(&copy), left);
+    for x in [&b"/tmp/b/onto/x"[..], b"/tmp/m/onto/x"] {
+        assert!(copy.metadata(x, true).is_ok());
+    }
+}
+
+/// What an unmount takes is found once: a mount made private meanwhile goes
+/// all the same, and is there once, alone, for who is on it.
+#[test]
+fn a_mount_made_private_while_it_leaves_is_there_once() {
+    let (_, copy) = peers();
+    copy.mount(b"/tmp/m/from", tmpfs(0)).unwrap();
+    let id = copy.target(b"/tmp/m/from").unwrap().id;
+    let departure = copy.leaving(id, true);
+    let on = [b"/tmp/b/from".to_vec()];
+    let staying: Vec<_> = departure
+        .tables
+        .iter()
+        .map(|leaving| leaving.staying(&on, &[None]))
+        .collect();
+    let placed = staying[0].placed[0].clone();
+    assert_ne!(placed, on[0]);
+    let peer = copy.target(b"/tmp/b").unwrap().id;
+    copy.change_type(peer, Propagation::Private, false).unwrap();
+    let pins = copy.umount_keeping(departure, staying).unwrap();
+    assert_eq!(pins.len(), 1);
+    assert_eq!(points(&copy), [&b"/tmp/b"[..], b"/tmp/m"]);
+    assert!(copy.on_unmounted(&placed));
+}
+
+/// On a host that takes upper and lower case for the same, a rename that
+/// only changes the case of a name moves the mounts on it elsewhere, and is
+/// `EBUSY` for one on it here.
+#[test]
+fn a_rename_that_changes_the_case_moves_the_mounts() {
+    let (fs, host) = machine_with_data("case");
+    fs.mkdir(b"/data/old", 0o755).unwrap();
+    if fs.metadata(b"/data/OLD", false).is_err() {
+        return;
+    }
+    let copy = NamespacedFs::new(Arc::clone(&fs.lower), fs.table().copy(false));
+    copy.mount(b"/data/old", tmpfs(0)).unwrap();
+    assert!(fs.mounts_replaced(b"/data/old", b"/data/OLD").is_empty());
+    fs.rename(b"/data/old", b"/data/OLD").unwrap();
+    assert!(copy.mounts().iter().any(|m| m.path == b"/data/OLD"));
+    fs.mount(b"/data/OLD", tmpfs(0)).unwrap();
+    assert_eq!(fs.rename(b"/data/OLD", b"/data/old"), Err(EBUSY));
+    drop(host);
+}
+
 /// The directory `/data` is mounted on at start-up has files of its own,
 /// which a bind mount of the root shows: a rename in `/data` moves neither
 /// them nor a mount on them.

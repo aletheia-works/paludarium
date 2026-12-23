@@ -3787,7 +3787,7 @@ kernel.
   the file system in the same mount namespace, once the names are of the
   right kind (`ENOTDIR`, `EISDIR`, `EEXIST` come first). A mount on the file
   in another namespace, or in a tree `open_tree` copied, goes with it, as
-  with `MNT_DETACH`. A rename moves the mounts on and below the directory it
+  with `MNT_DETACH`, but this unmount propagates to no other mount. A rename moves the mounts on and below the directory it
   moves, in every namespace. `MS_RDONLY` makes the new mount and its superblock read-only, and
   the `ro` option the superblock alone, as mountinfo's two `ro` fields show.
   A mount on a shared mount is shared too, in a peer group of its own.

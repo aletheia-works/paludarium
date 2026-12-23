@@ -1481,7 +1481,15 @@ impl HostFs for NativeFs {
         #[cfg(not(any(target_os = "linux", target_os = "android", target_vendor = "apple")))]
         {
             self.metadata(a, false)?;
-            match (flags, self.metadata(b, false)) {
+            let new = self.metadata(b, false);
+            // A name that is not there has a directory it would be in.
+            if new.is_err()
+                && let Some(at) = b.iter().rposition(|&c| c == b'/').filter(|&at| at > 0)
+                && !is_directory(&self.metadata(&b[..at], true)?)
+            {
+                return Err(Errno::ENOTDIR);
+            }
+            match (flags, new) {
                 (1, Ok(_)) => Err(Errno::EEXIST),
                 (2, Err(error)) => Err(error),
                 _ => Err(Errno::EINVAL),
@@ -2205,6 +2213,11 @@ mod files_tests {
         x.fs().mkdir(b"d", 0o755).unwrap();
         let size = |p: &[u8]| x.fs().metadata(p, false).map(|s| s.size);
         assert_eq!(x.fs().rename_with(b"a", b"b", 3), Err(Errno::EINVAL));
+        for flags in [1, 2] {
+            let to = |new| x.fs().rename_with(b"a", new, flags);
+            assert_eq!(to(b"none/c"), Err(Errno::ENOENT));
+            assert_eq!(to(b"b/c"), Err(Errno::ENOTDIR));
+        }
         if cfg!(any(target_os = "linux", target_vendor = "apple")) {
             assert_eq!(x.fs().rename_with(b"a", b"b", 1), Err(Errno::EEXIST));
             x.fs().rename_with(b"a", b"d/c", 1).unwrap();

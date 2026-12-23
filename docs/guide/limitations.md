@@ -87,9 +87,9 @@ still follow 7.0 and are moving to master
   (`disconnect_mount`), keeping the full name of a file open through it.
 - **Mounts below one whose directory is removed**: when a directory another
   mount namespace has a mount on is removed or replaced, each mount below
-  that one is left apart from it too, as in Linux master. Some builds of
-  Linux 7.0 on the CI runners (7.0.0-1024-azure, not 7.0.0-1021-aws) leave
-  them on it, so a process there still reaches them.
+  that one is left apart from it too, as in Linux master. Linux 7.0 on
+  the CI runners (7.0.0-1024-azure) leaves them on it, so a process there
+  still reaches them.
 - **The vDSO, in part**: its functions make their system calls, as Linux's
   vDSO does only when no clock can be read from user space, so a seccomp
   filter, a ptrace tracer's syscall stops and syscall counts see a call

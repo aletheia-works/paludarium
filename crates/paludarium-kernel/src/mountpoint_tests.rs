@@ -203,3 +203,23 @@ fn what_runs_from_under_a_detached_mount_keeps_its_name() {
     let name = crate::page_cache::Place::name(&place);
     assert_eq!(name, (b"/tmp/m/d/g".to_vec(), false));
 }
+/// A rename onto a directory with a mount elsewhere takes that one away on
+/// each mount that shares it, and leaves the one that moves there.
+#[test]
+fn a_mount_a_rename_moves_onto_another_stays_on_each_that_shares_it() {
+    let mut e = Env::new();
+    for dir in ["/tmp/s", "/tmp/p", "/tmp/s/from", "/tmp/s/onto"] {
+        assert_eq!(e.on(MKDIR, dir, [0o755, 0]), 0);
+    }
+    let mut child = elsewhere(&mut e);
+    assert_eq!(child.bind("/tmp/s", "/tmp/s"), 0);
+    let at = child.put(1, "/tmp/s");
+    assert_eq!(child.call(MOUNT, [0, at, 0, MS_SHARED, 0]), 0);
+    assert_eq!(child.bind("/tmp/s", "/tmp/p"), 0);
+    assert_eq!(child.mount("/tmp/s/from", 0), 0);
+    child.make("/tmp/s/from/x");
+    assert_eq!(child.mount("/tmp/s/onto", 0), 0);
+    assert_eq!(e.two(RENAME, "/tmp/s/from", "/tmp/s/onto"), 0);
+    assert_eq!(child.stat("/tmp/s/onto/x"), 0);
+    assert_eq!(child.stat("/tmp/p/onto/x"), 0);
+}

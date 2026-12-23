@@ -521,14 +521,14 @@ impl PageCaches {
             .find(|namespaced| std::ptr::addr_eq(namespaced.as_ptr(), Arc::as_ptr(whole)))
             .and_then(Weak::upgrade)
     }
-    /// Runs `detach`, which takes the mounts `leaving` away at once
+    /// Runs `detach`, which takes the mounts of `departure` away at once
     /// (`MNT_DETACH`). Each open description and kept place on one stays on
     /// it, now alone, and is named from its root, as Linux's `d_path` names
     /// a file on a detached mount.
     pub(crate) fn detaching<T>(
         &self,
-        leaving: &[paludarium_vfs::Leaving],
-        detach: impl FnOnce() -> Result<T, Errno>,
+        departure: paludarium_vfs::Departure,
+        detach: impl FnOnce(paludarium_vfs::Departure) -> Result<T, Errno>,
     ) -> Result<T, Errno> {
         let mut moved = Vec::new();
         for (place, opened, on) in self.places_on() {
@@ -539,7 +539,8 @@ impl PageCaches {
                 Opened::Kept(of) => of,
             };
             let Some(leaving) = here.and_then(|here| {
-                leaving
+                departure
+                    .tables
                     .iter()
                     .find(|leaving| Arc::ptr_eq(here.table(), leaving.table()))
             }) else {
@@ -550,7 +551,7 @@ impl PageCaches {
                 moved.push((place, alone));
             }
         }
-        let done = detach()?;
+        let done = detach(departure)?;
         for (place, (root, file)) in moved {
             let mut place = place.lock().unwrap_or_else(PoisonError::into_inner);
             (place.path, place.detached) = (file, Some(root));

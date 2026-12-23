@@ -522,6 +522,7 @@ impl Spread {
 /// What `propagate_umount` takes from one table ([`NamespacedFs::umount_spread`]):
 /// the table's mounts before, the ones that go, and each mount that moves
 /// down onto the parent of one that goes, with that parent.
+#[derive(Clone)]
 struct Unmounted {
     table: Arc<MountTable>,
     entries: Arc<Vec<Entry>>,
@@ -1476,6 +1477,15 @@ impl Leaving {
         }
     }
 }
+/// What `MNT_DETACH` of a mount, or the removal of the file it is on, takes
+/// ([`NamespacedFs::leaving`]): found once, so that a change of what
+/// propagates where, made meanwhile, changes nothing of it.
+pub struct Departure {
+    id: u64,
+    spread: Vec<Unmounted>,
+    /// What goes from each table.
+    pub tables: Vec<Leaving>,
+}
 /// The mounts of a [`Leaving`] that processes are on
 /// ([`Leaving::staying`]).
 pub struct Staying {
@@ -2006,6 +2016,23 @@ impl NamespacedFs {
             Ok::<_, Errno>((self.id_of(&entries, &loc), inode))
         };
         file(old).is_ok_and(|a| a.1 != 0 && file(new).is_ok_and(|b| a == b))
+    }
+    /// Whether `old` and `new`, which name one file on `fs`, are one name in
+    /// upper and lower case that `fs` takes for the same, and not two hard
+    /// links: a host that does so renames it.
+    fn respelled(fs: &dyn FileSystem, old: &[u8], new: &[u8]) -> bool {
+        let lower = |p: &[u8]| String::from_utf8_lossy(p).to_lowercase();
+        let split = |p: &[u8]| {
+            let at = p.iter().rposition(|&b| b == b'/').map_or(0, |at| at + 1);
+            (p[..at].to_vec(), p[at..].to_vec())
+        };
+        let ((directory, a), (_, b)) = (split(old), split(new));
+        if a == b || lower(old) != lower(new) {
+            return false;
+        }
+        let there = |names: &[DirectoryEntry], name| names.iter().any(|e| e.name == name);
+        fs.read_dir(&directory)
+            .is_ok_and(|names| !(there(&names, a) && there(&names, b)))
     }
     /// Has the mounts of every table follow a rename of `a` to `b`, paths in
     /// the mount `on` (both swapped with `swap`) ([`Self::followed`]).
@@ -3264,10 +3291,11 @@ impl NamespacedFs {
         }
     }
     /// What `MNT_DETACH` of the mount `id` takes, as the mounts are now: it
-    /// and those on it, and what the unmount propagates to, table by table
-    /// ([`Self::umount_spread`]).
+    /// and those on it, and with `propagates` what the unmount propagates
+    /// to, table by table ([`Self::umount_spread`]). The removal of the file
+    /// it is on takes each mount there, but propagates nowhere.
     #[must_use]
-    pub fn leaving(&self, id: u64) -> Vec<Leaving> {
+    pub fn leaving(&self, id: u64, propagates: bool) -> Departure {
         let entries = self.table.snapshot();
         let tree = Self::subtree(&entries, id);
         let mut out = vec![Leaving {
@@ -3275,10 +3303,12 @@ impl NamespacedFs {
             entries: Arc::clone(&entries),
             tree: tree.clone(),
         }];
-        if Self::runtime_index(&entries, id).is_none() {
-            return out;
-        }
-        for u in self.umount_spread(&entries, &tree, id) {
+        let spread = if propagates && Self::runtime_index(&entries, id).is_some() {
+            self.umount_spread(&entries, &tree, id)
+        } else {
+            Vec::new()
+        };
+        for u in spread.iter().cloned() {
             match out.iter_mut().find(|l| Arc::ptr_eq(&l.table, &u.table)) {
                 Some(leaving) => leaving.tree.extend(u.gone),
                 None => out.push(Leaving {
@@ -3288,20 +3318,28 @@ impl NamespacedFs {
                 }),
             }
         }
-        out
+        Departure {
+            id,
+            spread,
+            tables: out,
+        }
     }
-    /// [`Self::umount`] with `detach` of the mount `id`, where the mounts
-    /// `staying` that go ([`Self::leaving`]) stay as trees of their own that
+    /// Takes away what `departure` says ([`Self::leaving`]), where the
+    /// mounts `staying` that go stay as trees of their own that
     /// no list shows, each alone, as Linux's `umount_mnt` leaves it, kept
     /// while it is held. This gives pins that keep them while the processes
     /// on them move there.
-    pub fn umount_keeping(&self, id: u64, staying: Vec<Staying>) -> Result<Vec<MountPin>, Errno> {
+    pub fn umount_keeping(
+        &self,
+        departure: Departure,
+        staying: Vec<Staying>,
+    ) -> Result<Vec<MountPin>, Errno> {
         let pins = staying
             .iter()
             .flat_map(|stay| &stay.held)
             .map(|e| MountPin::new(&e.token, false))
             .collect();
-        self.umount(id, true)?;
+        self.take(departure.id, true, departure.spread)?;
         for Staying { table, held, .. } in staying {
             if held.is_empty() {
                 continue;
@@ -3351,8 +3389,16 @@ impl NamespacedFs {
         {
             return Err(EBUSY);
         }
+        self.take(id, detach, spread)
+    }
+    /// [`Self::umount`] of `id`, with `spread` as what goes and moves
+    /// elsewhere.
+    fn take(&self, id: u64, detach: bool, spread: Vec<Unmounted>) -> Result<(), Errno> {
         let gone = self.table.update(|entries| {
             let i = Self::runtime_index(entries, id).ok_or(Errno::EINVAL)?;
+            if entries[i].on_nothing() {
+                return Err(Errno::EINVAL);
+            }
             if !detach
                 && (entries.iter().any(|e| e.parent == id)
                     || entries[i].token.pins.load(Ordering::SeqCst) != 0)
@@ -4416,7 +4462,9 @@ impl HostFs for NamespacedFs {
         let exchange = flags & EXCHANGE != 0;
         if self.fast_for(old) && self.fast_for(new) {
             let places = self.seen_elsewhere(old).zip(self.seen_elsewhere(new));
-            let same = places.is_some() && self.one_file(old, new);
+            let same = places.is_some()
+                && self.one_file(old, new)
+                && !Self::respelled(&*self.view, old, new);
             if let Some(out) = self.quick(&[old, new], || self.view.rename_with(old, new, flags)) {
                 out?;
                 return match places {
@@ -4437,11 +4485,14 @@ impl HostFs for NamespacedFs {
         }
         let source = self.lstat(&entries, &from)?;
         let target = self.lstat(&entries, &to).ok();
+        let (fs, a) = self.backing(&entries, &from);
+        let (_, b) = self.backing(&entries, &to);
         // Two names of one file: nothing to do.
         let same = target
             .as_ref()
             .is_some_and(|t| t.inode != 0 && t.inode == source.inode)
-            && self.id_of(&entries, &from) == self.id_of(&entries, &to);
+            && self.id_of(&entries, &from) == self.id_of(&entries, &to)
+            && !Self::respelled(fs, &a, &b);
         // What Linux finds before the mounts, which the file system refuses.
         let refused = same
             || within(&to.path, &from.path)
@@ -4452,8 +4503,6 @@ impl HostFs for NamespacedFs {
         if !refused && (self.mounted_on(&entries, &from) || self.mounted_on(&entries, &to)) {
             return Err(EBUSY);
         }
-        let (fs, a) = self.backing(&entries, &from);
-        let (_, b) = self.backing(&entries, &to);
         fs.rename_with(&a, &b, flags)?;
         if same {
             return Ok(());

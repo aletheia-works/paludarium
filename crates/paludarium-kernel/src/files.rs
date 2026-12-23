@@ -918,21 +918,29 @@ impl Files {
     fn detach_mounts(&self, gone: Vec<(paludarium_vfs::NamespacedFs, u64)>) {
         for (there, id) in gone {
             // One that was on another of them went with it.
-            let _ = self.detach_on(&there, id);
+            let _ = self.detach_on(&there, id, false);
         }
     }
     /// `MNT_DETACH` of the mount `id` of this mount namespace: what is open
     /// on a mount that goes, and each process on one, stays on it, now alone.
     pub(crate) fn detach_mount(&self, id: u64) -> Result<(), Errno> {
         let _moving = self.caches.moving_paths();
-        self.detach_on(&self.namespaced(), id)
+        self.detach_on(&self.namespaced(), id, true)
     }
-    /// [`Self::detach_mount`] in the namespace of `there`; the caller holds
+    /// [`Self::detach_mount`] in the namespace of `there`, or with no
+    /// `propagates` as the removal of the file the mount is on takes it
+    /// ([`paludarium_vfs::NamespacedFs::leaving`]); the caller holds
     /// [`crate::page_cache::PageCaches::moving_paths`].
-    fn detach_on(&self, there: &paludarium_vfs::NamespacedFs, id: u64) -> Result<(), Errno> {
-        let leaving = there.leaving(id);
-        self.caches.detaching(&leaving, || {
-            let (users, staying): (Vec<_>, Vec<_>) = leaving
+    fn detach_on(
+        &self,
+        there: &paludarium_vfs::NamespacedFs,
+        id: u64,
+        propagates: bool,
+    ) -> Result<(), Errno> {
+        let departure = there.leaving(id, propagates);
+        self.caches.detaching(departure, |departure| {
+            let (users, staying): (Vec<_>, Vec<_>) = departure
+                .tables
                 .iter()
                 .map(|leaving| {
                     let users = self.users_of(leaving.table());
@@ -943,7 +951,7 @@ impl Files {
             let placed: Vec<_> = staying.iter().map(|stay| stay.placed.clone()).collect();
             // The mounts the processes are on, until they are at their
             // places.
-            let kept = there.umount_keeping(id, staying)?;
+            let kept = there.umount_keeping(departure, staying)?;
             for (users, placed) in users.iter().zip(&placed) {
                 self.put(users, placed, Relocation::Detach);
             }

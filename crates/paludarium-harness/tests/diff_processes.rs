@@ -948,8 +948,8 @@ mod linux {
         // Mounts in mount namespaces of its own, which needs CAP_SYS_ADMIN.
         mountpoint_busy => ("mountpoint-busy", "mountpoint-busy", root),
         // Its mounts need CAP_SYS_ADMIN. Master takes a mount off the one it is
-        // on when the directory of that one is removed, and so do only some of
-        // the runners' kernels (7.0.0-1021-aws, not 7.0.0-1024-azure).
+        // on when the directory of that one is removed, where the
+        // runners' 7.0 (7.0.0-1024-azure) leaves it.
         mountpoint_busy_below => ("mountpoint-busy-below", "mountpoint-busy", root, latest),
         // The same as mountpoint_busy, on files of a host directory.
         mountpoint_busy_host => ("mountpoint-busy-host", "mountpoint-busy", root),

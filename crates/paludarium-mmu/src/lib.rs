@@ -1720,6 +1720,14 @@ const fn value_mask(size: usize) -> u64 {
     u64::MAX >> (64 - 8 * size)
 }
 
+/// How many of `len` bytes at `offset` come before the first whole word: the
+/// rest of the word they start in, unless they start at one.
+#[inline]
+const fn word_head(offset: usize, len: usize) -> usize {
+    let rest = offset.wrapping_neg() % WORD_BYTES;
+    if rest < len { rest } else { len }
+}
+
 /// The words of a page that starts with `bytes` and is otherwise zero.
 fn page_words(bytes: &[u8]) -> Box<[AtomicU64]> {
     (0..PAGE_BYTES / WORD_BYTES)
@@ -1784,19 +1792,32 @@ impl FrameData {
     /// [`Self::read`] a word at a time, each word as one access.
     #[inline]
     fn read_words(&self, offset: usize, buf: &mut [u8]) {
-        let mut at = offset;
-        let mut left = buf;
-        while !left.is_empty() {
-            let within = at % WORD_BYTES;
-            let n = left.len().min(WORD_BYTES - within);
-            let mut word = self.words[at / WORD_BYTES].load(Ordering::Acquire) >> (8 * within);
-            let (now, rest) = left.split_at_mut(n);
-            for byte in now {
-                *byte = word as u8;
-                word >>= 8;
-            }
-            left = rest;
-            at += n;
+        // Whole words apart from the pieces around them, as most of a page is
+        // whole words, which take one move each.
+        let (head, left) = buf.split_at_mut(word_head(offset, buf.len()));
+        self.read_piece(offset, head);
+        let mut at = offset + head.len();
+        let (whole, tail) = left.as_chunks_mut::<WORD_BYTES>();
+        for bytes in whole {
+            *bytes = self.words[at / WORD_BYTES]
+                .load(Ordering::Acquire)
+                .to_le_bytes();
+            at += WORD_BYTES;
+        }
+        self.read_piece(at, tail);
+    }
+
+    /// Copies the bytes from `offset`, which lie in one word, to `buf`.
+    #[inline]
+    fn read_piece(&self, offset: usize, buf: &mut [u8]) {
+        if buf.is_empty() {
+            return;
+        }
+        let word = self.words[offset / WORD_BYTES].load(Ordering::Acquire);
+        let mut word = word >> (8 * (offset % WORD_BYTES));
+        for byte in buf {
+            *byte = word as u8;
+            word >>= 8;
         }
     }
 
@@ -1882,32 +1903,37 @@ impl FrameData {
 
     #[inline]
     fn write_words(&self, offset: usize, data: &[u8], piece: impl Fn(&AtomicU64, u64, u64)) {
-        let mut at = offset;
-        let mut left = data;
-        while !left.is_empty() {
-            let within = at % WORD_BYTES;
-            let n = left.len().min(WORD_BYTES - within);
-            let (now, rest) = left.split_at(n);
-            let word = &self.words[at / WORD_BYTES];
-            let value = now
+        let part = |at: usize, bytes: &[u8]| {
+            if bytes.is_empty() {
+                return;
+            }
+            let shift = 8 * (at % WORD_BYTES);
+            let value = bytes
                 .iter()
                 .rev()
-                .fold(0, |value, byte| value << 8 | u64::from(*byte))
-                << (8 * within);
-            if n == WORD_BYTES {
-                word.store(value, Ordering::Release);
-            } else {
-                piece(word, !((u64::MAX >> (64 - 8 * n)) << (8 * within)), value);
-            }
-            left = rest;
-            at += n;
+                .fold(0, |value, byte| value << 8 | u64::from(*byte));
+            piece(
+                &self.words[at / WORD_BYTES],
+                !(value_mask(bytes.len()) << shift),
+                value << shift,
+            );
+        };
+        // As [`Self::read_words`] does.
+        let (head, left) = data.split_at(word_head(offset, data.len()));
+        part(offset, head);
+        let mut at = offset + head.len();
+        let (whole, tail) = left.as_chunks::<WORD_BYTES>();
+        for bytes in whole {
             #[cfg(test)]
-            if !left.is_empty()
+            if at > offset
                 && let Some(stall) = WORD_STALL.get()
             {
                 std::thread::sleep(stall);
             }
+            self.words[at / WORD_BYTES].store(u64::from_le_bytes(*bytes), Ordering::Release);
+            at += WORD_BYTES;
         }
+        part(at, tail);
     }
 }
 
@@ -13032,8 +13058,7 @@ mod tests {
         for offset in 0..20 {
             for len in 0..20 {
                 let frame = frame_of(&start);
-                let data = vec![0xee; len];
-                frame.write(offset, &data);
+                frame.write(offset, &vec![0xee; len]);
                 let mut expected = start.clone();
                 expected[offset..offset + len].fill(0xee);
                 let mut page = vec![0; PAGE_BYTES];
@@ -13109,6 +13134,32 @@ mod tests {
         let mut word = [0; WORD_BYTES];
         frame.read(0, &mut word);
         assert_eq!(word, [1, 2, 3, 4, 5, 6, 7, 8]);
+    }
+
+    #[test]
+    fn a_frame_keeps_the_order_of_the_bytes_it_copies() {
+        // Every start and end within a word, with none to many whole words
+        // between them, up to the page's last byte.
+        let start: Vec<u8> = (0..PAGE_BYTES).map(|i| (i % 251) as u8).collect();
+        let data: Vec<u8> = (0..PAGE_BYTES).map(|i| (i % 241) as u8 ^ 0xff).collect();
+        for offset in (0..17).chain(PAGE_BYTES - 40..=PAGE_BYTES) {
+            let longest = PAGE_BYTES - offset;
+            for len in (0..42)
+                .chain(longest.saturating_sub(17)..=longest)
+                .filter(|&len| len <= longest)
+            {
+                let frame = frame_of(&start);
+                let mut read = vec![0; len];
+                frame.read(offset, &mut read);
+                assert_eq!(read, start[offset..offset + len], "read {offset}+{len}");
+                frame.write(offset, &data[..len]);
+                let mut expected = start.clone();
+                expected[offset..offset + len].copy_from_slice(&data[..len]);
+                let mut page = vec![0; PAGE_BYTES];
+                frame.read(0, &mut page);
+                assert_eq!(page, expected, "write {offset}+{len}");
+            }
+        }
     }
 
     #[test]

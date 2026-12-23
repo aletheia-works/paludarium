@@ -2576,7 +2576,7 @@
 2575 ok 9
 2576 ok 10
 2577 22 div by zero
-2578 ok 12
+2578 ok 13
 2579 ok 11
 2580 13 R2 invalid mem access 'scalar'
 2581 ok 16

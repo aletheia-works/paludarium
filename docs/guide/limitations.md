@@ -1155,13 +1155,12 @@ still follow 7.0 and are moving to master
   values, and so does a case that must match on the newest tagged kernel
   only (`bpf_prog_steps`). What is known is never more than master knows,
   and is less in places, so it may walk both ways of a jump master knows
-  goes one way: master also walks an `AND` or an `OR` of a number that is
-  0 or -1 once for each. As master does, it decides a jump that compares
-  a register with itself (`BPF_JSET` where its signed bounds leave out 0).
-  It follows,
-  as Linux does, a division or a remainder only by a known value (a
-  quotient as the interval's ends divided, a remainder below the divisor
-  and of the dividend's sign, or the dividend itself when it is already
+  goes one way. As master does, it decides a jump that compares a register
+  with itself (`BPF_JSET` where its signed bounds leave out 0), and walks
+  an `AND` or an `OR` of a number that is -1 or 0 with a known one once
+  for each. It follows, as Linux does, a division or a remainder only by
+  a known value (a quotient as the interval's ends divided, a remainder
+  below the divisor and of the dividend's sign, or the dividend itself when it is already
   within that; x / 0 is 0 and x % 0 is x), `BPF_NEG` as 0 minus the
   value, a byte swap as its known bits swapped, the bounds made again
   from them, a sign-extending move or load as an interval that stays on

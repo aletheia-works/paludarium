@@ -411,6 +411,11 @@ impl<'a> Trace<'a> {
         }
     }
 
+    /// A way that waits at the next instruction for the one gone on.
+    pub(super) fn waits(state: &mut State) {
+        state.shown.next = Next::Whole;
+    }
+
     /// The way on from a branch, whose line has what it left before any of
     /// it is forgotten.
     pub(super) fn went_on(&mut self, state: &mut State, maps: &[MapShape]) {

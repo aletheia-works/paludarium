@@ -4717,6 +4717,80 @@ static int case_trace(void) {
     static struct insn many[8195] = {CALL(7), [8194] = EXIT()};
     for (unsigned k = 1; k < 8194; k++) many[k] = (struct insn)I(0x4d, 0, 0, 0, 0);
     trace_end("a jump more than may be left", many, COUNT(many));
+    /* An AND or an OR of a value that is -1 or 0 goes two ways. */
+    TRACE("-1 or 0 anded by 8", CALL(7), MOV_REG(6, 0), I(0xc7, 6, 0, 0, 63), I(0x57, 6, 0, 0, 8),
+          MOV_REG(9, 6), MOV(0, 0), EXIT());
+    TRACE("-1 or 0 ored by 8", CALL(7), MOV_REG(6, 0), I(0xc7, 6, 0, 0, 63), I(0x47, 6, 0, 0, 8),
+          MOV_REG(9, 6), MOV(0, 0), EXIT());
+    TRACE("-1 or 0 xored by 8", CALL(7), MOV_REG(6, 0), I(0xc7, 6, 0, 0, 63), I(0xa7, 6, 0, 0, 8),
+          MOV_REG(9, 6), MOV(0, 0), EXIT());
+    TRACE("-1 or 0 anded by 0", CALL(7), MOV_REG(6, 0), I(0xc7, 6, 0, 0, 63), I(0x57, 6, 0, 0, 0),
+          MOV_REG(9, 6), MOV(0, 0), EXIT());
+    TRACE("-1 or 0 anded by an unknown", CALL(7), MOV_REG(6, 0), I(0xc7, 6, 0, 0, 63), CALL(7),
+          I(0x5f, 6, 0, 0, 0), MOV_REG(9, 6), MOV(0, 0), EXIT());
+    TRACE("a known register anded by -1 or 0", CALL(7), MOV_REG(6, 0), I(0xc7, 6, 0, 0, 63), MOV(7, 8),
+          I(0x5f, 7, 6, 0, 0), MOV_REG(8, 7), MOV_REG(9, 6), MOV(0, 0), EXIT());
+    TRACE("-2 to 1 anded", CALL(7), MOV_REG(6, 0), I(0xc7, 6, 0, 0, 62), I(0x57, 6, 0, 0, 8),
+          MOV_REG(9, 6), MOV(0, 0), EXIT());
+    TRACE("a low -1 or 0 anded by 8", CALL(7), I(0xbc, 6, 0, 0, 0), I(0xc4, 6, 0, 0, 31),
+          I(0x57, 6, 0, 0, 8), MOV_REG(9, 6), MOV(0, 0), EXIT());
+    TRACE("-1 or 0 with a copy, anded", CALL(7), MOV_REG(6, 0), I(0xc7, 6, 0, 0, 63), MOV_REG(7, 6),
+          I(0x57, 6, 0, 0, 8), MOV_REG(8, 7), MOV_REG(9, 6), MOV(0, 0), EXIT());
+    TRACE("two of -1 or 0, each anded", CALL(7), MOV_REG(6, 0), I(0xc7, 6, 0, 0, 63), CALL(7),
+          MOV_REG(7, 0), I(0xc7, 7, 0, 0, 63), I(0x57, 6, 0, 0, 8), I(0x57, 7, 0, 0, 4), MOV_REG(8, 7),
+          MOV_REG(9, 6), MOV(0, 0), EXIT());
+    TRACE("-1 or 0 anded, then below 8", CALL(7), MOV_REG(6, 0), I(0xc7, 6, 0, 0, 63),
+          I(0x57, 6, 0, 0, 8), I(0x15, 6, 0, 2, 0), I(0x15, 6, 0, 1, 8), LDX_W(0, 6, 0), MOV_REG(9, 6),
+          MOV(0, 0), EXIT());
+    TRACE("-1 or 0 ored, then not", CALL(7), MOV_REG(6, 0), I(0xc7, 6, 0, 0, 63), I(0x47, 6, 0, 0, 8),
+          I(0x15, 6, 0, 2, 8), I(0x15, 6, 0, 1, -1), LDX_W(0, 6, 0), MOV_REG(9, 6), MOV(0, 0), EXIT());
+    TRACE("a low -1 or 0 anded by 64 bits, then below 8", CALL(7), I(0xbc, 6, 0, 0, 0),
+          I(0xc4, 6, 0, 0, 31), I(0x57, 6, 0, 0, 8), I(0x15, 6, 0, 2, 0), I(0x15, 6, 0, 1, 8),
+          LDX_W(0, 6, 0), MOV_REG(9, 6), MOV(0, 0), EXIT());
+    TRACE("-1 or 0 & 8, 64 bits, on with -1", CALL(7), MOV_REG(6, 0), I(0xc7, 6, 0, 0, 63),
+          I(0x57, 6, 0, 0, 8), I(0x15, 6, 0, 1, 0), LDX_W(0, 6, 0), MOV(0, 0), EXIT());
+    TRACE("low by jumps | 8, 64 bits, on with -1", CALL(7), MOV_REG(6, 0), I(0x66, 6, 0, 5, 0),
+          I(0xc6, 6, 0, 4, -1), I(0x47, 6, 0, 0, 8), I(0x16, 6, 0, 2, 8), LDX_W(0, 6, 0), EXIT(),
+          MOV(0, 0), EXIT());
+    TRACE("& by a register known in 32 bits, 32 bits, on with -1", CALL(7), MOV_REG(7, 0),
+          I(0x56, 7, 0, 9, 8), CALL(7), MOV_REG(6, 0), I(0xc7, 6, 0, 0, 63), I(0x5c, 6, 7, 0, 0),
+          I(0x15, 6, 0, 3, 0), LDX_W(0, 6, 0), MOV(0, 0), EXIT(), MOV(0, 0), EXIT());
+    TRACE("& of a value kept on the stack, on with -1", CALL(7), MOV_REG(6, 0), I(0xc7, 6, 0, 0, 63),
+          STX_DW(10, 6, -8), I(0x57, 6, 0, 0, 8), I(0x15, 6, 0, 1, 0), LDX_W(0, 6, 0), LDX_DW(0, 10, -8),
+          MOV(0, 0), EXIT());
+    TRACE("| as an index, on with -1", CALL(7), MOV_REG(6, 0), I(0xc7, 6, 0, 0, 63), I(0x47, 6, 0, 0, 8),
+          MOV_REG(7, 10), I(0x0f, 7, 6, 0, 0), ST_DW(7, -16, 1), MOV(0, 0), EXIT());
+    TRACE("-1 or 0 & 64, 64 bits, then with 0", CALL(7), MOV_REG(6, 0), I(0xc7, 6, 0, 0, 63),
+          I(0x57, 6, 0, 0, 64), I(0x45, 6, 0, 1, 0x40), LDX_W(0, 6, 0), MOV(0, 0), EXIT());
+    TRACE("low by jumps & -8, 64 bits, then with 0", CALL(7), MOV_REG(6, 0), I(0x66, 6, 0, 5, 0),
+          I(0xc6, 6, 0, 4, -1), I(0x57, 6, 0, 0, -8), I(0x16, 6, 0, 2, -8), LDX_W(0, 6, 0), EXIT(),
+          MOV(0, 0), EXIT());
+    TRACE("low by jumps | 8, 64 bits, then with 0", CALL(7), MOV_REG(6, 0), I(0x66, 6, 0, 5, 0),
+          I(0xc6, 6, 0, 4, -1), I(0x47, 6, 0, 0, 8), I(0x16, 6, 0, 2, -1), LDX_W(0, 6, 0), EXIT(),
+          MOV(0, 0), EXIT());
+    TRACE("& with a copy read, then with 0", CALL(7), MOV_REG(6, 0), I(0xc7, 6, 0, 0, 63), MOV_REG(7, 6),
+          I(0x57, 6, 0, 0, 0x40), I(0x45, 6, 0, 1, 0x40), LDX_W(0, 7, 0), MOV(0, 0), EXIT());
+    TRACE("& of two, then with 0", CALL(7), MOV_REG(6, 0), I(0xc7, 6, 0, 0, 63), CALL(7), MOV_REG(7, 0),
+          I(0xc7, 7, 0, 0, 63), I(0x57, 6, 0, 0, 0x40), I(0x57, 7, 0, 0, 0x40), I(0x4f, 6, 7, 0, 0),
+          I(0x45, 6, 0, 1, 0x40), LDX_W(0, 6, 0), MOV(0, 0), EXIT());
+    TRACE("& in a function, then with 0", FN(4), I(0x45, 0, 0, 1, 0x40), LDX_W(0, 0, 0), MOV(0, 0),
+          EXIT(), CALL(7), MOV_REG(6, 0), I(0xc7, 6, 0, 0, 63), I(0x57, 6, 0, 0, 0x40), MOV_REG(0, 6),
+          EXIT());
+    TRACE("& of a value kept on the stack, then with 0", CALL(7), MOV_REG(6, 0), I(0xc7, 6, 0, 0, 63),
+          STX_DW(10, 6, -8), I(0x57, 6, 0, 0, 0x40), I(0x45, 6, 0, 2, 0x40), LDX_DW(7, 10, -8),
+          LDX_W(0, 7, 0), MOV(0, 0), EXIT());
+    TRACE("& where ways meet, then with 0", CALL(7), MOV_REG(6, 0), I(0xc7, 6, 0, 0, 63), MOV(8, 0),
+          CALL(7), I(0x15, 0, 0, 1, 0), MOV(8, 1), I(0x57, 6, 0, 0, 0x40), I(0x45, 6, 0, 1, 0x40),
+          LDX_W(0, 8, 0), MOV(0, 0), EXIT());
+    TRACE("ten in a row, then with 0", CALL(7), MOV_REG(6, 0), I(0xc7, 6, 0, 0, 63), MOV(8, 0),
+          MOV_REG(7, 6), I(0x57, 7, 0, 0, 0x40), I(0x4f, 8, 7, 0, 0), MOV_REG(7, 6),
+          I(0x57, 7, 0, 0, 0x40), I(0x4f, 8, 7, 0, 0), MOV_REG(7, 6), I(0x57, 7, 0, 0, 0x40),
+          I(0x4f, 8, 7, 0, 0), MOV_REG(7, 6), I(0x57, 7, 0, 0, 0x40), I(0x4f, 8, 7, 0, 0), MOV_REG(7, 6),
+          I(0x57, 7, 0, 0, 0x40), I(0x4f, 8, 7, 0, 0), MOV_REG(7, 6), I(0x57, 7, 0, 0, 0x40),
+          I(0x4f, 8, 7, 0, 0), MOV_REG(7, 6), I(0x57, 7, 0, 0, 0x40), I(0x4f, 8, 7, 0, 0), MOV_REG(7, 6),
+          I(0x57, 7, 0, 0, 0x40), I(0x4f, 8, 7, 0, 0), MOV_REG(7, 6), I(0x57, 7, 0, 0, 0x40),
+          I(0x4f, 8, 7, 0, 0), MOV_REG(7, 6), I(0x57, 7, 0, 0, 0x40), I(0x4f, 8, 7, 0, 0),
+          I(0x45, 8, 0, 1, 0x40), LDX_W(0, 8, 0), MOV(0, 0), EXIT());
     /* Buffers the text of a program taken does not fit, or that end at a
        page not mapped: what it is refused with, and what is left there. */
     static const struct {

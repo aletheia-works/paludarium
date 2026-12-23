@@ -2220,6 +2220,8 @@ enum Step {
     Decided(usize, bool),
     /// The fall-through, the target, and what the jump tells on each side.
     Branch(usize, usize, Learn),
+    /// The next instruction, and the other way there ([`split`]).
+    Split(Box<State>),
     Exit,
 }
 
@@ -2759,7 +2761,19 @@ impl Walk {
                     return Err(refused);
                 }
             };
+            let step = match step {
+                Step::Split(mut other) => {
+                    other.insn = at + 1;
+                    Trace::waits(&mut other);
+                    pending.push((*other, trace.as_ref().map(Trace::here).unwrap_or_default()));
+                    memo.pushed(pending.len());
+                    few_enough(pending.len())?;
+                    Step::Next(at + 1)
+                }
+                step => step,
+            };
             match step {
+                Step::Split(_) => {}
                 Step::Next(next) => {
                     let insn = insns[at];
                     if state.frame() == frame {
@@ -2847,12 +2861,7 @@ impl Walk {
                     pending.push((other, trace.as_ref().map(Trace::here).unwrap_or_default()));
                     memo.pushed(pending.len());
                     // Before the jump's line tells anything of it.
-                    if pending.len() > COMPLEXITY_LIMIT_JMP_SEQ {
-                        return refuse(
-                            E2BIG,
-                            format!("The sequence of {} jumps is too complex.", pending.len()),
-                        );
-                    }
+                    few_enough(pending.len())?;
                     if let Some(trace) = trace {
                         trace.went_on(&mut state, &self.maps);
                     }
@@ -2888,9 +2897,15 @@ impl Walk {
             self.seen[i + 1] = true;
         }
         self.subreg_reads(s, insn);
+        let other = split(s, insn);
         let step = self.check_insn(insns, s, options)?;
         subreg_defs(s, insn, i);
-        Ok(step)
+        let Some(mut other) = other else {
+            return Ok(step);
+        };
+        alu_op(&mut other, insn)?;
+        subreg_defs(&mut other, insn, i);
+        Ok(Step::Split(other))
     }
 
     /// `do_check_insn`.
@@ -4560,6 +4575,52 @@ fn narrowed(reg: Reg, width: u8, signed: bool) -> Reg {
         v.truncated(bytes)
     };
     Reg::Scalar(v, kept)
+}
+
+/// Whether the ways left for later are not too many.
+fn few_enough(pending: usize) -> Checked<()> {
+    if pending > COMPLEXITY_LIMIT_JMP_SEQ {
+        return refuse(
+            E2BIG,
+            format!("The sequence of {pending} jumps is too complex."),
+        );
+    }
+    Ok(())
+}
+
+/// An AND or an OR of a value that is -1 or 0, by its signed bounds or those
+/// of its low half, with a known number goes two ways in master (rows of
+/// 2026-12-23, on 7.4): on with -1, which `s` has then, and with 0 later,
+/// which is given back. What is not known of the high half stays so on both,
+/// so the two have every value between them.
+fn split(s: &mut State, insn: Insn) -> Option<Box<State>> {
+    let math = matches!(insn.class(), class::ALU | class::ALU64);
+    if !math || !matches!(insn.op(), alu::AND | alu::OR) {
+        return None;
+    }
+    let known = match s.regs[usize::from(insn.src)] {
+        _ if !insn.x() => true,
+        Reg::Scalar(by, _) => by.known().is_some(),
+        _ => false,
+    };
+    let dst = usize::from(insn.dst);
+    let Reg::Scalar(v, link) = s.regs[dst] else {
+        return None;
+    };
+    let ways = if !known {
+        return None;
+    } else if v.signed() == (-1, 0) {
+        [Scalar::exact(u64::MAX), Scalar::ZERO]
+    } else if v.low_bounds().0 == (-1, 0) {
+        let low = |is| Scalar::holds(Cond::Eq, Width::W32, v, Scalar::exact(is)).map(|(v, _)| v);
+        [low(u64::from(u32::MAX))?, low(0)?]
+    } else {
+        return None;
+    };
+    let mut other = Box::new(s.clone());
+    s.regs[dst] = Reg::Scalar(ways[0], link);
+    other.regs[dst] = Reg::Scalar(ways[1], link);
+    Some(other)
 }
 
 /// `check_alu_op`.

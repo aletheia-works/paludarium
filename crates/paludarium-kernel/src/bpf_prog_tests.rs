@@ -11476,3 +11476,264 @@ fn a_value_before_a_write_is_the_one_master_has_not_forgotten() {
         assert_eq!(marks(&insns).last(), Some(&want), "{op:#x}");
     }
 }
+
+/// An AND or an OR of a value that is -1 or 0 with a known number goes two
+/// ways: on with -1, and with 0 once that way ended. Texts from master's
+/// output.
+#[test]
+fn an_and_of_minus_one_or_zero_goes_two_ways() {
+    let mut e = Env::new();
+    let refused: Vec<(&str, Vec<Insn>, &str)> = vec![
+        (
+            "-1 or 0 & 8, 64 bits",
+            vec![
+                call(7),
+                mov_reg(6, 0),
+                i(0xc7, 6, 0, 0, 63),
+                i(0x57, 6, 0, 0, 8),
+                i(0x15, 6, 0, 1, 0),
+                ldx_w(0, 6, 0),
+                mov(0, 0),
+                exit(),
+            ],
+            "0: R1=ctx() R10=fp0\n\
+             0: (85) call bpf_get_prandom_u32#7    ; R0=scalar()\n\
+             1: (bf) r6 = r0                       ; R0=scalar(id=1) R6=scalar(id=1)\n\
+             2: (c7) r6 s>>= 63                    ; R6=scalar(smin=smin32=-1,smax=smax32=0)\n\
+             3: (57) r6 &= 8                       ; R6=8\n\
+             4: (15) if r6 == 0x0 goto pc+1        ; R6=8\n\
+             5: (61) r0 = *(u32 *)(r6 +0)\n\
+             R6 invalid mem access 'scalar'\n",
+        ),
+        (
+            "low by jumps | 8, 64 bits",
+            vec![
+                call(7),
+                mov_reg(6, 0),
+                i(0x66, 6, 0, 5, 0),
+                i(0xc6, 6, 0, 4, -1),
+                i(0x47, 6, 0, 0, 8),
+                i(0x16, 6, 0, 2, 8),
+                ldx_w(0, 6, 0),
+                exit(),
+                mov(0, 0),
+                exit(),
+            ],
+            "0: R1=ctx() R10=fp0\n\
+             0: (85) call bpf_get_prandom_u32#7    ; R0=scalar()\n\
+             1: (bf) r6 = r0                       ; R6=scalar(id=1)\n\
+             2: (66) if w6 s> 0x0 goto pc+5        ; R6=scalar(id=1,smax32=0)\n\
+             3: (c6) if w6 s< 0xffffffff goto pc+4         ; R6=scalar(id=1,smin32=-1,smax32=0)\n\
+             4: (47) r6 |= 8                       ; R6=scalar(smin=0x80000000ffffffff,smin32=-1,smax32=-1,umin32=0xffffffff,var_off=(0xffffffff; 0xffffffff00000000))\n\
+             5: (16) if w6 == 0x8 goto pc+2        ; R6=scalar(smin=0x80000000ffffffff,smin32=-1,smax32=-1,umin32=0xffffffff,var_off=(0xffffffff; 0xffffffff00000000))\n\
+             6: (61) r0 = *(u32 *)(r6 +0)\n\
+             R6 invalid mem access 'scalar'\n",
+        ),
+        (
+            "-1 or 0 & 64, 64 bits",
+            vec![
+                call(7),
+                mov_reg(6, 0),
+                i(0xc7, 6, 0, 0, 63),
+                i(0x57, 6, 0, 0, 64),
+                i(0x45, 6, 0, 1, 0x40),
+                ldx_w(0, 6, 0),
+                mov(0, 0),
+                exit(),
+            ],
+            "0: R1=ctx() R10=fp0\n\
+             0: (85) call bpf_get_prandom_u32#7    ; R0=scalar()\n\
+             1: (bf) r6 = r0                       ; R0=scalar(id=1) R6=scalar(id=1)\n\
+             2: (c7) r6 s>>= 63                    ; R6=scalar(smin=smin32=-1,smax=smax32=0)\n\
+             3: (57) r6 &= 64 4: R6=0 R10=fp0\n\
+             4: (45) if r6 & 0x40 goto pc+1        ; R6=0\n\
+             5: (61) r0 = *(u32 *)(r6 +0)\n\
+             R6 invalid mem access 'scalar'\n",
+        ),
+        (
+            "low by jumps & -8, 64 bits",
+            vec![
+                call(7),
+                mov_reg(6, 0),
+                i(0x66, 6, 0, 5, 0),
+                i(0xc6, 6, 0, 4, -1),
+                i(0x57, 6, 0, 0, -8),
+                i(0x16, 6, 0, 2, -8),
+                ldx_w(0, 6, 0),
+                exit(),
+                mov(0, 0),
+                exit(),
+            ],
+            "0: R1=ctx() R10=fp0\n\
+             0: (85) call bpf_get_prandom_u32#7    ; R0=scalar()\n\
+             1: (bf) r6 = r0                       ; R6=scalar(id=1)\n\
+             2: (66) if w6 s> 0x0 goto pc+5        ; R6=scalar(id=1,smax32=0)\n\
+             3: (c6) if w6 s< 0xffffffff goto pc+4         ; R6=scalar(id=1,smin32=-1,smax32=0)\n\
+             4: (57) r6 &= -8 5: R6=scalar(smax=0x7fffffff00000000,smin32=0,smax32=umax32=0,var_off=(0x0; 0xffffffff00000000)) R10=fp0\n\
+             5: (16) if w6 == 0xfffffff8 goto pc+2         ; R6=scalar(smax=0x7fffffff00000000,smin32=0,smax32=umax32=0,var_off=(0x0; 0xffffffff00000000))\n\
+             6: (61) r0 = *(u32 *)(r6 +0)\n\
+             R6 invalid mem access 'scalar'\n",
+        ),
+        (
+            "low by jumps | 8, 64 bits",
+            vec![
+                call(7),
+                mov_reg(6, 0),
+                i(0x66, 6, 0, 5, 0),
+                i(0xc6, 6, 0, 4, -1),
+                i(0x47, 6, 0, 0, 8),
+                i(0x16, 6, 0, 2, -1),
+                ldx_w(0, 6, 0),
+                exit(),
+                mov(0, 0),
+                exit(),
+            ],
+            "0: R1=ctx() R10=fp0\n\
+             0: (85) call bpf_get_prandom_u32#7    ; R0=scalar()\n\
+             1: (bf) r6 = r0                       ; R6=scalar(id=1)\n\
+             2: (66) if w6 s> 0x0 goto pc+5        ; R6=scalar(id=1,smax32=0)\n\
+             3: (c6) if w6 s< 0xffffffff goto pc+4         ; R6=scalar(id=1,smin32=-1,smax32=0)\n\
+             4: (47) r6 |= 8 5: R6=scalar(umin=smin32=umin32=8,umax=0xffffffff00000008,smax32=umax32=8,var_off=(0x8; 0xffffffff00000000)) R10=fp0\n\
+             5: (16) if w6 == 0xffffffff goto pc+2         ; R6=scalar(umin=smin32=umin32=8,umax=0xffffffff00000008,smax32=umax32=8,var_off=(0x8; 0xffffffff00000000))\n\
+             6: (61) r0 = *(u32 *)(r6 +0)\n\
+             R6 invalid mem access 'scalar'\n",
+        ),
+        (
+            "& with a copy read",
+            vec![
+                call(7),
+                mov_reg(6, 0),
+                i(0xc7, 6, 0, 0, 63),
+                mov_reg(7, 6),
+                i(0x57, 6, 0, 0, 0x40),
+                i(0x45, 6, 0, 1, 0x40),
+                ldx_w(0, 7, 0),
+                mov(0, 0),
+                exit(),
+            ],
+            "0: R1=ctx() R10=fp0\n\
+             0: (85) call bpf_get_prandom_u32#7    ; R0=scalar()\n\
+             1: (bf) r6 = r0                       ; R0=scalar(id=1) R6=scalar(id=1)\n\
+             2: (c7) r6 s>>= 63                    ; R6=scalar(smin=smin32=-1,smax=smax32=0)\n\
+             3: (bf) r7 = r6                       ; R6=scalar(id=2,smin=smin32=-1,smax=smax32=0) R7=scalar(id=2,smin=smin32=-1,smax=smax32=0)\n\
+             4: (57) r6 &= 64 5: R6=0 R7=scalar(smin=smin32=-1,smax=smax32=0) R10=fp0\n\
+             5: (45) if r6 & 0x40 goto pc+1        ; R6=0\n\
+             6: (61) r0 = *(u32 *)(r7 +0)\n\
+             R7 invalid mem access 'scalar'\n",
+        ),
+        (
+            "& of two",
+            vec![
+                call(7),
+                mov_reg(6, 0),
+                i(0xc7, 6, 0, 0, 63),
+                call(7),
+                mov_reg(7, 0),
+                i(0xc7, 7, 0, 0, 63),
+                i(0x57, 6, 0, 0, 0x40),
+                i(0x57, 7, 0, 0, 0x40),
+                i(0x4f, 6, 7, 0, 0),
+                i(0x45, 6, 0, 1, 0x40),
+                ldx_w(0, 6, 0),
+                mov(0, 0),
+                exit(),
+            ],
+            "0: R1=ctx() R10=fp0\n\
+             0: (85) call bpf_get_prandom_u32#7    ; R0=scalar()\n\
+             1: (bf) r6 = r0                       ; R0=scalar(id=1) R6=scalar(id=1)\n\
+             2: (c7) r6 s>>= 63                    ; R6=scalar(smin=smin32=-1,smax=smax32=0)\n\
+             3: (85) call bpf_get_prandom_u32#7    ; R0=scalar()\n\
+             4: (bf) r7 = r0                       ; R0=scalar(id=2) R7=scalar(id=2)\n\
+             5: (c7) r7 s>>= 63                    ; R7=scalar(smin=smin32=-1,smax=smax32=0)\n\
+             6: (57) r6 &= 64 7: R0=scalar(id=2) R6=0 R7=scalar(smin=smin32=-1,smax=smax32=0) R10=fp0\n\
+             7: (57) r7 &= 64 8: R0=scalar(id=2) R6=0 R7=0 R10=fp0\n\
+             8: (4f) r6 |= r7                      ; R6=0\n\
+             9: (45) if r6 & 0x40 goto pc+1        ; R6=0\n\
+             10: (61) r0 = *(u32 *)(r6 +0)\n\
+             R6 invalid mem access 'scalar'\n",
+        ),
+        (
+            "& by a register known in 32 bits, 32 bits",
+            vec![
+                call(7),
+                mov_reg(7, 0),
+                i(0x56, 7, 0, 9, 8),
+                call(7),
+                mov_reg(6, 0),
+                i(0xc7, 6, 0, 0, 63),
+                i(0x5c, 6, 7, 0, 0),
+                i(0x15, 6, 0, 3, 0),
+                ldx_w(0, 6, 0),
+                mov(0, 0),
+                exit(),
+                mov(0, 0),
+                exit(),
+            ],
+            "0: R1=ctx() R10=fp0\n\
+             0: (85) call bpf_get_prandom_u32#7    ; R0=scalar()\n\
+             1: (bf) r7 = r0                       ; R0=scalar(id=1) R7=scalar(id=1)\n\
+             2: (56) if w7 != 0x8 goto pc+9        ; R0=scalar(id=1,smin=0x8000000000000008,smax=0x7fffffff00000008,smin32=umin32=8,smax32=umax32=8,var_off=(0x8; 0xffffffff00000000)) R7=scalar(id=1,smin=0x8000000000000008,smax=0x7fffffff00000008,smin32=umin32=8,smax32=umax32=8,var_off=(0x8; 0xffffffff00000000))\n\
+             3: (85) call bpf_get_prandom_u32#7    ; R0=scalar()\n\
+             4: (bf) r6 = r0                       ; R0=scalar(id=2) R6=scalar(id=2)\n\
+             5: (c7) r6 s>>= 63                    ; R6=scalar(smin=smin32=-1,smax=smax32=0)\n\
+             6: (5c) w6 &= w7                      ; R6=scalar(smin=smin32=0,smax=umax=smax32=umax32=8,var_off=(0x0; 0x8))\n\
+             7: (15) if r6 == 0x0 goto pc+3        ; R6=8\n\
+             8: (61) r0 = *(u32 *)(r6 +0)\n\
+             R6 invalid mem access 'scalar'\n",
+        ),
+    ];
+    for (name, insns, want) in refused {
+        e.put(LOG, &[0; LOG_SIZE as usize]);
+        let got = e.load_with(&insns, &ProgAttr::logged(insns.len() as u32));
+        assert_eq!(got, -13, "{name}");
+        let text = e.get(LOG, LOG_SIZE as usize);
+        let end = text.iter().position(|&b| b == 0).unwrap();
+        let text = String::from_utf8(text[..end].to_vec()).unwrap();
+        let end = text.find("\nVerification failed").unwrap();
+        let lines = text[..end].lines().map(str::trim_end);
+        let text: String = lines.flat_map(|line| [line, "\n"]).collect();
+        assert_eq!(text, want, "{name}");
+    }
+    // Each way is known, so the read past the jumps is never come to.
+    let taken: [Vec<Insn>; 3] = [
+        vec![
+            call(7),
+            mov_reg(6, 0),
+            i(0xc7, 6, 0, 0, 63),
+            i(0x57, 6, 0, 0, 8),
+            i(0x15, 6, 0, 2, 0),
+            i(0x15, 6, 0, 1, 8),
+            ldx_w(0, 6, 0),
+            mov_reg(9, 6),
+            mov(0, 0),
+            exit(),
+        ],
+        vec![
+            call(7),
+            mov_reg(6, 0),
+            i(0xc7, 6, 0, 0, 63),
+            i(0x47, 6, 0, 0, 8),
+            i(0x15, 6, 0, 2, 8),
+            i(0x15, 6, 0, 1, -1),
+            ldx_w(0, 6, 0),
+            mov_reg(9, 6),
+            mov(0, 0),
+            exit(),
+        ],
+        vec![
+            call(7),
+            i(0xbc, 6, 0, 0, 0),
+            i(0xc4, 6, 0, 0, 31),
+            i(0x57, 6, 0, 0, 8),
+            i(0x15, 6, 0, 2, 0),
+            i(0x15, 6, 0, 1, 8),
+            ldx_w(0, 6, 0),
+            mov_reg(9, 6),
+            mov(0, 0),
+            exit(),
+        ],
+    ];
+    for insns in taken {
+        assert!(e.load_with(&insns, &ProgAttr::logged(insns.len() as u32)) >= 0);
+    }
+}

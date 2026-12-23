@@ -134,7 +134,7 @@ test("output that was handed over is not kept, however long the run", async () =
   } finally { await launcher.dispose(); }
 });
 
-test("session_output gives only what was written since the last call", async () => {
+test("session_take_output gives only what was written since the last call", async () => {
   // The coordinator asks every 10 ms, so what it gets, and copies, must not be all the output so far.
   const own = new WebAssembly.Memory({ initial: 128, maximum: 16384, shared: true });
   const module = await WebAssembly.compile(await readFile(new URL("../paludarium.wasm", import.meta.url)));
@@ -144,7 +144,7 @@ test("session_output gives only what was written since the last call", async () 
   assert.equal(e.config_file_mode(config, text("/guest"), put(await guest("hello")), 0o755), 0);
   const session = e.session_from_config_fs(config, put(new Uint8Array()), 0);
   assert.equal(e.session_run(session), 0);
-  const taken = () => new TextDecoder().decode(takeBuffer(e, e.session_output(session, 1), own));
+  const taken = () => new TextDecoder().decode(takeBuffer(e, e.session_take_output(session, 1), own));
   assert.notEqual(taken(), "");
   assert.equal(taken(), "");
   e.session_drop(session);

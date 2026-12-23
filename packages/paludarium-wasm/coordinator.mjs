@@ -266,7 +266,7 @@ function errorFor(handle) {
 /** Passes on what the guest wrote since the last call; Rust no longer keeps it. */
 function flush(job) {
   for (const [stream, name] of [[1, "stdout"], [2, "stderr"]]) {
-    const bytes = takeBuffer(e, e.session_output(job.handle, stream), memory);
+    const bytes = takeBuffer(e, e.session_take_output(job.handle, stream), memory);
     if (bytes.length) port.send({ type: "output", id: job.id, stream: name, bytes });
   }
 }

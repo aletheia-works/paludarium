@@ -277,10 +277,14 @@ static void copy_program(const char *name) {
 
 int main(int argc, char **argv) {
     if (argc == 3 && !strcmp(argv[1], "from-under")) return from_under(argv[2]);
+    /* A mode it does not know must not run another's rows. */
+    const char *mode = argc > 1 ? argv[1] : "";
+    int is_below = !strcmp(mode, "mountpoint-busy-below");
+    if (!is_below && strcmp(mode, "mountpoint-busy") && strcmp(mode, "mountpoint-busy-host")) return 2;
     need(unshare(CLONE_NEWNS), "unshare");
     need(mount(NULL, "/", NULL, MS_REC | MS_PRIVATE, NULL), "private");
     if (!mkdtemp(base)) return 1;
-    if (argc > 1 && !strcmp(argv[1], "mountpoint-busy-below")) return below();
+    if (is_below) return below();
     const char *directories[] = {"s", "s/sub", "b", "c", "t", "u"};
     for (int i = 0; i < 6; i++) directory(directories[i]);
     file("file");

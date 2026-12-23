@@ -209,6 +209,42 @@ mod linux {
         std::env::var_os("PALUDARIUM_LATEST_KERNEL").is_some()
     }
 
+    /// Refuses a case that wrote nothing on Linux: its guest does not know the
+    /// mode, or stopped before its first row, and both sides doing so alike
+    /// would pass as a match.
+    fn ran_its_rows(native: &Outcome) -> Result<(), String> {
+        match native.status {
+            ExitStatus::Exited(_) if native.stdout.is_empty() && native.stderr.is_empty() => {
+                Err(format!(
+                    "the guest wrote nothing on Linux ({:?}), so the case compares nothing: does \
+                     the guest know its mode?",
+                    native.status
+                ))
+            }
+            _ => Ok(()),
+        }
+    }
+
+    #[test]
+    fn a_case_that_writes_nothing_is_refused() {
+        let ran = |stdout: &str, stderr: &str, status| {
+            ran_its_rows(&Outcome {
+                stdout: stdout.into(),
+                stderr: stderr.into(),
+                status,
+                elapsed: Duration::ZERO,
+            })
+        };
+        for code in [0, 2] {
+            let refused = ran("", "", ExitStatus::Exited(code)).unwrap_err();
+            assert!(refused.contains(&format!("Exited({code})")), "{refused}");
+            assert_eq!(ran("a", "", ExitStatus::Exited(code)), Ok(()));
+            assert_eq!(ran("", "a", ExitStatus::Exited(code)), Ok(()));
+        }
+        // A signal that ends it is an outcome to compare.
+        assert_eq!(ran("", "", ExitStatus::Signaled(11)), Ok(()));
+    }
+
     /// Whether a `latest` case matches on an older kernel, or what is wrong
     /// with it: it must run to its end on both sides, as one that stops early
     /// shows nothing. It may match, as a distribution's kernel can have the
@@ -520,6 +556,9 @@ mod linux {
                 emulated.stdout,
                 session.termination_detail()
             );
+            if let Err(problem) = ran_its_rows(&native) {
+                panic!("{problem}");
+            }
             if latest && !on_the_latest_kernel() {
                 let release = std::fs::read_to_string("/proc/sys/kernel/osrelease").unwrap();
                 let kernel = release.trim();

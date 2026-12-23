@@ -116,8 +116,14 @@ impl At {
 /// Where a frame's slot is: the frame, and the offset in it.
 type Place = (u8, i32);
 
+/// The offset that stands for every slot of a frame that has none of its
+/// own in `Held::kept`: below any that is in one.
+const OTHERS: i32 = i32::MIN;
+
 /// What the registers hold, and the pointers into a stack kept in the
-/// function's own frame and those of its callers, by where, in order.
+/// function's own frame and those of its callers, by where, in order: a
+/// slot that differs from its frame's [`OTHERS`], which keep nothing where
+/// they are not named.
 #[derive(Clone, PartialEq)]
 struct Held {
     regs: [At; REGS],
@@ -125,32 +131,80 @@ struct Held {
 }
 
 impl Held {
+    /// What is kept at `at`.
+    fn at(&self, at: Place) -> At {
+        let find = |at: Place| {
+            let i = self.kept.binary_search_by_key(&at, |k| k.0).ok()?;
+            Some(self.kept[i].1)
+        };
+        find(at)
+            .or_else(|| find((at.0, OTHERS)))
+            .unwrap_or(At::Elsewhere)
+    }
+
+    /// Names the slot at `at`, for it to differ from the others.
+    fn name(&mut self, at: Place) {
+        if let Err(i) = self.kept.binary_search_by_key(&at, |k| k.0) {
+            self.kept.insert(i, (at, self.at(at)));
+        }
+    }
+
+    /// Takes out the names of those that are as the others.
+    fn tidy(&mut self) {
+        let mut others = (0, At::Elsewhere);
+        self.kept.retain(|&((frame, at), held)| {
+            if at == OTHERS {
+                others = (frame, held);
+                return held != At::Elsewhere;
+            }
+            let others = if others.0 == frame {
+                others.1
+            } else {
+                At::Elsewhere
+            };
+            held != others
+        });
+    }
+
     /// What holds for either: a pointer only one keeps is there perhaps.
     fn or(&self, other: &Held) -> Held {
         let mut kept = Vec::with_capacity(self.kept.len().max(other.kept.len()));
         let (mut a, mut b) = (self.kept.iter().peekable(), other.kept.iter().peekable());
         while let Some(at) = a.peek().into_iter().chain(b.peek()).map(|k| k.0).min() {
-            let one = a.next_if(|k| k.0 == at).map_or(At::Elsewhere, |k| k.1);
-            let two = b.next_if(|k| k.0 == at).map_or(At::Elsewhere, |k| k.1);
+            let one = a
+                .next_if(|k| k.0 == at)
+                .map_or_else(|| self.at(at), |k| k.1);
+            let two = b
+                .next_if(|k| k.0 == at)
+                .map_or_else(|| other.at(at), |k| k.1);
             kept.push((at, one.or(two)));
         }
-        Held {
+        let mut held = Held {
             regs: std::array::from_fn(|reg| self.regs[reg].or(other.regs[reg])),
             kept,
-        }
+        };
+        held.tidy();
+        held
     }
 
     /// `bytes` of `value` were written at `to` by the function in `frame`.
     /// Where it is not certain that they were, what was kept is there
-    /// perhaps.
+    /// perhaps; where the place is not known, each slot of the frame has
+    /// `value` perhaps.
     fn put(&mut self, frame: u8, to: At, bytes: i64, value: At) {
+        let whole = value.in_a_stack() && bytes == 8;
+        let value = if whole { value } else { At::Elsewhere };
         let Some((places, _)) = to.places() else {
-            for ((f, _), kept) in &mut self.kept {
-                if to == At::Anywhere || to == At::Somewhere(*f) {
-                    *kept = kept.or(At::Elsewhere);
+            for f in (0..=frame).filter(|&f| to == At::Anywhere || to == At::Somewhere(f)) {
+                self.name((f, OTHERS));
+                for (_, kept) in self.kept.iter_mut().filter(|k| k.0.0 == f) {
+                    *kept = kept.or(value);
+                    if to == At::Anywhere {
+                        *kept = kept.or(At::Elsewhere);
+                    }
                 }
             }
-            return;
+            return self.tidy();
         };
         let certain = Held::place(frame, to).is_some();
         let to = to.frame().unwrap_or(frame);
@@ -158,26 +212,28 @@ impl Held {
             if places[..i].contains(&at) {
                 continue;
             }
+            // The slots it is in.
+            let end = i64::from(at) + bytes;
+            let mut slot = at.div_euclid(8) * 8;
+            while i64::from(slot) < end {
+                self.name((to, slot));
+                slot += 8;
+            }
+            if whole {
+                self.name((to, at));
+            }
             for ((f, kept), held) in &mut self.kept {
-                if *f == to && *kept + 8 > at && i64::from(at) + bytes > i64::from(*kept) {
-                    let same = *kept == at && bytes == 8;
-                    let new = if same { value } else { At::Elsewhere };
+                if *f == to
+                    && *kept != OTHERS
+                    && i64::from(*kept) + 8 > i64::from(at)
+                    && end > i64::from(*kept)
+                {
+                    let new = if *kept == at { value } else { At::Elsewhere };
                     *held = if certain { new } else { held.or(new) };
                 }
             }
-            if value.in_a_stack()
-                && bytes == 8
-                && let Err(i) = self.kept.binary_search_by_key(&(to, at), |k| k.0)
-            {
-                let new = if certain {
-                    value
-                } else {
-                    value.or(At::Elsewhere)
-                };
-                self.kept.insert(i, ((to, at), new));
-            }
         }
-        self.kept.retain(|(_, held)| held.in_a_stack());
+        self.tidy();
     }
 
     /// The offset in `frame` that `at` is, if one is known.
@@ -192,10 +248,7 @@ impl Held {
     /// if its places are not known.
     fn loaded(&self, frame: u8, from: At) -> Option<At> {
         let (f, (places, _)) = (from.frame()?, from.places()?);
-        let kept = places.iter().map(|&at| {
-            let i = self.kept.binary_search_by_key(&(f, at), |k| k.0);
-            i.map_or(At::Elsewhere, |i| self.kept[i].1)
-        });
+        let kept = places.iter().map(|&at| self.at((f, at)));
         let all = kept.reduce(At::or)?;
         Some(match Held::place(frame, from) {
             Some(_) => all,

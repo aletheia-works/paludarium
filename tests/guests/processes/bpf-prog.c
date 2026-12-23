@@ -3938,6 +3938,39 @@ static int case_explained(void) {
               STX_DW(10, 3, -16), I(0x85, 0, 1, 0, 9), CALL(7), JEQ(0, 3, 1), MOV(8, 0),
               LDX_DW(4, 10, -16), ST_DW(4, 0, 9), LDX_DW(2, 7, 0), LDX_W(0, 2, 0), MOV(0, 0), EXIT(),
               MOV(0, 7), EXIT());
+    EXPLAINED("kept: put at one of 5 places, fp-8, read", LDX_W(6, 1, 0), ST_DW(10, -72, 1),
+              ST_DW(10, -16, 0), ST_DW(10, -8, 5), MOV_REG(3, 10), ADD(3, -8), MOV_REG(4, 10),
+              ADD(4, -48), JEQ(6, 1, 7), ADD(4, 8), JEQ(6, 2, 5), ADD(4, 8), JEQ(6, 3, 3), ADD(4, 8),
+              JEQ(6, 4, 1), ADD(4, 8), STX_DW(4, 3, 0), LDX_DW(5, 10, -16), LDX_DW(0, 5, 0),
+              ST_DW(10, -8, 6), LDX_DW(2, 10, -8), LDX_W(0, 2, 0), MOV(0, 0), EXIT());
+    EXPLAINED("kept: put over one kept, at one of 5 places, fp-8, read", LDX_W(6, 1, 0),
+              ST_DW(10, -72, 1), ST_DW(10, -16, 0), ST_DW(10, -8, 5), MOV_REG(3, 10), ADD(3, -72),
+              STX_DW(10, 3, -16), MOV_REG(3, 10), ADD(3, -8), MOV_REG(4, 10), ADD(4, -48), JEQ(6, 1, 7),
+              ADD(4, 8), JEQ(6, 2, 5), ADD(4, 8), JEQ(6, 3, 3), ADD(4, 8), JEQ(6, 4, 1), ADD(4, 8),
+              STX_DW(4, 3, 0), LDX_DW(5, 10, -16), LDX_DW(0, 5, 0), ST_DW(10, -8, 6), LDX_DW(2, 10, -8),
+              LDX_W(0, 2, 0), MOV(0, 0), EXIT());
+    EXPLAINED("kept: the same kept there before, at one of 5 places, fp-8, written", LDX_W(6, 1, 0),
+              ST_DW(10, -72, 1), ST_DW(10, -16, 0), ST_DW(10, -8, 5), MOV_REG(3, 10), ADD(3, -8),
+              STX_DW(10, 3, -16), MOV_REG(4, 10), ADD(4, -48), JEQ(6, 1, 7), ADD(4, 8), JEQ(6, 2, 5),
+              ADD(4, 8), JEQ(6, 3, 3), ADD(4, 8), JEQ(6, 4, 1), ADD(4, 8), STX_DW(4, 3, 0),
+              LDX_DW(5, 10, -16), ST_DW(5, 0, 9), LDX_DW(2, 10, -8), LDX_W(0, 2, 0), MOV(0, 0), EXIT());
+    EXPLAINED("kept: put at one of 5 places, loaded beside them, fp-8, read", LDX_W(6, 1, 0),
+              ST_DW(10, -72, 1), ST_DW(10, -16, 0), ST_DW(10, -8, 5), MOV_REG(3, 10), ADD(3, -72),
+              STX_DW(10, 3, -64), MOV_REG(3, 10), ADD(3, -8), MOV_REG(4, 10), ADD(4, -48), JEQ(6, 1, 7),
+              ADD(4, 8), JEQ(6, 2, 5), ADD(4, 8), JEQ(6, 3, 3), ADD(4, 8), JEQ(6, 4, 1), ADD(4, 8),
+              STX_DW(4, 3, 0), LDX_DW(5, 10, -64), LDX_DW(0, 5, 0), ST_DW(10, -8, 6), LDX_DW(2, 10, -8),
+              LDX_W(0, 2, 0), MOV(0, 0), EXIT());
+    EXPLAINED("kept: put at one of 5 places, a number put there after, fp-8, read", LDX_W(6, 1, 0),
+              ST_DW(10, -72, 1), ST_DW(10, -16, 0), ST_DW(10, -8, 5), MOV_REG(3, 10), ADD(3, -8),
+              MOV_REG(4, 10), ADD(4, -48), JEQ(6, 1, 7), ADD(4, 8), JEQ(6, 2, 5), ADD(4, 8), JEQ(6, 3, 3),
+              ADD(4, 8), JEQ(6, 4, 1), ADD(4, 8), STX_DW(4, 3, 0), MOV_REG(3, 10), ADD(3, -72),
+              STX_DW(10, 3, -16), LDX_DW(5, 10, -16), LDX_DW(0, 5, 0), ST_DW(10, -8, 6),
+              LDX_DW(2, 10, -8), LDX_W(0, 2, 0), MOV(0, 0), EXIT());
+    EXPLAINED("kept: loaded from one of 5 places, fp-72, read", LDX_W(6, 1, 0), ST_DW(10, -72, 1),
+              ST_DW(10, -16, 0), ST_DW(10, -8, 5), MOV_REG(3, 10), ADD(3, -72), STX_DW(10, 3, -16),
+              MOV_REG(4, 10), ADD(4, -48), JEQ(6, 1, 7), ADD(4, 8), JEQ(6, 2, 5), ADD(4, 8), JEQ(6, 3, 3),
+              ADD(4, 8), JEQ(6, 4, 1), ADD(4, 8), LDX_DW(5, 4, 0), LDX_DW(0, 5, 0), ST_DW(10, -8, 6),
+              LDX_DW(2, 10, -8), LDX_W(0, 2, 0), MOV(0, 0), EXIT());
     return 0;
 }
 

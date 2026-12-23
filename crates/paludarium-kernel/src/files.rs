@@ -5234,10 +5234,33 @@ fn opened_without_pwrite(file: &Arc<dyn FileHandle>) -> bool {
                 && file.flags() & 3 == 0
     })
 }
+/// Writes each buffer of `segments` in turn with `write`, given what the
+/// ones before took, as a vector goes to a file without a `write_iter`
+/// ([`has_write_iter`]): until one is not taken whole or fails, whose error
+/// counts only with nothing written.
+fn write_each(
+    segments: &[(u64, usize)],
+    mut write: impl FnMut(&[(u64, usize)], u64) -> Result<u64, Errno>,
+) -> Result<u64, Errno> {
+    let mut done = 0;
+    for segment in segments.iter().filter(|segment| segment.1 != 0) {
+        match write(std::slice::from_ref(segment), done) {
+            Ok(count) => {
+                done += count;
+                if count != segment.1 as u64 {
+                    break;
+                }
+            }
+            Err(e) if done == 0 => return Err(e),
+            Err(_) => break,
+        }
+    }
+    Ok(done)
+}
 /// Whether the file has a `write_iter` (and `splice_write`), which an aio
-/// write, `splice` and `sendfile` into it need (`EINVAL` without): of
-/// `/proc`'s files only those of `/proc/sys` have one, the others at most
-/// a plain `write`.
+/// write, and `splice`, `sendfile` and `copy_file_range` into it need
+/// (`EINVAL` without): of `/proc`'s files only those of `/proc/sys` have
+/// one, the others at most a plain `write`.
 pub(crate) fn has_write_iter(file: &dyn FileHandle) -> bool {
     !file.as_any().is_some_and(|any| {
         any.is::<crate::proc::GeneratedFile>()
@@ -5856,6 +5879,10 @@ fn copy_file_range(c: &mut Context<'_>, a: [u64; 6]) -> Result<u64, Errno> {
     let count = count.min(MAX_RW_COUNT as u64);
     if count == 0 {
         return Ok(0);
+    }
+    // It goes as a splice, which one of `/proc` takes none of.
+    if !has_write_iter(&*output.file) {
+        return Err(Errno::EINVAL);
     }
     let copied = copy_bytes(
         &input.file,
@@ -7196,6 +7223,20 @@ fn aio_write(
     offset: u64,
     flags: u32,
 ) -> Result<u64, Errno> {
+    if let Memory::Guest(segments) = memory
+        && segments.len() > 1
+        && !has_write_iter(&**file)
+    {
+        return write_each(segments, |segment, done| {
+            aio_write(
+                c,
+                file,
+                Memory::Guest(segment),
+                offset.wrapping_add(done),
+                flags,
+            )
+        });
+    }
     let (nosignal, nowait) = (flags & RWF_NOSIGNAL != 0, flags & RWF_NOWAIT != 0);
     if let Some(written) = pipe_write(c, file, memory, memory.total(), nosignal, nowait) {
         return sync_written(file, flags, written?);
@@ -7487,6 +7528,19 @@ fn writev(c: &mut Context<'_>, a: [u64; 6], flags: u32) -> Result<u64, Errno> {
     }
     let segments = iovecs_checked(c.mem, a[1], a[2], |_, _| Ok(()))?;
     let total = segments.iter().map(|(_, length)| length).sum::<usize>();
+    // `do_loop_readv_writev`, which takes no flag but `RWF_HIPRI`.
+    if !has_write_iter(&*file) && total != 0 {
+        if flags & !RWF_HIPRI != 0 {
+            return Err(Errno::EOPNOTSUPP);
+        }
+        return write_each(&segments, |segment, _| {
+            let bytes = written_from(c, &file, segment, segment[0].1, None, 0)?;
+            let len = size_limited(c, &file, None, bytes.len())?;
+            bytes
+                .cut(len)
+                .write(c, |c, _, b| write_io_with(c, &file, b, false, false))
+        });
+    }
     let bytes = written_from(c, &file, &segments, total, None, flags)?;
     if bytes.is_empty() && flags != 0 {
         return Ok(0);

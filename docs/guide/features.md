@@ -7439,11 +7439,13 @@ kernel.
   the others do not open (`EACCES`). A `pwrite`, on a descriptor open only to
   read too, is `ESPIPE` but for a process's `auxv`, `cmdline`, `environ`,
   `pagemap` and `sessionid`, where it gives what a write does. An aio write,
-  `sendfile` and `splice` into a file of `/proc`, but for those of `/proc/sys`,
-  are `EINVAL`, one with a write of its own too. `ftruncate`, and `truncate` by path, take any size up to
-  2 GiB less one byte (`EFBIG`) and change nothing; those of files of `/sys`
-  take any. `truncate` asks for write permission, which root has for all but
-  the files of `/proc/sys` without a write bit (`EACCES`).
+  `sendfile`, `splice` and `copy_file_range` into a file of `/proc`, but for
+  those of `/proc/sys`, are `EINVAL`, one with a write of its own too, and a
+  vector goes to one a buffer at a time: two written to `comm` leave the
+  second. `ftruncate`, and `truncate` by path, take any size up to 2 GiB less
+  one byte (`EFBIG`) and change nothing; those of files of `/sys` take any.
+  `truncate` asks for write permission, which root has for all but the files
+  of `/proc/sys` without a write bit (`EACCES`).
 
 - `/proc/self/maps` lists the VMAs in Linux's format, with adjacent mappings
   merged and split as Linux does: the range, the protection, `s` or `p`, the

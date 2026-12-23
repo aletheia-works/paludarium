@@ -9,9 +9,11 @@
 #include <stdio.h>
 #include <string.h>
 #include <sys/mman.h>
+#include <sys/prctl.h>
 #include <sys/resource.h>
 #include <sys/sendfile.h>
 #include <sys/syscall.h>
+#include <sys/uio.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -95,20 +97,19 @@ static void aio_written(int fd) {
     syscall(SYS_io_destroy, context);
 }
 /* <linux/io_uring.h>'s, by the offsets of what is used of them. */
-static void ring_written(int fd, long long offset) {
+static void ring_asked(int fd, long long offset, int operation, const void *address, uint32_t length) {
     uint32_t p[30] = {0};
     int ring = (int)syscall(SYS_io_uring_setup, 1L, p);
     if (ring < 0) return;
     char *shared = mmap(NULL, 8192, PROT_READ | PROT_WRITE, MAP_SHARED, ring, 0);
     unsigned char *entry = mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_SHARED, ring, 0x10000000);
     if (shared == MAP_FAILED || entry == MAP_FAILED) return;
-    char byte = 'x';
-    uint64_t at = (uintptr_t)&byte;
-    entry[0] = 23; /* IORING_OP_WRITE */
+    uint64_t at = (uintptr_t)address;
+    entry[0] = (unsigned char)operation;
     memcpy(entry + 4, &fd, 4);
     memcpy(entry + 8, &offset, 8);
     memcpy(entry + 16, &at, 8);
-    entry[24] = 1;
+    memcpy(entry + 24, &length, 4);
     /* The first entry is entry 0: sq_off's tail, then cq_off's cqes. */
     *(uint32_t *)(shared + p[11]) = 1;
     long submitted = syscall(SYS_io_uring_enter, ring, 1L, 1L, 1L, NULL, 0L);
@@ -118,6 +119,32 @@ static void ring_written(int fd, long long offset) {
     munmap(shared, 8192);
     munmap(entry, 4096);
     close(ring);
+}
+static void ring_written(int fd, long long offset) {
+    ring_asked(fd, offset, 23, "x", 1); /* IORING_OP_WRITE */
+}
+static void named(void) {
+    char name[16];
+    prctl(PR_GET_NAME, name);
+    printf(" name %s", name);
+}
+/* Two buffers written as one vector, which each go as a write of their own. */
+static void vectors_written(int fd) {
+    struct iovec first[] = {{"first", 5}, {"second", 6}}, then[] = {{"third", 5}, {"last", 4}};
+    long count = writev(fd, first, 2);
+    printf(" writev %ld error %d", count, said(count));
+    named();
+    ring_asked(fd, 0, 2, then, 2); /* IORING_OP_WRITEV */
+    named();
+    ring_asked(fd, -1, 2, first, 2);
+    named();
+}
+/* What copy_file_range of a byte gives, from a file of /proc with a size. */
+static void copied(int fd) {
+    int from = open("/proc/cmdline", O_RDONLY | O_CLOEXEC);
+    printf(" copy %d", said(syscall(SYS_copy_file_range, from, NULL, fd, NULL, 1L, 0L)));
+    close(from);
+    named();
 }
 /* What else than write moves a byte into `path`. */
 static void moved(const char *path, int from) {
@@ -135,6 +162,8 @@ static void moved(const char *path, int from) {
             aio_written(fd);
             ring_written(fd, 0);
             ring_written(fd, -1);
+            copied(fd);
+            vectors_written(fd);
             close(ends[0]);
             close(ends[1]);
         }

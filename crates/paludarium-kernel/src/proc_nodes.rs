@@ -5,6 +5,7 @@
 //! in `/proc/net` are their network namespace's.
 use crate::files::{Files, Generated};
 use paludarium_host::FileStat;
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -99,24 +100,32 @@ fn keeper(path: &[u8], link: bool) -> Option<Keeper> {
             .then_some(Keeper::Machine),
     }
 }
-/// `path` without the slashes at its end.
-fn trimmed(path: &[u8]) -> &[u8] {
-    let end = path.iter().rposition(|&b| b != b'/').map_or(0, |at| at + 1);
-    &path[..end]
+/// `path` with one slash where it has more, and none at its end.
+fn plain(path: &[u8]) -> Cow<'_, [u8]> {
+    if !path.ends_with(b"/") && !path.windows(2).any(|two| two == b"//") {
+        return Cow::Borrowed(path);
+    }
+    let mut out = path.to_vec();
+    out.dedup_by(|next, before| *next == b'/' && *before == b'/');
+    if out.ends_with(b"/") {
+        out.pop();
+    }
+    Cow::Owned(out)
 }
 /// Whether a new mode and owner of the file at `path` are kept here
 /// ([`keeper`]).
 pub(crate) fn kept(path: &[u8], link: bool) -> bool {
-    keeper(trimmed(path), link).is_some()
+    keeper(&plain(path), link).is_some()
 }
 /// Whether new times of the file at `path` are: a sysctl's too.
 pub(crate) fn times_kept(path: &[u8], link: bool) -> bool {
+    let path = &*plain(path);
     kept(path, link) || path == b"/proc/sys" || path.starts_with(b"/proc/sys/")
 }
 /// Keeps `new` of the file at `path`, reached through the running call's
 /// proc file system.
 pub(crate) fn change(files: &Files, path: &[u8], link: bool, new: Changed) {
-    let path = trimmed(path);
+    let path = &*plain(path);
     let times = Changed {
         mtime_ns: new.mtime_ns,
         ..Changed::default()
@@ -139,7 +148,7 @@ pub(crate) fn changed(files: &Files, path: &[u8], link: bool, stat: FileStat) ->
     if !files.proc_nodes.any.load(Ordering::Acquire) {
         return stat;
     }
-    let path = trimmed(path);
+    let path = &*plain(path);
     // A file that is no link is not the link at its path.
     let link = link && stat.mode & 0o170000 == 0o120000;
     if !times_kept(path, link) {

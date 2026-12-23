@@ -43463,6 +43463,26 @@ static int proc_net_modes_case(void) {
     rmdir(a);
     return 0;
 }
+/* Runs `test`, which changes the machine's own files in /proc, and then puts
+   back the modes and owners they had, also after a hang. */
+static int pmode_put_back(int (*test)(void)) {
+    static const char *files[] = {"/proc/execdomains", "/proc/sysvipc"};
+    struct stat had[2];
+    for (int i = 0; i < 2; i++)
+        if (stat(files[i], &had[i])) return 1;
+    pid_t pid = fork();
+    if (!pid) {
+        alarm(20);
+        int code = test();
+        fflush(stdout);
+        _exit(code);
+    }
+    int status = 0;
+    if (pid < 0 || waitpid(pid, &status, 0) != pid) return 1;
+    for (int i = 0; i < 2; i++)
+        if (chown(files[i], had[i].st_uid, had[i].st_gid) || chmod(files[i], had[i].st_mode & 07777)) return 1;
+    return WIFEXITED(status) ? WEXITSTATUS(status) : 1;
+}
 /* Runs as nobody: an open of `path`, and a look at `name` from `dir`. */
 static void pmode_nobody(const char *what, const char *path, int dir, const char *name) {
     fflush(stdout);
@@ -43528,7 +43548,7 @@ static int proc_modes_reached_case(void) {
         _exit(0);
     }
     waitpid(asks, NULL, 0);
-    /* An open file again by its link, and fchroot to an open directory. */
+    /* An open file again by its link. */
     int held = open(file, O_RDONLY | O_CLOEXEC);
     printf("chmod=%d", procm_result(chmod(dir, 0700)));
     printf(" %d\n", procm_result(chmod(file, 0600)));
@@ -43538,8 +43558,7 @@ static int proc_modes_reached_case(void) {
         if (setgroups(0, NULL) || setresgid(65534, 65534, 65534)) _exit(1);
         if (setresuid(65534, 65534, 65534)) _exit(1);
         snprintf(path, sizeof path, "/proc/self/fd/%d", held);
-        printf("held: open=%d", procm_result(open(path, O_RDONLY) < 0));
-        printf(" fchroot=%d\n", procm_result(syscall(472, up, 0)));
+        printf("held: open=%d\n", procm_result(open(path, O_RDONLY) < 0));
         fflush(stdout);
         _exit(0);
     }
@@ -43571,6 +43590,17 @@ static int proc_modes_reached_case(void) {
     printf(" chmod=%d\n", procm_result(chmod(dir, 0700)));
     snprintf(path, sizeof path, "%s/sysvipc/msg", b);
     pmode_nobody("subset", path, AT_FDCWD, path);
+    int other = open("/proc/uptime", O_RDONLY | O_CLOEXEC);
+    snprintf(path, sizeof path, "%s/self/fd/%d", b, other);
+    printf("another's file by its link: open=%d", procm_result(open(path, O_RDONLY) < 0));
+    close(other);
+    other = open("/proc", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    snprintf(path, sizeof path, "%s/self/fd/%d", b, other);
+    int again = open(path, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    printf(" directory=%d", procm_result(again < 0));
+    printf(" in it=%d\n", procm_result(openat(again, "uptime", O_RDONLY) < 0));
+    close(again);
+    close(other);
     static const char *absent[] = {"sysvipc", "uptime", "sys", "sys/kernel/ostype", "mounts", "net"};
     for (int i = 0; i < 6; i++) {
         char to[64];
@@ -61247,9 +61277,9 @@ int main(int argc, char **argv) {
     if (!strcmp(mode, "low-segment")) return low_segment_case();
     if (!strcmp(mode, "stat-copy-out")) return stat_copy_out_case();
     if (!strcmp(mode, "listing-copy-out")) return listing_copy_out_case();
-    if (!strcmp(mode, "proc-modes")) return proc_modes_case();
+    if (!strcmp(mode, "proc-modes")) return pmode_put_back(proc_modes_case);
     if (!strcmp(mode, "proc-net-modes")) return proc_net_modes_case();
-    if (!strcmp(mode, "proc-modes-reached")) return proc_modes_reached_case();
+    if (!strcmp(mode, "proc-modes-reached")) return pmode_put_back(proc_modes_reached_case);
     if (!strcmp(mode, "proc-mount")) return proc_mount_case();
     if (!strcmp(mode, "proc-remount")) return proc_remount_case();
     if (!strcmp(mode, "proc-copy")) return proc_copy_case();

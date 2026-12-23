@@ -309,3 +309,66 @@ fn a_change_through_the_link_of_an_open_file_of_proc_net_is_that_files() {
     assert_eq!(written(&e), (0o100_640, 11, 12));
     assert_eq!(of(&mut e, "/proc/net/tcp"), (0o100_444, 0, 0));
 }
+/// A change through a descriptor, by any call, is its own proc file system's.
+#[test]
+fn a_change_through_a_descriptor_is_its_proc_file_systems() {
+    let mut e = Env::new();
+    mounted(&mut e, "/tmp/p");
+    let fd = e.on(OPEN, "/tmp/p", [0, 0]) as u64;
+    let empty = e.put(5, "");
+    let calls = [
+        (FCHMOD, [fd, 0o711, 0, 0, 0], (0o040_711, 0, 0)),
+        (452, [fd, empty, 0o700, EMPTY_PATH, 0], (0o040_700, 0, 0)),
+        (FCHOWN, [fd, 11, 12, 0, 0], (0o040_700, 11, 12)),
+        (260, [fd, empty, 13, 14, EMPTY_PATH], (0o040_700, 13, 14)),
+    ];
+    for (n, args, now) in calls {
+        assert_eq!(e.call(n, args), 0, "{n}");
+        assert_eq!(of(&mut e, "/tmp/p"), now, "{n}");
+        assert_eq!(of(&mut e, "/proc"), (0o040_555, 0, 0), "{n}");
+    }
+}
+/// The link of a descriptor leads to its own proc file system, whichever one
+/// the link is in.
+#[test]
+fn a_link_in_another_proc_file_system_leads_to_the_descriptors_own() {
+    let mut e = Env::new();
+    mounted(&mut e, "/tmp/p");
+    let fd = e.on(OPEN, "/proc", [0, 0]);
+    let through = format!("/tmp/p/self/fd/{fd}");
+    assert_eq!(e.on(CHMOD, &through, [0o711, 0]), 0);
+    let modes = (of(&mut e, "/tmp/p").0, of(&mut e, "/proc").0);
+    assert_eq!(modes, (0o040_555, 0o040_711));
+    // An open through it is the descriptor's again.
+    let again = e.on(OPEN, &through, [0, 0]) as u64;
+    assert_eq!(e.call(FCHMOD, [again, 0o700, 0, 0, 0]), 0);
+    let modes = (of(&mut e, "/tmp/p").0, of(&mut e, "/proc").0);
+    assert_eq!(modes, (0o040_555, 0o040_700));
+}
+#[test]
+fn a_proc_with_only_the_processes_opens_another_ones_file_by_its_descriptor() {
+    let mut e = Env::new();
+    assert_eq!(e.on(MKDIR, "/tmp/s", [0o755, 0]), 0);
+    let (kind, place, options) = (e.put(4, "proc"), e.put(5, "/tmp/s"), e.put(6, "subset=pid"));
+    assert_eq!(e.call(MOUNT, [kind, place, kind, 0, options]), 0);
+    let fd = e.on(OPEN, "/proc/uptime", [0, 0]);
+    let through = format!("/tmp/s/self/fd/{fd}");
+    let opened = e.on(OPEN, &through, [0, 0]);
+    assert!(opened >= 0, "{opened}");
+    assert_eq!(e.on(CHMOD, &through, [0o440, 0]), 0);
+    assert_eq!(of(&mut e, "/proc/uptime"), (0o100_440, 0, 0));
+}
+#[test]
+fn a_sysctl_is_the_same_by_a_path_with_more_slashes() {
+    let mut e = Env::new();
+    // Its modification time, in seconds.
+    let times = e.put(5, "");
+    for (at, word) in (times..).step_by(8).zip([1000_u64, 0, 1001, 0]) {
+        e.m.write_u64(GuestAddr(at), word).unwrap();
+    }
+    let place = e.put(4, "/proc/sys/kernel//ostype");
+    assert_eq!(e.call(280, [CWD, place, times, 0, 0]), 0);
+    of(&mut e, "/proc/sys/kernel/ostype");
+    let seconds = e.m.read_u64(GuestAddr(OUT + 88)).unwrap();
+    assert_eq!(seconds, 1001);
+}

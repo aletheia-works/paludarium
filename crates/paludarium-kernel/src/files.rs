@@ -1457,10 +1457,12 @@ impl Files {
     /// reaches it: a directory the kernel generates by its own path, through
     /// the mount that shows it ([`Self::through_generated`]).
     fn cwd_reached(&self) -> Result<Vec<u8>, Errno> {
-        let cwd = self.cwd_path()?;
-        Ok(self
-            .through_generated(&cwd, false)
-            .map_or(cwd, |(file, _)| file))
+        Ok(self.reached_at(self.cwd_path()?))
+    }
+    /// [`Self::cwd_reached`] of `cwd`, which was the working directory.
+    fn reached_at(&self, cwd: Vec<u8>) -> Vec<u8> {
+        self.through_generated(&cwd, false)
+            .map_or(cwd, |(file, _)| file)
     }
     /// What the mappings of the ELF interpreter at `path` keep: a hold on
     /// its file, as each of Linux's mappings holds its file (`vm_file`).
@@ -8162,7 +8164,7 @@ fn statx(c: &mut Context<'_>, a: [u64; 6]) -> Result<u64, Errno> {
         if raw.is_empty() && flags & AT_EMPTY_PATH != 0 {
             if dir as i32 == -100 {
                 let cwd = c.files.cwd_path()?;
-                let (stat, device, _) = named(c, &c.files.cwd_reached()?, true)?;
+                let (stat, device, _) = named(c, &c.files.reached_at(cwd.clone()), true)?;
                 (
                     stat,
                     device,
@@ -13810,6 +13812,7 @@ fn reopen_descriptor(
         .is_some_and(|v| v.is::<crate::processes::PidFd>());
     let stat = descriptor_stat(c, &d)?;
     may_open_linked(c, &stat, flags)?;
+    enter_own(&d);
     // A FIFO a path opened: its node opened again, at the same dentry.
     if stat.mode & 0o170000 == 0o010000
         && let Some(result) = crate::fifo::reopen(c, &d.file, &stat, flags)
@@ -14451,6 +14454,13 @@ fn linked_descriptor(c: &Context<'_>, p: &[u8]) -> Result<Option<Descriptor>, Er
     tasks::check(c, &task, task_path.entry)?;
     tasks::descriptor(&task, n).ok_or(Errno::ENOENT).map(Some)
 }
+/// The link of descriptor `d` leads to the proc file system its file is of,
+/// whichever one the link was found in.
+fn enter_own(d: &Descriptor) {
+    if in_proc(&d.path) {
+        crate::proc_mounts::restore(d.proc_view.clone());
+    }
+}
 /// Where the file descriptor `d` holds is reached: by the path that still
 /// names it, or through the descriptor itself.
 fn descriptor_followed(files: &Files, d: Descriptor) -> Result<Followed, Errno> {
@@ -14690,6 +14700,7 @@ fn followed(c: &Context<'_>, p: &[u8], follow: bool) -> Result<Option<Followed>,
         return Ok(None);
     }
     linked_descriptor(c, p)?
+        .inspect(enter_own)
         .map(|d| descriptor_followed(c.files, d))
         .transpose()
 }

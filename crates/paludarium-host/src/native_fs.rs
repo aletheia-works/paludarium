@@ -1540,7 +1540,8 @@ fn is_directory(stat: &FileStat) -> bool {
 #[cfg(target_os = "macos")]
 impl NativeFs {
     /// Whether the directory `p` is in lets its names be removed, or why
-    /// not.
+    /// not: it may be written, and if it is sticky, it or `p` is the
+    /// caller's own (`EPERM`).
     fn changes_names_beside(&self, p: &[u8]) -> Result<(), Errno> {
         use rustix::fs::{Access, AtFlags};
         let relative = path(p)?;
@@ -1555,8 +1556,26 @@ impl NativeFs {
             Access::WRITE_OK | Access::EXEC_OK,
             AtFlags::EACCESS,
         )
-        .map_err(|e| err(e.into()))
+        .map_err(|e| err(e.into()))?;
+        // The owners the host knows, not those a guest's `chown` gave.
+        let name = relative.file_name().ok_or(Errno::EINVAL)?;
+        let file = rustix::fs::statat(&above, name, AtFlags::SYMLINK_NOFOLLOW)
+            .map_err(|e| err(e.into()))?;
+        let above = rustix::fs::fstat(&above).map_err(|e| err(e.into()))?;
+        let caller = rustix::process::geteuid().as_raw();
+        let owners = [above.st_uid, file.st_uid];
+        if kept_by_sticky(u32::from(above.st_mode), owners, caller) {
+            return Err(Errno(1)); // EPERM
+        }
+        Ok(())
     }
+}
+/// Whether a directory of the mode `mode` keeps a name from `caller`, as
+/// neither of the two `owners`, its own and the file's, is that user: only
+/// in a sticky one, and not from root.
+#[cfg(target_os = "macos")]
+fn kept_by_sticky(mode: u32, owners: [u32; 2], caller: u32) -> bool {
+    mode & 0o1000 != 0 && caller != 0 && !owners.contains(&caller)
 }
 #[cfg(windows)]
 impl NativeFs {
@@ -2286,6 +2305,22 @@ mod files_tests {
         let out = x.fs().unlink(b"d/in", false);
         mode(0o755);
         assert_eq!(out, Err(if root { Errno::EISDIR } else { Errno(13) }));
+    }
+    /// A sticky directory keeps a name but from its own owner, the file's
+    /// and root.
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn a_sticky_directory_keeps_the_names_of_others() {
+        let (sticky, open) = (0o041_777, 0o040_777);
+        assert!(super::kept_by_sticky(sticky, [0, 502], 501));
+        for (mode, owners, caller) in [
+            (sticky, [501, 502], 501),
+            (sticky, [0, 501], 501),
+            (sticky, [501, 502], 0),
+            (open, [0, 502], 501),
+        ] {
+            assert!(!super::kept_by_sticky(mode, owners, caller));
+        }
     }
     #[test]
     fn native_error_namespace() {

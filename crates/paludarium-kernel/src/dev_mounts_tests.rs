@@ -324,19 +324,31 @@ fn a_mount_point_of_dev_stays_by_its_other_mounts_too() {
 #[test]
 fn dev_counts_its_names_and_directories() {
     const FSTAT: u64 = 5;
+    const LSTAT: u64 = 6;
     const LINK: u64 = 86;
+    const STATX: u64 = 332;
     const UNLINK: u64 = 87;
     fn counted(e: &mut Env, fd: u64) -> (u64, u64) {
-        for path in ["/dev", "/tmp/d"] {
+        let [first, second] = ["/dev", "/tmp/d"].map(|path| {
             assert_eq!(e.stat(path), 0);
             let word = |at| e.m.read_u64(GuestAddr(OUT + at)).unwrap();
             let by_path = (word(48), word(16));
             assert_eq!(e.call(FSTAT, [fd, OUT, 0, 0, 0]), 0);
             let word = |at| e.m.read_u64(GuestAddr(OUT + at)).unwrap();
             assert_eq!((word(48), word(16)), by_path, "{path}");
-        }
-        let word = |at| e.m.read_u64(GuestAddr(OUT + at)).unwrap();
-        (word(48), word(16))
+            assert_eq!(e.on(LSTAT, path, [OUT, 0]), 0);
+            let word = |at| e.m.read_u64(GuestAddr(OUT + at)).unwrap();
+            assert_eq!((word(48), word(16)), by_path, "lstat {path}");
+            let at = e.put(0, path);
+            // AT_SYMLINK_NOFOLLOW; `stx_size` and `stx_nlink`.
+            assert_eq!(e.call(STATX, [FDCWD, at, 0x100, 0x7ff, OUT]), 0);
+            let word = |at| e.m.read_u64(GuestAddr(OUT + at)).unwrap();
+            let by_statx = (word(40), u64::from(word(16) as u32));
+            assert_eq!(by_statx, by_path, "statx {path}");
+            by_path
+        });
+        assert_eq!(first, second);
+        first
     }
     let mut e = made();
     assert_eq!(devtmpfs(&mut e, "/tmp/d"), 0);
@@ -409,4 +421,38 @@ fn an_empty_path_counts_the_names_of_dev_too() {
         );
         assert_eq!(by_statx, (links, mode, size), "{at}");
     }
+}
+
+/// A working directory that is an ordinary `/dev`, of a tmpfs that
+/// `pivot_root` made the root, has its own status by an empty path, and
+/// not that of the kernel's `/dev`.
+#[test]
+fn an_empty_path_keeps_to_an_ordinary_dev() {
+    const CHDIR: u64 = 80;
+    const PIVOT_ROOT: u64 = 155;
+    const NEWFSTATAT: u64 = 262;
+    const STATX: u64 = 332;
+    const EMPTY_PATH: u64 = 0x1000;
+    let mut e = made();
+    let (none, at, kind) = (e.put(0, "none"), e.put(1, "/tmp/d"), e.put(2, "tmpfs"));
+    assert_eq!(e.call(MOUNT, [none, at, kind, 0, 0]), 0);
+    for dir in ["/tmp/d/dev", "/tmp/d/dev/one", "/tmp/d/old"] {
+        assert_eq!(e.on(MKDIR, dir, [0o755, 0]), 0, "{dir}");
+    }
+    assert_eq!(e.on(CHDIR, "/tmp/d/dev", [0, 0]), 0);
+    // The device, inode, links and size, then those `statx` gives.
+    let counted = |e: &mut Env| {
+        let word = |e: &Env, at| e.m.read_u64(GuestAddr(OUT + at)).unwrap();
+        let empty = e.put(0, "");
+        assert_eq!(e.call(NEWFSTATAT, [FDCWD, empty, OUT, EMPTY_PATH, 0]), 0);
+        let by_fstatat = [0, 8, 16, 48].map(|at| word(e, at));
+        assert_eq!(e.call(STATX, [FDCWD, empty, EMPTY_PATH, 0x7ff, OUT]), 0);
+        let by_statx = [word(e, 32), u64::from(word(e, 16) as u32), word(e, 40)];
+        assert_eq!(by_statx, by_fstatat[1..]);
+        by_fstatat
+    };
+    let before = counted(&mut e);
+    assert_eq!(before[2..], [3, 60]);
+    assert_eq!(e.two(PIVOT_ROOT, "/tmp/d", "/tmp/d/old"), 0);
+    assert_eq!(counted(&mut e), before);
 }

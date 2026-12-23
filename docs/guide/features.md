@@ -345,7 +345,8 @@ kernel.
 - A directory in memory, and `/dev`, has tmpfs's size, 40 and 20 more for
   each name in it (a BPF file system's has 0, as on Linux). It takes no
   blocks (`st_blocks`), and a symbolic link there takes a page only where its
-  target is 128 bytes or longer. `lseek` moves such a directory from its start or its current position only: `SEEK_END`, `SEEK_DATA` and
+  target is 128 bytes or longer. `lseek` moves such a directory from its
+  start or its current position only: `SEEK_END`, `SEEK_DATA` and
   `SEEK_HOLE` are `EINVAL`, as on tmpfs.
 
 - A regular file or directory in memory keeps tmpfs's inode flags:

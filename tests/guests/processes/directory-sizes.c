@@ -37,12 +37,13 @@ static void link_blocks(int length) {
 static void made(const char *path) { close(open(path, O_WRONLY | O_CREAT, 0600)); }
 
 /* Whether /dev, open as `dir`, has the size and link count of what it lists,
-   by its path and as the working directory, by an empty path, too: looked at
-   until no other program changed it meanwhile. */
-static void dev(const char *label, DIR *dir) {
+   by the path `at` of a mount of it, its last link followed or not, and as the
+   working directory, by an empty path, too: looked at until no other program
+   changed it meanwhile. */
+static void dev(const char *label, DIR *dir, const char *at) {
     for (int tries = 0; tries < 200; tries++) {
-        struct stat before, after, path, here;
-        char extended[256] = {0};
+        struct stat before, after, path, itself, here;
+        char extended[256] = {0}, unfollowed[256] = {0};
         unsigned links;
         unsigned long long size, blocks;
         long names = 0, directories = 0;
@@ -53,7 +54,9 @@ static void dev(const char *label, DIR *dir) {
             directories += e->d_type == DT_DIR;
         }
         fstat(dirfd(dir), &after);
-        stat("/dev", &path);
+        stat(at, &path);
+        lstat(at, &itself);
+        syscall(SYS_statx, AT_FDCWD, at, AT_SYMLINK_NOFOLLOW, 0x7ff, unfollowed);
         if (fstatat(AT_FDCWD, "", &here, AT_EMPTY_PATH) ||
             syscall(SYS_statx, AT_FDCWD, "", AT_EMPTY_PATH, 0x7ff, extended)) {
             printf("/dev %s: errno=%d\n", label, errno);
@@ -65,6 +68,9 @@ static void dev(const char *label, DIR *dir) {
         if (here.st_size != after.st_size || here.st_nlink != after.st_nlink || (long)size != after.st_size ||
             links != after.st_nlink)
             continue;
+        if (itself.st_size != after.st_size || itself.st_nlink != after.st_nlink ||
+            memcmp(unfollowed + 16, extended + 16, 4) || memcmp(unfollowed + 40, extended + 40, 16))
+            continue;
         if (before.st_size != after.st_size || before.st_nlink != after.st_nlink || path.st_size != after.st_size)
             continue;
         if (after.st_size != 20 * names || (long)after.st_nlink != directories) continue;
@@ -73,6 +79,40 @@ static void dev(const char *label, DIR *dir) {
         return;
     }
     printf("/dev %s: another size or link count\n", label);
+}
+
+/* An ordinary directory "dev" of a tmpfs that `pivot_root` makes the root,
+   as the working directory, by an empty path: its own size and link count,
+   and the inode it had before. */
+static void ordinary_dev(void) {
+    char root[] = "/tmp/directory-sizes-root-XXXXXX";
+    struct stat before, after;
+    if (!mkdtemp(root) || mount("none", root, "tmpfs", 0, NULL) || chdir(root)) {
+        printf("root: %d\n", errno);
+        return;
+    }
+    mkdir("old", 0755);
+    mkdir("dev", 0755);
+    mkdir("dev/one", 0755);
+    if (stat("dev", &before) || syscall(SYS_pivot_root, ".", "old") || chdir("dev")) {
+        printf("pivot: %d\n", errno);
+        return;
+    }
+    int found = failed(fstatat(AT_FDCWD, "", &after, AT_EMPTY_PATH));
+    char extended[256] = {0};
+    unsigned links;
+    unsigned long long inode, size;
+    int extended_found = failed(syscall(SYS_statx, AT_FDCWD, "", AT_EMPTY_PATH, 0x7ff, extended));
+    memcpy(&links, extended + 16, sizeof links);
+    memcpy(&inode, extended + 32, sizeof inode);
+    memcpy(&size, extended + 40, sizeof size);
+    printf("ordinary dev errno=%d size=%ld nlink=%d same=%d\n", found, (long)after.st_size, (int)after.st_nlink,
+           after.st_ino == before.st_ino && after.st_dev == before.st_dev);
+    printf("ordinary dev statx errno=%d size=%llu nlink=%u same=%d\n", extended_found, size, links,
+           inode == before.st_ino);
+    char covered[64];
+    snprintf(covered, sizeof covered, "/old%s", root);
+    rmdir(covered);
 }
 
 int main(void) {
@@ -135,7 +175,7 @@ int main(void) {
        same letters. */
     DIR *devices = opendir("/dev");
     if (!devices || chdir("/dev")) return 3;
-    dev("at first", devices);
+    dev("at first", devices, "/dev");
     struct stat fd_link = {0};
     int fd_found = failed(lstat("/dev/fd", &fd_link));
     printf("/dev/fd errno=%d size=%ld blocks=%ld\n", fd_found, (long)fd_link.st_size, (long)fd_link.st_blocks);
@@ -152,9 +192,9 @@ int main(void) {
         return 5;
     }
     snprintf(inside, sizeof inside, "%s/file", directory);
-    dev("with two more", devices);
+    dev("with two more", devices, "/dev");
     printf("moved=%d\n", failed(rename(file, inside)));
-    dev("with one more", devices);
+    dev("with one more", devices, "/dev");
     printf("whence end errno=%d\n", failed(lseek(dirfd(devices), 0, SEEK_END)));
 
     /* From another mount of it, made while the directory is there. */
@@ -162,14 +202,15 @@ int main(void) {
     if (mkdtemp(other)) {
         printf("mounted=%d\n", failed(mount("none", other, "devtmpfs", 0, NULL)));
         printf("there=%d\n", failed(chdir(other)));
-        dev("from another mount", devices);
+        dev("from another mount", devices, other);
     }
     unlink(inside);
     unlink(file);
     rmdir(directory);
-    dev("at last", devices);
+    dev("at last", devices, other);
     if (chdir("/")) return 6;
     umount2(other, MNT_DETACH);
     rmdir(other);
+    ordinary_dev();
     return 0;
 }

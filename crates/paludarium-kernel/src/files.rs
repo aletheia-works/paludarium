@@ -8182,9 +8182,17 @@ const STATX_ATTR_MOUNT_ROOT: u64 = 0x2000;
 /// `vfs_statx_path`'s `STATX_ATTR_MOUNT_ROOT`.
 const STATX_ATTR_KNOWN: u64 = 0x1000 | STATX_ATTR_MOUNT_ROOT | 0x0010_0000 | 0x0020_0000;
 /// The status of the working directory `cwd` itself, as an empty path names
-/// it: that of the kernel's own file where it is one, as the mount it is on
-/// has only what the file had when it was mounted.
+/// it: that of the kernel's own file where the mount it is on shows those,
+/// as such a mount may not have what the file has now. The mount tells, and
+/// not the path: a tmpfs may have a `/dev` of its own.
 fn cwd_stat(c: &Context<'_>, cwd: &[u8]) -> Result<FileStat, Errno> {
+    let mounted = c
+        .files
+        .namespaced()
+        .generated_mount_in(&c.files.root(), cwd, true);
+    if mounted.is_none() {
+        return c.files.fs().metadata(cwd, true);
+    }
     let own = c.files.through_generated(cwd, true);
     let file = own.as_ref().map_or(cwd, |(file, _)| file);
     match generated_stat(c, file, true)? {
@@ -9582,9 +9590,8 @@ pub(crate) fn run(c: &mut Context<'_>, n: u64, a: [u64; 6]) -> Result<u64, Errno
                 // `vfs_fstatat` hands a dfd that is no descriptor to statx.
                 if raw.is_empty() && a[3] & 0x1000 != 0 && a[0] as i32 == -100 {
                     let cwd = c.files.cwd_path()?;
-                    let (_, device, _) = named(c, &cwd, true)?;
                     let s = cwd_stat(c, &cwd)?;
-                    return stat(c, a[2], s, device, path_block_size(&cwd));
+                    return stat(c, a[2], s, device(c, &cwd), path_block_size(&cwd));
                 }
                 if raw.is_empty() && a[3] & 0x1000 != 0 {
                     let d = c.files.descriptor(a[0])?;

@@ -49,6 +49,43 @@ fn runtime_cache_fallback_preserves_syscall_output_and_exit() {
     assert_eq!(s.termination_detail(), None);
 }
 
+/// A cache that skips first runs is asked about a loop only once its block has
+/// run, and never about code that runs once.
+#[test]
+fn a_cache_that_skips_first_runs_sees_only_code_that_runs_again() {
+    struct Asked(std::sync::Mutex<Vec<u64>>);
+    impl CodeCache for Asked {
+        fn skip_first_run(&self) -> bool {
+            true
+        }
+        fn try_run(
+            &self,
+            state: &mut paludarium_cpu::CpuState,
+            _: &AddressSpace,
+        ) -> Option<ExitReason> {
+            self.0.lock().unwrap().push(state.rip.0);
+            None
+        }
+        fn invalidate(&self, _: paludarium_types::GuestAddr) {}
+    }
+    let asked = |code: &[u8]| {
+        let cache = Arc::new(Asked(std::sync::Mutex::new(Vec::new())));
+        let s = session(code, Arc::new(RecordingHost::new())).with_code_cache(cache.clone());
+        assert_eq!(s.run(), Ok(ExitStatus::Exited(3)));
+        cache.0.lock().unwrap().clone()
+    };
+    assert_eq!(asked(&HELLO), Vec::<u64>::new());
+    // mov ecx, 3; again: nop; dec ecx; jnz again; mov eax, 231; mov edi, 3;
+    // syscall. The first turn runs in the block of the first instruction, the
+    // second is the first run of the block at `again`, the third its second.
+    let again = asked(&[
+        0xb9, 3, 0, 0, 0, 0x90, 0xff, 0xc9, 0x75, 0xfb, 0xb8, 231, 0, 0, 0, 0xbf, 3, 0, 0, 0, 0x0f,
+        0x05,
+    ]);
+    assert_eq!(again.len(), 3);
+    assert_eq!(again, [again[0], again[0] + 1, again[0] + 3]);
+}
+
 #[test]
 fn runtime_default_and_explicit_fallback_preserve_fault_detail() {
     for explicit_cache in [false, true] {

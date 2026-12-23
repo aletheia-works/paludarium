@@ -186,6 +186,7 @@ impl Execution {
                     paludarium_cpu::AccelerationPolicy {
                         maximum_block: 64,
                         cache_rejections: self.cache.cache_rejections(),
+                        skip_first_run: self.cache.skip_first_run(),
                     },
                     kernel.run_stop(),
                     |state, instruction, deterministic_rejection| {

@@ -78,7 +78,12 @@ used last is in that slot and the other in the slot beside it, where a lookup
 looks second, and they change places when that one is found. With the
 WebAssembly JIT the loop walks the blocks in the same way,
 and offers each instruction to the JIT before running it, unless the JIT has
-turned that instruction down while its block has been cached.
+turned that instruction down while its block has been cached. An instruction's
+first run in a cached block is not offered either, so code that runs only once
+is never compiled: compiling it takes longer than running it. Each thread and
+each block counts for itself, so a loop that a program falls into is offered
+from its third turn (its first ran in the block before it), and code that
+changed counts from the start again.
 
 The code generation is a counter of the address space. It moves on when the
 mappings change (`mmap`, `munmap`, `mprotect`, `mremap`, `brk`, `shmat`,

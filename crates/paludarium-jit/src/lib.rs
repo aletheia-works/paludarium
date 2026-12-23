@@ -81,6 +81,11 @@ pub trait CodeCache: Send + Sync {
     fn cache_rejections(&self) -> bool {
         false
     }
+    /// Whether an instruction's first run is interpreted without asking the
+    /// cache, so that code that runs once is not translated.
+    fn skip_first_run(&self) -> bool {
+        false
+    }
     /// Optional decoded-boundary filter. Existing caches see every boundary.
     fn eligible(&self, _instruction: &paludarium_decoder::Instruction) -> bool {
         true

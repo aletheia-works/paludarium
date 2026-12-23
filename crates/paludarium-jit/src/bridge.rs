@@ -323,6 +323,9 @@ impl CodeCache for WasmCodeCache {
     fn cache_rejections(&self) -> bool {
         true
     }
+    fn skip_first_run(&self) -> bool {
+        true
+    }
     fn eligible(&self, instruction: &paludarium_decoder::Instruction) -> bool {
         crate::eligible_instruction(instruction)
     }
@@ -513,6 +516,36 @@ mod tests {
         assert_eq!(bridge.prepares.load(Ordering::Relaxed), 1);
         assert_eq!(bridge.executes.load(Ordering::Relaxed), 1);
         assert_eq!(cache.statistics().executed_blocks, 2);
+    }
+    /// What the run loop does with this cache's policy.
+    #[test]
+    fn code_run_once_is_not_compiled_and_code_run_twice_is() {
+        // mov eax, 42; syscall
+        let (mut state, memory) = machine(&[0xb8, 42, 0, 0, 0, 0x0f, 5], 0);
+        let bridge = Arc::new(WarmBridge::default());
+        let cache = WasmCodeCache::new(bridge.clone());
+        let mut decode = paludarium_cpu::DecodeCache::new();
+        for compiled in [0, 1] {
+            state.rip = GuestAddr(4096);
+            paludarium_cpu::run_cached_with_counted_hook(
+                &mut state,
+                &memory,
+                64,
+                &mut decode,
+                paludarium_cpu::AccelerationPolicy {
+                    maximum_block: 64,
+                    cache_rejections: cache.cache_rejections(),
+                    skip_first_run: cache.skip_first_run(),
+                },
+                |state, _, rejected| {
+                    let (result, refused) = cache.try_run_with_hint(state, &memory);
+                    *rejected = refused;
+                    result
+                },
+            );
+            assert_eq!(bridge.prepares.load(Ordering::Relaxed), compiled);
+            assert_eq!(cache.statistics().translated_blocks, u64::from(compiled));
+        }
     }
     #[test]
     fn warm_bridge_failure_rolls_back_cpu_and_does_not_hint() {

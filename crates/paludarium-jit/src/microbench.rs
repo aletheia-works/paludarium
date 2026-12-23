@@ -104,6 +104,7 @@ impl DiagnosticBench {
                     paludarium_cpu::AccelerationPolicy {
                         maximum_block: 64,
                         cache_rejections: true,
+                        skip_first_run: false,
                     },
                     |_, _, det| {
                         *det = true;
@@ -206,6 +207,7 @@ impl DiagnosticBench {
                             paludarium_cpu::AccelerationPolicy {
                                 maximum_block: 64,
                                 cache_rejections: true,
+                                skip_first_run: false,
                             },
                             |_, _, det| {
                                 *det = true;
@@ -304,6 +306,7 @@ mod tests {
             paludarium_cpu::AccelerationPolicy {
                 maximum_block: 64,
                 cache_rejections: true,
+                skip_first_run: false,
             },
             |_, _, _| panic!("every measured boundary must already be rejected"),
         );

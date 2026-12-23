@@ -24,6 +24,7 @@ fn specialized_fallback_equivalence(
             AccelerationPolicy {
                 maximum_block: maximum,
                 cache_rejections: enabled,
+                skip_first_run: false,
             },
             |state, _, rejected| {
                 offered.push(state.rip);
@@ -115,6 +116,7 @@ fn hinted_dispatch_matches_interpreter(bytes: &[u8], budget: u64, maximum: u64) 
         AccelerationPolicy {
             maximum_block: maximum,
             cache_rejections: true,
+            skip_first_run: false,
         },
         |_, _, _| panic!("pre-rejected boundary must bypass accelerator"),
     );
@@ -250,6 +252,7 @@ fn hint_attempt(
         AccelerationPolicy {
             maximum_block: 64,
             cache_rejections: enabled,
+            skip_first_run: false,
         },
         |_, _, rejected| {
             calls += 1;
@@ -555,6 +558,7 @@ fn offered_in_one_block(
         AccelerationPolicy {
             maximum_block: 1,
             cache_rejections,
+            skip_first_run: false,
         },
         |state, _, rejected| {
             offered.push(state.rip.0);
@@ -622,5 +626,91 @@ fn without_cached_rejections_every_instruction_is_offered_again() {
     assert_eq!(
         offered_in_one_block(&memory, &mut cache, false, even),
         (all, 0)
+    );
+}
+
+/// Runs `memory`'s code at 4096 for `budget` instructions with a policy that
+/// skips each instruction's first run, turning every offer down, and returns
+/// the addresses offered.
+fn offered_after_first_run(
+    memory: &AddressSpace,
+    cache: &mut DecodeCache,
+    budget: u64,
+    cache_rejections: bool,
+) -> Vec<u64> {
+    let mut state = CpuState::new(GuestAddr(4096), GuestAddr(8192));
+    let mut expected = state.clone();
+    let mut offered = Vec::new();
+    let exit = run_cached_with_counted_hook(
+        &mut state,
+        memory,
+        budget,
+        cache,
+        AccelerationPolicy {
+            maximum_block: 1,
+            cache_rejections,
+            skip_first_run: true,
+        },
+        |state, _, rejected| {
+            offered.push(state.rip.0);
+            *rejected = true;
+            None
+        },
+    );
+    assert_eq!(
+        exit,
+        run_cached(&mut expected, memory, budget, &mut DecodeCache::new())
+    );
+    assert_eq!(state, expected);
+    offered
+}
+
+#[test]
+fn a_first_run_is_not_offered_and_a_second_is() {
+    let (_, memory) = machine();
+    for cache_rejections in [false, true] {
+        let mut cache = DecodeCache::new();
+        assert_eq!(
+            offered_after_first_run(&memory, &mut cache, 8, cache_rejections),
+            []
+        );
+        // The first 8 run for the second time, the others for the first.
+        assert_eq!(
+            offered_after_first_run(&memory, &mut cache, 12, cache_rejections),
+            (4096..4104).collect::<Vec<_>>()
+        );
+        // The third run: those turned down before are offered again only
+        // where refusals are not kept.
+        let first = if cache_rejections { 4104 } else { 4096 };
+        assert_eq!(
+            offered_after_first_run(&memory, &mut cache, 12, cache_rejections),
+            (first..4108).collect::<Vec<_>>()
+        );
+    }
+}
+
+#[test]
+fn a_loop_is_offered_from_its_second_turn() {
+    let (_, memory) = machine();
+    // nop; jmp to the nop.
+    memory
+        .write_initial(GuestAddr(4096), &[0x90, 0xeb, 0xfd])
+        .unwrap();
+    assert_eq!(
+        offered_after_first_run(&memory, &mut DecodeCache::new(), 6, false),
+        [4096, 4097, 4096, 4097]
+    );
+}
+
+#[test]
+fn changed_code_has_a_first_run_again() {
+    let (_, memory) = machine();
+    let mut cache = DecodeCache::new();
+    assert_eq!(offered_after_first_run(&memory, &mut cache, 4, true), []);
+    memory.write_initial(GuestAddr(4096), &[0x90]).unwrap();
+    assert_eq!(offered_after_first_run(&memory, &mut cache, 4, true), []);
+    assert_eq!(
+        offered_after_first_run(&memory, &mut cache, 4, true),
+        (4096..4100).collect::<Vec<_>>()
     );
 }

@@ -193,6 +193,9 @@ struct Decoded {
     /// turned this instruction down, with `cache_rejections`, so it is not
     /// offered again while its block is cached.
     rejected: bool,
+    /// Whether this has come up to be run in its block before, which an
+    /// accelerator with `skip_first_run` waits for. Only its policy sets it.
+    seen: bool,
 }
 
 impl Decoded {
@@ -203,6 +206,7 @@ impl Decoded {
             keeps_vector_state: exec::keeps_vector_state(instruction),
             fails_cleanly: exec::fails_cleanly(instruction),
             rejected: false,
+            seen: false,
         }
     }
 }
@@ -1067,6 +1071,10 @@ pub struct AccelerationPolicy {
     pub maximum_block: u64,
     /// Opt-in only: rejected boundaries may run interpreted until code changes.
     pub cache_rejections: bool,
+    /// Opt-in only: an instruction's first run in its cached block is
+    /// interpreted without offering it. Much code runs once, and compiling
+    /// it costs more than running it.
+    pub skip_first_run: bool,
 }
 
 impl From<u64> for AccelerationPolicy {
@@ -1074,6 +1082,7 @@ impl From<u64> for AccelerationPolicy {
         Self {
             maximum_block,
             cache_rejections: false,
+            skip_first_run: false,
         }
     }
 }
@@ -1104,32 +1113,26 @@ pub fn run_cached_with_counted_hook_until(
     mut accelerate: impl FnMut(&mut CpuState, &Instruction, &mut bool) -> Option<(ExitReason, u64)>,
 ) -> ExitReason {
     let policy = policy.into();
-    if policy.cache_rejections {
-        run_counted_policy::<true>(
-            state,
-            mem,
-            budget,
-            cache,
-            policy.maximum_block,
-            stop,
-            &mut accelerate,
-        )
-    } else {
-        run_counted_policy::<false>(
-            state,
-            mem,
-            budget,
-            cache,
-            policy.maximum_block,
-            stop,
-            &mut accelerate,
-        )
-    }
+    let run = match (policy.cache_rejections, policy.skip_first_run) {
+        (false, false) => run_counted_policy::<false, false>,
+        (false, true) => run_counted_policy::<false, true>,
+        (true, false) => run_counted_policy::<true, false>,
+        (true, true) => run_counted_policy::<true, true>,
+    };
+    run(
+        state,
+        mem,
+        budget,
+        cache,
+        policy.maximum_block,
+        stop,
+        &mut accelerate,
+    )
 }
 
-// Keep the invariant rejection policy outside each instruction's dispatch loop.
+// Keep the invariant policy outside each instruction's dispatch loop.
 #[inline(never)]
-fn run_counted_policy<const CACHE_REJECTIONS: bool>(
+fn run_counted_policy<const CACHE_REJECTIONS: bool, const SKIP_FIRST_RUN: bool>(
     state: &mut CpuState,
     mem: &AddressSpace,
     budget: u64,
@@ -1145,7 +1148,8 @@ fn run_counted_policy<const CACHE_REJECTIONS: bool>(
     let observed_space = mem.code_epoch().0;
     // As in `run_cached`, a block is looked up only where the instructions
     // do not follow each other in memory; every instruction is still offered
-    // to the accelerator first, unless it has turned the instruction down.
+    // to the accelerator first, unless it has turned the instruction down or
+    // skips the instruction's first run.
     'blocks: while consumed < budget {
         if stop.load(Ordering::Relaxed) {
             break;
@@ -1189,7 +1193,10 @@ fn run_counted_policy<const CACHE_REJECTIONS: bool>(
                 );
             }
             let mut deterministic_rejection = false;
-            if !rejected && maximum_block > 0 && budget - consumed >= maximum_block {
+            let first_run = SKIP_FIRST_RUN
+                && !rejected
+                && !std::mem::replace(&mut cache.code.decoded[i].seen, true);
+            if !rejected && !first_run && maximum_block > 0 && budget - consumed >= maximum_block {
                 let instruction = cache.code.instructions[i];
                 if let Some((reason, count)) =
                     accelerate(state, &instruction, &mut deterministic_rejection)

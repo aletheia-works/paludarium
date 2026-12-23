@@ -2671,7 +2671,9 @@ still follow 7.0 and are moving to master
   Linux takes the first one's for IPv4, which a host may have changed
   (Docker turns forwarding on, Ubuntu reverse path filtering to 2); it
   takes `accept_local`, `send_redirects`, `shared_media` and
-  `route_localnet` to be as built, which have no files. `/proc/sys/net` has only `ip_forward`,
+  `route_localnet` to be as built, which have no files. A guest that uses the
+  host's sockets has no `/proc/sys/net` in its first network namespace. Elsewhere
+  `/proc/sys/net` has only `ip_forward`,
   `fib_multipath_hash_seed`, `fib_multipath_hash_policy`,
   `fib_multipath_hash_fields`, `fib_multipath_use_neigh`,
   `tcp_shrink_window`, `tcp_notsent_lowat`, `auto_flowlabels`, `ip_default_ttl`, the

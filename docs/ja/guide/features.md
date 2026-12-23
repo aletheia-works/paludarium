@@ -4934,7 +4934,10 @@ io_uring に登録した personality と、ワーカーに渡した要求も資�
   許します（`EACCES`）。`chown` で別の持ち主にするには `CAP_CHOWN` が要り、持ち主は
   自分の属するグループにできます。`truncate` は書き込み、`chdir` は検索の許可が
   要ります。`access` は実 ID で確かめ（root なら許可されたケーパビリティで）、
-  `AT_EACCESS` ならファイルシステム用の ID で確かめます。`execve` には、スレッドが
+  `AT_EACCESS` ならファイルシステム用の ID で確かめます。`/proc/sys` のファイルでは、
+  ほかの ID によらず実効ユーザー ID で、開くときと同じ答えを返します。書き込みの権利が
+  ケーパビリティで決まるもの（`kernel/*_next_id`、`kernel/pid_max`、`net`、`user`）だけは、
+  確かめるときのケーパビリティによります。`execve` には、スレッドが
   実行できる通常のファイルが要ります（ディレクトリや、実行のビットがないときの root
   でも `EACCES`）。読めないプログラムはダンプできないまま動きます。
   `PT_INTERP` のあるプログラムは、Linux の `load_elf_binary` と同じくそのインタプリタ
@@ -8222,7 +8225,7 @@ io_uring に登録した personality と、ワーカーに渡した要求も資�
     `writev`、`pwrite`、`pwritev` と、`copy_file_range`、`sendfile`、`splice`）はソフトの上限で
     止まります。上限かその先から始まる
     書き込みと、ファイルを上限より大きくする `truncate`／`ftruncate` と `fallocate` は、`SIGXFSZ` を
-    起こして `EFBIG` で失敗します。
+    起こして `EFBIG` で失敗します。`/proc` と `/sys` のファイルには上限がかかりません。
   - `RLIMIT_CPU`：Linux の `check_process_timers` と同じく、プロセスの CPU 時間がハードの
     上限に届くと `SIGKILL` を送ります。ソフトの上限に届くと `SIGXCPU` を送ってソフトの
     上限を 1 秒上げるので、その後も 1 秒ごとに送ります。秒からナノ秒へは、Linux と同じく

@@ -7745,6 +7745,122 @@ mod shm {
         assert_eq!(read_proc(&mut k, &mut t, &m, THREADS_MAX), "32768\n");
     }
 
+    /// `access` with `mode` of `path`, by the effective IDs or the real ones.
+    fn may(
+        k: &mut Kernel,
+        t: &mut Thread,
+        m: &AddressSpace,
+        path: &str,
+        mode: u64,
+        effective: bool,
+    ) -> bool {
+        const PATH: u64 = DATA + 0x900;
+        const AT_EACCESS: u64 = 0x200;
+        m.write(GuestAddr(PATH), format!("{path}\0").as_bytes())
+            .unwrap();
+        let flags = if effective { AT_EACCESS } else { 0 };
+        let at = [-100i64 as u64, PATH, mode, flags, 0, 0];
+        let r = syscall(k, t, m, 439, at);
+        assert!(r == 0 || r == Errno::EACCES.to_syscall_return(), "{path}");
+        r == 0
+    }
+
+    /// `access` of `/proc/sys` answers as an open would: by the effective user
+    /// ID, whatever the real and filesystem ones and the capabilities over
+    /// files; but where a capability decides, by the one it checks with.
+    #[test]
+    fn access_of_a_sysctl_goes_by_the_effective_user() {
+        const PATH: u64 = DATA + 0x900;
+        const ROOTS: &str = "/proc/sys/fs/nr_open";
+        const NEXT_ID: &str = "/proc/sys/kernel/shm_next_id";
+        const USERS: &str = "/proc/sys/user/max_user_namespaces";
+        // Real, effective and filesystem user; then for each file whether
+        // `access` and `AT_EACCESS` let it be written.
+        for (ruid, euid, fsuid, roots, next_id, users) in [
+            (0, 0, 0, (true, true), (true, true), (true, true)),
+            (0, 0, 1000, (true, true), (true, true), (true, true)),
+            (1000, 0, 0, (true, true), (false, true), (false, true)),
+            (0, 1000, 1000, (false, false), (true, false), (true, false)),
+            (
+                1000,
+                1000,
+                1000,
+                (false, false),
+                (false, false),
+                (false, false),
+            ),
+        ] {
+            let (mut k, mut t, m) = setup();
+            let ids = [ruid, euid, u64::from(u32::MAX), 0, 0, 0];
+            assert_eq!(syscall(&mut k, &mut t, &m, 117, ids), 0);
+            syscall(&mut k, &mut t, &m, 122, [fsuid, 0, 0, 0, 0, 0]);
+            for (path, writes) in [(ROOTS, roots), (NEXT_ID, next_id), (USERS, users)] {
+                let who = format!("{ruid} {euid} {fsuid} {path}");
+                let mut ask = |mode, effective| may(&mut k, &mut t, &m, path, mode, effective);
+                assert_eq!((ask(2, false), ask(2, true)), writes, "{who}");
+                assert_eq!((ask(4, false), ask(4, true)), (true, true), "{who}");
+                assert_eq!((ask(1, false), ask(1, true)), (false, false), "{who}");
+                m.write(GuestAddr(PATH), format!("{path}\0").as_bytes())
+                    .unwrap();
+                let fd = syscall(&mut k, &mut t, &m, 2, [PATH, 1, 0, 0, 0, 0]);
+                assert_eq!(fd < 1 << 63, writes.1, "open {who}");
+            }
+        }
+    }
+
+    /// Mode 0200 lets not even root read, a constant takes no writes, and a
+    /// directory none either.
+    #[test]
+    fn access_of_a_sysctl_goes_by_its_mode_for_root_too() {
+        let (mut k, mut t, m) = setup();
+        for (path, read, write, run) in [
+            ("/proc/sys/vm/drop_caches", false, true, false),
+            ("/proc/sys/kernel/ostype", true, false, false),
+            ("/proc/sys/kernel/ns_last_pid", true, true, false),
+            ("/proc/sys/kernel", true, false, true),
+        ] {
+            for effective in [false, true] {
+                let mut ask = |mode| may(&mut k, &mut t, &m, path, mode, effective);
+                assert_eq!((ask(4), ask(2), ask(1)), (read, write, run), "{path}");
+                assert!(ask(0), "{path}");
+            }
+        }
+    }
+
+    /// Writes of `/proc` and `/sys` make no `generic_write_checks`: neither
+    /// cut nor refused at `RLIMIT_FSIZE`.
+    #[test]
+    fn rlimit_fsize_does_not_limit_files_of_proc() {
+        const PATH: u64 = DATA + 0x900;
+        const BUF: u64 = DATA + 0xa00;
+        const RLIMIT_FSIZE: u64 = 1;
+        for limit in [0u64, 1, 4] {
+            let (mut k, mut t, m) = setup();
+            let both = [limit.to_le_bytes(), limit.to_le_bytes()].concat();
+            m.write(GuestAddr(BUF), &both).unwrap();
+            let set = [0, RLIMIT_FSIZE, BUF, 0, 0, 0];
+            assert_eq!(syscall(&mut k, &mut t, &m, 302, set), 0);
+            for (path, text) in [
+                ("/proc/sys/kernel/shmmax", "123456"),
+                ("/proc/sys/user/max_user_namespaces", "123456"),
+                ("/proc/self/comm", "renamed"),
+                ("/proc/self/oom_score_adj", "00100"),
+                ("/proc/self/coredump_filter", "00000033"),
+            ] {
+                m.write(GuestAddr(PATH), format!("{path}\0").as_bytes())
+                    .unwrap();
+                let fd = syscall(&mut k, &mut t, &m, 2, [PATH, 1, 0, 0, 0, 0]);
+                assert!(fd < 1 << 63, "{path}");
+                m.write(GuestAddr(BUF), text.as_bytes()).unwrap();
+                let len = text.len() as u64;
+                let n = syscall(&mut k, &mut t, &m, 1, [fd, BUF, len, 0, 0, 0]);
+                assert_eq!(n, len, "{path} at {limit}");
+            }
+            let shmmax = read_proc(&mut k, &mut t, &m, "/proc/sys/kernel/shmmax");
+            assert_eq!(shmmax, "123456\n");
+        }
+    }
+
     /// A write of `text` to `/proc/sys/kernel/<name>`: its result, or the
     /// open's.
     fn write_kernel(

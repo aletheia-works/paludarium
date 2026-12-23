@@ -4055,8 +4055,8 @@ fn access(c: &Context<'_>, dir: u64, ptr: u64, mode: u64, flags: u64) -> Result<
     // existence check too.
     task_directory_entered(c, &at)?;
     match crate::sysctl::entry(c, &at) {
-        Some(crate::sysctl::Entry::User(_)) => crate::sysctl::user_access(&creds, mode)?,
-        _ => crate::permissions::permission(&creds, &stat, mode as u32)?,
+        Some(entry) => crate::sysctl::permission(c, entry, &creds, mode)?,
+        None => crate::permissions::permission(&creds, &stat, mode as u32)?,
     }
     // "SuS v2 requires we report a read only fs too": writing a file that
     // is not special.
@@ -5150,6 +5150,19 @@ fn unsigned_offsets(file: &Arc<dyn FileHandle>) -> bool {
     file.as_any()
         .is_some_and(|file| file.is::<crate::proc::MemFile>())
 }
+/// Whether the file is one of `/proc` or `/sys` that takes writes: it stats as
+/// a regular file, but its write is the kernel's own, which makes no
+/// `generic_write_checks`.
+fn made_by_kernel(file: &Arc<dyn FileHandle>) -> bool {
+    file.as_any().is_some_and(|any| {
+        any.is::<crate::proc::GeneratedFile>()
+            || any.is::<crate::proc::ClearRefsFile>()
+            || any.is::<crate::proc::MemFile>()
+            || any.is::<crate::sysfs::Opened>()
+            || crate::sysctl::is_file(any)
+            || crate::seq::is_file(any)
+    })
+}
 /// Where reads of a regular file stop: at its size, but for /proc's files,
 /// which say 0 as Linux's do and end where their `read` does.
 fn read_limit(file: &Arc<dyn FileHandle>, metadata: &FileStat) -> u64 {
@@ -5299,10 +5312,8 @@ fn size_limited_by(
         return Ok(len);
     }
     let metadata = file.stat()?;
-    // Only a regular file's size is limited; `/proc/<pid>/mem` stats as one,
-    // but its positions are addresses, and Linux's `mem_write` makes no
-    // `generic_write_checks`.
-    if metadata.mode & 0o170000 != 0o100000 || unsigned_offsets(file) {
+    // Only a regular file's size is limited, and not one the kernel makes.
+    if metadata.mode & 0o170000 != 0o100000 || made_by_kernel(file) {
         return Ok(len);
     }
     let room = size_room(c, start(&metadata)?)?;

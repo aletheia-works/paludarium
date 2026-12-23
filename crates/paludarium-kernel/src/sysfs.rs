@@ -355,7 +355,7 @@ impl HostFs for SysFs {
 impl paludarium_vfs::FileSystem for SysFs {}
 
 /// A name of sysfs opened.
-struct Opened {
+pub(crate) struct Opened {
     node: Node,
     stat: FileStat,
     clocks: Arc<AuxClocks>,

@@ -5876,7 +5876,11 @@ kernel.
   (`EACCES`). `chown` gives another owner only with `CAP_CHOWN`, and the
   owner may give a group it is a member of. `truncate` needs writing and
   `chdir` searching. `access` checks with the real IDs (root's with its
-  permitted capabilities), and with `AT_EACCESS` the filesystem ones.
+  permitted capabilities), and with `AT_EACCESS` the filesystem ones. For a
+  file of `/proc/sys` it answers as an open would, by the effective user ID
+  whatever the others are, and only where a capability gives the right to
+  write (`kernel/*_next_id`, `kernel/pid_max`, `net` and `user`) does it go by
+  the capabilities it checks with.
   `execve` needs a regular file the thread may execute (else `EACCES`, also
   for a directory and for root when no execute bit is set), and a program
   it may not read runs undumpable. A program with a `PT_INTERP` starts in that
@@ -9841,7 +9845,8 @@ kernel.
     `pwritev`, which with `O_APPEND` start at the end, and `copy_file_range`,
     `sendfile` and `splice`) stops at the soft limit; one that
     starts at or past it, and a `truncate`/`ftruncate` or `fallocate` that
-    grows the file past it, raise `SIGXFSZ` and fail with `EFBIG`.
+    grows the file past it, raise `SIGXFSZ` and fail with `EFBIG`. Files of
+    `/proc` and `/sys` are not limited.
   - `RLIMIT_CPU`: when the process's CPU time reaches the hard limit it is
     sent `SIGKILL`; when it reaches the soft limit it is sent `SIGXCPU` and
     the soft limit goes up a second, so another comes each second, as

@@ -2139,7 +2139,9 @@ paludarium は、まだ若いプロジェクトです。次のことは、今は
   切ったところから始まります。Linux の新しい名前空間は IPv4 の設定を最初の名前空間から
   受け継ぎ、ホストが変えていることがあります（Docker は転送を入れ、Ubuntu は逆経路の
   フィルターを 2 にします）。ファイルのない `accept_local`、`send_redirects`、
-  `shared_media`、`route_localnet` は組み込みの値とします。`/proc/sys/net` にあるのは、`ip_forward`、
+  `shared_media`、`route_localnet` は組み込みの値とします。ホストの
+  ソケットを使うゲストの最初のネットワーク名前空間には、`/proc/sys/net` がありません。
+  ほかでは、`/proc/sys/net` にあるのは、`ip_forward`、
   `fib_multipath_hash_seed`、`fib_multipath_hash_policy`、`fib_multipath_hash_fields`、
   `fib_multipath_use_neigh`、`tcp_shrink_window`、`tcp_notsent_lowat`、`auto_flowlabels`、
   `ip_default_ttl`、`ipv4/neigh` と `ipv6/neigh` の近隣の表のパラメーター、ICMP の制限（`icmp_msgs_per_sec` と

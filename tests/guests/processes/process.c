@@ -43621,6 +43621,71 @@ static int proc_modes_reached_case(void) {
         close(again);
         close(other);
     }
+    /* A change of directory asks the mode the directory has now, and a link
+       of a proc file system itself is none. */
+    const mode_t closed[] = {0700, 0711};
+    other = open(a, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    again = open(strcat(strcpy(path, a), "/self"), O_PATH | O_NOFOLLOW | O_CLOEXEC);
+    for (int i = 0; i < 2; i++) {
+        printf("chmod=%d\n", procm_result(chmod(a, closed[i])));
+        fflush(stdout);
+        asks = fork();
+        if (!asks) {
+            if (setgroups(0, NULL) || setresgid(65534, 65534, 65534)) _exit(1);
+            if (setresuid(65534, 65534, 65534)) _exit(1);
+            printf("into it: chdir=%d", procm_result(chdir(a)));
+            printf(" fchdir=%d", procm_result(fchdir(other)));
+            snprintf(path, sizeof path, "/proc/self/fd/%d", other);
+            printf(" link=%d", procm_result(chdir(path)));
+            snprintf(path, sizeof path, "%s/self/fd/%d", b, other);
+            printf(" another's link=%d", procm_result(chdir(path)));
+            snprintf(path, sizeof path, "/proc/self/fd/%d", again);
+            printf(" a link itself=%d", procm_result(chdir(path)));
+            snprintf(path, sizeof path, "%s/self/fd/%d", b, again);
+            printf(" %d", procm_result(chdir(path)));
+            printf(" %d\n", procm_result(fchdir(again)));
+            fflush(stdout);
+            _exit(0);
+        }
+        waitpid(asks, NULL, 0);
+    }
+    close(again);
+    close(other);
+    /* A link of a proc file system leads to one of another PID namespace,
+       where the same numbers are other tasks. */
+    printf("chmod=%d", procm_result(chmod(a, 0555)));
+    fflush(stdout);
+    asks = fork();
+    if (!asks) {
+        char number[64] = "", to[300] = "";
+        if (unshare(CLONE_NEWPID)) _exit(1);
+        pid_t first = fork();
+        if (!first) {
+            if (mkdir(strcat(strcpy(dir, a), "-n"), 0755)) _exit(1);
+            printf(" namespace=%d", procm_result(mount("proc", dir, "proc", 0, NULL)));
+            int in_it = open(dir, O_RDONLY | O_DIRECTORY);
+            if (readlink("/proc/self", number, sizeof number - 1) < 1) _exit(1);
+            snprintf(path, sizeof path, "/proc/%s/fd/%d", number, in_it);
+            printf(" chdir=%d", procm_result(chdir(path)));
+            printf(" own place=%d", getcwd(to, sizeof to) && !strcmp(to, dir));
+            int by = open(path, O_RDONLY | O_DIRECTORY);
+            snprintf(path, sizeof path, "/proc/%s/fd/%d", number, by);
+            memset(to, 0, sizeof to);
+            printf(" open=%d", procm_result(readlink(path, to, sizeof to - 1) < 0));
+            printf(" own place=%d", !strcmp(to, dir));
+            memset(to, 0, sizeof to);
+            printf(" self=%d", procm_result(readlinkat(by, "self", to, sizeof to - 1) < 0));
+            printf(" %s\n", to);
+            if (chdir("/")) _exit(1);
+            umount2(dir, MNT_DETACH);
+            rmdir(dir);
+            fflush(stdout);
+            _exit(0);
+        }
+        waitpid(first, NULL, 0);
+        _exit(0);
+    }
+    waitpid(asks, NULL, 0);
     static const char *absent[] = {"sysvipc", "uptime", "sys", "sys/kernel/ostype", "mounts", "net"};
     for (int i = 0; i < 6; i++) {
         char to[64];

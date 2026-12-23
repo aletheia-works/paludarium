@@ -9909,68 +9909,51 @@ pub(crate) fn run(c: &mut Context<'_>, n: u64, a: [u64; 6]) -> Result<u64, Errno
             }
             // The mount the descriptor `fchdir` takes left, if it did.
             let mut out: Option<Option<Left>> = None;
-            let p = if n == 80 {
+            let (p, stat) = if n == 80 {
                 let raw = path(c, a[0])?;
                 let named = c.files.named((-100i32) as u64, raw.clone())?;
-                match generated_place(c, &named, true) {
-                    Some((file, shown)) => {
-                        let (stat, ..) = generated_stat(c, &file, true)?.ok_or(Errno::ENOENT)?;
-                        if stat.mode & 0o170000 != 0o040000 {
-                            return Err(Errno::ENOTDIR);
-                        }
-                        task_directory_entered(c, &file)?;
-                        // A descriptor's link leads to its own place.
-                        match linked_descriptor(c, &file)? {
-                            Some(d) => {
-                                enter_own(&d);
-                                directory_place(c.files, d)
-                            }
-                            None => shown,
-                        }
+                let shown = generated_place(c, &named, true);
+                let p = match &shown {
+                    Some((file, _)) => file.clone(),
+                    None => lookup_linked(c, (-100i32) as u64, raw, true)?.0,
+                };
+                // A descriptor's link leads to its directory, looked up
+                // once, as another thread may put another file there.
+                if let Some(d) = linked_descriptor(c, &p)? {
+                    descriptor_entered(c, d)?
+                } else if let Some((file, shown)) = shown {
+                    let (stat, ..) = generated_stat(c, &file, true)?.ok_or(Errno::ENOENT)?;
+                    if stat.mode & 0o170000 != 0o040000 {
+                        return Err(Errno::ENOTDIR);
                     }
-                    None => {
-                        let p = lookup_linked(c, (-100i32) as u64, raw, true)?.0;
-                        match followed(c, &p, true)? {
-                            Some(_) if let Some(shown) = descriptor_shown(c, &p, true)? => shown,
-                            // A symbolic link an `O_PATH | O_NOFOLLOW` descriptor
-                            // holds is not followed again: it is no directory.
-                            Some(Followed::Path { path, follow }) => {
-                                if path_stat(c, &path, follow)?.mode & 0o170000 != 0o040000 {
-                                    return Err(Errno::ENOTDIR);
-                                }
-                                path
-                            }
-                            Some(Followed::File(d))
-                                if d.file.stat()?.mode & 0o170000 != 0o040000 =>
-                            {
-                                return Err(Errno::ENOTDIR);
-                            }
-                            Some(Followed::File(d)) => d.path,
-                            // A magic link to a directory (`/proc/self/cwd`,
-                            // `/proc/self/fd/3`) is jumped through, so the
-                            // working directory is where it leads.
-                            None if let Some(target) = magic_link_directory(c, &p) => {
-                                jumped_to(target?)?
-                            }
-                            None if Generated::of(&p).kernels() => p,
-                            // The directory itself, its `.`, `..` and links
-                            // taken, as Linux keeps the dentry the walk ends
-                            // at and `getcwd` names it (`d_path`).
-                            None => looked_up_at(c.files, &p).unwrap_or(p),
-                        }
-                    }
+                    task_directory_entered(c, &file)?;
+                    (shown, stat)
+                } else {
+                    // A magic link to a directory (`/proc/self/cwd`) is
+                    // jumped through, so the working directory is where it
+                    // leads.
+                    let p = if let Some(target) = magic_link_directory(c, &p) {
+                        jumped_to(target?)?
+                    } else if Generated::of(&p).kernels() {
+                        p
+                    } else {
+                        // The directory itself, its `.`, `..` and links
+                        // taken, as Linux keeps the dentry the walk ends at
+                        // and `getcwd` names it (`d_path`).
+                        looked_up_at(c.files, &p).unwrap_or(p)
+                    };
+                    let stat = path_stat(c, &p, true)?;
+                    (p, stat)
                 }
             } else {
                 let d = c.files.descriptor(a[0])?;
-                task_directory_entered(c, &d.path)?;
                 out = Some(
                     d.file
                         .left_mount()
                         .map(|(point, root)| Left { point, root }),
                 );
-                directory_place(c.files, d)
+                descriptor_entered(c, d)?
             };
-            let stat = path_stat(c, &p, true)?;
             if stat.mode & 0o170000 != 0o040000 {
                 return Err(Errno::ENOTDIR);
             }
@@ -12338,15 +12321,7 @@ pub(crate) fn open_with(
         Some((file, shown)) => (file, Some(shown)),
         None => (p, None),
     };
-    // A descriptor's link leads to its file, at the place it was opened
-    // through. The rest of the open goes on in the link's file system.
-    let view = crate::proc_mounts::current();
-    if let Ok(Some(d)) = linked_descriptor(c, &p)
-        && flags & O_NOFOLLOW == 0
-    {
-        shown = d.shown;
-    }
-    crate::proc_mounts::restore(view);
+    REOPENED.set(None);
     // The walk of `openat2` with `RESOLVE_*` flags, which ends at a path
     // the rest of the open takes as it is.
     let (dir, raw, p) = if resolve == 0 {
@@ -12448,7 +12423,9 @@ pub(crate) fn open_with(
             Ok((
                 fd,
                 Descriptor {
-                    shown,
+                    // An open by a descriptor's link is at the place that
+                    // descriptor was opened through.
+                    shown: REOPENED.take().unwrap_or(shown),
                     // The proc file system it came through, which calls on
                     // it take again.
                     proc_view: crate::proc_mounts::current()
@@ -13697,6 +13674,14 @@ fn open_path(
     };
     Ok((file, p.to_vec()))
 }
+thread_local! {
+    /// The place of the descriptor whose file the running open opened again
+    /// ([`reopen_descriptor`]), which another thread may have closed since:
+    /// none for an open of another file.
+    static REOPENED: std::cell::RefCell<Option<Option<Vec<u8>>>> = const {
+        std::cell::RefCell::new(None)
+    };
+}
 /// Opening `/proc/self/fd/<n>`: a new handle on the file descriptor `n`
 /// holds, as Linux opens the link's file again. A file with a path is opened
 /// again by it while the path still names that file, and a removed one of
@@ -13768,6 +13753,7 @@ fn reopen_descriptor(
     mode: u32,
 ) -> Result<(Arc<dyn FileHandle>, Vec<u8>), Errno> {
     const ENXIO: Errno = Errno(6);
+    REOPENED.set(Some(d.shown.clone()));
     // The descriptor of a symbolic link itself: following its link reaches
     // that symbolic link, which an open does not follow again (ELOOP), and
     // which `O_DIRECTORY` finds no directory first (ENOTDIR). `O_PATH`
@@ -14459,6 +14445,28 @@ fn linked_descriptor(c: &Context<'_>, p: &[u8]) -> Result<Option<Descriptor>, Er
     let task = tasks::find(c, &task_path)?;
     tasks::check(c, &task, task_path.entry)?;
     tasks::descriptor(&task, n).ok_or(Errno::ENOENT).map(Some)
+}
+/// The directory descriptor `d` holds, for a call that goes into it: where
+/// it is ([`directory_place`]), and its status now. `ENOTDIR` for another
+/// file, a symbolic link an `O_PATH | O_NOFOLLOW` descriptor holds too.
+fn descriptor_entered(c: &Context<'_>, d: Descriptor) -> Result<(Vec<u8>, FileStat), Errno> {
+    enter_own(&d);
+    task_directory_entered(c, &d.path)?;
+    let link = d.file.as_any().is_some_and(|v| v.is::<LinkPath>());
+    if link || d.file.stat()?.mode & 0o170000 != 0o040000 {
+        return Err(Errno::ENOTDIR);
+    }
+    let made = if Generated::of(&d.path).kernels() {
+        generated_stat(c, &d.path, true)?
+    } else {
+        None
+    };
+    let place = directory_place(c.files, d);
+    let stat = match made {
+        Some((stat, ..)) => stat,
+        None => path_stat(c, &place, true)?,
+    };
+    Ok((place, stat))
 }
 /// Where the directory `d` holds is: the place it was opened through, for
 /// one the kernel generates, or its path with its `.`, `..` and links taken,

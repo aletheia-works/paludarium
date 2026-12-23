@@ -437,3 +437,63 @@ fn a_change_of_directory_by_a_descriptors_link_goes_to_the_files_own_place() {
     }
     assert!(wrong.is_empty(), "{wrong:#?}");
 }
+/// A change of directory asks the new mode of the proc file system the
+/// directory is in, however it is named.
+#[test]
+fn a_change_of_directory_asks_the_new_mode() {
+    let mut wrong = Vec::new();
+    for (at, other) in [("/tmp/p", "/proc"), ("/proc", "/tmp/p")] {
+        let mut e = Env::new();
+        mounted(&mut e, "/tmp/p");
+        let fd = e.on(OPEN, at, [0, 0]) as u64;
+        let ways = [
+            at.to_string(),
+            String::new(),
+            format!("/proc/self/fd/{fd}"),
+            format!("/tmp/p/self/fd/{fd}"),
+        ];
+        for (mode, closed) in [(0o700, at), (0o711, at), (0o700, other)] {
+            assert_eq!(e.on(CHMOD, "/proc", [0o555, 0]), 0);
+            assert_eq!(e.on(CHMOD, "/tmp/p", [0o555, 0]), 0);
+            assert_eq!(e.on(CHMOD, closed, [mode, 0]), 0);
+            let root = e.t.state.credentials.clone();
+            become_user(&mut e, 1000);
+            for way in &ways {
+                // The way to a link goes through a closed directory itself.
+                if mode == 0o700 && way.starts_with(&format!("{closed}/")) {
+                    continue;
+                }
+                let got = if way.is_empty() {
+                    e.call(81, [fd, 0, 0, 0, 0])
+                } else {
+                    e.on(80, way, [0, 0])
+                };
+                let wanted = if closed == at && mode == 0o700 {
+                    EACCES
+                } else {
+                    0
+                };
+                if got != wanted {
+                    wrong.push((at, closed, mode, way.clone(), got));
+                }
+                assert_eq!(e.on(80, "/", [0, 0]), 0);
+            }
+            e.t.state.credentials = root;
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+#[test]
+fn a_descriptor_of_a_link_itself_is_no_directory() {
+    let mut e = Env::new();
+    mounted(&mut e, "/tmp/p");
+    let mut got = Vec::new();
+    for at in ["/proc/self", "/tmp/p/self"] {
+        let fd = e.on(OPEN, at, [0o10_400_000, 0]);
+        for link_in in ["/proc", "/tmp/p"] {
+            got.push(e.on(80, &format!("{link_in}/self/fd/{fd}"), [0, 0]));
+        }
+        got.push(e.call(81, [fd as u64, 0, 0, 0, 0]));
+    }
+    assert_eq!(got, [-20; 6]);
+}

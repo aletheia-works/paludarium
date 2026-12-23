@@ -3240,7 +3240,8 @@ impl Processes {
         self.send_named(&mut entries, (found, pid), None, signal)
     }
     /// `rt_tgsigqueueinfo` of `signal` to thread `tid` of process `tgid`,
-    /// as `tkill` and `tgkill` of another process's thread send theirs.
+    /// as `tkill` and `tgkill` of another process's thread send theirs. A
+    /// leader is there until its process is reaped.
     pub(crate) fn queue_thread(
         &self,
         caller: u32,
@@ -3252,7 +3253,7 @@ impl Processes {
         let mut entries = self.entries.lock().unwrap_or_else(PoisonError::into_inner);
         if !entries
             .get(&tgid)
-            .is_some_and(|entry| entry.group.has_member(tid))
+            .is_some_and(|entry| tid == tgid || entry.group.has_member(tid))
         {
             return Err(Errno(3));
         }
@@ -3414,6 +3415,16 @@ impl Processes {
         let number = signal.number;
         let entry = entries.get_mut(&pid).ok_or(Errno(3))?;
         if number == 0 {
+            return Ok(());
+        }
+        // A thread past its last signal takes none, though it is there to be
+        // sent one until it is reaped, as a leader is.
+        if let Some(tid) = thread
+            && entry
+                .group
+                .member(tid)
+                .map_or(tid == pid, |inbox| inbox.left())
+        {
             return Ok(());
         }
         // `si_pid` is the sender as the receiver's PID namespace numbers it,

@@ -223,9 +223,6 @@ pub struct ThreadGroup {
     memlock: Arc<AtomicU64>,
     /// Its RLIMIT_SIGPENDING soft limit, which its inboxes ask too.
     sigpending: Arc<AtomicU64>,
-    /// The parts in the counts of the signals that were pending for the
-    /// leader alone as it ended, which count until the process is reaped.
-    leader_shares: Mutex<Vec<Share>>,
     pub(crate) futexes: Futexes,
     pub(crate) timers: Mutex<crate::timers::Timers>,
     /// Every thread's CPU time, live or exited, for the process's total,
@@ -416,7 +413,6 @@ impl Default for ThreadGroup {
             sigpending: Arc::new(AtomicU64::new(crate::namespace_counts::half_the_threads(
                 crate::syscalls::SYSINFO_RAM,
             ))),
-            leader_shares: Mutex::default(),
             futexes: Futexes::machine(),
             timers: Mutex::default(),
             cpu: Mutex::default(),
@@ -903,7 +899,7 @@ impl ThreadGroup {
             .account()
             .queued()
     }
-    fn member(&self, tid: u32) -> Option<Arc<SignalInbox>> {
+    pub(crate) fn member(&self, tid: u32) -> Option<Arc<SignalInbox>> {
         self.members
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
@@ -912,13 +908,6 @@ impl ThreadGroup {
     }
     /// The process is reaped: nothing is pending for it any more.
     pub(crate) fn release_signals(&self) {
-        let clear = |shares: &Mutex<Vec<Share>>| {
-            shares
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .clear();
-        };
-        clear(&self.leader_shares);
         self.process_pending
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
@@ -1590,14 +1579,20 @@ impl ThreadGroup {
     }
     /// `exit_signals` of thread `tid`: no signal wakes it any more, and the
     /// process's in `local`, which it took in and did not deliver, are the
-    /// others'.
-    pub(crate) fn exit_signals(&self, tid: u32, local: &ThreadState) {
+    /// others'. Its own count no more, though a core dump still shows them.
+    pub(crate) fn exit_signals(&self, tid: u32, local: &mut ThreadState) {
         self.targets.remove(tid);
+        if let Some(inbox) = self.member(tid) {
+            inbox.leave();
+        }
         let mut held = ThreadState {
             pending: local.pending.clone(),
             ..ThreadState::default()
         };
         let mut given = self.give_back(&mut held, !0);
+        for signal in &mut local.pending {
+            signal.share = Share::Unasked;
+        }
         let Some(tif) = local.seat.tif() else {
             return;
         };
@@ -1744,7 +1739,8 @@ impl ThreadGroup {
             .get(&tid)
             .cloned()
             .ok_or(Errno(3))?;
-        if !self.prepare(signal.number, Sent::Thread(tid)) {
+        // One past its last signal is sent none (`task_can_queue_signal`).
+        if inbox.left() || !self.prepare(signal.number, Sent::Thread(tid)) {
             return Ok(());
         }
         inbox.send_pending(signals::PendingSignal {
@@ -3112,6 +3108,7 @@ impl ThreadGroup {
             .cloned()
             .ok_or(Errno(3))?;
         if number == 0
+            || inbox.left()
             || self.drops_as_init(number, false, tid, self.blocked(tid))
             || !self.prepare(number, Sent::Thread(tid))
         {
@@ -3627,7 +3624,7 @@ impl Kernel {
             crate::io_uring::exit_cancel(&mut ctx, group);
         }
         // `exit_signals`: from here no signal wakes it.
-        self.group.exit_signals(thread.tid, &thread.state);
+        self.group.exit_signals(thread.tid, &mut thread.state);
         // Its tracees are let go of, and its tracer told, before it goes.
         self.ptrace_exit(thread, status);
         // What task work it still has runs as an exiting task's.
@@ -3758,15 +3755,6 @@ impl Kernel {
             members.is_empty()
         };
         drop(core);
-        // What is pending for the leader alone counts until it is reaped.
-        if thread.tid == self.process.pid {
-            let shares = thread.state.pending.iter().map(|s| s.share.clone());
-            self.group
-                .leader_shares
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .extend(shares);
-        }
         // The last thread's exit ends the process's use of its program and
         // of its address space's contexts (`exit_mm`, `exit_aio`), before
         // the exit is told.
@@ -3990,7 +3978,8 @@ impl Kernel {
         let space = self.pid_space(thread.tid);
         let target = space.task(tid.cast_unsigned()).ok_or(Errno(3))?;
         let caller = self.process.pid;
-        let process = if self.group.has_member(target) {
+        let member = self.group.has_member(target);
+        let process = if member {
             caller
         } else {
             self.processes.process_of_task(target).ok_or(Errno(3))?
@@ -4006,7 +3995,9 @@ impl Kernel {
         // SIGCONT goes through the process table all the same: under its lock
         // it comes wholly before or after a stop another thread starts, and
         // the parent hears of the continue ([`crate::Processes::job_stop`]).
-        if process == caller && number != crate::processes::SIGCONT {
+        // So does one to a leader that has ended, which no longer is a
+        // member but still is there.
+        if member && number != crate::processes::SIGCONT {
             return self.group.send(target, number, space.number(caller), uid);
         }
         let signal = signals::PendingSignal {

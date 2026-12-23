@@ -7,6 +7,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <mqueue.h>
+#include <pthread.h>
 #include <sched.h>
 #include <signal.h>
 #include <stdint.h>
@@ -796,9 +797,53 @@ CASE(thread_pending_exits) {
     waitid(P_PID, k, &si, WEXITED | WNOWAIT);
     printf("zombie");
     qof(p);
+    /* Not a matter of when it is read. */
+    usleep(20000);
+    printf(" later");
+    qof(p);
+    /* Nothing is queued for it any more, though each call succeeds. */
+    siginfo_t i;
+    memset(&i, 0, sizeof i);
+    i.si_code = SI_QUEUE;
+    printf(" tgkill:%s", syscall(SYS_tgkill, k, k, RT) ? en(errno) : "ok");
+    printf(" tkill:%s", syscall(SYS_tkill, k, RT) ? en(errno) : "ok");
+    long r = syscall(SYS_rt_tgsigqueueinfo, k, k, RT, &i);
+    printf(" queue:%s", r ? en(errno) : "ok");
+    qof(p);
     waitpid(k, 0, 0);
     printf(" reaped");
     qof(p);
+}
+/* The same of a leader whose process goes on, from its other thread. */
+static void *outlives(void *leader) {
+    pthread_join(*(pthread_t *)leader, NULL);
+    pid_t p = getpid();
+    printf("ended:q=%d ", sigq());
+    printf("tgkill:%s ", syscall(SYS_tgkill, p, p, RT) ? en(errno) : "ok");
+    printf("tkill:%s ", syscall(SYS_tkill, p, RT) ? en(errno) : "ok");
+    printf("queue:%s ", en(raw(RT, SI_QUEUE, 1)));
+    printf("q=%d ", sigq());
+    printf("process:%s ", kl(p, RT));
+    printf("q=%d", sigq());
+    fflush(stdout);
+    _exit(0);
+}
+CASE(leader_ended) {
+    fflush(stdout);
+    pid_t k = fork();
+    if (!k) {
+        static pthread_t leader;
+        pthread_t other;
+        leader = pthread_self();
+        become(u);
+        block();
+        syscall(SYS_tgkill, getpid(), getpid(), RT);
+        kill(getpid(), RT);
+        printf("before:q=%d ", sigq());
+        pthread_create(&other, NULL, outlives, &leader);
+        pthread_exit(NULL);
+    }
+    waitpid(k, 0, 0);
 }
 CASE(group) {
     pid_t p = target(u, u, 1);
@@ -850,6 +895,7 @@ static const struct row {
                {"bare_second", bare_second},
                {"both_ways", both_ways},
                {"thread_pending_exits", thread_pending_exits},
+               {"leader_ended", leader_ended},
                {"group", group}},
   timers_rows[] = {{"timers", timers},
                    {"timer_none", timer_none},

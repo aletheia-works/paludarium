@@ -51,6 +51,9 @@ pub struct SignalInbox {
     /// Its thread began to exit, which tells whether it is the last one
     /// ([`crate::ThreadGroup::exiting`]).
     exits: AtomicBool,
+    /// Its thread takes no signal of its own any more ([`Self::leave`]); set
+    /// under `queue`'s lock.
+    left: AtomicBool,
     /// Whom the signals sent to its thread count for.
     account: Mutex<Account>,
 }
@@ -74,6 +77,7 @@ impl Default for SignalInbox {
             task_work: Mutex::default(),
             notify: AtomicBool::default(),
             exits: AtomicBool::default(),
+            left: AtomicBool::default(),
             account: Mutex::default(),
             wake,
             blocked,
@@ -319,6 +323,9 @@ impl SignalInbox {
             .then(|| self.ignores(number, signal.synchronous))
             .flatten();
         let mut queue = self.queue.lock().unwrap_or_else(PoisonError::into_inner);
+        if signal.target == signals::PendingTarget::Thread && self.left() {
+            return Ok(false);
+        }
         if number < 32
             && queue
                 .iter()
@@ -561,6 +568,17 @@ impl SignalInbox {
             .unwrap_or_else(PoisonError::into_inner)
             .iter()
             .any(|s| fatal(s.number))
+    }
+    /// Its thread is past its last signal (`exit_signals`): those sent to it
+    /// alone go, and no more are queued for it.
+    pub(crate) fn leave(&self) {
+        let mut queue = self.queue.lock().unwrap_or_else(PoisonError::into_inner);
+        self.left.store(true, Ordering::Relaxed);
+        queue.retain(|signal| signal.target != signals::PendingTarget::Thread);
+    }
+    /// Whether [`Self::leave`] ran.
+    pub(crate) fn left(&self) -> bool {
+        self.left.load(Ordering::Relaxed)
     }
     /// Takes every signal away.
     pub(crate) fn clear(&self) {

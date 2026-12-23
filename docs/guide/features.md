@@ -9908,9 +9908,10 @@ kernel.
     the limit, from the others it says only its number (`si_code`, `si_pid`
     and `si_uid` are 0), as a real-time one from `kill` does. `F_SETSIG`'s
     real-time signal becomes a plain `SIGIO`, and `mq_notify`'s is lost. The
-    signals of an ended process count until it is reaped, and those in a user
-    namespace count for its owner too, as tasks do, whoever made it. `SigQ`
-    in `/proc/<pid>/status` shows the user's count and the limit.
+    signals of an ended process count until it is reaped, but those sent to a
+    thread alone only until that thread ends. Those in a user namespace count
+    for its owner too, as tasks do, whoever made it. `SigQ` in
+    `/proc/<pid>/status` shows the user's count and the limit.
   - `RLIMIT_NOFILE`: a new descriptor past its soft limit gives `EMFILE` (and
     `open` creates nothing), `dup2`/`dup3` onto a number past it `EBADF`, and
     `F_DUPFD` from one past it `EINVAL`.

@@ -25,8 +25,6 @@ pub(super) const UNREGISTER_IOWQ_AFF: u64 = 18;
 pub(super) const REGISTER_IOWQ_MAX_WORKERS: u64 = 19;
 pub(super) const REGISTER_CLOCK: u64 = 29;
 
-/// `RLIMIT_NPROC`.
-const RLIMIT_NPROC: usize = 6;
 const CLOCK_MONOTONIC: u32 = 1;
 const CLOCK_BOOTTIME: u32 = 7;
 
@@ -55,7 +53,8 @@ pub(super) struct RingWorkers {
 
 /// The process's `RLIMIT_NPROC` soft limit (`task_rlimit`).
 fn nproc(c: &Context<'_>) -> u64 {
-    c.processes.soft_limit(c.process.pid, RLIMIT_NPROC)
+    c.processes
+        .soft_limit(c.process.pid, crate::nproc::RLIMIT_NPROC)
 }
 
 /// `io_wq_max_workers`: each nonzero limit, no more than `nproc`, becomes

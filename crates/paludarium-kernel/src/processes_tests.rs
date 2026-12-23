@@ -4118,11 +4118,42 @@ mod user_signals {
         assert_eq!(all.signals_of(USER_KEY), 3);
         finish(&mut c, &mut ct, &cm, ExitStatus::Exited(0));
         drop((c, ct));
-        // And now the child's own.
-        assert_eq!(all.signals_of(USER_KEY), 4);
+        // And now the child's own, whose signal by tgkill went as it ended.
+        assert_eq!(all.signals_of(USER_KEY), 3);
+        assert_eq!(syscall(&mut r, &mut rt, &rm, 234, tgkill), 0);
+        assert_eq!(syscall(&mut r, &mut rt, &rm, 200, [pid, RT, 0, 0, 0, 0]), 0);
+        // `si_code` is SI_QUEUE.
+        rm.write(GuestAddr(DATA + 0x908), &(-1i32).to_le_bytes())
+            .unwrap();
+        let queue = [pid, pid, RT, DATA + 0x900, 0, 0];
+        assert_eq!(syscall(&mut r, &mut rt, &rm, 297, queue), 0);
+        assert_eq!(all.signals_of(USER_KEY), 3);
         let reaped = syscall(&mut r, &mut rt, &rm, 61, [pid, 0, 0, 0, 0, 0]);
         assert_eq!(reaped, pid);
         assert_eq!(all.signals_of(USER_KEY), 1);
+    }
+
+    /// `leader_ended`: a leader's own signals go as it ends, though its
+    /// process goes on, and it is sent no more.
+    #[test]
+    fn a_leader_that_ended_takes_no_signal() {
+        let (mut r, mut rt, rm, all, _k) = child(9);
+        let pid = u64::from(rt.tid);
+        let tgkill = [pid, pid, RT, 0, 0, 0];
+        assert_eq!(syscall(&mut r, &mut rt, &rm, 234, tgkill), 0);
+        assert_eq!(sigqueue(&mut r, &mut rt, &rm, RT), 0);
+        let made = syscall(&mut r, &mut rt, &rm, 56, [0x10900, 0, 0, 0, 0, 0]);
+        assert!(made < 1 << 22);
+        let (mut o, mut ot) = r.take_child().unwrap();
+        r.finish_thread(&mut rt, &rm);
+        assert_eq!(all.signals_of(USER_KEY), 1);
+        assert_eq!(syscall(&mut o, &mut ot, &rm, 234, tgkill), 0);
+        assert_eq!(syscall(&mut o, &mut ot, &rm, 200, [pid, RT, 0, 0, 0, 0]), 0);
+        let queue = [pid, pid, RT, DATA + 0x900, 0, 0];
+        assert_eq!(syscall(&mut o, &mut ot, &rm, 297, queue), 0);
+        assert_eq!(all.signals_of(USER_KEY), 1);
+        assert_eq!(sigqueue(&mut o, &mut ot, &rm, RT), 0);
+        assert_eq!(all.signals_of(USER_KEY), 2);
     }
 }
 

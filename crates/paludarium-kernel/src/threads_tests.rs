@@ -1688,7 +1688,7 @@ fn a_thread_that_exits_or_blocks_a_signal_leaves_it_to_another() {
     group.send_process_from(10, 9, 0).unwrap();
     group.drain_process(&mut threads[0].1);
     assert_eq!(threads[0].1.pending.len(), 1);
-    group.exit_signals(1, &threads[0].1);
+    group.exit_signals(1, &mut threads[0].1);
     assert_eq!(takers(&group, &mut threads[1..]), [0]);
     // Or it blocks it, as a handler's mask does.
     let (group, mut threads) = sleepers(&[1, 2]);

@@ -774,11 +774,18 @@ fn execute_decoded(
 ) -> Result<(), ExitReason> {
     // A form that fails changes nothing, and runs again below to give the
     // fault.
-    if !matches!(decoded.fast, exec::Fast::None)
-        && exec::execute_fast(state, mem, insn, &decoded.fast, decoded.next).is_ok()
-    {
-        state.repeat_continuation = None;
-        return Ok(());
+    if !matches!(decoded.fast, exec::Fast::None) {
+        match exec::execute_fast(state, mem, insn, &decoded.fast, decoded.next) {
+            Ok(()) => {
+                state.repeat_continuation = None;
+                return Ok(());
+            }
+            Err(Stop::Unfinished) => {
+                state.repeat_continuation = None;
+                return Err(ExitReason::BudgetExhausted { rip: state.rip });
+            }
+            Err(_) => {}
+        }
     }
     let rip = state.rip;
     let repeating =
@@ -809,10 +816,10 @@ fn execute_decoded(
         (!decoded.fails_cleanly).then(|| Snapshot::of(state, decoded.keeps_vector_state));
     let result = exec::execute(state, mem, insn);
     if result.is_ok() {
-        if state.rip != rip {
-            state.repeat_continuation = None;
-        }
-    } else if let Err(stop) = result {
+        state.repeat_continuation = None;
+    } else if let Err(stop) = result
+        && !matches!(stop, Stop::Unfinished)
+    {
         if matches!(stop, Stop::Fault(_)) && repeating {
             if state.rep_fault_flags == RepFaultFlags::RestoreInitial
                 && let Some(continuation) = state.repeat_continuation
@@ -854,13 +861,34 @@ fn execute_decoded(
         Stop::Breakpoint => ExitReason::Breakpoint { rip: state.rip },
         // The run ends early; the caller steps on from here.
         Stop::TrapFlagSet => ExitReason::BudgetExhausted { rip: state.rip },
+        // See `unfinished`.
+        Stop::Unfinished => ExitReason::BudgetExhausted { rip },
     })
+}
+
+/// Whether [`execute_decoded`] gave `reason` for a repeated string
+/// instruction with iterations left, which is to run again, and not for a
+/// `popf` that set the trap flag. It comes as an error so that no other
+/// instruction pays for the question.
+#[cold]
+#[inline(never)]
+fn unfinished(state: &CpuState, reason: &ExitReason) -> bool {
+    matches!(reason, ExitReason::BudgetExhausted { .. }) && state.rflags & flag::TF == 0
+}
+
+/// One step of an instruction, whether it is to run again or not.
+fn stepped(state: &CpuState, result: Result<(), ExitReason>) -> Result<(), ExitReason> {
+    match result {
+        Err(reason) if unfinished(state, &reason) => Ok(()),
+        result => result,
+    }
 }
 
 /// Executes one instruction. `Ok(())` means the guest can continue.
 pub fn step(state: &mut CpuState, mem: &AddressSpace) -> Result<(), ExitReason> {
     let insn = fetch_for_state(state, mem)?;
-    execute_decoded(state, mem, &Decoded::new(&insn), &insn)
+    let result = execute_decoded(state, mem, &Decoded::new(&insn), &insn);
+    stepped(state, result)
 }
 
 /// Executes one instruction, reusing decoded instructions from `cache`.
@@ -876,12 +904,13 @@ pub fn step_cached(
         decode_block(state, mem, code)
     })?;
     let code = &cache.code;
-    execute_decoded(
+    let result = execute_decoded(
         state,
         mem,
         &code.decoded[block.start],
         &code.instructions[block.start],
-    )
+    );
+    stepped(state, result)
 }
 
 /// Runs the one instruction at `state.rip` single-stepped, as the CPU does
@@ -963,8 +992,22 @@ pub fn run_cached(
     budget: u64,
     cache: &mut DecodeCache,
 ) -> ExitReason {
+    run_cached_until(state, mem, budget, cache, &NEVER)
+}
+
+/// [`run_cached`] that also ends, as if its budget were used up, at the
+/// next block once another thread has set `stop`. A repeated string
+/// instruction with iterations left ends its block at each step, since a
+/// step takes as long as thousands of other instructions.
+pub fn run_cached_until(
+    state: &mut CpuState,
+    mem: &AddressSpace,
+    budget: u64,
+    cache: &mut DecodeCache,
+    stop: &AtomicBool,
+) -> ExitReason {
     let mut left = budget;
-    while left > 0 {
+    'blocks: while left > 0 && !stop.load(Ordering::Relaxed) {
         let generation = mem.code_generation_cached();
         let rip = state.rip.0;
         let block = match cache.block(rip, generation, |code| decode_block(state, mem, code)) {
@@ -978,6 +1021,10 @@ pub fn run_cached(
             let decoded = &cache.code.decoded[i];
             let next = decoded.next;
             if let Err(reason) = execute_decoded(state, mem, decoded, &cache.code.instructions[i]) {
+                if unfinished(state, &reason) {
+                    left -= 1;
+                    continue 'blocks;
+                }
                 return reason;
             }
             left -= 1;
@@ -996,33 +1043,6 @@ pub fn run_cached(
                     Err(reason) => return reason,
                 }
             }
-        }
-    }
-    ExitReason::BudgetExhausted { rip: state.rip }
-}
-
-/// How many instructions the interpreter runs between two looks at a
-/// stop.
-const STOP_CHUNK: u64 = 4096;
-
-/// [`run_cached`] that also ends, as if its budget were used up, within
-/// [`STOP_CHUNK`] instructions once another thread has set `stop`.
-pub fn run_cached_until(
-    state: &mut CpuState,
-    mem: &AddressSpace,
-    budget: u64,
-    cache: &mut DecodeCache,
-    stop: &AtomicBool,
-) -> ExitReason {
-    let mut rest = budget;
-    while rest > 0 && !stop.load(Ordering::Relaxed) {
-        let chunk = rest.min(STOP_CHUNK);
-        rest -= chunk;
-        match run_cached(state, mem, chunk, cache) {
-            // A chunk also ends so when a `popf` sets the trap flag: the
-            // caller steps the instructions after it one by one.
-            ExitReason::BudgetExhausted { .. } if state.rflags & flag::TF == 0 => {}
-            reason => return reason,
         }
     }
     ExitReason::BudgetExhausted { rip: state.rip }
@@ -1272,6 +1292,10 @@ fn run_counted_policy<const CACHE_REJECTIONS: bool, const SKIP_FIRST_RUN: bool>(
             let decoded = &cache.code.decoded[i];
             let next = decoded.next;
             if let Err(reason) = execute_decoded(state, mem, decoded, &cache.code.instructions[i]) {
+                if unfinished(state, &reason) {
+                    consumed += 1;
+                    continue 'blocks;
+                }
                 #[cfg(feature = "cost-profile")]
                 observed_chain.stop(jit_cost::Counter::StopExit, jit_cost::add);
                 return reason;
@@ -1377,6 +1401,53 @@ mod tests {
             }
         );
         assert_ne!(state.rflags & flag::TF, 0);
+    }
+
+    /// A stop in the middle of a repeated string instruction ends the run
+    /// at its next step, not at the end of its 4,096 steps: `rep stosb`,
+    /// which has a fast form, and `rep lodsb`, which has none. A stop that
+    /// comes before the run or after the instruction shows nothing, so it is
+    /// asked for a little later each time until one comes in between.
+    #[test]
+    fn a_stop_ends_a_repeated_string_instruction_at_its_step() {
+        const COUNT: u64 = 4096 * exec::REP_CHUNK;
+        const DATA: u64 = 0x10_0000;
+        for opcode in [0xaa, 0xac] {
+            let mut memory = AddressSpace::new();
+            for (at, size, prot) in [(0x1000, 0x1000, 5), (DATA, COUNT, 3)] {
+                memory
+                    .map(
+                        Some(GuestAddr(at)),
+                        size,
+                        Prot::from_bits(prot).unwrap(),
+                        MappingKind::Anonymous,
+                    )
+                    .unwrap();
+            }
+            memory
+                .write_initial(GuestAddr(0x1000), &[0xf3, opcode])
+                .unwrap();
+            let left_after = |delay| {
+                let mut state = CpuState::new(GuestAddr(0x1000), GuestAddr(0));
+                state.gpr[reg::RCX] = COUNT;
+                state.gpr[reg::RSI] = DATA;
+                state.gpr[reg::RDI] = DATA;
+                let stop = AtomicBool::new(false);
+                std::thread::scope(|scope| {
+                    scope.spawn(|| {
+                        std::thread::sleep(std::time::Duration::from_micros(delay));
+                        stop.store(true, Ordering::Relaxed);
+                    });
+                    let mut cache = DecodeCache::new();
+                    run_cached_until(&mut state, &memory, 4096, &mut cache, &stop)
+                });
+                state.gpr[reg::RCX]
+            };
+            assert!(
+                (0..50).any(|i| (1..COUNT).contains(&left_after(100 * i))),
+                "{opcode:#x} was never stopped between two steps"
+            );
+        }
     }
 
     /// A loop with no end and a budget that never runs out stops at the

@@ -1501,12 +1501,10 @@ pub(crate) fn execute(
             next
         }
         Fast::MoveString { .. } | Fast::StoreString { .. } => {
-            if string(&mut x)? {
-                next
-            } else {
-                // Not finished: the same instruction runs again next step.
-                x.s.rip.0
+            if !string(&mut x)? {
+                return Err(Stop::Unfinished);
             }
+            next
         }
     };
     x.s.rip = GuestAddr(target);

@@ -255,6 +255,10 @@ pub fn run_compiled_until(
             let decoded = &cache.code.decoded[i];
             let next = decoded.next;
             if let Err(reason) = execute_decoded(state, mem, decoded, &cache.code.instructions[i]) {
+                if crate::unfinished(state, &reason) {
+                    left -= 1;
+                    break;
+                }
                 return reason;
             }
             left -= 1;

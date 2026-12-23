@@ -37,6 +37,9 @@ pub(crate) enum Stop {
     /// The instruction set the trap flag, so that the next one runs
     /// single-stepped; the state already points past it.
     TrapFlagSet,
+    /// A repeated string instruction ran [`REP_CHUNK`] iterations, or up to
+    /// a fault, and is to run again: the state still points at it.
+    Unfinished,
 }
 
 impl From<Fault> for Stop {
@@ -2515,13 +2518,12 @@ pub(crate) fn execute(s: &mut CpuState, mem: &AddressSpace, i: &Instruction) -> 
         | Mnemonic::Stosd
         | Mnemonic::Stosq) => {
             if !x.string(m)? {
-                // Not finished: run the same instruction again next step.
-                return Ok(());
+                return Err(Stop::Unfinished);
             }
         }
         m if is_string(m) => {
             if !x.string(m)? {
-                return Ok(());
+                return Err(Stop::Unfinished);
             }
         }
         Mnemonic::Movaps

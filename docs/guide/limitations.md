@@ -2352,12 +2352,16 @@ still follow 7.0 and are moving to master
   signal starts ignored, where Linux's `execve` keeps the ones the program
   was started with ignored.
 - **A signal to a running thread**: being implemented. Linux interrupts a
-  task that runs user code as soon as a signal it takes is sent to it.
-  Here the thread
-  that runs guest code looks for one at the end of each block the JIT
-  runs, and every 4,096 instructions in the interpreter, so the signal
-  comes up to that much later. The same holds for a kill of the emulator
-  (`Session::kill`).
+  task that runs user code as soon as a signal it takes is sent to it, or a
+  timer of its process on a real-time clock (`setitimer`, `timer_settime`)
+  is due. Here the thread that runs guest code looks for a signal at the end
+  of each block of instructions, and after each step of up to 4,096
+  iterations of a repeated string instruction (`rep movsb`), so the signal
+  comes up to that much later. The same holds
+  for a kill of the emulator (`Session::kill`). A running thread finds a
+  timer only at its next system call or after 100,000 instructions, where
+  such a step counts as one: usually within a few milliseconds, but only
+  after seconds in a loop of long repeated string instructions.
 - **Notification pipes**: there are no watch queues, so `pipe2` and
   io_uring's `IORING_OP_PIPE` with `O_NOTIFICATION_PIPE` give `EINVAL`,
   where Linux built with `CONFIG_WATCH_QUEUE` makes a pipe that key and
@@ -2424,8 +2428,7 @@ still follow 7.0 and are moving to master
   its runtime waits until its next period, as Linux throttles it. Being
   implemented: Linux stops the task when the runtime runs out, by a
   high-resolution timer. The emulator arms a timer for the runtime left too,
-  which ends the run at the next block the JIT or the WebAssembly code cache
-  runs, or within 4,096 instructions of the interpreter. In WebAssembly the
+  which ends the run at the next block of instructions. In WebAssembly the
   timer is the coordinator's `setTimeout`, which counts whole milliseconds at
   best and fires only while the coordinator's event loop is free. As a timer
   can come late, each run is also given only half the runtime left, at the

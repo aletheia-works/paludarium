@@ -641,8 +641,10 @@ fn every_form_does_what_the_interpreter_does() {
                 &fast,
                 instruction.next_rip().0,
             ) {
-                Ok(()) => {
-                    assert_eq!(slow, Ok(()), "{code:02x?} from {before:x?}");
+                // A repeated string instruction with iterations left has
+                // changed the state too.
+                fast @ (Ok(()) | Err(exec::Stop::Unfinished)) => {
+                    assert_eq!(slow, fast, "{code:02x?} from {before:x?}");
                     assert_eq!(fast_state, slow_state, "{code:02x?} from {before:x?}");
                     assert_eq!(
                         contents(&fast_memory),

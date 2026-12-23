@@ -106,7 +106,8 @@ static void through(const char *label, const char *on, const char *by) {
         printf(" back=%d", move(link_, bf, 0));
         printf(" noreplace=%d", move(link_, bf, 1));
         printf(" exchange=%d", move(link_, bf, EXCHANGE));
-        printf(" there=%d %d", there(bf), there(link_));
+        printf(" there=%d", there(bf));
+        printf(" %d", there(link_));
         mounts("");
         if (both) printf("  umount=%d\n", unmount(other_link));
     }

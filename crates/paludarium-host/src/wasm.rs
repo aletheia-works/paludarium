@@ -2,7 +2,7 @@
 use crate::{ClockId, Host, ThreadHandle, WaitOutcome};
 use paludarium_types::{Errno, Error, ErrorKind};
 use std::sync::{
-    Mutex, PoisonError,
+    Mutex, MutexGuard, PoisonError,
     atomic::{AtomicBool, Ordering},
 };
 #[link(wasm_import_module = "paludarium")]
@@ -74,27 +74,28 @@ impl WasmHost {
             .unwrap_or_else(PoisonError::into_inner)
             .closed = true;
     }
+    /// A copy of what the guest wrote to standard output and
+    /// [`Self::take_stdout`] has not taken.
+    pub fn stdout(&self) -> Vec<u8> {
+        self.output().stdout.clone()
+    }
+    /// A copy of what the guest wrote to standard error and
+    /// [`Self::take_stderr`] has not taken.
+    pub fn stderr(&self) -> Vec<u8> {
+        self.output().stderr.clone()
+    }
     /// What the guest wrote to standard output since the last call. It is not
     /// kept here once taken.
     pub fn take_stdout(&self) -> Vec<u8> {
-        std::mem::take(
-            &mut self
-                .streams
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .stdout,
-        )
+        std::mem::take(&mut self.output().stdout)
     }
     /// What the guest wrote to standard error since the last call, as
     /// [`Self::take_stdout`].
     pub fn take_stderr(&self) -> Vec<u8> {
-        std::mem::take(
-            &mut self
-                .streams
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .stderr,
-        )
+        std::mem::take(&mut self.output().stderr)
+    }
+    fn output(&self) -> MutexGuard<'_, Streams> {
+        self.streams.lock().unwrap_or_else(PoisonError::into_inner)
     }
 }
 impl Host for WasmHost {

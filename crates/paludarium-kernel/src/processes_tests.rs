@@ -12515,14 +12515,21 @@ mod proc_other {
             });
             paludarium_host::switches::take()
         };
-        assert_eq!(syscall(&mut k, &mut t, &m, 62, [pid, 19, 0, 0, 0, 0]), 0);
+        // Sent on another host thread, as the sender is one: a call on this
+        // one would end the sleep itself.
+        let mut send = |signals: &[u64]| {
+            std::thread::scope(|scope| {
+                scope.spawn(|| {
+                    for &signal in signals {
+                        let sent = syscall(&mut k, &mut t, &m, 62, [pid, signal, 0, 0, 0, 0]);
+                        assert_eq!(sent, 0);
+                    }
+                });
+            });
+        };
+        send(&[19]);
         assert_eq!([look(&mut c, &mut ct), look(&mut c, &mut ct)], [1, 0]);
-        for signal in [18, 19] {
-            assert_eq!(
-                syscall(&mut k, &mut t, &m, 62, [pid, signal, 0, 0, 0, 0]),
-                0
-            );
-        }
+        send(&[18, 19]);
         assert_eq!([look(&mut c, &mut ct), look(&mut c, &mut ct)], [1, 0]);
     }
     /// Another thread shows asleep only while it is blocked in a wait of

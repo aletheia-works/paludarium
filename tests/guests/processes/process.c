@@ -46586,11 +46586,11 @@ static int slashes_case(void) {
         printf(" %d", st[0][1].st_ino == st[1][1].st_ino && st[0][1].st_mode == st[1][1].st_mode);
         printf(" %d\n", !strcmp(to[0], to[1]));
     }
-    char link[64], name[] = "slashes", given[] = "as-given";
-    snprintf(link, sizeof link, "/tmp/slashes-%d", (int)getpid());
-    printf("symlink=%d", procm_result(symlink("/proc//sysvipc//msg", link)));
-    printf(" open=%d\n", procm_result(open(link, O_RDONLY) < 0));
-    unlink(link);
+    char dir[] = "/tmp/paludarium-slashes-XXXXXX", name[] = "slashes", given[] = "as-given";
+    if (!mkdtemp(dir) || chdir(dir)) return 1;
+    printf("symlink=%d", procm_result(symlink("/proc//sysvipc//msg", "link")));
+    printf(" open=%d\n", procm_result(open("link", O_RDONLY) < 0));
+    if (unlink("link") || chdir("/") || rmdir(dir)) return 1;
     int proc = open("/proc", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
     printf("openat=%d", procm_result(openat(proc, "sysvipc//msg", O_RDONLY) < 0));
     printf(" made=%d\n", procm_result(mkdir("/proc//self", 0700)));

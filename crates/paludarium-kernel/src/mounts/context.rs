@@ -373,7 +373,7 @@ fn fsconfig(c: &mut Context<'_>, a: [u64; 6]) -> Result<u64, Errno> {
         FSCONFIG_SET_PATH | FSCONFIG_SET_PATH_EMPTY => {
             // `getname_flags`: the name itself, empty only with
             // `LOOKUP_EMPTY`; tmpfs looks no path up.
-            let name = crate::files::path(c, value)?;
+            let name = crate::files::string(c, value)?;
             if name.is_empty() && cmd == FSCONFIG_SET_PATH {
                 return Err(Errno::ENOENT);
             }

@@ -120,3 +120,16 @@ fn a_restricted_open_takes_more_slashes_too() {
         assert!(opened >= 0, "{path} {opened}");
     }
 }
+/// `FSCONFIG_SET_PATH` of a tmpfs flag, whose path nothing looks up.
+#[test]
+fn a_mount_parameters_path_is_not_looked_up() {
+    let mut e = Env::new();
+    let (kind, key) = (e.put(4, "tmpfs"), e.put(5, "ro"));
+    let context = e.call(430, [kind, 0, 0, 0, 0]);
+    assert!(context >= 0, "{context}");
+    let got = ["/proc/self/exe/child", "//proc/self/exe/child"].map(|path| {
+        let value = e.put(6, path);
+        e.call(431, [context as u64, 3, key, value, -100_i64 as u64])
+    });
+    assert_eq!(got, [0, 0]);
+}

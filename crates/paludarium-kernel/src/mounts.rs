@@ -1184,7 +1184,7 @@ fn remount(
         c,
         found,
         (&asked, proc.as_ref()),
-        requested & MS_RDONLY != 0,
+        Some(requested & MS_RDONLY != 0),
         mask,
         requested,
         Some(flags),
@@ -1255,7 +1255,8 @@ fn new_devtmpfs(
 }
 
 /// `reconfigure_super` of `found`'s superblock as `asked` asks, with the
-/// flags in `mask` taken from `requested` and read-only with `read_only`
+/// flags in `mask` taken from `requested` and read-only with `read_only`,
+/// or as it is with none
 /// (`EBUSY` with a file open for writing on it), then tmpfs's own
 /// (`shmem_reconfigure`) or a proc file system's (`proc_reconfigure`, the
 /// options `proc` asks for, if any); the mount then takes `flags`, if any.
@@ -1263,7 +1264,7 @@ fn reconfigure_superblock(
     c: &Context<'_>,
     found: &Target,
     (asked, proc): (&Tmpfs, Option<&procfs::Procfs>),
-    read_only: bool,
+    read_only: Option<bool>,
     mask: u64,
     requested: u64,
     flags: Option<u32>,

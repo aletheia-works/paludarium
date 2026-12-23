@@ -4013,7 +4013,8 @@ kernel.
   mount's flags (`ST_RDONLY`, `ST_NOSUID`, `ST_NODEV`, `ST_NOEXEC`,
   `ST_NOATIME`, `ST_NODIRATIME`, `ST_RELATIME`), as `flags_by_mnt` does,
   and its superblock's `sync` and `mand` (`ST_SYNCHRONOUS`, `ST_MANDLOCK`),
-  as `flags_by_sb` does, whichever of its mounts set them;
+  as `flags_by_sb` does, whichever of its mounts set them; a namespace's file
+  has none but a bind mount's of its own;
   `/proc` and `/dev` start with those Linux mounts them with: `/proc` and
   `/dev/mqueue` `nosuid`, `nodev`, `noexec` and `relatime`, `/dev/pts`
   `nosuid`, `noexec` and `relatime`, and the rest of `/dev` (a devtmpfs)

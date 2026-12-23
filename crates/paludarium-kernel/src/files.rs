@@ -1894,6 +1894,8 @@ impl Files {
             crate::proc_mounts::Through::Mount {
                 flags: at.flags,
                 read_only: at.read_only,
+                common: at.common,
+                kind: at.kind,
                 place: at.place.clone(),
             },
         );
@@ -4199,8 +4201,9 @@ fn mount_statfs_flags(c: &Context<'_>, stats: &paludarium_host::FsStats, path: &
         return 0x20;
     }
     let own = [PROC_SUPER_MAGIC, DEVPTS_SUPER_MAGIC, MQUEUE_MAGIC].contains(&stats.kind);
-    if own || generated(path) {
-        let Some((flags, read_only, common)) = generated_statfs(c, path) else {
+    let namespace = stats.kind == NSFS_MAGIC;
+    if own || namespace || generated(path) {
+        let Some((flags, read_only, common)) = generated_statfs(c, path, namespace) else {
             return 0x20;
         };
         use paludarium_vfs::mount_flags as mnt;
@@ -4223,18 +4226,34 @@ fn mount_statfs_flags(c: &Context<'_>, stats: &paludarium_host::FsStats, path: &
 }
 /// The flags of the mount the running call reached the kernel's `path`
 /// through, or of the kernel's own that holds it: the mount's, whether it
-/// or its superblock is read-only, and its superblock's others. A file the
-/// walk does not find is on the mount its file system's root is on.
-fn generated_statfs(c: &Context<'_>, path: &[u8]) -> Option<(u32, bool, u64)> {
-    let own = generated_mount(path);
-    let place = crate::proc_mounts::reached(path)
-        .map_or_else(|| path.to_vec(), crate::proc_mounts::Through::into_place);
-    let (namespaced, root) = (c.files.namespaced(), c.files.root());
-    let on = |place: &[u8]| namespaced.generated_mount_in(&root, place, false);
-    on(&place)
-        .or_else(|| on(own?.1))
-        .map(|at| (at.flags, at.read_only, at.common))
-        .or_else(|| own.map(|(_, _, flags)| (flags, false, 0)))
+/// or its superblock is read-only, and its superblock's others. A
+/// `namespace` file is on a mount of its own (a bind of it) or on nsfs's
+/// internal one (none), never on the proc mount its link is on.
+fn generated_statfs(c: &Context<'_>, path: &[u8], namespace: bool) -> Option<(u32, bool, u64)> {
+    use crate::proc_mounts::Through;
+    let holds = |kind: &str| !namespace || kind == "nsfs";
+    let through = match crate::proc_mounts::reached(path) {
+        Some(Through::Mount {
+            flags,
+            read_only,
+            common,
+            kind,
+            ..
+        }) => holds(kind).then_some((flags, read_only, common)),
+        Some(Through::Place(place)) => c
+            .files
+            .namespaced()
+            .generated_mount_in(&c.files.root(), &place, false)
+            .filter(|at| holds(at.kind))
+            .map(|at| (at.flags, at.read_only, at.common)),
+        None => None,
+    };
+    if through.is_some() || namespace {
+        return through;
+    }
+    let (_, base, first) = generated_mount(path)?;
+    let own = c.files.namespaced().kernels_own_flags(base);
+    Some(own.unwrap_or((first, false, 0)))
 }
 /// `fstatfs`'s `f_flags` for `d`, whose file system `stats` describes: a
 /// memfd is on the kernel's own tmpfs mount, else [`mount_statfs_flags`]

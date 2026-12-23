@@ -3367,7 +3367,8 @@ io_uring に登録した personality と、ワーカーに渡した要求も資�
   フラグ（`ST_RDONLY`、`ST_NOSUID`、`ST_NODEV`、`ST_NOEXEC`、`ST_NOATIME`、
   `ST_NODIRATIME`、`ST_RELATIME`）を返し、`flags_by_sb` と同じくスーパーブロックの
   `sync` と `mand`（`ST_SYNCHRONOUS`、`ST_MANDLOCK`）も、どのマウントで付けたかに
-  よらず返します。`/proc` と `/dev` は、Linux がそれをマウントするときのフラグで
+  よらず返します。名前空間のファイルには、それ自身のバインドマウントのもの以外はありません。
+  `/proc` と `/dev` は、Linux がそれをマウントするときのフラグで
   始まります。`/proc` と `/dev/mqueue` は `nosuid`・`nodev`・
   `noexec`・`relatime`、`/dev/pts` は `nosuid`・`noexec`・`relatime`、ほかの `/dev`
   （devtmpfs）は systemd がマウントするのと同じく `nosuid`・`noexec`・`relatime` です。

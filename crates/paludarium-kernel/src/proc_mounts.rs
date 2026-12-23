@@ -235,11 +235,14 @@ struct Reached {
 /// The mount a file of the kernel's was reached through.
 #[derive(Clone, Debug)]
 pub(crate) enum Through {
-    /// Its flags ([`paludarium_vfs::mount_flags`]), whether it is read-only
-    /// and the file's place there, as the walk found them.
+    /// Its flags ([`paludarium_vfs::mount_flags`]), whether it is read-only,
+    /// its superblock's other flags, its file system's type and the file's
+    /// place there, as the walk found them.
     Mount {
         flags: u32,
         read_only: bool,
+        common: u64,
+        kind: &'static str,
         place: Vec<u8>,
     },
     /// The one at the place a descriptor was opened through, looked at only

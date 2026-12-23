@@ -88,14 +88,43 @@ static void through_context(const char *type, const char *key) {
     printf("  reconfigure=%d\n", failed(syscall(SYS_fsconfig, fs, RECONFIGURE, NULL, NULL, 0)));
     show("again", one, 0);
 }
+/* Those of mask in the flags of place, or of fd for no place. */
+static void tell(const char *label, const char *place, int fd, long mask) {
+    struct statfs s = {0};
+    int failure = failed(place ? statfs(place, &s) : fstatfs(fd, &s));
+    printf("  %s: %d %lx\n", label, failure, (long)s.f_flags & mask);
+}
+/* A new proc file system over /proc, which files opened before are not on,
+   nor a namespace's file, whose link alone is there. */
+static void over_proc(unsigned long flags) {
+    const char *net = "/proc/self/ns/net";
+    char file[80];
+    snprintf(file, sizeof file, "%s/file", base);
+    close(open(file, O_CREAT | O_RDWR, 0600));
+    int before[] = {open("/proc", O_RDONLY), open("/proc/self/status", O_RDONLY), open(net, O_RDONLY)};
+    printf("  bind=%d", failed(mount(net, file, NULL, MS_BIND, NULL)));
+    printf(" over=%d\n", failed(mount("none", "/proc", "proc", flags, NULL)));
+    tell("/proc", "/proc", -1, -1);
+    tell("status", "/proc/self/status", -1, -1);
+    /* The machine's own flags differ, but it has neither of these. */
+    tell("/proc before", NULL, before[0], BOTH);
+    tell("status before", NULL, before[1], BOTH);
+    tell("namespace", net, -1, -1);
+    tell("namespace before", NULL, before[2], -1);
+    tell("namespace now", NULL, open(net, O_RDONLY), -1);
+    tell("its bind", file, -1, -1);
+    printf("  nosuid=%d\n", remounted(file, MS_BIND | MS_NOSUID));
+    tell("its bind", file, -1, -1);
+}
 /* In mounts of its own, and in a new network namespace, whose sysfs is new. */
 static void alone(unsigned long flags, const char *key, const char *type, const char *label) {
-    printf("%s, %s\n", type, label);
+    printf("%s, %s\n", type ? type : "over /proc", label);
     fflush(stdout);
     pid_t child = fork();
     if (!child) {
         if (unshare(CLONE_NEWNS | CLONE_NEWNET)) _exit(1);
-        if (key) through_context(type, key);
+        if (!type) over_proc(flags);
+        else if (key) through_context(type, key);
         else through_mount(flags, type);
         fflush(stdout);
         _exit(0);
@@ -129,6 +158,8 @@ int main(void) {
         for (unsigned i = 0; i < sizeof given / sizeof *given; i++) alone(given[i].flags, NULL, types[t], given[i].label);
         for (unsigned i = 0; i < sizeof keys / sizeof *keys; i++) alone(0, keys[i], types[t], keys[i]);
     }
+    alone(0, NULL, NULL, "nothing");
+    alone(BOTH, NULL, NULL, "sync, mand");
     umount2(base, MNT_DETACH);
     rmdir(base);
     return 0;

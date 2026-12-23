@@ -1844,3 +1844,50 @@ fn a_path_outside_the_start_up_mounts_goes_straight_through() {
     assert_eq!(fs.metadata(b"/tmp/f", false).unwrap().size, 3);
     assert!(fs.metadata(b"/sys", false).is_ok());
 }
+
+/// Two reconfigurations of a superblock from two namespaces at once: the
+/// later one starts from what the earlier one left, so neither's flag is
+/// lost, nor is a read-only one by a call that does not name it.
+#[test]
+fn reconfigurations_from_two_namespaces_keep_each_others_flags() {
+    use std::sync::mpsc;
+    use std::time::Duration;
+    let lower: Arc<dyn FileSystem> = Arc::new(MemFs::new());
+    let fs = NamespacedFs::new(Arc::clone(&lower), MountTable::new(&*lower));
+    fs.mkdir(b"/m", 0o755).unwrap();
+    fs.mount(b"/m", tmpfs(0)).unwrap();
+    let copy = NamespacedFs::new(Arc::clone(&lower), fs.table().copy(true));
+    let id = fs.target(b"/m").unwrap().id;
+    let other = copy.target(b"/m").unwrap().id;
+    let with = |bit: u64| {
+        move |old: u64| CommonFlags {
+            flags: old | bit,
+            shown: format!(",{:x}", old | bit),
+        }
+    };
+    let (inside, entered) = mpsc::channel();
+    let (done, second_done) = mpsc::channel();
+    let first = &fs;
+    std::thread::scope(|s| {
+        s.spawn(move || {
+            let common = |old: u64| {
+                inside.send(()).unwrap();
+                // With nothing to hold it back, the second one ends here.
+                let _ = second_done.recv_timeout(Duration::from_millis(300));
+                with(0x10)(old)
+            };
+            first
+                .reconfigure(id, None, None, Some(&common), &mut |_| Ok(None))
+                .unwrap();
+        });
+        entered.recv().unwrap();
+        let common = with(0x40);
+        copy.reconfigure(other, true, None, Some(&common), &mut |_| Ok(None))
+            .unwrap();
+        let _ = done.send(());
+    });
+    assert_eq!(fs.statfs_flags(b"/m") & 0x51, 0x51);
+    let info = fs.mounts();
+    let line = info.iter().find(|m| m.path == b"/m").unwrap();
+    assert_eq!(line.common_options, ",50");
+}

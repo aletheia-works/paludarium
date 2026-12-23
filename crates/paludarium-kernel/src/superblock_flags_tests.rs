@@ -11,6 +11,7 @@ const OPEN: u64 = 2;
 const CLOSE: u64 = 3;
 const MKDIR: u64 = 83;
 const STATFS: u64 = 137;
+const FSTATFS: u64 = 138;
 const MOUNT: u64 = 165;
 const UNSHARE: u64 = 272;
 const CLONE_NEWNET: u64 = 0x4000_0000;
@@ -165,4 +166,48 @@ fn statfs_follows_a_remount_of_a_mount_from_start_up() {
     }
     assert_eq!(remount(&mut e, "/", BOTH), 0);
     assert_eq!(flags(&mut e, "/tmp"), 0x1070);
+}
+
+/// A namespace's file is on nsfs's internal mount, or on a bind of its own,
+/// whatever the proc mount its link is on has.
+#[test]
+fn a_namespace_file_has_none_of_procs_flags() {
+    const FILE: &str = "/proc/self/ns/net";
+    let mut e = made();
+    let opened = e.on(OPEN, FILE, [0, 0]) as u64;
+    e.make("/tmp/f");
+    assert_eq!(bind(&mut e, FILE, "/tmp/f"), 0);
+    let check = |e: &mut Env, label: &str| {
+        assert_eq!(flags(e, FILE), 0x20, "{label}");
+        assert_eq!(flags(e, "/tmp/f"), 0x20, "{label}");
+        for fd in [opened, e.on(OPEN, FILE, [0, 0]) as u64] {
+            assert_eq!(e.call(FSTATFS, [fd, OUT, 0, 0, 0]), 0, "{label}");
+            let told = e.m.read_u64(GuestAddr(OUT + 80)).unwrap();
+            assert_eq!(told, 0x20, "{label}");
+        }
+    };
+    check(&mut e, "as it starts");
+    assert_eq!(remount(&mut e, "/proc", BOTH | MS_NOSUID), 0);
+    check(&mut e, "/proc remounted");
+    assert_eq!(mount(&mut e, "proc", "/proc", MS_SYNCHRONOUS), 0);
+    assert_eq!(flags(&mut e, "/proc/self/status"), 0x1030);
+    check(&mut e, "another on /proc");
+    // The bind has flags of its own.
+    let own = MS_BIND | MS_NOSUID;
+    assert_eq!(remount(&mut e, "/tmp/f", own), 0);
+    assert_eq!(flags(&mut e, "/tmp/f") & 2, 2);
+}
+
+/// A file opened on `/proc` stays on that mount, and tells its flags, once
+/// another is mounted over it.
+#[test]
+fn an_open_file_of_proc_keeps_its_mounts_flags() {
+    let mut e = made();
+    let fds = ["/proc", "/proc/self/status"].map(|at| e.on(OPEN, at, [0, 0]) as u64);
+    assert_eq!(mount(&mut e, "proc", "/proc", MS_SYNCHRONOUS), 0);
+    assert_eq!(flags(&mut e, "/proc"), 0x1030);
+    for fd in fds {
+        assert_eq!(e.call(FSTATFS, [fd, OUT, 0, 0, 0]), 0);
+        assert_eq!(e.m.read_u64(GuestAddr(OUT + 80)).unwrap(), 0x102e);
+    }
 }

@@ -628,11 +628,7 @@ fn changed(
     if mask & !MS_RMT_MASK != 0 {
         return Err(Errno::EINVAL.into());
     }
-    let read_only = if mask & MS_RDONLY != 0 {
-        asked.sb_set & MS_RDONLY != 0
-    } else {
-        found.read_only.superblock
-    };
+    let read_only = (mask & MS_RDONLY != 0).then_some(asked.sb_set & MS_RDONLY != 0);
     reconfigure_superblock(c, found, (asked, proc), read_only, mask, asked.sb_set, None)
 }
 

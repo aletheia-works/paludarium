@@ -203,6 +203,9 @@ struct SuperState {
     /// [`CommonFlags::shown`].
     common: AtomicU64,
     shown: Mutex<String>,
+    /// Held while a reconfiguration reads the flags and sets the new ones
+    /// (`s_umount`): its mounts may be in tables of several namespaces.
+    changing: Mutex<()>,
     device: Option<SuperDevice>,
 }
 impl SuperState {
@@ -3584,18 +3587,19 @@ impl NamespacedFs {
     /// (`do_remount`), or with none the superblock alone, in whichever
     /// namespace it is: to make the superblock read-only, no file may be
     /// open for writing on any of its mounts (`sb_prepare_remount_readonly`,
-    /// `EBUSY`); then `configure` checks and makes a tmpfs's new settings
+    /// `EBUSY`), and `read_only` none leaves that as it is; then `configure` checks and makes a tmpfs's new settings
     /// from the old ones (none for the lower file system's) and the blocks
     /// and inodes its files use, and `common` its other flags from the old
     /// ones (none leaves them).
     pub fn reconfigure(
         &self,
         id: u64,
-        read_only: bool,
+        read_only: impl Into<Option<bool>>,
         flags: Option<u32>,
         common: Option<&dyn Fn(u64) -> CommonFlags>,
         configure: &mut dyn FnMut(InUse<'_>) -> Result<Option<Settings>, Errno>,
     ) -> Result<(), Errno> {
+        let read_only = read_only.into();
         let table = self.holder(id).ok_or(Errno::EINVAL)?;
         table.update(|entries| {
             let e = entries
@@ -3603,10 +3607,10 @@ impl NamespacedFs {
                 .find(|e| e.id() == id)
                 .ok_or(Errno::EINVAL)?;
             let state = Arc::clone(&e.token.state);
-            if read_only
-                && !state.read_only.load(Ordering::SeqCst)
-                && state.writers.load(Ordering::SeqCst) != 0
-            {
+            let _changing = lock(&state.changing);
+            let was = state.read_only.load(Ordering::SeqCst);
+            let read_only = read_only.unwrap_or(was);
+            if read_only && !was && state.writers.load(Ordering::SeqCst) != 0 {
                 return Err(EBUSY);
             }
             match e.memory() {

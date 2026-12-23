@@ -7,6 +7,7 @@
 #include <sched.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 #include <sys/mount.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
@@ -22,11 +23,15 @@ static void sizes(const char *label) {
 }
 static void made(const char *path) { close(open(path, O_WRONLY | O_CREAT, 0600)); }
 
-/* Whether /dev, open as `dir`, has the size and link count of what it lists:
-   looked at until no other program changed it meanwhile. */
+/* Whether /dev, open as `dir`, has the size and link count of what it lists,
+   by its path and as the working directory, by an empty path, too: looked at
+   until no other program changed it meanwhile. */
 static void dev(const char *label, DIR *dir) {
     for (int tries = 0; tries < 200; tries++) {
-        struct stat before, after, path;
+        struct stat before, after, path, here;
+        char extended[256] = {0};
+        unsigned links;
+        unsigned long long size;
         long names = 0, directories = 0;
         fstat(dirfd(dir), &before);
         rewinddir(dir);
@@ -36,6 +41,16 @@ static void dev(const char *label, DIR *dir) {
         }
         fstat(dirfd(dir), &after);
         stat("/dev", &path);
+        if (fstatat(AT_FDCWD, "", &here, AT_EMPTY_PATH) ||
+            syscall(SYS_statx, AT_FDCWD, "", AT_EMPTY_PATH, 0x7ff, extended)) {
+            printf("/dev %s: errno=%d\n", label, errno);
+            return;
+        }
+        memcpy(&links, extended + 16, sizeof links); /* stx_nlink */
+        memcpy(&size, extended + 40, sizeof size);   /* stx_size */
+        if (here.st_size != after.st_size || here.st_nlink != after.st_nlink || (long)size != after.st_size ||
+            links != after.st_nlink)
+            continue;
         if (before.st_size != after.st_size || before.st_nlink != after.st_nlink || path.st_size != after.st_size)
             continue;
         if (after.st_size != 20 * names || (long)after.st_nlink != directories) continue;
@@ -96,17 +111,43 @@ int main(void) {
     umount2(base, MNT_DETACH);
     rmdir(base);
 
+    /* The machine's own /dev: only new names, which nothing else has. The two
+       differ before the X's too, as a clock that stands still gives both the
+       same letters. */
     DIR *devices = opendir("/dev");
-    if (!devices) return 3;
+    if (!devices || chdir("/dev")) return 3;
     dev("at first", devices);
-    made("/dev/directory-sizes-file");
-    mkdir("/dev/directory-sizes", 0755);
+    char file[] = "/dev/directory-sizes-file-XXXXXX", directory[] = "/dev/directory-sizes-in-XXXXXX", inside[64];
+    int new = mkstemp(file);
+    if (new < 0) {
+        printf("file: %d\n", errno);
+        return 4;
+    }
+    close(new);
+    if (!mkdtemp(directory)) {
+        printf("directory: %d\n", errno);
+        unlink(file);
+        return 5;
+    }
+    snprintf(inside, sizeof inside, "%s/file", directory);
     dev("with two more", devices);
-    printf("moved=%d\n", failed(rename("/dev/directory-sizes-file", "/dev/directory-sizes/file")));
+    printf("moved=%d\n", failed(rename(file, inside)));
     dev("with one more", devices);
     printf("whence end errno=%d\n", failed(lseek(dirfd(devices), 0, SEEK_END)));
-    unlink("/dev/directory-sizes/file");
-    rmdir("/dev/directory-sizes");
+
+    /* From another mount of it, made while the directory is there. */
+    char other[] = "/tmp/directory-sizes-XXXXXX";
+    if (mkdtemp(other)) {
+        printf("mounted=%d\n", failed(mount("none", other, "devtmpfs", 0, NULL)));
+        printf("there=%d\n", failed(chdir(other)));
+        dev("from another mount", devices);
+    }
+    unlink(inside);
+    unlink(file);
+    rmdir(directory);
     dev("at last", devices);
+    if (chdir("/")) return 6;
+    umount2(other, MNT_DETACH);
+    rmdir(other);
     return 0;
 }

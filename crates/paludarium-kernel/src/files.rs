@@ -8180,6 +8180,17 @@ const STATX_ATTR_MOUNT_ROOT: u64 = 0x2000;
 /// since its f9e450420da2, `STATX_ATTR_VERITY`, which no file here has) and
 /// `vfs_statx_path`'s `STATX_ATTR_MOUNT_ROOT`.
 const STATX_ATTR_KNOWN: u64 = 0x1000 | STATX_ATTR_MOUNT_ROOT | 0x0010_0000 | 0x0020_0000;
+/// The status of the working directory `cwd` itself, as an empty path names
+/// it: that of the kernel's own file where it is one, as the mount it is on
+/// has only what the file had when it was mounted.
+fn cwd_stat(c: &Context<'_>, cwd: &[u8]) -> Result<FileStat, Errno> {
+    let own = c.files.through_generated(cwd, true);
+    let file = own.as_ref().map_or(cwd, |(file, _)| file);
+    match generated_stat(c, file, true)? {
+        Some((stat, ..)) => Ok(stat),
+        None => c.files.fs().metadata(cwd, true),
+    }
+}
 /// `statx(dirfd, path, flags, mask, buffer)`, with the checks of Linux's
 /// do_statx and vfs_statx. As since Linux 6.11, a null path with
 /// AT_EMPTY_PATH names the descriptor like an empty one.
@@ -8210,8 +8221,8 @@ fn statx(c: &mut Context<'_>, a: [u64; 6]) -> Result<u64, Errno> {
                 let cwd = c.files.cwd_path()?;
                 let (stat, device, _) = named(c, &c.files.reached_at(cwd.clone()), true)?;
                 (
-                    stat,
-                    device,
+                    cwd_stat(c, &cwd)?,
+                    device(c, &cwd),
                     path_block_size(&cwd),
                     c.files.fs().with_attributes(&cwd, true, noop).is_ok(),
                     cwd.clone(),
@@ -9569,8 +9580,9 @@ pub(crate) fn run(c: &mut Context<'_>, n: u64, a: [u64; 6]) -> Result<u64, Errno
                 // With AT_FDCWD, the working directory itself, as Linux's
                 // `vfs_fstatat` hands a dfd that is no descriptor to statx.
                 if raw.is_empty() && a[3] & 0x1000 != 0 && a[0] as i32 == -100 {
-                    let cwd = c.files.cwd_reached()?;
-                    let (s, device, _) = named(c, &cwd, true)?;
+                    let cwd = c.files.cwd_path()?;
+                    let (_, device, _) = named(c, &cwd, true)?;
+                    let s = cwd_stat(c, &cwd)?;
                     return stat(c, a[2], s, device, path_block_size(&cwd));
                 }
                 if raw.is_empty() && a[3] & 0x1000 != 0 {

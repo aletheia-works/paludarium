@@ -805,7 +805,8 @@ mod linux {
         cpus_allowed_memory_nodes => ("memory-nodes", "cpus-allowed", latest),
         // Mounts in a mount namespace of its own, which takes CAP_SYS_ADMIN.
         dev_mounts => ("dev-mounts", "dev-mounts", root),
-        // Mounts a tmpfs in a namespace it makes.
+        // Mounts a tmpfs and a devtmpfs in a namespace it makes, and makes and
+        // removes names of its own in /dev.
         directory_sizes => ("directory-sizes", "directory-sizes", root),
         dnotify_calls => ("dnotify-calls", "inotify"),
         dnotify_events => ("dnotify-events", "inotify"),

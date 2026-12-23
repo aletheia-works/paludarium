@@ -355,3 +355,35 @@ fn dev_counts_its_names_and_directories() {
     assert_eq!(e.on(UNLINK, "/dev/file", [0, 0]), 0);
     assert_eq!(counted(&mut e, fd), (size + 20, 6));
 }
+
+/// The working directory by an empty path (`AT_EMPTY_PATH` with
+/// `AT_FDCWD`) has what `stat` of `.` gives, in each mount of `/dev`.
+#[test]
+fn an_empty_path_counts_the_names_of_dev_too() {
+    const CHDIR: u64 = 80;
+    const NEWFSTATAT: u64 = 262;
+    const STATX: u64 = 332;
+    const EMPTY_PATH: u64 = 0x1000;
+    let mut e = made();
+    assert_eq!(devtmpfs(&mut e, "/tmp/d"), 0);
+    for (at, dir) in [("/dev", "/dev/one"), ("/tmp/d", "/tmp/d/two")] {
+        assert_eq!(e.on(CHDIR, at, [0, 0]), 0);
+        assert_eq!(e.on(MKDIR, dir, [0o755, 0]), 0);
+        assert_eq!(e.stat("."), 0);
+        let word = |e: &Env, at| e.m.read_u64(GuestAddr(OUT + at)).unwrap();
+        let (links, mode, size) = (word(&e, 16), word(&e, 24) as u32, word(&e, 48));
+        assert!(size >= 40 + 20 * 4, "{at}: {size}");
+        let empty = e.put(0, "");
+        assert_eq!(e.call(NEWFSTATAT, [FDCWD, empty, OUT, EMPTY_PATH, 0]), 0);
+        let by_fstatat = (word(&e, 16), word(&e, 24) as u32, word(&e, 48));
+        assert_eq!(by_fstatat, (links, mode, size), "{at}");
+        assert_eq!(e.call(STATX, [FDCWD, empty, EMPTY_PATH, 0x7ff, OUT]), 0);
+        // `stx_nlink`, `stx_mode` and `stx_size`.
+        let by_statx = (
+            u64::from(word(&e, 16) as u32),
+            u32::from((word(&e, 24) >> 32) as u16),
+            word(&e, 40),
+        );
+        assert_eq!(by_statx, (links, mode, size), "{at}");
+    }
+}

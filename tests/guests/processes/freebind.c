@@ -8,8 +8,6 @@
 #include <arpa/inet.h>
 #include <errno.h>
 #include <fcntl.h>
-#include <linux/netlink.h>
-#include <linux/rtnetlink.h>
 #include <net/if.h>
 #include <netinet/in.h>
 #include <poll.h>
@@ -224,27 +222,38 @@ static void sends(const char *from, const char *to) {
     }
     close(l);
 }
-/* Gives lo an IPv4 address, by RTM_NEWADDR: the answer's error. */
+/* Gives lo an IPv4 address by netlink, RTM_NEWADDR (20) asked with
+   NLM_F_REQUEST, NLM_F_ACK and NLM_F_CREATE: the answer's error. Laid out
+   here, as the guests' headers have no <linux/netlink.h>. */
 static int add_address(const char *text) {
     struct {
-        struct nlmsghdr header;
-        struct ifaddrmsg message;
-        struct rtattr attribute;
+        unsigned length;
+        unsigned short type, flags;
+        unsigned sequence, port;
+        /* struct ifaddrmsg */
+        unsigned char family, prefix, address_flags, scope;
+        unsigned index;
+        /* IFA_LOCAL */
+        unsigned short size, kind;
         struct in_addr address;
-    } ask = {.header = {sizeof ask, RTM_NEWADDR, NLM_F_REQUEST | NLM_F_ACK | NLM_F_CREATE, 1, 0},
-             .message = {.ifa_family = AF_INET, .ifa_prefixlen = 32, .ifa_index = if_nametoindex("lo")},
-             .attribute = {8, IFA_LOCAL}};
-    struct {
-        struct nlmsghdr header;
-        struct nlmsgerr error;
-        char more[256];
-    } answer = {.error.error = -99};
-    int fd = socket(AF_NETLINK, SOCK_RAW, NETLINK_ROUTE);
+    } ask = {.length = sizeof ask,
+             .type = 20,
+             .flags = 0x405,
+             .sequence = 1,
+             .family = AF_INET,
+             .prefix = 32,
+             .index = if_nametoindex("lo"),
+             .size = 8,
+             .kind = 2};
+    /* A header of 16 bytes, and then the error. */
+    int answer[80] = {0};
+    answer[4] = -99;
+    int fd = socket(AF_NETLINK, SOCK_RAW, 0);
     inet_pton(AF_INET, text, &ask.address);
     send(fd, &ask, sizeof ask, 0);
-    recv(fd, &answer, sizeof answer, 0);
+    recv(fd, answer, sizeof answer, 0);
     close(fd);
-    return answer.error.error;
+    return answer[4];
 }
 /* A listener and a datagram socket on an address that comes later. */
 static void later(void) {

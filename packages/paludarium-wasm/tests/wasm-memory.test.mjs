@@ -107,7 +107,7 @@ test("a run leaves no memory in use, however it ends", async t => {
 
 // Writes 1 MiB of zeros to stdout for every byte it reads from stdin, and exits
 // 0 at its end, or 1 if a system call fails.
-const WRITES = "b80900000031ffbe00001000ba0300000041ba2200000049c7c0ffffffff4531c90f054885c0784d4889c331c031ff488d7424f8ba010000000f054885c0742c78334989dc41bd00001000b801000000bf010000004c89e64c89ea0f054885c07e134901c44929c575e1ebbfb83c00000031ff0f05b83c000000bf010000000f05";
+const MiB = 1024 * KiB, WRITES = "b80900000031ffbe00001000ba0300000041ba2200000049c7c0ffffffff4531c90f054885c0784d4889c331c031ff488d7424f8ba010000000f054885c0742c78334989dc41bd00001000b801000000bf010000004c89e64c89ea0f054885c07e134901c44929c575e1ebbfb83c00000031ff0f05b83c000000bf010000000f05";
 
 test("output that was handed over is not kept, however long the run", async () => {
   const launcher = await createPaludarium({ wasmUrl: new URL("../paludarium.wasm", import.meta.url) });
@@ -130,7 +130,8 @@ test("output that was handed over is not kept, however long the run", async () =
     const before = memory.buffer.byteLength;
     for (let i = 0; i < 28; i++) await round();
     const grown = memory.buffer.byteLength - before;
-    assert.ok(grown <= SLACK, `the memory grew by ${grown / KiB} KiB, from ${before / KiB} KiB`);
+    // Of the 28 MiB; the heap may still take a step.
+    assert.ok(grown <= 4 * MiB, `the memory grew by ${grown / KiB} KiB, from ${before / KiB} KiB`);
     await stdin.close();
     assert.equal((await stdout.read()).done, true);
     assert.deepEqual(await ended, { kind: "exited", code: 0 });

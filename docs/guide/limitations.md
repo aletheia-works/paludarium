@@ -1323,9 +1323,10 @@ still follow 7.0 and are moving to master
   an access not aligned, a map the program may not read or write, an
   instruction's fields) have the line alone, as on master; but memory
   passed to a helper with its size is explained as such a pair whatever
-  is wrong with it, a read-only map's value too. Those of what
-  is not verified here yet, such as references, are being added with it.
-  A loop has none either: Linux takes a bounded one
+  is wrong with it, a read-only map's value too. The explanations of
+  refusals not verified here yet, such as those about references, are
+  being added together with their verification. A loop has no explanation
+  either: Linux takes a bounded one
   from the privileged loaders this verifier is for, so master explains
   nothing there, and the refusal here is the emulator's own (above). The
   test machines' 7.0 writes none of it, so the native comparison reads

@@ -2,7 +2,7 @@
 //! Each worker owns its Kernel thread context; no process lock spans CPU/I/O/wait.
 use crate::credentials::TaskIds;
 use crate::scheduling::Wake;
-use crate::sigpending::{Account, Beside, RLIMIT_SIGPENDING, Share, joins};
+use crate::sigpending::{Account, Beside, RLIMIT_SIGPENDING, Share, joins, joins_own};
 use crate::targets::{Sent, Targets, Tif};
 use crate::{
     AltStack, Kernel, Next, SignalAction, SignalInbox, Thread, ThreadState, futex::Futexes, signals,
@@ -1648,14 +1648,19 @@ impl ThreadGroup {
         // Another thread's took one in with its number alone, which its
         // sender could not see here.
         let bare = back.iter().any(|s| matches!(s.share, Share::Bare));
-        // A standard signal sent since is one with it (`legacy_queue`), but
-        // not a timer's; those sent since were compared as they came.
+        // A standard signal sent since is one with it (`legacy_queue`), and a
+        // timer's with that timer's; those sent since were compared as they
+        // came.
         let mut since = Vec::new();
         for mut signal in pending.pending.drain(..) {
             if bare && let Share::Held(_, beside) = &mut signal.share {
                 *beside = Beside::Maybe;
             }
-            if signal.timer.is_some() || !joins(&mut back, &signal) {
+            let joined = match &signal.timer {
+                Some(timer) => joins_own(&mut back, timer),
+                None => joins(&mut back, &signal),
+            };
+            if !joined {
                 since.push(signal);
             }
         }
@@ -3443,13 +3448,16 @@ impl ThreadGroup {
     /// Whether `signal`, just taken, is delivered: not a timer's signal
     /// queued before `timer_settime` set its timer again, nor one of a
     /// deleted timer, which Linux's `posixtimer_deliver_signal` drops as
-    /// `dequeue_signal` takes it, to look for the next one.
+    /// `dequeue_signal` takes it, to look for the next one. The timer's
+    /// overrun is then that signal's.
     pub(crate) fn delivers(&self, signal: &signals::PendingSignal) -> bool {
         signal.timer.is_none_or(|timer| {
-            self.timers
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .is_current(&timer)
+            let mut timers = self.timers.lock().unwrap_or_else(PoisonError::into_inner);
+            let current = timers.is_current(&timer);
+            if current {
+                timers.set_overrun(timer.id, timer.overrun);
+            }
+            current
         })
     }
     /// The signals pending for the whole process, in the order they came
@@ -4980,6 +4988,18 @@ mod exec_thread_tests {
         assert_eq!(group.give_back(&mut local, !0), signals::bit(12));
         let numbers: Vec<_> = waiting().pending.iter().map(|s| s.number).collect();
         assert_eq!(numbers, [12, 10, 10]);
+        // The first timer's comes back as it has expired twice more, and is
+        // still that timer's only one.
+        let first = waiting().pending[1].clone();
+        waiting().pending[1].timer.as_mut().unwrap().overrun = 1;
+        local.pending = vec![first];
+        assert_eq!(group.give_back(&mut local, !0), signals::bit(10));
+        let timers: Vec<_> = waiting()
+            .pending
+            .iter()
+            .filter_map(|s| s.timer.map(|timer| (timer.id, timer.overrun)))
+            .collect();
+        assert_eq!(timers, [(1, 2), (2, 0)]);
     }
 
     fn group() -> ThreadGroup {

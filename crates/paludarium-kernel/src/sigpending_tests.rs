@@ -138,6 +138,80 @@ fn a_timers_signal_replaces_one_without_its_siginfo() {
     assert_eq!(left, [(RT, -1), (12, 0), (10, 0), (RT, -2), (10, -2)]);
 }
 
+/// `directed_timers`: a timer's signal for the thread alone waits beside any
+/// other of its number, but for one with its number alone and for its own.
+#[test]
+fn a_timers_signal_for_a_thread_is_one_with_its_own_only() {
+    let timer = |id, overrun, seq| PendingSignal {
+        timer: Some(crate::signals::TimerSignal {
+            id,
+            overrun,
+            value: 0,
+            seq,
+            periodic: true,
+        }),
+        ..PendingSignal::thread(10, crate::signals::SI_TIMER)
+    };
+    let bare = PendingSignal {
+        share: Share::Bare,
+        ..PendingSignal::thread(10, 0)
+    };
+    let inbox = SignalInbox::default();
+    let mut state = ThreadState {
+        signal_mask: !0,
+        ..ThreadState::default()
+    };
+    let left = |state: &ThreadState| -> Vec<_> {
+        let of = |s: &PendingSignal| (s.code, s.timer.map(|t| (t.id, t.overrun)));
+        state.pending.iter().map(of).collect()
+    };
+    signals::queue(&mut state, bare);
+    inbox.send_timer(timer(1, 0, 0), true);
+    inbox.drain(&mut state);
+    assert_eq!(left(&state), [(-2, Some((1, 0)))]);
+    inbox.send_timer(timer(2, 0, 0), true);
+    inbox.send_timer(timer(1, 3, 0), true);
+    inbox.drain(&mut state);
+    assert_eq!(left(&state), [(-2, Some((1, 4))), (-2, Some((2, 0)))]);
+    // Set again, it counts from there.
+    inbox.send_timer(timer(1, 1, 1), true);
+    inbox.drain(&mut state);
+    assert_eq!(left(&state), [(-2, Some((1, 1))), (-2, Some((2, 0)))]);
+    // A signal with its siginfo stays.
+    state.pending = vec![PendingSignal::thread(10, -6)];
+    inbox.send_timer(timer(1, 0, 1), true);
+    inbox.drain(&mut state);
+    assert_eq!(left(&state), [(-6, None), (-2, Some((1, 0)))]);
+}
+
+/// A signal sent while its thread has one of the number is one with that,
+/// though the thread takes it before it looks for more.
+#[test]
+fn a_signal_sent_beside_one_taken_in_never_comes() {
+    let (counts, task, account) = task(Vec::new(), 1);
+    let inbox = SignalInbox::default();
+    inbox.count_in(account);
+    let mut state = ThreadState {
+        signal_mask: !0,
+        counted: Counted::new(&task),
+        seat: crate::targets::Seat::Thread(Arc::clone(inbox.tif())),
+        ..ThreadState::default()
+    };
+    let send = |number, code| inbox.send_pending(PendingSignal::thread(number, code));
+    send(10, -6).unwrap();
+    inbox.drain(&mut state);
+    send(10, -6).unwrap();
+    signals::take_pending(&mut state, 0);
+    send(RT, -6).unwrap();
+    inbox.drain(&mut state);
+    let left: Vec<_> = state.pending.iter().map(|s| s.number).collect();
+    assert_eq!((left, counts.signals_of(USER)), (vec![RT], 1));
+    // Taken, the next one comes.
+    send(10, -6).unwrap();
+    inbox.drain(&mut state);
+    assert_eq!(state.pending.len(), 2);
+}
+
 /// `at_limit`, `two_kills`: an inbox counts what it queues, its thread keeps
 /// the count while the signal is pending, and taking it gives it back.
 #[test]

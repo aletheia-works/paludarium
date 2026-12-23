@@ -371,6 +371,20 @@ pub(crate) struct TimerSignal {
     /// `it_sig_periodic`): only such a signal is kept aside while ignored.
     pub periodic: bool,
 }
+impl TimerSignal {
+    /// Its timer expired once more, as `later` says, while it waits: a timer
+    /// has one signal, which counts that as an overrun, or has the later
+    /// setting's alone if the timer was set again since.
+    pub(crate) fn expire_again(&mut self, later: &Self) {
+        self.overrun = if self.seq == later.seq {
+            self.overrun.saturating_add(later.overrun).saturating_add(1)
+        } else {
+            later.overrun
+        };
+        self.seq = later.seq;
+        self.periodic = later.periodic;
+    }
+}
 /// `si_code` of a signal from a POSIX timer.
 pub(crate) const SI_TIMER: i32 = -2;
 /// `si_code` of a signal from `tkill` or `tgkill`.
@@ -519,8 +533,13 @@ pub(crate) fn queue(process: &mut ThreadState, signal: PendingSignal) {
         process.pending.retain(|s| s.number != 18);
         refresh_own(process);
     }
-    // Standard signals coalesce; each real-time number retains FIFO order.
-    if crate::sigpending::joins(&mut process.pending, &signal) {
+    // Standard signals coalesce; each real-time number retains FIFO order. A
+    // timer's is one with no signal but its own.
+    let joined = match &signal.timer {
+        Some(timer) => crate::sigpending::joins_own(&mut process.pending, timer),
+        None => crate::sigpending::joins(&mut process.pending, &signal),
+    };
+    if joined {
         return;
     }
     let mut signal = signal;
@@ -536,7 +555,9 @@ pub(crate) fn queue(process: &mut ThreadState, signal: PendingSignal) {
     if !signal.counted && wakes(process, &signal) {
         process.arrivals = process.arrivals.wrapping_add(1);
     }
+    let from = process.pending.len();
     process.pending.push(signal);
+    crate::sigpending::replace_bare(&mut process.pending, from);
 }
 /// Sends `process`'s own thread SIGPIPE, as `send_sig` to `current` does.
 pub(crate) fn broken_pipe(process: &mut ThreadState) {

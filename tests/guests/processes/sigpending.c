@@ -185,6 +185,16 @@ static int mk(timer_t *t, int notify, int n) {
     *t = (timer_t)(long)id;
     return r ? errno : 0;
 }
+/* A timer whose signal is for the calling thread alone. */
+static timer_t directed(int n) {
+    struct sigevent e = {.sigev_notify = SIGEV_THREAD_ID, .sigev_signo = n};
+    /* sigev_notify_thread_id, which not every C library names. */
+    int tid = syscall(SYS_gettid);
+    memcpy((char *)&e + 16, &tid, sizeof tid);
+    int id = -1;
+    if (syscall(SYS_timer_create, CLOCK_MONOTONIC, &e, &id)) printf("directed=%s ", en(errno));
+    return (timer_t)(long)id;
+}
 static int idof(timer_t t) {
     return (int)(long)t;
 }
@@ -449,6 +459,54 @@ CASE(timer_after_bare) {
         arm(t);
         for (int j = 0; j < 2; j++) take(n[i]);
         timer_delete(t);
+    }
+}
+/* So does one for a thread, and it waits beside any other. */
+CASE(directed_timers) {
+    become(u);
+    block();
+    int n[] = {SIGUSR1, RT + 1};
+    for (int i = 0; i < 2; i++) {
+        siglimit(0, 100, 100);
+        timer_t t[2] = {directed(n[i]), directed(n[i])};
+        siglimit(0, 1, 100);
+        printf("bare:%d ", raw(n[i], n[i] == SIGUSR1 ? SI_QUEUE : SI_USER, 1));
+        arm(t[0]);
+        for (int j = 0; j < 2; j++) take(n[i]);
+        siglimit(0, 100, 100);
+        printf("sent:%d ", raw(n[i], SI_QUEUE, 1));
+        arm(t[0]);
+        arm(t[1]);
+        printf("q=%d ", sigq());
+        for (int j = 0; j < 4; j++) take(n[i]);
+        for (int j = 0; j < 2; j++) syscall(SYS_timer_delete, idof(t[j]));
+    }
+}
+/* A waiting signal of a timer that is set again counts the overruns of the
+   new setting alone. */
+CASE(timer_set_again) {
+    become(u);
+    block();
+    for (int i = 0; i < 2; i++) {
+        timer_t t;
+        if (i)
+            t = directed(SIGUSR1);
+        else
+            mk(&t, SIGEV_SIGNAL, SIGUSR1);
+        struct itimerspec often = {.it_value = {0, 1000000}, .it_interval = {0, 1000000}};
+        syscall(SYS_timer_settime, idof(t), 0, &often, 0);
+        usleep(50000);
+        arm(t);
+        sigset_t s;
+        sigemptyset(&s);
+        sigaddset(&s, SIGUSR1);
+        siginfo_t info;
+        struct timespec z = {0, 0};
+        int r = sigtimedwait(&s, &info, &z);
+        printf("%d code=%d overrun=%d,%ld ", r, info.si_code, info.si_overrun,
+               syscall(SYS_timer_getoverrun, idof(t)));
+        take(SIGUSR1);
+        syscall(SYS_timer_delete, idof(t));
     }
 }
 CASE(child) {
@@ -1031,7 +1089,9 @@ static const struct row {
                    {"timer_thread_and_user", timer_thread_and_user},
                    {"timer_exec_pending", timer_exec_pending},
                    {"timers_beside_handler", timers_beside_handler},
-                   {"timer_after_bare", timer_after_bare}},
+                   {"timer_after_bare", timer_after_bare},
+                   {"directed_timers", directed_timers},
+                   {"timer_set_again", timer_set_again}},
   namespaces[] = {{"ns_inside", ns_inside}, {"ns_outside_sees", ns_outside_sees}, {"ns_root_made", ns_root_made}};
 #define MODE(name, rows, uid) {name, rows, sizeof rows / sizeof *rows, uid}
 static const struct {

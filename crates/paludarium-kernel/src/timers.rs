@@ -408,13 +408,19 @@ impl Timers {
                 });
                 continue;
             }
+            let signal = TimerSignal {
+                id,
+                overrun: missed,
+                value: timer.value,
+                seq: timer.seq,
+                periodic: timer.interval != 0,
+            };
             if let Some(queued) = pending
                 .pending
                 .iter_mut()
                 .find_map(|s| s.timer.as_mut().filter(|t| t.id == id))
             {
-                queued.overrun = queued.overrun.saturating_add(missed).saturating_add(1);
-                queued.seq = timer.seq;
+                queued.expire_again(&signal);
                 timer.overrun = queued.overrun;
                 continue;
             }
@@ -428,13 +434,7 @@ impl Timers {
             }
             timer.overrun = missed;
             pending.pending.push(PendingSignal {
-                timer: Some(TimerSignal {
-                    id,
-                    overrun: missed,
-                    value: timer.value,
-                    seq: timer.seq,
-                    periodic: timer.interval != 0,
-                }),
+                timer: Some(signal),
                 share: share(id),
                 ..PendingSignal::user(number, SI_TIMER)
             });

@@ -13,7 +13,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use paludarium_types::Errno;
 
 use crate::nproc::{Charge, Counted, SignalCharge};
-use crate::signals::PendingSignal;
+use crate::signals::{PendingSignal, TimerSignal};
 
 /// `RLIMIT_SIGPENDING`'s number.
 pub(crate) const RLIMIT_SIGPENDING: usize = 11;
@@ -148,19 +148,33 @@ pub(crate) fn joins(pending: &mut Vec<PendingSignal>, signal: &PendingSignal) ->
     false
 }
 
-/// The signals a timer queued among the process's `pending` from index `from`
-/// on take the place of those that have only their number, whichever that is:
-/// it is one with no other signal. Done once they were counted, as it moves
-/// them.
+/// Whether the signal of `timer` is one with its last, which waits among
+/// `pending`: that one then says so ([`TimerSignal::expire_again`]).
+pub(crate) fn joins_own(pending: &mut [PendingSignal], timer: &TimerSignal) -> bool {
+    let last = pending
+        .iter_mut()
+        .filter_map(|s| s.timer.as_mut())
+        .find(|last| last.id == timer.id);
+    if let Some(last) = last {
+        last.expire_again(timer);
+        return true;
+    }
+    false
+}
+
+/// The signals a timer queued among `pending` from index `from` on take the
+/// place of those with the same receiver that have only their number,
+/// whichever that is: it is one with no other signal. Done once they were
+/// counted, as it moves them.
 pub(crate) fn replace_bare(pending: &mut Vec<PendingSignal>, from: usize) {
-    let sent = pending[from..]
+    let sent: Vec<_> = pending[from..]
         .iter()
         .filter(|s| s.timer.is_some())
-        .fold(0, |set, s| set | crate::signals::bit(s.number));
-    if sent != 0 {
-        pending.retain(|s| {
-            !matches!(s.share, Share::Bare) || sent & crate::signals::bit(s.number) == 0
-        });
+        .map(|s| (s.number, s.target))
+        .collect();
+    if !sent.is_empty() {
+        pending
+            .retain(|s| !matches!(s.share, Share::Bare) || !sent.contains(&(s.number, s.target)));
     }
 }
 

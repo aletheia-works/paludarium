@@ -269,13 +269,7 @@ impl SignalInbox {
             .iter_mut()
             .find_map(|s| s.timer.as_mut().filter(|t| t.id == timer.id))
         {
-            queued.overrun = queued
-                .overrun
-                .saturating_add(timer.overrun)
-                .saturating_add(1);
-            // Stamped with the timer's setting again, as Linux's
-            // `posixtimer_send_sigqueue` does for one already pending.
-            queued.seq = timer.seq;
+            queued.expire_again(&timer);
             return Some((timer.id, queued.overrun));
         }
         if !queue_it {
@@ -339,12 +333,16 @@ impl SignalInbox {
         }
         let mut signal = signal;
         let target = signal.target;
-        // One its thread took in and did not take yet is dropped as it is
-        // drained.
-        let waiting = target == signals::PendingTarget::Thread && self.tif.holds(number);
-        if let Some(receiver) = receiver
-            && !waiting
+        // One its thread took in and did not take yet: this is one with it.
+        // SIGCONT and the stop signals still go to the thread, as each takes
+        // away the other, which the thread may not have seen.
+        if target == signals::PendingTarget::Thread
+            && !matches!(number, 18..=22)
+            && self.tif.holds(number)
         {
+            return Ok(false);
+        }
+        if let Some(receiver) = receiver {
             receiver.account().queue(&mut signal)?;
         }
         if joins(&mut queue, &signal) {

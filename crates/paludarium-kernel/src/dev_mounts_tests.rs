@@ -507,53 +507,72 @@ fn an_empty_path_finds_the_directories_of_proc() {
     }
 }
 
-/// The same of a sysfs on such a `/dev`: its root's, and not that of the
-/// kernel's `/dev`.
+/// The same of a mount on such a `/dev`, of sysfs or another of devtmpfs:
+/// what it shows there, and not what the kernel's `/dev` has.
 #[test]
-fn an_empty_path_keeps_to_a_sysfs_on_dev() {
+fn an_empty_path_keeps_to_a_mount_on_dev() {
     const CHDIR: u64 = 80;
     const PIVOT_ROOT: u64 = 155;
     const NEWFSTATAT: u64 = 262;
     const STATX: u64 = 332;
     const EMPTY_PATH: u64 = 0x1000;
-    let mut e = made();
-    for (kind, at) in [("tmpfs", "/tmp/d"), ("sysfs", "/tmp/d/dev")] {
-        let (none, at, kind) = (e.put(0, "none"), e.put(1, at), e.put(2, kind));
-        assert_eq!(e.call(MOUNT, [none, at, kind, 0, 0]), 0);
-        for dir in ["/tmp/d/dev", "/tmp/d/old"] {
-            e.on(MKDIR, dir, [0o755, 0]);
+    for (kind, at) in [
+        ("sysfs", "/dev"),
+        ("devtmpfs", "/dev"),
+        ("devtmpfs", "/dev/pts"),
+        ("devtmpfs", "/dev/shm"),
+        ("devtmpfs", "/dev/mqueue"),
+    ] {
+        let mut e = made();
+        for (kind, at) in [("tmpfs", "/tmp/d"), (kind, "/tmp/d/dev")] {
+            let (none, at, kind) = (e.put(0, "none"), e.put(1, at), e.put(2, kind));
+            assert_eq!(e.call(MOUNT, [none, at, kind, 0, 0]), 0);
+            for dir in ["/tmp/d/dev", "/tmp/d/old"] {
+                e.on(MKDIR, dir, [0o755, 0]);
+            }
         }
+        assert_eq!(e.on(CHDIR, &format!("/tmp/d{at}"), [0, 0]), 0);
+        // The device, inode and links, then what `statx` gives of them.
+        let status = |e: &mut Env| {
+            let word = |e: &Env, at| e.m.read_u64(GuestAddr(OUT + at)).unwrap();
+            let empty = e.put(0, "");
+            assert_eq!(e.call(NEWFSTATAT, [FDCWD, empty, OUT, EMPTY_PATH, 0]), 0);
+            let by_fstatat = [0, 8, 16].map(|at| word(e, at));
+            assert_eq!(e.call(STATX, [FDCWD, empty, EMPTY_PATH, 0x7ff, OUT]), 0);
+            let by_statx = [word(e, 32), u64::from(word(e, 16) as u32)];
+            assert_eq!(by_statx, by_fstatat[1..]);
+            by_fstatat
+        };
+        let before = status(&mut e);
+        assert_eq!(e.two(PIVOT_ROOT, "/tmp/d", "/tmp/d/old"), 0);
+        assert_eq!(status(&mut e), before, "{kind} {at}");
     }
-    assert_eq!(e.on(CHDIR, "/tmp/d/dev", [0, 0]), 0);
-    // The device, inode and links, then what `statx` gives of them.
-    let status = |e: &mut Env| {
-        let word = |e: &Env, at| e.m.read_u64(GuestAddr(OUT + at)).unwrap();
-        let empty = e.put(0, "");
-        assert_eq!(e.call(NEWFSTATAT, [FDCWD, empty, OUT, EMPTY_PATH, 0]), 0);
-        let by_fstatat = [0, 8, 16].map(|at| word(e, at));
-        assert_eq!(e.call(STATX, [FDCWD, empty, EMPTY_PATH, 0x7ff, OUT]), 0);
-        let by_statx = [word(e, 32), u64::from(word(e, 16) as u32)];
-        assert_eq!(by_statx, by_fstatat[1..]);
-        by_fstatat
-    };
-    let before = status(&mut e);
-    assert_eq!(e.two(PIVOT_ROOT, "/tmp/d", "/tmp/d/old"), 0);
-    assert_eq!(status(&mut e), before);
 }
 
-/// The kernel's own `/dev` as the working directory has by an empty path what
-/// `.` gives, though the file system below has a directory of that name.
+/// `/dev` and what is in it, the kernel's own and another mount's, have as the
+/// working directory by an empty path what `.` gives, though the file system
+/// below has a directory of that name.
 #[test]
-fn an_empty_path_in_dev_is_the_kernels() {
+fn an_empty_path_in_dev_is_what_the_mount_shows() {
     const CHDIR: u64 = 80;
     const NEWFSTATAT: u64 = 262;
+    const STATX: u64 = 332;
     let mut e = made();
-    assert_eq!(e.on(CHDIR, "/dev", [0, 0]), 0);
-    let [dot, empty] = [(".", 0), ("", 0x1000)].map(|(path, flags)| {
-        let path = e.put(0, path);
-        assert_eq!(e.call(NEWFSTATAT, [FDCWD, path, OUT, flags, 0]), 0);
-        // The device, inode, links, mode and size.
-        [0, 8, 16, 24, 48].map(|at| e.m.read_u64(GuestAddr(OUT + at)).unwrap())
-    });
-    assert_eq!(empty, dot);
+    assert_eq!(devtmpfs(&mut e, "/tmp/d"), 0);
+    for top in ["/dev", "/tmp/d"] {
+        for name in ["", "/pts", "/shm", "/mqueue"] {
+            let at = format!("{top}{name}");
+            assert_eq!(e.on(CHDIR, &at, [0, 0]), 0, "{at}");
+            let [dot, empty] = [(".", 0), ("", 0x1000)].map(|(path, flags)| {
+                let path = e.put(0, path);
+                assert_eq!(e.call(NEWFSTATAT, [FDCWD, path, OUT, flags, 0]), 0);
+                // The device, inode, links, mode and size.
+                let stat = [0, 8, 16, 24, 48].map(|at| e.m.read_u64(GuestAddr(OUT + at)).unwrap());
+                assert_eq!(e.call(STATX, [FDCWD, path, flags, 0x7ff, OUT]), 0);
+                (stat, e.m.read_u64(GuestAddr(OUT + 32)).unwrap())
+            });
+            assert_eq!(empty, dot, "{at}");
+            assert_eq!(dot.1, dot.0[1], "{at}");
+        }
+    }
 }

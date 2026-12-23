@@ -85,7 +85,7 @@ static void dev(const char *label, DIR *dir, const char *at) {
 /* An ordinary directory "dev" of a tmpfs that `pivot_root` makes the root,
    as the working directory, by an empty path: its own size and link count,
    and the inode it had before. */
-static void ordinary_dev(int sysfs) {
+static void ordinary_dev(const char *type, const char *in) {
     char root[] = "/tmp/directory-sizes-root-XXXXXX";
     struct stat before, after;
     if (!mkdtemp(root) || mount("none", root, "tmpfs", 0, NULL) || chdir(root)) {
@@ -95,11 +95,11 @@ static void ordinary_dev(int sysfs) {
     mkdir("old", 0755);
     mkdir("dev", 0755);
     mkdir("dev/one", 0755);
-    if (sysfs && mount("none", "dev", "sysfs", 0, NULL)) {
-        printf("sysfs: %d\n", errno);
+    if (type && mount("none", "dev", type, 0, NULL)) {
+        printf("%s: %d\n", type, errno);
         return;
     }
-    if (stat("dev", &before) || syscall(SYS_pivot_root, ".", "old") || chdir("dev")) {
+    if (stat(in, &before) || syscall(SYS_pivot_root, ".", "old") || chdir(in)) {
         printf("pivot: %d\n", errno);
         return;
     }
@@ -111,8 +111,11 @@ static void ordinary_dev(int sysfs) {
     memcpy(&links, extended + 16, sizeof links);
     memcpy(&inode, extended + 32, sizeof inode);
     memcpy(&size, extended + 40, sizeof size);
-    if (sysfs) {
-        printf("sysfs on dev errno=%d same=%d, statx errno=%d same=%d\n", found,
+    char covered[64];
+    snprintf(covered, sizeof covered, "/old%s", root);
+    printf("its directory removed errno=%d\n", failed(rmdir(covered)));
+    if (type) {
+        printf("%s on dev, %s errno=%d same=%d, statx errno=%d same=%d\n", type, in, found,
                after.st_ino == before.st_ino && after.st_dev == before.st_dev &&
                    after.st_mode == before.st_mode && after.st_nlink == before.st_nlink,
                extended_found, inode == before.st_ino && links == before.st_nlink);
@@ -122,27 +125,24 @@ static void ordinary_dev(int sysfs) {
            after.st_ino == before.st_ino && after.st_dev == before.st_dev);
     printf("ordinary dev statx errno=%d size=%llu nlink=%u same=%d\n", extended_found, size, links,
            inode == before.st_ino);
-    char covered[64];
-    snprintf(covered, sizeof covered, "/old%s", root);
-    rmdir(covered);
 }
 
 /* Whether a working directory of the kernel's has by an empty path what "."
    gives. */
-static void empty_path(const char *path) {
+static void empty_path(const char *label, const char *path) {
     struct stat dot, here = {0};
     char extended[256] = {0};
     unsigned links;
     unsigned long long inode;
     if (chdir(path) || stat(".", &dot)) {
-        printf("%s errno=%d\n", path, errno);
+        printf("%s errno=%d\n", label, errno);
         return;
     }
     int found = failed(fstatat(AT_FDCWD, "", &here, AT_EMPTY_PATH));
     int extended_found = failed(syscall(SYS_statx, AT_FDCWD, "", AT_EMPTY_PATH, 0x7ff, extended));
     memcpy(&links, extended + 16, sizeof links);
     memcpy(&inode, extended + 32, sizeof inode);
-    printf("%s by an empty path errno=%d same=%d, statx errno=%d same=%d\n", path, found,
+    printf("%s by an empty path errno=%d same=%d, statx errno=%d same=%d\n", label, found,
            here.st_dev == dot.st_dev && here.st_ino == dot.st_ino && here.st_mode == dot.st_mode &&
                here.st_nlink == dot.st_nlink,
            extended_found, inode == dot.st_ino && links == dot.st_nlink);
@@ -241,22 +241,33 @@ int main(void) {
     unlink(file);
     rmdir(directory);
     dev("at last", devices, other);
+    const char *held[] = {"pts", "shm", "mqueue"};
+    for (int i = 0; i < 3; i++) {
+        char below[80], label[80];
+        snprintf(below, sizeof below, "%s/%s", other, held[i]);
+        snprintf(label, sizeof label, "%s of another mount", held[i]);
+        empty_path(label, below);
+    }
     if (chdir("/")) return 6;
     umount2(other, MNT_DETACH);
     rmdir(other);
     const char *kernels[] = {"/proc",         "/proc/sys", "/proc/sys/kernel", "/proc/self",
                              "/proc/self/fd", "/sys",      "/sys/kernel"};
-    for (int i = 0; i < 7; i++) empty_path(kernels[i]);
+    for (int i = 0; i < 7; i++) empty_path(kernels[i], kernels[i]);
     if (chdir("/")) return 7;
     fflush(stdout);
-    pid_t child = fork();
-    if (child == 0) {
-        if (unshare(CLONE_NEWNS)) _exit(1);
-        ordinary_dev(1);
-        fflush(stdout);
-        _exit(0);
+    const char *mounts[][2] = {{"sysfs", "dev"},        {"devtmpfs", "dev"},       {"devtmpfs", "dev/pts"},
+                               {"devtmpfs", "dev/shm"}, {"devtmpfs", "dev/mqueue"}};
+    for (int i = 0; i < 5; i++) {
+        pid_t child = fork();
+        if (child == 0) {
+            if (unshare(CLONE_NEWNS)) _exit(1);
+            ordinary_dev(mounts[i][0], mounts[i][1]);
+            fflush(stdout);
+            _exit(0);
+        }
+        waitpid(child, NULL, 0);
     }
-    waitpid(child, NULL, 0);
-    ordinary_dev(0);
+    ordinary_dev(NULL, "dev");
     return 0;
 }

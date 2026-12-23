@@ -1988,14 +1988,7 @@ impl Files {
             crate::proc_mounts::enter(crate::proc_mounts::View::of(at.instance, at.kept.as_ref()));
         };
         let mut at = namespaced.generated_in(&root, p, follow)?;
-        // A name in `/dev` that is no node of the kernel's, on a mount whose
-        // file system holds them: the walk finds it there, as in any other.
-        if at.backed && dev_held(&at.file) {
-            return None;
-        }
-        // Nor has the kernel any of sysfs's names by their paths: the walk
-        // finds each in the mount it reached.
-        if at.file == b"/sys" || at.file.starts_with(b"/sys/") {
+        if held_by_mount(&at) {
             return None;
         }
         // A walk through a proc file system `mount` made shows its view.
@@ -3587,6 +3580,13 @@ fn dev_mount_point(file: &[u8]) -> bool {
 /// kernel's: devtmpfs's file system holds it ([`Files::dev_names`]).
 fn dev_held(file: &[u8]) -> bool {
     dev_added(file) || dev_mount_point(file)
+}
+/// Whether the file system of the mount `at` is on holds the file there, so
+/// that a walk finds it in the mount, and the kernel has none by its path: a
+/// name in `/dev` that is no node of the kernel's, where the file system
+/// holds those, and each of a sysfs.
+fn held_by_mount(at: &paludarium_vfs::GeneratedAt) -> bool {
+    at.backed && dev_held(&at.file) || at.file == b"/sys" || at.file.starts_with(b"/sys/")
 }
 /// What a mount of devtmpfs away from the kernel's own `/dev` has behind
 /// it.
@@ -8188,11 +8188,9 @@ const STATX_ATTR_KNOWN: u64 = 0x1000 | STATX_ATTR_MOUNT_ROOT | 0x0010_0000 | 0x0
 /// `/dev` of its own, whose removal leaves none.
 fn cwd_stat(c: &Context<'_>, cwd: &[u8]) -> Result<FileStat, Errno> {
     let (namespaced, root) = (c.files.namespaced(), c.files.root());
-    // A sysfs's own files, on whatever it is mounted, are the mount's: the
-    // kernel has none of them by their paths.
     let kernels = namespaced
         .generated_mount_in(&root, cwd, true)
-        .is_some_and(|at| at.file != b"/sys" && !at.file.starts_with(b"/sys/"));
+        .is_some_and(|at| !held_by_mount(&at));
     if !kernels {
         let found = c.files.fs().metadata(cwd, true);
         if found.is_ok() || generated_mount_at(&namespaced, &root, cwd).is_none() {

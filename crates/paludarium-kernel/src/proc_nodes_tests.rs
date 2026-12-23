@@ -238,6 +238,52 @@ fn a_proc_with_only_the_processes_has_no_closed_directory() {
     assert_eq!(e.on(LSTAT, "/tmp/s/sysvipc/msg", [OUT, 0]), -2);
     assert_eq!(e.on(LSTAT, "/proc/sysvipc/msg", [OUT, 0]), EACCES);
 }
+/// A `/proc` with only the processes has nothing else for any call.
+#[test]
+fn a_proc_with_only_the_processes_has_no_other_file() {
+    const O_PATH: u64 = 0o10_000_000;
+    let mut e = Env::new();
+    assert_eq!(e.on(MKDIR, "/tmp/s", [0o755, 0]), 0);
+    let (kind, place, options) = (e.put(4, "proc"), e.put(5, "/tmp/s"), e.put(6, "subset=pid"));
+    assert_eq!(e.call(MOUNT, [kind, place, kind, 0, options]), 0);
+    let calls = [
+        ("open", OPEN, [0, 0]),
+        ("open O_PATH", OPEN, [O_PATH, 0]),
+        ("open O_CREAT", OPEN, [0o100, 0]),
+        ("access", 21, [0, 0]),
+        ("truncate", 76, [0, 0]),
+        ("chdir", 80, [0, 0]),
+        ("readlink", 89, [OUT, 64]),
+        ("chmod", CHMOD, [0o600, 0]),
+        ("chown", CHOWN, [1, 1]),
+        ("utime", 132, [0, 0]),
+        ("statfs", 137, [OUT, 0]),
+        ("chroot", 161, [0, 0]),
+        ("listxattr", 194, [0, 0]),
+    ];
+    let names = [
+        "sysvipc/msg",
+        "sysvipc",
+        "uptime",
+        "sys",
+        "sys/kernel/ostype",
+        "mounts",
+        "net",
+    ];
+    let mut found = Vec::new();
+    for name in names {
+        let path = format!("/tmp/s/{name}");
+        for (what, number, args) in calls {
+            let result = e.on(number, &path, args);
+            if result != -2 {
+                found.push((name, what, result));
+            }
+        }
+    }
+    assert_eq!(found, []);
+    assert!(e.on(OPEN, "/tmp/s/self/status", [0, 0]) >= 0);
+    assert!(e.on(OPEN, "/proc/uptime", [0, 0]) >= 0);
+}
 #[test]
 fn a_change_through_the_link_of_an_open_file_of_proc_net_is_that_files() {
     let mut e = Env::new();

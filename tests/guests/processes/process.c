@@ -43553,6 +43553,24 @@ static int proc_modes_reached_case(void) {
     printf(" chmod=%d\n", procm_result(chmod(dir, 0700)));
     snprintf(path, sizeof path, "%s/sysvipc/msg", b);
     pmode_nobody("subset", path, AT_FDCWD, path);
+    static const char *absent[] = {"sysvipc", "uptime", "sys", "sys/kernel/ostype", "mounts", "net"};
+    for (int i = 0; i < 6; i++) {
+        char to[64];
+        struct statfs fs;
+        snprintf(path, sizeof path, "%s/%s", b, absent[i]);
+        printf("%s: open=%d", absent[i], procm_result(open(path, O_RDONLY) < 0));
+        printf(" path=%d", procm_result(open(path, O_PATH) < 0));
+        printf(" create=%d", procm_result(open(path, O_CREAT, 0600) < 0));
+        printf(" access=%d", procm_result(access(path, F_OK)));
+        printf(" link=%d", procm_result(readlink(path, to, sizeof to) < 0));
+        printf(" truncate=%d", procm_result(truncate(path, 0)));
+        printf(" chdir=%d", procm_result(chdir(path)));
+        printf(" chmod=%d", procm_result(chmod(path, 0600)));
+        printf(" chown=%d", procm_result(chown(path, 1, 1)));
+        printf(" times=%d", procm_result(utimensat(AT_FDCWD, path, NULL, 0)));
+        printf(" statfs=%d", procm_result(statfs(path, &fs)));
+        printf(" xattr=%d\n", procm_result(listxattr(path, NULL, 0) < 0));
+    }
     printf("umount=%d\n", procm_result(umount2(b, 0)));
     /* Bind mounts, with the modes changed after them. */
     printf("chmod=%d", procm_result(chmod(file, 0600)));

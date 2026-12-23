@@ -4088,6 +4088,9 @@ fn read_link(c: &mut Context<'_>, p: Vec<u8>) -> Result<Vec<u8>, Errno> {
     // entry of its `fd` to a descriptor's file.
     let p = generated_dots(c, &p)?;
     let p = crate::devices::through_link(&p).unwrap_or(p);
+    if outside_subset(c, &p) {
+        return Err(Errno::ENOENT);
+    }
     generated_directories_on_the_way(c, &p, true)?;
     Ok(if p == b"/proc/self" {
         // Its number where the reader's `/proc` shows it; none outside the
@@ -13054,6 +13057,9 @@ fn open_path(
     }
     if let Some(target) = crate::devices::through_link(p) {
         return open_path(c, &target, flags, mode);
+    }
+    if outside_subset(c, p) {
+        return Err(Errno::ENOENT);
     }
     generated_directories_on_the_way(c, p, flags & O_CREAT == 0)?;
     if flags & (O_PATH | O_NOFOLLOW) == O_PATH | O_NOFOLLOW

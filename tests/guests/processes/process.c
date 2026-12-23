@@ -58537,14 +58537,19 @@ int main(int argc, char **argv) {
         }
         int status = 0;
         errno = 0;
-        long waited = waitpid(pid, &status, 0);
-        printf("autoreap-plain-wait=%ld errno=%d\n", waited == pid ? 0 : waited, errno);
-        result("autoreap-lives", waitpid(pid, &status, __WALL | WNOHANG));
+        long plain = waitpid(pid, &status, 0);
+        int plain_errno = errno;
+        long lives = waitpid(pid, &status, __WALL | WNOHANG);
         close(waited_for[0]);
         close(waited_for[1]);
         errno = 0;
-        waited = waitpid(pid, &status, __WALL);
-        printf("autoreap-wait=%ld errno=%d\n", waited == pid ? 0 : waited, errno);
+        long waited = waitpid(pid, &status, __WALL);
+        int waited_errno = errno;
+        /* Printed once the child has exited, after its own line. A PID
+           found shows as 0. */
+        printf("autoreap-plain-wait=%ld errno=%d\n", plain > 0 ? 0 : plain, plain_errno);
+        result("autoreap-lives", lives);
+        printf("autoreap-wait=%ld errno=%d\n", waited > 0 ? 0 : waited, waited_errno);
         sigpending(&pending);
         result("autoreap-sigchld", sigismember(&pending, SIGCHLD));
         sigprocmask(SIG_UNBLOCK, &chld, NULL);

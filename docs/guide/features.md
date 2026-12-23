@@ -10512,7 +10512,7 @@ IPv4 address or an IPv6 one (`[::1]`), each with a port or for every port
     `IPV6_UNICAST_HOPS`, `IPV6_MINHOPCOUNT`, `IPV6_TCLASS`,
     `IPV6_RECVHOPLIMIT`, `IPV6_RECVTCLASS`, `IPV6_RECVPKTINFO`,
     `IPV6_RECVORIGDSTADDR`, `IPV6_RECVERR`, `IPV6_RECVERR_RFC4884` and
-    `IPV6_V6ONLY`, with Linux's
+    `IPV6_V6ONLY`, the path MTU options below, with Linux's
     defaults and range
     checks: `IP_TTL` takes -1 (the namespace's `ip_default_ttl`, which it
     then reads) or 1 to 255, of one byte too; `IPV6_UNICAST_HOPS` takes -1
@@ -10572,7 +10572,8 @@ IPv4 address or an IPv6 one (`[::1]`), each with a port or for every port
     it never comes. A socket connected elsewhere takes none. A datagram
     too long for any packet (past 65,507 bytes to an IPv4 address, up to
     65,535; past 65,527 to an IPv6 one) queues a local `EMSGSIZE` with the
-    MTU of the route's device (at most 65,535 for IPv4), which is no
+    MTU of the route's device (at most 65,535 for IPv4), as does one longer
+    than the path MTU options let it be, which is no
     pending error (`ip_local_error`,
     `ipv6_local_error`). A receive with `MSG_ERRQUEUE`, of TCP too, takes
     the first queued error, or is `EAGAIN` at once: as much as the ICMP
@@ -10988,13 +10989,27 @@ one only with an `--allow-net`.
   ICMP answer reaches a socket connected there: its next send or receive
   is `ECONNREFUSED`, once, as `SO_ERROR` and `POLLERR` show. A datagram to
   port 53 that no guest socket takes goes to the DNS stub, as before.
+- **Path MTU**: `IP_MTU_DISCOVER` and `IPV6_MTU_DISCOVER` take
+  `IP_PMTUDISC_DONT` to `IP_PMTUDISC_OMIT`. With `DO`, `PROBE` and
+  `INTERFACE` a datagram longer than one packet of its device's MTU is
+  `EMSGSIZE`, as is any IPv6 one with `IPV6_DONTFRAG`, of the socket or of
+  a `sendmsg`'s control message; with the others it goes in fragments.
+  `IPV6_MTU` (0, or 1280 and more) makes the packets of IPv6 datagrams
+  shorter. An IPv4 packet that a socket filter or a transmit stamp shows
+  has the don't fragment bit as Linux sets it: a datagram's with `DO` and
+  `PROBE`, and with `WANT` where it goes in one packet; a TCP segment's
+  with `DO` and `WANT`; a SYN-ACK's always. A segment with it, or a
+  datagram that may not be fragmented, has an ID of 0, as in Linux master
+  (`ip_select_ident_segs`). `IP_MTU` and `IPV6_MTU` read the MTU of the
+  route a connected socket keeps (at most 65,535 for IPv4), and are
+  `ENOTCONN` where it keeps none.
 - **UDP segments**: `UDP_SEGMENT`, of the socket or of a `sendmsg`'s
   control message (a `u16`, which goes over the socket's), cuts a datagram
   longer than it into segments of that size, the last shorter. It goes as
   one packet, all its bytes in the thread's page fragment, and the
   loopback and a veth pair carry it whole; a corked one keeps its first
   send's size. As it goes, `EMSGSIZE` refuses a segment that with its
-  headers is longer than the route's MTU, and `EINVAL` more than 128
+  headers is longer than the route's MTU or `IPV6_MTU`, and `EINVAL` more than 128
   segments. A socket without `UDP_GRO` reads each segment as a datagram of
   its own; one with it reads the datagram whole, with a `SOL_UDP`
   `UDP_GRO` control message giving the segments' size. A datagram sent

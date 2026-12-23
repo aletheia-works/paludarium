@@ -160,6 +160,8 @@ pub(crate) struct Sender {
     pub(crate) tclass: u8,
     pub(crate) ids: (u32, u32),
     pub(crate) auto_label: Option<bool>,
+    /// `IP_MTU_DISCOVER`.
+    pub(crate) discover: u8,
     pub(crate) ttl: u8,
     /// The TTL or hop limit of a reset that answers for it once it is gone,
     /// which is no socket's (`tcp_v4_send_reset`, `tcp_v6_send_reset`).
@@ -175,6 +177,7 @@ impl Default for Sender {
             tclass: 0,
             ids: (0, 0),
             auto_label: None,
+            discover: 1,
             ttl: 64,
             answer_ttl: 64,
             least: 0,

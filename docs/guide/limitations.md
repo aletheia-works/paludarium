@@ -1184,8 +1184,8 @@ still follow 7.0 and are moving to master
   releases the socket). A connection the host made has no segments here, and its filter
   never runs. On a UDP socket no
   filter runs on the DNS stub's answers, which come through no device
-  here; a datagram that Linux sends in fragments across a veth pair comes
-  whole, though its filter sees the reassembled one's linear part and
+  here; a datagram that Linux sends in fragments, across a veth pair or
+  with `IPV6_MTU`, comes whole, though its filter sees the reassembled one's linear part and
   checksum; the IPv4 ID, the IPv6 flow label and `skb->hash` are random,
   as on Linux, but not drawn as Linux draws them.
   No JIT compiles a program: the interpreter runs it. Of the helpers'
@@ -2863,7 +2863,10 @@ still follow 7.0 and are moving to master
   other than AF_UNIX and internet ones, and the options of the IP, IPv6,
   TCP and UDP levels that the [features](./features) do not list, such as
   `IP_RETOPTS` and every UDP one but `UDP_CORK`, `UDP_SEGMENT` and
-  `UDP_GRO`, and `SO_RCVMARK`, which is being implemented. An internet
+  `UDP_GRO`, and `SO_RCVMARK`, which is being implemented. `IP_MTU` and
+  `IPV6_MTU` of a connection the host carries read 1500, an Ethernet's, as
+  the host does not tell its route's, and the path MTU options do not reach
+  it. An internet
   socket keeps some options and gives them back, and they have no effect
   here. These have one on Linux: `SO_BUSY_POLL`, `SO_PREFER_BUSY_POLL` and
   `SO_BUSY_POLL_BUDGET` make a wait poll the device, `SO_TXREHASH` lets a
@@ -2902,8 +2905,8 @@ still follow 7.0 and are moving to master
   a subnet's broadcast address `ENETUNREACH`, not `EINVAL`. A
   datagram's `sendmsg` checks the other control messages Linux takes but
   does nothing more with them: `IP_PKTINFO`, `IP_RETOPTS`, `IP_PROTOCOL`,
-  `IPV6_PKTINFO`, `IPV6_FLOWINFO`, the extension headers and
-  `IPV6_DONTFRAG` (their lengths only), and `SOL_SOCKET`'s
+  `IPV6_PKTINFO`, `IPV6_FLOWINFO` and the extension headers
+  (their lengths only), and `SOL_SOCKET`'s
   `SO_MARK` and `SO_PRIORITY`. A TCP socket's `sendmsg` checks those two
   as well. `SO_MARK`'s message, like the option, needs `CAP_NET_RAW` or
   `CAP_NET_ADMIN`, else it is `EPERM`, before its length is checked. A TCP connection the host carries reads, for an
@@ -3442,8 +3445,8 @@ still follow 7.0 and are moving to master
   `EOPNOTSUPP`, and so are policy rules (`RTM_NEWRULE`), so no lookup
   reaches a table but the local, main and default ones.
   A route's metrics (`RTA_METRICS`) are kept and shown, but change
-  nothing a socket does: its MTU, hop limit, window and congestion control
-  are their defaults whatever its route holds. A route may name no
+  nothing a socket does but its hop limit: its MTU, window and congestion
+  control are their defaults whatever its route holds. A route may name no
   congestion control but `cubic` and `reno` (`EINVAL`), where Linux, for a
   caller with `CAP_NET_ADMIN`, loads the module of another first.
   An address runs out as its lifetime ends, where Linux's checks are

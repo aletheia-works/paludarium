@@ -33927,6 +33927,77 @@ mod transmit_stamps {
         assert_eq!(option(&mut f, s, (41, 31), 1), errno(Errno(92)));
     }
 
+    /// `IPV6_MTU`, `IPV6_DONTFRAG` and `IPV6_MTU_DISCOVER` bound a datagram
+    /// on the loopback, and a message's `IPV6_DONTFRAG` goes over the
+    /// socket's; `IPV6_MTU` reads the route's.
+    #[test]
+    fn an_ipv6_datagram_is_as_long_as_its_path_mtu_options_say() {
+        let mut f = fixture();
+        f.kernel = Kernel::new(f.host.clone()).with_network(crate::NetworkPolicy::new());
+        let too_long = errno(Errno(90));
+        let s = f.ret(41, &[10, 2, 0]);
+        let mut name = [0; 28];
+        name[0] = 10;
+        name[2..4].copy_from_slice(&7000u16.to_be_bytes());
+        name[23] = 1;
+        f.mem.write(GuestAddr(NAME), &name).unwrap();
+        assert_eq!(f.ret(49, &[s, NAME, 28]), 0);
+        // Reads what came each time, so that the buffer never fills.
+        let sent = |f: &mut Fixture, len: u64| {
+            let r = f.ret(44, &[s, DATA, len, 0, NAME, 28]);
+            f.ret(45, &[s, DATA, 0x1000, 0x40, 0, 0]);
+            r
+        };
+        assert_eq!(option(&mut f, s, (41, 24), 1280), 0);
+        assert_eq!(sent(&mut f, 1233), 1233);
+        assert_eq!(option(&mut f, s, (41, 62), 1), 0);
+        assert_eq!(sent(&mut f, 1232), 1232);
+        assert_eq!(sent(&mut f, 1233), too_long);
+        assert_eq!(option(&mut f, s, (41, 62), 0), 0);
+        // A sendmsg of 1233 bytes whose message says 1, or 0 over the
+        // socket's 1.
+        for (own, message, expected) in [(0, 1, too_long), (1, 0, 1233)] {
+            assert_eq!(option(&mut f, s, (41, 62), own), 0);
+            let words: [u64; 13] = [
+                NAME,
+                28,
+                NAME + 0x140,
+                1,
+                NAME + 0x150,
+                24,
+                0,
+                0,
+                DATA,
+                1233,
+                20,
+                41 | 62 << 32,
+                message,
+            ];
+            let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+            f.mem.write(GuestAddr(NAME + 0x100), &bytes).unwrap();
+            assert_eq!(f.ret(46, &[s, NAME + 0x100, 0]), expected, "{message}");
+            f.ret(45, &[s, DATA, 0x1000, 0x40, 0, 0]);
+        }
+        assert_eq!(option(&mut f, s, (41, 62), 0), 0);
+        for mode in 0..=5 {
+            assert_eq!(option(&mut f, s, (41, 23), mode), 0);
+            let whole = matches!(mode, 2..=4);
+            let expected = if whole { too_long } else { 1233 };
+            assert_eq!(sent(&mut f, 1233), expected, "{mode}");
+        }
+        assert_eq!(option(&mut f, s, (41, 23), 1), 0);
+        let not_connected = errno(Errno(107));
+        f.mem.write(GuestAddr(DATA + 0x80), &[4, 0, 0, 0]).unwrap();
+        assert_eq!(
+            f.ret(55, &[s, 41, 24, DATA + 0x90, DATA + 0x80]),
+            not_connected
+        );
+        assert_eq!(f.ret(42, &[s, NAME, 28]), 0);
+        assert_eq!(get_option(&mut f, s, (41, 24)), 65_536);
+        assert_eq!(option(&mut f, s, (41, 24), 1279), errno(Errno::EINVAL));
+        assert_eq!(option(&mut f, s, (41, 23), 6), errno(Errno::EINVAL));
+    }
+
     /// A TCP connection on the loopback: the client, whose `SO_TIMESTAMPING`
     /// is `flags`, and the server's accepted socket.
     pub(super) fn connected(f: &mut Fixture, flags: u32) -> (u64, u64) {

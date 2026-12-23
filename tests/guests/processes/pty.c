@@ -1097,6 +1097,9 @@ static int case_hangup(void) {
             sigprocmask(SIG_BLOCK, &hangup, NULL);
             write(signals_pipe[1], "j", 1);
             while (!hangups) sigsuspend(&none);
+            /* Linux sends SIGHUP before it takes the terminal from the
+               session: asked at once, it may still be there. */
+            for (int i = 0; i < 1000 && tcgetsid(s) >= 0; i++) usleep(1000);
             _exit(tcgetsid(s) < 0 ? errno : 0);
         }
         setpgid(job, job);

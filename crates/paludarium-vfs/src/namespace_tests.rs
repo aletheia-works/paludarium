@@ -405,8 +405,8 @@ fn a_mount_made_private_while_it_leaves_is_there_once() {
 }
 
 /// On a host that takes upper and lower case for the same, a rename that
-/// only changes the case of a name moves the mounts on it elsewhere, and is
-/// `EBUSY` for one on it here.
+/// only changes the case of a name moves the mounts on it, here too: both
+/// names are one file, which Linux looks at before a mount (`vfs_rename`).
 #[test]
 fn a_rename_that_changes_the_case_moves_the_mounts() {
     let (fs, host) = machine_with_data("case");
@@ -420,41 +420,43 @@ fn a_rename_that_changes_the_case_moves_the_mounts() {
     fs.rename(b"/data/old", b"/data/OLD").unwrap();
     assert!(copy.mounts().iter().any(|m| m.path == b"/data/OLD"));
     fs.mount(b"/data/OLD", tmpfs(0)).unwrap();
-    assert_eq!(fs.rename(b"/data/OLD", b"/data/old"), Err(EBUSY));
+    fs.rename(b"/data/OLD", b"/data/old").unwrap();
+    for fs in [&fs, &copy] {
+        assert!(fs.mounts().iter().any(|m| m.path == b"/data/old"));
+    }
     drop(host);
 }
 
-/// One name is respelled only in one directory, and only where that does
-/// not list the new spelling: `DIR` may take `A` for its `a` (an ext4
-/// directory with `FS_CASEFOLD_FL`) where `Dir` beside it does not. Where
-/// the directory has two links to the file, it is respelled in case only.
+/// The same of a file with other links in the directory, on such a host: a
+/// name that spells another link moves nothing, and a new spelling of its
+/// own, in another Unicode form too, moves the mounts on it.
 #[test]
-fn a_name_is_respelled_in_its_own_directory_only() {
-    let (fs, _) = machine();
-    for directory in [&b"/tmp/Dir"[..], b"/tmp/DIR"] {
-        fs.mkdir(directory, 0o755).unwrap();
-    }
-    fs.open(b"/tmp/Dir/a", 66, 0o600).unwrap();
-    fs.link(b"/tmp/Dir/a", b"/tmp/DIR/a").unwrap();
-    fs.link(b"/tmp/Dir/a", b"/tmp/Dir/b").unwrap();
-    for (new, respelled) in [
-        (&b"/tmp/Dir/a"[..], false),
-        (b"/tmp/Dir/b", false),
-        (b"/tmp/DIR/a", false),
-        (b"/tmp/DIR/A", false),
-        (b"/tmp/Dir/A", true),
-        (b"/tmp/Dir/B", false),
-        (b"/tmp/Dir/other", false),
-    ] {
-        let found = NamespacedFs::respelled(&*fs, b"/tmp/Dir/a", new);
-        assert_eq!(found, respelled, "{}", new.escape_ascii());
-    }
-    // Two spellings of an e with an accent, which macOS takes for one.
-    let (one, two) = ("/tmp/DIR/\u{e9}".as_bytes(), "/tmp/DIR/e\u{301}".as_bytes());
+fn a_rename_to_another_spelling_beside_a_link_moves_the_mounts() {
+    let (fs, host) = machine_with_data("spelling");
+    let (one, two) = ("/data/\u{e9}".as_bytes(), "/data/E\u{301}".as_bytes());
+    let (link, linked) = ("/data/\u{f1}".as_bytes(), "/data/N\u{303}".as_bytes());
     fs.open(one, 66, 0o600).unwrap();
-    assert!(NamespacedFs::respelled(&*fs, one, two));
-    fs.link(one, b"/tmp/DIR/link").unwrap();
-    assert!(!NamespacedFs::respelled(&*fs, one, b"/tmp/DIR/LINK"));
+    if fs.metadata(two, false).is_err() {
+        return;
+    }
+    fs.link(one, b"/data/backup").unwrap();
+    fs.link(one, link).unwrap();
+    fs.open(b"/tmp/file", 66, 0o600).unwrap();
+    let copy = NamespacedFs::new(Arc::clone(&fs.lower), fs.table().copy(false));
+    copy.bind(b"/tmp/file", one, false).unwrap();
+    let on = |fs: &NamespacedFs, path: &[u8]| fs.mounts().iter().any(|m| m.path == path);
+    for other in [b"/data/BACKUP", linked] {
+        fs.rename(one, other).unwrap();
+        assert!(on(&copy, one));
+    }
+    fs.rename(one, two).unwrap();
+    assert!(on(&copy, two) && !on(&copy, one));
+    fs.bind(b"/tmp/file", two, false).unwrap();
+    fs.rename(two, linked).unwrap();
+    assert!(on(&copy, two) && on(&fs, two));
+    fs.rename(two, one).unwrap();
+    assert!(on(&copy, one) && on(&fs, one));
+    drop(host);
 }
 
 /// Two hard links whose paths differ only in case, in one directory or in

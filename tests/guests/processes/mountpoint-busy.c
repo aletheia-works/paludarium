@@ -94,8 +94,22 @@ static void through(const char *label, const char *on, const char *by) {
     printf(" from=%d", move(bf, new, 0));
     printf(" onto=%d", move(plain, bf, 0));
     printf(" exchange=%d", move(plain, bf, EXCHANGE));
-    printf(" onto its link=%d", move(bf, link_, 0));
     printf(" directory onto=%d\n", move(other, bf, 0));
+    /* Two names of one file, the first a mount point, then both. */
+    for (int both = 0; both < 2; both++) {
+        char other_link[64];
+        snprintf(other_link, 64, "%s/link", on);
+        if (both) printf("  both bind=%d", bind_on("file", other_link));
+        printf("  onto its link=%d", move(bf, link_, 0));
+        printf(" noreplace=%d", move(bf, link_, 1));
+        printf(" exchange=%d", move(bf, link_, EXCHANGE));
+        printf(" back=%d", move(link_, bf, 0));
+        printf(" noreplace=%d", move(link_, bf, 1));
+        printf(" exchange=%d", move(link_, bf, EXCHANGE));
+        printf(" there=%d %d", there(bf), there(link_));
+        mounts("");
+        if (both) printf("  umount=%d\n", unmount(other_link));
+    }
     /* Another name of the file is no mount point. */
     printf("  link unlink=%d", failed(unlink(at(link_))));
     mounts("");

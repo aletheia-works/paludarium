@@ -2017,32 +2017,28 @@ impl NamespacedFs {
         };
         file(old).is_ok_and(|a| a.1 != 0 && file(new).is_ok_and(|b| a == b))
     }
-    /// Whether `old` and `new`, which name one file on `fs`, are one name
-    /// spelled in two ways, as in upper and lower case, that `fs` takes for
-    /// the same: a host that does so renames it. Two hard links are not:
-    /// they are in two directories, or the one they are in lists `new` as it
-    /// is spelled, or `new` spells another link there than `old`.
-    fn respelled(fs: &dyn FileSystem, old: &[u8], new: &[u8]) -> bool {
-        let split = |p: &[u8]| {
-            let at = p.iter().rposition(|&b| b == b'/').map_or(0, |at| at + 1);
-            (p[..at].to_vec(), p[at..].to_vec())
-        };
-        let ((from, a), (to, b)) = (split(old), split(new));
-        let inode = |path: &[u8], follow| fs.metadata(path, follow).map(|s| s.inode);
-        let same = |one: &[u8], other: &[u8], follow| {
-            inode(one, follow).is_ok_and(|one| inode(other, follow) == Ok(one))
-        };
-        if a == b || from != to && !same(&from, &to, true) {
-            return false;
-        }
-        let folded = |name: &[u8]| String::from_utf8_lossy(name).to_lowercase();
-        fs.read_dir(&to).is_ok_and(|names| {
-            !names.iter().any(|e| e.name == b)
-                && (folded(&a) == folded(&b)
-                    || !names
-                        .iter()
-                        .any(|e| e.name != a && same(old, &[&to[..], &e.name[..]].concat(), false)))
-        })
+    /// The directory the file `path` is in, with a `/` at its end, and the
+    /// names it lists: none where it cannot be read.
+    fn beside<'a>(fs: &dyn FileSystem, path: &'a [u8]) -> (&'a [u8], Vec<Vec<u8>>) {
+        let at = path.iter().rposition(|&b| b == b'/').unwrap_or(0);
+        let names = fs.read_dir(&path[..at.max(1)]).unwrap_or_default();
+        let names = names.into_iter().map(|e| e.name).collect();
+        (&path[..path.len().min(at + 1)], names)
+    }
+    /// Whether a rename of `old`, whose inode is `inode`, to another name of
+    /// the same file gave it another spelling, by the names its directory
+    /// listed `before`: a host that takes the two for one name, as in upper
+    /// and lower case, does so, where a rename between two hard links
+    /// changes nothing.
+    fn respelled(fs: &dyn FileSystem, old: &[u8], inode: u64, before: &[Vec<u8>]) -> bool {
+        let (directory, after) = Self::beside(fs, old);
+        before.iter().any(|name| !after.contains(name))
+            && after.iter().any(|name| {
+                !before.contains(name)
+                    && fs
+                        .metadata(&[directory, name].concat(), false)
+                        .is_ok_and(|new| new.inode == inode)
+            })
     }
     /// Has the mounts of every table follow a rename of `a` to `b`, paths in
     /// the mount `on` (both swapped with `swap`) ([`Self::followed`]).
@@ -4465,20 +4461,27 @@ impl HostFs for NamespacedFs {
     /// Across mounts `EXDEV`; of a mount point in this namespace `EBUSY`
     /// (`vfs_rename`'s `is_local_mountpoint`). The mounts below a renamed
     /// directory move with it, and a bind mount of a file it renames
-    /// keeps showing that file, as a mount holds its root's dentry.
+    /// keeps showing that file, as a mount holds its root's dentry. Between
+    /// two names of one file nothing is refused (`vfs_rename` returns first),
+    /// and the mounts move only if the host spells it anew.
     fn rename_with(&self, old: &[u8], new: &[u8], flags: u32) -> Result<(), Errno> {
         const NOREPLACE: u32 = 1;
         const EXCHANGE: u32 = 2;
         let exchange = flags & EXCHANGE != 0;
         if self.fast_for(old) && self.fast_for(new) {
             let places = self.seen_elsewhere(old).zip(self.seen_elsewhere(new));
-            let same = places.is_some()
-                && self.one_file(old, new)
-                && !Self::respelled(&*self.view, old, new);
+            let same = places.is_some() && self.one_file(old, new);
+            let before = same.then(|| {
+                let inode = self.view.metadata(old, false).map_or(0, |s| s.inode);
+                (inode, Self::beside(&*self.view, old).1)
+            });
             if let Some(out) = self.quick(&[old, new], || self.view.rename_with(old, new, flags)) {
                 out?;
+                let stayed = before.is_some_and(|(inode, before)| {
+                    !Self::respelled(&*self.view, old, inode, &before)
+                });
                 return match places {
-                    Some(((on, a), (_, b))) if !same => self.renamed(&on, &a, &b, exchange),
+                    Some(((on, a), (_, b))) if !stayed => self.renamed(&on, &a, &b, exchange),
                     _ => Ok(()),
                 };
             }
@@ -4497,12 +4500,11 @@ impl HostFs for NamespacedFs {
         let target = self.lstat(&entries, &to).ok();
         let (fs, a) = self.backing(&entries, &from);
         let (_, b) = self.backing(&entries, &to);
-        // Two names of one file: nothing to do.
+        // Two names of one file.
         let same = target
             .as_ref()
             .is_some_and(|t| t.inode != 0 && t.inode == source.inode)
-            && self.id_of(&entries, &from) == self.id_of(&entries, &to)
-            && !Self::respelled(fs, &a, &b);
+            && self.id_of(&entries, &from) == self.id_of(&entries, &to);
         // What Linux finds before the mounts, which the file system refuses.
         let refused = same
             || within(&to.path, &from.path)
@@ -4513,8 +4515,9 @@ impl HostFs for NamespacedFs {
         if !refused && (self.mounted_on(&entries, &from) || self.mounted_on(&entries, &to)) {
             return Err(EBUSY);
         }
+        let before = same.then(|| Self::beside(fs, &a).1);
         fs.rename_with(&a, &b, flags)?;
-        if same {
+        if before.is_some_and(|before| !Self::respelled(fs, &a, source.inode, &before)) {
             return Ok(());
         }
         self.renamed(self.entry(&entries, &from), &from.path, &to.path, exchange)

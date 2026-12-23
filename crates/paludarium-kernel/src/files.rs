@@ -1948,9 +1948,15 @@ impl Files {
     /// followed.
     pub(crate) fn path(&self, dir: u64, p: Vec<u8>) -> Result<Vec<u8>, Errno> {
         let p = self.named(dir, p)?;
-        Ok(self
-            .through_generated(&p, false)
-            .map_or(p, |(file, _)| file))
+        Ok(match self.through_generated(&p, false) {
+            // A slash after its name goes on to what a link leads to.
+            Some((mut file, _)) if p.ends_with(b"/") && !file.ends_with(b"/") => {
+                file.push(b'/');
+                file
+            }
+            Some((file, _)) => file,
+            None => p,
+        })
     }
     /// Where the kernel finds the file at `p`, a path from the machine's
     /// root (its last link followed with `follow`), when a bind mount
@@ -3247,6 +3253,8 @@ fn change_generated_file(
 ) -> Result<u64, Errno> {
     // A name too long is `ENAMETOOLONG` before any lookup.
     paludarium_vfs::normalize_path(p)?;
+    // A slash after a link's name goes on to the directory it leads to.
+    let follow = follow || p.ends_with(b"/");
     let (stat, ..) = generated_stat(c, p, follow)?.ok_or(Errno::ENOENT)?;
     let creds = &c.process.credentials;
     let want_write = || crate::permissions::want_write(c.files, p, follow);
@@ -3264,7 +3272,24 @@ fn change_generated_file(
     // `/proc/self` and `/proc/thread-self` not followed are procfs's own
     // links, not a process's files.
     let own_link = !follow && matches!(&target[..], b"/proc/self" | b"/proc/thread-self");
-    let task = !own_link && dentry(c, &target).is_some();
+    // `/proc/net` and `/proc/mounts` followed lead to a process's.
+    let leads = follow
+        && matches!(
+            crate::permissions::trimmed(&target),
+            b"/proc/net" | b"/proc/mounts"
+        );
+    let entry = dentry(c, &target).filter(|_| !own_link);
+    let task = leads || entry.is_some();
+    // The directory of a process or a thread is immutable.
+    let fixed = match change {
+        Change::Mode(_) => true,
+        Change::Owner(uid, gid) => uid.is_some() || gid.is_some(),
+        Change::Times { touch, set, .. } => touch || set,
+        Change::Size => false,
+    };
+    if fixed && entry.is_some_and(|(.., rest)| rest.is_empty()) {
+        return Err(Errno::EPERM);
+    }
     let sysctl = crate::sysctl::entry(c, &target).is_some();
     let net = tasks::net_nodes(c, &target);
     let kept = net.is_some() || crate::proc_nodes::kept(&target, !follow);
@@ -9914,7 +9939,12 @@ pub(crate) fn run(c: &mut Context<'_>, n: u64, a: [u64; 6]) -> Result<u64, Errno
                 let named = c.files.named((-100i32) as u64, raw.clone())?;
                 let shown = generated_place(c, &named, true);
                 let p = match &shown {
-                    Some((file, _)) => file.clone(),
+                    Some((file, _)) => {
+                        // The walk asks each directory on its way.
+                        let creds = &c.process.credentials;
+                        crate::permissions::search(c.files, creds, AT_FDCWD, &raw, true)?;
+                        file.clone()
+                    }
                     None => lookup_linked(c, (-100i32) as u64, raw, true)?.0,
                 };
                 // A descriptor's link leads to its directory, looked up
@@ -14488,6 +14518,10 @@ fn directory_place(files: &Files, d: Descriptor) -> Vec<u8> {
 fn enter_own(d: &Descriptor) {
     if in_proc(&d.path) {
         crate::proc_mounts::restore(d.proc_view.clone());
+        // Its mount, which a change asks, is the one it was opened through.
+        if let Some(shown) = &d.shown {
+            crate::proc_mounts::reach(&d.path, crate::proc_mounts::Through::Place(shown.clone()));
+        }
     }
 }
 /// Where the file descriptor `d` holds is reached: by the path that still

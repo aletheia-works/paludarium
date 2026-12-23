@@ -302,6 +302,7 @@ pub(crate) fn reach(file: &[u8], through: Through) {
 pub(crate) fn reached(file: &[u8]) -> Option<Through> {
     REACHED.with(|reached| {
         let reached = reached.borrow();
+        let file = crate::permissions::trimmed(file);
         let one = reached.iter().find(|one| one.file == file)?;
         Some(one.through.clone())
     })

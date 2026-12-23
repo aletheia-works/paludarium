@@ -497,3 +497,100 @@ fn a_descriptor_of_a_link_itself_is_no_directory() {
     }
     assert_eq!(got, [-20; 6]);
 }
+/// Every call that takes a path asks the mode of the directories on its way.
+#[test]
+fn every_call_searches_the_closed_root_on_its_way() {
+    let mut e = Env::new();
+    mounted(&mut e, "/tmp/p");
+    assert_eq!(e.on(CHMOD, "/tmp/p", [0o700, 0]), 0);
+    let value = e.put(6, "user.a");
+    let watcher = e.call(294, [0; 5]) as u64;
+    become_user(&mut e, 1000);
+    let mut wrong = Vec::new();
+    for at in [
+        "/tmp/p/sysvipc",
+        "/tmp/p/sysvipc/",
+        "/tmp/p/version",
+        "/tmp/p/net",
+    ] {
+        for (n, rest) in [
+            (OPEN, [0, 0]),
+            (4, [OUT, 0]),
+            (LSTAT, [OUT, 0]),
+            (21, [0, 0]),
+            (59, [0, 0]),
+            (76, [0, 0]),
+            (80, [0, 0]),
+            (CHMOD, [0o555, 0]),
+            (CHOWN, [1000, 1000]),
+            (LCHOWN, [1000, 1000]),
+            (132, [0, 0]),
+            (137, [OUT, 0]),
+            (161, [0, 0]),
+            (191, [value, OUT]),
+            (194, [OUT, 0]),
+        ] {
+            let got = e.on(n, at, rest);
+            if got != EACCES {
+                wrong.push((n, at, got));
+            }
+        }
+        let path = e.put(5, at);
+        let got = e.call(254, [watcher, path, 2, 0, 0]);
+        if got != EACCES {
+            wrong.push((254, at, got));
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:?}");
+}
+/// A slash after a link of `/proc` names the directory it leads to: that of
+/// a process, which is immutable, or its `net`, which shows no new owner.
+#[test]
+fn a_link_with_a_slash_after_it_is_the_directory() {
+    let mut e = Env::new();
+    mounted(&mut e, "/tmp/p");
+    for at in ["/proc", "/tmp/p"] {
+        for (link, slash, plain) in [("net", 0, 0), ("self", EPERM, EPERM), ("mounts", -20, 0)] {
+            let link = format!("{at}/{link}");
+            assert_eq!(e.on(LCHOWN, &format!("{link}/"), [11, 12]), slash, "{link}");
+            assert_eq!(e.on(CHOWN, &link, [11, 12]), plain, "{link}");
+            assert_eq!(of(&mut e, &link), (0o120_777, 0, 0), "{link}");
+        }
+    }
+}
+/// The directory of a process and that of a thread take no new times.
+#[test]
+fn the_directory_of_a_process_is_immutable() {
+    let mut e = Env::new();
+    for (path, wanted) in [
+        ("/proc/self", EPERM),
+        ("/proc/thread-self", EPERM),
+        ("/proc/self/task", 0),
+        ("/proc/self/status", 0),
+    ] {
+        assert_eq!(e.on(CHOWN, path, [11, 12]), wanted, "{path}");
+        assert_eq!(e.on(132, path, [0, 0]), wanted, "{path}");
+        assert_eq!(e.on(CHOWN, path, [u64::MAX, u64::MAX]), 0, "{path}");
+    }
+}
+/// The mount a file of another process was opened through is asked too.
+#[test]
+fn another_processs_link_leads_to_its_read_only_mount() {
+    let mut e = Env::new();
+    assert_eq!(e.on(MKDIR, "/tmp/r", [0o755, 0]), 0);
+    let (kind, at) = (e.put(4, "proc"), e.put(5, "/tmp/r"));
+    assert_eq!(e.call(MOUNT, [kind, at, kind, 1, 0]), 0);
+    let fd = e.on(OPEN, "/tmp/r/version", [0, 0]) as u64;
+    let own = format!("/proc/self/fd/{fd}");
+    assert_eq!(e.on(CHMOD, &own, [0o600, 0]), -30);
+    let pid = e.call(57, [0; 5]);
+    let (mut k, t) = e.k.take_child().unwrap();
+    let m = k.take_spawn_memory().unwrap();
+    let _child = Env { k, t, m };
+    assert_eq!(e.call(CLOSE, [fd, 0, 0, 0, 0]), 0);
+    let link = format!("/proc/{pid}/fd/{fd}");
+    for (n, rest) in [(CHMOD, [0o600, 0]), (CHOWN, [11, 12])] {
+        assert_eq!(e.on(n, &link, rest), -30, "{n}");
+    }
+    assert_eq!(of(&mut e, "/proc/version"), (0o100_444, 0, 0));
+}

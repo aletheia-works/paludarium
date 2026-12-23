@@ -43644,6 +43644,16 @@ static int proc_modes_reached_case(void) {
             snprintf(path, sizeof path, "%s/self/fd/%d", b, again);
             printf(" %d", procm_result(chdir(path)));
             printf(" %d\n", procm_result(fchdir(again)));
+            /* A directory below it. */
+            struct statfs fs;
+            int watcher = inotify_init1(IN_CLOEXEC);
+            strcat(strcpy(path, a), "/sysvipc");
+            printf("below it: chdir=%d", procm_result(chdir(path)));
+            printf(" statfs=%d", procm_result(statfs(path, &fs)));
+            printf(" watch=%d", procm_result(inotify_add_watch(watcher, path, IN_OPEN) < 0));
+            printf(" chmod=%d", procm_result(chmod(path, 0555)));
+            printf(" truncate=%d", procm_result(truncate(path, 0)));
+            printf(" chroot=%d\n", procm_result(chroot(path)));
             fflush(stdout);
             _exit(0);
         }
@@ -43686,6 +43696,44 @@ static int proc_modes_reached_case(void) {
         _exit(0);
     }
     waitpid(asks, NULL, 0);
+    /* A slash after a link names the directory it leads to. */
+    static const char *const links[] = {"net", "self", "mounts"};
+    for (int i = 0; i < 3; i++) {
+        struct stat st = {0};
+        snprintf(path, sizeof path, "%s/%s/", a, links[i]);
+        printf("%s/: lchown=%d", links[i], procm_result(lchown(path, 7, 8)));
+        path[strlen(path) - 1] = 0;
+        printf(" chown=%d", procm_result(chown(path, 7, 8)));
+        printf(" lstat=%d", procm_result(lstat(path, &st)));
+        printf(" owner=%d:%d\n", (int)st.st_uid, (int)st.st_gid);
+    }
+    /* The directory of a process and that of a thread are immutable. */
+    static const char *const own[] = {"self", "thread-self", "self/task", "self/status"};
+    for (int i = 0; i < 4; i++) {
+        snprintf(path, sizeof path, "%s/%s", a, own[i]);
+        printf("%s: chown=%d", own[i], procm_result(chown(path, 7, 8)));
+        printf(" none=%d", procm_result(chown(path, -1, -1)));
+        printf(" chmod=%d", procm_result(chmod(path, 0555)));
+        printf(" now=%d\n", procm_result(utimensat(AT_FDCWD, path, NULL, 0)));
+    }
+    /* Another process's link leads to a file on a read-only mount. */
+    if (mkdir(strcat(strcpy(dir, a), "-r"), 0755)) return 1;
+    printf("read-only=%d", procm_result(mount("proc", dir, "proc", MS_RDONLY, NULL)));
+    other = open(strcat(strcpy(path, dir), "/version"), O_RDONLY);
+    fflush(stdout);
+    asks = fork();
+    if (!asks) {
+        pause();
+        _exit(0);
+    }
+    close(other);
+    snprintf(path, sizeof path, "/proc/%d/fd/%d", (int)asks, other);
+    printf(" chmod=%d", procm_result(chmod(path, 0444)));
+    printf(" chown=%d\n", procm_result(chown(path, 0, 0)));
+    kill(asks, SIGKILL);
+    waitpid(asks, NULL, 0);
+    umount2(dir, MNT_DETACH);
+    rmdir(dir);
     static const char *absent[] = {"sysvipc", "uptime", "sys", "sys/kernel/ostype", "mounts", "net"};
     for (int i = 0; i < 6; i++) {
         char to[64];

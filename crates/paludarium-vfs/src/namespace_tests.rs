@@ -426,7 +426,8 @@ fn a_rename_that_changes_the_case_moves_the_mounts() {
 
 /// One name is respelled only in one directory, and only where that does
 /// not list the new spelling: `DIR` may take `A` for its `a` (an ext4
-/// directory with `FS_CASEFOLD_FL`) where `Dir` beside it does not.
+/// directory with `FS_CASEFOLD_FL`) where `Dir` beside it does not. Where
+/// the directory has two links to the file, it is respelled in case only.
 #[test]
 fn a_name_is_respelled_in_its_own_directory_only() {
     let (fs, _) = machine();
@@ -442,10 +443,18 @@ fn a_name_is_respelled_in_its_own_directory_only() {
         (b"/tmp/DIR/a", false),
         (b"/tmp/DIR/A", false),
         (b"/tmp/Dir/A", true),
+        (b"/tmp/Dir/B", false),
+        (b"/tmp/Dir/other", false),
     ] {
         let found = NamespacedFs::respelled(&*fs, b"/tmp/Dir/a", new);
         assert_eq!(found, respelled, "{}", new.escape_ascii());
     }
+    // Two spellings of an e with an accent, which macOS takes for one.
+    let (one, two) = ("/tmp/DIR/\u{e9}".as_bytes(), "/tmp/DIR/e\u{301}".as_bytes());
+    fs.open(one, 66, 0o600).unwrap();
+    assert!(NamespacedFs::respelled(&*fs, one, two));
+    fs.link(one, b"/tmp/DIR/link").unwrap();
+    assert!(!NamespacedFs::respelled(&*fs, one, b"/tmp/DIR/LINK"));
 }
 
 /// Two hard links whose paths differ only in case, in one directory or in

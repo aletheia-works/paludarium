@@ -2019,21 +2019,30 @@ impl NamespacedFs {
     }
     /// Whether `old` and `new`, which name one file on `fs`, are one name
     /// spelled in two ways, as in upper and lower case, that `fs` takes for
-    /// the same: a host that does so renames it. Two hard links are not, and
-    /// are in two directories, or the one they are in lists `new` as it is
-    /// spelled.
+    /// the same: a host that does so renames it. Two hard links are not:
+    /// they are in two directories, or the one they are in lists `new` as it
+    /// is spelled, or `new` spells another link there than `old`.
     fn respelled(fs: &dyn FileSystem, old: &[u8], new: &[u8]) -> bool {
         let split = |p: &[u8]| {
             let at = p.iter().rposition(|&b| b == b'/').map_or(0, |at| at + 1);
             (p[..at].to_vec(), p[at..].to_vec())
         };
         let ((from, a), (to, b)) = (split(old), split(new));
-        let inode = |directory: &[u8]| fs.metadata(directory, true).map(|s| s.inode);
-        a != b
-            && (from == to || inode(&from).is_ok_and(|from| inode(&to) == Ok(from)))
-            && fs
-                .read_dir(&to)
-                .is_ok_and(|names| !names.iter().any(|e| e.name == b))
+        let inode = |path: &[u8], follow| fs.metadata(path, follow).map(|s| s.inode);
+        let same = |one: &[u8], other: &[u8], follow| {
+            inode(one, follow).is_ok_and(|one| inode(other, follow) == Ok(one))
+        };
+        if a == b || from != to && !same(&from, &to, true) {
+            return false;
+        }
+        let folded = |name: &[u8]| String::from_utf8_lossy(name).to_lowercase();
+        fs.read_dir(&to).is_ok_and(|names| {
+            !names.iter().any(|e| e.name == b)
+                && (folded(&a) == folded(&b)
+                    || !names
+                        .iter()
+                        .any(|e| e.name != a && same(old, &[&to[..], &e.name[..]].concat(), false)))
+        })
     }
     /// Has the mounts of every table follow a rename of `a` to `b`, paths in
     /// the mount `on` (both swapped with `swap`) ([`Self::followed`]).

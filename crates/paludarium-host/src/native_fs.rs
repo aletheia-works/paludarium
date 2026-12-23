@@ -1430,19 +1430,33 @@ impl HostFs for NativeFs {
         let _held = lock
             .as_ref()
             .map(|l| l.lock().unwrap_or_else(PoisonError::into_inner));
-        // `a` is in `b`, which is then not empty: Linux finds it first.
+        let rename = || -> Result<(), Errno> {
+            #[cfg(windows)]
+            if self.rename_ends_before(a, b)? {
+                return Ok(());
+            }
+            self.root
+                .rename(path(a)?, &self.root, path(b)?)
+                .map_err(err)
+        };
+        // Of a directory `b` that `a` is in, Linux says that it is not empty
+        // (`ENOTEMPTY`), once both are found on one file system; the host may
+        // say first that it is a directory, and Windows that it may not.
         #[cfg(not(target_os = "linux"))]
-        if self.holds(b, a) {
-            self.metadata(a, false)?;
-            return Err(Errno(39)); // ENOTEMPTY
+        {
+            rename().map_err(|error| {
+                let unclear = error == Errno::EISDIR || cfg!(windows) && error == Errno(13);
+                if unclear && self.holds(b, a) {
+                    Errno(39)
+                } else {
+                    error
+                }
+            })
         }
-        #[cfg(windows)]
-        if self.rename_ends_before(a, b)? {
-            return Ok(());
+        #[cfg(target_os = "linux")]
+        {
+            rename()
         }
-        self.root
-            .rename(path(a)?, &self.root, path(b)?)
-            .map_err(err)
     }
     /// The host's own `renameat2` (Linux) or `renameatx_np` (macOS), on the
     /// final names in their parent directories, which are opened within the
@@ -1606,8 +1620,11 @@ impl NativeFs {
     /// Whether a rename of `a` to `b` has nothing to do, as the two name one
     /// file, or the error Linux finds in what they are: Windows would take
     /// `a` away for the first, and tells the others apart by no error of
-    /// their own.
+    /// their own. Between two volumes it has one, which Linux gives first too.
     fn rename_ends_before(&self, a: &[u8], b: &[u8]) -> Result<bool, Errno> {
+        if self.volume_of(a)? != self.volume_of(b)? {
+            return Ok(false);
+        }
         let (Ok(old), Ok(new)) = (self.metadata(a, false), self.metadata(b, false)) else {
             return Ok(false);
         };
@@ -1624,6 +1641,15 @@ impl NativeFs {
             (false, true) => Err(Errno::EISDIR),
             _ => Ok(false),
         }
+    }
+    /// The serial number of the volume the name `p` is on, that of the
+    /// directory it is in.
+    fn volume_of(&self, p: &[u8]) -> Result<u64, Errno> {
+        use cap_fs_ext::MetadataExt;
+        let p = path(p)?;
+        let above = p.parent().filter(|p| !p.as_os_str().is_empty());
+        let above = above.unwrap_or(Path::new("."));
+        Ok(self.root.metadata(above).map_err(err)?.dev())
     }
 }
 fn cap_stat(m: cap_std::fs::Metadata) -> Result<FileStat, Errno> {
@@ -2334,6 +2360,7 @@ mod files_tests {
             (b"beside/f", Errno::EISDIR),
             (b"beside/back/f", Errno(39)),
             (b"beside/back", Errno::EISDIR),
+            (b"d/in", Errno(39)),
             (b"d/in/none", Errno::ENOENT),
         ] {
             assert_eq!(fs.rename(from, b"d"), Err(out), "{}", from.escape_ascii());

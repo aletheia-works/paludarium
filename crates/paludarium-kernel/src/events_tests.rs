@@ -3607,11 +3607,18 @@ impl Waiting {
     }
     /// Adds A's route to [`Self::far`] through `last`, or deletes it.
     fn route(&mut self, last: u8, adds: bool) {
+        self.route_by(Some(last), adds);
+    }
+    /// [`Self::route`], or with no `last` one through `lo`.
+    fn route_by(&mut self, last: Option<u8>, adds: bool) {
         let bits = if self.v6 { 128 } else { 32 };
         let mut route = vec![self.family(), bits, 0, 0, 254, 3, 0, 1, 0, 0, 0, 0];
         route.extend(Self::attribute(1, &self.far()));
-        route.extend(Self::attribute(5, &self.ip(last)));
-        route.extend(Self::attribute(4, &1000u32.to_le_bytes()));
+        if let Some(last) = last {
+            route.extend(Self::attribute(5, &self.ip(last)));
+        }
+        let device = if last.is_some() { 1000u32 } else { 1 };
+        route.extend(Self::attribute(4, &device.to_le_bytes()));
         self.request(if adds { 24 } else { 25 }, &route);
     }
     /// B has `last` too, and listens on port 9.
@@ -3631,13 +3638,17 @@ impl Waiting {
     }
     /// B listens on port 9 of its `ip`.
     fn listens(&mut self, ip: &[u8]) {
+        self.listens_for(ip, 8);
+    }
+    /// [`Self::listens`] with `backlog`.
+    fn listens_for(&mut self, ip: &[u8], backlog: u64) {
         enter(&mut self.f, self.ns_b);
         let size = self.name_of(ip);
         let family = u64::from(self.family());
         let listener = self.f.ret(41, [family, 1 | 0x800, 0, 0, 0, 0]);
         let f = &mut self.f;
         assert_eq!(f.ret(49, [listener, DATA + 0x200, size, 0, 0, 0]), 0);
-        assert_eq!(f.ret(50, [listener, 8, 0, 0, 0, 0]), 0);
+        assert_eq!(f.ret(50, [listener, backlog, 0, 0, 0, 0]), 0);
         enter(&mut self.f, self.ns_a);
     }
     /// A's neighbour `last` is at an address nothing has, for good.
@@ -3825,6 +3836,149 @@ fn a_syn_sent_again_finds_the_route_that_came_back() {
         assert_eq!(t.state(fd), (0, false), "{v6}");
         t.at(5_000);
         assert_eq!(t.state(fd), (0, true), "{v6}");
+    }
+}
+/// A SYN lost past a neighbour is sent again by its route then: by another
+/// gateway, to the neighbour's new address, once a route has come back, and
+/// after a host unreachable the socket took no notice of too. Each timeout
+/// counts, and each SYN sent again that had a route.
+#[test]
+fn a_lost_syn_is_sent_again_by_its_route_then() {
+    const RETRANS_SEGS: usize = 7;
+    for v6 in [false, true] {
+        for case in ["gateway", "neighbour", "no route", "after an error"] {
+            let mut t = Waiting::new(v6);
+            let far = t.far();
+            t.has(&far);
+            t.listens(&far);
+            t.route(3, true);
+            let late = case == "after an error";
+            if !late {
+                t.misplaced(3);
+            }
+            let fd = t.connect_to(&far, if late { 255 } else { 0 });
+            let (opens, sent) = match case {
+                "gateway" => {
+                    t.at(500);
+                    t.route(3, false);
+                    t.route(2, true);
+                    (1_000, 1)
+                }
+                "neighbour" => {
+                    t.at(500);
+                    let mut neighbour = vec![t.family(), 0, 0, 0];
+                    neighbour.extend(1000i32.to_le_bytes());
+                    neighbour.extend([0; 4]);
+                    neighbour.extend(Waiting::attribute(1, &t.ip(3)));
+                    t.request(29, &neighbour);
+                    let ip = t.ip(3);
+                    t.has(&ip);
+                    (1_000, 1)
+                }
+                "no route" => {
+                    t.at(500);
+                    t.route(3, false);
+                    t.at(2_500);
+                    t.route(2, true);
+                    (3_000, 1)
+                }
+                _ => {
+                    t.at(3_200);
+                    t.takes_from(fd, 0);
+                    t.misplaced(3);
+                    t.at(4_500);
+                    t.route(3, false);
+                    t.route(2, true);
+                    (5_000, 2)
+                }
+            };
+            t.at(opens - 1);
+            assert_eq!(t.state(fd), (0, false), "{v6} {case}");
+            t.at(opens);
+            assert_eq!(t.state(fd), (0, true), "{v6} {case}");
+            let counts = (
+                tcp_counts(&mut t.f)[RETRANS_SEGS],
+                tcp_ext(&mut t.f, "TCPTimeouts"),
+            );
+            assert_eq!(counts, (sent, opens / 1000), "{v6} {case}");
+        }
+    }
+}
+/// A SYN into a route through `lo`, which IPv4 loses and IPv6 rejects
+/// (ICMPv6's no route), goes by its route then as it is sent again; and one
+/// sent again into such a route meets the same there.
+#[test]
+fn a_syn_sent_again_leaves_a_route_through_lo_or_takes_it() {
+    const RETRANS_SEGS: usize = 7;
+    for v6 in [false, true] {
+        for leaves in [true, false] {
+            let mut t = Waiting::new(v6);
+            let far = t.far();
+            t.has(&far);
+            t.listens(&far);
+            t.misplaced(3);
+            let (first, then) = if leaves {
+                (None, Some(2))
+            } else {
+                (Some(3), None)
+            };
+            t.route_by(first, true);
+            let fd = t.connect_to(&far, 0);
+            t.at(500);
+            t.route_by(first, false);
+            t.route_by(then, true);
+            t.at(999);
+            assert!(!t.state(fd).1, "{v6} {leaves}");
+            t.at(1_000);
+            let state = match (leaves, v6) {
+                (true, _) => (0, true),
+                (false, true) => (101, false),
+                (false, false) => (0, false),
+            };
+            assert_eq!(t.state(fd), state, "{v6} {leaves}");
+            assert_eq!(tcp_counts(&mut t.f)[RETRANS_SEGS], 1, "{v6} {leaves}");
+        }
+    }
+}
+/// A timer that runs late counts each timeout once: those after the SYN
+/// that waited has gone are the listener's full queue's.
+#[test]
+fn a_late_timer_counts_each_timeout_once() {
+    for v6 in [false, true] {
+        let mut t = Waiting::new(v6);
+        let fd = t.connect(9, 0);
+        t.at(750);
+        let ip = t.ip(9);
+        t.has(&ip);
+        t.listens_for(&ip, 0);
+        // One of B's own, through its loopback, takes the queue's place.
+        enter(&mut t.f, t.ns_b);
+        t.request(16, &[0u32, 1, 1, 1].map(u32::to_le_bytes).concat());
+        let size = t.name(9);
+        let family = u64::from(t.family());
+        let own = t.f.ret(41, [family, 1 | 0x800, 0, 0, 0, 0]);
+        t.f.ret(42, [own, DATA + 0x200, size, 0, 0, 0]);
+        assert_eq!(t.state(own), (0, true), "{v6}");
+        enter(&mut t.f, t.ns_a);
+        // Another thread finds the neighbour: a system call of this one
+        // would run what is due as it ends.
+        let file = t.f.kernel.files.descriptor(fd).unwrap().file;
+        let network = Arc::clone(crate::inet::of(&file).unwrap().network());
+        drop(file);
+        let now = t.f.host.now.load(Ordering::SeqCst);
+        if v6 {
+            let ip = <[u8; 16]>::try_from(ip).unwrap();
+            network.nd_resolve(1000, ip.into(), now);
+        } else {
+            let ip = <[u8; 4]>::try_from(ip).unwrap();
+            network.arp_resolve(1000, ip.into(), now);
+        }
+        t.at(2_500);
+        assert_eq!(t.state(fd), (0, false), "{v6}");
+        assert_eq!(tcp_ext(&mut t.f, "TCPTimeouts"), 2, "{v6}");
+        enter(&mut t.f, t.ns_b);
+        // As it came, and as it was sent again twice.
+        assert_eq!(tcp_ext(&mut t.f, "ListenOverflows"), 3, "{v6}");
     }
 }
 /// The last SYN went with the neighbour that gave up: one that resolves

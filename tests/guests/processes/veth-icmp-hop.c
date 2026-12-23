@@ -1159,9 +1159,11 @@ static void route_to(int fd, unsigned short type, const char *dst, const char *v
     raw(&b, rtm, sizeof rtm);
     inet_pton(family, dst, in);
     put(&b, RTA_DST, in, size);
-    inet_pton(family, via, in);
-    put(&b, RTA_GATEWAY, in, size);
-    put32(&b, RTA_OIF, VA);
+    if (via) {
+        inet_pton(family, via, in);
+        put(&b, RTA_GATEWAY, in, size);
+    }
+    put32(&b, RTA_OIF, via ? VA : 1);
     request(fd, type, type == RTM_NEWROUTE ? NLM_F_CREATE | NLM_F_EXCL : 0, &b, label);
 }
 /* vb has `ip` too. */
@@ -1171,12 +1173,12 @@ static void vb_has(int fd, const char *ip) {
     else
         address4(fd, VB, ip, 24, "vb's address");
 }
-/* va's neighbour `ip` is vb, for good. */
-static void at_vb(int fd, const char *ip) {
+/* va's neighbour `ip` is at 02:00:00:00:00:`last`, for good. */
+static void at_address(int fd, const char *ip, unsigned char last) {
     struct body b = {0};
     int family = strchr(ip, ':') ? AF_INET6 : AF_INET;
     const unsigned char n[12] = {(unsigned char)family, 0, 0, 0, VA & 0xff, VA >> 8, 0, 0, NUD_PERMANENT};
-    const unsigned char mac[6] = {2, 0, 0, 0, 0, 0x0b};
+    const unsigned char mac[6] = {2, 0, 0, 0, 0, last};
     unsigned char in[16];
     raw(&b, n, sizeof n);
     inet_pton(family, ip, in);
@@ -1184,12 +1186,82 @@ static void at_vb(int fd, const char *ip) {
     put(&b, NDA_LLADDR, mac, 6);
     request(fd, RTM_NEWNEIGH, NLM_F_CREATE | NLM_F_REPLACE, &b, "va's neighbour");
 }
+/* It is vb. */
+static void at_vb(int fd, const char *ip) {
+    at_address(fd, ip, 0x0b);
+}
+/* The packets of this namespace that found no route, of a family. */
+static long no_routes(int v6) {
+    static const char name[] = "OutNoRoutes";
+    char line[2][2048];
+    FILE *f = fopen(v6 ? "/proc/net/snmp6" : "/proc/net/snmp", "r");
+    long count = -1;
+    if (!f) return -1;
+    if (v6) {
+        while (fgets(line[0], sizeof line[0], f))
+            if (sscanf(line[0], "Ip6OutNoRoutes %ld", &count) == 1) break;
+    } else if (fgets(line[0], sizeof line[0], f) && fgets(line[1], sizeof line[1], f)) {
+        char *names, *counts;
+        char *item = strtok_r(line[0], " \n", &names), *value = strtok_r(line[1], " \n", &counts);
+        for (; item && value; item = strtok_r(NULL, " \n", &names), value = strtok_r(NULL, " \n", &counts))
+            if (!strcmp(item, name)) count = atol(value);
+    }
+    fclose(f);
+    return count;
+}
 /* A TCP socket that listens on `port` of every address of both families. */
 static void listens(int port) {
     int fd = socket(AF_INET6, SOCK_STREAM, 0);
     struct sockaddr_in6 at = {.sin6_family = AF_INET6, .sin6_port = htons((unsigned short)port)};
     long bound = result(bind(fd, (void *)&at, sizeof at));
     printf("listens on %d: %ld %ld\n", port, bound, result(listen(fd, 16)));
+}
+/* TCP's segments sent again by this namespace. */
+static long sent_again(void) {
+    long count = -1;
+    char line[1024];
+    FILE *f = fopen("/proc/net/snmp", "r");
+    if (!f) return -1;
+    while (fgets(line, sizeof line, f)) sscanf(line, "Tcp: %*d %*d %*d %*d %*d %*d %*d %*d %*d %*d %*d %ld", &count);
+    fclose(f);
+    return count;
+}
+/* A SYN by a route through lo, which IPv4 loses and IPv6 rejects, whose
+   route then takes `gateway`, half a second later; and one that `lost`
+   loses, whose route then goes through lo. */
+static void lo_rows(int ctl, const char *lost[2], const char *gateway[2]) {
+    static const char *ends[2][2] = {{"10.9.6.9", "2001:db8:9:6::9"}, {"10.9.7.9", "2001:db8:9:7::9"}};
+    int fds[2][2];
+    long before = sent_again();
+    for (int into = 0; into < 2; into++)
+        for (int v6 = 0; v6 < 2; v6++)
+            route_to(ctl, RTM_NEWROUTE, ends[into][v6], into ? lost[v6] : NULL, "a route");
+    for (int into = 0; into < 2; into++)
+        for (int v6 = 0; v6 < 2; v6++) {
+            struct sockaddr_in to = {.sin_family = AF_INET, .sin_port = htons(9)};
+            struct sockaddr_in6 to6 = {.sin6_family = AF_INET6, .sin6_port = to.sin_port};
+            int fd = fds[into][v6] = socket(v6 ? AF_INET6 : AF_INET, SOCK_STREAM | SOCK_NONBLOCK, 0);
+            inet_pton(v6 ? AF_INET6 : AF_INET, ends[into][v6], v6 ? (void *)&to6.sin6_addr : (void *)&to.sin_addr);
+            printf("%s: connect=%ld\n", ends[into][v6],
+                   result(connect(fd, v6 ? (void *)&to6 : (void *)&to, v6 ? sizeof to6 : sizeof to)));
+        }
+    for (int step = 0; step < 2; step++) {
+        usleep(step ? 1000000 : 500000);
+        for (int into = 0; into < 2; into++)
+            for (int v6 = 0; v6 < 2; v6++) {
+                if (step == 0) {
+                    route_to(ctl, RTM_DELROUTE, ends[into][v6], into ? lost[v6] : NULL, "delete the route");
+                    route_to(ctl, RTM_NEWROUTE, ends[into][v6], into ? NULL : gateway[v6], "another");
+                    continue;
+                }
+                struct pollfd p = {fds[into][v6], POLLOUT, 0};
+                int error = 0, ready = poll(&p, 1, 0);
+                socklen_t size = sizeof error;
+                getsockopt(p.fd, SOL_SOCKET, SO_ERROR, &error, &size);
+                printf("%s: ready=%d error=%d\n", ends[into][v6], ready, error);
+            }
+    }
+    printf("RetransSegs=%ld\n", sent_again() - before);
 }
 /* What becomes of a connection whose SYN waits for a neighbour nobody
    answers for, of each family:
@@ -1202,19 +1274,30 @@ static void listens(int port) {
      which alone goes: the first went with the neighbour;
    - "reset": the same, and a reset of too low a TTL answers the next SYN,
      which changes nothing: the one after opens the connection.
-   The last three begin half a second after a datagram has asked for the
+   And of one whose SYN is lost, sent to a link address nothing has:
+   - "lost": its route takes another gateway, which the next SYN goes to;
+   - "moved": its neighbour gets its right address;
+   - "gone": it has no route for its next three SYNs, but one after;
+   - "late": as "lost", but the SYN lost is one sent again after a host
+     unreachable that is not taken notice of.
+   "route", "dropped" and "reset" begin half a second after a datagram has asked for the
    neighbour, so that no SYN sent again comes as that gives up. Linux's
    timers run late, never early, so times are given in half seconds. */
 static int syn_waits_rows(void) {
-    enum { GATEWAY, ROUTE, DROPPED, RESET, KINDS, END = 6000 };
-    static const char *names[] = {"gateway", "route", "dropped", "reset"};
+    enum { GATEWAY, ROUTE, DROPPED, RESET, LOST, MOVED, GONE, LATE, KINDS, END = 6000 };
+    static const char *names[] = {"gateway", "route", "dropped", "reset", "lost", "moved", "gone", "late"};
     /* The neighbour each waits for, and where each goes. */
-    static const char *hops[2][KINDS] = {{"10.0.0.21", "10.0.0.23", "10.0.0.24", "10.0.0.25"},
-                                         {"2001:db8::21", "2001:db8::23", "2001:db8::24", "2001:db8::25"}};
-    static const char *ends[2][KINDS] = {{"10.9.1.9", "10.9.2.9", "10.0.0.24", "10.0.0.25"},
-                                         {"2001:db8:9:1::9", "2001:db8:9:2::9", "2001:db8::24", "2001:db8::25"}};
+    static const char *hops[2][KINDS] = {
+        {"10.0.0.21", "10.0.0.23", "10.0.0.24", "10.0.0.25", "10.0.0.26", "10.0.0.27", "10.0.0.28", "10.0.0.29"},
+        {"2001:db8::21", "2001:db8::23", "2001:db8::24", "2001:db8::25", "2001:db8::26", "2001:db8::27", "2001:db8::28",
+         "2001:db8::29"}};
+    static const char *ends[2][KINDS] = {
+        {"10.9.1.9", "10.9.2.9", "10.0.0.24", "10.0.0.25", "10.9.3.9", "10.0.0.27", "10.9.4.9", "10.9.5.9"},
+        {"2001:db8:9:1::9", "2001:db8:9:2::9", "2001:db8::24", "2001:db8::25", "2001:db8:9:3::9", "2001:db8::27",
+         "2001:db8:9:4::9", "2001:db8:9:5::9"}};
     static const char *others[2][2] = {{"10.0.0.22", "10.0.0.2"}, {"2001:db8::22", "2001:db8::2"}};
-    static const int times[] = {0, 500, 750, 3250, 4000};
+    static const int times[] = {0, 500, 750, 3250, 4000, 4250};
+    enum { STEPS = sizeof times / sizeof times[0] };
     printf("unshare=%ld\n", result(unshare(CLONE_NEWNET)));
     int ctl = route_socket(0);
     events = route_socket(1);
@@ -1237,11 +1320,18 @@ static int syn_waits_rows(void) {
     address6(far, VB, "2001:db8::2", "add vb's IPv6 address");
     listens(9);
     for (int v6 = 0; v6 < 2; v6++)
-        for (int kind = GATEWAY; kind <= ROUTE; kind++) vb_has(far, ends[v6][kind]);
+        for (int kind = GATEWAY; kind < KINDS; kind++)
+            if (kind != DROPPED && kind != RESET) vb_has(far, ends[v6][kind]);
+    vb_has(far, "10.9.6.9");
+    vb_has(far, "2001:db8:9:6::9");
     printf("setns=%ld\n", result(setns(home, CLONE_NEWNET)));
     for (int v6 = 0; v6 < 2; v6++)
-        for (int kind = GATEWAY; kind <= ROUTE; kind++)
-            route_to(ctl, RTM_NEWROUTE, ends[v6][kind], hops[v6][kind], "a route");
+        for (int kind = GATEWAY; kind < KINDS; kind++) {
+            if (strcmp(ends[v6][kind], hops[v6][kind]))
+                route_to(ctl, RTM_NEWROUTE, ends[v6][kind], hops[v6][kind], "a route");
+            if (kind >= LOST && kind <= GONE) at_address(ctl, hops[v6][kind], 0x77);
+        }
+    long unrouted[2] = {no_routes(0), no_routes(1)};
 
     struct pollfd polls[2 * KINDS];
     long ended[2 * KINDS];
@@ -1254,7 +1344,7 @@ static int syn_waits_rows(void) {
     clock_gettime(CLOCK_MONOTONIC, &start);
     for (int next = 0;;) {
         long now = since(&start);
-        for (; next < 5 && times[next] <= now; next++) {
+        for (; next < STEPS && times[next] <= now; next++) {
             if (now - times[next] >= 200) printf("late: %d at %ld\n", times[next], now);
             if (next == 4) {
                 printf("setns=%ld\n", result(setns(there, CLONE_NEWNET)));
@@ -1263,6 +1353,8 @@ static int syn_waits_rows(void) {
             }
             for (int i = 0; i < 2 * KINDS; i++) {
                 int v6 = i / KINDS, kind = i % KINDS;
+                /* Those that begin with a datagram, and those that take no notice of an error. */
+                int asks = kind >= ROUTE && kind <= RESET, deaf = asks || kind == LATE;
                 const char *hop = hops[v6][kind], *end = ends[v6][kind];
                 int least = next < (kind == RESET ? 4 : 3) ? 255 : 0;
                 struct sockaddr_in to = {.sin_family = AF_INET, .sin_port = htons(kind == RESET ? 10 : 9)};
@@ -1270,14 +1362,14 @@ static int syn_waits_rows(void) {
                 const struct sockaddr *name = v6 ? (void *)&to6 : (void *)&to;
                 void *ip = v6 ? (void *)&to6.sin6_addr : (void *)&to.sin_addr;
                 socklen_t size = v6 ? sizeof to6 : sizeof to;
-                if (next == 0 && kind != GATEWAY) {
+                if (next == 0 && asks) {
                     int fd = socket(v6 ? AF_INET6 : AF_INET, SOCK_DGRAM, 0);
                     inet_pton(v6 ? AF_INET6 : AF_INET, hop, ip);
                     printf("datagram=%ld\n", result(sendto(fd, "d", 1, 0, name, size)));
                 }
-                if (next == (kind == GATEWAY ? 0 : 1)) {
+                if (next == (asks ? 1 : 0)) {
                     int fd = polls[i].fd = socket(v6 ? AF_INET6 : AF_INET, SOCK_STREAM | SOCK_NONBLOCK, 0);
-                    if (kind != GATEWAY)
+                    if (deaf)
                         setsockopt(fd, v6 ? IPPROTO_IPV6 : IPPROTO_IP, v6 ? 73 : 21, &least, sizeof least);
                     inet_pton(v6 ? AF_INET6 : AF_INET, end, ip);
                     printf("%s %s: connect=%ld\n", names[kind], end, result(connect(fd, name, size)));
@@ -1287,18 +1379,24 @@ static int syn_waits_rows(void) {
                     route_to(ctl, RTM_NEWROUTE, end, others[v6][0], "another");
                 }
                 if (next == 2 && kind == GATEWAY) at_vb(ctl, hop);
-                if (next == (kind == RESET ? 4 : 3) && kind != GATEWAY)
+                if (next == (kind == RESET ? 4 : 3) && deaf)
                     printf("least=%ld\n", result(setsockopt(polls[i].fd, v6 ? IPPROTO_IPV6 : IPPROTO_IP, v6 ? 73 : 21,
                                                             &least, sizeof least)));
                 if (next == 3 && kind == ROUTE) route_to(ctl, RTM_DELROUTE, end, hop, "delete the route");
                 if (next == 4 && kind == ROUTE) route_to(ctl, RTM_NEWROUTE, end, others[v6][1], "another");
-                if (next == 3 && kind >= DROPPED) vb_has(far, end);
+                if (next == 3 && (kind == DROPPED || kind == RESET)) vb_has(far, end);
                 if (next == 3 && kind == DROPPED) at_vb(ctl, hop);
+                if (next == 3 && kind == LATE) at_address(ctl, hop, 0x77);
+                if (next == 1 && kind == MOVED) at_vb(ctl, hop);
+                if ((next == 1 && (kind == LOST || kind == GONE)) || (next == 5 && kind == LATE))
+                    route_to(ctl, RTM_DELROUTE, end, hop, "delete the route");
+                if ((next == 1 && kind == LOST) || (next == 3 && kind == GONE) || (next == 5 && kind == LATE))
+                    route_to(ctl, RTM_NEWROUTE, end, others[v6][1], "another");
             }
         }
         now = since(&start);
         if (now >= END) break;
-        long until = (next < 5 ? times[next] : END) - now;
+        long until = (next < STEPS ? times[next] : END) - now;
         if (poll(polls, 2 * KINDS, (int)(until > 0 ? until : 0)) <= 0) continue;
         for (int i = 0; i < 2 * KINDS; i++) {
             if (polls[i].fd < 0 || !polls[i].revents) continue;
@@ -1315,6 +1413,8 @@ static int syn_waits_rows(void) {
         else
             printf("error=%d at %ld\n", error[i], ended[i] / 500 * 500);
     }
+    for (int v6 = 0; v6 < 2; v6++) printf("OutNoRoutes=%ld\n", no_routes(v6) - unrouted[v6]);
+    lo_rows(ctl, (const char *[]){hops[0][GONE], hops[1][GONE]}, (const char *[]){others[0][1], others[1][1]});
     return 0;
 }
 

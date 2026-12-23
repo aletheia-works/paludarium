@@ -327,15 +327,16 @@ still follow 7.0 and are moving to master
   neighbour that nobody answers counts as it goes into that neighbour's
   queue, when an IPv6 one sent again takes another hop, and not while it
   waits there, as Linux sends nothing again then
-  (`skb_still_in_host_queue`). That such a SYN came to another namespace
+  (`skb_still_in_host_queue`). One to an anycast address through the
+  loopback does not count as it is sent again. That such a SYN came to another namespace
   does not count there. Of ICMPv6, neither what Linux sends again on its
   timers counts (solicitations, router solicitations, MLD reports), nor
   duplicate address detection, nor the probes of a neighbour whose entry
   ages, as none is sent here. A connection that nobody answers ARP or
   neighbour discovery for counts no host unreachable once its socket is
-  closed. Where a
-  SYN's timeout comes just as the neighbour gives up, Linux may send it
-  again then or not, by which of its timers runs first.
+  closed. Where a SYN's timeout comes just as the neighbour gives up, Linux
+  may send it again then or not, by which of its timers runs first; the
+  differential cases keep clear of that moment.
   Of `netstat`, the counts the [features](./features) name are counted,
   and the others are 0: nothing here counts the other items of `TcpExt`,
   of `IpExt` (IP's octets and packets by kind) or of `MPTcpExt` (there are
@@ -2281,7 +2282,10 @@ still follow 7.0 and are moving to master
   Linux master does since 9fdd3fac63fb, where v7.0 compares the TTL of the
   SYN that the error quotes. They differ only where the socket's `IP_TTL`
   and the default TTL are on different sides of `IP_MINTTL`. IPv6's
-  `IPV6_MINHOPCOUNT` is as in both.
+  `IPV6_MINHOPCOUNT` is as in both. A reset of a TTL less than that, which
+  Linux ignores, still refuses a connection where it answers the first SYN;
+  one that answers a SYN sent again is ignored here too. This is being
+  implemented.
 - **The error queue**: `IP_RECVERR` and `IPV6_RECVERR` queue only ICMP's
   port unreachable and host unreachable (ICMPv6's address unreachable)
   and ICMPv6's no route, the ICMP errors made here, a local `EMSGSIZE`,
@@ -2564,7 +2568,9 @@ still follow 7.0 and are moving to master
   routes a request adds, with a gateway too, as IPv4's, and IPv6's TCP
   and UDP and its neighbours, but no proxy entry (`EOPNOTSUPP`). An IPv6
   gateway's neighbour state does not steer a lookup, as Linux's
-  `rt6_check_neigh` does among routes of one metric. Of an IPv6 multipath
+  `rt6_check_neigh` does among routes of one metric, nor does it choose
+  among a multipath route's hops, where Linux passes by one whose neighbour
+  has failed; both are being implemented. Of an IPv6 multipath
   route's hops through the device asked for, the first is taken, as Linux
   master does (d25e7e9d8a6c), where 7.0 takes the one of the flow's hash;
   the nightly comparison with [the latest kernel](../design/quality#the-latest-kernel)
@@ -2577,9 +2583,12 @@ still follow 7.0 and are moving to master
   a new hash and looks its route up anew, as Linux master's does
   (`__sk_rethink_txhash_reset_dst`), so that a connection whose first SYN
   was lost through one hop may open through another; unit tests check that
-  too. None is sent again while one waits for its neighbour.
-  A SYN that a listener's full queue dropped is sent again by the hop
-  that reached it, and an open connection keeps its path, where Linux
+  too. An IPv4 SYN sent again looks its route up anew as well, without a new
+  hash. Of either, none is sent again while one waits for its neighbour.
+  A SYN sent again whose route by then leads to an address of its own
+  namespace, or off the guest's networks, is not sent. A SYN that a
+  listener's full queue dropped is sent again by the hop that reached it,
+  whatever its route is by then, of IPv4 too, and an open connection keeps its path, where Linux
   master's SYN or segment sent again after a timeout may take another
   hop in either case, and duplicate data that
   comes with a new flow label draws a new hash

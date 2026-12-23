@@ -42,15 +42,14 @@ pub(crate) struct Tif {
     uninterruptible: AtomicBool,
     /// What wakes it from such a wait.
     wake: Arc<AtomicBool>,
-    /// Its own pending standard signals as its last drain, take or discard
+    /// Its own pending standard signals as its last drain or take
     /// left them, or more: all of them until that first drain, and those
     /// queued for it since then without its inbox, which it has not drained
     /// yet ([`Self::queues`] counts on no fewer).
     own: AtomicU64,
-    /// The stop signals and SIGCONT the other took away from it since it
-    /// last began a drain, which may still have them: `own` has none of
-    /// them until the next one ([`Self::begin_drain`]).
-    taken_away: AtomicU64,
+    /// The generation each of `own` was sent in: a discard since then took
+    /// it away, though the thread may still have it ([`Self::holds`]).
+    born: [AtomicU64; 31],
     /// Its process is the init of a nested PID namespace, as its
     /// [`Targets`] say.
     unkillable: AtomicBool,
@@ -72,34 +71,30 @@ impl Tif {
             ..Self::default()
         }
     }
-    pub(crate) fn set_own(&self, set: u64) {
-        let taken_away = || !self.taken_away.load(Ordering::SeqCst);
-        self.own.store(set & taken_away(), Ordering::SeqCst);
-        // Of a discard between the two, which cleared it before.
-        self.own.fetch_and(taken_away(), Ordering::SeqCst);
-    }
-    /// The thread drops what was taken away from it, and tells what is left
-    /// ([`Self::set_own`]). Before it does either.
-    pub(crate) fn begin_drain(&self) {
-        self.taken_away.store(0, Ordering::SeqCst);
+    /// Tells its own pending standard signals, each with the generation it
+    /// was sent in ([`signals::own_set`]).
+    pub(crate) fn set_own(&self, own: impl Iterator<Item = (i32, u64)>) {
+        let set = own.fold(0, |set, (number, born)| {
+            self.born[number as usize - 1].store(born, Ordering::SeqCst);
+            set | signals::bit(number)
+        });
+        self.own.store(set, Ordering::SeqCst);
     }
     /// Whether standard signal `number` is pending for the thread alone, as
     /// it last told: not before it first tells, while `own` has every bit.
-    pub(crate) fn holds(&self, number: i32) -> bool {
-        let own = self.own.load(Ordering::SeqCst);
-        (1..32).contains(&number) && own >> 63 == 0 && own >> (number - 1) & 1 != 0
+    /// Nor one that `discards` took away since it was sent, which the thread
+    /// drops only at its next drain, whatever it tells until then.
+    pub(crate) fn holds(&self, number: i32, discards: Option<&signals::Discards>) -> bool {
+        self.own.load(Ordering::SeqCst) >> 63 == 0 && self.may_hold(number, discards)
     }
-    /// No standard signal `number` is pending for the thread any more: a
-    /// discard took them all away, though the thread drops its own only at
-    /// its next drain.
-    pub(crate) fn forget_own(&self, number: i32) {
-        if (1..32).contains(&number) {
-            let bit = 1u64 << (number - 1);
-            if matches!(number, 18..=22) {
-                self.taken_away.fetch_or(bit, Ordering::SeqCst);
-            }
-            self.own.fetch_and(!bit, Ordering::SeqCst);
-        }
+    /// [`Self::holds`], or it has not told yet.
+    fn may_hold(&self, number: i32, discards: Option<&signals::Discards>) -> bool {
+        (1..32).contains(&number)
+            && self.own.load(Ordering::SeqCst) & signals::bit(number) != 0
+            && discards.is_none_or(|discards| {
+                let born = self.born[number as usize - 1].load(Ordering::SeqCst);
+                !discards.discarded_since(number, born)
+            })
     }
     /// Whether its process, the init of a nested PID namespace, drops
     /// signal `number` as it is sent when it has no handler for it, as
@@ -122,10 +117,15 @@ impl Tif {
     /// for a traced thread, whose action ignores it (`ignored`); and no
     /// standard signal of its number is pending for the thread already
     /// (`legacy_queue`).
-    pub(crate) fn queues(&self, number: i32, ignored: bool) -> bool {
+    pub(crate) fn queues(
+        &self,
+        number: i32,
+        ignored: bool,
+        discards: Option<&signals::Discards>,
+    ) -> bool {
         let bit = 1u64 << (number - 1);
         let kept = self.blocked() & bit != 0 || self.traced.load(Ordering::SeqCst) || !ignored;
-        kept && (number >= 32 || self.own.load(Ordering::SeqCst) & bit == 0)
+        kept && !self.may_hold(number, discards)
     }
     pub(crate) fn blocked(&self) -> u64 {
         self.blocked.load(Ordering::SeqCst)
@@ -372,13 +372,6 @@ impl Targets {
         let mut list = self.list();
         (list.leader, list.current) = (tid, tid);
         list.threads = vec![(tid, Arc::clone(tif))];
-    }
-    /// A discard took every pending signal `number` away from the threads
-    /// (`flush_sigqueue_mask` on each): one sent next counts as it is sent.
-    pub(crate) fn forget_own(&self, number: i32) {
-        for (_, tif) in &self.list().threads {
-            tif.forget_own(number);
-        }
     }
     /// No thread is in a group stop any more: SIGCONT came.
     pub(crate) fn resume(&self) {

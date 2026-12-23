@@ -1556,7 +1556,6 @@ impl ThreadGroup {
             .unwrap_or_else(PoisonError::into_inner);
         pending.pending.retain(|signal| signal.number != number);
         drop(pending);
-        self.targets.forget_own(number);
         self.inbox_of_process().purge(number);
         for inbox in self
             .members
@@ -3266,7 +3265,6 @@ impl ThreadGroup {
             .filter_map(|signal| signal.timer)
             .collect();
         self.discards.mark(number);
-        self.targets.forget_own(number);
         self.discards.apply(local);
         let mut pending = self
             .process_pending

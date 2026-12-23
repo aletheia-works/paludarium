@@ -333,7 +333,7 @@ impl SignalInbox {
         let mut signal = signal;
         let target = signal.target;
         // One its thread took in and did not take yet: this is one with it.
-        if target == signals::PendingTarget::Thread && self.tif.holds(number) {
+        if target == signals::PendingTarget::Thread && self.holds(number) {
             return Ok(false);
         }
         receiver.account().queue(&mut signal)?;
@@ -489,12 +489,19 @@ impl SignalInbox {
     fn address(&self) -> usize {
         std::ptr::from_ref(self) as usize
     }
+    /// Whether its thread has standard signal `number` pending for itself
+    /// alone ([`Tif::holds`]).
+    fn holds(&self, number: i32) -> bool {
+        let discards = self.discards.lock().unwrap_or_else(PoisonError::into_inner);
+        self.tif.holds(number, discards.as_deref())
+    }
     /// Counts signal `number`, sent for this inbox's thread, as an arrival
     /// for every thread of the group if Linux would queue it; whether it did.
     /// Under the queue's lock, which a drain sets the thread's own pending
     /// signals under ([`Tif::set_own`]).
     fn count_sent(&self, number: i32, ignored: bool) -> bool {
-        if !self.tif.queues(number, ignored) {
+        let discards = self.discards.lock().unwrap_or_else(PoisonError::into_inner);
+        if !self.tif.queues(number, ignored, discards.as_deref()) {
             return false;
         }
         if let Some(count) = &*self.arrivals.lock().unwrap_or_else(PoisonError::into_inner) {
@@ -620,7 +627,6 @@ impl SignalInbox {
             .unwrap_or_else(PoisonError::into_inner)
             .clone();
         let mut queue = self.queue.lock().unwrap_or_else(PoisonError::into_inner);
-        self.tif.begin_drain();
         let handed = discards
             .as_ref()
             .map_or(0, |discards| discards.apply_by(process, self.address()));
@@ -851,8 +857,9 @@ mod signals_time_tests {
         let count = Arc::<crate::signalfd::Arrivals>::default();
         let actions = crate::threads::ActionSlot::default();
         let [one, two] = [SignalInbox::default(), SignalInbox::default()];
+        let discards = Arc::<signals::Discards>::default();
         for inbox in [&one, &two] {
-            inbox.attach(Arc::default(), Arc::clone(&count));
+            inbox.attach(Arc::clone(&discards), Arc::clone(&count));
             inbox.follow_actions(Arc::clone(&actions));
         }
         let mut state = ThreadState::default();
@@ -861,7 +868,6 @@ mod signals_time_tests {
         two.drain(&mut state);
         assert_eq!(one.others_arrivals(), 1);
         // The caller's own discard.
-        let discards = signals::Discards::default();
         discards.mark(10);
         discards.apply(&mut state);
         two.send_thread(10, 0).unwrap();
@@ -870,7 +876,6 @@ mod signals_time_tests {
         assert_eq!(one.others_arrivals(), 2);
         // Another thread's, which it drops at its next drain.
         discards.mark(10);
-        two.tif().forget_own(10);
         two.send_thread(10, 0).unwrap();
         assert_eq!(one.others_arrivals(), 3);
         two.drain(&mut state);
@@ -883,6 +888,39 @@ mod signals_time_tests {
         signals::queue(&mut state, signals::PendingSignal::thread(18, 0));
         two.send_thread(20, 0).unwrap();
         assert_eq!(one.others_arrivals(), 5);
+    }
+
+    /// A stop signal sent once SIGCONT took the last one away is queued,
+    /// also when the thread took that one in between the discard's mark and
+    /// its purge, and whatever the thread tells before its next drain.
+    #[test]
+    fn a_signal_taken_in_during_a_discard_holds_back_no_other() {
+        let discards = Arc::<signals::Discards>::default();
+        let inbox = SignalInbox::default();
+        inbox.attach(Arc::clone(&discards), Arc::default());
+        let mut state = ThreadState {
+            signal_mask: !0,
+            ..ThreadState::default()
+        };
+        state.seat.take(inbox.tif(), !0);
+        let send = |number| {
+            let signal = signals::PendingSignal::thread(number, 0);
+            inbox.send_queued(signal, Sent::Leader, &inbox)
+        };
+        inbox.drain(&mut state);
+        for number in [10, 20] {
+            assert_eq!(send(number), Ok(true), "{number}");
+            discards.mark(number);
+            inbox.drain(&mut state);
+            assert!(inbox.purge(number).is_empty());
+            assert_eq!(state.pending.len(), 1, "{number}");
+            signals::refresh_own(&state);
+            assert_eq!(send(number), Ok(true), "{number}");
+            inbox.drain(&mut state);
+            assert_eq!(state.pending.len(), 1, "{number}");
+            assert_eq!(send(number), Ok(false), "{number}");
+            assert_eq!(signals::take_pending(&mut state, 0).number, number);
+        }
     }
 
     /// The init of a nested PID namespace drops a signal it has no handler

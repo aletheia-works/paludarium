@@ -1795,7 +1795,7 @@ fn a_second_stop_signal_is_not_queued_until_sigcont_takes_the_first() {
             let left: Vec<i32> = own.chain(process.iter().map(|s| s.number)).collect();
             assert_eq!(left, [first], "{first}");
             state.pending.clear();
-            inbox.tif().set_own(0);
+            inbox.tif().set_own(std::iter::empty());
             let set = signals::bit(first);
             assert_eq!(group.take_process_signal(set).is_some(), !to_thread);
         }

@@ -118,6 +118,21 @@ static int qof(pid_t p) {
     if (f) fclose(f);
     return q;
 }
+/* Waits, for 5 seconds at most, until p's user has no more than most signals
+   queued: paludarium lets go of one taken away from a thread as that looks. */
+static void settle(pid_t p, int most) {
+    for (int i = 0; i < 500; i++) {
+        char n[64], l[256];
+        snprintf(n, 64, "/proc/%d/status", p);
+        FILE *f = fopen(n, "r");
+        int q = 0;
+        while (f && fgets(l, 256, f))
+            if (!strncmp(l, "SigQ:", 5)) q = atoi(l + 6);
+        if (f) fclose(f);
+        if (q <= most) return;
+        usleep(10000);
+    }
+}
 static void siglimit(pid_t p, uint64_t s, uint64_t h) {
     struct rlimit r = {s, h};
     if (prlimit(p, RLIMIT_SIGPENDING, &r, NULL)) printf("[prlimit %s] ", en(errno));
@@ -319,12 +334,12 @@ CASE(stop_twice) {
         for (;;) pause();
     }
     int sent[] = {SIGTSTP, SIGTSTP, SIGCONT, SIGCONT, SIGTTIN, SIGTTIN, SIGTSTP, SIGCONT, SIGTTOU};
+    int left[] = {1, 1, 1, 1, 1, 1, 2, 1, 1};
     for (int thread = 0; thread < 2; thread++) {
         for (unsigned i = 0; i < sizeof sent / sizeof *sent; i++) {
             int r = thread ? syscall(SYS_tgkill, p, p, sent[i]) : kill(p, sent[i]);
-            /* paludarium takes one away from a thread as that looks. */
-            usleep(20000);
             printf("%d:%s", sent[i], en(r ? errno : 0));
+            settle(p, left[i]);
             qof(p);
             printf(" ");
         }

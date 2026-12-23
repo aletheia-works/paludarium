@@ -564,17 +564,18 @@ pub(crate) fn broken_pipe(process: &mut ThreadState) {
     queue(process, PendingSignal::thread(13, 0));
     refresh_own(process);
 }
-/// The standard signals pending for `process`'s thread alone, as
+/// The standard signals pending for `process`'s thread alone, each with
+/// the generation it was sent in, as
 /// [`crate::targets::Tif::queues`] reads them: not one Linux would have
 /// dropped as ignored, which waits here until delivery drops it.
-pub(crate) fn own_set(process: &ThreadState) -> u64 {
+pub(crate) fn own_set(process: &ThreadState) -> impl Iterator<Item = (i32, u64)> {
     process
         .pending
         .iter()
         .filter(|s| {
             s.target == PendingTarget::Thread && (1..32).contains(&s.number) && wakes(process, s)
         })
-        .fold(0, |set, s| set | 1 << (s.number - 1))
+        .map(|s| (s.number, s.born))
 }
 /// Removes `process`'s pending signal at `index`, as its thread takes it,
 /// and tells its [`crate::targets::Tif`] that it is no longer pending, so

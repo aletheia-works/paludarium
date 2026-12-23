@@ -244,6 +244,54 @@ fn a_broken_pipe_adds_no_signal_to_one_that_waits_in_the_inbox() {
     assert_eq!(state.pending.len(), 1);
 }
 
+/// Runs `one` and `other` at the same moment.
+fn together(one: impl FnOnce() + Send, other: impl FnOnce() + Send) {
+    let ready = std::sync::atomic::AtomicUsize::new(0);
+    let start = || {
+        ready.fetch_add(1, Ordering::SeqCst);
+        while ready.load(Ordering::SeqCst) < 2 {
+            std::hint::spin_loop();
+        }
+    };
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            start();
+            other();
+        });
+        start();
+        one();
+    });
+}
+
+/// The SIGPIPE of a write and one another thread sends at the same moment
+/// are one, whichever comes first.
+#[test]
+fn a_broken_pipe_and_a_sent_sigpipe_at_once_count_as_one() {
+    let (_, task, account) = task(Vec::new(), 9);
+    let inbox = SignalInbox::default();
+    inbox.count_in(account);
+    let mut state = ThreadState {
+        signal_mask: !0,
+        counted: Counted::new(&task),
+        seat: crate::targets::Seat::Thread(Arc::clone(inbox.tif())),
+        ..ThreadState::default()
+    };
+    for round in 0..3_000 {
+        inbox.drain(&mut state);
+        state.pending.clear();
+        signals::refresh_own(&state);
+        assert_eq!(task.signals(), 0);
+        together(
+            || signals::broken_pipe(&mut state, &inbox),
+            || {
+                let sent = PendingSignal::thread(13, signals::SI_TKILL);
+                inbox.send_pending(sent).unwrap();
+            },
+        );
+        assert_eq!(task.signals(), 1, "round {round}");
+    }
+}
+
 /// A signal sent while its thread has one of the number is one with that,
 /// though the thread takes it before it looks for more.
 #[test]

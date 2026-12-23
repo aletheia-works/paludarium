@@ -570,10 +570,7 @@ pub(crate) fn queue(process: &mut ThreadState, signal: PendingSignal) {
 /// `send_sig` to `current` does: none beside one sent it during the call,
 /// which waits there.
 pub(crate) fn broken_pipe(process: &mut ThreadState, inbox: &crate::SignalInbox) {
-    if !inbox.has_for_thread(13) {
-        queue(process, PendingSignal::thread(13, 0));
-        refresh_own(process);
-    }
+    inbox.send_own(process, PendingSignal::thread(13, 0));
 }
 /// The standard signals pending for `process`'s thread alone, each with
 /// the generation it was sent in, as

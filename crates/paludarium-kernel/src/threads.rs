@@ -1278,7 +1278,14 @@ impl ThreadGroup {
         // The tick lag is in CPU time, and taking it off the user time as
         // well can only make SIGVTALRM later than Linux's, never earlier.
         let user = times.user().saturating_sub(behind);
-        let mut due = Vec::new();
+        // `check_cpu_itimer` and `check_rlimit` send to the thread that runs,
+        // whose user the signal counts for. It is sent under the timers'
+        // lock, as under Linux's `siglock`: once a thread has set a timer
+        // anew, no signal of its last setting comes.
+        let send = |number| {
+            let signal = signals::PendingSignal::user(number, 128);
+            let _ = self.send_process_signal_to(signal, Sent::Thread(runner));
+        };
         // Linux checks ITIMER_PROF first.
         for (index, number, now) in [(1, 27, now), (0, 26, user)] {
             let timer = &mut timers.itimers[index];
@@ -1287,27 +1294,20 @@ impl ThreadGroup {
                     0 => 0,
                     incr => timer.expires.saturating_add(incr),
                 };
-                due.push(number);
+                send(number);
             }
         }
         let (soft, hard) = timers.limit;
         if soft != u64::MAX {
             if hard != u64::MAX && now >= hard.wrapping_mul(1_000_000_000) {
-                due.push(9);
+                send(9);
             } else if now >= soft.wrapping_mul(1_000_000_000) {
-                due.push(24);
+                send(24);
                 timers.limit.0 = soft.wrapping_add(1);
             }
         }
         self.cpu_timers_armed
             .store(timers.armed(), Ordering::SeqCst);
-        drop(timers);
-        // `check_cpu_itimer` and `check_rlimit` send to the thread that runs,
-        // whose user the signal counts for.
-        for number in due {
-            let signal = signals::PendingSignal::user(number, 128);
-            let _ = self.send_process_signal_to(signal, Sent::Thread(runner));
-        }
     }
     pub(crate) fn inbox_of_process(&self) -> Arc<SignalInbox> {
         Arc::clone(
@@ -1719,9 +1719,10 @@ impl ThreadGroup {
     /// files of this process and of those sharing its dispositions, as
     /// Linux's `signalfd_notify` wakes them then, not as a thread takes it
     /// in later; but a standard one already pending for the process, which
-    /// queues nothing (`legacy_queue`), does not. That is looked at before
-    /// the signal is queued, under another lock: a drain or another sender
-    /// in between can make it count once where Linux wakes none.
+    /// queues nothing (`legacy_queue`), does not. The process's pending
+    /// signals stay locked from that look until it is queued, so that no
+    /// drain moves one there in between. Every sender takes these locks in
+    /// one order: the CPU timers', the pending signals', the inbox's.
     pub(crate) fn send_process_signal_to(
         &self,
         signal: signals::PendingSignal,
@@ -1731,25 +1732,6 @@ impl ThreadGroup {
         if !self.prepare(number, sent) {
             return Ok(());
         }
-        let fresh = !(1..32).contains(&number)
-            || !self
-                .process_pending
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .pending
-                .iter()
-                .any(|s| {
-                    // Not one a SIGCONT or stop signal took away as it moved
-                    // here from the inbox.
-                    s.number == number
-                        && s.target == signals::PendingTarget::Process
-                        && !self.discards.discarded_since(number, s.born)
-                });
-        // One with that signal is not sent, as another thread may take that
-        // one before this is drained.
-        if !fresh {
-            return Ok(());
-        }
         let inbox = self.inbox_of_process();
         // It counts for the thread it is sent through.
         let named = match sent {
@@ -1757,15 +1739,33 @@ impl ThreadGroup {
             Sent::Thread(tid) => self.member(tid),
             Sent::Alive(_) => self.targets.named(sent).and_then(|tid| self.member(tid)),
         };
+        let process = self
+            .process_pending
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        // One with a signal pending there is not sent, as another thread may
+        // take that one before this is drained.
+        let waits = (1..32).contains(&number)
+            && process.pending.iter().any(|s| {
+                // Not one a SIGCONT or stop signal took away as it moved
+                // here from the inbox.
+                s.number == number
+                    && s.target == signals::PendingTarget::Process
+                    && !self.discards.discarded_since(number, s.born)
+            });
+        if waits {
+            return Ok(());
+        }
         let queued = inbox.send_queued(
             signals::PendingSignal {
-                counted: fresh,
+                counted: true,
                 ..signal
             },
             sent,
             named.as_ref().unwrap_or(&inbox),
         )?;
-        if queued && fresh {
+        drop(process);
+        if queued {
             self.signal_arrivals().add(1);
         }
         Ok(())
@@ -5005,6 +5005,38 @@ mod exec_thread_tests {
             .filter_map(|s| s.timer.map(|timer| (timer.id, timer.overrun)))
             .collect();
         assert_eq!(timers, [(1, 2), (2, 0)]);
+    }
+
+    /// A signal sent to a process as a thread takes in the one it has is one
+    /// with that, and counts no more: the sender, held up at the inbox, looks
+    /// at what is pending only once it can queue its own too.
+    #[test]
+    fn a_signal_sent_as_one_is_taken_in_counts_once() {
+        let group = ThreadGroup::default();
+        let counts = Arc::new(crate::nproc::Counts::default());
+        let user = (1, 1000);
+        let owners = Vec::new();
+        let task = Arc::new(counts.first(crate::nproc::Place { user, owners }));
+        let limit = Arc::new(crate::sigpending::Limit::new(9));
+        let inbox = group.inbox_of_process();
+        inbox.count_in(crate::sigpending::Account::new(
+            crate::nproc::Counted::new(&task),
+            &limit,
+        ));
+        let send = || group.send_process_from(10, 1, 0).unwrap();
+        send();
+        assert_eq!(counts.signals_of(user), 1);
+        std::thread::scope(|scope| {
+            let held = group.process_inbox.lock().unwrap();
+            let sender = scope.spawn(send);
+            // Late or not, it must come out the same.
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            inbox.drain_process(&mut group.process_pending.lock().unwrap());
+            drop(held);
+            sender.join().unwrap();
+        });
+        assert_eq!(counts.signals_of(user), 1);
+        assert_eq!(group.process_pending_signals().len(), 1);
     }
 
     fn group() -> ThreadGroup {

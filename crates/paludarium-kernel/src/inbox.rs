@@ -353,13 +353,20 @@ impl SignalInbox {
         self.notify_listeners();
         Ok(true)
     }
-    /// Whether signal `number` waits here for the thread alone.
-    pub(crate) fn has_for_thread(&self, number: i32) -> bool {
+    /// Queues the standard signal `signal` that `process`'s thread, whose
+    /// inbox this is, sends itself: none beside one of its number for the
+    /// thread that waits here. The lock is held until the thread has told
+    /// that it has it, so that another's send comes before or after the
+    /// whole of it.
+    pub(crate) fn send_own(&self, process: &mut ThreadState, signal: signals::PendingSignal) {
         let queue = self.queue.lock().unwrap_or_else(PoisonError::into_inner);
-        let target = signals::PendingTarget::Thread;
-        queue
-            .iter()
-            .any(|s| s.number == number && s.target == target)
+        let same = |s: &signals::PendingSignal| {
+            s.number == signal.number && s.target == signals::PendingTarget::Thread
+        };
+        if !queue.iter().any(same) {
+            signals::queue(process, signal);
+            signals::refresh_own(process);
+        }
     }
     pub(crate) fn subscribe(&self, wake: &Arc<AtomicBool>) {
         let mut listeners = self

@@ -1961,6 +1961,29 @@ fn a_cpu_timer_that_runs_out_again_counts_its_signal_once() {
         assert_eq!(group.process_pending_set().0, 1 << 26);
     }
 }
+/// A CPU timer's signal is queued before another thread can set the timer
+/// anew, so none of its last setting comes after that.
+#[test]
+fn a_cpu_timer_s_signal_comes_before_the_timer_is_set_again() {
+    let (host, group, [(_, _), (runner, mut running)]) = two_threads();
+    running.signal_mask = 1 << 26;
+    runner.tif().set_blocked(1 << 26);
+    for round in 0..3_000 {
+        group.swap_cpu_timer(1, Some((10_000_000, 0)));
+        let now = 1_000 + (round + 1) * 40_000_000;
+        host.set_clock(paludarium_host::ClockId::Monotonic, now);
+        crate::account_cpu(&host, &group, &mut running, 2);
+        std::thread::scope(|scope| {
+            scope.spawn(|| group.expire_cpu_timers(Some(2), 0));
+            // Its time has run out: one tick is left until it expires.
+            while group.swap_cpu_timer(1, None).1 != 0 {
+                std::hint::spin_loop();
+            }
+            assert_eq!(group.process_pending_set().0, 1 << 26, "round {round}");
+        });
+        assert!(group.take_process_signal(1 << 26).is_some());
+    }
+}
 /// A thread in `rt_sigtimedwait` chosen for a signal it waits for, which
 /// its mask blocks, keeps that choice when a drain in its wait takes the
 /// look and leaves the signal: the wait takes it from the process's set.

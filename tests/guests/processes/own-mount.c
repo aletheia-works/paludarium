@@ -156,6 +156,45 @@ static void run(enum way way, enum kind kind) {
     }
     printf("\n");
 }
+/* Makes the folder this is in the root, a mount with /proc on it, and then
+ * new, a new tmpfs that shows it at "w", which leaves it on no mount. */
+static void leave_root(void) {
+    check("proc", mkdir("proc", 0755) || mount("/proc", "proc", NULL, MS_BIND | MS_REC, NULL));
+    check("first root", (int)syscall(SYS_pivot_root, ".", "b") || chdir("/") || umount2("/b", MNT_DETACH));
+}
+static void next_root(void) {
+    check("tmpfs", mount("t", "c", "tmpfs", 0, NULL));
+    check("folders", mkdir("c/old", 0755) || mkdir("c/w", 0755) || mkdir("c/proc", 0755));
+    check("bind", mount("/", "c/w", NULL, MS_BIND, NULL) || mount("/proc", "c/proc", NULL, MS_BIND | MS_REC, NULL));
+    check("next root", (int)syscall(SYS_pivot_root, "c", "c/old") || chdir("/") || umount2("/old", MNT_DETACH));
+}
+/* A file opened for writing by the link of a descriptor, whose name is not
+ * where it was, keeps its superblock from becoming read-only (EBUSY). */
+static void written(enum way way, enum kind kind) {
+    check("make", close(open("a/f", O_RDWR | O_CREAT | O_EXCL, 0644)));
+    if (way == PIVOTED) leave_root();
+    else before(way, 0);
+    int fd = open(way == PIVOTED ? "a/f" : "b/f", O_RDONLY);
+    check("open", fd < 0);
+    if (kind == REMOVED) check("remove", unlink("a/f"));
+    if (way == PIVOTED) next_root();
+    else after(way, 0);
+    char link[40];
+    snprintf(link, sizeof link, "/proc/self/fd/%d", fd);
+    int writer = open(link, O_RDWR), opened = writer < 0 ? errno : 0;
+    const char *at = way == PIVOTED ? "w" : ".";
+    int held = mount(NULL, at, NULL, MS_REMOUNT | MS_RDONLY, NULL) ? errno : 0;
+    close(writer);
+    printf("written, %s, %s: opened %d, read-only %d", ways[way], kinds[kind], opened, held);
+    if (kind == REMOVED) {
+        /* The file itself, removed and still open, refuses it too. */
+        printf("\n");
+        return;
+    }
+    int later = mount(NULL, at, NULL, MS_REMOUNT | MS_RDONLY, NULL) ? errno : 0;
+    int again = open(link, O_RDWR) < 0 ? errno : 0;
+    printf(", once closed %d, opened %d\n", later, again);
+}
 /* Runs f(way, kind) in a mount namespace and a tmpfs of its own. */
 static void apart(void (*f)(enum way, enum kind), enum way way, enum kind kind) {
     fflush(stdout);
@@ -189,6 +228,11 @@ int main(void) {
         for (int kind = 0; kind < KINDS; kind++) apart(changed, way, kind);
         apart(run, way, FILE_);
         apart(run, way, REMOVED);
+    }
+    static const enum way places[] = {THERE, DETACHED, COVERED, MOVED, PIVOTED};
+    for (size_t i = 0; i < sizeof places / sizeof *places; i++) {
+        apart(written, places[i], FILE_);
+        apart(written, places[i], REMOVED);
     }
     if (chdir("/") || rmdir(dir)) printf("left something: %d\n", errno);
     return 0;

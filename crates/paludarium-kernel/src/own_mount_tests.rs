@@ -136,3 +136,32 @@ fn a_file_maps_to_run_as_its_own_mount_allows() {
         assert!(noexec || mapped > 0, "{way}: {mapped:x}");
     }
 }
+
+#[test]
+fn a_writer_of_a_file_on_a_detached_mount_keeps_its_superblock_writable() {
+    const CLOSE: u64 = 3;
+    const O_RDWR: u64 = 2;
+    const EBUSY: i64 = -16;
+    for removed in [false, true] {
+        let mut e = made();
+        assert_eq!(e.on(MKNOD, "/tmp/a/f", [0o100644, 0]), 0);
+        bind(&mut e, "/tmp/a", 0);
+        let fd = opened(&mut e, "/tmp/b/f", 0);
+        if removed {
+            assert_eq!(e.on(UNLINK, "/tmp/a/f", [0, 0]), 0);
+        }
+        assert_eq!(e.on(UMOUNT2, "/tmp/b", [MNT_DETACH, 0]), 0);
+        let link = format!("/proc/self/fd/{fd}");
+        let writer = opened(&mut e, &link, O_RDWR);
+        let at = e.put(1, "/tmp/a");
+        let remount = [0, at, 0, MS_REMOUNT | MS_RDONLY, 0];
+        assert_eq!(e.call(MOUNT, remount), EBUSY, "{removed}");
+        if removed {
+            // On Linux the open file itself refuses it too.
+            continue;
+        }
+        assert_eq!(e.call(CLOSE, [writer, 0, 0, 0, 0]), 0);
+        assert_eq!(e.call(MOUNT, remount), 0);
+        assert_eq!(e.on(OPEN, &link, [O_RDWR, 0]), EROFS);
+    }
+}

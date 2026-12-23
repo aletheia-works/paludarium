@@ -1985,7 +1985,10 @@ impl CoherentFile {
                 if read_only {
                     return Err(EROFS);
                 }
-                self.writer = fs.mount_writer(&path, true);
+                self.writer = match self.held_mount() {
+                    Some(own) => Some(own.writer()),
+                    None => fs.mount_writer(&path, true),
+                };
             }
         }
         Ok(self)

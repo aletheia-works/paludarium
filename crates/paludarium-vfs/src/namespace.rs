@@ -415,6 +415,14 @@ impl HeldMount {
         }
         flags
     }
+    /// What a file open for writing on it holds while it lasts
+    /// (`mnt_get_write_access`), wherever the mount is.
+    #[must_use]
+    pub fn writer(&self) -> MountPin {
+        let pin = MountPin(Arc::clone(&self.0), true);
+        pin.take();
+        pin
+    }
 }
 
 /// A tmpfs superblock: its files, its device, and what `statfs` and

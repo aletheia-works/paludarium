@@ -249,6 +249,49 @@ mod process {
         cm.read(at, &mut buf).unwrap();
         assert_eq!(&buf, b"q");
     }
+    /// Whichever of two processes that share their memory (`CLONE_VM`) writes
+    /// what does not fit the limit, and whichever runs first after that, both
+    /// end; one with a copy goes on. Linux 7.4 was measured to do so.
+    #[test]
+    fn a_page_that_does_not_fit_ends_every_process_that_shares_the_memory() {
+        let killed = Next::Exit(ExitStatus::Signaled(9));
+        for child_runs_first in [false, true] {
+            let mut k = Kernel::new(Arc::new(paludarium_host::testing::RecordingHost::new()));
+            k.enter_thread(1);
+            let mut t = Thread::new(
+                1,
+                CpuState::new(GuestAddr(0x400000), GuestAddr(DATA + PAGE_SIZE)),
+            );
+            let meter = Arc::new(paludarium_mmu::MemoryMeter::new(PAGE_SIZE));
+            let m = AddressSpace::new().with_memory_meter(meter);
+            m.map_shared(
+                Some(GuestAddr(DATA)),
+                2 * PAGE_SIZE,
+                Prot::READ_WRITE,
+                MappingKind::Anonymous,
+            )
+            .unwrap();
+            m.write(GuestAddr(DATA), b"p").unwrap();
+            let (mut copy, mut copy_thread, copy_memory) = fork(&mut k, &mut t, &m);
+            syscall(&mut k, &mut t, &m, 56, [0x100 | 17, 0, 0, 0, 0, 0]);
+            let (mut sharer, mut sharer_thread) = k.take_child().unwrap();
+            assert!(sharer.take_spawn_memory().is_none());
+            assert_eq!(sharer.checkpoint(&mut sharer_thread, &m), Next::Resume);
+
+            assert!(m.write(GuestAddr(DATA + PAGE_SIZE), b"q").is_err());
+            if child_runs_first {
+                assert_eq!(sharer.checkpoint(&mut sharer_thread, &m), killed);
+                assert_eq!(k.checkpoint(&mut t, &m), killed);
+            } else {
+                assert_eq!(k.checkpoint(&mut t, &m), killed);
+                assert_eq!(sharer.checkpoint(&mut sharer_thread, &m), killed);
+            }
+            assert_eq!(
+                copy.checkpoint(&mut copy_thread, &copy_memory),
+                Next::Resume
+            );
+        }
+    }
     #[test]
     fn sleep_on_another_process_cpu_clock() {
         let host = Arc::new(paludarium_host::testing::RecordingHost::new());

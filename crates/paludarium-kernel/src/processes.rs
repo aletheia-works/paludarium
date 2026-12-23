@@ -2543,6 +2543,21 @@ impl Processes {
             other != pid && entry.status.is_none() && entry.group.uses_memory(space)
         })
     }
+    /// `SIGKILL` from the kernel to every live process other than `pid` that
+    /// runs in `space` ([`Self::shares_memory`]).
+    pub(crate) fn kill_sharers(&self, pid: u32, space: &AddressSpace) {
+        let mut entries = self.entries.lock().unwrap_or_else(PoisonError::into_inner);
+        let sharers: Vec<u32> = entries
+            .iter()
+            .filter(|&(&other, entry)| {
+                other != pid && entry.status.is_none() && entry.group.uses_memory(space)
+            })
+            .map(|(&other, _)| other)
+            .collect();
+        for other in sharers {
+            let _ = self.send(&mut entries, other, None, Self::from_kernel(9));
+        }
+    }
     /// The bandwidth every live deadline thread takes, but `except`'s, a
     /// thread of a group.
     pub(crate) fn deadline_bandwidth(&self, except: Option<(&Arc<ThreadGroup>, u32)>) -> u64 {

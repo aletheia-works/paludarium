@@ -1723,6 +1723,14 @@ impl Kernel {
         }
     }
 
+    /// Ends the process, which found no memory under the session's limit,
+    /// and every other that runs in `mem` (`CLONE_VM`), whichever of them
+    /// needed it, as Linux 7.4 was measured to.
+    fn end_for_memory(&mut self, thread: &mut Thread, mem: &AddressSpace) -> Next {
+        self.processes.kill_sharers(self.process.pid, mem);
+        self.terminate(thread, signal::SIGKILL)
+    }
+
     fn terminate(&mut self, thread: &mut Thread, signal: i32) -> Next {
         let siginfo = coredump::kernel_siginfo(&thread.state, signal);
         self.terminate_with(thread, signal, siginfo)
@@ -2254,7 +2262,7 @@ impl Kernel {
         // ends by SIGKILL, as the cgroup OOM killer ends one, before it can
         // see the failed write as a fault or EFAULT.
         if mem.take_out_of_memory() {
-            return self.terminate(thread, signal::SIGKILL);
+            return self.end_for_memory(thread, mem);
         }
         self.sync_actions(thread);
         self.group.drain_process(&mut thread.state);

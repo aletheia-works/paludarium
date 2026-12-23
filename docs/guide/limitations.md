@@ -2974,6 +2974,8 @@ still follow 7.0 and are moving to master
   a crash handler (systemd-coredump, apport) is not modelled.
 - **Memory limit**: a write beyond the limit ends the process that made it,
   where Linux's OOM killer picks the process using the most memory.
+  With it end the processes that share its memory (`CLONE_VM`), as measured
+  in Linux 7.4.
 - **The native JIT**: only Linux on x86-64 hosts has it, where it is on
   unless `--no-jit` turns it off; the other native builds use the
   interpreter. It compiles only the instructions with a simple form at the

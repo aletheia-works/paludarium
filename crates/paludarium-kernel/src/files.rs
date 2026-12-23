@@ -4891,6 +4891,13 @@ fn fifo_named(c: &Context<'_>, path: &[u8], stat: &FileStat) -> bool {
             .metadata(path, false)
             .is_ok_and(|now| now.inode == stat.inode)
 }
+/// The node of the FIFO that an `O_PATH` description holds, which `stat`
+/// describes: none for an open end, whose status is its own.
+fn fifo_node_of(file: &dyn FileHandle, stat: &FileStat) -> Option<(u64, u64)> {
+    (stat.mode & 0o170000 == 0o010000)
+        .then(|| file.mount_device())?
+        .map(|device| (device, stat.inode))
+}
 /// The node of the FIFO `file`, opened at `path`, takes the mode and owner
 /// its open ends now have, while that path still names it (`fchmod`,
 /// `fchown`). The ends have changed already, as one inode does on Linux, so
@@ -4900,6 +4907,9 @@ fn fifo_node_takes_attributes(c: &Context<'_>, file: &Arc<dyn FileHandle>, path:
     let Ok(stat) = file.stat() else {
         return;
     };
+    if let Some(key) = fifo_node_of(&**file, &stat) {
+        crate::fifo::set_attributes(c, key, &stat);
+    }
     if !fifo_named(c, path, &stat) {
         return;
     }
@@ -4931,7 +4941,11 @@ fn set_descriptor_times(
     if fifo_named(c, &d.path, stat) {
         c.files.fs().set_times(&d.path, false, atime, mtime)?;
     }
-    file.set_times(atime, mtime)
+    file.set_times(atime, mtime)?;
+    if let Some(key) = fifo_node_of(&**file, stat) {
+        crate::fifo::set_times(c, key, mtime);
+    }
+    Ok(())
 }
 /// `futimesat(dirfd, path, times)` and `utimes(path, times)`, as Linux's
 /// `do_futimesat`: two `struct timeval`s (`EFAULT`), each with fewer than a

@@ -165,3 +165,42 @@ fn a_writer_of_a_file_on_a_detached_mount_keeps_its_superblock_writable() {
         assert_eq!(e.on(OPEN, &link, [O_RDWR, 0]), EROFS);
     }
 }
+
+/// A change by a path's descriptor, or by its link, shows in a FIFO's open end
+/// too, also where another mount covers the one they were opened on.
+#[test]
+fn a_fifos_open_end_shows_changes_by_a_path_descriptor() {
+    const FSTAT: u64 = 5;
+    const OUT: u64 = 0x60_5100;
+    for covered in [false, true] {
+        let mut e = made();
+        assert_eq!(e.on(MKNOD, "/tmp/a/f", [0o010644, 0]), 0);
+        bind(&mut e, "/tmp/a", 0);
+        let open = opened(&mut e, "/tmp/b/f", O_NONBLOCK);
+        let path = opened(&mut e, "/tmp/b/f", O_PATH);
+        if covered {
+            bind(&mut e, "/tmp/a", MS_RDONLY);
+        }
+        let times = [7u64, 0, 8, 0].map(u64::to_le_bytes).concat();
+        e.m.write(GuestAddr(TIMES), &times).unwrap();
+        let none = e.put(0, "");
+        let link = e.put(1, &format!("/proc/self/fd/{path}"));
+        let shown = |e: &mut Env| {
+            assert_eq!(e.call(FSTAT, [open, OUT, 0, 0, 0]), 0);
+            let word = |at| e.m.read_u64(GuestAddr(OUT + at)).unwrap();
+            let (mode, owner, group) = (word(24), word(24) >> 32, word(32) & 0xffff_ffff);
+            (mode & 0o777, owner, group, word(88))
+        };
+        for (n, a) in [
+            (FCHMODAT2, [path, none, 0o600, AT_EMPTY_PATH, 0]),
+            (FCHOWNAT, [path, none, 1, 2, AT_EMPTY_PATH]),
+            (UTIMENSAT, [path, none, TIMES, AT_EMPTY_PATH, 0]),
+        ] {
+            assert_eq!(e.call(n, a), 0, "{covered} {n}");
+        }
+        assert_eq!(shown(&mut e), (0o600, 1, 2, 8), "{covered}");
+        assert_eq!(e.call(CHMOD, [link, 0o604, 0, 0, 0]), 0);
+        assert_eq!(e.call(CHOWN, [link, 5, 6, 0, 0]), 0);
+        assert_eq!(shown(&mut e), (0o604, 5, 6, 8), "{covered}");
+    }
+}

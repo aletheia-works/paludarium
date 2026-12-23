@@ -3,10 +3,10 @@
     differences.py <results directory> <known-differences.txt>
     differences.py --self-test
 
-The results are what run-suites.sh left: for each suite, logs/<suite>.cases and
-logs/<suite>.log. It fails for a case that fails and is not listed, for a listed
-case that passes, is ignored or does not exist, for a suite that did not end and
-when the virtual machine did not start them. Of each new difference, up to
+The results are what run-suites.sh left: for each suite, logs/<suite>.cases,
+logs/<suite>.ignored and logs/<suite>.log. It fails for a case that fails and is
+not listed, for a listed case that passes, is ignored or does not exist, for a
+suite that did not end and when the virtual machine did not start them. Of each new difference, up to
 SHOWN of them, it prints what the harness said of it, the lines that differ. It
 also says, without failing, when the kernel's version is not the one the
 emulator reports.
@@ -67,23 +67,26 @@ def known(text):
     return cases
 
 
-def outcome(cases, log, filtered=False):
-    """A suite's failed and ignored cases, or why its log does not say. Only
-    a suite run `filtered` may end with cases filtered out."""
+def outcome(cases, skipped, log, filtered=False):
+    """A suite's failed cases, or why its log does not say. It must have
+    ignored as many as the `skipped` its binary lists: the log's own lines on
+    them can be broken by what else a case prints, such as a test program it
+    starts. Only a suite run `filtered` may end with cases filtered out."""
     ends = list(RESULT.finditer(log))
     if not ends or (int(ends[-1][4]) != 0 and not filtered):
-        return None, None, "the suite did not end"
+        return None, "the suite did not end"
     passed, failed, ignored = (int(ends[-1][i]) for i in (1, 2, 3))
     if passed + failed + ignored != len(cases):
-        return None, None, f"{passed + failed + ignored} cases ended, of {len(cases)}"
+        return None, f"{passed + failed + ignored} cases ended, of {len(cases)}"
+    if ignored != len(skipped) or not skipped <= cases:
+        return None, f"{ignored} cases were ignored, and the binary lists {len(skipped)}"
     names = set()
     if failed:
         listed = log[: ends[-1].start()].rpartition("\nfailures:\n")[2]
         names = {line.strip() for line in listed.splitlines() if line.startswith("    ")}
-    skipped = set(re.findall(r"^test (\S+) \.\.\. ignored", log, re.M))
-    if len(names) != failed or not names <= cases or len(skipped) != ignored:
-        return None, None, "the log does not name every failed and ignored case"
-    return names, skipped, None
+    if len(names) != failed or not names <= cases:
+        return None, "the log does not name every failed case"
+    return names, None
 
 
 def quoted(line):
@@ -116,8 +119,8 @@ def said(case, log):
 def judge(suites, listed):
     """The problems, and how many cases ran and failed."""
     problems, ran, failures, new = [], 0, 0, 0
-    for suite, (cases, log) in sorted(suites.items()):
-        failed, ignored, broken = outcome(cases, log, suite in FILTERED)
+    for suite, (cases, ignored, log) in sorted(suites.items()):
+        failed, broken = outcome(cases, ignored, log, suite in FILTERED)
         if broken:
             problems.append(f"{suite}: {broken}")
             continue
@@ -149,7 +152,7 @@ def judge(suites, listed):
 
 def self_test():
     def log(*failed, passed=1, ignored=0, filtered=0):
-        lines = ["noise", "test c ... ignored"] if ignored else ["noise"]
+        lines = ["noise"]
         if failed:
             # A case of diff_processes runs in a process of its own, which prints a result too.
             lines += ["failures:", "    x", "", "test result: FAILED. 0 passed; 1 failed; "]
@@ -161,23 +164,27 @@ def self_test():
         )
         return "\n".join(lines) + "\n"
 
-    two = {"a", "b"}
+    two, none = {"a", "b"}, set()
     for suites, listed, wanted in (
-        ({"s": (two, log(passed=2))}, "", None),
-        ({"s": (two, log("a"))}, "s a reason why\n", None),
-        ({"s": (two, log("a"))}, "", "a new difference"),
-        ({"s": (two, log("a"))}, "s a r\ns b r\n", "no longer differs"),
-        ({"s": (two, log("a"))}, "s a r\ns z r\n", "no such case"),
-        ({"s": (two | {"c"}, log("a", ignored=1))}, "s a r\ns c r\n", "did not run"),
-        ({"s": (two | {"c"}, log("a"))}, "s a r\n", "2 cases ended, of 3"),
-        ({"s": (two, "noise\n")}, "", "did not end"),
-        ({"s": (two, log("a").rsplit("\nfailures:", 1)[0])}, "s a r\n", "did not end"),
-        ({"s": (two, log("z"))}, "", "does not name"),
-        ({"s": (two, log(passed=2))}, "t a r\n", "no such suite"),
-        ({"s": (two, log(passed=2, filtered=5))}, "", "did not end"),
-        ({"clock_sets": (two, log(passed=2, filtered=5))}, "", None),
-        ({"clock_sets": (two, log("a", filtered=5))}, "", "a new difference"),
-        ({"clock_sets": (set(), "no clock_sets cases listed\n")}, "", "did not end"),
+        ({"s": (two, none, log(passed=2))}, "", None),
+        ({"s": (two, none, log("a"))}, "s a reason why\n", None),
+        ({"s": (two, none, log("a"))}, "", "a new difference"),
+        ({"s": (two, none, log("a"))}, "s a r\ns b r\n", "no longer differs"),
+        ({"s": (two, none, log("a"))}, "s a r\ns z r\n", "no such case"),
+        ({"s": (two | {"c"}, {"c"}, log("a", ignored=1))}, "s a r\ns c r\n", "did not run"),
+        ({"s": (two | {"c"}, none, log("a"))}, "s a r\n", "2 cases ended, of 3"),
+        ({"s": (two, none, "noise\n")}, "", "did not end"),
+        ({"s": (two, none, log("a").rsplit("\nfailures:", 1)[0])}, "s a r\n", "did not end"),
+        ({"s": (two, none, log("z"))}, "", "does not name"),
+        ({"s": (two, none, log(passed=2))}, "t a r\n", "no such suite"),
+        ({"s": (two, none, log(passed=2, filtered=5))}, "", "did not end"),
+        ({"clock_sets": (two, none, log(passed=2, filtered=5))}, "", None),
+        ({"clock_sets": (two, none, log("a", filtered=5))}, "", "a new difference"),
+        ({"clock_sets": (none, none, "no clock_sets cases listed\n")}, "", "did not end"),
+        ({"s": (two | {"c"}, {"c"}, log(passed=2, ignored=1))}, "", None),
+        ({"s": (two | {"c"}, none, log(passed=2, ignored=1))}, "", "1 cases were ignored"),
+        ({"s": (two | {"c"}, {"c"}, log(passed=3))}, "", "0 cases were ignored"),
+        ({"s": (two | {"c"}, {"d"}, log(passed=2, ignored=1))}, "", "1 cases were ignored"),
     ):
         problems = judge(suites, known(listed))[0]
         if (wanted is None) != (not problems) or (wanted and wanted not in problems[0]):
@@ -195,7 +202,7 @@ def self_test():
     ]
     if said("a", differs) != wanted:
         raise AssertionError(f"wrong lines: {said('a', differs)}")
-    problem = judge({"s": (two, differs + log("a"))}, {})[0][0]
+    problem = judge({"s": (two, none, differs + log("a"))}, {})[0][0]
     if not problem.endswith("list\n\n  ```text\n  " + "\n  ".join(wanted) + "\n  ```"):
         raise AssertionError(f"the problem does not show its lines: {problem}")
     # What a guest writes neither is a workflow command, ends the block or a
@@ -217,7 +224,7 @@ def self_test():
     logs = "".join(
         f"thread '{case}' (7) panicked at x.rs:1:2:\n{long}" for case in many[: SHOWN + 1]
     )
-    problems = judge({"s": (set(many), logs + log(*many, passed=0))}, {})[0]
+    problems = judge({"s": (set(many), none, logs + log(*many, passed=0))}, {})[0]
     if len(problems) != len(many) or sum("```" in problem for problem in problems) != SHOWN:
         raise AssertionError("not every case is named, or not the first ones are shown")
     if not problems[SHOWN].endswith("; see the artifact's logs/s.log"):
@@ -249,7 +256,11 @@ def load(results):
     for path in sorted(results.glob("logs/*.cases")):
         log = path.with_suffix(".log")
         text = log.read_text(encoding="utf-8", errors="replace") if log.exists() else ""
-        suites[path.stem] = (set(path.read_text(encoding="utf-8").split()), text)
+        cases, ignored = (
+            set(file.read_text(encoding="utf-8").split())
+            for file in (path, path.with_suffix(".ignored"))
+        )
+        suites[path.stem] = (cases, ignored, text)
     return suites
 
 

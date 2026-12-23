@@ -1,7 +1,8 @@
 #!/bin/bash
 # In the virtual machine: run every differential suite, each with a limit, and
-# leave in /vm/logs what it printed (<suite>.log) and the cases it has
-# (<suite>.cases). The console shows how far it is. differences.py judges.
+# leave in /vm/logs what it printed (<suite>.log), the cases it has
+# (<suite>.cases) and those of them it ignores (<suite>.ignored). The console
+# shows how far it is. differences.py judges.
 cd "$(cat /vm/workspace)" || exit 1
 root="$PWD"
 export CARGO_MANIFEST_DIR="$root/crates/paludarium-harness" CARGO=/usr/local/bin/cargo
@@ -28,6 +29,7 @@ while read -r name binary; do
     *) limit=150 ;;
   esac
   log="/vm/logs/$name.log"
+  "./$binary" --list --ignored 2> /dev/null | sed -n 's/: test$//p' > "/vm/logs/$name.ignored"
   "./$binary" --list 2> /dev/null | sed -n 's/: test$//p' > "/vm/logs/$name.cases"
   started=$SECONDS
   beat=$SECONDS
@@ -58,6 +60,7 @@ done < tests.list
 # clock_sets, ignored everywhere else), through the root helper, which puts
 # the clock back as it ends.
 clock=/run/paludarium-clock
+: > /vm/logs/clock_sets.ignored # it runs ignored cases, and ignores none
 binary="$(awk '$1 == "diff_signals_time" { print $2 }' tests.list)"
 "./$binary" --list --ignored 2> /dev/null | sed -n 's/: test$//p' | grep '^clock_sets::' > /vm/logs/clock_sets.cases
 # With no cases listed (the list's format or the module's name changed),

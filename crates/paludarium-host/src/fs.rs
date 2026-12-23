@@ -334,6 +334,11 @@ pub trait FileHandle: Send + Sync {
     fn mount_device(&self) -> Option<u64> {
         None
     }
+    /// The number of the mount from start-up it was opened on, in the mount
+    /// namespace it was opened in: none for one that has [`Self::mount_held`].
+    fn mount_from_start(&self) -> Option<u64> {
+        None
+    }
     /// The number of the mount it was opened through and holds, which stays
     /// its own wherever that mount is now; none for a file on no mount, or
     /// on one from start-up, which its path finds.

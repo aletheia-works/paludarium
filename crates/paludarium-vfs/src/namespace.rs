@@ -2000,24 +2000,6 @@ impl NamespacedFs {
         let e = Self::by_id(&entries, id).filter(|e| !e.hidden && !detached(&e.point))?;
         Some(self.target_entry(&entries, e, true))
     }
-    /// [`Self::target_attached`] for the mount of `device` from start-up, which
-    /// was made before every bind mount of its files.
-    #[must_use]
-    pub fn target_from_start(&self, device: u64) -> Option<Target> {
-        let entries = self.table.snapshot();
-        let on_device = entries.iter().filter(|e| {
-            !e.hidden
-                && matches!(
-                    e.backing,
-                    Backing::Boot { device: of, .. } | Backing::Lower { device: of, .. }
-                        if of == device
-                )
-        });
-        let e = on_device
-            .min_by_key(|e| e.id())
-            .filter(|e| !detached(&e.point))?;
-        Some(self.target_entry(&entries, e, true))
-    }
     /// The table that has mount `id`, whichever namespace's it is.
     fn holder(&self, id: u64) -> Option<Arc<MountTable>> {
         let has = |t: &MountTable| Self::by_id(&t.snapshot(), id).is_some();
@@ -4020,6 +4002,18 @@ impl FileSystem for NamespacedFs {
         }
         let loc = self.locate(&entries, path);
         Some(self.entry(&entries, &loc).token.unique)
+    }
+    fn mount_from_start(&self, device: u64) -> Option<u64> {
+        let entries = self.table.snapshot();
+        let on_device = entries.iter().filter(|e| {
+            !e.hidden
+                && matches!(
+                    e.backing,
+                    Backing::Boot { device: of, .. } | Backing::Lower { device: of, .. }
+                        if of == device
+                )
+        });
+        on_device.map(Entry::id).min()
     }
     /// A boot mount's too, which a remount read-only of it also checks;
     /// while there are only boot mounts, the one whose mount point the

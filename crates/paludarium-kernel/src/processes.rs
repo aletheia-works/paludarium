@@ -7842,11 +7842,11 @@ impl HeldFile {
         let Some(path) = &self.removed else {
             return false;
         };
-        let space = files.namespaced();
-        let on = match (self.file.mount_held(), self.file.mount_device()) {
-            (Some(mount), _) => space.target_attached(mount),
-            (None, Some(device)) => space.target_from_start(device),
-            (None, None) => return may_suid(files, creds, path),
+        let mount = self.file.mount_held();
+        let on = match mount.or_else(|| self.file.mount_from_start()) {
+            Some(mount) => files.namespaced().target_attached(mount),
+            None if self.file.mount_device().is_some() => None,
+            None => return may_suid(files, creds, path),
         };
         on.is_some_and(|on| {
             on.flags & paludarium_vfs::mount_flags::NOSUID == 0 && owner_holds(creds, &on)

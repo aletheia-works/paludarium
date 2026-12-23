@@ -23,6 +23,7 @@ pub(crate) type Key = (u64, u64);
 
 const REGULAR: u32 = 0o100000;
 const O_TRUNC: u32 = 0o1000;
+const O_NONBLOCK: u32 = 0o4000;
 const O_APPEND: u32 = 0o2000;
 const O_PATH: u32 = 0o10000000;
 const EROFS: Errno = Errno(30);
@@ -1664,11 +1665,13 @@ fn reopened(
         && fs
             .metadata(&path, false)
             .is_ok_and(|now| now.inode == stat.inode);
-    if named {
-        fs.open(&path, flags, 0)
-    } else {
-        Err(error)
+    if !named {
+        return Err(error);
     }
+    // Another file may have the name by now: a FIFO's open would wait.
+    let file = fs.open(&path, flags | O_NONBLOCK, 0)?;
+    let same = fs.device(&path) == *number && file.stat()?.inode == stat.inode;
+    same.then_some(file).ok_or(error)
 }
 /// `inner.reopen(flags)`, or for a directory opened for writing by fanotify
 /// (`dentry_open`, which does not refuse it) the same opened for reading.
@@ -2020,6 +2023,12 @@ impl FileHandle for CoherentFile {
         match &self.device {
             Device::Mount(_, _, place, ..) => Some(Place::at(place).0),
             Device::Fixed(_) => self.inner.guest_path_hint(),
+        }
+    }
+    fn mount_from_start(&self) -> Option<u64> {
+        match &self.device {
+            Device::Mount(fs, device, _, None, _) => fs.mount_from_start(*device),
+            Device::Mount(..) | Device::Fixed(_) => None,
         }
     }
     fn mount_held(&self) -> Option<u64> {

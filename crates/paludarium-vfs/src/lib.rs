@@ -281,6 +281,12 @@ pub trait FileSystem: HostFs {
     fn mount_unique(&self, _path: &[u8]) -> Option<u64> {
         None
     }
+    /// The number of the mount of `device` from start-up in this mount
+    /// namespace, which was made before every bind mount of its files; none
+    /// once it is gone.
+    fn mount_from_start(&self, _device: u64) -> Option<u64> {
+        None
+    }
     /// `statfs`'s `f_flags` for `path`: `ST_VALID`, and `ST_RELATIME` as
     /// mountinfo shows.
     fn statfs_flags(&self, _path: &[u8]) -> u64 {

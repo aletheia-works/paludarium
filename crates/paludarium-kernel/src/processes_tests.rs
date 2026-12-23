@@ -3566,46 +3566,56 @@ mod exec {
     }
     /// A removed program run by its descriptor has the rights and the device of
     /// the mount it was opened on, here one from start-up, whatever is mounted
-    /// over its folder since.
+    /// over its folder since. A caller in another mount namespace, which has a
+    /// copy of that mount, gets no rights.
     #[test]
     fn a_removed_program_keeps_to_its_mount_below_another() {
         const NOSUID: u64 = 2;
-        let mut parent = with_scripts(&[]);
-        let (k, t, m) = &mut parent;
-        for (at, text) in [
-            (0, "/d"),
-            (0x20, "/d/self"),
-            (0x40, "tmpfs"),
-            (0x60, "/child"),
-        ] {
-            m.write(GuestAddr(DATA + 0x600 + at), format!("{text}\0").as_bytes())
-                .unwrap();
-        }
-        let (dir, own, tmpfs, child) = (DATA + 0x600, DATA + 0x620, DATA + 0x640, DATA + 0x660);
-        assert_eq!(syscall(k, t, m, 83, [dir, 0o755, 0, 0, 0, 0]), 0);
-        assert_eq!(syscall(k, t, m, 86, [child, own, 0, 0, 0, 0]), 0);
-        assert_eq!(syscall(k, t, m, 92, [own, 5, 5, 0, 0, 0]), 0);
-        assert_eq!(syscall(k, t, m, 90, [own, 0o4755, 0, 0, 0, 0]), 0);
-        let fd = open(k, t, m, b"/d/self", 0);
-        assert_eq!(syscall(k, t, m, 5, [fd, DATA + 0x700, 0, 0, 0, 0]), 0);
-        let word = |m: &AddressSpace, at: u64| m.read_u64(GuestAddr(DATA + 0x700 + at)).unwrap();
-        let key = (word(m, 0), word(m, 8));
-        assert_eq!(syscall(k, t, m, 87, [own, 0, 0, 0, 0, 0]), 0);
-        assert_eq!(syscall(k, t, m, 87, [child, 0, 0, 0, 0, 0]), 0);
-        assert_eq!(syscall(k, t, m, 165, [dir, dir, tmpfs, NOSUID, 0, 0]), 0);
-        let empty = put_empty(m);
-        assert_eq!(syscall(k, t, m, 322, [fd, empty, 0, 0, 0x1000, 0]), 0);
-        assert_eq!(t.state.credentials.euid, 5);
-        let memory = k.take_exec_memory().expect("an image");
-        let (view, mut at, mut mapped) = (memory.view(), 0, 0);
-        while let Some(vma) = view.vma_from(at) {
-            at = vma.end;
-            if vma.identity.1 != 0 {
-                assert_eq!(vma.identity, key);
-                mapped += 1;
+        const NEWNS: u64 = 0x2_0000;
+        for (covered, user) in [(true, 5), (false, 0)] {
+            let mut parent = with_scripts(&[]);
+            let (k, t, m) = &mut parent;
+            for (at, text) in [
+                (0, "/d"),
+                (0x20, "/d/self"),
+                (0x40, "tmpfs"),
+                (0x60, "/child"),
+            ] {
+                m.write(GuestAddr(DATA + 0x600 + at), format!("{text}\0").as_bytes())
+                    .unwrap();
             }
+            let (dir, own, tmpfs, child) = (DATA + 0x600, DATA + 0x620, DATA + 0x640, DATA + 0x660);
+            assert_eq!(syscall(k, t, m, 83, [dir, 0o755, 0, 0, 0, 0]), 0);
+            assert_eq!(syscall(k, t, m, 86, [child, own, 0, 0, 0, 0]), 0);
+            assert_eq!(syscall(k, t, m, 92, [own, 5, 5, 0, 0, 0]), 0);
+            assert_eq!(syscall(k, t, m, 90, [own, 0o4755, 0, 0, 0, 0]), 0);
+            let fd = open(k, t, m, b"/d/self", 0);
+            assert_eq!(syscall(k, t, m, 5, [fd, DATA + 0x700, 0, 0, 0, 0]), 0);
+            let word =
+                |m: &AddressSpace, at: u64| m.read_u64(GuestAddr(DATA + 0x700 + at)).unwrap();
+            let key = (word(m, 0), word(m, 8));
+            assert_eq!(syscall(k, t, m, 87, [own, 0, 0, 0, 0, 0]), 0);
+            assert_eq!(syscall(k, t, m, 87, [child, 0, 0, 0, 0, 0]), 0);
+            let done = if covered {
+                syscall(k, t, m, 165, [dir, dir, tmpfs, NOSUID, 0, 0])
+            } else {
+                syscall(k, t, m, 272, [NEWNS, 0, 0, 0, 0, 0])
+            };
+            assert_eq!(done, 0);
+            let empty = put_empty(m);
+            assert_eq!(syscall(k, t, m, 322, [fd, empty, 0, 0, 0x1000, 0]), 0);
+            assert_eq!(t.state.credentials.euid, user, "{covered}");
+            let memory = k.take_exec_memory().expect("an image");
+            let (view, mut at, mut mapped) = (memory.view(), 0, 0);
+            while let Some(vma) = view.vma_from(at) {
+                at = vma.end;
+                if vma.identity.1 != 0 {
+                    assert_eq!(vma.identity, key);
+                    mapped += 1;
+                }
+            }
+            assert_ne!(mapped, 0);
         }
-        assert_ne!(mapped, 0);
     }
     /// An empty path.
     fn put_empty(m: &AddressSpace) -> u64 {

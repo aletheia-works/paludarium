@@ -242,12 +242,14 @@ static void taken(int how, int quiet, int script, int leased) {
 /* A set-ID file that only a descriptor leads to. */
 static void descriptor_only(int way) {
     static const char *const ways[] = {"a memfd", "a file", "a removed file", "a removed file, nosuid",
-        "a file of a detached mount", "a removed file of a detached mount", "a removed file below a nosuid mount"};
+        "a file of a detached mount", "a removed file of a detached mount", "a removed file below a nosuid mount",
+        "a removed file, in a new mount namespace", "one of no mount made here, in a new mount namespace"};
+    const char *at = way == 8 ? "self-here" : "m/self";
     char inode[32];
     struct stat s = {0};
     if (mount("t", "m", "tmpfs", way == 3 ? MS_NOSUID : 0, NULL)) printf("no mount: %d\n", errno);
-    copy_self("m/self");
-    int fd = open("m/self", O_RDONLY | O_CLOEXEC);
+    copy_self(at);
+    int fd = open(at, O_RDONLY | O_CLOEXEC);
     if (way == 0) {
         static char bytes[1 << 20];
         int to = (int)syscall(SYS_memfd_create, "self", MFD_CLOEXEC);
@@ -260,7 +262,7 @@ static void descriptor_only(int way) {
         fd = open(link, O_RDONLY | O_CLOEXEC);
         close(to);
     }
-    if (way != 1 && way != 4) unlink("m/self");
+    if (way != 1 && way != 4) unlink(at);
     if ((way == 4 || way == 5) && umount2("m", MNT_DETACH)) printf("no detach: %d\n", errno);
     if (way == 6 && mount("t", "m", "tmpfs", MS_NOSUID, NULL)) printf("no mount over it: %d\n", errno);
     fstat(fd, &s);
@@ -270,6 +272,7 @@ static void descriptor_only(int way) {
     pid_t child = fork();
     if (child == 0) {
         char *args[] = {"self", "report", "", inode, way == 4 ? "detached" : NULL, NULL}, *env[] = {NULL};
+        if (way > 6 && unshare(CLONE_NEWNS)) printf(" no namespace: %d", errno);
         syscall(SYS_execveat, fd, "", args, env, AT_EMPTY_PATH);
         printf(" failed: %d\n", errno);
         fflush(stdout);
@@ -314,7 +317,7 @@ int main(int argc, char **argv) {
         for (int script = 0; script < 2; script++)
             for (int quiet = 0; quiet < 2; quiet++)
                 for (int how = KEPT; how <= RELINKED; how++) taken(how, quiet, script, leased);
-    for (int way = 0; way < 7; way++) descriptor_only(way);
+    for (int way = 0; way < 9; way++) descriptor_only(way);
     rmdir("m");
     if (chdir("/") || rmdir(dir)) printf("left something behind: %d\n", errno);
     return 0;

@@ -4764,7 +4764,9 @@ impl Kernel {
         let may_nice = caller.capable(crate::credentials::CAP_SYS_NICE);
         let now = self.host.clock(ClockId::Monotonic).unwrap_or(0);
         let cpu = target.group.last_thread_cpu(target.tid).unwrap_or(0);
-        let asleep = target.tid != thread.tid && target.group.asleep(target.tid);
+        let inbox = (target.tid != thread.tid)
+            .then(|| target.group.inbox_of(target.tid))
+            .flatten();
         let who = (Arc::downgrade(&target.group), target.tid);
         // Decided and made under the lock, so that no other change of the
         // thread's attributes (a write of its timer slack) comes between.
@@ -4772,6 +4774,8 @@ impl Kernel {
             decided.sched = *sched;
             let change = scheduling::set(&decided, attr, may_nice, room)?;
             let mut change = change;
+            // Whether it sleeps now, as its wake-up takes the lock too.
+            let asleep = inbox.as_ref().is_some_and(|inbox| inbox.blocked());
             let deadline = change.sched.dl_set_from(sched, now, cpu, asleep);
             let mut left = self.processes.sysctls.dl_left();
             if change.sched.deadline_policy() {

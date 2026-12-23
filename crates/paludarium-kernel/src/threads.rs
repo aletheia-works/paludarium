@@ -2348,18 +2348,20 @@ impl ThreadGroup {
     pub(crate) fn set_login(&self, tid: u32, value: Login) {
         self.tasks().entry(tid).login = Some(value);
     }
-    /// Whether thread `tid` is blocked in a wait.
-    pub(crate) fn asleep(&self, tid: u32) -> bool {
+    /// The inbox of thread `tid`, which tells whether it is blocked.
+    pub(crate) fn inbox_of(&self, tid: u32) -> Option<Arc<SignalInbox>> {
         let members = self.members.lock().unwrap_or_else(PoisonError::into_inner);
-        members.get(&tid).is_some_and(|inbox| inbox.blocked())
+        members.get(&tid).cloned()
     }
-    /// The bandwidth the group's deadline threads take, but `except`'s.
+    /// The bandwidth the group's deadline threads take, but `except`'s and
+    /// those that ended, which count as ones that left.
     pub(crate) fn deadline_bandwidth(&self, except: Option<u32>) -> u64 {
         self.tasks()
             .by_tid
             .iter()
             .filter(|&(&tid, _)| Some(tid) != except)
             .filter_map(|(_, task)| task.sched.as_ref())
+            .filter(|sched| !sched.ended)
             .map(crate::scheduling::Sched::bandwidth)
             .sum()
     }
@@ -3500,6 +3502,7 @@ impl Kernel {
         self.group.change_sched(tid, |sched| {
             sched.dl_charge(cpu);
             sysctls.dl_left().leaves(sched, now, false, None);
+            sched.ended = true;
         });
     }
     /// The time of day in seconds, for System V semaphores' times.

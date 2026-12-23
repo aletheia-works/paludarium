@@ -98,6 +98,9 @@ pub(crate) struct Sched {
     pub dl_flags: u64,
     /// Where a deadline task stands in its periods ([`Dl`]).
     pub dl: Dl,
+    /// The task has ended. A leader's attributes stay to be read until its
+    /// process is reaped, but take none of the machine's share.
+    pub ended: bool,
     /// The normal policy's slice `sched_setattr` asked for (`custom_slice`).
     pub slice: Option<u64>,
     /// `uclamp_req`: the minimum and the maximum.
@@ -126,6 +129,7 @@ impl Default for Sched {
             period: 0,
             dl_flags: 0,
             dl: Dl::default(),
+            ended: false,
             slice: None,
             clamps: [
                 Clamp {

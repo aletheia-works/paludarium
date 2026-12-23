@@ -14388,6 +14388,30 @@ mod id_reuse {
         full.normal(0);
         assert_eq!(full.room(), 1);
     }
+    /// A leader that ended counts no more after its 0-lag time, though its
+    /// other threads run on and it is there until the process is reaped.
+    #[test]
+    fn a_leader_that_ended_before_its_threads_counts_once() {
+        let mut full = Full::new();
+        full.normal(0);
+        full.after(40);
+        let (c, ct, cm) = &mut full.children[0];
+        // CLONE_VM | CLONE_FS | CLONE_FILES | CLONE_SIGHAND | CLONE_THREAD
+        let tid = syscall(c, ct, cm, 56, [0x1_0f00, 0, 0, 0, 0, 0]);
+        assert!(tid < 1 << 63, "clone: {}", tid as i64);
+        let other = c.take_child().unwrap();
+        assert_eq!(full.deadline(0), 0);
+        full.change(0, |sched| sched.dl.runtime -= 20 * Full::MS as i64);
+        let (c, ct, cm) = &mut full.children[0];
+        ct.state.exit_status = Some(ExitStatus::Exited(0));
+        c.finish_thread(ct, cm);
+        assert_eq!(full.room(), 0);
+        full.after(39);
+        assert_eq!(full.room(), 0);
+        full.after(1);
+        assert_eq!(full.room(), 1);
+        drop(other);
+    }
     #[test]
     fn a_task_made_normal_long_asleep_counts_until_the_next_recount() {
         for recount in ["read", "", "x", "550000"] {

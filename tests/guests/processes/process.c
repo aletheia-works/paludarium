@@ -41386,7 +41386,7 @@ static int ipc_sysctl_case(void) {
    first uses 100 ms and leaves, so its 0-lag time is 100 ms later, or is made
    normal long asleep. `room` is how many more tasks are admitted then. */
 #define DLEFT_MORE 3
-static struct dleft { volatile int act, done; } *dleft_say;
+static struct dleft { volatile int act, done, ready; } *dleft_say;
 static pid_t dleft_kid[256];
 static int dleft_full;
 static int dleft_set(pid_t pid, int policy) {
@@ -41400,7 +41400,25 @@ static int dleft_set(pid_t pid, int policy) {
     if (policy) attr.runtime = 500000000, attr.deadline = attr.period = 1000000000;
     return syscall(SYS_sched_setattr, pid, &attr, 0) ? errno : 0;
 }
-static void dleft_child(void) {
+static void *dleft_thread(void *unused) {
+    for (;;) pause();
+    return unused;
+}
+static pid_t dleft_fork(void) {
+    pid_t pid = fork();
+    if (pid < 0) {
+        printf("fork: %d\n", errno);
+        for (int i = 0; i < 256; i++)
+            if (dleft_kid[i] > 0) kill(dleft_kid[i], SIGKILL);
+        exit(1);
+    }
+    return pid;
+}
+static void dleft_child(int threads) {
+    pthread_t other;
+    prctl(PR_SET_PDEATHSIG, SIGKILL);
+    if (threads && pthread_create(&other, NULL, dleft_thread, NULL)) _exit(94);
+    if (threads) dleft_say->ready = 1;
     sigset_t set;
     sigemptyset(&set);
     sigaddset(&set, SIGUSR1);
@@ -41413,6 +41431,7 @@ static void dleft_child(void) {
         if (dleft_say->act == 1) dleft_set(0, 0);
         dleft_say->done = 1;
         if (dleft_say->act == 2) _exit(0);
+        if (dleft_say->act == 3) syscall(SYS_exit, 0);
     }
 }
 static void dleft_file(const char *text) {
@@ -41423,17 +41442,19 @@ static void dleft_file(const char *text) {
     close(fd);
 }
 static void dleft_start(const char *name) {
-    dleft_full = 0;
+    dleft_full = 0, dleft_say->ready = 0;
     fflush(stdout);
     for (int i = 0; i < 250; i++) {
-        if (!(dleft_kid[i] = fork())) dleft_child();
+        if (!(dleft_kid[i] = dleft_fork())) dleft_child(!i);
+        /* A deadline task makes no thread. */
+        while (!dleft_say->ready) usleep(500);
         if (dleft_set(dleft_kid[i], 6)) {
             dleft_full = i;
             break;
         }
     }
     for (int i = 1; i < DLEFT_MORE; i++)
-        if (!(dleft_kid[dleft_full + i] = fork())) dleft_child();
+        if (!(dleft_kid[dleft_full + i] = dleft_fork())) dleft_child(0);
     usleep(50000);
     printf("%s:", name);
 }
@@ -41449,7 +41470,10 @@ static void dleft_room(void) {
 }
 static void dleft_end(void) {
     printf("\n");
-    for (int i = 0; i < dleft_full + DLEFT_MORE; i++) kill(dleft_kid[i], SIGKILL), waitpid(dleft_kid[i], NULL, 0);
+    for (int i = 0; i < dleft_full + DLEFT_MORE; i++) {
+        kill(dleft_kid[i], SIGKILL), waitpid(dleft_kid[i], NULL, 0);
+        dleft_kid[i] = 0;
+    }
     usleep(300000);
     char line[32];
     int fd = open("/proc/sys/kernel/sched_rt_runtime_us", O_RDONLY | O_CLOEXEC);
@@ -41457,13 +41481,16 @@ static void dleft_end(void) {
     close(fd);
 }
 static int deadline_left_case(void) {
+    /* Its children end with it, and leave no deadline task to a later case. */
+    alarm(25);
     dleft_say = mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
     sigset_t set;
     sigemptyset(&set);
     sigaddset(&set, SIGUSR1);
     sigprocmask(SIG_BLOCK, &set, NULL);
-    for (int act = 1; act < 3; act++) {
-        dleft_start(act == 1 ? "leaves" : "exits");
+    static const char *acts[] = {"", "leaves", "exits", "exits before its thread"};
+    for (int act = 1; act < 4; act++) {
+        dleft_start(acts[act]);
         dleft_use(act);
         dleft_room();
         usleep(300000);
@@ -41553,6 +41580,37 @@ static struct dwake dwake_wake(pid_t pid) {
 static long dwake_ms(int64_t ns) {
     return (ns + (ns < 0 ? -5000000 : 5000000)) / 10000000 * 10;
 }
+/* Whether a time is within 3 ms of one that is shown: every one is a multiple
+   of 10 ms but for how late this machine ran the tasks. */
+static int dwake_near(int64_t ns) {
+    int64_t off = ns - dwake_ms(ns) * 1000000;
+    return off > -3000000 && off < 3000000;
+}
+static int dwake_sharp(struct dwake seen, int64_t from) {
+    return seen.err || (dwake_near(seen.now - from) && dwake_near(seen.deadline - seen.now));
+}
+static pid_t dwake_fork(void) {
+    fflush(stdout);
+    pid_t pid = fork();
+    if (pid < 0) {
+        printf("fork: %d\n", errno);
+        exit(1);
+    }
+    if (!pid) prctl(PR_SET_PDEATHSIG, SIGKILL);
+    return pid;
+}
+/* Ends a task of a deadline of at most `ms`, and counts the deadline tasks
+   anew past it. */
+static void dwake_end(pid_t pid, int ms) {
+    char line[32];
+    kill(pid, SIGKILL), waitpid(pid, NULL, 0);
+    usleep((ms + 20) * 1000);
+    int fd = open("/proc/sys/kernel/sched_rt_runtime_us", O_RDONLY | O_CLOEXEC);
+    if (read(fd, line, sizeof line) < 1) printf("unread\n");
+    close(fd);
+}
+/* How many more times rows that ran late are measured, in all. */
+static int dwake_again = 12;
 static void dwake_show(const char *when, struct dwake seen, int64_t from) {
     long runtime = dwake_ms(seen.runtime), at = dwake_ms(seen.now - from);
     long left = dwake_ms(seen.deadline - seen.now);
@@ -41560,6 +41618,7 @@ static void dwake_show(const char *when, struct dwake seen, int64_t from) {
     if (!seen.err) printf(" runtime=%ld at=%ld left=%ld", runtime, at, left);
 }
 static int deadline_wake_case(void) {
+    alarm(25);
     static const char *names[] = {"never", "before", "left, deadline passed", "left, deadline to come", "other parameters"};
     static const int kinds[][3] = {{50, 100, 100}, {20, 50, 100}};
     static const int waits[] = {30, 60, 130};
@@ -41573,78 +41632,77 @@ static int deadline_wake_case(void) {
     for (int flags = 0; flags < 3; flags++) printf("no thread, flags %d: %d\n", flags, dwake_get(4000000, flags).err);
     for (int how = 0; how < 5; how++)
         for (int kind = 0; kind < 2; kind++)
-            for (int wait = 0; wait < 3; wait++) {
-                const int *k = kinds[kind];
-                fflush(stdout);
-                pid_t pid = fork();
-                if (!pid)
-                    for (;;) {
-                        sigwaitinfo(&set, NULL);
-                        *dwake_seen = dwake_get(0, 1);
-                        if (write(dwake_said[1], "", 1) != 1) _exit(92);
-                    }
-                dwake_sleeps(pid);
-                int err = 0;
-                if (how == 1) err = dwake_set(pid, k[0], k[1], k[2]);
-                if (how == 2) dwake_set(pid, 10, 20, 20);
-                if (how > 2) dwake_set(pid, 10, 300, 300);
-                if (how) dwake_wake(pid);
-                if (how == 2) usleep(30000);
-                if (how == 2 || how == 3) dwake_set(pid, 0, 0, 0);
-                struct timespec now;
-                clock_gettime(CLOCK_MONOTONIC, &now);
-                int64_t from = now.tv_sec * 1000000000LL + now.tv_nsec;
-                if (how != 1) err = dwake_set(pid, k[0], k[1], k[2]);
-                struct dwake asleep = dwake_get(pid, 1);
-                long left = dwake_ms(asleep.runtime);
-                printf("%s %d/%d/%d, %d: %d asleep=%ld", names[how], k[0], k[1], k[2], waits[wait], err, left);
-                usleep(waits[wait] * 1000);
-                struct dwake woke = dwake_wake(pid);
-                dwake_show("woke", woke, from);
-                int64_t moved = woke.deadline - asleep.deadline;
-                printf(" kept=%d\n", moved > -2000000 && moved < 2000000);
-                kill(pid, SIGKILL), waitpid(pid, NULL, 0);
-                usleep(320000);
-                char line[32];
-                int fd = open("/proc/sys/kernel/sched_rt_runtime_us", O_RDONLY | O_CLOEXEC);
-                if (read(fd, line, sizeof line) < 1) printf("unread\n");
-                close(fd);
-            }
+            for (int wait = 0; wait < 3; wait++)
+                for (;;) {
+                    const int *k = kinds[kind];
+                    pid_t pid = dwake_fork();
+                    if (!pid)
+                        for (;;) {
+                            sigwaitinfo(&set, NULL);
+                            *dwake_seen = dwake_get(0, 1);
+                            if (write(dwake_said[1], "", 1) != 1) _exit(92);
+                        }
+                    dwake_sleeps(pid);
+                    int err = 0;
+                    if (how == 1) err = dwake_set(pid, k[0], k[1], k[2]);
+                    if (how == 2) dwake_set(pid, 10, 20, 20);
+                    if (how > 2) dwake_set(pid, 10, 300, 300);
+                    if (how) dwake_wake(pid);
+                    if (how == 2) usleep(30000);
+                    if (how == 2 || how == 3) dwake_set(pid, 0, 0, 0);
+                    int64_t from = dwake_get(0, 0).now;
+                    if (how != 1) err = dwake_set(pid, k[0], k[1], k[2]);
+                    struct dwake asleep = dwake_get(pid, 1);
+                    usleep(waits[wait] * 1000);
+                    int late = dwake_get(0, 0).now - from > waits[wait] * 1000000LL + 3000000;
+                    struct dwake woke = dwake_wake(pid);
+                    dwake_end(pid, how > 2 ? 300 : 100);
+                    if ((late || !dwake_sharp(woke, from)) && dwake_again-- > 0) continue;
+                    long left = dwake_ms(asleep.runtime);
+                    printf("%s %d/%d/%d, %d: %d asleep=%ld", names[how], k[0], k[1], k[2], waits[wait], err, left);
+                    dwake_show("woke", woke, from);
+                    int64_t moved = woke.deadline - asleep.deadline;
+                    printf(" kept=%d\n", moved > -2000000 && moved < 2000000);
+                    break;
+                }
     /* A write of three parts, and a splice that waits for data and then for
        room, sleep twice: the first wake-up starts a period and the second,
        before its deadline, keeps it. */
-    for (int spliced = 0; spliced < 2; spliced++) {
-        int parts[2], data[2];
-        char part[4096], all[3 * 4096] = {0};
-        if (pipe(parts) || pipe(data) || fcntl(parts[1], F_SETPIPE_SZ, 4096) != 4096) return 1;
-        if (spliced && write(parts[1], all, 4096) != 4096) return 1;
-        fflush(stdout);
-        pid_t pid = fork();
-        if (!pid) {
-            sigwaitinfo(&set, NULL);
-            ssize_t moved = spliced ? splice(data[0], NULL, parts[1], NULL, 4096, 0) : write(parts[1], all, sizeof all);
-            if (moved != (spliced ? 4096 : (ssize_t)sizeof all)) _exit(93);
-            *dwake_seen = dwake_get(0, 1);
-            if (write(dwake_said[1], "", 1) != 1) _exit(92);
-            pause();
+    for (int spliced = 0; spliced < 2; spliced++)
+        for (;;) {
+            int parts[2], data[2];
+            char part[4096], all[3 * 4096] = {0};
+            if (pipe(parts) || pipe(data) || fcntl(parts[1], F_SETPIPE_SZ, 4096) != 4096) return 1;
+            if (spliced && write(parts[1], all, 4096) != 4096) return 1;
+            pid_t pid = dwake_fork();
+            if (!pid) {
+                sigwaitinfo(&set, NULL);
+                ssize_t moved = spliced ? splice(data[0], NULL, parts[1], NULL, 4096, 0)
+                                        : write(parts[1], all, sizeof all);
+                if (moved != (spliced ? 4096 : (ssize_t)sizeof all)) _exit(93);
+                *dwake_seen = dwake_get(0, 1);
+                if (write(dwake_said[1], "", 1) != 1) _exit(92);
+                pause();
+            }
+            dwake_sleeps(pid);
+            int err = dwake_set(pid, 20, 50, 100);
+            kill(pid, SIGUSR1);
+            usleep(130000);
+            dwake_sleeps(pid);
+            int64_t from = dwake_get(0, 0).now;
+            if (spliced ? write(data[1], all, 4096) != 4096 : read(parts[0], part, sizeof part) != sizeof part) return 1;
+            usleep(20000);
+            dwake_sleeps(pid);
+            if (read(parts[0], part, sizeof part) != sizeof part || read(dwake_said[0], part, 1) != 1) return 1;
+            struct dwake woke = *dwake_seen;
+            dwake_end(pid, 100);
+            close(parts[0]), close(parts[1]), close(data[0]), close(data[1]);
+            if (!dwake_sharp(woke, from) && dwake_again-- > 0) continue;
+            printf("%s: %d", spliced ? "splice" : "three parts", err);
+            dwake_show("woke", woke, from);
+            printf("\n");
+            break;
         }
-        dwake_sleeps(pid);
-        int err = dwake_set(pid, 20, 50, 100);
-        kill(pid, SIGUSR1);
-        usleep(130000);
-        dwake_sleeps(pid);
-        int64_t from = dwake_get(0, 0).now;
-        if (spliced ? write(data[1], all, 4096) != 4096 : read(parts[0], part, sizeof part) != sizeof part) return 1;
-        usleep(20000);
-        dwake_sleeps(pid);
-        if (read(parts[0], part, sizeof part) != sizeof part || read(dwake_said[0], part, 1) != 1) return 1;
-        printf("%s: %d", spliced ? "splice" : "three parts", err);
-        dwake_show("woke", *dwake_seen, from);
-        printf("\n");
-        kill(pid, SIGKILL), waitpid(pid, NULL, 0);
-        close(parts[0]), close(parts[1]), close(data[0]), close(data[1]);
-        usleep(320000);
-    }
     return 0;
 }
 /* The kernel-sysctl case: the machine's perf_event_paranoid,

@@ -5,8 +5,10 @@
  * How many CPUs there are is the machine's, so a whole mask is not printed:
  * only that it holds what sched_getaffinity gives and is as wide as the
  * machine's CPUs need. A mask of CPUs 0 and 1 is printed as it is, without
- * its leading zeros. With "raw" it prints the lines themselves, to be read by
- * eye. */
+ * its leading zeros. How wide the mask of memory nodes is only "memory-nodes"
+ * prints: Linux 7.0 shows every node the kernel was built for, and master
+ * those the machine may have (c4f392a35c4f). With "raw" it prints the lines
+ * themselves, to be read by eye. */
 #define _GNU_SOURCE
 /* Threads. */
 #include <pthread.h>
@@ -117,7 +119,6 @@ static void show(const char *label, const char *path) {
     printf("%s: mask %s list %s", label, significant(got[0]), got[1]);
     printf(" formed %d width %d", well_formed(got[0]), wide);
     printf(" mems formed %d", well_formed(got[2]));
-    printf(" digits %d", digits(got[2]));
     printf(" node 0 %d", in_list(got[3], 0));
     after[strcspn(after, ":")] = 0;
     printf(" after %s\n", after);
@@ -185,9 +186,16 @@ static void wait_for(const int *pipe_ends) {
 
 int main(int count, char **words) {
     setvbuf(stdout, NULL, _IONBF, 0);
-    raw = count > 1 && !strcmp(words[1], "raw");
-    if (count > 2) {
+    const char *mode = count > 1 ? words[1] : "";
+    raw = !strncmp(mode, "raw", 3);
+    if (!strcmp(mode, "cpus-allowed-after") || !strcmp(mode, "raw-after")) {
         show("after execve", "/proc/self/status");
+        return 0;
+    }
+    if (!strcmp(mode, "memory-nodes")) {
+        static char got[4][4096], before[4096], after[4096];
+        int found = lines("/proc/self/status", got, before, after);
+        printf("%d lines, nodes %s, list %s\n", found, got[2], got[3]);
         return 0;
     }
     show_all("at first");
@@ -222,7 +230,7 @@ int main(int count, char **words) {
         tell(ready);
         wait_for(go);
         show("the child, set by its parent", "/proc/self/status");
-        execl("/proc/self/exe", words[0], raw ? "raw" : "case", "exec", (char *)NULL);
+        execl("/proc/self/exe", words[0], raw ? "raw-after" : "cpus-allowed-after", (char *)NULL);
         _exit(1);
     }
     wait_for(ready);

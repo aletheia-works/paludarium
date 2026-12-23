@@ -1765,6 +1765,12 @@ still follow 7.0 and are moving to master
   refuses one that the thread's cpuset does not allow (`EINVAL`). The root
   cpuset allows an offline CPU, so Linux takes one there. Offline CPUs and
   cpusets are being implemented.
+- **`Mems_allowed` in `/proc/<pid>/status`**: it has a hexadecimal digit for
+  each four of the memory nodes the machine may have, as in Linux master
+  (c4f392a35c4f), so it is `1`. Linux 7.0, on the CI runners, shows a digit
+  for each four of the nodes the kernel was built for. A unit test covers it,
+  and a differential test on the latest kernel alone ([The latest
+  kernel](../design/quality.md#the-latest-kernel)).
 - **Speculation in `status` (in progress)**: `/proc/<pid>/status` has no
   `Speculation_Store_Bypass` and `SpeculationIndirectBranch` lines, which
   tell on Linux how the CPU's speculation is held back for the task.

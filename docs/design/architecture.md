@@ -58,9 +58,10 @@ tool, and `paludarium-wasm`, the WebAssembly entry point that becomes
    runtime of a `SCHED_DEADLINE` thread has run out (`Host::arm_stop`): the
    interpreter looks for that every 4,096 instructions, and the JIT's code
    and the WebAssembly code cache at each block. While a
-   sampling `cpu-clock` or `task-clock` counts the thread, a run ends about
-   halfway to when the clock is to fire next, and at least
-   5,000 instructions in (`Kernel::run_budget`).
+   sampling `cpu-clock` or `task-clock` counts the thread, or while it is a
+   `SCHED_DEADLINE` thread, a run ends about halfway to when the clock is to
+   fire next or the runtime runs out, and at least 5,000 instructions in
+   (`Kernel::run_budget`).
 
 The kernel owns the register state of each thread; the CPU only runs the state
 it is given.

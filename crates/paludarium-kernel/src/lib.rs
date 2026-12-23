@@ -2288,7 +2288,9 @@ impl Kernel {
             waits::throttle(&*self.host, &self.group, thread.tid, thread.state.cpu.base);
         }
         // A sampling clock that counts it ends its runs by its next sample,
-        // and a deadline task's runs end as its runtime runs out.
+        // and a deadline task's runs end as its runtime runs out. The timer
+        // armed for that ([`Self::run_deadline`]) may come late, by about a
+        // millisecond in WebAssembly, so the runs are paced as well.
         if sampling || deadline || self.pace.due.is_some() {
             let sample = sampling
                 .then(|| {

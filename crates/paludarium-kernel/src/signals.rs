@@ -531,12 +531,17 @@ pub(crate) fn queue(process: &mut ThreadState, signal: PendingSignal) {
         && let Some(task) = process.counted.get()
         && let Some(charge) = task.queue_signal(None)
     {
-        signal.share = Share::Held(charge);
+        signal.share = Share::Held(charge, crate::sigpending::Beside::Maybe);
     }
     if !signal.counted && wakes(process, &signal) {
         process.arrivals = process.arrivals.wrapping_add(1);
     }
     process.pending.push(signal);
+}
+/// Sends `process`'s own thread SIGPIPE, as `send_sig` to `current` does.
+pub(crate) fn broken_pipe(process: &mut ThreadState) {
+    queue(process, PendingSignal::thread(13, 0));
+    refresh_own(process);
 }
 /// The standard signals pending for `process`'s thread alone, as
 /// [`crate::targets::Tif::queues`] reads them: not one Linux would have

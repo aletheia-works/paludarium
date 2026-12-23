@@ -2,7 +2,7 @@
 //! Each worker owns its Kernel thread context; no process lock spans CPU/I/O/wait.
 use crate::credentials::TaskIds;
 use crate::scheduling::Wake;
-use crate::sigpending::{Account, RLIMIT_SIGPENDING, Share, joins};
+use crate::sigpending::{Account, Beside, RLIMIT_SIGPENDING, Share, joins};
 use crate::targets::{Sent, Targets, Tif};
 use crate::{
     AltStack, Kernel, Next, SignalAction, SignalInbox, Thread, ThreadState, futex::Futexes, signals,
@@ -222,7 +222,7 @@ pub struct ThreadGroup {
     /// page counts against ([`crate::memfd::enter`]).
     memlock: Arc<AtomicU64>,
     /// Its RLIMIT_SIGPENDING soft limit, which its inboxes ask too.
-    sigpending: Arc<AtomicU64>,
+    sigpending: Arc<crate::sigpending::Limit>,
     pub(crate) futexes: Futexes,
     pub(crate) timers: Mutex<crate::timers::Timers>,
     /// Every thread's CPU time, live or exited, for the process's total,
@@ -410,9 +410,9 @@ impl Default for ThreadGroup {
             nofile: AtomicU64::new(1024),
             fsize: AtomicU64::new(u64::MAX),
             memlock: Arc::new(AtomicU64::new(8 << 20)),
-            sigpending: Arc::new(AtomicU64::new(crate::namespace_counts::half_the_threads(
-                crate::syscalls::SYSINFO_RAM,
-            ))),
+            sigpending: Arc::new(crate::sigpending::Limit::new(
+                crate::namespace_counts::half_the_threads(crate::syscalls::SYSINFO_RAM),
+            )),
             futexes: Futexes::machine(),
             timers: Mutex::default(),
             cpu: Mutex::default(),
@@ -832,7 +832,9 @@ impl ThreadGroup {
             nofile: AtomicU64::new(self.nofile()),
             fsize: AtomicU64::new(self.fsize()),
             memlock: Arc::new(AtomicU64::new(self.memlock.load(Ordering::SeqCst))),
-            sigpending: Arc::new(AtomicU64::new(self.sigpending.load(Ordering::SeqCst))),
+            sigpending: Arc::new(crate::sigpending::Limit::new(
+                self.sigpending.soft.load(Ordering::SeqCst),
+            )),
             cpu_timers: Mutex::new(cpu_timers),
             cpu_timers_armed: std::sync::atomic::AtomicBool::new(cpu_timers.armed()),
             // A fork keeps the memory, and so the program's initial stack
@@ -888,7 +890,7 @@ impl ThreadGroup {
     }
     /// Counts a POSIX timer that `task`, a thread of the process, makes.
     pub(crate) fn count_timer(&self, task: &crate::nproc::Charge) -> Result<Share, Errno> {
-        crate::sigpending::count_timer(task, self.sigpending.load(Ordering::Relaxed))
+        crate::sigpending::count_timer(task, self.sigpending.soft.load(Ordering::Relaxed))
     }
     /// The signals queued for the user of thread `tid`, or of the leader once
     /// that is no longer a member.
@@ -915,6 +917,20 @@ impl ThreadGroup {
             .clear();
         self.inbox_of_process().clear();
     }
+    /// exec takes away the timers' signals (`SI_TIMER`) that wait for the
+    /// process, or for its one thread, whose are `local` and `own`.
+    pub(crate) fn flush_timer_signals(&self, local: &mut ThreadState, own: &SignalInbox) {
+        let stays = |signal: &signals::PendingSignal| signal.code != signals::SI_TIMER;
+        local.pending.retain(stays);
+        signals::refresh_own(local);
+        self.process_pending
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .pending
+            .retain(stays);
+        self.inbox_of_process().retain(stays);
+        own.retain(stays);
+    }
     /// Takes the new soft limit of an enforced resource (RLIMIT_FSIZE,
     /// RLIMIT_NOFILE, RLIMIT_MEMLOCK or RLIMIT_SIGPENDING); the others are
     /// only recorded.
@@ -923,7 +939,7 @@ impl ThreadGroup {
             1 => self.fsize.store(soft, Ordering::SeqCst),
             7 => self.nofile.store(soft, Ordering::SeqCst),
             8 => self.memlock.store(soft, Ordering::SeqCst),
-            RLIMIT_SIGPENDING => self.sigpending.store(soft, Ordering::SeqCst),
+            RLIMIT_SIGPENDING => self.sigpending.soft.store(soft, Ordering::SeqCst),
             _ => {}
         }
     }
@@ -1248,7 +1264,7 @@ impl ThreadGroup {
     /// tick that checks these runs on the task that runs, and the signals
     /// go to it (`current`). It sees the process's CPU time `behind` what
     /// it is ([`Self::expire_due_by`]).
-    fn expire_cpu_timers(&self, runner: Option<u32>, behind: u64) {
+    pub(crate) fn expire_cpu_timers(&self, runner: Option<u32>, behind: u64) {
         let Some(runner) = runner.filter(|_| self.cpu_timers_armed()) else {
             return;
         };
@@ -1261,12 +1277,16 @@ impl ThreadGroup {
         // The tick lag is in CPU time, and taking it off the user time as
         // well can only make SIGVTALRM later than Linux's, never earlier.
         let user = times.user().saturating_sub(behind);
-        // `check_cpu_itimer` and `check_rlimit` send to the thread that runs.
+        // `check_cpu_itimer` and `check_rlimit` send to the thread that runs,
+        // whose user the signal counts for.
         let send = |number| {
-            if self.prepare(number, Sent::Thread(runner)) {
-                let _ = self.inbox_of_process().send_to(
+            let sent = Sent::Thread(runner);
+            if self.prepare(number, sent) {
+                let inbox = self.inbox_of_process();
+                let _ = inbox.send_queued(
                     signals::PendingSignal::user(number, 128),
-                    Sent::Thread(runner),
+                    sent,
+                    Some(self.member(runner).as_ref().unwrap_or(&inbox)),
                 );
             }
         };
@@ -1293,7 +1313,7 @@ impl ThreadGroup {
         self.cpu_timers_armed
             .store(timers.armed(), Ordering::SeqCst);
     }
-    fn inbox_of_process(&self) -> Arc<SignalInbox> {
+    pub(crate) fn inbox_of_process(&self) -> Arc<SignalInbox> {
         Arc::clone(
             &self
                 .process_inbox
@@ -1623,8 +1643,14 @@ impl ThreadGroup {
         let (mut back, kept): (Vec<_>, Vec<_>) = local.pending.drain(..).partition(given);
         local.pending = kept;
         let numbers = back.iter().fold(0, |set, s| set | signals::bit(s.number));
+        // Another thread's took one in with its number alone, which its
+        // sender could not see here.
+        let bare = back.iter().any(|s| matches!(s.share, Share::Bare));
         // A standard signal sent since is one with it (`legacy_queue`).
-        for signal in pending.pending.drain(..) {
+        for mut signal in pending.pending.drain(..) {
+            if bare && let Share::Held(_, beside) = &mut signal.share {
+                *beside = Beside::Maybe;
+            }
             if !joins(&mut back, &signal) {
                 back.push(signal);
             }
@@ -1710,8 +1736,9 @@ impl ThreadGroup {
         let inbox = self.inbox_of_process();
         // It counts for the thread it is sent through.
         let named = match sent {
+            Sent::Leader => None,
             Sent::Thread(tid) => self.member(tid),
-            _ => None,
+            Sent::Alive(_) => self.targets.named(sent).and_then(|tid| self.member(tid)),
         };
         let queued = inbox.send_queued(
             signals::PendingSignal {
@@ -2183,6 +2210,7 @@ impl ThreadGroup {
     pub(crate) fn register(&self, tid: u32, inbox: Arc<SignalInbox>) {
         inbox.attach(Arc::clone(&self.discards), self.signal_arrivals());
         inbox.follow_actions(Arc::clone(&self.actions));
+        inbox.enter();
         let wake = inbox.wake_token();
         // Before it is a member, so before a timer can name it.
         if !self.has_member(tid) {

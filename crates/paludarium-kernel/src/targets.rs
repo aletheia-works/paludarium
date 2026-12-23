@@ -310,6 +310,11 @@ impl Targets {
     fn list(&self) -> MutexGuard<'_, List> {
         self.0.lock().unwrap_or_else(PoisonError::into_inner)
     }
+    /// The thread `sent` is, unless it exits.
+    pub(crate) fn named(&self, sent: Sent) -> Option<u32> {
+        let list = self.list();
+        list.sent(sent).map(|at| list.threads[at].0)
+    }
     /// Whether the process is the init of a nested PID namespace.
     pub(crate) fn unkillable(&self) -> bool {
         self.list().unkillable

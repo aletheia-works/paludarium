@@ -180,7 +180,7 @@ static int raw(int n, int code, int thread) {
 static int mk(timer_t *t, int notify, int n) {
     struct sigevent e = {.sigev_notify = notify, .sigev_signo = n};
     e.sigev_value.sival_int = 77;
-    int id;
+    int id = -1;
     int r = syscall(SYS_timer_create, CLOCK_MONOTONIC, &e, &id);
     *t = (timer_t)(long)id;
     return r ? errno : 0;
@@ -392,6 +392,18 @@ CASE(timer_exec) {
     siglimit(0, 3, 100);
     timer_t t;
     mk(&t, SIGEV_SIGNAL, RT + 1);
+    printf("before=%d exec:", sigq());
+    run("ran");
+}
+/* The signal of one that has fired goes with it. */
+CASE(timer_exec_pending) {
+    become(u);
+    block();
+    siglimit(0, 5, 100);
+    timer_t t;
+    mk(&t, SIGEV_SIGNAL, RT + 1);
+    arm(t);
+    fill(1);
     printf("before=%d exec:", sigq());
     run("ran");
 }
@@ -845,6 +857,71 @@ CASE(leader_ended) {
     }
     waitpid(k, 0, 0);
 }
+/* A thread's own SIGPIPE goes with it. */
+static void *breaks(void *a) {
+    (void)a;
+    int p[2];
+    (void)!pipe(p);
+    close(p[0]);
+    printf("write:%s ", write(p[1], "x", 1) < 0 && errno == EPIPE ? "EPIPE" : "?");
+    printf("q=%d ", sigq());
+    return NULL;
+}
+CASE(pipe_thread_exits) {
+    become(u);
+    block();
+    pthread_t t;
+    pthread_create(&t, NULL, breaks, NULL);
+    pthread_join(t, NULL);
+    usleep(20000);
+    printf("ended:q=%d ", sigq());
+    take(SIGPIPE);
+}
+/* A thread whose real user is not its leader's: what the kernel sends the
+   process through it counts for it. */
+static int thread_user;
+static void *burns(void *a) {
+    (void)a;
+    sigset_t s;
+    time_t end = time(NULL) + 10;
+    syscall(SYS_setresuid, thread_user, 0, 0);
+    struct itimerval i = {.it_value = {0, 20000}};
+    setitimer(ITIMER_PROF, &i, 0);
+    do sigpending(&s);
+    while (!sigismember(&s, SIGPROF) && time(NULL) < end);
+    return NULL;
+}
+CASE(cpu_timer_runner) {
+    pid_t p = target(u, u, 9);
+    block();
+    thread_user = u;
+    pthread_t t;
+    pthread_create(&t, NULL, burns, NULL);
+    pthread_join(t, NULL);
+    printf("thread's");
+    qof(p);
+}
+static void *makes(void *a) {
+    (void)a;
+    syscall(SYS_setresuid, thread_user, 0, 0);
+    fflush(stdout);
+    pid_t k = fork();
+    if (!k) _exit(0);
+    siginfo_t si;
+    waitid(P_PID, k, &si, WEXITED | WNOWAIT);
+    usleep(20000);
+    return NULL;
+}
+CASE(child_of_thread) {
+    pid_t p = target(u, u, 9);
+    block();
+    thread_user = u;
+    pthread_t t;
+    pthread_create(&t, NULL, makes, NULL);
+    pthread_join(t, NULL);
+    printf("thread's");
+    qof(p);
+}
 CASE(group) {
     pid_t p = target(u, u, 1);
     pid_t q = target(u, u, 9);
@@ -896,7 +973,10 @@ static const struct row {
                {"both_ways", both_ways},
                {"thread_pending_exits", thread_pending_exits},
                {"leader_ended", leader_ended},
-               {"group", group}},
+               {"group", group},
+               {"pipe_thread_exits", pipe_thread_exits},
+               {"cpu_timer_runner", cpu_timer_runner},
+               {"child_of_thread", child_of_thread}},
   timers_rows[] = {{"timers", timers},
                    {"timer_none", timer_none},
                    {"timer_fires_full", timer_fires_full},
@@ -904,7 +984,8 @@ static const struct row {
                    {"timer_exec", timer_exec},
                    {"timer_limits_of_caller", timer_limits_of_caller},
                    {"timer_ignored", timer_ignored},
-                   {"timer_thread_and_user", timer_thread_and_user}},
+                   {"timer_thread_and_user", timer_thread_and_user},
+                   {"timer_exec_pending", timer_exec_pending}},
   namespaces[] = {{"ns_inside", ns_inside}, {"ns_outside_sees", ns_outside_sees}, {"ns_root_made", ns_root_made}};
 #define MODE(name, rows, uid) {name, rows, sizeof rows / sizeof *rows, uid}
 static const struct {

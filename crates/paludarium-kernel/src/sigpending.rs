@@ -18,6 +18,31 @@ use crate::signals::PendingSignal;
 /// `RLIMIT_SIGPENDING`'s number.
 pub(crate) const RLIMIT_SIGPENDING: usize = 11;
 
+/// Whether a real-time signal can find one of its number pending with that
+/// number alone.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Beside {
+    /// Its process was sent none such, so nobody need look.
+    No,
+    Maybe,
+}
+/// A process's soft limit, and the real-time signals that it was ever sent
+/// with their numbers alone, as a signal set: sending one of any other looks
+/// at none of those pending.
+#[derive(Debug, Default)]
+pub(crate) struct Limit {
+    pub(crate) soft: AtomicU64,
+    bare: AtomicU64,
+}
+impl Limit {
+    pub(crate) fn new(soft: u64) -> Self {
+        Self {
+            soft: AtomicU64::new(soft),
+            bare: AtomicU64::new(0),
+        }
+    }
+}
+
 /// A pending signal's part in its user's count.
 #[derive(Clone, Debug, Default)]
 pub(crate) enum Share {
@@ -25,7 +50,10 @@ pub(crate) enum Share {
     #[default]
     Unasked,
     /// It counts.
-    Held(#[expect(dead_code, reason = "kept for its drop")] Arc<SignalCharge>),
+    Held(
+        #[expect(dead_code, reason = "kept for its drop")] Arc<SignalCharge>,
+        Beside,
+    ),
     /// The limit left no room: only its number is pending.
     Bare,
 }
@@ -42,11 +70,11 @@ impl Eq for Share {}
 #[derive(Clone, Debug, Default)]
 pub(crate) struct Account {
     task: Counted,
-    limit: Arc<AtomicU64>,
+    limit: Arc<Limit>,
 }
 
 impl Account {
-    pub(crate) fn new(task: Counted, limit: &Arc<AtomicU64>) -> Self {
+    pub(crate) fn new(task: Counted, limit: &Arc<Limit>) -> Self {
         Self {
             task,
             limit: Arc::clone(limit),
@@ -69,10 +97,19 @@ impl Account {
             return Ok(());
         };
         let standard = signal.number < 32;
-        let limit = (!standard || signal.code < 0).then(|| self.limit.load(Ordering::Relaxed));
+        let limit = (!standard || signal.code < 0).then(|| self.limit.soft.load(Ordering::Relaxed));
+        let bit = crate::signals::bit(signal.number);
         if let Some(charge) = task.queue_signal(limit) {
-            signal.share = Share::Held(charge);
+            // The queue's lock, which the caller holds, orders this with the
+            // sends of the same signal that set the bit.
+            let beside = if self.limit.bare.load(Ordering::Relaxed) & bit == 0 {
+                Beside::No
+            } else {
+                Beside::Maybe
+            };
+            signal.share = Share::Held(charge, beside);
         } else if standard || signal.code == 0 {
+            self.limit.bare.fetch_or(bit, Ordering::Relaxed);
             *signal = PendingSignal {
                 share: Share::Bare,
                 target: signal.target,
@@ -92,7 +129,7 @@ impl Account {
 /// Counts a POSIX timer that `task` makes: `EAGAIN` at `limit`.
 pub(crate) fn count_timer(task: &Charge, limit: u64) -> Result<Share, Errno> {
     let charge = task.queue_signal(Some(limit)).ok_or(Errno::EAGAIN)?;
-    Ok(Share::Held(charge))
+    Ok(Share::Held(charge, Beside::Maybe))
 }
 
 /// Whether `signal`, sent now, is one with those `pending` for the same
@@ -103,6 +140,9 @@ pub(crate) fn joins(pending: &mut Vec<PendingSignal>, signal: &PendingSignal) ->
     let same = |s: &PendingSignal| s.number == signal.number && s.target == signal.target;
     if signal.number < 32 || matches!(signal.share, Share::Bare) {
         return pending.iter().any(same);
+    }
+    if matches!(signal.share, Share::Held(_, Beside::No)) {
+        return false;
     }
     pending.retain(|s| !(same(s) && matches!(s.share, Share::Bare)));
     false

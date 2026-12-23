@@ -4155,6 +4155,91 @@ mod user_signals {
         assert_eq!(sigqueue(&mut o, &mut ot, &rm, RT), 0);
         assert_eq!(all.signals_of(USER_KEY), 2);
     }
+
+    /// `pipe_thread_exits`: SIGPIPE is the writing thread's own.
+    #[test]
+    fn a_broken_pipes_signal_goes_with_its_thread() {
+        let (mut r, mut rt, rm, all, _k) = child(9);
+        let made = syscall(&mut r, &mut rt, &rm, 56, [0x10900, 0, 0, 0, 0, 0]);
+        assert!(made < 1 << 22);
+        let (mut o, mut ot) = r.take_child().unwrap();
+        let ends = DATA + 0x900;
+        assert_eq!(syscall(&mut o, &mut ot, &rm, 22, [ends, 0, 0, 0, 0, 0]), 0);
+        let both = rm.read_u64(GuestAddr(ends)).unwrap();
+        let (read, write) = (both & 0xffff_ffff, both >> 32);
+        assert_eq!(syscall(&mut o, &mut ot, &rm, 3, [read, 0, 0, 0, 0, 0]), 0);
+        let wrote = syscall(&mut o, &mut ot, &rm, 1, [write, ends, 1, 0, 0, 0]);
+        assert_eq!(wrote, Errno::EPIPE.to_syscall_return());
+        assert_eq!(all.signals_of(USER_KEY), 1);
+        o.finish_thread(&mut ot, &rm);
+        assert_eq!(all.signals_of(USER_KEY), 0);
+    }
+
+    /// `cpu_timer_runner`, `child_of_thread`: what the kernel sends the
+    /// process through a thread counts for that thread's user.
+    #[test]
+    fn a_signal_sent_through_a_thread_counts_for_its_user() {
+        let (mut k, mut t, m) = setup();
+        let all = k.processes.counted(&t.state).unwrap().counts();
+        let (mut r, mut rt, rm) = fork(&mut k, &mut t, &m);
+        rm.write_u64(GuestAddr(DATA + 0x800), !0).unwrap();
+        let mask = [0, DATA + 0x800, 0, 8, 0, 0];
+        assert_eq!(syscall(&mut r, &mut rt, &rm, 14, mask), 0);
+        let made = syscall(&mut r, &mut rt, &rm, 56, [0x10900, 0, 0, 0, 0, 0]);
+        assert!(made < 1 << 22);
+        let (mut o, mut ot) = r.take_child().unwrap();
+        let id = u64::from(USER);
+        assert_eq!(syscall(&mut o, &mut ot, &rm, 117, [id, 0, 0, 0, 0, 0]), 0);
+        let (mut c, mut ct, cm) = fork(&mut o, &mut ot, &rm);
+        finish(&mut c, &mut ct, &cm, ExitStatus::Exited(0));
+        assert_eq!(all.signals_of(USER_KEY), 1, "SIGCHLD");
+        for (at, word) in [0, 0, 0, 1].into_iter().enumerate() {
+            let at = GuestAddr(DATA + 0x900 + 8 * at as u64);
+            rm.write_u64(at, word).unwrap();
+        }
+        let set = [2, DATA + 0x900, 0, 0, 0, 0];
+        assert_eq!(syscall(&mut o, &mut ot, &rm, 38, set), 0);
+        let used = Arc::new(crate::Usage::default());
+        used.ran(1_000_000_000);
+        o.group.register_cpu(ot.tid, used);
+        o.group.expire_cpu_timers(Some(ot.tid), 0);
+        assert_eq!(all.signals_of(USER_KEY), 2, "SIGPROF");
+    }
+
+    /// `timer_exec_pending`: exec takes a timer's signal with the timer, and
+    /// leaves the others.
+    #[test]
+    fn exec_takes_the_timers_signals() {
+        let (mut first, mut thread, memory) = exec_setup();
+        let (mut k, mut t, m) = fork(&mut first, &mut thread, &memory);
+        let all = k.processes.counted(&t.state).unwrap().counts();
+        let root = (USER_KEY.0, 0);
+        m.write_u64(GuestAddr(DATA + 0x800), !0).unwrap();
+        let mask = [0, DATA + 0x800, 0, 8, 0, 0];
+        assert_eq!(syscall(&mut k, &mut t, &m, 14, mask), 0);
+        assert_eq!(sigqueue(&mut k, &mut t, &m, RT), 0);
+        // One for the process and one for the thread (SIGEV_THREAD_ID).
+        assert_eq!(timer(&mut k, &mut t, &m), 0);
+        let event = [0, RT | 4 << 32, u64::from(t.tid)];
+        for (at, word) in event.into_iter().enumerate() {
+            m.write_u64(GuestAddr(DATA + 0x940 + 8 * at as u64), word)
+                .unwrap();
+        }
+        let make = [1, DATA + 0x940, DATA + 0xa04, 0, 0, 0];
+        assert_eq!(syscall(&mut k, &mut t, &m, 222, make), 0);
+        for (at, word) in [0, 0, 0, 1000].into_iter().enumerate() {
+            m.write_u64(GuestAddr(DATA + 0x900 + 8 * at as u64), word)
+                .unwrap();
+        }
+        for id in 0..2 {
+            let set = [id, 0, DATA + 0x900, 0, 0, 0];
+            assert_eq!(syscall(&mut k, &mut t, &m, 223, set), 0);
+        }
+        k.group.expire_timer(&mut t.state, u64::MAX / 2);
+        assert_eq!(all.signals_of(root), 3);
+        assert_eq!(syscall(&mut k, &mut t, &m, 59, [DATA, 0, 0, 0, 0, 0]), 0);
+        assert_eq!(all.signals_of(root), 1);
+    }
 }
 
 /// `RLIMIT_NPROC`, as the rows named here measured it on Linux 7.4.

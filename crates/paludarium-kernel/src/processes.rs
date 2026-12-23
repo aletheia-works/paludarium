@@ -7415,6 +7415,10 @@ impl Kernel {
         // exec deletes the POSIX timers (the interval timer stays).
         self.group
             .with_timers(&mut thread.state, |timers| timers.clear());
+        // Those of their signals that wait for the thread or the process go
+        // with them (`flush_itimer_signals`).
+        self.group
+            .flush_timer_signals(&mut thread.state, &self.inbox);
         // exec keeps the session keyring (`prepare_exec_creds`).
         let before = self.group.keyrings(thread.tid);
         let keyrings = before.after_exec();

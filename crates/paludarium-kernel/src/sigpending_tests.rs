@@ -15,7 +15,7 @@ fn task(owners: Vec<(User, Most)>, limit: u64) -> (Arc<Counts>, Arc<Charge>, Acc
     let counts = Arc::new(Counts::default());
     let place = Place { user: USER, owners };
     let task = Arc::new(counts.first(place));
-    let account = Account::new(Counted::new(&task), &Arc::new(AtomicU64::new(limit)));
+    let account = Account::new(Counted::new(&task), &Arc::new(Limit::new(limit)));
     (counts, task, account)
 }
 fn queued(number: i32, code: i32) -> PendingSignal {
@@ -53,7 +53,7 @@ fn a_signal_past_the_limit_goes_by_its_number_and_code() {
             continue;
         };
         assert_eq!(result, Ok(()), "{what}");
-        assert_eq!(matches!(signal.share, Share::Held(_)), held, "{what}");
+        assert_eq!(matches!(signal.share, Share::Held(..)), held, "{what}");
         let (info, code) = if held { ([1; 48], code) } else { ([0; 48], 0) };
         assert_eq!((signal.queued, signal.code), (Some(info), code), "{what}");
         assert_eq!(counts.signals_of(USER), 1 + u64::from(held), "{what}");
@@ -145,4 +145,32 @@ fn an_inbox_counts_what_it_queues_until_it_is_taken() {
     assert_eq!((taken.number, counts.signals_of(USER)), (10, 2));
     drop(state);
     assert_eq!(counts.signals_of(USER), 0);
+}
+
+/// Sending a real-time signal looks for one with its number alone only once
+/// its process was sent such a one, which it then takes the place of.
+#[test]
+fn a_real_time_signal_looks_for_a_bare_one_once_there_was_one() {
+    let (_counts, _task, account) = task(Vec::new(), 1);
+    let inbox = SignalInbox::default();
+    inbox.count_in(account.clone());
+    let beside = |signal: &PendingSignal| match signal.share {
+        Share::Held(_, beside) => beside,
+        _ => panic!("not counted"),
+    };
+    let mut state = ThreadState {
+        signal_mask: !0,
+        ..ThreadState::default()
+    };
+    let send = |number, code| inbox.send_pending(PendingSignal::thread(number, code));
+    send(RT, -1).unwrap();
+    // At the limit, `kill`'s has its number alone.
+    send(RT + 1, 0).unwrap();
+    inbox.drain(&mut state);
+    assert_eq!(beside(&state.pending[0]), Beside::No);
+    account.limit.soft.store(9, Ordering::Relaxed);
+    send(RT + 1, -1).unwrap();
+    inbox.drain(&mut state);
+    assert_eq!(state.pending.len(), 2);
+    assert_eq!(beside(&state.pending[1]), Beside::Maybe);
 }

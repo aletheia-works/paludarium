@@ -576,6 +576,11 @@ impl SignalInbox {
         self.left.store(true, Ordering::Relaxed);
         queue.retain(|signal| signal.target != signals::PendingTarget::Thread);
     }
+    /// It is a new thread's, though one that ended may have had it: a
+    /// runtime's next program runs with the same.
+    pub(crate) fn enter(&self) {
+        self.left.store(false, Ordering::Relaxed);
+    }
     /// Whether [`Self::leave`] ran.
     pub(crate) fn left(&self) -> bool {
         self.left.load(Ordering::Relaxed)
@@ -586,6 +591,13 @@ impl SignalInbox {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .clear();
+    }
+    /// Takes every signal away that `stays` is not true of.
+    pub(crate) fn retain(&self, stays: impl FnMut(&signals::PendingSignal) -> bool) {
+        self.queue
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .retain(stays);
     }
     /// Takes every signal `number` away; gives those of the timers.
     pub(crate) fn purge(&self, number: i32) -> Vec<signals::TimerSignal> {

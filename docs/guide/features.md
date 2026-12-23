@@ -9902,7 +9902,8 @@ kernel.
     counted for the real user the receiver has as each is sent, against the
     receiver's soft limit, whoever sends it; root is not exempt. A standard
     signal counts once, and each POSIX timer counts from `timer_create` until
-    it is deleted. At the limit `timer_create` fails with `EAGAIN`, and so
+    it is deleted, as `execve` does, which takes a signal it sent and that
+    still waits with it. At the limit `timer_create` fails with `EAGAIN`, and so
     do `sigqueue`, `tgkill` and `tkill` of a real-time signal. A standard
     signal still comes: from `kill` or the kernel it is whole and counts past
     the limit, from the others it says only its number (`si_code`, `si_pid`

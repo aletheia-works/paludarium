@@ -1467,7 +1467,7 @@ impl Kernel {
             table: SyscallTable::u1(),
             files,
             cancellation: Arc::new(AtomicBool::new(false)),
-            inbox: Arc::new(SignalInbox::default()),
+            inbox: group.inbox_of_process(),
             group,
             copies: None,
             armed: false,

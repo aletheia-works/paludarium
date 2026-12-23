@@ -691,6 +691,34 @@ fn tkill_transport_preserves_code_and_thread_target() {
     }
 }
 
+/// A runtime runs its next program with the inbox of the last, whose thread
+/// ended.
+#[test]
+fn an_inbox_serves_the_next_thread_after_one_ended() {
+    let inbox = Arc::new(SignalInbox::default());
+    for _ in 0..2 {
+        let k = kernel().with_signal_inbox(inbox.clone());
+        k.group.register(1, inbox.clone());
+        let mut state = ThreadState::default();
+        inbox.send_thread(36, 0).unwrap();
+        inbox.drain(&mut state);
+        assert_eq!(state.pending.len(), 1);
+        k.group.exit_signals(1, &mut state);
+        inbox.send_thread(36, 0).unwrap();
+        let mut next = ThreadState::default();
+        inbox.drain(&mut next);
+        assert!(next.pending.is_empty());
+    }
+}
+
+/// A kernel no runtime gave an inbox has one for its first thread and the
+/// process, as it does with one.
+#[test]
+fn the_first_threads_inbox_is_the_processs() {
+    let k = kernel();
+    assert!(Arc::ptr_eq(&k.inbox, &k.group.inbox_of_process()));
+}
+
 #[test]
 fn process_dispatch_does_not_steal_initial_thread_signal() {
     let inbox = Arc::new(SignalInbox::default());

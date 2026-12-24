@@ -47,7 +47,7 @@ pub(crate) fn last_is_name(raw: &[u8]) -> bool {
     !name.is_empty() && name != b"." && name != b".."
 }
 /// Whether `raw` ends in a slash after a name.
-fn slash_after_name(raw: &[u8]) -> bool {
+pub(crate) fn slash_after_name(raw: &[u8]) -> bool {
     raw.last() == Some(&b'/') && last_is_name(raw)
 }
 /// `raw` without the slashes it ends in, which would have a walk follow

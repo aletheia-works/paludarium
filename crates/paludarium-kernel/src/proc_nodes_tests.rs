@@ -1311,6 +1311,176 @@ fn a_restricted_walk_searches_every_directory_on_its_way() {
         assert!(fd >= 0, "{name}: {fd}");
     }
 }
+/// A slash after `.` or `..` is after no name: the directory there is
+/// `EEXIST` with `O_CREAT | O_EXCL`, where one after a name is `EISDIR`.
+#[test]
+fn a_restricted_walk_tells_a_slash_after_dots_from_one_after_a_name() {
+    let mut e = Env::new();
+    mounted(&mut e, "/tmp/p");
+    let mut wrong = Vec::new();
+    for at in ["/proc", "/tmp/p", "/tmp/p/sysvipc", "/tmp/m/in"] {
+        for (after, exclusive) in [
+            ("", -17),
+            ("/", -21),
+            ("/.", -17),
+            ("/./", -17),
+            ("/..", -17),
+            ("/..//", -17),
+        ] {
+            let path = format!("{at}{after}");
+            for (flags, expected) in [(0o300, exclusive), (0o100, -21)] {
+                let plain = e.on(OPEN, &path, [flags, 0o600]);
+                if plain != expected {
+                    wrong.push(format!("{path} {flags:o}: {plain}"));
+                }
+                for resolve in [2, 4, 16] {
+                    let got = e.openat2(&path, flags, resolve);
+                    if got != expected {
+                        wrong.push(format!("{path} {flags:o} {resolve}: {got}"));
+                    }
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+/// A file that is opened as a directory is refused before the open empties
+/// it: with `O_DIRECTORY`, or a slash or a dot after its name or its link.
+#[test]
+fn a_file_opened_as_a_directory_keeps_its_bytes() {
+    const TRUNCATE: u64 = 76;
+    let mut e = Env::new();
+    mounted(&mut e, "/tmp/p");
+    let fd = e.on(OPEN, "/tmp/m/f", [0, 0]);
+    assert!(fd >= 0);
+    let mut wrong = Vec::new();
+    let mut seen = |path: &str, flags: u64, resolve: u64| {
+        assert_eq!(e.on(TRUNCATE, "/tmp/m/f", [3, 0]), 0);
+        let got = if resolve == 0 {
+            e.on(OPEN, path, [flags, 0])
+        } else {
+            e.openat2(path, flags, resolve)
+        };
+        assert_eq!(e.on(4, "/tmp/m/f", [OUT, 0]), 0);
+        let mut size = [0; 8];
+        e.m.read(GuestAddr(OUT + 48), &mut size).unwrap();
+        let size = u64::from_le_bytes(size);
+        if (got, size) != (-20, 3) {
+            wrong.push(format!("{path} {flags:o} {resolve}: {got}, {size} bytes"));
+        }
+    };
+    let links = [
+        "/proc/self",
+        "/proc/thread-self",
+        "/proc/1",
+        "/tmp/p/self",
+        "/dev",
+    ];
+    let mut paths: Vec<String> = links.iter().map(|at| format!("{at}/fd/{fd}")).collect();
+    paths.push("/tmp/m/f".into());
+    for path in &paths {
+        for write in [0o1001, 0o1002] {
+            seen(path, write | 0o200_000, 0);
+            for after in ["/", "/.", "/./", "/.."] {
+                // `..` after a file of a mounted proc is not refused yet.
+                if after != "/.." || !path.starts_with("/tmp/p/") {
+                    seen(&format!("{path}{after}"), write, 0);
+                }
+            }
+        }
+    }
+    for resolve in [2, 4, 16] {
+        seen("/tmp/m/f", 0o201_001, resolve);
+        for after in ["/", "/.", "/./", "/..", "/../f"] {
+            seen(&format!("/tmp/m/f{after}"), 0o1001, resolve);
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+/// The link of a descriptor, by the caller's number in `/proc`, leads to a
+/// directory of a proc file system of another PID namespace, where that
+/// number is no task's: it is still opened as the directory it is.
+#[test]
+fn a_link_into_a_proc_of_another_pid_namespace_is_opened() {
+    let mut e = Env::new();
+    assert_eq!(e.call(272, [0x2000_0000, 0, 0, 0, 0]), 0);
+    let pid = e.call(57, [0; 5]);
+    let (mut k, t) = e.k.take_child().unwrap();
+    let m = k.take_spawn_memory().unwrap();
+    let mut child = Env { k, t, m };
+    mounted(&mut child, "/tmp/n");
+    let mut wrong = Vec::new();
+    for at in ["/tmp/n", "/tmp/n/sysvipc"] {
+        let held = child.on(OPEN, at, [0o200_000, 0]);
+        assert!(held >= 0);
+        for flags in [0, 0o200_000, 0o10_200_000] {
+            // What comes after the link goes on in the kernel's own `/proc`
+            // yet, so it is asked for by its name alone.
+            let link = format!("/proc/{pid}/fd/{held}");
+            let fd = child.on(OPEN, &link, [flags, 0]);
+            let name = name_of(&mut child, Some(&format!("/proc/{pid}/fd/{fd}")));
+            if name != at {
+                wrong.push(format!("{link} {flags:o}: {fd}, {name}"));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+/// The links of a process that `hidepid` hides are not found, which comes
+/// before a walk that follows none refuses them.
+#[test]
+fn a_restricted_walk_finds_no_link_of_a_hidden_process() {
+    let mut e = Env::new();
+    let kind = e.put(4, "proc");
+    for (at, option) in [
+        ("/tmp/h", "hidepid=noaccess"),
+        ("/tmp/i", "hidepid=invisible"),
+    ] {
+        assert_eq!(e.on(MKDIR, at, [0o755, 0]), 0);
+        let (at, data) = (e.put(5, at), e.put(6, option));
+        assert_eq!(e.call(MOUNT, [kind, at, kind, 0, data]), 0);
+    }
+    let pid = e.call(57, [0; 5]);
+    let (mut k, t) = e.k.take_child().unwrap();
+    let m = k.take_spawn_memory().unwrap();
+    let _child = Env { k, t, m };
+    become_user(&mut e, 1000);
+    let mut wrong = Vec::new();
+    for (at, expected) in [("/tmp/h", EPERM), ("/tmp/i", -2)] {
+        for link in ["cwd", "root", "exe", "fd/0", "cwd/", "root/tmp"] {
+            for resolve in [2, 4] {
+                for flags in [0, 0o10_000_000] {
+                    let got = e.openat2(&format!("{at}/{pid}/{link}"), flags, resolve);
+                    if got != expected {
+                        wrong.push(format!("{at} {link} {flags:o} {resolve}: {got}"));
+                    }
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+/// A walk that finds no descriptor free leaves nothing behind that a later
+/// open of the same call (`io_uring`) would take for its own way.
+#[test]
+fn a_restricted_walk_with_no_descriptor_free_leaves_no_jump() {
+    let mut e = Env::new();
+    let limit = [0u64, 1024];
+    for (i, word) in limit.into_iter().enumerate() {
+        let at = GuestAddr(OUT + i as u64 * 8);
+        e.m.write(at, &word.to_le_bytes()).unwrap();
+    }
+    assert_eq!(e.call(160, [7, OUT, 0, 0, 0]), 0);
+    assert_eq!(e.openat2("/tmp/m/f", 0, 2), -24);
+    assert_eq!(e.k.files.jumped(b"/tmp/m/f"), None);
+    // With one free again, the same path is searched from its start.
+    e.m.write(GuestAddr(OUT), &1024u64.to_le_bytes()).unwrap();
+    assert_eq!(e.call(160, [7, OUT, 0, 0, 0]), 0);
+    assert_eq!(e.on(CHMOD, "/tmp/m", [0o700, 0]), 0);
+    become_user(&mut e, 1000);
+    assert_eq!(e.on(OPEN, "/tmp/m/f", [0, 0]), EACCES);
+    assert_eq!(e.openat2("/tmp/m/f", 0, 2), EACCES);
+}
 /// An open with `O_CREAT` below a directory the caller may not search is
 /// `EACCES`, whatever is there.
 #[test]

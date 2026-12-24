@@ -43742,6 +43742,74 @@ static void procm_restricted(const char *dir) {
     close(root);
     if (chdir("/")) return;
 }
+/* `openat2` with RESOLVE_* flags of the links of a process that `hidepid`
+   hides, and of names that end in `.` or `..` and slashes. */
+static void procm_walk_ends(const char *dir, pid_t pid) {
+    static const unsigned long long resolve[] = {2, 4, 16};
+    static const char *ends[] = {"", "/", "/.", "/./", "/..", "/..//", "/sysvipc", "/sysvipc/", "/sysvipc/./"};
+    const char *procs[] = {"/proc", dir};
+    char path[400];
+    for (int p = 0; p < 2; p++) {
+        for (int e = 0; e < 9; e++) {
+            snprintf(path, sizeof path, "%s%s", procs[p], ends[e]);
+            printf("walk end %d%s:", p, ends[e]);
+            for (int r = 0; r < 3; r++) {
+                printf(" %d", nsy_openat2(AT_FDCWD, path, O_CREAT | O_EXCL, resolve[r]));
+                printf(" %d", nsy_openat2(AT_FDCWD, path, O_CREAT, resolve[r]));
+            }
+            printf("\n");
+        }
+    }
+    /* A file opened as a directory is refused before it is emptied. */
+    char file[] = "/tmp/proc-mount-kept-XXXXXX";
+    int kept = mkostemp(file, O_CLOEXEC);
+    if (kept < 0) return;
+    static const char *asked[] = {"", "/", "/.", "/./", "/..", "/../none"};
+    for (int p = 0; p < 4; p++) {
+        /* `..` after a file of a mounted one is left out: it is not refused yet. */
+        for (int e = 0; e < (p == 1 ? 4 : 6); e++) {
+            if (p < 2) snprintf(path, sizeof path, "%s/self/fd/%d%s", procs[p], kept, asked[e]);
+            if (p == 2) snprintf(path, sizeof path, "/dev/fd/%d%s", kept, asked[e]);
+            if (p == 3) snprintf(path, sizeof path, "%s%s", file, asked[e]);
+            printf("walk kept %d%s:", p, asked[e]);
+            for (int r = 0; r < (p == 3 ? 4 : 1); r++) {
+                struct stat st;
+                if (ftruncate(kept, 3)) return;
+                printf(" %d", nsy_openat2(AT_FDCWD, path, O_WRONLY | O_TRUNC | (e ? 0 : O_DIRECTORY), r ? resolve[r - 1] : 0));
+                if (!fstat(kept, &st)) printf(",%lld", (long long)st.st_size);
+            }
+            printf("\n");
+        }
+    }
+    close(kept);
+    unlink(file);
+    static const char *options[] = {"hidepid=noaccess", "hidepid=invisible"};
+    static const char *links[] = {"cwd", "root", "exe", "fd/0", "cwd/", "root/tmp", "status"};
+    for (int o = 0; o < 2; o++) {
+        char hides[] = "/tmp/proc-mount-hides-XXXXXX";
+        if (!mkdtemp(hides)) return;
+        printf("walk %s: mount=%d\n", options[o], procm_result(mount("proc", hides, "proc", 0, options[o])));
+        fflush(stdout);
+        pid_t child = fork();
+        if (!child) {
+            if (syscall(SYS_setgroups, 0, NULL) || setresgid(1000, 1000, 1000) || setresuid(1000, 1000, 1000)) _exit(1);
+            for (int l = 0; l < 7; l++) {
+                snprintf(path, sizeof path, "%s/%d/%s", hides, pid, links[l]);
+                printf("walk %s %s:", options[o], links[l]);
+                for (int r = 0; r < 3; r++) {
+                    printf(" %d", nsy_openat2(AT_FDCWD, path, O_RDONLY, resolve[r]));
+                    printf(" %d", nsy_openat2(AT_FDCWD, path, O_PATH | O_NOFOLLOW, resolve[r]));
+                }
+                printf("\n");
+            }
+            fflush(stdout);
+            _exit(0);
+        }
+        if (child > 0) waitpid(child, NULL, 0);
+        umount2(hides, 0);
+        rmdir(hides);
+    }
+}
 /* Links of processes where they are easy to get wrong: from one proc file
    system into another, of a process the caller may not read, and with a slash
    after a file. Left out, as limitations.md says: a `stat` through a link into
@@ -43794,6 +43862,7 @@ static void procm_link_edges(const char *dir) {
     procm_hidden(procs[1], sleeper);
     procm_ways(procs[1]);
     procm_refused_first(procs[1], sleeper);
+    procm_walk_ends(procs[1], sleeper);
     pid_t child = fork();
     if (!child) {
         static const char *links[] = {"cwd", "root", "cwd/", "exe", "cwd/.", "cwd/tmp", "root/tmp"};

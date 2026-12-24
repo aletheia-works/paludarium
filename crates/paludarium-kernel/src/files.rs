@@ -13129,7 +13129,7 @@ pub(crate) fn open_with(
     // A slash or a dot after the last name, which only a directory takes.
     let below = flags & (O_CREAT | O_TMPFILE & !O_DIRECTORY) == 0
         && (raw.ends_with(b"/") || !crate::permissions::last_is_name(&raw));
-    let mut earlier = None;
+    let mut searched = None;
     // The walk of `openat2` with `RESOLVE_*` flags, which ends at a path
     // the rest of the open takes as it is.
     let (dir, raw, p) = if let Some(reached) = reached {
@@ -13156,20 +13156,18 @@ pub(crate) fn open_with(
                 p
             }
         };
-        // A slash after the last name still asks for a directory.
+        // A slash after the last name still asks for a directory. After `.`
+        // or `..` there is one already, and no name it could be after.
         let mut end = p.clone();
-        if raw.ends_with(b"/") && !end.ends_with(b"/") {
+        if crate::permissions::slash_after_name(&raw) && !end.ends_with(b"/") {
             end.push(b'/');
         }
         // The walk has searched every directory on its way, so the checks of
         // the open go on from the one its end is in.
-        if let Some(slash) = crate::permissions::trimmed(&end)
+        searched = crate::permissions::trimmed(&end)
             .iter()
             .rposition(|&b| b == b'/')
-        {
-            let landed = Some(slash.max(1));
-            earlier = Some(c.files.jumps.replace(vec![(end.clone(), landed)]));
-        }
+            .map(|slash| slash.max(1));
         ((-100i32) as u64, end, p)
     };
     // Linux takes the descriptor before it opens, so with none free
@@ -13177,6 +13175,8 @@ pub(crate) fn open_with(
     let fd = reserve
         .then(|| c.files.reserve(c.group.nofile()))
         .transpose()?;
+    // Nothing returns until these are put back.
+    let earlier = searched.map(|at| c.files.jumps.replace(vec![(raw.clone(), Some(at))]));
     let made = generated_names::open_create(c, &raw, &p, flags);
     let credentials = &c.process.credentials;
     let opened = match crate::bpf_fs::lookup(c, &p)
@@ -13209,6 +13209,12 @@ pub(crate) fn open_with(
         }) {
         Ok(created) => landlock_before_open(c, &p, flags).and_then(|landlock| {
             crate::bpf_fs::may_open(c, &p, flags)?;
+            // Before the open, which may empty the file or wait for it.
+            if (flags & (O_TMPFILE | O_NOFOLLOW) == O_DIRECTORY || below)
+                && leads_to_no_directory(c, &p, below)
+            {
+                return Err(Errno::ENOTDIR);
+            }
             // Its `FAN_OPEN_PERM`, asked once Landlock's check passed (as
             // `do_dentry_open` calls `security_file_open` first), waits for
             // the groups' answers, then its `IN_OPEN`; a file refused or
@@ -13293,6 +13299,45 @@ pub(crate) fn open_with(
             Err(error)
         }
     }
+}
+/// Whether `p`, a path of `/proc` or `/dev` to be opened as a directory, is
+/// that of another file: a link of a process (`fd/N`, `exe`, `map_files`),
+/// followed, or with `any` whatever is there. What is not there or may not
+/// be looked at is left for the open to tell.
+fn leads_to_no_directory(c: &Context<'_>, p: &[u8], any: bool) -> bool {
+    use crate::proc::{OwnEntry, TaskEntry};
+    if Generated::of(p) == Generated::Outside {
+        return false;
+    }
+    let p = crate::permissions::trimmed(p);
+    let through = crate::devices::through_link(p).or_else(|| match crate::devices::entry(p) {
+        Some(crate::devices::Entry::Link(target)) => Some(target.to_vec()),
+        _ => None,
+    });
+    let file = through.as_deref().unwrap_or(p);
+    let link = || match own_entry(c, file) {
+        Some(entry) => matches!(entry, OwnEntry::Descriptor(_) | OwnEntry::Exe),
+        None => task_path(c, file).is_some_and(|path| {
+            matches!(
+                path.entry,
+                TaskEntry::Descriptor(_) | TaskEntry::Exe | TaskEntry::MappedFile(..)
+            )
+        }),
+    };
+    if !any && !link() {
+        return false;
+    }
+    // The file may be in another proc file system, which the look at it goes
+    // into: the open starts from the one it came to.
+    let found = crate::proc_mounts::viewing(crate::proc_mounts::current(), || {
+        generated_stat_of_last(c, file, true)
+    });
+    let stat = match found {
+        Ok(Some((stat, ..))) => Some(stat),
+        Ok(None) => c.files.fs().metadata(file, true).ok(),
+        Err(_) => None,
+    };
+    stat.is_some_and(|stat| stat.mode & 0o170000 != 0o040000)
 }
 /// Where an `O_CREAT` open of `raw` from `dir`, at `p`, goes on when a
 /// symbolic link on the way, or the last one with `follow`, leads into
@@ -13721,7 +13766,15 @@ fn resolve_scoped(
         }
         let here = join(&parts);
         // Before the name is looked up in it, `.` and `..` too.
-        let known = found.take();
+        let mut known = found.take();
+        // A name goes on only from a directory: any other is told when it is
+        // looked up, and `.` and `..`, which are not, are told here.
+        if matches!(&part[..], b"." | b"..") && Generated::of(&here) == Generated::Outside {
+            known = known.or_else(|| c.files.fs().metadata(&here, false).ok());
+            if known.is_some_and(|stat| stat.mode & 0o170000 != 0o040000) {
+                return Err(Errno::ENOTDIR);
+            }
+        }
         crate::permissions::search_one(c.files, &c.process.credentials, &here, &part, known)?;
         match &part[..] {
             b"." => continue,
@@ -13791,7 +13844,13 @@ fn resolve_scoped(
             )
         });
         if magic {
-            // The link of a descriptor that is not open is not there.
+            // A process that the file system hides has no links to find, and
+            // the link of a descriptor that is not open is not there.
+            if own_entry(c, &file).is_none()
+                && let Some(path) = task_path(c, &file)
+            {
+                tasks::find(c, &path)?;
+            }
             linked_descriptor(c, &file)?;
             if resolve & RESOLVE_NO_SYMLINKS != 0 {
                 return Err(Errno(40)); // ELOOP
@@ -13864,7 +13923,7 @@ fn resolve_scoped(
         pending.extend(target.split(|&b| b == b'/').rev().map(<[u8]>::to_vec));
     }
     let mut p = join(&parts);
-    if trailing_slash {
+    if crate::permissions::slash_after_name(raw) {
         p.push(b'/');
     }
     Ok(p)

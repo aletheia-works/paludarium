@@ -776,6 +776,40 @@ pub enum Shown {
     Out(Escape),
 }
 
+/// A mount that shows a place ([`NamespacedFs::showings`]).
+#[derive(Clone, Debug)]
+pub struct Showing {
+    /// The path at which it shows it, where a mount on top may show
+    /// another file.
+    pub path: Vec<u8>,
+    /// What it shows of the place a rename moves that to.
+    pub shown: Shown,
+    /// Which mounts go along.
+    pub mounts: Along,
+}
+/// The mount that shows a place, and those on that place or below it, which
+/// a rename of the place takes along.
+#[derive(Clone, Debug)]
+pub struct Along {
+    mount: u64,
+    start_up: bool,
+    on_it: Vec<u64>,
+}
+impl Along {
+    /// Whether the mount that shows the place is the one of unique ID `on`,
+    /// or one from start-up for none, as [`FileSystem::mount_pin`] gives
+    /// none there.
+    #[must_use]
+    pub fn shown_on(&self, on: Option<u64>) -> bool {
+        on.map_or(self.start_up, |on| on == self.mount)
+    }
+    /// [`Self::shown_on`], or whether `on` is one of those that go along.
+    #[must_use]
+    pub fn takes(&self, on: Option<u64>) -> bool {
+        self.shown_on(on) || on.is_some_and(|on| self.on_it.contains(&on))
+    }
+}
+
 /// A file a rename moved out of the root of the mount that showed it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Escape {
@@ -2249,6 +2283,15 @@ impl NamespacedFs {
     /// another file, as through a mount another covers.
     #[must_use]
     pub fn paths_showing(&self, old: &Place, new: &Place) -> Vec<(Vec<u8>, Shown)> {
+        self.showings(old, new)
+            .into_iter()
+            .map(|showing| (showing.path, showing.shown))
+            .collect()
+    }
+    /// [`Self::paths_showing`], each with the mount that shows it and those
+    /// that go along.
+    #[must_use]
+    pub fn showings(&self, old: &Place, new: &Place) -> Vec<Showing> {
         let entries = self.table.snapshot();
         let entries: Vec<&Entry> = entries.iter().filter(|e| !e.hidden).collect();
         let through = |e: &Entry, at: &Place| {
@@ -2257,12 +2300,40 @@ impl NamespacedFs {
                 && within(&at.path, &e.root))
             .then(|| joined(&e.point, &relative(&e.root, &at.path)))
         };
+        // Once the mounts from start-up are movable, none is one of those.
+        let movable = entries.iter().all(|e| e.runtime());
+        // The mounts at `at` on `e` or below it, and those on them.
+        let along = |e: &Entry, at: &[u8]| {
+            let mut on_it: Vec<&Entry> = Vec::new();
+            let mut parents = vec![e.id()];
+            while let Some(parent) = parents.pop() {
+                for child in &entries {
+                    if child.parent == parent
+                        && child.id() != parent
+                        && (parent != e.id() || within(&child.point, at))
+                    {
+                        parents.push(child.id());
+                        on_it.push(child);
+                    }
+                }
+            }
+            Along {
+                mount: e.token.unique,
+                start_up: movable || !e.runtime(),
+                on_it: on_it.iter().map(|e| e.token.unique).collect(),
+            }
+        };
         entries
             .iter()
             .filter_map(|e| {
                 let from = through(e, old)?;
+                let mounts = along(e, &from);
                 if old.path == e.root {
-                    return Some((from.clone(), Shown::At(from)));
+                    return Some(Showing {
+                        path: from.clone(),
+                        shown: Shown::At(from),
+                        mounts,
+                    });
                 }
                 let shown = through(e, new).map_or_else(
                     || {
@@ -2282,7 +2353,11 @@ impl NamespacedFs {
                     },
                     Shown::At,
                 );
-                Some((from, shown))
+                Some(Showing {
+                    path: from,
+                    shown,
+                    mounts,
+                })
             })
             .collect()
     }

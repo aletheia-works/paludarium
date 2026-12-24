@@ -194,7 +194,7 @@ static void mapped(const char *label, int fd) {
     FILE *f = fopen("/proc/self/maps", "r");
     while (f && fgets(line, sizeof line, f))
         if (sscanf(line, "%lx", &start) == 1 && start == (unsigned long)map)
-            sscanf(line, "%*s %*s %*s %*s %*s %511s", path);
+            sscanf(line, "%*s %*s %*s %*s %*s %511[^\n]", path);
     if (f) fclose(f);
     munmap(map, 4096);
     shown(label, path);
@@ -603,6 +603,50 @@ int main(int argc, char **argv) {
     need(rmdir(at("whole/d")), "d");
     need(rmdir(at("whole/in")), "in");
     need(rmdir(at("whole")), "whole");
+    /* A bind of another directory on one with files open: a rename and a
+       removal elsewhere change the names of the files on it alone, with a
+       mount at the renamed directory or not. */
+    for (int mounted = 0; mounted < 2; mounted++) {
+        directory("shown");
+        directory("shown/in");
+        directory("whole");
+        directory("whole/in");
+        file("whole/in/f");
+        file("whole/g");
+        child = elsewhere();
+        if (child == 0) {
+            file("shown/in/f");
+            file("shown/g");
+            int under = open(at("shown/in/f"), O_RDONLY), gone = open(at("shown/g"), O_RDONLY);
+            need(under, "f");
+            need(gone, "g");
+            printf("under a bind=%d", bind_on("whole", "shown"));
+            if (mounted) {
+                printf(" mount=%d", tmpfs("shown/in"));
+                file("shown/in/f");
+            }
+            int over = open(at("shown/in/f"), O_RDONLY);
+            need(over, "f on it");
+            turn(1, 1);
+            mapped("under", under);
+            mapped("over", over);
+            mapped("removed", gone);
+            printf("\n");
+            fflush(stdout);
+            _exit(0);
+        }
+        turn(0, 1);
+        printf("  rename=%d", move("whole/in", "whole/out", 0));
+        printf(" unlink=%d\n", failed(unlink(at("whole/g"))));
+        ended(child);
+        need(unlink(at("whole/out/f")), "whole f");
+        need(unlink(at("shown/in/f")), "shown f");
+        need(unlink(at("shown/g")), "shown g");
+        need(rmdir(at("whole/out")), "out");
+        need(rmdir(at("whole")), "whole");
+        need(rmdir(at("shown/in")), "shown in");
+        need(rmdir(at("shown")), "shown");
+    }
     /* A program under a mount made since it started. */
     directory("run");
     copy_program("run/program");

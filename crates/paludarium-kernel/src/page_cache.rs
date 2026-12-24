@@ -393,11 +393,38 @@ enum Opened {
     Kept(Option<Arc<paludarium_vfs::NamespacedFs>>),
 }
 
-/// The places a rename looked at, each with the index in `entries` of the
-/// rename's entries as the file system it was opened in shows them.
+/// A place, the index of what the mount namespace it is in shows, and the
+/// mount it was opened on ([`PageCaches::by_view`]).
+type Viewed = (Arc<Mutex<Place>>, usize, Option<Option<u64>>);
+
+/// Where a mount shows a file whose name changes.
+struct Lead {
+    at: Vec<u8>,
+    to: paludarium_vfs::Shown,
+    /// The mounts it is shown on: none where no mount namespace is known.
+    mounts: Option<paludarium_vfs::Along>,
+    /// Whether the path leads to that file, and not to one of a mount on
+    /// top.
+    visible: bool,
+}
+impl Lead {
+    /// Whether it is of a place opened on the mount `on`, which tells it
+    /// from one of the same path on another mount, covered or on top: by
+    /// what the path leads to for one whose mount is not known (`None`).
+    /// With `along`, also of one on a mount that goes along.
+    fn of(&self, on: Option<Option<u64>>, along: bool) -> bool {
+        match (&self.mounts, on) {
+            (Some(mounts), Some(on)) if along => mounts.takes(on),
+            (Some(mounts), Some(on)) => mounts.shown_on(on),
+            _ => self.visible,
+        }
+    }
+}
+
+/// The places a rename looked at, each with the rename's entries as the
+/// mount it was opened on shows them.
 struct Moving {
-    places: Vec<(Arc<Mutex<Place>>, usize)>,
-    entries: Vec<Entries>,
+    places: Vec<(Arc<Mutex<Place>>, Entries)>,
     /// The renamed entries in their file system, where this kernel knows
     /// them.
     rename: Option<(paludarium_vfs::Place, paludarium_vfs::Place)>,
@@ -763,28 +790,34 @@ impl PageCaches {
     /// it: 0, this one's, for a place opened in `whole`, a kept place of
     /// none or of one that has ended, and one of no listed view; for a place
     /// of another namespace's view, `shown` of that view, pushed the first
-    /// time the view is seen.
+    /// time the view is seen. With it is the mount the place was opened on
+    /// ([`Self::places_on`]), which is none of that view's (`None`) for one
+    /// of no view.
     fn by_view<E>(
         &self,
-        all: Vec<(Arc<Mutex<Place>>, Opened)>,
+        all: Vec<(Arc<Mutex<Place>>, Opened, Option<u64>)>,
         whole: &Arc<dyn FileSystem>,
         here: Option<&Arc<paludarium_vfs::NamespacedFs>>,
         entries: &mut Vec<E>,
         shown: impl Fn(&paludarium_vfs::NamespacedFs) -> E,
-    ) -> Vec<(Arc<Mutex<Place>>, usize)> {
+    ) -> Vec<Viewed> {
         // Each other namespace's view looked at, by address, and the index
         // of its entries.
         let mut seen: Vec<(usize, usize)> = Vec::new();
         let here = here.map_or(0, |here| Arc::as_ptr(here).cast::<()>().addr());
         all.into_iter()
-            .map(|(place, of)| {
-                let theirs = match of {
-                    Opened::Description(of) if !Arc::ptr_eq(&of, whole) => self.namespaced_of(&of),
-                    Opened::Kept(Some(of)) if Arc::as_ptr(&of).cast::<()>().addr() != here => {
-                        Some(of)
+            .map(|(place, of, on)| {
+                let (theirs, ours) = match of {
+                    Opened::Description(of) if !Arc::ptr_eq(&of, whole) => {
+                        (self.namespaced_of(&of), false)
                     }
-                    _ => None,
+                    Opened::Kept(Some(of)) if Arc::as_ptr(&of).cast::<()>().addr() != here => {
+                        (Some(of), false)
+                    }
+                    Opened::Kept(None) => (None, false),
+                    _ => (None, true),
                 };
+                let on = (ours || theirs.is_some()).then_some(on);
                 let index = match theirs {
                     Some(theirs) => {
                         let at = Arc::as_ptr(&theirs).cast::<()>().addr();
@@ -798,7 +831,7 @@ impl PageCaches {
                     }
                     None => 0,
                 };
-                (place, index)
+                (place, index, on)
             })
             .collect()
     }
@@ -816,7 +849,7 @@ impl PageCaches {
         (old, new): (&[u8], &[u8]),
         exchange: bool,
     ) -> Option<Moving> {
-        let all = self.all_places();
+        let all = self.places_on();
         if all.is_empty() {
             return None;
         }
@@ -837,63 +870,96 @@ impl PageCaches {
         });
         // The entries as a namespace's mounts show the renamed files (the
         // same file, by its key, before the rename).
-        let shown = |theirs: &paludarium_vfs::NamespacedFs| -> Entries {
+        type Leads = (Vec<Lead>, Vec<Lead>);
+        let shown = |theirs: &paludarium_vfs::NamespacedFs| -> Leads {
             let Some(((from, to), old_file, new_file)) = &ours else {
-                return Entries::default();
+                return Leads::default();
             };
             // There, or under a mount on it, which goes along; not at the
             // name that a rename replaces, whose mount goes.
             let showing = |from: &paludarium_vfs::Place, to, file: &Option<Key>, on| -> Vec<_> {
+                if file.is_none() {
+                    return Vec::new();
+                }
                 theirs
-                    .paths_showing(from, to)
+                    .showings(from, to)
                     .into_iter()
-                    .filter(|(at, _)| {
-                        file.is_some()
-                            && (key(theirs, at) == *file
-                                || on && theirs.place_of(at).is_ok_and(|at| at.is(from)))
+                    .map(|showing| Lead {
+                        visible: key(theirs, &showing.path) == *file
+                            || on && theirs.place_of(&showing.path).is_ok_and(|at| at.is(from)),
+                        at: showing.path,
+                        to: showing.shown,
+                        mounts: Some(showing.mounts),
                     })
                     .collect()
             };
-            Entries {
-                forward: showing(from, to, &Some(*old_file), true),
-                backward: showing(to, from, new_file, exchange),
-            }
+            (
+                showing(from, to, &Some(*old_file), true),
+                showing(to, from, new_file, exchange),
+            )
         };
         // This namespace's: the entries, then where another mount here (a
         // bind mount) shows them.
         let mut entries = vec![{
-            let theirs = here.as_deref().map(shown).unwrap_or_default();
-            let at = |path: &Vec<u8>| paludarium_vfs::Shown::At(path.clone());
-            Entries {
-                forward: std::iter::once((old_entry.clone(), at(&new_entry)))
-                    .chain(theirs.forward)
-                    .collect(),
-                backward: std::iter::once((new_entry.clone(), at(&old_entry)))
-                    .chain(theirs.backward)
-                    .collect(),
-            }
+            let (forward, backward) = here.as_deref().map(shown).unwrap_or_default();
+            let with = |leads: Vec<Lead>, at: &Vec<u8>, to: &Vec<u8>| -> Vec<Lead> {
+                let known = leads.iter().any(|lead| lead.visible && lead.at == *at);
+                let own = (!known).then(|| Lead {
+                    at: at.clone(),
+                    to: paludarium_vfs::Shown::At(to.clone()),
+                    mounts: None,
+                    visible: true,
+                });
+                own.into_iter().chain(leads).collect()
+            };
+            (
+                with(forward, &old_entry, &new_entry),
+                with(backward, &new_entry, &old_entry),
+            )
         }];
-        let mut places = self.by_view(all, whole, here.as_ref(), &mut entries, shown);
+        let places = self.by_view(all, whole, here.as_ref(), &mut entries, shown);
         // Only the descriptions at either name or below them can move (or
         // come back under the root of the mount they left, when that
         // moves), and most renames have none: those look at no more files.
         let rename = ours.as_ref().map(|(places, ..)| places.clone());
-        places.retain(|(place, index)| {
-            let place = place.lock().unwrap_or_else(PoisonError::into_inner);
-            let root = place.out.as_ref().and_then(|out| out.root.as_deref());
-            let inner = place.out.as_ref().and_then(|out| out.inner.as_ref());
-            let Entries { forward, backward } = &entries[*index];
-            forward.iter().chain(backward).any(|(at, _)| {
-                below(&place.path, at).is_some()
-                    || root.is_some_and(|root| below(root, at).is_some())
-            }) || inner
-                .zip(rename.as_ref())
-                .is_some_and(|(inner, (from, to))| {
-                    [&inner.root, &inner.file]
-                        .into_iter()
-                        .any(|at| at.rest_from(from).is_some() || at.rest_from(to).is_some())
-                })
-        });
+        let places: Vec<_> = places
+            .into_iter()
+            .filter_map(|(place, index, on)| {
+                let entries = {
+                    let place = place.lock().unwrap_or_else(PoisonError::into_inner);
+                    let root = place.out.as_ref().and_then(|out| out.root.as_deref());
+                    let inner = place.out.as_ref().and_then(|out| out.inner.as_ref());
+                    // One out of its mount is where another shows it.
+                    let on = on.filter(|_| place.out.is_none());
+                    let of = |leads: &[Lead], along| -> Vec<_> {
+                        leads
+                            .iter()
+                            .filter(|lead| {
+                                below(&place.path, &lead.at).is_some()
+                                    || root.is_some_and(|root| below(root, &lead.at).is_some())
+                            })
+                            .filter(|lead| lead.of(on, along))
+                            .map(|lead| (lead.at.clone(), lead.to.clone()))
+                            .collect()
+                    };
+                    let (forward, backward) = &entries[index];
+                    let entries = Entries {
+                        forward: of(forward, true),
+                        backward: of(backward, exchange),
+                    };
+                    let moves = !(entries.forward.is_empty() && entries.backward.is_empty())
+                        || inner
+                            .zip(rename.as_ref())
+                            .is_some_and(|(inner, (from, to))| {
+                                [&inner.root, &inner.file].into_iter().any(|at| {
+                                    at.rest_from(from).is_some() || at.rest_from(to).is_some()
+                                })
+                            });
+                    moves.then_some(entries)?
+                };
+                Some((place, entries))
+            })
+            .collect();
         if places.is_empty() {
             return None;
         }
@@ -903,11 +969,7 @@ impl PageCaches {
         {
             return None;
         }
-        Some(Moving {
-            places,
-            entries,
-            rename,
-        })
+        Some(Moving { places, rename })
     }
     /// The places an unlink or `rmdir` of `path` in `fs`, a root of
     /// `whole`, removes the name of: those at the removed entry as the
@@ -923,7 +985,7 @@ impl PageCaches {
         whole: &Arc<dyn FileSystem>,
         path: &[u8],
     ) -> Vec<Arc<Mutex<Place>>> {
-        let all = self.all_places();
+        let all = self.places_on();
         if all.is_empty() {
             return Vec::new();
         }
@@ -940,30 +1002,44 @@ impl PageCaches {
             .as_ref()
             .and_then(|namespaced| Some((namespaced.place_of(&entry).ok()?, key(&**fs, &entry)?)));
         // The paths at which a namespace's mounts show the removed entry.
-        let shown = |theirs: &paludarium_vfs::NamespacedFs| -> Vec<Vec<u8>> {
+        let shown = |theirs: &paludarium_vfs::NamespacedFs| -> Vec<Lead> {
             let Some((at, file)) = &ours else {
                 return Vec::new();
             };
             theirs
-                .paths_showing(at, at)
+                .showings(at, at)
                 .into_iter()
-                .map(|(path, _)| path)
-                .filter(|path| key(theirs, path).as_ref() == Some(file))
+                .map(|showing| Lead {
+                    visible: key(theirs, &showing.path).as_ref() == Some(file),
+                    at: showing.path,
+                    to: showing.shown,
+                    mounts: Some(showing.mounts),
+                })
                 .collect()
         };
         // This namespace's: the entry, then where another mount here (a
         // bind mount) shows it.
-        let mut entries = vec![
-            std::iter::once(entry)
-                .chain(here.as_deref().map(shown).unwrap_or_default())
-                .collect::<Vec<_>>(),
-        ];
+        let mut entries = vec![{
+            let leads = here.as_deref().map(shown).unwrap_or_default();
+            let known = leads.iter().any(|lead| lead.visible && lead.at == entry);
+            let own = (!known).then(|| Lead {
+                at: entry.clone(),
+                to: paludarium_vfs::Shown::At(entry),
+                mounts: None,
+                visible: true,
+            });
+            own.into_iter().chain(leads).collect::<Vec<_>>()
+        }];
         let mut places = self.by_view(all, whole, here.as_ref(), &mut entries, shown);
-        places.retain(|(place, index)| {
+        places.retain(|(place, index, on)| {
             let place = place.lock().unwrap_or_else(PoisonError::into_inner);
-            entries[*index].contains(&place.path)
+            // One out of its mount is where another shows it.
+            let on = on.filter(|_| place.out.is_none());
+            entries[*index]
+                .iter()
+                .any(|lead| lead.at == place.path && lead.of(on, false))
         });
-        places.into_iter().map(|(place, _)| place).collect()
+        places.into_iter().map(|(place, ..)| place).collect()
     }
     /// `d_move` (`d_exchange` with `RENAME_EXCHANGE`) of the descriptions
     /// at the old entry and below it to the new one, as the file system
@@ -971,14 +1047,7 @@ impl PageCaches {
     /// opened through where that does not show the new one; one at the new
     /// entry that the rename replaced is unlinked, keeping its name. One
     /// out of its mount that comes back under its root is at it again.
-    fn renamed(
-        Moving {
-            places,
-            entries,
-            rename,
-        }: &Moving,
-        exchange: bool,
-    ) {
+    fn renamed(Moving { places, rename }: &Moving, exchange: bool) {
         use paludarium_vfs::Shown;
         // Where the rename takes a place in the file system: under the old
         // entry to the new, and for an exchange the other way too.
@@ -994,9 +1063,8 @@ impl PageCaches {
             let rest = if rest.is_empty() { b"/" } else { rest };
             Some(if forward { to } else { from }.below(rest))
         };
-        for (place, index) in places {
+        for (place, Entries { forward, backward }) in places {
             let mut place = place.lock().unwrap_or_else(PoisonError::into_inner);
-            let Entries { forward, backward } = &entries[*index];
             // An unlinked dentry is no entry of its own any more, though one
             // of a directory above it may move.
             let moves_entry = |rest: &[u8], unlinked: bool| !(unlinked && rest.is_empty());

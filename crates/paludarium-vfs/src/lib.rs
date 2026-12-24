@@ -844,11 +844,11 @@ pub use mount::MountedFs;
 
 mod namespace;
 pub use namespace::{
-    CommonFlags, Departure, EndHook, Escape, FIRST_NAMESPACE_ID, GeneratedAt, GeneratedBacking,
-    GeneratedSource, GeneratedSuper, InUse, Kept, Leaving, MemoryAt, MountChange, MountHook,
-    MountPin, MountTable, NamespacedFs, NewTmpfs, Place, Propagation, Reach, ReleaseHook,
-    ST_OF_SUPERBLOCK, Settings, Show, Shown, Staying, SuperblockHook, Target, UNIQUE_OFFSET,
-    WeakGeneratedSuper, keeping_expiry, mount_flags, next_namespace_id,
+    Along, CommonFlags, Departure, EndHook, Escape, FIRST_NAMESPACE_ID, GeneratedAt,
+    GeneratedBacking, GeneratedSource, GeneratedSuper, InUse, Kept, Leaving, MemoryAt, MountChange,
+    MountHook, MountPin, MountTable, NamespacedFs, NewTmpfs, Place, Propagation, Reach,
+    ReleaseHook, ST_OF_SUPERBLOCK, Settings, Show, Showing, Shown, Staying, SuperblockHook, Target,
+    UNIQUE_OFFSET, WeakGeneratedSuper, keeping_expiry, mount_flags, next_namespace_id,
 };
 
 mod open_file;

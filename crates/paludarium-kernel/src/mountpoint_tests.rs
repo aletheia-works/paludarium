@@ -399,3 +399,49 @@ fn a_failed_open_again_does_not_keep_the_mount() {
         assert_eq!(e.on(UMOUNT2, "/tmp/d", [0, 0]), 0, "{name} {again:o}");
     }
 }
+/// A file opened before a mount covered its directory keeps its name when
+/// a rename or a removal elsewhere changes the file the covering mount
+/// shows at that path, with a mount there or not; one on the covering mount
+/// or on a mount at the renamed directory has the new name.
+#[test]
+fn a_file_under_a_covering_mount_keeps_its_name() {
+    let mut failed = Vec::new();
+    for mounted in [false, true] {
+        let mut e = Env::new();
+        for dir in ["/tmp/view", "/tmp/view/old", "/tmp/src", "/tmp/src/old"] {
+            assert_eq!(e.on(MKDIR, dir, [0o755, 0]), 0);
+        }
+        e.make("/tmp/src/old/f");
+        e.make("/tmp/src/g");
+        let mut child = elsewhere(&mut e);
+        let mut made = |path: &str| {
+            let fd = child.on(OPEN, path, [0o102, 0o644]);
+            assert!(fd >= 0, "{path}: {fd}");
+            fd as u64
+        };
+        let under = [made("/tmp/view/old/f"), made("/tmp/view/g")];
+        assert_eq!(child.bind("/tmp/src", "/tmp/view"), 0);
+        if mounted {
+            assert_eq!(child.mount("/tmp/view/old", 0), 0);
+        }
+        let over = child.on(OPEN, "/tmp/view/old/f", [0o102, 0o644]) as u64;
+        assert_eq!(e.two(RENAME, "/tmp/src/old", "/tmp/src/new"), 0);
+        assert_eq!(e.on(UNLINK, "/tmp/src/g", [0, 0]), 0);
+        for (fd, name) in [
+            (under[0], "/tmp/view/old/f"),
+            (under[1], "/tmp/view/g"),
+            (over, "/tmp/view/new/f"),
+        ] {
+            // As `/proc/self/maps` has it.
+            let open = child.k.files.descriptor(fd).unwrap();
+            let (found, unlinked) = open.file.dentry_path().unwrap();
+            let found = String::from_utf8(found).unwrap();
+            if found != name || unlinked {
+                failed.push(format!(
+                    "mounted {mounted}: {name} is {found}, unlinked {unlinked}"
+                ));
+            }
+        }
+    }
+    assert!(failed.is_empty(), "{}", failed.join("\n"));
+}

@@ -937,6 +937,32 @@ impl FileHandle for NativeFile {
             .map_err(err)
     }
     fn set_flags(&self, f: u32) -> Result<(), Errno> {
+        // The guest's flags take `O_DIRECT` and `O_NOATIME` too, as Linux's
+        // `setfl` does; the host's file is left without them.
+        const SETFL: u32 = 0o2000 | 0o4000 | 0o40000 | 0o1000000;
+        let save = || {
+            let mut saved = self.flags.lock().unwrap_or_else(PoisonError::into_inner);
+            *saved = (*saved & !SETFL) | (f & SETFL);
+        };
+        // With the access mode 3 nothing is read or written by the host's
+        // file, which may be without the guest's flags: they stay here. An
+        // append-only file keeps its `O_APPEND`, as the host would say.
+        let before = self.flags();
+        if before & 3 == 3 {
+            #[cfg(target_os = "linux")]
+            if (before ^ f) & 0o2000 != 0 {
+                use rustix::fs::{AtFlags, StatxAttributes, StatxFlags};
+                let file = self.file.lock().unwrap_or_else(PoisonError::into_inner);
+                let itself = AtFlags::EMPTY_PATH;
+                if rustix::fs::statx(&*file, "", itself, StatxFlags::empty())
+                    .is_ok_and(|s| s.stx_attributes.contains(StatxAttributes::APPEND))
+                {
+                    return Err(Errno::EPERM);
+                }
+            }
+            save();
+            return Ok(());
+        }
         #[cfg(unix)]
         {
             let file = self.file.lock().unwrap_or_else(PoisonError::into_inner);
@@ -949,16 +975,11 @@ impl FileHandle for NativeFile {
             wanted.set(rustix::fs::OFlags::NONBLOCK, f & 2048 != 0);
             let flags = (current & !mutable) | wanted;
             rustix::fs::fcntl_setfl(&*file, flags).map_err(|e| err(e.into()))?;
-            // The guest's flags keep `O_DIRECT` and `O_NOATIME` too, as
-            // Linux's `setfl` does; the host's file is left without them.
-            const SETFL: u32 = 0o2000 | 0o4000 | 0o40000 | 0o1000000;
-            let mut saved = self.flags.lock().unwrap_or_else(PoisonError::into_inner);
-            *saved = (*saved & !SETFL) | (f & SETFL);
+            save();
             Ok(())
         }
         #[cfg(not(unix))]
         {
-            let _ = f;
             Err(Errno::ENOSYS)
         }
     }
@@ -1791,6 +1812,59 @@ mod files_tests {
         /// host's link.
         pub(super) static AFTER_CHECK: std::cell::RefCell<Option<Box<dyn FnMut()>>> =
             const { std::cell::RefCell::new(None) };
+    }
+    /// The flags `F_SETFL` changes, each alone, all and none, on a file
+    /// opened with the access mode 3 in every way there is: the guest's
+    /// change, `O_ASYNC` apart, which no regular file keeps, and the host's
+    /// file, whatever flags that way gave it, stays as it is.
+    #[test]
+    fn flags_of_a_file_opened_with_mode_3_stay_the_guests() {
+        const APPEND: u32 = 0o2000;
+        const ASYNC: u32 = 0o20000;
+        const KEPT: u32 = APPEND | 0o4000 | 0o40000 | 0o1000000;
+        let x = Fixture::new();
+        let fs = x.fs();
+        fs.open(b"f", 66, 0o600).unwrap();
+        #[allow(unused_mut)]
+        let mut ways = vec![
+            ("plain", fs.open(b"f", 3, 0).unwrap()),
+            ("appending", fs.open(b"f", 3 | APPEND, 0).unwrap()),
+            ("emptied", fs.open(b"f", 3 | 512, 0).unwrap()),
+            ("made", fs.open(b"n", 3 | 64 | APPEND, 0o600).unwrap()),
+        ];
+        // Unless root made it, this process may not open it to read again.
+        #[cfg(unix)]
+        ways.push((
+            "made unreadable",
+            fs.open(b"u", 3 | 64 | APPEND, 0o200).unwrap(),
+        ));
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        ways.push((
+            "unnamed",
+            fs.tmpfile(b".", 0o20200000 | 3 | APPEND, 0o600).unwrap(),
+        ));
+        #[cfg(target_os = "linux")]
+        for (what, flags) in [("again", 3), ("again, appending", 3 | APPEND)] {
+            ways.push((what, ways[0].1.reopen(flags).unwrap()));
+        }
+        for (what, file) in ways {
+            #[cfg(unix)]
+            let host = || {
+                let file = file.as_any().unwrap().downcast_ref::<NativeFile>().unwrap();
+                rustix::fs::fcntl_getfl(&*file.file.lock().unwrap()).unwrap()
+            };
+            #[cfg(unix)]
+            let before = host();
+            let fixed = file.flags() & !KEPT;
+            for asked in [APPEND, 0o4000, 0o40000, 0o1000000, ASYNC, KEPT, 0] {
+                for flags in [asked, asked | APPEND] {
+                    assert_eq!(file.set_flags(flags), Ok(()), "{what} {flags:o}");
+                    assert_eq!(file.flags(), fixed | flags & KEPT, "{what} {flags:o}");
+                    #[cfg(unix)]
+                    assert_eq!(host(), before, "{what} {flags:o}");
+                }
+            }
+        }
     }
     /// The host's file of an open with the access mode 3 is open only to
     /// read, so that the host can run it, after all such an open does to it.

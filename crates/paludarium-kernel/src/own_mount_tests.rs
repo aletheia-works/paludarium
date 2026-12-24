@@ -423,3 +423,68 @@ fn a_copy_of_a_mount_leaves_a_removed_files_name_as_it_is() {
     }
     assert_eq!(got, wanted);
 }
+/// A file that an open made by way of links, the last of its path or one
+/// before it, goes by the mount it was made on: once that is set read-only
+/// or detached, or another covers it. `O_EXCL` follows no last link.
+#[test]
+fn a_file_made_by_way_of_a_link_goes_by_the_mount_it_was_made_on() {
+    const CLOSE: u64 = 3;
+    const CHDIR: u64 = 80;
+    const SYMLINK: u64 = 88;
+    const CREAT: u64 = 0o102;
+    const EXCL: u64 = 0o302;
+    const EEXIST: i64 = -17;
+    let linked = || {
+        let mut e = made();
+        bind(&mut e, "/tmp/a", 0);
+        for (to, at) in [
+            ("/tmp/b/new", "/tmp/l"),
+            ("/tmp/b", "/tmp/d"),
+            ("/proc/self/cwd", "/tmp/c"),
+        ] {
+            assert_eq!(e.two(SYMLINK, to, at), 0);
+        }
+        assert_eq!(e.on(CHDIR, "/tmp/b", [0, 0]), 0);
+        e
+    };
+    assert_eq!(linked().on(OPEN, "/tmp/l", [EXCL, 0o644]), EEXIST);
+    // By the descriptor that made it, or by a later one that only reads: a
+    // writer keeps its mount from being set read-only.
+    for (way, again) in [
+        ("set", true),
+        ("detached", true),
+        ("covered", true),
+        ("detached", false),
+        ("covered", false),
+    ] {
+        for (path, flags) in [
+            ("/tmp/l", CREAT),
+            ("/tmp/d/new", CREAT),
+            ("/tmp/d/new", EXCL),
+            ("/tmp/b/new", EXCL),
+            ("/tmp/c/new", CREAT),
+            ("/tmp/c/new", EXCL),
+        ] {
+            let label = format!("{way} {again} {path} {flags:o}");
+            let mut e = linked();
+            let mut fd = opened(&mut e, path, flags);
+            assert_eq!(e.on(CHMOD, "/tmp/a/new", [0o644, 0]), 0, "{label}");
+            if again {
+                assert_eq!(e.call(CLOSE, [fd, 0, 0, 0, 0]), 0);
+                fd = opened(&mut e, path, 0);
+            }
+            match way {
+                "set" => bind(&mut e, "", MS_RDONLY),
+                "detached" => assert_eq!(e.on(UMOUNT2, "/tmp/b", [MNT_DETACH, 0]), 0),
+                _ => bind(&mut e, "/tmp/a", MS_RDONLY),
+            }
+            let (expected, mode) = if way == "set" {
+                (EROFS, 0o644)
+            } else {
+                (0, 0o600)
+            };
+            assert_eq!(e.call(FCHMOD, [fd, 0o600, 0, 0, 0]), expected, "{label}");
+            assert_eq!(status(&mut e, "/tmp/a/new").0, mode, "{label}");
+        }
+    }
+}

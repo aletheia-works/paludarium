@@ -1677,7 +1677,7 @@ fn open_slave(
             .then(|| crate::devices::Node::new(crate::devices::Entry::Tty, &c.files.dev_nodes)),
     });
     terminal.changed();
-    if flags & O_NOCTTY == 0 && !alias && flags & 3 != 1 {
+    if flags & O_NOCTTY == 0 && !alias && paludarium_host::fs::lets_read(flags) {
         c.processes.open_terminal(c.process.pid, terminal);
     }
     Ok(slave)

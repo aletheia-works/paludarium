@@ -15,6 +15,7 @@ const READV: u64 = 19;
 const WRITEV: u64 = 20;
 const FCNTL: u64 = 72;
 const FLOCK: u64 = 73;
+const FSYNC: u64 = 74;
 const FTRUNCATE: u64 = 77;
 const CHMOD: u64 = 90;
 const FCHMOD: u64 = 91;
@@ -147,5 +148,54 @@ fn a_positioned_write_of_a_file_made_as_it_is_read_is_refused_first() {
             let got = e.call(PWRITE, [fd as u64, at, 4, 0, 0]);
             assert_eq!(got, expected, "{path} {flags:o}");
         }
+    }
+}
+
+/// A list of `/proc/net` refuses only an open that lets it be written.
+#[test]
+fn a_list_of_the_network_opens_with_mode_3() {
+    let mut e = Env::new();
+    for path in ["/proc/net/tcp", "/proc/self/net/unix"] {
+        for (mode, expected) in [(0, 0), (1, EACCES), (2, EACCES), (MODE_3, 0)] {
+            let got = e.on(OPEN, path, [mode, 0]);
+            assert_eq!(got.min(0), expected, "{path} {mode}");
+        }
+    }
+}
+
+#[test]
+fn a_folder_of_sysfs_is_not_synchronised() {
+    let mut e = Env::new();
+    for (path, expected) in [
+        ("/sys/devices/system/cpu", EINVAL),
+        ("/sys/devices/system/cpu/online", 0),
+    ] {
+        let fd = e.on(OPEN, path, [0, 0]);
+        assert!(fd >= 0, "{path}: {fd}");
+        for call in [FSYNC, FSYNC + 1] {
+            let got = e.call(call, [fd as u64, 0, 0, 0, 0]);
+            assert_eq!(got, expected, "{path} {call}");
+        }
+    }
+}
+
+/// A terminal becomes its opener's only by an open that lets it be read.
+#[test]
+fn a_terminal_opened_with_mode_3_does_not_become_its_openers() {
+    const IOCTL: u64 = 16;
+    const SETSID: u64 = 112;
+    const TIOCSPTLCK: u64 = 0x4004_5431;
+    const ENXIO: i64 = -6;
+    for (mode, expected) in [(MODE_3, ENXIO), (1, ENXIO), (2, 0)] {
+        let mut e = Env::new();
+        e.call(SETSID, [0, 0, 0, 0, 0]);
+        let main = e.on(OPEN, "/dev/ptmx", [2 | 0o400, 0]);
+        assert!(main >= 0, "{main}");
+        let unlocked = e.put(0, "\0\0\0");
+        assert_eq!(e.call(IOCTL, [main as u64, TIOCSPTLCK, unlocked, 0, 0]), 0);
+        let side = e.on(OPEN, "/dev/pts/0", [mode, 0]);
+        assert!(side >= 0, "{mode}: {side}");
+        let own = e.on(OPEN, "/dev/tty", [0, 0]);
+        assert_eq!(own.min(0), expected, "{mode}");
     }
 }

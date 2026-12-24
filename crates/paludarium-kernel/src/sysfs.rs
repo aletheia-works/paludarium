@@ -653,8 +653,12 @@ impl FileHandle for Opened {
             .change(self.node, |changed| changed.mtime = mtime.or(changed.mtime));
         Ok(())
     }
-    /// Nothing is kept from it, so all of it is written.
+    /// Nothing is kept from it, so all of it is written; a folder has no such
+    /// call.
     fn sync(&self) -> Result<(), Errno> {
+        if self.node.directory() {
+            return Err(Errno::EINVAL);
+        }
         Ok(())
     }
     fn truncate(&self, _: u64) -> Result<(), Errno> {

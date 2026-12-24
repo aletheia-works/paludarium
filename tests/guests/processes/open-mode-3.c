@@ -228,7 +228,7 @@ static void others(void) {
 }
 
 static void tell(const char *name, int flags) {
-    int a = open(name, 1 | flags), b = err(a), c = open(name, 3 | flags);
+    int a = open(name, 1 | flags, 0600), b = err(a), c = open(name, 3 | flags, 0600);
     printf(" %d %d", b, err(c));
     close(a), close(c);
 }
@@ -323,6 +323,60 @@ static void marked(void) {
     printf(", neither: %d\n", err(ioctl(fd, FS_IOC_SETFLAGS, &mark)));
 }
 
+/* Files of the kernel's own whose open asks whether it lets them be written,
+ * or read, or neither. */
+static void asked(void) {
+    static const char *const paths[] = {"/proc/net/tcp", "/proc/net/unix", "/proc/self/net/snmp", "/proc/net/dev"};
+    printf("a list of the network, to write or with 3:");
+    for (size_t i = 0; i < sizeof paths / sizeof *paths; i++) tell(paths[i], 0);
+    int folder = open("/sys/devices/system/cpu", O_RDONLY), file = open("/sys/devices/system/cpu/online", O_RDONLY);
+    printf("\nsynchronised, a folder of sysfs: %d", err(fsync(folder)));
+    printf(" %d", err(fdatasync(folder)));
+    printf(", a file: %d", err(fsync(file)));
+    printf(" %d\n", err(fdatasync(file)));
+    int main = posix_openpt(O_RDWR | O_NOCTTY);
+    grantpt(main), unlockpt(main);
+    printf("a terminal of its opener, by 3:");
+    if (setsid() < 0) exit(1);
+    static const int modes[] = {3, O_WRONLY, O_RDONLY};
+    for (int i = 0; i < 3; i++) {
+        int side = open(ptsname(main), modes[i]);
+        if (i) printf(", then by %d:", modes[i]);
+        printf(" %d", err(side));
+        printf(" %d", err(open("/dev/tty", O_RDONLY)));
+    }
+    if (setresgid(65534, 65534, 65534) || setresuid(65534, 65534, 65534) || prctl(PR_SET_DUMPABLE, 1)) exit(1);
+    printf("\nsetgroups as nobody, to write or with 3:");
+    tell("/proc/self/setgroups", 0);
+    printf("\n");
+}
+
+/* A memfd whose program runs. */
+static void busy(void) {
+    int in = open("/proc/self/exe", O_RDONLY), m = memfd_create("prog", 0), out[2], end[2];
+    while (sendfile(m, in, NULL, 1 << 20) > 0) {}
+    if (pipe(out) || pipe(end)) exit(1);
+    pid_t pid = fork();
+    if (!pid) {
+        alarm(20);
+        dup2(end[0], 0), dup2(out[1], 1);
+        close(end[1]);
+        char *const args[] = {"prog", "waiting", NULL};
+        syscall(SYS_execveat, m, "", args, NULL, AT_EMPTY_PATH);
+        _exit(1);
+    }
+    char b, link[40];
+    close(out[1]);
+    printf("a running memfd, started %d, to write or with 3:", (int)read(out[0], &b, 1));
+    snprintf(link, sizeof link, "/proc/self/fd/%d", m);
+    tell(link, 0);
+    printf(", with O_TRUNC:");
+    tell(link, O_TRUNC);
+    printf("\n");
+    close(end[1]);
+    waitpid(pid, NULL, 0);
+}
+
 static void rest(void) {
     int fd = open("f", 3);
     char name[40], line[128] = "", b[8] = "";
@@ -367,6 +421,10 @@ int main(int argc, char **argv) {
         printf("\n");
         return 0;
     }
+    if (argc > 1 && !strcmp(argv[1], "waiting")) {
+        char b;
+        return write(1, "x", 1) != 1 || read(0, &b, 1) != 0;
+    }
     if (argc > 1 && !strcmp(argv[1], "started")) {
         printf(", run by it\n");
         return 0;
@@ -395,6 +453,8 @@ int main(int argc, char **argv) {
     apart(seals);
     apart(ruled);
     apart(marked);
+    apart(asked);
+    apart(busy);
     apart(rest);
     chdir("/");
     umount2(dir, MNT_DETACH);

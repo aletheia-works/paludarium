@@ -2157,7 +2157,8 @@ pub(super) fn net_file(
     if flags & O_DIRECTORY != 0 {
         return Err(Errno::ENOTDIR);
     }
-    if flags & 3 != 0 && flags & super::O_PATH == 0 && !file.opens_to_write() {
+    let writes = paludarium_host::fs::lets_write(flags) && flags & super::O_PATH == 0;
+    if writes && !file.opens_to_write() {
         return Err(Errno::EACCES);
     }
     // The first one's are the session's, if it has a network.

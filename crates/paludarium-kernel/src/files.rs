@@ -13854,6 +13854,7 @@ fn open_path(
             let (stat, ..) = tasks::stat(c, p, &task, path.entry, false)?;
             crate::permissions::permission(creds, &stat, crate::permissions::MAY_WRITE)?;
             if path.entry == crate::proc::TaskEntry::Setgroups
+                && paludarium_host::fs::lets_write(flags)
                 && !creds.capable_in(crate::credentials::CAP_SYS_ADMIN, &task.user())
             {
                 return Err(Errno::EACCES);
@@ -14378,7 +14379,7 @@ fn reopen_descriptor(
             // `do_dentry_open` takes write access for an open to write, and
             // `handle_truncate` to empty the file whatever the access mode,
             // which a program running from it refuses.
-            let _access = if flags & (3 | 0o1000) != 0 {
+            let _access = if paludarium_host::fs::lets_write(flags) || flags & 0o1000 != 0 {
                 Some(caches.write_access((device, memfd.stat()?.inode))?)
             } else {
                 None

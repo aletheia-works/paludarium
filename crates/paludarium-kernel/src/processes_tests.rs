@@ -13156,6 +13156,12 @@ mod proc_other {
             );
             assert_eq!(size_of(&mut k, &mut t, &m, fd), 8192, "{flags:o}");
         }
+        // The access mode 3 writes nothing, so nothing refuses it.
+        for (flags, refused) in [(1, true), (2, true), (3, false)] {
+            let got = syscall(&mut k, &mut t, &m, 2, [DATA, flags, 0, 0, 0, 0]);
+            let busy = Errno(26).to_syscall_return();
+            assert_eq!(got == busy, refused, "{flags:o}");
+        }
         // `O_PATH` opens no file, whatever the other flags: it needs no
         // write access and empties nothing.
         for flags in [0o10_001_000, 0o10_001_001, 0o10_001_002] {

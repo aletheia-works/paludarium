@@ -60,6 +60,14 @@ pub(crate) struct Opened {
     pub(crate) stat: Mutex<FileStat>,
 }
 impl Opened {
+    /// Of another open of the same file, as this one shows it now.
+    pub(crate) fn again(&self) -> Self {
+        Self {
+            nodes: Arc::clone(&self.nodes),
+            name: self.name,
+            stat: Mutex::new(self.stat()),
+        }
+    }
     pub(crate) fn stat(&self) -> FileStat {
         *self.stat.lock().unwrap_or_else(PoisonError::into_inner)
     }

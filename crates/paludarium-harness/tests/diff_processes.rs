@@ -1185,6 +1185,8 @@ mod linux {
         perf_throttle => ("perf-throttle", "perf", root),
         // Its events of the kernel and of CPUs need CAP_PERFMON.
         perf_wakeup => ("perf-wakeup", "perf", root),
+        // An ended task's directories are root's.
+        proc_inherited => ("proc-inherited", "proc-inherited", root),
         // Mounts another proc file system (CAP_SYS_ADMIN).
         proc_inodes => ("proc-inodes", "proc-inodes", root),
         // Mounts a tmpfs in a mount namespace of its own (CAP_SYS_ADMIN).

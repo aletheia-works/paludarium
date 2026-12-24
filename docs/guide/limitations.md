@@ -490,10 +490,6 @@ still follow 7.0 and are moving to master
   `stat` does. A file of a process and one of `/proc/sys` keep their number,
   where Linux gives them another once nothing uses them and it has let go of
   their inodes, as a write to `/proc/sys/vm/drop_caches` makes it.
-  `fstat` of an open `/proc/<pid>/fd` does not count the descriptors anew: it
-  gives the size of the open, and 0 for the process's own. `.` looked up in an
-  open `/proc/<pid>/net` whose task has ended is `ENOENT`, where Linux finds
-  the directory. Both are being implemented.
   A thread shows another process what it published at its last system call
   or signal check, so a mask changed only for the length of a call
   (`rt_sigsuspend`, `ppoll`) is seen
@@ -523,7 +519,7 @@ still follow 7.0 and are moving to master
   directory only for `stat`, `statx`, `open`, `chdir` and `fchdir`. Other
   calls, `openat2` with `RESOLVE_*` flags, and a path that ends at a
   directory of the task other than the process's or a thread's, `task`,
-  `fd` and `ns` look it up again by its path. That gives `ENOENT`, `ESRCH`
+  `fd`, `fdinfo`, `map_files`, `net` and `ns` look it up again by its path. That gives `ENOENT`, `ESRCH`
   for the process's directory as the root, or the directory of a new task
   given the same ID, where Linux finds the old directory. Such a `task`
   keeps the owner the task had when the directory the walk started from

@@ -1873,6 +1873,20 @@ impl Processes {
             space: Arc::clone(&entry.space),
         })
     }
+    /// How many descriptors thread `tid` of process `pid` has open: 0 for a
+    /// zombie or a leader that ended before the other threads, none for a
+    /// process that is not there.
+    pub(crate) fn descriptors_of(&self, pid: u32, tid: u32) -> Option<u64> {
+        let group = {
+            let entries = self.entries.lock().unwrap_or_else(PoisonError::into_inner);
+            let entry = entries.get(&pid)?;
+            if entry.status.is_some() {
+                return Some(0);
+            }
+            Arc::clone(&entry.group)
+        };
+        Some(group.open_descriptors(tid))
+    }
     /// The parent of process `pid`, 0 for none.
     pub(crate) fn parent_of(&self, pid: u32) -> u32 {
         self.parent(pid)

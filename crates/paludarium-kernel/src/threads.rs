@@ -2987,6 +2987,21 @@ impl ThreadGroup {
     pub(crate) fn take_rename(&self, tid: u32) -> Option<[u8; 16]> {
         self.tasks().take(tid, |task| task.rename.take())
     }
+    /// How many descriptors thread `tid` has open: 0 for one that ended, as
+    /// a leader may before the other threads.
+    pub(crate) fn open_descriptors(&self, tid: u32) -> u64 {
+        let member = self
+            .members
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .contains_key(&tid);
+        let files = self
+            .tasks()
+            .get(tid)
+            .filter(|_| member)
+            .and_then(|task| Some(task.public.as_ref()?.files.clone()));
+        files.map_or(0, |files| files.open_count() as u64)
+    }
     /// What thread `tid` last published, if it is here.
     pub(crate) fn public(&self, tid: u32) -> Option<PublicThread> {
         self.tasks().get(tid)?.public.clone()

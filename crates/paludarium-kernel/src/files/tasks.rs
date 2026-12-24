@@ -62,6 +62,50 @@ fn found(c: &Context<'_>, path: &TaskPath) -> Result<Task, Errno> {
     let tid = path.tid.unwrap_or(path.pid);
     shown(c.processes, view, (pid, tid, path.tid.is_some()), c.tid).ok_or(Errno::ENOENT)
 }
+/// Whether the thread of `path` is there, hidden or not.
+pub(super) fn there(c: &Context<'_>, path: &TaskPath) -> bool {
+    found(c, path).is_ok()
+}
+/// `file`, which `entry` of a task's directory was opened as, opened again
+/// with `flags` once the task is gone, as an open by a link in `fd` finds
+/// its inode: those whose open looks for the task's memory (`proc_mem_open`)
+/// are `ESRCH` and those of its namespaces `EINVAL`, a file of `net` is its
+/// network namespace's still, and the rest open but have nothing to read or
+/// write a task of (`ESRCH`).
+pub(super) fn reopened(
+    file: &std::sync::Arc<dyn paludarium_host::FileHandle>,
+    entry: TaskEntry,
+    flags: u32,
+    stat: FileStat,
+) -> Result<std::sync::Arc<dyn paludarium_host::FileHandle>, Errno> {
+    if flags & super::O_PATH != 0 {
+        return Ok(super::PathOnly::of(std::sync::Arc::clone(file), flags));
+    }
+    const ESRCH: Errno = Errno(3);
+    match entry {
+        TaskEntry::Mounts(_) | TaskEntry::MountsLink | TaskEntry::IdMap(_) => Err(Errno::EINVAL),
+        TaskEntry::Maps(_)
+        | TaskEntry::Pagemap
+        | TaskEntry::Mem
+        | TaskEntry::Environ
+        | TaskEntry::Auxv
+        | TaskEntry::Setgroups => Err(ESRCH),
+        TaskEntry::NetFile(_) => file.reopen(flags),
+        _ => {
+            let owner = crate::proc::Owner::default();
+            *owner
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = (stat.uid, stat.gid);
+            let children = entry == TaskEntry::Children;
+            let text: crate::proc::Text =
+                std::sync::Arc::new(move || if children { Ok(Vec::new()) } else { Err(ESRCH) });
+            let file = crate::proc::single_file(text, flags, stat, owner);
+            Ok(std::sync::Arc::new(
+                file.writing(Box::new(|_, _| Err(ESRCH))),
+            ))
+        }
+    }
+}
 /// What the `/proc` the call came through hides of `task` from the reader
 /// (`hidepid`, `proc_pid_lookup` and `proc_pid_permission`): with
 /// `invisible` or `ptraceable`, its directory is not there (`ENOENT`), and
@@ -499,15 +543,30 @@ fn mapped_link_stat(task: &Task, vma: &paludarium_mmu::Vma) -> FileStat {
 /// Whose the task's descriptors are ([`super::Holder`]); `None` once it has
 /// ended.
 pub(super) fn holder(task: &Task) -> Option<super::Holder> {
-    task.holds()
-        .then(|| task.public.files.holder(task.pid))
-        .flatten()
+    task.holds().then(|| task.public.files.holder()).flatten()
 }
 /// Descriptor `n` of the task while it is open; none once it has ended.
 pub(super) fn descriptor(task: &Task, n: u32) -> Option<super::Descriptor> {
     task.holds()
         .then(|| task.public.files.descriptor(n))
         .flatten()
+}
+/// How many descriptors the task has open, none once it has ended.
+fn open_count(task: &Task) -> u64 {
+    if task.holds() {
+        task.public.files.open_count() as u64
+    } else {
+        0
+    }
+}
+/// [`open_count`] of the task `held` keeps at each `fstat` of its `fd`, as
+/// Linux's `proc_readfd_count` asks for the task then; none once it is gone.
+pub(super) fn live_descriptors(held: crate::proc::Held) -> crate::proc::LiveCount {
+    std::sync::Arc::new(move || {
+        let processes = held.upgrade()?;
+        let (pid, tid) = held.ids();
+        processes.descriptors_of(pid, tid)
+    })
 }
 /// The task's open descriptors, none once it has ended.
 pub(super) fn descriptors(task: &Task) -> Vec<(u32, super::Descriptor)> {
@@ -1099,7 +1158,7 @@ pub(super) fn held(
 /// The `stat` of a directory of a task that is gone, `below` its process's
 /// directory ([`super::below_task`]), which `task` kept, as Linux's
 /// `getattr` gives it from the inode alone: the process's or a thread's
-/// directory and their `ns` are root's (`pid_getattr`), `task` and the rest
+/// directory and their `ns` are root's (`pid_getattr`), `task`, `net` and the rest
 /// keep the owner their last lookup gave them, and `fd` is `ENOENT`
 /// (`proc_readfd_count`). None for a directory paludarium does not know
 /// there.
@@ -1118,6 +1177,8 @@ pub(super) fn gone_stat(
     let (stat, root) = match last {
         None => (crate::proc::directory_stat(), true),
         Some(b"task") if below.len() == 1 => (crate::proc::directory_stat(), false),
+        Some(b"net" | b"fdinfo") => (crate::proc::directory_stat(), false),
+        Some(b"map_files") => (crate::proc::descriptors_stat(), false),
         Some(b"ns") => (crate::proc::namespaces_stat(), true),
         Some(b"fd") => return Some(Err(Errno::ENOENT)),
         _ => return None,
@@ -2290,7 +2351,7 @@ pub(super) fn stat(
         // As Linux's `proc_fd_getattr`: its size is the number of open
         // descriptors.
         TaskEntry::Descriptors => FileStat {
-            size: descriptors(task).len() as u64,
+            size: open_count(task),
             ..crate::proc::descriptors_stat()
         },
         TaskEntry::DescriptorInfos => FileStat {

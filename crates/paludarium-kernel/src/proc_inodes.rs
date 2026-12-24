@@ -76,7 +76,8 @@ pub(crate) fn top(name: &[u8]) -> u64 {
     number((1u8, name))
 }
 /// The sysctl or directory `entry`, in the running call's proc file system:
-/// of 32 bits, as Linux's, and above the small numbers.
+/// of 32 bits, as Linux's, and above the small numbers. A namespace's may be
+/// the same, but its file is on another device (nsfs).
 pub(crate) fn sysctl(entry: crate::sysctl::Entry) -> u64 {
     const SMALL: u64 = 0x1_0000;
     SMALL + number((2u8, view(), entry)) % ((1 << 32) - SMALL)

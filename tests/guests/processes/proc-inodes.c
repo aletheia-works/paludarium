@@ -117,19 +117,12 @@ static void watched(const char *a, const char *b) {
 #define KEPT 14
 static struct kept { char path[64]; int fd; struct stat first; } kept[KEPT];
 static int stop[2], started[2];
-/* Not shown, as paludarium differs (docs/guide/limitations.md): the size an open
-   `fd` gives, and `.` in a `net` whose task has ended. */
-static int is(const struct kept *k, const char *name) {
-    size_t whole = strlen(k->path), end = strlen(name);
-    return whole > end && !strcmp(k->path + whole - end, name);
-}
 static void look(struct kept *k, const char *when) {
     struct stat now = {0}, dot = {0};
     int r = fstat(k->fd, &now) ? errno : 0;
     int d = fstatat(k->fd, ".", &dot, 0) ? errno : 0;
     printf(" %s: fstat %d %s", when, r, r ? "-" : now.st_ino == k->first.st_ino ? "same" : "other");
-    if (!is(k, "/net") || strcmp(when, "ended"))
-        printf(", dot %d %s", d, d ? "-" : dot.st_ino == k->first.st_ino ? "same" : "other");
+    printf(", dot %d %s", d, d ? "-" : dot.st_ino == k->first.st_ino ? "same" : "other");
 }
 static void *thread_main(void *unused) {
     char byte;
@@ -162,8 +155,7 @@ static void of_a_thread(void) {
         r = fstat(k->fd, &link);
         printf(", as lstat %d%d%d%d%d\n", r, link.st_mode == k->first.st_mode,
                link.st_uid == k->first.st_uid,
-               is(k, "/fd") || link.st_size == k->first.st_size,
-               link.st_dev == k->first.st_dev);
+               link.st_size == k->first.st_size, link.st_dev == k->first.st_dev);
     }
     int shared = 0;
     for (int i = 0; i < KEPT; i++)
@@ -234,6 +226,12 @@ int main(void) {
                 printf("  %s and %s\n", early->path, late->path);
     printf("files that share a number: %d\n", shared);
     fflush(stdout);
+    /* A namespace's file is on another file system than its link. */
+    struct stat proc = {0}, space = {0}, link = {0};
+    int r = stat("/proc", &proc) | stat("/proc/self/ns/uts", &space)
+        | lstat("/proc/self/ns/uts", &link);
+    printf("ns/uts: %d, on /proc's device %d, its link %d\n", r, space.st_dev == proc.st_dev,
+           link.st_dev == proc.st_dev);
     pid_t self = getpid(), child = fork();
     if (child < 0) {
         printf("fork: errno %d\n", errno);

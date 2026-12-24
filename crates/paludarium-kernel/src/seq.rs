@@ -9,7 +9,7 @@
 use paludarium_host::{FileHandle, FileStat};
 use paludarium_types::Errno;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Mutex, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError};
 
 /// How much a `read` gathers: Linux's `seq_file` buffer, one page until a
 /// single record needs more.
@@ -121,7 +121,7 @@ struct State {
 pub(crate) struct SeqFile {
     /// Its `f_pos_lock` ([`FileHandle::position_lock`]).
     position_lock: Mutex<()>,
-    records: Box<dyn Records>,
+    records: Arc<dyn Records>,
     /// The access mode it was opened with (`O_RDONLY`, `O_WRONLY` or
     /// `O_RDWR`), which `F_GETFL` shows and a read or write checks.
     access: u32,
@@ -156,6 +156,9 @@ pub(crate) struct SeqFile {
 }
 impl SeqFile {
     pub(crate) fn open(records: Box<dyn Records>, flags: u32) -> Self {
+        Self::of(Arc::from(records), flags)
+    }
+    fn of(records: Arc<dyn Records>, flags: u32) -> Self {
         let path_only = flags & crate::files::O_PATH != 0;
         Self {
             position_lock: Mutex::default(),
@@ -386,6 +389,11 @@ pub(crate) fn keeps(file: &dyn FileHandle) -> bool {
         .and_then(|any| any.downcast_ref::<SeqFile>())
         .is_some_and(|file| file.kept.is_some())
 }
+/// The inode of `file`, if it is one of these of a process's `/proc`
+/// directory.
+pub(crate) fn task_inode(file: &dyn std::any::Any) -> Option<&crate::proc::Owner> {
+    file.downcast_ref::<SeqFile>()?.owner.as_ref()
+}
 /// Whether `file` is one of these that has no write operation at all, not
 /// one that refuses every write.
 pub(crate) fn cannot_write(file: &dyn std::any::Any) -> bool {
@@ -595,6 +603,19 @@ impl FileHandle for SeqFile {
             (None, Some(owner)) => crate::proc::owned(self.stat, owner),
             (None, None) => self.stat,
         })
+    }
+    fn reopens(&self) -> bool {
+        self.kept.is_some()
+    }
+    /// Only one of `/proc/net`, whose inode is its network namespace's: the
+    /// same records from their start.
+    fn reopen(&self, flags: u32) -> Result<Arc<dyn FileHandle>, Errno> {
+        let kept = self.kept.as_ref().ok_or(Errno(6))?;
+        Ok(Arc::new(
+            Self::of(Arc::clone(&self.records), flags)
+                .keeping(kept.again())
+                .refusing_writes(self.unwritable),
+        ))
     }
     fn set_mode(&self, mode: u32) -> Result<(), Errno> {
         self.kept

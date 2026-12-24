@@ -3572,6 +3572,8 @@ mod perf_side_band_tests;
 #[cfg(test)]
 mod perf_tests;
 #[cfg(test)]
+mod proc_inherited_tests;
+#[cfg(test)]
 mod proc_inodes_tests;
 #[cfg(test)]
 mod proc_nodes_tests;

@@ -18181,6 +18181,7 @@ mod io_uring {
 
 mod vectored_flags {
     use super::*;
+    use std::sync::Mutex;
     const PREADV2: u64 = 327;
     const PWRITEV2: u64 = 328;
     const HERE: u64 = u64::MAX;
@@ -18280,10 +18281,14 @@ mod vectored_flags {
     /// A regular file of the file system `fs`, as a handle names it.
     struct OnFileSystem {
         fs: Option<u64>,
+        lock: Arc<Mutex<()>>,
     }
     impl paludarium_host::FileHandle for OnFileSystem {
         fn file_system(&self) -> Option<u64> {
             self.fs
+        }
+        fn write_lock(&self) -> Option<Arc<Mutex<()>>> {
+            Some(Arc::clone(&self.lock))
         }
         fn read(&self, _: &mut [u8]) -> Result<usize, Errno> {
             Ok(0)
@@ -18342,7 +18347,14 @@ mod vectored_flags {
             let fd = u64::from(
                 f.kernel
                     .files
-                    .install(Arc::new(OnFileSystem { fs }), false, 1024)
+                    .install(
+                        Arc::new(OnFileSystem {
+                            fs,
+                            lock: Arc::default(),
+                        }),
+                        false,
+                        1024,
+                    )
                     .unwrap(),
             );
             let got = [
@@ -18354,7 +18366,10 @@ mod vectored_flags {
         }
         // An aio append that cannot go without waiting is refused before
         // RLIMIT_FSIZE is asked, and before its memory.
-        let file = Arc::new(OnFileSystem { fs: Some(0xef53) });
+        let file = Arc::new(OnFileSystem {
+            fs: Some(0xef53),
+            lock: Arc::default(),
+        });
         let fd = f.kernel.files.install(file, false, 1024).unwrap();
         let (context, block, limit) = (DATA + 0x500, DATA + 0x540, DATA + 0x600);
         f.mem.write_u64(GuestAddr(limit), 1 << 24).unwrap();
@@ -18391,6 +18406,64 @@ mod vectored_flags {
         f.mem.write(GuestAddr(DATA), b"/dev/null\0").unwrap();
         let null = f.ret(2, &[DATA, 2, 0]);
         assert_eq!(f.ret(PREADV2, &[null, iov, 1, HERE, 0, 0x8]), 0);
+    }
+    /// A write with `RWF_NOWAIT`, and an aio write of no bytes, does not wait
+    /// for another write of the file to end.
+    #[test]
+    fn a_write_with_nowait_or_of_nothing_does_not_wait_for_another() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let mut f = fixture();
+        let lock = Arc::<Mutex<()>>::default();
+        let file = Arc::new(OnFileSystem {
+            fs: Some(0x5846_5342), // xfs
+            lock: Arc::clone(&lock),
+        });
+        let fd = u64::from(f.kernel.files.install(file, false, 1024).unwrap());
+        let (iov, buf) = (DATA + 0x300, DATA + 0x400);
+        let (context, block) = (DATA + 0x500, DATA + 0x540);
+        iovec(&f, iov, buf, 2);
+        f.mem.write_u64(GuestAddr(context), 0).unwrap();
+        assert_eq!(f.ret(206, &[4, context]), 0);
+        let aio = f.mem.read_u64(GuestAddr(context)).unwrap();
+        f.mem.write_u64(GuestAddr(context + 8), block).unwrap();
+        // IOCB_CMD_PWRITE of `count` bytes at 0 with `flags`.
+        let aio_write = |f: &mut Fixture, count: u64, flags: u64| {
+            let words = [0, flags << 32, 1 | fd << 32, buf, count, 0, 0, 0];
+            for (n, word) in words.into_iter().enumerate() {
+                let at = GuestAddr(block + 8 * n as u64);
+                f.mem.write_u64(at, word).unwrap();
+            }
+            assert_eq!(f.ret(209, &[aio, 1, context + 8]), 1);
+            assert_eq!(f.ret(208, &[aio, 1, 1, block, 0]), 1);
+            f.mem.read_u64(GuestAddr(block + 16)).unwrap()
+        };
+        let again = errno(Errno::EAGAIN);
+        type Write<'a> = &'a dyn Fn(&mut Fixture) -> u64;
+        let writes: [(Write<'_>, u64, u64); 4] = [
+            (&|f| f.ret(PWRITEV2, &[fd, iov, 1, 0, 0, 0x8]), again, 2),
+            (&|f| f.ret(PWRITEV2, &[fd, iov, 1, HERE, 0, 0x8]), again, 2),
+            (&|f| aio_write(f, 2, 0x8), again, 2),
+            (&|f| aio_write(f, 0, 0), 0, 0),
+        ];
+        for (n, (write, busy, free)) in writes.into_iter().enumerate() {
+            // The other write ends by itself, so that a wait for it shows.
+            let ended = AtomicBool::new(false);
+            let (held, holds) = std::sync::mpsc::channel();
+            let got = std::thread::scope(|scope| {
+                scope.spawn(|| {
+                    let guard = lock.lock().unwrap();
+                    held.send(()).unwrap();
+                    std::thread::sleep(std::time::Duration::from_millis(300));
+                    ended.store(true, Ordering::SeqCst);
+                    drop(guard);
+                });
+                holds.recv().unwrap();
+                let result = write(&mut f);
+                (result, ended.load(Ordering::SeqCst))
+            });
+            assert_eq!(got, (busy, false), "{n}");
+            assert_eq!(write(&mut f), free, "{n}");
+        }
     }
     #[test]
     fn the_flags_are_checked_as_kiocb_set_rw_flags_checks_them() {

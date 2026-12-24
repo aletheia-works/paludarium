@@ -7483,9 +7483,6 @@ impl<'s> Written<'s> {
             lock: file.write_lock(),
         }
     }
-    fn len(&self) -> usize {
-        self.len
-    }
     fn is_empty(&self) -> bool {
         self.len == 0
     }
@@ -7564,6 +7561,23 @@ fn hold(lock: Option<&Mutex<()>>) -> Option<std::sync::MutexGuard<'_, ()>> {
 /// [`hold`]'s.
 fn hold_writes(file: &Arc<dyn FileHandle>) -> Option<Arc<Mutex<()>>> {
     file.write_lock()
+}
+/// [`hold`] for a write with the `RWF_*` `flags`: one with `RWF_NOWAIT` does
+/// not wait for another write to end (`EAGAIN`).
+fn hold_unless_nowait(
+    lock: Option<&Mutex<()>>,
+    flags: u32,
+) -> Result<Option<std::sync::MutexGuard<'_, ()>>, Errno> {
+    use std::sync::TryLockError;
+    if flags & RWF_NOWAIT == 0 {
+        return Ok(hold(lock));
+    }
+    lock.map(|lock| match lock.try_lock() {
+        Ok(guard) => Ok(guard),
+        Err(TryLockError::Poisoned(poisoned)) => Ok(poisoned.into_inner()),
+        Err(TryLockError::WouldBlock) => Err(Errno::EAGAIN),
+    })
+    .transpose()
 }
 /// A write of `len` bytes a [`PIECE`] at a time, holding `lock` throughout:
 /// `fill` puts the bytes from `done` in, and `write` writes them. A short
@@ -8074,38 +8088,38 @@ fn aio_write(
             crate::inet::write_guest(c, file, segments, memory.total(), nosignal, nowait)?;
         return sync_written(file, flags, written);
     }
-    let positioned = aio_positioned(file);
-    // A buffered write the file system cannot do without waiting
-    // (ext4_buffered_write_iter's EOPNOTSUPP) is the event's result.
-    if positioned && memory.total() > 0 && refuses_nowait_write(file, flags)? {
-        return Err(Errno::EOPNOTSUPP);
-    }
-    let lock = positioned.then(|| hold_writes(file)).flatten();
-    let _whole = hold(lock.as_deref());
     // A guest buffer is taken as `write` takes it, up to the page that
     // faults where the file copies in part.
-    let bytes = match memory {
-        Memory::Guest(segments) => {
-            let at = positioned.then_some(offset);
-            written_from(c, file, segments, memory.total(), at, flags)?
-        }
-        Memory::Pinned { .. } => Written::pinned(file, memory),
+    let taken = |c: &mut Context<'_>, len, at| match memory {
+        Memory::Guest(segments) => written_from(c, file, segments, len, at, flags),
+        Memory::Pinned { .. } => Ok(Written::pinned(file, memory).cut(len)),
     };
-    if bytes.is_empty() {
-        return Ok(0);
-    }
-    if !positioned {
+    if !aio_positioned(file) {
+        let bytes = taken(c, memory.total(), None)?;
+        if bytes.is_empty() {
+            return Ok(0);
+        }
         let written = bytes.write(c, |c, _, b| write_io_with(c, file, b, nosignal, nowait))?;
         return sync_written(file, flags, written);
     }
+    if memory.total() == 0 {
+        return Ok(0);
+    }
+    // A buffered write the file system cannot do without waiting
+    // (ext4_buffered_write_iter's EOPNOTSUPP) is the event's result.
+    if refuses_nowait_write(file, flags)? {
+        return Err(Errno::EOPNOTSUPP);
+    }
+    let lock = hold_writes(file);
+    let _whole = hold_unless_nowait(lock.as_deref(), flags)?;
     let start = appending(file, flags)?.unwrap_or(offset);
     let unappended = unappended(file, flags);
     let len = if unappended {
-        size_limited_from(c, file, start, bytes.len())?
+        size_limited_from(c, file, start, memory.total())?
     } else {
-        size_limited(c, file, Some(start), bytes.len())?
+        size_limited(c, file, Some(start), memory.total())?
     };
-    let written = bytes.cut(len).write_held(c, |c, done, b| {
+    let written = taken(c, len, Some(offset))?.write_held(c, |c, done, b| {
         let at = start + done as u64;
         let writer = Some(&c.process.credentials);
         Ok(if unappended {
@@ -8373,10 +8387,10 @@ fn writev(c: &mut Context<'_>, a: [u64; 6], flags: u32) -> Result<u64, Errno> {
         return write_buffers(c, &file, &segments, None);
     }
     let flags = rw_flags(&file, flags, true)?;
-    // From before the end cuts an append, as nothing else moves it then.
+    // As in `write`: held from before the end and the limit cut the write,
+    // which looks only at the memory of what is left.
     let lock = hold_writes(&file);
-    let _whole = hold(lock.as_deref());
-    let bytes = written_from(c, &file, &segments, total, None, flags)?;
+    let _whole = hold_unless_nowait(lock.as_deref(), flags)?;
     // An RWF_APPEND write starts at the end and leaves the position after
     // what it wrote, as the kiocb's position goes back to the file's. As in
     // Linux's `do_writev`, a write that fails (`EFBIG`, `EINTR`, or a sync
@@ -8391,8 +8405,9 @@ fn writev(c: &mut Context<'_>, a: [u64; 6], flags: u32) -> Result<u64, Errno> {
         // then moves past what was written.
         if unappended(&file, flags) && file.stat()?.mode & S_IFMT == S_IFREG {
             let position = file.seek(0, 1)?;
-            let len = size_limited_from(c, &file, position, bytes.len())?;
-            let written = bytes.cut(len).write_held(c, |c, done, b| {
+            let len = size_limited_from(c, &file, position, total)?;
+            let bytes = written_from(c, &file, &segments, len, None, flags)?;
+            let written = bytes.write_held(c, |c, done, b| {
                 let at = position + done as u64;
                 Ok(write_at_unappended(&file, at, b, Some(&c.process.credentials))? as u64)
             })?;
@@ -8405,8 +8420,9 @@ fn writev(c: &mut Context<'_>, a: [u64; 6], flags: u32) -> Result<u64, Errno> {
         if let Some(end) = appending(&file, flags)? {
             file.seek(end as i64, 0)?;
         }
-        let len = size_limited(c, &file, None, bytes.len())?;
-        let written = bytes.cut(len).write_held(c, |c, _, b| {
+        let len = size_limited(c, &file, None, total)?;
+        let bytes = written_from(c, &file, &segments, len, None, flags)?;
+        let written = bytes.write_held(c, |c, _, b| {
             write_io_with(
                 c,
                 &file,
@@ -8473,7 +8489,7 @@ fn positioned_vector(
         return copy_out_read(c, &file, &segments, &b[..count], false);
     }
     let lock = hold_writes(&file);
-    let _whole = hold(lock.as_deref());
+    let _whole = hold_unless_nowait(lock.as_deref(), flags)?;
     let offset = appending(&file, flags)?.unwrap_or(a[3]);
     let len = if unappended(&file, flags) {
         size_limited_from(c, &file, offset, len)?

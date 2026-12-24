@@ -2061,6 +2061,69 @@ fn a_vector_waits_with_its_files_write_lock_held() {
     assert_eq!((result, held.into_inner()), (3, true));
 }
 
+/// A write that `RLIMIT_FSIZE` cuts leaves alone the memory it does not take,
+/// so that nothing waits for it with the file's write lock held: `writev`, and
+/// an aio write.
+#[test]
+fn a_write_cut_by_the_size_limit_leaves_the_rest_alone() {
+    const PIPE2: u64 = 293;
+    let mut f = fixture();
+    f.kernel.cancellation = f.kernel.inbox.wake_token();
+    let (path, vector, context) = (DATA + 0x4000, DATA + 0x4100, DATA + 0x4200);
+    let (block, limit) = (DATA + 0x4300, DATA + 0x4400);
+    let words = |f: &Fixture, at: u64, words: &[u64]| {
+        for (n, &word) in words.iter().enumerate() {
+            let at = GuestAddr(at + 8 * n as u64);
+            f.mem.write_u64(at, word).unwrap();
+        }
+    };
+    f.mem.write(GuestAddr(path), b"/cut\0").unwrap();
+    let file = f.ret(2, &[path, 0o2102, 0o600]);
+    f.mem.write(GuestAddr(path), b"/aio\0").unwrap();
+    let other = f.ret(2, &[path, 0o2102, 0o600]);
+    words(&f, vector, &[DATA, 2, AREA, 1]);
+    words(&f, limit, &[2, u64::MAX]);
+    assert_eq!(f.ret(160, &[1, limit]), 0);
+    words(&f, context, &[0, block]);
+    assert_eq!(f.ret(206, &[4, context]), 0);
+    let aio = f.mem.read_u64(GuestAddr(context)).unwrap();
+    // IOCB_CMD_PWRITEV of the vector.
+    words(&f, block, &[0, 0, 8 | other << 32, vector, 2, 0, 0, 0]);
+    assert_eq!(f.ret(PIPE2, &[ARG, 0]), 0);
+    let writer = f.mem.read_u64(GuestAddr(ARG)).unwrap() >> 32;
+    let fd = f.ready(NONBLOCK, 0);
+    assert_eq!(f.register(fd, AREA, 2 * PAGE), 0);
+    let first = std::sync::atomic::AtomicU64::new(0);
+    let main = |kernel: &mut Kernel, thread: &mut Thread, mem: &AddressSpace| {
+        [
+            [20, file, vector, 2, 0, 0],
+            [209, aio, 1, context + 8, 0, 0],
+            [208, aio, 1, 1, block, 0],
+            [1, writer, AREA + PAGE, 8, 0, 0],
+        ]
+        .map(|call| {
+            let regs = [reg::RAX, reg::RDI, reg::RSI, reg::RDX, reg::R10, reg::R8];
+            for (r, v) in regs.into_iter().zip(call) {
+                thread.cpu.gpr[r] = v;
+            }
+            let reason = ExitReason::Syscall {
+                rip: GuestAddr(0x1000),
+            };
+            kernel.handle(thread, mem, reason);
+            thread.cpu.gpr[reg::RAX]
+        })
+    };
+    let results = served_by(&mut f, fd, main, |call, mem, address| {
+        first.store(address, std::sync::atomic::Ordering::SeqCst);
+        for page in [AREA, AREA + PAGE] {
+            fill(call, mem, fd, page);
+        }
+    });
+    assert_eq!(first.into_inner(), AREA + PAGE);
+    assert_eq!(results, [2, 1, 1, 8]);
+    assert_eq!(f.mem.read_u64(GuestAddr(block + 16)).unwrap(), 2);
+}
+
 /// A copy that waits goes on once the context is closed, as its page is no
 /// longer registered (`VM_FAULT_RETRY`): it reads zeros.
 #[test]

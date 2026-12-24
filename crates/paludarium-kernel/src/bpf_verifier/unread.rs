@@ -182,10 +182,11 @@ impl Landings {
 /// instruction was looked at to find them.
 ///
 /// That is linear in the program, however its jumps go: one is looked at
-/// once, once more if it jumps back, and then only when one of the at most
-/// two it leads to, or the function it calls and the one after it, reads
-/// more, which each does at most once a register: `2 + 2 * REGS` times at
-/// most. None waits twice, so what waits is no longer than the program.
+/// once, once more if it jumps back or calls back, and then only when one
+/// of the at most two it leads to, or the function it calls and the one
+/// after it, reads more, which each does at most once a register:
+/// `2 + 2 * REGS` times at most. None waits twice, so what waits is no
+/// longer than the program.
 pub(super) fn reads(insns: &[Insn], landings: &Landings) -> (Vec<Mask>, usize) {
     let calls = Landings::of_calls(insns);
     solve(insns, landings, Some(&calls), 0, |read, i| {
@@ -196,8 +197,9 @@ pub(super) fn reads(insns: &[Insn], landings: &Landings) -> (Vec<Mask>, usize) {
 /// The least that `read_from` gives for each instruction from what it
 /// gives for those it leads to, `nothing` at first, and how many times it
 /// was asked: once each, once more for a jump back or a call of a function
-/// before it, and then at most twice for each bit of an `M`. `calls` are those of functions, where what
-/// `read_from` gives for one depends on where the function begins.
+/// before it, and then at most twice for each bit of an `M`. `calls` are
+/// those of functions, where what `read_from` gives for one depends on
+/// where the function begins.
 pub(super) fn solve<M: Copy + PartialEq>(
     insns: &[Insn],
     landings: &Landings,
@@ -342,8 +344,6 @@ mod tests {
         looked as f64 / insns.len() as f64
     }
 
-    /// However a program's jumps go, an instruction is looked at a bounded
-    /// number of times, so that a guest cannot make the pass slow.
     /// What a function reads through one it calls is found wherever that
     /// one is, before it too.
     #[test]
@@ -378,6 +378,8 @@ mod tests {
         assert_eq!(reads(&p, &Landings::new(&p)).0[0], bit(3));
     }
 
+    /// However a program's jumps go, an instruction is looked at a bounded
+    /// number of times, so that a guest cannot make the pass slow.
     #[test]
     fn the_work_is_linear_in_the_program() {
         let (small, large) = (check(&chain_back(5_000)), check(&chain_back(50_000)));

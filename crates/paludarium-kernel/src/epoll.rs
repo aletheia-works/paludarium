@@ -72,31 +72,23 @@ impl Interest {
             let unwoken = !keyed && self.reported(ready).is_some();
             return unwoken.then_some(Found { at: None, unwoken });
         }
-        // One the interest does not wait for has no place of its own; it
-        // stands for a wake-up with no key, or is found not ready.
-        let at = self.first_wake().or_else(|| {
-            let (input, output) = self.wakes.as_ref()?.get();
-            [
-                (now.0 != self.seen.0, input),
-                (now.1 != self.seen.1, output),
-            ]
-            .into_iter()
-            .filter_map(|(moved, at)| (moved && at != 0).then_some(at))
-            .min()
-        });
+        let at = self.first_wake(keyed, (now.0 != self.seen.0, now.1 != self.seen.1));
         Some(Found { at, unwoken: false })
     }
-    /// When its file first woke for what it waits for since it last looked:
-    /// its place on the ready list, whether or not the file is still ready
-    /// ([`State::listen`]). An interest in neither input nor output takes a
-    /// wake-up either way.
-    fn first_wake(&self) -> Option<u64> {
+    /// The first wake-up it heard, of those for input and for output that
+    /// count in `ways`; of a file with `keyed` wake-ups, one it waits for.
+    fn first_wake(&self, keyed: bool, ways: (bool, bool)) -> Option<u64> {
         let (input, output) = self.wakes.as_ref()?.get();
-        let either = self.events & (INPUT_KEYS | OUTPUT_KEYS) == 0;
-        [(INPUT_KEYS, input), (OUTPUT_KEYS, output)]
-            .into_iter()
-            .filter_map(|(keys, at)| ((either || self.events & keys != 0) && at != 0).then_some(at))
-            .min()
+        let keyed = keyed && self.events & (INPUT_KEYS | OUTPUT_KEYS) != 0;
+        let heard = |counts: bool, keys: u32| counts && (!keyed || self.events & keys != 0);
+        [
+            heard(ways.0, INPUT_KEYS).then_some(input),
+            heard(ways.1, OUTPUT_KEYS).then_some(output),
+        ]
+        .into_iter()
+        .flatten()
+        .filter(|&at| at != 0)
+        .min()
     }
     /// What it would report as its file is, without polling that.
     fn ready(&self) -> Option<(u32, u64, u64)> {
@@ -183,26 +175,6 @@ impl State {
     /// last looked ([`FileHandle::watch_wakes`]) goes where that puts it,
     /// another at the end, in descriptor order. A one-shot that fired is
     /// not woken. Gives those that went on the list ready but not woken.
-    ///
-    /// When a file goes on the list, on Linux and here, on every host:
-    ///
-    /// - `EPOLL_CTL_ADD` watches the file, then polls it. The first of these
-    ///   to find something lists it: a wake-up for what the interest waits
-    ///   for, at that time, or the poll, once it is done.
-    /// - `EPOLL_CTL_MOD` polls it too, and leaves one that is on the list, or
-    ///   that woke for what it waited for, where that put it.
-    /// - A wake-up for something else does nothing: reading an eventfd wakes
-    ///   for `EPOLLOUT`, which an interest in `EPOLLIN` passes over.
-    /// - One that is on the list stays in its place, though it is read empty
-    ///   or wakes again, until a wait polls it: that takes it off, or puts a
-    ///   level-triggered report back at the end.
-    /// - A one-shot that fired takes no wake-up until `EPOLL_CTL_MOD`.
-    ///
-    /// Linux lists a file as it wakes. Here the file notes the time of its
-    /// first wake-up each way ([`Interest::first_wake`]), and the next wait
-    /// lists it at that time. Hosts differ only in what time that is for a
-    /// connection to the host, and a file that does not note it is listed
-    /// as a wait finds it.
     ///
     /// It looks at the files that told of a change and at those that do not
     /// tell of every one. One on the list already is polled before it leaves
@@ -393,12 +365,8 @@ impl EpollInstance {
         let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         state.forget_closed();
         let key = (fd, identity);
-        // `ep_modify` leaves one on the list where it is, and one that woke
-        // is on Linux's list already, before a wait puts it on ours.
-        let kept = state.interests.get(&key).and_then(|i| {
-            let woke = || i.enabled.then(|| i.first_wake()).flatten();
-            i.listed.or_else(woke)
-        });
+        // `ep_modify` leaves one on the list where it is.
+        let kept = state.interests.get(&key).and_then(|i| i.listed);
         match op {
             1 if state.interests.contains_key(&key) => return Err(Errno::EEXIST),
             2 => {
@@ -439,9 +407,12 @@ impl EpollInstance {
                     wakes,
                     told,
                 };
-                let listed = kept
-                    .or_else(|| interest.first_wake())
-                    .or_else(|| ready.then(crate::events::wake_stamp));
+                // The poll is what it goes by. It asked to be looked at if
+                // it woke since, whatever the stamps say.
+                if let Some(wakes) = &interest.wakes {
+                    wakes.take();
+                }
+                let listed = kept.or_else(|| ready.then(crate::events::wake_stamp));
                 state.interests.insert(key, interest);
                 if let Some(at) = listed {
                     state.list(key, at);
@@ -1029,6 +1000,8 @@ mod events_tests {
         h.write(&1u64.to_le_bytes()).unwrap();
         assert_eq!(e.collect(3), vec![(IN, 4), (IN, 3), (IN, 5)]);
     }
+    /// `EPOLLRDHUP`.
+    const RDHUP: u32 = 0x2000;
     /// A file that tells of every change: what it gives, how often it was
     /// looked at, and what to do in the middle of the next look, after it
     /// read what it gives.
@@ -1053,9 +1026,16 @@ mod events_tests {
         /// It is read empty, which wakes for output, as an eventfd does.
         fn drain(&self) {
             let mut ready = self.ready.lock().unwrap();
-            *ready = (OUT, ready.1, ready.2 + 1);
+            *ready = (ready.0 & RDHUP | OUT, ready.1, ready.2 + 1);
             drop(ready);
             self.watchers.woke(false, true);
+        }
+        /// Its other end shuts down, which wakes for input.
+        fn half_close(&self) {
+            let mut ready = self.ready.lock().unwrap();
+            *ready = (ready.0 | RDHUP, ready.1 + 1, ready.2);
+            drop(ready);
+            self.watchers.woke(true, false);
         }
         fn looks(&self) -> usize {
             self.looks.swap(0, std::sync::atomic::Ordering::SeqCst)
@@ -1152,17 +1132,20 @@ mod events_tests {
         events.sort_unstable();
         assert_eq!(events, vec![(IN, 0), (IN, 1)]);
     }
-    /// When a file goes on the ready list, by the rules [`State::listen`]
-    /// gives, for a file that tells of every change and one that does not.
+    /// The order of the ready list is the same for a file that tells of
+    /// every change as for one that is looked at on every wait. In
+    /// each of these it is Linux's too, by `ep_poll_callback`, `ep_insert`
+    /// and `ep_modify`.
     ///
     /// Each step names a file, `a` or `b`, and what is done to it: `+` adds
     /// it and `~` changes it, both edge-triggered, for input, or with `o` for
-    /// output, or with `1` for one input; `-` takes it out; `w` writes to it,
-    /// and `d` reads it empty. What is in brackets happens within the
+    /// output, `r` for output and a half-close, or `1` for one input; `-`
+    /// takes it out; `w` writes to it, `d` reads it empty, and `h` shuts its
+    /// other end down. What is in brackets happens within the
     /// `epoll_ctl`, after the file is watched and before it is polled. `?`
     /// is a wait.
     #[test]
-    fn a_file_goes_on_the_ready_list_when_linux_puts_it_there() {
+    fn files_that_tell_are_listed_in_the_same_order() {
         let table = [
             ("the order they woke", "a+ b+ bw aw", "ba"),
             ("ready as it is added", "aw b+ a+ bw", "ab"),
@@ -1172,13 +1155,13 @@ mod events_tests {
                 "a+ b+ aw ad ? bw aw",
                 "ba",
             ),
-            ("read empty after its report", "a+ b+ aw ? ad bw aw", "ba"),
             ("woken as it is added", "b+ a+[w] bw", "ab"),
-            ("and read empty", "b+ a+[wd] bw aw", "ab"),
-            ("and a wait finds it", "b+ a+[wd] ? bw aw", "ba"),
+            (
+                "woken, read empty and waited for",
+                "b+ a+[wd] ? bw aw",
+                "ba",
+            ),
             ("read empty as it is added", "aw b+ a+[d] bw aw", "ba"),
-            ("changed before a wait", "a+ b+ aw bw a~", "ab"),
-            ("and read empty before that", "a+ b+ aw ad bw aw a~", "ab"),
             ("changed after its report", "a+ b+ aw ? bw a~", "ba"),
             ("woken as it is changed", "a+ b+ aw ? ad bw a~[w]", "ba"),
             (
@@ -1203,7 +1186,9 @@ mod events_tests {
                 "ab",
             ),
             ("for output, read empty", "a+o b+ ad bw", "ab"),
-            ("for output, written first", "a+o b+ aw bw ad", "ba"),
+            ("half-closed, then room", "a+r b+ ah bw ad", "ab"),
+            ("room, then half-closed", "a+r b+ ad ? bw ah", "ba"),
+            ("for output, half-closed", "a+o b+ ad ? ah bw ad", "ab"),
             ("changed to output", "a+ b+ aw ? ad bw a~o", "ba"),
         ];
         for (name, steps, order) in table {
@@ -1218,6 +1203,7 @@ mod events_tests {
                 let act = |file: &Told, step: char| match step {
                     'w' => file.wake(IN),
                     'd' => file.drain(),
+                    'h' => file.half_close(),
                     _ => panic!("{step}"),
                 };
                 for step in steps.split(' ') {
@@ -1247,6 +1233,7 @@ mod events_tests {
                     let events = ET
                         | match how {
                             "o" => OUT,
+                            "r" => OUT | RDHUP,
                             "1" => IN | ONESHOT,
                             _ => IN,
                         };

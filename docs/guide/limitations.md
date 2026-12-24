@@ -2525,10 +2525,7 @@ still follow 7.0 and are moving to master
   sockets, and the `hostname` and `domainname` files of `/proc/sys/kernel`.
   Another file that woke since the epoll last looked goes on the list as
   the epoll finds it, after those, in descriptor order, where Linux lists
-  it as it wakes; this is being implemented. A file watched for neither
-  input nor output, only for `EPOLLRDHUP` say, is listed at its first
-  wake-up of any kind, where Linux passes over one for input or output
-  alone. A connection to the host
+  it as it wakes; this is being implemented. A connection to the host
   wakes for its bytes on a Linux host when the host's network stack
   received the last of the segments the emulator read at once, where
   Linux wakes at the first; on macOS and Windows, when the thread that

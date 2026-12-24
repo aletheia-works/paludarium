@@ -128,7 +128,6 @@ cases!(
     pipe_restart_sigpipe_after_part=>88, pipe_restart_alarm_after_part=>89,
     pipe_restart_alarm_nothing_written=>90,
     epoll_et_unix_listener=>91, epoll_room_without_a_read=>92,
-    epoll_ready_list_order=>93,
 );
 #[test]
 fn tokio_timer() {

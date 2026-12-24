@@ -2189,6 +2189,9 @@ impl Network {
         unreached.retain(|u| u.out.lost < u.sizes.len());
         for u in unreached.iter_mut().filter(|u| u.neighbour == neighbour) {
             u.held.shrink(u.sizes[u.out.lost..].iter().sum());
+            if u.out.lost > 0 {
+                u.out.bytes = Vec::new();
+            }
         }
         fit_list(&mut unreached);
         self.settle_later(&unreached);
@@ -2200,6 +2203,14 @@ impl Network {
         if self.addresses().neigh_valid(neighbour.0, neighbour.1) {
             self.send_waiting_for(neighbour);
         }
+    }
+    /// How many bytes each datagram that waits without its first fragment
+    /// has storage for.
+    #[cfg(test)]
+    pub(crate) fn bytes_past_lost(&self) -> Vec<usize> {
+        let unreached = self.unreached.lock().unwrap();
+        let lost = unreached.iter().filter(|u| u.out.lost > 0);
+        lost.map(|u| u.out.bytes.capacity()).collect()
     }
     /// Takes out the datagrams that wait for a neighbour and `which` finds,
     /// in the order they were sent.
@@ -2236,7 +2247,7 @@ impl Network {
         // One whose first fragments were dropped as it waited sends the
         // rest, which the destination never puts together.
         if out.lost > 0 {
-            let frames = frames::udp(out.v6, out.bytes.len(), out.mtu, frames::ETHERNET);
+            let frames = frames::udp(out.v6, out.len, out.mtu, frames::ETHERNET);
             let rest = &frames[out.lost.min(frames.len())..];
             match reach {
                 Reach::Unanswered(gives_up) => {
@@ -2254,7 +2265,7 @@ impl Network {
                 return gives_up.map(|(at, hop)| Unsent::Waits(at, hop, out));
             }
             Reach::Dropped => {
-                let frames = frames::udp(out.v6, out.bytes.len(), out.mtu, frames::ETHERNET);
+                let frames = frames::udp(out.v6, out.len, out.mtu, frames::ETHERNET);
                 self.send_out(out.index, &frames);
                 return None;
             }
@@ -2264,6 +2275,7 @@ impl Network {
             from,
             to,
             ref bytes,
+            len: _,
             ref flow,
             ref sent,
             own_mac,
@@ -3466,7 +3478,10 @@ struct Out {
     index: i32,
     from: SocketAddr,
     to: SocketAddr,
+    /// None once its first fragment was dropped, as nobody reads the rest.
     bytes: Vec<u8>,
+    /// How many bytes it was sent with.
+    len: usize,
     flow: Flow,
     sent: arrival::Sent,
     own_mac: [u8; 6],
@@ -3488,7 +3503,7 @@ impl Out {
     /// holding its IP header, its part of the UDP header and bytes, and
     /// the room for the link header (and an IPv6 fragment header).
     fn truesizes(&self) -> Vec<usize> {
-        packet_truesizes(self.bytes.len(), self.v6, self.mtu)
+        packet_truesizes(self.len, self.v6, self.mtu)
     }
 }
 /// What a UDP datagram of `len` bytes, of IPv4 if `v4`, takes of the
@@ -3501,6 +3516,23 @@ fn arrival_truesize(len: usize, v4: bool, paged: bool) -> usize {
     } else {
         truesize(len, v4)
     }
+}
+/// What each datagram that one of `len` bytes made as `sent` comes as takes
+/// of the receive buffer: one for each of its segments, if it has any.
+fn arriving(len: usize, sent: &arrival::Sent) -> impl Iterator<Item = usize> {
+    let (v4, paged) = (plain(sent.from.ip()).is_ipv4(), sent.paged);
+    let most = match usize::from(sent.segment) {
+        0 => len.max(1),
+        segment => segment,
+    };
+    let count = len.div_ceil(most).max(1);
+    (0..count).map(move |at| arrival_truesize((len - at * most).min(most), v4, paged))
+}
+/// Whether a receive buffer of `limit` bytes that holds `rmem` has no room
+/// for a datagram that takes `size`: an empty one takes any, unless its
+/// limit is over half of `INT_MAX`.
+fn full(rmem: usize, size: usize, limit: usize) -> bool {
+    rmem + size > limit && (rmem > 0 || limit > (i32::MAX >> 1) as usize)
 }
 /// What each packet of a UDP datagram of `len` bytes, of IPv6 if `v6`,
 /// out through a device of MTU `mtu` takes, as x86-64 Linux 7.0 counts
@@ -4710,7 +4742,16 @@ impl InetSocket {
             let dst = self.network.peer_link(out.index).0;
             let device = (out.index as u32, out.mtu);
             let sent = (&out.sent, out.page.as_ref());
-            self.stamp((marks, 1), sent, &out.bytes, (dst, out.own_mac), device);
+            let arrives = match &reach {
+                Reach::Answered(there, _) | Reach::OneWay(there) => {
+                    let peer_index = self.network.peer_index(out.index);
+                    let receiver = there.ports(true).receiver(out.to, out.from, peer_index);
+                    receiver.map_or(0, |receiver| receiver.takes(out.bytes.len(), &out.sent))
+                }
+                Reach::Dropped | Reach::Unanswered(_) => 0,
+            };
+            let marks = (marks, arrives);
+            self.stamp(marks, sent, &out.bytes, (dst, out.own_mac), device);
         }
         let draw = u32::from_le_bytes(self.random());
         match self.network.unicast_out(out, reach, self.now(), draw) {
@@ -4876,11 +4917,11 @@ impl InetSocket {
     /// buffer what that packet does. Its key goes with
     /// `SOF_TIMESTAMPING_OPT_ID`. Each that the receive buffer has room
     /// for is told of ([`queue_error`]). The memory limit has room for one
-    /// only beside the datagram itself, as `copies` receivers take it: no
-    /// stamp keeps it from them, nor ends its sender.
+    /// only beside the datagram itself, which takes `arrives` where it comes
+    /// ([`Self::takes`]): no stamp keeps it from there, nor ends its sender.
     fn stamp(
         &self,
-        (marks, copies): (Marks, usize),
+        (marks, arrives): (Marks, usize),
         (sent, page): (&arrival::Sent, Option<&Arc<PageHold>>),
         payload: &[u8],
         link: ([u8; 6], [u8; 6]),
@@ -4897,16 +4938,6 @@ impl InetSocket {
             (frame, size, device)
         };
         let data = if timestamps.numbered() { marks.key } else { 0 };
-        let v4 = plain(sent.to.ip()).is_ipv4();
-        let pieces = match usize::from(sent.segment) {
-            0 => payload.len().max(1),
-            segment => segment,
-        };
-        let arrives: usize = payload
-            .chunks(pieces)
-            .map(|piece| arrival_truesize(piece.len(), v4, sent.paged))
-            .sum();
-        let arrives = copies * arrives.max(arrival_truesize(0, v4, sent.paged));
         // `SCM_TSTAMP_SCHED`, then `SCM_TSTAMP_SND`.
         for (info, wanted) in [(1, marks.scheduled), (0, marks.sent)] {
             if !wanted {
@@ -6382,8 +6413,11 @@ impl InetSocket {
                     } else {
                         (dst, own_mac)
                     };
+                    let arrives = copies
+                        .iter()
+                        .map(|(receiver, _)| receiver.takes(bytes.len(), &sent));
+                    let marks = (marks, arrives.sum());
                     let sent = (&sent, hold.as_ref());
-                    let marks = (marks, copies.len());
                     self.stamp(marks, sent, bytes, link, (index as u32, mtu));
                 }
                 let peer_index = self.network.peer_index(index);
@@ -6416,14 +6450,18 @@ impl InetSocket {
                 self.network.output(plain_to.ip(), now);
                 self.network
                     .count(index, &frames::udp(v6, bytes.len(), mtu, 0));
-                if let Some(marks) = marks {
-                    let sent = (&sent, hold.as_ref());
-                    let marks = (marks, 1);
-                    self.stamp(marks, sent, bytes, ([0; 6], [0; 6]), (index as u32, mtu));
-                }
                 let from = SocketAddr::new(plain(from.ip()), from.port());
                 let lo = crate::netdev::LOOPBACK_OIF;
-                match self.ports().receiver(plain_to, from, lo) {
+                let receiver = self.ports().receiver(plain_to, from, lo);
+                if let Some(marks) = marks {
+                    let arrives = receiver
+                        .as_ref()
+                        .map_or(0, |receiver| receiver.takes(bytes.len(), &sent));
+                    let marks = (marks, arrives);
+                    let sent = (&sent, hold.as_ref());
+                    self.stamp(marks, sent, bytes, ([0; 6], [0; 6]), (index as u32, mtu));
+                }
+                match receiver {
                     Some(receiver) => {
                         let way = (arrival::Way::Loopback, hold.as_ref());
                         receiver.deliver_on(from, bytes, lo, &sent, way);
@@ -6441,6 +6479,7 @@ impl InetSocket {
                 from,
                 to: plain_to,
                 bytes: bytes.to_vec(),
+                len: bytes.len(),
                 flow,
                 sent,
                 own_mac,
@@ -6547,18 +6586,26 @@ impl InetSocket {
             drop(s);
             let now = self.now();
             self.network.output(dest.ip(), now);
+            let dif = self.network.arrival_device(dest, now);
+            let receiver = self.ports().receiver(dest, from, dif);
             if let Some(marks) = marks {
                 let lo = (crate::netdev::LOOPBACK_INDEX as u32, arrival::LO_MTU);
+                let arrives = match &receiver {
+                    Some(receiver) => receiver.takes(bytes.len(), &sent),
+                    // The DNS stub's.
+                    None if dest.port() == DNS && !self.network.isolated => {
+                        arriving(bytes.len(), &sent).sum()
+                    }
+                    None => 0,
+                };
                 let sent = (&sent, hold.as_ref());
-                self.stamp((marks, 1), sent, bytes, ([0; 6], [0; 6]), lo);
+                self.stamp((marks, arrives), sent, bytes, ([0; 6], [0; 6]), lo);
             }
             // Through the loopback, whatever own address it is to.
             let lo = crate::netdev::LOOPBACK_INDEX;
             let v6 = dest.is_ipv6();
             self.network
                 .count(lo, &frames::udp(v6, bytes.len(), mtu, 0));
-            let dif = self.network.arrival_device(dest, now);
-            let receiver = self.ports().receiver(dest, from, dif);
             if let Some(receiver) = receiver {
                 // An IPv4 one comes in on its route's device (`inet_iif`),
                 // which its local route sets (`orig_oif`).
@@ -6686,6 +6733,26 @@ impl InetSocket {
             _ => false,
         }
     }
+    /// What of the memory limit a datagram of `len` bytes made as `sent`
+    /// takes as it comes to this socket ([`Self::deliver_on`]), unless a
+    /// filter drops it: nothing where the receive buffer has no room for it,
+    /// and what each segment does unless it takes them whole (`UDP_GRO`).
+    fn takes(&self, len: usize, sent: &arrival::Sent) -> usize {
+        let options = *self.options();
+        let limit = usize::try_from(options.receive_buffer).unwrap_or(0);
+        let mut whole = sent.clone();
+        if options.udp_gro {
+            whole.segment = 0;
+        }
+        let before = self.lock().rmem;
+        let mut rmem = before;
+        for size in arriving(len, &whole) {
+            if !full(rmem, size, limit) {
+                rmem += size;
+            }
+        }
+        rmem - before
+    }
     /// Queues a datagram from `from` that came in on the device `iif`, which
     /// `recvfrom` gives as the scope ID of a sender that needs one
     /// (`ipv6_iface_scope_id` of `inet6_iif`), as `sent` made it and as it
@@ -6749,8 +6816,7 @@ impl InetSocket {
         // clause drops for now.
         // One the memory limit has no room for goes the same way, and a
         // process that sent it ends.
-        let full = s.rmem + size > limit && (s.rmem > 0 || limit > (i32::MAX >> 1) as usize);
-        let held = if full {
+        let held = if full(s.rmem, size, limit) {
             None
         } else {
             self.hub.hold_sent(size).ok()
@@ -13164,6 +13230,7 @@ mod tests {
                 from,
                 to,
                 bytes: vec![0; 10],
+                len: 10,
                 flow: Flow {
                     src: None,
                     oif: 0,

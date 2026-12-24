@@ -315,20 +315,26 @@ fn a_datagram_that_waited_leaves_its_room_to_its_error() {
     assert_eq!(meter.used(), PLENTY - waiting);
 }
 
-/// The fragments dropped where too many wait for a neighbour count no more.
+/// The fragments dropped where too many wait for a neighbour count no more,
+/// and are held no more.
 #[test]
 fn fragments_dropped_as_they_wait_count_no_more() {
     let mut t = Waiting::new(false);
     let (from, meter) = waits(&mut t, 3000);
-    let mut before = 0;
+    let (mut before, mut cut) = (0, 0);
     for _ in 0..100 {
         assert!(meter.used() <= 212_992, "{}", meter.used());
         before = before.max(meter.used());
         let size = t.name(9);
         let sent = [from, DATA + 0x1000, 3000, 0, DATA + 0x200, size];
         assert_eq!(t.f.ret(SENDTO, sent), 3000);
+        for bytes in t.network(from).bytes_past_lost() {
+            assert_eq!(bytes, 0);
+            cut += 1;
+        }
     }
     assert!(before > 200_000, "{before}");
+    assert!(cut > 0);
 }
 
 /// Where the memory limit has room for a datagram and not for its transmit
@@ -353,6 +359,48 @@ fn a_transmit_stamp_leaves_its_datagram_its_room() {
             assert!(stamp as i64 > 1000, "{max}");
         }
         assert_eq!(meter.used(), 0, "{max}");
+    }
+}
+
+/// A stamp leaves room only for what its datagram takes where it comes:
+/// nothing where nobody has the port, and no more than the whole where a
+/// socket takes its segments so (`UDP_GRO`).
+#[test]
+fn a_transmit_stamp_leaves_no_more_room_than_its_datagram_takes() {
+    const UDP_SEGMENT: (u64, u64) = (17, 103);
+    const UDP_GRO: (u64, u64) = (17, 104);
+    for heard in [false, true] {
+        let mut max = PLENTY;
+        // Once with room to spare, once with just enough.
+        for _ in 0..2 {
+            let (mut f, meter) = limited(&[], max);
+            let (from, to) = connected(&mut f, Kind::Udp);
+            // Sent, reported.
+            set(&mut f, from, SO_TIMESTAMPING, 0x12);
+            set(&mut f, from, UDP_SEGMENT, 100);
+            if heard {
+                set(&mut f, to, UDP_GRO, 1);
+            } else {
+                assert_eq!(f.ret(CLOSE, [to, 0, 0, 0, 0, 0]), 0);
+            }
+            assert_eq!(send(&mut f, from, 1000), 1000, "{heard}");
+            let stamp = receive_bytes(&mut f, from, 2000, MSG_ERRQUEUE);
+            assert!(stamp as i64 > 1000, "{heard} {max}");
+            // The stamp's room is free again.
+            let left = meter.used();
+            if max == PLENTY {
+                assert_eq!(send(&mut f, from, 1000) as i64 > 0, heard);
+                max = if heard {
+                    meter.used() - left
+                } else {
+                    // Of a packet alone.
+                    let (mut f, meter) = limited(&[], PLENTY);
+                    let (from, _to) = connected(&mut f, Kind::Udp);
+                    assert_eq!(send(&mut f, from, 1000), 1000);
+                    meter.used()
+                };
+            }
+        }
     }
 }
 

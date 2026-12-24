@@ -2253,7 +2253,10 @@ still follow 7.0 and are moving to master
   descriptor, and a change of the mode, owner or times, an open, `truncate`,
   `access` or an exec by a link in `/proc/self/fd` to a file that still has a
   name there. Such a call even reaches another file system's file mounted over
-  it that has the same path and inode number. This is being implemented.
+  it that has the same path and inode number. A change of the owner or times by
+  the link of a descriptor that holds a symbolic link itself
+  (`O_PATH | O_NOFOLLOW`) is `ENOENT` once that symbolic link is removed, where
+  Linux changes it. This is being implemented.
   `MNT_EXPIRE`'s mark is cleared by a lookup that ends on the mount and by
   the close of a file on it, but not by a lookup that only passes through
   it, as Linux's every `mntput` does.

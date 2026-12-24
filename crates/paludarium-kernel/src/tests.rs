@@ -11006,33 +11006,66 @@ mod io_uring {
     }
 
     /// A write to a file of `/proc` whose range leaves the user half is
-    /// refused whole, though it reads only the start, and at address 0 too.
+    /// refused whole, whatever its count, though it reads only the start of
+    /// it. One without a write says so first.
     #[test]
     fn a_write_to_a_file_of_proc_is_refused_when_its_range_leaves_the_user_half() {
         let mut f = fixture();
         let (path, text) = (DATA + 0x100, DATA + 0x200);
-        let efault = errno(Errno::EFAULT);
+        let beyond = u64::MAX << 47;
+        let ranges = [
+            (beyond, 0),
+            (beyond, 1),
+            (beyond, 1 << 62),
+            (text, 1 << 62),
+            (text, 1 << 63),
+            (text, u64::MAX),
+            (0, 1 << 62),
+            (0, u64::MAX),
+        ];
         f.mem.write(GuestAddr(text), b"1").unwrap();
-        for file in [
-            &b"/proc/self/comm\0"[..],
-            b"/proc/self/clear_refs\0",
-            b"/proc/uptime\0",
+        for (file, error) in [
+            ("/proc/self/autogroup", Errno::EFAULT),
+            ("/proc/self/clear_refs", Errno::EFAULT),
+            ("/proc/self/comm", Errno::EFAULT),
+            ("/proc/self/coredump_filter", Errno::EFAULT),
+            ("/proc/self/gid_map", Errno::EFAULT),
+            ("/proc/self/loginuid", Errno::EFAULT),
+            ("/proc/self/mem", Errno::EFAULT),
+            ("/proc/self/oom_adj", Errno::EFAULT),
+            ("/proc/self/oom_score_adj", Errno::EFAULT),
+            ("/proc/self/projid_map", Errno::EFAULT),
+            ("/proc/self/sched", Errno::EFAULT),
+            ("/proc/self/setgroups", Errno::EFAULT),
+            ("/proc/self/timens_offsets", Errno::EFAULT),
+            ("/proc/self/timerslack_ns", Errno::EFAULT),
+            ("/proc/self/uid_map", Errno::EFAULT),
+            ("/proc/uptime", Errno::EFAULT),
+            ("/proc/self/cmdline", Errno::EINVAL),
+            ("/proc/self/pagemap", Errno::EINVAL),
+            ("/proc/self/status", Errno::EINVAL),
         ] {
-            f.mem.write(GuestAddr(path), file).unwrap();
+            let name = format!("{file}\0");
+            f.mem.write(GuestAddr(path), name.as_bytes()).unwrap();
             let fd = f.ret(2, &[path, 1, 0]);
-            for count in [1 << 62, 1 << 63, u64::MAX] {
-                for at in [text, 0] {
-                    assert_eq!(f.ret(1, &[fd, at, count]), efault, "{file:?} {at:x}");
-                }
+            assert!(fd < 1 << 20, "{file} opens: {fd:x}");
+            for (at, count) in ranges {
+                let result = f.ret(1, &[fd, at, count]);
+                assert_eq!(result, errno(error), "{file} {at:x} {count:x}");
             }
         }
-        // One it has no operation for says so first.
-        f.mem
-            .write(GuestAddr(path), b"/proc/self/pagemap\0")
-            .unwrap();
-        let map = f.ret(2, &[path, 1, 0]);
-        assert_eq!(f.ret(1, &[map, text, 1 << 62]), errno(Errno::EINVAL));
-        // So does one with no read, whatever the range.
+        // No such write changes what the file holds, even one of no bytes.
+        f.mem.write(GuestAddr(path), b"/proc/self/comm\0").unwrap();
+        let comm = f.ret(2, &[path, 2, 0]);
+        f.mem.write(GuestAddr(text), b"kept").unwrap();
+        assert_eq!(f.ret(1, &[comm, text, 4]), 4);
+        assert_eq!(f.ret(1, &[comm, beyond, 0]), errno(Errno::EFAULT));
+        assert_eq!(f.ret(8, &[comm, 0, 0]), 0);
+        assert_eq!(f.ret(0, &[comm, text, 16]), 5);
+        let mut name = [0; 5];
+        f.mem.read(GuestAddr(text), &mut name).unwrap();
+        assert_eq!(&name, b"kept\n");
+        // One with no read says so, whatever the range.
         f.mem
             .write(GuestAddr(path), b"/proc/self/clear_refs\0")
             .unwrap();

@@ -309,6 +309,29 @@ static void beyond(int unused) {
         printf("\n");
         close(fd);
     }
+    /* Each kind that has a write, and three without one. */
+    static const char *files[] = {
+        "/proc/self/autogroup", "/proc/self/clear_refs", "/proc/self/comm", "/proc/self/coredump_filter",
+        "/proc/self/gid_map", "/proc/self/loginuid", "/proc/self/mem", "/proc/self/oom_adj",
+        "/proc/self/oom_score_adj", "/proc/self/projid_map", "/proc/self/sched", "/proc/self/setgroups",
+        "/proc/self/timens_offsets", "/proc/self/timerslack_ns", "/proc/self/uid_map", "/proc/uptime",
+        "/proc/self/cmdline", "/proc/self/pagemap", "/proc/self/status",
+    };
+    uint64_t start = (uintptr_t)page, outside = ~0ull << 47;
+    const uint64_t ranges[][2] = {
+        {outside, 0}, {outside, 1}, {outside, 1ull << 62}, {start, 1ull << 62}, {start, 1ull << 63},
+        {start, ~0ull}, {0, 1ull << 62}, {0, ~0ull},
+    };
+    for (unsigned i = 0; i < sizeof files / sizeof *files; i++) {
+        int fd = open(files[i], O_WRONLY);
+        printf("%s %s", files[i], fd < 0 ? "does not open" : "gives");
+        for (int range = 0; fd >= 0 && range < 8; range++)
+            printf(" %d", given(syscall(SYS_write, fd, ranges[range][0], ranges[range][1])));
+        printf("\n");
+        if (fd >= 0) close(fd);
+    }
+    shown("/proc/self/comm");
+    printf(" is the name still\n");
 }
 static int notes(int watch) {
     char events[1024];

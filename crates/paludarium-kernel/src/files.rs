@@ -5559,12 +5559,14 @@ pub(crate) const MAX_RW_COUNT: usize = 0x7fff_f000;
 /// (`EFAULT`) before the count is cut to [`MAX_RW_COUNT`], but after whether
 /// the file has a write at all. Asked here for a plain `write`
 /// ([`has_write_iter`]), which may read less than it is given
-/// ([`proc_write_reads`]) and so not meet the end.
+/// ([`proc_write_reads`]) and so not meet the end, or nothing at all.
 fn plain_write_range(file: &Arc<dyn FileHandle>, at: u64, count: u64) -> Result<(), Errno> {
-    if count <= MAX_RW_COUNT as u64 || has_write_iter(&**file) || cannot_write(file) {
-        return Ok(());
-    }
-    crate::sockets::access_ok_u64(at, count)
+    crate::sockets::access_ok_u64(at, count).or_else(|error| {
+        if has_write_iter(&**file) || cannot_write(file) {
+            return Ok(());
+        }
+        Err(error)
+    })
 }
 /// The file a positioned read or write uses, checked in the order of Linux's
 /// `ksys_pread64` and `ksys_pwrite64` since its 697f252a941c: the descriptor

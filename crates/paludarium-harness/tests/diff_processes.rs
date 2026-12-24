@@ -1084,6 +1084,8 @@ mod linux {
         // not full, where the CI runners' older kernel gives ENOBUFS for one
         // that does not fit beside what the buffer holds. As root, as the case above.
         netlink_dump_full_latest => ("netlink-dump-full-latest", "netlink-dump-full", root, latest),
+        // Makes network namespaces, which needs CAP_SYS_ADMIN.
+        netlink_full => ("netlink-full", "netlink-full", root),
         // Makes network namespaces, and its checks depend on CAP_SYS_ADMIN.
         netlink_link_netns => ("netlink-link-netns", "netlink-options", root),
         // Makes network namespaces, and its checks depend on CAP_SYS_ADMIN.

@@ -618,6 +618,61 @@ struct State {
     unicasts: Vec<(Arc<NetlinkSocket>, Vec<u8>)>,
 }
 
+/// What a socket is given.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Given {
+    /// The kernel's answer to a request of this socket's.
+    Answer,
+    /// Its answer to a request of a socket in another namespace, which this
+    /// one gets for having the same port in the namespace asked of.
+    AnswerForAnother,
+    /// The kernel's notification to the members of a group.
+    Notice,
+    /// The next part of a dump this socket asked for.
+    Dump,
+    /// What another socket sends.
+    Message,
+}
+
+/// What a socket has no room in for what it is given.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Lacks {
+    /// Its receive buffer, or it is congested, as Linux has it.
+    Buffer,
+    /// The memory limit, which Linux has not: whoever would wait for ever
+    /// for what is lost is told, whatever is set.
+    Memory,
+}
+
+/// Who is told of what a socket has no room for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Told {
+    Nobody,
+    /// The socket itself, by an `ENOBUFS` of its next receive.
+    Receiver,
+    /// Whoever sent it, or asked for it.
+    Sender(Errno),
+}
+
+impl Given {
+    /// Who is told where there is no room for this, with `silent` for a
+    /// socket with `NETLINK_NO_ENOBUFS`: the one place that says so.
+    fn refused(self, lacks: Lacks, silent: bool) -> Told {
+        match (self, lacks) {
+            // Its sender waits, or gives it.
+            (Self::Message, Lacks::Buffer) => Told::Sender(Errno::EAGAIN),
+            // No receive here need make any memory, so a wait could be for
+            // ever.
+            (Self::Message, Lacks::Memory) => Told::Sender(Errno::ENOMEM),
+            // Not the socket it goes to, which did not ask.
+            (Self::AnswerForAnother, Lacks::Memory) => Told::Sender(ENOBUFS),
+            (Self::Answer | Self::Dump, Lacks::Memory) => Told::Receiver,
+            _ if silent => Told::Nobody,
+            _ => Told::Receiver,
+        }
+    }
+}
+
 /// An `AF_NETLINK` socket of `NETLINK_ROUTE`, `NETLINK_SOCK_DIAG` or
 /// `NETLINK_GENERIC`.
 pub(crate) struct NetlinkSocket {
@@ -872,20 +927,28 @@ impl NetlinkSocket {
         self.bind_port(s, 0, pid)?;
         Ok(s.port.unwrap_or(0))
     }
-    /// Queues a datagram for this socket, as `netlink_attachskb`: one that
-    /// finds the receive buffer full, or the socket congested, is dropped
-    /// (`netlink_overrun`), and the first such one gives `ENOBUFS` for the
-    /// next receive and holds the socket congested until it is emptied,
-    /// unless the socket has `NETLINK_NO_ENOBUFS`. An answer (of no group)
-    /// that the memory limit alone refuses gives the `ENOBUFS` even then:
-    /// whoever asked would wait for it for ever.
-    fn deliver(&self, s: &mut State, from: u32, group: u32, bytes: Vec<u8>) {
-        self.offer(s, (from, group, bytes), None);
+    /// Queues the kernel's answer to a request of this socket's.
+    fn answer(&self, s: &mut State, bytes: Vec<u8>) {
+        let _ = self.give(
+            s,
+            Given::Answer,
+            (0, 0),
+            bytes,
+            None,
+            ScmCredentials::default(),
+        );
     }
-    /// [`Self::deliver`] of a notification of the namespace this one's
-    /// numbers `nsid`.
-    fn deliver_from_peer(&self, s: &mut State, group: u32, bytes: Vec<u8>, nsid: i32) {
-        self.offer(s, (0, group, bytes), Some(nsid));
+    /// Queues a notification of `group`, of the namespace this one's
+    /// numbers `nsid` when it is another's.
+    fn notify(&self, s: &mut State, group: u32, bytes: Vec<u8>, nsid: Option<i32>) {
+        let _ = self.give(
+            s,
+            Given::Notice,
+            (0, group),
+            bytes,
+            nsid,
+            ScmCredentials::default(),
+        );
     }
     /// Gives this socket, a member of their groups, the notifications
     /// filling an answer told, before the answer, as Linux's
@@ -895,7 +958,7 @@ impl NetlinkSocket {
         for notice in &mut told {
             if notice.to.is_none() && notice.origin != port {
                 if s.groups & (1u64 << (notice.group - 1)) != 0 {
-                    self.deliver(s, 0, notice.group, notice.bytes.clone());
+                    self.notify(s, notice.group, notice.bytes.clone(), None);
                 }
                 notice.heard = true;
             }
@@ -922,66 +985,61 @@ impl NetlinkSocket {
         let part = (!full)
             .then(|| fits(s.longest_read.max(LEAST_DUMP_PART)).or_else(|| fits(LEAST_DUMP_PART)))
             .flatten();
-        if full {
-            if s.no_enobufs {
-                return;
-            }
-            s.error = Some(ENOBUFS);
-        } else if let Some((part, held)) = part {
+        let lacks = if let Some((part, held)) = part {
             let bytes = part.take(s);
             Self::push(s, (0, 0), bytes, None, ScmCredentials::default(), held);
+            None
+        } else if full {
+            Some(Lacks::Buffer)
         } else if s.queue.is_empty() {
             s.rest = VecDeque::new();
             s.done = None;
-            s.error = Some(ENOBUFS);
+            Some(Lacks::Memory)
         } else {
             return;
-        }
-        s.arrivals += 1;
-        self.hub.changed();
-    }
-    fn offer(&self, s: &mut State, (from, group, bytes): (u32, u32, Vec<u8>), nsid: Option<i32>) {
-        let held = self.hub.hold(crate::skb::truesize(bytes.len()));
-        match held {
-            Some(held) if !Self::full(s) && !s.congested => Self::push(
-                s,
-                (from, group),
-                bytes,
-                nsid,
-                ScmCredentials::default(),
-                held,
-            ),
-            // One the memory limit alone refused, with nothing queued, holds
-            // up none after it: no receive would empty the queue again.
-            _ if !s.congested && !s.no_enobufs => {
-                s.congested = !s.queue.is_empty() || Self::full(s);
-                s.error = Some(ENOBUFS);
+        };
+        if let Some(lacks) = lacks {
+            if Given::Dump.refused(lacks, s.no_enobufs) != Told::Receiver {
+                return;
             }
-            None if group == 0 && !s.congested && !Self::full(s) => s.error = Some(ENOBUFS),
-            _ => {}
+            s.error = Some(ENOBUFS);
         }
         s.arrivals += 1;
         self.hub.changed();
     }
-    /// Queues a datagram another socket sends: one that finds the receive
-    /// buffer full or the socket congested is left to its sender, which
-    /// waits or gives `EAGAIN`, and changes nothing here
-    /// (`netlink_attachskb` with a user socket). One the memory limit has no
-    /// room for is `ENOMEM` at once: no receive here need make any, so its
-    /// sender could wait for ever.
-    fn offer_from_user(
+    /// Queues a datagram for this socket, as `netlink_attachskb`, from the
+    /// port and to the group of `route`: one that finds the receive buffer
+    /// full, or the socket congested, or no memory, is lost, and
+    /// [`Given::refused`] says who is told. An `ENOBUFS` for a full buffer
+    /// holds the socket congested until it is emptied (`netlink_overrun`),
+    /// which tells of no other loss till then. An error is for whoever sent
+    /// it or asked for it, and nothing changes here then.
+    fn give(
         &self,
         s: &mut State,
-        (from, group): (u32, u32),
-        bytes: &[u8],
+        given: Given,
+        route: (u32, u32),
+        bytes: impl AsRef<[u8]> + Into<Vec<u8>>,
+        nsid: Option<i32>,
         credentials: ScmCredentials,
     ) -> Result<(), Errno> {
-        if Self::full(s) || s.congested {
-            return Err(Errno::EAGAIN);
+        let held = if Self::full(s) || s.congested {
+            Err(Lacks::Buffer)
+        } else {
+            let size = crate::skb::truesize(bytes.as_ref().len());
+            self.hub.hold(size).ok_or(Lacks::Memory)
+        };
+        match held {
+            Ok(held) => Self::push(s, route, bytes.into(), nsid, credentials, held),
+            Err(lacks) => match given.refused(lacks, s.no_enobufs) {
+                Told::Sender(e) => return Err(e),
+                Told::Receiver if !s.congested => {
+                    s.congested = lacks == Lacks::Buffer;
+                    s.error = Some(ENOBUFS);
+                }
+                Told::Receiver | Told::Nobody => {}
+            },
         }
-        let size = crate::skb::truesize(bytes.len());
-        let held = self.hub.hold(size).ok_or(Errno::ENOMEM)?;
-        Self::push(s, (from, group), bytes.to_vec(), None, credentials, held);
         s.arrivals += 1;
         self.hub.changed();
         Ok(())
@@ -1157,7 +1215,15 @@ impl NetlinkSocket {
             // `netlink_attachskb` from a user socket: no room, or a
             // congested socket, is `EAGAIN` for the sender to wait on, and
             // only the kernel's own messages overrun a socket.
-            target.offer_from_user(&mut t, (port, group), bytes, sender.credentials)?;
+            let route = (port, group);
+            target.give(
+                &mut t,
+                Given::Message,
+                route,
+                bytes,
+                None,
+                sender.credentials,
+            )?;
             return Ok(bytes.len());
         }
         let mut notices = Vec::new();
@@ -1166,7 +1232,16 @@ impl NetlinkSocket {
         drop(s);
         for (socket, bytes) in unicasts {
             let mut t = socket.lock();
-            socket.deliver(&mut t, 0, 0, bytes);
+            let credentials = ScmCredentials::default();
+            let given = Given::AnswerForAnother;
+            let told = socket.give(&mut t, given, (0, 0), bytes, None, credentials);
+            drop(t);
+            if let Err(e) = told {
+                let mut s = self.lock();
+                s.error = Some(e);
+                s.arrivals += 1;
+                self.hub.changed();
+            }
         }
         broadcast(&self.network, notices, Some(self));
         // What a namespace that went meanwhile told, which the requester
@@ -1203,7 +1278,7 @@ impl NetlinkSocket {
                 let expired = told(self.network.expire(now), 0, 0, false, false, now);
                 for notice in &expired {
                     if s.groups & (1u64 << (notice.group - 1)) != 0 {
-                        self.deliver(s, 0, notice.group, notice.bytes.clone());
+                        self.notify(s, notice.group, notice.bytes.clone(), None);
                     }
                 }
                 notices.extend(expired);
@@ -1237,7 +1312,7 @@ impl NetlinkSocket {
                         continue;
                     }
                     match &notice.to {
-                        None => self.deliver(s, 0, notice.group, notice.bytes.clone()),
+                        None => self.notify(s, notice.group, notice.bytes.clone(), None),
                         // Another namespace's, as `do_one_broadcast` gives
                         // it a socket with `NETLINK_LISTEN_ALL_NSID` here.
                         Some(other) => {
@@ -1245,7 +1320,7 @@ impl NetlinkSocket {
                                 && s.listen_all_nsid
                                 && self.opener.capable_in(CAP_NET_BROADCAST, other.owner())
                             {
-                                self.deliver_from_peer(s, notice.group, notice.bytes.clone(), id);
+                                self.notify(s, notice.group, notice.bytes.clone(), Some(id));
                             }
                         }
                     }
@@ -1259,13 +1334,13 @@ impl NetlinkSocket {
                 Ok(false) => {
                     let report = s.ext_ack.then(extack::take);
                     let ack = acknowledgement(message, &header, port, 0, true, report.as_ref());
-                    self.deliver(s, 0, 0, ack);
+                    self.answer(s, ack);
                 }
                 Err(e) => {
                     let report = s.ext_ack.then(extack::take);
                     let ack =
                         acknowledgement(message, &header, port, e.0, s.cap_ack, report.as_ref());
-                    self.deliver(s, 0, 0, ack);
+                    self.answer(s, ack);
                 }
             }
             bytes = &bytes[align(len).min(bytes.len())..];
@@ -1466,7 +1541,7 @@ impl NetlinkSocket {
                             .ok_or(ECONNREFUSED)?;
                         s.unicasts.push((socket, reply));
                     }
-                    _ => self.deliver(s, 0, 0, reply),
+                    _ => self.answer(s, reply),
                 }
                 Ok(false)
             }
@@ -1480,7 +1555,7 @@ impl NetlinkSocket {
                     (sender.uid, sender.cpu),
                     now,
                 )?;
-                self.deliver(s, 0, 0, reply);
+                self.answer(s, reply);
                 Ok(false)
             }
             RTM_NEWADDR | RTM_DELADDR if matches!(family, AF_INET | AF_INET6) => {
@@ -1490,7 +1565,7 @@ impl NetlinkSocket {
                 if echo {
                     // `nlmsg_notify`'s own copy of an IPv4 address's.
                     for notice in told.iter().filter(|n| n.origin == port && port != 0) {
-                        self.deliver(s, 0, 0, notice.bytes.clone());
+                        self.answer(s, notice.bytes.clone());
                     }
                 }
                 notices.extend(told);
@@ -1509,7 +1584,7 @@ impl NetlinkSocket {
                     bytes: mctp_address(eid, header.kind, 0, header.seq, port),
                 };
                 if echo && port != 0 {
-                    self.deliver(s, 0, 0, notice.bytes.clone());
+                    self.answer(s, notice.bytes.clone());
                 }
                 notices.push(notice);
                 Ok(false)
@@ -1533,7 +1608,7 @@ impl NetlinkSocket {
                 let told = told(events, header.seq, port, echo, true, now);
                 if echo {
                     for notice in told.iter().filter(|n| n.origin == port && port != 0) {
-                        self.deliver(s, 0, 0, notice.bytes.clone());
+                        self.answer(s, notice.bytes.clone());
                     }
                 }
                 notices.extend(told);
@@ -1552,14 +1627,14 @@ impl NetlinkSocket {
             // `neigh_get`, which a bridge's (`rtnl_fdb_get`) takes the place of.
             RTM_GETNEIGH if family != AF_BRIDGE => {
                 let reply = neighbour_get(&self.network, payload, (header.seq, port), now)?;
-                self.deliver(s, 0, 0, reply);
+                self.answer(s, reply);
                 Ok(false)
             }
             nsid::RTM_NEWNSID => {
                 let echo = header.flags & NLM_F_ECHO != 0;
                 let notice = nsid::new_id(&self.network, header, payload, port, echo)?;
                 if echo && port != 0 {
-                    self.deliver(s, 0, 0, notice.bytes.clone());
+                    self.answer(s, notice.bytes.clone());
                 }
                 notices.push(notice);
                 Ok(false)
@@ -1567,7 +1642,7 @@ impl NetlinkSocket {
             nsid::RTM_GETNSID => {
                 let reply =
                     nsid::get_id(&self.network, &self.opener, header, payload, port, s.strict)?;
-                self.deliver(s, 0, 0, reply);
+                self.answer(s, reply);
                 Ok(false)
             }
             RTM_GETLINK => {
@@ -1594,7 +1669,7 @@ impl NetlinkSocket {
                     Some((id, _)) => with_link_netnsid(reply, mask, *id),
                     None => reply,
                 };
-                self.deliver(s, 0, 0, reply);
+                self.answer(s, reply);
                 Ok(false)
             }
             RTM_DELLINK => self.delete_link(payload, notices),
@@ -7307,7 +7382,7 @@ fn notify(network: &Network, notices: Vec<Notice>, except: Option<&NetlinkSocket
             }
             let mut s = socket.lock();
             if s.groups & bit != 0 && s.port.unwrap_or(0) != notice.origin {
-                socket.deliver(&mut s, 0, notice.group, notice.bytes.clone());
+                socket.notify(&mut s, notice.group, notice.bytes.clone(), None);
             }
         }
         for (id, listening) in &peers {
@@ -7318,7 +7393,7 @@ fn notify(network: &Network, notices: Vec<Notice>, except: Option<&NetlinkSocket
                 let mut s = socket.lock();
                 if s.listen_all_nsid && s.groups & bit != 0 && s.port.unwrap_or(0) != notice.origin
                 {
-                    socket.deliver_from_peer(&mut s, notice.group, notice.bytes.clone(), *id);
+                    socket.notify(&mut s, notice.group, notice.bytes.clone(), Some(*id));
                 }
             }
         }

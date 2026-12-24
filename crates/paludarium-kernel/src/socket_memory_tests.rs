@@ -590,33 +590,141 @@ fn a_dump_comes_or_its_reader_is_told_whatever_held_it_up() {
     }
 }
 
-/// NETLINK_NO_ENOBUFS leaves out the notifications that were lost, not an
-/// answer: whoever asked would wait for it.
+/// What a socket is given, for want of memory or of room in its receive
+/// buffer, with NETLINK_NO_ENOBUFS or not: whether the next receive of the
+/// socket it goes to tells of the loss, whether that of the one that asked
+/// does, where that is another, and what the send gives.
 #[test]
-fn an_answer_the_memory_limit_has_no_room_for_is_told_of_whatever_the_socket_has_set() {
-    for silent in [false, true] {
+fn whoever_would_wait_for_what_a_netlink_socket_has_no_room_for_is_told() {
+    const FULL: u64 = (-11i64) as u64;
+    const NO_MEMORY: u64 = (-12i64) as u64;
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum Given {
+        Answer,
+        AnswerForAnother,
+        Notice,
+        Dump,
+        Message,
+    }
+    use Given::*;
+    let table = [
+        // Given, memory short (or the buffer), silent, the receiver told,
+        // whoever asked told, the send's error.
+        (Answer, true, false, true, false, None),
+        (Answer, true, true, true, false, None),
+        (Answer, false, false, true, false, None),
+        (Answer, false, true, false, false, None),
+        (AnswerForAnother, true, false, false, true, None),
+        (AnswerForAnother, true, true, false, true, None),
+        (AnswerForAnother, false, false, true, false, None),
+        (AnswerForAnother, false, true, false, false, None),
+        (Notice, true, false, true, false, None),
+        (Notice, true, true, false, false, None),
+        (Notice, false, false, true, false, None),
+        (Notice, false, true, false, false, None),
+        (Dump, true, false, true, false, None),
+        (Dump, true, true, true, false, None),
+        (Dump, false, false, true, false, None),
+        (Dump, false, true, false, false, None),
+        (Message, true, false, false, false, Some(NO_MEMORY)),
+        (Message, true, true, false, false, Some(NO_MEMORY)),
+        (Message, false, false, false, false, Some(FULL)),
+        (Message, false, true, false, false, Some(FULL)),
+    ];
+    for row in table {
+        let (given, memory, silent, receiver, asker, error) = row;
         let (mut f, meter) = limited(&[], 60_000);
-        let sockets = [0, 1].map(|_| {
+        // One of port 77 here, and in the namespace made next another.
+        let open = |f: &mut Fixture, port: u8, groups: u8, silent: bool| {
             let fd = f.ret(41, [16, 3 | NONBLOCK, 0, 0, 0, 0]);
+            let mut name = [0; 12];
+            (name[0], name[4], name[8]) = (16, port, groups);
+            f.mem.write(GuestAddr(DATA + 0x100), &name).unwrap();
+            assert_eq!(f.ret(49, [fd, DATA + 0x100, 12, 0, 0, 0]), 0);
             let at = GuestAddr(DATA + 0x80);
             f.mem.write(at, &u32::from(silent).to_le_bytes()).unwrap();
             assert_eq!(f.ret(54, [fd, 270, 5, DATA + 0x80, 4, 0]), 0);
             fd
-        });
-        let [fd, listener] = sockets;
-        // RTMGRP_LINK.
+        };
+        let there = open(&mut f, 77, 0, silent);
+        f.mem
+            .write(GuestAddr(DATA), b"/proc/self/ns/net\0")
+            .unwrap();
+        let ns = f.ret(257, [-100i64 as u64, DATA, 0, 0, 0, 0]);
+        assert_eq!(f.ret(272, [0x4000_0000, 0, 0, 0, 0, 0]), 0);
+        // The one that asks has the option the other way round where it is
+        // not the receiver.
+        let another = given == AnswerForAnother;
+        let here = open(&mut f, 77, u8::from(given == Notice), silent != another);
+        let other = open(&mut f, 78, 0, false);
+        let ask = |f: &mut Fixture, fd, kind, flags, payload: &[u8]| {
+            let len = netlink_request(f, DATA + 0x1000, kind, flags, 1, payload);
+            assert_eq!(send(f, fd, len), len, "{row:?}");
+        };
+        // RTM_NEWNSID: NETNSA_NSID of 5 for the NETNSA_FD.
+        let id = [0, 8 | 1 << 16, 5, 8 | 3 << 16, ns as u32];
+        ask(&mut f, other, 88, 1, &id.map(u32::to_le_bytes).concat());
+        assert_eq!(ends(&mut f, other), (false, false), "{row:?}");
+        let (from, to) = if another { (here, there) } else { (here, here) };
+        let file = f.kernel.files.descriptor(to).unwrap().file;
+        let socket = crate::netlink::of(&file).unwrap();
+        let (_, size) = int_option(&mut f, to, 1, 8);
+        let give = |f: &mut Fixture| match given {
+            // RTM_GETLINK of the first device.
+            Answer => ask(
+                f,
+                from,
+                18,
+                1,
+                &[0u32, 1, 0, 0].map(u32::to_le_bytes).concat(),
+            ),
+            // RTM_GETADDR of ::1, there (IFA_ADDRESS, IFA_TARGET_NETNSID).
+            AnswerForAnother => {
+                let asked = [10, 0, 20 | 1 << 16, 0, 0, 0, 1 << 24, 8 | 10 << 16, 5];
+                ask(f, from, 22, 1, &asked.map(u32::to_le_bytes).concat());
+            }
+            // The loopback device goes up.
+            Notice => ask(
+                f,
+                other,
+                16,
+                1,
+                &[0u32, 1, 1, 1].map(u32::to_le_bytes).concat(),
+            ),
+            Dump => ask(f, from, 18, 0x301, &[0; 16]),
+            Message => {
+                let mut name = [0; 12];
+                (name[0], name[4]) = (16, 77);
+                f.mem.write(GuestAddr(DATA + 0x100), &name).unwrap();
+                let sent = f.ret(SENDTO, [other, DATA + 0x1000, 100, 0, DATA + 0x100, 12]);
+                assert_eq!(sent, error.unwrap_or(100), "{row:?}");
+            }
+        };
+        let holder = memory.then(|| filled(&mut f, &meter));
+        if !memory {
+            assert!(socket.charge(size as usize), "{row:?}");
+        }
+        give(&mut f);
+        assert_eq!(ends(&mut f, to), (false, receiver), "{row:?}");
+        if another {
+            assert_eq!(ends(&mut f, from), (false, asker), "{row:?}");
+        }
+        // With room again a message comes, whatever was lost before it.
+        while let Some(holder) = holder
+            && receive_bytes(&mut f, holder, 0x1000, 0) as i64 > 0
+        {}
+        if !memory {
+            socket.uncharge(size as usize);
+        }
         let mut name = [0; 12];
-        name[0] = 16;
-        name[8] = 1;
+        (name[0], name[4]) = (16, 77);
         f.mem.write(GuestAddr(DATA + 0x100), &name).unwrap();
-        assert_eq!(f.ret(49, [listener, DATA + 0x100, 12, 0, 0, 0]), 0);
-        filled(&mut f, &meter);
-        // The loopback device, up so far, goes down, with NLM_F_ACK.
-        let down = [0u32, 1, 0, 1].map(u32::to_le_bytes).concat();
-        let len = netlink_request(&f, DATA + 0x1000, 16, 5, 1, &down);
-        assert_eq!(send(&mut f, fd, len), len);
-        assert_eq!(ends(&mut f, fd), (false, true), "{silent}");
-        assert_eq!(ends(&mut f, listener), (false, !silent), "{silent}");
+        // From itself, which is in the namespace it is in.
+        let sent = f.ret(SENDTO, [to, DATA + 0x1000, 100, 0, DATA + 0x100, 12]);
+        assert_eq!(sent, 100, "{row:?}");
+        assert_eq!(receive_bytes(&mut f, to, 0x1000, 0), 100, "{row:?}");
+        ends(&mut f, to);
+        assert_eq!(meter.used(), 0, "{row:?}");
     }
 }
 

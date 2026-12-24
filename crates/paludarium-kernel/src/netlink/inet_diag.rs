@@ -234,7 +234,7 @@ impl NetlinkSocket {
             }
             let entry = self.exact(&request)?;
             let reply = self.inet_message(&entry, &request, header, port, 0, sender.admin);
-            self.deliver(s, 0, 0, reply);
+            self.answer(s, reply);
             return Ok(false);
         }
         // `inet_diag_dump_start`.

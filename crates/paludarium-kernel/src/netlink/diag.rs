@@ -146,7 +146,7 @@ impl NetlinkSocket {
             return Err(ESTALE);
         }
         let reply = self.unix_message(&diag, &request, header.seq, port, 0);
-        self.deliver(s, 0, 0, reply);
+        self.answer(s, reply);
         Ok(false)
     }
     /// A socket's `unix_diag_msg`, as `sk_diag_fill` makes it: its type,

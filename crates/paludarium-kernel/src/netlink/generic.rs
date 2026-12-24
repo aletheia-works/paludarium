@@ -152,7 +152,7 @@ impl NetlinkSocket {
                 }
                 found?;
                 let reply = family(header.seq, port, 0);
-                self.deliver(s, 0, 0, reply);
+                self.answer(s, reply);
                 Ok(false)
             }
             // `__netlink_dump_start` finds a dump running before

@@ -17,9 +17,7 @@ const PLENTY: u64 = 1 << 30;
 enum Kind {
     Unix(u64),
     Udp,
-    Tcp,
 }
-/// Those whose bytes count: not TCP yet.
 const KINDS: [Kind; 4] = [Kind::Unix(1), Kind::Unix(2), Kind::Unix(5), Kind::Udp];
 
 fn limited(allow: &[&str], max: u64) -> (Fixture, Arc<MemoryMeter>) {
@@ -41,14 +39,6 @@ fn connected(f: &mut Fixture, kind: Kind) -> (u64, u64) {
             let port = u16::from_be_bytes([name[2], name[3]]);
             inet_address(f, DATA + 0x100, [127, 0, 0, 1], port);
             assert_eq!(f.ret(42, [from, DATA + 0x100, 16, 0, 0, 0]), 0);
-            (from, to)
-        }
-        Kind::Tcp => {
-            let (listener, port) = loopback_listener(f, 5);
-            let from = loopback_client(f, port);
-            let to = f.ret(288, [listener, 0, 0, NONBLOCK, 0, 0]);
-            assert_eq!(f.ret(CLOSE, [listener, 0, 0, 0, 0, 0]), 0);
-            assert_eq!(f.ret(72, [from, 4, NONBLOCK, 0, 0, 0]), 0);
             (from, to)
         }
     }
@@ -950,7 +940,7 @@ fn heard(t: &mut Waiting) -> u64 {
     to
 }
 /// The neighbour ending in 9 is B, of which `to` is a socket; `other` is one
-/// of A's that sent nothing.
+/// of A's.
 fn resolves(t: &mut Waiting, other: u64, to: u64) {
     let mac = {
         let network = t.network(to);
@@ -960,38 +950,11 @@ fn resolves(t: &mut Waiting, other: u64, to: u64) {
     };
     t.resolves_to(other, 9, mac, true);
 }
-/// A datagram that waited goes without its stamps where they take more than
-/// they did as it began to wait, and that does not fit: nobody sends it now.
-#[test]
-fn a_datagram_that_waited_goes_without_stamps_that_do_not_fit() {
-    let mut t = Waiting::new(false);
-    let meter = Arc::new(MemoryMeter::new(PLENTY));
-    t.f.kernel.count_sockets(Arc::clone(&meter));
-    let to = heard(&mut t);
-    let from = t.f.ret(41, [2, 2 | NONBLOCK, 0, 0, 0, 0]);
-    let other = t.f.ret(41, [2, 2 | NONBLOCK, 0, 0, 0, 0]);
-    // Scheduled and sent, reported, without the packet, and then with it.
-    set(&mut t.f, from, SO_TIMESTAMPING, 0x912);
-    let size = t.name(9);
-    let sent = [from, DATA + 0x1000, 1000, 0, DATA + 0x200, size];
-    assert_eq!(t.f.ret(SENDTO, sent), 1000);
-    set(&mut t.f, from, SO_TIMESTAMPING, 0x112);
-    t.has(&[10, 0, 0, 9]);
-    let rest = PLENTY - meter.used() - crate::skb::truesize(36) as u64;
-    assert!(meter.take(rest));
-    resolves(&mut t, other, to);
-    assert_eq!(receive_bytes(&mut t.f, to, 1000, 0), 1000);
-    let none = receive_bytes(&mut t.f, from, 4000, MSG_ERRQUEUE);
-    assert_eq!(none, Errno::EAGAIN.to_syscall_return());
-    assert_eq!(meter.used(), rest);
-}
-
 /// A datagram counts while it waits for its neighbour, and then where it
-/// comes to, not at both at once; also when its socket has closed. The stamps
-/// it asks for find room beside it as it goes, though not a byte more is free.
+/// comes to, not at both at once; also when its socket has closed.
 #[test]
 fn a_datagram_counts_as_it_waits_for_its_neighbour() {
-    for (closed, stamped) in [(false, false), (true, false), (false, true), (true, true)] {
+    for closed in [false, true] {
         for len in [1, 1000, 3000] {
             // Once with room to spare, once with just enough.
             let mut max = PLENTY;
@@ -1001,16 +964,12 @@ fn a_datagram_counts_as_it_waits_for_its_neighbour() {
                 t.f.kernel.count_sockets(Arc::clone(&meter));
                 let to = heard(&mut t);
                 let from = t.f.ret(41, [2, 2, 0, 0, 0, 0]);
-                if stamped {
-                    // Scheduled and sent, reported.
-                    set(&mut t.f, from, SO_TIMESTAMPING, 0x112);
-                }
                 let other = t.f.ret(41, [2, 2, 0, 0, 0, 0]);
                 let size = t.name(9);
                 let sent = [from, DATA + 0x1000, len, 0, DATA + 0x200, size];
                 assert_eq!(t.f.ret(SENDTO, sent), len);
                 let waiting = meter.used();
-                assert!(waiting >= len, "{closed} {stamped} {len}: {waiting}");
+                assert!(waiting >= len, "{closed} {len}: {waiting}");
                 if closed {
                     assert_eq!(t.f.ret(CLOSE, [from, 0, 0, 0, 0, 0]), 0);
                     assert_eq!(meter.used(), waiting);
@@ -1020,21 +979,8 @@ fn a_datagram_counts_as_it_waits_for_its_neighbour() {
                 let none = receive_bytes(&mut t.f, to, len, 0);
                 assert_eq!(none, Errno::EAGAIN.to_syscall_return());
                 resolves(&mut t, other, to);
-                assert!(
-                    meter.used() >= len,
-                    "{closed} {stamped} {len}: {}",
-                    meter.used()
-                );
-                assert_eq!(
-                    receive_bytes(&mut t.f, to, len, 0),
-                    len,
-                    "{closed} {stamped} {len}"
-                );
-                for _ in 0..if stamped && !closed { 2 } else { 0 } {
-                    let stamp = receive_bytes(&mut t.f, from, 4000, MSG_ERRQUEUE);
-                    assert!(stamp > len.min(1500), "{len}: {}", stamp as i64);
-                    assert!(stamp < 4000, "{len}: {}", stamp as i64);
-                }
+                assert!(meter.used() >= len, "{closed} {len}: {}", meter.used());
+                assert_eq!(receive_bytes(&mut t.f, to, len, 0), len, "{closed} {len}");
                 assert_eq!(meter.used(), 0);
                 // And for the answer to each netlink request on the way, an
                 // acknowledgement of 36 bytes.
@@ -1117,196 +1063,361 @@ fn fragments_dropped_as_they_wait_count_no_more() {
     assert!(cut > 0);
 }
 
-/// Nor do the stamps of a datagram whose first fragment was dropped, as none
-/// is made any more.
-#[test]
-fn a_datagram_that_lost_its_first_fragment_counts_no_stamps() {
-    let waiting = |stamped: bool| {
-        let mut t = Waiting::new(false);
-        let (from, meter) = waits(&mut t, 3000);
-        let one = meter.used();
-        if stamped {
-            set(&mut t.f, from, SO_TIMESTAMPING, 0x112);
-        }
-        let mut counts = Vec::new();
-        for _ in 0..100 {
-            let before = meter.used();
-            let size = t.name(9);
-            let sent = [from, DATA + 0x1000, 3000, 0, DATA + 0x200, size];
-            assert_eq!(t.f.ret(SENDTO, sent), 3000);
-            counts.push(meter.used().wrapping_sub(before));
-        }
-        assert_eq!(t.network(from).bytes_past_lost(), [0]);
-        (one, counts[0], meter.used())
+/// The internet socket `fd` is.
+fn internet<R>(f: &Fixture, fd: u64, of: impl FnOnce(&crate::inet::InetSocket) -> R) -> R {
+    let file = f.kernel.files.descriptor(fd).unwrap().file;
+    of(crate::inet::of(&file).unwrap())
+}
+const SO_RCVBUF: (u64, u64) = (1, 8);
+/// How a stamped datagram goes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Path {
+    Loopback,
+    /// To a port nobody has.
+    Nobody,
+    Veth,
+    /// To a port nobody has across the pair.
+    VethNobody,
+    /// Once its neighbour resolves.
+    Waiting,
+}
+/// What happens as it waits.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Meanwhile {
+    Nothing,
+    /// The stamps are to hold no packet (`SOF_TIMESTAMPING_OPT_TSONLY`).
+    Alone,
+    /// Nor were they as it was sent, but now they are.
+    Whole,
+    Closes,
+}
+/// What came of a send of 1000 bytes: whether its process ended, how many
+/// bytes the receiver's buffer and the sender's hold and the memory limit
+/// counts, and how many errors the sender was told of.
+#[derive(Debug, PartialEq, Eq)]
+struct Came {
+    ended: bool,
+    there: usize,
+    here: usize,
+    counted: u64,
+    told: u64,
+}
+/// Sends a datagram that asks for two stamps by `path`, with room for `room`
+/// bytes in the memory limit as it comes to its receiver, and `SO_RCVBUF`
+/// set to `buffer`.
+fn stamped(path: Path, room: u64, buffer: u32, meanwhile: Meanwhile) -> Came {
+    let mut t = Waiting::new(false);
+    let meter = Arc::new(MemoryMeter::new(PLENTY));
+    t.f.kernel.count_sockets(Arc::clone(&meter));
+    let (from, to) = if matches!(path, Path::Loopback | Path::Nobody) {
+        connected(&mut t.f, Kind::Udp)
+    } else {
+        let to = heard(&mut t);
+        (t.f.ret(41, [2, 2 | NONBLOCK, 0, 0, 0, 0]), to)
     };
-    let (one, _, plain) = waiting(false);
-    let (_, first, stamped) = waiting(true);
-    let stamps = first - one;
-    assert!(stamps > 2 * 1500, "{stamps}");
-    assert_eq!(stamped - plain, plain / one * stamps);
+    let other = t.f.ret(41, [2, 2 | NONBLOCK, 0, 0, 0, 0]);
+    let mut sent = [from, DATA + 0x1000, 1000, 0, 0, 0];
+    let across = matches!(path, Path::Veth | Path::VethNobody);
+    if across || path == Path::Waiting {
+        if across {
+            t.has(&[10, 0, 0, 9]);
+        }
+        let size = t.name(9);
+        sent[4..].copy_from_slice(&[DATA + 0x200, size]);
+    }
+    if across {
+        // The neighbour resolves with the first.
+        assert_eq!(t.f.ret(SENDTO, sent), 1000);
+        assert_eq!(receive_bytes(&mut t.f, to, 1000, 0), 1000);
+    }
+    let nobody = matches!(path, Path::Nobody | Path::VethNobody);
+    if nobody {
+        assert_eq!(t.f.ret(CLOSE, [to, 0, 0, 0, 0, 0]), 0);
+    }
+    // Scheduled and sent, reported.
+    let alone = |alone: bool| if alone { 0x912 } else { 0x112 };
+    let first = alone(meanwhile == Meanwhile::Whole);
+    set(&mut t.f, from, SO_TIMESTAMPING, first);
+    set(&mut t.f, from, SO_RCVBUF, buffer);
+    assert_eq!(meter.used(), 0);
+    let mut ended = false;
+    let socket = {
+        let file = t.f.kernel.files.descriptor(from).unwrap().file;
+        move |of: fn(&crate::inet::InetSocket) -> u64| of(crate::inet::of(&file).unwrap())
+    };
+    if path == Path::Waiting {
+        assert_eq!(t.f.ret(SENDTO, sent), 1000);
+        assert_eq!(meter.used(), truesize(1000));
+        t.has(&[10, 0, 0, 9]);
+        let now = alone(meanwhile == Meanwhile::Alone);
+        set(&mut t.f, from, SO_TIMESTAMPING, now);
+        let told = socket(|s| s.error_reports());
+        let here = socket(|s| s.buffered() as u64);
+        assert_eq!((told, here), (0, 0));
+        if meanwhile == Meanwhile::Closes {
+            drop(socket);
+            assert_eq!(t.f.ret(CLOSE, [from, 0, 0, 0, 0, 0]), 0);
+            assert_eq!(meter.used(), truesize(1000));
+            assert!(meter.take(PLENTY - room));
+            resolves(&mut t, other, to);
+            return Came {
+                ended,
+                there: internet(&t.f, to, |s| s.buffered()),
+                here: 0,
+                counted: meter.used() - (PLENTY - room),
+                told: 0,
+            };
+        }
+        assert!(meter.take(PLENTY - room));
+        resolves(&mut t, other, to);
+    } else {
+        assert!(meter.take(PLENTY - room));
+        ended = t.f.next(SENDTO, sent) != Next::Resume;
+    }
+    Came {
+        ended,
+        there: if nobody {
+            0
+        } else {
+            internet(&t.f, to, |s| s.buffered())
+        },
+        here: socket(|s| s.buffered() as u64) as usize,
+        counted: meter.used() - (PLENTY - room),
+        told: socket(|s| s.error_reports()),
+    }
+}
+/// What a buffer of `len` bytes takes, of a datagram or a stamp of one.
+fn truesize(len: usize) -> u64 {
+    crate::skb::truesize(len) as u64
 }
 
-/// The transmit stamps of a datagram count as its bytes do, until they are
-/// read: a send that does not fit with them ends its process, with nothing
-/// sent and no stamp left.
+/// Whatever way a stamped datagram goes, however much room the memory limit
+/// and the receive buffer have, and whatever happens as it waits: it counts
+/// first, and where it does not fit its process ends, with nothing come and
+/// no stamp told of; then as many stamps count as there is room for in both,
+/// and ones there is none for take nothing and end nobody.
 #[test]
-fn a_datagram_s_transmit_stamps_count_with_it() {
-    let (mut f, meter) = limited(&[], PLENTY);
-    let (from, _to) = connected(&mut f, Kind::Udp);
-    assert_eq!(send(&mut f, from, 1000), 1000);
-    let one = meter.used();
-    // Room for the datagram, for a stamp too, and for all but a byte.
-    for max in [one, 2 * one, 3 * one - 1] {
-        let (mut f, meter) = limited(&[], max);
-        let (from, to) = connected(&mut f, Kind::Udp);
-        // Scheduled and sent, reported.
-        set(&mut f, from, SO_TIMESTAMPING, 0x112);
-        assert!(send_ends(&mut f, from, 1000), "{max}");
-        let left = if max < 2 * one { 0 } else { 2 * one };
-        assert_eq!(meter.used(), left, "{max}");
-        // Without the stamps' place, and with no more sent.
-        let used = |fd| {
-            let file = f.kernel.files.descriptor(fd).unwrap().file;
-            crate::inet::of(&file).unwrap().buffered() as u64
-        };
-        assert_eq!((used(from), used(to)), (left, 0), "{max}");
+fn stamps_take_what_their_datagram_leaves() {
+    use Meanwhile::*;
+    let waits = [Nothing, Alone, Whole, Closes].map(|m| (Path::Waiting, m));
+    let direct =
+        [Path::Loopback, Path::Nobody, Path::Veth, Path::VethNobody].map(|path| (path, Nothing));
+    for (path, meanwhile) in direct.into_iter().chain(waits) {
+        let nobody = matches!(path, Path::Nobody | Path::VethNobody);
+        let data = if nobody { 0 } else { truesize(1000) };
+        let stamp = truesize(if meanwhile == Alone { 0 } else { 1000 });
+        for (stamps, spare) in [(0, 0), (1, -1), (1, 0), (2, -1), (2, 0), (3, 0)] {
+            for buffer in [1, 2000, 3000, 100_000] {
+                let room = data
+                    .checked_add_signed(stamps * stamp as i64 + spare)
+                    .unwrap();
+                let limit = (2 * u64::from(buffer)).max(2304);
+                let places = (1..=2).take_while(|n| n * stamp < limit).count() as u64;
+                let made = if meanwhile == Closes {
+                    0
+                } else {
+                    places.min((room - data) / stamp)
+                };
+                assert_eq!(
+                    stamped(path, room, buffer, meanwhile),
+                    Came {
+                        ended: false,
+                        there: data as usize,
+                        here: (made * stamp) as usize,
+                        counted: data + made * stamp,
+                        // And of the port nobody has, where it is connected.
+                        told: made + u64::from(path == Path::Nobody),
+                    },
+                    "{path:?} {meanwhile:?} {stamps} {spare} {buffer}"
+                );
+            }
+        }
     }
-    let (mut f, meter) = limited(&[], 3 * one);
+    // Not even the datagram fits.
+    for path in [Path::Loopback, Path::Veth] {
+        for room in [0, truesize(1000) - 1] {
+            let nothing = Came {
+                ended: true,
+                there: 0,
+                here: 0,
+                counted: 0,
+                told: 0,
+            };
+            assert_eq!(stamped(path, room, 100_000, Nothing), nothing, "{path:?}");
+        }
+    }
+}
+
+/// The stamps that count are read, and count no more then.
+#[test]
+fn a_stamp_counts_until_it_is_read() {
+    let (mut f, meter) = limited(&[], 3 * truesize(1000));
     let (from, to) = connected(&mut f, Kind::Udp);
     set(&mut f, from, SO_TIMESTAMPING, 0x112);
     for _ in 0..3 {
         assert!(!send_ends(&mut f, from, 1000));
-        assert_eq!(meter.used(), 3 * one);
+        assert_eq!(meter.used(), 3 * truesize(1000));
         assert_eq!(receive_bytes(&mut f, to, 1000, 0), 1000);
         for left in [1, 0] {
             let stamp = receive_bytes(&mut f, from, 2000, MSG_ERRQUEUE);
             assert!(stamp as i64 > 1000);
-            assert_eq!(meter.used(), left * one);
+            assert_eq!(meter.used(), left * truesize(1000));
         }
     }
 }
 
-/// Stamps the receive buffer has no place for count nothing, and end nobody.
-#[test]
-fn stamps_a_full_buffer_drops_need_no_memory() {
-    const SO_RCVBUF: (u64, u64) = (1, 8);
-    let (mut f, meter) = limited(&[], PLENTY);
-    let (from, _to) = connected(&mut f, Kind::Udp);
-    assert_eq!(send(&mut f, from, 1000), 1000);
-    let one = meter.used();
-    let (mut f, meter) = limited(&[], 2 * one);
-    let (from, to) = connected(&mut f, Kind::Udp);
-    // Scheduled and sent, reported: a place for the first.
-    set(&mut f, from, SO_TIMESTAMPING, 0x112);
-    set(&mut f, from, SO_RCVBUF, 2000);
-    for _ in 0..3 {
-        assert_eq!(send(&mut f, from, 1000), 1000);
-        assert_eq!(meter.used(), 2 * one);
-        assert_eq!(receive_bytes(&mut f, to, 1000, 0), 1000);
-    }
-    let stamp = receive_bytes(&mut f, from, 2000, MSG_ERRQUEUE);
-    assert!(stamp as i64 > 1000);
-    assert_eq!(meter.used(), 0);
-}
-
 /// A socket's stamp takes its place in the receive buffer before a datagram
-/// to the socket itself does.
+/// to the socket itself does, which finds the buffer full, whether or not the
+/// memory limit has room for the stamp then; and ends nobody.
 #[test]
 fn a_transmit_stamp_takes_its_place_before_its_datagram() {
-    const SO_RCVBUF: (u64, u64) = (1, 8);
-    let (mut f, meter) = limited(&[], PLENTY);
-    let (from, _to) = connected(&mut f, Kind::Udp);
-    let name = name_of(&mut f, 51, from);
-    let port = u16::from_be_bytes([name[2], name[3]]);
-    inet_address(&f, DATA + 0x100, [127, 0, 0, 1], port);
-    assert_eq!(f.ret(42, [from, DATA + 0x100, 16, 0, 0, 0]), 0);
-    // Sent, reported, without the packet.
-    set(&mut f, from, SO_TIMESTAMPING, 0x812);
-    set(&mut f, from, SO_RCVBUF, 1);
-    assert_eq!(send(&mut f, from, 3000), 3000);
+    let own = |f: &mut Fixture| {
+        let (from, _to) = connected(f, Kind::Udp);
+        let name = name_of(f, 51, from);
+        let port = u16::from_be_bytes([name[2], name[3]]);
+        inet_address(f, DATA + 0x100, [127, 0, 0, 1], port);
+        assert_eq!(f.ret(42, [from, DATA + 0x100, 16, 0, 0, 0]), 0);
+        set(f, from, SO_RCVBUF, 1);
+        from
+    };
     let again = Errno::EAGAIN.to_syscall_return();
-    assert_eq!(receive_bytes(&mut f, from, 3000, 0), again);
-    assert_eq!(receive_bytes(&mut f, from, 0, MSG_ERRQUEUE), 0);
-    assert_eq!(meter.used(), 0);
-    // Without a stamp the datagram comes.
-    set(&mut f, from, SO_TIMESTAMPING, 0);
-    assert_eq!(send(&mut f, from, 3000), 3000);
-    assert_eq!(receive_bytes(&mut f, from, 3000, 0), 3000);
-}
-
-/// A TCP segment's stamp that does not fit is lost, as one the receive
-/// buffer has no room for is: that ends nobody, and signals nobody
-/// (`O_ASYNC`).
-#[test]
-fn a_tcp_stamp_the_memory_limit_has_no_room_for_is_lost() {
-    for (max, kept) in [(PLENTY, true), (500, false)] {
-        let (mut f, meter) = limited(&[], max);
-        let (from, to) = connected(&mut f, Kind::Tcp);
-        set(&mut f, from, SO_TIMESTAMPING, 0x12);
-        // SIGIO, blocked, is seen pending.
-        const SIGIO: u64 = 1 << 28;
-        f.mem.write_u64(GuestAddr(DATA + 0x88), SIGIO).unwrap();
-        assert_eq!(f.ret(14, [0, DATA + 0x88, 0, 8, 0, 0]), 0);
-        let me = f.ret(39, [0; 6]);
-        assert_eq!(f.ret(72, [from, 8, me, 0, 0, 0]), 0);
-        assert_eq!(f.ret(72, [from, 4, 0x2000 | NONBLOCK, 0, 0, 0]), 0);
-        assert!(!send_ends(&mut f, from, 1000));
-        assert_eq!(f.ret(127, [DATA + 0x90, 8, 0, 0, 0, 0]), 0);
-        let pending = f.mem.read_u64(GuestAddr(DATA + 0x90)).unwrap();
-        assert_eq!(pending & SIGIO != 0, kept);
-        assert_eq!(meter.used() > 1000, kept);
-        let stamp = receive_bytes(&mut f, from, 2000, MSG_ERRQUEUE) as i64;
-        assert_eq!(stamp > 1000, kept, "{stamp}");
-        assert_eq!(meter.used(), 0);
-        assert_eq!(receive_bytes(&mut f, to, 1000, 0), 1000);
+    for (room, stamp) in [(PLENTY, 0), (truesize(0), 0), (truesize(0) - 1, again)] {
+        let (mut f, meter) = limited(&[], PLENTY);
+        let from = own(&mut f);
+        // Sent, reported, without the packet.
+        set(&mut f, from, SO_TIMESTAMPING, 0x812);
+        let rest = PLENTY - room;
+        assert!(meter.take(rest));
+        assert_eq!(send(&mut f, from, 3000), 3000);
+        assert_eq!(receive_bytes(&mut f, from, 0, MSG_ERRQUEUE), stamp);
+        assert_eq!(receive_bytes(&mut f, from, 3000, 0), again);
+        assert_eq!(meter.used(), rest);
     }
 }
 
-/// A TCP socket's stamps alone, without the packet
-/// (`SOF_TIMESTAMPING_OPT_TSONLY`), count no packet, though the option was
-/// set after a stamp was made with one.
+/// All the segments of a send count before any comes, and before its stamp.
 #[test]
-fn a_tcp_stamp_alone_counts_no_packet() {
-    let (mut f, meter) = limited(&[], PLENTY);
-    let (from, _to) = connected(&mut f, Kind::Tcp);
-    set(&mut f, from, SO_TIMESTAMPING, 0x12);
-    let before = meter.used();
-    assert_eq!(send(&mut f, from, 1000), 1000);
-    let whole = meter.used() - before;
-    assert!(whole > 1000, "{whole}");
-    assert!(receive_bytes(&mut f, from, 2000, MSG_ERRQUEUE) as i64 > 1000);
-    set(&mut f, from, SO_TIMESTAMPING, 0x812);
-    let before = meter.used();
-    assert_eq!(send(&mut f, from, 1000), 1000);
-    let alone = meter.used() - before;
-    assert!(alone < 1000, "{alone}");
-    assert_eq!(receive_bytes(&mut f, from, 2000, MSG_ERRQUEUE), 0);
-    // One made with its packet, which it loses as the socket takes it in.
-    set(&mut f, from, SO_TIMESTAMPING, 0x12);
-    assert_eq!(send(&mut f, from, 1000), 1000);
-    assert_eq!(meter.used() - before, whole);
-    set(&mut f, from, SO_TIMESTAMPING, 0x812);
-    let file = f.kernel.files.descriptor(from).unwrap().file;
-    assert_ne!(file.readiness().unwrap().0 & 8, 0);
-    assert_eq!(meter.used() - before, alone);
-    assert_eq!(receive_bytes(&mut f, from, 2000, MSG_ERRQUEUE), 0);
-    assert_eq!(meter.used(), before);
+fn a_send_whose_last_segment_does_not_fit_comes_nowhere() {
+    const UDP_SEGMENT: (u64, u64) = (17, 103);
+    let segments = |max: u64| {
+        let (mut f, meter) = limited(&[], max);
+        let (from, to) = connected(&mut f, Kind::Udp);
+        set(&mut f, from, UDP_SEGMENT, 500);
+        set(&mut f, from, SO_TIMESTAMPING, 0x12);
+        let ended = send_ends(&mut f, from, 1500);
+        let there = internet(&f, to, |s| s.buffered());
+        let told = internet(&f, from, |s| s.error_reports());
+        (ended, there as u64, told, meter.used())
+    };
+    let (ended, there, told, used) = segments(PLENTY);
+    assert_eq!((ended, told), (false, 1));
+    assert!(there > 1500 && used > there);
+    assert_eq!(segments(used), (false, there, 1, used));
+    assert_eq!(segments(used - 1), (false, there, 0, there));
+    assert_eq!(segments(there), (false, there, 0, there));
+    assert_eq!(segments(there - 1), (true, 0, 0, 0));
 }
 
-/// The stamps of a TCP socket count no more once it has closed, and none is
-/// made then, while its bytes still go.
+/// A query to the DNS stub counts before its stamp does.
 #[test]
-fn a_closed_tcp_socket_s_stamps_count_no_more() {
-    let (mut f, meter) = limited(&[], PLENTY);
-    let (from, to) = connected(&mut f, Kind::Tcp);
-    // Sent and acknowledged.
-    set(&mut f, from, SO_TIMESTAMPING, 0x212);
-    assert_eq!(send(&mut f, from, 1000), 1000);
-    assert!(meter.used() > 0);
-    assert_eq!(f.ret(CLOSE, [from, 0, 0, 0, 0, 0]), 0);
-    assert_eq!(meter.used(), 0);
-    assert_eq!(receive_bytes(&mut f, to, 1000, 0), 1000);
-    assert_eq!(meter.used(), 0);
+fn a_query_s_stamp_takes_what_the_query_leaves() {
+    let query = |max: u64, stamps: u32| {
+        let (mut f, meter) = limited(&["example.com"], max);
+        let udp = f.ret(41, [2, 2 | NONBLOCK, 0, 0, 0, 0]);
+        inet_address(&f, DATA + 0x100, [127, 0, 0, 53], 53);
+        assert_eq!(f.ret(42, [udp, DATA + 0x100, 16, 0, 0, 0]), 0);
+        set(&mut f, udp, SO_TIMESTAMPING, stamps);
+        // With what may follow it, to take more than a stamp that holds
+        // nothing.
+        let len = dns_query(&f, DATA + 0x1000, "other.org", 1) + 400;
+        let ended = send_ends(&mut f, udp, len);
+        (
+            ended,
+            internet(&f, udp, |s| s.error_reports()),
+            meter.used(),
+        )
+    };
+    let (ended, told, used) = query(PLENTY, 0x12);
+    assert_eq!((ended, told), (false, 1));
+    let (_, told, one) = query(used - 1, 0x12);
+    assert_eq!(told, 0);
+    assert!(one > 0 && one < used);
+    assert_eq!(query(one, 0x12), (false, 0, one));
+    // Not even a stamp that would fit is told of without the query.
+    assert!(truesize(0) < one);
+    for stamps in [0x12, 0x812] {
+        assert_eq!(query(one - 1, stamps), (true, 0, 0));
+    }
+}
+
+/// `sendmmsg` stops at the datagram the memory limit has no room for, and
+/// sends none after it.
+#[test]
+fn nothing_goes_after_a_datagram_that_does_not_fit() {
+    for (across, stamps) in [(false, 0), (false, 0x112), (true, 0), (true, 0x112)] {
+        let mut t = Waiting::new(false);
+        let meter = Arc::new(MemoryMeter::new(PLENTY));
+        t.f.kernel.count_sockets(Arc::clone(&meter));
+        let (from, to) = if across {
+            let to = heard(&mut t);
+            t.has(&[10, 0, 0, 9]);
+            let from = t.f.ret(41, [2, 2 | NONBLOCK, 0, 0, 0, 0]);
+            let size = t.name(9);
+            assert_eq!(t.f.ret(42, [from, DATA + 0x200, size, 0, 0, 0]), 0);
+            // The neighbour resolves with the first.
+            assert_eq!(send(&mut t.f, from, 1), 1);
+            assert_eq!(receive_bytes(&mut t.f, to, 1, 0), 1);
+            (from, to)
+        } else {
+            connected(&mut t.f, Kind::Udp)
+        };
+        let f = &mut t.f;
+        set(f, from, SO_TIMESTAMPING, stamps);
+        // Two messages of one buffer each: 3000 bytes, and 1.
+        for (at, len) in [(0, 3000), (1, 1)] {
+            let (message, buffer) = (DATA + 0x300 + at * 64, DATA + 0x400 + at * 16);
+            f.mem.write(GuestAddr(message), &[0; 64]).unwrap();
+            f.mem.write_u64(GuestAddr(message + 16), buffer).unwrap();
+            f.mem.write_u64(GuestAddr(message + 24), 1).unwrap();
+            f.mem.write_u64(GuestAddr(buffer), DATA + 0x1000).unwrap();
+            f.mem.write_u64(GuestAddr(buffer + 8), len).unwrap();
+        }
+        let rest = PLENTY - truesize(1000);
+        assert_eq!(meter.used(), 0);
+        assert!(meter.take(rest));
+        let next = f.next(307, [from, DATA + 0x300, 2, 0, 0, 0]);
+        assert_eq!(next, Next::Exit(ExitStatus::Signaled(9)));
+        assert_eq!(internet(f, to, |s| s.buffered()), 0, "{across} {stamps}");
+        assert_eq!(internet(f, from, |s| s.error_reports()), 0);
+        assert_eq!(meter.used(), rest);
+    }
+}
+
+/// The sender hears of its stamps before the receiver does of the datagram.
+#[test]
+fn a_stamp_is_told_of_before_its_datagram() {
+    let (mut f, _meter) = limited(&[], PLENTY);
+    let (from, to) = connected(&mut f, Kind::Udp);
+    set(&mut f, from, SO_TIMESTAMPING, 0x112);
+    // Each sends signal 34 with its number (`F_SETOWN`, `F_SETSIG`,
+    // `O_ASYNC`), which queues in the order sent, blocked.
+    let pid = f.ret(39, [0; 6]);
+    f.mem.write_u64(GuestAddr(DATA + 0x80), 1 << 33).unwrap();
+    assert_eq!(f.ret(14, [0, DATA + 0x80, 0, 8, 0, 0]), 0);
+    for fd in [to, from] {
+        for (command, value) in [(8, pid), (10, 34), (4, 0x2000 | NONBLOCK)] {
+            assert_eq!(f.ret(72, [fd, command, value, 0, 0, 0]), 0);
+        }
+    }
+    assert_eq!(send(&mut f, from, 100), 100);
+    // The two stamps, then the datagram (`si_fd`).
+    f.mem.write(GuestAddr(DATA + 0x90), &[0; 16]).unwrap();
+    let mut told = Vec::new();
+    while f.ret(128, [DATA + 0x80, DATA + 0x100, DATA + 0x90, 8, 0, 0]) == 34 {
+        let fd = f.mem.read_u64(GuestAddr(DATA + 0x118)).unwrap();
+        told.push(fd & 0xffff_ffff);
+    }
+    assert_eq!(told, [from, from, to]);
 }
 
 /// The answers of the DNS stub leave no storage behind once they are read.

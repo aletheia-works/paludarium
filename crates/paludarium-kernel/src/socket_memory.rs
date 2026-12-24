@@ -47,17 +47,6 @@ impl HeldBytes {
             self.bytes = bytes;
         }
     }
-    /// Has `bytes` of these counted apart, where there are as many.
-    pub(crate) fn split(&mut self, bytes: usize) -> Option<Self> {
-        let Some(memory) = &self.memory else {
-            return Some(Self::default());
-        };
-        self.bytes = self.bytes.checked_sub(bytes)?;
-        Some(Self {
-            memory: Some(Arc::clone(memory)),
-            bytes,
-        })
-    }
     /// Counts its bytes no more, and gives what counts as many again, where
     /// they fit by then.
     pub(crate) fn let_go(self) -> impl FnOnce() -> Option<Self> {

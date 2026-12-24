@@ -10846,6 +10846,29 @@ mod io_uring {
         let e = rw(WRITEV, memory, to + 4, vector, n as u32);
         assert_eq!(one(&mut f, &r, &e), 4);
         assert_eq!(bytes(&f, to, 8), b"abcdabcd");
+        // One that takes no write says so to a ring too.
+        let map = open(&mut f, b"/proc/self/pagemap\0");
+        let e = rw(WRITEV, map, 0, vector, n as u32);
+        assert_eq!(one(&mut f, &r, &e), -22);
+        // A ring's write that a fault cuts short leaves a file's position.
+        let kept = f.ret(319, &[path, 0]);
+        let page = f.ret(9, &[0, 0x2000, 3, 0x22, u64::MAX, 0]);
+        assert_eq!(f.ret(11, &[page + 0x1000, 0x1000]), 0);
+        let short = rw(WRITE, kept, u64::MAX, page + 0xffe, 4);
+        assert_eq!(one(&mut f, &r, &short), 2);
+        assert_eq!(f.ret(8, &[kept, 0, 1]), 0);
+        let whole = rw(WRITE, kept, u64::MAX, page, 4);
+        assert_eq!(one(&mut f, &r, &whole), 4);
+        assert_eq!(f.ret(8, &[kept, 0, 1]), 4);
+        // The first write moves the position, which refuses the second.
+        assert_eq!(f.ret(272, &[0x1000_0000]), 0);
+        let groups = open(&mut f, b"/proc/self/setgroups\0");
+        for (list, count, position) in [(&["deny", "deny"][..], 4, 0), (&["deny"], 4, 4)] {
+            let n = buffers(&f, list);
+            let e = rw(WRITEV, groups, u64::MAX, vector, n as u32);
+            assert_eq!(one(&mut f, &r, &e), count);
+            assert_eq!(f.ret(8, &[groups, 0, 1]), position);
+        }
     }
 
     #[test]

@@ -139,6 +139,22 @@ static void remembered(void) {
         close(fd);
     }
 }
+/* A ring's write at the position that ends short, at a page that faults, leaves
+   the position of a regular file. */
+static void cut_short(void) {
+    char *pages = mmap(NULL, 8192, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    munmap(pages + 4096, 4096);
+    struct iovec whole = {pages, 4}, part = {pages + 4094, 4};
+    int fd = memfd_create("short", MFD_CLOEXEC);
+    for (int i = 0; i < 4; i++) {
+        int result = ring_written(fd, i & 1 ? &whole : &part, 1, -1, 0);
+        printf("memfd write %d gives %d", i, result);
+        printf(" position %ld", (long)lseek(fd, 0, SEEK_CUR));
+        printf(" size %ld\n", (long)lseek(fd, 0, SEEK_END));
+        lseek(fd, i < 2 ? 0 : 1, SEEK_SET);
+    }
+    close(fd);
+}
 /* A worker of the ring is not the thread the slack is of. */
 static void slackened(void) {
     static const struct iovec slack[] = {BUFFER("60000"), BUFFER("70000")};
@@ -183,6 +199,7 @@ int main(void) {
     mapped("/proc/self/uid_map", map, COUNT(map));
     mapped("/proc/self/setgroups", deny, COUNT(deny));
     remembered();
+    cut_short();
     slackened();
     return 0;
 }

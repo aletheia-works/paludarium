@@ -5522,7 +5522,7 @@ pub(crate) fn has_write_iter(file: &dyn FileHandle) -> bool {
     })
 }
 /// Writes `memory` to a file without a `write_iter` ([`has_write_iter`]),
-/// from `at` or, with none, from the file's position: each of the guest's
+/// from `at`, which it moves, or, with none, from the file's position: each of the guest's
 /// buffers is a write of its own, as `writev`'s and a ring's loops make
 /// them. A write not taken whole ends it, and so does one that fails, whose
 /// error counts only with nothing written. An empty buffer is a write of no
@@ -5532,7 +5532,7 @@ fn write_buffers(
     c: &mut Context<'_>,
     file: &Arc<dyn FileHandle>,
     memory: Memory<'_>,
-    mut at: Option<u64>,
+    mut at: Option<&mut u64>,
 ) -> Result<u64, Errno> {
     if memory.total() == 0 {
         return Ok(0);
@@ -5548,9 +5548,14 @@ fn write_buffers(
             continue;
         }
         let bytes = match memory {
-            Memory::Guest(_) => {
-                written_from(c, file, std::slice::from_ref(buffer), buffer.1, at, 0)
-            }
+            Memory::Guest(_) => written_from(
+                c,
+                file,
+                std::slice::from_ref(buffer),
+                buffer.1,
+                at.as_deref().copied(),
+                0,
+            ),
             Memory::Pinned { .. } => Ok(Written::pinned(file, memory)),
         };
         let written = bytes.and_then(|bytes| {
@@ -5558,8 +5563,8 @@ fn write_buffers(
                 let Some(offset) = &mut at else {
                     return write_io_with(c, file, b, false, false);
                 };
-                let (count, next) = write_from(file, *offset, b)?;
-                *offset = next;
+                let (count, next) = write_from(file, **offset, b)?;
+                **offset = next;
                 Ok(count as u64)
             })
         });
@@ -5585,7 +5590,7 @@ fn write_from(file: &Arc<dyn FileHandle>, offset: u64, b: &[u8]) -> Result<(usiz
     {
         return result;
     }
-    let count = file.write_at(offset, b)?;
+    let count = write_at(file, offset, b, None)?;
     let moved = if unsigned_offsets(file) { count } else { 0 };
     Ok((count, offset.wrapping_add(moved as u64)))
 }
@@ -7404,7 +7409,9 @@ pub(crate) fn aio_transfer(
 ///   may not wait).
 /// - An `offset` of -1 is the file's position, which moves past what was
 ///   moved (an appending write's starts at the end), as
-///   `io_kiocb_update_pos` and `kiocb_done` do. A stream has none.
+///   `io_kiocb_update_pos` and `kiocb_done` do, but stays for a regular
+///   file's write cut short, which ends as a request that failed
+///   (`need_complete_io`). A stream has none.
 /// - `rw_verify_area`: `EINVAL` for a negative offset, or an end past the
 ///   largest. Then a read's `FAN_ACCESS_PERM`, for no bytes too.
 /// - The operation: a directory reads `EISDIR` (`generic_read_dir`), and a
@@ -7443,9 +7450,13 @@ pub(crate) fn ring_transfer(
     // Linux hands these to a worker: such a file cannot say whether it
     // would wait.
     if write && !has_write_iter(&**file) {
-        return Ok(crate::proc::as_worker(|| {
-            write_buffers(c, file, memory, at.filter(|_| !current))
-        }));
+        let start = at.unwrap_or(0);
+        let mut next = start;
+        let result = crate::proc::as_worker(|| write_buffers(c, file, memory, Some(&mut next)));
+        if current && result == Ok(total) && next != start {
+            file.seek(next as i64, 0)?;
+        }
+        return Ok(result);
     }
     let transfer = |c: &mut Context<'_>, at: u64, flags: u32| {
         if write {
@@ -7462,7 +7473,10 @@ pub(crate) fn ring_transfer(
                 && metadata.mode & S_IFMT == S_IFREG;
             let start = if write && appends { metadata.size } else { at };
             let result = transfer(c, start, flags);
-            if let Ok(count) = result {
+            let regular = metadata.mode & S_IFMT == S_IFREG;
+            if let Ok(count) = result
+                && (count == total || !write || !regular)
+            {
                 file.seek((start + count) as i64, 0)?;
             }
             result
@@ -7925,7 +7939,7 @@ fn positioned_vector(
         if flags & !RWF_HIPRI != 0 {
             return Err(Errno::EOPNOTSUPP);
         }
-        return write_buffers(c, &file, Memory::Guest(&segments), Some(a[3]));
+        return write_buffers(c, &file, Memory::Guest(&segments), Some(&mut { a[3] }));
     }
     let flags = rw_flags(&file, flags, write)?;
     if !write {

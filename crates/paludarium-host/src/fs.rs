@@ -189,6 +189,17 @@ impl WokenQueue {
     pub fn take(&self) -> Vec<WaiterKey> {
         std::mem::take(&mut *self.0.lock().unwrap_or_else(PoisonError::into_inner))
     }
+    /// Once there are more than `most`, leaves each of those that `watches`
+    /// still knows once: a waiter that takes another's place asks anew,
+    /// whether or not that one had.
+    pub fn trim(&self, most: usize, watches: impl Fn(&WaiterKey) -> bool) {
+        let mut asked = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        if asked.len() > most {
+            asked.sort_unstable();
+            asked.dedup();
+            asked.retain(watches);
+        }
+    }
 }
 impl FirstWakes {
     /// One that asks on `queue`, as `key`, to be looked at whenever its file

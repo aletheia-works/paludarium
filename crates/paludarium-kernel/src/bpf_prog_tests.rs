@@ -9321,6 +9321,31 @@ fn the_log_has_the_trace_of_the_refused_path_alone() {
     let text = String::from_utf8(text).unwrap();
     let end = "\n8192: (4d) if r0 & r0 goto pc+0       ; R0=scalar()\n8193: (4d) if r0 & r0 goto pc+0\nThe sequence of 8193 jumps is too complex.\n";
     assert_eq!((r, text.contains(end)), (-28, true));
+    // Nearly all instructions end their line themselves, so the limit is met
+    // right after one: no empty line comes before the reason.
+    for (one, last) in [
+        (i(0x05, 0, 0, 0, 0), ": (05) goto pc+0"),
+        (
+            i(0x25, 6, 0, 0, 0x7fff_ffff),
+            ": (25) if r6 > 0x7fffffff goto pc+0        ; R6=0x",
+        ),
+    ] {
+        let mut ways = vec![call(7), mov_reg(8, 0), mov(6, 0)];
+        for bit in 0..20 {
+            ways.extend([i(0x45, 8, 0, 1, 1 << bit), i(0x47, 6, 0, 0, 1 << bit)]);
+            ways.extend([one; 16]);
+        }
+        ways.extend([i(0x25, 6, 0, 0, 0x7fff_ffff), mov(0, 0), exit()]);
+        // The end of the text alone is left.
+        let (r, _, text) = load(&ways, 1, 512);
+        let text = String::from_utf8(text).unwrap();
+        let mut lines = text
+            .lines()
+            .skip_while(|line| !line.contains(last))
+            .skip_while(|line| line.contains(last));
+        let reason = Some("BPF program is too large. Processed 1000001 insn");
+        assert_eq!((r, lines.next()), (-28, reason), "{text}");
+    }
     let refused: [(&[Insn], &str); 13] = [
         (
             &[call(7), jeq(0, 0, 1), ldx_w(0, 0, 0), mov(0, 0), exit()],

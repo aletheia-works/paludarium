@@ -712,6 +712,8 @@ mod linux {
         bpf_prog_known_jumps => ("bpf-prog-known-jumps", "bpf-prog", root, latest),
         // Its maps need CAP_BPF.
         bpf_prog_ldabs => ("bpf-prog-ldabs", "bpf-prog", root),
+        // It needs CAP_BPF. It compares the end of the log's trace.
+        bpf_prog_limit => ("bpf-prog-limit", "bpf-prog", root, latest),
         // Its maps need CAP_BPF.
         bpf_prog_load => ("bpf-prog-load", "bpf", root),
         // Its maps need CAP_BPF.

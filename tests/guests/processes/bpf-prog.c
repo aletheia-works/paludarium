@@ -4278,6 +4278,36 @@ static void trace_end(const char *name, const struct insn *insns, unsigned count
         line = next;
     }
 }
+/* The limit of instructions, met right after one that ended its line. Which
+   one that is depends on the states kept, so it is one of many alike. */
+static int case_limit(void) {
+    static struct insn insns[400];
+    unsigned n = 0;
+    insns[n++] = (struct insn)CALL(7);
+    insns[n++] = (struct insn)MOV_REG(8, 0);
+    insns[n++] = (struct insn)MOV(6, 0);
+    for (unsigned bit = 0; bit < 20; bit++) {
+        insns[n++] = (struct insn)I(0x45, 8, 0, 1, 1 << bit);
+        insns[n++] = (struct insn)I(0x47, 6, 0, 0, 1 << bit);
+        for (unsigned k = 0; k < 16; k++) insns[n++] = (struct insn)I(0x05, 0, 0, 0, 0);
+    }
+    insns[n++] = (struct insn)I(0x25, 6, 0, 0, 0x7fffffff);
+    insns[n++] = (struct insn)MOV(0, 0);
+    insns[n++] = (struct insn)EXIT();
+    static char end[512];
+    struct prog_attr p = attr(insns, n);
+    p.log_buf = (unsigned long)end;
+    p.log_size = sizeof end;
+    long fd = bpf(PROG_LOAD, &p, sizeof p);
+    say("too many instructions: %ld", fd < 0 ? fd : 0);
+    if (fd >= 0) close((int)fd);
+    char *reason = strstr(end, "BPF program");
+    char *line = reason;
+    /* The line before it, without the instruction's number. */
+    while (line && line > end && strncmp(line, ": (", 3)) line--;
+    say("%.*s", line ? (int)strcspn(reason, "\n") + (int)(reason - line) : 0, line ? line : "");
+    return 0;
+}
 #define FN(off) I(0x85, 0, 1, 0, off)
 static int case_trace(void) {
     int array = map(2, 4, 8, 1, 0), hash = map(1, 4, 8, 1, 0);
@@ -7320,6 +7350,7 @@ int main(int argc, char **argv) {
     if (!strcmp(mode, "bpf-prog-calls")) return case_calls();
     if (!strcmp(mode, "bpf-prog-explained")) return case_explained();
     if (!strcmp(mode, "bpf-prog-trace")) return case_trace();
+    if (!strcmp(mode, "bpf-prog-limit")) return case_limit();
     if (!strcmp(mode, "bpf-prog-far")) return case_far();
     if (!strcmp(mode, "bpf-prog-known-jumps")) return case_known_jumps();
     if (!strcmp(mode, "bpf-prog-rewrites")) return case_rewrites();

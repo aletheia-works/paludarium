@@ -474,9 +474,12 @@ impl<'a> Trace<'a> {
         self.written.end
     }
 
-    /// The line of an instruction that ends the path, or that is refused.
+    /// The line of an instruction that ends the path, or that is refused, if
+    /// it has not ended: a limit may be met before the next one is written.
     pub(super) fn end_line(&mut self) {
-        self.written.push("\n");
+        if self.written.end.column > 0 {
+            self.written.push("\n");
+        }
     }
 
     pub(super) fn back_to(&mut self, mark: Mark) {

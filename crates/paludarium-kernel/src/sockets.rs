@@ -2396,10 +2396,10 @@ pub(crate) fn access_ok(at: u64, len: usize) -> Result<(), Errno> {
 /// [`access_ok`] for a length that may not fit a `usize` (WebAssembly's 32
 /// bits), such as an iovec's before it is cut.
 pub(crate) fn access_ok_u64(at: u64, len: u64) -> Result<(), Errno> {
-    if at > TASK_SIZE_MAX.saturating_sub(len) {
-        return Err(Errno::EFAULT);
+    match at.checked_add(len) {
+        Some(end) if end <= TASK_SIZE_MAX => Ok(()),
+        _ => Err(Errno::EFAULT),
     }
-    Ok(())
 }
 /// The bytes of `memory`, in order, as a send copies them in: up to the
 /// first page that cannot be read, and whether one could not. Only a stream

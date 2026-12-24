@@ -62,10 +62,10 @@ impl<F: Fn() -> Vec<u8> + Send + Sync> Records for Lines<F> {
 /// The write operation of a file of a process's `/proc` directory that has
 /// one, as a `proc_write` handler: given the bytes and the file position,
 /// the count it took and the position it leaves (Linux's `*ppos`).
+pub(crate) type Writer = Box<dyn Fn(&[u8], u64) -> Result<(usize, u64), Errno> + Send + Sync>;
 /// How many of the bytes of a write, of that count at that position, its
 /// operation reads, or the error it gives before it reads any.
 pub(crate) type Reads = Box<dyn Fn(usize, u64) -> Result<usize, Errno> + Send + Sync>;
-pub(crate) type Writer = Box<dyn Fn(&[u8], u64) -> Result<(usize, u64), Errno> + Send + Sync>;
 
 /// How often what a file shows changed.
 pub(crate) type Changes = Box<dyn Fn() -> u64 + Send + Sync>;

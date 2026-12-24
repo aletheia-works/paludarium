@@ -5555,16 +5555,16 @@ pub(crate) fn output_struct(c: &Context<'_>, addr: u64, b: &[u8]) -> Result<(), 
 }
 /// Linux's largest single read or write (`MAX_RW_COUNT`).
 pub(crate) const MAX_RW_COUNT: usize = 0x7fff_f000;
-/// `vfs_read` and `vfs_write` ask that all `count` bytes at `at` are in the
-/// user half (`EFAULT`) before the count is cut to [`MAX_RW_COUNT`], but
-/// after whether the file has the operation at all.
-fn user_range(file: &Arc<dyn FileHandle>, at: u64, count: u64, write: bool) -> Result<(), Errno> {
-    crate::sockets::access_ok_u64(at, count).map_err(|error| {
-        if cannot_read_or_write(file) || write && cannot_write(file) {
-            return Errno::EINVAL;
-        }
-        error
-    })
+/// `vfs_write` asks that all `count` bytes at `at` are in the user half
+/// (`EFAULT`) before the count is cut to [`MAX_RW_COUNT`], but after whether
+/// the file has a write at all. Asked here for a plain `write`
+/// ([`has_write_iter`]), which may read less than it is given
+/// ([`proc_write_reads`]) and so not meet the end.
+fn plain_write_range(file: &Arc<dyn FileHandle>, at: u64, count: u64) -> Result<(), Errno> {
+    if count <= MAX_RW_COUNT as u64 || has_write_iter(&**file) || cannot_write(file) {
+        return Ok(());
+    }
+    crate::sockets::access_ok_u64(at, count)
 }
 /// The file a positioned read or write uses, checked in the order of Linux's
 /// `ksys_pread64` and `ksys_pwrite64` since its 697f252a941c: the descriptor
@@ -9562,7 +9562,6 @@ pub(crate) fn run(c: &mut Context<'_>, n: u64, a: [u64; 6]) -> Result<u64, Errno
         // position. On x86-64 the offset of preadv and pwritev is a[3] alone.
         17 => {
             let file = positioned(c, a[0], a[3], false)?;
-            user_range(&file, a[1], a[2], false)?;
             let len = request(&file, a[2], a[3], true)?;
             // A regular file's read copies out up to the page that faults.
             let partial = c.mem.check_write(GuestAddr(a[1]), len).is_err();
@@ -9587,7 +9586,7 @@ pub(crate) fn run(c: &mut Context<'_>, n: u64, a: [u64; 6]) -> Result<u64, Errno
         }
         18 => {
             let file = positioned(c, a[0], a[3], true)?;
-            user_range(&file, a[1], a[2], true)?;
+            plain_write_range(&file, a[1], a[2])?;
             let len = request(&file, a[2], a[3], false)?;
             let lock = hold_writes(&file);
             let _whole = hold(lock.as_deref());
@@ -9678,7 +9677,9 @@ pub(crate) fn run(c: &mut Context<'_>, n: u64, a: [u64; 6]) -> Result<u64, Errno
                 if cannot_read_or_write(&d.file) || n == 1 && cannot_write(&d.file) {
                     return Err(Errno::EINVAL);
                 }
-                user_range(&d.file, a[1], a[2], n == 1)?;
+                if n == 1 {
+                    plain_write_range(&d.file, a[1], a[2])?;
+                }
             }
             // A write holds its file's write lock from before it finds where
             // `O_APPEND` puts it and its `RLIMIT_FSIZE` limit ([`hold_writes`]).

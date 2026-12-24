@@ -1,7 +1,7 @@
 /* io_uring's writes to files of /proc that have a write of their own: from
    registered buffers, cut short by a fault, the position they leave, with
-   another personality, and whose listeners hear of a new name. And ranges
-   that leave the user half, by any read or write. Run as root. */
+   another personality, and whose listeners hear of a new name. And writes
+   whose range leaves the user half. Run as root. */
 #define _GNU_SOURCE
 #include <errno.h>
 #include <fcntl.h>
@@ -284,30 +284,31 @@ static void named(int unused) {
     pthread_join(thread, NULL);
 }
 
-/* Ranges that leave the user half, and one that does not, though none but
-   its first page is there. */
+/* Writes whose range leaves the user half, and one that does not, though
+   only its first page is there. */
 static void beyond(int unused) {
     (void)unused;
     static const uint64_t counts[] = {1ull << 40, 1ull << 62, 1ull << 63, ~0ull};
-    static const long calls[] = {SYS_write, SYS_pwrite64, SYS_read, SYS_pread64};
-    static const char *paths[] = {"/proc/self/comm", "/dev/null", "/dev/zero", "/proc/self/exe", "/"};
+    static const char *paths[] = {"/proc/self/comm", "/proc/self/clear_refs", "/proc/self/oom_score_adj"};
     char *page = pages(2);
     munmap(page + 4096, 4096);
     /* Low, so that the first count leads nowhere outside. */
     page = mremap(page, 4096, 4096, MREMAP_MAYMOVE | MREMAP_FIXED, (void *)0x10000000);
-    for (int i = 0; i < 5; i++)
-        for (int call = 0; call < 4; call++) {
-            int fd = opened(paths[i], call < 2 ? O_WRONLY : O_RDONLY);
-            printf("%s call %d", paths[i], call);
-            for (int count = 0; count < 4 && fd >= 0; count++) {
-                strcpy(page, "long");
-                long result = given(syscall(calls[call], fd, page, counts[count], 0L));
-                printf(" %ld", result);
-            }
-            if (i == 0) shown(paths[i]);
-            printf("\n");
-            close(fd);
+    for (int i = 0; i < 3; i++) {
+        int fd = opened(paths[i], O_RDWR);
+        printf("%s", paths[i]);
+        for (int count = 0; count < 4; count++) {
+            strcpy(page, "1");
+            long result = given(syscall(SYS_write, fd, page, counts[count]));
+            printf(" %ld", result);
+            result = given(syscall(SYS_write, fd, NULL, counts[count]));
+            printf(" from 0 %ld", result);
         }
+        if (i == 0) shown(paths[i]);
+        if (i == 1) printf(" read %d", given(syscall(SYS_read, fd, page, 1ull << 62)));
+        printf("\n");
+        close(fd);
+    }
 }
 static int notes(int watch) {
     char events[1024];

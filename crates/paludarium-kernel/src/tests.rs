@@ -11005,35 +11005,39 @@ mod io_uring {
         assert_eq!(bytes(&f, name, 16), b"a long enough n\0");
     }
 
-    /// `read`, `write` and those at an offset ask that the whole range is
-    /// the user's before the count is cut, whatever the file is.
+    /// A write to a file of `/proc` whose range leaves the user half is
+    /// refused whole, though it reads only the start, and at address 0 too.
     #[test]
-    fn a_range_that_leaves_the_user_half_is_refused_whole() {
+    fn a_write_to_a_file_of_proc_is_refused_when_its_range_leaves_the_user_half() {
         let mut f = fixture();
         let (path, text) = (DATA + 0x100, DATA + 0x200);
         let efault = errno(Errno::EFAULT);
-        f.mem.write(GuestAddr(text), b"text").unwrap();
-        for file in [&b"/proc/self/comm\0"[..], b"/dev/null\0", b"/dev/zero\0"] {
+        f.mem.write(GuestAddr(text), b"1").unwrap();
+        for file in [
+            &b"/proc/self/comm\0"[..],
+            b"/proc/self/clear_refs\0",
+            b"/proc/uptime\0",
+        ] {
             f.mem.write(GuestAddr(path), file).unwrap();
-            let fd = f.ret(2, &[path, 2, 0]);
+            let fd = f.ret(2, &[path, 1, 0]);
             for count in [1 << 62, 1 << 63, u64::MAX] {
-                assert_eq!(f.ret(1, &[fd, text, count]), efault, "{file:?}");
-                assert_eq!(f.ret(0, &[fd, text, count]), efault, "{file:?}");
-                assert_eq!(f.ret(17, &[fd, text, count, 0]), efault, "{file:?}");
+                for at in [text, 0] {
+                    assert_eq!(f.ret(1, &[fd, at, count]), efault, "{file:?} {at:x}");
+                }
             }
         }
-        let kept = f.ret(319, &[path, 0]);
-        for count in [1 << 62, 1 << 63, u64::MAX] {
-            assert_eq!(f.ret(1, &[kept, text, count]), efault);
-            assert_eq!(f.ret(18, &[kept, text, count, 0]), efault);
-        }
-        assert_eq!(f.ret(8, &[kept, 0, 2]), 0);
         // One it has no operation for says so first.
         f.mem
             .write(GuestAddr(path), b"/proc/self/pagemap\0")
             .unwrap();
         let map = f.ret(2, &[path, 1, 0]);
         assert_eq!(f.ret(1, &[map, text, 1 << 62]), errno(Errno::EINVAL));
+        // So does one with no read, whatever the range.
+        f.mem
+            .write(GuestAddr(path), b"/proc/self/clear_refs\0")
+            .unwrap();
+        let clear = f.ret(2, &[path, 2, 0]);
+        assert_eq!(f.ret(0, &[clear, text, 1 << 62]), errno(Errno::EINVAL));
     }
 
     /// A ring's write that a file of `/proc` refuses with `EAGAIN` waits

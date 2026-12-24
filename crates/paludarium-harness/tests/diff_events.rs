@@ -136,6 +136,8 @@ cases!(
     epoll_table_of_wake_ups=>101, epoll_table_of_wake_ups_outside=>102,
     epoll_wakes_whatever_it_waits_for=>103, epoll_wakes_of_terminal_calls=>104,
     epoll_ends_of_pipes_and_connections=>105,
+    epoll_wakes_of_a_sent_datagram=>106, tcp_shutdown_with_no_connection=>107,
+    epoll_signal_files_and_their_masks=>108,
 );
 #[test]
 fn tokio_timer() {

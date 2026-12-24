@@ -107,6 +107,9 @@ pub(crate) fn observe(process: &ThreadState, inbox: &SignalInbox, group: &Thread
 #[derive(Default)]
 pub(crate) struct Arrivals {
     count: AtomicU64,
+    /// The changes of a signal file's mask, each a wake-up of every signal
+    /// file, as `signalfd4` wakes `signalfd_wqh`.
+    updates: AtomicU64,
     waiters: Mutex<Vec<Weak<crate::events::ReadinessHub>>>,
     /// The epoll interests in the signal files polled under it, told of
     /// the first signal since each last looked ([`FileHandle::watch_wakes`]).
@@ -122,7 +125,15 @@ impl Arrivals {
             return;
         }
         self.count.fetch_add(added, Ordering::SeqCst);
-        self.watchers.woke_all();
+        self.wake();
+    }
+    /// Counts a change of a signal file's mask and wakes the waits.
+    fn updated(&self) {
+        self.updates.fetch_add(1, Ordering::SeqCst);
+        self.wake();
+    }
+    fn wake(&self) {
+        self.watchers.woke_all_newest_first();
         // Woken after the list's lock is let go, which no wait holds.
         let hubs: Vec<_> = self
             .waiters
@@ -143,6 +154,7 @@ impl Arrivals {
     pub(crate) fn continued(&self) -> Self {
         Self {
             count: AtomicU64::new(self.count()),
+            updates: AtomicU64::new(self.updates.load(Ordering::SeqCst)),
             waiters: Mutex::default(),
             watchers: paludarium_host::WakeWatchers::default(),
         }
@@ -218,10 +230,9 @@ fn create(c: &mut Context<'_>, fd: u64, mask: u64, size: u64, flags: u64) -> Res
         .and_then(|any| any.downcast_ref::<SignalFile>())
         .ok_or(Errno::EINVAL)?;
     signal.mask.store(mask, Ordering::SeqCst);
-    // A waiter on the file looks again with the new mask, as Linux wakes
+    // A waiter on any signal file of the process looks again, as Linux wakes
     // `signalfd_wqh`, which is an edge for edge-triggered epoll.
-    signal.updates.fetch_add(1, Ordering::SeqCst);
-    c.group.signal_arrivals().watchers.woke_all();
+    c.group.signal_arrivals().updated();
     c.files.readiness.changed();
     Ok(fd as u32 as u64)
 }
@@ -229,8 +240,6 @@ fn create(c: &mut Context<'_>, fd: u64, mask: u64, size: u64, flags: u64) -> Res
 pub(crate) struct SignalFile {
     mask: AtomicU64,
     flags: AtomicU32,
-    /// Changes of the mask, each a wakeup of the file.
-    updates: AtomicU64,
 }
 impl SignalFile {
     /// What `/proc/self/fdinfo` adds for the file, as Linux's
@@ -243,7 +252,6 @@ impl SignalFile {
         Self {
             mask: AtomicU64::new(mask),
             flags: AtomicU32::new(2 | flags & NONBLOCK),
-            updates: AtomicU64::new(0),
         }
     }
 }
@@ -438,7 +446,10 @@ impl FileHandle for SignalFile {
     fn readiness(&self) -> Result<(u32, u64, u64), Errno> {
         let view = VIEW.with(Cell::get);
         let ready = view.set & self.mask.load(Ordering::SeqCst) & !view.immutable != 0;
-        let epoch = view.epoch.wrapping_add(self.updates.load(Ordering::SeqCst));
+        let updates = SIGHAND
+            .with(|sighand| sighand.borrow().upgrade())
+            .map_or(0, |count| count.updates.load(Ordering::SeqCst));
+        let epoch = view.epoch.wrapping_add(updates);
         Ok((u32::from(ready) * IN, epoch, 0))
     }
     fn as_any(&self) -> Option<&dyn std::any::Any> {

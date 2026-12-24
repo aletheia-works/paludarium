@@ -19,12 +19,12 @@ JIT = [f"--jit={n}"] if (n := os.environ.get("PALUDARIUM_TEST_JIT", "")).isdigit
 
 
 # How many numbered guests `tests/guests/events/build.sh` builds.
-CASES = 106
+CASES = 109
 # Cases whose stdout is a pipe with no reader left, natively and emulated.
 CLOSED_STDOUT = (82, 83)
 # Cases with TCP or UDP sockets of the loopback, which the emulator refuses
 # unless it is told to allow it.
-LOOPBACK = (97, 99, 100, 102, 103, 105)
+LOOPBACK = (97, 99, 100, 102, 103, 105, 106, 107)
 
 
 def run(command, prefix, timeout=30, closed_stdout=False):

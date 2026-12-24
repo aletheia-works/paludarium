@@ -69,6 +69,9 @@ pub enum Event {
     Ended,
     /// Queued bytes left for the host, freeing room.
     Sent,
+    /// Fewer of the queued bytes wait to go out, though the peer has not
+    /// taken them yet ([`Stream::went_out`]).
+    Out,
 }
 
 /// What [`Stream::readiness`] finds: what a read or write would do now and
@@ -737,6 +740,18 @@ impl Stream {
             s.departures += 1;
         }
         self.wake(Event::Ended);
+    }
+    /// The driver sent some of the queued bytes on, which stay queued until
+    /// the peer takes them.
+    pub fn went_out(&self) {
+        let waker = self
+            .waker
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        if let Some(waker) = waker {
+            waker(Event::Out);
+        }
     }
     /// Takes up to `max` queued bytes to send, which count no more.
     pub fn take(&self, max: usize) -> Vec<u8> {

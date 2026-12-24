@@ -355,6 +355,29 @@ impl WakeWatchers {
     pub fn woke_all(&self) {
         self.woke(wake_key::ALL);
     }
+    /// As [`Self::woke_all`], where the waiters stand in one queue that Linux
+    /// adds each to the front of and wakes from there: the one added last
+    /// hears first, so an epoll lists it first.
+    pub fn woke_all_newest_first(&self) {
+        if !self.any.load(Ordering::SeqCst) {
+            return;
+        }
+        let mut waiters = self.waiters.lock().unwrap_or_else(PoisonError::into_inner);
+        waiters.retain(|(w, _)| w.strong_count() != 0);
+        for w in waiters.iter().rev().filter_map(|(w, _)| w.upgrade()) {
+            let mut first = w.first();
+            if first.contains(&0) {
+                let at = wake_stamp().max(1);
+                for first in first.iter_mut().filter(|first| **first == 0) {
+                    *first = at;
+                }
+                w.heard.store(true, Ordering::SeqCst);
+            }
+            drop(first);
+            w.ask();
+        }
+        self.any.store(!waiters.is_empty(), Ordering::SeqCst);
+    }
     /// As [`Self::woke`], for a wake-up stamped by `stamp`, which runs only
     /// for a waiter that has not heard yet: a timer's expiry, noticed after
     /// it came, is stamped at its deadline ([`wake_stamp_at`]). One told of

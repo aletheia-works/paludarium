@@ -188,6 +188,8 @@ struct State {
     /// How many `epoll_ctl` calls there may be before
     /// [`Self::forget_closed`] looks for closed files again.
     calls_left: usize,
+    /// [`ReadinessHub::shared`] when it last looked at all of them.
+    shared: u64,
 }
 impl State {
     /// Puts `key`'s interest, which is not on the ready list, at `at` there.
@@ -263,9 +265,19 @@ impl State {
     /// do not tell of every one. One on the list already is polled before it leaves
     /// it, and a one-shot that fired is polled as `epoll_ctl` arms it again,
     /// so neither needs a look, nor to ask for one until then.
-    fn listen(&mut self) -> HashSet<Key> {
+    fn listen(&mut self, hub: &ReadinessHub) -> HashSet<Key> {
         let mut found = Vec::new();
         let mut closed = Vec::new();
+        let shared = hub.shared.load(std::sync::atomic::Ordering::SeqCst);
+        if self.shared != shared {
+            self.shared = shared;
+            for (&key, i) in &self.interests {
+                if i.told && i.listed.is_none() && i.enabled {
+                    i.looking();
+                    found.extend(i.look().map(|f| (key, f)));
+                }
+            }
+        }
         for key in self.woken.take() {
             if let Some(i) = self.interests.get(&key)
                 && i.listed.is_none()
@@ -347,6 +359,8 @@ impl State {
 pub(crate) struct EpollInstance {
     state: Mutex<State>,
     hub: Arc<ReadinessHub>,
+    /// Whose clock says what is due ([`Self::settle`]).
+    host: Option<Arc<dyn paludarium_host::Host>>,
     /// What `F_SETFL` set on it ([`crate::files::StatusFlags`]).
     status: crate::files::StatusFlags,
 }
@@ -378,6 +392,22 @@ impl EpollInstance {
             status: Default::default(),
             state: Mutex::default(),
             hub,
+            host: None,
+        }
+    }
+    /// [`Self::new`] on `host`.
+    fn on(hub: Arc<ReadinessHub>, host: &Arc<dyn paludarium_host::Host>) -> Self {
+        Self {
+            host: Some(Arc::clone(host)),
+            ..Self::new(hub)
+        }
+    }
+    /// Runs what is due by now, which may make a file ready: a connection
+    /// does so as it is polled, but one that did not tell is not.
+    fn settle(&self) {
+        if let Some(host) = &self.host {
+            let now = || host.clock(paludarium_host::ClockId::Monotonic).ok();
+            self.hub.deadlines.run(now);
         }
     }
     fn identity(file: &Arc<dyn FileHandle>) -> usize {
@@ -525,8 +555,9 @@ impl EpollInstance {
     /// and takes off the list those that are not: what it gives is what
     /// [`FileHandle::readiness`] gives.
     pub(crate) fn poll(&self) -> (u32, u64, u64) {
+        self.settle();
         let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        state.listen();
+        state.listen(&self.hub);
         let mut ready = false;
         while let Some(&(at, key)) = state.ready.first() {
             let Some(i) = state.interests.get_mut(&key) else {
@@ -566,8 +597,9 @@ impl EpollInstance {
     /// comes back with the events (`epoll_put_uevent` writes it before the
     /// data).
     pub(crate) fn collect_within(&self, max: usize, room: usize) -> (Vec<(u32, u64)>, Option<u32>) {
+        self.settle();
         let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        let unwoken = state.listen();
+        let unwoken = state.listen(&self.hub);
         let mut out = Vec::new();
         // What goes back at the end of the list, once this pass is over.
         let mut again = Vec::new();
@@ -810,7 +842,10 @@ pub(crate) fn dispatch(c: &mut Context<'_>, a: [u64; 6]) -> Outcome {
             return c
                 .files
                 .install(
-                    Arc::new(EpollInstance::new(Arc::clone(&c.files.readiness))),
+                    Arc::new(EpollInstance::on(
+                        Arc::clone(&c.files.readiness),
+                        c.shared_host,
+                    )),
                     number == 291 && a[0] & 0x80000 != 0,
                     c.group.nofile(),
                 )
@@ -1115,6 +1150,8 @@ mod events_tests {
     use paludarium_host::wake_key;
     /// `EPOLLRDHUP`.
     const RDHUP: u32 = 0x2000;
+    /// What a test does in the middle of something else.
+    type Change = Box<dyn FnOnce() + Send>;
     /// A file that tells of every change: what it gives, how often it was
     /// looked at, and what to do in the middle of the next look, after it
     /// read what it gives.
@@ -1123,13 +1160,16 @@ mod events_tests {
         ready: Mutex<(u32, u64, u64)>,
         watchers: paludarium_host::WakeWatchers,
         looks: std::sync::atomic::AtomicUsize,
-        during: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+        during: Mutex<Option<Change>>,
+        /// After how many looks to do what, before that look reads what it
+        /// gives.
+        before: Mutex<Option<(usize, Change)>>,
         /// What it finds only as it is looked at that it woke for before.
-        late: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+        late: Mutex<Option<Change>>,
         /// What to do right before the next waiter watches it.
-        asked: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+        asked: Mutex<Option<Change>>,
         /// What to do once the next waiter watches it.
-        watched: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+        watched: Mutex<Option<Change>>,
         /// It does not say that it tells of every change.
         untold: bool,
         /// Its wake-ups say what they are for.
@@ -1168,6 +1208,20 @@ mod events_tests {
     impl FileHandle for Told {
         fn readiness(&self) -> Result<(u32, u64, u64), Errno> {
             self.looks.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let before = {
+                let mut before = self.before.lock().unwrap();
+                match before.take() {
+                    Some((0, change)) => Some(change),
+                    Some((looks, change)) => {
+                        *before = Some((looks - 1, change));
+                        None
+                    }
+                    None => None,
+                }
+            };
+            if let Some(change) = before {
+                change();
+            }
             let ready = *self.ready.lock().unwrap();
             let during = self.during.lock().unwrap().take();
             if let Some(during) = during {
@@ -1923,6 +1977,33 @@ mod events_tests {
             assert!(when.lock().unwrap().is_none());
             assert_eq!(e.collect(1).len(), usize::from(!late), "untold {untold}");
             assert_eq!(e.collect(1), vec![]);
+        }
+    }
+    /// A second wake-up between the start of a wait's look and what the look
+    /// reads is part of what that wait reports, and takes nothing from the
+    /// ones after it: each is reported, whether or not the file was read
+    /// empty before.
+    #[test]
+    fn a_wake_up_right_before_a_look_reads_hides_none_after_it() {
+        for events in [IN | ET, IN] {
+            for look in 0..2 {
+                for read in [false, true] {
+                    let (e, files) = told(1, events);
+                    files[0].wake(IN);
+                    let second = Arc::clone(&files[0]);
+                    *files[0].before.lock().unwrap() =
+                        Some((look, Box::new(move || second.wake(IN))));
+                    let case = format!("{events:x}, look {look}, read {read}");
+                    assert_eq!(e.collect(1), vec![(IN, 0)], "{case}");
+                    assert!(files[0].before.lock().unwrap().is_none(), "{case}");
+                    if read {
+                        files[0].drain();
+                        assert!(e.collect(1).is_empty(), "{case}");
+                    }
+                    files[0].wake(IN);
+                    assert_eq!(e.collect(1), vec![(IN, 0)], "{case}");
+                }
+            }
         }
     }
     /// A change in the middle of a look is not lost, whichever look it is:

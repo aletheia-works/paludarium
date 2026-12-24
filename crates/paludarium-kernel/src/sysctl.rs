@@ -2670,6 +2670,7 @@ fn setting(c: &Context<'_>, entry: Entry) -> Option<(Value, Writers)> {
                 file,
                 network: c.network()?,
                 host: Arc::clone(c.shared_host),
+                hub: Arc::clone(&c.files.readiness),
             }),
             Writers::NetAdmin(Arc::clone(&c.group.namespaces(c.tid).net)),
         ),
@@ -2840,6 +2841,7 @@ struct NetFile {
     file: Net,
     network: Arc<crate::inet::Network>,
     host: Arc<dyn paludarium_host::Host>,
+    hub: Arc<ReadinessHub>,
 }
 
 impl NetFile {
@@ -2977,6 +2979,8 @@ impl NetFile {
                     .addresses()
                     .notsent_lowat
                     .store(value, Ordering::SeqCst);
+                // A connection's poll looks at it.
+                self.hub.all_changed();
                 advance(position, taken)
             }
             // `proc_dou8vec_minmax`, 1 to 255.
@@ -4184,6 +4188,7 @@ mod tests {
                 file,
                 network: Arc::clone(&network),
                 host: Arc::clone(&host),
+                hub: Arc::default(),
             };
             file.take(text, &mut { position }, false)
         };
@@ -4231,6 +4236,7 @@ mod tests {
                 file,
                 network: Arc::clone(&network),
                 host: Arc::clone(&host),
+                hub: Arc::default(),
             };
             file.take(text, &mut { position }, false)
         };
@@ -4309,6 +4315,7 @@ mod tests {
                 file,
                 network: Arc::clone(&network),
                 host: Arc::clone(&host),
+                hub: Arc::default(),
             };
             file.take(text, &mut 0, false)
         };
@@ -4375,6 +4382,7 @@ mod tests {
                 file,
                 network: Arc::clone(&network),
                 host: Arc::clone(&host),
+                hub: Arc::default(),
             };
             let read = || String::from_utf8(net_line(&network, file)).unwrap();
             let mut position = 0;

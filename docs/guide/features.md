@@ -835,7 +835,8 @@ kernel.
   file (woken by each signal of the dispositions of the thread that added
   it, as Linux's `signalfd_notify`), a timerfd (at its expiry's time), a
   TCP or UDP socket (as data, a connection, room, the connection's opening
-  or an error comes, as Linux's socket callbacks wake it; while an epoll
+  or an error comes, or as a datagram it sent leaves its send buffer, as
+  Linux's socket callbacks wake it; while an epoll
   watches a connection to the host, the bytes it gets from the host are
   placed at the time they came, as a timer's expiry is, even when the
   guest's buffer had no room for them yet: on a Linux host, the time the
@@ -9588,8 +9589,10 @@ kernel.
   `select`, io_uring or aio then: another real-time signal of a number already
   waiting counts, a standard signal already pending or one ignored and
   unblocked does not, nor one the init of a nested PID namespace drops
-  unblocked as it has no handler (`SIGNAL_UNKILLABLE`); a new mask is an
-  edge too. A process that shares the dispositions through `CLONE_SIGHAND`
+  unblocked as it has no handler (`SIGNAL_UNKILLABLE`); a new mask
+  of one signal file is an edge for every one of the process, and when a
+  signal or a new mask wakes several on one epoll, the one added last is
+  listed first. A process that shares the dispositions through `CLONE_SIGHAND`
   without `CLONE_THREAD` shares these edges, as the `sighand_struct`'s
   `signalfd_wqh` that `signalfd_notify` wakes is the one every signal file
   of those processes waits on: a signal queued to the other process is an
@@ -10310,7 +10313,8 @@ IPv4 address or an IPv6 one (`[::1]`), each with a port or for every port
     returns `EINPROGRESS`, the socket then becomes writable, and `SO_ERROR`
     gives the result once. A second call is `EALREADY`, 0 once connected,
     then `EISCONN`; a failed one gives its error, or `ECONNABORTED` once
-    `SO_ERROR` took it. An IPv6 socket reaches IPv4 addresses as
+    `SO_ERROR` took it, or `EINVAL` once it was shut down, until it is
+    disconnected. An IPv6 socket reaches IPv4 addresses as
     `::ffff:a.b.c.d`.
   - **A destination the policy does not allow** is `ENETUNREACH`, except
     port 53, which is the DNS stub (see below), and a loopback address

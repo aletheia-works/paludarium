@@ -79,6 +79,9 @@ pub(crate) struct Link {
     /// the other ([`Flows::unsent`]), for its waker, which runs with `flows`
     /// locked.
     unsent: [AtomicU64; 2],
+    /// The same as it was when `flows` was last let go, so that each side is
+    /// told as it falls ([`Stream::went_out`]).
+    waiting: [AtomicU64; 2],
     host: Arc<dyn paludarium_host::Host>,
     /// The urgent byte toward each side, and what tells each of its arrival.
     urgent: Mutex<[Urgent; 2]>,
@@ -231,6 +234,7 @@ impl Link {
             first: AtomicU8::new(NO_SIDE),
             ended: [AtomicU64::new(NOT_ENDED), AtomicU64::new(NOT_ENDED)],
             unsent: [AtomicU64::new(0), AtomicU64::new(0)],
+            waiting: [AtomicU64::new(0), AtomicU64::new(0)],
             host: Arc::clone(host),
             urgent: Mutex::default(),
             notify,
@@ -473,8 +477,9 @@ impl Link {
         heard
     }
     /// Counts what each side has sent on its devices ([`Way`]) and in its
-    /// network, sets when the connection's timers are next to be run, and tells of a request
-    /// that has opened or been dropped.
+    /// network, sets when the connection's timers are next to be run, and
+    /// tells of a request that has opened or been dropped, and each side as
+    /// its bytes go out.
     fn arm(&self, flows: &mut Flows) {
         let sent = flows.take_sent();
         for (way, lens) in self.ways.iter().zip(sent) {
@@ -520,6 +525,14 @@ impl Link {
                         opens();
                     }
                 }
+            }
+        }
+        for side in 0..2 {
+            let waits = flows.unsent(side);
+            if waits < self.waiting[side].swap(waits, Ordering::SeqCst)
+                && let Some(stream) = self.streams[side].upgrade()
+            {
+                stream.went_out();
             }
         }
         let at = flows.wake().map_or(NEVER, |at| at.saturating_mul(1000));

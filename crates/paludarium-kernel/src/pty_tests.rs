@@ -2385,6 +2385,54 @@ fn pty_vhangup_hangs_up_either_side_and_tioccons_takes_one_terminal() {
     );
 }
 
+/// An epoll that watches another, or one that watches that, is told of a new
+/// `termios` whenever the inner one, which waits for the slave's room to
+/// write by an edge, has an event for it, and so is `poll`.
+#[test]
+fn an_epoll_of_an_epoll_hears_of_a_new_termios() {
+    const ET: u32 = 1 << 31;
+    let wait = |e: &mut Env, ep: i64| {
+        let events = e.call(232, [ep as u64, BUF, 4, 0, 0, 0]);
+        assert!((0..=1).contains(&events), "{events}");
+        if events == 0 {
+            return 0;
+        }
+        u32::from_le_bytes(e.get(BUF, 4).try_into().unwrap())
+    };
+    for inner_events in [POLLOUT as u32 | ET, (POLLIN | POLLOUT) as u32 | ET] {
+        for edge in [0, ET] {
+            let mut e = Env::new();
+            let (_, s) = e.openpty();
+            let [inner, outer, top] = [(); 3].map(|()| e.call(291, [0; 6]));
+            for (ep, fd, events) in [
+                (inner, s, inner_events),
+                (outer, inner, POLLIN as u32 | edge),
+                (top, outer, POLLIN as u32 | edge),
+            ] {
+                let mut event = events.to_le_bytes().to_vec();
+                event.extend_from_slice(&[0; 8]);
+                e.put(ARG, &event);
+                assert_eq!(e.call(233, [ep as u64, 1, fd as u64, ARG, 0, 0]), 0);
+            }
+            assert_eq!(wait(&mut e, inner), POLLOUT as u32);
+            for from in [inner, outer, top, outer] {
+                assert_eq!(wait(&mut e, from), 0);
+                let (_, t) = e.get_termios(s);
+                e.set_flags(s, t.iflag, t.oflag, t.lflag ^ ECHO);
+                let mut poll = (inner as i32).to_le_bytes().to_vec();
+                poll.extend_from_slice(&[POLLIN as u8, 0, 0, 0]);
+                e.put(ARG, &poll);
+                assert_eq!(e.call(7, [ARG, 1, 0, 0, 0, 0]), 1);
+                if from != inner {
+                    assert_eq!(wait(&mut e, from), POLLIN as u32);
+                }
+                assert_eq!(wait(&mut e, inner), POLLOUT as u32);
+                assert_eq!(wait(&mut e, inner), 0);
+            }
+        }
+    }
+}
+
 /// An epoll lists two masters in the order their slaves first wrote to
 /// them, as Linux's ready list does, not by descriptor.
 #[test]
@@ -2408,4 +2456,26 @@ fn an_epoll_lists_masters_in_the_order_their_slaves_first_wrote() {
     assert_eq!(e.call(EPOLL_WAIT, [ep as u64, BUF, 4, 0, 0, 0]), 2);
     let data = |at: usize| u64::from_le_bytes(e.get(BUF + at as u64, 8).try_into().unwrap());
     assert_eq!((data(4), data(16)), (2, 1));
+}
+
+/// A smaller `VMIN` makes the bytes that wait enough for a poll, and wakes
+/// nobody; an epoll finds it all the same.
+#[test]
+fn an_epoll_finds_a_slave_readable_at_a_smaller_vmin() {
+    let mut e = Env::new();
+    let (m, s) = e.openpty();
+    let (_, mut t) = e.get_termios(s);
+    (t.iflag, t.oflag, t.lflag) = (0, 0, 0);
+    (t.cc[VMIN], t.cc[VTIME]) = (5, 0);
+    e.set_termios(s, &t);
+    let ep = e.call(291, [0; 6]) as u64;
+    let mut event = (POLLIN as u32).to_le_bytes().to_vec();
+    event.extend_from_slice(&1u64.to_le_bytes());
+    e.put(ARG, &event);
+    assert_eq!(e.call(233, [ep, 1, s as u64, ARG, 0, 0]), 0);
+    e.write(m, b"123");
+    assert_eq!(e.call(232, [ep, BUF, 4, 0, 0, 0]), 0);
+    t.cc[VMIN] = 3;
+    e.set_termios(s, &t);
+    assert_eq!(e.call(232, [ep, BUF, 4, 0, 0, 0]), 1);
 }

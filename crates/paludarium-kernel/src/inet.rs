@@ -2120,7 +2120,11 @@ impl Network {
                 // One whose neighbour is unresolved again waits again.
                 let draw = u32::from_le_bytes(random(&*u.host));
                 let held_again = u.held.let_go();
-                let send = || self.unicast_out(u.out, reach, (now, draw), None);
+                let leaving = Leaving {
+                    of: None,
+                    stamps: None,
+                };
+                let send = || self.unicast_out(u.out, reach, (now, draw), leaving);
                 match crate::socket_memory::for_nobody(send) {
                     Some(Unsent::Waits(at, hop, out)) => {
                         if let Some(held) = held_again() {
@@ -2252,7 +2256,7 @@ impl Network {
         out: Out,
         reach: Reach,
         (now, draw): (Option<u64>, u32),
-        stamps: Option<Stamps<'_>>,
+        leaving: Leaving<'_>,
     ) -> Option<Unsent> {
         // One whose first fragments were dropped as it waited sends the
         // rest, which the destination never puts together.
@@ -2277,7 +2281,7 @@ impl Network {
             Reach::Dropped => {
                 let frames = frames::udp(out.v6, out.len, out.mtu, frames::ETHERNET);
                 self.send_out(out.index, &frames);
-                show(stamps);
+                leaving.show();
                 return None;
             }
         };
@@ -2309,10 +2313,12 @@ impl Network {
         // hold it back: its address's bucket too, of the address as IPv4
         // has it where it is mapped, unless `from` is the peer's own and
         // so its route goes through its loopback.
-        let mut stamps = stamps;
-        if receiver.is_none() {
-            show(stamps.take());
-        }
+        let leaving = if receiver.is_none() {
+            leaving.show();
+            None
+        } else {
+            Some(leaving)
+        };
         let sender = plain(from.ip());
         let refused = receiver.is_none()
             && answer.is_some()
@@ -2344,8 +2350,8 @@ impl Network {
             there.mib.icmp_out(v6, dest_unreach(v6), 1);
             self.mib.icmp_in(v6, dest_unreach(v6), 1);
         }
-        match receiver {
-            Some(receiver) => {
+        match receiver.zip(leaving) {
+            Some((receiver, leaving)) => {
                 let way = arrival::Way::Veth {
                     index: peer_index,
                     src: own_mac,
@@ -2354,7 +2360,7 @@ impl Network {
                 };
                 let copies = [(receiver, peer_index, way)];
                 // Where the memory limit has no room for it, its process ends.
-                let _ = deliver(copies, from, bytes, (sent, page.as_ref()), stamps);
+                let _ = deliver(copies, from, bytes, (sent, page.as_ref()), leaving);
             }
             None if refused => return Some(Unsent::Refused(out, icmp_ttl)),
             None => {}
@@ -2884,6 +2890,9 @@ enum Connection {
     Unconnected,
     Connecting,
     Connected,
+    /// It failed to connect, and `shutdown` came before another `connect`:
+    /// it takes none until it is disconnected.
+    ShutDown,
 }
 
 /// A DNS query the stub owes an answer, as one datagram from `from`.
@@ -4058,6 +4067,9 @@ struct Signals {
     /// How many times an error was reported (`sk_error_report`), each a
     /// wake-up of `EPOLLERR` that an edge-triggered wait sees.
     reports: AtomicU64,
+    /// How many of a UDP socket's datagrams have left its send buffer, or
+    /// were dropped from it.
+    departures: AtomicU64,
     /// The epoll interests told of the socket's first wake-up since they
     /// looked, as Linux's socket callbacks wake its wait queue
     /// ([`FileHandle::watch_wakes`]).
@@ -4077,6 +4089,15 @@ struct Signals {
     /// cleared: once placed in time, the machine's wake-ups stay so
     /// ([`paludarium_host::fs::WakeClock::time`]), as for a timerfd.
     watched: AtomicBool,
+}
+/// Asks for a look at the socket ([`paludarium_host::WakeWatchers::look`])
+/// once a call that may change what a poll of it gives, and wakes nobody,
+/// is over.
+struct Looks<'a>(&'a Signals);
+impl Drop for Looks<'_> {
+    fn drop(&mut self) {
+        self.0.wakes.look();
+    }
 }
 impl Signals {
     /// The socket's `TCP_NOTSENT_LOWAT`, or while that is 0 its network
@@ -4199,6 +4220,12 @@ impl Signals {
             self.send(Reason::In);
         }
     }
+    /// Tells that a datagram has left the send buffer, counted first, for a
+    /// wait beside this ([`InetSocket::changes`]).
+    fn left(&self) {
+        self.departures.fetch_add(1, Ordering::SeqCst);
+        self.waiters().woke(wake_key::SOCKET_OUTPUT);
+    }
     /// `SOCK_WAKE_SPACE`: `POLL_OUT` once, if the buffer was found full.
     fn space(&self) {
         if self.no_space.swap(false, Ordering::SeqCst) {
@@ -4258,6 +4285,9 @@ fn stream_waker(
     Arc::new(move |event| {
         let stream = Weak::upgrade(&stream);
         match event {
+            // What is unsent fell, which `tcp_poll` looks at, but Linux
+            // wakes nobody until the peer has the bytes.
+            Event::Out => return signals.wakes.look(),
             // `tcp_finish_connect`'s `sk_state_change` wakes every waiter.
             Event::Connected => {
                 signals.waiters().woke_all();
@@ -4515,6 +4545,7 @@ impl InetSocket {
     /// Makes `error` the pending error without reporting it, as
     /// `do_recvmmsg` writes `sk_err`.
     pub(crate) fn store_error(&self, error: Errno) {
+        let _looks = Looks(&self.signals);
         let mut s = self.lock();
         s.note();
         s.error = Some(error);
@@ -4757,6 +4788,7 @@ impl InetSocket {
     /// Puts back at the queue's head the stamps [`Self::take_tx_stamps`]
     /// took and did not give up, in their order (`skb_queue_splice`).
     pub(crate) fn put_back(&self, stamps: Vec<TakenStamp>) {
+        let _looks = Looks(&self.signals);
         let mut s = self.lock();
         for stamp in stamps.into_iter().rev() {
             s.errors.push_front(stamp.error);
@@ -4862,7 +4894,11 @@ impl InetSocket {
         }
         let draw = u32::from_le_bytes(self.random());
         let when = (self.now(), draw);
-        match self.network.unicast_out(out, reach, when, stamps) {
+        let leaving = Leaving {
+            of: Some(self),
+            stamps,
+        };
+        match self.network.unicast_out(out, reach, when, leaving) {
             Some(Unsent::Waits(at, hop, out)) => {
                 if self.now().is_some() {
                     self.wait_for_neighbour(at, (out.index, hop), out);
@@ -5177,7 +5213,12 @@ impl InetSocket {
         let mut s = self.lock();
         s.note();
         let Some(stream) = s.stream.clone() else {
-            return Err(ENOTCONN);
+            // An error kept over a disconnect goes first ([`Self::renew`]).
+            return match s.error.take() {
+                Some(error) => Err(error),
+                None if s.read_shut => Ok(Received::bytes(0)),
+                None => Err(ENOTCONN),
+            };
         };
         let ends = !peek && buf.len() > 0;
         let queued = stream.queued().0;
@@ -5359,13 +5400,17 @@ impl InetSocket {
         };
         s.note();
         let Some(stream) = s.stream.clone() else {
-            return Err(Errno::EPIPE);
+            return Err(s.error.take().unwrap_or(Errno::EPIPE));
         };
         // Read before the write: a connection open then was open for it,
         // so its EAGAIN is a full buffer and not one still connecting,
         // which Linux's `sk_stream_wait_connect` refuses without
         // `SOCKWQ_ASYNC_NOSPACE`.
         let was_open = stream.phase() == Phase::Open;
+        // Shut down before it connected.
+        if was_open && s.write_shut {
+            return Err(s.error.take().unwrap_or(Errno::EPIPE));
+        }
         if let Some((link, side)) = Self::joined(&s) {
             if ask.keyed {
                 self.stamped_by(&mut s, &options, (&link, side));
@@ -5460,7 +5505,8 @@ impl InetSocket {
     /// (an io_uring request's issue, as `O_NONBLOCK`). As Linux's
     /// `__inet_stream_connect`: `EISCONN` once connected or listening,
     /// `EALREADY` while still connecting, `EINPROGRESS` when a nonblocking
-    /// one starts, and the pending error, or `ECONNABORTED`, when it failed.
+    /// one starts, and the pending error, or `ECONNABORTED`, when it failed;
+    /// `EINVAL` once a failed one was shut down.
     /// A loopback address where a guest socket listens is reached in the
     /// kernel; one where none does is refused, unless the policy allows the
     /// host's.
@@ -5470,6 +5516,7 @@ impl InetSocket {
         address: Option<SocketAddr>,
         nowait: bool,
     ) -> Result<u64, Errno> {
+        let _looks = Looks(&self.signals);
         if self.datagram {
             return self.connect_datagram(address);
         }
@@ -5491,6 +5538,7 @@ impl InetSocket {
             let pending = match connection {
                 Connection::Connected => return Err(EISCONN),
                 Connection::Connecting => EALREADY,
+                Connection::ShutDown => return Err(Errno::EINVAL),
                 Connection::Unconnected => {
                     let plain_to = SocketAddr::new(plain(address.ip()), address.port());
                     // An IPv6 group's address is not reached, whatever its
@@ -5643,12 +5691,15 @@ impl InetSocket {
                         stream.set_clock(realtime(&self.host));
                     }
                     stream.set_nodelay(options.no_delay);
+                    // What `shutdown` marked while there was no connection
+                    // stays (`sk_shutdown`).
                     if let Some(old) = s.stream.replace(Arc::clone(&stream)) {
                         old.close();
+                        s.read_shut = false;
+                        s.write_shut = false;
                     }
                     s.noted = false;
                     s.error = None;
-                    s.read_shut = false;
                     s.eof_read = false;
                     s.counts = Counts::new(self.now(), &options);
                     s.connection = Connection::Connecting;
@@ -5726,39 +5777,51 @@ impl InetSocket {
             self.hub.changed();
             return if connected { Ok(0) } else { Err(ENOTCONN) };
         }
-        // A listener stops for SHUT_RD, as Linux's `inet_shutdown`
-        // disconnects it, and ignores SHUT_WR.
-        if s.listen.is_some() {
-            if how != 1 {
-                self.renew(&mut s);
-            }
-            return Ok(0);
-        }
         s.note();
-        let Some(stream) = s.stream.clone() else {
-            return Err(ENOTCONN);
-        };
-        match stream.phase() {
-            Phase::Connecting => {
-                self.renew(&mut s);
-                Ok(0)
-            }
-            Phase::Failed(_) => Err(ENOTCONN),
-            Phase::Open if closed(&stream) => Err(ENOTCONN),
-            Phase::Open => {
+        let result = match s.stream.clone() {
+            // A listener stops for SHUT_RD, as Linux's `inet_shutdown`
+            // disconnects it, and ignores SHUT_WR.
+            _ if s.listen.is_some() => {
                 if how != 1 {
-                    s.read_shut = true;
+                    self.renew(&mut s);
                 }
-                if how != 0 {
-                    stream.shutdown_write();
-                }
-                s.came.others += 1;
-                // `inet_shutdown` wakes every waiter, whichever way it was.
-                self.signals.waiters().woke_all();
-                self.hub.changed();
                 Ok(0)
             }
-        }
+            // Marked all the same, also once it connects.
+            None => {
+                s.read_shut |= how != 1;
+                s.write_shut |= how != 0;
+                Err(ENOTCONN)
+            }
+            Some(stream) => match stream.phase() {
+                Phase::Connecting => {
+                    self.renew(&mut s);
+                    Ok(0)
+                }
+                Phase::Failed(_) => {
+                    if s.connection == Connection::Connecting {
+                        s.connection = Connection::ShutDown;
+                    }
+                    Err(ENOTCONN)
+                }
+                Phase::Open if closed(&stream) => Err(ENOTCONN),
+                Phase::Open => {
+                    if how != 1 {
+                        s.read_shut = true;
+                    }
+                    if how != 0 {
+                        stream.shutdown_write();
+                    }
+                    Ok(0)
+                }
+            },
+        };
+        s.came.others += 1;
+        drop(s);
+        // `inet_shutdown` wakes every waiter, whatever it found.
+        self.signals.waiters().woke_all();
+        self.hub.changed();
+        result
     }
     /// The socket's own address: the host's once connected, or the
     /// loopback connection's, else the one it is bound to, else the
@@ -6274,6 +6337,8 @@ impl InetSocket {
             // (`udp_flush_pending_frames`).
             if let Err(error) = self.add_to_cork(bytes, fault, fragment) {
                 self.lock().cork = None;
+                // What waited leaves the send buffer all the same.
+                self.signals.left();
                 return Err(error);
             }
             if !corking {
@@ -6617,7 +6682,11 @@ impl InetSocket {
                     let iif = if own { index as u32 } else { peer_index };
                     (receiver, iif, way)
                 });
-                deliver(copies, from, bytes, (&sent, hold.as_ref()), stamps)?;
+                let leaving = Leaving {
+                    of: Some(self),
+                    stamps,
+                };
+                deliver(copies, from, bytes, (&sent, hold.as_ref()), leaving)?;
                 return Ok(bytes.len());
             }
             // Out through `lo`, which takes it in as its own whatever its
@@ -6639,10 +6708,18 @@ impl InetSocket {
                 match self.ports().receiver(plain_to, from, lo) {
                     Some(receiver) => {
                         let copies = [(receiver, lo, arrival::Way::Loopback)];
-                        deliver(copies, from, bytes, (&sent, hold.as_ref()), stamps)?;
+                        let leaving = Leaving {
+                            of: Some(self),
+                            stamps,
+                        };
+                        deliver(copies, from, bytes, (&sent, hold.as_ref()), leaving)?;
                     }
                     None => {
-                        show(stamps);
+                        Leaving {
+                            of: Some(self),
+                            stamps,
+                        }
+                        .show();
                         self.network.mib.udp(v6, crate::snmp::Udp::NoPorts);
                     }
                 }
@@ -6784,12 +6861,20 @@ impl InetSocket {
                     dif
                 };
                 let copies = [(receiver, iif, arrival::Way::Loopback)];
-                deliver(copies, from, bytes, (&sent, hold.as_ref()), stamps)?;
+                let leaving = Leaving {
+                    of: Some(self),
+                    stamps,
+                };
+                deliver(copies, from, bytes, (&sent, hold.as_ref()), leaving)?;
                 return Ok(bytes.len());
             }
             // A nested namespace has no stub.
             if dest.port() != DNS || self.network.isolated {
-                show(stamps);
+                Leaving {
+                    of: Some(self),
+                    stamps,
+                }
+                .show();
                 self.network.mib.udp(v6, crate::snmp::Udp::NoPorts);
                 // The loopback answers with ICMP's port unreachable, which
                 // goes back out through it, and which only a socket
@@ -6843,7 +6928,11 @@ impl InetSocket {
             .collect();
         let whole = queries.iter().map(|(_, size)| size).sum();
         let mut held = self.hub.hold_sent(whole)?;
-        show(stamps);
+        Leaving {
+            of: Some(self),
+            stamps,
+        }
+        .show();
         if queries.is_empty() {
             return Ok(bytes.len());
         }
@@ -9090,19 +9179,22 @@ impl InetSocket {
     /// bound itself is kept, and the soft error. One that was connecting, or
     /// connected and not closed on both sides, has `ECONNRESET` pending.
     fn renew(&self, s: &mut State) {
+        s.note();
         let counted = Self::changes(s);
         let mut old = std::mem::take(s);
         s.came.others = counted.0.max(counted.1) + 1;
         s.role = old.role;
         s.soft_error = old.soft_error;
-        s.error = old.stream.as_ref().and_then(|stream| {
-            let ends = match stream.phase() {
+        let ends = old
+            .stream
+            .as_ref()
+            .is_some_and(|stream| match stream.phase() {
                 Phase::Connecting => true,
                 Phase::Open => !closed(stream),
                 Phase::Failed(_) => false,
-            };
-            ends.then_some(ECONNRESET)
-        });
+            });
+        // An error nobody has read stays.
+        s.error = if ends { Some(ECONNRESET) } else { old.error };
         if old.listen.is_some() {
             self.ports().stop_listening(&self.this);
         }
@@ -9282,11 +9374,11 @@ impl FileHandle for InetSocket {
         self.signals.time_host_wakes();
         true
     }
-    /// What is due for its connection ([`Self::settle`]).
-    fn catch_up(&self) {
-        if !self.datagram {
-            self.settle();
-        }
+    /// What comes to it wakes. What its own calls change is a look
+    /// ([`Looks`]), and so is room that wakes no writer. What is due by now,
+    /// a wait runs before it looks ([`crate::epoll`]).
+    fn tells_every_change(&self) -> bool {
+        true
     }
     fn with_xattrs(&self, f: &mut dyn FnMut(&mut paludarium_host::Xattrs)) -> Result<(), Errno> {
         self.xattrs.with(f)
@@ -9304,6 +9396,7 @@ impl FileHandle for InetSocket {
             // Before what they count, which a lookup's answer may change
             // meanwhile: too low, they report a wake-up, and too high lose one.
             let (input, output) = Self::datagram_changes(&s);
+            let output = output + self.signals.departures.load(Ordering::SeqCst);
             // `udp_poll` of a blocking socket not shut for reading looks at
             // the first datagram (`first_packet_length`), which moves those
             // that have come to an empty reader's queue.
@@ -9344,7 +9437,9 @@ impl FileHandle for InetSocket {
         Self::collect_stamps(&mut s);
         let error = u32::from(s.error.is_some() || !s.errors.is_empty()) * POLLERR;
         let (Some(stream), Some((ready, phase))) = (s.stream.clone(), read) else {
-            return Ok((OUT | POLLHUP | error, s.came.others, s.came.others));
+            let read_end = u32::from(s.read_shut) * (IN | POLLRDHUP);
+            let mask = OUT | POLLHUP | read_end | error;
+            return Ok((mask, s.came.others, s.came.others));
         };
         // An urgent byte waiting is `POLLPRI`; not inline, a read at its mark
         // needs a byte past it (`tcp_poll`).
@@ -9363,7 +9458,9 @@ impl FileHandle for InetSocket {
             Phase::Open => {
                 // What is written and not sent must be less than half the
                 // low-water mark too (`tcp_stream_memory_free`, woken).
-                let writable = ready.writable && (ready.write_closed || self.memory_free(&s, 1));
+                let write_end = ready.write_closed || s.write_shut;
+                let writable = s.write_shut
+                    || ready.writable && (ready.write_closed || self.memory_free(&s, 1));
                 if !writable {
                     self.signals.full();
                 }
@@ -9372,7 +9469,7 @@ impl FileHandle for InetSocket {
                     | (u32::from(readable || s.read_shut) * IN)
                     | (u32::from(writable) * OUT)
                     | (u32::from(read_end) * POLLRDHUP)
-                    | (u32::from(read_end && ready.write_closed) * POLLHUP)
+                    | (u32::from(read_end && write_end) * POLLHUP)
             }
         };
         Ok((
@@ -9832,7 +9929,10 @@ impl InetSocket {
         // `sk_shutdown`: what the guest shut down, and the peer's end
         // (`tcp_fin`).
         let ready = stream.readiness();
-        let shut = shutdown(s.read_shut || ready.read_closed, ready.write_closed);
+        let shut = shutdown(
+            s.read_shut || ready.read_closed,
+            s.write_shut || ready.write_closed,
+        );
         let timer = if state == TCP_SYN_SENT {
             self.syn_of(stream)
                 .map_or((IDIAG_TIMER_ON, 0, None), |(tries, next)| {
@@ -10784,18 +10884,31 @@ struct Stamps<'a> {
     made: Vec<QueuedError>,
     queued: usize,
 }
-/// Queues the stamps, if any, of a datagram that comes to no socket, as far as
-/// there is room for them, and tells of them.
-fn show(mut stamps: Option<Stamps<'_>>) {
-    // Nothing here ends a process.
-    let _ = count(&[], stamps.as_mut());
-    tell(stamps);
+/// A datagram on its way out of the send buffer of the socket it is `of`, if
+/// that is still open, and the stamps it asks for.
+struct Leaving<'a> {
+    of: Option<&'a InetSocket>,
+    stamps: Option<Stamps<'a>>,
 }
-/// Tells the socket of the stamps queued ([`count`]).
-fn tell(stamps: Option<Stamps<'_>>) {
-    if let Some(stamps) = stamps {
-        for _ in 0..stamps.queued {
-            stamps.socket.report_error();
+impl Leaving<'_> {
+    /// Queues the stamps of one that comes to no socket, as far as there is
+    /// room for them, and tells of it.
+    fn show(mut self) {
+        // Nothing here ends a process.
+        let _ = count(&[], self.stamps.as_mut());
+        self.tell();
+    }
+    /// Tells the socket of the stamps queued ([`count`]), and that the
+    /// datagram has left, before that comes anywhere: `sock_wfree` wakes for
+    /// output as the device takes it.
+    fn tell(self) {
+        if let Some(stamps) = self.stamps {
+            for _ in 0..stamps.queued {
+                stamps.socket.report_error();
+            }
+        }
+        if let Some(socket) = self.of {
+            socket.signals.left();
         }
     }
 }
@@ -10923,7 +11036,7 @@ fn deliver(
     from: SocketAddr,
     bytes: &[u8],
     (sent, page): (&arrival::Sent, Option<&Arc<PageHold>>),
-    mut stamps: Option<Stamps<'_>>,
+    mut leaving: Leaving<'_>,
 ) -> Result<(), Errno> {
     let copies: Vec<_> = copies.into_iter().collect();
     let (mut arriving, mut lost) = (Vec::new(), Vec::new());
@@ -10931,11 +11044,11 @@ fn deliver(
         let into = (&mut arriving, &mut lost);
         receiver.take_in(scoped(from, *iif), bytes, (*iif, *way), sent, into);
     }
-    let mut held = count(&arriving, stamps.as_mut())?;
+    let mut held = count(&arriving, leaving.stamps.as_mut())?;
     for (receiver, how) in lost {
         receiver.lose(plain(from.ip()).is_ipv6(), how);
     }
-    tell(stamps);
+    leaving.tell();
     for one in arriving {
         let held = one.placed.get().then(|| held.split(one.size));
         one.receiver.put(one, held, (sent, page));
@@ -12350,6 +12463,7 @@ fn set_multicast4(
 fn set_option(c: &mut Context<'_>, socket: &InetSocket, a: [u64; 6]) -> Result<u64, Errno> {
     let (level, name, at, len) = (a[1], a[2], a[3], a[4]);
     let tcp = !socket.datagram;
+    let _looks = Looks(&socket.signals);
     // No level takes a negative length, and `SOL_SOCKET` reads its `int`
     // before it looks at the name, but for `SO_BINDTODEVICE`'s.
     if (len as u32 as i32) < 0 {

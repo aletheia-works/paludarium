@@ -2763,6 +2763,10 @@ impl FileHandle for Master {
         state.watchers[MASTER_OUT].add(waiter);
         true
     }
+    /// What makes it ready is an edge ([`State::watchers`]).
+    fn tells_every_change(&self) -> bool {
+        true
+    }
     fn read(&self, out: &mut [u8]) -> Result<usize, Errno> {
         if out.is_empty() {
             return Ok(0);
@@ -2839,6 +2843,10 @@ impl FileHandle for Slave {
         let state = self.terminal.lock();
         state.watchers[SLAVE_IN].add(waiter);
         state.watchers[SLAVE_OUT].add(waiter);
+        true
+    }
+    /// As the master's.
+    fn tells_every_change(&self) -> bool {
         true
     }
     fn read(&self, out: &mut [u8]) -> Result<usize, Errno> {

@@ -3,7 +3,7 @@ use crate::socket_memory::{self, HeldBytes, SocketMemory};
 use crate::syscalls::{Context, Outcome};
 use paludarium_host::{FileHandle, FileStat, WaitToken};
 use paludarium_types::Errno;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
 /// `eventfd(count)`: `eventfd2` without flags, as Linux's
@@ -177,8 +177,16 @@ pub(crate) struct ReadinessHub {
     pub deadlines: Arc<crate::deadlines::Deadlines>,
     /// The memory limit the sockets' bytes count against, if there is one.
     pub memory: std::sync::OnceLock<Arc<SocketMemory>>,
+    /// How often something changed that any file may depend on, such as a
+    /// setting of `/proc/sys`: each epoll then looks at all its files once.
+    pub shared: AtomicU64,
 }
 impl ReadinessHub {
+    /// Something that any file may depend on changed ([`Self::shared`]).
+    pub fn all_changed(&self) {
+        self.shared.fetch_add(1, Ordering::SeqCst);
+        self.changed();
+    }
     /// Counts `bytes` a socket queues against the memory limit, until the
     /// guard goes; `None` where they do not fit.
     pub fn hold(&self, bytes: usize) -> Option<HeldBytes> {

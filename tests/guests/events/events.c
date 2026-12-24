@@ -92,8 +92,8 @@ static void moves(struct Src s,int k,int out){char b[8]="b\n";
 static void table(int from,int to){static const unsigned events[7]={1,4,5,2,0x2000,0x40,0x100},modes[3]={0,ET,ONE};
  for(int k=from;k<to;k++)for(int v=0;v<7;v++)for(int m=0;m<3;m++)for(int max=1;max<5;max+=3)for(int n=0;n<5;n++){
   /* `docs/guide/limitations.md`: `EPOLLRDNORM` and `EPOLLWRNORM` of a pipe
-     or a socket, and the wake-up for output of a datagram sent over UDP. */
-  if((v==5&&(0x1ba>>k&1))||(v==6&&(0x1be>>k&1))||(k==7&&m==1&&(events[v]&4)))continue;
+     or a socket. */
+  if((v==5&&(0x1ba>>k&1))||(v==6&&(0x1be>>k&1)))continue;
   unsigned short r[4];struct Src s=source(k);I g=event(0,NB),e=ep();
   ctl(e,1,s.f,events[v]|modes[m],1);ctl(e,1,g,1|ET,2);r[0]=seen(e,4);
   if(m==2)ctl(e,3,s.f,events[v]|ONE,1);
@@ -126,8 +126,19 @@ static void ends(void){static unsigned short all[73][4];static const unsigned pm
    and saw the file as it was before; then as it is, twice each. Two
    rows wait for `EPOLLPRI` for input, as output stops and is flushed; in the
    last three a stream shuts down itself, `EPOLLRDHUP` for input too. */
+/* Two signal files on one epoll, A with one signal's mask and B maybe, and a
+   signal sent; then one's mask is set to the same, to more, to another or to
+   none, and two waits. Level- and edge-triggered, with a wait before it or not. */
+static void masks(void){U u1=1UL<<9,u2=1UL<<11,sets[4]={u1,u1|u2,u2,0},both=u1|u2;static unsigned short all[64][3];U none[2]={0,0};
+ sc(14,0,(U)&both,0,8,0,0);
+ for(int n=0;n<64;n++){I e=ep(),q[2];for(int i=0;i<2;i++)q[i]=sc(289,-1,(U)&u1,8,NB,0,0);
+  ctl(e,1,q[0],1|(n&8?ET:0),1);if(n&16)ctl(e,1,q[1],1|(n&8?ET:0),2);
+  S(62,S(39,0,0,0),10,0);if(n&4)all[n][0]=seen(e,4);
+  sc(289,q[n>>5],(U)&sets[n&3],8,0,0,0);
+  all[n][1]=seen(e,4);all[n][2]=seen(e,4);
+  sc(128,(U)&both,0,(U)none,8,0,0);closefd(q[0]);closefd(q[1]);closefd(e);}
+ S(1,1,all,sizeof(all));}
 static void wakes(void){for(int n=0;n<29;n++){int q[2]={-1,-1},on=1,how=n%3;unsigned addr[4]={2,0x0100007f,0,0};I a;unsigned short r[4];
-  if(n/3==1)continue; /* TCP, never connected: the same document */
   if(n<9){q[0]=S(41,2,(n<3?2:1)|NB,0);if(n<3||n>5)S(49,q[0],addr,16);if(n>5)S(50,q[0],4,0);}
   else if(n<18||n>25)sc(53,1,(n<12||n>25?1:n<15?5:2)|NB,0,(U)q,0,0);
   else if(n!=23){terminal(q);if(n>21)S(16,q[0],0x5420,&on);}
@@ -169,8 +180,63 @@ static void calls(int from,int to){for(int c=from;c<to;c++)for(int n=0;n<8;n++){
   S(1,1,r,12);
   for(int way=0;way<6;way++)closefd(e[way]);
   closefd(q[1]);closefd(q[0]);}}
+/* What a datagram sent over UDP wakes of its sender, which waits
+   edge-triggered for output and was seen before: each way to send one, or to
+   fail to, twice looked at, with how many bytes went. The second epoll waits
+   for the sender's output and the receiver's input, whose order it gives. */
+static void sends(void){for(int n=0;n<9;n++){int q[2],on=1;unsigned no[4]={2,0x0100007f,0,0},own[4]={0};int len=16;long r[8];
+  loopback(q,2);I s=q[1],e=ep(),d=ep(),x=S(41,2,2|NB,0);S(49,x,no,16);S(51,x,no,&len);closefd(x); /* a port nobody has */
+  if(n==5){len=16;S(51,s,own,&len);S(42,s,own,16);}
+  ctl(e,1,s,4|ET,1);ctl(d,1,q[0],1|ET,1);ctl(d,1,s,4|ET,2);seen(e,4);seen(d,4);
+  if(n==1)r[0]=sc(44,s,(U)"",0,0,0,0);
+  else if(n==2||n==3||n==8)r[0]=sc(44,s,(U)"abc",3,0x8000,0,0); /* MSG_MORE */
+  else if(n==4)r[0]=sc(44,s,(U)"abc",3,0,(U)no,16);
+  else if(n==6)r[0]=sc(44,s,(U)pressure_buffer,65508,0,0,0); /* EMSGSIZE */
+  else if(n==7){S(48,s,1,0);seen(e,4);seen(d,4);r[0]=sc(44,s,(U)"abc",3,0x4000,0,0);}
+  else r[0]=sc(44,s,(U)"abc",3,0,0,0);
+  r[1]=seen(e,4);r[2]=seen(d,4);
+  if(n==3)r[3]=sc(44,s,(U)"d",1,0,0,0);
+  else if(n==8)r[3]=sc(44,s,(U)pressure_buffer,65508,0x8000,0,0);
+  else if(n==2)r[3]=sc(54,s,17,1,(U)&on,4,0)|sc(54,s,17,1,(U)&(int){0},4,0); /* UDP_CORK, on and off */
+  else r[3]=0;
+  r[4]=seen(e,4);r[5]=seen(d,4);r[6]=sc(45,s,(U)pressure_buffer,8,0,0,0);r[7]=seen(e,4);
+  S(1,1,r,64);closefd(e);closefd(d);closefd(q[0]);closefd(s);}}
+static long bits(I fd){struct Poll p={(int)fd,0x203f,0};S(7,&p,1,0);return p.revents;}
+/* A TCP socket that is shut down with no connection: never connected, refused,
+   connected and closed at both ends, each way, then twice, listening, and
+   refused and disconnected; what it shows, what a read and a write of it
+   give (the write first in the last rows), the same once it connects and its peer wrote, and how it connects
+   again. Not how one that listened connects: that depends on the kernel. */
+static void unconnected(void){for(int n=0;n<24;n++){int how=n%3,kind=n/3,q[2],len=16,error=0;long r[18]={0};
+  unsigned a[4]={2,0x0100007f,0,0};I l=S(41,2,1|NB,0),s=S(41,2,1|NB,0),e=ep(),d=ep();S(49,l,a,16);S(51,l,a,&len);
+  struct Poll w={(int)s,4,0};
+  if(kind==1||kind>5){S(42,s,a,16);S(7,&w,1,1000);}
+  if(kind>5){unsigned none[4]={0};S(42,s,none,16);}
+  if(kind==4){S(42,s,a,16);S(7,&w,1,1000);len=4;sc(55,s,1,4,(U)&error,(U)&len,0);}
+  if(kind==5)S(50,s,4,0);
+  S(50,l,4,0);
+  if(kind==2){loopback(q,1);closefd(s);s=q[1];S(48,s,1,0);closefd(q[0]);nap(2000);S(0,s,pressure_buffer,8);}
+  ctl(e,1,s,1|ET,1);ctl(d,1,s,4|ET,1);seen(e,4);seen(d,4);
+  r[0]=S(48,s,how,0);r[1]=seen(e,4);r[2]=seen(d,4);r[3]=bits(s);
+  if(kind==3){r[0]=S(48,s,(how+1)%3,0);r[1]=seen(e,4);r[2]=seen(d,4);r[3]=bits(s);}
+  if(kind==7)r[5]=sc(44,s,(U)"abc",3,0x4000,0,0);
+  r[4]=S(0,s,pressure_buffer,8);if(kind!=7)r[5]=sc(44,s,(U)"abc",3,0x4000,0,0);
+  if(kind==5)goto shown;
+  r[6]=S(42,s,a,16);if(r[6]==-115){w.fd=(int)s;S(7,&w,1,1000);r[7]=S(42,s,a,16);}
+  r[8]=bits(s);r[9]=S(0,s,pressure_buffer,8);r[10]=sc(44,s,(U)"abc",3,0x4000,0,0);
+  w.fd=(int)l;w.events=1;S(7,&w,1,0);I c=sc(288,l,0,0,NB,0,0);
+  if(c>=0){nap(1000);r[11]=bits(c);r[12]=S(1,c,"xy",2);nap(1000);r[13]=S(0,s,pressure_buffer,8);closefd(c);}
+  else r[11]=c;
+  /* Again, then disconnected (AF_UNSPEC), and again. */
+  r[14]=S(42,s,a,16);{unsigned none[4]={0};r[15]=S(42,s,none,16);}
+  r[16]=bits(s);r[17]=S(42,s,a,16);
+  shown:S(1,1,r,144);closefd(e);closefd(d);closefd(s);closefd(l);}}
 static I run(I *o) {
  if(CASE==104){calls(0,14);return 0;}
+ if(CASE==106){sends();return 0;}
+ if(CASE==107){unconnected();return 0;}
+ if(CASE==108){masks();return 0;}
+ if(CASE==1000){calls(14,15);return 0;} /* as root; not built */
  if(CASE==101){table(0,7);return 0;}
  if(CASE==102){table(7,11);return 0;}
  if(CASE==103){wakes();return 0;}
@@ -371,8 +437,8 @@ static I run(I *o) {
   if(CASE==75)mask=blocked;
   if(CASE==76)action(1,0);
   if(CASE==77){fd=event(1,NB);ctl(e,1,fd,1,77);}
-  if(CASE<=76)alarm_us(CASE==75||CASE==76?1000:20000);
-  o[0]=sc(281,e,(U)out,CASE==78?0:1,CASE==75||CASE==76?20:500,(U)&mask,8);
+  if(CASE<=76)alarm_us(20000);
+  o[0]=sc(281,e,(U)out,CASE==78?0:1,CASE==75||CASE==76?200:500,(U)&mask,8);
   o[1]=signals;sc(14,2,0,(U)&after,8,0,0);o[2]=(after&blocked)!=0;
   alarm_us(0);return 0;
  }
@@ -463,8 +529,8 @@ static I run(I *o) {
  action((U)handler,0);e=ep();fd=event(0,NB);
  switch(id){
  case 48:alarm_us(20000);o[0]=wait(e,out,1,500);o[1]=signals;break;
- case 49:{U mask=1UL<<13;sc(14,0,(U)&mask,0,8,0,0);alarm_us(1000);o[0]=wait(e,out,1,20);o[1]=signals;alarm_us(0);break;}
- case 50:action(1,0);alarm_us(1000);o[0]=wait(e,out,1,20);o[1]=signals;break;
+ case 49:{U mask=1UL<<13;sc(14,0,(U)&mask,0,8,0,0);alarm_us(20000);o[0]=wait(e,out,1,200);o[1]=signals;alarm_us(0);break;}
+ case 50:action(1,0);alarm_us(20000);o[0]=wait(e,out,1,200);o[1]=signals;break;
  case 51:{U mask=0;o[0]=sc(281,e,(U)out,1,0,(U)&mask,8);break;}
  case 52:d=S(41,2,1,0);o[0]=d<0?d:0;closefd(d);break;
  case 53:d=S(41,10,1,0);o[0]=d<0?d:0;closefd(d);break;

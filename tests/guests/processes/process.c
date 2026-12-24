@@ -43742,6 +43742,85 @@ static void procm_restricted(const char *dir) {
     close(root);
     if (chdir("/")) return;
 }
+/* Every end of a path after every kind of name in the directory `place`,
+   opened to read, to empty and to make it, with no RESOLVE_* flag and with
+   each: what the open gives, `*` where it made the file and `!` where it
+   emptied one. Left out, as limitations.md says: a last link whose text ends
+   in a slash and leads to no directory, and (`-`) without a flag a `.` or `..`
+   after what is no directory in a mounted proc file system. */
+static void walk_table(const char *label, const char *place, int generated, int mounted) {
+    static const char *const made[] = {"absent", "file", "dir", "to-absent", "to-file", "to-dir",
+                                       "to-absent-slash", "to-file-slash", "to-dir-slash"};
+    static const char *const text[] = {"absent", "file", "dir", "absent/", "file/", "dir/"};
+    static const char *const kernels[] = {"absent", "version", "sysvipc", "mounts", "self"};
+    static const char *const ends[] = {"", "/", "//", "/.", "/./", "/..", "/../", "/./."};
+    static const int flags[] = {O_RDONLY, O_CREAT, O_CREAT | O_EXCL, O_WRONLY | O_TRUNC,
+                                O_WRONLY | O_CREAT | O_TRUNC, O_WRONLY | O_CREAT | O_EXCL | O_TRUNC};
+    static const unsigned long long resolve[] = {0, 1, 2, 4, 8, 16};
+    char path[64];
+    if (chdir(place)) return;
+    int file = -1;
+    if (!generated) {
+        file = open("file", O_RDWR | O_CREAT | O_CLOEXEC, 0644);
+        if (file < 0 || mkdir("dir", 0755)) return;
+        for (int i = 0; i < 6; i++) {
+            if (symlink(text[i], made[3 + i])) return;
+        }
+    }
+    for (int n = 0; n < (generated ? 5 : 9); n++) {
+        for (int e = 0; e < 8; e++) {
+            if (!generated && !e && (n == 6 || n == 7)) continue;
+            int left_out = mounted && strchr(ends[e], '.') && n != 2 && n != 4;
+            snprintf(path, sizeof path, "%s%s", generated ? kernels[n] : made[n], ends[e]);
+            printf("table %s %s:", label, path);
+            for (int f = 0; f < (generated ? 3 : 6); f++) {
+                printf(f ? " |" : "");
+                for (int r = 0; r < 6; r++) {
+                    struct stat st;
+                    if (left_out && !r) {
+                        printf(" -");
+                        continue;
+                    }
+                    if (!generated && ftruncate(file, 3)) return;
+                    int failed;
+                    if (r) {
+                        failed = nsy_openat2(AT_FDCWD, path, flags[f], resolve[r]);
+                    } else {
+                        int fd = open(path, flags[f] | O_CLOEXEC, 0);
+                        failed = fd < 0 ? errno : 0;
+                        if (fd >= 0) close(fd);
+                    }
+                    printf(" %d", failed);
+                    if (generated) continue;
+                    if (!unlink("absent")) printf("*");
+                    if (!fstat(file, &st) && st.st_size != 3) printf("!");
+                }
+            }
+            printf("\n");
+        }
+    }
+    if (!generated) {
+        close(file);
+        for (int i = 1; i < 9; i++) {
+            if (i != 2) unlink(made[i]);
+        }
+        rmdir("dir");
+    }
+    if (chdir("/")) return;
+}
+static void walk_tables(const char *mounted) {
+    static char places[][40] = {"/tmp/walk-table-XXXXXX", "/dev/shm/walk-table-XXXXXX", "/tmp/walk-tmpfs-XXXXXX"};
+    static const char *const labels[] = {"tmp", "shm", "tmpfs"};
+    for (int i = 0; i < 3; i++) {
+        if (!mkdtemp(places[i])) return;
+        if (i == 2) printf("table tmpfs=%d\n", procm_result(mount("tmpfs", places[i], "tmpfs", 0, NULL)));
+        walk_table(labels[i], places[i], 0, 0);
+        if (i == 2) umount2(places[i], 0);
+        rmdir(places[i]);
+    }
+    walk_table("proc", "/proc", 1, 0);
+    walk_table("mounted proc", mounted, 1, 1);
+}
 /* `openat2` with RESOLVE_* flags of the links of a process that `hidepid`
    hides, and of names that end in `.` or `..` and slashes. */
 static void procm_walk_ends(const char *dir, pid_t pid) {
@@ -43863,6 +43942,7 @@ static void procm_link_edges(const char *dir) {
     procm_ways(procs[1]);
     procm_refused_first(procs[1], sleeper);
     procm_walk_ends(procs[1], sleeper);
+    walk_tables(procs[1]);
     pid_t child = fork();
     if (!child) {
         static const char *links[] = {"cwd", "root", "cwd/", "exe", "cwd/.", "cwd/tmp", "root/tmp"};

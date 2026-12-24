@@ -2174,12 +2174,19 @@ still follow 7.0 and are moving to master
   And there a `..` after a file or a name that is not there
   (`/tmp/p/version/..`) opens the directory, where Linux gives `ENOTDIR` or
   `ENOENT`, as `/proc` itself does here; an open with `O_CREAT` tells
-  `EISDIR` or `EEXIST` of it, and of a `.` after a file. And a `..` out of
+  `EISDIR` or `EEXIST` of it, and of a `.` after a file. So does `openat2`
+  with `RESOLVE_*` flags by an absolute path, where `O_CREAT` can also open
+  the file itself, and `RESOLVE_NO_SYMLINKS` does not refuse a link there
+  (`/tmp/p/self`) with `ELOOP`. And a `..` out of
   such a file system, from a descriptor of its root, does not ask whether
   the caller may search the directories it then goes through (`EACCES`).
   And a name or a slash after a `cwd` or descriptor link in `/proc` that
   leads into such a file system (`/proc/self/fd/N/uptime`) goes on in the
   kernel's own `/proc`.
+- **A symbolic link whose text ends in a slash**: an open that follows one as
+  the last name of its path reaches a file it leads to, and one with
+  `O_CREAT` makes or opens that file. Linux gives `ENOTDIR`, and `EISDIR` for
+  `O_CREAT`. This is being implemented.
 - **A mount on a file in a process's `net`**: nothing is mounted there
   (`ENOENT`), as in Linux master (eeecea75ece2), where Linux 7.0 without that
   fix mounts on it and loses the mount at the next lookup. A unit test checks

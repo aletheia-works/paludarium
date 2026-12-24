@@ -787,14 +787,22 @@ pub(crate) fn open(
     // A name with a trailing slash is no file to make, whatever is there,
     // once the directory it is in is found: a link there is not followed
     // first (`open_last_lookups`).
-    if flags & (O_CREAT | O_PATH) == O_CREAT
-        && raw.last() == Some(&b'/')
-        && last_is_name(raw)
-        && walk(files, creds, dir, trimmed(raw), false)?
+    if flags & (O_CREAT | O_PATH) == O_CREAT && raw.last() == Some(&b'/') && last_is_name(raw) {
+        // A walk through `/dev` does not tell of `/dev/shm`, whose files are
+        // the file system's.
+        let in_a_directory = walk(files, creds, dir, trimmed(raw), false)?
             .parent
             .is_some()
-    {
-        return Err(Errno::EISDIR);
+            || directory_of(files, dir, raw).is_some_and(|parent| {
+                !generated(&parent)
+                    && files
+                        .fs()
+                        .metadata(&parent, true)
+                        .is_ok_and(|stat| stat.mode & TYPE == DIRECTORY)
+            });
+        if in_a_directory {
+            return Err(Errno::EISDIR);
+        }
     }
     may_follow_links(files, creds, dir, raw, follow)?;
     let found = search(files, creds, dir, raw, follow)?;

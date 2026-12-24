@@ -1344,6 +1344,156 @@ fn a_restricted_walk_tells_a_slash_after_dots_from_one_after_a_name() {
     }
     assert!(wrong.is_empty(), "{wrong:#?}");
 }
+/// Every end of a path (none, a slash, `.` and `..`, with a slash after
+/// them) after every kind of name, opened to read, to empty and to make it,
+/// with each `RESOLVE_*` flag and with none: what Linux's walk gives, a file
+/// made only where it makes one, and the bytes of one only gone where the
+/// open succeeds.
+#[test]
+fn the_end_of_a_path_makes_and_empties_only_what_it_names() {
+    const CHDIR: u64 = 80;
+    const CLOSE_RANGE: u64 = 436;
+    const UNLINK: u64 = 87;
+    const TRUNCATE: u64 = 76;
+    const SYMLINK: u64 = 88;
+    #[derive(Clone, Copy, PartialEq)]
+    enum Kind {
+        Absent,
+        File,
+        Directory,
+    }
+    use Kind::{Absent, Directory, File};
+    // The name, what is at its end, whether it is a link, and whether the
+    // link's text ends in a slash.
+    let made = [
+        ("absent", Absent, false, false),
+        ("file", File, false, false),
+        ("dir", Directory, false, false),
+        ("to-absent", Absent, true, false),
+        ("to-file", File, true, false),
+        ("to-dir", Directory, true, false),
+        ("to-absent-slash", Absent, true, true),
+        ("to-file-slash", File, true, true),
+        ("to-dir-slash", Directory, true, true),
+    ];
+    let of_proc = [
+        ("absent", Absent, false, false),
+        ("version", File, false, false),
+        ("sysvipc", Directory, false, false),
+        ("mounts", File, true, false),
+        ("self", Directory, true, false),
+    ];
+    let mut e = Env::new();
+    mounted(&mut e, "/tmp/p");
+    let mut wrong = Vec::new();
+    for place in ["/tmp/x", "/tmp/m/x", "/dev/shm/x", "/proc", "/tmp/p"] {
+        let proc = !place.ends_with('x');
+        if !proc {
+            assert_eq!(e.on(MKDIR, place, [0o755, 0]), 0);
+        }
+        assert_eq!(e.on(CHDIR, place, [0, 0]), 0);
+        if !proc {
+            e.make("file");
+            assert_eq!(e.on(MKDIR, "dir", [0o755, 0]), 0);
+            for (name, _, link, slash) in made {
+                if link {
+                    let to = name.trim_start_matches("to-").trim_end_matches("-slash");
+                    let to = format!("{to}{}", if slash { "/" } else { "" });
+                    assert_eq!(e.two(SYMLINK, &to, name), 0);
+                }
+            }
+        }
+        let names: &[_] = if proc { &of_proc } else { &made };
+        for &(name, kind, link, link_slash) in names {
+            for end in ["", "/", "//", "/.", "/./", "/..", "/../", "/./."] {
+                for flags in [0u64, 0o1001, 0o100, 0o1101, 0o300, 0o1301] {
+                    // Root may not write every file of `/proc`.
+                    if proc && flags & 0o1001 != 0 {
+                        continue;
+                    }
+                    // From the directory and from the root, which
+                    // `RESOLVE_NO_XDEV` and `RESOLVE_BENEATH` leave.
+                    let ways = [0, 1, 2, 4, 8, 16].map(|resolve| (resolve, ""));
+                    let whole = [0, 2, 4].map(|resolve| (resolve, place));
+                    for (resolve, from) in ways.into_iter().chain(whole) {
+                        // Three differences that limitations.md names: a link
+                        // whose text ends in a slash, and in a mounted proc
+                        // file system `.` and `..` after no directory, and by
+                        // a whole path a link that none may be followed at.
+                        if link_slash && end.is_empty() && kind != Directory
+                            || place == "/tmp/p"
+                                && (resolve == 0 || !from.is_empty())
+                                && end.contains('.')
+                                && kind != Directory
+                            || place == "/tmp/p" && !from.is_empty() && link && resolve == 4
+                        {
+                            continue;
+                        }
+                        let creates = flags & 0o100 != 0;
+                        let exclusive = flags & 0o200 != 0;
+                        let writes = flags & 0o1001 != 0;
+                        let dots = end.contains('.');
+                        let slash = !dots && !end.is_empty();
+                        let missing = if creates && !dots && proc { -2 } else { 0 };
+                        let expected = if creates && slash {
+                            -21
+                        } else if creates && exclusive && !dots && (link || kind != Absent) {
+                            -17
+                        } else if link && resolve == 4 {
+                            -40
+                        } else if dots && kind == Absent {
+                            -2
+                        } else if dots && kind == File {
+                            -20
+                        } else if dots && creates {
+                            if exclusive { -17 } else { -21 }
+                        } else if creates && link_slash {
+                            -21
+                        } else if kind == Absent {
+                            if creates { missing } else { -2 }
+                        } else if kind == Directory {
+                            if creates || writes { -21 } else { 0 }
+                        } else if slash || link_slash {
+                            -20
+                        } else {
+                            0
+                        };
+                        if !proc {
+                            assert_eq!(e.on(TRUNCATE, "file", [3, 0]), 0);
+                        }
+                        let slash_first = if from.is_empty() { "" } else { "/" };
+                        let path = format!("{from}{slash_first}{name}{end}");
+                        let got = if resolve == 0 {
+                            e.on(OPEN, &path, [flags, 0o600])
+                        } else {
+                            e.openat2(&path, flags, resolve)
+                        };
+                        assert_eq!(e.call(CLOSE_RANGE, [3, u64::from(u32::MAX), 0, 0, 0]), 0);
+                        let mut state = (got.min(0), 3, false);
+                        let mut wanted = (expected, 3, false);
+                        if !proc {
+                            assert_eq!(e.on(4, "file", [OUT, 0]), 0);
+                            let mut size = [0; 8];
+                            e.m.read(GuestAddr(OUT + 48), &mut size).unwrap();
+                            state.1 = u64::from_le_bytes(size);
+                            state.2 = e.on(UNLINK, "absent", [0, 0]) == 0;
+                            if expected == 0 && kind == File && flags & 0o1000 != 0 {
+                                wanted.1 = 0;
+                            }
+                            wanted.2 = expected == 0 && kind == Absent;
+                        }
+                        if state != wanted {
+                            wrong.push(format!(
+                                "{place} {path} {flags:o} {resolve}: {state:?}, not {wanted:?}"
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{} {wrong:#?}", wrong.len());
+}
 /// A file that is opened as a directory is refused before the open empties
 /// it: with `O_DIRECTORY`, or a slash or a dot after its name or its link.
 #[test]

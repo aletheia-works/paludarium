@@ -13084,7 +13084,12 @@ pub(crate) fn open_with(
             };
         }
     }
-    let p = relative_through_magic_links(c, &raw, c.files.named(dir, raw.clone())?)?;
+    let mut p = c.files.named(dir, raw.clone())?;
+    // The walk with `RESOLVE_*` flags meets each link itself, and refuses one
+    // before what is past it.
+    if resolve == 0 {
+        p = relative_through_magic_links(c, &raw, p)?;
+    }
     let flags = u32::try_from(flags).map_err(|_| Errno::EINVAL)?;
     let mut flags = path_flags(flags);
     // `O_NOFOLLOW` is about a last name alone: a slash after it, `.` or `..`
@@ -13767,12 +13772,16 @@ fn resolve_scoped(
         let here = join(&parts);
         // Before the name is looked up in it, `.` and `..` too.
         let mut known = found.take();
-        // A name goes on only from a directory: any other is told when it is
-        // looked up, and `.` and `..`, which are not, are told here.
-        if matches!(&part[..], b"." | b"..") && Generated::of(&here) == Generated::Outside {
-            known = known.or_else(|| c.files.fs().metadata(&here, false).ok());
-            if known.is_some_and(|stat| stat.mode & 0o170000 != 0o040000) {
+        // A name goes on only from a directory that is there: any other is
+        // told when it is looked up, and `.` and `..`, which the path the
+        // walk gives does not have, are told here.
+        if matches!(&part[..], b"." | b"..") {
+            let stat = known.map_or_else(|| walked_to(c, &here), Ok)?;
+            if stat.mode & 0o170000 != 0o040000 {
                 return Err(Errno::ENOTDIR);
+            }
+            if Generated::of(&here) == Generated::Outside {
+                known = Some(stat);
             }
         }
         crate::permissions::search_one(c.files, &c.process.credentials, &here, &part, known)?;
@@ -13927,6 +13936,24 @@ fn resolve_scoped(
         p.push(b'/');
     }
     Ok(p)
+}
+/// The status of the file at `path`, no link, that a walk has come to, also
+/// of one that the kernel generates or that a mount of `/proc` or `/dev`
+/// shows. The proc file system the walk is in stays.
+fn walked_to(c: &Context<'_>, path: &[u8]) -> Result<FileStat, Errno> {
+    crate::proc_mounts::viewing(crate::proc_mounts::current(), || {
+        let file = if Generated::of(path) == Generated::Outside {
+            c.files.through_generated(path, false).map(|(file, _)| file)
+        } else {
+            Some(path.to_vec())
+        };
+        if let Some(file) = file
+            && let Some((stat, ..)) = generated_stat_of_last(c, &file, true)?
+        {
+            return Ok(stat);
+        }
+        c.files.fs().metadata(path, false)
+    })
 }
 /// [`tasks::entered`] for a process's own directory at `path`, if it is one.
 fn task_directory_entered(c: &Context<'_>, path: &[u8]) -> Result<(), Errno> {

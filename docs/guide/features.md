@@ -150,12 +150,23 @@ kernel.
   where it was, and a pipe or socket gives `ESPIPE`; in an `O_APPEND` file a
   positioned write still appends, as on Linux.
 
-- `writev`, `pwritev` and `pwritev2` give a file of `/proc` outside
-  `/proc/sys` each buffer as a write of its own, as Linux does: two for
-  `/proc/self/comm` leave the thread named by the second. An empty buffer is
-  a write only when it is the first. `pwritev2` takes no flag there but
-  `RWF_HIPRI` (`EOPNOTSUPP`). A file there with no write at all, such as
-  `pagemap`, refuses a vector of no bytes too (`EINVAL`).
+- `writev`, `pwritev`, `pwritev2` and `IORING_OP_WRITEV` give a file of
+  `/proc` outside `/proc/sys` each buffer as a write of its own, as Linux
+  does: two for `/proc/self/comm` leave the thread named by the second. An
+  empty buffer is a write only when it is the first. `pwritev2` takes no
+  flag there but `RWF_HIPRI` (`EOPNOTSUPP`). A file there with no write at
+  all, such as `pagemap`, refuses a vector of no bytes too (`EINVAL`).
+
+- A file of `/proc` reads only what it needs of a write: a fault in the
+  first 15 bytes for `comm` is `EFAULT`, and one after them changes nothing.
+
+- An io_uring write to a file of `/proc` runs as Linux's worker does, a
+  thread of its own with the credentials of its request: one of `loginuid`
+  is `EPERM`, and no event that counts the submitting thread hears of a new
+  `comm`. One from a registered buffer takes what is at its address by then,
+  as Linux's does. One at the file's position (an offset of -1) that ends
+  short leaves the position of a file of `/proc` and of a regular file where
+  it was.
 
 - `preadv2` and `pwritev2` read and write at an offset, or at the file
   position for an offset of -1, as `readv` and `writev` do. Their flags

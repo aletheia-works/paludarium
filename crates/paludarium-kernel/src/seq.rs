@@ -62,6 +62,9 @@ impl<F: Fn() -> Vec<u8> + Send + Sync> Records for Lines<F> {
 /// The write operation of a file of a process's `/proc` directory that has
 /// one, as a `proc_write` handler: given the bytes and the file position,
 /// the count it took and the position it leaves (Linux's `*ppos`).
+/// How many of the bytes of a write, of that count at that position, its
+/// operation reads, or the error it gives before it reads any.
+pub(crate) type Reads = Box<dyn Fn(usize, u64) -> Result<usize, Errno> + Send + Sync>;
 pub(crate) type Writer = Box<dyn Fn(&[u8], u64) -> Result<(usize, u64), Errno> + Send + Sync>;
 
 /// How often what a file shows changed.
@@ -125,6 +128,8 @@ pub(crate) struct SeqFile {
     writable: bool,
     /// Its write operation, if it has one ([`Self::writing`]).
     writer: Option<Writer>,
+    /// How much of a write its operation reads ([`Self::reading`]).
+    reads: Reads,
     /// What a write on a descriptor open for writing gives.
     unwritable: Errno,
     /// Whether Linux makes it with `seq_open`, which clears `FMODE_PWRITE`
@@ -164,6 +169,7 @@ impl SeqFile {
             },
             writable: !path_only && flags & 3 != 0,
             writer: None,
+            reads: Box::new(|count, _| Ok(count)),
             unwritable: Errno::EIO,
             seq_opened: true,
             largest: PROC_LARGEST,
@@ -227,6 +233,16 @@ impl SeqFile {
             ..self
         }
     }
+    /// The same, whose write operation reads only as much as `reads` says.
+    pub(crate) fn reading(
+        self,
+        reads: impl Fn(usize, u64) -> Result<usize, Errno> + Send + Sync + 'static,
+    ) -> Self {
+        Self {
+            reads: Box::new(reads),
+            ..self
+        }
+    }
     /// The same, with a poll that tells once of `changes` made from now on.
     pub(crate) fn telling(self, changes: Changes) -> Self {
         let seen = AtomicU64::new(changes());
@@ -281,6 +297,42 @@ impl SeqFile {
                 return Ok(());
             }
         }
+    }
+    /// As Linux's `seq_lseek`: from the start or the current position,
+    /// never the end, which it does not know. A walk that a record fails
+    /// leaves it at the start. One not opened with `seq_open` goes as a
+    /// file of size 0 does ([`empty_file_seek`]), and makes nothing until
+    /// it is read. A guest's `lseek` (`walks`) to where a write left the
+    /// position walks there too, which the kernel's own asking does not.
+    fn seek_to(&self, offset: i64, whence: u32, walks: bool) -> Result<u64, Errno> {
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        if !self.seq_opened {
+            let target = empty_file_seek(state.position, (offset, whence), self.largest)?;
+            if target != state.position {
+                state.position = target;
+                state.moved = true;
+            }
+            return Ok(target);
+        }
+        let base = match whence {
+            0 => 0,
+            1 => state.position,
+            _ => return Err(Errno::EINVAL),
+        };
+        let target = base.checked_add_signed(offset).ok_or(Errno::EINVAL)?;
+        if i64::try_from(target).is_err() {
+            return Err(Errno::EINVAL);
+        }
+        if target != state.position || walks && state.moved {
+            state.moved = false;
+            if let Err(e) = self.walk_to(&mut state, target) {
+                self.walk_to(&mut state, 0)?;
+                state.position = 0;
+                return Err(e);
+            }
+            state.position = target;
+        }
+        Ok(target)
     }
     /// Starts over and walks to `offset`, as Linux's `traverse`: past the
     /// end it only reads nothing, and a record that fails fails it.
@@ -343,6 +395,40 @@ pub(crate) fn write_from(
 ) -> Option<Result<(usize, u64), Errno>> {
     file.downcast_ref::<SeqFile>()
         .map(|file| file.write_from(offset, bytes))
+}
+/// How many of the `count` bytes of a write at `position` the write
+/// operation of `file`, if it is one of these, reads: none without one.
+pub(crate) fn reads(
+    file: &dyn std::any::Any,
+    count: usize,
+    position: u64,
+) -> Option<Result<usize, Errno>> {
+    file.downcast_ref::<SeqFile>().map(|file| {
+        if file.writer.is_none() {
+            return Ok(0);
+        }
+        (file.reads)(count, position)
+    })
+}
+/// A guest's `lseek` of `file`, if it is one of these.
+pub(crate) fn lseek(
+    file: &dyn std::any::Any,
+    offset: i64,
+    whence: u32,
+) -> Option<Result<u64, Errno>> {
+    let file = file.downcast_ref::<SeqFile>()?;
+    Some(file.seek_to(offset, whence, true))
+}
+/// Moves the position of `file` to `position` as its own write does, where
+/// the next read walks to: whether it is one of these.
+pub(crate) fn move_to(file: &dyn std::any::Any, position: u64) -> bool {
+    let Some(file) = file.downcast_ref::<SeqFile>() else {
+        return false;
+    };
+    let mut state = file.state.lock().unwrap_or_else(PoisonError::into_inner);
+    state.position = position;
+    state.moved = true;
+    true
 }
 /// Whether a poll of `file` tells of changes ([`SeqFile::telling`]).
 pub(crate) fn tells(file: &dyn FileHandle) -> bool {
@@ -468,23 +554,14 @@ impl FileHandle for SeqFile {
         }
         Ok(count)
     }
-    /// Where `seq_open` leaves nowhere to `pwrite` (`ESPIPE`, given before
-    /// this is asked), a ring's write: `ESPIPE` for a file with a write
-    /// operation, though Linux's ring does write it. One not so opened
-    /// writes through its position (`ENODEV`), or, where no `lseek` goes,
-    /// from there.
+    /// One not opened with `seq_open` writes through its position
+    /// (`ENODEV`), or, where no `lseek` goes, from there. Where `seq_open`
+    /// leaves nowhere to `pwrite`, that is `ESPIPE` before this is asked.
     fn write_at(&self, offset: u64, b: &[u8]) -> Result<usize, Errno> {
         if !self.seq_opened && offset <= self.largest {
             return Err(Errno::ENODEV);
         }
-        if !self.writable {
-            return Err(Errno::EBADF);
-        }
-        let writer = self.writer.as_ref().ok_or(self.unwritable)?;
-        if self.seq_opened {
-            return Err(Errno::ESPIPE);
-        }
-        writer(b, offset).map(|(count, _)| count)
+        self.write_from(offset, b).map(|(count, _)| count)
     }
     /// Through its position (`ENODEV`), or nothing from where no `lseek`
     /// goes.
@@ -494,39 +571,8 @@ impl FileHandle for SeqFile {
         }
         Err(Errno::ENODEV)
     }
-    /// As Linux's `seq_lseek`: from the start or the current position,
-    /// never the end, which it does not know. A walk that a record fails
-    /// leaves it at the start. One not opened with `seq_open` goes as a
-    /// file of size 0 does ([`empty_file_seek`]), and makes nothing until
-    /// it is read.
     fn seek(&self, offset: i64, whence: u32) -> Result<u64, Errno> {
-        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        if !self.seq_opened {
-            let target = empty_file_seek(state.position, (offset, whence), self.largest)?;
-            if target != state.position {
-                state.position = target;
-                state.moved = true;
-            }
-            return Ok(target);
-        }
-        let base = match whence {
-            0 => 0,
-            1 => state.position,
-            _ => return Err(Errno::EINVAL),
-        };
-        let target = base.checked_add_signed(offset).ok_or(Errno::EINVAL)?;
-        if i64::try_from(target).is_err() {
-            return Err(Errno::EINVAL);
-        }
-        if target != state.position {
-            if let Err(e) = self.walk_to(&mut state, target) {
-                self.walk_to(&mut state, 0)?;
-                state.position = 0;
-                return Err(e);
-            }
-            state.position = target;
-        }
-        Ok(target)
+        self.seek_to(offset, whence, false)
     }
     /// Size 0, as Linux's `/proc`: a reader goes by what `read` gives.
     fn stat(&self) -> Result<FileStat, Errno> {
@@ -711,7 +757,6 @@ mod tests {
         // Three bytes in, among the records as they are now.
         assert_eq!(read(&file, 100), b"20\n3\n");
         assert_eq!(file.write(b"x"), Err(Errno::EINVAL));
-        assert_eq!(file.write_at(0, b"x"), Err(Errno::ESPIPE));
         // From an offset of the caller's, the file's position stays.
         let from = |at| write_from(&file, at, b"");
         assert_eq!(from(0), Some(Ok((0, 0))));

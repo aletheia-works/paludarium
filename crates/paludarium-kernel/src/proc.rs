@@ -2187,6 +2187,44 @@ pub(crate) fn caller() -> (u32, u32) {
     let (pid, tid, _) = CALLER.with(std::cell::Cell::get);
     (pid, tid)
 }
+thread_local! {
+    /// The credentials of the ring's worker that runs, if one does
+    /// ([`as_worker`]).
+    static WORKER: std::cell::RefCell<Option<crate::credentials::Credentials>> =
+        const { std::cell::RefCell::new(None) };
+}
+/// Runs `work` as Linux's `io-wq` worker would, a thread of the caller's
+/// process that is none of its own ([`calls`]), with the `credentials` of
+/// its request ([`caller_credentials`]).
+pub(crate) fn as_worker<R>(
+    credentials: crate::credentials::Credentials,
+    work: impl FnOnce() -> R,
+) -> R {
+    struct Ended(Option<crate::credentials::Credentials>);
+    impl Drop for Ended {
+        fn drop(&mut self) {
+            WORKER.replace(self.0.take());
+        }
+    }
+    let _ended = Ended(WORKER.replace(Some(credentials)));
+    work()
+}
+/// Whether thread `tid` itself runs the system call.
+pub(crate) fn calls(tid: u32) -> bool {
+    WORKER.with_borrow(Option::is_none) && caller().1 == tid
+}
+/// The credentials of what runs (Linux's `current_cred`): the worker's, or
+/// those of the thread of the system call.
+pub(crate) fn caller_credentials(
+    processes: &crate::processes::Processes,
+) -> Option<crate::credentials::Credentials> {
+    if let Some(credentials) = WORKER.with_borrow(Clone::clone) {
+        return Some(credentials);
+    }
+    let (pid, tid) = caller();
+    let thread = processes.view(pid)?.group.public(tid)?;
+    Some(thread.credentials.clone())
+}
 /// The CPU of the system call running ([`enter`]).
 fn caller_cpu() -> u32 {
     CALLER.with(std::cell::Cell::get).2
@@ -2270,10 +2308,11 @@ pub(crate) fn comm_writer(
         if let Some(processes) = processes.upgrade()
             && crate::perf::wanted(&processes.perf_events)
         {
+            // No event here counts a ring's worker, which 0 stands for.
             let (_, writer) = caller();
             let who = crate::perf::Who {
                 pid,
-                tid: writer,
+                tid: if calls(writer) { writer } else { 0 },
                 cpu: caller_cpu(),
             };
             crate::perf::comm(

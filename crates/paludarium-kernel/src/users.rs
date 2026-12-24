@@ -560,14 +560,19 @@ pub(crate) fn map_file(
         None => shown.setgroups_text().to_vec(),
     };
     let records = Box::new(crate::seq::Lines(text));
-    crate::seq::SeqFile::of_task(records, flags, stat, owner).writing(Box::new(
-        move |buf, position| {
-            // A whole text at the start, under a page (a map) or shorter
-            // than `deny` with its NUL (`setgroups`), else `EINVAL`.
-            let limit = if ids.is_some() { 4096 } else { 8 };
-            if position != 0 || buf.len() >= limit {
-                return Err(Errno::EINVAL);
-            }
+    // A whole text at the start, under a page (a map) or shorter than
+    // `deny` with its NUL (`setgroups`), else `EINVAL` before it is read.
+    let reads = move |count, position| {
+        let limit = if ids.is_some() { 4096 } else { 8 };
+        if position != 0 || count >= limit {
+            return Err(Errno::EINVAL);
+        }
+        Ok(count)
+    };
+    crate::seq::SeqFile::of_task(records, flags, stat, owner)
+        .reading(reads)
+        .writing(Box::new(move |buf, position| {
+            reads(buf.len(), position)?;
             match ids {
                 Some(ids) => {
                     let writer = writer().unwrap_or_else(|| opener.clone());
@@ -576,8 +581,7 @@ pub(crate) fn map_file(
                 None => namespace.write_setgroups(buf)?,
             }
             Ok((buf.len(), buf.len() as u64))
-        },
-    ))
+        }))
 }
 
 #[cfg(test)]

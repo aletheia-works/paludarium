@@ -10765,10 +10765,11 @@ mod io_uring {
     }
 
     /// A file of /proc with a write of its own takes each buffer of a vector
-    /// as a write by itself.
+    /// as a write by itself, from `writev` and from a ring.
     #[test]
     fn each_buffer_is_a_write_of_its_own_to_a_file_of_proc() {
         let mut f = fixture();
+        let r = ring(&mut f);
         let (path, vector, texts, name) = (DATA + 0x100, DATA + 0x200, DATA + 0x300, DATA + 0x400);
         let open = |f: &mut Fixture, file: &[u8]| {
             f.mem.write(GuestAddr(path), file).unwrap();
@@ -10800,29 +10801,46 @@ mod io_uring {
             // Only the first empty buffer is a write.
             (&["fourth", ""], 6, "fourth"),
         ] {
-            f.mem.write(GuestAddr(name), b"before\0").unwrap();
             let n = buffers(&f, list);
-            assert_eq!(f.ret(157, &[15, name]), 0);
-            assert_eq!(f.ret(20, &[comm, vector, n]), count, "{list:?}");
-            assert_eq!(named(&mut f), last, "{list:?}");
+            for at in [None, Some(0), Some(u64::MAX), Some(7)] {
+                f.mem.write(GuestAddr(name), b"before\0").unwrap();
+                assert_eq!(f.ret(157, &[15, name]), 0);
+                let given = match at {
+                    None => f.ret(20, &[comm, vector, n]) as i32,
+                    Some(at) => one(&mut f, &r, &rw(WRITEV, comm, at, vector, n as u32)),
+                };
+                assert_eq!(
+                    (given, named(&mut f).as_str()),
+                    (count, last),
+                    "{list:?} {at:?}"
+                );
+            }
         }
-        // It takes no flag there but RWF_HIPRI.
+        // `writev` takes no flag there but RWF_HIPRI, a ring RWF_SYNC.
         let n = buffers(&f, &["fifth", "sixth"]);
         let flagged =
             |f: &mut Fixture, flags: u64| f.ret(328, &[comm, vector, n, u64::MAX, 0, flags]);
         assert_eq!(flagged(&mut f, 4), errno(Errno::EOPNOTSUPP));
         assert_eq!(named(&mut f), "fourth");
         assert_eq!(flagged(&mut f, 1), 10);
+        let mut synced = rw(WRITEV, comm, 0, vector, n as u32);
+        synced[28] = 4;
+        assert_eq!(one(&mut f, &r, &synced), 10);
         // The bytes before the buffer that fails count, and an empty first
         // one is a write that can fail.
         let clear = open(&mut f, b"/proc/self/clear_refs\0");
         for (list, count) in [(&["1", "x", "1"][..], 1), (&["", "1"], -22)] {
             let n = buffers(&f, list);
             assert_eq!(f.ret(20, &[clear, vector, n]) as i32, count);
+            let e = rw(WRITEV, clear, 0, vector, n as u32);
+            assert_eq!(one(&mut f, &r, &e), count);
         }
-        // Each is at the start of the file, which moves nowhere.
+        // Each is at the start of the file, which moves nowhere. A ring's
+        // worker is not the thread whose login it is.
         let login = open(&mut f, b"/proc/self/loginuid\0");
         let n = buffers(&f, &["0", "0"]);
+        let e = rw(WRITEV, login, 0, vector, n as u32);
+        assert_eq!(one(&mut f, &r, &e), -1);
         assert_eq!(f.ret(20, &[login, vector, n]), 2);
         assert_eq!(f.ret(296, &[login, vector, n, 0]), 2);
         // The memory's position goes past each.
@@ -10866,6 +10884,168 @@ mod io_uring {
             let e = rw(WRITEV, fd, 0, vector, n as u32);
             assert_eq!(one(&mut f, &r, &e), given);
         }
+        // A ring's write that a fault cuts short leaves a file's position.
+        let kept = f.ret(319, &[path, 0]);
+        let page = f.ret(9, &[0, 0x2000, 3, 0x22, u64::MAX, 0]);
+        assert_eq!(f.ret(11, &[page + 0x1000, 0x1000]), 0);
+        let short = rw(WRITE, kept, u64::MAX, page + 0xffe, 4);
+        assert_eq!(one(&mut f, &r, &short), 2);
+        assert_eq!(f.ret(8, &[kept, 0, 1]), 0);
+        let whole = rw(WRITE, kept, u64::MAX, page, 4);
+        assert_eq!(one(&mut f, &r, &whole), 4);
+        assert_eq!(f.ret(8, &[kept, 0, 1]), 4);
+        // The first write moves the position, which refuses the second.
+        assert_eq!(f.ret(272, &[0x1000_0000]), 0);
+        let groups = open(&mut f, b"/proc/self/setgroups\0");
+        for (list, count, position) in [(&["deny", "deny"][..], 4, 0), (&["deny"], 4, 4)] {
+            let n = buffers(&f, list);
+            let e = rw(WRITEV, groups, u64::MAX, vector, n as u32);
+            assert_eq!(one(&mut f, &r, &e), count);
+            assert_eq!(f.ret(8, &[groups, 0, 1]), position);
+        }
+    }
+
+    /// An `lseek` to where a write left a seq file walks there at once, so
+    /// the next read gives what was there then; a read alone walks itself.
+    #[test]
+    fn an_lseek_after_a_write_walks_a_seq_file_there() {
+        for (by_ring, sought, left) in [
+            (false, true, &b"\n"[..]),
+            (true, true, b"\n"),
+            (false, false, b""),
+            (true, false, b""),
+        ] {
+            let mut f = fixture();
+            let r = ring(&mut f);
+            let (path, text, to) = (DATA + 0x100, DATA + 0x200, DATA + 0x300);
+            assert_eq!(f.ret(272, &[0x1000_0000]), 0);
+            f.mem
+                .write(GuestAddr(path), b"/proc/self/setgroups\0")
+                .unwrap();
+            f.mem.write(GuestAddr(text), b"allowdeny").unwrap();
+            let (fd, other) = (f.ret(2, &[path, 2, 0]), f.ret(2, &[path, 1, 0]));
+            if by_ring {
+                let e = rw(WRITE, fd, u64::MAX, text, 5);
+                assert_eq!(one(&mut f, &r, &e), 5);
+            } else {
+                assert_eq!(f.ret(1, &[fd, text, 5]), 5);
+            }
+            if sought {
+                assert_eq!(f.ret(8, &[fd, 0, 1]), 5);
+            }
+            assert_eq!(f.ret(1, &[other, text + 5, 4]), 4);
+            let count = f.ret(0, &[fd, to, 16]);
+            assert_eq!(count, left.len() as u64, "{by_ring} {sought}");
+            assert_eq!(bytes(&f, to, left.len()), left);
+        }
+    }
+
+    /// A file of `/proc` reads only what its write needs of the buffer: a
+    /// fault there is `EFAULT`, one after it nothing, for a call and a ring.
+    #[test]
+    fn a_write_to_a_file_of_proc_faults_only_in_what_it_reads() {
+        let mut f = fixture();
+        let r = ring(&mut f);
+        let (path, vector) = (DATA + 0x100, DATA + 0x200);
+        let end = f.ret(9, &[0, 0x2000, 3, 0x22, u64::MAX, 0]) + 0x1000;
+        assert_eq!(f.ret(11, &[end, 0x1000]), 0);
+        for (file, text, count, given) in [
+            (&b"/proc/self/comm\0"[..], "abc".to_owned(), 4, -14),
+            (b"/proc/self/comm\0", "a".repeat(14), 20, -14),
+            (b"/proc/self/comm\0", "a".repeat(15), 20, 20),
+            (b"/proc/self/coredump_filter\0", "0x33".into(), 8, -14),
+            (b"/proc/self/coredump_filter\0", "0".repeat(34), 40, 40),
+            (b"/proc/self/clear_refs\0", format!("{:<11}", 1), 20, -14),
+            (b"/proc/self/clear_refs\0", format!("{:<12}", 1), 20, 12),
+            (b"/proc/self/oom_score_adj\0", format!("{:<12}", 1), 20, 12),
+            (b"/proc/self/setgroups\0", "deny".into(), 5, -14),
+            (b"/proc/self/setgroups\0", "deny".into(), 8, -22),
+            (b"/proc/uptime\0", "1".into(), 2, -5),
+        ] {
+            f.mem.write(GuestAddr(path), file).unwrap();
+            let fd = f.ret(2, &[path, 1, 0]);
+            let at = end - text.len() as u64;
+            f.mem.write(GuestAddr(at), text.as_bytes()).unwrap();
+            for (offset, value) in [(0, at), (8, count)] {
+                f.mem
+                    .write(GuestAddr(vector + offset), &u64::to_le_bytes(value))
+                    .unwrap();
+            }
+            let what = format!("{file:?} {count}");
+            assert_eq!(f.ret(1, &[fd, at, count]) as i32, given, "{what}");
+            assert_eq!(f.ret(20, &[fd, vector, 1]) as i32, given, "{what}");
+            let e = rw(WRITE, fd, 0, at, count as u32);
+            assert_eq!(one(&mut f, &r, &e), given, "{what}");
+        }
+    }
+
+    /// A registered buffer's write to a file of `/proc` takes what is at the
+    /// request's address by then, and one of a vector as many bytes of its
+    /// entries as there are entries.
+    #[test]
+    fn a_registered_buffer_is_written_to_a_file_of_proc_by_its_address() {
+        let mut f = fixture();
+        let r = ring(&mut f);
+        let (path, vector, name) = (DATA + 0x100, DATA + 0x200, DATA + 0x400);
+        let page = f.ret(9, &[0, 0x1000, 3, 0x22, u64::MAX, 0]);
+        let entry = |f: &Fixture, at: u64, length: u64| {
+            for (offset, value) in [(0, at), (8, length)] {
+                f.mem
+                    .write(GuestAddr(vector + offset), &value.to_le_bytes())
+                    .unwrap();
+            }
+        };
+        entry(&f, page, 0x1000);
+        assert_eq!(f.ret(427, &[r.fd, 0, vector, 1]), 0);
+        f.mem.write(GuestAddr(path), b"/proc/self/comm\0").unwrap();
+        let comm = f.ret(2, &[path, 1, 0]);
+        let named = |f: &mut Fixture, expected: &[u8]| {
+            assert_eq!(f.ret(157, &[16, name]), 0);
+            assert_eq!(bytes(f, name, expected.len()), expected);
+        };
+        f.mem.write(GuestAddr(page), b"pinned").unwrap();
+        let e = rw(WRITE_FIXED, comm, 0, page, 6);
+        assert_eq!(one(&mut f, &r, &e), 6);
+        named(&mut f, b"pinned\0");
+        entry(&f, page + 0x41, 5);
+        let e_vector = rw(WRITEV_FIXED, comm, 0, vector, 1);
+        assert_eq!(one(&mut f, &r, &e_vector), 1);
+        named(&mut f, b"A\0");
+        // Other pages there, then none it may read.
+        assert_eq!(f.ret(9, &[page, 0x1000, 3, 0x32, u64::MAX, 0]), page);
+        f.mem.write(GuestAddr(page), b"mapped").unwrap();
+        assert_eq!(one(&mut f, &r, &e), 6);
+        named(&mut f, b"mapped\0");
+        assert_eq!(f.ret(10, &[page, 0x1000, 0]), 0);
+        assert_eq!(one(&mut f, &r, &e), -14);
+    }
+
+    /// A ring's write to a file of `/proc` has its request's credentials,
+    /// not the thread's.
+    #[test]
+    fn a_ring_writes_a_file_of_proc_with_the_credentials_of_its_request() {
+        let mut f = fixture();
+        let r = ring(&mut f);
+        let (path, text) = (DATA + 0x100, DATA + 0x200);
+        let open = |f: &mut Fixture, file: &[u8]| {
+            f.mem.write(GuestAddr(path), file).unwrap();
+            f.ret(2, &[path, 1, 0])
+        };
+        let slack = open(&mut f, b"/proc/self/timerslack_ns\0");
+        let score = open(&mut f, b"/proc/self/oom_score_adj\0");
+        // Root's, kept for when the thread is nobody.
+        assert_eq!(f.ret(427, &[r.fd, 9, 0, 0]), 1);
+        assert_eq!(f.ret(117, &[65534, 65534, 65534]), 0);
+        f.mem.write(GuestAddr(text), b"-500000").unwrap();
+        for (personality, (slack_gives, score_gives)) in [(0_u16, (-1, -13)), (1, (6, 2))] {
+            let mut e = rw(WRITE, slack, 0, text + 1, 6);
+            e[42..44].copy_from_slice(&personality.to_le_bytes());
+            assert_eq!(one(&mut f, &r, &e), slack_gives);
+            let mut e = rw(WRITE, score, 0, text, 2);
+            e[42..44].copy_from_slice(&personality.to_le_bytes());
+            assert_eq!(one(&mut f, &r, &e), score_gives);
+        }
+        assert_eq!(f.ret(157, &[30]), 500_000);
     }
 
     #[test]

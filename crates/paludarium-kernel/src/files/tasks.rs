@@ -1231,11 +1231,13 @@ pub(super) fn oom(
         OomFile::Score => file,
         OomFile::Adj => file
             .not_seq_opened()
-            .writing(oom_writer(processes, task, true)),
+            .writing(oom_writer(processes, task, true))
+            .reading(|count, _| Ok(count.min(12))),
         OomFile::ScoreAdj => file
             .not_seq_opened()
             .seeking_anywhere()
-            .writing(oom_writer(processes, task, false)),
+            .writing(oom_writer(processes, task, false))
+            .reading(|count, _| Ok(count.min(12))),
     })
 }
 /// `oom_adj` of `oom_score_adj` `adj` (`oom_adj_read`).
@@ -1289,16 +1291,8 @@ fn oom_writer(
             value
         };
         let now = AtRead::find(&weak, which)?;
-        let (writer_pid, writer_tid) = crate::proc::caller();
-        let resource = now
-            .processes
-            .view(writer_pid)
-            .and_then(|writer| writer.group.public(writer_tid))
-            .is_some_and(|writer| {
-                writer
-                    .credentials
-                    .capable(crate::credentials::CAP_SYS_RESOURCE)
-            });
+        let resource = crate::proc::caller_credentials(&now.processes)
+            .is_some_and(|writer| writer.capable(crate::credentials::CAP_SYS_RESOURCE));
         let value = i16::try_from(value).map_err(|_| Errno::EINVAL)?;
         now.processes.set_oom(now.pid, value, legacy, resource)?;
         Ok((count, position))
@@ -1352,12 +1346,12 @@ fn sched(
         })
     });
     std::sync::Arc::new(
-        crate::proc::single_file(text, flags, stat, owner).writing(Box::new(
-            move |bytes, position| {
+        crate::proc::single_file(text, flags, stat, owner)
+            .writing(Box::new(move |bytes, position| {
                 AtRead::find(&held, which)?;
                 Ok((bytes.len(), position))
-            },
-        )),
+            }))
+            .reading(|_, _| Ok(0)),
     )
 }
 /// `autogroup` of the process, made when it is read, as Linux's
@@ -1376,7 +1370,9 @@ fn autogroup(
         Ok(crate::proc::render_autogroup(group.id, group.nice()))
     });
     std::sync::Arc::new(
-        crate::proc::single_file(text, flags, stat, owner).writing(autogroup_writer(c, task)),
+        crate::proc::single_file(text, flags, stat, owner)
+            .writing(autogroup_writer(c, task))
+            .reading(|count, _| Ok(count.min(12))),
     )
 }
 /// The write operation of `autogroup`, as Linux's `sched_autogroup_write`
@@ -1398,13 +1394,9 @@ fn autogroup_writer(c: &Context<'_>, task: &Task) -> crate::seq::Writer {
         if !(-20..=19).contains(&nice) {
             return Err(Errno::EINVAL);
         }
-        let (writer_pid, writer_tid) = crate::proc::caller();
-        let capable = |cap| {
-            now.processes
-                .view(writer_pid)
-                .and_then(|writer| writer.group.public(writer_tid))
-                .is_some_and(|writer| writer.credentials.capable(cap))
-        };
+        let (writer_pid, _) = crate::proc::caller();
+        let writer = crate::proc::caller_credentials(&now.processes);
+        let capable = |cap| writer.as_ref().is_some_and(|writer| writer.capable(cap));
         let nice_limit = now
             .processes
             .soft_limit(writer_pid, crate::processes::RLIMIT_NICE);
@@ -1469,7 +1461,8 @@ pub(super) fn coredump_filter(
     std::sync::Arc::new(
         crate::proc::single_file(text, flags, stat, owner)
             .not_seq_opened()
-            .writing(writer),
+            .writing(writer)
+            .reading(|count, _| Ok(count.min(34))),
     )
 }
 /// `timerslack_ns` of the task, as Linux's `timerslack_ns_show` writes it
@@ -1491,19 +1484,13 @@ pub(super) fn timer_slack(
     // Whether the caller may see or set the slack of thread `tid` of
     // `now`'s process.
     let permitted = move |now: &AtRead| {
-        let (caller_pid, caller) = crate::proc::caller();
-        if caller == tid {
+        if crate::proc::calls(tid) {
             return true;
         }
         let target = now.view.group.public(tid).unwrap_or_default();
-        now.processes
-            .view(caller_pid)
-            .and_then(|view| view.group.public(caller))
-            .is_some_and(|public| {
-                public
-                    .credentials
-                    .capable_in(crate::credentials::CAP_SYS_NICE, &target.credentials.user)
-            })
+        crate::proc::caller_credentials(&now.processes).is_some_and(|caller| {
+            caller.capable_in(crate::credentials::CAP_SYS_NICE, &target.credentials.user)
+        })
     };
     let text: crate::proc::Text = {
         let weak = weak.clone();
@@ -1527,7 +1514,11 @@ pub(super) fn timer_slack(
             .change_sched(tid, |sched| sched.set_slack(slack));
         Ok((bytes.len(), position))
     });
-    std::sync::Arc::new(crate::proc::single_file(text, flags, stat, owner).writing(writer))
+    std::sync::Arc::new(
+        crate::proc::single_file(text, flags, stat, owner)
+            .writing(writer)
+            .reading(|count, _| Ok(count.min(66))),
+    )
 }
 /// `timens_offsets` of the process: the offsets of the time namespace its
 /// children take (`time_for_children`), as `unshare(CLONE_NEWTIME)` makes
@@ -1604,7 +1595,16 @@ pub(super) fn timens_offsets(
         })?;
         Ok((taken, position))
     });
-    std::sync::Arc::new(crate::proc::single_file(text, flags, stat, owner).writing(writer))
+    std::sync::Arc::new(
+        crate::proc::single_file(text, flags, stat, owner)
+            .writing(writer)
+            .reading(|count, position| {
+                if position != 0 || count >= 4096 {
+                    return Err(Errno::EINVAL);
+                }
+                Ok(count)
+            }),
+    )
 }
 /// The offsets a write of `timens_offsets` gives, and how much of it they
 /// take. Each line is a clock, `monotonic` or `1`, `boottime` or `7`, read
@@ -1914,11 +1914,36 @@ pub(super) fn text_file(
                 pid,
                 tid,
             ))
+            .reading(|count, _| Ok(count.min(15)))
         }
         TaskEntry::Cmdline | TaskEntry::SessionId => file.not_seq_opened(),
-        TaskEntry::LoginUid => file.not_seq_opened().writing(login_writer(c, task)),
+        TaskEntry::LoginUid => {
+            let (group, tid) = (std::sync::Arc::clone(&task.view.group), task.tid);
+            file.not_seq_opened()
+                .writing(login_writer(c, task))
+                .reading(move |count, position| {
+                    login_writable(&group, tid, position)?;
+                    Ok(count.min(34))
+                })
+        }
         _ => file,
     })
+}
+/// What a write to `loginuid` of thread `tid` of `group` asks before it
+/// reads anything: the thread itself writes (`EPERM`), at the start of the
+/// file (`EINVAL`).
+fn login_writable(
+    group: &crate::threads::ThreadGroup,
+    tid: u32,
+    position: u64,
+) -> Result<(), Errno> {
+    if !crate::proc::calls(tid) || group.public(tid).is_none() {
+        return Err(Errno::EPERM);
+    }
+    if position != 0 {
+        return Err(Errno::EINVAL);
+    }
+    Ok(())
 }
 /// The write operation of a task's `loginuid`, as Linux's
 /// `proc_loginuid_write` and `audit_set_loginuid`: only the task itself
@@ -1934,13 +1959,7 @@ fn login_writer(c: &Context<'_>, task: &Task) -> crate::seq::Writer {
     let tid = task.tid;
     let opener = c.process.credentials.user.clone();
     Box::new(move |bytes, position| {
-        let (_, writer) = crate::proc::caller();
-        if writer != tid || group.public(tid).is_none() {
-            return Err(Errno::EPERM);
-        }
-        if position != 0 {
-            return Err(Errno::EINVAL);
-        }
+        login_writable(&group, tid, position)?;
         let value = crate::kstrto::uint(&bytes[..bytes.len().min(34)], 10)?;
         let user = if value == crate::users::INVALID {
             crate::users::INVALID

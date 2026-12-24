@@ -4881,15 +4881,24 @@ fn fifo_ends_take_times(c: &Context<'_>, path: &[u8], stat: &FileStat, mtime: Op
         crate::fifo::set_times(c, (device(c, path), stat.inode), mtime);
     }
 }
-/// Whether `path`, where a FIFO that `stat` describes was opened, still
-/// names its node, which is then the open ends' inode on Linux.
-fn fifo_named(c: &Context<'_>, path: &[u8], stat: &FileStat) -> bool {
+/// Whether `path`, where the FIFO `file` that `stat` describes was opened,
+/// still names its node, which is then the open ends' inode on Linux: by the
+/// device too, as another file system may be on that path by now.
+fn fifo_named(c: &Context<'_>, file: &dyn FileHandle, path: &[u8], stat: &FileStat) -> bool {
+    let end = || {
+        let end = file.as_any()?.downcast_ref::<crate::sockets::PipeEnd>()?;
+        Some(end.closing()?.device())
+    };
     stat.mode & 0o170000 == 0o010000
         && path.first() == Some(&b'/')
         && c.files
             .fs()
             .metadata(path, false)
             .is_ok_and(|now| now.inode == stat.inode)
+        && file
+            .mount_device()
+            .or_else(end)
+            .is_none_or(|own| own == device(c, path))
 }
 /// The node of the FIFO that an `O_PATH` description holds, which `stat`
 /// describes: none for an open end, whose status is its own.
@@ -4910,7 +4919,7 @@ fn fifo_node_takes_attributes(c: &Context<'_>, file: &Arc<dyn FileHandle>, path:
     if let Some(key) = fifo_node_of(&**file, &stat) {
         crate::fifo::set_attributes(c, key, &stat);
     }
-    if !fifo_named(c, path, &stat) {
+    if !fifo_named(c, &**file, path, &stat) {
         return;
     }
     let fs = c.files.fs();
@@ -4938,7 +4947,7 @@ fn set_descriptor_times(
     atime: Option<i128>,
     mtime: Option<i128>,
 ) -> Result<(), Errno> {
-    if fifo_named(c, &d.path, stat) {
+    if fifo_named(c, &**file, &d.path, stat) {
         c.files.fs().set_times(&d.path, false, atime, mtime)?;
     }
     file.set_times(atime, mtime)?;
@@ -11229,6 +11238,17 @@ impl FileHandle for LinkPath {
     fn mount_flags(&self) -> Option<u32> {
         self.itself.as_ref()?.mount_flags()
     }
+    fn set_mode(&self, _: u32) -> Result<(), Errno> {
+        Err(Errno::EOPNOTSUPP)
+    }
+    fn set_owner(&self, uid: Option<u32>, gid: Option<u32>) -> Result<(), Errno> {
+        let link = self.itself.as_ref().ok_or(Errno::EPERM)?;
+        link.set_owner(uid, gid)
+    }
+    fn set_times(&self, atime: Option<i128>, mtime: Option<i128>) -> Result<(), Errno> {
+        let link = self.itself.as_ref().ok_or(Errno::EPERM)?;
+        link.set_times(atime, mtime)
+    }
     fn read(&self, _: &mut [u8]) -> Result<usize, Errno> {
         Err(Errno::EBADF)
     }
@@ -11456,6 +11476,9 @@ pub(crate) struct DetachedRoot {
     /// and another copy know by its type; an open through its link shows
     /// the file's own type instead.
     own: bool,
+    /// The copy's mount, which a change of the one it was made from does not
+    /// reach ([`FileHandle::mount_copy`]).
+    mount: Option<Arc<dyn std::any::Any + Send + Sync>>,
 }
 impl DetachedRoot {
     /// The copy of `source`, opened `O_PATH` as `file`.
@@ -11463,11 +11486,16 @@ impl DetachedRoot {
         file: Arc<dyn FileHandle>,
         source: Arc<dyn FileHandle>,
     ) -> Arc<dyn FileHandle> {
+        let mount = file.mount_copy();
         Arc::new(Self {
             file,
             source,
             own: true,
+            mount,
         })
+    }
+    fn mount(&self) -> Option<&paludarium_vfs::HeldMount> {
+        self.mount.as_ref()?.downcast_ref()
     }
     /// Whether `file` is such a copy's own descriptor.
     pub(crate) fn is(file: &dyn FileHandle) -> bool {
@@ -11507,10 +11535,13 @@ impl FileHandle for DetachedRoot {
         self.file.mount_device()
     }
     fn mount_held(&self) -> Option<u64> {
-        self.file.mount_held()
+        self.mount().map(paludarium_vfs::HeldMount::id)
     }
     fn mount_flags(&self) -> Option<u32> {
-        self.file.mount_flags()
+        self.mount().map(paludarium_vfs::HeldMount::flags)
+    }
+    fn mount_copy(&self) -> Option<Arc<dyn std::any::Any + Send + Sync>> {
+        Some(Arc::new(self.mount()?.copy()))
     }
     fn out_of_mount(&self) -> bool {
         true
@@ -11612,12 +11643,23 @@ impl FileHandle for DetachedRoot {
         self.file.fault(offset, order, advised)
     }
     fn reopen(&self, flags: u32) -> Result<Arc<dyn FileHandle>, Errno> {
-        let file = self.source.reopen(flags)?;
+        let file = match &self.mount {
+            Some(mount) => self.source.reopen_on(flags, &**mount)?,
+            None => self.source.reopen(flags)?,
+        };
         Ok(Arc::new(Self {
             file: Arc::clone(&file),
             source: file,
             own: false,
+            mount: self.mount.clone(),
         }))
+    }
+    fn reopen_on(
+        &self,
+        flags: u32,
+        mount: &(dyn std::any::Any + Send + Sync),
+    ) -> Result<Arc<dyn FileHandle>, Errno> {
+        self.source.reopen_on(flags, mount)
     }
 }
 pub(crate) struct StandardFile {

@@ -345,6 +345,12 @@ pub trait FileHandle: Send + Sync {
     fn mount_flags(&self) -> Option<u32> {
         None
     }
+    /// A copy of that mount, which is in no namespace and has the flags the
+    /// mount has now, for [`Self::reopen_on`]. None if it does not know its
+    /// mount.
+    fn mount_copy(&self) -> Option<Arc<dyn std::any::Any + Send + Sync>> {
+        None
+    }
     /// Whether a rename moved the file out of the root of the mount the
     /// description was opened through, which Linux's `d_path` names `/`
     /// ([`Self::dentry_path`] gives that name).
@@ -518,6 +524,15 @@ pub trait FileHandle: Send + Sync {
     /// path names any more. Kinds without it give `ENXIO`.
     fn reopen(&self, _flags: u32) -> Result<Arc<dyn FileHandle>, Errno> {
         Err(Errno(6))
+    }
+    /// [`Self::reopen`] through `_mount` ([`Self::mount_copy`]) instead of
+    /// the mount this one was opened through.
+    fn reopen_on(
+        &self,
+        flags: u32,
+        _mount: &(dyn std::any::Any + Send + Sync),
+    ) -> Result<Arc<dyn FileHandle>, Errno> {
+        self.reopen(flags)
     }
 }
 pub trait HostFs: Send + Sync {

@@ -1698,12 +1698,29 @@ struct OnMount {
     held: Option<paludarium_vfs::HeldMount>,
 }
 impl OnMount {
-    /// The one holding `path` in `fs`.
-    fn at(fs: &dyn FileSystem, path: &[u8]) -> Self {
+    /// `mount`, which is in no namespace.
+    fn apart(mount: &paludarium_vfs::HeldMount) -> Self {
+        Self {
+            pin: Some(mount.pin()),
+            held: Some(mount.clone()),
+        }
+    }
+    /// The one holding `path` in `fs`, a last symbolic link itself unless
+    /// `follow`.
+    fn at(fs: &dyn FileSystem, path: &[u8], follow: bool) -> Self {
+        if !follow
+            && fs
+                .metadata(path, false)
+                .is_ok_and(|stat| stat.mode & 0o170000 == 0o120000)
+        {
+            let held = fs.held_mount(path, false);
+            let pin = held.as_ref().map(paludarium_vfs::HeldMount::pin);
+            return Self { pin, held };
+        }
         let pin = fs.mount_pin(path);
         let held = match &pin {
             Some(pin) => Some(pin.mount()),
-            None => fs.held_mount(path),
+            None => fs.held_mount(path, true),
         };
         Self { pin, held }
     }
@@ -1743,6 +1760,16 @@ impl Device {
             ),
             Device::Fixed(device) => Device::Fixed(*device),
         }
+    }
+    /// Whether the mount is read-only, wherever it is now.
+    fn read_only(&self) -> bool {
+        let Device::Mount(fs, _, place, on, _) = self else {
+            return false;
+        };
+        on.held.as_ref().map_or_else(
+            || fs.read_only(&Place::at(place).0, true).mount,
+            |own| own.flags() & paludarium_vfs::mount_flags::READONLY != 0,
+        )
     }
 }
 
@@ -1977,12 +2004,7 @@ impl CoherentFile {
                     .unwrap_or_else(PoisonError::into_inner)
                     .path
                     .clone();
-                let own = self.mount_flags();
-                let read_only = own.map_or_else(
-                    || fs.read_only(&path, true).mount,
-                    |flags| flags & paludarium_vfs::mount_flags::READONLY != 0,
-                );
-                if read_only {
+                if self.device.read_only() {
                     return Err(EROFS);
                 }
                 self.writer = match self.held_mount() {
@@ -1992,6 +2014,58 @@ impl CoherentFile {
             }
         }
         Ok(self)
+    }
+    /// [`FileHandle::reopen`] on `device`'s mount.
+    fn reopen_through(&self, flags: u32, device: Device) -> Result<Arc<dyn FileHandle>, Errno> {
+        // A read-only mount refuses an open that empties the file before
+        // anything is changed, and one for writing before the file's lease
+        // is broken; a running program's file is not emptied either.
+        let writes = flags & O_PATH == 0 && flags & (3 | O_TRUNC) != 0;
+        let key = self.key().filter(|_| writes);
+        let read_only = key.is_some() && device.read_only();
+        let mut _access = None;
+        if let Some(key) = key.filter(|_| flags & O_TRUNC != 0) {
+            if read_only {
+                return Err(EROFS);
+            }
+            _access = Some(self.caches.write_access(key)?);
+        }
+        // `do_dentry_open`'s `break_lease`.
+        if !read_only
+            && crate::leases::any(&self.caches)
+            && let Some(key) = self.key()
+        {
+            crate::leases::check(&self.caches, key, flags).inspect_err(|_| {
+                if quiet_now().is_none()
+                    && crate::inotify::reported_open()
+                    && crate::fanotify::asks_open()
+                {
+                    self.event(crate::fanotify::OPEN_PERM);
+                }
+            })?;
+        }
+        let file = CoherentFile {
+            inner: self.inner.reopen(flags)?,
+            caches: Arc::clone(&self.caches),
+            device,
+            key: self
+                .key
+                .get()
+                .copied()
+                .map_or_else(OnceLock::new, OnceLock::from),
+            write: None,
+            writer: None,
+            read: None,
+            opened: None,
+            held: AtomicBool::new(false),
+            access_perm: false,
+            position: Default::default(),
+            quiet: quiet_now(),
+        }
+        .writing(flags)?
+        .opened(flags)
+        .truncated(flags);
+        Ok(Arc::new(file))
     }
     /// This handle, whose open with `flags` emptied the file if they have
     /// `O_TRUNC`, as its mappings see too.
@@ -2122,42 +2196,24 @@ impl FileHandle for CoherentFile {
     }
     /// The file opened again, in step with the same page cache, which
     /// `O_TRUNC` empties as an open by path does.
+    fn mount_copy(&self) -> Option<Arc<dyn std::any::Any + Send + Sync>> {
+        Some(Arc::new(self.held_mount()?.copy()))
+    }
     fn reopen(&self, flags: u32) -> Result<Arc<dyn FileHandle>, Errno> {
-        // `do_dentry_open`'s `break_lease`.
-        if crate::leases::any(&self.caches)
-            && let Some(key) = self.key()
+        self.reopen_through(flags, self.device.copy())
+    }
+    fn reopen_on(
+        &self,
+        flags: u32,
+        mount: &(dyn std::any::Any + Send + Sync),
+    ) -> Result<Arc<dyn FileHandle>, Errno> {
+        let mut device = self.device.copy();
+        if let Device::Mount(_, _, _, on, _) = &mut device
+            && let Some(mount) = mount.downcast_ref()
         {
-            crate::leases::check(&self.caches, key, flags).inspect_err(|_| {
-                if quiet_now().is_none()
-                    && crate::inotify::reported_open()
-                    && crate::fanotify::asks_open()
-                {
-                    self.event(crate::fanotify::OPEN_PERM);
-                }
-            })?;
+            *on = OnMount::apart(mount);
         }
-        let file = CoherentFile {
-            inner: self.inner.reopen(flags)?,
-            caches: Arc::clone(&self.caches),
-            device: self.device.copy(),
-            key: self
-                .key
-                .get()
-                .copied()
-                .map_or_else(OnceLock::new, OnceLock::from),
-            write: None,
-            writer: None,
-            read: None,
-            opened: None,
-            held: AtomicBool::new(false),
-            access_perm: false,
-            position: Default::default(),
-            quiet: quiet_now(),
-        }
-        .writing(flags)?
-        .opened(flags)
-        .truncated(flags);
-        Ok(Arc::new(file))
+        self.reopen_through(flags, device)
     }
     fn as_any(&self) -> Option<&dyn std::any::Any> {
         self.inner.as_any()
@@ -2511,8 +2567,8 @@ impl FileSystem for CoherentFs {
     fn mount_unique(&self, path: &[u8]) -> Option<u64> {
         self.inner.mount_unique(path)
     }
-    fn held_mount(&self, path: &[u8]) -> Option<paludarium_vfs::HeldMount> {
-        self.inner.held_mount(path)
+    fn held_mount(&self, path: &[u8], follow: bool) -> Option<paludarium_vfs::HeldMount> {
+        self.inner.held_mount(path, follow)
     }
     fn mount_writer(&self, path: &[u8], follow: bool) -> Option<paludarium_vfs::MountPin> {
         self.inner.mount_writer(path, follow)
@@ -2655,7 +2711,7 @@ impl HostFs for CoherentFs {
                 Arc::clone(&self.inner),
                 self.inner.device(path),
                 Arc::new(Mutex::new(Place::opened_at(&self.inner, path))),
-                OnMount::at(&*self.inner, path),
+                OnMount::at(&*self.inner, path, follow),
                 Arc::clone(&self.whole),
             ),
             key: OnceLock::new(),
@@ -2759,7 +2815,7 @@ impl HostFs for CoherentFs {
                 Arc::clone(&self.inner),
                 self.inner.device(dir),
                 Arc::new(Mutex::new(place)),
-                OnMount::at(&*self.inner, dir),
+                OnMount::at(&*self.inner, dir, true),
                 Arc::clone(&self.whole),
             ),
             key: OnceLock::new(),
@@ -3048,7 +3104,7 @@ mod tests {
                 Arc::clone(&fs),
                 fs.device(at),
                 Arc::new(Mutex::new(Place::opened_at(&fs, at))),
-                OnMount::at(&*fs, at),
+                OnMount::at(&*fs, at, true),
                 Arc::clone(&fs),
             );
             let opened = reopened(&once, &device, 0);

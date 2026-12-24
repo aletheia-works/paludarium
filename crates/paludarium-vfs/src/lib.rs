@@ -281,9 +281,9 @@ pub trait FileSystem: HostFs {
     fn mount_unique(&self, _path: &[u8]) -> Option<u64> {
         None
     }
-    /// The mount holding `path`, for a file opened there: none where there
-    /// are no mounts.
-    fn held_mount(&self, _path: &[u8]) -> Option<HeldMount> {
+    /// The mount holding `path`, for a file opened there, a last symbolic
+    /// link itself unless `_follow`: none where there are no mounts.
+    fn held_mount(&self, _path: &[u8], _follow: bool) -> Option<HeldMount> {
         None
     }
     /// `statfs`'s `f_flags` for `path`: `ST_VALID`, and `ST_RELATIME` as

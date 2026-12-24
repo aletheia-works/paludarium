@@ -204,3 +204,121 @@ fn a_fifos_open_end_shows_changes_by_a_path_descriptor() {
         assert_eq!(shown(&mut e), (0o604, 5, 6, 8), "{covered}");
     }
 }
+
+/// The mode, owner, group, size and modification time in seconds of the file
+/// itself at `path`.
+fn status(e: &mut Env, path: &str) -> (u64, u64, u64, u64, u64) {
+    const LSTAT: u64 = 6;
+    const OUT: u64 = 0x60_5100;
+    assert_eq!(e.on(LSTAT, path, [OUT, 0]), 0, "{path}");
+    let word = |at| e.m.read_u64(GuestAddr(OUT + at)).unwrap();
+    let (mode, owner, group) = (word(24), word(24) >> 32, word(32) & 0xffff_ffff);
+    (mode & 0o777, owner, group, word(48), word(88))
+}
+/// The descriptor of a symbolic link itself goes by the link's mount, not by
+/// the one its target is on, and changes the link where another mount covers
+/// it.
+#[test]
+fn a_symbolic_links_descriptor_goes_by_the_links_own_mount() {
+    const SYMLINK: u64 = 88;
+    const EOPNOTSUPP: i64 = -95;
+    for covered in [false, true] {
+        let mut e = made();
+        assert_eq!(e.on(MKNOD, "/tmp/a/f", [0o100644, 0]), 0);
+        assert_eq!(e.two(SYMLINK, "/tmp/b/f", "/tmp/a/l"), 0);
+        bind(&mut e, "/tmp/a", if covered { 0 } else { MS_RDONLY });
+        let path = if covered { "/tmp/b/l" } else { "/tmp/a/l" };
+        let fd = opened(&mut e, path, O_PATH | 0o400000);
+        if covered {
+            bind(&mut e, "/tmp/a", MS_RDONLY);
+        }
+        let times = [7u64, 0, 8, 0].map(u64::to_le_bytes).concat();
+        e.m.write(GuestAddr(TIMES), &times).unwrap();
+        let none = e.put(0, "");
+        let link = e.put(1, &format!("/proc/self/fd/{fd}"));
+        let owned = e.call(FCHOWNAT, [fd, none, 1, 2, AT_EMPTY_PATH]);
+        assert_eq!(owned, 0, "{covered}");
+        assert_eq!(status(&mut e, "/tmp/a/l").1, 1, "{covered}");
+        assert_eq!(e.call(CHOWN, [link, 5, 6, 0, 0]), 0, "{covered}");
+        let here = (-100i64) as u64;
+        assert_eq!(e.call(UTIMENSAT, [here, link, TIMES, 0, 0]), 0, "{covered}");
+        assert_eq!(e.call(CHMOD, [link, 0o600, 0, 0, 0]), EOPNOTSUPP);
+        let (mode, owner, group, _, time) = status(&mut e, "/tmp/a/l");
+        assert_eq!((mode, owner, group, time), (0o777, 5, 6, 8), "{covered}");
+        assert_eq!(status(&mut e, "/tmp/a/f").1, 0, "{covered}");
+    }
+}
+
+#[test]
+fn an_open_that_a_read_only_mount_refuses_does_not_empty_the_file() {
+    const O_RDWR: u64 = 2;
+    const O_TRUNC: u64 = 0o1000;
+    const TRUNCATE: u64 = 76;
+    let mut e = made();
+    assert_eq!(e.on(MKNOD, "/tmp/a/f", [0o100644, 0]), 0);
+    assert_eq!(e.on(TRUNCATE, "/tmp/a/f", [5, 0]), 0);
+    bind(&mut e, "/tmp/a", MS_RDONLY);
+    let fd = opened(&mut e, "/tmp/b/f", 0);
+    assert_eq!(e.on(UMOUNT2, "/tmp/b", [MNT_DETACH, 0]), 0);
+    let link = format!("/proc/self/fd/{fd}");
+    for flags in [O_RDWR | O_TRUNC, O_TRUNC] {
+        assert_eq!(e.on(OPEN, &link, [flags, 0]), EROFS, "{flags:o}");
+        assert_eq!(status(&mut e, "/tmp/a/f").3, 5, "{flags:o}");
+    }
+}
+
+/// A FIFO's change does not reach the file of another file system that has
+/// its path and its inode number.
+#[test]
+fn a_fifos_change_stays_off_the_file_that_covers_it() {
+    const INODE: u64 = 0x60_5108;
+    let mut e = made();
+    let mut inodes = [0; 2];
+    let mut open = 0;
+    for inode in &mut inodes {
+        let (at, kind) = (e.put(0, "/tmp/b"), e.put(1, "tmpfs"));
+        assert_eq!(e.call(MOUNT, [kind, at, kind, 0, 0]), 0);
+        assert_eq!(e.on(MKNOD, "/tmp/b/f", [0o010644, 0]), 0);
+        status(&mut e, "/tmp/b/f");
+        *inode = e.m.read_u64(GuestAddr(INODE)).unwrap();
+        if open == 0 {
+            open = opened(&mut e, "/tmp/b/f", O_NONBLOCK);
+        }
+    }
+    assert_eq!(inodes[0], inodes[1]);
+    let before = status(&mut e, "/tmp/b/f");
+    bind(&mut e, "", MS_RDONLY);
+    let times = [7u64, 0, 8, 0].map(u64::to_le_bytes).concat();
+    e.m.write(GuestAddr(TIMES), &times).unwrap();
+    assert_eq!(e.call(FCHMOD, [open, 0o600, 0, 0, 0]), 0);
+    assert_eq!(e.call(FCHOWN, [open, 1, 2, 0, 0]), 0);
+    assert_eq!(e.call(UTIMENSAT, [open, 0, TIMES, 0, 0]), 0);
+    assert_eq!(status(&mut e, "/tmp/b/f"), before);
+}
+
+/// The copy `open_tree` makes of a removed file's mount keeps the flags that
+/// one had, whatever a later remount gives it.
+#[test]
+fn a_copy_of_a_mount_keeps_its_own_flags() {
+    const OPEN_TREE: u64 = 428;
+    const O_RDWR: u64 = 2;
+    for (first, later) in [(0, MS_RDONLY), (MS_RDONLY, 0)] {
+        let mut e = made();
+        assert_eq!(e.on(MKNOD, "/tmp/a/f", [0o100644, 0]), 0);
+        bind(&mut e, "/tmp/a", first);
+        let fd = opened(&mut e, "/tmp/b/f", 0);
+        assert_eq!(e.on(UNLINK, "/tmp/a/f", [0, 0]), 0);
+        let none = e.put(0, "");
+        let copy = e.call(OPEN_TREE, [fd, none, AT_EMPTY_PATH | 1, 0, 0]);
+        let copy = u64::try_from(copy).unwrap();
+        bind(&mut e, "", later);
+        let result = |flags| if flags == MS_RDONLY { EROFS } else { 0 };
+        for (fd, flags) in [(copy, first), (fd, later)] {
+            let none = e.put(0, "");
+            let changed = e.call(FCHMODAT2, [fd, none, 0o600, AT_EMPTY_PATH, 0]);
+            assert_eq!(changed, result(flags), "{first} {later}");
+            let again = e.on(OPEN, &format!("/proc/self/fd/{fd}"), [O_RDWR, 0]);
+            assert_eq!(again.min(0), result(flags), "{first} {later}");
+        }
+    }
+}

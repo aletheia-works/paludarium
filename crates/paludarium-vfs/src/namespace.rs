@@ -415,6 +415,29 @@ impl HeldMount {
         }
         flags
     }
+    /// A copy of the mount, as `open_tree(OPEN_TREE_CLONE)` makes of one: a
+    /// mount in no namespace, with the flags this one has now and the same
+    /// superblock.
+    #[must_use]
+    pub fn copy(&self) -> Self {
+        let token = self.0.token();
+        let copy = Token::new(
+            Numbers::take(&token.numbers.ids, 21),
+            &token.numbers,
+            token._superblock.clone(),
+            Arc::clone(&token.state),
+        );
+        let flags = token.flags.load(Ordering::SeqCst);
+        copy.flags.store(flags, Ordering::SeqCst);
+        Self(copy)
+    }
+    /// What an open file on it holds while it lasts.
+    #[must_use]
+    pub fn pin(&self) -> MountPin {
+        let pin = MountPin(Arc::clone(&self.0), false);
+        pin.take();
+        pin
+    }
     /// What a file open for writing on it holds while it lasts
     /// (`mnt_get_write_access`), wherever the mount is.
     #[must_use]
@@ -4424,12 +4447,15 @@ impl FileSystem for NamespacedFs {
         let loc = self.locate(&entries, path);
         Some(self.entry(&entries, &loc).token.unique)
     }
-    fn held_mount(&self, path: &[u8]) -> Option<HeldMount> {
+    fn held_mount(&self, path: &[u8], follow: bool) -> Option<HeldMount> {
         let entries = self.table.snapshot();
-        let token = if self.fast_found(path, true) {
+        let token = if self.fast_found(path, follow) {
             &entries[self.table.boot_index(&entries, path)].token
         } else {
-            let loc = self.locate(&entries, path);
+            let itself = (!follow).then(|| self.walk(&entries, path, false, false, true));
+            let loc = itself
+                .and_then(Result::ok)
+                .unwrap_or_else(|| self.locate(&entries, path));
             &self.entry(&entries, &loc).token
         };
         Some(HeldMount(Arc::clone(token) as Arc<dyn Pinned>))

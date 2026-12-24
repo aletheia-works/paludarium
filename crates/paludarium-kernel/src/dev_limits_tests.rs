@@ -8,6 +8,7 @@
 #![allow(clippy::unwrap_used, clippy::panic)]
 use crate::nosymfollow_tests::Env;
 use paludarium_types::GuestAddr;
+use std::sync::Arc;
 
 const DATA: u64 = 0x60_0000;
 const OUT: u64 = DATA + 0x4000;
@@ -104,6 +105,10 @@ fn the_files_of_dev_count_against_its_limits() {
     for path in ["/dev/file", "/dev/other", "/dev/link"] {
         assert_eq!(e.on(UNLINK, path, [0, 0]), 0, "{path}");
     }
+    // A file with no name left is still one of it.
+    let whole = statfs(&mut e, "/dev");
+    assert_eq!(e.call(FSTATFS, [fd, OUT, 0, 0, 0]), 0);
+    assert_eq!(counts(&e), whole);
     assert_eq!(e.call(CLOSE, [fd, 0, 0, 0, 0]), 0);
     assert_eq!(used(&mut e), (0, 1));
 }
@@ -178,4 +183,50 @@ fn a_new_devtmpfs_limits_dev() {
             ",size=1024k,nr_inodes=5000,mode=755,inode64"
         );
     }
+}
+
+/// A bind mount of `/dev`, or of a file in it, shows the superblock's options
+/// as they are now.
+#[test]
+fn a_bind_of_dev_shows_its_options() {
+    const MS_BIND: u64 = 4096;
+    let mut e = Env::new();
+    for (from, at) in [("/dev", "/tmp/dev"), ("/dev/null", "/tmp/null")] {
+        if from == "/dev" {
+            assert_eq!(e.on(MKDIR, at, [0o755, 0]), 0);
+        } else {
+            let _ = made(&mut e, at);
+        }
+        let (from, to) = (e.put(1, from), e.put(2, at));
+        assert_eq!(e.call(MOUNT, [from, to, 0, MS_BIND, 0]), 0);
+    }
+    for (data, shown) in [
+        ("", ",mode=755,inode64"),
+        ("size=1m", ",size=1024k,mode=755,inode64"),
+    ] {
+        assert_eq!(remount(&mut e, data), 0);
+        for at in ["/dev", "/tmp/dev", "/tmp/null"] {
+            assert_eq!(options(&e, at), shown, "{at}");
+        }
+    }
+}
+
+/// A shared mapping takes a block of `/dev` for a hole as it is touched, and
+/// cannot be touched where there is none left; `huge=` goes for its files.
+#[test]
+fn a_mapping_of_a_file_of_dev_takes_its_blocks() {
+    const FTRUNCATE: u64 = 77;
+    let mut e = Env::new();
+    assert_eq!(remount(&mut e, "size=4k"), 0);
+    let fd = made(&mut e, "/dev/file");
+    assert_eq!(e.call(FTRUNCATE, [fd, 2 * PAGE, 0, 0, 0]), 0);
+    let file = Arc::clone(&e.k.files.descriptor(fd).unwrap().file);
+    assert!(file.shmem_pages() && !file.huge_placement());
+    let at = e.call6(9, [0, 2 * PAGE, 3, 1, fd, 0]) as u64;
+    assert_eq!(statfs(&mut e, "/dev")[1], 1);
+    e.m.write(GuestAddr(at), &[1]).unwrap();
+    assert_eq!(statfs(&mut e, "/dev")[1], 0);
+    assert!(e.m.write(GuestAddr(at + PAGE), &[1]).is_err());
+    assert_eq!(remount(&mut e, "huge=always"), 0);
+    assert!(file.huge_placement());
 }

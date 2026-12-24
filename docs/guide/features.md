@@ -3959,9 +3959,11 @@ kernel.
   `uid` and `gid` do not). The mount then takes the call's flags. `/dev`,
   a devtmpfs, is reconfigured the same way, as the tmpfs it is: it has the
   size and inodes a tmpfs has by default, which its nodes and the files root
-  makes there use (`ENOSPC` past them). A new mount of type `devtmpfs`
-  mounts that superblock again, as Linux's `devtmpfs_get_tree` does: `/dev`'s device
-  and files, mountinfo showing the source it was given; its options
+  makes there use (`ENOSPC` past them). mountinfo shows its options on each
+  mount of it, bind mounts too: `mode=755,inode64` from start-up, and what a
+  remount sets. A new mount of type `devtmpfs` mounts that superblock again,
+  as Linux's `devtmpfs_get_tree` does: `/dev`'s device and files, mountinfo
+  showing the source it was given; its options
   reconfigure the superblock as a remount of `/dev` does, but for its common
   flags (`ro`, `sync`, `mand`), which they leave as they are, while a remount
   of any of its mounts changes those for all; it is `EBUSY` on the root of
@@ -6174,8 +6176,9 @@ kernel.
   holds it, and `fstatfs` gives that one, after the name is removed too.
   `ustat` of a mount's `st_dev` gives its free blocks and inodes, as
   `statfs` of it does (none for procfs, devpts and mqueue), of one of those
-  devices none (0, as Linux's `simple_statfs` and the internal tmpfs, which has no limits, give), and of any other device
-  `EINVAL`.
+  devices none (0, as Linux's `simple_statfs` gives, and the kernel's
+  internal tmpfs, which no path leads to and which has no limits), and of any
+  other device `EINVAL`.
 
 - A file's block size (`st_blksize`, `stx_blksize`, `FIGETBSZ`) is its
   filesystem's, as on Linux: 1024 for `/proc` (procfs), a pseudo-terminal's

@@ -821,10 +821,12 @@ impl MemFs {
         lock(&self.tree).usage.add_inodes(n);
     }
     /// Holds its files to `pages` and `inodes`, 0 for no limit, which
-    /// `statfs` then gives as 0.
-    pub fn limit(&self, pages: u64, inodes: u64) {
+    /// `statfs` then gives as 0, with the huge pages the mount options
+    /// `shown` ask for.
+    pub fn limit(&self, pages: u64, inodes: u64, shown: &str) {
         let usage = self.usage();
         usage.set_limits(pages, inodes);
+        usage.set_huge(contents::Huge::shown_in(shown));
         usage
             .limited
             .store(true, std::sync::atomic::Ordering::SeqCst);

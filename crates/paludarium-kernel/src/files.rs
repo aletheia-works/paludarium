@@ -291,6 +291,7 @@ fn device_names(host: Option<&Arc<dyn paludarium_host::Host>>) -> Arc<MemFs> {
         }
         None => MemFs::new(),
     };
+    fs.mark_shmem();
     let _ = fs.set_mode(b"/", 0o755);
     // Past the inodes of the kernel's own names ([`crate::devices`]).
     fs.number_from(1024);
@@ -367,6 +368,7 @@ fn first_table(
         backing: None,
     };
     let namespaced = paludarium_vfs::NamespacedFs::new(Arc::clone(lower), Arc::clone(&table));
+    dev_names.set_account(crate::shmem_account::ShmemBlocks::new(shmem_charges));
     let dev_super = Arc::new(crate::mounts::DevSuper::new(
         namespaced.generated_super(false, paludarium_vfs::CommonFlags::default()),
         Arc::clone(dev_names),
@@ -3686,6 +3688,7 @@ pub(crate) fn generated_source(
             Some(view) => Some(view.kept_again()),
             None if kind == "proc" => Some(crate::proc_mounts::Super::kept(&c.files.proc_super)),
             None if kind == "devpts" => Some(crate::pty::Devpts::kept(&c.files.devpts)),
+            None if kind == "devtmpfs" => Some(crate::mounts::DevSuper::kept(&c.files.dev_super)),
             None => None,
         },
         // The names in `/dev` that are not the kernel's nodes are there too.
@@ -4613,7 +4616,11 @@ fn descriptor_statfs(c: &Context<'_>, d: &Descriptor) -> Result<paludarium_host:
             .files
             .fs()
             .statfs(&d.path)
-            .or_else(|_| c.files.fs().statfs(b"/"))?,
+            // One removed since it was opened: of `/dev`'s, or else.
+            .or_else(|_| match dev_added(&d.path) {
+                true => c.files.dev_names.0.statfs(b"/"),
+                false => c.files.fs().statfs(b"/"),
+            })?,
     })
 }
 /// Where the file system of a fifo `d` opened by its name is (`stat` its
@@ -5548,8 +5555,7 @@ fn put_name(put: &impl Fn(u64, &[u8]) -> bool, at: u64, name: &[u8]) -> bool {
 /// The devices are the mounts' superblocks' (0:1 the root, as [`device`]
 /// numbers them), as `user_get_super` finds them, each with the counts
 /// `statfs` gives it. procfs, devpts and mqueue have none free
-/// (`simple_statfs`), and neither has the devtmpfs on `/dev`, a tmpfs of
-/// no limits as the kernel mounts it. The internal file systems'
+/// (`simple_statfs`). The internal file systems'
 /// ([`Internal`]) are devices too, with none free, as their
 /// `simple_statfs` and the `shmem_statfs` of a tmpfs of no limits give.
 ///

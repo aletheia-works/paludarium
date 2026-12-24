@@ -44404,20 +44404,25 @@ static int proc_mount_case(void) {
 static int prem_result(long r) { return r < 0 ? errno : 0; }
 /* The superblock's options of the mount at `where`, or with `kind` set its
    type and source instead. */
-static void prem_mountinfo(const char *where, int kind) {
+static void prem_found(const char *where, int kind, char found[512]) {
     FILE *f = fopen("/proc/self/mountinfo", "r");
-    char line[1024], found[512] = "-";
+    char line[1024];
+    strcpy(found, "-");
     while (f && fgets(line, sizeof line, f)) {
         char point[512], *dash = strstr(line, " - ");
         if (!dash || sscanf(line, "%*s %*s %*s %*s %511s", point) != 1 || strcmp(point, where)) continue;
         char type[64], source[256], options[512];
         if (sscanf(dash + 3, "%63s %255s %511s", type, source, options) != 3) continue;
         if (kind)
-            snprintf(found, sizeof found, "%s %s", type, source);
+            snprintf(found, 512, "%s %s", type, source);
         else
-            snprintf(found, sizeof found, "%s", options);
+            snprintf(found, 512, "%s", options);
     }
     if (f) fclose(f);
+}
+static void prem_mountinfo(const char *where, int kind) {
+    char found[512];
+    prem_found(where, kind, found);
     printf("%s: %s\n", kind ? "kind" : "options", found);
 }
 static void prem_options(const char *where) { prem_mountinfo(where, 0); }
@@ -44512,6 +44517,23 @@ static int proc_remount_case(void) {
         printf("pts statfs=%d fstatfs=%d", asked, prem_result(fstatfs(slaves, &opened)));
         printf(" type=%lx %lx\n", (unsigned long)named.f_type, (unsigned long)opened.f_type);
         close(slaves);
+        /* The same limits by a file whose name is gone, and in a bind. */
+        char gone[] = "/dev/proc-remount-XXXXXX", over[] = "/tmp/proc-remount-XXXXXX";
+        int left = mkstemp(gone), under = mkstemp(over);
+        unlink(gone);
+        struct statfs last = {0};
+        asked = prem_result(fstatfs(left, &last));
+        printf("dev removed fstatfs=%d same=%d\n", asked,
+               last.f_blocks == limits.f_blocks && last.f_files == limits.f_files);
+        close(left);
+        char shown[2][512];
+        asked = prem_result(mount("/dev/null", over, NULL, MS_BIND, NULL));
+        prem_found("/dev", 0, shown[0]);
+        prem_found(over, 0, shown[1]);
+        printf("dev bind=%d same=%d\n", asked, shown[1][0] != '-' && !strcmp(shown[0], shown[1]));
+        umount2(over, 0);
+        unlink(over);
+        close(under);
         const char *dev[] = {NULL, "mode=0700", "uid=65534", "noswap", "usrquota", "bogus=1", "nr_inodes=1"};
         for (unsigned i = 0; i < sizeof dev / sizeof *dev; i++)
             printf("dev %s=%d\n", dev[i] ? dev[i] : "none",

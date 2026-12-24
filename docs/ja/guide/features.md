@@ -3319,7 +3319,8 @@ io_uring に登録した personality と、ワーカーに渡した要求も資�
   変わり、`mode`、`uid`、`gid` は変わりません）。そのあとマウントは呼び出しのフラグを
   持ちます。devtmpfs の `/dev` も、tmpfs として同じく設定し直します。大きさと inode の数は
   tmpfs の既定の値で、そこのノードと root が作るファイルがそれを使います（超えると
-  `ENOSPC`）。型 `devtmpfs` の新しいマウントは、Linux の `devtmpfs_get_tree` と同じく
+  `ENOSPC`）。mountinfo は、bind も含むどのマウントにもそのオプションを示します。起動のときは
+  `mode=755,inode64` で、マウントし直すとその値に変わります。型 `devtmpfs` の新しいマウントは、Linux の `devtmpfs_get_tree` と同じく
   そのスーパーブロックをもう一度マウントします。`/dev` のデバイスとファイルを持ち、mountinfo
   には渡したソースが出ます。オプションは `/dev` のマウントし直しと同じくスーパーブロックを
   設定し直しますが、共通のフラグ（`ro`、`sync`、`mand`）はそのままです。どのマウントでも、

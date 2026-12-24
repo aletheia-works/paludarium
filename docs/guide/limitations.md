@@ -2014,14 +2014,15 @@ still follow 7.0 and are moving to master
     where Linux on ext4 swaps on a file with a swap signature, and
     `quotactl_fd` of a host file gives `ENOSYS` where ext4 answers.
   - `/dev` is the devtmpfs as the kernel mounts it while it starts, with
-    the size and inodes a tmpfs has by default, so mountinfo shows neither.
+    the size and inodes a tmpfs has by default, so mountinfo shows neither
+    `size=` nor `nr_inodes=` among its options.
     A machine often shows both there, as its memory grew after that mount or
     user space set others (systemd). Only the nodes `/dev` has here count
     among its inodes, fewer than a machine's.
   - In a mount namespace that `fsmount` with `FSMOUNT_NAMESPACE` gives with
-    the devtmpfs as its root, a descriptor of `/proc` opened before entering it is used by
-    its path, which leads into the devtmpfs (`ENOENT`), where Linux
-    looks up from the `/proc` it was opened on.
+    the devtmpfs as its root, a descriptor of `/proc` opened before entering
+    it is used by its path, which leads into the devtmpfs (`ENOENT`), where
+    Linux looks up from the `/proc` it was opened on.
   - A file handle (`name_to_handle_at`, an inotify watch's in
     `/proc/self/fdinfo`) has the generation 0 (1 for a memfd), where tmpfs
     picks a random one for each inode. A file of a host's directory is taken as one of a

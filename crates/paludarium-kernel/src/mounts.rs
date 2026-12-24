@@ -1224,7 +1224,8 @@ fn devtmpfs_reconfigured(c: &Context<'_>, asked: &Tmpfs) -> Result<(), Refused> 
     if let Some(old) = settings.parsed.downcast_ref::<Tmpfs>() {
         let (pages, inodes) = dev.names.used();
         *settings = old.reconfigured(asked, pages, inodes)?.settings();
-        dev.names.limit(settings.blocks, settings.inodes);
+        dev.names
+            .limit(settings.blocks, settings.inodes, &settings.super_options);
     }
     Ok(())
 }
@@ -1295,8 +1296,8 @@ fn reconfigure_superblock(
         .namespaced()
         .reconfigure(found.id, read_only, flags, Some(&common), &mut |old| {
             let Some((settings, used, files)) = old else {
-                // devtmpfs, a tmpfs the kernel mounted with no limits, whose
-                // names root adds use none of them.
+                // devtmpfs, whose settings and limits are its own
+                // ([`DevSuper`]).
                 if found.kind == DEVTMPFS {
                     devtmpfs_reconfigured(c, asked).map_err(|refused| {
                         let errno = refused.errno;
@@ -1983,7 +1984,7 @@ pub(crate) struct DevSuper {
 impl DevSuper {
     pub(crate) fn new(superblock: paludarium_vfs::GeneratedSuper, names: Arc<MemFs>) -> Self {
         let settings = devtmpfs_settings();
-        names.limit(settings.blocks, settings.inodes);
+        names.limit(settings.blocks, settings.inodes, &settings.super_options);
         Self {
             superblock,
             settings: std::sync::Mutex::new(settings),

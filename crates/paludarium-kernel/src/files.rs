@@ -2819,7 +2819,7 @@ pub(crate) fn mount_name(
     raw: Vec<u8>,
     follow: bool,
 ) -> Result<Vec<u8>, Errno> {
-    mount_name_in(c, dir, raw, (follow, false))
+    mount_name_in(c, dir, raw, (follow, false)).map_err(|e| e.errno(c))
 }
 /// [`mount_name`], of a directory alone where `directory` says so
 /// (`LOOKUP_DIRECTORY`), as far as a link of `/proc` leads there.
@@ -2828,10 +2828,10 @@ fn mount_name_in(
     dir: u64,
     raw: Vec<u8>,
     (follow, directory): (bool, bool),
-) -> Result<Vec<u8>, Errno> {
+) -> Result<Vec<u8>, mount_walk::Unled> {
     let raw = single_slashes(raw);
     let Some(led) = mount_walk::led(c, dir, &raw, (follow, directory))? else {
-        return path_read(c, raw);
+        return Ok(path_read(c, raw)?);
     };
     // The walk went on from where the link led, and searched the rest.
     c.files
@@ -3628,13 +3628,12 @@ pub(crate) fn runs_nothing(files: &Files, file: &dyn FileHandle, path: &[u8]) ->
 /// [`mount_target`] of a directory, its links followed (`LOOKUP_FOLLOW |
 /// LOOKUP_DIRECTORY`, `ENOTDIR` for another file).
 pub(crate) fn mount_directory(c: &Context<'_>, ptr: u64) -> Result<MountDirectory, Errno> {
-    let name = string(c, ptr)?;
-    let raw = match mount_name_in(c, AT_FDCWD, name.clone(), (true, true)) {
-        Err(e) if e == crate::mounts::refused_elsewhere(c) => {
-            let shared = mount_walk::shared_elsewhere(c, &single_slashes(name));
+    let raw = match mount_name_in(c, AT_FDCWD, string(c, ptr)?, (true, true)) {
+        Ok(raw) => raw,
+        Err(mount_walk::Unled::Elsewhere { shared }) => {
             return Ok(MountDirectory::Elsewhere { shared });
         }
-        raw => raw?,
+        Err(mount_walk::Unled::Fails(e)) => return Err(e),
     };
     let found = mount_path(c, raw.clone(), true)?;
     let directory = match &found {

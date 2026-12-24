@@ -65,7 +65,28 @@ impl Made {
 }
 /// How a walk ended: with the path of a descriptor's link whose file no path
 /// names, or with none where the walk is.
-type Ended = Result<Option<Vec<u8>>, Errno>;
+type Ended = Result<Option<Vec<u8>>, Unled>;
+/// Why a walk leads to no file of the caller's mount namespace.
+pub(super) enum Unled {
+    /// It fails on the way.
+    Fails(Errno),
+    /// It leads to a file in another namespace, on a `shared` mount or not.
+    Elsewhere { shared: bool },
+}
+impl From<Errno> for Unled {
+    fn from(e: Errno) -> Self {
+        Self::Fails(e)
+    }
+}
+impl Unled {
+    /// The errno of a call that changes a mount of the caller's.
+    pub(super) fn errno(self, c: &Context<'_>) -> Errno {
+        match self {
+            Self::Fails(e) => e,
+            Self::Elsewhere { .. } => crate::mounts::refused_elsewhere(c),
+        }
+    }
+}
 /// Where a walk is: at `path`, resolved, in the mount namespace numbered
 /// `namespace`, whose files `fs` has.
 struct Walk<'a, 'b> {
@@ -85,7 +106,7 @@ struct Walk<'a, 'b> {
 /// link of `/proc` on the way jumps to a file ([`self`]): its path in the
 /// caller's mount namespace, resolved but for a last link that is not
 /// followed. A file in another namespace is no mount's of the caller's
-/// ([`crate::mounts::refused_elsewhere`]), but `ENOTDIR` first for one that
+/// ([`Unled::Elsewhere`]), but `ENOTDIR` first for one that
 /// is no directory where a `directory` is asked for. None for any other
 /// path.
 pub(super) fn led(
@@ -93,7 +114,7 @@ pub(super) fn led(
     dir: u64,
     raw: &[u8],
     (follow, directory): (bool, bool),
-) -> Result<Option<Vec<u8>>, Errno> {
+) -> Ended {
     walked(c, dir, raw, (follow, directory)).0
 }
 /// Whether `raw` from `dir` ends at the `exe` link of a process whose
@@ -101,24 +122,20 @@ pub(super) fn led(
 pub(super) fn to_removed(c: &Context<'_>, dir: u64, raw: &[u8], follow: bool) -> bool {
     walked(c, dir, raw, (follow, false)).1
 }
-/// Whether `raw` from the working directory, a directory [`led`] refused as
-/// one of another mount namespace, is on a shared mount there.
-pub(super) fn shared_elsewhere(c: &Context<'_>, raw: &[u8]) -> bool {
-    walk(c, super::AT_FDCWD, raw, (true, true))
-        .is_some_and(|(walk, _)| walk.fs.target(&walk.path).is_ok_and(|at| at.shared))
-}
 /// [`led`], with [`to_removed`].
 fn walked(
     c: &Context<'_>,
     dir: u64,
     raw: &[u8],
     (follow, directory): (bool, bool),
-) -> (Result<Option<Vec<u8>>, Errno>, bool) {
+) -> (Ended, bool) {
     let Some((walk, ended)) = walk(c, dir, raw, (follow, directory)) else {
         return (Ok(None), false);
     };
     let led = match ended {
-        Ok(None) if walk.namespace != walk.own => Err(crate::mounts::refused_elsewhere(c)),
+        Ok(None) if walk.namespace != walk.own => Err(Unled::Elsewhere {
+            shared: walk.fs.target(&walk.path).is_ok_and(|at| at.shared),
+        }),
         Ok(None) => Ok(from_root(&c.files.root(), walk.path)),
         ended => ended,
     };
@@ -200,7 +217,7 @@ impl Walk<'_, '_> {
     /// of a descriptor's link whose file no path names. It ends at a
     /// `directory`, or fails, as after a slash at the end of `raw` or of a
     /// last link's text.
-    fn go(&mut self, raw: &[u8], follow: bool, directory: bool) -> Result<Option<Vec<u8>>, Errno> {
+    fn go(&mut self, raw: &[u8], follow: bool, directory: bool) -> Ended {
         let mut directory = directory || raw.ends_with(b"/");
         let follow = follow || directory;
         let mut pending: Vec<Vec<u8>> = names(raw).collect();
@@ -208,7 +225,7 @@ impl Walk<'_, '_> {
         while let Some(name) = pending.pop() {
             let here = self.stat()?;
             if here.mode & TYPE != DIRECTORY {
-                return Err(Errno::ENOTDIR);
+                return Err(Errno::ENOTDIR.into());
             }
             self.search(&here)?;
             match &name[..] {
@@ -226,18 +243,18 @@ impl Walk<'_, '_> {
             let stat = match self.stat() {
                 Ok(stat) => stat,
                 Err(_) if pending.is_empty() && self.namespace == self.own => return Ok(None),
-                Err(e) => return Err(e),
+                Err(e) => return Err(e.into()),
             };
             if stat.mode & TYPE != SYMLINK || !followed {
                 continue;
             }
             links += 1;
             if links > MOST_LINKS {
-                return Err(ELOOP);
+                return Err(ELOOP.into());
             }
             let text = if let Some(made) = &self.made {
                 if made.flags & paludarium_vfs::mount_flags::NOSYMFOLLOW != 0 {
-                    return Err(ELOOP);
+                    return Err(ELOOP.into());
                 }
                 let file = made.file.clone();
                 match self.generated_link()? {
@@ -246,19 +263,19 @@ impl Walk<'_, '_> {
                         continue;
                     }
                     Link::Unnamed if pending.is_empty() && !directory => return Ok(Some(file)),
-                    Link::Unnamed => return Err(Errno::ENOTDIR),
+                    Link::Unnamed => return Err(Errno::ENOTDIR.into()),
                     Link::Removed(_) if directory || !pending.is_empty() => {
-                        return Err(Errno::ENOTDIR);
+                        return Err(Errno::ENOTDIR.into());
                     }
                     Link::Removed(true) => {
-                        return Err(crate::mounts::refused_elsewhere(self.c));
+                        return Err(Unled::Elsewhere { shared: false });
                     }
                     Link::Removed(false) => {
                         self.removed = true;
-                        return Err(Errno::ENOENT);
+                        return Err(Errno::ENOENT.into());
                     }
                     Link::Other if pending.is_empty() => continue,
-                    Link::Other => return Err(Errno::ENOTDIR),
+                    Link::Other => return Err(Errno::ENOTDIR.into()),
                     Link::Text(text) => text,
                 }
             } else {
@@ -281,7 +298,7 @@ impl Walk<'_, '_> {
         if directory || self.namespace != self.own {
             let stat = self.stat()?;
             if directory && stat.mode & TYPE != DIRECTORY {
-                return Err(Errno::ENOTDIR);
+                return Err(Errno::ENOTDIR.into());
             }
         }
         Ok(None)
@@ -373,14 +390,14 @@ impl Walk<'_, '_> {
         self.made = made_at(&self.fs, &self.root(), &self.path);
     }
     /// Goes to `path` in the mount namespace numbered `namespace`.
-    fn go_to(&mut self, path: Vec<u8>, namespace: u64) -> Result<(), Errno> {
+    fn go_to(&mut self, path: Vec<u8>, namespace: u64) -> Result<(), Unled> {
         if namespace != self.namespace {
             self.fs = if namespace == self.own {
                 self.c.files.namespaced()
             } else {
                 let table = self.c.files.mount_table().by_namespace_id(namespace);
                 // One that has ended has no mount of the caller's either.
-                let table = table.ok_or_else(|| crate::mounts::refused_elsewhere(self.c))?;
+                let table = table.ok_or(Unled::Elsewhere { shared: false })?;
                 self.c.files.namespaced_for(table)
             };
             self.namespace = namespace;
@@ -390,7 +407,7 @@ impl Walk<'_, '_> {
         Ok(())
     }
     /// `nd_jump_link` to `path` in the namespace numbered `namespace`.
-    fn jump(&mut self, path: Vec<u8>, namespace: u64) -> Result<(), Errno> {
+    fn jump(&mut self, path: Vec<u8>, namespace: u64) -> Result<(), Unled> {
         self.go_to(super::jumped_to(path)?, namespace)
     }
     /// Where the link of the kernel's leads that the walk is at.

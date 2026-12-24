@@ -5821,6 +5821,14 @@ fn far_position(c: &Context<'_>, file: &Arc<dyn FileHandle>, count: u64) -> Opti
         None
     }
 }
+/// Takes back the count of a write of `count` bytes that failed with `error`
+/// in the host, where that is for a position the kernel did not ask for
+/// ([`unsought`]).
+pub(crate) fn refused_by_host(file: &Arc<dyn FileHandle>, count: u64, error: Errno) {
+    if error == Errno::EINVAL {
+        let _ = unsought(file, count);
+    }
+}
 /// The [`area`] of a write whose memory cannot be read, for a file that was not
 /// [`FileHandle::far`]: an append, or another process of the host, moves a
 /// position without a seek here, and asking at each write would be a call to
@@ -8417,11 +8425,16 @@ fn writev(c: &mut Context<'_>, a: [u64; 6], flags: u32) -> Result<u64, Errno> {
             }
             return sync_written(&file, flags, written);
         }
-        if let Some(end) = appending(&file, flags)? {
+        let end = appending(&file, flags)?;
+        let len = match end {
+            Some(end) => size_limited_from(c, &file, end, total)?,
+            None => size_limited(c, &file, None, total)?,
+        };
+        let bytes = written_from(c, &file, &segments, len, None, flags)?;
+        // Only once the memory is there: `fdinfo` shows the position.
+        if let Some(end) = end {
             file.seek(end as i64, 0)?;
         }
-        let len = size_limited(c, &file, None, total)?;
-        let bytes = written_from(c, &file, &segments, len, None, flags)?;
         let written = bytes.write_held(c, |c, _, b| {
             write_io_with(
                 c,
@@ -10145,7 +10158,9 @@ pub(crate) fn run(c: &mut Context<'_>, n: u64, a: [u64; 6]) -> Result<u64, Errno
                 let file = &d.ok_or(Errno::EBADF)?.file;
                 let segments = [(a[1], len)];
                 let written = written_from(c, file, &segments, len, None, 0)?;
-                return written.write_held(c, |c, _, b| write_io(c, file, b, false));
+                return written
+                    .write_held(c, |c, _, b| write_io(c, file, b, false))
+                    .inspect_err(|&e| refused_by_host(file, a[2], e));
             }
             let len = if c.mem.check_write(GuestAddr(a[1]), len).is_ok() {
                 partial = false;

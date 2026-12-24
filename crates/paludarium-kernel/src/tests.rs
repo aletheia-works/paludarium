@@ -11068,8 +11068,11 @@ mod io_uring {
         assert_eq!(f.host.stream_seek(stream, FAR as i64, 0), Ok(FAR));
         for fd in [1, copy] {
             let before = f.kernel.group.io(None).syscw;
-            assert_eq!(f.ret(1, &[fd, 0, 4]), errno(Errno::EINVAL), "{fd}");
-            assert_eq!(f.kernel.group.io(None).syscw, before, "{fd}");
+            // The host refuses the one whose memory is there; neither counts.
+            for at in [DATA, 0] {
+                assert_eq!(f.ret(1, &[fd, at, 4]), errno(Errno::EINVAL), "{fd}");
+                assert_eq!(f.kernel.group.io(None).syscw, before, "{fd} {at:x}");
+            }
         }
     }
 

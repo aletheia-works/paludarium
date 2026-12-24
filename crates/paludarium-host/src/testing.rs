@@ -791,8 +791,13 @@ impl Host for RecordingHost {
         Ok(n)
     }
 
+    /// `EINVAL` past the largest position of a regular file, as a host gives.
     fn write_stdout(&self, buf: &[u8]) -> Result<usize, Errno> {
-        self.lock().write_output(1, buf);
+        let mut s = self.lock();
+        if s.regular[1] && s.output_pos[0] as u64 + buf.len() as u64 > i64::MAX as u64 {
+            return Err(Errno::EINVAL);
+        }
+        s.write_output(1, buf);
         Ok(buf.len())
     }
 

@@ -2034,6 +2034,36 @@ fn a_write_to_the_original_output_outlives_its_descriptor() {
     assert_eq!(result, errno(Errno::EFAULT));
 }
 
+/// An append by `RWF_APPEND` moves the position, which `fdinfo` shows, only
+/// once its memory is there.
+#[test]
+fn an_append_that_waits_leaves_the_position_alone() {
+    let mut f = fixture();
+    f.kernel.cancellation = f.kernel.inbox.wake_token();
+    let fd = f.ready(NONBLOCK, 0);
+    assert_eq!(f.register(fd, AREA, 2 * PAGE), 0);
+    let (vector, shown) = (DATA + 0x4000, DATA + 0x4100);
+    f.mem.write(GuestAddr(DATA), b"/appended\0").unwrap();
+    let file = f.ret(2, &[DATA, 0o102, 0o600]);
+    assert_eq!(f.ret(1, &[file, DATA, 9]), 9);
+    assert_eq!(f.ret(8, &[file, 1, 0]), 1);
+    f.mem.write_u64(GuestAddr(vector), AREA).unwrap();
+    f.mem.write_u64(GuestAddr(vector + 8), 2).unwrap();
+    let path = format!("/proc/self/fdinfo/{file}\0");
+    f.mem.write(GuestAddr(shown), path.as_bytes()).unwrap();
+    let mut position = [0; 7];
+    let seen = &mut position;
+    let args = [file, vector, 1, u64::MAX, 0, 0x10];
+    let result = served(&mut f, fd, 328, &args, move |call, mem, address| {
+        let info = call(2, &[shown, 0, 0]);
+        assert_eq!(call(READ, &[info, shown, 7]), 7);
+        mem.read(GuestAddr(shown), seen).unwrap();
+        fill(call, mem, fd, address);
+    });
+    assert_eq!((result, &position), (2, b"pos:\t1\n"));
+    assert_eq!(f.ret(8, &[file, 0, 1]), 11);
+}
+
 /// `writev` holds its file's write lock from before its memory waits, as
 /// `write` does, so that nothing moves the end that cuts an append.
 #[test]

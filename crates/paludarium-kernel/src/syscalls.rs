@@ -2334,6 +2334,9 @@ fn write_stdio(c: &mut Context<'_>, a: [u64; 6]) -> Outcome {
                 if e == Errno::EPIPE {
                     signals::broken_pipe(c.process, c.inbox);
                 }
+                if done == 0 {
+                    crate::files::refused_by_host(&file, a[2], e);
+                }
                 return if done == 0 { err(e) } else { ok(done) };
             }
         }

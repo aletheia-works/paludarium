@@ -43426,6 +43426,77 @@ static void procm_opened(const char *path, int flags, const struct stat *st) {
     printf(" same=%d", now.st_dev == st->st_dev && now.st_ino == st->st_ino);
     close(fd);
 }
+/* `cwd` in the directory of `pid` in a proc file system that hides it
+   (hidepid=noaccess), for a caller that may not read `pid` but may chroot. */
+static void procm_hidden(const char *dir, pid_t pid) {
+    char hidden[] = "/tmp/proc-mount-hidden-XXXXXX", at[300], link[300];
+    if (!mkdtemp(hidden)) return;
+    printf("hidden: mount=%d\n", procm_result(mount("proc", hidden, "proc", 0, "hidepid=noaccess")));
+    const char *procs[] = {"/proc", dir, hidden};
+    static const char *names[] = {"proc", "dir", "hidden"}, *ways[] = {"cwd", "cwd/", "exe"};
+    snprintf(at, sizeof at, "%s/%d", hidden, pid);
+    for (int p = 0; p < 3; p++) {
+        for (int w = 0; w < 3; w++) {
+            fflush(stdout);
+            pid_t child = fork();
+            if (child < 0) continue;
+            if (child) {
+                waitpid(child, NULL, 0);
+                continue;
+            }
+            struct {
+                unsigned version;
+                int pid;
+            } header = {0x20080522, 0};
+            unsigned data[2][3] = {0};
+            if (chdir(at) || syscall(SYS_setgroups, 0, NULL) || setresgid(1000, 1000, 1000)) _exit(1);
+            if (syscall(SYS_capget, &header, data)) _exit(2);
+            data[0][0] &= ~(1u << 19); /* CAP_SYS_PTRACE */
+            data[0][1] &= ~(1u << 19);
+            data[0][2] = 0;
+            if (syscall(SYS_capset, &header, data)) _exit(3);
+            snprintf(link, sizeof link, "%s/self/%s", procs[p], ways[w]);
+            printf("hidden %s %s: name=%d", names[p], ways[w], procm_result(chdir(at)));
+            printf(" open=%d", procm_result(open(link, O_RDONLY | O_CLOEXEC) < 0));
+            printf(" path=%d", procm_result(open(link, O_PATH | O_CLOEXEC) < 0));
+            printf(" chdir=%d", procm_result(chdir(link)));
+            printf(" other exe=");
+            snprintf(link, sizeof link, "%s/%d/exe", procs[p], pid);
+            printf("%d", procm_result(chdir(link)));
+            snprintf(link, sizeof link, "%s/self/%s", procs[p], ways[w]);
+            printf(" chroot=%d\n", procm_result(chroot(link)));
+            fflush(stdout);
+            _exit(0);
+        }
+    }
+    umount2(hidden, 0);
+    rmdir(hidden);
+}
+/* Opens by magic links that `openat2` is told not to follow. */
+static void procm_restricted(const char *dir) {
+    static const char *links[] = {"cwd", "root", "exe", "fd/0", "comm"}, *after[] = {"", "/", "/."};
+    static const int flags[] = {O_RDONLY, O_PATH, O_PATH | O_NOFOLLOW, O_NOFOLLOW};
+    static const unsigned long long resolve[] = {1, 2, 4, 16};
+    char path[300];
+    if (chdir("/tmp")) return;
+    int root = open("/", O_PATH | O_CLOEXEC);
+    for (int p = 0; p < 2; p++) {
+        for (int l = 0; l < 5; l++) {
+            for (int a = 0; a < 3; a++) {
+                printf("restricted %s %s%s:", p ? "dir" : "proc", links[l], after[a]);
+                for (int r = 0; r < 4; r++) {
+                    for (int f = 0; f < 4; f++) {
+                        snprintf(path, sizeof path, "%s/%d/%s%s", p ? dir : "/proc", (int)getpid(), links[l], after[a]);
+                        printf(" %d", nsy_openat2(root, path, flags[f], resolve[r]));
+                    }
+                    printf(r < 3 ? " |" : "\n");
+                }
+            }
+        }
+    }
+    close(root);
+    if (chdir("/")) return;
+}
 /* Links of processes where they are easy to get wrong: from one proc file
    system into another, of a process the caller may not read, and with a slash
    after a file. Left out, as limitations.md says: a `stat` through a link into
@@ -43474,12 +43545,14 @@ static void procm_link_edges(const char *dir) {
     if (!sleeper) {
         for (;;) pause();
     }
+    if (sleeper < 0) return;
+    procm_hidden(procs[1], sleeper);
     pid_t child = fork();
     if (!child) {
-        static const char *links[] = {"cwd", "root", "cwd/", "cwd/tmp", "root/tmp"};
+        static const char *links[] = {"cwd", "root", "cwd/", "exe", "cwd/.", "cwd/tmp", "root/tmp"};
         if (setresgid(1000, 1000, 1000) || setresuid(1000, 1000, 1000)) _exit(1);
         for (int p = 0; p < 2; p++) {
-            for (int l = 0; l < (p ? 3 : 5); l++) {
+            for (int l = 0; l < (p ? 5 : 7); l++) {
                 snprintf(link, sizeof link, "%s/%d/%s", procs[p], sleeper, links[l]);
                 printf("not readable %s %s: chdir=%d", names[p], links[l], procm_result(chdir(link)));
                 printf(" chroot=%d", procm_result(chroot(link)));
@@ -43492,9 +43565,10 @@ static void procm_link_edges(const char *dir) {
         fflush(stdout);
         _exit(0);
     }
-    waitpid(child, NULL, 0);
+    if (child > 0) waitpid(child, NULL, 0);
     kill(sleeper, SIGKILL);
     waitpid(sleeper, NULL, 0);
+    procm_restricted(dir);
     /* A slash, a dot and a `..` after a file. */
     static const char *files[] = {"version", "version/", "version/.", "version/..", "none/..", "self/comm/",
                                   "self/exe", "self/exe/", "self/exe/.", "self/exe/..", "self/cwd", "self/root", "."};

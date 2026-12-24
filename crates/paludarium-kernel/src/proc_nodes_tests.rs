@@ -835,7 +835,9 @@ fn a_directory_of_a_process_the_caller_may_not_read_is_refused() {
     let _child = Env { k, t, m };
     let paths = ["/proc", "/tmp/p"]
         .iter()
-        .flat_map(|proc| ["cwd", "root", "cwd/", "cwd/tmp"].map(|l| format!("{proc}/{pid}/{l}")))
+        .flat_map(|proc| {
+            ["cwd", "root", "cwd/", "cwd/.", "cwd/tmp"].map(|l| format!("{proc}/{pid}/{l}"))
+        })
         // Names after a link of a mounted one are not found yet.
         .filter(|path| !path.starts_with("/tmp/p") || !path.ends_with("tmp"))
         .collect::<Vec<_>>();
@@ -957,4 +959,111 @@ fn a_link_of_a_nosymfollow_mount_into_proc_is_refused() {
             assert_eq!(got, -40, "{n} {path}");
         }
     }
+}
+/// `exe` is no directory, once the reader may follow it and it leads
+/// anywhere.
+#[test]
+fn a_program_is_no_directory_to_one_that_may_follow_it() {
+    let mut e = Env::new();
+    mounted(&mut e, "/tmp/p");
+    e.k.set_executable(b"/tmp/exe");
+    let pid = e.call(57, [0; 5]);
+    let (mut k, t) = e.k.take_child().unwrap();
+    let m = k.take_spawn_memory().unwrap();
+    let _child = Env { k, t, m };
+    let mut got = Vec::new();
+    for user in [0, 1000] {
+        if user != 0 {
+            become_user(&mut e, user);
+        }
+        for proc in ["/proc", "/tmp/p"] {
+            for n in [80, 161] {
+                got.push(e.on(n, &format!("{proc}/{pid}/exe"), [0, 0]));
+            }
+        }
+    }
+    assert_eq!(got, [-20, -20, -20, -20, EACCES, EACCES, EACCES, EACCES]);
+}
+/// A link into the directory of a process that `hidepid=noaccess` hides
+/// goes no further in than its name does.
+#[test]
+fn a_link_into_a_hidden_process_is_refused() {
+    let mut e = Env::new();
+    mounted(&mut e, "/tmp/p");
+    assert_eq!(e.on(MKDIR, "/tmp/h", [0o755, 0]), 0);
+    let (kind, at, data) = (
+        e.put(4, "proc"),
+        e.put(5, "/tmp/h"),
+        e.put(6, "hidepid=noaccess"),
+    );
+    assert_eq!(e.call(MOUNT, [kind, at, kind, 0, data]), 0);
+    let pid = e.call(57, [0; 5]);
+    let (mut k, t) = e.k.take_child().unwrap();
+    let m = k.take_spawn_memory().unwrap();
+    let _child = Env { k, t, m };
+    assert_eq!(e.on(80, &format!("/tmp/h/{pid}"), [0, 0]), 0);
+    become_user(&mut e, 1000);
+    let mut got = Vec::new();
+    for path in [
+        "/proc/self/cwd",
+        "/proc/self/cwd/",
+        "/tmp/p/self/cwd",
+        "/tmp/h/self/cwd",
+        "/tmp/h/self/cwd/",
+    ] {
+        for (n, rest) in [
+            (80, [0, 0]),
+            (161, [0, 0]),
+            (OPEN, [0, 0]),
+            (OPEN, [0o200_000, 0]),
+        ] {
+            let done = e.on(n, path, rest);
+            if done != EPERM {
+                got.push((path, n, done));
+            }
+        }
+    }
+    assert!(got.is_empty(), "{got:?}");
+}
+/// `RESOLVE_NO_MAGICLINKS`, `RESOLVE_NO_SYMLINKS`, `RESOLVE_IN_ROOT` and
+/// `RESOLVE_NO_XDEV` find a magic link of a mounted proc file system as they
+/// find one of `/proc`.
+#[test]
+fn a_restricted_walk_finds_the_magic_links_of_a_mounted_proc() {
+    let mut e = Env::new();
+    mounted(&mut e, "/tmp/p");
+    e.k.set_executable(b"/tmp/exe");
+    assert!(e.on(OPEN, "/tmp/exe", [0o102, 0o755]) >= 0);
+    let fd = e.on(OPEN, "/tmp", [0, 0]);
+    let mut wrong = Vec::new();
+    for link in ["cwd", "root", "exe", &format!("fd/{fd}")] {
+        for after in ["", "/", "/.", "/tmp"] {
+            for flags in [0, 0o10_000_000, 0o10_400_000, 0o400_000] {
+                for resolve in [1, 2, 4, 16] {
+                    let mut seen =
+                        |proc| e.openat2(&format!("{proc}/1/{link}{after}"), flags, resolve);
+                    let (own, other) = (seen("/proc"), seen("/tmp/p"));
+                    // A walk to the mount itself crosses into it.
+                    if resolve != 1 && own != other {
+                        wrong.push(format!("{link}{after} {flags:o} {resolve}: {own} {other}"));
+                    }
+                }
+            }
+        }
+    }
+    // A slash or a dot after a file, which the walk takes off its name.
+    for path in [
+        "/proc/1/comm/",
+        "/proc/1/comm/.",
+        "/tmp/p/1/comm/",
+        "/tmp/p/1/comm/.",
+    ] {
+        for resolve in [2, 4, 16] {
+            let got = e.openat2(path, 0, resolve);
+            if got != -20 {
+                wrong.push(format!("{path} {resolve}: {got}"));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
 }

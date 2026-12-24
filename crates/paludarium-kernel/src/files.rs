@@ -2990,13 +2990,17 @@ fn magic_link_directory(c: &Context<'_>, path: &[u8]) -> Option<Result<Vec<u8>, 
                     let d = tasks::descriptor(&task, n).ok_or(Errno::ENOENT)?;
                     descriptor_directory(c, &d)
                 })()),
-                crate::proc::TaskEntry::Exe => Some(Err(ENOTDIR)),
-                crate::proc::TaskEntry::Cwd | crate::proc::TaskEntry::Root => Some((|| {
+                crate::proc::TaskEntry::Exe
+                | crate::proc::TaskEntry::Cwd
+                | crate::proc::TaskEntry::Root => Some((|| {
                     let task = tasks::find(c, &task_path)?;
                     tasks::check(c, &task, task_path.entry)?;
-                    jumped_to(tasks::link(&task, task_path.entry).ok_or(Errno::ENOENT)??)
-                })(
-                )),
+                    let target = tasks::link(&task, task_path.entry).ok_or(Errno::ENOENT)??;
+                    if task_path.entry == crate::proc::TaskEntry::Exe {
+                        return Err(ENOTDIR);
+                    }
+                    jumped_to(target)
+                })()),
                 _ => None,
             }
         }
@@ -12535,6 +12539,9 @@ pub(crate) fn open_with(
         None => (p, None),
     };
     REOPENED.set(None);
+    // A slash or a dot after the last name, which only a directory takes.
+    let below = flags & (O_CREAT | O_TMPFILE & !O_DIRECTORY) == 0
+        && (raw.ends_with(b"/") || !crate::permissions::last_is_name(&raw));
     // The walk of `openat2` with `RESOLVE_*` flags, which ends at a path
     // the rest of the open takes as it is.
     let (dir, raw, p) = if resolve == 0 {
@@ -12607,8 +12614,6 @@ pub(crate) fn open_with(
                 // A generated file that is no directory, as `do_open` refuses
                 // it (an `O_TMPFILE` open has `O_DIRECTORY` too), or as the walk
                 // refuses it for a slash or a dot after its name.
-                let below = flags & (O_CREAT | O_TMPFILE & !O_DIRECTORY) == 0
-                    && (raw.ends_with(b"/") || !crate::permissions::last_is_name(&raw));
                 if (flags & O_TMPFILE == O_DIRECTORY || below)
                     && file.stat().is_ok_and(|s| s.mode & 0o170000 != 0o040000)
                 {
@@ -13030,6 +13035,7 @@ fn resolve_scoped(
         .map(<[u8]>::to_vec)
         .collect();
     let mut links = 0;
+    let view = crate::proc_mounts::current();
     while let Some(part) = pending.pop() {
         let here = join(&parts);
         match &part[..] {
@@ -13068,15 +13074,29 @@ fn resolve_scoped(
         if last && (!follow_last && !trailing_slash || trailing_slash && flags & 0o100 != 0) {
             break;
         }
+        // In a proc file system mounted elsewhere, the file's own path tells
+        // a magic link.
+        let shown = if generated(&candidate) {
+            None
+        } else {
+            c.files.through_generated(&candidate, false)
+        };
+        let file = shown.map_or_else(
+            || {
+                crate::proc_mounts::restore(view.clone());
+                candidate.clone()
+            },
+            |(file, _)| file,
+        );
         let magic = matches!(
-            own_entry(c, &candidate),
+            own_entry(c, &file),
             Some(
                 crate::proc::OwnEntry::Descriptor(_)
                     | crate::proc::OwnEntry::Exe
                     | crate::proc::OwnEntry::Cwd
                     | crate::proc::OwnEntry::Root
             )
-        ) || task_path(c, &candidate).is_some_and(|path| {
+        ) || task_path(c, &file).is_some_and(|path| {
             matches!(
                 path.entry,
                 crate::proc::TaskEntry::Descriptor(_)
@@ -13087,14 +13107,14 @@ fn resolve_scoped(
         });
         if magic {
             // The link of a descriptor that is not open is not there.
-            linked_descriptor(c, &candidate)?;
+            linked_descriptor(c, &file)?;
             if resolve & (RESOLVE_NO_SYMLINKS | RESOLVE_NO_MAGICLINKS) != 0 {
                 return Err(Errno(40)); // ELOOP
             }
-            let target = match followed(c, &candidate, true)? {
+            let target = match followed(c, &file, true)? {
                 Some(Followed::Path { path, .. }) => Some(path),
                 Some(Followed::File(_)) => None,
-                None => own_link_target(c, &candidate),
+                None => own_link_target(c, &file),
             };
             if resolve & RESOLVE_NO_XDEV != 0
                 && target
@@ -14759,6 +14779,7 @@ fn directory_named(c: &Context<'_>, raw: Vec<u8>) -> Result<(Vec<u8>, FileStat),
         let target = jumped_to(target?)?;
         let (file, place) = jumped_place(c, target);
         let stat = path_stat(c, &file, true)?;
+        task_directory_entered(c, &file)?;
         return Ok((place.unwrap_or(file), stat));
     }
     if let Some((_, shown)) = shown {

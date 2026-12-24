@@ -636,3 +636,147 @@ fn a_file_keeps_its_mount_in_use_however_it_was_opened() {
     }
     assert!(wrong.is_empty(), "{wrong:#?}");
 }
+
+/// An open by a descriptor's link does with the file it finds what an open by
+/// its path does, whether the descriptor's own mount still shows it there or
+/// not: the same refusals, and the same for a file it empties (`O_TRUNC`).
+#[test]
+fn an_open_by_a_descriptors_link_does_all_that_one_by_path_does() {
+    const EISDIR: i64 = -21;
+    const ENOTDIR: i64 = -20;
+    const ENXIO: i64 = -6;
+    const READ: u64 = 0;
+    const READ_WRITE: u64 = 2;
+    const CREAT: u64 = 0o100;
+    const TRUNC: u64 = 0o1000;
+    const DIRECTORY: u64 = 0o200000;
+    const SETRESUID: u64 = 117;
+    const INOTIFY_INIT1: u64 = 294;
+    const INOTIFY_ADD_WATCH: u64 = 254;
+    const SETXATTR: u64 = 188;
+    const GETXATTR: u64 = 191;
+    const ENODATA: i64 = -61;
+    const OUT: u64 = 0x60_6000;
+    const MODIFY: u32 = 2;
+    const FLAGS: [u64; 9] = [
+        0,
+        1,
+        2,
+        CREAT,
+        TRUNC,
+        1 | TRUNC,
+        2 | CREAT | TRUNC,
+        DIRECTORY,
+        O_PATH,
+    ];
+    for (kind, expected) in [
+        (0o106755, [0, 0, 0, 0, 0, 0, 0, ENOTDIR, 0]),
+        (
+            0o040755,
+            [0, EISDIR, EISDIR, EISDIR, EISDIR, EISDIR, EISDIR, 0, 0],
+        ),
+        (0o010644, [0, ENXIO, 0, 0, 0, ENXIO, 0, ENOTDIR, 0]),
+        (
+            0o140644,
+            [ENXIO, ENXIO, ENXIO, ENXIO, ENXIO, ENXIO, ENXIO, ENOTDIR, 0],
+        ),
+    ] {
+        for way in ["path", "there", "covered", "hidden", "detached", "removed"] {
+            for (flags, expected) in FLAGS.into_iter().zip(expected) {
+                let label = format!("{kind:o} {way} {flags:o}");
+                let mut e = made();
+                if kind == 0o040755 {
+                    assert_eq!(e.on(MKDIR, "/tmp/a/f", [0o755, 0]), 0);
+                } else {
+                    assert_eq!(e.on(MKNOD, "/tmp/a/f", [kind, 0]), 0);
+                }
+                let regular = kind == 0o106755;
+                if regular {
+                    // The capability is `VFS_CAP_REVISION_2` with none set.
+                    let caps = [0x0200_0000u32, 1, 0, 0, 0].map(u32::to_le_bytes).concat();
+                    assert_eq!(e.on(76, "/tmp/a/f", [5, 0]), 0);
+                    assert_eq!(e.on(CHOWN, "/tmp/a/f", [1000, 1000]), 0);
+                    assert_eq!(e.on(CHMOD, "/tmp/a/f", [0o6755, 0]), 0);
+                    e.m.write(GuestAddr(OUT), &caps).unwrap();
+                    let (at, name) = (e.put(0, "/tmp/a/f"), e.put(1, "security.capability"));
+                    assert_eq!(e.call(SETXATTR, [at, name, OUT, 20, 0]), 0, "{label}");
+                } else {
+                    assert_eq!(e.on(CHOWN, "/tmp/a/f", [1000, 1000]), 0);
+                }
+                bind(&mut e, "/tmp/a", 0);
+                let fd = opened(&mut e, "/tmp/b/f", O_PATH);
+                let reader = regular.then(|| opened(&mut e, "/tmp/b/f", 0));
+                let watch = e.call(INOTIFY_INIT1, [O_NONBLOCK, 0, 0, 0, 0]) as u64;
+                let at = e.put(0, "/tmp/b/f");
+                let mask = u64::from(MODIFY);
+                assert!(e.call(INOTIFY_ADD_WATCH, [watch, at, mask, 0, 0]) >= 0);
+                match way {
+                    "covered" => bind(&mut e, "/tmp/a", 0),
+                    "hidden" => {
+                        let (at, tmpfs) = (e.put(0, "/tmp/b"), e.put(1, "tmpfs"));
+                        assert_eq!(e.call(MOUNT, [tmpfs, at, tmpfs, 0, 0]), 0);
+                    }
+                    "detached" => assert_eq!(e.on(UMOUNT2, "/tmp/b", [MNT_DETACH, 0]), 0),
+                    "removed" => {
+                        let folder = if kind == 0o040755 { 84 } else { UNLINK };
+                        assert_eq!(e.on(folder, "/tmp/a/f", [0, 0]), 0);
+                    }
+                    _ => {}
+                }
+                assert_eq!(e.call(SETRESUID, [1000, 1000, 1000, 0, 0]), 0);
+                let path = match way {
+                    "path" => "/tmp/b/f".to_owned(),
+                    _ => format!("/proc/self/fd/{fd}"),
+                };
+                let got = e.on(OPEN, &path, [flags | O_NONBLOCK, 0o644]);
+                assert_eq!(got.min(0), expected, "{label}");
+                let Some(reader) = reader else { continue };
+                let emptied = flags & TRUNC != 0;
+                assert_eq!(e.call(5, [reader, OUT, 0, 0, 0]), 0);
+                let mode = e.m.read_u64(GuestAddr(OUT + 24)).unwrap() & 0o7777;
+                let size = e.m.read_u64(GuestAddr(OUT + 48)).unwrap();
+                let left = if emptied { (0, 0o755) } else { (5, 0o6755) };
+                assert_eq!((size, mode), left, "{label}");
+                // `fgetxattr`.
+                let name = e.put(1, "security.capability");
+                let capability = e.call(GETXATTR + 2, [reader, name, OUT, 20, 0]);
+                assert_eq!(capability, if emptied { ENODATA } else { 20 }, "{label}");
+                let heard = e.call(READ, [watch, OUT, 200, 0, 0]);
+                assert_eq!(heard > 0, emptied, "{label} {heard}");
+                if emptied {
+                    let event = e.m.read_u64(GuestAddr(OUT)).unwrap() >> 32;
+                    assert_eq!(event as u32, MODIFY, "{label}");
+                }
+                if got >= 0 && flags & 3 == READ_WRITE {
+                    assert_eq!(e.call(1, [got as u64, OUT, 1, 0, 0]), 1, "{label}");
+                }
+            }
+        }
+    }
+}
+/// One that empties the file waits for a write in progress, as one by its path
+/// does.
+#[test]
+fn an_open_by_link_with_o_trunc_waits_for_the_write_in_progress() {
+    use std::sync::{Arc, atomic::AtomicBool, atomic::Ordering::SeqCst, mpsc};
+    let mut e = made();
+    assert_eq!(e.on(MKNOD, "/tmp/a/f", [0o100644, 0]), 0);
+    let fd = opened(&mut e, "/tmp/a/f", 2);
+    assert_eq!(e.on(UNLINK, "/tmp/a/f", [0, 0]), 0);
+    let lock = e.k.files.descriptor(fd).unwrap().file.write_lock().unwrap();
+    let done = Arc::new(AtomicBool::new(false));
+    let (holding, held) = mpsc::channel();
+    let writer = {
+        let done = Arc::clone(&done);
+        std::thread::spawn(move || {
+            let _whole = lock.lock().unwrap();
+            holding.send(()).unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            done.store(true, SeqCst);
+        })
+    };
+    held.recv().unwrap();
+    assert!(e.on(OPEN, &format!("/proc/self/fd/{fd}"), [0o1001, 0]) >= 0);
+    assert!(done.load(SeqCst));
+    writer.join().unwrap();
+}

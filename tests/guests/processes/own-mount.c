@@ -9,10 +9,13 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
+#include <sys/inotify.h>
 #include <sys/mount.h>
+#include <sys/prctl.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
 #include <sys/wait.h>
+#include <sys/xattr.h>
 #include <unistd.h>
 
 static void check(const char *what, int failed) {
@@ -367,6 +370,65 @@ static void named(enum way way, enum kind kind) {
            kind == REMOVED ? "with a copy" : "alone", first, others);
 }
 /* Runs f(way, kind) in a mount namespace and a tmpfs of its own. */
+/* What an open does with the file it finds, by its path and by the link of a
+ * descriptor of it, whichever file the path shows by then: a line for each
+ * kind and way, with the result of each set of flags, and for a file that is
+ * emptied its size, mode, file capability and event. */
+static const char *const sorts[] = {"a file", "a folder", "a fifo", "a socket", "a link"};
+static const char *const roads[] = {"by path", "there", "covered", "hidden", "detached", "removed"};
+static void opened_one(int sort, int road, int flags) {
+    static const unsigned caps[5] = {0x02000000, 1};
+    check("folder", mkdir("a/d", 0777));
+    switch (sort) {
+    case 0: {
+        int made = open("a/d/f", O_WRONLY | O_CREAT | O_EXCL, 0755);
+        check("make", made < 0 || write(made, "bytes", 5) != 5 || close(made));
+        break;
+    }
+    case 1: check("mkdir", mkdir("a/d/f", 0755)); break;
+    case 2: check("mkfifo", mkfifo("a/d/f", 0644)); break;
+    case 3: check("mknod", mknod("a/d/f", S_IFSOCK | 0644, 0)); break;
+    default: check("symlink", symlink("none", "a/d/f"));
+    }
+    check("chown", lchown("a/d/f", 1000, 1000));
+    if (sort == 0) {
+        check("chmod", chmod("a/d/f", 06755));
+        check("setxattr", setxattr("a/d/f", "security.capability", caps, sizeof caps, 0));
+    }
+    bind_with("a", "b", 0);
+    int fd = open("b/d/f", O_PATH | O_NOFOLLOW), heard = inotify_init1(IN_NONBLOCK);
+    int reader = sort == 0 ? open("b/d/f", O_RDONLY) : -1;
+    check("open", fd < 0 || heard < 0);
+    check("watch", inotify_add_watch(heard, "b/d/f", IN_MODIFY | IN_DONT_FOLLOW) < 0);
+    switch (road) {
+    case 2: bind_with("a", "b", 0); break;
+    case 3: check("tmpfs", mount("t", "b", "tmpfs", 0, NULL)); break;
+    case 4: check("detach", umount2("b", MNT_DETACH)); break;
+    case 5: check("remove", sort == 1 ? rmdir("a/d/f") : unlink("a/d/f")); break;
+    default: break;
+    }
+    /* Without CAP_FSETID, which would keep the set-ID bits. The link's folder
+     * is root's once a program is no longer dumpable, so it is made so again. */
+    check("setresuid", setresuid(1000, 1000, 1000) || prctl(PR_SET_DUMPABLE, 1));
+    char link[40];
+    snprintf(link, sizeof link, "/proc/self/fd/%d", fd);
+    int got = open(road ? link : "b/d/f", flags | O_NONBLOCK, 0644);
+    printf(" %d", got < 0 ? errno : 0);
+    if (sort == 0 && flags & O_TRUNC) {
+        struct stat s = {0};
+        char event[200] __attribute__((aligned(8)));
+        fstat(reader, &s);
+        int capability = fgetxattr(reader, "security.capability", event, 20) < 0 ? errno : 0;
+        ssize_t events = read(heard, event, sizeof event);
+        printf(" (%d %o %d %#x)", (int)s.st_size, s.st_mode & 07777, capability,
+               events > 0 ? ((struct inotify_event *)event)->mask : 0);
+    }
+}
+static int sort, road, asked;
+static void opened_so(enum way way, enum kind kind) {
+    (void)way, (void)kind;
+    opened_one(sort, road, asked);
+}
 static void apart(void (*f)(enum way, enum kind), enum way way, enum kind kind) {
     fflush(stdout);
     pid_t pid = fork();
@@ -423,6 +485,19 @@ int main(void) {
     apart(named, DETACHED, REMOVED);
     apart(named, MOVED, FILE_);
     apart(named, MOVED, REMOVED);
+    static const int flags[] = {O_RDONLY,           O_WRONLY,          O_RDWR,
+                                O_CREAT,            O_TRUNC,           O_WRONLY | O_TRUNC,
+                                O_RDWR | O_CREAT | O_TRUNC, O_DIRECTORY, O_PATH};
+    for (sort = 0; sort < 5; sort++) {
+        for (road = 0; road < 6; road++) {
+            printf("open %s, %s:", sorts[sort], roads[road]);
+            for (size_t i = 0; i < sizeof flags / sizeof *flags; i++) {
+                asked = flags[i];
+                apart(opened_so, THERE, FILE_);
+            }
+            printf("\n");
+        }
+    }
     if (chdir("/") || rmdir(dir)) printf("left something: %d\n", errno);
     return 0;
 }

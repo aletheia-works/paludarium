@@ -14575,28 +14575,60 @@ fn reopen_descriptor(
         // process's root or mount namespace) is not this one's to open:
         // the link leads to the file itself.
         _ if !std::ptr::addr_eq(Arc::as_ptr(&h.fs), Arc::as_ptr(&c.files.fs())) => {
-            let file = crate::leases::breaking(c, flags, |_| d.file.reopen(flags))?;
-            Ok((file, d.path.clone()))
+            Ok((open_itself(c, &d, &stat, flags)?, d.path.clone()))
         }
         _ => match own_path_in(&*h.fs, &d, stat.inode) {
             // Another mount shows the file at its path now: the open is on the
             // descriptor's own, unless the host opens no file again (`ENXIO`).
+            // An open of a FIFO or a socket asks nothing of its mount.
             Some((path, now)) => {
                 let own = d.file.mount_held();
-                if now.is_some_and(|now| own.is_some_and(|own| own != now.id())) {
-                    match crate::leases::breaking(c, flags, |_| d.file.reopen(flags)) {
+                if (flags & O_PATH != 0 || matches!(stat.mode & 0o170000, 0o100000 | 0o040000))
+                    && now.is_some_and(|now| own.is_some_and(|own| own != now.id()))
+                {
+                    match open_itself(c, &d, &stat, flags) {
                         Err(ENXIO) => {}
                         file => return Ok((file?, d.path.clone())),
                     }
                 }
                 open_path(c, &path, flags, mode)
             }
-            None => {
-                let file = crate::leases::breaking(c, flags, |_| d.file.reopen(flags))?;
-                Ok((file, d.path.clone()))
-            }
+            None => Ok((open_itself(c, &d, &stat, flags)?, d.path.clone())),
         },
     }
+}
+/// Opens the file of the descriptor `d`, with the status `stat`, by the
+/// descriptor alone, as no path names it or another mount shows it there: all
+/// that [`open_path`] does with a file it has found, once
+/// [`may_open_linked`] let it.
+fn open_itself(
+    c: &mut Context<'_>,
+    d: &Descriptor,
+    stat: &FileStat,
+    flags: u32,
+) -> Result<Arc<dyn FileHandle>, Errno> {
+    const ENXIO: Errno = Errno(6);
+    const O_CREAT: u32 = 0o100;
+    const O_TRUNC: u32 = 0o1000;
+    if flags & O_PATH != 0 {
+        return d.file.reopen(flags);
+    }
+    match stat.mode & 0o170000 {
+        0o040000 if flags & O_CREAT != 0 => return Err(Errno::EISDIR),
+        0o010000 => {
+            let device = descriptor_device(c, d);
+            return crate::fifo::open_held(c, &d.file, device, stat, flags);
+        }
+        0o120000 if flags & 0o200000 != 0 => return Err(Errno::ENOTDIR),
+        0o120000 => return Err(Errno(40)), // ELOOP
+        0o140000 => return Err(ENXIO),
+        _ => {}
+    }
+    let file = crate::leases::breaking(c, flags, |_| d.file.reopen(flags))?;
+    if flags & O_TRUNC != 0 {
+        crate::permissions::remove_set_ids(&c.process.credentials, &*file);
+    }
+    Ok(file)
 }
 /// Whether `path` is one of the generated files, which no filesystem holds.
 /// The resolved path an open of `p` reaches: its last component followed

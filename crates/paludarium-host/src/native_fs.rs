@@ -205,7 +205,10 @@ fn system_time(ns: i128) -> Result<std::time::SystemTime, Errno> {
 /// where 0 means "unchanged". This writes `FILE_ATTRIBUTE_NORMAL` instead.
 #[cfg(windows)]
 mod read_only {
-    use std::os::windows::{fs::MetadataExt, io::AsRawHandle};
+    use std::os::windows::{
+        fs::MetadataExt,
+        io::{AsRawHandle, FromRawHandle},
+    };
     const READONLY: u32 = 0x1;
     const NORMAL: u32 = 0x80;
     const FILE_BASIC_INFO_CLASS: i32 = 0;
@@ -226,6 +229,46 @@ mod read_only {
             info: *const core::ffi::c_void,
             size: u32,
         ) -> i32;
+    }
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn ReOpenFile(
+            handle: *mut core::ffi::c_void,
+            access: u32,
+            share: u32,
+            flags: u32,
+        ) -> *mut core::ffi::c_void;
+    }
+    /// `change` on `file`, or, where its handle has no right to change the
+    /// attributes, as one opened only to read has none, on another handle of
+    /// the same file that has it. Linux asks only who owns the file.
+    pub(super) fn with_right(
+        file: &std::fs::File,
+        change: impl Fn(&std::fs::File) -> std::io::Result<()>,
+    ) -> std::io::Result<()> {
+        const ERROR_ACCESS_DENIED: i32 = 5;
+        const READ_AND_WRITE_ATTRIBUTES: u32 = 0x80 | 0x100;
+        const SHARE_ALL: u32 = 0x7;
+        const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+        match change(file) {
+            Err(e) if e.raw_os_error() == Some(ERROR_ACCESS_DENIED) => {}
+            done => return done,
+        }
+        // SAFETY: `file` owns a live handle for the call.
+        let handle = unsafe {
+            ReOpenFile(
+                file.as_raw_handle(),
+                READ_AND_WRITE_ATTRIBUTES,
+                SHARE_ALL,
+                FILE_FLAG_BACKUP_SEMANTICS,
+            )
+        };
+        // `INVALID_HANDLE_VALUE`.
+        if handle.addr() == usize::MAX {
+            return Err(std::io::Error::last_os_error());
+        }
+        // SAFETY: `ReOpenFile` gave this new handle, which nothing else owns.
+        change(&unsafe { std::fs::File::from_raw_handle(handle) })
     }
     pub(super) fn set(file: &std::fs::File, mode: u32) -> std::io::Result<()> {
         let current = file.metadata()?.file_attributes();
@@ -696,18 +739,19 @@ impl FileHandle for NativeFile {
             format!("/proc/self/fd/{}", file.as_raw_fd())
         };
         // O_TRUNC empties the file even for a read-only open, which then
-        // stays read-only: the truncation goes through a handle of its own.
+        // stays read-only: the truncation goes through a handle of its own,
+        // which asks to read too, so that no file is emptied by an open that
+        // then fails.
         // So does the question whether mode 3 may read and write it, asked
         // with O_APPEND, without which no append-only file opens to write.
-        let neither = flags & 3 == 3;
         let append = if flags & 1024 != 0 {
             rustix::fs::OFlags::APPEND.bits() as i32
         } else {
             0
         };
-        if neither || flags & 512 != 0 && flags & 3 == 0 {
+        if flags & 3 == 3 || flags & 512 != 0 && flags & 3 == 0 {
             let asked = std::fs::OpenOptions::new()
-                .read(neither)
+                .read(true)
                 .write(true)
                 .truncate(flags & 512 != 0)
                 .custom_flags(append)
@@ -885,7 +929,7 @@ impl FileHandle for NativeFile {
             .set_permissions(std::os::unix::fs::PermissionsExt::from_mode(mode & 0o7777))
             .map_err(err);
         #[cfg(windows)]
-        return read_only::set(&file, mode).map_err(err);
+        return read_only::with_right(&file, |file| read_only::set(file, mode)).map_err(err);
     }
     fn set_owner(&self, uid: Option<u32>, gid: Option<u32>) -> Result<(), Errno> {
         let key = file_key(&self.file.lock().unwrap_or_else(PoisonError::into_inner))?;
@@ -913,11 +957,11 @@ impl FileHandle for NativeFile {
         if let Some(mtime) = mtime {
             times = times.set_modified(system_time(mtime)?);
         }
-        self.file
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .set_times(times)
-            .map_err(err)
+        let file = self.file.lock().unwrap_or_else(PoisonError::into_inner);
+        #[cfg(windows)]
+        return read_only::with_right(&file, |file| file.set_times(times)).map_err(err);
+        #[cfg(not(windows))]
+        file.set_times(times).map_err(err)
     }
     /// On a Linux host the host file system's own number, or none when
     /// `fstatfs` fails (a file system taking no flag); elsewhere 0.
@@ -2851,6 +2895,45 @@ mod files_tests {
                 1
             );
         }
+    }
+
+    /// The mode and the times change by a handle opened only to read, which
+    /// on Windows has no right to change them itself.
+    #[test]
+    fn the_mode_and_times_change_by_a_handle_that_only_reads() {
+        let x = Fixture::new();
+        drop(x.fs().open(b"f", 0o101, 0o644).unwrap());
+        let file = x.fs().open(b"f", 0, 0).unwrap();
+        file.set_times(None, Some(8_000_000_000)).unwrap();
+        assert_eq!(file.stat().unwrap().mtime_ns, 8_000_000_000);
+        for (mode, writable) in [(0o444, false), (0o644, true)] {
+            file.set_mode(mode).unwrap();
+            let now = std::fs::metadata(x.base.join("root/f")).unwrap();
+            assert_eq!(!now.permissions().readonly(), writable);
+        }
+    }
+
+    /// An open again to read that empties the file leaves it as it is when it
+    /// may not read it.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_reopen_that_fails_does_not_empty_the_file() {
+        use std::os::unix::fs::PermissionsExt;
+        let x = Fixture::new();
+        let file = x.fs().open(b"f", 0o102, 0o644).unwrap();
+        file.write(b"bytes").unwrap();
+        let path = x.base.join("root/f");
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o200)).unwrap();
+        // Root reads it all the same.
+        let read = std::fs::File::open(&path).is_ok();
+        let again = file.reopen(0o1000).map(drop);
+        let (result, size) = if read {
+            (Ok(()), 0)
+        } else {
+            (Err(Errno::EACCES), 5)
+        };
+        assert_eq!(again, result);
+        assert_eq!(std::fs::metadata(&path).unwrap().len(), size);
     }
 
     #[cfg(windows)]

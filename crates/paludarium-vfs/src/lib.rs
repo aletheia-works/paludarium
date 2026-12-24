@@ -448,6 +448,43 @@ impl Drop for Charge {
     }
 }
 impl Node {
+    /// What an open with `flags` does once it has found the node, by its path
+    /// or by a descriptor of it: refuses one of its type, and empties a file
+    /// (`O_TRUNC`).
+    fn opened(&mut self, flags: u32) -> Result<(), Errno> {
+        const O_PATH: u32 = 0o10000000;
+        // `do_open` asks for a directory before anything of the file's type.
+        if flags & 65536 != 0 && !matches!(self.kind, Kind::Dir(_)) {
+            return Err(Errno::ENOTDIR);
+        }
+        if matches!(self.kind, Kind::Symlink(_)) && flags & O_PATH == 0 {
+            return Err(Errno(40));
+        }
+        // A socket file opens no file, as Linux's `no_open` (ENXIO); the
+        // kernel opens a FIFO as a pipe before it comes here. With O_PATH
+        // either opens, as only a path.
+        if matches!(self.kind, Kind::Special) && flags & O_PATH == 0 {
+            return Err(Errno(6));
+        }
+        // An object's file opens as its file system's operations say: a
+        // BPF file system's map without BTF to show, and every other object
+        // there, has `bpffs_obj_fops`, whose `open` is EIO.
+        if matches!(self.kind, Kind::Object(_)) && flags & O_PATH == 0 {
+            return Err(Errno::EIO);
+        }
+        // To write it, to cut it (`O_TRUNC`) or to create it (`O_CREAT`).
+        if matches!(self.kind, Kind::Dir(_)) && flags & (3 | 512 | 64) != 0 {
+            return Err(Errno::EISDIR);
+        }
+        if flags & 512 != 0 && matches!(self.kind, Kind::File(_)) {
+            let modified = (self.clock)()?;
+            if let Kind::File(contents) = &mut self.kind {
+                contents.set_len(0);
+            }
+            self.mtime_ns = i128::from(modified);
+        }
+        Ok(())
+    }
     /// A file's large folio past its end split, what that frees
     /// ([`Contents::split_end`]).
     fn split_end(&mut self) -> u64 {

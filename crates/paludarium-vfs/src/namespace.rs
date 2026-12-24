@@ -4556,10 +4556,12 @@ impl FileSystem for NamespacedFs {
     /// Without another walk where the path alone says which boot mount it is
     /// on ([`Self::fast_for`]): it has no link that could lead elsewhere.
     fn held_there(&self, path: &[u8]) -> Option<HeldMount> {
+        // Before the look at what is mounted: a mount made after it is then
+        // seen by one of the two.
+        let entries = self.table.snapshot();
         if !self.fast_for(path) {
             return self.held_mount(path, false);
         }
-        let entries = self.table.snapshot();
         let token = &entries[self.table.boot_index(&entries, path)].token;
         Some(HeldMount(Arc::clone(token) as Arc<dyn Pinned>))
     }

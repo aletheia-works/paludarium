@@ -2063,8 +2063,17 @@ impl CoherentFile {
                 }
             })?;
         }
+        // Emptied under its write lock, as an open by path does it: never
+        // between two pieces of a write.
+        let emptied = key.filter(|_| flags & O_TRUNC != 0);
+        let truncation = emptied.map(|key| self.caches.write_lock(key));
+        let truncating = truncation
+            .as_deref()
+            .map(|lock| lock.lock().unwrap_or_else(PoisonError::into_inner));
+        let inner = self.inner.reopen(flags)?;
+        drop(truncating);
         let file = CoherentFile {
-            inner: self.inner.reopen(flags)?,
+            inner,
             caches: Arc::clone(&self.caches),
             device,
             key: self
@@ -2084,6 +2093,10 @@ impl CoherentFile {
         .writing(flags)?
         .opened(flags)
         .truncated(flags);
+        // `handle_truncate`, after the open.
+        if emptied.is_some() {
+            file.changed(crate::inotify::MODIFY);
+        }
         Ok(Arc::new(file))
     }
     /// This handle, whose open with `flags` emptied the file if they have

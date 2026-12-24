@@ -70,33 +70,7 @@ impl HostFs for MemFs {
         if matches!(n.kind, Kind::Symlink(_)) && flags & (O_PATH | 131072) != O_PATH | 131072 {
             return Err(Errno(40));
         }
-        // A socket file opens no file, as Linux's `no_open` (ENXIO); the
-        // kernel opens a FIFO as a pipe before it comes here. With O_PATH
-        // either opens, as only a path.
-        if matches!(n.kind, Kind::Special) && flags & O_PATH == 0 {
-            return Err(Errno(6));
-        }
-        // An object's file opens as its file system's operations say: a
-        // BPF file system's map without BTF to show, and every other object
-        // there, has `bpffs_obj_fops`, whose `open` is EIO.
-        if matches!(n.kind, Kind::Object(_)) && flags & O_PATH == 0 {
-            return Err(Errno::EIO);
-        }
-        if flags & 65536 != 0 && !matches!(n.kind, Kind::Dir(_)) {
-            return Err(Errno::ENOTDIR);
-        }
-        // To write it, to cut it (`O_TRUNC`) or to create it (`O_CREAT`).
-        if matches!(n.kind, Kind::Dir(_)) && flags & (3 | 512 | 64) != 0 {
-            return Err(Errno::EISDIR);
-        }
-        if flags & 512 != 0 && matches!(n.kind, Kind::File(_)) {
-            let modified = (n.clock)()?;
-            let Kind::File(b) = &mut n.kind else {
-                unreachable!()
-            };
-            b.set_len(0);
-            n.mtime_ns = i128::from(modified);
-        }
+        n.opened(flags)?;
         drop(n);
         let owner = t.owner;
         t.owner += 1;

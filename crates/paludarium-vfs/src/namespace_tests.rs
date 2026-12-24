@@ -2336,3 +2336,43 @@ fn a_bind_of_a_generated_file_shares_its_read_only_superblock() {
     fs.bind_generated(file, b"/tmp/f", false).unwrap();
     assert!(fs.read_only(b"/tmp/f", true).superblock);
 }
+
+/// A detached mount that nothing holds any more gives its device number to
+/// a mount in another namespace too.
+#[test]
+fn a_detached_mount_s_device_is_free_in_every_namespace() {
+    let (lower, fs) = machine();
+    let proc = || GeneratedSource {
+        kind: "proc",
+        base: b"/proc".to_vec(),
+        path: b"/".to_vec(),
+        stat: FileStat {
+            mode: 0o040_555,
+            links: 2,
+            ..FileStat::default()
+        },
+        ..null()
+    };
+    let other = NamespacedFs::new(Arc::clone(&lower), fs.table().copy(false));
+    let common = CommonFlags::default;
+    let (_, pin, _, device) = fs
+        .mount_detached_generated(proc(), b"proc".to_vec(), 0, false, common())
+        .unwrap();
+    let mount =
+        |path: &[u8]| other.mount_generated(path, proc(), b"proc".to_vec(), 0, false, common());
+    assert_ne!(mount(b"/tmp/m"), Ok(device));
+    drop(pin);
+    assert_eq!(mount(b"/tmp/m"), Ok(device));
+}
+/// A file of a file system with no mount here is not bound (`EINVAL`), as
+/// its superblock, which may be read-only, is not known.
+#[test]
+fn a_file_of_a_file_system_without_a_mount_is_not_bound() {
+    let (_, fs) = machine();
+    let file = |instance| GeneratedSource { instance, ..null() };
+    assert_eq!(
+        fs.bind_generated(file(9), b"/tmp/f", false).err(),
+        Some(Errno::EINVAL)
+    );
+    assert!(fs.bind_generated(file(0), b"/tmp/f", false).is_ok());
+}

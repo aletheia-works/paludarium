@@ -1576,14 +1576,14 @@ mod linux {
         processes_proc_mem => ("proc-mem", "process", root),
         // Changes modes and owners of /proc's own files, on proc file systems it mounts.
         processes_proc_modes => ("proc-modes", "process", root),
-        // Mounts proc file systems, which takes CAP_SYS_ADMIN.
+        // Reaches /proc's own files with other modes in many ways, on proc file systems it mounts.
         processes_proc_modes_reached => ("proc-modes-reached", "process", root),
+        // Mounts proc file systems, which takes CAP_SYS_ADMIN.
         processes_proc_mount => ("proc-mount", "process", root),
         // Reads mountstats against mounts, as nobody, in a namespace of its own and ended.
         processes_proc_mountstats => ("proc-mountstats", "process", root),
         // Changes modes and owners of the files in /proc/net, in a network namespace of its own.
         processes_proc_net_modes => ("proc-net-modes", "process", root),
-        // Reaches /proc's own files with other modes in many ways, on proc file systems it mounts.
         // Sets an oom_score_adj below 0, then becomes an unprivileged user.
         processes_proc_oom => ("proc-oom", "process", root),
         // Goes through a process's descriptors as another user.

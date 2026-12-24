@@ -459,7 +459,9 @@ impl NamespacedFs {
         });
         let Some(own) = own else {
             let locks = Self::copied_locks(entries, &source, of.recurse)?;
-            // It shares the superblock of the file system it is a file of.
+            // It shares the superblock of the file system it is a file of,
+            // which has no mount here any more for a file open on one that
+            // is gone (`may_copy_tree`).
             let state = entries
                 .iter()
                 .find(|e| {
@@ -467,7 +469,12 @@ impl NamespacedFs {
                         if source.instance != 0 && fs.0.instance == source.instance)
                 })
                 .map(|e| Arc::clone(&e.token.state));
-            let (at, state) = (at.to_vec(), state.unwrap_or_default());
+            let state = match state {
+                Some(state) => state,
+                None if source.instance != 0 => return Err(Errno::EINVAL),
+                None => Arc::default(),
+            };
+            let at = at.to_vec();
             return Ok(vec![self.generated_entry(
                 source,
                 parent,

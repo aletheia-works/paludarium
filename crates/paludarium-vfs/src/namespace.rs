@@ -2546,19 +2546,28 @@ impl NamespacedFs {
         self.attached(new, spreads)
     }
     /// Takes away each detached tree whose root nothing holds any more, as
-    /// the last close of `open_tree`'s descriptor does (`dissolve_on_fput`).
+    /// the last close of `open_tree`'s descriptor does (`dissolve_on_fput`),
+    /// in every table: the numbers they give back are the machine's.
     fn swept(&self) {
-        let gone: Vec<u64> = self
-            .table
-            .snapshot()
-            .iter()
-            .filter(|e| {
-                detached(&e.point) && e.parent == e.id() && e.token.pins.load(Ordering::SeqCst) == 0
-            })
-            .map(Entry::id)
-            .collect();
-        for id in gone {
-            let _ = self.umount(id, true);
+        for table in self.table.numbers.tables() {
+            let gone: Vec<u64> = table
+                .table()
+                .snapshot()
+                .iter()
+                .filter(|e| {
+                    detached(&e.point)
+                        && e.parent == e.id()
+                        && e.token.pins.load(Ordering::SeqCst) == 0
+                })
+                .map(Entry::id)
+                .collect();
+            if gone.is_empty() {
+                continue;
+            }
+            let there = Self::new(Arc::clone(&self.lower), table.shared());
+            for id in gone {
+                let _ = there.umount(id, true);
+            }
         }
     }
     /// `open_tree` with `OPEN_TREE_CLONE` (`open_detached_copy`): a copy of

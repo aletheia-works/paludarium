@@ -12455,17 +12455,16 @@ pub(crate) fn open_with(
     match opened {
         Ok(((file, path), landlock)) => {
             let cloexec = flags & 0x80000 != 0;
-            // The mount it came through, in use while it is open.
-            let keeps = shown
-                .as_ref()
-                .and_then(|place| c.files.namespaced().mount_pin(place))
-                .map(Arc::new);
+            // An open by a descriptor's link is at the place that descriptor
+            // was opened through, on the mount it keeps.
+            let (shown, keeps) = REOPENED.take().unwrap_or_else(|| {
+                let keeps = mount_opened(c, &p, shown.as_deref(), flags).map(Arc::new);
+                (shown, keeps)
+            });
             Ok((
                 fd,
                 Descriptor {
-                    // An open by a descriptor's link is at the place that
-                    // descriptor was opened through.
-                    shown: REOPENED.take().unwrap_or(shown),
+                    shown,
                     // The proc file system it came through, which calls on
                     // it take again.
                     proc_view: crate::proc_mounts::current()
@@ -13714,13 +13713,35 @@ fn open_path(
     };
     Ok((file, p.to_vec()))
 }
+/// The place a descriptor was opened through ([`Descriptor::shown`]), and
+/// the mount it keeps ([`Descriptor::keeps`]).
+type OpenedAt = (Option<Vec<u8>>, Option<Arc<paludarium_vfs::MountPin>>);
 thread_local! {
-    /// The place of the descriptor whose file the running open opened again
+    /// Those of the descriptor whose file the running open opened again
     /// ([`reopen_descriptor`]), which another thread may have closed since:
     /// none for an open of another file.
-    static REOPENED: std::cell::RefCell<Option<Option<Vec<u8>>>> = const {
+    static REOPENED: std::cell::RefCell<Option<OpenedAt>> = const {
         std::cell::RefCell::new(None)
     };
+}
+/// The mount that the file an open of `p` with `flags` gave keeps in use:
+/// the one that shows `p` at `shown`, for a file the kernel makes. A link of
+/// a process's directory leads away from it, unless a bind mount of the file
+/// it leads to is at `shown`.
+fn mount_opened(
+    c: &Context<'_>,
+    p: &[u8],
+    shown: Option<&[u8]>,
+    flags: u32,
+) -> Option<paludarium_vfs::MountPin> {
+    const O_NOFOLLOW: u32 = 0o400000;
+    let place = shown?;
+    let there = flags & O_NOFOLLOW != 0
+        || !crate::proc::leads_out(p)
+        || c.files.fs().mount_root(place) == place;
+    there
+        .then(|| c.files.namespaced().mount_pin(place))
+        .flatten()
 }
 /// Opening `/proc/self/fd/<n>`: a new handle on the file descriptor `n`
 /// holds, as Linux opens the link's file again. A file with a path is opened
@@ -13793,7 +13814,7 @@ fn reopen_descriptor(
     mode: u32,
 ) -> Result<(Arc<dyn FileHandle>, Vec<u8>), Errno> {
     const ENXIO: Errno = Errno(6);
-    REOPENED.set(Some(d.shown.clone()));
+    REOPENED.set(Some((d.shown.clone(), d.keeps.clone())));
     // The descriptor of a symbolic link itself: following its link reaches
     // that symbolic link, which an open does not follow again (ELOOP), and
     // which `O_DIRECTORY` finds no directory first (ENOTDIR). `O_PATH`

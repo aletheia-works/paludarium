@@ -5153,7 +5153,9 @@ io_uring に登録した personality と、ワーカーに渡した要求も資�
   `/dev` の devtmpfs が最初で、次に `/sys` の sysfs、`/proc` の procfs、
   `/dev/pts` の devpts、`/dev/shm` の tmpfs、`/dev/mqueue` の mqueue と続きます。`mount` が作った
   tmpfs と proc のファイルシステムの番号は、最後のマウントがなくなり、その上で開いているものも
-  なくなると空き、次のものが取ります。バインドマウントは、Linux と同じく、ソースと同じ
+  なくなると空き、次のものが取ります。マウントした proc の開いているファイルは、そのマウントを
+  使用中にし（`umount2` は `EBUSY`）、読み取り専用の proc のファイルのバインドマウントは
+  読み取り専用のままです。バインドマウントは、Linux と同じく、ソースと同じ
   `st_dev` を持つので、`df` はそのデバイスを一度表示したあとは出しません。パスから開いたのではないパイプ・ソケット・pidfd・
   memfd・`memfd_secret` のファイル・名前空間のファイル・匿名 inode（eventfd や epoll
   など）は、Linux と同じく、それぞれのファイルシステム（pipefs・sockfs・pidfs・内部の

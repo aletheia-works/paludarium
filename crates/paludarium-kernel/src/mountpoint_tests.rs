@@ -280,3 +280,63 @@ fn a_file_open_on_a_proc_mount_does_not_keep_its_directory_elsewhere() {
     assert_eq!(child.call(CLOSE, [fd, 0, 0, 0, 0]), 0);
     assert_eq!(proc_on(&mut child), device);
 }
+
+/// The directory `/tmp/d` with a proc file system on it: its device.
+fn on_proc(e: &mut Env) -> u64 {
+    assert_eq!(e.on(MKDIR, "/tmp/d", [0o755, 0]), 0);
+    proc_on(e)
+}
+/// A file that a link in a proc file system leads to is on another mount,
+/// so it does not keep that of the link; the link itself is on it.
+#[test]
+fn a_file_a_link_in_proc_leads_to_does_not_keep_the_links_mount() {
+    let mut e = Env::new();
+    on_proc(&mut e);
+    assert_eq!(e.on(CHDIR, "/tmp", [0, 0]), 0);
+    let file = e.on(OPEN, "/tmp/f", [0o102, 0o644]);
+    assert!(file >= 0, "{file}");
+    let linked = format!("/tmp/d/self/fd/{file}");
+    for link in [
+        "/tmp/d/self/ns/mnt",
+        "/tmp/d/self/cwd",
+        "/tmp/d/self/root",
+        &linked,
+    ] {
+        let fd = e.on(OPEN, link, [0, 0]);
+        assert!(fd >= 0, "{link}: {fd}");
+        assert_eq!(e.on(UMOUNT2, "/tmp/d", [0, 0]), 0, "{link}");
+        assert_eq!(e.call(CLOSE, [fd as u64, 0, 0, 0, 0]), 0);
+        proc_on(&mut e);
+    }
+    let fd = e.on(OPEN, "/tmp/d/self/ns/mnt", [0o10_400_000, 0]);
+    assert!(fd >= 0, "{fd}");
+    assert_eq!(e.on(UMOUNT2, "/tmp/d", [0, 0]), EBUSY);
+}
+/// A file opened again by its descriptor, by the link in `/proc/self/fd` or
+/// an empty path, keeps the mount of the first one once that is closed.
+#[test]
+fn a_proc_file_opened_again_keeps_its_mount() {
+    const OPENAT: u64 = 257;
+    const O_EMPTYPATH: u64 = 1 << 26;
+    for by_link in [true, false] {
+        let mut e = Env::new();
+        let device = on_proc(&mut e);
+        let first = e.on(OPEN, "/tmp/d/self/comm", [0, 0]) as u64;
+        let again = if by_link {
+            e.on(OPEN, &format!("/proc/self/fd/{first}"), [0, 0])
+        } else {
+            let empty = e.put(4, "");
+            e.call(OPENAT, [first, empty, O_EMPTYPATH, 0, 0])
+        };
+        assert!(again >= 0, "{by_link}: {again}");
+        let again = again as u64;
+        assert_eq!(e.call(CLOSE, [first, 0, 0, 0, 0]), 0);
+        assert_eq!(e.on(UMOUNT2, "/tmp/d", [0, 0]), EBUSY, "{by_link}");
+        assert_eq!(e.on(UMOUNT2, "/tmp/d", [MNT_DETACH, 0]), 0);
+        proc_works(&mut e, again, device);
+        assert_ne!(proc_on(&mut e), device);
+        assert_eq!(e.on(UMOUNT2, "/tmp/d", [0, 0]), 0);
+        assert_eq!(e.call(CLOSE, [again, 0, 0, 0, 0]), 0);
+        assert_eq!(proc_on(&mut e), device);
+    }
+}

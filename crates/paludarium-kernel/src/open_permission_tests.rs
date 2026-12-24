@@ -23,11 +23,15 @@ const WRONLY: u64 = 0o401;
 const RDWR: u64 = 0o402;
 const TRUNC: u64 = 0o1000;
 const O_PATH: u64 = 0o10_000_000;
+const DIRECTORY: u64 = 0o200_000;
+const NOFOLLOW: u64 = 0o400_000;
 
 const EIO: i64 = -5;
 const EACCES: i64 = -13;
+const ENOTDIR: i64 = -20;
 const EISDIR: i64 = -21;
 const EROFS: i64 = -30;
+const ELOOP: i64 = -40;
 
 /// Opens `path` as user and group 1000 without capabilities.
 fn as_user(e: &mut Env, path: &str, flags: u64) -> i64 {
@@ -138,5 +142,29 @@ fn a_read_only_mount_refuses_whom_the_file_lets_write() {
         let path = path.replacen("/proc", "/tmp/p", 1);
         assert_eq!(e.open(&path, WRONLY), EROFS, "{path}");
         assert_eq!(as_user(&mut e, &path, WRONLY), EROFS, "{path}");
+    }
+}
+
+/// A link that may not be followed, and a file that is no directory, come
+/// before the permission and the mount.
+#[test]
+fn a_link_and_a_file_that_is_no_directory_come_first() {
+    let mut e = Env::new();
+    for how in [MS_BIND, MS_BIND | MS_RDONLY, MS_RDONLY] {
+        remount(&mut e, "/proc", how);
+        for flags in [WRONLY, RDWR, RDONLY | TRUNC, RDWR | TRUNC] {
+            for (path, more, want) in [
+                ("/proc/mounts", NOFOLLOW, ELOOP),
+                ("/proc/self", NOFOLLOW, ELOOP),
+                ("/proc/mounts", DIRECTORY, ENOTDIR),
+                ("/proc/uptime", DIRECTORY, ENOTDIR),
+                ("/proc/self/comm", DIRECTORY, ENOTDIR),
+                ("/proc/sys/kernel/ostype", DIRECTORY, ENOTDIR),
+            ] {
+                let label = format!("{how} {path} {:o}", flags | more);
+                assert_eq!(e.open(path, flags | more), want, "{label}");
+                assert_eq!(as_user(&mut e, path, flags | more), want, "{label}");
+            }
+        }
     }
 }

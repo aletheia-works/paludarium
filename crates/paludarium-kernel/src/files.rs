@@ -12396,13 +12396,18 @@ pub(crate) fn open_with(
         .and_then(|created| {
             // `file_get_write_access`, once it may be opened: of a regular
             // file, which in the kernel's own mounts `/proc` alone has; the
-            // open itself tells of a name that is not there.
+            // open itself tells of a name that is not there and of a link it
+            // may not follow (`ELOOP`).
             if flags & O_PATH == 0
                 && opens_to_write(flags)
                 && in_proc(&p)
-                && let Ok(Some((stat, ..))) = generated_stat(c, &p, true)
+                && let Ok(Some((stat, ..))) = generated_stat(c, &p, flags & O_NOFOLLOW == 0)
                 && stat.mode & 0o170000 == 0o100000
             {
+                // Before either, it is no directory.
+                if flags & O_DIRECTORY != 0 {
+                    return Err(Errno::ENOTDIR);
+                }
                 generated_may_open(c, &p, &stat, flags)?;
                 crate::permissions::want_write(c.files, &p, true)?;
             }

@@ -24,6 +24,8 @@
 static const struct { int flags; const char *name; } ways[] = {
     {O_RDONLY, "r"}, {O_WRONLY, "w"}, {O_RDWR, "rw"}, {O_RDONLY | O_TRUNC, "r+cut"},
     {O_RDWR | O_TRUNC, "rw+cut"}, {O_PATH, "path"},
+    {O_WRONLY | O_NOFOLLOW, "w+itself"}, {O_RDONLY | O_TRUNC | O_NOFOLLOW, "r+cut+itself"},
+    {O_WRONLY | O_DIRECTORY, "w+dir"}, {O_RDONLY | O_TRUNC | O_DIRECTORY, "r+cut+dir"},
 };
 
 static void attempt(const char *shown, const char *path) {
@@ -39,7 +41,7 @@ static void attempt(const char *shown, const char *path) {
 
 static void files_of(const char *proc) {
     static const char *const names[] = {
-        "", "self", "self/fd", "self/fdinfo", "self/task", "self/comm", "self/status", "uptime",
+        "", "self", "self/fd", "self/fdinfo", "self/task", "self/comm", "self/status", "uptime", "mounts",
         "sys/kernel", "sys/kernel/ostype", "sys/kernel/domainname",
     };
     for (size_t i = 0; i < sizeof names / sizeof *names; i++) {

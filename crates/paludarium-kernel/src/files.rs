@@ -993,17 +993,25 @@ impl Files {
     }
     /// `umount2` of the root `id` of this mount namespace
     /// ([`paludarium_vfs::NamespacedFs::detach_root`]), as
-    /// [`Self::detach_mount`] of another mount.
-    pub(crate) fn detach_root(&self, id: u64, detach: bool) -> Result<(), Errno> {
+    /// [`Self::detach_mount`] of another mount. This gives whether it was
+    /// taken: not if it is no longer the root, as a `pivot_root` may have put
+    /// another there since the caller found it.
+    pub(crate) fn detach_root(&self, id: u64, detach: bool) -> Result<bool, Errno> {
         let _moving = self.caches.moving_paths();
         let there = self.namespaced();
+        if !there
+            .target_attached(id)
+            .is_some_and(|at| at.namespace_root)
+        {
+            return Ok(false);
+        }
         // It propagates nowhere, as `detach_root` takes this table's alone.
         self.caches.detaching(there.leaving(id, false), |_| {
             let users = self.users_of(there.table());
-            let (placed, kept) = there.detach_root(detach, &users.paths, &users.on)?;
+            let (placed, kept) = there.detach_root(id, detach, &users.paths, &users.on)?;
             self.put(&users, &placed, Relocation::Detach);
             drop(kept);
-            Ok(())
+            Ok(true)
         })
     }
     /// The processes on `table`, with where their roots and working

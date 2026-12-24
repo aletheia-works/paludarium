@@ -228,6 +228,35 @@ fn a_detached_root_names_its_files_from_their_mounts() {
     assert_eq!(named_by_place(&e, top), b"/f");
     assert_eq!(named_by_place(&e, below), b"/f");
 }
+/// The mount `umount2` found at the root goes, and what is on it is named
+/// so, though a `pivot_root` put another there before it was taken away.
+#[test]
+fn a_root_that_pivot_root_moved_is_the_one_detached() {
+    let mut e = Env::new();
+    let at = e.put(0, "/tmp/m");
+    // OPEN_TREE_NAMESPACE | AT_RECURSIVE
+    let made = e.call(OPEN_TREE, [FDCWD, at, 0x8002, 0, 0]);
+    assert!(made >= 0, "{made}");
+    assert_eq!(e.call(SETNS, [made as u64, NEWNS, 0, 0, 0]), 0);
+    assert_eq!(e.on(MKDIR, "/n", [0o755, 0]), 0);
+    assert_eq!(e.mount("/n", 0), 0);
+    assert_eq!(e.on(MKDIR, "/n/old", [0o755, 0]), 0);
+    e.make("/n/g");
+    let at = |e: &Env, path: &[u8]| e.k.files.namespaced().umount_target(path).unwrap();
+    let (found, other) = (at(&e, b"/"), at(&e, b"/n"));
+    assert!(found.namespace_root);
+    assert_eq!(e.two(PIVOT_ROOT, "/n", "/n/old"), 0);
+    let new = e.on(OPEN, "/g", [2, 0]) as u64;
+    let below = e.on(OPEN, "/old/in/f", [2, 0]) as u64;
+    let taken = crate::mounts::take_away(&e.k.files, &found, true);
+    assert!(taken.is_ok(), "{taken:?}");
+    let root = at(&e, b"/");
+    assert!(root.namespace_root && root.id == other.id);
+    assert_eq!(e.stat("/g"), 0);
+    assert_eq!(e.stat("/old/in/f"), ENOENT);
+    assert_eq!(named_by_place(&e, below), b"/f");
+    assert_eq!(named_by_place(&e, new), b"/g");
+}
 /// A program that runs from a file under a mount made since keeps its name
 /// once that mount is detached.
 #[test]

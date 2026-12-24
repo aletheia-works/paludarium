@@ -3313,7 +3313,7 @@ impl NamespacedFs {
         self.table.tell(&told);
         Ok(placed)
     }
-    /// `umount2` of the root of a namespace that sits on a nullfs, as one
+    /// `umount2` of the root `id` of a namespace that sits on a nullfs, as one
     /// [`Self::new_namespace`] made does: the root and every mount on it
     /// leave the namespace, each made private and taken off the mount it
     /// was on (`umount_mnt`), and the nullfs below, uncovered, is the root
@@ -3321,13 +3321,15 @@ impl NamespacedFs {
     /// other one that a path of `paths` is on, stays as a tree of its own
     /// that no list shows, as [`Self::clone_tree`]'s does, kept while it is
     /// held; the rest go. Without `detach` a root in use or with others on
-    /// it is `EBUSY`; a namespace on no nullfs is `EINVAL`. `paths` are
+    /// it is `EBUSY`; a namespace on no nullfs, or with another root by now,
+    /// is `EINVAL`. `paths` are
     /// each process's root and working directory, from the machine's root,
     /// and `on` the unique IDs of the mounts they are on ([`Self::held_on`]);
     /// this gives where they are now, and pins that keep the mounts they
     /// are on while they move.
     pub fn detach_root(
         &self,
+        id: u64,
         detach: bool,
         paths: &[Vec<u8>],
         on: &[Option<u64>],
@@ -3336,10 +3338,12 @@ impl NamespacedFs {
         let (placed, pins, left, told) = self.table.update(|entries| {
             let below = entries.iter().position(|e| e.hidden).ok_or(Errno::EINVAL)?;
             let i = Self::root_index(entries);
-            if entries[i].hidden || entries[i].parent != entries[below].id() {
+            if entries[i].hidden
+                || entries[i].id() != id
+                || entries[i].parent != entries[below].id()
+            {
                 return Err(Errno::EINVAL);
             }
-            let id = entries[i].id();
             let tree = Self::subtree(entries, id);
             if !detach && (tree.len() > 1 || entries[i].token.pins.load(Ordering::SeqCst) != 0) {
                 return Err(EBUSY);

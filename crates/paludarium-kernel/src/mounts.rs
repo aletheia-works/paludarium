@@ -2137,20 +2137,34 @@ fn umount(c: &mut Context<'_>, ptr: u64, flags: u64) -> Result<u64, Errno> {
         }
         return Ok(0);
     }
+    take_away(c.files, &found, flags & MNT_DETACH != 0)?;
+    Ok(0)
+}
+/// Takes away the mount `found` that `umount2` may, at once with `detach`.
+pub(crate) fn take_away(
+    files: &crate::files::Files,
+    found: &paludarium_vfs::Target,
+    detach: bool,
+) -> Result<(), Errno> {
+    let mut boot = found.boot;
     if found.namespace_root {
         // Taken off the nullfs below, with each process on it.
-        c.files.detach_root(found.id, flags & MNT_DETACH != 0)?;
-        return Ok(0);
+        if files.detach_root(found.id, detach)? {
+            return Ok(());
+        }
+        // Another is the root since it was found, and this one a mount like
+        // any other.
+        let now = files.namespaced().target_attached(found.id);
+        boot = now.ok_or(Errno::EINVAL)?.boot;
     }
-    if found.boot {
+    if boot {
         return Err(EBUSY);
     }
-    if flags & MNT_DETACH == 0 {
-        namespaced.umount(found.id, false)?;
-        return Ok(0);
+    if detach {
+        files.detach_mount(found.id)
+    } else {
+        files.namespaced().umount(found.id, false)
     }
-    c.files.detach_mount(found.id)?;
-    Ok(0)
 }
 
 #[cfg(test)]

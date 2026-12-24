@@ -2300,14 +2300,18 @@ still follow 7.0 and are moving to master
   `FS_IOC_SETFLAGS` and `fstatfs` by a descriptor, and `truncate`, `access` or
   an exec by a link in `/proc/self/fd` to a file that still has a name there.
   So does an open by such a link of a file in a host folder where the host is
-  not Linux, as such a host opens a file again only by its path. A mode, owner or times given by the descriptor of an open
-  FIFO show in its open ends, but reach its file only while the path it was
-  opened at still names it: not once it was renamed or another mount covers it,
-  where `stat` by another path shows the old ones. Those given by an `O_PATH`
-  descriptor of a FIFO reach its file and do not show in its open ends, and a
-  `chmod` or `chown` by a path gives the open ends both the mode and the owner
-  its file has, so an earlier change that only they took is lost. On Linux the
-  file and its open ends are one inode. This is being implemented.
+  not Linux, as such a host opens a file again only by its path. An open by the
+  link of an `O_PATH` descriptor of a FIFO that was removed, or that no path
+  shows, since its mount is detached or another file system covers it, gives a
+  descriptor that is no pipe. A mode, owner or times given by the descriptor
+  of an open FIFO show in its open ends, but reach its file only while the
+  path it was opened at still names it: not once it was renamed or another
+  mount covers it, where `stat` by another path shows the old ones. Those
+  given by an `O_PATH` descriptor of a FIFO reach its file and do not show in
+  its open ends, and a `chmod` or `chown` by a path gives the open ends both
+  the mode and the owner its file has, so an earlier change that only they
+  took is lost. On Linux the file and its open ends are one inode. This is
+  being implemented.
   `MNT_EXPIRE`'s mark is cleared by a lookup that ends on the mount and by
   the close of a file on it, but not by a lookup that only passes through
   it, as Linux's every `mntput` does.

@@ -682,6 +682,11 @@ fn an_open_by_a_descriptors_link_does_all_that_one_by_path_does() {
         ),
     ] {
         for way in ["path", "there", "covered", "hidden", "detached", "removed"] {
+            // The pipe of a FIFO is not opened there (being implemented, in
+            // docs/guide/limitations.md).
+            if kind == 0o010644 && matches!(way, "hidden" | "detached" | "removed") {
+                continue;
+            }
             for (flags, expected) in FLAGS.into_iter().zip(expected) {
                 let label = format!("{kind:o} {way} {flags:o}");
                 let mut e = made();

@@ -228,25 +228,6 @@ impl Closing {
         );
         Some(again.on(self.mount.clone()))
     }
-    /// An open with `flags` of the FIFO `node` that a descriptor holds as
-    /// `file`, on `device`, which no path names here: none for an open the
-    /// kernel makes on its own account.
-    pub(crate) fn opened_held(
-        caches: &Arc<PageCaches>,
-        fs: &Arc<dyn FileSystem>,
-        file: &Arc<dyn FileHandle>,
-        device: u64,
-        node: &FileStat,
-        flags: u32,
-    ) -> Option<Self> {
-        if !reported_open() {
-            return None;
-        }
-        let mut closing = Self::unopened(caches, fs, Arc::default(), device, node, flags);
-        closing.file = Some(Arc::clone(file));
-        closing.tell(OPEN);
-        Some(closing)
-    }
     /// This open, of a FIFO on `mount`.
     pub(crate) fn on(mut self, mount: Option<paludarium_vfs::HeldMount>) -> Self {
         self.mount = mount;

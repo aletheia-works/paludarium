@@ -14615,10 +14615,6 @@ fn open_itself(
     }
     match stat.mode & 0o170000 {
         0o040000 if flags & O_CREAT != 0 => return Err(Errno::EISDIR),
-        0o010000 => {
-            let device = descriptor_device(c, d);
-            return crate::fifo::open_held(c, &d.file, device, stat, flags);
-        }
         0o120000 if flags & 0o200000 != 0 => return Err(Errno::ENOTDIR),
         0o120000 => return Err(Errno(40)), // ELOOP
         0o140000 => return Err(ENXIO),

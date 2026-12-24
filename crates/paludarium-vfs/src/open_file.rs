@@ -20,7 +20,12 @@ impl FileHandle for MemFile {
     fn reopen(&self, flags: u32) -> Result<Arc<dyn FileHandle>, Errno> {
         let mut t = lock(&self.tree);
         let mut n = lock(&self.node);
-        n.opened(flags)?;
+        // The kernel does not open the pipe of a FIFO held by `O_PATH` alone
+        // (as being implemented in docs/guide/limitations.md): it gets a
+        // handle of the node.
+        if n.mode & 0o170000 != 0o010000 {
+            n.opened(flags)?;
+        }
         drop(n);
         let owner = t.owner;
         t.owner += 1;

@@ -120,24 +120,6 @@ pub(crate) fn reopen(
         description as Arc<dyn FileHandle>
     }))
 }
-/// Opens the FIFO `node` on `device` that a descriptor holds as `file`, by
-/// `O_PATH`, where no path names it.
-pub(crate) fn open_held(
-    c: &mut Context<'_>,
-    file: &Arc<dyn FileHandle>,
-    device: u64,
-    node: &FileStat,
-    flags: u32,
-) -> Result<Arc<dyn FileHandle>, Errno> {
-    let description = join(c, b"", (device, node.inode), node, flags)?;
-    let (caches, fs) = (&c.files.caches, c.files.fs());
-    if let Some(closing) =
-        crate::inotify::Closing::opened_held(caches, &fs, file, device, node, flags)
-    {
-        description.notify_close(closing);
-    }
-    Ok(description)
-}
 /// What stamps the time of a write on the FIFO at `path`, whose node
 /// `node` describes: the coarse time now ([`coarse_now`]), unless the FIFO
 /// shows it already (Linux's `inode_needs_update_time`), which its node

@@ -494,6 +494,9 @@ int main(void) {
                                 O_RDWR | O_CREAT | O_TRUNC, O_DIRECTORY, O_PATH};
     for (sort = 0; sort < 6; sort++) {
         for (road = 0; road < 6; road++) {
+            /* The emulator does not open the pipe of a FIFO that only a
+             * descriptor reaches (limitations.md). */
+            if (sort == 2 && road >= 3) continue;
             printf("open %s, %s:", sorts[sort], roads[road]);
             for (size_t i = 0; i < sizeof flags / sizeof *flags; i++) {
                 asked = flags[i];

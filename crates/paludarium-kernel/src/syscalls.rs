@@ -2313,11 +2313,12 @@ fn write_stdio(c: &mut Context<'_>, a: [u64; 6]) -> Outcome {
         let n = usize::try_from(n).unwrap_or(0);
         let addr = GuestAddr(buf.wrapping_add(done));
         if c.mem.read(addr, &mut chunk[..n]).is_err() {
-            return if done == 0 {
-                err(Errno::EFAULT)
-            } else {
-                ok(done)
-            };
+            if done > 0 {
+                return ok(done);
+            }
+            let asked = c.files.descriptor(fd);
+            let asked = asked.and_then(|d| crate::files::unsought(&d.file, a[2]));
+            return err(asked.err().unwrap_or(Errno::EFAULT));
         }
         match write(c.host, &chunk[..n]) {
             Ok(w) => {

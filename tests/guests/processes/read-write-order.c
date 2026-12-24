@@ -8,11 +8,13 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <pthread.h>
+#include <signal.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
+#include <sys/resource.h>
 #include <sys/syscall.h>
 #include <sys/uio.h>
 #include <unistd.h>
@@ -235,6 +237,44 @@ static int appended(int mode) {
     if (ftruncate(fd, INT64_MAX - 2) || fcntl(fd, F_SETFL, O_APPEND)) printf("append: %d\n", errno);
     return fd;
 }
+static volatile sig_atomic_t passed;
+static void limited(int number) { passed += number == SIGXFSZ; }
+/* An append to a file at the largest size, of memory that is there and of
+   memory that is not: the flags, then the limit, which raises SIGXFSZ, then
+   the size. */
+static void filled(void) {
+    int fd = appended(O_RDWR);
+    if (write(fd, page, 2) != 2) printf("append: %d\n", errno);
+    lseek(fd, 0, SEEK_SET);
+    signal(SIGXFSZ, limited);
+    for (int low = 0; low < 2; low++) {
+        struct rlimit limit;
+        getrlimit(RLIMIT_FSIZE, &limit);
+        const rlim_t before = limit.rlim_cur;
+        limit.rlim_cur = low ? 1000 : limit.rlim_max;
+        setrlimit(RLIMIT_FSIZE, &limit);
+        for (int there = 1; there >= 0; there--) {
+            struct iovec vector = {there ? page : (char *)8, 1};
+            const long made[] = {
+                syscall(SYS_write, fd, vector.iov_base, 1L) < 0 ? errno : 0,
+                syscall(SYS_writev, fd, &vector, 1L) < 0 ? errno : 0,
+                syscall(SYS_pwrite64, fd, vector.iov_base, 1L, 0L) < 0 ? errno : 0,
+                syscall(SYS_pwritev2, fd, &vector, 1L, -1L, 0L, 0L) < 0 ? errno : 0,
+                /* RWF_APPEND with RWF_NOAPPEND, and a flag there is not. */
+                syscall(SYS_pwritev2, fd, &vector, 1L, -1L, 0L, 0x30L) < 0 ? errno : 0,
+                syscall(SYS_pwritev2, fd, &vector, 1L, -1L, 0L, 1L << 30) < 0 ? errno : 0,
+            };
+            printf("full %s %s:", low ? "limited" : "unlimited", there ? "there" : "missing");
+            for (int call = 0; call < 6; call++) printf(" %ld", made[call]);
+            printf(" signals %d\n", (int)passed);
+            passed = 0;
+        }
+        limit.rlim_cur = before;
+        setrlimit(RLIMIT_FSIZE, &limit);
+    }
+    signal(SIGXFSZ, SIG_DFL);
+    close(fd);
+}
 static int status(int mode) { return mode ? -1 : path("/proc/self/status", mode); }
 static int processes(int mode) { return mode ? -1 : path("/proc", mode); }
 /* Each call with 0, 3 and 4 bytes three positions before the last one, which
@@ -329,6 +369,7 @@ int main(void) {
         watched(full ? "full" : "append", 4, fd);
         close(fd);
     }
+    filled();
     static const struct kind plain[] = {
         {"clear", clear}, {"loginuid", loginuid}, {"uptime", uptime}, {"pagemap", pagemap}, {"namespace", namespace},
         {"directory", processes}, {"sysfs", sysfs}, {"inotify", watches}, {"eventfd", counter}, {"fanotify", group},

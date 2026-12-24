@@ -11052,6 +11052,71 @@ mod io_uring {
         }
     }
 
+    /// A position that moved without a seek of the guest's, as a host's append
+    /// or another process moves it, comes before memory that is not there.
+    #[test]
+    fn a_position_moved_by_the_host_is_asked_for_before_a_fault() {
+        const FAR: u64 = i64::MAX as u64 - 3;
+        let mut f = fixture();
+        f.host.make_regular(paludarium_host::StreamId::Stdout);
+        let copy = f.ret(32, &[1]);
+        for fd in [1, copy] {
+            assert_eq!(f.ret(8, &[fd, 0, 0]), 0);
+            assert_eq!(f.ret(1, &[fd, 0, 4]), errno(Errno::EFAULT), "{fd}");
+        }
+        let stream = paludarium_host::StreamId::Stdout;
+        assert_eq!(f.host.stream_seek(stream, FAR as i64, 0), Ok(FAR));
+        for fd in [1, copy] {
+            let before = f.kernel.group.io(None).syscw;
+            assert_eq!(f.ret(1, &[fd, 0, 4]), errno(Errno::EINVAL), "{fd}");
+            assert_eq!(f.kernel.group.io(None).syscw, before, "{fd}");
+        }
+    }
+
+    /// An append to a file at the largest size asks for the flags, then for the
+    /// limit of `RLIMIT_FSIZE`, which raises `SIGXFSZ`, then for the size.
+    #[test]
+    fn an_append_to_a_full_file_asks_for_the_flags_and_the_limit_first() {
+        let mut f = fixture();
+        let (vector, limit) = (DATA + 0x100, DATA + 0x200);
+        f.mem.write(GuestAddr(DATA), b"/full\0").unwrap();
+        for (n, word) in [DATA, 1, 8, 1].into_iter().enumerate() {
+            f.mem
+                .write_u64(GuestAddr(vector + 8 * n as u64), word)
+                .unwrap();
+        }
+        let full = f.ret(2, &[DATA, 0o2102, 0o600]);
+        assert_eq!(f.ret(77, &[full, i64::MAX as u64]), 0);
+        let big = errno(Errno(27));
+        let signals = |f: &Fixture| {
+            let pending = &f.thread.state.pending;
+            pending.iter().filter(|s| s.number == 25).count()
+        };
+        // RWF_APPEND with RWF_NOAPPEND, and a flag there is not.
+        for (flags, error) in [(0x30, Errno::EINVAL), (1 << 30, Errno::EOPNOTSUPP)] {
+            let result = f.ret(328, &[full, vector, 1, u64::MAX, 0, flags]);
+            assert_eq!(result, errno(error), "{flags:x}");
+        }
+        f.mem.write_u64(GuestAddr(limit), 1 << 24).unwrap();
+        assert_eq!(f.ret(14, &[0, limit, 0, 8]), 0); // block SIGXFSZ
+        for (most, raised) in [(u64::MAX, 0), (1000, 1)] {
+            f.mem.write_u64(GuestAddr(limit), most).unwrap();
+            f.mem.write_u64(GuestAddr(limit + 8), u64::MAX).unwrap();
+            assert_eq!(f.ret(160, &[1, limit]), 0);
+            // Memory that is there, and memory that is not.
+            for at in [vector, vector + 16] {
+                f.thread.state.pending.clear();
+                assert_eq!(f.ret(20, &[full, at, 1]), big, "{most} {at:x}");
+                assert_eq!(signals(&f), raised, "{most} {at:x}");
+            }
+            for at in [DATA, 8] {
+                f.thread.state.pending.clear();
+                assert_eq!(f.ret(1, &[full, at, 1]), big, "{most} {at:x}");
+                assert_eq!(signals(&f), raised, "{most} {at:x}");
+            }
+        }
+    }
+
     /// `readv`, `writev`, `preadv` and `pwritev` ask whether the file has the
     /// operation before the vector, and before whether it is empty; a file whose
     /// own operation refuses every call is not asked for no bytes.

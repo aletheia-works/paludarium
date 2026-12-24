@@ -5814,6 +5814,17 @@ fn far_position(file: &Arc<dyn FileHandle>) -> Option<u64> {
         None
     }
 }
+/// The [`area`] of a write whose memory cannot be read, for a file that was not
+/// [`FileHandle::far`]: an append, or another process of the host, moves a
+/// position without a seek here, and asking at each write would be a call to
+/// the host.
+pub(crate) fn unsought(file: &Arc<dyn FileHandle>, count: u64) -> Result<(), Errno> {
+    let Ok(position) = file.seek(0, 1) else {
+        return Ok(());
+    };
+    // Refused before the file, so not counted.
+    area(file, count, position).inspect_err(|_| crate::io_accounting::not_reached())
+}
 /// Whether `count` bytes from `offset` are positions `file` can have, as
 /// Linux's `rw_verify_area` asks before every read and write: an end past the
 /// largest is `EINVAL`. A file of unsigned offsets takes a negative position,
@@ -7263,7 +7274,7 @@ fn store_in_part(c: &Context<'_>, memory: Memory<'_>, at: usize, bytes: &[u8]) -
 /// ([`crate::inet::sent_before_fault`]). Any other file's write is
 /// `EFAULT` when a byte of `segments` cannot be read.
 fn written_from<'s>(
-    c: &Context<'_>,
+    c: &mut Context<'_>,
     file: &Arc<dyn FileHandle>,
     segments: &'s [(u64, usize)],
     len: usize,
@@ -7278,11 +7289,11 @@ fn written_from<'s>(
     crate::netlink::check_write(c, file, len)?;
     let appends =
         flags & RWF_APPEND != 0 || (file.flags() & O_APPEND != 0 && flags & RWF_NOAPPEND == 0);
-    let len = if appends && len > 0 && file.far() {
-        below_the_end(file, len)?
-    } else {
-        len
-    };
+    let far = file.far();
+    let mut len = len;
+    if appends && len > 0 && far {
+        len = below_the_end(c, file, len)?;
+    }
     let mut take = len;
     let mut left = len;
     // Only what is taken: even a check of the rest may wait (`userfaultfd`).
@@ -7291,6 +7302,16 @@ fn written_from<'s>(
         left -= here;
         c.mem.check_read(GuestAddr(base), here).is_ok()
     }) {
+        // What an ordinary write leaves to the host comes before the memory.
+        if !far {
+            if at.is_none() {
+                unsought(file, len as u64)?;
+            }
+            if appends && len > 0 {
+                len = below_the_end(c, file, len)?;
+                take = len;
+            }
+        }
         let faulted = |c: &Context<'_>| {
             segments
                 .iter()
@@ -7394,13 +7415,19 @@ fn written_from<'s>(
         lock: file.write_lock(),
     })
 }
-/// How much of a `len`-byte append to a regular file fits below the largest
-/// size, `EFBIG` when nothing does; all of it for any other file.
-fn below_the_end(file: &Arc<dyn FileHandle>, len: usize) -> Result<usize, Errno> {
+/// How much of a `len`-byte append to a regular file fits below the limit of
+/// `RLIMIT_FSIZE`, which raises `SIGXFSZ`, and then the largest size, `EFBIG`
+/// when nothing does; all of it for any other file.
+fn below_the_end(
+    c: &mut Context<'_>,
+    file: &Arc<dyn FileHandle>,
+    len: usize,
+) -> Result<usize, Errno> {
     let stat = file.stat()?;
     if stat.mode & S_IFMT != S_IFREG || made_by_kernel(file) {
         return Ok(len);
     }
+    let len = size_limited_from(c, file, stat.size, len)?;
     match (i64::MAX as u64).saturating_sub(stat.size) {
         0 => Err(Errno(27)), // EFBIG
         room => Ok(len.min(usize::try_from(room).unwrap_or(usize::MAX))),
@@ -8337,8 +8364,8 @@ fn writev(c: &mut Context<'_>, a: [u64; 6], flags: u32) -> Result<u64, Errno> {
         }
         return write_buffers(c, &file, &segments, None);
     }
-    let bytes = written_from(c, &file, &segments, total, None, flags)?;
     let flags = rw_flags(&file, flags, true)?;
+    let bytes = written_from(c, &file, &segments, total, None, flags)?;
     // An RWF_APPEND write starts at the end and leaves the position after
     // what it wrote, as the kiocb's position goes back to the file's. As in
     // Linux's `do_writev`, a write that fails (`EFBIG`, `EINTR`, or a sync

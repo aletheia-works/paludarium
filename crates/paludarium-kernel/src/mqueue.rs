@@ -685,6 +685,9 @@ impl FileHandle for QueueFile {
     fn flock(&self, _: u32) -> Result<(), Errno> {
         Ok(())
     }
+    fn reopens(&self) -> bool {
+        true
+    }
     /// A new description of the queue's file with the access mode and
     /// `O_NONBLOCK` of `flags`, as a truncate of its path opens it.
     fn reopen(&self, flags: u32) -> Result<Arc<dyn FileHandle>, Errno> {

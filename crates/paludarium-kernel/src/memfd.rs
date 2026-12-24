@@ -486,6 +486,9 @@ impl FileHandle for Memfd {
         }
         self.file.with_xattrs(f)
     }
+    fn reopens(&self) -> bool {
+        true
+    }
     /// [`Memfd::reopen`], for the calls that open the file again through
     /// its link in `/proc/self/fd`, as `truncate` does.
     fn reopen(&self, flags: u32) -> Result<Arc<dyn FileHandle>, Errno> {

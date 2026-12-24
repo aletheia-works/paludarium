@@ -1209,6 +1209,9 @@ impl FileHandle for PipeEnd {
         self.direct.store(flags & O_DIRECT != 0, Ordering::SeqCst);
         Ok(())
     }
+    fn reopens(&self) -> bool {
+        true
+    }
     /// A new open file description of the pipe, as Linux's `fifo_open`
     /// makes for the link of a pipe: a reader for `O_RDONLY`, a writer for
     /// `O_WRONLY` and both for `O_RDWR`, whichever end the link is, with its

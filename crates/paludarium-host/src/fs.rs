@@ -650,10 +650,11 @@ pub trait FileHandle: Send + Sync {
     fn reopen(&self, _flags: u32) -> Result<Arc<dyn FileHandle>, Errno> {
         Err(Errno(6))
     }
-    /// Whether the host can open the file again ([`Self::reopen`] would not
-    /// give `ENXIO`), for a caller that must know before it opens it.
+    /// Whether [`Self::reopen`] can open the file again, for a caller that
+    /// must know before it tries: `true` for each kind that has its own,
+    /// where the host lets it.
     fn reopens(&self) -> bool {
-        true
+        false
     }
     /// [`Self::reopen`] through `_mount` ([`Self::mount_copy`]) instead of
     /// the mount this one was opened through.

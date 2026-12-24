@@ -792,24 +792,32 @@ fn an_open_by_link_with_o_trunc_waits_for_the_write_in_progress() {
     writer.join().unwrap();
 }
 /// The groups that a file's open asks hear of it once, also where the host
-/// opens no file again and the open by a descriptor's link goes by the path.
+/// or the file system opens no file again and the open by a descriptor's link
+/// goes by the path.
 #[test]
 fn an_open_by_link_asks_for_permission_once_on_every_host() {
     const TRUNC: u64 = 0o1000;
     const OUT: u64 = 0x60_6000;
+    const HOST: (&str, &str) = ("/data", "/data/f");
+    const SYS: (&str, &str) = ("/sys", "/sys/kernel/time/aux_clocks/0/aux_clock_enable");
     for flags in [0, 1, TRUNC, 1 | TRUNC] {
-        for leased in [false, true] {
-            let what = format!("{flags:o} {leased}");
-            let (mut e, _folder) = start_up(&format!("asked-{flags}-{leased}"));
+        for ((mount, file), leased) in [(HOST, false), (HOST, true), (SYS, false)] {
+            let what = format!("{file} {flags:o} {leased}");
+            let (mut e, _folder) = if mount == HOST.0 {
+                let (e, folder) = start_up(&format!("asked-{flags}-{leased}"));
+                (e, Some(folder))
+            } else {
+                (Env::new(), None)
+            };
             // SIGIO, of the lease's break.
             e.t.state.signal_mask |= 1 << (29 - 1);
-            let fd = opened(&mut e, "/data/f", 0);
+            let fd = opened(&mut e, file, 0);
             // Another mount of the file system shows the file there.
-            let at = e.put(0, "/data");
+            let at = e.put(0, mount);
             assert_eq!(e.call(MOUNT, [at, at, 0, MS_BIND, 0]), 0, "{what}");
             // FAN_CLASS_CONTENT | FAN_NONBLOCK, and FAN_OPEN_PERM.
             let fan = e.call(300, [0x6, 0, 0, 0, 0]) as u64;
-            let at = e.put(0, "/data/f");
+            let at = e.put(0, file);
             let here = (-100i64) as u64;
             assert_eq!(e.call(301, [fan, 1, 0x1_0000, here, at]), 0, "{what}");
             if leased {

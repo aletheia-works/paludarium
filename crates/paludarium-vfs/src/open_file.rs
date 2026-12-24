@@ -15,6 +15,9 @@ impl FileHandle for MemFile {
     fn as_any(&self) -> Option<&dyn std::any::Any> {
         Some(self)
     }
+    fn reopens(&self) -> bool {
+        true
+    }
     /// A new handle on the same node, checked as [`HostFs::open`] checks an
     /// existing file.
     fn reopen(&self, flags: u32) -> Result<Arc<dyn FileHandle>, Errno> {

@@ -2245,6 +2245,9 @@ impl FileHandle for CoherentFile {
     fn watch_wakes(&self, waiter: &Arc<paludarium_host::FirstWakes>) -> bool {
         self.inner.watch_wakes(waiter)
     }
+    fn reopens(&self) -> bool {
+        self.inner.reopens()
+    }
     /// The file opened again, in step with the same page cache, which
     /// `O_TRUNC` empties as an open by path does.
     fn mount_copy(&self) -> Option<Arc<dyn std::any::Any + Send + Sync>> {

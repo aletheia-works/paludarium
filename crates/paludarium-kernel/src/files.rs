@@ -11870,6 +11870,9 @@ impl FileHandle for DetachedRoot {
     fn fault(&self, offset: u64, order: u8, advised: Option<bool>) -> Result<(), Errno> {
         self.file.fault(offset, order, advised)
     }
+    fn reopens(&self) -> bool {
+        self.source.reopens()
+    }
     fn reopen(&self, flags: u32) -> Result<Arc<dyn FileHandle>, Errno> {
         let file = match &self.mount {
             Some(mount) => self.source.reopen_on(flags, &**mount)?,
@@ -12194,6 +12197,9 @@ pub(crate) fn standard(file: &Arc<dyn FileHandle>) -> Option<&StandardFile> {
     file.as_any()?.downcast_ref::<StandardFile>()
 }
 impl FileHandle for StandardFile {
+    fn reopens(&self) -> bool {
+        true
+    }
     /// The same stream as a new open file description: its own status
     /// flags, from this open's `O_NONBLOCK`, and no `O_ASYNC` yet.
     /// Only the access the stream has opens it (`ENXIO`).

@@ -3949,6 +3949,9 @@ impl PidFd {
     }
 }
 impl paludarium_host::FileHandle for PidFd {
+    fn reopens(&self) -> bool {
+        true
+    }
     /// The same process's pidfd as a new open file description, as root
     /// opens one through `/proc/self/fd` (Linux's pidfs gives it no `open`
     /// of its own): the access it is opened with and `O_NONBLOCK` of its

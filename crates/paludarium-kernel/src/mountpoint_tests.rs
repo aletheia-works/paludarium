@@ -3,7 +3,7 @@
 //! expected results are Linux 7.4's.
 #![allow(clippy::unwrap_used)]
 use crate::nosymfollow_tests::Env;
-use paludarium_types::GuestAddr;
+use paludarium_types::{Errno, GuestAddr};
 
 const OUT: u64 = 0x60_4000;
 const READ: u64 = 0;
@@ -248,7 +248,10 @@ fn a_root_that_pivot_root_moved_is_the_one_detached() {
     assert_eq!(e.two(PIVOT_ROOT, "/n", "/n/old"), 0);
     let new = e.on(OPEN, "/g", [2, 0]) as u64;
     let below = e.on(OPEN, "/old/in/f", [2, 0]) as u64;
-    let taken = crate::mounts::take_away(&e.k.files, &found, true);
+    // Without MNT_DETACH it is busy, as any mount that is in use.
+    assert_eq!(e.k.files.take_away(found.id, false), Err(Errno(16)));
+    assert_eq!(named_by_place(&e, below), b"/old/in/f");
+    let taken = e.k.files.take_away(found.id, true);
     assert!(taken.is_ok(), "{taken:?}");
     let root = at(&e, b"/");
     assert!(root.namespace_root && root.id == other.id);
@@ -256,6 +259,31 @@ fn a_root_that_pivot_root_moved_is_the_one_detached() {
     assert_eq!(e.stat("/old/in/f"), ENOENT);
     assert_eq!(named_by_place(&e, below), b"/f");
     assert_eq!(named_by_place(&e, new), b"/g");
+}
+/// The other way round: the mount `umount2` found is the root by the time it
+/// is taken away. It goes as the root does, which leaves the nullfs.
+#[test]
+fn a_mount_that_pivot_root_made_the_root_is_detached_as_the_root() {
+    let mut e = Env::new();
+    let at = e.put(0, "/tmp/m");
+    // OPEN_TREE_NAMESPACE | AT_RECURSIVE
+    let made = e.call(OPEN_TREE, [FDCWD, at, 0x8002, 0, 0]);
+    assert!(made >= 0, "{made}");
+    assert_eq!(e.call(SETNS, [made as u64, NEWNS, 0, 0, 0]), 0);
+    assert_eq!(e.on(MKDIR, "/n", [0o755, 0]), 0);
+    assert_eq!(e.mount("/n", 0), 0);
+    assert_eq!(e.on(MKDIR, "/n/old", [0o755, 0]), 0);
+    let at = |e: &Env, path: &[u8]| e.k.files.namespaced().umount_target(path).unwrap();
+    let found = at(&e, b"/n");
+    assert!(!found.namespace_root);
+    assert_eq!(e.two(PIVOT_ROOT, "/n", "/n/old"), 0);
+    let taken = e.k.files.take_away(found.id, true);
+    assert!(taken.is_ok(), "{taken:?}");
+    let root = at(&e, b"/");
+    assert!(root.namespace_root && root.id != found.id);
+    assert_eq!(root.kind, "nullfs");
+    // It is gone, so a second time finds nothing.
+    assert_eq!(e.k.files.take_away(found.id, true), Err(Errno::EINVAL));
 }
 /// A program that runs from a file under a mount made since keeps its name
 /// once that mount is detached.

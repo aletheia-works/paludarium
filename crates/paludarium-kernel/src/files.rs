@@ -953,16 +953,35 @@ impl Files {
             let _ = self.detach_on(&there, id, false);
         }
     }
-    /// `MNT_DETACH` of the mount `id` of this mount namespace: what is open
-    /// on a mount that goes, and each process on one, stays on it, now alone.
-    pub(crate) fn detach_mount(&self, id: u64) -> Result<(), Errno> {
+    /// `umount2`'s last step: takes away the mount `id` of this mount
+    /// namespace, at once with `detach`. What it is now is asked under the
+    /// lock that a `pivot_root` and a move take, held until it is gone, as
+    /// they may have made it the root, or another, since the caller found it
+    /// (`EINVAL` if it went, or took over the root's lock).
+    pub(crate) fn take_away(&self, id: u64, detach: bool) -> Result<(), Errno> {
         let _moving = self.caches.moving_paths();
-        self.detach_on(&self.namespaced(), id, true)
+        let there = self.namespaced();
+        let now = there.target_attached(id).ok_or(Errno::EINVAL)?;
+        if now.locked {
+            return Err(Errno::EINVAL);
+        }
+        if now.namespace_root {
+            return self.detach_root(&there, id, detach);
+        }
+        if now.boot {
+            return Err(Errno(16)); // EBUSY
+        }
+        if detach {
+            self.detach_on(&there, id, true)
+        } else {
+            there.umount(id, false)
+        }
     }
-    /// [`Self::detach_mount`] in the namespace of `there`, or with no
-    /// `propagates` as the removal of the file the mount is on takes it
-    /// ([`paludarium_vfs::NamespacedFs::leaving`]); the caller holds
-    /// [`crate::page_cache::PageCaches::moving_paths`].
+    /// `MNT_DETACH` of the mount `id` in the namespace of `there`: what is
+    /// open on a mount that goes, and each process on one, stays on it, now
+    /// alone. With no `propagates` it goes as the removal of the file it is
+    /// on takes it ([`paludarium_vfs::NamespacedFs::leaving`]). The caller
+    /// holds [`crate::page_cache::PageCaches::moving_paths`].
     fn detach_on(
         &self,
         there: &paludarium_vfs::NamespacedFs,
@@ -991,27 +1010,23 @@ impl Files {
             Ok(())
         })
     }
-    /// `umount2` of the root `id` of this mount namespace
-    /// ([`paludarium_vfs::NamespacedFs::detach_root`]), as
-    /// [`Self::detach_mount`] of another mount. This gives whether it was
-    /// taken: not if it is no longer the root, as a `pivot_root` may have put
-    /// another there since the caller found it.
-    pub(crate) fn detach_root(&self, id: u64, detach: bool) -> Result<bool, Errno> {
-        let _moving = self.caches.moving_paths();
-        let there = self.namespaced();
-        if !there
-            .target_attached(id)
-            .is_some_and(|at| at.namespace_root)
-        {
-            return Ok(false);
-        }
+    /// Takes the root `id` of this mount namespace, that of `there`, off the
+    /// nullfs below ([`paludarium_vfs::NamespacedFs::detach_root`]), with
+    /// each process on it, as [`Self::detach_on`] another mount; the caller
+    /// holds [`crate::page_cache::PageCaches::moving_paths`].
+    fn detach_root(
+        &self,
+        there: &paludarium_vfs::NamespacedFs,
+        id: u64,
+        detach: bool,
+    ) -> Result<(), Errno> {
         // It propagates nowhere, as `detach_root` takes this table's alone.
         self.caches.detaching(there.leaving(id, false), |_| {
             let users = self.users_of(there.table());
             let (placed, kept) = there.detach_root(id, detach, &users.paths, &users.on)?;
             self.put(&users, &placed, Relocation::Detach);
             drop(kept);
-            Ok(true)
+            Ok(())
         })
     }
     /// The processes on `table`, with where their roots and working

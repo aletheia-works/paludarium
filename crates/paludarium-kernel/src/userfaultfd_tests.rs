@@ -1941,7 +1941,8 @@ fn get_user_pages_fails_where_a_userfaultfd_may_not_be_waited_for() {
 }
 
 /// A write to a file that has none, or whose own refuses every call, does not
-/// look at the memory: the first fault a `userfaultfd` hears of is of the
+/// look at the memory, nor does an append at what is past the largest size: the
+/// first fault a `userfaultfd` hears of is of the
 /// write to a pipe after them.
 #[test]
 fn a_write_that_a_file_refuses_leaves_the_memory_alone() {
@@ -1968,6 +1969,15 @@ fn a_write_that_a_file_refuses_leaves_the_memory_alone() {
         f.ret(283, &[1, 0]),
         f.ret(434, &[pid, 0]),
     ];
+    // Two bytes short of the largest size, and a vector of those two and one
+    // more in the area.
+    f.mem.write(GuestAddr(DATA + 0x4000), b"/end\0").unwrap();
+    let end = f.ret(2, &[DATA + 0x4000, 0o2102, 0o600]);
+    assert_eq!(f.ret(77, &[end, i64::MAX as u64 - 2]), 0);
+    for (n, word) in [DATA, 2, AREA, 1].into_iter().enumerate() {
+        let at = GuestAddr(DATA + 0x4000 + 8 * n as u64);
+        f.mem.write(at, &word.to_le_bytes()).unwrap();
+    }
     let fd = f.ready(NONBLOCK, 0);
     assert_eq!(f.register(fd, AREA, 2 * PAGE), 0);
     assert_eq!(f.ret(PIPE2, &[ARG, 0]), 0);
@@ -1975,15 +1985,16 @@ fn a_write_that_a_file_refuses_leaves_the_memory_alone() {
     let first = std::sync::atomic::AtomicU64::new(0);
     let main = |kernel: &mut Kernel, thread: &mut Thread, mem: &AddressSpace| {
         let mut results = Vec::new();
-        for (file, at) in kinds
-            .iter()
-            .map(|&k| (k, AREA))
-            .chain([(writer, AREA + PAGE)])
-        {
-            thread.cpu.gpr[reg::RAX] = WRITE;
+        let writev = (20, end, DATA + 0x4000, 2);
+        for (call, file, at, count) in kinds.iter().map(|&k| (WRITE, k, AREA, 8)).chain([
+            writev,
+            writev,
+            (WRITE, writer, AREA + PAGE, 8),
+        ]) {
+            thread.cpu.gpr[reg::RAX] = call;
             thread.cpu.gpr[reg::RDI] = file;
             thread.cpu.gpr[reg::RSI] = at;
-            thread.cpu.gpr[reg::RDX] = 8;
+            thread.cpu.gpr[reg::RDX] = count;
             let reason = ExitReason::Syscall {
                 rip: GuestAddr(0x1000),
             };
@@ -2001,7 +2012,9 @@ fn a_write_that_a_file_refuses_leaves_the_memory_alone() {
     });
     assert_eq!(first.into_inner(), AREA + PAGE);
     let none = errno(Errno::EINVAL);
-    assert_eq!(results, [none, none, none, none, none, 8]);
+    // The first append took the position to the last one, which the second's
+    // end would pass.
+    assert_eq!(results, [none, none, none, none, none, 2, none, 8]);
 }
 
 /// A copy that waits goes on once the context is closed, as its page is no

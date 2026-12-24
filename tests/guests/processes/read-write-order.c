@@ -1,8 +1,9 @@
 /* The order in which read, write, pread64 and pwrite64 look at the access
    mode, whether the file has the operation, the range, the count and the
    position, for each kind of file, which calls /proc/self/io counts,
-   whether a file that refuses a call looks at its memory, and what each call
-   gives at the last positions. Run as root. */
+   whether a file that refuses a call looks at its memory, what each call gives
+   at the last positions, and whether a file without the operation refuses an
+   empty vector. Run as root. */
 #define _GNU_SOURCE
 #include <errno.h>
 #include <fcntl.h>
@@ -198,12 +199,33 @@ static void watched(const char *name, int call, int fd) {
         return;
     }
     pthread_create(&thread, NULL, watcher, &watch);
-    long result = made(call, fd, (uintptr_t)at, 8, 0);
+    long result;
+    if (call < 4) {
+        result = made(call, fd, (uintptr_t)at, 8, 0);
+    } else {
+        /* More than what is left of the largest size, only the end of it here. */
+        struct iovec vector[2] = {{page, 2}, {at, 1}};
+        result = syscall(SYS_writev, fd, vector, 2L);
+        if (result < 0) result = -errno;
+    }
     (void)*(volatile char *)(at + 4096);
     pthread_join(thread, NULL);
     close(watch.fd);
     munmap(at, 8192);
-    printf("%s %s: %ld, page %ld first\n", name, names[call], result, watch.first);
+    printf("%s %s: %ld, page %ld first\n", name, call < 4 ? names[call] : "writev", result, watch.first);
+}
+/* The vectored calls with an empty buffer, with none, and with a vector that is
+   not there. */
+static void vectors(const char *name, int fd) {
+    static const long all[] = {SYS_readv, SYS_writev, SYS_preadv, SYS_pwritev};
+    struct iovec empty = {page, 0};
+    printf("%s vectors:", name);
+    for (int call = 0; call < 4; call++)
+        for (int n = 0; n < 3; n++) {
+            long result = syscall(all[call], fd, n < 2 ? (long)&empty : 8L, (long)(n != 1), 0L, 0L);
+            printf(" %ld", result < 0 ? -(long)errno : result);
+        }
+    printf("\n");
 }
 
 /* Two bytes short of the largest size, so that the first append takes a part
@@ -299,6 +321,25 @@ int main(void) {
         int fd = ended[kind].open(O_RDWR);
         if (fd < 0) fd = ended[kind].open(O_RDONLY);
         last(ended[kind].name, fd);
+        close(fd);
+    }
+    for (int full = 0; full < 2; full++) {
+        int fd = appended(O_RDWR);
+        if (full && write(fd, page, 2) != 2) printf("append: %d\n", errno);
+        watched(full ? "full" : "append", 4, fd);
+        close(fd);
+    }
+    static const struct kind plain[] = {
+        {"clear", clear}, {"loginuid", loginuid}, {"uptime", uptime}, {"pagemap", pagemap}, {"namespace", namespace},
+        {"directory", processes}, {"sysfs", sysfs}, {"inotify", watches}, {"eventfd", counter}, {"fanotify", group},
+        {"userfaultfd", fault}, {"null", null},
+    };
+    const int others = sizeof refused / sizeof *refused;
+    for (int kind = 0; kind < others + (int)(sizeof plain / sizeof *plain); kind++) {
+        const struct kind *one = kind < others ? &refused[kind] : &plain[kind - others];
+        int fd = one->open(O_RDWR);
+        if (fd < 0) fd = one->open(O_RDONLY);
+        vectors(one->name, fd);
         close(fd);
     }
     /* Nothing above stays open but the listener's one. */

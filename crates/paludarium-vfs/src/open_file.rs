@@ -12,6 +12,12 @@ impl Drop for MemFile {
     }
 }
 impl FileHandle for MemFile {
+    /// By its size too, as an append goes there.
+    fn far(&self) -> bool {
+        const NEAR: u64 = paludarium_host::NEAR;
+        let s = lock(&self.state);
+        s.0 > NEAR || matches!(&lock(&self.node).kind, Kind::File(c) if c.len() > NEAR)
+    }
     fn as_any(&self) -> Option<&dyn std::any::Any> {
         Some(self)
     }

@@ -5801,6 +5801,19 @@ fn verified(
     }
     Ok(())
 }
+/// [`verified`] for a write at the file's position.
+pub(crate) fn verified_write(file: &Arc<dyn FileHandle>, at: u64, count: u64) -> Result<(), Errno> {
+    verified(file, true, at, count, far_position(file))
+}
+/// The file's position, if it has one and it is where the end of a write
+/// may pass the largest.
+fn far_position(file: &Arc<dyn FileHandle>) -> Option<u64> {
+    if file.far() {
+        file.seek(0, 1).ok()
+    } else {
+        None
+    }
+}
 /// Whether `count` bytes from `offset` are positions `file` can have, as
 /// Linux's `rw_verify_area` asks before every read and write: an end past the
 /// largest is `EINVAL`. A file of unsigned offsets takes a negative position,
@@ -6027,9 +6040,8 @@ fn request(
 }
 /// [`request`] once [`area`] has passed.
 fn amount(file: &Arc<dyn FileHandle>, count: u64, offset: u64, read: bool) -> Result<usize, Errno> {
-    let len = usize::try_from(count)
-        .map_err(|_| Errno::EINVAL)?
-        .min(MAX_RW_COUNT);
+    // Cut first, as the count may not fit a `usize` (wasm32).
+    let len = usize::try_from(count.min(MAX_RW_COUNT as u64)).map_err(|_| Errno::EINVAL)?;
     if !read {
         return Ok(len);
     }
@@ -7264,11 +7276,21 @@ fn written_from<'s>(
         socket.check_datagram_send(len)?;
     }
     crate::netlink::check_write(c, file, len)?;
+    let appends =
+        flags & RWF_APPEND != 0 || (file.flags() & O_APPEND != 0 && flags & RWF_NOAPPEND == 0);
+    let len = if appends && len > 0 && file.far() {
+        below_the_end(file, len)?
+    } else {
+        len
+    };
     let mut take = len;
-    if !segments
-        .iter()
-        .all(|&(base, length)| c.mem.check_read(GuestAddr(base), length).is_ok())
-    {
+    let mut left = len;
+    // Only what is taken: even a check of the rest may wait (`userfaultfd`).
+    if !segments.iter().all(|&(base, length)| {
+        let here = length.min(left);
+        left -= here;
+        c.mem.check_read(GuestAddr(base), here).is_ok()
+    }) {
         let faulted = |c: &Context<'_>| {
             segments
                 .iter()
@@ -7333,8 +7355,6 @@ fn written_from<'s>(
             if !copies_in_part(file, &stat) {
                 return Err(faulted(c));
             }
-            let appends = flags & RWF_APPEND != 0
-                || (file.flags() & O_APPEND != 0 && flags & RWF_NOAPPEND == 0);
             let start = if appends {
                 None
             } else {
@@ -7373,6 +7393,18 @@ fn written_from<'s>(
         len: take,
         lock: file.write_lock(),
     })
+}
+/// How much of a `len`-byte append to a regular file fits below the largest
+/// size, `EFBIG` when nothing does; all of it for any other file.
+fn below_the_end(file: &Arc<dyn FileHandle>, len: usize) -> Result<usize, Errno> {
+    let stat = file.stat()?;
+    if stat.mode & S_IFMT != S_IFREG || made_by_kernel(file) {
+        return Ok(len);
+    }
+    match (i64::MAX as u64).saturating_sub(stat.size) {
+        0 => Err(Errno(27)), // EFBIG
+        room => Ok(len.min(usize::try_from(room).unwrap_or(usize::MAX))),
+    }
 }
 /// The most bytes of a write gathered at once where the file takes them a
 /// piece at a time, as Linux copies a page or a folio at a time: a write
@@ -8104,7 +8136,7 @@ fn readv(c: &mut Context<'_>, a: [u64; 6], flags: u32) -> Result<u64, Errno> {
     if !file.opened_to_read() {
         return Err(Errno::EBADF);
     }
-    if cannot_read_or_write(&file) {
+    if !file.operations().has(false) {
         return Err(Errno::EINVAL);
     }
     if let Some(instance) = crate::inotify::of(&file) {
@@ -8239,7 +8271,7 @@ fn writev(c: &mut Context<'_>, a: [u64; 6], flags: u32) -> Result<u64, Errno> {
     if !file.opened_to_write() {
         return Err(Errno::EBADF);
     }
-    if cannot_write(&file) {
+    if !file.operations().has(true) {
         return Err(Errno::EINVAL);
     }
     if crate::sockets::pipe(&file).is_some() {
@@ -8293,24 +8325,19 @@ fn writev(c: &mut Context<'_>, a: [u64; 6], flags: u32) -> Result<u64, Errno> {
     }
     let segments = iovecs_checked(c.mem, a[1], a[2], |_, _| Ok(()))?;
     let total = segments.iter().map(|(_, length)| length).sum::<usize>();
-    if total > 0
-        && let Ok(position) = file.seek(0, 1)
-    {
+    if total == 0 {
+        return Ok(0);
+    }
+    if let Some(position) = far_position(&file) {
         area(&file, total as u64, position)?;
     }
     if !has_write_iter(&*file) {
-        if total == 0 {
-            return Ok(0);
-        }
         if flags & !RWF_HIPRI != 0 {
             return Err(Errno::EOPNOTSUPP);
         }
         return write_buffers(c, &file, &segments, None);
     }
     let bytes = written_from(c, &file, &segments, total, None, flags)?;
-    if bytes.is_empty() && flags != 0 {
-        return Ok(0);
-    }
     let flags = rw_flags(&file, flags, true)?;
     // An RWF_APPEND write starts at the end and leaves the position after
     // what it wrote, as the kiocb's position goes back to the file's. As in
@@ -8373,7 +8400,7 @@ fn positioned_vector(
     flags: u32,
 ) -> Result<u64, Errno> {
     let file = positioned(c, a[0], a[3], write)?;
-    if write && cannot_write(&file) {
+    if !file.operations().has(write) {
         return Err(Errno::EINVAL);
     }
     let segments = iovecs_checked(c.mem, a[1], a[2], |_, _| Ok(()))?;
@@ -9933,8 +9960,12 @@ pub(crate) fn run(c: &mut Context<'_>, n: u64, a: [u64; 6]) -> Result<u64, Errno
                 if !opened {
                     return Err(Errno::EBADF);
                 }
-                position = d.file.seek(0, 1).ok();
-                verified(&d.file, n == 1, a[1], a[2], position)?;
+                if n == 0 {
+                    position = d.file.seek(0, 1).ok();
+                    verified(&d.file, false, a[1], a[2], position)?;
+                } else {
+                    verified_write(&d.file, a[1], a[2])?;
+                }
                 // No bytes are nothing to receive (Linux's `sock_read_iter`).
                 if n == 0 && requested == 0 && crate::sockets::is_socket(&d.file) {
                     return Ok(0);
@@ -11972,7 +12003,13 @@ pub(crate) struct StandardFile {
     /// Its `f_pos_lock`, which only a regular file or a directory takes
     /// ([`FileHandle::position_lock`]).
     position_lock: Mutex<()>,
+    /// Whether the stream was given with a position beyond
+    /// [`paludarium_host::NEAR`], looked at once ([`FileHandle::far`]).
+    begins_far: std::sync::OnceLock<bool>,
 }
+/// Whether a seek has ever taken a standard stream beyond
+/// [`paludarium_host::NEAR`]: one for all, as they may be the same host's file.
+static STREAM_FAR: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 /// `O_DIRECT`.
 pub(crate) const O_DIRECT: u32 = 0o40000;
 /// `O_NOTIFICATION_PIPE`, which is `O_EXCL`.
@@ -12093,6 +12130,7 @@ impl StandardFile {
             terminal: std::sync::atomic::AtomicBool::new(false),
             kind: std::sync::OnceLock::new(),
             position_lock: Mutex::default(),
+            begins_far: std::sync::OnceLock::new(),
         }
     }
     /// The host's stream this is.
@@ -12330,7 +12368,18 @@ impl FileHandle for StandardFile {
         if !self.positioned() {
             return Err(Errno::ESPIPE);
         }
-        self.host.stream_seek(self.stream(), o, w)
+        let sought = self.host.stream_seek(self.stream(), o, w)?;
+        if sought > paludarium_host::NEAR {
+            STREAM_FAR.store(true, Ordering::SeqCst);
+        }
+        Ok(sought)
+    }
+    fn far(&self) -> bool {
+        self.positioned()
+            && (STREAM_FAR.load(Ordering::SeqCst)
+                || *self
+                    .begins_far
+                    .get_or_init(|| self.seek(0, 1).is_ok_and(|at| at > paludarium_host::NEAR)))
     }
     fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<usize, Errno> {
         if self.channel != 0 || !self.positioned() {

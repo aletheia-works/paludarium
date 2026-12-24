@@ -2278,8 +2278,23 @@ fn write_stdio(c: &mut Context<'_>, a: [u64; 6]) -> Outcome {
         2 => |h, b| h.write_stderr(b),
         _ => return err(Errno::EBADF),
     };
-    // The whole range, before the count is cut, as for any other file.
-    if let Err(e) = crate::sockets::access_ok_u64(buf, a[2]) {
+    let shared = c.files.shared_description(fd);
+    // A regular file behind the stream keeps its position whole through
+    // the write's pieces, as [`crate::files::dispatch`] does for other files.
+    let _position = shared
+        .as_deref()
+        .and_then(|file| file.position_lock())
+        .map(|lock| {
+            lock.lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+        });
+    // The whole range, before the count is cut, and the position, as for any
+    // other file.
+    let checked = c
+        .files
+        .descriptor(fd)
+        .and_then(|d| crate::files::verified_write(&d.file, buf, a[2]));
+    if let Err(e) = checked {
         return err(e);
     }
     // With O_NONBLOCK, no room on the host is EAGAIN (an empty write still
@@ -2291,16 +2306,6 @@ fn write_stdio(c: &mut Context<'_>, a: [u64; 6]) -> Outcome {
     {
         return err(Errno::EAGAIN);
     }
-    // A regular file behind the stream keeps its position whole through
-    // the write's pieces, as [`crate::files::dispatch`] does for other files.
-    let shared = c.files.shared_description(fd);
-    let _position = shared
-        .as_deref()
-        .and_then(|file| file.position_lock())
-        .map(|lock| {
-            lock.lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-        });
     let mut done: u64 = 0;
     let mut chunk = vec![0u8; WRITE_CHUNK.min(usize::try_from(count).unwrap_or(WRITE_CHUNK))];
     while done < count {

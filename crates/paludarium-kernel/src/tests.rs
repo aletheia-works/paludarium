@@ -11031,6 +11031,66 @@ mod io_uring {
         assert_eq!(f.host.stdout(), b"shown");
     }
 
+    /// The original stdout with a regular file behind it asks for the position
+    /// before the memory too, and the refused write does not count.
+    #[test]
+    fn a_write_to_the_original_output_asks_for_the_last_position() {
+        const FAR: u64 = i64::MAX as u64 - 3;
+        let mut f = fixture();
+        f.host.make_regular(paludarium_host::StreamId::Stdout);
+        let copy = f.ret(32, &[1]);
+        assert_eq!(f.ret(1, &[1, DATA, 5]), 5);
+        assert_eq!(f.ret(8, &[1, FAR, 0]), FAR);
+        for fd in [1, copy] {
+            let before = f.kernel.group.io(None).syscw;
+            for at in [0, DATA] {
+                assert_eq!(f.ret(1, &[fd, at, 4]), errno(Errno::EINVAL), "{fd}");
+            }
+            assert_eq!(f.kernel.group.io(None).syscw, before, "{fd}");
+            assert_eq!(f.ret(1, &[fd, 0, 3]), errno(Errno::EFAULT), "{fd}");
+            assert_eq!(f.kernel.group.io(None).syscw, before + 1, "{fd}");
+        }
+    }
+
+    /// `readv`, `writev`, `preadv` and `pwritev` ask whether the file has the
+    /// operation before the vector, and before whether it is empty; a file whose
+    /// own operation refuses every call is not asked for no bytes.
+    #[test]
+    fn a_vector_for_a_file_without_the_operation_is_refused_when_empty() {
+        let mut f = fixture();
+        let (none, fault) = (errno(Errno::EINVAL), errno(Errno::EFAULT));
+        let epoll = f.ret(291, &[0]);
+        let timer = f.ret(283, &[1, 2048]);
+        let (path, empty, attributes) = (DATA + 0x100, DATA + 0x200, DATA + 0x300);
+        f.mem
+            .write(GuestAddr(path), b"/proc/self/clear_refs\0")
+            .unwrap();
+        let clear = f.ret(2, &[path, 2, 0]);
+        for (n, word) in [2u32, 4, 4, 1].into_iter().enumerate() {
+            f.mem
+                .write(GuestAddr(attributes + 4 * n as u64), &word.to_le_bytes())
+                .unwrap();
+        }
+        let map = f.ret(321, &[0, attributes, 128]);
+        f.mem.write(GuestAddr(empty), &[0; 16]).unwrap();
+        for (name, call, fd, nothing, bad) in [
+            ("epoll", 19, epoll, none, none),
+            ("epoll", 20, epoll, none, none),
+            ("timer", 19, timer, 0, fault),
+            ("timer", 20, timer, none, none),
+            ("clear_refs", 19, clear, none, none),
+            ("clear_refs", 295, clear, none, none),
+            ("clear_refs", 20, clear, 0, fault),
+            ("clear_refs", 296, clear, 0, fault),
+            ("map", 19, map, 0, fault),
+            ("map", 20, map, 0, fault),
+        ] {
+            assert_eq!(f.ret(call, &[fd, empty, 1, 0]), nothing, "{name} {call}");
+            assert_eq!(f.ret(call, &[fd, empty, 0, 0]), nothing, "{name} {call}");
+            assert_eq!(f.ret(call, &[fd, 8, 1, 0]), bad, "{name} {call} bad");
+        }
+    }
+
     /// An end past the largest position is `EINVAL` for every read and write of
     /// a file with positions, one of `/proc` too, and only the vectored calls
     /// count it. The rows are Linux 7.4's.

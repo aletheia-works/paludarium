@@ -2126,7 +2126,7 @@ still follow 7.0 and are moving to master
   before them pass, any other mount on or a move of the generated `/proc` or
   `/dev` (or a file in them, but for `/dev/shm`, the names root made in
   `/dev` and what is below these),
-  a remount of `/dev/mqueue` (in progress; Linux 7.4 takes it),
+  a remount or `fspick` of `/dev/mqueue` (in progress; Linux 7.4 takes them),
   `pidns` on a new proc file system, `open_tree`'s copy
   of a link itself in `/proc` or `/dev`
   (`AT_SYMLINK_NOFOLLOW`), and a namespace with `/proc` or `/dev` as its
@@ -2144,18 +2144,8 @@ still follow 7.0 and are moving to master
   `/dev` (`/dev/fd/.`), where Linux tells those of the mount it was opened on
   (in progress). A context `fspick` gives cannot reconfigure (`EINVAL`) once
   the mount it was picked at is unmounted, though its superblock is mounted
-  elsewhere, where Linux's holds the superblock itself (in progress). A
-  remount of a device's name with a slash after it (`/dev/pts/ptmx/`) is
-  `ENOENT`, where Linux gives `ENOTDIR` (in progress). By a
-  symbolic link of another file system to `/proc`, `/dev` or a file there, a
-  remount is `ENOENT`, where Linux remounts what the link leads to, or gives
-  `EINVAL` for a file that is no mount's root; an open with `O_CREAT` of such
-  a link is `EROFS` on a read-only mount, where Linux opens the file that is
-  there and gives `EEXIST` with `O_EXCL`, and `ENOENT` of a name that is not in
-  a writable `/dev/pts`, where Linux gives `EACCES` (in progress). Not
-  supported either are `fspick` of `/proc` or `/dev`
-  (but for `/dev/pts`), and an
-  idmapped mount (`mount_setattr`'s and `open_tree_attr`'s
+  elsewhere, where Linux's holds the superblock itself (in progress). Not
+  supported either is an idmapped mount (`mount_setattr`'s and `open_tree_attr`'s
   `MOUNT_ATTR_IDMAP`, after the checks of its user namespace's descriptor).
   The differential test of `FSMOUNT_NAMESPACE`, new in Linux master, runs on
   the latest kernel alone ([The latest

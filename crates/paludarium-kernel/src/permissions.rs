@@ -717,13 +717,15 @@ pub(crate) fn search(
 /// file it opens, as its access mode and `O_TRUNC` ask, or writing and
 /// searching the directory a new file goes into. Returns that directory's
 /// status when the call creates the file, which then takes the thread's
-/// owner ([`own`]).
+/// owner ([`own`]). `looked_up` is a path the call has looked up already, as
+/// this open follows it, with the file there, if any.
 pub(crate) fn open(
     files: &Files,
     creds: &Credentials,
     dir: u64,
     raw: &[u8],
     flags: u32,
+    looked_up: Option<(&[u8], Option<FileStat>)>,
 ) -> Result<Option<FileStat>, Errno> {
     const O_CREAT: u32 = 0o100;
     const O_EXCL: u32 = 0o200;
@@ -751,10 +753,11 @@ pub(crate) fn open(
     // it opens.
     if flags & O_PATH == 0
         && let Ok(path) = files.path(dir, raw.to_vec())
-        && files
-            .fs()
-            .metadata(&path, follow)
-            .is_ok_and(|stat| matches!(stat.mode & TYPE, 0o020000 | 0o060000))
+        && match looked_up {
+            Some((known, file)) if known == path => file,
+            _ => files.fs().metadata(&path, follow).ok(),
+        }
+        .is_some_and(|stat| matches!(stat.mode & TYPE, 0o020000 | 0o060000))
         && crate::files::mount_says(files, &path, crate::files::ST_NODEV)
     {
         return Err(Errno::EACCES);

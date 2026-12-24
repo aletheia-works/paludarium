@@ -1330,8 +1330,11 @@ impl Files {
     }
     /// Records that the walk to `path` followed `links` links.
     fn used_links(&self, path: &[u8], links: usize) {
+        let mut counts = self.link_counts.borrow_mut();
+        // A call that walks there again (`mount`) counts its links anew.
+        counts.retain(|(p, _)| p != path);
         if links > 0 {
-            self.link_counts.borrow_mut().push((path.to_vec(), links));
+            counts.push((path.to_vec(), links));
         }
     }
     /// Forgets the paths the last call read ([`Self::jumped`]).
@@ -2478,7 +2481,7 @@ impl Files {
         if crate::permissions::delete(self, creds, AT_FDCWD, b"core", false).is_ok() {
             let _ = self.fs().unlink(&path, false);
         }
-        let parent = crate::permissions::open(self, creds, AT_FDCWD, b"core", FLAGS)?;
+        let parent = crate::permissions::open(self, creds, AT_FDCWD, b"core", FLAGS, None)?;
         let file = self.fs().open(&path, FLAGS, 0o600 & !self.umask())?;
         if let Some(parent) = parent {
             crate::permissions::own(self, creds, &path, false, &parent);
@@ -3438,6 +3441,28 @@ fn lookup_named(c: &Context<'_>, dir: u64, raw: Vec<u8>, follow: bool) -> Result
     crate::permissions::search(c.files, credentials, dir, &raw, follow)?;
     Ok(p)
 }
+/// [`lookup_named`], going on at the file of `/proc` or `/dev` that a
+/// symbolic link leads to ([`linked_generated_path`]), and `ENOTDIR` for one
+/// that is no directory with a slash after its name.
+fn lookup_mount(c: &Context<'_>, dir: u64, raw: Vec<u8>, follow: bool) -> Result<Vec<u8>, Errno> {
+    let p = lookup_named(c, dir, raw, follow)?;
+    let name = crate::permissions::trimmed(&p);
+    if !Generated::of(name).kernels() {
+        return linked_generated_path(c, p, follow);
+    }
+    if name.len() < p.len()
+        && let Ok(Some((stat, ..))) = generated_stat(c, name, true)
+    {
+        if stat.mode & 0o170000 != 0o040000 {
+            return Err(Errno::ENOTDIR);
+        }
+        // `/dev/fd/` is the directory the link leads to.
+        if crate::devices::entry(name).is_some() {
+            return Ok(dev_followed(name, true));
+        }
+    }
+    Ok(p)
+}
 /// The target of `mount` or `umount2` at `ptr`, as `user_path_at` finds it
 /// (search permission on the way, then the file; its last link followed
 /// with `follow`, as `LOOKUP_FOLLOW`): its resolved path from the machine's
@@ -3858,7 +3883,7 @@ fn place_at(c: &Context<'_>, dir: u64, raw: Vec<u8>, follow: bool) -> Result<Vec
         let d = c.files.descriptor(dir)?;
         return place_at(c, (-100i32) as u64, d.shown.unwrap_or(d.path), false);
     }
-    let p = lookup_named(c, dir, raw, follow)?;
+    let p = lookup_mount(c, dir, raw, follow)?;
     Ok(match followed(c, &p, follow)? {
         Some(Followed::Path { path, .. }) => path,
         Some(Followed::File(d)) => d.path,
@@ -4161,7 +4186,7 @@ fn mount_path_in(
     raw: Vec<u8>,
     follow: bool,
 ) -> Result<Option<Vec<u8>>, Errno> {
-    let p = lookup_named(c, dir, raw, follow)?;
+    let p = lookup_mount(c, dir, raw, follow)?;
     let p = match descriptor_shown(c, &p, follow)? {
         Some(shown) => shown,
         None => match followed(c, &p, follow)? {
@@ -4176,6 +4201,11 @@ fn mount_path_in(
         return Ok(Some(place));
     }
     if generated(&p) || paludarium_vfs::normalize_path(&p).is_ok_and(|p| Generated::of(&p).root()) {
+        // A name that is not there is no file of the kernel's.
+        let name = crate::permissions::trimmed(&p);
+        if Generated::of(name).kernels() {
+            generated_stat(c, name, follow)?.ok_or(Errno::ENOENT)?;
+        }
         return Ok(None);
     }
     c.files.fs().metadata(&p, follow)?;
@@ -12412,6 +12442,11 @@ pub(crate) fn open_with(
     if asked & 0o20000000 != 0 && (asked & O_TMPFILE_MASK != 0o20200000 || asked & 3 == 0) {
         return Err(Errno::EINVAL);
     }
+    // No directory is made of a name, whatever the path.
+    const DIRECTORY_MADE: u32 = 0o200000 | 0o100;
+    if path_flags(asked) & DIRECTORY_MADE == DIRECTORY_MADE {
+        return Err(Errno::EINVAL);
+    }
     let flags = flags & !u64::from(O_EMPTYPATH);
     if raw.is_empty() && asked & O_EMPTYPATH != 0 {
         return open_empty(c, dir, asked, mode, resolve, reserve);
@@ -12493,9 +12528,25 @@ pub(crate) fn open_with(
         None => (p, None),
     };
     REOPENED.set(None);
+    // An open that may make the file, by a symbolic link into `/proc` or
+    // `/dev`: the rest of the open takes the path the walk reached.
+    let (reached, missing) = if resolve == 0 && flags & 0o100 != 0 && shown.is_none() {
+        creating_through_link(c, dir, &raw, &p, flags & O_NOFOLLOW == 0 && !excl)?
+    } else {
+        (None, false)
+    };
     // The walk of `openat2` with `RESOLVE_*` flags, which ends at a path
     // the rest of the open takes as it is.
-    let (dir, raw, p) = if resolve == 0 {
+    let (dir, raw, p) = if let Some(reached) = reached {
+        let p = match generated_place(c, &reached, flags & O_NOFOLLOW == 0 && !excl) {
+            Some((file, place)) => {
+                shown = Some(place);
+                file
+            }
+            None => reached,
+        };
+        ((-100i32) as u64, p.clone(), p)
+    } else if resolve == 0 {
         (dir, raw, p)
     } else {
         // Its end, a place too, leads to the generated file as above.
@@ -12521,33 +12572,22 @@ pub(crate) fn open_with(
     let credentials = &c.process.credentials;
     let opened = match crate::bpf_fs::lookup(c, &p)
         .and_then(|()| made.map_or(Ok(()), Err))
-        .and_then(|()| create_in_sticky(c, &p, flags))
         .and_then(|()| {
-            if regular {
-                only_regular(c, dir, &raw, &p, flags)
+            if missing {
+                Ok(Some(None))
             } else {
-                Ok(())
+                create_in_sticky(c, &p, flags).map(|file| file.map(Some))
             }
         })
-        .and_then(|()| crate::permissions::open(c.files, credentials, dir, &raw, flags))
-        .and_then(|created| {
-            // `file_get_write_access`, once it may be opened: of a regular
-            // file, which in the kernel's own mounts `/proc` alone has; the
-            // open itself tells of a name that is not there and of a link it
-            // may not follow (`ELOOP`).
-            if flags & O_PATH == 0
-                && opens_to_write(flags)
-                && in_proc(&p)
-                && let Ok(Some((stat, ..))) = generated_stat(c, &p, flags & O_NOFOLLOW == 0)
-                && stat.mode & 0o170000 == 0o100000
-            {
-                // Before either, it is no directory.
-                if flags & O_DIRECTORY != 0 {
-                    return Err(Errno::ENOTDIR);
-                }
-                generated_may_open(c, &p, &stat, flags)?;
-                crate::permissions::want_write(c.files, &p, true)?;
+        .and_then(|found| {
+            if regular {
+                only_regular(c, dir, &raw, &p, flags)?;
             }
+            Ok(found.map(|file| (&p[..], file)))
+        })
+        .and_then(|found| crate::permissions::open(c.files, credentials, dir, &raw, flags, found))
+        .and_then(|created| {
+            may_write_generated(c, &p, flags)?;
             Ok(created)
         }) {
         Ok(created) => landlock_before_open(c, &p, flags).and_then(|landlock| {
@@ -12633,6 +12673,51 @@ pub(crate) fn open_with(
         }
     }
 }
+/// Where an `O_CREAT` open of `raw` from `dir`, at `p`, goes on when a
+/// symbolic link on the way, or the last one with `follow`, leads into
+/// `/proc` or `/dev` ([`through_generated_links`]): none for any other path,
+/// with whether the walk found that no file is there. A name with a trailing
+/// slash keeps it and is not followed, as the open refuses it first.
+fn creating_through_link(
+    c: &Context<'_>,
+    dir: u64,
+    raw: &[u8],
+    p: &[u8],
+    follow: bool,
+) -> Result<(Option<Vec<u8>>, bool), Errno> {
+    let fs = c.files.fs();
+    // Under another root no link leads there.
+    if Generated::of(p).kernels() || fs.root() != b"/" {
+        return Ok((None, false));
+    }
+    let slash = raw.ends_with(b"/");
+    let name = if slash {
+        crate::permissions::trimmed(p)
+    } else {
+        p
+    };
+    let follow = follow && !slash;
+    // One walk tells for nearly every path. It fails at a link to a file of
+    // the kernel's, and ends in `/proc` or `/dev` where the file system has
+    // the directories they are mounted on.
+    if let Some((end, there)) = fs.walk_end(name, follow)
+        && !Generated::of(&end).mounted()
+    {
+        return Ok((None, !there && !slash));
+    }
+    let Some(mut reached) = through_generated_links(c, name, follow)? else {
+        return Ok((None, false));
+    };
+    // The way there is searched and its links are checked as the caller
+    // wrote them; the rest of the open sees only where it ended.
+    let credentials = &c.process.credentials;
+    crate::permissions::may_follow_links(c.files, credentials, dir, raw, follow)?;
+    crate::permissions::search(c.files, credentials, dir, raw, follow)?;
+    if slash {
+        reached.push(b'/');
+    }
+    Ok((Some(reached), false))
+}
 /// An open of an empty path with `O_EMPTYPATH`: of the file the descriptor
 /// `dir` holds itself, or of the working directory, as since Linux's
 /// 31cf44efa6df (`LOOKUP_EMPTY`). The walk has no name to look up, so what
@@ -12698,12 +12783,13 @@ fn only_regular(c: &Context<'_>, dir: u64, raw: &[u8], p: &[u8], flags: u32) -> 
 /// `O_EXCL` the file is `EEXIST` first, which the open finds, as it finds a
 /// directory's `EISDIR` and the `ELOOP` of a symbolic link not followed.
 /// The kernel's own files are in no sticky directory but `/dev/mqueue`.
-fn create_in_sticky(c: &Context<'_>, p: &[u8], flags: u32) -> Result<(), Errno> {
+/// Returns the file at `p` itself where it looked it up.
+fn create_in_sticky(c: &Context<'_>, p: &[u8], flags: u32) -> Result<Option<FileStat>, Errno> {
     const O_CREAT: u32 = 0o100;
     const O_EXCL: u32 = 0o200;
     const O_NOFOLLOW: u32 = 0o400000;
     if flags & (O_CREAT | O_EXCL) != O_CREAT {
-        return Ok(());
+        return Ok(None);
     }
     let credentials = &c.process.credentials;
     let protected = c.processes.sysctls.protected_creates();
@@ -12711,19 +12797,22 @@ fn create_in_sticky(c: &Context<'_>, p: &[u8], flags: u32) -> Result<(), Errno> 
         crate::permissions::may_create_in_sticky(credentials, protected, parent, file)
     };
     // A walk that fails, the open reports.
+    let named = p;
     let Ok(p) = through_magic_links(c, p.to_vec()) else {
-        return Ok(());
+        return Ok(None);
     };
     if let Some(name) = queue_name(&p) {
         return match crate::mqueue::mounted_stat(c, &name) {
             Ok(file) => check(&crate::mqueue::mounted_root_stat(c), &file),
             Err(_) => Ok(()),
-        };
+        }
+        .map(|()| None);
     }
     let fs = c.files.fs();
     let Ok(file) = fs.metadata(&p, flags & O_NOFOLLOW == 0) else {
-        return Ok(());
+        return Ok(None);
     };
+    let found = (p == named).then_some(file);
     let unprotected = match file.mode & 0o170000 {
         0o040000 | 0o120000 => true,
         0o100000 => protected.regular == 0,
@@ -12731,10 +12820,10 @@ fn create_in_sticky(c: &Context<'_>, p: &[u8], flags: u32) -> Result<(), Errno> 
         _ => false,
     };
     if unprotected {
-        return Ok(());
+        return Ok(found);
     }
     let Some(target) = resolved(c.files, &p).filter(|target| !generated(target)) else {
-        return Ok(());
+        return Ok(found);
     };
     let parent = match target.iter().rposition(|&b| b == b'/') {
         Some(0) | None => b"/".as_slice(),
@@ -12744,6 +12833,7 @@ fn create_in_sticky(c: &Context<'_>, p: &[u8], flags: u32) -> Result<(), Errno> 
         Ok(parent) => check(&parent, &file),
         Err(_) => Ok(()),
     }
+    .map(|()| found)
 }
 /// An open of `end`, a directory of a task that is gone that the walk
 /// holds, as Linux's `do_open` makes it: `EISDIR` to create or write, and,
@@ -13867,6 +13957,7 @@ fn open_path(
             // A link on the way to a file the kernel generates.
             Err(e) => {
                 let target = generated_target(c, p, flags & O_NOFOLLOW == 0, e)?;
+                may_write_generated(c, &target, flags)?;
                 return open_path(c, &target, flags, mode);
             }
             Ok(file) => file,
@@ -16232,6 +16323,28 @@ fn open_mask(flags: u32) -> u32 {
 /// allows (`EISDIR`).
 pub(crate) fn opens_to_write(flags: u32) -> bool {
     open_mask(flags) & crate::permissions::MAY_WRITE != 0
+}
+/// `file_get_write_access` of an open to write of the file at `p`, once it
+/// may be opened: of a regular file, which in the kernel's own mounts
+/// `/proc` alone has, and which is no directory (`ENOTDIR`) before either.
+/// The open itself tells of a name that is not there and of a link it may
+/// not follow (`ELOOP`).
+fn may_write_generated(c: &Context<'_>, p: &[u8], flags: u32) -> Result<(), Errno> {
+    const O_NOFOLLOW: u32 = 0o400000;
+    const O_DIRECTORY: u32 = 0o200000;
+    if flags & O_PATH == 0
+        && opens_to_write(flags)
+        && in_proc(p)
+        && let Ok(Some((stat, ..))) = generated_stat(c, p, flags & O_NOFOLLOW == 0)
+        && stat.mode & 0o170000 == 0o100000
+    {
+        if flags & O_DIRECTORY != 0 {
+            return Err(Errno::ENOTDIR);
+        }
+        generated_may_open(c, p, &stat, flags)?;
+        crate::permissions::want_write(c.files, p, true)?;
+    }
+    Ok(())
 }
 /// `may_open` of the kernel's regular file at `p`, of `stat`, for an open
 /// that writes, as far as it comes before the mount's own `EROFS`: that of

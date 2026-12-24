@@ -174,6 +174,10 @@ impl MountedFs {
     }
     /// Walk components before dot-dot, and expand links in the guest namespace.
     fn resolve(&self, p: &[u8], follow: bool, missing: bool) -> Result<Vec<u8>, Errno> {
+        self.resolve_end(p, follow, missing).map(|(path, _)| path)
+    }
+    /// [`Self::resolve`], with whether the file is there.
+    fn resolve_end(&self, p: &[u8], follow: bool, missing: bool) -> Result<(Vec<u8>, bool), Errno> {
         validate(p)?;
         if p[0] != b'/' {
             return Err(Errno::ENOENT);
@@ -206,7 +210,9 @@ impl MountedFs {
             next.extend_from_slice(&part);
             let s = match self.raw_metadata(&next) {
                 Ok(s) => s,
-                Err(e) if e == Errno::ENOENT && queue.is_empty() && missing => return Ok(next),
+                Err(e) if e == Errno::ENOENT && queue.is_empty() && missing => {
+                    return Ok((next, false));
+                }
                 Err(e) => return Err(e),
             };
             if s.mode & 0o170000 == 0o120000
@@ -234,7 +240,7 @@ impl MountedFs {
         if p.last() == Some(&b'/') && self.raw_metadata(&current)?.mode & 0o170000 != 0o040000 {
             return Err(Errno::ENOTDIR);
         }
-        Ok(current)
+        Ok((current, true))
     }
 }
 /// Whether the mount point `root` is below `above`, not `above` itself.
@@ -305,6 +311,9 @@ impl HostFs for MountedFs {
     }
     fn metadata(&self, p: &[u8], follow: bool) -> Result<FileStat, Errno> {
         self.raw_metadata(&self.resolve(p, follow, false)?)
+    }
+    fn walk_end(&self, p: &[u8], follow: bool) -> Option<(Vec<u8>, bool)> {
+        self.resolve_end(p, follow, true).ok()
     }
     fn mkdir(&self, p: &[u8], m: u32) -> Result<(), Errno> {
         let p = self.resolve(p, false, true)?;

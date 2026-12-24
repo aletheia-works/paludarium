@@ -2428,7 +2428,8 @@ impl HostFs for CoherentFs {
         const O_CREAT: u32 = 0o100;
         const O_EXCL: u32 = 0o200;
         const O_DIRECTORY: u32 = 0o200000;
-        let follow = flags & O_NOFOLLOW == 0;
+        // A new name (`O_CREAT | O_EXCL`) is no link followed either.
+        let follow = flags & O_NOFOLLOW == 0 && flags & (O_CREAT | O_EXCL) != O_CREAT | O_EXCL;
         // The file the path names before the open, with its device: looked
         // up once, at the first check that needs it, and shared by those
         // after it, as nothing between them changes the file system.
@@ -2570,6 +2571,9 @@ impl HostFs for CoherentFs {
             notify.changed(&*self.inner, path, true, crate::inotify::MODIFY);
         }
         Ok(Arc::new(file))
+    }
+    fn walk_end(&self, path: &[u8], follow: bool) -> Option<(Vec<u8>, bool)> {
+        self.inner.walk_end(path, follow)
     }
     fn metadata(&self, path: &[u8], follow: bool) -> Result<FileStat, Errno> {
         let stat = self.inner.metadata(path, follow)?;

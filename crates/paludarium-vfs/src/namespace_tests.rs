@@ -2376,3 +2376,26 @@ fn a_file_of_a_file_system_without_a_mount_is_not_bound() {
     );
     assert!(fs.bind_generated(file(0), b"/tmp/f", false).is_ok());
 }
+#[test]
+fn a_walks_end_is_its_path_without_links_there_or_not() {
+    let (_, fs) = machine();
+    fs.symlink(b"m", b"/tmp/dir").unwrap();
+    fs.symlink(b"/tmp/dir/new", b"/tmp/last").unwrap();
+    fs.symlink(b"/gone/f", b"/tmp/lost").unwrap();
+    // The same with the boot mounts alone and once there is another.
+    for mounted in [false, true] {
+        if mounted {
+            fs.mount(b"/tmp/m", tmpfs(0)).unwrap();
+        }
+        let end = |path: &[u8], follow| fs.walk_end(path, follow);
+        let at = |path: &[u8], there| Some((path.to_vec(), there));
+        assert_eq!(end(b"/tmp/dir/../f", true), at(b"/tmp/f", true));
+        assert_eq!(end(b"/tmp/dir", true), at(b"/tmp/m", true));
+        assert_eq!(end(b"/tmp/dir", false), at(b"/tmp/dir", true));
+        assert_eq!(end(b"/tmp/dir/n", true), at(b"/tmp/m/n", false));
+        assert_eq!(end(b"/tmp/last", true), at(b"/tmp/m/new", false));
+        assert_eq!(end(b"/tmp/last", false), at(b"/tmp/last", true));
+        assert_eq!(end(b"/tmp/lost", true), None);
+        assert_eq!(end(b"/tmp/f/n", true), None);
+    }
+}

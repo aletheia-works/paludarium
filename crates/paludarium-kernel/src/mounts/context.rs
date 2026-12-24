@@ -285,8 +285,8 @@ fn fsopen(c: &mut Context<'_>, name: u64, flags: u64) -> Result<u64, Errno> {
 /// namespace (`EPERM`), the flags (`EINVAL`), the lookup (its last link
 /// followed unless `FSPICK_SYMLINK_NOFOLLOW`, an empty path naming `dfd`
 /// with `FSPICK_EMPTY_PATH`), then the root of a mount (`EINVAL`), whose
-/// superblock the context reconfigures. `/proc` and `/dev`, which the kernel
-/// generates, are not supported (`EOPNOTSUPP`), but for `/dev/pts`.
+/// superblock the context reconfigures. `/dev/mqueue` is not supported
+/// (`EOPNOTSUPP`).
 fn fspick(c: &mut Context<'_>, dfd: u64, ptr: u64, flags: u64) -> Result<u64, Errno> {
     let namespaces = c.group.namespaces(c.tid);
     if !may_mount(c, &namespaces.mnt) {
@@ -303,14 +303,37 @@ fn fspick(c: &mut Context<'_>, dfd: u64, ptr: u64, flags: u64) -> Result<u64, Er
         Some(found) => found,
         None if crate::files::names_node_at(
             c,
-            (dfd, raw),
+            (dfd, raw.clone()),
             (follow, empty),
             crate::devices::Entry::Pts,
         )? =>
         {
             b"/dev/pts".to_vec()
         }
-        None => return Err(Errno::EOPNOTSUPP),
+        None if crate::files::names_node_at(
+            c,
+            (dfd, raw.clone()),
+            (follow, empty),
+            crate::devices::Entry::Directory,
+        )? =>
+        {
+            b"/dev".to_vec()
+        }
+        None if crate::files::names_proc_at(c, dfd, raw.clone(), follow, empty)? => {
+            b"/proc".to_vec()
+        }
+        // The queues' file system is not supported.
+        None if crate::files::names_node_at(
+            c,
+            (dfd, raw),
+            (follow, empty),
+            crate::devices::Entry::Mqueue,
+        )? =>
+        {
+            return Err(Errno::EOPNOTSUPP);
+        }
+        // Another file the kernel generates is no mount's root.
+        None => return Err(Errno::EINVAL),
     };
     let target = c.files.namespaced().target(&found)?;
     if !target.root {
@@ -478,7 +501,9 @@ fn fsconfig(c: &mut Context<'_>, a: [u64; 6]) -> Result<u64, Errno> {
                     options: Options::Dev(options),
                     ..
                 } => options.parse(c, &key, value),
-                Purpose::Reconfigure { asked, .. } if kind == "tmpfs" => {
+                Purpose::Reconfigure { asked, .. }
+                    if kind == "tmpfs" || kind == super::DEVTMPFS =>
+                {
                     asked.parse(c, &key, value)
                 }
                 Purpose::Reconfigure { asked, proc, .. } if kind == procfs::KIND => {

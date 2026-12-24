@@ -1677,7 +1677,7 @@ paludarium は、まだ若いプロジェクトです。次のことは、今は
   proc ファイルシステムは、生成される
   `/proc` そのものにもマウントでき、`move_mount` で動かせます。それより前の Linux の
   確認を通ったあと、生成される `/proc` や `/dev`（とその中のファイル。`/dev/shm` と、root が `/dev` に作った名前と、それらの下を除く）へのほかのマウントやその移動、
-  `/dev/mqueue` のマウントし直し（実装中。Linux 7.4 は受け付けます）、
+  `/dev/mqueue` のマウントし直しと `fspick`（実装中。Linux 7.4 はどちらも受け付けます）、
   新しい proc ファイルシステムの
   `pidns`、`/proc` や `/dev` のリンク自身の `open_tree` の写し
   （`AT_SYMLINK_NOFOLLOW`）、`/proc` や `/dev` をルートにした名前空間
@@ -1693,16 +1693,9 @@ paludarium は、まだ若いプロジェクトです。次のことは、今は
   マウントのフラグを返します。Linux は、開いたときのマウントのフラグを返します（実装中）。
   `fspick` のコンテキストは、指定したマウントが外れると、同じスーパーブロックがほかの場所に
   マウントされていても設定し直せません（`EINVAL`）。Linux のものはスーパーブロックそのものを
-  持ちます（実装中）。デバイスの名前の末尾に `/` を付けた再マウント（`/dev/pts/ptmx/`）は
-  `ENOENT` です。Linux は `ENOTDIR` を返します（実装中）。ほかのファイルシステムにあって `/proc` や `/dev`、その中のファイルを指す
-  シンボリックリンクを通すと、再マウントは `ENOENT` です。Linux はリンクの先を再マウントし、
-  マウントのルートでないファイルには `EINVAL` を返します。そのリンクを `O_CREAT` で開くと、
-  読み取り専用のマウントでは `EROFS` です。Linux はすでにあるファイルを開き、`O_EXCL` があれば
-  `EEXIST` を返します。書き込める `/dev/pts` にない名前では `ENOENT` で、Linux は `EACCES` です
-  （実装中）。`EOPNOTSUPP` になるのは、ほかに
-  `/proc` や `/dev` の `fspick`（`/dev/pts` は除く）、ID を
-  マップしたマウント（`mount_setattr` と `open_tree_attr` の `MOUNT_ATTR_IDMAP`。その
-  ユーザー名前空間のディスクリプタを確かめたあと）も同じです。
+  持ちます（実装中）。ID をマップしたマウント（`mount_setattr` と `open_tree_attr` の
+  `MOUNT_ATTR_IDMAP`。そのユーザー名前空間のディスクリプタを確かめたあと）も
+  `EOPNOTSUPP` です。
   `FSMOUNT_NAMESPACE`（Linux master で新しいもの）の差分テストは、最新のカーネルでだけ動きます
   （[最新のカーネル](../design/quality#the-latest-kernel)）。一意なマウントの ID と
   名前空間の ID は、このマシンの中だけで数えます。Linux ではホストのものと共通

@@ -1850,6 +1850,18 @@ impl NamespacedFs {
         missing: bool,
         cross: bool,
     ) -> Result<Loc, Errno> {
+        self.walk_noting(entries, path, follow, missing, cross, &mut Noted::default())
+    }
+    /// [`Self::walk_keeping`], with what [`Noted`] tells of it.
+    fn walk_noting(
+        &self,
+        entries: &[Entry],
+        path: &[u8],
+        follow: bool,
+        missing: bool,
+        cross: bool,
+        noted: &mut Noted,
+    ) -> Result<Loc, Errno> {
         validate(path)?;
         if path[0] != b'/' {
             return Err(Errno::ENOENT);
@@ -1885,6 +1897,9 @@ impl NamespacedFs {
             if part == b".." {
                 // A detached tree's root has no parent to go up to.
                 let tree_root = detached(&current.path) && !current.path[2..].contains(&b'/');
+                noted.climbed |= current
+                    .at
+                    .is_some_and(|i| matches!(entries[i].backing, Backing::Generated(_)));
                 if current.path != b"/" && current.path != self.root && !tree_root {
                     // Out of each mount whose root this is, to where it
                     // is mounted, then up (`follow_dotdot`).
@@ -1913,7 +1928,10 @@ impl NamespacedFs {
                     current = self.cross(entries, next);
                     continue;
                 }
-                Err(e) if e == Errno::ENOENT && queue.is_empty() && missing => return Ok(next),
+                Err(e) if e == Errno::ENOENT && queue.is_empty() && missing => {
+                    noted.missing = true;
+                    return Ok(next);
+                }
                 Err(e) => return Err(e),
             };
             if stat.mode & S_IFMT == S_IFLNK && (follow || !queue.is_empty() || trailing) {
@@ -4358,6 +4376,14 @@ impl FileSystem for NamespacedFs {
     }
 }
 
+/// What a walk of [`NamespacedFs`] met on its way.
+#[derive(Default)]
+struct Noted {
+    /// Its last name is not there.
+    missing: bool,
+    /// It went up (`..`) in a mount of files the kernel makes.
+    climbed: bool,
+}
 impl HostFs for NamespacedFs {
     fn root(&self) -> &[u8] {
         &self.root
@@ -4402,6 +4428,19 @@ impl HostFs for NamespacedFs {
             return Err(Errno::ENOENT);
         }
         self.lstat(&entries, &loc)
+    }
+    fn walk_end(&self, path: &[u8], follow: bool) -> Option<(Vec<u8>, bool)> {
+        if self.fast_for(path) {
+            return self.view.walk_end(path, follow);
+        }
+        let entries = self.table.snapshot();
+        let mut noted = Noted::default();
+        let loc = self
+            .walk_noting(&entries, path, follow, true, true, &mut noted)
+            .ok()?;
+        // The kernel's own links there (`/proc/self/cwd`) are not followed
+        // here, so a `..` after one goes elsewhere.
+        (!noted.climbed).then_some((loc.path, !noted.missing))
     }
     fn mkdir(&self, path: &[u8], mode: u32) -> Result<(), Errno> {
         if let Some(out) = self.quick(&[path], || self.view.mkdir(path, mode)) {

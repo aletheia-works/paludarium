@@ -530,6 +530,13 @@ pub trait HostFs: Send + Sync {
     }
     fn open(&self, path: &[u8], flags: u32, mode: u32) -> Result<Arc<dyn FileHandle>, Errno>;
     fn metadata(&self, path: &[u8], follow: bool) -> Result<FileStat, Errno>;
+    /// Where the walk of `path` ends, its last link followed with `follow`:
+    /// the path without symbolic links, and whether the file is there (its
+    /// last name need not be). `None` when the walk fails, and from a file
+    /// system that does not tell.
+    fn walk_end(&self, _path: &[u8], _follow: bool) -> Option<(Vec<u8>, bool)> {
+        None
+    }
     fn mkdir(&self, path: &[u8], mode: u32) -> Result<(), Errno>;
     fn unlink(&self, path: &[u8], directory: bool) -> Result<(), Errno>;
     fn link(&self, old: &[u8], new: &[u8]) -> Result<(), Errno>;

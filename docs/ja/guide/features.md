@@ -3545,8 +3545,8 @@ io_uring に登録した personality と、ワーカーに渡した要求も資�
   名前空間の上限を見て（`ENOSPC`）、次に `CLONE_NEWNS` を残さない Landlock のドメインを
   見ます（`EPERM`）。こうして作った proc ファイルシステムは作ったプロセスの PID 名前空間を
   見せ、そのディスクリプタは最後に閉じるまで切り離されたマウントを保ちます
-  （`dissolve_on_fput`）。`fspick` はマウントのスーパーブロックのコンテキストを返し
-  （マウントのルートでなければ `EINVAL`）、その `FSCONFIG_CMD_RECONFIGURE` は、名前を挙げた
+  （`dissolve_on_fput`）。`fspick` は、カーネル自身の `/proc` と `/dev` も含めて、
+  マウントのスーパーブロックのコンテキストを返し（マウントのルートでなければ `EINVAL`）、その `FSCONFIG_CMD_RECONFIGURE` は、名前を挙げた
   フラグと tmpfs のオプションを `MS_REMOUNT` と同じく変えます（スーパーブロックの
   ユーザー名前空間に対する `CAP_SYS_ADMIN` がなければ `EPERM` で、コンテキストは失敗した状態になり、
   それからは `EBUSY` です）。`fsmount` や前の設定し直しより前に渡したフラグは、名前を挙げた

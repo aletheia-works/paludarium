@@ -38,12 +38,15 @@ const MS_BIND: u64 = 4096;
 const RDWR_NOCTTY: u64 = 0o402;
 const TIOCSPTLCK: u64 = 0x4004_5431;
 
+const ENOENT: i64 = -2;
 const EACCES: i64 = -13;
 const EEXIST: i64 = -17;
 const ENOTDIR: i64 = -20;
+const EISDIR: i64 = -21;
 const EINVAL: i64 = -22;
 const ENOSPC: i64 = -28;
 const EROFS: i64 = -30;
+const ELOOP: i64 = -40;
 const EOPNOTSUPP: i64 = -95;
 
 const PTS: &str = "/dev/pts";
@@ -464,4 +467,197 @@ fn a_remount_of_dev_makes_its_own_nodes_read_only() {
     assert_eq!(e.on(CHMOD, "/dev/pts/ptmx", [0o600, 0]), 0);
     assert_eq!(remount(&mut e, "/dev", 0, ""), 0);
     assert_eq!(e.on(CHMOD, "/dev/null", [0o600, 0]), 0);
+}
+/// An open with `O_CREAT` by a symbolic link gives what the path the link
+/// leads to gives: of a link that ends in the name, but with `O_EXCL` or
+/// `O_NOFOLLOW`, and of one to its directory, with each of the flags.
+#[test]
+fn a_link_to_what_the_kernel_makes_creates_as_its_path_does() {
+    const EXCL: u64 = 0o200;
+    const NOFOLLOW: u64 = 0o400_000;
+    const DIRECTORY: u64 = 0o200_000;
+    let mut wrong = Vec::new();
+    let mut e = Env::new();
+    let held = master(&mut e, "/dev/ptmx");
+    assert!(held >= 0);
+    let places = [
+        ("/dev/pts", "0"),
+        ("/dev/pts", "ptmx"),
+        ("/dev/pts", "new"),
+        ("/dev", "null"),
+        ("/dev", "pts"),
+        ("/dev", "fd"),
+        ("/proc", "uptime"),
+        ("/proc", "new"),
+        ("/proc", "self"),
+        ("/proc/self", "comm"),
+        ("/proc/sys/kernel", "new"),
+    ];
+    for (n, (dir, name)) in places.into_iter().enumerate() {
+        for (to, at) in [
+            (dir.to_owned(), format!("/tmp/d{n}")),
+            (format!("{dir}/{name}"), format!("/tmp/n{n}")),
+        ] {
+            let (to, at) = (e.put(1, &to), e.put(2, &at));
+            assert_eq!(e.call(SYMLINK, [to, at, 0, 0, 0]), 0);
+        }
+    }
+    for flags in [MS_NOSUID | MS_NOEXEC, MS_NOSUID | MS_NOEXEC | MS_RDONLY] {
+        for at in [PTS, "/dev", "/proc"] {
+            assert_eq!(remount(&mut e, at, flags, ""), 0, "{at}");
+        }
+        for (n, (dir, name)) in places.into_iter().enumerate() {
+            for slash in ["", "/"] {
+                for how in [
+                    RDWR_NOCTTY,
+                    0,
+                    RDWR_NOCTTY | DIRECTORY,
+                    RDWR_NOCTTY | EXCL,
+                    RDWR_NOCTTY | NOFOLLOW,
+                ] {
+                    let mut open = |path: &str| {
+                        let fd = e.on(OPEN, path, [how | 0o100, 0o600]);
+                        if fd >= 0 {
+                            close(&mut e, fd);
+                        }
+                        fd.min(0)
+                    };
+                    let direct = open(&format!("{dir}/{name}{slash}"));
+                    let by_directory = open(&format!("/tmp/d{n}/{name}{slash}"));
+                    if how & DIRECTORY != 0 {
+                        assert_eq!(direct, EINVAL, "{dir}/{name}{slash}");
+                    }
+                    if by_directory != direct {
+                        wrong.push(format!(
+                            "{flags} {dir}/{name}{slash} {how:o}: {by_directory} by its directory, not {direct}"
+                        ));
+                    }
+                    let by_name = open(&format!("/tmp/n{n}{slash}"));
+                    let expected = match (slash, how & EXCL, how & NOFOLLOW) {
+                        _ if how & DIRECTORY != 0 => EINVAL,
+                        ("/", ..) => EISDIR,
+                        (_, EXCL, _) => EEXIST,
+                        (_, _, NOFOLLOW) => ELOOP,
+                        _ => direct,
+                    };
+                    if by_name != expected {
+                        wrong.push(format!(
+                            "{flags} {dir}/{name}{slash} {how:o}: {by_name} by its name, not {expected}"
+                        ));
+                    }
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}\n{}", wrong.len(), wrong.join("\n"));
+}
+/// `O_CREAT | O_EXCL` of a symbolic link to a name that is not there is
+/// `EEXIST`, whatever the mount the link leads to.
+#[test]
+fn a_new_name_is_no_link_to_a_read_only_mount() {
+    let mut e = Env::new();
+    assert_eq!(e.on(MKDIR, "/tmp/fixed", [0o755, 0]), 0);
+    let (tmpfs, at) = (e.put(1, "tmpfs"), e.put(2, "/tmp/fixed"));
+    assert_eq!(e.call(MOUNT, [tmpfs, at, tmpfs, MS_RDONLY, 0]), 0);
+    let (to, at) = (e.put(1, "/tmp/fixed/new"), e.put(2, "/tmp/link"));
+    assert_eq!(e.call(SYMLINK, [to, at, 0, 0, 0]), 0);
+    assert_eq!(e.on(OPEN, "/tmp/link", [0o302, 0o600]), EEXIST);
+    assert_eq!(e.on(OPEN, "/tmp/link", [0o102, 0o600]), EROFS);
+}
+/// The calls that take a mount find what a symbolic link leads to in
+/// `/proc` and `/dev` as they find it by its own path, with a slash after
+/// the name too, and by as many links as one walk follows.
+#[test]
+fn a_link_leads_to_the_mounts_the_kernel_makes() {
+    const UMOUNT2: u64 = 166;
+    const MNT_EXPIRE: u64 = 4;
+    const MNT_FORCE: u64 = 1;
+    let mut e = Env::new();
+    let places = [
+        ("/dev/pts", "", 0, 0),
+        ("/dev", "", 0, 0),
+        ("/proc", "", 0, 0),
+        ("/dev/pts", "/ptmx", EINVAL, ENOTDIR),
+        ("/dev/pts", "/none", ENOENT, ENOENT),
+        ("/dev", "/null", EINVAL, ENOTDIR),
+        ("/dev", "/fd", EINVAL, EINVAL),
+        ("/proc", "/uptime", EINVAL, ENOTDIR),
+        ("/proc", "/self", EINVAL, EINVAL),
+        ("/proc", "/none", ENOENT, ENOENT),
+        ("/proc/self", "/comm", EINVAL, ENOTDIR),
+    ];
+    let mut wrong = Vec::new();
+    for (n, (dir, name, plain, slashed)) in places.into_iter().enumerate() {
+        let (by_directory, by_name) = (format!("/tmp/d{n}"), format!("/tmp/n{n}"));
+        for (to, at) in [
+            (dir.to_owned(), &by_directory),
+            (format!("{dir}{name}"), &by_name),
+        ] {
+            let (to, at) = (e.put(1, &to), e.put(2, at));
+            assert_eq!(e.call(SYMLINK, [to, at, 0, 0, 0]), 0);
+        }
+        for (slash, expected) in [("", plain), ("/", slashed)] {
+            let direct = format!("{dir}{name}{slash}");
+            let calls = |e: &mut Env, path: &str| {
+                let changed = remount(e, path, 0, "");
+                let bound = remount(e, path, MS_BIND, "");
+                let expired = e.on(UMOUNT2, path, [MNT_EXPIRE | MNT_FORCE, 0]);
+                let path = e.put(1, path);
+                let picked = e.call(FSPICK, [FDCWD, path, 0, 0, 0]);
+                if picked >= 0 {
+                    close(e, picked);
+                }
+                [changed, bound, expired, picked.min(0)]
+            };
+            let own = calls(&mut e, &direct);
+            assert_eq!(own[..2], [expected; 2], "{direct}");
+            for path in [
+                format!("{by_directory}{name}{slash}"),
+                format!("{by_name}{slash}"),
+            ] {
+                let by_link = calls(&mut e, &path);
+                if by_link != own {
+                    wrong.push(format!("{path} to {direct}: {by_link:?}, not {own:?}"));
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    for (to, expected) in [(PTS, 0), ("/proc", 0), ("/dev/null", EINVAL)] {
+        for links in [1, 21, 40, 41] {
+            let mut e = Env::new();
+            for n in 0..links {
+                let end = if n + 1 == links {
+                    to.to_owned()
+                } else {
+                    format!("/tmp/l{}", n + 1)
+                };
+                let (end, at) = (e.put(1, &end), e.put(2, &format!("/tmp/l{n}")));
+                assert_eq!(e.call(SYMLINK, [end, at, 0, 0, 0]), 0);
+            }
+            let expected = if links > 40 { ELOOP } else { expected };
+            let done = remount(&mut e, "/tmp/l0", 0, "");
+            assert_eq!(done, expected, "{to} by {links}");
+        }
+    }
+}
+/// `fspick` picks the kernel's own `/dev` and `/proc`, whose contexts take
+/// the options a remount of them takes.
+#[test]
+fn a_context_picks_the_kernels_own_dev_and_proc() {
+    let mut e = Env::new();
+    for (at, key, value) in [("/dev", "mode", "711"), ("/proc", "hidepid", "2")] {
+        let at = e.put(1, at);
+        let picked = e.call(FSPICK, [FDCWD, at, 0, 0, 0]);
+        assert!(picked >= 0, "{picked}");
+        let (key, value) = (e.put(2, key), e.put(3, value));
+        assert_eq!(e.call(FSCONFIG, [picked as u64, 1, key, value, 0]), 0);
+        assert_eq!(e.call(FSCONFIG, [picked as u64, 7, 0, 0, 0]), 0);
+        close(&mut e, picked);
+    }
+    assert!(shown(&mut e, "/proc").ends_with("hidepid=invisible"));
+    // A tmpfs's `mode` is for a new one.
+    assert_eq!(owned(&mut e, "/dev").0, 0o040_755);
+    let null = e.put(1, "/dev/null");
+    assert_eq!(e.call(FSPICK, [FDCWD, null, 0, 0, 0]), EINVAL);
 }

@@ -43331,6 +43331,111 @@ static void procm_device_elsewhere(const char *dir) {
     }
     printf("device elsewhere=%d\n", same);
 }
+/* What follows the mount at `dir` in `name`, or `name` where it has nothing
+   random. */
+static const char *procm_below(const char *dir, const char *name) {
+    size_t length = strlen(dir);
+    if (!strncmp(name, dir, length)) return name[length] ? name + length : "(its root)";
+    return strncmp(name, "/tmp/", 5) ? name : "(elsewhere)";
+}
+/* The working directory in a proc file system, reached by the links to it in
+   the kernel's own /proc and in another one: opened, entered, and as the
+   root, whose files are those of the file system it is in. */
+static void procm_cwd_links(const char *dir) {
+    static const char *below[] = {"", "/sysvipc"};
+    static const char *ways[] = {"cwd", "cwd/", "cwd/."};
+    static const int flags[] = {O_RDONLY, O_RDONLY | O_DIRECTORY, O_PATH, O_PATH | O_CREAT, O_PATH | O_NOFOLLOW,
+                                O_RDWR, O_RDONLY | O_CREAT};
+    char other[] = "/tmp/proc-mount-other-XXXXXX", at[300], link[300], held[64], name[400];
+    if (!mkdtemp(other)) return;
+    mount("proc", other, "proc", 0, NULL);
+    for (int b = 0; b < 2; b++) {
+        snprintf(at, sizeof at, "%s%s", dir, below[b]);
+        for (int w = 0; w < 6; w++) {
+            snprintf(link, sizeof link, "%s/self/%s", w < 3 ? "/proc" : other, ways[w % 3]);
+            for (int f = 0; f < 7; f++) {
+                /* The link itself is another matter. */
+                if (flags[f] == (O_PATH | O_NOFOLLOW) && w % 3 == 0) continue;
+                mount("proc", dir, "proc", 0, NULL);
+                int in = chdir(at);
+                errno = 0;
+                int fd = open(link, flags[f] | O_CLOEXEC, 0644);
+                printf("%s %s%d %d: chdir=%d open=%d", below[b], ways[w % 3], w / 3, f, in, fd < 0 ? errno : 0);
+                if (fd >= 0) {
+                    snprintf(held, sizeof held, "/proc/self/fd/%d", fd);
+                    ssize_t n = readlink(held, name, sizeof name - 1);
+                    name[n > 0 ? n : 0] = 0;
+                    printf(" name=%s", procm_below(dir, name));
+                    if (chdir("/")) return;
+                    printf(" busy=%d", procm_result(umount2(dir, 0)));
+                    close(fd);
+                }
+                printf("\n");
+                if (chdir("/")) return;
+                umount2(dir, 0);
+            }
+            mount("proc", dir, "proc", 0, NULL);
+            int in = chdir(at);
+            int done = procm_result(chdir(link));
+            const char *now = getcwd(name, sizeof name);
+            printf("%s %s%d: in=%d chdir=%d at=%s\n", below[b], ways[w % 3], w / 3, in, done,
+                   now ? procm_below(dir, now) : "-");
+            if (chdir("/")) return;
+            umount2(dir, 0);
+        }
+    }
+    mount("proc", dir, "proc", 0, NULL);
+    for (int how = 0; how < 6; how++) {
+        fflush(stdout);
+        pid_t child = fork();
+        if (!child) {
+            struct stat st = {0}, root = {0};
+            int fd = open(dir, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+            if (fd < 0 || fstat(fd, &st) || chdir(dir)) _exit(1);
+            snprintf(link, sizeof link, "%s", dir);
+            if (how == 1) snprintf(link, sizeof link, "/proc/self/fd/%d", fd);
+            if (how == 2) snprintf(link, sizeof link, "%s/self/fd/%d", dir, fd);
+            if (how == 3) snprintf(link, sizeof link, "/proc/self/cwd");
+            if (how == 4) snprintf(link, sizeof link, "%s/self/cwd", other);
+            if (how == 5) snprintf(link, sizeof link, ".");
+            printf("chroot %d=%d", how, procm_result(chroot(link)));
+            printf(" stat=%d", procm_result(stat("/", &root)));
+            printf(" same=%d", root.st_dev == st.st_dev && root.st_ino == st.st_ino);
+            printf(" uptime=%d\n", procm_result(access("/uptime", R_OK)));
+            fflush(stdout);
+            _exit(0);
+        }
+        waitpid(child, NULL, 0);
+    }
+    umount2(dir, 0);
+    umount2(other, 0);
+    rmdir(other);
+}
+/* The names below a proc mount that is on no directory (fsmount). */
+static void procm_detached_names(void) {
+    static const char *names[] = {"version", "sysvipc", "sysvipc/msg", "self/comm", "sys/kernel", ".", "none"};
+    int ctx = (int)syscall(430, "proc", 0);
+    syscall(431, ctx, 6 /* CMD_CREATE */, NULL, NULL, 0);
+    int m = (int)syscall(432, ctx, 0, 0);
+    close(ctx);
+    for (int i = 0; i < 7; i++) {
+        int fd = openat(m, names[i], O_RDONLY | O_CLOEXEC);
+        printf("detached %s: open=%d", names[i], fd < 0 ? errno : 0);
+        if (fd >= 0) close(fd);
+        struct stat st;
+        printf(" stat=%d\n", procm_result(fstatat(m, names[i], &st, 0)));
+    }
+    printf("fchdir=%d\n", procm_result(fchdir(m)));
+    for (int i = 0; i < 7; i++) {
+        int fd = open(names[i], O_RDONLY | O_CLOEXEC);
+        printf("in it %s: open=%d\n", names[i], fd < 0 ? errno : 0);
+        if (fd >= 0) close(fd);
+    }
+    printf("chdir=%d", procm_result(chdir("sysvipc")));
+    printf(" msg=%d\n", procm_result(access("msg", R_OK)));
+    if (chdir("/")) return;
+    close(m);
+}
 /* A bind mount of a file in a read-only proc file system: made writable
    itself, it is still of the read-only superblock. */
 static void procm_read_only_bind(const char *dir) {
@@ -43394,6 +43499,8 @@ static int procm_inner(void) {
     procm_devices(dir, comm);
     procm_open_on(dir, comm);
     procm_device_elsewhere(dir);
+    procm_cwd_links(dir);
+    procm_detached_names();
     procm_read_only_bind(dir);
     /* The same through fsopen, fsconfig, fsmount and move_mount. */
     int ctx = (int)syscall(430, "proc", 0);

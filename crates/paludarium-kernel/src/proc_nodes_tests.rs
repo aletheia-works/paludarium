@@ -609,3 +609,179 @@ fn a_relative_change_of_directory_asks_the_file_system_it_enters() {
     become_user(&mut e, 1000);
     assert_eq!(e.on(80, "../sysvipc", [0, 0]), 0);
 }
+/// The path the `n` call (`getcwd`) or the link at `path` (`readlink`) gives.
+fn name_of(e: &mut Env, link: Option<&str>) -> String {
+    let length = match link {
+        Some(link) => e.on(89, link, [OUT, 200]),
+        None => e.call(79, [OUT, 200, 0, 0, 0]) - 1,
+    };
+    let Ok(length) = usize::try_from(length) else {
+        return format!("{length}");
+    };
+    let mut bytes = vec![0; length];
+    e.m.read(GuestAddr(OUT), &mut bytes).unwrap();
+    String::from_utf8(bytes).unwrap()
+}
+/// `chroot` to the root of a mounted proc file system, however it is named,
+/// makes that one the root, not the kernel's own `/proc`.
+#[test]
+fn a_root_by_any_name_is_the_mounted_proc_file_system() {
+    const CHROOT: u64 = 161;
+    let mut got = Vec::new();
+    for how in 0..6 {
+        let mut e = Env::new();
+        mounted(&mut e, "/tmp/p");
+        let fd = e.on(OPEN, "/tmp/p", [0, 0]) as u64;
+        assert_eq!(e.call(FSTAT, [fd, OUT, 0, 0, 0]), 0);
+        let mut device = [0; 8];
+        e.m.read(GuestAddr(OUT), &mut device).unwrap();
+        let own = device;
+        let done = match how {
+            0 => e.on(CHROOT, "/tmp/p", [0, 0]),
+            1 => e.call(472, [fd, 0, 0, 0, 0]),
+            2 => e.on(CHROOT, &format!("/proc/self/fd/{fd}"), [0, 0]),
+            3 => e.on(CHROOT, &format!("/tmp/p/self/fd/{fd}"), [0, 0]),
+            _ => {
+                assert_eq!(e.on(80, "/tmp/p", [0, 0]), 0);
+                let way = ["/proc/self/cwd", "/tmp/p/self/cwd"][how - 4];
+                e.on(CHROOT, way, [0, 0])
+            }
+        };
+        let stat = e.on(4, "/", [OUT, 0]);
+        e.m.read(GuestAddr(OUT), &mut device).unwrap();
+        let uptime = e.on(OPEN, "/uptime", [0, 0]).min(0);
+        got.push((how, done, stat, device == own, uptime));
+    }
+    let wanted: Vec<_> = (0..6).map(|how| (how, 0, 0, true, 0)).collect();
+    assert_eq!(got, wanted);
+}
+/// `chdir` by a link to the working directory, which another proc file
+/// system holds, stays in that one.
+#[test]
+fn a_chdir_by_a_cwd_link_keeps_the_place() {
+    let mut got = Vec::new();
+    for at in ["/tmp/p", "/tmp/p/sysvipc"] {
+        for link in ["/proc/self/cwd", "/tmp/q/self/cwd", "/proc/self/cwd/."] {
+            let mut e = Env::new();
+            mounted(&mut e, "/tmp/p");
+            mounted(&mut e, "/tmp/q");
+            assert_eq!(e.on(80, at, [0, 0]), 0);
+            let done = e.on(80, link, [0, 0]);
+            got.push((link, done, name_of(&mut e, None) == at));
+        }
+    }
+    assert!(got.iter().all(|row| row.1 == 0 && row.2), "{got:?}");
+}
+/// The working directory opened by its link, with a slash after it too.
+#[test]
+fn a_cwd_link_opens_the_working_directory() {
+    const O_PATH: u64 = 0o10_000_000;
+    let mut wrong = Vec::new();
+    for at in ["/tmp", "/proc", "/proc/sysvipc", "/tmp/p", "/tmp/p/sysvipc"] {
+        for link in [
+            "/proc/self/cwd",
+            "/proc/self/cwd/",
+            "/proc/self/cwd/.",
+            "/tmp/q/self/cwd",
+            "/tmp/q/self/cwd/",
+            "/tmp/q/self/cwd/.",
+        ] {
+            for flags in [0, 0o200_000, O_PATH, O_PATH | 0o100, O_PATH | 0o400_000] {
+                let mut e = Env::new();
+                mounted(&mut e, "/tmp/p");
+                mounted(&mut e, "/tmp/q");
+                assert_eq!(e.on(80, at, [0, 0]), 0);
+                let fd = e.on(OPEN, link, [flags, 0o644]);
+                // The link itself, without a slash after it.
+                if flags & 0o400_000 != 0 && link.ends_with("cwd") {
+                    continue;
+                }
+                let name = name_of(&mut e, Some(&format!("/proc/self/fd/{fd}")));
+                if fd < 0 || name != at {
+                    wrong.push((at, link, format!("{flags:o}"), fd, name));
+                }
+                if at == "/tmp/p" && fd >= 0 {
+                    assert_eq!(e.on(80, "/", [0, 0]), 0);
+                    let busy = e.on(166, "/tmp/p", [0, 0]);
+                    if busy != -16 {
+                        wrong.push((at, link, format!("{flags:o}"), busy, "umount".into()));
+                    }
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+/// The names below a proc mount that is on no directory (`fsmount`).
+#[test]
+fn a_detached_proc_mount_has_its_names() {
+    let mut e = Env::new();
+    let kind = e.put(4, "proc");
+    let context = e.call(430, [kind, 0, 0, 0, 0]) as u64;
+    assert_eq!(e.call(431, [context, 6, 0, 0, 0]), 0);
+    let mount = e.call(432, [context, 0, 0, 0, 0]) as u64;
+    assert!(mount < 1 << 12, "{}", mount as i64);
+    let mut got = Vec::new();
+    for name in [
+        "version",
+        "sysvipc",
+        "sysvipc/msg",
+        "self/comm",
+        "sys/kernel",
+    ] {
+        let path = e.put(5, name);
+        let opened = e.call(257, [mount, path, 0, 0, 0]);
+        let path = e.put(5, name);
+        let stat = e.call(262, [mount, path, OUT, 0, 0]);
+        got.push((name, opened.min(0), stat));
+    }
+    got.push(("fchdir", e.call(81, [mount, 0, 0, 0, 0]), 0));
+    for name in ["version", "sysvipc/msg", ".", "self/comm"] {
+        let opened = e.on(OPEN, name, [0, 0]).min(0);
+        got.push((name, opened, e.on(4, name, [OUT, 0])));
+    }
+    got.push(("chdir", e.on(80, "sysvipc", [0, 0]), 0));
+    got.push(("msg", e.on(OPEN, "msg", [0, 0]).min(0), 0));
+    assert!(got.iter().all(|row| row.1 == 0 && row.2 == 0), "{got:#?}");
+}
+/// An open with `O_CREAT` that ends in `.` at the root of a mounted proc
+/// file system finds a directory there.
+#[test]
+fn a_proc_root_by_its_dot_is_no_file_to_make() {
+    let mut e = Env::new();
+    mounted(&mut e, "/tmp/p");
+    assert_eq!(e.on(80, "/tmp/p", [0, 0]), 0);
+    for path in [
+        "/tmp/p/.",
+        "/tmp/p/./",
+        "/tmp/p/sysvipc/..",
+        "/proc/self/cwd/.",
+        "/proc/.",
+    ] {
+        let made = e.on(OPEN, path, [0o100, 0o644]);
+        let only = e.on(OPEN, path, [0o300, 0o644]);
+        assert_eq!((made, only), (-21, -17), "{path}");
+    }
+}
+/// `chroot` and `chdir` follow no link the kernel makes on a `nosymfollow`
+/// mount of a proc file system.
+#[test]
+fn a_root_by_a_link_of_a_nosymfollow_proc_is_refused() {
+    let mut e = Env::new();
+    mounted(&mut e, "/tmp/p");
+    let place = e.put(5, "/tmp/p");
+    // MS_REMOUNT | MS_BIND | MS_NOSYMFOLLOW
+    assert_eq!(e.call(165, [0, place, 0, 0x1120, 0]), 0);
+    for n in [80, 161] {
+        for path in [
+            "/tmp/p/self",
+            "/tmp/p/self/",
+            "/tmp/p/self/cwd",
+            "/tmp/p/self/.",
+        ] {
+            assert_eq!(e.on(n, path, [0, 0]), -40, "{n} {path}");
+        }
+        assert_eq!(e.on(n, "/tmp/p/sysvipc", [0, 0]), 0, "{n}");
+        assert_eq!(e.on(80, "/", [0, 0]), 0);
+    }
+}

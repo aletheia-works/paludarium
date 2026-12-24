@@ -103,9 +103,10 @@ def quoted(line):
     return "| " + shown.replace("##[", "##\\[")[:WIDTH]
 
 
-def said(case, log, most=LINES):
+def said(case, log, where, most=LINES):
     """What `case` said as it failed, each time: its panics' lines, up to the
-    note on backtraces, at most `most` of them."""
+    note on backtraces, at most `most` of them: past those, the last says that
+    the rest is in the artifact's log `where`."""
     lines, inside = [], False
     for line in log.split("\n"):
         # A guest's output can leave NULs before a line of the harness's.
@@ -118,7 +119,10 @@ def said(case, log, most=LINES):
             lines.append(quoted(line))
     if len(lines) <= most:
         return lines
-    return [*lines[: most - 1], f"({len(lines) - most + 1} more lines)"]
+    return [
+        *lines[: most - 1],
+        f"({len(lines) - most + 1} more lines in the artifact's logs/{where})",
+    ]
 
 
 def apart(cases, logs):
@@ -181,7 +185,7 @@ def judge(suites, listed):
             text, where = log, f"{suite}.log"
             if isinstance(log, dict):
                 text, where = log[case], f"{suite}/{case.removeprefix('linux::')}"
-            lines = said(case, text, min(LINES, room)) if new <= SHOWN and room > 0 else []
+            lines = said(case, text, where, min(LINES, room)) if new <= SHOWN and room > 0 else []
             room -= len(lines)
             if lines:
                 # A fenced block in the list item, which keeps the lines apart.
@@ -260,8 +264,8 @@ def self_test():
         "|   native:   \\x00n=13",
         "|   emulated: n=0",
     ]
-    if said("a", differs) != wanted:
-        raise AssertionError(f"wrong lines: {said('a', differs)}")
+    if said("a", differs, "s.log") != wanted:
+        raise AssertionError(f"wrong lines: {said('a', differs, 's.log')}")
     problem = judge({"s": (two, none, differs + log("a"))}, {})[0][0]
     if not problem.endswith("list\n\n  ```text\n  " + "\n  ".join(wanted) + "\n  ```"):
         raise AssertionError(f"the problem does not show its lines: {problem}")
@@ -331,18 +335,18 @@ def self_test():
         raise AssertionError("not every case is named, or not the first ones are shown")
     if not problems[SHOWN].endswith("; see the artifact's logs/s.log"):
         raise AssertionError(f"it does not say where the lines are: {problems[SHOWN]}")
-    if "  (7 more lines)\n" not in problems[0]:
+    if "  (7 more lines in the artifact's logs/s.log)\n" not in problems[0]:
         raise AssertionError(f"the lines are not cut: {problems[0]}")
     if (
-        sum(problem.count("\n  |") + problem.count(" more lines)") for problem in problems)
+        sum(problem.count("\n  |") + problem.count(" more lines in ") for problem in problems)
         != ALL_LINES
     ):
         raise AssertionError("not as many lines as there is room for are shown")
     # Both outputs of a case fit, each with as many rows as the harness shows.
     rows = "  native:   1\n  emulated: 2\n" * 40 + "  (3 more rows differ)\n"
     both = f"thread 'a' (7) panicked at x.rs:1:2:\nstdout differs\n{rows}stderr differs\n{rows}status\n"
-    if len(said("a", both)) != 166 or said("a", both)[-1] != "| status":
-        raise AssertionError(f"both outputs do not fit: {len(said('a', both))}")
+    if len(said("a", both, "s.log")) != 166 or said("a", both, "s.log")[-1] != "| status":
+        raise AssertionError(f"both outputs do not fit: {len(said('a', both, 's.log'))}")
     if len("\n".join(problems).encode()) >= 1 << 20:
         raise AssertionError("the problems do not fit in a step's summary")
     for text in ("s a\n", "s a r\ns a r\n", "s b r\ns a r\n"):

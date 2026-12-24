@@ -67,7 +67,10 @@ fn a_sysctl_has_neither_data_nor_a_hole() {
         let last = i64::MAX;
         assert_eq!(e.call(LSEEK, [fd, last as u64, SET, 0, 0]), last);
         assert_eq!(e.call(LSEEK, [fd, 1, CUR, 0, 0]), EINVAL, "{path}");
+        // A read may end at the last position, and not past it.
         let buffer = e.put(BUFFER, "");
+        assert_eq!(e.call(READ, [fd, buffer, 8, 0, 0]), EINVAL, "{path}");
+        assert_eq!(e.call(LSEEK, [fd, last as u64 - 8, SET, 0, 0]), last - 8);
         assert_eq!(e.call(READ, [fd, buffer, 8, 0, 0]), 0, "{path}");
     }
 }

@@ -1,7 +1,8 @@
 /* The order in which read, write, pread64 and pwrite64 look at the access
    mode, whether the file has the operation, the range, the count and the
-   position, for each kind of file, which calls /proc/self/io counts, and
-   whether a file that refuses a call looks at its memory. Run as root. */
+   position, for each kind of file, which calls /proc/self/io counts,
+   whether a file that refuses a call looks at its memory, and what each call
+   gives at the last positions. Run as root. */
 #define _GNU_SOURCE
 #include <errno.h>
 #include <fcntl.h>
@@ -12,6 +13,7 @@
 #include <string.h>
 #include <sys/mman.h>
 #include <sys/syscall.h>
+#include <sys/uio.h>
 #include <unistd.h>
 
 static char *page;
@@ -204,7 +206,44 @@ static void watched(const char *name, int call, int fd) {
     printf("%s %s: %ld, page %ld first\n", name, names[call], result, watch.first);
 }
 
+/* Two bytes short of the largest size, so that the first append takes a part
+   and the others find no room. */
+static int appended(int mode) {
+    int fd = memory(mode);
+    if (ftruncate(fd, INT64_MAX - 2) || fcntl(fd, F_SETFL, O_APPEND)) printf("append: %d\n", errno);
+    return fd;
+}
+static int status(int mode) { return mode ? -1 : path("/proc/self/status", mode); }
+static int processes(int mode) { return mode ? -1 : path("/proc", mode); }
+/* Each call with 0, 3 and 4 bytes three positions before the last one, which
+   a 4th byte would pass. */
+static void last(const char *name, int fd) {
+    static const long all[] = {SYS_read, SYS_write, SYS_readv, SYS_writev, SYS_pread64, SYS_pwrite64, SYS_preadv, SYS_pwritev};
+    static const char *const said[] = {"read", "write", "readv", "writev", "pread", "pwrite", "preadv", "pwritev"};
+    static const long counts[] = {0, 3, 4};
+    const long far = INT64_MAX - 3;
+    for (int call = 0; call < 8; call++) {
+        printf("%s last %s:", name, said[call]);
+        for (int n = 0; n < 3; n++) {
+            long before[2], after[2];
+            struct iovec vector = {page, (size_t)counts[n]};
+            memcpy(page, "last", 5);
+            lseek(fd, far, SEEK_SET);
+            counted(before);
+            long result = call & 2 ? syscall(all[call], fd, &vector, 1L, far, 0L) : syscall(all[call], fd, page, counts[n], far);
+            if (result < 0) result = -errno;
+            counted(after);
+            printf(" %ld counted %ld %ld", result, after[0] - before[0] - 1, after[1] - before[1]);
+        }
+        printf("\n");
+    }
+}
+
 int main(void) {
+    static const struct kind ended[] = {
+        {"memfd", memory}, {"append", appended}, {"comm", comm}, {"status", status}, {"mem", mem},
+        {"pagemap", pagemap}, {"sysfs", sysfs}, {"null", null}, {"directory", processes},
+    };
     static const struct kind refused[] = {
         {"memfd", memory}, {"epoll", polls}, {"io_uring", uring}, {"pidfd", child},
         {"dev_userfaultfd", faults}, {"map", map}, {"program", program}, {"landlock", landlock},
@@ -256,6 +295,12 @@ int main(void) {
             watched(refused[kind].name, call, fd);
             close(fd);
         }
+    for (unsigned kind = 0; kind < sizeof ended / sizeof *ended; kind++) {
+        int fd = ended[kind].open(O_RDWR);
+        if (fd < 0) fd = ended[kind].open(O_RDONLY);
+        last(ended[kind].name, fd);
+        close(fd);
+    }
     /* Nothing above stays open but the listener's one. */
     printf("open %d\n", dup(0) - lowest);
     printf("closed");

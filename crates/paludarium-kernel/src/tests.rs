@@ -11031,6 +11031,71 @@ mod io_uring {
         assert_eq!(f.host.stdout(), b"shown");
     }
 
+    /// An end past the largest position is `EINVAL` for every read and write of
+    /// a file with positions, one of `/proc` too, and only the vectored calls
+    /// count it. The rows are Linux 7.4's.
+    #[test]
+    fn a_read_or_write_past_the_last_position_is_refused_before_the_file() {
+        const FAR: u64 = i64::MAX as u64 - 3;
+        let mut f = fixture();
+        let (path, text, vector) = (DATA + 0x100, DATA + 0x200, DATA + 0x300);
+        f.mem.write(GuestAddr(text), b"abcdefgh").unwrap();
+        let mut open = |name: &[u8], flags| {
+            f.mem.write(GuestAddr(path), name).unwrap();
+            f.ret(2, &[path, flags, 0o600])
+        };
+        let file = open(b"/far\0", 0o102);
+        let end = open(b"/far\0", 0o2002);
+        let comm = open(b"/proc/self/comm\0", 2);
+        let status = open(b"/proc/self/status\0", 0);
+        let pagemap = open(b"/proc/self/pagemap\0", 0);
+        let root = open(b"/\0", 0o200000);
+        let (none, directory) = (errno(Errno::EINVAL), errno(Errno::EISDIR));
+        for (name, fd, call, few, more) in [
+            ("file", file, 0, 0, none),
+            ("file", file, 1, 3, none),
+            ("file", file, 19, 3, none),
+            ("file", file, 20, 3, none),
+            ("append", end, 0, 3, none),
+            ("append", end, 1, errno(Errno(27)), none),
+            ("append", end, 20, errno(Errno(27)), none),
+            ("comm", comm, 0, 0, none),
+            ("comm", comm, 1, 3, none),
+            ("comm", comm, 20, 3, none),
+            ("status", status, 0, 0, none),
+            ("pagemap", pagemap, 0, none, none),
+            ("root", root, 0, directory, none),
+        ] {
+            assert_eq!(f.ret(8, &[fd, FAR, 0]), FAR, "{name}");
+            for (count, result) in [(3u64, few), (4, more)] {
+                assert_eq!(f.ret(8, &[fd, FAR, 0]), FAR, "{name}");
+                f.mem.write(GuestAddr(vector), &text.to_le_bytes()).unwrap();
+                f.mem
+                    .write(GuestAddr(vector + 8), &count.to_le_bytes())
+                    .unwrap();
+                let a = if call < 2 { [text, count] } else { [vector, 1] };
+                let before = f.kernel.group.io(None);
+                let what = format!("{name} {call} {count}");
+                assert_eq!(f.ret(call, &[fd, a[0], a[1]]), result, "{what}");
+                let after = f.kernel.group.io(None);
+                let calls = after.syscr + after.syscw - before.syscr - before.syscw;
+                assert_eq!(calls == 1, count == 3 || call > 1, "{what}");
+            }
+        }
+        // An append takes what fits below the largest size.
+        assert_eq!(f.ret(77, &[file, FAR + 1]), 0);
+        assert_eq!(f.ret(8, &[end, 0, 0]), 0);
+        assert_eq!(f.ret(1, &[end, text, 3]), 2);
+        assert_eq!(f.ret(18, &[end, text, 3, 0]), errno(Errno(27)));
+        assert_eq!(f.ret(1, &[end, text, 0]), 0);
+        // No bytes are nothing to ask of a file that refuses its reads.
+        f.mem.write(GuestAddr(vector + 8), &[0; 8]).unwrap();
+        for fd in [root, pagemap] {
+            assert_eq!(f.ret(19, &[fd, vector, 1]), 0);
+            assert_eq!(f.ret(295, &[fd, vector, 1, 0]), 0);
+        }
+    }
+
     /// A read or write that its file's own operation refuses (`EINVAL`) counts
     /// in `/proc/self/io`, but not one refused before: a file without the
     /// operation, a range outside the user half, a negative position. The rows

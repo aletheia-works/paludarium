@@ -152,8 +152,10 @@ kernel.
   (`EBADF`), whether the file has a read or a write at all (`EINVAL`: an
   epoll instance, a pidfd and a namespace file have neither), the whole range in
   the user half (`EFAULT`), before the count is cut to `MAX_RW_COUNT` and
-  for a count of 0 too, and only then the file. A read of no bytes from a
-  socket is then 0.
+  for a count of 0 too, an end past the largest position (`EINVAL`), of a
+  file of `/proc` or `/sys` too, and only then the file. A read of no bytes
+  from a socket is then 0. `readv` and `writev` ask for that end too, and
+  are 0 for no bytes, of a directory as well.
 
 - `pread64`, `pwrite64`, `preadv` and `pwritev` leave the file position
   where it was, and a pipe or socket gives `ESPIPE`; in an `O_APPEND` file a

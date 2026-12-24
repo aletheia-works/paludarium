@@ -5774,24 +5774,51 @@ pub(crate) fn output_struct(c: &Context<'_>, addr: u64, b: &[u8]) -> Result<(), 
 }
 /// Linux's largest single read or write (`MAX_RW_COUNT`).
 pub(crate) const MAX_RW_COUNT: usize = 0x7fff_f000;
-/// What Linux asks of a `read`, `write`, `pread64` or `pwrite64` between the
-/// access mode and `rw_verify_area`: whether `file` has the operation at all
-/// (`EINVAL`), then whether all `count` bytes at `at` are in the user half
-/// (`EFAULT`), before the count is cut to [`MAX_RW_COUNT`].
-fn operation_and_range(
+/// What Linux asks of a `read`, `write`, `pread64` or `pwrite64` of `count`
+/// bytes at `at` between the access mode and the file's own operation: whether
+/// `file` has the operation at all (`EINVAL`), whether all the bytes are in the
+/// user half (`EFAULT`), before the count is cut to [`MAX_RW_COUNT`], then
+/// `position`, for a file that has one ([`area`]). From here on the call has
+/// reached the file ([`crate::io_accounting::reached`]).
+fn verified(
     file: &Arc<dyn FileHandle>,
     write: bool,
     at: u64,
     count: u64,
+    position: Option<u64>,
 ) -> Result<(), Errno> {
     let operations = file.operations();
     if !operations.has(write) {
         return Err(Errno::EINVAL);
     }
     crate::sockets::access_ok_u64(at, count)?;
+    if let Some(position) = position {
+        area(file, count, position)?;
+    }
+    crate::io_accounting::reached();
     if operations == paludarium_host::Operations::Refusing {
-        crate::io_accounting::reached();
         return Err(Errno::EINVAL);
+    }
+    Ok(())
+}
+/// Whether `count` bytes from `offset` are positions `file` can have, as
+/// Linux's `rw_verify_area` asks before every read and write: an end past the
+/// largest is `EINVAL`. A file of unsigned offsets takes a negative position,
+/// and an end past `i64::MAX`, unless the count would carry it past the last
+/// byte (`EOVERFLOW`).
+fn area(file: &Arc<dyn FileHandle>, count: u64, offset: u64) -> Result<(), Errno> {
+    if (count as i64) < 0 {
+        return Err(Errno::EINVAL);
+    }
+    // Neither is negative, so the sum does not wrap.
+    if (offset as i64) >= 0 && offset + count <= i64::MAX as u64 {
+        return Ok(());
+    }
+    if !unsigned_offsets(file) {
+        return Err(Errno::EINVAL);
+    }
+    if (offset as i64) < 0 && count >= offset.wrapping_neg() {
+        return Err(Errno::EOVERFLOW);
     }
     Ok(())
 }
@@ -5995,23 +6022,11 @@ fn request(
     offset: u64,
     read: bool,
 ) -> Result<usize, Errno> {
-    // As Linux's `rw_verify_area`: a file of unsigned offsets takes a
-    // negative position, and an end past `i64::MAX`, unless the count
-    // would carry it past the last byte (`EOVERFLOW`).
-    let unsigned = unsigned_offsets(file);
-    if (count as i64) < 0 {
-        return Err(Errno::EINVAL);
-    }
-    if (offset as i64) < 0 {
-        if !unsigned {
-            return Err(Errno::EINVAL);
-        }
-        if count >= offset.wrapping_neg() {
-            return Err(Errno::EOVERFLOW);
-        }
-    } else if offset.saturating_add(count) > i64::MAX as u64 && !unsigned {
-        return Err(Errno::EINVAL);
-    }
+    area(file, count, offset)?;
+    amount(file, count, offset, read)
+}
+/// [`request`] once [`area`] has passed.
+fn amount(file: &Arc<dyn FileHandle>, count: u64, offset: u64, read: bool) -> Result<usize, Errno> {
     let len = usize::try_from(count)
         .map_err(|_| Errno::EINVAL)?
         .min(MAX_RW_COUNT);
@@ -8144,6 +8159,10 @@ fn readv(c: &mut Context<'_>, a: [u64; 6], flags: u32) -> Result<u64, Errno> {
     let partial = !pipe && !writable(c, &segments);
     let faulting = partial && !copies_in_part(&file, &file.stat()?);
     let total = segments.iter().map(|(_, length)| length).sum::<usize>();
+    // No bytes are nothing to ask, of a directory too.
+    if total == 0 {
+        return Ok(0);
+    }
     let position = file.seek(0, 1).ok();
     let len = match position {
         Some(position) => request(&file, total as u64, position, true)?,
@@ -8154,14 +8173,8 @@ fn readv(c: &mut Context<'_>, a: [u64; 6], flags: u32) -> Result<u64, Errno> {
     } else {
         len
     };
-    if total == 0 && flags != 0 {
-        return Ok(0);
-    }
     let flags = rw_flags(&file, flags, false)?;
-    // `vfs_readv` asks only for some bytes.
-    if total > 0 {
-        access_permission(c, &file)?;
-    }
+    access_permission(c, &file)?;
     if faulting {
         let from = At::Position(flags & RWF_NOWAIT != 0);
         return read_faulting(c, &file, &segments, from, true);
@@ -8280,6 +8293,11 @@ fn writev(c: &mut Context<'_>, a: [u64; 6], flags: u32) -> Result<u64, Errno> {
     }
     let segments = iovecs_checked(c.mem, a[1], a[2], |_, _| Ok(()))?;
     let total = segments.iter().map(|(_, length)| length).sum::<usize>();
+    if total > 0
+        && let Ok(position) = file.seek(0, 1)
+    {
+        area(&file, total as u64, position)?;
+    }
     if !has_write_iter(&*file) {
         if total == 0 {
             return Ok(0);
@@ -8363,24 +8381,19 @@ fn positioned_vector(
     let partial = !write && !writable(c, &segments);
     let faulting = partial && !copies_in_part(&file, &file.stat()?);
     let total = segments.iter().map(|(_, length)| length).sum::<usize>();
-    let len = request(&file, total as u64, a[3], !write)?;
-    if total == 0 && flags != 0 {
+    if total == 0 {
         return Ok(0);
     }
+    let len = request(&file, total as u64, a[3], !write)?;
     if write && !has_write_iter(&*file) {
         if flags & !RWF_HIPRI != 0 {
             return Err(Errno::EOPNOTSUPP);
-        }
-        if total == 0 {
-            return Ok(0);
         }
         return write_buffers(c, &file, &segments, Some(&mut { a[3] }));
     }
     let flags = rw_flags(&file, flags, write)?;
     if !write {
-        if total > 0 {
-            access_permission(c, &file)?;
-        }
+        access_permission(c, &file)?;
         if faulting {
             return read_faulting(c, &file, &segments, At::Offset(a[3]), true);
         }
@@ -9806,9 +9819,8 @@ pub(crate) fn run(c: &mut Context<'_>, n: u64, a: [u64; 6]) -> Result<u64, Errno
         // position. On x86-64 the offset of preadv and pwritev is a[3] alone.
         17 => {
             let file = positioned(c, a[0], a[3], false)?;
-            operation_and_range(&file, false, a[1], a[2])?;
-            let len = request(&file, a[2], a[3], true)?;
-            crate::io_accounting::reached();
+            verified(&file, false, a[1], a[2], Some(a[3]))?;
+            let len = amount(&file, a[2], a[3], true)?;
             // A regular file's read copies out up to the page that faults.
             let partial = c.mem.check_write(GuestAddr(a[1]), len).is_err();
             let len = if !partial {
@@ -9830,9 +9842,8 @@ pub(crate) fn run(c: &mut Context<'_>, n: u64, a: [u64; 6]) -> Result<u64, Errno
         }
         18 => {
             let file = positioned(c, a[0], a[3], true)?;
-            operation_and_range(&file, true, a[1], a[2])?;
-            let len = request(&file, a[2], a[3], false)?;
-            crate::io_accounting::reached();
+            verified(&file, true, a[1], a[2], Some(a[3]))?;
+            let len = amount(&file, a[2], a[3], false)?;
             let lock = hold_writes(&file);
             let _whole = hold(lock.as_deref());
             let len = size_limited(c, &file, Some(a[3]), len)?;
@@ -9911,6 +9922,7 @@ pub(crate) fn run(c: &mut Context<'_>, n: u64, a: [u64; 6]) -> Result<u64, Errno
         0 | 1 => {
             let requested = usize::try_from(a[2].min(0x7fff_f000)).map_err(|_| Errno::EINVAL)?;
             let d = Some(c.files.descriptor(a[0])?);
+            let mut position = None;
             if let Some(d) = &d {
                 // As in `vfs_read` and `vfs_write`, the access mode is first.
                 let opened = if n == 1 {
@@ -9921,8 +9933,8 @@ pub(crate) fn run(c: &mut Context<'_>, n: u64, a: [u64; 6]) -> Result<u64, Errno
                 if !opened {
                     return Err(Errno::EBADF);
                 }
-                operation_and_range(&d.file, n == 1, a[1], a[2])?;
-                crate::io_accounting::reached();
+                position = d.file.seek(0, 1).ok();
+                verified(&d.file, n == 1, a[1], a[2], position)?;
                 // No bytes are nothing to receive (Linux's `sock_read_iter`).
                 if n == 0 && requested == 0 && crate::sockets::is_socket(&d.file) {
                     return Ok(0);
@@ -9946,7 +9958,7 @@ pub(crate) fn run(c: &mut Context<'_>, n: u64, a: [u64; 6]) -> Result<u64, Errno
                         requested
                     } else {
                         let size = read_limit(&d.file, &metadata);
-                        let pos = d.file.seek(0, 1)?;
+                        let pos = position.ok_or(Errno::ESPIPE)?;
                         requested
                             .min(usize::try_from(size.saturating_sub(pos)).unwrap_or(usize::MAX))
                     }

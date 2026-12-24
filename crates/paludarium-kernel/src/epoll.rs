@@ -3,9 +3,9 @@
 use crate::events::{IN, OUT, ReadinessHub, poll_file};
 use crate::syscalls::{Context, Outcome};
 use crate::syscalls::{INPUT_KEYS, OUTPUT_KEYS};
-use paludarium_host::{FileHandle, FileStat, FirstWakes};
+use paludarium_host::{FileHandle, FileStat, FirstWakes, WokenQueue};
 use paludarium_types::{Errno, GuestAddr};
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::sync::{Arc, Mutex, PoisonError, Weak};
 
 /// `O_PATH`: only a path, not an open file.
@@ -28,6 +28,8 @@ struct Interest {
     /// wakes (at its first wake-up since it was polled, [`Self::wakes`]),
     /// and again after a
     /// level-triggered report, and keeps its place while it is there.
+    /// [`State::ready`] has the same place, so only [`State::list`] and what
+    /// takes it from there change it.
     listed: Option<u64>,
     /// The file's generations when this interest last looked, so that a
     /// change since stands for the wakeup that would have listed it.
@@ -35,8 +37,57 @@ struct Interest {
     /// When the file first woke since this interest last looked, for a file
     /// that tells it ([`FileHandle::watch_wakes`]).
     wakes: Option<Arc<FirstWakes>>,
+    /// The file tells of every change ([`FileHandle::tells_every_change`]),
+    /// so it is looked at only once it told of one.
+    told: bool,
+}
+/// What a look at a file off the ready list found to put on it.
+struct Found {
+    /// When the file woke, if it told.
+    at: Option<u64>,
+    /// It is ready, but did not wake.
+    unwoken: bool,
 }
 impl Interest {
+    /// It is about to look at its file: what changes from here on asks for
+    /// another look.
+    fn looking(&self) {
+        if let Some(wakes) = &self.wakes {
+            wakes.looking();
+        }
+    }
+    /// Whether its file, polled now, goes on the ready list
+    /// ([`State::listen`]).
+    fn look(&self) -> Option<Found> {
+        let file = self.file.upgrade()?;
+        let ready = file.readiness().ok()?;
+        let now = (ready.1, ready.2);
+        let keyed = file.keyed_wakeups();
+        let woken = if keyed {
+            crate::syscalls::woke(self.events, self.seen, now)
+        } else {
+            now != self.seen
+        };
+        if !woken {
+            let unwoken = !keyed && self.reported(ready).is_some();
+            return unwoken.then_some(Found { at: None, unwoken });
+        }
+        // The earlier of the ways it woke that it heard.
+        let keyed = keyed && self.events & (INPUT_KEYS | OUTPUT_KEYS) != 0;
+        let at = self.wakes.as_ref().and_then(|wakes| {
+            let (input, output) = wakes.get();
+            let heard = |moved: bool, keys: u32| moved && (!keyed || self.events & keys != 0);
+            [
+                heard(now.0 != self.seen.0, INPUT_KEYS).then_some(input),
+                heard(now.1 != self.seen.1, OUTPUT_KEYS).then_some(output),
+            ]
+            .into_iter()
+            .flatten()
+            .filter(|&at| at != 0)
+            .min()
+        });
+        Some(Found { at, unwoken: false })
+    }
     /// What it would report as its file is, without polling that.
     fn ready(&self) -> Option<(u32, u64, u64)> {
         self.reported(self.file.upgrade()?.readiness().ok()?)
@@ -76,8 +127,43 @@ type Key = (u32, usize);
 #[derive(Default)]
 struct State {
     interests: BTreeMap<Key, Interest>,
+    /// The interests whose files do not tell of every change, which each
+    /// wait looks at.
+    untold: BTreeSet<Key>,
+    /// The ready list, in order: each interest that is [`Interest::listed`].
+    ready: BTreeSet<(u64, Key)>,
+    /// The interests whose files told of a change since they were looked at.
+    woken: Arc<WokenQueue>,
 }
 impl State {
+    /// Puts `key`'s interest, which is not on the ready list, at `at` there.
+    fn list(&mut self, key: Key, at: u64) {
+        if let Some(i) = self.interests.get_mut(&key) {
+            i.listed = Some(at);
+            self.ready.insert((at, key));
+        }
+    }
+    fn remove(&mut self, key: Key) -> Option<Interest> {
+        let i = self.interests.remove(&key)?;
+        self.untold.remove(&key);
+        if let Some(at) = i.listed {
+            self.ready.remove(&(at, key));
+        }
+        Some(i)
+    }
+    /// Takes out the interests in files that closed. A wait passes over
+    /// them, so they need go only before more come.
+    fn forget_closed(&mut self) {
+        let closed: Vec<_> = self
+            .interests
+            .iter()
+            .filter(|(_, i)| i.file.strong_count() == 0)
+            .map(|(&key, _)| key)
+            .collect();
+        for key in closed {
+            self.remove(key);
+        }
+    }
     /// Puts on the ready list what woke since it was last looked at, as
     /// Linux's `ep_poll_callback` would have as the file woke: an interest
     /// in a file with keyed wake-ups once it woke for what it waits for, one
@@ -85,54 +171,75 @@ impl State {
     /// wakes it. A file that tells of its first wake-up since the interest
     /// last looked ([`FileHandle::watch_wakes`]) goes where that puts it,
     /// another at the end, in descriptor order. A one-shot that fired is
-    /// not woken. Gives those that went on the list ready but not woken,
-    /// and the order of the list.
-    fn listen(&mut self) -> (HashSet<Key>, Vec<Key>) {
-        let mut unwoken = HashSet::new();
-        for (&key, i) in &mut self.interests {
-            if i.listed.is_some() || !i.enabled {
-                continue;
+    /// not woken. Gives those that went on the list ready but not woken.
+    ///
+    /// It looks at the files that told of a change and at those that do not
+    /// tell of every one. One on the list already is polled before it leaves
+    /// it, and a one-shot that fired is polled as `epoll_ctl` arms it again,
+    /// so neither needs a look, nor to ask for one until then.
+    fn listen(&mut self) -> HashSet<Key> {
+        let mut found = Vec::new();
+        for key in self.woken.take() {
+            if let Some(i) = self.interests.get(&key)
+                && i.listed.is_none()
+                && i.enabled
+            {
+                i.looking();
+                found.extend(i.look().map(|f| (key, f)));
             }
-            let Some(file) = i.file.upgrade() else {
-                continue;
-            };
-            let Ok(ready) = file.readiness() else {
-                continue;
-            };
-            let now = (ready.1, ready.2);
-            let woken = if file.keyed_wakeups() {
-                crate::syscalls::woke(i.events, i.seen, now)
-            } else {
-                now != i.seen
-            };
-            if woken {
-                // The earlier of the ways it woke that it heard.
-                let keyed = file.keyed_wakeups() && i.events & (INPUT_KEYS | OUTPUT_KEYS) != 0;
-                let at = i.wakes.as_ref().and_then(|wakes| {
-                    let (input, output) = wakes.get();
-                    let heard = |moved: bool, keys: u32| moved && (!keyed || i.events & keys != 0);
-                    [
-                        heard(now.0 != i.seen.0, INPUT_KEYS).then_some(input),
-                        heard(now.1 != i.seen.1, OUTPUT_KEYS).then_some(output),
-                    ]
-                    .into_iter()
-                    .flatten()
-                    .filter(|&at| at != 0)
-                    .min()
-                });
-                i.listed = Some(at.unwrap_or_else(crate::events::wake_stamp));
-            } else if !file.keyed_wakeups() && i.reported(ready).is_some() {
-                i.listed = Some(crate::events::wake_stamp());
+        }
+        let off = |i: &Interest| !i.told && i.listed.is_none() && i.enabled;
+        // Walking them all costs less than finding each, unless they are few.
+        if self.untold.len() * 4 >= self.interests.len() {
+            for (&key, i) in &self.interests {
+                if off(i) {
+                    found.extend(i.look().map(|f| (key, f)));
+                }
+            }
+        } else {
+            for &key in &self.untold {
+                if let Some(i) = self.interests.get(&key).filter(|i| off(i)) {
+                    found.extend(i.look().map(|f| (key, f)));
+                }
+            }
+        }
+        found.sort_by_key(|&(key, _)| key);
+        found.dedup_by_key(|&mut (key, _)| key);
+        let mut unwoken = HashSet::new();
+        for (key, Found { at, unwoken: only }) in found {
+            self.list(key, at.unwrap_or_else(crate::events::wake_stamp));
+            if only {
                 unwoken.insert(key);
             }
         }
-        let mut order: Vec<_> = self
+        #[cfg(test)]
+        self.check();
+        unwoken
+    }
+    /// That looking at every file, as [`Self::listen`] did before files told
+    /// of their changes, would put no more on the list: a file that changed
+    /// has told of it, or is about to. And that the list is what the
+    /// interests say it is.
+    #[cfg(test)]
+    fn check(&self) {
+        for (key, i) in &self.interests {
+            if !i.told || i.listed.is_some() || !i.enabled || i.look().is_none() {
+                continue;
+            }
+            let end = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            while !i.wakes.as_ref().is_some_and(|w| w.asked()) && i.look().is_some() {
+                assert!(
+                    std::time::Instant::now() < end,
+                    "epoll: file {key:?} changed and did not tell"
+                );
+                std::thread::yield_now();
+            }
+        }
+        let listed = self
             .interests
             .iter()
-            .filter_map(|(&key, i)| Some((i.listed?, key)))
-            .collect();
-        order.sort_unstable();
-        (unwoken, order.into_iter().map(|(_, key)| key).collect())
+            .filter_map(|(&key, i)| Some((i.listed?, key)));
+        assert_eq!(self.ready, listed.collect(), "epoll: the ready list");
     }
 }
 pub(crate) struct EpollInstance {
@@ -241,27 +348,38 @@ impl EpollInstance {
             }
         }
         let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        state.interests.retain(|_, i| i.file.strong_count() != 0);
+        state.forget_closed();
         let key = (fd, identity);
         // `ep_modify` leaves one on the list where it is.
         let kept = state.interests.get(&key).and_then(|i| i.listed);
         match op {
             1 if state.interests.contains_key(&key) => return Err(Errno::EEXIST),
             2 => {
-                state.interests.remove(&key).ok_or(Errno::ENOENT)?;
+                state.remove(key).ok_or(Errno::ENOENT)?;
             }
             3 if !state.interests.contains_key(&key) => return Err(Errno::ENOENT),
             _ => {
                 // Linux's `ep_insert` and `ep_modify` poll the file once,
-                // and list it if it is ready.
+                // and list it if it is ready. The file is watched first, so
+                // that a change after the poll asks for a look.
+                let told = file.tells_every_change();
+                let first = Arc::new(if told {
+                    FirstWakes::queued_on(&state.woken, key)
+                } else {
+                    FirstWakes::default()
+                });
+                let wakes = file.watch_wakes(&first).then_some(first);
+                let told = told && wakes.is_some();
                 let (mask, input, output) = poll_file(&*file)?;
                 if events & OUT != 0 && mask & OUT == 0 {
                     crate::sockets::polled_full(&file);
                 }
                 let ready = mask & (events | 0x18) & !(ET | ONESHOT) != 0;
-                let first = Arc::new(FirstWakes::default());
-                let wakes = file.watch_wakes(&first).then_some(first);
                 let listed = kept.or_else(|| ready.then(crate::events::wake_stamp));
+                state.remove(key);
+                if !told {
+                    state.untold.insert(key);
+                }
                 state.interests.insert(
                     key,
                     Interest {
@@ -272,11 +390,15 @@ impl EpollInstance {
                         output_epoch: 0,
                         previous: 0,
                         enabled: true,
-                        listed,
+                        listed: None,
                         seen: (input, output),
                         wakes,
+                        told,
                     },
                 );
+                if let Some(at) = listed {
+                    state.list(key, at);
+                }
             }
         }
         self.hub.changed();
@@ -288,12 +410,14 @@ impl EpollInstance {
     /// [`FileHandle::readiness`] gives.
     pub(crate) fn poll(&self) -> (u32, u64, u64) {
         let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        let (_, order) = state.listen();
+        state.listen();
         let mut ready = false;
-        for key in order {
+        while let Some(&(at, key)) = state.ready.first() {
             let Some(i) = state.interests.get_mut(&key) else {
+                state.ready.pop_first();
                 continue;
             };
+            i.looking();
             if let Some(file) = i.file.upgrade()
                 && let Ok(polled) = poll_file(&*file)
             {
@@ -305,6 +429,7 @@ impl EpollInstance {
                 }
             }
             i.listed = None;
+            state.ready.remove(&(at, key));
         }
         (
             u32::from(ready) * IN,
@@ -326,14 +451,19 @@ impl EpollInstance {
     /// data).
     pub(crate) fn collect_within(&self, max: usize, room: usize) -> (Vec<(u32, u64)>, Option<u32>) {
         let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        state.interests.retain(|_, i| i.file.strong_count() != 0);
-        let (unwoken, order) = state.listen();
+        let unwoken = state.listen();
         let mut out = Vec::new();
-        for key in order {
+        // What goes back at the end of the list, once this pass is over.
+        let mut again = Vec::new();
+        let mut faulted = None;
+        while out.len() < max
+            && let Some((place, key)) = state.ready.pop_first()
+        {
             let Some(i) = state.interests.get_mut(&key) else {
                 continue;
             };
-            let place = i.listed.take();
+            i.listed = None;
+            i.looking();
             // One asked to take a write that cannot is noted as full
             // (`polled_full`), so that a read frees room with POLL_OUT.
             let Some(file) = i.file.upgrade().filter(|_| i.enabled) else {
@@ -352,12 +482,13 @@ impl EpollInstance {
                 continue;
             };
             if out.len() == room {
-                i.listed = place;
-                return (out, Some(mask));
+                state.list(key, place);
+                faulted = Some(mask);
+                break;
             }
             // A level-triggered report goes back on the list, at its end.
             if i.events & (ET | ONESHOT) == 0 {
-                i.listed = Some(crate::events::wake_stamp());
+                again.push((crate::events::wake_stamp(), key));
             }
             out.push((mask, i.data));
             i.previous = mask;
@@ -366,11 +497,11 @@ impl EpollInstance {
             if i.events & ONESHOT != 0 {
                 i.enabled = false;
             }
-            if out.len() == max {
-                break;
-            }
         }
-        (out, None)
+        for (at, key) in again {
+            state.list(key, at);
+        }
+        (out, faulted)
     }
 }
 impl FileHandle for EpollInstance {
@@ -845,5 +976,271 @@ mod events_tests {
         assert_eq!(e.collect(1), vec![(IN, 3)]);
         h.write(&1u64.to_le_bytes()).unwrap();
         assert_eq!(e.collect(3), vec![(IN, 4), (IN, 3), (IN, 5)]);
+    }
+    /// A file that tells of every change: what it gives, how often it was
+    /// looked at, and what to do in the middle of the next look, after it
+    /// read what it gives.
+    #[derive(Default)]
+    struct Told {
+        ready: Mutex<(u32, u64)>,
+        watchers: paludarium_host::WakeWatchers,
+        looks: std::sync::atomic::AtomicUsize,
+        during: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    }
+    impl Told {
+        fn wake(&self, mask: u32) {
+            let mut ready = self.ready.lock().unwrap();
+            *ready = (mask, ready.1 + 1);
+            drop(ready);
+            self.watchers.woke(true, false);
+        }
+        fn looks(&self) -> usize {
+            self.looks.swap(0, std::sync::atomic::Ordering::SeqCst)
+        }
+    }
+    impl FileHandle for Told {
+        fn readiness(&self) -> Result<(u32, u64, u64), Errno> {
+            self.looks.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let (mask, epoch) = *self.ready.lock().unwrap();
+            let during = self.during.lock().unwrap().take();
+            if let Some(during) = during {
+                during();
+            }
+            Ok((mask, epoch, 0))
+        }
+        fn watch_wakes(&self, waiter: &Arc<FirstWakes>) -> bool {
+            self.watchers.add(waiter);
+            true
+        }
+        fn tells_every_change(&self) -> bool {
+            true
+        }
+        fn read(&self, _: &mut [u8]) -> Result<usize, Errno> {
+            Err(Errno::EINVAL)
+        }
+        fn write(&self, _: &[u8]) -> Result<usize, Errno> {
+            Err(Errno::EINVAL)
+        }
+        fn seek(&self, _: i64, _: u32) -> Result<u64, Errno> {
+            Err(Errno::ESPIPE)
+        }
+        fn stat(&self) -> Result<FileStat, Errno> {
+            Ok(FileStat::default())
+        }
+        fn truncate(&self, _: u64) -> Result<(), Errno> {
+            Err(Errno::EINVAL)
+        }
+        fn flock(&self, _: u32) -> Result<(), Errno> {
+            Err(Errno::ENOSYS)
+        }
+        fn flags(&self) -> u32 {
+            2
+        }
+        fn set_flags(&self, _: u32) -> Result<(), Errno> {
+            Ok(())
+        }
+    }
+    /// An epoll that watches `count` such files for `events`, the data of
+    /// each its place.
+    fn told(count: u32, events: u32) -> (EpollInstance, Vec<Arc<Told>>) {
+        let (e, _) = setup();
+        let files: Vec<_> = (0..count).map(|_| Arc::new(Told::default())).collect();
+        for (n, file) in (0..).zip(&files) {
+            e.control(1, n, Arc::clone(file) as _, events, u64::from(n))
+                .unwrap();
+            file.looks();
+        }
+        (e, files)
+    }
+    /// A wait looks at the files that woke, not at those that did not: the
+    /// idle ones only as [`State::check`] walks them all.
+    #[test]
+    fn a_wait_looks_only_at_the_files_that_woke() {
+        let (e, files) = told(8, IN);
+        files[5].wake(IN);
+        assert_eq!(e.collect(8), vec![(IN, 5)]);
+        // Once to list it and once to poll it; the others, for the check.
+        assert_eq!(files[5].looks(), 2);
+        assert!(files.iter().all(|file| file.looks() <= 1));
+    }
+    /// A change in the middle of a look is not lost, whichever look it is:
+    /// the one of `epoll_ctl`, the one that lists the file, or the one that
+    /// polls it. `State::check` looks too, but lists nothing.
+    #[test]
+    fn a_change_during_a_look_asks_for_another() {
+        for nested in [false, true] {
+            for change_at in 0..3 {
+                let (e, _) = setup();
+                let file = Arc::new(Told::default());
+                let change = |file: &Arc<Told>| {
+                    let changes = Arc::clone(file);
+                    *file.during.lock().unwrap() = Some(Box::new(move || changes.wake(IN)));
+                };
+                let add = |events| e.control(1, 3, Arc::clone(&file) as _, events, 7).unwrap();
+                match change_at {
+                    0 => {
+                        // The check before `watch_wakes` takes the first look.
+                        let changes = Arc::clone(&file);
+                        *file.during.lock().unwrap() = Some(Box::new(move || {
+                            let again = Arc::clone(&changes);
+                            *changes.during.lock().unwrap() =
+                                Some(Box::new(move || again.wake(IN)));
+                        }));
+                        add(IN | ET);
+                    }
+                    1 => {
+                        add(IN | ET);
+                        // Woken with nothing to read, so that it is looked at.
+                        file.watchers.look();
+                        change(&file);
+                    }
+                    _ => {
+                        add(IN | ET);
+                        file.wake(0);
+                        // The look that lists it passes the change on to the
+                        // look that polls it.
+                        let changes = Arc::clone(&file);
+                        *file.during.lock().unwrap() = Some(Box::new(move || {
+                            let again = Arc::clone(&changes);
+                            *changes.during.lock().unwrap() =
+                                Some(Box::new(move || again.wake(IN)));
+                        }));
+                    }
+                }
+                let mut got = Vec::new();
+                for _ in 0..3 {
+                    if nested {
+                        e.poll();
+                    }
+                    got.extend(e.collect(4));
+                }
+                assert_eq!(got, vec![(IN, 7)], "look {change_at}, nested {nested}");
+            }
+        }
+    }
+    /// Nor is one in the poll of a file that woke while it was on the ready
+    /// list, whose mark that it asked is still set as the poll begins.
+    #[test]
+    fn a_change_during_the_poll_of_a_file_that_woke_while_listed_is_not_lost() {
+        for nested in [false, true] {
+            let (e, files) = told(1, IN);
+            files[0].wake(IN);
+            assert_eq!(e.collect(1), vec![(IN, 0)]);
+            files[0].wake(0);
+            let changes = Arc::clone(&files[0]);
+            *files[0].during.lock().unwrap() = Some(Box::new(move || changes.wake(IN)));
+            if nested {
+                assert_eq!(e.poll().0, 0);
+            } else {
+                assert!(e.collect(1).is_empty());
+            }
+            assert_eq!(e.collect(1), vec![(IN, 0)], "nested {nested}");
+        }
+    }
+    /// A one-shot that fired is not looked at however often its file wakes,
+    /// and hears of what woke it once it is armed again, and after.
+    #[test]
+    fn a_one_shot_armed_again_hears_of_its_file_again() {
+        let (e, files) = told(1, IN | ONESHOT);
+        files[0].wake(IN);
+        assert_eq!(e.collect(1).len(), 1);
+        files[0].looks();
+        files[0].wake(IN);
+        files[0].wake(IN);
+        assert!(e.collect(1).is_empty());
+        assert_eq!(files[0].looks(), 0);
+        let file: Arc<dyn FileHandle> = Arc::clone(&files[0]) as _;
+        e.control(3, 0, Arc::clone(&file), IN | ONESHOT, 1).unwrap();
+        assert_eq!(e.collect(1), vec![(IN, 1)]);
+        files[0].wake(0);
+        e.control(3, 0, file, IN | ONESHOT, 2).unwrap();
+        assert!(e.collect(1).is_empty());
+        files[0].wake(IN);
+        assert_eq!(e.collect(1), vec![(IN, 2)]);
+    }
+    /// A file that woke and then closed, or was taken out, gives no event,
+    /// whether it is on the ready list or not, and one added after with the
+    /// same number gives its own.
+    #[test]
+    fn a_closed_or_removed_file_gives_no_event() {
+        let (e, mut files) = told(4, IN);
+        files[0].wake(IN);
+        files[1].wake(IN);
+        assert_eq!(e.collect(1), vec![(IN, 0)]);
+        // 1 and 0 are listed; 2 and 3 have only told of a change.
+        files[2].wake(IN);
+        files[3].wake(IN);
+        let last = files.pop().unwrap();
+        e.control(2, 3, last as _, 0, 0).unwrap();
+        files.remove(1);
+        files.remove(1);
+        let next = Arc::new(Told::default());
+        next.wake(IN);
+        e.control(1, 1, Arc::clone(&next) as _, IN, 9).unwrap();
+        assert_eq!(e.collect(4), vec![(IN, 0), (IN, 9)]);
+        assert_eq!(e.state.lock().unwrap().interests.len(), 2);
+    }
+    /// What has no room to be copied keeps its place, and what `max` leaves
+    /// does too.
+    #[test]
+    fn what_a_wait_leaves_keeps_its_place() {
+        let (e, files) = told(3, IN);
+        for n in [2, 0, 1] {
+            files[n].wake(IN);
+        }
+        assert_eq!(e.collect_within(3, 1), (vec![(IN, 2)], Some(IN)));
+        assert_eq!(e.collect_within(1, 1), (vec![(IN, 0)], None));
+        assert_eq!(e.collect(3), vec![(IN, 1), (IN, 2), (IN, 0)]);
+    }
+    /// Room in a send buffer comes back only as the message goes, after the
+    /// reader took it out and woke the writer.
+    #[test]
+    fn epoll_finds_the_room_a_read_packet_gives_back() {
+        for kind in [0x805, 0x801] {
+            let hub = Arc::default();
+            let e = EpollInstance::new(Arc::clone(&hub));
+            let [writer, reader] = crate::sockets::SocketPairEnd::pair(kind, hub).unwrap();
+            while writer.write(&[0; 4096]).is_ok() {}
+            e.control(1, 3, writer.clone(), OUT, 5).unwrap();
+            assert!(e.collect(1).is_empty());
+            while reader.read(&mut [0; 4096]).is_ok() {}
+            assert_eq!(e.collect(1), vec![(OUT, 5)]);
+        }
+    }
+    /// Writers on other threads and a waiter that has seen all of what they
+    /// wrote before: no write is missed.
+    #[test]
+    fn no_wake_up_is_lost_between_threads() {
+        const ROUNDS: u64 = 20_000;
+        let hub = Arc::default();
+        let e = EpollInstance::new(Arc::clone(&hub));
+        let files: Vec<Arc<EventCounter>> = (0..4)
+            .map(|_| Arc::new(EventCounter::new(0, 0x800, Arc::clone(&hub)).unwrap()))
+            .collect();
+        for (n, file) in (0..).zip(&files) {
+            e.control(1, n, Arc::clone(file) as _, IN | ET, u64::from(n))
+                .unwrap();
+        }
+        std::thread::scope(|scope| {
+            for file in &files {
+                scope.spawn(move || {
+                    for _ in 0..ROUNDS {
+                        file.write(&1u64.to_le_bytes()).unwrap();
+                    }
+                });
+            }
+            let mut left = ROUNDS * 4;
+            let end = std::time::Instant::now() + std::time::Duration::from_secs(60);
+            while left > 0 {
+                assert!(std::time::Instant::now() < end, "{left} writes not told of");
+                for (_, n) in e.collect(4) {
+                    let mut bytes = [0; 8];
+                    // An event can come for a write the last read took.
+                    if files[n as usize].read(&mut bytes).is_ok() {
+                        left -= u64::from_le_bytes(bytes);
+                    }
+                }
+            }
+        });
     }
 }

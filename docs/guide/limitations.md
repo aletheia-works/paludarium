@@ -2543,6 +2543,10 @@ still follow 7.0 and are moving to master
   segment the guest read came. On a Linux host and in WebAssembly, this is
   being implemented too; macOS and Windows hosts have an entry of their own
   below.
+- **`EPOLLEXCLUSIVE`**: `epoll_ctl` takes the flag and ignores it: an event
+  wakes every epoll that watches the file, where Linux wakes at least one
+  of them, and the combinations and operations Linux refuses with `EINVAL`
+  are accepted.
 - **inotify, in part**: when a superblock goes, its files' watches hear
   `IN_UNMOUNT` in the order the files got their first mark of any group, as
   on Linux. `/proc/self/fdinfo` lists an epoll's files by

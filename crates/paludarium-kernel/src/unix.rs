@@ -1158,6 +1158,11 @@ impl FileHandle for UnixSocket {
         self.end.watch_ways(waiter, true, true);
         true
     }
+    /// As its end does; that it connected is a look ([`SocketPairEnd::connected`]),
+    /// and a connection that came a wake-up ([`SocketPairEnd::arrived`]).
+    fn tells_every_change(&self) -> bool {
+        self.end.tells_every_change()
+    }
     /// The end, which the socket calls that a connected socket shares with
     /// a `socketpair` end find.
     fn as_any(&self) -> Option<&dyn std::any::Any> {

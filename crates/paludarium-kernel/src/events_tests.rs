@@ -1048,6 +1048,56 @@ fn an_edge_triggered_listener_hears_of_each_connection() {
     assert!((f.ret(43, [listener, 0, 0, 0, 0, 0]) as i64) >= 0);
     assert_eq!(f.poll(e, 0), 0);
 }
+/// Room for a writer that no read made ends its wait: a larger send buffer,
+/// and a larger pipe; and a socket that connects is hung up no more.
+#[test]
+fn an_epoll_finds_room_and_a_connection_no_wake_up_tells_of() {
+    const OUT: u32 = 4;
+    let mut f = Fixture::new();
+    let fill = |f: &mut Fixture, fd: u64| {
+        while (f.ret(1, [fd, DATA + 0x1000, 4096, 0, 0, 0]) as i64) > 0 {}
+    };
+    let (_reader, writer) = pair(&mut f, 293, [DATA + 0x780, 0x800, 0, 0, 0, 0]);
+    let e = f.epoll();
+    fill(&mut f, writer);
+    assert_eq!(f.add(e, writer, OUT, 1), 0);
+    assert_eq!(f.poll(e, 0), 0);
+    assert_eq!(f.ret(72, [writer, 1031, 1 << 17, 0, 0, 0]), 1 << 17);
+    assert_eq!(f.poll(e, 0), 1);
+
+    let (_peer, socket) = pair(&mut f, 53, [1, 1 | 0x800, 0, DATA + 0x780, 0, 0]);
+    let e = f.epoll();
+    // A socket is writable while a quarter of its buffer holds what waits,
+    // so the buffer starts small enough to grow that much (`wmem_max`).
+    let send_buffer = |f: &mut Fixture, size: u32| {
+        f.mem
+            .write(GuestAddr(DATA + 0x200), &size.to_le_bytes())
+            .unwrap();
+        assert_eq!(f.ret(54, [socket, 1, 7, DATA + 0x200, 4, 0]), 0);
+    };
+    send_buffer(&mut f, 8192);
+    fill(&mut f, socket);
+    assert_eq!(f.add(e, socket, OUT, 2), 0);
+    assert_eq!(f.poll(e, 0), 0);
+    send_buffer(&mut f, 1 << 20);
+    assert_eq!(f.poll(e, 0), 1);
+
+    f.mem
+        .write(GuestAddr(DATA + 0x100), &[1, 0, 0, b'r'])
+        .unwrap();
+    let listener = f.ret(41, [1, 1, 0, 0, 0, 0]);
+    assert_eq!(f.ret(49, [listener, DATA + 0x100, 4, 0, 0, 0]), 0);
+    assert_eq!(f.ret(50, [listener, 4, 0, 0, 0, 0]), 0);
+    let client = f.ret(41, [1, 1, 0, 0, 0, 0]);
+    let e = f.epoll();
+    // Edge-triggered: hung up and writable, told once.
+    assert_eq!(f.add(e, client, OUT | (1 << 31), 3), 0);
+    assert_eq!(f.poll(e, 0), 1);
+    assert_eq!(f.poll(e, 0), 0);
+    assert_eq!(f.ret(42, [client, DATA + 0x100, 4, 0, 0, 0]), 0);
+    // `State::check` fails here unless the connection told of itself.
+    f.poll(e, 0);
+}
 #[test]
 fn unix_datagram_sockets_send_to_names() {
     let mut f = Fixture::new();

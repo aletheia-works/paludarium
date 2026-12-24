@@ -121,6 +121,13 @@ static I run(I *o) {
  S(42,S(41,1,1|NB,0),name,len);o[0]=wait(e,got,1,0);S(43,d,0,0);
  S(42,S(41,1,1|NB,0),name,len);o[1]=wait(e,got,1,0);
  S(42,S(41,1,1|NB,0),name,len);o[2]=wait(e,got,1,0);S(43,d,0,0);o[3]=wait(e,got,1,0);return 0;}
+ /* Room for a writer that no read made: a larger pipe, and a larger send
+    buffer. */
+ if(id==92){int q[2],size=1<<20;struct Ev got[1];static char fill[4096];
+ S(293,q,NB,0);while(S(1,q[1],fill,4096)>0){}e=ep();ctl(e,1,q[1],4,7);
+ o[0]=wait(e,got,1,0);S(72,q[1],1031,1<<17);o[1]=wait(e,got,1,0);
+ sc(53,1,1|NB,0,(U)q,0,0);int small=8192;sc(54,q[1],1,7,(U)&small,4,0);while(S(1,q[1],fill,4096)>0){}e=ep();ctl(e,1,q[1],4,7);
+ o[2]=wait(e,got,1,0);sc(54,q[1],1,7,(U)&size,4,0);o[3]=wait(e,got,1,0);return 0;}
  /* 82 and 83 run with a stdout whose reader is gone, and report on stderr:
     a write there is EPIPE and raises SIGPIPE, which 82 blocks (pending
     after it) and 83 leaves to kill the process. */

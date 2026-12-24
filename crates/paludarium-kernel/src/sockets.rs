@@ -837,6 +837,10 @@ impl PipeEnd {
         }
         self.endpoint.pair.window.store(size, Ordering::SeqCst);
         drop(sides);
+        // The writers may have room now, or have none any more.
+        for sent in &self.endpoint.pair.sent {
+            sent.watchers.look();
+        }
         self.endpoint.pair.hub.changed();
         Ok(size as u64)
     }
@@ -1127,6 +1131,10 @@ impl FileHandle for PipeEnd {
             }
             None => self.endpoint.watch_ways(waiter, true, true),
         }
+        true
+    }
+    /// Bytes, room and the close of an end wake; a new size is a look.
+    fn tells_every_change(&self) -> bool {
         true
     }
     fn read(&self, bytes: &mut [u8]) -> Result<usize, Errno> {
@@ -2165,7 +2173,7 @@ pub(crate) fn queued(file: &Arc<dyn FileHandle>, outgoing: bool) -> Option<Resul
     let socket = any.downcast_ref::<SocketPairEnd>()?;
     let sides = socket.lock_sides();
     if outgoing {
-        return Some(Ok(socket.sent.load(Ordering::SeqCst)));
+        return Some(Ok(socket.sent.now()));
     }
     let own = &sides[socket.side];
     Some(Ok(if socket.pair.kind == SOCK_DGRAM {
@@ -2498,9 +2506,7 @@ fn send_stream(
         let part = socket.part_size();
         // Each part is charged more than its bytes, so this is at least
         // what the send takes.
-        let room = socket
-            .send_buffer()
-            .saturating_sub(socket.sent.load(Ordering::SeqCst));
+        let room = socket.send_buffer().saturating_sub(socket.sent.now());
         let most = (room.div_ceil(part) + 1) * part;
         let (bytes, faulted) = readable_from(c, segments, done, (total - done).min(most))?;
         #[cfg(test)]
@@ -3562,6 +3568,7 @@ fn set_option_on(
                 Ordering::SeqCst,
             );
             // A sender waiting for room may now find it (`sk_write_space`).
+            socket.sent.watchers.look();
             socket.pair.hub.changed();
         }
         SO_RCVBUF | SO_RCVBUFFORCE => {
@@ -3990,11 +3997,25 @@ struct Write {
     /// it waits.
     charge: Option<Charge>,
 }
+/// What an end of a pair has sent and that waits, and who watches that end.
+#[derive(Default)]
+struct Sent {
+    /// What that takes of its send buffer ([`Charge`]).
+    bytes: AtomicUsize,
+    /// Who hears of the end's first wake-ups ([`FileHandle::watch_wakes`]):
+    /// here, as room in the send buffer comes back without the pair's lock.
+    watchers: paludarium_host::WakeWatchers,
+}
+impl Sent {
+    fn now(&self) -> usize {
+        self.bytes.load(Ordering::SeqCst)
+    }
+}
 /// What a datagram or packet takes of its sender's send buffer, as Linux's
 /// `skb_set_owner_w` charges `sk_wmem_alloc`, until the message goes:
 /// read, dropped, or freed with its receiver.
 struct Charge {
-    sent: Arc<AtomicUsize>,
+    sent: Arc<Sent>,
     size: usize,
     hub: Arc<ReadinessHub>,
     /// What it takes of the memory limit, as the socket allocates with
@@ -4004,7 +4025,8 @@ struct Charge {
 impl Drop for Charge {
     /// The sender may send again (`sock_wfree`).
     fn drop(&mut self) {
-        self.sent.fetch_sub(self.size, Ordering::SeqCst);
+        self.sent.bytes.fetch_sub(self.size, Ordering::SeqCst);
+        self.sent.watchers.look();
         self.hub.changed();
     }
 }
@@ -4423,8 +4445,8 @@ struct Side {
     write_shutdown: bool,
     input_epoch: u64,
     output_epoch: u64,
-    /// Who hears of the first wake-ups ([`FileHandle::watch_wakes`]).
-    watchers: paludarium_host::WakeWatchers,
+    /// What it has sent and that waits, and who hears of its first wake-ups.
+    sent: Arc<Sent>,
     /// SOCK_DGRAM: a send found the peer closed, so this side has no peer
     /// any more (`ECONNREFUSED` once, then `ENOTCONN`).
     disconnected: bool,
@@ -4483,12 +4505,12 @@ impl Side {
     /// not heard of a wake-up that way since it last looked hears of this.
     fn wake_input(&mut self) {
         self.input_epoch = self.input_epoch.wrapping_add(1);
-        self.watchers.woke(true, false);
+        self.sent.watchers.woke(true, false);
     }
     /// It woke its waiters for output.
     fn wake_output(&mut self) {
         self.output_epoch = self.output_epoch.wrapping_add(1);
-        self.watchers.woke(false, true);
+        self.sent.watchers.woke(false, true);
     }
 }
 /// The flags `SO_TIMESTAMP`, `SO_TIMESTAMPNS` and their `_NEW` forms set,
@@ -4716,7 +4738,7 @@ struct Pair {
     /// ([`Charge`]), and that buffer (`SO_SNDBUF`, doubled), which a read
     /// at the other end looks at to wake it, as Linux's `sock_wfree` calls
     /// the sender's `unix_write_space`.
-    sent: [Arc<AtomicUsize>; 2],
+    sent: [Arc<Sent>; 2],
     send_buffers: [AtomicUsize; 2],
     hub: Arc<ReadinessHub>,
     /// SOCK_STREAM, SOCK_DGRAM or SOCK_SEQPACKET. The last two keep message
@@ -4761,8 +4783,7 @@ impl Pair {
     }
     /// Whether end `side` may send as Linux's `unix_writable` sees it.
     fn writable(&self, side: usize) -> bool {
-        (self.sent[side].load(Ordering::SeqCst) + 1) * 4
-            <= self.send_buffers[side].load(Ordering::SeqCst)
+        (self.sent[side].now() + 1) * 4 <= self.send_buffers[side].load(Ordering::SeqCst)
     }
     fn messages(&self) -> bool {
         self.kind != SOCK_STREAM
@@ -4814,16 +4835,14 @@ pub(crate) struct SocketPairEnd {
     unconnected: AtomicBool,
     /// What the datagrams or packets this end sent and that wait take of
     /// its send buffer ([`Charge`]), as Linux's `sk_wmem_alloc`.
-    sent: Arc<AtomicUsize>,
+    sent: Arc<Sent>,
 }
 /// Whether what a closed end sent still waits unread somewhere
 /// ([`SocketPairEnd::sent_watch`]).
-pub(crate) struct SentWatch(Weak<AtomicUsize>);
+pub(crate) struct SentWatch(Weak<Sent>);
 impl SentWatch {
     pub(crate) fn waiting(&self) -> bool {
-        self.0
-            .upgrade()
-            .is_some_and(|sent| sent.load(Ordering::SeqCst) > 0)
+        self.0.upgrade().is_some_and(|sent| sent.now() > 0)
     }
 }
 /// Whether the other end of a closed end's connection is still open
@@ -4863,7 +4882,7 @@ impl SocketPairEnd {
     /// it sends, until that goes.
     fn charge(&self, size: usize) -> Result<Charge, Errno> {
         let held = self.pair.hub.hold_sent(size)?;
-        self.sent.fetch_add(size, Ordering::SeqCst);
+        self.sent.bytes.fetch_add(size, Ordering::SeqCst);
         Ok(Charge {
             sent: Arc::clone(&self.sent),
             size,
@@ -4896,6 +4915,7 @@ impl SocketPairEnd {
     /// Its socket has connected.
     pub(crate) fn connected(&self) {
         self.unconnected.store(false, Ordering::SeqCst);
+        self.sent.watchers.look();
         self.pair.hub.changed();
     }
     /// SOCK_STREAM, SOCK_DGRAM or SOCK_SEQPACKET.
@@ -4935,7 +4955,7 @@ impl SocketPairEnd {
     /// `O_ASYNC`, a wake for `poll` and `accept`, and the first wakeup of
     /// the epolls that watch it since they looked.
     pub(crate) fn arrived(&self) {
-        self.lock_sides()[self.side].watchers.woke(true, false);
+        self.sent.watchers.woke(true, false);
         self.notify(self.side, Reason::In);
         self.pair.hub.changed();
     }
@@ -5087,7 +5107,7 @@ impl SocketPairEnd {
         } else {
             own.bytes.len()
         };
-        (incoming, self.sent.load(Ordering::SeqCst))
+        (incoming, self.sent.now())
     }
     /// `SO_RCVBUF` and `SO_SNDBUF`, as Linux keeps them, doubled.
     pub(crate) fn buffers(&self) -> (i32, i32) {
@@ -5106,9 +5126,10 @@ impl SocketPairEnd {
             return Err(Errno(94)); // ESOCKTNOSUPPORT
         }
         let inodes: [u64; 2] = std::array::from_fn(|_| crate::files::anonymous_inode());
+        let sent: [Arc<Sent>; 2] = Default::default();
         let pair = Arc::new(Pair {
             peers: Mutex::new([const { None }; 2]),
-            sent: [Arc::default(), Arc::default()],
+            sent: sent.clone(),
             send_buffers: [AtomicUsize::new(SEND_WINDOW), AtomicUsize::new(SEND_WINDOW)],
             kind: kind & 0xf,
             window: AtomicUsize::new(SEND_WINDOW),
@@ -5118,6 +5139,7 @@ impl SocketPairEnd {
             charge: OnceLock::new(),
             sides: Mutex::new(std::array::from_fn(|side| Side {
                 inode: inodes[side],
+                sent: Arc::clone(&sent[side]),
                 output_epoch: 1,
                 peek_offset: -1,
                 ..Side::default()
@@ -6209,9 +6231,7 @@ impl SocketPairEnd {
         input: bool,
         output: bool,
     ) {
-        self.lock_sides()[self.side]
-            .watchers
-            .add_ways(waiter, input, output);
+        self.sent.watchers.add_ways(waiter, input, output);
     }
 }
 impl FileHandle for SocketPairEnd {
@@ -6221,6 +6241,13 @@ impl FileHandle for SocketPairEnd {
     fn watch_wakes(&self, waiter: &Arc<paludarium_host::FirstWakes>) -> bool {
         self.watch_ways(waiter, true, true);
         true
+    }
+    /// Bytes, shutdowns, errors and the peer's close wake; room in the send
+    /// buffer, as what was sent goes or `SO_SNDBUF` changes, is a look. A
+    /// datagram end's room depends on another socket's queue too
+    /// ([`crate::unix::UnixSocket`]), which does not tell this one.
+    fn tells_every_change(&self) -> bool {
+        self.pair.kind != SOCK_DGRAM
     }
     fn as_any(&self) -> Option<&dyn std::any::Any> {
         Some(self)
@@ -6408,7 +6435,7 @@ impl SocketPairEnd {
         // that waits takes the whole send buffer, which a blocking send
         // waits for. Linux looks for room before it looks for the peer,
         // so an unconnected socket with none is EAGAIN, not ENOTCONN.
-        let full = self.sent.load(Ordering::SeqCst) >= self.send_buffer();
+        let full = self.sent.now() >= self.send_buffer();
         NO_ROOM.set(full);
         if full {
             return Err(Errno::EAGAIN);
@@ -6690,7 +6717,7 @@ impl SocketPairEnd {
             {
                 return Err(Errno(32));
             }
-            let full = self.sent.load(Ordering::SeqCst) >= self.send_buffer();
+            let full = self.sent.now() >= self.send_buffer();
             NO_ROOM.set(full);
             if full {
                 return Err(Errno::EAGAIN);
@@ -6762,7 +6789,7 @@ impl SocketPairEnd {
         // A first part that faults ends the send once it has room, as any
         // part waits for room before it is copied in.
         if whole == 0 && faulted {
-            if self.sent.load(Ordering::SeqCst) < self.send_buffer() {
+            if self.sent.now() < self.send_buffer() {
                 return Err(Errno::EFAULT);
             }
             NO_ROOM.set(true);
@@ -6787,7 +6814,7 @@ impl SocketPairEnd {
             placed = Some((merged, new));
             count
         } else {
-            let (mut count, mut charged) = (0, self.sent.load(Ordering::SeqCst));
+            let (mut count, mut charged) = (0, self.sent.now());
             for chunk in buf.chunks(part) {
                 if charged >= self.send_buffer() {
                     break;
@@ -6890,7 +6917,7 @@ impl SocketPairEnd {
         if sides[self.side].write_shutdown {
             return Err(Errno(32));
         }
-        let full = self.sent.load(Ordering::SeqCst) >= self.send_buffer();
+        let full = self.sent.now() >= self.send_buffer();
         NO_ROOM.set(full);
         if full { Err(Errno::EAGAIN) } else { Ok(1) }
     }
@@ -6916,7 +6943,7 @@ impl SocketPairEnd {
         }
         // queue_oob allocates the byte's own skb, which needs room in the
         // send buffer as a part does.
-        let full = self.sent.load(Ordering::SeqCst) >= self.send_buffer();
+        let full = self.sent.now() >= self.send_buffer();
         NO_ROOM.set(full);
         if full {
             return Err(Errno::EAGAIN);
@@ -7077,7 +7104,7 @@ mod events_tests {
             Ok(2 * 9936)
         );
         assert_eq!(parts(&d), [9936, 9936]);
-        assert_eq!(c.sent.load(Ordering::SeqCst), 2 * stream_truesize(9936));
+        assert_eq!(c.sent.now(), 2 * stream_truesize(9936));
         // A plain read reads on across parts.
         let mut buf = vec![0; 200_000];
         assert_eq!(b.receive(&mut buf, true, false).unwrap().count, 100_000);
@@ -7117,6 +7144,22 @@ mod events_tests {
             let sides = a.lock_sides();
             let gone = &sides[1 - a.side];
             assert_eq!((gone.bytes.capacity(), gone.writes.capacity()), (0, 0));
+        }
+    }
+    /// A read wakes the writer before the message goes and gives its room
+    /// back. A wait that looks in between finds none, and hears of the room
+    /// as it comes.
+    #[test]
+    fn an_epoll_that_looked_before_a_message_goes_hears_of_its_room() {
+        for kind in [SOCK_STREAM, SOCK_SEQPACKET] {
+            let hub = Arc::default();
+            let e = crate::epoll::EpollInstance::new(Arc::clone(&hub));
+            let [writer, _reader] = SocketPairEnd::pair(kind, hub).unwrap();
+            let waiting = writer.charge(writer.send_buffer()).unwrap();
+            e.control(1, 3, writer.clone(), OUT, 5).unwrap();
+            assert!(e.collect(1).is_empty());
+            drop(waiting);
+            assert_eq!(e.collect(1), vec![(OUT, 5)], "{kind}");
         }
     }
     #[test]
@@ -7532,10 +7575,10 @@ mod events_tests {
         // The longest message takes more than the whole send buffer, which
         // then has no room, even for an empty one, until it is read.
         assert_eq!(a.write(&vec![1; MAX_MESSAGE]), Ok(MAX_MESSAGE));
-        assert_eq!(a.sent.load(Ordering::SeqCst), truesize(MAX_MESSAGE));
+        assert_eq!(a.sent.now(), truesize(MAX_MESSAGE));
         assert_eq!(a.write(&[]), Err(Errno::EAGAIN));
         assert_eq!(b.read(&mut [0; 1]), Ok(1));
-        assert_eq!(a.sent.load(Ordering::SeqCst), 0);
+        assert_eq!(a.sent.now(), 0);
         assert_eq!(a.write(&[2; 32]), Ok(32));
         assert_eq!(a.write(&[3; 3]), Ok(3));
         let mut bytes = [0; 40];

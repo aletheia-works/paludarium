@@ -2,7 +2,7 @@
 
 ## Catalog
 
-raw Linux ABI guestは0〜90の91件、Rust target guest timer/unixの2件、計93件を固定する。元69件のgreen source aeb7d59c8c611bc3120380ea60707e0369dfa683と品質証拠は歴史として保持する。追加67〜81はET未読追加writeとpwait一時mask境界のnative先行観測待ちであり、製品修正前にfixture-only CIで期待を取得する。保存期待fixtureは作らない。
+raw Linux ABI guestは0〜92の93件、Rust target guest timer/unixの2件、計95件を固定する。元69件のgreen source aeb7d59c8c611bc3120380ea60707e0369dfa683と品質証拠は歴史として保持する。追加67〜81はET未読追加writeとpwait一時mask境界のnative先行観測待ちであり、製品修正前にfixture-only CIで期待を取得する。保存期待fixtureは作らない。
 
 | ID | ケース | 比較 |
 | --- | --- | --- |
@@ -98,6 +98,7 @@ raw Linux ABI guestは0〜90の91件、Rust target guest timer/unixの2件、計
 | 89 | pipe_restart_alarm_after_part | 64KiB後に待つ128KiBのwriteを100msのSIGALRM（SA_RESTART）が中断。64KiBを返し再開しない。読み手は300ms後に全部読む |
 | 90 | pipe_restart_alarm_nothing_written | 満杯のpipeへの4KiBのwriteを同じSIGALRMが何も書く前に中断。SA_RESTARTで再開し、読み手が読んだ後に4096を返す |
 | 91 | epoll_et_unix_listener | AF_UNIX listenerのET待ち。最初の接続、accept後の接続、もう1つの接続でそれぞれ1回通知し、acceptだけでは通知しない |
+| 92 | epoll_room_without_a_read | 満杯のpipeをF_SETPIPE_SZで、満杯のAF_UNIX streamをSO_SNDBUFで広げる。どちらも前は通知なし、後はEPOLLOUT |
 | timer | tokio1.54.1 multi-thread runtimeの2timer完了 | stdout/stderr/exit/timeout |
 | unix | std UnixStream::pair双方向write/read | stdout/stderr/exit/timeout |
 
@@ -115,4 +116,4 @@ raw Linux ABI guestは0〜90の91件、Rust target guest timer/unixの2件、計
 
 case66はclone共有Threadがrelease atomicを受けてpeerをdrainし、親のblocking writeを進め、clear-child-TID futexで終了を回収する。releaseはsyscall開始前なので実Host waitへの到達をこのguestだけで保証しない。実待機開始後の解除は内部Host同期テストで別に確かめた。Node/実Safariでは非threaded0〜65とunixを含め、timerと66のguest threadingはwasm境界として明示する。登録/通知競合とtimer metadataの内部同期テストは製品実装後の単体テストで検証した。現moduleのNode/実Safari結果は最終原本取得まで未検証。
 
-新しいobservable syscall動作が必要になれば追加guestをnative先行で取得し、この固定93ケースを削らず追加する。Wasmは0〜81のうち66を除く81 Cケース+unix=82件、既存21との合計103件を予定し、全新結果は未検証。DGRAM/SEQPACKETとネットワーク通信は承認済み対応範囲と区別する。固定ゲストプログラムのprobe全量、wasm guest Worker達成を有限結果から推測しない。
+新しいobservable syscall動作が必要になれば追加guestをnative先行で取得し、この固定95ケースを削らず追加する。Wasmは0〜81のうち66を除く81 Cケース+unix=82件、既存21との合計103件を予定し、全新結果は未検証。DGRAM/SEQPACKETとネットワーク通信は承認済み対応範囲と区別する。固定ゲストプログラムのprobe全量、wasm guest Worker達成を有限結果から推測しない。

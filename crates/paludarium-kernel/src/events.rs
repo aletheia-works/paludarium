@@ -288,6 +288,10 @@ impl FileHandle for EventCounter {
         self.watchers.add(waiter);
         true
     }
+    /// Each change is a wake-up, made under its lock.
+    fn tells_every_change(&self) -> bool {
+        true
+    }
     fn as_any(&self) -> Option<&dyn std::any::Any> {
         Some(self)
     }

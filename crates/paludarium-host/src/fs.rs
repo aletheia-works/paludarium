@@ -1,6 +1,6 @@
 //! Typed host filesystem boundary. Guest syscall numbers never cross it.
 use paludarium_types::Errno;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, Weak};
 
 /// The clock of the wake-ups made where no machine's clock was entered
@@ -168,8 +168,59 @@ fn stamping_clock() -> Option<Arc<WakeClock>> {
 pub struct FirstWakes {
     input: AtomicU64,
     output: AtomicU64,
+    /// Where it asks to be looked at, and by what name, if it does
+    /// ([`Self::queued_on`]).
+    queue: Option<(Arc<WokenQueue>, WaiterKey)>,
+    /// It asked, and its waiter has not begun to look since.
+    queued: AtomicBool,
+}
+/// What a waiter calls itself on its [`WokenQueue`].
+pub type WaiterKey = (u32, usize);
+/// The waiters whose files changed since they were last looked at, each
+/// once, so that an epoll looks at these and not at every file it watches.
+///
+/// Files put waiters here under locks of their own, so nothing else is
+/// locked while its lock is held.
+#[derive(Default)]
+pub struct WokenQueue(Mutex<Vec<WaiterKey>>);
+impl WokenQueue {
+    /// Those that asked since the last call. Each asks no more until its
+    /// waiter calls [`FirstWakes::looking`].
+    pub fn take(&self) -> Vec<WaiterKey> {
+        std::mem::take(&mut *self.0.lock().unwrap_or_else(PoisonError::into_inner))
+    }
 }
 impl FirstWakes {
+    /// One that asks on `queue`, as `key`, to be looked at whenever its file
+    /// may have changed ([`FileHandle::tells_every_change`]).
+    pub fn queued_on(queue: &Arc<WokenQueue>, key: WaiterKey) -> Self {
+        Self {
+            queue: Some((Arc::clone(queue), key)),
+            ..Self::default()
+        }
+    }
+    /// The waiter is about to look at the file. It says so before it looks,
+    /// never after, so that a change while it looks asks again.
+    pub fn looking(&self) {
+        // Reads what the last to ask wrote, so that what that one changed
+        // before it asked is seen by the look.
+        self.queued.swap(false, Ordering::SeqCst);
+    }
+    /// Whether it asked and its waiter has not begun to look since.
+    pub fn asked(&self) -> bool {
+        self.queued.load(Ordering::SeqCst)
+    }
+    fn ask(&self) {
+        if let Some((queue, key)) = &self.queue
+            && !self.queued.swap(true, Ordering::SeqCst)
+        {
+            queue
+                .0
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .push(*key);
+        }
+    }
     /// The first wake-ups for input and for output since the last look.
     pub fn get(&self) -> (u64, u64) {
         (
@@ -186,7 +237,13 @@ impl FirstWakes {
 
 /// The waiters a file tells of its wake-ups ([`FileHandle::watch_wakes`]).
 #[derive(Default)]
-pub struct WakeWatchers(Mutex<Vec<(Weak<FirstWakes>, bool, bool)>>);
+pub struct WakeWatchers {
+    waiters: Mutex<Vec<(Weak<FirstWakes>, bool, bool)>>,
+    /// Whether there may be any, so that a file nobody watches takes no
+    /// lock to find that out. A waiter is added before it first looks at the
+    /// file, so a change that finds none here is seen by that look.
+    any: AtomicBool,
+}
 impl WakeWatchers {
     /// One more waiter to tell, of wake-ups both ways.
     pub fn add(&self, waiter: &Arc<FirstWakes>) {
@@ -195,9 +252,24 @@ impl WakeWatchers {
     /// One more waiter to tell, of wake-ups for input, for output, or
     /// both, for a file whose other way another file's wake-ups give.
     pub fn add_ways(&self, waiter: &Arc<FirstWakes>, input: bool, output: bool) {
-        let mut waiters = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut waiters = self.waiters.lock().unwrap_or_else(PoisonError::into_inner);
         waiters.retain(|(w, ..)| w.strong_count() != 0);
         waiters.push((Arc::downgrade(waiter), input, output));
+        self.any.store(true, Ordering::SeqCst);
+    }
+    /// What a poll of the file gives may have changed though the file woke
+    /// nobody: each waiter looks at it again, which is no wake-up and has no
+    /// place in time. Called once the change can be seen.
+    pub fn look(&self) {
+        if !self.any.load(Ordering::SeqCst) {
+            return;
+        }
+        let waiters = self.waiters.lock().unwrap_or_else(PoisonError::into_inner);
+        for (w, ..) in &*waiters {
+            if let Some(w) = w.upgrade() {
+                w.ask();
+            }
+        }
     }
     /// The file woke its waiters for input, for output, or both: each that
     /// had not heard of a wake-up that way since it last looked hears of
@@ -209,11 +281,14 @@ impl WakeWatchers {
     /// for a waiter that has not heard yet: a timer's expiry, noticed after
     /// it came, is stamped at its deadline ([`wake_stamp_at`]).
     pub fn woke_with(&self, input: bool, output: bool, stamp: impl FnOnce() -> u64) {
+        if !self.any.load(Ordering::SeqCst) {
+            return;
+        }
         // Read only for a waiter that has not heard yet, so a file no epoll
         // watches does not read the clock.
         let mut stamp = Some(stamp);
         let mut at = 0;
-        let mut waiters = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut waiters = self.waiters.lock().unwrap_or_else(PoisonError::into_inner);
         waiters.retain(|(w, heard_input, heard_output)| {
             let Some(w) = w.upgrade() else {
                 return false;
@@ -229,8 +304,10 @@ impl WakeWatchers {
                     let _ = first.compare_exchange(0, at, Ordering::SeqCst, Ordering::SeqCst);
                 }
             }
+            w.ask();
             true
         });
+        self.any.store(!waiters.is_empty(), Ordering::SeqCst);
     }
 }
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -312,6 +389,15 @@ pub trait FileHandle: Send + Sync {
     /// false for a file that does not, which an epoll puts there when it
     /// finds that it woke.
     fn watch_wakes(&self, _waiter: &Arc<FirstWakes>) -> bool {
+        false
+    }
+    /// Whether the waiters of [`Self::watch_wakes`] hear, at the latest as
+    /// it can be seen, of every change after which [`Self::readiness`] gives
+    /// a bit it did not give or another generation, by a wake-up or by
+    /// [`WakeWatchers::look`]. An epoll then looks at the file only after it
+    /// heard of one; at any other, on every wait. The answer never
+    /// changes while the file is open.
+    fn tells_every_change(&self) -> bool {
         false
     }
     fn as_any(&self) -> Option<&dyn std::any::Any> {

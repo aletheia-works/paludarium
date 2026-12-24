@@ -19,7 +19,7 @@ JIT = [f"--jit={n}"] if (n := os.environ.get("PALUDARIUM_TEST_JIT", "")).isdigit
 
 
 # How many numbered guests `tests/guests/events/build.sh` builds.
-CASES = 92
+CASES = 93
 # Cases whose stdout is a pipe with no reader left, natively and emulated.
 CLOSED_STDOUT = (82, 83)
 

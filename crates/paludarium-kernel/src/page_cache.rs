@@ -583,16 +583,17 @@ impl PageCaches {
                 Opened::Description(of) => self.namespaced_of(&of),
                 Opened::Kept(of) => of,
             };
-            let Some(leaving) = here.and_then(|here| {
-                departure
-                    .tables
-                    .iter()
-                    .find(|leaving| Arc::ptr_eq(here.table(), leaving.table()))
+            let Some((here, leaving)) = here.and_then(|here| {
+                let mut tables = departure.tables.iter();
+                let leaving = tables.find(|leaving| Arc::ptr_eq(here.table(), leaving.table()))?;
+                Some((here, leaving))
             }) else {
                 continue;
             };
-            let path = Place::at(&place).0;
-            if let Some(alone) = leaving.alone(&path, on) {
+            let [path] = &here.spelled_in(leaving, &[Place::at(&place).0])[..] else {
+                continue;
+            };
+            if let Some(alone) = leaving.alone(path, on) {
                 moved.push((place, alone));
             }
         }

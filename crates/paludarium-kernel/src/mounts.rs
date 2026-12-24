@@ -1826,8 +1826,8 @@ impl Tmpfs {
                 }
                 self.limits[at] = Some(limit);
             }
-            // Case folding needs CONFIG_UNICODE, which this kernel is
-            // built without, as tmpfs then refuses it (its message has its
+            // A tmpfs that ignores case is not supported: it is refused as a
+            // kernel without CONFIG_UNICODE refuses it (its message has its
             // own prefix and newline).
             b"casefold" | b"strict_encoding" => {
                 if key == b"strict_encoding" {

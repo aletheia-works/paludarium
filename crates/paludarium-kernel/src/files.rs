@@ -1003,7 +1003,8 @@ impl Files {
                 .iter()
                 .map(|leaving| {
                     let users = self.users_of(leaving.table());
-                    let staying = leaving.staying(&users.paths, &users.on);
+                    let paths = there.spelled_in(leaving, &users.paths);
+                    let staying = leaving.staying(&paths, &users.on);
                     (users, staying)
                 })
                 .unzip();

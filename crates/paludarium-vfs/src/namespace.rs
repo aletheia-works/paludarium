@@ -10,6 +10,7 @@
 //! `link_path_walk` does, stepping into the topmost mount on a directory
 //! (`handle_mounts`) and out of a mount's root with `..`
 //! (`follow_dotdot`).
+use crate::spellings::{Spellings, last_name, renamed_last};
 use crate::*;
 use std::collections::BTreeSet;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
@@ -89,6 +90,8 @@ struct Numbers {
     /// The last unique mount ID handed out (`mnt_id_ctr`), from
     /// [`UNIQUE_OFFSET`].
     uniques: std::sync::atomic::AtomicU64,
+    /// The names mounts are on that the host finds by other spellings too.
+    spellings: Spellings,
 }
 /// `MNT_UNIQUE_ID_OFFSET`: the first unique mount ID is the one after it.
 pub const UNIQUE_OFFSET: u64 = 1 << 31;
@@ -1483,7 +1486,7 @@ impl Drop for MountTable {
 }
 
 /// Whether `path` is `point` or below it.
-fn within(path: &[u8], point: &[u8]) -> bool {
+pub(crate) fn within(path: &[u8], point: &[u8]) -> bool {
     point == b"/"
         || path == point
         || path.starts_with(point) && path.get(point.len()) == Some(&b'/')
@@ -1942,19 +1945,20 @@ impl NamespacedFs {
         // A walk is only ever on a mount `mount` made or the lower
         // filesystem.
         match loc.at.map(|i| &entries[i]) {
-            Some(e) => (
-                match &e.backing {
-                    Backing::Generated(fs) => &**fs,
-                    Backing::Lower { base, view, .. } => &**view.get_or_init(|| {
-                        self.lower
-                            .uncovered(base)
-                            .unwrap_or_else(|| Arc::clone(&self.lower))
-                    }),
-                    _ => e.memory().map_or(&*self.lower, |sb| &*sb.fs),
-                },
-                e.inside(&loc.path),
-            ),
+            Some(e) => (self.files_of(e), e.inside(&loc.path)),
             None => (&*self.lower, loc.path.clone()),
+        }
+    }
+    /// The file system whose files the mount `e` shows.
+    fn files_of<'a>(&'a self, e: &'a Entry) -> &'a dyn FileSystem {
+        match &e.backing {
+            Backing::Generated(fs) => &**fs,
+            Backing::Lower { base, view, .. } => &**view.get_or_init(|| {
+                self.lower
+                    .uncovered(base)
+                    .unwrap_or_else(|| Arc::clone(&self.lower))
+            }),
+            _ => e.memory().map_or(&*self.lower, |sb| &*sb.fs),
         }
     }
     fn lstat(&self, entries: &[Entry], loc: &Loc) -> Result<FileStat, Errno> {
@@ -1989,6 +1993,11 @@ impl NamespacedFs {
         let mut loc = Self::start(entries);
         for part in self.root.split(|b| *b == b'/').filter(|p| !p.is_empty()) {
             loc.path = child_path(&loc.path, part);
+            if self.spellings().any()
+                && let Ok(stat) = self.lstat(entries, &loc)
+            {
+                self.respell(entries, &mut loc, stat.inode);
+            }
             loc = self.cross(entries, loc);
         }
         loc
@@ -2044,6 +2053,10 @@ impl NamespacedFs {
             .map(Vec::from)
             .collect();
         let mut current = Self::start(entries);
+        // Its root as the walk spells it.
+        let respelled = self.spellings().any() && self.root != b"/";
+        let own_root = respelled.then(|| self.root_loc(entries).path);
+        let own_root = own_root.as_ref().unwrap_or(&self.root);
         let mut links = 0;
         while let Some(part) = queue.pop_front() {
             if self.lstat(entries, &current)?.mode & S_IFMT != S_IFDIR {
@@ -2071,7 +2084,7 @@ impl NamespacedFs {
                 noted.climbed |= current
                     .at
                     .is_some_and(|i| matches!(entries[i].backing, Backing::Generated(_)));
-                if current.path != b"/" && current.path != self.root && !tree_root {
+                if current.path != b"/" && current.path != *own_root && !tree_root {
                     // Out of each mount whose root this is, to where it
                     // is mounted, then up (`follow_dotdot`).
                     while let Some(i) = current.at
@@ -2083,7 +2096,7 @@ impl NamespacedFs {
                 }
                 continue;
             }
-            let next = Loc {
+            let mut next = Loc {
                 at: current.at,
                 path: child_path(&current.path, &part),
             };
@@ -2105,6 +2118,9 @@ impl NamespacedFs {
                 }
                 Err(e) => return Err(e),
             };
+            if self.spellings().any() {
+                self.respell(entries, &mut next, stat.inode);
+            }
             if stat.mode & S_IFMT == S_IFLNK && (follow || !queue.is_empty() || trailing) {
                 links += 1;
                 if links > 40 {
@@ -2139,6 +2155,70 @@ impl NamespacedFs {
             return Err(Errno::ENOTDIR);
         }
         Ok(current)
+    }
+    fn spellings(&self) -> &Spellings {
+        &self.table.numbers.spellings
+    }
+    /// Has the last name of `loc`, a file there whose inode is `inode`, be
+    /// the one a mount knows it by, if the host takes the two for one name.
+    fn respell(&self, entries: &[Entry], loc: &mut Loc, inode: u64) {
+        let on = self.entry(entries, loc);
+        let Some(base) = on.base() else {
+            return;
+        };
+        let inside = on.inside(&loc.path);
+        let Some(name) = last_name(&inside) else {
+            return;
+        };
+        let directory = parent_path(&inside);
+        let fs = self.backing(entries, loc).0;
+        if let Some(kept) = (self.spellings()).kept(fs, (base, &directory), name, inode) {
+            loc.path = renamed_last(&loc.path, &kept);
+        }
+    }
+    /// `loc`, where a mount goes or whose files one is to show, by the names
+    /// its directories list, which [`Self::respell`] finds from now on.
+    fn learned(&self, entries: &[Entry], mut loc: Loc) -> Loc {
+        let on = self.entry(entries, &loc);
+        if let Some(base) = on.base() {
+            let inside = on.inside(&loc.path);
+            let fs = self.backing(entries, &loc).0;
+            let listed = self.spellings().learn(fs, base, &inside);
+            if listed != inside && within(&listed, &on.root) {
+                loc.path = joined(&on.point, &relative(&on.root, &listed));
+            }
+        }
+        if self.spellings().crowded() {
+            self.spellings().retain(&self.places_of_mounts());
+        }
+        loc
+    }
+    /// Where in the lower file system each mount of any table is, and what
+    /// it shows of it, with the mount from start-up whose files these are.
+    fn places_of_mounts(&self) -> Vec<(Vec<u8>, Vec<u8>)> {
+        let mut out = Vec::new();
+        for table in self.table.numbers.tables() {
+            let entries = table.table().snapshot();
+            for e in entries.iter() {
+                let on = Self::by_id(&entries, e.parent).filter(|on| on.id() != e.id());
+                let point = on.and_then(|on| Some((on.base()?.to_vec(), on.inside(&e.point))));
+                out.extend(point);
+                out.extend(e.base().map(|base| (base.to_vec(), e.root.clone())));
+            }
+        }
+        out
+    }
+    /// `paths`, of files by the names of their directories, as a walk
+    /// spells them.
+    fn spelled(&self, entries: &[Entry], paths: &[Vec<u8>]) -> Vec<Vec<u8>> {
+        let spelled = |path: &Vec<u8>| {
+            if !self.spellings().any() {
+                return path.clone();
+            }
+            let walked = self.walk_keeping(entries, path, false, true, false);
+            walked.map_or_else(|_| path.clone(), |loc| loc.path)
+        };
+        paths.iter().map(spelled).collect()
     }
     /// The trailing-slash check of a name to remove: it must be a directory.
     fn trailing_directory(&self, entries: &[Entry], path: &[u8]) -> Result<(), Errno> {
@@ -2262,8 +2342,24 @@ impl NamespacedFs {
     /// reads it; then each table's own, one at a time. None is taken inside
     /// another the other way round.
     fn renamed(&self, on: &Entry, a: &[u8], b: &[u8], swap: bool) -> Result<(), Errno> {
-        let (a, b) = (on.inside(a), on.inside(b));
-        for table in self.table.numbers.tables() {
+        let (a, mut b) = (on.inside(a), on.inside(b));
+        let tables = self.table.numbers.tables();
+        let mut moved = None;
+        if let Some(base) = on.base() {
+            let moves = |table: &Arc<dyn Listed>| {
+                let (moves, roots) = Self::followed(&table.table().snapshot(), on, &a, &b, swap);
+                !moves.is_empty() || !roots.is_empty()
+            };
+            if tables.iter().any(moves) {
+                self.spellings().forget(base, &a);
+                if swap {
+                    self.spellings().forget(base, &b);
+                }
+                b = self.spellings().learn(self.files_of(on), base, &b);
+                moved = Some(base);
+            }
+        }
+        for table in tables {
             let table = table.shared();
             let (moves, roots) = Self::followed(&table.snapshot(), on, &a, &b, swap);
             if moves.is_empty() && roots.is_empty() {
@@ -2281,7 +2377,22 @@ impl NamespacedFs {
                 Ok(())
             })?;
         }
+        if let Some(base) = moved {
+            for (of, path) in self.places_of_mounts() {
+                if of == base && (within(&path, &b) || swap && within(&path, &a)) {
+                    self.spellings().learn(self.files_of(on), base, &path);
+                }
+            }
+        }
         Ok(())
+    }
+    /// The name of a rename to `new` as it was given, where `to` is where
+    /// `from` is, by another spelling: the host may take it on.
+    fn spelled_anew(from: &[u8], to: Vec<u8>, new: &[u8]) -> Vec<u8> {
+        match last_name(new) {
+            Some(name) if from == to => renamed_last(&to, name),
+            _ => to,
+        }
     }
     /// Whether taking mount `e` away would leave the lower filesystem's
     /// own mount showing (see [`Target::boot`]): one from start-up not yet
@@ -2555,6 +2666,7 @@ impl NamespacedFs {
         if !self.is_directory(&entries, &loc)? {
             return Err(Errno::ENOTDIR);
         }
+        let loc = self.learned(&entries, loc);
         let parent = self.entry(&entries, &loc);
         let mut entry = self.new_entry(new, parent.id(), loc.path.clone());
         // `attach_recursive_mnt`: a mount on a shared one is shared too.
@@ -2763,7 +2875,9 @@ impl NamespacedFs {
         self.swept();
         let entries = self.table.snapshot();
         let from = self.walk(&entries, source, true, false, true)?;
+        let from = self.learned(&entries, from);
         let to = self.walk(&entries, target, true, false, true)?;
+        let to = self.learned(&entries, to);
         let parent = self.entry(&entries, &to);
         let of = Copied {
             recurse,
@@ -2843,6 +2957,7 @@ impl NamespacedFs {
         self.swept();
         let entries = self.table.snapshot();
         let from = self.walk(&entries, source, follow, false, true)?;
+        let from = self.learned(&entries, from);
         let kept = admit()?;
         let of = Copied {
             recurse,
@@ -2895,6 +3010,7 @@ impl NamespacedFs {
         self.swept();
         let entries = self.table.snapshot();
         let from = self.walk(&entries, source, follow, false, true)?;
+        let from = self.learned(&entries, from);
         if self.lstat(&entries, &from)?.mode & S_IFMT != S_IFDIR {
             return Err(Errno::ENOTDIR);
         }
@@ -3180,6 +3296,8 @@ impl NamespacedFs {
             return Err(Errno::EINVAL);
         }
         let to = self.walk(&entries, target, follow_target, false, true)?;
+        let to = self.learned(&entries, to);
+        let paths = &self.spelled(&entries, paths)[..];
         let directory = |loc: &Loc| self.is_directory(&entries, loc);
         if directory(&from)? != directory(&to)? {
             return Err(Errno::EINVAL);
@@ -3380,7 +3498,9 @@ impl NamespacedFs {
         let new_loc = self.walk(&entries, new, true, false, true)?;
         let old_loc = put_old
             .map(|put_old| self.walk(&entries, put_old, true, false, true))
-            .transpose()?;
+            .transpose()?
+            .map(|loc| self.learned(&entries, loc));
+        let paths = &self.spelled(&entries, paths)[..];
         let root_loc = self.walk(&entries, root, true, false, true)?;
         let new_mnt = self.entry(&entries, &new_loc);
         let old = old_loc.map(|loc| (self.entry(&entries, &loc), loc.path));
@@ -3490,6 +3610,7 @@ impl NamespacedFs {
         on: &[Option<u64>],
     ) -> Result<(Vec<Vec<u8>>, Vec<MountPin>), Errno> {
         let numbers = Arc::clone(&self.table.numbers);
+        let paths = &self.spelled(&self.table.snapshot(), paths)[..];
         let (placed, pins, left, told) = self.table.update(|entries| {
             let below = entries.iter().position(|e| e.hidden).ok_or(Errno::EINVAL)?;
             let i = Self::root_index(entries);
@@ -3620,6 +3741,12 @@ impl NamespacedFs {
             spread,
             tables: out,
         }
+    }
+    /// `paths`, of files on the mounts of `leaving`'s table, by the names
+    /// those mounts are on, for [`Leaving::staying`] and [`Leaving::alone`].
+    #[must_use]
+    pub fn spelled_in(&self, leaving: &Leaving, paths: &[Vec<u8>]) -> Vec<Vec<u8>> {
+        self.spelled(&leaving.entries, paths)
     }
     /// Takes away what `departure` says ([`Self::leaving`]), where the
     /// mounts `staying` that go stay as trees of their own that
@@ -4818,7 +4945,10 @@ impl HostFs for NamespacedFs {
                     !Self::respelled(&*self.view, old, inode, &before)
                 });
                 return match places {
-                    Some(((on, a), (_, b))) if !stayed => self.renamed(&on, &a, &b, exchange),
+                    Some(((on, a), (_, b))) if !stayed => {
+                        let b = Self::spelled_anew(&a, b, new);
+                        self.renamed(&on, &a, &b, exchange)
+                    }
                     _ => Ok(()),
                 };
             }
@@ -4829,7 +4959,8 @@ impl HostFs for NamespacedFs {
             self.trailing_directory(&entries, new)?;
         }
         let from = self.walk(&entries, old, false, false, false)?;
-        let to = self.walk(&entries, new, false, !exchange, false)?;
+        let mut to = self.walk(&entries, new, false, !exchange, false)?;
+        to.path = Self::spelled_anew(&from.path, to.path, new);
         if from.at != to.at {
             return Err(EXDEV);
         }
@@ -4977,6 +5108,9 @@ pub use generated::{
     WeakGeneratedSuper,
 };
 
+#[cfg(test)]
+#[path = "spellings_tests.rs"]
+mod spellings_tests;
 #[cfg(test)]
 #[path = "namespace_tests.rs"]
 mod tests;

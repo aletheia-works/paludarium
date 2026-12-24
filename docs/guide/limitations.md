@@ -2288,8 +2288,8 @@ still follow 7.0 and are moving to master
   `mpol`, `noswap` and the quota options are taken, checked as
   Linux checks them (a remount that turns on `noswap` or quotas, or
   changes a quota limit, is `EINVAL`) and shown, but do nothing, and
-  `casefold` and `strict_encoding` are `EINVAL`, as from a
-  kernel without `CONFIG_UNICODE`. A remount read-only is not refused
+  `casefold` and `strict_encoding` are not supported (`EINVAL`), where
+  Linux's tmpfs can ignore case. A remount read-only is not refused
   for a file that is unlinked but still open (Linux's `s_remove_count`).
   A remount of a mount from start-up changes only its superblock's common
   flags: a `hostfs` one takes no option but the common ones
@@ -3084,13 +3084,26 @@ still follow 7.0 and are moving to master
   every host, where Linux gives what the filesystem has allocated so far,
   which some (ext4 with delayed allocation, overlayfs) count later than
   `st_blocks`.
-- **Mounts in a host directory that ignores case**: on a host whose file
-  system takes `old` and `OLD` for one name (macOS and Windows by default),
-  a mount on a file or directory of a mounted host directory is found only by
-  the spelling it was made with, or by the new one once a rename changed it.
-  Another spelling leads to the host's file under the mount, which `rmdir` or
-  `unlink` can then remove. Linux finds the mount by each spelling of a name
-  in a directory that ignores case. This is being implemented.
+- **Mounts in a host directory that ignores case**: where a directory of a
+  mounted host directory takes `old` and `OLD` for one name (macOS and Windows
+  by default, `chattr +F` on Linux), a mount in it is found by each spelling
+  the host takes, as on Linux. The host is asked name by name, and what
+  follows stays different:
+  - Where the host cannot be asked, such as in a directory that may not be
+    listed, the spellings are told apart: a mount is found only by the one it
+    was made with, and another leads to the host's file under it, which
+    `rmdir` or `unlink` can then remove. So it is for a file with several
+    links in one directory on hosts other than macOS, as they do not tell
+    which link another spelling is.
+  - A directory of a Linux host with names that are not ASCII is asked for its
+    `+F` flag, and one whose names have no letters is taken to tell them apart.
+  - A rename that only changes the case of a name changes the host's file on
+    macOS and Windows, and the mounts on it and below it go to the new
+    spelling. Linux keeps the old one.
+  - Away from a mount, `getcwd` and `/proc/<pid>/fd` give the spelling a path
+    was opened with, where Linux gives the one the directory lists.
+  - A host directory mounted at start-up inside another one is found only by
+    the spelling it was given.
 - **A host directory that cannot be listed, on macOS**: in a directory of a
   mounted host directory that the user may search but not read (such as mode
   `0300`), each call on a name in it gives `EACCES` on a macOS host

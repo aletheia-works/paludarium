@@ -17,7 +17,7 @@ fn machine() -> (Arc<dyn FileSystem>, NamespacedFs) {
     (lower, fs)
 }
 
-fn tmpfs(blocks: u64) -> NewTmpfs {
+pub(super) fn tmpfs(blocks: u64) -> NewTmpfs {
     let fs = MemFs::new();
     fs.set_mode(b"/", 0o1777).unwrap();
     NewTmpfs {
@@ -1282,7 +1282,7 @@ fn a_move_is_checked_in_linux_order() {
 /// A machine with `/tmp`, `/new` and a mount from start-up of a host
 /// directory, named `name`, at `/data` holding `/data/x`; the directory
 /// goes when the guard does.
-fn machine_with_data(name: &str) -> (NamespacedFs, HostDir) {
+pub(super) fn machine_with_data(name: &str) -> (NamespacedFs, HostDir) {
     let base = MemFs::new();
     base.mkdir(b"/tmp", 0o1777).unwrap();
     base.mkdir(b"/new", 0o755).unwrap();
@@ -1313,7 +1313,7 @@ fn names(fs: &NamespacedFs, path: &[u8]) -> Vec<Vec<u8>> {
         .collect()
 }
 /// A host directory removed when it goes.
-struct HostDir(std::path::PathBuf);
+pub(super) struct HostDir(std::path::PathBuf);
 impl Drop for HostDir {
     fn drop(&mut self) {
         let _ = std::fs::remove_dir_all(&self.0);

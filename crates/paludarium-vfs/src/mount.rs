@@ -331,6 +331,14 @@ impl HostFs for MountedFs {
     fn walk_end(&self, p: &[u8], follow: bool) -> Option<(Vec<u8>, bool)> {
         self.resolve_end(p, follow, true).ok()
     }
+    fn takes_spellings(&self, p: &[u8]) -> bool {
+        self.route(p)
+            .is_ok_and(|(_, fs, p)| p != b"." && fs.takes_spellings(&p))
+    }
+    fn listed_name(&self, p: &[u8]) -> Option<Vec<u8>> {
+        let (_, fs, p) = self.route(p).ok()?;
+        (p != b".").then(|| fs.listed_name(&p))?
+    }
     fn mkdir(&self, p: &[u8], m: u32) -> Result<(), Errno> {
         let p = self.resolve(p, false, true)?;
         let (_, fs, p) = self.route(&p)?;

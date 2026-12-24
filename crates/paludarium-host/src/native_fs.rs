@@ -548,6 +548,50 @@ impl NativeFs {
         .map_err(err)?;
         cap_key(&m)
     }
+    /// Whether the directory at `p`, the mount's own for none, is one that
+    /// ignores case (`FS_CASEFOLD_FL`).
+    #[cfg(target_os = "linux")]
+    fn folds_case(&self, p: &[u8]) -> bool {
+        const FS_CASEFOLD_FL: u32 = 0x4000_0000;
+        let folds = || {
+            let directory = if p.is_empty() {
+                self.root.try_clone().ok()?
+            } else {
+                self.root.open_dir(path(p).ok()?).ok()?
+            };
+            let flags = rustix::fs::ioctl_getflags(&directory).ok()?;
+            Some(flags.bits() & FS_CASEFOLD_FL != 0)
+        };
+        folds().unwrap_or(false)
+    }
+    #[cfg(not(target_os = "linux"))]
+    fn folds_case(&self, _: &[u8]) -> bool {
+        false
+    }
+    /// The last name of `p` as the host spells it once it opened the file by
+    /// it (`F_GETPATH`), which tells one of several links from the others.
+    /// None for a file that cannot be opened, or that an open would wait for
+    /// or do something to.
+    #[cfg(target_os = "macos")]
+    fn opened_name(&self, p: &Path) -> Option<std::ffi::OsString> {
+        use rustix::fs::{Mode, OFlags};
+        use std::os::unix::ffi::OsStringExt;
+        const EVENTS_ONLY: OFlags = OFlags::from_bits_retain(0x8000); // O_EVTONLY
+        const THE_LINK: OFlags = OFlags::from_bits_retain(0x20_0000); // O_SYMLINK
+        let kind = self.root.symlink_metadata(p).ok()?.file_type();
+        if !(kind.is_dir() || kind.is_file() || kind.is_symlink()) {
+            return None;
+        }
+        let above = match p.parent().filter(|p| !p.as_os_str().is_empty()) {
+            Some(parent) => self.root.open_dir(parent),
+            None => self.root.try_clone(),
+        };
+        let how = EVENTS_ONLY | THE_LINK | OFlags::NONBLOCK | OFlags::CLOEXEC;
+        let file = rustix::fs::openat(&above.ok()?, p.file_name()?, how, Mode::empty()).ok()?;
+        let mut path = rustix::fs::getpath(&file).ok()?.into_bytes();
+        let name = path.split_off(path.iter().rposition(|&b| b == b'/')? + 1);
+        (!name.is_empty()).then(|| std::ffi::OsString::from_vec(name))
+    }
     /// [`made`] for the file just made at `p`; one that is gone already
     /// has nothing to drop.
     fn made(&self, p: &[u8]) {
@@ -1361,6 +1405,67 @@ impl HostFs for NativeFs {
         }
         .map_err(err)?;
         cap_stat(m)
+    }
+    /// Asked with the case of its ASCII letters changed. Whether the
+    /// directory takes other spellings of the rest of a name is only told on
+    /// Linux; elsewhere it is said to, and [`Self::listed_name`] tells.
+    fn takes_spellings(&self, p: &[u8]) -> bool {
+        let at = p.iter().rposition(|&b| b == b'/').map_or(0, |at| at + 1);
+        let name = &p[at..];
+        if name.is_empty() || name == b"." || name == b".." {
+            return false;
+        }
+        if !name.is_ascii() && (cfg!(not(target_os = "linux")) || self.folds_case(&p[..at])) {
+            return true;
+        }
+        if !name.iter().any(u8::is_ascii_alphabetic) {
+            return false;
+        }
+        let mut other = p.to_vec();
+        for b in &mut other[at..] {
+            if b.is_ascii_alphabetic() {
+                *b ^= 0x20;
+            }
+        }
+        let (Ok(file), Ok(found)) = (self.metadata(p, false), self.key(&other, false)) else {
+            return false;
+        };
+        self.key(p, false) == Ok(found)
+            && (file.mode & 0o170_000 == 0o040_000
+                || file.links <= 1
+                || self.listed_name(&other).is_some()
+                || self.listed_name(p).is_some())
+    }
+    fn listed_name(&self, p: &[u8]) -> Option<Vec<u8>> {
+        let relative = path(p).ok()?;
+        let name = relative.file_name()?;
+        #[cfg(target_os = "macos")]
+        if let Some(listed) = self.opened_name(&relative) {
+            return (listed != name).then(|| bytes(Path::new(&listed)));
+        }
+        let above = relative.parent().unwrap_or(Path::new(""));
+        let entries = if above.as_os_str().is_empty() {
+            self.root.entries()
+        } else {
+            self.root.read_dir(above)
+        };
+        let mut names = Vec::new();
+        for entry in entries.ok()? {
+            let listed = entry.ok()?.file_name();
+            if listed == name {
+                return None;
+            }
+            names.push(bytes(&above.join(listed)));
+        }
+        let key = self.key(p, false).ok()?;
+        let mut same = names
+            .into_iter()
+            .filter(|other| self.key(other, false) == Ok(key));
+        // Of several links to the file, which one it is cannot be told.
+        match (same.next(), same.next()) {
+            (Some(one), None) => Some(bytes(Path::new(path(&one).ok()?.file_name()?))),
+            _ => None,
+        }
     }
     fn statfs(&self, p: &[u8]) -> Result<FsStats, Errno> {
         // The path must exist, as for Linux's statfs.

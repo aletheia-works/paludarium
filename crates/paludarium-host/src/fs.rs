@@ -727,6 +727,17 @@ pub trait HostFs: Send + Sync {
     fn walk_end(&self, _path: &[u8], _follow: bool) -> Option<(Vec<u8>, bool)> {
         None
     }
+    /// Whether the directory `path` is in may find it by other spellings of
+    /// its last name too, as in another case: false where that cannot be
+    /// told. The file is there, and its directories are resolved.
+    fn takes_spellings(&self, _path: &[u8]) -> bool {
+        false
+    }
+    /// The last name of `path` as its directory lists it, where that is
+    /// another spelling of it: none where it is the same, or cannot be told.
+    fn listed_name(&self, _path: &[u8]) -> Option<Vec<u8>> {
+        None
+    }
     fn mkdir(&self, path: &[u8], mode: u32) -> Result<(), Errno>;
     fn unlink(&self, path: &[u8], directory: bool) -> Result<(), Errno>;
     fn link(&self, old: &[u8], new: &[u8]) -> Result<(), Errno>;

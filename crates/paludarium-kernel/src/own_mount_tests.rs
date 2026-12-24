@@ -9,6 +9,7 @@ const OPEN: u64 = 2;
 const MMAP: u64 = 9;
 const MKDIR: u64 = 83;
 const UNLINK: u64 = 87;
+const SYMLINK: u64 = 88;
 const CHMOD: u64 = 90;
 const FCHMOD: u64 = 91;
 const CHOWN: u64 = 92;
@@ -31,6 +32,7 @@ const O_NONBLOCK: u64 = 0o4000;
 const AT_EMPTY_PATH: u64 = 0x1000;
 const EROFS: i64 = -30;
 const EPERM: i64 = -1;
+const EBUSY: i64 = -16;
 
 /// A tmpfs on `/tmp/a`, and an empty `/tmp/b`.
 fn made() -> Env {
@@ -443,4 +445,70 @@ fn a_file_made_by_way_of_a_link_goes_by_the_mount_it_was_made_on() {
             assert_eq!(status(&mut e, "/tmp/a/new").0, mode, "{label}");
         }
     }
+}
+
+/// A file keeps the mount it was opened on in use, however it was opened:
+/// `umount2` of it is `EBUSY` until the file is closed. An open end of a FIFO
+/// does not (a limitation).
+#[test]
+fn a_file_keeps_its_mount_in_use_however_it_was_opened() {
+    const CLOSE: u64 = 3;
+    const O_CREAT: u64 = 0o100;
+    const O_EXCL: u64 = 0o200;
+    const O_DIRECTORY: u64 = 0o200000;
+    const O_NOFOLLOW: u64 = 0o400000;
+    const O_TMPFILE: u64 = 0o20200000;
+    let mut e = Env::new();
+    assert_eq!(e.on(MKDIR, "/tmp/a", [0o755, 0]), 0);
+    for (to, at) in [("/tmp/a/f", "/tmp/to-f"), ("/tmp/a/new", "/tmp/to-new")] {
+        assert_eq!(e.two(SYMLINK, to, at), 0);
+    }
+    // Whether it is opened again by its descriptor's link, then removed.
+    let ways = [
+        ("/tmp/a/f", 0, false, false),
+        ("/tmp/a/f", 2, false, false),
+        ("/tmp/a/f", 3, false, false),
+        ("/tmp/a/new", 2 | O_CREAT, false, false),
+        ("/tmp/a/new", 2 | O_CREAT | O_EXCL, false, false),
+        ("/tmp/a/f", O_PATH, false, false),
+        ("/tmp/a/f", 0, true, false),
+        ("/tmp/a/f", O_PATH, true, false),
+        ("/tmp/a/f", 0, false, true),
+        ("/tmp/a", 2 | O_TMPFILE, false, false),
+        ("/tmp/a", O_DIRECTORY, false, false),
+        ("/tmp/a", O_PATH, false, false),
+        ("/tmp/a/fifo", O_PATH, false, false),
+        ("/tmp/a/link", O_PATH | O_NOFOLLOW, false, false),
+        ("/tmp/a/nothing", O_PATH | O_NOFOLLOW, false, false),
+        ("/tmp/a/link", 0, false, false),
+        ("/tmp/to-f", 0, false, false),
+        ("/tmp/to-new", 2 | O_CREAT, false, false),
+    ];
+    let mut wrong = Vec::new();
+    for (path, flags, again, removed) in ways {
+        let (at, kind) = (e.put(0, "/tmp/a"), e.put(1, "tmpfs"));
+        assert_eq!(e.call(MOUNT, [kind, at, kind, 0, 0]), 0);
+        assert_eq!(e.on(MKNOD, "/tmp/a/f", [0o100644, 0]), 0);
+        assert_eq!(e.on(MKNOD, "/tmp/a/fifo", [0o010644, 0]), 0);
+        assert_eq!(e.two(SYMLINK, "f", "/tmp/a/link"), 0);
+        assert_eq!(e.two(SYMLINK, "/none", "/tmp/a/nothing"), 0);
+        let mut fd = opened(&mut e, path, flags);
+        if again {
+            let other = if flags & O_PATH == 0 { O_PATH } else { 0 };
+            let link = opened(&mut e, &format!("/proc/self/fd/{fd}"), other);
+            assert_eq!(e.call(CLOSE, [fd, 0, 0, 0, 0]), 0);
+            fd = link;
+        }
+        if removed {
+            assert_eq!(e.on(UNLINK, path, [0, 0]), 0);
+        }
+        let open = e.on(UMOUNT2, "/tmp/a", [0, 0]);
+        assert_eq!(e.call(CLOSE, [fd, 0, 0, 0, 0]), 0);
+        if open != EBUSY {
+            wrong.push(format!("{path} {flags:o} {again} {removed}: {open}"));
+            continue;
+        }
+        assert_eq!(e.on(UMOUNT2, "/tmp/a", [0, 0]), 0, "{path} {flags:o}");
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
 }

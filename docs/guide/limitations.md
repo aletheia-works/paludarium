@@ -2249,7 +2249,11 @@ still follow 7.0 and are moving to master
   (`EINVAL`), and the root's tmpfs options are checked but keep nothing.
   `fchmod`, `fchown` and `futimens` ask the mount the file was opened on for
   `EROFS`, and `mmap` asks it for `noexec`, wherever that mount is now, as
-  Linux does. The other calls find a descriptor's mount by the path it was
+  Linux does. An open file keeps such a mount in use, so `umount2` of it is
+  `EBUSY`, with two exceptions, where it succeeds: a file opened on a mount
+  from start-up before `pivot_root` made that one that can go, and an open end
+  of a FIFO. This is being implemented.
+  The other calls find a descriptor's mount by the path it was
   opened at, or by where the file now is, so a remount or a mount on that path
   since the open counts, where Linux's keep the file's own mount:
   `fsetxattr`, `fremovexattr`, `FS_IOC_SETFLAGS` and `fstatfs` by a

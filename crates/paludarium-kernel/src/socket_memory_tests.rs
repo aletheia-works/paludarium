@@ -2148,6 +2148,8 @@ enum Sent {
 }
 /// A page, whole ones of which a connection's bytes count as.
 const PAGE: u64 = 4096;
+/// What a connection takes however full the limit is.
+const FIRST: usize = 0x4000;
 const TCP_CORK: (u64, u64) = (6, 3);
 /// `SOF_TIMESTAMPING_OPT_TSONLY`, and `_OPT_ID`.
 const ALONE: u32 = 0x800;
@@ -2598,8 +2600,8 @@ fn the_longest_message_to_the_dns_stub_leaves_the_next_to_be_answered() {
     assert_eq!(meter.used(), 0);
 }
 
-/// Answers the memory limit has no room for come all the same, a page at a
-/// time, as they are read; what each connection holds meanwhile past the limit
+/// Answers the memory limit has no room for come all the same, piece by
+/// piece, as they are read; what each connection holds meanwhile past the limit
 /// is no more than that and an answer.
 #[test]
 fn answers_past_the_memory_limit_come_as_they_are_read() {
@@ -2621,11 +2623,19 @@ fn answers_past_the_memory_limit_come_as_they_are_read() {
         lookup.finish(Ok(vec!["192.0.2.5".parse().unwrap(); addresses]));
     }
     let answer = asked[0].1 + 16 * addresses as u64;
-    let most = 20 * (PAGE + answer.next_multiple_of(PAGE) + PAGE);
+    let most = 20 * (FIRST as u64 + answer.next_multiple_of(PAGE) + PAGE);
     assert!(meter.used() - rest <= most, "{}", meter.used() - rest);
     for (tcp, len) in asked {
-        let first = receive_bytes(&mut f, tcp, 0x6000, MSG_PEEK);
-        assert_eq!(first, PAGE);
+        // Those first bytes, and more only where answered queries gave their room back.
+        // FIONREAD
+        assert_eq!(f.ret(16, [tcp, 0x541b, DATA + 0x200, 0, 0, 0]), 0);
+        let mut waits = [0; 4];
+        f.mem.read(GuestAddr(DATA + 0x200), &mut waits).unwrap();
+        let waits = u64::from(u32::from_le_bytes(waits));
+        assert!(
+            (FIRST as u64..=held + FIRST as u64).contains(&waits),
+            "{waits} of {held}"
+        );
         assert_eq!(drained(&mut f, tcp), 3 * (len + 16 * addresses as u64));
     }
     assert_eq!(meter.used(), rest);
@@ -2806,7 +2816,7 @@ fn short_queries_past_the_memory_limit_are_worked_on_one_by_one() {
                 };
                 shuts(&mut f, Shut::AtOnce);
                 let answer = len + 16 * addresses as u64;
-                let most = PLENTY + 2 * PAGE + answer.next_multiple_of(PAGE);
+                let most = PLENTY + PAGE + FIRST as u64 + answer.next_multiple_of(PAGE);
                 let mut got = 0;
                 let mut ended = 0;
                 while got < count * answer {
@@ -2821,7 +2831,8 @@ fn short_queries_past_the_memory_limit_are_worked_on_one_by_one() {
                     }
                     for (_, lookup) in &lookups[ended..] {
                         lookup.finish(Ok(vec!["192.0.2.5".parse().unwrap(); addresses]));
-                        assert!(meter.used() <= most, "{row}");
+                        let used = meter.used();
+                        assert!(used <= most, "{row}: {used} of {most}");
                     }
                     ended = lookups.len();
                     if first {
@@ -2904,4 +2915,234 @@ fn a_send_keeps_its_options_until_the_stamps_have_them() {
             });
         });
     });
+}
+
+/// What a connection to the host takes at the limit depends on what it holds
+/// alone: not on who waits for it and how, nor on whether it is shut for
+/// reading, and an end or a reset behind it is heard.
+#[test]
+fn a_connection_takes_its_first_bytes_at_the_limit_whoever_waits() {
+    const ET: u32 = 1 << 31;
+    #[derive(Clone, Copy, Debug)]
+    enum Waiter {
+        Nobody,
+        Read,
+        Poll(u32),
+        Epoll(u32),
+        /// An epoll that watches an epoll.
+        Nested(u32),
+    }
+    use Waiter::*;
+    let waiters = [
+        Nobody,
+        Read,
+        Poll(1),
+        Poll(4),
+        Epoll(1),
+        Epoll(1 | ET),
+        Epoll(4 | ET),
+        Nested(1),
+        Nested(1 | ET),
+    ];
+    for (max, taken) in [(0, FIRST), (PLENTY, 20_000)] {
+        for waiter in waiters {
+            for (shut, end) in [false, true]
+                .map(|shut| [0, 1, 2].map(|end| (shut, end)))
+                .concat()
+            {
+                let case = format!("{max} {waiter:?} {shut} {end}");
+                let (mut f, meter) = limited(&["127.0.0.1"], max);
+                let fd = f.ret(41, [2, 1 | NONBLOCK, 0, 0, 0, 0]);
+                inet_address(&f, DATA + 0x100, [127, 0, 0, 1], 80);
+                f.ret(42, [fd, DATA + 0x100, 16, 0, 0, 0]);
+                let stream = f.host.streams.lock().unwrap()[0].clone();
+                stream.connected(None);
+                let watch = |f: &mut Fixture, fd: u64, events: u32| {
+                    let epoll = f.ret(291, [0; 6]);
+                    let mut event = events.to_le_bytes().to_vec();
+                    event.extend([0; 8]);
+                    f.mem.write(GuestAddr(DATA + 0x200), &event).unwrap();
+                    assert_eq!(f.ret(233, [epoll, 1, fd, DATA + 0x200, 0, 0]), 0);
+                    epoll
+                };
+                let epoll = match waiter {
+                    Epoll(events) => watch(&mut f, fd, events),
+                    Nested(events) => {
+                        let inner = watch(&mut f, fd, events);
+                        watch(&mut f, inner, events)
+                    }
+                    _ => 0,
+                };
+                let wait = |f: &mut Fixture| match waiter {
+                    Nobody => 0,
+                    Read => receive_bytes(f, fd, 1, 2),
+                    Poll(events) => {
+                        let mut poll = (fd as u32).to_le_bytes().to_vec();
+                        poll.extend(events.to_le_bytes());
+                        f.mem.write(GuestAddr(DATA + 0x200), &poll).unwrap();
+                        f.ret(7, [DATA + 0x200, 1, 0, 0, 0, 0])
+                    }
+                    Epoll(_) | Nested(_) => f.ret(232, [epoll, DATA + 0x300, 1, 0, 0, 0]),
+                };
+                wait(&mut f);
+                if shut {
+                    // shutdown(SHUT_RD).
+                    assert_eq!(f.ret(48, [fd, 0, 0, 0, 0, 0]), 0, "{case}");
+                    wait(&mut f);
+                }
+                // Reads until nothing is left: how much, and what the last gave.
+                let drain = |f: &mut Fixture| {
+                    let mut all = 0;
+                    loop {
+                        let n = receive_bytes(f, fd, 0x1000, 0);
+                        if n as i64 <= 0 {
+                            break (all, n);
+                        }
+                        all += n;
+                    }
+                };
+                let dry = if shut {
+                    0
+                } else {
+                    Errno::EAGAIN.to_syscall_return()
+                };
+                // Twice: what is read makes room for as much again.
+                for _ in 0..2 {
+                    assert_eq!(stream.receive(&[7; 20_000]), taken, "{case}");
+                    let more = if max == 0 { 0 } else { 20_000 };
+                    assert_eq!(stream.receive(&[7; 20_000]), more, "{case}");
+                    // Readable, or MSG_PEEK's one byte.
+                    let heard = !matches!(waiter, Nobody | Poll(4) | Epoll(0x8000_0004));
+                    if heard {
+                        assert_eq!(wait(&mut f), 1, "{case}");
+                    }
+                    let all = (taken + more) as u64;
+                    assert_eq!(drain(&mut f), (all, dry), "{case}");
+                    assert_eq!(meter.used(), 0, "{case}");
+                }
+                // The end comes behind the last bytes.
+                assert_eq!(stream.receive(&[7; FIRST]), FIRST, "{case}");
+                match end {
+                    0 => continue,
+                    1 => stream.end(),
+                    _ => stream.fail(Errno(104)),
+                }
+                let last = match end {
+                    2 if !shut => Errno(104).to_syscall_return(),
+                    _ => 0,
+                };
+                assert_eq!(drain(&mut f), (FIRST as u64, last), "{case}");
+            }
+        }
+    }
+}
+
+/// However many connections there are, what they hold past the limit is a
+/// 16 KiB each, which goes with them.
+#[test]
+fn many_connections_hold_16_kib_each_past_the_limit() {
+    const MANY: u64 = 200;
+    for max in [0, 0x2000, 0x8000] {
+        let (mut f, meter) = limited(&["127.0.0.1"], max);
+        inet_address(&f, DATA + 0x100, [127, 0, 0, 1], 80);
+        let fds: Vec<u64> = (0..MANY)
+            .map(|_| {
+                let fd = f.ret(41, [2, 1 | NONBLOCK, 0, 0, 0, 0]);
+                f.ret(42, [fd, DATA + 0x100, 16, 0, 0, 0]);
+                fd
+            })
+            .collect();
+        let streams = f.host.streams.lock().unwrap().clone();
+        assert_eq!(streams.len() as u64, MANY);
+        // Open and idle, they hold nothing.
+        for stream in &streams {
+            stream.connected(None);
+        }
+        assert_eq!(meter.used(), 0, "{max}");
+        let fill = || {
+            for stream in &streams {
+                stream.receive(&[7; 20_000]);
+                stream.receive(&[7; 20_000]);
+            }
+        };
+        fill();
+        // The first takes all the limit has room for.
+        let first = max.max(FIRST as u64);
+        assert_eq!(meter.used(), first + (MANY - 1) * FIRST as u64, "{max}");
+        // Read, they hold as much again and no more.
+        for &fd in &fds {
+            assert!(drained(&mut f, fd) > 0);
+        }
+        assert_eq!(meter.used(), 0, "{max}");
+        fill();
+        assert_eq!(meter.used(), first + (MANY - 1) * FIRST as u64, "{max}");
+        for (closed, &fd) in fds.iter().enumerate() {
+            assert_eq!(f.ret(3, [fd, 0, 0, 0, 0, 0]), 0);
+            let left = MANY - 1 - closed as u64;
+            assert_eq!(meter.used(), left * FIRST as u64, "{max} {closed}");
+        }
+    }
+}
+
+#[test]
+fn a_wait_has_a_connection_try_again_once_memory_is_free() {
+    let (mut f, _meter) = limited(&["127.0.0.1"], FIRST as u64 + PAGE);
+    let (from, to) = connected(&mut f, Kind::Unix(1));
+    let fd = f.ret(41, [2, 1 | NONBLOCK, 0, 0, 0, 0]);
+    inet_address(&f, DATA + 0x100, [127, 0, 0, 1], 80);
+    assert_eq!(
+        f.ret(42, [fd, DATA + 0x100, 16, 0, 0, 0]),
+        Errno(115).to_syscall_return()
+    );
+    struct Kicks(AtomicU64);
+    impl paludarium_host::net::Driver for Kicks {
+        fn kick(&self) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+    let kicks = Arc::new(Kicks(AtomicU64::new(0)));
+    let stream = f.host.streams.lock().unwrap()[0].clone();
+    stream.set_driver(Arc::clone(&kicks) as Arc<dyn paludarium_host::net::Driver>);
+    stream.connected(None);
+    assert_eq!(send(&mut f, from, 1), 1);
+    assert_eq!(stream.receive(&[7; 0x5000]), FIRST);
+    // Another thread reads; this one is in a wait, which only looks at what
+    // is due.
+    let held = f.kernel.files.descriptor(to).unwrap().file;
+    assert_eq!(held.read(&mut [0]), Ok(1));
+    let before = kicks.0.load(Ordering::SeqCst);
+    f.kernel.files.readiness.deadlines.run(|| None);
+    assert_eq!(kicks.0.load(Ordering::SeqCst), before + 1);
+    assert_eq!(stream.receive(&[7; 4096]), 4096);
+}
+
+#[test]
+fn what_the_host_has_waits_for_room_under_the_memory_limit() {
+    let (mut f, meter) = limited(&["127.0.0.1"], 0x5000);
+    let fd = f.ret(41, [2, 1 | NONBLOCK, 0, 0, 0, 0]);
+    inet_address(&f, DATA + 0x100, [127, 0, 0, 1], 80);
+    assert_eq!(
+        f.ret(42, [fd, DATA + 0x100, 16, 0, 0, 0]),
+        Errno(115).to_syscall_return()
+    );
+    let stream = f.host.streams.lock().unwrap()[0].clone();
+    stream.connected(None);
+    // As much as fits, and nobody ends for the rest.
+    let bytes = [7; 0x6000];
+    let mut given = 0;
+    loop {
+        let n = stream.receive(&bytes[given..]);
+        if n == 0 {
+            break;
+        }
+        given += n;
+    }
+    assert_eq!(given, 0x5000);
+    assert_eq!(meter.used(), 0x5000);
+    // A read makes room for as much.
+    assert_eq!(receive_bytes(&mut f, fd, 0x1000, 0), 0x1000);
+    assert_eq!(meter.used(), 0x4000);
+    assert_eq!(stream.receive(&bytes[given..]), 0x1000);
+    // The guest's own sends count beside what waits, and end it.
+    assert!(send_ends(&mut f, fd, 1));
 }

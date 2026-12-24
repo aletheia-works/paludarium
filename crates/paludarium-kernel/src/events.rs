@@ -200,11 +200,17 @@ impl ReadinessHub {
     pub fn hold_sent(&self, bytes: usize) -> Result<HeldBytes, Errno> {
         self.hold(bytes).ok_or_else(socket_memory::over)
     }
+    /// What a connection's stream counts what it holds in, if there is a
+    /// memory limit.
+    pub fn stream_memory(&self) -> Option<Arc<dyn paludarium_host::net::Memory>> {
+        let memory = Arc::clone(self.memory.get()?);
+        Some(memory)
+    }
     /// Counts what `stream`, to which nothing has come yet, holds against
     /// the memory limit, if there is one.
     pub fn limit(&self, stream: &paludarium_host::net::Stream) {
-        if let Some(memory) = self.memory.get() {
-            stream.set_memory(Arc::clone(memory) as Arc<dyn paludarium_host::net::Memory>);
+        if let Some(memory) = self.stream_memory() {
+            stream.set_memory(memory);
         }
     }
     pub fn changed(&self) {

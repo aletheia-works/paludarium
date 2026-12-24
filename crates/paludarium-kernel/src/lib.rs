@@ -1803,7 +1803,9 @@ impl Kernel {
     /// before the first program runs.
     pub fn count_sockets(&self, meter: Arc<paludarium_mmu::MemoryMeter>) {
         let memory = Arc::new(socket_memory::SocketMemory::new(meter));
-        let _ = self.files.readiness.memory.set(memory);
+        let readiness = &self.files.readiness;
+        let _ = readiness.deadlines.memory.set(Arc::clone(&memory));
+        let _ = readiness.memory.set(memory);
     }
     /// The machine's `vm.max_map_count`, which the first program's address
     /// space looks at as every later one does
@@ -2480,6 +2482,10 @@ impl Kernel {
             thread.state.name = name;
         }
         self.publish(thread.tid, &thread.state, mem);
+        // Memory freed since may do for what waits at the host.
+        if let Some(memory) = self.files.readiness.memory.get() {
+            memory.relieve();
+        }
         // A write found no memory under the session's limit: the process
         // ends by SIGKILL, as the cgroup OOM killer ends one, before it can
         // see the failed write as a fault or EFAULT. So does a send whose

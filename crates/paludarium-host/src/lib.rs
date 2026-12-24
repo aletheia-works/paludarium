@@ -677,10 +677,13 @@ pub trait Host: Send + Sync {
         Err(Errno::ENOSYS)
     }
     /// Starts a TCP connection to `address`, which the kernel's policy
-    /// allowed; `ENETUNREACH` where the host has no network.
+    /// allowed; `ENETUNREACH` where the host has no network. The stream
+    /// counts what it holds in `memory` from the start, before anything can
+    /// come ([`net::Stream::set_memory`]).
     fn connect(
         &self,
         _address: core::net::SocketAddr,
+        _memory: Option<std::sync::Arc<dyn net::Memory>>,
     ) -> Result<std::sync::Arc<net::Stream>, Errno> {
         Err(net::UNREACHABLE)
     }
@@ -1040,8 +1043,9 @@ impl Host for NativeHost {
     fn connect(
         &self,
         address: core::net::SocketAddr,
+        memory: Option<std::sync::Arc<dyn net::Memory>>,
     ) -> Result<std::sync::Arc<net::Stream>, Errno> {
-        native_net::connect(address)
+        native_net::connect(address, memory)
     }
     fn resolve(&self, name: &str) -> Result<std::sync::Arc<net::Lookup>, Errno> {
         native_net::resolve(name)
@@ -1193,7 +1197,7 @@ mod tests {
             Err(Errno::ENOSYS)
         );
         assert!(
-            host.connect("127.0.0.1:1".parse().unwrap())
+            host.connect("127.0.0.1:1".parse().unwrap(), None)
                 .is_err_and(|e| e == net::UNREACHABLE)
         );
         assert!(

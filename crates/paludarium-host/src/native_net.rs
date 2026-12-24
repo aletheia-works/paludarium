@@ -33,9 +33,16 @@ fn spawn(name: &str, task: impl FnOnce() + Send + 'static) -> Result<(), Errno> 
         .map_err(|_| Errno::EAGAIN)
 }
 
-/// Starts connecting to `address`.
-pub(crate) fn connect(address: SocketAddr) -> Result<Arc<Stream>, Errno> {
+/// Starts connecting to `address`. The stream's `memory` is set before its
+/// threads start, so that they take nothing in without counting it.
+pub(crate) fn connect(
+    address: SocketAddr,
+    memory: Option<Arc<dyn crate::net::Memory>>,
+) -> Result<Arc<Stream>, Errno> {
     let stream = Stream::new(address);
+    if let Some(memory) = memory {
+        stream.set_memory(memory);
+    }
     let native = Arc::new(Native::default());
     stream.set_driver(Arc::clone(&native) as Arc<dyn Driver>);
     let driven = Arc::clone(&stream);
@@ -71,6 +78,8 @@ fn receive(stream: &Stream, mut socket: TcpStream) {
     let stamped = stamp_segments(&socket);
     let mut buf = vec![0; 64 * 1024];
     while let Some(room) = stream.wait_for_room() {
+        // Into the thread's own buffer: under a memory limit, what does not
+        // fit in the stream waits there, and the rest at the host.
         let buf = &mut buf[..room.min(64 * 1024)];
         #[cfg(target_os = "linux")]
         let read = if stamped {
@@ -91,23 +100,33 @@ fn receive(stream: &Stream, mut socket: TcpStream) {
                     (Some(realtime), Some(monotonic)) => {
                         let offset = crate::clock::native_realtime_sets().offset();
                         let (ago, first) = arrival(stamp, realtime, monotonic, offset);
-                        stream.receive_arrived(&buf[..n], ago, first);
+                        hand_over(stream, &buf[..n], |bytes| {
+                            stream.receive_arrived(bytes, ago, first)
+                        });
                     }
-                    _ => {
-                        stream.receive(&buf[..n]);
-                    }
+                    _ => hand_over(stream, &buf[..n], |bytes| stream.receive(bytes)),
                 }
             }
-            Ok((n, _)) => {
-                stream.receive(&buf[..n]);
-            }
+            Ok((n, _)) => hand_over(stream, &buf[..n], |bytes| stream.receive(bytes)),
             Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
-            Err(e) => {
-                if stream.finished().1 {
-                    return;
-                }
-                return stream.fail(errno_from_net(&e));
-            }
+            Err(e) => return broke(stream, &e),
+        }
+    }
+}
+/// Fails `stream` with a receive's error, unless the guest has closed it.
+fn broke(stream: &Stream, error: &std::io::Error) {
+    if !stream.finished().1 {
+        stream.fail(errno_from_net(error));
+    }
+}
+
+/// Gives `bytes` to `stream` with `give`, which says how many it took. It
+/// takes all that memory was kept for; any rest waits until it has some.
+fn hand_over(stream: &Stream, mut bytes: &[u8], give: impl Fn(&[u8]) -> usize) {
+    loop {
+        bytes = &bytes[give(bytes)..];
+        if bytes.is_empty() || stream.wait_for_memory(bytes.len()).is_none() {
+            return;
         }
     }
 }
@@ -199,7 +218,10 @@ fn send(stream: &Stream, mut socket: TcpStream) {
     loop {
         match stream.wait_to_send(shut) {
             Sending::Bytes(bytes) => {
-                if let Err(e) = socket.write_all(&bytes) {
+                let sent = socket.write_all(&bytes);
+                drop(bytes);
+                stream.driver_holds(0);
+                if let Err(e) = sent {
                     stream.fail(errno_from_net(&e));
                     let _ = socket.shutdown(Shutdown::Both);
                     return;
@@ -258,9 +280,9 @@ pub(crate) fn resolve(name: &str) -> Result<Arc<Lookup>, Errno> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::net::Phase;
     #[cfg(target_os = "linux")]
     use crate::net::{BUFFER, Event};
+    use crate::net::{FIRST, Phase};
     use std::net::TcpListener;
     use std::time::{Duration, Instant};
 
@@ -270,6 +292,171 @@ mod tests {
             assert!(start.elapsed() < Duration::from_secs(10), "timed out");
             std::thread::sleep(Duration::from_millis(2));
         }
+    }
+
+    /// A limit with no room at all, and the most that went past it.
+    #[derive(Default)]
+    struct Full {
+        used: std::sync::atomic::AtomicUsize,
+        most: std::sync::atomic::AtomicUsize,
+    }
+    impl crate::net::Memory for Full {
+        fn take(&self, bytes: usize) -> bool {
+            bytes == 0
+        }
+        fn take_past(&self, bytes: usize) {
+            use std::sync::atomic::Ordering::SeqCst;
+            let used = self.used.fetch_add(bytes, SeqCst) + bytes;
+            self.most.fetch_max(used, SeqCst);
+        }
+        fn give(&self, bytes: usize) {
+            self.used
+                .fetch_sub(bytes, std::sync::atomic::Ordering::SeqCst);
+        }
+        fn starved(&self, _: std::sync::Weak<Stream>) {}
+    }
+
+    #[test]
+    fn a_reader_gets_all_the_host_has_with_no_memory_left() {
+        use std::sync::atomic::Ordering::SeqCst;
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let sent: Vec<u8> = (0..1_000_000u32).map(|i| (i % 251) as u8).collect();
+        let bytes = sent.clone();
+        let server = std::thread::spawn(move || {
+            let (mut peer, _) = listener.accept().unwrap();
+            peer.write_all(&bytes).unwrap();
+        });
+        let memory = Arc::new(Full::default());
+        let limit = Arc::clone(&memory) as Arc<dyn crate::net::Memory>;
+        let stream = connect(address, Some(limit)).unwrap();
+        until(|| stream.phase() == Phase::Open);
+        // Nobody reads: all but the first bytes wait at the host.
+        until(|| stream.queued().0 == FIRST);
+        std::thread::sleep(Duration::from_millis(50));
+        assert_eq!(stream.queued().0, FIRST);
+        let mut got = Vec::new();
+        let mut buf = vec![0; 100_000];
+        let start = Instant::now();
+        loop {
+            match stream.read(&mut buf, false) {
+                Ok(0) => break,
+                Ok(n) => got.extend_from_slice(&buf[..n]),
+                Err(e) => {
+                    assert_eq!(e, Errno::EAGAIN);
+                    assert!(start.elapsed() < Duration::from_secs(10), "timed out");
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+            }
+        }
+        server.join().unwrap();
+        assert!(got == sent);
+        assert_eq!(memory.used.load(SeqCst), 0);
+        assert_eq!(memory.most.load(SeqCst), FIRST);
+    }
+
+    #[test]
+    fn an_end_behind_a_page_is_heard_with_no_memory_left_and_no_reader() {
+        for (sent, reset) in [0, 1, FIRST]
+            .map(|sent| [(sent, false), (sent, true)])
+            .concat()
+        {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let limit = Arc::new(Full::default()) as Arc<dyn crate::net::Memory>;
+            let socket = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+            let (mut peer, _) = listener.accept().unwrap();
+            if reset {
+                // Closed with a byte unread, the peer resets.
+                (&socket).write_all(b"x").unwrap();
+                assert_eq!(peer.peek(&mut [0]).unwrap(), 1);
+            }
+            let stream = Stream::new(socket.peer_addr().unwrap());
+            stream.set_memory(limit);
+            stream.connected(None);
+            let receiver = {
+                let stream = Arc::clone(&stream);
+                std::thread::spawn(move || receive(&stream, socket))
+            };
+            peer.write_all(&vec![7; sent]).unwrap();
+            until(|| stream.queued().0 == sent);
+            drop(peer);
+            receiver.join().unwrap();
+            let failed = stream.phase() == Phase::Failed(Errno(104));
+            assert_eq!((failed, stream.queued().0), (reset, sent), "{sent}");
+            assert!(stream.readiness().read_closed);
+        }
+    }
+
+    #[test]
+    fn what_the_host_has_not_taken_counts() {
+        use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+        #[derive(Default)]
+        struct Count(AtomicUsize);
+        impl crate::net::Memory for Count {
+            fn take(&self, bytes: usize) -> bool {
+                self.take_past(bytes);
+                true
+            }
+            fn take_past(&self, bytes: usize) {
+                self.0.fetch_add(bytes, SeqCst);
+            }
+            fn give(&self, bytes: usize) {
+                self.0.fetch_sub(bytes, SeqCst);
+            }
+            fn starved(&self, _: std::sync::Weak<Stream>) {}
+        }
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let memory = Arc::new(Count::default());
+        let limit = Arc::clone(&memory) as Arc<dyn crate::net::Memory>;
+        let stream = connect(listener.local_addr().unwrap(), Some(limit)).unwrap();
+        let (mut peer, _) = listener.accept().unwrap();
+        until(|| stream.phase() == Phase::Open);
+        // The peer reads nothing: the host's buffers fill, and then the
+        // sender waits with a piece it took.
+        let mut sent = 0;
+        let mut quiet = Instant::now();
+        while quiet.elapsed() < Duration::from_millis(300) {
+            match stream.write(&[7; 64 * 1024]) {
+                Ok(n) => {
+                    sent += n;
+                    quiet = Instant::now();
+                }
+                Err(e) => {
+                    assert_eq!(e, Errno::EAGAIN);
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+            }
+        }
+        let queued = stream.queued().1;
+        assert!(memory.0.load(SeqCst) > queued, "{queued}");
+        stream.shutdown_write();
+        let mut got = Vec::new();
+        peer.read_to_end(&mut got).unwrap();
+        assert_eq!(got.len(), sent);
+        until(|| memory.0.load(SeqCst) == 0);
+    }
+
+    #[test]
+    fn a_reset_under_a_memory_limit_is_no_clean_end() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let memory = Arc::new(Full::default()) as Arc<dyn crate::net::Memory>;
+        // A stream at a full limit takes nothing to send, so the byte the
+        // peer leaves unread goes by the socket itself.
+        let socket = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (peer, _) = listener.accept().unwrap();
+        (&socket).write_all(b"x").unwrap();
+        assert_eq!(peer.peek(&mut [0]).unwrap(), 1);
+        let stream = Stream::new(socket.peer_addr().unwrap());
+        stream.set_memory(memory);
+        stream.connected(None);
+        let receiver = {
+            let stream = Arc::clone(&stream);
+            std::thread::spawn(move || receive(&stream, socket))
+        };
+        // Closed with a byte unread, it resets the connection.
+        drop(peer);
+        receiver.join().unwrap();
+        assert_eq!(stream.phase(), Phase::Failed(Errno(104)));
     }
 
     #[test]
@@ -285,7 +472,7 @@ mod tests {
             peer.read_to_end(&mut rest).unwrap();
             rest
         });
-        let stream = connect(address).unwrap();
+        let stream = connect(address, None).unwrap();
         stream.set_nodelay(true);
         until(|| stream.phase() == Phase::Open);
         assert_eq!(stream.local().map(|a| a.ip()), Some(address.ip()));
@@ -310,7 +497,7 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let held = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
         let address = held.local_addr().unwrap();
-        let stream = connect(address).unwrap();
+        let stream = connect(address, None).unwrap();
         until(|| stream.phase() != Phase::Connecting);
         assert_eq!(stream.phase(), Phase::Failed(Errno(111)));
         drop((held, listener));
@@ -376,7 +563,7 @@ mod tests {
             sent.send(before).unwrap();
             went.recv().unwrap();
         });
-        let stream = connect(address).unwrap();
+        let stream = connect(address, None).unwrap();
         stream.set_limits(BUFFER, 0);
         stream.set_arrival_times(times);
         let events = Arc::new(Mutex::new(Vec::new()));

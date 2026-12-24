@@ -160,8 +160,9 @@ impl Host for WasmHost {
     fn connect(
         &self,
         address: core::net::SocketAddr,
+        memory: Option<std::sync::Arc<dyn crate::net::Memory>>,
     ) -> Result<std::sync::Arc<crate::net::Stream>, Errno> {
-        crate::wasm_net::connect(address)
+        crate::wasm_net::connect(address, memory)
     }
     fn resolve(&self, name: &str) -> Result<std::sync::Arc<crate::net::Lookup>, Errno> {
         crate::wasm_net::resolve(name)

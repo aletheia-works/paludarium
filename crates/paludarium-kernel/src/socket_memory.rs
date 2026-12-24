@@ -2,38 +2,77 @@
 //! (`limits.memory`), as a cgroup counts them on Linux
 //! (`mem_cgroup_sk_charge`, and `GFP_KERNEL_ACCOUNT` for `AF_UNIX`): the
 //! bytes a socket holds count from when they are queued until they are read
-//! or dropped, with what Linux's buffers take besides; those of a TCP
-//! connection as whole pages, unless it is one to the host, whose do not
-//! count yet.
+//! or dropped, with what Linux's buffers take besides.
 //!
 //! A send that does not fit ends its process with `SIGKILL`, as a page that
-//! does not fit does, and Linux's OOM killer.
+//! does not fit does, and Linux's OOM killer. What no running process sent
+//! (a timer's, the kernel's own answers) is dropped, as for a full buffer,
+//! and what the host has for a connection waits there, but for its first 16 KiB.
 
 use std::cell::Cell;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, PoisonError, Weak};
 
+use paludarium_host::net::{Memory, Stream};
 use paludarium_mmu::MemoryMeter;
-use paludarium_types::Errno;
+use paludarium_types::{Errno, PAGE_SIZE};
 
 /// A session's memory limit, as its sockets count against it.
 pub(crate) struct SocketMemory {
     meter: Arc<MemoryMeter>,
+    /// The connections whose bytes wait at the host for memory.
+    starved: Mutex<Vec<Weak<Stream>>>,
+    any_starved: AtomicBool,
+    /// Memory was given back since they last tried.
+    freed: AtomicBool,
 }
 impl SocketMemory {
     pub(crate) fn new(meter: Arc<MemoryMeter>) -> Self {
-        Self { meter }
+        Self {
+            meter,
+            starved: Mutex::default(),
+            any_starved: AtomicBool::new(false),
+            freed: AtomicBool::new(false),
+        }
     }
     /// Counts `bytes` until the guard goes; `None` where they do not fit.
     pub(crate) fn hold(self: &Arc<Self>, bytes: usize) -> Option<HeldBytes> {
-        self.meter.take(bytes as u64).then(|| HeldBytes {
+        self.take(bytes).then(|| HeldBytes {
             memory: Some(Arc::clone(self)),
             bytes,
         })
     }
+    /// Has the connections whose bytes wait for memory try again, if some
+    /// was given back since they last did, or the limit has room for a page,
+    /// the least one takes, as after the guest unmaps some. Every checkpoint and wait of the
+    /// session's threads does this, a wait within 10 ms, whichever thread,
+    /// the host's too, gave it back. Called with no lock held.
+    pub(crate) fn relieve(&self) {
+        if !self.any_starved.load(Ordering::SeqCst) {
+            return;
+        }
+        let room = self.meter.max().saturating_sub(self.meter.used());
+        if !self.freed.swap(false, Ordering::SeqCst) && room < PAGE_SIZE {
+            return;
+        }
+        let starved = {
+            let mut starved = self.starved.lock().unwrap_or_else(PoisonError::into_inner);
+            self.any_starved.store(false, Ordering::SeqCst);
+            std::mem::take(&mut *starved)
+        };
+        for stream in starved.iter().filter_map(Weak::upgrade) {
+            stream.relieve();
+        }
+    }
+    /// Memory was given back, which may do for one that waits.
+    /// Its giver may hold any lock, so [`Self::relieve`] is left to others.
+    fn freed(&self) {
+        if self.any_starved.load(Ordering::SeqCst) {
+            self.freed.store(true, Ordering::SeqCst);
+        }
+    }
 }
-
-/// What a connection's stream counts itself.
-impl paludarium_host::net::Memory for SocketMemory {
+impl Memory for SocketMemory {
     fn take(&self, bytes: usize) -> bool {
         self.meter.take(bytes as u64)
     }
@@ -42,6 +81,15 @@ impl paludarium_host::net::Memory for SocketMemory {
     }
     fn give(&self, bytes: usize) {
         self.meter.give(bytes as u64);
+        self.freed();
+    }
+    fn starved(&self, stream: Weak<Stream>) {
+        let mut starved = self.starved.lock().unwrap_or_else(PoisonError::into_inner);
+        starved.retain(|known| known.strong_count() > 0);
+        if !starved.iter().any(|known| known.ptr_eq(&stream)) {
+            starved.push(stream);
+        }
+        self.any_starved.store(true, Ordering::SeqCst);
     }
 }
 
@@ -58,7 +106,7 @@ impl HeldBytes {
         if let Some(memory) = &self.memory
             && bytes < self.bytes
         {
-            memory.meter.give((self.bytes - bytes) as u64);
+            memory.give(self.bytes - bytes);
             self.bytes = bytes;
         }
     }
@@ -99,7 +147,7 @@ impl std::fmt::Debug for HeldBytes {
 impl Drop for HeldBytes {
     fn drop(&mut self) {
         if let Some(memory) = &self.memory {
-            memory.meter.give(self.bytes as u64);
+            memory.give(self.bytes);
         }
     }
 }
@@ -138,4 +186,56 @@ pub(crate) fn for_nobody<R>(f: impl FnOnce() -> R) -> R {
     }
     let _restore = Restore(NOBODYS.replace(true));
     f()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::AtomicU64;
+
+    struct Kicks(AtomicU64);
+    impl paludarium_host::net::Driver for Kicks {
+        fn kick(&self) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+    /// A stream with something to come that found no memory for it.
+    fn starved(memory: &Arc<SocketMemory>) -> (Arc<Stream>, Arc<Kicks>) {
+        let stream = Stream::new("127.0.0.1:80".parse().unwrap());
+        stream.set_memory(Arc::clone(memory) as Arc<dyn Memory>);
+        stream.connected(None);
+        let kicks = Arc::new(Kicks(AtomicU64::new(0)));
+        stream.set_driver(Arc::clone(&kicks) as Arc<dyn paludarium_host::net::Driver>);
+        // The 16 KiB it always takes, and no more.
+        assert_eq!(stream.receive(&[7; 0x4001]), 0x4000);
+        (stream, kicks)
+    }
+
+    #[test]
+    fn pages_the_guest_gives_back_relieve_one_that_waits() {
+        let meter = Arc::new(MemoryMeter::new(0x5000));
+        let memory = Arc::new(SocketMemory::new(Arc::clone(&meter)));
+        assert!(meter.take(0x5000));
+        let (_stream, kicks) = starved(&memory);
+        memory.relieve();
+        assert_eq!(kicks.0.load(Ordering::SeqCst), 0);
+        // As `munmap` does: the 16 KiB it took went past the limit.
+        meter.give(0x4000);
+        memory.relieve();
+        assert_eq!(kicks.0.load(Ordering::SeqCst), 0);
+        meter.give(4096);
+        memory.relieve();
+        assert_eq!(kicks.0.load(Ordering::SeqCst), 1);
+        memory.relieve();
+        assert_eq!(kicks.0.load(Ordering::SeqCst), 1);
+    }
+    #[test]
+    fn a_stream_that_went_is_not_kept_to_be_relieved() {
+        let memory = Arc::new(SocketMemory::new(Arc::new(MemoryMeter::new(0))));
+        for _ in 0..3 {
+            drop(starved(&memory));
+        }
+        let (_stream, _kicks) = starved(&memory);
+        assert_eq!(memory.starved.lock().unwrap().len(), 1);
+    }
 }

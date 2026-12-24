@@ -7,11 +7,11 @@ import { createServer } from "node:net";
 import { createPaludarium } from "../index.mjs";
 import { DNS, TCP, data, elf, hex, query } from "./wasm-network-guests.mjs";
 
-async function run(runtime, program, network) {
-  const guest = runtime.run({ program: "/guest", files: { "/guest": program }, network });
-  const chunks = [];
-  for await (const chunk of guest.stdout) chunks.push(...chunk);
-  return { status: await guest.exited, stdout: Uint8Array.from(chunks) };
+async function run(runtime, program, network, limits) {
+  const guest = runtime.run({ program: "/guest", files: { "/guest": program }, network, ...(limits && { limits }) });
+  // Both at once: a run that fails rejects `exited`, which nobody would wait for yet.
+  const [stdout, status] = await Promise.all([Array.fromAsync(guest.stdout), guest.exited]);
+  return { status, stdout: new Uint8Array(Buffer.concat(stdout)) };
 }
 
 test("a guest connects only to what network.allow names", async (t) => {
@@ -44,6 +44,28 @@ test("a guest connects only to what network.allow names", async (t) => {
   }
   // The launcher still runs guests after them.
   assert.deepEqual((await run(runtime, program, { allow: [`127.0.0.1:${port}`] })).status, { kind: "exited", code: 0 });
+});
+
+test("what the host has waits for room under limits.memory, and all of it comes", async (t) => {
+  const sent = Uint8Array.from({ length: 300_000 }, (_, i) => i % 251);
+  const server = createServer({ allowHalfOpen: true }, socket => { socket.on("error", () => {}); socket.on("end", () => socket.end(sent)); socket.resume(); });
+  await new Promise(resolve => server.listen(0, "127.0.0.1", resolve));
+  t.after(() => server.close());
+  const { port } = server.address();
+  const runtime = await createPaludarium({ wasmUrl: new URL("../paludarium.wasm", import.meta.url) });
+  t.after(() => runtime.dispose());
+  // The guest writes to the page it reads into (movb $0, 0x402020) before it connects, and the server answers
+  // once the guest has sent all: what comes then takes no room the guest still needs.
+  const program = elf(hex(`c604252020400000${TCP}`), data(port)), network = { allow: [`127.0.0.1:${port}`] };
+  // The least memory the guest runs in at all, then a little more.
+  let pages = 1;
+  const attempt = async memory => { try { return await run(runtime, program, network, { memory }); } catch (error) { assert.equal(error.kind, "invalid-program"); return undefined; } };
+  let result;
+  while (!result || result.status.kind !== "exited") { assert.ok(pages < 256); result = await attempt(pages++ * 4096); }
+  for (const more of [result, await attempt((pages + 4) * 4096)]) {
+    assert.deepEqual(more.status, { kind: "exited", code: 0 });
+    assert.ok(Buffer.from(more.stdout).equals(Buffer.from(sent)), `${more.stdout.length} bytes`);
+  }
 });
 
 test("the DNS stub answers an allowed name from Node's resolver", async (t) => {

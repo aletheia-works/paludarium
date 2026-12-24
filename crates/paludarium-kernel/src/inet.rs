@@ -28,7 +28,7 @@ use paludarium_types::{Errno, GuestAddr};
 use std::cell::Cell;
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, Weak};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, TryLockError, Weak};
 
 mod arrival;
 mod crossing;
@@ -5677,7 +5677,7 @@ impl InetSocket {
                             // loopback there: an entry with no port.
                             let held = to.is_some_and(|to| self.ports().held(to, &self.this));
                             if !held && self.network.allows(address, now) {
-                                let stream = c.host.connect(address)?;
+                                let stream = c.host.connect(address, self.hub.stream_memory())?;
                                 // Its segments are the host's.
                                 self.network.mib.tcp(Tcp::ActiveOpens, 1);
                                 stream.set_waker(stream_waker(&self.signals, &self.hub, &stream));
@@ -13584,6 +13584,9 @@ struct DnsOverTcp {
     network: Arc<Network>,
     host: Arc<dyn paludarium_host::Host>,
     state: Mutex<DnsState>,
+    /// It was kicked since it last looked: whoever has `state` looks again.
+    /// Its own changes to the stream may kick it, in the same thread.
+    kicked: AtomicBool,
 }
 /// The most bytes of queries the TCP stub takes at a time.
 const TCP_STUB_BYTES: usize = 64 * 1024;
@@ -13641,6 +13644,13 @@ impl DnsOverTcp {
         network: &Arc<Network>,
         host: &Arc<dyn paludarium_host::Host>,
     ) -> Arc<Stream> {
+        Self::driving(peer, network, host).0
+    }
+    fn driving(
+        peer: SocketAddr,
+        network: &Arc<Network>,
+        host: &Arc<dyn paludarium_host::Host>,
+    ) -> (Arc<Stream>, Arc<Self>) {
         let stream = Stream::new(peer);
         let driver = Arc::new_cyclic(|me| Self {
             me: Weak::clone(me),
@@ -13649,9 +13659,10 @@ impl DnsOverTcp {
             network: Arc::clone(network),
             host: Arc::clone(host),
             state: Mutex::default(),
+            kicked: AtomicBool::new(false),
         });
-        stream.set_driver(driver);
-        stream
+        stream.set_driver(Arc::clone(&driver) as Arc<dyn Driver>);
+        (stream, driver)
     }
     /// Reads the guest's queries, starts their lookups, and gives the
     /// answers that are ready. It works on so many queries at a time, while
@@ -13662,7 +13673,19 @@ impl DnsOverTcp {
         let Some(stream) = self.stream.upgrade() else {
             return;
         };
-        let mut s = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        self.kicked.store(true, Ordering::SeqCst);
+        while self.kicked.load(Ordering::SeqCst) {
+            let state = match self.state.try_lock() {
+                Ok(state) => state,
+                Err(TryLockError::Poisoned(state)) => state.into_inner(),
+                // It looks at `kicked` once it has let go.
+                Err(TryLockError::WouldBlock) => return,
+            };
+            self.kicked.store(false, Ordering::SeqCst);
+            self.pump_once(&stream, state);
+        }
+    }
+    fn pump_once(&self, stream: &Stream, mut s: MutexGuard<'_, DnsState>) {
         let shut = stream.readiness().write_closed;
         loop {
             let bytes = if shut {
@@ -13683,12 +13706,15 @@ impl DnsOverTcp {
             }
             // Until nothing more comes, or there are as many queries as it
             // works on, and no answer goes.
-            if !self.answer_all(&stream, &mut s) && !more {
+            if !self.answer_all(stream, &mut s) && !more {
                 break;
             }
         }
         s.incoming.shrink_to_fit();
         s.outgoing.shrink_to_fit();
+        if s.queries.is_empty() {
+            s.queries = VecDeque::new();
+        }
         stream.driver_holds(s.asked() + s.outgoing.len());
         if s.done() && !s.ended {
             s.ended = true;
@@ -13867,6 +13893,51 @@ mod tests {
         stream.fail(Errno(104));
         assert_eq!(s.take_error(), Some(Errno(104)));
         assert_eq!(s.take_error(), None);
+    }
+    /// An idle connection to the DNS stub keeps no storage of what it had.
+    #[test]
+    fn the_tcp_dns_stub_keeps_nothing_once_all_is_answered() {
+        let network = Arc::new(Network::new(NetworkPolicy::default()));
+        let host: Arc<dyn paludarium_host::Host> =
+            Arc::new(paludarium_host::testing::RecordingHost::new());
+        let (stream, stub) = DnsOverTcp::driving("10.0.0.1:53".parse().unwrap(), &network, &host);
+        stream.connected(None);
+        // "a", type A, class IN: NXDOMAIN at once.
+        let query = b"\0\x13\xab\xcd\x01\0\0\x01\0\0\0\0\0\0\x01a\0\0\x01\0\x01";
+        let queries = query.repeat(100);
+        assert_eq!(stream.write(&queries), Ok(queries.len()));
+        let mut answers = vec![0; 1 << 16];
+        assert_eq!(stream.read(&mut answers, false), Ok(queries.len()));
+        let s = stub.state.lock().unwrap();
+        let kept = [
+            s.incoming.capacity(),
+            s.queries.capacity(),
+            s.outgoing.capacity(),
+        ];
+        assert_eq!(kept, [0; 3]);
+    }
+    #[test]
+    fn the_tcp_dns_stub_takes_a_kick_while_it_is_at_work() {
+        let network = Arc::new(Network::new(NetworkPolicy::default()));
+        let host: Arc<dyn paludarium_host::Host> =
+            Arc::new(paludarium_host::testing::RecordingHost::new());
+        let stream = DnsOverTcp::open("10.0.0.1:53".parse().unwrap(), &network, &host);
+        stream.connected(None);
+        // As memory that comes back kicks it.
+        let own = Arc::downgrade(&stream);
+        stream.set_waker(Arc::new(move |_| {
+            if let Some(stream) = own.upgrade() {
+                stream.relieve();
+            }
+        }));
+        // "a", type A, class IN: NXDOMAIN at once.
+        let query = b"\0\x13\xab\xcd\x01\0\0\x01\0\0\0\0\0\0\x01a\0\0\x01\0\x01";
+        let (tell, told) = std::sync::mpsc::channel();
+        let writer = Arc::clone(&stream);
+        std::thread::spawn(move || tell.send(writer.write(query)));
+        let wrote = told.recv_timeout(std::time::Duration::from_secs(10));
+        assert_eq!(wrote, Ok(Ok(query.len())));
+        assert!(stream.readiness().readable);
     }
     #[test]
     fn a_namespace_counts_its_open_sockets_and_lets_the_closed_go() {

@@ -48,6 +48,9 @@ pub(crate) struct Deadlines {
     next: AtomicU64,
     table: Mutex<Vec<Entry>>,
     sleepers: Mutex<Vec<Asleep>>,
+    /// The sockets' memory, which has those that wait for some try again
+    /// whenever what is due is run.
+    pub(crate) memory: std::sync::OnceLock<Arc<crate::socket_memory::SocketMemory>>,
 }
 impl Default for Deadlines {
     fn default() -> Self {
@@ -55,6 +58,7 @@ impl Default for Deadlines {
             next: AtomicU64::new(NEVER),
             table: Mutex::default(),
             sleepers: Mutex::default(),
+            memory: std::sync::OnceLock::new(),
         }
     }
 }
@@ -105,6 +109,9 @@ impl Deadlines {
     /// Runs what is due by `now`, which is read only if there may be any.
     /// Called with no lock held that what is run takes.
     pub(crate) fn run(&self, now: impl FnOnce() -> Option<u64>) {
+        if let Some(memory) = self.memory.get() {
+            memory.relieve();
+        }
         if self.next().is_none() {
             return;
         }

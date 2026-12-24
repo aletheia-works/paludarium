@@ -969,12 +969,13 @@ impl Host for RecordingHost {
     fn connect(
         &self,
         address: core::net::SocketAddr,
+        memory: Option<std::sync::Arc<dyn crate::net::Memory>>,
     ) -> Result<std::sync::Arc<crate::net::Stream>, Errno> {
         #[cfg(not(target_arch = "wasm32"))]
         if self.lock().network {
-            return crate::native_net::connect(address);
+            return crate::native_net::connect(address, memory);
         }
-        let _ = address;
+        let _ = (address, memory);
         Err(crate::net::UNREACHABLE)
     }
     fn resolve(&self, name: &str) -> Result<std::sync::Arc<crate::net::Lookup>, Errno> {

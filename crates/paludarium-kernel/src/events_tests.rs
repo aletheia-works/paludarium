@@ -365,8 +365,12 @@ impl Host for TestHost {
     fn connect(
         &self,
         address: core::net::SocketAddr,
+        memory: Option<Arc<dyn paludarium_host::net::Memory>>,
     ) -> Result<Arc<paludarium_host::net::Stream>, Errno> {
         let stream = paludarium_host::net::Stream::new(address);
+        if let Some(memory) = memory {
+            stream.set_memory(memory);
+        }
         if self.open_at_once.load(Ordering::SeqCst) {
             stream.connected(Some("127.0.0.1:40001".parse().unwrap()));
         }

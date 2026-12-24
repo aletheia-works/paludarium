@@ -636,6 +636,8 @@ pub extern "C" fn net_failed(id: u32, errno: u32) -> i32 {
     let Some(stream) = paludarium_host::wasm_net::stream(id) else {
         return -1;
     };
+    // What it took to send will not go.
+    stream.driver_holds(0);
     stream.fail(paludarium_types::Errno(i32::try_from(errno).unwrap_or(5)));
     0
 }
@@ -665,13 +667,16 @@ pub extern "C" fn net_end(id: u32) -> i32 {
     stream.end();
     0
 }
-/// Takes up to `max` bytes to send, as a buffer; 0 when none wait.
+/// Takes up to `max` bytes to send, as a buffer; 0 when none wait. The
+/// coordinator asks again once its socket has taken those before, which
+/// count against the memory limit until then.
 #[unsafe(no_mangle)]
 pub extern "C" fn net_take(id: u32, max: u32) -> u32 {
     let Some(stream) = paludarium_host::wasm_net::stream(id) else {
         return 0;
     };
-    let data = stream.take(max as usize);
+    stream.driver_holds(0);
+    let data = stream.take_held(max as usize);
     if data.is_empty() {
         0
     } else {

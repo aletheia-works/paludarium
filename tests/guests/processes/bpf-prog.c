@@ -5019,6 +5019,7 @@ static void tcp_family(int family) {
     say("%s lock %d", f, option(l, SO_LOCK_FILTER, 1));
     c = socket(family, SOCK_STREAM | SOCK_NONBLOCK, 0);
     connect(c, (struct sockaddr *)&at, len);
+    ready.fd = c;
     a = tcp_accept(l, poll(&ready, 1, 2000));
     say("%s accepted %d", f, a >= 0);
     snprintf(name, sizeof name, "%s accepted's filter", f);

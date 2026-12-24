@@ -1197,7 +1197,12 @@ still follow 7.0 and are moving to master
   may be null until a 64-bit `BPF_JEQ` or `BPF_JNE` with 0, the
   immediate or a register known to be 0, or with a value's or a map's
   pointer it equals, tells, or an array's key is one the stack holds
-  ([System calls](./features#system-calls)), as in master. Linux 7.0
+  ([System calls](./features#system-calls)), as in master. One thing is
+  being added: master forgets, where nothing on from there reads them, the
+  low 4 bytes of a slot with all it held, and the high 4 alone. So of a
+  number spilled whole it does not know a key that is only the slot's high
+  4 bytes, which is taken here, and knows one that is only its low 4 bytes,
+  which is refused here. Linux 7.0
   learns nothing from a register known to be 0, and learns that the
   result is not null from equality with the stack's or the context's
   pointer too, so unit tests and `bpf_prog_null_checks` check it. A read of the

@@ -646,6 +646,7 @@ fn text(
             queued: task.view.group.queued_signals(task.tid),
             queue_limit: task.view.queue_limit,
             pending: public.pending,
+            shared_pending: task.view.group.shared_pending(),
             blocked: public.blocked,
             ignored,
             caught,

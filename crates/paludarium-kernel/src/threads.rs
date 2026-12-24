@@ -392,8 +392,10 @@ pub(crate) const TICK_NSEC: u64 = 1_000_000;
 pub(crate) struct PublicThread {
     pub name: [u8; 16],
     pub blocked: u64,
-    /// The signals pending for it.
+    /// The signals pending for it alone (Linux's `pending`).
     pub pending: u64,
+    /// The process's signals it took in, which still wait to be delivered.
+    pub taken_in: u64,
     pub credentials: crate::credentials::Credentials,
     pub memory: Option<paludarium_mmu::MemoryView>,
     pub files: crate::files::FilesView,
@@ -3564,6 +3566,21 @@ impl ThreadGroup {
                 .arrivals
                 .wrapping_sub(self.process_published.load(Ordering::SeqCst)),
         )
+    }
+    /// The signals pending for the whole process (Linux's `shared_pending`),
+    /// as `/proc` shows them: those that wait here and those a thread took
+    /// in, but for one Linux would have dropped as ignored when it was sent
+    /// ([`Self::timer_queues`]), which waits here until delivery drops it.
+    pub(crate) fn shared_pending(&self) -> u64 {
+        let waiting = self.process_pending_set().0;
+        let threads = self.threads();
+        let set = threads
+            .iter()
+            .filter_map(|&(tid, _)| self.public(tid))
+            .fold(waiting, |set, thread| set | thread.taken_in);
+        (1..=64)
+            .filter(|&n| set & signals::bit(n) != 0 && self.timer_queues(n, None, Sent::Leader))
+            .fold(0, |shown, n| shown | signals::bit(n))
     }
     /// Sets signal `n`'s action, which a thread changed in its own copy.
     /// An action made `SA_IMMUTABLE` since that thread last synced (another

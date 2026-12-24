@@ -2260,7 +2260,10 @@ still follow 7.0 and are moving to master
   it that has the same path and inode number. A change of the owner or times by
   the link of a descriptor that holds a symbolic link itself
   (`O_PATH | O_NOFOLLOW`) is `ENOENT` once that symbolic link is removed, where
-  Linux changes it. This is being implemented.
+  Linux changes it. A mode, owner or times given by the descriptor of an open
+  FIFO show in its open ends, but reach its file only while the path it was
+  opened at still names it: not once it was renamed or another mount covers it,
+  where `stat` by another path shows the old ones. This is being implemented.
   `MNT_EXPIRE`'s mark is cleared by a lookup that ends on the mount and by
   the close of a file on it, but not by a lookup that only passes through
   it, as Linux's every `mntput` does.

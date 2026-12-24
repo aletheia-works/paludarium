@@ -2,6 +2,7 @@
 use crate::sigpending::{Account, joins};
 use crate::targets::{Sent, Targets, Tif};
 use crate::{ThreadState, signals};
+use paludarium_host::blocked::Flag;
 use paludarium_types::Errno;
 use std::sync::{
     Arc, Mutex, PoisonError, Weak,
@@ -36,7 +37,7 @@ pub struct SignalInbox {
     /// Whether the thread is blocked in a wait of the host, which `/proc`
     /// shows as sleeping, as Linux shows a task that is not running; the
     /// host's waits set it ([`paludarium_host::blocked`]).
-    blocked: Arc<AtomicBool>,
+    blocked: Arc<Flag>,
     /// The registers of its last entry into the kernel
     /// ([`Self::enter_kernel`]).
     entry: Entry,
@@ -59,7 +60,7 @@ pub struct SignalInbox {
 }
 impl Default for SignalInbox {
     fn default() -> Self {
-        let (wake, blocked) = (Arc::<AtomicBool>::default(), Arc::<AtomicBool>::default());
+        let (wake, blocked) = (Arc::<AtomicBool>::default(), Arc::<Flag>::default());
         Self {
             queue: Mutex::default(),
             control_wake: AtomicBool::default(),
@@ -163,7 +164,7 @@ impl SignalInbox {
         }
     }
     /// The flag its thread's waits set ([`paludarium_host::blocked::attach`]).
-    pub(crate) fn blocked_flag(&self) -> &Arc<AtomicBool> {
+    pub(crate) fn blocked_flag(&self) -> &Arc<Flag> {
         &self.blocked
     }
     /// Whether its thread is blocked in a wait.

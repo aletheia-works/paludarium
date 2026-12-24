@@ -483,6 +483,8 @@ still follow 7.0 and are moving to master
   features) and `S (sleeping)` in every other, where Linux also shows its
   other uninterruptible locks and its I/O waits as `D`: a read or write of
   the host's files does not show the thread asleep at all, so it is `R`.
+  A thread that what it waited for has woken still shows `S` until its call
+  ends or goes on to its next part, where Linux shows `R` at once.
   A thread shows another process what it published at its last system call
   or signal check, so a mask changed only for the length of a call
   (`rt_sigsuspend`, `ppoll`) is seen

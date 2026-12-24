@@ -472,11 +472,11 @@ impl core::fmt::Debug for CpuClock {
 /// CPU.
 struct WallClock {
     host: Arc<dyn Host>,
-    asleep: Arc<std::sync::atomic::AtomicBool>,
+    asleep: Arc<paludarium_host::blocked::Flag>,
 }
 impl paludarium_host::ThreadCpuClock for WallClock {
     fn read(&self) -> Option<u64> {
-        if self.asleep.load(std::sync::atomic::Ordering::SeqCst) {
+        if self.asleep.waits() {
             return None;
         }
         self.host.clock(paludarium_host::ClockId::Monotonic).ok()

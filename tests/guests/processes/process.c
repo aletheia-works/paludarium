@@ -8833,6 +8833,72 @@ static int long_waits_case(void) {
     }
     return 0;
 }
+/* The wait-state case: a thread that sleeps in a call, for as long as nothing
+   comes, is S in /proc/PID/stat at every look, however the kernel measures
+   the time. The child is given time to settle in its call first. None of its
+   waits has an end, which a clock that jumps over waits would soon reach. */
+#define WS_LOOKS 4000
+static char ws_state(int fd) {
+    char text[512];
+    ssize_t n = pread(fd, text, sizeof text - 1, 0);
+    if (n <= 0) return '?';
+    text[n] = 0;
+    char *end = strrchr(text, ')');
+    return end && end[1] == ' ' ? end[2] : '?';
+}
+static void ws_sleep(int kind, int pipe_end, int epoll) {
+    static uint32_t word;
+    struct epoll_event event;
+    struct pollfd in = {pipe_end, POLLIN, 0};
+    sigset_t usr1;
+    char byte;
+    sigemptyset(&usr1);
+    sigaddset(&usr1, SIGUSR1);
+    sigprocmask(SIG_BLOCK, &usr1, NULL);
+    pid_t child = kind == 6 ? fork() : 1;
+    if (child == 0) {
+        prctl(PR_SET_PDEATHSIG, SIGKILL);
+        pause();
+        _exit(0);
+    }
+    switch (kind) {
+    case 0: pause(); break;
+    case 1: syscall(SYS_futex, &word, 128 /* FUTEX_WAIT_PRIVATE */, 0, NULL, NULL, 0); break;
+    case 2: poll(&in, 1, -1); break;
+    case 3: epoll_wait(epoll, &event, 1, -1); break;
+    case 4: sigwaitinfo(&usr1, NULL); break;
+    case 5: if (read(pipe_end, &byte, 1) != 1) _exit(1); break;
+    case 6: waitpid(child, NULL, 0); break;
+    }
+}
+static int wait_state_case(void) {
+    static const char *const names[] = {"pause", "futex", "poll", "epoll_wait",
+                                        "sigwaitinfo", "read", "wait4"};
+    int fds[2], epoll = epoll_create1(0);
+    if (epoll < 0 || pipe(fds)) return 1;
+    for (int kind = 0; kind < 7; kind++) {
+        fflush(stdout);
+        pid_t sleeper = fork();
+        if (!sleeper) {
+            prctl(PR_SET_PDEATHSIG, SIGKILL);
+            ws_sleep(kind, fds[0], epoll);
+            _exit(0);
+        }
+        char stat_path[40];
+        sprintf(stat_path, "/proc/%d/stat", (int)sleeper);
+        int stat_fd = sleeper > 0 ? open(stat_path, O_RDONLY) : -1;
+        if (stat_fd < 0) return 1;
+        int tries = 5000, others = 0;
+        while (ws_state(stat_fd) != 'S' && --tries) usleep(1000);
+        usleep(20000);
+        for (int looks = 0; looks < WS_LOOKS; looks++) others += ws_state(stat_fd) != 'S';
+        close(stat_fd);
+        printf("%s: slept=%d, then not asleep %d times\n", names[kind], tries > 0, others);
+        kill(sleeper, SIGKILL);
+        while (waitpid(sleeper, NULL, 0) != sleeper) {}
+    }
+    return 0;
+}
 /* The exec-names case: a program's segments in /proc/self/maps are
    named as /proc/self/exe names the program, as Linux's d_path of the
    vm_file and of exe_file gives both: by the path with its symbolic links
@@ -62326,6 +62392,7 @@ int main(int argc, char **argv) {
     if (!strcmp(mode, "maxrss")) return maxrss_case(self);
     if (!strcmp(mode, "context-switches")) return context_switches_case();
     if (!strcmp(mode, "long-waits")) return long_waits_case();
+    if (!strcmp(mode, "wait-state")) return wait_state_case();
     if (!strcmp(mode, "exec-names")) return exec_names_case();
     if (!strcmp(mode, "exec-names-child")) return exec_names_child();
     if (!strcmp(mode, "rename-names")) return rename_names_case();

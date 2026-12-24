@@ -325,6 +325,58 @@ mod tests {
         switches::over();
     }
 
+    /// Between the parts of a wait the thread shows asleep, as it does in
+    /// them, until a wake-up, a sleep apart, a wait of another flag's or the
+    /// end of its system call.
+    #[test]
+    fn a_thread_shows_asleep_between_the_parts_of_a_wait() {
+        use paludarium_host::ThreadCpuClock;
+        use paludarium_host::blocked::{Flag, attach};
+        use std::sync::atomic::Ordering::SeqCst;
+        let host = Arc::new(RecordingHost::new());
+        let cancel = AtomicBool::new(false);
+        let flag = Arc::<Flag>::default();
+        // The wall time that stands in for a thread's CPU time.
+        let wall = crate::WallClock {
+            host: host.clone(),
+            asleep: Arc::clone(&flag),
+        };
+        let part = || {
+            let now = host.clock(ClockId::Monotonic).unwrap();
+            until(&*host, ClockId::Monotonic, now + 10 * MS, &cancel).unwrap();
+        };
+        let attached = attach(&flag);
+        switches::over();
+        assert!(!flag.load(SeqCst));
+        for _ in 0..3 {
+            part();
+            // It shows asleep, though no wait lasts: its clock can be read.
+            assert!(flag.load(SeqCst) && !flag.waits());
+            assert_eq!(wall.read(), host.clock(ClockId::Monotonic).ok());
+        }
+        // A wait of another kind on the way leaves it so.
+        let mut lock = paludarium_host::blocked::Waiting::new();
+        lock.sleep();
+        assert!(flag.waits());
+        assert_eq!(wall.read(), None);
+        drop(lock);
+        assert!(flag.load(SeqCst) && !flag.waits());
+        woken(&*host);
+        assert!(!flag.load(SeqCst));
+        part();
+        drop(Apart::new());
+        assert!(!flag.load(SeqCst));
+        // A throttled task's wait has a flag of its own, as it is runnable.
+        part();
+        let other = Arc::<Flag>::default();
+        drop(attach(&other));
+        assert!(!flag.load(SeqCst) && !other.load(SeqCst));
+        part();
+        assert!(flag.load(SeqCst));
+        drop(attached);
+        assert!(!flag.load(SeqCst));
+    }
+
     /// A thread whose CPU time is not counted yet is not followed: its CPU
     /// clock would be on another scale than its deadline's.
     #[test]
@@ -471,7 +523,7 @@ mod tests {
         let host = RecordingHost::new();
         let group = throttled_group(&host);
         host.set_clock(ClockId::Monotonic, 1015 * MS);
-        let flag = Arc::new(AtomicBool::new(false));
+        let flag = Arc::<paludarium_host::blocked::Flag>::default();
         let (done, seen) = (
             Arc::new(AtomicBool::new(false)),
             Arc::new(AtomicBool::new(false)),

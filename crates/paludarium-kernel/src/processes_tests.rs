@@ -13370,6 +13370,95 @@ mod proc_other {
         assert_eq!(read, 1);
         assert!(!k.inbox.blocked());
     }
+    /// A host that notes, each time the kernel reads its clock, whether the
+    /// thread of `flag` shows asleep.
+    struct LookingHost {
+        inner: paludarium_host::testing::RecordingHost,
+        flag: std::sync::OnceLock<Arc<paludarium_host::blocked::Flag>>,
+        looks: std::sync::Mutex<Vec<bool>>,
+    }
+    impl paludarium_host::Host for LookingHost {
+        fn clock(&self, clock: paludarium_host::ClockId) -> Result<u64, Errno> {
+            if let Some(flag) = self.flag.get() {
+                let asleep = flag.load(std::sync::atomic::Ordering::SeqCst);
+                self.looks.lock().unwrap().push(asleep);
+            }
+            self.inner.clock(clock)
+        }
+        fn wait_until(
+            &self,
+            clock: paludarium_host::ClockId,
+            deadline: u64,
+            cancel: &std::sync::atomic::AtomicBool,
+        ) -> Result<paludarium_host::WaitOutcome, Errno> {
+            self.inner.wait_until(clock, deadline, cancel)
+        }
+        fn wait_on(
+            &self,
+            token: &paludarium_host::WaitToken,
+            expected: u32,
+            deadline: Option<(paludarium_host::ClockId, u64)>,
+            cancel: &std::sync::atomic::AtomicBool,
+        ) -> Result<paludarium_host::WaitOutcome, Errno> {
+            self.inner.wait_on(token, expected, deadline, cancel)
+        }
+        fn read_stdin(&self, buf: &mut [u8]) -> Result<usize, Errno> {
+            self.inner.read_stdin(buf)
+        }
+        fn write_stdout(&self, buf: &[u8]) -> Result<usize, Errno> {
+            self.inner.write_stdout(buf)
+        }
+        fn write_stderr(&self, buf: &[u8]) -> Result<usize, Errno> {
+            self.inner.write_stderr(buf)
+        }
+        fn random_bytes(&self, buf: &mut [u8]) -> Result<(), paludarium_types::Error> {
+            self.inner.random_bytes(buf)
+        }
+    }
+    /// A thread that sleeps longer than one wait of the host shows asleep
+    /// all the way, also as it looks whether to sleep on: a `poll`, an
+    /// `epoll_wait` and a futex wait of 60 ms.
+    #[test]
+    fn a_long_wait_shows_its_thread_asleep_all_the_way() {
+        let (_, mut t, m) = setup();
+        let host = Arc::new(LookingHost {
+            inner: paludarium_host::testing::RecordingHost::new(),
+            flag: std::sync::OnceLock::new(),
+            looks: std::sync::Mutex::default(),
+        });
+        let mut k = Kernel::new(host.clone());
+        k.enter_thread(1);
+        let pipe = syscall(&mut k, &mut t, &m, 293, [DATA, 0, 0, 0, 0, 0]);
+        assert_eq!(pipe, 0);
+        let epoll = syscall(&mut k, &mut t, &m, 291, [0; 6]);
+        assert!(epoll < 100);
+        let mut fds = [0u8; 4];
+        m.read(GuestAddr(DATA), &mut fds).unwrap();
+        // `struct pollfd` for POLLIN of the pipe, and 60 ms.
+        m.write(GuestAddr(DATA + 16), &fds).unwrap();
+        m.write_u64(GuestAddr(DATA + 20), 1).unwrap();
+        m.write_u64(GuestAddr(DATA + 32), 0).unwrap();
+        m.write_u64(GuestAddr(DATA + 40), 60_000_000).unwrap();
+        m.write_u64(GuestAddr(DATA + 48), 0).unwrap();
+        host.flag.set(Arc::clone(k.inbox.blocked_flag())).unwrap();
+        for (n, a, result) in [
+            (7, [DATA + 16, 1, 60, 0, 0, 0], 0),
+            (232, [epoll, DATA + 64, 1, 60, 0, 0], 0),
+            (202, [DATA + 48, 128, 0, DATA + 32, 0, 0], -110i64 as u64),
+        ] {
+            host.looks.lock().unwrap().clear();
+            assert_eq!(syscall(&mut k, &mut t, &m, n, a), result, "{n}");
+            assert!(!k.inbox.blocked());
+            let looks = std::mem::take(&mut *host.looks.lock().unwrap());
+            let slept = looks.iter().position(|&asleep| asleep).unwrap();
+            let last = looks.iter().rposition(|&asleep| asleep).unwrap();
+            assert!(last - slept >= 5, "{n}: {looks:?}");
+            assert!(
+                looks[slept..=last].iter().all(|&asleep| asleep),
+                "{n}: {looks:?}"
+            );
+        }
+    }
     /// A thread blocked after an entry that was no call (a fault it waits
     /// in, for a userfaultfd) shows `-1` and its two pointers in `syscall`,
     /// and `running` once it is not blocked.

@@ -66,8 +66,11 @@ pub use realtime_sets::{RealtimeSet, RealtimeSets, offset_of};
 /// sleeping, as Linux shows a task that is not running. While the kernel
 /// handles a stop of a guest thread, it gives the host thread that thread's
 /// flag ([`blocked::attach`]), and a wait sets it from the moment it goes
-/// to sleep until it ends ([`blocked::Waiting`]). A wait outside that
-/// (a worker's, or the runtime's) sets nothing.
+/// to sleep until it ends ([`blocked::Waiting`]), or, if it is a part of a
+/// sleep ([`switches::part`]), until that sleep is over: between two parts
+/// the thread only looks whether to sleep on, which Linux's sleeping task
+/// does not wake for. A wait outside that (a worker's, or the runtime's)
+/// sets nothing.
 pub mod blocked {
     use core::cell::{Cell, RefCell};
     use std::sync::{
@@ -76,21 +79,60 @@ pub mod blocked {
     };
 
     std::thread_local! {
-        static FLAG: RefCell<Option<Arc<AtomicBool>>> = const { RefCell::new(None) };
+        static FLAG: RefCell<Option<Arc<Flag>>> = const { RefCell::new(None) };
         static ACTIVE: Cell<bool> = const { Cell::new(false) };
+        /// Whether the flag is set between two parts of a sleep.
+        static KEPT: Cell<bool> = const { Cell::new(false) };
+    }
+
+    /// A guest thread's flag, set while it shows as asleep.
+    #[derive(Debug, Default)]
+    pub struct Flag {
+        set: AtomicBool,
+        /// Whether it is set though no wait of the thread lasts: it looks
+        /// whether its sleep is to go on.
+        between: AtomicBool,
+    }
+    impl Flag {
+        /// Whether a wait of the thread lasts, rather than that it only
+        /// shows asleep between two parts of one.
+        #[must_use]
+        pub fn waits(&self) -> bool {
+            self.set.load(Ordering::SeqCst) && !self.between.load(Ordering::SeqCst)
+        }
+    }
+    impl core::ops::Deref for Flag {
+        type Target = AtomicBool;
+        fn deref(&self) -> &AtomicBool {
+            &self.set
+        }
+    }
+
+    /// The sleep the thread's last parts were of is over: it shows awake.
+    pub(super) fn awake() {
+        if KEPT.replace(false) {
+            FLAG.with(|current| {
+                if let Some(flag) = &*current.borrow() {
+                    flag.set.store(false, Ordering::SeqCst);
+                    flag.between.store(false, Ordering::SeqCst);
+                }
+            });
+        }
     }
 
     /// Makes `flag` the one this host thread's waits set until the guard
     /// it returns is dropped. The flag stays cached after that, unmarked by
     /// any wait, so attaching it again costs no reference count.
-    pub fn attach(flag: &Arc<AtomicBool>) -> Attached {
+    pub fn attach(flag: &Arc<Flag>) -> Attached {
         let replaced = FLAG.with(|current| {
-            let mut current = current.borrow_mut();
+            let current = current.borrow();
             if current.as_ref().is_some_and(|f| Arc::ptr_eq(f, flag)) {
-                None
-            } else {
-                current.replace(Arc::clone(flag))
+                return None;
             }
+            drop(current);
+            // The mark of a sleep is the flag's it was made on.
+            awake();
+            FLAG.with(|current| current.borrow_mut().replace(Arc::clone(flag)))
         });
         Attached {
             active: ACTIVE.with(|active| active.replace(true)),
@@ -105,7 +147,7 @@ pub mod blocked {
 
     /// The flag attached to this host thread, if any.
     #[cfg(not(target_arch = "wasm32"))]
-    pub(crate) fn attached() -> Option<Arc<AtomicBool>> {
+    pub(crate) fn attached() -> Option<Arc<Flag>> {
         ACTIVE
             .with(Cell::get)
             .then(|| FLAG.with(|current| current.borrow().clone()))
@@ -117,10 +159,11 @@ pub mod blocked {
     #[must_use]
     pub struct Attached {
         active: bool,
-        replaced: Option<Arc<AtomicBool>>,
+        replaced: Option<Arc<Flag>>,
     }
     impl Drop for Attached {
         fn drop(&mut self) {
+            awake();
             if let Some(outer) = self.replaced.take() {
                 FLAG.with(|current| *current.borrow_mut() = Some(outer));
             }
@@ -130,10 +173,11 @@ pub mod blocked {
 
     /// A wait of the host: from [`Self::sleep`] the attached flag is set,
     /// and once it ends it is back as it was, so a wait within another
-    /// keeps it set.
+    /// keeps it set. One that is a part of a sleep leaves it set until the
+    /// sleep is over ([`super::switches::over`]) or the attachment ends.
     #[must_use]
     #[derive(Default)]
-    pub struct Waiting(Option<(Arc<AtomicBool>, bool)>);
+    pub struct Waiting(Option<(Arc<Flag>, bool)>);
     impl Waiting {
         /// A wait that has not gone to sleep yet.
         pub fn new() -> Self {
@@ -146,15 +190,24 @@ pub mod blocked {
             }
             self.0 = FLAG.with(|current| {
                 let flag = current.borrow().clone()?;
-                let was = flag.swap(true, Ordering::SeqCst);
+                let was = flag.set.swap(true, Ordering::SeqCst);
+                if KEPT.get() {
+                    flag.between.store(false, Ordering::SeqCst);
+                }
                 Some((flag, was))
             });
         }
     }
     impl Drop for Waiting {
         fn drop(&mut self) {
-            if let Some((flag, was)) = &self.0 {
-                flag.store(*was, Ordering::SeqCst);
+            let Some((flag, was)) = &self.0 else {
+                return;
+            };
+            if KEPT.get() || (!was && super::switches::in_part()) {
+                KEPT.set(true);
+                flag.between.store(true, Ordering::SeqCst);
+            } else {
+                flag.set.store(*was, Ordering::SeqCst);
             }
         }
     }
@@ -221,9 +274,16 @@ pub mod switches {
         result
     }
 
-    /// The sleep the last [`part`]s were of is over: the next is another.
+    /// The sleep the last [`part`]s were of is over: the next is another,
+    /// and the thread no longer shows asleep ([`super::blocked`]).
     pub fn over() {
         COUNTED.set(false);
+        super::blocked::awake();
+    }
+
+    /// Whether the thread's wait is a [`part`] of a sleep.
+    pub(super) fn in_part() -> bool {
+        PART.get()
     }
 
     /// Whether the thread has slept in parts since the last [`over`].
@@ -932,7 +992,7 @@ mod tests {
 
     #[test]
     fn a_thread_that_ends_keeps_no_flag_and_no_clock() {
-        let flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let flag = std::sync::Arc::<blocked::Flag>::default();
         let clock = WakeClock::new(std::sync::Arc::new(NativeHost::new()));
         std::thread::scope(|scope| {
             scope.spawn(|| {

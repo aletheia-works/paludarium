@@ -123,7 +123,7 @@ fn recorded_ntp_state_overrides_the_machines() {
 fn waits_mark_the_attached_flag_while_they_sleep() {
     use std::sync::Arc;
     std::thread::spawn(|| {
-        let flag = Arc::new(AtomicBool::new(false));
+        let flag = Arc::<blocked::Flag>::default();
         let mut early = blocked::Waiting::new();
         early.sleep();
         drop(early);
@@ -168,7 +168,7 @@ fn waits_mark_the_attached_flag_while_they_sleep() {
         // An attachment within another, of another flag, marks that one
         // and gives the outer one back its own as it ends.
         let _outer = blocked::attach(&flag);
-        let other = Arc::new(AtomicBool::new(false));
+        let other = Arc::<blocked::Flag>::default();
         let inner = blocked::attach(&other);
         let mut marked = blocked::Waiting::new();
         marked.sleep();

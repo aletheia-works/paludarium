@@ -153,6 +153,7 @@ const HELD: std::time::Duration = std::time::Duration::from_secs(5);
 /// it), needs none: the clock may have to move for that other thread.
 #[cfg(not(target_arch = "wasm32"))]
 mod turns {
+    use crate::blocked::Flag;
     use std::cell::RefCell;
     use std::sync::{
         Arc, Mutex, MutexGuard, PoisonError,
@@ -167,18 +168,16 @@ mod turns {
         waits: AtomicBool,
         /// The flag its waits set ([`crate::blocked::attach`]), as it last
         /// had a turn.
-        asleep: Mutex<Option<Arc<AtomicBool>>>,
+        asleep: Mutex<Option<Arc<Flag>>>,
     }
     impl Thread {
-        fn asleep(&self) -> MutexGuard<'_, Option<Arc<AtomicBool>>> {
+        fn asleep(&self) -> MutexGuard<'_, Option<Arc<Flag>>> {
             self.asleep.lock().unwrap_or_else(PoisonError::into_inner)
         }
         /// Whether it sleeps in a wait that is not the host's.
         fn sleeps_elsewhere(&self) -> bool {
             let asleep = self.asleep();
-            asleep
-                .as_ref()
-                .is_some_and(|asleep| asleep.load(Ordering::SeqCst))
+            asleep.as_ref().is_some_and(|asleep| asleep.waits())
                 && !self.waits.load(Ordering::SeqCst)
         }
     }
@@ -1047,7 +1046,7 @@ mod tests {
             let end = Arc::new(AtomicBool::new(false));
             let lock = Arc::new(Mutex::new(()));
             let held = lock.lock().unwrap();
-            let asleep = Arc::new(AtomicBool::new(false));
+            let asleep = Arc::<crate::blocked::Flag>::default();
             let thread = {
                 let (own, end, lock) = (host.clone(), end.clone(), lock.clone());
                 let asleep = asleep.clone();

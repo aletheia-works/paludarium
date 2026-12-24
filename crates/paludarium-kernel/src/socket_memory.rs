@@ -22,10 +22,6 @@ impl SocketMemory {
     pub(crate) fn new(meter: Arc<MemoryMeter>) -> Self {
         Self { meter }
     }
-    /// Whether `bytes` fit now.
-    pub(crate) fn has_room(&self, bytes: usize) -> bool {
-        self.meter.used().saturating_add(bytes as u64) <= self.meter.max()
-    }
     /// Counts `bytes` until the guard goes; `None` where they do not fit.
     pub(crate) fn hold(self: &Arc<Self>, bytes: usize) -> Option<HeldBytes> {
         self.meter.take(bytes as u64).then(|| HeldBytes {

@@ -187,10 +187,6 @@ impl ReadinessHub {
             None => Some(HeldBytes::default()),
         }
     }
-    /// Whether the memory limit has room for `bytes` now.
-    pub fn has_room(&self, bytes: usize) -> bool {
-        (self.memory.get()).is_none_or(|memory| memory.has_room(bytes))
-    }
     /// [`Self::hold`] for what the running process sends: it ends where that
     /// does not fit ([`socket_memory::over`]).
     pub fn hold_sent(&self, bytes: usize) -> Result<HeldBytes, Errno> {

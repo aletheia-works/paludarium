@@ -1157,6 +1157,23 @@ fn poll_and_sigaltstack() {
     assert_eq!(u16::from_le_bytes(rev), 0x20);
     assert_eq!(f.ret(nr::POLL, &[DATA, 2000, 0]), errno(Errno::EINVAL));
     assert_eq!(f.ret(nr::POLL, &[0x1000, 1, 0]), errno(Errno::EFAULT));
+    // As many as the RLIMIT_NOFILE soft limit lets the process have, an
+    // `unsigned int` of them.
+    for limit in [16, 1024, 4096] {
+        for (i, word) in [limit, 4096].into_iter().enumerate() {
+            f.mem
+                .write_u64(GuestAddr(DATA + 0x100 + 8 * i as u64), word)
+                .unwrap();
+        }
+        assert_eq!(f.ret(160, &[7, DATA + 0x100]), 0);
+        f.mem.write(GuestAddr(DATA + 0x100), &[0; 16]).unwrap();
+        for (poll, timeout) in [(nr::POLL, 0), (271, DATA + 0x100)] {
+            let of = |f: &mut Fixture, count| f.ret(poll, &[0x1000, count, timeout, 0, 8]);
+            assert_eq!(of(&mut f, limit), errno(Errno::EFAULT), "{limit}");
+            assert_eq!(of(&mut f, limit + 1), errno(Errno::EINVAL), "{limit}");
+            assert_eq!(of(&mut f, 1 << 32), 0, "{limit}");
+        }
+    }
 
     // sigaltstack: query (disabled), set, query again, too small.
     assert_eq!(f.ret(nr::SIGALTSTACK, &[0, DATA + 0x200]), 0);
@@ -2066,6 +2083,40 @@ fn openat2_opens_only_a_regular_file_when_asked() {
         assert_eq!(open(&mut f, path, REGULAR, 2), eftype, "{path:#x}");
     }
     assert_eq!(open(&mut f, link, REGULAR | NOFOLLOW, 0), eftype);
+    // A slash after the name asks for a directory only of a regular file.
+    let piped = f.ret(2, &[fifo, 2, 0]);
+    assert_eq!(f.ret(33, &[piped, 0]), 0);
+    let slashed = [
+        "/dev/null/",
+        "/dev/tty/",
+        "/p//",
+        "/d/",
+        "/dev/stdin/",
+        "/proc/self/fd/0//",
+    ];
+    for name in slashed {
+        let path = text(&mut f, name);
+        for flags in [0, 2, NOFOLLOW] {
+            assert_eq!(open(&mut f, path, REGULAR | flags, 0), eftype, "{name}");
+        }
+        let eloop = errno(Errno(40));
+        let linked = if name.contains("/fd/") || name.contains("stdin") {
+            eloop
+        } else {
+            eftype
+        };
+        assert_eq!(open(&mut f, path, REGULAR, 4), linked, "{name}"); // RESOLVE_NO_SYMLINKS
+        let eisdir = errno(Errno::EISDIR);
+        assert_eq!(open(&mut f, path, REGULAR | CREAT, 0), eisdir, "{name}");
+    }
+    let refused = ["/f/", "/l/", "/dev/null/.", "/dev/null/x", "/p/."];
+    for name in refused.into_iter().chain(["/proc/self/status/"]) {
+        let path = text(&mut f, name);
+        let enotdir = errno(Errno::ENOTDIR);
+        assert_eq!(open(&mut f, path, REGULAR, 0), enotdir, "{name}");
+    }
+    let none = text(&mut f, "/none/");
+    assert_eq!(open(&mut f, none, REGULAR, 0), errno(Errno::ENOENT));
     // What `O_CREAT` finds comes first.
     for flags in [CREAT, REGULAR | CREAT] {
         assert_eq!(open(&mut f, dir, flags, 0), errno(Errno::EISDIR));

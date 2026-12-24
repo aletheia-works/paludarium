@@ -455,6 +455,16 @@ fn open_tree(c: &mut Context<'_>, dfd: u64, ptr: u64, flags: u64) -> Result<u64,
         let raw = maybe_empty(c, ptr, empty)?;
         return crate::files::open_tree_path(c, dfd, raw, !follow, cloexec);
     }
+    if flags & OPEN_TREE_CLONE != 0 {
+        let given = match ptr {
+            0 if empty => Vec::new(),
+            _ => crate::files::string(c, ptr)?,
+        };
+        if (empty || !given.is_empty()) && crate::files::on_mount_gone(c, dfd, &given, follow) {
+            count_detached(c)?;
+            return Err(Errno::EINVAL);
+        }
+    }
     let (raw, no_path) = match maybe_empty_mount(c, (dfd, ptr), empty, follow) {
         // A removed program, by its `exe` link: a file as below. Or what is on
         // a mount that was unmounted, by a descriptor's.
@@ -1074,6 +1084,10 @@ fn bind(
     ns: &Namespace,
 ) -> Result<u64, Errno> {
     let source = source.filter(|s| !s.is_empty()).ok_or(Errno::EINVAL)?;
+    if crate::files::on_mount_gone(c, AT_FDCWD, &source, true) {
+        lock_mount(refused)?;
+        return Err(Errno::EINVAL);
+    }
     let source = crate::files::mount_name(c, AT_FDCWD, source, true)?;
     // A memfd's, a pipe's or a socket's link: the kernel's internal mounts
     // bind none (`__do_loopback`), once the target takes a mount; nor does

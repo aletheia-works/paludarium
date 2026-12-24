@@ -2350,16 +2350,25 @@ const POLLOUT: u16 = 0x4;
 const POLLHUP: u16 = 0x10;
 const POLLNVAL: u16 = 0x20;
 const POLLPRI: u16 = 0x2;
-const MAX_POLL_FDS: u64 = 1024;
+/// The count of a poll's descriptors, an `unsigned int`: no more than the
+/// `RLIMIT_NOFILE` soft limit (`EINVAL`).
+fn poll_count(c: &Context<'_>, nfds: u64) -> Result<u64, Errno> {
+    let nfds = nfds & 0xffff_ffff;
+    if nfds > c.group.nofile() {
+        return Err(Errno::EINVAL);
+    }
+    Ok(nfds)
+}
 
 /// `poll(fds, nfds, timeout)`: waits until a descriptor is ready, the
 /// timeout in milliseconds passes (a negative one never does, 0 polls once)
 /// or a signal arrives (`EINTR`), as `epoll_wait` does.
 fn sys_poll(c: &mut Context<'_>, a: [u64; 6]) -> Outcome {
     let (fds, nfds, timeout) = (a[0], a[1], a[2] as i32);
-    if nfds > MAX_POLL_FDS {
-        return err(Errno::EINVAL);
-    }
+    let nfds = match poll_count(c, nfds) {
+        Ok(nfds) => nfds,
+        Err(e) => return err(e),
+    };
     let result = (|| {
         let deadline = if timeout < 0 {
             None
@@ -2650,18 +2659,16 @@ fn sys_ppoll(c: &mut Context<'_>, a: [u64; 6]) -> Outcome {
         let mask = read_sigmask(c, a[3], a[4])?;
         let start = c.host.clock(ClockId::Monotonic)?;
         let deadline = deadline_after(start, delay);
-        let result = if a[1] > MAX_POLL_FDS {
-            Err(Errno::EINVAL)
-        } else {
+        let result = poll_count(c, a[1]).and_then(|nfds| {
             with_wait_mask(c, mask, |c| {
                 wait_ready(
                     c,
                     deadline,
-                    |c| poll_once(c, a[0], a[1]),
-                    |c| poll_keys(c, a[0], a[1]),
+                    |c| poll_once(c, a[0], nfds),
+                    |c| poll_keys(c, a[0], nfds),
                 )
             })
-        };
+        });
         write_back_timeout(c, a[2], delay, start, false);
         result
     })())

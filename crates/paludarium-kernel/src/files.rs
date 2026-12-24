@@ -5256,7 +5256,16 @@ fn may_access(c: &Context<'_>, dir: u64, ptr: u64, mode: u64, flags: u64) -> Res
     // "SuS v2 requires we report a read only fs too": writing a file that
     // is not special.
     if mode & 2 != 0 && matches!(stat.mode & 0o170000, 0o100000 | 0o040000 | 0o120000) {
-        crate::permissions::want_write(c.files, &at, follow)?;
+        // The caller's own descriptor of a file the kernel generates tells
+        // the mount it was opened through.
+        let own = matches!(
+            own_entry(c, &past_dev_links(&at)),
+            Some(crate::proc::OwnEntry::Descriptor(_))
+        );
+        match held.filter(|d| own && follow && generated(&d.path)) {
+            Some(d) => crate::permissions::want_write_opened(c.files, &d)?,
+            None => crate::permissions::want_write(c.files, &at, follow)?,
+        }
     }
     Ok(0)
 }
@@ -10110,7 +10119,9 @@ fn descriptor_kind(c: &Context<'_>, d: &Descriptor) -> Result<u64, Errno> {
     Ok(descriptor_statfs(c, d)?.kind)
 }
 /// The file system (`f_type`) of the file path `p` names, as `statfs` of it
-/// gives it, or of its directory for a symbolic link not followed.
+/// gives it, or of its directory for a symbolic link not followed. The proc
+/// file system the call came through stays, also where a descriptor's link
+/// leads into another.
 fn path_kind(c: &Context<'_>, p: &[u8], follow: bool) -> u64 {
     let link = !follow
         && c.files
@@ -10121,7 +10132,8 @@ fn path_kind(c: &Context<'_>, p: &[u8], follow: bool) -> u64 {
         Some(at) if link => &p[..at.max(1)],
         _ => p,
     };
-    path_statfs(c, place).map_or(0, |s| s.kind)
+    let kind = || path_statfs(c, place).map_or(0, |s| s.kind);
+    crate::proc_mounts::viewing(crate::proc_mounts::current(), kind)
 }
 /// What `statfs` reports for path `p`, which it follows: /proc's, a
 /// descriptor's for a link in `fd`, the `mqueue` file system's, or that of
@@ -13932,6 +13944,30 @@ fn on_no_mount(d: &Descriptor) -> bool {
 fn on_detached_mount(d: &Descriptor) -> bool {
     d.file.detached_name().is_some() && !d.path.starts_with(b"/\0")
 }
+/// Whether the file that the kernel generates and that `raw` names from
+/// `dir` by the link of a descriptor in a process's `fd` directory, or `dir`
+/// itself with an empty `raw`, was opened on a mount that the caller's
+/// namespace has no more, whatever is at its place now: a bind mount or a
+/// copy of it is refused (`EINVAL`). A mount `fsmount` gave is still a tree
+/// of its own. A path that is not found is the call's own lookup's to tell.
+pub(crate) fn on_mount_gone(c: &Context<'_>, dir: u64, raw: &[u8], follow: bool) -> bool {
+    let held = if raw.is_empty() {
+        c.files.starting_descriptor(dir).ok().map(|d| *d)
+    } else if follow {
+        lookup_mount(c, dir, raw.to_vec(), true)
+            .and_then(|p| linked_descriptor(c, crate::permissions::trimmed(&p)))
+            .unwrap_or(None)
+    } else {
+        None
+    };
+    held.is_some_and(|d| {
+        d.shown.is_some_and(|at| !at.starts_with(b"/\0"))
+            && d.keeps.is_some_and(|pin| {
+                let namespaced = c.files.namespaced();
+                namespaced.target_attached(pin.mount().id()).is_none()
+            })
+    })
+}
 /// Whether `d`'s file is on a mount that was detached, or on one of the
 /// kernel's internal mounts other than nsfs, which `__do_loopback` copies
 /// none of (`EINVAL`).
@@ -13998,6 +14034,10 @@ pub(crate) fn open_with(
     }
     let regular = resolve & OPENAT2_REGULAR != 0;
     let resolve = resolve & !OPENAT2_REGULAR;
+    if regular && asked & 0o100 == 0 && crate::permissions::slash_after_name(&raw) {
+        let refused = slash_after_no_regular(c, dir, &raw, resolve);
+        none_free_first(c, reserve, refused)?;
+    }
     if resolve == 0
         && !raw.is_empty()
         && let Some(end) = c.files.gone_end(dir, &raw)?
@@ -14185,7 +14225,7 @@ pub(crate) fn open_with(
             crate::permissions::open(c, credentials, dir, &raw, flags, found, makes)
         })
         .and_then(|created| {
-            may_write_generated(c, &p, flags)?;
+            may_write_generated(c, &p, None, flags)?;
             Ok(created)
         }) {
         Ok(created) => landlock_before_open(
@@ -14498,6 +14538,42 @@ fn only_regular(c: &Context<'_>, dir: u64, raw: &[u8], p: &[u8], flags: u32) -> 
         _ => Ok(()),
     }
 }
+/// The error of an open that takes a regular file alone (`OPENAT2_REGULAR`)
+/// by the path at `at`, which goes on from a link of `/proc` to no directory:
+/// `EFTYPE` where only a slash is after that link and its file is another
+/// kind ([`slash_after_no_regular`]).
+fn slash_after_link(c: &Context<'_>, at: u64) -> Errno {
+    let kind = |p: Vec<u8>| {
+        let name = crate::permissions::trimmed(&p).to_vec();
+        let (stat, ..) = named(c, &path_read(c, name)?, true)?;
+        Ok::<_, Errno>(stat.mode & 0o170000)
+    };
+    let slash = |p: &Vec<u8>| crate::permissions::slash_after_name(p);
+    match string(c, at).ok().filter(slash).map(kind) {
+        Some(Ok(kind)) if kind != 0o100000 => EFTYPE,
+        _ => Errno::ENOTDIR,
+    }
+}
+/// `EFTYPE` for an open that takes a regular file alone (`OPENAT2_REGULAR`),
+/// where `raw` has a slash after the name of another: the slash asks for a
+/// directory of a regular file alone, whose `ENOTDIR` the open finds, as it
+/// finds what else is wrong on the way.
+fn slash_after_no_regular(
+    c: &mut Context<'_>,
+    dir: u64,
+    raw: &[u8],
+    resolve: u64,
+) -> Result<(), Errno> {
+    const O_PATH: u64 = 0o10000000;
+    let name = crate::permissions::trimmed(raw).to_vec();
+    let Ok((_, there)) = open_with(c, dir, name, O_PATH, 0, resolve, false) else {
+        return Ok(());
+    };
+    if there.file.stat()?.mode & 0o170000 == 0o100000 {
+        return Ok(());
+    }
+    Err(EFTYPE)
+}
 /// `do_open`'s check of an `O_CREAT` open of a file that is there already
 /// ([`crate::permissions::may_create_in_sticky`]), by the directory that
 /// holds the file the path `p` leads to. Root is checked as anyone is. With
@@ -14753,7 +14829,10 @@ pub(crate) fn open_how(
     // With `RESOLVE_*` flags its own walk meets each magic link, which they
     // may refuse; without, the path is taken as `openat` takes it.
     let raw = if resolve & !RESOLVE_CACHED == 0 {
-        open_path_at(c, at, flags, reserve)?
+        match open_path_at(c, at, flags, reserve) {
+            Err(Errno::ENOTDIR) if regular != 0 => return Err(slash_after_link(c, at)),
+            raw => raw?,
+        }
     } else {
         string(c, at)?
     };
@@ -16228,7 +16307,7 @@ fn open_path(
             // A link on the way to a file the kernel generates.
             Err(e) => {
                 let target = generated_target(c, p, flags & O_NOFOLLOW == 0, e)?;
-                may_write_generated(c, &target, flags)?;
+                may_write_generated(c, &target, None, flags)?;
                 return open_path(c, &target, flags, mode);
             }
             Ok(file) => file,
@@ -16291,6 +16370,12 @@ fn reopen(
         .files
         .starting_descriptor(u64::from(n))
         .map_err(|_| Errno::ENOENT)?;
+    // A link's own descriptor is no regular file's.
+    if generated(&d.path) && !d.file.as_any().is_some_and(|v| v.is::<LinkPath>()) {
+        crate::proc::by_open_file(held_inode(&d), || {
+            may_write_generated(c, &d.path, Some(&d), flags)
+        })?;
+    }
     let holder = Holder::of(c);
     reopen_descriptor(c, &holder, *d, flags, mode)
 }
@@ -17424,6 +17509,15 @@ fn descriptor_shown(c: &Context<'_>, p: &[u8], follow: bool) -> Result<Option<Ve
     }
     Ok(linked_descriptor(c, p)?.and_then(|d| d.shown))
 }
+/// `p`, with the links of `/dev` in it that lead to a process's descriptors
+/// followed (`/dev/fd/3`, `/dev/stdin`).
+fn past_dev_links(p: &[u8]) -> Vec<u8> {
+    let p = crate::devices::through_link(p).unwrap_or_else(|| p.to_vec());
+    match crate::devices::entry(&p) {
+        Some(crate::devices::Entry::Link(target)) => target.to_vec(),
+        _ => p,
+    }
+}
 /// The descriptor whose link in a process's `fd` directory `p` is, the
 /// caller's or that of another it may look at, or one of its program for its
 /// `exe` link, which leads to that file whatever its name leads to by now:
@@ -17431,11 +17525,7 @@ fn descriptor_shown(c: &Context<'_>, p: &[u8], follow: bool) -> Result<Option<Ve
 /// open, whose link is not there, and for every one of a leader that has
 /// ended, as a zombie's `fd` has none.
 fn linked_descriptor(c: &Context<'_>, p: &[u8]) -> Result<Option<Descriptor>, Errno> {
-    let p = crate::devices::through_link(p).unwrap_or_else(|| p.to_vec());
-    let p = match crate::devices::entry(&p) {
-        Some(crate::devices::Entry::Link(target)) => target.to_vec(),
-        _ => p,
-    };
+    let p = past_dev_links(p);
     match own_entry(c, &p) {
         Some(crate::proc::OwnEntry::Descriptor(n)) => {
             let d = c.files.starting_descriptor(u64::from(n));
@@ -19345,8 +19435,14 @@ pub(crate) fn opens_to_write(flags: u32) -> bool {
 /// may be opened: of a regular file, which in the kernel's own mounts
 /// `/proc` alone has, and which is no directory (`ENOTDIR`) before either.
 /// The open itself tells of a name that is not there and of a link it may
-/// not follow (`ELOOP`).
-fn may_write_generated(c: &Context<'_>, p: &[u8], flags: u32) -> Result<(), Errno> {
+/// not follow (`ELOOP`). `held`, the descriptor whose link the open follows,
+/// tells the mount it was opened on.
+fn may_write_generated(
+    c: &Context<'_>,
+    p: &[u8],
+    held: Option<&Descriptor>,
+    flags: u32,
+) -> Result<(), Errno> {
     const O_NOFOLLOW: u32 = 0o400000;
     const O_DIRECTORY: u32 = 0o200000;
     if flags & O_PATH == 0
@@ -19359,7 +19455,10 @@ fn may_write_generated(c: &Context<'_>, p: &[u8], flags: u32) -> Result<(), Errn
             return Err(Errno::ENOTDIR);
         }
         generated_may_open(c, p, &stat, flags)?;
-        crate::permissions::want_write(c.files, p, true)?;
+        match held {
+            Some(d) => crate::permissions::want_write_opened(c.files, d)?,
+            None => crate::permissions::want_write(c.files, p, true)?,
+        }
     }
     Ok(())
 }

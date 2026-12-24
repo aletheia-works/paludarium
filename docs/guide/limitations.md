@@ -604,11 +604,9 @@ still follow 7.0 and are moving to master
   A change of mode, owner or times, or a `truncate`, by the link of another
   process's descriptor (`/proc/<pid>/fd/3`) to a file on a read-only mount of
   `/proc` does not ask that mount, where Linux refuses it (`EROFS`); this is
-  being implemented. So are two more: `utimensat` with one time now
+  being implemented. So is one more: `utimensat` with one time now
   (`UTIME_NOW`) and the other left out (`UTIME_OMIT`) succeeds on an
-  immutable or append-only file, where Linux gives `EPERM`; and `statx` by the
-  link of the caller's own descriptor to a file in a `/proc` of a PID
-  namespace the caller is not in is `ENOENT`, where Linux shows the file.
+  immutable or append-only file, where Linux gives `EPERM`.
 - **Access and change times**: `stat` and `statx` give 0 for both, whatever
   the file and its file system, a mounted host directory's too: neither
   `utimensat`, a read nor a change of the file's bytes, mode or owner shows
@@ -639,7 +637,7 @@ still follow 7.0 and are moving to master
   (31cf44efa6df, 8b82cacad92e), nor do its `io_uring` opens take an empty
   path (080434cbb0). Unit tests cover them. The differential tests compare
   `O_EMPTYPATH`, for `openat`, `openat2` and `io_uring`'s opens, on the
-  latest kernel only; `OPENAT2_REGULAR` only unit tests cover.
+  latest kernel only, and so `OPENAT2_REGULAR` for `openat2`.
 - **`RESOLVE_CACHED` through a process's `exe` link**: `openat2` opens the
   program, or gives the error it gives without the flag, where Linux 7.4 gives
   `EAGAIN` as it follows the link (in progress).
@@ -2275,9 +2273,7 @@ still follow 7.0 and are moving to master
   gave it since: a user it lets in gets `EACCES`, where Linux gives
   `EOPNOTSUPP`. One by a symbolic link that leads through a link in `/proc` to
   a directory elsewhere, such as one to `/proc/self/cwd/dir`, makes no file and
-  is `ENOENT` or `EOPNOTSUPP`. An `openat2` with `OPENAT2_REGULAR` of a device
-  with a slash after its name is `ENOTDIR`, where Linux gives `EFTYPE`. All are
-  being implemented.
+  is `ENOENT` or `EOPNOTSUPP`. All are being implemented.
 - **Rename flags**: on a Windows host, `renameat2` in a mounted directory
   takes neither `RENAME_NOREPLACE` nor `RENAME_EXCHANGE` (`EINVAL`), as a
   Linux filesystem without them.

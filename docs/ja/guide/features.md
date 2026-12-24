@@ -506,7 +506,8 @@ master の動作を確かめており、本物のカーネルとは比べてい�
   `O_EMPTYPATH`・`O_CLOEXEC` 以外のフラグを伴う `O_PATH` は `EINVAL` です。
   `OPENAT2_REGULAR` を付けると通常のファイルだけを開きます。ほかのファイルは、その
   許可を調べる前に、FIFO の相手も待たずに `EFTYPE` になり、`O_DIRECTORY` や `O_PATH` と
-  一緒なら `EINVAL` です。`RESOLVE_NO_SYMLINKS` はシンボリック
+  一緒なら `EINVAL` です。通常のファイルでないものの名前のあとにスラッシュがあっても
+  `EFTYPE` です。`RESOLVE_NO_SYMLINKS` はシンボリック
   リンクを、`RESOLVE_NO_MAGICLINKS` は `/proc/self/fd` のリンクや `exe`・`cwd`・`root` を
   たどりません（`ELOOP`）。`RESOLVE_NO_XDEV` は `/proc` や `/dev` も含めてマウントを
   越えません（`EXDEV`）。`RESOLVE_BENEATH` では絶対パスや絶対パスへのリンク、
@@ -743,6 +744,7 @@ master の動作を確かめており、本物のカーネルとは比べてい�
   終わったとき）だけ読めるとします。終わったときは切断（`POLLHUP`）も示し、`read` は
   0 を返します。読むものがない `read` はカーネルの中で待つので、Linux と同じく、
   シグナルが来ると `EINTR` で終わり、`SA_RESTART` なら始め直します。
+  `poll` と `ppoll` が受け取る記述子の数は、`RLIMIT_NOFILE` のソフトリミットまでです（超えると `EINVAL`）。
   `poll`・`ppoll`・`select`・`pselect6` と、標準入力を監視できる `epoll`
   は、どれもそう見ます。それを見分けられないホスト（Windows）では、いつも読めると
   します。出力はいつも書けます。パイプの読み出し側は、読まれていないデータがあるときだけ読めるとし、書き手が

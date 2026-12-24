@@ -585,7 +585,8 @@ kernel.
   `O_EMPTYPATH` and `O_CLOEXEC` are `EINVAL`. With `OPENAT2_REGULAR` it
   opens regular files alone: another file is `EFTYPE`, before any permission
   of it is asked and without waiting for a FIFO's other end, and with
-  `O_DIRECTORY` or `O_PATH` the flag is `EINVAL`. `RESOLVE_NO_SYMLINKS` follows no symbolic link
+  `O_DIRECTORY` or `O_PATH` the flag is `EINVAL`. A slash after the name of a
+  file that is not regular is `EFTYPE` too. `RESOLVE_NO_SYMLINKS` follows no symbolic link
   and `RESOLVE_NO_MAGICLINKS` no link in `/proc/self/fd` or `exe`, `cwd` and
   `root` (`ELOOP`); `RESOLVE_NO_XDEV` crosses no mount, `/proc` and `/dev`
   included (`EXDEV`); `RESOLVE_BENEATH` gives `EXDEV` for an absolute path
@@ -873,7 +874,8 @@ kernel.
   the descriptor on a Unix host), as a Linux terminal or pipe is. At its end
   it is also hung up (`POLLHUP`), and `read` returns 0. A `read` with
   nothing to read waits in the kernel, so a signal ends it with `EINTR`,
-  or restarts it with `SA_RESTART`, as on Linux. `poll`, `ppoll`,
+  or restarts it with `SA_RESTART`, as on Linux. `poll` and `ppoll` take as
+  many descriptors as the soft `RLIMIT_NOFILE` (`EINVAL` past it). `poll`, `ppoll`,
   `select`, `pselect6` and `epoll`, which can watch it, all see it so. A
   host that cannot tell (Windows) keeps it always readable. The output
   streams are always writable. A pipe's read end is readable only with unread data, and only hung up once

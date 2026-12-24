@@ -247,7 +247,8 @@ criterion is read off CI's own records, so anyone can check it:
 
 1. **Correctness on main, 14 days in a row.** Every run of the
    `differential-jit` job on main passed (`ci.yml`, which runs on each push to
-   main that changes Rust), and so did every night's Debian comparison with
+   main that changes Rust; the job is now two that share the cases, and both
+   must pass), and so did every night's Debian comparison with
    the JIT (the `jit` run of `distro-programs.yml`), with every case giving
    native Linux's result. One failure starts the count again, unless it also
    happens without the JIT: a failure does not count when the same case fails

@@ -114,6 +114,13 @@ static I run(I *o) {
   closefd(p[1]);sc(61,pid,0,0,0,0,0);
   return 0;
  }
+ /* An edge-triggered wait on an AF_UNIX listener: a connection that comes
+    after one was accepted is an edge, and an accept is none. */
+ if(id==91){static unsigned short name[56]={1};int len=sizeof name;struct Ev got[1];
+ d=S(41,1,1|NB,0);S(49,d,name,2);S(51,d,name,&len);S(50,d,4,0);e=ep();ctl(e,1,d,1|ET,7);
+ S(42,S(41,1,1|NB,0),name,len);o[0]=wait(e,got,1,0);S(43,d,0,0);
+ S(42,S(41,1,1|NB,0),name,len);o[1]=wait(e,got,1,0);
+ S(42,S(41,1,1|NB,0),name,len);o[2]=wait(e,got,1,0);S(43,d,0,0);o[3]=wait(e,got,1,0);return 0;}
  /* 82 and 83 run with a stdout whose reader is gone, and report on stderr:
     a write there is EPIPE and raises SIGPIPE, which 82 blocks (pending
     after it) and 83 leaves to kill the process. */

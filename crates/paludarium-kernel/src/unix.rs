@@ -261,6 +261,8 @@ struct Listen {
     /// The most that wait is one more (`unix_recvq_full`).
     backlog: usize,
     queue: VecDeque<Arc<UnixSocket>>,
+    /// How many have come, each a wake-up: an accept is none.
+    arrivals: u64,
 }
 
 /// `socket(AF_UNIX, type, protocol)`, as Linux's `unix_create`: protocol 0
@@ -690,6 +692,7 @@ impl UnixSocket {
                 s.listen = Some(Listen {
                     backlog,
                     queue: VecDeque::new(),
+                    arrivals: 0,
                 });
             }
         }
@@ -822,6 +825,7 @@ impl UnixSocket {
         client.end.connected();
         spare.connected();
         listen.queue.push_back(child);
+        listen.arrivals = listen.arrivals.wrapping_add(1);
         drop(own);
         self.end.arrived();
         Ok(())
@@ -1149,7 +1153,7 @@ impl FileHandle for UnixSocket {
         self.xattrs.with(f)
     }
     /// Its end's wake-ups, which are its own once it is connected or sends
-    /// datagrams; a listener's queue tells none.
+    /// datagrams, and which a connection that comes to a listener is too.
     fn watch_wakes(&self, waiter: &Arc<paludarium_host::FirstWakes>) -> bool {
         self.end.watch_ways(waiter, true, true);
         true
@@ -1178,11 +1182,7 @@ impl FileHandle for UnixSocket {
         }
         let s = self.lock();
         if let Some(listen) = &s.listen {
-            return Ok((
-                u32::from(!listen.queue.is_empty()) * IN,
-                listen.queue.len() as u64,
-                0,
-            ));
+            return Ok((u32::from(!listen.queue.is_empty()) * IN, listen.arrivals, 0));
         }
         if s.peer.is_none() {
             return Ok((OUT | POLLHUP, 0, 0));

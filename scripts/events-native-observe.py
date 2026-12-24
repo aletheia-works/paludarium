@@ -18,6 +18,8 @@ from pathlib import Path
 JIT = [f"--jit={n}"] if (n := os.environ.get("PALUDARIUM_TEST_JIT", "")).isdigit() else ["--no-jit"]
 
 
+# How many numbered guests `tests/guests/events/build.sh` builds.
+CASES = 92
 # Cases whose stdout is a pipe with no reader left, natively and emulated.
 CLOSED_STDOUT = (82, 83)
 
@@ -63,7 +65,7 @@ def main():
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument("--emulator", type=Path)
     parser.add_argument("--smoke", action="store_true")
-    parser.add_argument("--case", choices=[str(n) for n in range(91)] + ["timer", "unix"])
+    parser.add_argument("--case", choices=[str(n) for n in range(CASES)] + ["timer", "unix"])
     args = parser.parse_args()
     if platform.system() != "Linux" or platform.machine() != "x86_64":
         raise RuntimeError("Native expectations require an x86-64 Linux runner")
@@ -72,7 +74,7 @@ def main():
     cases = (
         [args.case]
         if args.case is not None
-        else ([0] if args.smoke else [*list(range(91)), "timer", "unix"])
+        else ([0] if args.smoke else [*list(range(CASES)), "timer", "unix"])
     )
     for case in cases:
         case = int(case) if str(case).isdigit() else case

@@ -97,6 +97,7 @@ raw Linux ABI guestは0〜90の91件、Rust target guest timer/unixの2件、計
 | 88 | pipe_restart_sigpipe_after_part | SIGPIPEをSA_RESTARTのhandlerで捕える。64KiBで読み手が去る128KiBのwriteは64KiBを返し（再開しない）、handlerは1回。次の1バイトはEPIPEで2回目 |
 | 89 | pipe_restart_alarm_after_part | 64KiB後に待つ128KiBのwriteを100msのSIGALRM（SA_RESTART）が中断。64KiBを返し再開しない。読み手は300ms後に全部読む |
 | 90 | pipe_restart_alarm_nothing_written | 満杯のpipeへの4KiBのwriteを同じSIGALRMが何も書く前に中断。SA_RESTARTで再開し、読み手が読んだ後に4096を返す |
+| 91 | epoll_et_unix_listener | AF_UNIX listenerのET待ち。最初の接続、accept後の接続、もう1つの接続でそれぞれ1回通知し、acceptだけでは通知しない |
 | timer | tokio1.54.1 multi-thread runtimeの2timer完了 | stdout/stderr/exit/timeout |
 | unix | std UnixStream::pair双方向write/read | stdout/stderr/exit/timeout |
 

@@ -1015,6 +1015,39 @@ fn unix_sockets_bind_listen_accept_and_connect() {
     // The name is free again.
     assert_eq!(f.ret(49, [other, DATA + 0x100, len, 0, 0, 0]), 0);
 }
+/// An edge-triggered wait on an AF_UNIX listener hears of every connection
+/// that comes, also when as many wait as at the last event, and an accept is
+/// no event.
+#[test]
+fn an_edge_triggered_listener_hears_of_each_connection() {
+    let mut f = Fixture::new();
+    f.mem
+        .write(GuestAddr(DATA + 0x100), &[1, 0, 0, b'e'])
+        .unwrap();
+    let listener = f.ret(41, [1, 1 | 0x800, 0, 0, 0, 0]);
+    assert_eq!(f.ret(49, [listener, DATA + 0x100, 4, 0, 0, 0]), 0);
+    let e = f.epoll();
+    // Watched before it listens, as an unconnected socket.
+    assert_eq!(f.add(e, listener, 1 | (1 << 31), 7), 0);
+    f.poll(e, 0);
+    assert_eq!(f.ret(50, [listener, 4, 0, 0, 0, 0]), 0);
+    assert_eq!(f.poll(e, 0), 0);
+    let connect = |f: &mut Fixture| {
+        let client = f.ret(41, [1, 1 | 0x800, 0, 0, 0, 0]);
+        assert_eq!(f.ret(42, [client, DATA + 0x100, 4, 0, 0, 0]), 0);
+    };
+    for round in 0..3 {
+        connect(&mut f);
+        assert_eq!(f.poll(e, 0), 1, "round {round}");
+        assert_eq!(f.poll(e, 0), 0, "round {round}");
+        assert!((f.ret(43, [listener, 0, 0, 0, 0, 0]) as i64) >= 0);
+    }
+    connect(&mut f);
+    connect(&mut f);
+    assert_eq!(f.poll(e, 0), 1);
+    assert!((f.ret(43, [listener, 0, 0, 0, 0, 0]) as i64) >= 0);
+    assert_eq!(f.poll(e, 0), 0);
+}
 #[test]
 fn unix_datagram_sockets_send_to_names() {
     let mut f = Fixture::new();

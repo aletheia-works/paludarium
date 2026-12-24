@@ -358,13 +358,16 @@ fn a_transmit_stamp_leaves_its_datagram_its_room() {
             let stamp = receive_bytes(&mut f, from, 2000, MSG_ERRQUEUE);
             assert!(stamp as i64 > 1000, "{max}");
         }
+        // What found no room is not there uncounted.
+        let none = receive_bytes(&mut f, from, 2000, MSG_ERRQUEUE);
+        assert_eq!(none, Errno::EAGAIN.to_syscall_return(), "{max}");
         assert_eq!(meter.used(), 0, "{max}");
     }
 }
 
-/// A stamp leaves room only for what its datagram takes where it comes:
-/// nothing where nobody has the port, and no more than the whole where a
-/// socket takes its segments so (`UDP_GRO`).
+/// A stamp is kept wherever it fits beside what its datagram takes where it
+/// comes: nothing where nobody has the port, and no more than the whole
+/// where a socket takes its segments so (`UDP_GRO`).
 #[test]
 fn a_transmit_stamp_leaves_no_more_room_than_its_datagram_takes() {
     const UDP_SEGMENT: (u64, u64) = (17, 103);

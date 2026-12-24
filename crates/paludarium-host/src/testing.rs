@@ -12,6 +12,44 @@ use crate::{ClockId, Host, StdinState, StreamId, TerminalInfo, WaitOutcome};
 /// waits there are now.
 pub type Busy = std::sync::Arc<dyn Fn() -> (u64, usize) + Send + Sync>;
 
+/// A CPU clock a test sets, which all threads share, and which goes on by
+/// itself only as it is read ([`RecordingHost::step_cpu_time`]).
+#[derive(Debug, Default)]
+pub struct CpuSteps {
+    now: std::sync::atomic::AtomicU64,
+    reads: std::sync::atomic::AtomicU64,
+    /// How far each reading moves it on, in nanoseconds.
+    each: u64,
+}
+impl CpuSteps {
+    fn look(&self) -> u64 {
+        use std::sync::atomic::Ordering::SeqCst;
+        self.reads.fetch_add(1, SeqCst);
+        self.now.fetch_add(self.each, SeqCst)
+    }
+    /// The threads use `ns` of CPU time.
+    pub fn advance(&self, ns: u64) {
+        self.now.fetch_add(ns, std::sync::atomic::Ordering::SeqCst);
+    }
+    /// What it shows, which is no reading.
+    #[must_use]
+    pub fn now(&self) -> u64 {
+        self.now.load(std::sync::atomic::Ordering::SeqCst)
+    }
+    /// How often it was read.
+    #[must_use]
+    pub fn reads(&self) -> u64 {
+        self.reads.load(std::sync::atomic::Ordering::SeqCst)
+    }
+}
+/// [`CpuSteps`] as one thread's clock for the others.
+struct Stepped(std::sync::Arc<CpuSteps>);
+impl crate::ThreadCpuClock for Stepped {
+    fn read(&self) -> Option<u64> {
+        Some(self.0.look())
+    }
+}
+
 struct Streams {
     /// What each [`Host::arm_stop`] asked for, in nanoseconds.
     stops: Vec<u64>,
@@ -42,6 +80,9 @@ struct Streams {
     /// Whether a thread's CPU time is the host thread's, not the virtual
     /// monotonic clock ([`RecordingHost::measure_cpu_time`]).
     cpu_time: bool,
+    /// A CPU clock of the test's own in its place
+    /// ([`RecordingHost::step_cpu_time`]).
+    cpu_steps: Option<std::sync::Arc<CpuSteps>>,
     /// Whether `--mount` may show host directories, as the native host
     /// shows them ([`RecordingHost::mount_host_directories`]).
     mounts: bool,
@@ -112,6 +153,7 @@ impl Default for Streams {
             output_pos: [0; 2],
             network: false,
             cpu_time: false,
+            cpu_steps: None,
             mounts: false,
             random: None,
             ignored: 0,
@@ -446,6 +488,16 @@ impl RecordingHost {
     pub fn measure_cpu_time(&self) {
         self.lock().cpu_time = true;
     }
+    /// Gives the threads a CPU clock that the test moves, and that each
+    /// reading moves on by `each` nanoseconds.
+    pub fn step_cpu_time(&self, each: u64) -> std::sync::Arc<CpuSteps> {
+        let steps = std::sync::Arc::new(CpuSteps {
+            each,
+            ..CpuSteps::default()
+        });
+        self.lock().cpu_steps = Some(std::sync::Arc::clone(&steps));
+        steps
+    }
     /// Has the random bytes differ from draw to draw, the same in each run,
     /// for the differential tests of guests that count what random numbers
     /// choose.
@@ -578,6 +630,9 @@ impl Host for RecordingHost {
         Some(&self.sets)
     }
     fn thread_cpu_time(&self) -> Result<u64, Errno> {
+        if let Some(steps) = &self.lock().cpu_steps {
+            return Ok(steps.look());
+        }
         // WebAssembly has no thread CPU time to measure.
         #[cfg(not(target_arch = "wasm32"))]
         if self.lock().cpu_time {
@@ -586,6 +641,9 @@ impl Host for RecordingHost {
         Err(Errno::ENOSYS)
     }
     fn thread_cpu_clock(&self) -> Option<std::sync::Arc<dyn crate::ThreadCpuClock>> {
+        if let Some(steps) = &self.lock().cpu_steps {
+            return Some(std::sync::Arc::new(Stepped(std::sync::Arc::clone(steps))));
+        }
         #[cfg(not(target_arch = "wasm32"))]
         if self.lock().cpu_time {
             return crate::clock::native_thread_cpu_clock();

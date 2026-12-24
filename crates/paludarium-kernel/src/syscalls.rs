@@ -613,7 +613,6 @@ fn cpu_clock(c: &Context<'_>, id: i32, gettime: bool) -> Result<GuestClock, Errn
         .ok_or(Errno::EINVAL)
 }
 fn read_clock(c: &mut Context<'_>, clock: GuestClock) -> Result<u64, Errno> {
-    let thread = crate::account_cpu(c.host, c.group, c.process, c.tid);
     match clock {
         GuestClock::Host(id) => c.host.clock(id),
         // The ticks fall on whole multiples of the tick on the monotonic
@@ -629,8 +628,11 @@ fn read_clock(c: &mut Context<'_>, clock: GuestClock) -> Result<u64, Errno> {
                 ClockId::Monotonic | ClockId::Boottime => Ok(mono - since),
             }
         }
-        GuestClock::ProcessCpu => Ok(c.group.process_cpu()),
-        GuestClock::ThreadCpu => Ok(thread),
+        GuestClock::ProcessCpu => {
+            crate::account_cpu(c.host, c.group, c.process, c.tid);
+            Ok(c.group.process_cpu())
+        }
+        GuestClock::ThreadCpu => Ok(crate::account_cpu(c.host, c.group, c.process, c.tid)),
         GuestClock::OtherProcessCpu(group) => Ok(group.process_cpu()),
         // A thread that has exited since is no task (`EINVAL`).
         GuestClock::OtherThreadCpu(tid) => c.group.thread_cpu(tid).ok_or(Errno::EINVAL),

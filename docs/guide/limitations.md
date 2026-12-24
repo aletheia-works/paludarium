@@ -437,16 +437,15 @@ still follow 7.0 and are moving to master
   in WebAssembly), and each
   other call is taken to take what the timed calls that did not sleep
   took, the latest the most (it moves the estimate a quarter of the way).
-  That time is system time, but no more than the CPU time the thread's
-  next account adds. So the split is coarser than Linux's: an untimed call
+  That time is system time, but no more than the CPU time the next look at
+  the thread's clock adds. So the split is coarser than Linux's: an untimed call
   that takes much more or less than the timed ones is counted as taking
   what they took. Where the host cannot measure CPU time, a call the host
   preempts counts its wait as system time up to that CPU time, and a timed
   call that sleeps counts its sleep as system time, where an untimed one
   counts it as user time. The kernel's work outside a
-  system call (a fault, a signal's delivery between calls) is user time, and
-  so is the time another thread sees a running thread use before that
-  thread's own account. `getrusage`, `times`, a wait's rusage, a SIGCHLD's
+  system call (a fault, a signal's delivery between calls) is user time.
+  `getrusage`, `times`, a wait's rusage, a SIGCHLD's
   `si_utime` and `si_stime`, `/proc/<pid>/stat`, `/proc/stat` and a core's
   `NT_PRSTATUS` all give that split.
   `/proc/stat` counts each thread's user and system time to the CPU it was

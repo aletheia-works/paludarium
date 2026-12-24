@@ -781,10 +781,13 @@ impl Event {
         let usages = self.machine().map_or_else(Vec::new, |m| m.usages());
         *lock(&self.looks) = usages
             .iter()
-            .map(|usage| Look {
-                usage: Arc::downgrade(usage),
-                counts: self.of_counts(usage.counts_on(cpu)),
-                ran: usage.time_on(cpu).1,
+            .map(|usage| {
+                usage.sample();
+                Look {
+                    usage: Arc::downgrade(usage),
+                    counts: self.of_counts(usage.counts_on(cpu)),
+                    ran: usage.time_on(cpu).1,
+                }
             })
             .collect();
     }

@@ -294,20 +294,19 @@ pub(crate) struct CpuAccount {
     /// Its CPU time when it was last seen to have slept, from which it has
     /// run without one ([`Self::ran_a_tick`]).
     woke: u64,
+    /// Whether it has made a system call since then, so has run guest code
+    /// up to it, though the call may not have read its clock.
+    called: bool,
     /// Its system calls so far, of which one in [`TIMED_CALLS`] is timed.
     calls: u64,
-    /// The thread's clock ([`call_clock`]) as the timed system call it is
-    /// in started, or as an account in it last took its time so far.
-    call_from: Option<u64>,
-    /// The time its timed system calls took since its latest account, by
-    /// that clock, and its other calls since then, each taken to take
-    /// [`Self::call_estimate`]: that much of the CPU time it adds next is,
-    /// at most, its system time.
-    call_time: u64,
-    untimed_calls: u64,
-    /// What a call took, as the timed calls that did not sleep showed it,
-    /// the latest the most.
-    call_estimate: u64,
+    /// Whether whoever asks for its CPU time can read its clock as it runs
+    /// and as it sleeps ([`Usage::sample`]), so that not every system call
+    /// has to ([`Self::due`]): not where the wall time stands in for it,
+    /// which a thread asleep does not show.
+    on_demand: bool,
+    /// What its clock ([`call_clock`]) showed as the timed system call it is
+    /// in started, for [`CallTime::estimate`].
+    timed_from: Option<u64>,
     /// The thread's clock ([`call_clock`]) as its latest account read it,
     /// which a timed call that starts then starts from.
     entry_read: Option<u64>,
@@ -319,14 +318,61 @@ pub(crate) struct CpuAccount {
 /// its entry and at its exit.
 const TIMED_CALLS: u64 = 16;
 
+/// The time a thread spent in system calls that its CPU time does not count
+/// as system time yet. The thread alone starts and ends calls; whoever looks
+/// at its CPU time takes what there is ([`Usage::ran_in_calls`]).
+#[derive(Debug, Default)]
+struct CallTime {
+    /// One more than what the thread's clock ([`call_clock`]) showed as the
+    /// timed system call it is in started, or as a look in it last took its
+    /// time so far; 0 outside one.
+    from: std::sync::atomic::AtomicU64,
+    /// The time its timed system calls took since the latest look, by that
+    /// clock, and its other calls since then, each taken to take
+    /// [`Self::estimate`]: that much of the CPU time added next is, at
+    /// most, its system time.
+    timed: std::sync::atomic::AtomicU64,
+    untimed: std::sync::atomic::AtomicU64,
+    /// What a call took, as the timed calls that did not sleep showed it,
+    /// the latest the most.
+    estimate: std::sync::atomic::AtomicU64,
+}
+impl CallTime {
+    /// Takes the time spent in calls until its clock showed `now`, the
+    /// timed one it is in included so far, and starts again from there.
+    fn take(&self, now: u64) -> u64 {
+        use std::sync::atomic::Ordering::SeqCst;
+        let untimed = self.untimed.swap(0, SeqCst);
+        let time = self
+            .timed
+            .swap(0, SeqCst)
+            .saturating_add(untimed.saturating_mul(self.estimate.load(SeqCst)));
+        let from = self.from.load(SeqCst);
+        let so_far = now.saturating_add(1);
+        // The call may end meanwhile, and then counts itself.
+        if from != 0
+            && from < so_far
+            && self
+                .from
+                .compare_exchange(from, so_far, SeqCst, SeqCst)
+                .is_ok()
+        {
+            return time.saturating_add(so_far - from);
+        }
+        time
+    }
+}
+
 impl CpuAccount {
     /// Whether its CPU time has grown since it last looked for the timers
-    /// that have expired, which it does now: it ran guest code, and was
+    /// that have expired, which it does now, or it has made a system call
+    /// since: it ran guest code, and was
     /// not only woken in a wait, as Linux's tick runs on the task that
     /// runs.
     pub(crate) fn ran_since_look(&mut self) -> bool {
         let used = self.used.cpu_time();
-        let ran = used > self.looked;
+        let called = std::mem::take(&mut self.called);
+        let ran = used > self.looked || called;
         self.looked = used;
         ran
     }
@@ -341,45 +387,69 @@ impl CpuAccount {
     pub(crate) fn made(&mut self) {
         self.made_before = Some(perf::next_id());
     }
-    /// The thread starts a system call, its account just taken; one in
-    /// [`TIMED_CALLS`] is timed from now, by the clock that account read.
+    /// Whether the system call the thread starts reads its clock
+    /// ([`account_cpu`]). Where whoever asks for its CPU time reads the clock
+    /// then, only one in [`TIMED_CALLS`] does, which is timed, and one with
+    /// something to count at this call: the thread slept, is on another CPU,
+    /// has no account yet, or is a deadline task, whose runtime runs out.
+    fn due(&self, group: &ThreadGroup, on_cpu: Option<u32>) -> bool {
+        let same_cpu = match (on_cpu, self.on) {
+            (Some(cpu), Some((was, None))) => cpu == was,
+            (None, Some((_, Some(seen)))) => seen == group.affinity_generation(),
+            _ => false,
+        };
+        !self.on_demand
+            || self.calls.is_multiple_of(TIMED_CALLS)
+            || !same_cpu
+            || !self.registered
+            || self.base.is_none()
+            || paludarium_host::switches::pending()
+            || self
+                .used
+                .deadline
+                .load(std::sync::atomic::Ordering::Relaxed)
+    }
+    /// The thread starts a system call, its account just taken if it is
+    /// [`Self::due`]; one in [`TIMED_CALLS`] is timed from now, by the clock
+    /// that account read.
     fn enter_call(&mut self, host: &dyn Host) {
+        use std::sync::atomic::Ordering::SeqCst;
         let timed = self.calls.is_multiple_of(TIMED_CALLS);
         self.calls = self.calls.wrapping_add(1);
+        self.called = true;
         let read = self.entry_read.take();
+        self.used.seen.store(read.is_some(), SeqCst);
+        let calls = &self.used.calls;
         if timed {
-            self.call_from = Some(read.unwrap_or_else(|| call_clock(host)));
+            let from = read.unwrap_or_else(|| call_clock(host));
+            self.timed_from = Some(from);
+            calls.from.store(from.saturating_add(1), SeqCst);
         } else {
-            self.untimed_calls = self.untimed_calls.saturating_add(1);
+            calls.untimed.fetch_add(1, SeqCst);
         }
     }
     /// The thread is done with its system call. A timed one that did not
     /// sleep tells what a call takes.
     fn leave_call(&mut self, host: &dyn Host) {
-        if let Some(from) = self.call_from.take() {
-            let span = call_clock(host).saturating_sub(from);
-            self.call_time = self.call_time.saturating_add(span);
-            if !paludarium_host::switches::pending() && !paludarium_host::switches::slept() {
-                self.call_estimate = match self.call_estimate {
-                    0 => span,
-                    was => (was.saturating_mul(3).saturating_add(span)) / 4,
-                };
-            }
+        use std::sync::atomic::Ordering::SeqCst;
+        let Some(from) = self.timed_from.take() else {
+            return;
+        };
+        let calls = &self.used.calls;
+        let now = call_clock(host);
+        // What no look in the call has taken.
+        let rest = now
+            .saturating_add(1)
+            .saturating_sub(calls.from.swap(0, SeqCst));
+        calls.timed.fetch_add(rest, SeqCst);
+        let span = now.saturating_sub(from);
+        if !paludarium_host::switches::pending() && !paludarium_host::switches::slept() {
+            let estimate = match calls.estimate.load(SeqCst) {
+                0 => span,
+                was => (was.saturating_mul(3).saturating_add(span)) / 4,
+            };
+            calls.estimate.store(estimate, SeqCst);
         }
-    }
-    /// The time its system calls have taken since its latest account, by
-    /// [`call_clock`], the timed one it is in included so far, and the others
-    /// taken to take [`Self::call_estimate`] each, which now starts again.
-    fn take_call_time(&mut self, host: &dyn Host) -> u64 {
-        let untimed = std::mem::take(&mut self.untimed_calls);
-        let mut time = std::mem::take(&mut self.call_time)
-            .saturating_add(untimed.saturating_mul(self.call_estimate));
-        if let Some(from) = self.call_from {
-            let now = call_clock(host);
-            time = time.saturating_add(now.saturating_sub(from));
-            self.call_from = Some(now);
-        }
-        time
     }
 }
 impl Clone for CpuAccount {
@@ -394,9 +464,9 @@ impl PartialEq for CpuAccount {
 }
 impl Eq for CpuAccount {}
 
-/// What a guest thread has used: its CPU time in nanoseconds, as of its
-/// latest system call or of the latest look at its clock
-/// ([`Usage::sample`]), the times it
+/// What a guest thread has used: its CPU time in nanoseconds, as of the
+/// latest look at its clock, by one of its system calls ([`account_cpu`]) or
+/// by whoever asks for it ([`Usage::sample`]), the times it
 /// went to sleep ([`paludarium_host::switches`]) and the times it moved to
 /// another CPU, as of its latest system call, and the page faults its
 /// accesses take ([`paludarium_mmu::faults`]), in its own code and in the
@@ -419,15 +489,20 @@ pub(crate) struct Usage {
     /// waits out the rest of its period once its runtime has run out
     /// ([`waits::throttle`]).
     pub(crate) deadline: std::sync::atomic::AtomicBool,
-    /// What of [`Self::cpu`] the thread's own accounts took as system time
-    /// ([`account_cpu`]), never more: grows only, under [`Self::time`]'s
-    /// lock.
+    /// What of [`Self::cpu`] the looks at it took as system time
+    /// ([`CallTime`]), never more: grows only, under [`Self::time`]'s lock.
     system: std::sync::atomic::AtomicU64,
     /// Its clock, from its start ([`Kernel::start_thread`]) to its end
     /// ([`Self::retire`]).
     clock: std::sync::Mutex<Option<CpuClock>>,
     /// Where its CPU time went.
     time: std::sync::Mutex<TimeOnCpus>,
+    /// What of its time the system calls took that no look has counted yet.
+    calls: CallTime,
+    /// Whether its own thread has read its clock in the system call it is
+    /// in, so that all that call asks of its CPU time is as of one reading
+    /// ([`Self::sample`]).
+    seen: std::sync::atomic::AtomicBool,
     pub(crate) faults: std::sync::atomic::AtomicU64,
     pub(crate) kernel_faults: std::sync::atomic::AtomicU64,
     pub(crate) forced_faults: std::sync::atomic::AtomicU64,
@@ -457,6 +532,8 @@ struct CpuClock {
     base: u64,
     /// The host thread whose time it is ([`paludarium_host::thread_number`]).
     owner: u64,
+    /// The host, whose clock of the calling thread that thread itself reads.
+    host: Arc<dyn Host>,
 }
 impl core::fmt::Debug for CpuClock {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
@@ -701,14 +778,21 @@ impl Usage {
     /// the latest look at it. The thread and those that look at its clock
     /// all tell it so, in any order: it is the most that one of them saw.
     /// Returns it.
+    #[cfg(test)]
     fn ran(&self, used: u64) -> u64 {
-        self.ran_in_calls(used, 0)
+        self.add_ran(used, || 0)
     }
-    /// [`Self::ran`], told by the thread itself, whose system calls took up
-    /// to `system` of the time since it last told it: that much of what it
-    /// adds, at most, is system time, so that neither the user time nor
-    /// the system time ever goes back.
-    fn ran_in_calls(&self, used: u64, system: u64) -> u64 {
+    /// [`Self::add_ran`] as its clock shows `now`, with the time its system
+    /// calls took since the latest look as system time.
+    fn ran_in_calls(&self, now: u64, base: u64) -> u64 {
+        self.add_ran(now.saturating_sub(base), || self.calls.take(now))
+    }
+    /// Its CPU time is `used` now, as the thread or another one saw it, of
+    /// which its system calls took up to what `system` gives of the time
+    /// since the latest look: that much of what it adds, at most, is system
+    /// time, so that neither the user time nor the system time ever goes
+    /// back. A look that adds nothing leaves the calls' time to the next.
+    fn add_ran(&self, used: u64, system: impl FnOnce() -> u64) -> u64 {
         use std::sync::atomic::Ordering::SeqCst;
         let mut time = self.time();
         let before = self.cpu.load(SeqCst);
@@ -717,7 +801,7 @@ impl Usage {
         }
         self.cpu.store(used, SeqCst);
         time.add(used - before);
-        let system = system.min(used - before);
+        let system = system().min(used - before);
         if system != 0 {
             self.system.fetch_add(system, SeqCst);
             time.add_system(system);
@@ -725,11 +809,13 @@ impl Usage {
         used
     }
     /// Brings its CPU time up to now from its clock, as Linux's
-    /// `task_sched_runtime` does for a task that runs, and tells whether it
-    /// could: not once it has ended, nor where the host has no such clock.
-    /// Its own thread has no need to, as each system call accounts it
-    /// ([`account_cpu`]).
+    /// `task_sched_runtime` does for a task that runs, and tells whether
+    /// another thread than its own could: not once it has ended, nor where
+    /// the host has no such clock. Its own thread reads it once in a system
+    /// call, unless the call's entry has ([`CpuAccount::due`]), so that the
+    /// call sees one time, as it all goes by one clock update on Linux.
     pub(crate) fn sample(&self) -> bool {
+        use std::sync::atomic::Ordering::SeqCst;
         // The lock is held as the clock is read, so that the thread does
         // not end meanwhile ([`Self::retire`]).
         let clock = self
@@ -740,12 +826,15 @@ impl Usage {
             return false;
         };
         if clock.owner == paludarium_host::thread_number() {
+            if !self.seen.swap(true, SeqCst) {
+                self.ran_in_calls(host_cpu_time(&*clock.host), clock.base);
+            }
             return false;
         }
         let Some(now) = clock.clock.read() else {
             return false;
         };
-        self.ran(now.saturating_sub(clock.base));
+        self.ran_in_calls(now, clock.base);
         true
     }
     /// The calling thread, whose it is, ends: its CPU time is what it is
@@ -760,7 +849,7 @@ impl Usage {
         if let Some(clock) = clock
             && let Some(now) = clock.clock.read()
         {
-            self.ran(now.saturating_sub(clock.base));
+            self.ran_in_calls(now, clock.base);
         }
     }
     /// Its faults, switches and migrations, as [`CpuCounts`] orders them.
@@ -1161,7 +1250,11 @@ impl Kernel {
         let base = start_account(&*self.host, &self.group, account, thread.tid, || {
             host_cpu_time(&*self.host)
         });
-        let clock = match self.host.thread_cpu_clock() {
+        let own = self.host.thread_cpu_clock();
+        account.on_demand = own.is_some();
+        // Its start is what it has used until its first system call asks.
+        used.seen.store(false, std::sync::atomic::Ordering::SeqCst);
+        let clock = match own {
             // The host measures it only for the calling thread.
             None if self.host.thread_cpu_time().is_ok() => None,
             None => Some(Arc::new(WallClock {
@@ -1177,6 +1270,7 @@ impl Kernel {
             clock,
             base,
             owner: paludarium_host::thread_number(),
+            host: Arc::clone(&self.host),
         });
         ThreadClock(used)
     }
@@ -1212,9 +1306,9 @@ fn start_account(
 }
 
 /// Brings the thread's CPU time and [`Usage`] up to date and returns its
-/// CPU time in nanoseconds; called at every system call, which publishes
-/// them for the process clock and `perf`, and by the system calls that read
-/// the CPU clocks.
+/// CPU time in nanoseconds; called at the system calls whose entry reads the
+/// clock ([`CpuAccount::due`]), which publish them for the process clock and
+/// `perf`, and by those that read the CPU clocks.
 pub(crate) fn account_cpu(
     host: &dyn Host,
     group: &ThreadGroup,
@@ -1233,9 +1327,9 @@ pub(crate) fn account_cpu(
     // time, of no more than the CPU time it adds: by the monotonic clock,
     // a call that slept took little of it, and one the host preempted not
     // all of its time.
-    let in_calls = account.take_call_time(host);
     let usage = &account.used;
-    let used = usage.ran_in_calls(now.saturating_sub(base), in_calls);
+    usage.seen.store(true, Ordering::SeqCst);
+    let used = usage.ran_in_calls(now, base);
     let switches = paludarium_host::switches::take();
     if switches != 0 {
         account.resumed = true;
@@ -3242,10 +3336,16 @@ impl Kernel {
         // to itself), so that it does not merge into a discarded one.
         self.group.apply_discards(&mut thread.state);
         self.group.sync_timer(&mut thread.state);
-        account_cpu(&*self.host, &self.group, &mut thread.state, thread.tid);
+        let sampling = perf::sampling(&self.processes.perf_events);
+        // The CPU-time timers and the sampling events look at what was last
+        // accounted, so with one each call accounts.
+        let on_cpu = thread.state.on_cpu.map(|on| on.cpu);
+        if sampling || self.group.cpu_timers_armed() || thread.state.cpu.due(&self.group, on_cpu) {
+            account_cpu(&*self.host, &self.group, &mut thread.state, thread.tid);
+        }
         thread.state.cpu.enter_call(&*self.host);
         self.scheduled_in(thread);
-        if perf::sampling(&self.processes.perf_events) {
+        if sampling {
             self.perf_samples(thread, mem);
         }
         thread.state.ptrace.in_syscall = true;

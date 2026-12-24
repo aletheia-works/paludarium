@@ -653,6 +653,26 @@ fn the_events_of_a_group_see_one_time() {
     assert_eq!(r.call(3, &[other]), 0);
 }
 
+/// What a call read of the clock is not what the next one shows: the thread
+/// ran guest code in between.
+#[test]
+fn a_reading_in_a_call_does_not_stand_for_the_next_call() {
+    let mut r = Run::new(0);
+    let opened = r.cpu.now();
+    // The task clock, which counts from its opening.
+    let event = r.event(1, [0, 0, 0], [0, u64::MAX], u64::MAX);
+    for i in 0..2 * crate::TIMED_CALLS + 1 {
+        // getrusage, and clock_gettime of CLOCK_THREAD_CPUTIME_ID.
+        for (number, args) in [(98, [0, DATA]), (228, [3, DATA])] {
+            assert_eq!(r.call(number, &args), 0);
+            r.cpu.advance(3 * MS);
+            assert_eq!(r.call(0, &[event, DATA, 8]), 8);
+            assert_eq!(r.long(DATA), r.cpu.now() - opened, "{number}, call {i}");
+        }
+        r.call(GETPPID, &[]);
+    }
+}
+
 /// A sampling clock of a CPU takes no sample of what a thread ran there
 /// before it was enabled, in the call that opened it or before.
 #[test]

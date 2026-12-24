@@ -3340,6 +3340,8 @@ impl Kernel {
         // The CPU-time timers and the sampling events look at what was last
         // accounted, so with one each call accounts.
         let on_cpu = thread.state.on_cpu.map(|on| on.cpu);
+        // What an account in or after the last call read is not this one's.
+        thread.state.cpu.entry_read = None;
         if sampling || self.group.cpu_timers_armed() || thread.state.cpu.due(&self.group, on_cpu) {
             account_cpu(&*self.host, &self.group, &mut thread.state, thread.tid);
         }

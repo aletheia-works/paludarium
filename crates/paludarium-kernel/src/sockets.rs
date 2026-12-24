@@ -966,10 +966,7 @@ impl PipeEnd {
         let sides = self.endpoint.lock_sides();
         let bytes = &sides[self.read_side()].bytes;
         let count = buf.len().min(bytes.len());
-        let (first, rest) = bytes.as_slices();
-        let first = &first[..first.len().min(count)];
-        buf[..first.len()].copy_from_slice(first);
-        buf[first.len()..count].copy_from_slice(&rest[..count - first.len()]);
+        copy_queued(bytes, 0, &mut buf[..count]);
         count
     }
     /// A read of at most `want` bytes, not none, to `memory` (of `mem`), as `anon_pipe_read` makes it with the pipe held: buffer by
@@ -2054,6 +2051,16 @@ fn socket_file(file: &Arc<dyn FileHandle>) -> Result<Arc<dyn FileHandle>, Errno>
 /// The pipe description `file` is, which keeps its own owner and `O_ASYNC`.
 pub(crate) fn pipe(file: &Arc<dyn FileHandle>) -> Option<&PipeEnd> {
     file.as_any()?.downcast_ref::<PipeEnd>()
+}
+/// Fills `buf` with the bytes of `queue` from `from` on, which it holds, in
+/// at most two whole pieces: the queue lies in two where it wraps around.
+fn copy_queued(queue: &VecDeque<u8>, from: usize, buf: &mut [u8]) {
+    let (first, second) = queue.as_slices();
+    let head = first.get(from..).unwrap_or_default();
+    let (start, end) = buf.split_at_mut(head.len().min(buf.len()));
+    start.copy_from_slice(&head[..start.len()]);
+    let at = (from + start.len()).saturating_sub(first.len());
+    end.copy_from_slice(&second[at..][..end.len()]);
 }
 /// The socket end of a socket or a pipe. A socket's end keeps its owner and
 /// `O_ASYNC`; a pipe's are each description's own ([`pipe`]).
@@ -5524,12 +5531,7 @@ impl SocketPairEnd {
             let timestamp = self.timestamp(&mut message.sent, timestamps);
             let left = message.len - skip;
             let count = buf.len().min(left);
-            for (d, s) in buf
-                .iter_mut()
-                .zip(own.bytes.range(start + skip..start + skip + count))
-            {
-                *d = *s;
-            }
+            copy_queued(&own.bytes, start + skip, &mut buf[..count]);
             let mut received = Received {
                 count,
                 truncated: count < left,
@@ -5572,11 +5574,8 @@ impl SocketPairEnd {
         let mut message = message;
         let timestamp = self.timestamp(&mut message.sent, timestamps);
         let count = buf.len().min(message.len);
-        for (i, byte) in own.bytes.drain(..message.len).enumerate() {
-            if i < count {
-                buf[i] = byte;
-            }
-        }
+        copy_queued(&own.bytes, 0, &mut buf[..count]);
+        own.bytes.drain(..message.len);
         Self::consumed(own, message.len);
         fit(&mut own.bytes);
         fit(&mut own.writes);
@@ -5754,16 +5753,13 @@ impl SocketPairEnd {
             // chunk only once it is copied.
             if received.count + count > room {
                 let part = room.saturating_sub(received.count);
-                for (d, s) in buf[received.count..][..part].iter_mut().zip(&own.bytes) {
-                    *d = *s;
-                }
+                copy_queued(&own.bytes, 0, &mut buf[received.count..][..part]);
                 received.fault = part;
                 received.faulted = true;
                 break;
             }
-            for byte in &mut buf[received.count..received.count + count] {
-                *byte = own.bytes.pop_front().ok_or(Errno::EIO)?;
-            }
+            copy_queued(&own.bytes, 0, &mut buf[received.count..][..count]);
+            own.bytes.drain(..count);
             received.count += count;
             front.len -= count;
             let passed = !front.passed.is_empty();
@@ -5872,22 +5868,12 @@ impl SocketPairEnd {
             let from = at + skip;
             if received.count + count > room {
                 let part = room.saturating_sub(received.count);
-                for (d, s) in buf[received.count..][..part]
-                    .iter_mut()
-                    .zip(own.bytes.range(from..from + part))
-                {
-                    *d = *s;
-                }
+                copy_queued(&own.bytes, from, &mut buf[received.count..][..part]);
                 received.fault = part;
                 received.faulted = true;
                 break;
             }
-            for (d, s) in buf[received.count..received.count + count]
-                .iter_mut()
-                .zip(own.bytes.range(from..from + count))
-            {
-                *d = *s;
-            }
+            copy_queued(&own.bytes, from, &mut buf[received.count..][..count]);
             received.count += count;
             skip = 0;
             if !write.passed.is_empty() {
@@ -7008,6 +6994,55 @@ mod events_tests {
         assert_eq!(b.receive(&mut buf, true, true).unwrap().count, 1);
         assert_eq!(b.receive(&mut buf, true, false).unwrap().count, 1);
         assert_eq!(peek_offset(&b), -2);
+    }
+    /// Whole reads and peeks, peeks from `SO_PEEK_OFF` on, and a peek and a
+    /// read that fault past the wrap.
+    #[test]
+    fn reads_and_peeks_keep_the_order_where_the_queue_wraps_around() {
+        for kind in [SOCK_STREAM, SOCK_DGRAM, SOCK_SEQPACKET] {
+            let [a, b] = SocketPairEnd::pair(kind, Arc::default()).unwrap();
+            let bytes: [u8; 100] = std::array::from_fn(|i| i as u8);
+            let read = |peek: bool, room: usize| {
+                let mut buf = [255; 100];
+                let got = b.receive_dontwait(&mut buf, true, peek, true, room);
+                (got.unwrap(), buf)
+            };
+            let mut wrapped = 0;
+            // The queue's room is no multiple of the messages after this one.
+            send(&a, &bytes[..37]);
+            send(&a, &bytes);
+            b.receive(&mut [0; 37], true, false).unwrap();
+            for _ in 0..200 {
+                // A message always waits, so the queue moves round its room.
+                send(&a, &bytes);
+                assert_eq!(read(false, usize::MAX).1, bytes);
+                let split = b.lock_sides()[b.side].bytes.as_slices().0.len();
+                if !(2..99).contains(&split) {
+                    continue;
+                }
+                wrapped += 1;
+                assert_eq!(read(true, usize::MAX).1, bytes, "{kind} {split}");
+                for from in [split - 1, split, split + 1] {
+                    set_peek_offset(&b, i32::try_from(from).unwrap());
+                    let (got, buf) = read(true, usize::MAX);
+                    assert_eq!(buf[..got.count], bytes[from..], "{kind} {split}");
+                }
+                set_peek_offset(&b, -1);
+                // A stream's bytes stay after a fault.
+                let faults: &[bool] = if kind == SOCK_STREAM {
+                    &[true, false]
+                } else {
+                    &[true]
+                };
+                for &peek in faults {
+                    let (got, buf) = read(peek, split + 1);
+                    assert!(got.faulted);
+                    assert_eq!(got.fault, split + 1);
+                    assert_eq!(buf[..=split], bytes[..=split], "{kind} {split}");
+                }
+            }
+            assert!(wrapped > 1, "{kind}");
+        }
     }
     #[test]
     fn a_stream_write_goes_in_parts() {

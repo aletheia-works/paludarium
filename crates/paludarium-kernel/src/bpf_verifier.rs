@@ -2763,6 +2763,8 @@ impl Walk {
             };
             let step = match step {
                 Step::Split(mut other) => {
+                    // Its history gets no change: master explains a refusal
+                    // on this way without the AND or OR (rows of 2026-12-23).
                     other.insn = at + 1;
                     Trace::waits(&mut other);
                     pending.push((*other, trace.as_ref().map(Trace::here).unwrap_or_default()));

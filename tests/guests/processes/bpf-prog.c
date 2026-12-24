@@ -3350,6 +3350,12 @@ static int case_explained(void) {
                    LDX_DW(0, 0, 0), EXIT());
     EXPLAINED_MAPS("the value at an index", KEY4(array), CALL(LOOKUP), JEQ(0, 0, 5), MOV_REG(6, 0), CALL(7),
                    I(0x57, 0, 0, 0, 15), I(0x0f, 6, 0, 0, 0), LDX_DW(0, 6, 0), EXIT());
+    /* An AND of -1 or 0 is a change on the way with -1, and none on the way
+       with 0. */
+    EXPLAINED("-1 or 0 anded, on with -1", CALL(7), MOV_REG(6, 0), I(0xc7, 6, 0, 0, 63), I(0x57, 6, 0, 0, 8),
+              JEQ(6, 0, 1), LDX_W(0, 6, 0), MOV(0, 0), EXIT());
+    EXPLAINED("-1 or 0 anded, then with 0", CALL(7), MOV_REG(6, 0), I(0xc7, 6, 0, 0, 63),
+              I(0x57, 6, 0, 0, 64), I(0x45, 6, 0, 1, 64), LDX_W(0, 6, 0), MOV(0, 0), EXIT());
     /* Seventy changes of a register: master writes the first 32 and the
        last 32, and how many it leaves out between them. */
     static struct insn adds[73];

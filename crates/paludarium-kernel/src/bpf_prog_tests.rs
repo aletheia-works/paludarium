@@ -4155,6 +4155,68 @@ fn assert_explained(e: &mut Env, rows: &[(&str, Vec<Insn>, i64, &str)]) {
     assert!(differ.is_empty(), "{}", differ.join("\n"));
 }
 
+/// An AND of -1 or 0 is a change on the way with -1 alone: master lists none
+/// on the way with 0. The texts are master's.
+#[test]
+fn the_way_with_0_of_an_and_has_no_change() {
+    let rows: &[(&str, Vec<Insn>, i64, &str)] = &[
+        (
+            "on with -1",
+            vec![
+                call(7),
+                mov_reg(6, 0),
+                i(0xc7, 6, 0, 0, 63),
+                i(0x57, 6, 0, 0, 8),
+                i(0x15, 6, 0, 1, 0),
+                ldx_w(0, 6, 0),
+                mov(0, 0),
+                exit(),
+            ],
+            -13,
+            "Verification failed: Register Type Safety: Invalid dereference Reason: \
+             R6 is an integer scalar here, not a pointer to memory. At: insn 5 ^-- \
+             error: invalid dereference of R6 (an integer scalar) Causal path: insn 0 \
+             ^-- update: R0 changed from uninitialized value to integer scalar with \
+             unknown value insn 1 ^-- update: R6 changed from uninitialized value to \
+             integer scalar with unknown value insn 2 ^-- update: R6 changed from \
+             integer scalar with unknown value to integer scalar with signed range \
+             [-1, 0], unsigned range [0, U64_MAX] insn 3 ^-- update: R6 changed from \
+             integer scalar with signed range [-1, 0], unsigned range [0, U64_MAX] to \
+             integer scalar value 8 insn 4 ^-- branch: took the false branch of this \
+             conditional, goto not followed Suggestion: Preserve a pointer-valued \
+             register where needed, or reload and revalidate the pointer after scalar \
+             arithmetic, helper calls, or other operations that can invalidate it.",
+        ),
+        (
+            "then with 0",
+            vec![
+                call(7),
+                mov_reg(6, 0),
+                i(0xc7, 6, 0, 0, 63),
+                i(0x57, 6, 0, 0, 64),
+                i(0x45, 6, 0, 1, 0x40),
+                ldx_w(0, 6, 0),
+                mov(0, 0),
+                exit(),
+            ],
+            -13,
+            "Verification failed: Register Type Safety: Invalid dereference Reason: \
+             R6 is an integer scalar here, not a pointer to memory. At: insn 5 ^-- \
+             error: invalid dereference of R6 (an integer scalar) Causal path: insn 0 \
+             ^-- update: R0 changed from uninitialized value to integer scalar with \
+             unknown value insn 1 ^-- update: R6 changed from uninitialized value to \
+             integer scalar with unknown value insn 2 ^-- update: R6 changed from \
+             integer scalar with unknown value to integer scalar with signed range \
+             [-1, 0], unsigned range [0, U64_MAX] insn 4 ^-- branch: took the false \
+             branch of this conditional, goto not followed Suggestion: Preserve a \
+             pointer-valued register where needed, or reload and revalidate the \
+             pointer after scalar arithmetic, helper calls, or other operations that \
+             can invalidate it.",
+        ),
+    ];
+    assert_explained(&mut Env::new(), rows);
+}
+
 /// A value kept on the stack is followed into its slot, and from there to
 /// the register stored, by master's text for each way a slot is written,
 /// read, broken or forgotten; and an access that may be out of bounds.

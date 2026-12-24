@@ -9421,10 +9421,14 @@ pub(crate) fn run(c: &mut Context<'_>, n: u64, a: [u64; 6]) -> Result<u64, Errno
             if let Some(d) = &d {
                 crate::io_accounting::looked_up(&d.file);
             }
-            if let Some(d) = &d
-                && (cannot_read_or_write(&d.file) || n == 1 && cannot_write(&d.file))
-            {
-                return Err(Errno::EINVAL);
+            if let Some(d) = &d {
+                // As in `vfs_read` and `vfs_write`, the access mode is first.
+                if d.file.flags() & 3 == u32::from(n == 0) {
+                    return Err(Errno::EBADF);
+                }
+                if cannot_read_or_write(&d.file) || n == 1 && cannot_write(&d.file) {
+                    return Err(Errno::EINVAL);
+                }
             }
             // A write holds its file's write lock from before it finds where
             // `O_APPEND` puts it and its `RLIMIT_FSIZE` limit ([`hold_writes`]).

@@ -10841,10 +10841,26 @@ mod io_uring {
             assert_eq!(f.ret(20, &[fd, vector, n]), given, "{file:?}");
             if given != 0 {
                 assert_eq!(f.ret(20, &[fd, 8, 1]), given, "{file:?}");
+                assert_eq!(f.ret(1, &[fd, 8, 1]), given, "{file:?}");
+            }
+            // One not opened for writing says so first.
+            let reader = f.ret(2, &[path, 0, 0]);
+            for call in [1, 20] {
+                for (at, count) in [(vector, 0), (vector, n), (8, 1)] {
+                    let given = f.ret(call, &[reader, at, count]);
+                    assert_eq!(given, errno(Errno(9)), "{file:?} {call} {count}");
+                }
             }
         }
         let map = open(&mut f, b"/proc/self/pagemap\0");
         assert_eq!(f.ret(296, &[map, vector, n, 0]), errno(Errno::EINVAL));
+        // So it is for a ring.
+        let r = ring(&mut f);
+        let reader = f.ret(2, &[path, 0, 0]);
+        for (fd, given) in [(map, -22), (reader, -9)] {
+            let e = rw(WRITEV, fd, 0, vector, n as u32);
+            assert_eq!(one(&mut f, &r, &e), given);
+        }
     }
 
     #[test]

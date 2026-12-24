@@ -2991,11 +2991,12 @@ fn magic_link_directory(c: &Context<'_>, path: &[u8]) -> Option<Result<Vec<u8>, 
                     descriptor_directory(c, &d)
                 })()),
                 crate::proc::TaskEntry::Exe => Some(Err(ENOTDIR)),
-                crate::proc::TaskEntry::Cwd | crate::proc::TaskEntry::Root => Some(
-                    own_link_target(c, path)
-                        .ok_or(Errno::ENOENT)
-                        .and_then(jumped_to),
-                ),
+                crate::proc::TaskEntry::Cwd | crate::proc::TaskEntry::Root => Some((|| {
+                    let task = tasks::find(c, &task_path)?;
+                    tasks::check(c, &task, task_path.entry)?;
+                    jumped_to(tasks::link(&task, task_path.entry).ok_or(Errno::ENOENT)??)
+                })(
+                )),
                 _ => None,
             }
         }
@@ -12528,6 +12529,7 @@ pub(crate) fn open_with(
     const O_NOFOLLOW: u32 = 0o400000;
     const O_DIRECTORY: u32 = 0o200000;
     const O_TMPFILE: u32 = 0o20000000 | O_DIRECTORY;
+    const O_CREAT: u32 = 0o100;
     let (p, mut shown) = match generated_place(c, &p, flags & O_NOFOLLOW == 0) {
         Some((file, shown)) => (file, Some(shown)),
         None => (p, None),
@@ -12603,8 +12605,11 @@ pub(crate) fn open_with(
                     open_path(c, &p, flags, mode)?
                 };
                 // A generated file that is no directory, as `do_open` refuses
-                // it (an `O_TMPFILE` open has `O_DIRECTORY` too).
-                if flags & O_TMPFILE == O_DIRECTORY
+                // it (an `O_TMPFILE` open has `O_DIRECTORY` too), or as the walk
+                // refuses it for a slash or a dot after its name.
+                let below = flags & (O_CREAT | O_TMPFILE & !O_DIRECTORY) == 0
+                    && (raw.ends_with(b"/") || !crate::permissions::last_is_name(&raw));
+                if (flags & O_TMPFILE == O_DIRECTORY || below)
                     && file.stat().is_ok_and(|s| s.mode & 0o170000 != 0o040000)
                 {
                     return Err(Errno::ENOTDIR);
@@ -14732,8 +14737,11 @@ fn directory_named(c: &Context<'_>, raw: Vec<u8>) -> Result<(Vec<u8>, FileStat),
         Some((file, _)) => {
             // The walk refuses a link of a `nosymfollow` mount, and asks each
             // directory on its way.
+            let creds = &c.process.credentials;
             let view = crate::proc_mounts::current();
-            lookup(c, AT_FDCWD, raw, true)?;
+            no_generated_link_followed(c, AT_FDCWD, &raw, true)?;
+            crate::permissions::may_follow_links(c.files, creds, AT_FDCWD, &raw, true)?;
+            crate::permissions::search(c.files, creds, AT_FDCWD, &raw, true)?;
             // It may start in another proc file system.
             crate::proc_mounts::restore(view);
             file.clone()
@@ -14745,16 +14753,6 @@ fn directory_named(c: &Context<'_>, raw: Vec<u8>) -> Result<(Vec<u8>, FileStat),
     if let Some(d) = linked_descriptor(c, &p)? {
         return descriptor_entered(c, d);
     }
-    let made = match shown {
-        Some((_, shown)) => {
-            let (stat, ..) = generated_stat(c, &p, true)?.ok_or(Errno::ENOENT)?;
-            if stat.mode & 0o170000 != 0o040000 {
-                return Err(Errno::ENOTDIR);
-            }
-            Some((shown, stat))
-        }
-        None => None,
-    };
     // A magic link to a directory (`/proc/self/cwd`) is jumped through, so
     // the directory is where it leads.
     if let Some(target) = magic_link_directory(c, &p) {
@@ -14763,11 +14761,15 @@ fn directory_named(c: &Context<'_>, raw: Vec<u8>) -> Result<(Vec<u8>, FileStat),
         let stat = path_stat(c, &file, true)?;
         return Ok((place.unwrap_or(file), stat));
     }
-    if let Some(made) = made {
+    if let Some((_, shown)) = shown {
+        let (stat, ..) = generated_stat(c, &p, true)?.ok_or(Errno::ENOENT)?;
+        if stat.mode & 0o170000 != 0o040000 {
+            return Err(Errno::ENOTDIR);
+        }
         task_directory_entered(c, &p)?;
-        return Ok(made);
+        return Ok((shown, stat));
     }
-    let p = if Generated::of(&p).kernels() {
+    let p = if p == b"/" || Generated::of(&p).kernels() {
         p
     } else {
         // The directory itself, its `.`, `..` and links taken, as Linux
@@ -14783,13 +14785,12 @@ fn directory_named(c: &Context<'_>, raw: Vec<u8>) -> Result<(Vec<u8>, FileStat),
 /// shows it at, in the proc file system of that mount, whichever one the
 /// link was found in.
 fn jumped_place(c: &Context<'_>, target: Vec<u8>) -> (Vec<u8>, Option<Vec<u8>>) {
-    if let Some((file, place)) = generated_place(c, &target, true) {
-        return (file, Some(place));
+    // The walk to it enters a mounted one alone.
+    crate::proc_mounts::restore(None);
+    match generated_place(c, &target, true) {
+        Some((file, place)) => (file, Some(place)),
+        None => (target, None),
     }
-    if in_proc(&target) {
-        crate::proc_mounts::restore(None);
-    }
-    (target, None)
 }
 /// The directory descriptor `d` holds, for a call that goes into it: where
 /// it is ([`directory_place`]), and its status now. `ENOTDIR` for another

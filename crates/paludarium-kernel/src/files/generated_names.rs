@@ -725,9 +725,10 @@ pub(crate) fn open_create(c: &Context<'_>, raw: &[u8], p: &[u8], flags: u32) -> 
             None
         }
     };
-    // The root of a mount of `/proc` or `/dev`, by its `.` or a `..` to it.
+    // The root of a mount of `/proc` or `/dev`, by its `.` or a `..` to it,
+    // where a walk has ended. The way is checked below for a path as written.
     let dots = matches!(last_of(raw), Last::Dot | Last::DotDot);
-    if dots && paludarium_vfs::normalize_path(p).is_ok_and(|p| super::Generated::of(&p).root()) {
+    if dots && super::Generated::of(p).root() {
         return Some(if exclusive {
             Errno::EEXIST
         } else {

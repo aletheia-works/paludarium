@@ -43411,6 +43411,126 @@ static void procm_cwd_links(const char *dir) {
     umount2(other, 0);
     rmdir(other);
 }
+/* Whether `path` is the file `st` describes. */
+static int procm_is(const char *path, const struct stat *st) {
+    struct stat now;
+    return !stat(path, &now) && now.st_dev == st->st_dev && now.st_ino == st->st_ino;
+}
+/* An open of `path`, and whether it is the file `st` describes. */
+static void procm_opened(const char *path, int flags, const struct stat *st) {
+    int fd = open(path, flags | O_CLOEXEC, 0644);
+    printf(" open=%d", fd < 0 ? errno : 0);
+    if (fd < 0) return;
+    struct stat now = {0};
+    fstat(fd, &now);
+    printf(" same=%d", now.st_dev == st->st_dev && now.st_ino == st->st_ino);
+    close(fd);
+}
+/* Links of processes where they are easy to get wrong: from one proc file
+   system into another, of a process the caller may not read, and with a slash
+   after a file. Left out, as limitations.md says: a `stat` through a link into
+   another file system, a working directory another mount covers, and in a
+   mounted one names after a link and a `.` or `..` after a file. */
+static void procm_link_edges(const char *dir) {
+    char other[] = "/tmp/proc-mount-edge-XXXXXX", link[300], held[64], name[400];
+    struct stat st = {0};
+    if (!mkdtemp(other)) return;
+    mount("proc", dir, "proc", 0, NULL);
+    mount("proc", other, "proc", 0, NULL);
+    const char *procs[] = {"/proc", dir, other};
+    static const char *names[] = {"proc", "dir", "other"};
+    /* From one file system into another. */
+    static const char *below[] = {"", "/sysvipc", "/self"};
+    for (int to = 0; to < 2; to++) {
+        for (int b = 0; b < 3; b++) {
+            for (int from = 0; from < 3; from++) {
+                for (int slash = 0; slash < 2; slash++) {
+                    char at[300];
+                    snprintf(at, sizeof at, "%s%s", procs[to], below[b]);
+                    snprintf(link, sizeof link, "%s/self/cwd%s", procs[from], slash ? "/" : "");
+                    if (chdir(at)) return;
+                    stat(".", &st);
+                    printf("%s%s by %s%d:", names[to], below[b], names[from], slash);
+                    procm_opened(link, O_RDONLY, &st);
+                    printf(" chdir=%d", procm_result(chdir(link)));
+                    printf(" there=%d\n", procm_is(".", &st));
+                    fflush(stdout);
+                    pid_t child = fork();
+                    if (!child) {
+                        printf(" chroot=%d", procm_result(chroot(link)));
+                        printf(" root=%d\n", procm_is("/", &st));
+                        fflush(stdout);
+                        _exit(0);
+                    }
+                    waitpid(child, NULL, 0);
+                }
+            }
+        }
+    }
+    if (chdir("/")) return;
+    /* The links of a process the caller may not read. */
+    fflush(stdout);
+    pid_t sleeper = fork();
+    if (!sleeper) {
+        for (;;) pause();
+    }
+    pid_t child = fork();
+    if (!child) {
+        static const char *links[] = {"cwd", "root", "cwd/", "cwd/tmp", "root/tmp"};
+        if (setresgid(1000, 1000, 1000) || setresuid(1000, 1000, 1000)) _exit(1);
+        for (int p = 0; p < 2; p++) {
+            for (int l = 0; l < (p ? 3 : 5); l++) {
+                snprintf(link, sizeof link, "%s/%d/%s", procs[p], sleeper, links[l]);
+                printf("not readable %s %s: chdir=%d", names[p], links[l], procm_result(chdir(link)));
+                printf(" chroot=%d", procm_result(chroot(link)));
+                printf(" stat=%d", procm_result(stat(link, &st)));
+                printf(" open=%d", procm_result(open(link, O_RDONLY | O_CLOEXEC) < 0));
+                printf(" path=%d\n", procm_result(open(link, O_PATH | O_CLOEXEC) < 0));
+            }
+        }
+        printf("chroot itself=%d\n", procm_result(chroot("/tmp")));
+        fflush(stdout);
+        _exit(0);
+    }
+    waitpid(child, NULL, 0);
+    kill(sleeper, SIGKILL);
+    waitpid(sleeper, NULL, 0);
+    /* A slash, a dot and a `..` after a file. */
+    static const char *files[] = {"version", "version/", "version/.", "version/..", "none/..", "self/comm/",
+                                  "self/exe", "self/exe/", "self/exe/.", "self/exe/..", "self/cwd", "self/root", "."};
+    static const int flags[] = {O_RDONLY, O_PATH, O_PATH | O_NOFOLLOW, O_NOFOLLOW, O_RDONLY | O_CREAT,
+                                O_RDONLY | O_CREAT | O_EXCL};
+    for (int p = 0; p < 2; p++) {
+        for (int i = 0; i < 13; i++) {
+            if (p && strstr(files[i], "/.")) continue;
+            printf("%s %s:", names[p], files[i]);
+            for (int f = 0; f < 6; f++) {
+                snprintf(link, sizeof link, "%s/%s", procs[p], files[i]);
+                int fd = open(link, flags[f] | O_CLOEXEC, 0644);
+                printf(" %d", fd < 0 ? errno : 0);
+                if (fd >= 0) close(fd);
+            }
+            printf("\n");
+        }
+    }
+    /* The link itself. */
+    static const char *own[] = {"cwd", "root", "exe"};
+    for (int p = 0; p < 2; p++) {
+        for (int l = 0; l < 3; l++) {
+            snprintf(link, sizeof link, "%s/self/%s", procs[p], own[l]);
+            int fd = open(link, O_PATH | O_NOFOLLOW | O_CLOEXEC);
+            snprintf(held, sizeof held, "/proc/self/fd/%d", fd);
+            ssize_t n = readlink(held, name, sizeof name - 1);
+            name[n > 0 ? n : 0] = 0;
+            snprintf(link, sizeof link, "%s/%d/%s", procs[p], (int)getpid(), own[l]);
+            printf("itself %s %s: open=%d named=%d\n", names[p], own[l], fd < 0, !strcmp(name, link));
+            if (fd >= 0) close(fd);
+        }
+    }
+    umount2(dir, 0);
+    umount2(other, 0);
+    rmdir(other);
+}
 /* The names below a proc mount that is on no directory (fsmount). */
 static void procm_detached_names(void) {
     static const char *names[] = {"version", "sysvipc", "sysvipc/msg", "self/comm", "sys/kernel", ".", "none"};
@@ -43500,6 +43620,7 @@ static int procm_inner(void) {
     procm_open_on(dir, comm);
     procm_device_elsewhere(dir);
     procm_cwd_links(dir);
+    procm_link_edges(dir);
     procm_detached_names();
     procm_read_only_bind(dir);
     /* The same through fsopen, fsconfig, fsmount and move_mount. */

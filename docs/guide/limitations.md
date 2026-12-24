@@ -2123,7 +2123,16 @@ still follow 7.0 and are moving to master
   paths or descriptors, one through a proc file system `mount` or
   `fsmount` made, reads the other through that file system's view too
   (which can only matter where both are in `/proc`, which most such calls
-  refuse).
+  refuse). Three more are being implemented. `stat` through a `cwd` or
+  `root` link that leads into another proc file system than the link's, or
+  that has a slash after it, can show another device and inode than the
+  directory's. In a proc file system `mount` made, a name after such a link
+  (`/tmp/p/<pid>/cwd/tmp`) is `ENOENT`, where Linux goes on from where the
+  link leads, or refuses it (`EACCES`) to one that may not read the process.
+  And there a `..` after a file or a name that is not there
+  (`/tmp/p/version/..`) opens the directory, where Linux gives `ENOTDIR` or
+  `ENOENT`, as `/proc` itself does here; an open with `O_CREAT` tells
+  `EISDIR` or `EEXIST` of it, and of a `.` after a file.
 - **A mount on a file in a process's `net`**: nothing is mounted there
   (`ENOENT`), as in Linux master (eeecea75ece2), where Linux 7.0 without that
   fix mounts on it and loses the mount at the next lookup. A unit test checks

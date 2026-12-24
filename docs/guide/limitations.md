@@ -2528,26 +2528,26 @@ still follow 7.0 and are moving to master
   for: a file read empty after it was reported, and written again, keeps
   the place of that read, which wakes for output. And a file changed with
   `EPOLL_CTL_MOD` after it woke, with no wait between, goes to the end,
-  where Linux leaves it in its place. Both are being corrected. Another file that woke since the epoll last looked goes on the list as
-  the epoll finds it, after those, in descriptor order, where Linux lists
-  it as it wakes; this is being implemented. A connection to the host
-  wakes for its bytes on a Linux host when the host's network stack
-  received the last of the segments the emulator read at once, where
-  Linux wakes at the first; on macOS and Windows, when the thread that
-  reads the connection gets them; in WebAssembly, when the worker gets
-  them from Node.js or the relay, even when the guest's buffer has no
-  room yet. Its opening and its end wake it when the emulator gets them,
-  not when the host's network stack received the packets. So two such
-  connections, or one and another file, can be listed in an order other
-  than the one their packets came in. With more than one machine in a
-  process, the bytes are not placed in time. The receive stamp of such
-  bytes (`SO_TIMESTAMP` and its kin) is the time the last segment the
-  emulator read came to a Linux host's network stack, and elsewhere the
-  time the last bytes the emulator's side had got came to it, even when
-  the stream takes only some of them, where Linux gives the time the last
-  segment the guest read came. On a Linux host and in WebAssembly, this is
-  being implemented too; macOS and Windows hosts have an entry of their own
-  below.
+  where Linux leaves it in its place. Both are being corrected. Another
+  file that woke since the epoll last looked goes on the list as the epoll
+  finds it, after those, in descriptor order, where Linux lists it as it
+  wakes; this is being implemented. A connection to the host wakes for its
+  bytes on a Linux host when the host's network stack received the last of
+  the segments the emulator read at once, where Linux wakes at the first;
+  on macOS and Windows, when the thread that reads the connection gets
+  them; in WebAssembly, when the worker gets them from Node.js or the
+  relay, even when the guest's buffer has no room yet. Its opening and its
+  end wake it when the emulator gets them, not when the host's network
+  stack received the packets. So two such connections, or one and another
+  file, can be listed in an order other than the one their packets came
+  in. With more than one machine in a process, the bytes are not placed in
+  time. The receive stamp of such bytes (`SO_TIMESTAMP` and its kin) is
+  the time the last segment the emulator read came to a Linux host's
+  network stack, and elsewhere the time the last bytes the emulator's side
+  had got came to it, even when the stream takes only some of them, where
+  Linux gives the time the last segment the guest read came. On a Linux
+  host and in WebAssembly, this is being implemented too; macOS and
+  Windows hosts have an entry of their own below.
 - **`EPOLLEXCLUSIVE`**: `epoll_ctl` takes the flag and ignores it: an event
   wakes every epoll that watches the file, where Linux wakes at least one
   of them, and the combinations and operations Linux refuses with `EINVAL`

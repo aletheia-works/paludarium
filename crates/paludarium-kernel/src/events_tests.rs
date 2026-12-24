@@ -10630,3 +10630,36 @@ fn an_epoll_lists_a_host_connection_at_the_time_its_bytes_came() {
 
 #[path = "socket_memory_tests.rs"]
 mod socket_memory_tests;
+/// `EPOLLEXCLUSIVE` is taken and ignored: each epoll that watches the file
+/// has its event, and `epoll_ctl` accepts what Linux refuses with `EINVAL`:
+/// the flag in an `EPOLL_CTL_MOD`, a change of an interest added with it,
+/// one with `EPOLLONESHOT` or `EPOLLRDHUP`, and one in an epoll.
+#[test]
+fn epoll_exclusive_is_accepted_and_ignored() {
+    const IN: u32 = 1;
+    const RDHUP: u32 = 0x2000;
+    const EXCLUSIVE: u32 = 1 << 28;
+    const ONESHOT: u32 = 1 << 30;
+    let mut f = network_fixture(&[]);
+    let fd = f.event(0);
+    let epolls = [f.epoll(), f.epoll()];
+    for e in epolls {
+        assert_eq!(f.add(e, fd, IN | EXCLUSIVE, 7), 0);
+    }
+    assert_eq!(f.put(fd, 1), 8);
+    for e in epolls {
+        assert_eq!(f.poll(e, 0), 1);
+        assert_eq!(read_u32(&f, DATA + 64), IN);
+        assert_eq!(f.data(), 7);
+    }
+    for events in [IN | EXCLUSIVE, IN] {
+        f.mem.write(GuestAddr(DATA), &events.to_le_bytes()).unwrap();
+        assert_eq!(f.ret(233, [epolls[0], 3, fd, DATA, 0, 0]), 0);
+    }
+    for events in [ONESHOT, RDHUP] {
+        let e = f.epoll();
+        assert_eq!(f.add(e, fd, IN | EXCLUSIVE | events, 1), 0);
+    }
+    let outer = f.epoll();
+    assert_eq!(f.add(outer, epolls[1], IN | EXCLUSIVE, 1), 0);
+}

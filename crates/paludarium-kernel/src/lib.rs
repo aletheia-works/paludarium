@@ -122,6 +122,7 @@ mod pagemap_scan;
 mod perf;
 mod pidfs;
 mod proc;
+mod proc_inodes;
 mod proc_mounts;
 mod proc_net;
 mod proc_nodes;
@@ -3458,6 +3459,8 @@ mod perf_sample_tests;
 mod perf_side_band_tests;
 #[cfg(test)]
 mod perf_tests;
+#[cfg(test)]
+mod proc_inodes_tests;
 #[cfg(test)]
 mod proc_nodes_tests;
 #[cfg(test)]

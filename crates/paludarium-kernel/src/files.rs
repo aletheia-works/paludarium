@@ -352,7 +352,7 @@ fn first_table(
         device: lower.device(b"/proc"),
         base: b"/proc".to_vec(),
         path: b"/".to_vec(),
-        stat: crate::proc::directory_stat(),
+        stat: crate::proc::root_stat(),
         flags: flags(b"/proc"),
         shallow: true,
         mount_namespace: None,
@@ -5448,6 +5448,8 @@ fn directory_entries(
             .entries(crate::devices::directory_stat().inode),
         _ => c.files.fs().read_dir(&d.path)?,
     };
+    // Asked for with the first entry, which the last call has none of.
+    let numbers = std::cell::OnceCell::new();
     let position = d.file.seek(0, 1)? as usize;
     let mut listed = d.listed.lock().unwrap_or_else(PoisonError::into_inner);
     listed.seek(position, &entries);
@@ -5479,9 +5481,14 @@ fn directory_entries(
         let offset = (position + returned.len()) as u64;
         let kind_at = at.wrapping_add(if old { size as u64 - 1 } else { 18 });
         let name = at.wrapping_add(name_at as u64);
+        let inode = numbers
+            .get_or_init(|| ListedInodes::of(c, &d.path, stat.inode))
+            .as_ref()
+            .and_then(|numbers| numbers.get(c, &e.name))
+            .unwrap_or(e.inode);
         let written = crate::sockets::access_ok(before, size + previous).is_ok()
             && put(before.wrapping_add(8), &offset.to_le_bytes())
-            && put(at, &e.inode.to_le_bytes())
+            && put(at, &inode.to_le_bytes())
             && put(at.wrapping_add(16), &(size as u16).to_le_bytes())
             && put(kind_at, &[e.kind])
             && put(name.wrapping_add(e.name.len() as u64), &[0])
@@ -10399,6 +10406,9 @@ pub(crate) fn run(c: &mut Context<'_>, n: u64, a: [u64; 6]) -> Result<u64, Errno
             while p.len() > 1 && p.ends_with(b"/") {
                 p.pop();
             }
+            // By way of `self`, the directory of the process that walks
+            // it, which a child's working directory stays too.
+            let p = own_proc(c, &p);
             // The root keeps its own task, which may be gone and its ID
             // handed out again.
             let task = if p == c.files.root() {
@@ -13768,7 +13778,7 @@ fn open_path(
         own_open_check(c, p, flags)?;
         // The mounts at each read of the namespace and root it has now.
         let stat = own_stat(c, crate::proc::stat(0));
-        let owner = Arc::new(Mutex::new((stat.uid, stat.gid)));
+        let owner = proc_lookup(c, p, &stat).unwrap_or_default();
         Arc::new(crate::proc::mounts_file(
             MountView {
                 fs: c.files.fs(),
@@ -13785,7 +13795,7 @@ fn open_path(
         directory_open_check(c, p, flags)?;
         Arc::new(crate::proc::OwnDirectory::opened(
             flags,
-            crate::proc::directory_stat(),
+            crate::proc::root_stat(),
         ))
     } else if let Some(path) = task_path(c, p) {
         let task = tasks::find(c, &path)?;
@@ -14015,10 +14025,14 @@ fn open_path(
             }
             return open_path(c, &target, flags, mode);
         } else {
-            let (stat, ..) = tasks::stat(c, p, &task, path.entry, false)?;
+            let (mut stat, ..) = tasks::stat(c, p, &task, path.entry, false)?;
             if opens_to_write(flags) {
                 return Err(Errno::EISDIR);
             }
+            stat.inode = match owner.number {
+                0 => task_inode(c, p),
+                number => number,
+            };
             let directory = crate::proc::OwnDirectory::opened(flags, stat)
                 .of_task(tasks::held(c.processes, &task));
             let directory = if path.entry == crate::proc::TaskEntry::Descriptors {
@@ -14050,10 +14064,7 @@ fn open_path(
             return Err(Errno::EISDIR);
         }
         directory_open_check(c, p, flags)?;
-        Arc::new(crate::proc::OwnDirectory::opened(
-            flags,
-            crate::proc::directory_stat(),
-        ))
+        Arc::new(crate::proc::OwnDirectory::opened(flags, sysvipc_stat()))
     } else if let Some(entry) = crate::proc::system_entry(p) {
         // Its 0444 mode checked as any file's (`may_open`): a write takes
         // what only root's `CAP_DAC_OVERRIDE` overrides.
@@ -14104,6 +14115,11 @@ fn open_path(
             may_open_target(c, &target, flags)?;
             return open_path(c, &target, flags, mode);
         }
+        let number = owner.number;
+        let own_directory = |stat| FileStat {
+            inode: number,
+            ..own_stat(c, stat)
+        };
         match entry {
             // `/proc/self` is a link, which O_NOFOLLOW does not follow.
             crate::proc::OwnEntry::Directory if p == b"/proc/self" && flags & O_NOFOLLOW != 0 => {
@@ -14121,7 +14137,7 @@ fn open_path(
             crate::proc::OwnEntry::Directory => Arc::new(
                 crate::proc::OwnDirectory::opened(
                     flags,
-                    own_stat(c, crate::proc::directory_stat()),
+                    own_directory(crate::proc::directory_stat()),
                 )
                 .owned_by(tasks::own_live_owner(
                     c.processes,
@@ -14133,7 +14149,7 @@ fn open_path(
             crate::proc::OwnEntry::Descriptors => Arc::new(
                 crate::proc::OwnDirectory::opened(
                     flags,
-                    own_stat(c, crate::proc::descriptors_stat()),
+                    own_directory(crate::proc::descriptors_stat()),
                 )
                 .owned_by(Arc::new(move || {
                     *owner.lock().unwrap_or_else(PoisonError::into_inner)
@@ -14142,7 +14158,7 @@ fn open_path(
             crate::proc::OwnEntry::DescriptorInfos => Arc::new(
                 crate::proc::OwnDirectory::opened(
                     flags,
-                    own_stat(c, crate::proc::directory_stat()),
+                    own_directory(crate::proc::directory_stat()),
                 )
                 .owned_by(Arc::new(move || {
                     *owner.lock().unwrap_or_else(PoisonError::into_inner)
@@ -16308,9 +16324,26 @@ fn generated_stat_of_last(
     // there, rather than whatever a mounted directory holds at the path.
     if let Some(task_path) = task_path(c, path) {
         let task = tasks::find(c, &task_path)?;
-        let stat = tasks::stat(c, path, &task, task_path.entry, follow)?;
-        if tasks::link(&task, task_path.entry).is_none() {
-            proc_lookup(c, path, &stat.0);
+        let mut stat = tasks::stat(c, path, &task, task_path.entry, follow)?;
+        let link = tasks::link(&task, task_path.entry).is_some();
+        if !link
+            && let Some(owner) = proc_lookup(c, path, &stat.0)
+            && stat.0.inode == 0
+        {
+            stat.0.inode = owner.number;
+        }
+        // A link followed leads to a file with its own, but these, which
+        // lead to a process's.
+        let own = !link
+            || !follow
+            || matches!(
+                task_path.entry,
+                crate::proc::TaskEntry::ThreadLink
+                    | crate::proc::TaskEntry::NetLink
+                    | crate::proc::TaskEntry::MountsLink
+            );
+        if stat.0.inode == 0 && own {
+            stat.0.inode = task_inode(c, path);
         }
         return Ok(Some(stat));
     }
@@ -16472,6 +16505,7 @@ impl GoneEnd {
         if self.below.last().is_some_and(|name| name == b"fd") {
             let (uid, gid) = self.task.owner(crate::proc::descriptors_stat().mode);
             return Some(FileStat {
+                inode: self.task.inode(&self.below),
                 uid,
                 gid,
                 ..crate::proc::descriptors_stat()
@@ -16713,6 +16747,125 @@ fn generated_may_open(c: &Context<'_>, p: &[u8], stat: &FileStat, flags: u32) ->
         None => crate::permissions::permission(credentials, stat, open_mask(flags)),
     }
 }
+/// The `stat` of `/proc/sysvipc`.
+fn sysvipc_stat() -> FileStat {
+    FileStat {
+        inode: crate::proc_inodes::top(b"sysvipc"),
+        ..crate::proc::directory_stat()
+    }
+}
+/// The number of the inode of the process's file at `path` in `/proc`
+/// ([`crate::proc_inodes`]), 0 for none. Not for a file in `net`, which is a
+/// network namespace's.
+fn task_inode(c: &Context<'_>, path: &[u8]) -> u64 {
+    proc_dentry(c, path).map_or(0, |(pid, tid, rest)| {
+        crate::proc_inodes::of_task((pid, tid, &rest))
+    })
+}
+/// The [`dentry`] of `path`, by the handings out of its numbers; `net` and
+/// `mounts` at the top of `/proc` lead to the reading process's.
+fn proc_dentry(c: &Context<'_>, path: &[u8]) -> Option<crate::proc::TaskDentry> {
+    let own = path
+        .strip_prefix(b"/proc/")
+        .filter(|name| matches!(*name, b"net" | b"mounts") || name.starts_with(b"net/"))
+        .map(|name| [&b"/proc/self/"[..], name].concat());
+    let dentry = dentry(c, own.as_deref().unwrap_or(path))?;
+    Some(crate::proc::task_dentry(c.processes, dentry))
+}
+/// What the entries of a directory of `/proc` are, whose inodes a listing
+/// gives as `stat` does.
+enum Numbered {
+    Top,
+    Sysvipc,
+    /// The threads of a process.
+    Threads(crate::processes::TaskRef),
+    /// The files of the network namespace with this number.
+    Net(u64),
+    Task,
+}
+/// The numbers a listing of a directory of `/proc` gives.
+struct ListedInodes {
+    kind: Numbered,
+    own: u64,
+    above: u64,
+}
+impl ListedInodes {
+    /// Those of the directory `path`, whose own is `own`: none for one that
+    /// is not in `/proc`, or in `/proc/sys`, whose listing has them.
+    fn of(c: &Context<'_>, path: &[u8], own: u64) -> Option<Self> {
+        use crate::proc_inodes::ROOT;
+        if own == 0 || !in_proc(path) {
+            return None;
+        }
+        let top = |kind| {
+            Some(Self {
+                kind,
+                own,
+                above: ROOT,
+            })
+        };
+        if tasks::is_root(path) {
+            return top(Numbered::Top);
+        }
+        if crate::proc::is_sysvipc(path) {
+            return top(Numbered::Sysvipc);
+        }
+        let (pid, tid, rest) = proc_dentry(c, path)?;
+        let above = match rest.iter().rposition(|&b| b == b'/') {
+            Some(at) => crate::proc_inodes::of_task((pid, tid, &rest[..at])),
+            None if !rest.is_empty() => crate::proc_inodes::task(pid, tid),
+            None if tid.is_some() => crate::proc_inodes::of_task((pid, None, b"task")),
+            None => ROOT,
+        };
+        let kind = match &rest[..] {
+            b"task" => Numbered::Threads(pid),
+            b"net" => {
+                let task = tasks::find(c, &task_path(c, path)?).ok()?;
+                let namespace = tasks::namespace(&task, crate::namespaces::Entry::Net)?;
+                Numbered::Net(crate::namespaces::file_stat(&namespace).inode)
+            }
+            _ => Numbered::Task,
+        };
+        Some(Self { kind, own, above })
+    }
+    /// That of the entry `name`.
+    fn get(&self, c: &Context<'_>, name: &[u8]) -> Option<u64> {
+        use crate::proc_inodes as numbers;
+        match name {
+            b"." => return Some(self.own),
+            b".." => return Some(self.above),
+            _ => {}
+        }
+        // The process or thread that the reader's `/proc` numbers `name`.
+        let task = || {
+            let shown = std::str::from_utf8(name).ok()?.parse().ok()?;
+            let id = match crate::proc_mounts::current() {
+                Some(view) => view.task(shown)?,
+                None => shown,
+            };
+            Some(c.processes.task_ref(id))
+        };
+        let system = |directory: &[u8]| {
+            crate::proc::system_entry(&[directory, name].concat()).map(numbers::system)
+        };
+        match self.kind {
+            Numbered::Task => Some(numbers::child(self.own, name)),
+            Numbered::Threads(pid) => Some(numbers::task(pid, Some(task()?))),
+            Numbered::Net(namespace) => Some(numbers::of_net(namespace, name)),
+            Numbered::Sysvipc => system(b"/proc/sysvipc/"),
+            Numbered::Top => match name {
+                b"self" | b"thread-self" | b"net" | b"mounts" | b"sysvipc" => {
+                    Some(numbers::top(name))
+                }
+                b"sys" => Some(crate::sysctl::inode(crate::sysctl::Entry::Directory(
+                    crate::sysctl::Directory::Sys,
+                ))),
+                [b'0'..=b'9', ..] => Some(numbers::task(task()?, None)),
+                _ => system(b"/proc/"),
+            },
+        }
+    }
+}
 /// [`generated_stat`] of a path outside `/dev`.
 fn other_generated_stat(
     c: &Context<'_>,
@@ -16722,7 +16875,10 @@ fn other_generated_stat(
     // Of size 0, as Linux's seq files are, whatever their reads give.
     if crate::proc::mount_table(path).is_some() {
         return Some((
-            own_stat(c, crate::proc::stat(0)),
+            FileStat {
+                inode: task_inode(c, path),
+                ..own_stat(c, crate::proc::stat(0))
+            },
             device(c, path),
             SMALL_BLOCK_SIZE,
         ));
@@ -16731,7 +16887,10 @@ fn other_generated_stat(
     // directory; `/proc/self/` follows it.
     if path == b"/proc/self" && !follow {
         return Some((
-            crate::proc::self_link_stat(),
+            FileStat {
+                inode: crate::proc_inodes::top(b"self"),
+                ..crate::proc::self_link_stat()
+            },
             device(c, path),
             SMALL_BLOCK_SIZE,
         ));
@@ -16744,21 +16903,13 @@ fn other_generated_stat(
         ));
     }
     if crate::proc::is_sysvipc(path) {
-        return Some((
-            crate::proc::directory_stat(),
-            device(c, path),
-            SMALL_BLOCK_SIZE,
-        ));
+        return Some((sysvipc_stat(), device(c, path), SMALL_BLOCK_SIZE));
     }
     if let Some(entry) = crate::proc::system_entry(path) {
         return Some((entry.stat(), device(c, path), SMALL_BLOCK_SIZE));
     }
     if tasks::is_root(path) {
-        return Some((
-            crate::proc::directory_stat(),
-            device(c, path),
-            SMALL_BLOCK_SIZE,
-        ));
+        return Some((crate::proc::root_stat(), device(c, path), SMALL_BLOCK_SIZE));
     }
     let entry = own_entry(c, path)?;
     if let Some(target) = own_link(c, entry) {
@@ -16767,7 +16918,10 @@ fn other_generated_stat(
             return Some((stat, device(c, &target), BLOCK_SIZE));
         }
         return Some((
-            own_stat(c, crate::proc::self_link_stat()),
+            FileStat {
+                inode: task_inode(c, path),
+                ..own_stat(c, crate::proc::self_link_stat())
+            },
             device(c, path),
             SMALL_BLOCK_SIZE,
         ));
@@ -16821,8 +16975,8 @@ fn other_generated_stat(
             crate::proc::link_stat(d.file.flags())
         }
     };
-    let stat = own_stat(c, stat);
-    proc_lookup(c, path, &stat);
+    let mut stat = own_stat(c, stat);
+    stat.inode = proc_lookup(c, path, &stat).map_or(0, |owner| owner.number);
     Some((stat, device(c, path), SMALL_BLOCK_SIZE))
 }
 
@@ -17047,13 +17201,7 @@ fn system_file(
             })
         }
         crate::proc::SystemEntry::Cgroups => crate::proc::CGROUPS.to_vec(),
-        crate::proc::SystemEntry::Cmdline => {
-            let content = crate::proc::CMDLINE.to_vec();
-            return Arc::new(
-                crate::proc::GeneratedFile::open_entry(content, flags)
-                    .with_entry_size(entry.stat().size),
-            );
-        }
+        crate::proc::SystemEntry::Cmdline => crate::proc::CMDLINE.to_vec(),
         crate::proc::SystemEntry::Devices => crate::proc::render_devices(),
         crate::proc::SystemEntry::Filesystems => crate::proc::render_filesystems(),
         crate::proc::SystemEntry::Misc => crate::proc::render_misc(),
@@ -17071,17 +17219,25 @@ fn system_file(
                 .saturating_add_signed(crate::syscalls::boottime_offset(c)),
         ),
         crate::proc::SystemEntry::Locks => {
-            return Arc::new(crate::record_locks::proc_file(c, flags));
+            return Arc::new(crate::record_locks::proc_file(c, flags).of_entry(entry));
         }
         crate::proc::SystemEntry::KeyUsers => {
-            return Arc::new(crate::keys::proc_key_users(c, flags));
+            return Arc::new(crate::keys::proc_key_users(c, flags).of_entry(entry));
         }
-        crate::proc::SystemEntry::Keys => return Arc::new(crate::keys::proc_keys(c, flags)),
-        crate::proc::SystemEntry::SysvipcMsg => return Arc::new(crate::msg::proc_file(c, flags)),
-        crate::proc::SystemEntry::SysvipcSem => return Arc::new(crate::sem::proc_file(c, flags)),
-        crate::proc::SystemEntry::SysvipcShm => return Arc::new(crate::shm::proc_file(c, flags)),
+        crate::proc::SystemEntry::Keys => {
+            return Arc::new(crate::keys::proc_keys(c, flags).of_entry(entry));
+        }
+        crate::proc::SystemEntry::SysvipcMsg => {
+            return Arc::new(crate::msg::proc_file(c, flags).of_entry(entry));
+        }
+        crate::proc::SystemEntry::SysvipcSem => {
+            return Arc::new(crate::sem::proc_file(c, flags).of_entry(entry));
+        }
+        crate::proc::SystemEntry::SysvipcShm => {
+            return Arc::new(crate::shm::proc_file(c, flags).of_entry(entry));
+        }
     };
-    Arc::new(crate::proc::GeneratedFile::open_entry(content, flags))
+    Arc::new(crate::proc::GeneratedFile::open_entry(content, flags).of_entry(entry))
 }
 /// `mknod` and `mknodat`, as Linux's `do_mknodat`: a regular file (type 0
 /// too), a FIFO or a socket node, with the permission bits of `mode` less

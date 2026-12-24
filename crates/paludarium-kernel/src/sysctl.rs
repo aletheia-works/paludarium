@@ -195,7 +195,7 @@ const MIN_MSGMAX: i32 = 1;
 const MIN_MSGSIZEMAX: i32 = 128;
 
 /// A directory of `/proc/sys` paludarium has.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum Directory {
     Sys,
     Fs,
@@ -265,7 +265,7 @@ impl Directory {
 /// `ipv4/conf/<device>/forwarding` and `rp_filter`, and
 /// `ipv6/conf/<device>/accept_dad`, `disable_ipv6`, `forwarding` and
 /// `hop_limit`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum Net {
     IpForward,
     /// `fib_multipath_hash_seed`.
@@ -321,7 +321,7 @@ const CONF6: [DeviceFile; 4] = [
 ];
 
 /// A file of `/proc/sys/fs/mqueue`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum Setting {
     MsgDefault,
     MsgMax,
@@ -359,7 +359,7 @@ impl Setting {
 }
 
 /// A file of `/proc/sys/fs` for aio.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum Aio {
     MaxNr,
     Nr,
@@ -376,7 +376,7 @@ const INOTIFY: [(&[u8], Entry); 3] = [
 ];
 
 /// A file of `/proc/sys/kernel/keys` ([`crate::keys::Limits`]).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum Keys {
     GcDelay,
     Maxbytes,
@@ -412,7 +412,7 @@ impl Keys {
 }
 
 /// A file of `/proc/sys/fs/fanotify` whose limit only fanotify has.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum Fanotify {
     QueuedEvents,
     WatchdogTimeout,
@@ -434,7 +434,7 @@ const FANOTIFY: [(&[u8], Entry); 4] = [
 
 /// A file of `/proc/sys/kernel` that shows a field of the reader's UTS
 /// namespace (`uts_kern_table`).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum Uts {
     Arch,
     Domainname,
@@ -587,7 +587,7 @@ impl UtsFile {
 }
 
 /// A file of `/proc/sys/kernel`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum Kernel {
     AutoMsgmni,
     MsgNextId,
@@ -739,7 +739,7 @@ const KERNEL: [(&[u8], Entry); 31] = [
 /// `cap_last_cap` and `ngroups_max` (`kernel/sysctl.c`), seccomp's
 /// `actions_avail` (`kernel/seccomp.c`) and the files of `kernel/random`
 /// (`drivers/char/random.c`).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum Constant {
     CapLastCap,
     NgroupsMax,
@@ -1384,7 +1384,7 @@ impl Machine {
 }
 
 /// What `path` names under `/proc/sys`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum Entry {
     Directory(Directory),
     Setting(Setting),
@@ -1749,8 +1749,7 @@ fn entries_of(directory: Directory, network: Option<&crate::inet::Network>) -> V
         Directory::Seccomp => vec![(b"actions_avail", DT_REG)],
     };
     // Each entry's number is the inode its `stat` gives, as Linux's
-    // `proc_sys_fill_cache` gives `d_ino`; `..` of `/proc/sys` keeps its
-    // place, `/proc` not being one of these.
+    // `proc_sys_fill_cache` gives `d_ino`; `..` of `/proc/sys` is `/proc`.
     let dots = [
         (&b"."[..], DT_DIR, Some(Entry::Directory(directory))),
         (b"..", DT_DIR, parent(directory).map(Entry::Directory)),
@@ -1761,10 +1760,9 @@ fn entries_of(directory: Directory, network: Option<&crate::inet::Network>) -> V
                 .into_iter()
                 .map(|(name, kind)| (name, kind, child(directory, name, network))),
         )
-        .enumerate()
-        .map(|(i, (name, kind, entry))| DirectoryEntry {
+        .map(|(name, kind, entry)| DirectoryEntry {
             name: name.to_vec(),
-            inode: entry.map_or(i as u64 + 1, inode),
+            inode: entry.map_or(crate::proc_inodes::ROOT, inode),
             kind,
         })
         .collect()
@@ -2258,15 +2256,10 @@ pub(crate) fn stat(c: &Context<'_>, entry: Entry) -> FileStat {
 
 /// An inode number for `entry`, the same at each `stat` and another for
 /// each entry: Linux numbers each sysctl's inode as it makes it
-/// (`get_next_ino`), so only that it is its own is compared. An FNV-1a
-/// hash of the entry, kept to 32 bits and above the small numbers.
-fn inode(entry: Entry) -> u64 {
-    let hash = format!("{entry:?}")
-        .bytes()
-        .fold(0xcbf2_9ce4_8422_2325_u64, |hash, byte| {
-            (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3)
-        });
-    (hash % 0xffff_0000) + 0x1_0000
+/// (`get_next_ino`), so only that it is its own is compared, and that of
+/// each proc file system.
+pub(crate) fn inode(entry: Entry) -> u64 {
+    crate::proc_inodes::sysctl(entry)
 }
 
 /// The status of `entry`: a directory anyone may read and search, a
@@ -2576,7 +2569,7 @@ pub(crate) fn open(
         }
         return Ok(Arc::new(crate::proc::OwnDirectory::opened(
             flags,
-            crate::proc::directory_stat(),
+            stat(c, entry),
         )));
     };
     // Mode 0200: `test_perm` gives root the owner's bits, which do not let

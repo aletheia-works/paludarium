@@ -703,13 +703,19 @@ impl SystemEntry {
     /// Its `stat`: of size 0 ([`entry_stat`]), but `/proc/cmdline`, whose
     /// size Linux's `proc_cmdline_init` sets to its line's, newline too.
     pub(crate) fn stat(self) -> FileStat {
-        match self {
-            Self::Cmdline => FileStat {
-                size: CMDLINE.len() as u64,
-                ..entry_stat()
-            },
-            _ => entry_stat(),
+        let size = match self {
+            Self::Cmdline => CMDLINE.len() as u64,
+            _ => 0,
+        };
+        FileStat {
+            inode: self.inode(),
+            size,
+            ..entry_stat()
         }
+    }
+    /// The number of its inode.
+    pub(crate) fn inode(self) -> u64 {
+        crate::proc_inodes::system(self)
     }
 }
 /// `/proc/cmdline`, as Linux's `cmdline_proc_show` prints the command line
@@ -1651,6 +1657,14 @@ pub(crate) fn directory_stat() -> FileStat {
     }
 }
 
+/// The `stat` of the root of a proc file system.
+pub(crate) fn root_stat() -> FileStat {
+    FileStat {
+        inode: crate::proc_inodes::ROOT,
+        ..directory_stat()
+    }
+}
+
 /// What `/proc/self/status` reports.
 pub(crate) struct Status<'a> {
     pub name: &'a [u8],
@@ -2043,13 +2057,34 @@ pub(crate) fn render(mounts: &[MountPoint], table: MountTable, root: &[u8]) -> V
     out.into_bytes()
 }
 
-/// The owner a file of a process's `/proc` directory has: Linux's inode's
-/// `i_uid` and `i_gid`, which `fstat` of an open one shows.
-pub(crate) type Owner = Arc<Mutex<(u32, u32)>>;
-/// `stat` with `owner`'s user and group.
+/// The inode a file of a process's `/proc` directory has on Linux: its
+/// number ([`crate::proc_inodes`]), 0 for none, and its owner (`i_uid` and
+/// `i_gid`), which `fstat` of an open one shows.
+#[derive(Default)]
+pub(crate) struct TaskInode {
+    pub(crate) number: u64,
+    owner: Mutex<(u32, u32)>,
+}
+impl std::ops::Deref for TaskInode {
+    type Target = Mutex<(u32, u32)>;
+    fn deref(&self) -> &Self::Target {
+        &self.owner
+    }
+}
+pub(crate) type Owner = Arc<TaskInode>;
+/// `stat` with `owner`'s user and group, and its number.
 pub(crate) fn owned(stat: FileStat, owner: &Owner) -> FileStat {
     let (uid, gid) = *owner.lock().unwrap_or_else(PoisonError::into_inner);
-    FileStat { uid, gid, ..stat }
+    let inode = match owner.number {
+        0 => stat.inode,
+        number => number,
+    };
+    FileStat {
+        inode,
+        uid,
+        gid,
+        ..stat
+    }
 }
 /// A file of a process's `/proc` directory as Linux's dentry names it: the
 /// process, the thread for one under `task/<tid>` or `thread-self`, and the
@@ -2063,7 +2098,10 @@ pub(crate) type Dentry = (u32, Option<u32>, Vec<u8>);
 /// of its numbers, as Linux's of their `struct pid`s: a task given a number
 /// again has inodes of its own.
 #[derive(Default)]
-pub(crate) struct Owners(Mutex<std::collections::HashMap<TaskDentry, Inode>>);
+pub(crate) struct Owners(Mutex<std::collections::HashMap<InodeKey, Inode>>);
+/// A [`TaskDentry`] in the proc file system of [`crate::proc_inodes::view`],
+/// each of which has inodes of its own.
+type InodeKey = (u64, TaskDentry);
 /// A [`Dentry`] with the handings out of its numbers ([`task_dentry`]).
 pub(crate) type TaskDentry = (
     crate::processes::TaskRef,
@@ -2082,18 +2120,23 @@ pub(crate) fn task_dentry(
     )
 }
 /// The owner cell of an open file's inode, gone once no file holds it.
-type Inode = std::sync::Weak<Mutex<(u32, u32)>>;
+type Inode = std::sync::Weak<TaskInode>;
 impl Owners {
     /// A lookup of `dentry`, whose owner is now `owner`: the owner of its
     /// inode, the open files' if there are any.
     pub(crate) fn lookup(&self, dentry: TaskDentry, owner: (u32, u32)) -> Owner {
         let mut inodes = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        let number = crate::proc_inodes::of_task((dentry.0, dentry.1, &dentry.2));
+        let dentry = (crate::proc_inodes::view(), dentry);
         if let Some(inode) = inodes.get(&dentry).and_then(std::sync::Weak::upgrade) {
             *inode.lock().unwrap_or_else(PoisonError::into_inner) = owner;
             return inode;
         }
         inodes.retain(|_, inode| inode.strong_count() > 0);
-        let inode = Arc::new(Mutex::new(owner));
+        let inode = Arc::new(TaskInode {
+            number,
+            owner: Mutex::new(owner),
+        });
         inodes.insert(dentry, Arc::downgrade(&inode));
         inode
     }
@@ -2131,6 +2174,16 @@ impl Held {
     /// Who owned its directory of mode `mode` when it was taken.
     pub(crate) fn owner(&self, mode: u32) -> (u32, u32) {
         self.owners[usize::from(mode & 0o7777 != 0o555)]
+    }
+    /// The number of the inode of the directory `below` its process's
+    /// ([`crate::proc_inodes`]).
+    pub(crate) fn inode(&self, below: &[Vec<u8>]) -> u64 {
+        let [pid, tid] = self.tasks;
+        let (tid, rest) = match below {
+            [task, _, rest @ ..] if task == b"task" => (Some(tid), rest),
+            _ => (None, below),
+        };
+        crate::proc_inodes::of_task((pid, tid, &rest.join(&b'/')))
     }
     /// The IDs of its process and thread.
     pub(crate) fn ids(&self) -> (u32, u32) {
@@ -2262,9 +2315,8 @@ pub(crate) struct GeneratedFile {
     /// A system-wide file, as Linux's `proc_create` makes one: its mode is
     /// [`entry_stat`]'s, and a write gives `EIO`.
     entry: bool,
-    /// The size such a file's `fstat` gives: 0 but for `/proc/cmdline`'s
-    /// ([`SystemEntry::stat`]).
-    entry_size: u64,
+    /// What such a file's `fstat` gives ([`SystemEntry::stat`]).
+    entry_stat: FileStat,
     /// The mode and owner `fstat` gives, with size 0, those of the file it
     /// was opened as ([`Self::with_stat`]); a plain 0444 file of root's
     /// without.
@@ -2382,7 +2434,7 @@ impl GeneratedFile {
             },
             write_error: error,
             entry,
-            entry_size: 0,
+            entry_stat: entry_stat(),
             stat: None,
             owner: None,
             seq_opened: true,
@@ -2401,10 +2453,10 @@ impl GeneratedFile {
             ..self
         }
     }
-    /// The same system-wide file, of size `size` ([`SystemEntry::stat`]).
-    pub(crate) fn with_entry_size(self, size: u64) -> Self {
+    /// The same system-wide file, which is `entry`.
+    pub(crate) fn of_entry(self, entry: SystemEntry) -> Self {
         Self {
-            entry_size: size,
+            entry_stat: entry.stat(),
             ..self
         }
     }
@@ -2494,10 +2546,7 @@ impl FileHandle for GeneratedFile {
             // Of size 0, as Linux's `/proc` files are: a reader goes by what
             // `read` gives.
             Some(file) => FileStat { size: 0, ..file },
-            None if self.entry => FileStat {
-                size: self.entry_size,
-                ..entry_stat()
-            },
+            None if self.entry => self.entry_stat,
             None => stat(0),
         };
         Ok(match &self.owner {

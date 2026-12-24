@@ -1173,6 +1173,8 @@ mod linux {
         perf_throttle => ("perf-throttle", "perf", root),
         // Its events of the kernel and of CPUs need CAP_PERFMON.
         perf_wakeup => ("perf-wakeup", "perf", root),
+        // Mounts another proc file system (CAP_SYS_ADMIN).
+        proc_inodes => ("proc-inodes", "proc-inodes", root),
         // Makes network namespaces, and its checks depend on CAP_SYS_ADMIN.
         proc_net => ("proc-net", "proc-net", root),
         // Makes network namespaces, and its checks depend on CAP_SYS_ADMIN.

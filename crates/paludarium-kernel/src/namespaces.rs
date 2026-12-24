@@ -131,7 +131,7 @@ pub(crate) const FIRST_MOUNT_INODE: u32 = DYNAMIC_FIRST + 1;
 const MAX_PID_LEVEL: u32 = 32;
 
 /// What kind of namespace one is, by its `CLONE_NEW*` flag.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub(crate) enum Kind {
     Net,
     Uts,

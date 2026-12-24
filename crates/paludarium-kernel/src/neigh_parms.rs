@@ -31,7 +31,7 @@ pub(crate) const PACKET_TRUESIZE: i32 = 2090;
 
 /// One of the values (`NEIGH_VAR_*`), and the files that show them, in
 /// the order of `neigh_sysctl_template`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum Var {
     McastProbes,
     UcastProbes,

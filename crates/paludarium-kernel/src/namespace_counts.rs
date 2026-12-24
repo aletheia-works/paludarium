@@ -47,7 +47,7 @@ pub(crate) const fn half_the_threads(ram: u64) -> u64 {
 const FIRST: u64 = half_the_threads(crate::syscalls::SYSINFO_RAM);
 
 /// What a user has a limited number of.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub(crate) enum Item {
     InotifyInstance,
     InotifyWatch,

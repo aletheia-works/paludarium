@@ -1109,7 +1109,12 @@ pub(super) fn gone_stat(
     };
     let (uid, gid) = if root { (0, 0) } else { task.owner(stat.mode) };
     Some(Ok((
-        FileStat { uid, gid, ..stat },
+        FileStat {
+            inode: task.inode(below),
+            uid,
+            gid,
+            ..stat
+        },
         device(c, path),
         SMALL_BLOCK_SIZE,
     )))
@@ -2199,6 +2204,7 @@ pub(super) fn stat(
         // Root's, as Linux's `proc_symlink` makes it.
         TaskEntry::NetLink => {
             let stat = FileStat {
+                inode: crate::proc_inodes::top(b"net"),
                 size: b"self/net".len() as u64,
                 ..crate::proc::self_link_stat()
             };
@@ -2215,6 +2221,7 @@ pub(super) fn stat(
         }
         TaskEntry::MountsLink => {
             let stat = FileStat {
+                inode: crate::proc_inodes::top(b"mounts"),
                 size: b"self/mounts".len() as u64,
                 ..crate::proc::self_link_stat()
             };
@@ -2225,7 +2232,9 @@ pub(super) fn stat(
             let net = namespace(task, crate::namespaces::Entry::Net).ok_or(Errno::ENOENT)?;
             let network = net.sockets.network.get();
             let (uid, gid) = network.map_or((0, 0), |network| network.proc_owner);
+            let namespace = crate::namespaces::file_stat(&net).inode;
             let stat = FileStat {
+                inode: crate::proc_inodes::of_net(namespace, file.name()),
                 uid,
                 gid,
                 ..crate::proc::entry_stat()
@@ -2233,7 +2242,10 @@ pub(super) fn stat(
             let stat = net.sockets.proc_files.on(file.name(), stat);
             return Ok((stat, device(c, path), SMALL_BLOCK_SIZE));
         }
-        TaskEntry::ThreadLink => crate::proc::self_link_stat(),
+        TaskEntry::ThreadLink => FileStat {
+            inode: crate::proc_inodes::top(b"thread-self"),
+            ..crate::proc::self_link_stat()
+        },
         TaskEntry::Exe | TaskEntry::Cwd | TaskEntry::Root if follow => {
             check(c, task, entry)?;
             let target = link(task, entry).ok_or(Errno::ENOENT)??;
@@ -2273,7 +2285,7 @@ pub(super) fn stat(
             check(c, task, entry)?;
             let vma = mapped_file(task, start, end).ok_or(Errno::ENOENT)?;
             if !follow {
-                return Ok((mapped_link_stat(task, &vma), 0, BLOCK_SIZE));
+                return Ok((mapped_link_stat(task, &vma), device(c, path), BLOCK_SIZE));
             }
             may_follow_mapped(c)?;
             let d = mapped_open_file(task, &vma).ok_or(Errno::ENOENT)?;

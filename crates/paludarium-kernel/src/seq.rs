@@ -187,6 +187,13 @@ impl SeqFile {
             }),
         }
     }
+    /// The same, which is the system-wide file `entry`.
+    pub(crate) fn of_entry(self, entry: crate::proc::SystemEntry) -> Self {
+        Self {
+            stat: entry.stat(),
+            ..self
+        }
+    }
     /// A file of a process's `/proc` directory, whose `fstat` shows `stat`
     /// with `owner`'s user and group, and which has no write operation.
     pub(crate) fn of_task(

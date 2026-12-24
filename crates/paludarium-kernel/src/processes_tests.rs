@@ -14756,6 +14756,12 @@ mod task_refs {
             DIRECTORY,
         );
         assert!(dir < 1024);
+        let number = |k: &mut Kernel, t: &mut Thread, fd: u64| {
+            assert_eq!(syscall(k, t, &m, 5, [fd, DATA + 512, 0, 0, 0, 0]), 0);
+            m.read_u64(GuestAddr(DATA + 512 + 8)).unwrap()
+        };
+        let own = number(&mut k, &mut t, dir);
+        assert_ne!(own, 0);
         let status = open_at(&mut k, &mut t, &m, dir, "status", 0);
         assert!(status < 1024);
         assert_eq!(syscall(&mut k, &mut t, &m, 3, [status, 0, 0, 0, 0, 0]), 0);
@@ -14769,6 +14775,13 @@ mod task_refs {
             syscall(&mut k, &mut t, &m, 217, [dir, DATA + 512, 512, 0, 0, 0]),
             enoent()
         );
+        // Its inode stays while it is open, by any way to it.
+        assert_eq!(number(&mut k, &mut t, dir), own);
+        m.write(GuestAddr(DATA), b".\0").unwrap();
+        let at = [dir, DATA, DATA + 512, 0, 0, 0];
+        if syscall(&mut k, &mut t, &m, 262, at) == 0 {
+            assert_eq!(m.read_u64(GuestAddr(DATA + 512 + 8)).unwrap(), own);
+        }
         // The same number for a new task: the old directory is not its,
         // and `..` does not lead out of it either.
         let (other, ot, om) = fork(&mut k, &mut t, &m);
@@ -14782,6 +14795,8 @@ mod task_refs {
             enoent()
         );
         assert_eq!(open_at(&mut k, &mut t, &m, old, "..", DIRECTORY), esrch);
+        let renewed = open_at(&mut k, &mut t, &m, AT_FDCWD, &path, DIRECTORY);
+        assert_ne!(number(&mut k, &mut t, renewed), number(&mut k, &mut t, old));
         let new = open_at(&mut k, &mut t, &m, AT_FDCWD, &format!("{path}/status"), 0);
         assert!(new < 1024);
         drop((other, om));

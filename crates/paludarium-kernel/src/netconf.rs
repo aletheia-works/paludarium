@@ -97,7 +97,7 @@ fn index_of(target: Target) -> i32 {
 
 /// Whose settings a file of `/proc/sys/net/ipv{4,6}/conf` shows: `all`'s,
 /// `default`'s, or a device's, by its index.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum Target {
     All,
     Default,

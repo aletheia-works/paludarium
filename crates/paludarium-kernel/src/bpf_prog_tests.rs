@@ -9313,6 +9313,14 @@ fn the_log_has_the_trace_of_the_refused_path_alone() {
         // Not all of it fitted, though what is left would.
         assert_eq!(load(insns, 1, 110).0, -28);
     }
+    // A jump more than may be left to come back to: its line tells nothing.
+    // The log does not hold all of it, which is what is returned.
+    let mut many = vec![i(0x4d, 0, 0, 0, 0); 8195];
+    (many[0], many[8194]) = (call(7), exit());
+    let (r, _, text) = load(&many, 1, 4096);
+    let text = String::from_utf8(text).unwrap();
+    let end = "\n8192: (4d) if r0 & r0 goto pc+0       ; R0=scalar()\n8193: (4d) if r0 & r0 goto pc+0\nThe sequence of 8193 jumps is too complex.\n";
+    assert_eq!((r, text.contains(end)), (-28, true));
     let refused: [(&[Insn], &str); 13] = [
         (
             &[call(7), jeq(0, 0, 1), ldx_w(0, 0, 0), mov(0, 0), exit()],

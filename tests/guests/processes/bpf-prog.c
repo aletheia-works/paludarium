@@ -4257,6 +4257,27 @@ static void trace_of(const char *name, const struct insn *insns, unsigned count)
         struct insn insns[] = {__VA_ARGS__}; \
         trace_of(name, insns, COUNT(insns)); \
     } while (0)
+/* The end of the trace of a program past a limit of the walk, whose start
+   a log of this size has lost. */
+static void trace_end(const char *name, const struct insn *insns, unsigned count) {
+    static char end[512];
+    struct prog_attr p = attr(insns, count);
+    memset(end, 0, sizeof end);
+    p.log_buf = (unsigned long)end;
+    p.log_size = sizeof end;
+    long fd = bpf(PROG_LOAD, &p, sizeof p);
+    say("%s: %ld", name, fd < 0 ? fd : 0);
+    if (fd >= 0) close((int)fd);
+    char *line = strchr(end, '\n');
+    while (line && *++line) {
+        char *next = strchr(line, '\n');
+        int n = next ? (int)(next - line) : (int)strlen(line);
+        /* The counts of states are not compared. */
+        if (!strncmp(line, "processed ", 10)) break;
+        say("  %.*s", n, line);
+        line = next;
+    }
+}
 #define FN(off) I(0x85, 0, 1, 0, off)
 static int case_trace(void) {
     int array = map(2, 4, 8, 1, 0), hash = map(1, 4, 8, 1, 0);
@@ -4662,6 +4683,10 @@ static int case_trace(void) {
     TRACE("a longer way second, after eight", EIGHT, CALL(7), JEQ(0, 0, 2), MOV(0, 0), I(0x05, 0, 0, 12, 0),
           EIGHT, EIGHT, EXIT());
 #undef EIGHT
+    /* A jump more than may be left to come back to. */
+    static struct insn many[8195] = {CALL(7), [8194] = EXIT()};
+    for (unsigned k = 1; k < 8194; k++) many[k] = (struct insn)I(0x4d, 0, 0, 0, 0);
+    trace_end("a jump more than may be left", many, COUNT(many));
     /* Buffers the text of a program taken does not fit, or that end at a
        page not mapped: what it is refused with, and what is left there. */
     static const struct {

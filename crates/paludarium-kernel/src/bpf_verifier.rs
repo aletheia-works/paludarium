@@ -2845,15 +2845,16 @@ impl Walk {
                         Trace::branched(&mut state, jump, here, false);
                     }
                     pending.push((other, trace.as_ref().map(Trace::here).unwrap_or_default()));
-                    if let Some(trace) = trace {
-                        trace.went_on(&mut state, &self.maps);
-                    }
                     memo.pushed(pending.len());
+                    // Before the jump's line tells anything of it.
                     if pending.len() > COMPLEXITY_LIMIT_JMP_SEQ {
                         return refuse(
                             E2BIG,
                             format!("The sequence of {} jumps is too complex.", pending.len()),
                         );
+                    }
+                    if let Some(trace) = trace {
+                        trace.went_on(&mut state, &self.maps);
                     }
                     state.insn = fall;
                 }

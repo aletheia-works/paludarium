@@ -1153,6 +1153,8 @@ mod linux {
         proc_net_groups => ("proc-net-groups", "proc-net-groups", root),
         // Makes network namespaces, and its checks depend on CAP_SYS_ADMIN.
         proc_net_sockets => ("proc-net-sockets", "proc-net-sockets", root),
+        // Writes files of /proc that only root may, and makes user namespaces.
+        proc_vectors => ("proc-vectors", "proc-vectors", root),
         // Mounts proc file systems in PID namespaces of its own, which
         // takes CAP_SYS_ADMIN.
         proc_view_pids => ("proc-view-pids", "proc-view-pids", root),

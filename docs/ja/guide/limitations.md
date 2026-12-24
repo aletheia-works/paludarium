@@ -1419,11 +1419,6 @@ paludarium は、まだ若いプロジェクトです。次のことは、今は
   `copy_file_range`）は、`CAP_SYS_TIME` がないものとして扱います。
 - **一部のシステムコール**：実装していないシステムコールは `ENOSYS` を返すので、
   プログラムによってはその機能なしで続けられます。
-  - `/proc/sys` を除く `/proc` のファイルへの `writev` は、バッファをつないで 1 回で書きます。
-    Linux はバッファごとに別の書き込みとして渡します。`/proc/self/comm` に 2 つ書くと、
-    スレッドの名前は 2 つめではなく、つないだものになります。`loginuid`、`oom_score_adj`、
-    `clear_refs` への `IORING_OP_WRITEV` も同じです。`comm` や `setgroups` のような、seq file として
-    読み、自分の書き込みを持つファイルへの io_uring の書き込みは、Linux では書けますが `ESPIPE` です。
   - `pwritev2` の `RWF_NOAPPEND` は、Windows のホストでは `O_APPEND` のファイルの追記を
     止められないので、そこではそのようなファイルに `EOPNOTSUPP` を返します。
     通常のファイルの `RWF_NOWAIT` の読み込みで、ページがキャッシュにない（Linux の

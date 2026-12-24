@@ -150,6 +150,13 @@ kernel.
   where it was, and a pipe or socket gives `ESPIPE`; in an `O_APPEND` file a
   positioned write still appends, as on Linux.
 
+- `writev`, `pwritev`, `pwritev2` and `IORING_OP_WRITEV` give a file of
+  `/proc` outside `/proc/sys` each buffer as a write of its own, as Linux
+  does: two for `/proc/self/comm` leave the thread named by the second. An
+  empty buffer is a write only when it is the first. `pwritev2` takes no
+  flag there but `RWF_HIPRI` (`EOPNOTSUPP`). A ring's write runs as Linux's
+  worker does, a thread of its own, so one of `loginuid` is `EPERM`.
+
 - `preadv2` and `pwritev2` read and write at an offset, or at the file
   position for an offset of -1, as `readv` and `writev` do. Their flags
   are checked as Linux's `kiocb_set_rw_flags` checks them, once the vector

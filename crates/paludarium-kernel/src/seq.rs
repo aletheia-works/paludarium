@@ -211,6 +211,14 @@ impl SeqFile {
             ..self
         }
     }
+    /// Its write operation from `offset`: the count, and the position it
+    /// leaves.
+    fn write_from(&self, offset: u64, b: &[u8]) -> Result<(usize, u64), Errno> {
+        if !self.writable {
+            return Err(Errno::EBADF);
+        }
+        self.writer.as_ref().ok_or(self.unwritable)?(b, offset)
+    }
     /// The same, with `writer` as its write operation, as `comm`,
     /// `uid_map`, `gid_map` and `setgroups` have one.
     pub(crate) fn writing(self, writer: Writer) -> Self {
@@ -318,6 +326,17 @@ pub(crate) fn keeps(file: &dyn FileHandle) -> bool {
     file.as_any()
         .and_then(|any| any.downcast_ref::<SeqFile>())
         .is_some_and(|file| file.kept.is_some())
+}
+/// What the write operation of `file`, if it is one of these, gives for
+/// `bytes` at `offset`, leaving the file's own position alone: the count,
+/// and the position after them, which is the operation's to move.
+pub(crate) fn write_from(
+    file: &dyn std::any::Any,
+    offset: u64,
+    bytes: &[u8],
+) -> Option<Result<(usize, u64), Errno>> {
+    file.downcast_ref::<SeqFile>()
+        .map(|file| file.write_from(offset, bytes))
 }
 /// Whether a poll of `file` tells of changes ([`SeqFile::telling`]).
 pub(crate) fn tells(file: &dyn FileHandle) -> bool {
@@ -443,23 +462,14 @@ impl FileHandle for SeqFile {
         }
         Ok(count)
     }
-    /// Where `seq_open` leaves nowhere to `pwrite` (`ESPIPE`, given before
-    /// this is asked), a ring's write: `ESPIPE` for a file with a write
-    /// operation, though Linux's ring does write it. One not so opened
-    /// writes through its position (`ENODEV`), or, where no `lseek` goes,
-    /// from there.
+    /// One not opened with `seq_open` writes through its position
+    /// (`ENODEV`), or, where no `lseek` goes, from there. Where `seq_open`
+    /// leaves nowhere to `pwrite`, that is `ESPIPE` before this is asked.
     fn write_at(&self, offset: u64, b: &[u8]) -> Result<usize, Errno> {
         if !self.seq_opened && offset <= self.largest {
             return Err(Errno::ENODEV);
         }
-        if !self.writable {
-            return Err(Errno::EBADF);
-        }
-        let writer = self.writer.as_ref().ok_or(self.unwritable)?;
-        if self.seq_opened {
-            return Err(Errno::ESPIPE);
-        }
-        writer(b, offset).map(|(count, _)| count)
+        self.write_from(offset, b).map(|(count, _)| count)
     }
     /// Through its position (`ENODEV`), or nothing from where no `lseek`
     /// goes.
@@ -686,9 +696,12 @@ mod tests {
         // Three bytes in, among the records as they are now.
         assert_eq!(read(&file, 100), b"20\n3\n");
         assert_eq!(file.write(b"x"), Err(Errno::EINVAL));
-        assert_eq!(file.write_at(0, b"x"), Err(Errno::ESPIPE));
+        // From an offset of the caller's, the file's position stays.
+        let from = |at| write_from(&file, at, b"");
+        assert_eq!(from(0), Some(Ok((0, 0))));
+        assert_eq!(from(3), Some(Err(Errno::EINVAL)));
         assert_eq!(file.seek(0, 0), Ok(0));
-        assert_eq!(read(&file, 100), b"10\n20\n3\n");
+        assert_eq!(read(&file, 100), b"10\n20\n3\n0\n");
         // `cmdline` and `environ` write through the position instead.
         let other = SeqFile::of_task(
             Box::new(Numbers(Default::default())),

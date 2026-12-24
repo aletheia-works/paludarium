@@ -1491,10 +1491,10 @@ pub(super) fn timer_slack(
     // Whether the caller may see or set the slack of thread `tid` of
     // `now`'s process.
     let permitted = move |now: &AtRead| {
-        let (caller_pid, caller) = crate::proc::caller();
-        if caller == tid {
+        if crate::proc::calls(tid) {
             return true;
         }
+        let (caller_pid, caller) = crate::proc::caller();
         let target = now.view.group.public(tid).unwrap_or_default();
         now.processes
             .view(caller_pid)
@@ -1934,8 +1934,7 @@ fn login_writer(c: &Context<'_>, task: &Task) -> crate::seq::Writer {
     let tid = task.tid;
     let opener = c.process.credentials.user.clone();
     Box::new(move |bytes, position| {
-        let (_, writer) = crate::proc::caller();
-        if writer != tid || group.public(tid).is_none() {
+        if !crate::proc::calls(tid) || group.public(tid).is_none() {
             return Err(Errno::EPERM);
         }
         if position != 0 {

@@ -3168,7 +3168,8 @@ fn truncate_permission(
 }
 /// What `truncate` of the generated file at `p` to `len` gives, once
 /// `changed` says it may: any size its file system could hold is taken and
-/// changes nothing.
+/// changes nothing. That is `/proc`: of `/dev`'s files none is regular, so
+/// `changed` has refused them.
 fn truncate_generated(
     c: &mut Context<'_>,
     p: &[u8],
@@ -5520,6 +5521,74 @@ pub(crate) fn has_write_iter(file: &dyn FileHandle) -> bool {
             || crate::seq::is_file(any)
     })
 }
+/// Writes `memory` to a file without a `write_iter` ([`has_write_iter`]),
+/// from `at` or, with none, from the file's position: each of the guest's
+/// buffers is a write of its own, as `writev`'s and a ring's loops make
+/// them. A write not taken whole ends it, and so does one that fails, whose
+/// error counts only with nothing written. An empty buffer is a write of no
+/// bytes when it is the first, and none after another. Where the next one
+/// starts is the file's to say: most of `/proc`'s move no position.
+fn write_buffers(
+    c: &mut Context<'_>,
+    file: &Arc<dyn FileHandle>,
+    memory: Memory<'_>,
+    mut at: Option<u64>,
+) -> Result<u64, Errno> {
+    if memory.total() == 0 {
+        return Ok(0);
+    }
+    let pinned = [(0, memory.total())];
+    let buffers = match memory {
+        Memory::Guest(segments) => segments,
+        Memory::Pinned { .. } => &pinned,
+    };
+    let mut done = 0;
+    for (index, buffer) in buffers.iter().enumerate() {
+        if index > 0 && buffer.1 == 0 {
+            continue;
+        }
+        let bytes = match memory {
+            Memory::Guest(_) => {
+                written_from(c, file, std::slice::from_ref(buffer), buffer.1, at, 0)
+            }
+            Memory::Pinned { .. } => Ok(Written::pinned(file, memory)),
+        };
+        let written = bytes.and_then(|bytes| {
+            bytes.write(c, |c, _, b| {
+                let Some(offset) = &mut at else {
+                    return write_io_with(c, file, b, false, false);
+                };
+                let (count, next) = write_from(file, *offset, b)?;
+                *offset = next;
+                Ok(count as u64)
+            })
+        });
+        match written {
+            Ok(count) => {
+                done += count;
+                if count != buffer.1 as u64 {
+                    break;
+                }
+            }
+            Err(e) if done == 0 => return Err(e),
+            Err(_) => break,
+        }
+    }
+    Ok(done)
+}
+/// What the `write` of a file without a `write_iter` gives for `b` at
+/// `offset`: the count, and the position it leaves.
+fn write_from(file: &Arc<dyn FileHandle>, offset: u64, b: &[u8]) -> Result<(usize, u64), Errno> {
+    if let Some(result) = file
+        .as_any()
+        .and_then(|any| crate::seq::write_from(any, offset, b))
+    {
+        return result;
+    }
+    let count = file.write_at(offset, b)?;
+    let moved = if unsigned_offsets(file) { count } else { 0 };
+    Ok((count, offset.wrapping_add(moved as u64)))
+}
 /// Whether the file's positions are unsigned (Linux's
 /// `FOP_UNSIGNED_OFFSET`, `unsigned_offsets`): `/proc/<pid>/mem`'s, whose
 /// positions are addresses.
@@ -7371,6 +7440,13 @@ pub(crate) fn ring_transfer(
         access_permission(c, file)?;
     }
     ring_operation(file, write)?;
+    // Linux hands these to a worker: such a file cannot say whether it
+    // would wait.
+    if write && !has_write_iter(&**file) {
+        return Ok(crate::proc::as_worker(|| {
+            write_buffers(c, file, memory, at.filter(|_| !current))
+        }));
+    }
     let transfer = |c: &mut Context<'_>, at: u64, flags: u32| {
         if write {
             aio_write(c, file, memory, at, flags)
@@ -7764,6 +7840,12 @@ fn writev(c: &mut Context<'_>, a: [u64; 6], flags: u32) -> Result<u64, Errno> {
     }
     let segments = iovecs_checked(c.mem, a[1], a[2], |_, _| Ok(()))?;
     let total = segments.iter().map(|(_, length)| length).sum::<usize>();
+    if !has_write_iter(&*file) {
+        if total != 0 && flags & !RWF_HIPRI != 0 {
+            return Err(Errno::EOPNOTSUPP);
+        }
+        return write_buffers(c, &file, Memory::Guest(&segments), None);
+    }
     let bytes = written_from(c, &file, &segments, total, None, flags)?;
     if bytes.is_empty() && flags != 0 {
         return Ok(0);
@@ -7838,6 +7920,12 @@ fn positioned_vector(
     let len = request(&file, total as u64, a[3], !write)?;
     if total == 0 && flags != 0 {
         return Ok(0);
+    }
+    if write && !has_write_iter(&*file) {
+        if flags & !RWF_HIPRI != 0 {
+            return Err(Errno::EOPNOTSUPP);
+        }
+        return write_buffers(c, &file, Memory::Guest(&segments), Some(a[3]));
     }
     let flags = rw_flags(&file, flags, write)?;
     if !write {

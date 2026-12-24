@@ -146,11 +146,8 @@ static void moved(const char *path, int from) {
             printf(" splice %d", said(splice(ends[0], NULL, fd, NULL, 1, 0)));
             printf(" at an offset %d", said(splice(ends[0], NULL, fd, &zero, 1, 0)));
             aio_written(fd);
-            /* paludarium's ring writes neither of these two yet. */
-            if (strcmp(path, "/proc/self/comm") && strcmp(path, "/proc/self/setgroups")) {
-                ring_written(fd, 0);
-                ring_written(fd, -1);
-            }
+            ring_written(fd, 0);
+            ring_written(fd, -1);
             copied(fd);
             close(ends[0]);
             close(ends[1]);

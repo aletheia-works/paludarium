@@ -129,6 +129,13 @@ master の動作を確かめており、本物のカーネルとは比べてい�
   `ESPIPE` を返します。`O_APPEND` のファイルでは、Linux と同じく位置を指定した書き込みも
   末尾に足します。
 
+- `writev`、`pwritev`、`pwritev2`、`IORING_OP_WRITEV` は、`/proc/sys` を除く `/proc` の
+  ファイルには、Linux と同じくバッファごとに別の書き込みをします。`/proc/self/comm` に 2 つ
+  書くと、スレッドの名前は 2 つめになります。空のバッファが書き込みになるのは、最初の
+  ときだけです。`pwritev2` は、そこでは `RWF_HIPRI` のほかのフラグを受け付けません
+  （`EOPNOTSUPP`）。リングの書き込みは、Linux のワーカーと同じく別のスレッドとして動くので、
+  `loginuid` への書き込みは `EPERM` です。
+
 - `preadv2` と `pwritev2` は、指定した位置で読み書きし、位置が -1 なら `readv` と `writev` と
   同じくファイルの位置で読み書きします。フラグは、ベクターと範囲を確かめた後、動かすバイトが
   あるときだけ、Linux の `kiocb_set_rw_flags` と同じく確かめます。知らないフラグは

@@ -2187,6 +2187,22 @@ pub(crate) fn caller() -> (u32, u32) {
     let (pid, tid, _) = CALLER.with(std::cell::Cell::get);
     (pid, tid)
 }
+thread_local! {
+    /// Whether what runs is a ring's worker ([`as_worker`]).
+    static WORKER: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+/// Runs `work` as Linux's `io-wq` worker would, a thread of the caller's
+/// process that is none of its own ([`calls`]).
+pub(crate) fn as_worker<R>(work: impl FnOnce() -> R) -> R {
+    let before = WORKER.replace(true);
+    let result = work();
+    WORKER.set(before);
+    result
+}
+/// Whether thread `tid` itself runs the system call.
+pub(crate) fn calls(tid: u32) -> bool {
+    !WORKER.get() && caller().1 == tid
+}
 /// The CPU of the system call running ([`enter`]).
 fn caller_cpu() -> u32 {
     CALLER.with(std::cell::Cell::get).2

@@ -10759,6 +10759,95 @@ mod io_uring {
         assert_eq!(found, [16, 0x1000, -14]);
     }
 
+    /// A file of /proc with a write of its own takes each buffer of a vector
+    /// as a write by itself, from `writev` and from a ring.
+    #[test]
+    fn each_buffer_is_a_write_of_its_own_to_a_file_of_proc() {
+        let mut f = fixture();
+        let r = ring(&mut f);
+        let (path, vector, texts, name) = (DATA + 0x100, DATA + 0x200, DATA + 0x300, DATA + 0x400);
+        let open = |f: &mut Fixture, file: &[u8]| {
+            f.mem.write(GuestAddr(path), file).unwrap();
+            f.ret(2, &[path, 1, 0])
+        };
+        let buffers = |f: &Fixture, list: &[&str]| {
+            let mut at = texts;
+            for (index, text) in list.iter().enumerate() {
+                f.mem.write(GuestAddr(at), text.as_bytes()).unwrap();
+                let entry = vector + 16 * index as u64;
+                for (offset, value) in [(0, at), (8, text.len() as u64)] {
+                    f.mem
+                        .write(GuestAddr(entry + offset), &value.to_le_bytes())
+                        .unwrap();
+                }
+                at += text.len() as u64;
+            }
+            list.len() as u64
+        };
+        let named = |f: &mut Fixture| {
+            assert_eq!(f.ret(157, &[16, name]), 0);
+            let name = bytes(f, name, 16);
+            String::from_utf8(name.split(|&b| b == 0).next().unwrap().to_vec()).unwrap()
+        };
+        let comm = open(&mut f, b"/proc/self/comm\0");
+        for (list, count, last) in [
+            (&["first", "second"][..], 11, "second"),
+            (&["", "third"], 5, "third"),
+            // Only the first empty buffer is a write.
+            (&["fourth", ""], 6, "fourth"),
+        ] {
+            let n = buffers(&f, list);
+            for at in [None, Some(0), Some(u64::MAX), Some(7)] {
+                f.mem.write(GuestAddr(name), b"before\0").unwrap();
+                assert_eq!(f.ret(157, &[15, name]), 0);
+                let given = match at {
+                    None => f.ret(20, &[comm, vector, n]) as i32,
+                    Some(at) => one(&mut f, &r, &rw(WRITEV, comm, at, vector, n as u32)),
+                };
+                assert_eq!(
+                    (given, named(&mut f).as_str()),
+                    (count, last),
+                    "{list:?} {at:?}"
+                );
+            }
+        }
+        // `writev` takes no flag there but RWF_HIPRI, a ring RWF_SYNC.
+        let n = buffers(&f, &["fifth", "sixth"]);
+        let flagged =
+            |f: &mut Fixture, flags: u64| f.ret(328, &[comm, vector, n, u64::MAX, 0, flags]);
+        assert_eq!(flagged(&mut f, 4), errno(Errno::EOPNOTSUPP));
+        assert_eq!(named(&mut f), "fourth");
+        assert_eq!(flagged(&mut f, 1), 10);
+        let mut synced = rw(WRITEV, comm, 0, vector, n as u32);
+        synced[28] = 4;
+        assert_eq!(one(&mut f, &r, &synced), 10);
+        // The bytes before the buffer that fails count, and an empty first
+        // one is a write that can fail.
+        let clear = open(&mut f, b"/proc/self/clear_refs\0");
+        for (list, count) in [(&["1", "x", "1"][..], 1), (&["", "1"], -22)] {
+            let n = buffers(&f, list);
+            assert_eq!(f.ret(20, &[clear, vector, n]) as i32, count);
+            let e = rw(WRITEV, clear, 0, vector, n as u32);
+            assert_eq!(one(&mut f, &r, &e), count);
+        }
+        // Each is at the start of the file, which moves nowhere. A ring's
+        // worker is not the thread whose login it is.
+        let login = open(&mut f, b"/proc/self/loginuid\0");
+        let n = buffers(&f, &["0", "0"]);
+        let e = rw(WRITEV, login, 0, vector, n as u32);
+        assert_eq!(one(&mut f, &r, &e), -1);
+        assert_eq!(f.ret(20, &[login, vector, n]), 2);
+        assert_eq!(f.ret(296, &[login, vector, n, 0]), 2);
+        // The memory's position goes past each.
+        let memory = open(&mut f, b"/proc/self/mem\0");
+        let to = DATA + 0x500;
+        let n = buffers(&f, &["ab", "cd"]);
+        assert_eq!(f.ret(296, &[memory, vector, n, to]), 4);
+        let e = rw(WRITEV, memory, to + 4, vector, n as u32);
+        assert_eq!(one(&mut f, &r, &e), 4);
+        assert_eq!(bytes(&f, to, 8), b"abcdabcd");
+    }
+
     #[test]
     fn a_ring_wakes_only_what_waits_for_its_completions() {
         let mut f = fixture();

@@ -538,6 +538,33 @@ static void names_past_a_link(void) {
         ended();
     }
     wait(NULL);
+    /* What it asks for before it looks at whose mounts they are. */
+    mounted();
+    need(mount(NULL, point, NULL, MS_SHARED, NULL), "shared");
+    for (int i = 0; i < 3; i++) {
+        if (started() == 0) {
+            static const char *as[] = {"freely", "without the right", "in a Landlock domain"};
+            char shared[96];
+            unsigned long long handled = 1;
+            snprintf(path, sizeof path, "/proc/self/fd/%d", open(base, O_RDONLY));
+            snprintf(shared, sizeof shared, "/proc/self/fd/%d", open(point, O_RDONLY));
+            need(unshare(CLONE_NEWNS), "unshare");
+            if (i == 1) need(setuid(1234), "setuid");
+            if (i == 2) {
+                int rules = syscall(444, &handled, sizeof handled, 0);
+                need(rules, "ruleset");
+                need(syscall(446, rules, 0), "restrict");
+            }
+            printf("pivot_root elsewhere %s: private=%d", as[i], failed(syscall(SYS_pivot_root, "/", path)));
+            printf(" shared=%d", failed(syscall(SYS_pivot_root, "/", shared)));
+            printf(" both=%d", failed(syscall(SYS_pivot_root, path, path)));
+            printf(" put_old gone=%d", failed(syscall(SYS_pivot_root, path, "/none")));
+            printf(" new gone=%d\n", failed(syscall(SYS_pivot_root, "/none", path)));
+            ended();
+        }
+        wait(NULL);
+    }
+    away(point);
 
     mounted();
     need(pipe(go), "pipe");

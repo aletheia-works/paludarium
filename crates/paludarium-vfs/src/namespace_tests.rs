@@ -1345,7 +1345,9 @@ fn pivot_root_puts_the_old_root_under_the_new() {
         b"/tmp".to_vec(),
         b"/data".to_vec(),
     ];
-    let placed = fs.pivot_root(b"/new", b"/new/old", b"/", &paths).unwrap();
+    let placed = fs
+        .pivot_root(b"/new", Some(b"/new/old"), b"/", &paths)
+        .unwrap();
     assert_eq!(
         placed,
         [
@@ -1406,29 +1408,35 @@ fn pivot_root_is_checked_in_linux_order() {
     fs.mkdir(b"/new/old", 0o755).unwrap();
     fs.mkdir(b"/new/sub", 0o755).unwrap();
     // On the root's mount, or the root itself.
-    assert_eq!(fs.pivot_root(b"/new", b"/tmp", b"/", &[]), Err(EBUSY));
-    assert_eq!(fs.pivot_root(b"/", b"/new/old", b"/", &[]), Err(EBUSY));
+    assert_eq!(fs.pivot_root(b"/new", Some(b"/tmp"), b"/", &[]), Err(EBUSY));
+    assert_eq!(
+        fs.pivot_root(b"/", Some(b"/new/old"), b"/", &[]),
+        Err(EBUSY)
+    );
+    // The same with put_old in another namespace, which nothing reaches.
+    assert_eq!(fs.pivot_root(b"/", None, b"/", &[]), Err(EBUSY));
+    assert_eq!(fs.pivot_root(b"/new", None, b"/", &[]), Err(Errno::EINVAL));
     // Not a mount's root.
     assert_eq!(
-        fs.pivot_root(b"/new/sub", b"/new/old", b"/", &[]),
+        fs.pivot_root(b"/new/sub", Some(b"/new/old"), b"/", &[]),
         Err(Errno::EINVAL)
     );
     // put_old not under the new root.
     assert_eq!(
-        fs.pivot_root(b"/new", b"/data", b"/", &[]),
+        fs.pivot_root(b"/new", Some(b"/data"), b"/", &[]),
         Err(Errno::EINVAL)
     );
     // A shared new root's parent, then a locked new root.
     let new = fs.target(b"/new").unwrap().id;
     fs.change_type(new, Propagation::Shared, false).unwrap();
     assert_eq!(
-        fs.pivot_root(b"/new", b"/new/old", b"/", &[]),
+        fs.pivot_root(b"/new", Some(b"/new/old"), b"/", &[]),
         Err(Errno::EINVAL)
     );
     fs.change_type(new, Propagation::Private, false).unwrap();
     let locked = NamespacedFs::new(Arc::clone(&fs.lower), fs.table().copy(true));
     assert_eq!(
-        locked.pivot_root(b"/new", b"/new/old", b"/", &[]),
+        locked.pivot_root(b"/new", Some(b"/new/old"), b"/", &[]),
         Err(Errno::EINVAL)
     );
     // The new root takes over the old root's lock.
@@ -1437,7 +1445,7 @@ fn pivot_root_is_checked_in_linux_order() {
     fs.mkdir(b"/tmp/new", 0o755).unwrap();
     fs.mount(b"/tmp/new", tmpfs(0)).unwrap();
     fs.mkdir(b"/tmp/new/old", 0o755).unwrap();
-    fs.pivot_root(b"/tmp/new", b"/tmp/new/old", b"/", &[])
+    fs.pivot_root(b"/tmp/new", Some(b"/tmp/new/old"), b"/", &[])
         .unwrap();
     assert!(fs.target(b"/").unwrap().locked);
     assert!(!fs.target(b"/old").unwrap().locked);
@@ -1998,7 +2006,8 @@ fn pivot_root_moves_the_old_root_then_the_new_one() {
     fs.mkdir(b"/tmp/m/old", 0o755).unwrap();
     let (root, new) = (unique_at(&fs, b"/"), unique_at(&fs, b"/tmp/m"));
     let heard = hearing(&fs);
-    fs.pivot_root(b"/tmp/m", b"/tmp/m/old", b"/", &[]).unwrap();
+    fs.pivot_root(b"/tmp/m", Some(b"/tmp/m/old"), b"/", &[])
+        .unwrap();
     assert_eq!(
         *lock(&heard),
         [(

@@ -32,6 +32,7 @@ const OPEN_TREE: u64 = 428;
 const MOVE_MOUNT: u64 = 429;
 const FDCWD: u64 = (-100i64) as u64;
 const NEWNS: u64 = 0x2_0000;
+const EPERM: i64 = -1;
 const ENOENT: i64 = -2;
 const MS_SHARED: u64 = 1 << 20;
 const EBUSY: i64 = -16;
@@ -902,4 +903,40 @@ fn pivot_root_to_files_of_another_mount_namespace() {
     assert_eq!(e.two(PIVOT_ROOT, "/", &f), ENOTDIR);
     assert_eq!(e.two(PIVOT_ROOT, &d, &d), EINVAL);
     assert_eq!(e.two(PIVOT_ROOT, "/", &d), EBUSY);
+}
+/// What is asked before the mounts are looked at comes before what is wrong
+/// with one of another namespace: that both paths are there, the right to
+/// mount, Landlock, and that `put_old` is on no shared mount.
+#[test]
+fn pivot_root_asks_for_the_rights_before_whose_mounts_they_are() {
+    let mut e = Env::new();
+    let private = e.on(OPEN, "/tmp/m", [0, 0]);
+    assert_eq!(e.mount("/tmp/m/d", 0), 0);
+    let at = e.put(1, "/tmp/m/d");
+    assert_eq!(e.call(MOUNT, [0, at, 0, MS_SHARED, 0]), 0);
+    let shared = e.on(OPEN, "/tmp/m/d", [0, 0]);
+    assert_eq!(e.call(UNSHARE, [NEWNS, 0, 0, 0, 0]), 0);
+    let [private, shared] = [private, shared].map(|fd| format!("/proc/self/fd/{fd}"));
+    let rows = [
+        ("/", &private[..], EBUSY, EPERM),
+        ("/", &shared, EINVAL, EPERM),
+        (&private, &private, EINVAL, EPERM),
+        (&private, "/none", ENOENT, ENOENT),
+        ("/none", &private, ENOENT, ENOENT),
+    ];
+    for (new, put_old, free, _) in rows {
+        assert_eq!(e.two(PIVOT_ROOT, new, put_old), free, "{new} {put_old}");
+    }
+    let own = e.t.state.credentials.clone();
+    e.t.state.credentials.effective &= !(1 << 21); // CAP_SYS_ADMIN
+    for (new, put_old, _, refused) in rows {
+        assert_eq!(e.two(PIVOT_ROOT, new, put_old), refused, "{new} {put_old}");
+    }
+    e.t.state.credentials = own;
+    let handled = e.put(1, "\u{1}\0\0\0\0\0\0\0"); // LANDLOCK_ACCESS_FS_EXECUTE
+    let ruleset = e.call(444, [handled, 8, 0, 0, 0]);
+    assert_eq!(e.call(446, [ruleset as u64, 0, 0, 0, 0]), 0);
+    for (new, put_old, _, refused) in rows {
+        assert_eq!(e.two(PIVOT_ROOT, new, put_old), refused, "{new} {put_old}");
+    }
 }

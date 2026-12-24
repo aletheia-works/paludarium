@@ -3627,8 +3627,15 @@ pub(crate) fn runs_nothing(files: &Files, file: &dyn FileHandle, path: &[u8]) ->
 }
 /// [`mount_target`] of a directory, its links followed (`LOOKUP_FOLLOW |
 /// LOOKUP_DIRECTORY`, `ENOTDIR` for another file).
-pub(crate) fn mount_directory(c: &Context<'_>, ptr: u64) -> Result<Option<Vec<u8>>, Errno> {
-    let raw = mount_name_in(c, AT_FDCWD, string(c, ptr)?, (true, true))?;
+pub(crate) fn mount_directory(c: &Context<'_>, ptr: u64) -> Result<MountDirectory, Errno> {
+    let name = string(c, ptr)?;
+    let raw = match mount_name_in(c, AT_FDCWD, name.clone(), (true, true)) {
+        Err(e) if e == crate::mounts::refused_elsewhere(c) => {
+            let shared = mount_walk::shared_elsewhere(c, &single_slashes(name));
+            return Ok(MountDirectory::Elsewhere { shared });
+        }
+        raw => raw?,
+    };
     let found = mount_path(c, raw.clone(), true)?;
     let directory = match &found {
         Some(p) => mounts_directory(c, p)?,
@@ -3637,7 +3644,16 @@ pub(crate) fn mount_directory(c: &Context<'_>, ptr: u64) -> Result<Option<Vec<u8
     if !directory {
         return Err(Errno::ENOTDIR);
     }
-    Ok(found)
+    Ok(found.map_or(MountDirectory::Generated, MountDirectory::Here))
+}
+/// A directory `pivot_root` is given.
+pub(crate) enum MountDirectory {
+    /// Its resolved path from the machine's root.
+    Here(Vec<u8>),
+    /// One of the kernel's own that is on no mount to change.
+    Generated,
+    /// One in another mount namespace, on a `shared` mount or not.
+    Elsewhere { shared: bool },
 }
 /// The namespace whose file `d` holds.
 fn held_namespace(d: &Descriptor) -> Option<&Arc<crate::namespaces::Namespace>> {

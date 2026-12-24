@@ -1090,21 +1090,13 @@ fn move_mount(
 /// ([`paludarium_vfs::NamespacedFs::pivot_root`]). Each process on the
 /// namespace whose root or working directory was the old root is on the
 /// new one, and the others' stay with their mounts. `/proc` and `/dev`,
-/// which the kernel generates, are no mounts to take part (`EINVAL`).
+/// which the kernel generates, are no mounts to take part (`EINVAL`). A
+/// directory of another mount namespace, by a link of `/proc`, is found, and
+/// refused by those checks in their order.
 fn pivot_root(c: &mut Context<'_>, new: u64, put_old: u64) -> Result<u64, Errno> {
+    use crate::files::MountDirectory;
     let new = crate::files::mount_directory(c, new)?;
-    // One of another namespace is refused after a new root on the mount that
-    // is the root already.
-    let put_old = crate::files::mount_directory(c, put_old).map_err(|e| {
-        let namespaced = c.files.namespaced();
-        let mount = |path: &[u8]| namespaced.target(path).ok().map(|at| at.id);
-        let new = new.as_deref().and_then(mount);
-        if e == Errno::EINVAL && new.is_some() && new == mount(&c.files.root()) {
-            Errno(16) // EBUSY
-        } else {
-            e
-        }
-    })?;
+    let put_old = crate::files::mount_directory(c, put_old)?;
     let namespaces = c.group.namespaces(c.tid);
     if !may_mount(c, &namespaces.mnt) || c.process.credentials.landlock.handles_fs() {
         return Err(Errno::EPERM);
@@ -1112,14 +1104,19 @@ fn pivot_root(c: &mut Context<'_>, new: u64, put_old: u64) -> Result<u64, Errno>
     if !check_mnt(c, &namespaces.mnt) {
         return Err(Errno::EINVAL);
     }
-    let (Some(new), Some(put_old)) = (new, put_old) else {
+    let put_old = match put_old {
+        MountDirectory::Here(put_old) => Some(put_old),
+        MountDirectory::Elsewhere { shared: false } => None,
+        _ => return Err(Errno::EINVAL),
+    };
+    let MountDirectory::Here(new) = new else {
         return Err(Errno::EINVAL);
     };
     let root = c.files.root();
     let namespaced = c.files.namespaced();
     c.files
         .relocate(crate::files::Relocation::Pivot, |paths, _| {
-            namespaced.pivot_root(&new, &put_old, &root, paths)
+            namespaced.pivot_root(&new, put_old.as_deref(), &root, paths)
         })?;
     Ok(0)
 }

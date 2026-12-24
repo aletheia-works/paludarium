@@ -63,6 +63,9 @@ impl Made {
         })
     }
 }
+/// How a walk ended: with the path of a descriptor's link whose file no path
+/// names, or with none where the walk is.
+type Ended = Result<Option<Vec<u8>>, Errno>;
 /// Where a walk is: at `path`, resolved, in the mount namespace numbered
 /// `namespace`, whose files `fs` has.
 struct Walk<'a, 'b> {
@@ -98,6 +101,12 @@ pub(super) fn led(
 pub(super) fn to_removed(c: &Context<'_>, dir: u64, raw: &[u8], follow: bool) -> bool {
     walked(c, dir, raw, (follow, false)).1
 }
+/// Whether `raw` from the working directory, a directory [`led`] refused as
+/// one of another mount namespace, is on a shared mount there.
+pub(super) fn shared_elsewhere(c: &Context<'_>, raw: &[u8]) -> bool {
+    walk(c, super::AT_FDCWD, raw, (true, true))
+        .is_some_and(|(walk, _)| walk.fs.target(&walk.path).is_ok_and(|at| at.shared))
+}
 /// [`led`], with [`to_removed`].
 fn walked(
     c: &Context<'_>,
@@ -105,8 +114,26 @@ fn walked(
     raw: &[u8],
     (follow, directory): (bool, bool),
 ) -> (Result<Option<Vec<u8>>, Errno>, bool) {
-    if raw.is_empty() {
+    let Some((walk, ended)) = walk(c, dir, raw, (follow, directory)) else {
         return (Ok(None), false);
+    };
+    let led = match ended {
+        Ok(None) if walk.namespace != walk.own => Err(crate::mounts::refused_elsewhere(c)),
+        Ok(None) => Ok(from_root(&c.files.root(), walk.path)),
+        ended => ended,
+    };
+    (led, walk.removed)
+}
+/// The walk of `raw` from `dir` and how it ended, if a link of `/proc` on
+/// the way jumped to a file.
+fn walk<'a, 'b>(
+    c: &'a Context<'b>,
+    dir: u64,
+    raw: &[u8],
+    (follow, directory): (bool, bool),
+) -> Option<(Walk<'a, 'b>, Ended)> {
+    if raw.is_empty() {
+        return None;
     }
     let start = if raw.first() == Some(&b'/') {
         Ok(c.files.root())
@@ -114,9 +141,7 @@ fn walked(
         // Its place on the mount that shows it, whose view the walk takes.
         c.files.named(dir, b".".to_vec())
     };
-    let Ok(start) = start.and_then(|start| paludarium_vfs::normalize_path(&start)) else {
-        return (Ok(None), false);
-    };
+    let start = paludarium_vfs::normalize_path(&start.ok()?).ok()?;
     let own = c.files.mount_table().namespace_id();
     let fs = c.files.namespaced();
     let mut walk = Walk {
@@ -131,15 +156,7 @@ fn walked(
     };
     walk.settle();
     let ended = walk.go(raw, follow, directory);
-    if !walk.jumped {
-        return (Ok(None), false);
-    }
-    let led = match ended {
-        Ok(None) if walk.namespace != walk.own => Err(crate::mounts::refused_elsewhere(c)),
-        Ok(None) => Ok(from_root(&c.files.root(), walk.path)),
-        ended => ended,
-    };
-    (led, walk.removed)
+    walk.jumped.then_some((walk, ended))
 }
 /// `path`, from the machine's root, as an absolute path of a process whose
 /// root is `root`: none for one outside of it.

@@ -1657,6 +1657,8 @@ pub struct Target {
     /// `MNT_DETACH`.
     pub detached: bool,
     pub locked: bool,
+    /// It is in a peer group (`IS_MNT_SHARED`).
+    pub shared: bool,
     /// Other mounts are on it.
     pub covered: bool,
     /// The user namespace that owns its superblock; none for the first.
@@ -2519,6 +2521,7 @@ impl NamespacedFs {
                 .is_some_and(|root| root.id() == id),
             detached: detached(&e.point),
             locked: e.locked,
+            shared: e.group != 0,
             covered: entries.iter().any(|c| c.parent == id && c.id() != id),
             owner: e.memory().and_then(|sb| sb.owner.clone()),
             flags: e.flags,
@@ -3356,48 +3359,55 @@ impl NamespacedFs {
     /// place, and the root's mount with the rest of its tree goes on
     /// `put_old`, `new` taking over its lock (`MNT_LOCKED`). Each of
     /// `paths` comes back where it now is, the root itself staying the
-    /// root (`chroot_fs_refs`).
+    /// root (`chroot_fs_refs`). No `put_old` is one on a mount of another
+    /// namespace that is not shared: `EINVAL` where it would be reached from
+    /// `new`.
     pub fn pivot_root(
         &self,
         new: &[u8],
-        put_old: &[u8],
+        put_old: Option<&[u8]>,
         root: &[u8],
         paths: &[Vec<u8>],
     ) -> Result<Vec<Vec<u8>>, Errno> {
         self.swept();
         let entries = self.table.snapshot();
         let new_loc = self.walk(&entries, new, true, false, true)?;
-        let old_loc = self.walk(&entries, put_old, true, false, true)?;
+        let old_loc = put_old
+            .map(|put_old| self.walk(&entries, put_old, true, false, true))
+            .transpose()?;
         let root_loc = self.walk(&entries, root, true, false, true)?;
         let new_mnt = self.entry(&entries, &new_loc);
-        let old_mnt = self.entry(&entries, &old_loc);
+        let old = old_loc.map(|loc| (self.entry(&entries, &loc), loc.path));
         let root_mnt = self.entry(&entries, &root_loc);
         let shared = |id: u64| Self::by_id(&entries, id).is_some_and(|e| e.group != 0);
-        if old_mnt.group != 0 || shared(new_mnt.parent) || shared(root_mnt.parent) {
+        if old.as_ref().is_some_and(|(e, _)| e.group != 0)
+            || shared(new_mnt.parent)
+            || shared(root_mnt.parent)
+        {
             return Err(Errno::EINVAL);
         }
         if new_mnt.locked {
             return Err(Errno::EINVAL);
         }
-        if new_mnt.id() == root_mnt.id() || old_mnt.id() == root_mnt.id() {
+        let on_root = |e: &Entry| e.id() == root_mnt.id();
+        if on_root(new_mnt) || old.as_ref().is_some_and(|(e, _)| on_root(e)) {
             return Err(EBUSY);
         }
+        let Some((old_mnt, old_path)) = old else {
+            return Err(Errno::EINVAL);
+        };
         if root_loc.path != root_mnt.point || new_loc.path != new_mnt.point {
             return Err(Errno::EINVAL);
         }
-        if !Self::reachable(
-            &entries,
-            old_mnt,
-            old_loc.path.clone(),
-            new_mnt,
-            &new_loc.path,
-        ) || !Self::reachable(
-            &entries,
-            new_mnt,
-            new_loc.path.clone(),
-            root_mnt,
-            &root_loc.path,
-        ) {
+        if !Self::reachable(&entries, old_mnt, old_path.clone(), new_mnt, &new_loc.path)
+            || !Self::reachable(
+                &entries,
+                new_mnt,
+                new_loc.path.clone(),
+                root_mnt,
+                &root_loc.path,
+            )
+        {
             return Err(Errno::EINVAL);
         }
         let new_tree = Self::tree(&entries, new_mnt.id(), true);
@@ -3406,7 +3416,7 @@ impl NamespacedFs {
             .filter(|id| !new_tree.contains(id))
             .collect();
         let (n, r) = (new_mnt.point.clone(), root_mnt.point.clone());
-        let put = joined(&r, &relative(&n, &old_loc.path));
+        let put = joined(&r, &relative(&n, &old_path));
         let place = |p: &[u8], id: u64| {
             if new_tree.contains(&id) {
                 joined(&r, &relative(&n, p))

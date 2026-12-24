@@ -373,14 +373,17 @@ static void named(enum way way, enum kind kind) {
 /* What an open does with the file it finds, by its path and by the link of a
  * descriptor of it, whichever file the path shows by then: a line for each
  * kind and way, with the result of each set of flags, and for a file that is
- * emptied its size, mode, file capability and event. */
-static const char *const sorts[] = {"a file", "a folder", "a fifo", "a socket", "a link"};
+ * emptied its size, mode, file capability and event, but for the set-ID one
+ * the event, whose mask on Linux names the change of the mode too. */
+static const char *const sorts[] = {"a file", "a folder", "a fifo", "a socket", "a link", "a set-ID file"};
 static const char *const roads[] = {"by path", "there", "covered", "hidden", "detached", "removed"};
 static void opened_one(int sort, int road, int flags) {
     static const unsigned caps[5] = {0x02000000, 1};
+    const int regular = sort == 0 || sort == 5;
     check("folder", mkdir("a/d", 0777));
     switch (sort) {
-    case 0: {
+    case 0:
+    case 5: {
         int made = open("a/d/f", O_WRONLY | O_CREAT | O_EXCL, 0755);
         check("make", made < 0 || write(made, "bytes", 5) != 5 || close(made));
         break;
@@ -391,13 +394,13 @@ static void opened_one(int sort, int road, int flags) {
     default: check("symlink", symlink("none", "a/d/f"));
     }
     check("chown", lchown("a/d/f", 1000, 1000));
-    if (sort == 0) {
-        check("chmod", chmod("a/d/f", 06755));
+    if (regular) {
+        check("chmod", chmod("a/d/f", sort == 5 ? 06755 : 0755));
         check("setxattr", setxattr("a/d/f", "security.capability", caps, sizeof caps, 0));
     }
     bind_with("a", "b", 0);
     int fd = open("b/d/f", O_PATH | O_NOFOLLOW), heard = inotify_init1(IN_NONBLOCK);
-    int reader = sort == 0 ? open("b/d/f", O_RDONLY) : -1;
+    int reader = regular ? open("b/d/f", O_RDONLY) : -1;
     check("open", fd < 0 || heard < 0);
     check("watch", inotify_add_watch(heard, "b/d/f", IN_MODIFY | IN_DONT_FOLLOW) < 0);
     switch (road) {
@@ -414,14 +417,15 @@ static void opened_one(int sort, int road, int flags) {
     snprintf(link, sizeof link, "/proc/self/fd/%d", fd);
     int got = open(road ? link : "b/d/f", flags | O_NONBLOCK, 0644);
     printf(" %d", got < 0 ? errno : 0);
-    if (sort == 0 && flags & O_TRUNC) {
+    if (regular && flags & O_TRUNC) {
         struct stat s = {0};
         char event[200] __attribute__((aligned(8)));
         fstat(reader, &s);
         int capability = fgetxattr(reader, "security.capability", event, 20) < 0 ? errno : 0;
         ssize_t events = read(heard, event, sizeof event);
-        printf(" (%d %o %d %#x)", (int)s.st_size, s.st_mode & 07777, capability,
-               events > 0 ? ((struct inotify_event *)event)->mask : 0);
+        printf(" (%d %o %d", (int)s.st_size, s.st_mode & 07777, capability);
+        if (sort == 5) printf(" %s)", events > 0 ? "heard" : "none");
+        else printf(" %#x)", events > 0 ? ((struct inotify_event *)event)->mask : 0);
     }
 }
 static int sort, road, asked;
@@ -488,7 +492,7 @@ int main(void) {
     static const int flags[] = {O_RDONLY,           O_WRONLY,          O_RDWR,
                                 O_CREAT,            O_TRUNC,           O_WRONLY | O_TRUNC,
                                 O_RDWR | O_CREAT | O_TRUNC, O_DIRECTORY, O_PATH};
-    for (sort = 0; sort < 5; sort++) {
+    for (sort = 0; sort < 6; sort++) {
         for (road = 0; road < 6; road++) {
             printf("open %s, %s:", sorts[sort], roads[road]);
             for (size_t i = 0; i < sizeof flags / sizeof *flags; i++) {

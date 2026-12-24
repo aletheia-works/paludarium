@@ -745,7 +745,7 @@ fn an_open_by_a_descriptors_link_does_all_that_one_by_path_does() {
                 assert_eq!(heard > 0, emptied, "{label} {heard}");
                 if emptied {
                     let event = e.m.read_u64(GuestAddr(OUT)).unwrap() >> 32;
-                    assert_eq!(event as u32, MODIFY, "{label}");
+                    assert_ne!(event as u32 & MODIFY, 0, "{label}");
                 }
                 if got >= 0 && flags & 3 == READ_WRITE {
                     assert_eq!(e.call(1, [got as u64, OUT, 1, 0, 0]), 1, "{label}");

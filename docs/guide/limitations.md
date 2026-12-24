@@ -2603,6 +2603,9 @@ still follow 7.0 and are moving to master
   eventfds within the emulator, where Linux's `eventfd-id` counts the whole
   system's. Changes the host makes to a mounted directory are not seen, and
   a descriptor's place does not follow them.
+  An open with `O_TRUNC` that takes a file's set-ID bits is one event on
+  Linux, `IN_MODIFY | IN_ATTRIB`; here it is two, `IN_MODIFY` and
+  `IN_ATTRIB`. This is being implemented.
 - **Share of deadline tasks, in part**: there is no
   `sched/fair_server` in debugfs, which sets what each CPU keeps from
   deadline tasks: it is Linux's default, 5%.

@@ -974,6 +974,8 @@ mod linux {
         link_groups => ("link-groups", "link-groups", root, latest),
         // Makes network namespaces, and its checks depend on CAP_SYS_ADMIN.
         mapped_source => ("mapped-source", "mapped-source", root),
+        // Makes a network namespace (CAP_SYS_ADMIN).
+        mctp_full_buffer => ("mctp-full-buffer", "mctp-full-buffer", root),
         // Linux master sends from an MCTP interface with no address (8af20defc4ed);
         // makes a network namespace (CAP_SYS_ADMIN).
         mctp_no_address => ("mctp-no-address", "mctp-no-address", root, latest),

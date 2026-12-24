@@ -264,6 +264,179 @@ fn a_datagram_counts_as_it_waits_for_its_neighbour() {
     }
 }
 
+/// Sends `len` bytes from A, from a new socket, to port 9 of the address
+/// ending in 9, which nobody has yet; and what they count.
+fn waits(t: &mut Waiting, len: u64) -> (u64, Arc<MemoryMeter>) {
+    let meter = Arc::new(MemoryMeter::new(PLENTY));
+    t.f.kernel.count_sockets(Arc::clone(&meter));
+    let from = t.f.ret(41, [2, 2 | NONBLOCK, 0, 0, 0, 0]);
+    let size = t.name(9);
+    let sent = [from, DATA + 0x1000, len, 0, DATA + 0x200, size];
+    assert_eq!(t.f.ret(SENDTO, sent), len);
+    assert!(meter.used() >= len, "{}", meter.used());
+    (from, meter)
+}
+/// Sets `fd`'s option of `level` and `name` to `value`.
+fn set(f: &mut Fixture, fd: u64, (level, name): (u64, u64), value: u32) {
+    f.mem
+        .write(GuestAddr(DATA + 0x80), &value.to_le_bytes())
+        .unwrap();
+    assert_eq!(f.ret(54, [fd, level, name, DATA + 0x80, 4, 0]), 0);
+}
+const MSG_ERRQUEUE: u64 = 0x2000;
+const IP_RECVERR: (u64, u64) = (0, 11);
+const SO_TIMESTAMPING: (u64, u64) = (1, 37);
+
+/// A datagram whose neighbour gives up counts no more then, though its
+/// socket has closed and nobody asks.
+#[test]
+fn a_closed_socket_s_datagram_counts_until_its_neighbour_gives_up() {
+    let mut t = Waiting::new(false);
+    let (from, meter) = waits(&mut t, 1000);
+    assert_eq!(t.f.ret(CLOSE, [from, 0, 0, 0, 0, 0]), 0);
+    assert!(meter.used() >= 1000);
+    t.at(60_000);
+    assert_eq!(meter.used(), 0);
+}
+
+/// The error that tells of a datagram whose neighbour gave up takes the
+/// room the datagram leaves.
+#[test]
+fn a_datagram_that_waited_leaves_its_room_to_its_error() {
+    let mut t = Waiting::new(false);
+    let (from, meter) = waits(&mut t, 1000);
+    set(&mut t.f, from, IP_RECVERR, 1);
+    // No more fits than waits.
+    let waiting = meter.used();
+    assert!(meter.take(PLENTY - waiting));
+    t.at(60_000);
+    let told = receive_bytes(&mut t.f, from, 1000, MSG_ERRQUEUE);
+    assert!(told > 0 && told <= 1000, "{}", told as i64);
+    assert_eq!(meter.used(), PLENTY - waiting);
+}
+
+/// The fragments dropped where too many wait for a neighbour count no more.
+#[test]
+fn fragments_dropped_as_they_wait_count_no_more() {
+    let mut t = Waiting::new(false);
+    let (from, meter) = waits(&mut t, 3000);
+    let mut before = 0;
+    for _ in 0..100 {
+        assert!(meter.used() <= 212_992, "{}", meter.used());
+        before = before.max(meter.used());
+        let size = t.name(9);
+        let sent = [from, DATA + 0x1000, 3000, 0, DATA + 0x200, size];
+        assert_eq!(t.f.ret(SENDTO, sent), 3000);
+    }
+    assert!(before > 200_000, "{before}");
+}
+
+/// Where the memory limit has room for a datagram and not for its transmit
+/// stamp besides, the datagram comes, and its sender goes on.
+#[test]
+fn a_transmit_stamp_leaves_its_datagram_its_room() {
+    let (mut f, meter) = limited(&[], PLENTY);
+    let (from, _to) = connected(&mut f, Kind::Udp);
+    assert_eq!(send(&mut f, from, 1000), 1000);
+    let one = meter.used();
+    // Room for the datagram alone, for a stamp too, and for both stamps.
+    for (max, stamps) in [(one, 0), (2 * one, 1), (3 * one, 2)] {
+        let (mut f, meter) = limited(&[], max);
+        let (from, to) = connected(&mut f, Kind::Udp);
+        // Scheduled and sent, reported.
+        set(&mut f, from, SO_TIMESTAMPING, 0x112);
+        assert_eq!(send(&mut f, from, 1000), 1000, "{max}");
+        assert_eq!(meter.used(), (stamps + 1) * one, "{max}");
+        assert_eq!(receive_bytes(&mut f, to, 1000, 0), 1000, "{max}");
+        for _ in 0..stamps {
+            let stamp = receive_bytes(&mut f, from, 2000, MSG_ERRQUEUE);
+            assert!(stamp as i64 > 1000, "{max}");
+        }
+        assert_eq!(meter.used(), 0, "{max}");
+    }
+}
+
+/// A TCP socket's stamps alone, without the packet
+/// (`SOF_TIMESTAMPING_OPT_TSONLY`), count no packet, though the option was
+/// set after a stamp was made with one.
+#[test]
+fn a_tcp_stamp_alone_counts_no_packet() {
+    let (mut f, meter) = limited(&[], PLENTY);
+    let (from, _to) = connected(&mut f, Kind::Tcp);
+    set(&mut f, from, SO_TIMESTAMPING, 0x12);
+    let before = meter.used();
+    assert_eq!(send(&mut f, from, 1000), 1000);
+    let whole = meter.used() - before;
+    assert!(whole > 1000, "{whole}");
+    assert!(receive_bytes(&mut f, from, 2000, MSG_ERRQUEUE) as i64 > 1000);
+    set(&mut f, from, SO_TIMESTAMPING, 0x812);
+    let before = meter.used();
+    assert_eq!(send(&mut f, from, 1000), 1000);
+    let alone = meter.used() - before;
+    assert!(alone < 1000, "{alone}");
+    assert_eq!(receive_bytes(&mut f, from, 2000, MSG_ERRQUEUE), 0);
+}
+
+/// The stamps of a TCP socket count no more once it has closed, and none is
+/// made then, while its bytes still go.
+#[test]
+fn a_closed_tcp_socket_s_stamps_count_no_more() {
+    let (mut f, meter) = limited(&[], PLENTY);
+    let (from, to) = connected(&mut f, Kind::Tcp);
+    // Sent and acknowledged.
+    set(&mut f, from, SO_TIMESTAMPING, 0x212);
+    assert_eq!(send(&mut f, from, 1000), 1000);
+    assert!(meter.used() > 0);
+    assert_eq!(f.ret(CLOSE, [from, 0, 0, 0, 0, 0]), 0);
+    assert_eq!(meter.used(), 0);
+    assert_eq!(receive_bytes(&mut f, to, 1000, 0), 1000);
+    assert_eq!(meter.used(), 0);
+}
+
+/// The answers of the DNS stub leave no storage behind once they are read.
+#[test]
+fn answers_read_leave_no_storage() {
+    let (mut f, meter) = limited(&["example.com"], PLENTY);
+    let udp = f.ret(41, [2, 2 | NONBLOCK, 0, 0, 0, 0]);
+    inet_address(&f, DATA + 0x100, [10, 0, 0, 1], 53);
+    assert_eq!(f.ret(42, [udp, DATA + 0x100, 16, 0, 0, 0]), 0);
+    let len = dns_query(&f, DATA + 0x1000, "other.org", 1);
+    let room = |f: &Fixture| {
+        let file = f.kernel.files.descriptor(udp).unwrap().file;
+        crate::inet::of(&file).unwrap().query_room()
+    };
+    for _ in 0..500 {
+        assert_eq!(send(&mut f, udp, len), len);
+    }
+    assert!(room(&f) >= 500);
+    for _ in 0..500 {
+        assert!(receive_bytes(&mut f, udp, 512, 0) as i64 > 0);
+    }
+    assert_eq!(meter.used(), 0);
+    assert!(room(&f) < 100, "{}", room(&f));
+}
+
+/// The DNS stub counts the segments of one send as any other receiver.
+#[test]
+fn the_segments_of_a_query_count_as_a_receiver_s() {
+    let counts = |stub: bool| {
+        let (mut f, meter) = limited(&["example.com"], PLENTY);
+        let (udp, _to) = connected(&mut f, Kind::Udp);
+        if stub {
+            inet_address(&f, DATA + 0x100, [10, 0, 0, 1], 53);
+            assert_eq!(f.ret(42, [udp, DATA + 0x100, 16, 0, 0, 0]), 0);
+        }
+        let len = dns_query(&f, DATA + 0x1000, "other.org", 1);
+        assert_eq!(dns_query(&f, DATA + 0x1000 + len, "other.org", 1), len);
+        // UDP_SEGMENT.
+        set(&mut f, udp, (17, 103), len as u32);
+        assert_eq!(send(&mut f, udp, 2 * len), 2 * len);
+        meter.used()
+    };
+    assert!(counts(true) > 0);
+    assert_eq!(counts(true), counts(false));
+}
+
 #[test]
 fn a_query_to_the_dns_stub_counts_until_it_is_answered() {
     let ask = |f: &mut Fixture| {

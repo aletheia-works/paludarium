@@ -646,12 +646,12 @@ impl PipeEnd {
     }
     /// [`FileHandle::reopen`], as the pipe end itself, which a FIFO keeps.
     pub(crate) fn open_again(&self, flags: u32) -> Result<Arc<Self>, Errno> {
-        const ENXIO: Errno = Errno(6);
         let (endpoint, reader, writer) = match flags & 3 {
             0 => (self.end(true), true, None),
             1 => (self.end(false), false, None),
             2 => (self.end(true), true, Some(self.end(false))),
-            _ => return Err(ENXIO),
+            // As `fifo_open` answers the access mode 3.
+            _ => return Err(Errno::EINVAL),
         };
         let description = Self {
             endpoint,

@@ -2289,7 +2289,7 @@ fn terminal_ioctl(
             if !admin {
                 return Err(Errno::EPERM);
             }
-            if side.flags() & 3 == 0 {
+            if !paludarium_host::fs::lets_write(side.flags()) {
                 return Err(Errno::EBADF);
             }
             let devpts = &c.files.devpts;
@@ -2419,7 +2419,7 @@ fn terminal_ioctl(
             write_bytes(c, arg, &session.to_le_bytes())
         }
         TIOCSCTTY => {
-            let readable = side.flags() & 3 != 1;
+            let readable = paludarium_host::fs::lets_read(side.flags());
             c.processes
                 .set_terminal(c.process.pid, &terminal, arg == 1, readable, admin)
                 .map(|()| 0)

@@ -39,11 +39,11 @@ fn file(c: &Context<'_>, fd: u64) -> Result<Arc<dyn FileHandle>, Errno> {
 }
 /// `FMODE_READ`.
 fn readable(file: &Arc<dyn FileHandle>) -> bool {
-    file.flags() & 3 != 1
+    file.opened_to_read()
 }
 /// `FMODE_WRITE`.
 fn writable(file: &Arc<dyn FileHandle>) -> bool {
-    file.flags() & 3 != 0
+    file.opened_to_write()
 }
 /// `O_NONBLOCK` of the open file description.
 fn nonblocking(file: &Arc<dyn FileHandle>) -> bool {

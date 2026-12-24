@@ -466,7 +466,7 @@ impl NativeFile {
     /// up to the end of the file, keeping the position: `zero_range` and
     /// `write_back`.
     fn write_in_place(&self, offset: u64, len: u64, data: Option<&[u8]>) -> Result<(), Errno> {
-        if self.flags() & 3 == 0 {
+        if !self.opened_to_write() {
             return Err(Errno::EBADF);
         }
         let mut file = self.file.lock().unwrap_or_else(PoisonError::into_inner);
@@ -651,7 +651,7 @@ impl FileHandle for NativeFile {
         result
     }
     fn read(&self, b: &mut [u8]) -> Result<usize, Errno> {
-        if self.flags() & 3 == 1 {
+        if !self.opened_to_read() {
             return Err(Errno::EBADF);
         }
         self.file
@@ -661,7 +661,7 @@ impl FileHandle for NativeFile {
             .map_err(err)
     }
     fn write_at(&self, offset: u64, b: &[u8]) -> Result<usize, Errno> {
-        if self.flags() & 3 == 0 {
+        if !self.opened_to_write() {
             return Err(Errno::EBADF);
         }
         // One lock over the seek, the write and the restore keeps the file
@@ -677,7 +677,7 @@ impl FileHandle for NativeFile {
     /// `write_in_place`, and the position and flags are put back; a host
     /// that cannot turn it off refuses (`EOPNOTSUPP`).
     fn write_at_unappended(&self, offset: u64, b: &[u8]) -> Result<usize, Errno> {
-        if self.flags() & 3 == 0 {
+        if !self.opened_to_write() {
             return Err(Errno::EBADF);
         }
         let mut file = self.file.lock().unwrap_or_else(PoisonError::into_inner);
@@ -712,7 +712,7 @@ impl FileHandle for NativeFile {
         result
     }
     fn write(&self, b: &[u8]) -> Result<usize, Errno> {
-        if self.flags() & 3 == 0 {
+        if !self.opened_to_write() {
             return Err(Errno::EBADF);
         }
         self.file

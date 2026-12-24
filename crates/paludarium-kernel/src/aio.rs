@@ -916,7 +916,11 @@ fn transfer(
         )?;
     }
     let flags = crate::files::kiocb_rw_flags(file, iocb.rw_flags)?;
-    if file.flags() & 3 == if write { 0 } else { 1 } {
+    if !(if write {
+        file.opened_to_write()
+    } else {
+        file.opened_to_read()
+    }) {
         return Err(Errno::EBADF);
     }
     if !transfers(file, write) {

@@ -374,7 +374,7 @@ impl Closing {
             mount: None,
             device,
             node: *node,
-            writing: flags & 3 != 0,
+            writing: paludarium_host::fs::lets_write(flags),
             held: AtomicBool::new(false),
             access_perm: false,
             opened_at: 0,

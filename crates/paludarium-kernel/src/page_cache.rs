@@ -2010,7 +2010,7 @@ impl CoherentFile {
             self.read = Some(self.caches.read_access(key));
         }
         if flags & O_PATH == 0
-            && flags & 3 != 0
+            && paludarium_host::fs::lets_write(flags)
             && let Some(key) = self.key()
         {
             self.write = Some(self.caches.write_access(key)?);
@@ -2038,7 +2038,8 @@ impl CoherentFile {
         // A read-only mount refuses an open that empties the file before
         // anything is changed, and one for writing before the file's lease
         // is broken; a running program's file is not emptied either.
-        let writes = flags & O_PATH == 0 && flags & (3 | O_TRUNC) != 0;
+        let writes =
+            flags & O_PATH == 0 && (paludarium_host::fs::lets_write(flags) || flags & O_TRUNC != 0);
         let key = self.key().filter(|_| writes);
         let read_only = key.is_some() && device.read_only();
         let mut _access = None;
@@ -2106,7 +2107,7 @@ impl CoherentFile {
     fn opened(mut self, flags: u32) -> Self {
         self.list();
         if flags & O_PATH == 0 && self.quiet.is_none() && crate::inotify::reported_open() {
-            self.opened = Some(flags & 3 != 0);
+            self.opened = Some(paludarium_host::fs::lets_write(flags));
             let asked = crate::fanotify::asked();
             if crate::fanotify::asks_open() {
                 self.event(crate::fanotify::OPEN_PERM);
@@ -2237,7 +2238,11 @@ impl FileHandle for CoherentFile {
         self.inner.as_any()
     }
     fn leasable(&self) -> bool {
-        true
+        // Sysfs has no leases.
+        !self
+            .inner
+            .as_any()
+            .is_some_and(|any| any.is::<crate::sysfs::Opened>())
     }
     fn notify_event(&self, mask: u32) -> bool {
         // The open its permission events let through has its `IN_OPEN`
@@ -2680,7 +2685,8 @@ impl HostFs for CoherentFs {
             && flags & O_DIRECTORY == 0
             && let Ok((device, stat)) = lookup()
             && stat.mode & 0o170000 == REGULAR
-            && (flags & 3 == 0 || !self.inner.read_only(path, follow).mount)
+            && (!paludarium_host::fs::lets_write(flags)
+                || !self.inner.read_only(path, follow).mount)
         {
             crate::leases::check(&self.caches, (device, stat.inode), flags).inspect_err(|_| {
                 if quiet_now().is_none() {

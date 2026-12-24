@@ -1842,6 +1842,8 @@ still follow 7.0 and are moving to master
   there gives `EBUSY`. The other files and taking a CPU offline are being
   implemented. A write whose writer the call does not tell
   (`copy_file_range` into a switch) is taken as without `CAP_SYS_TIME`.
+  `poll` of a file nothing was read from lacks Linux's `POLLERR` and
+  `POLLPRI`, which are being implemented.
 - **Some system calls**: unimplemented system calls return `ENOSYS`, so some
   programs can carry on without the feature.
   - An io_uring write to a file of `/proc` runs as a thread of its own, but

@@ -3430,7 +3430,7 @@ impl SettingFile {
         buf: &[u8],
         writer: &crate::credentials::Credentials,
     ) -> Result<usize, Errno> {
-        if self.flags & 3 == 0 {
+        if !paludarium_host::fs::lets_write(self.flags) {
             return Err(Errno::EBADF);
         }
         if !self.writers.allow(writer) {
@@ -3527,7 +3527,7 @@ impl FileHandle for SettingFile {
     /// from anywhere else (`__do_proc_dointvec`). A string is read from
     /// where the file is ([`Uts::read`]).
     fn read(&self, buf: &mut [u8]) -> Result<usize, Errno> {
-        if self.flags & 3 == 1 {
+        if !paludarium_host::fs::lets_read(self.flags) {
             return Err(Errno::EBADF);
         }
         let mut position = self.position();

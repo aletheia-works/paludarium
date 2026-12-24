@@ -351,7 +351,7 @@ impl FileHandle for Device {
         Some(self)
     }
     fn read(&self, bytes: &mut [u8]) -> Result<usize, Errno> {
-        if self.flags() & 3 == 1 {
+        if !self.opened_to_read() {
             return Err(Errno::EBADF);
         }
         match self.kind {
@@ -368,7 +368,7 @@ impl FileHandle for Device {
         }
     }
     fn write(&self, bytes: &[u8]) -> Result<usize, Errno> {
-        if self.flags() & 3 == 0 {
+        if !self.opened_to_write() {
             return Err(Errno::EBADF);
         }
         if self.kind == Kind::Full {

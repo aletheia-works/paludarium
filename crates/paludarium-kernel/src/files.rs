@@ -5687,7 +5687,11 @@ fn positioned(
     if write && opened_without_pwrite(&file) {
         return Err(Errno::ESPIPE);
     }
-    if file.flags() & 3 == if write { 0 } else { 1 } {
+    if !(if write {
+        file.opened_to_write()
+    } else {
+        file.opened_to_read()
+    }) {
         return Err(Errno::EBADF);
     }
     Ok(file)
@@ -5703,7 +5707,7 @@ fn opened_without_pwrite(file: &Arc<dyn FileHandle>) -> bool {
             || any
                 .downcast_ref::<crate::sysfs::Opened>()
                 .is_some_and(crate::sysfs::Opened::is_attribute)
-                && file.flags() & 3 == 0
+                && !file.opened_to_write()
     })
 }
 /// Whether the file has a `write_iter` (and `splice_write`), which an aio
@@ -6128,7 +6132,7 @@ pub(crate) fn fallocate_open(
         0x08 | 0x20 | 0x80 if mode & KEEP_SIZE == 0 => {}
         _ => return Err(EOPNOTSUPP),
     }
-    if d.file.flags() & 3 == 0 {
+    if !d.file.opened_to_write() {
         return Err(Errno::EBADF);
     }
     let stat = d.file.stat()?;
@@ -6193,7 +6197,7 @@ pub(crate) fn punch_hole(
     offset: u64,
     len: u64,
 ) -> Result<(), Errno> {
-    if file.flags() & 3 == 0 {
+    if !file.opened_to_write() {
         return Err(Errno::EBADF);
     }
     let stat = file.stat()?;
@@ -6300,7 +6304,7 @@ fn cachestat(c: &Context<'_>, a: [u64; 6]) -> Result<u64, Errno> {
     let file = io_descriptor(c, a[0])?;
     let [off, len] = crate::syscalls::read_words::<2>(c.mem, a[1])?;
     let creds = &c.process.credentials;
-    if file.flags() & 3 == 0 {
+    if !file.opened_to_write() {
         let stat = file.stat()?;
         if !crate::permissions::owner_or_capable(creds, &stat)
             && crate::permissions::permission(creds, &stat, crate::permissions::MAY_WRITE).is_err()
@@ -6347,8 +6351,8 @@ fn copy_file_range(c: &mut Context<'_>, a: [u64; 6]) -> Result<u64, Errno> {
     if source.mode & 0o170000 != REGULAR || target.mode & 0o170000 != REGULAR {
         return Err(Errno::EINVAL);
     }
-    if input.file.flags() & 3 == 1
-        || output.file.flags() & 3 == 0
+    if !input.file.opened_to_read()
+        || !output.file.opened_to_write()
         || output.file.flags() & 0o2000 != 0
     {
         return Err(Errno::EBADF);
@@ -6448,7 +6452,7 @@ fn send(
     count: u64,
 ) -> Result<u64, Errno> {
     let input = c.files.descriptor(fd)?.file;
-    if input.flags() & 3 == 1 {
+    if !input.opened_to_read() {
         return Err(Errno::EBADF);
     }
     // An offset needs a file with a position (ESPIPE); without one, a pipe
@@ -6469,7 +6473,7 @@ fn send(
     access_permission(c, &input)?;
     let count = count.min(MAX_RW_COUNT as u64);
     let output = c.files.descriptor(out)?.file;
-    if output.flags() & 3 == 0 {
+    if !output.opened_to_write() {
         return Err(Errno::EBADF);
     }
     let pipe = crate::sockets::pipe(&output);
@@ -7931,7 +7935,7 @@ fn cannot_write(file: &Arc<dyn FileHandle>) -> bool {
 /// range, then the flags.
 fn readv(c: &mut Context<'_>, a: [u64; 6], flags: u32) -> Result<u64, Errno> {
     let file = c.files.descriptor(a[0])?.file;
-    if file.flags() & 3 == 1 {
+    if !file.opened_to_read() {
         return Err(Errno::EBADF);
     }
     if cannot_read_or_write(&file) {
@@ -8068,7 +8072,7 @@ fn readv_instance(
 /// (see [`iovecs`]), nothing to do for no bytes, then the flags.
 fn writev(c: &mut Context<'_>, a: [u64; 6], flags: u32) -> Result<u64, Errno> {
     let file = c.files.descriptor(a[0])?.file;
-    if file.flags() & 3 == 0 {
+    if !file.opened_to_write() {
         return Err(Errno::EBADF);
     }
     if cannot_write(&file) {
@@ -8392,7 +8396,7 @@ fn read_taken(
         Taken::Count | Taken::Ticks => len.min(8),
     };
     let mut b = buffer(size)?;
-    if file.flags() & 3 == 1 {
+    if !file.opened_to_read() {
         return Err(Errno::EBADF);
     }
     access_permission(c, file)?;
@@ -9574,7 +9578,7 @@ fn accessed(c: &Context<'_>, n: u64, a: [u64; 6], result: &Result<u64, Errno>) {
             let writes = c
                 .files
                 .descriptor(a[0])
-                .is_ok_and(|d| d.file.flags() & 3 != 0);
+                .is_ok_and(|d| d.file.opened_to_write());
             vmspliced = [(a[0], if writes { MODIFY } else { ACCESS })];
             &vmspliced
         }
@@ -9765,7 +9769,12 @@ pub(crate) fn run(c: &mut Context<'_>, n: u64, a: [u64; 6]) -> Result<u64, Errno
             }
             if let Some(d) = &d {
                 // As in `vfs_read` and `vfs_write`, the access mode is first.
-                if d.file.flags() & 3 == u32::from(n == 0) {
+                let opened = if n == 1 {
+                    d.file.opened_to_write()
+                } else {
+                    d.file.opened_to_read()
+                };
+                if !opened {
                     return Err(Errno::EBADF);
                 }
                 if cannot_read_or_write(&d.file) || n == 1 && cannot_write(&d.file) {
@@ -9877,7 +9886,7 @@ pub(crate) fn run(c: &mut Context<'_>, n: u64, a: [u64; 6]) -> Result<u64, Errno
                 && let Some(d) = &d
                 && is_unix_socket(&d.file)
             {
-                if d.file.flags() & 3 == 1 {
+                if !d.file.opened_to_read() {
                     return Err(Errno::EBADF);
                 }
                 crate::sockets::access_ok_u64(a[1], a[2])?;
@@ -9916,7 +9925,7 @@ pub(crate) fn run(c: &mut Context<'_>, n: u64, a: [u64; 6]) -> Result<u64, Errno
                 partial_read_len(c, file, &[(a[1], len)], len)?
             } else {
                 let file = &d.as_ref().ok_or(Errno::EBADF)?.file;
-                if file.flags() & 3 == 1 {
+                if !file.opened_to_read() {
                     return Err(Errno::EBADF);
                 }
                 crate::sockets::access_ok_u64(a[1], requested as u64)?;
@@ -9934,7 +9943,7 @@ pub(crate) fn run(c: &mut Context<'_>, n: u64, a: [u64; 6]) -> Result<u64, Errno
             };
             // `vfs_read` refuses a description not open for reading
             // (`EBADF`) before `rw_verify_area` asks anything.
-            if d.file.flags() & 3 == 1 {
+            if !d.file.opened_to_read() {
                 return Err(Errno::EBADF);
             }
             access_permission(c, &d.file)?;
@@ -10114,11 +10123,11 @@ pub(crate) fn run(c: &mut Context<'_>, n: u64, a: [u64; 6]) -> Result<u64, Errno
                                         .find(key)
                                         .is_some_and(|cache| cache.mapped_writable())
                             };
-                            memfd.add_seals(d.file.flags() & 3 != 0, a[2] as u32, mapped)?;
+                            memfd.add_seals(d.file.opened_to_write(), a[2] as u32, mapped)?;
                             Ok(0)
                         }
                         // memfd_add_seals checks the access and the bits first.
-                        (1033, None) if d.file.flags() & 3 == 0 => Err(Errno::EPERM),
+                        (1033, None) if !d.file.opened_to_write() => Err(Errno::EPERM),
                         _ => Err(Errno::EINVAL),
                     }
                 }
@@ -10161,6 +10170,14 @@ pub(crate) fn run(c: &mut Context<'_>, n: u64, a: [u64; 6]) -> Result<u64, Errno
         }
         73 => {
             let d = c.files.descriptor(a[0])?;
+            // One opened neither to read nor to write takes no lock, though
+            // it may give one up.
+            if matches!(a[1] as u32 & !4, 1 | 2)
+                && !d.file.opened_to_read()
+                && !d.file.opened_to_write()
+            {
+                return Err(Errno::EBADF);
+            }
             // A file that cannot be told by its inode is not listed.
             let key = crate::record_locks::key(c, &d).ok();
             let processes = Arc::clone(c.processes);
@@ -10879,7 +10896,7 @@ pub(crate) fn run(c: &mut Context<'_>, n: u64, a: [u64; 6]) -> Result<u64, Errno
         // a `loff_t` (`generic_fadvise`'s EINVAL). There is no cache to fill.
         187 => {
             let file = io_descriptor(c, a[0])?;
-            if file.flags() & 3 == 1 {
+            if !file.opened_to_read() {
                 return Err(Errno::EBADF);
             }
             let kind = file.stat()?.mode & 0o170000;
@@ -10927,7 +10944,7 @@ pub(crate) fn sync_file_range_open(
 pub(crate) fn ftruncate_open(c: &mut Context<'_>, d: &Descriptor, len: u64) -> Result<u64, Errno> {
     // An append-only file is not truncated (EPERM), after the description's
     // EINVAL, before Landlock's right.
-    if d.file.flags() & 3 != 0
+    if d.file.opened_to_write()
         && let Ok(stat) = d.file.stat()
         && stat.mode & 0o170000 == 0o100000
         && attributes::append_only(&stat)
@@ -10936,7 +10953,7 @@ pub(crate) fn ftruncate_open(c: &mut Context<'_>, d: &Descriptor, len: u64) -> R
     }
     // Landlock's right kept from the open (`hook_file_truncate`), for a
     // description open for writing.
-    if d.file.flags() & 3 != 0 && d.landlock & crate::landlock::TRUNCATE == 0 {
+    if d.file.opened_to_write() && d.landlock & crate::landlock::TRUNCATE == 0 {
         return Err(Errno::EACCES);
     }
     truncate_to(c, &d.file, len, true)
@@ -10948,7 +10965,7 @@ fn truncate_to(
     by_descriptor: bool,
 ) -> Result<u64, Errno> {
     let by_kernel = made_by_kernel(file);
-    if len > i64::MAX as u64 || by_descriptor && file.flags() & 3 == 0 {
+    if len > i64::MAX as u64 || by_descriptor && !file.opened_to_write() {
         return Err(Errno::EINVAL);
     }
     if len > c.group.fsize() {
@@ -12733,9 +12750,6 @@ pub(crate) fn open_with(
         && let Some(end) = c.files.gone_end(dir, &raw)?
     {
         let flags = path_flags(u32::try_from(flags).map_err(|_| Errno::EINVAL)?);
-        if flags & 3 == 3 {
-            return Err(Errno::EINVAL);
-        }
         if let Some(opened) = open_gone(c, &end, flags) {
             let fd = reserve
                 .then(|| c.files.reserve(c.group.nofile()))
@@ -12774,9 +12788,6 @@ pub(crate) fn open_with(
     let p = relative_through_magic_links(c, &raw, c.files.named(dir, raw.clone())?)?;
     let flags = u32::try_from(flags).map_err(|_| Errno::EINVAL)?;
     let flags = path_flags(flags);
-    if flags & 3 == 3 {
-        return Err(Errno::EINVAL);
-    }
     no_dev_link_from_failfs(c, &p, flags & 0o400000 == 0)?;
     // `O_CREAT | O_EXCL` follows no last link, as `O_NOFOLLOW` does not.
     let excl = flags & 0o300 == 0o300;
@@ -14492,8 +14503,11 @@ fn landlock_before_open(c: &Context<'_>, p: &[u8], flags: u32) -> Result<Option<
         // O_CREAT | O_EXCL on a file that is there is EEXIST first.
         Some(_) if flags & 192 == 192 => Ok(None),
         Some(stat) => {
-            let mode = flags & 3;
-            let rights = crate::landlock::open(c, &target, &stat, mode != 1, mode != 0, false)?;
+            let (read, write) = (
+                paludarium_host::fs::lets_read(flags),
+                paludarium_host::fs::lets_write(flags),
+            );
+            let rights = crate::landlock::open(c, &target, &stat, read, write, false)?;
             if flags & 512 != 0
                 && stat.mode & 0o170000 == 0o100000
                 && rights & crate::landlock::TRUNCATE == 0
@@ -14553,8 +14567,11 @@ fn landlock_after_open(c: &Context<'_>, p: &[u8], flags: u32) -> Result<u64, Err
     let Some(stat) = landlock_stat(c, &target) else {
         return Ok(crate::landlock::FS);
     };
-    let mode = flags & 3;
-    crate::landlock::open(c, &target, &stat, mode != 1, mode != 0, false)
+    let (read, write) = (
+        paludarium_host::fs::lets_read(flags),
+        paludarium_host::fs::lets_write(flags),
+    );
+    crate::landlock::open(c, &target, &stat, read, write, false)
 }
 /// The device and inode `stat` gives the file at the resolved `path`, which
 /// Landlock's rules name ([`crate::landlock`]); `None` when there is none.

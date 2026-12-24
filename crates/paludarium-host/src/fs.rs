@@ -276,6 +276,19 @@ pub struct DirectoryEntry {
 }
 /// A file's extended attributes, by full name (`user.a`).
 pub type Xattrs = std::collections::BTreeMap<Vec<u8>, Vec<u8>>;
+/// Whether an open with `flags` lets its description read: the access modes
+/// `O_RDONLY` and `O_RDWR`. The mode 3 asks for both permissions at the open,
+/// and then lets it do neither.
+#[must_use]
+pub const fn lets_read(flags: u32) -> bool {
+    matches!(flags & 3, 0 | 2)
+}
+/// Whether an open with `flags` lets its description write: `O_WRONLY` and
+/// `O_RDWR` ([`lets_read`]).
+#[must_use]
+pub const fn lets_write(flags: u32) -> bool {
+    matches!(flags & 3, 1 | 2)
+}
 pub trait FileHandle: Send + Sync {
     /// The lock that keeps one write of the file whole against every other
     /// (Linux's `i_rwsem`), which all its descriptions open for writing
@@ -396,6 +409,14 @@ pub trait FileHandle: Send + Sync {
     /// Nonblocking attempt. Kernel owns interruptible blocking retries.
     fn flock(&self, op: u32) -> Result<(), Errno>;
     fn flags(&self) -> u32;
+    /// Whether it was opened to read (`FMODE_READ`, [`lets_read`]).
+    fn opened_to_read(&self) -> bool {
+        lets_read(self.flags())
+    }
+    /// Whether it was opened to write (`FMODE_WRITE`, [`lets_write`]).
+    fn opened_to_write(&self) -> bool {
+        lets_write(self.flags())
+    }
     fn set_flags(&self, flags: u32) -> Result<(), Errno>;
     /// Runs `f` on the file's extended attributes; `EOPNOTSUPP` if it has none.
     fn with_xattrs(&self, _f: &mut dyn FnMut(&mut Xattrs)) -> Result<(), Errno> {

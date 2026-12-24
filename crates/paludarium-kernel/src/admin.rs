@@ -130,7 +130,7 @@ fn read_file(c: &Context<'_>, fd: u64, limit: u64) -> Result<Image, Errno> {
     const O_PATH: u32 = 0o10_000_000;
     let descriptor = c.files.descriptor(u64::from(fd as u32))?;
     let file: Arc<dyn FileHandle> = descriptor.file;
-    if file.flags() & O_PATH != 0 || file.flags() & 3 == 1 {
+    if file.flags() & O_PATH != 0 || !file.opened_to_read() {
         return Err(Errno::EBADF);
     }
     let stat = file.stat()?;

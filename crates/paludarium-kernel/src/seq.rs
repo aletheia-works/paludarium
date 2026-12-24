@@ -167,7 +167,7 @@ impl SeqFile {
             } else {
                 flags & 3
             },
-            writable: !path_only && flags & 3 != 0,
+            writable: !path_only && paludarium_host::fs::lets_write(flags),
             writer: None,
             reads: Box::new(|count, _| Ok(count)),
             unwritable: Errno::EIO,

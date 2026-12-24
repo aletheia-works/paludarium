@@ -1443,7 +1443,8 @@ paludarium は、まだ若いプロジェクトです。次のことは、今は
   `hotplug`、`power`、`smt`、`vulnerabilities` はまだなく、CPU ごとのディレクトリーには
   `online` と `cpu_capacity` しかありません。そこで CPU をオフにすると `EBUSY` です。ほかの
   ファイルと、CPU をオフラインにすることは実装中です。呼び出しが書き手を伝えない書き込み（スイッチへの
-  `copy_file_range`）は、`CAP_SYS_TIME` がないものとして扱います。
+  `copy_file_range`）は、`CAP_SYS_TIME` がないものとして扱います。何も読んでいないファイルの
+  `poll` には、Linux が返す `POLLERR` と `POLLPRI` がありません。これは実装中です。
 - **一部のシステムコール**：実装していないシステムコールは `ENOSYS` を返すので、
   プログラムによってはその機能なしで続けられます。
   - `/proc` のファイルへの io_uring の書き込みは別のスレッドとして動きますが、Linux の

@@ -3437,7 +3437,7 @@ fn check_mappable(
     }
     let access = file.flags() & 3;
     let shared_write = flags & MAP_SHARED != 0 && prot.contains(Prot::WRITE);
-    if shared_write && access != 2 || access == 1 {
+    if shared_write && access != 2 || !file.opened_to_read() {
         return Err(Errno::EACCES);
     }
     // Nor does an append-only file open for writing map shared, whatever

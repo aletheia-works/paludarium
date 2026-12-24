@@ -825,10 +825,9 @@ pub(crate) fn fcntl(
     // OFD lock's l_pid.
     let (start, end) = range(d, whence, l_start, l_len)?;
     let kind = kind(l_type)?;
-    let access = d.file.flags() & 3;
     match kind {
-        Some(Kind::Read) if access == 1 => return Err(Errno::EBADF),
-        Some(Kind::Write) if access == 0 => return Err(Errno::EBADF),
+        Some(Kind::Read) if !d.file.opened_to_read() => return Err(Errno::EBADF),
+        Some(Kind::Write) if !d.file.opened_to_write() => return Err(Errno::EBADF),
         _ => {}
     }
     if ofd && l_pid != 0 {

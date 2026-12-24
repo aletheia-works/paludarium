@@ -398,7 +398,7 @@ impl HostFs for SysFs {
             return Err(Errno::EISDIR);
         }
         // Nor does it open for writing a file with nothing to write.
-        if !node.directory() && !node.writable() && flags & O_ACCMODE != 0 {
+        if !node.directory() && !node.writable() && paludarium_host::fs::lets_write(flags) {
             return Err(Errno::EACCES);
         }
         Ok(Arc::new(Opened {
@@ -556,7 +556,7 @@ fn boolean(buf: &[u8]) -> Result<bool, Errno> {
 /// nothing. `None` for another file.
 pub(crate) fn write(file: &dyn FileHandle, buf: &[u8], may: bool) -> Option<Result<usize, Errno>> {
     let opened = file.as_any()?.downcast_ref::<Opened>()?;
-    if opened.flags & O_ACCMODE == 0 {
+    if !paludarium_host::fs::lets_write(opened.flags) {
         return Some(Err(Errno::EBADF));
     }
     if buf.is_empty() {
@@ -593,7 +593,7 @@ impl FileHandle for Opened {
         if self.node.directory() {
             return Err(Errno::EISDIR);
         }
-        if self.flags & O_ACCMODE == 1 {
+        if !paludarium_host::fs::lets_read(self.flags) {
             return Err(Errno::EBADF);
         }
         let mut position = self.position();
@@ -651,6 +651,10 @@ impl FileHandle for Opened {
     fn set_times(&self, _atime: Option<i128>, mtime: Option<i128>) -> Result<(), Errno> {
         self.changes
             .change(self.node, |changed| changed.mtime = mtime.or(changed.mtime));
+        Ok(())
+    }
+    /// Nothing is kept from it, so all of it is written.
+    fn sync(&self) -> Result<(), Errno> {
         Ok(())
     }
     fn truncate(&self, _: u64) -> Result<(), Errno> {

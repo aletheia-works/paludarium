@@ -2489,7 +2489,11 @@ fn issue(
     memory: crate::files::Memory<'_>,
 ) -> Result<u64, Errno> {
     let file = &opened.file;
-    if file.flags() & 3 == if transfer.write { 0 } else { 1 } {
+    if !(if transfer.write {
+        file.opened_to_write()
+    } else {
+        file.opened_to_read()
+    }) {
         return Err(Errno::EBADF);
     }
     let flags = crate::files::kiocb_rw_flags(file, transfer.rw_flags)?;

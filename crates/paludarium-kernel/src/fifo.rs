@@ -34,10 +34,12 @@ impl Fifo {
     }
     /// Whether an open description reads (`reading`) or writes it.
     fn has(&mut self, reading: bool) -> bool {
-        self.live().iter().any(|d| match d.flags() & 3 {
-            0 => reading,
-            1 => !reading,
-            _ => true,
+        self.live().iter().any(|d| {
+            if reading {
+                d.opened_to_read()
+            } else {
+                d.opened_to_write()
+            }
         })
     }
 }

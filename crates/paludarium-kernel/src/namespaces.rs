@@ -1263,14 +1263,14 @@ impl FileHandle for NamespaceFile {
         Some(self)
     }
     fn read(&self, _: &mut [u8]) -> Result<usize, Errno> {
-        Err(if self.flags() & 3 == 1 {
+        Err(if !self.opened_to_read() {
             Errno::EBADF
         } else {
             Errno::EINVAL
         })
     }
     fn write(&self, _: &[u8]) -> Result<usize, Errno> {
-        Err(if self.flags() & 3 == 0 {
+        Err(if !self.opened_to_write() {
             Errno::EBADF
         } else {
             Errno::EINVAL

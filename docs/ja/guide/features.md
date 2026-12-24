@@ -757,6 +757,13 @@ master の動作を確かめており、本物のカーネルとは比べてい�
   モードは何も求めず（`EISDIR`、`EROFS`、`ETXTBSY`、`EACCES` になりません）、`O_CREAT` と
   `O_TRUNC` は何もしません。
 
+- アクセスモード 3（`O_WRONLY | O_RDWR`）は、Linux と同じく、開くときに読み込みと書き込みの
+  両方の許可を求め、開いたディスクリプターにはどちらも許しません。読み込み、書き込み、
+  `splice`、`copy_file_range`、`flock`、レコードロックは `EBADF`、`mmap` は `EACCES`、
+  `ftruncate` は `EINVAL` です。`fstat`、`lseek`、`ioctl`、`fchmod`、リースは使えます。
+  ファイルの書き手には数えないのでそのファイルは実行でき、マウントの書き手にも数えないので
+  マウントは読み込み専用にできます。ディレクトリーは `EISDIR`、FIFO とパイプは `EINVAL` です。
+
 - `O_DIRECT` と `O_NOATIME` は、Linux の `open` と `F_SETFL` と同じく確かめます。
   `O_DIRECT` には、ディスクのファイルシステムか tmpfs の通常のファイル、またはパスで開き直した
   memfd が要ります（ディレクトリ、デバイス、FIFO、ソケット、匿名 inode、`/proc` のファイルは

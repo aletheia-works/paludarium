@@ -186,7 +186,7 @@ impl Contents {
 
 impl FileHandle for Contents {
     fn read(&self, buf: &mut [u8]) -> Result<usize, Errno> {
-        if self.flags() & 3 == 1 {
+        if !self.opened_to_read() {
             return Err(Errno::EBADF);
         }
         let _ends = self.ends.lock().unwrap_or_else(PoisonError::into_inner);
@@ -195,7 +195,7 @@ impl FileHandle for Contents {
         Ok(count)
     }
     fn write(&self, buf: &[u8]) -> Result<usize, Errno> {
-        if self.flags() & 3 == 0 {
+        if !self.opened_to_write() {
             return Err(Errno::EBADF);
         }
         let _ends = self.ends.lock().unwrap_or_else(PoisonError::into_inner);
@@ -291,7 +291,7 @@ impl FileHandle for Contents {
         self.write_from(self.size()?, buf)
     }
     fn write_at_unappended(&self, offset: u64, buf: &[u8]) -> Result<usize, Errno> {
-        if self.flags() & 3 == 0 {
+        if !self.opened_to_write() {
             return Err(Errno::EBADF);
         }
         self.write_from(offset, buf)

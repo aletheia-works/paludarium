@@ -1122,6 +1122,8 @@ mod linux {
         open_emptypath_chroot => ("open-emptypath-chroot", "open-emptypath-chroot", root, latest),
         // Only master has O_EMPTYPATH, for openat, openat2 and io_uring's opens.
         open_emptypath_latest => ("open-emptypath", "open-emptypath-latest", latest),
+        // Mounts, and becomes a user of its own.
+        open_mode_3 => ("open-mode-3", "open-mode-3", root),
         // Mounts in mount namespaces of its own, which needs CAP_SYS_ADMIN.
         own_mount => ("own-mount", "own-mount", root),
         // Its events of the kernel and of CPUs need CAP_PERFMON.

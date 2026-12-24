@@ -1613,10 +1613,10 @@ pub(crate) fn descriptors_stat() -> FileStat {
 pub(crate) fn link_stat(flags: u32) -> FileStat {
     let mut mode = 0o120_000;
     let opened = flags & crate::files::O_PATH == 0;
-    if opened && flags & 3 != 1 {
+    if opened && paludarium_host::fs::lets_read(flags) {
         mode |= 0o500;
     }
-    if opened && flags & 3 != 0 {
+    if opened && paludarium_host::fs::lets_write(flags) {
         mode |= 0o300;
     }
     FileStat {
@@ -2991,7 +2991,7 @@ impl PagemapFile {
             status: crate::files::StatusFlags::opened(flags),
             memory,
             access: flags & 3,
-            writable: flags & 3 != 0,
+            writable: paludarium_host::fs::lets_write(flags),
             position: Mutex::new(0),
             owner,
         }
@@ -3112,8 +3112,8 @@ impl MemFile {
             status: crate::files::StatusFlags::opened(flags),
             memory,
             access: flags & 3,
-            readable: flags & 3 != 1,
-            writable: flags & 3 != 0,
+            readable: paludarium_host::fs::lets_read(flags),
+            writable: paludarium_host::fs::lets_write(flags),
             position: Mutex::new(0),
             owner,
         }
@@ -3266,8 +3266,8 @@ impl ClearRefsFile {
             status: crate::files::StatusFlags::opened(flags),
             memory,
             access: flags & 3,
-            readable: flags & 3 != 1,
-            writable: flags & 3 != 0,
+            readable: paludarium_host::fs::lets_read(flags),
+            writable: paludarium_host::fs::lets_write(flags),
             owner,
         }
     }

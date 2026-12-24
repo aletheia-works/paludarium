@@ -887,6 +887,14 @@ kernel.
   (`build_open_how`): an access mode asks nothing (no `EISDIR`, `EROFS`,
   `ETXTBSY` or `EACCES`), and `O_CREAT` and `O_TRUNC` do nothing.
 
+- The access mode 3 (`O_WRONLY | O_RDWR`) asks for the permission to read and
+  to write at the open, as on Linux, and then lets the descriptor do neither:
+  reads, writes, `splice`, `copy_file_range`, `flock` and record locks are
+  `EBADF`, `mmap` is `EACCES` and `ftruncate` `EINVAL`, while `fstat`, `lseek`,
+  `ioctl`, `fchmod` and leases work. It is no writer of its file, which may
+  run, or of its mount, which may become read-only. A directory is `EISDIR`
+  and a FIFO or pipe `EINVAL`.
+
 - `O_DIRECT` and `O_NOATIME` are checked as Linux's `open` and `F_SETFL`
   check them. `O_DIRECT` needs a regular file of a disk file system or
   tmpfs, or a memfd opened again by a path (`EINVAL` for a directory, a

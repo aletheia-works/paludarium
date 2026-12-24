@@ -67,7 +67,7 @@ impl FileHandle for MemFile {
     }
     fn read(&self, b: &mut [u8]) -> Result<usize, Errno> {
         let mut s = lock(&self.state);
-        if s.1 & 3 == 1 {
+        if !paludarium_host::fs::lets_read(s.1) {
             return Err(Errno::EBADF);
         }
         let n = lock(&self.node);
@@ -93,7 +93,7 @@ impl FileHandle for MemFile {
     }
     fn write(&self, b: &[u8]) -> Result<usize, Errno> {
         let mut s = lock(&self.state);
-        if s.1 & 3 == 0 {
+        if !paludarium_host::fs::lets_write(s.1) {
             return Err(Errno::EBADF);
         }
         let mut n = lock(&self.node);
@@ -141,7 +141,7 @@ impl FileHandle for MemFile {
         Ok(lock(&self.node).stat(self.inode))
     }
     fn write_back(&self, offset: u64, b: &[u8]) -> Result<(), Errno> {
-        if lock(&self.state).1 & 3 == 0 {
+        if !self.opened_to_write() {
             return Err(Errno::EBADF);
         }
         let mut n = lock(&self.node);
@@ -158,7 +158,7 @@ impl FileHandle for MemFile {
         Ok(())
     }
     fn zero_range(&self, offset: u64, len: u64) -> Result<(), Errno> {
-        if lock(&self.state).1 & 3 == 0 {
+        if !self.opened_to_write() {
             return Err(Errno::EBADF);
         }
         let mut n = lock(&self.node);
@@ -214,7 +214,7 @@ impl FileHandle for MemFile {
         contents.fault(offset, Vma { order, advised })
     }
     fn truncate(&self, size: u64) -> Result<(), Errno> {
-        if self.flags() & 3 == 0 {
+        if !self.opened_to_write() {
             return Err(Errno::EINVAL);
         }
         let mut n = lock(&self.node);
@@ -306,7 +306,7 @@ impl MemFile {
         appends: bool,
     ) -> Result<usize, Errno> {
         let s = lock(&self.state);
-        if s.1 & 3 == 0 {
+        if !paludarium_host::fs::lets_write(s.1) {
             return Err(Errno::EBADF);
         }
         let mut n = lock(&self.node);

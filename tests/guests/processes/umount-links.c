@@ -142,7 +142,10 @@ static int as_program(const char *path) {
     umount2(path, MNT_DETACH);
     need(unshare(CLONE_NEWNS), "unshare");
     printf(" elsewhere bind=%d", bound("/proc/self/exe", target));
-    printf(" umount=%d\n", failed(umount2("/proc/self/exe", MNT_DETACH)));
+    printf(" umount=%d", failed(umount2("/proc/self/exe", MNT_DETACH)));
+    printf(" pivot_root=%d", failed(syscall(SYS_pivot_root, exe, exe)));
+    printf(" tree=%d", failed(syscall(428, AT_FDCWD, exe, 1)));
+    printf(" a name in it=%d\n", failed(umount2("/proc/self/exe/x", MNT_DETACH)));
     unlink(gone);
     unlink(path);
     unlink(target);
@@ -405,6 +408,169 @@ static void past_the_links(void) {
     need(rmdir(to), "onto");
 }
 
+/* Starts what follows in a child of its own. */
+static pid_t started(void) {
+    fflush(stdout);
+    pid_t child = fork();
+    need(child, "fork");
+    return child;
+}
+static void ended(void) {
+    fflush(stdout);
+    _exit(0);
+}
+/* By a proc file system in the root of a process with its own, and by a
+   relative path from outside of that root. */
+static void under_a_root(void) {
+    char root[80], path[96];
+    static const char *links[] = {"/proc/self/cwd", "/proc/self/cwd/.", "/proc/thread-self/cwd", "/link",
+                                  "/proc/self/cwd/below"};
+    snprintf(root, sizeof root, "%s/root", base);
+    need(mkdir(root, 0755), "root");
+    snprintf(path, sizeof path, "%s/proc", root);
+    need(mkdir(path, 0755), "proc");
+    need(mount("proc", path, "proc", 0, NULL), "mount proc");
+    snprintf(path, sizeof path, "%s/link", root);
+    need(symlink("/proc/self/cwd", path), "link");
+    snprintf(path, sizeof path, "%s/to", root);
+    need(mkdir(path, 0755), "to");
+    snprintf(path, sizeof path, "%s/m", root);
+    need(mkdir(path, 0755), "m");
+    for (int i = 0; i < 5; i++) {
+        need(mount("none", path, "tmpfs", 0, NULL), "tmpfs");
+        if (started() == 0) {
+            need(chroot(root), "chroot");
+            need(chdir("/m"), "chdir");
+            need(mkdir("below", 0755), "below");
+            printf("under a root %s: bind=%d", links[i], bound(links[i], "/to"));
+            printf(" umount=%d", failed(umount2(links[i], MNT_DETACH)));
+            printf(" again=%d\n", failed(umount2(links[i], MNT_DETACH)));
+            ended();
+        }
+        wait(NULL);
+        away(path);
+        snprintf(path, sizeof path, "%s/to", root);
+        away(path);
+        snprintf(path, sizeof path, "%s/m", root);
+    }
+    mounted();
+    if (started() == 0) {
+        int fd = open(point, O_RDONLY);
+        need(fd, "open");
+        need(chdir("/proc/self"), "chdir");
+        need(chroot(root), "chroot");
+        snprintf(path, sizeof path, "fd/%d", fd);
+        printf("outside the root: bind=%d", bound(path, "/to"));
+        printf(" bound=%d", failed(umount2("/to", MNT_DETACH)));
+        printf(" nofollow=%d", failed(umount2(path, UMOUNT_NOFOLLOW)));
+        printf(" umount=%d", failed(umount2(path, MNT_DETACH)));
+        printf(" again=%d\n", failed(umount2(path, MNT_DETACH)));
+        ended();
+    }
+    wait(NULL);
+    printf("  left=%d\n", mounts(point));
+    away(point);
+    snprintf(path, sizeof path, "%s/link", root);
+    unlink(path);
+    snprintf(path, sizeof path, "%s/proc", root);
+    away(path);
+    rmdir(path);
+    snprintf(path, sizeof path, "%s/to", root);
+    rmdir(path);
+    snprintf(path, sizeof path, "%s/m", root);
+    rmdir(path);
+    need(rmdir(root), "root");
+}
+/* Names past a link: symbolic links with a slash at their ends, the directory
+   of descriptors, files where a directory is asked for, and a proc file
+   system of another PID namespace. */
+static void names_past_a_link(void) {
+    char to[80], second[80], path[96], c;
+    snprintf(to, sizeof to, "%s/onto", base);
+    need(mkdir(to, 0755), "onto");
+    snprintf(second, sizeof second, "%s/second", base);
+    need(mkdir(second, 0755), "second");
+    mounted();
+    need(chdir(point), "chdir");
+    write_file("f", "text");
+    need(symlink("f/", "l"), "l");
+    need(symlink("below/", "d"), "d");
+    need(symlink("l", "ll"), "ll");
+    printf("slash: file=%d", bound("/proc/self/cwd/l", file));
+    printf(" through=%d", bound("/proc/self/cwd/ll", file));
+    printf(" directory=%d", bound("/proc/self/cwd/d", to));
+    printf(" umount=%d\n", failed(umount2("/proc/self/cwd/l", MNT_DETACH)));
+    away(file);
+    away(to);
+
+    need(chdir("/"), "chdir");
+    away(to);
+    away(point);
+
+    pid_t child = holder(0, 0);
+    if (started() == 0) {
+        static const char *in[] = {"fd/.", "fd/..", "fd/../cwd", "fdinfo/.", "ns/.", "cwd"};
+        snprintf(path, sizeof path, "/proc/%d", child);
+        need(chdir(path), "chdir");
+        lower(1234, 0);
+        for (int i = 0; i < 6; i++) {
+            snprintf(path, sizeof path, "/proc/self/cwd/%s", in[i]);
+            printf("another's %s: umount=%d", in[i], failed(umount2(path, UMOUNT_NOFOLLOW)));
+            printf(" bind=%d\n", bound(path, to));
+            umount2(to, MNT_DETACH);
+        }
+        ended();
+    }
+    wait(NULL);
+    let_go(child);
+    away(to);
+    away(point);
+
+    if (started() == 0) {
+        int f = open(file, O_RDONLY), d = open(base, O_RDONLY);
+        need(unshare(CLONE_NEWNS), "unshare");
+        for (int i = 0; i < 2; i++) {
+            snprintf(path, sizeof path, "/proc/self/fd/%d", i ? d : f);
+            printf("pivot_root to %s elsewhere=%d", i ? "a directory" : "a file",
+                   failed(syscall(SYS_pivot_root, path, path)));
+            printf(" as put_old=%d\n", failed(syscall(SYS_pivot_root, "/", path)));
+        }
+        ended();
+    }
+    wait(NULL);
+
+    mounted();
+    need(pipe(go), "pipe");
+    need(pipe(done), "pipe");
+    pid_t first = started();
+    if (first == 0) {
+        need(unshare(CLONE_NEWPID), "unshare");
+        child = started();
+        if (child == 0) {
+            need(mount("proc", to, "proc", 0, NULL), "mount proc");
+            need(chdir(point), "chdir");
+            if (write(done[1], "x", 1) != 1 || read(go[0], &c, 1) != 1) _exit(1);
+            _exit(0);
+        }
+        waitpid(child, NULL, 0);
+        _exit(0);
+    }
+    if (read(done[0], &c, 1) != 1) exit(1);
+    snprintf(path, sizeof path, "%s/1", to);
+    need(chdir(path), "chdir");
+    printf("its own numbers: nofollow=%d", failed(umount2("cwd", UMOUNT_NOFOLLOW)));
+    printf(" below=%d", bound("cwd/below", second));
+    printf(" plain=%d", failed(umount2("cwd", 0)));
+    printf(" detach=%d", failed(umount2("cwd", MNT_DETACH)));
+    printf(" left=%d\n", mounts(point));
+    need(chdir("/"), "chdir");
+    let_go(first);
+    away(second);
+    away(to);
+    away(point);
+    need(rmdir(second), "second");
+    need(rmdir(to), "onto");
+}
 int main(int argc, char **argv) {
     if (argc == 3 && !strcmp(argv[1], "as-program")) return as_program(argv[2]);
     char below[80], name[64];
@@ -649,6 +815,8 @@ int main(int argc, char **argv) {
 
     on_the_way();
     past_the_links();
+    under_a_root();
+    names_past_a_link();
 
     unlink(link_);
     unlink(file);

@@ -2189,6 +2189,18 @@ still follow 7.0 and are moving to master
   `fspick` through a link of `/proc` into another mount namespace
   (`/proc/PID/cwd`) is `EINVAL`, where Linux gives a context of that mount's
   superblock; this is being implemented.
+  Five more differences of the calls that change mounts are being
+  implemented. From a working directory outside of the process's root, a path
+  that goes on after a link of `/proc` to a file outside of it too (`fd/3/.`)
+  is `ENOENT`, where Linux finds the file, and `UMOUNT_NOFOLLOW` with a slash
+  after the link (`fd/3/`) still takes the link itself. After a `cwd` link to
+  a directory that a mount covers, names are those of the covering mount,
+  where Linux's are the directory's. By a path without a link of `/proc`, a
+  symbolic link whose text ends in a slash may lead to a file, where Linux
+  gives `ENOTDIR`. By such a path too, `.` and `..` in another process's `fd`
+  and `fdinfo` ask for no permission to look in them, where Linux gives
+  `EACCES`. And `open_tree` with `OPEN_TREE_CLONE` of a process's `exe` is
+  `ENOENT` once the program's file is removed, where Linux copies its mount.
   The differential test of `FSMOUNT_NAMESPACE`, new in Linux master, runs on
   the latest kernel alone ([The latest
   kernel](../design/quality#the-latest-kernel)). Unique mount IDs and

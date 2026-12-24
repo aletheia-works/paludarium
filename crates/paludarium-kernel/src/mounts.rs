@@ -1093,7 +1093,18 @@ fn move_mount(
 /// which the kernel generates, are no mounts to take part (`EINVAL`).
 fn pivot_root(c: &mut Context<'_>, new: u64, put_old: u64) -> Result<u64, Errno> {
     let new = crate::files::mount_directory(c, new)?;
-    let put_old = crate::files::mount_directory(c, put_old)?;
+    // One of another namespace is refused after a new root on the mount that
+    // is the root already.
+    let put_old = crate::files::mount_directory(c, put_old).map_err(|e| {
+        let namespaced = c.files.namespaced();
+        let mount = |path: &[u8]| namespaced.target(path).ok().map(|at| at.id);
+        let new = new.as_deref().and_then(mount);
+        if e == Errno::EINVAL && new.is_some() && new == mount(&c.files.root()) {
+            Errno(16) // EBUSY
+        } else {
+            e
+        }
+    })?;
     let namespaces = c.group.namespaces(c.tid);
     if !may_mount(c, &namespaces.mnt) || c.process.credentials.landlock.handles_fs() {
         return Err(Errno::EPERM);

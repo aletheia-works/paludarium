@@ -32,6 +32,9 @@ enum Link {
     Unnamed,
     /// By its text, as any symbolic link.
     Text(Vec<u8>),
+    /// To a program's file whose name is removed, of the caller's mount
+    /// namespace or, with true, of another.
+    Removed(bool),
     /// To a file of the kernel's own that is on no mount to change.
     Other,
 }
@@ -79,35 +82,37 @@ struct Walk<'a, 'b> {
 /// link of `/proc` on the way jumps to a file ([`self`]): its path in the
 /// caller's mount namespace, resolved but for a last link that is not
 /// followed. A file in another namespace is no mount's of the caller's
-/// ([`crate::mounts::refused_elsewhere`]). None for any other path.
+/// ([`crate::mounts::refused_elsewhere`]), but `ENOTDIR` first for one that
+/// is no directory where a `directory` is asked for. None for any other
+/// path.
 pub(super) fn led(
     c: &Context<'_>,
     dir: u64,
     raw: &[u8],
-    follow: bool,
+    (follow, directory): (bool, bool),
 ) -> Result<Option<Vec<u8>>, Errno> {
-    walked(c, dir, raw, follow).0
+    walked(c, dir, raw, (follow, directory)).0
 }
 /// Whether `raw` from `dir` ends at the `exe` link of a process whose
 /// program is removed: a file still, which is no mount's root.
 pub(super) fn to_removed(c: &Context<'_>, dir: u64, raw: &[u8], follow: bool) -> bool {
-    walked(c, dir, raw, follow).1
+    walked(c, dir, raw, (follow, false)).1
 }
 /// [`led`], with [`to_removed`].
 fn walked(
     c: &Context<'_>,
     dir: u64,
     raw: &[u8],
-    follow: bool,
+    (follow, directory): (bool, bool),
 ) -> (Result<Option<Vec<u8>>, Errno>, bool) {
-    // Under a root of its own, `/proc` is whatever that root holds.
-    if raw.is_empty() || raw.first() == Some(&b'/') && c.files.root() != b"/" {
+    if raw.is_empty() {
         return (Ok(None), false);
     }
     let start = if raw.first() == Some(&b'/') {
         Ok(c.files.root())
     } else {
-        c.files.path(dir, b".".to_vec())
+        // Its place on the mount that shows it, whose view the walk takes.
+        c.files.named(dir, b".".to_vec())
     };
     let Ok(start) = start.and_then(|start| paludarium_vfs::normalize_path(&start)) else {
         return (Ok(None), false);
@@ -125,7 +130,7 @@ fn walked(
         removed: false,
     };
     walk.settle();
-    let ended = walk.go(raw, follow);
+    let ended = walk.go(raw, follow, directory);
     if !walk.jumped {
         return (Ok(None), false);
     }
@@ -175,9 +180,11 @@ impl Walk<'_, '_> {
         }
     }
     /// Walks `raw`: the walk is then where it leads, or this gives the path
-    /// of a descriptor's link whose file no path names.
-    fn go(&mut self, raw: &[u8], follow: bool) -> Result<Option<Vec<u8>>, Errno> {
-        let directory = raw.ends_with(b"/");
+    /// of a descriptor's link whose file no path names. It ends at a
+    /// `directory`, or fails, as after a slash at the end of `raw` or of a
+    /// last link's text.
+    fn go(&mut self, raw: &[u8], follow: bool, directory: bool) -> Result<Option<Vec<u8>>, Errno> {
+        let mut directory = directory || raw.ends_with(b"/");
         let follow = follow || directory;
         let mut pending: Vec<Vec<u8>> = names(raw).collect();
         let mut links = 0;
@@ -216,19 +223,23 @@ impl Walk<'_, '_> {
                     return Err(ELOOP);
                 }
                 let file = made.file.clone();
-                let link = self.generated_link();
-                // A name after it is one in a file.
-                if self.removed && (directory || !pending.is_empty()) {
-                    self.removed = false;
-                    return Err(Errno::ENOTDIR);
-                }
-                match link? {
+                match self.generated_link()? {
                     Link::File(path, namespace) => {
                         self.jump(path, namespace)?;
                         continue;
                     }
                     Link::Unnamed if pending.is_empty() && !directory => return Ok(Some(file)),
                     Link::Unnamed => return Err(Errno::ENOTDIR),
+                    Link::Removed(_) if directory || !pending.is_empty() => {
+                        return Err(Errno::ENOTDIR);
+                    }
+                    Link::Removed(true) => {
+                        return Err(crate::mounts::refused_elsewhere(self.c));
+                    }
+                    Link::Removed(false) => {
+                        self.removed = true;
+                        return Err(Errno::ENOENT);
+                    }
                     Link::Other if pending.is_empty() => continue,
                     Link::Other => return Err(Errno::ENOTDIR),
                     Link::Text(text) => text,
@@ -246,6 +257,7 @@ impl Walk<'_, '_> {
             } else {
                 self.up();
             }
+            directory |= pending.is_empty() && text.ends_with(b"/");
             pending.extend(names(&text));
         }
         // What a slash follows is a directory; one elsewhere is there too.
@@ -283,13 +295,27 @@ impl Walk<'_, '_> {
         })?;
         Ok(found.ok_or(Errno::ENOENT)?.0)
     }
-    /// `may_lookup` of the directory the walk is at. The `fd` directory of
-    /// a process asks for itself, as its links do ([`tasks::check`]).
+    /// `may_lookup` of the directory the walk is at, of status `stat`. A
+    /// process's `fd` and `fdinfo` ask for more or less than their modes.
     fn search(&self, stat: &FileStat) -> Result<(), Errno> {
-        if self.made.as_ref().is_some_and(|m| m.file.ends_with(b"/fd")) {
-            return Ok(());
-        }
-        permission(&self.c.process.credentials, stat, MAY_EXEC)
+        let c = self.c;
+        let plain = || permission(&c.process.credentials, stat, MAY_EXEC);
+        let Some(made) = &self.made else {
+            return plain();
+        };
+        crate::proc_mounts::viewing(made.view.clone(), || {
+            match super::task_path(c, &made.file) {
+                Some(at) if at.entry == TaskEntry::Descriptors => {
+                    tasks::descriptors_permission(c, &tasks::find(c, &at)?, MAY_EXEC)
+                }
+                Some(at) if at.entry == TaskEntry::DescriptorInfos => {
+                    tasks::check(c, &tasks::find(c, &at)?, at.entry)
+                }
+                // The caller's own, which no such path is.
+                None if made.file.ends_with(b"/fd") => Ok(()),
+                _ => plain(),
+            }
+        })
     }
     /// `may_follow_link` of the last link, `link` in the directory `parent`
     /// (`fs.protected_symlinks`).
@@ -376,7 +402,7 @@ impl Walk<'_, '_> {
             }
             Some(OwnEntry::Exe) => {
                 self.jumped = true;
-                return self.program(&c.group.program());
+                return Ok(self.program(&c.group.program()));
             }
             Some(OwnEntry::Descriptor(n)) => {
                 let d = c.files.descriptor(u64::from(n));
@@ -399,7 +425,7 @@ impl Walk<'_, '_> {
                 let task = tasks::find(c, &at)?;
                 tasks::check(c, &task, at.entry)?;
                 if at.entry == TaskEntry::Exe {
-                    return self.program(&tasks::program(&task).ok_or(Errno::ENOENT)?);
+                    return Ok(self.program(&tasks::program(&task).ok_or(Errno::ENOENT)?));
                 }
                 let path = tasks::link(&task, at.entry).ok_or(Errno::ENOENT)??;
                 let mounts = tasks::namespace(&task, crate::namespaces::Entry::Mnt);
@@ -429,19 +455,11 @@ impl Walk<'_, '_> {
         self.jumped = true;
         Ok(Link::File(path, namespace))
     }
-    /// Where the `exe` link of a process that runs `program` leads: `ENOENT`
-    /// once that name is removed.
-    fn program(&mut self, program: &crate::program_name::ProgramName) -> Result<Link, Errno> {
+    /// Where the `exe` link of a process that runs `program` leads.
+    fn program(&self, program: &crate::program_name::ProgramName) -> Link {
         match program.followed() {
-            Some((path, namespace)) => Ok(Link::File(path, namespace)),
-            // Removed or not, a file of another namespace is refused first.
-            None if program.namespace().is_some_and(|of| of != self.own) => {
-                Err(crate::mounts::refused_elsewhere(self.c))
-            }
-            None => {
-                self.removed = true;
-                Err(Errno::ENOENT)
-            }
+            Some((path, namespace)) => Link::File(path, namespace),
+            None => Link::Removed(program.namespace().is_some_and(|of| of != self.own)),
         }
     }
 }

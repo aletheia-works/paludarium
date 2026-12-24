@@ -4212,7 +4212,9 @@ kernel.
   a time, with the same checks, and `read` from the descriptor gives the
   message Linux logs for each one it refused (`e tmpfs: Bad value for
   'size'`, `e tmpfs: Unknown parameter 'x'`, ...), oldest first, then
-  `ENODATA`. `FSCONFIG_CMD_CREATE` makes the superblock (`CAP_SYS_ADMIN`
+  `ENODATA`. The type's name starts it, `devtmpfs` for `/dev`; a context of
+  `fsopen("devtmpfs")` gives only that of a parameter it does not know, as
+  on Linux 7.4. `FSCONFIG_CMD_CREATE` makes the superblock (`CAP_SYS_ADMIN`
   over the user namespace, `EPERM`), after which the context takes no
   parameter (`EBUSY`); a proc file system's user namespace is the one that
   owns the caller's PID namespace, and its options are those `mount` takes

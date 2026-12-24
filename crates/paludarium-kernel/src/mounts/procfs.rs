@@ -132,7 +132,7 @@ impl Procfs {
             }
             b"pidns" if reconfigure => Err(Refused {
                 errno: Errno(16),
-                message: "proc: cannot reconfigure pidns for existing procfs".into(),
+                ..Refused::plain("proc: cannot reconfigure pidns for existing procfs".into())
             }),
             b"pidns" => Err(Errno::EOPNOTSUPP.into()),
             // vfs_parse_fs_param_source.

@@ -1,5 +1,6 @@
 /* Files and mounts of /proc and /dev by way of symbolic links elsewhere:
-   opens with O_CREAT or to write, then remounts, with the mounts its own. */
+   opens with O_CREAT or to write, then remounts, with the mounts its own, and
+   what the contexts of /dev say. */
 #define _GNU_SOURCE
 /* How an open goes, and what it gives. */
 #include <fcntl.h>
@@ -18,6 +19,8 @@
 #include <stdio.h>
 /* mkdir and chmod */
 #include <sys/stat.h>
+/* The file system contexts. */
+#include <sys/syscall.h>
 /* mkdtemp */
 #include <stdlib.h>
 
@@ -25,6 +28,7 @@ static const char *const places[][2] = {
     {"/dev/pts", "ptmx"},  {"/dev/pts", "none"},  {"/dev", "null"},       {"/dev", "pts"},
     {"/dev", "fd"},        {"/proc", "uptime"},   {"/proc", "none"},      {"/proc", "self"},
     {"/proc/self", "comm"}, {"/proc/self/cwd", "file"}, {"/proc/sys/kernel", "none"},
+    {"/dev", "shm"},
 };
 #define PLACES (sizeof places / sizeof *places)
 
@@ -105,6 +109,32 @@ static int order(const char *directory) {
     return status ? 11 : 0;
 }
 
+/* What a context of /dev says of a parameter, its type's name first: one
+   that picks the mount, and one of its type. A context that is not to be had
+   says nothing. */
+enum { SET_FLAG = 0, SET_STRING = 1, CREATE = 6, RECONFIGURE = 7 };
+static void context(const char *from, const char *const given[2]) {
+    int picks = *from == '/';
+    long fd = picks ? syscall(SYS_fspick, AT_FDCWD, from, 0) : syscall(SYS_fsopen, from, 0);
+    int got = error(fd);
+    int set = error(syscall(SYS_fsconfig, fd, given[1] ? SET_STRING : SET_FLAG, given[0], given[1], 0));
+    int done = error(syscall(SYS_fsconfig, fd, picks ? RECONFIGURE : CREATE, NULL, NULL, 0));
+    printf("  %s %s: %d %d %d\n", from, given[0], got, set, done);
+    char said[256];
+    ssize_t length;
+    while ((length = read((int)fd, said, sizeof said)) > 0) printf("    %.*s", (int)length, said);
+    close((int)fd);
+}
+static void contexts(void) {
+    static const char *const given[][2] = {
+        {"bogus", "1"}, {"mode", "9"}, {"uid", "x"}, {"inode64", "1"}, {"noswap", NULL},
+    };
+    for (size_t at = 0; at < sizeof given / sizeof *given; at++) {
+        context("/dev", given[at]);
+        context("devtmpfs", given[at]);
+    }
+}
+
 int main(void) {
     static const char *const mounts[] = {"/dev/pts", "/dev", "/proc"};
     char directory[] = "/tmp/links-XXXXXX";
@@ -123,6 +153,8 @@ int main(void) {
     each(opens);
     printf("remounts\n");
     each(remounts);
+    printf("contexts\n");
+    contexts();
     printf("read-only\n");
     symlink("/dev/pts", "link");
     printf("  link: %d\n", error(mount(NULL, "link", NULL, MS_REMOUNT | MS_BIND | MS_RDONLY, NULL)));

@@ -587,6 +587,66 @@ fn fsmount_gives_a_namespace_of_the_new_mount() {
     assert_eq!(e.write_file("/new", "x"), 2);
 }
 
+/// What a context says of a parameter refused starts with its type's name:
+/// `devtmpfs` for `/dev`, whose parser is a tmpfs's. One `fsopen` gives of
+/// devtmpfs tells only of a parameter no one knows, and a number of a user or
+/// a group that is none is told of twice. The lines are Linux 7.4's.
+#[test]
+fn a_context_says_the_name_of_its_type() {
+    let mut e = Env::new();
+    let given = [
+        ("bogus", Some("1")),
+        ("mode", Some("9")),
+        ("inode64", Some("1")),
+        ("uid", Some("x")),
+        ("noswap", None),
+    ];
+    for at in ["/dev", "devtmpfs", "/dev/shm", "/dev/pts"] {
+        e.print(&format!("{at}\n"));
+        for (key, value) in given {
+            let picked = at.starts_with('/');
+            let fd = if picked {
+                e.fspick(at, 0)
+            } else {
+                let kind = e.put(at);
+                e.call(FSOPEN, [kind, 0, 0, 0, 0, 0])
+            };
+            assert!(fd >= 0, "{at}: {fd}");
+            let set = e.fsconfig(fd, u64::from(value.is_some()), Some(key), value);
+            let applied = e.fsconfig(fd, if picked { 7 } else { 6 }, None, None);
+            e.print(&format!(" {key} {set} {applied}"));
+            e.messages(fd);
+            e.close(fd);
+        }
+    }
+    let expected = r#"/dev
+ bogus -22 0 "e devtmpfs: Unknown parameter 'bogus'" end=61
+ mode -22 0 "e devtmpfs: Bad value for 'mode'" end=61
+ inode64 -22 0 "e devtmpfs: Unexpected value for 'inode64'" end=61
+ uid -22 0 "e devtmpfs: Bad value for 'uid'" "e devtmpfs: Bad value for 'uid'" end=61
+ noswap 0 -22 "e devtmpfs: Cannot disable swap on remount" end=61
+devtmpfs
+ bogus -22 0 "e devtmpfs: Unknown parameter 'bogus'" end=61
+ mode -22 0 end=61
+ inode64 -22 0 end=61
+ uid -22 0 end=61
+ noswap 0 -22 end=61
+/dev/shm
+ bogus -22 0 "e tmpfs: Unknown parameter 'bogus'" end=61
+ mode -22 0 "e tmpfs: Bad value for 'mode'" end=61
+ inode64 -22 0 "e tmpfs: Unexpected value for 'inode64'" end=61
+ uid -22 0 "e tmpfs: Bad value for 'uid'" "e tmpfs: Bad value for 'uid'" end=61
+ noswap 0 -22 "e tmpfs: Cannot disable swap on remount" end=61
+/dev/pts
+ bogus -22 0 "e devpts: Unknown parameter 'bogus'" end=61
+ mode -22 0 "e devpts: Bad value for 'mode'" end=61
+ inode64 -22 0 "e devpts: Unknown parameter 'inode64'" end=61
+ uid -22 0 "e devpts: Bad value for 'uid'" "e devpts: Bad value for 'uid'" end=61
+ noswap -22 0 "e devpts: Unknown parameter 'noswap'" end=61
+"#;
+    assert_eq!(e.out, expected, "{}", e.out);
+}
+
 /// A read-only `FSMOUNT_NAMESPACE` of a devtmpfs makes no name in its root:
 /// each call that would is `EROFS`, as Linux's `mnt_want_write` gives.
 #[test]

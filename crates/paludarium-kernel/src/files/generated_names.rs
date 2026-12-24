@@ -758,6 +758,10 @@ pub(crate) fn open_create(c: &Context<'_>, raw: &[u8], p: &[u8], flags: u32) -> 
         if let Some((stat, ..)) = found {
             return Ok(there(&stat));
         }
+        // `/dev/shm`, whose directory the mount on it holds.
+        if mount_point(c, &name) {
+            return Ok(there(&c.files.fs().metadata(&name.path, true)?));
+        }
         if name.holder == Holder::Proc {
             return Err(Errno::ENOENT);
         }

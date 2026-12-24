@@ -1,6 +1,6 @@
 //! A remount of the devpts file system: the options it takes, and what it
 //! leaves those it does not name at.
-use super::{Refused, Tmpfs, Value};
+use super::{Logged, Refused, Tmpfs, Value};
 use crate::pty::{MAX_TERMINALS, MountOptions};
 use crate::syscalls::Context;
 use crate::users::Ids;
@@ -40,8 +40,12 @@ impl Devpts {
         };
         match key {
             b"uid" | b"gid" => {
+                // Both the check of a number and that of an ID tell of it.
                 let Ok(id) = crate::kstrto::uint(text, 0) else {
-                    return bad();
+                    return Err(Refused {
+                        logged: Logged::OwnTwice,
+                        ..Refused::plain(format!("Bad value for '{name}'"))
+                    });
                 };
                 let (ids, of) = if key == b"uid" {
                     (Ids::User, &mut self.options.uid)

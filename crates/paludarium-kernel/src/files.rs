@@ -12949,7 +12949,8 @@ pub(crate) fn open_with(
 }
 /// Where an `O_CREAT` open of `raw` from `dir`, at `p`, goes on when a
 /// symbolic link on the way, or the last one with `follow`, leads into
-/// `/proc` or `/dev` ([`through_generated_links`]): none for any other path,
+/// `/proc` or `/dev` ([`through_generated_links`]), or to `/dev/shm`: none for
+/// any other path,
 /// with whether the walk found that no file is there. A name with a trailing
 /// slash keeps it and is not followed, as the open refuses it first.
 fn creating_through_link(
@@ -12974,12 +12975,14 @@ fn creating_through_link(
     // One walk tells for nearly every path. It fails at a link to a file of
     // the kernel's, and ends in `/proc` or `/dev` where the file system has
     // the directories they are mounted on.
-    if let Some((end, there)) = fs.walk_end(name, follow)
-        && !Generated::of(&end).mounted()
-    {
-        return Ok((None, !there && !slash));
-    }
-    let reached = through_generated_links(c, name, follow);
+    let reached = match fs.walk_end(name, follow) {
+        // The directory a tmpfs is mounted on is `/dev`'s, by its own path.
+        Some((end, _)) if end == b"/dev/shm" && end != name => Ok(Some(end)),
+        Some((end, there)) if !Generated::of(&end).mounted() => {
+            return Ok((None, !there && !slash));
+        }
+        _ => through_generated_links(c, name, follow),
+    };
     if matches!(reached, Ok(None)) {
         return Ok((None, false));
     }

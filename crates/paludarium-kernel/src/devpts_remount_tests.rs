@@ -487,6 +487,7 @@ fn a_link_to_what_the_kernel_makes_creates_as_its_path_does() {
         ("/dev", "null"),
         ("/dev", "pts"),
         ("/dev", "fd"),
+        ("/dev", "shm"),
         ("/proc", "uptime"),
         ("/proc", "new"),
         ("/proc", "self"),
@@ -550,6 +551,32 @@ fn a_link_to_what_the_kernel_makes_creates_as_its_path_does() {
         }
     }
     assert!(wrong.is_empty(), "{}\n{}", wrong.len(), wrong.join("\n"));
+}
+/// An open of `/dev/shm`, on which a tmpfs is mounted, with `O_CREAT` finds
+/// a directory, on a writable and on a read-only `/dev`, whoever opens it.
+#[test]
+fn a_mount_in_dev_is_a_directory_to_an_open_that_creates() {
+    const EXCL: u64 = 0o200;
+    let mut e = Env::new();
+    for flags in [MS_NOSUID, MS_NOSUID | MS_RDONLY] {
+        assert_eq!(remount(&mut e, "/dev", flags, ""), 0);
+        for user in [0, 1000] {
+            e.t.state.credentials.fsuid = user;
+            for (how, expected) in [
+                (0o100, EISDIR),
+                (RDWR_NOCTTY | 0o100, EISDIR),
+                (RDWR_NOCTTY | 0o1100, EISDIR),
+                (RDWR_NOCTTY | 0o100 | EXCL, EEXIST),
+            ] {
+                assert_eq!(
+                    e.on(OPEN, "/dev/shm", [how, 0o600]),
+                    expected,
+                    "{flags} {user} {how:o}"
+                );
+            }
+            e.t.state.credentials.fsuid = 0;
+        }
+    }
 }
 /// `O_CREAT | O_EXCL` of a symbolic link to a name that is not there is
 /// `EEXIST`, whatever the mount the link leads to.

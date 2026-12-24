@@ -15,9 +15,9 @@ use super::devptsfs::{self, Devpts};
 use super::procfs::{self, Procfs};
 use super::sysfs::{self, Sysfs};
 use super::{
-    AT_FDCWD, CAP_SYS_ADMIN, MS_RDONLY, MS_RMT_MASK, O_CLOEXEC, O_NOFOLLOW, O_PATH, Refused, Tmpfs,
-    Value, built_tmpfs, common_flag, may_mount, outcome, over_superblock, reconfigure_superblock,
-    user_string,
+    AT_FDCWD, CAP_SYS_ADMIN, Logged, MS_RDONLY, MS_RMT_MASK, O_CLOEXEC, O_NOFOLLOW, O_PATH,
+    Refused, Tmpfs, Value, built_tmpfs, common_flag, may_mount, outcome, over_superblock,
+    reconfigure_superblock, user_string,
 };
 use crate::syscalls::{Context, Outcome};
 
@@ -165,12 +165,29 @@ impl FsContext {
 }
 impl State {
     /// `logfc`: `e <message>\n`, the oldest going once there are
-    /// [`LOG_SIZE`].
-    fn log(&mut self, refused: &Refused) {
-        if refused.message.is_empty() {
-            return;
+    /// [`LOG_SIZE`], of a context of the type `kind`.
+    fn log(&mut self, kind: &str, refused: &Refused) {
+        let of_devtmpfs = matches!(
+            self.purpose,
+            Purpose::Mount {
+                options: Options::Dev(_),
+                ..
+            }
+        );
+        let times = match refused.logged {
+            _ if refused.message.is_empty() => 0,
+            // devtmpfs passes its options on to a context of its own, whose
+            // log nothing reads.
+            Logged::Own | Logged::OwnTwice if of_devtmpfs => 0,
+            Logged::OwnTwice => 2,
+            Logged::Whole | Logged::Named | Logged::Own => 1,
+        };
+        for _ in 0..times {
+            match refused.logged {
+                Logged::Whole => self.say('e', &refused.message),
+                _ => self.say('e', &format!("{kind}: {}", refused.message)),
+            }
         }
-        self.say('e', &refused.message);
     }
     /// Logs `message` at `level`: `e` for an error, `w` for a warning.
     fn say(&mut self, level: char, message: &str) {
@@ -544,7 +561,7 @@ fn fsconfig(c: &mut Context<'_>, a: [u64; 6]) -> Result<u64, Errno> {
                     Ok(0)
                 }
                 Err(refused) => {
-                    state.log(&refused);
+                    state.log(kind, &refused);
                     Err(refused.errno)
                 }
             }
@@ -619,7 +636,8 @@ fn create(c: &Context<'_>, state: &mut State, exclusive: bool) -> Result<u64, Er
         }
         Err(refused) => {
             state.phase = Phase::Failed;
-            state.log(&refused);
+            // Only a devtmpfs's says anything here, to no one.
+            state.log(super::DEVTMPFS, &refused);
             Err(refused.errno)
         }
     }
@@ -667,7 +685,7 @@ fn reconfigure(c: &Context<'_>, state: &mut State) -> Result<u64, Errno> {
             Ok(0)
         }
         Err(refused) => {
-            state.log(&refused);
+            state.log(found.kind, &refused);
             state.phase = Phase::Failed;
             Err(refused.errno)
         }
@@ -768,10 +786,7 @@ fn fsmount(c: &mut Context<'_>, fd: u64, flags: u64, attrs: u64) -> Result<u64, 
     if let Some(kind) = kind
         && let Err(errno) = super::revealing(c, kind, mount_flags)
     {
-        state.log(&Refused {
-            errno,
-            message: "VFS: Mount too revealing".into(),
-        });
+        state.say('e', "VFS: Mount too revealing");
         return Err(errno);
     }
     let Purpose::Mount { made, .. } = &mut state.purpose else {

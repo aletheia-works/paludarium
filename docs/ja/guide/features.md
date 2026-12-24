@@ -3542,7 +3542,9 @@ io_uring に登録した personality と、ワーカーに渡した要求も資�
   ほかのファイルなら `EINVAL`）を確かめます。`mount` が受け取るパラメーターを 1 つずつ
   同じ確認で受け取り、断ったものごとに Linux が記録するメッセージを、ディスクリプタの
   `read` が古い順に返し（`e tmpfs: Bad value for 'size'`、`e tmpfs: Unknown parameter
-  'x'` など）、なくなると `ENODATA` です。`FSCONFIG_CMD_CREATE` はスーパーブロックを
+  'x'` など）、なくなると `ENODATA` です。メッセージは型の名前で始まり、`/dev` では
+  `devtmpfs` です。`fsopen("devtmpfs")` のコンテキストが返すのは、知らないパラメーターの
+  メッセージだけです（Linux 7.4 と同じ）。`FSCONFIG_CMD_CREATE` はスーパーブロックを
   作り（ユーザー名前空間に対する `CAP_SYS_ADMIN`、`EPERM`）、そのあとコンテキストは
   パラメーターを受け取りません（`EBUSY`）。proc ファイルシステムのユーザー名前空間は
   呼び出し元の PID 名前空間を持つものです。そのオプションは `mount` が proc に受け取るもの

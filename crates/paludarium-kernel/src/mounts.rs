@@ -1291,7 +1291,7 @@ fn reconfigure_superblock(
     requested: u64,
     flags: Option<u32>,
 ) -> Result<(), Refused> {
-    let mut message = String::new();
+    let mut said = None;
     let common = |old: u64| common_flags(old & !mask | requested & mask);
     c.files
         .namespaced()
@@ -1301,8 +1301,9 @@ fn reconfigure_superblock(
                 // names root adds use none of them.
                 if found.kind == DEVTMPFS {
                     devtmpfs_reconfigured(c, asked).map_err(|refused| {
-                        message = refused.message;
-                        refused.errno
+                        let errno = refused.errno;
+                        said = Some(refused);
+                        errno
                     })?;
                     return Ok(None);
                 }
@@ -1320,8 +1321,9 @@ fn reconfigure_superblock(
                     let new = proc
                         .applied(proc_super.options(), true)
                         .map_err(|refused| {
-                            message = refused.message;
-                            refused.errno
+                            let errno = refused.errno;
+                            said = Some(refused);
+                            errno
                         })?;
                     proc_super.set_options(new);
                 }
@@ -1332,12 +1334,13 @@ fn reconfigure_superblock(
                 return Ok(None);
             };
             let new = old.reconfigured(asked, used, files).map_err(|refused| {
-                message = refused.message;
-                refused.errno
+                let errno = refused.errno;
+                said = Some(refused);
+                errno
             })?;
             Ok(Some(new.settings()))
         })
-        .map_err(|errno| Refused { errno, message })
+        .map_err(|errno| said.unwrap_or_else(|| errno.into()))
 }
 
 /// `mount_too_revealing` for a new mount of type `kind` (proc or sysfs)
@@ -1406,19 +1409,33 @@ impl<'a> Value<'a> {
     }
 }
 /// A parameter or a change refused: its errno, and the message Linux logs
-/// in the file system context, which `fsconfig`'s descriptor reads back
-/// (`invalf`, or `invalfc` with the type's name before it), without the
-/// level and the newline; empty for none.
+/// in the file system context, which `fsconfig`'s descriptor reads back,
+/// without the level and the newline; empty for none.
 #[derive(Debug)]
 struct Refused {
     errno: Errno,
     message: String,
+    logged: Logged,
+}
+/// How the message of a [`Refused`] is logged.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Logged {
+    /// As it is (`invalf`).
+    Whole,
+    /// After the name of the context's type, by the context itself.
+    Named,
+    /// After that name, by tmpfs's own parser or reconfiguration, whose log
+    /// a context `fsopen` gives of devtmpfs does not show.
+    Own,
+    /// The same, by two checks of the one value.
+    OwnTwice,
 }
 impl From<Errno> for Refused {
     fn from(errno: Errno) -> Self {
         Self {
             errno,
             message: String::new(),
+            logged: Logged::Whole,
         }
     }
 }
@@ -1428,15 +1445,20 @@ impl From<Refused> for Errno {
     }
 }
 impl Refused {
-    /// `invalfc` of tmpfs: `EINVAL`, the message after `tmpfs: `.
+    /// `invalfc` of tmpfs: `EINVAL`, the message after the type's name,
+    /// `tmpfs` or `devtmpfs`.
     fn tmpfs(message: String) -> Self {
-        Self::plain(format!("tmpfs: {message}"))
+        Self {
+            logged: Logged::Own,
+            ..Self::plain(message)
+        }
     }
     /// `invalf`: `EINVAL`, the message as it is.
     fn plain(message: String) -> Self {
         Self {
             errno: Errno::EINVAL,
             message,
+            logged: Logged::Whole,
         }
     }
 }
@@ -1640,7 +1662,12 @@ impl Tmpfs {
                 } else {
                     crate::users::Ids::Group
                 };
-                let text = string()?;
+                // Both the check of a number and that of an ID tell of it.
+                let bad = || Refused {
+                    logged: Logged::OwnTwice,
+                    ..bad()
+                };
+                let text = string().map_err(|_| bad())?;
                 let id = kstrto::uint(&text, 0).map_err(|_| bad())?;
                 // `fs_param_is_uid`'s make_kuid in the caller's namespace,
                 // whose mapping `shmem_parse_one` then needs.
@@ -1739,7 +1766,12 @@ impl Tmpfs {
                 }
                 self.source = Some(value.to_vec());
             }
-            _ => return Err(Refused::plain(format!("tmpfs: Unknown parameter '{name}'"))),
+            _ => {
+                return Err(Refused {
+                    logged: Logged::Named,
+                    ..Refused::plain(format!("Unknown parameter '{name}'"))
+                });
+            }
         }
         Ok(())
     }

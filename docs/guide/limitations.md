@@ -584,6 +584,12 @@ still follow 7.0 and are moving to master
   path (080434cbb0). Unit tests cover them. The differential tests compare
   `O_EMPTYPATH`, for `openat`, `openat2` and `io_uring`'s opens, on the
   latest kernel only; `OPENAT2_REGULAR` only unit tests cover.
+- **Errors an `open` tells before `EMFILE`**: with no descriptor free, a descriptor that is not open, an empty path, a path through a link in
+  `/proc/self/fd` (or `/dev/fd`) that leads to no directory and `openat2`
+  with a flag that limits its walk tell their own error, where Linux tells
+  `EMFILE` before it looks any path up. By such a link `O_CREAT |
+  O_DIRECTORY` also tells the link's error, where Linux gives `EINVAL` (both
+  in progress).
 - **`O_TMPFILE` in a host directory**: on a Windows host an `open` with
   `O_TMPFILE` in a directory mounted from the host is `EOPNOTSUPP`, as no
   unnamed file is made there; Linux makes one on most disk file systems. A

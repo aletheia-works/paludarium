@@ -92,8 +92,9 @@ around it, and touching one that does not fit ends the process the same way.
 An `execve` fails with `ENOMEM` when the new program's stack does not fit, or
 when it runs from a descriptor a file larger than the limit, which it reads
 whole; a program that does not fit at all fails with `invalid-program`. The bytes
-waiting in `AF_UNIX`, UDP and `AF_MCTP` sockets count too, and a send that does
-not fit ends its process the same way (for `AF_MCTP` it fails with `ENOMEM`).
+waiting in `AF_UNIX`, UDP, `AF_MCTP` and `AF_NETLINK` sockets count too, and a
+send that does not fit ends its process the same way (for `AF_MCTP` and
+`AF_NETLINK` it fails with `ENOMEM`).
 File contents and the buffers of pipes and of other sockets are not counted.
 
 `network.allow` lists the destinations the guest may reach over TCP and the

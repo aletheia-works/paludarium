@@ -172,8 +172,7 @@ impl NetlinkSocket {
             (CTRL_CMD_GETPOLICY, true) => {
                 let tb = parse(attributes, POLICY_POLICY, true)?;
                 let messages = policies(&tb, header.seq, port)?;
-                self.deliver(s, 0, 0, messages);
-                s.done = Some(done(header.seq, port));
+                self.start_dump(s, vec![messages], done(header.seq, port));
                 Ok(true)
             }
             _ => Err(EOPNOTSUPP),

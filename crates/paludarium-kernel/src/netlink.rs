@@ -46,6 +46,7 @@ use crate::inet::Network;
 use crate::inet::Target as ReadTarget;
 use crate::interface::MctpRoute;
 use crate::netdev::{LOOPBACK_INDEX, LOOPBACK_OIF};
+use crate::socket_memory::HeldBytes;
 use crate::sockets::Timeout;
 use crate::syscalls::Context;
 use paludarium_host::{FileHandle, FileStat};
@@ -546,6 +547,8 @@ struct Datagram {
     /// another ([`nsid`]).
     nsid: Option<i32>,
     credentials: ScmCredentials,
+    /// What it takes of the memory limit while it waits.
+    _held: HeldBytes,
 }
 
 #[derive(Default)]
@@ -875,12 +878,12 @@ impl NetlinkSocket {
     /// next receive and holds the socket congested until it is emptied,
     /// unless the socket has `NETLINK_NO_ENOBUFS`.
     fn deliver(&self, s: &mut State, from: u32, group: u32, bytes: Vec<u8>) {
-        self.offer(s, (from, group, bytes), true, None);
+        self.offer(s, (from, group, bytes), None);
     }
     /// [`Self::deliver`] of a notification of the namespace this one's
     /// numbers `nsid`.
     fn deliver_from_peer(&self, s: &mut State, group: u32, bytes: Vec<u8>, nsid: i32) {
-        self.offer(s, (0, group, bytes), true, Some(nsid));
+        self.offer(s, (0, group, bytes), Some(nsid));
     }
     /// Gives this socket, a member of their groups, the notifications
     /// filling an answer told, before the answer, as Linux's
@@ -897,62 +900,94 @@ impl NetlinkSocket {
         }
         told
     }
-    /// Queues a part of a dump, as `netlink_dump` does without looking at
-    /// congestion: one that finds the receive buffer full is dropped, with
-    /// `ENOBUFS` for the next receive.
-    fn deliver_dump(&self, s: &mut State, bytes: Vec<u8>) {
-        self.offer(s, (0, 0, bytes), false, None);
-    }
-    fn offer(
-        &self,
-        s: &mut State,
-        (from, group, bytes): (u32, u32, Vec<u8>),
-        overrun: bool,
-        nsid: Option<i32>,
-    ) {
+    /// Queues the next part of the dump that is going on, or its end, as
+    /// `netlink_dump` does without looking at congestion. One that finds the
+    /// receive buffer full gives `ENOBUFS` to the next receive, and goes
+    /// after a later one. One the memory limit has no room for is left, as
+    /// it was, for the receive that takes what is queued, which makes some;
+    /// with nothing queued it ends the dump with `ENOBUFS`, for the reader
+    /// to ask again: what is left of it would hold memory that is not there.
+    fn go_on(&self, s: &mut State) {
+        // One of a page's worth goes where there is no memory for more.
+        let fits = |room| {
+            let part = dump_part(s, room);
+            let held = self.hub.hold(crate::skb::truesize(part.len))?;
+            Some((part, held))
+        };
         let full = Self::full(s);
-        if overrun && (full || s.congested) {
-            if !s.congested && !s.no_enobufs {
-                s.congested = true;
-                s.error = Some(ENOBUFS);
-            }
-        } else if full {
+        let part = (!full)
+            .then(|| fits(s.longest_read.max(LEAST_DUMP_PART)).or_else(|| fits(LEAST_DUMP_PART)))
+            .flatten();
+        if full {
+            s.error = Some(ENOBUFS);
+        } else if let Some((part, held)) = part {
+            let bytes = part.take(s);
+            Self::push(s, (0, 0), bytes, None, ScmCredentials::default(), held);
+        } else if s.queue.is_empty() {
+            s.rest = VecDeque::new();
+            s.done = None;
             s.error = Some(ENOBUFS);
         } else {
-            Self::push(s, from, group, bytes, nsid, ScmCredentials::default());
+            return;
         }
         s.arrivals += 1;
         self.hub.changed();
     }
-    /// Queues a datagram another socket sends, and says whether it did:
-    /// one that finds the receive buffer full or the socket congested is
-    /// left to its sender, which waits or gives `EAGAIN`, and changes
-    /// nothing here (`netlink_attachskb` with a user socket).
+    fn offer(&self, s: &mut State, (from, group, bytes): (u32, u32, Vec<u8>), nsid: Option<i32>) {
+        let held = self.hub.hold(crate::skb::truesize(bytes.len()));
+        match held {
+            Some(held) if !Self::full(s) && !s.congested => Self::push(
+                s,
+                (from, group),
+                bytes,
+                nsid,
+                ScmCredentials::default(),
+                held,
+            ),
+            // One the memory limit alone refused, with nothing queued, holds
+            // up none after it: no receive would empty the queue again.
+            _ if !s.congested && !s.no_enobufs => {
+                s.congested = !s.queue.is_empty() || Self::full(s);
+                s.error = Some(ENOBUFS);
+            }
+            _ => {}
+        }
+        s.arrivals += 1;
+        self.hub.changed();
+    }
+    /// Queues a datagram another socket sends: one that finds the receive
+    /// buffer full or the socket congested is left to its sender, which
+    /// waits or gives `EAGAIN`, and changes nothing here
+    /// (`netlink_attachskb` with a user socket). One the memory limit has no
+    /// room for is `ENOMEM` at once: no receive here need make any, so its
+    /// sender could wait for ever.
     fn offer_from_user(
         &self,
         s: &mut State,
         (from, group): (u32, u32),
         bytes: &[u8],
         credentials: ScmCredentials,
-    ) -> bool {
+    ) -> Result<(), Errno> {
         if Self::full(s) || s.congested {
-            return false;
+            return Err(Errno::EAGAIN);
         }
-        Self::push(s, from, group, bytes.to_vec(), None, credentials);
+        let size = crate::skb::truesize(bytes.len());
+        let held = self.hub.hold(size).ok_or(Errno::ENOMEM)?;
+        Self::push(s, (from, group), bytes.to_vec(), None, credentials, held);
         s.arrivals += 1;
         self.hub.changed();
-        true
+        Ok(())
     }
     fn full(s: &State) -> bool {
         s.queued + s.charged >= usize::try_from(s.receive_buffer).unwrap_or(0)
     }
     fn push(
         s: &mut State,
-        from: u32,
-        group: u32,
+        (from, group): (u32, u32),
         bytes: Vec<u8>,
         nsid: Option<i32>,
         credentials: ScmCredentials,
+        held: HeldBytes,
     ) {
         let size = bytes.len();
         s.queued += size;
@@ -963,6 +998,7 @@ impl NetlinkSocket {
             size,
             nsid,
             credentials,
+            _held: held,
         });
     }
     /// Charges a kernel buffer of `truesize` bytes held for a later send to
@@ -1002,6 +1038,7 @@ impl NetlinkSocket {
             size: truesize,
             nsid: None,
             credentials: ScmCredentials::default(),
+            _held: HeldBytes::default(),
         });
         s.arrivals += 1;
         self.hub.changed();
@@ -1112,9 +1149,7 @@ impl NetlinkSocket {
             // `netlink_attachskb` from a user socket: no room, or a
             // congested socket, is `EAGAIN` for the sender to wait on, and
             // only the kernel's own messages overrun a socket.
-            if !target.offer_from_user(&mut t, (port, group), bytes, sender.credentials) {
-                return Err(Errno::EAGAIN);
-            }
+            target.offer_from_user(&mut t, (port, group), bytes, sender.credentials)?;
             return Ok(bytes.len());
         }
         let mut notices = Vec::new();
@@ -1908,19 +1943,17 @@ impl NetlinkSocket {
         if !peek {
             let size = first.size;
             s.queue.pop_front();
+            paludarium_host::net::fit(&mut s.queue);
             s.queued -= size;
             // A `mq_notify` waiting for room looks again
             // (`netlink_rcv_wake`).
             self.hub.changed();
         }
         s.longest_read = s.longest_read.max(asked).min(MOST_DUMP_PART);
-        if s.queued <= usize::try_from(s.receive_buffer / 2).unwrap_or(0) {
-            if !s.rest.is_empty() {
-                let part = dump_part(s);
-                self.deliver_dump(s, part);
-            } else if let Some(done) = s.done.take() {
-                self.deliver_dump(s, done);
-            }
+        if s.queued + s.charged <= usize::try_from(s.receive_buffer / 2).unwrap_or(0)
+            && (!s.rest.is_empty() || s.done.is_some())
+        {
+            self.go_on(s);
         }
         Ok(got)
     }
@@ -1933,15 +1966,10 @@ impl NetlinkSocket {
     /// [`Self::start_dump`], with `done` after the last message when
     /// `joined` and its part has room for it.
     fn start_dump_as(&self, s: &mut State, messages: Vec<Vec<u8>>, done: Vec<u8>, joined: bool) {
-        if messages.is_empty() {
-            self.deliver_dump(s, done);
-            return;
-        }
         s.rest = messages.into();
         s.done = Some(done);
         s.joined = joined;
-        let part = dump_part(s);
-        self.deliver_dump(s, part);
+        self.go_on(s);
     }
 }
 
@@ -2053,31 +2081,57 @@ impl FileHandle for NetlinkSocket {
     }
 }
 
-/// The least and the most one part of a dump takes: a page's worth
+/// The least and the most one part of a dump takes, between which it is as
+/// long as the longest receive: a page's worth
 /// (`NLMSG_GOODSIZE`) and 32 KiB, each less the `skb_shared_info` x86-64
 /// Linux takes of it (`SKB_WITH_OVERHEAD`).
 const LEAST_DUMP_PART: usize = 4096 - 320;
 const MOST_DUMP_PART: usize = 32768 - 320;
+/// The next part of a dump.
+struct DumpPart {
+    /// How many of the messages left it takes.
+    messages: usize,
+    /// Whether the dump's `NLMSG_DONE` goes in it, which ends the dump.
+    ends: bool,
+    /// Its bytes.
+    len: usize,
+}
+impl DumpPart {
+    /// Takes it out of what is left of the dump.
+    fn take(self, s: &mut State) -> Vec<u8> {
+        let mut bytes = Vec::with_capacity(self.len);
+        for message in s.rest.drain(..self.messages) {
+            bytes.extend(message);
+        }
+        if self.ends {
+            bytes.extend(s.done.take().unwrap_or_default());
+        }
+        bytes
+    }
+}
 /// The next part of a dump, as `netlink_dump` fills one: as many of the
-/// messages left as its size takes, the longest receive's but no less than
-/// a page's, and at least one; then, for a dump whose `NLMSG_DONE` is
-/// joined to it, that, when it was the last and there is room left.
-fn dump_part(s: &mut State) -> Vec<u8> {
-    let room = s.longest_read.max(LEAST_DUMP_PART);
-    let mut part = Vec::new();
-    while let Some(next) = s.rest.front() {
-        if !part.is_empty() && part.len() + next.len() > room {
+/// messages left as `room` bytes take, and at least one; then, for a dump
+/// whose `NLMSG_DONE` is joined to it, that, when it was the last and there
+/// is room left. With no message left it is the `NLMSG_DONE`.
+fn dump_part(s: &State, room: usize) -> DumpPart {
+    let (mut messages, mut len) = (0, 0);
+    for next in &s.rest {
+        if messages > 0 && len + next.len() > room {
             break;
         }
-        part.extend(s.rest.pop_front().unwrap_or_default());
+        messages += 1;
+        len += next.len();
     }
-    if s.joined
-        && s.rest.is_empty()
-        && let Some(done) = s.done.take_if(|done| part.len() + done.len() <= room)
-    {
-        part.extend(done);
+    let done = s.done.as_ref().map_or(0, Vec::len);
+    let ends = messages == s.rest.len() && (messages == 0 || s.joined && len + done <= room);
+    if ends {
+        len += done;
     }
-    part
+    DumpPart {
+        messages,
+        ends,
+        len,
+    }
 }
 /// A message's `nlmsghdr`.
 struct Header {
@@ -8705,22 +8759,27 @@ mod tests {
         assert_eq!(six(&[(RTA_SRC, &other[..4])]), Err(Errno::EINVAL));
     }
 
+    /// Takes the next part of `room` bytes: how long it is.
+    fn next_part(s: &mut State, room: usize) -> usize {
+        let part = dump_part(s, room);
+        let len = part.len;
+        assert_eq!(part.take(s).len(), len);
+        len
+    }
     #[test]
-    fn dumps_go_in_parts_as_large_as_the_longest_receive() {
+    fn dumps_go_in_parts_as_large_as_their_room() {
         let mut s = State {
             rest: (0..12).map(|_| vec![0; 1000]).collect(),
             ..State::default()
         };
-        // A page's worth first, then what the longest receive takes.
-        assert_eq!(dump_part(&mut s).len(), 3000);
-        s.longest_read = 8000;
-        assert_eq!(dump_part(&mut s).len(), 8000);
-        assert_eq!(dump_part(&mut s).len(), 1000);
+        // As many as there is room for.
+        assert_eq!(next_part(&mut s, LEAST_DUMP_PART), 3000);
+        assert_eq!(next_part(&mut s, 8000), 8000);
+        assert_eq!(next_part(&mut s, LEAST_DUMP_PART), 1000);
         // One too long for a part still goes, alone.
         s.rest = vec![vec![0; 5000], vec![0; 10]].into();
-        s.longest_read = 0;
-        assert_eq!(dump_part(&mut s).len(), 5000);
-        assert_eq!(dump_part(&mut s).len(), 10);
+        assert_eq!(next_part(&mut s, LEAST_DUMP_PART), 5000);
+        assert_eq!(next_part(&mut s, LEAST_DUMP_PART), 10);
         assert!(s.rest.is_empty());
     }
     #[test]
@@ -8732,18 +8791,18 @@ mod tests {
             joined: true,
             ..State::default()
         };
-        assert_eq!(dump_part(&mut s).len(), 3000);
-        assert_eq!(dump_part(&mut s).len(), 1000 + done.len());
+        assert_eq!(next_part(&mut s, LEAST_DUMP_PART), 3000);
+        assert_eq!(next_part(&mut s, LEAST_DUMP_PART), 1000 + done.len());
         assert!(s.done.is_none());
         // With no room left after the last, it waits for a part of its own.
         s.rest = (0..3).map(|_| vec![0; 1255]).collect();
         s.done = Some(done.clone());
-        assert_eq!(dump_part(&mut s).len(), 3 * 1255);
+        assert_eq!(next_part(&mut s, LEAST_DUMP_PART), 3 * 1255);
         assert_eq!(s.done, Some(done.clone()));
         // Not joined, it never goes with the messages.
         s.rest = vec![vec![0; 10]].into();
         s.joined = false;
-        assert_eq!(dump_part(&mut s).len(), 10);
+        assert_eq!(next_part(&mut s, LEAST_DUMP_PART), 10);
         assert_eq!(s.done, Some(done));
     }
     const RT_TABLE_LOCAL: u8 = 255;

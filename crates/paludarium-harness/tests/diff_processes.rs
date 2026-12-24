@@ -1078,6 +1078,12 @@ mod linux {
         net_dev_syn_lost => ("net-dev-syn-lost", "net-dev-tcp", root),
         // Makes network namespaces, and its checks depend on CAP_SYS_ADMIN.
         net_dev_tcp => ("net-dev-tcp", "net-dev-tcp", root),
+        // Makes a network namespace, which needs CAP_SYS_ADMIN.
+        netlink_dump_full => ("netlink-dump-full", "netlink-dump-full", root),
+        // Linux master sends a part of a dump whenever the receive buffer is
+        // not full, where the CI runners' older kernel gives ENOBUFS for one
+        // that does not fit beside what the buffer holds. As root, as the case above.
+        netlink_dump_full_latest => ("netlink-dump-full-latest", "netlink-dump-full", root, latest),
         // Makes network namespaces, and its checks depend on CAP_SYS_ADMIN.
         netlink_link_netns => ("netlink-link-netns", "netlink-options", root),
         // Makes network namespaces, and its checks depend on CAP_SYS_ADMIN.

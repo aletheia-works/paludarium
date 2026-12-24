@@ -2,8 +2,7 @@
 //! (`limits.memory`), as a cgroup counts them on Linux
 //! (`GFP_KERNEL_ACCOUNT` for `AF_UNIX`): the bytes a socket holds count
 //! from when they are queued until they are read or dropped, with what
-//! Linux's buffers take besides. The buffers of TCP and `AF_NETLINK` do not
-//! count yet.
+//! Linux's buffers take besides. The buffers of TCP do not count yet.
 //!
 //! A send that does not fit ends its process with `SIGKILL`, as a page that
 //! does not fit does, and Linux's OOM killer.

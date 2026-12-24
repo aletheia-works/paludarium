@@ -3110,6 +3110,13 @@ still follow 7.0 and are moving to master
   not fit beside what the buffer holds, so the differential tests compare
   this only on the latest kernel's job (`netlink-dump-full-latest`), and a
   unit test checks it.
+- **What fits in a netlink receive buffer**: an answer, a notification or
+  another socket's message is taken here whenever the receive buffer is not
+  full, and counts with its length. In Linux 7.4 an answer that does not fit
+  beside what `mq_notify` has reserved gives `ENOBUFS` though the buffer is
+  not full, as the `EBUSY` of a second dump does beside two reservations in
+  the least buffer. This is being implemented, and the differential test
+  leaves that row out.
 - **A netlink answer to another namespace's socket that is full**: an
   `RTM_GETADDR` of one IPv6 address with `IFA_TARGET_NETNSID` is answered to
   the socket of the same port in the namespace it names. Where that socket's

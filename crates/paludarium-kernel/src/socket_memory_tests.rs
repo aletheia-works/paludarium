@@ -590,6 +590,88 @@ fn a_dump_comes_or_its_reader_is_told_whatever_held_it_up() {
     }
 }
 
+/// What sends on a dump whose first part went beside `mq_notify`'s
+/// reservations, once the reader has it: whether its end then comes. A
+/// receive that leaves the buffer half empty does, reservations counted, and
+/// nothing else, nor is an error told, with NETLINK_NO_ENOBUFS or without,
+/// as measured on Linux 7.4 (netlink-dump-held-latest).
+#[test]
+fn a_dump_beside_reservations_goes_on_with_a_receive_that_leaves_half_the_buffer() {
+    const COOKIE: usize = 960;
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum Way {
+        Receive,
+        CookieRead,
+        Cancelled,
+        CancelledAndRead,
+        Grown,
+        GrownAndRead,
+    }
+    use Way::*;
+    let table = [
+        // Reservations, what happens, whether the end comes.
+        (1, Receive, true),
+        (2, Receive, false),
+        (2, CookieRead, true),
+        (2, Cancelled, false),
+        (2, CancelledAndRead, true),
+        (2, Grown, false),
+        (2, GrownAndRead, true),
+    ];
+    for (count, way, comes) in table {
+        for silent in [false, true] {
+            let what = format!("{count} {way:?} {silent}");
+            let mut f = network_fixture(&[]);
+            let fd = f.ret(41, [16, 3 | NONBLOCK, 0, 0, 0, 0]);
+            let mut name = [0; 12];
+            (name[0], name[4]) = (16, 77);
+            f.mem.write(GuestAddr(DATA + 0x100), &name).unwrap();
+            assert_eq!(f.ret(49, [fd, DATA + 0x100, 12, 0, 0, 0]), 0);
+            let option = |f: &mut Fixture, level, name, value: u32| {
+                let at = GuestAddr(DATA + 0x80);
+                f.mem.write(at, &value.to_le_bytes()).unwrap();
+                assert_eq!(f.ret(54, [fd, level, name, DATA + 0x80, 4, 0]), 0);
+            };
+            option(&mut f, 270, 5, silent.into());
+            let file = f.kernel.files.descriptor(fd).unwrap().file;
+            let socket = crate::netlink::of(&file).unwrap();
+            for _ in 0..count {
+                assert!(socket.charge(COOKIE));
+            }
+            // SO_RCVBUF, the least.
+            option(&mut f, 1, 8, 1);
+            let ask = |f: &mut Fixture| {
+                let len = netlink_request(f, DATA + 0x1000, 18, 0x301, 1, &[0; 16]);
+                assert_eq!(send(f, fd, len), len);
+            };
+            let message = |f: &mut Fixture| {
+                f.mem.write(GuestAddr(DATA + 0x100), &name).unwrap();
+                f.mem.write(GuestAddr(DATA + 0x1000), &[0; 32]).unwrap();
+                let sent = [fd, DATA + 0x1000, 32, 0, DATA + 0x100, 12];
+                assert_eq!(f.ret(SENDTO, sent), 32);
+            };
+            ask(&mut f);
+            // The one link's part.
+            assert!(receive_bytes(&mut f, fd, 0x1000, 0) as i64 > 0, "{what}");
+            match way {
+                Receive => {}
+                CookieRead => socket.attach(vec![0; 32], COOKIE),
+                Cancelled => socket.uncharge(COOKIE),
+                CancelledAndRead => {
+                    socket.uncharge(COOKIE);
+                    message(&mut f);
+                }
+                Grown => option(&mut f, 1, 8, 65536),
+                GrownAndRead => {
+                    option(&mut f, 1, 8, 65536);
+                    message(&mut f);
+                }
+            }
+            assert_eq!(ends(&mut f, fd), (comes, false), "{what}");
+        }
+    }
+}
+
 /// What a socket is given, for want of memory or of room in its receive
 /// buffer, with NETLINK_NO_ENOBUFS or not: whether the next receive of the
 /// socket it goes to tells of the loss, whether that of the one that asked

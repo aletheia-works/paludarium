@@ -4,7 +4,9 @@
    read, to a second dump asked for meanwhile, and to later dumps; and as the
    buffer grows instead, which leaves nothing to read. The generic families'
    dump too, and both with NETLINK_NO_ENOBUFS.
-   netlink-dump-full-latest has the one row an older kernel answers otherwise.
+   netlink-dump-full-latest has the one row an older kernel answers otherwise,
+   and netlink-dump-held-latest a dump whose first part went beside
+   reservations, with each thing that might send on the rest.
    In network and IPC namespaces of its own (so as root). */
 #define _GNU_SOURCE
 #include <errno.h>
@@ -65,7 +67,10 @@ static void given(const char *label) {
             memcpy(&length, buffer + at, 4);
             memcpy(&type, buffer + at + 4, 2);
             memcpy(&number, buffer + at + 16, 4);
-            if (length < 16) break;
+            if (length < 16) {
+                printf(" datagram");
+                break;
+            }
             if (type == 2 || type == 3)
                 printf(" %s=%d", type == 2 ? "error" : "done", number);
             else if (type != last)
@@ -84,9 +89,9 @@ static void done(const char *label, long r) {
 static void receive_buffer(int size) {
     done("SO_RCVBUF", result(setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &size, sizeof size)));
 }
-/* The receive buffer takes COUNT reservations, and then is the least there
-   is, which they fill. */
-static void fill(void) {
+/* The receive buffer takes `count` reservations, and then is the least there
+   is, which three of them fill. */
+static void reserve(int count) {
     static char cookie[32];
     struct {
         void *value;
@@ -94,7 +99,7 @@ static void fill(void) {
         char rest[48];
     } event = {cookie, fd, 2 /* SIGEV_THREAD */, {0}};
     receive_buffer(65536);
-    for (int i = 0; i < COUNT; i++) {
+    for (int i = 0; i < count; i++) {
         char name[32];
         snprintf(name, sizeof name, "netlink-dump-full-%d", i);
         queues[i] = (int)result(syscall(SYS_mq_open, name, O_RDWR | O_CREAT | O_EXCL, 0600, NULL));
@@ -104,6 +109,7 @@ static void fill(void) {
     }
     receive_buffer(1);
 }
+static void fill(void) { reserve(COUNT); }
 static void rows(void) {
     fill();
     ask("full");
@@ -156,12 +162,67 @@ static void other(int protocol, int no_enobufs) {
     given("again");
     close(fd);
 }
+/* What might send on a dump whose first part goes beside reservations that
+   stay, once the reader has it. */
+enum { RECEIVE, MESSAGE, NOTIFY_NULL, CLOSE, GROW, GROW_MESSAGE, SHRINK, ASK, WAYS };
+static const char *const ways[] = {
+    "receive", "a message comes", "mq_notify of NULL", "close",
+    "SO_RCVBUF", "SO_RCVBUF, then a datagram", "SO_RCVBUF again", "another dump",
+};
+static void datagram(void) {
+    static const char bytes[32] = {1};
+    unsigned name[3];
+    socklen_t length = sizeof name;
+    getsockname(fd, (struct sockaddr *)name, &length);
+    printf("datagram=%ld\n", result(sendto(fd, bytes, 32, MSG_DONTWAIT, (struct sockaddr *)name, length)));
+}
+static void held(int count, int way, int no_enobufs) {
+    int size = sizeof no_enobufs;
+    /* No call here should wait; one that does ends the guest. */
+    alarm(10);
+    printf("%d held, NETLINK_NO_ENOBUFS %d, %s\n", count, no_enobufs, ways[way]);
+    fd = socket(AF_NETLINK, SOCK_RAW, 0);
+    done("setsockopt", result(setsockopt(fd, 270, 5, &no_enobufs, size)));
+    reserve(count);
+    ask("held");
+    given("held");
+    for (int i = 0; i < count; i++) {
+        switch (way) {
+        case MESSAGE: done("mq_timedsend", result(syscall(SYS_mq_timedsend, queues[i], "x", 1, 0, NULL))); break;
+        case NOTIFY_NULL: done("mq_notify", result(syscall(SYS_mq_notify, queues[i], NULL))); break;
+        case CLOSE: close(queues[i]); break;
+        case GROW:
+        case GROW_MESSAGE: receive_buffer(65536); break;
+        case SHRINK: receive_buffer(1); break;
+        case ASK: ask("another"); break;
+        }
+        if (way == GROW_MESSAGE) datagram();
+        given(ways[way]);
+    }
+    if (way != CLOSE)
+        for (int i = 0; i < count; i++) close(queues[i]);
+    given("closed");
+    receive_buffer(65536);
+    ask("later");
+    given("later");
+    close(fd);
+    alarm(0);
+}
 int main(int argc, char **argv) {
     setvbuf(stdout, NULL, _IOLBF, 0);
     quiet = argc > 1 && !strcmp(argv[1], "netlink-dump-full-latest");
     done("unshare", result(unshare(CLONE_NEWNET | CLONE_NEWIPC)));
     fd = socket(AF_NETLINK, SOCK_RAW, 0);
-    if (quiet) one_left();
+    if (argc > 1 && !strcmp(argv[1], "netlink-dump-held-latest")) {
+        close(fd);
+        for (int count = 1; count <= 2; count++)
+            for (int way = 0; way < WAYS; way++) {
+                /* Linux 7.4 has no room beside two for the EBUSY, and
+                   paludarium queues it so far (limitations.md). */
+                if (count == 2 && way == ASK) continue;
+                for (int no_enobufs = 0; no_enobufs < 2; no_enobufs++) held(count, way, no_enobufs);
+            }
+    } else if (quiet) one_left();
     else {
         rows();
         /* RLIMIT_MSGQUEUE has no room for as many again. */

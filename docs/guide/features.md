@@ -4600,7 +4600,10 @@ kernel.
     with `NETLINK_NO_ENOBUFS` drops them with neither, and setting it
     ends a congestion. A dump's parts do not look at it: one that finds the
     buffer full comes after a later receive, with `ENOBUFS` for the next one
-    unless the socket has `NETLINK_NO_ENOBUFS`. A datagram from another socket that finds no
+    unless the socket has `NETLINK_NO_ENOBUFS`. The next part goes with a
+    receive that leaves at most half the buffer used, counting what
+    `mq_notify` has reserved in it: until then, as on Linux 7.4, a reader
+    waits without an error. A datagram from another socket that finds no
     room, or the socket congested, waits for room instead, or is `EAGAIN`
     with `MSG_DONTWAIT` or `O_NONBLOCK`, and overruns nothing.
   - **Requests:** the kernel, port 0, takes each message of a datagram as

@@ -16,8 +16,14 @@
 #include <sys/prctl.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
+#include <sys/sysmacros.h>
 #include <sys/wait.h>
 #include <unistd.h>
+
+/* Not in every libc's headers. */
+#ifndef STATX_ATTR_MOUNT_ROOT
+#define STATX_ATTR_MOUNT_ROOT 0x2000
+#endif
 
 static struct file { ino_t number; char path[PATH_MAX]; } seen[2000];
 static int count;
@@ -49,14 +55,18 @@ static void one(const char *path) {
     printf(", later %d\n", number(path, 0) == first);
 }
 
-/* What a listing gives against lstat, but for processes, which come and go. */
+/* What a listing gives against lstat, but for processes, which come and go, and
+   for what this machine has mounted something on (/proc/sys/fs/binfmt_misc often):
+   lstat gives the mount's root, on another file system. */
 static void listing(const char *directory, const char *parent) {
     DIR *d = opendir(directory);
     if (!d) {
         printf("%s: errno %d\n", directory, errno);
         return;
     }
-    int others = 0, twice = 0, from = count;
+    struct stat top = {0};
+    if (stat("/proc", &top)) printf("  no /proc\n");
+    int others = 0, twice = 0, elsewhere = 0, from = count;
     for (struct dirent *e; (e = readdir(d));) {
         const char *name = e->d_name;
         if (!strcmp(name, ".") || !strcmp(name, "..")) {
@@ -67,15 +77,20 @@ static void listing(const char *directory, const char *parent) {
         if (!strcmp(directory, "/proc") && *name >= '0' && *name <= '9') continue;
         struct file *file = &seen[count];
         snprintf(file->path, sizeof file->path, "%s/%s", directory, name);
-        file->number = number(file->path, AT_SYMLINK_NOFOLLOW);
+        struct statx x = {0};
+        int flags = AT_SYMLINK_NOFOLLOW | AT_NO_AUTOMOUNT;
         /* A file of /proc/sys/net without a network to show. */
-        if (!file->number && errno == ENOENT) continue;
+        if (statx(AT_FDCWD, file->path, flags, STATX_INO, &x) && errno == ENOENT) continue;
+        if (x.stx_attributes & STATX_ATTR_MOUNT_ROOT) continue;
+        file->number = number(file->path, AT_SYMLINK_NOFOLLOW);
+        elsewhere += x.stx_dev_major != major(top.st_dev) || x.stx_dev_minor != minor(top.st_dev);
         if (file->number != e->d_ino && !others++) printf("  not %s\n", file->path);
         for (int i = from; i < count; i++) twice += seen[i].number == file->number;
         if (count < 1999) count++;
     }
     closedir(d);
-    printf("%s: not as lstat %d, twice %d\n", directory, others, twice);
+    printf("%s: not as lstat %d, twice %d, on another device %d\n", directory, others, twice,
+           elsewhere);
 }
 
 static void pair(const char *what, const char *one, const char *other, int flags) {

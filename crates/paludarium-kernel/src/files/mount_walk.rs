@@ -35,6 +35,9 @@ enum Link {
     /// To a program's file whose name is removed, of the caller's mount
     /// namespace or, with true, of another.
     Removed(bool),
+    /// To a program's file on no mount of a namespace: a memfd, or a file on
+    /// a mount that was detached.
+    Unmounted,
     /// To a file of the kernel's own that is on no mount to change.
     Other,
 }
@@ -98,7 +101,7 @@ struct Walk<'a, 'b> {
     made: Option<Made>,
     /// Whether a link of `/proc` jumped to a file by now.
     jumped: bool,
-    /// Whether the last name's link led to a program that is removed.
+    /// Whether the last name's link led to a program that no path names.
     removed: bool,
 }
 
@@ -264,7 +267,7 @@ impl Walk<'_, '_> {
                     }
                     Link::Unnamed if pending.is_empty() && !directory => return Ok(Some(file)),
                     Link::Unnamed => return Err(Errno::ENOTDIR.into()),
-                    Link::Removed(_) if directory || !pending.is_empty() => {
+                    Link::Removed(_) | Link::Unmounted if directory || !pending.is_empty() => {
                         return Err(Errno::ENOTDIR.into());
                     }
                     Link::Removed(true) => {
@@ -273,6 +276,10 @@ impl Walk<'_, '_> {
                     Link::Removed(false) => {
                         self.removed = true;
                         return Err(Errno::ENOENT.into());
+                    }
+                    Link::Unmounted => {
+                        self.removed = true;
+                        return Err(Errno::EINVAL.into());
                     }
                     Link::Other if pending.is_empty() => continue,
                     Link::Other => return Err(Errno::ENOTDIR.into()),
@@ -489,8 +496,27 @@ impl Walk<'_, '_> {
         self.jumped = true;
         Ok(Link::File(path, namespace))
     }
-    /// Where the `exe` link of a process that runs `program` leads.
+    /// Where the `exe` link of a process that runs `program` leads. One in a
+    /// directory that a mount covers is told as a removed one: no path leads
+    /// to it. One that is itself mounted on is, as these calls go on to the
+    /// mount there.
     fn program(&self, program: &crate::program_name::ProgramName) -> Link {
+        if let Some(d) = program.descriptor() {
+            if super::on_no_mount(&d) {
+                return Link::Unmounted;
+            }
+            if d.mount_namespace == Some(self.own)
+                && matches!(
+                    super::descriptor_followed(self.c.files, d),
+                    Ok(super::Followed::File(_))
+                )
+                && !program
+                    .followed()
+                    .is_some_and(|(path, _)| self.fs.target(&path).is_ok_and(|at| at.root))
+            {
+                return Link::Removed(false);
+            }
+        }
         match program.followed() {
             Some((path, namespace)) => Link::File(path, namespace),
             None => Link::Removed(program.namespace().is_some_and(|of| of != self.own)),

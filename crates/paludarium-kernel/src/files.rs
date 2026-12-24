@@ -984,7 +984,7 @@ impl Files {
             return self.detach_root(&there, id, detach);
         }
         if now.boot {
-            return Err(Errno(16)); // EBUSY
+            return Err(EBUSY);
         }
         if detach {
             self.detach_on(&there, id, true)
@@ -1949,7 +1949,7 @@ impl Files {
         self.make_room(n)?;
         let reserved = self.reserved.lock().unwrap_or_else(PoisonError::into_inner);
         if reserved.contains(&n) {
-            return Err(Errno(16));
+            return Err(EBUSY);
         }
         Ok(fds.insert(n, d))
     }
@@ -12973,7 +12973,7 @@ mod files_tests {
         assert_eq!(f.allocate(d(&fs, b"/a"), 0, 1024), Ok(1));
         assert_eq!(f.reserve(2), Err(Errno::EMFILE));
         assert!(f.descriptor(0).is_err());
-        assert_eq!(f.replace(0, d(&fs, b"/b")).err(), Some(Errno(16)));
+        assert_eq!(f.replace(0, d(&fs, b"/b")).err(), Some(EBUSY));
         f.fill(0, d(&fs, b"/c"));
         assert_eq!(f.descriptor(0).unwrap().path, b"/c");
         // What was there is handed back to be closed.
@@ -13155,14 +13155,26 @@ pub(crate) fn opened_elsewhere(c: &Context<'_>, d: &Descriptor) -> bool {
     d.mount_namespace
         .is_some_and(|id| id != c.files.namespaced().table().namespace_id())
 }
-/// Whether `d`'s file is on one of the kernel's internal mounts other than
-/// nsfs, which `__do_loopback` copies none of (`EINVAL`).
+/// Whether `d`'s file is a memfd or on a mount that was detached.
+fn on_no_mount(d: &Descriptor) -> bool {
+    let memfd = |v: &dyn std::any::Any| v.is::<crate::memfd::Memfd>();
+    d.file.as_any().is_some_and(memfd) || on_detached_mount(d)
+}
+/// Whether `d`'s file is on a mount that was detached, not one of a tree
+/// `open_tree` or `fsmount` gave, which has files of its own to copy.
+fn on_detached_mount(d: &Descriptor) -> bool {
+    d.file.detached_name().is_some() && !d.path.starts_with(b"/\0")
+}
+/// Whether `d`'s file is on a mount that was detached, or on one of the
+/// kernel's internal mounts other than nsfs, which `__do_loopback` copies
+/// none of (`EINVAL`).
 pub(crate) fn on_uncopied_mount(c: &Context<'_>, d: &Descriptor) -> bool {
     let device = descriptor_device(c, d);
-    d.shown.is_none()
-        && Internal::ALL
-            .iter()
-            .any(|at| !matches!(at, Internal::Nsfs) && at.device() == device)
+    d.shown.is_none() && on_detached_mount(d)
+        || d.shown.is_none()
+            && Internal::ALL
+                .iter()
+                .any(|at| !matches!(at, Internal::Nsfs) && at.device() == device)
 }
 /// `open`, `creat` and `openat` of `raw` from `dir`, and `openat2` with its
 /// `RESOLVE_*` flags `resolve` ([`resolve_scoped`]).
@@ -13780,6 +13792,7 @@ fn open_gone(
         Ok(PathOnly::of(Arc::new(directory), flags))
     })())
 }
+const EBUSY: Errno = Errno(16);
 const EXDEV: Errno = Errno(18);
 const RESOLVE_NO_XDEV: u64 = 0x01;
 const RESOLVE_NO_MAGICLINKS: u64 = 0x02;
@@ -15018,6 +15031,12 @@ fn open_path(
                     | crate::proc::TaskEntry::MountsLink
             ) {
                 target = [&b"/proc/"[..], &target].concat();
+            } else if let Some(d) = linked_descriptor(c, p)? {
+                if flags & 0o300 == 0o300 {
+                    return Err(Errno::EEXIST);
+                }
+                let holder = tasks::holder(&task).ok_or(Errno::ENOENT)?;
+                return reopen_descriptor(c, &holder, d, flags, mode);
             } else {
                 return open_jumped(c, target, flags, mode);
             }
@@ -15105,6 +15124,13 @@ fn open_path(
         if let Some(target) = own_link(c, entry) {
             if flags & O_NOFOLLOW != 0 && flags & O_PATH == 0 {
                 return Err(Errno(40)); // ELOOP
+            }
+            if let Some(d) = linked_descriptor(c, p)? {
+                if flags & 0o300 == 0o300 {
+                    return Err(Errno::EEXIST);
+                }
+                let holder = Holder::of(c);
+                return reopen_descriptor(c, &holder, d, flags, mode);
             }
             return open_jumped(c, jumped_to(target)?, flags, mode);
         }
@@ -16240,8 +16266,9 @@ fn descriptor_shown(c: &Context<'_>, p: &[u8], follow: bool) -> Result<Option<Ve
     Ok(linked_descriptor(c, p)?.and_then(|d| d.shown))
 }
 /// The descriptor whose link in a process's `fd` directory `p` is, the
-/// caller's or that of another it may look at: `None` for any other path,
-/// and `ENOENT` for a descriptor that is not open, whose link is not there,
+/// caller's or that of another it may look at, or one of its program for its
+/// `exe` link, which leads to that file whatever its name leads to by now:
+/// `None` for any other path, and `ENOENT` for a descriptor that is not open, whose link is not there,
 /// and for every one of a leader that has ended, as a zombie's `fd` has none.
 fn linked_descriptor(c: &Context<'_>, p: &[u8]) -> Result<Option<Descriptor>, Errno> {
     let p = crate::devices::through_link(p).unwrap_or_else(|| p.to_vec());
@@ -16254,18 +16281,23 @@ fn linked_descriptor(c: &Context<'_>, p: &[u8]) -> Result<Option<Descriptor>, Er
             let d = c.files.descriptor(u64::from(n));
             return d.map(Some).map_err(|_| Errno::ENOENT);
         }
+        Some(crate::proc::OwnEntry::Exe) => return Ok(c.group.program().descriptor()),
         Some(_) => return Ok(None),
         None => {}
     }
     let Some(task_path) = task_path(c, &p) else {
         return Ok(None);
     };
-    let crate::proc::TaskEntry::Descriptor(n) = task_path.entry else {
+    use crate::proc::TaskEntry;
+    let (TaskEntry::Descriptor(_) | TaskEntry::Exe) = task_path.entry else {
         return Ok(None);
     };
     let task = tasks::find(c, &task_path)?;
     tasks::check(c, &task, task_path.entry)?;
-    tasks::descriptor(&task, n).ok_or(Errno::ENOENT).map(Some)
+    match task_path.entry {
+        TaskEntry::Descriptor(n) => tasks::descriptor(&task, n).ok_or(Errno::ENOENT).map(Some),
+        _ => Ok(tasks::program(&task).ok_or(Errno::ENOENT)?.descriptor()),
+    }
 }
 /// Whether the caller may follow the link at `p` of another process's `cwd`,
 /// `root` or `exe` (`EACCES`), and whether it leads anywhere (`ENOENT`).
@@ -16505,7 +16537,7 @@ fn exec_jumped(
             Some(crate::proc::OwnEntry::Descriptor(_))
         ) || task_path(c, &linked)
             .is_some_and(|t| matches!(t.entry, crate::proc::TaskEntry::Descriptor(_)));
-        if descriptor {
+        if descriptor || follow && linked_descriptor(c, &linked)?.is_some() {
             return Ok(jumped.then_some(p));
         }
         if follow && let Some(target) = exec_link(c, &linked) {
@@ -16569,7 +16601,7 @@ pub(crate) fn exec_program(
             return Ok(Program::Path(c.files.path(dir, b".".to_vec())?));
         }
         let held = c.files.descriptor(dir)?;
-        return program_of(c.files, descriptor_followed(c.files, held)?);
+        return program_of(c, descriptor_followed(c.files, held)?);
     }
     let raw = &single_slashes(raw.to_vec());
     let follow = flags & AT_SYMLINK_NOFOLLOW == 0;
@@ -16586,7 +16618,7 @@ pub(crate) fn exec_program(
         };
     }
     match followed(c, &path, true)? {
-        Some(target) => program_of(c.files, target),
+        Some(target) => program_of(c, target),
         None => Ok(Program::Path(path)),
     }
 }
@@ -16607,13 +16639,13 @@ fn is_symlink(files: &Files, path: &[u8]) -> bool {
         .is_ok_and(|s| s.mode & 0o170000 == 0o120000)
 }
 /// The program a followed path or descriptor gives.
-fn program_of(files: &Files, target: Followed) -> Result<Program, Errno> {
+fn program_of(c: &Context<'_>, target: Followed) -> Result<Program, Errno> {
     const ELOOP: Errno = Errno(40);
     Ok(match target {
         Followed::Path {
             path,
             follow: false,
-        } if is_symlink(files, &path) => return Err(ELOOP),
+        } if is_symlink(c.files, &path) => return Err(ELOOP),
         Followed::Path { path, .. } => Program::Path(path),
         Followed::File(d) => {
             let memfd = d
@@ -16631,7 +16663,7 @@ fn program_of(files: &Files, target: Followed) -> Result<Program, Errno> {
                     (name, entry)
                 }
                 None => (
-                    [&d.path[..], b" (deleted)"].concat(),
+                    link_target(&Holder::of(c), &d)?,
                     d.path
                         .rsplit(|&b| b == b'/')
                         .next()
@@ -17175,6 +17207,12 @@ fn named_target(h: &Holder, d: &Descriptor) -> Result<Vec<u8>, Errno> {
             }
         }
         _ => current_path_in(&*h.fs, d, stat.inode).unwrap_or_else(|| {
+            // Its name is there still, below a mount that covers it.
+            if stat.links != 0
+                && let Some((path, false)) = d.file.dentry_path()
+            {
+                return path;
+            }
             let mut path = opened_path(d);
             path.extend_from_slice(b" (deleted)");
             path
@@ -18309,6 +18347,13 @@ fn other_generated_stat(
     let entry = own_entry(c, path)?;
     if let Some(target) = own_link(c, entry) {
         if follow {
+            if let Ok(Some(d)) = linked_descriptor(c, path) {
+                return Some((
+                    descriptor_stat(c, &d).ok()?,
+                    descriptor_device(c, &d),
+                    descriptor_block_size(c, &d),
+                ));
+            }
             let stat = c.files.fs().metadata(&target, true).ok()?;
             return Some((stat, device(c, &target), BLOCK_SIZE));
         }

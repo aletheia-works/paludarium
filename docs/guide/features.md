@@ -6837,7 +6837,9 @@ kernel.
   resolved; for the first program, the path the CLI gives it: its path in a
   `--mount`, else `/<file name>`)
   and to the current directory. `stat` and `open` follow them, and
-  `O_NOFOLLOW` does not (`ELOOP`). `execve` of `exe` (this process's or,
+  `O_NOFOLLOW` does not (`ELOOP`). `exe` leads to the program's file itself,
+  also once its name is removed, taken by another file or covered by a mount,
+  or its mount is detached. `execve` of `exe` (this process's or,
   for a reader that may look at it, another's) runs the program it leads
   to, as Linux's walk jumps to the file without searching its
   directories; `AT_SYMLINK_NOFOLLOW` refuses it (`ELOOP`), and a

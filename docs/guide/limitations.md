@@ -556,12 +556,6 @@ still follow 7.0 and are moving to master
   the descriptor has then, those of another file once the number is another's,
   and `ENOENT` once the number is closed or the process has ended. This is
   being implemented.
-- **The program of a removed file, in part**: being implemented is what
-  `/proc/<pid>/exe` leads to once the program's file has no name, or its
-  mount is detached: `stat` and `open` of the link are `ENOENT`, where Linux
-  finds the file. The link of a program run by a descriptor on a detached
-  mount reads with `(deleted)` at the end, where Linux adds that only once
-  the file's name is removed.
 - **Names in `/dev`, in part**: root makes, removes, links and renames
   names of its own in `/dev` for the whole machine, as devtmpfs keeps them,
   but the kernel's own names there (`/dev/null` and the like) can be
@@ -2299,18 +2293,19 @@ still follow 7.0 and are moving to master
   `fspick` through a link of `/proc` into another mount namespace
   (`/proc/PID/cwd`) is `EINVAL`, where Linux gives a context of that mount's
   superblock; this is being implemented.
-  Five more differences of the calls that change mounts are being
+  Four more differences of the calls that change mounts are being
   implemented. From a working directory outside of the process's root, a path
   that goes on after a link of `/proc` to a file outside of it too (`fd/3/.`)
   is `ENOENT`, where Linux finds the file, and `UMOUNT_NOFOLLOW` with a slash
   after the link (`fd/3/`) still takes the link itself. After a `cwd` link to
   a directory that a mount covers, names are those of the covering mount,
-  where Linux's are the directory's. By a path without a link of `/proc`, a
+  where Linux's are the directory's; so a program that a mount covers is not
+  bound by its `exe` link, nor is what `open_tree` copied by it attached (both
+  `ENOENT`), nor is it linked by it (`EXDEV`), where Linux does all three. By a path without a link of `/proc`, a
   symbolic link whose text ends in a slash may lead to a file, where Linux
   gives `ENOTDIR`. By such a path too, `.` and `..` in another process's `fd`
   and `fdinfo` ask for no permission to look in them, where Linux gives
-  `EACCES`. And `open_tree` with `OPEN_TREE_CLONE` of a process's `exe` is
-  `ENOENT` once the program's file is removed, where Linux copies its mount.
+  `EACCES`.
   The differential test of `FSMOUNT_NAMESPACE`, new in Linux master, runs on
   the latest kernel alone ([The latest
   kernel](../design/quality#the-latest-kernel)). Unique mount IDs and

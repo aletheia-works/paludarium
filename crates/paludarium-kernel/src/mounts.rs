@@ -461,7 +461,16 @@ fn open_tree(c: &mut Context<'_>, dfd: u64, ptr: u64, flags: u64) -> Result<u64,
         let raw = maybe_empty(c, ptr, empty)?;
         return crate::files::open_tree_path(c, dfd, raw, !follow, cloexec);
     }
-    let raw = maybe_empty_mount(c, (dfd, ptr), empty, follow)?;
+    let raw = match maybe_empty_mount(c, (dfd, ptr), empty, follow) {
+        // A removed program, by its `exe` link: a file as below.
+        Err(_) if crate::files::names_removed(c, dfd, ptr, follow) => {
+            if flags & OPEN_TREE_NAMESPACE != 0 {
+                return Err(Errno::ENOTDIR);
+            }
+            crate::files::string(c, ptr)?
+        }
+        raw => raw?,
+    };
     // A file no path names: a namespace needs a directory (`ENOTDIR`), and
     // the kernel's internal mounts copy none (`EINVAL`). A removed file or
     // directory is the root of the copy of its mount, which stays detached.
@@ -778,8 +787,9 @@ fn lock_moved(c: &Context<'_>, source: &[u8], refused: bool) -> Result<(), Errno
 }
 
 /// The errno of a `mount` with `flags` on the path at `ptr`, whose lookup gave
-/// `e`: a removed program there is found, so what is asked before the target
-/// is used comes first, and a change of a mount finds none (`EINVAL`).
+/// `e`: a program that no path names is found there, so what is asked before
+/// the target is used comes first, a change of a mount finds none (`EINVAL`),
+/// and nothing is mounted on it (`ENOENT`).
 fn refused_target(c: &Context<'_>, ptr: u64, flags: u64, e: Errno) -> Errno {
     if !crate::files::names_removed(c, AT_FDCWD, ptr, true) {
         return e;
@@ -797,7 +807,11 @@ fn refused_target(c: &Context<'_>, ptr: u64, flags: u64, e: Errno) -> Errno {
     }
     let changes = flags & MS_REMOUNT != 0
         || flags & MS_BIND == 0 && flags & (MS_SHARED | MS_PRIVATE | MS_SLAVE | MS_UNBINDABLE) != 0;
-    if changes { Errno::EINVAL } else { e }
+    if changes {
+        Errno::EINVAL
+    } else {
+        Errno::ENOENT
+    }
 }
 /// `mount(source, target, type, flags, data)`, as Linux's `SYSCALL_DEFINE5(mount)`,
 /// `do_mount` and `path_mount`: the type, the source and the options are

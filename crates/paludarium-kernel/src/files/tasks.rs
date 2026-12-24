@@ -2346,6 +2346,16 @@ pub(super) fn stat(
         },
         TaskEntry::Exe | TaskEntry::Cwd | TaskEntry::Root if follow => {
             check(c, task, entry)?;
+            if entry == TaskEntry::Exe
+                && let Some(d) = program(task).and_then(|program| program.descriptor())
+            {
+                let holder = holder(task).ok_or(Errno::ENOENT)?;
+                return Ok((
+                    super::descriptor_stat(c, &d)?,
+                    holder.device(&d),
+                    super::descriptor_block_size(c, &d),
+                ));
+            }
             let target = link(task, entry).ok_or(Errno::ENOENT)??;
             let stat = c.files.fs().metadata(&target, true)?;
             return Ok((stat, device(c, &target), BLOCK_SIZE));

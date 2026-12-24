@@ -7918,8 +7918,8 @@ impl HeldFile {
         key: crate::page_cache::Key,
     ) -> Self {
         Self {
+            name: crate::program_name::ProgramName::given(name, Arc::clone(&file), removed.clone()),
             file,
-            name: crate::program_name::ProgramName::fixed(name),
             key,
             removed,
         }

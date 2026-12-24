@@ -101,6 +101,37 @@ static void write_file(const char *path, const char *text) {
     close(fd);
 }
 static int bound(const char *from, const char *to) { return failed(mount(from, to, NULL, MS_BIND, NULL)); }
+/* Copies of the mount this program is on, its name removed: what each is, and
+   whether it can be attached to `target`. */
+static void copies(const char *target) {
+    char pid[64], link_to[64], name[256], magic[4] = "";
+    snprintf(pid, sizeof pid, "/proc/%d/exe", getpid());
+    const char *of[] = {"/proc/self/exe", pid, "/proc/self/exe/", "/proc/self/exe/x"};
+    for (int which = 0; which < 4; which++) {
+        int tree = syscall(428, AT_FDCWD, of[which], 1);
+        printf(" copy=%d", failed(tree));
+        if (tree < 0) continue;
+        snprintf(link_to, sizeof link_to, "/proc/self/fd/%d", tree);
+        ssize_t n = readlink(link_to, name, sizeof name - 1);
+        name[n < 0 ? 0 : n] = 0;
+        int file = open(link_to, O_RDONLY);
+        int got = failed(read(file, magic, 4));
+        printf(" [%s] open=%d", name, failed(file));
+        printf(" read=%d %d", got, !memcmp(magic, "\177ELF", 4));
+        struct stat was, is;
+        need(stat("/proc/self/exe", &was), "exe");
+        need(fstat(tree, &is), "copy");
+        printf(" same=%d links=%d", was.st_ino == is.st_ino, (int)is.st_nlink);
+        int again = syscall(428, tree, "", AT_EMPTY_PATH | 1);
+        printf(" again=%d", failed(again));
+        if (again >= 0) close(again);
+        printf(" attach=%d", failed(syscall(429, tree, "", AT_FDCWD, target, 4)));
+        close(file);
+        close(tree);
+    }
+    printf(" recursive=%d", failed(syscall(428, AT_FDCWD, of[0], 0x8000 | 1)));
+    printf(" namespace=%d", failed(syscall(428, AT_FDCWD, of[0], 2)));
+}
 /* What this program is after it ran from `path`: its `exe` link as the source
    of a bind, with its name there, gone, and taken by another file. */
 static int as_program(const char *path) {
@@ -111,6 +142,9 @@ static int as_program(const char *path) {
     printf("exe bind=%d", bound("/proc/self/exe", target));
     holds(target);
     umount2(target, MNT_DETACH);
+    printf(" umount=%d", failed(umount2("/proc/self/exe", MNT_DETACH)));
+    printf(" on it=%d", bound(target, "/proc/self/exe"));
+    holds(path);
     printf(" umount=%d", failed(umount2("/proc/self/exe", MNT_DETACH)));
     need(unlink(path), "unlink");
     /* It is a file still, which is no mount's root and takes no mount. */
@@ -125,6 +159,7 @@ static int as_program(const char *path) {
     printf(" fspick=%d", failed(syscall(433, AT_FDCWD, exe, 0)));
     printf(" pivot_root=%d", failed(syscall(SYS_pivot_root, exe, exe)));
     printf(" a name in it=%d", failed(umount2("/proc/self/exe/x", MNT_DETACH)));
+    copies(target);
     printf(" on it=%d", bound(target, exe));
     printf(" bind=%d", bound("/proc/self/exe", target));
     holds(target);

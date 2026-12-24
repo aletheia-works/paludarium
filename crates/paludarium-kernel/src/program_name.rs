@@ -18,6 +18,8 @@ pub(crate) struct ProgramName {
     /// The number of the mount namespace it was opened in; none for a name
     /// that does not change.
     namespace: Option<u64>,
+    /// The path the file was found at, where `path` is what the link reads.
+    found: Option<Vec<u8>>,
 }
 
 impl std::fmt::Debug for ProgramName {
@@ -34,10 +36,28 @@ impl ProgramName {
     pub(crate) fn fixed(path: Vec<u8>) -> Self {
         Self {
             path,
-            place: None,
-            file: None,
-            namespace: None,
+            ..Self::default()
         }
+    }
+    /// The program `file`, which exec was given by a descriptor and no path
+    /// names, with the name `name` that its link reads: found at `found`, or
+    /// a memfd.
+    pub(crate) fn given(name: Vec<u8>, file: Arc<dyn FileHandle>, found: Option<Vec<u8>>) -> Self {
+        Self {
+            path: name,
+            file: Some(file),
+            found: Some(found.unwrap_or_default()),
+            ..Self::default()
+        }
+    }
+    /// The program's file as a descriptor of it, for what follows the link to
+    /// it: none for a program that did not open, or that ended.
+    pub(crate) fn descriptor(&self) -> Option<crate::files::Descriptor> {
+        let file = Arc::clone(self.file.as_ref()?);
+        let mut held = crate::files::Descriptor::unnamed(file, false);
+        held.path = self.found.clone().unwrap_or_else(|| self.now().0);
+        held.mount_namespace = self.namespace;
+        Some(held)
     }
     /// The program at `path`, resolved, as exec opened it: a place the
     /// kernel keeps for it, which renames and removals move from now on,
@@ -62,6 +82,7 @@ impl ProgramName {
             place,
             file,
             namespace: Some(files.mount_table().namespace_id()),
+            found: None,
         }
     }
     /// The program `file`, which exec opened at `place`, in the mount
@@ -77,13 +98,24 @@ impl ProgramName {
             place: Some(place),
             file: Some(file),
             namespace: Some(namespace),
+            found: None,
         }
     }
     /// The name as Linux's `d_path` gives it now: where its place is,
     /// marked once that name is removed (`d_unlinked`) or nothing links the
     /// file.
+    ///
+    /// On a mount that was detached, `d_path` names it from that mount's
+    /// root.
     pub(crate) fn get(&self) -> Vec<u8> {
-        let (path, unlinked) = self.now();
+        if self.found.is_some() {
+            return self.path.clone();
+        }
+        let detached = self.file.as_ref().and_then(|file| file.detached_name());
+        let (path, unlinked) = match detached {
+            Some((name, unlinked)) => (name, unlinked || self.unlinked()),
+            None => self.now(),
+        };
         if unlinked {
             [&path[..], b" (deleted)"].concat()
         } else {
@@ -108,13 +140,12 @@ impl ProgramName {
             Some(place) => crate::page_cache::Place::name(place),
             None => (self.path.clone(), false),
         };
-        let unlinked = removed
-            || self
-                .file
-                .as_ref()
-                .and_then(|file| file.stat().ok())
-                .is_some_and(|stat| stat.links == 0);
-        (path, unlinked)
+        (path, removed || self.unlinked())
+    }
+    /// Whether nothing links the file.
+    fn unlinked(&self) -> bool {
+        let stat = self.file.as_ref().and_then(|file| file.stat().ok());
+        stat.is_some_and(|stat| stat.links == 0)
     }
     /// What the program's segments keep while they last, naming them as
     /// this does, with `keep` besides ([`paludarium_loader::Named`]).

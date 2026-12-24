@@ -155,10 +155,9 @@ static void one(const char *what, const char *path, int flags, int by_descriptor
 }
 
 /* What a program that was opened by name is once it runs: whose rights it
- * has, and what its link and its first mapping show of the file numbered
- * inode. Being implemented, so not shown: the file its link leads to once
- * that has no name, and the name of one on a detached mount. */
-static int report(const char *inode, int detached) {
+ * has, what its link and its first mapping show of the file numbered inode,
+ * and whether its link leads there. */
+static int report(const char *inode) {
     char link[128] = "", line[256] = "", device[16] = "", *name;
     unsigned long long shown = 0;
     if (readlink("/proc/self/exe", link, sizeof link - 1) < 0) printf(" no link: %d", errno);
@@ -169,10 +168,12 @@ static int report(const char *inode, int detached) {
     name = strchr(line, '/');
     int same = shown == strtoull(inode, NULL, 10), named = name && !strcmp(name, link);
     int placed = strcmp(device, "00:00") != 0;
+    struct stat led = {0};
+    int found = stat("/proc/self/exe", &led) ? errno : 0;
     int user = (int)geteuid(), group = (int)getegid();
     name = strrchr(link, '/');
-    printf(" user %d group %d, \"%s\", mapped as that %d, inode %d, device %d\n", user, group,
-        detached ? "" : name ? name : link, named, same, placed);
+    printf(" user %d group %d, \"%s\", mapped as that %d, inode %d, device %d, its link %d %d\n", user,
+        group, name ? name : link, named, same, placed, found, led.st_ino == strtoull(inode, NULL, 10));
     return 0;
 }
 static void copy_self(const char *name) {
@@ -271,7 +272,7 @@ static void descriptor_only(int way) {
     fflush(stdout);
     pid_t child = fork();
     if (child == 0) {
-        char *args[] = {"self", "report", "", inode, way == 4 ? "detached" : NULL, NULL}, *env[] = {NULL};
+        char *args[] = {"self", "report", "", inode, NULL}, *env[] = {NULL};
         if (way > 6 && unshare(CLONE_NEWNS)) printf(" no namespace: %d", errno);
         syscall(SYS_execveat, fd, "", args, env, AT_EMPTY_PATH);
         printf(" failed: %d\n", errno);
@@ -285,7 +286,7 @@ static void descriptor_only(int way) {
 }
 
 int main(int argc, char **argv) {
-    if (argc > 3 && !strcmp(argv[1], "report")) return report(argv[3], argc > 4);
+    if (argc > 3 && !strcmp(argv[1], "report")) return report(argv[3]);
     alarm(60);
     sigset_t breaks;
     sigemptyset(&breaks);

@@ -67,6 +67,8 @@ mod end_host_thread_tests;
 mod epoll;
 mod events;
 #[cfg(test)]
+mod exe_link_tests;
+#[cfg(test)]
 mod extack_tests;
 mod fanotify;
 mod fasync;

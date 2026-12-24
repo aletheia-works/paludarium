@@ -779,6 +779,8 @@ fn a_removed_program_is_no_mounts_root() {
     for (name, call, arguments) in calls {
         got.push((name, e.call(call, arguments)));
     }
+    let namespace = e.call(OPEN_TREE, [HERE, exe, 2, 0, 0]);
+    got.push(("name in it", namespace));
     let wrong: Vec<_> = got
         .into_iter()
         .filter(|&(name, result)| {

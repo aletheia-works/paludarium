@@ -2523,7 +2523,12 @@ still follow 7.0 and are moving to master
   the order they woke, as Linux's ready list does, only for eventfds, pipes,
   `AF_UNIX` sockets, pseudo-terminals, signal files, timerfds, TCP and UDP
   sockets, and the `hostname` and `domainname` files of `/proc/sys/kernel`.
-  Another file that woke since the epoll last looked goes on the list as
+  Two orders of these differ. Any wake-up since the last wait places a
+  file, where Linux passes over one for something the file is not watched
+  for: a file read empty after it was reported, and written again, keeps
+  the place of that read, which wakes for output. And a file changed with
+  `EPOLL_CTL_MOD` after it woke, with no wait between, goes to the end,
+  where Linux leaves it in its place. Both are being corrected. Another file that woke since the epoll last looked goes on the list as
   the epoll finds it, after those, in descriptor order, where Linux lists
   it as it wakes; this is being implemented. A connection to the host
   wakes for its bytes on a Linux host when the host's network stack

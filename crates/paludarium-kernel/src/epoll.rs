@@ -375,8 +375,12 @@ impl EpollInstance {
             3 if !state.interests.contains_key(&key) => return Err(Errno::ENOENT),
             _ => {
                 // Linux's `ep_insert` and `ep_modify` poll the file once,
-                // and list it if it is ready. The file is watched first, so
-                // that a change after the poll asks for a look.
+                // and list it if it is ready.
+                let (mask, input, output) = poll_file(&*file)?;
+                if events & OUT != 0 && mask & OUT == 0 {
+                    crate::sockets::polled_full(&file);
+                }
+                let ready = mask & (events | 0x18) & !(ET | ONESHOT) != 0;
                 let told = file.tells_every_change();
                 let first = Arc::new(if told {
                     FirstWakes::queued_on(&state.woken, key)
@@ -385,11 +389,6 @@ impl EpollInstance {
                 });
                 let wakes = file.watch_wakes(&first).then_some(first);
                 let told = told && wakes.is_some();
-                let (mask, input, output) = poll_file(&*file)?;
-                if events & OUT != 0 && mask & OUT == 0 {
-                    crate::sockets::polled_full(&file);
-                }
-                let ready = mask & (events | 0x18) & !(ET | ONESHOT) != 0;
                 state.remove(key);
                 if !told {
                     state.untold.insert(key);
@@ -407,12 +406,15 @@ impl EpollInstance {
                     wakes,
                     told,
                 };
-                // The poll is what it goes by. It asked to be looked at if
-                // it woke since, whatever the stamps say.
-                if let Some(wakes) = &interest.wakes {
-                    wakes.take();
-                }
                 let listed = kept.or_else(|| ready.then(crate::events::wake_stamp));
+                // It did not hear of a change between the poll and the
+                // watch, so the next wait looks once whatever it told. One
+                // on the list is polled then anyway.
+                if let Some(wakes) = &interest.wakes
+                    && listed.is_none()
+                {
+                    wakes.ask();
+                }
                 state.interests.insert(key, interest);
                 if let Some(at) = listed {
                     state.list(key, at);
@@ -1104,6 +1106,9 @@ mod events_tests {
     #[test]
     fn a_wait_looks_only_at_the_files_that_woke() {
         let (e, files) = told(8, IN);
+        // The first wait after `epoll_ctl` looks once at each.
+        assert!(e.collect(8).is_empty());
+        assert!(files.iter().all(|file| file.looks() == 2));
         files[5].wake(IN);
         assert_eq!(e.collect(8), vec![(IN, 5)]);
         // Once to list it and once to poll it; the others, for the check.
@@ -1142,7 +1147,7 @@ mod events_tests {
     /// output, `r` for output and a half-close, or `1` for one input; `-`
     /// takes it out; `w` writes to it, `d` reads it empty, and `h` shuts its
     /// other end down. What is in brackets happens within the
-    /// `epoll_ctl`, after the file is watched and before it is polled. `?`
+    /// `epoll_ctl`, after the file is polled and watched. `?`
     /// is a wait.
     #[test]
     fn files_that_tell_are_listed_in_the_same_order() {
@@ -1161,13 +1166,18 @@ mod events_tests {
                 "b+ a+[wd] ? bw aw",
                 "ba",
             ),
-            ("read empty as it is added", "aw b+ a+[d] bw aw", "ba"),
+            (
+                "woken and read empty as it is added",
+                "b+ a+[wd] bw aw",
+                "ab",
+            ),
+            ("read empty as it is added", "aw b+ a+[d] bw aw", "ab"),
             ("changed after its report", "a+ b+ aw ? bw a~", "ba"),
             ("woken as it is changed", "a+ b+ aw ? ad bw a~[w]", "ba"),
             (
                 "read empty as it is changed",
                 "a+ b+ aw ? a~[d] bw aw",
-                "ba",
+                "ab",
             ),
             ("taken out and added", "a+ b+ aw bw a- a+", "ba"),
             (
@@ -1247,6 +1257,32 @@ mod events_tests {
                     .collect();
                 assert_eq!(listed, order, "{name}: {steps}, untold {untold}");
             }
+        }
+    }
+    /// A file that changes after `epoll_ctl` polls it and before it is
+    /// watched tells nobody; the next wait finds the change.
+    #[test]
+    fn a_change_before_a_file_is_watched_is_found() {
+        for op in [1, 3] {
+            let (e, _) = setup();
+            let file = Arc::new(Told::default());
+            if op == 3 {
+                e.control(1, 1, Arc::clone(&file) as _, IN, 1).unwrap();
+                assert_eq!(e.collect(1), vec![]);
+            }
+            // `epoll_ctl` looks once to see whether the file can be watched,
+            // then polls it.
+            let changes = Arc::clone(&file);
+            *file.during.lock().unwrap() = Some(Box::new(move || {
+                let next = Arc::clone(&changes);
+                *changes.during.lock().unwrap() = Some(Box::new(move || {
+                    let mut ready = next.ready.lock().unwrap();
+                    *ready = (IN, ready.1 + 1, ready.2);
+                }));
+            }));
+            e.control(op, 1, Arc::clone(&file) as _, IN, 2).unwrap();
+            assert!(file.during.lock().unwrap().is_none());
+            assert_eq!(e.collect(1), vec![(IN, 2)], "{op}");
         }
     }
     /// A wait forgets the closed files it would look at each time.

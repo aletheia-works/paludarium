@@ -221,7 +221,8 @@ impl FirstWakes {
     pub fn asked(&self) -> bool {
         self.queued.load(Ordering::SeqCst)
     }
-    fn ask(&self) {
+    /// Has the waiter look at the file, unless it is asked to already.
+    pub fn ask(&self) {
         if let Some((queue, key)) = &self.queue
             && !self.queued.swap(true, Ordering::SeqCst)
         {

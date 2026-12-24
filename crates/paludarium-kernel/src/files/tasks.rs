@@ -94,6 +94,18 @@ pub(super) fn entered(c: &Context<'_>, task: &Task, path: &TaskPath) -> Result<(
     }
     Ok(())
 }
+/// Whether a walk may go on from `task`'s own directory at `path`: from the
+/// process's as [`entered`] tells, from `fd` and `map_files` as their mode lets, and from
+/// `fdinfo` for who may read the task. The others are open to all.
+pub(super) fn searched(c: &Context<'_>, task: &Task, path: &TaskPath) -> Result<(), Errno> {
+    match path.entry {
+        TaskEntry::Descriptors | TaskEntry::MappedFiles => {
+            descriptors_permission(c, task, crate::permissions::MAY_EXEC)
+        }
+        TaskEntry::DescriptorInfos => check(c, task, path.entry),
+        _ => entered(c, task, path),
+    }
+}
 /// `has_pid_permissions`: whether the `/proc` the call came through shows
 /// `task` to the reader where it hides processes with `hidepid` from
 /// `least` on.

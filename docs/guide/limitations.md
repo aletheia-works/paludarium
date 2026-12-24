@@ -2165,7 +2165,7 @@ still follow 7.0 and are moving to master
   paths or descriptors, one through a proc file system `mount` or
   `fsmount` made, reads the other through that file system's view too
   (which can only matter where both are in `/proc`, which most such calls
-  refuse). Five more are being implemented. `stat` through a `cwd` or
+  refuse). Six more are being implemented. `stat` through a `cwd` or
   `root` link that leads into another proc file system than the link's, or
   that has a slash after it, can show another device and inode than the
   directory's. In a proc file system `mount` made, a name after such a link
@@ -2179,7 +2179,12 @@ still follow 7.0 and are moving to master
   the file itself, and `RESOLVE_NO_SYMLINKS` does not refuse a link there
   (`/tmp/p/self`) with `ELOOP`. And a `..` out of
   such a file system, from a descriptor of its root, does not ask whether
-  the caller may search the directories it then goes through (`EACCES`).
+  the caller may search the directories it then goes through (`EACCES`), and
+  with `RESOLVE_*` flags it may find nothing (`ENOENT`). A path without
+  those flags that leaves the kernel's own `/proc` by `..` for such a file
+  system (`/proc/../tmp/p`) is `EACCES` where only the second refuses the
+  caller (`EOPNOTSUPP` by way of `sysvipc`), and so is one through a bind mount of the caller's own `fd`, where
+  Linux opens both.
   And a name or a slash after a `cwd` or descriptor link in `/proc` that
   leads into such a file system (`/proc/self/fd/N/uptime`) goes on in the
   kernel's own `/proc`.

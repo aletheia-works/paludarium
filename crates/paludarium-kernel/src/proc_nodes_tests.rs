@@ -1357,6 +1357,181 @@ fn an_open_that_may_make_a_file_goes_on_below_a_shut_directory() {
     }
     assert!(wrong.is_empty(), "{wrong:#?}");
 }
+/// A walk through the kernel's own `/proc` and a proc file system `mount` made
+/// searches each with its own mode, wherever the path ends.
+#[test]
+fn a_restricted_walk_searches_each_proc_as_the_one_it_is() {
+    const O_PATH: u64 = 0o10_000_000;
+    let mut wrong = Vec::new();
+    for (own, made, rows) in [
+        (
+            0o555,
+            0o704,
+            [
+                ("/proc/../tmp/p", 0, 0),
+                ("/proc/sysvipc/../../tmp/p", 0, 0),
+                ("/tmp/link", 0, 0),
+                ("/proc/../tmp/p/version", EACCES, EACCES),
+                ("/tmp/p/../../proc/version", EACCES, EACCES),
+                ("/tmp/p", 0, 0),
+            ],
+        ),
+        (
+            0o704,
+            0o555,
+            [
+                ("/proc/../tmp/p", EACCES, EACCES),
+                ("/proc/../tmp/p/version", EACCES, EACCES),
+                ("/tmp/link", EACCES, EACCES),
+                ("/tmp/p/../../proc/version", EACCES, EACCES),
+                ("/tmp/p/../../proc", 0, 0),
+                ("/tmp/p/version", 0, 0),
+            ],
+        ),
+    ] {
+        let mut e = Env::new();
+        mounted(&mut e, "/tmp/p");
+        let link = e.put(1, "/tmp/link");
+        assert_eq!(e.on(SYMLINK, "/proc/../tmp/p", [link, 0]), 0);
+        assert_eq!(e.on(CHMOD, "/proc", [own, 0]), 0);
+        assert_eq!(e.on(CHMOD, "/tmp/p", [made, 0]), 0);
+        become_user(&mut e, 1000);
+        for (path, read, found) in rows {
+            for resolve in [2, 4, 16] {
+                if path == "/tmp/link" && resolve == 4 {
+                    continue;
+                }
+                for (flags, wanted) in [(0, read), (O_PATH, found)] {
+                    let got = e.openat2(path, flags, resolve).min(0);
+                    if got != wanted {
+                        wrong.push(format!("{own:o} {path} {flags:o} {resolve}: {got}"));
+                    }
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+/// Each kind of proc file system on the way to each other one, open or closed to
+/// the caller: the first is searched to leave it by `..`, the second only for
+/// what is after its name. The same as the `crossing` rows of the guest.
+#[test]
+fn a_walk_from_one_proc_to_another_searches_both() {
+    const O_PATH: u64 = 0o10_000_000;
+    const EXDEV: i64 = -18;
+    const ENOENT: i64 = -2;
+    const ELOOP: i64 = -40;
+    let mut e = Env::new();
+    let other = e.call(57, [0; 5]);
+    let own = e.call(39, [0; 5]);
+    assert_eq!(e.on(MKDIR, "/tmp/x", [0o755, 0]), 0);
+    for (name, options) in [("m", ""), ("h", "hidepid=noaccess"), ("s", "subset=pid")] {
+        for (name, mode) in [(name.to_string(), 0o555), (name.to_uppercase(), 0o704)] {
+            let at = format!("/tmp/x/{name}");
+            assert_eq!(e.on(MKDIR, &at, [0o755, 0]), 0);
+            let (kind, place, options) = (e.put(4, "proc"), e.put(5, &at), e.put(6, options));
+            assert_eq!(e.call(MOUNT, [kind, place, kind, 0, options]), 0);
+            assert_eq!(e.on(CHMOD, &at, [mode, 0]), 0);
+        }
+    }
+    for (name, pid) in [("f", own), ("F", other)] {
+        let at = format!("/tmp/x/{name}");
+        assert_eq!(e.on(MKDIR, &at, [0o755, 0]), 0);
+        let (from, place) = (e.put(4, &format!("/proc/{pid}/fd")), e.put(5, &at));
+        assert_eq!(e.call(MOUNT, [from, place, 0, 4096, 0]), 0);
+    }
+    let places = ["p", "m", "h", "s", "f", "M", "H", "S", "F"];
+    let text = |x: &str, y: &str| match (x, y) {
+        ("p", "p") => "/proc/../proc".to_string(),
+        ("p", y) => format!("/proc/../tmp/x/{y}"),
+        (x, "p") => format!("{x}/../../../proc"),
+        (x, y) => format!("{x}/../{y}"),
+    };
+    for x in places {
+        for y in places {
+            let link = e.put(1, &format!("/tmp/x/{x}-{y}"));
+            assert_eq!(e.on(SYMLINK, &text(x, y), [link, 0]), 0);
+        }
+    }
+    let base = e.on(OPEN, "/tmp/x", [O_PATH, 0]) as u64;
+    let at = places.map(|name| {
+        let path = if name == "p" {
+            "/proc".to_string()
+        } else {
+            format!("/tmp/x/{name}")
+        };
+        e.on(OPEN, &path, [O_PATH, 0]) as u64
+    });
+    become_user(&mut e, 1000);
+    let closed = |name: &str| name.chars().all(char::is_uppercase);
+    let mut wrong = Vec::new();
+    for way in 0..4 {
+        if way == 3 {
+            let root = e.t.state.credentials.clone();
+            e.t.state.credentials = crate::credentials::Credentials::default();
+            assert_eq!(e.on(161, "/tmp/x", [0, 0]), 0);
+            e.t.state.credentials = root;
+        }
+        for (i, x) in places.into_iter().enumerate() {
+            for y in places {
+                // From a descriptor of a mounted one, `..` is not right yet.
+                if way == 3 && (x == "p" || y == "p") || way == 2 && x != "p" {
+                    continue;
+                }
+                let path = match (way, x, y) {
+                    (0, ..) => text(x, y),
+                    (1, ..) => format!("{x}-{y}"),
+                    (2, "p", "p") => "../proc".to_string(),
+                    (2, "p", y) => format!("../tmp/x/{y}"),
+                    (2, _, "p") => "../../../proc".to_string(),
+                    (2, _, y) => format!("../{y}"),
+                    _ => format!("/{x}/../{y}"),
+                };
+                let absolute = way == 3 || way < 2 && x == "p";
+                let dir = if way == 2 { at[i] } else { base };
+                for end in ["", "/", "/.", "/uptime"] {
+                    // What is at the end, once the walk has got to `y`.
+                    let ending = |flags| match end {
+                        "/." | "/uptime" if closed(y) => EACCES,
+                        "/uptime" if matches!(y, "s" | "f") => ENOENT,
+                        _ if y == "F" && flags == 0 => EACCES,
+                        _ => 0,
+                    };
+                    for flags in [0, O_PATH] {
+                        for resolve in [1, 2, 4, 8, 16] {
+                            let wanted = match resolve {
+                                4 if way == 1 => ELOOP,
+                                8 if absolute => EXDEV,
+                                // The first mount is entered, or left.
+                                1 if way != 2 => EXDEV,
+                                _ if closed(x) => EACCES,
+                                1 => EXDEV,
+                                8 if way == 2 || y == "p" => EXDEV,
+                                // There, the directory it starts in is the root.
+                                16 if way == 2 || way != 3 && (x == "p" || y == "p") => ENOENT,
+                                _ => ending(flags),
+                            };
+                            for (i, word) in [flags, 0, resolve].into_iter().enumerate() {
+                                let at = GuestAddr(OUT + i as u64 * 8);
+                                e.m.write(at, &word.to_le_bytes()).unwrap();
+                            }
+                            let name = e.put(0, &format!("{path}{end}"));
+                            let fd = e.call(437, [dir, name, OUT, 24, 0]);
+                            if fd >= 0 {
+                                e.call(CLOSE, [fd as u64, 0, 0, 0, 0]);
+                            }
+                            if fd.min(0) != wanted {
+                                let how = format!("{way} {x} {y}{end} {flags:o} {resolve}");
+                                wrong.push(format!("{how}: {fd}, not {wanted}"));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{} {wrong:#?}", wrong.len());
+}
 /// A slash after `.` or `..` is after no name: the directory there is
 /// `EEXIST` with `O_CREAT | O_EXCL`, where one after a name is `EISDIR`.
 #[test]

@@ -43739,6 +43739,128 @@ static void procm_refused_first(const char *dir, pid_t pid) {
     rmdir(in);
     rmdir(shut);
 }
+/* A walk through the kernel's own /proc to a proc file system that only root
+   may search: each directory is searched as the one it is. */
+static void procm_through_proc(const char *dir) {
+    static const char *ends[] = {"", "/", "/.", "/version", "/../..", "/sysvipc/.."};
+    static const char *ways[] = {"/proc/..", "/proc/sysvipc/../..", ""};
+    static const unsigned long long resolve[] = {1, 2, 4, 8, 16};
+    char path[300];
+    printf("through: mode=%d\n", procm_result(chmod(dir, 0704)));
+    fflush(stdout);
+    pid_t child = fork();
+    if (!child) {
+        int root = open("/", O_PATH | O_CLOEXEC);
+        if (syscall(SYS_setgroups, 0, NULL) || setresgid(1000, 1000, 1000) || setresuid(1000, 1000, 1000)) _exit(1);
+        for (int w = 0; w < 3; w++) {
+            for (int e = 0; e < 6; e++) {
+                snprintf(path, sizeof path, "%s%s%s", ways[w], dir, ends[e]);
+                printf("through %d%s:", w, ends[e]);
+                for (int i = 0; i < 5; i++) printf(" %d", nsy_openat2(root, path, O_RDONLY, resolve[i]));
+                printf(" |");
+                for (int i = 0; i < 5; i++) printf(" %d", nsy_openat2(root, path, O_PATH, resolve[i]));
+                printf("\n");
+            }
+        }
+        fflush(stdout);
+        _exit(0);
+    }
+    if (child > 0) waitpid(child, NULL, 0);
+    chmod(dir, 0555);
+}
+/* A walk from each kind of proc file system to each other one, with those the
+   caller may search and those it may not: by `..` and by a symbolic link from
+   a directory that holds them, from a descriptor of the first, and with that
+   directory as the root. `f` is a bind mount of the caller's own `fd`, and `F`
+   of that of `pid`. Left out, as limitations.md says: `..` from a descriptor of
+   a mounted one, and an open with no `RESOLVE_*` flag. */
+static void procm_crossings(pid_t pid) {
+    static const char places[] = "pmhsfMHSF";
+    static const char *options[] = {NULL, NULL, "hidepid=noaccess", "subset=pid"};
+    static const char *ends[] = {"", "/", "/.", "/uptime"};
+    static const unsigned long long resolve[] = {1, 2, 4, 8, 16};
+    char base[] = "/tmp/crossings-XXXXXX", path[300], text[200];
+    if (!mkdtemp(base) || chmod(base, 0755)) return;
+    for (int i = 1; i < 9; i++) {
+        snprintf(path, sizeof path, "%s/%c", base, places[i]);
+        if (mkdir(path, 0755)) return;
+        if (i % 4) {
+            int shut = i > 4, kind = shut ? i - 4 : i;
+            printf("crossing %c: mount=%d", places[i], procm_result(mount("proc", path, "proc", 0, options[kind])));
+            printf(" chmod=%d\n", procm_result(chmod(path, shut ? 0704 : 0555)));
+        }
+    }
+    for (int x = 0; x < 9; x++) {
+        for (int y = 0; y < 9; y++) {
+            if (!x) snprintf(text, sizeof text, "/proc/..%s/%c", base, places[y]);
+            if (!x && !y) snprintf(text, sizeof text, "/proc/../proc");
+            if (x) snprintf(text, sizeof text, "%c/../%c", places[x], places[y]);
+            if (x && !y) snprintf(text, sizeof text, "%c/../../../proc", places[x]);
+            snprintf(path, sizeof path, "%s/%c-%c", base, places[x], places[y]);
+            if (symlink(text, path)) return;
+        }
+    }
+    fflush(stdout);
+    for (int rooted = 0; rooted < 2; rooted++) {
+        pid_t child = fork();
+        if (child < 0) return;
+        if (child) {
+            waitpid(child, NULL, 0);
+            continue;
+        }
+        /* The bind mounts go with the child. */
+        int own = procm_result(unshare(CLONE_NEWNS));
+        printf("crossing: own=%d private=%d\n", own, procm_result(mount(NULL, "/", NULL, MS_REC | MS_PRIVATE, NULL)));
+        for (int i = 4; i < 9; i += 4) {
+            snprintf(text, sizeof text, "/proc/%d/fd", i > 4 ? pid : getpid());
+            snprintf(path, sizeof path, "%s/%c", base, places[i]);
+            printf("crossing %c: bind=%d\n", places[i], procm_result(mount(text, path, NULL, MS_BIND, NULL)));
+        }
+        int in = open(base, O_PATH | O_CLOEXEC), at = open("/proc", O_PATH | O_DIRECTORY | O_CLOEXEC);
+        if (rooted && chroot(base)) _exit(1);
+        if (syscall(SYS_setgroups, 0, NULL) || setresgid(1000, 1000, 1000) || setresuid(1000, 1000, 1000)) _exit(1);
+        for (int way = rooted ? 3 : 0; way < (rooted ? 4 : 3); way++) {
+            for (int x = rooted; x < (way == 2 ? 1 : 9); x++) {
+                for (int y = rooted; y < 9; y++) {
+                    if (way == 0) {
+                        char link[8];
+                        snprintf(link, sizeof link, "%c-%c", places[x], places[y]);
+                        ssize_t length = readlinkat(in, link, text, sizeof text - 1);
+                        if (length < 0) _exit(1);
+                        text[length] = 0;
+                    }
+                    if (way == 1) snprintf(text, sizeof text, "%c-%c", places[x], places[y]);
+                    if (way == 2) snprintf(text, sizeof text, "..%s/%c", base, places[y]);
+                    if (way == 2 && !y) snprintf(text, sizeof text, "../proc");
+                    if (way == 3) snprintf(text, sizeof text, "/%c/../%c", places[x], places[y]);
+                    printf("crossing %d %c %c:", way, places[x], places[y]);
+                    for (int e = 0; e < 4; e++) {
+                        snprintf(path, sizeof path, "%s%s", text, ends[e]);
+                        for (int f = 0; f < 2; f++) {
+                            for (int r = 0; r < 5; r++)
+                                printf(" %d", nsy_openat2(way == 2 ? at : in, path, f ? O_PATH : O_RDONLY, resolve[r]));
+                            printf(e < 3 || !f ? " |" : "\n");
+                        }
+                    }
+                }
+            }
+        }
+        fflush(stdout);
+        _exit(0);
+    }
+    for (int x = 0; x < 9; x++) {
+        for (int y = 0; y < 9; y++) {
+            snprintf(path, sizeof path, "%s/%c-%c", base, places[x], places[y]);
+            unlink(path);
+        }
+    }
+    for (int i = 1; i < 9; i++) {
+        snprintf(path, sizeof path, "%s/%c", base, places[i]);
+        umount2(path, MNT_DETACH);
+        rmdir(path);
+    }
+    printf("crossings: left=%d\n", procm_result(rmdir(base)));
+}
 /* Opens by magic links that `openat2` is told not to follow. */
 static void procm_restricted(const char *dir) {
     static const char *links[] = {"cwd", "root", "exe", "fd/0", "comm"}, *after[] = {"", "/", "/."};
@@ -43963,6 +44085,8 @@ static void procm_link_edges(const char *dir) {
     procm_hidden(procs[1], sleeper);
     procm_ways(procs[1]);
     procm_refused_first(procs[1], sleeper);
+    procm_through_proc(procs[1]);
+    procm_crossings(sleeper);
     procm_walk_ends(procs[1], sleeper);
     walk_tables(procs[1]);
     pid_t child = fork();

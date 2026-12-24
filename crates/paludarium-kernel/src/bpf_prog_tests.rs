@@ -7103,6 +7103,53 @@ fn a_value_kept_on_the_stack_is_followed() {
     assert_explained(&mut e, rows);
 }
 
+/// Past the kept events, a register no kept one tells of may have been
+/// unreadable from the start or since a call: master says neither.
+#[test]
+fn an_unreadable_register_past_the_kept_events_may_have_been_either() {
+    const BIG: u64 = 0x1000_0000;
+    let mut e = Env::new();
+    e.m.map_shared(
+        Some(GuestAddr(BIG)),
+        0x40_0000,
+        Prot::READ_WRITE,
+        MappingKind::Anonymous,
+    )
+    .unwrap();
+    let mut reason = |adds: usize, first: &[Insn], last: &[Insn]| -> String {
+        let mut insns = first.to_vec();
+        insns.extend(std::iter::repeat_n(add(0, 1), adds));
+        insns.extend(last);
+        e.m.write(GuestAddr(BIG), &insns.concat()).unwrap();
+        e.put(LOG, &[0; LOG_SIZE as usize]);
+        let p = ProgAttr {
+            insns: BIG,
+            ..ProgAttr::logged(insns.len() as u32)
+        };
+        e.put(ATTR, &p.bytes());
+        let got = e.call(BPF, [PROG_LOAD, ATTR, 168, 0, 0, 0]);
+        // The trace of many fills the log, which has its end.
+        assert_eq!(got, if adds > 9 { -28 } else { -13 });
+        let text = e.get(LOG, LOG_SIZE as usize);
+        let end = text.iter().position(|&b| b == 0).unwrap();
+        let text = String::from_utf8(text[..end].to_vec()).unwrap();
+        let from = text.find("Reason:\n").unwrap() + 8;
+        let reason = &text[from..text.find("\nAt:").unwrap()];
+        reason.split_whitespace().collect::<Vec<_>>().join(" ")
+    };
+    let either = "R9 is not readable here. It may never have been initialized, or an earlier \
+                  operation may have invalidated it.";
+    let taken = "R3 is not readable here. A previous operation invalidated this register, so \
+                 the verifier cannot use it as an input.";
+    let zero = [mov(3, 0), mov(0, 0)];
+    let never = [i(0xbf, 2, 9, 0, 0), exit()];
+    // R3 = 0 and R0 = 0 are events too.
+    assert!(reason(9, &zero, &never).starts_with("R9 has never been initialized on this path"));
+    assert_eq!(reason(441_515, &zero, &never), either);
+    let call = [call(7), i(0xbf, 2, 3, 0, 0), exit()];
+    assert_eq!(reason(441_515, &zero, &call), taken);
+}
+
 /// Master keeps a path's newest 441505 events, of every register, for its
 /// explanation: a walk back stops at the oldest kept, and the causal path
 /// ends, right after its last event, with how many it left out, also when

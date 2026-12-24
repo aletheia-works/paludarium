@@ -1395,9 +1395,11 @@ still follow 7.0 and are moving to master
   native comparison leaves out the rows that show one. Master keeps a
   path's newest 441505 events, of every register, and says after the last
   event shown how many older ones it left out ("older causal-history
-  events not retained"), as is done here. Such a path is checked by the
-  unit tests only: on master its trace at level 1 (above) fills the log
-  first. Other refusals (of a direct access to the stack or the context,
+  events not retained"), as is done here; of a register not readable that
+  no event kept tells of, it says that it may never have been initialized
+  or may have been invalidated. The `latest` cases bpf-prog-long-paths and
+  bpf-prog-long-paths-before check it. Other refusals (of a direct access
+  to the stack or the context,
   an access not aligned, a map the program may not read or write, an
   instruction's fields) have the line alone, as on master; but memory
   passed to a helper with its size is explained as such a pair whatever

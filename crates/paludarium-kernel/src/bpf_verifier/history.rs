@@ -467,21 +467,30 @@ impl History {
     }
 
     /// Whether a helper's call, or a function that returned nothing, left
-    /// `reg` of the current frame unreadable on this path.
-    fn invalidated(&self, reg: u8) -> bool {
+    /// `reg` of the current frame unreadable on this path. `None` where no
+    /// kept event tells and some were left out.
+    fn invalidated(&self, reg: u8) -> Option<bool> {
+        let lost = self.lost();
         let mut inside = 0usize;
         for happened in self.newest_first() {
+            if happened.count <= lost {
+                break;
+            }
             match happened.what {
                 Event::Entered if inside == 0 => break,
                 Event::Entered => inside -= 1,
-                Event::Returned(value) if inside == 0 && reg == 0 => return value == Reg::NotInit,
+                Event::Returned(value) if inside == 0 && reg == 0 => {
+                    return Some(value == Reg::NotInit);
+                }
                 Event::Returned(_) => inside += 1,
-                Event::Invalidated { reg: r, .. } if inside == 0 && r == reg => return true,
-                Event::Update { reg: r, .. } if inside == 0 && r == reg => return false,
+                Event::Invalidated { reg: r, .. } if inside == 0 && r == reg => return Some(true),
+                Event::Update { reg: r, .. } if inside == 0 && r == reg => return Some(false),
                 _ => {}
             }
         }
-        false
+        // Master asks only whether events were left out, though the function
+        // began after them.
+        (lost == 0).then_some(false)
     }
 }
 
@@ -737,8 +746,8 @@ impl About {
         };
         let (kind, problem, reason, mark, suggestion, reg): (_, _, _, _, String, _) = match *self {
             About::Unreadable(reg) => {
-                let (reason, suggestion) = if history.invalidated(reg) {
-                    (
+                let (reason, suggestion) = match history.invalidated(reg) {
+                    Some(true) => (
                         format!(
                             "R{reg} is not readable here. A previous operation invalidated this \
                              register, so the verifier cannot use it as an input."
@@ -746,15 +755,24 @@ impl About {
                         "Avoid using the register after it is invalidated, or initialize it \
                          again before this instruction."
                             .to_owned(),
-                    )
-                } else {
-                    (
+                    ),
+                    Some(false) => (
                         format!(
                             "R{reg} has never been initialized on this path, so the verifier \
                              cannot use it as an input."
                         ),
                         format!("Initialize R{reg} on every path before this instruction."),
-                    )
+                    ),
+                    // What it held before the kept events is not known.
+                    None => (
+                        format!(
+                            "R{reg} is not readable here. It may never have been initialized, or \
+                             an earlier operation may have invalidated it."
+                        ),
+                        "Initialize the register on every path, or initialize it again after any \
+                         operation that invalidates it."
+                            .to_owned(),
+                    ),
                 };
                 (
                     Kind::RegisterType,

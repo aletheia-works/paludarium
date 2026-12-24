@@ -716,6 +716,11 @@ mod linux {
         bpf_prog_limit => ("bpf-prog-limit", "bpf-prog", root, latest),
         // Its maps need CAP_BPF.
         bpf_prog_load => ("bpf-prog-load", "bpf", root),
+        // It needs CAP_BPF. It reads master's explanation of a refusal
+        // (5ad746166341).
+        bpf_prog_long_paths => ("bpf-prog-long-paths", "bpf-prog", root, latest),
+        // The same.
+        bpf_prog_long_paths_before => ("bpf-prog-long-paths-before", "bpf-prog", root, latest),
         // Its maps need CAP_BPF.
         bpf_prog_map_hash => ("bpf-prog-map-hash", "bpf-prog", root),
         // Its maps need CAP_BPF.

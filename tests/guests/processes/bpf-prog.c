@@ -159,6 +159,8 @@
    the circle they make: sums past the greatest number, what != and a low
    half tell, a sign extension that keeps a low half, and the two pieces
    7.0 keeps apart.
+   bpf-prog-long-paths, bpf-prog-long-paths-before: explanations of paths
+   with more events than master keeps, of which 7.0 has none.
    bpf-prog-statistics: the log's statistics (BPF_LOG_STATS) of programs
    with functions, taken and refused: the most stack a chain of calls
    takes, and master's line for each function, of what it processed
@@ -3295,12 +3297,7 @@ static struct prog_attr chained(int functions, int16_t bytes) {
 
 /* A program refused, and what the log has from master's explanation of
    it on, up to the statistics. */
-static void explained(const char *name, const struct insn *insns, unsigned count) {
-    struct prog_attr p = attr(insns, count);
-    memset(log_text, 0, sizeof log_text);
-    long fd = bpf(PROG_LOAD, &p, sizeof p);
-    say("%s: %ld", name, fd < 0 ? fd : 0);
-    if (fd >= 0) close((int)fd);
+static void explanation(void) {
     const char *line = strstr(log_text, "\nVerification failed: ");
     if (!line) return;
     for (line++; *line && strncmp(line, "processed ", 10);) {
@@ -3309,6 +3306,14 @@ static void explained(const char *name, const struct insn *insns, unsigned count
         say("  |%.*s", n, line);
         line += n + (end != NULL);
     }
+}
+static void explained(const char *name, const struct insn *insns, unsigned count) {
+    struct prog_attr p = attr(insns, count);
+    memset(log_text, 0, sizeof log_text);
+    long fd = bpf(PROG_LOAD, &p, sizeof p);
+    say("%s: %ld", name, fd < 0 ? fd : 0);
+    if (fd >= 0) close((int)fd);
+    explanation();
 }
 #define EXPLAINED(name, ...)                                    \
     do {                                                        \
@@ -4230,6 +4235,45 @@ static int case_explained(void) {
     EXPLAINED_MAPS("a write over 4 bytes of 0, the other half read", I(0x62, 10, 0, -8, 0), CALL(7), JEQ(0, 1, 1), MOV(3, 1), LDX_W(5, 10, -4), MOV(7, 7), I(0x63, 10, 7, -8, 0), LDX_W(5, 10, -8), LDX_W(0, 5, 0), EXIT());
     return 0;
 }
+
+/* `adds` additions to R0 between the instructions `before` and `after`, of
+   a program refused in `after`. The log is shorter than the trace and keeps
+   its end, which is the explanation. */
+static void long_path(const char *name, unsigned adds, const struct insn *before, unsigned first,
+                      const struct insn *after, unsigned last) {
+    static struct insn insns[441600];
+    memcpy(insns, before, first * sizeof *insns);
+    for (unsigned k = 0; k < adds; k++) insns[first + k] = (struct insn)ADD(0, 1);
+    memcpy(insns + first + adds, after, last * sizeof *insns);
+    struct prog_attr p = attr(insns, first + adds + last);
+    memset(log_text, 0, sizeof log_text);
+    long fd = bpf(PROG_LOAD, &p, sizeof p);
+    say("%s: %ld, true size %u", name, fd < 0 ? fd : 0, p.log_true_size);
+    if (fd >= 0) close((int)fd);
+    explanation();
+}
+#define LONG_PATH(name, adds, first, ...)                                        \
+    do {                                                                         \
+        static const struct insn before[] = {first, MOV(0, 0)};                  \
+        static const struct insn after[] = {__VA_ARGS__, EXIT()};                \
+        long_path(name, adds, before, COUNT(before), after, COUNT(after));       \
+    } while (0)
+#define SET_AND_TAKEN MOV(3, 0), CALL(7)
+/* Every row here must differ on an older kernel: the cases are `latest`. */
+static int case_long_paths(void) {
+    LONG_PATH("one event more than are kept", 441505, MOV(6, 0), LDX_W(0, 0, 0));
+    LONG_PATH("a register never written", 441515, MOV(6, 0), MOV_REG(3, 9));
+    LONG_PATH("a register a call took after them", 441515, MOV(3, 0), CALL(7), MOV_REG(2, 3));
+    return 0;
+}
+static int case_long_paths_before(void) {
+    LONG_PATH("a register a call took before them", 441515, SET_AND_TAKEN, MOV_REG(2, 3));
+    LONG_PATH("a register never written, in a function called after them", 441515, MOV(6, 0),
+              I(0x85, 0, 1, 0, 1), EXIT(), MOV_REG(3, 9));
+    return 0;
+}
+#undef LONG_PATH
+#undef SET_AND_TAKEN
 
 /* What the log has at level 1 before the explanation: each instruction of
    the refused path, and what the registers and slots hold after it. Of a
@@ -7558,6 +7602,8 @@ int main(int argc, char **argv) {
     if (!strcmp(mode, "bpf-prog-explained")) return case_explained();
     if (!strcmp(mode, "bpf-prog-trace")) return case_trace();
     if (!strcmp(mode, "bpf-prog-limit")) return case_limit();
+    if (!strcmp(mode, "bpf-prog-long-paths")) return case_long_paths();
+    if (!strcmp(mode, "bpf-prog-long-paths-before")) return case_long_paths_before();
     if (!strcmp(mode, "bpf-prog-far")) return case_far();
     if (!strcmp(mode, "bpf-prog-known-jumps")) return case_known_jumps();
     if (!strcmp(mode, "bpf-prog-rewrites")) return case_rewrites();

@@ -38,8 +38,7 @@ pub(crate) fn reached() {
     REACHED.set(true);
 }
 
-/// Forgets what an earlier call noted ([`reached`]), before the next one runs,
-/// or as the file turns out to have no such operation.
+/// Forgets what an earlier call noted ([`reached`]), before the next one runs.
 pub(crate) fn not_reached() {
     REACHED.set(false);
 }

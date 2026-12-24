@@ -1024,6 +1024,9 @@ impl Device {
 }
 
 impl FileHandle for Device {
+    fn operations(&self) -> paludarium_host::Operations {
+        paludarium_host::Operations::Neither
+    }
     fn as_any(&self) -> Option<&dyn std::any::Any> {
         Some(self)
     }

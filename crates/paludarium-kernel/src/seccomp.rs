@@ -968,6 +968,9 @@ impl Drop for Listener {
 }
 
 impl FileHandle for Listener {
+    fn operations(&self) -> paludarium_host::Operations {
+        paludarium_host::Operations::Neither
+    }
     /// `seccomp_notify_poll`: readable while a call waits to be received,
     /// writable while one received waits for its answer, hung up once no
     /// thread runs the filter.

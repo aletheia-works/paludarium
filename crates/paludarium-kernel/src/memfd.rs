@@ -395,6 +395,15 @@ impl Memfd {
     }
 }
 impl FileHandle for Memfd {
+    fn operations(&self) -> paludarium_host::Operations {
+        if self.is_secret() {
+            paludarium_host::Operations::Neither
+        } else if self.is_huge() {
+            paludarium_host::Operations::Read
+        } else {
+            paludarium_host::Operations::Both
+        }
+    }
     fn write_lock(&self) -> Option<Arc<Mutex<()>>> {
         Some(Arc::clone(&self.writing))
     }

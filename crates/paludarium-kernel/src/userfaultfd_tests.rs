@@ -1940,6 +1940,70 @@ fn get_user_pages_fails_where_a_userfaultfd_may_not_be_waited_for() {
     assert_eq!(f.ret(PWRITE, &[memory, DATA + 0x4100, 4, AREA]), 4);
 }
 
+/// A write to a file that has none, or whose own refuses every call, does not
+/// look at the memory: the first fault a `userfaultfd` hears of is of the
+/// write to a pipe after them.
+#[test]
+fn a_write_that_a_file_refuses_leaves_the_memory_alone() {
+    const PIPE2: u64 = 293;
+    const WRITE: u64 = 1;
+    let mut f = fixture();
+    f.kernel.cancellation = f.kernel.inbox.wake_token();
+    let words = |f: &Fixture, words: &[u32]| {
+        for (n, word) in words.iter().enumerate() {
+            let at = GuestAddr(DATA + 0x4000 + 4 * n as u64);
+            f.mem.write(at, &word.to_le_bytes()).unwrap();
+        }
+        DATA + 0x4000
+    };
+    let map = words(&f, &[2, 4, 4, 1]);
+    let map = f.ret(321, &[0, map, 128]);
+    let handled = words(&f, &[1, 0, 0, 0]);
+    let ruleset = f.ret(444, &[handled, 8, 0]);
+    let pid = u64::from(f.thread.state.pid);
+    let kinds = [
+        map,
+        ruleset,
+        f.ret(291, &[0]),
+        f.ret(283, &[1, 0]),
+        f.ret(434, &[pid, 0]),
+    ];
+    let fd = f.ready(NONBLOCK, 0);
+    assert_eq!(f.register(fd, AREA, 2 * PAGE), 0);
+    assert_eq!(f.ret(PIPE2, &[ARG, 0]), 0);
+    let writer = f.mem.read_u64(GuestAddr(ARG)).unwrap() >> 32;
+    let first = std::sync::atomic::AtomicU64::new(0);
+    let main = |kernel: &mut Kernel, thread: &mut Thread, mem: &AddressSpace| {
+        let mut results = Vec::new();
+        for (file, at) in kinds
+            .iter()
+            .map(|&k| (k, AREA))
+            .chain([(writer, AREA + PAGE)])
+        {
+            thread.cpu.gpr[reg::RAX] = WRITE;
+            thread.cpu.gpr[reg::RDI] = file;
+            thread.cpu.gpr[reg::RSI] = at;
+            thread.cpu.gpr[reg::RDX] = 8;
+            let reason = ExitReason::Syscall {
+                rip: GuestAddr(0x1000),
+            };
+            kernel.handle(thread, mem, reason);
+            results.push(thread.cpu.gpr[reg::RAX]);
+        }
+        results
+    };
+    let results = served_by(&mut f, fd, main, |call, mem, address| {
+        first.store(address, std::sync::atomic::Ordering::SeqCst);
+        // Both, so that the call goes on wherever the fault is.
+        for page in [AREA, AREA + PAGE] {
+            fill(call, mem, fd, page);
+        }
+    });
+    assert_eq!(first.into_inner(), AREA + PAGE);
+    let none = errno(Errno::EINVAL);
+    assert_eq!(results, [none, none, none, none, none, 8]);
+}
+
 /// A copy that waits goes on once the context is closed, as its page is no
 /// longer registered (`VM_FAULT_RETRY`): it reads zeros.
 #[test]

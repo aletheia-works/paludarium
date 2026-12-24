@@ -378,7 +378,39 @@ pub const fn lets_read(flags: u32) -> bool {
 pub const fn lets_write(flags: u32) -> bool {
     matches!(flags & 3, 1 | 2)
 }
+/// Which of read and write a file has, as Linux's `FMODE_CAN_READ` and
+/// `FMODE_CAN_WRITE`: a call for one it has not is `EINVAL` before its range
+/// or its memory is looked at.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Operations {
+    /// Both.
+    Both,
+    /// A read alone.
+    Read,
+    /// A write alone.
+    Write,
+    /// Neither.
+    Neither,
+    /// Both, which refuse every call (`EINVAL`) and never look at the memory.
+    Refusing,
+}
+impl Operations {
+    /// Whether the file has a write, or without `write` a read.
+    pub fn has(self, write: bool) -> bool {
+        match self {
+            Self::Both | Self::Refusing => true,
+            Self::Read => !write,
+            Self::Write => write,
+            Self::Neither => false,
+        }
+    }
+}
 pub trait FileHandle: Send + Sync {
+    /// Which of read and write the file has. A file that wraps another gives
+    /// that one's.
+    fn operations(&self) -> Operations {
+        Operations::Both
+    }
     /// The lock that keeps one write of the file whole against every other
     /// (Linux's `i_rwsem`), which all its descriptions open for writing
     /// share; none for a file whose writes are whole by themselves.

@@ -2498,6 +2498,13 @@ impl GeneratedFile {
     }
 }
 impl FileHandle for GeneratedFile {
+    fn operations(&self) -> paludarium_host::Operations {
+        if self.cannot_write() {
+            paludarium_host::Operations::Read
+        } else {
+            paludarium_host::Operations::Both
+        }
+    }
     fn position_lock(&self) -> Option<&Mutex<()>> {
         Some(&self.position_lock)
     }
@@ -3071,6 +3078,9 @@ impl PagemapFile {
     }
 }
 impl FileHandle for PagemapFile {
+    fn operations(&self) -> paludarium_host::Operations {
+        paludarium_host::Operations::Read
+    }
     fn position_lock(&self) -> Option<&Mutex<()>> {
         Some(&self.position_lock)
     }
@@ -3377,6 +3387,9 @@ fn clear_refs_number(text: &[u8]) -> Result<i64, Errno> {
     Ok(value)
 }
 impl FileHandle for ClearRefsFile {
+    fn operations(&self) -> paludarium_host::Operations {
+        paludarium_host::Operations::Write
+    }
     fn position_lock(&self) -> Option<&Mutex<()>> {
         Some(&self.position_lock)
     }

@@ -2030,6 +2030,9 @@ pub(crate) fn read_guest(
 }
 
 impl FileHandle for EventFile {
+    fn operations(&self) -> paludarium_host::Operations {
+        paludarium_host::Operations::Read
+    }
     /// Linux's `perf_poll`: `POLLHUP` without a buffer, or for an event
     /// whose task has ended and that has no inherited events left; else
     /// what the buffer's last wakeup left (`POLLIN`), which this takes.

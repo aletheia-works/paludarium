@@ -1,10 +1,11 @@
 /* The order in which read, write, pread64 and pwrite64 look at the access
    mode, whether the file has the operation, the range, the count and the
-   position, for each kind of file, and which calls /proc/self/io counts. Run
-   as root. */
+   position, for each kind of file, which calls /proc/self/io counts, and
+   whether a file that refuses a call looks at its memory. Run as root. */
 #define _GNU_SOURCE
 #include <errno.h>
 #include <fcntl.h>
+#include <pthread.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -173,8 +174,43 @@ static void ranged(const char *name, const char *mode, int call, int fd) {
     if (call > 1) printf(" at -1 %ld", negative);
     printf(" counted %ld %ld\n", after[0] - before[0] - 1, after[1] - before[1]);
 }
+/* The first page of two that a userfaultfd hears of. */
+struct watch { int fd; uint64_t at; long first; };
+static void *watcher(void *argument) {
+    struct watch *watch = argument;
+    uint64_t message[4] = {0}, zero[4] = {watch->at, 8192, 0, 0};
+    if (syscall(SYS_read, watch->fd, message, sizeof message) == sizeof message)
+        watch->first = (long)((message[2] - watch->at) / 4096);
+    syscall(SYS_ioctl, watch->fd, 0xc020aa04L, zero); /* UFFDIO_ZEROPAGE */
+    return NULL;
+}
+/* A call with the first page, then a look at the second: page 1 comes first
+   where the call left its memory alone. */
+static void watched(const char *name, int call, int fd) {
+    char *at = mmap(NULL, 8192, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    uint64_t api[3] = {0xaa}, area[4] = {(uintptr_t)at, 8192, 1, 0};
+    struct watch watch = {(int)syscall(323L, 0L), (uintptr_t)at, -1};
+    pthread_t thread;
+    if (syscall(SYS_ioctl, watch.fd, 0xc018aa3fL, api) || syscall(SYS_ioctl, watch.fd, 0xc020aa00L, area)) {
+        printf("no userfaultfd %d\n", errno);
+        return;
+    }
+    pthread_create(&thread, NULL, watcher, &watch);
+    long result = made(call, fd, (uintptr_t)at, 8, 0);
+    (void)*(volatile char *)(at + 4096);
+    pthread_join(thread, NULL);
+    close(watch.fd);
+    munmap(at, 8192);
+    printf("%s %s: %ld, page %ld first\n", name, names[call], result, watch.first);
+}
 
 int main(void) {
+    static const struct kind refused[] = {
+        {"memfd", memory}, {"epoll", polls}, {"io_uring", uring}, {"pidfd", child},
+        {"dev_userfaultfd", faults}, {"map", map}, {"program", program}, {"landlock", landlock},
+        {"secret", secret}, {"huge", huge}, {"mqueue", queue}, {"perf", performance}, {"timerfd", timer},
+        {"signalfd", signals}, {"fscontext", context}, {"cmdline", cmdline}, {"listener", listener},
+    };
     static const char *const modes[] = {"r", "w", "rw"};
     static const struct kind refusing[] = {{"map", map}, {"program", program}, {"landlock", landlock}};
     /* More than a write may take at a time. */
@@ -212,6 +248,14 @@ int main(void) {
             }
         if (missing == 12) printf("%s missing %d\n", kinds[kind].name, errno);
     }
+    /* Writes by all, and reads by those that have none or refuse it. */
+    for (unsigned kind = 0; kind < sizeof refused / sizeof *refused; kind++)
+        for (int call = 1; call >= 0; call--) {
+            if (!call && kind > 8 && kind != sizeof refused / sizeof *refused - 1) continue;
+            int fd = refused[kind].open(O_RDWR);
+            watched(refused[kind].name, call, fd);
+            close(fd);
+        }
     /* Nothing above stays open but the listener's one. */
     printf("open %d\n", dup(0) - lowest);
     printf("closed");

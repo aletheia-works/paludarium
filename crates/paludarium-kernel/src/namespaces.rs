@@ -1256,6 +1256,9 @@ pub(crate) fn file_stat(namespace: &Namespace) -> FileStat {
     }
 }
 impl FileHandle for NamespaceFile {
+    fn operations(&self) -> paludarium_host::Operations {
+        paludarium_host::Operations::Neither
+    }
     fn position_lock(&self) -> Option<&Mutex<()>> {
         Some(&self.position_lock)
     }

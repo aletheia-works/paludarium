@@ -422,6 +422,9 @@ fn siginfo(info: &[u8; 128]) -> [u8; RECORD] {
 }
 
 impl FileHandle for SignalFile {
+    fn operations(&self) -> paludarium_host::Operations {
+        paludarium_host::Operations::Read
+    }
     /// The signals of the calling thread's dispositions, which an epoll
     /// adding the file waits on, as Linux's poll of it waits on the
     /// caller's `sighand_struct`.

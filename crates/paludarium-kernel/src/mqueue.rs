@@ -608,6 +608,9 @@ impl QueueFile {
 }
 
 impl FileHandle for QueueFile {
+    fn operations(&self) -> paludarium_host::Operations {
+        paludarium_host::Operations::Read
+    }
     fn position_lock(&self) -> Option<&Mutex<()>> {
         Some(&self.position_lock)
     }

@@ -1137,6 +1137,9 @@ pub(crate) fn fdinfo(file: &Arc<dyn FileHandle>) -> Option<Vec<u8>> {
 }
 
 impl FileHandle for ProgFile {
+    fn operations(&self) -> paludarium_host::Operations {
+        paludarium_host::Operations::Refusing
+    }
     fn as_any(&self) -> Option<&dyn std::any::Any> {
         Some(self)
     }

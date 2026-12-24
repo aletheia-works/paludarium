@@ -199,6 +199,9 @@ impl State {
     }
 }
 impl FileHandle for FsContext {
+    fn operations(&self) -> paludarium_host::Operations {
+        paludarium_host::Operations::Read
+    }
     fn as_any(&self) -> Option<&dyn std::any::Any> {
         Some(self)
     }

@@ -5774,66 +5774,26 @@ pub(crate) fn output_struct(c: &Context<'_>, addr: u64, b: &[u8]) -> Result<(), 
 }
 /// Linux's largest single read or write (`MAX_RW_COUNT`).
 pub(crate) const MAX_RW_COUNT: usize = 0x7fff_f000;
-/// What a `read`, `write`, `pread64` or `pwrite64` that met `error`, `EFAULT`
-/// or `EINVAL`, gives. Linux asks whether the file has the operation at all
-/// before it looks at the memory (`EINVAL`), and one whose operation always
-/// fails looks at no more than the range. Asked only here, so that a call that
-/// works pays for the range alone.
-#[cold]
-fn refused_call(c: &Context<'_>, a: [u64; 6], write: bool, error: Errno) -> Errno {
-    let Ok(d) = c.files.descriptor(a[0]) else {
-        return error;
-    };
-    let without = if write {
-        cannot_write(&d.file) || has_no_write(&d.file)
-    } else {
-        cannot_read_or_write(&d.file) || has_no_read(&d.file)
-    };
-    if without {
-        crate::io_accounting::not_reached();
-        return Errno::EINVAL;
+/// What Linux asks of a `read`, `write`, `pread64` or `pwrite64` between the
+/// access mode and `rw_verify_area`: whether `file` has the operation at all
+/// (`EINVAL`), then whether all `count` bytes at `at` are in the user half
+/// (`EFAULT`), before the count is cut to [`MAX_RW_COUNT`].
+fn operation_and_range(
+    file: &Arc<dyn FileHandle>,
+    write: bool,
+    at: u64,
+    count: u64,
+) -> Result<(), Errno> {
+    let operations = file.operations();
+    if !operations.has(write) {
+        return Err(Errno::EINVAL);
     }
-    if always_fails(&d.file) && crate::sockets::access_ok_u64(a[1], a[2]).is_ok() {
-        return Errno::EINVAL;
+    crate::sockets::access_ok_u64(at, count)?;
+    if operations == paludarium_host::Operations::Refusing {
+        crate::io_accounting::reached();
+        return Err(Errno::EINVAL);
     }
-    error
-}
-/// Whether `file` has neither a read nor a write on Linux.
-fn has_neither(file: &Arc<dyn FileHandle>) -> bool {
-    file.as_any().is_some_and(|any| {
-        any.is::<crate::epoll::EpollInstance>()
-            || any.is::<crate::io_uring::Ring>()
-            || any.is::<crate::namespaces::NamespaceFile>()
-            || any.is::<crate::processes::PidFd>()
-            || any.is::<crate::seccomp::Listener>()
-            || any.is::<crate::userfaultfd::Device>()
-    })
-}
-/// Whether `file` has no read, besides those of [`cannot_read_or_write`].
-fn has_no_read(file: &Arc<dyn FileHandle>) -> bool {
-    has_neither(file)
-        || file
-            .as_any()
-            .is_some_and(|any| any.is::<crate::proc::ClearRefsFile>())
-}
-/// Whether `file` has no write, besides those of [`cannot_write`].
-fn has_no_write(file: &Arc<dyn FileHandle>) -> bool {
-    has_neither(file)
-        || file.as_any().is_some_and(|any| {
-            any.is::<crate::mounts::FsContext>()
-                || any.is::<crate::mqueue::QueueFile>()
-                || any.is::<crate::perf::EventFile>()
-                || any.is::<crate::signalfd::SignalFile>()
-                || any.is::<crate::timerfd::TimerFile>()
-        })
-}
-/// Whether `file` has a read and a write that refuse every call (`EINVAL`).
-fn always_fails(file: &Arc<dyn FileHandle>) -> bool {
-    file.as_any().is_some_and(|any| {
-        any.is::<crate::bpf::MapFile>()
-            || any.is::<crate::bpf_prog::ProgFile>()
-            || any.is::<crate::landlock::Ruleset>()
-    })
+    Ok(())
 }
 /// The file a positioned read or write uses, checked in the order of Linux's
 /// `ksys_pread64` and `ksys_pwrite64` since its 697f252a941c: the descriptor
@@ -9733,13 +9693,7 @@ mod mtime_tests {
 pub(crate) fn dispatch(c: &mut Context<'_>, a: [u64; 6]) -> Outcome {
     let n = c.number;
     crate::io_accounting::not_reached();
-    let mut result = run(c, n, a);
-    if let Err(e) = result
-        && (e == Errno::EFAULT || e == Errno::EINVAL)
-        && matches!(n, 0 | 1 | 17 | 18)
-    {
-        result = Err(refused_call(c, a, matches!(n, 1 | 18), e));
-    }
+    let result = run(c, n, a);
     if c.files.caches.notify.watching() {
         accessed(c, n, a, &result);
     }
@@ -9852,7 +9806,7 @@ pub(crate) fn run(c: &mut Context<'_>, n: u64, a: [u64; 6]) -> Result<u64, Errno
         // position. On x86-64 the offset of preadv and pwritev is a[3] alone.
         17 => {
             let file = positioned(c, a[0], a[3], false)?;
-            crate::sockets::access_ok_u64(a[1], a[2])?;
+            operation_and_range(&file, false, a[1], a[2])?;
             let len = request(&file, a[2], a[3], true)?;
             crate::io_accounting::reached();
             // A regular file's read copies out up to the page that faults.
@@ -9876,7 +9830,7 @@ pub(crate) fn run(c: &mut Context<'_>, n: u64, a: [u64; 6]) -> Result<u64, Errno
         }
         18 => {
             let file = positioned(c, a[0], a[3], true)?;
-            crate::sockets::access_ok_u64(a[1], a[2])?;
+            operation_and_range(&file, true, a[1], a[2])?;
             let len = request(&file, a[2], a[3], false)?;
             crate::io_accounting::reached();
             let lock = hold_writes(&file);
@@ -9967,11 +9921,7 @@ pub(crate) fn run(c: &mut Context<'_>, n: u64, a: [u64; 6]) -> Result<u64, Errno
                 if !opened {
                     return Err(Errno::EBADF);
                 }
-                if cannot_read_or_write(&d.file) || n == 1 && cannot_write(&d.file) {
-                    return Err(Errno::EINVAL);
-                }
-                // Then the whole range, before the count is cut ([`refused_call`]).
-                crate::sockets::access_ok_u64(a[1], a[2])?;
+                operation_and_range(&d.file, n == 1, a[1], a[2])?;
                 crate::io_accounting::reached();
                 // No bytes are nothing to receive (Linux's `sock_read_iter`).
                 if n == 0 && requested == 0 && crate::sockets::is_socket(&d.file) {

@@ -2951,6 +2951,9 @@ impl paludarium_mmu::PageSource for Mapped {
 }
 
 impl FileHandle for MapFile {
+    fn operations(&self) -> paludarium_host::Operations {
+        paludarium_host::Operations::Refusing
+    }
     fn as_any(&self) -> Option<&dyn std::any::Any> {
         Some(self)
     }

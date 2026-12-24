@@ -487,6 +487,9 @@ impl TimerFile {
     }
 }
 impl FileHandle for TimerFile {
+    fn operations(&self) -> paludarium_host::Operations {
+        paludarium_host::Operations::Read
+    }
     /// Its expiries, placed in time on the machine's clock of wake-ups,
     /// which from now on places every wake-up in time.
     fn watch_wakes(&self, waiter: &Arc<paludarium_host::FirstWakes>) -> bool {

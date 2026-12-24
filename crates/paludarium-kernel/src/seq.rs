@@ -471,6 +471,13 @@ pub(crate) fn give_back(file: &dyn std::any::Any, n: usize) -> bool {
     true
 }
 impl FileHandle for SeqFile {
+    fn operations(&self) -> paludarium_host::Operations {
+        if cannot_write(self) {
+            paludarium_host::Operations::Read
+        } else {
+            paludarium_host::Operations::Both
+        }
+    }
     fn position_lock(&self) -> Option<&Mutex<()>> {
         Some(&self.position_lock)
     }

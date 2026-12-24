@@ -643,6 +643,9 @@ fn between(
 }
 
 impl FileHandle for Ruleset {
+    fn operations(&self) -> paludarium_host::Operations {
+        paludarium_host::Operations::Refusing
+    }
     fn as_any(&self) -> Option<&dyn std::any::Any> {
         Some(self)
     }

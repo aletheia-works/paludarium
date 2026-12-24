@@ -2609,7 +2609,10 @@ still follow 7.0 and are moving to master
   a descriptor's place does not follow them.
   An open with `O_TRUNC` that takes a file's set-ID bits is one event on
   Linux, `IN_MODIFY | IN_ATTRIB`; here it is two, `IN_MODIFY` and
-  `IN_ATTRIB`. This is being implemented.
+  `IN_ATTRIB`. An open with `O_TRUNC` also empties the file, and tells `IN_MODIFY`,
+  before a fanotify group has answered its `FAN_OPEN_PERM`, so one that is
+  denied has emptied it; Linux empties it once the open is let through, after
+  `IN_OPEN`. Both are being implemented.
 - **Share of deadline tasks, in part**: there is no
   `sched/fair_server` in debugfs, which sets what each CPU keeps from
   deadline tasks: it is Linux's default, 5%.

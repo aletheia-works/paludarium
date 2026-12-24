@@ -2179,7 +2179,9 @@ paludarium は、まだ若いプロジェクトです。次のことは、今は
   場所もそれを追いません。
   `O_TRUNC` で開いてファイルの set-ID ビットが消えるとき、Linux のイベントは
   `IN_MODIFY | IN_ATTRIB` の 1 つですが、ここでは `IN_MODIFY` と `IN_ATTRIB` の 2 つです。
-  これは実装中です。
+  また、`O_TRUNC` の open は、fanotify のグループが `FAN_OPEN_PERM` に答える前にファイルを空にし、
+  `IN_MODIFY` を伝えます。そのため、断られた open でもファイルは空になります。Linux は、open が
+  許されて `IN_OPEN` を伝えたあとで空にします。どちらも実装中です。
 - **名前空間で Linux 7.0 と違うところ**：Linux master に従います。CI のランナーの
   Linux 7.0 には、次の変更がありません。chroot したスレッドは、自分のユーザーの名前空間での
   `CAP_SYS_CHROOT` がなければほかのものに入れません（2f5b01184af4）。exec の確かめのための

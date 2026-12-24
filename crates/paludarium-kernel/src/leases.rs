@@ -327,9 +327,6 @@ enum Opens {
     Broken,
     /// It refused one of this file.
     Refused(Key),
-    /// The open asked fanotify's groups, and goes on once they answered
-    /// ([`ask_first`]).
-    Asked,
 }
 
 thread_local! {
@@ -351,18 +348,6 @@ pub(crate) fn any(caches: &PageCaches) -> bool {
 /// [`opening`] then waits for.
 pub(crate) fn conflict(caches: &PageCaches, key: Key) -> bool {
     leases(caches).iter().any(|l| l.conflicts(key, false))
-}
-
-/// Refuses an open that asked its `FAN_OPEN_PERM` and would empty the file,
-/// for [`breaking`] to wait for the answers before it opens again: Linux
-/// empties it (`handle_truncate`) once it is open. Nothing for an open of the
-/// kernel's own.
-pub(crate) fn ask_first() -> Result<(), Errno> {
-    if !matches!(OPENS.with(Cell::get), Opens::Broken) {
-        return Ok(());
-    }
-    OPENS.with(|opens| opens.set(Opens::Asked));
-    Err(Errno::EAGAIN)
 }
 
 /// Where `do_dentry_open` calls `break_lease`: refuses the guest's open of
@@ -404,10 +389,8 @@ pub(crate) fn breaking<T>(
         } else {
             open(c)
         };
-        let key = match OPENS.with(|opens| opens.replace(outer)) {
-            Opens::Refused(key) => Some(key),
-            Opens::Asked => None,
-            Opens::Kept | Opens::Broken => return result,
+        let Opens::Refused(key) = OPENS.with(|opens| opens.replace(outer)) else {
+            return result;
         };
         // The refused open's `FAN_OPEN_PERM` is answered before it breaks
         // the lease (`security_file_open` comes before `break_lease`), and
@@ -417,7 +400,6 @@ pub(crate) fn breaking<T>(
             crate::fanotify::answers(c, pending)?;
             asked = true;
         }
-        let Some(key) = key else { continue };
         let caches = Arc::clone(&c.files.caches);
         // Given back only once its successor is counted.
         _access = Some(if writes(flags) {

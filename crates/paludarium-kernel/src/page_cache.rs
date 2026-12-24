@@ -2054,20 +2054,6 @@ impl CoherentFile {
         if !self.inner.reopens() {
             return Err(Errno(6)); // ENXIO
         }
-        // Emptied once fanotify's groups let the open through, as by path.
-        if key.is_some()
-            && flags & O_TRUNC != 0
-            && self.caches.notify.fan.active()
-            && quiet_now().is_none()
-            && crate::inotify::reported_open()
-            && crate::fanotify::asks_open()
-        {
-            let asked = crate::fanotify::asked();
-            self.event(crate::fanotify::OPEN_PERM);
-            if crate::fanotify::asked() > asked {
-                crate::leases::ask_first()?;
-            }
-        }
         // `do_dentry_open`'s `break_lease`.
         if !read_only
             && crate::leases::any(&self.caches)
@@ -2716,23 +2702,6 @@ impl HostFs for CoherentFs {
             }
         {
             return Err(EROFS);
-        }
-        // An open that empties the file does so once fanotify's groups let
-        // it through.
-        if flags & (O_TRUNC | O_PATH) == O_TRUNC
-            && flags & (O_CREAT | O_EXCL) != O_CREAT | O_EXCL
-            && flags & O_DIRECTORY == 0
-            && notify.fan.active()
-            && quiet_now().is_none()
-            && let Ok((device, stat)) = lookup()
-            && stat.mode & 0o170000 == REGULAR
-        {
-            let asked = crate::fanotify::asked();
-            let place = Place::opened_at(&self.inner, path);
-            crate::inotify::Closing::ask_open(&self.caches, &self.inner, place, device, &stat);
-            if crate::fanotify::asked() > asked {
-                crate::leases::ask_first()?;
-            }
         }
         // `do_dentry_open`'s `break_lease`, unless the open fails before it:
         // on a name taken, a file that is no directory, or a read-only

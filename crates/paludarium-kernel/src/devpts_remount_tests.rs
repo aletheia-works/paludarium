@@ -617,30 +617,44 @@ fn a_walk_in_dev_shm_does_not_search_dev() {
 /// An `O_CREAT` open that ends at `/dev/shm` searches `/dev` only when its walk
 /// goes through it, whichever way it comes: `EACCES` then to a user who may not
 /// search `/dev`, else `EISDIR`, or `EEXIST` with `O_EXCL`, which follows no
-/// last link. The ways that still differ from Linux, by a relative path or a
-/// link through `/proc` and by `.` or `..`, are in
-/// `docs/guide/limitations.md`.
+/// last link.
+/// The ways that still differ from Linux, by a relative path through a link in
+/// `/proc`, are in `docs/guide/limitations.md`.
 #[test]
 fn dev_is_searched_only_by_a_walk_through_it() {
     const OPENAT: u64 = 257;
     let mut e = Env::new();
+    assert_eq!(e.on(MKDIR, "/tmp/closed", [0o755, 0]), 0);
     for (to, at) in [
         ("/dev/shm", "/tmp/shm"),
         (".", "/dev/shm/here"),
         ("..", "/dev/shm/up"),
+        (".", "/tmp/closed/here"),
     ] {
         let (to, at) = (e.put(1, to), e.put(2, at));
         assert_eq!(e.call(SYMLINK, [to, at, 0, 0, 0]), 0);
     }
-    let [root, tmp, dev, shm] = ["/", "/tmp", "/dev", "/dev/shm"].map(|at| {
+    let [root, tmp, dev, shm, pts] = ["/", "/tmp", "/dev", "/dev/shm", "/dev/pts"].map(|at| {
         let fd = e.on(OPEN, at, [0o200_000, 0]);
         assert!(fd >= 0, "{at}");
         fd as u64
     });
-    let to = format!("/proc/self/fd/{root}/tmp/shm");
-    let (to, at) = (e.put(1, &to), e.put(2, "/tmp/by-root"));
-    assert_eq!(e.call(SYMLINK, [to, at, 0, 0, 0]), 0);
-    assert_eq!(e.on(CHMOD, "/dev", [0o700, 0]), 0);
+    for (to, at) in [
+        (format!("/proc/self/fd/{pts}/."), "/tmp/by-pts"),
+        (format!("/proc/self/fd/{root}/dev/pts/."), "/tmp/to-pts"),
+        (format!("/proc/self/fd/{root}/tmp/."), "/tmp/to-tmp"),
+        (format!("/proc/self/fd/{root}/tmp/shm"), "/tmp/by-root"),
+        (format!("/proc/self/fd/{shm}/here"), "/tmp/by-shm"),
+        (format!("/proc/self/fd/{shm}/new"), "/tmp/by-new"),
+        (format!("/proc/self/fd/{shm}/."), "/tmp/by-dot"),
+        (format!("/proc/self/fd/{root}/dev/shm"), "/tmp/by-dev"),
+    ] {
+        let (to, at) = (e.put(1, &to), e.put(2, at));
+        assert_eq!(e.call(SYMLINK, [to, at, 0, 0, 0]), 0);
+    }
+    for closed in ["/dev", "/tmp/closed"] {
+        assert_eq!(e.on(CHMOD, closed, [0o700, 0]), 0);
+    }
     e.t.state.credentials.fsuid = 1000;
     e.t.state.credentials.fsgid = 1000;
     e.t.state.credentials.effective = 0;
@@ -672,11 +686,27 @@ fn dev_is_searched_only_by_a_walk_through_it() {
         (root, format!("proc/self/fd/{shm}/here"), EISDIR, EEXIST),
         (FDCWD, format!("/proc/self/fd/{shm}"), EISDIR, EEXIST),
         (root, format!("proc/self/fd/{shm}"), EISDIR, EEXIST),
+        (FDCWD, "/tmp/by-shm".into(), EISDIR, EEXIST),
+        (tmp, "by-shm".into(), EISDIR, EEXIST),
+        (tmp, "by-dev".into(), EACCES, EEXIST),
+        (FDCWD, "/tmp/by-dot".into(), EISDIR, EEXIST),
+        (tmp, "by-dot".into(), EISDIR, EEXIST),
+        (tmp, "by-pts".into(), EISDIR, EEXIST),
+        (tmp, "to-pts".into(), EACCES, EEXIST),
+        (tmp, "to-tmp".into(), EISDIR, EEXIST),
         // Out of it and back.
         (shm, "../shm".into(), EACCES, EACCES),
         (shm, "up/shm".into(), EACCES, EACCES),
+        (shm, "..".into(), EISDIR, EEXIST),
+        (shm, "../".into(), EISDIR, EEXIST),
+        (shm, ".".into(), EISDIR, EEXIST),
+        (shm, "./".into(), EISDIR, EEXIST),
+        (pts, ".".into(), EISDIR, EEXIST),
+        (pts, "..".into(), EISDIR, EEXIST),
         (shm, "up".into(), EISDIR, EEXIST),
         (root, format!("proc/self/fd/{shm}/../shm"), EACCES, EACCES),
+        // A closed directory elsewhere.
+        (root, "tmp/closed/here".into(), EACCES, EACCES),
     ];
     let mut wrong = Vec::new();
     for (dir, name, plain, exclusive) in &rows {
@@ -691,6 +721,60 @@ fn dev_is_searched_only_by_a_walk_through_it() {
         }
     }
     assert!(wrong.is_empty(), "{}\n{}", wrong.len(), wrong.join("\n"));
+    // A new file is made there too.
+    let path = e.put(1, "by-new");
+    assert!(e.call(OPENAT, [tmp, path, 0o102, 0o600, 0]) >= 0);
+}
+/// `.` and `..` that end at a mount's root in `/dev`, or at `/dev` or `/proc`,
+/// are a directory to an open with `O_CREAT`, whoever asks.
+#[test]
+fn dots_with_o_creat_end_at_a_directory() {
+    const OPENAT: u64 = 257;
+    let mut e = Env::new();
+    let at = [
+        "/dev",
+        "/dev/shm",
+        "/dev/pts",
+        "/dev/mqueue",
+        "/proc",
+        "/proc/self",
+    ];
+    let at = at.map(|at| (at, e.on(OPEN, at, [0o200_000, 0])));
+    for user in [0, 1000] {
+        e.t.state.credentials.fsuid = user;
+        for (from, fd) in at {
+            assert!(fd >= 0, "{from}");
+            for name in [".", "./", "..", "../"] {
+                for (flags, expected) in [(0o100, EISDIR), (0o102, EISDIR), (0o302, EEXIST)] {
+                    let path = e.put(1, name);
+                    let got = e.call(OPENAT, [fd as u64, path, flags, 0o600, 0]);
+                    assert_eq!(got, expected, "{name} from {from} {flags:o} by {user}");
+                }
+            }
+        }
+    }
+    // A `..` is looked up only in a directory that is there.
+    e.t.state.credentials.fsuid = 0;
+    assert!(e.on(OPEN, "/dev/shm/file", [0o101, 0o600]) >= 0);
+    let mut wrong = Vec::new();
+    for from in ["/dev/shm", "/dev/pts", "/dev", "/proc"] {
+        for (name, expected) in [("none/..", ENOENT), ("none/.", ENOENT)] {
+            for flags in [0o100, 0o300] {
+                let path = format!("{from}/{name}");
+                let got = e.on(OPEN, &path, [flags, 0o600]);
+                if got != expected {
+                    wrong.push(format!("{path} {flags:o}: {got}"));
+                }
+            }
+        }
+    }
+    for flags in [0o100, 0o300] {
+        let got = e.on(OPEN, "/dev/shm/file/..", [flags, 0o600]);
+        if got != ENOTDIR {
+            wrong.push(format!("file/.. {flags:o}: {got}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 /// `O_CREAT | O_EXCL` of a symbolic link to a name that is not there is
 /// `EEXIST`, whatever the mount the link leads to.

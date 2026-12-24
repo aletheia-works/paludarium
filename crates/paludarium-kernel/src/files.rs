@@ -13416,6 +13416,18 @@ fn creating_through_link(
     crate::permissions::may_follow_links(c.files, credentials, dir, raw, follow)?;
     crate::permissions::search(c.files, credentials, dir, raw, follow)?;
     let mut reached = reached?;
+    // The end by a link's `.` is searched from where a link of `/proc` before
+    // the `.` led, which the end's own path does not tell.
+    if let Some(end) = &reached
+        && generated_names::mounted_directory(end)
+        && c.files.jumped(end).is_none()
+        && let Some((target, _)) = into_generated_counted(&*fs, name, follow)
+    {
+        let at = through_magic_links(c, target)?;
+        if paludarium_vfs::normalize_path(&at).is_ok_and(|at| at == *end) {
+            reached = Some(at);
+        }
+    }
     if slash && let Some(path) = &mut reached {
         path.push(b'/');
     }
@@ -15695,8 +15707,18 @@ fn through_generated_links(
         let Some((target, followed)) = into_generated_counted(&*c.files.fs(), &p, follow) else {
             return Ok(reached);
         };
-        let jumped = through_magic_links(c, generated_dots(c, &target)?)?;
-        links += followed + c.files.links_used(&jumped);
+        // A link of `/proc` comes before a dot after it (`fd/3/name/.`), and
+        // the dots before what may be another link (`self/../self/cwd/name`).
+        let target = through_magic_links(c, target)?;
+        links += followed + c.files.links_used(&target);
+        let dotted = generated_dots(c, &target)?;
+        let jumped = if dotted == target {
+            target
+        } else {
+            let jumped = through_magic_links(c, dotted)?;
+            links += c.files.links_used(&jumped);
+            jumped
+        };
         if links > 40 {
             return Err(Errno(40)); // ELOOP
         }

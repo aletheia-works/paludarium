@@ -698,6 +698,33 @@ fn renamed(
     Err(Errno::EPERM)
 }
 
+/// Whether `p` is the root of a mount the kernel makes: `/proc`, `/dev` or
+/// `/sys`, or one in `/dev`.
+pub(crate) fn mounted_directory(p: &[u8]) -> bool {
+    paludarium_vfs::normalize_path(p).is_ok_and(|at| {
+        super::Generated::of(&at).root()
+            || matches!(
+                &at[..],
+                b"/sys" | b"/dev/pts" | b"/dev/mqueue" | b"/dev/shm"
+            )
+    })
+}
+
+/// The look-up of what the `.` or `..` that `p` ends in comes after: it must
+/// be a directory that is there.
+fn before_dots(c: &Context<'_>, p: &[u8]) -> Result<(), Errno> {
+    let end = crate::permissions::trimmed(p);
+    let Some(slash) = end.iter().rposition(|&b| b == b'/') else {
+        return Ok(());
+    };
+    // A path whose dots the walk took out already is where they led.
+    if !matches!(last_of(p), Last::Dot | Last::DotDot) || slash == 0 {
+        return Ok(());
+    }
+    let (stat, ..) = super::named(c, &end[..slash], true)?;
+    is_directory(&stat).then_some(()).ok_or(Errno::ENOTDIR)
+}
+
 /// What an open with `O_CREAT` of `raw`, which names a directory, gives:
 /// `EISDIR` for a name that ends in a slash, before the lookup, else `EEXIST`
 /// with `O_EXCL` (`exclusive`) and `EISDIR` without.
@@ -737,10 +764,14 @@ pub(crate) fn open_create(c: &Context<'_>, raw: &[u8], p: &[u8], flags: u32) -> 
             None
         }
     };
-    // The root of a mount of `/proc` or `/dev`, by its `.` or a `..` to it,
-    // where a walk has ended. The way is checked below for a path as written.
+    // The root of a mount of `/proc`, `/dev` or `/sys` or of one in `/dev`, by
+    // its `.` or a `..` to it, where a walk has ended: no directory above it is
+    // searched. The open checks the way for a path as written.
     let dots = matches!(last_of(raw), Last::Dot | Last::DotDot);
-    if dots && super::Generated::of(p).root() {
+    if dots && mounted_directory(p) {
+        if let Err(error) = before_dots(c, p) {
+            return Some(error);
+        }
         return Some(if exclusive {
             Errno::EEXIST
         } else {

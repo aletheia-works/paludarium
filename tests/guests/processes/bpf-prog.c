@@ -4910,6 +4910,14 @@ static int tcp_listener(int family, struct sockaddr_storage *at, socklen_t *len)
         return -1;
     return s;
 }
+/* The connection that comes to the listener `l`. It is waited for: the
+   client is woken as the SYN-ACK comes, before the acknowledgement that
+   puts the connection in the listener's queue is sent. */
+static int tcp_accept(int l) {
+    struct pollfd ready = {.fd = l, .events = POLLIN};
+    poll(&ready, 1, 2000);
+    return accept(l, NULL, NULL);
+}
 /* A connection to the listener `l` at `at`: whether it is made within
    `ms` (connect's result after it, 1 for made, 0 for still waiting), and
    whether the listener has it to accept; `keep` keeps the client open. */
@@ -4927,7 +4935,7 @@ static int tcp_try(const char *name, int family, int l, const struct sockaddr_st
             r = error ? -error : 1;
         }
     }
-    int a = r == 1 ? accept(l, NULL, NULL) : -1;
+    int a = r == 1 ? tcp_accept(l) : -1;
     say("%s connect %d accept %d", name, r, a >= 0 ? 1 : -errno);
     if (a >= 0) close(a);
     if (!keep) close(c);
@@ -4998,7 +5006,7 @@ static void tcp_family(int family) {
     int error = 0;
     socklen_t elen = sizeof error;
     getsockopt(c, SOL_SOCKET, SO_ERROR, &error, &elen);
-    int a = accept(l, NULL, NULL);
+    int a = tcp_accept(l);
     say("%s sent again ready %d error %d accept %d", f, made, error, a >= 0 ? 1 : -errno);
     if (a >= 0) close(a);
     close(c);
@@ -5010,7 +5018,7 @@ static void tcp_family(int family) {
     c = socket(family, SOCK_STREAM | SOCK_NONBLOCK, 0);
     connect(c, (struct sockaddr *)&at, len);
     poll(&ready, 1, 2000);
-    a = accept(l, NULL, NULL);
+    a = tcp_accept(l);
     say("%s accepted %d", f, a >= 0);
     snprintf(name, sizeof name, "%s accepted's filter", f);
     get_classic(name, a, 2);

@@ -1445,7 +1445,7 @@ pub struct Kernel {
 struct Published {
     tid: u32,
     name: [u8; 16],
-    signals: (u64, u64, u64),
+    signals: (u64, u64),
     memory: usize,
     files: [usize; 3],
     credentials: credentials::Credentials,
@@ -2065,16 +2065,12 @@ impl Kernel {
     /// Publishes what other processes read of this thread in `/proc`, when
     /// it has changed since the last time.
     pub(crate) fn publish(&mut self, tid: u32, state: &ThreadState, mem: &AddressSpace) {
-        let set = |target| {
-            state
-                .pending
-                .iter()
-                .filter(|s| s.target == target && (1..=64).contains(&s.number))
-                .fold(0u64, |mask, s| mask | 1 << (s.number - 1))
-        };
-        let pending = set(signals::PendingTarget::Thread);
-        let taken_in = set(signals::PendingTarget::Process);
-        let signals = (state.signal_mask, pending, taken_in);
+        let pending = state
+            .pending
+            .iter()
+            .filter(|s| (1..=64).contains(&s.number))
+            .fold(0u64, |mask, s| mask | 1 << (s.number - 1));
+        let signals = (state.signal_mask, pending);
         let memory = std::ptr::from_ref(mem).addr();
         let files = self.files.identity();
         if self.published.as_ref().is_some_and(|p| {
@@ -2096,7 +2092,6 @@ impl Kernel {
                 name: state.name,
                 blocked: signals.0,
                 pending,
-                taken_in,
                 credentials: state.credentials.clone(),
                 memory: Some(mem.view()),
                 files: self.files.view(),

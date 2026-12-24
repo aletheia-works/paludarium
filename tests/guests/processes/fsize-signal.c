@@ -14,12 +14,13 @@
 
 static sigset_t only;
 
-/* The two sets of pending signals /proc shows, then each SIGXFSZ taken. */
+/* The thread's pending signals as /proc shows them, then each SIGXFSZ taken:
+   the thread's own, then the process's. */
 static void pending(void) {
     FILE *status = fopen("/proc/thread-self/status", "re");
     char line[256];
     while (status && fgets(line, sizeof line, status))
-        if (!strncmp(line, "SigPnd:", 7) || !strncmp(line, "ShdPnd:", 7)) {
+        if (!strncmp(line, "SigPnd:", 7)) {
             line[strcspn(line, "\n")] = 0;
             printf(" %s", line);
         }

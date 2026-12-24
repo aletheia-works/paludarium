@@ -2274,7 +2274,16 @@ still follow 7.0 and are moving to master
   on top of it, or from one in a mount moved beneath another
   (`MOVE_MOUNT_BENEATH`), finds the files of the mount on top, where Linux
   finds those of the mount it entered; once `MNT_DETACH` takes the mount on
-  top away, it is on the mount it entered again, as on Linux. A mount ID is the lowest free one
+  top away, it is on the mount it entered again, as on Linux.
+  `umount2`, `mount` and the calls beside them take a link in
+  `/proc/<pid>/fd` by that path too: once the mount the file was opened on is
+  moved or detached and another is in its place, they act on that one, where
+  Linux acts on the moved one and gives `EINVAL` for a detached one. A mount on
+  a directory that a rename in another mount namespace takes out of the
+  directory a bind mount shows stays listed in `/proc/self/mountinfo` at its
+  old place, also after a rename brings the directory back under another name;
+  Linux lists it only while the bind shows its directory, at the place it has.
+  A mount ID is the lowest free one
   from 21, and the root's parent is shown as 1. A bind mount keeps its source by
   path: when its source is removed it shows nothing, where Linux keeps the deleted
   directory and mountinfo marks it `//deleted`. A descriptor's mount ID (`statx` with
@@ -2992,7 +3001,7 @@ still follow 7.0 and are moving to master
   mounted host directory that the user may search but not read (such as mode
   `0300`), each call on a name in it gives `EACCES` on a macOS host
   (`stat`, `open`, `mkdir`, `unlink`, `rename`). Linux needs no read
-  permission for them. This is being implemented.
+  permission for them.
 - **Errors of a mounted host directory on macOS and Windows**: a macOS
   host's `EPERM` (a locked file, or a directory its privacy settings
   protect) reaches the guest as `EACCES`. A name with a character Windows

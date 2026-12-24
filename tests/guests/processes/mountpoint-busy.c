@@ -571,6 +571,38 @@ int main(int argc, char **argv) {
     need(chdir("/"), "chdir");
     printf("  umount=%d", unmount("view"));
     printf(" %d\n", unmount("over/m"));
+    /* A mount in a bind of a directory, whose place a rename elsewhere takes
+       out of that directory: no path from the root leads to its files. */
+    directory("whole");
+    directory("whole/in");
+    directory("whole/in/d");
+    child = elsewhere();
+    if (child == 0) {
+        printf("out of it bind=%d", bind_on("whole/in", "view"));
+        printf(" mount=%d", tmpfs("view/d"));
+        file("view/d/f");
+        directory("view/d/e");
+        int fd = open(at("view/d/f"), O_RDONLY);
+        need(fd, "f");
+        need(chdir(at("view/d/e")), "chdir");
+        for (int i = 0; i < 2; i++) {
+            path_of("file", fd);
+            path_of("cwd", -1);
+            char here[256];
+            long length = syscall(SYS_getcwd, here, sizeof here);
+            shown("getcwd", length < 0 ? strerror(errno) : here);
+            printf("\n");
+            if (!i) turn(1, 1);
+        }
+        fflush(stdout);
+        _exit(0);
+    }
+    turn(0, 1);
+    printf("  rename=%d\n", move("whole/in/d", "whole/d", 0));
+    ended(child);
+    need(rmdir(at("whole/d")), "d");
+    need(rmdir(at("whole/in")), "in");
+    need(rmdir(at("whole")), "whole");
     /* A program under a mount made since it started. */
     directory("run");
     copy_program("run/program");

@@ -25,6 +25,7 @@ use core::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddr
 use paludarium_host::net::{Driver, Event, Lookup, Phase, Stream};
 use paludarium_host::{FileHandle, FileStat};
 use paludarium_types::{Errno, GuestAddr};
+use std::cell::Cell;
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, Weak};
@@ -4896,7 +4897,7 @@ impl InetSocket {
             key,
         })
     }
-    /// Queues the stamps `marks` asks for of the datagram `sent` made of
+    /// The stamps `marks` asks for of the datagram `sent` made of
     /// `payload`, as the device `device` of MTU `mtu` sends it, with the
     /// link header from `link.1` to `link.0`: first as it goes to the
     /// device's queue (`__dev_queue_xmit`), then as the device sends it
@@ -4906,9 +4907,7 @@ impl InetSocket {
     /// it holds nothing and comes from no device; else it holds the first
     /// packet whole, from its link header on, and takes of the receive
     /// buffer what that packet does. Its key goes with
-    /// `SOF_TIMESTAMPING_OPT_ID`. Each takes its place in the receive
-    /// buffer, where that has room for it, before the datagram comes to any
-    /// socket, and is told of later ([`Stamps::show`]).
+    /// `SOF_TIMESTAMPING_OPT_ID`. They take nothing yet ([`deliver`]).
     fn stamp(
         &self,
         marks: Marks,
@@ -4930,14 +4929,16 @@ impl InetSocket {
         let data = if timestamps.numbered() { marks.key } else { 0 };
         let mut stamps = Stamps {
             socket: self,
-            made: VecDeque::new(),
+            buffer: usize::try_from(options.receive_buffer).unwrap_or(0),
+            made: Vec::new(),
+            queued: 0,
         };
         // `SCM_TSTAMP_SCHED`, then `SCM_TSTAMP_SND`.
         for (info, wanted) in [(1, marks.scheduled), (0, marks.sent)] {
-            if !wanted || !takes_place(&mut self.lock(), &options, size) {
+            if !wanted {
                 continue;
             }
-            stamps.made.push_back(QueuedError {
+            stamps.made.push(QueuedError {
                 origin: ErrorOrigin::Timestamping,
                 errno: ENOMSG,
                 kind: 0,
@@ -6155,7 +6156,6 @@ impl InetSocket {
         step: Step<'_>,
     ) -> Result<usize, Errno> {
         let options = *self.options();
-        // Before the lock, which they take as they are dropped.
         let mut stamps = None;
         let mut s = self.lock();
         // Its port comes first, before it has an address
@@ -6735,8 +6735,7 @@ impl InetSocket {
     /// `way`, to those `arriving`, or its segments. First the socket's
     /// filter runs on it, which may drop it or keep only its first bytes
     /// (`sk_filter_trim_cap`); it takes as much as it did as it came, however
-    /// much the filter kept. It takes its place in the receive buffer, where
-    /// that has room for it, and nothing of the memory limit yet.
+    /// much the filter kept. It takes nothing yet ([`count`]).
     fn take_in<'a>(
         self: &Arc<Self>,
         from: SocketAddr,
@@ -6771,24 +6770,13 @@ impl InetSocket {
             }
             _ => None,
         };
-        let v6 = plain(from.ip()).is_ipv6();
-        let mut s = self.lock();
         let Some(kept) = kept else {
+            let mut s = self.lock();
             s.drops = s.drops.wrapping_add(1);
+            let v6 = plain(from.ip()).is_ipv6();
             self.network.mib.udp(v6, crate::snmp::Udp::InErrors);
             return;
         };
-        // It would take the buffer past `SO_RCVBUF` while something waits,
-        // as Linux's `__udp_enqueue_schedule_skb` drops it: an empty buffer
-        // takes one of any size, unless `SO_RCVBUF` is over half of
-        // `INT_MAX`. That it stays under without `SO_RCVBUFFORCE`, which is
-        // not taken here, so only the first clause drops for now.
-        let limit = usize::try_from(options.receive_buffer).unwrap_or(0);
-        let full = s.rmem + size > limit && (s.rmem > 0 || limit > (i32::MAX >> 1) as usize);
-        if !full {
-            s.rmem += size;
-        }
-        drop(s);
         arriving.push(Arriving {
             receiver: Arc::clone(self),
             from,
@@ -6801,7 +6789,8 @@ impl InetSocket {
                 answering,
             },
             size,
-            placed: !full,
+            buffer: usize::try_from(options.receive_buffer).unwrap_or(0),
+            placed: Cell::new(false),
         });
     }
     /// Queues `one`, which is on its way in here ([`Self::take_in`]) and
@@ -6809,7 +6798,7 @@ impl InetSocket {
     /// memory limit had no room for is dropped, with nothing `held`.
     fn put(
         &self,
-        mut one: Arriving<'_>,
+        one: Arriving<'_>,
         held: Option<HeldBytes>,
         (sent, page): (&arrival::Sent, Option<&Arc<PageHold>>),
     ) {
@@ -6820,11 +6809,8 @@ impl InetSocket {
             // `__udp_queue_rcv_skb`: `ENOMEM` counts twice.
             self.network.mib.udp(v6, crate::snmp::Udp::RcvbufErrors);
             self.network.mib.udp(v6, crate::snmp::Udp::InErrors);
-            // Before `one` goes, which gives its place back.
-            drop(s);
             return;
         };
-        one.placed = false;
         let seq = s.received;
         s.received += 1;
         s.inbox.push_back(Datagram {
@@ -10554,66 +10540,53 @@ fn queue_error(
     options: &Options,
     mut error: QueuedError,
 ) -> bool {
+    // The buffer first, so that one it has no room for takes none of the
+    // memory limit from others even for a moment.
+    if !error_fits(s, options, error.size) {
+        return false;
+    }
     let Some(held) = hub.hold(error.size) else {
         return false;
     };
     error._held = held;
     queue_held_error(s, options, error)
 }
+/// Whether the receive buffer has room for an error that takes `size`.
+fn error_fits(s: &State, options: &Options, size: usize) -> bool {
+    s.rmem + size < usize::try_from(options.receive_buffer).unwrap_or(0)
+}
 /// [`queue_error`] whatever the memory limit has room for: of a TCP socket's
 /// stamp, which does not count against it yet.
 fn queue_held_error(s: &mut State, options: &Options, error: QueuedError) -> bool {
-    let queued = takes_place(s, options, error.size);
-    if queued {
-        s.errors.push_back(error);
+    if !error_fits(s, options, error.size) {
+        return false;
     }
-    queued
+    s.rmem += error.size;
+    s.errors.push_back(error);
+    true
 }
-/// Takes `size` bytes of the receive buffer for an error to be queued,
-/// where it has room for them.
-fn takes_place(s: &mut State, options: &Options, size: usize) -> bool {
-    let limit = usize::try_from(options.receive_buffer).unwrap_or(0);
-    let room = s.rmem + size < limit;
-    if room {
-        s.rmem += size;
-    }
-    room
-}
-/// The transmit stamps of a datagram on its way, which have their places in
-/// the receive buffer of the `socket` that sent it and are not told of yet.
-/// Dropped, they leave them.
+/// The transmit stamps a datagram of the `socket` asks for, whose `SO_RCVBUF`
+/// is `buffer`: those `made`, and how many of them then `queued` ([`count`])
+/// that it is not told of yet.
 struct Stamps<'a> {
     socket: &'a InetSocket,
-    made: VecDeque<QueuedError>,
+    buffer: usize,
+    made: Vec<QueuedError>,
+    queued: usize,
 }
-impl Stamps<'_> {
-    /// Queues them and tells of each, now that the datagram counts where it
-    /// comes to. One the memory limit has no room for besides is lost, as
-    /// one the receive buffer has no room for is, and ends nobody.
-    fn show(mut self) {
-        while let Some(stamp) = self.made.front_mut() {
-            let Some(held) = self.socket.hub.hold(stamp.size) else {
-                break;
-            };
-            stamp._held = held;
-            let stamp = self.made.pop_front();
-            self.socket.lock().errors.extend(stamp);
-            self.socket.report_error();
-        }
-    }
+/// Queues the stamps, if any, of a datagram that comes to no socket, as far as
+/// there is room for them, and tells of them.
+fn show(mut stamps: Option<Stamps<'_>>) {
+    // Nothing here ends a process.
+    let _ = count(&[], stamps.as_mut());
+    tell(stamps);
 }
-impl Drop for Stamps<'_> {
-    fn drop(&mut self) {
-        let places: usize = self.made.iter().map(|stamp| stamp.size).sum();
-        if places > 0 {
-            self.socket.lock().rmem -= places;
-        }
-    }
-}
-/// [`Stamps::show`] of any there are.
-fn show(stamps: Option<Stamps<'_>>) {
+/// Tells the socket of the stamps queued ([`count`]).
+fn tell(stamps: Option<Stamps<'_>>) {
     if let Some(stamps) = stamps {
-        stamps.show();
+        for _ in 0..stamps.queued {
+            stamps.socket.report_error();
+        }
     }
 }
 /// A datagram, or a segment of one, on its way into `receiver`.
@@ -10627,50 +10600,116 @@ struct Arriving<'a> {
     arrival: Arrival,
     /// What it takes of the receive buffer, and of the memory limit.
     size: usize,
-    /// It has its place in the receive buffer, which it gives back if it is
-    /// dropped before it is queued.
-    placed: bool,
+    /// The receiver's `SO_RCVBUF`.
+    buffer: usize,
+    /// The receive buffer has room for it ([`count`]).
+    placed: Cell<bool>,
 }
-impl Drop for Arriving<'_> {
-    fn drop(&mut self) {
-        if self.placed {
-            self.receiver.lock().rmem -= self.size;
+/// Counts what is `arriving`, and the `stamps` of what sent it, against the
+/// receive buffers and the memory limit, and queues the stamps. Gives what the
+/// datagrams take of the limit; `ENOMEM` where they do not fit, and the
+/// process that sends them ends, with nothing counted and no stamp queued.
+///
+/// It is all decided before any of it counts, with every socket it is about
+/// locked, so nothing that then does not fit takes room from what others send
+/// even for a moment. No other call locks the state of two UDP sockets at once;
+/// this one locks them in the order of their addresses, so that two of it do
+/// not wait for each other.
+///
+/// The stamps find their places in the receive buffer first, as they are made
+/// before the datagram comes to any socket. The memory limit has room for the
+/// datagrams first: a stamp it has none left for is lost, as one the buffer
+/// has none for is, and ends nobody.
+fn count(arriving: &[Arriving<'_>], stamps: Option<&mut Stamps<'_>>) -> Result<HeldBytes, Errno> {
+    let own = stamps.as_ref().map(|stamps| stamps.socket);
+    let mut sockets: Vec<&InetSocket> = arriving.iter().map(|one| &*one.receiver).collect();
+    sockets.extend(own);
+    let address = |socket: &InetSocket| std::ptr::from_ref(socket);
+    sockets.sort_unstable_by_key(|socket| address(socket));
+    sockets.dedup_by_key(|socket| address(socket));
+    // Each with how much of its buffer is taken once all this is.
+    let mut locked: Vec<_> = sockets
+        .iter()
+        .map(|socket| {
+            let s = socket.lock();
+            let taken = s.rmem;
+            (s, taken)
+        })
+        .collect();
+    // Where a socket is, which is among them.
+    let place = |socket: &InetSocket| sockets.partition_point(|one| address(one) < address(socket));
+    let mut wanted = Vec::new();
+    if let Some(stamps) = &stamps {
+        let taken = &mut locked[place(stamps.socket)].1;
+        for stamp in &stamps.made {
+            let fits = *taken + stamp.size < stamps.buffer;
+            if fits {
+                *taken += stamp.size;
+            }
+            wanted.push(fits);
         }
     }
+    let mut whole = 0;
+    for one in arriving {
+        // It would take the buffer past `SO_RCVBUF` while something waits,
+        // as Linux's `__udp_enqueue_schedule_skb` drops it: an empty buffer
+        // takes one of any size, unless `SO_RCVBUF` is over half of
+        // `INT_MAX`. That it stays under without `SO_RCVBUFFORCE`, which is
+        // not taken here, so only the first clause drops for now.
+        let taken = &mut locked[place(&one.receiver)].1;
+        let full =
+            *taken + one.size > one.buffer && (*taken > 0 || one.buffer > (i32::MAX >> 1) as usize);
+        if !full {
+            *taken += one.size;
+            whole += one.size;
+        }
+        one.placed.set(!full);
+    }
+    let held = match arriving.first() {
+        Some(first) => first.receiver.hub.hold_sent(whole)?,
+        None => HeldBytes::default(),
+    };
+    for one in arriving.iter().filter(|one| one.placed.get()) {
+        locked[place(&one.receiver)].0.rmem += one.size;
+    }
+    if let Some(stamps) = stamps {
+        let s = &mut locked[place(stamps.socket)].0;
+        let made = stamps.made.drain(..).zip(wanted);
+        for mut stamp in made.filter_map(|(stamp, fits)| fits.then_some(stamp)) {
+            let Some(held) = stamps.socket.hub.hold(stamp.size) else {
+                break;
+            };
+            stamp._held = held;
+            s.rmem += stamp.size;
+            s.errors.push_back(stamp);
+            stamps.queued += 1;
+        }
+    }
+    Ok(held)
 }
 /// The datagram of `bytes` from `from`, sent as `sent` says, comes to each of
 /// `copies`: a socket, the device it comes in on there, which `recvfrom` gives
 /// as the scope ID of a sender that needs one (`ipv6_iface_scope_id` of
 /// `inet6_iif`), and the way it came.
-/// All of it counts first: against each receive buffer, and then at once
-/// against the memory limit. Where that has no room for the whole, none of it
-/// counts there even for a moment, so nobody else's send finds the room gone;
-/// the process that sends it ends (`ENOMEM`), with nothing come anywhere and
-/// no stamp told of. Then the `stamps` count, which so take no room from it;
-/// then the sockets hear of it, after their sender of those.
+/// All of it counts first, with the `stamps` ([`count`]), and comes nowhere
+/// where the memory limit has no room for it (`ENOMEM`). Then the sockets hear
+/// of it, after their sender of its stamps.
 fn deliver(
     copies: impl IntoIterator<Item = (Arc<InetSocket>, u32, arrival::Way)>,
     from: SocketAddr,
     bytes: &[u8],
     (sent, page): (&arrival::Sent, Option<&Arc<PageHold>>),
-    stamps: Option<Stamps<'_>>,
+    mut stamps: Option<Stamps<'_>>,
 ) -> Result<(), Errno> {
     let mut arriving = Vec::new();
     for (receiver, iif, way) in copies {
         receiver.take_in(scoped(from, iif), bytes, (iif, way), sent, &mut arriving);
     }
-    let Some(first) = arriving.first() else {
-        show(stamps);
-        return Ok(());
-    };
-    let whole = arriving.iter().filter(|one| one.placed).map(|one| one.size);
-    let mut held = first.receiver.hub.hold_sent(whole.sum());
-    if held.is_ok() {
-        show(stamps);
-    }
+    let mut held = count(&arriving, stamps.as_mut());
+    tell(stamps);
     for one in arriving {
         let held = match &mut held {
-            Ok(held) if one.placed => Some(held.split(one.size)),
+            Ok(held) if one.placed.get() => Some(held.split(one.size)),
             _ => None,
         };
         one.receiver.clone().put(one, held, (sent, page));

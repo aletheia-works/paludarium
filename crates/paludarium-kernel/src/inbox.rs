@@ -167,7 +167,12 @@ impl SignalInbox {
     pub(crate) fn blocked_flag(&self) -> &Arc<Flag> {
         &self.blocked
     }
-    /// Whether its thread is blocked in a wait.
+    /// Whether a wait of its thread lasts, so that the thread does not run.
+    pub(crate) fn waits(&self) -> bool {
+        self.blocked.waits()
+    }
+    /// Whether its thread shows as blocked in a wait: `/proc` alone goes by
+    /// it, as the thread may have been woken and run on in its call.
     pub(crate) fn blocked(&self) -> bool {
         self.blocked.load(Ordering::SeqCst)
     }

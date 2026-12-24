@@ -187,9 +187,10 @@ impl Tif {
     pub(crate) fn uninterruptible(&self) -> bool {
         self.uninterruptible.load(Ordering::SeqCst)
     }
-    /// Whether it is not `task_curr`.
+    /// Whether it is not `task_curr`: a wait of it lasts, rather than that
+    /// `/proc` still shows it asleep after one ([`Flag::waits`]).
     fn sleeps(&self) -> bool {
-        self.asleep.load(Ordering::SeqCst) || self.killable.load(Ordering::SeqCst)
+        self.asleep.waits() || self.killable.load(Ordering::SeqCst)
     }
     fn blocks(&self, bit: u64) -> bool {
         self.blocked() & !self.waited.load(Ordering::SeqCst) & bit != 0

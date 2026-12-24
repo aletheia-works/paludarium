@@ -4821,7 +4821,7 @@ impl Kernel {
             let change = scheduling::set(&decided, attr, may_nice, room)?;
             let mut change = change;
             // Whether it sleeps now, as its wake-up takes the lock too.
-            let asleep = inbox.as_ref().is_some_and(|inbox| inbox.blocked());
+            let asleep = inbox.as_ref().is_some_and(|inbox| inbox.waits());
             let deadline = change.sched.dl_set_from(sched, now, cpu, asleep);
             let mut left = self.processes.sysctls.dl_left();
             if change.sched.deadline_policy() {

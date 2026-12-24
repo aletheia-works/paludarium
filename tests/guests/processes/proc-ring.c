@@ -356,7 +356,17 @@ static void limited(int way) {
     }
     printf("autogroup way %d gives %d and tells %d\n", way, result, heard);
 }
+static void set(const char *path, const char *value) {
+    int fd = open(path, O_WRONLY | O_CLOEXEC);
+    printf("%s set to %s: %d\n", path, value, given(write(fd, value, strlen(value))));
+    close(fd);
+}
 int main(void) {
+    /* What is shown below must not be what whoever ran this left: a CI
+       runner's jobs, say, have an oom_score_adj of their own. */
+    set("/proc/self/oom_score_adj", "7");
+    set("/proc/self/coredump_filter", "0x33");
+    prctl(PR_SET_TIMERSLACK, 50000);
     in_child("registered", registered, 0);
     if (set_up()) return 1;
     faulting("/proc/self/comm", "abc", 4);

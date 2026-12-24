@@ -16,13 +16,13 @@
 #include <fcntl.h>
 #include <net/if.h>
 #include <netinet/in.h>
+#include <netinet/tcp.h>
 #include <poll.h>
 #include <sched.h>
 #include <stdio.h>
 #include <string.h>
 #include <sys/ioctl.h>
 #include <sys/socket.h>
-#include <sys/syscall.h>
 #include <unistd.h>
 
 #ifndef IP_MINTTL
@@ -247,13 +247,15 @@ static void pair(void) {
 }
 /* What `c`'s connection has come to after `ms` more at most. For an IPv4 one,
    tcp_v4_err queues the error that ends it, which wakes the poll, and only then
-   makes it the pending error, in one softirq: MEMBARRIER_CMD_GLOBAL waits for
-   the softirqs that run to end (synchronize_rcu). */
+   makes it the pending error, all under the socket's lock, which TCP_INFO takes
+   too: once that is read, the error is in place. An IPv6 one's is in place as
+   the poll wakes: tcp_v6_err queues it for a socket with IPV6_RECVERR alone. */
 static int error_within(int c, int ms) {
     struct pollfd p = {.fd = c, .events = POLLOUT};
     if (poll(&p, 1, ms) == 0) return 0;
-    long r = result(syscall(SYS_membarrier, 1, 0, 0));
-    if (r) printf("membarrier=%ld\n", r);
+    struct tcp_info info;
+    socklen_t size = sizeof info;
+    getsockopt(c, IPPROTO_TCP, TCP_INFO, &info, &size);
     return got(c, SOL_SOCKET, SO_ERROR);
 }
 static void unreachable(void) {

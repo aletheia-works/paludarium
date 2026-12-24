@@ -327,6 +327,12 @@ pub(crate) fn keeps(file: &dyn FileHandle) -> bool {
         .and_then(|any| any.downcast_ref::<SeqFile>())
         .is_some_and(|file| file.kept.is_some())
 }
+/// Whether `file` is one of these that has no write operation at all, not
+/// one that refuses every write.
+pub(crate) fn cannot_write(file: &dyn std::any::Any) -> bool {
+    file.downcast_ref::<SeqFile>()
+        .is_some_and(|file| file.writer.is_none() && file.unwritable == Errno::EINVAL)
+}
 /// What the write operation of `file`, if it is one of these, gives for
 /// `bytes` at `offset`, leaving the file's own position alone: the count,
 /// and the position after them, which is the operation's to move.
@@ -462,14 +468,23 @@ impl FileHandle for SeqFile {
         }
         Ok(count)
     }
-    /// One not opened with `seq_open` writes through its position
-    /// (`ENODEV`), or, where no `lseek` goes, from there. Where `seq_open`
-    /// leaves nowhere to `pwrite`, that is `ESPIPE` before this is asked.
+    /// Where `seq_open` leaves nowhere to `pwrite` (`ESPIPE`, given before
+    /// this is asked), a ring's write: `ESPIPE` for a file with a write
+    /// operation, though Linux's ring does write it. One not so opened
+    /// writes through its position (`ENODEV`), or, where no `lseek` goes,
+    /// from there.
     fn write_at(&self, offset: u64, b: &[u8]) -> Result<usize, Errno> {
         if !self.seq_opened && offset <= self.largest {
             return Err(Errno::ENODEV);
         }
-        self.write_from(offset, b).map(|(count, _)| count)
+        if !self.writable {
+            return Err(Errno::EBADF);
+        }
+        let writer = self.writer.as_ref().ok_or(self.unwritable)?;
+        if self.seq_opened {
+            return Err(Errno::ESPIPE);
+        }
+        writer(b, offset).map(|(count, _)| count)
     }
     /// Through its position (`ENODEV`), or nothing from where no `lseek`
     /// goes.
@@ -696,6 +711,7 @@ mod tests {
         // Three bytes in, among the records as they are now.
         assert_eq!(read(&file, 100), b"20\n3\n");
         assert_eq!(file.write(b"x"), Err(Errno::EINVAL));
+        assert_eq!(file.write_at(0, b"x"), Err(Errno::ESPIPE));
         // From an offset of the caller's, the file's position stays.
         let from = |at| write_from(&file, at, b"");
         assert_eq!(from(0), Some(Ok((0, 0))));

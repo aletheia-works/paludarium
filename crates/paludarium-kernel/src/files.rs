@@ -5521,50 +5521,33 @@ pub(crate) fn has_write_iter(file: &dyn FileHandle) -> bool {
             || crate::seq::is_file(any)
     })
 }
-/// Writes `memory` to a file without a `write_iter` ([`has_write_iter`]),
-/// from `at`, which it moves, or, with none, from the file's position: each of the guest's
-/// buffers is a write of its own, as `writev`'s and a ring's loops make
-/// them. A write not taken whole ends it, and so does one that fails, whose
-/// error counts only with nothing written. An empty buffer is a write of no
-/// bytes when it is the first, and none after another. Where the next one
-/// starts is the file's to say: most of `/proc`'s move no position.
+/// Writes `buffers`, at least one byte in all, to a file without a
+/// `write_iter` ([`has_write_iter`]), from `at` or, with none, from the
+/// file's position: each buffer is a write of its own, as Linux's
+/// `do_loop_readv_writev` makes them. A write not taken whole ends it, and
+/// so does one that fails, whose error counts only with nothing written. An
+/// empty buffer is a write of no bytes when it is the first, and none after
+/// another. Where the next one starts is the file's to say: most of
+/// `/proc`'s move no position.
 fn write_buffers(
     c: &mut Context<'_>,
     file: &Arc<dyn FileHandle>,
-    memory: Memory<'_>,
-    mut at: Option<&mut u64>,
+    buffers: &[(u64, usize)],
+    mut at: Option<u64>,
 ) -> Result<u64, Errno> {
-    if memory.total() == 0 {
-        return Ok(0);
-    }
-    let pinned = [(0, memory.total())];
-    let buffers = match memory {
-        Memory::Guest(segments) => segments,
-        Memory::Pinned { .. } => &pinned,
-    };
     let mut done = 0;
     for (index, buffer) in buffers.iter().enumerate() {
         if index > 0 && buffer.1 == 0 {
             continue;
         }
-        let bytes = match memory {
-            Memory::Guest(_) => written_from(
-                c,
-                file,
-                std::slice::from_ref(buffer),
-                buffer.1,
-                at.as_deref().copied(),
-                0,
-            ),
-            Memory::Pinned { .. } => Ok(Written::pinned(file, memory)),
-        };
+        let bytes = written_from(c, file, std::slice::from_ref(buffer), buffer.1, at, 0);
         let written = bytes.and_then(|bytes| {
             bytes.write(c, |c, _, b| {
                 let Some(offset) = &mut at else {
                     return write_io_with(c, file, b, false, false);
                 };
-                let (count, next) = write_from(file, **offset, b)?;
-                **offset = next;
+                let (count, next) = write_from(file, *offset, b)?;
+                *offset = next;
                 Ok(count as u64)
             })
         });
@@ -7409,9 +7392,7 @@ pub(crate) fn aio_transfer(
 ///   may not wait).
 /// - An `offset` of -1 is the file's position, which moves past what was
 ///   moved (an appending write's starts at the end), as
-///   `io_kiocb_update_pos` and `kiocb_done` do, but stays for a regular
-///   file's write cut short, which ends as a request that failed
-///   (`need_complete_io`). A stream has none.
+///   `io_kiocb_update_pos` and `kiocb_done` do. A stream has none.
 /// - `rw_verify_area`: `EINVAL` for a negative offset, or an end past the
 ///   largest. Then a read's `FAN_ACCESS_PERM`, for no bytes too.
 /// - The operation: a directory reads `EISDIR` (`generic_read_dir`), and a
@@ -7447,17 +7428,6 @@ pub(crate) fn ring_transfer(
         access_permission(c, file)?;
     }
     ring_operation(file, write)?;
-    // Linux hands these to a worker: such a file cannot say whether it
-    // would wait.
-    if write && !has_write_iter(&**file) {
-        let start = at.unwrap_or(0);
-        let mut next = start;
-        let result = crate::proc::as_worker(|| write_buffers(c, file, memory, Some(&mut next)));
-        if current && result == Ok(total) && next != start {
-            file.seek(next as i64, 0)?;
-        }
-        return Ok(result);
-    }
     let transfer = |c: &mut Context<'_>, at: u64, flags: u32| {
         if write {
             aio_write(c, file, memory, at, flags)
@@ -7473,10 +7443,7 @@ pub(crate) fn ring_transfer(
                 && metadata.mode & S_IFMT == S_IFREG;
             let start = if write && appends { metadata.size } else { at };
             let result = transfer(c, start, flags);
-            let regular = metadata.mode & S_IFMT == S_IFREG;
-            if let Ok(count) = result
-                && (count == total || !write || !regular)
-            {
+            if let Ok(count) = result {
                 file.seek((start + count) as i64, 0)?;
             }
             result
@@ -7648,11 +7615,19 @@ fn cannot_read_or_write(file: &Arc<dyn FileHandle>) -> bool {
         .is_some_and(crate::memfd::Memfd::is_secret)
 }
 /// Whether `file` has no `write`/`write_iter` (no `FMODE_CAN_WRITE`): a
-/// secret memfd, and a `MFD_HUGETLB` one, as hugetlbfs only reads.
+/// secret memfd, and a `MFD_HUGETLB` one, as hugetlbfs only reads, and the
+/// files of a process in `/proc` that only read. Those of `/proc` that
+/// `proc_create` makes have a `write`, which fails.
 fn cannot_write(file: &Arc<dyn FileHandle>) -> bool {
-    file.as_any()
-        .and_then(|any| any.downcast_ref::<crate::memfd::Memfd>())
-        .is_some_and(|m| m.is_secret() || m.is_huge())
+    file.as_any().is_some_and(|any| {
+        any.downcast_ref::<crate::memfd::Memfd>()
+            .is_some_and(|m| m.is_secret() || m.is_huge())
+            || any.is::<crate::proc::PagemapFile>()
+            || any
+                .downcast_ref::<crate::proc::GeneratedFile>()
+                .is_some_and(crate::proc::GeneratedFile::cannot_write)
+            || crate::seq::cannot_write(any)
+    })
 }
 /// `readv(fd, iov, count)`, and `preadv2` at the file position, as Linux's
 /// `vfs_readv`: the access mode, a file that cannot be read
@@ -7855,10 +7830,13 @@ fn writev(c: &mut Context<'_>, a: [u64; 6], flags: u32) -> Result<u64, Errno> {
     let segments = iovecs_checked(c.mem, a[1], a[2], |_, _| Ok(()))?;
     let total = segments.iter().map(|(_, length)| length).sum::<usize>();
     if !has_write_iter(&*file) {
-        if total != 0 && flags & !RWF_HIPRI != 0 {
+        if total == 0 {
+            return Ok(0);
+        }
+        if flags & !RWF_HIPRI != 0 {
             return Err(Errno::EOPNOTSUPP);
         }
-        return write_buffers(c, &file, Memory::Guest(&segments), None);
+        return write_buffers(c, &file, &segments, None);
     }
     let bytes = written_from(c, &file, &segments, total, None, flags)?;
     if bytes.is_empty() && flags != 0 {
@@ -7926,6 +7904,9 @@ fn positioned_vector(
     flags: u32,
 ) -> Result<u64, Errno> {
     let file = positioned(c, a[0], a[3], write)?;
+    if write && cannot_write(&file) {
+        return Err(Errno::EINVAL);
+    }
     let segments = iovecs_checked(c.mem, a[1], a[2], |_, _| Ok(()))?;
     // A regular file's read copies out up to the page that faults.
     let partial = !write && !writable(c, &segments);
@@ -7936,10 +7917,13 @@ fn positioned_vector(
         return Ok(0);
     }
     if write && !has_write_iter(&*file) {
+        if total == 0 {
+            return Ok(0);
+        }
         if flags & !RWF_HIPRI != 0 {
             return Err(Errno::EOPNOTSUPP);
         }
-        return write_buffers(c, &file, Memory::Guest(&segments), Some(&mut { a[3] }));
+        return write_buffers(c, &file, &segments, Some(a[3]));
     }
     let flags = rw_flags(&file, flags, write)?;
     if !write {

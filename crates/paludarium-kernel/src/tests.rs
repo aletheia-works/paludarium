@@ -10760,11 +10760,10 @@ mod io_uring {
     }
 
     /// A file of /proc with a write of its own takes each buffer of a vector
-    /// as a write by itself, from `writev` and from a ring.
+    /// as a write by itself.
     #[test]
     fn each_buffer_is_a_write_of_its_own_to_a_file_of_proc() {
         let mut f = fixture();
-        let r = ring(&mut f);
         let (path, vector, texts, name) = (DATA + 0x100, DATA + 0x200, DATA + 0x300, DATA + 0x400);
         let open = |f: &mut Fixture, file: &[u8]| {
             f.mem.write(GuestAddr(path), file).unwrap();
@@ -10796,46 +10795,29 @@ mod io_uring {
             // Only the first empty buffer is a write.
             (&["fourth", ""], 6, "fourth"),
         ] {
+            f.mem.write(GuestAddr(name), b"before\0").unwrap();
             let n = buffers(&f, list);
-            for at in [None, Some(0), Some(u64::MAX), Some(7)] {
-                f.mem.write(GuestAddr(name), b"before\0").unwrap();
-                assert_eq!(f.ret(157, &[15, name]), 0);
-                let given = match at {
-                    None => f.ret(20, &[comm, vector, n]) as i32,
-                    Some(at) => one(&mut f, &r, &rw(WRITEV, comm, at, vector, n as u32)),
-                };
-                assert_eq!(
-                    (given, named(&mut f).as_str()),
-                    (count, last),
-                    "{list:?} {at:?}"
-                );
-            }
+            assert_eq!(f.ret(157, &[15, name]), 0);
+            assert_eq!(f.ret(20, &[comm, vector, n]), count, "{list:?}");
+            assert_eq!(named(&mut f), last, "{list:?}");
         }
-        // `writev` takes no flag there but RWF_HIPRI, a ring RWF_SYNC.
+        // It takes no flag there but RWF_HIPRI.
         let n = buffers(&f, &["fifth", "sixth"]);
         let flagged =
             |f: &mut Fixture, flags: u64| f.ret(328, &[comm, vector, n, u64::MAX, 0, flags]);
         assert_eq!(flagged(&mut f, 4), errno(Errno::EOPNOTSUPP));
         assert_eq!(named(&mut f), "fourth");
         assert_eq!(flagged(&mut f, 1), 10);
-        let mut synced = rw(WRITEV, comm, 0, vector, n as u32);
-        synced[28] = 4;
-        assert_eq!(one(&mut f, &r, &synced), 10);
         // The bytes before the buffer that fails count, and an empty first
         // one is a write that can fail.
         let clear = open(&mut f, b"/proc/self/clear_refs\0");
         for (list, count) in [(&["1", "x", "1"][..], 1), (&["", "1"], -22)] {
             let n = buffers(&f, list);
             assert_eq!(f.ret(20, &[clear, vector, n]) as i32, count);
-            let e = rw(WRITEV, clear, 0, vector, n as u32);
-            assert_eq!(one(&mut f, &r, &e), count);
         }
-        // Each is at the start of the file, which moves nowhere. A ring's
-        // worker is not the thread whose login it is.
+        // Each is at the start of the file, which moves nowhere.
         let login = open(&mut f, b"/proc/self/loginuid\0");
         let n = buffers(&f, &["0", "0"]);
-        let e = rw(WRITEV, login, 0, vector, n as u32);
-        assert_eq!(one(&mut f, &r, &e), -1);
         assert_eq!(f.ret(20, &[login, vector, n]), 2);
         assert_eq!(f.ret(296, &[login, vector, n, 0]), 2);
         // The memory's position goes past each.
@@ -10843,32 +10825,26 @@ mod io_uring {
         let to = DATA + 0x500;
         let n = buffers(&f, &["ab", "cd"]);
         assert_eq!(f.ret(296, &[memory, vector, n, to]), 4);
-        let e = rw(WRITEV, memory, to + 4, vector, n as u32);
-        assert_eq!(one(&mut f, &r, &e), 4);
-        assert_eq!(bytes(&f, to, 8), b"abcdabcd");
-        // One that takes no write says so to a ring too.
-        let map = open(&mut f, b"/proc/self/pagemap\0");
-        let e = rw(WRITEV, map, 0, vector, n as u32);
-        assert_eq!(one(&mut f, &r, &e), -22);
-        // A ring's write that a fault cuts short leaves a file's position.
-        let kept = f.ret(319, &[path, 0]);
-        let page = f.ret(9, &[0, 0x2000, 3, 0x22, u64::MAX, 0]);
-        assert_eq!(f.ret(11, &[page + 0x1000, 0x1000]), 0);
-        let short = rw(WRITE, kept, u64::MAX, page + 0xffe, 4);
-        assert_eq!(one(&mut f, &r, &short), 2);
-        assert_eq!(f.ret(8, &[kept, 0, 1]), 0);
-        let whole = rw(WRITE, kept, u64::MAX, page, 4);
-        assert_eq!(one(&mut f, &r, &whole), 4);
-        assert_eq!(f.ret(8, &[kept, 0, 1]), 4);
-        // The first write moves the position, which refuses the second.
-        assert_eq!(f.ret(272, &[0x1000_0000]), 0);
-        let groups = open(&mut f, b"/proc/self/setgroups\0");
-        for (list, count, position) in [(&["deny", "deny"][..], 4, 0), (&["deny"], 4, 4)] {
-            let n = buffers(&f, list);
-            let e = rw(WRITEV, groups, u64::MAX, vector, n as u32);
-            assert_eq!(one(&mut f, &r, &e), count);
-            assert_eq!(f.ret(8, &[groups, 0, 1]), position);
+        assert_eq!(bytes(&f, to, 4), b"abcd");
+        // A file with no write refuses a vector of no bytes too, before it
+        // looks at it; one whose write fails does not.
+        let n = buffers(&f, &["", ""]);
+        for (file, given) in [
+            (&b"/proc/self/pagemap\0"[..], errno(Errno::EINVAL)),
+            (b"/proc/self/cmdline\0", errno(Errno::EINVAL)),
+            (b"/proc/self/status\0", errno(Errno::EINVAL)),
+            (b"/proc/self/auxv\0", errno(Errno::EINVAL)),
+            (b"/proc/uptime\0", 0),
+            (b"/proc/self/comm\0", 0),
+        ] {
+            let fd = open(&mut f, file);
+            assert_eq!(f.ret(20, &[fd, vector, n]), given, "{file:?}");
+            if given != 0 {
+                assert_eq!(f.ret(20, &[fd, 8, 1]), given, "{file:?}");
+            }
         }
+        let map = open(&mut f, b"/proc/self/pagemap\0");
+        assert_eq!(f.ret(296, &[map, vector, n, 0]), errno(Errno::EINVAL));
     }
 
     #[test]

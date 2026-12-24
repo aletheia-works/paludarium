@@ -1,5 +1,5 @@
 /* What vectors of buffers write to files of /proc that have a write of their
-   own, by writev, pwritev2 and io_uring: each buffer is a write by itself.
+   own, by writev, pwritev and pwritev2: each buffer is a write by itself.
    Run as root. */
 #define _GNU_SOURCE
 #include <errno.h>
@@ -19,30 +19,6 @@
 #define COUNT(vector) (int)(sizeof vector / sizeof *vector)
 enum { HIPRI = 1, SYNC = 4 };
 
-/* An IORING_OP_WRITEV, by the offsets of what is used of <linux/io_uring.h>. */
-static int ring_written(int fd, const struct iovec *vector, int count, long long offset, uint32_t flags) {
-    uint32_t p[30] = {0};
-    int ring = (int)syscall(SYS_io_uring_setup, 1L, p);
-    if (ring < 0) return -1000;
-    char *shared = mmap(NULL, 8192, PROT_READ | PROT_WRITE, MAP_SHARED, ring, 0);
-    unsigned char *entry = mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_SHARED, ring, 0x10000000);
-    if (shared == MAP_FAILED || entry == MAP_FAILED) return -1001;
-    uint64_t at = (uintptr_t)vector;
-    entry[0] = 2;
-    memcpy(entry + 4, &fd, 4);
-    memcpy(entry + 8, &offset, 8);
-    memcpy(entry + 16, &at, 8);
-    memcpy(entry + 24, &count, 4);
-    memcpy(entry + 28, &flags, 4);
-    *(uint32_t *)(shared + p[11]) = 1;
-    if (syscall(SYS_io_uring_enter, ring, 1L, 1L, 1L, NULL, 0L) != 1) return -1002;
-    int32_t result;
-    memcpy(&result, shared + p[25] + 8, 4);
-    munmap(shared, 8192);
-    munmap(entry, 4096);
-    close(ring);
-    return result;
-}
 /* The count, or minus the error. */
 static int given(long result) {
     return result < 0 ? -errno : (int)result;
@@ -63,7 +39,7 @@ static void start(void) {
 }
 /* Every way to write `vector`, each to a descriptor of its own. */
 static void written(const char *path, const char *what, const struct iovec *vector, int count) {
-    static const long long offsets[] = {0, -1, 5};
+    static const long long offsets[] = {0, 5};
     static const int flags[] = {0, HIPRI, SYNC};
     for (int i = 0; i < 3; i++) {
         start();
@@ -73,8 +49,7 @@ static void written(const char *path, const char *what, const struct iovec *vect
         left(path, fd);
         close(fd);
     }
-    for (int i = 0; i < 3; i++) {
-        if (offsets[i] < 0) continue;
+    for (int i = 0; i < 2; i++) {
         start();
         int fd = open(path, O_WRONLY | O_CLOEXEC);
         printf("%s %s: pwritev at %lld", path, what, offsets[i]);
@@ -82,42 +57,23 @@ static void written(const char *path, const char *what, const struct iovec *vect
         left(path, fd);
         close(fd);
     }
-    for (int i = 0; i < 3; i++) {
-        start();
-        int fd = open(path, O_WRONLY | O_CLOEXEC);
-        printf("%s %s: ring at %lld", path, what, offsets[i]);
-        printf(" gives %d", ring_written(fd, vector, count, offsets[i], 0));
-        left(path, fd);
-        close(fd);
-    }
-    start();
-    int fd = open(path, O_WRONLY | O_CLOEXEC);
-    printf("%s %s: ring with RWF_SYNC", path, what);
-    printf(" gives %d", ring_written(fd, vector, count, 0, SYNC));
-    left(path, fd);
-    close(fd);
 }
 /* A mapping's or setgroups' first write moves the position, which refuses the
-   second; each way in a user namespace of its own. */
+   second; in a user namespace of its own. */
 static void mapped(const char *path, const struct iovec *vector, int count) {
-    for (int way = 0; way < 3; way++) {
+    fflush(stdout);
+    pid_t child = fork();
+    if (child == 0) {
+        if (unshare(CLONE_NEWUSER)) _exit(1);
+        int fd = open(path, O_WRONLY | O_CLOEXEC);
+        printf("%s gives %d", path, given(writev(fd, vector, count)));
+        left(path, fd);
         fflush(stdout);
-        pid_t child = fork();
-        if (child == 0) {
-            if (unshare(CLONE_NEWUSER)) _exit(1);
-            int fd = open(path, O_WRONLY | O_CLOEXEC);
-            printf("%s way %d", path, way);
-            if (way == 0) printf(" gives %d", given(writev(fd, vector, count)));
-            if (way == 1) printf(" gives %d", ring_written(fd, vector, count, 0, 0));
-            if (way == 2) printf(" gives %d", ring_written(fd, vector, count, -1, 0));
-            left(path, fd);
-            fflush(stdout);
-            _exit(0);
-        }
-        int status;
-        waitpid(child, &status, 0);
-        if (status) printf("%s way %d: child %d\n", path, way, status);
+        _exit(0);
     }
+    int status;
+    waitpid(child, &status, 0);
+    if (status) printf("%s: child %d\n", path, status);
 }
 /* The memory's writes move the position, and one that faults ends them. */
 static void remembered(void) {
@@ -125,53 +81,33 @@ static void remembered(void) {
     char *none = mmap(NULL, 4096, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     struct iovec whole[] = {BUFFER("ab"), BUFFER("cde")}, faults[] = {BUFFER("xy"), {none, 2}, BUFFER("z")};
     long long at = (long long)(uintptr_t)to;
-    for (int way = 0; way < 6; way++) {
-        const struct iovec *vector = way < 3 ? whole : faults;
-        int count = way < 3 ? COUNT(whole) : COUNT(faults), result;
+    for (int way = 0; way < 4; way++) {
+        const struct iovec *vector = way < 2 ? whole : faults;
+        int count = way < 2 ? COUNT(whole) : COUNT(faults), result;
         memset(to, '.', 7);
         int fd = open("/proc/self/mem", O_RDWR | O_CLOEXEC);
         lseek(fd, at, SEEK_SET);
-        if (way % 3 == 0) result = given(writev(fd, vector, count));
-        else if (way % 3 == 1) result = given(pwritev(fd, vector, count, at + 1));
-        else result = ring_written(fd, vector, count, at + 1, 0);
+        if (way % 2 == 0) result = given(writev(fd, vector, count));
+        else result = given(pwritev(fd, vector, count, at + 1));
         printf("mem way %d gives %d", way, result);
         printf(" leaves '%s' at %lld\n", to, (long long)lseek(fd, 0, SEEK_CUR) - at);
         close(fd);
     }
 }
-/* A ring's write at the position that ends short, at a page that faults, leaves
-   the position of a regular file. */
-static void cut_short(void) {
-    char *pages = mmap(NULL, 8192, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-    munmap(pages + 4096, 4096);
-    struct iovec whole = {pages, 4}, part = {pages + 4094, 4};
-    int fd = memfd_create("short", MFD_CLOEXEC);
-    for (int i = 0; i < 4; i++) {
-        int result = ring_written(fd, i & 1 ? &whole : &part, 1, -1, 0);
-        printf("memfd write %d gives %d", i, result);
-        printf(" position %ld", (long)lseek(fd, 0, SEEK_CUR));
-        printf(" size %ld\n", (long)lseek(fd, 0, SEEK_END));
-        lseek(fd, i < 2 ? 0 : 1, SEEK_SET);
-    }
+/* A file that has no write at all refuses vectors before it looks at them, and
+   one whose write refuses everything only those with a byte. */
+static void refused(const char *path, int flags) {
+    static const struct iovec none[] = {BUFFER(""), BUFFER("")}, some[] = {BUFFER(""), BUFFER("1")};
+    int fd = open(path, flags | O_CLOEXEC);
+    printf("%s open for %d: none %d", path, flags, given(writev(fd, none, 2)));
+    printf(" at 0 %d", given(pwritev(fd, none, 2, 0)));
+    printf(" with a flag %d", given(pwritev2(fd, none, 2, -1, SYNC)));
+    printf(" at 0 with one %d", given(pwritev2(fd, none, 2, 0, SYNC)));
+    printf(" no vector %d", given(writev(fd, none, 0)));
+    printf(" bad vector %d", given(syscall(SYS_writev, fd, 8L, 1L)));
+    printf(" some %d", given(writev(fd, some, 2)));
+    printf(" some with a flag %d\n", given(pwritev2(fd, some, 2, -1, SYNC)));
     close(fd);
-}
-/* A worker of the ring is not the thread the slack is of. */
-static void slackened(void) {
-    static const struct iovec slack[] = {BUFFER("60000"), BUFFER("70000")};
-    fflush(stdout);
-    pid_t child = fork();
-    if (child == 0) {
-        if (setgid(65534) || setuid(65534)) _exit(1);
-        int fd = open("/proc/self/timerslack_ns", O_WRONLY | O_CLOEXEC);
-        printf("nobody's slack: writev gives %d", given(writev(fd, slack, 2)));
-        printf(" slack %d", prctl(PR_GET_TIMERSLACK));
-        printf(" ring gives %d\n", ring_written(fd, slack, 1, 0, 0));
-        fflush(stdout);
-        _exit(0);
-    }
-    int status;
-    waitpid(child, &status, 0);
-    printf("child %d\n", status);
 }
 int main(void) {
     static const struct iovec names[] = {BUFFER("first"), BUFFER("second")};
@@ -199,7 +135,12 @@ int main(void) {
     mapped("/proc/self/uid_map", map, COUNT(map));
     mapped("/proc/self/setgroups", deny, COUNT(deny));
     remembered();
-    cut_short();
-    slackened();
+    static const char *files[] = {"/proc/self/pagemap", "/proc/self/status", "/proc/self/cmdline", "/proc/self/auxv",
+                                  "/proc/self/maps",    "/proc/self/comm",   "/proc/uptime",       "/proc/self/mem"};
+    for (int i = 0; i < COUNT(files); i++) {
+        refused(files[i], O_RDONLY);
+        refused(files[i], O_WRONLY);
+        refused(files[i], O_RDWR);
+    }
     return 0;
 }

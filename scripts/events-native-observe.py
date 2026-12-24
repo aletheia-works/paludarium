@@ -19,9 +19,12 @@ JIT = [f"--jit={n}"] if (n := os.environ.get("PALUDARIUM_TEST_JIT", "")).isdigit
 
 
 # How many numbered guests `tests/guests/events/build.sh` builds.
-CASES = 93
+CASES = 101
 # Cases whose stdout is a pipe with no reader left, natively and emulated.
 CLOSED_STDOUT = (82, 83)
+# Cases with TCP or UDP sockets of the loopback, which the emulator refuses
+# unless it is told to allow it.
+LOOPBACK = (97, 99, 100)
 
 
 def run(command, prefix, timeout=30, closed_stdout=False):
@@ -88,8 +91,9 @@ def main():
             case=case, binary_sha256=hashlib.sha256(guest.read_bytes()).hexdigest(), native=native
         )
         if args.emulator:
+            network = ["--allow-net", "127.0.0.1"] if case in LOOPBACK else []
             emulated = run(
-                [str(args.emulator.resolve()), *JIT, str(guest.resolve())],
+                [str(args.emulator.resolve()), *JIT, *network, str(guest.resolve())],
                 args.out / f"emulated-{case}",
                 closed_stdout=closed,
             )

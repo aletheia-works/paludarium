@@ -838,8 +838,10 @@ kernel.
   host's network stack received them, elsewhere the time they came to the
   emulator), or the
   `hostname` or `domainname` file of `/proc/sys/kernel`, goes where its
-  first wakeup
-  since it was last polled puts it, and a later one leaves it there;
+  first wakeup for what the epoll waits for since it was last polled puts
+  it, and a later one, or an `EPOLL_CTL_MOD`, leaves it there. A shutdown,
+  a close, an error, a signal or a new `termios` wakes every waiter, so an
+  edge-triggered interest in output alone reports the file again too;
   another file goes as the epoll finds that it woke
   ([limitations](./limitations)).
 

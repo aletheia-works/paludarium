@@ -128,6 +128,76 @@ static I run(I *o) {
  o[0]=wait(e,got,1,0);S(72,q[1],1031,1<<17);o[1]=wait(e,got,1,0);
  sc(53,1,1|NB,0,(U)q,0,0);int small=8192;sc(54,q[1],1,7,(U)&small,4,0);while(S(1,q[1],fill,4096)>0){}e=ep();ctl(e,1,q[1],4,7);
  o[2]=wait(e,got,1,0);sc(54,q[1],1,7,(U)&size,4,0);o[3]=wait(e,got,1,0);return 0;}
+ /* The order of the ready list: the first file listed, times ten, and the
+    second. 93: eventfds, one read empty after its report, one changed after
+    it woke, the same read empty and written again first, and one watched for
+    output that is written and then read. The others watch the first file for
+    output, take its first event, do one thing to it, write the second file
+    and wait: what wakes every waiter lists the first file, though it did not
+    become writable. */
+ if(id>=93&&id<=99){struct Ev got[2];
+ for(int n=0;n<4;n++){I a=-1,c=event(0,NB);int q[2]={-1,-1};unsigned mask=4;e=ep();
+ if(id==93){a=event(0,NB);if(n==3)mask=4;else mask=1;ctl(e,1,a,mask|ET,1);ctl(e,1,c,1|ET,2);
+  if(n==0){put(a,1);wait(e,got,2,0);get(a,&x);put(c,1);put(a,1);}
+  if(n==1){put(a,1);put(c,1);ctl(e,3,a,1|ET,1);}
+  if(n==2){put(a,1);get(a,&x);put(c,1);put(a,1);ctl(e,3,a,1|ET,1);}
+  if(n==3){wait(e,got,2,0);put(a,1);put(c,1);get(a,&x);}
+ }else{
+  I l=-1,extra=-1,came;static unsigned short name[56];int len=sizeof name;U sig=1UL<<9;
+  if(id==94){sc(53,1,(n<2?1:5)|NB,0,(U)q,0,0);a=q[0];}
+  if(id==95){
+   if(n<2){S(293,q,NB,0);a=q[n==0];if(n==0)mask=1;}
+   if(n==2){name[0]=1;l=S(41,1,1|NB,0);S(49,l,name,2);S(51,l,name,&len);S(50,l,4,0);a=S(41,1,1|NB,0);S(42,a,name,len);}
+   if(n==3){sc(53,1,2|NB,0,(U)q,0,0);a=q[0];S(1,a,b,8);}
+  }
+  if(id==96){
+   if(n<2){int num=0,zero=0;q[0]=sc(257,-100,(U)"/dev/ptmx",2|0x100|NB,0,0,0);S(16,q[0],0x40045431,&zero);S(16,q[0],0x80045430,&num);
+    char path[16]="/dev/pts/";int i=9;if(num>=100)path[i++]='0'+num/100;if(num>=10)path[i++]='0'+num/10%10;path[i++]='0'+num%10;path[i]=0;
+    q[1]=sc(257,-100,(U)path,2|0x100|NB,0,0,0);a=q[n];}
+   else{sc(14,0,(U)&sig,0,8,0,0);U other=n==2?sig:1UL<<10;a=sc(289,-1,(U)&other,8,NB,0,0);if(n==3){S(62,S(39,0,0,0),10,0);}}
+  }
+  if(id==97){
+   if(n==0){sc(53,1,1|NB,0,(U)q,0,0);a=q[0];}
+   else{unsigned addr[4]={2,0x0100007f,0,0};len=16;l=S(41,2,1,0);S(49,l,addr,16);S(51,l,addr,&len);S(50,l,4,0);
+    a=S(41,2,1,0);S(42,a,addr,16);extra=S(43,l,0,0);}
+  }
+  if(id==98){sc(53,1,(n<2?1:5)|NB,0,(U)q,0,0);a=q[0];mask=n%2?4|0x2000:4;S(1,a,b,8);}
+  if(id==99){
+   if(n==0){unsigned addr[4]={2,0x0100007f,0,0};len=16;l=S(41,2,2,0);S(49,l,addr,16);S(51,l,addr,&len);a=S(41,2,2,0);S(42,a,addr,16);}
+   if(n==1){sc(53,1,2|NB,0,(U)q,0,0);a=q[0];}
+   if(n>1){S(293,q,NB,0);struct{int fd;short events,revents;}w={q[1],4,0};closefd(q[0]);
+    if(n==2){S(7,&w,1,0);o[2]=(U)w.revents;}
+    else{ctl(e,1,q[1],1|ET,1);wait(e,got,1,0);o[3]=got[0].events;}
+    continue;}
+  }
+  ctl(e,1,a,mask|ET,1);ctl(e,1,c,1|ET,2);came=wait(e,got,2,0);
+  if(id==94){if(n%2==0)S(48,q[1],1,0);else closefd(q[1]);}
+  if(id==95){if(n<2)closefd(q[n==0?0:1]);if(n==2)closefd(l);if(n==3){unsigned short none[8]={0};S(42,q[1],none,16);}}
+  if(id==96){if(n==0)closefd(q[1]);
+   if(n==1){char t[64]={0};S(16,a,0x5401,t);*(unsigned*)(t+12)^=2;S(16,a,0x5402,t);}
+   if(n==2)S(62,S(39,0,0,0),10,0);
+   if(n==3)sc(289,a,(U)&sig,8,0,0,0);}
+  if(id==97){if(n<2)S(48,a,0,0);if(n==2)S(48,extra,1,0);if(n==3)closefd(extra);}
+  if(id==98)S(48,q[1],1,0);
+  if(id==99){S(48,a,1,0);o[n]=(U)came*100;}
+  put(c,1);
+  if(id==96&&n>1)ctl(e,3,a,1|ET,1);
+  if(id==98)S(0,q[1],b,8);
+ }
+ got[0].data=got[1].data=0;wait(e,got,2,0);o[n]=(id==99?o[n]:0)+got[0].data*10+got[1].data;}return 0;}
+ /* What wakes a UDP or TCP socket without bytes: the time stamp of what it
+    sent, which comes before the receiver has it, and the error of a send to a
+    closed port, each as the first file listed, times ten, and the second; and
+    its own shutdown for reading, of a TCP and a UDP socket drained and
+    watched for input, as the events. */
+ if(id==100){struct Ev got[2];unsigned addr[4]={2,0x0100007f,0,0};int len=16,stamps=2|16;
+ for(int n=0;n<4;n++){I k=S(41,2,n==2?1:2,0),a=S(41,2,n==2?1:2,0),in=k;addr[0]=2;addr[1]=0x0100007f;len=16;
+ S(49,k,addr,16);S(51,k,addr,&len);if(n==2)S(50,k,4,0);S(42,a,addr,16);e=ep();got[0].data=got[1].data=0;got[0].events=0;
+ if(n==0){sc(54,a,1,37,(U)&stamps,4,0);ctl(e,1,a,1|ET,1);ctl(e,1,k,1|ET,2);S(1,a,b,8);}
+ if(n==1){I c=event(0,NB);closefd(k);ctl(e,1,a,1|ET,1);ctl(e,1,c,1|ET,2);S(1,a,b,8);put(c,1);}
+ if(n>1){if(n==2)in=S(43,k,0,0);else{unsigned own[4];len=16;S(51,a,own,&len);S(42,k,own,16);}
+  ctl(e,1,in,1|ET,1);S(1,a,b,8);wait(e,got,2,1000);S(0,in,b,8);got[0].events=0;S(48,in,0,0);}
+ wait(e,got,2,n<2?100:0);o[n]=n<2?got[0].data*10+got[1].data:got[0].events;}return 0;}
  /* 82 and 83 run with a stdout whose reader is gone, and report on stderr:
     a write there is EPIPE and raises SIGPIPE, which 82 blocks (pending
     after it) and 83 leaves to kill the process. */

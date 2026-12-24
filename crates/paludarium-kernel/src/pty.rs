@@ -558,6 +558,12 @@ impl State {
     fn continuation(&self, c: u8) -> bool {
         self.input(IUTF8) && c & 0xc0 == 0x80
     }
+    /// [`Self::edge`], of a wake-up with no key, as a close
+    /// (`pty_close`) and a new `termios` (`n_tty_set_termios`) give.
+    fn edge_all(&mut self, which: usize) {
+        self.edges[which] = self.edges[which].wrapping_add(1);
+        self.watchers[which].woke_all();
+    }
     fn edge(&mut self, which: usize) {
         self.edges[which] = self.edges[which].wrapping_add(1);
         let input = matches!(which, SLAVE_IN | MASTER_IN);
@@ -1203,7 +1209,7 @@ impl State {
             }
             self.erasing = false;
             self.lnext = false;
-            self.edge(SLAVE_IN);
+            self.edge_all(SLAVE_IN);
         }
         if !self.input(IXON) && old.iflag & IXON != 0 && !self.flow.tco {
             self.start();
@@ -1595,7 +1601,7 @@ impl Drop for Slave {
             state.slaves -= 1;
             if state.slaves == 0 {
                 state.other_closed = true;
-                state.edge(MASTER_IN);
+                state.edge_all(MASTER_IN);
             }
         }
         self.terminal.changed();

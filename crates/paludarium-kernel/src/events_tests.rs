@@ -10715,3 +10715,98 @@ fn epoll_exclusive_is_accepted_and_ignored() {
     let outer = f.epoll();
     assert_eq!(f.add(outer, epolls[1], IN | EXCLUSIVE, 1), 0);
 }
+/// What wakes every waiter of a socket lists it for an edge-triggered epoll
+/// that watches it for output alone, with its event, before a file that
+/// woke after: its own shutdown, of a connected UDP socket too, and the
+/// peer's shutdown and close.
+#[test]
+fn an_epoll_for_output_hears_of_a_shutdown() {
+    const OUT: u32 = 4;
+    const ET: u32 = 1 << 31;
+    for (domain, kind, what) in [
+        (1, 1, "own"),
+        (1, 1, "peer"),
+        (1, 1, "close"),
+        (1, 2, "own"),
+        (1, 5, "own"),
+        (1, 5, "peer"),
+        (1, 5, "close"),
+        (2, 1, "own"),
+        (2, 1, "peer"),
+        (2, 1, "close"),
+        (2, 2, "own"),
+    ] {
+        let mut f = network_fixture(&[]);
+        let (own, peer) = if domain == 1 {
+            assert_eq!(f.ret(53, [1, kind, 0, DATA + 0x100, 0, 0]), 0);
+            let pair = f.mem.read_u64(GuestAddr(DATA + 0x100)).unwrap();
+            (pair & 0xffff_ffff, pair >> 32)
+        } else {
+            let listener = f.ret(41, [2, kind, 0, 0, 0, 0]);
+            f.mem
+                .write(
+                    GuestAddr(DATA + 0x100),
+                    &0x0100_007f_0000_0002u64.to_le_bytes(),
+                )
+                .unwrap();
+            f.mem
+                .write(GuestAddr(DATA + 0x110), &16u32.to_le_bytes())
+                .unwrap();
+            assert_eq!(f.ret(49, [listener, DATA + 0x100, 16, 0, 0, 0]), 0);
+            assert_eq!(
+                f.ret(51, [listener, DATA + 0x100, DATA + 0x110, 0, 0, 0]),
+                0
+            );
+            if kind == 1 {
+                assert_eq!(f.ret(50, [listener, 4, 0, 0, 0, 0]), 0);
+            }
+            let own = f.ret(41, [2, kind, 0, 0, 0, 0]);
+            assert_eq!(f.ret(42, [own, DATA + 0x100, 16, 0, 0, 0]), 0);
+            let peer = if kind == 1 {
+                f.ret(43, [listener, 0, 0, 0, 0, 0])
+            } else {
+                0
+            };
+            (own, peer)
+        };
+        let other = f.event(0);
+        let e = f.epoll();
+        assert_eq!(f.add(e, own, OUT | ET, 1), 0);
+        assert_eq!(f.add(e, other, 1 | ET, 2), 0);
+        assert_eq!(f.poll(e, 0), 1, "{domain} {kind} {what}");
+        assert_eq!(f.poll(e, 0), 0, "{domain} {kind} {what}");
+        match what {
+            "own" => assert_eq!(f.ret(48, [own, 1, 0, 0, 0, 0]), 0),
+            "peer" => assert_eq!(f.ret(48, [peer, 1, 0, 0, 0, 0]), 0),
+            _ => assert_eq!(f.ret(3, [peer, 0, 0, 0, 0, 0]), 0),
+        }
+        assert_eq!(f.put(other, 1), 8);
+        assert_eq!(f.poll(e, 0), 2, "{domain} {kind} {what}");
+        assert_eq!(f.data(), 1, "{domain} {kind} {what}");
+    }
+}
+/// A pipe's write end shows an error once its last reader is gone, to `poll`
+/// and to an epoll that did not ask for one, and none while it has one.
+#[test]
+fn a_pipe_without_readers_shows_an_error_to_its_writer() {
+    let mut f = network_fixture(&[]);
+    assert_eq!(f.ret(293, [DATA + 0x100, 0, 0, 0, 0, 0]), 0);
+    let ends = f.mem.read_u64(GuestAddr(DATA + 0x100)).unwrap();
+    let (reader, writer) = (ends & 0xffff_ffff, ends >> 32);
+    let e = f.epoll();
+    assert_eq!(f.add(e, writer, 1 | 1 << 31, 1), 0);
+    assert_eq!(f.poll(e, 0), 0);
+    let revents = |f: &mut Fixture| {
+        let entry = writer | 4 << 32;
+        f.mem
+            .write(GuestAddr(DATA + 0x200), &entry.to_le_bytes())
+            .unwrap();
+        assert_eq!(f.ret(7, [DATA + 0x200, 1, 0, 0, 0, 0]), 1);
+        f.mem.read_u64(GuestAddr(DATA + 0x200)).unwrap() >> 48
+    };
+    assert_eq!(revents(&mut f), 4);
+    assert_eq!(f.ret(3, [reader, 0, 0, 0, 0, 0]), 0);
+    assert_eq!(revents(&mut f), 4 | 8);
+    assert_eq!(f.poll(e, 0), 1);
+    assert_eq!(read_u32(&f, DATA + 64), 8);
+}

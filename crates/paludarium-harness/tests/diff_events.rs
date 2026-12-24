@@ -128,6 +128,11 @@ cases!(
     pipe_restart_sigpipe_after_part=>88, pipe_restart_alarm_after_part=>89,
     pipe_restart_alarm_nothing_written=>90,
     epoll_et_unix_listener=>91, epoll_room_without_a_read=>92,
+    epoll_order_eventfd=>93, epoll_order_unix_peer=>94,
+    epoll_order_ends_and_errors=>95, epoll_order_tty_signalfd=>96,
+    epoll_order_own_and_tcp_shutdown=>97, epoll_order_half_close_then_read=>98,
+    epoll_order_datagram_shutdown_and_broken_pipe=>99,
+    epoll_inet_errors_and_read_shutdown=>100,
 );
 #[test]
 fn tokio_timer() {

@@ -122,7 +122,7 @@ impl Arrivals {
             return;
         }
         self.count.fetch_add(added, Ordering::SeqCst);
-        self.watchers.woke(true, false);
+        self.watchers.woke_all();
         // Woken after the list's lock is let go, which no wait holds.
         let hubs: Vec<_> = self
             .waiters
@@ -221,7 +221,7 @@ fn create(c: &mut Context<'_>, fd: u64, mask: u64, size: u64, flags: u64) -> Res
     // A waiter on the file looks again with the new mask, as Linux wakes
     // `signalfd_wqh`, which is an edge for edge-triggered epoll.
     signal.updates.fetch_add(1, Ordering::SeqCst);
-    c.group.signal_arrivals().watchers.woke(true, false);
+    c.group.signal_arrivals().watchers.woke_all();
     c.files.readiness.changed();
     Ok(fd as u32 as u64)
 }

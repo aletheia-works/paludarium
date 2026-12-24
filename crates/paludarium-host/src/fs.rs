@@ -160,14 +160,16 @@ fn stamping_clock() -> Option<Arc<WakeClock>> {
         .upgrade()
 }
 
-/// When a file first woke its waiters for input, and for output, since
-/// the waiter last looked ([`Self::take`]), by [`wake_stamp`]; 0 when it has
-/// not, as Linux's `ep_poll_callback` lists an item at its first wake-up
-/// and leaves it where it is at those after.
+/// When a file first woke its waiters for input, for output, and whatever
+/// they wait for, since the waiter last polled it ([`Self::take`]), by
+/// [`wake_stamp`]; 0 when it has not, as Linux's `ep_poll_callback` lists an
+/// item at its first wake-up and leaves it where it is at those after.
 #[derive(Default)]
 pub struct FirstWakes {
     input: AtomicU64,
     output: AtomicU64,
+    /// The first that wakes every waiter ([`WakeWatchers::woke_all`]).
+    all: AtomicU64,
     /// Where it asks to be looked at, and by what name, if it does
     /// ([`Self::queued_on`]).
     queue: Option<(Arc<WokenQueue>, WaiterKey)>,
@@ -217,15 +219,23 @@ impl FirstWakes {
         // before it asked is seen by the look.
         self.queued.swap(false, Ordering::SeqCst);
     }
-    /// Whether it asked and its waiter has not begun to look since.
+    /// Whether it asked and its waiter has not begun to look since; with no
+    /// queue, whether the file told of anything since the last poll, without
+    /// which there is no first wake-up to [`Self::get`].
     pub fn asked(&self) -> bool {
         self.queued.load(Ordering::SeqCst)
     }
-    /// Has the waiter look at the file, unless it is asked to already.
-    pub fn ask(&self) {
-        if let Some((queue, key)) = &self.queue
-            && !self.queued.swap(true, Ordering::SeqCst)
-        {
+    /// Has the waiter look at the file, unless it is asked to already. One
+    /// with no queue looks on its own, and finds here whether the file told
+    /// of anything ([`Self::asked`]).
+    fn ask(&self) {
+        let Some((queue, key)) = &self.queue else {
+            if !self.asked() {
+                self.queued.store(true, Ordering::SeqCst);
+            }
+            return;
+        };
+        if !self.queued.swap(true, Ordering::SeqCst) {
             queue
                 .0
                 .lock()
@@ -233,17 +243,16 @@ impl FirstWakes {
                 .push(*key);
         }
     }
-    /// The first wake-ups for input and for output since the last look.
-    pub fn get(&self) -> (u64, u64) {
-        (
-            self.input.load(Ordering::SeqCst),
-            self.output.load(Ordering::SeqCst),
-        )
+    /// The first wake-ups for input, for output, and for every waiter since
+    /// the last poll.
+    pub fn get(&self) -> [u64; 3] {
+        [&self.input, &self.output, &self.all].map(|first| first.load(Ordering::SeqCst))
     }
-    /// The waiter looked: what wakes it next is a first wake-up again.
-    pub fn take(&self) {
-        self.input.store(0, Ordering::SeqCst);
-        self.output.store(0, Ordering::SeqCst);
+    /// As [`Self::get`], as the waiter is about to poll the file: what wakes
+    /// it from here on is a first wake-up again, so one while it polls is not
+    /// lost.
+    pub fn take(&self) -> [u64; 3] {
+        [&self.input, &self.output, &self.all].map(|first| first.swap(0, Ordering::SeqCst))
     }
 }
 
@@ -289,10 +298,34 @@ impl WakeWatchers {
     pub fn woke(&self, input: bool, output: bool) {
         self.woke_with(input, output, wake_stamp);
     }
+    /// The file woke every waiter, whatever it waits for: with no key, as a
+    /// shutdown or a close does (`sk_state_change`,
+    /// `wake_up_interruptible_all`), or for an error or a hang-up, which
+    /// each waits for.
+    pub fn woke_all(&self) {
+        self.tell(|w, _, _| [Some(&w.all), None], wake_stamp);
+    }
     /// As [`Self::woke`], for a wake-up stamped by `stamp`, which runs only
     /// for a waiter that has not heard yet: a timer's expiry, noticed after
     /// it came, is stamped at its deadline ([`wake_stamp_at`]).
     pub fn woke_with(&self, input: bool, output: bool, stamp: impl FnOnce() -> u64) {
+        self.tell(
+            |w, hears_input, hears_output| {
+                [
+                    (input && hears_input).then_some(&w.input),
+                    (output && hears_output).then_some(&w.output),
+                ]
+            },
+            stamp,
+        );
+    }
+    /// Tells each waiter of a wake-up of the kinds `kinds` gives, from the
+    /// ways it was added for.
+    fn tell(
+        &self,
+        kinds: impl Fn(&FirstWakes, bool, bool) -> [Option<&AtomicU64>; 2],
+        stamp: impl FnOnce() -> u64,
+    ) {
         if !self.any.load(Ordering::SeqCst) {
             return;
         }
@@ -301,15 +334,12 @@ impl WakeWatchers {
         let mut stamp = Some(stamp);
         let mut at = 0;
         let mut waiters = self.waiters.lock().unwrap_or_else(PoisonError::into_inner);
-        waiters.retain(|(w, heard_input, heard_output)| {
+        waiters.retain(|&(ref w, input, output)| {
             let Some(w) = w.upgrade() else {
                 return false;
             };
-            for (moved, first) in [
-                (input && *heard_input, &w.input),
-                (output && *heard_output, &w.output),
-            ] {
-                if moved && first.load(Ordering::SeqCst) == 0 {
+            for first in kinds(&w, input, output).into_iter().flatten() {
+                if first.load(Ordering::SeqCst) == 0 {
                     if let Some(stamp) = stamp.take() {
                         at = stamp().max(1);
                     }

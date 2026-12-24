@@ -4593,6 +4593,13 @@ impl Side {
         self.input_epoch = self.input_epoch.wrapping_add(1);
         self.sent.watchers.woke(true, false);
     }
+    /// It woke its waiters with no key, whatever they wait for, as
+    /// `sk_state_change` and the close of a pipe's end do, or for an error,
+    /// which every waiter takes.
+    fn wake_all(&mut self) {
+        self.input_epoch = self.input_epoch.wrapping_add(1);
+        self.sent.watchers.woke_all();
+    }
     /// It woke its waiters for output.
     fn wake_output(&mut self) {
         self.output_epoch = self.output_epoch.wrapping_add(1);
@@ -5054,7 +5061,7 @@ impl SocketPairEnd {
             sides[self.side].reset_peer = true;
             let peer = &mut sides[1 - self.side];
             peer.error = Some(Errno(104));
-            peer.wake_input();
+            peer.wake_all();
             Self::notice(&sides, 1 - self.side, Reason::Error)
         };
         self.pair.hub.changed();
@@ -5282,6 +5289,16 @@ impl SocketPairEnd {
         pair.hub.changed();
         end
     }
+    /// Wakes the peer as this end shuts down or closes: a stream or packet
+    /// socket, or a pipe, with no key (`unix_shutdown`, `pipe_release`).
+    fn wake_peer(&self, sides: &mut [Side; 2]) {
+        let peer = &mut sides[1 - self.side];
+        if self.pair.kind == SOCK_DGRAM {
+            peer.wake_input();
+        } else {
+            peer.wake_all();
+        }
+    }
     pub fn shutdown(&self, how: u64) -> Result<(), Errno> {
         if how > 2 {
             return Err(Errno::EINVAL);
@@ -5291,13 +5308,14 @@ impl SocketPairEnd {
             .sides
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
+        // `unix_shutdown` wakes every waiter, whichever way it was.
+        sides[self.side].wake_all();
         if how == 0 || how == 2 {
             sides[self.side].read_shutdown = true;
-            sides[self.side].wake_input();
         }
         if how == 1 || how == 2 {
             sides[self.side].write_shutdown = true;
-            sides[1 - self.side].wake_input();
+            self.wake_peer(&mut sides);
         }
         // A stream or packet peer hangs up when both directions shut down in
         // one call, and has data (its end) when only writing does, as Linux's
@@ -6077,7 +6095,7 @@ impl Drop for SocketPairEnd {
         if !self.is_pipe() && self.pair.kind != SOCK_DGRAM && resets {
             sides[1 - self.side].error = Some(Errno(104));
         }
-        sides[1 - self.side].wake_input();
+        self.wake_peer(&mut sides);
         // The last writer of a pipe gives its reader `POLL_IN`, its last
         // reader the writer `POLL_OUT` (`pipe_release`); a stream or packet
         // socket's peer hangs up (`unix_release_sock`).
@@ -6386,7 +6404,10 @@ impl FileHandle for SocketPairEnd {
         } else {
             self.writable()
         };
-        let mask = (u32::from(own.error.is_some()) * 0x8)
+        // A pipe's writer finds no reader (`pipe_poll`): only that end is
+        // shut for reading.
+        let unread = self.is_pipe() && own.read_shutdown && peer.closed;
+        let mask = (u32::from(own.error.is_some() || unread) * 0x8)
             | (u32::from(writable) * OUT)
             | (u32::from(readable || eof) * IN)
             | (u32::from(urgent) * PRI)
@@ -6636,7 +6657,7 @@ impl SocketPairEnd {
             let mut sides = self.lock_sides();
             let own = &mut sides[self.side];
             own.error = Some(error);
-            own.wake_input();
+            own.wake_all();
             Self::notice(&sides, self.side, Reason::Error)
         };
         self.pair.hub.changed();

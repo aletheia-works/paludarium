@@ -1034,7 +1034,7 @@ impl Machine {
     /// changed: who waits for its file hears of it (`uts_proc_notify`).
     pub(crate) fn uts_changed(&self, domain: bool, hub: &ReadinessHub) {
         self.uts_events[usize::from(domain)].fetch_add(1, Ordering::SeqCst);
-        self.uts_watchers[usize::from(domain)].woke(true, true);
+        self.uts_watchers[usize::from(domain)].woke_all();
         hub.changed();
     }
     /// Whether new leases may be taken (`leases_enable`).

@@ -4086,7 +4086,7 @@ impl Signals {
     /// signals `POLL_ERR` with `O_ASYNC`.
     fn error(&self) {
         self.reports.fetch_add(1, Ordering::SeqCst);
-        self.wakes.woke(true, true);
+        self.wakes.woke_all();
         self.send(Reason::Error);
     }
     /// An urgent byte came, as Linux's `sk_send_sigurg`: `SIGURG` to the
@@ -4214,7 +4214,7 @@ fn stream_waker(
         match event {
             // `tcp_finish_connect`'s `sk_state_change` wakes every waiter.
             Event::Connected => {
-                signals.wakes.woke(true, true);
+                signals.wakes.woke_all();
                 signals.send(Reason::Out);
             }
             Event::Failed => signals.error(),
@@ -4224,7 +4224,7 @@ fn stream_waker(
             // `tcp_fin`'s `sk_state_change` wakes every waiter, whatever
             // the interest, as a hang-up needs none.
             Event::Ended => {
-                signals.wakes.woke(true, true);
+                signals.wakes.woke_all();
                 signals.waking(
                     if stream.as_ref().is_some_and(|s| s.readiness().write_closed) {
                         Reason::HangUp
@@ -5614,6 +5614,9 @@ impl InetSocket {
             s.write_shut |= how != 0;
             let connected = s.peer.is_some();
             drop(s);
+            if connected {
+                self.signals.wakes.woke_all();
+            }
             self.hub.changed();
             return if connected { Ok(0) } else { Err(ENOTCONN) };
         }
@@ -5643,6 +5646,8 @@ impl InetSocket {
                 if how != 0 {
                     stream.shutdown_write();
                 }
+                // `inet_shutdown` wakes every waiter, whichever way it was.
+                self.signals.wakes.woke_all();
                 self.hub.changed();
                 Ok(0)
             }

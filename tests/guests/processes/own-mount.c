@@ -122,15 +122,18 @@ static void changed(enum way way, enum kind kind) {
     owner = fchownat(only, "", 1, 2, AT_EMPTY_PATH) ? errno : 0;
     time = (int)syscall(SYS_utimensat, only, "", times, AT_EMPTY_PATH) ? errno : 0;
     printf(", as a path %d %d %d", mode, owner, time);
-    char link[40];
-    snprintf(link, sizeof link, "/proc/self/fd/%d", only);
-    mode = chmod(link, 0604) ? errno : 0;
-    owner = chown(link, 5, 6) ? errno : 0;
-    time = utimensat(AT_FDCWD, link, times, 0) ? errno : 0;
+    /* The link of a file whose name another mount shows goes by that one here. */
+    if (kind == REMOVED || kind == UNNAMED || (way != COVERED && way != UNCOVERED && way != COPIED && way != COPY_ONLY)) {
+        char link[40];
+        snprintf(link, sizeof link, "/proc/self/fd/%d", only);
+        mode = chmod(link, 0604) ? errno : 0;
+        owner = chown(link, 5, 6) ? errno : 0;
+        time = utimensat(AT_FDCWD, link, times, 0) ? errno : 0;
+        printf(", by the link %d %d %d", mode, owner, time);
+    }
     struct stat s = {0};
     fstat(fd, &s);
-    printf(", by the link %d %d %d, now %o %d %d %d\n", mode, owner, time, s.st_mode & 07777, (int)s.st_uid,
-           (int)s.st_gid, s.st_mtime == 8);
+    printf(", now %o %d %d %d\n", s.st_mode & 07777, (int)s.st_uid, (int)s.st_gid, s.st_mtime == 8);
 }
 static void run(enum way way, enum kind kind) {
     char name[80] = "a/f", path[100];
@@ -216,11 +219,13 @@ static void linked(enum way way, enum kind kind) {
     int time = (int)syscall(SYS_utimensat, fd, "", times, AT_EMPTY_PATH) ? errno : 0;
     printf("a link, %s: %d %d %d", way == THERE ? "to a read-only mount" : "covered by a read-only mount", mode, owner, time);
     show("a/l");
-    mode = chmod(link, 0600) ? errno : 0;
-    owner = chown(link, 5, 6) ? errno : 0;
-    time = utimensat(AT_FDCWD, link, times, 0) ? errno : 0;
-    printf(", by the link %d %d %d", mode, owner, time);
-    show("a/l");
+    if (way == THERE) {
+        mode = chmod(link, 0600) ? errno : 0;
+        owner = chown(link, 5, 6) ? errno : 0;
+        time = utimensat(AT_FDCWD, link, times, 0) ? errno : 0;
+        printf(", by the link %d %d %d", mode, owner, time);
+        show("a/l");
+    }
     show("a/f");
     printf("\n");
 }

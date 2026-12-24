@@ -4840,7 +4840,7 @@ fn set_times_at(
     }
     let follow = a[3] & AT_SYMLINK_NOFOLLOW == 0;
     let (p, found) = looked_up_linked(c, a[0], a[1], follow)?;
-    match reached_to_change(c, &p, follow, reached)? {
+    match reached(c, &p, follow)? {
         Some(Followed::Path { path, follow }) => {
             let change = Change::Times { touch, set, mtime };
             if let Some(changed) = change_generated(c, &path, follow, change) {
@@ -5075,7 +5075,7 @@ fn chown_path(
     uid: u64,
     gid: u64,
 ) -> Result<u64, Errno> {
-    match reached_to_change(c, path, follow, reached_inode)? {
+    match reached_inode(c, path, follow)? {
         Some(Followed::Path { path, follow }) => return chown_path(c, &path, follow, uid, gid),
         Some(Followed::File(d)) => return chown_file(c, &d.file, &d.path, uid, gid),
         None => {}
@@ -5130,7 +5130,7 @@ fn fchmodat2(c: &Context<'_>, a: [u64; 6]) -> Result<u64, Errno> {
     } else {
         let follow = a[3] & AT_SYMLINK_NOFOLLOW == 0;
         let (p, _) = lookup_linked(c, a[0], raw, follow)?;
-        if let Some(target) = reached_to_change(c, &p, follow, reached_inode)? {
+        if let Some(target) = reached_inode(c, &p, follow)? {
             return chmod_followed(c, target, a[2] as u32);
         }
         if let Some(changed) = change_generated(c, &p, follow, Change::Mode(a[2] as u32)) {
@@ -10689,7 +10689,7 @@ pub(crate) fn run(c: &mut Context<'_>, n: u64, a: [u64; 6]) -> Result<u64, Errno
                 (looked_up_linked(c, a[0], a[1], true)?, a[2])
             };
             let (p, found) = p;
-            if let Some(target) = reached_to_change(c, &p, true, reached_inode)? {
+            if let Some(target) = reached_inode(c, &p, true)? {
                 return chmod_followed(c, target, mode as u32);
             }
             if let Some(changed) = change_generated(c, &p, true, Change::Mode(mode as u32)) {
@@ -14333,7 +14333,7 @@ fn reopen_descriptor(
             let file = crate::leases::breaking(c, flags, |_| d.file.reopen(flags))?;
             Ok((file, d.path.clone()))
         }
-        _ => match own_path_in(&*h.fs, &d, stat.inode) {
+        _ => match current_path_in(&*h.fs, &d, stat.inode) {
             Some(path) => open_path(c, &path, flags, mode),
             None => {
                 let file = crate::leases::breaking(c, flags, |_| d.file.reopen(flags))?;
@@ -14888,19 +14888,6 @@ fn current_path_in(fs: &dyn FileSystem, d: &Descriptor, inode: u64) -> Option<Ve
         .and_then(|p| names(&p))
         .or_else(|| names(&d.path))
 }
-/// [`current_path_in`] where that name leads to the descriptor's own file,
-/// not to one with its inode number in another file system mounted over it:
-/// through the mount it was opened on, or on that one's device.
-fn own_path_in(fs: &dyn FileSystem, d: &Descriptor, inode: u64) -> Option<Vec<u8>> {
-    current_path_in(fs, d, inode).filter(|path| {
-        let device = d.file.mount_device();
-        device.is_none_or(|device| device == fs.device(path))
-            || d.file.mount_held().is_some_and(|own| {
-                fs.held_mount(path, false)
-                    .is_some_and(|now| now.id() == own)
-            })
-    })
-}
 /// Where a call that follows a link in `/proc/self/fd` (or one of `/dev`'s
 /// links to it) gets to: Linux's link is a "magic link", which leads to the
 /// descriptor's file itself, as `open` takes it ([`reopen`]).
@@ -15083,7 +15070,7 @@ fn descriptor_followed(files: &Files, d: Descriptor) -> Result<Followed, Errno> 
         });
     }
     let inode = d.file.stat()?.inode;
-    Ok(match own_path_in(&*files.fs(), &d, inode) {
+    Ok(match current_path(files, &d, inode) {
         Some(path) => Followed::Path {
             path,
             follow: false,
@@ -15585,38 +15572,6 @@ pub(crate) fn new_socket_name(c: &Context<'_>, raw: Vec<u8>) -> Result<(Vec<u8>,
         Some(error) => Err(error),
         None => Ok((raw, p)),
     }
-}
-/// [`reached`] or [`reached_inode`].
-type Reach = fn(&Context<'_>, &[u8], bool) -> Result<Option<Followed>, Errno>;
-/// What `reach`, [`reached`] or [`reached_inode`], gives a call that changes
-/// the file's mode, owner or times. A link in `/proc/self/fd` leads to a
-/// descriptor whose name another mount may show: `EROFS` when its own mount
-/// is read-only, and its file through the descriptor when only the other one
-/// is. The descriptor is looked up first and the proc file system that enters
-/// left again, as its `self` may not be the caller's.
-fn reached_to_change(
-    c: &Context<'_>,
-    p: &[u8],
-    follow: bool,
-    reach: Reach,
-) -> Result<Option<Followed>, Errno> {
-    let view = crate::proc_mounts::current();
-    let held = crate::proc_mounts::viewing(view, || linked_descriptor(c, p))
-        .ok()
-        .flatten();
-    let target = reach(c, p, follow)?;
-    if let Some(Followed::Path { path, follow }) = &target
-        && let Some(d) = held
-        && let Some(own) = crate::permissions::held_read_only(&*d.file, &d.path)
-    {
-        if own {
-            return Err(Errno(30));
-        }
-        if crate::permissions::want_write(c.files, path, *follow).is_err() {
-            return Ok(Some(Followed::File(d)));
-        }
-    }
-    Ok(target)
 }
 /// What a call that changes the file path `p` names reaches ([`followed`]),
 /// or the file of the queue a path in `/dev/mqueue` names, which no

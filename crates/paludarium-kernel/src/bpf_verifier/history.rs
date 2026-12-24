@@ -4,7 +4,7 @@
 //! from how master keeps it.
 
 use super::unread::{self, Mask, atomic_target};
-use super::unread_slots::{Program, Turn};
+use super::unread_slots::{MapSizes, Program, Turn};
 use super::{Insn, Ptr, REGS, Reg, Scalar, alu, class, helper_name, jmp, mode};
 use crate::bpf_explain::{Cause, Kind, Report};
 use std::collections::{HashMap, HashSet};
@@ -381,7 +381,7 @@ impl History {
                         let (program, events) = asked.get_or_insert_with(|| {
                             let mut events: Vec<&Happened> = self.newest_first().collect();
                             events.reverse();
-                            let program = Program::new(path.insns, path.starts, path.value_size);
+                            let program = Program::new(path.insns, path.starts, path.map_sizes);
                             (program, events)
                         });
                         !forgotten
@@ -482,7 +482,7 @@ pub(super) struct Path<'a> {
     /// Where each function starts, the main program's first.
     pub(super) starts: &'a [usize],
     /// The size of a value of the map a BPF_LD_IMM64 names, by where it is.
-    pub(super) value_size: &'a dyn Fn(usize) -> Option<u32>,
+    pub(super) map_sizes: &'a dyn Fn(usize) -> Option<MapSizes>,
     /// The instruction refused, and the frame it ran in.
     pub(super) at: usize,
     pub(super) frame: u8,

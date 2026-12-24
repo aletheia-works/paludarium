@@ -330,6 +330,14 @@ const INNER: u8 = MAX_USED_MAPS as u8;
 /// not null.
 const MAP_OF_MAPS: u8 = 0x80;
 
+/// The sizes a helper goes by of what it is given.
+fn sizes(shape: MapShape) -> unread_slots::MapSizes {
+    unread_slots::MapSizes {
+        key: shape.key_size,
+        value: shape.value_size,
+    }
+}
+
 /// The shape of the map of index `map`: one of `maps`, or the
 /// `inner_map_meta` of one ([`INNER`]).
 fn shape_of(maps: &[MapShape], map: u8) -> MapShape {
@@ -2351,11 +2359,11 @@ impl Walk {
         let at = s.insn;
         let calls: Vec<usize> = s.callers.iter().map(|caller| caller.ret - 1).collect();
         let (starts, loads, maps) = (&self.starts, &self.loads, &self.maps);
-        let value_size = |i: usize| {
+        let map_sizes = |i: usize| {
             let &(map, None) = loads.get(&i)? else {
                 return None;
             };
-            Some(shape_of(maps, map).value_size)
+            Some(sizes(shape_of(maps, map)))
         };
         let mut program = None;
         let frames = s.callers.iter_mut().map(|caller| &mut caller.stack);
@@ -2373,7 +2381,7 @@ impl Walk {
                     program
                         .get_or_insert_with(|| {
                             let effort = self.slot_effort;
-                            unread_slots::Program::with(insns, starts, &value_size, effort)
+                            unread_slots::Program::with(insns, starts, &map_sizes, effort)
                         })
                         .read(key.0, key.1)
                 });
@@ -2592,16 +2600,16 @@ impl Walk {
                 }
                 Err(mut refused) => {
                     if let Some(about) = refused.about.take().filter(|_| options.explain) {
-                        let value_size = |i: usize| {
+                        let map_sizes = |i: usize| {
                             let &(map, None) = self.loads.get(&i)? else {
                                 return None;
                             };
-                            Some(shape_of(&self.maps, map).value_size)
+                            Some(sizes(shape_of(&self.maps, map)))
                         };
                         let path = Path {
                             insns,
                             starts: &self.starts,
-                            value_size: &value_size,
+                            map_sizes: &map_sizes,
                             at,
                             frame,
                         };
@@ -8531,6 +8539,233 @@ mod tests {
     /// (`STACK_MISC`), so its result may be null even in an array.
     fn unknown_key(fd: i32) -> Vec<Insn> {
         lookup_at(fd, &[i(0x62, 10, 0, -4, 1)], -4)
+    }
+
+    /// What a map's helper is to read of the stack is read: such a slot
+    /// is one of the copies a jump tells, whose key is then known, and
+    /// counts among the five.
+    #[test]
+    fn a_slot_a_helper_reads_is_one_of_the_copies_told() {
+        const ARRAY: i32 = 3;
+        const QUEUE: i32 = 6;
+        let rows = [
+            (
+                "a key in the slot of the fifth copy",
+                true,
+                vec![
+                    call(7),
+                    i(0xbc, 6, 0, 0, 0),
+                    mov_reg(7, 6),
+                    mov_reg(8, 6),
+                    mov_reg(9, 6),
+                    i(0x63, 10, 6, -8, 0),
+                    i(0x63, 10, 6, -16, 0),
+                    i(0x55, 6, 0, 7, 0),
+                    i(0x18, 1, 1, 0, ARRAY),
+                    i(0, 0, 0, 0, 0),
+                    mov_reg(2, 10),
+                    i(0x07, 2, 0, 0, -8),
+                    call(1),
+                    ldx(0x00, 0, 0, 0),
+                    ldx(0x00, 3, 10, -16),
+                    mov_reg(3, 7),
+                    mov_reg(3, 8),
+                    mov_reg(3, 9),
+                    mov(0, 0),
+                    exit(),
+                ],
+            ),
+            (
+                "a key in the slot of a sixth, nothing reads the fifth's",
+                true,
+                vec![
+                    call(7),
+                    i(0xbc, 6, 0, 0, 0),
+                    mov_reg(7, 6),
+                    mov_reg(8, 6),
+                    mov_reg(9, 6),
+                    i(0x63, 10, 6, -8, 0),
+                    i(0x63, 10, 6, -16, 0),
+                    i(0x55, 6, 0, 6, 0),
+                    i(0x18, 1, 1, 0, ARRAY),
+                    i(0, 0, 0, 0, 0),
+                    mov_reg(2, 10),
+                    i(0x07, 2, 0, 0, -16),
+                    call(1),
+                    ldx(0x00, 0, 0, 0),
+                    mov_reg(3, 7),
+                    mov_reg(3, 8),
+                    mov_reg(3, 9),
+                    mov(0, 0),
+                    exit(),
+                ],
+            ),
+            (
+                "a key in the slot of a sixth, the fifth's a key looked up",
+                false,
+                vec![
+                    call(7),
+                    i(0xbc, 6, 0, 0, 0),
+                    mov_reg(7, 6),
+                    mov_reg(8, 6),
+                    mov_reg(9, 6),
+                    i(0x63, 10, 6, -8, 0),
+                    i(0x63, 10, 6, -16, 0),
+                    i(0x55, 6, 0, 11, 0),
+                    i(0x18, 1, 1, 0, ARRAY),
+                    i(0, 0, 0, 0, 0),
+                    mov_reg(2, 10),
+                    i(0x07, 2, 0, 0, -8),
+                    call(1),
+                    i(0x18, 1, 1, 0, ARRAY),
+                    i(0, 0, 0, 0, 0),
+                    mov_reg(2, 10),
+                    i(0x07, 2, 0, 0, -16),
+                    call(1),
+                    ldx(0x00, 0, 0, 0),
+                    mov_reg(3, 7),
+                    mov_reg(3, 8),
+                    mov_reg(3, 9),
+                    mov(0, 0),
+                    exit(),
+                ],
+            ),
+            (
+                "a key in the slot of a sixth, the fifth's a key deleted",
+                false,
+                vec![
+                    call(7),
+                    i(0xbc, 6, 0, 0, 0),
+                    mov_reg(7, 6),
+                    mov_reg(8, 6),
+                    mov_reg(9, 6),
+                    i(0x63, 10, 6, -8, 0),
+                    i(0x63, 10, 6, -16, 0),
+                    i(0x55, 6, 0, 11, 0),
+                    i(0x18, 1, 1, 0, ARRAY),
+                    i(0, 0, 0, 0, 0),
+                    mov_reg(2, 10),
+                    i(0x07, 2, 0, 0, -8),
+                    call(3),
+                    i(0x18, 1, 1, 0, ARRAY),
+                    i(0, 0, 0, 0, 0),
+                    mov_reg(2, 10),
+                    i(0x07, 2, 0, 0, -16),
+                    call(1),
+                    ldx(0x00, 0, 0, 0),
+                    mov_reg(3, 7),
+                    mov_reg(3, 8),
+                    mov_reg(3, 9),
+                    mov(0, 0),
+                    exit(),
+                ],
+            ),
+            (
+                "a key in the slot of a sixth, the fifth's a key updated",
+                false,
+                vec![
+                    call(7),
+                    i(0xbc, 6, 0, 0, 0),
+                    mov_reg(7, 6),
+                    mov_reg(8, 6),
+                    mov_reg(9, 6),
+                    i(0x63, 10, 6, -8, 0),
+                    i(0x63, 10, 6, -16, 0),
+                    i(0x55, 6, 0, 15, 0),
+                    i(0x7a, 10, 0, -24, 0),
+                    i(0x18, 1, 1, 0, ARRAY),
+                    i(0, 0, 0, 0, 0),
+                    mov_reg(2, 10),
+                    i(0x07, 2, 0, 0, -8),
+                    mov_reg(3, 10),
+                    i(0x07, 3, 0, 0, -24),
+                    mov(4, 0),
+                    call(2),
+                    i(0x18, 1, 1, 0, ARRAY),
+                    i(0, 0, 0, 0, 0),
+                    mov_reg(2, 10),
+                    i(0x07, 2, 0, 0, -16),
+                    call(1),
+                    ldx(0x00, 0, 0, 0),
+                    mov_reg(3, 7),
+                    mov_reg(3, 8),
+                    mov_reg(3, 9),
+                    mov(0, 0),
+                    exit(),
+                ],
+            ),
+            (
+                "a key in the slot of a sixth, the fifth's a value put in",
+                false,
+                vec![
+                    call(7),
+                    i(0xbc, 6, 0, 0, 0),
+                    mov_reg(7, 6),
+                    mov_reg(8, 6),
+                    mov_reg(9, 6),
+                    i(0x7b, 10, 6, -8, 0),
+                    i(0x63, 10, 6, -16, 0),
+                    i(0x55, 6, 0, 15, 0),
+                    i(0x7a, 10, 0, -24, 0),
+                    i(0x18, 1, 1, 0, ARRAY),
+                    i(0, 0, 0, 0, 0),
+                    mov_reg(2, 10),
+                    i(0x07, 2, 0, 0, -24),
+                    mov_reg(3, 10),
+                    i(0x07, 3, 0, 0, -8),
+                    mov(4, 0),
+                    call(2),
+                    i(0x18, 1, 1, 0, ARRAY),
+                    i(0, 0, 0, 0, 0),
+                    mov_reg(2, 10),
+                    i(0x07, 2, 0, 0, -16),
+                    call(1),
+                    ldx(0x00, 0, 0, 0),
+                    mov_reg(3, 7),
+                    mov_reg(3, 8),
+                    mov_reg(3, 9),
+                    mov(0, 0),
+                    exit(),
+                ],
+            ),
+            (
+                "a key in the slot of a sixth, the fifth's a value pushed",
+                false,
+                vec![
+                    call(7),
+                    i(0xbc, 6, 0, 0, 0),
+                    mov_reg(7, 6),
+                    mov_reg(8, 6),
+                    mov_reg(9, 6),
+                    i(0x7b, 10, 6, -8, 0),
+                    i(0x63, 10, 6, -16, 0),
+                    i(0x55, 6, 0, 12, 0),
+                    i(0x18, 1, 1, 0, QUEUE),
+                    i(0, 0, 0, 0, 0),
+                    mov_reg(2, 10),
+                    i(0x07, 2, 0, 0, -8),
+                    mov(3, 0),
+                    call(87),
+                    i(0x18, 1, 1, 0, ARRAY),
+                    i(0, 0, 0, 0, 0),
+                    mov_reg(2, 10),
+                    i(0x07, 2, 0, 0, -16),
+                    call(1),
+                    ldx(0x00, 0, 0, 0),
+                    mov_reg(3, 7),
+                    mov_reg(3, 8),
+                    mov_reg(3, 9),
+                    mov(0, 0),
+                    exit(),
+                ],
+            ),
+        ];
+        for (name, taken, program) in rows {
+            let refused = verify(&program, Options::default()).err();
+            let line = refused.map(|r| r.line);
+            let null = "R0 invalid mem access 'map_value_or_null'";
+            assert_eq!(line.as_deref(), (!taken).then_some(null), "{name}");
+        }
     }
 
     #[test]

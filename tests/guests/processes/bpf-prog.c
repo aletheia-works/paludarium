@@ -6208,6 +6208,11 @@ static int case_pin(void) {
 
 /* bpf-prog-copies: a register compared with itself, and which of a
    number's copies a jump tells. */
+#define LOAD_MAPS(name, ...)                 \
+    do {                                     \
+        struct insn insns[] = {__VA_ARGS__}; \
+        run(name, attr(insns, COUNT(insns))); \
+    } while (0)
 static int case_copies(void) {
     LOAD("a word equal to itself", I(0xb7, 0, 0, 0, 0), I(0x79, 2, 10, -8, 0), I(0x1d, 2, 2, 1, 0), I(0x71, 0, 2, 0, 0), I(0x95, 0, 0, 0, 0));
     LOAD("a word at least itself", I(0xb7, 0, 0, 0, 0), I(0x79, 2, 10, -8, 0), I(0x3d, 2, 2, 1, 0), I(0x71, 0, 2, 0, 0), I(0x95, 0, 0, 0, 0));
@@ -6234,6 +6239,15 @@ static int case_copies(void) {
     LOAD("copies nothing reads beside those a 32-bit sum made", I(0xbf, 6, 1, 0, 0), I(0xb7, 0, 0, 0, 0), I(0x71, 2, 10, -8, 0), I(0xbf, 3, 2, 0, 0), I(0x14, 3, 0, 0, 100), I(0xbf, 4, 2, 0, 0), I(0x4, 4, 0, 0, 2147483647), I(0xb7, 5, 0, 0, 50), I(0xbf, 7, 2, 0, 0), I(0x14, 7, 0, 0, 0), I(0xbf, 8, 2, 0, 0), I(0x4, 8, 0, 0, 0), I(0xbc, 9, 2, 0, 0), I(0x45, 4, 0, 1, 105), I(0x5, 0, 0, 1, 0), I(0x95, 0, 0, 0, 0), I(0x2d, 3, 2, 1, 0), I(0x5, 0, 0, 1, 0), I(0x95, 0, 0, 0, 0), I(0x15, 2, 0, 1, 105), I(0x95, 0, 0, 0, 0), I(0x71, 3, 2, 0, 0), I(0x95, 0, 0, 0, 0));
     LOAD("three copies, one nothing reads, two compared", I(0xbf, 6, 1, 0, 0), I(0xb7, 0, 0, 0, 0), I(0x79, 2, 10, -8, 0), I(0xbf, 3, 2, 0, 0), I(0x17, 3, 0, 0, 2147483647), I(0xbf, 4, 2, 0, 0), I(0xb7, 5, 0, 0, 50), I(0x2d, 4, 3, 1, 0), I(0x95, 0, 0, 0, 0), I(0xa5, 4, 0, 1, 1), I(0x95, 0, 0, 0, 0), I(0x71, 3, 4, 0, 0), I(0x95, 0, 0, 0, 0));
     LOAD("a copy plus a constant spilled where it may not fit, compared", I(0xbf, 6, 1, 0, 0), I(0xb7, 0, 0, 0, 0), I(0x61, 2, 6, 0, 0), I(0xbf, 3, 2, 0, 0), I(0xbf, 4, 2, 0, 0), I(0x7, 4, 0, 0, 2147483647), I(0x63, 10, 4, -16, 0), I(0xb7, 5, 0, 0, 50), I(0x6d, 2, 4, 1, 0), I(0x95, 0, 0, 0, 0), I(0xb5, 2, 0, 1, 100), I(0x95, 0, 0, 0, 0), I(0x71, 3, 2, 0, 0), I(0x95, 0, 0, 0, 0));
+    /* What a helper is to read of the stack is read. */
+    int array = map(2, 4, 8, 1, 0), queue = map(22, 0, 8, 1, 0);
+    LOAD_MAPS("a key in the slot of the fifth copy", CALL(7), I(0xbc, 6, 0, 0, 0), MOV_REG(7, 6), MOV_REG(8, 6), MOV_REG(9, 6), I(0x63, 10, 6, -8, 0), I(0x63, 10, 6, -16, 0), I(0x55, 6, 0, 7, 0), LD_MAP(1, array), MOV_REG(2, 10), ADD(2, -8), CALL(1), LDX_W(0, 0, 0), LDX_W(3, 10, -16), MOV_REG(3, 7), MOV_REG(3, 8), MOV_REG(3, 9), MOV(0, 0), EXIT());
+    LOAD_MAPS("a key in the slot of a sixth, nothing reads the fifth's", CALL(7), I(0xbc, 6, 0, 0, 0), MOV_REG(7, 6), MOV_REG(8, 6), MOV_REG(9, 6), I(0x63, 10, 6, -8, 0), I(0x63, 10, 6, -16, 0), I(0x55, 6, 0, 6, 0), LD_MAP(1, array), MOV_REG(2, 10), ADD(2, -16), CALL(1), LDX_W(0, 0, 0), MOV_REG(3, 7), MOV_REG(3, 8), MOV_REG(3, 9), MOV(0, 0), EXIT());
+    LOAD_MAPS("a key in the slot of a sixth, the fifth's a key looked up", CALL(7), I(0xbc, 6, 0, 0, 0), MOV_REG(7, 6), MOV_REG(8, 6), MOV_REG(9, 6), I(0x63, 10, 6, -8, 0), I(0x63, 10, 6, -16, 0), I(0x55, 6, 0, 11, 0), LD_MAP(1, array), MOV_REG(2, 10), ADD(2, -8), CALL(1), LD_MAP(1, array), MOV_REG(2, 10), ADD(2, -16), CALL(1), LDX_W(0, 0, 0), MOV_REG(3, 7), MOV_REG(3, 8), MOV_REG(3, 9), MOV(0, 0), EXIT());
+    LOAD_MAPS("a key in the slot of a sixth, the fifth's a key deleted", CALL(7), I(0xbc, 6, 0, 0, 0), MOV_REG(7, 6), MOV_REG(8, 6), MOV_REG(9, 6), I(0x63, 10, 6, -8, 0), I(0x63, 10, 6, -16, 0), I(0x55, 6, 0, 11, 0), LD_MAP(1, array), MOV_REG(2, 10), ADD(2, -8), CALL(3), LD_MAP(1, array), MOV_REG(2, 10), ADD(2, -16), CALL(1), LDX_W(0, 0, 0), MOV_REG(3, 7), MOV_REG(3, 8), MOV_REG(3, 9), MOV(0, 0), EXIT());
+    LOAD_MAPS("a key in the slot of a sixth, the fifth's a key updated", CALL(7), I(0xbc, 6, 0, 0, 0), MOV_REG(7, 6), MOV_REG(8, 6), MOV_REG(9, 6), I(0x63, 10, 6, -8, 0), I(0x63, 10, 6, -16, 0), I(0x55, 6, 0, 15, 0), ST_DW(10, -24, 0), LD_MAP(1, array), MOV_REG(2, 10), ADD(2, -8), MOV_REG(3, 10), ADD(3, -24), MOV(4, 0), CALL(2), LD_MAP(1, array), MOV_REG(2, 10), ADD(2, -16), CALL(1), LDX_W(0, 0, 0), MOV_REG(3, 7), MOV_REG(3, 8), MOV_REG(3, 9), MOV(0, 0), EXIT());
+    LOAD_MAPS("a key in the slot of a sixth, the fifth's a value put in", CALL(7), I(0xbc, 6, 0, 0, 0), MOV_REG(7, 6), MOV_REG(8, 6), MOV_REG(9, 6), STX_DW(10, 6, -8), I(0x63, 10, 6, -16, 0), I(0x55, 6, 0, 15, 0), ST_DW(10, -24, 0), LD_MAP(1, array), MOV_REG(2, 10), ADD(2, -24), MOV_REG(3, 10), ADD(3, -8), MOV(4, 0), CALL(2), LD_MAP(1, array), MOV_REG(2, 10), ADD(2, -16), CALL(1), LDX_W(0, 0, 0), MOV_REG(3, 7), MOV_REG(3, 8), MOV_REG(3, 9), MOV(0, 0), EXIT());
+    LOAD_MAPS("a key in the slot of a sixth, the fifth's a value pushed", CALL(7), I(0xbc, 6, 0, 0, 0), MOV_REG(7, 6), MOV_REG(8, 6), MOV_REG(9, 6), STX_DW(10, 6, -8), I(0x63, 10, 6, -16, 0), I(0x55, 6, 0, 12, 0), LD_MAP(1, queue), MOV_REG(2, 10), ADD(2, -8), MOV(3, 0), CALL(87), LD_MAP(1, array), MOV_REG(2, 10), ADD(2, -16), CALL(1), LDX_W(0, 0, 0), MOV_REG(3, 7), MOV_REG(3, 8), MOV_REG(3, 9), MOV(0, 0), EXIT());
     return 0;
 }
 

@@ -2284,6 +2284,9 @@ impl FileHandle for CoherentFile {
     fn mount_held(&self) -> Option<u64> {
         self.held_mount().map(paludarium_vfs::HeldMount::id)
     }
+    fn mount_superblock(&self) -> Option<usize> {
+        self.held_mount().map(paludarium_vfs::HeldMount::superblock)
+    }
     fn mount_flags(&self) -> Option<u32> {
         self.held_mount().map(paludarium_vfs::HeldMount::flags)
     }
@@ -2592,6 +2595,9 @@ impl FileSystem for CoherentFs {
     }
     fn held_mount(&self, path: &[u8], follow: bool) -> Option<paludarium_vfs::HeldMount> {
         self.inner.held_mount(path, follow)
+    }
+    fn held_there(&self, path: &[u8]) -> Option<paludarium_vfs::HeldMount> {
+        self.inner.held_there(path)
     }
     fn mount_writer(&self, path: &[u8], follow: bool) -> Option<paludarium_vfs::MountPin> {
         self.inner.mount_writer(path, follow)

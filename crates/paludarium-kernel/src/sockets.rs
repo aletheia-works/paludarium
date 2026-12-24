@@ -1117,6 +1117,9 @@ impl FileHandle for PipeEnd {
     fn mount_held(&self) -> Option<u64> {
         Some(self.closing()?.mount()?.id())
     }
+    fn mount_superblock(&self) -> Option<usize> {
+        Some(self.closing()?.mount()?.superblock())
+    }
     fn mount_flags(&self) -> Option<u32> {
         Some(self.closing()?.mount()?.flags())
     }

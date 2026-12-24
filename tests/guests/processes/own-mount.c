@@ -122,15 +122,12 @@ static void changed(enum way way, enum kind kind) {
     owner = fchownat(only, "", 1, 2, AT_EMPTY_PATH) ? errno : 0;
     time = (int)syscall(SYS_utimensat, only, "", times, AT_EMPTY_PATH) ? errno : 0;
     printf(", as a path %d %d %d", mode, owner, time);
-    /* The link of a file whose name another mount shows goes by that one here. */
-    if (kind == REMOVED || kind == UNNAMED || (way != COVERED && way != UNCOVERED && way != COPIED && way != COPY_ONLY)) {
-        char link[40];
-        snprintf(link, sizeof link, "/proc/self/fd/%d", only);
-        mode = chmod(link, 0604) ? errno : 0;
-        owner = chown(link, 5, 6) ? errno : 0;
-        time = utimensat(AT_FDCWD, link, times, 0) ? errno : 0;
-        printf(", by the link %d %d %d", mode, owner, time);
-    }
+    char link[40];
+    snprintf(link, sizeof link, "/proc/self/fd/%d", only);
+    mode = chmod(link, 0604) ? errno : 0;
+    owner = chown(link, 5, 6) ? errno : 0;
+    time = utimensat(AT_FDCWD, link, times, 0) ? errno : 0;
+    printf(", by the link %d %d %d", mode, owner, time);
     /* A FIFO's open end misses a change by a path's descriptor (limitations.md). */
     struct stat s = {0};
     fstat(kind == FIFO ? only : fd, &s);
@@ -220,14 +217,58 @@ static void linked(enum way way, enum kind kind) {
     int time = (int)syscall(SYS_utimensat, fd, "", times, AT_EMPTY_PATH) ? errno : 0;
     printf("a link, %s: %d %d %d", way == THERE ? "to a read-only mount" : "covered by a read-only mount", mode, owner, time);
     show("a/l");
-    if (way == THERE) {
-        mode = chmod(link, 0600) ? errno : 0;
-        owner = chown(link, 5, 6) ? errno : 0;
-        time = utimensat(AT_FDCWD, link, times, 0) ? errno : 0;
-        printf(", by the link %d %d %d", mode, owner, time);
-        show("a/l");
-    }
+    mode = chmod(link, 0600) ? errno : 0;
+    owner = chown(link, 5, 6) ? errno : 0;
+    time = utimensat(AT_FDCWD, link, times, 0) ? errno : 0;
+    printf(", by the link %d %d %d", mode, owner, time);
+    show("a/l");
     show("a/f");
+    printf("\n");
+}
+/* The descriptor of a symbolic link itself changes it by its link too once it
+ * has no name, or another, whatever has its old one. */
+static void unlinked(enum way way, enum kind kind) {
+    check("make", symlink("f", "a/l"));
+    int fd = open("a/l", O_PATH | O_NOFOLLOW);
+    check("open", fd < 0);
+    check("take", kind == REMOVED ? unlink("a/l") : rename("a/l", "a/m"));
+    if (way == COVERED) check("make another", symlink("f", "a/l"));
+    const struct timespec times[2] = {{7, 0}, {8, 0}};
+    char link[40];
+    snprintf(link, sizeof link, "/proc/self/fd/%d", fd);
+    int mode = chmod(link, 0600) ? errno : 0;
+    int owner = chown(link, 5, 6) ? errno : 0;
+    int time = utimensat(AT_FDCWD, link, times, 0) ? errno : 0;
+    struct stat s = {0};
+    fstat(fd, &s);
+    printf("a link, %s%s: %d %d %d, now %d %d %d", kind == REMOVED ? "removed" : "renamed",
+           way == COVERED ? ", its name taken" : "", mode, owner, time, (int)s.st_uid, (int)s.st_gid, s.st_mtime == 8);
+    if (way == COVERED) printf(", the other %d", lstat("a/l", &s) ? -errno : (int)s.st_uid);
+    printf("\n");
+}
+/* An open by a link of a file that another file system's covers, with its path
+ * and, here, its inode number, is of the first. */
+static void replaced(enum way way, enum kind kind) {
+    (void)way, (void)kind;
+    int fd = -1;
+    for (int i = 0; i < 2; i++) {
+        check("tmpfs", mount("t", "b", "tmpfs", 0, NULL));
+        int made = open("b/f", O_RDWR | O_CREAT | O_EXCL, 0644);
+        check("make", made < 0 || write(made, i ? "later" : "it", i ? 5 : 2) < 0 || close(made));
+        if (i == 0) fd = open("b/f", O_RDONLY);
+    }
+    check("open", fd < 0);
+    char link[40], text[8] = "";
+    snprintf(link, sizeof link, "/proc/self/fd/%d", fd);
+    int again = open(link, O_RDWR);
+    check("open again", again < 0 || read(again, text, sizeof text - 1) < 0);
+    int mode = chmod(link, 0600) ? errno : 0, owner = chown(link, 5, 6) ? errno : 0;
+    int emptied = open(link, O_WRONLY | O_TRUNC) < 0 ? errno : 0;
+    printf("a file another covers: %s, %d %d %d", text, mode, owner, emptied);
+    struct stat s = {0};
+    fstat(fd, &s);
+    printf(", now %o %d %d %d, the other", s.st_mode & 07777, (int)s.st_uid, (int)s.st_gid, (int)s.st_size);
+    show("b/f");
     printf("\n");
 }
 /* An open that the mount refuses does not empty the file. */
@@ -367,10 +408,14 @@ int main(void) {
     apart(linked, THERE, FILE_);
     apart(linked, COVERED, FILE_);
     for (size_t i = 0; i < sizeof places / sizeof *places - 1; i++) {
-        /* The link of a file with a name still there opens that name here. */
-        if (places[i] != COVERED) apart(emptied, places[i], FILE_);
+        apart(emptied, places[i], FILE_);
         apart(emptied, places[i], REMOVED);
     }
+    apart(unlinked, THERE, REMOVED);
+    apart(unlinked, COVERED, REMOVED);
+    apart(unlinked, THERE, FILE_);
+    apart(unlinked, COVERED, FILE_);
+    apart(replaced, THERE, FILE_);
     apart(covering, THERE, FIFO);
     apart(copied, SINCE, REMOVED);
     apart(copied, THERE, REMOVED);

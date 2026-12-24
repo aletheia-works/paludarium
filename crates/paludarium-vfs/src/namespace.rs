@@ -413,6 +413,12 @@ impl HeldMount {
     pub fn id(&self) -> u64 {
         self.0.token().id
     }
+    /// A number that the mounts of one file system have in common, copies in
+    /// another namespace too, and no others while this one is held.
+    #[must_use]
+    pub fn superblock(&self) -> usize {
+        Arc::as_ptr(&self.0.token().state).addr()
+    }
     /// The mount's flags now ([`mount_flags`]), or those it left its
     /// namespace with, `READONLY` for a read-only superblock too.
     #[must_use]
@@ -4545,6 +4551,16 @@ impl FileSystem for NamespacedFs {
                 .unwrap_or_else(|| self.locate(&entries, path));
             &self.entry(&entries, &loc).token
         };
+        Some(HeldMount(Arc::clone(token) as Arc<dyn Pinned>))
+    }
+    /// Without another walk where the path alone says which boot mount it is
+    /// on ([`Self::fast_for`]): it has no link that could lead elsewhere.
+    fn held_there(&self, path: &[u8]) -> Option<HeldMount> {
+        if !self.fast_for(path) {
+            return self.held_mount(path, false);
+        }
+        let entries = self.table.snapshot();
+        let token = &entries[self.table.boot_index(&entries, path)].token;
         Some(HeldMount(Arc::clone(token) as Arc<dyn Pinned>))
     }
     /// A boot mount's too, which a remount read-only of it also checks.

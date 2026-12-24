@@ -2291,23 +2291,20 @@ still follow 7.0 and are moving to master
   A remount of a mount from start-up changes only its superblock's common
   flags: a `hostfs` one takes no option but the common ones
   (`EINVAL`), and the root's tmpfs options are checked but keep nothing.
-  `fchmod`, `fchown` and `futimens` ask the mount the file was opened on for
-  `EROFS`, and `mmap` asks it for `noexec`, wherever that mount is now, as
-  Linux does. An open file keeps such a mount in use, so `umount2` of it is
-  `EBUSY`, with two exceptions, where it succeeds: a file opened on a mount
-  from start-up before `pivot_root` made that one that can go, and an open end
-  of a FIFO. This is being implemented.
-  The other calls find a descriptor's mount by the path it was
-  opened at, or by where the file now is, so a remount or a mount on that path
-  since the open counts, where Linux's keep the file's own mount:
-  `fsetxattr`, `fremovexattr`, `FS_IOC_SETFLAGS` and `fstatfs` by a
-  descriptor, and a change of the mode, owner or times, an open, `truncate`,
-  `access` or an exec by a link in `/proc/self/fd` to a file that still has a
-  name there. Such a call even reaches another file system's file mounted over
-  it that has the same path and inode number. A change of the owner or times by
-  the link of a descriptor that holds a symbolic link itself
-  (`O_PATH | O_NOFOLLOW`) is `ENOENT` once that symbolic link is removed, where
-  Linux changes it. A mode, owner or times given by the descriptor of an open
+  `fchmod`, `fchown`, `futimens`, the same changes and an open by a link in
+  `/proc/self/fd` ask the mount the file was opened on for `EROFS`, and `mmap`
+  asks it for `noexec`, wherever that mount is now, as Linux does. An open file
+  keeps such a mount in use, so `umount2` of it is `EBUSY`, with two exceptions,
+  where it succeeds: a file opened on a mount from start-up before `pivot_root`
+  made that one that can go, and an open end of a FIFO. This is being
+  implemented. The other
+  calls find a descriptor's mount by the path it was opened at, or by where the
+  file now is, so a remount or a mount on that path since the open counts,
+  where Linux's keep the file's own mount: `fsetxattr`, `fremovexattr`,
+  `FS_IOC_SETFLAGS` and `fstatfs` by a descriptor, and `truncate`, `access` or
+  an exec by a link in `/proc/self/fd` to a file that still has a name there.
+  So does an open by such a link of a file in a host folder where the host is
+  not Linux, as such a host opens a file again only by its path. A mode, owner or times given by the descriptor of an open
   FIFO show in its open ends, but reach its file only while the path it was
   opened at still names it: not once it was renamed or another mount covers it,
   where `stat` by another path shows the old ones. Those given by an `O_PATH`

@@ -286,6 +286,11 @@ pub trait FileSystem: HostFs {
     fn held_mount(&self, _path: &[u8], _follow: bool) -> Option<HeldMount> {
         None
     }
+    /// [`Self::held_mount`] of a path that has no symbolic link on its way,
+    /// itself one or not.
+    fn held_there(&self, path: &[u8]) -> Option<HeldMount> {
+        self.held_mount(path, false)
+    }
     /// [`HostFs::open`], and the mount the file is on where the open finds it
     /// on its way; else [`Self::held_mount`] looks for it.
     fn open_held(

@@ -4,12 +4,13 @@
 use crate::nosymfollow_tests::Env;
 use paludarium_types::GuestAddr;
 
+const CLOSE: u64 = 3;
+const SYMLINK: u64 = 88;
 const TIMES: u64 = 0x60_5000;
 const OPEN: u64 = 2;
 const MMAP: u64 = 9;
 const MKDIR: u64 = 83;
 const UNLINK: u64 = 87;
-const SYMLINK: u64 = 88;
 const CHMOD: u64 = 90;
 const FCHMOD: u64 = 91;
 const CHOWN: u64 = 92;
@@ -28,6 +29,7 @@ const MS_BIND: u64 = 4096;
 const MNT_DETACH: u64 = 2;
 const CLONE_NEWNS: u64 = 0x2_0000;
 const O_PATH: u64 = 0o10000000;
+const O_NOFOLLOW: u64 = 0o400000;
 const O_NONBLOCK: u64 = 0o4000;
 const AT_EMPTY_PATH: u64 = 0x1000;
 const EROFS: i64 = -30;
@@ -105,7 +107,7 @@ fn a_descriptors_file_changes_as_its_own_mount_allows() {
             let none = e.put(0, "");
             let link = e.put(1, &format!("/proc/self/fd/{path}"));
             let here = (-100i64) as u64;
-            let calls = [
+            for (n, a) in [
                 (FCHMOD, [open, 0o600, 0, 0, 0]),
                 (FCHOWN, [open, 1, 2, 0, 0]),
                 (UTIMENSAT, [open, 0, TIMES, 0, 0]),
@@ -115,11 +117,7 @@ fn a_descriptors_file_changes_as_its_own_mount_allows() {
                 (CHMOD, [link, 0o600, 0, 0, 0]),
                 (CHOWN, [link, 1, 2, 0, 0]),
                 (UTIMENSAT, [here, link, TIMES, 0, 0]),
-            ];
-            // The link of a file whose name another mount shows goes by that
-            // one (a limitation).
-            let own = removed || matches!(way, "there" | "set since" | "detached");
-            for (n, a) in calls.into_iter().take(if own { 9 } else { 6 }) {
+            ] {
                 let expected = if read_only { EROFS } else { 0 };
                 assert_eq!(e.call(n, a), expected, "{way} {kind:o} {removed} {n}");
             }
@@ -145,7 +143,6 @@ fn a_file_maps_to_run_as_its_own_mount_allows() {
 
 #[test]
 fn a_writer_of_a_file_on_a_detached_mount_keeps_its_superblock_writable() {
-    const CLOSE: u64 = 3;
     const O_RDWR: u64 = 2;
     const EBUSY: i64 = -16;
     for removed in [false, true] {
@@ -187,7 +184,6 @@ fn status(e: &mut Env, path: &str) -> (u64, u64, u64, u64, u64) {
 /// it.
 #[test]
 fn a_symbolic_links_descriptor_goes_by_the_links_own_mount() {
-    const SYMLINK: u64 = 88;
     const EOPNOTSUPP: i64 = -95;
     for covered in [false, true] {
         let mut e = made();
@@ -207,10 +203,6 @@ fn a_symbolic_links_descriptor_goes_by_the_links_own_mount() {
         assert_eq!(owned, 0, "{covered}");
         assert_eq!(status(&mut e, "/tmp/a/l").1, 1, "{covered}");
         assert_eq!(status(&mut e, "/tmp/a/f").1, 0, "{covered}");
-        if covered {
-            // Its link goes by the other mount (a limitation).
-            continue;
-        }
         assert_eq!(e.call(CHOWN, [link, 5, 6, 0, 0]), 0, "{covered}");
         let here = (-100i64) as u64;
         assert_eq!(e.call(UTIMENSAT, [here, link, TIMES, 0, 0]), 0, "{covered}");
@@ -295,23 +287,73 @@ fn a_copy_of_a_mount_keeps_its_own_flags() {
     }
 }
 
-/// Among start-up mounts alone, a file opened through a link into another one
-/// goes by the mount it is on, not by the link's.
+/// A change or an open through a descriptor's link in `/proc/self/fd` does
+/// not reach the file of another file system that has its path and its inode
+/// number.
 #[test]
-fn a_file_reached_by_a_link_goes_by_the_start_up_mount_it_is_on() {
-    const EBUSY: i64 = -16;
-    const CLOSE: u64 = 3;
-    let mut e = Env::new();
-    let base = paludarium_vfs::MemFs::new();
-    let mut mounted = paludarium_vfs::MountedFs::new(base);
-    let host = std::env::temp_dir().join(format!("paludarium-start-up-{}", std::process::id()));
+fn a_descriptors_link_leads_past_the_file_that_covers_its_own() {
+    const INODE: u64 = 0x60_5108;
+    const TRUNCATE: u64 = 76;
+    const O_WRONLY_TRUNC: u64 = 0o1001;
+    let mut e = made();
+    let mut inodes = [0; 2];
+    let mut open = 0;
+    for inode in &mut inodes {
+        let (at, kind) = (e.put(0, "/tmp/b"), e.put(1, "tmpfs"));
+        assert_eq!(e.call(MOUNT, [kind, at, kind, 0, 0]), 0);
+        assert_eq!(e.on(MKNOD, "/tmp/b/f", [0o100644, 0]), 0);
+        assert_eq!(e.on(TRUNCATE, "/tmp/b/f", [5, 0]), 0);
+        status(&mut e, "/tmp/b/f");
+        *inode = e.m.read_u64(GuestAddr(INODE)).unwrap();
+        if open == 0 {
+            open = opened(&mut e, "/tmp/b/f", 0);
+        }
+    }
+    assert_eq!(inodes[0], inodes[1]);
+    let before = status(&mut e, "/tmp/b/f");
+    let link = format!("/proc/self/fd/{open}");
+    let times = [7u64, 0, 8, 0].map(u64::to_le_bytes).concat();
+    e.m.write(GuestAddr(TIMES), &times).unwrap();
+    assert_eq!(e.on(CHMOD, &link, [0o600, 0]), 0);
+    assert_eq!(e.on(CHOWN, &link, [1, 2]), 0);
+    let at = e.put(0, &link);
+    let here = (-100i64) as u64;
+    assert_eq!(e.call(UTIMENSAT, [here, at, TIMES, 0, 0]), 0);
+    assert!(e.on(OPEN, &link, [O_WRONLY_TRUNC, 0]) >= 0);
+    assert_eq!(status(&mut e, "/tmp/b/f"), before);
+    assert_eq!(e.on(UMOUNT2, "/tmp/b", [MNT_DETACH, 0]), 0);
+    let (mode, owner, group, size, _) = status(&mut e, "/tmp/b/f");
+    assert_eq!((mode, owner, group, size), (0o600, 1, 2, 0));
+}
+
+/// A host folder, removed with this.
+struct Folder(std::path::PathBuf);
+impl Drop for Folder {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+/// Start-up mounts alone: a host folder on `/data` with a file `f`, to which
+/// the link `/l` on the root leads. The folder goes with the second value.
+fn start_up(name: &str) -> (Env, Folder) {
+    let host = std::env::temp_dir().join(format!("paludarium-{name}-{}", std::process::id()));
     std::fs::create_dir_all(&host).unwrap();
+    let mut e = Env::new();
+    let mut mounted = paludarium_vfs::MountedFs::new(paludarium_vfs::MemFs::new());
     let data = std::sync::Arc::new(paludarium_host::NativeFs::new(&host).unwrap());
     mounted.mount(b"/data".to_vec(), data).unwrap();
     e.k.files.set_file_system(std::sync::Arc::new(mounted));
     let made = u64::try_from(e.on(OPEN, "/data/f", [0o101, 0o644])).unwrap();
     assert_eq!(e.call(CLOSE, [made, 0, 0, 0, 0]), 0);
-    assert_eq!(e.two(88, "/data/f", "/l"), 0);
+    assert_eq!(e.two(SYMLINK, "/data/f", "/l"), 0);
+    (e, Folder(host))
+}
+/// Among start-up mounts alone, a file opened through a link into another one
+/// goes by the mount it is on, not by the link's.
+#[test]
+fn a_file_reached_by_a_link_goes_by_the_start_up_mount_it_is_on() {
+    const EBUSY: i64 = -16;
+    let (mut e, _folder) = start_up("start-up");
     let read_only = |e: &mut Env| {
         let at = e.put(1, "/data");
         let flags = MS_REMOUNT | MS_BIND | MS_RDONLY;
@@ -327,7 +369,91 @@ fn a_file_reached_by_a_link_goes_by_the_start_up_mount_it_is_on() {
     assert_eq!(e.call(FCHOWN, [fd, 3, 4, 0, 0]), EROFS);
     let link = format!("/proc/self/fd/{fd}");
     assert_eq!(e.on(CHOWN, &link, [3, 4]), EROFS);
-    let _ = std::fs::remove_dir_all(&host);
+}
+
+/// The link of such a file's descriptor still leads to it in a copy of the
+/// mount namespace, whose mounts have numbers of their own.
+#[test]
+fn a_file_reached_by_a_link_is_found_in_a_copy_of_the_namespace() {
+    const O_RDWR: u64 = 2;
+    let (mut e, _folder) = start_up("copied");
+    let fd = opened(&mut e, "/l", 0);
+    let link = format!("/proc/self/fd/{fd}");
+    for (flags, owner) in [(0, 1), (CLONE_NEWNS, 2)] {
+        assert_eq!(e.call(UNSHARE, [flags, 0, 0, 0, 0]), 0);
+        assert!(e.on(OPEN, &link, [O_RDWR, 0]) >= 0, "{flags}");
+        // Not its mode, which a Windows host changes only by a file it writes.
+        assert_eq!(e.on(CHOWN, &link, [owner, 0]), 0, "{flags}");
+        assert_eq!(status(&mut e, "/data/f").1, owner, "{flags}");
+    }
+}
+
+/// The link of a symbolic link's descriptor changes it once it has another
+/// name or none, not what took its name.
+#[test]
+fn a_renamed_or_removed_symbolic_link_changes_by_its_descriptors_link() {
+    const RENAME: u64 = 82;
+    for removed in [false, true] {
+        for taken in [false, true] {
+            let mut e = made();
+            assert_eq!(e.two(SYMLINK, "f", "/tmp/a/l"), 0);
+            let fd = opened(&mut e, "/tmp/a/l", O_PATH | O_NOFOLLOW);
+            let gone = if removed {
+                e.on(UNLINK, "/tmp/a/l", [0, 0])
+            } else {
+                e.two(RENAME, "/tmp/a/l", "/tmp/a/m")
+            };
+            assert_eq!(gone, 0);
+            if taken {
+                assert_eq!(e.two(SYMLINK, "f", "/tmp/a/l"), 0);
+            }
+            let label = format!("{removed} {taken}");
+            let times = [7u64, 0, 8, 0].map(u64::to_le_bytes).concat();
+            e.m.write(GuestAddr(TIMES), &times).unwrap();
+            let link = e.put(1, &format!("/proc/self/fd/{fd}"));
+            let here = (-100i64) as u64;
+            assert_eq!(e.call(CHOWN, [link, 5, 6, 0, 0]), 0, "{label}");
+            assert_eq!(e.call(UTIMENSAT, [here, link, TIMES, 0, 0]), 0, "{label}");
+            if !removed {
+                let (_, owner, group, _, time) = status(&mut e, "/tmp/a/m");
+                assert_eq!((owner, group, time), (5, 6, 8), "{label}");
+            }
+            if taken {
+                assert_eq!(status(&mut e, "/tmp/a/l").1, 0, "{label}");
+            }
+        }
+    }
+}
+
+/// An open by a descriptor's link is on the mount the descriptor is on, where
+/// another one shows the file at its path now.
+#[test]
+fn an_open_by_a_descriptors_link_is_on_its_own_mount() {
+    const FSTAT: u64 = 5;
+    const OUT: u64 = 0x60_5100;
+    const TRUNC: u64 = 0o1000;
+    for own_read_only in [false, true] {
+        let mut e = made();
+        assert_eq!(e.on(MKNOD, "/tmp/a/f", [0o100644, 0]), 0);
+        assert_eq!(e.on(76, "/tmp/a/f", [5, 0]), 0);
+        bind(&mut e, "/tmp/a", if own_read_only { MS_RDONLY } else { 0 });
+        let fd = opened(&mut e, "/tmp/b/f", 0);
+        bind(&mut e, "/tmp/a", if own_read_only { 0 } else { MS_RDONLY });
+        let link = format!("/proc/self/fd/{fd}");
+        for flags in [2, 1, TRUNC, 2 | TRUNC] {
+            let got = e.on(OPEN, &link, [flags, 0]);
+            assert_eq!(
+                got.min(0),
+                if own_read_only { EROFS } else { 0 },
+                "{flags:o}"
+            );
+        }
+        assert_eq!(e.call(FSTAT, [fd, OUT, 0, 0, 0]), 0);
+        let size = e.m.read_u64(GuestAddr(OUT + 48)).unwrap();
+        assert_eq!(size, if own_read_only { 5 } else { 0 });
+        // One of a folder asks for a folder still.
+        assert_eq!(e.on(OPEN, &link, [0o200000, 0]), -20);
+    }
 }
 /// Where the descriptor `fd` says its file is.
 fn named(e: &mut Env, fd: u64) -> String {
@@ -386,9 +512,7 @@ fn a_copy_of_a_mount_leaves_a_removed_files_name_as_it_is() {
 /// or detached, or another covers it. `O_EXCL` follows no last link.
 #[test]
 fn a_file_made_by_way_of_a_link_goes_by_the_mount_it_was_made_on() {
-    const CLOSE: u64 = 3;
     const CHDIR: u64 = 80;
-    const SYMLINK: u64 = 88;
     const CREAT: u64 = 0o102;
     const EXCL: u64 = 0o302;
     const EEXIST: i64 = -17;

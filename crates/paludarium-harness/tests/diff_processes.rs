@@ -873,6 +873,8 @@ mod linux {
         fanotify_aio_perm => ("fanotify-aio-perm", "fanotify", root),
         // Its groups and marks need CAP_SYS_ADMIN.
         fanotify_drop_caches => ("fanotify-drop-caches", "fanotify", root),
+        // Marks files for fanotify and mounts a tmpfs (CAP_SYS_ADMIN).
+        fanotify_empty => ("fanotify-empty", "fanotify-empty", root),
         // Its groups and marks need CAP_SYS_ADMIN.
         fanotify_events => ("fanotify-events", "fanotify", root),
         // Its groups and marks need CAP_SYS_ADMIN.

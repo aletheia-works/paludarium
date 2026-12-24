@@ -543,6 +543,15 @@ pub trait FileHandle: Send + Sync {
     /// Tells the kernel's inotify watches of `mask`, a change to the file
     /// (`fsnotify_change`), for a handle that tells them of its changes.
     fn notify_change(&self, _mask: u32) {}
+    /// Whether its open's `O_TRUNC` is still to empty the file, by
+    /// [`Self::empty`], as the open waits to be let through.
+    fn empties(&self) -> bool {
+        false
+    }
+    /// Empties the file where [`Self::empties`] (`handle_truncate`).
+    fn empty(&self) -> Result<(), Errno> {
+        Ok(())
+    }
     /// Whether a lease may be taken on this open file (`F_SETLEASE`), as a
     /// file system with `setlease` lets one: the kernel's files of a mounted
     /// file system and memfds, not pseudo files.

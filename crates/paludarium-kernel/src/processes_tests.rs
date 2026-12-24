@@ -3783,6 +3783,79 @@ mod exec {
             }
         }
     }
+    /// An open that empties a file does so once fanotify's groups let it
+    /// through, by the file's path and by a descriptor's link, and is heard
+    /// before the change.
+    #[test]
+    fn an_open_empties_a_file_once_its_permission_event_is_answered() {
+        const IN_MODIFY_OPEN_CLOSE: u64 = 0x2 | 0x20 | 0x18;
+        let name = DATA + 0x200;
+        for removed in [false, true] {
+            // To read, to write and to append, with O_TRUNC; by a link or not;
+            // leased or not.
+            for way in 0..12 {
+                let flags = [0o1000, 0o1001, 0o3001][way / 4];
+                let (link, leased) = (way & 1 != 0, way & 2 != 0);
+                if removed && !link {
+                    continue;
+                }
+                let what = format!("{flags:o} {removed} {link} {leased}");
+                let (mut k, mut t, m) = with_scripts(&[("/f", b"bytes")]);
+                // The break's SIGIO stays pending.
+                t.state.signal_mask |= 1 << (29 - 1);
+                let fd = open(&mut k, &mut t, &m, b"/f", 0);
+                let fan = syscall(&mut k, &mut t, &m, 300, [0x6, 0, 0, 0, 0, 0]);
+                // FAN_OPEN_PERM.
+                let mark = [fan, 1, 0x1_0000, -100i64 as u64, name, 0];
+                assert_eq!(syscall(&mut k, &mut t, &m, 301, mark), 0, "{what}");
+                let watch = syscall(&mut k, &mut t, &m, 294, [0o4000, 0, 0, 0, 0, 0]);
+                let all = [watch, name, IN_MODIFY_OPEN_CLOSE, 0, 0, 0];
+                assert!(syscall(&mut k, &mut t, &m, 254, all) < 1024);
+                if leased {
+                    // F_SETLEASE, F_RDLCK.
+                    let lease = [fd, 1024, 0, 0, 0, 0];
+                    assert_eq!(syscall(&mut k, &mut t, &m, 72, lease), 0, "{what}");
+                }
+                if removed {
+                    assert_eq!(syscall(&mut k, &mut t, &m, 87, [name, 0, 0, 0, 0, 0]), 0);
+                }
+                let path = if link {
+                    format!("/proc/self/fd/{fd}")
+                } else {
+                    "/f".into()
+                };
+                // A child already killed waits for no answer.
+                let (mut c, mut ct, cm) = fork(&mut k, &mut t, &m);
+                let kill = [u64::from(ct.tid), 9, 0, 0, 0, 0];
+                assert_eq!(syscall(&mut c, &mut ct, &cm, 62, kill), 0);
+                let refused = open(&mut c, &mut ct, &cm, path.as_bytes(), flags);
+                assert_eq!(refused, Errno(4).to_syscall_return(), "{what}");
+                let size = |k: &mut Kernel, t: &mut Thread| {
+                    assert_eq!(syscall(k, t, &m, 5, [fd, DATA + 0x800, 0, 0, 0, 0]), 0);
+                    m.read_u64(GuestAddr(DATA + 0x800 + 48)).unwrap()
+                };
+                assert_eq!(size(&mut k, &mut t), 5, "{what}");
+                let told = syscall(&mut k, &mut t, &m, 0, [watch, DATA, 4096, 0, 0, 0]);
+                assert_eq!(told, Errno::EAGAIN.to_syscall_return(), "{what}");
+                if leased {
+                    let kept = syscall(&mut k, &mut t, &m, 72, [fd, 1025, 0, 0, 0, 0]);
+                    assert_eq!(kept, 0, "{what}");
+                    assert_eq!(syscall(&mut k, &mut t, &m, 72, [fd, 1024, 2, 0, 0, 0]), 0);
+                }
+                finish(&mut c, &mut ct, &cm, ExitStatus::Exited(0));
+                // With the group gone nobody is asked.
+                assert_eq!(syscall(&mut k, &mut t, &m, 3, [fan, 0, 0, 0, 0, 0]), 0);
+                let opened = open(&mut k, &mut t, &m, path.as_bytes(), flags);
+                assert!(opened < 1024, "{what} {opened:#x}");
+                assert_eq!(size(&mut k, &mut t), 0, "{what}");
+                let told = syscall(&mut k, &mut t, &m, 0, [watch, DATA, 4096, 0, 0, 0]);
+                let events = (0..told / 16)
+                    .map(|i| m.read_u64(GuestAddr(DATA + i * 16 + 4)).unwrap() as u32)
+                    .collect::<Vec<_>>();
+                assert_eq!(events, [0x20, 0x2], "{what}");
+            }
+        }
+    }
     #[test]
     fn a_memfds_own_descriptor_is_no_writer_but_one_opened_again_is() {
         let (mut k, mut t, m) = exec_setup();

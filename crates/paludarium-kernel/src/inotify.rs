@@ -149,7 +149,9 @@ pub(crate) fn as_one_change<T>(f: impl FnOnce() -> T) -> (T, u32) {
     let mask = CHANGES.with(|changes| changes.replace(was));
     (value, mask.unwrap_or(0))
 }
-/// Whether the change `mask` is kept for the end of an [`as_one_change`].
+/// Whether the change `mask` is kept for the end of an [`as_one_change`]. One
+/// made while [`QUIET`] is the kernel's own, which no watch is told of then
+/// either: it counts as kept, and is dropped.
 pub(crate) fn kept_change(mask: u32) -> bool {
     CHANGES.with(|changes| {
         let Some(before) = changes.get() else {

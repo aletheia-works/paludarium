@@ -12240,6 +12240,12 @@ impl FileHandle for DetachedRoot {
     fn notify_change(&self, mask: u32) {
         self.file.notify_change(mask);
     }
+    fn empties(&self) -> bool {
+        self.file.empties()
+    }
+    fn empty(&self) -> Result<(), Errno> {
+        self.file.empty()
+    }
     fn notify_event(&self, mask: u32) -> bool {
         self.file.notify_event(mask)
     }
@@ -13551,6 +13557,16 @@ pub(crate) fn open_with(
             };
             if crate::fanotify::answers(c, pending)? {
                 opened.0.notify_event(crate::inotify::OPEN);
+            }
+            // `handle_truncate`, once the file is open.
+            if opened.0.empties() {
+                let (emptied, told) = crate::inotify::as_one_change(|| {
+                    opened.0.empty()?;
+                    crate::permissions::remove_set_ids(&c.process.credentials, &*opened.0);
+                    Ok::<_, Errno>(())
+                });
+                emptied?;
+                opened.0.notify_change(told);
             }
             Ok((opened, landlock))
         }),
@@ -15778,7 +15794,10 @@ fn emptying(
     }
     let (file, told) = crate::inotify::as_one_change(|| {
         let file = open(c)?;
-        crate::permissions::remove_set_ids(&c.process.credentials, &*file);
+        // One that waits to be let through is emptied then.
+        if !file.empties() {
+            crate::permissions::remove_set_ids(&c.process.credentials, &*file);
+        }
         Ok::<_, Errno>(file)
     });
     let file = file?;

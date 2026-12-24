@@ -23,6 +23,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sched.h>
+#include <sys/inotify.h>
 #include <sys/ioctl.h>
 #include <sys/mount.h>
 #include <sys/stat.h>
@@ -853,18 +854,19 @@ static int case_unprivileged(void) {
 /* A child that opens `path` for reading: its exit status is 0 when the
    open succeeded, or the errno it failed with. It first closes its copy
    of the group `fan`, whose last close would otherwise be its own. */
-static pid_t open_in_child(const char *path, int fan) {
+static pid_t open_in_child_with(const char *path, int fan, int flags) {
     fflush(stdout);
     pid_t child = fork();
     if (child == 0) {
         close(fan);
-        int fd = open(path, O_RDONLY);
+        int fd = open(path, flags);
         if (fd < 0) _exit(errno);
         close(fd);
         _exit(0);
     }
     return child;
 }
+static pid_t open_in_child(const char *path, int fan) { return open_in_child_with(path, fan, O_RDONLY); }
 static int child_result(pid_t child) {
     int status;
     if (waitpid(child, &status, 0) != child || !WIFEXITED(status)) return -1;
@@ -893,6 +895,45 @@ static long respond(int fan, int fd, uint32_t response) {
         uint32_t response;
     } r = {fd, response};
     return e(write(fan, &r, sizeof r));
+}
+
+/* An open that empties the file does so once it is let through, by its path
+   and by the link of a descriptor, whose file may have no name: the size as
+   the group is asked and once the open ended, and what a watch heard. */
+static void emptying(int link, int removed, uint32_t answer) {
+    char path[300];
+    int f = open(at("t"), O_RDWR | O_CREAT | O_TRUNC, 0644);
+    struct stat s = {0};
+    if (write(f, "bytes", 5) != 5) return;
+    if (link) snprintf(path, sizeof path, "/proc/self/fd/%d", f);
+    else snprintf(path, sizeof path, "%s", at("t"));
+    int fan = fan_init(FAN_CLASS_CONTENT, O_RDONLY), watch = inotify_init1(IN_NONBLOCK);
+    fan_mark(fan, FAN_MARK_ADD, FAN_OPEN_PERM, AT_FDCWD, at("t"));
+    inotify_add_watch(watch, at("t"), IN_OPEN | IN_MODIFY);
+    if (removed) unlink(at("t"));
+    pid_t child = open_in_child_with(path, fan, O_WRONLY | O_TRUNC);
+    char buf[512] __attribute__((aligned(8)));
+    struct metadata m = {.fd = -1};
+    if (read(fan, buf, sizeof buf) >= (long)sizeof m) memcpy(&m, buf, sizeof m);
+    fstat(f, &s);
+    int before = (int)s.st_size;
+    respond(fan, m.fd, answer);
+    close(m.fd);
+    int result = child_result(child);
+    fstat(f, &s);
+    printf("empty%s%s, %s: size %d, result %d, size %d, heard", link ? " by link" : " by path",
+           removed ? " removed" : "", answer == 1 ? "allowed" : "denied", before, result, (int)s.st_size);
+    long n = read(watch, buf, sizeof buf);
+    for (long i = 0; i + (long)sizeof(struct inotify_event) <= n;) {
+        struct inotify_event *event = (void *)(buf + i);
+        printf(" %#x", event->mask);
+        i += (long)sizeof *event + event->len;
+    }
+    printf("\n");
+    close(watch);
+    close(fan);
+    close(f);
+    unlink(at("t"));
 }
 
 /* Permission events (FAN_OPEN_PERM): an open of a marked file waits for
@@ -932,6 +973,10 @@ static int case_perm(void) {
     printf("closed child=%d\n", child_result(child));
     show_fd_events("after close", notif, child);
     close(notif);
+    for (int way = 0; way < 3; way++) {
+        emptying(way > 0, way == 2, 2);
+        emptying(way > 0, way == 2, 1);
+    }
     remove_base();
     return 0;
 }

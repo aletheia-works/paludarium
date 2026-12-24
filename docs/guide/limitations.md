@@ -2417,6 +2417,10 @@ still follow 7.0 and are moving to master
   directory) is looked up in what covers it, where Linux opens the file of the
   covered directory. With `RESOLVE_NO_XDEV` the open gives `EXDEV` where the
   name leads to a mount on what covers the directory. This is being implemented.
+  Where one `--mount` lies inside another, its place shows the outer one's own
+  directory after `pivot_root` to another root and back, and in the namespace
+  `open_tree` makes with `OPEN_TREE_NAMESPACE | AT_RECURSIVE`, where Linux shows
+  the inner mount. This is being implemented.
   The mounts from start-up (the root and each `--mount`) cannot be
   unmounted: `umount2` gives `EINVAL` when one is locked (in a mount
   namespace a new user namespace made, where the root is locked too, as
@@ -2719,10 +2723,6 @@ still follow 7.0 and are moving to master
   eventfds within the emulator, where Linux's `eventfd-id` counts the whole
   system's. Changes the host makes to a mounted directory are not seen, and
   a descriptor's place does not follow them.
-  An open with `O_TRUNC` empties the file, and tells `IN_MODIFY`, before a
-  fanotify group has answered its `FAN_OPEN_PERM`, so one that is denied has
-  emptied it; Linux empties it once the open is let through, after `IN_OPEN`.
-  This is being implemented.
 - **Share of deadline tasks, in part**: there is no
   `sched/fair_server` in debugfs, which sets what each CPU keeps from
   deadline tasks: it is Linux's default, 5%.

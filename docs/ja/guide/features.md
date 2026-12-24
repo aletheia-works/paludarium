@@ -5654,8 +5654,10 @@ io_uring に登録した personality と、ワーカーに渡した要求も資�
   ファイルも数えません。`EFAULT` は、`access_ok` と同じく
   ユーザーのメモリーの外のバッファーのときだけ前に断られ、ユーザーのメモリーのページで
   フォルトするコピーはファイルの読み書きの中で失敗します。inotify、fanotify、シグナルファイル、
-  eventfd、timerfd の読み出しが読んだものを取ってからフォルトするコピーも同じです。eventfd が
-  小さすぎるバッファーや大きすぎる値に返す `EINVAL` はその読み書き自身のものなので数えます）。`splice`、`tee`、`vmsplice`、
+  eventfd、timerfd の読み出しが読んだものを取ってからフォルトするコピーも同じです。
+  `EINVAL` は、ファイル自身の読み書きが返したものなら数えます。eventfd が小さすぎる
+  バッファーや大きすぎる値に、`clear_refs` が正しくない数に返すものがそうです。読み書きが
+  そもそもないファイルの `EINVAL` は数えません）。`splice`、`tee`、`vmsplice`、
   `recv` と `send` の仲間、`io_uring` は、Linux と同じく何も数えません。exec が実行する
   ファイルを自分で読むことも、Linux の `kernel_read` と同じく 1 回ずつ、exec した
   スレッドに数えます。プログラムと途中の各スクリプトの先頭 256 バイト（`prepare_binprm`）、

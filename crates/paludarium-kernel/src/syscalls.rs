@@ -2278,6 +2278,10 @@ fn write_stdio(c: &mut Context<'_>, a: [u64; 6]) -> Outcome {
         2 => |h, b| h.write_stderr(b),
         _ => return err(Errno::EBADF),
     };
+    // The whole range, before the count is cut, as for any other file.
+    if let Err(e) = crate::sockets::access_ok_u64(buf, a[2]) {
+        return err(e);
+    }
     // With O_NONBLOCK, no room on the host is EAGAIN (an empty write still
     // writes nothing, as Linux's pipe_write).
     if count > 0

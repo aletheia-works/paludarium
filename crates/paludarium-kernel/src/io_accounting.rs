@@ -5,9 +5,7 @@
 //! Linux whose files are all in memory: there is no block device.
 
 use crate::syscalls::Context;
-use paludarium_host::FileHandle;
 use paludarium_types::Errno;
-use std::sync::Arc;
 
 /// The counts of a thread, or of a process's threads together.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -28,39 +26,28 @@ impl Io {
 }
 
 thread_local! {
-    /// The read or write running on this thread looked its descriptor up to
-    /// an eventfd ([`looked_up`]).
-    static EVENTFD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// The read or write running on this thread reached its file's own
+    /// operation ([`reached`]).
+    static REACHED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
-/// Notes the file the running read or write looked its descriptor up to,
-/// so that [`account`] takes its kind from that lookup rather than from a
-/// second one, which another thread's `close` or `dup2` could change.
-pub(crate) fn looked_up(file: &Arc<dyn FileHandle>) {
-    EVENTFD.set(
-        file.as_any()
-            .is_some_and(|any| any.is::<crate::events::EventCounter>()),
-    );
+/// Notes that every check `vfs_read` and `vfs_write` make has passed, so that
+/// an `EINVAL` from here on is the file's own and the call counts
+/// ([`account`]).
+pub(crate) fn reached() {
+    REACHED.set(true);
 }
 
-/// Notes that the `EINVAL` of the call that runs comes from the file's own
-/// read or write, as an eventfd's does ([`looked_up`]).
-pub(crate) fn refused_by_the_file() {
-    EVENTFD.set(true);
-}
-
-/// Forgets what an earlier call noted ([`looked_up`]), before the next one runs.
-pub(crate) fn forget_lookup() {
-    EVENTFD.set(false);
+/// Forgets what an earlier call noted ([`reached`]), before the next one runs,
+/// or as the file turns out to have no such operation.
+pub(crate) fn not_reached() {
+    REACHED.set(false);
 }
 
 /// Counts system call `n` with `a`, which returned `ret`, for the calling
 /// thread ([`counted`]).
 pub(crate) fn account(c: &Context<'_>, n: u64, a: [u64; 6], ret: u64) {
-    // An eventfd refuses too small a buffer or too large a value in its own
-    // read and write, past every check `vfs_read` and `vfs_write` make.
-    let eventfd = EVENTFD.replace(false);
-    let in_file = n <= 1 && ret == Errno::EINVAL.to_syscall_return() && eventfd;
+    let in_file = REACHED.replace(false);
     if let Some(io) = counted(n, a, ret, in_file) {
         c.group.account_io(c.tid, io);
     }
@@ -173,18 +160,6 @@ mod tests {
     }
 
     #[test]
-    fn the_lookup_notes_an_eventfd_until_forgotten() {
-        let eventfd: Arc<dyn FileHandle> =
-            Arc::new(crate::events::EventCounter::new(0, 0, Arc::default()).unwrap());
-        looked_up(&eventfd);
-        assert!(EVENTFD.get());
-        forget_lookup();
-        assert!(!EVENTFD.get());
-        looked_up(&eventfd);
-        assert!(EVENTFD.replace(false));
-    }
-
-    #[test]
     fn reads_and_writes_count_their_bytes_and_themselves() {
         let read = counted(0, [0; 6], 10, false).unwrap();
         assert_eq!(
@@ -233,7 +208,7 @@ mod tests {
             1
         );
         assert_eq!(counted(39, [0; 6], 0, false), None);
-        // An eventfd's own EINVAL is the file's.
+        // An EINVAL of the file's own operation, as an eventfd's, counts.
         let small = [0, 0x60_0000, 4, 0, 0, 0];
         assert_eq!(counted(0, small, failed(Errno::EINVAL), false), None);
         assert_eq!(

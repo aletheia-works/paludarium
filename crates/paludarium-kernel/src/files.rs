@@ -5774,15 +5774,15 @@ pub(crate) fn output_struct(c: &Context<'_>, addr: u64, b: &[u8]) -> Result<(), 
 }
 /// Linux's largest single read or write (`MAX_RW_COUNT`).
 pub(crate) const MAX_RW_COUNT: usize = 0x7fff_f000;
-/// What a `read`, `write`, `pread64` or `pwrite64` that met `EFAULT` gives.
-/// Linux asks whether the file has the operation at all before it looks at
-/// the memory (`EINVAL`), and one whose operation always fails looks at no
-/// more than the range. Asked only here, so that a call that works pays for
-/// the range alone.
+/// What a `read`, `write`, `pread64` or `pwrite64` that met `error`, `EFAULT`
+/// or `EINVAL`, gives. Linux asks whether the file has the operation at all
+/// before it looks at the memory (`EINVAL`), and one whose operation always
+/// fails looks at no more than the range. Asked only here, so that a call that
+/// works pays for the range alone.
 #[cold]
-fn faulted(c: &Context<'_>, a: [u64; 6], write: bool) -> Errno {
+fn refused_call(c: &Context<'_>, a: [u64; 6], write: bool, error: Errno) -> Errno {
     let Ok(d) = c.files.descriptor(a[0]) else {
-        return Errno::EFAULT;
+        return error;
     };
     let without = if write {
         cannot_write(&d.file) || has_no_write(&d.file)
@@ -5790,13 +5790,13 @@ fn faulted(c: &Context<'_>, a: [u64; 6], write: bool) -> Errno {
         cannot_read_or_write(&d.file) || has_no_read(&d.file)
     };
     if without {
+        crate::io_accounting::not_reached();
         return Errno::EINVAL;
     }
     if always_fails(&d.file) && crate::sockets::access_ok_u64(a[1], a[2]).is_ok() {
-        crate::io_accounting::refused_by_the_file();
         return Errno::EINVAL;
     }
-    Errno::EFAULT
+    error
 }
 /// Whether `file` has neither a read nor a write on Linux.
 fn has_neither(file: &Arc<dyn FileHandle>) -> bool {
@@ -9732,10 +9732,13 @@ mod mtime_tests {
 }
 pub(crate) fn dispatch(c: &mut Context<'_>, a: [u64; 6]) -> Outcome {
     let n = c.number;
-    crate::io_accounting::forget_lookup();
+    crate::io_accounting::not_reached();
     let mut result = run(c, n, a);
-    if result == Err(Errno::EFAULT) && matches!(n, 0 | 1 | 17 | 18) {
-        result = Err(faulted(c, a, matches!(n, 1 | 18)));
+    if let Err(e) = result
+        && (e == Errno::EFAULT || e == Errno::EINVAL)
+        && matches!(n, 0 | 1 | 17 | 18)
+    {
+        result = Err(refused_call(c, a, matches!(n, 1 | 18), e));
     }
     if c.files.caches.notify.watching() {
         accessed(c, n, a, &result);
@@ -9851,6 +9854,7 @@ pub(crate) fn run(c: &mut Context<'_>, n: u64, a: [u64; 6]) -> Result<u64, Errno
             let file = positioned(c, a[0], a[3], false)?;
             crate::sockets::access_ok_u64(a[1], a[2])?;
             let len = request(&file, a[2], a[3], true)?;
+            crate::io_accounting::reached();
             // A regular file's read copies out up to the page that faults.
             let partial = c.mem.check_write(GuestAddr(a[1]), len).is_err();
             let len = if !partial {
@@ -9874,6 +9878,7 @@ pub(crate) fn run(c: &mut Context<'_>, n: u64, a: [u64; 6]) -> Result<u64, Errno
             let file = positioned(c, a[0], a[3], true)?;
             crate::sockets::access_ok_u64(a[1], a[2])?;
             let len = request(&file, a[2], a[3], false)?;
+            crate::io_accounting::reached();
             let lock = hold_writes(&file);
             let _whole = hold(lock.as_deref());
             let len = size_limited(c, &file, Some(a[3]), len)?;
@@ -9953,9 +9958,6 @@ pub(crate) fn run(c: &mut Context<'_>, n: u64, a: [u64; 6]) -> Result<u64, Errno
             let requested = usize::try_from(a[2].min(0x7fff_f000)).map_err(|_| Errno::EINVAL)?;
             let d = Some(c.files.descriptor(a[0])?);
             if let Some(d) = &d {
-                crate::io_accounting::looked_up(&d.file);
-            }
-            if let Some(d) = &d {
                 // As in `vfs_read` and `vfs_write`, the access mode is first.
                 let opened = if n == 1 {
                     d.file.opened_to_write()
@@ -9968,8 +9970,9 @@ pub(crate) fn run(c: &mut Context<'_>, n: u64, a: [u64; 6]) -> Result<u64, Errno
                 if cannot_read_or_write(&d.file) || n == 1 && cannot_write(&d.file) {
                     return Err(Errno::EINVAL);
                 }
-                // Then the whole range, before the count is cut ([`faulted`]).
+                // Then the whole range, before the count is cut ([`refused_call`]).
                 crate::sockets::access_ok_u64(a[1], a[2])?;
+                crate::io_accounting::reached();
                 // No bytes are nothing to receive (Linux's `sock_read_iter`).
                 if n == 0 && requested == 0 && crate::sockets::is_socket(&d.file) {
                     return Ok(0);

@@ -11005,6 +11005,93 @@ mod io_uring {
         assert_eq!(bytes(&f, name, 16), b"a long enough n\0");
     }
 
+    /// The original stdout and stderr ask for the whole range too, before a
+    /// part of it is written, and for a count of 0.
+    #[test]
+    fn a_write_to_the_original_output_asks_for_the_whole_range() {
+        let mut f = fixture();
+        // More than is written at a time.
+        let text = f.ret(9, &[0, 0x20000, 3, 0x22, u64::MAX, 0]);
+        f.mem.write(GuestAddr(text), b"shown").unwrap();
+        for fd in [1, 2] {
+            for (at, count) in [
+                (text, 1 << 62),
+                (0, 1 << 62),
+                (text, 1 << 63),
+                (u64::MAX << 47, 0),
+                (u64::MAX << 47, 8),
+            ] {
+                let result = f.ret(1, &[fd, at, count]);
+                assert_eq!(result, errno(Errno::EFAULT), "{fd} {at:x} {count:x}");
+            }
+            assert_eq!(f.ret(1, &[fd, 0, 0]), 0);
+        }
+        assert_eq!(f.host.stdout(), b"");
+        assert_eq!(f.ret(1, &[1, text, 5]), 5);
+        assert_eq!(f.host.stdout(), b"shown");
+    }
+
+    /// A read or write that its file's own operation refuses (`EINVAL`) counts
+    /// in `/proc/self/io`, but not one refused before: a file without the
+    /// operation, a range outside the user half, a negative position. The rows
+    /// are Linux 7.4's.
+    #[test]
+    fn a_call_that_the_file_itself_refuses_counts() {
+        let mut f = fixture();
+        let (path, text, none) = (DATA + 0x100, DATA + 0x200, Errno::EINVAL);
+        let signals = f.ret(289, &[u64::MAX, text, 8, 2048]);
+        let timer = f.ret(283, &[1, 2048]);
+        let uffd = f.ret(323, &[2048]);
+        let epoll = f.ret(291, &[0]);
+        for (n, word) in [2u32, 4, 4, 1].into_iter().enumerate() {
+            f.mem
+                .write(GuestAddr(path + 4 * n as u64), &word.to_le_bytes())
+                .unwrap();
+        }
+        let map = f.ret(321, &[0, path, 128]);
+        f.mem.write(GuestAddr(path), &1u64.to_le_bytes()).unwrap();
+        let ruleset = f.ret(444, &[path, 8, 0]);
+        f.mem
+            .write(GuestAddr(path), b"/proc/self/clear_refs\0")
+            .unwrap();
+        let clear = f.ret(2, &[path, 2, 0]);
+        f.mem.write(GuestAddr(text), b"x").unwrap();
+        for (name, call, a, error, counts) in [
+            ("map", 0, [map, text, 8, 0], none, true),
+            ("map", 1, [map, text, 8, 0], none, true),
+            ("map from 0", 1, [map, 0, 8, 0], none, true),
+            (
+                "map outside",
+                1,
+                [map, text, 1 << 62, 0],
+                Errno::EFAULT,
+                false,
+            ),
+            ("ruleset", 0, [ruleset, text, 8, 0], none, true),
+            ("ruleset", 1, [ruleset, text, 8, 0], none, true),
+            ("signalfd", 0, [signals, text, 8, 0], none, true),
+            ("signalfd", 1, [signals, text, 8, 0], none, false),
+            ("timerfd", 0, [timer, text, 0, 0], none, true),
+            ("timerfd", 1, [timer, text, 8, 0], none, false),
+            ("userfaultfd", 0, [uffd, text, 8, 0], none, true),
+            ("epoll", 0, [epoll, text, 8, 0], none, false),
+            ("epoll", 1, [epoll, text, 8, 0], none, false),
+            ("clear_refs", 0, [clear, text, 1, 0], none, false),
+            ("clear_refs", 1, [clear, text, 1, 0], none, true),
+            ("clear_refs", 17, [clear, text, 1, 0], none, false),
+            ("clear_refs", 18, [clear, text, 1, 0], none, true),
+            ("clear_refs", 18, [clear, text, 1, u64::MAX], none, false),
+        ] {
+            let before = f.kernel.group.io(None);
+            assert_eq!(f.ret(call, &a), errno(error), "{name} {call}");
+            let after = f.kernel.group.io(None);
+            let counted = [after.syscr - before.syscr, after.syscw - before.syscw];
+            let mut expected = [0, 0];
+            expected[usize::from(matches!(call, 1 | 18))] = u64::from(counts);
+            assert_eq!(counted, expected, "{name} {call} {a:x?}");
+        }
+    }
+
     /// `read`, `write`, `pread64` and `pwrite64` look at whether the file has
     /// the operation, then at the whole range, before the count is cut, and
     /// then at the file: the rows are Linux 7.4's.

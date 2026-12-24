@@ -6732,8 +6732,9 @@ kernel.
   `EFAULT` is refused before it only for a buffer outside user memory, as
   `access_ok`, and a copy that faults in a page of user memory fails in it,
   as does that of an inotify, fanotify, signal file, eventfd or timerfd
-  read after it took what it read; an eventfd's `EINVAL` for too small a
-  buffer or too large a value is its own read's or write's, so it counts).
+  read after it took what it read; an `EINVAL` of the file's own read or
+  write counts, as an eventfd's for too small a buffer or too large a value
+  or `clear_refs`'s for a bad number, but not one for a file that has none).
   `splice`, `tee`, `vmsplice`, the `recv` and `send` families and `io_uring`
   count nothing, as on Linux. Exec's own reads of the files it runs count
   for the thread that ran it, each as Linux's `kernel_read` counts one: the
